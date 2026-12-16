@@ -64,6 +64,12 @@ export interface BotTurnSendArgs {
     readonly threadId?: string;
     readonly attachments?: readonly BotAttachmentRef[];
     readonly modelOverride?: string;
+    /**
+     * P7: space the user explicitly addressed with this message (App selection, never model output).
+     * Only valid on sessions that negotiated `bot/v1/spaces`. On an empty unbound topic the node binds
+     * the topic to it; otherwise a space other than the primary one runs in a temporary context.
+     */
+    readonly spaceTarget?: string;
 }
 export interface BotTurnCancelArgs {
     readonly turnId: string;
@@ -165,8 +171,10 @@ export interface BotDeliverableReadArgs {
     readonly offset?: number;
     readonly length?: number;
 }
+import { type BotSpaceRpcArgsMap, type BotTurnSpaceRoute } from "./bot-spaces.ts";
+import { type BotKnowledgeRpcArgsMap } from "./bot-knowledge.ts";
 import { type TaskRpcArgsMap } from "./bot-tasks.ts";
-export interface BotRpcArgsMap extends BotGroupRpcArgsMap, TaskRpcArgsMap {
+export interface BotRpcArgsMap extends BotGroupRpcArgsMap, TaskRpcArgsMap, BotSpaceRpcArgsMap, BotKnowledgeRpcArgsMap {
     "bot/turn/send": BotTurnSendArgs;
     "bot/turn/cancel": BotTurnCancelArgs;
     "bot/turn/subscribe": BotTurnSubscribeArgs;
@@ -245,6 +253,8 @@ export interface BotTurnStartedFrame {
     readonly seq: number;
     readonly model: string;
     readonly startedAt: number;
+    /** P7: route of a single-Bot turn, only on sessions that negotiated `bot/v1/spaces`. */
+    readonly space?: BotTurnSpaceRoute;
 }
 export interface BotTurnDeltaFrame {
     readonly t: "bot/turn/delta";

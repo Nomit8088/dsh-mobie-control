@@ -22,7 +22,7 @@ import {
   BOT_CAP_MAIL_CONNECTION,
   BOT_CAP_GITLAB_CONNECTION,
   BOT_CAP_CTEAM_CONNECTION,
-  BOT_CAP_DSH_DISPATCH, BOT_CAP_TASKS, BOT_CAP_TASKS_EXECUTE,
+  BOT_CAP_DSH_DISPATCH, BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_FILES, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASKS_EXECUTE,
   BOT_CAP_OBSIDIAN_CONNECTION,
   BOT_CAP_MODEL_OPTIONS,
   BOT_CAP_REASONING,
@@ -40,6 +40,8 @@ import {
   BOT_DEFAULT_LIMITS,
   BOT_CAP_GROUPS,
   BOT_CAP_GROUP_SENDER_NAME,
+  BOT_CAP_KNOWLEDGE,
+  BOT_CAP_SPACES,
   BOT_CAP_MULTI_USER_GROUPS,
   BOT_SHARED_GROUP_ANCHOR,
   BOT_SHARED_GROUP_MAX_PER_ACCOUNT,
@@ -100,6 +102,7 @@ import {
   type PlatformTime,
 } from "@dsh-mobile/protocol";
 import {
+  dshTaskQueueEnabled,
   dshTaskWritesEnabled,
   getEffectiveBotDefinition,
   resolveBotMemoryConfig,
@@ -240,6 +243,12 @@ export interface BotAdmissionControllerOptions {
   readonly getActiveTurnSnapshot?: (botId: string, accountId: string) => BotActiveTurnSnapshot | null;
   readonly getPublicWebReadiness?: (bot: EffectiveBotDefinition) => { search: boolean; read: boolean };
   readonly managedSkillsEnabled?: boolean;
+  /** P4-D: a node-local task file snapshot store is configured. Gates `BOT_CAP_TASK_FILES`. Default false. */
+  readonly taskFilesEnabled?: boolean;
+  /** P7: the runtime wired space routing (`spaces.enabled`). Gates `BOT_CAP_SPACES`. Default false. */
+  readonly spacesEnabled?: boolean;
+  /** P6: the runtime wired a knowledge service (requires spaces). Gates `BOT_CAP_KNOWLEDGE`. Default false. */
+  readonly knowledgeEnabled?: boolean;
   readonly getSkillContext?: (scope: BotActorScope, authEpoch: BotAuthEpoch, caps: readonly string[]) => {
     readonly maxPrivateSkills: number;
     readonly publicCount: number;
@@ -287,6 +296,9 @@ export class BotAdmissionController {
   readonly #getActiveTurnSnapshot?: (botId: string, accountId: string) => BotActiveTurnSnapshot | null;
   readonly #getPublicWebReadiness?: BotAdmissionControllerOptions["getPublicWebReadiness"];
   readonly #managedSkillsEnabled: boolean;
+  readonly #taskFilesEnabled: boolean;
+  readonly #spacesEnabled: boolean;
+  readonly #knowledgeEnabled: boolean;
   readonly #getSkillContext?: BotAdmissionControllerOptions["getSkillContext"];
   readonly #allowedAttachmentMimeTypes?: readonly string[];
   #sharedRestrictionRevision = 0;
@@ -312,6 +324,9 @@ export class BotAdmissionController {
     this.#getActiveTurnSnapshot = options.getActiveTurnSnapshot;
     this.#getPublicWebReadiness = options.getPublicWebReadiness;
     this.#managedSkillsEnabled = options.managedSkillsEnabled === true;
+    this.#taskFilesEnabled = options.taskFilesEnabled === true;
+    this.#spacesEnabled = options.spacesEnabled === true;
+    this.#knowledgeEnabled = this.#spacesEnabled && options.knowledgeEnabled === true;
     this.#getSkillContext = options.getSkillContext;
     this.#allowedAttachmentMimeTypes = options.allowedAttachmentMimeTypes;
   }
@@ -343,6 +358,26 @@ export class BotAdmissionController {
   /** True only when node config explicitly opts into `dshDispatch.enabled && dshDispatch.taskWrites`. */
   taskWritesEnabled(): boolean {
     return dshTaskWritesEnabled(this.#config);
+  }
+
+  /** True only when the runtime wired a task file snapshot store (P4-D). */
+  /** P5 node queue switch (`dshDispatch.taskQueue === true`). Gates `BOT_CAP_TASK_QUEUE`. Default false. */
+  taskQueueEnabled(): boolean {
+    return dshTaskQueueEnabled(this.#config);
+  }
+
+  taskFilesEnabled(): boolean {
+    return this.#taskFilesEnabled;
+  }
+
+  /** P7 node switch: space routing is wired. */
+  spacesEnabled(): boolean {
+    return this.#spacesEnabled;
+  }
+
+  /** P6 node switch: a knowledge service is wired (implies spaces). */
+  knowledgeEnabled(): boolean {
+    return this.#knowledgeEnabled;
   }
 
   getNodeCapabilities(): BotNodeCapabilitiesReport {
@@ -1549,8 +1584,14 @@ export class BotNodeHandshakeSession {
     const nodeCaps = this.#controller.getNodeCapabilities();
     const managedSpace = this.#offeredCaps.includes(BOT_CAP_MANAGED_SKILLS) && this.#offeredCaps.includes(BOT_CAP_SKILLS)
       && this.#controller.supportsSkills() ? this.#controller.managedSkillSpace(lease.accountId, lease.botId) : undefined;
+    // P7: spaces need the node switch and a signed `spaces` section for this account; never on the shared group anchor.
+    const spacesOffered = admission.kind === "personal" && this.#controller.spacesEnabled() && !lease.groupScope
+      && lease.botId !== BOT_SHARED_GROUP_ANCHOR && this.#offeredCaps.includes(BOT_CAP_SPACES)
+      && admission.accountPolicy.spaces !== undefined;
     const negotiatedCaps = this.#offeredCaps.filter(cap => {
       if (admission.kind === "shared") return cap === BOT_CAP_CORE || cap === BOT_CAP_GROUPS || cap === BOT_CAP_MULTI_USER_GROUPS;
+      if (cap === BOT_CAP_SPACES) return spacesOffered;
+      if (cap === BOT_CAP_KNOWLEDGE) return spacesOffered && this.#controller.knowledgeEnabled() && scope.permissions.connectors;
       if (cap === BOT_CAP_MULTI_USER_GROUPS) return false;
       if (cap === BOT_CAP_GROUPS) return Boolean(admission.localBot.ownerAccountId === lease.accountId && scope.allowedModels.length);
       if (cap === BOT_CAP_GROUP_SENDER_NAME) {
@@ -1576,6 +1617,20 @@ export class BotNodeHandshakeSession {
       if (cap === BOT_CAP_CTEAM_CONNECTION) return nodeCaps.cteamConnector === true && scope.permissions.connectors && scope.permissions.enterpriseConnectors === true;
       if (cap === BOT_CAP_OBSIDIAN_CONNECTION) return nodeCaps.obsidianConnector === true && scope.permissions.connectors;
       if (cap === BOT_CAP_TASKS) return !!managedSpace && scope.permissions.dshDispatch === true
+        && this.#offeredCaps.includes(BOT_CAP_DSH_DISPATCH) && this.#offeredCaps.includes(BOT_CAP_THREADS);
+      if (cap === BOT_CAP_TASKS_VIEW || cap === BOT_CAP_TASK_REFUSAL) return !!managedSpace && scope.permissions.dshDispatch === true
+        && this.#offeredCaps.includes(BOT_CAP_TASKS) && this.#offeredCaps.includes(BOT_CAP_DSH_DISPATCH)
+        && this.#offeredCaps.includes(BOT_CAP_THREADS);
+      if (cap === BOT_CAP_TASK_INTERACTIONS) return !!managedSpace && scope.permissions.dshDispatch === true
+        && this.#offeredCaps.includes(BOT_CAP_TASKS_VIEW) && this.#offeredCaps.includes(BOT_CAP_TASKS)
+        && this.#offeredCaps.includes(BOT_CAP_DSH_DISPATCH) && this.#offeredCaps.includes(BOT_CAP_THREADS);
+      if (cap === BOT_CAP_TASK_FILES) return this.#controller.taskFilesEnabled() && !!managedSpace
+        && scope.permissions.dshDispatch === true
+        && this.#offeredCaps.includes(BOT_CAP_TASKS_VIEW) && this.#offeredCaps.includes(BOT_CAP_TASKS)
+        && this.#offeredCaps.includes(BOT_CAP_DSH_DISPATCH) && this.#offeredCaps.includes(BOT_CAP_THREADS);
+      if (cap === BOT_CAP_TASK_QUEUE) return this.#controller.taskQueueEnabled() && !!managedSpace
+        && scope.permissions.dshDispatch === true
+        && this.#offeredCaps.includes(BOT_CAP_TASKS_VIEW) && this.#offeredCaps.includes(BOT_CAP_TASKS)
         && this.#offeredCaps.includes(BOT_CAP_DSH_DISPATCH) && this.#offeredCaps.includes(BOT_CAP_THREADS);
       if (cap === BOT_CAP_TASKS_EXECUTE) return this.#controller.taskWritesEnabled() && !!managedSpace
         && scope.permissions.dshDispatch === true && this.#offeredCaps.includes(BOT_CAP_TASKS)
@@ -1621,8 +1676,16 @@ export class BotNodeHandshakeSession {
       ...(negotiatedCaps.includes(BOT_CAP_CTEAM_CONNECTION) ? { cteamConnection: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_OBSIDIAN_CONNECTION) ? { obsidianConnection: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_TASKS) ? { tasks: true as const } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_TASKS_VIEW) ? { tasksView: true as const } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_TASK_INTERACTIONS) ? { taskInteractions: true as const } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_TASK_FILES) && negotiatedCaps.includes(BOT_CAP_TASKS_VIEW) ? { taskFiles: true as const } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_TASK_QUEUE) && negotiatedCaps.includes(BOT_CAP_TASKS_VIEW)
+        && negotiatedCaps.includes(BOT_CAP_TASKS) && negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH) && managedSpace
+        ? { taskQueue: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_TASKS_EXECUTE) ? { tasksExecute: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH) ? { dshDispatch: true as const } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_SPACES) ? { spaces: true as const } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_SPACES) && negotiatedCaps.includes(BOT_CAP_KNOWLEDGE) ? { knowledge: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_COMPUTER) && computerContext ? { computer: computerContext } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_TURN_STATUS) ? { turnStatus: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_RECENT_HISTORY) ? { recentHistory: true as const } : {}),

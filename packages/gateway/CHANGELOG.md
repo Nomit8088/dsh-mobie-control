@@ -4,6 +4,16 @@
 
 ## Unreleased
 
+- 增加初始化占用及最后联系展示、已签名原机封存证据和本人结清。旧回执与缺日志取消不能释放占用。[初始化协议](../../docs/shared/protocol.md#环境初始化)
+
+- 修复 P8 初始化报告重放：同 operationId 的 `report` 重放仍返回同一回执，但 `control` 按当前投递、绑定代次、审批时效、取消与配置重新判定，不再沿用历史 `continue` 值。[协议](../../docs/shared/protocol.md#环境初始化)
+
+- 主机登记与任务租约随共享协议接受可选只读方法 `task/pending`、`task/export/list`、`task/export/chunk`。Gateway 不读取正文；旧版 Gateway 以 HTTP 400 拒绝时 Bridge 去掉这些方法重新登记。
+
+- 新增 P8 环境初始化：本人管理台生成具名配方计划，主机只读预览后逐项确认风险并限时批准，按主机签名下发 `host-environment-setup`，保存步骤回执并支持取消。在 v24/v25 平台库加性创建 `platform_environment_setup_runs`，不改变库版本。当前 Bridge 仅支持预览，报告 `executor: disabled` 时管理台不能批准执行。[协议](../../docs/shared/protocol.md#环境初始化)
+
+- 新增 P6、P7 空间资源策略：`POST /api/v1/app/bot-spaces/list|policy`（registered App）与 `POST /api/v1/resources/spaces/policy`（Web 会话），仅本人个人 Bot 可配置，管理员只能收窄；仅对上报 `spaces: true` 的节点在签名策略附加 `spaces` 段。附加表加性创建，库版本不变。[运维](../../docs/gateway/operations.md#空间资源策略)
+
 - 新增独立任务目录和短租约签名。满足固定所有者与策略生效条件后首次显式登记受管端点会升级到平台 v25，并永久拒签该主机的旧 Bot 租约。
 
 - 环境模板保存和重试复核所有关联主机授权。联络中断或 Gateway 重启后，每个实例需重新探测，管理台同时按联络和观测期限失效。

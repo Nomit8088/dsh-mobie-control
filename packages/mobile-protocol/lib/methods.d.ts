@@ -224,6 +224,8 @@ export interface RespondValue {
 export interface PendingItemApproval {
     kind: "approval";
     pendingId: string;
+    /** Host-minted non-reusable correlation key shared with read-only task pending hints (never replaces pendingId). */
+    interactionKey?: string;
     sessionId: string;
     agentId: string;
     toolName: string;
@@ -241,6 +243,8 @@ export interface PendingItemApproval {
 export interface PendingItemQuestion {
     kind: "question";
     pendingId: string;
+    /** Host-minted non-reusable correlation key shared with read-only task pending hints (never replaces pendingId). */
+    interactionKey?: string;
     sessionId: string;
     agentId: string;
     callId: string;

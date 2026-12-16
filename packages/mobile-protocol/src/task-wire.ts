@@ -11,8 +11,114 @@ import { b64urlDecode, utf8 } from './util.ts';
 export const BOT_TASK_PATH = '/mobile/bot-v2';
 export const PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH = '/api/v1/bot-nodes/task-directory';
 export const PLATFORM_BOT_NODE_TASK_LEASES_PATH = '/api/v1/bot-nodes/task-leases';
-export const BOT_TASK_METHODS = ['task/discover', 'task/bind', 'task/context/put', 'task/submit', 'task/status'] as const;
+export const BOT_TASK_METHODS = [
+  'task/discover', 'task/bind', 'task/context/put', 'task/submit', 'task/status', 'task/pending',
+  'task/export/list', 'task/export/chunk',
+] as const;
 export type BotTaskMethod = typeof BOT_TASK_METHODS[number];
+/** Read-only v2 methods: no `command`, allowed with `taskWrites: false`, scoped to one bound task session. */
+export const BOT_TASK_READ_METHODS = ['task/pending', 'task/export/list', 'task/export/chunk'] as const;
+export type BotTaskReadMethod = typeof BOT_TASK_READ_METHODS[number];
+export function isBotTaskReadMethod(m: unknown): m is BotTaskReadMethod {
+  return typeof m === 'string' && (BOT_TASK_READ_METHODS as readonly string[]).includes(m);
+}
+/** Optional host capabilities that an old Gateway may reject at registration (HTTP 400 fallback). */
+export const BOT_TASK_OPTIONAL_METHODS = BOT_TASK_READ_METHODS;
+
+// ---------------------------------------------------------------------------
+// P4-D declared-deliverable export (design 07). Coordinates come only from persisted
+// `deliverables/presented` declarations; no path parameters, no directory browsing.
+// ---------------------------------------------------------------------------
+
+/** Raw bytes per `task/export/chunk` (base64 stays inside the 256 KiB v2 inbound frame cap). */
+export const BOT_TASK_EXPORT_CHUNK_BYTES = 128 * 1024;
+/** Largest declared file that may be snapshotted. Larger files are listed ineligible (`too_large`), never truncated. */
+export const BOT_TASK_EXPORT_MAX_BYTES = 16 * 1024 * 1024;
+/** Max export items per list. */
+export const BOT_TASK_EXPORT_MAX_ITEMS = 50;
+/** Allowed extensions → MIME. Anything else is `type_denied`. */
+export const BOT_TASK_EXPORT_TYPES: Readonly<Record<string, string>> = Object.freeze({
+  md: 'text/markdown', markdown: 'text/markdown', txt: 'text/plain', log: 'text/plain',
+  csv: 'text/csv', json: 'application/json', html: 'text/html', htm: 'text/html',
+  pdf: 'application/pdf', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg',
+  gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+});
+/** Sensitive names that are never exported even inside the workspace. */
+const SENSITIVE_NAME_RE = /^(?:\.env(?:\..*)?|id_[a-z0-9]+|.*\.(?:pem|key|p12|pfx|keystore|jks|kdbx)|\.npmrc|\.netrc|\.git-credentials|\.pgpass|credentials(?:\..*)?|secrets?(?:[._-].*)?|tokens?(?:[._-].*)?|service[-_]?account.*\.json|kubeconfig.*)$/i;
+/** Directory segments whose contents are never exported, regardless of the file name. */
+const SENSITIVE_DIR_SEGMENTS = new Set(['.ssh', '.git', '.aws', '.gnupg', '.kube', '.docker', '.azure', '.config']);
+
+/**
+ * True when any directory segment of a host display path is a sensitive directory.
+ * Bridge-side only (the path never leaves the host); accepts both separators.
+ */
+export function isBotTaskExportSensitivePath(displayPath: string): boolean {
+  if (typeof displayPath !== 'string') return true;
+  const segments = displayPath.split(/[\\/]+/).slice(0, -1);
+  return segments.some(seg => SENSITIVE_DIR_SEGMENTS.has(seg.toLowerCase()));
+}
+
+/** Classify a declared file's display name. Returns the MIME or the ineligible reason. */
+export function classifyBotTaskExportName(name: string): { mime: string } | { reason: 'type_denied' } {
+  if (typeof name !== 'string' || SENSITIVE_NAME_RE.test(name)) return { reason: 'type_denied' };
+  const dot = name.lastIndexOf('.');
+  const ext = dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
+  const mime = Object.hasOwn(BOT_TASK_EXPORT_TYPES, ext) ? BOT_TASK_EXPORT_TYPES[ext] : undefined;
+  return mime ? { mime } : { reason: 'type_denied' };
+}
+
+export interface BotTaskExportSource { readonly seq: number; readonly index: number }
+export type BotTaskExportIneligibleReasonWire = 'out_of_workspace' | 'unknown_workspace' | 'too_large' | 'type_denied' | 'absent';
+export const BOT_TASK_EXPORT_INELIGIBLE_REASONS_WIRE = ['out_of_workspace', 'unknown_workspace', 'too_large', 'type_denied', 'absent'] as const;
+export interface BotTaskExportItemWire {
+  readonly source: BotTaskExportSource;
+  /** Opaque host version; compared for equality only. Absent when the host cannot version the file (then ineligible). */
+  readonly sourceVersion?: string;
+  /** Display basename only. */
+  readonly name: string;
+  readonly bytes: number;
+  readonly mime?: string;
+  readonly eligible: boolean;
+  readonly reason?: BotTaskExportIneligibleReasonWire;
+}
+export interface BotTaskExportListResponseWire {
+  readonly taskId: string;
+  readonly sessionId: string;
+  readonly items: readonly BotTaskExportItemWire[];
+  readonly truncated: boolean;
+}
+export interface BotTaskExportChunkResponseWire {
+  readonly source: BotTaskExportSource;
+  readonly sourceVersion: string;
+  readonly offset: number;
+  readonly length: number;
+  readonly bytes: number;
+  /** Base64 of exactly `length` bytes. */
+  readonly data: string;
+  readonly eof: boolean;
+  /** Full-content SHA-256 hex; required on the `eof` chunk, absent otherwise. */
+  readonly digest?: string;
+}
+export const BOT_TASK_PENDING_STATES = ['open', 'continued', 'settled', 'expired', 'cancelled', 'revoked'] as const;
+export type BotTaskPendingStateWire = typeof BOT_TASK_PENDING_STATES[number];
+/** Read-only pending hint projected over `/mobile/bot-v2`. Never carries pendingId, prompts, commandText, diffText, or options. */
+export interface BotTaskPendingHintWire {
+  readonly taskId: string;
+  readonly sessionId: string;
+  readonly kind: 'question' | 'approval';
+  readonly interactionKey: string;
+  readonly state: BotTaskPendingStateWire;
+  readonly expiresAt?: number;
+}
+export interface BotTaskPendingResponseWire {
+  readonly taskId: string;
+  readonly sessionId: string;
+  readonly revision: number;
+  readonly hints: readonly BotTaskPendingHintWire[];
+}
 export type BotTaskDirectoryRequest = BotDshLeaseRequest;
 interface TaskTarget { tailnetEndpoint: string; tlsSpkiSha256B64: string; policyRevision: number }
 type TaskScope = { scopeDigest: string; requestedCaps: readonly BotTaskMethod[] } & (
@@ -122,4 +228,100 @@ export const parseBotTaskHello = (v: unknown) => platformParseData<BotTaskHello>
 export function botTaskProofSigningBytes(role: 'host-proof' | 'bot-node-proof', offerDigest: string, hostNonce: string): Uint8Array {
   if ((role !== 'host-proof' && role !== 'bot-node-proof') || !isSha256Hex(offerDigest) || !nonce(hostNonce)) throw new TypeError('Invalid task transcript');
   return utf8(platformCanonicalJson(['dsh-mobile/bot-task/v2', BOT_TASK_PATH, role, offerDigest, hostNonce]));
+}
+
+const taskTokenId = (v: unknown): v is string => typeof v === 'string' && /^[\w.:@+-]{1,256}$/.test(v);
+const nonNegSafeInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+
+function checkPendingHintWire(v: unknown, expectedTaskId: string, expectedSessionId: string): boolean {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+  const obj = v as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  const allowed = new Set(['taskId', 'sessionId', 'kind', 'interactionKey', 'state', 'expiresAt']);
+  if (!keys.every(k => allowed.has(k))) return false;
+  return obj.taskId === expectedTaskId
+    && obj.sessionId === expectedSessionId
+    && (obj.kind === 'question' || obj.kind === 'approval')
+    && taskTokenId(obj.interactionKey)
+    && typeof obj.state === 'string'
+    && (BOT_TASK_PENDING_STATES as readonly string[]).includes(obj.state)
+    && (obj.expiresAt === undefined || nonNegSafeInt(obj.expiresAt));
+}
+
+export function parseBotTaskPendingResponse(value: unknown): BotTaskPendingResponseWire | null {
+  return platformParseData<BotTaskPendingResponseWire>(value, v => {
+    if (!platformExact(v, {
+      taskId: taskTokenId,
+      sessionId: taskTokenId,
+      revision: nonNegSafeInt,
+      hints: h => Array.isArray(h) && h.length <= 64,
+    })) return false;
+    const rec = v as BotTaskPendingResponseWire;
+    const seen = new Set<string>();
+    for (const hint of rec.hints) {
+      if (!checkPendingHintWire(hint, rec.taskId, rec.sessionId)) return false;
+      if (seen.has(hint.interactionKey)) return false;
+      seen.add(hint.interactionKey);
+    }
+    return true;
+  });
+}
+
+const exportSource = (v: unknown): v is BotTaskExportSource => platformExact(v, { seq: nonNegSafeInt, index: nonNegSafeInt });
+const exportVersion = (v: unknown): v is string => typeof v === 'string' && v.length >= 1 && v.length <= 256 && !/[\u0000-\u001f]/.test(v);
+const exportName = (v: unknown): v is string => typeof v === 'string' && v.length >= 1 && v.length <= 256
+  && !/[\\/\u0000-\u001f\u007f]/.test(v) && v !== '.' && v !== '..';
+const exportMime = (v: unknown): v is string => typeof v === 'string' && (Object.values(BOT_TASK_EXPORT_TYPES) as string[]).includes(v);
+const b64Exact = (data: unknown, length: number): boolean => {
+  if (typeof data !== 'string' || data.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(data)) return false;
+  const pad = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0;
+  return (data.length / 4) * 3 - pad === length;
+};
+
+export function parseBotTaskExportListResponse(value: unknown): BotTaskExportListResponseWire | null {
+  return platformParseData<BotTaskExportListResponseWire>(value, v => {
+    if (!platformExact(v, {
+      taskId: taskTokenId,
+      sessionId: taskTokenId,
+      items: i => Array.isArray(i) && i.length <= BOT_TASK_EXPORT_MAX_ITEMS,
+      truncated: t => typeof t === 'boolean',
+    })) return false;
+    const seen = new Set<string>();
+    for (const item of (v as BotTaskExportListResponseWire).items) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+      const keys = Object.keys(item);
+      if (!keys.every(k => ['source', 'sourceVersion', 'name', 'bytes', 'mime', 'eligible', 'reason'].includes(k))) return false;
+      if (!exportSource(item.source) || !exportName(item.name) || !nonNegSafeInt(item.bytes)
+        || typeof item.eligible !== 'boolean'
+        || (item.sourceVersion !== undefined && !exportVersion(item.sourceVersion))
+        || (item.mime !== undefined && !exportMime(item.mime))
+        || (item.reason !== undefined && !(BOT_TASK_EXPORT_INELIGIBLE_REASONS_WIRE as readonly string[]).includes(item.reason))) return false;
+      // Eligible ⇔ no reason, and eligible items must carry a version, a MIME, and fit the size cap.
+      if (item.eligible === (item.reason !== undefined)) return false;
+      if (item.eligible && (item.sourceVersion === undefined || item.mime === undefined || item.bytes > BOT_TASK_EXPORT_MAX_BYTES)) return false;
+      const key = `${item.source.seq}:${item.source.index}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+    }
+    return true;
+  });
+}
+
+export function parseBotTaskExportChunkResponse(value: unknown): BotTaskExportChunkResponseWire | null {
+  return platformParseData<BotTaskExportChunkResponseWire>(value, v => {
+    const rec = v as Record<string, unknown>;
+    const eof = rec?.eof === true;
+    if (!platformExact(v, {
+      source: exportSource,
+      sourceVersion: exportVersion,
+      offset: nonNegSafeInt,
+      length: l => nonNegSafeInt(l) && (l as number) <= BOT_TASK_EXPORT_CHUNK_BYTES,
+      bytes: b => nonNegSafeInt(b) && (b as number) <= BOT_TASK_EXPORT_MAX_BYTES,
+      data: d => typeof d === 'string',
+      eof: e => typeof e === 'boolean',
+      ...(eof ? { digest: isSha256Hex } : {}),
+    })) return false;
+    const c = v as BotTaskExportChunkResponseWire;
+    return c.offset + c.length <= c.bytes && c.eof === (c.offset + c.length === c.bytes) && b64Exact(c.data, c.length);
+  });
 }

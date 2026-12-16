@@ -6,6 +6,7 @@ import { type BotMailConnectionContext } from "./bot-mail.ts";
 import { type BotMcpConnectionsContext } from "./bot-mcp.ts";
 import { type BotMemoryChangeEvent, type BotMemoryContext } from "./bot-memory.ts";
 import { type BotSkillsContext } from "./bot-skills.ts";
+import { type BotAccountSpacePolicy } from "./bot-spaces.ts";
 import { type BotGroupsContext } from "./bot-groups.ts";
 import { type BotThreadSuggestion, type BotThreadsContext } from "./bot-threads.ts";
 import { type BotConnectorHint, type BotTurnSource } from "./bot-turn-sources.ts";
@@ -120,6 +121,8 @@ export interface BotNodeCapabilitiesReport {
     readonly obsidianConnector?: boolean;
     readonly dshDispatch?: boolean;
     readonly multiUserGroups?: boolean;
+    /** P6/P7: node routes spaces and validates the signed `spaces` account section. */
+    readonly spaces?: boolean;
 }
 export interface BotAccountPermissions {
     readonly search: boolean;
@@ -182,6 +185,8 @@ export interface BotAccountPolicyEntry {
     readonly quotas: BotAccountQuotas;
     readonly policyRevision: number;
     readonly dshHosts?: readonly BotDshHostSummary[];
+    /** P7 trusted space upper bound; only sent to nodes that reported `spaces: true`. */
+    readonly spaces?: BotAccountSpacePolicy;
 }
 export declare function botAgentId(botId: string): string;
 export declare function botResourceId(botId: string, accountId: string): string;
@@ -422,6 +427,30 @@ export declare const BOT_ERROR_DEFINITIONS: {
     readonly "deliverable/invalid-range": {
         readonly retryable: false;
         readonly message: "deliverable read offset or length invalid";
+    };
+    readonly "file/not-found": {
+        readonly retryable: false;
+        readonly message: "task file snapshot not found";
+    };
+    readonly "file/not-ready": {
+        readonly retryable: false;
+        readonly message: "task file snapshot is not ready";
+    };
+    readonly "file/conflict": {
+        readonly retryable: false;
+        readonly message: "task file source version or digest changed";
+    };
+    readonly "file/too-large": {
+        readonly retryable: false;
+        readonly message: "task file exceeds the snapshot size limit";
+    };
+    readonly "file/type-denied": {
+        readonly retryable: false;
+        readonly message: "task file type is not allowed for snapshots";
+    };
+    readonly "file/quota-exceeded": {
+        readonly retryable: false;
+        readonly message: "task file snapshot quota exceeded";
     };
     readonly "capability/unavailable": {
         readonly retryable: false;
@@ -959,8 +988,20 @@ export interface BotContextV1 {
     readonly obsidianConnection?: true;
     readonly dshDispatch?: true;
     readonly tasks?: true;
+    /** Explicit read-only managed task projection (`bot/task/list`, `bot/task/get`, `bot/task/events`, task-scoped `bot/task/context/read`). Requires {@link BOT_CAP_TASKS_VIEW}. */
+    readonly tasksView?: true;
+    /** Explicit read-only pending interaction hints & correlation (`interactionKey`, `pending_opened`/`pending_closed`). Requires {@link BOT_CAP_TASK_INTERACTIONS} and {@link tasksView}. */
+    readonly taskInteractions?: true;
+    /** Explicit read-only task deliverable snapshots (`bot/task/file/*`). Requires {@link BOT_CAP_TASK_FILES} and {@link tasksView}. */
+    readonly taskFiles?: true;
+    /** Explicit node offline queue (`bot/task/queue/*`, `queue_item_updated` events). Requires {@link BOT_CAP_TASK_QUEUE} and {@link tasksView}. */
+    readonly taskQueue?: true;
     /** Explicit managed task execution (`bot/task/send` and `bot/task/status`). Requires {@link BOT_CAP_TASKS_EXECUTE} and node `dshDispatch.taskWrites`. */
     readonly tasksExecute?: true;
+    /** P7: negotiated `bot/v1/spaces`; topic routing and `bot/space/*` are available. */
+    readonly spaces?: true;
+    /** P6: negotiated `bot/v1/knowledge` (requires `spaces`); `bot/knowledge/*` are available. */
+    readonly knowledge?: true;
     /** Explicit admin computer control state. Requires {@link BOT_CAP_COMPUTER} plus node and account double-lock. */
     readonly computer?: BotComputerContext;
     /** Explicit node support. Requires {@link BOT_CAP_TURN_STATUS}. */

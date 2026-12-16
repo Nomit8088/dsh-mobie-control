@@ -33,7 +33,7 @@ function mapBotRow(row) {
     return {
         memoryId: row.memory_id,
         scope: "bot",
-        botId: row.bot_id,
+        botId: publicBotId(row.bot_id),
         category: row.category,
         ...(row.slot_key ? { key: row.slot_key } : {}),
         content: row.content,
@@ -49,17 +49,34 @@ function mapBotRow(row) {
 function normalizeForDedup(text) {
     return text.toLowerCase().replace(/\s+/g, " ").trim();
 }
-/**
- * SQLite + FTS5 (`trigram`) store for L1 account memories (`account_memories`)
- * and L2 bot working memories (`bot_memories`), strictly isolated by `accountId`
- * and `(botId, accountId)`.
- */
+const MEMORY_TABLE_RE = /^[a-z][a-z0-9_]{0,47}$/;
+/** Separates the Bot ID from a space ID in partitioned (P7 space) memory tables. */
+export const SPACE_MEMORY_PARTITION_SEPARATOR = "\u001f";
+/** Partition key used as `botId` for space-scoped memory tables. */
+export function spaceMemoryPartition(botId, spaceId) {
+    if (!botId || !spaceId || botId.includes(SPACE_MEMORY_PARTITION_SEPARATOR) || spaceId.includes(SPACE_MEMORY_PARTITION_SEPARATOR)) {
+        throw new BotError("protocol/args-invalid", "invalid space memory partition");
+    }
+    return `${botId}${SPACE_MEMORY_PARTITION_SEPARATOR}${spaceId}`;
+}
+function publicBotId(partition) {
+    const at = partition.indexOf(SPACE_MEMORY_PARTITION_SEPARATOR);
+    return at === -1 ? partition : partition.slice(0, at);
+}
 export class BotMemoryStore {
     #db;
-    constructor(db) {
+    #ta;
+    #tb;
+    constructor(db, options = {}) {
         this.#db = db;
+        const tables = options.tables ?? { account: "account_memories", bot: "bot_memories" };
+        if (!MEMORY_TABLE_RE.test(tables.account) || !MEMORY_TABLE_RE.test(tables.bot) || tables.account === tables.bot) {
+            throw new Error("invalid memory table names");
+        }
+        this.#ta = tables.account;
+        this.#tb = tables.bot;
         this.#db.exec(`
-      CREATE TABLE IF NOT EXISTS account_memories (
+      CREATE TABLE IF NOT EXISTS ${this.#ta} (
         memory_id TEXT PRIMARY KEY,
         account_id TEXT NOT NULL,
         category TEXT NOT NULL CHECK (
@@ -76,14 +93,14 @@ export class BotMemoryStore {
         updated_at INTEGER NOT NULL
       );
 
-      CREATE INDEX IF NOT EXISTS idx_account_memories_owner
-        ON account_memories (account_id, pinned DESC, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_${this.#ta}_owner
+        ON ${this.#ta} (account_id, pinned DESC, updated_at DESC);
 
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_account_memories_slot
-        ON account_memories (account_id, slot_key)
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_${this.#ta}_slot
+        ON ${this.#ta} (account_id, slot_key)
         WHERE slot_key IS NOT NULL;
 
-      CREATE VIRTUAL TABLE IF NOT EXISTS account_memories_fts USING fts5(
+      CREATE VIRTUAL TABLE IF NOT EXISTS ${this.#ta}_fts USING fts5(
         memory_id UNINDEXED,
         account_id UNINDEXED,
         slot_key,
@@ -92,7 +109,7 @@ export class BotMemoryStore {
         tokenize='trigram'
       );
 
-      CREATE TABLE IF NOT EXISTS bot_memories (
+      CREATE TABLE IF NOT EXISTS ${this.#tb} (
         memory_id TEXT PRIMARY KEY,
         bot_id TEXT NOT NULL,
         account_id TEXT NOT NULL,
@@ -110,14 +127,14 @@ export class BotMemoryStore {
         updated_at INTEGER NOT NULL
       );
 
-      CREATE INDEX IF NOT EXISTS idx_bot_memories_owner
-        ON bot_memories (bot_id, account_id, pinned DESC, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_${this.#tb}_owner
+        ON ${this.#tb} (bot_id, account_id, pinned DESC, updated_at DESC);
 
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_memories_slot
-        ON bot_memories (bot_id, account_id, slot_key)
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_${this.#tb}_slot
+        ON ${this.#tb} (bot_id, account_id, slot_key)
         WHERE slot_key IS NOT NULL;
 
-      CREATE VIRTUAL TABLE IF NOT EXISTS bot_memories_fts USING fts5(
+      CREATE VIRTUAL TABLE IF NOT EXISTS ${this.#tb}_fts USING fts5(
         memory_id UNINDEXED,
         bot_id UNINDEXED,
         account_id UNINDEXED,
@@ -141,42 +158,42 @@ export class BotMemoryStore {
         }
     }
     syncAccountFts(memoryId, accountId, slotKey, content, tags) {
-        this.#db.prepare("DELETE FROM account_memories_fts WHERE memory_id = ?").run(memoryId);
+        this.#db.prepare(`DELETE FROM ${this.#ta}_fts WHERE memory_id = ?`).run(memoryId);
         this.#db
-            .prepare("INSERT INTO account_memories_fts (memory_id, account_id, slot_key, content, tags) VALUES (?, ?, ?, ?, ?)")
+            .prepare(`INSERT INTO ${this.#ta}_fts (memory_id, account_id, slot_key, content, tags) VALUES (?, ?, ?, ?, ?)`)
             .run(memoryId, accountId, slotKey ?? "", content, tags.join(" "));
     }
     syncBotFts(memoryId, botId, accountId, slotKey, content, tags) {
-        this.#db.prepare("DELETE FROM bot_memories_fts WHERE memory_id = ?").run(memoryId);
+        this.#db.prepare(`DELETE FROM ${this.#tb}_fts WHERE memory_id = ?`).run(memoryId);
         this.#db
-            .prepare("INSERT INTO bot_memories_fts (memory_id, bot_id, account_id, slot_key, content, tags) VALUES (?, ?, ?, ?, ?, ?)")
+            .prepare(`INSERT INTO ${this.#tb}_fts (memory_id, bot_id, account_id, slot_key, content, tags) VALUES (?, ?, ?, ?, ?, ?)`)
             .run(memoryId, botId, accountId, slotKey ?? "", content, tags.join(" "));
     }
     countScope(scope, accountId, botId) {
         if (scope === "account") {
             const row = this.#db
-                .prepare("SELECT COUNT(*) AS cnt FROM account_memories WHERE account_id = ?")
+                .prepare(`SELECT COUNT(*) AS cnt FROM ${this.#ta} WHERE account_id = ?`)
                 .get(accountId);
             return Number(row?.cnt ?? 0);
         }
         if (!botId)
             throw new BotError("protocol/args-invalid", "botId required for bot memory scope");
         const row = this.#db
-            .prepare("SELECT COUNT(*) AS cnt FROM bot_memories WHERE bot_id = ? AND account_id = ?")
+            .prepare(`SELECT COUNT(*) AS cnt FROM ${this.#tb} WHERE bot_id = ? AND account_id = ?`)
             .get(botId, accountId);
         return Number(row?.cnt ?? 0);
     }
     getById(scope, accountId, memoryId, botId) {
         if (scope === "account") {
             const row = this.#db
-                .prepare("SELECT * FROM account_memories WHERE memory_id = ? AND account_id = ?")
+                .prepare(`SELECT * FROM ${this.#ta} WHERE memory_id = ? AND account_id = ?`)
                 .get(memoryId, accountId);
             return row ? mapAccountRow(row) : null;
         }
         if (!botId)
             throw new BotError("protocol/args-invalid", "botId required for bot memory scope");
         const row = this.#db
-            .prepare("SELECT * FROM bot_memories WHERE memory_id = ? AND bot_id = ? AND account_id = ?")
+            .prepare(`SELECT * FROM ${this.#tb} WHERE memory_id = ? AND bot_id = ? AND account_id = ?`)
             .get(memoryId, botId, accountId);
         return row ? mapBotRow(row) : null;
     }
@@ -199,7 +216,7 @@ export class BotMemoryStore {
             conditions.push("pinned = 1");
         }
         const where = conditions.join(" AND ");
-        const table = params.scope === "account" ? "account_memories" : "bot_memories";
+        const table = params.scope === "account" ? `${this.#ta}` : `${this.#tb}`;
         const countRow = this.#db
             .prepare(`SELECT COUNT(*) AS cnt FROM ${table} WHERE ${where}`)
             .get(...args);
@@ -252,13 +269,13 @@ export class BotMemoryStore {
             if (!existing && input.key) {
                 if (input.scope === "account") {
                     const row = this.#db
-                        .prepare("SELECT * FROM account_memories WHERE account_id = ? AND slot_key = ?")
+                        .prepare(`SELECT * FROM ${this.#ta} WHERE account_id = ? AND slot_key = ?`)
                         .get(input.accountId, input.key);
                     existing = row ? mapAccountRow(row) : null;
                 }
                 else {
                     const row = this.#db
-                        .prepare("SELECT * FROM bot_memories WHERE bot_id = ? AND account_id = ? AND slot_key = ?")
+                        .prepare(`SELECT * FROM ${this.#tb} WHERE bot_id = ? AND account_id = ? AND slot_key = ?`)
                         .get(input.botId, input.accountId, input.key);
                     existing = row ? mapBotRow(row) : null;
                 }
@@ -268,10 +285,10 @@ export class BotMemoryStore {
                 const normalized = normalizeForDedup(cleanedContent);
                 const candidates = input.scope === "account"
                     ? this.#db
-                        .prepare("SELECT * FROM account_memories WHERE account_id = ? ORDER BY updated_at DESC LIMIT 200")
+                        .prepare(`SELECT * FROM ${this.#ta} WHERE account_id = ? ORDER BY updated_at DESC LIMIT 200`)
                         .all(input.accountId).map(mapAccountRow)
                     : this.#db
-                        .prepare("SELECT * FROM bot_memories WHERE bot_id = ? AND account_id = ? ORDER BY updated_at DESC LIMIT 200")
+                        .prepare(`SELECT * FROM ${this.#tb} WHERE bot_id = ? AND account_id = ? ORDER BY updated_at DESC LIMIT 200`)
                         .all(input.botId, input.accountId).map(mapBotRow);
                 existing = candidates.find(c => normalizeForDedup(c.content) === normalized) ?? null;
             }
@@ -289,29 +306,29 @@ export class BotMemoryStore {
                 if (nextKey && nextKey !== existing.key) {
                     const conflict = input.scope === "account"
                         ? this.#db
-                            .prepare("SELECT * FROM account_memories WHERE account_id = ? AND slot_key = ? AND memory_id != ?")
+                            .prepare(`SELECT * FROM ${this.#ta} WHERE account_id = ? AND slot_key = ? AND memory_id != ?`)
                             .get(input.accountId, nextKey, existing.memoryId)
                         : this.#db
-                            .prepare("SELECT * FROM bot_memories WHERE bot_id = ? AND account_id = ? AND slot_key = ? AND memory_id != ?")
+                            .prepare(`SELECT * FROM ${this.#tb} WHERE bot_id = ? AND account_id = ? AND slot_key = ? AND memory_id != ?`)
                             .get(input.botId, input.accountId, nextKey, existing.memoryId);
                     if (conflict) {
                         if (input.actor === "ai" && conflict.locked === 1) {
                             throw new BotError("memory/locked", "target slot key belongs to a locked memory item");
                         }
                         if (input.scope === "account") {
-                            this.#db.prepare("DELETE FROM account_memories WHERE memory_id = ?").run(conflict.memory_id);
-                            this.#db.prepare("DELETE FROM account_memories_fts WHERE memory_id = ?").run(conflict.memory_id);
+                            this.#db.prepare(`DELETE FROM ${this.#ta} WHERE memory_id = ?`).run(conflict.memory_id);
+                            this.#db.prepare(`DELETE FROM ${this.#ta}_fts WHERE memory_id = ?`).run(conflict.memory_id);
                         }
                         else {
-                            this.#db.prepare("DELETE FROM bot_memories WHERE memory_id = ?").run(conflict.memory_id);
-                            this.#db.prepare("DELETE FROM bot_memories_fts WHERE memory_id = ?").run(conflict.memory_id);
+                            this.#db.prepare(`DELETE FROM ${this.#tb} WHERE memory_id = ?`).run(conflict.memory_id);
+                            this.#db.prepare(`DELETE FROM ${this.#tb}_fts WHERE memory_id = ?`).run(conflict.memory_id);
                         }
                     }
                 }
                 if (input.scope === "account") {
                     this.#db
                         .prepare(`
-              UPDATE account_memories
+              UPDATE ${this.#ta}
               SET category = ?, slot_key = ?, content = ?, tags_json = ?, pinned = ?, locked = ?, source = ?, confidence = ?, updated_at = ?
               WHERE memory_id = ? AND account_id = ?
             `)
@@ -321,7 +338,7 @@ export class BotMemoryStore {
                 else {
                     this.#db
                         .prepare(`
-              UPDATE bot_memories
+              UPDATE ${this.#tb}
               SET category = ?, slot_key = ?, content = ?, tags_json = ?, pinned = ?, locked = ?, source = ?, confidence = ?, updated_at = ?
               WHERE memory_id = ? AND bot_id = ? AND account_id = ?
             `)
@@ -339,8 +356,8 @@ export class BotMemoryStore {
             const memoryId = input.memoryId ?? `mem_${randomBytes(10).toString("base64url")}`;
             // Ensure requested memoryId doesn't belong to another account/bot!
             const idCollision = input.scope === "account"
-                ? this.#db.prepare("SELECT account_id FROM account_memories WHERE memory_id = ?").get(memoryId)
-                : this.#db.prepare("SELECT account_id FROM bot_memories WHERE memory_id = ?").get(memoryId);
+                ? this.#db.prepare(`SELECT account_id FROM ${this.#ta} WHERE memory_id = ?`).get(memoryId)
+                : this.#db.prepare(`SELECT account_id FROM ${this.#tb} WHERE memory_id = ?`).get(memoryId);
             if (idCollision) {
                 throw new BotError("permission/denied", "memoryId belongs to another scope");
             }
@@ -352,7 +369,7 @@ export class BotMemoryStore {
             if (input.scope === "account") {
                 this.#db
                     .prepare(`
-            INSERT INTO account_memories (
+            INSERT INTO ${this.#ta} (
               memory_id, account_id, category, slot_key, content, tags_json, pinned, locked, source, confidence, created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           `)
@@ -362,7 +379,7 @@ export class BotMemoryStore {
             else {
                 this.#db
                     .prepare(`
-            INSERT INTO bot_memories (
+            INSERT INTO ${this.#tb} (
               memory_id, bot_id, account_id, category, slot_key, content, tags_json, pinned, locked, source, confidence, created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           `)
@@ -384,15 +401,15 @@ export class BotMemoryStore {
             }
             if (params.scope === "account") {
                 this.#db
-                    .prepare("DELETE FROM account_memories WHERE memory_id = ? AND account_id = ?")
+                    .prepare(`DELETE FROM ${this.#ta} WHERE memory_id = ? AND account_id = ?`)
                     .run(params.memoryId, params.accountId);
-                this.#db.prepare("DELETE FROM account_memories_fts WHERE memory_id = ?").run(params.memoryId);
+                this.#db.prepare(`DELETE FROM ${this.#ta}_fts WHERE memory_id = ?`).run(params.memoryId);
             }
             else {
                 this.#db
-                    .prepare("DELETE FROM bot_memories WHERE memory_id = ? AND bot_id = ? AND account_id = ?")
+                    .prepare(`DELETE FROM ${this.#tb} WHERE memory_id = ? AND bot_id = ? AND account_id = ?`)
                     .run(params.memoryId, params.botId, params.accountId);
-                this.#db.prepare("DELETE FROM bot_memories_fts WHERE memory_id = ?").run(params.memoryId);
+                this.#db.prepare(`DELETE FROM ${this.#tb}_fts WHERE memory_id = ?`).run(params.memoryId);
             }
             return { deleted: true, previous: existing };
         });
@@ -402,14 +419,14 @@ export class BotMemoryStore {
             const includeLocked = params.includeLocked === true;
             if (params.scope === "account") {
                 const ids = this.#db
-                    .prepare(`SELECT memory_id FROM account_memories WHERE account_id = ?${includeLocked ? "" : " AND locked = 0"}`)
+                    .prepare(`SELECT memory_id FROM ${this.#ta} WHERE account_id = ?${includeLocked ? "" : " AND locked = 0"}`)
                     .all(params.accountId);
                 if (ids.length === 0)
                     return 0;
                 this.#db
-                    .prepare(`DELETE FROM account_memories WHERE account_id = ?${includeLocked ? "" : " AND locked = 0"}`)
+                    .prepare(`DELETE FROM ${this.#ta} WHERE account_id = ?${includeLocked ? "" : " AND locked = 0"}`)
                     .run(params.accountId);
-                const delFts = this.#db.prepare("DELETE FROM account_memories_fts WHERE memory_id = ?");
+                const delFts = this.#db.prepare(`DELETE FROM ${this.#ta}_fts WHERE memory_id = ?`);
                 for (const row of ids)
                     delFts.run(row.memory_id);
                 return ids.length;
@@ -417,14 +434,14 @@ export class BotMemoryStore {
             if (!params.botId)
                 throw new BotError("protocol/args-invalid", "botId required for bot memory scope");
             const ids = this.#db
-                .prepare(`SELECT memory_id FROM bot_memories WHERE bot_id = ? AND account_id = ?${includeLocked ? "" : " AND locked = 0"}`)
+                .prepare(`SELECT memory_id FROM ${this.#tb} WHERE bot_id = ? AND account_id = ?${includeLocked ? "" : " AND locked = 0"}`)
                 .all(params.botId, params.accountId);
             if (ids.length === 0)
                 return 0;
             this.#db
-                .prepare(`DELETE FROM bot_memories WHERE bot_id = ? AND account_id = ?${includeLocked ? "" : " AND locked = 0"}`)
+                .prepare(`DELETE FROM ${this.#tb} WHERE bot_id = ? AND account_id = ?${includeLocked ? "" : " AND locked = 0"}`)
                 .run(params.botId, params.accountId);
-            const delFts = this.#db.prepare("DELETE FROM bot_memories_fts WHERE memory_id = ?");
+            const delFts = this.#db.prepare(`DELETE FROM ${this.#tb}_fts WHERE memory_id = ?`);
             for (const row of ids)
                 delFts.run(row.memory_id);
             return ids.length;
@@ -441,8 +458,8 @@ export class BotMemoryStore {
             out.push(item);
         };
         const isAccount = params.scope === "account";
-        const table = isAccount ? "account_memories" : "bot_memories";
-        const ftsTable = isAccount ? "account_memories_fts" : "bot_memories_fts";
+        const table = isAccount ? `${this.#ta}` : `${this.#tb}`;
+        const ftsTable = isAccount ? `${this.#ta}_fts` : `${this.#tb}_fts`;
         // 1. Primary FTS5 trigram match for >=3 char tokens (handles English & Chinese substrings)
         const ftsQuery = buildFts5OrQuery(ftsTerms);
         if (ftsQuery) {
@@ -572,7 +589,7 @@ export class BotMemoryStore {
         const accountCoreCandidates = params.inheritAccountMemory
             ? this.#db
                 .prepare(`
-            SELECT * FROM account_memories
+            SELECT * FROM ${this.#ta}
             WHERE account_id = ? AND (pinned = 1 OR locked = 1 OR category IN ('profile', 'preference', 'rule'))
             ORDER BY pinned DESC, locked DESC, CASE category WHEN 'rule' THEN 0 WHEN 'profile' THEN 1 WHEN 'preference' THEN 2 ELSE 3 END, updated_at DESC
             LIMIT 40
@@ -581,7 +598,7 @@ export class BotMemoryStore {
             : [];
         const botCoreCandidates = this.#db
             .prepare(`
-        SELECT * FROM bot_memories
+        SELECT * FROM ${this.#tb}
         WHERE bot_id = ? AND account_id = ? AND (pinned = 1 OR locked = 1 OR category IN ('rule', 'profile', 'preference', 'workflow'))
         ORDER BY pinned DESC, locked DESC, CASE category WHEN 'rule' THEN 0 WHEN 'workflow' THEN 1 WHEN 'profile' THEN 2 ELSE 3 END, updated_at DESC
         LIMIT 40
@@ -649,12 +666,12 @@ export class BotMemoryStore {
     purgeBotMemories(botId, accountId) {
         return this.runTransaction(() => {
             const rows = this.#db
-                .prepare("SELECT memory_id FROM bot_memories WHERE bot_id = ? AND account_id = ?")
+                .prepare(`SELECT memory_id FROM ${this.#tb} WHERE bot_id = ? AND account_id = ?`)
                 .all(botId, accountId);
             if (rows.length === 0)
                 return 0;
-            this.#db.prepare("DELETE FROM bot_memories WHERE bot_id = ? AND account_id = ?").run(botId, accountId);
-            const delFts = this.#db.prepare("DELETE FROM bot_memories_fts WHERE memory_id = ?");
+            this.#db.prepare(`DELETE FROM ${this.#tb} WHERE bot_id = ? AND account_id = ?`).run(botId, accountId);
+            const delFts = this.#db.prepare(`DELETE FROM ${this.#tb}_fts WHERE memory_id = ?`);
             for (const row of rows)
                 delFts.run(row.memory_id);
             return rows.length;
@@ -664,15 +681,15 @@ export class BotMemoryStore {
     purgeAccountMemories(accountId) {
         return this.runTransaction(() => {
             const accRows = this.#db
-                .prepare("SELECT memory_id FROM account_memories WHERE account_id = ?")
+                .prepare(`SELECT memory_id FROM ${this.#ta} WHERE account_id = ?`)
                 .all(accountId);
             const botRows = this.#db
-                .prepare("SELECT memory_id FROM bot_memories WHERE account_id = ?")
+                .prepare(`SELECT memory_id FROM ${this.#tb} WHERE account_id = ?`)
                 .all(accountId);
-            this.#db.prepare("DELETE FROM account_memories WHERE account_id = ?").run(accountId);
-            this.#db.prepare("DELETE FROM bot_memories WHERE account_id = ?").run(accountId);
-            const delAccFts = this.#db.prepare("DELETE FROM account_memories_fts WHERE memory_id = ?");
-            const delBotFts = this.#db.prepare("DELETE FROM bot_memories_fts WHERE memory_id = ?");
+            this.#db.prepare(`DELETE FROM ${this.#ta} WHERE account_id = ?`).run(accountId);
+            this.#db.prepare(`DELETE FROM ${this.#tb} WHERE account_id = ?`).run(accountId);
+            const delAccFts = this.#db.prepare(`DELETE FROM ${this.#ta}_fts WHERE memory_id = ?`);
+            const delBotFts = this.#db.prepare(`DELETE FROM ${this.#tb}_fts WHERE memory_id = ?`);
             for (const r of accRows)
                 delAccFts.run(r.memory_id);
             for (const r of botRows)

@@ -16,7 +16,7 @@ import { Alert, Linking, Platform } from "react-native";
 import * as ExpoCrypto from "expo-crypto";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import { utf8 } from "@dsh-mobile/protocol";
+import { isPushEventId, utf8 } from "@dsh-mobile/protocol";
 
 import type { KeyValueStore } from "./contracts/storage.ts";
 import type { ApkUpdateBridge, AppBuildInfo } from "./contracts/update.ts";
@@ -63,6 +63,7 @@ import { platformSha256 } from "./agent/platform-verify.ts";
 import { createPlatformNotificationRuntime } from "./native/platform-notification-runtime.ts";
 import { resolvePlatformOrigin } from "./contracts/platform-transport.ts";
 import { PlatformBusinessStore } from "./store/platform-business.ts";
+import { PendingNotificationDeduplicator } from "./store/pending-correlation.ts";
 import { PlatformRecentSessions } from "./store/platform-recent.ts";
 import { stopAllNativeDevPreviews } from "./dev-preview/native.ts";
 import { stopAllNativeBotComputerStreams } from "./computer/native.ts";
@@ -71,6 +72,9 @@ import { allowsCachedHost, computerPresence, PlatformComputers } from "./store/p
 import { PlatformBackground } from "./store/platform-background.ts";
 import { PlatformPush } from "./store/platform-push.ts";
 import { BotCache } from "./store/bot-cache.ts";
+import { BotTaskSnapshotCache } from "./store/bot-task-cache.ts";
+import { TaskFileByteCache } from "./store/bot-task-files.ts";
+import { createExpoCacheOps } from "./preview/expo-cache.ts";
 import { BotStore } from "./store/bot-store.ts";
 import { BotAccountLibraryStore } from "./store/bot-account-library.ts";
 import type { PlatformHostPreferences } from "./store/platform-host-preferences.ts";
@@ -82,6 +86,9 @@ import { createNotificationSettings } from "./native/notification-settings.ts";
 import { resolveAppVersion } from "./version.ts";
 
 export const APP_PLATFORM = "android";
+
+/** Shared zero-content pending notification deduplicator across workbench and Bot task channels. */
+export const pendingNotificationDedup = new PendingNotificationDeduplicator();
 
 // Expo/Metro inlines EXPO_PUBLIC_* ONLY on direct dotted member references (`process.env.NAME`);
 // a dynamic `globalThis.process.env[name]` lookup is left untouched and would leave configured
@@ -108,6 +115,7 @@ async function readInstalledAppBuild(): Promise<AppBuildInfo | undefined> {
  * created/loaded from Android secure storage on first launch.
  */
 export async function createAppDependencies(): Promise<AppDependencies> {
+  pendingNotificationDedup.clearAll();
   const transport = createNativeTransport();
   const crypto = createNativeCrypto();
   const deviceIdentity = await crypto.ensureIdentity();
@@ -156,6 +164,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       const recent = new PlatformRecentSessions(platformStorage);
       const outbox = new PlatformOfflineOutbox(platformStorage);
       const localBotCache = new BotCache(platformStorage);
+      const localBotTaskCache = new BotTaskSnapshotCache(platformStorage);
       const publicWssTransport = createNativePublicWssTransport();
       const botTailnetTransport = createNativeBotTailnetTransport();
       const platformClient = createPlatformAccountClient({
@@ -171,6 +180,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         installedVersion: installedBuild && { versionName: installedBuild.versionName, versionCode: installedBuild.versionCode },
         onInvalidated: event => {
           if (!event.bindingOnly) {
+            pendingNotificationDedup.clearAll();
             notifications.setLogin(null);
             nativeLoginKey = null;
             platformPush?.invalidate();
@@ -178,6 +188,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
             platformBusiness?.invalidateConnections();
             void stopAllNativeBotComputerStreams();
             botStore?.invalidate();
+            if (!botStore) localBotTaskCache.setSession(null);
             botAccountLibrary?.invalidate();
             recent.setSession(null);
             outbox.setSession(null);
@@ -186,10 +197,13 @@ export async function createAppDependencies(): Promise<AppDependencies> {
           platformBusiness?.disconnect();
         },
         onLoginRetired: async () => {
+          pendingNotificationDedup.clearAll();
           if (platformPush?.invalidate() === false) throw new Error("Local push retirement failed");
           await recent.retireLogin();
           await outbox.retireLogin();
-          await (botStore ? botStore.retireLogin() : localBotCache.retireLogin());
+          await (botStore
+            ? botStore.retireLogin()
+            : Promise.all([localBotCache.retireLogin(), localBotTaskCache.retireLogin()]));
         },
         onRegistrationChanged: () => platformOverlay?.refresh(),
         onScopeRetired: async (scope) => {
@@ -206,6 +220,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       await recent.init(platformClient.getAuthorizedSession());
       await outbox.init(platformClient.getAuthorizedSession());
       await localBotCache.init(platformClient.getAuthorizedSession());
+      await localBotTaskCache.init(platformClient.getAuthorizedSession());
       platformOutbox = outbox;
       botCache = localBotCache;
       const localBotStore = new BotStore({
@@ -214,6 +229,8 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         publicTransport: publicWssTransport,
         pinnedTransport: botTailnetTransport,
         cache: localBotCache,
+        taskCache: localBotTaskCache,
+        taskFileCache: new TaskFileByteCache(createExpoCacheOps("task-files")),
         personalStorage: platformStorage,
         appearanceStorage: settingsStore,
         stopComputerStreams: () => { void stopAllNativeBotComputerStreams(); },
@@ -248,7 +265,10 @@ export async function createAppDependencies(): Promise<AppDependencies> {
           session.platformId, session.platformOrigin, session.accountId, session.loginSessionId,
           registration.registrationId, registration.epoch, session.deviceKeyFingerprint,
         ])))) : null;
-        if (nativeLoginKey !== null && next !== nativeLoginKey) platformPush?.invalidate();
+        if (nativeLoginKey !== null && next !== nativeLoginKey) {
+          platformPush?.invalidate();
+          pendingNotificationDedup.clearAll();
+        }
         nativeLoginKey = notifications.setLogin(next) ? next : null;
         platformPush?.schedule();
       };
@@ -273,7 +293,16 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         outbox,
         verifiedRegistration: computers.getRegistration,
         allowsReminder: (hostId, kind) => platformBackground?.allowsReminder(hostId, kind) ?? false,
-        onPendingReminderClosed: (hostId, eventId) => platformPush?.retireEvent(hostId, eventId),
+        onPendingReminderClosed: (hostId, reminderId, meta) => {
+          if (isPushEventId(reminderId)) platformPush?.retireEvent(hostId, reminderId);
+          if (meta?.sessionId && meta?.interactionKey) {
+            pendingNotificationDedup.markClosed({
+              hostId,
+              sessionId: meta.sessionId,
+              interactionKey: meta.interactionKey,
+            });
+          }
+        },
         onHostAccessChecked: result => computers.noteHostAccess(result),
         createDownloadSink: createTempDownloadSink,
         deleteDownloadFile: deleteTempFile,
@@ -284,7 +313,10 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       platformOverlay = new PlatformOverlay(platformClient, tailnet, {
         overlayRequired: workbench.getSnapshot(),
         onRegistrationChecked: registration => {
-          if (!registration) platformPush?.invalidate();
+          if (!registration) {
+            platformPush?.invalidate();
+            pendingNotificationDedup.clearAll();
+          }
           const previous = computers.getRegistration();
           computers.confirmRegistration(registration);
           localBotStore.confirmRegistration(registration);
@@ -292,6 +324,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
           if (previous && (registration?.registrationId !== previous.registrationId || registration.epoch !== previous.epoch)) {
             platformBackground?.invalidate();
             business.invalidateConnections();
+            pendingNotificationDedup.clearAll();
           }
           syncNativeLogin();
           recent.confirmRegistration(registration);
@@ -455,6 +488,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     ...(workbenchAvailability ? { workbenchAvailability } : {}),
     ...(platformBackground ? { platformBackground } : {}),
     ...(platformPush ? { platformPush } : {}),
+    pendingNotificationDedup,
     ...(botCache ? { botCache } : {}),
     ...(botStore ? { botStore } : {}),
     ...(botAccountLibrary ? { botAccountLibrary } : {}),

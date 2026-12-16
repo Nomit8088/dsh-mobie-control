@@ -1,5 +1,6 @@
 import { DEFAULT_BOT_ACCOUNT_PERMISSIONS, DEFAULT_BOT_ACCOUNT_QUOTAS, type AppBotsResponse, type BotAccountPermissions, type BotAccountPolicyStatus, type BotAccountQuotas, type BotAccountUsageItem, type BotApprovalStatus, type BotAuthEpoch, type BotConnectResponse, type BotLoginRevocation, type BotModelMetadata, type BotNodeCapabilitiesReport, type BotNodeControlAckRequest, type BotNodeControlDelivery, type BotNodeControlPollResponse, type BotNodeHttpChallenge, type BotNodePolicySnapshot, type BotNodePresence, type BotNodeProofPurpose, type BotNodeRegisterResponse, type BotNodeReportResponse, type BotNodeStatus, type BotNodeUsageReportResponse, type BotPersonalAppDirectory, type BotPersonalAvatar, type BotPersonalItem, type BotPersonalMutation, type BotPersonalNodeSyncRequest, type BotPersonalNodeSyncResponse, type BotPersonalState, type BotTransportKind } from '@dsh-mobile/protocol';
 import { PlatformBotGroups } from './platform-bot-groups.ts';
+import { PlatformBotSpaces } from './platform-bot-spaces.ts';
 import type { PlatformControl } from './platform-control.ts';
 import { type PlatformSigning } from './platform-signing.ts';
 import type { PlatformStore } from './platform-store.ts';
@@ -142,6 +143,7 @@ export declare class PlatformBotProofs {
 }
 export declare class PlatformBots {
     readonly groups: PlatformBotGroups;
+    readonly spaces: PlatformBotSpaces;
     private readonly store;
     private readonly control;
     private readonly signing?;
@@ -209,6 +211,8 @@ export declare class PlatformBots {
     projectLoginRevocation(now: number, accountId: string, loginSessionId: string, revokedAt?: number, parentOperationId?: string): void;
     loginRevocations(loginSessionId: string): BotLoginRevocation[];
     private sharedGroupCompatible;
+    /** Shared groups and spaces: a node that stopped reporting either must not receive a queued snapshot with its keys. */
+    private policyCompatible;
     private signOutboxDelivery;
     sharedGroupPollWait(nodeId: string, waitMs: number): number;
     private pendingRestriction;

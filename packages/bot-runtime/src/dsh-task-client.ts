@@ -1,8 +1,8 @@
 import { randomBytes, sign } from "node:crypto";
 import {
-  BotError, b64urlDecode, botTaskProofSigningBytes, checkPlatformWindow, parseBotTaskChallenge,
+  BotError, b64urlDecode, botTaskProofSigningBytes, checkPlatformWindow, isBotTaskReadMethod, parseBotTaskChallenge,
   parseBotTaskLeaseRequest, platformCanonicalJson, platformExact,
-  type BotTaskDirectoryRequest, type BotTaskMethod, type BotTaskOffer,
+  type BotErrorCode, type BotTaskDirectoryRequest, type BotTaskMethod, type BotTaskOffer,
 } from "@dsh-mobile/protocol";
 import { nodeSha256Hex, nodeVerifyEd25519, type Ed25519KeyPair } from "./admission.ts";
 import type { DshDialer, DshSocket } from "./dsh-transport.ts";
@@ -23,9 +23,137 @@ export interface DshTaskRequest {
   args: unknown;
 }
 
+/** Bridge errors a read-only method may report verbatim. Everything else stays `dsh/unavailable`. */
+const READ_PASSTHROUGH_CODES: ReadonlySet<string> = new Set<BotErrorCode>([
+  "file/conflict", "file/not-found", "file/too-large", "file/type-denied", "deliverable/invalid-range", "dsh/target-changed",
+  "transport/rate-limited",
+]);
+
+/** Read-method error mapping shared by single requests and sessions. `permission/denied` stays as reported. */
+function readResponseError(code: unknown): BotError {
+  if (code === "permission/denied") return new BotError("permission/denied");
+  if (typeof code === "string" && READ_PASSTHROUGH_CODES.has(code)) return new BotError(code as BotErrorCode);
+  return new BotError("dsh/unavailable");
+}
+
+/** One authenticated `/mobile/bot-v2` channel for a single read-only method. */
+export interface DshTaskSession {
+  /** Lease end (trusted node time). Renew before it is reached. */
+  readonly expiresAt: number;
+  readonly closed: boolean;
+  /** Send one `req` frame with a fresh id and wait for its `res`. Transport failures close the session. */
+  call(args: unknown, signal?: AbortSignal): Promise<unknown>;
+  close(): void;
+}
+
+/**
+ * Open one lease and one authenticated channel for a read-only method (`task/pending`, `task/export/*`) and keep it
+ * for several sequential requests. The Bridge rechecks the lease on every frame; the node re-runs the same
+ * authorization and trusted-time window checks before and after every call. Write methods never use sessions.
+ */
+export async function openDshTaskSession(options: Omit<DshTaskRequest, "args">): Promise<DshTaskSession> {
+  const { sync, nodeKeyPair, dial, authorize, method } = options;
+  if (!isBotTaskReadMethod(method)) throw new BotError("permission/denied");
+  const setupSignal = AbortSignal.any([options.signal, AbortSignal.timeout(25_000)]);
+  const check = (signal: AbortSignal) => { signal.throwIfAborted(); authorize(); };
+  check(setupSignal);
+  const { accountId, hostId, grantEpoch, ...scope } = options.request;
+  if (scope.purpose !== "task") throw new BotError("permission/denied");
+  const target = { accountId, hostId, grantEpoch };
+  const directory = (await sync.taskDirectory(target, setupSignal, () => check(setupSignal))).payload;
+  check(setupSignal);
+  const { tailnetEndpoint, tlsSpkiSha256B64, policyRevision } = directory;
+  const request = parseBotTaskLeaseRequest({ ...scope, ...target, tailnetEndpoint, tlsSpkiSha256B64, policyRevision, requestedCaps: [method] });
+  if (!request) throw new BotError("permission/denied");
+  if (!directory.capabilities.includes(method)) throw new BotError("capability/unavailable");
+  options.onDirectory?.(policyRevision, directory.capabilities);
+  const lease = await sync.issueTaskLease(request, setupSignal, () => check(setupSignal));
+  const { leaseId, purpose, taskId, requestedCaps, scopeDigest, issuedAt, expiresAt, ...binding } = lease.payload;
+  const { issuedAt: directoryStart, expiresAt: directoryEnd, ...expected } = directory;
+  if (!leaseId || purpose !== request.purpose || taskId !== request.taskId || scopeDigest !== request.scopeDigest
+    || requestedCaps.length !== 1 || requestedCaps[0] !== method || binding.nodeKeyFingerprint !== nodeKeyPair.fingerprint
+    || platformCanonicalJson(binding) !== platformCanonicalJson(expected)) throw new BotError("dsh/target-changed");
+  const current = (signal: AbortSignal) => {
+    check(signal);
+    const time = sync.getTrustedTime();
+    if (!checkPlatformWindow(directoryStart, directoryEnd, time).ok || !checkPlatformWindow(issuedAt, expiresAt, time).ok) {
+      throw new BotError("auth/invalid");
+    }
+  };
+  let socket: DshSocket | undefined;
+  let closed = false;
+  const close = () => { closed = true; socket?.close(); };
+  try {
+    current(setupSignal);
+    socket = await dial({ taskVersion: 2, tailnetEndpoint, tlsSpkiSha256B64 }, options.signal);
+    current(setupSignal);
+    const offer: BotTaskOffer = { t: "platform/task-offer", schemaVersion: 2, lease, connectionNonce: randomBytes(32).toString("base64url") };
+    const text = platformCanonicalJson(offer);
+    socket.send(text);
+    const challenge = parseBotTaskChallenge(JSON.parse(await socket.next(setupSignal)));
+    const digest = nodeSha256Hex(Buffer.from(text));
+    if (!challenge || !nodeVerifyEd25519(b64urlDecode(binding.hostPublicKey),
+      botTaskProofSigningBytes("host-proof", digest, challenge.nonce), b64urlDecode(challenge.hostProof))) throw new BotError("auth/invalid");
+    current(setupSignal);
+    const proof = sign(null, botTaskProofSigningBytes("bot-node-proof", digest, challenge.nonce), nodeKeyPair.privateKey);
+    socket.send(platformCanonicalJson({ t: "platform/task-hello", schemaVersion: 2, botNodeProof: proof.toString("base64url") }));
+    if (!platformExact(JSON.parse(await socket.next(setupSignal)), { t: t => t === "platform/task-accepted", schemaVersion: v => v === 2 })) {
+      throw new BotError("dsh/unavailable");
+    }
+    current(setupSignal);
+  } catch (error) {
+    close();
+    setupSignal.throwIfAborted();
+    throw error instanceof BotError ? error : new BotError("dsh/host-offline");
+  }
+  const open = socket;
+  let busy = false;
+  return {
+    expiresAt: Math.min(expiresAt, directoryEnd),
+    get closed() { return closed; },
+    close,
+    async call(rawArgs, callSignal) {
+      if (closed) throw new BotError("dsh/host-offline");
+      if (busy) throw new BotError("transport/rate-limited");
+      busy = true;
+      const signal = AbortSignal.any([options.signal, ...(callSignal ? [callSignal] : []), AbortSignal.timeout(25_000)]);
+      try {
+        current(signal);
+        const id = randomBytes(16).toString("hex");
+        const frame = platformCanonicalJson({ t: "req", id, method, args: rawArgs });
+        const { args } = JSON.parse(frame);
+        if (!args?.scope || nodeSha256Hex(Buffer.from(platformCanonicalJson(args.scope))) !== scopeDigest
+          || Object.hasOwn(args, "command") || args.taskId !== taskId) throw new BotError("permission/denied");
+        let response: { t?: unknown; id?: unknown; ok?: unknown; value?: unknown; error?: { code?: unknown } };
+        try {
+          open.send(frame);
+          response = JSON.parse(await open.next(signal));
+        } catch (error) {
+          close();
+          signal.throwIfAborted();
+          throw error instanceof BotError ? error : new BotError("dsh/host-offline");
+        }
+        current(signal);
+        if (response?.t !== "res" || response.id !== id || typeof response.ok !== "boolean") {
+          close();
+          throw new BotError("dsh/host-offline");
+        }
+        if (response.ok && Object.hasOwn(response, "value")) return response.value;
+        throw readResponseError(response.error?.code);
+      } catch (error) {
+        if (error instanceof BotError && error.code === "auth/invalid") close();
+        throw error;
+      } finally {
+        busy = false;
+      }
+    },
+  };
+}
+
 /** One lease, one authenticated channel, one RPC. A lost write response never triggers a resend. */
 export async function requestDshTask(options: DshTaskRequest): Promise<unknown> {
   const { sync, nodeKeyPair, dial, authorize, method } = options;
+  const readOnly = isBotTaskReadMethod(method);
   const signal = AbortSignal.any([options.signal, AbortSignal.timeout(25_000)]);
   const check = () => { signal.throwIfAborted(); authorize(); };
   check();
@@ -34,7 +162,9 @@ export async function requestDshTask(options: DshTaskRequest): Promise<unknown> 
   const frame = platformCanonicalJson({ t: "req", id, method, args: options.args });
   const { args } = JSON.parse(frame);
   if (!args?.scope || nodeSha256Hex(Buffer.from(platformCanonicalJson(args.scope))) !== scope.scopeDigest
-    || (scope.purpose === "task" ? args.command?.taskId !== scope.taskId : Object.hasOwn(args, "command"))) {
+    || (readOnly
+      ? (scope.purpose !== "task" || Object.hasOwn(args, "command") || args.taskId !== scope.taskId)
+      : (scope.purpose === "task" ? args.command?.taskId !== scope.taskId : Object.hasOwn(args, "command")))) {
     throw new BotError("permission/denied");
   }
   const target = { accountId, hostId, grantEpoch };
@@ -42,7 +172,10 @@ export async function requestDshTask(options: DshTaskRequest): Promise<unknown> 
   check();
   const { tailnetEndpoint, tlsSpkiSha256B64, policyRevision } = directory;
   const request = parseBotTaskLeaseRequest({ ...scope, ...target, tailnetEndpoint, tlsSpkiSha256B64, policyRevision, requestedCaps: [method] });
-  if (!request || !directory.capabilities.includes(method)) throw new BotError("permission/denied");
+  if (!request) throw new BotError("permission/denied");
+  if (!directory.capabilities.includes(method)) {
+    throw new BotError(readOnly ? "capability/unavailable" : "permission/denied");
+  }
   options.onDirectory?.(policyRevision, directory.capabilities);
   const lease = await sync.issueTaskLease(request, signal, check);
   const { leaseId, purpose, taskId, requestedCaps, scopeDigest, issuedAt, expiresAt, ...binding } = lease.payload;
@@ -93,9 +226,12 @@ export async function requestDshTask(options: DshTaskRequest): Promise<unknown> 
       sent = false;
       throw new BotError("transport/rate-limited");
     }
+    if (!response.ok && readOnly) throw readResponseError(response.error?.code);
     throw new BotError("dsh/unavailable");
   } catch (error) {
-    if (sent && method !== "task/discover" && method !== "task/status") throw new BotError("dsh/result-unknown");
+    if (sent && method !== "task/discover" && method !== "task/status" && !readOnly) {
+      throw new BotError("dsh/result-unknown");
+    }
     signal.throwIfAborted();
     throw error instanceof BotError ? error : new BotError("dsh/host-offline");
   } finally {

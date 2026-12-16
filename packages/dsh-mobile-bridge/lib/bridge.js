@@ -6,8 +6,9 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { mkdir } from "node:fs/promises";
-import { parsePublicPlatformOrigin, BRIDGE_CAPABILITIES, CAP_ATTACHMENT, CAP_DEVICE, CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE, CAP_SESSION_QUEUE, DEFAULT_LIMITS, DEFAULT_SNAPSHOT_MAX_BYTES } from "@dsh-mobile/protocol";
+import { parsePublicPlatformOrigin, BRIDGE_CAPABILITIES, CAP_ATTACHMENT, CAP_DEVICE, CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE, CAP_PENDING_INTERACTION_KEY, CAP_SESSION_QUEUE, DEFAULT_LIMITS, DEFAULT_SNAPSHOT_MAX_BYTES } from "@dsh-mobile/protocol";
 import { BridgeError, toWireError } from "@dsh-mobile/protocol";
+import { BOT_TASK_EXPORT_CHUNK_BYTES, isBotTaskReadMethod } from "@dsh-mobile/protocol";
 import { BOT_DSH_METHODS, isTailnetHost, makeResError, makeResOk, platformCanonicalJson } from "@dsh-mobile/protocol";
 import { CAP_NAS, NAS_LIMITS, parseNasTarget, parseNasReadRequest } from "@dsh-mobile/protocol";
 import { b64urlEncode, deriveHostId, newHostBootId, nowMs } from "@dsh-mobile/protocol";
@@ -36,6 +37,7 @@ import { DeviceToolChannel } from "./device-tools.js";
 import { DeviceControlChannel } from "./device-control.js";
 import { CAP_DEVICE_CONTROL_V2 } from "@dsh-mobile/protocol";
 import { FileService } from "./files.js";
+import { TaskExportService } from "./task-export.js";
 import { FilePreviewService } from "./file-preview.js";
 import { PendingManager } from "./pending.js";
 import { PendingFreshness } from "./pending-freshness.js";
@@ -58,6 +60,9 @@ import { botDshEndpointFor, BotDshTransport } from "./bot-dsh-transport.js";
 import { sha256Hex } from "./platform-http.js";
 import { PlatformPlane } from "./platform-plane.js";
 import { startEnvironmentSync } from "./platform-environments.js";
+import { startEnvironmentSetup } from "./platform-environment-setup.js";
+import { parseSetupMapping, previewSetup, statfsFreeBytes } from "./environment-setup-preview.js";
+import { unknownOccupancy } from "./environment-setup-host.js";
 import { startHostSkills } from "./platform-skills.js";
 import { resolveSkillLibraryConfig, startHostLibrary } from "./platform-skill-library.js";
 import { PlatformNasFiles } from "./platform-nas.js";
@@ -68,6 +73,27 @@ import { dispatchExtensionRpc } from "./bridge-rpc-extensions.js";
 import { ORGANIZATION_CAPS, PLATFORM_COLLECTION_METHODS, PLATFORM_SESSION_METHODS, PLATFORM_SHARED_METHODS, optionalBoolean, optionalNumber, optionalString, parseArchivedFilter, parseQueueAction, parseSendArgs, parseSettingsPatch, platformBusinessEndpointReport, platformBusinessError, preExecuteAdapter, requireString, } from "./bridge-rpc-helpers.js";
 export { preExecuteAdapter, platformBusinessEndpointReport };
 const validTaskId = (v) => typeof v === "string" && /^[\w.:@+-]{1,256}$/.test(v);
+/**
+ * Code for a read target that no longer exists (unbound, archived, moved out of its workspace, read window over).
+ * It must not read as a revocation on the node, which would evict the task and revoke its snapshots.
+ */
+const TASK_READ_TARGET_GONE = "dsh/target-changed";
+/** Exact argument keys (sorted) for the read-only `/mobile/bot-v2` methods. */
+const TASK_READ_ARG_KEYS = {
+    "task/pending": "bindingRevision,scope,sessionId,taskId",
+    "task/export/list": "bindingRevision,scope,sessionId,taskId",
+    "task/export/chunk": "bindingRevision,length,offset,scope,sessionId,source,sourceVersion,taskId",
+};
+const isExportSource = (v) => {
+    if (!v || typeof v !== "object" || Array.isArray(v))
+        return false;
+    const proto = Object.getPrototypeOf(v);
+    if (proto !== Object.prototype && proto !== null)
+        return false;
+    const s = v;
+    return Object.keys(s).sort().join(",") === "index,seq"
+        && [s.seq, s.index].every(n => typeof n === "number" && Number.isSafeInteger(n) && n >= 0);
+};
 /** Short-lived context buffers for one authenticated actor, task and command. Never persisted.
  * Quotas are charged to the (accountId, nodeId) pair, so other session, device or Bot fields cannot multiply them.
  * One pair holds at most a quarter of the global count, so it takes four pairs to fill the Bridge.
@@ -164,6 +190,7 @@ export class Bridge {
     titleSummaries;
     attachments;
     files;
+    taskExports;
     filePreviews;
     deviceTools;
     deviceControl;
@@ -178,6 +205,7 @@ export class Bridge {
     transport;
     platformPlane;
     stopEnvironmentSync;
+    stopEnvironmentSetup;
     stopHostSkills;
     nas;
     admin;
@@ -206,10 +234,12 @@ export class Bridge {
     taskCommands;
     taskContexts = new Map();
     taskInventory;
+    taskBindingVerifier;
     cordisTaskHost;
     constructor(ctx, config, platformTest, inventory, taskCommands) {
         this.taskCommands = taskCommands;
         this.taskInventory = inventory;
+        this.taskBindingVerifier = platformTest?.taskBindingVerifier;
         this.platformTest = platformTest;
         this.ctx = ctx;
         this.goals = new GoalService(ctx, ctx.sessionController);
@@ -594,6 +624,14 @@ export class Bridge {
         this.platformPlane = platformPlane;
         if (platformPlane && this.config.platformControlEnabled !== false && this.config.platformEnvironmentFile) {
             this.stopEnvironmentSync = startEnvironmentSync(platformPlane.environmentChannel(), this.config.platformEnvironmentFile, id => this.requireWorkspaces().pathFor(id));
+            // P8 preview only: no executor, toolbox or occupancy holder is wired, so approved runs stay untouched.
+            if (this.config.platformEnvironmentSetupPreview === true) {
+                this.stopEnvironmentSetup = startEnvironmentSetup(platformPlane.environmentChannel(), {
+                    mappingFile: this.config.platformEnvironmentFile, parseMapping: parseSetupMapping, preview: previewSetup,
+                    workspaces: { pathFor: id => this.requireWorkspaces().pathFor(id) }, occupancy: unknownOccupancy,
+                    host: { freeBytes: statfsFreeBytes },
+                });
+            }
         }
         // Personal library mode replaces the provider and the edit copies. Off: the original path below, unchanged.
         const skillLibrary = platformPlane && this.config.platformControlEnabled !== false
@@ -956,6 +994,7 @@ export class Bridge {
             }
             provider = await this.bindProviderOnce();
         }
+        const { taskBindingVerifier: _taskBindingVerifier, ...planeTest } = this.platformTest ?? {};
         const plane = new PlatformPlane({
             hostId: this.hostId,
             hostName: this.hostName,
@@ -968,9 +1007,11 @@ export class Bridge {
             log: (level, message) => this.log(level, message),
             ...(provider ? { provider } : {}),
             ...(this.config.platformProviderEnabled === true ? { rebindProvider: () => this.bindProviderOnce() } : {}),
-            ...this.platformTest,
+            ...planeTest,
             taskDiscovery: Boolean(this.taskInventory) || this.config.platformTaskDiscoveryEnabled === true || this.config.platformTaskWritesEnabled === true,
             taskWrites: (Boolean(this.taskCommands) && this.platformTest?.taskWrites === true) || this.config.platformTaskWritesEnabled === true,
+            taskInteractions: this.taskModeActive && this.pending !== undefined,
+            taskExports: this.taskModeActive && this.config.platformTaskExportsEnabled === true && this.files !== undefined,
             onRecipientRetired: (sessionId, accountId) => this.retireSessionRecipient(accountId, sessionId),
         });
         try {
@@ -1045,6 +1086,80 @@ export class Bridge {
         const lease = scope.taskLease?.payload;
         const args = frame.args;
         if (lease?.purpose === "task") {
+            if (isBotTaskReadMethod(frame.method)) {
+                const method = frame.method;
+                // Exports stay unreachable unless the operator opted in; the plane also refuses their leases.
+                if (method !== "task/pending" && this.config.platformTaskExportsEnabled !== true)
+                    throw new BridgeError("permission/denied");
+                if (lease.requestedCaps.length !== 1 || lease.requestedCaps[0] !== method
+                    || !args || typeof args !== "object" || Array.isArray(args)
+                    || (Object.getPrototypeOf(args) !== Object.prototype && Object.getPrototypeOf(args) !== null)
+                    || Object.keys(args).sort().join(",") !== TASK_READ_ARG_KEYS[method]) {
+                    throw new BridgeError("permission/denied");
+                }
+                let actor;
+                try {
+                    actor = taskActor(scope, args.scope);
+                }
+                catch {
+                    throw new BridgeError("permission/denied");
+                }
+                if (actor.accountId !== lease.accountId || actor.nodeId !== lease.nodeId
+                    || args.taskId !== lease.taskId || !validTaskId(args.sessionId)
+                    || typeof args.bindingRevision !== "number" || !Number.isSafeInteger(args.bindingRevision) || args.bindingRevision < 1) {
+                    throw new BridgeError("permission/denied");
+                }
+                const taskId = lease.taskId, sessionId = args.sessionId;
+                // Read methods use the read-only binding gate: it outlives the execution/route expiry, and it separates a
+                // definite authority failure (permission/denied) from a target that no longer exists (non-destructive).
+                const requireReadable = () => {
+                    const state = this.cordisTaskHost
+                        ? this.cordisTaskHost.taskSessionReadState(actor, taskId, sessionId)
+                        : this.taskBindingVerifier?.(actor, taskId, sessionId) === true ? "readable" : "denied";
+                    if (state === "readable")
+                        return;
+                    if (state === "gone")
+                        throw new BridgeError(TASK_READ_TARGET_GONE);
+                    if (state === "unavailable")
+                        throw new BridgeError("authority/unavailable");
+                    throw new BridgeError("permission/denied");
+                };
+                requireReadable();
+                if (method === "task/pending") {
+                    const value = this.requirePending().taskPendingHints(taskId, sessionId);
+                    scope.authorize();
+                    return makeResOk(frame.id, value);
+                }
+                // Every host step re-checks the connection and the task binding, so revocation stops a copy mid-way.
+                const fileScope = {
+                    deviceId: String(actor.deviceId),
+                    bindingId: "task:" + taskId,
+                    authorize: (target) => {
+                        if (target !== sessionId)
+                            throw new BridgeError("permission/denied");
+                        scope.authorize();
+                        requireReadable();
+                    },
+                };
+                const exports = this.requireTaskExports();
+                let value;
+                if (method === "task/export/list") {
+                    value = await exports.list(fileScope, { taskId, sessionId });
+                }
+                else {
+                    const { source, sourceVersion, offset, length } = args;
+                    if (!isExportSource(source) || typeof sourceVersion !== "string" || sourceVersion.length < 1 || sourceVersion.length > 256
+                        || /[\u0000-\u001f]/.test(sourceVersion)
+                        || typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0
+                        || typeof length !== "number" || !Number.isSafeInteger(length) || length < 1 || length > BOT_TASK_EXPORT_CHUNK_BYTES) {
+                        throw new BridgeError("permission/denied");
+                    }
+                    value = await exports.chunk(fileScope, scope.connectionId ?? "task:" + taskId, { sessionId, source, sourceVersion, offset, length });
+                }
+                scope.authorize();
+                requireReadable();
+                return makeResOk(frame.id, value);
+            }
             const commands = this.activeTaskCommands;
             if (scope.taskWrites !== true || !commands)
                 throw new BridgeError("permission/denied");
@@ -2017,7 +2132,7 @@ export class Bridge {
         if (!shared && this.canListSessionReferences(context) && this.sessionReferences.available)
             base.push(CAP_SESSION_REFERENCES);
         const allowed = shared ? base.filter((cap) => PLATFORM_SHARED_METHODS.has(cap) || [CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE,
-            CAP_SESSION_QUEUE, CAP_SESSION_ATTACHMENT, CAP_NOTIFICATION_SUBSCRIBE, CAP_NOTIFICATION_PENDING, CAP_PLUGIN_INTERACTIONS, CAP_ATTACHMENT,
+            CAP_SESSION_QUEUE, CAP_SESSION_ATTACHMENT, CAP_NOTIFICATION_SUBSCRIBE, CAP_NOTIFICATION_PENDING, CAP_PENDING_INTERACTION_KEY, CAP_PLUGIN_INTERACTIONS, CAP_ATTACHMENT,
             ...SCHEDULE_CAPABILITIES].includes(cap)) : base;
         const nasCaps = this.nas.configured && this.config.platformControlEnabled !== false ? [CAP_NAS] : [];
         return [...new Set([CAP_PLATFORM_SESSION_ACCESS, ...(this.push?.available ? [PUSH_CAPABILITY] : []), ...nasCaps, ...allowed])]
@@ -2448,6 +2563,13 @@ export class Bridge {
             throw new BridgeError("file/unavailable");
         return this.files;
     }
+    /** One export service per FileService, so the bounded digest cache survives across chunk requests. */
+    requireTaskExports() {
+        const files = this.requireFiles();
+        if (this.taskExports?.files !== files)
+            this.taskExports = new TaskExportService(files);
+        return this.taskExports;
+    }
     requireDeviceTools() {
         if (this.deviceTools === undefined)
             throw new BridgeError("device/unavailable");
@@ -2632,6 +2754,7 @@ export class Bridge {
         this.pendingFreshness?.disconnect();
         this.push?.dispose();
         const environmentsStopped = this.stopEnvironmentSync?.();
+        const setupStopped = this.stopEnvironmentSetup?.();
         const skillsStopped = this.stopHostSkills?.().catch(() => undefined);
         this.deviceControl?.dispose();
         this.pending?.dispose();
@@ -2641,6 +2764,7 @@ export class Bridge {
         // finishes and the authority file is fsynced per commit (nothing buffered),
         // then (4) the listeners/transport are closed last.
         await environmentsStopped;
+        await setupStopped;
         await skillsStopped;
         await this.platformPlane?.stop().catch(() => undefined);
         this.platformPlane = undefined;

@@ -102,6 +102,7 @@ export const BRIDGE_CAPABILITIES = [
     "session/assistantStream",
     "attachment",
     "pending/list",
+    "pending/interaction-key",
     "approval",
     "question",
     /** Deliverable file preview/download surface (protocol §5.11). */
@@ -115,6 +116,8 @@ export const BRIDGE_CAPABILITIES = [
 export const CAP_SESSION_GOAL_GET = "session/goal/get";
 export const CAP_SESSION_GOAL_UPDATE = "session/goal/update";
 export const CAP_ATTACHMENT = "attachment";
+/** Optional capability: Bridge emits stable non-reusable `interactionKey` on pending frames/items for cross-channel correlation. */
+export const CAP_PENDING_INTERACTION_KEY = "pending/interaction-key";
 /** Capability bit gating the deliverable file read surface (protocol §5.11). */
 export const CAP_FILE = "file";
 /** Optional bounded Office PDF and declared-document resource extensions. */

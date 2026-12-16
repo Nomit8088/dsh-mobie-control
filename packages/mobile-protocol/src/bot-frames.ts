@@ -248,6 +248,12 @@ export interface BotTurnSendArgs {
   readonly threadId?: string;
   readonly attachments?: readonly BotAttachmentRef[];
   readonly modelOverride?: string;
+  /**
+   * P7: space the user explicitly addressed with this message (App selection, never model output).
+   * Only valid on sessions that negotiated `bot/v1/spaces`. On an empty unbound topic the node binds
+   * the topic to it; otherwise a space other than the primary one runs in a temporary context.
+   */
+  readonly spaceTarget?: string;
 }
 
 export interface BotTurnCancelArgs {
@@ -368,9 +374,11 @@ export interface BotDeliverableReadArgs {
   readonly length?: number;
 }
 
-import { BOT_CAP_TASKS, BOT_CAP_TASKS_EXECUTE, TASK_RPC_METHODS, isTaskRpcMethod, checkTaskArgs, type TaskRpcArgsMap } from "./bot-tasks.ts";
+import { BOT_CAP_SPACES, BOT_SPACE_RPC_METHODS, isBotSpaceId, isBotSpaceRpcMethod, isBotTurnSpaceRoute, parseBotSpaceRpcArgs, type BotSpaceRpcArgsMap, type BotTurnSpaceRoute } from "./bot-spaces.ts";
+import { BOT_CAP_KNOWLEDGE, BOT_KNOWLEDGE_RPC_METHODS, isBotKnowledgeRpcMethod, parseBotKnowledgeRpcArgs, type BotKnowledgeRpcArgsMap } from "./bot-knowledge.ts";
+import { BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_FILES, BOT_CAP_TASK_QUEUE, BOT_CAP_TASKS_EXECUTE, TASK_RPC_METHODS, isTaskRpcMethod, checkTaskArgs, type TaskRpcArgsMap } from "./bot-tasks.ts";
 
-export interface BotRpcArgsMap extends BotGroupRpcArgsMap, TaskRpcArgsMap {
+export interface BotRpcArgsMap extends BotGroupRpcArgsMap, TaskRpcArgsMap, BotSpaceRpcArgsMap, BotKnowledgeRpcArgsMap {
   "bot/turn/send": BotTurnSendArgs;
   "bot/turn/cancel": BotTurnCancelArgs;
   "bot/turn/subscribe": BotTurnSubscribeArgs;
@@ -478,6 +486,8 @@ export const BOT_RPC_METHODS: readonly BotRpcMethod[] = [
   "bot/attachment/abort",
   "bot/deliverable/read",
   ...BOT_GROUP_RPC_METHODS,
+  ...BOT_SPACE_RPC_METHODS,
+  ...BOT_KNOWLEDGE_RPC_METHODS,
 ] as const;
 
 export type BotReqFrame<M extends BotRpcMethod = BotRpcMethod> = M extends BotRpcMethod
@@ -501,6 +511,8 @@ export interface BotTurnStartedFrame {
   readonly seq: number;
   readonly model: string;
   readonly startedAt: number;
+  /** P7: route of a single-Bot turn, only on sessions that negotiated `bot/v1/spaces`. */
+  readonly space?: BotTurnSpaceRoute;
 }
 
 export interface BotTurnDeltaFrame {
@@ -948,7 +960,8 @@ const checkBotContextV1: Check = v => {
     gitlabConnection,
     cteamConnection,
     obsidianConnection,
-    dshDispatch, tasks, tasksExecute,
+    dshDispatch, tasks, tasksView, taskInteractions, taskFiles, taskQueue, tasksExecute,
+    spaces, knowledge,
     computer,
     chatFeatures,
     turnStatus,
@@ -975,8 +988,14 @@ const checkBotContextV1: Check = v => {
   if (Object.hasOwn(v, "cteamConnection") && (cteamConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_CTEAM_CONNECTION))) return false;
   if (Object.hasOwn(v, "obsidianConnection") && (obsidianConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_OBSIDIAN_CONNECTION))) return false;
   if (Object.hasOwn(v, "tasks") && (tasks !== true || !context.negotiatedCaps.includes(BOT_CAP_TASKS) || !managedSkillSpaceId || dshDispatch !== true)) return false;
+  if (Object.hasOwn(v, "tasksView") && (tasksView !== true || !context.negotiatedCaps.includes(BOT_CAP_TASKS_VIEW) || tasks !== true || !managedSkillSpaceId || dshDispatch !== true)) return false;
+  if (Object.hasOwn(v, "taskInteractions") && (taskInteractions !== true || !context.negotiatedCaps.includes(BOT_CAP_TASK_INTERACTIONS) || tasksView !== true || tasks !== true || !managedSkillSpaceId || dshDispatch !== true)) return false;
+  if (Object.hasOwn(v, "taskFiles") && (taskFiles !== true || !context.negotiatedCaps.includes(BOT_CAP_TASK_FILES) || tasksView !== true || tasks !== true || !managedSkillSpaceId || dshDispatch !== true)) return false;
+  if (Object.hasOwn(v, "taskQueue") && (taskQueue !== true || !context.negotiatedCaps.includes(BOT_CAP_TASK_QUEUE) || tasksView !== true || tasks !== true || !managedSkillSpaceId || dshDispatch !== true)) return false;
   if (Object.hasOwn(v, "tasksExecute") && (tasksExecute !== true || !context.negotiatedCaps.includes(BOT_CAP_TASKS_EXECUTE) || tasks !== true || !managedSkillSpaceId || dshDispatch !== true)) return false;
   if (Object.hasOwn(v, "dshDispatch") && (dshDispatch !== true || !context.negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH))) return false;
+  if (Object.hasOwn(v, "spaces") && (spaces !== true || !context.negotiatedCaps.includes(BOT_CAP_SPACES))) return false;
+  if (Object.hasOwn(v, "knowledge") && (knowledge !== true || spaces !== true || !context.negotiatedCaps.includes(BOT_CAP_KNOWLEDGE))) return false;
   if (Object.hasOwn(v, "computer") && (!context.negotiatedCaps.includes(BOT_CAP_COMPUTER) || !isBotComputerContext(computer))) return false;
   if (Object.hasOwn(v, "turnStatus") && (turnStatus !== true || !context.negotiatedCaps.includes(BOT_CAP_TURN_STATUS))) return false;
   if (Object.hasOwn(v, "recentHistory") && (recentHistory !== true || !context.negotiatedCaps.includes(BOT_CAP_RECENT_HISTORY))) return false;
@@ -1173,6 +1192,16 @@ export function parseBotRpcArgs(method: BotRpcMethod, rawArgs: unknown): unknown
     if (!checkTaskArgs(method, args)) throw new BotError("protocol/args-invalid");
     return args;
   }
+  if (isBotSpaceRpcMethod(method)) {
+    const parsed = parseBotSpaceRpcArgs(method, args);
+    if (!parsed) throw new BotError("protocol/args-invalid", `invalid ${method} args`);
+    return parsed;
+  }
+  if (isBotKnowledgeRpcMethod(method)) {
+    const parsed = parseBotKnowledgeRpcArgs(method, args);
+    if (!parsed) throw new BotError("protocol/args-invalid", `invalid ${method} args`);
+    return parsed;
+  }
   if (isBotGroupRpcMethod(method)) {
     const parsed = parseBotGroupRpcArgs(method, args);
     if (!parsed) throw new BotError("protocol/args-invalid", `invalid ${method} args`);
@@ -1181,7 +1210,7 @@ export function parseBotRpcArgs(method: BotRpcMethod, rawArgs: unknown): unknown
 
   switch (method) {
     case "bot/turn/send": {
-      if (!checkOptionalKeys(args, ["requestId", "text", "threadId", "attachments", "modelOverride"])) {
+      if (!checkOptionalKeys(args, ["requestId", "text", "threadId", "attachments", "modelOverride", "spaceTarget"])) {
         throw new BotError("protocol/args-invalid", "unexpected field in bot/turn/send");
       }
       if (typeof args.requestId !== "string" || !ID_TOKEN_RE.test(args.requestId)) {
@@ -1198,6 +1227,10 @@ export function parseBotRpcArgs(method: BotRpcMethod, rawArgs: unknown): unknown
         !checkArray<BotAttachmentRef>(checkBotAttachmentRef, a => a.attachmentId, 16)(args.attachments)
       ) {
         throw new BotError("protocol/args-invalid", "invalid attachments");
+      }
+      if (args.spaceTarget !== undefined && (!isBotSpaceId(args.spaceTarget) || args.threadId === undefined
+          || (args.threadId as string).startsWith("group:"))) {
+        throw new BotError("protocol/args-invalid", "invalid spaceTarget");
       }
       if (args.text.trim().length === 0 && (!args.attachments || (args.attachments as unknown[]).length === 0)) {
         throw new BotError("protocol/args-invalid", "turn requires non-empty text or attachments");
@@ -1876,6 +1909,7 @@ export function parseBotServerFrame(
           seq: positiveInt,
           model: isModelId,
           startedAt: platformInteger,
+          ...(Object.hasOwn(snap, "space") ? { space: isBotTurnSpaceRoute } : {}),
         })
       ) {
         throw new BotError("protocol/bad-frame", "invalid bot/turn/started frame");

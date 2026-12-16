@@ -288,7 +288,8 @@ export function parsePending(value: unknown): PendingItem | null {
   const row = businessRecord(value);
   if (!row || typeof row.sessionId !== "string" || !row.sessionId || typeof row.pendingId !== "string" || !row.pendingId
     || typeof row.agentId !== "string" || typeof row.answerable !== "boolean" || !Number.isSafeInteger(row.createdAt)
-    || (row.expiresAt !== undefined && !Number.isSafeInteger(row.expiresAt))) return null;
+    || (row.expiresAt !== undefined && !Number.isSafeInteger(row.expiresAt))
+    || (row.interactionKey !== undefined && (typeof row.interactionKey !== "string" || row.interactionKey.trim().length === 0))) return null;
   if (row.kind === "approval" && typeof row.toolName === "string" && [row.callId, row.commandText, row.diffText, row.reason, row.displayReason].every((text) => text === undefined || typeof text === "string")) {
     return row as unknown as PendingItem;
   }

@@ -18,6 +18,7 @@
  *  - `maxInFlight` is defined but enforced nowhere in the transport, so this
  *    service keeps its own per-connection window cap.
  */
+import { realpath } from "node:fs/promises";
 import {
   BridgeError,
   DEFAULT_LIMITS,
@@ -83,6 +84,11 @@ export interface FileServiceOptions {
   limits?: Partial<FileLimits>;
   /** Diagnostics only: coordinates and byte counts, never payload bytes or full paths. */
   log?: (level: "info" | "warn" | "error", message: string) => void;
+  /**
+   * Canonical (symlink-free) form of a host process path, used for export containment. Defaults to
+   * `fs.promises.realpath`, matching the local DSH fs backend whose process paths are host paths.
+   */
+  realpath?: (path: string) => Promise<string>;
 }
 
 /** Mirrors `dsh-fs-local`'s binary heuristic: a NUL in the leading sample ⇒ binary. */
@@ -97,6 +103,18 @@ interface ResolvedDeclaration {
   callId: string;
   index: number;
   seq: number;
+}
+
+/** One declaration resolved once (see {@link FileService.declaredTarget}); `info` is absent when the file no longer stats. */
+export interface DeclaredTarget {
+  target: FsTargetLike;
+  /** Host display (process) path. Host-local only; never sent to a Bot node. */
+  path: string;
+  workspaceRoot?: string;
+  /** Host display path of the resolved workspace root. */
+  rootPath?: string;
+  inWorkspace?: boolean;
+  info?: FsInfoLike;
 }
 
 /** FIFO semaphore keyed by connection id; the window cap is a resource guard, not a security invariant. */
@@ -166,6 +184,7 @@ export class FileService {
   private readonly sessions: SessionService;
   private readonly limits: FileLimits;
   private readonly log: FileServiceOptions["log"];
+  private readonly realpathFn: (path: string) => Promise<string>;
   private readonly windows: WindowSemaphore;
   /** Each queued or running read owns a distinct abort handle, even for the same coordinates. */
   private readonly activeReads = new Set<{ connectionKey: string; sessionId: string; target: DeliverableTarget; controller: AbortController; guarded: boolean }>();
@@ -181,6 +200,7 @@ export class FileService {
       listMaxItems: options.limits?.listMaxItems ?? DEFAULT_LIMITS.fileListMaxItems,
     };
     this.log = options.log;
+    this.realpathFn = options.realpath ?? ((path) => realpath(path));
     this.available = true;
     this.windows = new WindowSemaphore(this.limits.maxInFlight);
   }
@@ -193,6 +213,101 @@ export class FileService {
     const maxItems = clampInt(args.maxItems ?? this.limits.listMaxItems, 1, this.limits.listMaxItems, "maxItems");
     const workspaceRoot = await this.workspaceRootOf(sessionId);
     check();
+    const { byPath, truncated } = await this.scanDeclarations(sessionId, maxItems, args.turnWindow, check);
+    const items: FileListItem[] = [];
+    for (const declaration of byPath.values()) {
+      const item = await this.itemFor(scope, sessionId, declaration);
+      check();
+      items.push(item);
+    }
+    return { sessionId, ...(workspaceRoot === undefined ? {} : { workspaceRoot }), items, truncated };
+  }
+
+  /**
+   * Newest declarations (one per path) resolved against ONE workspace-root lookup, without kind sampling.
+   * For callers that classify files themselves (task export). Host failures leave `resolved` undefined;
+   * authority failures from `scope.authorize` still throw.
+   */
+  async declaredTargets(scope: FileScope, args: { sessionId: string; maxItems: number }): Promise<{
+    workspaceRoot?: string;
+    /** Host display path of the resolved workspace root. */
+    rootPath?: string;
+    items: Array<{ seq: number; index: number; declaredPath: string; resolved?: DeclaredTarget }>;
+    truncated: boolean;
+  }> {
+    assertFileScope(scope);
+    const sessionId = args.sessionId;
+    const check = () => scope.authorize?.(sessionId);
+    check();
+    const maxItems = clampInt(args.maxItems, 1, this.limits.listMaxItems, "maxItems");
+    const workspaceRoot = await this.workspaceRootOf(sessionId);
+    check();
+    const { byPath, truncated } = await this.scanDeclarations(sessionId, maxItems, undefined, check);
+    const rootTarget = await this.rootTargetOf(workspaceRoot);
+    check();
+    const items: Array<{ seq: number; index: number; declaredPath: string; resolved?: DeclaredTarget }> = [];
+    for (const declaration of byPath.values()) {
+      let resolved: DeclaredTarget | undefined;
+      try {
+        resolved = await this.resolveWithRoot(declaration.path, workspaceRoot, rootTarget, check);
+      } catch {
+        check();
+      }
+      check();
+      items.push({ seq: declaration.seq, index: declaration.index, declaredPath: declaration.path, ...(resolved ? { resolved } : {}) });
+    }
+    return {
+      ...(workspaceRoot === undefined ? {} : { workspaceRoot }),
+      ...(rootTarget === undefined ? {} : { rootPath: this.fs.processPath(rootTarget) }),
+      items,
+      truncated,
+    };
+  }
+
+  /**
+   * Resolve one persisted declaration once: target, host display path, workspace root, containment and stat.
+   * A missing declaration throws `file/not-found`; a missing file returns without `info`.
+   */
+  async declaredTarget(scope: FileScope, args: { sessionId: string; target: DeliverableTarget }, signal?: AbortSignal): Promise<DeclaredTarget & { declaredPath: string }> {
+    assertFileScope(scope);
+    const check = () => {
+      signal?.throwIfAborted();
+      scope.authorize?.(args.sessionId);
+    };
+    check();
+    const declaration = await this.declarationAt(args.sessionId, args.target);
+    check();
+    const workspaceRoot = await this.workspaceRootOf(args.sessionId);
+    check();
+    const rootTarget = await this.rootTargetOf(workspaceRoot, signal);
+    check();
+    return { ...(await this.resolveWithRoot(declaration.path, workspaceRoot, rootTarget, check, signal)), declaredPath: declaration.path };
+  }
+
+  /** Raw host window for a target obtained from {@link declaredTarget}; callers pin the version themselves. */
+  readWindow(target: FsTargetLike, range: { offset: number; length: number }, signal?: AbortSignal): Promise<Uint8Array> {
+    return this.fs.readByteRange(target, range, signal);
+  }
+
+  /** Fresh host stat for a target obtained from {@link declaredTarget}. */
+  statTarget(target: FsTargetLike, signal?: AbortSignal): Promise<FsInfoLike | undefined> {
+    return this.fs.stat(target, signal);
+  }
+
+  /** Host display path (process path) of a resolved target. */
+  processPathOf(target: FsTargetLike): string {
+    return this.fs.processPath(target);
+  }
+
+  /** Canonical host path (symlinks resolved); throws when the path does not exist. */
+  realpathOf(path: string): Promise<string> {
+    return this.realpathFn(path);
+  }
+
+  private async scanDeclarations(sessionId: string, maxItems: number, turnWindow: number | undefined, check: () => void): Promise<{
+    byPath: Map<string, ResolvedDeclaration & { description?: string }>;
+    truncated: boolean;
+  }> {
     const byPath = new Map<string, ResolvedDeclaration & { description?: string }>();
     let truncated = false;
     let beforeSeq: number | undefined;
@@ -213,7 +328,7 @@ export class FileService {
         const { event } = value.records[index];
         if (event.type !== "deliverables/presented" || !isPresentedData(event.data)) continue;
         const { turn, callId, files } = event.data;
-        if (args.turnWindow !== undefined && turn < args.turnWindow) continue;
+        if (turnWindow !== undefined && turn < turnWindow) continue;
         for (const [fileIndex, file] of files.entries()) {
           if (!isPresentedFile(file) || byPath.has(file.path)) continue;
           // The limit only makes a complete scan partial if it omits another path.
@@ -227,13 +342,36 @@ export class FileService {
       if (!value.hasMore) break;
       beforeSeq = oldest;
     }
-    const items: FileListItem[] = [];
-    for (const declaration of byPath.values()) {
-      const item = await this.itemFor(scope, sessionId, declaration);
-      check();
-      items.push(item);
+    return { byPath, truncated };
+  }
+
+  private async rootTargetOf(workspaceRoot: string | undefined, signal?: AbortSignal): Promise<FsTargetLike | undefined> {
+    if (workspaceRoot === undefined) return undefined;
+    try {
+      return await this.fs.resolve(workspaceRoot, { signal });
+    } catch {
+      return undefined;
     }
-    return { sessionId, ...(workspaceRoot === undefined ? {} : { workspaceRoot }), items, truncated };
+  }
+
+  private async resolveWithRoot(
+    declaredPath: string, workspaceRoot: string | undefined, rootTarget: FsTargetLike | undefined, check: () => void, signal?: AbortSignal,
+  ): Promise<DeclaredTarget> {
+    // Same base rule as resolveDeclared: relative declarations resolve against the owning session's workspace.
+    const target = await this.fs.resolve(declaredPath, { cwd: workspaceRoot, signal });
+    check();
+    const path = this.fs.processPath(target);
+    const inWorkspace = rootTarget === undefined ? undefined : this.fs.contains(rootTarget, target);
+    const info = await this.fs.stat(target, signal);
+    check();
+    return {
+      target,
+      path,
+      ...(workspaceRoot === undefined ? {} : { workspaceRoot }),
+      ...(rootTarget === undefined ? {} : { rootPath: this.fs.processPath(rootTarget) }),
+      ...(inWorkspace === undefined ? {} : { inWorkspace }),
+      ...(info === undefined ? {} : { info }),
+    };
   }
 
   async stat(scope: FileScope, args: { sessionId: string; target: DeliverableTarget; expectedVersion?: string }): Promise<FileStatValue> {
@@ -357,6 +495,26 @@ export class FileService {
       if (read.connectionKey === connectionKey && read.sessionId === args.sessionId && read.target.seq === args.target.seq && read.target.index === args.target.index) read.controller.abort();
     }
     return {};
+  }
+
+  /**
+   * Run a caller-driven read under the same per-connection window cap and abort tracking as {@link read}:
+   * the signal aborts when the connection is released or the session retired.
+   */
+  async withReadSlot<T>(scope: FileScope, connectionKey: string, args: { sessionId: string; target: DeliverableTarget }, fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    assertFileScope(scope);
+    scope.authorize?.(args.sessionId);
+    const controller = new AbortController();
+    const operation = { connectionKey, sessionId: args.sessionId, target: args.target, controller, guarded: scope.authorize !== undefined };
+    this.activeReads.add(operation);
+    try {
+      return await this.windows.run(connectionKey, () => {
+        if (controller.signal.aborted) throw new BridgeError("file/cancelled");
+        return fn(controller.signal);
+      });
+    } finally {
+      this.activeReads.delete(operation);
+    }
   }
 
   /** Resolve only a persisted declaration; preview extensions reuse the same authority. */

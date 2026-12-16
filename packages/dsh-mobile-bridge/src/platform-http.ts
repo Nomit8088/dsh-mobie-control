@@ -18,6 +18,7 @@ import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import {
   CAP_RESOURCES_V1, ENVIRONMENT_HEADER, CAP_ENVIRONMENTS_V1, ENVIRONMENT_PATHS,
+  CAP_ENVIRONMENT_SETUP_V1, ENVIRONMENT_SETUP_HEADER, ENVIRONMENT_SETUP_PATHS,
   checkPlatformWindow,
   parsePlatformChallenge,
   type PlatformTime,
@@ -237,8 +238,9 @@ export async function signPlatformRequest(
 ): Promise<{ headers: Record<string, string>; body?: string }> {
   const bodyDigest = sha256Hex(platformCanonicalJson(input.payload));
   const environment = input.path === ENVIRONMENT_PATHS.plan || input.path === ENVIRONMENT_PATHS.report;
-  const capability = environment ? CAP_ENVIRONMENTS_V1 : CAP_RESOURCES_V1;
-  const header = environment ? ENVIRONMENT_HEADER : 'x-cetus-resources';
+  const setup = input.path === ENVIRONMENT_SETUP_PATHS.plan || input.path === ENVIRONMENT_SETUP_PATHS.report || input.path === ENVIRONMENT_SETUP_PATHS.evidence;
+  const capability = setup ? CAP_ENVIRONMENT_SETUP_V1 : environment ? CAP_ENVIRONMENTS_V1 : CAP_RESOURCES_V1;
+  const header = setup ? ENVIRONMENT_SETUP_HEADER : environment ? ENVIRONMENT_HEADER : 'x-cetus-resources';
   const resourceHeaders = input.resources ? { [header]: capability } : undefined;
   const challengeResponse = await transport.send({
     method: "POST",

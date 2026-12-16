@@ -1,4 +1,6 @@
 import { ENVIRONMENT_SCHEMA, ENVIRONMENT_TABLES } from "./platform-environment-schema.js";
+import { ENVIRONMENT_SETUP_COLUMNS, ENVIRONMENT_SETUP_SCHEMA } from "./platform-environment-setup-schema.js";
+import { BOT_SPACE_SCHEMA } from "./platform-bot-space-schema.js";
 import { existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -276,6 +278,14 @@ export class PlatformStore {
                 db.exec(SKILL_REMOVAL_SCHEMA);
             if (version < 24)
                 db.exec(ENVIRONMENT_SCHEMA);
+            // P8 setup runs are additive on v24 and v25 alike; the final schema number is assigned at integration.
+            db.exec(ENVIRONMENT_SETUP_SCHEMA);
+            const setupColumns = new Set(db.prepare('PRAGMA table_info(platform_environment_setup_runs)').all().map(row => row.name));
+            for (const [name, type] of ENVIRONMENT_SETUP_COLUMNS)
+                if (!setupColumns.has(name))
+                    db.exec(`ALTER TABLE platform_environment_setup_runs ADD COLUMN ${name} ${type}`);
+            // P7 space policy tables are additive on v24 and v25 alike; the final schema number is assigned at integration.
+            db.exec(BOT_SPACE_SCHEMA);
             if (version < VERSION)
                 db.exec(`PRAGMA user_version=${VERSION};`);
             this.issuer = meta.issuer;

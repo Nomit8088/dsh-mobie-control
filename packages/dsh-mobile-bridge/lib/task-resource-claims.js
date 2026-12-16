@@ -1,0 +1,223 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { realpathSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, relative, sep } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { isDeepStrictEqual } from 'node:util';
+const pause = (reason) => ({ state: 'paused', reason });
+const validId = (id) => typeof id === 'string' && /^[\w.:@+-]{1,256}$/.test(id);
+const digest = (body) => createHash('sha256').update(body).digest('hex');
+function canonical(resource) {
+    const { kind } = resource;
+    switch (kind) {
+        case 'directory':
+        case 'databaseFile':
+        case 'environment': {
+            if (!isAbsolute(resource.path))
+                break;
+            const path = realpathSync.native(resource.path);
+            const stat = statSync(path, { bigint: true });
+            if (kind === 'directory' ? stat.isDirectory() : stat.isFile() && stat.nlink === 1n) {
+                return { kind, path };
+            }
+            break;
+        }
+        case 'port':
+            if (Number.isInteger(resource.port) && resource.port > 0 && resource.port <= 65535) {
+                return { kind, port: resource.port };
+            }
+            break;
+        case 'database':
+        case 'service':
+        case 'dependency':
+            if (validId(resource.id))
+                return { kind, id: resource.id.toLowerCase() };
+    }
+    throw new Error('invalid host resource');
+}
+function normalize(request) {
+    const { owner, taskId, ownerRunId, resources } = request;
+    if (![owner, taskId, ownerRunId].every(validId) || !Array.isArray(resources) || !resources.length) {
+        throw new Error('invalid resource request');
+    }
+    const keys = Array.from(resources, resource => JSON.stringify(canonical(resource))).sort();
+    const ordered = keys.map(key => JSON.parse(key));
+    if (!ordered.some(r => r.kind === 'directory') || new Set(keys).size !== keys.length) {
+        throw new Error('incomplete or duplicate resources');
+    }
+    return { owner, taskId, ownerRunId, resources: ordered };
+}
+// Match both the canonical name and the object, including ancestors reached through mount aliases.
+function identities(claim) {
+    return claim.resources.map(resource => {
+        const files = [];
+        if ('path' in resource) {
+            let path = resource.path;
+            for (;;) {
+                const stat = statSync(path, { bigint: true });
+                if (!stat.ino)
+                    throw new Error('unknown file identity');
+                files.push(`${stat.dev}:${stat.ino}`);
+                const parent = dirname(path);
+                if (path === parent)
+                    break;
+                path = parent;
+            }
+        }
+        return files;
+    });
+}
+function contains(parent, child) {
+    const suffix = relative(parent.normalize().toLowerCase(), child.normalize().toLowerCase());
+    return !isAbsolute(suffix) && suffix !== '..' && !suffix.startsWith(`..${sep}`);
+}
+function overlaps(a, b, left, right) {
+    if ('path' in a && 'path' in b) {
+        return left.includes(right[0]) || right.includes(left[0]) || contains(a.path, b.path) || contains(b.path, a.path);
+    }
+    if ('port' in a && 'port' in b)
+        return a.port === b.port;
+    return 'id' in a && 'id' in b && a.kind === b.kind && a.id === b.id;
+}
+/** One durable file per host across all processes and owners. All claims are exclusive.
+ * A single row owns the whole set. Closing the connection or missing heartbeats never releases it. */
+export class TaskResourceClaims {
+    db;
+    hostId;
+    probe;
+    constructor(dbPath, hostId, probe) {
+        if (!validId(hostId) || !isAbsolute(dbPath))
+            throw new Error('invalid host ledger');
+        this.hostId = hostId;
+        this.probe = probe;
+        this.db = new DatabaseSync(dbPath);
+        try {
+            this.db.exec(`PRAGMA busy_timeout=500; PRAGMA synchronous=FULL;
+        CREATE TABLE IF NOT EXISTS task_resource_claims (
+          claim_id TEXT PRIMARY KEY, body TEXT NOT NULL, digest TEXT NOT NULL
+        ) STRICT`);
+        }
+        catch (error) {
+            this.db.close();
+            throw error;
+        }
+    }
+    close() { this.db.close(); }
+    /** For trusted recovery only. An unreadable ledger must not look empty. */
+    active() { return this.records().map(row => row.claim); }
+    records() {
+        return this.db.prepare('SELECT * FROM task_resource_claims ORDER BY claim_id').all().map(row => {
+            if (typeof row.body !== 'string' || digest(row.body) !== row.digest)
+                throw new Error('damaged claim');
+            const { claim, files } = JSON.parse(row.body);
+            if (claim.hostId !== this.hostId || claim.claimId !== row.claim_id || !validId(claim.claimId)
+                || !isDeepStrictEqual(claim, { ...normalize(claim), hostId: this.hostId, claimId: row.claim_id })
+                || !isDeepStrictEqual(files, identities(claim)))
+                throw new Error('unverified claim');
+            return { claim, files };
+        });
+    }
+    transaction(action) {
+        try {
+            this.db.exec('BEGIN IMMEDIATE');
+        }
+        catch {
+            return pause('storage');
+        }
+        try {
+            const result = action();
+            this.db.exec('COMMIT');
+            return result;
+        }
+        catch {
+            if (this.db.isTransaction)
+                this.db.exec('ROLLBACK');
+            return pause('storage');
+        }
+    }
+    inspect(claim, phase, proof) {
+        try {
+            const evidence = this.probe(structuredClone(claim), phase);
+            if (evidence.inventory !== 'complete')
+                return pause('inventory');
+            if (evidence.ownerRun !== (phase === 'release' ? 'stopped' : 'notStarted')
+                && !(phase === 'release' && proof === 'neverStarted' && evidence.ownerRun === 'notStarted'))
+                return pause('ownerRun');
+            if (evidence.worktree !== 'clean' && !(phase === 'release' && (proof === 'terminal' || proof === 'neverStarted') && evidence.worktree === 'dirty'))
+                return pause('worktree');
+            for (const reason of ['directDsh', 'externalWriters', 'residual']) {
+                if (evidence[reason] !== 'idle')
+                    return { state: evidence[reason] === 'busy' ? 'waiting' : 'paused', reason };
+            }
+            const states = evidence.resources;
+            if (!Array.isArray(states) || states.length !== claim.resources.length)
+                return pause('inventory');
+            for (const [index, resource] of claim.resources.entries()) {
+                if (states[index] !== 'idle') {
+                    return { state: states[index] === 'busy' ? 'waiting' : 'paused', reason: 'resource', kind: resource.kind };
+                }
+            }
+        }
+        catch {
+            return pause('inventory');
+        }
+    }
+    acquire(request) {
+        return this.transaction(() => {
+            let claim;
+            // Recovery supplies a correlation id, never the release handle. Reusing an intent
+            // must not allow a stale handle to release a later run.
+            const prefix = request.intentId;
+            if (prefix !== undefined && (typeof prefix !== 'string' || !/^[a-f0-9-]{36}$/.test(prefix)))
+                return pause('identity');
+            const claimId = prefix ? `${prefix}.${randomUUID()}` : randomUUID();
+            try {
+                claim = { ...normalize(request), hostId: this.hostId, claimId };
+            }
+            catch {
+                return pause('inventory');
+            }
+            const active = this.records();
+            const files = identities(claim);
+            for (const held of active) {
+                if (held.claim.ownerRunId === claim.ownerRunId)
+                    return pause('ownerRun');
+                const conflict = claim.resources.find((a, i) => held.claim.resources.some((b, j) => overlaps(a, b, files[i], held.files[j])));
+                if (conflict)
+                    return { state: 'waiting', reason: 'claim', kind: conflict.kind };
+            }
+            const body = JSON.stringify({ claim, files });
+            const blocked = this.inspect(claim, 'acquire');
+            if (blocked)
+                return blocked;
+            if (!isDeepStrictEqual(normalize(request).resources, claim.resources))
+                return pause('inventory');
+            const inserted = this.db.prepare('INSERT INTO task_resource_claims VALUES (?,?,?)')
+                .run(claim.claimId, body, digest(body));
+            const current = this.records();
+            if (inserted.changes !== 1 || !current.some(c => isDeepStrictEqual(c, { claim, files }))
+                || !isDeepStrictEqual(current.filter(c => c.claim.claimId !== claim.claimId), active)) {
+                throw new Error('claim not recorded');
+            }
+            return { state: 'acquired', claim };
+        });
+    }
+    release(handle, proof) {
+        return this.transaction(() => {
+            const active = this.active();
+            const claim = active.find(c => c.claimId === handle.claimId);
+            if (!claim || !isDeepStrictEqual(handle, claim))
+                return pause('identity');
+            const blocked = this.inspect(claim, 'release', proof);
+            if (blocked)
+                return blocked;
+            // A file may have been replaced while the host was checking occupancy.
+            this.active();
+            const removed = this.db.prepare('DELETE FROM task_resource_claims WHERE claim_id=?').run(claim.claimId);
+            const remaining = active.filter(c => c.claimId !== claim.claimId);
+            if (removed.changes !== 1 || !isDeepStrictEqual(this.active(), remaining)) {
+                throw new Error('release failed');
+            }
+            return { state: 'released' };
+        });
+    }
+}

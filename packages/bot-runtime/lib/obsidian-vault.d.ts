@@ -8,6 +8,7 @@ export interface ObsidianVaultOptions {
     readonly gitBin?: string;
     /** Trusted fixture injection only. */
     readonly gitRunner?: ObsidianGitRunner;
+    readonly check?: () => void;
 }
 export interface ObsidianVaultEntry {
     readonly path: string;
@@ -62,12 +63,16 @@ export declare class ObsidianVault {
     }>;
     clone(accountId: string, remote: ObsidianGitRemote, signal?: AbortSignal): Promise<ObsidianVaultReceipt>;
     sync(accountId: string, remote: ObsidianGitRemote, signal?: AbortSignal): Promise<ObsidianVaultReceipt>;
+    /** Never reconcile unpublished edits, even if the remote happens to contain them. */
+    syncReadOnly(accountId: string, remote: ObsidianGitRemote, signal?: AbortSignal): Promise<ObsidianVaultReceipt>;
+    /** Assert the checkout is clean and published, and return the commit that it is at. */
+    requirePublished(accountId: string, remote: ObsidianGitRemote, signal?: AbortSignal): Promise<string>;
     push(accountId: string, remote: ObsidianGitRemote, signal?: AbortSignal): Promise<ObsidianVaultReceipt>;
     writeNote(accountId: string, remote: ObsidianGitRemote, request: ObsidianVaultWrite, signal?: AbortSignal): Promise<ObsidianVaultReceipt>;
     list(accountId: string, options?: ObsidianVaultListOptions, signal?: AbortSignal): Promise<ObsidianVaultEntry[]>;
     listSkillFiles(accountId: string, prefix: string, signal?: AbortSignal): Promise<ObsidianVaultEntry[]>;
     recent(accountId: string, options?: ObsidianVaultListOptions, signal?: AbortSignal): Promise<ObsidianVaultEntry[]>;
     read(accountId: string, path: string, signal?: AbortSignal): Promise<ObsidianVaultNote>;
-    search(accountId: string, query: string, options?: ObsidianVaultListOptions, signal?: AbortSignal): Promise<ObsidianVaultSearchResult[]>;
+    search(accountId: string, query: string, options?: ObsidianVaultListOptions, signal?: AbortSignal, matchPath?: boolean): Promise<ObsidianVaultSearchResult[]>;
     remove(accountId: string): Promise<void>;
 }

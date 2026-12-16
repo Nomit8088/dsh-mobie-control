@@ -42,4 +42,12 @@ export declare function prepareThreadHotContext(params: {
     readonly threadStore: BotThreadStore;
     readonly options: ThreadCompactorOptions;
     readonly now?: number;
+    /**
+     * P7 owning space of this topic. Messages are indexed with `{spaceId, contextId: threadId}` and only
+     * a summary of the same space is read or written. `spaceId: null` keeps a legacy topic unclassified
+     * and ignores space summaries. Omit on nodes that do not route spaces.
+     */
+    readonly space?: {
+        readonly spaceId: string | null;
+    };
 }): Promise<ThreadCompactionResult>;

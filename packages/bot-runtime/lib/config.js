@@ -50,6 +50,22 @@ export const ALL_DSH_TASK_ACTIONS = ["discuss", "inspect", "test", "writeCode", 
 export function dshTaskWritesEnabled(config) {
     return config.dshDispatch?.enabled === true && config.dshDispatch.taskWrites === true;
 }
+/** Task file snapshots stay off unless dispatch is enabled and the node configuration sets `taskFiles` exactly true. */
+export function dshTaskFilesEnabled(config) {
+    return config.dshDispatch?.enabled === true && config.dshDispatch.taskFiles === true;
+}
+/** The node queue stays off unless dispatch is enabled and the node configuration sets `taskQueue` exactly true. */
+export function dshTaskQueueEnabled(config) {
+    return config.dshDispatch?.enabled === true && config.dshDispatch.taskQueue === true;
+}
+/** Resolved snapshot quota and retention (ms). */
+export function dshTaskFileLimits(config) {
+    const dsh = config.dshDispatch;
+    return {
+        quotaBytes: dsh?.taskFileQuotaBytes ?? 256 * 1024 * 1024,
+        retentionMs: (dsh?.taskFileRetentionDays ?? 90) * 24 * 60 * 60 * 1000,
+    };
+}
 /** Resolve configured task actions for `BotDshDispatch` (returns explicit list or all 5 actions under D8 when `taskWrites` is enabled). */
 export function dshTaskActions(config) {
     if (config.dshDispatch?.taskActions?.length)
@@ -80,6 +96,10 @@ export function resolveDshRelayConfig(config) {
 export const DEFAULT_OBSIDIAN_MAX_VAULT_BYTES = 100 * 1024 * 1024;
 export const DEFAULT_OBSIDIAN_MAX_FILE_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_OBSIDIAN_SYNC_INTERVAL_SEC = 60;
+/** True only when node config explicitly opts into P7 space routing. */
+export function spacesEnabled(config) {
+    return config.spaces?.enabled === true;
+}
 export function resolveBotBaseSystemPrompt(config) {
     const custom = config.systemPrompt?.trim();
     return custom && custom.length > 0 ? custom : DEFAULT_BOT_SYSTEM_PROMPT;
@@ -631,6 +651,19 @@ export function validateBotRuntimeConfig(config) {
     if (dsh?.taskWrites !== undefined && typeof dsh.taskWrites !== "boolean") {
         throw new BotError("protocol/args-invalid", "dshDispatch.taskWrites must be a boolean");
     }
+    if (dsh?.taskFiles !== undefined && typeof dsh.taskFiles !== "boolean") {
+        throw new BotError("protocol/args-invalid", "dshDispatch.taskFiles must be a boolean");
+    }
+    if (dsh?.taskQueue !== undefined && typeof dsh.taskQueue !== "boolean") {
+        throw new BotError("protocol/args-invalid", "dshDispatch.taskQueue must be a boolean");
+    }
+    if (dsh?.taskFileQuotaBytes !== undefined && (!Number.isSafeInteger(dsh.taskFileQuotaBytes) || dsh.taskFileQuotaBytes < 1)) {
+        throw new BotError("protocol/args-invalid", "dshDispatch.taskFileQuotaBytes must be a positive integer");
+    }
+    if (dsh?.taskFileRetentionDays !== undefined
+        && (!Number.isSafeInteger(dsh.taskFileRetentionDays) || dsh.taskFileRetentionDays < 1 || dsh.taskFileRetentionDays > 3650)) {
+        throw new BotError("protocol/args-invalid", "dshDispatch.taskFileRetentionDays must be an integer between 1 and 3650");
+    }
     if (dsh?.taskActions !== undefined) {
         if (!Array.isArray(dsh.taskActions) || dsh.taskActions.length === 0 || dsh.taskActions.length > ALL_DSH_TASK_ACTIONS.length
             || new Set(dsh.taskActions).size !== dsh.taskActions.length
@@ -640,6 +673,23 @@ export function validateBotRuntimeConfig(config) {
     }
     resolveDshRelayConfig(config);
     validateConnectorConfig(config);
+    const spaces = config.spaces;
+    if (spaces !== undefined) {
+        if (!spaces || typeof spaces !== "object" || Array.isArray(spaces)
+            || Object.keys(spaces).some(key => key !== "enabled" && key !== "knowledge")) {
+            throw new BotError("protocol/args-invalid", "spaces accepts only enabled and knowledge");
+        }
+        const { enabled, knowledge } = spaces;
+        if (enabled !== undefined && typeof enabled !== "boolean") {
+            throw new BotError("protocol/args-invalid", "spaces.enabled must be a boolean");
+        }
+        if (knowledge !== undefined && (!knowledge || typeof knowledge !== "object" || Array.isArray(knowledge))) {
+            throw new BotError("protocol/args-invalid", "spaces.knowledge must be an object");
+        }
+        if (knowledge !== undefined && enabled !== true) {
+            throw new BotError("protocol/args-invalid", "spaces.knowledge requires spaces.enabled");
+        }
+    }
     return config;
 }
 export function loadBotRuntimeConfig(filePath) {

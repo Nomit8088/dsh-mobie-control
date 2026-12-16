@@ -14,8 +14,8 @@ const uid = (prefix: string) => prefix + randomBytes(16).toString('hex');
 const target = (accountId: string, targetId: string) => ({ targetKind: 'host' as const, accountId, targetId });
 const tables = { host: 'platform_environment_hosts', template: 'platform_environment_templates', instance: 'platform_environment_instances' };
 type Records = { host: EnvironmentHost; template: EnvironmentTemplate; instance: EnvironmentInstance };
-type HostActor = { hostId: string; keyFingerprint: string };
-function page<T>(items: T[], scope: string, input: { cursor?: string; limit?: number }, identity: (item: T) => string) {
+export type HostActor = { hostId: string; keyFingerprint: string };
+export function page<T>(items: T[], scope: string, input: { cursor?: string; limit?: number }, identity: (item: T) => string) {
   const token = (item: T) => environmentDigest([scope, identity(item)]);
   const start = input.cursor ? items.findIndex(i => token(i) === input.cursor) + 1 : 0;
   requirePlatform(!input.cursor || start > 0, 'revision/conflict');
@@ -32,17 +32,17 @@ export class PlatformEnvironments {
     this.store = store; this.signing = signing; this.control = control;
   }
   private get db() { return this.store.db; }
-  private rows<K extends keyof Records>(account: string, kind: K, id?: string): Records[K][] {
+  rows<K extends keyof Records>(account: string, kind: K, id?: string): Records[K][] {
     return this.db.prepare(`SELECT body FROM ${tables[kind]} WHERE account_id=? ${id ? 'AND id=?' : ''} ORDER BY id`)
       .all(account, ...(id ? [id] : [])).map(row => JSON.parse(String(row.body)));
   }
-  private binding(account: string, hostId: string, now: number) {
+  binding(account: string, hostId: string, now: number) {
     return environmentDigest(deliveryBinding(this.store, target(account, hostId), now));
   }
-  private bound(account: string, id: string, binding: string) {
+  bound(account: string, id: string, binding: string) {
     return !!this.db.prepare('SELECT 1 FROM platform_environment_hosts WHERE account_id=? AND id=? AND binding=?').get(account, id, binding);
   }
-  private eligibleHosts(account: string, now: number, filter?: string) {
+  eligibleHosts(account: string, now: number, filter?: string) {
     const hosts = new Map<string, string>();
     for (const row of this.db.prepare('SELECT host_id FROM platform_fixed_claims WHERE owner_id=? ORDER BY host_id').all(account)) {
       const id = String(row.host_id);
@@ -61,15 +61,17 @@ export class PlatformEnvironments {
       requirePlatform(binding && this.bound(account, host, binding), 'permission/denied');
     }
   }
-  private write(subject: string, method: 'save' | 'report', input: EnvironmentSave | EnvironmentRequests['report'], apply: () => object,
-    authorizeReplay?: (id: string) => void) {
+  write(subject: string, method: string, input: { operationId: string }, apply: () => object,
+    authorizeReplay?: (id: string) => void, replay?: (receipt: Record<string, unknown>) => object) {
     const args = [subject, method, input.operationId], digest = environmentDigest(input);
     const old = this.db.prepare('SELECT digest,receipt FROM platform_environment_operations WHERE subject=? AND method=? AND operation_id=?').get(...args);
     if (old) {
       requirePlatform(old.digest === digest, 'operation/conflict');
       const receipt = JSON.parse(String(old.receipt));
       authorizeReplay?.(receipt.id);
-      return receipt;
+      // The stored receipt identifies the operation; a caller that must decide again (setup report `control`)
+      // supplies its own replay result instead of inheriting a decision made in the past.
+      return replay ? replay(receipt) : receipt;
     }
     const receipt = apply();
     this.db.prepare('INSERT INTO platform_environment_operations VALUES (?,?,?,?,?)').run(...args, digest, json(receipt));
@@ -112,7 +114,7 @@ export class PlatformEnvironments {
       return { id, revision };
     }, input.kind === 'template' && !input.value.templateId ? id => this.authorizeTemplate(a, id, now) : undefined);
   }
-  private authority(actor: HostActor, now: number) {
+  authority(actor: HostActor, now: number) {
     const projection = skillProjection(this.store, actor, now);
     const a = String(this.db.prepare('SELECT owner_id FROM platform_fixed_claims WHERE host_id=?').get(actor.hostId)?.owner_id);
     const t = target(a, actor.hostId);

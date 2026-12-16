@@ -66,8 +66,8 @@ declare const messageSchema: z.ZodObject<{
     spaceId: z.ZodString;
     sourceRevision: z.ZodNumber;
     source: z.ZodEnum<{
-        human: "human";
         bot: "bot";
+        human: "human";
         dsh: "dsh";
         external: "external";
     }>;
@@ -115,7 +115,7 @@ export declare function readSources(scope: TaskScope, ids: string[], sources: Ta
         threadId: string;
         spaceId: string;
         sourceRevision: number;
-        source: "human" | "bot" | "dsh" | "external";
+        source: "bot" | "human" | "dsh" | "external";
         text: string;
         replyTo?: string | undefined;
         options?: {
@@ -139,7 +139,7 @@ export declare function readSources(scope: TaskScope, ids: string[], sources: Ta
         threadId: string;
         spaceId: string;
         sourceRevision: number;
-        source: "human" | "bot" | "dsh" | "external";
+        source: "bot" | "human" | "dsh" | "external";
         replyTo?: string | undefined;
         options?: {
             id: string;
@@ -166,7 +166,7 @@ export declare function readEvidence(scope: TaskScope, ids: string[], sources: T
         threadId: string;
         spaceId: string;
         sourceRevision: number;
-        source: "human" | "bot" | "dsh" | "external";
+        source: "bot" | "human" | "dsh" | "external";
         text: string;
         replyTo?: string | undefined;
         options?: {
@@ -190,7 +190,7 @@ export declare function readEvidence(scope: TaskScope, ids: string[], sources: T
         threadId: string;
         spaceId: string;
         sourceRevision: number;
-        source: "human" | "bot" | "dsh" | "external";
+        source: "bot" | "human" | "dsh" | "external";
         replyTo?: string | undefined;
         options?: {
             id: string;

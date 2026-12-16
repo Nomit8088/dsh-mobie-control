@@ -240,3 +240,5 @@ Gateway SQLite schema 19 在 18 的基础上增加 `platform_bot_groups`、`plat
 ## 个人研发环境
 
 [个人中心](../../packages/gateway/src/platform-environment-web.ts)的 `/me/environments` 按账号隔离模板和主机配置。[Gateway 服务](../../packages/gateway/src/platform-environments.ts)通过[独立通道](protocol.md#环境检测)下发配置，按实例保存最近观测和操作回执。主机、模板或实例更新在同一事务内递增受影响的环境修订并作废在途计划。Gateway 将计划和观测绑定到本次连续联络。联络间隔达到 60 秒或 Gateway 重启后，旧计划不得首次上报，旧观测仅本人可参考，Bot 获得未知状态。普通联络或原回执对账不会恢复就绪，须逐实例获取新计划并重新上报。管理台按主机联络期限和五分钟观测上限中较早者过期。
+
+[初始化服务](../../packages/gateway/src/platform-environment-setup.ts)按 run 保存计划快照、最近下发、主机预览、审批和回执。同一实例同时只有一个未结束的 run。未开始的 run 遇到配置、绑定或代次变化即作废，预览受十分钟和本次连续联络限制。开始执行后只由主机回执推进，状态视图另外派生失权、预览过期、配置变化和审批过期。[协议](protocol.md#环境初始化)

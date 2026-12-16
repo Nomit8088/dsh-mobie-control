@@ -1,0 +1,280 @@
+// P456 WSS fixture, derived from the U5 task-send harness: synthetic Gateway policy, synthetic host callbacks,
+// loopback listener and temp ledger only.
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { WebSocket } from "ws";
+import {
+  DEFAULT_BOT_ACCOUNT_QUOTAS,
+  b64urlEncode,
+  botMainThreadId,
+  computeBotBindingId,
+  encodeBotFrame,
+  parseBotServerFrame,
+} from "@dsh-mobile/protocol";
+import {
+  BotAdmissionController,
+  BotAppHandshakeClient,
+  BotLedger,
+  BotWssServer,
+  generateBotEd25519KeyPair,
+  nodeSha256Hex,
+  projectUserBotDescriptor,
+  signBotEnvelope,
+} from "../lib/index.js";
+import { BotDshDispatch } from "../lib/dsh-dispatch.js";
+import { ALL_DSH_TASK_ACTIONS, dshTaskActions, validateBotRuntimeConfig } from "../lib/config.js";
+import { botKid, botTrustState } from "./trust-helper.mjs";
+
+export function connectWs(url) {
+  const ws = new WebSocket(url);
+  const queue = [];
+  const waiters = [];
+  let closed = false;
+  ws.on("message", raw => {
+    const frame = parseBotServerFrame(raw.toString("utf8"));
+    const idx = waiters.findIndex(w => w.predicate(frame));
+    if (idx !== -1) {
+      const [w] = waiters.splice(idx, 1);
+      clearTimeout(w.timer);
+      w.resolve(frame);
+    } else {
+      queue.push(frame);
+    }
+  });
+  ws.on("close", () => {
+    closed = true;
+    for (const w of waiters.splice(0)) {
+      clearTimeout(w.timer);
+      w.reject(new Error("ws closed"));
+    }
+  });
+  const open = new Promise((resolve, reject) => {
+    ws.once("open", resolve);
+    ws.once("error", reject);
+  });
+  let seq = 0;
+  return {
+    ws,
+    waitOpen: () => open,
+    send: frame => ws.send(encodeBotFrame(frame)),
+    waitForFrame(predicate, timeoutMs = 5_000) {
+      const idx = queue.findIndex(predicate);
+      if (idx !== -1) return Promise.resolve(queue.splice(idx, 1)[0]);
+      if (closed) return Promise.reject(new Error("ws already closed"));
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("frame timeout")), timeoutMs);
+        waiters.push({ predicate, resolve, reject, timer });
+      });
+    },
+    async handshake(appClient, caps) {
+      this.send(appClient.createOffer(caps));
+      const ch = await this.waitForFrame(f => f.t === "bot/challenge" || f.t === "bot/rejected");
+      if (ch.t === "bot/rejected") return ch;
+      const resp = appClient.respondToChallenge(ch);
+      assert.equal(resp.ok, true);
+      this.send(resp.hello);
+      return this.waitForFrame(f => f.t === "bot/accepted" || f.t === "bot/rejected");
+    },
+    async rpc(method, args = {}) {
+      const id = `r_${++seq}`;
+      this.send({ t: "req", id, method, args });
+      return this.waitForFrame(f => f.t === "res" && f.id === id);
+    },
+    close() { if (!closed) ws.terminate(); },
+  };
+}
+
+export async function createTaskServerFixture(t, { taskWrites = false, taskQueue = false, callHandler, lookupHandler, discoveredItems } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "bot-p456-rpc-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const now = Date.now();
+  const gatewayKey = generateBotEd25519KeyPair();
+  const nodeKey = generateBotEd25519KeyPair();
+  const deviceKey = generateBotEd25519KeyPair();
+
+  const platformId = "plat_u5";
+  const platformOrigin = "https://platform.example.com";
+  const nodeId = "bn_0123456789abcdef0123456789abcdef";
+  const botId = "bot_u5";
+  const accountId = `acc_${b64urlEncode(randomBytes(16))}`;
+  const registrationId = `reg_${b64urlEncode(randomBytes(16))}`;
+  const deviceId = "d_0123456789abcdef0123456789abcdef";
+  const loginSessionId = `ls_${b64urlEncode(randomBytes(16))}`;
+  const leaseId = `lease_${b64urlEncode(randomBytes(16))}`;
+  const hostId = "h_0123456789abcdef0123456789abcdef";
+  const spaceId = `space_${randomBytes(16).toString("hex")}`;
+  const threadId = botMainThreadId(botId, accountId);
+
+  const keyset = botTrustState(platformId, gatewayKey.publicKeyB64Url, now).keyset;
+  const authEpoch = { account: 1, node: 1, registration: 1, botGrant: 1 };
+  const bindingId = computeBotBindingId(
+    { platformId, platformOrigin, nodeId, botId, accountId, registrationId, deviceId, deviceKeyFingerprint: deviceKey.fingerprint },
+    nodeSha256Hex,
+  );
+  const binding = {
+    schemaVersion: 1, platformId, platformOrigin, nodeId, botId, accountId, registrationId, deviceId,
+    deviceKeyFingerprint: deviceKey.fingerprint, bindingId, transport: "public-wss",
+    socketUrl: "wss://bots.example.com/bot/v1", tlsSpkiSha256B64: null,
+    nodePublicKey: nodeKey.publicKeyB64Url, nodeKeyFingerprint: nodeKey.fingerprint,
+    definitionRevision: 1, grantEpoch: 1, leaseId, expiresAt: now + 3_600_000,
+  };
+  const signedLease = signBotEnvelope({
+    schemaVersion: 1, purpose: "bot-lease", issuer: platformId, audience: { kind: "bot-node", nodeId },
+    kid: botKid(gatewayKey.publicKeyB64Url),
+    payload: {
+      schemaVersion: 1, nodeId, botId, accountId, registrationId, deviceId, leaseId, loginSessionId,
+      deviceKeyFingerprint: deviceKey.fingerprint, authEpoch, policyRevision: 1,
+      issuedAt: now - 1_000, expiresAt: now + 3_600_000, loginAbsoluteExpiresAt: now + 86_400_000,
+    },
+  }, gatewayKey.privateKey);
+
+  let dshEnabled = true;
+  let grantEpoch = 5;
+  let policyRev = 1;
+  const buildPolicy = () => signBotEnvelope({
+    schemaVersion: 1, purpose: "bot-policy", issuer: platformId, audience: { kind: "bot-node", nodeId },
+    kid: botKid(gatewayKey.publicKeyB64Url),
+    payload: {
+      schemaVersion: 1, nodeId, policyRevision: policyRev++, nodeEpoch: 1, nodeStatus: "enabled", nodeApproval: "approved",
+      issuedAt: now - 1_000, expiresAt: now + 3_600_000,
+      bots: [{ botId, status: "enabled", definitionRevision: 1, allowedModels: ["mock/a"], capabilityPacks: ["core"] }],
+      accountPolicies: [{
+        accountId, status: "enabled",
+        permissions: { search: false, browser: false, schedules: false, connectors: false, dshDispatch: dshEnabled },
+        allowedModels: ["mock/a"], defaultModel: "mock/a", quotas: DEFAULT_BOT_ACCOUNT_QUOTAS, policyRevision: 1,
+        ...(dshEnabled ? {
+          dshHosts: [{
+            hostId, displayName: "Dev Mac", displayAlias: null, tailnetEndpoint: "wss://dev.ts.net:3780/mobile/bot-v1",
+            tlsSpkiSha256B64: "A".repeat(43), grantEpoch,
+          }],
+        } : {}),
+      }],
+      grants: [{ botId, accountId, role: "user", status: "enabled", grantEpoch: 1 }],
+      subjectEpochs: [{
+        nodeId, botId, accountId, registrationId, deviceId,
+        devicePublicKey: deviceKey.publicKeyB64Url, deviceKeyFingerprint: deviceKey.fingerprint,
+        authEpoch, accountStatus: "active", registrationStatus: "enabled", registrationApproval: "approved",
+      }],
+      revokedLoginSessions: [],
+    },
+  }, gatewayKey.privateKey);
+
+  let currentPolicy = buildPolicy();
+  const config = validateBotRuntimeConfig({
+    nodeId, platformId, platformOrigin, dataDir: dir, listenPort: 0,
+    models: [{ id: "mock/a", inputModalities: ["text"] }],
+    bots: [{ botId, displayName: "U5 Bot", ownerAccountId: accountId }],
+    dshDispatch: { enabled: true, taskWrites, ...(taskQueue ? { taskQueue: true } : {}) },
+    skills: { managedSpaces: [{ spaceId, accountId, botId, resources: [] }] },
+  });
+
+  const ledger = new BotLedger(join(dir, "ledger.sqlite"));
+  t.after(() => ledger.close());
+  const seedCmd = {
+    schemaVersion: 1, platformId, nodeId, botId, ownerAccountId: accountId,
+    operationId: `op_${b64urlEncode(randomBytes(16))}`, revision: 1,
+    issuedAt: now, expiresAt: now + 60_000,
+    change: { type: "upsert", displayName: "U5 Bot", avatar: null },
+  };
+  const botDef = ledger.beginPersonalOperation(seedCmd, "fixture");
+  ledger.finishPersonalOperation({
+    operationId: seedCmd.operationId, botId, revision: 1, status: "applied",
+    descriptor: projectUserBotDescriptor(botDef, ["mock/a"], ["core"]), error: null,
+  });
+  ledger.setDshDispatchEnabled(botId, accountId, true);
+
+  const admission = new BotAdmissionController({
+    config, nodeKeyPair: nodeKey, ledger,
+    getNodeCapabilities: () => ({ webSearch: false, webRead: false, browser: false, schedules: false, googleConnector: false, dshDispatch: true }),
+    getTime: () => ({ now, trusted: true, lastTrustedNow: now }),
+    getKeyset: () => keyset,
+    getSignedPolicy: () => currentPolicy,
+    managedSkillsEnabled: true,
+    getSkillContext: () => ({ maxPrivateSkills: 5, publicCount: 0, privateCount: 0 }),
+  });
+
+  const texts = new Map();
+  const engine = { readTaskText: (_s, id) => texts.get(id) ?? null };
+
+  const defaultCandidate = {
+    hostId, projectId: "demo", versionFamily: "default", workspaceId: "ws_1",
+    title: "Demo WS", registered: true, archived: false, online: true,
+    environmentRevision: 0, catalogRevision: 0, grantEpoch, policyRevision: 1, switchRevision: 1,
+    enforceableActions: taskWrites ? [...ALL_DSH_TASK_ACTIONS] : [],
+    skillIds: [], connectorRevisions: {}, expiresAt: now + 300_000,
+  };
+  let candidates = discoveredItems ?? [defaultCandidate];
+
+  const fakeSync = { getTrustedTime: () => ({ now, trusted: true, lastTrustedNow: now }) };
+  const dshDispatch = new BotDshDispatch({
+    admission, ledger, nodeKeyPair: nodeKey,
+    dial: async () => { throw new Error("unexpected raw dial"); },
+    issueLease: async () => { throw new Error("unexpected v1 lease"); },
+    taskSync: () => fakeSync,
+    taskWrites,
+    taskActions: dshTaskActions(config),
+  });
+  // Override discoverTasks to supply controlled candidates with live switchRevision & grantEpoch.
+  dshDispatch.discoverTasks = async (session, _scope, filter, authorize) => {
+    authorize();
+    const rev = ledger.getDshDispatchSettings(session.botId, session.accountId).revision;
+    return candidates
+      .filter(c => (!filter.workspaceId || c.workspaceId === filter.workspaceId) && (!filter.sessionId || c.sessionId === filter.sessionId))
+      .map(c => ({ ...c, grantEpoch, switchRevision: rev }));
+  };
+
+  const server = new BotWssServer({
+    admission, engine, ledger, sandbox: {}, host: "127.0.0.1", port: 0, now: () => now,
+    dshDispatch,
+    dshTaskWrites: taskWrites,
+    dshTaskQueue: taskQueue,
+    ...(taskWrites ? {
+      createTaskCall: ({ scope, authorize, signal }) => async (command, payload, statusOnly) => {
+        authorize();
+        signal.throwIfAborted();
+        return callHandler({ command, payload, statusOnly, scope, signal });
+      },
+      createTaskLookup: ({ session, scope, authorize, signal }) => async (command, requestId) => {
+        authorize();
+        signal.throwIfAborted();
+        return lookupHandler({ command, requestId, session, scope, signal, grantEpoch: dshDispatch.grantEpochForHost(session, command.hostId) });
+      },
+    } : {}),
+  });
+  const { url } = await server.listen();
+  t.after(async () => { dshDispatch.close(); await server.close(); });
+  const scope = {
+    platformId, nodeId, accountId, botId, threadId, spaceId, deviceId,
+    deviceEpoch: 1, accountEpoch: 1, nodeEpoch: 1, botGrantEpoch: 1,
+  };
+  const rememberMessage = (id, text) => {
+    texts.set(id, text);
+    ledger.rememberTaskInput(scope, id, text);
+  };
+  return {
+    url, now, binding, signedLease, deviceKey, threadId, spaceId, scope, hostId, ledger, dshDispatch, server,
+    rememberMessage,
+    setCandidates(next) { candidates = next; },
+    revokeDsh() {
+      dshEnabled = false;
+      currentPolicy = buildPolicy();
+      dshDispatch.enforcePolicy();
+    },
+    toggleOff() {
+      ledger.setDshDispatchEnabled(botId, accountId, false);
+      dshDispatch.enforcePolicy();
+    },
+  };
+}
+
+export function appClientFor(f) {
+  return new BotAppHandshakeClient({
+    binding: f.binding,
+    lease: f.signedLease,
+    deviceKeyPair: f.deviceKey,
+    time: () => ({ now: f.now, trusted: true, lastTrustedNow: f.now }),
+  });
+}

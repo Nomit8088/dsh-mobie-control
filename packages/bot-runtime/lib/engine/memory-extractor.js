@@ -90,7 +90,36 @@ export function runPostTurnMemoryExtraction(params) {
         return 0;
     let persisted = 0;
     const now = params.now ?? Date.now();
+    const space = params.space;
     for (const candidate of candidates) {
+        if (space) {
+            try {
+                space.check();
+            }
+            catch {
+                return persisted;
+            }
+            try {
+                space.memory.saveSpace(space.view, {
+                    category: candidate.category,
+                    key: candidate.key,
+                    content: candidate.content,
+                    tags: candidate.tags,
+                    pinned: candidate.pinned,
+                    source: "auto",
+                    actor: "ai",
+                    maxPerScope: params.maxBotMemories,
+                    now,
+                });
+                persisted++;
+            }
+            catch {
+                // Locked entry, secret filter, or limit exceeded: silently skip in async background pass
+            }
+            continue;
+        }
+        if (!params.store)
+            return persisted;
         try {
             params.store.upsert({
                 scope: candidate.scope,

@@ -1,4 +1,5 @@
 // Node-only subpath. Both sides persist the same command identity, never a lease or message body.
+import type { TaskRefusal } from './bot-tasks.ts';
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { platformCanonicalJson } from './platform-sign.ts';
@@ -13,6 +14,7 @@ export interface TaskCommand extends CommandKey {
 }
 export interface TaskReceipt {
   requestId: string; phase: 'unknown' | 'bound' | 'accepted' | 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+  refusal?: TaskRefusal; refusalDigest?: string;
   sessionId?: string; turnId?: string; sourceSeq?: number;
 }
 export const taskHash = (value: unknown) => createHash('sha256').update(platformCanonicalJson(value)).digest('hex');
@@ -24,10 +26,21 @@ function identity(c: CommandKey) {
 }
 const rank = { unknown: 0, bound: 1, accepted: 1, queued: 2, running: 3, completed: 4, failed: 4, cancelled: 4 };
 
-const receiptKeys = new Set(['requestId','phase','sessionId','turnId','sourceSeq']);
+const receiptKeys = new Set(['requestId','phase','sessionId','turnId','sourceSeq','refusal','refusalDigest']);
+// Integrity binding only. Authenticity comes from the authorized host channel.
+export function taskRefusal(c: TaskCommand, requestId: string, sessionId: string, sourceSeq: number, refusal: TaskRefusal) {
+  const receipt = { requestId, sessionId, phase: 'cancelled' as const, sourceSeq, refusal };
+  return { ...receipt, refusalDigest: taskHash(['task-refusal/v1', c, receipt]) };
+}
 function validReceipt(c: TaskCommand, value: TaskReceipt) {
   if (!value || typeof value.phase !== 'string' || !Object.hasOwn(rank,value.phase)
     || Object.keys(value).some(key => !receiptKeys.has(key))) return false;
+  if (value.refusal !== undefined || value.refusalDigest !== undefined) {
+    return c.kind === 'message' && value.phase === 'cancelled' && value.turnId === undefined && token(value.sessionId)
+      && (value.refusal === 'busy' || value.refusal === 'unverified') && value.sourceSeq !== undefined
+      && Number.isSafeInteger(value.sourceSeq) && value.sourceSeq > 0 && token(value.requestId)
+      && value.refusalDigest === taskRefusal(c,value.requestId,value.sessionId,value.sourceSeq,value.refusal).refusalDigest;
+  }
   if (value.phase === 'unknown') return value.sessionId === undefined && value.turnId === undefined && value.sourceSeq === undefined;
   return token(value.sessionId) && (value.turnId === undefined || token(value.turnId))
     && (value.sourceSeq === undefined || (Number.isSafeInteger(value.sourceSeq) && value.sourceSeq >= 0))
@@ -114,7 +127,10 @@ export class TaskJournal {
       if (!prior || prior.requestId !== next.requestId || next.phase === 'unknown' || !validReceipt(c,next)
         || (prior.sessionId && prior.sessionId !== next.sessionId) || (prior.turnId && prior.turnId !== next.turnId))
         throw new Error('invalid receipt');
+      if ((prior.refusal || next.refusal) && prior.phase !== 'unknown' && prior.refusalDigest !== next.refusalDigest)
+        throw new Error('conflicting refusal');
       const clean: TaskReceipt = {requestId:prior.requestId,phase:next.phase,sessionId:next.sessionId,
+        ...(next.refusal ? {refusal:next.refusal,refusalDigest:next.refusalDigest} : {}),
         ...(next.turnId ? {turnId:next.turnId} : {}), ...(next.sourceSeq === undefined ? {} : {sourceSeq:next.sourceSeq})};
       if (rank[prior.phase] === 4 && prior.phase === next.phase) {
         if (prior.sourceSeq !== next.sourceSeq || prior.turnId !== next.turnId) throw new Error('conflicting receipt');

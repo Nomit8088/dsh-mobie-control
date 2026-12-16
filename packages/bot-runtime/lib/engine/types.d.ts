@@ -1,4 +1,4 @@
-import type { BotAttachmentRef, BotCliConnector, BotConnectorHint, BotConfirmClosedReason, BotConfirmDecision, BotDeliverableSummary, BotDshDispatchReceipt, BotGoogleService, BotGroupMemoryItem, BotGroupMessage, BotGroupQuotaMode, BotGroupVisibilityMode, BotMailProvider, BotMemoryChangeEvent, BotHistoryArgs, BotHistoryPage, BotPendingConfirmation, BotPersonaPreset, BotSchedule, BotScheduleCreateArgs, BotScheduleUpdateArgs, BotThreadSuggestion, BotThreadSummary, BotTurnSource, BotTurnTerminalStatus, BotTurnUsage, BotWireError } from "@dsh-mobile/protocol";
+import type { BotAttachmentRef, BotCliConnector, BotConnectorHint, BotConfirmClosedReason, BotConfirmDecision, BotDeliverableSummary, BotDshDispatchReceipt, BotGoogleService, BotGroupMemoryItem, BotGroupMessage, BotGroupQuotaMode, BotGroupVisibilityMode, BotMailProvider, BotMemoryChangeEvent, BotHistoryArgs, BotHistoryPage, BotPendingConfirmation, BotPersonaPreset, BotSchedule, BotScheduleCreateArgs, BotScheduleUpdateArgs, BotThreadSuggestion, BotThreadSummary, BotTurnSource, BotTurnTerminalStatus, BotTurnSpaceRoute, BotTurnUsage, BotWireError } from "@dsh-mobile/protocol";
 import type { AppConnectorAccess } from "../app-connector-access.ts";
 import type { BotSessionActor } from "../admission.ts";
 import type { GroupExecutionPrivacy } from "./group-orchestrator.ts";
@@ -9,6 +9,8 @@ import type { BotMailToolRequest, BotMailToolResult } from "../mail-connections.
 import type { LoadedUserMcpTools } from "../mcp-connections.ts";
 import type { ComputerObservePayload } from "../computer-bridge.ts";
 import type { BotSkillPermissionContext } from "../skills.ts";
+import type { BotToolMap } from "../capabilities/registry.ts";
+import type { BotSpaceRouter, SpaceActor, SpaceExplicitTarget, SpaceRoute } from "../space-scope.ts";
 import type { BotActorScope } from "../types.ts";
 export type BotScheduleInput = BotScheduleCreateArgs;
 export type BotSchedulePatch = Omit<BotScheduleUpdateArgs, "scheduleId">;
@@ -19,6 +21,8 @@ export type BotStreamEvent = {
     readonly threadId: string;
     readonly model: string;
     readonly startedAt: number;
+    /** P7: routed space of the turn (primary or temporary); absent for unrouted turns. */
+    readonly space?: BotTurnSpaceRoute;
 } | {
     readonly type: "delta";
     readonly turnId: string;
@@ -105,6 +109,17 @@ export interface BotSendTurnInput {
     readonly signal: AbortSignal;
     /** Interactive single-Bot chat negotiated `bot/v1/thread-suggest`; mounts `bot_thread_suggest_new` when eligible. */
     readonly threadSuggest?: boolean;
+    /**
+     * P7 explicit space target of this user message, computed by the trusted caller from the user's own
+     * request (never from model output). Used only when the engine routes spaces; a target other than
+     * the topic's primary space runs the turn in an independent temporary context.
+     */
+    readonly spaceTarget?: SpaceExplicitTarget;
+    /**
+     * P7 live actor of the authenticated session on this turn's topic, built by the transport only for
+     * sessions that negotiated `bot/v1/spaces`. Absent: the turn is not space-routed (legacy client).
+     */
+    readonly spaceActor?: SpaceActor;
     /** Live sanitized connector statuses for Layer 4 System Prompt injection. */
     readonly connectorStatuses?: readonly BotConnectorStatusItem[];
     /** Permission & connector visibility context for read-only Skills (Layer 6 + `bot_skill_read`). */
@@ -139,6 +154,41 @@ export interface BotSendTurnInput {
         readonly execute: (request: BotMailToolRequest, signal: AbortSignal) => Promise<BotMailToolResult>;
     };
 }
+/**
+ * Optional P7 space routing for personal (non-group) turns. Without it the engine keeps the legacy
+ * L1/L2 memory and unfiltered history behaviour unchanged.
+ */
+export interface BotEngineSpaceOptions {
+    readonly router: BotSpaceRouter;
+    /**
+     * Live actor of one interactive turn. It must stay bound to that turn's own thread and session
+     * (not to whichever topic the App shows later) and return `undefined` after logout, account
+     * switch or revoke; background write-backs re-check it and write nothing once it changes.
+     * `input` is the turn request, or `undefined` for a history restore of a bound topic.
+     * Returning `undefined` means the caller does not route spaces (e.g. a client that did not negotiate
+     * them): the turn keeps the legacy behaviour and a bound topic is refused.
+     */
+    readonly actor: (scope: BotActorScope, threadId: string, input: BotSendTurnInput | undefined) => SpaceActor | undefined;
+    /**
+     * Live actor of an unattended schedule run. Defaults to a node-built private actor for the
+     * schedule owner with session `schedule:<scheduleId>`, checked against the live policy.
+     */
+    readonly scheduleActor?: (owner: {
+        readonly scheduleId: string;
+        readonly botId: string;
+        readonly accountId: string;
+        readonly threadId: string;
+    }) => SpaceActor;
+    /**
+     * P6 knowledge tools of a turn routed to a space (`route.spaceId` non-null), e.g. the node
+     * knowledge service's read-only tools. Schedule runs pass `unattended: true`.
+     */
+    readonly knowledgeTools?: (route: SpaceRoute, options: {
+        readonly unattended: boolean;
+    }) => BotToolMap;
+    /** P6: deletes the knowledge state of one Bot user (`purgeUserData`) or of a whole account (`null`). */
+    readonly purge?: (botId: string | null, accountId: string) => Promise<void>;
+}
 export interface BotRespondConfirmationInput {
     readonly scope: BotActorScope;
     readonly confirmId: string;
@@ -154,7 +204,10 @@ export interface BotEngine {
     sendTurnStream(input: BotSendTurnInput): AsyncIterable<BotStreamEvent>;
     cancelTurn(scope: BotActorScope, turnId: string, reason?: string): Promise<void>;
     respondConfirmation(input: BotRespondConfirmationInput): Promise<void>;
-    listHistory(scope: BotActorScope, cursor?: string, limit?: number, order?: BotHistoryArgs["order"]): Promise<BotHistoryPage>;
+    /** `options.spaceActor` (P7): live actor of a spaces-negotiated session; required to restore a bound topic. */
+    listHistory(scope: BotActorScope, cursor?: string, limit?: number, order?: BotHistoryArgs["order"], options?: {
+        readonly spaceActor?: SpaceActor;
+    }): Promise<BotHistoryPage>;
     listThreads?(scope: BotActorScope, options?: {
         readonly includeArchived?: boolean;
         readonly limit?: number;

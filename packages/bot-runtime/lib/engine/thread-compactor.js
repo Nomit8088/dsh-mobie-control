@@ -82,8 +82,9 @@ export function buildDeterministicStageSummary(previousSummary, messages) {
  * searchable via `thread_history_fts` (`bot_history_search`).
  */
 export async function prepareThreadHotContext(params) {
-    const { botId, accountId, threadId, allMessages, threadStore, options } = params;
+    const { botId, accountId, threadId, allMessages, threadStore, options, space } = params;
     const now = params.now ?? Date.now();
+    const spaceId = space?.spaceId ?? null;
     // Keep verbatim FTS5 search index in sync with persisted messages
     if (allMessages.length > 0) {
         threadStore.indexHistoryMessages(botId, accountId, threadId, allMessages.map(m => ({
@@ -91,9 +92,9 @@ export async function prepareThreadHotContext(params) {
             role: m.role,
             content: m.text,
             createdAt: m.createdAt,
-        })), now);
+        })), now, spaceId ? { spaceId, contextId: threadId } : undefined);
     }
-    const existing = threadStore.getSummary(botId, accountId, threadId);
+    const existing = space ? threadStore.getSummary(botId, accountId, threadId, { spaceId }) : threadStore.getSummary(botId, accountId, threadId);
     const coveredSet = new Set(existing?.coveredMessageIds ?? []);
     const hotMessages = allMessages.filter(m => !coveredSet.has(m.id));
     const hotTokens = hotMessages.reduce((sum, m) => sum + estimateTextTokens(m.text) + 8, 0);
@@ -133,7 +134,7 @@ export async function prepareThreadHotContext(params) {
         coveredSet.add(m.id);
     }
     const latestCoveredTs = Math.max(existing?.coveredUntilTs ?? 0, ...toCondense.map(m => m.createdAt));
-    const saved = threadStore.upsertSummary({
+    const upserted = threadStore.upsertSummary({
         threadId,
         botId,
         accountId,
@@ -141,7 +142,10 @@ export async function prepareThreadHotContext(params) {
         coveredMessageIds: [...coveredSet],
         coveredUntilTs: latestCoveredTs,
         now,
+        ...(spaceId ? { spaceId } : {}),
     });
+    // Read back through the same space filter, so a routed topic gets its own summary for this turn.
+    const saved = space ? threadStore.getSummary(botId, accountId, threadId, { spaceId }) : upserted;
     const remainingHot = hotMessages.slice(splitCount);
     const finalHotTokens = remainingHot.reduce((sum, m) => sum + estimateTextTokens(m.text) + 8, 0);
     return {

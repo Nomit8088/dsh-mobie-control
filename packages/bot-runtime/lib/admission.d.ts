@@ -96,6 +96,12 @@ export interface BotAdmissionControllerOptions {
         read: boolean;
     };
     readonly managedSkillsEnabled?: boolean;
+    /** P4-D: a node-local task file snapshot store is configured. Gates `BOT_CAP_TASK_FILES`. Default false. */
+    readonly taskFilesEnabled?: boolean;
+    /** P7: the runtime wired space routing (`spaces.enabled`). Gates `BOT_CAP_SPACES`. Default false. */
+    readonly spacesEnabled?: boolean;
+    /** P6: the runtime wired a knowledge service (requires spaces). Gates `BOT_CAP_KNOWLEDGE`. Default false. */
+    readonly knowledgeEnabled?: boolean;
     readonly getSkillContext?: (scope: BotActorScope, authEpoch: BotAuthEpoch, caps: readonly string[]) => {
         readonly maxPrivateSkills: number;
         readonly publicCount: number;
@@ -125,6 +131,14 @@ export declare class BotAdmissionController {
     get modelCatalog(): BotModelCatalogManager;
     /** True only when node config explicitly opts into `dshDispatch.enabled && dshDispatch.taskWrites`. */
     taskWritesEnabled(): boolean;
+    /** True only when the runtime wired a task file snapshot store (P4-D). */
+    /** P5 node queue switch (`dshDispatch.taskQueue === true`). Gates `BOT_CAP_TASK_QUEUE`. Default false. */
+    taskQueueEnabled(): boolean;
+    taskFilesEnabled(): boolean;
+    /** P7 node switch: space routing is wired. */
+    spacesEnabled(): boolean;
+    /** P6 node switch: a knowledge service is wired (implies spaces). */
+    knowledgeEnabled(): boolean;
     getNodeCapabilities(): BotNodeCapabilitiesReport;
     observeSharedRestriction(revision: number | null): void;
     getBotConfig(botId: string): EffectiveBotDefinition | undefined;

@@ -14,7 +14,7 @@
  *    event when a subscription forwards it, otherwise they close unconfirmed.
  */
 import { randomUUID } from "node:crypto";
-import { BridgeError, PUSH_EVENT_LIFETIME_MS, makeApprovalFrame, makeInteractionClosed, makeQuestionFrame, } from "@dsh-mobile/protocol";
+import { BridgeError, PUSH_EVENT_LIFETIME_MS, makeApprovalFrame, makeInteractionClosed, makeQuestionFrame, parseBotTaskPendingResponse, } from "@dsh-mobile/protocol";
 import { SessionService } from "./sessions.js";
 const QUESTION_EVIDENCE_POLL_MS = 1500;
 const OPEN_QUESTION_SETTLE_GRACE_MS = 12_000;
@@ -138,6 +138,7 @@ export class PendingManager {
         return this.revision;
     }
     nextPendingId() { return "p_" + randomUUID(); }
+    nextInteractionKey() { return "ik_" + randomUUID(); }
     reminderCurrent(pendingId) {
         const reminder = this.reminders.get(pendingId);
         return !!reminder && !this.disposed && reminder.expiresAt > this.now() && reminder.alive()
@@ -240,6 +241,7 @@ export class PendingManager {
             const enriched = enrichFromToolArguments(recent?.arguments);
             const record = {
                 pendingId: this.nextPendingId(),
+                interactionKey: this.nextInteractionKey(),
                 kind: "approval",
                 eventId: frame.eventId,
                 sessionId,
@@ -267,8 +269,10 @@ export class PendingManager {
         const wait = request.wait;
         const waitCallId = typeof wait?.callId === "string" ? wait.callId : undefined;
         const callId = waitCallId ?? this.assignRecentAskCall(sessionId);
+        const expiresAt = typeof request.expiresAt === "number" ? request.expiresAt : undefined;
         const record = {
             pendingId: this.nextPendingId(),
+            interactionKey: this.nextInteractionKey(),
             kind: "question",
             eventId: frame.eventId,
             sessionId,
@@ -280,6 +284,7 @@ export class PendingManager {
             questions,
             waitTimed: wait?.timed === true,
             createdAt: this.now(),
+            expiresAt,
             answerable: true,
             settleState: "pending",
             lastGeneration: this.ownerGeneration,
@@ -710,6 +715,7 @@ export class PendingManager {
             return {
                 kind: "approval",
                 pendingId: record.pendingId,
+                interactionKey: record.interactionKey,
                 sessionId: record.sessionId,
                 agentId: record.agentId,
                 toolName: record.toolName ?? "unknown",
@@ -727,6 +733,7 @@ export class PendingManager {
         return {
             kind: "question",
             pendingId: record.pendingId,
+            interactionKey: record.interactionKey,
             sessionId: record.sessionId,
             agentId: record.agentId,
             callId: record.callId ?? "",
@@ -769,13 +776,13 @@ export class PendingManager {
         return { submitted: true, settleState: "settled" };
     }
     audiences = new Map();
-    rememberCard(connection, pendingId, sessionId, kind) {
+    rememberCard(connection, pendingId, sessionId, kind, interactionKey) {
         let audience = this.audiences.get(connection.id);
         if (!audience) {
             audience = { connection, cards: new Map() };
             this.audiences.set(connection.id, audience);
         }
-        audience.cards.set(pendingId, { sessionId, kind });
+        audience.cards.set(pendingId, { sessionId, kind, ...(interactionKey === undefined ? {} : { interactionKey }) });
     }
     list(connection, canRead) {
         const records = [...this.live.values()].filter((record) => canRead?.(record.sessionId) ?? true);
@@ -785,7 +792,7 @@ export class PendingManager {
         if (!connection)
             return { revision: 0, items };
         for (const record of records)
-            this.rememberCard(connection, record.pendingId, record.sessionId, record.kind);
+            this.rememberCard(connection, record.pendingId, record.sessionId, record.kind, record.interactionKey);
         const signature = JSON.stringify(items);
         const last = this.scopedRevisions.get(connection.id);
         const revision = last?.signature === signature ? last.revision : (last?.revision ?? 0) + 1;
@@ -796,11 +803,77 @@ export class PendingManager {
     botSnapshot() {
         return { items: Array.from(this.live.values(), ({ sessionId, kind }) => ({ sessionId, kind })) };
     }
+    /**
+     * Read-only pending hints projected over `/mobile/bot-v2` for a single bound session.
+     * Never exposes `pendingId`, prompts, commandText, diffText, questions, reason, or toolName.
+     */
+    taskPendingHints(taskId, sessionId) {
+        const now = this.now();
+        const hints = [];
+        const seen = new Set();
+        const toExpiresAt = (record) => record.expiresAt !== undefined && Number.isSafeInteger(record.expiresAt) && record.expiresAt >= 0
+            ? record.expiresAt
+            : undefined;
+        const pushHint = (record, state) => {
+            if (hints.length >= 64)
+                return;
+            if (typeof record.interactionKey !== "string" || record.interactionKey.length === 0)
+                return;
+            if (seen.has(record.interactionKey))
+                return;
+            seen.add(record.interactionKey);
+            const expiresAt = toExpiresAt(record);
+            hints.push({
+                taskId,
+                sessionId,
+                kind: record.kind,
+                interactionKey: record.interactionKey,
+                state,
+                ...(expiresAt === undefined ? {} : { expiresAt }),
+            });
+        };
+        const liveForSession = [...this.live.values()]
+            .filter((record) => record.sessionId === sessionId)
+            .reverse()
+            .sort((a, b) => b.createdAt - a.createdAt);
+        for (const record of liveForSession) {
+            const state = record.expiresAt !== undefined && record.expiresAt <= now
+                ? "expired"
+                : record.kind === "question" && record.phase === "continued"
+                    ? "continued"
+                    : "open";
+            pushHint(record, state);
+        }
+        const retainedForSession = [...this.retained.values()]
+            .filter((record) => record.sessionId === sessionId)
+            .reverse()
+            .sort((a, b) => (b.closedAt ?? b.settledAt ?? b.createdAt) - (a.closedAt ?? a.settledAt ?? a.createdAt));
+        for (const record of retainedForSession) {
+            const reason = record.closedReason;
+            const state = reason === "settled"
+                ? "settled"
+                : reason === "expired"
+                    ? "expired"
+                    : reason === "revoked"
+                        ? "revoked"
+                        : "cancelled";
+            pushHint(record, state);
+        }
+        const parsed = parseBotTaskPendingResponse({
+            taskId,
+            sessionId,
+            revision: this.revision,
+            hints,
+        });
+        if (!parsed)
+            throw new BridgeError("internal/bridge-error", "invalid task pending projection");
+        return parsed;
+    }
     sendScoped(connection, frame, sessionId, canRead) {
         if (!canRead(sessionId))
             return;
         if (frame.t === "approval/request" || frame.t === "question/request") {
-            this.rememberCard(connection, frame.pendingId, sessionId, frame.t === "approval/request" ? "approval" : "question");
+            this.rememberCard(connection, frame.pendingId, sessionId, frame.t === "approval/request" ? "approval" : "question", frame.interactionKey);
         }
         if (frame.t === "interaction/closed")
             this.audiences.get(connection.id)?.cards.delete(frame.pendingId);
@@ -827,7 +900,14 @@ export class PendingManager {
             if (card.sessionId !== sessionId)
                 continue;
             audience.cards.delete(pendingId);
-            this.deps.sendTo(audience.connection, makeInteractionClosed({ pendingId, kind: card.kind, reason: "revoked", at: this.now() }));
+            this.deps.sendTo(audience.connection, makeInteractionClosed({
+                pendingId,
+                ...(card.interactionKey === undefined ? {} : { interactionKey: card.interactionKey }),
+                sessionId: card.sessionId,
+                kind: card.kind,
+                reason: "revoked",
+                at: this.now(),
+            }));
         }
     }
     closeConnection(connectionId) {
@@ -948,6 +1028,7 @@ export class PendingManager {
         if (record.kind === "approval") {
             return makeApprovalFrame({
                 pendingId: record.pendingId,
+                interactionKey: record.interactionKey,
                 sessionId: record.sessionId,
                 agentId: record.agentId,
                 toolName: record.toolName ?? "unknown",
@@ -964,6 +1045,7 @@ export class PendingManager {
         }
         return makeQuestionFrame({
             pendingId: record.pendingId,
+            interactionKey: record.interactionKey,
             sessionId: record.sessionId,
             agentId: record.agentId,
             callId: record.callId ?? "",
@@ -1002,7 +1084,14 @@ export class PendingManager {
     onBindingRevoked(bindingId, connections) {
         this.revokeScoped((record) => record.answer?.bindingId === bindingId, (record) => {
             for (const connection of connections) {
-                this.deps.sendTo(connection, makeInteractionClosed({ pendingId: record.pendingId, kind: record.kind, reason: "revoked", at: this.now() }));
+                this.deps.sendTo(connection, makeInteractionClosed({
+                    pendingId: record.pendingId,
+                    interactionKey: record.interactionKey,
+                    sessionId: record.sessionId,
+                    kind: record.kind,
+                    reason: "revoked",
+                    at: this.now(),
+                }));
             }
         });
     }
@@ -1010,7 +1099,14 @@ export class PendingManager {
     onDeviceRevoked(deviceId, connections) {
         this.revokeScoped((record) => record.answer?.deviceId === deviceId, (record) => {
             for (const connection of connections) {
-                this.deps.sendTo(connection, makeInteractionClosed({ pendingId: record.pendingId, kind: record.kind, reason: "revoked", at: this.now() }));
+                this.deps.sendTo(connection, makeInteractionClosed({
+                    pendingId: record.pendingId,
+                    interactionKey: record.interactionKey,
+                    sessionId: record.sessionId,
+                    kind: record.kind,
+                    reason: "revoked",
+                    at: this.now(),
+                }));
             }
         });
     }
@@ -1038,20 +1134,24 @@ export class PendingManager {
             this.live.delete(record.pendingId);
         if (record.eventId !== undefined)
             this.byEventId.delete(record.eventId);
+        const closedAt = this.now();
         record.answerable = false;
         record.closedReason = reason;
+        record.closedAt = closedAt;
         record.external = options.external === true;
         this.retained.set(record.pendingId, record);
         this.bumpRevision();
         const frame = makeInteractionClosed({
             pendingId: record.pendingId,
+            interactionKey: record.interactionKey,
+            sessionId: record.sessionId,
             kind: record.kind,
             reason,
             ...(record.outcome === undefined ? {} : { outcome: { value: record.outcome } }),
             ...(record.outcomeSource === undefined ? {} : { outcomeSource: record.outcomeSource }),
             ...(record.answer === undefined ? {} : { byDeviceId: record.answer.deviceId }),
             ...(options.external === true ? { external: true } : {}),
-            at: this.now(),
+            at: closedAt,
         });
         this.deps.broadcast(frame, record.sessionId);
         this.scheduleRetentionCleanup();
@@ -1089,6 +1189,7 @@ export class PendingManager {
             revision: this.revision,
             live: [...this.live.values()].map((record) => ({
                 pendingId: record.pendingId,
+                interactionKey: record.interactionKey,
                 kind: record.kind,
                 eventId: record.eventId ?? null,
                 callId: record.callId ?? null,

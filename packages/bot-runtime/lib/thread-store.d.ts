@@ -13,6 +13,15 @@ export interface ThreadSummaryRecord {
     readonly estimatedTokens: number;
     readonly updatedAt: number;
 }
+/**
+ * P7 space filter for history and summaries. `spaceId: null` limits a search to legacy, unclassified
+ * rows of one topic. Space rows always carry both IDs; legacy rows have neither.
+ */
+export interface ThreadSpaceFilter {
+    readonly spaceId: string | null;
+    /** Restrict to one context (a topic or a temporary context). Required when `spaceId` is null. */
+    readonly contextId?: string;
+}
 export interface ThreadHistorySearchHit {
     readonly messageId: string;
     readonly threadId: string;
@@ -65,7 +74,11 @@ export declare class BotThreadStore {
     /** Thread message count at the last topic-switch suggestion, or `null` when none since creation or clear. */
     getSuggestionMark(botId: string, accountId: string, threadId: string): number | null;
     markSuggestion(botId: string, accountId: string, threadId: string, messageCount: number): void;
-    getSummary(botId: string, accountId: string, threadId: string): ThreadSummaryRecord | null;
+    /**
+     * Returns the topic's L3 summary. With `space`, only a summary written for exactly that space
+     * (or, for `spaceId: null`, an unclassified legacy summary) is returned; without it, only a legacy one.
+     */
+    getSummary(botId: string, accountId: string, threadId: string, space?: ThreadSpaceFilter): ThreadSummaryRecord | null;
     upsertSummary(record: {
         readonly threadId: string;
         readonly botId: string;
@@ -74,13 +87,18 @@ export declare class BotThreadStore {
         readonly coveredMessageIds: readonly string[];
         readonly coveredUntilTs: number;
         readonly now?: number;
+        /** P7 owning space. Omit for legacy topics. */
+        readonly spaceId?: string;
     }): ThreadSummaryRecord;
     indexHistoryMessages(botId: string, accountId: string, threadId: string, messages: ReadonlyArray<{
         readonly messageId: string;
         readonly role: string;
         readonly content: string;
         readonly createdAt: number;
-    }>, now?: number): void;
+    }>, now?: number, space?: {
+        readonly spaceId: string;
+        readonly contextId: string;
+    }): void;
     /**
      * Read-only full-text search over earlier verbatim messages stored in `thread_history_index`,
      * strictly isolated by `(botId, accountId)` and optionally narrowed to a single `threadId`.
@@ -91,6 +109,11 @@ export declare class BotThreadStore {
         readonly query: string;
         readonly threadId?: string;
         readonly limit?: number;
+        /**
+         * P7 space filter. Without it only legacy rows are searched, so a node that does not route
+         * spaces never reads space-owned history.
+         */
+        readonly space?: ThreadSpaceFilter;
     }): ThreadHistorySearchHit[];
     /**
      * Clears L3 summary and verbatim search index for a single thread while keeping
@@ -101,6 +124,21 @@ export declare class BotThreadStore {
         readonly clearedIndexCount: number;
     };
     deleteThreadRecord(botId: string, accountId: string, threadId: string, now?: number): void;
+    /** Exact owner lookup of one indexed message, e.g. to verify the source space of a transfer. */
+    getIndexedMessage(botId: string, accountId: string, messageId: string): {
+        readonly messageId: string;
+        readonly threadId: string;
+        readonly role: string;
+        readonly content: string;
+        readonly createdAt: number;
+        readonly spaceId: string | null;
+        readonly contextId: string | null;
+    } | null;
+    /**
+     * Removes the verbatim index of one P7 temporary context. Temporary contexts index their messages
+     * under `thread_id = context_id`, so they never count toward or title the display topic.
+     */
+    clearContextHistory(botId: string, accountId: string, contextId: string): number;
     listAllThreadIdsForBot(botId: string, accountId: string): string[];
     purgeBotThreads(botId: string, accountId: string): void;
     purgeAccountThreads(accountId: string): void;

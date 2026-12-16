@@ -1,3 +1,4 @@
+import type { TaskRefusal } from './bot-tasks.ts';
 import type { DatabaseSync } from 'node:sqlite';
 export interface CommandKey {
     platformId: string;
@@ -17,11 +18,21 @@ export interface TaskCommand extends CommandKey {
 export interface TaskReceipt {
     requestId: string;
     phase: 'unknown' | 'bound' | 'accepted' | 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+    refusal?: TaskRefusal;
+    refusalDigest?: string;
     sessionId?: string;
     turnId?: string;
     sourceSeq?: number;
 }
 export declare const taskHash: (value: unknown) => string;
+export declare function taskRefusal(c: TaskCommand, requestId: string, sessionId: string, sourceSeq: number, refusal: TaskRefusal): {
+    refusalDigest: string;
+    requestId: string;
+    sessionId: string;
+    phase: "cancelled";
+    sourceSeq: number;
+    refusal: TaskRefusal;
+};
 export declare function isTaskCommand(value: unknown): value is TaskCommand;
 export declare function isTaskReceipt(command: TaskCommand, value: unknown): value is TaskReceipt;
 /** A newly inserted intent is the only token to attempt an external effect. A crash consumes it too. */

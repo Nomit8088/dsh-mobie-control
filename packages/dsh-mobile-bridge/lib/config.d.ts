@@ -86,6 +86,8 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     platformControlEnabled: z<boolean, boolean, "defined">;
     platformPushEnabled: z<boolean, boolean, "defined">;
     platformEnvironmentFile: z<string, string, "plain">;
+    /** Opt in to read-only P8 setup previews from `platformEnvironmentFile`. This build never executes a setup run. */
+    platformEnvironmentSetupPreview: z<boolean, boolean, "defined">;
     platformSkillRoot: z<string, string, "plain">;
     /** Opt in to editable copies under `platformSkillRoot/workspace` whose changes are uploaded as candidates. */
     platformSkillEditEnabled: z<boolean, boolean, "defined">;
@@ -121,6 +123,8 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     platformTaskDiscoveryEnabled: z<boolean, boolean, "defined">;
     /** Opt in to enabling Plan 1 managed task execution on `/mobile/bot-v2` via CordisTaskHost (default false; mutually exclusive with ordinary `/mobile/bot-v1`). */
     platformTaskWritesEnabled: z<boolean, boolean, "defined">;
+    /** Opt in to read-only declared-deliverable export (`task/export/list`, `task/export/chunk`) on `/mobile/bot-v2` (default false; needs task discovery or writes). */
+    platformTaskExportsEnabled: z<boolean, boolean, "defined">;
     /** Enable controlled loopback dev-server preview over Tailnet (exclusive mode only). */
     devPreviewEnabled: z<boolean, boolean, "volatile-defined">;
     /** Optional comma-separated allowed ports or min-max ranges (e.g. "3000-3999,5173"). */
@@ -195,6 +199,8 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     platformControlEnabled: z<boolean, boolean, "defined">;
     platformPushEnabled: z<boolean, boolean, "defined">;
     platformEnvironmentFile: z<string, string, "plain">;
+    /** Opt in to read-only P8 setup previews from `platformEnvironmentFile`. This build never executes a setup run. */
+    platformEnvironmentSetupPreview: z<boolean, boolean, "defined">;
     platformSkillRoot: z<string, string, "plain">;
     /** Opt in to editable copies under `platformSkillRoot/workspace` whose changes are uploaded as candidates. */
     platformSkillEditEnabled: z<boolean, boolean, "defined">;
@@ -230,6 +236,8 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     platformTaskDiscoveryEnabled: z<boolean, boolean, "defined">;
     /** Opt in to enabling Plan 1 managed task execution on `/mobile/bot-v2` via CordisTaskHost (default false; mutually exclusive with ordinary `/mobile/bot-v1`). */
     platformTaskWritesEnabled: z<boolean, boolean, "defined">;
+    /** Opt in to read-only declared-deliverable export (`task/export/list`, `task/export/chunk`) on `/mobile/bot-v2` (default false; needs task discovery or writes). */
+    platformTaskExportsEnabled: z<boolean, boolean, "defined">;
     /** Enable controlled loopback dev-server preview over Tailnet (exclusive mode only). */
     devPreviewEnabled: z<boolean, boolean, "volatile-defined">;
     /** Optional comma-separated allowed ports or min-max ranges (e.g. "3000-3999,5173"). */

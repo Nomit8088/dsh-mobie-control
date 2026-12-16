@@ -157,10 +157,33 @@ export interface BotDshDispatchConfig {
     readonly taskWrites?: boolean;
     /** Optional explicit task action allowlist. When omitted and `taskWrites` is enabled, defaults to all 5 native DSH actions per single-user decision D8. */
     readonly taskActions?: readonly TaskAction[];
+    /**
+     * P4-D opt-in: node-held read-only snapshots of declared task deliverables (`bot/v1/task-files`). Default off.
+     * Independent of `taskWrites`; requires `enabled`.
+     */
+    readonly taskFiles?: boolean;
+    /**
+     * P5 opt-in: explicit node offline queue (`bot/v1/task-queue`, `bot/task/queue/*`). Default off.
+     * Requires `enabled`; `bot/task/queue/submit` additionally needs `taskWrites`.
+     */
+    readonly taskQueue?: boolean;
+    /** Per (account, Bot, space) snapshot quota in bytes. Default 256 MiB. */
+    readonly taskFileQuotaBytes?: number;
+    /** Retention for unpinned snapshots in days. Default 90. Pinned snapshots are never pruned. */
+    readonly taskFileRetentionDays?: number;
 }
 export declare const ALL_DSH_TASK_ACTIONS: readonly TaskAction[];
 /** Task writes stay off unless dispatch is enabled and the node configuration sets exactly true. */
 export declare function dshTaskWritesEnabled(config: Pick<BotRuntimeConfig, "dshDispatch">): boolean;
+/** Task file snapshots stay off unless dispatch is enabled and the node configuration sets `taskFiles` exactly true. */
+export declare function dshTaskFilesEnabled(config: Pick<BotRuntimeConfig, "dshDispatch">): boolean;
+/** The node queue stays off unless dispatch is enabled and the node configuration sets `taskQueue` exactly true. */
+export declare function dshTaskQueueEnabled(config: Pick<BotRuntimeConfig, "dshDispatch">): boolean;
+/** Resolved snapshot quota and retention (ms). */
+export declare function dshTaskFileLimits(config: Pick<BotRuntimeConfig, "dshDispatch">): {
+    quotaBytes: number;
+    retentionMs: number;
+};
 /** Resolve configured task actions for `BotDshDispatch` (returns explicit list or all 5 actions under D8 when `taskWrites` is enabled). */
 export declare function dshTaskActions(config: Pick<BotRuntimeConfig, "dshDispatch">): readonly TaskAction[];
 export declare function resolveDshRelayConfig(config: BotRuntimeConfig): {
@@ -184,6 +207,13 @@ export interface IntranetHostRule {
 export declare const DEFAULT_OBSIDIAN_MAX_VAULT_BYTES: number;
 export declare const DEFAULT_OBSIDIAN_MAX_FILE_BYTES: number;
 export declare const DEFAULT_OBSIDIAN_SYNC_INTERVAL_SEC = 60;
+export interface BotSpacesConfig {
+    readonly enabled?: boolean;
+    /** Raw P6 knowledge configuration; validated by the knowledge module, never interpreted here. */
+    readonly knowledge?: unknown;
+}
+/** True only when node config explicitly opts into P7 space routing. */
+export declare function spacesEnabled(config: Pick<BotRuntimeConfig, "spaces">): boolean;
 export interface BotRuntimeConfig {
     readonly nodeId: string;
     readonly nodeDisplayName?: string;
@@ -211,6 +241,12 @@ export interface BotRuntimeConfig {
     /** Admin-only Mac mini host computer control reverse bridge configuration (loopback-only). */
     readonly computer?: BotComputerConfig;
     readonly dshDispatch?: BotDshDispatchConfig;
+    /**
+     * P7 space routing (off by default). Only with `enabled: true` does the node report `spaces`,
+     * accept the signed `spaces` policy section and negotiate `bot/v1/spaces`. `knowledge` is the P6
+     * knowledge node configuration, validated by the knowledge module.
+     */
+    readonly spaces?: BotSpacesConfig;
     readonly dshRelay?: BotDshRelayConfig;
     readonly intranetHostAllowlist?: readonly IntranetHostRule[];
     readonly gitlab?: {

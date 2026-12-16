@@ -5,7 +5,7 @@ import { deliveryBinding, skillAuthority, skillProjection, skillSubject } from "
 const uid = (prefix) => prefix + randomBytes(16).toString('hex');
 const target = (accountId, targetId) => ({ targetKind: 'host', accountId, targetId });
 const tables = { host: 'platform_environment_hosts', template: 'platform_environment_templates', instance: 'platform_environment_instances' };
-function page(items, scope, input, identity) {
+export function page(items, scope, input, identity) {
     const token = (item) => environmentDigest([scope, identity(item)]);
     const start = input.cursor ? items.findIndex(i => token(i) === input.cursor) + 1 : 0;
     requirePlatform(!input.cursor || start > 0, 'revision/conflict');
@@ -59,14 +59,16 @@ export class PlatformEnvironments {
             requirePlatform(binding && this.bound(account, host, binding), 'permission/denied');
         }
     }
-    write(subject, method, input, apply, authorizeReplay) {
+    write(subject, method, input, apply, authorizeReplay, replay) {
         const args = [subject, method, input.operationId], digest = environmentDigest(input);
         const old = this.db.prepare('SELECT digest,receipt FROM platform_environment_operations WHERE subject=? AND method=? AND operation_id=?').get(...args);
         if (old) {
             requirePlatform(old.digest === digest, 'operation/conflict');
             const receipt = JSON.parse(String(old.receipt));
             authorizeReplay?.(receipt.id);
-            return receipt;
+            // The stored receipt identifies the operation; a caller that must decide again (setup report `control`)
+            // supplies its own replay result instead of inheriting a decision made in the past.
+            return replay ? replay(receipt) : receipt;
         }
         const receipt = apply();
         this.db.prepare('INSERT INTO platform_environment_operations VALUES (?,?,?,?,?)').run(...args, digest, json(receipt));

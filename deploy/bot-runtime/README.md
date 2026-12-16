@@ -13,7 +13,8 @@
 
 1. 在节点的 `bots.json` 手工配置 `skills.managedSpaces`，按[受管技能](../../docs/bot/architecture.md#受管技能)填写测试账号、个人 Bot、空间和资源列表。Gateway 不会自动下发这个映射。检查平台同步和目标宿主授权，只有经批准的写入环境才开启节点 `dshDispatch.taskWrites` 和 Bridge 的 `platformTaskWritesEnabled`。
 2. App 握手须声明 `bot/v1/core`、`bot/v1/threads`、`bot/v1/skills`、`bot/v1/managed-skills`、`bot/v1/dsh-dispatch` 和 `bot/v1/tasks`，执行还需 `bot/v1/tasks-execute`。在 `bot/accepted` 核实协商结果。通过 `bot/dsh/connection` 的 `toggle` 打开连接后再 resolve。任务能力缺失时先查空间映射和能力位，`permission/denied` 时核实开关和授权，勿自动重投写入。
-3. 遇到 `dsh/unavailable` 时，从容器内多次计时解析 Gateway 域名，例如 `docker compose exec bot-runtime node -e "console.time('dns');require('node:dns').lookup('www.timonstack.cloud',e=>{console.timeEnd('dns');if(e)throw e})"`。Colima 下失效的首选 DNS 可能让每次查询耗时约 4 秒，耗尽 `taskAuthority` 的 4 秒预算。选择本网络允许且可达的解析器，通过 Compose 覆盖文件配置服务的 `dns`。重建时始终带上该覆盖文件，复测解析和任务发现。只用基础编排重建会丢失覆盖。
+3. 任务交付物快照另需节点 `dshDispatch.taskFiles: true`（默认关闭，与写开关无关）和 Bridge `platformTaskExportsEnabled`。快照存于节点数据目录 `task-files/`，配额 `dshDispatch.taskFileQuotaBytes`（默认 256 MiB，按账号、Bot、空间计）、保留期 `dshDispatch.taskFileRetentionDays`（默认 90 天，收藏不自动清理）。见[交付物快照](../../docs/shared/protocol.md#任务视图待办关联与交付物快照p4)。
+4. 遇到 `dsh/unavailable` 时，从容器内多次计时解析 Gateway 域名，例如 `docker compose exec bot-runtime node -e "console.time('dns');require('node:dns').lookup('www.timonstack.cloud',e=>{console.timeEnd('dns');if(e)throw e})"`。Colima 下失效的首选 DNS 可能让每次查询耗时约 4 秒，耗尽 `taskAuthority` 的 4 秒预算。选择本网络允许且可达的解析器，通过 Compose 覆盖文件配置服务的 `dns`。重建时始终带上该覆盖文件，复测解析和任务发现。只用基础编排重建会丢失覆盖。
 
 ## 首次部署步骤
 
@@ -190,6 +191,25 @@ Bot 节点负责连接器和远程 MCP 的凭据与执行。Gateway 通过账号
 ```
 
 `search.items` 和 `detail.item` 是从 JSON 根定位列表与详情的路径，空数组指根对象。`fields.uuid` 和 `fields.code` 必填且使用不同路径，标题、状态、说明可选。两个操作的 `success` 可选，配置后要求指定字段与 `equals` 严格相等。详情 UUID 也可按契约绑定到 query 或 JSON body。使用 path 时，路由须恰好包含一个对应占位段。[夹具](../../packages/bot-runtime/test/cteam-api.test.mjs)
+
+### 空间与知识库（P6、P7，默认关闭）
+
+`spaces.enabled: true` 打开空间路由，账号签名策略带 `spaces` 段后才协商。`spaces.knowledge` 由 [knowledge-service](../../packages/bot-runtime/src/knowledge-service.ts) 严格校验，配置中不允许出现令牌或密钥，非 HTTPS 地址与未知键均拒绝：
+
+```json
+{ "spaces": { "enabled": true, "knowledge": { "enabled": true,
+  "notion": { "clientId": "cetus-node-notion", "redirectUri": "https://node.example.com/oauth/notion/callback",
+              "authorizeUrl": "https://api.notion.com/v1/oauth/authorize", "pkce": true },
+  "obsidian": { "libraries": [
+    { "libraryId": "lib_dev_kb", "accountIds": ["acc_owner"], "botIds": ["bot_dev"],
+      "remoteUrl": "https://git.example.com/team/kb.git", "branch": "main", "notesSubdir": "notes",
+      "credentialEnv": "CETUS_KB_DEV_TOKEN", "intranet": false } ] } } } }
+```
+
+- Obsidian 库必须列出 `accountIds`，名单外的账号即使在签名策略中写了同一库 ID 也不会克隆、保护或读取。只读凭据从 `credentialEnv` 读取，远端经连接器目的地解析固定地址，`intranet: true` 才走内网白名单。
+- 知识状态保存在 `dataDir/knowledge.sqlite`，令牌以 `connectorEncryptionKey` 派生的子密钥加密。备份时与 `ledger.sqlite` 一同处理。
+- Notion 上游尚无生产实现，未注入时 Notion 库不可用。真实授权、页面类型与撤权须另行验证。
+- 回退时关闭 `spaces.enabled`，节点拒绝已绑定话题，保留空间表与 `knowledge.sqlite`。
 
 ## Admin 专属 Mac mini 宿主机电脑控制桥接（可选）
 

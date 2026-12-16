@@ -16,7 +16,7 @@
 import { createHash, createPrivateKey, createPublicKey, sign as nodeSign, verify as nodeVerify } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { CAP_RESOURCES_V1, ENVIRONMENT_HEADER, CAP_ENVIRONMENTS_V1, ENVIRONMENT_PATHS, checkPlatformWindow, parsePlatformChallenge, PLATFORM_MAX_HTTP_BODY_BYTES, isPublicPlatformOrigin, platformCanonicalJson, platformSigningBytes, } from "@dsh-mobile/protocol";
+import { CAP_RESOURCES_V1, ENVIRONMENT_HEADER, CAP_ENVIRONMENTS_V1, ENVIRONMENT_PATHS, CAP_ENVIRONMENT_SETUP_V1, ENVIRONMENT_SETUP_HEADER, ENVIRONMENT_SETUP_PATHS, checkPlatformWindow, parsePlatformChallenge, PLATFORM_MAX_HTTP_BODY_BYTES, isPublicPlatformOrigin, platformCanonicalJson, platformSigningBytes, } from "@dsh-mobile/protocol";
 /** Raw Ed25519 SubjectPublicKeyInfo prefix (everything before the 32 raw bytes). */
 export const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 /** Raw Ed25519 PKCS#8 prefix (everything before the 32-byte seed). */
@@ -159,8 +159,9 @@ function encodeHeader(value) {
 export async function signPlatformRequest(transport, key, input) {
     const bodyDigest = sha256Hex(platformCanonicalJson(input.payload));
     const environment = input.path === ENVIRONMENT_PATHS.plan || input.path === ENVIRONMENT_PATHS.report;
-    const capability = environment ? CAP_ENVIRONMENTS_V1 : CAP_RESOURCES_V1;
-    const header = environment ? ENVIRONMENT_HEADER : 'x-cetus-resources';
+    const setup = input.path === ENVIRONMENT_SETUP_PATHS.plan || input.path === ENVIRONMENT_SETUP_PATHS.report || input.path === ENVIRONMENT_SETUP_PATHS.evidence;
+    const capability = setup ? CAP_ENVIRONMENT_SETUP_V1 : environment ? CAP_ENVIRONMENTS_V1 : CAP_RESOURCES_V1;
+    const header = setup ? ENVIRONMENT_SETUP_HEADER : environment ? ENVIRONMENT_HEADER : 'x-cetus-resources';
     const resourceHeaders = input.resources ? { [header]: capability } : undefined;
     const challengeResponse = await transport.send({
         method: "POST",

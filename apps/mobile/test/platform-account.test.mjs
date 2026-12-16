@@ -41,6 +41,8 @@ import {
   PLATFORM_INSTANCE_PRESENCE_HEADER,
   PLATFORM_INSTANCE_PRESENCE_VERSION,
   PLATFORM_APP_BOT_DSH_GRANTS_PATH,
+  PLATFORM_APP_BOT_SPACES_LIST_PATH,
+  PLATFORM_APP_BOT_SPACES_POLICY_PATH,
   PLATFORM_APP_BOT_DSH_HOSTS_PATH,
   PLATFORM_APP_PROFILE_PATH,
   PLATFORM_APP_PROFILE_NAME_PATH,
@@ -150,6 +152,8 @@ const ROUTES = new Map([
   ["/api/v1/app/registrations", ["app-register", "GET"]],
   [PLATFORM_APP_BOT_DSH_HOSTS_PATH, ["app-register", "GET"]],
   [PLATFORM_APP_BOT_DSH_GRANTS_PATH, ["app-register", "POST"]],
+  [PLATFORM_APP_BOT_SPACES_LIST_PATH, ["app-register", "POST"]],
+  [PLATFORM_APP_BOT_SPACES_POLICY_PATH, ["app-register", "POST"]],
   [PLATFORM_APP_PROFILE_PATH, ["app-register", "GET"]],
   [PLATFORM_APP_PROFILE_NAME_PATH, ["app-register", "POST"]],
   [PLATFORM_APP_PROFILE_AVATAR_PATH, ["app-register", "POST"]],
@@ -672,6 +676,25 @@ class FakeGateway {
         host.revision += 1;
         host.grantEpoch += 1;
         return { status: 200, body: host };
+      }
+      case PLATFORM_APP_BOT_SPACES_LIST_PATH:
+      case PLATFORM_APP_BOT_SPACES_POLICY_PATH: {
+        const registration = this.registrations.get(verified.identity.registrationId);
+        if (!registration || registration.approval !== "approved" || registration.accountId !== session.accountId) throw new HttpError(403, "device/not-approved");
+        const fixture = this.botSpaces;
+        if (!fixture) throw new HttpError(404, "resource/not-found");
+        if (body.nodeId !== fixture.nodeId || body.botId !== fixture.botId || body.registrationId !== registration.registrationId) {
+          throw new HttpError(403, "permission/denied");
+        }
+        if (path === PLATFORM_APP_BOT_SPACES_LIST_PATH) return { status: 200, body: fixture.reply?.() ?? { policyRevision: fixture.policyRevision, items: fixture.items } };
+        const current = fixture.items.find(item => item.spaceId === body.spaceId);
+        if ((current?.revision ?? 0) !== body.expectedRevision) throw new HttpError(409, "revision/conflict");
+        const revision = (current?.revision ?? 0) + 1;
+        const grant = { botId: body.botId, spaceId: body.spaceId, kind: body.kind, revision, enabled: body.enabled, egress: body.egress,
+          resources: body.resources.map(resource => ({ ...resource, revision })) };
+        fixture.items = [...fixture.items.filter(item => item.spaceId !== body.spaceId), grant];
+        fixture.policyRevision += 1;
+        return { status: 200, body: fixture.policyReply?.(body) ?? { spaceId: body.spaceId, revision, policyRevision: fixture.policyRevision } };
       }
       case "/api/v1/business-leases":
         if (this.leaseDenial !== null) throw new HttpError(403, "permission/denied", this.leaseDenial);
@@ -1644,6 +1667,67 @@ test("Bot DSH host reads and CAS writes use approved registration proof and exac
     assert.equal(revoked.value.revision, 2);
     const fakeRegistration = "reg_" + b64urlEncode(randomBytes(16));
     assert.equal((await client.listBotDshHosts(fakeRegistration)).code, "device/not-approved");
+  });
+});
+
+test("P7 space policy list and CAS writes use registered App proof, exact bodies and strict response checks", async () => {
+  const clock = { value: 1_700_000_000_000 };
+  await withGateway({ clock }, async gateway => {
+    gateway.addAccount("alice", "pw");
+    const { client } = await makeClient({ gateway, clock, store: makeStore(), seed: await makeSeedIdentity() });
+    await client.init();
+    assert.equal((await client.login({ username: "alice", password: "pw" })).ok, true);
+    const { registrationId } = (await client.registerPhone()).value;
+    const nodeId = "bn_" + "a".repeat(32);
+    const target = { registrationId, nodeId, botId: "mybot" };
+
+    assert.deepEqual(await client.listBotSpacePolicies(target), { ok: true, value: null }, "a Gateway without the route hides the entry");
+    gateway.botSpaces = { nodeId, botId: "mybot", policyRevision: 0, items: [] };
+    const start = gateway.requestLog.length;
+    assert.deepEqual(await client.listBotSpacePolicies(target), { ok: true, value: { policyRevision: 0, items: [] } });
+    const input = {
+      ...target, spaceId: "sp_personal", kind: "personal", enabled: true, egress: false, expectedRevision: 0,
+      resources: [
+        { resourceType: "knowledge-library", resourceId: "lib_notion", provider: "notion", actions: ["read", "write"] },
+        { resourceType: "connector", resourceId: "google", actions: ["read"] },
+      ],
+    };
+    assert.deepEqual(await client.setBotSpacePolicy(input), { ok: true, value: { spaceId: "sp_personal", revision: 1, policyRevision: 1 } });
+    const [listProof, list, postProof, post] = gateway.requestLog.slice(start);
+    assert.deepEqual([list.method, list.path, list.body], ["POST", PLATFORM_APP_BOT_SPACES_LIST_PATH, platformCanonicalJson(target)]);
+    assert.deepEqual([post.method, post.path, post.body], ["POST", PLATFORM_APP_BOT_SPACES_POLICY_PATH, platformCanonicalJson(input)]);
+    for (const [proof, request] of [[listProof, list], [postProof, post]]) {
+      const challenge = JSON.parse(proof.body);
+      assert.equal(challenge.path, request.path);
+      assert.equal(challenge.registrationId, registrationId);
+      assert.equal(challenge.bodyDigest, sha256Hex(request.body));
+    }
+    const listed = await client.listBotSpacePolicies(target);
+    assert.equal(listed.value.items[0].resources[0].revision, 1);
+
+    assert.equal((await client.setBotSpacePolicy(input)).code, "revision/conflict");
+    // Local validation with the shared parser: no request leaves the phone.
+    const count = gateway.requestLog.length;
+    for (const bad of [
+      { ...input, registrationId: undefined },
+      { ...input, resources: [{ resourceType: "knowledge-library", resourceId: "lib", provider: "obsidian", actions: ["write"] }] },
+      { ...input, resources: [{ resourceType: "connector", resourceId: "google", actions: ["write"] }] },
+      { ...input, resources: [{ resourceType: "dsh-host", resourceId: "h_1", actions: ["dispatch"], revision: 1 }] },
+      { ...input, kind: "admin" },
+    ]) assert.equal((await client.setBotSpacePolicy(bad)).error, "invalid-input");
+    assert.equal(gateway.requestLog.length, count);
+
+    // Responses are validated strictly.
+    gateway.botSpaces.policyReply = body => ({ spaceId: "sp_other", revision: 9, policyRevision: 9 });
+    assert.equal((await client.setBotSpacePolicy({ ...input, expectedRevision: 1 })).error, "invalid-response");
+    gateway.botSpaces.policyReply = () => ({ spaceId: "sp_personal", revision: 2, policyRevision: 3, extra: true });
+    assert.equal((await client.setBotSpacePolicy({ ...input, expectedRevision: 2 })).error, "invalid-response");
+    gateway.botSpaces.reply = () => ({ policyRevision: 1, items: [{ ...listed.value.items[0], botId: "other" }] });
+    assert.equal((await client.listBotSpacePolicies(target)).error, "invalid-response", "grant of another Bot");
+    gateway.botSpaces.reply = () => ({ policyRevision: 1, items: [{ ...listed.value.items[0], resources: [{ resourceType: "connector", resourceId: "google", actions: ["read"] }] }] });
+    assert.equal((await client.listBotSpacePolicies(target)).error, "invalid-response", "resource without revision");
+    delete gateway.botSpaces.reply;
+    assert.equal((await client.listBotSpacePolicies({ ...target, botId: "nobot" })).code, "permission/denied");
   });
 });
 

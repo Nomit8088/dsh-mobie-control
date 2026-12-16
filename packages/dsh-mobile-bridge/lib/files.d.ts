@@ -1,23 +1,3 @@
-/**
- * Deliverable file reads (protocol §5.11): resolves `deliverables/presented`
- * coordinates `{sessionId, seq, index}` against the session's durable log and
- * serves bounded byte windows through the Host `fs` service.
- *
- * Design constraints (docs/shared/protocol.md §5.11):
- *  - State-free: the host keeps no download sessions; reconnects resume by
- *    re-sending `(offset, length)`. `file/read/abort` is therefore a
- *    cooperative no-op that only aborts reads still in flight.
- *  - Declaration-is-capability: a file is readable iff this session's durable
- *    log carries a `deliverables/presented` declaration for it. The phone
- *    never supplies a path, so path injection cannot occur. `inWorkspace` is
- *    reported (not enforced) so the phone can warn on out-of-workspace
- *    deliverables — the amplification of shipping host bytes across the wire
- *    is a different exposure class from the Web's local open.
- *  - Refuse, never truncate: an over-limit `length` or whole file fails with
- *    `file/too-large`; a clipped window would read as a complete one.
- *  - `maxInFlight` is defined but enforced nowhere in the transport, so this
- *    service keeps its own per-connection window cap.
- */
 import { type DeliverableTarget, type FileListValue, type FileReadValue, type FileStatValue, type SessionRecord } from "@dsh-mobile/protocol";
 import type { SessionService } from "./sessions.ts";
 /**
@@ -72,6 +52,22 @@ export interface FileServiceOptions {
     limits?: Partial<FileLimits>;
     /** Diagnostics only: coordinates and byte counts, never payload bytes or full paths. */
     log?: (level: "info" | "warn" | "error", message: string) => void;
+    /**
+     * Canonical (symlink-free) form of a host process path, used for export containment. Defaults to
+     * `fs.promises.realpath`, matching the local DSH fs backend whose process paths are host paths.
+     */
+    realpath?: (path: string) => Promise<string>;
+}
+/** One declaration resolved once (see {@link FileService.declaredTarget}); `info` is absent when the file no longer stats. */
+export interface DeclaredTarget {
+    target: FsTargetLike;
+    /** Host display (process) path. Host-local only; never sent to a Bot node. */
+    path: string;
+    workspaceRoot?: string;
+    /** Host display path of the resolved workspace root. */
+    rootPath?: string;
+    inWorkspace?: boolean;
+    info?: FsInfoLike;
 }
 /** Trailing path segment; the host may be Windows, so both separators count. */
 export declare function basenameOf(path: string): string;
@@ -81,6 +77,7 @@ export declare class FileService {
     private readonly sessions;
     private readonly limits;
     private readonly log;
+    private readonly realpathFn;
     private readonly windows;
     /** Each queued or running read owns a distinct abort handle, even for the same coordinates. */
     private readonly activeReads;
@@ -90,6 +87,50 @@ export declare class FileService {
         turnWindow?: number;
         maxItems?: number;
     }): Promise<FileListValue>;
+    /**
+     * Newest declarations (one per path) resolved against ONE workspace-root lookup, without kind sampling.
+     * For callers that classify files themselves (task export). Host failures leave `resolved` undefined;
+     * authority failures from `scope.authorize` still throw.
+     */
+    declaredTargets(scope: FileScope, args: {
+        sessionId: string;
+        maxItems: number;
+    }): Promise<{
+        workspaceRoot?: string;
+        /** Host display path of the resolved workspace root. */
+        rootPath?: string;
+        items: Array<{
+            seq: number;
+            index: number;
+            declaredPath: string;
+            resolved?: DeclaredTarget;
+        }>;
+        truncated: boolean;
+    }>;
+    /**
+     * Resolve one persisted declaration once: target, host display path, workspace root, containment and stat.
+     * A missing declaration throws `file/not-found`; a missing file returns without `info`.
+     */
+    declaredTarget(scope: FileScope, args: {
+        sessionId: string;
+        target: DeliverableTarget;
+    }, signal?: AbortSignal): Promise<DeclaredTarget & {
+        declaredPath: string;
+    }>;
+    /** Raw host window for a target obtained from {@link declaredTarget}; callers pin the version themselves. */
+    readWindow(target: FsTargetLike, range: {
+        offset: number;
+        length: number;
+    }, signal?: AbortSignal): Promise<Uint8Array>;
+    /** Fresh host stat for a target obtained from {@link declaredTarget}. */
+    statTarget(target: FsTargetLike, signal?: AbortSignal): Promise<FsInfoLike | undefined>;
+    /** Host display path (process path) of a resolved target. */
+    processPathOf(target: FsTargetLike): string;
+    /** Canonical host path (symlinks resolved); throws when the path does not exist. */
+    realpathOf(path: string): Promise<string>;
+    private scanDeclarations;
+    private rootTargetOf;
+    private resolveWithRoot;
     stat(scope: FileScope, args: {
         sessionId: string;
         target: DeliverableTarget;
@@ -108,6 +149,14 @@ export declare class FileService {
         sessionId: string;
         target: DeliverableTarget;
     }): Record<string, never>;
+    /**
+     * Run a caller-driven read under the same per-connection window cap and abort tracking as {@link read}:
+     * the signal aborts when the connection is released or the session retired.
+     */
+    withReadSlot<T>(scope: FileScope, connectionKey: string, args: {
+        sessionId: string;
+        target: DeliverableTarget;
+    }, fn: (signal: AbortSignal) => Promise<T>): Promise<T>;
     /** Resolve only a persisted declaration; preview extensions reuse the same authority. */
     locate(scope: FileScope, args: {
         sessionId: string;

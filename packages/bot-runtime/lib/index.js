@@ -1,14 +1,17 @@
+import { hkdfSync } from "node:crypto";
 import { mkdirSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { BOT_CAP_CTEAM_CONNECTION, BOT_CAP_DSH_DISPATCH, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_OBSIDIAN_CONNECTION, BotError, } from "@dsh-mobile/protocol";
 import { BotAdmissionController, } from "./admission.js";
 import { BotBrowserManager, } from "./capabilities/browser.js";
 import { BotSandboxFs } from "./capabilities/sandbox-fs.js";
 import { resolveBotSearchOptions } from "./capabilities/search.js";
-import { projectUserBotDescriptor, resolveBotBrowserConfig, resolveBotComputerConfig, resolveBotMemoryConfig, resolveBotSkillsConfig, dshTaskActions, dshTaskWritesEnabled, resolveDshRelayConfig, validateBotRuntimeConfig, } from "./config.js";
+import { projectUserBotDescriptor, resolveBotBrowserConfig, resolveBotComputerConfig, resolveBotMemoryConfig, resolveBotSkillsConfig, dshTaskActions, dshTaskQueueEnabled, dshTaskWritesEnabled, dshTaskFilesEnabled, dshTaskFileLimits, resolveDshRelayConfig, spacesEnabled, validateBotRuntimeConfig, } from "./config.js";
 import { ComputerBridgeServer } from "./computer-bridge.js";
 import { BotDshDispatch } from "./dsh-dispatch.js";
-import { createDshTaskCall, createDshTaskLookup } from "./dsh-task-call.js";
+import { createDshTaskCall, createDshTaskExportReader, createDshTaskLookup, createDshTaskPendingReader } from "./dsh-task-call.js";
+import { createTaskFileAuthorityCheck } from "./task-files.js";
 import { DshTailnetRelayServer, openDirectDshSocket } from "./dsh-transport.js";
 import { BotConnectorStatusRegistry, } from "./connector-status.js";
 import { MastraEngine } from "./engine/mastra-engine.js";
@@ -23,12 +26,15 @@ import { BotManagedSkills } from "./managed-skills.js";
 import { BotPlatformSync } from "./platform-sync.js";
 import { BotSkillManager, } from "./skills.js";
 import { BotWssServer } from "./transport.js";
+import { BotSpaceRuntime } from "./space-runtime.js";
+import { BotKnowledgeService, validateKnowledgeConfig } from "./knowledge-service.js";
 import { BotAppConnections } from "./app-connections.js";
 import { appConnectorAccessForSession } from "./app-connector-access.js";
 export * from "./types.js";
 export * from "./ee-guard.js";
 export * from "./egress-proxy.js";
 export * from "./ledger.js";
+export * from "./task-files.js";
 export * from "./config.js";
 export * from "./model-catalog.js";
 export * from "./admission.js";
@@ -48,6 +54,12 @@ export * from "./mail-store.js";
 export * from "./memory-guard.js";
 export * from "./memory-store.js";
 export * from "./thread-store.js";
+export * from "./space-scope.js";
+export * from "./space-memory.js";
+export * from "./space-migration.js";
+export * from "./space-transfer.js";
+export * from "./space-service.js";
+export * from "./space-runtime.js";
 export * from "./thread-titles.js";
 export * from "./skill-store.js";
 export * from "./skills.js";
@@ -82,6 +94,10 @@ export * from "./transport.js";
 export function createBotRuntimeServer(options) {
     const config = validateBotRuntimeConfig(options.config);
     const dshEnabled = config.dshDispatch?.enabled === true && options.platformSync?.enabled === true;
+    // P7 spaces and P6 knowledge: off unless the node config opts in.
+    const spacesOn = spacesEnabled(config);
+    const knowledgeConfig = spacesOn ? validateKnowledgeConfig(config.spaces?.knowledge) : undefined;
+    let knowledgeDb = null;
     const relayConfig = dshEnabled ? resolveDshRelayConfig(config) : null;
     const dshRelay = relayConfig ? new DshTailnetRelayServer(relayConfig) : null;
     mkdirSync(config.dataDir, { recursive: true });
@@ -165,12 +181,15 @@ export function createBotRuntimeServer(options) {
             ...(configuredAppConnectors.has("obsidian") ? { obsidianConnector: true } : {}),
             ...(computerBridge ? { computer: true } : {}),
             ...(dshEnabled ? { dshDispatch: true } : {}),
+            ...(spacesOn ? { spaces: true } : {}),
             multiUserGroups: true,
         };
     };
     let serverRef = null;
     let notificationsRef = null;
     const managedSkillsEnabled = syncEnabled && !!skillsConfig.managedSpaces?.length;
+    // P4-D: node-held task deliverable snapshots. Off unless `dshDispatch.taskFiles === true` (independent of taskWrites).
+    const dshTaskFiles = dshEnabled && dshTaskFilesEnabled(config);
     const configuredSkillConnectors = new Set(configuredAppConnectors);
     if (options.google)
         configuredSkillConnectors.add("google");
@@ -190,6 +209,30 @@ export function createBotRuntimeServer(options) {
     }
     if (options.mcp)
         configuredSkillConnectors.add("mcp");
+    let builtKnowledge;
+    if (spacesOn && !options.spaceKnowledge && knowledgeConfig?.enabled === true) {
+        if (!options.connectorEncryptionKey)
+            throw new Error("Node knowledge requires the node connector encryption key");
+        // A dedicated sub-key and database file keep knowledge credentials apart from other connectors.
+        const key = new Uint8Array(hkdfSync("sha256", options.connectorEncryptionKey, "cetus-node-knowledge", "notion-credentials/v1", 32));
+        knowledgeDb = new DatabaseSync(join(config.dataDir, "knowledge.sqlite"));
+        knowledgeDb.exec("PRAGMA journal_mode = WAL;");
+        builtKnowledge = new BotKnowledgeService({
+            db: knowledgeDb,
+            key,
+            dataDir: config.dataDir,
+            config: knowledgeConfig,
+            legacy: { protectKnowledgeGit: url => appConnections?.protectKnowledgeGit(url) ?? Promise.resolve() },
+            network: {
+                ...(config.intranetHostAllowlist ? { allowlist: config.intranetHostAllowlist } : {}),
+                ...(options.connectorNetwork?.resolve ? { resolve: options.connectorNetwork.resolve } : {}),
+            },
+            now: () => getTime().now,
+            transferRecords: ledger.spaceTransfers,
+            ...options.knowledgeService,
+        });
+    }
+    const spaceKnowledge = spacesOn ? options.spaceKnowledge ?? builtKnowledge : undefined;
     const admission = new BotAdmissionController({
         config,
         nodeKeyPair: options.nodeKeyPair,
@@ -205,6 +248,9 @@ export function createBotRuntimeServer(options) {
             return { search: Boolean(web?.backend), read: Boolean(web?.fetchReader) };
         },
         managedSkillsEnabled,
+        taskFilesEnabled: dshTaskFiles,
+        spacesEnabled: spacesOn,
+        knowledgeEnabled: Boolean(spaceKnowledge),
         getSkillContext: (scope, authEpoch, caps) => {
             const negotiated = appKinds.filter(kind => caps.includes({
                 gitlab: BOT_CAP_GITLAB_CONNECTION, cteam: BOT_CAP_CTEAM_CONNECTION, obsidian: BOT_CAP_OBSIDIAN_CONNECTION,
@@ -266,6 +312,14 @@ export function createBotRuntimeServer(options) {
     const cli = options.cli && new BotCliConnections(options.cli, ledger.cli, sandbox, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now);
     const mcp = options.mcp && new BotMcpConnections(options.mcp, ledger.mcp, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now);
     const mail = options.mail && new BotMailConnections(options.mail, ledger.mail, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now);
+    const taskFiles = dshTaskFiles
+        ? ledger.enableTaskFiles({
+            dataDir: config.dataDir,
+            ...dshTaskFileLimits(config),
+            now: () => getTime().now,
+            authority: createTaskFileAuthorityCheck({ admission, ledger }),
+        })
+        : undefined;
     const dshDialer = options.dshDialer ?? (dshRelay ? dshRelay.dial.bind(dshRelay) : openDirectDshSocket);
     const dshTaskWrites = dshEnabled && dshTaskWritesEnabled(config);
     const dshDispatch = dshEnabled ? new BotDshDispatch({ admission, ledger, nodeKeyPair: options.nodeKeyPair,
@@ -273,15 +327,36 @@ export function createBotRuntimeServer(options) {
         taskSync: () => platformSyncRef,
         taskWrites: dshTaskWrites,
         ...(dshTaskWrites ? { taskActions: dshTaskActions(config) } : {}),
+        ...(taskFiles ? { onEnforcePolicy: () => { taskFiles.enforce(); } } : {}),
         issueLease: (body, signal) => {
             if (!platformSyncRef)
                 throw new BotError("dsh/unavailable");
             return platformSyncRef.issueDshLease(body, signal);
         },
     }) : undefined;
+    let engineRef = null;
+    const spaceRuntime = spacesOn ? new BotSpaceRuntime({
+        admission,
+        ledger,
+        ...(spaceKnowledge ? { knowledge: spaceKnowledge } : {}),
+        // Unknown storage state fails closed: a topic whose Mastra rows cannot be checked is not bindable.
+        topicHasMessages: (botId, accountId, threadId) => engineRef?.hasThreadMessages(botId, accountId, threadId) ?? true,
+        onPolicyChange: () => engineRef?.enforceSpaceGrants(),
+        now: () => getTime().now,
+    }) : null;
     const engine = new MastraEngine({
         config,
         ledger,
+        ...(spaceRuntime ? {
+            spaces: {
+                router: spaceRuntime.router,
+                // Only the transport's actor routes a turn; sessions without `bot/v1/spaces` stay unrouted.
+                actor: (_scope, _threadId, input) => input?.spaceActor,
+                scheduleActor: owner => spaceRuntime.scheduleActor(owner),
+                knowledgeTools: (route, toolOptions) => spaceRuntime.knowledgeTools(route, toolOptions),
+                purge: async (botId, accountId) => { await spaceKnowledge?.purge?.(botId, accountId); },
+            },
+        } : {}),
         sandbox,
         admission,
         modelCatalog,
@@ -323,6 +398,7 @@ export function createBotRuntimeServer(options) {
         },
         onScheduleError: options.onScheduleError,
     });
+    engineRef = engine;
     const connectorStatusRegistry = new BotConnectorStatusRegistry({
         google,
         cli,
@@ -355,6 +431,45 @@ export function createBotRuntimeServer(options) {
         appConnections,
         dshDispatch,
         dshTaskWrites: dshTaskWrites && Boolean(dshDispatch),
+        dshTaskQueue: dshEnabled && dshTaskQueueEnabled(config) && Boolean(dshDispatch),
+        // Default to the cached `list_hosts` probe (never dials; undefined while unknown).
+        ...(dshDispatch ? {
+            isHostOnline: options.isHostOnline
+                ? (hostId) => options.isHostOnline(hostId)
+                : (hostId, session) => dshDispatch.cachedHostOnline(session, hostId),
+        } : {}),
+        ...(dshDispatch && taskFiles ? {
+            taskFiles,
+            createTaskExportReader: ({ session, scope, authorize, signal }) => {
+                if (!platformSyncRef)
+                    throw new BotError("dsh/unavailable");
+                return createDshTaskExportReader({
+                    sync: platformSyncRef,
+                    nodeKeyPair: options.nodeKeyPair,
+                    dial: dshDialer,
+                    scope,
+                    authorize,
+                    signal,
+                    resolveGrantEpoch: hostId => dshDispatch.grantEpochForHost(session, hostId),
+                });
+            },
+        } : {}),
+        ...(dshDispatch ? {
+            createTaskPendingReader: ({ session, scope, authorize, signal }) => {
+                if (!platformSyncRef)
+                    return async () => null;
+                return createDshTaskPendingReader({
+                    sync: platformSyncRef,
+                    nodeKeyPair: options.nodeKeyPair,
+                    dial: dshDialer,
+                    scope,
+                    authorize,
+                    signal,
+                    resolveGrantEpoch: hostId => dshDispatch.grantEpochForHost(session, hostId),
+                    trackOperation: dshDispatch.trackTaskOperation.bind(dshDispatch),
+                });
+            },
+        } : {}),
         ...(dshTaskWrites && dshDispatch ? {
             createTaskCall: ({ session, scope, authorize, signal }) => {
                 if (!platformSyncRef)
@@ -392,6 +507,7 @@ export function createBotRuntimeServer(options) {
             },
         } : {}),
         computer: computerBridge ?? undefined,
+        ...(spaceRuntime ? { spaces: spaceRuntime } : {}),
         skills,
         connectorStatusRegistry,
         groupMemoryConfig: resolveBotMemoryConfig(config),
@@ -502,6 +618,8 @@ export function createBotRuntimeServer(options) {
                 server.invalidateConnectorContexts(connectorRevocations);
                 engine.invalidateScheduledConnectorRuns(connectorRevocations);
                 await server.enforcePolicyNow();
+                // P6/P7: re-derive space policies (cache cleared) and let the knowledge service unload revoked libraries.
+                await spaceRuntime?.applyPolicy().catch(error => syncOpts.onSyncError?.(error, "space-policy"));
                 const cleanup = appConnections?.drainCleanups().catch(error => syncOpts.onSyncError?.(error, "connector-cleanup"));
                 for (const revoked of diff.revokedUserBots) {
                     await engine.suspendAllForUser(revoked.botId, revoked.accountId);
@@ -548,6 +666,7 @@ export function createBotRuntimeServer(options) {
                     computerBridge.revokeLoginSession(revocation.loginSessionId, revocation.accountId, "login_revoked");
                 }
                 await server.enforcePolicyNow();
+                await spaceRuntime?.applyPolicy().catch(error => syncOpts.onSyncError?.(error, "space-policy"));
             },
         });
         platformSyncRef = platformSync;
@@ -578,6 +697,7 @@ export function createBotRuntimeServer(options) {
         server,
         platformSync: platformSyncRef,
         notifications: notificationsRef,
+        spaces: spaceRuntime,
         async start() {
             await appConnections?.drainCleanups().catch(error => options.platformSync?.onSyncError?.(error, "connector-cleanup"));
             await modelCatalog.start().catch(err => {
@@ -588,6 +708,10 @@ export function createBotRuntimeServer(options) {
                 await computerBridge.listen();
             }
             await dshRelay?.listen();
+            taskFiles?.enforce();
+            taskFiles?.prune();
+            await taskFiles?.cleanupBlobs().catch(() => { });
+            await spaceRuntime?.applyPolicy().catch(error => options.platformSync?.onSyncError?.(error, "space-policy"));
             const listening = await server.listen();
             if (platformSyncRef && options.platformSync?.autoStart !== false) {
                 platformSyncRef.start();
@@ -609,6 +733,9 @@ export function createBotRuntimeServer(options) {
             cli?.close();
             mcp?.close();
             await server.close();
+            await spaceRuntime?.close();
+            knowledgeDb?.close();
+            await taskFiles?.close();
             await appConnections?.close();
             if (computerBridge) {
                 await computerBridge.close().catch(() => { });

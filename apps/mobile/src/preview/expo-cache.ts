@@ -22,8 +22,9 @@ export async function deliverableCacheKey(material: string): Promise<string> {
   return digest.slice(0, 40);
 }
 
-export function createExpoCacheOps(): DeliverableCacheOps {
-  const dir = new Directory(Paths.cache, "deliverables");
+/** `directoryName` isolates independent caches (e.g. `task-files` for P4-D Bot task snapshots). */
+export function createExpoCacheOps(directoryName = "deliverables"): DeliverableCacheOps {
+  const dir = new Directory(Paths.cache, directoryName);
   if (!dir.exists) dir.create({ idempotent: true });
   const partFile = (key: string) => new File(dir, key + ".part");
   const entryFile = (key: string, ext: string) => new File(dir, cacheFileName(key, ext));

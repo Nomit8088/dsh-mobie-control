@@ -1936,13 +1936,98 @@ Bridge 按连接类型硬编码方法白名单（`BOT_DSH_METHODS`），白名�
 - 仅有对应命令的持久 `accepted`、`queued`、`running` 或 `completed` 回执才能推进已受理的原文条数。没有发送过的原文按原顺序累计。回执未知时只能查询原命令，不允许追加、改写或释放占用绕过对账。旧版按编辑次数生成的增量起点不能作为受理证据，须重新核实。
 - `queued` 和 `running` 表明原文已提交，但原回合尚未结束。此时追加、替换上下文、重新准备、解除或接管返回 `dsh/target-changed`，保留原命令查询入口。本人在授权有效期内按原命令只读核对，终态满足同一请求、会话和序号递增要求（已进入回合的 `completed`、`failed` 另须匹配已知回合号；未进入回合的 `cancelled` 可省略 `turnId`）后才可继续。单纯 `accepted` 仍允许增量续发。节点不自动查询或重投。
 - 节点内部查证要求原 `taskId`、`commandId` 和 `requestId` 一致。按当前授权和可信来源重建原载荷，核对已存在的意图。查到 `bound` 后仅保存原回执并返回，采用绑定和提交首条消息须另行显式发送。缺证或回执落后时本次查证返回 `unknown`，保留原有进度。
-- 节点仅允许在 Node.js 主线程提交受管命令和查询宿主状态，Worker 调用在登记命令前返回 `dsh/target-changed`。未终结的原命令开始只读查询后，节点暂时拒绝同一命令的重叠查询和会替换查询入口的操作（`dsh/target-changed`）。收到并保存匹配回执后按实际状态恢复。中断、缺证或回执校验失败时，即使本地原先是 `accepted`，也须在有效授权内主动查证原命令。确认终态后可以显式追加新消息。
+- 节点仅允许在 Node.js 主线程提交受管命令和查询宿主状态，Worker 调用在登记命令前返回 `dsh/target-changed`。未终结的原命令开始只读查询后，节点暂时拒绝同一命令的重叠查询和会替换查询入口的操作（`dsh/target-changed`）。收到并保存匹配回执后按实际状态恢复。中断、缺证或回执校验失败时，即使本地原先是 `accepted`，也须在有效授权内主动查证原命令。确认完成后可显式追加新消息。失败、普通取消与投递前拒绝的后续操作分别受下文约束。
 - 原任务重新准备时从历史准备记录和操作回执找回各版上下文。复核完整有序前缀的来源、修订、原文摘要、选择、纠正和限制。预览保留全部历史，发送只取已核实受理范围之后的原文。失败或取消的回合仍保留已提交事实，不能当作未发送重投。无新增原文、删改历史或旧预览进度不符时阻断。重复调用原命令仍只查状态。
 - 节点向 Gateway 的 `POST /api/v1/bot-nodes/task-directory` 和 `POST /api/v1/bot-nodes/task-leases` 请求分别使用节点和主机受众的独立签名。期限不超过 25 秒，绑定目标、授权代次、策略版本和证书指纹。租约另绑定范围摘要和方法。`discover` 限目录，`task` 必须指定任务。Gateway 不接收消息正文。
-- `/mobile/bot-v2` 使用独立双向证明，与普通 `/mobile/bot-v1` 在同一 Bridge 实例上保持互斥。Bridge 仅在显式配置 `platformTaskDiscoveryEnabled` / `platformTaskWritesEnabled`（均默认关闭）或构造注入时登记 `/mobile/bot-v2`：开启 `platformTaskWritesEnabled` 时内置 [CordisTaskHost](../../packages/dsh-mobile-bridge/src/task-cordis-host.ts) 直接通过 DSH `0.2.2-rc.4+` 公开 Cordis API（`ctx.sessionController`、`ctx.sessions.flush`、`ctx.agents`、`ctx.sessionPersistence.open('read'|'write')`、`ctx.workspaceRegistry`）完成建会话、入队、只读证据核对、启动按根隔离崩溃恢复、35 秒单调执行租约止损与逐根撤权（DSH 源码零改动；单人使用模型开放全量原生能力，技能统一归 Gateway 同步）。写入参数只能是 `{scope, command, payload}` 或 `{scope, command, manifest}`；只读查证 `task/status` 另接受仅含摘要的 `{scope, command}`。主体须与租约摘要一致，载荷中的 `scope` 须与该主体相同，命令的账号、节点、Bot、空间、主机和任务须与租约一致。任一条件不符时，在进入宿主前返回 `permission/denied`。节点直连通道的单帧上限为 256 KiB。规范载荷超过 192 KiB 时，[createDshTaskCall](../../packages/bot-runtime/src/dsh-task-call.ts) 在写操作前按 48 KiB 逐片调用 `task/context/put`（参数为 `{scope, command, manifest, part}`），每片使用单独的租约和连接，全部成功后才以清单提交；大载荷与独立 `bot/task/status`（[createDshTaskLookup](../../packages/bot-runtime/src/dsh-task-call.ts)）直接发送摘要 `{scope, command}`，不重传分片也不占用缓冲配额。清单须与命令的任务和载荷摘要一致。Bridge 按主体摘要、任务和命令分别缓冲，期限基于可信时间投影到单调时钟（不使用本机墙钟），每次上传延至当次租约剩余时间且从创建起最长 120 秒，到期由独立定时器自动回收；策略变更、撤权或关闭时立即清除失效缓冲。缓冲只能读一次，任何不一致都会丢弃整个缓冲。分片大小与片数上限（48 KiB、22 片）由 [task-journal](../../packages/mobile-protocol/src/task-journal.ts) 统一导出，节点、Bridge 和宿主缓冲使用同一组常量；超过 1 MiB 规范编码上限的载荷在确认前即被拒绝。Bridge 因容量拒绝分片时返回 `transport/rate-limited`，与撤权的 `permission/denied` 区分。这次拒绝发生在缓冲和执行之前，所以节点会对被拒的分片分别等待 1、3、6 秒后重传，最多 3 次；这是任务链路中节点侧唯一的自动重发，写入、绑定和查证都不重发。仍被拒绝时，节点调用层报告同名错误，`TaskCommands` 按 `dsh/result-unknown` 记录该命令，不自动重投。宿主崩溃恢复对已开始回合追加原生 `tool/result` + `step/end` + `turn/end { reason: { kind: 'interrupted' } }` 映射为 `failed`（带原回合号和收尾序号；真实 DSH 异常终态如 `error`/`blocked`/`max-tokens` 亦结算为 `failed`，`aborted` 结算为 `cancelled`）；对只入队未开回合输入追加原生 `agent/inbox/spliced { outcome: 'canceled' }` 映射为不带 `turnId` 但带递增 `sourceSeq` 的 `cancelled` 终态（排队中 `queued` 不提前赋 `turnId`）。只要任务的任一消息命令为 `failed` 或 `cancelled`，节点就拒绝向原会话追加和同任务重新准备（返回 `dsh/target-changed`），但允许 `bot/task/detach` 解除绑定。已撤权、已过期或尚未写入 JSONL 日志的根重启后不写收尾；Bridge 对其 `task/status` 返回 `permission/denied`，节点把这类查证失败记为 `dsh/result-unknown`，不推进本地进度。Bridge 区分确定撤权与暂时围栏：已提交且在有效窗口内的策略不再含该授权时写入撤权墓碑；待生效限制、信任暂停、权威未加载或可信时间缺失属于暂时围栏，Bridge 不主动停止任何会话，也不写墓碑：新的请求被授权检查拒绝，执行租约不再续期，仍在运行的 Bot 回合在 35 秒单调执行租约到期时停止并记为过期；同一授权代次在租约到期前恢复时，原会话照常继续；Bridge 在围栏期间重启时，为仍有未关闭 Bot 操作的在线会话补挂租约：可信时间可用时取原租约的剩余部分，否则自新实例恢复起最多 35 秒，不延长已有租约；Bridge 停用后不再启动时，存活的 Bot 回合没有上界。停止 Bot 工作时只移除 Bot 入队项，只有正在运行的是 Bot 自己的回合时才取消活动阶段；本人自行发起的回合不受影响。节点 `dshDispatch.taskWrites` 默认关闭；开启后协商 `bot/v1/tasks-execute`，要求签名目录同时声明 `task/bind`、`task/submit`、`task/status` 与 `task/context/put`，并支持可选 `dshDispatch.taskActions`（默认按单人使用决策放开全 5 项动作）。`bot/task/send` 与 `bot/task/status` 复用 `TaskCommands` 并登记到 `BotDshDispatch.trackTaskOperation`，策略变更或撤权时立即中止在途 TLS 调用并保留待查证锁；重复命令只查状态，证据不足保留 `unknown`，不自动重试或改走旧协议。
+- `/mobile/bot-v2` 使用独立双向证明，与普通 `/mobile/bot-v1` 在同一 Bridge 实例上保持互斥。Bridge 仅在显式配置 `platformTaskDiscoveryEnabled` / `platformTaskWritesEnabled`（均默认关闭）或构造注入时登记 `/mobile/bot-v2`：开启 `platformTaskWritesEnabled` 时内置 [CordisTaskHost](../../packages/dsh-mobile-bridge/src/task-cordis-host.ts) 直接通过 DSH `0.2.2-rc.4+` 公开 Cordis API（`ctx.sessionController`、`ctx.sessions.flush`、`ctx.agents`、`ctx.sessionPersistence.open('read'|'write')`、`ctx.workspaceRegistry`）完成建会话、入队、只读证据核对、启动按根隔离崩溃恢复、35 秒单调执行租约止损与逐根撤权（DSH 源码零改动；单人使用模型开放全量原生能力，技能统一归 Gateway 同步）。写入参数只能是 `{scope, command, payload}` 或 `{scope, command, manifest}`；只读查证 `task/status` 另接受仅含摘要的 `{scope, command}`。主体须与租约摘要一致，载荷中的 `scope` 须与该主体相同，命令的账号、节点、Bot、空间、主机和任务须与租约一致。任一条件不符时，在进入宿主前返回 `permission/denied`。节点直连通道的单帧上限为 256 KiB。规范载荷超过 192 KiB 时，[createDshTaskCall](../../packages/bot-runtime/src/dsh-task-call.ts) 在写操作前按 48 KiB 逐片调用 `task/context/put`（参数为 `{scope, command, manifest, part}`），每片使用单独的租约和连接，全部成功后才以清单提交；大载荷与独立 `bot/task/status`（[createDshTaskLookup](../../packages/bot-runtime/src/dsh-task-call.ts)）直接发送摘要 `{scope, command}`，不重传分片也不占用缓冲配额。清单须与命令的任务和载荷摘要一致。Bridge 按主体摘要、任务和命令分别缓冲，期限基于可信时间投影到单调时钟（不使用本机墙钟），每次上传延至当次租约剩余时间且从创建起最长 120 秒，到期由独立定时器自动回收；策略变更、撤权或关闭时立即清除失效缓冲。缓冲只能读一次，任何不一致都会丢弃整个缓冲。分片大小与片数上限（48 KiB、22 片）由 [task-journal](../../packages/mobile-protocol/src/task-journal.ts) 统一导出，节点、Bridge 和宿主缓冲使用同一组常量；超过 1 MiB 规范编码上限的载荷在确认前即被拒绝。Bridge 因容量拒绝分片时返回 `transport/rate-limited`，与撤权的 `permission/denied` 区分。这次拒绝发生在缓冲和执行之前，所以节点会对被拒的分片分别等待 1、3、6 秒后重传，最多 3 次；这是任务链路中节点侧唯一的自动重发，写入、绑定和查证都不重发。仍被拒绝时，节点调用层报告同名错误，`TaskCommands` 按 `dsh/result-unknown` 记录该命令，不自动重投。宿主崩溃恢复对已开始回合追加原生 `tool/result` + `step/end` + `turn/end { reason: { kind: 'interrupted' } }` 映射为 `failed`（带原回合号和收尾序号；真实 DSH 异常终态如 `error`/`blocked`/`max-tokens` 亦结算为 `failed`，`aborted` 结算为 `cancelled`）；对只入队未开回合输入追加原生 `agent/inbox/spliced { outcome: 'canceled' }` 映射为不带 `turnId` 但带递增 `sourceSeq` 的 `cancelled` 终态（排队中 `queued` 不提前赋 `turnId`）。
+- 只要任务的任一消息命令为 `failed` 或无拒绝证明的 `cancelled`，节点就拒绝向原会话追加和同任务重新准备（返回 `dsh/target-changed`），但允许 `bot/task/detach` 解除绑定。已撤权、已过期或尚未写入 JSONL 日志的根重启后不写收尾；Bridge 对其 `task/status` 返回 `permission/denied`，节点把这类查证失败记为 `dsh/result-unknown`，不推进本地进度。Bridge 区分确定撤权与暂时围栏：已提交且在有效窗口内的策略不再含该授权时写入撤权墓碑；待生效限制、信任暂停、权威未加载或可信时间缺失属于暂时围栏，Bridge 不主动停止任何会话，也不写墓碑：新的请求被授权检查拒绝，执行租约不再续期，仍在运行的 Bot 回合在 35 秒单调执行租约到期时停止并记为过期；同一授权代次在租约到期前恢复时，原会话照常继续；Bridge 在围栏期间重启时，为仍有未关闭 Bot 操作的在线会话补挂租约：可信时间可用时取原租约的剩余部分，否则自新实例恢复起最多 35 秒，不延长已有租约；Bridge 停用后不再启动时，存活的 Bot 回合没有上界。停止 Bot 工作时只移除 Bot 入队项，只有正在运行的是 Bot 自己的回合时才取消活动阶段；本人自行发起的回合不受影响。节点 `dshDispatch.taskWrites` 默认关闭；开启后协商 `bot/v1/tasks-execute`，要求签名目录同时声明 `task/bind`、`task/submit`、`task/status` 与 `task/context/put`，并支持可选 `dshDispatch.taskActions`（默认按单人使用决策放开全 5 项动作）。`bot/task/send` 与 `bot/task/status` 复用 `TaskCommands` 并登记到 `BotDshDispatch.trackTaskOperation`，策略变更或撤权时立即中止在途 TLS 调用并保留待查证锁；重复命令只查状态，证据不足保留 `unknown`，不自动重试或改走旧协议。
 - [隔离宿主提交接口](../bridge/development.md)只模拟创建和受理。准备后在共享写事务内复核机器上的授权代次并写入原请求证据。状态读取要求单独的 `task/status` 权限。有可信进度时保留原 `turnId` 和 `sourceSeq`。首次调用在途时独立查证不解除首次调用的上下文保护。
 
 [签名契约](../../packages/mobile-protocol/src/task-wire.ts) · [节点状态](../../packages/bot-runtime/src/task-service.ts) · [宿主边界](../../packages/dsh-mobile-bridge/src/task-host.ts) · [Bridge Cordis 适配器](../../packages/dsh-mobile-bridge/src/task-cordis-host.ts)
+
+#### 主机资源拒绝回执（P5）
+
+受管 `message` 命令在调用宿主 `prompt` 前被明确拒绝时，Bridge 可通过原提交响应或 `task/status` 返回带证明的 `cancelled`。没有新增命令阶段或重发方法。
+
+- [宿主回执](../../packages/mobile-protocol/src/task-journal.ts)必须带原 `requestId`、`sessionId`、正整数 `sourceSeq`、`refusal` 和 `refusalDigest`，不得带 `turnId`。此处 `sourceSeq` 来自持久拒绝记录，独立于 DSH 回合与节点事件序号。`busy` 表示资源被占用，`unverified` 表示资源核验未通过。两者都要求宿主能证明这条命令未投递。
+- `refusalDigest` 为 `taskHash(['task-refusal/v1', command, receipt])`，其中 `command` 是完整原命令，`receipt` 只含上述回执字段及 `phase: 'cancelled'`，不含摘要本身。节点在已认证的主机通道核对原命令、请求、会话、摘要及既有进度，再持久化。已受理或已有回合证据的命令不能改判为拒绝。
+- App 协商 `bot/v1/task-refusal` 后，[命令视图与状态回执](../../packages/mobile-protocol/src/bot-tasks.ts)（`BotTaskCommandView`、`BotTaskStatusReceipt`）可带 `refusal`，不传 `refusalDigest`。普通 `cancelled` 可能来自入队后取消，即使没有 `turnId` 也不能据此显示未执行。超时、缺证或回包冲突时保留最后可信进度，结果待核实，只查原命令。见[旧端降级](compatibility.md#受管任务的可选扩展与回退)。
+- 确认未执行的原文不计入已受理前缀。若仍需执行，保留原 `taskId`，重新调用 `bot/task/resolve`，再以完整有序原文对应的来源标识调用 `bot/task/context/build`。依次 `bot/task/prepare`、由本人 `bot/task/confirm`、显式 `bot/task/send`。新命令仅提交尚未受理的原文，原命令不重发。旧上下文的剩余暂存项只能撤回。
+
+#### 任务视图、待办关联与交付物快照（P4）
+
+以下能力均为只读或本人显式操作，各自独立协商。App 必须同时看到能力位和 `bot/accepted.context` 中的标记才发请求；旧节点只回显能力名时按缺能力处理，不发相应 RPC。查看、刷新和重连都不会触发 `bot/task/send`、`bot/task/status` 或任何派发。[类型与解析器](../../packages/mobile-protocol/src/bot-tasks.ts)
+
+| 能力位 / 标记 | 方法 | 说明 |
+| --- | --- | --- |
+| `bot/v1/tasks-view` / `tasksView` | `bot/task/list`（`hostId?`、`state?`、`cursor?`、`limit` 1–50）、`bot/task/get`（`taskId`）、`bot/task/events`（`taskId`、`afterSeq?`、`limit?`）、带 `taskId` 的 `bot/task/context/read` | 列表与详情返回 `BotTaskView`、命令阶段、待办提示和文件卡。单页受 224 KiB 视图预算约束。不依赖 `taskWrites` |
+| `bot/v1/task-interactions` / `taskInteractions` | 无新方法；`bot/task/get.pendingHints` 与事件 `pending_opened`、`pending_closed` | 节点经 `/mobile/bot-v2` 的只读 `task/pending` 取零正文提示（`interactionKey`、类型、状态、期限），不含选项、命令或 diff。需要 `tasksView` |
+| `bot/v1/task-files` / `taskFiles` | `bot/task/file/list`、`exports`、`snapshot`、`read`、`change` | 节点保存已声明交付物的不可变快照，见下文。需要 `tasksView` 与节点 `dshDispatch.taskFiles` |
+| `bot/v1/task-queue` / `taskQueue` | `bot/task/queue/list`、`stage`、`edit`、`withdraw`、`review`、`submit`；事件 `queue_item_updated` | 节点暂存后续消息，见[节点暂存](#节点暂存p5)。需要 `tasksView` 与节点 `dshDispatch.taskQueue`；`submit` 另需 `tasksExecute` |
+
+**状态语义互相独立。** 任务业务状态（`state`）、命令阶段（`phase`：`unknown`、`bound`、`accepted`、`queued`、`running`、`completed`、`failed`、`cancelled`）、连接状态、任务事件序号 `seq`、宿主来源序号 `sourceSeq` 与节点队列序号各自表达，不互相推导。`bound` 只说明已有会话绑定，`accepted` 只说明宿主已受理命令，结果未知显示为待核实（`needsVerification`、`verificationReason`）。`running`、`completed`、`failed` 回执必须带 `turnId` 和 `sourceSeq`，`cancelled` 必须带 `sourceSeq`，`bound` 不得带两者。目标电脑离线时节点对未结任务置 `canExecute: false`、`canReconcileStatus: false`，原因 `host_offline`，不覆盖更高优先级的原因。节点暂存项的状态另行表达，不改写任务业务状态。
+
+**事件分页。** `seq` 由节点按任务单调分配，跨任务修订不回退，修订变化不要求重置。`afterSeq=0` 返回保留窗口；`nextSeq` 是下次请求的游标；`hasMore` 表示还有后续页；客户端请求的 `afterSeq` 已被裁剪出保留窗口时返回 `resetRequired: true`，客户端丢弃本地事件后从 0 重取。节点内部写入方可用 `appendDedupedEvent(scope, taskId, sourceKey, draft)` 按来源键幂等追加，返回 `{appended, seq}`，已裁剪的来源不会复活。
+
+**待办唯一结算。** Bridge 能力 `pending/interaction-key` 为每次审批或提问发出 `interactionKey`，`interaction/closed` 可带 `sessionId`。App 以 `pendingInteractionNotificationKey(hostId, sessionId, interactionKey)` 合并工作台推送与 Bot 提示的通知。答复只走本人 `/mobile/v3`，以宿主 `interaction/closed` 结算为准；`submitted` 或卡片消失不算已结算。Bot 不代答也不转发答复。旧 Gateway 以 HTTP 400 拒绝含 `task/pending` 的登记时，Bridge 去掉全部可选只读方法后重试。
+
+**交付物快照。** 坐标只来自会话已持久的 `deliverables/presented` 声明，不接受路径参数，不浏览目录。Bridge `task/export/list` 的参数精确为 `{scope, taskId, sessionId, bindingRevision}`，返回 `{taskId, sessionId, items, truncated}`。每项含 `source:{seq,index}`、`sourceVersion?`、文件名、字节数、`mime?`、`eligible` 与 `reason?`。资格依次判定 `absent`、`unknown_workspace`、`out_of_workspace`、`type_denied`（扩展名白名单外或 `.env`、私钥、证书等敏感名）、`too_large`（16 MiB），只返回文件名。`task/export/chunk` 另加 `source`、`sourceVersion`、`offset`、`length`（不超过 128 KiB），返回 base64 分片与 `eof`；末片附整文件 SHA-256。每片重新判定资格并固定源版本，版本变化返回 `file/conflict`。两者沿用 `task/pending` 的单能力租约、本人与任务绑定校验，不需要写开关，由 Bridge `platformTaskExportsEnabled`（默认关闭）开启。[导出契约](../../packages/mobile-protocol/src/task-wire.ts) · [Bridge 导出](../../packages/dsh-mobile-bridge/src/task-export.ts)
+
+节点 `bot/task/file/exports` 把导出项换成不透明 `exportId`（`fx_` 前缀），App 看不到坐标。`bot/task/file/snapshot` 仅由本人显式调用：节点核对任务绑定和授权，在同一事务内预占配额，暂存复制，每片前后重新授权，最后核对总长与摘要并原子发布。快照状态为 `pending`、`copying`、`ready`、`conflict`、`failed`、`expired`、`revoked`，只有 `ready` 带 `digest` 且可读。复制超过约 20 秒时先返回 `copying`，后台继续并受授权围栏约束。同一源版本幂等，新版本生成新 `snapshotId`，旧快照保留。`bot/task/file/read` 参数为 `snapshotId`、`digest`、`offset`、`length`（不超过 128 KiB），每次复核授权，不需要原机在线。`bot/task/file/change` 支持 `pin`、`unpin`、`delete`。Bridge 只读方法在任务会话已解绑、归档或超过 30 天读取窗口时返回 `dsh/target-changed`（非撤权，节点和 App 不清除任务），授权失败才返回 `permission/denied`，授权暂不可确认返回 `authority/unavailable`。节点错误码：越权或不存在 `file/not-found`（不含文件名），未就绪 `file/not-ready`，摘要或版本不符 `file/conflict`，超限 `file/too-large`、`file/quota-exceeded`，类型不允许 `file/type-denied`，范围错误 `deliverable/invalid-range`。[节点快照存储](../../packages/bot-runtime/src/task-files.ts)
+
+#### 节点暂存（P5）
+
+节点开启 `dshDispatch.taskQueue` 后协商 `bot/v1/task-queue`，`bot/accepted.context.taskQueue: true` 要求同时具备 `tasksView`、`tasks`、本人空间和 DSH 调度。方法均为本人私聊任务 RPC，带本人 `threadId`，写请求带 `operationId`。[类型与解析器](../../packages/mobile-protocol/src/bot-tasks.ts) · [节点实现](../bot/architecture.md#节点离线队列)
+
+| 方法 | 参数 | 返回 |
+| --- | --- | --- |
+| `bot/task/queue/list` | `taskId` | `{taskId, items, syncedAt}`，按 `ordinal` 升序的当前项，最多 100 |
+| `bot/task/queue/stage` | `operationId`、`taskId`、`expectedRevision`（任务修订）、`messageId`、`expiresAt` | `{item, syncedAt}` |
+| `bot/task/queue/edit` | `operationId`、`taskId`、`itemId`、`expectedRevision`（`queueRevision`）、`messageId` | `{item, syncedAt}` |
+| `bot/task/queue/withdraw` | `operationId`、`taskId`、`itemId`、`expectedRevision` | `{item, syncedAt}` |
+| `bot/task/queue/review` | `taskId`、`itemId` | `{item, syncedAt}`；只读查询前序原命令，不发送 |
+| `bot/task/queue/submit` | `operationId`、`taskId`、`itemId`、`expectedRevision` | `{item, receipt?, syncedAt}`。缺 `receipt` 时按 `commandId` 核对原命令，不能推断未执行或重新提交 |
+
+`BotTaskQueueItemView` 只含标识：`taskId`、`itemId`、`ordinal`、`queueRevision`、`state`、`reason?`、`messageId`、`taskRevision`、`contextRevision`、`expiresAt`、`recordedAt`、`commandId?`、`original?`，不含原文、路径或授权快照。`state` 为 `staged`、`withdrawn`、`expired`、`claimed`、`submitted`。`reason` 只随 `staged` 和 `claimed` 出现：`await-host`（等待复联复核）、`confirm`（可由本人确认提交）、`earlier-item`、`host-busy`、`context-changed`、`verify-original`（需先核实原命令，附 `original` 回执）、`stop-undelivered`、`revoked`（任务已不可执行，只能撤回）。`commandId` 仅随 `submitted` 出现，宿主进度经任务命令视图中同一命令的 `phase`、`turnId`、`sourceSeq` 表达。
+
+事件 `queue_item_updated` 同时带 `itemId`、`ordinal`、`queueRevision`、`queueState`，其他事件不得带这些字段。未协商 `bot/v1/task-queue` 的会话收不到这些事件，`nextSeq` 仍越过被省略的序号，`bot/task/get` 形状不变。查看、刷新、重连和 `review` 不创建命令；只有本人显式 `submit` 且原因为 `confirm` 时节点才领取并追加上下文，再按 `bot/task/send` 的语义提交一次。暂存不接受正式提问答复、审批回复或其他任务已用的消息，被拒返回 `permission/denied` 或 `protocol/args-invalid`。提交一项后，同任务原上下文上的剩余暂存项会显示 `context-changed`，只能撤回，不能沿用原确认。
+
+## Bot 空间与知识库协议（P6、P7）
+
+[空间类型与解析器](../../packages/mobile-protocol/src/bot-spaces.ts)和[知识库类型](../../packages/mobile-protocol/src/bot-knowledge.ts)定义两项可选能力。`bot/v1/spaces` 只在节点配置 `spaces.enabled`、账号签名策略带 `spaces` 段、个人 Bot 非共享群锚点时协商，`bot/accepted.context` 带 `spaces: true`。`bot/v1/knowledge` 另需节点 `spaces.knowledge.enabled` 与账号 `connectors` 权限，`context` 带 `knowledge: true`。两组方法都在 `BOT_RPC_METHODS` 中，参数精确解析、拒绝未知字段。未协商时返回 `capability/unavailable`，App 隐藏全部入口，不发送这些方法或 `spaceTarget`。越权统一为 `permission/denied`（消息 `scope/denied…`），格式错误为 `protocol/args-invalid`，不新增错误码。
+
+所有请求带 `threadId`（非 `group:`）。节点按该话题重新构造实时主体，核对话题属于本账号本 Bot；主话题 `main:…` 不能绑定空间。目前所有空间都只给 Bot 所有者在私聊中使用。
+
+| 方法 | 参数 → 返回 | 边界 |
+| --- | --- | --- |
+| `bot/space/list` | `threadId → items` | 只列当前主体可用的空间及本人别名 |
+| `bot/space/configure` | `threadId, spaceId, label, expectedRevision → spaceId, revision` | 只改本人别名，不改策略上限 |
+| `bot/space/resolve` | `threadId, messageId, explicitTarget? → mode, spaceId?, contextId?, choices?` | `mode` 为 `primary`、`temporary`、`choose`、`unassigned` 或 `legacy`。空的未绑定话题带显式目标时绑定为主空间，其他情况生成临时上下文 |
+| `bot/space/transfer/prepare` | `threadId, sourceRefs[{messageId, excerpt?}], toSpaceId, targetRef{libraryId, rootRef}, title? → transferId, preview, digest, expiresAt` | 源空间禁止外发时不生成预览；预览为规范化并脱敏后的确切文本 |
+| `bot/space/transfer/confirm` | `threadId, transferId, digest, decision → state, approvedRef?` | `approve` 时节点在同一请求内写入一次，返回 `written` 或 `unknown`；未配置写入器时返回 `approved` 与单次引用 |
+| `bot/space/memory/classify` | `threadId, batchId, memoryIds[], targetLevel, spaceId?, explicitSourceId? → revision, changed` | 仅本人；整批原子，`batchId` 同参幂等；`global` 须带 `explicitSourceId` |
+| `bot/space/memory/list` | `threadId, level, spaceId?, limit?, offset? → items, total` | `level` 为 `global`、`space` 或 `unclassified`（旧 L1/L2，只给本人展示） |
+| `bot/space/memory/undo`、`delete` | `threadId, batchId → revision, changed`；`threadId, level, spaceId?, memoryId → deleted` | 撤回已改动的批次时拒绝 |
+
+`bot/turn/send` 增加可选 `spaceTarget`（App 中本人选择的空间，须带 `threadId`）。空的未绑定话题绑定为主空间，其他与主空间不同的目标在临时上下文中执行，消息键为 `user:<turnId>`。协商了 spaces 的会话收到的 `bot/turn/started` 带 `space{mode, spaceId, contextId}`，其他订阅者收到的帧去掉该字段。未协商的会话访问已绑定话题或临时上下文时，`bot/history`、`bot/turn/send`、`bot/turn/subscribe` 回放、`bot/thread/update|clear|delete` 和 `bot/schedule/*` 写操作均拒绝，`bot/thread/list` 与 `bot/schedule/list` 不列出它们。
+
+知识库方法都要求本人私聊，`spaceId` 只能选签名策略已允许的空间，`libraryId` 必须是该空间的知识库资源。
+
+| 方法 | 参数 → 返回 | 边界 |
+| --- | --- | --- |
+| `bot/knowledge/list` | `threadId, spaceId → items[BotKnowledgeLibraryView]` | 状态为 `unconnected`、`awaiting_roots`、`ready`、`stale`、`conflict`、`revoked`、`error` |
+| `bot/knowledge/connection` | `…, libraryId, action → library, authUrl?` | Notion `connect` 返回节点 `/oauth/notion/start` 的一次性地址；`view` 由同一会话确认回调暂存的授权 |
+| `bot/knowledge/roots`、`roots/select` | `cursor? → items, nextCursor?`；`rootIds[], expectedRevision → library` | 只列上游实际授权的页面，选择前逐页重验 |
+| `bot/knowledge/query`、`sync` | `query` 或 `ref → items, freshness, lastSyncedAt?`；`→ status, library` | Git 只做初次克隆与快进，离线且授权有效时返回 `stale` |
+| `bot/knowledge/template/preview`、`confirm` | `parentId, template → previewId, parentId, title, text`；`previewId, decision → state, pageId?` | 取消零写入；`unknown` 不再提供同一确认 |
+
+授权有效但库未连接或未选根页时返回 `permission/denied` 且消息为 `knowledge/disconnected`、`knowledge/select-roots` 等原因，App 只提示原因、不清除空间缓存；真正失权仍为 `scope/denied`。节点 HTTP 监听另提供 `GET /oauth/notion/start`（设置 `HttpOnly; Secure; SameSite=Lax` 的短期 Cookie 后跳转上游，可选 PKCE S256）与 `GET /oauth/notion/callback`（核对一次性 state 与 Cookie，换取的令牌加密暂存，回调页不回显敏感值）。
+
+**签名策略段。** `BotAccountPolicyEntry.spaces = {revision, items[]}`，每项为 `botId, spaceId, kind, revision, enabled, egress, resources[]`。资源类型为 `knowledge-library`（`provider` 为 `notion` 或 `obsidian`，动作分别限于 `read/write/manage` 与 `read/sync`）、`dsh-host`（须在同一条目 `dshHosts` 中）和 `connector`（`google`、`mail`、`cli`、`mcp`、`gitlab`、`cteam`，动作含 `read`，可选 `write`）。空间与资源修订在任何变化及撤回后再授予时递增。Gateway 只对上报 `BotNodeCapabilitiesReport.spaces: true` 的节点下发该段，不含标题、正文、索引、令牌或仓库地址。
+
+**App → Gateway。** registered App 请求 `POST /api/v1/app/bot-spaces/list`（`nodeId, botId → policyRevision, items`）与 `POST /api/v1/app/bot-spaces/policy`（`nodeId, botId, spaceId, kind, enabled, egress, resources[无 revision], expectedRevision → spaceId, revision, policyRevision`），Web 会话入口为 `POST /api/v1/resources/spaces/policy`。规则见 [Gateway 运维](../gateway/operations.md#空间资源策略)。
+
+节点语义见 [Bot 架构](../bot/architecture.md#p7-空间路由与记忆隔离)。
 
 ## Bot 群聊协议
 
@@ -2174,3 +2259,27 @@ node tools/release/publish.mjs --apk <release.apk> --secrets <密钥目录> --ve
 | 节点证明 | `/api/v1/bot-nodes/resources/environments/list` | 绑定本人账号、个人 Bot、空间、目标主机及授权代次。仅返回项目、版本族、按动作结论及缺项名 |
 
 列表默认 20 条，最多 50 条。用 `nextCursor` 原样续页，作用域变化时重新读取。写入按主体、方法、操作号核对，请求体变化返回 `operation/conflict`，旧修订或旧序号返回 `revision/conflict`。客户端遇到不确定结果沿用原请求和操作号，重新取得证明。计划最长五分钟，受策略到期时间限制。缺少证据为 `unknown`，明确缺项为 `blocked`，全部满足为 `ready`，可分析但后续动作未齐时整体为 `partial`。`test` 表示测试条件，`deliver` 还要求完整项目测试证据。
+
+## 环境初始化
+
+P8 [共享类型、配方目录和严格校验](../../packages/mobile-protocol/src/environment-setup.ts)使用独立请求头 `x-cetus-environment-setup: environment-setup/v1`，与[环境检测](#环境检测)分开协商。下表均为 POST，403、409 等拒绝也回显该头，挑战须携带并核对回显。缺头或未知路径按不可用处理，端侧保持只读。
+
+| 通道 | 路径 | 内容 |
+| --- | --- | --- |
+| 本人 Web | `/api/v1/me/resources/environments/setup/prepare` | `instanceId,expectedRevision,recipeId,scope,target{relativePath},operationId`，返回 `runId,state,recipeDigest,recipe`。只写 Gateway，不触达主机 |
+| 本人 Web | `/api/v1/me/resources/environments/setup/apply` | `runId,recipeDigest,previewDigest,acknowledgements,ttlMs,operationId`，返回审批 `SetupApproval` |
+| 本人 Web | `/api/v1/me/resources/environments/setup/status` | 按 `runId` 或 `instanceId` 分页，返回计划、主机预览、审批、步骤回执和派生授权状态 |
+| 本人 Web | `/api/v1/me/resources/environments/setup/cancel` | `runId,operationId`。未下发执行时直接取消，否则请求主机回退 |
+| 本人 Web | `/api/v1/me/resources/environments/setup/resume` | `runId,operationId`。仅 `waiting-login`、`waiting-manual` 可用，本人在本机完成登录或注册后递增继续计数 |
+| 主机证明 | `/api/v1/bridge/resources/environments/setup/plan` | 每页至多一个 `host-environment-setup` 下发，`phase=preview/execute/cancel` |
+| 主机证明 | `/api/v1/bridge/resources/environments/setup/report` | 预览返回 `runId,state`；执行和取消上报完整回执快照，返回 `runId,journalSeq,control` |
+
+**配方。** `SETUP_RECIPES` 为闭合目录：`uv-python311-darwin`、`uv-python311-win32`、`poetry-python36-darwin-rosetta`、`poetry-python36-win32`。`buildSetupRecipe(config, request)` 由已保存的模板、主机、实例和请求确定性生成七步计划：预检、工具、仓库、独立运行环境、依赖、工作区注册、自检。每步列出来源、资源（根引用加相对路径与访问方式）、磁盘影响、前提、人工项和回退方式，另给出不适用项、风险和回退边界。目标相对路径限 1～4 段普通名称，拒绝绝对路径、盘符、`..`、`.git`、`.cetus-setup` 和 Windows 保留名。平台、架构、运行方式或包管理器与配置不符时不生成计划。计划和请求不含脚本、命令、URL、凭据或本机绝对路径。
+
+**下发与重推导。** 签名绑定平台、账号、主机、主机及成员代次、当前策略修订、配置摘要、环境修订、请求、配方摘要、下发序号和至多五分钟的时间窗。Bridge 按本机目录重新推导计划，任一字段不同即拒绝。`recipeDigest` 覆盖请求、计划、配置摘要与环境修订，来源、版本、目录映射或授权变化都会作废原预览和审批。
+
+**预览与审批。** 主机预览只读，返回七步状态 `present/absent/blocked/manual/unknown/not-applicable`、风险、磁盘结论、执行能力和加盐的本机事实摘要，`previewDigest` 不含观测时间。阻断风险、未知步骤、磁盘不足或主机只能预览时不可批准。预览十分钟内且主机联络未中断时可批准，须逐项确认计划与预览中标为需确认的风险，不能附加其他风险码。审批绑定账号、主机、主机及成员代次、环境修订、配置、配方和预览摘要、确认项与 1～60 分钟有效期，不绑定例行续期的策略修订。同一操作号重放返回原审批，同一 run 不能产生第二个审批。
+
+**回执与控制。** 执行回执为七步完整快照，`journalSeq` 单调。相同序号相同内容按原回执返回，不同内容为 `operation/conflict`，旧序号为 `revision/conflict`。`control=continue` 才能开始下一步，`cancel` 要求回退并结束，`stop` 表示授权变化、审批过期或配置变化，停在步骤边界不再写入。审批过期或主机重新绑定后仍可取消并下发 `cancel`，该阶段只回收本 run 创建的资源，签入当前代次而不要求与审批相同。执行下发可带 `resume` 计数，主机在等待登录或手动操作时不自行重试，只在计数增加后重做等待中的步骤。配置变化后不再下发执行，只能取消。`failed`、`rolled-back`、`succeeded`、`cancelled`、`revoked` 等为终态。
+
+**离线核实。** `status` 增加 `contact`、`lastContactAt`、`offlineMs`、`occupied`、`sealed`、`revision` 和可选 `evidence`。签名投递携带 `journalRequired: true` 时禁止缺日志重建。原主机重联后先重新对账。主机以 `host-control` 证明向 `/api/v1/bridge/resources/environments/setup/evidence` 提交 `operationId, runId, hostId, instanceId, revision, evidenceId, recipeDigest, approvalId, journalSeq, lockGeneration, sealedAt, conclusion`，只接受 `stopped-verified`。证据有效期 120 秒。旧投递、继续、取消及回执在封存后失效。本人以同源 Web 会话与 CSRF 向 `/api/v1/me/resources/environments/setup/attest` 提交新操作号、运行号、主机、实例、最新修订、证据号和 `confirmed: true`。核对成功转 `abandoned`，不清理本机资源。两个操作均绑定当前身份并按操作号幂等，重联、配置变化或过期后须重新核实。登录授权只在主机内存中，线协议仍仅通过 `resume` 表达本人继续。

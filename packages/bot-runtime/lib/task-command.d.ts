@@ -1,5 +1,7 @@
 import { TaskJournal, type TaskCommand, type TaskReceipt } from '@dsh-mobile/protocol/task-journal';
-import type { TaskAuthority, TaskScope, TaskService, TaskSources } from './task-service.ts';
+import type { BotTaskQueueItemResponse, BotTaskQueueSubmitResponse } from '@dsh-mobile/protocol';
+import type { TaskAuthority, TaskScope, TaskService, TaskSources, TaskViewContext } from './task-service.ts';
+import { type QueueSources } from './task-queue.ts';
 export type TaskStatusRef = Pick<TaskCommand, 'taskId' | 'commandId'> & Pick<TaskReceipt, 'requestId'>;
 export type TaskLookup = (command: Readonly<TaskCommand>, requestId: string) => Promise<TaskReceipt | null>;
 export type TaskCall = (command: TaskCommand, payload: unknown, statusOnly: boolean) => Promise<TaskReceipt | null>;
@@ -11,7 +13,7 @@ export declare function encodeTaskCommand(scope: TaskScope, grant: TaskAuthority
             threadId: string;
             spaceId: string;
             sourceRevision: number;
-            source: "human" | "bot" | "dsh" | "external";
+            source: "bot" | "human" | "dsh" | "external";
             text: string;
             replyTo?: string | undefined;
             options?: {
@@ -78,6 +80,22 @@ export declare class TaskCommands {
     private readonly journal;
     private readonly tasks;
     constructor(journal: TaskJournal, tasks: TaskService);
+    /** Explicit reconnect check. Only a journal-backed predecessor can trigger a lookup. */
+    reviewQueued(scope: TaskScope, item: {
+        taskId: string;
+        itemId: string;
+    }, sources: QueueSources, lookup: TaskLookup): Promise<import("./task-queue.ts").QueueResult>;
+    /**
+     * `bot/task/queue/review`: reconnect check of one item. With a status-only lookup the predecessor is
+     * reconciled first; without one (or for settled, stale or revoked items) the check stays node-local. Never sends.
+     */
+    reviewQueuedRpc(scope: TaskScope, args: unknown, sources: QueueSources, viewCtx: TaskViewContext, lookup?: TaskLookup): Promise<BotTaskQueueItemResponse>;
+    /**
+     * `bot/task/queue/submit`: review → require `confirm` → claim at `expectedRevision` → one atomic context
+     * append consuming exactly that claim → the P3 send path. Resumable from a landed claim or consumed item;
+     * a settled response is replayed verbatim for the same operation id.
+     */
+    submitQueued(scope: TaskScope, args: unknown, sources: QueueSources, viewCtx: TaskViewContext, lookup: TaskLookup, call: TaskCall): Promise<BotTaskQueueSubmitResponse>;
     /** Reconcile exactly one existing intent. Never adopt a binding or submit its first message. */
     status(scope: TaskScope, ref: TaskStatusRef, sources: TaskSources, lookup: TaskLookup): Promise<TaskReceipt>;
     send(scope: TaskScope, taskId: string, sources: TaskSources, call: TaskCall): Promise<TaskReceipt>;

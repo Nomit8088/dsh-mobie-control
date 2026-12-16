@@ -174,7 +174,7 @@ export function QuestionRequestCard({
           label={busy ? "正在提交…" : "提交回答"}
           variant="primary"
           disabled={!respondable || !ready}
-          onPress={() => onAnswer(buildQuestionAnswers(questions, drafts))}
+          onPress={() => onAnswer(buildQuestionAnswers(questions, drafts, { preserveWhitespace: true }))}
         />
       ) : (
         <Text style={text(fonts.tiny, { color: colors.textSecondary })}>当前仅可查看，请在电脑端或由会话所有者回答。</Text>

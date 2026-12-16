@@ -66,6 +66,8 @@ export interface BridgeConfig {
   platformPushEnabled?: boolean;
   /** Explicit opt-in. Existing local allowlist of pinned roots and projects. */
   platformEnvironmentFile?: string;
+  /** Explicit opt-in. Read-only setup previews only; approved runs are never executed by this build. */
+  platformEnvironmentSetupPreview?: boolean;
   /** Explicit opt-in. Existing absolute managed root outside every DSH discovery directory. */
   platformSkillRoot?: string;
   /** Explicit opt-in. Watches only `platformSkillRoot/workspace` and uploads changed copies as candidates. */
@@ -84,6 +86,11 @@ export interface BridgeConfig {
   platformTaskDiscoveryEnabled?: boolean;
   /** Opt in to enabling Plan 1 managed task execution on `/mobile/bot-v2` via CordisTaskHost (default false; mutually exclusive with ordinary `/mobile/bot-v1` per D2). */
   platformTaskWritesEnabled?: boolean;
+  /**
+   * Opt in to read-only declared-deliverable export (`task/export/list`, `task/export/chunk`) on `/mobile/bot-v2`
+   * (default false). Takes effect only with task discovery or writes enabled and a usable host `fs` service.
+   */
+  platformTaskExportsEnabled?: boolean;
   /** Allow exclusive mobile/v3 connections to preview host loopback dev servers (default true). */
   devPreviewEnabled?: boolean;
   /** Optional allowed port list / ranges (e.g. "3000-3999,5173"); hard-denied ports remain blocked. */

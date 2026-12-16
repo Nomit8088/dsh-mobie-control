@@ -38,8 +38,9 @@ import { personalBotError } from "../ui/codex/personal-bot-view.ts";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 import { AppConnectionsModal, BotConnectorSettingsRows, type BotConnectorRoute } from "./AppConnectionsScreen.tsx";
+import { BotSpacePolicyPanel } from "./BotSpacePolicyPanel.tsx";
 
-type PersonalBotSettingsPage = "menu" | "identity" | "instructions" | "memorySettings" | "computer" | "delete";
+type PersonalBotSettingsPage = "menu" | "identity" | "instructions" | "memorySettings" | "computer" | "spaces" | "delete";
 type SettingsPage = PersonalBotSettingsPage | BotConnectorRoute;
 type ProfileMutation = Exclude<BotPersonalMutation, { type: "create" }>;
 
@@ -59,6 +60,11 @@ export interface BotDeliverablesMenuOption {
   readonly onPress: () => void;
 }
 
+export interface BotTasksMenuOption {
+  readonly subtitle: string;
+  readonly onPress: () => void;
+}
+
 export function PersonalBotSettings({
   visible,
   item,
@@ -69,6 +75,8 @@ export function PersonalBotSettings({
   instructionsAvailable,
   agentProfileAvailable = false,
   onOpenMemory,
+  onOpenSpaces,
+  legacyMemoryNote,
   onOpenSkills,
   skillsSubtitle,
   computerSettingsOption,
@@ -78,6 +86,7 @@ export function PersonalBotSettings({
   webCapabilitySummary,
   onReconnect,
   workbenchToggle,
+  tasksOption,
   deliverablesOption,
   onDeleted,
   onSettingsLoaded,
@@ -92,6 +101,10 @@ export function PersonalBotSettings({
   instructionsAvailable: boolean;
   agentProfileAvailable?: boolean;
   onOpenMemory?: ((scope: BotMemoryScope) => void) | undefined;
+  /** P7: opens the space, memory and knowledge manager of the connected Bot (only when spaces are negotiated). */
+  onOpenSpaces?: (() => void) | undefined;
+  /** P7: replaces the L1/L2 notes when spaces are negotiated (legacy memory is unclassified and never injected). */
+  legacyMemoryNote?: string | undefined;
   onOpenSkills?: (() => void) | undefined;
   skillsSubtitle?: string | undefined;
   computerSettingsOption?: BotComputerSettingsOption | undefined;
@@ -101,6 +114,7 @@ export function PersonalBotSettings({
   webCapabilitySummary?: string | undefined;
   onReconnect?: (() => void) | undefined;
   workbenchToggle?: BotWorkbenchToggleOption | undefined;
+  tasksOption?: BotTasksMenuOption | undefined;
   deliverablesOption?: BotDeliverablesMenuOption | undefined;
   onDeleted?: (() => void) | undefined;
   /** Called with every successfully read or saved profile, e.g. to refresh the chat persona row. */
@@ -413,6 +427,7 @@ export function PersonalBotSettings({
     instructions: agentProfileAvailable ? "人格预设与使用说明" : "使用说明",
     memorySettings: "记忆设置",
     computer: "Mac 电脑控制",
+    spaces: "空间与资源",
     delete: "删除个人 Bot",
   }[page];
   const activeComputerEnabled = computerSettings?.enabled ?? computerSettingsOption?.enabled ?? true;
@@ -524,11 +539,24 @@ export function PersonalBotSettings({
               <Hint style={{ marginHorizontal: metrics.space.xl }}>使用说明需在 Bot 在线对话中编辑。</Hint>
             )
           ) : null}
+          {item.state === "ready" && onOpenSpaces ? (
+            <SheetRow
+              title="空间、记忆与知识库"
+              note="归类旧记忆、管理各空间记忆与知识库"
+              onPress={() => {
+                close();
+                onOpenSpaces();
+              }}
+            />
+          ) : null}
+          {item.state === "ready" && platformAccount?.getAuthorizedSession() && store.spacePolicies.available ? (
+            <SheetRow title="空间与资源" note="个人空间、研发空间及其绑定的知识库、电脑和连接器" onPress={() => choose("spaces")} />
+          ) : null}
           {item.state === "ready" && onOpenMemory ? (
             <>
               <SheetRow
                 title="我的记忆（L1）"
-                note="跨 Bot 共享的称呼、偏好与长期背景"
+                note={legacyMemoryNote ?? "跨 Bot 共享的称呼、偏好与长期背景"}
                 onPress={() => {
                   close();
                   onOpenMemory("account");
@@ -536,7 +564,7 @@ export function PersonalBotSettings({
               />
               <SheetRow
                 title="本 Bot 记忆（L2）"
-                note="仅本 Bot 生效的工作记忆与项目背景"
+                note={legacyMemoryNote ?? "仅本 Bot 生效的工作记忆与项目背景"}
                 onPress={() => {
                   close();
                   onOpenMemory("bot");
@@ -566,6 +594,16 @@ export function PersonalBotSettings({
                   : "已关闭"
               }
               onPress={() => choose("computer")}
+            />
+          ) : null}
+          {item.state === "ready" && tasksOption ? (
+            <SheetRow
+              title="任务中心"
+              note={tasksOption.subtitle}
+              onPress={() => {
+                close();
+                tasksOption.onPress();
+              }}
             />
           ) : null}
           {item.state === "ready" && platformAccount?.getAuthorizedSession() ? (
@@ -845,6 +883,11 @@ export function PersonalBotSettings({
                 <Hint>已关闭此 Bot 的 Mac 电脑控制权限。如需恢复，随时重新打开上方开关即可。</Hint>
               )}
             </>
+          ) : null}
+
+          {page === "spaces" ? (
+            <BotSpacePolicyPanel store={store} nodeId={item.nodeId} botId={item.botId}
+              client={platformAccount} registrationId={store.registrationId()} />
           ) : null}
 
           {page === "delete" ? (

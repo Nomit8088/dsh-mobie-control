@@ -5,6 +5,7 @@ import {
 } from "@dsh-mobile/protocol";
 import { detectMemoryInjection, detectMemorySecret } from "../memory-guard.ts";
 import type { BotMemoryStore } from "../memory-store.ts";
+import type { BotSpaceMemory, SpaceMemoryView } from "../space-memory.ts";
 
 export interface ExtractedMemoryCandidate {
   readonly scope: BotMemoryScope;
@@ -104,10 +105,21 @@ export interface RunPostTurnExtractionParams {
   readonly memoryEnabled: boolean;
   readonly inheritAccountMemory: boolean;
   readonly alreadySavedThisTurn: boolean;
-  readonly store: BotMemoryStore;
+  /** Legacy L1/L2 store; unused (and may be omitted) when `space` is set. */
+  readonly store?: BotMemoryStore;
   readonly maxAccountMemories: number;
   readonly maxBotMemories: number;
   readonly now?: number;
+  /**
+   * P7 target captured when the turn ran. Every candidate, including account-level ones, is written
+   * only into this space, never as a global preference. `check` re-validates the original grant
+   * before each write; once it throws nothing more is written.
+   */
+  readonly space?: {
+    readonly memory: BotSpaceMemory;
+    readonly view: SpaceMemoryView & { readonly spaceId: string };
+    readonly check: () => void;
+  };
 }
 
 /**
@@ -121,7 +133,33 @@ export function runPostTurnMemoryExtraction(params: RunPostTurnExtractionParams)
 
   let persisted = 0;
   const now = params.now ?? Date.now();
+  const space = params.space;
   for (const candidate of candidates) {
+    if (space) {
+      try {
+        space.check();
+      } catch {
+        return persisted;
+      }
+      try {
+        space.memory.saveSpace(space.view, {
+          category: candidate.category,
+          key: candidate.key,
+          content: candidate.content,
+          tags: candidate.tags,
+          pinned: candidate.pinned,
+          source: "auto",
+          actor: "ai",
+          maxPerScope: params.maxBotMemories,
+          now,
+        });
+        persisted++;
+      } catch {
+        // Locked entry, secret filter, or limit exceeded: silently skip in async background pass
+      }
+      continue;
+    }
+    if (!params.store) return persisted;
     try {
       params.store.upsert({
         scope: candidate.scope,

@@ -4,6 +4,32 @@
 
 [受管任务](protocol.md#受管任务协议)要求独立协商。节点内的原命令查证复用已有命令和在途查询记录，不改变线上方法或版本。新意图同时在节点任务记录中保存原命令元数据。旧库有意图但无对应元数据时阻断相关历史操作，不能自动补录、清空或重发。隔离宿主的旧提交记录若缺少独立坐标摘要，同样拒绝查证和重新受理。本地旧回执若已有排队或更高进度、回合或序号，却没有 `progressDigest`，读取时拒绝，不推测原进度。节点新增 `task_binding_proofs`，对未采用且没有独立摘要的旧绑定，须查证原命令才能采用。新旧节点不能混用在途保护。旧节点不识别绑定查证保护，降级前须停止受管写入并核对未结记录。旧节点仅回显能力名时沿用普通聊天。节点旧库原有限制继续生效，其他任务引入归属不明的限制需要本人重新确认，详见[安全说明](security.md)。普通平台保持 v24，显式受管登记后必须使用能读取 v25 的 Gateway，详见[运维说明](../gateway/operations.md)。
 
+## 受管任务的可选扩展与回退
+
+[P4 任务视图](protocol.md#任务视图待办关联与交付物快照p4)与 [P5 节点暂存](protocol.md#节点暂存p5)分开协商。App 请求任务视图或队列前同时检查能力名和 `bot/accepted.context` 标记，旧节点只回显能力名时按缺失处理。拒绝原因复用既有响应，仅按协商能力裁剪。
+
+| 缺少的能力或条件 | 降级行为 |
+| --- | --- |
+| `bot/v1/tasks-view` | 不请求任务视图，可从对话中的调度回执前往原工作台。节点关闭写入时仍可提供只读视图，禁用原命令查证。 |
+| `bot/v1/task-interactions` 或 Bridge `pending/interaction-key` | 前者缺失时只在工作台处理待办，后者缺失时不做跨入口关联去重。 |
+| `bot/v1/task-files` | 只保留前往原工作台的入口。 |
+| `bot/v1/task-queue` | App 提示不支持节点暂存，不发 `bot/task/queue/*`。新节点向未协商的客户端省略 `queue_item_updated`，事件游标仍前进。 |
+| `bot/v1/task-refusal` | 新节点向旧 App 省略 `refusal`，仍可见 `cancelled` 和事件摘要。旧节点的严格解析器拒绝新宿主拒绝回执，结果按未知处理。旧宿主缺少证明时也不能推断未执行。 |
+
+旧 Gateway 以 HTTP 400 拒绝含 `task/pending`、`task/export/list`、`task/export/chunk` 的登记时，Bridge 去掉全部可选只读方法后重试。目录缺这些方法时节点按 `capability/unavailable` 降级。`BotTaskFileRefView` 增加 `taskId`、`hostId`、`pinned`、`reason?`，`digest` 仅在 `ready` 时出现，`updatedAt` 必填。此前节点 `bot/task/get.files` 恒为空。手机离线快照使用独立 Keystore 记录，不迁移旧数据。
+
+节点 `dshDispatch.taskQueue` 默认关闭。按需增建 `task_queue_items`、`task_queue_facts`、`task_queue_stops`、`task_queue_freeze`，事实增加 `submitted` 和 `commandId`。`task_records` 增加 `queueWatermark` 与按来源键的 `eventSource` 行。`task_events` 结构不变，`queue_item_updated` 计入每任务 500 条保留窗口，授权读取时补投影旧事实。Bridge 配置 `resourceClaims` 时增建 `cordis_task_claims` 和 `cordis_task_claim_intents`，使用独立的 `task_resource_claims` 占用库。旧占用缺少意图时不补造拒绝证明，保留原记录供人工核对。P5 不迁移 Gateway，P8 另见[初始化兼容性](#环境初始化兼容性)。
+
+1. 回退前关闭受管写入与 `taskQueue`，用 `ledger.tasks.queue.freeze()` 冻结领取，核对已领取、已提交未结的命令、拒绝证据和主机占用。对节点账本、宿主库与占用库做一致备份。旧节点不识别新回执、队列投影和按回合停止记录，旧 Bridge 不识别占用，禁止混跑、删锁或凭旧快照重发。
+2. 基线 `cdc7214` 没有任务事件接口。只含 P4 的中间构建会因未知事件导致 `bot/task/events` 整页失败。仅针对该构建，在停机回退副本移除 `task_events` 中 `kind='queue_item_updated'` 的行和 `task_records` 中对应 `queueWatermark` 行，保留事实和 `eventSource` 去重行。重新升级后这些已投影的旧事件不会重建。
+3. 恢复前人工核对未结记录和占用，当前无自动解冻。保留原始备份及拒绝证明，旧端无法解释的记录不得按未执行处理。
+
+## 知识库与空间隔离
+
+P7 [空间路由](../bot/architecture.md#p7-空间路由与记忆隔离)与 P6 知识库是可选能力 `bot/v1/spaces`、`bot/v1/knowledge`，节点 `spaces.enabled`、`spaces.knowledge.enabled` 默认关闭。只有节点上报 `spaces: true` 时 Gateway 才在签名策略中加入 `spaces` 段，旧节点按原样精确校验不会收到新键；节点不再上报时 Gateway 不签带该键的旧快照。旧 App 不提供能力时保持普通聊天，看不到已绑定话题、其计划和回合回放，也不能改写它们；新 App 遇旧节点隐藏全部空间入口。已协商会话的主话题与未绑定话题只剩通用能力，这是启用空间后的有意行为变化。Gateway 新增 `platform_bot_space_*` 三张附加表，schema 版本不变；节点新增 `dataDir/knowledge.sqlite`（`knowledge_oauth_flows` 等）。节点本地新增 `space_thread_scopes`、`space_contexts`、`space_memories`、`space_global_memories`、`space_global_evidence`、`space_memory_batches`、`space_memory_batch_items`、`space_transfers`、`space_labels`，并给 `thread_history_index` 增加 `space_id`、`context_id`，给 `thread_summaries` 增加 `space_id`，均为可空的增量列。旧行保持为空，即未归类。无空间参数的旧历史检索与摘要只读空列行，降级到不识别空间的节点时不会读出空间历史；未启用 `spaces` 的新节点拒绝已绑定话题的回合、恢复和定时运行；空间记忆在独立表中，旧节点不读取。旧话题自身的 Mastra 历史仍按原权限供所有者查看。回退时关闭 `spaces` 选项并保留上述表，不把空间数据回写旧表；切回不识别空间的旧程序前须隔离含空间数据的库。存量分类前用 `ledger.backupTo` 备份。
+
+[P6 知识库](../bot/architecture.md#p6-隔离知识库服务)的线上入口随上述能力协商，旧端缺少可信绑定时无权访问新库。Obsidian 库须配置 `accountIds`，名单外账号写同一库 ID 不会触发克隆或旧连接保护。未登记保护的旧连接在 `disconnect` 与撤权时仍删除副本，含未推送提交，迁移前须先登记保护。节点本地新增 `knowledge_git_protection` 和 `knowledge_git_legacy`，保护标记按规范化 URL 散列，覆盖所有分支、大小写和常用 `.git` 后缀差异。接入前须核对服务端别名和仅大小写不同的仓库。登记保护后须保留目标标记、加密的旧来源与策略元数据及隔离副本。原令牌不随元数据归档。旧目录整体隔离为 `obsidian-quarantine-<旧修订>`，包含旧 Skill 源文件和可能存在的未决工作区、暂存及备份。旧派生 Skill 从账号目录撤下，尚未自动导入独立技能空间。存在保护记录时，无法判定原目标的残留副本也隔离待核实。回退时停用新入口，保留上述数据并关闭不识别保护的旧节点 Obsidian 能力，禁止沿用旧写策略、恢复旧令牌或自动补推。其他未登记目标沿用现有协议。
+
 ## 部署与升级组合
 
 [专属 Chrome](../bot/mac-computer.md#专属-chrome)要求更新 Mac Daemon、Swift Helper 和 Bot Runtime，并在 Mac 的「应用程序」中安装正式版 Google Chrome。新版 App 仅在 P2P `ready` 声明 `browserReady: true` 时提供切源。旧端仍可使用桌面流，旧版 Helper 缺少窗口归属保护，升级 Daemon 时须同时替换并核验 Helper。无需迁移个人 Chrome 数据或调整 Gateway 权限。
@@ -84,3 +110,9 @@ Bridge 声明 DSH `>=0.2.1-rc.2 <0.3.0`。升级宿主时按[宿主实现事实]
 ## 环境检测兼容性
 
 [环境检测](protocol.md#环境检测)独立于 `resources/v1`、个人库和原 Bot 调度契约。新 Gateway 兼容旧客户端，旧 Gateway 对未知路径或缺少回显的响应按不可用处理，不回落到旧任务通道。Bridge 未配置映射时无轮询。Bot 未协商个人空间或未授权时不可查询。平台库升到 v24，见证保持 v2，降级需[恢复同批备份](../gateway/operations.md#回退前检查)。
+
+## 环境初始化兼容性
+
+[环境初始化](protocol.md#环境初始化)使用独立能力头，不改变 `environments/v1` 的请求、计划和回执。旧 Bridge 不轮询初始化路径，Gateway 上的 run 停在等待预览。旧 Gateway 对初始化路径返回 404 或缺少回显时，新 Bridge 保持只读、不报错。Bridge 的 `platformEnvironmentSetupPreview` 默认关闭，开启后也只预览，Gateway 因主机报告 `executor: disabled` 拒绝批准。签名用途 `host-environment-setup` 加入 dsh 域，Gateway 按既有规则为新增用途发布新密钥。初始化表在 v24/v25 平台库上加性创建，库版本不变，正式编号待并行阶段整合时统一。旧程序打开含该表的库时忽略它，降级再升级后遗留的旧 run 依赖预览与审批时效失效。 P8 可靠性增量不改变协议与 SQLite schema：本机回执锁改为 `<runId>.lock` / `<runId>.lock.<n>` 代次文件，旧版只认 `.lock`，新旧版本不得同时对同一 run 执行（旧版本来也不执行初始化）；`SetupOccupancy` 适配器只在测试注入，生产仍是 `unknownOccupancy`。
+
+R2 为初始化表加可空 `evidence` 并更新唯一索引，增加 `abandoned` 终态。旧 Gateway 不识别封存，旧 Bridge 会拒绝含 `journalRequired` 的投递。不得混用版本执行同一 run。旧日志缺核实事实时保持阻断。回退前停派发，保留原机日志、所有代次锁和隔离目录，核对未结清实例及平台库与见证的同批备份。禁止在旧版本恢复封存的执行。未注入本机认证、进程树证明或安全登录代理时对应动作不可用。

@@ -3,6 +3,8 @@ import { isIP } from "node:net";
 import { isAbsolute } from "node:path";
 const ERROR_MESSAGES = {
     aborted: "The vault operation was cancelled.",
+    offline: "The vault remote is temporarily unreachable.",
+    "authentication-failed": "The vault remote rejected authentication.",
     "already-exists": "A note already exists at that vault path.",
     "git-failed": "The vault Git operation failed.",
     "git-unavailable": "A Git installation with HTTPS DNS pinning is required.",
@@ -112,6 +114,29 @@ function gitEnv(cwd, remote) {
         env[`GIT_CONFIG_VALUE_${index}`] = value;
     });
     return env;
+}
+// Only a single, local Git diagnostic for the pinned destination can permit stale reads.
+export function classifyGitFailure(args, stderr) {
+    if (args[0] !== "fetch" && args[0] !== "clone")
+        return;
+    const url = args[args.indexOf("--") + 1];
+    if (!url?.startsWith("https://"))
+        return;
+    const host = new URL(url).hostname;
+    const line = stderr.trimEnd();
+    for (const target of [url, `${url}/`]) {
+        if (line === `fatal: Authentication failed for '${target}'`)
+            return "authentication-failed";
+        const prefix = `fatal: unable to access '${target}': `;
+        if (!line.startsWith(prefix))
+            continue;
+        const reason = line.slice(prefix.length);
+        if (/^The requested URL returned error: (401|403)$/.test(reason))
+            return "authentication-failed";
+        const failed = `Failed to connect to ${host} port ${new URL(url).port || 443}`;
+        if (reason.startsWith(failed) && /^(?: after \d+ ms)?: (?:Could not connect to server|Connection refused|Network is unreachable|Operation timed out)$/.test(reason.slice(failed.length)))
+            return "offline";
+    }
 }
 export function runObsidianGitProcess(command) {
     checkObsidianAbort(command.signal);

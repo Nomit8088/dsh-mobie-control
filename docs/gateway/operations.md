@@ -106,6 +106,14 @@ Gateway 从旧版本升级到 schema 16 时会在事务中创建账号级 Bot �
 - **单只 Bot 生命周期处置**：表格按 Bot 列出所属节点、创建时间、状态（「正在准备」「可使用」「创建失败」「已停用」「正在删除」「已删除」）、最近操作 ID 与处置入口。管理员可「停用此 Bot」立即收回访问权并挂起在途任务，也可对已停用 Bot 点「重新启用」恢复访问；「禁止新建」只阻止创建新 Bot，现有 Bot 继续可用。
 - 排查创建卡在「正在准备」时，先核对节点在线状态与账号策略是否启用，再查看 `platform_bot_personal_operations` 的 `status`、`ack_hash` 与审计事件 `bot.personal.*`、`bot.account.policy.set`。旧操作与新修订冲突时，节点 ACK 会记录 `revision-conflict`，不要手工改库。
 
+### 空间资源策略
+
+P6、P7 空间策略由 [PlatformBotSpaces](../../packages/gateway/src/platform-bot-spaces.ts) 管理，协议见[空间与知识库协议](../shared/protocol.md#bot-空间与知识库协议p6p7)。附加表 `platform_bot_space_accounts`、`platform_bot_spaces`、`platform_bot_space_resources` 以 `CREATE TABLE IF NOT EXISTS` 创建，schema 版本不变，最终版本号在整合时分配。表中只有归属、资源关联、动作、启用与外发标记和修订，不存标题、正文、索引、令牌或仓库地址。撤回的资源保留为墓碑，再授予时修订继续递增。
+
+- **写入。** App 用已批准手机的 registered 请求 `bot-spaces/list|policy`，Web 会话用 `POST /api/v1/resources/spaces/policy`（校验 Origin 与 CSRF）。只能为本人的个人 Bot 配置；管理员只能在 Web 入口收窄（`enabled=false`、去掉资源或动作、关闭外发）。知识库与连接器资源要求账号 `connectors` 权限，`cteam` 另需 `enterpriseConnectors`；`dsh-host` 须是该账号在该节点当前可见的主机。`expectedRevision` 比较并交换，冲突返回 409 `revision/conflict`，无变化不递增。每账号最多 64 个空间、段大小 64 KiB，成功写入每分钟 60 次。
+- **下发。** 仅当节点能力上报 `spaces: true` 且账号策略启用时，签名策略条目附加 `spaces` 段；Bot 停用或删除、权限收回、主机失效时对应项不再下发，并自动递增修订。节点不再上报 spaces 时，Gateway 不签带该键的旧快照。
+- **回退。** 停止下发只需节点不上报 spaces 或本人停用空间。附加表可保留；旧版 Gateway 不读取它们。
+
 ## 应用连接器架构说明
 
 Gateway schema 17 已彻底移除平台侧 GitHub App 连接器与相关路由/表（`platform_connections`、`platform_connection_attempts`、`platform_connection_grants`，升级时自动清理旧表），不再需要 `CETUS_GITHUB_APP_*` 或 `CETUS_CONNECTOR_ENCRYPTION_KEY_FILE` 环境变量。Gateway 管理账号级连接器权限并展示节点上报的 GitLab、CTeam、Obsidian 能力。连接器与远程 MCP 的凭据和执行由 Bot 节点负责。[权限和能力上报](../shared/platform.md#应用连接器与节点边界) · [Bot 节点连接器配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp)
@@ -245,7 +253,7 @@ CI 从密钥库注入 `CETUS_APK_UPLOAD_KEY`。Windows 本机也可复用当前�
 ### 回退前检查
 
 1. 隔离远端业务准入和发布写流量，必要时隔离受影响的下载监听。备份 DSH 工程、会话、平台库、见证与发布根，保留原操作和文件现场。
-2. 在停机副本核查 `PRAGMA user_version`、主机已应用修订、控制游标、撤销高水位、见证和签名 issuer。当前平台 schema 为 24，独立见证 schema 为 2。启动时可迁移通过结构和见证校验的平台库 1–23。v21 新增 [Skill 元数据表](../../packages/gateway/src/platform-skill-schema.ts)，v22 增加分块日志及过期索引，v23 增加删除修订表、下架与忽略上游字段，并重建安装表以允许 `removed`。缺少对应版本要求的表或列会拒绝打开。升级前成对备份平台库与见证，先在隔离副本验证。v24 新增[五张环境表](../../packages/gateway/src/platform-environment-schema.ts)，旧程序不能打开 v24。回退至 v23 时先停止环境轮询并核对升级后的配置、授权及撤销变化，恢复升级前同批平台数据、技能文件与见证。备份之后的环境配置和观测不会保留，须重新核对授权。禁止手改版本号。回退到 P1-E 程序前须恢复升级前成对备份的 v22 库与见证，并先核对其后产生的卸载、下架、回退和恢复记录，按需在恢复后的库上重新操作，避免已卸载或已下架项重新下发。回退程序必须支持当前 schema 并通过见证校验；校验失败或高水位不明时保持远程关闭，按需重建信任并重新登记、授权。[平台存储](../../packages/gateway/src/platform-store.ts)
+2. 在停机副本核查 `PRAGMA user_version`、主机已应用修订、控制游标、撤销高水位、见证和签名 issuer。普通平台 schema 为 24，已完成受管任务登记的平台为 25，独立见证 schema 为 2。启动时可迁移通过结构和见证校验的平台库 1–23。v21 新增 [Skill 元数据表](../../packages/gateway/src/platform-skill-schema.ts)，v22 增加分块日志及过期索引，v23 增加删除修订表、下架与忽略上游字段，并重建安装表以允许 `removed`。缺少对应版本要求的表或列会拒绝打开。升级前成对备份平台库与见证，先在隔离副本验证。v24 新增[五张环境表](../../packages/gateway/src/platform-environment-schema.ts)，旧程序不能打开 v24。[初始化表](../../packages/gateway/src/platform-environment-setup-schema.ts) `platform_environment_setup_runs` 在打开 v24 或 v25 库时加性创建，不改版本号，正式编号待整合。回退前先取消或等待各 run 结束，停用 Bridge 的初始化预览，并与平台库同批备份。回退至 v23 时先停止环境轮询并核对升级后的配置、授权及撤销变化，恢复升级前同批平台数据、技能文件与见证。备份之后的环境配置和观测不会保留，须重新核对授权。禁止手改版本号。回退到 P1-E 程序前须恢复升级前成对备份的 v22 库与见证，并先核对其后产生的卸载、下架、回退和恢复记录，按需在恢复后的库上重新操作，避免已卸载或已下架项重新下发。回退程序必须支持当前 schema 并通过见证校验；校验失败或高水位不明时保持远程关闭，按需重建信任并重新登记、授权。[平台存储](../../packages/gateway/src/platform-store.ts)
 
    在停机副本上分别打开平台库和同批见证库，只读核对版本。P2 当前平台库为 v24，P1-H 恢复目标为 v23，P1-E 恢复目标为 v22，三者见证均为 v2。下方既有演练只覆盖 v24 → v22。集成前须另行演练 v24 → v23 的平台库、技能文件及见证同批恢复。
 
@@ -265,5 +273,7 @@ CI 从密钥库注入 `CETUS_APK_UPLOAD_KEY`。Windows 本机也可复用当前�
 从个人中心进入 `/me/environments`。在模板页填写逻辑项目、版本族、平台和附加检查。4.5.x 样本勾选 Poetry，5.3.x 勾选 uv，按项目选择私有依赖、测试配置和测试库。主机页选择本人已获批独占主机，登记架构、本机根引用、工作树根引用和并发上限，写入上限不得超过总并发。此处不执行排队或加锁。
 
 项目页绑定模板、主机、注册工作区 ID、仓库摘要、根引用和运行方式。多候选时核对版本与工作区，切换默认项前取消原默认。将实例 ID 用于[端侧映射](../bridge/development.md#环境检测)。保存冲突先刷新核对，响应丢失使用原操作重试。主机和项目页可查看来源、时间、环境修订、各动作缺项和处理建议。换盘或换源时先重新确认实际身份，禁止直接更新指纹绕过检查。历史检测仅供参考。联络中断或 Gateway 重启后，等待各实例重新探测再刷新核对。共享模板涉及失权主机时整次保存被拒绝，核对授权或为仍有权限的实例另建模板。[协议与状态](../shared/protocol.md#环境检测)
+
+**初始化。** 项目卡片的「初始化」按钮只列出该实例可用的配方和范围。填写目标相对路径生成计划后，等待主机预览，核对来源、版本、资源、磁盘、人工项、不适用项、回退边界和阻断风险，逐项确认需确认风险，选择 10、30 或 60 分钟有效期再批准。主机只能预览、预览超过十分钟、主机曾离线或 Gateway 重启后需要重新预览。修改模板、主机或实例会作废未开始的 run，须重新生成计划。已开始的 run 可申请取消，待主机回执后才完成。当前 Bridge 生产接线只预览。离线或时间未知时保留占用，审批过期也不解锁。本人须在原主机重新联网后刷新，核对主机、实例、运行号和修订，在[本机核实入口](../bridge/development.md#环境初始化)检查并封存。刷新后仅在证据有效时显示结清按钮，确认后允许重新预览。管理员无代办权。封存后不得继续或回退旧执行，证据失效或回执丢失时重新核实，主机丢失时保持阻断。[协议与状态](../shared/protocol.md#环境初始化)
 
 **回执容量。** `platform_environment_operations` 目前持续保留原操作回执。按每实例每分钟一条成功报告，全年约 52.56 万条。使用相同表和主键结构的 5 万条合成 SQLite 样本平均约 548 字节，估算每实例每年约 275 MiB，另计 WAL 和备份。集成前评估存储预算。建议长期保留配置保存回执，单独评估报告回执 30 天的对账窗口、时间索引和分批回收。该策略尚未启用，禁止直接清表。未来回收后仍须通过当前计划、修订及序号拒绝旧报告。

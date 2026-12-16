@@ -9,6 +9,7 @@ import {
   CAP_DEV_PREVIEW,
   CAP_NAS,
   CAP_NOTIFICATION_PENDING,
+  CAP_PENDING_INTERACTION_KEY,
   CAP_PLATFORM_SESSION_ACCESS,
   CAP_SESSION_QUEUE,
   CAP_SESSION_ATTACHMENT,
@@ -46,6 +47,7 @@ import {
   PLATFORM_BUSINESS_PATH,
   platformBindingIdFromDigest,
   platformBindingIdInput,
+  pushEventIdentityBytes,
   toHex,
   utf8,
   type AccountContextV2,
@@ -71,6 +73,7 @@ import {
   type PlatformBusinessBinding,
   type PushResolveResponse,
   type QuestionItem,
+  type RespondValue,
   type AssistantInnerFrame,
   type QueueItemAction,
   type SendContentPart,
@@ -128,6 +131,7 @@ import type { PlatformRecentSessions } from "./platform-recent.ts";
 import { applyArchivedFilter, applyArchivedSet } from "../ui/codex/session-organization.ts";
 import { hostAccessDenied, type ComputerAccessCheck } from "./platform-computers.ts";
 import { createPlatformScope, platformFenceMatches, platformScopeKey, platformScopeMatches, type PlatformRuntimeFence, type PlatformScope } from "./platform-scope.ts";
+import { validateQuestionAnswers } from "./logic.ts";
 import {
   loadDeliverableFiles,
   previewDeliverableText,
@@ -166,12 +170,16 @@ import {
   denied,
   emptySelection,
   emptyState,
+  isNonAnswerableSettlement,
   lostSession,
   pendingKey,
   unavailable,
   visiblePlatformSessions,
   type ActiveSessionState as Active,
   type ConnectionNotifications,
+  type PendingReminderClosedMeta,
+  type PendingSettlementRecord,
+  type PendingSettlementStatus,
   type PlatformBindingSubject,
   type PlatformBusinessConnectResult,
   type PlatformBusinessOptions as Options,
@@ -187,8 +195,11 @@ import {
 import type { ViewerResource } from "../preview/viewer/model.ts";
 import { bridgeOriginFromSocketUrl } from "../dev-preview/policy.ts";
 
-export { visiblePlatformSessions };
+export { isNonAnswerableSettlement, pendingKey, visiblePlatformSessions };
 export type {
+  PendingReminderClosedMeta,
+  PendingSettlementRecord,
+  PendingSettlementStatus,
   PlatformBindingSubject,
   PlatformBusinessConnectResult,
   PlatformBusinessSession,
@@ -812,6 +823,7 @@ export class PlatformBusinessStore {
     this.publish({ ...this.state, ...(selected ? { ...emptySelection, accessLost: true } : {}),
       sessions: this.state.sessions?.filter((session) => session.sessionId !== sessionId) ?? null,
       pending: this.state.pending.filter((item) => item.sessionId !== sessionId),
+      pendingSettlements: filterPendingSettlements(this.state.pendingSettlements, (entry) => entry.sessionId !== sessionId),
       recentTurns: this.state.recentTurns.filter((item) => item.sessionId !== sessionId) });
   }
 
@@ -885,11 +897,62 @@ export class PlatformBusinessStore {
     }
     if (frame.t === "approval/request" || frame.t === "question/request") {
       const pending = parsePending({ ...frame, kind: frame.t === "approval/request" ? "approval" : "question" });
-      if (pending !== null && this.hasSession(active, pending.sessionId)) this.updatePending(active, pendingKey(pending), pending);
+      if (pending !== null && this.hasSession(active, pending.sessionId)) {
+        const key = pendingKey(pending);
+        const settlement = this.state.pendingSettlements[key];
+        const nextItem = settlement && isNonAnswerableSettlement(settlement.status)
+          ? { ...pending, answerable: false }
+          : pending;
+        this.updatePending(active, key, nextItem);
+      }
       return;
     }
     if (frame.t === "interaction/closed" && (frame.kind === "approval" || frame.kind === "question") && typeof frame.pendingId === "string") {
-      this.updatePending(active, pendingKey({ kind: frame.kind, pendingId: frame.pendingId }), null);
+      const key = pendingKey({ kind: frame.kind, pendingId: frame.pendingId });
+      const existingPending = this.state.pending.find((row) => pendingKey(row) === key);
+      const existingSettlement = this.state.pendingSettlements[key];
+      const interactionKey = (typeof frame.interactionKey === "string" && frame.interactionKey.trim().length > 0
+        ? frame.interactionKey
+        : undefined) ?? existingPending?.interactionKey ?? existingSettlement?.interactionKey;
+      const frameSessionId = typeof frame.sessionId === "string" && frame.sessionId.trim().length > 0
+        ? frame.sessionId
+        : undefined;
+      // Never fall back to this.state.sessionId: a background session close must not corrupt the open chat.
+      const sessionId = existingPending?.sessionId ?? existingSettlement?.sessionId ?? frameSessionId ?? "";
+      const mapped = mapInteractionClosedSettlement(frame.reason, frame.external === true);
+      const updatedAt = typeof frame.at === "number" && Number.isSafeInteger(frame.at)
+        ? frame.at
+        : this.options.account.sampleTrustedTime().now;
+      const record: PendingSettlementRecord = {
+        key,
+        pendingId: frame.pendingId,
+        sessionId,
+        kind: frame.kind,
+        ...(interactionKey === undefined ? {} : { interactionKey }),
+        status: mapped.status,
+        detail: mapped.detail,
+        updatedAt,
+      };
+      active.pendingChanges?.set(key, null);
+      const pending = this.state.pending.filter((row) => pendingKey(row) !== key);
+      const pendingSettlements = withPendingSettlement(this.state.pendingSettlements, record);
+      this.publish({ ...this.state, pending, pendingSettlements });
+      if (sessionId.length > 0) {
+        let reminderId: string | undefined;
+        try {
+          const pushKind = frame.kind === "approval" ? "approval/request" : "question/request";
+          reminderId = "pe_" + toHex(sha256(pushEventIdentityBytes(active.identity.hostId, pushKind, sessionId, frame.pendingId)));
+        } catch {
+          // Non-push-eligible wire identifiers cannot form a pe_<sha256> push event ID.
+        }
+        if (reminderId !== undefined) {
+          this.options.onPendingReminderClosed?.(active.identity.hostId, reminderId, {
+            ...(interactionKey === undefined ? {} : { interactionKey }),
+            sessionId,
+            pendingId: frame.pendingId,
+          });
+        }
+      }
       return;
     }
   }
@@ -933,7 +996,18 @@ export class PlatformBusinessStore {
     if (frame.t === "notification/pending") {
       try {
         const event = parsePendingNotificationFrame(frame).event;
-        if (event.state === "closed") this.options.onPendingReminderClosed?.(connection.identity.hostId, event.id);
+        if (event.state === "closed") {
+          const key = pendingKey({ kind: event.kind, pendingId: event.pendingId });
+          const liveInteractionKey = this.active?.connection === connection
+            ? (this.state.pending.find((row) => pendingKey(row) === key)?.interactionKey
+              ?? this.state.pendingSettlements[key]?.interactionKey)
+            : undefined;
+          this.options.onPendingReminderClosed?.(connection.identity.hostId, event.id, {
+            ...(liveInteractionKey === undefined ? {} : { interactionKey: liveInteractionKey }),
+            sessionId: event.sessionId,
+            pendingId: event.pendingId,
+          });
+        }
         if (state?.nativeReady && state.caps?.includes(CAP_NOTIFICATION_PENDING)) this.recordPendingNotification(connection, state, event);
       } catch { /* Malformed live event. */ }
     }
@@ -1176,6 +1250,14 @@ export class PlatformBusinessStore {
             pending: this.state.pending.filter((item) => currentIds.has(item.sessionId)),
             recentTurns: this.state.recentTurns.filter((item) => currentIds.has(item.sessionId)),
           }),
+      ...(requestedFilter === "show"
+        ? {
+            pendingSettlements: filterPendingSettlements(
+              this.state.pendingSettlements,
+              (entry) => entry.sessionId === "" || currentIds.has(entry.sessionId),
+            ),
+          }
+        : {}),
     };
     if (archivedSessionIds !== undefined) this.publish({ ...nextState, archivedSessionIds });
     else {
@@ -1407,6 +1489,7 @@ export class PlatformBusinessStore {
       displayName?: string;
       sessionId: string;
       pending?: { kind: "approval" | "question"; pendingId: string };
+      interactionKey?: string;
     },
     isCurrent: () => boolean,
   ): Promise<{ ok: true; pendingSettled?: boolean } | { ok: false }> {
@@ -1441,20 +1524,35 @@ export class PlatformBusinessStore {
       if (!stillCurrent() || this.active !== active || !this.hasSession(active, input.sessionId)) return { ok: false };
       let focus: Pick<PendingItem, "sessionId" | "kind" | "pendingId"> | null = null;
       let pendingSettled = false;
-      if (input.pending) {
+      if (input.pending || input.interactionKey) {
         await this.refreshPending().catch(() => {});
         if (!stillCurrent() || this.active !== active) return { ok: false };
         const now = this.options.account.sampleTrustedTime().now;
-        const found = this.state.pending.some(
-          (item) =>
-            item.sessionId === input.sessionId &&
-            item.kind === input.pending!.kind &&
-            item.pendingId === input.pending!.pendingId &&
-            item.answerable &&
-            (item.expiresAt === undefined || item.expiresAt > now),
-        );
-        if (found) focus = { ...input.pending, sessionId: input.sessionId };
-        else pendingSettled = true;
+        if (input.pending) {
+          const found = this.state.pending.some(
+            (item) =>
+              item.sessionId === input.sessionId &&
+              item.kind === input.pending!.kind &&
+              item.pendingId === input.pending!.pendingId &&
+              item.answerable &&
+              (item.expiresAt === undefined || item.expiresAt > now),
+          );
+          if (found) focus = { ...input.pending, sessionId: input.sessionId };
+          else pendingSettled = true;
+        } else if (input.interactionKey) {
+          // Only match by interactionKey when the host negotiates CAP_PENDING_INTERACTION_KEY.
+          if (this.state.caps.includes(CAP_PENDING_INTERACTION_KEY)) {
+            const found = this.state.pending.find(
+              (item) =>
+                item.sessionId === input.sessionId &&
+                item.interactionKey === input.interactionKey &&
+                item.answerable &&
+                (item.expiresAt === undefined || item.expiresAt > now),
+            );
+            if (found) focus = { kind: found.kind, pendingId: found.pendingId, sessionId: found.sessionId };
+            else pendingSettled = true;
+          }
+        }
       }
       const selectionAttempt = this.historyGeneration + 1;
       await this.openSelection(input.sessionId, () => stillCurrent() && this.active === active, focus);
@@ -2204,7 +2302,45 @@ export class PlatformBusinessStore {
         if (item === null) pending.delete(key);
         else pending.set(key, item);
       }
-      this.publish({ ...this.state, pending: [...pending.values()].filter((item) => this.hasSession(active, item.sessionId)) });
+      const now = this.options.account.sampleTrustedTime().now;
+      const nextPending: PendingItem[] = [];
+      const liveKeys = new Set<string>();
+      const nextSettlements: Record<string, PendingSettlementRecord> = { ...this.state.pendingSettlements };
+      let settlementsChanged = false;
+      for (const item of pending.values()) {
+        if (!this.hasSession(active, item.sessionId)) continue;
+        const key = pendingKey(item);
+        liveKeys.add(key);
+        const settlement = nextSettlements[key];
+        if (settlement && isNonAnswerableSettlement(settlement.status)) {
+          nextPending.push({ ...item, answerable: false });
+        } else {
+          nextPending.push(item);
+        }
+      }
+      for (const [key, settlement] of Object.entries(nextSettlements)) {
+        if (liveKeys.has(key)) continue;
+        if (settlement.sessionId !== "" && active.retiredSessions.has(settlement.sessionId)) {
+          delete nextSettlements[key];
+          settlementsChanged = true;
+          continue;
+        }
+        // Vanishing from pending/list without interaction/closed NEVER proves settlement.
+        if (settlement.status === "submitted" || settlement.status === "queued") {
+          nextSettlements[key] = {
+            ...settlement,
+            status: "closed-unconfirmed",
+            detail: "已不在待处理列表，状态待核实，请查看原会话",
+            updatedAt: now,
+          };
+          settlementsChanged = true;
+        }
+      }
+      this.publish({
+        ...this.state,
+        pending: nextPending,
+        ...(settlementsChanged ? { pendingSettlements: nextSettlements } : {}),
+      });
     }).finally(() => {
       active.pendingChanges = undefined;
       active.pendingSync = undefined;
@@ -2214,22 +2350,181 @@ export class PlatformBusinessStore {
 
   async respondPending(sessionId: string, pendingId: string, answer:
     | { kind: "approval"; value: MethodArgsMap["approval/respond"]["value"] }
-    | { kind: "question"; answers: MethodArgsMap["question/respond"]["answers"] }): Promise<void> {
+    | { kind: "question"; answers: MethodArgsMap["question/respond"]["answers"] }): Promise<RespondValue> {
     const active = this.requireSessionRead();
     const guard = this.selection(active, sessionId);
+    const key = pendingKey({ kind: answer.kind, pendingId });
+    const existingSettlement = this.state.pendingSettlements[key];
+    if (existingSettlement && isNonAnswerableSettlement(existingSettlement.status)) {
+      if (existingSettlement.status === "expired") {
+        throw new PlatformBusinessRpcError("interaction/expired");
+      }
+      if (existingSettlement.status === "revoked") {
+        throw new PlatformBusinessRpcError("interaction/revoked");
+      }
+      if (existingSettlement.status === "closed-unconfirmed") {
+        throw new PlatformBusinessRpcError("interaction/unavailable");
+      }
+      throw new PlatformBusinessRpcError("interaction/conflict");
+    }
     const pending = this.state.pending.find((item) => item.sessionId === sessionId && item.pendingId === pendingId && item.kind === answer.kind);
-    const canRespond = () => pending?.answerable === true && this.state.pending.includes(pending)
-      && (pending.expiresAt === undefined || pending.expiresAt > this.options.account.sampleTrustedTime().now);
-    if (!canRespond()) throw denied();
-    const operationId = await this.operationId();
-    guard.check();
-    if (!canRespond()) throw denied();
-    const response = await guard.settle(answer.kind === "approval"
-      ? active.rpc.request("approval/respond", { sessionId, pendingId, value: answer.value, operationId }, guard.request)
-      : active.rpc.request("question/respond", { sessionId, pendingId, answers: answer.answers, operationId }, guard.request));
-    guard.check();
-    if (response?.submitted !== true) throw badFrame();
-    if (pending !== undefined && this.state.pending.includes(pending)) this.updatePending(active, pendingKey(pending), null);
+    if (!pending) throw denied();
+    const trustedNow = this.options.account.sampleTrustedTime().now;
+    if (pending.expiresAt !== undefined && pending.expiresAt <= trustedNow) {
+      const expiredRecord: PendingSettlementRecord = {
+        key,
+        pendingId,
+        sessionId,
+        kind: answer.kind,
+        ...(pending.interactionKey === undefined ? {} : { interactionKey: pending.interactionKey }),
+        status: "expired",
+        detail: "请求已过期，请刷新原会话",
+        updatedAt: trustedNow,
+      };
+      const disabledPending = this.state.pending.map((row) => pendingKey(row) === key ? { ...row, answerable: false } : row);
+      this.publish({
+        ...this.state,
+        pending: disabledPending,
+        pendingSettlements: withPendingSettlement(this.state.pendingSettlements, expiredRecord),
+      });
+      throw new PlatformBusinessRpcError("interaction/expired");
+    }
+    if (pending.answerable !== true) throw denied();
+    if (answer.kind === "approval") {
+      if (answer.value !== "allowed-once" && answer.value !== "rejected") {
+        throw new PlatformBusinessRpcError("protocol/args-invalid");
+      }
+    } else if (pending.kind === "question") {
+      const validation = validateQuestionAnswers(pending.questions as QuestionItem[], answer.answers);
+      if (!validation.ok) throw new PlatformBusinessRpcError("protocol/args-invalid");
+    } else {
+      throw denied();
+    }
+    const interactionKey = pending.interactionKey;
+    const submittingRecord: PendingSettlementRecord = {
+      key,
+      pendingId,
+      sessionId,
+      kind: answer.kind,
+      ...(interactionKey === undefined ? {} : { interactionKey }),
+      status: "submitting",
+      detail: "正在提交至电脑端…",
+      updatedAt: trustedNow,
+    };
+    this.publish({
+      ...this.state,
+      pendingSettlements: withPendingSettlement(this.state.pendingSettlements, submittingRecord),
+    });
+    try {
+      const operationId = await this.operationId();
+      guard.check();
+      const postOpSettlement = this.state.pendingSettlements[key];
+      if (postOpSettlement?.status !== "submitting") {
+        if (postOpSettlement?.status === "expired") throw new PlatformBusinessRpcError("interaction/expired");
+        if (postOpSettlement?.status === "revoked") throw new PlatformBusinessRpcError("interaction/revoked");
+        if (postOpSettlement?.status === "closed-unconfirmed") throw new PlatformBusinessRpcError("interaction/unavailable");
+        throw new PlatformBusinessRpcError("interaction/conflict");
+      }
+      const livePending = this.state.pending.find((item) => item.sessionId === sessionId && item.pendingId === pendingId && item.kind === answer.kind);
+      const nowAfterOp = this.options.account.sampleTrustedTime().now;
+      if (!livePending) throw new PlatformBusinessRpcError("interaction/conflict");
+      if (livePending.expiresAt !== undefined && livePending.expiresAt <= nowAfterOp) {
+        const expiredRecord: PendingSettlementRecord = {
+          key,
+          pendingId,
+          sessionId,
+          kind: answer.kind,
+          ...(interactionKey === undefined ? {} : { interactionKey }),
+          status: "expired",
+          detail: "请求已过期，请刷新原会话",
+          updatedAt: nowAfterOp,
+        };
+        this.publish({
+          ...this.state,
+          pending: this.state.pending.map((row) => pendingKey(row) === key ? { ...row, answerable: false } : row),
+          pendingSettlements: withPendingSettlement(this.state.pendingSettlements, expiredRecord),
+        });
+        throw new PlatformBusinessRpcError("interaction/expired");
+      }
+      if (livePending.answerable !== true) throw denied();
+
+      const response = await guard.settle(answer.kind === "approval"
+        ? active.rpc.request("approval/respond", { sessionId, pendingId, value: answer.value, operationId }, guard.request)
+        : active.rpc.request("question/respond", { sessionId, pendingId, answers: answer.answers, operationId }, guard.request));
+      guard.check();
+      const settleState = response?.settleState;
+      if (response?.submitted !== true || (settleState !== "submitted" && settleState !== "queued" && settleState !== "settled")) {
+        throw badFrame();
+      }
+      const settledAt = this.options.account.sampleTrustedTime().now;
+      const currentSettlement = this.state.pendingSettlements[key];
+      if (settleState === "settled") {
+        active.pendingChanges?.set(key, null);
+        const nextPending = this.state.pending.filter((row) => pendingKey(row) !== key);
+        const preserveRacedTerminal = currentSettlement !== undefined && currentSettlement.status !== "submitting";
+        const nextSettlements = preserveRacedTerminal
+          ? this.state.pendingSettlements
+          : withPendingSettlement(this.state.pendingSettlements, {
+              key,
+              pendingId,
+              sessionId,
+              kind: answer.kind,
+              ...(interactionKey === undefined ? {} : { interactionKey }),
+              status: "settled",
+              detail: "电脑端已确认结算",
+              updatedAt: settledAt,
+            });
+        this.publish({ ...this.state, pending: nextPending, pendingSettlements: nextSettlements });
+      } else if (currentSettlement?.status === "submitting") {
+        const currentCard = this.state.pending.find((row) => pendingKey(row) === key);
+        const disabledCard = currentCard ? { ...currentCard, answerable: false } : undefined;
+        if (disabledCard) active.pendingChanges?.set(key, disabledCard);
+        const nextPending = disabledCard
+          ? this.state.pending.map((row) => pendingKey(row) === key ? disabledCard : row)
+          : this.state.pending;
+        const detail = settleState === "queued"
+          ? "已进入电脑端后续队列，等待结算…"
+          : "已提交，等待电脑端结算确认…";
+        const nextSettlements = withPendingSettlement(this.state.pendingSettlements, {
+          key,
+          pendingId,
+          sessionId,
+          kind: answer.kind,
+          ...(interactionKey === undefined ? {} : { interactionKey }),
+          status: settleState,
+          detail,
+          updatedAt: settledAt,
+        });
+        this.publish({ ...this.state, pending: nextPending, pendingSettlements: nextSettlements });
+      }
+      return response;
+    } catch (error) {
+      if (this.active === active && active.isCurrent() && !active.retiredSessions.has(sessionId)
+        && this.state.pendingSettlements[key]?.status === "submitting") {
+        const code = error instanceof PlatformBusinessRpcError ? error.code : undefined;
+        const mapped = mapRespondErrorSettlement(code);
+        const failedAt = this.options.account.sampleTrustedTime().now;
+        const nextPending = mapped.disable
+          ? this.state.pending.map((row) => pendingKey(row) === key ? { ...row, answerable: false } : row)
+          : this.state.pending;
+        this.publish({
+          ...this.state,
+          pending: nextPending,
+          pendingSettlements: withPendingSettlement(this.state.pendingSettlements, {
+            key,
+            pendingId,
+            sessionId,
+            kind: answer.kind,
+            ...(interactionKey === undefined ? {} : { interactionKey }),
+            status: mapped.status,
+            detail: mapped.detail,
+            updatedAt: failedAt,
+          }),
+        });
+        if (mapped.refresh) void this.refreshPending().catch(() => {});
+      }
+      throw error;
+    }
   }
 
   async loadGoal(): Promise<SessionGoalValue> {
@@ -3032,6 +3327,89 @@ export class PlatformBusinessStore {
     const result = await active.rpc.request("dev-preview/close", { previewId }, { isCurrent });
     return parseDevPreviewCloseValue(result);
   }
+}
+
+const MAX_PENDING_SETTLEMENTS = 128;
+
+function isInFlightSettlement(status: PendingSettlementStatus): boolean {
+  return status === "submitting" || status === "submitted" || status === "queued";
+}
+
+function filterPendingSettlements(
+  settlements: Readonly<Record<string, PendingSettlementRecord>>,
+  keep: (entry: PendingSettlementRecord) => boolean,
+): Readonly<Record<string, PendingSettlementRecord>> {
+  const entries = Object.entries(settlements);
+  if (entries.length === 0) return settlements;
+  const next: Record<string, PendingSettlementRecord> = {};
+  let changed = false;
+  for (const [key, value] of entries) {
+    if (keep(value)) next[key] = value;
+    else changed = true;
+  }
+  return changed ? next : settlements;
+}
+
+function withPendingSettlement(
+  settlements: Readonly<Record<string, PendingSettlementRecord>>,
+  record: PendingSettlementRecord,
+): Readonly<Record<string, PendingSettlementRecord>> {
+  const next: Record<string, PendingSettlementRecord> = { ...settlements, [record.key]: record };
+  const keys = Object.keys(next);
+  if (keys.length > MAX_PENDING_SETTLEMENTS) {
+    const evictable = keys
+      .map((k) => next[k]!)
+      .filter((entry) => entry.key !== record.key && !isInFlightSettlement(entry.status))
+      .sort((a, b) => a.updatedAt - b.updatedAt);
+    while (Object.keys(next).length > MAX_PENDING_SETTLEMENTS && evictable.length > 0) {
+      const oldest = evictable.shift()!;
+      delete next[oldest.key];
+    }
+  }
+  return next;
+}
+
+function mapInteractionClosedSettlement(
+  reason: unknown,
+  external: boolean,
+): { status: PendingSettlementStatus; detail: string } {
+  if (reason === "settled" && external) {
+    return { status: "external", detail: "已在其他端（如电脑端）处理" };
+  }
+  if (reason === "settled") {
+    return { status: "settled", detail: "电脑端已确认结算" };
+  }
+  if (reason === "expired") {
+    return { status: "expired", detail: "该待办已过期" };
+  }
+  if (reason === "revoked") {
+    return { status: "revoked", detail: "权限已撤销" };
+  }
+  if (reason === "failed") {
+    return { status: "failed", detail: "处理失败" };
+  }
+  return { status: "closed-unconfirmed", detail: "状态待核实，请查看原会话" };
+}
+
+function mapRespondErrorSettlement(
+  code: string | undefined,
+): { status: PendingSettlementStatus; detail: string; refresh: boolean; disable: boolean } {
+  if (code === "interaction/conflict" || code === "operation/conflict") {
+    return { status: "conflict", detail: "该请求已被处理或发生冲突，已刷新原会话状态", refresh: true, disable: true };
+  }
+  if (code === "interaction/expired") {
+    return { status: "expired", detail: "请求已过期，请刷新原会话", refresh: true, disable: true };
+  }
+  if (code === "interaction/unavailable" || code === "interaction/unknown-pending" || code === "interaction/turn-ended") {
+    return { status: "closed-unconfirmed", detail: "该请求已失效，请刷新核对原会话", refresh: true, disable: true };
+  }
+  if (code === "interaction/revoked") {
+    return { status: "revoked", detail: "权限已撤销", refresh: true, disable: true };
+  }
+  if (code === "operation/unknown") {
+    return { status: "closed-unconfirmed", detail: "结果待核实，未自动重发，请刷新原会话", refresh: false, disable: true };
+  }
+  return { status: "failed", detail: "提交失败，请核对原会话状态", refresh: false, disable: false };
 }
 
 function summarizeOverviewPending(item: PendingItem): string {

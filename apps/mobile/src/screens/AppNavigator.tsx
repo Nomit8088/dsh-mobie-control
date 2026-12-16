@@ -238,7 +238,7 @@ export function AppNavigator() {
   }, [platformPush, store]);
 
   const receiptOpen = useRef<{ routes: typeof routes } | null>(null);
-  const openDshReceipt = (receipt: BotDshDispatchReceipt) => {
+  const openDshReceipt = (receipt: BotDshDispatchReceipt, options?: { interactionKey?: string }) => {
     if (!platformAccount || !botStore || AppState.currentState !== "active") return;
     let isBotConnectionCurrent: () => boolean;
     if (route.name === "bot_chat") {
@@ -272,7 +272,7 @@ export function AppNavigator() {
     receiptOpen.current = attempt;
     const isCurrent = () => receiptOpen.current === attempt && currentBot()
       && platformOverlay?.getApprovedRegistration() === registered && platformOverlay.getReadyRegistrationId() === registrationId;
-    void openBotDshReceipt(business, receipt, registrationId, isCurrent).then(result => {
+    void openBotDshReceipt(business, receipt, registrationId, isCurrent, options).then(result => {
       if (result === "opened" && isCurrent()) {
         setNewSession(null);
         replaceRecovery(null);

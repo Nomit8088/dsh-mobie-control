@@ -20,7 +20,11 @@ import {
   makeApprovalFrame,
   makeInteractionClosed,
   makeQuestionFrame,
+  parseBotTaskPendingResponse,
   type AnswerValue,
+  type BotTaskPendingHintWire,
+  type BotTaskPendingResponseWire,
+  type BotTaskPendingStateWire,
   type InteractionClosedFrame,
   type OutboundFrame,
   type PendingItem,
@@ -40,6 +44,7 @@ type AnswerPayload = { value?: AnswerValue; answers?: QuestionAnswerItem[] };
 
 export interface PendingRecord {
   pendingId: string;
+  interactionKey: string;
   kind: "approval" | "question";
   eventId?: string;
   clientId?: string;
@@ -69,6 +74,7 @@ export interface PendingRecord {
   outcome?: unknown;
   outcomeSource?: "durable" | "bridge";
   closedReason?: InteractionClosedFrame["reason"];
+  closedAt?: number;
   external?: boolean;
   lastGeneration?: number;
   cancelSeen?: boolean;
@@ -233,6 +239,7 @@ export class PendingManager {
   }
 
   private nextPendingId(): string { return "p_" + randomUUID(); }
+  private nextInteractionKey(): string { return "ik_" + randomUUID(); }
 
   reminderCurrent(pendingId: string): boolean {
     const reminder = this.reminders.get(pendingId);
@@ -329,6 +336,7 @@ export class PendingManager {
       const enriched = enrichFromToolArguments(recent?.arguments);
       const record: PendingRecord = {
         pendingId: this.nextPendingId(),
+        interactionKey: this.nextInteractionKey(),
         kind: "approval",
         eventId: frame.eventId,
         sessionId,
@@ -356,8 +364,10 @@ export class PendingManager {
     const wait = request.wait as { callId?: unknown; timed?: unknown } | undefined;
     const waitCallId = typeof wait?.callId === "string" ? wait.callId : undefined;
     const callId = waitCallId ?? this.assignRecentAskCall(sessionId);
+    const expiresAt = typeof request.expiresAt === "number" ? request.expiresAt : undefined;
     const record: PendingRecord = {
       pendingId: this.nextPendingId(),
+      interactionKey: this.nextInteractionKey(),
       kind: "question",
       eventId: frame.eventId,
       sessionId,
@@ -369,6 +379,7 @@ export class PendingManager {
       questions,
       waitTimed: wait?.timed === true,
       createdAt: this.now(),
+      expiresAt,
       answerable: true,
       settleState: "pending",
       lastGeneration: this.ownerGeneration,
@@ -770,6 +781,7 @@ export class PendingManager {
       return {
         kind: "approval",
         pendingId: record.pendingId,
+        interactionKey: record.interactionKey,
         sessionId: record.sessionId,
         agentId: record.agentId,
         toolName: record.toolName ?? "unknown",
@@ -787,6 +799,7 @@ export class PendingManager {
     return {
       kind: "question",
       pendingId: record.pendingId,
+      interactionKey: record.interactionKey,
       sessionId: record.sessionId,
       agentId: record.agentId,
       callId: record.callId ?? "",
@@ -828,15 +841,15 @@ export class PendingManager {
     return { submitted: true, settleState: "settled" };
   }
 
-  private readonly audiences = new Map<string, { connection: MobileSink; cards: Map<string, { sessionId: string; kind: PendingRecord["kind"] }> }>();
+  private readonly audiences = new Map<string, { connection: MobileSink; cards: Map<string, { sessionId: string; kind: PendingRecord["kind"]; interactionKey?: string }> }>();
 
-  private rememberCard(connection: MobileSink, pendingId: string, sessionId: string, kind: PendingRecord["kind"]): void {
+  private rememberCard(connection: MobileSink, pendingId: string, sessionId: string, kind: PendingRecord["kind"], interactionKey?: string): void {
     let audience = this.audiences.get(connection.id);
     if (!audience) {
       audience = { connection, cards: new Map() };
       this.audiences.set(connection.id, audience);
     }
-    audience.cards.set(pendingId, { sessionId, kind });
+    audience.cards.set(pendingId, { sessionId, kind, ...(interactionKey === undefined ? {} : { interactionKey }) });
   }
 
   list(connection?: MobileSink, canRead?: (sessionId: string) => boolean): { revision: number; items: PendingItem[] } {
@@ -844,7 +857,7 @@ export class PendingManager {
     const items = records.map((record) => this.listItem(record));
     if (!canRead) return { revision: this.revision, items };
     if (!connection) return { revision: 0, items };
-    for (const record of records) this.rememberCard(connection, record.pendingId, record.sessionId, record.kind);
+    for (const record of records) this.rememberCard(connection, record.pendingId, record.sessionId, record.kind, record.interactionKey);
     const signature = JSON.stringify(items);
     const last = this.scopedRevisions.get(connection.id);
     const revision = last?.signature === signature ? last.revision : (last?.revision ?? 0) + 1;
@@ -857,10 +870,79 @@ export class PendingManager {
     return { items: Array.from(this.live.values(), ({ sessionId, kind }) => ({ sessionId, kind })) };
   }
 
+  /**
+   * Read-only pending hints projected over `/mobile/bot-v2` for a single bound session.
+   * Never exposes `pendingId`, prompts, commandText, diffText, questions, reason, or toolName.
+   */
+  taskPendingHints(taskId: string, sessionId: string): BotTaskPendingResponseWire {
+    const now = this.now();
+    const hints: BotTaskPendingHintWire[] = [];
+    const seen = new Set<string>();
+
+    const toExpiresAt = (record: PendingRecord): number | undefined =>
+      record.expiresAt !== undefined && Number.isSafeInteger(record.expiresAt) && record.expiresAt >= 0
+        ? record.expiresAt
+        : undefined;
+
+    const pushHint = (record: PendingRecord, state: BotTaskPendingStateWire): void => {
+      if (hints.length >= 64) return;
+      if (typeof record.interactionKey !== "string" || record.interactionKey.length === 0) return;
+      if (seen.has(record.interactionKey)) return;
+      seen.add(record.interactionKey);
+      const expiresAt = toExpiresAt(record);
+      hints.push({
+        taskId,
+        sessionId,
+        kind: record.kind,
+        interactionKey: record.interactionKey,
+        state,
+        ...(expiresAt === undefined ? {} : { expiresAt }),
+      });
+    };
+
+    const liveForSession = [...this.live.values()]
+      .filter((record) => record.sessionId === sessionId)
+      .reverse()
+      .sort((a, b) => b.createdAt - a.createdAt);
+    for (const record of liveForSession) {
+      const state: BotTaskPendingStateWire = record.expiresAt !== undefined && record.expiresAt <= now
+        ? "expired"
+        : record.kind === "question" && record.phase === "continued"
+          ? "continued"
+          : "open";
+      pushHint(record, state);
+    }
+
+    const retainedForSession = [...this.retained.values()]
+      .filter((record) => record.sessionId === sessionId)
+      .reverse()
+      .sort((a, b) => (b.closedAt ?? b.settledAt ?? b.createdAt) - (a.closedAt ?? a.settledAt ?? a.createdAt));
+    for (const record of retainedForSession) {
+      const reason = record.closedReason;
+      const state: BotTaskPendingStateWire = reason === "settled"
+        ? "settled"
+        : reason === "expired"
+          ? "expired"
+          : reason === "revoked"
+            ? "revoked"
+            : "cancelled";
+      pushHint(record, state);
+    }
+
+    const parsed = parseBotTaskPendingResponse({
+      taskId,
+      sessionId,
+      revision: this.revision,
+      hints,
+    });
+    if (!parsed) throw new BridgeError("internal/bridge-error", "invalid task pending projection");
+    return parsed;
+  }
+
   sendScoped(connection: MobileSink, frame: OutboundFrame, sessionId: string, canRead: (sessionId: string) => boolean): void {
     if (!canRead(sessionId)) return;
     if (frame.t === "approval/request" || frame.t === "question/request") {
-      this.rememberCard(connection, frame.pendingId, sessionId, frame.t === "approval/request" ? "approval" : "question");
+      this.rememberCard(connection, frame.pendingId, sessionId, frame.t === "approval/request" ? "approval" : "question", frame.interactionKey);
     }
     if (frame.t === "interaction/closed") this.audiences.get(connection.id)?.cards.delete(frame.pendingId);
     this.deps.sendTo(connection, frame);
@@ -882,7 +964,14 @@ export class PendingManager {
     for (const [pendingId, card] of audience.cards) {
       if (card.sessionId !== sessionId) continue;
       audience.cards.delete(pendingId);
-      this.deps.sendTo(audience.connection, makeInteractionClosed({ pendingId, kind: card.kind, reason: "revoked", at: this.now() }));
+      this.deps.sendTo(audience.connection, makeInteractionClosed({
+        pendingId,
+        ...(card.interactionKey === undefined ? {} : { interactionKey: card.interactionKey }),
+        sessionId: card.sessionId,
+        kind: card.kind,
+        reason: "revoked",
+        at: this.now(),
+      }));
     }
   }
 
@@ -991,6 +1080,7 @@ export class PendingManager {
     if (record.kind === "approval") {
       return makeApprovalFrame({
         pendingId: record.pendingId,
+        interactionKey: record.interactionKey,
         sessionId: record.sessionId,
         agentId: record.agentId,
         toolName: record.toolName ?? "unknown",
@@ -1007,6 +1097,7 @@ export class PendingManager {
     }
     return makeQuestionFrame({
       pendingId: record.pendingId,
+      interactionKey: record.interactionKey,
       sessionId: record.sessionId,
       agentId: record.agentId,
       callId: record.callId ?? "",
@@ -1054,7 +1145,14 @@ export class PendingManager {
       (record) => record.answer?.bindingId === bindingId,
       (record) => {
         for (const connection of connections) {
-          this.deps.sendTo(connection, makeInteractionClosed({ pendingId: record.pendingId, kind: record.kind, reason: "revoked", at: this.now() }));
+          this.deps.sendTo(connection, makeInteractionClosed({
+            pendingId: record.pendingId,
+            interactionKey: record.interactionKey,
+            sessionId: record.sessionId,
+            kind: record.kind,
+            reason: "revoked",
+            at: this.now(),
+          }));
         }
       },
     );
@@ -1066,7 +1164,14 @@ export class PendingManager {
       (record) => record.answer?.deviceId === deviceId,
       (record) => {
         for (const connection of connections) {
-          this.deps.sendTo(connection, makeInteractionClosed({ pendingId: record.pendingId, kind: record.kind, reason: "revoked", at: this.now() }));
+          this.deps.sendTo(connection, makeInteractionClosed({
+            pendingId: record.pendingId,
+            interactionKey: record.interactionKey,
+            sessionId: record.sessionId,
+            kind: record.kind,
+            reason: "revoked",
+            at: this.now(),
+          }));
         }
       },
     );
@@ -1094,20 +1199,24 @@ export class PendingManager {
     }
     if (this.live.has(record.pendingId)) this.live.delete(record.pendingId);
     if (record.eventId !== undefined) this.byEventId.delete(record.eventId);
+    const closedAt = this.now();
     record.answerable = false;
     record.closedReason = reason;
+    record.closedAt = closedAt;
     record.external = options.external === true;
     this.retained.set(record.pendingId, record);
     this.bumpRevision();
     const frame = makeInteractionClosed({
       pendingId: record.pendingId,
+      interactionKey: record.interactionKey,
+      sessionId: record.sessionId,
       kind: record.kind,
       reason,
       ...(record.outcome === undefined ? {} : { outcome: { value: record.outcome } }),
       ...(record.outcomeSource === undefined ? {} : { outcomeSource: record.outcomeSource }),
       ...(record.answer === undefined ? {} : { byDeviceId: record.answer.deviceId }),
       ...(options.external === true ? { external: true } : {}),
-      at: this.now(),
+      at: closedAt,
     });
     this.deps.broadcast(frame, record.sessionId);
     this.scheduleRetentionCleanup();
@@ -1142,6 +1251,7 @@ export class PendingManager {
       revision: this.revision,
       live: [...this.live.values()].map((record) => ({
         pendingId: record.pendingId,
+        interactionKey: record.interactionKey,
         kind: record.kind,
         eventId: record.eventId ?? null,
         callId: record.callId ?? null,

@@ -6,6 +6,7 @@ import { type BotMailConnectionContext } from "./bot-mail.ts";
 import { type BotMcpConnectionsContext } from "./bot-mcp.ts";
 import { type BotMemoryChangeEvent, type BotMemoryContext } from "./bot-memory.ts";
 import { type BotSkillsContext } from "./bot-skills.ts";
+import { checkBotAccountSpacePolicy, type BotAccountSpacePolicy } from "./bot-spaces.ts";
 import { type BotGroupsContext } from "./bot-groups.ts";
 import { BOT_GROUP_MAX_BOTS, BOT_GROUP_MAX_TITLE, isBotGroupId } from "./bot-group-base.ts";
 import { type BotThreadSuggestion, type BotThreadsContext } from "./bot-threads.ts";
@@ -183,6 +184,8 @@ export interface BotNodeCapabilitiesReport {
   readonly obsidianConnector?: boolean;
   readonly dshDispatch?: boolean;
   readonly multiUserGroups?: boolean;
+  /** P6/P7: node routes spaces and validates the signed `spaces` account section. */
+  readonly spaces?: boolean;
 }
 
 export interface BotAccountPermissions {
@@ -243,6 +246,8 @@ export interface BotAccountPolicyEntry {
   readonly quotas: BotAccountQuotas;
   readonly policyRevision: number;
   readonly dshHosts?: readonly BotDshHostSummary[];
+  /** P7 trusted space upper bound; only sent to nodes that reported `spaces: true`. */
+  readonly spaces?: BotAccountSpacePolicy;
 }
 
 // ---------------------------------------------------------------------------
@@ -325,6 +330,12 @@ export const BOT_ERROR_DEFINITIONS = {
   "deliverable/not-found": { retryable: false, message: "deliverable not found" },
   "deliverable/forbidden": { retryable: false, message: "deliverable access denied" },
   "deliverable/invalid-range": { retryable: false, message: "deliverable read offset or length invalid" },
+  "file/not-found": { retryable: false, message: "task file snapshot not found" },
+  "file/not-ready": { retryable: false, message: "task file snapshot is not ready" },
+  "file/conflict": { retryable: false, message: "task file source version or digest changed" },
+  "file/too-large": { retryable: false, message: "task file exceeds the snapshot size limit" },
+  "file/type-denied": { retryable: false, message: "task file type is not allowed for snapshots" },
+  "file/quota-exceeded": { retryable: false, message: "task file snapshot quota exceeded" },
   "capability/unavailable": { retryable: false, message: "capability pack is not available on this runtime" },
   "capability/forbidden": { retryable: false, message: "capability is permanently forbidden on bot-runtime" },
   "search/quota-exceeded": { retryable: false, message: "daily search quota exceeded" },
@@ -808,8 +819,20 @@ export interface BotContextV1 {
   readonly obsidianConnection?: true;
   readonly dshDispatch?: true;
   readonly tasks?: true;
+  /** Explicit read-only managed task projection (`bot/task/list`, `bot/task/get`, `bot/task/events`, task-scoped `bot/task/context/read`). Requires {@link BOT_CAP_TASKS_VIEW}. */
+  readonly tasksView?: true;
+  /** Explicit read-only pending interaction hints & correlation (`interactionKey`, `pending_opened`/`pending_closed`). Requires {@link BOT_CAP_TASK_INTERACTIONS} and {@link tasksView}. */
+  readonly taskInteractions?: true;
+  /** Explicit read-only task deliverable snapshots (`bot/task/file/*`). Requires {@link BOT_CAP_TASK_FILES} and {@link tasksView}. */
+  readonly taskFiles?: true;
+  /** Explicit node offline queue (`bot/task/queue/*`, `queue_item_updated` events). Requires {@link BOT_CAP_TASK_QUEUE} and {@link tasksView}. */
+  readonly taskQueue?: true;
   /** Explicit managed task execution (`bot/task/send` and `bot/task/status`). Requires {@link BOT_CAP_TASKS_EXECUTE} and node `dshDispatch.taskWrites`. */
   readonly tasksExecute?: true;
+  /** P7: negotiated `bot/v1/spaces`; topic routing and `bot/space/*` are available. */
+  readonly spaces?: true;
+  /** P6: negotiated `bot/v1/knowledge` (requires `spaces`); `bot/knowledge/*` are available. */
+  readonly knowledge?: true;
   /** Explicit admin computer control state. Requires {@link BOT_CAP_COMPUTER} plus node and account double-lock. */
   readonly computer?: BotComputerContext;
   /** Explicit node support. Requires {@link BOT_CAP_TURN_STATUS}. */
@@ -1275,6 +1298,7 @@ export const checkBotNodeCapabilitiesReport: Check = v =>
     ...(Object.hasOwn(v, "obsidianConnector") ? { obsidianConnector: isBool } : {}),
     ...(Object.hasOwn(v, "multiUserGroups") ? { multiUserGroups: isBool } : {}),
     ...(Object.hasOwn(v, "dshDispatch") ? { dshDispatch: isBool } : {}),
+    ...(Object.hasOwn(v, "spaces") ? { spaces: isBool } : {}),
   });
 
 export const checkBotAccountPermissions: Check = v =>
@@ -1314,13 +1338,18 @@ export const checkBotAccountPolicyEntry: Check = v => {
       ...(Object.hasOwn(v, "dshHosts") ? {
         dshHosts: checkArray<BotDshHostSummary>(checkBotDshHostSummary, host => host.hostId, BOT_DSH_MAX_HOSTS),
       } : {}),
+      ...(Object.hasOwn(v, "spaces") ? { spaces: checkBotAccountSpacePolicy } : {}),
     })
   ) {
     return false;
   }
   const entry = v as unknown as BotAccountPolicyEntry;
+  // A space may only bind DSH hosts that the same entry signs for the account.
+  const hosts = new Set((entry.dshHosts ?? []).map(host => host.hostId));
   return (entry.defaultModel === null || entry.allowedModels.includes(entry.defaultModel))
-    && (!entry.dshHosts?.length || (entry.status === "enabled" && entry.permissions.dshDispatch === true));
+    && (!entry.dshHosts?.length || (entry.status === "enabled" && entry.permissions.dshDispatch === true))
+    && (entry.spaces?.items ?? []).every(item => item.resources.every(resource =>
+      resource.resourceType !== "dsh-host" || hosts.has(resource.resourceId)));
 };
 
 export const parseBotModelMetadata = (v: unknown): BotModelMetadata | null =>

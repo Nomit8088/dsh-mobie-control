@@ -90,6 +90,7 @@ import {
   type PhoneRegistration,
 } from '@dsh-mobile/protocol';
 import { PlatformBotGroups } from './platform-bot-groups.ts';
+import { PlatformBotSpaces } from './platform-bot-spaces.ts';
 import { PlatformHttpError, platformId, requirePlatform, sha256 } from './platform-common.ts';
 import { increment, normalizeDisplayAlias, prefixedId, type AccountRow, type LoginRow } from './platform-control-helpers.ts';
 import type { PlatformControl } from './platform-control.ts';
@@ -495,6 +496,7 @@ export class PlatformBotProofs {
 
 export class PlatformBots {
   readonly groups: PlatformBotGroups;
+  readonly spaces: PlatformBotSpaces;
   private readonly store: PlatformStore;
   private readonly control: PlatformControl;
   private readonly signing?: PlatformSigning;
@@ -510,6 +512,7 @@ export class PlatformBots {
       queueMicrotask(() => this.notifyNode(nodeId));
     };
     this.groups = new PlatformBotGroups(store, project);
+    this.spaces = new PlatformBotSpaces(store, control, project);
     control.botDsh.setNodeProjection(project);
   }
 
@@ -756,6 +759,8 @@ export class PlatformBots {
     const catalog = this.nodeCatalog(node.node_id);
     const reportedCaps = catalog?.capabilities;
     const supportsSharedGroups = reportedCaps?.multiUserGroups === true;
+    // P7: only nodes that reported `spaces: true` validate the signed `spaces` account section.
+    const supportsSpaces = reportedCaps?.spaces === true;
     // Older nodes validate signed policy objects exactly. Do not send new grant keys until a compatible report arrives.
     const supportsConnectorGrants = reportedCaps?.gitlabConnector !== undefined || reportedCaps?.cteamConnector !== undefined ||
       reportedCaps?.obsidianConnector !== undefined;
@@ -782,6 +787,10 @@ export class PlatformBots {
         ...(supportsSharedGroups && effectiveStatus === 'enabled' && multiUserGroups === true ? { multiUserGroups: true } : {}),
       };
       accountPoliciesById.set(row.account_id, { ...parsed, status: effectiveStatus, permissions: projectedPermissions });
+      const spaces = supportsSpaces ? this.spaces.projectAccount(node.node_id, row.account_id, {
+        active: effectiveStatus === 'enabled', permissions: projectedPermissions,
+        hostIds: new Set((dshHosts ?? []).map(host => host.hostId)),
+      }, now) : null;
       accountPolicies.push({
         accountId: row.account_id,
         status: effectiveStatus,
@@ -791,6 +800,7 @@ export class PlatformBots {
         quotas: parsed.quotas,
         policyRevision: parsed.revision,
         ...(dshHosts?.length ? { dshHosts } : {}),
+        ...(spaces ? { spaces } : {}),
       });
     }
 
@@ -1133,6 +1143,7 @@ export class PlatformBots {
       const previousCapabilities = prev ? JSON.parse(prev.capabilities_json) as BotNodeCapabilitiesReport : null;
       const lostDshDispatch = previousCapabilities?.dshDispatch === true && input.capabilities.dshDispatch !== true;
       const lostSharedGroups = previousCapabilities?.multiUserGroups === true && input.capabilities.multiUserGroups !== true;
+      const lostSpaces = previousCapabilities?.spaces === true && input.capabilities.spaces !== true;
       if (lostDshDispatch) this.control.botDsh.reconcile(now, { nodeId }, true);
       // Keep registrations' projected capability packs aligned if node browser readiness changed.
       const accountPolicies = this.all<AccountBotPolicyRow>(
@@ -1149,7 +1160,7 @@ export class PlatformBots {
         );
       }
       if (accountPolicies.length > 0) {
-        this.enqueuePolicy(now, nodeId, 'policy', platformId('op_'), lostDshDispatch || lostSharedGroups);
+        this.enqueuePolicy(now, nodeId, 'policy', platformId('op_'), lostDshDispatch || lostSharedGroups || lostSpaces);
         queueMicrotask(() => this.notifyNode(nodeId));
       }
     }
@@ -1353,12 +1364,19 @@ export class PlatformBots {
     return this.nodeCatalog(nodeId)?.capabilities.multiUserGroups === true;
   }
 
+  /** Shared groups and spaces: a node that stopped reporting either must not receive a queued snapshot with its keys. */
+  private policyCompatible(nodeId: string, snapshot: BotNodePolicySnapshot): boolean {
+    if (!this.sharedGroupCompatible(nodeId, snapshot)) return false;
+    if (!snapshot.accountPolicies.some(policy => policy.spaces !== undefined)) return true;
+    return this.nodeCatalog(nodeId)?.capabilities.spaces === true;
+  }
+
   private signOutboxDelivery(nodeId: string, stored: StoredOutboxDelivery, now: number): BotNodeControlDelivery {
     requirePlatform(this.signing, 'authority/unavailable');
     let signedSnapshot: BotSigned<'bot-policy'> | null = null;
     // On downgrade, let the node consume old cursors without an unsupported payload. A fresh
     // cumulative policy follows the capability report and preserves ordinary Bot policy changes.
-    if (stored.snapshot && this.sharedGroupCompatible(nodeId, stored.snapshot)) {
+    if (stored.snapshot && this.policyCompatible(nodeId, stored.snapshot)) {
       const stableId = `${nodeId}:${stored.snapshot.policyRevision}`;
       if (stored.snapshot.expiresAt <= now) {
         signedSnapshot = this.signing.cachedBotDelivery('bot-policy', stableId);
@@ -1547,7 +1565,7 @@ export class PlatformBots {
 
     if (ack.status === 'applied') {
       requirePlatform(ack.resultRevision === stored.desiredRevision, 'revision/conflict');
-      if (stored.snapshot && this.sharedGroupCompatible(nodeId, stored.snapshot)) {
+      if (stored.snapshot && this.policyCompatible(nodeId, stored.snapshot)) {
         requirePlatform(stored.snapshot.policyRevision >= node.applied_revision, 'revision/conflict');
         this.run(
           'UPDATE platform_bot_nodes SET applied_revision=?,policy_issued_at=?,policy_expires_at=?,updated_at=?,last_contact_at=? WHERE node_id=?',

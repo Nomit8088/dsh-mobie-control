@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import fs, { link, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -10,6 +11,7 @@ import { BotAppConnections } from "../lib/app-connections.js";
 import { BotLedger } from "../lib/ledger.js";
 import { runObsidianGitProcess } from "../lib/obsidian-git.js";
 import { ObsidianVault } from "../lib/obsidian-vault.js";
+import { measureVault } from "../lib/obsidian-vault-fs.js";
 import { BotSkillManager } from "../lib/skills.js";
 
 const run = promisify(execFile);
@@ -249,6 +251,73 @@ test("uses pinned TLS, validates the branch, commits only the note and preserves
   const persisted = await readFile(join(f.vaultRoot, ".git", "config"), "utf8");
   assert.equal(persisted.includes(AUTH), false);
   assert.equal(persisted.includes("fixture-token"), false);
+});
+
+test("a Git scan recounts the whole stage once after pack publication or config replacement", async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "vault-race-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const pack = join(root, ".git", "objects", "pack");
+  await mkdir(pack, { recursive: true });
+  const temp = join(pack, "tmp_rev_1wFgzl");
+  const config = join(root, ".git", "config");
+  const lstat = fs.lstat;
+  let scans = 0, replacedAt = 0, replaceUntil = 0;
+  const stat = t.mock.method(fs, "lstat", async path => {
+    if (path === root) scans++;
+    if (path === temp) {
+      await link(temp, join(pack, "pack-final.rev"));
+      const result = await lstat(path);
+      await unlink(temp);
+      return result;
+    }
+    if (path === config && scans <= replaceUntil && scans !== replacedAt) {
+      replacedAt = scans;
+      const old = await fs.open(path);
+      try {
+        await unlink(path);
+        await writeFile(path, "replacement");
+        return await old.stat();
+      } finally { await old.close(); }
+    }
+    return lstat(path);
+  });
+  syncBuiltinESMExports();
+  try {
+    await writeFile(temp, "1234");
+    assert.equal(await measureVault(root, 4, undefined, "git"), 4);
+    assert.equal(scans, 2);
+    await writeFile(config, "old");
+    replaceUntil = scans + 1;
+    assert.equal(await measureVault(root, 20, undefined, "git"), 15);
+    assert.equal(scans, 4);
+    replaceUntil = scans + 2;
+    await assert.rejects(measureVault(root, 20, undefined, "git"), errorCode("unsafe-vault"));
+    assert.equal(scans, 6);
+  } finally {
+    stat.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("growing and final scans enforce links and quota even on temporary Git pack files", async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "vault-pack-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const stage = join(root, "stage");
+  const pack = join(stage, ".git", "objects", "pack");
+  await mkdir(pack, { recursive: true });
+  const outside = join(root, "outside");
+  const temp = join(pack, "tmp_rev_1wFgzl");
+  await writeFile(outside, "x");
+  for (const changing of ["git", true, false]) {
+    for (const create of [link, symlink]) {
+      await create(outside, temp);
+      await assert.rejects(measureVault(stage, 8, undefined, changing), errorCode("unsafe-vault"));
+      await unlink(temp);
+    }
+    await writeFile(temp, "oversized");
+    await assert.rejects(measureVault(stage, 8, undefined, changing), errorCode("quota-exceeded"));
+    await unlink(temp);
+  }
 });
 
 test("blocks redirects, unsafe filesystem paths and over-quota Git storage while retaining the active checkout", async t => {

@@ -1,6 +1,6 @@
 # 02 环境管理与跨平台 Skill 规范
 
-[总体设计](00-总体架构与产品设计.md) · P2 配置和检测，P8 授权初始化 · P2 已有隔离实现，P8 为目标设计
+[总体设计](00-总体架构与产品设计.md) · P2 配置和检测，P8 授权初始化 · P2 已有隔离实现，P8 已有隔离实现、真实执行关闭
 
 ## 需求功能简述
 
@@ -99,6 +99,10 @@ resolve(instance, action):
 
 P8 目标为一键生成初始化计划。按「预检 → 工具 → 仓库 → 独立运行环境 → 依赖 → 工作区注册 → 自检」依次执行。预览列出来源、版本、磁盘位置及可能修改的资源，绑定主机、配方摘要和有效期。只运行受信、具名、参数受限的本机步骤。目标目录非空先核对，缺少凭据等本人本机登录。数据库初始化、破坏性操作和提权不继承常规配置授权。进程重启先核实上一步，失败仅清理本次可证明独占的临时资源。无宿主注册能力时显示手动注册入口。
 
+**P8 隔离实现（2026-12-15）。** 基于 `cdc7214` 在独立副本实现[初始化协议](../../shared/protocol.md#环境初始化)：四个具名配方（Mac、Windows 各 uv 3.11 与 Poetry 3.6，Mac 4.x 为 Rosetta）、Gateway 计划与限时审批、Bridge 只读预览、按步骤回执的执行器、崩溃对账、只回收本 run 资源的回退和继续入口。`setup_run` 落为加性表 `platform_environment_setup_runs`，库版本不变，编号待整合。审批绑定主机与成员代次而不绑定例行续期的策略修订，取消在审批过期或主机重新绑定后仍可下发。P5 占用只消费 `SetupOccupancy` 接口，生产默认未知即阻断。生产 Bridge 只注入预览，执行器、工具箱与回执仅以假工具在隔离夹具运行。验证范围见[环境初始化验证边界](../../shared/implementation-facts.md#环境初始化验证边界)。R2 已在隔离宿主实现本人只读核实、原机封存与本人结清，以及一次性本机登录代理。缺少可信证明时保留占用，缺少授权时等待登录。真实试验主机初始化、真实工具与网络、Windows 实机及 M3 验收均待单独授权。
+
+**P8 可靠性修复（2026-12-15，会话 C）。** 本机回执锁改为每 run 代次文件（`<runId>.lock`、`<runId>.lock.<n>`）的 O_EXCL/link 唯一选举，不再 rename 或删除别人的锁：真实子进程 4 路 16 轮每轮恰一所有者（修复前同负载 40 轮 28 轮双持有），SIGKILL 后立即接管、PID 复用 fail-closed、迟到释放不删新代次均有回归。`SetupOccupancy` 以 `environment-setup-occupancy.ts` 适配 P5 `TaskResourceClaims` 同一账本，覆盖项目目录、Worktree、databaseFile、database、service、dependency、port、environment，可收养中断遗留的同 run claim，`peek` 与 `acquire` 同源；生产仍 `unknownOccupancy`。执行器每步重核卷身份、克隆完整性（lockfile）与 `unbounded` 摘要。真实执行仍关闭；Windows 仅 posix 模拟。
+
 ## 验收check_list
 
 - [ ] 相同目录名在两台电脑分别解析出正确项目，不能把 4.x 会话派给 5.x。
@@ -121,13 +125,13 @@ P2 **32 人时**。模板与映射 6，探针 8，配置页 6，跨平台资源�
 
 ## 接口文档
 
-P2 按 Web、Bridge、Bot 节点分通道，见[环境检测协议](../../shared/protocol.md#环境检测)。`platform_environment_operations` 按主体、操作和操作号保存请求摘要及回执。P8 仍为设计。
+P2 按 Web、Bridge、Bot 节点分通道，见[环境检测协议](../../shared/protocol.md#环境检测)。`platform_environment_operations` 按主体、操作和操作号保存请求摘要及回执，P8 的 prepare、apply、cancel、resume 和主机报告复用该表。
 
 | 操作 | 输入 → 输出 | 失败处理 |
 | --- | --- | --- |
 | `save` | `kind,value,expectedRevision,operationId → id,revision` | 外部根未授权或同项目多默认时拒绝 |
 | `plan`、`report` | `plan(cursor?) → items,nextCursor?`，`report(instanceId,expectedRevision,configDigest,probeSeq,operationId,probe) → revision,probeSeq` | 旧检测不得覆盖新配置 |
 | `list` | `hostId?,projectId? → items` | 摘要仅包含可见的项目和动作 |
-| `prepare`、`apply`、`status` | `prepare(instanceId,recipeId) → runId,steps,recipeDigest`，`apply(runId,recipeDigest,approvalId) → state`，`status(runId) → state,step,receipt?` | P8，重复提交不重复初始化，配方变化重新预览 |
+| `prepare`、`apply`、`status` | `prepare(instanceId,expectedRevision,recipeId,scope,target) → runId,recipe,recipeDigest`，`apply(runId,recipeDigest,previewDigest,acknowledgements,ttlMs) → approval`，`status(runId?,instanceId?) → state,preview,approval,journal`，另有 `cancel`、`resume` | P8，重复提交不重复初始化，配方、配置或预览变化重新预览。[协议](../../shared/protocol.md#环境初始化) |
 
 例：`projectId=kingeye-v5` 命中本机 4.x 目录时响应 `blocked/version-mismatch` 并展示重选入口。匹配 5.x 且仅缺 glab 时可返回 `partial`，其中 `inspect=ready,deliver=blocked`。

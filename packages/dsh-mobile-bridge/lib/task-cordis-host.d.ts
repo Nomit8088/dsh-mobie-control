@@ -2,9 +2,15 @@ import { DatabaseSync } from "node:sqlite";
 import { TaskJournal, type TaskCommand, type TaskReceipt } from "@dsh-mobile/protocol/task-journal";
 import type { BotDshRequestScope } from "./bot-dsh-transport.ts";
 import { type TaskAction } from "./task-host.ts";
+import type { TaskResource, TaskResourceClaims } from "./task-resource-claims.ts";
 import type { WorkspaceRegistryLike } from "./workspaces.ts";
 export declare const DEFAULT_CORDIS_TASK_LEASE_WINDOW_MS = 35000;
 export declare const MAX_CORDIS_TASK_LEASE_TTL_MS = 60000;
+/**
+ * How long a task session stays readable for `/mobile/bot-v2` read methods after its last recorded activity
+ * (the newest bind/submit `expiresAt`). Revocation, tombstones and grant rotation end reads immediately.
+ */
+export declare const TASK_READ_WINDOW_MS: number;
 export declare const ALL_TASK_ACTIONS: readonly TaskAction[];
 /** Minimal Cordis `SessionEvent` shape read from / appended to DSH 0.2.2-rc.4+. */
 export interface CordisSessionEventLike {
@@ -147,6 +153,46 @@ export type CordisGrantState = {
 } | {
     readonly state: "unavailable";
 };
+/** Result of {@link CordisTaskHost.taskSessionReadState}. */
+export type TaskSessionReadState = "readable" | "denied" | "gone" | "unavailable";
+type ClaimAcquireResult = ReturnType<TaskResourceClaims["acquire"]>;
+type ClaimBlocked = Exclude<ClaimAcquireResult, {
+    state: "acquired";
+}>;
+/**
+ * Trusted host configuration (never RPC data) that makes `submit` take an exclusive host-wide resource claim before
+ * any op row, lease or prompt. Omitted by default: without it the host behaves exactly as before.
+ */
+export interface CordisTaskResourceClaims {
+    /** Durable host-wide ledger shared by every process on this host. The caller owns and closes it. */
+    readonly ledger: Pick<TaskResourceClaims, "acquire" | "release" | "active">;
+    /**
+     * Every directory, file, port, service and dependency the exact command may touch, from host-side configuration.
+     * `null` (or a throw) means the inventory is unknown, so the submit is refused.
+     */
+    resourcesFor(command: TaskCommand, target: {
+        readonly hostId: string;
+        readonly workspaceId: string;
+        readonly sessionId: string;
+    }): readonly TaskResource[] | null;
+}
+/** @deprecated Only for callers of the older adapter. A thrown error never proves non-execution. */
+export declare class TaskResourcesBlockedError extends Error {
+    readonly state: ClaimBlocked["state"];
+    readonly reason: ClaimBlocked["reason"];
+    readonly kind?: TaskResource["kind"];
+    constructor(blocked: ClaimBlocked);
+}
+/** Diagnostic projection of one persisted claim row (no paths). */
+export interface CordisResourceClaimRecord {
+    commandId: string;
+    requestId: string;
+    sessionId: string;
+    state: "acquiring" | "held" | "refused" | "released";
+    releasable: boolean;
+    claimId?: string;
+    reason?: string;
+}
 export interface CordisTaskHostOptions {
     tools?: {
         guard?(fn: (exec: {
@@ -202,6 +248,8 @@ export interface CordisTaskHostOptions {
     onError?: (phase: string, sessionId: string | null, error: unknown) => void;
     /** Optional recovery hook for deterministic crash-point testing (`recover.intent`, `recover.physical`). */
     onRecoverStep?: (stage: "recover.intent" | "recover.physical", sessionId: string) => Promise<void> | void;
+    /** Optional exclusive host resource claims for `submit` (P5). Off by default. */
+    resourceClaims?: CordisTaskResourceClaims;
 }
 export interface CordisRecoveryEntry {
     sessionId: string;
@@ -318,6 +366,29 @@ export declare class CordisTaskHost {
     private armLease;
     /** Persist completion/closure of a settled op and clear its active execution lease (P0-2). */
     private markOpClosedIfOpen;
+    /** Verified ledger handle of one persisted claim row, or undefined when the row is damaged. */
+    private claimHandle;
+    private claimIntent;
+    private decideClaim;
+    private refusal;
+    private acquireClaim;
+    private reconcileAcquiringClaims;
+    /** Record that the original run of one command (or every Bot run of a stopped session) is proven finished. */
+    private markClaimsReleasable;
+    /**
+     * Try to release releasable claims. The ledger still requires the trusted probe to report the exact run `stopped`
+     * (and every other gate idle); otherwise the claim stays held and the blocked reason is recorded for a later retry.
+     */
+    private releaseClaims;
+    /** A terminal trace was observed for this exact command. */
+    private claimSettled;
+    /** A stop of this tombstoned or stopped session completed. */
+    private claimStopConfirmed;
+    /**
+     * Periodic claim retry: resolve crash leftovers, run the stop path once more for held claims of stopped sessions,
+     * then retry every releasable claim. Never releases on its own; the probe decides.
+     */
+    private settleClaims;
     /**
      * Check whether a tracked session is currently idle (all recorded ops are terminal and no live agent work).
      * P1-4 & P0-2 invariant: idle completed multi-turn sessions must never be expired by background renewal or restart.
@@ -398,13 +469,36 @@ export declare class CordisTaskHost {
         items: Record<string, unknown>[];
         nextCursor?: string;
     }>;
+    /**
+     * Read-only verification for `/mobile/bot-v2` `task/pending`: returns true only when
+     * `(actor, taskId, sessionId)` matches an active, non-withdrawn, non-tombstoned,
+     * non-archived binding or root for the currently applied grant.
+     */
+    isTaskSessionBound(actor: Readonly<Record<string, unknown>>, taskId: string, sessionId: string): boolean;
+    /**
+     * Read-only verification for the `/mobile/bot-v2` read methods (`task/pending`, `task/export/*`).
+     *
+     * Unlike {@link isTaskSessionBound} this ignores the execution / route `expires_at` (at most five minutes
+     * after the last bind or submit), because deliverables and settled prompts usually appear after it. Instead
+     * the binding stays readable for {@link TASK_READ_WINDOW_MS} after its last recorded activity.
+     * - `readable`: the binding or resumed root exists for this exact actor, task and session under the applied grant.
+     * - `denied`: a real authority failure (grant revoked or rotated, actor/task/account/node mismatch, tombstoned or
+     *   stopped root). Callers report `permission/denied`.
+     * - `gone`: the target simply no longer exists (no binding, archived, moved out of its workspace, or the read
+     *   window ended). Callers report a non-destructive `dsh/target-changed`.
+     * - `unavailable`: a temporary authority fence (not recovered, authority not ready, untrusted time, fenced grant).
+     */
+    taskSessionReadState(actor: Readonly<Record<string, unknown>>, taskId: string, sessionId: string): TaskSessionReadState;
     /** Sessions bound for this exact actor (diagnostics & tests). */
     sessionsForActor(actor: Readonly<Record<string, unknown>>): string[];
     /** Pending unconfirmed withdrawal session IDs (diagnostics & tests). */
     pendingWithdrawalSessions(): string[];
     /** Roots recovery skipped (`no-persistence`, `already-owned`) and keeps retrying (diagnostics & tests). */
     unrecoveredRootSessions(): string[];
+    /** Persisted P5 claim rows, oldest first (diagnostics & tests). Empty when claims are not configured. */
+    resourceClaimRecords(): CordisResourceClaimRecord[];
     /** Active monotonic execution lease count (diagnostics & tests). */
     get activeLeaseCount(): number;
     close(): void;
 }
+export {};

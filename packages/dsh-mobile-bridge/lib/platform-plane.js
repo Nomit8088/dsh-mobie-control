@@ -14,7 +14,7 @@
  * This object is deliberately side-effect light so it can be exercised in
  * isolation against a real in-process gateway control plane.
  */
-import { advancePlatformTime, CAP_RESOURCES_V1, CAP_SKILL_LIBRARY_V1, parseSkillRequest, SKILL_LIBRARY_HEADER, isPlatformBase64url, platformCanonicalJson, parseBotDshEndpoint, BOT_TASK_PATH, verifyBotTaskLease, verifyPlatformTimeResponse, verifyPlatformSigned, PLATFORM_TIME_PATH, } from "@dsh-mobile/protocol";
+import { advancePlatformTime, CAP_RESOURCES_V1, CAP_SKILL_LIBRARY_V1, parseSkillRequest, SKILL_LIBRARY_HEADER, isPlatformBase64url, platformCanonicalJson, parseBotDshEndpoint, BOT_TASK_PATH, BOT_TASK_OPTIONAL_METHODS, verifyBotTaskLease, verifyPlatformTimeResponse, verifyPlatformSigned, PLATFORM_TIME_PATH, } from "@dsh-mobile/protocol";
 import { resolve } from "node:path";
 import { FixedOwnerDomain } from "./platform-fixed-owner.js";
 import { createHash, randomBytes } from "node:crypto";
@@ -130,6 +130,7 @@ function parsePhoneBinding(raw) {
     };
 }
 const taskCommandMethods = ["task/bind", "task/submit", "task/status", "task/context/put"];
+const taskExportMethods = ["task/export/list", "task/export/chunk"];
 import { BotDshHandshake } from "./bot-dsh-transport.js";
 /**
  * The Bridge-facing platform runtime. Construct, then `start()`.
@@ -158,6 +159,10 @@ export class PlatformPlane {
     taskEndpoint;
     taskDiscovery;
     taskWrites;
+    taskInteractions;
+    taskInteractionsActive;
+    taskExports;
+    taskExportsActive;
     botDshEndpoint;
     /** True after a host registration was accepted; late endpoints then re-register. */
     registered = false;
@@ -490,6 +495,10 @@ export class PlatformPlane {
     constructor(options) {
         this.taskDiscovery = options.taskDiscovery === true;
         this.taskWrites = options.taskWrites === true;
+        this.taskInteractions = options.taskInteractions === true;
+        this.taskInteractionsActive = this.taskInteractions;
+        this.taskExports = options.taskExports === true;
+        this.taskExportsActive = this.taskExports;
         this.hostId = options.hostId;
         this.hostName = options.hostName;
         this.dshVersion = options.dshVersion;
@@ -565,12 +574,15 @@ export class PlatformPlane {
                     const payload = keyset && verifyBotTaskLease(lease, { hostId: this.hostId, issuer: this.platformId, keyset, time, verify: this.verify });
                     return !!payload && !!this.taskEndpoint && payload.tailnetEndpoint === this.taskEndpoint
                         && !!this.endpoint && payload.tlsSpkiSha256B64 === Buffer.from(this.endpoint.tlsSpkiSha256B64, "base64").toString("base64url")
-                        && (payload.purpose === "discover" ? this.taskDiscovery && payload.requestedCaps.every(m => m === "task/discover")
-                            : this.taskWrites && payload.purpose === "task" && payload.requestedCaps.length === 1
-                                && taskCommandMethods.some(m => m === payload.requestedCaps[0]));
+                        && (payload.purpose === "discover"
+                            ? this.taskDiscovery && payload.requestedCaps.every(m => m === "task/discover")
+                            : payload.purpose === "task" && payload.requestedCaps.length === 1
+                                && ((this.taskInteractionsActive && payload.requestedCaps[0] === "task/pending")
+                                    || (this.taskExportsActive && taskExportMethods.some(m => m === payload.requestedCaps[0]))
+                                    || (this.taskWrites && taskCommandMethods.some(m => m === payload.requestedCaps[0]))));
                 },
                 leaseError: (lease, time) => {
-                    if (this.taskDiscovery || this.taskWrites)
+                    if (this.taskDiscovery || this.taskWrites || this.taskInteractions || this.taskExports)
                         return "permission/denied";
                     const keyset = this.trust.keyset;
                     if (!keyset)
@@ -872,25 +884,64 @@ export class PlatformPlane {
         this.trust.recordTrustedTime(verified.value.anchor, verified.value.time.lastTrustedNow);
         return verified.value.time;
     }
+    isRegistrationRejected400(error) {
+        if (!error || typeof error !== "object")
+            return false;
+        const candidate = error;
+        if (candidate.status === 400)
+            return true;
+        if (candidate.code === "request/invalid" || candidate.code === "protocol/args-invalid")
+            return true;
+        return typeof candidate.message === "string" && /^control: host registration failed \(400\)(?:\s|$)/.test(candidate.message);
+    }
     async registerHost() {
         const domainId = this.domain && this.providerIdentity && this.catalogRevision !== undefined
             ? this.domain.domainId
             : this.hasCoordinatedTestAuthority()
                 ? createHash("sha256").update("phase-d-fixture\0" + this.hostId).digest("hex")
                 : undefined;
-        const result = await this.control.registerHost({
-            displayName: this.hostName,
-            description: "DSH Mobile bridge",
-            // The fixed-owner domain and mobile endpoint are sent together.
-            ...(domainId && this.endpoint ? { fixedOwnerDomainId: domainId, endpoint: this.endpoint,
-                ...(this.taskEndpoint ? { botTaskEndpoint: this.taskEndpoint, botTaskCapabilities: [
-                        ...(this.taskDiscovery ? ["task/discover"] : []), ...(this.taskWrites ? taskCommandMethods : []),
-                    ] } : {}),
-                ...(this.botDshEndpoint ? { botDshEndpoint: this.botDshEndpoint } : {}) } : {}),
-            osVersion: process.platform,
-            dshVersion: this.dshVersion,
-            bridgeVersion: this.bridgeVersion,
-        });
+        const buildRequest = (includeOptional) => {
+            const botTaskCapabilities = [
+                ...(this.taskDiscovery ? ["task/discover"] : []),
+                ...(this.taskWrites ? taskCommandMethods : []),
+                ...(includeOptional && this.taskInteractions ? ["task/pending"] : []),
+                ...(includeOptional && this.taskExports ? taskExportMethods : []),
+            ];
+            const includeTask = Boolean(this.taskEndpoint) && botTaskCapabilities.length > 0;
+            return {
+                displayName: this.hostName,
+                description: "DSH Mobile bridge",
+                // The fixed-owner domain and mobile endpoint are sent together.
+                ...(domainId && this.endpoint ? {
+                    fixedOwnerDomainId: domainId,
+                    endpoint: this.endpoint,
+                    ...(includeTask ? { botTaskEndpoint: this.taskEndpoint, botTaskCapabilities } : {}),
+                    ...(this.botDshEndpoint ? { botDshEndpoint: this.botDshEndpoint } : {}),
+                } : {}),
+                osVersion: process.platform,
+                dshVersion: this.dshVersion,
+                bridgeVersion: this.bridgeVersion,
+            };
+        };
+        // Optional read methods (BOT_TASK_OPTIONAL_METHODS) are advertised together; an old Gateway that
+        // rejects any of them with HTTP 400 gets one retry without all of them.
+        const advertisingOptional = Boolean(domainId && this.endpoint && this.taskEndpoint && (this.taskInteractions || this.taskExports));
+        let result;
+        try {
+            result = await this.control.registerHost(buildRequest(advertisingOptional));
+            if (advertisingOptional) {
+                this.taskInteractionsActive = this.taskInteractions;
+                this.taskExportsActive = this.taskExports;
+            }
+        }
+        catch (error) {
+            if (!advertisingOptional || !this.isRegistrationRejected400(error))
+                throw error;
+            this.logFn?.("warn", "platform gateway rejected optional task capabilities; retrying host registration without " + BOT_TASK_OPTIONAL_METHODS.join(", "));
+            result = await this.control.registerHost(buildRequest(false));
+            this.taskInteractionsActive = false;
+            this.taskExportsActive = false;
+        }
         this.registered = true;
         return result;
     }
@@ -908,7 +959,7 @@ export class PlatformPlane {
         const botEndpoint = parseBotDshEndpoint(botDshEndpoint);
         this.endpoint = valid;
         this.botDshEndpoint = botEndpoint ?? undefined;
-        this.taskEndpoint = botEndpoint && (this.taskDiscovery || this.taskWrites) ? new URL(botEndpoint).origin + BOT_TASK_PATH : undefined;
+        this.taskEndpoint = botEndpoint && (this.taskDiscovery || this.taskWrites || this.taskInteractions || this.taskExports) ? new URL(botEndpoint).origin + BOT_TASK_PATH : undefined;
         if (this.registered && ((this.domain && this.providerIdentity && this.catalogRevision !== undefined) || this.hasCoordinatedTestAuthority())) {
             await this.registerHost();
         }

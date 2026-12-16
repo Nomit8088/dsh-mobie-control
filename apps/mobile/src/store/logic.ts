@@ -5,7 +5,7 @@
  * unit-tested with `node --test` (Node 24 type stripping): error description,
  * log redaction and the approval/question card rules live here.
  */
-import type { ApprovalRequestFrame, InteractionClosedFrame, PendingItem, QuestionItem, QuestionRequestFrame, RespondValue } from "@dsh-mobile/protocol";
+import type { ApprovalRequestFrame, InteractionClosedFrame, PendingItem, QuestionAnswerItem, QuestionItem, QuestionRequestFrame, RespondValue } from "@dsh-mobile/protocol";
 // ---------------------------------------------------------------------------
 // Error description (never leak pairing codes / URIs)
 // ---------------------------------------------------------------------------
@@ -556,6 +556,9 @@ export function acceptsQuestionText(question: QuestionItem): boolean {
 export function isQuestionDraftAnswerable(question: QuestionItem, draft: QuestionDraft): boolean {
   if (draft.selected.length > 0) {
     if (question.multiSelect !== true && draft.selected.length > 1) return false;
+    const allowedLabels = new Set((question.options ?? []).map((option) => option.label));
+    if (allowedLabels.size === 0 || !draft.selected.every((label) => allowedLabels.has(label))) return false;
+    if (new Set(draft.selected).size !== draft.selected.length) return false;
     return true;
   }
   return acceptsQuestionText(question) && draft.custom.trim().length > 0;
@@ -573,17 +576,91 @@ export function allQuestionsAnswerable(questions: ReadonlyArray<QuestionItem>, d
 export function buildQuestionAnswers(
   questions: ReadonlyArray<QuestionItem>,
   drafts: QuestionDrafts,
+  options?: { preserveWhitespace?: boolean },
 ): Array<{ id: string; selected: string[]; custom?: string }> {
+  const preserveWhitespace = options?.preserveWhitespace === true;
   return questions.map((question) => {
     const draft = drafts[question.id] ?? emptyQuestionDraft(question);
-    const custom = draft.custom.trim();
+    const trimmed = draft.custom.trim();
     const answer: { id: string; selected: string[]; custom?: string } = {
       id: question.id,
       selected: question.multiSelect === true ? [...draft.selected] : draft.selected.slice(0, 1),
     };
-    if (custom.length > 0) answer.custom = custom;
+    if (acceptsQuestionText(question) && trimmed.length > 0) {
+      answer.custom = preserveWhitespace ? draft.custom : trimmed;
+    }
     return answer;
   });
+}
+
+/** Validate question/respond answers strictly against live host question definitions before RPC submit. */
+export function validateQuestionAnswers(
+  questions: readonly QuestionItem[],
+  answers: readonly QuestionAnswerItem[],
+): { ok: true } | { ok: false; reason: string } {
+  if (!Array.isArray(questions) || questions.length === 0) {
+    return { ok: false, reason: "no questions available to answer" };
+  }
+  if (!Array.isArray(answers)) {
+    return { ok: false, reason: "answers must be an array" };
+  }
+  const questionById = new Map<string, QuestionItem>();
+  for (const question of questions) {
+    if (!question || typeof question.id !== "string" || question.id.length === 0 || questionById.has(question.id)) {
+      return { ok: false, reason: "invalid question catalog" };
+    }
+    questionById.set(question.id, question);
+  }
+  const seenIds = new Set<string>();
+  for (const answer of answers) {
+    if (!answer || typeof answer !== "object" || typeof answer.id !== "string") {
+      return { ok: false, reason: "malformed question answer item" };
+    }
+    const question = questionById.get(answer.id);
+    if (!question) {
+      return { ok: false, reason: `unknown question id: ${answer.id}` };
+    }
+    if (seenIds.has(answer.id)) {
+      return { ok: false, reason: `duplicate question id: ${answer.id}` };
+    }
+    seenIds.add(answer.id);
+    if (!Array.isArray(answer.selected)) {
+      return { ok: false, reason: `selected must be an array for question ${question.id}` };
+    }
+    if (question.multiSelect !== true && answer.selected.length > 1) {
+      return { ok: false, reason: `single-select question ${question.id} accepts at most one option` };
+    }
+    const allowedLabels = new Set((question.options ?? []).map((option) => option.label));
+    const seenLabels = new Set<string>();
+    for (const label of answer.selected) {
+      if (typeof label !== "string" || !allowedLabels.has(label)) {
+        return { ok: false, reason: `option label not present in question ${question.id}` };
+      }
+      if (seenLabels.has(label)) {
+        return { ok: false, reason: `duplicate option label in question ${question.id}` };
+      }
+      seenLabels.add(label);
+    }
+    const hasCustom = answer.custom !== undefined;
+    if (hasCustom) {
+      if (typeof answer.custom !== "string") {
+        return { ok: false, reason: `custom answer must be a string for question ${question.id}` };
+      }
+      if (!acceptsQuestionText(question)) {
+        return { ok: false, reason: `question ${question.id} does not accept custom text` };
+      }
+      if (answer.custom.trim().length === 0) {
+        return { ok: false, reason: `custom text for question ${question.id} must not be blank` };
+      }
+    }
+    if (answer.selected.length === 0 && !hasCustom) {
+      return { ok: false, reason: `question ${question.id} requires a selected option or custom text` };
+    }
+  }
+  if (seenIds.size !== questionById.size) {
+    return { ok: false, reason: "missing answers for one or more questions" };
+  }
+  return { ok: true };
 }
 
 export function summarizeQuestionAnswers(answers: ReadonlyArray<{ selected: string[]; custom?: string }>): string {

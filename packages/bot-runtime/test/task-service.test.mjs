@@ -2106,3 +2106,58 @@ for (const method of ['send','status']) test(`R12 lost bind: ${method} only quer
   assert.deepEqual(reads, [command]);
   assert.equal(f.database().prepare('SELECT count(*) n FROM task_commands').get().n, 1);
 });
+
+for (const lost of [false, true]) test(`P5 refusal: recover original, preview again, never skip unsent text (lost=${lost})`, async t => {
+  const { taskRefusal } = await import('@dsh-mobile/protocol/task-journal');
+  const f = durableFixture(t);
+  const task = await f.confirm(await f.prepare(await f.build(['m'])));
+  const calls = [];
+  let proof;
+  const call = async (command, payload, statusOnly) => {
+    calls.push(statusOnly);
+    const { requestId } = f.commands().journal.status(command);
+    proof = taskRefusal(command, requestId, f.host.sessionId, 1, 'busy');
+    if (lost && !statusOnly) throw new Error('lost');
+    return proof;
+  };
+  const send = () => f.commands().send(task.taskId, call);
+  if (lost) {
+    await assert.rejects(send(), { code: 'dsh/result-unknown' });
+    await assert.rejects(append(f, task, 'n'));
+  } else assert.deepEqual(await send(), proof);
+  f.open();
+  assert.deepEqual(await send(), proof);
+  assert.deepEqual(await send(), proof);
+  assert.deepEqual(calls, lost ? [false, true] : [false]);
+  const get = taskRefusalSupported => f.service().handle(f.scope, 'bot/task/get', {taskId: task.taskId}, f.sources, {
+    tasksViewSupported: true, taskRefusalSupported, canExecute: true,
+    resolveHost: () => ({grantEpoch: 2, switchRevision: 1, online: true}),
+  });
+  const detail = await get(true);
+  assert.match(detail.task.summary, /未执行/);
+  assert.equal(detail.task.needsVerification, false);
+  assert.equal(detail.commands.at(-1).refusal, 'busy');
+  assert.equal((await get(false)).task.latestCommand.refusal, undefined);
+  await assert.rejects(append(f, task, 'n'));
+  const preview = await reprepare(f, task, ['m'], 'retry');
+  assert.equal(preview.taskId, task.taskId);
+  await assert.rejects(send());
+  const approved = await f.confirm(preview, 'retry-approved');
+  const delivered = [];
+  await sendTo(f, approved, delivered);
+  assert.deepEqual(delivered, [f.messages.get('m').text]);
+});
+
+test('P5 refusal: a takeover still requires positive idle evidence on the first real submission', async t => {
+  const { taskRefusal } = await import('@dsh-mobile/protocol/task-journal');
+  const {f, actor, preview} = await expiredBinding(t);
+  const task = await f.confirm(preview, 'takeover', actor);
+  Object.assign(f.scope, actor);
+  await f.commands().send(task.taskId, async c => taskRefusal(c, f.commands().journal.status(c).requestId, f.host.sessionId, 1, 'busy'));
+  await f.confirm(await reprepare(f, task, ['n','o']), 'again');
+  f.open();
+  f.host.running = true;
+  const delivered = [];
+  await assert.rejects(sendTo(f, task, delivered), changed);
+  assert.deepEqual(delivered, []);
+});

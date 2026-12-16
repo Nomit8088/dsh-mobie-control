@@ -136,6 +136,8 @@ export const Config = z.object({
     platformControlEnabled: z.boolean().default(true),
     platformPushEnabled: z.boolean().default(false),
     platformEnvironmentFile: z.string(),
+    /** Opt in to read-only P8 setup previews from `platformEnvironmentFile`. This build never executes a setup run. */
+    platformEnvironmentSetupPreview: z.boolean().default(false),
     platformSkillRoot: z.string(),
     /** Opt in to editable copies under `platformSkillRoot/workspace` whose changes are uploaded as candidates. */
     platformSkillEditEnabled: z.boolean().default(false),
@@ -160,6 +162,8 @@ export const Config = z.object({
     platformTaskDiscoveryEnabled: z.boolean().default(false),
     /** Opt in to enabling Plan 1 managed task execution on `/mobile/bot-v2` via CordisTaskHost (default false; mutually exclusive with ordinary `/mobile/bot-v1`). */
     platformTaskWritesEnabled: z.boolean().default(false),
+    /** Opt in to read-only declared-deliverable export (`task/export/list`, `task/export/chunk`) on `/mobile/bot-v2` (default false; needs task discovery or writes). */
+    platformTaskExportsEnabled: z.boolean().default(false),
     /** Enable controlled loopback dev-server preview over Tailnet (exclusive mode only). */
     devPreviewEnabled: z
         .boolean()

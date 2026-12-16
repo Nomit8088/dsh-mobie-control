@@ -1,4 +1,4 @@
-import { type AnswerValue, type InteractionClosedFrame, type OutboundFrame, type PendingItem, type QuestionAnswerItem, type QuestionItem, type QuestionPhase, type RawSessionEvent, type RespondValue } from "@dsh-mobile/protocol";
+import { type AnswerValue, type BotTaskPendingResponseWire, type InteractionClosedFrame, type OutboundFrame, type PendingItem, type QuestionAnswerItem, type QuestionItem, type QuestionPhase, type RawSessionEvent, type RespondValue } from "@dsh-mobile/protocol";
 import type { MobileSink } from "./sessions.ts";
 import { SessionService } from "./sessions.ts";
 import type { OwnerEventClient, WaterfallFrame } from "./owner-client.ts";
@@ -9,6 +9,7 @@ type AnswerPayload = {
 };
 export interface PendingRecord {
     pendingId: string;
+    interactionKey: string;
     kind: "approval" | "question";
     eventId?: string;
     clientId?: string;
@@ -47,6 +48,7 @@ export interface PendingRecord {
     outcome?: unknown;
     outcomeSource?: "durable" | "bridge";
     closedReason?: InteractionClosedFrame["reason"];
+    closedAt?: number;
     external?: boolean;
     lastGeneration?: number;
     cancelSeen?: boolean;
@@ -107,6 +109,7 @@ export declare class PendingManager {
     constructor(deps: PendingManagerDeps);
     get currentRevision(): number;
     private nextPendingId;
+    private nextInteractionKey;
     reminderCurrent(pendingId: string): boolean;
     private openReminder;
     private closeReminder;
@@ -164,6 +167,11 @@ export declare class PendingManager {
             kind: PendingRecord["kind"];
         }[];
     };
+    /**
+     * Read-only pending hints projected over `/mobile/bot-v2` for a single bound session.
+     * Never exposes `pendingId`, prompts, commandText, diffText, questions, reason, or toolName.
+     */
+    taskPendingHints(taskId: string, sessionId: string): BotTaskPendingResponseWire;
     sendScoped(connection: MobileSink, frame: OutboundFrame, sessionId: string, canRead: (sessionId: string) => boolean): void;
     sendSnapshotTo(connection: MobileSink, canRead?: (sessionId: string) => boolean): void;
     retireSession(connectionId: string, sessionId: string): void;

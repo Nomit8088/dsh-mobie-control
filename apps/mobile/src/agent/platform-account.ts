@@ -124,6 +124,16 @@ import {
   type BotDshGrantRequest,
   type BotDshHostGrantView,
   type BotDshHostsDirectory,
+  PLATFORM_APP_BOT_SPACES_LIST_PATH,
+  PLATFORM_APP_BOT_SPACES_POLICY_PATH,
+  parsePlatformBotSpaceListRequest,
+  parsePlatformBotSpaceListResponse,
+  parsePlatformBotSpacePolicyRequest,
+  parsePlatformBotSpacePolicyResponse,
+  type PlatformBotSpaceListRequest,
+  type PlatformBotSpaceListResponse,
+  type PlatformBotSpacePolicyRequest,
+  type PlatformBotSpacePolicyResponse,
   PLATFORM_APP_PERSONAL_BOTS_PATH,
   PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH,
   parseBotPersonalAppDirectory,
@@ -1869,6 +1879,40 @@ export class PlatformAccountClient {
       const grant = parseBotDshHostGrantView(raw);
       return grant?.hostId === body.hostId && (grant.status === "enabled") === body.enabled
         && grant.revision >= body.expectedRevision ? grant : null;
+    }, signal, body);
+  }
+
+  /**
+   * P7 space policy of one Bot on one node (`POST /api/v1/app/bot-spaces/list`), registered-App proof. The request
+   * and response are checked with the shared parsers; every returned grant must name the requested Bot. A Gateway
+   * without the route (404/405/501, or a challenge `400 request/invalid`) yields `ok(null)` so the entry stays hidden.
+   */
+  async listBotSpacePolicies(input: PlatformBotSpaceListRequest & { readonly registrationId: string },
+    signal?: AbortSignal): Promise<PlatformAccountResult<PlatformBotSpaceListResponse | null>> {
+    const body = parsePlatformBotSpaceListRequest(input);
+    if (!body || body.registrationId !== input.registrationId) return fail("invalid-input", false);
+    const result = await this.registeredAppRequest(PLATFORM_APP_BOT_SPACES_LIST_PATH, input.registrationId, raw => {
+      const parsed = parsePlatformBotSpaceListResponse(raw);
+      return parsed && parsed.items.every(item => item.botId === body.botId)
+        && new Set(parsed.items.map(item => item.spaceId)).size === parsed.items.length ? parsed : null;
+    }, signal, body);
+    if (!result.ok && ([404, 405, 501].includes(result.status ?? 0)
+      || (result.status === 400 && result.code === "request/invalid"))) return ok(null);
+    return result;
+  }
+
+  /**
+   * Compare-and-set write of one space's upper bound (`expectedRevision` 0 creates it). The App only submits the
+   * owner's own choice; Gateway and the node decide the effective grant. The response must name the same space
+   * and carry a revision newer than the expected one.
+   */
+  setBotSpacePolicy(input: PlatformBotSpacePolicyRequest & { readonly registrationId: string },
+    signal?: AbortSignal): Promise<PlatformAccountResult<PlatformBotSpacePolicyResponse>> {
+    const body = parsePlatformBotSpacePolicyRequest(input);
+    if (!body || body.registrationId !== input.registrationId) return Promise.resolve(fail("invalid-input", false));
+    return this.registeredAppRequest(PLATFORM_APP_BOT_SPACES_POLICY_PATH, input.registrationId, raw => {
+      const parsed = parsePlatformBotSpacePolicyResponse(raw);
+      return parsed && parsed.spaceId === body.spaceId && parsed.revision > body.expectedRevision ? parsed : null;
     }, signal, body);
   }
 

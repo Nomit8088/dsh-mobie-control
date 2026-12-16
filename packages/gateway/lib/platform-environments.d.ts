@@ -1,11 +1,23 @@
-import { type EnvironmentRequests, type EnvironmentSave } from '@dsh-mobile/protocol';
+import { type EnvironmentHost, type EnvironmentInstance, type EnvironmentRequests, type EnvironmentSave, type EnvironmentTemplate } from '@dsh-mobile/protocol';
 import { type SkillActor } from './platform-skill-access.ts';
 import type { PlatformStore } from './platform-store.ts';
 import type { PlatformSigning } from './platform-signing.ts';
 import type { PlatformControl } from './platform-control.ts';
-type HostActor = {
+type Records = {
+    host: EnvironmentHost;
+    template: EnvironmentTemplate;
+    instance: EnvironmentInstance;
+};
+export type HostActor = {
     hostId: string;
     keyFingerprint: string;
+};
+export declare function page<T>(items: T[], scope: string, input: {
+    cursor?: string;
+    limit?: number;
+}, identity: (item: T) => string): {
+    nextCursor?: string | undefined;
+    items: T[];
 };
 /** All entry points run inside the caller's authenticated platform transaction. */
 export declare class PlatformEnvironments {
@@ -14,14 +26,25 @@ export declare class PlatformEnvironments {
     private readonly control;
     constructor(store: PlatformStore, signing: PlatformSigning, control: PlatformControl);
     private get db();
-    private rows;
-    private binding;
-    private bound;
-    private eligibleHosts;
+    rows<K extends keyof Records>(account: string, kind: K, id?: string): Records[K][];
+    binding(account: string, hostId: string, now: number): string;
+    bound(account: string, id: string, binding: string): boolean;
+    eligibleHosts(account: string, now: number, filter?: string): Map<string, string>;
     private authorizeTemplate;
-    private write;
+    write(subject: string, method: string, input: {
+        operationId: string;
+    }, apply: () => object, authorizeReplay?: (id: string) => void, replay?: (receipt: Record<string, unknown>) => object): any;
     save(actor: SkillActor, input: EnvironmentSave, now: number): any;
-    private authority;
+    authority(actor: HostActor, now: number): {
+        a: string;
+        binding: string;
+        live: {
+            endpointEpoch: number;
+            grantEpoch: number;
+            policyRevision: number;
+            expiresAt: number;
+        };
+    };
     plan(actor: HostActor, input: EnvironmentRequests['plan'], now: number, generation: string): {
         items: import("@dsh-mobile/protocol").EnvironmentSigned[];
         nextCursor?: string | undefined;

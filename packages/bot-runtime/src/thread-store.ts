@@ -34,6 +34,16 @@ export interface ThreadSummaryRecord {
   readonly updatedAt: number;
 }
 
+/**
+ * P7 space filter for history and summaries. `spaceId: null` limits a search to legacy, unclassified
+ * rows of one topic. Space rows always carry both IDs; legacy rows have neither.
+ */
+export interface ThreadSpaceFilter {
+  readonly spaceId: string | null;
+  /** Restrict to one context (a topic or a temporary context). Required when `spaceId` is null. */
+  readonly contextId?: string;
+}
+
 export interface ThreadHistorySearchHit {
   readonly messageId: string;
   readonly threadId: string;
@@ -187,6 +197,24 @@ export class BotThreadStore {
     }
     if (!columns.has("suggested_at_count")) {
       this.#db.exec("ALTER TABLE bot_threads ADD COLUMN suggested_at_count INTEGER;");
+    }
+    // P7: additive space columns. Existing rows stay NULL, i.e. unclassified legacy history.
+    const historyColumns = new Set(
+      (this.#db.prepare("PRAGMA table_info(thread_history_index)").all() as Array<{ name: string }>).map(c => c.name),
+    );
+    if (!historyColumns.has("space_id")) {
+      this.runTransaction(() => {
+        this.#db.exec("ALTER TABLE thread_history_index ADD COLUMN space_id TEXT;");
+        this.#db.exec("ALTER TABLE thread_history_index ADD COLUMN context_id TEXT;");
+      });
+    }
+    this.#db.exec(`CREATE INDEX IF NOT EXISTS idx_thread_history_space
+      ON thread_history_index (bot_id, account_id, space_id, context_id, created_at DESC) WHERE space_id IS NOT NULL;`);
+    const summaryColumns = new Set(
+      (this.#db.prepare("PRAGMA table_info(thread_summaries)").all() as Array<{ name: string }>).map(c => c.name),
+    );
+    if (!summaryColumns.has("space_id")) {
+      this.#db.exec("ALTER TABLE thread_summaries ADD COLUMN space_id TEXT;");
     }
   }
 
@@ -400,10 +428,20 @@ export class BotThreadStore {
   // L3 stage summaries & verbatim history FTS5 index
   // -------------------------------------------------------------------------
 
-  getSummary(botId: string, accountId: string, threadId: string): ThreadSummaryRecord | null {
-    const row = this.#db
-      .prepare("SELECT * FROM thread_summaries WHERE thread_id = ? AND bot_id = ? AND account_id = ?")
-      .get(threadId, botId, accountId) as RawThreadSummaryRow | undefined;
+  /**
+   * Returns the topic's L3 summary. With `space`, only a summary written for exactly that space
+   * (or, for `spaceId: null`, an unclassified legacy summary) is returned; without it, only a legacy one.
+   */
+  getSummary(botId: string, accountId: string, threadId: string, space?: ThreadSpaceFilter): ThreadSummaryRecord | null {
+    // Without a space filter only an unclassified legacy summary is returned, so a node that does not
+    // route spaces never injects a space summary.
+    const row = (space === undefined
+      ? this.#db
+        .prepare("SELECT * FROM thread_summaries WHERE thread_id = ? AND bot_id = ? AND account_id = ? AND space_id IS NULL")
+        .get(threadId, botId, accountId)
+      : this.#db
+        .prepare("SELECT * FROM thread_summaries WHERE thread_id = ? AND bot_id = ? AND account_id = ? AND space_id IS ?")
+        .get(threadId, botId, accountId, space.spaceId)) as RawThreadSummaryRow | undefined;
     if (!row) return null;
     let coveredIds: string[] = [];
     try {
@@ -433,16 +471,21 @@ export class BotThreadStore {
     readonly coveredMessageIds: readonly string[];
     readonly coveredUntilTs: number;
     readonly now?: number;
+    /** P7 owning space. Omit for legacy topics. */
+    readonly spaceId?: string;
   }): ThreadSummaryRecord {
     const now = record.now ?? Date.now();
+    const spaceId = record.spaceId ?? null;
     const dedupIds = [...new Set(record.coveredMessageIds)];
     const estimatedTokens = estimateTextTokens(record.summaryText);
     this.#db
       .prepare(`
         INSERT INTO thread_summaries (
-          thread_id, bot_id, account_id, summary_text, covered_message_ids_json, covered_until_ts, covered_count, estimated_tokens, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          thread_id, bot_id, account_id, summary_text, covered_message_ids_json, covered_until_ts, covered_count, estimated_tokens, updated_at,
+          space_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(thread_id) DO UPDATE SET
+          space_id = excluded.space_id,
           summary_text = excluded.summary_text,
           covered_message_ids_json = excluded.covered_message_ids_json,
           covered_until_ts = excluded.covered_until_ts,
@@ -460,8 +503,9 @@ export class BotThreadStore {
         dedupIds.length,
         estimatedTokens,
         now,
+        spaceId,
       );
-    return this.getSummary(record.botId, record.accountId, record.threadId)!;
+    return this.getSummary(record.botId, record.accountId, record.threadId, { spaceId })!;
   }
 
   indexHistoryMessages(
@@ -475,12 +519,18 @@ export class BotThreadStore {
       readonly createdAt: number;
     }>,
     now = Date.now(),
+    space?: { readonly spaceId: string; readonly contextId: string },
   ): void {
     if (messages.length === 0) return;
+    if (space && (!space.spaceId || !space.contextId)) {
+      throw new BotError("protocol/args-invalid", "space history requires spaceId and contextId");
+    }
     this.runTransaction(() => {
+      // A message ID keeps its first owner; a later write from another space or context cannot relabel it.
+      const owner = this.#db.prepare("SELECT bot_id, account_id, thread_id, space_id, context_id FROM thread_history_index WHERE message_id = ?");
       const insertIdx = this.#db.prepare(`
-        INSERT INTO thread_history_index (message_id, thread_id, bot_id, account_id, role, content, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO thread_history_index (message_id, thread_id, bot_id, account_id, role, content, created_at, space_id, context_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(message_id) DO UPDATE SET content = excluded.content
       `);
       const delFts = this.#db.prepare("DELETE FROM thread_history_fts WHERE message_id = ?");
@@ -493,7 +543,15 @@ export class BotThreadStore {
       for (const msg of messages) {
         const text = msg.content.trim();
         if (!text) continue;
-        insertIdx.run(msg.messageId, threadId, botId, accountId, msg.role, text, msg.createdAt);
+        const prior = owner.get(msg.messageId) as
+          | { bot_id: string; account_id: string; thread_id: string; space_id: string | null; context_id: string | null }
+          | undefined;
+        if (prior && (prior.bot_id !== botId || prior.account_id !== accountId || prior.thread_id !== threadId ||
+            prior.space_id !== (space?.spaceId ?? null) || prior.context_id !== (space?.contextId ?? null))) {
+          throw new BotError("permission/denied", "history message belongs to another scope");
+        }
+        insertIdx.run(msg.messageId, threadId, botId, accountId, msg.role, text, msg.createdAt,
+          space?.spaceId ?? null, space?.contextId ?? null);
         delFts.run(msg.messageId);
         insFts.run(msg.messageId, threadId, botId, accountId, text);
         if (msg.createdAt > latestTs) latestTs = msg.createdAt;
@@ -532,7 +590,16 @@ export class BotThreadStore {
     readonly query: string;
     readonly threadId?: string;
     readonly limit?: number;
+    /**
+     * P7 space filter. Without it only legacy rows are searched, so a node that does not route
+     * spaces never reads space-owned history.
+     */
+    readonly space?: ThreadSpaceFilter;
   }): ThreadHistorySearchHit[] {
+    const space = params.space;
+    if (space && space.spaceId === null && !space.contextId) {
+      throw new BotError("protocol/args-invalid", "legacy history search requires one context");
+    }
     const limit = Math.min(Math.max(1, params.limit ?? 8), 25);
     const { ftsTerms, likeTerms } = extractSearchTerms(params.query);
     const out: ThreadHistorySearchHit[] = [];
@@ -563,6 +630,7 @@ export class BotThreadStore {
         conds.push("h.thread_id = ?");
         args.push(params.threadId);
       }
+      this.#spaceConditions("h.", space, conds, args);
       const rows = this.#db
         .prepare(`
           SELECT h.message_id, h.thread_id, h.role, h.content, h.created_at
@@ -591,6 +659,7 @@ export class BotThreadStore {
         conds.push("thread_id = ?");
         args.push(params.threadId);
       }
+      this.#spaceConditions("", space, conds, args);
       conds.push(`(${likeClauses.join(" OR ")})`);
       const rows = this.#db
         .prepare(`
@@ -611,6 +680,23 @@ export class BotThreadStore {
     }
 
     return out;
+  }
+
+  #spaceConditions(prefix: string, space: ThreadSpaceFilter | undefined, conds: string[], args: Array<string | number>): void {
+    if (!space || space.spaceId === null) {
+      conds.push(`${prefix}space_id IS NULL`);
+      if (space?.contextId) {
+        conds.push(`${prefix}thread_id = ?`);
+        args.push(space.contextId);
+      }
+      return;
+    }
+    conds.push(`${prefix}space_id = ?`, `${prefix}context_id IS NOT NULL`);
+    args.push(space.spaceId);
+    if (space.contextId) {
+      conds.push(`${prefix}context_id = ?`);
+      args.push(space.contextId);
+    }
   }
 
   /**
@@ -668,6 +754,47 @@ export class BotThreadStore {
       this.#db
         .prepare("DELETE FROM bot_threads WHERE thread_id = ? AND bot_id = ? AND account_id = ?")
         .run(threadId, botId, accountId);
+    });
+  }
+
+  /** Exact owner lookup of one indexed message, e.g. to verify the source space of a transfer. */
+  getIndexedMessage(botId: string, accountId: string, messageId: string): {
+    readonly messageId: string;
+    readonly threadId: string;
+    readonly role: string;
+    readonly content: string;
+    readonly createdAt: number;
+    readonly spaceId: string | null;
+    readonly contextId: string | null;
+  } | null {
+    const row = this.#db
+      .prepare(`SELECT message_id, thread_id, role, content, created_at, space_id, context_id
+        FROM thread_history_index WHERE message_id = ? AND bot_id = ? AND account_id = ?`)
+      .get(messageId, botId, accountId) as {
+        message_id: string; thread_id: string; role: string; content: string; created_at: number;
+        space_id: string | null; context_id: string | null;
+      } | undefined;
+    return row ? {
+      messageId: row.message_id, threadId: row.thread_id, role: row.role, content: row.content,
+      createdAt: row.created_at, spaceId: row.space_id, contextId: row.context_id,
+    } : null;
+  }
+
+  /**
+   * Removes the verbatim index of one P7 temporary context. Temporary contexts index their messages
+   * under `thread_id = context_id`, so they never count toward or title the display topic.
+   */
+  clearContextHistory(botId: string, accountId: string, contextId: string): number {
+    return this.runTransaction(() => {
+      const indexed = this.#db
+        .prepare("SELECT message_id FROM thread_history_index WHERE thread_id = ? AND context_id = ? AND bot_id = ? AND account_id = ?")
+        .all(contextId, contextId, botId, accountId) as Array<{ message_id: string }>;
+      this.#db
+        .prepare("DELETE FROM thread_history_index WHERE thread_id = ? AND context_id = ? AND bot_id = ? AND account_id = ?")
+        .run(contextId, contextId, botId, accountId);
+      const delFts = this.#db.prepare("DELETE FROM thread_history_fts WHERE message_id = ?");
+      for (const row of indexed) delFts.run(row.message_id);
+      return indexed.length;
     });
   }
 

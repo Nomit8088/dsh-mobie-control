@@ -51,10 +51,15 @@ export async function openBotDshReceipt(
   receipt: BotDshDispatchReceipt,
   registrationId: string,
   isCurrent: () => boolean,
+  options?: { readonly interactionKey?: string },
 ): Promise<"opened" | "unavailable" | "stale"> {
   if (!isCurrent()) return "stale";
   const result = await business.openHostSession({
-    hostId: receipt.hostId, displayName: receipt.hostName, sessionId: receipt.sessionId, registrationId,
+    hostId: receipt.hostId,
+    displayName: receipt.hostName,
+    sessionId: receipt.sessionId,
+    registrationId,
+    ...(options?.interactionKey ? { interactionKey: options.interactionKey } : {}),
   }, isCurrent);
   if (!isCurrent()) return "stale";
   const state = business.getSnapshot();

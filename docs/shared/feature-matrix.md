@@ -4,11 +4,17 @@
 
 ## 当前实现
 
+2026-12-15，P4～P8 组合候选（基线 `cdc7214`，未提交）接通[节点暂存](../shared/protocol.md#节点暂存p5)与 P4 任务事件流、App 任务详情的暂存与提交，以及 Bridge 受管入口的可选[主机资源互斥](../bridge/development.md#主机资源互斥)。以真实协议、节点账本、App store、回环 WSS、合成宿主和临时 SQLite 验证暂存、编辑、重启、复联复核、撤回、补投影、子进程强停、旧端游标、撤权和显式提交。在[队列联测](../../tools/bridge-probe/p456-queue-e2e.test.mjs)和[任务中心联测](../../tools/bridge-probe/p4a-task-center-e2e.test.mjs)中，暂存、编辑、撤回产生三个事件，复联只查不发，本人确认后只提交一次，撤权后不查不发。节点 `dshDispatch.taskQueue`、受管写入均默认关闭，生产 Bridge 未配置占用库，无自动派发、重试或并发写。安装版、双机、外网、真机与物理断电未验收。
+
 | 能力 | 当前入口和边界 |
 | --- | --- |
 | 公网平台、登录、手机审核、overlay | Gateway 提供账号关系画布、原地审核、拖拽关联与 App、Bridge API。审核后代发一次性入网凭据，按实际 Cloud 登记确认节点，停用后通过 outbox 追踪云端删除。[网关运维](../gateway/operations.md) |
 | 平台签名信任与自动密钥轮换 | Gateway schema 15：root 只签 keyset 文档，`dsh`/`bot` leaf 钥自动轮换，文档每小时重签；Bridge、App、bot-runtime 按 root 签名应用文档、离线后自动恢复；管理台“签名与信任”页、`/healthz/trust` 与管理员 `system/trust` Webhook 提醒。[平台协议](platform.md#签名信任与密钥轮换) · [运维](../gateway/operations.md#签名信任运维) |
+| P5 资源拒绝与查证 | [可信拒绝回执](protocol.md#主机资源拒绝回执p5)区分资源被占用和资源核验未通过，只有确认未投递才显示未执行。受理后丢包保持待核实，只查原命令。占用探针限隔离注入，生产、双机与真实外部占用未验收。 |
+| P6 知识库隔离 | [知识库服务](../bot/architecture.md#p6-隔离知识库服务)经 `bot/v1/knowledge` 接入 App 与路由回合，默认关闭。合成环境以回环 Gateway、真实节点与 App store 验证空间授权、双库只读快进、旧库保护、Notion 专属授权、根页、移动与撤权、模板取消、模拟 Notion 根页和临时主机提交回执，以及 Obsidian 只读同步零提交零推送和跨空间转移单次写入。合成仓库复现 Git 更新时普通文件的临时双链接与零链接。扫描间隔缩短至 1 ms 后，第 32 次加压试验捕获 `.git` 下瞬时符号链接，即使复查时已消失也按 `unsafe-vault` 拒绝，仍可能偶发同步失败。历史失败缺路径，无法确定是否同一原因。真实 Notion 上游、只读 Git 凭据、真机及 M2 现场验收未做。 |
+| P7 空间与记忆隔离 | [空间路由](../bot/architecture.md#p7-空间路由与记忆隔离)已接入传输层、App（空间选择、记忆管理、知识库、转移确认）与 Gateway [空间策略](../gateway/operations.md#空间资源策略)，节点开关默认关闭。跨端演示 `tools/bridge-probe/p67-spaces-e2e.test.mjs` 覆盖 E08–E10 合成场景：两空间互不命中、伪造目标被拒、撤权中止在途回合、旧端降级与设备切换。同账号同 Bot 的两空间夹具覆盖话题主空间、临时上下文、历史 FTS 与短词、摘要、模型请求、自动提取、定时任务、存量分类与回退、跨空间转移预览及单次确认，未归类记忆不注入；构建节点后运行 `node --test packages/bot-runtime/test/p7-*.test.mjs`。未合入、未部署，M2 待中控验收。 |
 | 研发环境 | [个人管理台](platform.md#个人研发环境)、Bridge 只读观测与 Bot 授权摘要已在[隔离夹具](implementation-facts.md#环境检测验证边界)验证。未部署，个人库拔盘联验、安装版、Windows 实机与双机仍待验收。 |
+| 环境初始化（P8） | [协议](protocol.md#环境初始化)、本人管理台计划与审批、Bridge 只读预览已在[隔离夹具](implementation-facts.md#环境初始化验证边界)验证。执行器、恢复与回退只以假工具在临时目录运行，生产接线只预览、不执行。未部署，真实试验主机、Windows 实机、真实 git/uv/poetry 未验证；P5 `TaskResourceClaims` 占用只有同一临时账本的合成适配测试，生产接线未验证。 |
 | Skill 审核与签名分发 | [共享契约](protocol.md#审核与签名分发)和 [Gateway 授权](platform.md#skill-元数据)已用临时 HTTPS、独立库、合成目录、两台虚构主机及节点验证上传、审核、配置、发布、逐目标签名、分块下载、撤权和回报对账。未部署，未接管真实目录或验证宿主隔离。P1-E 已接入端侧：Bridge 默认关闭，在独占实例的独立受控目录安装并经 DSH 动态提供者发现，Bot 节点按配置空间做声明式投影，管理台展示差异与实装，App 两入口共享开关。以临时 HTTPS 联调两台虚构主机与节点，DSH 注册表为夹具。未验证在用 DSH、Windows 文件占用与 Junction、真机和部署。P1-F 已实现编辑区监听与扫描上传、同基线冲突三方确认、个人副本与上游跟踪、回退、本机卸载、全局下架和恢复，管理台与 App 提供对应入口。以临时 HTTPS 联调两台虚构主机与节点，并加载 P1-E 消费端验证混用。macOS 实际文件监听已测，Windows 与 Linux 监听差异、在用 DSH 热加载和真机未验证。P1-G 补齐验收证据：[隔离验收](../../tools/bridge-probe/p1g-acceptance.test.mjs)覆盖 P1-E、P1-F 的 Bridge、Bot 与 App 构建混用，离线补齐，安装失败与回退的区分，账号、成员、端点、授权代次和节点授权的撤销，原入口恢复，状态丢失后的补装，以及 v23 → v22 回退演练。[E01 安装版演练](../../tools/bridge-probe/e01-installed-drill.mjs)在 Mac 外置盘的独立目录中加载已安装 DSH `0.2.2-rc.4` 的 `SkillRegistry`，第二台主机为模拟端，Gateway 为临时库，未接入在用 profile 和 Gateway。实测发现：DSH 用户根中的同名条目会覆盖受管条目。Windows 真机、在用 Gateway 部署、多进程忙闲和 Android 响应头仍未验证。P1-H [个人技能库模式](protocol.md#个人技能库模式)已实现，Gateway 与 Bridge 默认关闭：用户根即受管目录，接管前备份，自动发布到本人所有电脑，冲突不覆盖，单目录删除待确认，批量缺失或拔盘暂停，离线和 403 不删本地文件；同步工具写操作须经 DSH 审批；Gateway 支持修改种类，Bot 只读显示「Bot 发起、电脑执行」的缺项。功能在临时目录、临时 SQLite、HTTPS 和 Chromium 中验证。2026-12-12 已部署到在用 Gateway 并开启库模式（`9658c16`，schema 23），尚未接入真实用户根、在用 profile、Windows 和真机。 |
 | NAS 共享目录 | Gateway 核对账号、当前手机与指定读取实例的权限，Bridge 从本地只读挂载提供目录和流式分片文件读取，App 使用当前连接浏览并支持流式写入本地缓存后导出。[平台协议](platform.md#nas-共享目录) |
 | 托管实例与 `mobile/v3` | App 登录后优先经 `POST /api/v1/business-connect` 单次持钥请求获取绑定、短期租约与在线状态（遇旧版 Gateway 自动降级为并发 `/business-bindings` + `/business-leases`）并接入 `/mobile/v3`（已完全移除废弃的 `mobile/v2` 链路）。生产固定 owner 验证宿主 provider、物理历史域、认领和当前 checkpoint；共享及模式转换受完整协调门控约束。[平台协议](platform.md) |
@@ -77,6 +83,8 @@
 
 2026-12-13，P3 D1 基于 `f8caf12` 加第六轮快照，在独立副本使用临时 SQLite、合成来源和模拟查询验证[节点原命令查证](../../packages/bot-runtime/test/task-service.test.mjs)。覆盖丢响应、查证期间撤权、并发排斥、子进程退出及显式续发。真实宿主证据、历史端点和真机仍待验证。
 
+2026-12-15，P4 隔离副本（基线 `cdc7214`）用合成来源、临时 SQLite、模拟宿主和回环 WSS/TLS 验证[任务视图、待办关联与交付物快照](protocol.md#任务视图待办关联与交付物快照p4)：只读视图与事件分页、`interactionKey` 关联与唯一结算、离线快照隔离与清除、本机草稿重连核验、声明式导出资格、固定版本分片、摘要发布、撤权与跨作用域探测。`pnpm verify` 通过。真实 DSH 导出、Gateway 限流下的大文件复制、真机预览与保存、部署均未验证；Bridge `platformTaskExportsEnabled` 与节点 `dshDispatch.taskFiles` 默认关闭。
+
 2026-12-13，P3 第六轮基于 `f8caf12` 在隔离副本用合成来源、临时双端 SQLite 和模拟宿主核对[任务来源和并发查询](../../packages/bot-runtime/test/task-service.test.mjs)。覆盖被拒消息的跨任务直接追加、本人重新确认、旧库限制、双连接竞争、Worker 拒绝及同进程不同模块实例。双端查证原命令完成后显式续发，各投一次。未验证真实宿主、安装版或真机。
 
 2026-12-13，P3 第五轮在 `f8caf12` 隔离副本使用合成来源、临时 SQLite 和模拟宿主验证[任务回归](../../packages/bot-runtime/test/task-service.test.mjs)。覆盖选项和清单答复被拒后的禁写、已纳入上下文的限制隔离、查询与上下文变更的两种顺序、双连接写入、子进程中断和原命令恢复。未验证真实宿主和真机。
@@ -123,6 +131,10 @@
 | 平台签名信任改造生产上线 | 已上线（2026-12-03），部分待验 | 生产 Gateway 由 schema 13 就地迁移到 15（`platformId`、账号保留，原签名 PEM 成为 root `dc25f2f0…`），切换前先在库副本上验证迁移并备份 authority 与见证。Bridge、bot-runtime 同批升级，App 0.7.3 / versionCode 29 经 Gateway 更新源发布。`/healthz/trust` 为绿；真机已确认 DSH 业务连接与 Bot 对话。上线后发现迁移清空签名缓存时节点、实例手里仍是旧密钥签名的策略，Bot 报 `authority/unavailable` 直到旧策略到期；控制轮询改为发现当前策略未在签名缓存中时立即重签，已热修复并有回归测试。待验：人为触发规划器故障验证横幅/Webhook/健康端点、提前轮换一次不中断业务。 |
 | 签名 Release APK 构建与真机现场验收 | 部分完成 | 2026-12-03 已在 macOS 工具链打包 0.7.3 / versionCode 29 签名 Release APK 并经更新源覆盖安装到真机。仍待：公网真实 ACME TLS 证书下 Wi-Fi/蜂窝切换重连、锁屏 FCM Bot 推送点击唤醒，以及纯 Bot/双形态双账号真机切换验收 |
 | 生产部署、容器备份恢复与第四产品发布接线 | 待验 | `backup-sqlite.mjs` 恢复演练（本机 Colima `bot-runtime` 已经 `tx_server` Caddy + Tailscale 回源接入公网 `bot.timonstack.cloud`，见[本机工具链](local-toolchain.md#本机外置盘-bot-运行时容器联调验收用)），以及个人 Bot 真机创建/节点断线恢复/管理员停用验收、将 `packages/bot-runtime` 接入 `tools/release/module-release.mjs` 待真机与现场验收通过后执行 |
+
+## 初始化处置与登录验证范围
+
+R2 已在[隔离夹具](implementation-facts.md#环境初始化验证边界)实现原主机核实、持久封存、本人结清、单步本机登录和隔离回退。生产保持只读预览，真实登录、真实占用、独立试验机、双机交接及 M3 未验收。
 
 ## 部署与环境依赖
 

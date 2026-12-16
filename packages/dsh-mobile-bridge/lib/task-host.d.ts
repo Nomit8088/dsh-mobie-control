@@ -39,6 +39,9 @@ export interface HostCommandAdapter {
     submit(command: TaskCommand, requestId: string, payload: unknown, recheck: () => void): Promise<{
         accepted: true;
         sessionId: string;
+    } | {
+        accepted: false;
+        receipt: TaskReceipt;
     }>;
     evidence(command: TaskCommand, requestId: string): Promise<TaskReceipt | undefined>;
 }

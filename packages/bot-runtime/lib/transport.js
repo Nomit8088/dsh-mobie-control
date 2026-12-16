@@ -1,18 +1,22 @@
-import { isMainThread } from "node:worker_threads";
 import { detectMemorySecret } from "./memory-guard.js";
-import { BOT_CAP_TASKS, BOT_CAP_TASKS_EXECUTE, isTaskExecuteRpcMethod, isTaskRpcMethod } from "@dsh-mobile/protocol";
+import { BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_FILES, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASKS_EXECUTE, isTaskExecuteRpcMethod, isTaskFileRpcMethod, isTaskQueueRpcMethod, isTaskRpcMethod, isTaskViewRpcMethod, parseBotTaskPendingResponse, } from "@dsh-mobile/protocol";
 import { randomBytes } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { WebSocket, WebSocketServer } from "ws";
-import { BOT_CAP_COMPUTER, BOT_CAP_MODEL_OPTIONS, BOT_CAP_MANAGED_SKILLS, BOT_CAP_MANAGED_SKILLS_DISPATCH, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_REASONING, BOT_CAP_SCHEDULES, BOT_CAP_THREAD_SUGGEST, BOT_CLI_CONNECTORS, BOT_DEFAULT_LIMITS, BOT_CAP_GROUPS, BOT_SHARED_GROUP_ANCHOR, isBotGroupRpcMethod, isBotPersonalAvatar, BOT_GOOGLE_CALLBACK_PATH, BOT_GOOGLE_SERVICES, BOT_MAIL_PROVIDERS, BOT_MCP_CLIENT_METADATA_PATH, BOT_MCP_OAUTH_CALLBACK_PATH, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, botMainThreadId, botValueCanonicalJson, checkBotPersonalLegacyInstructions, encodeBotFrame, parseBotClientFrame, toBotWireError, } from "@dsh-mobile/protocol";
+import { BOT_CAP_COMPUTER, BOT_CAP_MODEL_OPTIONS, BOT_CAP_MANAGED_SKILLS, BOT_CAP_MANAGED_SKILLS_DISPATCH, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_REASONING, BOT_CAP_SCHEDULES, BOT_CAP_THREAD_SUGGEST, BOT_CLI_CONNECTORS, BOT_DEFAULT_LIMITS, BOT_CAP_GROUPS, BOT_SHARED_GROUP_ANCHOR, isBotGroupRpcMethod, isBotKnowledgeRpcMethod, isBotSpaceRpcMethod, isBotPersonalAvatar, BOT_GOOGLE_CALLBACK_PATH, BOT_GOOGLE_SERVICES, BOT_MAIL_PROVIDERS, BOT_MCP_CLIENT_METADATA_PATH, BOT_MCP_OAUTH_CALLBACK_PATH, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, botMainThreadId, botValueCanonicalJson, checkBotPersonalLegacyInstructions, encodeBotFrame, parseBotClientFrame, toBotWireError, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex, } from "./admission.js";
 import { appConnectorAccessForSession } from "./app-connector-access.js";
 import { isDshWriteTool } from "./capabilities/dsh-dispatch.js";
 import { DEFAULT_BOT_MEMORY_CONFIG } from "./config.js";
 import { GroupOrchestrator, resolveGroupExecutionPrivacy } from "./engine/group-orchestrator.js";
 import { TURN_NOT_DISPATCHED_ERROR_CODE } from "./ledger.js";
+import { scopeDenied } from "./space-scope.js";
+/** P6 Notion authorization callback, served only when the node knowledge service is wired. */
+const BOT_NOTION_OAUTH_CALLBACK_PATH = "/oauth/notion/callback";
+/** P6 Notion authorization start: binds the browser with an HttpOnly cookie, then redirects. */
+const BOT_NOTION_OAUTH_START_PATH = "/oauth/notion/start";
 function rawDataToUtf8(data, maxBytes) {
     if (typeof data === "string") {
         if (Buffer.byteLength(data, "utf8") > maxBytes) {
@@ -264,6 +268,15 @@ export class BotWssServer {
                 return;
             }
         }
+        if (req.method === "GET" && pathname === BOT_NOTION_OAUTH_START_PATH && this.#options.spaces?.knowledge?.handleOAuthStart) {
+            void this.handleNotionStart(req.url ?? "", res);
+            return;
+        }
+        if (req.method === "GET" && pathname === BOT_NOTION_OAUTH_CALLBACK_PATH && this.#options.spaces?.knowledge?.handleOAuthCallback) {
+            const cookie = req.headers.cookie;
+            void this.handleNotionCallback(req.url ?? "", typeof cookie === "string" ? cookie : undefined, res);
+            return;
+        }
         if (req.method === "GET" && pathname === "/healthz") {
             const body = JSON.stringify({
                 ok: true,
@@ -299,6 +312,46 @@ export class BotWssServer {
         });
         res.end(connected ? "MCP 授权已完成，所有 Bot 均可直接使用。请返回 Cetus。" : "MCP 授权未完成。请返回 Cetus 检查状态或重试。");
     }
+    async handleNotionStart(rawUrl, res) {
+        let result;
+        try {
+            if (rawUrl.length > 8192)
+                throw new Error("start url too long");
+            result = await this.#options.spaces.knowledge.handleOAuthStart(new URL(rawUrl, "http://localhost"));
+        }
+        catch {
+            result = undefined;
+        }
+        const status = result && Number.isSafeInteger(result.status) && result.status >= 200 && result.status < 600 ? result.status : 400;
+        res.writeHead(status, result?.headers ?? {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+        });
+        res.end(result ? result.html ?? "" : "Notion 授权未开始。请返回 Cetus 重试。");
+    }
+    async handleNotionCallback(rawUrl, cookie, res) {
+        let result;
+        try {
+            if (rawUrl.length > 8192)
+                throw new Error("callback too long");
+            result = await this.#options.spaces.knowledge.handleOAuthCallback(new URL(rawUrl, "http://localhost"), cookie === undefined ? {} : { cookie });
+        }
+        catch {
+            result = { status: 400, html: "<!doctype html><meta charset=\"utf-8\"><p>Notion 授权未完成。请返回 Cetus 检查状态或重试。</p>" };
+        }
+        const status = Number.isSafeInteger(result.status) && result.status >= 200 && result.status < 600 ? result.status : 500;
+        // The knowledge service's own headers are written as given; the defaults only cover a failed call.
+        res.writeHead(status, result.headers ?? {
+            "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": "no-store",
+            "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+        });
+        res.end(typeof result.html === "string" ? result.html : "");
+    }
     handleUpgrade(req, socket, head) {
         const rawUrl = req.url ?? "";
         if (rawUrl !== BOT_PROTOCOL_PATH) {
@@ -326,6 +379,11 @@ export class BotWssServer {
                 && !this.canSeeDshHost(conn.session, frame.confirmation.argsPreview.hostId)) {
                 effectiveFrame = { t: "bot/tool/progress", turnId: frame.turnId, threadId: frame.threadId,
                     seq: frame.seq, toolCallId: frame.confirmation.toolCallId, toolName: "tool", phase: "failed", at: frame.confirmation.createdAt };
+            }
+            if (frame.t === "bot/turn/started" && frame.space !== undefined
+                && !(conn.session && this.#options.spaces?.negotiated(conn.session))) {
+                const { space: _space, ...plainStarted } = frame;
+                effectiveFrame = plainStarted;
             }
             if (frame.t === "bot/turn/terminal") {
                 const hasSourceMeta = frame.sources !== undefined ||
@@ -754,9 +812,13 @@ export class BotWssServer {
             if (step.state === "accepted") {
                 // Hydrate live activeTurn snapshot from transport coordinator if any
                 const liveActive = this.getActiveTurnSnapshot(step.session.botId, step.session.accountId);
-                const context = liveActive
+                const accepted = liveActive
                     ? { ...step.frame.context, activeTurn: liveActive }
                     : step.frame.context;
+                // P7: confirmations of turns this session may not replay stay out of the accepted context.
+                const context = accepted.pendingConfirmations
+                    ? { ...accepted, pendingConfirmations: this.visibleConfirmations(step.session, accepted.pendingConfirmations) }
+                    : accepted;
                 conn.authenticated = true;
                 conn.session = { ...step.session, context };
                 const groupId = step.session.groupScope?.groupId;
@@ -1162,19 +1224,125 @@ export class BotWssServer {
             case "bot/group/memory/clear": return { deletedCount: store.clearMemories(groupId, { ...args, actor: memoryActor }) };
         }
     }
+    /**
+     * P6/P7 `bot/space/*` and `bot/knowledge/*`. Requires the negotiated capability; `threadId` must be
+     * the session's own non-group topic. The live actor is node-built from the authenticated session;
+     * `spaceId` in knowledge arguments only selects a space the live signed policy already allows.
+     */
+    async handleSpaceRpc(conn, session, method, args) {
+        const spaces = this.#options.spaces;
+        if (!spaces || !spaces.negotiated(session))
+            throw new BotError("capability/unavailable");
+        const knowledge = isBotKnowledgeRpcMethod(method);
+        if (knowledge && (!spaces.knowledgeNegotiated(session) || !spaces.knowledge))
+            throw new BotError("capability/unavailable");
+        const threadId = args.threadId;
+        if (typeof threadId !== "string" || threadId.startsWith("group:") || this.resolveSessionThreadId(session, threadId) !== threadId) {
+            throw scopeDenied();
+        }
+        this.#ledger.threads.resolveOwnedThread(session.botId, session.accountId, threadId, this.#now());
+        const actor = spaces.actor(session, threadId);
+        if (!actor())
+            throw scopeDenied();
+        try {
+            if (knowledge) {
+                if (typeof args.spaceId !== "string")
+                    throw scopeDenied();
+                const manage = spaces.manageSession(actor, args.spaceId);
+                if (!manage())
+                    throw scopeDenied();
+                const value = await spaces.knowledge.handle(method, manage, args);
+                if (conn.closed || !manage())
+                    throw scopeDenied();
+                return value;
+            }
+            const value = method === "bot/space/transfer/confirm"
+                ? await spaces.service.confirmAndWrite(actor, args)
+                : await spaces.service.handle(method, actor, args);
+            if (conn.closed || !actor())
+                throw scopeDenied();
+            return value;
+        }
+        catch (error) {
+            if (error instanceof BotError)
+                throw error;
+            throw new BotError("internal/error");
+        }
+    }
+    /**
+     * P7 visibility of a topic for a session: topics bound to a space (and `ctx_…` temporary contexts)
+     * exist only for sessions that negotiated `bot/v1/spaces`; everything else is unchanged.
+     */
+    topicVisible(session, threadId) {
+        if (threadId.startsWith("ctx_"))
+            return this.#options.spaces?.negotiated(session) === true;
+        if (this.#ledger.spaces.threadScope(session.botId, session.accountId, threadId) === null)
+            return true;
+        return this.#options.spaces?.negotiated(session) === true;
+    }
+    assertTopicVisible(session, threadId) {
+        if (!this.topicVisible(session, threadId))
+            throw scopeDenied();
+    }
+    assertScheduleVisible(session, scheduleId) {
+        const owner = this.#ledger.getScheduleOwner(scheduleId);
+        if (owner && owner.botId === session.botId && owner.accountId === session.accountId)
+            this.assertTopicVisible(session, owner.threadId);
+    }
+    /**
+     * P7 replay/subscribe gate. A turn of a bound topic or a turn that ran in a space is visible only to a
+     * spaces session whose live route to that topic still reaches the same space; others are unchanged.
+     */
+    turnVisible(session, buf) {
+        const bound = this.#ledger.spaces.threadScope(buf.botId, buf.accountId, buf.threadId);
+        if (!bound && !buf.space)
+            return true;
+        const spaces = this.#options.spaces;
+        if (!spaces?.negotiated(session))
+            return false;
+        const actor = spaces.actor(session, buf.threadId);
+        const live = actor();
+        if (!live)
+            return false;
+        try {
+            if (buf.space?.mode === "temporary")
+                return spaces.router.allowedSpace(live, buf.space.spaceId) !== undefined;
+            const route = spaces.router.route(actor);
+            route.grant.check();
+            return route.mode === "primary" && route.spaceId !== null && (!buf.space || route.spaceId === buf.space.spaceId);
+        }
+        catch {
+            return false;
+        }
+    }
+    /** Pending confirmations a session may see: same rules as turn replay. */
+    visibleConfirmations(session, items) {
+        return items.filter(item => {
+            const buf = this.#turnsById.get(item.turnId);
+            if (buf)
+                return this.turnVisible(session, buf);
+            const threadId = this.#ledger.getTurnById(item.turnId)?.threadId;
+            return threadId === undefined || this.topicVisible(session, threadId);
+        });
+    }
     taskScope(session, threadId) {
         const { nodeId, botId, accountId, context, deviceId, authEpoch } = session;
         const spaceId = context.managedSkillSpaceId;
         if (!spaceId || session.groupScope || threadId.startsWith("group:") || context.tasks !== true
             || !context.negotiatedCaps.includes(BOT_CAP_TASKS) || !context.dshDispatch
             || this.#admission.managedSkillSpace(accountId, botId)?.spaceId !== spaceId
-            || !this.#options.dshDispatch?.usable(session) || this.resolveSessionThreadId(session, threadId) !== threadId) {
+            || !this.#options.dshDispatch?.usable(session) || this.resolveSessionThreadId(session, threadId) !== threadId
+            // P7: task paths have no space routing yet, so a topic bound to a space is never a task source.
+            || this.#ledger.spaces.threadScope(botId, accountId, threadId) !== null) {
             throw new BotError("permission/denied");
         }
         return { platformId: this.#admission.platformId, nodeId, accountId, botId, threadId, spaceId, deviceId,
             deviceEpoch: authEpoch.registration, accountEpoch: authEpoch.account, nodeEpoch: authEpoch.node, botGrantEpoch: authEpoch.botGrant };
     }
-    /** Build the production TaskSources for one authenticated private session/thread, including synchronous matchesSnapshot. */
+    /**
+     * Build the production TaskSources for one authenticated private session/thread, including synchronous
+     * matchesSnapshot (live directory) and matchesLocal (persisted target + persisted messages, works offline).
+     */
     createTaskSources(session, threadId, scope, assertAccess, signal) {
         const discovered = new Map();
         const targetKey = (candidate) => JSON.stringify([candidate.hostId, candidate.projectId, candidate.versionFamily, candidate.workspaceId, candidate.sessionId ?? null]);
@@ -1194,6 +1362,18 @@ export class BotWssServer {
                     return false;
                 const currentTarget = discovered.get(targetKey(target));
                 if (!currentTarget || !isDeepStrictEqual(currentTarget, target))
+                    return false;
+                return messages.every(message => {
+                    const current = readMessageSync(message.messageId);
+                    return current !== null && isDeepStrictEqual(current, message);
+                });
+            },
+            // Offline: only the still-authorized persisted target and the exact persisted messages. Never dials.
+            matchesLocal: (messages, target) => {
+                assertAccess();
+                if (!messages.length)
+                    return false;
+                if (!this.#options.dshDispatch?.matchesAuthorizedTarget(session, target))
                     return false;
                 return messages.every(message => {
                     const current = readMessageSync(message.messageId);
@@ -1220,6 +1400,54 @@ export class BotWssServer {
             },
         };
     }
+    /**
+     * P4-D `bot/task/file/*`. Reads, lists and changes stay node-local (never dial a host).
+     * `exports` and `snapshot` use the read-only Bridge export reader, registered with
+     * `BotDshDispatch.trackTaskOperation` so a revocation aborts them. A snapshot copy is fenced by the
+     * grant (runtime access, DSH switch revision, host grant), not by this socket, so it may finish after the RPC replies.
+     */
+    async handleTaskFileRpc(method, args, params) {
+        const store = this.#options.taskFiles;
+        const { session, threadId, scope, revision } = params;
+        const checkGrant = () => {
+            const current = this.taskScope(session, threadId);
+            if (current.spaceId !== scope.spaceId || !this.#admission.checkRuntimeAccess(session).allowed
+                || revision !== this.#ledger.getDshDispatchSettings(scope.botId, scope.accountId).revision)
+                throw new BotError("permission/denied");
+        };
+        const dispatch = this.#options.dshDispatch;
+        const createReader = this.#options.createTaskExportReader;
+        const ctx = {
+            scope,
+            assertAccess: params.assertAccess,
+            checkGrant,
+            resolveHost: params.resolveHost,
+            signal: params.signal,
+            ...(createReader ? { createReader: (authorize, signal) => createReader({ session, scope, authorize, signal }) } : {}),
+            ...(dispatch ? { trackOperation: dispatch.trackTaskOperation.bind(dispatch) } : {}),
+        };
+        switch (method) {
+            case "bot/task/file/list":
+                return store.list(ctx, {
+                    ...(typeof args.taskId === "string" ? { taskId: args.taskId } : {}),
+                    ...(typeof args.cursor === "string" ? { cursor: args.cursor } : {}),
+                    ...(typeof args.limit === "number" ? { limit: args.limit } : {}),
+                });
+            case "bot/task/file/exports":
+                return store.exports(ctx, String(args.taskId));
+            case "bot/task/file/snapshot":
+                return store.snapshot(ctx, String(args.taskId), String(args.exportId));
+            case "bot/task/file/read":
+                return store.read(ctx, {
+                    snapshotId: String(args.snapshotId), digest: String(args.digest),
+                    offset: Number(args.offset), length: Number(args.length),
+                });
+            case "bot/task/file/change":
+                return store.change(ctx, { snapshotId: String(args.snapshotId), action: args.action });
+            default:
+                throw new BotError("capability/unavailable");
+        }
+    }
     async handleRpc(conn, session, frame, livePolicy) {
         try {
             if (session.groupScope && !isBotGroupRpcMethod(frame.method))
@@ -1228,6 +1456,33 @@ export class BotWssServer {
             if (isTaskRpcMethod(frame.method)) {
                 try {
                     const { threadId, ...args } = frame.args;
+                    // Main-topic-only task paths (queue, execute) compare against this Bot user's main topic.
+                    const isMainThread = threadId === botMainThreadId(session.botId, session.accountId);
+                    const tasksViewSupported = session.context.tasksView === true
+                        && session.context.negotiatedCaps.includes(BOT_CAP_TASKS_VIEW);
+                    const taskFilesSupported = tasksViewSupported && this.#options.taskFiles !== undefined
+                        && session.context.taskFiles === true && session.context.negotiatedCaps.includes(BOT_CAP_TASK_FILES);
+                    if (isTaskFileRpcMethod(frame.method) && !taskFilesSupported)
+                        throw new BotError("capability/unavailable");
+                    const taskRefusalSupported = session.context.negotiatedCaps.includes(BOT_CAP_TASK_REFUSAL);
+                    const taskQueueSupported = tasksViewSupported && this.#options.dshTaskQueue === true
+                        && session.context.taskQueue === true && session.context.negotiatedCaps.includes(BOT_CAP_TASK_QUEUE);
+                    const executeSupported = this.#options.dshTaskWrites === true && Boolean(this.#options.dshDispatch)
+                        && session.context.tasksExecute === true && session.context.negotiatedCaps.includes(BOT_CAP_TASKS_EXECUTE);
+                    if (isTaskQueueRpcMethod(frame.method)) {
+                        if (!taskQueueSupported)
+                            throw new BotError("capability/unavailable");
+                        if (frame.method === "bot/task/queue/submit"
+                            && (!executeSupported || !this.#options.createTaskCall || !this.#options.createTaskLookup)) {
+                            throw new BotError("capability/unavailable");
+                        }
+                        if (!isMainThread)
+                            throw new BotError("dsh/target-changed");
+                    }
+                    if ((isTaskViewRpcMethod(frame.method) || (frame.method === "bot/task/context/read" && args.taskId !== undefined))
+                        && !tasksViewSupported) {
+                        throw new BotError("capability/unavailable");
+                    }
                     if (isTaskExecuteRpcMethod(frame.method)) {
                         if (this.#options.dshTaskWrites !== true || !this.#options.dshDispatch
                             || session.context.tasksExecute !== true || !session.context.negotiatedCaps.includes(BOT_CAP_TASKS_EXECUTE)) {
@@ -1265,9 +1520,135 @@ export class BotWssServer {
                     }
                     else {
                         const sources = this.createTaskSources(session, threadId, scope, assertAccess, conn.closedSignal.signal);
-                        value = await this.#ledger.tasks.handle(scope, frame.method, args, sources);
+                        const taskInteractionsSupported = tasksViewSupported
+                            && session.context.taskInteractions === true
+                            && session.context.negotiatedCaps.includes(BOT_CAP_TASK_INTERACTIONS);
+                        const resolveHost = hostId => {
+                            const dispatch = this.#options.dshDispatch;
+                            if (!dispatch || !dispatch.usable(session))
+                                return null;
+                            const settings = this.#ledger.getDshDispatchSettings(session.botId, session.accountId);
+                            if (!settings.enabled)
+                                return null;
+                            const access = this.#admission.checkRuntimeAccess(session);
+                            if (!access.allowed)
+                                return null;
+                            const accountPolicy = this.#admission.getAccountPolicy(access.policy, session.accountId);
+                            if (accountPolicy?.status !== "enabled" || accountPolicy.permissions.dshDispatch !== true)
+                                return null;
+                            const host = accountPolicy.dshHosts?.find(item => item.hostId === hostId);
+                            if (!host)
+                                return null;
+                            if (dispatch.grantEpochForHost(session, hostId) !== host.grantEpoch)
+                                return null;
+                            const hostName = host.displayAlias || host.displayName;
+                            const online = this.#options.isHostOnline?.(hostId, session);
+                            return {
+                                ...(hostName ? { hostName } : {}),
+                                grantEpoch: host.grantEpoch,
+                                switchRevision: settings.revision,
+                                ...(typeof online === "boolean" ? { online } : {}),
+                            };
+                        };
+                        const createPendingReader = this.#options.createTaskPendingReader;
+                        const readPendingHints = taskInteractionsSupported && createPendingReader
+                            ? async (target) => {
+                                assertAccess();
+                                const initialHost = resolveHost(target.hostId);
+                                if (!initialHost)
+                                    throw new BotError("permission/denied");
+                                const hostAuthorize = () => {
+                                    assertAccess();
+                                    const currentHost = resolveHost(target.hostId);
+                                    if (!currentHost
+                                        || currentHost.grantEpoch !== initialHost.grantEpoch
+                                        || currentHost.switchRevision !== initialHost.switchRevision) {
+                                        throw new BotError("permission/denied");
+                                    }
+                                };
+                                const timeoutController = new AbortController();
+                                const timer = setTimeout(() => timeoutController.abort(new DOMException("timeout", "TimeoutError")), 8_000);
+                                timer.unref?.();
+                                const timeoutSignal = AbortSignal.any([conn.closedSignal.signal, timeoutController.signal]);
+                                const runRead = async (signal) => {
+                                    hostAuthorize();
+                                    signal.throwIfAborted();
+                                    const reader = createPendingReader({ session, scope, authorize: hostAuthorize, signal });
+                                    const raw = await reader(target);
+                                    hostAuthorize();
+                                    signal.throwIfAborted();
+                                    if (raw === null)
+                                        return null;
+                                    const parsed = parseBotTaskPendingResponse({
+                                        taskId: target.taskId,
+                                        sessionId: target.sessionId,
+                                        revision: 0,
+                                        hints: raw,
+                                    });
+                                    return parsed ? parsed.hints : null;
+                                };
+                                try {
+                                    return this.#options.dshDispatch
+                                        ? await this.#options.dshDispatch.trackTaskOperation(hostAuthorize, timeoutSignal, runRead)
+                                        : await runRead(timeoutSignal);
+                                }
+                                finally {
+                                    clearTimeout(timer);
+                                }
+                            }
+                            : undefined;
+                        const viewCtx = {
+                            tasksViewSupported,
+                            taskInteractionsSupported,
+                            taskQueueSupported, taskRefusalSupported,
+                            ...(readPendingHints ? { readPendingHints } : {}),
+                            ...(taskFilesSupported ? {
+                                readFiles: (taskId) => this.#options.taskFiles.filesForTask(scope, taskId, resolveHost),
+                            } : {}),
+                            canExecute: this.#options.dshTaskWrites === true
+                                && session.context.tasksExecute === true
+                                && session.context.negotiatedCaps.includes(BOT_CAP_TASKS_EXECUTE),
+                            resolveHost,
+                        };
+                        const statusPath = executeSupported && this.#options.createTaskLookup !== undefined;
+                        if (frame.method === "bot/task/queue/submit" || (frame.method === "bot/task/queue/review" && statusPath)) {
+                            // Host-facing queue steps share the execute fence: a revocation aborts the lookup or send.
+                            const timeoutSignal = AbortSignal.any([conn.closedSignal.signal, AbortSignal.timeout(60_000)]);
+                            value = await this.#options.dshDispatch.trackTaskOperation(assertAccess, timeoutSignal, async (signal) => {
+                                const tracked = this.createTaskSources(session, threadId, scope, assertAccess, signal);
+                                const lookup = this.#options.createTaskLookup({ session, scope, authorize: assertAccess, signal });
+                                if (frame.method === "bot/task/queue/review") {
+                                    return await this.#ledger.commands.reviewQueuedRpc(scope, args, tracked, viewCtx, lookup);
+                                }
+                                const call = this.#options.createTaskCall({ session, scope, authorize: assertAccess, signal });
+                                return await this.#ledger.commands.submitQueued(scope, args, tracked, viewCtx, lookup, call);
+                            });
+                        }
+                        else if (frame.method === "bot/task/queue/review") {
+                            value = await this.#ledger.commands.reviewQueuedRpc(scope, args, sources, viewCtx);
+                        }
+                        else if (isTaskQueueRpcMethod(frame.method)) {
+                            value = await this.#ledger.tasks.queueRpc(scope, frame.method, args, sources, viewCtx);
+                        }
+                        else {
+                            value = isTaskFileRpcMethod(frame.method)
+                                ? await this.handleTaskFileRpc(frame.method, args, {
+                                    session, threadId, scope, revision, assertAccess, resolveHost, signal: conn.closedSignal.signal,
+                                })
+                                : await this.#ledger.tasks.handle(scope, frame.method, args, sources, viewCtx);
+                        }
                     }
                     assertAccess();
+                    // Keep the host proof local. Shape replayed queue receipts for this connection too.
+                    if (isTaskExecuteRpcMethod(frame.method) || frame.method === "bot/task/queue/submit") {
+                        const result = value;
+                        const receipt = frame.method === "bot/task/queue/submit" ? result.receipt : result;
+                        if (receipt && "refusal" in receipt) {
+                            const { refusalDigest: _proof, refusal, ...legacy } = receipt;
+                            const visible = taskRefusalSupported ? { ...legacy, refusal } : legacy;
+                            value = frame.method === "bot/task/queue/submit" ? { ...result, receipt: visible } : visible;
+                        }
+                    }
                     this.sendFrame(conn, { t: "res", id: frame.id, ok: true, value });
                     return;
                 }
@@ -1278,8 +1659,12 @@ export class BotWssServer {
                         throw TASK_RPC_SAFE_MESSAGES.has(error.message) ? new BotError(error.code, error.message) : new BotError(error.code);
                     }
                     const errName = error instanceof Error ? error.name : "";
-                    if (isTaskExecuteRpcMethod(frame.method) && (errName === "TimeoutError" || errName === "AbortError")) {
+                    if ((isTaskExecuteRpcMethod(frame.method) || frame.method === "bot/task/queue/submit"
+                        || frame.method === "bot/task/queue/review") && (errName === "TimeoutError" || errName === "AbortError")) {
                         throw new BotError("dsh/result-unknown");
+                    }
+                    if (isTaskFileRpcMethod(frame.method) && (errName === "TimeoutError" || errName === "AbortError")) {
+                        throw new BotError("dsh/host-offline");
                     }
                     throw new BotError("internal/error");
                 }
@@ -1291,6 +1676,13 @@ export class BotWssServer {
                 (!session.context.negotiatedCaps.includes(BOT_CAP_PERSONAL_SETTINGS) ||
                     this.#admission.getBotConfig(session.botId)?.ownerAccountId !== session.accountId)) {
                 throw new BotError("permission/denied", "Bot settings require the owner and negotiated capability");
+            }
+            if (isBotSpaceRpcMethod(frame.method) || isBotKnowledgeRpcMethod(frame.method)) {
+                const value = await this.handleSpaceRpc(conn, session, frame.method, frame.args);
+                if (!conn.closed && this.#admission.checkRuntimeAccess(session).allowed) {
+                    this.sendFrame(conn, { t: "res", id: frame.id, ok: true, value });
+                }
+                return;
             }
             if (isBotGroupRpcMethod(frame.method)) {
                 const value = await this.handleGroupRpc(conn, session, frame);
@@ -1418,7 +1810,8 @@ export class BotWssServer {
                             ...frame.args,
                             now: this.#now(),
                         });
-                    value = { threads };
+                    // P7: a session without spaces never lists topics bound to a space (titles and summaries stay hidden).
+                    value = { threads: threads.filter(thread => this.topicVisible(session, thread.threadId)) };
                     break;
                 }
                 case "bot/thread/create": {
@@ -1436,6 +1829,7 @@ export class BotWssServer {
                         throw new BotError("capability/unavailable", "threads capability was not negotiated");
                     }
                     const { threadId, ...patch } = frame.args;
+                    this.assertTopicVisible(session, threadId);
                     const thread = this.#engine.updateThread
                         ? await this.#engine.updateThread(session.scope, threadId, patch)
                         : this.#ledger.threads.updateThread(session.botId, session.accountId, threadId, patch, this.#now());
@@ -1446,6 +1840,7 @@ export class BotWssServer {
                     if (!session.context.threadsSummary) {
                         throw new BotError("capability/unavailable", "threads capability was not negotiated");
                     }
+                    this.assertTopicVisible(session, frame.args.threadId);
                     if (this.#engine.clearThread) {
                         value = await this.#engine.clearThread(session.scope, frame.args.threadId);
                     }
@@ -1459,6 +1854,7 @@ export class BotWssServer {
                     if (!session.context.threadsSummary) {
                         throw new BotError("capability/unavailable", "threads capability was not negotiated");
                     }
+                    this.assertTopicVisible(session, frame.args.threadId);
                     if (this.#engine.deleteThread) {
                         await this.#engine.deleteThread(session.scope, frame.args.threadId);
                     }
@@ -1589,7 +1985,8 @@ export class BotWssServer {
                     const historyScope = targetThreadId === session.scope.threadId
                         ? session.scope
                         : { ...session.scope, threadId: targetThreadId };
-                    const page = await this.#engine.listHistory(historyScope, frame.args.cursor, frame.args.limit, frame.args.order);
+                    const historySpaces = this.#options.spaces?.negotiated(session) ? this.#options.spaces : undefined;
+                    const page = await this.#engine.listHistory(historyScope, frame.args.cursor, frame.args.limit, frame.args.order, historySpaces ? { spaceActor: historySpaces.actor(session, targetThreadId) } : undefined);
                     const supportsSources = session.context.turnSources === true;
                     const supportsMemory = session.context.memory?.enabled === true;
                     const supportsThreadSuggest = session.context.negotiatedCaps.includes(BOT_CAP_THREAD_SUGGEST);
@@ -1667,11 +2064,13 @@ export class BotWssServer {
                     const filterThreadId = frame.args.threadId
                         ? this.resolveSessionThreadId(session, frame.args.threadId)
                         : undefined;
-                    value = { schedules: await this.#engine.listSchedules(session.scope, filterThreadId) };
+                    const schedules = await this.#engine.listSchedules(session.scope, filterThreadId);
+                    value = { schedules: schedules.filter(item => this.topicVisible(session, item.threadId)) };
                     break;
                 }
                 case "bot/schedule/create": {
                     const targetThreadId = this.resolveSessionThreadId(session, frame.args.threadId);
+                    this.assertTopicVisible(session, targetThreadId);
                     value = {
                         schedule: await this.#engine.createSchedule(session.scope, {
                             ...frame.args,
@@ -1682,14 +2081,17 @@ export class BotWssServer {
                 }
                 case "bot/schedule/update": {
                     const { scheduleId, ...patch } = frame.args;
+                    this.assertScheduleVisible(session, scheduleId);
                     value = { schedule: await this.#engine.updateSchedule(session.scope, scheduleId, patch) };
                     break;
                 }
                 case "bot/schedule/pause":
+                    this.assertScheduleVisible(session, frame.args.scheduleId);
                     await this.#engine.pauseSchedule(session.scope, frame.args.scheduleId);
                     value = { scheduleId: frame.args.scheduleId, status: "paused" };
                     break;
                 case "bot/schedule/delete":
+                    this.assertScheduleVisible(session, frame.args.scheduleId);
                     await this.#engine.deleteSchedule(session.scope, frame.args.scheduleId);
                     value = { scheduleId: frame.args.scheduleId, deleted: true };
                     break;
@@ -1924,11 +2326,18 @@ export class BotWssServer {
     }
     async rpcTurnSend(conn, session, args, livePerms) {
         const threadId = this.resolveSessionThreadId(session, args.threadId);
+        // P7: only sessions that negotiated spaces may target a space or use a topic bound to one.
+        const spaces = this.#options.spaces?.negotiated(session) ? this.#options.spaces : undefined;
+        if (args.spaceTarget !== undefined && !spaces)
+            throw new BotError("capability/unavailable", "spaces were not negotiated");
+        if (!spaces && this.#ledger.spaces.threadScope(session.botId, session.accountId, threadId))
+            throw scopeDenied();
         const argsDigest = nodeSha256Hex(Buffer.from(botValueCanonicalJson({
             text: args.text,
             threadId,
             attachments: (args.attachments ?? []).map(a => ({ id: a.attachmentId, sha256: a.sha256 })),
             modelOverride: args.modelOverride ?? null,
+            ...(args.spaceTarget !== undefined ? { spaceTarget: args.spaceTarget } : {}),
         }), "utf8"));
         // Dedup / attach if same requestId is already buffered in memory
         const rk = this.reqKey(session.botId, session.accountId, args.requestId);
@@ -2001,8 +2410,34 @@ export class BotWssServer {
             }
         };
         assertAccess();
+        let spaceActor;
+        let spaceTarget;
+        if (spaces) {
+            this.#ledger.threads.resolveOwnedThread(session.botId, session.accountId, threadId, this.#now());
+            spaceActor = spaces.actor(session, threadId);
+            const live = spaceActor();
+            if (!live)
+                throw scopeDenied();
+            if (args.spaceTarget !== undefined) {
+                // The main topic stays general: it is never bound and never opens a temporary context.
+                if (threadId === botMainThreadId(session.botId, session.accountId))
+                    throw scopeDenied("scope/denied: the main topic stays general");
+                // The App's explicit choice: an empty unbound topic takes it as its primary space; otherwise a
+                // space other than the primary one runs in a temporary context keyed by this user message.
+                if (spaces.router.bindable(spaceActor))
+                    spaces.router.bindThread(spaceActor, args.spaceTarget);
+                else if (!spaces.router.allowedSpace(live, args.spaceTarget))
+                    throw scopeDenied();
+                else
+                    spaceTarget = { spaceId: args.spaceTarget, messageId: `user:${turnId}` };
+            }
+            // Fail fast on a bound topic the session may no longer use (the engine re-checks every step).
+            if (!spaceTarget && this.#ledger.spaces.threadScope(session.botId, session.accountId, threadId))
+                spaces.router.route(spaceActor);
+        }
         const tools = await this.resolveTurnTools(session, assertAccess, livePerms);
-        if (session.context.tasks && !args.attachments?.length && this.#options.dshDispatch?.usable(session)) {
+        if (session.context.tasks && !args.attachments?.length && this.#options.dshDispatch?.usable(session)
+            && !spaceTarget && this.#ledger.spaces.threadScope(session.botId, session.accountId, threadId) === null) {
             this.#ledger.rememberTaskInput(this.taskScope(session, threadId), `user:${turnId}`, args.text);
         }
         const iterable = this.#engine.sendTurnStream({
@@ -2016,6 +2451,8 @@ export class BotWssServer {
             signal: controller.signal,
             ...(session.context.negotiatedCaps.includes(BOT_CAP_THREAD_SUGGEST) ? { threadSuggest: true } : {}),
             ...tools,
+            ...(spaceActor ? { spaceActor } : {}),
+            ...(spaceTarget ? { spaceTarget } : {}),
             assertAccess,
         });
         const iterator = iterable[Symbol.asyncIterator]();
@@ -2051,7 +2488,7 @@ export class BotWssServer {
         }
         // Register active turn buffer and retain bounded per-user history
         const liveBuf = firstEvent.type === "started"
-            ? { ...buf, model: firstEvent.model, startedAt: firstEvent.startedAt }
+            ? { ...buf, model: firstEvent.model, startedAt: firstEvent.startedAt, ...(firstEvent.space ? { space: firstEvent.space } : {}) }
             : buf;
         this.registerTurnBuffer(liveBuf);
         // Pump first event and remaining stream in background (detached from WS disconnect)
@@ -2097,6 +2534,7 @@ export class BotWssServer {
                     seq,
                     model: event.model,
                     startedAt: event.startedAt,
+                    ...(event.space !== undefined ? { space: event.space } : {}),
                 };
                 break;
             case "delta":
@@ -2295,9 +2733,7 @@ export class BotWssServer {
         await this.#engine.cancelTurn(session.scope, args.turnId, args.reason);
     }
     rpcTurnSubscribe(conn, session, args) {
-        if (args.threadId) {
-            this.resolveSessionThreadId(session, args.threadId);
-        }
+        const threadId = args.threadId ? this.resolveSessionThreadId(session, args.threadId) : undefined;
         let target;
         if (args.turnId) {
             const candidate = this.#turnsById.get(args.turnId);
@@ -2305,16 +2741,22 @@ export class BotWssServer {
                 if (candidate.botId !== session.botId || candidate.accountId !== session.accountId) {
                     throw new BotError("permission/denied", "cannot subscribe to another user's turn");
                 }
+                // P7: the named topic must be the turn's own, and the turn must be visible to this session.
+                if ((threadId !== undefined && candidate.threadId !== threadId) || !this.turnVisible(session, candidate))
+                    throw scopeDenied();
                 target = candidate;
             }
         }
         else {
-            const ids = this.#turnsByUser.get(this.userKey(session.botId, session.accountId));
-            if (ids && ids.length > 0) {
-                target = this.#turnsById.get(ids[ids.length - 1]);
+            // Latest visible turn, within the named topic when one is given.
+            const ids = this.#turnsByUser.get(this.userKey(session.botId, session.accountId)) ?? [];
+            for (let i = ids.length - 1; i >= 0 && !target; i--) {
+                const candidate = this.#turnsById.get(ids[i]);
+                if (candidate && (threadId === undefined || candidate.threadId === threadId) && this.turnVisible(session, candidate))
+                    target = candidate;
             }
         }
-        const pendingConfirmations = this.#ledger.listPendingConfirmations(session.botId, session.accountId, this.#now()).filter(item => !this.isGroupTurn(item.turnId) && (!isDshWriteTool(item.toolName) || this.canSeeDshHost(session, item.argsPreview.hostId)));
+        const pendingConfirmations = this.visibleConfirmations(session, this.#ledger.listPendingConfirmations(session.botId, session.accountId, this.#now()).filter(item => !this.isGroupTurn(item.turnId) && (!isDshWriteTool(item.toolName) || this.canSeeDshHost(session, item.argsPreview.hostId))));
         if (!target) {
             return {
                 subscribed: true,

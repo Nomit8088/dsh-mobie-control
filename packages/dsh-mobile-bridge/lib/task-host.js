@@ -70,6 +70,8 @@ export class HostCommands {
                 const result = await this.host.submit(command, receipt.requestId, payload, check);
                 if (result.accepted === true)
                     this.journal.record(command, { ...receipt, sessionId: result.sessionId, phase: 'accepted' });
+                else if (result.receipt.refusal)
+                    this.journal.record(command, result.receipt);
             }
         }
         catch {

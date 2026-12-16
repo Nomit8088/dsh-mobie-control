@@ -19,12 +19,15 @@ import { BotNotificationPublisher } from "./notifications.ts";
 import { BotPlatformSync } from "./platform-sync.ts";
 import { BotSkillManager, type BotSkillPlaceholderResolver } from "./skills.ts";
 import { BotWssServer } from "./transport.ts";
+import { BotSpaceRuntime, type SpaceKnowledgePort } from "./space-runtime.ts";
+import { type BotKnowledgeServiceOptions } from "./knowledge-service.ts";
 import type { ConnectorNetworkOptions } from "./connector-http.ts";
 import type { BotActorScope } from "./types.ts";
 export * from "./types.ts";
 export * from "./ee-guard.ts";
 export * from "./egress-proxy.ts";
 export * from "./ledger.ts";
+export * from "./task-files.ts";
 export * from "./config.ts";
 export * from "./model-catalog.ts";
 export * from "./admission.ts";
@@ -44,6 +47,12 @@ export * from "./mail-store.ts";
 export * from "./memory-guard.ts";
 export * from "./memory-store.ts";
 export * from "./thread-store.ts";
+export * from "./space-scope.ts";
+export * from "./space-memory.ts";
+export * from "./space-migration.ts";
+export * from "./space-transfer.ts";
+export * from "./space-service.ts";
+export * from "./space-runtime.ts";
 export * from "./thread-titles.ts";
 export * from "./skill-store.ts";
 export * from "./skills.ts";
@@ -112,6 +121,8 @@ export interface BotRuntimeServerOptions {
     readonly browserToolsProvider?: BotBrowserToolsProvider;
     readonly computerBridge?: ComputerBridgeServer;
     readonly dshDialer?: DshDialer;
+    /** Optional purely synchronous cached host reachability check passed through to BotWssServer (never dials Tailnet). */
+    readonly isHostOnline?: (hostId: string) => boolean | undefined;
     /** Optional Phase 2 extension hook: additional live connector status providers for Prompt Layer 4. */
     readonly connectorStatusProviders?: readonly BotConnectorStatusProvider[];
     /** Optional Phase 2 extension hook: logical path placeholder resolver for read-only Skills (e.g. `{{VAULT_ROOT}}`). */
@@ -143,6 +154,13 @@ export interface BotRuntimeServerOptions {
         phase: string;
         message: string;
     }) => void;
+    /**
+     * P6 knowledge service override (a structural test double). By default the node builds
+     * `BotKnowledgeService` from `config.spaces.knowledge` when that section is enabled.
+     */
+    readonly spaceKnowledge?: SpaceKnowledgePort;
+    /** Trusted fixture injection for the built-in knowledge service (dedicated Notion upstream, Git runner, DNS). */
+    readonly knowledgeService?: Pick<BotKnowledgeServiceOptions, "notionUpstream" | "gitRunner" | "network" | "env" | "log">;
 }
 export interface RunningBotRuntime {
     readonly config: BotRuntimeConfig;
@@ -159,6 +177,8 @@ export interface RunningBotRuntime {
     readonly server: BotWssServer;
     readonly platformSync: BotPlatformSync | null;
     readonly notifications: BotNotificationPublisher | null;
+    /** P6/P7 space runtime; `null` unless `config.spaces.enabled`. */
+    readonly spaces: BotSpaceRuntime | null;
     start(): Promise<{
         host: string;
         port: number;

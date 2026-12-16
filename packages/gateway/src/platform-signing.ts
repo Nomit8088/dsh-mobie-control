@@ -1,4 +1,5 @@
 import { environmentSigningBytes, type EnvironmentPlan, type EnvironmentSigned } from '@dsh-mobile/protocol';
+import { ENVIRONMENT_SETUP_PURPOSE, environmentSetupSigningBytes, type EnvironmentSetupDelivery, type EnvironmentSetupSigned } from '@dsh-mobile/protocol';
 import { createPublicKey, sign, verify } from 'node:crypto';
 import {
   BOT_PERSONAL_COMMAND_LIFETIME_MS, PLATFORM_CHALLENGE_LIFETIME_MS,
@@ -86,6 +87,17 @@ export class PlatformSigning {
       this.selfCheck(key.kid, purpose, payload, now);
       const unsigned = { schemaVersion: 1, issuer: this.store.issuer, kid: key.kid, purpose, payload } as const;
       return { ...unsigned, signature: sign(null, environmentSigningBytes(unsigned), key.privateKey).toString('base64url') };
+    });
+  }
+
+  signEnvironmentSetup(payload: EnvironmentSetupDelivery): EnvironmentSetupSigned {
+    return this.store.transaction(now => {
+      requirePlatform(payload.issuedAt === now);
+      const purpose = ENVIRONMENT_SETUP_PURPOSE;
+      const key = this.trust.signingKey('dsh', now, payload, purpose);
+      this.selfCheck(key.kid, purpose, payload, now);
+      const unsigned = { schemaVersion: 1, issuer: this.store.issuer, kid: key.kid, purpose, payload } as const;
+      return { ...unsigned, signature: sign(null, environmentSetupSigningBytes(unsigned), key.privateKey).toString('base64url') };
     });
   }
 

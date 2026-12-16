@@ -1,4 +1,4 @@
-export type ObsidianVaultErrorCode = "aborted" | "already-exists" | "git-failed" | "git-unavailable" | "invalid-remote" | "invalid-path" | "invalid-note" | "not-connected" | "not-found" | "quota-exceeded" | "unsafe-vault" | "storage-failed";
+export type ObsidianVaultErrorCode = "aborted" | "already-exists" | "git-failed" | "git-unavailable" | "invalid-remote" | "invalid-path" | "invalid-note" | "not-connected" | "not-found" | "quota-exceeded" | "unsafe-vault" | "storage-failed" | "offline" | "authentication-failed";
 export declare class ObsidianVaultError extends Error {
     readonly code: ObsidianVaultErrorCode;
     constructor(code: ObsidianVaultErrorCode);
@@ -26,7 +26,8 @@ export interface ObsidianGitProcess {
 }
 /** Trusted injection for local smart HTTPS Git fixtures. */
 export type ObsidianGitRunner = (command: ObsidianGitProcess) => Promise<ObsidianGitResult>;
-export type ObsidianGitWorkerReply = ObsidianGitResult | "git-failed" | "git-unavailable";
+export type ObsidianGitWorkerReply = ObsidianGitResult | "git-failed" | "git-unavailable" | "offline" | "authentication-failed";
+export declare function classifyGitFailure(args: readonly string[], stderr: string): "offline" | "authentication-failed" | undefined;
 export declare function runObsidianGitProcess(command: ObsidianGitProcess): Promise<ObsidianGitResult>;
 export declare class ObsidianGit {
     #private;

@@ -6,6 +6,7 @@ import {} from "./bot-mail.js";
 import {} from "./bot-mcp.js";
 import {} from "./bot-memory.js";
 import {} from "./bot-skills.js";
+import { checkBotAccountSpacePolicy } from "./bot-spaces.js";
 import {} from "./bot-groups.js";
 import { BOT_GROUP_MAX_BOTS, BOT_GROUP_MAX_TITLE, isBotGroupId } from "./bot-group-base.js";
 import {} from "./bot-threads.js";
@@ -217,6 +218,12 @@ export const BOT_ERROR_DEFINITIONS = {
     "deliverable/not-found": { retryable: false, message: "deliverable not found" },
     "deliverable/forbidden": { retryable: false, message: "deliverable access denied" },
     "deliverable/invalid-range": { retryable: false, message: "deliverable read offset or length invalid" },
+    "file/not-found": { retryable: false, message: "task file snapshot not found" },
+    "file/not-ready": { retryable: false, message: "task file snapshot is not ready" },
+    "file/conflict": { retryable: false, message: "task file source version or digest changed" },
+    "file/too-large": { retryable: false, message: "task file exceeds the snapshot size limit" },
+    "file/type-denied": { retryable: false, message: "task file type is not allowed for snapshots" },
+    "file/quota-exceeded": { retryable: false, message: "task file snapshot quota exceeded" },
     "capability/unavailable": { retryable: false, message: "capability pack is not available on this runtime" },
     "capability/forbidden": { retryable: false, message: "capability is permanently forbidden on bot-runtime" },
     "search/quota-exceeded": { retryable: false, message: "daily search quota exceeded" },
@@ -702,6 +709,7 @@ export const checkBotNodeCapabilitiesReport = v => isPlainRecord(v) && platformE
     ...(Object.hasOwn(v, "obsidianConnector") ? { obsidianConnector: isBool } : {}),
     ...(Object.hasOwn(v, "multiUserGroups") ? { multiUserGroups: isBool } : {}),
     ...(Object.hasOwn(v, "dshDispatch") ? { dshDispatch: isBool } : {}),
+    ...(Object.hasOwn(v, "spaces") ? { spaces: isBool } : {}),
 });
 export const checkBotAccountPermissions = v => isPlainRecord(v) && platformExact(v, {
     search: isBool,
@@ -735,12 +743,16 @@ export const checkBotAccountPolicyEntry = v => {
         ...(Object.hasOwn(v, "dshHosts") ? {
             dshHosts: checkArray(checkBotDshHostSummary, host => host.hostId, BOT_DSH_MAX_HOSTS),
         } : {}),
+        ...(Object.hasOwn(v, "spaces") ? { spaces: checkBotAccountSpacePolicy } : {}),
     })) {
         return false;
     }
     const entry = v;
+    // A space may only bind DSH hosts that the same entry signs for the account.
+    const hosts = new Set((entry.dshHosts ?? []).map(host => host.hostId));
     return (entry.defaultModel === null || entry.allowedModels.includes(entry.defaultModel))
-        && (!entry.dshHosts?.length || (entry.status === "enabled" && entry.permissions.dshDispatch === true));
+        && (!entry.dshHosts?.length || (entry.status === "enabled" && entry.permissions.dshDispatch === true))
+        && (entry.spaces?.items ?? []).every(item => item.resources.every(resource => resource.resourceType !== "dsh-host" || hosts.has(resource.resourceId)));
 };
 export const parseBotModelMetadata = (v) => platformParseData(v, checkBotModelMetadata);
 export const parseBotNodeCapabilitiesReport = (v) => platformParseData(v, checkBotNodeCapabilitiesReport);

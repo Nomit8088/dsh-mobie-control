@@ -30,6 +30,8 @@ export declare class PlatformApi {
     private readonly bots;
     private readonly botPush;
     private readonly environments;
+    private auditSetupDenial;
+    private readonly setup;
     /** Gateway switch `skillLibrary`, personal library mode. Off by default; off keeps every route and response unchanged. */
     private readonly library;
     private readonly routeCheck;

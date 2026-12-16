@@ -1,12 +1,12 @@
 # 独立 Bot 运行时与双轨权限模型架构设计
 
-本文记录独立 Bot 运行时、工作台与 Bot 的权限模型，以及各阶段实现与验收。M0–M4 落地 `/bot/v1` 线协议、`ledger.sqlite`、只读隔离浏览器、Gateway 双轨控制面及零正文推送，并在 Android 提供双形态首页和免 Tailnet 的 Bot 会话。M4.5 增加个人 Bot 自建，账号级治理随后在 Gateway v16 引入。当前 Gateway schema 为 19，增加多人协作群（见 [§16](#16-phase-4b-多人协作群)）。Phase 2 在 Phase 1 基线 `200f7ab` 上接入应用连接器和无人值守只读能力。Phase 3 在 `2c982d9` 上接入 Bot 调度 DSH 主机（见 [§14](#14-phase-3bot-调度-dsh-开发主机)）。真实环境验收见[功能现状](../shared/feature-matrix.md#phase-3-验收状态)。[系统架构](../shared/architecture.md) · [公网平台协议](../shared/platform.md) · [安全与权限](../shared/security.md)
+本文记录独立 Bot 运行时、工作台与 Bot 的权限模型，以及各阶段实现与验收。M0–M4 落地 `/bot/v1` 线协议、`ledger.sqlite`、只读隔离浏览器、Gateway 双轨控制面及零正文推送，并在 Android 提供双形态首页和免 Tailnet 的 Bot 会话。M4.5 增加个人 Bot 自建，账号级治理随后在 Gateway v16 引入。Gateway schema 19 引入多人协作群（见 [§16](#16-phase-4b-多人协作群)）。Phase 2 在 Phase 1 基线 `200f7ab` 上接入应用连接器和无人值守只读能力。Phase 3 在 `2c982d9` 上接入 Bot 调度 DSH 主机（见 [§14](#14-phase-3bot-调度-dsh-开发主机)）。真实环境验收见[功能现状](../shared/feature-matrix.md#phase-3-验收状态)。[系统架构](../shared/architecture.md) · [公网平台协议](../shared/platform.md) · [安全与权限](../shared/security.md)
 
-[受管任务](../shared/protocol.md#受管任务协议)使用独立的私聊状态和短租约。节点只保存来源摘要，按原账号、Bot、话题从 Mastra 回读本人消息。当前未挂载受管执行工具。受管命令仅支持 Node.js 主线程，查询中断后由本人主动核对原命令。直接追加和明确重新确认的区别见[权限与恢复边界](../shared/security.md)。
+[受管任务](../shared/protocol.md#受管任务协议)使用独立的私聊状态和短租约。节点任务记录保存来源标识与摘要，按原账号、Bot、话题从 Mastra 回读本人消息。模型未挂载受管执行工具。受管命令仅支持 Node.js 主线程，查询中断后由本人主动核对原命令。直接追加和明确重新确认的区别见[权限与恢复边界](../shared/security.md)。
 
-节点内部通过 `TaskCommands.status` 查证当前上下文的原命令。调用方提供可信的任务、命令和请求标识，查询回调仅接收命令元数据和请求号。`send` 保留显式发送语义，可能在恢复绑定后继续提交首条消息，禁止用它实现只读入口。当前没有向模型或手机开放该查询。
+节点内部通过 `TaskCommands.status` 查证当前上下文的原命令。调用方提供可信的任务、命令和请求标识，查询回调仅接收命令元数据和请求号。`send` 保留显式发送语义，可能在恢复绑定后继续提交首条消息，禁止用它实现只读入口。本人在任务详情通过 `bot/task/status` 查证原命令，需要协商 `bot/v1/tasks-execute`，不向模型开放。
 
-重复发送遇到已有命令时复用同一查证逻辑。来源适配器须在最后一次异步读取后通过 `matchesSnapshot` 同步验证全部有序原文、限制与目标，缺少能力或返回异步结果时拒绝查证。当前仅在测试来源中实现该能力。首次发送前同样要求同步复核完整原文和目录，不能只检查增量。采用绑定前核对已保存的原命令回执和独立绑定摘要。节点在首次意图事务内保存 `firstCall`。回执投影失败后继续保护上下文，原调用停止后可在事务内转入同一命令的 `statusCheck`。查证不得用旧的 `accepted` 解锁已标记为需要进度证明的消息。已记录的可信回合、阶段和序号构成恢复时的进度下界。独立查证仍可读取在途命令。
+重复发送遇到已有命令时复用同一查证逻辑。来源适配器须在最后一次异步读取后通过 `matchesSnapshot` 同步验证全部有序原文、限制与目标，缺少能力或返回异步结果时拒绝查证。[传输层](../../packages/bot-runtime/src/transport.ts)提供本人消息与目标的同步复核。首次发送前同样要求同步复核完整原文和目录，不能只检查增量。采用绑定前核对已保存的原命令回执和独立绑定摘要。节点在首次意图事务内保存 `firstCall`。回执投影失败后继续保护上下文，原调用停止后可在事务内转入同一命令的 `statusCheck`。查证不得用旧的 `accepted` 解锁已标记为需要进度证明的消息。已记录的可信回合、阶段和序号构成恢复时的进度下界。独立查证仍可读取在途命令。
 
 - **日期**：2026-12-01
 - **适用范围**：新增独立模块 `packages/bot-runtime`（规划为独立第四产品 `bot/vX.Y.Z`），以及 `packages/mobile-protocol`、`packages/gateway`、`apps/mobile`（含 Android 原生公网 WSS 通道增量）的对接；`packages/dsh-mobile-bridge` 保持零改动。
@@ -706,6 +706,33 @@ GitLab、CTeam 和 Obsidian 按账号保存连接，连接成功后默认对该�
 
 [运行时连接服务](../../packages/bot-runtime/src/app-connections.ts) · [模型工具](../../packages/bot-runtime/src/capabilities/app-connections.ts) · [节点配置](../../deploy/bot-runtime/README.md#gitlab-cteam-与-obsidian)
 
+### P6 隔离知识库服务
+
+[节点入口](../../packages/bot-runtime/src/knowledge-node.ts)、[个人连接](../../packages/bot-runtime/src/knowledge-personal.ts)由[知识库服务](../../packages/bot-runtime/src/knowledge-service.ts)装配，节点配置 `spaces.knowledge` 启用后经 `bot/knowledge/*`、路由回合的 `bot_knowledge_search|read` 工具和节点 OAuth 路由对外，默认关闭。下文 Phase 2 的旧库策略仅适用于未登记保护的目标。
+
+- **接线。** 可信会话由[空间运行时](../../packages/bot-runtime/src/space-runtime.ts)从签名策略的 knowledge-library 资源与本地连接状态实时构造，App 管理请求用 `manage:<spaceId>` 会话。Obsidian 库只服务配置中 `accountIds`/`botIds` 列出的主体，签名策略应用后挂载副本，副本清单持久化，重启后回收旧修订目录，撤权时有未推送内容的副本保留为 `held`。Notion 授权绑定发起会话的哈希与浏览器 Cookie，回调只加密暂存令牌，由同一会话的 `connection view` 确认落库，可选 PKCE；令牌、state 与 Cookie 只存密文或散列。真实 Notion 上游尚未实现。
+- [可信会话](../../packages/bot-runtime/src/knowledge-scope.ts)由节点提供原话题实时查询函数。平台、节点、账号、Bot、空间、库、连接、动作及修订必须匹配。策略来源在变更、撤回再授予时须递增修订。凭据和已核验的网络目标由节点注入，不接受模型指定。每节点使用一个注册表，库按绑定分区，复用 Git 索引与限额扫描，不建立共享全文缓存。
+- [限额扫描](../../packages/bot-runtime/src/obsidian-vault-fs.ts)覆盖整个副本。仅在 Git 运行期间，`.git` 内普通文件出现零链接，或 `.git/objects/pack` 直属普通文件出现双链接时，立即复查同一路径。确认已消失或恢复为单链接普通文件才从根重扫一次。持续异常、符号链接及超限仍拒绝，结束后照常检查。见[扫描回归](../../packages/bot-runtime/test/obsidian-vault.test.mjs)。
+- `attach` 先登记旧入口保护，再构造独立副本。登记返回的清理函数交策略监听器持有，撤权时立即调用以中止在途操作并等待释放。清理遇未决内容须保留副本，供本人核对后显式再清理。重启后重新提供可信绑定并成功同步才允许读取。`sync` 仅允许初次克隆和拉取快进。仅能明确归类为离线且授权有效时，允许返回本进程最后验证副本并携带 `stale` 和 `lastSyncedAt`。鉴权失败或未知错误封闭缓存。检索限定笔记目录，正文单次返回上限 24 KiB。
+- 受限回合仅取 `tools()` 返回的读工具，不继承通用 MCP、旧连接或账号级 Skills。个人连接按本人授权根逐页检查，检索只匹配标题。附件、同步块、数据库与外链不展开。模拟上游必须提供覆盖父链、权限和内容的修订与原子条件创建。模板需本人另行确认。没有上游保证时保持关闭。
+
+在仓库根运行 `pnpm --filter @dsh-mobile/bot-runtime build` 后执行 `node --test packages/bot-runtime/test/knowledge-*.test.mjs`。测试使用临时 Git 裸库、合成身份和模拟上游。[主机沉淀夹具](../../packages/bot-runtime/test/knowledge-receipt.test.mjs)只演示精确差异确认与原提交查证。正式接入条件和分工见[知识库设计](../开发设计/Cetus多端智能调度与资源管理/08-知识库与连接器.md)。
+
+### P7 空间路由与记忆隔离
+
+[空间路由](../../packages/bot-runtime/src/space-scope.ts)、[空间记忆](../../packages/bot-runtime/src/space-memory.ts)、[存量分类](../../packages/bot-runtime/src/space-migration.ts)、[跨空间转移](../../packages/bot-runtime/src/space-transfer.ts)和[方法门面](../../packages/bot-runtime/src/space-service.ts)由[空间运行时](../../packages/bot-runtime/src/space-runtime.ts)接入传输层与引擎，节点配置 `spaces.enabled` 默认关闭。策略只取已应用签名策略的 `spaces` 段，与本地 Bot 所有者、连接状态求交；派生缓存键含签名内容摘要与各级修订，策略应用、撤权和登出时清除，并中止授权已失效的在途回合（Mastra 已写入的该回合消息随即删除）。
+
+- **传输。** 会话主体每次调用重查准入、账号状态、权限与租约，`sessionId` 由登录会话、绑定、设备指纹和各级 epoch 散列得到。RPC 按请求话题构造主体；回合主体绑定回合自己的话题。目前所有空间都只给 Bot 所有者私聊，主话题不能绑定。
+- **工具门禁。** 路由到某空间的回合只挂签名资源允许的连接器、MCP 与 DSH 主机，以及本空间知识工具；不挂扩展工具、旧 Obsidian 工具和 Mac 电脑控制，不注入自由文本自定义说明，不暴露私有与 Obsidian 派生 Skill，受管 Skill 仅在绑定了 DSH 主机时出现。已协商会话的未绑定、legacy 与主话题只有通用能力。未协商的旧端保持旧工具集与旧 L1/L2，但看不到、也改不了已绑定话题、计划与回合回放。`bot/task/*` 对已绑定话题暂时一律拒绝。
+- **可信路由。** 节点从当前回合的实时主体、话题绑定和可信策略来源计算空间，不读取模型参数。策略按账号和 Bot 给出空间、修订、是否允许外发及 P6 知识绑定。个人空间只允许 Bot 所有者在私聊中使用，群话题没有空间。话题只能在为空时由本人绑定一次，之后主空间不变。非空的未绑定话题视为旧话题，只提供通用能力。显式指向其他空间时按用户消息另建临时上下文 `ctx_…`，不加载也不写入原话题的 Mastra 历史。路由的 `grant.check()` 在读取前、返回前、注入提示词前和异步写回前复核主体、会话、话题、策略修订与空间修订，失败统一返回 `permission/denied`（消息 `scope/denied`）。`route.knowledge` 是限于本空间绑定的 P6 `KnowledgeSession`。
+- **历史与摘要。** `thread_history_index` 增加 `space_id`、`context_id`，旧行为空即未归类。按空间检索时 FTS 与短词 LIKE 回退都限定同一空间，关闭当前话题限制最多放宽到同一空间。无空间参数的旧检索只读旧行。同一消息 ID 不能改标到其他范围。摘要带 `space_id`，只读写同一空间的摘要。临时上下文以 `ctx_…` 作为索引话题，不计入原话题条数，也不参与自动标题。
+- **记忆。** 空间记忆与全局偏好使用独立表 `space_memories`、`space_global_memories`，旧 L1/L2 表保持原样。路由模式下不读取旧表，故存量记忆默认不检索、不注入。全局偏好须有证据：本轮持久化的用户原话明确要求所有对话生效，此时只保存原话中提出全局要求的那个分句，分句含事实性内容或无法可靠切分时不保存，类别限偏好或规则；或本人在记忆管理中提升。自动提取和模型工具只写入原回合捕获的空间，提取前复核授权，撤权、登出、换号、切换话题或修订变化后不写入。
+- **其他入口。** 路由回合的定时任务工具只列出和修改同一空间话题的计划，临时上下文与未绑定话题不能创建或修改计划，审批卡显示目标空间。定时运行按其话题路由，被拒时跳过并记审计 `space_denied`。已绑定话题的历史恢复每次重新路由，撤权后返回 `permission/denied`。未启用 `spaces` 的节点遇到已绑定话题时拒绝回合、恢复和定时运行，不读取空间摘要。启用后群聊回合只读有证据的全局偏好，不挂载记忆工具，也不读取旧 L1/L2。模型每回合最多写入或删除一项全局偏好，删除同样需要本轮原话证据。
+- **存量分类。** 本人按批把旧 L1/L2 移入某空间或提升为全局，整批原子执行，同一 `batchId` 同参幂等、异参拒绝。撤回恢复原行，被改动过则拒绝。批次前可用 `ledger.backupTo` 生成一致副本。不做自动归类，预览只给本人。
+- **跨空间转移。** 源空间允许外发且本人在私聊中才生成预览。候选只取所选消息或其中的原文片段，先去除不可见与变体字符并做 NFKC 规范化，再去除代码、单行 SQL、网址、主机（含无点内部主机名）、地址、邮箱、电话、凭据值、长编码串和标识符。脱敏不可能完备，本人确认预览是最终关口。摘要绑定预览字节、两端空间、目标库与根页、源消息、各级修订和有效期。确认单次有效；拒绝、取消、过期、目标或修订变化、重放都不产生可用引用。写入器只收到预览文本。
+
+验证在仓库根运行 `pnpm --filter @dsh-mobile/bot-runtime build` 后执行 `node --test packages/bot-runtime/test/p7-*.test.mjs packages/bot-runtime/test/knowledge-*.test.mjs`，跨端演示为 `node --test tools/bridge-probe/p67-spaces-e2e.test.mjs`（回环 Gateway、真实节点与 App store）。全部使用合成身份、临时 SQLite、脚本模型、模拟 Notion 和临时 Git 裸库。
+
 ### 13.2 Obsidian Vault 与 Skills
 
 Vault 副本按账号隔离。节点在连接、按需读取或手动同步时验证目标，固定 DNS 地址并保留 HTTPS 证书和主机名校验。Git 子命令经独立编译 worker 直接调用 `execFile`，参数固定并设 `shell: false`。节点只同步指定分支，更新仅允许快进，推送不强制覆盖，分叉或本地未结算变更按冲突处理。运行时对 Git 子进程、同步和文件体积均设限。路径使用相对 Vault 根的 Markdown 逻辑路径，Skill 的 `{{VAULT_ROOT}}` 展开为 `vault:/`。运行时拒绝宿主机绝对路径、路径穿越、符号链接和受保护目录中的笔记写入，包括配置的 Skills 目录与根目录下的 `skills`。
@@ -748,6 +775,19 @@ Bot 只负责理解需求、整理上下文和调度。修改代码、运行测�
 ### 14.4 传输
 
 `direct` 与 `relay` 两种模式共用 `DshSocket` 文本帧接口，部署配置见[节点部署](../../deploy/bot-runtime/README.md#dsh-开发主机调度可选)。`relay` 沿用[电脑控制](mac-computer.md)已验证的回环反向连接方式：Colima `vz` 容器无法直连 Tailnet，因此由宿主机中继进程主动连入容器回环端口，再代为建立带 pin 校验的 TLS 连接。
+
+### 节点离线队列
+
+P5 队列由 [TaskQueue](../../packages/bot-runtime/src/task-queue.ts) 实现，经 [TaskService](../../packages/bot-runtime/src/task-service.ts) 接入 P4 任务事件流，App 入口见[共享协议](../shared/protocol.md#节点暂存p5)。节点配置 `dshDispatch.taskQueue`（默认 `false`）开启后才协商 `bot/v1/task-queue` 和 `context.taskQueue`。只用于已确认且有原会话的本人私聊任务。可信调用方提供 `TaskSources` 及同步 `matchesLocal`：离线时核对本地授权目标与持久消息，复联时再核对新目录及 `matchesSnapshot`。生产来源的 `matchesLocal` 逐条比对已登记原文摘要，目标须通过 `BotDshDispatch.matchesAuthorizedTarget`。队列不能延长 P3 原确认有效期，没有后台消费者、自动派发或自动重试。
+
+- **暂存与修订。** `stage` 只引用本人在原话题已发送的普通消息，绑定任务、上下文、目标、原命令和内容摘要。正式提问答复、审批回复、带 `replyTo`、`supersedes` 或选择项的消息，以及已在任何任务上下文或其他暂存项中使用的消息都被拒绝。暂存后该消息若被其他上下文使用，该项显示 `context-changed`，提交时消耗事务再次核对并以 `dsh/target-changed` 拒绝，领取不被消耗。每个任务最多 100 项。`edit`、`withdraw` 按 `queueRevision` 改变未过期的 `staged`，每次写入生成新修订和来源键。同一主体的 `operationId` 与入参摘要去重：暂存、编辑、撤回重放返回当前版本，提交重放返回原结果，同号异参返回 `turn/request-id-conflict`。过期按读写惰性结算，`expireDue()` 供维护调用但不投影事件。
+- **单一事件流。** 每条队列事实对应一个 `queue_item_updated` 任务事件，按事实 `sourceKey` 经 `appendDedupedEvent` 的去重行写入，去重行跨事件裁剪保留。事实在队列事务提交后，另开 `BEGIN IMMEDIATE` 投影，不嵌套事务，事务内外两次检查访问权限。进度记在 `task_records` 的 `queueWatermark` 行，保存最后一条已投影事实的 rowid 与 `sourceKey`；该事实缺失或来源键不符（如表重建、`VACUUM` 重排）时从头扫描，去重行保证仍只出现一次。每次读取对每个任务最多投影 8 轮、每轮 128 条。`bot/task/get|events|list` 与队列方法读取时补齐，因此“事实已提交、事件未写入”的崩溃和升级前的旧事实在下次授权读取时各补一次。撤权时拒绝投影，复权后再补。事件只带 `itemId`、`ordinal`、`queueRevision`、`queueState`、投影时的任务修订 `revision`、锚定的上下文字段和固定摘要，不含原文或路径。未协商队列能力的会话看不到这些事件，游标照常越过。
+- **复核与提交。** `review` 在执行通道可用时经 [reviewQueuedRpc](../../packages/bot-runtime/src/task-command.ts) 只读查询前序原命令，再给出原因，不发送。`submit` 只由本人显式调用：先复核，只有原因为 `confirm`（前序已证实完成或没有前序，且目标空闲）时才领取；领取与一次上下文追加在同一事务中消耗，新事实 `submitted` 记录新消息命令的 `commandId`，随后走 P3 `TaskCommands.send`。`submitted` 只表示节点已消耗领取。宿主给出有效的[资源拒绝证明](../shared/protocol.md#主机资源拒绝回执p5)时，该命令显示未执行。受理后丢包或缺少可信结果时保留 `submitted`，由本人查证原命令。两种情况均不重新领取或重发。领取后中断可用同一 `operationId` 或当前领取修订继续，未消耗的领取可以撤回。已提交的项在后续追加替换上下文后再次提交，只返回已结算项，不发送、不附回执。
+- **撤权与终态。** 主机未授权、任务非授权态、授权或会话缺失、过期或会话绑定已转移时，暂存项原因为 `revoked`：只能列出和撤回，复核与提交不发起网络调用。主机授权不符时暂存、编辑、复核和提交返回 `permission/denied`。撤回、过期和已提交不会因重放、裁剪、乱序或旧客户端分页回到暂存。
+- **停止。** `pause` 要求原账本为对应回合的 `running`，记录停止未送达。该记录只在原回合没有终态回执时阻止后续写入，旧回合的停止不影响新回合。
+- **限制。** 提交一项后任务修订变化，同任务其他暂存项变为 `context-changed`，只能撤回，尚无重新锚定。消息已被占用和超出条数都返回 `protocol/args-invalid`。追加的消息导致任务需重新确认时，该项保持 `submitted`，发送失败直至本人重新确认。
+
+字段语义：`ordinal` 是任务内顺序，`queueRevision` 是单项修订，任务事件 `seq` 由节点统一分配，宿主 `sourceSeq` 和 `turnId` 经 `commandId` 对应的任务命令视图表达，`operationId` 用于请求幂等。回归见[队列测试](../../packages/bot-runtime/test/p456-queue.test.mjs)、[传输测试](../../packages/bot-runtime/test/p456-transport.test.mjs)、[演示](../../packages/bot-runtime/test/p456-queue-demo.test.mjs)及 P5 [强停测试](../../packages/bot-runtime/test/p5-crash.test.mjs)。控制器、策略签名、短租约、收件箱及并发调度仍只在测试内模拟。
 
 ## 15. Phase 4a 单账号 Bot 群聊
 

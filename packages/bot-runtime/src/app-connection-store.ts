@@ -30,8 +30,49 @@ export class BotAppConnectionStore {
     db.exec(`CREATE TABLE IF NOT EXISTS app_connector_cleanup (
       account_id TEXT NOT NULL, target TEXT NOT NULL, PRIMARY KEY (account_id, target)
     ) STRICT`);
+    db.exec(`CREATE TABLE IF NOT EXISTS knowledge_git_protection (repository TEXT PRIMARY KEY) STRICT;
+      CREATE TABLE IF NOT EXISTS knowledge_git_legacy (
+        account_id TEXT NOT NULL, revision INTEGER NOT NULL, sealed TEXT NOT NULL, PRIMARY KEY (account_id, revision)
+      ) STRICT`);
     for (const table of Object.values(tables)) {
       db.exec(`CREATE TABLE IF NOT EXISTS ${table} (account_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, sealed TEXT) STRICT`);
+    }
+  }
+
+  protectRepository(repository: string): void {
+    this.db.prepare("INSERT OR IGNORE INTO knowledge_git_protection VALUES (?)").run(repository);
+  }
+
+  protectedRepository(repository: string): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM knowledge_git_protection WHERE repository = ?").get(repository));
+  }
+
+  hasProtectedRepositories(): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM knowledge_git_protection LIMIT 1").get());
+  }
+
+  isArchivedObsidian(accountId: string): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM knowledge_git_legacy a JOIN obsidian_connections c
+      ON c.account_id = a.account_id AND c.revision = a.revision + 1 WHERE c.account_id = ? AND c.sealed IS NULL`).get(accountId));
+  }
+
+  obsidianAccounts(): string[] {
+    return this.db.prepare("SELECT account_id FROM obsidian_connections WHERE sealed IS NOT NULL").all()
+      .map(row => String(row.account_id));
+  }
+
+  archiveObsidian(accountId: string, scope: string, key: Uint8Array, revision: number, metadata: object): void {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      // Keep the previous policy and source encrypted, without retaining a working legacy credential.
+      this.write("obsidian", accountId, scope, key, revision, metadata);
+      this.db.prepare(`INSERT INTO knowledge_git_legacy SELECT account_id, revision, sealed FROM obsidian_connections
+        WHERE account_id = ?`).run(accountId);
+      this.clear("obsidian", accountId);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
     }
   }
 

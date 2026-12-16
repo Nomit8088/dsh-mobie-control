@@ -126,13 +126,23 @@ export interface CachedBotSummary {
   readonly lastMessageAt?: number;
 }
 
+/** P7: a space whose content a cached topic holds, with the space policy revision it was seen under (`0` = unknown). */
+export interface CachedBotThreadSpace {
+  readonly spaceId: string;
+  readonly revision: number;
+}
+
 interface StoredBotEntry extends CachedBotSummary {
   readonly scopeKey: string;
   readonly registrationId: string;
   readonly registrationEpoch: number;
   readonly history: CachedBotHistory | null;
+  /** Topic the cached `history` belongs to (the main topic), when known. */
+  readonly historyThreadId?: string;
   readonly pendingTurn?: CachedBotPendingTurn;
   readonly threads?: CachedBotThreadsState;
+  /** P7: spaces (primary and temporary) whose content each cached topic holds; retired with the space. */
+  readonly threadSpaces?: Readonly<Record<string, readonly CachedBotThreadSpace[]>>;
 }
 
 export interface BotCacheSnapshot {
@@ -393,6 +403,27 @@ function projectThreads(
   };
 }
 
+const MAX_SPACES_PER_THREAD = 8;
+const CACHE_ID_RE = /^[\w.:@+-]{1,256}$/;
+
+function parseThreadSpaces(value: unknown): Readonly<Record<string, readonly CachedBotThreadSpace[]>> | null {
+  const rec = record(value);
+  if (!rec) return null;
+  const out: Record<string, CachedBotThreadSpace[]> = {};
+  for (const [threadId, list] of Object.entries(rec).slice(0, BOT_CACHE_LIMITS.maxThreadsPerBot + 1)) {
+    if (!CACHE_ID_RE.test(threadId) || !Array.isArray(list)) return null;
+    const spaces: CachedBotThreadSpace[] = [];
+    for (const item of list.slice(0, MAX_SPACES_PER_THREAD)) {
+      const row = record(item);
+      if (!row || typeof row.spaceId !== "string" || !CACHE_ID_RE.test(row.spaceId)
+        || typeof row.revision !== "number" || !Number.isSafeInteger(row.revision) || row.revision < 0) return null;
+      spaces.push({ spaceId: row.spaceId, revision: row.revision });
+    }
+    if (spaces.length > 0) out[threadId] = spaces;
+  }
+  return out;
+}
+
 function parseStoredEntry(value: unknown, owner: BotCacheSessionOwner): StoredBotEntry | null {
   const row = record(value);
   if (!row || owner.platformId === null) return null;
@@ -473,6 +504,17 @@ function parseStoredEntry(value: unknown, owner: BotCacheSessionOwner): StoredBo
     }
   }
 
+  // A space record that cannot be read fails closed: drop the space-scoped content it guarded.
+  let threadSpaces: Readonly<Record<string, readonly CachedBotThreadSpace[]>> | null = null;
+  if (row.threadSpaces !== undefined) {
+    threadSpaces = parseThreadSpaces(row.threadSpaces);
+    if (!threadSpaces) {
+      history = null;
+      threads = null;
+    }
+  }
+  const historyThreadId = typeof row.historyThreadId === "string" && CACHE_ID_RE.test(row.historyThreadId) ? row.historyThreadId : undefined;
+
   return {
     scopeKey: expectedScopeKey,
     registrationId: row.registrationId,
@@ -489,8 +531,10 @@ function parseStoredEntry(value: unknown, owner: BotCacheSessionOwner): StoredBo
     allowedModels,
     updatedAt: row.updatedAt,
     history,
+    ...(historyThreadId && history ? { historyThreadId } : {}),
     ...(pendingTurn ? { pendingTurn } : {}),
     ...(threads ? { threads } : {}),
+    ...(threadSpaces && Object.keys(threadSpaces).length > 0 ? { threadSpaces } : {}),
   };
 }
 
@@ -747,7 +791,9 @@ export class BotCache {
         allowedModels: [...item.bot.allowedModels],
         updatedAt: now,
         history,
+        ...(prev?.scopeKey === scopeKey && prev.historyThreadId && history ? { historyThreadId: prev.historyThreadId } : {}),
         ...(prev?.scopeKey === scopeKey && prev.pendingTurn ? { pendingTurn: prev.pendingTurn } : {}),
+        ...(prev?.scopeKey === scopeKey && prev.threadSpaces ? { threadSpaces: prev.threadSpaces } : {}),
       });
     }
     const groups = this.groups.filter(entry => sameGroupGrants(entry.memberGrants, groupMemberGrants(entry.summary, items)));
@@ -804,6 +850,7 @@ export class BotCache {
       readonly capabilityPacks?: readonly BotCapabilityPack[];
       readonly allowedModels?: readonly string[];
     },
+    threadId?: string,
   ): void {
     const owner = this.owner;
     const reg = this.registration;
@@ -825,9 +872,10 @@ export class BotCache {
     const history = projectMessages(items, now, partial);
     const idx = this.entries.findIndex(e => e.nodeId === scope.nodeId && e.botId === scope.botId);
     const existing = idx >= 0 ? this.entries[idx]! : null;
+    const historyThread = threadId && CACHE_ID_RE.test(threadId) ? { historyThreadId: threadId } : {};
     const entry: StoredBotEntry =
       existing && existing.scopeKey === expectedKey
-        ? { ...existing, updatedAt: now, history }
+        ? { ...existing, updatedAt: now, history, ...historyThread }
         : {
             scopeKey: expectedKey,
             registrationId: scope.registrationId,
@@ -844,6 +892,7 @@ export class BotCache {
             allowedModels: summaryFallback?.allowedModels ? [...summaryFallback.allowedModels] : existing?.allowedModels ?? [],
             updatedAt: now,
             history,
+            ...historyThread,
           };
     const next = idx >= 0
       ? this.entries.map((row, i) => (i === idx ? entry : row))
@@ -968,6 +1017,94 @@ export class BotCache {
     return entry.threads;
   }
 
+  /**
+   * P7: remember that a cached topic holds content of `spaceId` (primary or temporary route reported by the node).
+   * Only for the exact scope tuple of an existing entry.
+   */
+  recordThreadSpace(scope: BotCacheScopeTuple, threadId: string, spaceId: string, revision: number): void {
+    if (!CACHE_ID_RE.test(threadId) || !CACHE_ID_RE.test(spaceId) || !Number.isSafeInteger(revision) || revision < 0) return;
+    const key = botCacheScopeKey(scope);
+    const entry = this.entries.find(e => e.scopeKey === key);
+    if (!entry) return;
+    const current = entry.threadSpaces?.[threadId] ?? [];
+    const prior = current.find(item => item.spaceId === spaceId);
+    if (prior && prior.revision === revision) return;
+    const list = [{ spaceId, revision: Math.max(revision, prior?.revision ?? 0) }, ...current.filter(item => item.spaceId !== spaceId)]
+      .slice(0, MAX_SPACES_PER_THREAD);
+    const all = { ...(entry.threadSpaces ?? {}), [threadId]: list };
+    const keys = Object.keys(all);
+    for (const extra of keys.slice(0, Math.max(0, keys.length - (BOT_CACHE_LIMITS.maxThreadsPerBot + 1)))) delete all[extra];
+    this.commit(this.entries.map(e => (e === entry ? { ...entry, threadSpaces: all } : e)));
+  }
+
+  /** P7: per-topic space records of one Bot (empty when none). */
+  getThreadSpaces(nodeId: string, botId: string): Readonly<Record<string, readonly CachedBotThreadSpace[]>> {
+    return this.entries.find(e => e.nodeId === nodeId && e.botId === botId)?.threadSpaces ?? {};
+  }
+
+  /**
+   * P7: retire the cached content of the given topics (history of that topic, its title in the topic list and its
+   * space records), e.g. after `permission/denied` on the topic or when one of its spaces was revoked.
+   */
+  retireThreads(nodeId: string, botId: string, threadIds: readonly string[]): void {
+    if (threadIds.length === 0) return;
+    const retired = new Set(threadIds);
+    const entry = this.entries.find(e => e.nodeId === nodeId && e.botId === botId);
+    if (!entry) return;
+    const mainId = entry.historyThreadId ?? entry.threads?.threads.find(thread => thread.isMain)?.threadId;
+    const dropHistory = entry.history !== null && (mainId === undefined || retired.has(mainId));
+    const threadSpaces = Object.fromEntries(Object.entries(entry.threadSpaces ?? {}).filter(([id]) => !retired.has(id)));
+    const keptThreads = entry.threads?.threads.filter(thread => !retired.has(thread.threadId)) ?? [];
+    const { threads: _threads, threadSpaces: _spaces, historyThreadId: _main, pendingTurn: _pending, ...rest } = entry;
+    const next: StoredBotEntry = {
+      ...rest,
+      history: dropHistory ? null : entry.history,
+      ...(!dropHistory && entry.historyThreadId ? { historyThreadId: entry.historyThreadId } : {}),
+      ...(!dropHistory && entry.pendingTurn ? { pendingTurn: entry.pendingTurn } : {}),
+      ...(entry.threads && keptThreads.length > 0 ? {
+        threads: {
+          savedAt: entry.threads.savedAt,
+          ...(entry.threads.activeThreadId && !retired.has(entry.threads.activeThreadId) ? { activeThreadId: entry.threads.activeThreadId } : {}),
+          threads: keptThreads,
+        },
+      } : {}),
+      ...(Object.keys(threadSpaces).length > 0 ? { threadSpaces } : {}),
+    };
+    const changed = dropHistory || keptThreads.length !== (entry.threads?.threads.length ?? 0)
+      || Object.keys(threadSpaces).length !== Object.keys(entry.threadSpaces ?? {}).length;
+    if (changed) this.commit(this.entries.map(e => (e === entry ? next : e)));
+  }
+
+  /**
+   * P7: reconcile the space records with a live space list. A topic whose recorded space disappeared or changed its
+   * policy revision is retired; unknown revisions (`0`) adopt the listed revision. Returns the retired topic IDs.
+   */
+  reconcileThreadSpaces(nodeId: string, botId: string, items: readonly { readonly spaceId: string; readonly revision: number }[]): readonly string[] {
+    const entry = this.entries.find(e => e.nodeId === nodeId && e.botId === botId);
+    if (!entry?.threadSpaces) return [];
+    const revisions = new Map(items.map(item => [item.spaceId, item.revision]));
+    const retired: string[] = [];
+    const adopted: Record<string, CachedBotThreadSpace[]> = {};
+    let adoptedAny = false;
+    for (const [threadId, list] of Object.entries(entry.threadSpaces)) {
+      if (list.some(item => !revisions.has(item.spaceId) || (item.revision !== 0 && item.revision !== revisions.get(item.spaceId)))) {
+        retired.push(threadId);
+        continue;
+      }
+      adopted[threadId] = list.map(item => {
+        if (item.revision !== 0) return item;
+        adoptedAny = true;
+        return { spaceId: item.spaceId, revision: revisions.get(item.spaceId)! };
+      });
+    }
+    if (retired.length > 0) {
+      this.retireThreads(nodeId, botId, retired);
+    } else if (adoptedAny) {
+      this.commit(this.entries.map(e => (e === entry ? { ...entry, threadSpaces: adopted } : e)));
+    }
+    return retired;
+  }
+
   /** Immediately retire one Bot's cached summary & history (e.g. on `bot/access/revoked` or `permission/denied`). */
   retireBot(nodeId: string, botId: string, retireGroups = true): void {
     const filtered = this.entries.filter(e => !(e.nodeId === nodeId && e.botId === botId));
@@ -983,7 +1120,8 @@ export class BotCache {
     this.entries = entries;
     this.groups = groups;
     this.snapshot = {
-      bots: entries.map(({ scopeKey: _k, registrationId: _r, registrationEpoch: _e, history, pendingTurn: _p, threads: _t, ...summary }) => ({
+      bots: entries.map(({ scopeKey: _k, registrationId: _r, registrationEpoch: _e, history, pendingTurn: _p, threads: _t,
+        threadSpaces: _s, historyThreadId: _h, ...summary }) => ({
         ...summary,
         ...projectLatestMessagePreview(history?.messages),
       })),

@@ -118,12 +118,14 @@ export async function recoverVault(paths) {
         await rm(paths.backup, { recursive: true, force: true });
     return active || backup;
 }
-export async function publishVault(paths, hadActive, signal) {
+export async function publishVault(paths, hadActive, signal, check) {
     checkObsidianAbort(signal);
+    check?.();
     if (hadActive)
         await rename(paths.root, paths.backup);
     try {
         checkObsidianAbort(signal);
+        check?.();
         await rename(paths.stage, paths.root);
     }
     catch (error) {
@@ -243,8 +245,17 @@ export async function measureVault(root, limit, signal, changing = false) {
                     pending.push({ path, depth: directory.depth + 1 });
                 else if (stats?.isFile() && stats.nlink === 1)
                     bytes += stats.size;
-                else
+                else {
+                    // Git replaces metadata and publishes pack files via link/unlink. Only
+                    // restart once after confirming the transition, recounting every entry.
+                    if (changing === "git" && stats?.isFile() && ((stats.nlink === 0 && path.startsWith(join(root, ".git") + "/")) ||
+                        (stats.nlink === 2 && directory.path === join(root, ".git", "objects", "pack")))) {
+                        const current = await maybeLstat(path);
+                        if (!current || (current.isFile() && current.nlink === 1))
+                            return measureVault(root, limit, signal, true);
+                    }
                     throw new ObsidianVaultError("unsafe-vault");
+                }
                 if (bytes > limit)
                     throw new ObsidianVaultError("quota-exceeded");
             }

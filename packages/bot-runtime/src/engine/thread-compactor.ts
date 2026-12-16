@@ -124,9 +124,16 @@ export async function prepareThreadHotContext(params: {
   readonly threadStore: BotThreadStore;
   readonly options: ThreadCompactorOptions;
   readonly now?: number;
+  /**
+   * P7 owning space of this topic. Messages are indexed with `{spaceId, contextId: threadId}` and only
+   * a summary of the same space is read or written. `spaceId: null` keeps a legacy topic unclassified
+   * and ignores space summaries. Omit on nodes that do not route spaces.
+   */
+  readonly space?: { readonly spaceId: string | null };
 }): Promise<ThreadCompactionResult> {
-  const { botId, accountId, threadId, allMessages, threadStore, options } = params;
+  const { botId, accountId, threadId, allMessages, threadStore, options, space } = params;
   const now = params.now ?? Date.now();
+  const spaceId = space?.spaceId ?? null;
 
   // Keep verbatim FTS5 search index in sync with persisted messages
   if (allMessages.length > 0) {
@@ -141,10 +148,11 @@ export async function prepareThreadHotContext(params: {
         createdAt: m.createdAt,
       })),
       now,
+      spaceId ? { spaceId, contextId: threadId } : undefined,
     );
   }
 
-  const existing = threadStore.getSummary(botId, accountId, threadId);
+  const existing = space ? threadStore.getSummary(botId, accountId, threadId, { spaceId }) : threadStore.getSummary(botId, accountId, threadId);
   const coveredSet = new Set<string>(existing?.coveredMessageIds ?? []);
   const hotMessages = allMessages.filter(m => !coveredSet.has(m.id));
   const hotTokens = hotMessages.reduce((sum, m) => sum + estimateTextTokens(m.text) + 8, 0);
@@ -195,7 +203,7 @@ export async function prepareThreadHotContext(params: {
     ...toCondense.map(m => m.createdAt),
   );
 
-  const saved = threadStore.upsertSummary({
+  const upserted = threadStore.upsertSummary({
     threadId,
     botId,
     accountId,
@@ -203,7 +211,10 @@ export async function prepareThreadHotContext(params: {
     coveredMessageIds: [...coveredSet],
     coveredUntilTs: latestCoveredTs,
     now,
+    ...(spaceId ? { spaceId } : {}),
   });
+  // Read back through the same space filter, so a routed topic gets its own summary for this turn.
+  const saved = space ? threadStore.getSummary(botId, accountId, threadId, { spaceId }) : upserted;
 
   const remainingHot = hotMessages.slice(splitCount);
   const finalHotTokens = remainingHot.reduce((sum, m) => sum + estimateTextTokens(m.text) + 8, 0);

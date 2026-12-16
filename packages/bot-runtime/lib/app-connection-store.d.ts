@@ -17,6 +17,12 @@ export interface ConnectionRecord<T> {
 export declare class BotAppConnectionStore {
     private readonly db;
     constructor(db: DatabaseSync);
+    protectRepository(repository: string): void;
+    protectedRepository(repository: string): boolean;
+    hasProtectedRepositories(): boolean;
+    isArchivedObsidian(accountId: string): boolean;
+    obsidianAccounts(): string[];
+    archiveObsidian(accountId: string, scope: string, key: Uint8Array, revision: number, metadata: object): void;
     queueCleanup(accountId: string, target: ConnectorCleanupTarget): void;
     pendingCleanups(accountId?: string): readonly ConnectorCleanup[];
     finishCleanup(accountId: string, target: ConnectorCleanupTarget): void;

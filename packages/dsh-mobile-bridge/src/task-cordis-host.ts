@@ -27,13 +27,19 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { BridgeError } from "@dsh-mobile/protocol";
-import { TaskJournal, taskHash, type TaskCommand, type TaskReceipt } from "@dsh-mobile/protocol/task-journal";
+import { TaskJournal, taskHash, taskRefusal, type TaskCommand, type TaskReceipt } from "@dsh-mobile/protocol/task-journal";
 import type { BotDshRequestScope } from "./bot-dsh-transport.ts";
 import { HostCommands, type HostCommandAdapter, type TaskAction } from "./task-host.ts";
+import type { TaskResource, TaskResourceClaim, TaskResourceClaims } from "./task-resource-claims.ts";
 import type { WorkspaceRegistryLike } from "./workspaces.ts";
 
 export const DEFAULT_CORDIS_TASK_LEASE_WINDOW_MS = 35_000;
 export const MAX_CORDIS_TASK_LEASE_TTL_MS = 60_000;
+/**
+ * How long a task session stays readable for `/mobile/bot-v2` read methods after its last recorded activity
+ * (the newest bind/submit `expiresAt`). Revocation, tombstones and grant rotation end reads immediately.
+ */
+export const TASK_READ_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 export const ALL_TASK_ACTIONS: readonly TaskAction[] = ["discuss", "inspect", "test", "writeCode", "publishMR"];
 
 const SCOPE_FIELDS = ["platformId", "accountId", "nodeId", "botId", "spaceId"] as const;
@@ -183,6 +189,66 @@ export type CordisGrantState =
   | { readonly state: "revoked" }
   | { readonly state: "unavailable" };
 
+/** Result of {@link CordisTaskHost.taskSessionReadState}. */
+export type TaskSessionReadState = "readable" | "denied" | "gone" | "unavailable";
+
+type ClaimAcquireResult = ReturnType<TaskResourceClaims["acquire"]>;
+type ClaimBlocked = Exclude<ClaimAcquireResult, { state: "acquired" }>;
+
+/**
+ * Trusted host configuration (never RPC data) that makes `submit` take an exclusive host-wide resource claim before
+ * any op row, lease or prompt. Omitted by default: without it the host behaves exactly as before.
+ */
+export interface CordisTaskResourceClaims {
+  /** Durable host-wide ledger shared by every process on this host. The caller owns and closes it. */
+  readonly ledger: Pick<TaskResourceClaims, "acquire" | "release" | "active">;
+  /**
+   * Every directory, file, port, service and dependency the exact command may touch, from host-side configuration.
+   * `null` (or a throw) means the inventory is unknown, so the submit is refused.
+   */
+  resourcesFor(
+    command: TaskCommand,
+    target: { readonly hostId: string; readonly workspaceId: string; readonly sessionId: string },
+  ): readonly TaskResource[] | null;
+}
+
+/** @deprecated Only for callers of the older adapter. A thrown error never proves non-execution. */
+export class TaskResourcesBlockedError extends Error {
+  readonly state: ClaimBlocked["state"];
+  readonly reason: ClaimBlocked["reason"];
+  readonly kind?: TaskResource["kind"];
+  constructor(blocked: ClaimBlocked) {
+    super(`task resources ${blocked.state}: ${blocked.reason}${blocked.kind ? `/${blocked.kind}` : ""}`);
+    this.name = "TaskResourcesBlockedError";
+    this.state = blocked.state;
+    this.reason = blocked.reason;
+    if (blocked.kind) this.kind = blocked.kind;
+  }
+}
+
+interface ClaimIntent {
+  command: TaskCommand;
+  requestId: string;
+  intentId: string;
+  owner: string;
+  workspace: string;
+  sessionId: string;
+  grantEpoch: number;
+  expiresAt: number;
+  actions: readonly TaskAction[];
+}
+
+/** Diagnostic projection of one persisted claim row (no paths). */
+export interface CordisResourceClaimRecord {
+  commandId: string;
+  requestId: string;
+  sessionId: string;
+  state: "acquiring" | "held" | "refused" | "released";
+  releasable: boolean;
+  claimId?: string;
+  reason?: string;
+}
+
 export interface CordisTaskHostOptions {
   tools?: { guard?(fn: (exec: { name: string; agent?: { session: TaskSessionLike } }) => string | undefined): () => void };
   /** Absolute path to the durable SQLite database (`<dataDir>/task-host.sqlite`). */
@@ -231,6 +297,8 @@ export interface CordisTaskHostOptions {
   onError?: (phase: string, sessionId: string | null, error: unknown) => void;
   /** Optional recovery hook for deterministic crash-point testing (`recover.intent`, `recover.physical`). */
   onRecoverStep?: (stage: "recover.intent" | "recover.physical", sessionId: string) => Promise<void> | void;
+  /** Optional exclusive host resource claims for `submit` (P5). Off by default. */
+  resourceClaims?: CordisTaskResourceClaims;
 }
 
 export interface CordisRecoveryEntry {
@@ -739,6 +807,28 @@ export class CordisTaskHost {
         created_at INTEGER NOT NULL
       ) STRICT;
     `);
+    if (options.resourceClaims) {
+      // P5: one row per submitted command. `claim` is the exact ledger handle (ownerRunId = request_id) and `digest`
+      // its sha256; `releasable` records that the original run was proven finished or stopped. Created only when
+      // claims are configured so the default schema stays unchanged.
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS cordis_task_claim_intents (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT, command_id TEXT NOT NULL UNIQUE,
+          body TEXT NOT NULL, digest TEXT NOT NULL, stage TEXT NOT NULL CHECK(stage IN ('pending','started','busy','unverified'))
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS cordis_task_claims (
+          command_id TEXT PRIMARY KEY,
+          request_id TEXT NOT NULL UNIQUE,
+          session_id TEXT NOT NULL,
+          state TEXT NOT NULL CHECK(state IN ('acquiring','held','refused','released')),
+          claim TEXT,
+          digest TEXT,
+          releasable INTEGER NOT NULL DEFAULT 0,
+          reason TEXT,
+          updated_at INTEGER NOT NULL
+        ) STRICT;
+      `);
+    }
     this.journal = new TaskJournal(this.db);
     this.disposeQuestionGuard = options.tools?.guard?.(({ name, agent }) => {
       if (name !== "ask_user_question" && name !== "request_user_input_async") return;
@@ -1072,6 +1162,241 @@ export class CordisTaskHost {
     });
   }
 
+  /** Verified ledger handle of one persisted claim row, or undefined when the row is damaged. */
+  private claimHandle(row: { claim?: unknown; digest?: unknown; request_id?: unknown }): TaskResourceClaim | undefined {
+    if (typeof row.claim !== "string" || row.digest !== sha256(row.claim)) return undefined;
+    try {
+      const claim = JSON.parse(row.claim) as TaskResourceClaim;
+      return claim && typeof claim === "object" && claim.ownerRunId === row.request_id ? claim : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private claimIntent(commandId: string) {
+    if (!this.options.resourceClaims) return;
+    const row = this.db.prepare("SELECT * FROM cordis_task_claim_intents WHERE command_id=?").get(commandId);
+    if (!row) return;
+    const intent = JSON.parse(String(row.body)) as ClaimIntent;
+    need(intent.command.commandId === commandId && row.digest === taskHash([intent, row.stage]));
+    return { intent, stage: row.stage, seq: Number(row.seq) };
+  }
+
+  // Winning this transition excludes the other path, including a concurrent recovery process.
+  private decideClaim(intent: ClaimIntent, stage: "busy" | "unverified" | "started") {
+    const changed = this.db.prepare(`UPDATE cordis_task_claim_intents SET stage=?,digest=?
+      WHERE command_id=? AND stage='pending' AND digest=?`)
+      .run(stage, taskHash([intent, stage]), intent.command.commandId, taskHash([intent, "pending"]));
+    need(changed.changes === 1);
+  }
+
+  private refusal(command: TaskCommand, requestId: string) {
+    const saved = this.claimIntent(command.commandId);
+    if (!saved || (saved.stage !== "busy" && saved.stage !== "unverified")) return;
+    const { intent, seq, stage } = saved;
+    need(taskHash(intent.command) === taskHash(command) && intent.requestId === requestId
+      && !this.getOpByCommand(command.commandId));
+    return taskRefusal(command, requestId, intent.sessionId, seq, stage);
+  }
+
+  private acquireClaim(intent: ClaimIntent) {
+    const claims = this.options.resourceClaims!;
+    const { command, requestId, sessionId, owner, intentId } = intent;
+    transaction(this.db, () => {
+      this.db.prepare(`INSERT INTO cordis_task_claim_intents(command_id,body,digest,stage) VALUES(?,?,?,'pending')`)
+        .run(command.commandId, JSON.stringify(intent), taskHash([intent, "pending"]));
+      this.db.prepare(`INSERT INTO cordis_task_claims(command_id,request_id,session_id,state,updated_at) VALUES(?,?,?,'acquiring',?)`)
+        .run(command.commandId, requestId, sessionId, this.diagnosticNow());
+    });
+    let resources: readonly TaskResource[] | null;
+    try {
+      resources = claims.resourcesFor(structuredClone(command), { hostId: command.hostId, workspaceId: intent.workspace, sessionId });
+    } catch { resources = null; }
+    transaction(this.db, () => {
+      // Recovery may have fenced this intent while the inventory was being collected.
+      if (this.claimIntent(command.commandId)?.stage !== "pending") {
+        need(this.refusal(command, requestId));
+        return;
+      }
+      // If a ledger call throws after commit, retain pending so recovery can match its handle.
+      const result: ClaimAcquireResult = Array.isArray(resources) && resources.length
+        ? claims.ledger.acquire({ owner, taskId: command.taskId, ownerRunId: requestId, intentId, resources: structuredClone(resources) })
+        : { state: "paused", reason: "inventory" };
+      if (result.state !== "acquired") {
+        this.decideClaim(intent, result.state === "waiting" ? "busy" : "unverified");
+        need(this.db.prepare("UPDATE cordis_task_claims SET state='refused',reason=?,updated_at=? WHERE command_id=? AND state='acquiring'")
+          .run(JSON.stringify(result), this.diagnosticNow(), command.commandId).changes === 1);
+        return;
+      }
+      const body = JSON.stringify(result.claim);
+      need(result.claim.claimId.startsWith(`${intentId}.`) && result.claim.ownerRunId === requestId && result.claim.owner === owner
+        && result.claim.taskId === command.taskId);
+      need(this.db.prepare("UPDATE cordis_task_claims SET state='held',claim=?,digest=?,updated_at=? WHERE command_id=? AND state='acquiring'")
+        .run(body, sha256(body), this.diagnosticNow(), command.commandId).changes === 1);
+    });
+    return this.refusal(command, requestId);
+  }
+
+  // No operation may start without atomically changing pending to started alongside the op row.
+  // Old claims without a matching intent, and ambiguous or damaged handles, remain fenced.
+  private reconcileAcquiringClaims(): void {
+    const claims = this.options.resourceClaims;
+    if (!claims || !this.isDbOpen()) return;
+    const rows = this.db.prepare(`SELECT c.command_id FROM cordis_task_claims c JOIN cordis_task_claim_intents i USING(command_id)
+      WHERE i.stage='pending' AND c.state IN ('acquiring','held')`).all();
+    for (const { command_id } of rows) {
+      transaction(this.db, () => {
+        const id = String(command_id);
+        const row = this.db.prepare("SELECT * FROM cordis_task_claims WHERE command_id=?").get(id);
+        if (!row || (row.state !== "held" && row.state !== "acquiring")) return;
+        const saved = this.claimIntent(id);
+        if (!saved || saved.stage !== "pending" || this.getOpByCommand(id)) return;
+        const { intent } = saved;
+        need(intent.requestId === row.request_id && intent.sessionId === row.session_id
+          && this.journal.status(intent.command)?.phase === "unknown");
+        const claim = claims.ledger.active().find(c => c.claimId.startsWith(`${intent.intentId}.`));
+        if (claim) {
+          need(claim.ownerRunId === intent.requestId && claim.owner === intent.owner && claim.taskId === intent.command.taskId);
+          const body = JSON.stringify(claim);
+          if (row.state === "held") need(row.claim === body && row.digest === sha256(body));
+          this.db.prepare("UPDATE cordis_task_claims SET state='held',claim=?,digest=?,releasable=1,updated_at=? WHERE command_id=?")
+            .run(body, sha256(body), this.diagnosticNow(), id);
+        } else {
+          need(row.state === "acquiring");
+          this.db.prepare("UPDATE cordis_task_claims SET state='refused',reason=?,updated_at=? WHERE command_id=?")
+            .run(JSON.stringify({ state: "paused", reason: "storage" }), this.diagnosticNow(), id);
+        }
+        this.decideClaim(intent, "unverified");
+      });
+    }
+  }
+
+  /** Record that the original run of one command (or every Bot run of a stopped session) is proven finished. */
+  private markClaimsReleasable(sessionId: string, commandId?: string): void {
+    if (!this.options.resourceClaims || !this.isDbOpen()) return;
+    transaction(this.db, () => {
+      if (commandId === undefined) {
+        this.db.prepare("UPDATE cordis_task_claims SET releasable=1, updated_at=? WHERE session_id=? AND state='held' AND releasable=0")
+          .run(this.diagnosticNow(), sessionId);
+      } else {
+        this.db.prepare("UPDATE cordis_task_claims SET releasable=1, updated_at=? WHERE command_id=? AND session_id=? AND state='held' AND releasable=0")
+          .run(this.diagnosticNow(), commandId, sessionId);
+      }
+    });
+  }
+
+  /**
+   * Try to release releasable claims. The ledger still requires the trusted probe to report the exact run `stopped`
+   * (and every other gate idle); otherwise the claim stays held and the blocked reason is recorded for a later retry.
+   */
+  private releaseClaims(sessionId?: string): void {
+    const claims = this.options.resourceClaims;
+    if (!claims || !this.isDbOpen()) return;
+    const rows = (sessionId === undefined
+      ? this.db.prepare("SELECT * FROM cordis_task_claims WHERE state='held' AND releasable=1 ORDER BY rowid").all()
+      : this.db.prepare("SELECT * FROM cordis_task_claims WHERE state='held' AND releasable=1 AND session_id=? ORDER BY rowid").all(sessionId)
+    ) as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      const handle = this.claimHandle(row);
+      let result: ReturnType<TaskResourceClaims["release"]> = { state: "paused", reason: "identity" };
+      if (handle) {
+        try {
+          const saved = this.claimIntent(String(row.command_id));
+          if (saved) {
+            const { intent, stage } = saved;
+            need(stage !== "pending" && handle.claimId.startsWith(`${intent.intentId}.`) && intent.owner === handle.owner
+              && intent.command.taskId === handle.taskId && intent.requestId === handle.ownerRunId && intent.sessionId === row.session_id);
+          }
+          result = claims.ledger.release(structuredClone(handle), !saved ? undefined
+            : saved.stage === "started" ? "terminal" : "neverStarted");
+        } catch {
+          result = { state: "paused", reason: "storage" };
+        }
+        if (result.state !== "released" && result.reason === "identity") {
+          // The ledger deletes a claim only on release, so a verified ledger without it means an earlier release
+          // committed before this row was updated. An unreadable ledger keeps the row held.
+          try {
+            if (!claims.ledger.active().some(c => c.claimId === handle.claimId)) result = { state: "released" };
+          } catch {
+            // Keep held.
+          }
+        }
+      }
+      if (!this.isDbOpen()) return;
+      transaction(this.db, () => {
+        if (result.state === "released") {
+          this.db.prepare("UPDATE cordis_task_claims SET state='released', reason=NULL, updated_at=? WHERE command_id=? AND state='held'")
+            .run(this.diagnosticNow(), String(row.command_id));
+        } else {
+          this.db.prepare("UPDATE cordis_task_claims SET reason=?, updated_at=? WHERE command_id=? AND state='held'")
+            .run(JSON.stringify(result), this.diagnosticNow(), String(row.command_id));
+        }
+      });
+    }
+  }
+
+  /** A terminal trace was observed for this exact command. */
+  private claimSettled(sessionId: string, commandId: string): void {
+    if (!this.options.resourceClaims) return;
+    try {
+      this.markClaimsReleasable(sessionId, commandId);
+      this.releaseClaims(sessionId);
+    } catch (error) {
+      // The claim stays held; settleClaims retries.
+      this.options.onError?.("claim-release", sessionId, error);
+    }
+  }
+
+  /** A stop of this tombstoned or stopped session completed. */
+  private claimStopConfirmed(sessionId: string): void {
+    if (!this.options.resourceClaims || !this.isDbOpen()) return;
+    try {
+      if (!this.getTombstone(sessionId) && !this.rootStoppedReason(this.getRoot(sessionId))) return;
+      this.markClaimsReleasable(sessionId);
+      this.releaseClaims(sessionId);
+    } catch (error) {
+      this.options.onError?.("claim-release", sessionId, error);
+    }
+  }
+
+  /**
+   * Periodic claim retry: resolve crash leftovers, run the stop path once more for held claims of stopped sessions,
+   * then retry every releasable claim. Never releases on its own; the probe decides.
+   */
+  private async settleClaims(): Promise<void> {
+    if (!this.options.resourceClaims || !this.isDbOpen()) return;
+    try {
+      this.reconcileAcquiringClaims();
+      // A crash may separate op closure from recording the release permission. Re-read the
+      // original trace instead of treating a bare closed bit as proof of termination.
+      const closed = this.db.prepare(`SELECT o.* FROM cordis_task_ops o JOIN cordis_task_claims c
+        USING(command_id,request_id,session_id) WHERE c.state='held' AND c.releasable=0 AND o.closed=1`).all() as unknown as OpRow[];
+      for (const op of closed) {
+        const snap = await this.readSessionEvents(op.session_id);
+        if (!this.isDbOpen()) return;
+        if (snap && TERMINAL_PHASES.has(inspectCordisTaskEvents(snap.events, op.request_id, op.text_digest, snap.inheritedEventCount).status)) {
+          this.markClaimsReleasable(op.session_id, op.command_id);
+        }
+      }
+      const stopped = this.db.prepare(
+        `SELECT DISTINCT c.session_id FROM cordis_task_claims c LEFT JOIN cordis_task_roots r ON r.session_id=c.session_id
+         WHERE c.state='held' AND c.releasable=0 AND (
+           EXISTS(SELECT 1 FROM cordis_task_tombstones t WHERE t.session_id=c.session_id)
+           OR r.withdrawn=1 OR r.expired=1 OR r.failed=1)`,
+      ).all() as Array<{ session_id: string }>;
+      for (const { session_id: sessionId } of stopped) {
+        await this.withSessionLock(sessionId, async () => {
+          if (!this.isDbOpen()) return;
+          await this.stopLiveSession(sessionId);
+          this.claimStopConfirmed(sessionId);
+        }).catch(error => this.options.onError?.("claim-stop", sessionId, error));
+      }
+      this.releaseClaims();
+    } catch (error) {
+      this.options.onError?.("claim-release", null, error);
+    }
+  }
+
   /**
    * Check whether a tracked session is currently idle (all recorded ops are terminal and no live agent work).
    * P1-4 & P0-2 invariant: idle completed multi-turn sessions must never be expired by background renewal or restart.
@@ -1093,6 +1418,7 @@ export class CordisTaskHost {
     const journalPhase = (this.db.prepare("SELECT json_extract(receipt,'$.phase') AS phase FROM task_commands WHERE command_id=?").get(latest.command_id) as { phase?: string } | undefined)?.phase;
     if (journalPhase && TERMINAL_PHASES.has(journalPhase)) {
       this.markOpClosedIfOpen(sessionId, latest.command_id);
+      this.claimSettled(sessionId, latest.command_id);
       return true;
     }
     const snapshot = await this.readSessionEvents(sessionId);
@@ -1100,6 +1426,7 @@ export class CordisTaskHost {
     const trace = inspectCordisTaskEvents(snapshot.events, latest.request_id, latest.text_digest, snapshot.inheritedEventCount);
     if (TERMINAL_PHASES.has(trace.status)) {
       this.markOpClosedIfOpen(sessionId, latest.command_id);
+      this.claimSettled(sessionId, latest.command_id);
       return true;
     }
     return false;
@@ -1195,6 +1522,7 @@ export class CordisTaskHost {
     try {
       await this.stopLiveSession(sessionId);
       this.pendingWithdrawals.delete(sessionId);
+      this.claimStopConfirmed(sessionId);
     } catch (error) {
       this.pendingWithdrawals.add(sessionId);
       throw error;
@@ -1254,6 +1582,21 @@ export class CordisTaskHost {
           await this.flushDurability(sessionId);
           return;
         }
+        // A direct turn can start while the previous log read is suspended. Do not yield
+        // between checking the exact live turn and cancelling the driver.
+        need(this.isDbOpen() && this.options.agents()?.get(sessionId) === agent);
+        const live = agent.session ?? this.options.sessions?.()?.get(sessionId);
+        const events = live?.snapshotEvents?.(0);
+        if (events || this.options.resourceClaims) {
+          need(events);
+          const open = this.db.prepare("SELECT * FROM cordis_task_ops WHERE session_id=? AND closed=0").all(sessionId) as unknown as OpRow[];
+          const traces = open.map(op => inspectCordisTaskEvents(events, op.request_id, op.text_digest, live?.inheritedEventCount ?? 0));
+          if (!traces.some(trace => trace.status === "running" && trace.openTurn != null && String(trace.openTurn) === trace.turnId)) {
+            need(traces.every(trace => TERMINAL_PHASES.has(trace.status)));
+            await this.flushDurability(sessionId);
+            return;
+          }
+        }
         agent.cancel({ kind: "user" }, { keepInbox: true });
         if (typeof agent.whenIdle === "function") {
           let drainTimer: NodeJS.Timeout | undefined;
@@ -1273,6 +1616,7 @@ export class CordisTaskHost {
         return;
       }
     }
+    need(!this.options.resourceClaims);
     if (this.options.sessionController.cancel) {
       try {
         await this.options.sessionController.cancel({ sessionId });
@@ -1321,6 +1665,12 @@ export class CordisTaskHost {
   async recover(): Promise<CordisRecoveryEntry[]> {
     if (this.closed || !this.isDbOpen()) return [];
     if (this.recovering) return [];
+    // P5: match claim intents a crash left behind. This never releases a claim.
+    try {
+      this.reconcileAcquiringClaims();
+    } catch (error) {
+      this.options.onError?.("claim-recover", null, error);
+    }
     // P0-1: Never run cold-root grant/expiry decisions while authority is unloaded/halted or trusted time is unavailable.
     // Deferring leaves `this.recovered === false` (fail-closed on `/mobile/bot-v2`) without mass-tombstoning healthy roots.
     if (!this.isAuthorityReady() || !this.trustedTime().trusted) {
@@ -1725,6 +2075,7 @@ export class CordisTaskHost {
         if (this.getTombstone(sessionId)) {
           this.pendingWithdrawals.delete(sessionId);
           confirmed.push(sessionId);
+          this.claimStopConfirmed(sessionId);
         }
       } catch (error) {
         this.pendingWithdrawals.add(sessionId);
@@ -1734,6 +2085,9 @@ export class CordisTaskHost {
         failed.push({ sessionId, error: msg });
       }
     })));
+
+    // P5: retry held claims (1 s loop). The probe still decides every release.
+    await this.settleClaims();
 
     confirmed.sort();
     failed.sort((a, b) => a.sessionId.localeCompare(b.sessionId));
@@ -1794,6 +2148,7 @@ export class CordisTaskHost {
           if (stoppedHere.has(sessionId)) {
             try {
               await this.stopLiveSession(sessionId);
+              this.claimStopConfirmed(sessionId);
             } catch {
               this.pendingWithdrawals.add(sessionId);
             }
@@ -1913,7 +2268,20 @@ export class CordisTaskHost {
       }
       const op = this.getOpByCommand(command.commandId);
       if (!op) {
-        try { this.journal.status(command); } catch { denied(); }
+        const saved = this.claimIntent(command.commandId);
+        const receipt = this.journal.status(command);
+        if (receipt?.refusal) need(saved && this.refusal(command, receipt.requestId)?.refusalDigest === receipt.refusalDigest);
+        if (saved) {
+          const { intent } = saved;
+          const root = this.getRoot(intent.sessionId);
+          const bound = this.getBindingBySession(intent.sessionId);
+          need(intent.owner === owner && taskHash(intent.command) === taskHash(command) && intent.grantEpoch === liveGrant
+            && now < intent.expiresAt && intent.actions.length && intent.actions.every(a => this.actions.includes(a))
+            && this.isWorkspaceKnown(intent.workspace) && !this.isSessionArchived(intent.sessionId)
+            && !this.getTombstone(intent.sessionId) && !root?.withdrawn && !root?.expired && !root?.failed
+            && (bound ? bound.owner === owner && bound.task_id === command.taskId && bound.workspace === intent.workspace
+              : this.isSessionInWorkspace(intent.workspace, intent.sessionId)));
+        }
         return;
       }
       const actions = JSON.parse(op.actions) as unknown;
@@ -2063,6 +2431,7 @@ export class CordisTaskHost {
             transaction(self.db, () => {
               self.db.prepare("UPDATE cordis_task_ops SET closed=1 WHERE command_id=?").run(latestPrior.command_id);
             });
+            self.claimSettled(sessionId, latestPrior.command_id);
           }
 
           // R11: re-check after the awaited log read and before any op row or lease is written. From here to the
@@ -2070,41 +2439,88 @@ export class CordisTaskHost {
           check();
           const ttl = self.leaseTtlMs(body.expiresAt);
           need(ttl !== null);
-          const leaseExpires = now + ttl;
 
-          transaction(self.db, () => {
-            need(!self.getTombstone(sessionId));
-            const root = self.getRoot(sessionId);
-            if (root) {
-              need(!root.withdrawn && !root.expired && !root.failed && root.interrupted === null
-                && root.owner === owner && root.workspace === body.target.workspaceId && root.grant_epoch === body.target.grantEpoch);
-              self.db.prepare("UPDATE cordis_task_roots SET instance=?, lease_expires=? WHERE session_id=?")
-                .run(self.instance, leaseExpires, sessionId);
-            } else {
+
+          // P5: take the exclusive host claim before any op row, lease or prompt (synchronous, no await).
+          const claimed: ClaimIntent | undefined = self.options.resourceClaims ? {
+            command, requestId, sessionId, owner, workspace: body.target.workspaceId, intentId: randomUUID(),
+            grantEpoch: body.target.grantEpoch, expiresAt: body.expiresAt, actions: body.actions,
+          } : undefined;
+          if (claimed) {
+            // A completed earlier turn of this session may still hold the same resources.
+            self.releaseClaims(sessionId);
+            const receipt = self.acquireClaim(claimed);
+            if (receipt) return { accepted: false as const, receipt };
+          }
+          // Only the synchronous caller knows prompt was never invoked. A crash after the op
+          // commit cannot use this path, even if the host log is empty.
+          const neverPrompted = () => {
+            if (!claimed || !self.isDbOpen()) return;
+            transaction(self.db, () => {
+              const saved = self.claimIntent(command.commandId);
+              if (saved?.stage === "pending") self.decideClaim(claimed, "unverified");
+              if (saved?.stage === "started") {
+                need(taskHash(saved.intent) === taskHash(claimed));
+                need(self.db.prepare(`UPDATE cordis_task_ops SET closed=1 WHERE command_id=? AND request_id=? AND closed=0`)
+                  .run(command.commandId, requestId).changes === 1);
+                need(self.db.prepare(`UPDATE cordis_task_claim_intents SET stage='unverified',digest=? WHERE command_id=? AND stage='started'`)
+                  .run(taskHash([claimed, "unverified"]), command.commandId).changes === 1);
+              }
+              self.db.prepare("UPDATE cordis_task_claims SET releasable=1 WHERE command_id=? AND state='held'").run(command.commandId);
+            });
+            self.releaseClaims(sessionId);
+          };
+
+          try {
+            transaction(self.db, () => {
+              const remaining = self.leaseTtlMs(body.expiresAt);
+              need(remaining !== null);
+              const leaseExpires = Math.min(now + ttl, self.requireTrustedNow() + remaining);
+              if (claimed) {
+                check();
+                self.decideClaim(claimed, "started");
+              }
+              need(!self.getTombstone(sessionId));
+              const root = self.getRoot(sessionId);
+              if (root) {
+                need(!root.withdrawn && !root.expired && !root.failed && root.interrupted === null
+                  && root.owner === owner && root.workspace === body.target.workspaceId && root.grant_epoch === body.target.grantEpoch);
+                self.db.prepare("UPDATE cordis_task_roots SET instance=?, lease_expires=? WHERE session_id=?")
+                  .run(self.instance, leaseExpires, sessionId);
+              } else {
+                self.db.prepare(
+                  `INSERT INTO cordis_task_roots(session_id,account_id,node_id,owner,actor,workspace,grant_epoch,instance,lease_expires)
+                   VALUES(?,?,?,?,?,?,?,?,?)`,
+                ).run(sessionId, command.accountId, command.nodeId, owner, taskHash(body.scope), body.target.workspaceId, body.target.grantEpoch, self.instance, leaseExpires);
+              }
               self.db.prepare(
-                `INSERT INTO cordis_task_roots(session_id,account_id,node_id,owner,actor,workspace,grant_epoch,instance,lease_expires)
-                 VALUES(?,?,?,?,?,?,?,?,?)`,
-              ).run(sessionId, command.accountId, command.nodeId, owner, taskHash(body.scope), body.target.workspaceId, body.target.grantEpoch, self.instance, leaseExpires);
-            }
-            self.db.prepare(
-              `INSERT INTO cordis_task_ops(
-                command_id,request_id,session_id,owner,account_id,node_id,task_id,workspace,grant_epoch,expires_at,payload_digest,text_digest,actions
-              ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`,
-            ).run(
-              command.commandId, requestId, sessionId, owner, command.accountId, command.nodeId,
-              command.taskId, body.target.workspaceId, body.target.grantEpoch, body.expiresAt,
-              command.payloadDigest, textDigest, JSON.stringify(body.actions),
-            );
-            const saved = self.getOpByCommand(command.commandId);
-            need(saved?.request_id === requestId && saved.text_digest === textDigest && saved.payload_digest === command.payloadDigest);
-          });
+                `INSERT INTO cordis_task_ops(
+                  command_id,request_id,session_id,owner,account_id,node_id,task_id,workspace,grant_epoch,expires_at,payload_digest,text_digest,actions
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`,
+              ).run(
+                command.commandId, requestId, sessionId, owner, command.accountId, command.nodeId,
+                command.taskId, body.target.workspaceId, body.target.grantEpoch, body.expiresAt,
+                command.payloadDigest, textDigest, JSON.stringify(body.actions),
+              );
+              const saved = self.getOpByCommand(command.commandId);
+              need(saved?.request_id === requestId && saved.text_digest === textDigest && saved.payload_digest === command.payloadDigest);
+            });
+          } catch (error) {
+            neverPrompted();
+            throw error;
+          }
 
           // Arm the monotonic 35 s execution lease BEFORE waking DSH so even an immediate disconnect stops the turn.
-          self.armLease(sessionId, ttl, body.expiresAt, command.accountId, command.nodeId, body.target.grantEpoch);
           const controller = new AbortController();
-          self.inFlightSubmits.set(sessionId, controller);
+          let prompted = false;
           try {
+            const remaining = self.leaseTtlMs(body.expiresAt);
+            need(remaining !== null);
+            self.armLease(sessionId, Math.min(ttl, remaining), body.expiresAt, command.accountId, command.nodeId, body.target.grantEpoch);
+            self.inFlightSubmits.set(sessionId, controller);
             check();
+            need(self.leaseTtlMs(body.expiresAt) !== null);
+            prompted = true;
             const res = await self.options.sessionController.prompt(
               { sessionId, requestId, mode: "queue", content: [{ type: "text", text }] },
               AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]),
@@ -2114,11 +2530,16 @@ export class CordisTaskHost {
             need(self.isDbOpen());
             const rootAfter = self.getRoot(sessionId);
             if (self.getTombstone(sessionId) || rootAfter?.withdrawn || rootAfter?.expired) {
-              await self.stopLiveSession(sessionId).catch(() => undefined);
+              await self.stopLiveSession(sessionId).then(() => self.claimStopConfirmed(sessionId), () => undefined);
               denied();
             }
             check();
             return { accepted: true as const, sessionId };
+          } catch (error) {
+            // P5: once prompt() was called the run may have been admitted (even if it rejected), so the claim stays
+            // held until a terminal trace or a confirmed stop and the probe prove the run finished.
+            if (!prompted) neverPrompted();
+            throw error;
           } finally {
             if (self.inFlightSubmits.get(sessionId) === controller) self.inFlightSubmits.delete(sessionId);
           }
@@ -2141,7 +2562,7 @@ export class CordisTaskHost {
         }
 
         const op = self.getOpByCommand(command.commandId);
-        if (!op) return undefined;
+        if (!op) return self.refusal(command, requestId);
         need(op.request_id === requestId && op.payload_digest === command.payloadDigest);
         const root = self.getRoot(op.session_id);
         if (!root || self.getTombstone(op.session_id) || root.withdrawn || root.expired || root.failed) {
@@ -2157,6 +2578,8 @@ export class CordisTaskHost {
         // P0-2: Opportunistically record closed=1 and clear active lease_expires whenever evidence observes a terminal phase.
         if (TERMINAL_PHASES.has(trace.status)) {
           self.markOpClosedIfOpen(op.session_id, op.command_id);
+          // P5: only this exact command's claim becomes releasable; a later turn keeps its own claim.
+          self.claimSettled(op.session_id, op.command_id);
           // R11: a status read for an earlier turn must not drop the lease of a later, still open Bot turn.
           const stillOpen = self.db.prepare("SELECT 1 FROM cordis_task_ops WHERE session_id=? AND closed=0 LIMIT 1").get(op.session_id);
           if (!stillOpen) self.clearLease(op.session_id);
@@ -2302,6 +2725,152 @@ export class CordisTaskHost {
     return nextCursor ? { items: slice, nextCursor } : { items: slice };
   }
 
+  /**
+   * Read-only verification for `/mobile/bot-v2` `task/pending`: returns true only when
+   * `(actor, taskId, sessionId)` matches an active, non-withdrawn, non-tombstoned,
+   * non-archived binding or root for the currently applied grant.
+   */
+  isTaskSessionBound(actor: Readonly<Record<string, unknown>>, taskId: string, sessionId: string): boolean {
+    if (!this.isDbOpen() || !this.recovered || !this.isAuthorityReady()) return false;
+    const clock = this.trustedTime();
+    if (!clock.trusted) return false;
+    const accountId = actor.accountId;
+    const nodeId = actor.nodeId;
+    if (typeof accountId !== "string" || typeof nodeId !== "string") return false;
+    const liveGrant = this.safeGrant(accountId, nodeId);
+    if (liveGrant === undefined) return false;
+    if (this.isSessionArchived(sessionId) || this.getTombstone(sessionId)) return false;
+
+    const owner = this.ownerKey(actor, taskId);
+    const actorDigest = taskHash(actor);
+    const root = this.getRoot(sessionId);
+    if (root && (root.withdrawn || root.expired || root.failed)) return false;
+
+    const binding = this.getBindingBySession(sessionId);
+    if (binding) {
+      if (
+        binding.owner !== owner
+        || binding.actor !== actorDigest
+        || binding.account_id !== accountId
+        || binding.node_id !== nodeId
+        || binding.task_id !== taskId
+        || binding.grant_epoch !== liveGrant
+        || !this.isWorkspaceKnown(binding.workspace)
+        || !this.isSessionInWorkspace(binding.workspace, sessionId)
+      ) {
+        return false;
+      }
+      if (root) {
+        if (
+          root.owner !== owner
+          || root.actor !== actorDigest
+          || root.account_id !== accountId
+          || root.node_id !== nodeId
+          || root.grant_epoch !== liveGrant
+          || root.workspace !== binding.workspace
+        ) {
+          return false;
+        }
+      } else if (binding.created_on_host !== 1) {
+        return false;
+      }
+      const latestOp = this.db.prepare(
+        "SELECT expires_at, grant_epoch FROM cordis_task_ops WHERE session_id=? AND task_id=? AND owner=? ORDER BY rowid DESC LIMIT 1",
+      ).get(sessionId, taskId, owner) as { expires_at?: number; grant_epoch?: number } | undefined;
+      if (latestOp && latestOp.grant_epoch !== liveGrant) return false;
+      const effectiveExpiresAt = typeof latestOp?.expires_at === "number" && Number.isSafeInteger(latestOp.expires_at)
+        ? Math.max(binding.expires_at, latestOp.expires_at)
+        : binding.expires_at;
+      return Number.isSafeInteger(effectiveExpiresAt) && clock.now < effectiveExpiresAt;
+    }
+
+    if (!root) return false;
+    if (
+      root.owner !== owner
+      || root.actor !== actorDigest
+      || root.account_id !== accountId
+      || root.node_id !== nodeId
+      || root.grant_epoch !== liveGrant
+      || !this.isWorkspaceKnown(root.workspace)
+      || !this.isSessionInWorkspace(root.workspace, sessionId)
+    ) {
+      return false;
+    }
+    const latestOp = this.db.prepare(
+      "SELECT expires_at, grant_epoch, workspace, account_id, node_id FROM cordis_task_ops WHERE session_id=? AND task_id=? AND owner=? ORDER BY rowid DESC LIMIT 1",
+    ).get(sessionId, taskId, owner) as {
+      expires_at?: number;
+      grant_epoch?: number;
+      workspace?: string;
+      account_id?: string;
+      node_id?: string;
+    } | undefined;
+    if (!latestOp) return false;
+    return latestOp.account_id === accountId
+      && latestOp.node_id === nodeId
+      && latestOp.grant_epoch === liveGrant
+      && latestOp.workspace === root.workspace
+      && typeof latestOp.expires_at === "number"
+      && Number.isSafeInteger(latestOp.expires_at)
+      && clock.now < latestOp.expires_at;
+  }
+
+  /**
+   * Read-only verification for the `/mobile/bot-v2` read methods (`task/pending`, `task/export/*`).
+   *
+   * Unlike {@link isTaskSessionBound} this ignores the execution / route `expires_at` (at most five minutes
+   * after the last bind or submit), because deliverables and settled prompts usually appear after it. Instead
+   * the binding stays readable for {@link TASK_READ_WINDOW_MS} after its last recorded activity.
+   * - `readable`: the binding or resumed root exists for this exact actor, task and session under the applied grant.
+   * - `denied`: a real authority failure (grant revoked or rotated, actor/task/account/node mismatch, tombstoned or
+   *   stopped root). Callers report `permission/denied`.
+   * - `gone`: the target simply no longer exists (no binding, archived, moved out of its workspace, or the read
+   *   window ended). Callers report a non-destructive `dsh/target-changed`.
+   * - `unavailable`: a temporary authority fence (not recovered, authority not ready, untrusted time, fenced grant).
+   */
+  taskSessionReadState(actor: Readonly<Record<string, unknown>>, taskId: string, sessionId: string): TaskSessionReadState {
+    if (!this.isDbOpen() || !this.recovered || !this.isAuthorityReady()) return "unavailable";
+    const clock = this.trustedTime();
+    if (!clock.trusted) return "unavailable";
+    const accountId = actor.accountId;
+    const nodeId = actor.nodeId;
+    if (typeof accountId !== "string" || typeof nodeId !== "string") return "denied";
+    const grant = this.grantState(accountId, nodeId);
+    if (grant.state === "unavailable") return "unavailable";
+    if (grant.state !== "granted") return "denied";
+    const liveGrant = grant.epoch;
+    if (this.getTombstone(sessionId)) return "denied";
+    const root = this.getRoot(sessionId);
+    if (root && (root.withdrawn || root.expired || root.failed)) return "denied";
+    const binding = this.getBindingBySession(sessionId);
+    if (!binding && !root) return "gone";
+
+    const owner = this.ownerKey(actor, taskId);
+    const actorDigest = taskHash(actor);
+    const matches = (row: { owner: string; actor: string; account_id: string; node_id: string }) =>
+      row.owner === owner && row.actor === actorDigest && row.account_id === accountId && row.node_id === nodeId;
+    if (binding && (!matches(binding) || binding.task_id !== taskId || binding.grant_epoch !== liveGrant)) return "denied";
+    if (root && (!matches(root) || root.grant_epoch !== liveGrant || (binding && root.workspace !== binding.workspace))) return "denied";
+    if (binding && !root && binding.created_on_host !== 1) return "gone";
+
+    const latestOp = this.db.prepare(
+      "SELECT expires_at, grant_epoch, workspace, account_id, node_id FROM cordis_task_ops WHERE session_id=? AND task_id=? AND owner=? ORDER BY rowid DESC LIMIT 1",
+    ).get(sessionId, taskId, owner) as { expires_at?: number; grant_epoch?: number; workspace?: string; account_id?: string; node_id?: string } | undefined;
+    if (latestOp && (latestOp.grant_epoch !== liveGrant || latestOp.account_id !== accountId || latestOp.node_id !== nodeId)) return "denied";
+    // A resumed native session (root without a binding) is only readable through the op that resumed it.
+    if (!binding && !latestOp) return "gone";
+    const workspace = binding?.workspace ?? root!.workspace;
+    if (latestOp && latestOp.workspace !== workspace) return "denied";
+    if (this.isSessionArchived(sessionId) || !this.isWorkspaceKnown(workspace) || !this.isSessionInWorkspace(workspace, sessionId)) return "gone";
+
+    const activity = Math.max(
+      binding && Number.isSafeInteger(binding.expires_at) ? binding.expires_at : 0,
+      typeof latestOp?.expires_at === "number" && Number.isSafeInteger(latestOp.expires_at) ? latestOp.expires_at : 0,
+    );
+    if (activity <= 0 || clock.now >= activity + TASK_READ_WINDOW_MS) return "gone";
+    return "readable";
+  }
+
   /** Sessions bound for this exact actor (diagnostics & tests). */
   sessionsForActor(actor: Readonly<Record<string, unknown>>): string[] {
     if (!this.isDbOpen()) return [];
@@ -2319,6 +2888,24 @@ export class CordisTaskHost {
   /** Roots recovery skipped (`no-persistence`, `already-owned`) and keeps retrying (diagnostics & tests). */
   unrecoveredRootSessions(): string[] {
     return [...this.unrecoveredRoots].sort();
+  }
+
+  /** Persisted P5 claim rows, oldest first (diagnostics & tests). Empty when claims are not configured. */
+  resourceClaimRecords(): CordisResourceClaimRecord[] {
+    if (!this.options.resourceClaims || !this.isDbOpen()) return [];
+    const rows = this.db.prepare("SELECT * FROM cordis_task_claims ORDER BY rowid").all() as Array<Record<string, unknown>>;
+    return rows.map(row => {
+      const handle = this.claimHandle(row);
+      return {
+        commandId: String(row.command_id),
+        requestId: String(row.request_id),
+        sessionId: String(row.session_id),
+        state: row.state as CordisResourceClaimRecord["state"],
+        releasable: row.releasable === 1,
+        ...(handle ? { claimId: handle.claimId } : {}),
+        ...(typeof row.reason === "string" ? { reason: row.reason } : {}),
+      };
+    });
   }
 
   /** Active monotonic execution lease count (diagnostics & tests). */

@@ -47,7 +47,7 @@ export interface HostCommandAdapter {
   // For digest-only status checks, payload is undefined and actor carries the verified scope.
   authorize(command: TaskCommand, payload: unknown, actor?: Readonly<Record<string, unknown>>): void;
   bind(command: TaskCommand, requestId: string, payload: unknown): Promise<string>;
-  submit(command: TaskCommand, requestId: string, payload: unknown, recheck: () => void): Promise<{accepted: true; sessionId: string}>;
+  submit(command: TaskCommand, requestId: string, payload: unknown, recheck: () => void): Promise<{accepted: true; sessionId: string} | {accepted: false; receipt: TaskReceipt}>;
   evidence(command: TaskCommand, requestId: string): Promise<TaskReceipt | undefined>;
 }
 
@@ -80,6 +80,7 @@ export class HostCommands {
         check();
         const result = await this.host.submit(command,receipt.requestId,payload,check);
         if (result.accepted === true) this.journal.record(command,{...receipt,sessionId:result.sessionId,phase:'accepted'});
+        else if (result.receipt.refusal) this.journal.record(command,result.receipt);
       }
     } catch {
       check();

@@ -1,5 +1,6 @@
 import { type BotMemoryCategory, type BotMemoryScope } from "@dsh-mobile/protocol";
 import type { BotMemoryStore } from "../memory-store.ts";
+import type { BotSpaceMemory, SpaceMemoryView } from "../space-memory.ts";
 export interface ExtractedMemoryCandidate {
     readonly scope: BotMemoryScope;
     readonly category: BotMemoryCategory;
@@ -21,10 +22,23 @@ export interface RunPostTurnExtractionParams {
     readonly memoryEnabled: boolean;
     readonly inheritAccountMemory: boolean;
     readonly alreadySavedThisTurn: boolean;
-    readonly store: BotMemoryStore;
+    /** Legacy L1/L2 store; unused (and may be omitted) when `space` is set. */
+    readonly store?: BotMemoryStore;
     readonly maxAccountMemories: number;
     readonly maxBotMemories: number;
     readonly now?: number;
+    /**
+     * P7 target captured when the turn ran. Every candidate, including account-level ones, is written
+     * only into this space, never as a global preference. `check` re-validates the original grant
+     * before each write; once it throws nothing more is written.
+     */
+    readonly space?: {
+        readonly memory: BotSpaceMemory;
+        readonly view: SpaceMemoryView & {
+            readonly spaceId: string;
+        };
+        readonly check: () => void;
+    };
 }
 /**
  * Executes lightweight post-turn extraction safely (respecting locked entries, secret filter,

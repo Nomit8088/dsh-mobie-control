@@ -22,6 +22,12 @@ export function failureLabel(error: unknown, fallback: string): string {
     case "goal/not-found": return "计划已被移除，请刷新后核对";
     case "authority/unavailable": return "平台中心或授权服务暂不可用，未能确认操作";
     case "operation/conflict": return "操作发生冲突，请刷新并核对当前状态";
+    case "interaction/conflict": return "该请求已被处理或发生冲突，请刷新核对原会话";
+    case "interaction/expired": return "该请求已过期，请刷新原会话";
+    case "interaction/revoked": return "该请求授权已撤销";
+    case "interaction/unavailable": return "该请求当前不可用或已失效，请刷新原会话";
+    case "interaction/unknown-pending": return "未找到该待处理请求，可能已结束，请刷新核对";
+    case "interaction/answer-path-mismatch": return "回答路径已变更，请刷新后在原会话重新提交";
     case "session/steer-unavailable": return "当前回合暂时无法介入，草稿已保留";
     case "session/queue-item-not-found": return "这条消息已发送或已移出队列";
     case "session/agent-busy": return "本轮结束后可修改";

@@ -4,6 +4,20 @@
 
 ## Unreleased
 
+- 增加本人本机核实、持久封存和可选单步登录代理。回退将本次创建的资源移入同卷隔离区，保留外部修改。生产执行仍关闭。[初始化协议](../../docs/shared/protocol.md#环境初始化)
+
+- 修复 P8 初始化回执：`continue|cancel|stop` 必须显式给出，缺失不再当作 `continue`；树摘要纳入 inode、ctime 与内容 sha256，等长同 mtime 改写或文件/目录替换判 `external-change` 并保留待核实。[环境初始化](../../docs/bridge/development.md#环境初始化)
+
+- 修复 P8 初始化回执跨进程锁：每 run 代次文件（`<runId>.lock`、`<runId>.lock.<n>`）以 O_EXCL/link 创建选出唯一所有者，不再重命名或删除失效锁；真实子进程验证互斥、SIGKILL 接管、PID 复用 fail-closed 与迟到释放。新增 `SetupOccupancy` 的 P5 `TaskResourceClaims` 适配器（同一账本、中断收养、`peek` 与 `acquire` 同源）及 Mac/Windows 差异回归（卷身份逐步复核、克隆 lockfile 完整性、`unbounded` 摘要）；生产仍只预览。
+- 新增能力 `pending/interaction-key`：审批与提问帧及待办项携带每次出现唯一的 `interactionKey`，`interaction/closed` 可带 `sessionId`。`/mobile/bot-v2` 增加只读 `task/pending`，写开关关闭时也可用，仅对已绑定本任务的会话返回零正文提示（不含选项、命令或 diff），绑定无法核实时拒绝。
+
+- 新增默认关闭的 `platformTaskExportsEnabled`。开启后 `/mobile/bot-v2` 提供只读任务交付物导出 `task/export/list` / `task/export/chunk`，按会话声明判定资格，只返回文件名，分片固定源版本并在末片附带整文件 SHA-256。旧 Gateway 以 HTTP 400 拒绝登记时一并去掉全部可选只读方法后重试。
+
+- `task/pending` 与 `task/export/*` 改用只读绑定检查，最后一次绑定或提交到期后 30 天内可读，不再在路由到期约 5 分钟后被拒。目标已不存在时返回 `dsh/target-changed`，撤权仍为 `permission/denied`。导出按 realpath 校验工作区包含关系，拒绝敏感目录，导出时已不合格返回 `file/not-found`，并缓存末片摘要。
+- 新增主机资源占用模块，`CordisTaskHost` 可选 `resourceClaims` 在提交前取得整组独占资源，明确拒绝时不调用 `prompt`，返回绑定原命令的[未执行证明](../../docs/shared/protocol.md#主机资源拒绝回执p5)。崩溃后保留占用并对账，须证明原运行已停止或从未启动才可释放。申请要求工作树干净，释放时保留未提交改动。默认不配置，生产接线未开启。
+
+- 新增默认关闭的 `platformEnvironmentSetupPreview`：从环境映射的 `setup` 段只读预览 P8 初始化计划，核对签名、配方重推导、根身份、目标目录、工具与解释器摘要和工作区注册，零写入、不启动进程。执行器、本机回执、恢复、回退和受限工具箱仅在测试中以假工具注入，本构建不执行初始化。[环境初始化](../../docs/bridge/development.md#环境初始化)
+
 - 修复 POSIX 上 DSH 首次发布压缩会话日志后进程中断导致整个物理目录不可用的问题。仅对[已核实的同目录双链接](../../docs/bridge/development.md#会话首次写入中断)按单份日志计数，保留原文件和其他别名检查。
 
 - 新增按方案一实现的 Bridge 内置受管任务宿主适配器 [CordisTaskHost](src/task-cordis-host.ts) 及默认关闭的配置开关 `platformTaskDiscoveryEnabled` / `platformTaskWritesEnabled`（DSH 源码零改动，直接基于现用 `0.2.2-rc.4` 公开 Cordis API 实现真实持久化、U1/P0-05 原生崩溃收尾与按根隔离、U2 35 秒单调执行租约止损、逐根撤权与 1 秒重试、目录发现与原生会话续接，保持与 `/mobile/bot-v1` 互斥并开放单人全量原生能力）。

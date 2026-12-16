@@ -4,6 +4,8 @@
 
 [受管任务](../shared/protocol.md#受管任务协议)默认关闭，常规实例没有 `/mobile/bot-v2` 监听入口，个人工作台 `/mobile/v3` 保持原有边界。在配置中显式开启 `platformTaskDiscoveryEnabled` 或 `platformTaskWritesEnabled`（均默认 `false`，且不在 Web 表单暴露）或构造注入时才挂出 `/mobile/bot-v2`，并在同一实例上与普通 `/mobile/bot-v1` 保持互斥。开启 `platformTaskWritesEnabled` 时，Bridge 在 `start()` 阶段构造内置 [CordisTaskHost](../../packages/dsh-mobile-bridge/src/task-cordis-host.ts)（数据落盘 `<dataDir>/task-host.sqlite`），在开放监听前完成按根隔离的启动崩溃恢复（U1 入队取消与 P0-05 原生 `interrupted` 回合收尾；已撤权或过期根绝不写日志），并基于 DSH `0.2.2-rc.4+` 公开 Cordis API 提供 35 秒单调执行租约止损、逐根撤权与 1 秒重试，开放单人全量原生能力。连接的有效写开关仍由接纳它的 plane 写入请求作用域，对端字段不能改变。只读 `task/status` 支持仅含摘要的 `{scope, command}`，不占用分片缓冲。分片上下文缓冲只存于内存。单个上下文最多 22 片，由协议的 1 MiB 规范编码上限推出（`TASK_CONTEXT_MAX_PARTS`）。配额按账号和节点计算，每组最多 2 个，按片数预留，最多两个完整上下文；换会话、设备或 Bot 不能增加份额。全局最多 8 个，至少要 4 组账号和节点才能占满；按片数计算的字节预留作为附加保护。配额不足时返回 `transport/rate-limited`，与撤权的 `permission/denied` 区分。缓冲期限按可信时间投影到单调时钟计算并由独立定时器自动清理（最长 120 秒），分片校验失败、同键换清单、策略变更、撤权或 Bridge 停止时立即释放，Bridge 重启后需要重新上传。
 
+任务交付物导出另由 `platformTaskExportsEnabled`（默认 `false`，不在 Web 表单暴露）开启，并且需要上述任务模式与可用的宿主 `fs` 服务。开启后登记只读方法 `task/export/list` 与 `task/export/chunk`（[task-export.ts](../../packages/dsh-mobile-bridge/src/task-export.ts)），不依赖写开关。两者沿用 `task/pending` 的单能力租约、精确参数键、本人与任务校验，并在每次宿主读取后重新授权。只读方法（`task/pending` 与 `task/export/*`）使用独立的只读绑定检查 `taskSessionReadState`：不受执行租约和路由约 5 分钟到期限制，绑定在最后一次绑定或提交到期后保留 30 天可读（`TASK_READ_WINDOW_MS`）。撤权、轮换授权、墓碑或本人与任务不符返回 `permission/denied`。未绑定、已归档、移出工作区或超过可读期返回不具破坏性的 `dsh/target-changed`，授权暂不可用返回 `authority/unavailable`。写入仍用原有到期检查。列表只按会话已持久的 `deliverables/presented` 声明，依次判定 `absent`、`unknown_workspace`、`out_of_workspace`、`type_denied`、`too_large`，只返回文件名，不含路径。工作区根与目标都经 realpath 解析，链接到工作区外的文件判为 `out_of_workspace`；敏感文件名、链接目标名与 `.ssh`、`.git`、`.aws` 等敏感目录判为 `type_denied`。宿主 `fs` 的进程路径必须是本机路径，否则 realpath 失败并按不可导出处理。每片只解析一次声明，读取前固定源版本、读取后重新核对。版本变化返回 `file/conflict`，导出时已不合格返回 `file/not-found`，超限返回 `file/too-large`。末片附带整文件 SHA-256，按会话、坐标与版本缓存最近 64 项。同一分片租约可在一条连接上顺序发送多个请求，每帧都重新核对授权。登记被旧 Gateway 以 HTTP 400 拒绝时，一次性去掉全部可选只读方法后重试。
+
 [IsolatedHostCommands](../../packages/dsh-mobile-bridge/test/task-commit.fixture.ts) 只用于独立验证，位于测试目录，未随插件发布或接入监听器。每台合成宿主共用一份临时 SQLite。可信控制方调用 `changeAuthority` 按预期代次变更授权，撤权和再授权均递增。`prepare` 只能异步准备，不能改变会话。`verify` 必须同步核实当前生效策略、签名租约、本人和设备、任务动作与目标，返回独立核准的命令摘要。不得使用对端自报的授权。
 
 最终复核与模拟创建或消息受理在同一写事务内完成。提交记录持久后再更新命令日志，读证只访问原记录。未知意图不能重新执行。该事务无法保护其他数据库或 DSH 内部的异步创建与入队。真实接口须在宿主最终效果点与撤权共用互斥机制。
@@ -162,6 +164,16 @@ pnpm deploy:v3:apply    # pnpm build:bridge -> 冷启动 -> 轮询 /admin/debug�
 
 共享模式准入目前由 `coordinatedTest` 隔离夹具提供同根完整清单、同步全写者围栏和恢复水位证据。生产 provider 的当前授权路径为固定 owner 独享。共享、换主和迁移的生产边界见[现状表](../shared/feature-matrix.md)。
 
+### 主机资源互斥
+
+[TaskResourceClaims](../../packages/dsh-mobile-bridge/src/task-resource-claims.ts) 是每台主机所有进程共用的持久 SQLite 占用库。申请方提供全部工作目录及共享资源（数据库文件、逻辑库、服务、依赖、端口），可信宿主同步探针须证明清单完整、工作树干净、直接 DSH 会话、其他写入者和残留均未占用，事务一次取得整组独占资源。心跳超时不释放，不清理工作树或停止进程。逻辑数据库、服务和依赖的别名归一及持续隔离依赖宿主探针。
+
+[CordisTaskHost](../../packages/dsh-mobile-bridge/src/task-cordis-host.ts) 的 `resourceClaims: { ledger, resourcesFor(command, target) }` 仅由宿主注入，生产默认未配置。`submit` 以 `requestId` 为 `ownerRunId`，在同一事务向 `cordis_task_claim_intents` 写入 `pending` 意图、向 `cordis_task_claims` 写入 `acquiring`，再在宿主写事务中复核意图、申请整组资源并记录结果。`acquire` 可接收宿主生成的随机 `intentId` 关联崩溃前的申请，账本另加随机后缀生成唯一句柄。取得占用后才写执行操作、启动执行租约和调用 `prompt`。写操作前与投递前须重查授权和控制租约。同仓不同工作树仍须核对共享测试库和端口。重启后按原运行标识和句柄对账，不接管他人占用。
+
+未获占用且能持久证明未投递时，宿主保存与原命令绑定的[拒绝回执](../shared/protocol.md#主机资源拒绝回执p5)，重查同一命令返回原结论。首次决策从 `pending` 转为 `busy`（占用库返回 `waiting`）、`unverified`（返回 `paused`）或 `started`（与操作记录同事务），拒绝回执使用意图的 `seq`。操作落盘后若调用方同步确认尚未调用 `prompt` 就触发最后一道保护，可同时关闭操作、标记 `unverified` 供释放核验。仍有操作行时不生成拒绝回执。崩溃恢复时须核对原意图、请求、会话、账本和操作记录，确认仍在投递前才能结算为 `unverified`。仅凭操作记录缺失、调用抛错、旧 `refused` 标记或迟迟没有回包，不能断定从未启动。
+
+释放须先核对该命令的终态、停止完成或从未启动的证据，再由探针确认原运行及其子进程和待执行工作已停或从未启动。[占用库](../../packages/dsh-mobile-bridge/src/task-resource-claims.ts)的 `release(handle, proof?)` 要求原句柄精确匹配。`terminal` 要求探针报告 `ownerRun: stopped`，`neverStarted` 还可接受 `notStarted`。提供证明时释放允许 `dirty`，不删除修改。无证明参数仍要求 `stopped` 和 `clean`，新申请始终要求 `clean`。原运行不明、残留未排除、句柄不符或存储损坏时保留占用。停止前同步比对实时驱动和原请求所处的开放回合，避免误停后来接续的本人回合。旧回合的停止回执不能释放新回合的资源。回归见[占用库测试](../../packages/dsh-mobile-bridge/test/task-resource-claims.test.mjs)与[受管入口测试](../../packages/dsh-mobile-bridge/test/p456-resource-claims-host.test.mjs)，均使用合成宿主和临时目录。
+
 ## 迁移与旧状态存储
 
 已移除 `/mobile/v2` 配对与直连绑定管理页，所有设备均需经 Gateway 平台登记后使用 `/mobile/v3`。升级时可保留现有 `dataDir` 以延续主机身份与 TLS 材料；当前 [store.ts](../../packages/dsh-mobile-bridge/src/store.ts) 读取旧 schema 1/2 时返回 `account/schema-upgrade-required` 而不覆盖原文件。详情见[兼容规则](../shared/compatibility.md)。
@@ -217,3 +229,34 @@ Handler 接收 actionId、校验后的 values 与 `{sessionId, deviceId, signal}
 `roots` 必须事先固定。用[本机辅助函数](../../packages/dsh-mobile-bridge/src/environment-probe.ts) `environmentRootIdentity` 对本人核实的目录生成身份，`environmentRepoKey` 对去凭据远端生成摘要。禁止按轮询结果自动换绑。映射文件放在项目及下载目录外，仅本人可写。`projects` 优先匹配实例 ID，再取项目 ID，项目级 `worktreeRoot` 优先于全局值。主仓库与关联 Worktree 分别注册，解释器必须位于当前工作区，Windows 用 `Scripts/python.exe`，macOS 用 `bin/python`。链接越界、同路径换盘或版本冲突阻止相关动作。
 
 [同步器](../../packages/dsh-mobile-bridge/src/platform-environments.ts)启动时及每分钟尝试一次，串行处理本机签名计划。版本核对覆盖模板、本机映射、分支中的版本段和工作区 `VERSION` 文件（最多 64 字节）。`release/5.x` 与 `4.5.2` 冲突时阻断，仅有 `4.x` 无法证实 `4.5.x`。非版本分支可用有效版本文件确认。探测结束时重新核对读取边界和内容，版本漂移时丢弃本次样本。工具可见性以宿主 PATH 为准。解释器摘要核实后只用固定隔离参数查询版本与架构。无可信摘要时保持未知。依赖路径仅提供存在性证据，不导入包。Git 通过索引、文件元数据和未跟踪清单核对修改，超过检查上限或证据不足时省略 `dirty`。默认没有测试库、容器、GitLab 登录或完整套件的可信观察器，相关项保持未知。试运行、单独 pytest 和工具存在均不能证明项目完整测试通过。停用配置不删除本地资源。[协议](../shared/protocol.md#环境检测)
+
+## 环境初始化
+
+`platformEnvironmentSetupPreview` 默认关闭。开启后[同步器](../../packages/dsh-mobile-bridge/src/platform-environment-setup.ts)与环境检测共用 `platformEnvironmentFile`，每分钟拉取一次签名下发，核对授权与配方重推导后做[只读预览](../../packages/dsh-mobile-bridge/src/environment-setup-preview.ts)。本构建不注入执行器，占用接口固定回答 `unknown`，因此只回报预览，不执行已批准的 run。映射文件在 `roots` 之外增加 `setup` 段，以下为脱敏样例，摘要按实际文件计算。
+
+```json
+{
+  "roots": { "ext": { "path": "/example disk", "identity": "<根身份摘要>" } },
+  "setup": {
+    "repositories": { "<仓库摘要>": { "remote": "https://git.example/team/demo.git", "sizeHintBytes": 1073741824 } },
+    "interpreters": [{ "version": "3.11.9", "arch": "arm64", "path": "/example tools/python3.11", "sha256": "<摘要>" }],
+    "tools": {
+      "git": { "path": "/example tools/git", "sha256": "<摘要>", "version": "2.47.1" },
+      "uv": { "stage": { "path": "/example staging/uv", "sha256": "<摘要>", "version": "0.5.11" } },
+      "task": { "path": "/example tools/task", "sha256": "<摘要>", "version": "3.40.0" }
+    }
+  }
+}
+```
+
+仓库键必须等于去凭据远端的 `environmentRepoKey`，远端只接受 ssh、https、http、git 和 scp 写法，不得含密码、查询串或片段。工具和解释器的真实路径不得位于任一根之内，预览只比对摘要、不运行它们。`stage` 工具在执行时复制到 `<根>/.cetus-setup/tools/<名称>-<版本>/`。目标路径逐段 `lstat`，链接、跨卷、非空目录、同名换源和已有 `.venv` 都阻断。工作区注册以宿主注册表为准，没有注册能力时显示人工项。
+
+[执行器](../../packages/dsh-mobile-bridge/src/environment-setup-executor.ts)、[本机回执](../../packages/dsh-mobile-bridge/src/environment-setup-journal.ts)和[受限工具箱](../../packages/dsh-mobile-bridge/src/environment-setup-toolbox.ts)只在测试中注入假工具运行。回执按 run 原子写入 `<目录>/<runId>.json`，每步先记意图、再记结果，并保存本 run 创建资源的身份与树摘要。工具箱只用 `execFile` 固定参数、隔离环境变量和超时，Git 禁用钩子、限制协议，认证失败转为等待登录，只有本人在管理台点击继续后才重做该步。每个 run 使用回执目录下的私有 HOME，结束时仅清理空目录。占用接口 `SetupOccupancy` 由 P8 预留 `acquire` 和可选 `peek`，尚未接入 P5 占用库（适配器只在测试注入，生产仍是 `unknownOccupancy`）。[协议](../shared/protocol.md#环境初始化) · [演示](../../tools/environment-setup/README.md)
+
+**本机核实与封存。** 隔离宿主将本机终端的 `readline/promises` 接口作为 `dialog` 调用 `inspectSetupOnHost(channel, deps, runId, revision, dialog)`。直接回车只读退出，输入完整运行号才请求封存并上报，仍须单独在管理台结清。内部用本人管理台的运行号调用 [recoverSetupDelivery](../../packages/dsh-mobile-bridge/src/environment-setup-verification.ts)，得到仅供核实的计划。调用 `verifySetupRunLocal(plan, deps, revision)` 进行只读核对。`localOwner` 必须验证本机本人，`inspectExecutor` 必须覆盖原执行者和孤儿后代，`occupancy.peek` 必须检查包括本 run 在内的全部相关占用。缺失日志、卷或进程证明、映射变化、外部修改或剩余占用均须保留。本人再次确认后调用 [sealAndReportSetup](../../packages/dsh-mobile-bridge/src/platform-environment-setup.ts)，在原锁下复核、永久封存旧 run、签名上报。网络失败也保留封存，刷新修订后从头核实。仅验证 API 和合成宿主，未安装终端工具。
+
+**本机登录。** 在可信宿主注入 [SetupLoginBroker](../../packages/dsh-mobile-bridge/src/environment-setup-login.ts)。本人在原主机通过 `beginSetupLogin(delivery, deps, resume)` 为下一次继续发起登录。提供方核验本人并仅为固定摘要、不可替换且无残留后代的隔离工具执行指定来源访问。成功后本人再在管理台点击继续。无代理、来源不明、SSH 或工具不能隔离时保留 `waiting-login`。宿主取消或撤权时调用 `revoke(runId)` 或中止信号。生产未提供本机登录实现。
+
+**回退。** 先核对原根、独占资源身份及摘要，再将已核对内容移到同卷私有回执目录的 `<runId>.rollback-<step>-<序号>`，移动后复核。预存空目录本身保留。`removed` 表示移出工作位置，仍占磁盘。没有自动清空隔离区的任务。中断遗留槽位、跨卷或不一致时保留并核实，检查原位置和对应隔离目录，切勿以旧路径覆盖新文件。
+
+本机回执锁按 run 使用代次文件（`<runId>.lock`、`<runId>.lock.<n>`）：接管失效锁只以 link 创建更高的完整 token 代次，绝不重命名或删除别人的代次，迟到释放只删仍为自己的代次。见[跨进程锁测试](../../packages/dsh-mobile-bridge/test/environment-setup-lock.test.mjs)。`SetupOccupancy` 的 P5 适配器在 [environment-setup-occupancy.ts](../../packages/dsh-mobile-bridge/src/environment-setup-occupancy.ts)：复用 `TaskResourceClaims` 同一账本（`ownerRunId` 为 runId，owner 为已核验主体），中断遗留的同 run claim 可收养，`peek` 与 `acquire` 同源，覆盖目录、端口、服务、数据库与共享环境。适配器只在测试注入，生产仍是 `unknownOccupancy`，`bridge.ts` 的预览入口不执行初始化。

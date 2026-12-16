@@ -65,6 +65,8 @@ export declare class BotDshDispatch {
         taskWrites?: boolean;
         /** Actions this node permits for task writes. Defaults to inspect only. */
         taskActions?: readonly TaskAction[];
+        /** Runs after every enforcePolicy() (policy apply, login revocation, DSH switch toggle). Errors are ignored. */
+        onEnforcePolicy?: () => void;
     });
     discoverTasks(session: BotSessionActor, scope: TaskScope, filter: TaskFilter, authorize: () => void, parentSignal?: AbortSignal): Promise<{
         hostId: string;
@@ -94,6 +96,12 @@ export declare class BotDshDispatch {
     canSee(session: BotSessionActor, hostId: unknown): boolean;
     /** Return the currently authorized grant epoch for `hostId`, or undefined if revoked/unavailable. */
     grantEpochForHost(session: BotSessionActor, hostId: string): number | undefined;
+    /**
+     * Synchronous cached reachability for `hostId` from the last `list_hosts` probe. Never dials.
+     * Returns undefined when no unexpired probe exists for the current grant, endpoint and TLS key,
+     * so a host is never reported offline without a probe.
+     */
+    cachedHostOnline(session: BotSessionActor, hostId: string): boolean | undefined;
     /**
      * Track an in-flight managed task operation (`bot/task/send` or `bot/task/status`) so
      * `enforcePolicy()`, switch toggles, revocation, or shutdown immediately abort its TLS channel.

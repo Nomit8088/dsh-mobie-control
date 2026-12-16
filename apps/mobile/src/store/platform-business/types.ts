@@ -101,6 +101,40 @@ export interface PlatformHostOverview {
   readonly runningSessions?: readonly PlatformHostOverviewRunningItem[];
 }
 
+export type PendingSettlementStatus =
+  | "submitting"
+  | "submitted"
+  | "queued"
+  | "settled"
+  | "external"
+  | "conflict"
+  | "expired"
+  | "revoked"
+  | "closed-unconfirmed"
+  | "failed";
+
+export interface PendingSettlementRecord {
+  readonly key: string;
+  readonly pendingId: string;
+  readonly sessionId: string;
+  readonly kind: "approval" | "question";
+  readonly interactionKey?: string;
+  readonly status: PendingSettlementStatus;
+  readonly detail: string;
+  readonly updatedAt: number;
+}
+
+/** Everything except a transient local failure must keep a pending card non-answerable. */
+export function isNonAnswerableSettlement(status: PendingSettlementStatus): boolean {
+  return status !== "failed";
+}
+
+export interface PendingReminderClosedMeta {
+  readonly interactionKey?: string;
+  readonly sessionId?: string;
+  readonly pendingId?: string;
+}
+
 export interface PlatformWorkspace {
   readonly workspaceId: string;
   readonly title: string;
@@ -133,6 +167,7 @@ export interface PlatformBusinessState {
   readonly caps: readonly string[];
   readonly access: SessionAccessView | null;
   readonly pending: readonly PendingItem[];
+  readonly pendingSettlements: Readonly<Record<string, PendingSettlementRecord>>;
   readonly recentTurns: readonly HostNotificationEvent[];
   readonly pendingFocus: Pick<PendingItem, "sessionId" | "kind" | "pendingId"> | null;
   readonly goal: SessionGoalValue | null;
@@ -174,7 +209,7 @@ export interface PlatformBusinessOptions {
   transport: PinnedTransport;
   notifications?: PlatformNotificationRuntime;
   verifiedRegistration?: () => { registrationId: string; epoch: number } | null;
-  onPendingReminderClosed?: (hostId: string, eventId: string) => void;
+  onPendingReminderClosed?: (hostId: string, reminderId: string, meta?: PendingReminderClosedMeta) => void;
   allowsReminder?: (hostId: string, kind: "turn-result" | "approval" | "question") => boolean;
   /** Optional settings bucket for composer drafts and reading anchors. */
   settings?: KeyValueStore;
@@ -218,7 +253,7 @@ export const emptySelection = {
 };
 
 export const emptyState: PlatformBusinessState = {
-  ...emptySelection, active: null, hostLabel: null, onlineReminders: false, workspaces: null, workspaceId: null, archivedFilter: "hide", sessions: null, mode: null, canCreate: false, canFork: false, caps: [], pending: [], recentTurns: [],
+  ...emptySelection, active: null, hostLabel: null, onlineReminders: false, workspaces: null, workspaceId: null, archivedFilter: "hide", sessions: null, mode: null, canCreate: false, canFork: false, caps: [], pending: [], pendingSettlements: {}, recentTurns: [],
 };
 
 /** Coalesce live assistant chunks so a burst does not republish the whole tree per frame. */

@@ -1,5 +1,8 @@
+import { type BotTaskPendingHintView } from "@dsh-mobile/protocol";
 import type { TaskCall, TaskLookup } from "./task-command.ts";
-import type { TaskScope, TaskSources } from "./task-context.ts";
+import type { TaskExportReader, TaskFileStore } from "./task-files.ts";
+import type { QueueSources } from "./task-queue.ts";
+import type { TaskScope } from "./task-context.ts";
 import { type BotActiveTurnSnapshot, type BotTurnTerminalStatus } from "@dsh-mobile/protocol";
 import { type BotAdmissionController, type BotAuthenticatedSession, type BotSessionActor } from "./admission.ts";
 import type { BotAppConnections } from "./app-connections.ts";
@@ -15,6 +18,7 @@ import type { BotMailConnections } from "./mail-connections.ts";
 import type { BotMcpConnections } from "./mcp-connections.ts";
 import { type BotLedger } from "./ledger.ts";
 import type { BotSkillManager } from "./skills.ts";
+import type { BotSpaceRuntime } from "./space-runtime.ts";
 export interface BotWssServerOptions {
     readonly admission: BotAdmissionController;
     readonly engine: BotEngine;
@@ -37,6 +41,19 @@ export interface BotWssServerOptions {
     readonly dshDispatch?: BotDshDispatch;
     /** Node-config-only write switch (`dshTaskWritesEnabled(config)`). Default false. */
     readonly dshTaskWrites?: boolean;
+    /** Node-config-only P5 queue switch (`dshTaskQueueEnabled(config)`). Gates `bot/task/queue/*`. Default false. */
+    readonly dshTaskQueue?: boolean;
+    /** Purely synchronous cached host reachability check (must never dial Tailnet). */
+    readonly isHostOnline?: (hostId: string, session: BotSessionActor) => boolean | undefined;
+    /** P4-D node-local snapshot store. `bot/task/file/*` is unavailable without it. */
+    readonly taskFiles?: TaskFileStore;
+    /** P4-D read-only Bridge export reader (`task/export/list`, `task/export/chunk`). */
+    readonly createTaskExportReader?: (params: {
+        readonly session: BotAuthenticatedSession;
+        readonly scope: TaskScope;
+        readonly authorize: () => void;
+        readonly signal: AbortSignal;
+    }) => TaskExportReader;
     readonly createTaskCall?: (params: {
         readonly session: BotAuthenticatedSession;
         readonly scope: TaskScope;
@@ -49,7 +66,23 @@ export interface BotWssServerOptions {
         readonly authorize: () => void;
         readonly signal: AbortSignal;
     }) => TaskLookup;
+    readonly createTaskPendingReader?: (ctx: {
+        readonly session: BotAuthenticatedSession;
+        readonly scope: TaskScope;
+        readonly authorize: () => void;
+        readonly signal: AbortSignal;
+    }) => (target: {
+        readonly taskId: string;
+        readonly hostId: string;
+        readonly sessionId: string;
+        readonly bindingRevision: number;
+    }) => Promise<readonly BotTaskPendingHintView[] | null>;
     readonly computer?: ComputerBridgeServer;
+    /**
+     * P6/P7 space runtime (node `spaces.enabled`). Without it `bot/space/*` and `bot/knowledge/*` are
+     * unavailable, `spaceTarget` is refused and topics bound to a space are refused.
+     */
+    readonly spaces?: BotSpaceRuntime;
     readonly skills?: BotSkillManager;
     readonly connectorStatusRegistry?: BotConnectorStatusRegistry;
     readonly groupMemoryConfig?: BotMemoryConfig;
@@ -106,6 +139,8 @@ export declare class BotWssServer {
     private handleHttpRequest;
     private handleGoogleCallback;
     private handleMcpCallback;
+    private handleNotionStart;
+    private handleNotionCallback;
     private handleUpgrade;
     private canSeeDshHost;
     private sendFrame;
@@ -142,9 +177,39 @@ export declare class BotWssServer {
     private broadcastGroupFrame;
     private refreshGroupWatches;
     private handleGroupRpc;
+    /**
+     * P6/P7 `bot/space/*` and `bot/knowledge/*`. Requires the negotiated capability; `threadId` must be
+     * the session's own non-group topic. The live actor is node-built from the authenticated session;
+     * `spaceId` in knowledge arguments only selects a space the live signed policy already allows.
+     */
+    private handleSpaceRpc;
+    /**
+     * P7 visibility of a topic for a session: topics bound to a space (and `ctx_…` temporary contexts)
+     * exist only for sessions that negotiated `bot/v1/spaces`; everything else is unchanged.
+     */
+    private topicVisible;
+    private assertTopicVisible;
+    private assertScheduleVisible;
+    /**
+     * P7 replay/subscribe gate. A turn of a bound topic or a turn that ran in a space is visible only to a
+     * spaces session whose live route to that topic still reaches the same space; others are unchanged.
+     */
+    private turnVisible;
+    /** Pending confirmations a session may see: same rules as turn replay. */
+    private visibleConfirmations;
     private taskScope;
-    /** Build the production TaskSources for one authenticated private session/thread, including synchronous matchesSnapshot. */
-    createTaskSources(session: BotAuthenticatedSession, threadId: string, scope: TaskScope, assertAccess: () => void, signal?: AbortSignal): TaskSources;
+    /**
+     * Build the production TaskSources for one authenticated private session/thread, including synchronous
+     * matchesSnapshot (live directory) and matchesLocal (persisted target + persisted messages, works offline).
+     */
+    createTaskSources(session: BotAuthenticatedSession, threadId: string, scope: TaskScope, assertAccess: () => void, signal?: AbortSignal): QueueSources;
+    /**
+     * P4-D `bot/task/file/*`. Reads, lists and changes stay node-local (never dial a host).
+     * `exports` and `snapshot` use the read-only Bridge export reader, registered with
+     * `BotDshDispatch.trackTaskOperation` so a revocation aborts them. A snapshot copy is fenced by the
+     * grant (runtime access, DSH switch revision, host grant), not by this socket, so it may finish after the RPC replies.
+     */
+    private handleTaskFileRpc;
     private handleRpc;
     private resolveTurnTools;
     private rpcTurnSend;

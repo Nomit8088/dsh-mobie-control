@@ -35,6 +35,9 @@ export interface PlatformClockSample {
 export interface PlatformPlaneOptions {
     taskDiscovery?: boolean;
     taskWrites?: boolean;
+    taskInteractions?: boolean;
+    /** P4-D read-only deliverable export (`task/export/list`, `task/export/chunk`); default off. */
+    taskExports?: boolean;
     hostId: string;
     hostName: string;
     hostIdentity: {
@@ -131,6 +134,10 @@ export declare class PlatformPlane {
     private taskEndpoint?;
     private readonly taskDiscovery;
     private readonly taskWrites;
+    private readonly taskInteractions;
+    private taskInteractionsActive;
+    private readonly taskExports;
+    private taskExportsActive;
     private botDshEndpoint;
     /** True after a host registration was accepted; late endpoints then re-register. */
     private registered;
@@ -209,6 +216,7 @@ export declare class PlatformPlane {
     private bootstrapKeyset;
     /** Perform an online signed-time exchange and persist the resulting anchor. */
     refreshTime(): Promise<PlatformTime>;
+    private isRegistrationRejected400;
     registerHost(): Promise<{
         approval: string;
         hostId: string;

@@ -84,7 +84,7 @@ export function createAppConnectorTools(options: {
       description: "List, search, or read Markdown notes in the connected Obsidian vault. Search matches note content, tags, and YAML frontmatter. Paths are relative to the vault root.",
       inputSchema: vaultReadSchema,
       requireApproval: false,
-      execute: async ({ request }) => connectors.readVault(actor, request, signal),
+      execute: async ({ request }) => connectors.readVault(actor, request, signal, current.revision),
     });
     if (!unattended && (!approvalRequired || options.consumeApproval)) {
       result.bot_obsidian_write = createTool({

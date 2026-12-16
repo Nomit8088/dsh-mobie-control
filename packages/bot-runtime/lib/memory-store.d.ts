@@ -37,9 +37,21 @@ export interface MemoryPromptSelection {
  * and L2 bot working memories (`bot_memories`), strictly isolated by `accountId`
  * and `(botId, accountId)`.
  */
+export interface BotMemoryStoreTables {
+    /** Account-wide table (L1). Default `account_memories`. */
+    readonly account: string;
+    /** Per-Bot table (L2). Default `bot_memories`. */
+    readonly bot: string;
+}
+/** Separates the Bot ID from a space ID in partitioned (P7 space) memory tables. */
+export declare const SPACE_MEMORY_PARTITION_SEPARATOR = "\u001F";
+/** Partition key used as `botId` for space-scoped memory tables. */
+export declare function spaceMemoryPartition(botId: string, spaceId: string): string;
 export declare class BotMemoryStore {
     #private;
-    constructor(db: DatabaseSync);
+    constructor(db: DatabaseSync, options?: {
+        readonly tables?: BotMemoryStoreTables;
+    });
     private runTransaction;
     private syncAccountFts;
     private syncBotFts;

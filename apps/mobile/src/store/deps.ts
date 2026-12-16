@@ -26,6 +26,7 @@ import type { LocalResumeContext } from "../agent/task-owner.ts";
 import type { PlatformOverlay } from "../agent/platform-overlay.ts";
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
 import type { PlatformBusinessStore } from "./platform-business.ts";
+import type { PendingNotificationDeduplicator } from "./pending-correlation.ts";
 import type { PlatformRecentSessions } from "./platform-recent.ts";
 import type { PlatformOfflineOutbox } from "./platform-outbox.ts";
 import type { PlatformComputers } from "./platform-computers.ts";
@@ -58,6 +59,8 @@ export interface AppDependencies {
   workbenchAvailability?: WorkbenchAvailability;
   platformBackground?: PlatformBackground;
   platformPush?: PlatformPush;
+  /** Shared zero-content notification deduplicator across workbench and Bot task channels. */
+  pendingNotificationDedup?: PendingNotificationDeduplicator;
   /** Keystore-encrypted isolated offline text cache for remote Bots (`/bot/v1`). */
   botCache?: BotCache;
   /** Independent remote Bot directory & `/bot/v1` conversation store. */

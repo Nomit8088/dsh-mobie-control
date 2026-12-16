@@ -159,6 +159,7 @@ export const ERROR_DEFINITIONS = {
     "file/preview-failed": { retryable: false, message: "document conversion failed" },
     "file/preview-busy": { retryable: true, message: "document preview capacity is busy" },
     "file/cancelled": { retryable: false, message: "file operation was cancelled" },
+    "dsh/target-changed": { retryable: false, message: "task target no longer exists or is no longer bound" },
     "dev-preview/unavailable": { retryable: false, message: "当前电脑未开放本地网页预览" },
     "dev-preview/port-forbidden": { retryable: false, message: "该端口不在允许预览的开发服务范围内" },
     "dev-preview/port-unreachable": { retryable: true, message: "宿主机该端口未检测到运行中的本地服务" },

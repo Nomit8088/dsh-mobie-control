@@ -22,7 +22,24 @@ import {
   BOT_CAP_CLI_CONNECTORS,
   BOT_CAP_COMPUTER,
   BOT_CAP_CTEAM_CONNECTION,
-  BOT_CAP_DSH_DISPATCH, BOT_CAP_TASKS, type TaskRpcMethod,
+  BOT_CAP_DSH_DISPATCH,
+  BOT_CAP_TASKS,
+  BOT_CAP_TASK_REFUSAL,
+  isTaskExecuteRpcMethod,
+  isTaskFileRpcMethod,
+  isTaskQueueRpcMethod,
+  isTaskViewRpcMethod,
+  parseBotSpaceListResponse,
+  parseBotTaskContextReadResponse,
+  parseBotTaskEventsResponse,
+  parseBotTaskGetResponse,
+  parseBotTaskListResponse,
+  parseBotTaskStatusReceipt,
+  type BotTaskListFilter,
+  type BotTaskStatusReceipt,
+  type BotTaskFileAction,
+  type BotTaskView,
+  type TaskRpcMethod,
   BOT_CAP_GITLAB_CONNECTION,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_MAIL_CONNECTION,
@@ -170,7 +187,31 @@ import type { PlatformSessionRecord } from "../contracts/platform-session.ts";
 import { platformGenerationMatches } from "../contracts/platform-transport.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
 import type { PinnedTransport, PublicWssTransport } from "../contracts/transport.ts";
-import { connectBotSession, supportsBotModelOptions, type BotConnectionHandle } from "../transport/bot-connection.ts";
+import {
+  connectBotSession,
+  supportsBotKnowledge,
+  supportsBotModelOptions,
+  supportsBotSpaces,
+  supportsBotTaskFiles,
+  supportsBotTaskQueue,
+  supportsBotTaskQueueSubmit,
+  supportsBotTasks,
+  supportsBotTasksExecute,
+  supportsBotTasksView,
+  type BotConnectionHandle,
+} from "../transport/bot-connection.ts";
+import {
+  BotTaskQueueController,
+  currentTaskQueueState,
+  taskQueueStageCandidates,
+  type BotTaskQueueCandidate,
+} from "./bot-task-queue.ts";
+import {
+  BotTaskFilesController,
+  TaskFileByteCache,
+  createMemoryTaskFileCacheOps,
+  withTaskFileRetirement,
+} from "./bot-task-files.ts";
 import { isBotAvatarAccessory, type BotAvatarAccessory } from "../theme/bot-appearance.ts";
 import {
   BotCache,
@@ -181,8 +222,48 @@ import {
 } from "./bot-cache.ts";
 import { BotGroupStore } from "./bot-group-store.ts";
 import { SkillResourcesStore } from "./skill-resources.ts";
+import { BotSpacesStore, type BotSpaceScopeInfo } from "./bot-spaces.ts";
+import { BotKnowledgeStore } from "./bot-knowledge.ts";
+import { BotSpacePolicyStore } from "./bot-space-policy.ts";
 import { botPrefKey, getBotHomePrefsStore } from "./bot-home-prefs.ts";
 import { botDshApprovalTarget, isBotDshWriteTool } from "./bot-dsh-view.ts";
+import {
+  BOT_TASK_CACHE_LIMITS,
+  BotTaskSnapshotCache,
+  type BotTaskCacheScope,
+  type BotTaskLocalDraft,
+  type BotTaskLocalDraftStatus,
+  type CachedBotTaskDetailSnapshot,
+} from "./bot-task-cache.ts";
+import {
+  botTaskScopeKey,
+  createEmptyBotTasksState,
+  deriveTaskDegradedReason,
+  hasTaskRefusal,
+  isTerminalTaskState,
+  mergeEvidenceMessages,
+  mergeTaskEvents,
+  mergeTaskViewIntoList,
+  reconcileTaskCommandView,
+  type BotTaskDegradedReason,
+  type BotTaskDetailState,
+  type BotTaskEventsState,
+  type BotTaskEvidenceState,
+  type BotTaskKnownHost,
+  type BotTasksSessionState,
+} from "./bot-tasks.ts";
+
+export { BotTaskSnapshotCache };
+export type {
+  BotTaskDegradedReason,
+  BotTaskDetailState,
+  BotTaskEventsState,
+  BotTaskEvidenceState,
+  BotTaskKnownHost,
+  BotTaskLocalDraft,
+  BotTaskLocalDraftStatus,
+  BotTasksSessionState,
+};
 
 export type BotDirectoryStatus =
   | "idle"
@@ -329,6 +410,7 @@ export interface ActiveBotSessionSnapshot {
   readonly schedules: readonly BotSchedule[];
   readonly schedulesLoading: boolean;
   readonly schedulesError: string | null;
+  readonly tasks: BotTasksSessionState;
   readonly deliverables: readonly BotDeliverableSummary[];
   /** Admin Mac computer live state (memory-only; NEVER persisted to BotCache). */
   readonly computer: BotComputerContext | null;
@@ -352,6 +434,21 @@ function contextReasoning(ctx: BotContextV1): Pick<ActiveBotSessionSnapshot, "mo
     return { modelEfforts: {}, selectedReasoningEffort: null };
   }
   return { modelEfforts: ctx.modelEfforts, selectedReasoningEffort: ctx.selectedReasoningEffort ?? null };
+}
+
+/** Fence for one P4-D file request: the exact connection, context, thread and task scope it was issued in. */
+interface BotTaskFileToken {
+  readonly conn: BotConnectionHandle;
+  readonly context: BotContextV1;
+  readonly threadId: string;
+  readonly scopeKey: string;
+}
+
+/** Fence for one P6/P7 space or knowledge request: the exact connection, context and topic it was issued on. */
+interface BotSpaceToken {
+  readonly conn: BotConnectionHandle;
+  readonly context: BotContextV1;
+  readonly threadId: string;
 }
 
 interface BotTurnReplay {
@@ -428,13 +525,16 @@ export interface BotStoreOptions {
     | "sampleTrustedTime"
     | "currentGeneration"
   > & Partial<Pick<PlatformAccountClient, "getAccountProfile" | "listPersonalBots" | "mutatePersonalBot" | "listSharedBotGroups" | "saveSharedBotGroup"
-    | "retireSharedBotGroup" | "sharedBotGroupInvites" | "connectSharedBotGroup" | "skillResource">>;
+    | "retireSharedBotGroup" | "sharedBotGroupInvites" | "connectSharedBotGroup" | "skillResource" | "listBotSpacePolicies" | "setBotSpacePolicy">>;
   readonly personalStorage?: Pick<KeyValueStore, "get" | "set" | "delete">;
   readonly appearanceStorage?: KeyValueStore;
   readonly crypto: DeviceCrypto;
   readonly publicTransport: PublicWssTransport;
   readonly pinnedTransport?: Pick<PinnedTransport, "openSocket">;
   readonly cache: BotCache;
+  readonly taskCache?: BotTaskSnapshotCache;
+  /** P4-D phone copies of verified task snapshots; every task-cache retirement also wipes it. Defaults to memory. */
+  readonly taskFileCache?: TaskFileByteCache;
   readonly sha256Hex?: BotSha256Hex;
   readonly verify?: BotVerify;
   readonly now?: () => number;
@@ -443,7 +543,20 @@ export interface BotStoreOptions {
   readonly onConfirmClosed?: (event: { nodeId: string; botId: string; confirmId: string }) => void;
   /** Stops all native Mac computer stream loopback proxies on teardown, switch, logout, or revocation. */
   readonly stopComputerStreams?: () => void;
+  /** Waits before each controlled re-negotiation after a space policy save (at most this many attempts). */
+  readonly spacesReconnectDelaysMs?: readonly number[];
+  /** Timer used for those waits; tests pass a controlled clock. Defaults to `setTimeout`. */
+  readonly spacesReconnectSleep?: (delayMs: number) => Promise<void>;
 }
+
+/** Default backoff of the controlled reconnects after a space policy save (Gateway re-signs, the node syncs). */
+export const SPACES_RECONNECT_DELAYS_MS: readonly number[] = [2_000, 5_000, 15_000];
+
+/**
+ * `skipped`: already in effect, no dial; `negotiated`: in effect after a dial; `exhausted`: attempts used up while the
+ * node still did not list the saved state; `unverified`: the last check could not read a valid list; `cancelled`.
+ */
+export type SpacesReconnectOutcome = "negotiated" | "exhausted" | "unverified" | "cancelled" | "skipped";
 
 const APP_CONNECTION_CAPS = {
   gitlab: BOT_CAP_GITLAB_CONNECTION,
@@ -460,6 +573,9 @@ function historyOrder(ctx: BotContextV1): { order: "recent" } | undefined {
 function hasTurnStatus(ctx: BotContextV1): boolean {
   return ctx.turnStatus === true && ctx.negotiatedCaps.includes(BOT_CAP_TURN_STATUS);
 }
+
+/** Shown when the node refuses a topic's history on a live connection (its space is no longer available). */
+export const BOT_SPACE_UNAVAILABLE_TEXT = "该空间不可用：此话题的内容已从本机移除。";
 
 function unknownSendResult() {
   return { ok: false, code: "turn/result-unknown", message: "发送状态待确认，请检查原消息状态" } as const;
@@ -481,6 +597,14 @@ export function humanizeBotRpcError(code: string, fallback: string): string {
       return "管理员未对当前账号开放该能力，或节点尚未启用此能力。";
     case "permission/denied":
       return "当前账号没有执行该操作的权限。";
+    case "dsh/unavailable":
+      return "DSH 派发服务暂不可用，请稍后重试。";
+    case "dsh/host-offline":
+      return "目标主机当前离线，请检查主机连接状态。";
+    case "dsh/target-changed":
+      return "任务目标或授权已变更，请刷新后重新核对。";
+    case "dsh/result-unknown":
+      return "结果待核实，未自动重发；请检查原主机或前往工作台核对";
     case "turn/busy":
       return "当前已有回合正在执行，请等待完成后重试。";
     case "computer/unavailable":
@@ -634,10 +758,91 @@ function toHistoryItemsForCache(messages: readonly BotChatMessage[]): BotHistory
   }));
 }
 
+const TERMINAL_TASK_STATES: ReadonlySet<string> = new Set(["completed", "failed", "cancelled"]);
+
+function isNewerOrEqualTaskView(candidate: BotTaskView, current: BotTaskView): boolean {
+  if (candidate.revision !== current.revision) return candidate.revision > current.revision;
+  if (TERMINAL_TASK_STATES.has(current.state) && !TERMINAL_TASK_STATES.has(candidate.state)) return false;
+  if (candidate.lastSeq !== current.lastSeq) return candidate.lastSeq > current.lastSeq;
+  return candidate.syncedAt >= current.syncedAt;
+}
+
+function hostsFromTaskItems(items: readonly BotTaskView[]): BotTaskKnownHost[] {
+  const seen = new Map<string, string>();
+  for (const item of items) {
+    if (!seen.has(item.target.hostId)) {
+      seen.set(item.target.hostId, item.target.hostName?.trim() || item.target.hostId);
+    }
+  }
+  return [...seen.entries()].map(([hostId, label]) => ({ hostId, label }));
+}
+
+function mergeKnownHosts(
+  existing: readonly BotTaskKnownHost[],
+  items: readonly BotTaskView[],
+): BotTaskKnownHost[] {
+  const seen = new Map<string, string>();
+  for (const host of existing) seen.set(host.hostId, host.label);
+  for (const item of items) {
+    seen.set(item.target.hostId, item.target.hostName?.trim() || item.target.hostId);
+  }
+  return [...seen.entries()].map(([hostId, label]) => ({ hostId, label }));
+}
+
+function syncDetailFromTaskView(
+  detail: BotTaskDetailState,
+  matched: BotTaskView,
+  syncedAt: number,
+): BotTaskDetailState {
+  let commands = detail.commands;
+  const latest = matched.latestCommand;
+  if (latest) {
+    const idx = commands.findIndex(c => c.commandId === latest.commandId);
+    commands = idx >= 0
+      ? commands.map((c, i) => (i === idx ? latest : c))
+      : [...commands, latest];
+  }
+  return {
+    ...detail,
+    task: matched,
+    commands,
+    syncedAt: Math.max(detail.syncedAt, matched.syncedAt, syncedAt),
+  };
+}
+
+function mergeTaskListPage(existing: readonly BotTaskView[], incoming: readonly BotTaskView[]): BotTaskView[] {
+  const out = [...existing];
+  const indexById = new Map<string, number>();
+  for (let i = 0; i < out.length; i++) {
+    indexById.set(out[i]!.taskId, i);
+  }
+  for (const item of incoming) {
+    const prevIdx = indexById.get(item.taskId);
+    if (prevIdx !== undefined) {
+      out[prevIdx] = item;
+    } else {
+      indexById.set(item.taskId, out.length);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
 export class BotStore {
   readonly groups: BotGroupStore;
   /** Gateway Skill resources of the current account, scoped to the same login and registration. */
   readonly skillResources: SkillResourcesStore;
+  /** P7 spaces, topic routing, owner memory and transfer confirmation of the active Bot connection (memory-only). */
+  readonly spaces: BotSpacesStore<BotSpaceToken>;
+  /** P6 knowledge libraries per space of the active Bot connection (memory-only). */
+  readonly knowledge: BotKnowledgeStore<BotSpaceToken>;
+  /** Gateway space policy of one personal Bot (owner choice only; Gateway and node decide the grant). */
+  readonly spacePolicies: BotSpacePolicyStore;
+  private connectionSerial = 0;
+  private spacesReconnectRun = 0;
+  private spacesReconnect: Promise<SpacesReconnectOutcome> = Promise.resolve("skipped");
+  private readonly connectionSerials = new WeakMap<BotConnectionHandle, number>();
+  private spacesSeen: { conn: BotConnectionHandle | null; context: BotContextV1 | null; thread: string | null; owner: PlatformSessionRecord | null } | null = null;
   private groupDirectory: readonly AppBotDirectoryItem[] = [];
   private readonly options: BotStoreOptions;
   private readonly sha256Hex: BotSha256Hex;
@@ -659,6 +864,16 @@ export class BotStore {
   private connectAbort: AbortController | null = null;
   private connection: BotConnectionHandle | null = null;
   private modelOptionsRequest = 0;
+  private taskListEpoch = 0;
+  private taskDetailEpoch = 0;
+  /** Bumped by every task wipe (revoke, denial, toggle-off, scope change); fences late persisted-cache writes. */
+  private taskWipeEpoch = 0;
+  private taskEvidenceEpoch = 0;
+  private taskEventsEpoch = 0;
+  private taskReconcileEpoch = 0;
+  private cachedTaskScope: BotTaskCacheScope | null = null;
+  private readonly taskFiles: BotTaskFilesController<BotTaskFileToken>;
+  private readonly taskQueue: BotTaskQueueController<BotTaskFileToken>;
   private lastTrackedTurn: { turnId: string; lastSeq: number } | null = null;
   private computerActiveTurnId: string | null = null;
   private turnReplay: BotTurnReplay | null = null;
@@ -677,9 +892,22 @@ export class BotStore {
   private snapshot: BotStoreSnapshot;
 
   constructor(options: BotStoreOptions) {
-    this.options = options;
+    const taskFileBytes = options.taskFileCache ?? new TaskFileByteCache(createMemoryTaskFileCacheOps());
+    this.options = options.taskCache
+      ? { ...options, taskCache: withTaskFileRetirement(options.taskCache, taskFileBytes) }
+      : options;
+    this.taskFiles = this.createTaskFilesController(taskFileBytes);
+    this.taskQueue = this.createTaskQueueController();
     this.groups = new BotGroupStore(options);
     this.skillResources = new SkillResourcesStore({ account: options.account, crypto: options.crypto, now: options.now });
+    this.spaces = this.createSpacesStore();
+    this.knowledge = this.createKnowledgeStore();
+    this.spacePolicies = new BotSpacePolicyStore({
+      account: options.account,
+      registration: () => this.registration,
+      randomId: async () => b64urlEncode(await options.crypto.randomBytes(12)),
+      onSaved: (target, saved, draft) => { void this.reconnectForSpaces(target.nodeId, target.botId, { ...saved, enabled: draft.enabled }); },
+    });
     this.sha256Hex = options.sha256Hex ?? defaultSha256Hex;
     this.now = options.now ?? Date.now;
     this.snapshot = {
@@ -716,6 +944,116 @@ export class BotStore {
     for (const listener of this.listeners) {
       try { listener(); } catch { /* UI observer */ }
     }
+    this.syncSpaces();
+  }
+
+  /** Re-attach the space and knowledge stores when the connection, context, topic or login changed. */
+  private syncSpaces(force = false): void {
+    // Field initializers run before the constructor body assigns the stores.
+    if (!this.spaces || !this.knowledge) return;
+    const conn = this.connection;
+    const context = this.snapshot.active?.context ?? null;
+    const thread = conn ? this.currentThreadId(conn) : null;
+    const seen = this.spacesSeen;
+    if (!force && seen && seen.conn === conn && seen.context === context && seen.thread === thread && seen.owner === this.owner) return;
+    this.spacesSeen = { conn, context, thread, owner: this.owner };
+    this.spaces.syncScope();
+    this.knowledge.syncScope();
+  }
+
+  private spaceToken(knowledge: boolean): BotSpaceToken | null {
+    const conn = this.connection;
+    const active = this.snapshot.active;
+    if (!conn || !active || active.context !== conn.context) return null;
+    if (!(knowledge ? supportsBotKnowledge(conn.context) : supportsBotSpaces(conn.context))) return null;
+    if (!this.isCurrentAuthorizedConnection(conn)) return null;
+    return { conn, context: conn.context, threadId: this.currentThreadId(conn) };
+  }
+
+  private spaceScope(token: BotSpaceToken): BotSpaceScopeInfo {
+    const ctx = token.context;
+    const owner = this.owner;
+    return {
+      connKey: JSON.stringify([ctx.nodeId, ctx.botId, ctx.accountId, ctx.registrationId, ctx.authEpoch, ctx.bindingId, ctx.leaseId,
+        owner?.platformOrigin ?? null, owner?.loginSessionId ?? null, this.connectionSerials.get(token.conn) ?? 0]),
+      threadId: this.connection === token.conn ? this.currentThreadId(token.conn) : token.threadId,
+      knowledge: supportsBotKnowledge(ctx),
+    };
+  }
+
+  private isLiveSpaceToken(token: BotSpaceToken, knowledge: boolean): boolean {
+    return this.connection === token.conn
+      && this.snapshot.active?.context === token.context
+      && (knowledge ? supportsBotKnowledge(token.context) : supportsBotSpaces(token.context))
+      && this.isCurrentAuthorizedConnection(token.conn)
+      && this.currentThreadId(token.conn) === token.threadId;
+  }
+
+  private createSpacesStore(): BotSpacesStore<BotSpaceToken> {
+    return new BotSpacesStore<BotSpaceToken>({
+      liveToken: () => this.spaceToken(false),
+      isLive: token => this.isLiveSpaceToken(token, false),
+      scope: token => this.spaceScope(token),
+      request: (token, method, args) => token.conn.rpc(method, args as never),
+      newId: async prefix => `${prefix}_${b64urlEncode(await this.options.crypto.randomBytes(12))}`,
+      now: () => this.now(),
+      isMainThread: threadId => {
+        const active = this.snapshot.active;
+        return threadId.startsWith("main:") || threadId === active?.context?.threadId
+          || active?.threads.some(thread => thread.threadId === threadId && thread.isMain) === true;
+      },
+      onItems: items => this.reconcileCachedThreadSpaces(items),
+      threadEmpty: threadId => {
+        const active = this.snapshot.active;
+        if (!active) return false;
+        if ((active.activeThreadId ?? active.context?.threadId) === threadId) {
+          return active.historyLoaded && active.messages.length === 0 && !active.streaming && !active.inFlightRequest;
+        }
+        return active.threads.find(thread => thread.threadId === threadId)?.messageCount === 0;
+      },
+      onScopeDenied: () => {
+        this.knowledge.wipe(null);
+        this.retireCachedSpaceThreads();
+      },
+    });
+  }
+
+  /** P7: remember in the offline cache which space a topic's cached content belongs to. */
+  private recordCachedThreadSpace(threadId: string, turnId: string): void {
+    const route = this.spaces.getSnapshot().turnRoutes[turnId];
+    const scope = this.activeCacheScope();
+    if (!route || !scope) return;
+    const revision = this.spaces.getSnapshot().items.find(item => item.spaceId === route.spaceId)?.revision ?? 0;
+    this.options.cache.recordThreadSpace(scope, threadId, route.spaceId, revision);
+  }
+
+  /** P7: a live space list retires cached topics whose space disappeared or changed its policy revision. */
+  private reconcileCachedThreadSpaces(items: readonly { readonly spaceId: string; readonly revision: number }[]): void {
+    const active = this.snapshot.active;
+    if (!active || !this.activeCacheScope()) return;
+    for (const threadId of this.options.cache.reconcileThreadSpaces(active.nodeId, active.botId, items)) this.threadStates.delete(threadId);
+  }
+
+  /** P7: a scope-level denial retires the offline cache of the current topic and of every space-scoped topic. */
+  private retireCachedSpaceThreads(): void {
+    const active = this.snapshot.active;
+    const conn = this.connection;
+    if (!active) return;
+    const threadIds = new Set(Object.keys(this.options.cache.getThreadSpaces(active.nodeId, active.botId)));
+    if (conn) threadIds.add(this.currentThreadId(conn));
+    for (const threadId of threadIds) if (threadId !== (active.activeThreadId ?? conn?.context.threadId)) this.threadStates.delete(threadId);
+    this.options.cache.retireThreads(active.nodeId, active.botId, [...threadIds]);
+  }
+
+  private createKnowledgeStore(): BotKnowledgeStore<BotSpaceToken> {
+    return new BotKnowledgeStore<BotSpaceToken>({
+      liveToken: () => this.spaceToken(true),
+      isLive: token => this.isLiveSpaceToken(token, true),
+      scope: token => this.spaceScope(token),
+      request: (token, method, args) => token.conn.rpc(method, args as never),
+      spaceRevision: spaceId => this.spaces.getSnapshot().items.find(item => item.spaceId === spaceId)?.revision,
+      onScopeDenied: () => this.spaces.markScopeDenied(),
+    });
   }
 
   private updateActive(updater: (active: ActiveBotSessionSnapshot) => ActiveBotSessionSnapshot): void {
@@ -742,6 +1080,7 @@ export class BotStore {
     this.foreground = foreground;
     if (foreground) this.syncSession();
     this.groups.setForeground(foreground);
+    if (foreground) void this.knowledge.onForeground();
     if (foreground) {
       if (this.owner) {
         void this.refreshDirectory();
@@ -767,10 +1106,17 @@ export class BotStore {
       this.registration?.epoch !== registration?.epoch;
     this.registration = registration;
     this.options.cache.confirmRegistration(registration);
+    this.options.taskCache?.confirmRegistration(registration);
     if (changed) {
+      this.cachedTaskScope = null;
+      this.taskQueue.forget();
       this.groupDirectory = [];
       this.groups.reset(registration);
       this.skillResources.reset(registration);
+      this.spaces.reset();
+      this.knowledge.reset();
+      this.spacePolicies.reset();
+      this.spacesReconnectRun++;
       this.resetPersonalAuthorization();
       if (registration && this.owner && this.options.account.listPersonalBots) {
         this.setPersonal({ scope: this.personalScope });
@@ -816,6 +1162,7 @@ export class BotStore {
           schedules: [],
           schedulesLoading: false,
           schedulesError: null,
+          tasks: createEmptyBotTasksState({ degradedReason: registration ? "offline" : "revoked" }),
           selectedModel: null,
           modelEfforts: {},
           selectedReasoningEffort: null,
@@ -837,6 +1184,125 @@ export class BotStore {
     }
   }
 
+  /**
+   * After a space policy save: the open connection negotiates spaces only in its handshake, so re-dial the same Bot
+   * (existing reconnect path) until the connection negotiates spaces and the node lists the saved state (the saved
+   * revision, or no entry for a disabled space), with the configured backoff and at most one dial per delay.
+   * Before every attempt it waits until no turn runs and no other dial (manual, foreground or registration) is in
+   * progress, then checks again: a policy already in effect is never re-dialed, so knowledge, sync, topic switches and
+   * other calls on the connection are not cancelled for nothing. The check is a direct `bot/space/list` on the
+   * connection's main thread and does not touch the visible space view. Its answer counts only if, when it returns,
+   * the same connection is still live and idle; otherwise the flow waits again and re-checks the latest connection.
+   * The dial starts in the same synchronous step as that last check. A list that cannot be read proves nothing: no
+   * dial for it, the next delay checks again, and the flow ends `unverified` if it never could. A newer save, another
+   * Bot, logout, registration change or revoke cancels it.
+   */
+  reconnectForSpaces(nodeId: string, botId: string, saved?: { readonly spaceId: string; readonly revision: number; readonly enabled?: boolean }): Promise<SpacesReconnectOutcome> {
+    const run = ++this.spacesReconnectRun;
+    const generation = this.sessionGeneration;
+    const delays = this.options.spacesReconnectDelaysMs ?? SPACES_RECONNECT_DELAYS_MS;
+    const sleep = this.options.spacesReconnectSleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
+    const current = () => run === this.spacesReconnectRun && generation === this.sessionGeneration
+      && this.snapshot.active?.nodeId === nodeId && this.snapshot.active.botId === botId
+      && this.snapshot.active.connectionState !== "revoked";
+    /** `applied`: in effect; `pending`: a dial is needed; `unknown`: the node's answer could not be read. */
+    const check = async (conn: BotConnectionHandle | null): Promise<"applied" | "pending" | "unknown"> => {
+      const active = this.snapshot.active;
+      if (!active || !conn || active.connectionState !== "connected" || !supportsBotSpaces(active.context)) return "pending";
+      if (!saved) return "applied";
+      let parsed;
+      try {
+        parsed = parseBotSpaceListResponse(await conn.rpc("bot/space/list", { threadId: conn.context.threadId }));
+      } catch {
+        return "unknown";
+      }
+      if (!parsed) return "unknown";
+      const item = parsed.items.find(entry => entry.spaceId === saved.spaceId);
+      if (item && item.revision >= saved.revision) return "applied";
+      // The node lists only enabled spaces: a disabled save is in effect once a valid list no longer has the space.
+      return saved.enabled === false && !item ? "applied" : "pending";
+    };
+    /**
+     * Settle, check, and accept the answer only if nothing changed while it was in flight (same live connection, no
+     * turn, no dial). With `dial`, a `pending` answer starts the re-dial in that same synchronous step, so no turn or
+     * other dial can begin between the last check and the dial. Each repeat first awaits a state change or an RPC.
+     */
+    const decide = async (dial: boolean): Promise<{ verdict: "applied" | "pending" | "unknown"; dialing?: Promise<void> } | null> => {
+      for (;;) {
+        if (!current()) return null;
+        await this.waitForRedialIdle(current);
+        if (!current()) return null;
+        const conn = this.connection;
+        const checked = this.snapshot.active;
+        const verdict = await check(conn);
+        if (!current()) return null;
+        const now = this.snapshot.active;
+        if (this.connection !== conn || now?.connectionState !== checked?.connectionState || now?.context !== checked?.context
+          || !this.spacesRedialIdle()) continue;
+        return { verdict, ...(dial && verdict === "pending" ? { dialing: this.reconnectActive() } : {}) };
+      }
+    };
+    const flow = (async (): Promise<SpacesReconnectOutcome> => {
+      if (!current()) return "skipped";
+      // Immediate look (never dials): already in effect on the open connection.
+      const opened = this.connection;
+      let last = await check(opened);
+      if (!current()) return "cancelled";
+      if (last === "applied" && this.connection === opened) return "skipped";
+      let dialed = false;
+      for (const delay of delays) {
+        await sleep(delay);
+        const before = await decide(true);
+        if (!before) return "cancelled";
+        last = before.verdict;
+        if (last === "applied") return dialed ? "negotiated" : "skipped";
+        if (!before.dialing) continue;
+        dialed = true;
+        await before.dialing;
+        // Another dial may have replaced this one; judge the connection it leaves behind.
+        const after = await decide(false);
+        if (!after) return "cancelled";
+        last = after.verdict;
+        if (last === "applied") return "negotiated";
+      }
+      return last === "unknown" ? "unverified" : "exhausted";
+    })();
+    this.spacesReconnect = flow;
+    return flow;
+  }
+
+  /** The latest controlled space reconnect (tests and diagnostics). */
+  pendingSpacesReconnect(): Promise<SpacesReconnectOutcome> {
+    return this.spacesReconnect;
+  }
+
+  /** No turn runs and no dial is in progress on the active Bot. */
+  private spacesRedialIdle(): boolean {
+    const active = this.snapshot.active;
+    if (!active) return true;
+    if (active.connectionState === "connecting" || active.connectionState === "reconnecting") return false;
+    // An unknown-outcome send is not running; re-dialing is how it is reconciled.
+    return (active.inFlightRequest === null || active.inFlightRequest.outcome === "unknown") && active.streaming === null;
+  }
+
+  /** Resolves once {@link spacesRedialIdle} holds (or the flow is no longer current). */
+  private waitForRedialIdle(current: () => boolean): Promise<void> {
+    const idle = () => !current() || this.spacesRedialIdle();
+    if (idle()) return Promise.resolve();
+    return new Promise(resolve => {
+      const stop = this.subscribe(() => {
+        if (!idle()) return;
+        stop();
+        resolve();
+      });
+    });
+  }
+
+  /** Approved registration the Bot connections use, or `null` before it is confirmed. */
+  registrationId(): string | null {
+    return this.registration?.registrationId ?? null;
+  }
+
   /** Synchronous fence on logout, account switch, or session expiration. */
   invalidate(): void {
     this.resetSession(null);
@@ -844,8 +1310,11 @@ export class BotStore {
 
   private resetSession(session: PlatformSessionRecord | null): void {
     this.sessionGeneration++;
+    this.spacesReconnectRun++;
     this.owner = session;
     this.registration = undefined;
+    this.cachedTaskScope = null;
+    this.taskQueue.forget();
     this.directoryAbort?.abort();
     this.directoryAbort = null;
     this.resetPersonalAuthorization();
@@ -855,9 +1324,13 @@ export class BotStore {
     this.options.publicTransport.closeAll?.();
     // Bootstrap has already loaded the cache for this login. Set the target owner directly.
     this.options.cache.setSession(session);
+    this.options.taskCache?.setSession(session);
     this.groupDirectory = [];
     this.groups.reset(null);
     this.skillResources.reset(null);
+    this.spaces.reset();
+    this.knowledge.reset();
+    this.spacePolicies.reset();
     this.publish({
       directoryStatus: "idle",
       bots: [],
@@ -874,6 +1347,7 @@ export class BotStore {
   async retireLogin(): Promise<void> {
     this.invalidate();
     await this.options.cache.retireLogin();
+    await this.options.taskCache?.retireLogin();
   }
 
   async refreshDirectory(): Promise<void> {
@@ -939,6 +1413,15 @@ export class BotStore {
     const previousCache = this.snapshot.cachedBots;
     if (this.registration) {
       this.options.cache.reconcileDirectory(bots);
+      const liveGrants = new Map(bots.map(b => [`${b.nodeId}:${b.bot.botId}`, b.grantEpoch] as const));
+      for (const prev of previousCache) {
+        const nextGrant = liveGrants.get(`${prev.nodeId}:${prev.botId}`);
+        if (nextGrant === undefined || nextGrant !== prev.grantEpoch) {
+          this.options.taskCache?.retireBot(prev.nodeId, prev.botId);
+        }
+      }
+      // Task snapshots may exist for bots with no chat-cache entry: reconcile them against the live directory too.
+      this.options.taskCache?.reconcileDirectory(liveGrants);
       this.groupDirectory = bots;
       this.groups.syncDirectory(bots, this.snapshot.personal.directory?.bots ?? []);
     }
@@ -951,12 +1434,18 @@ export class BotStore {
       const cachedGrantEpoch = active.offlineSavedAt !== null
         ? previousCache.find(bot => bot.nodeId === active.nodeId && bot.botId === active.botId)?.grantEpoch
         : undefined;
-      const currentGrantEpoch = active.context?.authEpoch.botGrant ?? cachedGrantEpoch;
+      const cachedTaskGrantEpoch =
+        this.cachedTaskScope && this.cachedTaskScope.nodeId === active.nodeId && this.cachedTaskScope.botId === active.botId
+          ? this.cachedTaskScope.botGrantEpoch
+          : undefined;
+      const currentGrantEpoch = active.context?.authEpoch.botGrant ?? cachedGrantEpoch ?? cachedTaskGrantEpoch;
       const personal = this.findPersonalBot(active.nodeId, active.botId);
       const awaitingFirstGrant = personal?.state === "ready" && currentGrantEpoch === undefined;
       if ((!match && !awaitingFirstGrant) || (match && currentGrantEpoch !== undefined && match.grantEpoch !== currentGrantEpoch)) {
         this.teardownConnection("grant-changed");
         this.options.cache.retireBot(active.nodeId, active.botId);
+        this.options.taskCache?.retireBot(active.nodeId, active.botId);
+        this.cachedTaskScope = null;
         this.threadStates.clear();
         nextActive = {
           ...active,
@@ -972,6 +1461,7 @@ export class BotStore {
           inFlightRequest: null,
           turnRecovery: null,
           pendingConfirmations: [],
+          tasks: createEmptyBotTasksState({ degradedReason: "revoked" }),
           computer: null,
           computerStateMode: null,
           computerStateReason: null,
@@ -1224,7 +1714,10 @@ export class BotStore {
     for (const item of this.snapshot.personal.directory?.bots ?? []) {
       if (item.state === "ready") continue;
       if (active?.nodeId === item.nodeId && active.botId === item.botId) this.closeBot();
-      if (item.state !== "preparing") this.options.cache.retireBot(item.nodeId, item.botId);
+      if (item.state !== "preparing") {
+        this.options.cache.retireBot(item.nodeId, item.botId);
+        this.options.taskCache?.retireBot(item.nodeId, item.botId);
+      }
     }
   }
 
@@ -1258,6 +1751,8 @@ export class BotStore {
         }))
       : [];
 
+    this.bumpAllTaskEpochs();
+    this.cachedTaskScope = null;
     this.lastTrackedTurn = null;
     this.seenTerminalTurnIds.clear();
     this.deliverableCache.clear();
@@ -1278,6 +1773,10 @@ export class BotStore {
         }))
       : [];
 
+    const expectedGrantEpoch = dirEntry?.grantEpoch ?? cachedEntry?.grantEpoch;
+    const cachedTasks = this.hydrateTasksFromCache(nodeId, botId, expectedGrantEpoch, cachedThreads?.activeThreadId)
+      ?? this.hydrateTasksFromCache(nodeId, botId, expectedGrantEpoch);
+
     const activeSnapshot: ActiveBotSessionSnapshot = {
       nodeId,
       botId,
@@ -1285,8 +1784,8 @@ export class BotStore {
       nodeDisplayName: dirEntry?.nodeDisplayName ?? cachedEntry?.nodeDisplayName ?? nodeId,
       description: dirEntry?.bot.description ?? cachedEntry?.description ?? "",
       connectionState: "connecting",
-      offlineReadOnly: initialMessages.length > 0,
-      offlineSavedAt: cachedHistory?.savedAt ?? null,
+      offlineReadOnly: initialMessages.length > 0 || Boolean(cachedTasks?.items.length),
+      offlineSavedAt: cachedHistory?.savedAt ?? cachedTasks?.syncedAt ?? null,
       context: null,
       activeThreadId: null,
       threads: initialThreads,
@@ -1315,6 +1814,7 @@ export class BotStore {
       schedules: [],
       schedulesLoading: false,
       schedulesError: null,
+      tasks: cachedTasks ?? createEmptyBotTasksState({ degradedReason: initialMessages.length > 0 ? "offline" : "no_permission" }),
       deliverables: [],
       computer: null,
       computerStateMode: null,
@@ -1335,7 +1835,9 @@ export class BotStore {
   }
 
   closeBot(): void {
+    this.spacesReconnectRun++;
     this.teardownConnection("user-closed");
+    this.cachedTaskScope = null;
     this.lastTrackedTurn = null;
     this.computerActiveTurnId = null;
     this.seenTerminalTurnIds.clear();
@@ -1352,10 +1854,13 @@ export class BotStore {
 
     const registration = this.registration;
     if (!registration) {
+      this.bumpAllTaskEpochs();
+      this.cachedTaskScope = null;
       this.updateActive(a => ({
         ...a,
         connectionState: "offline",
         offlineReadOnly: true,
+        tasks: this.offlineTasksState(a.tasks),
         lastError: "手机登记尚未确认，当前为离线只读视图",
       }));
       return;
@@ -1367,18 +1872,44 @@ export class BotStore {
     this.connectAbort = controller;
     const { nodeId, botId } = active;
 
-    this.updateActive(a => ({
-      ...a,
-      connectionState: isReconnect ? "reconnecting" : "connecting",
-      loadingModelOptions: false,
-      modelOptionsError: null,
-      savingModel: false,
-      inFlightRequest: a.inFlightRequest ? { ...a.inFlightRequest, outcome: "unknown" } : null,
-      turnRecovery: a.turnRecovery?.status === "checking" ? null : a.turnRecovery,
-      loadingHistory: false,
-      lastError: null,
-      revokedReason: null,
-    }));
+    this.updateActive(a => {
+      const dirEntry = this.snapshot.bots.find(b => b.nodeId === nodeId && b.bot.botId === botId);
+      const cachedEntry = this.snapshot.cachedBots.find(b => b.nodeId === nodeId && b.botId === botId);
+      const expectedGrantEpoch = a.context?.authEpoch.botGrant ?? dirEntry?.grantEpoch ?? cachedEntry?.grantEpoch;
+      const reconnectingTasks = isReconnect
+        ? (a.tasks.items.length === 0
+            ? (this.hydrateTasksFromCache(nodeId, botId, expectedGrantEpoch, a.activeThreadId ?? undefined)
+                ?? this.hydrateTasksFromCache(nodeId, botId, expectedGrantEpoch)
+                ?? this.offlineTasksState(a.tasks))
+            : this.offlineTasksState(a.tasks))
+        : {
+            ...a.tasks,
+            loading: false,
+            loadingMore: false,
+            detail: a.tasks.detail
+              ? {
+                  ...a.tasks.detail,
+                  loading: false,
+                  reconciling: false,
+                  evidence: a.tasks.detail.evidence ? { ...a.tasks.detail.evidence, loading: false } : null,
+                  events: a.tasks.detail.events ? { ...a.tasks.detail.events, loading: false } : null,
+                }
+              : null,
+          };
+      return {
+        ...a,
+        connectionState: isReconnect ? "reconnecting" : "connecting",
+        loadingModelOptions: false,
+        modelOptionsError: null,
+        savingModel: false,
+        inFlightRequest: a.inFlightRequest ? { ...a.inFlightRequest, outcome: "unknown" } : null,
+        turnRecovery: a.turnRecovery?.status === "checking" ? null : a.turnRecovery,
+        loadingHistory: false,
+        tasks: reconnectingTasks,
+        lastError: null,
+        revokedReason: null,
+      };
+    });
 
     const isStillTarget = () =>
       !controller.signal.aborted &&
@@ -1409,6 +1940,9 @@ export class BotStore {
         connectRes.code === "permission/denied" ||
         connectRes.code === "device/not-approved";
       if (revoked) {
+        this.bumpAllTaskEpochs();
+        this.options.taskCache?.retireBot(nodeId, botId);
+        this.cachedTaskScope = null;
         this.groups.retireAnchor(nodeId, botId);
         this.threadStates.clear();
         this.updateActive(a => ({
@@ -1425,6 +1959,7 @@ export class BotStore {
           inFlightRequest: null,
           turnRecovery: null,
           pendingConfirmations: [],
+          tasks: createEmptyBotTasksState({ degradedReason: "revoked" }),
           computer: null,
           computerStateMode: null,
           computerStateReason: null,
@@ -1468,11 +2003,13 @@ export class BotStore {
       }
 
       this.connection = conn;
+      this.connectionSerials.set(conn, ++this.connectionSerial);
       this.connectAbort = null;
       const ctx = conn.context;
       const chatFeatures = ctx.negotiatedCaps.includes(BOT_CAP_CHAT_FEATURES) ? ctx.chatFeatures : undefined;
       const dirEntry = this.snapshot.bots.find(b => b.nodeId === nodeId && b.bot.botId === botId);
 
+      this.bumpAllTaskEpochs();
       this.updateActive(a => {
         const dropPreview = a.offlineSavedAt !== null
           && !this.options.cache.getActiveHistory(nodeId, botId, ctx.authEpoch.botGrant);
@@ -1485,6 +2022,62 @@ export class BotStore {
           supportsThreads && a.activeThreadId
             ? a.activeThreadId
             : (ctx.threadsSummary?.activeThreadId ?? ctx.threadId);
+        const baseSupported = supportsBotTasks(ctx);
+        const tasksSupported = supportsBotTasksView(ctx);
+        const tasksExecuteSupported = supportsBotTasksExecute(ctx);
+        const nextTaskScopeKey = botTaskScopeKey(ctx, resolvedThreadId);
+        const nextTaskDegradedReason = deriveTaskDegradedReason({
+          context: ctx,
+          connectionState: "connected",
+          offlineReadOnly: false,
+        });
+        const preserveTasks = tasksSupported
+          && !dropPreview
+          && a.connectionState !== "revoked"
+          && a.revokedReason === null
+          && a.tasks.scopeKey !== null
+          && a.tasks.scopeKey === nextTaskScopeKey;
+        const nextCacheScope = tasksSupported ? this.buildTaskCacheScope(ctx, resolvedThreadId) : null;
+        this.cachedTaskScope = nextCacheScope;
+        const cachedScopeSnap = tasksSupported && !dropPreview && nextCacheScope
+          ? this.options.taskCache?.getScopeSnapshot(nextCacheScope) ?? null
+          : null;
+        const nextDrafts = preserveTasks
+          ? (Object.keys(a.tasks.localDrafts).length > 0 ? a.tasks.localDrafts : (cachedScopeSnap?.drafts ?? {}))
+          : (cachedScopeSnap?.drafts ?? {});
+        const nextTasks: BotTasksSessionState = preserveTasks
+          ? {
+              ...a.tasks,
+              supported: tasksSupported,
+              baseSupported,
+              executeSupported: tasksExecuteSupported,
+              degradedReason: nextTaskDegradedReason,
+              scopeKey: nextTaskScopeKey,
+              loading: false,
+              loadingMore: false,
+              error: null,
+              localDrafts: nextDrafts,
+              queue: supportsBotTaskQueue(ctx) ? a.tasks.queue : null,
+              detail: a.tasks.detail
+                ? {
+                    ...a.tasks.detail,
+                    loading: false,
+                    reconciling: false,
+                    evidence: a.tasks.detail.evidence ? { ...a.tasks.detail.evidence, loading: false } : null,
+                    // The event stream is filtered by queue capability. Restart its cursor when the filter changes.
+                    events: a.tasks.detail.events && supportsBotTaskQueue(a.context) === supportsBotTaskQueue(ctx)
+                      ? { ...a.tasks.detail.events, loading: false } : null,
+                  }
+                : null,
+            }
+          : createEmptyBotTasksState({
+              supported: tasksSupported,
+              baseSupported,
+              executeSupported: tasksExecuteSupported,
+              degradedReason: nextTaskDegradedReason,
+              scopeKey: nextTaskScopeKey,
+              localDrafts: nextDrafts,
+            });
         return {
           ...a,
           connectionState: "connected",
@@ -1500,6 +2093,7 @@ export class BotStore {
           imageModels: chatFeatures?.imageModels ?? [],
           attachmentMimeTypes: chatFeatures?.attachmentMimeTypes,
           pendingConfirmations: ctx.pendingConfirmations.map(c => ({ confirmation: c, submitting: false })),
+          tasks: nextTasks,
           computer: computerCtx,
           computerStateMode: computerCtx?.controlMode ?? null,
           computerStateReason: null,
@@ -1508,6 +2102,8 @@ export class BotStore {
           revokedReason: null,
         };
       });
+      // A preserved queue view is an earlier reading: offer only 复核 / refresh until it is re-read.
+      this.taskQueue.markStale();
 
       const scope = this.activeCacheScope();
       const pending = scope ? this.options.cache.getPendingTurn(scope) : null;
@@ -1524,6 +2120,9 @@ export class BotStore {
       if (!isStillTarget()) return;
       const code = error instanceof BotError ? error.code : "transport/internal";
       if (code === "permission/denied") {
+        this.bumpAllTaskEpochs();
+        this.options.taskCache?.retireBot(nodeId, botId);
+        this.cachedTaskScope = null;
         this.groups.retireAnchor(nodeId, botId);
         this.threadStates.clear();
         this.updateActive(a => ({
@@ -1540,6 +2139,7 @@ export class BotStore {
           inFlightRequest: null,
           turnRecovery: null,
           pendingConfirmations: [],
+          tasks: createEmptyBotTasksState({ degradedReason: "revoked" }),
           computer: null,
           computerStateMode: null,
           computerStateReason: null,
@@ -1589,8 +2189,11 @@ export class BotStore {
       if (active && (active.activeThreadId ?? ctx.threadId) === targetThreadId) {
         this.persistActiveHistory(active.messages, active.hasMoreHistory, dirEntry);
       }
-    } catch {
-      /* History failure will still allow subscribe/retry. */
+    } catch (error) {
+      if (isStillTarget() && this.connection === conn && error instanceof BotError && error.code === "permission/denied") {
+        this.handleThreadHistoryDenied(conn, targetThreadId);
+      }
+      /* Other history failures still allow subscribe/retry. */
     }
 
     if (!isStillTarget() || this.connection !== conn) return;
@@ -1603,11 +2206,47 @@ export class BotStore {
     if (pending?.outcome === "unknown" && hasTurnStatus(conn.context)) {
       void this.checkTurnStatus(conn, pending);
     }
-    // Load threads & schedules best-effort
+    // Snapshots cached under an older bot grant epoch are no longer authorized.
+    this.options.taskCache?.retireOtherGrants(ctx.nodeId, ctx.botId, ctx.authEpoch.botGrant);
+    // Load threads, schedules & read-only managed tasks best-effort
     if (ctx.negotiatedCaps.includes(BOT_CAP_THREADS)) {
       void this.refreshThreads();
     }
     void this.refreshSchedules();
+    if (supportsBotTasksView(ctx) && this.currentThreadId(conn) === targetThreadId) {
+      // On connect/reconnect: force all phone-local drafts to require explicit re-verification;
+      // perform strictly read-only refreshTasks (+ refreshTaskDetail if open) with ZERO send/status/auto-submit!
+      const cacheScope = this.buildTaskCacheScope(ctx, targetThreadId);
+      const reverifyNotice = "重连后需先核验原任务状态，未自动发送";
+      if (cacheScope) {
+        this.cachedTaskScope = cacheScope;
+        this.options.taskCache?.markDraftsReverifyRequired(cacheScope, reverifyNotice);
+      }
+      this.updateActive(a => {
+        const draftEntries = Object.entries(a.tasks.localDrafts);
+        if (draftEntries.length === 0) return a;
+        const nextDrafts: Record<string, BotTaskLocalDraft> = {};
+        for (const [taskId, draft] of draftEntries) {
+          nextDrafts[taskId] = {
+            ...draft,
+            status: "reverify_required",
+            statusDetail: reverifyNotice,
+          };
+        }
+        return {
+          ...a,
+          tasks: {
+            ...a.tasks,
+            localDrafts: nextDrafts,
+          },
+        };
+      });
+      const openTaskId = this.snapshot.active?.tasks.selectedTaskId ?? null;
+      void this.refreshTasks();
+      if (openTaskId) {
+        void this.refreshTaskDetail(openTaskId);
+      }
+    }
   }
 
   private async resumeTurn(
@@ -1676,12 +2315,28 @@ export class BotStore {
   }
 
   private fallbackToOffline(message: string, securityReject: boolean): void {
+    this.bumpAllTaskEpochs();
+    if (securityReject) {
+      this.cachedTaskScope = null;
+    }
     this.updateActive(a => {
-      const hasCached = a.messages.length > 0 && !securityReject;
+      const dirEntry = this.snapshot.bots.find(b => b.nodeId === a.nodeId && b.bot.botId === a.botId);
+      const cachedEntry = this.snapshot.cachedBots.find(b => b.nodeId === a.nodeId && b.botId === a.botId);
+      const expectedGrantEpoch = a.context?.authEpoch.botGrant ?? dirEntry?.grantEpoch ?? cachedEntry?.grantEpoch;
+      const hydratedTasks = !securityReject && a.tasks.items.length === 0
+        ? (this.hydrateTasksFromCache(a.nodeId, a.botId, expectedGrantEpoch, a.activeThreadId ?? undefined)
+            ?? this.hydrateTasksFromCache(a.nodeId, a.botId, expectedGrantEpoch))
+        : null;
+      const nextTasks = securityReject
+        ? createEmptyBotTasksState({ degradedReason: "no_permission" })
+        : hydratedTasks ?? this.offlineTasksState(a.tasks);
+      const hasCached = !securityReject && (a.messages.length > 0 || nextTasks.items.length > 0);
       return {
         ...a,
         connectionState: securityReject ? "error" : hasCached ? "offline" : "error",
         offlineReadOnly: hasCached,
+        offlineSavedAt: a.offlineSavedAt ?? hydratedTasks?.syncedAt ?? null,
+        tasks: nextTasks,
         lastError: message,
       };
     });
@@ -1711,30 +2366,50 @@ export class BotStore {
           }
         : active.inFlightRequest;
 
+    this.bumpAllTaskEpochs();
     this.stopComputerStreamsBestEffort();
-    this.updateActive(a => ({
-      ...a,
-      connectionState: "offline",
-      offlineReadOnly: a.messages.length > 0,
-      loadingModelOptions: false,
-      modelOptionsError: null,
-      savingModel: false,
-      computer: null,
-      computerStateMode: null,
-      computerStateReason: null,
-      computerProfile: null,
-      computerTurnRecords: a.computerTurnRecords.map(r => (r.live ? { ...r, live: false } : r)),
-      inFlightRequest: nextInFlight,
-      turnRecovery: nextInFlight && a.turnRecovery?.status === "checking" ? null : a.turnRecovery,
-      lastError: info.error?.message ?? "与 Bot 节点的连接已断开",
-    }));
+    this.updateActive(a => {
+      const dirEntry = this.snapshot.bots.find(b => b.nodeId === nodeId && b.bot.botId === botId);
+      const cachedEntry = this.snapshot.cachedBots.find(b => b.nodeId === nodeId && b.botId === botId);
+      const expectedGrantEpoch = a.context?.authEpoch.botGrant ?? dirEntry?.grantEpoch ?? cachedEntry?.grantEpoch;
+      const hydratedTasks = a.tasks.items.length === 0
+        ? (this.hydrateTasksFromCache(nodeId, botId, expectedGrantEpoch, a.activeThreadId ?? undefined)
+            ?? this.hydrateTasksFromCache(nodeId, botId, expectedGrantEpoch))
+        : null;
+      const nextTasks = hydratedTasks ?? this.offlineTasksState(a.tasks);
+      return {
+        ...a,
+        connectionState: "offline",
+        offlineReadOnly: a.messages.length > 0 || nextTasks.items.length > 0,
+        offlineSavedAt: a.offlineSavedAt ?? hydratedTasks?.syncedAt ?? nextTasks.syncedAt ?? null,
+        loadingModelOptions: false,
+        modelOptionsError: null,
+        savingModel: false,
+        tasks: nextTasks,
+        computer: null,
+        computerStateMode: null,
+        computerStateReason: null,
+        computerProfile: null,
+        computerTurnRecords: a.computerTurnRecords.map(r => (r.live ? { ...r, live: false } : r)),
+        inFlightRequest: nextInFlight,
+        turnRecovery: nextInFlight && a.turnRecovery?.status === "checking" ? null : a.turnRecovery,
+        lastError: info.error?.message ?? "与 Bot 节点的连接已断开",
+      };
+    });
   }
 
   private handleRevoked(nodeId: string, botId: string, gen: number, reason: BotAccessRevokedReason): void {
     if (gen !== this.sessionGeneration) return;
+    this.bumpAllTaskEpochs();
     this.stopComputerStreamsBestEffort();
     this.options.cache.retireBot(nodeId, botId, false);
+    this.options.taskCache?.retireBot(nodeId, botId);
+    if (this.snapshot.active?.nodeId === nodeId && this.snapshot.active?.botId === botId) {
+      this.cachedTaskScope = null;
+    }
     this.groups.retireAnchor(nodeId, botId, reason);
+    this.spaces.reset();
+    this.knowledge.reset();
     this.deliverableCache.clear();
     this.threadStates.clear();
     this.lastTrackedTurn = null;
@@ -1760,6 +2435,7 @@ export class BotStore {
             inFlightRequest: null,
             turnRecovery: null,
             pendingConfirmations: [],
+            tasks: createEmptyBotTasksState({ degradedReason: "revoked" }),
             deliverables: [],
             computer: null,
             computerStateMode: null,
@@ -1792,6 +2468,10 @@ export class BotStore {
     switch (frame.t) {
       case "bot/turn/started": {
         this.lastTrackedTurn = { turnId: frame.turnId, lastSeq: frame.seq };
+        if (supportsBotSpaces(active.context)) {
+          this.spaces.onTurnStarted(frame);
+          this.recordCachedThreadSpace(frame.threadId, frame.turnId);
+        }
         this.updateActive(a => {
           const currentThread = a.activeThreadId ?? a.context?.threadId;
           if (currentThread && frame.threadId !== currentThread) {
@@ -2199,18 +2879,23 @@ export class BotStore {
       return { ok: false, code: "transport/internal", message: "发送前网络已断开，请重新发送" };
     }
 
+    let spaceTarget: string | undefined;
     try {
       const targetThreadId = this.currentThreadId(conn);
+      // P7: only the user's explicit App choice, only on nodes that negotiated spaces.
+      spaceTarget = supportsBotSpaces(conn.context) ? this.spaces.sendTarget(targetThreadId) : undefined;
       const res = (await conn.rpc("bot/turn/send", {
         requestId,
         text: original,
         threadId: targetThreadId,
         ...(attachments.length > 0 ? { attachments } : {}),
         ...(options.modelOverride ? { modelOverride: options.modelOverride } : {}),
+        ...(spaceTarget !== undefined ? { spaceTarget } : {}),
       })) as { turnId?: string; status?: string };
 
       if (this.connection !== conn) return unknownSendResult();
       const status = res?.status ?? "started";
+      if (status !== "unknown") this.spaces.onSendAccepted(targetThreadId, spaceTarget);
       if (status === "unknown") {
         this.updateActive(a => a.inFlightRequest?.requestId !== requestId ? a : {
           ...a,
@@ -2232,6 +2917,8 @@ export class BotStore {
     } catch (error) {
       if (this.connection !== conn) return unknownSendResult();
       const botErr = error instanceof BotError ? error : new BotError("turn/failed", error instanceof Error ? error.message : String(error));
+      // A refused explicit space target means the space grant changed: drop every space cache of this connection.
+      if (spaceTarget !== undefined && botErr.code === "permission/denied") this.spaces.markScopeDenied();
       const isUnknown = botErr.code === "turn/result-unknown" || botErr.code === "transport/idle-timeout" || botErr.code === "transport/internal";
       if (!isUnknown) this.clearPendingTurn(requestId);
       this.updateActive(a => a.inFlightRequest?.requestId !== requestId ? a : {
@@ -2525,12 +3212,47 @@ export class BotStore {
       });
     } catch (error) {
       if (this.connection !== conn) return;
+      if (error instanceof BotError && error.code === "permission/denied") {
+        this.handleThreadHistoryDenied(conn, targetThreadId);
+        return;
+      }
       this.updateActive(a => ({
         ...a,
         loadingHistory: false,
         lastError: error instanceof Error ? error.message : "加载历史记录失败",
       }));
     }
+  }
+
+  /**
+   * `bot/history` refused for a topic on a live connection (e.g. its space was revoked): drop the topic's in-memory
+   * messages and derived state, its offline cache and the space caches, and say so instead of showing old content.
+   */
+  private handleThreadHistoryDenied(conn: BotConnectionHandle, threadId: string): void {
+    const active = this.snapshot.active;
+    if (!active || this.connection !== conn) return;
+    this.threadStates.delete(threadId);
+    this.options.cache.retireThreads(active.nodeId, active.botId, [threadId]);
+    if (threadId === (active.activeThreadId ?? conn.context.threadId)) {
+      this.deliverableCache.clear();
+      const nextPreviews = { ...(this.snapshot.recentPreviews ?? {}) };
+      if (threadId === conn.context.threadId && delete nextPreviews[botPrefKey(active.nodeId, active.botId)]) {
+        this.publish({ ...this.snapshot, recentPreviews: nextPreviews });
+      }
+      this.updateActive(a => ((a.activeThreadId ?? conn.context.threadId) !== threadId ? a : {
+        ...a,
+        messages: [],
+        historyCursor: null,
+        hasMoreHistory: false,
+        historyLoaded: true,
+        loadingHistory: false,
+        streaming: a.streaming?.threadId === threadId ? null : a.streaming,
+        deliverables: [],
+        computerTurnRecords: [],
+        lastError: BOT_SPACE_UNAVAILABLE_TEXT,
+      }));
+    }
+    if (supportsBotSpaces(conn.context)) this.spaces.markScopeDenied();
   }
 
   isCurrentGoogleConnection(context: BotContextV1): boolean {
@@ -2668,14 +3390,1724 @@ export class BotStore {
 
   async taskRequest(context: BotContextV1, method: TaskRpcMethod, args: Record<string, unknown>, signal?: AbortSignal) {
     const conn = this.connection;
-    if (!conn || context.tasks !== true || !this.isCurrentDshConnection(context)
-      || !this.isCurrentCapabilityConnection(BOT_CAP_TASKS)) throw new BotError("capability/unavailable");
+    const requiresView = isTaskViewRpcMethod(method)
+      || (method === "bot/task/context/read" && args.taskId !== undefined);
+    const requiresExecute = isTaskExecuteRpcMethod(method);
+    const requiresFiles = isTaskFileRpcMethod(method);
+    const requiresQueue = isTaskQueueRpcMethod(method);
+    const hasCaps = supportsBotTasks(context)
+      && (!requiresView || supportsBotTasksView(context))
+      && (!requiresExecute || supportsBotTasksExecute(context))
+      && (!requiresFiles || supportsBotTaskFiles(context))
+      && (!requiresQueue || supportsBotTaskQueue(context))
+      && (method !== "bot/task/queue/submit" || supportsBotTaskQueueSubmit(context));
+    if (
+      !conn
+      || signal?.aborted
+      || !hasCaps
+      || !this.isCurrentDshConnection(context)
+      || !this.isCurrentCapabilityConnection(BOT_CAP_TASKS, conn)
+    ) {
+      throw new BotError("capability/unavailable");
+    }
     const threadId = this.currentThreadId(conn);
-    const result = await conn.rpc(method, {...args,threadId}, { signal });
-    if (signal?.aborted || !this.isCurrentDshConnection(context) || threadId !== this.currentThreadId(conn)) {
+    if (!threadId || threadId.startsWith("group:")) {
+      throw new BotError("capability/unavailable");
+    }
+    const result = await conn.rpc(method, { ...args, threadId }, { signal });
+    if (
+      signal?.aborted
+      || this.connection !== conn
+      || !this.isCurrentDshConnection(context)
+      || !this.isCurrentCapabilityConnection(BOT_CAP_TASKS, conn)
+      || threadId !== this.currentThreadId(conn)
+    ) {
       throw new BotError("turn/cancelled");
     }
+    if (!context.negotiatedCaps.includes(BOT_CAP_TASK_REFUSAL) && hasTaskRefusal(result)) {
+      throw new BotError("protocol/bad-frame", "未协商任务拒绝回执");
+    }
     return result;
+  }
+
+  private bumpAllTaskEpochs(): void {
+    this.taskFiles.reset();
+    this.taskQueue.reset();
+    this.taskWipeEpoch++;
+    this.taskListEpoch++;
+    this.taskDetailEpoch++;
+    this.taskEvidenceEpoch++;
+    this.taskEventsEpoch++;
+    this.taskReconcileEpoch++;
+  }
+
+  private bumpTaskDetailEpochs(): void {
+    this.taskFiles.reset();
+    this.taskQueue.reset();
+    this.taskDetailEpoch++;
+    this.taskEvidenceEpoch++;
+    this.taskEventsEpoch++;
+    this.taskReconcileEpoch++;
+  }
+
+  private buildTaskCacheScope(context: BotContextV1, threadId: string): BotTaskCacheScope | null {
+    const owner = this.owner;
+    const reg = this.registration;
+    if (
+      !owner
+      || owner.platformId === null
+      || !reg
+      || context.registrationId !== reg.registrationId
+      || context.authEpoch.registration !== reg.epoch
+      || !context.managedSkillSpaceId
+      || !threadId
+      || threadId.startsWith("group:")
+    ) {
+      return null;
+    }
+    return {
+      platformId: owner.platformId,
+      platformOrigin: owner.platformOrigin,
+      accountId: owner.accountId,
+      loginSessionId: owner.loginSessionId,
+      deviceId: owner.deviceId,
+      deviceKeyFingerprint: owner.deviceKeyFingerprint,
+      registrationId: reg.registrationId,
+      registrationEpoch: reg.epoch,
+      nodeId: context.nodeId,
+      botId: context.botId,
+      botGrantEpoch: context.authEpoch.botGrant,
+      spaceId: context.managedSkillSpaceId,
+      threadId,
+    };
+  }
+
+  private activeTaskCacheScope(overrideThreadId?: string): BotTaskCacheScope | null {
+    const active = this.snapshot.active;
+    const owner = this.owner;
+    const reg = this.registration;
+    if (!active || !owner || owner.platformId === null || !reg) return null;
+    if (active.context) {
+      return this.buildTaskCacheScope(active.context, overrideThreadId ?? active.activeThreadId ?? active.context.threadId);
+    }
+    const cached = this.cachedTaskScope;
+    if (
+      cached
+      && cached.platformId === owner.platformId
+      && cached.platformOrigin === owner.platformOrigin
+      && cached.accountId === owner.accountId
+      && cached.loginSessionId === owner.loginSessionId
+      && cached.deviceId === owner.deviceId
+      && cached.deviceKeyFingerprint === owner.deviceKeyFingerprint
+      && cached.registrationId === reg.registrationId
+      && cached.registrationEpoch === reg.epoch
+      && cached.nodeId === active.nodeId
+      && cached.botId === active.botId
+      && (overrideThreadId === undefined || cached.threadId === overrideThreadId)
+    ) {
+      return cached;
+    }
+    return null;
+  }
+
+  private hydrateTasksFromCache(
+    nodeId: string,
+    botId: string,
+    expectedGrantEpoch?: number,
+    threadId?: string,
+  ): BotTasksSessionState | null {
+    const snap = this.options.taskCache?.getLatestBotSnapshot(nodeId, botId, expectedGrantEpoch, threadId);
+    if (!snap) return null;
+    const owner = this.owner;
+    const reg = this.registration;
+    if (owner && owner.platformId !== null && reg) {
+      this.cachedTaskScope = {
+        platformId: owner.platformId,
+        platformOrigin: owner.platformOrigin,
+        accountId: owner.accountId,
+        loginSessionId: owner.loginSessionId,
+        deviceId: owner.deviceId,
+        deviceKeyFingerprint: owner.deviceKeyFingerprint,
+        registrationId: reg.registrationId,
+        registrationEpoch: reg.epoch,
+        nodeId,
+        botId,
+        botGrantEpoch: snap.botGrantEpoch,
+        spaceId: snap.spaceId,
+        threadId: snap.threadId,
+      };
+    }
+    return {
+      ...createEmptyBotTasksState({
+        supported: true,
+        baseSupported: true,
+        executeSupported: false,
+        degradedReason: "offline",
+        snapshotSource: "cache",
+        localDrafts: snap.drafts,
+      }),
+      knownHosts: hostsFromTaskItems(snap.items),
+      items: snap.items,
+      summaryItems: snap.items,
+      loaded: true,
+      syncedAt: snap.syncedAt,
+    };
+  }
+
+  private createConnectedTasksState(context: BotContextV1, threadId: string): BotTasksSessionState {
+    const supported = supportsBotTasksView(context);
+    const cacheScope = supported ? this.buildTaskCacheScope(context, threadId) : null;
+    this.cachedTaskScope = cacheScope;
+    const cachedSnap = cacheScope ? this.options.taskCache?.getScopeSnapshot(cacheScope) ?? null : null;
+    return createEmptyBotTasksState({
+      supported,
+      baseSupported: supportsBotTasks(context),
+      executeSupported: supportsBotTasksExecute(context),
+      degradedReason: deriveTaskDegradedReason({
+        context,
+        connectionState: "connected",
+        offlineReadOnly: false,
+      }),
+      scopeKey: botTaskScopeKey(context, threadId),
+      localDrafts: cachedSnap?.drafts ?? {},
+    });
+  }
+
+  private offlineTasksState(tasks: BotTasksSessionState): BotTasksSessionState {
+    return {
+      ...tasks,
+      degradedReason: "offline",
+      snapshotSource: tasks.items.length > 0 || tasks.detail !== null ? "cache" : tasks.snapshotSource,
+      loading: false,
+      loadingMore: false,
+      detail: tasks.detail
+        ? {
+            ...tasks.detail,
+            loading: false,
+            reconciling: false,
+            evidence: tasks.detail.evidence ? { ...tasks.detail.evidence, loading: false } : null,
+            events: tasks.detail.events ? { ...tasks.detail.events, loading: false } : null,
+          }
+        : null,
+    };
+  }
+
+  private isCurrentTaskScope(
+    conn: BotConnectionHandle,
+    context: BotContextV1,
+    threadId: string,
+    scopeKey: string,
+  ): boolean {
+    const active = this.snapshot.active;
+    return this.connection === conn
+      && active !== null
+      && active.connectionState === "connected"
+      && !active.offlineReadOnly
+      && active.context === context
+      && this.isCurrentDshConnection(context)
+      && supportsBotTasksView(context)
+      && this.currentThreadId(conn) === threadId
+      && active.tasks.scopeKey === scopeKey;
+  }
+
+  private handleTaskPermissionDenied(taskId: string | null, error: BotError): void {
+    this.taskQueue.forget();
+    const message = humanizeBotRpcError(error.code, error.message);
+    if (taskId === null) {
+      const active = this.snapshot.active;
+      if (active) {
+        this.options.taskCache?.retireBot(active.nodeId, active.botId);
+      }
+      this.cachedTaskScope = null;
+      this.bumpAllTaskEpochs();
+      this.updateActive(a => ({
+        ...a,
+        tasks: {
+          ...createEmptyBotTasksState({
+            supported: supportsBotTasksView(a.context),
+            baseSupported: supportsBotTasks(a.context),
+            executeSupported: supportsBotTasksExecute(a.context),
+            degradedReason: "no_permission",
+            scopeKey: a.tasks.scopeKey,
+            hostFilter: a.tasks.hostFilter,
+            stateFilter: a.tasks.stateFilter,
+          }),
+          error: message,
+        },
+      }));
+      return;
+    }
+    const cacheScope = this.activeTaskCacheScope();
+    if (cacheScope) {
+      this.options.taskCache?.evictTask(cacheScope, taskId);
+    }
+    this.taskWipeEpoch++;
+    this.bumpTaskDetailEpochs();
+    this.updateActive(a => {
+      const nextDrafts = { ...a.tasks.localDrafts };
+      delete nextDrafts[taskId];
+      return {
+        ...a,
+        tasks: {
+          ...a.tasks,
+          items: a.tasks.items.filter(item => item.taskId !== taskId),
+          summaryItems: a.tasks.summaryItems.filter(item => item.taskId !== taskId),
+          selectedTaskId: a.tasks.selectedTaskId === taskId ? null : a.tasks.selectedTaskId,
+          detail: a.tasks.detail?.taskId === taskId ? null : a.tasks.detail,
+          localDrafts: nextDrafts,
+          error: message,
+        },
+      };
+    });
+  }
+
+  async refreshTasks(options?: { hostId?: string | null; state?: BotTaskListFilter }): Promise<void> {
+    const active = this.snapshot.active;
+    if (!active) return;
+    const hostFilter = options && "hostId" in options ? (options.hostId ?? null) : active.tasks.hostFilter;
+    const stateFilter: BotTaskListFilter = options?.state ?? active.tasks.stateFilter;
+    const conn = this.connection;
+    const context = active.context;
+
+    if (
+      !conn
+      || !conn.isOpen()
+      || active.connectionState !== "connected"
+      || active.offlineReadOnly
+      || !context
+      || conn.context !== context
+      || !this.isCurrentDshConnection(context)
+      || !supportsBotTasksView(context)
+    ) {
+      const degradedReason = deriveTaskDegradedReason({
+        context,
+        connectionState: active.connectionState,
+        offlineReadOnly: active.offlineReadOnly,
+      });
+      this.updateActive(a => ({
+        ...a,
+        tasks: {
+          ...a.tasks,
+          hostFilter,
+          stateFilter,
+          supported: supportsBotTasksView(a.context),
+          baseSupported: supportsBotTasks(a.context),
+          executeSupported: supportsBotTasksExecute(a.context),
+          degradedReason,
+          loading: false,
+          loadingMore: false,
+          ...(degradedReason === "revoked"
+            ? {
+                snapshotSource: "none" as const,
+                items: [],
+                summaryItems: [],
+                knownHosts: [],
+                nextCursor: null,
+                selectedTaskId: null,
+                detail: null,
+                localDrafts: {},
+                loaded: false,
+                syncedAt: null,
+              }
+            : {}),
+        },
+      }));
+      return;
+    }
+
+    const threadId = this.currentThreadId(conn);
+    const scopeKey = botTaskScopeKey(context, threadId);
+    const epoch = ++this.taskListEpoch;
+
+    this.updateActive(a => ({
+      ...a,
+      tasks: {
+        ...a.tasks,
+        supported: true,
+        baseSupported: supportsBotTasks(context),
+        executeSupported: supportsBotTasksExecute(context),
+        degradedReason: deriveTaskDegradedReason({
+          context,
+          connectionState: "connected",
+          offlineReadOnly: false,
+        }),
+        scopeKey,
+        hostFilter,
+        stateFilter,
+        loading: true,
+        loadingMore: false,
+        error: null,
+      },
+    }));
+
+    try {
+      const args: Record<string, unknown> = { limit: 30 };
+      if (hostFilter) args.hostId = hostFilter;
+      if (stateFilter !== "all") args.state = stateFilter;
+      const raw = await this.taskRequest(context, "bot/task/list", args);
+      if (this.taskListEpoch !== epoch || !this.isCurrentTaskScope(conn, context, threadId, scopeKey)) return;
+      const parsed = parseBotTaskListResponse(raw);
+      if (!parsed) throw new BotError("protocol/bad-frame", "任务列表响应格式无效");
+      if (parsed.items.some(item => item.originThreadId !== threadId || item.spaceId !== context.managedSkillSpaceId)) {
+        throw new BotError("protocol/bad-frame", "任务列表包含跨话题或跨空间记录，已拒绝");
+      }
+      const isUnfiltered = hostFilter === null && stateFilter === "all";
+      const completeUnfiltered = isUnfiltered && !parsed.nextCursor;
+      let evictedOpenDetail = false;
+      let nextItemsForCache: readonly BotTaskView[] = parsed.items;
+      this.updateActive(a => {
+        if (a.tasks.scopeKey !== scopeKey) return a;
+        let nextItems: readonly BotTaskView[] = parsed.items;
+        let nextDetail = a.tasks.detail;
+        let nextSelectedTaskId = a.tasks.selectedTaskId;
+        if (nextDetail) {
+          const matched = parsed.items.find(item => item.taskId === nextDetail!.taskId);
+          if (matched) {
+            if (isNewerOrEqualTaskView(matched, nextDetail.task)) {
+              nextDetail = syncDetailFromTaskView(nextDetail, matched, parsed.syncedAt);
+            } else {
+              nextItems = mergeTaskViewIntoList(parsed.items, nextDetail.task);
+            }
+          } else if (completeUnfiltered) {
+            // Complete unfiltered list omitted the open task (e.g. host revoked): close stale detail immediately.
+            nextDetail = null;
+            nextSelectedTaskId = null;
+            evictedOpenDetail = true;
+          }
+        }
+        nextItemsForCache = nextItems;
+        let nextDrafts = a.tasks.localDrafts;
+        if (completeUnfiltered && Object.keys(nextDrafts).length > 0) {
+          const liveIds = new Set(nextItems.map(item => item.taskId));
+          const pruned: Record<string, BotTaskLocalDraft> = {};
+          for (const [draftTaskId, draft] of Object.entries(nextDrafts)) {
+            if (liveIds.has(draftTaskId)) pruned[draftTaskId] = draft;
+          }
+          nextDrafts = pruned;
+        }
+        const nextKnownHosts = completeUnfiltered
+          ? hostsFromTaskItems(nextItems)
+          : mergeKnownHosts(a.tasks.knownHosts, nextItems);
+        const nextSummaryItems = isUnfiltered ? nextItems : a.tasks.summaryItems;
+        return {
+          ...a,
+          tasks: {
+            ...a.tasks,
+            snapshotSource: "live",
+            items: nextItems,
+            summaryItems: nextSummaryItems,
+            knownHosts: nextKnownHosts,
+            nextCursor: parsed.nextCursor ?? null,
+            loading: false,
+            loadingMore: false,
+            loaded: true,
+            syncedAt: parsed.syncedAt,
+            error: null,
+            selectedTaskId: nextSelectedTaskId,
+            detail: nextDetail,
+            localDrafts: nextDrafts,
+          },
+        };
+      });
+      if (isUnfiltered) {
+        const cacheScope = this.buildTaskCacheScope(context, threadId);
+        if (cacheScope) {
+          this.cachedTaskScope = cacheScope;
+          this.options.taskCache?.recordListSnapshot(cacheScope, nextItemsForCache, parsed.syncedAt, {
+            completeUnfiltered,
+          });
+        }
+      }
+      if (evictedOpenDetail) {
+        this.bumpTaskDetailEpochs();
+      }
+    } catch (error) {
+      if (this.taskListEpoch !== epoch || !this.isCurrentTaskScope(conn, context, threadId, scopeKey)) return;
+      if (error instanceof BotError && error.code === "permission/denied") {
+        this.handleTaskPermissionDenied(null, error);
+        return;
+      }
+      const message = error instanceof BotError
+        ? humanizeBotRpcError(error.code, error.message)
+        : (error instanceof Error ? error.message : "读取任务列表失败");
+      this.updateActive(a => ({
+        ...a,
+        tasks: {
+          ...a.tasks,
+          loading: false,
+          loadingMore: false,
+          error: message,
+        },
+      }));
+    }
+  }
+
+  async loadMoreTasks(): Promise<void> {
+    const active = this.snapshot.active;
+    const conn = this.connection;
+    const context = active?.context;
+    if (
+      !active
+      || !conn
+      || !context
+      || conn.context !== context
+      || active.tasks.loading
+      || active.tasks.loadingMore
+      || !active.tasks.nextCursor
+    ) {
+      return;
+    }
+    const threadId = this.currentThreadId(conn);
+    const scopeKey = botTaskScopeKey(context, threadId);
+    if (!this.isCurrentTaskScope(conn, context, threadId, scopeKey)) return;
+
+    const cursor = active.tasks.nextCursor;
+    const { hostFilter, stateFilter } = active.tasks;
+    const epoch = ++this.taskListEpoch;
+    this.updateActive(a => ({
+      ...a,
+      tasks: {
+        ...a.tasks,
+        loadingMore: true,
+        error: null,
+      },
+    }));
+
+    try {
+      const args: Record<string, unknown> = { cursor, limit: 30 };
+      if (hostFilter) args.hostId = hostFilter;
+      if (stateFilter !== "all") args.state = stateFilter;
+      const raw = await this.taskRequest(context, "bot/task/list", args);
+      if (this.taskListEpoch !== epoch || !this.isCurrentTaskScope(conn, context, threadId, scopeKey)) return;
+      const parsed = parseBotTaskListResponse(raw);
+      if (!parsed) throw new BotError("protocol/bad-frame", "任务列表分页响应格式无效");
+      if (parsed.items.some(item => item.originThreadId !== threadId || item.spaceId !== context.managedSkillSpaceId)) {
+        throw new BotError("protocol/bad-frame", "任务列表包含跨话题或跨空间记录，已拒绝");
+      }
+      let nextItemsForCache: readonly BotTaskView[] = [];
+      const isUnfiltered = hostFilter === null && stateFilter === "all";
+      this.updateActive(a => {
+        if (a.tasks.scopeKey !== scopeKey) return a;
+        let nextItems: readonly BotTaskView[] = mergeTaskListPage(a.tasks.items, parsed.items);
+        let nextDetail = a.tasks.detail;
+        if (nextDetail) {
+          const matched = parsed.items.find(item => item.taskId === nextDetail!.taskId);
+          if (matched) {
+            if (isNewerOrEqualTaskView(matched, nextDetail.task)) {
+              nextDetail = syncDetailFromTaskView(nextDetail, matched, parsed.syncedAt);
+            } else {
+              nextItems = mergeTaskViewIntoList(nextItems, nextDetail.task);
+            }
+          }
+        }
+        nextItemsForCache = nextItems;
+        return {
+          ...a,
+          tasks: {
+            ...a.tasks,
+            snapshotSource: "live",
+            items: nextItems,
+            summaryItems: isUnfiltered ? nextItems : a.tasks.summaryItems,
+            knownHosts: mergeKnownHosts(a.tasks.knownHosts, parsed.items),
+            nextCursor: parsed.nextCursor ?? null,
+            loadingMore: false,
+            loaded: true,
+            syncedAt: parsed.syncedAt,
+            error: null,
+            detail: nextDetail,
+          },
+        };
+      });
+      if (isUnfiltered && nextItemsForCache.length > 0) {
+        const cacheScope = this.buildTaskCacheScope(context, threadId);
+        if (cacheScope) {
+          this.cachedTaskScope = cacheScope;
+          this.options.taskCache?.recordListSnapshot(cacheScope, nextItemsForCache, parsed.syncedAt, {
+            completeUnfiltered: !parsed.nextCursor,
+          });
+        }
+      }
+    } catch (error) {
+      if (this.taskListEpoch !== epoch || !this.isCurrentTaskScope(conn, context, threadId, scopeKey)) return;
+      if (error instanceof BotError && error.code === "dsh/target-changed") {
+        this.updateActive(a => ({
+          ...a,
+          tasks: {
+            ...a.tasks,
+            nextCursor: null,
+            loadingMore: false,
+            error: null,
+          },
+        }));
+        await this.refreshTasks();
+        return;
+      }
+      if (error instanceof BotError && error.code === "permission/denied") {
+        this.handleTaskPermissionDenied(null, error);
+        return;
+      }
+      const message = error instanceof BotError
+        ? humanizeBotRpcError(error.code, error.message)
+        : (error instanceof Error ? error.message : "加载更多任务失败");
+      this.updateActive(a => ({
+        ...a,
+        tasks: {
+          ...a.tasks,
+          loadingMore: false,
+          error: message,
+        },
+      }));
+    }
+  }
+
+  async setTaskFilters(filters: { hostId?: string | null; state?: BotTaskListFilter }): Promise<void> {
+    const active = this.snapshot.active;
+    if (!active) return;
+    const hostFilter = "hostId" in filters ? (filters.hostId ?? null) : active.tasks.hostFilter;
+    const stateFilter: BotTaskListFilter = filters.state ?? active.tasks.stateFilter;
+    this.updateActive(a => ({
+      ...a,
+      tasks: {
+        ...a.tasks,
+        hostFilter,
+        stateFilter,
+        nextCursor: null,
+        error: null,
+      },
+    }));
+    await this.refreshTasks({ hostId: hostFilter, state: stateFilter });
+  }
+
+  closeTaskDetail(): void {
+    this.bumpTaskDetailEpochs();
+    this.updateActive(a =>
+      a.tasks.selectedTaskId === null && a.tasks.detail === null
+        ? a
+        : {
+            ...a,
+            tasks: {
+              ...a.tasks,
+              selectedTaskId: null,
+              detail: null,
+            },
+          },
+    );
+  }
+
+  async openTaskDetail(taskId: string): Promise<void> {
+    const active = this.snapshot.active;
+    if (!active) return;
+    const conn = this.connection;
+    const context = active.context;
+    const cached = active.tasks.items.find(item => item.taskId === taskId) ?? null;
+    const existingDetail = active.tasks.detail?.taskId === taskId ? active.tasks.detail : null;
+    const threadId = conn ? this.currentThreadId(conn) : (active.activeThreadId ?? "");
+    const scopeKey = context ? botTaskScopeKey(context, threadId) : null;
+    const canFetch = Boolean(
+      conn
+      && context
+      && scopeKey
+      && this.isCurrentTaskScope(conn, context, threadId, scopeKey),
+    );
+
+    this.bumpTaskDetailEpochs();
+    const detailEpoch = this.taskDetailEpoch;
+    const eventsEpoch = this.taskEventsEpoch;
+    const evidenceEpoch = this.taskEvidenceEpoch;
+
+    if (!canFetch) {
+      if (active.connectionState === "revoked" || active.tasks.degradedReason === "revoked") {
+        return;
+      }
+      const isOffline = !conn
+        || !conn.isOpen()
+        || active.connectionState !== "connected"
+        || active.offlineReadOnly;
+      let cachedDetail: CachedBotTaskDetailSnapshot | null = null;
+      if (isOffline && this.options.taskCache) {
+        const cacheScope = this.activeTaskCacheScope();
+        if (cacheScope) {
+          cachedDetail = this.options.taskCache.getScopeSnapshot(cacheScope)?.details[taskId] ?? null;
+        }
+        if (!cachedDetail) {
+          const dirEntry = this.snapshot.bots.find(b => b.nodeId === active.nodeId && b.bot.botId === active.botId);
+          const cachedEntry = this.snapshot.cachedBots.find(b => b.nodeId === active.nodeId && b.botId === active.botId);
+          const expectedGrantEpoch = active.context?.authEpoch.botGrant ?? dirEntry?.grantEpoch ?? cachedEntry?.grantEpoch;
+          // Only serve a detail cached under the thread the user is looking at.
+          const viewThreadId = active.activeThreadId ?? this.cachedTaskScope?.threadId;
+          const latestSnap = viewThreadId
+            ? this.options.taskCache.getLatestBotSnapshot(active.nodeId, active.botId, expectedGrantEpoch, viewThreadId)
+            : null;
+          const candidate = latestSnap?.details[taskId] ?? null;
+          cachedDetail = candidate && candidate.task.originThreadId === viewThreadId ? candidate : null;
+        }
+      }
+      if (existingDetail || cachedDetail || cached) {
+        const baseTask = existingDetail?.task ?? cachedDetail?.task ?? cached!;
+        const resolvedTask = cached && isNewerOrEqualTaskView(cached, baseTask)
+          ? cached
+          : (cachedDetail && isNewerOrEqualTaskView(cachedDetail.task, baseTask) ? cachedDetail.task : baseTask);
+        const seed: BotTaskDetailState = existingDetail
+          ? {
+              ...existingDetail,
+              task: resolvedTask,
+              commands: existingDetail.commands.length > 0 ? existingDetail.commands : (cachedDetail?.commands ?? existingDetail.commands),
+              pendingHints: existingDetail.pendingHints.length > 0 ? existingDetail.pendingHints : (cachedDetail?.pendingHints ?? existingDetail.pendingHints),
+              files: existingDetail.files.length > 0 ? existingDetail.files : (cachedDetail?.files ?? existingDetail.files),
+              syncedAt: Math.max(existingDetail.syncedAt, cachedDetail?.syncedAt ?? 0, resolvedTask.syncedAt),
+              loading: false,
+              reconciling: false,
+            }
+          : cachedDetail
+            ? {
+                taskId,
+                task: resolvedTask,
+                commands: cachedDetail.commands,
+                pendingHints: cachedDetail.pendingHints,
+                files: cachedDetail.files,
+                syncedAt: cachedDetail.syncedAt,
+                loading: false,
+                reconciling: false,
+                reconcileMessage: null,
+                error: null,
+                evidence: null,
+                events: null,
+              }
+            : {
+                taskId,
+                task: resolvedTask,
+                commands: resolvedTask.latestCommand ? [resolvedTask.latestCommand] : [],
+                pendingHints: [],
+                files: [],
+                syncedAt: resolvedTask.syncedAt,
+                loading: false,
+                reconciling: false,
+                reconcileMessage: null,
+                error: null,
+                evidence: null,
+                events: null,
+              };
+        this.updateActive(a => ({
+          ...a,
+          tasks: {
+            ...a.tasks,
+            ...(isOffline ? { degradedReason: "offline" as const, snapshotSource: "cache" as const } : {}),
+            selectedTaskId: taskId,
+            detail: seed,
+          },
+        }));
+      }
+      return;
+    }
+
+    const initialDetail: BotTaskDetailState | null = existingDetail
+      ? {
+          ...existingDetail,
+          task: cached ?? existingDetail.task,
+          loading: true,
+          error: null,
+        }
+      : cached
+        ? {
+            taskId,
+            task: cached,
+            commands: cached.latestCommand ? [cached.latestCommand] : [],
+            pendingHints: [],
+            files: [],
+            syncedAt: cached.syncedAt,
+            loading: true,
+            reconciling: false,
+            reconcileMessage: null,
+            error: null,
+            evidence: null,
+            events: null,
+          }
+        : null;
+
+    this.updateActive(a => ({
+      ...a,
+      tasks: {
+        ...a.tasks,
+        selectedTaskId: taskId,
+        detail: initialDetail,
+        error: null,
+      },
+    }));
+
+    const isCurrent = () => this.taskDetailEpoch === detailEpoch
+      && this.snapshot.active?.tasks.selectedTaskId === taskId
+      && this.isCurrentTaskScope(conn!, context!, threadId, scopeKey!);
+
+    try {
+      const rawDetail = await this.taskRequest(context!, "bot/task/get", { taskId });
+      if (!isCurrent()) return;
+      const detailRes = parseBotTaskGetResponse(rawDetail);
+      if (
+        !detailRes
+        || detailRes.task.taskId !== taskId
+        || detailRes.task.originThreadId !== threadId
+        || detailRes.task.spaceId !== context!.managedSkillSpaceId
+      ) {
+        throw new BotError("protocol/bad-frame", "任务详情响应无效或作用域不匹配");
+      }
+
+      this.updateActive(a => {
+        if (a.tasks.selectedTaskId !== taskId || a.tasks.scopeKey !== scopeKey) return a;
+        const prev = a.tasks.detail?.taskId === taskId ? a.tasks.detail : null;
+        return {
+          ...a,
+          tasks: {
+            ...a.tasks,
+            snapshotSource: "live",
+            items: mergeTaskViewIntoList(a.tasks.items, detailRes.task),
+            summaryItems: a.tasks.summaryItems.length > 0
+              ? mergeTaskViewIntoList(a.tasks.summaryItems, detailRes.task)
+              : a.tasks.summaryItems,
+            knownHosts: mergeKnownHosts(a.tasks.knownHosts, [detailRes.task]),
+            detail: {
+              taskId,
+              task: detailRes.task,
+              commands: detailRes.commands,
+              pendingHints: detailRes.pendingHints,
+              files: detailRes.files,
+              syncedAt: detailRes.syncedAt,
+              loading: true,
+              reconciling: prev?.reconciling ?? false,
+              reconcileMessage: prev?.reconcileMessage ?? null,
+              error: null,
+              evidence: prev?.evidence
+                ? { ...prev.evidence, loading: true, error: null }
+                : null,
+              events: prev?.events
+                ? { ...prev.events, loading: true, error: null }
+                : null,
+            },
+          },
+        };
+      });
+      const openCacheScope = this.buildTaskCacheScope(context!, threadId);
+      if (openCacheScope) {
+        this.cachedTaskScope = openCacheScope;
+        this.options.taskCache?.recordDetailSnapshot(openCacheScope, {
+          task: detailRes.task,
+          commands: detailRes.commands,
+          pendingHints: detailRes.pendingHints,
+          files: detailRes.files,
+          syncedAt: detailRes.syncedAt,
+        });
+      }
+
+      await Promise.all([
+        this.fetchTaskEventsIntoDetail(
+          conn!,
+          context!,
+          threadId,
+          scopeKey!,
+          taskId,
+          detailEpoch,
+          eventsEpoch,
+          0,
+          true,
+          null,
+        ),
+        this.fetchTaskEvidenceIntoDetail(
+          conn!,
+          context!,
+          threadId,
+          scopeKey!,
+          taskId,
+          detailRes.task.contextId,
+          detailEpoch,
+          evidenceEpoch,
+        ),
+      ]);
+      // Read-only: the node-held follow-ups of this task (never stages, edits, withdraws or submits).
+      if (isCurrent() && supportsBotTaskQueue(context!)) void this.taskQueue.list(taskId);
+
+      if (isCurrent()) {
+        this.updateActive(a =>
+          a.tasks.detail?.taskId === taskId
+            ? {
+                ...a,
+                tasks: {
+                  ...a.tasks,
+                  detail: { ...a.tasks.detail, loading: false },
+                },
+              }
+            : a,
+        );
+      }
+    } catch (error) {
+      if (!isCurrent()) return;
+      if (error instanceof BotError && error.code === "permission/denied") {
+        this.handleTaskPermissionDenied(taskId, error);
+        return;
+      }
+      const message = error instanceof BotError
+        ? humanizeBotRpcError(error.code, error.message)
+        : (error instanceof Error ? error.message : "读取任务详情失败");
+      this.updateActive(a => {
+        if (a.tasks.selectedTaskId !== taskId) return a;
+        if (a.tasks.detail?.taskId === taskId) {
+          return {
+            ...a,
+            tasks: {
+              ...a.tasks,
+              detail: {
+                ...a.tasks.detail,
+                loading: false,
+                error: message,
+              },
+            },
+          };
+        }
+        return {
+          ...a,
+          tasks: {
+            ...a.tasks,
+            selectedTaskId: null,
+            error: message,
+          },
+        };
+      });
+    }
+  }
+
+  async refreshTaskDetail(taskId?: string): Promise<void> {
+    const active = this.snapshot.active;
+    const targetTaskId = taskId ?? active?.tasks.selectedTaskId ?? null;
+    if (!active || !targetTaskId || active.tasks.selectedTaskId !== targetTaskId) return;
+    const conn = this.connection;
+    const context = active.context;
+    const threadId = conn ? this.currentThreadId(conn) : (active.activeThreadId ?? "");
+    const scopeKey = context ? botTaskScopeKey(context, threadId) : null;
+
+    if (!conn || !context || !scopeKey || !this.isCurrentTaskScope(conn, context, threadId, scopeKey)) {
+      this.updateActive(a =>
+        a.tasks.detail?.taskId === targetTaskId
+          ? {
+              ...a,
+              tasks: {
+                ...a.tasks,
+                detail: { ...a.tasks.detail, loading: false },
+              },
+            }
+          : a,
+      );
+      return;
+    }
+
+    const prevDetail = active.tasks.detail?.taskId === targetTaskId ? active.tasks.detail : null;
+    const prevEvents = prevDetail?.events?.taskId === targetTaskId ? prevDetail.events : null;
+    const prevEvidence = prevDetail?.evidence ?? null;
+
+    const detailEpoch = ++this.taskDetailEpoch;
+    const eventsEpoch = ++this.taskEventsEpoch;
+    const evidenceEpoch = ++this.taskEvidenceEpoch;
+
+    const isCurrent = () => this.taskDetailEpoch === detailEpoch
+      && this.snapshot.active?.tasks.selectedTaskId === targetTaskId
+      && this.isCurrentTaskScope(conn, context, threadId, scopeKey);
+
+    this.updateActive(a =>
+      a.tasks.detail?.taskId === targetTaskId
+        ? {
+            ...a,
+            tasks: {
+              ...a.tasks,
+              detail: { ...a.tasks.detail, loading: true, error: null },
+            },
+          }
+        : a,
+    );
+
+    try {
+      const rawDetail = await this.taskRequest(context, "bot/task/get", { taskId: targetTaskId });
+      if (!isCurrent()) return;
+      const detailRes = parseBotTaskGetResponse(rawDetail);
+      if (
+        !detailRes
+        || detailRes.task.taskId !== targetTaskId
+        || detailRes.task.originThreadId !== threadId
+        || detailRes.task.spaceId !== context.managedSkillSpaceId
+      ) {
+        throw new BotError("protocol/bad-frame", "任务详情响应无效或作用域不匹配");
+      }
+
+      const contextChanged = !prevEvidence
+        || prevEvidence.contextId !== detailRes.task.contextId
+        || prevEvidence.digest !== detailRes.task.contextDigest
+        || prevEvidence.contextRevision !== detailRes.task.contextRevision;
+      // task_events.seq is strictly monotonic across task revisions; only reset when empty or server demands resetRequired.
+      const needFullEvents = !prevEvents || prevEvents.resetRequired;
+      const afterSeq = needFullEvents ? 0 : prevEvents.nextSeq;
+
+      this.updateActive(a => {
+        if (a.tasks.selectedTaskId !== targetTaskId || a.tasks.scopeKey !== scopeKey) return a;
+        const current = a.tasks.detail?.taskId === targetTaskId ? a.tasks.detail : null;
+        return {
+          ...a,
+          tasks: {
+            ...a.tasks,
+            snapshotSource: "live",
+            items: mergeTaskViewIntoList(a.tasks.items, detailRes.task),
+            summaryItems: a.tasks.summaryItems.length > 0
+              ? mergeTaskViewIntoList(a.tasks.summaryItems, detailRes.task)
+              : a.tasks.summaryItems,
+            knownHosts: mergeKnownHosts(a.tasks.knownHosts, [detailRes.task]),
+            detail: {
+              taskId: targetTaskId,
+              task: detailRes.task,
+              commands: detailRes.commands,
+              pendingHints: detailRes.pendingHints,
+              files: detailRes.files,
+              syncedAt: detailRes.syncedAt,
+              loading: true,
+              reconciling: current?.reconciling ?? false,
+              reconcileMessage: current?.reconcileMessage ?? null,
+              error: null,
+              evidence: current?.evidence
+                ? { ...current.evidence, ...(contextChanged ? { loading: true, error: null } : {}) }
+                : null,
+              events: current?.events
+                ? { ...current.events, loading: true, error: null }
+                : null,
+            },
+          },
+        };
+      });
+      const refreshCacheScope = this.buildTaskCacheScope(context, threadId);
+      if (refreshCacheScope) {
+        this.cachedTaskScope = refreshCacheScope;
+        this.options.taskCache?.recordDetailSnapshot(refreshCacheScope, {
+          task: detailRes.task,
+          commands: detailRes.commands,
+          pendingHints: detailRes.pendingHints,
+          files: detailRes.files,
+          syncedAt: detailRes.syncedAt,
+        });
+      }
+
+      const ops: Promise<void>[] = [
+        this.fetchTaskEventsIntoDetail(
+          conn,
+          context,
+          threadId,
+          scopeKey,
+          targetTaskId,
+          detailEpoch,
+          eventsEpoch,
+          afterSeq,
+          needFullEvents,
+          prevEvents,
+        ),
+      ];
+      if (contextChanged) {
+        ops.push(
+          this.fetchTaskEvidenceIntoDetail(
+            conn,
+            context,
+            threadId,
+            scopeKey,
+            targetTaskId,
+            detailRes.task.contextId,
+            detailEpoch,
+            evidenceEpoch,
+          ),
+        );
+      }
+      await Promise.all(ops);
+      // Later queue changes arrive as `queue_item_updated` events; only an unread queue view is listed here.
+      if (isCurrent() && supportsBotTaskQueue(context)) {
+        const queue = this.snapshot.active ? currentTaskQueueState(this.snapshot.active.tasks) : null;
+        if (!queue?.loaded || queue.stale) void this.taskQueue.list(targetTaskId);
+      }
+
+      if (isCurrent()) {
+        this.updateActive(a =>
+          a.tasks.detail?.taskId === targetTaskId
+            ? {
+                ...a,
+                tasks: {
+                  ...a.tasks,
+                  detail: { ...a.tasks.detail, loading: false },
+                },
+              }
+            : a,
+        );
+      }
+    } catch (error) {
+      if (!isCurrent()) return;
+      if (error instanceof BotError && error.code === "permission/denied") {
+        this.handleTaskPermissionDenied(targetTaskId, error);
+        return;
+      }
+      const message = error instanceof BotError
+        ? humanizeBotRpcError(error.code, error.message)
+        : (error instanceof Error ? error.message : "刷新任务详情失败");
+      this.updateActive(a =>
+        a.tasks.detail?.taskId === targetTaskId
+          ? {
+              ...a,
+              tasks: {
+                ...a.tasks,
+                detail: { ...a.tasks.detail, loading: false, error: message },
+              },
+            }
+          : a,
+      );
+    }
+  }
+
+  private async fetchTaskEventsIntoDetail(
+    conn: BotConnectionHandle,
+    context: BotContextV1,
+    threadId: string,
+    scopeKey: string,
+    taskId: string,
+    detailEpoch: number,
+    eventsEpoch: number,
+    afterSeq: number,
+    replace: boolean,
+    prevEvents: BotTaskEventsState | null,
+  ): Promise<void> {
+    const isCurrent = () => this.taskDetailEpoch === detailEpoch
+      && this.taskEventsEpoch === eventsEpoch
+      && this.snapshot.active?.tasks.detail?.taskId === taskId
+      && this.isCurrentTaskScope(conn, context, threadId, scopeKey);
+
+    try {
+      const raw = await this.taskRequest(context, "bot/task/events", { taskId, afterSeq, limit: 30 });
+      if (!isCurrent()) return;
+      let parsed = parseBotTaskEventsResponse(raw);
+      if (!parsed || parsed.taskId !== taskId) {
+        throw new BotError("protocol/bad-frame", "任务事件流响应无效");
+      }
+
+      let isReplacement = replace;
+      if (!replace && parsed.resetRequired) {
+        const fullRaw = await this.taskRequest(context, "bot/task/events", { taskId, afterSeq: 0, limit: 30 });
+        if (!isCurrent()) return;
+        const fullParsed = parseBotTaskEventsResponse(fullRaw);
+        if (!fullParsed || fullParsed.taskId !== taskId) {
+          throw new BotError("protocol/bad-frame", "任务事件流全量刷新响应无效");
+        }
+        parsed = fullParsed;
+        isReplacement = true;
+      }
+
+      this.updateActive(a => {
+        const detail = a.tasks.detail;
+        if (!detail || detail.taskId !== taskId || a.tasks.scopeKey !== scopeKey) return a;
+        const base = isReplacement ? [] : (detail.events?.events ?? prevEvents?.events ?? []);
+        const merged = mergeTaskEvents(base, parsed!.events);
+        const nextSeq = isReplacement
+          ? parsed!.nextSeq
+          : Math.max(detail.events?.nextSeq ?? prevEvents?.nextSeq ?? 0, parsed!.nextSeq);
+        return {
+          ...a,
+          tasks: {
+            ...a.tasks,
+            detail: {
+              ...detail,
+              events: {
+                taskId,
+                revision: parsed!.revision,
+                events: merged,
+                nextSeq,
+                hasMore: parsed!.hasMore,
+                resetRequired: parsed!.resetRequired,
+                loading: false,
+                error: null,
+              },
+            },
+          },
+        };
+      });
+      this.taskQueue.onEvents(taskId, parsed!.events);
+    } catch (error) {
+      if (!isCurrent()) return;
+      if (error instanceof BotError && error.code === "permission/denied") {
+        this.handleTaskPermissionDenied(taskId, error);
+        return;
+      }
+      const message = error instanceof BotError
+        ? humanizeBotRpcError(error.code, error.message)
+        : (error instanceof Error ? error.message : "读取任务事件流失败");
+      this.updateActive(a => {
+        const detail = a.tasks.detail;
+        if (!detail || detail.taskId !== taskId) return a;
+        const existing = detail.events;
+        return {
+          ...a,
+          tasks: {
+            ...a.tasks,
+            detail: {
+              ...detail,
+              events: existing
+                ? { ...existing, loading: false, error: message }
+                : {
+                    taskId,
+                    revision: detail.task.revision,
+                    events: [],
+                    nextSeq: 0,
+                    hasMore: false,
+                    resetRequired: false,
+                    loading: false,
+                    error: message,
+                  },
+            },
+          },
+        };
+      });
+    }
+  }
+
+  private async fetchTaskEvidenceIntoDetail(
+    conn: BotConnectionHandle,
+    context: BotContextV1,
+    threadId: string,
+    scopeKey: string,
+    taskId: string,
+    contextId: string,
+    detailEpoch: number,
+    evidenceEpoch: number,
+  ): Promise<void> {
+    const isCurrent = () => this.taskDetailEpoch === detailEpoch
+      && this.taskEvidenceEpoch === evidenceEpoch
+      && this.snapshot.active?.tasks.detail?.taskId === taskId
+      && this.isCurrentTaskScope(conn, context, threadId, scopeKey);
+
+    try {
+      const raw = await this.taskRequest(context, "bot/task/context/read", { contextId, taskId, limit: 20 });
+      if (!isCurrent()) return;
+      const parsed = parseBotTaskContextReadResponse(raw);
+      if (
+        !parsed
+        || parsed.items.some(msg => msg.threadId !== threadId || msg.spaceId !== context.managedSkillSpaceId)
+      ) {
+        throw new BotError("protocol/bad-frame", "任务证据上下文响应无效或作用域不匹配");
+      }
+      this.updateActive(a => {
+        const detail = a.tasks.detail;
+        if (!detail || detail.taskId !== taskId || a.tasks.scopeKey !== scopeKey) return a;
+        return {
+          ...a,
+          tasks: {
+            ...a.tasks,
+            detail: {
+              ...detail,
+              evidence: {
+                contextId,
+                contextRevision: parsed.revision,
+                digest: parsed.digest,
+                items: mergeEvidenceMessages([], parsed.items),
+                deniedActions: parsed.deniedActions,
+                nextCursor: parsed.nextCursor ?? null,
+                loading: false,
+                error: null,
+              },
+            },
+          },
+        };
+      });
+    } catch (error) {
+      if (!isCurrent()) return;
+      if (error instanceof BotError && error.code === "permission/denied") {
+        this.handleTaskPermissionDenied(taskId, error);
+        return;
+      }
+      const message = error instanceof BotError
+        ? humanizeBotRpcError(error.code, error.message)
+        : (error instanceof Error ? error.message : "读取任务上下文证据失败");
+      this.updateActive(a => {
+        const detail = a.tasks.detail;
+        if (!detail || detail.taskId !== taskId) return a;
+        const existing = detail.evidence;
+        return {
+          ...a,
+          tasks: {
+            ...a.tasks,
+            detail: {
+              ...detail,
+              evidence: existing
+                ? { ...existing, loading: false, error: message }
+                : {
+                    contextId,
+                    contextRevision: detail.task.contextRevision,
+                    digest: detail.task.contextDigest,
+                    items: [],
+                    deniedActions: detail.task.deniedActions,
+                    nextCursor: null,
+                    loading: false,
+                    error: message,
+                  },
+            },
+          },
+        };
+      });
+    }
+  }
+
+  async loadMoreTaskEvidence(taskId?: string): Promise<void> {
+    const active = this.snapshot.active;
+    const conn = this.connection;
+    const context = active?.context;
+    const detail = active?.tasks.detail;
+    const targetTaskId = taskId ?? detail?.taskId ?? active?.tasks.selectedTaskId ?? null;
+    if (
+      !active
+      || !conn
+      || !context
+      || conn.context !== context
+      || !detail
+      || !targetTaskId
+      || detail.taskId !== targetTaskId
+    ) {
+      return;
+    }
+    const evidence = detail.evidence;
+    if (!evidence || evidence.loading || !evidence.nextCursor) return;
+
+    const threadId = this.currentThreadId(conn);
+    const scopeKey = botTaskScopeKey(context, threadId);
+    if (!this.isCurrentTaskScope(conn, context, threadId, scopeKey)) return;
+
+    const detailEpoch = this.taskDetailEpoch;
+    const evidenceEpoch = ++this.taskEvidenceEpoch;
+    const isCurrent = () => this.taskDetailEpoch === detailEpoch
+      && this.taskEvidenceEpoch === evidenceEpoch
+      && this.snapshot.active?.tasks.detail?.taskId === targetTaskId
+      && this.isCurrentTaskScope(conn, context, threadId, scopeKey);
+
+    this.updateActive(a =>
+      a.tasks.detail?.taskId === targetTaskId && a.tasks.detail.evidence
+        ? {
+            ...a,
+            tasks: {
+              ...a.tasks,
+              detail: {
+                ...a.tasks.detail,
+                evidence: { ...a.tasks.detail.evidence, loading: true, error: null },
+              },
+            },
+          }
+        : a,
+    );
+
+    try {
+      const raw = await this.taskRequest(context, "bot/task/context/read", {
+        contextId: evidence.contextId,
+        taskId: targetTaskId,
+        cursor: evidence.nextCursor,
+        limit: 20,
+      });
+      if (!isCurrent()) return;
+      const parsed = parseBotTaskContextReadResponse(raw);
+      if (
+        !parsed
+        || parsed.items.some(msg => msg.threadId !== threadId || msg.spaceId !== context.managedSkillSpaceId)
+      ) {
+        throw new BotError("protocol/bad-frame", "任务证据分页响应无效或作用域不匹配");
+      }
+      if (parsed.digest !== evidence.digest || parsed.revision !== evidence.contextRevision) {
+        this.updateActive(a =>
+          a.tasks.detail?.taskId === targetTaskId
+            ? {
+                ...a,
+                tasks: {
+                  ...a.tasks,
+                  detail: { ...a.tasks.detail, evidence: null },
+                },
+              }
+            : a,
+        );
+        await this.refreshTaskDetail(targetTaskId);
+        return;
+      }
+      this.updateActive(a => {
+        const curDetail = a.tasks.detail;
+        if (!curDetail || curDetail.taskId !== targetTaskId || !curDetail.evidence) return a;
+        return {
+          ...a,
+          tasks: {
+            ...a.tasks,
+            detail: {
+              ...curDetail,
+              evidence: {
+                ...curDetail.evidence,
+                items: mergeEvidenceMessages(curDetail.evidence.items, parsed.items),
+                deniedActions: parsed.deniedActions,
+                nextCursor: parsed.nextCursor ?? null,
+                loading: false,
+                error: null,
+              },
+            },
+          },
+        };
+      });
+    } catch (error) {
+      if (!isCurrent()) return;
+      if (error instanceof BotError && error.code === "dsh/target-changed") {
+        this.updateActive(a =>
+          a.tasks.detail?.taskId === targetTaskId
+            ? {
+                ...a,
+                tasks: {
+                  ...a.tasks,
+                  detail: { ...a.tasks.detail, evidence: null },
+                },
+              }
+            : a,
+        );
+        await this.refreshTaskDetail(targetTaskId);
+        return;
+      }
+      if (error instanceof BotError && error.code === "permission/denied") {
+        this.handleTaskPermissionDenied(targetTaskId, error);
+        return;
+      }
+      const message = error instanceof BotError
+        ? humanizeBotRpcError(error.code, error.message)
+        : (error instanceof Error ? error.message : "加载更多证据失败");
+      this.updateActive(a =>
+        a.tasks.detail?.taskId === targetTaskId && a.tasks.detail.evidence
+          ? {
+              ...a,
+              tasks: {
+                ...a.tasks,
+                detail: {
+                  ...a.tasks.detail,
+                  evidence: { ...a.tasks.detail.evidence, loading: false, error: message },
+                },
+              },
+            }
+          : a,
+      );
+    }
+  }
+
+  async loadMoreTaskEvents(taskId?: string): Promise<void> {
+    const active = this.snapshot.active;
+    const conn = this.connection;
+    const context = active?.context;
+    const detail = active?.tasks.detail;
+    const targetTaskId = taskId ?? detail?.taskId ?? active?.tasks.selectedTaskId ?? null;
+    if (
+      !active
+      || !conn
+      || !context
+      || conn.context !== context
+      || !detail
+      || !targetTaskId
+      || detail.taskId !== targetTaskId
+    ) {
+      return;
+    }
+    const events = detail.events;
+    if (!events || events.loading) return;
+
+    const threadId = this.currentThreadId(conn);
+    const scopeKey = botTaskScopeKey(context, threadId);
+    if (!this.isCurrentTaskScope(conn, context, threadId, scopeKey)) return;
+
+    const detailEpoch = this.taskDetailEpoch;
+    const eventsEpoch = ++this.taskEventsEpoch;
+    const isCurrent = () => this.taskDetailEpoch === detailEpoch
+      && this.taskEventsEpoch === eventsEpoch
+      && this.snapshot.active?.tasks.detail?.taskId === targetTaskId
+      && this.isCurrentTaskScope(conn, context, threadId, scopeKey);
+
+    this.updateActive(a =>
+      a.tasks.detail?.taskId === targetTaskId && a.tasks.detail.events
+        ? {
+            ...a,
+            tasks: {
+              ...a.tasks,
+              detail: {
+                ...a.tasks.detail,
+                events: { ...a.tasks.detail.events, loading: true, error: null },
+              },
+            },
+          }
+        : a,
+    );
+
+    try {
+      const raw = await this.taskRequest(context, "bot/task/events", {
+        taskId: targetTaskId,
+        afterSeq: events.nextSeq,
+        limit: 30,
+      });
+      if (!isCurrent()) return;
+      const parsed = parseBotTaskEventsResponse(raw);
+      if (!parsed || parsed.taskId !== targetTaskId) {
+        throw new BotError("protocol/bad-frame", "任务事件分页响应无效");
+      }
+      if (parsed.resetRequired) {
+        this.updateActive(a =>
+          a.tasks.detail?.taskId === targetTaskId
+            ? {
+                ...a,
+                tasks: {
+                  ...a.tasks,
+                  detail: {
+                    ...a.tasks.detail,
+                    events: {
+                      taskId: targetTaskId,
+                      revision: parsed.revision,
+                      events: [],
+                      nextSeq: 0,
+                      hasMore: false,
+                      resetRequired: true,
+                      loading: true,
+                      error: null,
+                    },
+                  },
+                },
+              }
+            : a,
+        );
+        await this.refreshTaskDetail(targetTaskId);
+        return;
+      }
+      this.updateActive(a => {
+        const curDetail = a.tasks.detail;
+        if (!curDetail || curDetail.taskId !== targetTaskId || !curDetail.events) return a;
+        return {
+          ...a,
+          tasks: {
+            ...a.tasks,
+            detail: {
+              ...curDetail,
+              events: {
+                taskId: targetTaskId,
+                revision: parsed.revision,
+                events: mergeTaskEvents(curDetail.events.events, parsed.events),
+                nextSeq: Math.max(curDetail.events.nextSeq, parsed.nextSeq),
+                hasMore: parsed.hasMore,
+                resetRequired: false,
+                loading: false,
+                error: null,
+              },
+            },
+          },
+        };
+      });
+      this.taskQueue.onEvents(targetTaskId, parsed.events);
+    } catch (error) {
+      if (!isCurrent()) return;
+      if (error instanceof BotError && error.code === "permission/denied") {
+        this.handleTaskPermissionDenied(targetTaskId, error);
+        return;
+      }
+      const message = error instanceof BotError
+        ? humanizeBotRpcError(error.code, error.message)
+        : (error instanceof Error ? error.message : "加载更多任务事件失败");
+      this.updateActive(a =>
+        a.tasks.detail?.taskId === targetTaskId && a.tasks.detail.events
+          ? {
+              ...a,
+              tasks: {
+                ...a.tasks,
+                detail: {
+                  ...a.tasks.detail,
+                  events: { ...a.tasks.detail.events, loading: false, error: message },
+                },
+              },
+            }
+          : a,
+      );
+    }
+  }
+
+  /**
+   * Explicit user-triggered status reconciliation (`bot/task/status`).
+   * NEVER called automatically on connect, reconnect, or refresh, and NEVER calls `bot/task/send`.
+   */
+  async reconcileTaskStatus(
+    taskId: string,
+    commandId: string,
+    requestId: string,
+  ): Promise<BotTaskStatusReceipt | null> {
+    const active = this.snapshot.active;
+    const conn = this.connection;
+    const context = active?.context;
+    const detail = active?.tasks.detail;
+    if (!active || !detail || detail.taskId !== taskId) return null;
+    if (detail.reconciling) return null;
+
+    if (
+      !conn
+      || !conn.isOpen()
+      || active.connectionState !== "connected"
+      || active.offlineReadOnly
+      || !context
+      || conn.context !== context
+      || !this.isCurrentDshConnection(context)
+      || !supportsBotTasksExecute(context)
+    ) {
+      const offline = !conn || !conn.isOpen() || active.connectionState !== "connected" || active.offlineReadOnly;
+      this.updateActive(a =>
+        a.tasks.detail?.taskId === taskId
+          ? {
+              ...a,
+              tasks: {
+                ...a.tasks,
+                detail: {
+                  ...a.tasks.detail,
+                  reconcileMessage: offline
+                    ? "当前离线，无法核实命令状态"
+                    : "当前节点未开启任务写执行能力，无法核实命令状态",
+                },
+              },
+            }
+          : a,
+      );
+      return null;
+    }
+
+    const recorded = detail.commands.find(c => c.commandId === commandId)
+      ?? (detail.task.latestCommand?.commandId === commandId ? detail.task.latestCommand : undefined);
+    if (!commandId || !requestId || !recorded || recorded.requestId !== requestId) {
+      this.updateActive(a =>
+        a.tasks.detail?.taskId === taskId
+          ? {
+              ...a,
+              tasks: {
+                ...a.tasks,
+                detail: {
+                  ...a.tasks.detail,
+                  reconcileMessage: "缺少原命令坐标，请前往工作台核对",
+                },
+              },
+            }
+          : a,
+      );
+      return null;
+    }
+
+    const threadId = this.currentThreadId(conn);
+    const scopeKey = botTaskScopeKey(context, threadId);
+    if (!this.isCurrentTaskScope(conn, context, threadId, scopeKey)) return null;
+
+    const reconcileEpoch = ++this.taskReconcileEpoch;
+    // Gate on reconcileEpoch (not taskDetailEpoch) so a concurrent refreshTaskDetail never strands reconciling=true.
+    const isCurrent = () => this.taskReconcileEpoch === reconcileEpoch
+      && this.snapshot.active?.tasks.detail?.taskId === taskId
+      && this.isCurrentTaskScope(conn, context, threadId, scopeKey)
+      && supportsBotTasksExecute(context);
+
+    this.updateActive(a =>
+      a.tasks.detail?.taskId === taskId
+        ? {
+            ...a,
+            tasks: {
+              ...a.tasks,
+              detail: {
+                ...a.tasks.detail,
+                reconciling: true,
+                reconcileMessage: null,
+                error: null,
+              },
+            },
+          }
+        : a,
+    );
+
+    try {
+      const raw = await this.taskRequest(context, "bot/task/status", { taskId, commandId, requestId });
+      if (!isCurrent()) return null;
+      const receipt = parseBotTaskStatusReceipt(raw);
+      if (!receipt || receipt.requestId !== requestId) {
+        throw new BotError("protocol/bad-frame", "任务状态回执格式无效或 requestId 不匹配");
+      }
+      const syncedAt = this.now();
+      let consistent = true;
+      let reconciledDetailForCache: CachedBotTaskDetailSnapshot | null = null;
+      this.updateActive(a => {
+        const curDetail = a.tasks.detail;
+        if (!curDetail || curDetail.taskId !== taskId || a.tasks.scopeKey !== scopeKey) return a;
+        const reconciled = reconcileTaskCommandView(
+          curDetail.task,
+          curDetail.commands,
+          commandId,
+          receipt,
+          syncedAt,
+        );
+        consistent = reconciled.consistent;
+        const reconcileMessage = !reconciled.consistent
+          ? "回执与原命令坐标冲突，未覆盖原状态；请前往工作台核对"
+          : receipt.phase === "unknown"
+            ? "结果待核实，未自动重发；请检查原主机或前往工作台核对"
+            : null;
+        const nextSyncedAt = Math.max(curDetail.syncedAt, syncedAt);
+        reconciledDetailForCache = {
+          task: reconciled.task,
+          commands: reconciled.commands,
+          pendingHints: curDetail.pendingHints,
+          files: curDetail.files,
+          syncedAt: nextSyncedAt,
+        };
+        return {
+          ...a,
+          tasks: {
+            ...a.tasks,
+            snapshotSource: "live",
+            items: mergeTaskViewIntoList(a.tasks.items, reconciled.task),
+            summaryItems: a.tasks.summaryItems.length > 0
+              ? mergeTaskViewIntoList(a.tasks.summaryItems, reconciled.task)
+              : a.tasks.summaryItems,
+            detail: {
+              ...curDetail,
+              task: reconciled.task,
+              commands: reconciled.commands,
+              syncedAt: nextSyncedAt,
+              reconciling: false,
+              reconcileMessage,
+            },
+          },
+        };
+      });
+      if (reconciledDetailForCache) {
+        const recCacheScope = this.buildTaskCacheScope(context, threadId);
+        if (recCacheScope) {
+          this.cachedTaskScope = recCacheScope;
+          this.options.taskCache?.recordDetailSnapshot(recCacheScope, reconciledDetailForCache);
+        }
+      }
+      if (consistent && isCurrent()) {
+        await this.refreshTaskDetail(taskId);
+      }
+      return consistent ? receipt : null;
+    } catch (error) {
+      if (!isCurrent()) return null;
+      if (error instanceof BotError && error.code === "permission/denied") {
+        this.handleTaskPermissionDenied(taskId, error);
+        return null;
+      }
+      const message = error instanceof BotError && error.code === "dsh/result-unknown"
+        ? "结果待核实，未自动重发；请检查原主机或前往工作台核对"
+        : error instanceof BotError
+          ? humanizeBotRpcError(error.code, error.message)
+          : (error instanceof Error ? error.message : "核实任务状态失败");
+      this.updateActive(a =>
+        a.tasks.detail?.taskId === taskId
+          ? {
+              ...a,
+              tasks: {
+                ...a.tasks,
+                detail: {
+                  ...a.tasks.detail,
+                  reconciling: false,
+                  reconcileMessage: message,
+                },
+              },
+            }
+          : a,
+      );
+      return null;
+    }
   }
 
   isCurrentDshConnection(context: BotContextV1): boolean {
@@ -2695,7 +5127,282 @@ export class BotStore {
     if (!result || (input.action === "toggle" && result.botEnabled !== input.botEnabled)) {
       throw new Error("Invalid DSH connection response");
     }
+    // The connection view lists every currently authorized host: drop cached tasks/drafts of revoked hosts.
+    this.options.taskCache?.retireHostsExcept(context.nodeId, context.botId, new Set(result.hosts.map(h => h.hostId)));
+    if (input.action === "toggle") {
+      if (!result.botEnabled) {
+        this.bumpAllTaskEpochs();
+        this.options.taskCache?.retireBot(context.nodeId, context.botId);
+        this.cachedTaskScope = null;
+        this.updateActive(a => ({
+          ...a,
+          tasks: createEmptyBotTasksState({
+            supported: supportsBotTasksView(a.context),
+            baseSupported: supportsBotTasks(a.context),
+            executeSupported: supportsBotTasksExecute(a.context),
+            degradedReason: "no_permission",
+            scopeKey: a.tasks.scopeKey,
+          }),
+        }));
+      } else {
+        void this.refreshTasks();
+      }
+    }
     return result;
+  }
+
+  /**
+   * Save a phone-local encrypted ordinary supplementary draft for a non-terminal task (P4-C).
+   * Strictly local to this phone — ZERO network calls, NEVER node-queued, NEVER auto-sent.
+   */
+  saveTaskLocalDraft(
+    taskId: string,
+    text: string,
+  ): { ok: true; draft: BotTaskLocalDraft } | { ok: false; reason: string } {
+    const active = this.snapshot.active;
+    if (!active || active.connectionState === "revoked" || active.tasks.degradedReason === "revoked") {
+      return { ok: false, reason: "权限已撤销，无法保存本机草稿" };
+    }
+    if (typeof text !== "string" || text.trim().length === 0) {
+      return { ok: false, reason: "请输入补充说明后再保存草稿" };
+    }
+    if (text.length > BOT_TASK_CACHE_LIMITS.maxDraftChars) {
+      return { ok: false, reason: `草稿字数超出上限（最多 ${BOT_TASK_CACHE_LIMITS.maxDraftChars} 字）` };
+    }
+    const task =
+      (active.tasks.detail?.taskId === taskId ? active.tasks.detail.task : null)
+      ?? active.tasks.items.find(item => item.taskId === taskId)
+      ?? null;
+    if (!task) {
+      return { ok: false, reason: "未找到对应任务，无法保存草稿" };
+    }
+    if (isTerminalTaskState(task.state)) {
+      return { ok: false, reason: "任务已结束，不支持保存离线草稿" };
+    }
+    const draft: BotTaskLocalDraft = {
+      taskId: task.taskId,
+      hostId: task.target.hostId,
+      ...(task.target.sessionId ? { sessionId: task.target.sessionId } : {}),
+      expectedRevision: task.revision,
+      contextId: task.contextId,
+      contextDigest: task.contextDigest,
+      text,
+      savedAt: this.now(),
+      status: "local_draft",
+      statusDetail: "仅暂存于本机加密草稿（未送达节点）",
+    };
+    // Persist under the task's own thread scope only; never fall back to another thread's scope.
+    const scope = this.activeTaskCacheScope(task.originThreadId);
+    if (!scope || !this.options.taskCache || !this.options.taskCache.saveLocalDraft(scope, draft)) {
+      return { ok: false, reason: "本机加密存储暂不可用（登记未确认或作用域不匹配），草稿未保存" };
+    }
+    this.updateActive(a => ({
+      ...a,
+      tasks: {
+        ...a.tasks,
+        localDrafts: { ...a.tasks.localDrafts, [task.taskId]: draft },
+      },
+    }));
+    return { ok: true, draft };
+  }
+
+  /** Discard a phone-local draft from both memory and Keystore cache (ZERO network calls). */
+  discardTaskLocalDraft(taskId: string): void {
+    const active = this.snapshot.active;
+    const scope = this.activeTaskCacheScope();
+    if (scope) {
+      this.options.taskCache?.removeLocalDraft(scope, taskId);
+    }
+    if (!active || !Object.hasOwn(active.tasks.localDrafts, taskId)) return;
+    this.updateActive(a => {
+      if (!Object.hasOwn(a.tasks.localDrafts, taskId)) return a;
+      const nextDrafts = { ...a.tasks.localDrafts };
+      delete nextDrafts[taskId];
+      return {
+        ...a,
+        tasks: {
+          ...a.tasks,
+          localDrafts: nextDrafts,
+        },
+      };
+    });
+  }
+
+  /**
+   * Explicitly re-verify a phone-local draft against live `bot/task/get` after reconnect.
+   * Strictly read-only — NEVER calls `bot/task/send`, NEVER calls `bot/task/status`, NEVER auto-submits.
+   */
+  async reverifyTaskLocalDraft(
+    taskId: string,
+  ): Promise<{
+    readonly status: "verified" | "stale_target" | "revoked" | "offline";
+    readonly draft: BotTaskLocalDraft | null;
+    readonly reason: string;
+  }> {
+    const active = this.snapshot.active;
+    if (!active || active.connectionState === "revoked" || active.tasks.degradedReason === "revoked") {
+      return { status: "revoked", draft: null, reason: "权限已撤销，本地草稿已清理" };
+    }
+    const existing = active.tasks.localDrafts[taskId] ?? null;
+    if (!existing) {
+      return { status: "stale_target", draft: null, reason: "未找到该任务的本机草稿" };
+    }
+    const conn = this.connection;
+    const context = active.context;
+    if (
+      !conn
+      || !conn.isOpen()
+      || active.connectionState !== "connected"
+      || active.offlineReadOnly
+      || !context
+      || conn.context !== context
+    ) {
+      return { status: "offline", draft: existing, reason: "当前离线，重连后方可核验任务状态" };
+    }
+    if (!this.isCurrentDshConnection(context) || !supportsBotTasksView(context)) {
+      this.discardTaskLocalDraft(taskId);
+      return { status: "revoked", draft: null, reason: "当前会话无受管任务查询权限，本地草稿已清理" };
+    }
+
+    const threadId = this.currentThreadId(conn);
+    const scopeKey = botTaskScopeKey(context, threadId);
+    if (!this.isCurrentTaskScope(conn, context, threadId, scopeKey)) {
+      return { status: "offline", draft: existing, reason: "当前离线，重连后方可核验任务状态" };
+    }
+
+    const wipeEpoch = this.taskWipeEpoch;
+    try {
+      const raw = await this.taskRequest(context, "bot/task/get", { taskId });
+      if (!this.isCurrentTaskScope(conn, context, threadId, scopeKey)) {
+        return {
+          status: "offline",
+          draft: this.snapshot.active?.tasks.localDrafts[taskId] ?? null,
+          reason: "连接已变更，请重新核验任务状态",
+        };
+      }
+      if (this.taskWipeEpoch !== wipeEpoch) {
+        // A revoke/denial/toggle-off landed while the read was in flight: never write wiped data back.
+        return {
+          status: "revoked",
+          draft: this.snapshot.active?.tasks.localDrafts[taskId] ?? null,
+          reason: "任务授权已变更，本地草稿未恢复",
+        };
+      }
+      const currentDraftBeforeWrite = this.snapshot.active?.tasks.localDrafts[taskId] ?? null;
+      if (!currentDraftBeforeWrite) {
+        return { status: "stale_target", draft: null, reason: "本机草稿已被丢弃" };
+      }
+      const detailRes = parseBotTaskGetResponse(raw);
+      if (
+        !detailRes
+        || detailRes.task.taskId !== taskId
+        || detailRes.task.originThreadId !== threadId
+        || detailRes.task.spaceId !== context.managedSkillSpaceId
+      ) {
+        this.discardTaskLocalDraft(taskId);
+        return { status: "revoked", draft: null, reason: "任务详情作用域不匹配，本地草稿已清理" };
+      }
+
+      const live = detailRes.task;
+      const cacheScope = this.buildTaskCacheScope(context, threadId);
+      if (cacheScope) {
+        this.cachedTaskScope = cacheScope;
+        this.options.taskCache?.recordDetailSnapshot(cacheScope, {
+          task: detailRes.task,
+          commands: detailRes.commands,
+          pendingHints: detailRes.pendingHints,
+          files: detailRes.files,
+          syncedAt: detailRes.syncedAt,
+        });
+      }
+
+      const currentDraft = currentDraftBeforeWrite;
+
+      const unchanged =
+        !isTerminalTaskState(live.state)
+        && live.recordState !== "denied"
+        && live.recordState !== "detached"
+        && live.target.hostId === currentDraft.hostId
+        && live.revision === currentDraft.expectedRevision
+        && live.contextId === currentDraft.contextId
+        && live.contextDigest === currentDraft.contextDigest
+        && (live.target.sessionId ?? undefined) === (currentDraft.sessionId ?? undefined);
+
+      const now = this.now();
+      const executeSupported = supportsBotTasksExecute(context);
+      const nextDraft: BotTaskLocalDraft = unchanged
+        ? {
+            ...currentDraft,
+            verifiedAt: now,
+            status: "local_draft",
+            statusDetail: executeSupported
+              ? "已核验任务未变更，可回原话题确认发送"
+              : "已核验任务未变更（当前节点只读模式，未自动发送）",
+          }
+        : {
+            ...currentDraft,
+            verifiedAt: now,
+            status: "stale_target",
+            statusDetail: "任务状态或上下文已变化，请核对后再决定是否另发或丢弃",
+          };
+
+      if (cacheScope) {
+        this.options.taskCache?.saveLocalDraft(cacheScope, nextDraft);
+      }
+      this.updateActive(a => {
+        if (a.tasks.scopeKey !== scopeKey) return a;
+        const curDetail = a.tasks.detail?.taskId === taskId ? a.tasks.detail : null;
+        return {
+          ...a,
+          tasks: {
+            ...a.tasks,
+            snapshotSource: "live",
+            items: mergeTaskViewIntoList(a.tasks.items, live),
+            summaryItems: a.tasks.summaryItems.length > 0
+              ? mergeTaskViewIntoList(a.tasks.summaryItems, live)
+              : a.tasks.summaryItems,
+            knownHosts: mergeKnownHosts(a.tasks.knownHosts, [live]),
+            detail: curDetail
+              ? {
+                  ...curDetail,
+                  task: live,
+                  commands: detailRes.commands,
+                  pendingHints: detailRes.pendingHints,
+                  files: detailRes.files,
+                  syncedAt: detailRes.syncedAt,
+                }
+              : a.tasks.detail,
+            localDrafts: { ...a.tasks.localDrafts, [taskId]: nextDraft },
+          },
+        };
+      });
+
+      return unchanged
+        ? { status: "verified", draft: nextDraft, reason: nextDraft.statusDetail! }
+        : { status: "stale_target", draft: nextDraft, reason: nextDraft.statusDetail! };
+    } catch (error) {
+      if (!this.isCurrentTaskScope(conn, context, threadId, scopeKey)) {
+        return {
+          status: "offline",
+          draft: this.snapshot.active?.tasks.localDrafts[taskId] ?? null,
+          reason: "连接已变更，请重新核验任务状态",
+        };
+      }
+      if (error instanceof BotError && error.code === "permission/denied") {
+        this.handleTaskPermissionDenied(taskId, error);
+        return { status: "revoked", draft: null, reason: "任务授权已撤销，本地草稿已清理" };
+      }
+      if (error instanceof BotError && error.code === "dsh/target-changed") {
+        const cacheScope = this.buildTaskCacheScope(context, threadId);
+        if (cacheScope) this.options.taskCache?.evictTask(cacheScope, taskId);
+        this.discardTaskLocalDraft(taskId);
+        return { status: "revoked", draft: null, reason: "原任务已不存在或授权已变更，本地草稿已清理" };
+      }
+      const message = error instanceof BotError
+        ? humanizeBotRpcError(error.code, error.message)
+        : (error instanceof Error ? error.message : "暂无法核验任务状态，请稍后重试");
+      return { status: "offline", draft: existing, reason: message };
+    }
   }
 
   isCurrentAppConnection(kind: BotAppConnector, context: BotContextV1): boolean {
@@ -2861,6 +5568,11 @@ export class BotStore {
       historyLoaded: active.historyLoaded,
     });
 
+    const switchedThread = currentId !== threadId;
+    if (switchedThread) {
+      this.bumpAllTaskEpochs();
+    }
+
     const cached = this.threadStates.get(threadId);
     this.updateActive(a => ({
       ...a,
@@ -2871,9 +5583,13 @@ export class BotStore {
       historyLoaded: cached?.historyLoaded ?? false,
       loadingHistory: !cached?.historyLoaded,
       streaming: a.streaming?.threadId === threadId ? a.streaming : null,
+      ...(switchedThread ? { tasks: this.createConnectedTasksState(conn.context, threadId) } : {}),
       lastError: null,
     }));
     this.persistActiveThreads(active.threads, threadId);
+    if (switchedThread && supportsBotTasksView(conn.context)) {
+      void this.refreshTasks();
+    }
 
     try {
       const page = (await conn.rpc(
@@ -2907,6 +5623,10 @@ export class BotStore {
     } catch (error) {
       if (this.connection !== conn) return false;
       const botErr = error instanceof BotError ? error : null;
+      if (botErr?.code === "permission/denied") {
+        this.handleThreadHistoryDenied(conn, threadId);
+        return false;
+      }
       this.updateActive(a => ({
         ...a,
         loadingHistory: false,
@@ -2947,6 +5667,7 @@ export class BotStore {
         hasMoreHistory: false,
         historyLoaded: true,
       });
+      this.bumpAllTaskEpochs();
       this.updateActive(a => {
         const nextThreads = [created, ...a.threads.filter(t => t.threadId !== created.threadId)];
         return {
@@ -2959,11 +5680,15 @@ export class BotStore {
           historyLoaded: true,
           loadingHistory: false,
           streaming: null,
+          tasks: this.createConnectedTasksState(conn.context, created.threadId),
           lastError: null,
         };
       });
       const updated = this.snapshot.active;
       if (updated) this.persistActiveThreads(updated.threads, created.threadId);
+      if (supportsBotTasksView(conn.context)) {
+        void this.refreshTasks();
+      }
       return created;
     } catch (error) {
       if (error instanceof BotError) throw new BotError(error.code, humanizeBotRpcError(error.code, error.message));
@@ -3015,6 +5740,10 @@ export class BotStore {
         hasMoreHistory: false,
         historyLoaded: true,
       });
+      const isTargetCurrentlyActive = (this.snapshot.active?.activeThreadId ?? conn.context.threadId) === targetId;
+      if (isTargetCurrentlyActive) {
+        this.bumpAllTaskEpochs();
+      }
       this.updateActive(a => {
         const isTargetActive = (a.activeThreadId ?? conn.context.threadId) === targetId;
         const nextThreads = a.threads.some(t => t.threadId === parsed.thread.threadId)
@@ -3031,6 +5760,7 @@ export class BotStore {
                 historyLoaded: true,
                 streaming: null,
                 computerTurnRecords: [],
+                tasks: this.createConnectedTasksState(conn.context, targetId),
               }
             : {}),
         };
@@ -3041,6 +5771,9 @@ export class BotStore {
         this.persistActiveHistory([], false, dirEntry);
       }
       if (updated) this.persistActiveThreads(updated.threads, updated.activeThreadId ?? conn.context.threadId);
+      if (isTargetCurrentlyActive && supportsBotTasksView(conn.context)) {
+        void this.refreshTasks();
+      }
       return parsed;
     } catch (error) {
       if (error instanceof BotError) throw new BotError(error.code, humanizeBotRpcError(error.code, error.message));
@@ -3062,9 +5795,13 @@ export class BotStore {
       if (!parsed) throw new BotError("protocol/args-invalid", "删除话题响应无效");
       this.threadStates.delete(threadId);
       const wasActive = this.snapshot.active?.activeThreadId === threadId;
+      if (wasActive) {
+        this.bumpAllTaskEpochs();
+      }
       this.updateActive(a => ({
         ...a,
         threads: a.threads.filter(t => t.threadId !== threadId),
+        ...(wasActive ? { tasks: this.createConnectedTasksState(conn.context, conn.context.threadId) } : {}),
       }));
       const updated = this.snapshot.active;
       if (updated) this.persistActiveThreads(updated.threads, wasActive ? conn.context.threadId : (updated.activeThreadId ?? conn.context.threadId));
@@ -3657,6 +6394,143 @@ export class BotStore {
     }
   }
 
+  // ----- P4-D Task Deliverable Snapshots (`bot/task/file/*`, logic in ./bot-task-files.ts) -----
+
+  private createTaskFilesController(bytes: TaskFileByteCache): BotTaskFilesController<BotTaskFileToken> {
+    return new BotTaskFilesController<BotTaskFileToken>({
+      session: () => {
+        const active = this.snapshot.active;
+        return active ? { tasks: active.tasks, nodeId: active.nodeId, botId: active.botId } : null;
+      },
+      updateTasks: updater => this.updateActive(a => {
+        const tasks = updater(a.tasks);
+        return tasks === a.tasks ? a : { ...a, tasks };
+      }),
+      liveToken: () => {
+        const conn = this.connection;
+        const context = this.snapshot.active?.context ?? null;
+        if (!conn || !context || !supportsBotTaskFiles(context)) return null;
+        const threadId = this.currentThreadId(conn);
+        const scopeKey = botTaskScopeKey(context, threadId);
+        return this.isCurrentTaskScope(conn, context, threadId, scopeKey) ? { conn, context, threadId, scopeKey } : null;
+      },
+      isLive: token => supportsBotTaskFiles(token.context)
+        && this.isCurrentTaskScope(token.conn, token.context, token.threadId, token.scopeKey),
+      supported: () => supportsBotTaskFiles(this.snapshot.active?.context),
+      request: (token, method, args) => this.taskRequest(token.context, method, args),
+      // Phone copies are kept only when the task cache (and therefore every retirement hook) is wired.
+      cacheScope: () => (this.options.taskCache ? this.activeTaskCacheScope() : null),
+      sha256Hex: data => this.sha256Hex(data),
+      now: () => this.now(),
+      humanize: humanizeBotRpcError,
+      permissionDenied: (taskId, error) => this.handleTaskPermissionDenied(taskId, error),
+      recordDetailFiles: detail => {
+        const scope = this.activeTaskCacheScope();
+        if (!scope) return;
+        this.options.taskCache?.recordDetailSnapshot(scope, {
+          task: detail.task,
+          commands: detail.commands,
+          pendingHints: detail.pendingHints,
+          files: detail.files,
+          syncedAt: detail.syncedAt,
+        });
+      },
+    }, bytes);
+  }
+
+  /** Refresh the node-held snapshot list (all tasks when `taskId` is omitted). Read-only. */
+  listTaskFiles(taskId?: string) { return this.taskFiles.list(taskId); }
+
+  /** Declared deliverables of the bound session that may be snapshotted. Read-only; needs the host online. */
+  listTaskFileExports(taskId: string) { return this.taskFiles.exports(taskId); }
+
+  /** Explicit user action only: copies one declared deliverable version into a node-held snapshot. */
+  snapshotTaskFile(taskId: string, exportId: string) { return this.taskFiles.snapshot(taskId, exportId); }
+
+  /** Verified chunked read of a `ready` snapshot; serves the phone copy for the same scope and digest first. */
+  readTaskFile(snapshotId: string) { return this.taskFiles.read(snapshotId); }
+
+  /** `delete` requires `{ confirmed: true }` from an explicit UI confirmation. */
+  changeTaskFile(snapshotId: string, action: BotTaskFileAction, options?: { readonly confirmed?: boolean }) {
+    return this.taskFiles.change(snapshotId, action, options);
+  }
+
+  /** Zero-RPC check for phone copies of the open task's ready snapshots. */
+  checkTaskFileLocalCopies(taskId: string) { return this.taskFiles.checkLocalCopies(taskId); }
+
+  clearTaskFileNotice(taskId: string) { this.taskFiles.clearNotice(taskId); }
+
+  // ----- P5 Node-held Follow-ups (`bot/task/queue/*`, logic in ./bot-task-queue.ts) -----
+
+  private createTaskQueueController(): BotTaskQueueController<BotTaskFileToken> {
+    return new BotTaskQueueController<BotTaskFileToken>({
+      session: () => {
+        const active = this.snapshot.active;
+        return active ? { tasks: active.tasks, activeThreadId: active.activeThreadId, messages: active.messages } : null;
+      },
+      updateTasks: updater => this.updateActive(a => {
+        const tasks = updater(a.tasks);
+        return tasks === a.tasks ? a : { ...a, tasks };
+      }),
+      liveToken: () => {
+        const conn = this.connection;
+        const context = this.snapshot.active?.context ?? null;
+        if (!conn || !context || !supportsBotTaskQueue(context)) return null;
+        const threadId = this.currentThreadId(conn);
+        const scopeKey = botTaskScopeKey(context, threadId);
+        return this.isCurrentTaskScope(conn, context, threadId, scopeKey) ? { conn, context, threadId, scopeKey } : null;
+      },
+      isLive: token => supportsBotTaskQueue(token.context)
+        && this.isCurrentTaskScope(token.conn, token.context, token.threadId, token.scopeKey),
+      supported: () => supportsBotTaskQueue(this.snapshot.active?.context),
+      submitSupported: token => supportsBotTaskQueueSubmit(token.context),
+      request: (token, method, args) => this.taskRequest(token.context, method, args),
+      newOperationId: async () => `qop_${b64urlEncode(await this.options.crypto.randomBytes(12))}`,
+      now: () => this.now(),
+      humanize: humanizeBotRpcError,
+      permissionDenied: (taskId, error) => this.handleTaskPermissionDenied(taskId, error),
+      refreshDetail: taskId => this.refreshTaskDetail(taskId),
+    });
+  }
+
+  /** Read-only refresh of the open task's node-held follow-ups. */
+  loadTaskQueue(taskId: string) { return this.taskQueue.list(taskId); }
+
+  /** The user's own sent messages that may be staged as a follow-up of the open task (zero RPC). */
+  taskQueueStageCandidates(taskId: string, options?: { readonly exclude?: string | null }): readonly BotTaskQueueCandidate[] {
+    const active = this.snapshot.active;
+    const detail = active?.tasks.detail;
+    if (!active || !detail || detail.taskId !== taskId || !supportsBotTaskQueue(active.context)) return [];
+    return taskQueueStageCandidates({
+      task: detail.task,
+      activeThreadId: active.activeThreadId,
+      messages: active.messages,
+      items: currentTaskQueueState(active.tasks)?.items ?? [],
+      evidence: detail.evidence?.items ?? [],
+      usedElsewhere: this.taskQueue.usedElsewhere(taskId),
+      exclude: options?.exclude ?? null,
+    });
+  }
+
+  /** Explicit user action only. */
+  stageTaskQueueItem(taskId: string, messageId: string) { return this.taskQueue.stage(taskId, messageId); }
+
+  /** Explicit user action only. */
+  editTaskQueueItem(taskId: string, itemId: string, messageId: string) { return this.taskQueue.edit(taskId, itemId, messageId); }
+
+  /** Explicit user action only. */
+  withdrawTaskQueueItem(taskId: string, itemId: string) { return this.taskQueue.withdraw(taskId, itemId); }
+
+  /** Explicit 复核 after reconnect; status-only, never sends. */
+  reviewTaskQueueItem(taskId: string, itemId: string) { return this.taskQueue.review(taskId, itemId); }
+
+  /** Requires `{ confirmed: true }` from an explicit UI confirmation. */
+  submitTaskQueueItem(taskId: string, itemId: string, options?: { readonly confirmed?: boolean }) {
+    return this.taskQueue.submit(taskId, itemId, options);
+  }
+
+  clearTaskQueueNotice(taskId: string) { this.taskQueue.clearNotice(taskId); }
+
   // ----- Chunked Deliverable Reading (`bot/deliverable/read`) -------------
 
   async readDeliverable(deliverableId: string, signal?: AbortSignal): Promise<BotLoadedDeliverable> {
@@ -3806,7 +6680,7 @@ export class BotStore {
       role: dirEntry?.role ?? "user",
       capabilityPacks: active.context.capabilityPacks,
       allowedModels: active.context.modelCatalog,
-    });
+    }, active.context.threadId);
   }
 
   private stopComputerStreamsBestEffort(): void {
@@ -3818,6 +6692,7 @@ export class BotStore {
   }
 
   private teardownConnection(reason: string): void {
+    this.bumpAllTaskEpochs();
     this.stopComputerStreamsBestEffort();
     this.connectAbort?.abort();
     this.connectAbort = null;
@@ -3828,6 +6703,7 @@ export class BotStore {
     if (conn) {
       try { conn.close(1000, reason); } catch { /* ignore */ }
     }
+    this.syncSpaces(true);
   }
 }
 

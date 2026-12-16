@@ -16,9 +16,10 @@ import { type BotRuntimeConfig, type EffectiveBotDefinition } from "../config.ts
 import { type BotLedger, type PersonalBotDefinition, type SchedulePrepareDecisionEvent } from "../ledger.ts";
 import { BotModelCatalogManager } from "../model-catalog.ts";
 import type { BotSkillManager } from "../skills.ts";
+import { type SpaceActor } from "../space-scope.ts";
 import type { BotActorScope } from "../types.ts";
 import { type ThreadCompactorOptions } from "./thread-compactor.ts";
-import type { BotEngine, BotRespondConfirmationInput, BotScheduleInput, BotSchedulePatch, BotSendTurnInput, BotStreamEvent } from "./types.ts";
+import type { BotEngine, BotEngineSpaceOptions, BotRespondConfirmationInput, BotScheduleInput, BotSchedulePatch, BotSendTurnInput, BotStreamEvent } from "./types.ts";
 export type BotModelResolver = (modelId: string, context: {
     readonly botId: string;
     readonly accountId?: string;
@@ -45,6 +46,11 @@ export interface MastraEngineOptions {
     readonly configuredSkillConnectors?: ReadonlySet<string>;
     readonly summarizeThreadWithModel?: ThreadCompactorOptions["summarizeWithModel"];
     readonly extraToolsProvider?: (scope: BotActorScope) => BotToolMap;
+    /**
+     * P7 space routing for personal turns and schedule runs. Omit to keep the legacy L1/L2 memory and
+     * unfiltered history behaviour. Group turns never use it.
+     */
+    readonly spaces?: BotEngineSpaceOptions;
     readonly schedulerTickIntervalMs?: number;
     readonly confirmationTtlMs?: number;
     readonly maxSteps?: number;
@@ -112,6 +118,19 @@ export declare class MastraEngine implements BotEngine {
     private loadChronologicalThreadMessages;
     start(): Promise<void>;
     stop(): Promise<void>;
+    /**
+     * P7: re-checks every in-flight space-guarded turn (route grant, or "topic still unbound" for an
+     * unrouted turn) and aborts those that fail as revoked. Call after a signed policy is applied, a
+     * login is revoked or a space changes.
+     */
+    enforceSpaceGrants(): void;
+    /**
+     * Deletes every Mastra message of `threadId` that was not there before the turn. Waits briefly for
+     * the aborted stream to settle first, so a late save by Mastra memory is caught; then sweeps again.
+     */
+    private discardTurnMessages;
+    /** Skill scope of a space-routed turn; private Skills are looked up for the disabled list only. */
+    private spaceSkills;
     private makeScheduleOps;
     /**
      * Builds the request context Mastra applies to a schedule wake.
@@ -120,6 +139,8 @@ export declare class MastraEngine implements BotEngine {
      * Approval-gated tools are omitted: nobody is present to answer a confirmation card.
      */
     private bindScheduleRun;
+    /** Node-built live actor of an unattended run: the private owner session of this schedule, no knowledge or connectors. */
+    private scheduleSpaceActor;
     private scheduleActorScope;
     private releaseScheduleRun;
     invalidateScheduledConnectorRuns(accountIds: ReadonlySet<string>): void;
@@ -141,7 +162,19 @@ export declare class MastraEngine implements BotEngine {
     private waitForConfirmation;
     cancelTurn(scope: BotActorScope, turnId: string, reason?: string): Promise<void>;
     respondConfirmation(input: BotRespondConfirmationInput): Promise<void>;
-    listHistory(scope: BotActorScope, cursor?: string, limit?: number, order?: BotHistoryArgs["order"]): Promise<BotHistoryPage>;
+    listHistory(scope: BotActorScope, cursor?: string, limit?: number, order?: BotHistoryArgs["order"], options?: {
+        readonly spaceActor?: SpaceActor;
+    }): Promise<BotHistoryPage>;
+    /**
+     * P7: whether the topic's Mastra thread already stores messages. Pass it as the space router's
+     * `topicHasMessages` so a topic with unindexed rows (e.g. from a scheduled run) cannot be bound.
+     */
+    hasThreadMessages(botId: string, accountId: string, threadId: string): boolean;
+    /**
+     * P7: a topic bound to a space is readable only through a live route to that space. A node that
+     * does not route spaces refuses bound topics instead of exposing them as ordinary history.
+     */
+    private assertTopicReadable;
     readTaskText(scope: BotActorScope, messageId: string): string | null;
     private annotateHistory;
     private listRecentHistory;

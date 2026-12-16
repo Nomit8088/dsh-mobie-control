@@ -151,6 +151,8 @@ export declare function environmentReadiness(requirements: EnvironmentTemplate['
 export declare function parseEnvironmentRequest<K extends keyof EnvironmentRequests>(method: K, value: unknown): EnvironmentRequests[K] | null;
 export declare function isEnvironmentSummaryList(x: unknown): x is EnvironmentSummaryList;
 export declare function environmentDigest(value: unknown): string;
+/** A saved, internally consistent configuration. Shared with the P8 setup channel; never accepts unsaved values. */
+export declare function isEnvironmentConfig(x: unknown): x is EnvironmentConfig;
 export declare function environmentSigningBytes(value: EnvironmentUnsigned): Uint8Array<ArrayBufferLike>;
 export declare function verifyEnvironmentConfig(input: unknown, ctx: SkillVerifyContext & {
     hostId: string;

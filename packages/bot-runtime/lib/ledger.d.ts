@@ -1,4 +1,10 @@
+import { BotSpaceMemory } from "./space-memory.ts";
+import { BotSpaceMigration, type BotSpaceMigrationDeps } from "./space-migration.ts";
+import { BotSpaceStore } from "./space-scope.ts";
+import { BotSpaceLabels } from "./space-service.ts";
+import { BotSpaceTransferStore } from "./space-transfer.ts";
 import { TaskService, type TaskScope } from "./task-service.ts";
+import { TaskFileStore, type TaskFileStoreOptions } from "./task-files.ts";
 import { TaskCommands } from "./task-command.ts";
 import { type BotAccountUsageItem, type BotComputerExecPolicy, type BotComputerSettings, type BotHistoryItem, type BotGrantStatus, type BotLoginRevocation, type BotPendingConfirmation, type BotPersonaPreset, type BotPersonalCommand, type BotPersonalNodeAck, type BotPersonalSettings, type BotPersonalSettingsSetArgs, type BotReasoningEffort, type BotSigned, type BotTurnTerminalStatus, type BotTurnUsage, type TrustKeyset, type TrustState } from "@dsh-mobile/protocol";
 import { BotGoogleStore } from "./google-store.ts";
@@ -163,6 +169,10 @@ export declare class BotLedger {
     readonly threads: BotThreadStore;
     get tasks(): TaskService;
     get commands(): TaskCommands;
+    /** P4-D snapshot store, present only after {@link enableTaskFiles}. */
+    get taskFiles(): TaskFileStore | undefined;
+    /** Create the P4-D snapshot store on this ledger database (idempotent). Purges follow Bot/account deletion. */
+    enableTaskFiles(options: Omit<TaskFileStoreOptions, "db" | "tasks">): TaskFileStore;
     private taskSourceKey;
     rememberTaskInput(scope: TaskScope, messageId: string, text: string): void;
     taskInput(scope: TaskScope, messageId: string, text: string | null): {
@@ -174,6 +184,27 @@ export declare class BotLedger {
         text: string;
     } | null;
     readonly skills: BotSkillStore;
+    /** P7 cross-space transfer previews and single-use approvals (tables created on first use). */
+    get spaceTransfers(): BotSpaceTransferStore;
+    /** P7 owner aliases for policy spaces; labels never widen policy (tables created on first use). */
+    get spaceLabels(): BotSpaceLabels;
+    /**
+     * Drops a topic's P7 temporary contexts with their history and its pending transfers. With
+     * `keepBinding: false` (topic deletion) the primary space binding is removed too.
+     */
+    forgetSpaceThread(botId: string, accountId: string, threadId: string, options: {
+        readonly keepBinding: boolean;
+    }): void;
+    /** P7 topic space bindings and temporary contexts (tables created on first use). */
+    get spaces(): BotSpaceStore;
+    /** P7 space and global memories, physically separate from legacy L1/L2 (tables created on first use). */
+    get spaceMemory(): BotSpaceMemory;
+    /** P7 owner-initiated classification of legacy memories, on this ledger's connection. */
+    createSpaceMigration(deps: Omit<BotSpaceMigrationDeps, "now"> & {
+        readonly now?: () => number;
+    }): BotSpaceMigration;
+    /** Consistent online copy of the ledger, e.g. before a memory classification batch. */
+    backupTo(path: string): void;
     setOnUsageChanged(handler: (() => void) | undefined): void;
     private notifyUsageChanged;
     constructor(dbPath: string, options?: {

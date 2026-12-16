@@ -67,7 +67,7 @@ const value = { accountEpoch: 1, nodeEpoch: 1, disabledBots: [], intranet: false
   remoteUrl: 'https://vault.example.com/fixture.git', branch: 'main', writePolicy: 'always_ask' };
 const calls = [];
 const service = new BotAppConnections({ nodeId, obsidian: { enabled: true } },
-  { pendingCleanups: () => [], read: () => ({ value, revision: 1 }) }, {}, 1, Buffer.alloc(32), {
+  { pendingCleanups: () => [], protectedRepository: () => false, read: () => ({ value, revision: 1 }) }, {}, 1, Buffer.alloc(32), {
     resolve: async () => [{ family: 4, address: '1.1.1.1' }], dial: () => assert.fail('Unexpected outbound request'),
     obsidianVault: {
       sync() { calls.push('sync'); return { status: 'conflict', reason: 'pending-local' }; },
@@ -75,7 +75,7 @@ const service = new BotAppConnections({ nodeId, obsidian: { enabled: true } },
       push() { calls.push('push'); return { status: 'pending', reason: 'push-unconfirmed' }; },
     },
   });
-await service.readVault(actor, { action: 'list_tree' }, AbortSignal.timeout(1000));
+await service.readVault(actor, { action: 'list_tree' }, AbortSignal.timeout(1000), 1);
 assert.deepEqual(calls, ['sync', 'list']);
 assert.equal((await service.obsidian(actor, { action: 'sync' })).status, 'conflict');
 assert.deepEqual(calls, ['sync', 'list', 'sync', 'push']);

@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- 修复 P7 跨空间转移：仅在 `check()` 提交点成功并记录 `unknown → written` 后报写入成功，未过提交点转 `invalidated`；修复 P6 共享知识副本目录正文与 commit 错配，查询前后核对当前 published commit，不一致抛 `knowledge/unverified`。
+
+- 减少 Git 更新普通文件时知识库限额扫描的 `unsafe-vault` 误报。仅在复查证实特定链接数变化已结束后重新全量计数一次。保留配额和最终扫描校验，遇到瞬时符号链接仍拒绝，同步仍可能偶发失败。[复查条件](../../docs/bot/architecture.md#p6-隔离知识库服务)
+
+- 核对并持久化[宿主拒绝证明](../../docs/shared/protocol.md#主机资源拒绝回执p5)。协商 `bot/v1/task-refusal` 后，命令视图与状态回执可带 `refusal`。旧 App 仍收到取消阶段，不下发新字段。受理后断线只查原命令，不重新提交。
+
+- 新增 P7 空间路由与记忆隔离：话题主空间与临时上下文、按空间过滤的历史检索与摘要、独立空间记忆和须有证据的全局偏好（只存全局要求分句）、存量记忆按批分类与撤回、跨空间转移预览与单次确认。引擎选项 `spaces` 默认不启用。`thread_history_index` 和 `thread_summaries` 增加可空的空间列。
+
+- 空间与知识库接入传输层：节点配置 `spaces.enabled`、`spaces.knowledge`（默认关闭）开启且签名策略带 `spaces` 段时协商 `bot/v1/spaces`、`bot/v1/knowledge`，提供 `bot/space/*`、`bot/knowledge/*`、`bot/turn/send.spaceTarget`、`bot/turn/started.space` 与 `GET /oauth/notion/start|callback`。路由回合按签名资源门禁连接器、MCP 与 DSH 主机，不挂扩展工具、旧 Obsidian 工具与电脑控制；已协商会话的主话题与未绑定话题只有通用能力；旧端看不到已绑定话题、计划与回放。撤权时中止在途回合并删除其 Mastra 消息。知识状态存于 `knowledge.sqlite`。
+
+- 修复任务 RPC 主话题判定误用 `node:worker_threads` 的 `isMainThread`（恒为真）导致限制失效。
+
+- 新增只读任务视图能力 `bot/v1/tasks-view`（`context.tasksView`）：`bot/task/list|get|events` 与带 `taskId` 的 `bot/task/context/read`，不依赖 `taskWrites`。事件 `seq` 跨修订单调，`afterSeq=0` 返回保留窗口，越界时 `resetRequired`。被后续命令替代的 `accepted` 命令不再卡住任务；开关修订变化时视图失效。新增内部单写入口 `appendDedupedEvent(scope, taskId, sourceKey, draft)`，按来源键幂等，已裁剪的来源不复活，`task_events` 表结构不变。
+
+- 新增待办关联能力 `bot/v1/task-interactions`（`context.taskInteractions`）：经 `/mobile/bot-v2` 只读 `task/pending` 同步零正文提示，生成 `pending_opened` / `pending_closed` 事件，提示消失记为 `cancelled`。旧客户端收到的事件去掉新字段。目标电脑离线时未结任务置 `host_offline`，不可执行也不可查证，且不覆盖更高优先级原因；离线主机跳过待办同步。
+
+- 新增 P4-D 任务交付物快照：节点配置 `dshDispatch.taskFiles`（默认关闭，与 `taskWrites` 无关）开启后协商 `bot/v1/task-files` 与 `context.taskFiles`，提供 `bot/task/file/list|exports|snapshot|read|change`。快照经只读 `task/export/list|chunk` 固定版本分片复制，校验总长与 SHA-256 后原子发布；版本变化记为 `conflict`，撤权记为 `revoked` 并删除副本。已完成快照在原机离线时可读，`bot/task/get.files` 返回本任务快照。配额 `taskFileQuotaBytes`（默认 256 MiB）、保留期 `taskFileRetentionDays`（默认 90 天，收藏不自动清理）。默认 `isHostOnline` 改读 `list_hosts` 探测缓存，未探测时保持未知。连续分片复用同一租约和连接（`openDshTaskSession`），连接断开、`auth/invalid` 或租约剩余不足 3 秒时续租，单次复制最多续 20 次；并发复制限每个账号/Bot/空间 2 个、每节点 4 个，超出返回可重试的 `transport/rate-limited`。仅本机授权复核失败才记为 `revoked`；Bridge 返回的 `permission/denied` 或 `dsh/target-changed` 只让本次复制 `failed(copy_failed)`，`exports` 返回 `dsh/target-changed`，待处理提示读取视为未知并保留原提示。配额只计 `pending/copying/ready`；快照记录所属线程、设备与各级 epoch，原所有者不可再达（设备重新注册、epoch 变化、线程删除）时由策略复核撤回并释放配额，收藏也不例外。
+- 新增节点暂存：持久队列、按修订编辑撤回、冻结与原命令复联核对，节点配置 `dshDispatch.taskQueue`（默认关闭）开启后协商 `bot/v1/task-queue` 与 `context.taskQueue`，提供 `bot/task/queue/list|stage|edit|withdraw|review|submit`。队列事实按来源键投影为 `queue_item_updated` 任务事件，两段事务、读取时补齐并跨裁剪去重；未协商的会话收不到该事件且游标照常前进。提交须本人显式调用，前序原命令查证完成且目标空闲时才领取，领取与一次上下文追加原子消耗后走原发送流程。停止记录只作用于原回合。生产来源补充同步 `matchesLocal`。无后台消费者、自动派发或重试。
+- 新增隔离的空间授权、多库 Git 只读节点和个人 Notion 模拟适配器。显式登记的研发目标封闭旧连接并隔离遗留副本，其他旧库保留原策略。新增本地保护及归档表。主机确认与回执仅用临时仓库演练，尚未接入线上任务、App 或真实上游。
+
 - 落地 U5 受管任务生产发送与只读对账调用方：新增独立可选能力位 `bot/v1/tasks-execute`（对应 `context.tasksExecute: true`）、客户端显式 RPC `bot/task/send` 与 `bot/task/status`、`createDshTaskLookup` 摘要查证与可选 `dshDispatch.taskActions`（写开关 `dshDispatch.taskWrites` 维持默认关闭，开启后通过 `BotDshDispatch.trackTaskOperation` 在策略变更/撤权时立即中止在途 TLS 调用并保留 `duringFirstCall` / `duringStatusCheck` 待查证锁）。
 
 - 首次发送也复核原文及目录快照，采用绑定须匹配原创建回执。首次调用尚未返回时仍能核对原请求，同时阻止新上下文覆盖在途命令。

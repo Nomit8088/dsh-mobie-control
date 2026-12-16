@@ -1,4 +1,6 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { rename } from "node:fs/promises";
+import { vaultStorage } from "./obsidian-vault-fs.js";
 import { BOT_SKILL_MAX_CONTENT_BYTES, BotError, isPlatformAccountId, } from "@dsh-mobile/protocol";
 import { DEFAULT_OBSIDIAN_MAX_FILE_BYTES, DEFAULT_OBSIDIAN_MAX_VAULT_BYTES, DEFAULT_OBSIDIAN_SYNC_INTERVAL_SEC, } from "./config.js";
 import { parseConnectorBaseUrl, requestConnectorJson, resolveConnectorDestination, usesIntranetConnectorRoute, } from "./connector-http.js";
@@ -35,6 +37,11 @@ function obsidianView(entry, actor, revision) {
 }
 function canonicalBase(raw, kind) {
     return parseConnectorBaseUrl(raw, kind).href.replace(/\/+$/u, "");
+}
+function repositoryKey(url) {
+    const parsed = new URL(canonicalBase(url, "obsidian"));
+    const path = parsed.pathname.toLowerCase().replace(/\/{2,}/g, "/").replace(/\.git$/, "");
+    return createHash("sha256").update(parsed.origin + path).digest("hex");
 }
 export class BotAppConnections {
     config;
@@ -108,16 +115,21 @@ export class BotAppConnections {
     stamp(actor, token, intranet, previous) {
         return { token, intranet, accountEpoch: actor.authEpoch.account, nodeEpoch: actor.authEpoch.node, disabledBots: previous?.disabledBots ?? [] };
     }
-    run(actor, kind, intranet, outer, run) {
+    run(actor, kind, intranet, outer, run, remoteUrl) {
         this.check(actor, kind, intranet);
+        const repository = remoteUrl && repositoryKey(remoteUrl);
+        if (repository && this.store.protectedRepository(repository))
+            throw disconnected();
         const controller = new AbortController();
         const deadline = AbortSignal.timeout(kind === "obsidian" ? 110_000 : 25_000);
         const signal = AbortSignal.any(outer ? [outer, controller.signal, deadline] : [controller.signal, deadline]);
-        const item = { actor, kind, intranet, controller };
+        const item = { actor, kind, intranet, controller, repository };
         this.#running.add(item);
         const enforce = () => {
             try {
                 this.check(actor, kind, intranet);
+                if (repository && this.store.protectedRepository(repository))
+                    throw disconnected();
             }
             catch (error) {
                 controller.abort(error);
@@ -320,6 +332,42 @@ export class BotAppConnections {
             return result;
         });
     }
+    /** Trusted node registration only. There is deliberately no inverse legacy operation. */
+    async protectKnowledgeGit(remoteUrl) {
+        const repository = repositoryKey(remoteUrl);
+        this.store.protectRepository(repository);
+        const accounts = new Set(this.store.obsidianAccounts());
+        for (const item of this.#running) {
+            if (item.repository !== repository)
+                continue;
+            accounts.add(item.actor.accountId);
+            item.controller.abort(disconnected());
+        }
+        await Promise.all([...accounts].map(accountId => this.serialized(accountId, async () => {
+            const { value } = this.store.read("obsidian", accountId, this.#scope, this.#key);
+            if (!value || repositoryKey(value.remoteUrl) === repository)
+                await this.quarantineVault(accountId);
+        })));
+    }
+    async quarantineVault(accountId) {
+        const { value, revision } = this.store.read("obsidian", accountId, this.#scope, this.#key);
+        // A disconnect can clear the sealed row before durable cleanup runs. Such a copy has no provable owner URL.
+        if (value ? !this.store.protectedRepository(repositoryKey(value.remoteUrl)) : !this.store.hasProtectedRepositories())
+            return false;
+        const paths = await vaultStorage(this.config.dataDir, accountId, false);
+        if (!value && !paths)
+            return false;
+        // Move the entire container, including any interrupted stage or backup, without running recovery.
+        if (paths)
+            await rename(paths.container, `${paths.container}-quarantine-${revision}`);
+        this.#lastSync.delete(accountId);
+        this.skills.syncObsidianSkills(accountId, [], this.maxPrivateSkills);
+        if (value) {
+            const { token: _token, ...metadata } = value;
+            this.store.archiveObsidian(accountId, this.#scope, this.#key, revision, metadata);
+        }
+        return true;
+    }
     serialized(accountId, fn) {
         const after = this.#queues.get(accountId);
         const next = (after ?? Promise.resolve()).catch(() => { }).then(fn);
@@ -332,6 +380,8 @@ export class BotAppConnections {
     async gitRemote(actor, entry, signal) {
         const route = await resolveConnectorDestination(entry.remoteUrl, "obsidian", this.check(actor, "obsidian", this.isIntranet("obsidian", entry)).intranetAllowed, this.#network, AbortSignal.any([signal, AbortSignal.timeout(10_000)]));
         this.check(actor, "obsidian", route.intranet);
+        if (this.store.protectedRepository(repositoryKey(entry.remoteUrl)))
+            throw disconnected();
         signal.throwIfAborted();
         return { url: entry.remoteUrl, pinnedIp: route.pinnedIp, branch: entry.branch,
             authorization: `Basic ${Buffer.from(`oauth2:${entry.token}`, "utf8").toString("base64")}` };
@@ -382,10 +432,13 @@ export class BotAppConnections {
     async obsidian(actor, args, outer) {
         this.check(actor, "obsidian");
         const { revision, value } = this.load("obsidian", actor);
+        const protectedVault = value && this.store.protectedRepository(repositoryKey(value.remoteUrl));
         if (args.action === "view") {
-            const visible = value && (!this.isIntranet("obsidian", value) || this.check(actor, "obsidian").intranetAllowed);
+            const visible = value && !protectedVault && (!this.isIntranet("obsidian", value) || this.check(actor, "obsidian").intranetAllowed);
             return { action: "view", connection: visible ? obsidianView(value, actor, revision) : null };
         }
+        if (protectedVault)
+            throw disconnected();
         const remoteUrl = args.action === "connect" ? canonicalBase(args.remoteUrl, "obsidian") : value?.remoteUrl;
         const intranet = remoteUrl ? usesIntranetConnectorRoute(remoteUrl, "obsidian", this.#network) || value?.intranet === true : false;
         if (args.action === "disconnect") {
@@ -396,6 +449,8 @@ export class BotAppConnections {
                     throw disconnected();
                 if (revision !== args.revision)
                     throw conflict();
+                if (this.store.protectedRepository(repositoryKey(value.remoteUrl)))
+                    throw disconnected();
                 this.store.disconnectObsidian(actor.accountId, revision);
                 try {
                     await this.eraseVault(actor.accountId);
@@ -423,6 +478,8 @@ export class BotAppConnections {
                 if (entry.skillsSubdir && entry.notesSubdir && (entry.notesSubdir === entry.skillsSubdir || entry.notesSubdir.startsWith(`${entry.skillsSubdir}/`))) {
                     throw new BotError("obsidian/unsafe-path");
                 }
+                if (!value)
+                    await this.quarantineVault(actor.accountId);
                 try {
                     const remote = await this.gitRemote(actor, entry, signal);
                     await this.#vault.test(actor.accountId, remote, signal);
@@ -444,7 +501,7 @@ export class BotAppConnections {
                     return { action: "connect", connection: obsidianView(entry, actor, next) };
                 }
                 catch (error) {
-                    if (!value && this.load("obsidian", actor).revision === revision) {
+                    if (!value && !this.store.protectedRepository(repositoryKey(entry.remoteUrl)) && this.load("obsidian", actor).revision === revision) {
                         this.store.queueCleanup(actor.accountId, "vault");
                         try {
                             await this.eraseVault(actor.accountId);
@@ -478,16 +535,16 @@ export class BotAppConnections {
             const next = args.action === "toggle" ? toggleBot(value, actor.botId, args.botEnabled) : { ...value, writePolicy: args.writePolicy };
             const nextRevision = this.save("obsidian", actor, revision, next);
             return { action: args.action, connection: obsidianView(next, actor, nextRevision) };
-        }));
+        }), remoteUrl);
     }
     obsidianForTools(actor) {
         const { intranetAllowed } = this.check(actor, "obsidian");
         const { revision, value } = this.load("obsidian", actor);
-        return value && this.available("obsidian", value, actor, revision, intranetAllowed) ? { revision, value } : null;
+        return value && !this.store.protectedRepository(repositoryKey(value.remoteUrl)) && this.available("obsidian", value, actor, revision, intranetAllowed) ? { revision, value } : null;
     }
-    async readVault(actor, args, signal) {
+    async readVault(actor, args, signal, expectedRevision) {
         const current = this.obsidianForTools(actor);
-        if (!current)
+        if (!current || current.revision !== expectedRevision)
             throw disconnected();
         const { value, revision } = current;
         return this.run(actor, "obsidian", this.isIntranet("obsidian", value), signal, operationSignal => this.serialized(actor.accountId, async () => {
@@ -517,7 +574,7 @@ export class BotAppConnections {
                     return { notes, sync: sync.status };
                 }
             }
-        }));
+        }), value.remoteUrl);
     }
     async writeVault(actor, args, revision, approvalRequired, signal) {
         const current = this.obsidianForTools(actor);
@@ -538,7 +595,7 @@ export class BotAppConnections {
                 action: obsidianWriteActions[args.action], path: args.path, content: args.content,
                 notesSubdir: value.notesSubdir ?? undefined, skillsSubdir: value.skillsSubdir ?? undefined,
             }, operationSignal);
-        }));
+        }), value.remoteUrl);
     }
     status(actor, kind) {
         try {
@@ -548,7 +605,8 @@ export class BotAppConnections {
             if (kind === "cteam" && data.value && data.value.baseUrl !== canonicalBase(this.config.cteam.baseUrl, "cteam")) {
                 return { id: kind, label: labels[kind], status: "available_unconnected" };
             }
-            const visible = entries.filter(entry => !this.isIntranet(kind, entry) || intranetAllowed);
+            const visible = entries.filter(entry => (!("remoteUrl" in entry) || !this.store.protectedRepository(repositoryKey(entry.remoteUrl))) &&
+                (!this.isIntranet(kind, entry) || intranetAllowed));
             const connected = visible.filter(entry => viewFlags(entry, actor, data.revision).state === "connected");
             const usable = connected.some(entry => this.available(kind, entry, actor, data.revision, intranetAllowed));
             return { id: kind, label: labels[kind], status: usable ? "connected" : connected.length ? "disabled_for_bot" : "available_unconnected" };
@@ -591,6 +649,8 @@ export class BotAppConnections {
                 return;
         }
         await this.serialized(accountId, async () => {
+            if (this.store.isArchivedObsidian(accountId) || await this.quarantineVault(accountId))
+                return;
             await this.eraseVault(accountId);
             this.store.clear("obsidian", accountId);
         });

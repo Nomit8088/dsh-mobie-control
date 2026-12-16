@@ -17,6 +17,7 @@ import { useHaptics } from "../ui/codex/Motion.tsx";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   ActivityIndicator,
+  Alert,
   AppState,
   FlatList,
   Keyboard,
@@ -69,10 +70,18 @@ import { createNativeSpeechInput } from "../speech/native.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { botAppearancePreference, botPrefKey, botThreadSuggestionKey } from "../store/bot-home-prefs.ts";
 import type { BotLoadedDeliverable, BotStoreSnapshot } from "../store/bot-store.ts";
+import { createEmptyBotTasksState } from "../store/bot-tasks.ts";
 import { isBotDshTool } from "../store/bot-dsh-view.ts";
+import type { PlatformBusinessState } from "../store/platform-business.ts";
 import { resolveBotAppearance } from "../theme/bot-appearance.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
-import { supportsBotModelOptions } from "../transport/bot-connection.ts";
+import {
+  supportsBotModelOptions,
+  supportsBotTaskFiles,
+  supportsBotTaskInteractions,
+  supportsBotTaskQueue,
+  supportsBotTaskQueueSubmit,
+} from "../transport/bot-connection.ts";
 import { ChatAvatar } from "../ui/brand/ChatAvatar.tsx";
 import { AttachmentDock } from "../ui/codex/AttachmentDock.tsx";
 import { BotAvatar } from "../ui/codex/BotAvatar.tsx";
@@ -82,6 +91,8 @@ import { BotConfirmationCard } from "../ui/codex/BotConfirmationCard.tsx";
 import { BotMemoryCapsule } from "../ui/codex/BotMemoryCapsule.tsx";
 import { BotReplySources } from "../ui/codex/BotReplySources.tsx";
 import { BotSchedulesSheet } from "../ui/codex/BotSchedulesSheet.tsx";
+import { BotTaskCenterOverlay } from "../ui/codex/BotTaskCenterModal.tsx";
+import { botTaskSummaryBarView } from "../ui/codex/bot-task-view.ts";
 import { BotThreadsSheet } from "../ui/codex/BotThreadsSheet.tsx";
 import { BotToolCallGroup } from "../ui/codex/BotToolCallGroup.tsx";
 import { botScrubTranscript, buildBotTranscriptRows, type BotTranscriptRow } from "../ui/codex/bot-transcript.ts";
@@ -139,17 +150,23 @@ import { BotMemoryScreen } from "./BotMemoryScreen.tsx";
 import { BotManagedSkills } from "./BotManagedSkills.tsx";
 import { BotSkillsScreen } from "./BotSkillsScreen.tsx";
 import { PersonalBotSettings } from "./PersonalBotSettings.tsx";
+import { BotSpacesScreen } from "./BotSpacesScreen.tsx";
+import { BotSpaceComposerChip, BotSpacePickerSheet, BotSpaceTransferCard, BotSpaceTransferSheet } from "../ui/codex/BotSpaceChatParts.tsx";
+import { SPACES_LEGACY_MEMORY_TEXT, threadSpaceSubtitle } from "../ui/codex/bot-space-view.ts";
+import { EMPTY_BOT_SPACES } from "../store/bot-spaces.ts";
 import { TopBarBackButton } from "../ui/codex/TopBar.tsx";
 
 export interface BotChatScreenProps {
   nodeId: string;
   botId: string;
   personalScope?: number;
-  onOpenDshReceipt: (receipt: BotDshDispatchReceipt) => void;
+  onOpenDshReceipt: (receipt: BotDshDispatchReceipt, options?: { interactionKey?: string }) => void;
 }
 
 const noSubscription = () => () => {};
 const noSnapshot = (): BotStoreSnapshot | null => null;
+const noSpacesSnapshot = () => EMPTY_BOT_SPACES;
+const noBusinessSnapshot = (): PlatformBusinessState | null => null;
 const defaultOverlaySnapshot = (): PlatformOverlayState => "ready";
 const INLINE_THUMBNAIL_POLL_MS = 2_500;
 
@@ -289,11 +306,16 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     botStore,
     pluginClipboard,
     platformAccount,
+    platformBusiness,
     platformOverlay,
     workbenchAvailability,
     settingsStore,
   } = useAppStore(state => state.deps);
   const snapshot = useSyncExternalStore(botStore?.subscribe ?? noSubscription, botStore?.getSnapshot ?? noSnapshot);
+  const businessSnapshot = useSyncExternalStore(
+    platformBusiness?.subscribe ?? noSubscription,
+    platformBusiness?.getSnapshot ?? noBusinessSnapshot,
+  );
   const active =
     snapshot?.active && snapshot.active.nodeId === nodeId && snapshot.active.botId === botId
       ? snapshot.active
@@ -335,12 +357,18 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const [attachmentSheetOpen, setAttachmentSheetOpen] = useState(false);
   const [modelPickerContext, setModelPickerContext] = useState<BotContextV1 | null>(null);
   const [schedulesOpen, setSchedulesOpen] = useState(false);
+  const [taskCenterOpen, setTaskCenterOpen] = useState(false);
   const [threadsOpen, setThreadsOpen] = useState(false);
   const [memoryScreen, setMemoryScreen] = useState<{ visible: boolean; scope: BotMemoryScope }>({
     visible: false,
     scope: "account",
   });
   const [skillsOpen, setSkillsOpen] = useState(false);
+  // P7 spaces (only rendered when the connection negotiated `bot/v1/spaces`).
+  const [spacesScreenOpen, setSpacesScreenOpen] = useState(false);
+  const [spacePickerOpen, setSpacePickerOpen] = useState(false);
+  const [transferSheetOpen, setTransferSheetOpen] = useState(false);
+  const spacesSnapshot = useSyncExternalStore(botStore?.spaces.subscribe ?? noSubscription, botStore?.spaces.getSnapshot ?? noSpacesSnapshot);
   const [computerModalOpen, setComputerModalOpen] = useState(false);
   const [appForeground, setAppForeground] = useState(() => AppState.currentState === "active");
   const [computerSupport] = useState(() => getNativeBotComputerSupport());
@@ -609,9 +637,13 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   useEffect(() => {
     if (revoked) {
       setComputerModalOpen(false);
+      setTaskCenterOpen(false);
       setThreadsOpen(false);
       setMemoryScreen({ visible: false, scope: "account" });
       setSkillsOpen(false);
+      setSpacesScreenOpen(false);
+      setSpacePickerOpen(false);
+      setTransferSheetOpen(false);
       setLiveThumb(null);
       setFallbackDetailsPage("menu");
       setChatConnector(null);
@@ -648,6 +680,45 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const supportsMemory = caps.includes(BOT_CAP_MEMORY);
   const supportsAgentProfile = caps.includes(BOT_CAP_AGENT_PROFILE);
   const supportsSkills = caps.includes(BOT_CAP_SKILLS);
+  const supportsSpaces = isConnected && spacesSnapshot.supported;
+  const spaceThreadId = active?.activeThreadId ?? active?.context?.threadId ?? null;
+  const threadSpaceLabel = supportsSpaces ? threadSpaceSubtitle(spacesSnapshot, spaceThreadId) : null;
+  const taskInteractionsSupported = supportsBotTaskInteractions(active?.context);
+  const taskFilesSupported = supportsBotTaskFiles(active?.context);
+  const taskQueueSupported = supportsBotTaskQueue(active?.context);
+  const taskQueueSubmitSupported = supportsBotTaskQueueSubmit(active?.context);
+  const openTaskQueueKey = active?.tasks.detail?.taskId ?? null;
+  // Zero-RPC: the user's own sent messages that may be staged as a follow-up of the open task.
+  const taskQueueCandidates = useMemo(
+    () => (botStore && openTaskQueueKey && taskQueueSupported ? botStore.taskQueueStageCandidates(openTaskQueueKey) : []),
+    [botStore, openTaskQueueKey, taskQueueSupported, active?.messages, active?.activeThreadId, active?.tasks.queue, active?.tasks.detail?.evidence],
+  );
+  const openTaskFilesKey = active?.tasks.detail ? active.tasks.detail.taskId : null;
+  const openTaskFiles = active?.tasks.detail?.files;
+  useEffect(() => {
+    // Zero-RPC: label snapshots that already have a verified phone copy for this scope and digest.
+    if (botStore && openTaskFilesKey) void botStore.checkTaskFileLocalCopies(openTaskFilesKey);
+  }, [botStore, openTaskFilesKey, openTaskFiles]);
+  const taskState = useMemo(() => active?.tasks ?? createEmptyBotTasksState(), [active?.tasks]);
+  const taskSummaryBar = useMemo(
+    () => botTaskSummaryBarView(taskState, { revoked, hasUnknownTurn }),
+    [taskState, revoked, hasUnknownTurn],
+  );
+  const canShowTasksMenu = Boolean(!revoked && (taskState.supported || taskState.baseSupported || dshAuthorized || taskState.items.length > 0));
+  const tasksMenuSubtitle = taskSummaryBar.visible
+    ? `${taskSummaryBar.label} · ${taskSummaryBar.detail}`
+    : taskState.supported
+      ? (taskState.items.length > 0 ? `共 ${taskState.items.length} 个已关联任务` : "查看已关联的受管任务")
+      : taskState.degradedReason === "old_node"
+        ? "当前节点仅支持基础工作台入口"
+        : "查看受管任务状态";
+  const openTaskCenter = useCallback(() => {
+    Keyboard.dismiss();
+    setTaskCenterOpen(true);
+    if (botStore && isConnected && taskState.supported) {
+      void botStore.refreshTasks();
+    }
+  }, [botStore, isConnected, taskState.supported]);
   const scheduleThreadTitles = useMemo(() => scheduleThreadNames(active?.threads ?? []), [active?.threads]);
   const threadCapsule = useMemo(
     () => botThreadCapsuleView(active?.threads ?? [], active?.activeThreadId ?? active?.context?.threadId),
@@ -1022,6 +1093,96 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
       }
     }
   }, [previewState.loaded, previewState.textPreview]);
+
+  // P4-D task deliverable snapshots: verified read via the store, preview reuses the deliverable viewer.
+  const [taskFilePreview, setTaskFilePreview] = useState<{
+    visible: boolean;
+    snapshotId: string | null;
+    loading: boolean;
+    loaded: BotLoadedDeliverable | null;
+    file: PreviewFile | null;
+    textPreview: { name: string; text: string } | null;
+    error: string | null;
+    notice: string | undefined;
+    fromLocalCopy: boolean;
+  }>({ visible: false, snapshotId: null, loading: false, loaded: null, file: null, textPreview: null, error: null, notice: undefined, fromLocalCopy: false });
+  const [savingTaskFile, setSavingTaskFile] = useState(false);
+
+  const loadTaskFile = useCallback(async (snapshotId: string): Promise<BotLoadedDeliverable | null> => {
+    if (!botStore) return null;
+    const res = await botStore.readTaskFile(snapshotId);
+    if (!res.ok) {
+      if (mounted.current) showToast(res.message, "warn");
+      return null;
+    }
+    const value = res.value;
+    return {
+      deliverableId: value.snapshotId,
+      fileName: value.name,
+      mimeType: value.mime,
+      bytes: value.bytes,
+      byteLength: value.bytes.byteLength,
+      sha256: value.digest,
+    };
+  }, [botStore, showToast]);
+
+  const handlePreviewTaskFile = useCallback(async (snapshotId: string) => {
+    setTaskFilePreview({ visible: true, snapshotId, loading: true, loaded: null, file: null, textPreview: null, error: null, notice: undefined, fromLocalCopy: false });
+    const res = botStore ? await botStore.readTaskFile(snapshotId) : null;
+    if (!mounted.current) return;
+    if (!res || !res.ok) {
+      setTaskFilePreview(prev => prev.snapshotId === snapshotId
+        ? { ...prev, loading: false, error: res && !res.ok ? res.message : "无法读取交付文件" }
+        : prev);
+      return;
+    }
+    const loaded: BotLoadedDeliverable = {
+      deliverableId: res.value.snapshotId,
+      fileName: res.value.name,
+      mimeType: res.value.mime,
+      bytes: res.value.bytes,
+      byteLength: res.value.bytes.byteLength,
+      sha256: res.value.digest,
+    };
+    const resolved = resolveDeliverablePreview(loaded);
+    setTaskFilePreview(prev => prev.snapshotId === snapshotId
+      ? {
+          ...prev,
+          loading: false,
+          loaded,
+          file: resolved.file ?? null,
+          textPreview: resolved.textPreview ?? null,
+          fromLocalCopy: res.value.fromLocalCopy,
+        }
+      : prev);
+  }, [botStore]);
+
+  /** Callers must have shown the 「保存到手机后为独立副本，无法远程收回」 warning first. */
+  const saveTaskFileBytes = useCallback((loaded: BotLoadedDeliverable) => {
+    if (savingTaskFile) return;
+    setSavingTaskFile(true);
+    void saveBytesToPhone(loaded.fileName, loaded.bytes, loaded.mimeType || "application/octet-stream", () => mounted.current)
+      .then(
+        saved => { if (mounted.current && saved) showToast("已保存到所选手机文件夹（独立副本）", "success"); },
+        () => { if (mounted.current) showToast("未能保存文件，请重试", "warn"); },
+      )
+      .finally(() => { if (mounted.current) setSavingTaskFile(false); });
+  }, [savingTaskFile, showToast]);
+
+  const handleSaveTaskFile = useCallback(async (snapshotId: string) => {
+    const loaded = await loadTaskFile(snapshotId);
+    if (loaded && mounted.current) saveTaskFileBytes(loaded);
+  }, [loadTaskFile, saveTaskFileBytes]);
+
+  const reportTaskFileResult = useCallback((res: { ok: boolean; message?: string } | undefined) => {
+    if (res && !res.ok && res.message && mounted.current) showToast(res.message, "warn");
+  }, [showToast]);
+
+  const reportTaskQueueResult = useCallback((res: { ok: boolean; code?: string; message?: string } | undefined) => {
+    if (!res || res.ok || !res.message || !mounted.current) return;
+    if (res.code === "turn/cancelled" || res.code === "busy") return;
+    showToast(res.message, "warn");
+  }, [showToast]);
 
   if (!botStore) {
     return (
@@ -1560,6 +1721,9 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
 
   return (
     <View style={[styles.screen, { backgroundColor: colors.bg, ...screenEdges(insets) }]}>
+      <View style={{ flex: 1, display: taskCenterOpen ? "none" : "flex" }}
+        accessibilityElementsHidden={taskCenterOpen}
+        importantForAccessibility={taskCenterOpen ? "no-hide-descendants" : "auto"}>
       <View style={[styles.header, { backgroundColor: colors.bg, borderBottomColor: colors.border }]}>
         <TopBarBackButton label="返回首页" onPress={() => { speechSession.cancel(); Keyboard.dismiss(); back(); }} />
 
@@ -1581,6 +1745,12 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
               onPress={showConfirmations ? locateLatest : undefined} numberOfLines={1} style={text(fonts.micro, { color: subColor, weight: "600", flexShrink: 0 })}>
               {botStatus.label}
             </Text>
+            {threadSpaceLabel ? (
+              <Text numberOfLines={1} accessibilityLabel={`本话题空间：${threadSpaceLabel}`}
+                style={text(fonts.micro, { color: colors.textSecondary, flexShrink: 1, minWidth: 0 })}>
+                · {threadSpaceLabel}
+              </Text>
+            ) : null}
             {currentModelLabel && modelOptions.length <= 1 ? (
               <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textTertiary, flexShrink: 1, minWidth: 0 })}>
                 · {currentModelLabel}
@@ -1762,6 +1932,43 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         </Pressable>
       ) : null}
 
+      {taskSummaryBar.visible ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={taskSummaryBar.accessibilityLabel}
+          onPress={openTaskCenter}
+          style={({ pressed }) => [
+            styles.computerStrip,
+            {
+              minHeight: 44,
+              backgroundColor: pressed ? colors.bgPill : colors.bgRow,
+              borderBottomColor: colors.border,
+            },
+          ]}
+        >
+          <LaptopIcon
+            size={15}
+            color={taskSummaryBar.tone === "warn" ? colors.warn : taskSummaryBar.tone === "online" ? colors.online : colors.textSecondary}
+          />
+          <Text
+            numberOfLines={1}
+            style={text(fonts.tiny, {
+              color: taskSummaryBar.tone === "warn" ? colors.warn : colors.text,
+              weight: "600",
+              flex: 1,
+            })}
+          >
+            {taskSummaryBar.label}
+          </Text>
+          <View style={styles.computerStripAction}>
+            <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "500" })}>
+              {taskSummaryBar.detail}
+            </Text>
+            <ChevronRightIcon size={11} color={colors.textTertiary} />
+          </View>
+        </Pressable>
+      ) : null}
+
       <KeyboardViewport>
         <MessageColumn>
         <View style={styles.transcriptArea}>
@@ -1887,8 +2094,15 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
           sending={isSending || uploadingAttachment}
           bottomInset={Math.max(insets.bottom, metrics.space.sm)}
           accessory={
-            attachmentDrafts.length > 0 ? (
+            attachmentDrafts.length > 0 || supportsSpaces ? (
               <View style={{ gap: metrics.space.xs }}>
+                {supportsSpaces ? (
+                  <>
+                    <BotSpaceTransferCard store={botStore} onToast={showToast} onPrepareAgain={() => setTransferSheetOpen(true)} />
+                    <BotSpaceComposerChip store={botStore} threadId={spaceThreadId} disabled={composerDisabled}
+                      onPress={() => { Keyboard.dismiss(); setSpacePickerOpen(true); }} />
+                  </>
+                ) : null}
                 {needsImageModel ? (
                   <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: metrics.space.xs }}>
                     <Hint>当前模型只支持文字。</Hint>
@@ -1898,7 +2112,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
                     ) : <Hint>请移除图片后发送。</Hint>}
                   </View>
                 ) : null}
-                <ChatReveal enter signal={attachmentDrafts.length}>
+                {attachmentDrafts.length > 0 ? <ChatReveal enter signal={attachmentDrafts.length}>
                 <AttachmentDock
                   drafts={attachmentDrafts.map(item => item.draft)}
                   uploads={Object.fromEntries(attachmentDrafts.map(item => [item.draft.localId, item.upload]))}
@@ -1906,14 +2120,80 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
                   onRemove={localId => setAttachmentDrafts(items => items.filter(item => item.draft.localId !== localId))}
                   onRetry={supportsAttachments ? item => void uploadDrafts([item]) : undefined}
                 />
-                </ChatReveal>
-                {hasFailedAttachment ? <Hint>请重试或移除上传失败的附件。</Hint> : null}
+                </ChatReveal> : null}
+                {attachmentDrafts.length > 0 && hasFailedAttachment ? <Hint>请重试或移除上传失败的附件。</Hint> : null}
               </View>
             ) : undefined
           }
         />
         </MessageColumn>
       </KeyboardViewport>
+      </View>
+
+      <BotTaskCenterOverlay
+        visible={taskCenterOpen}
+        botTitle={title}
+        connectionState={active?.connectionState}
+        offlineReadOnly={offlineReadOnly}
+        tasks={taskState}
+        taskInteractionsSupported={taskInteractionsSupported}
+        taskFilesSupported={taskFilesSupported}
+        onRefreshFiles={taskId => void botStore?.listTaskFiles(taskId).then(reportTaskFileResult)}
+        onLoadFileExports={taskId => void botStore?.listTaskFileExports(taskId).then(reportTaskFileResult)}
+        onSnapshotFile={(taskId, exportId) => void botStore?.snapshotTaskFile(taskId, exportId).then(reportTaskFileResult)}
+        onPreviewFile={snapshotId => void handlePreviewTaskFile(snapshotId)}
+        onSaveFile={snapshotId => void handleSaveTaskFile(snapshotId)}
+        onToggleFilePin={(snapshotId, pin) => void botStore?.changeTaskFile(snapshotId, pin ? "pin" : "unpin").then(reportTaskFileResult)}
+        onDeleteFile={snapshotId => void botStore?.changeTaskFile(snapshotId, "delete", { confirmed: true }).then(reportTaskFileResult)}
+        taskQueueSupported={taskState.supported ? taskQueueSupported : undefined}
+        taskQueueSubmitSupported={taskQueueSubmitSupported}
+        queueMessages={active?.messages}
+        queueCandidates={taskQueueCandidates}
+        onRefreshQueue={taskId => void botStore?.loadTaskQueue(taskId).then(reportTaskQueueResult)}
+        onStageQueueItem={(taskId, messageId) => void botStore?.stageTaskQueueItem(taskId, messageId).then(reportTaskQueueResult)}
+        onEditQueueItem={(taskId, itemId, messageId) => void botStore?.editTaskQueueItem(taskId, itemId, messageId).then(reportTaskQueueResult)}
+        onWithdrawQueueItem={(taskId, itemId) => void botStore?.withdrawTaskQueueItem(taskId, itemId).then(reportTaskQueueResult)}
+        onReviewQueueItem={(taskId, itemId) => void botStore?.reviewTaskQueueItem(taskId, itemId).then(reportTaskQueueResult)}
+        onSubmitQueueItem={(taskId, itemId) => void botStore?.submitTaskQueueItem(taskId, itemId, { confirmed: true }).then(reportTaskQueueResult)}
+        workbench={businessSnapshot}
+        onClose={() => {
+          botStore?.closeTaskDetail();
+          setTaskCenterOpen(false);
+        }}
+        onReconnect={() => void botStore?.reconnectActive()}
+        onRefreshList={() => void botStore?.refreshTasks()}
+        onLoadMoreList={() => void botStore?.loadMoreTasks()}
+        onChangeFilter={filters => void botStore?.setTaskFilters(filters)}
+        onSelectTask={taskId => void botStore?.openTaskDetail(taskId)}
+        onCloseDetail={() => botStore?.closeTaskDetail()}
+        onRefreshDetail={taskId => void botStore?.refreshTaskDetail(taskId)}
+        onLoadMoreEvidence={taskId => void botStore?.loadMoreTaskEvidence(taskId)}
+        onLoadMoreEvents={taskId => void botStore?.loadMoreTaskEvents(taskId)}
+        onReconcileStatus={(taskId, commandId, requestId) => {
+          void botStore?.reconcileTaskStatus(taskId, commandId, requestId);
+        }}
+        onOpenWorkbench={(receipt, options) => {
+          Keyboard.dismiss();
+          onOpenDshReceipt(receipt, options);
+        }}
+        onSaveLocalDraft={(taskId, draftText) => {
+          const res = botStore?.saveTaskLocalDraft(taskId, draftText);
+          if (res) {
+            showToast(res.ok ? "仅暂存于本机加密草稿（未送达节点）" : res.reason, res.ok ? "info" : "warn");
+          }
+        }}
+        onDiscardLocalDraft={taskId => {
+          botStore?.discardTaskLocalDraft(taskId);
+          showToast("已丢弃本机草稿", "info");
+        }}
+        onReverifyLocalDraft={taskId => {
+          void botStore?.reverifyTaskLocalDraft(taskId).then(res => {
+            if (!mounted.current || !res) return;
+            const tone = res.status === "verified" ? "success" : res.status === "revoked" ? "error" : "warn";
+            showToast(res.reason, tone);
+          });
+        }}
+      />
 
       {chatConnector && platformAccount && !revoked ? (
         <AppConnectionsModal initialConnectorId={chatConnector} client={platformAccount}
@@ -2016,6 +2296,8 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
               ? scope => setMemoryScreen({ visible: true, scope })
               : undefined
           }
+          onOpenSpaces={supportsSpaces ? () => setSpacesScreenOpen(true) : undefined}
+          legacyMemoryNote={supportsSpaces ? "未分类旧记忆，不会注入" : undefined}
           onOpenSkills={
             isConnected && supportsSkills
               ? () => setSkillsOpen(true)
@@ -2039,6 +2321,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
               : undefined
           }
           workbenchToggle={workbenchToggle}
+          tasksOption={canShowTasksMenu ? { subtitle: tasksMenuSubtitle, onPress: openTaskCenter } : undefined}
           deliverablesOption={
             deliverables.length > 0 && !offlineReadOnly
               ? {
@@ -2224,11 +2507,31 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
             {session && !revoked && (liveEntry || cachedEntry || active?.context) ? (
               <BotConnectorSettingsRows onOpen={setFallbackDetailsPage} dshAuthorized={dshAuthorized} />
             ) : null}
+            {canShowTasksMenu ? (
+              <SheetRow
+                title="任务中心"
+                note={tasksMenuSubtitle}
+                onPress={() => {
+                  setDetailsOpen(false);
+                  openTaskCenter();
+                }}
+              />
+            ) : null}
+            {supportsSpaces ? (
+              <SheetRow
+                title="空间、记忆与知识库"
+                note="归类旧记忆、管理各空间记忆与知识库"
+                onPress={() => {
+                  setDetailsOpen(false);
+                  setSpacesScreenOpen(true);
+                }}
+              />
+            ) : null}
             {isConnected && supportsMemory ? (
               <>
                 <SheetRow
                   title="我的记忆（L1）"
-                  note="跨 Bot 共享的称呼、偏好与长期背景"
+                  note={supportsSpaces ? "未分类旧记忆，不会注入" : "跨 Bot 共享的称呼、偏好与长期背景"}
                   onPress={() => {
                     setDetailsOpen(false);
                     setMemoryScreen({ visible: true, scope: "account" });
@@ -2236,7 +2539,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
                 />
                 <SheetRow
                   title="本 Bot 记忆（L2）"
-                  note="仅本 Bot 生效的工作记忆与项目背景"
+                  note={supportsSpaces ? "未分类旧记忆，不会注入" : "仅本 Bot 生效的工作记忆与项目背景"}
                   onPress={() => {
                     setDetailsOpen(false);
                     setMemoryScreen({ visible: true, scope: "bot" });
@@ -2392,6 +2695,38 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         }}
       />
 
+      {/* P4-D task deliverable snapshot preview (verified bytes; save warns about the independent copy) */}
+      <DeliverablePreviewModal
+        visible={taskFilePreview.visible}
+        title={taskFilePreview.loaded?.fileName ?? "交付文件预览"}
+        subtitle={taskFilePreview.loaded
+          ? `${taskFilePreview.loaded.mimeType} · ${formatByteSize(taskFilePreview.loaded.byteLength)}${taskFilePreview.fromLocalCopy ? " · 本机已缓存副本" : ""}`
+          : undefined}
+        loading={taskFilePreview.loading}
+        busy={savingTaskFile}
+        file={taskFilePreview.file}
+        textPreview={taskFilePreview.textPreview}
+        notice={taskFilePreview.notice}
+        error={taskFilePreview.error ? { message: taskFilePreview.error, retry: true } : null}
+        onRetry={taskFilePreview.snapshotId ? () => void handlePreviewTaskFile(taskFilePreview.snapshotId!) : undefined}
+        onSave={taskFilePreview.loaded
+          ? {
+              label: savingTaskFile ? "正在保存…" : "保存到手机",
+              onPress: () => {
+                const loaded = taskFilePreview.loaded;
+                if (!loaded) return;
+                Alert.alert("保存到手机？", "保存到手机后为独立副本，无法远程收回。", [
+                  { text: "取消", style: "cancel" },
+                  { text: "继续保存", onPress: () => saveTaskFileBytes(loaded) },
+                ]);
+              },
+            }
+          : undefined}
+        onClose={() => {
+          setTaskFilePreview({ visible: false, snapshotId: null, loading: false, loaded: null, file: null, textPreview: null, error: null, notice: undefined, fromLocalCopy: false });
+        }}
+      />
+
       {/* Multi-thread Switcher & Context Reset Sheet (`/bot/v1/threads`) */}
       <BotThreadsSheet
         visible={threadsOpen}
@@ -2428,10 +2763,42 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         botName={title}
         initialScope={memoryScreen.scope}
         maxPerScope={active?.context?.memory?.maxPerScope}
+        subtitle={supportsSpaces ? SPACES_LEGACY_MEMORY_TEXT : undefined}
         canMutate={isConnected && !offlineReadOnly && !revoked}
         onClose={() => setMemoryScreen(prev => ({ ...prev, visible: false }))}
         onToast={showToast}
       />
+
+      {/* P6/P7 spaces, owner memory and knowledge libraries (`bot/space/*`, `bot/knowledge/*`) */}
+      {supportsSpaces ? (
+        <>
+          <BotSpacesScreen
+            visible={spacesScreenOpen && !revoked}
+            store={botStore}
+            botName={title}
+            canMutate={isConnected && !offlineReadOnly && !revoked}
+            onClose={() => setSpacesScreenOpen(false)}
+            onToast={showToast}
+          />
+          <BotSpacePickerSheet
+            visible={spacePickerOpen}
+            store={botStore}
+            threadId={spaceThreadId}
+            bottomInset={insets.bottom}
+            onClose={() => setSpacePickerOpen(false)}
+            onManage={() => setSpacesScreenOpen(true)}
+            onTransfer={spacesSnapshot.knowledge ? () => setTransferSheetOpen(true) : undefined}
+          />
+          <BotSpaceTransferSheet
+            visible={transferSheetOpen}
+            store={botStore}
+            messages={active?.messages ?? []}
+            bottomInset={insets.bottom}
+            onClose={() => setTransferSheetOpen(false)}
+            onToast={showToast}
+          />
+        </>
+      ) : null}
 
       {/* Read-only Declarative Markdown Skills Manager (`/bot/v1/skills`) */}
       <BotSkillsScreen

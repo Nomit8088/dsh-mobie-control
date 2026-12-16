@@ -1,4 +1,10 @@
+import { BotSpaceMemory } from "./space-memory.ts";
+import { BotSpaceMigration, purgeSpaceMigrationJournal, type BotSpaceMigrationDeps } from "./space-migration.ts";
+import { BotSpaceStore } from "./space-scope.ts";
+import { BotSpaceLabels } from "./space-service.ts";
+import { BotSpaceTransferStore } from "./space-transfer.ts";
 import { TaskService, type TaskScope } from "./task-service.ts";
+import { TaskFileStore, type TaskFileStoreOptions } from "./task-files.ts";
 import { TaskCommands } from "./task-command.ts";
 import { TaskJournal, taskHash } from "@dsh-mobile/protocol/task-journal";
 import { DatabaseSync } from "node:sqlite";
@@ -398,6 +404,14 @@ export class BotLedger {
   #tasks?: TaskService;
   get tasks() { return this.#tasks ??= new TaskService({db:this.#db,...(this.#taskNow ? {now:this.#taskNow} : {})}); }
   get commands() { return new TaskCommands(new TaskJournal(this.#db),this.tasks); }
+  #taskFiles?: TaskFileStore;
+  /** P4-D snapshot store, present only after {@link enableTaskFiles}. */
+  get taskFiles(): TaskFileStore | undefined { return this.#taskFiles; }
+  /** Create the P4-D snapshot store on this ledger database (idempotent). Purges follow Bot/account deletion. */
+  enableTaskFiles(options: Omit<TaskFileStoreOptions, "db" | "tasks">): TaskFileStore {
+    return this.#taskFiles ??= new TaskFileStore({ ...options, db: this.#db, tasks: this.tasks,
+      ...(options.now || !this.#taskNow ? {} : { now: this.#taskNow }) });
+  }
 
   private taskSourceKey(scope: TaskScope, messageId: string) {
     const {platformId,nodeId,accountId,botId,spaceId,threadId} = scope;
@@ -416,6 +430,37 @@ export class BotLedger {
     return {messageId,threadId:scope.threadId,spaceId:scope.spaceId,source:"human" as const,sourceRevision:1,text};
   }
   readonly skills: BotSkillStore;
+  #spaces?: BotSpaceStore;
+  #spaceMemory?: BotSpaceMemory;
+  #spaceTransfers?: BotSpaceTransferStore;
+  #spaceLabels?: BotSpaceLabels;
+  /** P7 cross-space transfer previews and single-use approvals (tables created on first use). */
+  get spaceTransfers(): BotSpaceTransferStore { return this.#spaceTransfers ??= new BotSpaceTransferStore(this.#db); }
+  /** P7 owner aliases for policy spaces; labels never widen policy (tables created on first use). */
+  get spaceLabels(): BotSpaceLabels { return this.#spaceLabels ??= new BotSpaceLabels(this.#db); }
+  /**
+   * Drops a topic's P7 temporary contexts with their history and its pending transfers. With
+   * `keepBinding: false` (topic deletion) the primary space binding is removed too.
+   */
+  forgetSpaceThread(botId: string, accountId: string, threadId: string, options: { readonly keepBinding: boolean }): void {
+    for (const contextId of this.spaces.forgetContexts(botId, accountId, threadId)) {
+      this.threads.clearContextHistory(botId, accountId, contextId);
+    }
+    this.spaceTransfers.forgetThread(botId, accountId, threadId);
+    if (!options.keepBinding) this.spaces.forgetThread(botId, accountId, threadId);
+  }
+  /** P7 topic space bindings and temporary contexts (tables created on first use). */
+  get spaces(): BotSpaceStore { return this.#spaces ??= new BotSpaceStore(this.#db, this.#taskNow); }
+  /** P7 space and global memories, physically separate from legacy L1/L2 (tables created on first use). */
+  get spaceMemory(): BotSpaceMemory { return this.#spaceMemory ??= new BotSpaceMemory(this.#db); }
+  /** P7 owner-initiated classification of legacy memories, on this ledger's connection. */
+  createSpaceMigration(deps: Omit<BotSpaceMigrationDeps, "now"> & { readonly now?: () => number }): BotSpaceMigration {
+    return new BotSpaceMigration(this.#db, { ...deps, ...(deps.now ?? this.#taskNow ? { now: deps.now ?? this.#taskNow } : {}) });
+  }
+  /** Consistent online copy of the ledger, e.g. before a memory classification batch. */
+  backupTo(path: string): void {
+    this.#db.prepare("VACUUM INTO ?").run(path);
+  }
   #closed = false;
   #onUsageChanged?: () => void;
 
@@ -2752,9 +2797,16 @@ export class BotLedger {
         .prepare("UPDATE bot_schedules SET status = 'deleted', updated_at = ? WHERE bot_id = ? AND account_id = ?")
         .run(now, botId, accountId);
     });
+    // Records are deleted synchronously; blob unlink failures are swept by TaskFileStore.cleanupBlobs().
+    void this.#taskFiles?.purge(botId, accountId).catch(() => {});
     // Physically purge exact `(botId, accountId)` L2 memories & threads/summaries/history FTS
     this.memories.purgeBotMemories(botId, accountId);
     this.threads.purgeBotThreads(botId, accountId);
+    this.spaceMemory.purgeBot(botId, accountId);
+    this.spaces.purge(botId, accountId);
+    this.spaceTransfers.purge(botId, accountId);
+    this.spaceLabels.purge(botId, accountId);
+    purgeSpaceMigrationJournal(this.#db, botId, accountId);
   }
 
   /**
@@ -2762,8 +2814,14 @@ export class BotLedger {
    * private skills) for `accountId` when an account is deprovisioned or wiped.
    */
   purgeAccountRecords(accountId: string, now = Date.now()): void {
+    void this.#taskFiles?.purgeAccount(accountId).catch(() => {});
     this.memories.purgeAccountMemories(accountId);
     this.threads.purgeAccountThreads(accountId);
+    this.spaceMemory.purgeAccount(accountId);
+    this.spaces.purge(null, accountId);
+    this.spaceTransfers.purge(null, accountId);
+    this.spaceLabels.purge(null, accountId);
+    purgeSpaceMigrationJournal(this.#db, null, accountId);
     this.skills.purgeAccountSkills(accountId);
     this.runTransaction(() => {
       this.#db.prepare("DELETE FROM managed_skill_choices WHERE account_id = ?").run(accountId);

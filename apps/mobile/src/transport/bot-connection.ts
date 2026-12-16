@@ -22,7 +22,14 @@ import {
   BOT_CAP_CONFIRMATIONS,
   BOT_CAP_CORE,
   BOT_CAP_CTEAM_CONNECTION,
-  BOT_CAP_DSH_DISPATCH, BOT_CAP_TASKS,
+  BOT_CAP_DSH_DISPATCH,
+  BOT_CAP_TASKS,
+  BOT_CAP_TASKS_VIEW,
+  BOT_CAP_TASK_INTERACTIONS,
+  BOT_CAP_TASKS_EXECUTE,
+  BOT_CAP_TASK_FILES,
+  BOT_CAP_TASK_QUEUE,
+  BOT_CAP_TASK_REFUSAL,
   BOT_CAP_GITLAB_CONNECTION,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_GROUPS,
@@ -43,6 +50,8 @@ import {
   BOT_CAP_SKILLS,
   BOT_CAP_MANAGED_SKILLS,
   BOT_CAP_MANAGED_SKILLS_DISPATCH,
+  BOT_CAP_KNOWLEDGE,
+  BOT_CAP_SPACES,
   BOT_CAP_THREADS,
   BOT_CAP_THREAD_SUGGEST,
   BOT_CAP_TURN_STATUS,
@@ -120,6 +129,12 @@ export const BOT_CLIENT_CAPS = [
   BOT_CAP_OBSIDIAN_CONNECTION,
   BOT_CAP_DSH_DISPATCH,
   BOT_CAP_TASKS,
+  BOT_CAP_TASKS_VIEW,
+  BOT_CAP_TASK_INTERACTIONS,
+  BOT_CAP_TASKS_EXECUTE,
+  BOT_CAP_TASK_FILES,
+  BOT_CAP_TASK_QUEUE,
+  BOT_CAP_TASK_REFUSAL,
   BOT_CAP_CHAT_FEATURES,
   BOT_CAP_TURN_STATUS,
   BOT_CAP_TURN_SOURCES,
@@ -131,6 +146,8 @@ export const BOT_CLIENT_CAPS = [
   BOT_CAP_SKILLS,
   BOT_CAP_MANAGED_SKILLS,
   BOT_CAP_MANAGED_SKILLS_DISPATCH,
+  BOT_CAP_SPACES,
+  BOT_CAP_KNOWLEDGE,
 ] as const;
 
 /** Older nodes echo unknown capability names, so the handshake marker is checked as well. */
@@ -140,6 +157,66 @@ export function supportsGroupSenderName(context: BotContextV1 | null | undefined
 
 export function supportsBotModelOptions(context: BotContextV1 | null | undefined): boolean {
   return context?.modelOptions === true && context.negotiatedCaps.includes(BOT_CAP_MODEL_OPTIONS);
+}
+
+export function supportsBotTasks(context: BotContextV1 | null | undefined): boolean {
+  return context?.tasks === true
+    && context.negotiatedCaps.includes(BOT_CAP_TASKS)
+    && context.dshDispatch === true
+    && context.negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH)
+    && typeof context.managedSkillSpaceId === "string"
+    && context.managedSkillSpaceId.length > 0;
+}
+
+export function supportsBotTasksView(context: BotContextV1 | null | undefined): boolean {
+  return supportsBotTasks(context)
+    && context?.tasksView === true
+    && context.negotiatedCaps.includes(BOT_CAP_TASKS_VIEW);
+}
+
+export function supportsBotTaskInteractions(context: BotContextV1 | null | undefined): boolean {
+  return supportsBotTasksView(context)
+    && context?.taskInteractions === true
+    && context.negotiatedCaps.includes(BOT_CAP_TASK_INTERACTIONS);
+}
+
+/** P4-D deliverable snapshots: negotiated cap AND the `taskFiles` marker on top of the read-only task view. */
+export function supportsBotTaskFiles(context: BotContextV1 | null | undefined): boolean {
+  return supportsBotTasksView(context)
+    && context?.taskFiles === true
+    && context.negotiatedCaps.includes(BOT_CAP_TASK_FILES);
+}
+
+export function supportsBotTasksExecute(context: BotContextV1 | null | undefined): boolean {
+  return supportsBotTasks(context)
+    && context?.tasksExecute === true
+    && context.negotiatedCaps.includes(BOT_CAP_TASKS_EXECUTE);
+}
+
+/** P5 node queue (`bot/task/queue/*`): negotiated cap AND the `taskQueue` marker on top of the read-only task view. */
+export function supportsBotTaskQueue(context: BotContextV1 | null | undefined): boolean {
+  return supportsBotTasksView(context)
+    && context?.taskQueue === true
+    && context.negotiatedCaps.includes(BOT_CAP_TASK_QUEUE);
+}
+
+/** `bot/task/queue/submit` additionally needs the existing execute path. */
+export function supportsBotTaskQueueSubmit(context: BotContextV1 | null | undefined): boolean {
+  return supportsBotTaskQueue(context) && supportsBotTasksExecute(context);
+}
+
+/**
+ * P7 spaces (`bot/space/*`, `bot/turn/send.spaceTarget`, `bot/turn/started.space`): negotiated cap AND the
+ * `spaces: true` context marker. Older nodes echo unknown caps, so without the marker every space entry stays
+ * hidden and no space method or `spaceTarget` is ever sent.
+ */
+export function supportsBotSpaces(context: BotContextV1 | null | undefined): boolean {
+  return context?.spaces === true && context.negotiatedCaps.includes(BOT_CAP_SPACES);
+}
+
+/** P6 knowledge libraries (`bot/knowledge/*`): requires spaces plus the `knowledge: true` marker and cap. */
+export function supportsBotKnowledge(context: BotContextV1 | null | undefined): boolean {
+  return supportsBotSpaces(context) && context?.knowledge === true && context.negotiatedCaps.includes(BOT_CAP_KNOWLEDGE);
 }
 
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 20_000;

@@ -165,6 +165,26 @@ export class BotDshDispatch {
         }
     }
     /**
+     * Synchronous cached reachability for `hostId` from the last `list_hosts` probe. Never dials.
+     * Returns undefined when no unexpired probe exists for the current grant, endpoint and TLS key,
+     * so a host is never reported offline without a probe.
+     */
+    cachedHostOnline(session, hostId) {
+        try {
+            if (session.groupScope)
+                return undefined;
+            const host = this.hosts(session).find(item => item.hostId === hostId);
+            if (!host)
+                return undefined;
+            const key = JSON.stringify([session.accountId, host.hostId, host.grantEpoch, host.tailnetEndpoint, host.tlsSpkiSha256B64]);
+            const cached = this.#probes.get(key);
+            return cached && cached.expires > Date.now() ? cached.online : undefined;
+        }
+        catch {
+            return undefined;
+        }
+    }
+    /**
      * Track an in-flight managed task operation (`bot/task/send` or `bot/task/status`) so
      * `enforcePolicy()`, switch toggles, revocation, or shutdown immediately abort its TLS channel.
      */
@@ -234,6 +254,10 @@ export class BotDshDispatch {
                 controller.abort(error);
             }
         }
+        try {
+            this.options.onEnforcePolicy?.();
+        }
+        catch { /* storage revocation is retried on the next enforcement */ }
     }
     close() {
         for (const { controller } of this.#active)

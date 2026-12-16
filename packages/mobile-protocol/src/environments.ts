@@ -146,6 +146,16 @@ export function isEnvironmentSummaryList(x: unknown): x is EnvironmentSummaryLis
   }, { nextCursor: cursor });
 }
 export function environmentDigest(value: unknown) { return trustSha256Hex(utf8(platformCanonicalJson(value))); }
+/** A saved, internally consistent configuration. Shared with the P8 setup channel; never accepts unsaved values. */
+export function isEnvironmentConfig(x: unknown): x is EnvironmentConfig {
+  if (!fields(x, {
+    environmentRevision: positive, host: v => host(v, true),
+    instance: v => fields(v, { ...instanceFields, instanceId, revision: positive }, instanceOptions), template: v => fields(v, { ...templateFields, templateId, revision: positive })
+  })) return false;
+  const { host: h, template, instance } = x as EnvironmentConfig;
+  return h.hostId === instance.hostId && template.templateId === instance.templateId && template.projectId === instance.projectId
+    && template.platforms.includes(h.platform) && h.roots.some(r => r.ref === instance.rootRef);
+}
 function validPlan(x: unknown) {
   if (!fields(x, {
     accountId: isPlatformAccountId, hostEpoch: positive, grantEpoch: positive, policyRevision: positive, issuedAt: positive, expiresAt: positive,

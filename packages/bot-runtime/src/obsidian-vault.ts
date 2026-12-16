@@ -52,6 +52,7 @@ export interface ObsidianVaultOptions {
   readonly gitBin?: string;
   /** Trusted fixture injection only. */
   readonly gitRunner?: ObsidianGitRunner;
+  readonly check?: () => void;
 }
 
 export interface ObsidianVaultEntry {
@@ -137,9 +138,11 @@ export class ObsidianVault {
   readonly #maxVaultBytes: number;
   readonly #maxNoteBytes: number;
   readonly #git: ObsidianGit;
+  readonly #check: (() => void) | undefined;
 
   constructor(options: ObsidianVaultOptions) {
     this.#dataDir = options.dataDir;
+    this.#check = options.check;
     this.#maxVaultBytes = positiveInteger(options.maxVaultBytes, DEFAULT_VAULT_BYTES);
     this.#maxNoteBytes = positiveInteger(options.maxNoteBytes, DEFAULT_NOTE_BYTES);
     this.#git = new ObsidianGit(options.gitBin ?? "git", options.gitRunner ?? runObsidianGitProcess);
@@ -184,7 +187,7 @@ export class ObsidianVault {
         await this.#withGrowingVault(paths.stage, signal, guarded => this.#git.require(paths.stage, ["reset", "--hard", head], guarded));
         await this.#git.require(paths.stage, ["update-ref", PUBLISHED_REF, head], signal);
         await measureVault(paths.stage, this.#maxVaultBytes, signal);
-        await publishVault(paths, active, signal);
+        await publishVault(paths, active, signal, this.#check);
         checkObsidianAbort(signal);
         return { status: "synced", commit: head };
       } finally {
@@ -194,12 +197,37 @@ export class ObsidianVault {
   }
 
   async sync(accountId: string, remote: ObsidianGitRemote, signal?: AbortSignal): Promise<ObsidianVaultReceipt> {
+    return this.#sync(accountId, remote, false, signal);
+  }
+
+  /** Never reconcile unpublished edits, even if the remote happens to contain them. */
+  async syncReadOnly(accountId: string, remote: ObsidianGitRemote, signal?: AbortSignal): Promise<ObsidianVaultReceipt> {
+    return safeOperation(async () => {
+      const paths = await vaultStorage(this.#dataDir, accountId, false);
+      if (!paths || !await recoverVault(paths)) return this.clone(accountId, remote, signal);
+      return this.#sync(accountId, remote, true, signal);
+    });
+  }
+
+  /** Assert the checkout is clean and published, and return the commit that it is at. */
+  async requirePublished(accountId: string, remote: ObsidianGitRemote, signal?: AbortSignal): Promise<string> {
+    return safeOperation(async () => {
+      const paths = await this.#active(accountId, signal);
+      await this.#assertRemote(paths.root, remote, signal);
+      const state = await this.#state(paths.root, signal, true);
+      if (state.dirty || state.head !== state.published) throw new ObsidianVaultError("unsafe-vault");
+      return state.published;
+    });
+  }
+
+  async #sync(accountId: string, remote: ObsidianGitRemote, readOnly: boolean, signal?: AbortSignal): Promise<ObsidianVaultReceipt> {
     return safeOperation(async () => {
       const target = validateObsidianRemote(remote);
       const paths = await this.#active(accountId, signal);
       await this.#assertRemote(paths.root, target, signal);
-      const state = await this.#state(paths.root, signal);
+      const state = await this.#state(paths.root, signal, readOnly);
       if (state.dirty) return { status: "conflict", reason: "local-changes", commit: state.head };
+      if (readOnly && state.head !== state.published) return { status: "conflict", reason: "pending-local", commit: state.head };
       try {
         await stageVault(paths, signal);
         await this.#withGrowingVault(paths.stage, signal, guarded => this.#git.require(paths.stage, [
@@ -224,7 +252,13 @@ export class ObsidianVault {
         }
         await this.#git.require(paths.stage, ["update-ref", PUBLISHED_REF, incoming], signal);
         await measureVault(paths.stage, this.#maxVaultBytes, signal);
-        await publishVault(paths, true, signal);
+        if (readOnly) {
+          const live = await this.#state(paths.root, signal, true);
+          if (live.dirty || live.head !== state.head || live.published !== state.published) {
+            return { status: "conflict", reason: "local-changes", commit: live.head };
+          }
+        }
+        await publishVault(paths, true, signal, this.#check);
         checkObsidianAbort(signal);
         return { status: "synced", commit: incoming };
       } finally {
@@ -293,7 +327,7 @@ export class ObsidianVault {
         await this.#git.require(paths.stage, ["update-ref", PENDING_REF, commit], signal);
         // Reserve room for a distinct local conflict copy before publishing the edit.
         await measureVault(paths.stage, this.#maxVaultBytes - bytes.length, signal);
-        await publishVault(paths, true, signal);
+        await publishVault(paths, true, signal, this.#check);
       } finally {
         await discardStage(paths);
       }
@@ -340,7 +374,7 @@ export class ObsidianVault {
     });
   }
 
-  async search(accountId: string, query: string, options: ObsidianVaultListOptions = {}, signal?: AbortSignal): Promise<ObsidianVaultSearchResult[]> {
+  async search(accountId: string, query: string, options: ObsidianVaultListOptions = {}, signal?: AbortSignal, matchPath = false): Promise<ObsidianVaultSearchResult[]> {
     return safeOperation(async () => {
       if (typeof query !== "string" || !query.trim() || Buffer.byteLength(query) > 512) throw new ObsidianVaultError("invalid-note");
       const needle = query.trim().toLowerCase();
@@ -357,6 +391,11 @@ export class ObsidianVault {
         let lines: string[];
         try { lines = decodeVaultText(file.bytes).split(/\r?\n/); }
         catch { continue; }
+        if (matchPath && entry.path.toLowerCase().includes(needle)) {
+          results.push({ path: entry.path, line: 1, snippet: (lines[0] ?? "").slice(0, 200) });
+          if (results.length >= limit) return results;
+          continue;
+        }
         for (const [index, line] of lines.entries()) {
           const position = line.toLowerCase().indexOf(needle);
           if (position < 0) continue;
@@ -396,10 +435,19 @@ export class ObsidianVault {
     return head;
   }
 
-  async #state(root: string, signal?: AbortSignal): Promise<{ head: string; published: string; dirty: boolean }> {
+  async #state(root: string, signal?: AbortSignal, strict = false): Promise<{ head: string; published: string; dirty: boolean }> {
     const head = await this.#head(root, "HEAD", signal);
     const published = await this.#head(root, PUBLISHED_REF, signal);
-    const status = await this.#git.require(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"], signal);
+    if (strict) {
+      const branch = (await this.#git.require(root, ["symbolic-ref", "--quiet", "HEAD"], signal)).toString().trim();
+      const allowed = new Set([branch, PUBLISHED_REF, "refs/remotes/origin/HEAD", branch.replace("refs/heads/", "refs/remotes/origin/")]);
+      const refs = await this.#git.require(root, ["for-each-ref", "--format=%(refname)"], signal);
+      if (refs.toString().split("\n").some(ref => ref && !allowed.has(ref))) return { head, published, dirty: true };
+      const index = await this.#git.require(root, ["ls-files", "-v", "-z"], signal);
+      if (index.toString().split("\0").some(row => row && !row.startsWith("H "))) return { head, published, dirty: true };
+    }
+    const status = await this.#git.require(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none",
+      ...(strict ? ["--ignored"] : [])], signal);
     return { head, published, dirty: status.length !== 0 };
   }
 
@@ -448,7 +496,7 @@ export class ObsidianVault {
     let scanError: unknown;
     const timer = setInterval(() => {
       if (scan || guarded.aborted) return;
-      scan = measureVault(root, this.#maxVaultBytes, guarded, true).then(() => {}, error => {
+      scan = measureVault(root, this.#maxVaultBytes, guarded, "git").then(() => {}, error => {
         if (!guarded.aborted) { scanError = error; budget.abort(); }
       }).finally(() => { scan = undefined; });
     }, 100);

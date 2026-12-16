@@ -1,8 +1,10 @@
 import { ENVIRONMENT_HEADER, CAP_ENVIRONMENTS_V1, ENVIRONMENT_PATHS as envPaths, parseEnvironmentRequest } from '@dsh-mobile/protocol';
 import { PlatformEnvironments } from "./platform-environments.js";
+import { CAP_ENVIRONMENT_SETUP_V1, ENVIRONMENT_SETUP_HEADER, ENVIRONMENT_SETUP_PATHS as setupPaths, parseEnvironmentSetupRequest } from '@dsh-mobile/protocol';
+import { PlatformEnvironmentSetup } from "./platform-environment-setup.js";
 import { randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { BOT_CONTROL_MAX_WAIT_MS, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER, PLATFORM_APP_BOTS_PATH, PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH, PLATFORM_APP_BOT_PUSH_RESOLVE_PATH, PLATFORM_APP_BOT_PUSH_STATUS_PATH, PLATFORM_BOT_CONNECT_PATH, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH, PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_NODE_USAGE_PATH, PLATFORM_TRUST_KEYS_PATH, PLATFORM_APP_PERSONAL_BOTS_PATH, PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, PLATFORM_APP_BOT_GROUPS_PATH, PLATFORM_BOT_GROUP_CONNECT_PATH, parseBotSharedGroupConnectRequest, PLATFORM_APP_BOT_DSH_HOSTS_PATH, PLATFORM_APP_BOT_DSH_GRANTS_PATH, PLATFORM_BOT_NODE_DSH_LEASES_PATH, PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH, PLATFORM_BOT_NODE_TASK_LEASES_PATH, isBotTaskCapabilities, parseBotTaskEndpoint, parseBotTaskDirectoryRequest, parseBotTaskLeaseRequest, parseBotDshEndpoint, parseBotDshGrantRequest, parseBotDshLeaseRequest, parseBotPersonalMutation, parseBotPersonalNodeSyncRequest, botCanonicalJson, isBotNodeId, isPlatformBase64url, parseBotConnectRequest, parseBotNodeChallengeRequest, parseBotNodeControlPollRequest, parseBotNodeHttpSignedProof, parseBotPushEventRequest, parseBotPushPreferencesRequest, parseBotPushResolveRequest, parseBotPushStatusRequest, parsePlatformSessionInventoryReport, parsePlatformSigned, parsePlatformTimeRequest, parseOverlayEnrollRequest, parseOverlayNodeRequest, parsePlatformAppVersionReport, parseSessionShareAuthorizationRequest, platformCanonicalJson, platformShareTargetBytes, PLATFORM_OVERLAY_ENROLL_PATH as enrollPath, PLATFORM_OVERLAY_NODES_PATH as nodePath, PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_BRIDGE_SESSION_REPORTS_PATH, PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_BUSINESS_CONNECT_PATH, PLATFORM_INSTANCE_PRESENCE_HEADER, PLATFORM_INSTANCE_PRESENCE_VERSION, PLATFORM_APP_PROFILE_PATH, PLATFORM_APP_PROFILE_NAME_PATH, PLATFORM_APP_PROFILE_PASSWORD_PATH, PLATFORM_APP_PROFILE_AVATAR_PATH, PLATFORM_APP_ACCOUNT_AVATAR_PATH, PLATFORM_SHARE_AUTHORIZATIONS_PATH, PLATFORM_SHARE_RECEIPT_LIFETIME_MS, PLATFORM_NAS_REPORT_PATH, PLATFORM_NAS_AUTHORIZE_PATH, parseNasAuthorization, parseNasReport, PLATFORM_APP_PUSH_CHANNEL_PATH, PLATFORM_APP_PUSH_PREFERENCES_PATH, PLATFORM_APP_PUSH_RESOLVE_PATH, PLATFORM_APP_PUSH_STATUS_PATH, PLATFORM_APP_PUSH_WEBHOOKS_PATH, PLATFORM_APP_PUSH_WEBHOOK_DELETE_PATH, PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH, PLATFORM_APP_PUSH_WEBHOOK_TEST_PATH, PLATFORM_BRIDGE_PUSH_EVENTS_PATH, PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH, PLATFORM_PUSH_CAPABILITIES_PATH, PLATFORM_PUSH_CAPABILITIES_VERSION, PLATFORM_PUSH_CAPABILITIES_VERSION_HEADER, parsePushChannelRequest, parsePushPreferencesRequest, parsePushResolveRequest, parsePushStatusRequest, parsePushEventRequest, parsePushRecipientsRequest, parseWebhookDeleteRequest, parseWebhookSaveRequest, parseWebhookTestRequest, CAP_RESOURCES_V1, CAP_SKILL_LIBRARY_V1, SKILL_LIBRARY_HEADER, parseSkillRequest, skillMethodForPath, } from '@dsh-mobile/protocol';
+import { BOT_CONTROL_MAX_WAIT_MS, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER, PLATFORM_APP_BOTS_PATH, PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH, PLATFORM_APP_BOT_PUSH_RESOLVE_PATH, PLATFORM_APP_BOT_PUSH_STATUS_PATH, PLATFORM_BOT_CONNECT_PATH, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH, PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_NODE_USAGE_PATH, PLATFORM_TRUST_KEYS_PATH, PLATFORM_APP_PERSONAL_BOTS_PATH, PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, PLATFORM_APP_BOT_GROUPS_PATH, PLATFORM_BOT_GROUP_CONNECT_PATH, parseBotSharedGroupConnectRequest, PLATFORM_APP_BOT_DSH_HOSTS_PATH, PLATFORM_APP_BOT_DSH_GRANTS_PATH, PLATFORM_BOT_NODE_DSH_LEASES_PATH, PLATFORM_APP_BOT_SPACES_LIST_PATH, PLATFORM_APP_BOT_SPACES_POLICY_PATH, PLATFORM_SPACES_POLICY_PATH, parsePlatformBotSpaceListRequest, parsePlatformBotSpacePolicyRequest, PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH, PLATFORM_BOT_NODE_TASK_LEASES_PATH, isBotTaskCapabilities, parseBotTaskEndpoint, parseBotTaskDirectoryRequest, parseBotTaskLeaseRequest, parseBotDshEndpoint, parseBotDshGrantRequest, parseBotDshLeaseRequest, parseBotPersonalMutation, parseBotPersonalNodeSyncRequest, botCanonicalJson, isBotNodeId, isPlatformBase64url, parseBotConnectRequest, parseBotNodeChallengeRequest, parseBotNodeControlPollRequest, parseBotNodeHttpSignedProof, parseBotPushEventRequest, parseBotPushPreferencesRequest, parseBotPushResolveRequest, parseBotPushStatusRequest, parsePlatformSessionInventoryReport, parsePlatformSigned, parsePlatformTimeRequest, parseOverlayEnrollRequest, parseOverlayNodeRequest, parsePlatformAppVersionReport, parseSessionShareAuthorizationRequest, platformCanonicalJson, platformShareTargetBytes, PLATFORM_OVERLAY_ENROLL_PATH as enrollPath, PLATFORM_OVERLAY_NODES_PATH as nodePath, PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_BRIDGE_SESSION_REPORTS_PATH, PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_BUSINESS_CONNECT_PATH, PLATFORM_INSTANCE_PRESENCE_HEADER, PLATFORM_INSTANCE_PRESENCE_VERSION, PLATFORM_APP_PROFILE_PATH, PLATFORM_APP_PROFILE_NAME_PATH, PLATFORM_APP_PROFILE_PASSWORD_PATH, PLATFORM_APP_PROFILE_AVATAR_PATH, PLATFORM_APP_ACCOUNT_AVATAR_PATH, PLATFORM_SHARE_AUTHORIZATIONS_PATH, PLATFORM_SHARE_RECEIPT_LIFETIME_MS, PLATFORM_NAS_REPORT_PATH, PLATFORM_NAS_AUTHORIZE_PATH, parseNasAuthorization, parseNasReport, PLATFORM_APP_PUSH_CHANNEL_PATH, PLATFORM_APP_PUSH_PREFERENCES_PATH, PLATFORM_APP_PUSH_RESOLVE_PATH, PLATFORM_APP_PUSH_STATUS_PATH, PLATFORM_APP_PUSH_WEBHOOKS_PATH, PLATFORM_APP_PUSH_WEBHOOK_DELETE_PATH, PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH, PLATFORM_APP_PUSH_WEBHOOK_TEST_PATH, PLATFORM_BRIDGE_PUSH_EVENTS_PATH, PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH, PLATFORM_PUSH_CAPABILITIES_PATH, PLATFORM_PUSH_CAPABILITIES_VERSION, PLATFORM_PUSH_CAPABILITIES_VERSION_HEADER, parsePushChannelRequest, parsePushPreferencesRequest, parsePushResolveRequest, parsePushStatusRequest, parsePushEventRequest, parsePushRecipientsRequest, parseWebhookDeleteRequest, parseWebhookSaveRequest, parseWebhookTestRequest, CAP_RESOURCES_V1, CAP_SKILL_LIBRARY_V1, SKILL_LIBRARY_HEADER, parseSkillRequest, skillMethodForPath, } from '@dsh-mobile/protocol';
 /** Unauthenticated trust health for external monitors. */
 export const PLATFORM_TRUST_HEALTH_PATH = '/healthz/trust';
 import { PlatformOverlay } from "./platform-overlay.js";
@@ -51,9 +53,23 @@ function environmentHeaders(req, res, proof) {
         requirePlatform(header(req, 'x-platform-proof') === undefined && header(req, 'x-platform-identity') === undefined);
     res.setHeader(ENVIRONMENT_HEADER, CAP_ENVIRONMENTS_V1);
 }
+/** Same rules as environments, on its own capability. Every later response, rejections included, carries the echo. */
+function setupHeaders(req, res, proof) {
+    requirePlatform(header(req, ENVIRONMENT_SETUP_HEADER) === CAP_ENVIRONMENT_SETUP_V1 && header(req, ENVIRONMENT_HEADER) === undefined
+        && header(req, skillHeader) === undefined && header(req, SKILL_LIBRARY_HEADER) === undefined && header(req, BOT_NODE_POLL_HEADER) === undefined
+        && header(req, 'x-platform-poll') === undefined && header(req, BOT_NODE_PROOF_HEADER) === undefined && header(req, BOT_NODE_IDENTITY_HEADER) === undefined);
+    if (proof !== 'platform')
+        requirePlatform(header(req, 'x-platform-proof') === undefined && header(req, 'x-platform-identity') === undefined);
+    res.setHeader(ENVIRONMENT_SETUP_HEADER, CAP_ENVIRONMENT_SETUP_V1);
+}
+const setupMethods = { [setupPaths.prepare]: 'prepare', [setupPaths.apply]: 'apply', [setupPaths.status]: 'status', [setupPaths.cancel]: 'cancel', [setupPaths.resume]: 'resume', [setupPaths.attest]: 'attest' };
+const isSetupHostPath = (path) => path === setupPaths.plan || path === setupPaths.report || path === setupPaths.evidence;
 const proofRoutes = {
     [envPaths.plan]: ['host-control', 'POST', true],
     [envPaths.report]: ['host-control', 'POST', true],
+    [setupPaths.plan]: ['host-control', 'POST', true],
+    [setupPaths.evidence]: ['host-control', 'POST', true],
+    [setupPaths.report]: ['host-control', 'POST', true],
     '/api/v1/bridge/resources/skills/begin': ['host-control', 'POST', true],
     '/api/v1/bridge/resources/skills/upload': ['host-control', 'POST', true],
     '/api/v1/bridge/resources/skills/candidate': ['host-control', 'POST', true],
@@ -101,6 +117,8 @@ const proofRoutes = {
     [PLATFORM_APP_BOTS_PATH]: ['app-register', 'GET', false],
     [PLATFORM_APP_BOT_DSH_HOSTS_PATH]: ['app-register', 'GET', false],
     [PLATFORM_APP_BOT_DSH_GRANTS_PATH]: ['app-register', 'POST', false],
+    [PLATFORM_APP_BOT_SPACES_LIST_PATH]: ['app-register', 'POST', false],
+    [PLATFORM_APP_BOT_SPACES_POLICY_PATH]: ['app-register', 'POST', false],
     [appBotGroupPaths.create]: ['app-register', 'GET', false],
     [appBotGroupPaths.update]: ['app-register', 'POST', false],
     [appBotGroupPaths.join]: ['app-register', 'POST', false],
@@ -167,7 +185,8 @@ const isAppPushPath = (path) => path === PLATFORM_APP_PUSH_CHANNEL_PATH || path 
 const isAppBotPushPath = (path) => path === PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH
     || path === PLATFORM_APP_BOT_PUSH_RESOLVE_PATH || path === PLATFORM_APP_BOT_PUSH_STATUS_PATH;
 const isAppPersonalBotPath = (path) => path === PLATFORM_APP_PERSONAL_BOTS_PATH || path === PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH;
-const isAppBotDshPath = (path) => path === PLATFORM_APP_BOT_DSH_HOSTS_PATH || path === PLATFORM_APP_BOT_DSH_GRANTS_PATH;
+const isAppBotDshPath = (path) => path === PLATFORM_APP_BOT_DSH_HOSTS_PATH || path === PLATFORM_APP_BOT_DSH_GRANTS_PATH
+    || path === PLATFORM_APP_BOT_SPACES_LIST_PATH || path === PLATFORM_APP_BOT_SPACES_POLICY_PATH;
 const appBotGroupPathSet = new Set(Object.values(appBotGroupPaths));
 const isAppBotGroupPath = (path) => appBotGroupPathSet.has(path);
 const isBotConnectPath = (path) => path === PLATFORM_BOT_CONNECT_PATH || path === PLATFORM_BOT_GROUP_CONNECT_PATH;
@@ -202,12 +221,27 @@ export class PlatformApi {
     bots;
     botPush;
     environments;
+    // A rejected transaction rolls back its own audit. Record only authenticated principals and fixed error codes.
+    auditSetupDenial(action, perform) {
+        let principal;
+        try {
+            return perform(actor => { principal = actor; });
+        }
+        catch (error) {
+            const actor = principal;
+            if (actor && error instanceof PlatformHttpError)
+                this.store.transaction(now => this.store.audit(now, `setup.${action}.denied`, actor, null, error.code));
+            throw error;
+        }
+    }
+    setup;
     /** Gateway switch `skillLibrary`, personal library mode. Off by default; off keeps every route and response unchanged. */
     library;
     routeCheck = (p) => pathCheck(p) && (this.library || !libraryOnlyPaths.has(p));
     botRouteCheck = (p) => botNodePathCheck(p) && (this.library || !libraryOnlyPaths.has(p));
     constructor(store, auth, control, signing, releases, overlay = new PlatformOverlay(store), push = new PlatformPush(store, control), bots = new PlatformBots(store, control, signing), botPush = new PlatformBotPush(store, control, bots, null, push.webhooks), options = {}) {
         this.environments = new PlatformEnvironments(store, signing, control);
+        this.setup = new PlatformEnvironmentSetup(store, signing, control, this.environments);
         this.library = options.skillLibrary === true;
         this.push = push;
         this.bots = bots;
@@ -234,7 +268,7 @@ export class PlatformApi {
         const kind = proofRoutes[path][0];
         if (proofRoutes[path][2]) {
             requirePlatform(hostId && !deviceId && !registrationId);
-            const metadataRoute = path === envPaths.plan || path === envPaths.report || skillMethodForPath('host', path) !== null || skillMethodForPath('library', path) !== null
+            const metadataRoute = path === envPaths.plan || path === envPaths.report || isSetupHostPath(path) || skillMethodForPath('host', path) !== null || skillMethodForPath('library', path) !== null
                 || path === PLATFORM_SHARE_AUTHORIZATIONS_PATH || path === PLATFORM_BRIDGE_SESSION_REPORTS_PATH
                 || path === resourceReport || path === resourcePoll || path === resourceAck
                 || path === PLATFORM_NAS_REPORT_PATH || path === PLATFORM_NAS_AUTHORIZE_PATH
@@ -428,6 +462,66 @@ export class PlatformApi {
             jsonResponse(res, 200, result);
             return;
         }
+        if (method === 'POST' && Object.hasOwn(setupMethods, path)) {
+            setupHeaders(req, res);
+            requirePlatform(header(req, 'origin') === this.store.origin && header(req, 'authorization') === undefined, 'permission/denied');
+            const session = platformWebSession(req);
+            requirePlatform(session, 'auth/invalid');
+            checkCsrf(session.csrf, header(req, 'x-csrf-token'));
+            const body = await jsonBody(req), name = setupMethods[path];
+            const result = this.auditSetupDenial('attest', identify => this.store.transaction(now => {
+                const current = this.auth.webPrincipal(session.token);
+                requirePlatform(current, 'auth/invalid');
+                const actor = { accountId: current.account.accountId, loginSessionId: current.loginSessionId };
+                if (name === 'prepare') {
+                    const input = parseEnvironmentSetupRequest('prepare', body);
+                    requirePlatform(input);
+                    return this.setup.prepare(actor, input, now);
+                }
+                if (name === 'apply') {
+                    const input = parseEnvironmentSetupRequest('apply', body);
+                    requirePlatform(input);
+                    return this.setup.apply(actor, input, now);
+                }
+                if (name === 'cancel') {
+                    const input = parseEnvironmentSetupRequest('cancel', body);
+                    requirePlatform(input);
+                    return this.setup.cancel(actor, input, now);
+                }
+                if (name === 'resume') {
+                    const input = parseEnvironmentSetupRequest('resume', body);
+                    requirePlatform(input);
+                    return this.setup.resume(actor, input, now);
+                }
+                if (name === 'attest') {
+                    identify(actor.accountId);
+                    const input = parseEnvironmentSetupRequest('attest', body);
+                    requirePlatform(input);
+                    return this.setup.attest(actor, input, now);
+                }
+                const input = parseEnvironmentSetupRequest('status', body);
+                requirePlatform(input);
+                return this.setup.status(actor, input, now);
+            }));
+            jsonResponse(res, 200, result);
+            return;
+        }
+        if (method === 'POST' && path === PLATFORM_SPACES_POLICY_PATH) {
+            // Web console / admin: same request as the App path, bound to the web session instead of a phone.
+            requirePlatform(header(req, 'origin') === this.store.origin && header(req, 'authorization') === undefined, 'permission/denied');
+            const session = platformWebSession(req);
+            requirePlatform(session, 'auth/invalid');
+            checkCsrf(session.csrf, header(req, 'x-csrf-token'));
+            const input = parsePlatformBotSpacePolicyRequest(await jsonBody(req));
+            requirePlatform(input && input.registrationId === undefined);
+            const result = this.store.transaction(() => {
+                const current = this.auth.webPrincipal(session.token);
+                requirePlatform(current, 'auth/invalid');
+                return this.bots.spaces.setPolicy({ accountId: current.account.accountId, console: true }, input);
+            });
+            jsonResponse(res, 200, result);
+            return;
+        }
         const adminMethod = skillMethodForPath('admin', path);
         const adminSkill = skillMethods.find(name => name === adminMethod && (this.library || !libraryOnlyPaths.has(path)));
         if (method === 'POST' && adminSkill) {
@@ -457,6 +551,8 @@ export class PlatformApi {
             const [purpose, defaultMethod, host] = proofRoutes[target.path];
             if (target.path === envPaths.plan || target.path === envPaths.report)
                 environmentHeaders(req, res);
+            if (isSetupHostPath(target.path))
+                setupHeaders(req, res);
             if (skillMethodForPath(host ? 'host' : 'app', target.path)) {
                 skillHeaders(req, res);
                 this.libraryHeader(req, res);
@@ -536,6 +632,31 @@ export class PlatformApi {
                 requirePlatform(input);
                 return this.environments.report(actor, input, now);
             });
+            contact?.commit();
+            jsonResponse(res, 200, result);
+            return;
+        }
+        if (isSetupHostPath(path)) {
+            setupHeaders(req, res, 'platform');
+            const { result, contact } = this.auditSetupDenial('evidence', identify => consume(now => {
+                const verified = identity();
+                const actor = { hostId: verified.issuer, keyFingerprint: verified.keyFingerprint };
+                if (path === setupPaths.plan) {
+                    const input = parseEnvironmentSetupRequest('plan', body);
+                    requirePlatform(input);
+                    const contact = this.control.prepareHostContact(actor.hostId, now);
+                    return { result: this.setup.plan(actor, input, now, contact.generation), contact };
+                }
+                if (path === setupPaths.evidence) {
+                    identify(actor.hostId);
+                    const input = parseEnvironmentSetupRequest('evidence', body);
+                    requirePlatform(input);
+                    return this.setup.evidence(actor, input, now);
+                }
+                const input = parseEnvironmentSetupRequest('report', body);
+                requirePlatform(input);
+                return this.setup.report(actor, input, now);
+            }));
             contact?.commit();
             jsonResponse(res, 200, result);
             return;
@@ -820,6 +941,21 @@ export class PlatformApi {
                 const result = consume(now => {
                     const { accountId } = pushIdentity(input?.registrationId ?? registrationId);
                     return input ? this.control.setBotDshGrant(accountId, input) : this.control.botDsh.directory(accountId, now);
+                });
+                jsonResponse(res, 200, result);
+                return;
+            }
+            case PLATFORM_APP_BOT_SPACES_LIST_PATH:
+            case PLATFORM_APP_BOT_SPACES_POLICY_PATH: {
+                requirePlatform(context.registrationId, 'device/not-approved');
+                const registrationId = context.registrationId;
+                const list = path === PLATFORM_APP_BOT_SPACES_LIST_PATH ? parsePlatformBotSpaceListRequest(body) : null;
+                const policy = path === PLATFORM_APP_BOT_SPACES_POLICY_PATH ? parsePlatformBotSpacePolicyRequest(body) : null;
+                const input = list ?? policy;
+                requirePlatform(input);
+                const result = consume(() => {
+                    const { accountId } = pushIdentity(input.registrationId ?? registrationId);
+                    return policy ? this.bots.spaces.setPolicy({ accountId }, policy) : this.bots.spaces.list(accountId, list);
                 });
                 jsonResponse(res, 200, result);
                 return;

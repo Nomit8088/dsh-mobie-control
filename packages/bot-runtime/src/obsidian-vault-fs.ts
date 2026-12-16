@@ -112,11 +112,13 @@ export async function recoverVault(paths: VaultStoragePaths): Promise<boolean> {
   return active || backup;
 }
 
-export async function publishVault(paths: VaultStoragePaths, hadActive: boolean, signal?: AbortSignal): Promise<void> {
+export async function publishVault(paths: VaultStoragePaths, hadActive: boolean, signal?: AbortSignal, check?: () => void): Promise<void> {
   checkObsidianAbort(signal);
+  check?.();
   if (hadActive) await rename(paths.root, paths.backup);
   try {
     checkObsidianAbort(signal);
+    check?.();
     await rename(paths.stage, paths.root);
   } catch (error) {
     if (hadActive) await rename(paths.backup, paths.root);
@@ -209,7 +211,7 @@ export async function verifyVaultMetadata(root: string, signal?: AbortSignal): P
   }
 }
 
-export async function measureVault(root: string, limit: number, signal?: AbortSignal, changing = false): Promise<number> {
+export async function measureVault(root: string, limit: number, signal?: AbortSignal, changing: boolean | "git" = false): Promise<number> {
   if (!await verifiedDirectory(root, false)) {
     if (changing) return 0;
     throw new ObsidianVaultError("not-connected");
@@ -229,7 +231,18 @@ export async function measureVault(root: string, limit: number, signal?: AbortSi
         if (!stats && changing) continue;
         if (stats?.isDirectory()) pending.push({ path, depth: directory.depth + 1 });
         else if (stats?.isFile() && stats.nlink === 1) bytes += stats.size;
-        else throw new ObsidianVaultError("unsafe-vault");
+        else {
+          // Git replaces metadata and publishes pack files via link/unlink. Only
+          // restart once after confirming the transition, recounting every entry.
+          if (changing === "git" && stats?.isFile() && (
+            (stats.nlink === 0 && path.startsWith(join(root, ".git") + "/")) ||
+            (stats.nlink === 2 && directory.path === join(root, ".git", "objects", "pack"))
+          )) {
+            const current = await maybeLstat(path);
+            if (!current || (current.isFile() && current.nlink === 1)) return measureVault(root, limit, signal, true);
+          }
+          throw new ObsidianVaultError("unsafe-vault");
+        }
         if (bytes > limit) throw new ObsidianVaultError("quota-exceeded");
       }
     } catch (error) {

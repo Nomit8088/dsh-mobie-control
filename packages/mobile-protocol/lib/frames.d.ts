@@ -111,6 +111,8 @@ export interface SubEndFrame {
 export interface ApprovalRequestFrame {
     t: "approval/request";
     pendingId: string;
+    /** Host-minted non-reusable correlation key shared with read-only task pending hints (never replaces pendingId). */
+    interactionKey?: string;
     sessionId: string;
     agentId: string;
     toolName: string;
@@ -145,6 +147,8 @@ export type QuestionAnswerPath = "waterfall" | "answer";
 export interface QuestionRequestFrame {
     t: "question/request";
     pendingId: string;
+    /** Host-minted non-reusable correlation key shared with read-only task pending hints (never replaces pendingId). */
+    interactionKey?: string;
     sessionId: string;
     agentId: string;
     callId: string;
@@ -161,6 +165,10 @@ export interface QuestionRequestFrame {
 export interface InteractionClosedFrame {
     t: "interaction/closed";
     pendingId: string;
+    /** Host-minted correlation key of the closed occurrence, when supported. */
+    interactionKey?: string;
+    /** Owning session id of the closed interaction, when provided by newer Bridges (optional for backward compatibility). */
+    sessionId?: string;
     kind: "approval" | "question";
     reason: "settled" | "closed-unconfirmed" | "failed" | "cancelled" | "turn-ended" | "host-restarted" | "bridge-restarted" | "revoked" | "expired";
     outcome?: {

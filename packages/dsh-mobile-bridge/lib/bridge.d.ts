@@ -66,6 +66,7 @@ export declare class Bridge {
     private titleSummaries;
     private attachments;
     private files;
+    private taskExports;
     private filePreviews;
     private deviceTools;
     private deviceControl;
@@ -80,6 +81,7 @@ export declare class Bridge {
     private transport;
     private platformPlane;
     private stopEnvironmentSync?;
+    private stopEnvironmentSetup?;
     private stopHostSkills?;
     private readonly nas;
     private admin;
@@ -108,8 +110,11 @@ export declare class Bridge {
     private readonly taskCommands?;
     private readonly taskContexts;
     private readonly taskInventory?;
+    private readonly taskBindingVerifier?;
     private cordisTaskHost;
-    constructor(ctx: BridgeContext, config: BridgeConfig, platformTest?: Pick<PlatformPlaneOptions, "coordinatedTest" | "transport" | "clock" | "now" | "taskWrites">, inventory?: Bridge["taskInventory"], taskCommands?: BridgeTaskCommands);
+    constructor(ctx: BridgeContext, config: BridgeConfig, platformTest?: Pick<PlatformPlaneOptions, "coordinatedTest" | "transport" | "clock" | "now" | "taskWrites"> & {
+        taskBindingVerifier?: (actor: Readonly<Record<string, unknown>>, taskId: string, sessionId: string) => boolean;
+    }, inventory?: Bridge["taskInventory"], taskCommands?: BridgeTaskCommands);
     get hostDescriptor(): HostDescriptor;
     start(): Promise<void>;
     private initializeStore;
@@ -193,6 +198,8 @@ export declare class Bridge {
     private previewContext;
     private requireFilePreviews;
     private requireFiles;
+    /** One export service per FileService, so the bounded digest cache survives across chunk requests. */
+    private requireTaskExports;
     private requireDeviceTools;
     private requireCommandCatalog;
     /** A live session and a not-yet-created draft are different skill scopes. */

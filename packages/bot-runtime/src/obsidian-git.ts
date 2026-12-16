@@ -5,10 +5,12 @@ import { isAbsolute } from "node:path";
 export type ObsidianVaultErrorCode =
   | "aborted" | "already-exists" | "git-failed" | "git-unavailable" | "invalid-remote"
   | "invalid-path" | "invalid-note" | "not-connected" | "not-found" | "quota-exceeded"
-  | "unsafe-vault" | "storage-failed";
+  | "unsafe-vault" | "storage-failed" | "offline" | "authentication-failed";
 
 const ERROR_MESSAGES: Record<ObsidianVaultErrorCode, string> = {
   aborted: "The vault operation was cancelled.",
+  offline: "The vault remote is temporarily unreachable.",
+  "authentication-failed": "The vault remote rejected authentication.",
   "already-exists": "A note already exists at that vault path.",
   "git-failed": "The vault Git operation failed.",
   "git-unavailable": "A Git installation with HTTPS DNS pinning is required.",
@@ -152,7 +154,25 @@ export interface ObsidianGitProcess {
 /** Trusted injection for local smart HTTPS Git fixtures. */
 export type ObsidianGitRunner = (command: ObsidianGitProcess) => Promise<ObsidianGitResult>;
 
-export type ObsidianGitWorkerReply = ObsidianGitResult | "git-failed" | "git-unavailable";
+export type ObsidianGitWorkerReply = ObsidianGitResult | "git-failed" | "git-unavailable" | "offline" | "authentication-failed";
+
+// Only a single, local Git diagnostic for the pinned destination can permit stale reads.
+export function classifyGitFailure(args: readonly string[], stderr: string) {
+  if (args[0] !== "fetch" && args[0] !== "clone") return;
+  const url = args[args.indexOf("--") + 1];
+  if (!url?.startsWith("https://")) return;
+  const host = new URL(url).hostname;
+  const line = stderr.trimEnd();
+  for (const target of [url, `${url}/`]) {
+    if (line === `fatal: Authentication failed for '${target}'`) return "authentication-failed";
+    const prefix = `fatal: unable to access '${target}': `;
+    if (!line.startsWith(prefix)) continue;
+    const reason = line.slice(prefix.length);
+    if (/^The requested URL returned error: (401|403)$/.test(reason)) return "authentication-failed";
+    const failed = `Failed to connect to ${host} port ${new URL(url).port || 443}`;
+    if (reason.startsWith(failed) && /^(?: after \d+ ms)?: (?:Could not connect to server|Connection refused|Network is unreachable|Operation timed out)$/.test(reason.slice(failed.length))) return "offline";
+  }
+}
 
 export function runObsidianGitProcess(command: ObsidianGitProcess): Promise<ObsidianGitResult> {
   checkObsidianAbort(command.signal);
