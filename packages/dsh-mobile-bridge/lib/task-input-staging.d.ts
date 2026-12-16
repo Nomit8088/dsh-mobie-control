@@ -1,3 +1,4 @@
+import { type InputEvidence } from "./task-input-receipts.js";
 import { type BotTaskInputChunkResponseWire } from "@dsh-mobile/protocol";
 /** Protocol-derived hard limits plus adapter-local staging capacity defaults. */
 export declare const TASK_INPUT_STAGING_LIMITS: Readonly<{
@@ -11,11 +12,24 @@ export declare const TASK_INPUT_STAGING_LIMITS: Readonly<{
     maxActiveGroups: 8;
     /** Adapter-local staging capacity: reserved bytes of all groups until cleanup succeeds. */
     maxStagedBytes: number;
+    maxPendingReceipts: 1024;
+    maxArchivedReceipts: 4096;
     /** Adapter-local lifetime from first chunk. */
     ttlMs: 120000;
 }>;
 /** Smallest binding the authority callback must re-read and return on every call. */
 export interface TaskInputStagingBinding {
+    /** Legacy, incomplete coordinates permit only same-instance reads. */
+    readonly hostId?: string;
+    readonly workspaceId?: string;
+    readonly deviceId?: string;
+    readonly threadId?: string;
+    readonly accountEpoch?: number;
+    readonly nodeEpoch?: number;
+    readonly botGrantEpoch?: number;
+    readonly deviceEpoch?: number;
+    readonly grantEpoch?: number;
+    readonly switchRevision?: number;
     readonly platformId: string;
     readonly accountId: string;
     readonly nodeId: string;
@@ -59,6 +73,8 @@ export interface TaskInputStagingOptions {
     readonly maxActiveGroups?: number;
     readonly maxStagedBytes?: number;
     readonly ttlMs?: number;
+    readonly maxPendingReceipts?: number;
+    readonly maxArchivedReceipts?: number;
     /** Injectable opaque `attachmentRef` generator (tests). Must be a task token. */
     readonly newAttachmentRef?: () => string;
 }
@@ -94,7 +110,10 @@ export interface TaskInputCommandAssociation {
  */
 export declare class TaskInputStagingStore {
     readonly directory: string;
+    private readonly receipts;
     private owner?;
+    private recoveryBlocked;
+    private revocationFailed;
     private readonly maxActiveGroups;
     private readonly maxStagedBytes;
     private readonly ttlMs;
@@ -125,6 +144,8 @@ export declare class TaskInputStagingStore {
     revokeAccount(accountId: string): number;
     /** Clear every staging group (host stop / policy change). */
     revokeAll(): number;
+    private markRevoked;
+    private clearParts;
     /**
      * Process one `task/input/chunk` request.
      *
@@ -140,13 +161,13 @@ export declare class TaskInputStagingStore {
      * that produces `consumed` fields; `verified` alone never does.
      */
     associateCommand(authority: TaskInputStagingAuthority, input: TaskInputCommandAssociation): readonly TaskInputStagingRecordView[];
-    /** A miss is unknown, never evidence of non-delivery or permission to resend. */
-    commandReceipts(authority: TaskInputStagingAuthority, query: {
-        readonly taskId: string;
-        readonly bindingRevision: number;
-        readonly commandId: string;
-        readonly requestId: string;
-    }): readonly TaskInputStagingRecordView[];
+    /** Before crossing the host boundary. Only the first durable reservation permits one dispatch. */
+    prepareCommand(authority: TaskInputStagingAuthority, input: TaskInputCommandAssociation): void;
+    private recordCommand;
+    private validateQuery;
+    /** Missing or pending evidence means unknown, never permission to retry. */
+    receiptEvidence(authority: TaskInputStagingAuthority, query: Omit<TaskInputCommandAssociation, "attachments">): readonly InputEvidence[];
+    commandReceipts(authority: TaskInputStagingAuthority, query: Omit<TaskInputCommandAssociation, "attachments">): readonly TaskInputStagingRecordView[];
     /** Path-free diagnostic read of one staging record (null when it does not exist). */
     inspect(authority: TaskInputStagingAuthority, referenceId: string): TaskInputStagingRecordView | null;
     /** Dispose of the in-process state and its staging files (idempotent). */
@@ -158,6 +179,8 @@ export declare class TaskInputStagingStore {
     private writePart;
     private readWindow;
     private fullDigest;
+    private openPart;
+    private readPart;
     private receipt;
     private recheckUnchanged;
     private matchesAttachment;

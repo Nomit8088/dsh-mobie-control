@@ -41,7 +41,7 @@ function createCordisFixture({ workspaces = [{ id: "ws_1", path: "/srv/repo", ti
   const pageCalls = [];
   let nextTurn = 1;
   let clockMs = 1_700_000_000_000;
-  let cancelFailsRemaining = 0;
+  let flushFailsRemaining = 0;
   /** @type {Map<string, { enter: () => void; wait: Promise<void> }>} */
   const promptGates = new Map();
 
@@ -130,10 +130,6 @@ function createCordisFixture({ workspaces = [{ id: "ws_1", path: "/srv/repo", ti
         },
       },
       cancel(cause, options) {
-        if (cancelFailsRemaining > 0) {
-          cancelFailsRemaining--;
-          throw new Error("transient agent cancel failure");
-        }
         cancelCalls.push({ cause, options });
         if (!options?.keepInbox) agent.inbox.clear();
         if (status === "running") {
@@ -310,6 +306,10 @@ function createCordisFixture({ workspaces = [{ id: "ws_1", path: "/srv/repo", ti
   const sessionStore = {
     get: id => sessions.get(id),
     async flush(session) {
+      if (flushFailsRemaining > 0) {
+        flushFailsRemaining--;
+        throw new Error("transient flush failure");
+      }
       const entry = ensureDisk(session.id, true);
       entry.flushes++;
       entry.flushOrder.push("flush");
@@ -395,7 +395,7 @@ function createCordisFixture({ workspaces = [{ id: "ws_1", path: "/srv/repo", ti
     agentRegistry,
     sessionPersistence,
     workspaceRegistry,
-    setCancelFails(n) { cancelFailsRemaining = n; },
+    setFlushFails(n) { flushFailsRemaining = n; },
     simulateCrash() {
       // Drop all in-memory live agents & sessions AND any unmaterialized lazy sessions (real DSH 0.2.2-rc.4 behavior).
       agents.clear();
@@ -796,7 +796,7 @@ test("Plan 1 CordisTaskHost: withdrawn/expired/V-8 roots never touch JSONL and V
   h2.close();
 });
 
-test("Plan 1 CordisTaskHost: U2 monotonic lease stops agent on disconnect, ignores wall rollback, spares idle sessions, enforces pre-delivery tombstone & retry", async t => {
+test("Plan 1 CordisTaskHost: U2 monotonic lease freezes root on disconnect, ignores wall rollback, spares idle sessions, enforces pre-delivery tombstone & retry", async t => {
   const dir = mkdtempSync(join(tmpdir(), "cordis-u2-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const dsh = createCordisFixture();
@@ -840,7 +840,7 @@ test("Plan 1 CordisTaskHost: U2 monotonic lease stops agent on disconnect, ignor
   const mp1 = { scope: actor, grantId: "g1", actions: ["writeCode"], contextId: "m1", contextDigest: sha("m1"), expiresAt: wallMs + 300_000, target: { ...coordinates, hostId, workspaceId: "ws_1", sessionId: bound1.sessionId, grantEpoch }, messages: [{ text: "Long turn" }] };
   await host.run(makeCommand(actor, hostId, "t_live", "message", mp1), mp1, false, () => {}, actor);
   const agent1 = dsh.agents.get(bound1.sessionId);
-  agent1.startTurn();
+  const turn1 = agent1.startTurn();
   assert.equal(agent1.status, "running");
 
   // Simulate disconnect (pollAge >= leaseWindowMs) AND malicious wall-clock rollback (-1 hour!).
@@ -849,10 +849,11 @@ test("Plan 1 CordisTaskHost: U2 monotonic lease stops agent on disconnect, ignor
   monoMs += 70; // monotonic deadline exceeded!
   const ren = await host.renewLeases();
   assert.deepEqual(ren.expired, [bound1.sessionId]);
-  assert.equal(agent1.status, "idle");
-  assert.equal(agent1.cancelCalls.length, 1);
-  // R2 N-8: targeted inbox removal first, then cancel keeps the owner's unrelated queued prompts.
-  assert.equal(agent1.cancelCalls[0].options.keepInbox, true);
+  assert.equal(agent1.status, "running");
+  assert.equal(agent1.cancelCalls.length, 0);
+  assert.equal(host.stopUndeliveredRecords()[0].cause, "expired");
+  agent1.finishTurn(turn1, { kind: "completed" });
+  await host.reconcileGrants();
 
   // 3) P1-4: completed idle multi-turn session is NOT killed by renewLeases() when control plane disconnects.
   pollAge = 0;
@@ -875,15 +876,16 @@ test("Plan 1 CordisTaskHost: U2 monotonic lease stops agent on disconnect, ignor
   const acc2b = await host.run(makeCommand(actor, hostId, "t_idle", "message", mp2b, 2), mp2b, false, () => {}, actor);
   assert.equal(acc2b?.phase, "accepted");
 
-  // 4) Transient cancel failure during reconcileGrants queues retry and succeeds on next tick.
+  // Retry a failed durability flush without misreporting a successful stop.
   agent2.startTurn();
-  dsh.setCancelFails(1);
+  dsh.setFlushFails(1);
   grantEpoch = 11;
   const firstWithdraw = await host.reconcileGrants();
   assert.equal(firstWithdraw.failed.length, 1);
   assert.deepEqual(host.pendingWithdrawalSessions(), [bound2.sessionId]);
   const retryWithdraw = await host.reconcileGrants();
-  assert.deepEqual(retryWithdraw.confirmed, [bound2.sessionId]);
+  assert.deepEqual(retryWithdraw.confirmed, []);
+  assert.equal(agent2.cancelCalls.length, 0);
   assert.deepEqual(host.pendingWithdrawalSessions(), []);
 });
 
@@ -1090,7 +1092,8 @@ test("R1 regression P0-1 (R11): untrusted clock / unready authority defers recov
   // The execution lease is the backstop: once its monotonic deadline passes, the Bot turn is stopped and expired.
   h2["leases"].get(bound2.sessionId).deadlineMono = 0;
   await h2["onLeaseExpired"](bound2.sessionId);
-  assert.equal(agent2.status, "idle");
+  assert.equal(agent2.status, "running");
+  assert.equal(agent2.cancelCalls.length, 0);
   assert.equal(h2.db.prepare("SELECT reason FROM cordis_task_tombstones WHERE session_id=?").get(bound2.sessionId)?.reason, "expired");
 });
 
@@ -1197,7 +1200,7 @@ test("R1 regression P0-3: bind() flushes lazy session to disk before returning b
   assert.equal(await h2.run(bindCmd, undefined, true, () => {}, actor), null);
 });
 
-test("R1 regression P1-1 & P1-2: cold revoke avoids session/not-found, live revoke awaits whenIdle before flush, hung prompt aborts concurrently without head-of-line blocking", async t => {
+test("R1 regression P1-1 & P1-2: cold revoke avoids session/not-found, live revoke flushes without cancellation, hung prompt aborts concurrently without head-of-line blocking", async t => {
   const dir = mkdtempSync(join(tmpdir(), "cordis-p1-12-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const dsh = createCordisFixture();
@@ -1256,10 +1259,11 @@ test("R1 regression P1-1 & P1-2: cold revoke avoids session/not-found, live revo
   grantEpoch = 6;
   const started = Date.now();
   const recPromise = host.reconcileGrants();
-  // Session B (live, not hung) is stopped promptly while A's prompt() is still hung.
-  for (let i = 0; i < 100 && agentB.status !== "idle"; i++) await new Promise(r => setTimeout(r, 10));
+  // Session B records the failed stop while A remains hung.
+  for (let i = 0; i < 100 && !host.stopDiagnostics().some(r => r.sessionId === bB.sessionId && r.attempts); i++) await new Promise(r => setTimeout(r, 10));
   const elapsedB = Date.now() - started;
-  assert.equal(agentB.status, "idle");
+  assert.equal(agentB.status, "running");
+  assert.ok(host.stopDiagnostics().some(r => r.sessionId === bB.sessionId && r.attempts));
   assert.ok(elapsedB < 2_000, `Session B must not be head-of-line blocked by hung Session A, got ${elapsedB}ms`);
   // Session A's withdrawal tombstone is already durable even though its prompt() has not returned.
   assert.equal(host.db.prepare("SELECT reason FROM cordis_task_tombstones WHERE session_id=?").get(bA.sessionId)?.reason, "withdrawn");
@@ -1274,8 +1278,8 @@ test("R1 regression P1-1 & P1-2: cold revoke avoids session/not-found, live revo
   assert.deepEqual(rec.failed, []);
   assert.deepEqual(host.retryErrors, []);
   assert.equal(dsh.cancelControllerCalls.length, 0, "cold session must not invoke sessionController.cancel()");
-  // P1-1: verify whenIdle() completed BEFORE durability flush!
-  assert.deepEqual(dsh.disk.get(bB.sessionId).flushOrder.slice(-2), ["whenIdle", "flush"]);
+  assert.equal(agentB.cancelCalls.length, 0);
+  assert.equal(dsh.disk.get(bB.sessionId).flushOrder.at(-1), "flush");
 });
 
 test("R1 regression P1-3, P1-4 & P2-1: real DSH projections title & page({address}) fallback, digest-only auth parity, bounded retryErrors", async t => {
@@ -1346,11 +1350,11 @@ test("R1 regression P1-3, P1-4 & P2-1: real DSH projections title & page({addres
   // P2-1: retryErrors ring buffer is capped at 200 entries even after 220 failures.
   const bp2 = { scope: actor, grantId: "g", actions: ["inspect"], contextId: "b2", contextDigest: sha("b2"), expiresAt: nowMs + 120_000, target: { ...coordinates, hostId, workspaceId: "ws_1", grantEpoch } };
   const b2 = await host.run(makeCommand(actor, hostId, "t_err", "bind", bp2), bp2, false, () => {}, actor);
-  // N5-3 (R11): only a running Bot turn is cancelled, so start one to exercise the failing cancel path.
+  // A failed flush leaves the withdrawal pending.
   const mp2 = { ...bp2, contextId: "m_err", contextDigest: sha("m_err"), target: { ...bp2.target, sessionId: b2.sessionId }, messages: [{ text: "bot turn" }] };
   await host.run(makeCommand(actor, hostId, "t_err", "message", mp2), mp2, false, () => {}, actor);
   dsh.agents.get(b2.sessionId).startTurn();
-  dsh.setCancelFails(220);
+  dsh.setFlushFails(220);
   grantEpoch = 4;
   for (let i = 0; i < 220; i++) await host.reconcileGrants();
   assert.equal(host.retryErrors.length, 200);
@@ -1405,7 +1409,8 @@ test("R9 regression: lease expiry whose stop path rejects (flush on a closed DSH
   for (let i = 0; i < 40 && !errors.some(e => e.phase === "lease-expire"); i++) await new Promise(r => setTimeout(r, 10));
   await new Promise(resolve => setTimeout(resolve, 20));
   assert.ok(errors.some(e => e.phase === "lease-expire" && e.name === "SessionHandleClosedError"), JSON.stringify(errors));
-  assert.equal(agent.status, "idle");
+  assert.equal(agent.status, "running");
+  assert.equal(agent.cancelCalls.length, 0);
   assert.deepEqual(host.pendingWithdrawalSessions(), [bound.sessionId]);
   assert.deepEqual(unhandled.map(r => r?.name ?? String(r)), []);
 });

@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import { TaskJournal, type TaskCommand, type TaskReceipt } from "@dsh-mobile/protocol/task-journal";
+import { TaskJournal, type BindChannel, type BindProof, type TaskCommand, type TaskReceipt } from "@dsh-mobile/protocol/task-journal";
 import type { BotDshRequestScope } from "./bot-dsh-transport.ts";
 import { type TaskAction } from "./task-host.ts";
 import type { TaskResource, TaskResourceClaims, TaskResourceConflict } from "./task-resource-claims.ts";
@@ -204,7 +204,7 @@ export interface CordisResourceClaimRecord {
     reason?: string;
 }
 /**
- * T4 diagnostic: a managed root whose stop was needed but not delivered, because the host has no atomic stop of the
+ * Compatibility view of a root whose stop was needed but not delivered, because the host has no atomic stop of the
  * original turn. Nothing was sent to DSH; the claim stays held. Cleared once the original Bot turn is proven ended.
  */
 export interface CordisStopUndeliveredRecord {
@@ -336,8 +336,6 @@ export declare class CordisTaskHost {
     private readonly leases;
     private readonly inFlightSubmits;
     private readonly pendingWithdrawals;
-    /** T4: managed roots whose needed stop was not delivered (in memory; every stop path recomputes it). */
-    private readonly stopUndelivered;
     /** Roots that recovery could not process yet (`no-persistence`, `already-owned`) and retries with backoff (R2 N-9 / R3 N3-2). */
     private readonly unrecoveredRoots;
     private unrecoveredRetryAt;
@@ -400,7 +398,6 @@ export declare class CordisTaskHost {
     private refusal;
     private acquireClaim;
     private reconcileAcquiringClaims;
-    /** Record that the original run of one command (or every Bot run of a stopped session) is proven finished. */
     private markClaimsReleasable;
     /**
      * Try to release releasable claims. The ledger still requires the trusted probe to report the exact run `stopped`
@@ -409,8 +406,6 @@ export declare class CordisTaskHost {
     private releaseClaims;
     /** A terminal trace was observed for this exact command. */
     private claimSettled;
-    /** A stop of this tombstoned or stopped session completed. */
-    private claimStopConfirmed;
     /**
      * Periodic claim retry: resolve crash leftovers, run the stop path once more for held claims of stopped sessions,
      * then retry every releasable claim. Never releases on its own; the probe decides.
@@ -431,17 +426,11 @@ export declare class CordisTaskHost {
     /** The grant epoch this session was authorized under (root first, then binding). */
     private expectedEpoch;
     /**
-     * Tombstone a root in SQLite and cancel any live DSH Agent / pending inbox items.
+     * Freeze the root and remove only its queued Bot inputs.
      * Safe to invoke both before delivery (pre-delivery tombstone) and during an active turn.
      */
     private terminateSessionUnlocked;
-    /**
-     * N5-3: true unless every open Bot op is terminal or still queued in the session log. Missing or corrupted traces and
-     * an unreadable log count as running, so a Bot turn is never left running (fail-closed toward stopping Bot work).
-     */
-    private latestBotTurnRunning;
-    /** T4: remember that a managed root needed a stop that was not sent. Reported once per change of the open set. */
-    private recordStopUndelivered;
+    private originalEnded;
     private stopLiveSession;
     /**
      * R11: while recovery is deferred by a fence, a Bot turn that survived a Bridge restart in the same DSH process would
@@ -458,7 +447,7 @@ export declare class CordisTaskHost {
     recover(): Promise<CordisRecoveryEntry[]>;
     /**
      * Reconcile all tracked roots and bindings against current applied grants.
-     * Immediately writes tombstones and aborts in-flight submits before concurrently canceling live DSH Agents (P1-2).
+     * Immediately writes tombstones and aborts in-flight submits before checking live DSH Agents (P1-2).
      */
     reconcileGrants(): Promise<{
         confirmed: string[];
@@ -498,6 +487,8 @@ export declare class CordisTaskHost {
     private workspaceRunning;
     private verifyEnvironment;
     private adapter;
+    /** Negotiated binding adapter. The public transport does not advertise or route this capability. */
+    runNegotiatedBind(command: TaskCommand, payload: unknown, statusOnly: boolean, recheck: () => void, actor: Readonly<Record<string, unknown>>, channel: BindChannel): Promise<TaskReceipt | BindProof | null>;
     /** `BridgeTaskCommands.run` entry point for `/mobile/bot-v2`. */
     run(command: TaskCommand, payload: unknown, statusOnly: boolean, recheck: () => void, actor?: Readonly<Record<string, unknown>>): Promise<TaskReceipt | null>;
     /**
@@ -532,7 +523,22 @@ export declare class CordisTaskHost {
     sessionsForActor(actor: Readonly<Record<string, unknown>>): string[];
     /** Pending unconfirmed withdrawal session IDs (diagnostics & tests). */
     pendingWithdrawalSessions(): string[];
-    /** T4: managed roots whose needed stop was not delivered, oldest first (diagnostics & tests). */
+    /** Trusted local inspection only. RPC status continues to require the original authorization. */
+    stopDiagnostics(): {
+        possiblyRunning: boolean;
+        descendantsUnknown: boolean;
+        releaseReady: boolean;
+        released: boolean;
+        commandId: string;
+        requestId: string;
+        taskId: string;
+        hostId: string;
+        sessionId: string;
+        cause: string;
+        firstAt: number;
+        lastAt: number;
+        attempts: number;
+    }[];
     stopUndeliveredRecords(): CordisStopUndeliveredRecord[];
     /** Roots recovery skipped (`no-persistence`, `already-owned`) and keeps retrying (diagnostics & tests). */
     unrecoveredRootSessions(): string[];

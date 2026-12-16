@@ -2,8 +2,8 @@ import { TaskQueue, type QueueResult, type QueueSources, type TaskQueueRequest }
 export { parseTaskQueueRequest, type TaskQueueRequest } from './task-queue.ts';
 import type { DatabaseSync } from "node:sqlite";
 import { type BotTaskQueueItemResponse, type BotTaskQueueItemView, type BotTaskQueueListResponse, type BotTaskQueueState, type BotTaskQueueSubmitResponse, type BotTaskBusinessState, type BotTaskCommandPhase, type BotTaskContextReadResponse, type BotTaskEventKind, type BotTaskEventsResponse, type BotTaskFileRefView, type BotTaskGetResponse, type BotTaskListResponse, type BotTaskPendingHintView } from "@dsh-mobile/protocol";
-import { type TaskCommand, type TaskReceipt } from '@dsh-mobile/protocol/task-journal';
-import { type TaskStatusRef } from './task-command.ts';
+import { type BindChannel, type TaskCommand, type TaskReceipt } from '@dsh-mobile/protocol/task-journal';
+import { type TaskStatusRef, type TaskResult } from './task-command.ts';
 import { type TaskAction, type TaskCandidate, type TaskMessage, type TaskScope, type TaskSources } from "./task-context.ts";
 export type { TaskAction, TaskCandidate, TaskFilter, TaskMessage, TaskScope, TaskSources } from "./task-context.ts";
 export interface TaskViewHostInfo {
@@ -163,7 +163,8 @@ export declare class TaskService {
     private checkSnapshot;
     private checkGrantSnapshot;
     checkCurrentGrant(scope: TaskScope, grant: TaskAuthority, command: TaskCommand): string | undefined;
-    duringFirstCall(scope: TaskScope, grant: TaskAuthority, command: TaskCommand, token: string, run: () => Promise<TaskReceipt | null>): Promise<TaskReceipt>;
+    private bindResult;
+    duringFirstCall(scope: TaskScope, grant: TaskAuthority, command: TaskCommand, token: string, run: () => Promise<TaskReceipt | null>, channel?: BindChannel): Promise<TaskResult>;
     duringStatusCheck(scope: TaskScope, command: TaskCommand, token: string, run: () => Promise<boolean | undefined>): Promise<void>;
     private finishCheck;
     private acceptedCount;
@@ -216,9 +217,10 @@ export declare class TaskService {
         command: TaskCommand;
         receipt: TaskReceipt;
         check: () => void;
+        grantEpoch: number;
         token: string | undefined;
     }>;
-    recordStatus(input: TaskScope, ref: TaskStatusRef, sources: TaskSources, token: string, reply: TaskReceipt): Promise<{
+    recordStatus(input: TaskScope, ref: TaskStatusRef, sources: TaskSources, token: string, reply: TaskReceipt, channel?: BindChannel): Promise<{
         receipt: TaskReceipt;
         verifySnapshot: () => void;
     } | undefined>;

@@ -122,6 +122,23 @@ export function createTaskResourceInventory(options) {
             const entry = entries()?.get(workspaceId);
             return (entry && resolve(entry)) ?? null;
         },
+        matches(claim, target) {
+            try {
+                const entry = entries()?.get(target.workspaceId);
+                if (!entry || entry.revision !== target.mapRevision)
+                    return false;
+                const workspace = options.workspaceRegistry()?.get(entry.workspaceId);
+                if (workspace?.id !== entry.workspaceId || !workspace.sessionIds.includes(target.sessionId))
+                    return false;
+                const resources = resolve(entry);
+                const keys = resources && canonicalKeys(resources);
+                const held = canonicalKeys(claim.resources);
+                return !!keys && !!held && keys.length === held.length && keys.every((key, i) => key === held[i]);
+            }
+            catch {
+                return false;
+            }
+        },
         inventory(claim) {
             const held = canonicalKeys(claim.resources);
             const map = entries();
@@ -234,9 +251,14 @@ export function createInProcessDshObserver(options) {
             if (!record || !agents)
                 return "unknown";
             const agent = agents.get(record.sessionId);
-            // No live agent in this process: only the host's settled record says DSH no longer runs it.
             if (!agent)
-                return record.settled === true ? "ended" : "unknown";
+                return "unknown";
+            const workspaces = options.workspaceRegistry()?.list().filter(w => w.sessionIds.includes(record.sessionId));
+            const directories = claim.resources.filter(r => r.kind === "directory");
+            const identity = workspaces?.length === 1 && directoryIdentity(workspaces[0].path);
+            if (!identity || directories.length !== 1 || !("path" in directories[0])
+                || directoryIdentity(directories[0].path) !== identity)
+                return "unknown";
             if ([...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(m => fromRun(m, claim.ownerRunId)))
                 return "running";
             const events = agent.session.snapshotEvents?.(0);
@@ -249,7 +271,9 @@ export function createInProcessDshObserver(options) {
             });
             if (!seen)
                 return "notStarted";
-            return agent.status === "idle" ? "ended" : "running";
+            if (agent.status !== "idle")
+                return "running";
+            return record.settled === true ? "ended" : "unknown";
         },
     };
 }

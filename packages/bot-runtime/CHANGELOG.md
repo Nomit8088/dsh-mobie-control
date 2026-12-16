@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 独立命令适配器核验绑定创建前拒绝证据。缺少双方协商或无法核实原命令时保持未知，仅允许授权查证。
+
 - 收紧主话题派发、命令查证和拒绝后续发。增加独立附件引用适配器和[停写恢复点](../../deploy/bot-runtime/README.md#节点停写恢复点)，附件输入未接入生产。
 
 - 修复 P7 跨空间转移：仅在 `check()` 提交点成功并记录 `unknown → written` 后报写入成功，未过提交点转 `invalidated`；修复 P6 共享知识副本目录正文与 commit 错配，查询前后核对当前 published commit，不一致抛 `knowledge/unverified`。

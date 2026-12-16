@@ -79,13 +79,67 @@ export declare function bindRefusalProof(ctx: BindRefusalContext, decision: {
 /** Compare authenticated replies with the original intent and all prior terminal observations.
  * The digest binds fields, it cannot attest to host behavior or authorize a retry. */
 export declare function verifyBindRefusal(ctx: BindRefusalContext, reply: unknown, prior: readonly unknown[]): "unknown" | "refused";
+export declare const BIND_REFUSAL_VERSION = "task.bindRefusal/v1";
+export interface BindChannel {
+    readonly authenticated: true;
+    readonly hostVersion: typeof BIND_REFUSAL_VERSION;
+    readonly nodeVersion: typeof BIND_REFUSAL_VERSION;
+}
+export declare function negotiatedBind(channel?: BindChannel): channel is BindChannel;
+declare function makeProof(c: TaskCommand, requestId: string, targetDigest: string, sourceSeq: number, refusal: TaskRefusal): {
+    refusalDigest: string;
+    taskId: string;
+    commandId: string;
+    requestId: string;
+    sessionId: string;
+    targetDigest: string;
+    payloadDigest: string;
+    phase: "cancelled";
+    stage: "refused-before-create";
+    sourceSeq: number;
+    refusal: TaskRefusal;
+};
+export type BindProof = ReturnType<typeof makeProof>;
+/** Wire integrity only. The consumer must also verify the local intent and prior decisions. */
+export declare function isBindCandidate(c: TaskCommand, value: unknown, channel?: BindChannel): value is BindProof;
+type BindIntent = {
+    channel: BindChannel;
+    payload: unknown;
+    side: 'host' | 'node';
+};
+/** Only digests and immutable coordinates survive. The host never needs to reload a lease or message. */
+declare class BindDecisions {
+    private readonly fresh;
+    private readonly db;
+    constructor(db: DatabaseSync);
+    pending(c: TaskCommand, id: string, intent: BindIntent): void;
+    private read;
+    private change;
+    decide(c: TaskCommand, id: string, outcome: TaskRefusal | 'creating'): outcome is "creating";
+    proof(c: TaskCommand, id: string, channel?: BindChannel): BindProof | null;
+    observe(c: TaskCommand, id: string, payload: unknown, channel: BindChannel | undefined, reply: unknown): {
+        refusalDigest: string;
+        taskId: string;
+        commandId: string;
+        requestId: string;
+        sessionId: string;
+        targetDigest: string;
+        payloadDigest: string;
+        phase: "cancelled";
+        stage: "refused-before-create";
+        sourceSeq: number;
+        refusal: TaskRefusal;
+    } | undefined;
+    beforeBound(c: TaskCommand, id: string): void;
+}
 /** A newly inserted intent is the only token to attempt an external effect. A crash consumes it too. */
 export declare class TaskJournal {
+    readonly bindDecisions: BindDecisions;
     private readonly db;
     constructor(db: DatabaseSync);
     private readRow;
     status(c: TaskCommand): TaskReceipt | undefined;
-    begin(c: TaskCommand, check?: () => void): {
+    begin(c: TaskCommand, check?: () => void, bind?: BindIntent): {
         fresh: boolean;
         receipt: TaskReceipt;
     };
@@ -126,3 +180,4 @@ export declare function contextParts(taskId: string, contextId: string, payload:
         partCount: number;
     }[];
 };
+export {};

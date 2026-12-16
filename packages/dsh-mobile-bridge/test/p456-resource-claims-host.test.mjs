@@ -480,17 +480,17 @@ test("P5 host claims: prompt failure keeps the claim until a confirmed stop and 
   await env.host.reconcileGrants();
   assert.equal(env.record(m).state, "held");
 
-  // The execution lease expires: the host stops the session. The probe cannot see the run (unknown) -> retained.
+  // Expiry alone cannot establish whether the prompt started.
   await delay(400);
   assert.equal(env.host.activeLeaseCount, 0);
-  assert.equal(env.record(m).releasable, true);
+  assert.equal(env.record(m).releasable, false);
   assert.equal(env.record(m).state, "held");
-  assert.equal(JSON.parse(env.record(m).reason).reason, "ownerRun");
-  // The trusted host observer proves the run stopped; the next retry releases.
+  assert.equal(env.host.stopDiagnostics()[0].possiblyRunning, true);
+  // A stopped probe cannot replace the absent original trace.
   ctl.overrides.set(env.record(m).requestId, "stopped");
   await env.host.reconcileGrants();
-  assert.equal(env.record(m).state, "released");
-  assert.deepEqual(env.ledger.active(), []);
+  assert.equal(env.record(m).state, "held");
+  assert.equal(env.ledger.active().length, 1);
 
   // Contrast: the op row write fails after the claim -> prompt never invoked -> releasable at once (probe still gates).
   const s2 = await env.bind("ws_other", "task_2");
@@ -552,7 +552,7 @@ test("P5 host claims: revoked authorization refuses before acquire; revocation d
   assert.deepEqual(env.ledger.active(), []);
 });
 
-test("P5 host claims: a crash leaves the claim durable; reopen and recovery never release it; only the probe's stopped does", async t => {
+test("P5 host claims: synthetic interrupted closure and stopped probe cannot prove the original turn ended", async t => {
   const tree = makeTree(t);
   const state = { nowMs: 1_700_000_000_000, grantEpoch: 3 };
   const dsh = createDsh(["ws_wt1", "ws_wt2"]);
@@ -592,7 +592,7 @@ test("P5 host claims: a crash leaves the claim durable; reopen and recovery neve
 
   // Evidence sees the interrupted (failed) trace, but the probe still cannot prove the run stopped.
   assert.equal((await second.status(m))?.phase, "failed");
-  assert.deepEqual([second.record(m).state, second.record(m).releasable], ["held", true]);
+  assert.deepEqual([second.record(m).state, second.record(m).releasable], ["held", false]);
   for (const run of ["running", "unknown"]) {
     ctl.overrides.set(requestId, run);
     await second.host.reconcileGrants();
@@ -600,10 +600,10 @@ test("P5 host claims: a crash leaves the claim durable; reopen and recovery neve
   }
   ctl.overrides.set(requestId, "stopped");
   await second.host.reconcileGrants();
-  assert.equal(second.record(m).state, "released");
-  assert.deepEqual(second.ledger.active(), []);
+  assert.equal(second.record(m).state, "held");
+  assert.deepEqual(second.ledger.active().map(c => c.claimId), [claimId]);
   const ok = second.message("ws_wt2", s2, "ctx_after", { taskId: "task_2" });
-  assert.equal((await second.submit(ok))?.phase, "accepted");
+  await assertRefused(second, ok, { state: "waiting", reason: "claim", kind: "databaseFile" }, snapshot(second));
 });
 
 test("P5 host claims: a crash between ledger commit and host record is matched on restart and never looks empty", async t => {

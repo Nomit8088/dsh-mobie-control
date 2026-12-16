@@ -31,6 +31,12 @@ export interface TaskResourceInventory {
     resourcesFor: CordisTaskResourceClaims["resourcesFor"];
     /** Current map entry of a workspace still at the same directory, without any session. `null` when unknown. */
     workspaceResources(workspaceId: string): readonly TaskResource[] | null;
+    /** Require the original session and map revision. An alias cannot stand in for a missing workspace. */
+    matches(claim: TaskResourceClaim, target: {
+        workspaceId: string;
+        sessionId: string;
+        mapRevision: number;
+    }): boolean;
     /** `complete` only when the claim is exactly the current map entry of a workspace still at the same directory. */
     inventory(claim: TaskResourceClaim): "complete" | "unknown";
 }

@@ -1,11 +1,6 @@
 /**
- * Plan 1 real host adapter inside `@dsh-mobile/bridge` (decisions D7–D9). R11 simplifies the temporary authority
- * fence (no active stop; the execution lease bounds live Bot work) and cancels only the Bot's own running turn (N5-3).
- * T4: with `resourceClaims` the host never calls `agent.cancel` or `sessionController.cancel` on its own. DSH
- * 0.2.2-rc.4 has no atomic stop of one exact turn, so a still-running Bot turn of a managed root stays frozen with its
- * claim held and is recorded as stop-undelivered until its own trace ends.
- *
- *
+ * Automatic stops freeze the root and remove only known Bot input. Neither session-level
+ * cancel API selects an exact turn. Even a live snapshot can lag the owner's next turn.
  * - Zero DeepSeek Harness source modifications; operates solely on public Cordis
  *   APIs shipped in DSH 0.2.2-rc.4 (`ctx.sessionController`, `ctx.sessions`,
  *   `ctx.agents`, `ctx.sessionPersistence`, `ctx.workspaceRegistry`) while
@@ -21,12 +16,12 @@
  *     recovery native `interrupted` turn closers (with per-root error isolation;
  *     withdrawn/expired roots never write to session logs);
  *   - U2 35 s monotonic execution lease anchored to `PlatformPlane.controlPollAgeMs`
- *     with autonomous disconnect stop, live `agent.inbox.remove`/`agent.cancel` +
- *     `whenIdle()` drain, pre-delivery tombstones, and 1 s withdrawal retry.
+ *     with durable tombstones and per-command stop diagnostics.
  */
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import { installStopDiagnostics, rememberStop, stopDiagnostics } from "./task-stop-diagnostics.js";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { BridgeError } from "@dsh-mobile/protocol";
@@ -45,7 +40,6 @@ const VALID_TOKEN = /^[\w.:@+-]{1,256}$/;
 const UNSAFE_TITLE = /(?:^|\s)(?:\/|[a-z]:[\\/]|\\\\)|[\x00-\x1f]/iu;
 const TERMINAL_PHASES = new Set(["completed", "failed", "cancelled"]);
 const MAX_DIAGNOSTIC_ERRORS = 200;
-const CANCEL_IDLE_DRAIN_MS = 3_000;
 /** Retry schedule for roots recovery had to skip (R3 N3-2): exponential backoff capped at 5 minutes. */
 const UNRECOVERED_RETRY_INITIAL_MS = 5_000;
 const UNRECOVERED_RETRY_MAX_MS = 300_000;
@@ -119,12 +113,6 @@ function isAlreadyOwnedError(error) {
     const code = typeof rec.code === "string" ? rec.code : "";
     const msg = typeof rec.message === "string" ? rec.message : "";
     return name === "SessionAlreadyOwnedError" || code === "SESSION_ALREADY_OWNED" || /already owned/iu.test(msg);
-}
-function isSessionNotFoundError(error) {
-    if (!error || typeof error !== "object")
-        return false;
-    const rec = error;
-    return rec.code === "session/not-found" || (typeof rec.message === "string" && /session\/not-found|not found/iu.test(rec.message));
 }
 /**
  * Pure TypeScript equivalent of `@deepseek-ai/dsh-session/repair`'s `interruptedTurnClosers`.
@@ -402,8 +390,6 @@ export class CordisTaskHost {
     leases = new Map();
     inFlightSubmits = new Map();
     pendingWithdrawals = new Set();
-    /** T4: managed roots whose needed stop was not delivered (in memory; every stop path recomputes it). */
-    stopUndelivered = new Map();
     /** Roots that recovery could not process yet (`no-persistence`, `already-owned`) and retries with backoff (R2 N-9 / R3 N3-2). */
     unrecoveredRoots = new Set();
     unrecoveredRetryAt = 0;
@@ -511,6 +497,18 @@ export class CordisTaskHost {
           updated_at INTEGER NOT NULL
         ) STRICT;
       `);
+        }
+        installStopDiagnostics(this.db);
+        // Pre-T6 tombstones may have outlived the in-memory diagnostic.
+        const legacy = this.db.prepare(`SELECT DISTINCT t.session_id, t.reason, t.created_at FROM cordis_task_tombstones t
+      JOIN cordis_task_ops o USING(session_id) LEFT JOIN cordis_task_stops s USING(command_id)
+      WHERE o.closed=0 AND s.command_id IS NULL`).all();
+        for (const row of legacy)
+            rememberStop(this.db, options.hostId, String(row.session_id), String(row.reason), Number(row.created_at), !!options.resourceClaims);
+        if (options.resourceClaims) {
+            // A legacy release bit may have been set by absence of an agent. Re-prove started runs.
+            this.db.exec(`UPDATE cordis_task_claims SET releasable=0 WHERE state='held' AND releasable=1
+        AND command_id IN (SELECT command_id FROM cordis_task_ops)`);
         }
         this.journal = new TaskJournal(this.db);
         this.disposeQuestionGuard = options.tools?.guard?.(({ name, agent }) => {
@@ -693,6 +691,8 @@ export class CordisTaskHost {
     }
     async readSessionEvents(sessionId) {
         const liveSession = this.options.sessions?.()?.get(sessionId) ?? this.options.agents?.()?.get(sessionId)?.session;
+        if (liveSession && liveSession.id !== sessionId)
+            return null;
         if (liveSession?.snapshotEvents) {
             return {
                 events: liveSession.snapshotEvents(0),
@@ -704,6 +704,8 @@ export class CordisTaskHost {
             let handle;
             try {
                 handle = await persistence.open(sessionId, "read");
+                if (handle.id !== sessionId || (handle.header?.id && handle.header.id !== sessionId))
+                    return null;
                 const slice = await handle.read(0);
                 return { events: slice.events, inheritedEventCount: handle.inheritedEventCount ?? 0 };
             }
@@ -972,20 +974,11 @@ export class CordisTaskHost {
             });
         }
     }
-    /** Record that the original run of one command (or every Bot run of a stopped session) is proven finished. */
     markClaimsReleasable(sessionId, commandId) {
         if (!this.options.resourceClaims || !this.isDbOpen())
             return;
-        transaction(this.db, () => {
-            if (commandId === undefined) {
-                this.db.prepare("UPDATE cordis_task_claims SET releasable=1, updated_at=? WHERE session_id=? AND state='held' AND releasable=0")
-                    .run(this.diagnosticNow(), sessionId);
-            }
-            else {
-                this.db.prepare("UPDATE cordis_task_claims SET releasable=1, updated_at=? WHERE command_id=? AND session_id=? AND state='held' AND releasable=0")
-                    .run(this.diagnosticNow(), commandId, sessionId);
-            }
-        });
+        this.db.prepare("UPDATE cordis_task_claims SET releasable=1, updated_at=? WHERE command_id=? AND session_id=? AND state='held' AND releasable=0")
+            .run(this.diagnosticNow(), commandId, sessionId);
     }
     /**
      * Try to release releasable claims. The ledger still requires the trusted probe to report the exact run `stopped`
@@ -1031,6 +1024,8 @@ export class CordisTaskHost {
                 return;
             transaction(this.db, () => {
                 if (result.state === "released") {
+                    this.db.prepare("UPDATE cordis_task_stops SET released=1 WHERE command_id=? AND request_id=? AND ended=1")
+                        .run(String(row.command_id), String(row.request_id));
                     this.db.prepare("UPDATE cordis_task_claims SET state='released', reason=NULL, updated_at=? WHERE command_id=? AND state='held'")
                         .run(this.diagnosticNow(), String(row.command_id));
                 }
@@ -1054,52 +1049,36 @@ export class CordisTaskHost {
             this.options.onError?.("claim-release", sessionId, error);
         }
     }
-    /** A stop of this tombstoned or stopped session completed. */
-    claimStopConfirmed(sessionId) {
-        if (!this.options.resourceClaims || !this.isDbOpen())
-            return;
-        try {
-            if (!this.getTombstone(sessionId) && !this.rootStoppedReason(this.getRoot(sessionId)))
-                return;
-            this.markClaimsReleasable(sessionId);
-            this.releaseClaims(sessionId);
-        }
-        catch (error) {
-            this.options.onError?.("claim-release", sessionId, error);
-        }
-    }
     /**
      * Periodic claim retry: resolve crash leftovers, run the stop path once more for held claims of stopped sessions,
      * then retry every releasable claim. Never releases on its own; the probe decides.
      */
     async settleClaims() {
-        if (!this.options.resourceClaims || !this.isDbOpen())
+        if (!this.isDbOpen())
             return;
         try {
+            const pending = this.db.prepare("SELECT DISTINCT session_id FROM cordis_task_stops WHERE ended=0 AND host_id=?").all(this.options.hostId);
+            for (const row of pending) {
+                const id = String(row.session_id);
+                if (this.pendingWithdrawals.has(id))
+                    continue;
+                await this.withSessionLock(id, () => this.stopLiveSession(id)).catch(error => this.options.onError?.("claim-stop", id, error));
+            }
+            if (!this.options.resourceClaims || !this.isDbOpen())
+                return;
             this.reconcileAcquiringClaims();
             // A crash may separate op closure from recording the release permission. Re-read the
             // original trace instead of treating a bare closed bit as proof of termination.
             const closed = this.db.prepare(`SELECT o.* FROM cordis_task_ops o JOIN cordis_task_claims c
-        USING(command_id,request_id,session_id) WHERE c.state='held' AND c.releasable=0 AND o.closed=1`).all();
+        USING(command_id,request_id,session_id) WHERE c.state='held' AND c.releasable=0 AND (o.closed=1 OR EXISTS(
+          SELECT 1 FROM cordis_task_stops s WHERE s.command_id=o.command_id AND s.host_id=? AND s.ended=1))`).all(this.options.hostId);
             for (const op of closed) {
                 const snap = await this.readSessionEvents(op.session_id);
                 if (!this.isDbOpen())
                     return;
-                if (snap && TERMINAL_PHASES.has(inspectCordisTaskEvents(snap.events, op.request_id, op.text_digest, snap.inheritedEventCount).status)) {
+                if (snap && this.originalEnded(op, snap.events, snap.inheritedEventCount)) {
                     this.markClaimsReleasable(op.session_id, op.command_id);
                 }
-            }
-            const stopped = this.db.prepare(`SELECT DISTINCT c.session_id FROM cordis_task_claims c LEFT JOIN cordis_task_roots r ON r.session_id=c.session_id
-         WHERE c.state='held' AND c.releasable=0 AND (
-           EXISTS(SELECT 1 FROM cordis_task_tombstones t WHERE t.session_id=c.session_id)
-           OR r.withdrawn=1 OR r.expired=1 OR r.failed=1)`).all();
-            for (const { session_id: sessionId } of stopped) {
-                await this.withSessionLock(sessionId, async () => {
-                    if (!this.isDbOpen())
-                        return;
-                    if (await this.stopLiveSession(sessionId) !== "undelivered")
-                        this.claimStopConfirmed(sessionId);
-                }).catch(error => this.options.onError?.("claim-stop", sessionId, error));
             }
             this.releaseClaims();
         }
@@ -1129,19 +1108,14 @@ export class CordisTaskHost {
         const latest = ops[0];
         if (latest.closed === 1)
             return true;
-        const journalPhase = this.db.prepare("SELECT json_extract(receipt,'$.phase') AS phase FROM task_commands WHERE command_id=?").get(latest.command_id)?.phase;
-        if (journalPhase && TERMINAL_PHASES.has(journalPhase)) {
-            this.markOpClosedIfOpen(sessionId, latest.command_id);
-            this.claimSettled(sessionId, latest.command_id);
-            return true;
-        }
         const snapshot = await this.readSessionEvents(sessionId);
         if (!snapshot)
             return false;
         const trace = inspectCordisTaskEvents(snapshot.events, latest.request_id, latest.text_digest, snapshot.inheritedEventCount);
         if (TERMINAL_PHASES.has(trace.status)) {
             this.markOpClosedIfOpen(sessionId, latest.command_id);
-            this.claimSettled(sessionId, latest.command_id);
+            if (this.originalEnded(latest, snapshot.events, snapshot.inheritedEventCount))
+                this.claimSettled(sessionId, latest.command_id);
             return true;
         }
         return false;
@@ -1159,6 +1133,7 @@ export class CordisTaskHost {
             return;
         transaction(this.db, () => {
             this.db.prepare("INSERT INTO cordis_task_tombstones(session_id,account_id,node_id,reason,created_at) VALUES(?,?,?,?,?) ON CONFLICT(session_id) DO NOTHING").run(sessionId, accountId, nodeId, reason, this.diagnosticNow());
+            rememberStop(this.db, this.options.hostId, sessionId, reason, this.diagnosticNow(), !!this.options.resourceClaims);
             if (reason === "expired") {
                 this.db.prepare("UPDATE cordis_task_roots SET expired=1, withdrawn=1, lease_expires=NULL, interrupted=coalesce(interrupted,'expired') WHERE session_id=?").run(sessionId);
             }
@@ -1215,7 +1190,7 @@ export class CordisTaskHost {
         return binding ? { accountId: binding.account_id, nodeId: binding.node_id, epoch: binding.grant_epoch } : undefined;
     }
     /**
-     * Tombstone a root in SQLite and cancel any live DSH Agent / pending inbox items.
+     * Freeze the root and remove only its queued Bot inputs.
      * Safe to invoke both before delivery (pre-delivery tombstone) and during an active turn.
      */
     async terminateSessionUnlocked(sessionId, accountId, nodeId, reason) {
@@ -1223,8 +1198,6 @@ export class CordisTaskHost {
         try {
             const outcome = await this.stopLiveSession(sessionId);
             this.pendingWithdrawals.delete(sessionId);
-            if (outcome !== "undelivered")
-                this.claimStopConfirmed(sessionId);
             return outcome;
         }
         catch (error) {
@@ -1232,139 +1205,71 @@ export class CordisTaskHost {
             throw error;
         }
     }
-    /**
-     * N5-3: true unless every open Bot op is terminal or still queued in the session log. Missing or corrupted traces and
-     * an unreadable log count as running, so a Bot turn is never left running (fail-closed toward stopping Bot work).
-     */
-    async latestBotTurnRunning(sessionId) {
-        if (!this.isDbOpen())
-            return true;
-        const open = this.db.prepare("SELECT * FROM cordis_task_ops WHERE session_id=? AND closed=0 ORDER BY rowid DESC").all(sessionId)
-            .filter(op => {
-            const phase = this.db.prepare("SELECT json_extract(receipt,'$.phase') AS phase FROM task_commands WHERE command_id=?").get(op.command_id)?.phase;
-            return !(phase && TERMINAL_PHASES.has(phase));
-        });
-        if (!open.length)
+    originalEnded(op, events, inherited = 0) {
+        const trace = inspectCordisTaskEvents(events, op.request_id, op.text_digest, inherited);
+        if (op.closure || !TERMINAL_PHASES.has(trace.status))
             return false;
-        const snapshot = await this.readSessionEvents(sessionId);
-        if (!snapshot)
-            return true;
-        // Only a terminal or still-queued trace proves the Bot is not running. A missing trace with no matched message and
-        // no in-flight submit means the Bot input never reached the live log (for example a failed prompt), so it is not
-        // running either. Any other missing or corrupted evidence counts as running.
-        const submitting = this.inFlightSubmits.has(sessionId);
-        const live = !!(this.options.sessions?.()?.get(sessionId)?.snapshotEvents ?? this.options.agents?.()?.get(sessionId)?.session?.snapshotEvents);
-        return open.some(op => {
-            const trace = inspectCordisTaskEvents(snapshot.events, op.request_id, op.text_digest, snapshot.inheritedEventCount);
-            if (TERMINAL_PHASES.has(trace.status) || trace.status === "queued")
-                return false;
-            if (trace.status === "missing" && trace.messageId === undefined && !submitting && live)
-                return false;
-            return true;
-        });
-    }
-    /** T4: remember that a managed root needed a stop that was not sent. Reported once per change of the open set. */
-    recordStopUndelivered(sessionId) {
-        const dbOpen = this.isDbOpen();
-        const open = dbOpen
-            ? this.db.prepare("SELECT command_id FROM cordis_task_ops WHERE session_id=? AND closed=0 ORDER BY rowid").all(sessionId)
-                .map(row => row.command_id)
-            : [];
-        const cause = (dbOpen ? this.getTombstone(sessionId)?.reason ?? this.rootStoppedReason(this.getRoot(sessionId)) : null) ?? "unknown";
-        const at = this.diagnosticNow();
-        const prior = this.stopUndelivered.get(sessionId);
-        const record = prior
-            ? { ...prior, commandIds: open, cause, attempts: prior.attempts + 1, lastAt: at }
-            : { sessionId, commandIds: open, cause, attempts: 1, firstAt: at, lastAt: at };
-        this.stopUndelivered.set(sessionId, record);
-        if (!prior || prior.cause !== cause || !isDeepStrictEqual(prior.commandIds, open)) {
-            this.options.onError?.("stop-undelivered", sessionId, new BridgeError("operation/unknown"));
-        }
+        if (!trace.turnId)
+            return trace.status === "cancelled";
+        const end = events.find(event => event.seq === trace.sourceSeq);
+        const kind = end?.data.reason?.kind;
+        return end?.type === "turn/end" && (kind === "completed" || kind === "aborted" || kind === "error");
     }
     async stopLiveSession(sessionId) {
-        const ops = this.isDbOpen()
-            ? this.db.prepare("SELECT request_id FROM cordis_task_ops WHERE session_id=?").all(sessionId)
-            : [];
-        const trackedReqIds = new Set(ops.map(r => r.request_id));
-        // P1-1: When `options.agents` is supplied (all real DSH hosts), only cancel if a live in-process Agent exists;
-        // cold/unattached sessions have no live driver and must NOT invoke `sessionController.cancel` (which throws `session/not-found`).
-        if (this.options.agents !== undefined) {
-            const registry = this.options.agents();
-            if (registry) {
-                const agent = registry.get(sessionId);
-                if (!agent) {
-                    this.stopUndelivered.delete(sessionId);
-                    return "idle";
-                }
-                for (const msg of [...agent.inbox.nextTurn, ...agent.inbox.nextStep]) {
-                    if (msg?.source?.rpcId && trackedReqIds.has(msg.source.rpcId)) {
-                        agent.inbox.remove(msg.id);
-                    }
-                }
-                // R2 N-8: only the Bot-tracked inbox items were removed above; keep the owner's own queued prompts.
-                // Real DSH `Agent.cancel` aborts the active phase regardless of `keepInbox`, so cancel only when that phase is
-                // the Bot's own turn (N5-3). The owner's running turn is never aborted to stop queued Bot input.
-                // N5-3: decide only after the Bot inputs are gone, so one taken out by DSH meanwhile is seen as running.
-                const botTurnRunning = await this.latestBotTurnRunning(sessionId);
-                if (!botTurnRunning) {
-                    await this.flushDurability(sessionId);
-                    this.stopUndelivered.delete(sessionId);
-                    return "idle";
-                }
-                // T4: `Agent.cancel` and `SessionController.cancel` abort whatever turn is active when they run, and rc.4 has
-                // no stop bound to one exact turn. For a managed root the Bot turn may already have ended and been followed by
-                // the owner's own turn or by later work, so never send either. Keep the root frozen and the claim held, and
-                // record that the stop was not delivered. The claim becomes releasable only once the original trace ends.
-                if (this.options.resourceClaims) {
-                    this.recordStopUndelivered(sessionId);
-                    return "undelivered";
-                }
-                // A direct turn can start while the previous log read is suspended. Do not yield
-                // between checking the exact live turn and cancelling the driver.
-                need(this.isDbOpen() && this.options.agents()?.get(sessionId) === agent);
-                const live = agent.session ?? this.options.sessions?.()?.get(sessionId);
-                const events = live?.snapshotEvents?.(0);
-                if (events) {
-                    const open = this.db.prepare("SELECT * FROM cordis_task_ops WHERE session_id=? AND closed=0").all(sessionId);
-                    const traces = open.map(op => inspectCordisTaskEvents(events, op.request_id, op.text_digest, live?.inheritedEventCount ?? 0));
-                    if (!traces.some(trace => trace.status === "running" && trace.openTurn != null && String(trace.openTurn) === trace.turnId)) {
-                        need(traces.every(trace => TERMINAL_PHASES.has(trace.status)));
-                        await this.flushDurability(sessionId);
-                        return "idle";
-                    }
-                }
-                agent.cancel({ kind: "user" }, { keepInbox: true });
-                if (typeof agent.whenIdle === "function") {
-                    let drainTimer;
-                    try {
-                        await Promise.race([
-                            agent.whenIdle().catch(() => undefined),
-                            new Promise(resolve => {
-                                drainTimer = setTimeout(resolve, CANCEL_IDLE_DRAIN_MS);
-                                drainTimer.unref();
-                            }),
-                        ]);
-                    }
-                    finally {
-                        clearTimeout(drainTimer);
-                    }
-                }
-                await this.flushDurability(sessionId);
-                return "cancelled";
+        if (!this.isDbOpen())
+            return "undelivered";
+        const cause = this.getTombstone(sessionId)?.reason ?? this.rootStoppedReason(this.getRoot(sessionId)) ?? "unknown";
+        rememberStop(this.db, this.options.hostId, sessionId, cause, this.diagnosticNow(), !!this.options.resourceClaims);
+        const ops = this.db.prepare(`SELECT o.*, s.attempts, s.host_id FROM cordis_task_ops o JOIN cordis_task_stops s
+      USING(session_id,command_id,request_id,task_id) WHERE o.session_id=? AND s.ended=0`).all(sessionId);
+        const pendingCount = this.db.prepare("SELECT count(*) AS n FROM cordis_task_stops WHERE session_id=? AND ended=0").get(sessionId);
+        if (ops.length !== pendingCount?.n)
+            return "undelivered";
+        const held = () => this.options.resourceClaims && this.db.prepare("SELECT 1 FROM cordis_task_claims WHERE session_id=? AND state='held'").get(sessionId);
+        if (!ops.length)
+            return held() ? "undelivered" : "idle";
+        if (ops.some(op => op.host_id !== this.options.hostId))
+            return "undelivered";
+        const agent = this.options.agents?.()?.get(sessionId);
+        if (agent && agent.id === sessionId && agent.session.id === sessionId) {
+            const inbox = [...agent.inbox.nextTurn, ...agent.inbox.nextStep];
+            const events = inbox.length ? agent.session.snapshotEvents?.(0) : undefined;
+            for (const msg of inbox) {
+                const op = ops.find(row => row.request_id === msg.source?.rpcId);
+                if (!op || !events || !msg.id || msg.source?.kind !== "user")
+                    continue;
+                if (inbox.some(other => other !== msg && (other.id === msg.id || other.source?.rpcId === op.request_id)))
+                    continue;
+                const trace = inspectCordisTaskEvents(events, op.request_id, op.text_digest, agent.session.inheritedEventCount);
+                if (trace.status === "queued" && trace.messageId === msg.id
+                    && sha256(extractUserMessageText(msg.content)) === op.text_digest)
+                    agent.inbox.remove(msg.id);
             }
+            await this.flushDurability(sessionId);
         }
-        need(!this.options.resourceClaims);
-        if (this.options.sessionController.cancel) {
-            try {
-                await this.options.sessionController.cancel({ sessionId });
+        const snap = await this.readSessionEvents(sessionId);
+        if (!this.isDbOpen())
+            return "undelivered";
+        let pending = false, notify = false;
+        transaction(this.db, () => {
+            for (const op of ops) {
+                const ended = !!snap && this.originalEnded(op, snap.events, snap.inheritedEventCount);
+                this.db.prepare(`UPDATE cordis_task_stops SET attempts=attempts+1,last_at=max(last_at,?),ended=?
+          WHERE command_id=? AND ended=0`).run(this.diagnosticNow(), Number(ended), op.command_id);
+                if (ended)
+                    this.markClaimsReleasable(sessionId, op.command_id);
+                else {
+                    pending = true;
+                    notify ||= op.attempts === 0;
+                }
             }
-            catch (error) {
-                if (!isSessionNotFoundError(error))
-                    throw error;
-            }
-            return "cancelled";
-        }
-        return "idle";
+        });
+        if (notify)
+            this.options.onError?.("stop-undelivered", sessionId, new BridgeError("operation/unknown"));
+        if (pending)
+            return "undelivered";
+        this.releaseClaims(sessionId);
+        return held() ? "undelivered" : "idle";
     }
     /**
      * R11: while recovery is deferred by a fence, a Bot turn that survived a Bridge restart in the same DSH process would
@@ -1765,7 +1670,7 @@ export class CordisTaskHost {
     }
     /**
      * Reconcile all tracked roots and bindings against current applied grants.
-     * Immediately writes tombstones and aborts in-flight submits before concurrently canceling live DSH Agents (P1-2).
+     * Immediately writes tombstones and aborts in-flight submits before checking live DSH Agents (P1-2).
      */
     async reconcileGrants() {
         if (!this.isDbOpen())
@@ -1811,7 +1716,7 @@ export class CordisTaskHost {
                 this.options.onError?.("withdraw-mark", sessionId, error);
             }
         }
-        // Phase 2 (P1-2): concurrently stop live Bot work so a slow session never head-of-line blocks others.
+        // Phase 2 (P1-2): concurrently check Bot traces so a slow session never head-of-line blocks others.
         const confirmed = [];
         await Promise.allSettled([...withdraw.keys()].map(sessionId => this.withSessionLock(sessionId, async () => {
             try {
@@ -1821,7 +1726,6 @@ export class CordisTaskHost {
                     // T4: an undelivered stop is not confirmed; settleClaims re-checks the original trace.
                     if (outcome !== "undelivered") {
                         confirmed.push(sessionId);
-                        this.claimStopConfirmed(sessionId);
                     }
                 }
             }
@@ -1888,8 +1792,7 @@ export class CordisTaskHost {
                     // did it, never a session another pass already stopped).
                     if (stoppedHere.has(sessionId)) {
                         try {
-                            if (await this.stopLiveSession(sessionId) !== "undelivered")
-                                this.claimStopConfirmed(sessionId);
+                            await this.stopLiveSession(sessionId);
                         }
                         catch {
                             this.pendingWithdrawals.add(sessionId);
@@ -2165,7 +2068,33 @@ export class CordisTaskHost {
         const self = this;
         return {
             authorize: (command, payload, actor) => self.authorize(command, payload, recheck, actor, statusOnly),
-            async bind(command, requestId, payload) {
+            async canRefuse(command, requestId) {
+                const row = self.getBindingByCommand(command.commandId);
+                if (!row || row.request_id !== requestId || row.created_on_host || row.task_id !== command.taskId
+                    || row.payload_digest !== command.payloadDigest || self.journal.status(command)?.requestId !== requestId)
+                    return false;
+                // Only a definite absence can corroborate the committed refusal. A read failure leaves it unknown.
+                const persistence = self.options.sessionPersistence?.();
+                if (!persistence || !self.options.sessions?.() || !self.options.agents?.())
+                    return false;
+                let handle;
+                try {
+                    handle = await persistence.open(row.session_id, "read");
+                }
+                catch (error) {
+                    if (error?.code !== "ENOENT")
+                        return false;
+                    recheck();
+                    const current = self.getBindingByCommand(command.commandId);
+                    return current?.request_id === requestId && current.created_on_host === 0 && current.session_id === row.session_id
+                        && !self.getRoot(row.session_id) && !self.options.sessions?.()?.get(row.session_id)
+                        && !self.options.agents?.()?.get(row.session_id)
+                        && self.options.workspaceRegistry?.()?.get(row.workspace)?.sessionIds.includes(row.session_id) === false;
+                }
+                await handle.close();
+                return false;
+            },
+            async bind(command, requestId, payload, decide) {
                 const body = payload;
                 const sessionId = `s_${sha256(`${command.commandId}\0${requestId}`).slice(0, 32)}`;
                 return self.withSessionLock(sessionId, async () => {
@@ -2185,9 +2114,14 @@ export class CordisTaskHost {
                     });
                     recheck();
                     current();
-                    // A4: a claim taken while this bind awaited. No session is created; the intent stays unknown because bind
-                    // has no refusal receipt. Synchronous up to the create call, so a claim committed earlier in this process is seen.
-                    need(self.resourceConflict(body.target.workspaceId) !== "conflict");
+                    // Commit the exclusive decision synchronously before crossing the host creation boundary.
+                    const conflict = self.resourceConflict(body.target.workspaceId);
+                    if (decide) {
+                        if (!decide(conflict === "conflict" ? "busy" : conflict === "clear" ? "creating" : "unverified"))
+                            return null;
+                    }
+                    else
+                        need(conflict !== "conflict");
                     const created = await self.options.sessionController.create({ workspaceId: body.target.workspaceId, sessionId });
                     need(created?.sessionId === sessionId);
                     // P0-3: Force header materialization onto disk before marking `created_on_host = 1` and returning `bound`
@@ -2320,8 +2254,7 @@ export class CordisTaskHost {
                         need(self.isDbOpen());
                         const rootAfter = self.getRoot(sessionId);
                         if (self.getTombstone(sessionId) || rootAfter?.withdrawn || rootAfter?.expired) {
-                            await self.stopLiveSession(sessionId).then(outcome => { if (outcome !== "undelivered")
-                                self.claimStopConfirmed(sessionId); }, () => undefined);
+                            await self.stopLiveSession(sessionId).catch(() => undefined);
                             denied();
                         }
                         check();
@@ -2377,7 +2310,8 @@ export class CordisTaskHost {
                 if (TERMINAL_PHASES.has(trace.status)) {
                     self.markOpClosedIfOpen(op.session_id, op.command_id);
                     // P5: only this exact command's claim becomes releasable; a later turn keeps its own claim.
-                    self.claimSettled(op.session_id, op.command_id);
+                    if (self.originalEnded(op, snapshot.events, snapshot.inheritedEventCount))
+                        self.claimSettled(op.session_id, op.command_id);
                     // R11: a status read for an earlier turn must not drop the lease of a later, still open Bot turn.
                     const stillOpen = self.db.prepare("SELECT 1 FROM cordis_task_ops WHERE session_id=? AND closed=0 LIMIT 1").get(op.session_id);
                     if (!stillOpen)
@@ -2392,6 +2326,18 @@ export class CordisTaskHost {
                 return { requestId, phase: trace.status, sessionId: op.session_id, turnId: trace.turnId, sourceSeq: trace.sourceSeq };
             },
         };
+    }
+    /** Negotiated binding adapter. The public transport does not advertise or route this capability. */
+    async runNegotiatedBind(command, payload, statusOnly, recheck, actor, channel) {
+        need(command.kind === "bind");
+        const adapter = this.adapter(recheck, statusOnly);
+        const checkRow = adapter.canRefuse;
+        adapter.canRefuse = async (cmd, id) => {
+            if (!await checkRow(cmd, id))
+                return false;
+            return this.getBindingByCommand(cmd.commandId)?.actor === taskHash(actor);
+        };
+        return new HostCommands(this.journal, adapter, channel).run(command, payload, statusOnly, actor);
     }
     /** `BridgeTaskCommands.run` entry point for `/mobile/bot-v2`. */
     async run(command, payload, statusOnly, recheck, actor) {
@@ -2729,10 +2675,21 @@ export class CordisTaskHost {
     pendingWithdrawalSessions() {
         return [...this.pendingWithdrawals].sort();
     }
-    /** T4: managed roots whose needed stop was not delivered, oldest first (diagnostics & tests). */
+    /** Trusted local inspection only. RPC status continues to require the original authorization. */
+    stopDiagnostics() {
+        return this.isDbOpen() ? stopDiagnostics(this.db) : [];
+    }
     stopUndeliveredRecords() {
-        return [...this.stopUndelivered.values()].sort((a, b) => a.firstAt - b.firstAt || a.sessionId.localeCompare(b.sessionId))
-            .map(record => ({ ...record, commandIds: [...record.commandIds] }));
+        const records = new Map();
+        for (const row of this.stopDiagnostics()) {
+            if (!row.possiblyRunning)
+                continue;
+            const { sessionId, cause, attempts, firstAt, lastAt } = row;
+            const record = records.get(sessionId) ?? { sessionId, commandIds: [], cause, attempts, firstAt, lastAt };
+            record.commandIds.push(row.commandId);
+            records.set(sessionId, record);
+        }
+        return [...records.values()];
     }
     /** Roots recovery skipped (`no-persistence`, `already-owned`) and keeps retrying (diagnostics & tests). */
     unrecoveredRootSessions() {

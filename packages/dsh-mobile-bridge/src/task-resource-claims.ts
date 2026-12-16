@@ -260,6 +260,16 @@ export class TaskResourceClaims {
     });
   }
 
+  /** A point-in-time check only. The caller still needs continuous OS enforcement until termination. */
+  checkStart(handle: TaskResourceClaim): { state: 'held' } | Blocked {
+    try {
+      if (!this.active().some(c => isDeepStrictEqual(c, handle))) return pause('identity');
+      const blocked = this.inspect(handle, 'acquire');
+      if (blocked) return blocked;
+      return this.active().some(c => isDeepStrictEqual(c, handle)) ? { state: 'held' } : pause('identity');
+    } catch { return pause('storage'); }
+  }
+
   release(handle: TaskResourceClaim, proof?: 'terminal' | 'neverStarted'): { state: 'released' } | Blocked {
     return this.transaction(() => {
       const active = this.active();

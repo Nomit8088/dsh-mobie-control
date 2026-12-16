@@ -38,8 +38,8 @@ import {
   type BotTaskVerificationReason,
   type BotTaskView,
 } from "@dsh-mobile/protocol";
-import { TaskJournal, taskHash, type TaskCommand, type TaskReceipt } from '@dsh-mobile/protocol/task-journal';
-import { encodeTaskCommand, preflightMessage, type TaskStatusRef } from './task-command.ts';
+import { TaskJournal, taskHash, type BindChannel, type TaskCommand, type TaskReceipt } from '@dsh-mobile/protocol/task-journal';
+import { encodeTaskCommand, preflightMessage, type TaskStatusRef, type TaskResult } from './task-command.ts';
 import { z } from "zod";
 import {
   candidateSchema, digest, filterFields, newId, readEvidence, readSources, validateReplies, requireTask, scopeSchema, taskAction, taskId,
@@ -1542,8 +1542,17 @@ export class TaskService {
     return first.token;
   }
 
+  private bindResult(scope: TaskScope, grant: TaskAuthority, command: TaskCommand, reply: TaskReceipt, channel?: BindChannel): TaskResult {
+    const receipt = this.journal.status(command);
+    if (receipt?.phase !== 'unknown' || receipt.requestId !== reply.requestId || this.bindingVerified(command,receipt))
+      throw new BotError('dsh/result-unknown');
+    const {payload} = encodeTaskCommand(scope,grant,'bind');
+    const bindRefusal = this.journal.bindDecisions.observe(command,receipt.requestId,payload,channel,reply);
+    return bindRefusal ? {...receipt,bindRefusal} : receipt;
+  }
+
   async duringFirstCall(scope: TaskScope, grant: TaskAuthority, command: TaskCommand, token: string,
-    run: () => Promise<TaskReceipt | null>) {
+    run: () => Promise<TaskReceipt | null>, channel?: BindChannel): Promise<TaskResult> {
     const owner = digest(scope);
     const checkOwner = () => {
       const current = this.get<StatusCheck>(owner,'firstCall',command.taskId);
@@ -1561,6 +1570,12 @@ export class TaskService {
       const response = await run();
       // A closed handle can be reopened after another handle recovered its guard.
       checkOwner();
+      if (command.kind === 'bind' && response?.phase === 'cancelled') {
+        this.checkGrantSnapshot(grant);
+        const result = this.bindResult(scope,grant,command,response,channel);
+        this.checkGrantSnapshot(grant);
+        return result;
+      }
       projecting = true;
       let receipt: TaskReceipt | undefined;
       if (response && response.phase !== 'unknown') {
@@ -2555,11 +2570,11 @@ export class TaskService {
 
   statusCommand(input: TaskScope, ref: TaskStatusRef, sources: TaskSources) {
     return this.withStatus(input,ref,sources,'acquire',(scope,grant,command,receipt,check) => ({
-      command,receipt,check,token:this.checkCurrentGrant(scope,grant,command),
+      command,receipt,check,grantEpoch:grant.target.grantEpoch,token:this.checkCurrentGrant(scope,grant,command),
     }));
   }
 
-  recordStatus(input: TaskScope, ref: TaskStatusRef, sources: TaskSources, token: string, reply: TaskReceipt) {
+  recordStatus(input: TaskScope, ref: TaskStatusRef, sources: TaskSources, token: string, reply: TaskReceipt, channel?: BindChannel) {
     return this.withStatus(input,ref,sources,'record',(scope,grant,command,_receipt,verifySnapshot) => {
       const owner = digest(scope);
       const check = this.get<StatusCheck>(owner,'statusCheck',command.taskId);
@@ -2570,6 +2585,10 @@ export class TaskService {
         || (check.floor && !covers(reply,check.floor)) || (first?.floor && !covers(reply,first.floor)))) {
         requireTask(reply.sessionId === grant.target.sessionId,'dsh/target-changed');
         return;
+      }
+      if (command.kind === 'bind' && reply.phase === 'cancelled') {
+        const receipt = this.bindResult(scope,grant,command,reply,channel);
+        return {receipt,verifySnapshot};
       }
       const saved = this.project(owner,command,reply,grant,'statusCheck',token);
       return saved.phase === reply.phase && saved.sourceSeq === reply.sourceSeq ? { receipt: saved, verifySnapshot } : undefined;

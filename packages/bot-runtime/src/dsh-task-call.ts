@@ -8,7 +8,7 @@ import {
   platformCanonicalJson,
   type BotTaskPendingHintView,
 } from '@dsh-mobile/protocol';
-import { contextParts, isTaskReceipt, taskHash } from '@dsh-mobile/protocol/task-journal';
+import { contextParts, isTaskReceipt, isBindCandidate, type BindChannel, taskHash } from '@dsh-mobile/protocol/task-journal';
 import { openDshTaskSession, requestDshTask, type DshTaskRequest, type DshTaskSession } from './dsh-task-client.ts';
 import type { TaskCall, TaskLookup } from './task-command.ts';
 import type { TaskExportReader } from './task-files.ts';
@@ -22,6 +22,8 @@ type TaskTrackOperation = <T>(
 
 type TaskCallOptions = Pick<DshTaskRequest, 'sync' | 'nodeKeyPair' | 'dial' | 'authorize' | 'signal'> & {
   scope: TaskScope;
+  /** Inject only from an authenticated, version-pinned synthetic channel. */
+  bindChannel?: BindChannel;
   /** Canonical payload bytes sent inline. Larger payloads are uploaded with task/context/put first. */
   inlineBytes?: number;
   /** Verify that the target host & grantEpoch are still authorized on this session (P1-5). */
@@ -34,6 +36,8 @@ type TaskCallOptions = Pick<DshTaskRequest, 'sync' | 'nodeKeyPair' | 'dial' | 'a
 
 type TaskLookupOptions = Pick<DshTaskRequest, 'sync' | 'nodeKeyPair' | 'dial' | 'authorize' | 'signal'> & {
   scope: TaskScope;
+  /** Inject only from an authenticated, version-pinned synthetic channel. */
+  bindChannel?: BindChannel;
   /** Resolve the live authorized host grantEpoch for `hostId`, or undefined when revoked/unavailable. */
   resolveGrantEpoch: (hostId: string) => number | undefined;
   /** Register host-bound status lookups so enforcePolicy() aborts in-flight TLS channels on single-host revocation (P1-5). */
@@ -67,14 +71,14 @@ export const DSH_TASK_INLINE_BYTES = MAX_INBOUND_FRAME_BYTES - 64 * 1024;
  */
 export const DSH_TASK_PART_RETRY_DELAYS_MS: readonly number[] = [1_000, 3_000, 6_000];
 
-export function createDshTaskCall({scope, inlineBytes = DSH_TASK_INLINE_BYTES, verifyHostGrant, trackOperation,
+export function createDshTaskCall({scope, bindChannel, inlineBytes = DSH_TASK_INLINE_BYTES, verifyHostGrant, trackOperation,
   partRetryDelaysMs = DSH_TASK_PART_RETRY_DELAYS_MS, ...client}: TaskCallOptions): TaskCall {
   if (!Number.isSafeInteger(inlineBytes) || inlineBytes < 1 || inlineBytes > DSH_TASK_INLINE_BYTES) throw new BotError('dsh/target-changed');
   if (!Array.isArray(partRetryDelaysMs) || partRetryDelaysMs.length > 5
     || !partRetryDelaysMs.every(ms => Number.isSafeInteger(ms) && ms >= 0 && ms <= 30_000)) throw new BotError('dsh/target-changed');
   const retryDelays = [...partRetryDelaysMs];
   const scopeDigest = taskHash(scope);
-  return async (command, payload, statusOnly) => {
+  const send: TaskCall = async (command, payload, statusOnly) => {
     const grantEpoch = (payload as {target?: {grantEpoch?: unknown}} | null)?.target?.grantEpoch;
     if (typeof grantEpoch !== 'number' || !Number.isSafeInteger(grantEpoch) || grantEpoch <= 0) {
       throw new BotError('dsh/target-changed');
@@ -132,19 +136,23 @@ export function createDshTaskCall({scope, inlineBytes = DSH_TASK_INLINE_BYTES, v
       }
       const value = await call(statusOnly ? 'task/status' : original.kind === 'bind' ? 'task/bind' : 'task/submit',
         {scope, command: original, ...body});
+      hostAuthorize();
+      if (verifyHostGrant && isBindCandidate(original,value,bindChannel)) return value;
       if (value === null || isTaskReceipt(original,value)) return value;
       throw new BotError('dsh/target-changed');
     };
     return trackOperation ? await trackOperation(hostAuthorize, client.signal, run) : await run(client.signal);
   };
+  return Object.assign(send,{bindChannel});
 }
 
 /** Independent read-only status lookup using digest-only `task/status { scope, command }` (U3 + U5). */
-export function createDshTaskLookup({scope, resolveGrantEpoch, trackOperation, ...client}: TaskLookupOptions): TaskLookup {
+export function createDshTaskLookup({scope, bindChannel, resolveGrantEpoch, trackOperation, ...client}: TaskLookupOptions): TaskLookup {
   const scopeDigest = taskHash(scope);
-  return async (command) => {
+  const lookup: TaskLookup = async (command, requestId, expectedEpoch) => {
     const original = {...command};
     const grantEpoch = resolveGrantEpoch(original.hostId);
+    if (expectedEpoch !== undefined && grantEpoch !== expectedEpoch) throw new BotError('permission/denied');
     if (typeof grantEpoch !== 'number' || !Number.isSafeInteger(grantEpoch) || grantEpoch <= 0) {
       throw new BotError('permission/denied');
     }
@@ -170,11 +178,14 @@ export function createDshTaskLookup({scope, resolveGrantEpoch, trackOperation, .
         method: 'task/status',
         args: { scope, command: original },
       });
+      hostAuthorize();
+      if (isBindCandidate(original,value,bindChannel) && value.requestId === requestId) return value;
       if (value === null || isTaskReceipt(original, value)) return value;
       throw new BotError('dsh/target-changed');
     };
     return trackOperation ? await trackOperation(hostAuthorize, client.signal, run) : await run(client.signal);
   };
+  return Object.assign(lookup,{bindChannel});
 }
 
 /** Read-only zero-content pending interaction reader over `/mobile/bot-v2` `task/pending`. Works with `taskWrites: false`. */

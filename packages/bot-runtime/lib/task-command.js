@@ -1,6 +1,6 @@
 import { isMainThread } from 'node:worker_threads';
 import { BotError } from '@dsh-mobile/protocol';
-import { TaskJournal, taskHash } from '@dsh-mobile/protocol/task-journal';
+import { TaskJournal, taskHash, negotiatedBind } from '@dsh-mobile/protocol/task-journal';
 import { parseTaskQueueRequest } from "./task-queue.js";
 import { digest, requireTask } from "./task-context.js";
 export function encodeTaskCommand(scope, grant, kind) {
@@ -138,7 +138,7 @@ export class TaskCommands {
             throw new BotError('dsh/target-changed');
         const actor = structuredClone(scope);
         const key = { ...ref };
-        const { command, receipt, token, check } = await this.tasks.statusCommand(actor, key, sources);
+        const { command, receipt, token, check, grantEpoch } = await this.tasks.statusCommand(actor, key, sources);
         if (!token) {
             check();
             return receipt;
@@ -149,7 +149,9 @@ export class TaskCommands {
             let reply;
             check();
             try {
-                reply = await lookup({ ...command }, key.requestId);
+                reply = command.kind === 'bind' && negotiatedBind(lookup.bindChannel)
+                    ? await lookup({ ...command }, key.requestId, grantEpoch)
+                    : await lookup({ ...command }, key.requestId);
             }
             catch {
                 sources.assertAccess();
@@ -159,7 +161,7 @@ export class TaskCommands {
                 throw new BotError('dsh/target-changed');
             if (!reply || reply.phase === 'unknown')
                 return false;
-            const saved = await this.tasks.recordStatus(actor, key, sources, token, structuredClone(reply));
+            const saved = await this.tasks.recordStatus(actor, key, sources, token, structuredClone(reply), lookup.bindChannel);
             if (!saved)
                 return false;
             // A status lookup may release a claim. Validate the freshly pinned snapshot
@@ -193,13 +195,14 @@ export class TaskCommands {
         // Another writer can insert the same intent before BEGIN IMMEDIATE. Only a
         // new intent consumes first-write state. Existing ones share status fencing.
         let token;
+        const channel = kind === 'bind' && negotiatedBind(call.bindChannel) ? call.bindChannel : undefined;
         const { fresh, receipt } = this.journal.begin(command, () => {
             if (!this.journal.status(command))
                 token = this.tasks.checkCurrentGrant(scope, grant, command);
-        });
+        }, channel ? { channel, payload, side: 'node' } : undefined);
         if (!fresh) {
             const ref = { taskId: command.taskId, commandId: command.commandId, requestId: receipt.requestId };
-            const result = await this.status(scope, ref, sources, c => call(c, structuredClone(payload), true));
+            const result = await this.status(scope, ref, sources, Object.assign((c) => call(c, structuredClone(payload), true), { bindChannel: channel }));
             // Explicit message retries expose the last durable progress on missing evidence.
             // A missing bind result must never authorize adoption or a new message.
             return result.phase === 'unknown' && kind === 'message' ? receipt : result;
@@ -214,7 +217,7 @@ export class TaskCommands {
                 sources.assertAccess();
                 throw new BotError('dsh/result-unknown');
             }
-        });
+        }, channel);
         sources.assertAccess();
         return result;
     }

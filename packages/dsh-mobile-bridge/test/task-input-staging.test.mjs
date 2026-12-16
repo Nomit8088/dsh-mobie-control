@@ -32,7 +32,7 @@ import {
   TaskInputStagingStore,
 } from "../lib/task-input-staging.js";
 
-const readdirSync = dir => entries(dir).filter(name => name !== ".owner.sqlite");
+const readdirSync = dir => entries(dir).filter(name => name !== ".owner.sqlite" && name !== ".receipts.sqlite");
 const NOW = 1_700_000_000_000;
 const hex = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const b64 = (bytes) => Buffer.from(bytes).toString("base64");

@@ -28,7 +28,8 @@
  * workspace, and never returns an absolute path.
  */
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, closeSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, unlinkSync, writeSync, } from "node:fs";
+import { chmodSync, constants, fstatSync, closeSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, unlinkSync, writeSync, } from "node:fs";
+import { InputReceipts, attachmentKey, durableScope, scopeKey } from "./task-input-receipts.js";
 import { DatabaseSync } from "node:sqlite";
 import { join, resolve } from "node:path";
 import { BOT_TASK_EXPORT_CHUNK_BYTES, BOT_TASK_EXPORT_MAX_BYTES, BOT_TASK_FILE_REFERENCE_MAX_PER_INPUT, BridgeError, parseBotTaskInputAttachments, parseBotTaskInputChunkRequest, parseBotTaskInputChunkResponse, } from "@dsh-mobile/protocol";
@@ -44,6 +45,8 @@ export const TASK_INPUT_STAGING_LIMITS = Object.freeze({
     maxActiveGroups: 8,
     /** Adapter-local staging capacity: reserved bytes of all groups until cleanup succeeds. */
     maxStagedBytes: 64 * 1024 * 1024,
+    maxPendingReceipts: 1024,
+    maxArchivedReceipts: 4096,
     /** Adapter-local lifetime from first chunk. */
     ttlMs: 120_000,
 });
@@ -54,16 +57,11 @@ function validToken(v) {
     return typeof v === "string" && TASK_TOKEN.test(v);
 }
 function sameBinding(a, b) {
-    return a.platformId === b.platformId && a.accountId === b.accountId && a.nodeId === b.nodeId
-        && a.botId === b.botId && a.spaceId === b.spaceId && a.taskId === b.taskId
-        && a.sessionId === b.sessionId && a.bindingRevision === b.bindingRevision;
+    return scopeKey(a) === scopeKey(b);
 }
 /** Stable private key: the digest names the file; no plain identifier reaches the path. */
 function stagingKey(binding, referenceId) {
-    return createHash("sha256").update(JSON.stringify([
-        binding.platformId, binding.accountId, binding.nodeId, binding.botId,
-        binding.spaceId, binding.taskId, binding.sessionId, binding.bindingRevision, referenceId,
-    ]), "utf8").digest("hex");
+    return createHash("sha256").update(JSON.stringify([scopeKey(binding), referenceId]), "utf8").digest("hex");
 }
 function quotaPair(binding) {
     return JSON.stringify([binding.accountId, binding.nodeId]);
@@ -77,7 +75,10 @@ function quotaPair(binding) {
  */
 export class TaskInputStagingStore {
     directory;
+    receipts;
     owner;
+    recoveryBlocked = false;
+    revocationFailed = false;
     maxActiveGroups;
     maxStagedBytes;
     ttlMs;
@@ -92,6 +93,12 @@ export class TaskInputStagingStore {
         this.ttlMs = options.ttlMs ?? TASK_INPUT_STAGING_LIMITS.ttlMs;
         this.newAttachmentRef = options.newAttachmentRef
             ?? (() => "ia_" + randomBytes(16).toString("hex"));
+        const pending = options.maxPendingReceipts ?? TASK_INPUT_STAGING_LIMITS.maxPendingReceipts;
+        const archived = options.maxArchivedReceipts ?? TASK_INPUT_STAGING_LIMITS.maxArchivedReceipts;
+        for (const n of [pending, archived, this.maxActiveGroups, this.maxStagedBytes, this.ttlMs]) {
+            if (!Number.isSafeInteger(n) || n < 1)
+                throw new BridgeError("protocol/args-invalid");
+        }
         this.openDirectory();
         // Keep a stable, empty inode. Never unlink the lock, even after a crash.
         const lock = join(this.directory, ".owner.sqlite");
@@ -108,7 +115,14 @@ export class TaskInputStagingStore {
             throw new BridgeError("operation/conflict");
         }
         try {
-            this.recover();
+            this.receipts = new InputReceipts(this.directory, pending, archived);
+            try {
+                this.recover();
+            }
+            catch (error) {
+                this.receipts.close();
+                throw error;
+            }
         }
         catch (error) {
             this.owner.close();
@@ -118,6 +132,8 @@ export class TaskInputStagingStore {
     assertOpen() {
         if (!this.owner)
             throw new BridgeError("operation/conflict");
+        if (this.revocationFailed)
+            throw new BridgeError("permission/denied");
     }
     openDirectory() {
         mkdirSync(this.directory, { recursive: true, mode: 0o700 });
@@ -139,6 +155,7 @@ export class TaskInputStagingStore {
         this.assertOpen();
         if (this.records.size)
             throw new BridgeError("operation/conflict");
+        this.recoveryBlocked = true;
         let removed = 0;
         let bytes = 0;
         for (const name of readdirSync(this.directory)) {
@@ -149,10 +166,23 @@ export class TaskInputStagingStore {
             if (info.isSymbolicLink() || !info.isFile()) {
                 throw new Error("unexpected task input staging entry");
             }
+            try {
+                unlinkSync(path);
+            }
+            catch {
+                // Keep read-only lookup available. No new groups until a complete sweep succeeds.
+                return { removed, bytes };
+            }
             bytes += info.size;
-            unlinkSync(path);
             removed += 1;
         }
+        try {
+            this.receipts.recovered();
+        }
+        catch {
+            return { removed, bytes };
+        }
+        this.recoveryBlocked = false;
         return { removed, bytes };
     }
     filePath(key) {
@@ -167,11 +197,24 @@ export class TaskInputStagingStore {
         catch (error) {
             if (error.code !== "ENOENT") {
                 record.cleanupPending = true;
+                try {
+                    this.receipts.cleanup(record.key, false);
+                }
+                catch { /* Keep the reservation on storage failure. */ }
                 return false;
             }
         }
+        try {
+            this.receipts.cleanup(record.key, true);
+        }
+        catch {
+            record.cleanupPending = true;
+            return false;
+        }
         record.cleanupPending = false;
         record.bytesReleased = true;
+        if (record.state === "consumed")
+            this.records.delete(record.key);
         return true;
     }
     dropRecord(key) {
@@ -210,6 +253,8 @@ export class TaskInputStagingStore {
     }
     /** Clear all staging for one account (called by the host's revocation path). */
     revokeAccount(accountId) {
+        this.assertOpen();
+        this.markRevoked(accountId);
         let dropped = 0;
         for (const [key, record] of [...this.records]) {
             if (record.binding.accountId === accountId && this.dropRecord(key))
@@ -219,6 +264,21 @@ export class TaskInputStagingStore {
     }
     /** Clear every staging group (host stop / policy change). */
     revokeAll() {
+        this.assertOpen();
+        this.markRevoked();
+        return this.clearParts();
+    }
+    markRevoked(accountId) {
+        try {
+            this.receipts.revoke(accountId);
+        }
+        catch {
+            // A failed durable deny must not leave the old owner serving apparently valid receipts.
+            this.revocationFailed = true;
+            throw new BridgeError("internal/bridge-error");
+        }
+    }
+    clearParts() {
         let dropped = 0;
         for (const key of this.records.keys())
             if (this.dropRecord(key))
@@ -235,6 +295,8 @@ export class TaskInputStagingStore {
      */
     chunk(authority, raw) {
         this.assertOpen();
+        if (this.recoveryBlocked)
+            throw new BridgeError("operation/conflict");
         let bound;
         try {
             bound = { ...authority.recheck() };
@@ -260,7 +322,7 @@ export class TaskInputStagingStore {
         if (!reference)
             throw new BridgeError("permission/denied");
         this.assertReference(bound, reference, request);
-        if (now >= reference.expiresAt)
+        if (!Number.isSafeInteger(now) || !Number.isSafeInteger(reference.expiresAt) || now >= reference.expiresAt)
             throw new BridgeError("resource/not-found");
         const key = stagingKey(bound, request.referenceId);
         let record = this.records.get(key);
@@ -270,6 +332,9 @@ export class TaskInputStagingStore {
         this.assertOpen();
         try {
             if (record === undefined) {
+                if (this.receipts.occupied(key))
+                    throw new BridgeError("resource/not-found");
+                this.receipts.checkCapacity(1);
                 this.checkQuota(bound, request.bytes);
                 record = {
                     key, binding: { ...bound }, reference: { ...reference }, state: "staging", nextOffset: 0,
@@ -282,7 +347,9 @@ export class TaskInputStagingStore {
                 // Bytes are gone: a replay can no longer be compared, and the receipt must survive.
                 throw new BridgeError("resource/not-found");
             }
-            else if (record.reference.digest !== request.digest || record.reference.bytes !== request.bytes) {
+            else if (record.reference.digest !== request.digest || record.reference.bytes !== request.bytes
+                || record.reference.name !== reference.name || record.reference.mime !== reference.mime
+                || record.reference.expiresAt !== reference.expiresAt) {
                 throw new BridgeError("permission/denied");
             }
             if (request.offset > record.nextOffset) {
@@ -322,7 +389,9 @@ export class TaskInputStagingStore {
             // record is a final command receipt: a bad replay is rejected without erasing it.
             if (record?.state !== "consumed")
                 this.dropRecord(key);
-            throw error;
+            if (error instanceof BridgeError)
+                throw error;
+            throw new BridgeError("internal/bridge-error");
         }
     }
     /**
@@ -331,32 +400,40 @@ export class TaskInputStagingStore {
      * that produces `consumed` fields; `verified` alone never does.
      */
     associateCommand(authority, input) {
+        return this.recordCommand(authority, input, true);
+    }
+    /** Before crossing the host boundary. Only the first durable reservation permits one dispatch. */
+    prepareCommand(authority, input) {
+        this.recordCommand(authority, input, false);
+    }
+    recordCommand(authority, input, accepted) {
         this.assertOpen();
         const bound = { ...authority.recheck() };
-        if (input.taskId !== bound.taskId || input.bindingRevision !== bound.bindingRevision
-            || !validToken(input.commandId) || !validToken(input.requestId)) {
+        this.validateQuery(bound, input);
+        if (!accepted && !durableScope(bound))
             throw new BridgeError("permission/denied");
-        }
         const attachments = parseBotTaskInputAttachments(input.attachments);
-        if (!attachments)
+        if (!attachments || attachments.reduce((sum, a) => sum + a.bytes, 0) > BOT_TASK_EXPORT_MAX_BYTES) {
             throw new BridgeError("protocol/args-invalid");
-        // Validate the complete batch before committing any receipt. A replay may
-        // neither omit previously associated references nor add new ones.
-        const prior = [...this.records.values()].filter(r => r.state === "consumed" && sameBinding(r.binding, bound)
-            && r.consumedCommandId === input.commandId && r.consumedRequestId === input.requestId);
-        if (prior.length && prior.length !== attachments.length)
-            throw new BridgeError("operation/conflict");
+        }
+        const prior = this.receipts.lookup(bound, input);
+        if (prior.length) {
+            if (!accepted || prior.length !== attachments.length || prior.some((r, i) => r.metadata !== attachmentKey(attachments[i]))) {
+                throw new BridgeError("operation/conflict");
+            }
+            if (prior[0].evidence === "associated") {
+                const replay = this.commandReceipts(authority, input);
+                this.recheckUnchanged(authority, bound);
+                return replay;
+            }
+        }
         const batch = attachments.map(attachment => {
             const record = this.records.get(stagingKey(bound, attachment.referenceId));
-            if (!record || record.state === "failed" || !this.matchesAttachment(record, attachment))
-                throw new BridgeError("permission/denied");
-            if (prior.length || record.state === "consumed") {
-                if (!prior.includes(record))
-                    throw new BridgeError("operation/conflict");
-                return record;
+            if (!record || record.state !== "verified" || !this.matchesAttachment(record, attachment)) {
+                throw new BridgeError(record?.state === "consumed" ? "operation/conflict" : "permission/denied");
             }
             const ref = authority.reference(attachment.referenceId);
-            if (record.state !== "verified" || !ref)
+            if (!ref)
                 throw new BridgeError("permission/denied");
             this.assertReference(bound, ref, attachment);
             if (ref.name !== attachment.name || ref.mime !== attachment.mime || ref.expiresAt !== record.reference.expiresAt
@@ -364,44 +441,68 @@ export class TaskInputStagingStore {
                 throw new BridgeError("file/conflict");
             return record;
         });
-        // The accepted attachment array freezes both the set and its order. A replay must name the
-        // same set in exactly the same order; a reordered replay is a conflict, not a new ordering.
-        if (prior.length && !batch.every((record, index) => record.associationIndex === index)) {
-            throw new BridgeError("operation/conflict");
-        }
         this.recheckUnchanged(authority, bound);
         const now = authority.now();
-        if (batch.some(r => this.records.get(r.key) !== r || r.state === "failed"))
+        if (!Number.isSafeInteger(now) || batch.some(r => this.records.get(r.key) !== r || r.state !== "verified" || now >= r.expiresAt)) {
             throw new BridgeError("resource/not-found");
-        // Expiry gates only the first association. A replay of the frozen set returns the same receipts.
-        if (!prior.length && batch.some(r => now >= r.expiresAt))
-            throw new BridgeError("resource/not-found");
-        if (!prior.length)
-            batch.forEach((record, index) => {
-                record.state = "consumed";
-                record.consumedCommandId = input.commandId;
-                record.consumedRequestId = input.requestId;
-                record.consumedAt = now;
-                record.associationIndex = index;
-            });
+        }
+        try {
+            if (!prior.length)
+                this.receipts.reserve(bound, input, attachments, batch.map(r => r.key), now);
+            if (!accepted)
+                return [];
+            this.receipts.associate(bound, input, now);
+        }
+        catch (error) {
+            if (error instanceof BridgeError)
+                throw error;
+            throw new BridgeError("internal/bridge-error");
+        }
+        for (const record of batch) {
+            record.state = "consumed";
+            record.consumedCommandId = input.commandId;
+            record.consumedRequestId = input.requestId;
+            record.consumedAt = now;
+        }
         return batch.map(record => this.view(record));
     }
-    /** A miss is unknown, never evidence of non-delivery or permission to resend. */
+    validateQuery(bound, q) {
+        if (!validToken(q.taskId) || !Number.isSafeInteger(q.bindingRevision) || q.bindingRevision < 1
+            || q.taskId !== bound.taskId || q.bindingRevision !== bound.bindingRevision)
+            throw new BridgeError("permission/denied");
+        if (!validToken(q.commandId) || !validToken(q.requestId))
+            throw new BridgeError("protocol/args-invalid");
+    }
+    /** Missing or pending evidence means unknown, never permission to retry. */
+    receiptEvidence(authority, query) {
+        this.assertOpen();
+        const bound = { ...authority.recheck() };
+        this.validateQuery(bound, query);
+        const rows = this.receipts.lookup(bound, query);
+        this.recheckUnchanged(authority, bound);
+        return rows.map(({ metadata, ...row }) => row);
+    }
     commandReceipts(authority, query) {
         this.assertOpen();
-        const bound = authority.recheck();
-        if (query.taskId !== bound.taskId || query.bindingRevision !== bound.bindingRevision)
-            throw new BridgeError("permission/denied");
-        if (!validToken(query.commandId) || !validToken(query.requestId))
-            throw new BridgeError("protocol/args-invalid");
-        const hits = [];
-        for (const record of this.records.values()) {
-            if (record.state === "consumed" && sameBinding(record.binding, bound) && record.consumedCommandId === query.commandId && record.consumedRequestId === query.requestId)
-                hits.push(record);
-        }
-        // Return the frozen association order regardless of record insertion order.
-        return hits.sort((a, b) => (a.associationIndex ?? Number.MAX_SAFE_INTEGER) - (b.associationIndex ?? Number.MAX_SAFE_INTEGER))
-            .map(record => this.view(record));
+        const bound = { ...authority.recheck() };
+        this.validateQuery(bound, query);
+        const rows = this.receipts.lookup(bound, query);
+        const views = rows.flatMap(row => {
+            if (row.associatedAt === null)
+                return [];
+            const record = this.records.get(stagingKey(bound, row.referenceId));
+            if (record?.state === "consumed")
+                return [this.view(record)];
+            // Names are never persisted. Recover display metadata only if the exact original reference is still available.
+            const ref = authority.reference(row.referenceId);
+            const known = ref && attachmentKey({ ...ref, attachmentRef: row.attachmentRef }) === row.metadata;
+            return [{ referenceId: row.referenceId, attachmentRef: row.attachmentRef, state: "consumed",
+                    bytes: row.bytes, nextOffset: row.bytes, digest: row.digest, consumedAt: row.associatedAt,
+                    consumedCommandId: query.commandId, consumedRequestId: query.requestId, name: known ? ref.name : "",
+                    ...(known && ref.mime ? { mime: ref.mime } : {}) }];
+        });
+        this.recheckUnchanged(authority, bound);
+        return views;
     }
     /** Path-free diagnostic read of one staging record (null when it does not exist). */
     inspect(authority, referenceId) {
@@ -414,10 +515,11 @@ export class TaskInputStagingStore {
     dispose() {
         if (!this.owner)
             return;
-        this.revokeAll();
+        this.clearParts();
+        this.receipts.close();
         this.owner.close();
         this.owner = undefined;
-        const incomplete = this.records.size > 0;
+        const incomplete = this.recoveryBlocked || this.records.size > 0;
         this.records.clear();
         if (incomplete)
             throw new BridgeError("internal/bridge-error");
@@ -450,7 +552,7 @@ export class TaskInputStagingStore {
         closeSync(fd);
     }
     writePart(key, offset, data) {
-        const fd = openSync(this.filePath(key), "r+");
+        const fd = this.openPart(key, constants.O_RDWR);
         try {
             const written = writeSync(fd, data, 0, data.length, offset);
             if (written !== data.length)
@@ -461,10 +563,40 @@ export class TaskInputStagingStore {
         }
     }
     readWindow(key, offset, length) {
-        return readFileSync(this.filePath(key)).subarray(offset, offset + length);
+        return this.readPart(key).subarray(offset, offset + length);
     }
     fullDigest(key) {
-        return createHash("sha256").update(readFileSync(this.filePath(key))).digest("hex");
+        return createHash("sha256").update(this.readPart(key)).digest("hex");
+    }
+    openPart(key, flags) {
+        try {
+            const path = this.filePath(key);
+            if (!lstatSync(path).isFile())
+                throw new BridgeError("file/conflict");
+            const fd = openSync(path, flags | (constants.O_NOFOLLOW ?? 0));
+            try {
+                const info = fstatSync(fd);
+                if (!info.isFile() || info.nlink !== 1 || info.size > BOT_TASK_EXPORT_MAX_BYTES)
+                    throw new BridgeError("file/conflict");
+                return fd;
+            }
+            catch (error) {
+                closeSync(fd);
+                throw error;
+            }
+        }
+        catch {
+            throw new BridgeError("file/conflict");
+        }
+    }
+    readPart(key) {
+        const fd = this.openPart(key, constants.O_RDONLY);
+        try {
+            return readFileSync(fd);
+        }
+        finally {
+            closeSync(fd);
+        }
     }
     receipt(record) {
         const value = record.state === "staging"
@@ -476,6 +608,7 @@ export class TaskInputStagingStore {
         return parsed;
     }
     recheckUnchanged(authority, bound) {
+        this.assertOpen();
         if (!sameBinding(authority.recheck(), bound))
             throw new BridgeError("permission/denied");
     }

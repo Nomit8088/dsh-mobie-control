@@ -1,5 +1,5 @@
 import { BridgeError } from '@dsh-mobile/protocol';
-import { TaskJournal, taskHash, type TaskCommand, type TaskReceipt } from '@dsh-mobile/protocol/task-journal';
+import { TaskJournal, taskHash, negotiatedBind, type BindChannel, type BindProof, type TaskCommand, type TaskReceipt } from '@dsh-mobile/protocol/task-journal';
 
 const denied = (): never => { throw new BridgeError('permission/denied'); };
 export type TaskAction = 'discuss' | 'inspect' | 'test' | 'writeCode' | 'publishMR';
@@ -46,17 +46,24 @@ export interface HostCommandAdapter {
   // Must verify owner, lease, current revisions, actual workspace, full context and enforceability.
   // For digest-only status checks, payload is undefined and actor carries the verified scope.
   authorize(command: TaskCommand, payload: unknown, actor?: Readonly<Record<string, unknown>>): void;
-  bind(command: TaskCommand, requestId: string, payload: unknown): Promise<string>;
+  bind(command: TaskCommand, requestId: string, payload: unknown,
+    decide?: (outcome: 'busy' | 'unverified' | 'creating') => boolean): Promise<string | null>;
+  canRefuse?(command: TaskCommand, requestId: string): boolean | Promise<boolean>;
   submit(command: TaskCommand, requestId: string, payload: unknown, recheck: () => void): Promise<{accepted: true; sessionId: string} | {accepted: false; receipt: TaskReceipt}>;
   evidence(command: TaskCommand, requestId: string): Promise<TaskReceipt | undefined>;
 }
 
-export class HostCommands {
+export class HostCommands<C extends BindChannel | undefined = undefined> {
+  private readonly channel?: C;
   private readonly journal: TaskJournal;
   private readonly host: HostCommandAdapter;
-  constructor(journal: TaskJournal, host: HostCommandAdapter) { this.journal = journal; this.host = host; }
+  constructor(journal: TaskJournal, host: HostCommandAdapter, channel?: C) {
+    this.journal = journal; this.host = host; this.channel = channel;
+  }
 
-  async run(command: TaskCommand, payload: unknown, statusOnly = false, actor?: Readonly<Record<string, unknown>>): Promise<TaskReceipt | null> {
+  run(command: TaskCommand, payload: unknown, statusOnly?: boolean, actor?: Readonly<Record<string, unknown>>):
+    Promise<TaskReceipt | null | (C extends BindChannel ? BindProof : never)>;
+  async run(command: TaskCommand, payload: unknown, statusOnly = false, actor?: Readonly<Record<string, unknown>>): Promise<TaskReceipt | BindProof | null> {
     const digestOnly = statusOnly && payload === undefined;
     if (digestOnly) {
       if (!actor || typeof actor !== 'object' || Array.isArray(actor)) denied();
@@ -65,16 +72,40 @@ export class HostCommands {
     }
     const check = () => this.host.authorize(command, payload, actor);
     check();
-    const {fresh,receipt} = statusOnly ? {fresh:false,receipt:this.journal.status(command)} : this.journal.begin(command);
+    const channel = command.kind === 'bind' && this.host.canRefuse && negotiatedBind(this.channel) ? this.channel : undefined;
+    const {fresh,receipt} = statusOnly ? {fresh:false,receipt:this.journal.status(command)} : this.journal.begin(command,undefined,
+      channel ? {channel,payload,side:'host'} : undefined);
     if (!receipt) return null;
+    const refusal = async () => {
+      const proof = this.journal.bindDecisions.proof(command,receipt.requestId,channel);
+      if (!proof) return null;
+      const absent = await this.host.canRefuse?.(command,receipt.requestId);
+      check();
+      if (absent !== true || this.journal.status(command)?.phase !== 'unknown'
+        || this.journal.bindDecisions.proof(command,receipt.requestId,channel)?.refusalDigest !== proof.refusalDigest) denied();
+      return proof;
+    };
     try {
       if (!fresh) {
         if (command.kind === 'bind' && receipt.phase === 'bound') return receipt;
+        if (channel) {
+          const proof = await refusal();
+          if (proof) return proof;
+        }
         const evidence = await this.host.evidence(command,receipt.requestId);
         if (evidence) this.journal.record(command,evidence);
       } else if (command.kind === 'bind') {
         check();
-        const sessionId = await this.host.bind(command,receipt.requestId,payload);
+        let active = true;
+        const decide = channel ? (outcome: 'busy' | 'unverified' | 'creating') => {
+          if (!active) denied();
+          check();
+          return this.journal.bindDecisions.decide(command,receipt.requestId,outcome);
+        } : undefined;
+        let sessionId: string | null;
+        try { sessionId = await this.host.bind(command,receipt.requestId,payload,decide); }
+        finally { active = false; }
+        if (sessionId === null) return await refusal();
         this.journal.record(command,{...receipt,sessionId,phase:'bound'});
       } else {
         check();

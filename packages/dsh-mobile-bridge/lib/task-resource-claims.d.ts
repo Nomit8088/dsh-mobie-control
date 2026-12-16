@@ -76,6 +76,10 @@ export declare class TaskResourceClaims {
         state: 'acquired';
         claim: TaskResourceClaim;
     } | Blocked;
+    /** A point-in-time check only. The caller still needs continuous OS enforcement until termination. */
+    checkStart(handle: TaskResourceClaim): {
+        state: 'held';
+    } | Blocked;
     release(handle: TaskResourceClaim, proof?: 'terminal' | 'neverStarted'): {
         state: 'released';
     } | Blocked;

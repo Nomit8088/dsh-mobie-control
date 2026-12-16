@@ -249,8 +249,8 @@ test("R11 fence: a fence that outlasts the execution lease expires the Bot turn 
   await host["onLeaseExpired"](bound.sessionId); // the armed timer's callback, invoked directly
   for (let i = 0; i < 3; i++) await host.reconcileGrants();
   await host.renewLeases();
-  assert.equal(agent.status, "idle", "the Bot turn ends at its lease deadline");
-  assert.equal(agent.cancelCalls.length, 1, "stopped once by lease expiry, never by the fence loops");
+  assert.equal(agent.status, "running");
+  assert.equal(agent.cancelCalls.length, 0, "expiry freezes the root without cancelling the active phase");
   assert.equal(host.db.prepare("SELECT reason FROM cordis_task_tombstones WHERE session_id=?").get(bound.sessionId)?.reason, "expired");
   assert.equal(host.activeLeaseCount, 0);
   // The expired root stays closed even after the grant comes back.
@@ -270,7 +270,8 @@ test("R2 N-1: a definite revocation (committed policy without the grant) still t
   dsh.agents.get(bound.sessionId).startTurn();
   s.grant = { state: "revoked" };
   const rec = await host.reconcileGrants();
-  assert.deepEqual(rec.confirmed, [bound.sessionId]);
+  assert.deepEqual(rec.confirmed, []);
+  assert.equal(host.stopUndeliveredRecords()[0].sessionId, bound.sessionId);
   assert.equal(host.db.prepare("SELECT reason FROM cordis_task_tombstones WHERE session_id=?").get(bound.sessionId)?.reason, "withdrawn");
   s.grant = { state: "granted", epoch: 5 };
   await assert.rejects(host.run(mcmd, undefined, true, () => {}, a), { code: "permission/denied" });
@@ -408,9 +409,9 @@ test("R2 N-7: a SQLite failure while marking one target does not skip the remain
   s.grant = { state: "revoked" };
   await host.reconcileGrants();
   assert.equal(thrown, true);
-  // Both live turns were stopped in this pass, and the failed mark is queued for retry.
-  assert.equal(dsh.agents.get(one.bound.sessionId).status, "idle");
-  assert.equal(dsh.agents.get(two.bound.sessionId).status, "idle");
+  // A failed mark is retried without cancelling either live phase.
+  assert.equal(dsh.agents.get(one.bound.sessionId).status, "running");
+  assert.equal(dsh.agents.get(two.bound.sessionId).status, "running");
   host["markTerminatedImmediate"] = orig;
   await host.reconcileGrants();
   assert.equal(host.db.prepare("SELECT COUNT(*) AS n FROM cordis_task_tombstones").get().n, 2);
@@ -762,7 +763,8 @@ test("R11 P2-B: a Bridge restart during a fence re-arms one lease for a live Bot
   assert.equal(h2["leases"].get(bound.sessionId), armed, "a deferred pass never re-arms or extends the lease");
   s.mono += 60_000;
   await h2["onLeaseExpired"](bound.sessionId);
-  assert.equal(agent.status, "idle");
+  assert.equal(agent.status, "running");
+  assert.equal(agent.cancelCalls.length, 0);
   assert.equal(h2.db.prepare("SELECT reason FROM cordis_task_tombstones WHERE session_id=?").get(bound.sessionId)?.reason, "expired");
 });
 

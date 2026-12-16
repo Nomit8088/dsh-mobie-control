@@ -263,12 +263,14 @@ test("M1-C in-process DSH observer: direct turns and queued input in aliased or 
   assert.equal(obs.directDsh(claim, "acquire"), "unknown", "the run's own queued input is not a direct writer");
   assert.equal(obs.run(claim, "release"), "running");
   bot.finishTurn(bot.startTurn());
+  assert.equal(obs.run(claim, "release"), "unknown", "idle alone is not a terminal trace");
+  runs.run_1.settled = true;
   assert.equal(obs.run(claim, "release"), "ended");
   assert.equal(obs.run({ ...claim, ownerRunId: "run_unknown" }, "release"), "unknown");
   dsh.simulateCrash();
+  assert.equal(obs.run(claim, "release"), "unknown", "a saved terminal flag cannot substitute for the agent");
+  runs.run_1.settled = false;
   assert.equal(obs.run(claim, "release"), "unknown", "no live agent after a crash");
-  runs.run_1.settled = true;
-  assert.equal(obs.run(claim, "release"), "ended", "the host holds a terminal trace or confirmed stop");
 });
 
 // -------------------------------------------------------------------------------------------------------------
@@ -395,7 +397,7 @@ test("M1-C residual listener on a claimed port waits even when the fence says id
   assert.equal((await env.submit(env.message("ws", sid, "ctx_port2", { revision: 2 }))).phase, "accepted");
 });
 
-test("M1-C reopen, long offline (C6) and a missing volume never release; only the fence's stopped does", { skip: gitSkip }, async t => {
+for (const completed of [false, true]) test(`M1-C reopen, long offline (C6), missing volume and missing agent keep the claim (${completed ? 'completed' : 'interrupted'})`, { skip: gitSkip }, async t => {
   const tree = makeTree(t);
   const state = { nowMs: 1_700_000_000_000, grantEpoch: 3 };
   const shared = [{ kind: "databaseFile", path: tree.testDb }];
@@ -410,7 +412,9 @@ test("M1-C reopen, long offline (C6) and a missing volume never release; only th
   const s2 = await first.bind("ws2", "task_2");
   const m = first.message("ws1", sid, "ctx_long");
   assert.equal((await first.submit(m)).phase, "accepted");
-  dsh.agents.get(sid).startTurn();
+  const agent = dsh.agents.get(sid);
+  const turn = agent.startTurn();
+  if (completed) agent.finishTurn(turn);
   const { requestId, claimId } = first.record(m);
   first.close();
   dsh.simulateCrash();
@@ -420,8 +424,9 @@ test("M1-C reopen, long offline (C6) and a missing volume never release; only th
   const second = openHost(t, { tree, dsh, fence, map, state, observers, leaseWindowMs: 150 });
   await second.host.recover();
   assert.deepEqual(second.ledger.active().map(c => c.claimId), [claimId]);
-  assert.equal((await second.status(m)).phase, "failed");
-  assert.equal(second.record(m).releasable, true);
+  assert.equal((await second.status(m)).phase, completed ? "completed" : "failed");
+  if (completed) assert.equal(second.record(m).releasable, true);
+  assert.equal(second.record(m).state, "held");
   state.nowMs += 30 * 24 * 3600_000;
   state.age = 30 * 24 * 3600_000;
   await delay(300);
@@ -443,7 +448,15 @@ test("M1-C reopen, long offline (C6) and a missing volume never release; only th
   await assertRefusal(second, second.message("ws2", s2, "ctx_offline", { taskId: "task_2", revision: 2 }), "unverified", { state: "paused", reason: "storage" });
   renameSync(parked, tree.wt1);
 
-  // Back online with the run proven stopped by the fence: released, and the other worktree proceeds.
+  // Descendant proof cannot replace a missing agent. Re-observe the original session first.
+  await second.host.reconcileGrants();
+  assert.equal(second.record(m).state, "held");
+  if (!completed) {
+    assert.deepEqual(second.ledger.active().map(c => c.claimId), [claimId]);
+    await assertBindRefused(second, "ws2", "task_4");
+    return;
+  }
+  dsh.makeAgent(sid);
   await second.host.reconcileGrants();
   assert.equal(second.record(m).state, "released");
   assert.equal((await second.submit(second.message("ws2", s2, "ctx_after", { taskId: "task_2", revision: 3 }))).phase, "accepted");

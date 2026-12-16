@@ -401,6 +401,8 @@ test("N3 original-command association is persistent and idempotent; other comman
   // A command already journaled without references can never be relabelled as carrying them.
   const ref2 = f.issue(file, dest).attach().reference;
   const plan2 = f.refs.checkSend(f.ctx(), dest, [ref2.referenceId], host);
+  await rejects(() => f.refs.associate(f.ctx(), plan2, { ...triple, requestId: 'different' }), 'file/conflict');
+  await rejects(() => f.refs.associate(f.ctx(), plan2, { ...triple, commandId: 'different' }), 'file/conflict');
   const other = { ...command, commandId: "d".repeat(64) };
   new TaskJournal(f.db).begin(other);
   const journaled = f.state();
@@ -412,7 +414,7 @@ test("N3 original-command association is persistent and idempotent; other comman
   assert.deepEqual(f.state(), journaled);
 });
 
-for (const scenario of ['scope', 'partial', 'revoked', 'expired', 'changed-set', 'node-expired', 'late-proof']) test(`N3 to B3 staging and receipt isolation: ${scenario}`, async t => {
+for (const scenario of ['lost', 'scope', 'partial', 'revoked', 'expired', 'changed-set', 'node-expired', 'late-proof']) test(`N3 to B3 staging and receipt isolation: ${scenario}`, async t => {
   const { TaskInputStagingStore } = await import('../../dsh-mobile-bridge/lib/task-input-staging.js');
   const f = await fixture(t, { referenceTtlMs: scenario === 'expired' ? 300_000 : 10_000 });
   const source = await f.seedTask();
@@ -421,17 +423,38 @@ for (const scenario of ['scope', 'partial', 'revoked', 'expired', 'changed-set',
   for (const size of [300 * 1024, 27]) {
     refs.push({ ...f.issue(await f.snapshot(source, `${size}.bin`, randomBytes(size)), dest).attach().reference, spaceId: f.scope.spaceId });
   }
-  const binding = { ...f.scope, sessionId: 'sess_b2', taskId: dest, bindingRevision: f.revisionOf(f.scope, dest) };
+  const binding = { ...f.scope, workspaceId: 'ws', hostId: HOST, grantEpoch: 5, switchRevision: 1, sessionId: 'sess_b2', taskId: dest, bindingRevision: f.revisionOf(f.scope, dest) };
   const store = new TaskInputStagingStore({ directory: join(f.dir, 'bridge') });
   const auth = { now: () => f.clock.time, recheck: () => binding, reference: id => refs.find(r => r.referenceId === id) };
   const host = inputHost(); // synthetic admission only, real staging and digest verification
   let chunks = 0;
   host.chunk = async (_, request) => { chunks++; return store.chunk(auth, request); };
   const triple = taskFileReferenceCommand(await f.messageCommand(dest));
-  f.refs.associate(f.ctx(), f.refs.checkSend(f.ctx(), dest, refs.map(r => r.referenceId), host), triple);
+  const args = { taskId: dest, threadId: f.scope.threadId, fileReferenceIds: refs.map(r => r.referenceId) };
+  assert.equal(checkTaskArgs('bot/task/send', args), true);
+  assert.throws(() => f.refs.checkSend(f.ctx(), dest, undefined, host), { code: 'protocol/args-invalid' });
+  f.refs.associate(f.ctx(), f.refs.checkSend(f.ctx(), dest, args.fileReferenceIds, host), triple);
   const attachments = await f.refs.stage(f.ctx(), triple, host);
   assert.equal(chunks, 4);
   const cmd = { ...triple, bindingRevision: binding.bindingRevision, attachments };
+  if (scenario === 'lost') {
+    store.prepareCommand(auth, cmd);
+    assert.throws(() => store.prepareCommand(auth, cmd));
+    store.associateCommand(auth, cmd);
+    store.dispose();
+    const reopened = new TaskInputStagingStore({ directory: join(f.dir, 'bridge') });
+    const rows = reopened.receiptEvidence(auth, cmd);
+    assert.deepEqual(rows.map(r => [r.referenceId, r.digest, r.bytes, r.evidence, r.cleanup]),
+      attachments.map(a => [a.referenceId, a.digest, a.bytes, 'associated', 'released']));
+    assert.deepEqual(f.open().byCommand(f.scope, triple, f.resolveHost).map(r => r.state), ['verified', 'verified']);
+    // A synthetic admission acknowledgement is supplied separately. Lookup alone cannot consume anything.
+    const proof = { ...triple, sessionId: binding.sessionId, bindingRevision: binding.bindingRevision,
+      attachmentRefs: rows.map(r => r.attachmentRef) };
+    assert.deepEqual(f.refs.consume(f.ctx(), triple, proof).map(r => r.state), ['consumed', 'consumed']);
+    assert.equal(chunks, 4);
+    reopened.dispose();
+    return;
+  }
   if (scenario === 'node-expired' || scenario === 'late-proof') {
     f.clock.time = refs[0].expiresAt;
     if (scenario === 'node-expired') await assert.rejects(f.refs.stage(f.ctx(), triple, host));
@@ -490,7 +513,8 @@ test("N3 explicit staging verifies full bytes on the target, verified is not con
   await rejects(() => f.refs.consume(f.ctx(), { ...triple, requestId: "task_other" }, proof), "file/not-found");
   views = f.refs.byCommand(f.scope, triple, f.resolveHost);
   assert.deepEqual(views.map(v => v.state), ["verified", "verified"], "rejected proofs change nothing");
-  const consumed = f.refs.consume(f.ctx(), triple, { ...proof, attachmentRefs: [...refs].reverse() });
+  await rejects(() => f.refs.consume(f.ctx(), triple, { ...proof, attachmentRefs: [...refs].reverse() }), "file/conflict");
+  const consumed = f.refs.consume(f.ctx(), triple, proof);
   assert.ok(consumed.every(v => v.state === "consumed" && v.consumedCommandId === triple.commandId
     && v.consumedRequestId === triple.requestId && v.consumedAt === f.clock.time && parseBotTaskFileReferenceView(v)));
   const settled = f.state();
@@ -694,7 +718,7 @@ test("I4 cross-adapter host reopen: bridge loses the record, original triple loo
   const reopened = new TaskInputStagingStore({ directory: join(f.dir, "bridge") });
   assert.deepEqual(reopened.commandReceipts(auth, { ...triple, bindingRevision: binding.bindingRevision }), []);
   assert.equal(reopened.inspect(auth, refs[0].referenceId), null);
-  assert.equal(readdirSync(join(f.dir, "bridge")).filter(n => n !== ".owner.sqlite").length, 0);
+  assert.equal(readdirSync(join(f.dir, "bridge")).filter(n => n !== ".owner.sqlite" && n !== ".receipts.sqlite").length, 0);
   assert.throws(() => reopened.associateCommand(auth, { ...triple, bindingRevision: binding.bindingRevision, attachments }),
     e => e.code === "permission/denied");
   assert.deepEqual(f.refs.byCommand(f.scope, triple, f.resolveHost).map(v => v.state), ["verified", "verified"]);
@@ -716,10 +740,10 @@ test("I4 cross-adapter staging crash: reopened directory drops partial bytes and
   const first = { taskId: dest, bindingRevision: binding.bindingRevision, referenceId: ref.referenceId,
     digest: ref.digest, bytes: ref.bytes, offset: 0, data: body.subarray(0, 1024).toString("base64") };
   assert.equal(store.chunk(auth, first).nextOffset, 1024);
-  assert.equal(readdirSync(join(f.dir, "bridge")).filter(n => n !== ".owner.sqlite").length, 1);
+  assert.equal(readdirSync(join(f.dir, "bridge")).filter(n => n !== ".owner.sqlite" && n !== ".receipts.sqlite").length, 1);
   restoreBridgeParts(store, join(f.dir, "bridge"));
   const reopened = new TaskInputStagingStore({ directory: join(f.dir, "bridge") });
-  assert.equal(readdirSync(join(f.dir, "bridge")).filter(n => n !== ".owner.sqlite").length, 0);
+  assert.equal(readdirSync(join(f.dir, "bridge")).filter(n => n !== ".owner.sqlite" && n !== ".receipts.sqlite").length, 0);
   assert.equal(reopened.inspect(auth, ref.referenceId), null);
   assert.deepEqual(reopened.commandReceipts(auth, { ...triple, bindingRevision: binding.bindingRevision }), []);
   assert.deepEqual(f.refs.byCommand(f.scope, triple, f.resolveHost).map(v => v.state), ["staging"]);

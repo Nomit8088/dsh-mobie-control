@@ -1,10 +1,16 @@
-import { TaskJournal, type TaskCommand, type TaskReceipt } from '@dsh-mobile/protocol/task-journal';
+import { TaskJournal, type BindChannel, type BindProof, type TaskCommand, type TaskReceipt } from '@dsh-mobile/protocol/task-journal';
 import type { BotTaskQueueItemResponse, BotTaskQueueSubmitResponse } from '@dsh-mobile/protocol';
 import type { TaskAuthority, TaskScope, TaskService, TaskSources, TaskViewContext } from './task-service.ts';
 import { type QueueSources } from './task-queue.ts';
 export type TaskStatusRef = Pick<TaskCommand, 'taskId' | 'commandId'> & Pick<TaskReceipt, 'requestId'>;
-export type TaskLookup = (command: Readonly<TaskCommand>, requestId: string) => Promise<TaskReceipt | null>;
-export type TaskCall = (command: TaskCommand, payload: unknown, statusOnly: boolean) => Promise<TaskReceipt | null>;
+export type TaskResult = TaskReceipt & {
+    readonly bindRefusal?: BindProof;
+};
+type Channel = {
+    readonly bindChannel?: BindChannel;
+};
+export type TaskLookup = Channel & ((command: Readonly<TaskCommand>, requestId: string, expectedEpoch?: number) => Promise<TaskReceipt | BindProof | null>);
+export type TaskCall = Channel & ((command: TaskCommand, payload: unknown, statusOnly: boolean) => Promise<TaskReceipt | BindProof | null>);
 export declare function encodeTaskCommand(scope: TaskScope, grant: TaskAuthority, kind: TaskCommand['kind']): {
     command: TaskCommand;
     payload: {
@@ -97,7 +103,8 @@ export declare class TaskCommands {
      */
     submitQueued(scope: TaskScope, args: unknown, sources: QueueSources, viewCtx: TaskViewContext, lookup: TaskLookup, call: TaskCall): Promise<BotTaskQueueSubmitResponse>;
     /** Reconcile exactly one existing intent. Never adopt a binding or submit its first message. */
-    status(scope: TaskScope, ref: TaskStatusRef, sources: TaskSources, lookup: TaskLookup): Promise<TaskReceipt>;
+    status(scope: TaskScope, ref: TaskStatusRef, sources: TaskSources, lookup: TaskLookup): Promise<TaskResult>;
     send(scope: TaskScope, taskId: string, sources: TaskSources, call: TaskCall): Promise<TaskReceipt>;
     private command;
 }
+export {};

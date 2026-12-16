@@ -1,4 +1,4 @@
-import { TaskJournal, type TaskCommand, type TaskReceipt } from '@dsh-mobile/protocol/task-journal';
+import { TaskJournal, type BindChannel, type BindProof, type TaskCommand, type TaskReceipt } from '@dsh-mobile/protocol/task-journal';
 export type TaskAction = 'discuss' | 'inspect' | 'test' | 'writeCode' | 'publishMR';
 export interface SkillIdentity {
     skillId: string;
@@ -35,7 +35,8 @@ export declare class TaskOrigin {
 }
 export interface HostCommandAdapter {
     authorize(command: TaskCommand, payload: unknown, actor?: Readonly<Record<string, unknown>>): void;
-    bind(command: TaskCommand, requestId: string, payload: unknown): Promise<string>;
+    bind(command: TaskCommand, requestId: string, payload: unknown, decide?: (outcome: 'busy' | 'unverified' | 'creating') => boolean): Promise<string | null>;
+    canRefuse?(command: TaskCommand, requestId: string): boolean | Promise<boolean>;
     submit(command: TaskCommand, requestId: string, payload: unknown, recheck: () => void): Promise<{
         accepted: true;
         sessionId: string;
@@ -45,11 +46,12 @@ export interface HostCommandAdapter {
     }>;
     evidence(command: TaskCommand, requestId: string): Promise<TaskReceipt | undefined>;
 }
-export declare class HostCommands {
+export declare class HostCommands<C extends BindChannel | undefined = undefined> {
+    private readonly channel?;
     private readonly journal;
     private readonly host;
-    constructor(journal: TaskJournal, host: HostCommandAdapter);
-    run(command: TaskCommand, payload: unknown, statusOnly?: boolean, actor?: Readonly<Record<string, unknown>>): Promise<TaskReceipt | null>;
+    constructor(journal: TaskJournal, host: HostCommandAdapter, channel?: C);
+    run(command: TaskCommand, payload: unknown, statusOnly?: boolean, actor?: Readonly<Record<string, unknown>>): Promise<TaskReceipt | null | (C extends BindChannel ? BindProof : never)>;
 }
 import { type ContextManifest, type ContextPart } from '@dsh-mobile/protocol/task-journal';
 /** One short-lived buffer per authorized manifest. No unverified bytes reach the adapter. */

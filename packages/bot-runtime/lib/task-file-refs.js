@@ -236,16 +236,25 @@ export class TaskFileReferenceStore {
                 throw new BotError("dsh/target-changed");
             const existing = this.commandRows(owner, command);
             const ids = plan.references.map(r => r.referenceId);
+            if (!ids.length || ids.length > BOT_TASK_FILE_REFERENCE_MAX_PER_INPUT || new Set(ids).size !== ids.length) {
+                throw new BotError("protocol/args-invalid");
+            }
             if (existing.length) {
                 const same = existing.length === ids.length && existing.every(row => row.reference_id === ids[row.input_index ?? -1]);
                 if (!same)
                     throw new BotError("file/conflict");
                 return existing.map(row => this.view(row));
             }
+            // Reject an attempt to replace just one identifier using a disjoint batch.
+            if (this.#db.prepare(`SELECT 1 FROM task_file_references WHERE owner=? AND destination_task_id=?
+        AND (command_id=? OR request_id=?)`).get(owner, command.taskId, command.commandId, command.requestId)) {
+                throw new BotError("file/conflict");
+            }
             // A journaled command without references must never be re-labelled as carrying them.
             if (this.commandJournaled(command.commandId))
                 throw new BotError("file/conflict");
             const now = this.#now();
+            let bytes = 0;
             const update = this.#db.prepare(`UPDATE task_file_references SET state='staging', command_id=?, request_id=?, input_index=?,
         revision=revision+1, updated_at=? WHERE reference_id=? AND owner=? AND state='issued' AND revision=? AND command_id IS NULL`);
             plan.references.forEach((ref, index) => {
@@ -253,10 +262,15 @@ export class TaskFileReferenceStore {
                 if (!row || row.owner !== owner)
                     throw new BotError("file/not-found");
                 this.requireUsable(ctx, row, target, "issued");
+                bytes += row.bytes;
+                if (bytes > TASK_FILE_REFERENCE_MAX_INPUT_BYTES)
+                    throw new BotError("file/too-large");
                 if (Number(update.run(command.commandId, command.requestId, index, now, ref.referenceId, owner, ref.revision).changes) !== 1) {
                     throw new BotError("file/conflict");
                 }
             });
+            if (bytes !== plan.bytes)
+                throw new BotError("file/conflict");
             return this.commandRows(owner, command).map(row => this.view(row));
         });
     }
@@ -329,17 +343,19 @@ export class TaskFileReferenceStore {
             if (!rows.length)
                 throw new BotError("file/not-found");
             const first = rows[0];
+            const current = this.currentTarget(ctx, owner, command.taskId);
+            if (!rows.every(row => sameTarget(this.rowTarget(row), current)))
+                throw new BotError("dsh/target-changed");
             const refs = new Set(proof.attachmentRefs);
             if (proof.taskId !== command.taskId || proof.commandId !== command.commandId || proof.requestId !== command.requestId
                 || proof.sessionId !== first.session_id || proof.bindingRevision !== first.binding_revision
                 || refs.size !== proof.attachmentRefs.length || refs.size !== rows.length
-                || !rows.every(row => row.attachment_ref !== null && refs.has(row.attachment_ref)))
+                || !rows.every((row, i) => row.input_index === i && row.attachment_ref !== null && proof.attachmentRefs[i] === row.attachment_ref))
                 throw new BotError("file/conflict");
             if (rows.every(row => row.state === "consumed"))
                 return rows.map(row => this.view(row));
             if (!rows.every(row => row.state === "verified" || row.state === "consumed"))
                 throw new BotError("file/not-ready");
-            const current = this.currentTarget(ctx, owner, command.taskId);
             for (const row of rows)
                 this.requireUsable(ctx, row, current, "verified");
             const now = this.#now();
@@ -352,7 +368,15 @@ export class TaskFileReferenceStore {
     /** Lost-response lookup: only the original `(taskId, commandId, requestId)`; never a task-wide or newest search. */
     byCommand(scope, command, resolveHost) {
         const owner = this.owner(scope);
-        return this.commandRows(owner, command).filter(row => this.hostAuthorized(resolveHost, row)).map(row => this.view(row));
+        const rows = this.commandRows(owner, command);
+        if (!rows.length)
+            return [];
+        const task = this.taskRecord(owner, command.taskId);
+        if (task.expiresAt <= this.#now() || !rows.every((row, i) => row.input_index === i && this.hostAuthorized(resolveHost, row)
+            && row.session_id === task.target.sessionId && row.host_id === task.target.hostId && row.binding_revision === task.bindingRevision
+            && row.grant_epoch === task.target.grantEpoch && row.switch_revision === task.target.switchRevision))
+            return [];
+        return rows.map(row => this.view(row));
     }
     // ---------------------------------------------------------------------------
     // Maintenance
@@ -463,6 +487,9 @@ export class TaskFileReferenceStore {
         const host = ctx.resolveHost(target.hostId);
         if (!host || host.grantEpoch !== target.grantEpoch || (host.switchRevision !== undefined && host.switchRevision !== target.switchRevision)) {
             throw new BotError("permission/denied");
+        }
+        if (!sameTarget(target, this.currentTarget(ctx, this.owner(ctx.scope), command.taskId))) {
+            throw new StageFailure("failed", "binding_changed");
         }
         const row = this.row(referenceId);
         if (!row || row.state !== "staging" || row.command_id !== command.commandId || row.request_id !== command.requestId) {
