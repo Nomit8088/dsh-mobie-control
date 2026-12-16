@@ -2560,7 +2560,7 @@ export class TaskService {
   }
 
   recordStatus(input: TaskScope, ref: TaskStatusRef, sources: TaskSources, token: string, reply: TaskReceipt) {
-    return this.withStatus(input,ref,sources,'record',(scope,grant,command) => {
+    return this.withStatus(input,ref,sources,'record',(scope,grant,command,_receipt,verifySnapshot) => {
       const owner = digest(scope);
       const check = this.get<StatusCheck>(owner,'statusCheck',command.taskId);
       requireTask(check?.token === token && check.commandId === command.commandId && check.contextId === grant.contextId
@@ -2572,7 +2572,7 @@ export class TaskService {
         return;
       }
       const saved = this.project(owner,command,reply,grant,'statusCheck',token);
-      return saved.phase === reply.phase && saved.sourceSeq === reply.sourceSeq ? saved : undefined;
+      return saved.phase === reply.phase && saved.sourceSeq === reply.sourceSeq ? { receipt: saved, verifySnapshot } : undefined;
     });
   }
 
@@ -2596,6 +2596,9 @@ export class TaskService {
       const guard = this.get<{requireIdle:boolean}>(owner,'firstWrite',id);
       // A refused intent consumes no text and cannot satisfy the takeover first-write fence.
       if (guard?.requireIdle !== false && count === 0) requireTask(target.running === false,'dsh/target-changed');
+      // A running root keeps its actions only so the original command can be looked up. That
+      // includes a completed root still holding resources. Never open a new intent from it.
+      requireTask(target.running !== true,'dsh/target-changed');
     }
     this.snapshots.set(grant,() => this.checkSnapshot(owner,task,result.messages,target,sources));
     return grant;

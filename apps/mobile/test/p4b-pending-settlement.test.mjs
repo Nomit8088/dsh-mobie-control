@@ -1966,3 +1966,38 @@ test("P3-2: listSessions(hide/only) and refreshPending preserve pendingSettlemen
   await store.listSessions();
   assert.equal(store.getSnapshot().pendingSettlements["approval:ap_arch"], undefined);
 });
+
+test("E03 two questions in one session: desktop closes one, phone submits the exact answer to the other only", async t => {
+  const f = makeFixture(HOST_MAC);
+  const responses = [];
+  const questions = [{ id: "compat", question: "兼容策略", options: [{ label: "A" }, { label: "B" }], multiSelect: false, allowCustom: true }];
+  let items = [makeQuestionItem({ questions }), makeQuestionItem({ pendingId: "q_2", interactionKey: "ik_q_2", callId: "other", questions })];
+  const { store, socket } = await connectStore(t, f, {
+    rpc: ({ method, args }) => {
+      switch (method) {
+        case "host/info": return ok({ caps: ["session/list", "session/history", "pending/list", CAP_PENDING_INTERACTION_KEY, "question"] });
+        case "session/list": return ok({ items: [{ sessionId: "S" }] });
+        case "session/history": return ok(HISTORY);
+        case "pending/list": return ok({ revision: 1, items });
+        case "question/respond":
+          responses.push(args);
+          return ok({ submitted: true, settleState: "queued" });
+        default: throw new Error(`unexpected rpc: ${method}`);
+      }
+    },
+  });
+  await store.openHistory("S");
+  await store.refreshPending();
+  assert.equal(store.getSnapshot().pending.length, 2);
+  items = items.slice(0, 1);
+  socket.push({ t: "interaction/closed", sessionId: "S", kind: "question", pendingId: "q_2", interactionKey: "ik_q_2",
+    reason: "settled", external: true, at: f.getNow() + 100 });
+  const answers = buildQuestionAnswers(questions, { compat: { selected: ["B"], custom: "B，保留兼容" } }, { preserveWhitespace: true });
+  await assert.rejects(store.respondPending("S", "q_2", { kind: "question", answers }), { code: "interaction/conflict" });
+  assert.equal(responses.length, 0);
+  await store.respondPending("S", "q_1", { kind: "question", answers });
+  assert.equal(responses.length, 1);
+  assert.equal(responses[0].sessionId, "S");
+  assert.equal(responses[0].pendingId, "q_1");
+  assert.deepEqual(responses[0].answers, [{ id: "compat", selected: ["B"], custom: "B，保留兼容" }]);
+});

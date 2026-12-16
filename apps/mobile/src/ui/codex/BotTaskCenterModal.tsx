@@ -82,6 +82,7 @@ import { metrics, useCodexColors, useCodexFonts, type CodexColors } from "./toke
 import { TopBar, TopBarBackButton, TopBarTitle } from "./TopBar.tsx";
 
 export interface BotTaskCenterOverlayProps {
+  readonly dispatchPanel?: React.ReactNode;
   readonly visible: boolean;
   readonly botTitle: string;
   readonly connectionState: BotConnectionState | undefined;
@@ -307,6 +308,7 @@ function describeConnectionLabel(state: BotConnectionState | undefined, offlineR
 }
 
 export function BotTaskCenterOverlay({
+  dispatchPanel,
   visible,
   botTitle,
   connectionState,
@@ -432,6 +434,7 @@ export function BotTaskCenterOverlay({
         </TopBar>
 
         <ScrollView style={styles.scroll} contentContainerStyle={[styles.scrollContent, { paddingBottom: metrics.space.xxl + insets.bottom }]}>
+          {dispatchPanel}
           {degradedBanner ? (
             <Card style={[styles.noticeCard, { borderColor: toneColor(degradedBanner.tone, colors) }]}>
               <Text style={text(fonts.small, { color: toneColor(degradedBanner.tone, colors), weight: "600" })}>
@@ -972,6 +975,7 @@ export function BotTaskCenterOverlay({
       </TopBar>
 
       <ScrollView style={styles.scroll} contentContainerStyle={[styles.scrollContent, { paddingBottom: metrics.space.xxl + insets.bottom }]}>
+        {dispatchPanel}
         {degradedBanner ? (
           <Card style={[styles.noticeCard, { borderColor: toneColor(degradedBanner.tone, colors) }]}>
             <Text style={text(fonts.small, { color: toneColor(degradedBanner.tone, colors), weight: "600" })}>
@@ -1277,7 +1281,7 @@ function TaskQueueSection({
               </View>
             </View>
             <Text style={text(fonts.small, { color: ownText === null ? colors.textTertiary : colors.text })}>
-              {ownText === null ? TASK_QUEUE_TEXT_UNAVAILABLE : taskQueuePreviewText(ownText, 200)}
+              {ownText === null ? TASK_QUEUE_TEXT_UNAVAILABLE : ownText}
             </Text>
             {view.reason ? <Text style={text(fonts.tiny, { color: toneColor(view.tone, colors) })}>{view.reason}</Text> : null}
             <Text style={text(fonts.micro, { color: colors.textTertiary })}>
@@ -1285,12 +1289,12 @@ function TaskQueueSection({
               {!view.terminal ? ` · 保留至 ${formatTaskSyncTime(item.expiresAt)}` : ""}
             </Text>
             {unknown ? (
-              <Text style={text(fonts.micro, { color: colors.warn, weight: "600" })}>上次操作结果未知；再次操作会沿用原操作编号</Text>
+              <Text style={text(fonts.micro, { color: colors.warn, weight: "600" })}>{unknown === "submit" ? "提交结果未知，只核对原命令" : "上次操作结果未知，再次操作会沿用原操作编号"}</Text>
             ) : null}
             {actions.note ? <Text style={text(fonts.micro, { color: colors.textTertiary })}>{actions.note}</Text> : null}
             {actions.edit || actions.withdraw || actions.submit || actions.review ? (
               <View style={styles.inlineRow}>
-                {actions.submit ? (
+                {actions.submit && !!ownText?.trim() && unknown !== "submit" ? (
                   <ActionButton
                     label={busy === "submit" ? "正在提交…" : "提交"}
                     size="sm"
@@ -1300,7 +1304,7 @@ function TaskQueueSection({
                     accessibilityLabel={`提交第 ${item.ordinal} 条跟进到目标电脑（需确认）`}
                     onPress={() => confirmThen(
                       "提交这条跟进？",
-                      "提交后会作为新消息发给目标电脑上的原会话，不能撤回。"
+                      `将发给 ${task.target.hostName || task.target.hostId} · ${task.target.versionFamily} · ${task.target.sessionId}，不能撤回。`
                         + (items.some(other => other.itemId !== item.itemId && taskQueueItemEditable(other))
                           ? "其余等待中的跟进会因任务上下文变化而只能撤回。" : ""),
                       "确认提交",
@@ -1319,7 +1323,7 @@ function TaskQueueSection({
                     onPress={() => onReviewQueueItem?.(taskId, item.itemId)}
                   />
                 ) : null}
-                {actions.edit ? (
+                {actions.edit && unknown !== "submit" ? (
                   <ActionButton
                     label={busy === "edit" ? "正在保存…" : "编辑"}
                     size="sm"
@@ -1329,7 +1333,7 @@ function TaskQueueSection({
                     onPress={() => chooseReplacement(candidates, messageId => onEditQueueItem?.(taskId, item.itemId, messageId))}
                   />
                 ) : null}
-                {actions.withdraw ? (
+                {actions.withdraw && unknown !== "submit" ? (
                   <ActionButton
                     label={busy === "withdraw" ? "正在撤回…" : "撤回"}
                     size="sm"

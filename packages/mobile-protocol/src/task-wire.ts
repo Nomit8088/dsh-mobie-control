@@ -1,4 +1,4 @@
-import { isAccountId, isSha256Hex } from './bot-contracts.ts';
+import { BOT_TASK_FILE_REFERENCE_MAX_PER_INPUT, isAccountId, isSha256Hex } from './bot-contracts.ts';
 import type { BotDshLeaseRequest } from './bot-dsh.ts';
 import { platformParseData } from './platform-data.ts';
 import { checkPlatformWindow, platformCanonicalJson } from './platform-sign.ts';
@@ -13,7 +13,7 @@ export const PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH = '/api/v1/bot-nodes/task-dir
 export const PLATFORM_BOT_NODE_TASK_LEASES_PATH = '/api/v1/bot-nodes/task-leases';
 export const BOT_TASK_METHODS = [
   'task/discover', 'task/bind', 'task/context/put', 'task/submit', 'task/status', 'task/pending',
-  'task/export/list', 'task/export/chunk',
+  'task/export/list', 'task/export/chunk', 'task/input/chunk',
 ] as const;
 export type BotTaskMethod = typeof BOT_TASK_METHODS[number];
 /** Read-only v2 methods: no `command`, allowed with `taskWrites: false`, scoped to one bound task session. */
@@ -22,8 +22,18 @@ export type BotTaskReadMethod = typeof BOT_TASK_READ_METHODS[number];
 export function isBotTaskReadMethod(m: unknown): m is BotTaskReadMethod {
   return typeof m === 'string' && (BOT_TASK_READ_METHODS as readonly string[]).includes(m);
 }
-/** Optional host capabilities that an old Gateway may reject at registration (HTTP 400 fallback). */
-export const BOT_TASK_OPTIONAL_METHODS = BOT_TASK_READ_METHODS;
+/** Node-to-Bridge target input staging methods. Never read-only: these write isolated staging bytes. */
+export const BOT_TASK_INPUT_METHODS = ['task/input/chunk'] as const;
+export type BotTaskInputMethod = typeof BOT_TASK_INPUT_METHODS[number];
+export function isBotTaskInputMethod(m: unknown): m is BotTaskInputMethod {
+  return typeof m === 'string' && (BOT_TASK_INPUT_METHODS as readonly string[]).includes(m);
+}
+/**
+ * Optional host capabilities that an old Gateway may reject at registration (HTTP 400 fallback).
+ * This is a registration fallback list, not the read-only allow-list: `BOT_TASK_READ_METHODS` stays
+ * read-only and never contains `task/input/chunk`.
+ */
+export const BOT_TASK_OPTIONAL_METHODS = [...BOT_TASK_READ_METHODS, ...BOT_TASK_INPUT_METHODS] as const;
 
 // ---------------------------------------------------------------------------
 // P4-D declared-deliverable export (design 07). Coordinates come only from persisted
@@ -272,11 +282,13 @@ const exportVersion = (v: unknown): v is string => typeof v === 'string' && v.le
 const exportName = (v: unknown): v is string => typeof v === 'string' && v.length >= 1 && v.length <= 256
   && !/[\\/\u0000-\u001f\u007f]/.test(v) && v !== '.' && v !== '..';
 const exportMime = (v: unknown): v is string => typeof v === 'string' && (Object.values(BOT_TASK_EXPORT_TYPES) as string[]).includes(v);
-const b64Exact = (data: unknown, length: number): boolean => {
-  if (typeof data !== 'string' || data.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(data)) return false;
+const b64DecodedLength = (data: unknown): number | null => {
+  if (typeof data !== 'string' || data.length % 4 !== 0
+    || !/^[A-Za-z0-9+/]*={0,2}$/.test(data)) return null;
   const pad = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0;
-  return (data.length / 4) * 3 - pad === length;
+  return (data.length / 4) * 3 - pad;
 };
+const b64Exact = (data: unknown, length: number): boolean => b64DecodedLength(data) === length;
 
 export function parseBotTaskExportListResponse(value: unknown): BotTaskExportListResponseWire | null {
   return platformParseData<BotTaskExportListResponseWire>(value, v => {
@@ -324,4 +336,109 @@ export function parseBotTaskExportChunkResponse(value: unknown): BotTaskExportCh
     const c = v as BotTaskExportChunkResponseWire;
     return c.offset + c.length <= c.bytes && c.eof === (c.offset + c.length === c.bytes) && b64Exact(c.data, c.length);
   });
+}
+
+// ---------------------------------------------------------------------------
+// P5 fixed-version task file reference target input staging (design 07).
+// The node sends bytes only after the reference was issued (preview/attach confirmation) and
+// the target task input is explicitly sent. Bridge writes only its own isolated staging area,
+// never a workspace, and answers with a verified receipt only after full length + SHA-256.
+// ---------------------------------------------------------------------------
+
+// The outer task frame also carries the existing authenticated `scope`; this payload shape is the
+// exact method-specific argument set (the caller validates `scope` separately).
+export interface BotTaskInputChunkRequestWire {
+  readonly taskId: string;
+  readonly bindingRevision: number;
+  readonly referenceId: string;
+  readonly digest: string;
+  readonly bytes: number;
+  readonly offset: number;
+  /** Base64 of exactly the bytes `offset..offset+decodedLength`. */
+  readonly data: string;
+}
+export interface BotTaskInputChunkResponseWire {
+  /** Contiguous bytes accepted so far, including idempotent replay. */
+  readonly nextOffset: number;
+  /** True only when nextOffset === bytes and full-file SHA-256 equals digest. */
+  readonly verified: boolean;
+  /** Opaque target-side attachment reference; present only with verified=true. Never a path. */
+  readonly attachmentRef?: string;
+}
+
+export function parseBotTaskInputChunkRequest(value: unknown): BotTaskInputChunkRequestWire | null {
+  return platformParseData<BotTaskInputChunkRequestWire>(value, v => {
+    if (!platformExact(v, {
+      taskId: taskTokenId,
+      bindingRevision: positive,
+      referenceId: taskTokenId,
+      digest: isSha256Hex,
+      bytes: b => positive(b) && (b as number) <= BOT_TASK_EXPORT_MAX_BYTES,
+      offset: nonNegSafeInt,
+      data: d => typeof d === 'string',
+    })) return false;
+    const req = v as BotTaskInputChunkRequestWire;
+    const length = b64DecodedLength(req.data);
+    return length !== null && length >= 1 && length <= BOT_TASK_EXPORT_CHUNK_BYTES
+      && req.offset < req.bytes && req.offset + length <= req.bytes;
+  });
+}
+
+export function parseBotTaskInputChunkResponse(value: unknown): BotTaskInputChunkResponseWire | null {
+  return platformParseData<BotTaskInputChunkResponseWire>(value, v => {
+    const rec = v as Record<string, unknown>;
+    const verified = rec?.verified === true;
+    if (!platformExact(v, {
+      nextOffset: n => nonNegSafeInt(n) && (n as number) <= BOT_TASK_EXPORT_MAX_BYTES,
+      verified: x => typeof x === 'boolean',
+      ...(verified ? { attachmentRef: taskTokenId } : {}),
+    })) return false;
+    const res = v as BotTaskInputChunkResponseWire;
+    // A verified receipt always carries the opaque attachment reference; an unverified one never does.
+    return res.verified === (res.attachmentRef !== undefined);
+  });
+}
+
+/**
+ * One verified target task input attachment. The node places the resolved metadata in the target
+ * message command payload after `task/input/chunk` verified that exact attachmentRef; the Bridge
+ * host must cross-check it against its own staged record and the task binding before using it.
+ * The current Cordis task host proves only text prompt input; host consumption of this entry is
+ * not claimed until a file-part path is verified (see implementation notes).
+ */
+export interface BotTaskInputAttachmentWire {
+  readonly referenceId: string;
+  readonly attachmentRef: string;
+  readonly digest: string;
+  readonly bytes: number;
+  readonly name: string;
+  readonly mime?: string;
+}
+
+export function parseBotTaskInputAttachments(value: unknown): readonly BotTaskInputAttachmentWire[] | null {
+  if (!Array.isArray(value) || value.length < 1 || value.length > BOT_TASK_FILE_REFERENCE_MAX_PER_INPUT) return null;
+  const out: BotTaskInputAttachmentWire[] = [];
+  const seenReference = new Set<string>();
+  const seenAttachment = new Set<string>();
+  for (const item of value) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+    const raw = item as Record<string, unknown>;
+    if (!Object.keys(raw).every(k => ['referenceId', 'attachmentRef', 'digest', 'bytes', 'name', 'mime'].includes(k))) return null;
+    if (!taskTokenId(raw.referenceId) || !taskTokenId(raw.attachmentRef)
+      || typeof raw.digest !== 'string' || !isSha256Hex(raw.digest)
+      || !nonNegSafeInt(raw.bytes) || raw.bytes > BOT_TASK_EXPORT_MAX_BYTES || !exportName(raw.name)
+      || (raw.mime !== undefined && !exportMime(raw.mime))) return null;
+    if (seenReference.has(raw.referenceId) || seenAttachment.has(raw.attachmentRef)) return null;
+    seenReference.add(raw.referenceId);
+    seenAttachment.add(raw.attachmentRef);
+    out.push({
+      referenceId: raw.referenceId,
+      attachmentRef: raw.attachmentRef,
+      digest: raw.digest,
+      bytes: raw.bytes,
+      name: raw.name,
+      ...(raw.mime !== undefined ? { mime: raw.mime } : {}),
+    });
+  }
+  return out;
 }

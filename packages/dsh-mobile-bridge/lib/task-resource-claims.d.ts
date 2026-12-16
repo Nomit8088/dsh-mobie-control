@@ -37,6 +37,18 @@ type Blocked = {
     reason: 'inventory' | 'directDsh' | 'externalWriters' | 'worktree' | 'residual' | 'ownerRun' | 'resource' | 'claim' | 'identity' | 'storage';
     kind?: TaskResource['kind'];
 };
+/** Read-only answer of {@link TaskResourceClaims.conflicts}. Stale as soon as it returns. */
+export type TaskResourceConflict = {
+    state: 'clear';
+} | {
+    state: 'conflict';
+    kind: TaskResource['kind'];
+} | {
+    state: 'unknown';
+    reason: 'inventory' | 'storage';
+};
+/** Canonical host identity of one resource, as stored in the ledger. Throws when the identity is invalid or ambiguous. */
+export declare function canonicalTaskResource(resource: TaskResource): TaskResource;
 /** One durable file per host across all processes and owners. All claims are exclusive.
  * A single row owns the whole set. Closing the connection or missing heartbeats never releases it. */
 export declare class TaskResourceClaims {
@@ -50,6 +62,14 @@ export declare class TaskResourceClaims {
     private records;
     private transaction;
     private inspect;
+    /**
+     * Side-effect-free overlap check of `resources` against every active claim of every process on this host, with
+     * the same canonical names, file identities (aliases, symlinks, ancestors) and overlap rules as {@link acquire}.
+     * It takes no write lock, never calls the probe and writes nothing. For discovery and before creating a session
+     * only: the answer can be stale when it returns, so it is never a substitute for {@link acquire}, which alone
+     * excludes a concurrent claim. An unreadable inventory or ledger is `unknown`, never `clear`.
+     */
+    conflicts(resources: readonly TaskResource[]): TaskResourceConflict;
     acquire(request: TaskResourceRequest & {
         intentId?: string;
     }): {

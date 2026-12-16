@@ -439,7 +439,7 @@ test("lost stage response: retry after reconnect re-sends the same operationId a
     "reconnect and re-read never wrote");
 });
 
-test("unknown submit keeps the operation for a same-action retry; node replays the stored response", async t => {
+test("unknown submit only reads the original item and never submits twice", async t => {
   const state = newQueueState({ items: [makeQueueItem({ reason: "confirm" })] });
   const h = await openQueue(t, state);
   let calls = 0;
@@ -460,11 +460,11 @@ test("unknown submit keeps the operation for a same-action retry; node replays t
   assert.equal(first.message, TASK_QUEUE_UNKNOWN_TEXT);
   assert.equal(queueOf(h).unknown.qi_1, "submit");
   const retry = await h.store.submitTaskQueueItem("task_1", "qi_1", { confirmed: true });
-  assert.equal(retry.ok, true);
-  assert.equal(retry.value.state, "submitted");
+  assert.equal(retry.ok, false);
+  await h.store.loadTaskQueue("task_1");
+  assert.equal(queueOf(h).items[0].state, "submitted");
   const submits = h.rpcCalls.filter(c => c.method === "bot/task/queue/submit").map(c => c.args);
-  assert.equal(submits.length, 2);
-  assert.deepEqual(submits[1], submits[0]);
+  assert.equal(submits.length, 1);
   assert.deepEqual(queueOf(h).unknown, {});
 });
 
@@ -669,4 +669,11 @@ test("isolation: a queue view read under another space or binding is never shown
   const otherHost = { ...tasks, detail: { ...tasks.detail, task: { ...tasks.detail.task, target: { ...tasks.detail.task.target, hostId: `h_${"9".repeat(32)}` } } } };
   assert.equal(currentTaskQueueState(otherHost), null);
   assert.equal(currentTaskQueueState({ ...tasks, scopeKey: JSON.stringify(["other", SPACE_1]) }), null);
+});
+
+test("expired item and missing phone original cannot submit", async t => {
+  const h = await openQueue(t, newQueueState({ items: [makeQueueItem({ reason: "confirm", expiresAt: 8000 }),
+    makeQueueItem({ reason: "confirm", messageId: "missing", itemId: "qi_2", ordinal: 2 })] }));
+  for (const id of ["qi_1", "qi_2"]) assert.equal((await h.store.submitTaskQueueItem("task_1", id, { confirmed: true })).ok, false);
+  assert.ok(!h.rpcCalls.some(c => c.method === "bot/task/queue/submit"));
 });

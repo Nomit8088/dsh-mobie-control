@@ -143,6 +143,7 @@ export class TaskCommands {
       return receipt;
     }
     let result: TaskReceipt = {requestId:key.requestId,phase:'unknown'};
+    let verifyFinal = check;
     await this.tasks.duringStatusCheck(actor,command,token,async () => {
       let reply: TaskReceipt | null;
       check();
@@ -152,10 +153,13 @@ export class TaskCommands {
       if (!reply || reply.phase === 'unknown') return false;
       const saved = await this.tasks.recordStatus(actor,key,sources,token,structuredClone(reply));
       if (!saved) return false;
-      result = saved;
+      // A status lookup may release a claim. Validate the freshly pinned snapshot
+      // used to record the receipt, including the host's updated running flag.
+      result = saved.receipt;
+      verifyFinal = saved.verifySnapshot;
       return true;
     });
-    check();
+    verifyFinal();
     return result;
   }
 

@@ -1,9 +1,16 @@
+export { BOT_TASK_FILE_REFERENCE_MAX_PER_INPUT } from './bot-contracts.ts';
 export declare const BOT_CAP_TASKS: "bot/v1/tasks";
 export declare const BOT_CAP_TASKS_VIEW: "bot/v1/tasks-view";
 export declare const BOT_CAP_TASK_INTERACTIONS: "bot/v1/task-interactions";
 export declare const BOT_CAP_TASKS_EXECUTE: "bot/v1/tasks-execute";
 /** P4-D read-only task deliverable snapshots (`bot/task/file/*`). Requires {@link BOT_CAP_TASKS_VIEW}. */
 export declare const BOT_CAP_TASK_FILES: "bot/v1/task-files";
+/**
+ * P5 fixed-version task file references (`bot/task/file/attach/preview`, `bot/task/file/attach`,
+ * `bot/task/send.fileReferenceIds`). Requires {@link BOT_CAP_TASKS_VIEW}, {@link BOT_CAP_TASK_FILES},
+ * node `dshDispatch.taskFileRefs` and Bridge `platformTaskInputsEnabled`; every side is default off.
+ */
+export declare const BOT_CAP_TASK_FILE_REFS: "bot/v1/task-file-refs";
 /**
  * P5 node queue (`bot/task/queue/*`) and `queue_item_updated` events. Requires {@link BOT_CAP_TASKS_VIEW}.
  * `bot/task/queue/submit` additionally requires {@link BOT_CAP_TASKS_EXECUTE}. Sessions without this
@@ -59,13 +66,15 @@ declare const fields: {
     readonly 'bot/task/list': readonly ["hostId", "state", "cursor", "limit"];
     readonly 'bot/task/get': readonly ["taskId"];
     readonly 'bot/task/events': readonly ["taskId", "afterSeq", "limit"];
-    readonly 'bot/task/send': readonly ["taskId"];
+    readonly 'bot/task/send': readonly ["taskId", "fileReferenceIds"];
     readonly 'bot/task/status': readonly ["taskId", "commandId", "requestId"];
     readonly 'bot/task/file/list': readonly ["taskId", "cursor", "limit"];
     readonly 'bot/task/file/exports': readonly ["taskId"];
     readonly 'bot/task/file/snapshot': readonly ["taskId", "exportId"];
     readonly 'bot/task/file/read': readonly ["snapshotId", "digest", "offset", "length"];
     readonly 'bot/task/file/change': readonly ["snapshotId", "action"];
+    readonly 'bot/task/file/attach/preview': readonly ["snapshotId", "digest", "destinationTaskId", "destinationBindingRevision"];
+    readonly 'bot/task/file/attach': readonly ["snapshotId", "digest", "destinationTaskId", "destinationBindingRevision", "confirmationId"];
     readonly 'bot/task/queue/list': readonly ["taskId"];
     readonly 'bot/task/queue/stage': readonly ["operationId", "taskId", "expectedRevision", "messageId", "expiresAt"];
     readonly 'bot/task/queue/edit': readonly ["operationId", "taskId", "itemId", "expectedRevision", "messageId"];
@@ -91,6 +100,15 @@ export declare const TASK_FILE_RPC_METHODS: readonly ["bot/task/file/list", "bot
 export type TaskFileRpcMethod = (typeof TASK_FILE_RPC_METHODS)[number];
 /** `bot/task/file/*` methods; gated by {@link BOT_CAP_TASK_FILES} plus the `taskFiles` context marker. */
 export declare function isTaskFileRpcMethod(method: string): method is TaskFileRpcMethod;
+/**
+ * Fixed-version reference issue methods. They stay separate from {@link TASK_FILE_RPC_METHODS}
+ * so an old `taskFiles`-only client never dispatches them; they require {@link BOT_CAP_TASK_FILE_REFS}.
+ * Preview is read-only; attach only records an `issued` reference and never writes bytes, quotas,
+ * events, task actions or workspaces.
+ */
+export declare const TASK_FILE_REFERENCE_RPC_METHODS: readonly ["bot/task/file/attach/preview", "bot/task/file/attach"];
+export type TaskFileReferenceRpcMethod = (typeof TASK_FILE_REFERENCE_RPC_METHODS)[number];
+export declare function isTaskFileReferenceRpcMethod(method: string): method is TaskFileReferenceRpcMethod;
 /**
  * `bot/task/queue/*`; gated by {@link BOT_CAP_TASK_QUEUE} plus the `taskQueue` context marker.
  * `stage.expectedRevision` is the task revision; `edit`/`withdraw`/`submit.expectedRevision` is the item `queueRevision`.
@@ -205,6 +223,81 @@ export interface BotTaskFileChangeResponse {
     readonly pinned: boolean;
     readonly revision: number;
 }
+export declare const BOT_TASK_FILE_REFERENCE_STATES: readonly ["issued", "staging", "verified", "consumed", "failed", "revoked", "expired"];
+export type BotTaskFileReferenceState = (typeof BOT_TASK_FILE_REFERENCE_STATES)[number];
+/** Why a fixed-version reference did not reach or stay usable. Never carries a host path. */
+export declare const BOT_TASK_FILE_REFERENCE_REASONS: readonly ["digest_mismatch", "binding_changed", "quota_exceeded", "too_large", "revoked", "expired", "copy_failed"];
+export type BotTaskFileReferenceReason = (typeof BOT_TASK_FILE_REFERENCE_REASONS)[number];
+/**
+ * Fixed-version reference to one target task and its exact bindingRevision.
+ *
+ * `issued` and `staging` never expose an `attachmentRef`. `verified` means every full-file byte
+ * reached the target-side isolated staging area and matched the full SHA-256; it does not prove a
+ * target task input used it. Only `consumed` carries the target task command/request that actually
+ * admitted the verified attachment; never infer consumption from `verified` or from a snapshot read.
+ */
+export interface BotTaskFileReferenceView {
+    readonly referenceId: string;
+    readonly snapshotId: string;
+    readonly digest: string;
+    readonly bytes: number;
+    readonly name: string;
+    readonly mime?: string;
+    readonly sourceTaskId: string;
+    readonly destinationTaskId: string;
+    readonly destinationBindingRevision: number;
+    readonly state: BotTaskFileReferenceState;
+    readonly reason?: BotTaskFileReferenceReason;
+    readonly attachmentRef?: string;
+    readonly consumedAt?: number;
+    readonly consumedCommandId?: string;
+    readonly consumedRequestId?: string;
+    readonly createdAt: number;
+    readonly expiresAt: number;
+    readonly updatedAt: number;
+    readonly revision: number;
+}
+/** Preview binds the source snapshot digest, target task and target binding revision before attach. */
+export interface BotTaskFileReferencePreview {
+    readonly snapshotId: string;
+    readonly digest: string;
+    readonly bytes: number;
+    readonly name: string;
+    readonly mime?: string;
+    readonly sourceTaskId: string;
+    readonly destinationTaskId: string;
+    readonly destinationBindingRevision: number;
+    readonly spaceId: string;
+}
+export interface BotTaskFileAttachPreviewResponse {
+    readonly confirmationId: string;
+    readonly confirmationDigest: string;
+    readonly expiresAt: number;
+    readonly preview: BotTaskFileReferencePreview;
+}
+export interface BotTaskFileAttachResponse {
+    readonly reference: BotTaskFileReferenceView;
+}
+/** Why a task cannot currently receive a fixed-version reference; never a success path. */
+export declare const BOT_TASK_FILE_REFERENCE_TARGET_REASONS: readonly ["unbound", "unconfirmed", "detached", "denied", "expired"];
+export type BotTaskFileReferenceTargetReason = (typeof BOT_TASK_FILE_REFERENCE_TARGET_REASONS)[number];
+export type BotTaskFileReferenceTarget = {
+    readonly attachable: true;
+    readonly destinationTaskId: string;
+    readonly destinationBindingRevision: number;
+    readonly destinationSessionId: string;
+} | {
+    readonly attachable: false;
+    readonly reason: BotTaskFileReferenceTargetReason;
+};
+/**
+ * Client-side readiness check before calling preview/attach. Prefer an already bound, confirmed
+ * target task (`recordState` created/authorized and `target.sessionId` present, e.g. a task
+ * prepared against an existing DSH session after `bot/task/confirm`). A fresh task whose session is
+ * created by its first bind is explicitly `unbound` here: do not preview/attach into it, send its
+ * first message through the existing task flow, then reuse that bound task.
+ */
+export declare function resolveBotTaskFileReferenceTarget(view: BotTaskView, now: number): BotTaskFileReferenceTarget;
 export interface BotTaskView {
     readonly taskId: string;
     readonly originThreadId: string;
@@ -241,6 +334,8 @@ export interface BotTaskGetResponse {
     readonly commands: readonly BotTaskCommandView[];
     readonly pendingHints: readonly BotTaskPendingHintView[];
     readonly files: readonly BotTaskFileRefView[];
+    /** Present only for a session that negotiated {@link BOT_CAP_TASK_FILE_REFS}. */
+    readonly fileReferences?: readonly BotTaskFileReferenceView[];
     readonly syncedAt: number;
 }
 export interface BotTaskEventItem {
@@ -360,6 +455,10 @@ export declare function parseBotTaskFileExportsResponse(value: unknown): BotTask
 export declare function parseBotTaskFileSnapshotResponse(value: unknown): BotTaskFileSnapshotResponse | null;
 export declare function parseBotTaskFileReadResponse(value: unknown): BotTaskFileReadResponse | null;
 export declare function parseBotTaskFileChangeResponse(value: unknown): BotTaskFileChangeResponse | null;
+export declare function parseBotTaskFileReferencePreview(value: unknown): BotTaskFileReferencePreview | null;
+export declare function parseBotTaskFileAttachPreviewResponse(value: unknown): BotTaskFileAttachPreviewResponse | null;
+export declare function parseBotTaskFileReferenceView(value: unknown): BotTaskFileReferenceView | null;
+export declare function parseBotTaskFileAttachResponse(value: unknown): BotTaskFileAttachResponse | null;
 export declare function parseBotTaskView(value: unknown): BotTaskView | null;
 export declare function parseBotTaskListResponse(value: unknown): BotTaskListResponse | null;
 export declare function parseBotTaskGetResponse(value: unknown): BotTaskGetResponse | null;
@@ -371,4 +470,3 @@ export declare function parseBotTaskQueueSubmitResponse(value: unknown): BotTask
 export declare function parseBotTaskEventsResponse(value: unknown): BotTaskEventsResponse | null;
 export declare function parseBotTaskContextReadResponse(value: unknown): BotTaskContextReadResponse | null;
 export declare function parseBotTaskStatusReceipt(value: unknown): BotTaskStatusReceipt | null;
-export {};

@@ -73,9 +73,16 @@ import {
   type TaskSessionPersistenceLike,
   type TaskSessionStoreLike,
 } from "./task-cordis-host.ts";
+import {
+  assembleSyntheticTaskResourceClaims,
+  createInProcessDshObserver,
+  type AssembledTaskResourceClaims,
+  type SyntheticTaskResourceAssembly,
+} from "./task-resource-adapter.ts";
 import { botDshEndpointFor, BotDshTransport, type BotDshRequestScope } from "./bot-dsh-transport.ts";
 import { sha256Hex } from "./platform-http.ts";
 import { PlatformPlane, type PlatformPlaneOptions } from "./platform-plane.ts";
+import { sessionReady, taskEnvironments, type TaskSessionQuery, type TaskSessionState } from './task-environment.ts';
 import { startEnvironmentSync } from './platform-environments.ts';
 import { startEnvironmentSetup } from './platform-environment-setup.ts';
 import { parseSetupMapping, previewSetup, statfsFreeBytes } from './environment-setup-preview.ts';
@@ -301,6 +308,8 @@ export class Bridge {
 
   private readonly platformTest: (Pick<PlatformPlaneOptions, "coordinatedTest" | "transport" | "clock" | "now" | "taskWrites"> & {
     taskBindingVerifier?: (actor: Readonly<Record<string, unknown>>, taskId: string, sessionId: string) => boolean;
+    /** M1-C: synthetic-test-only P5 resource adapter. Never set by the plugin entry. */
+    taskResources?: Omit<SyntheticTaskResourceAssembly, "workspaceRegistry">;
   }) | undefined;
 
   private readonly taskCommands?: BridgeTaskCommands;
@@ -308,8 +317,10 @@ export class Bridge {
   private readonly taskInventory?: (scope: BotDshRequestScope, args: Record<string,unknown>) => Promise<unknown>;
   private readonly taskBindingVerifier?: (actor: Readonly<Record<string, unknown>>, taskId: string, sessionId: string) => boolean;
   private cordisTaskHost: CordisTaskHost | undefined;
+  private taskResourceAdapter: AssembledTaskResourceClaims | undefined;
   constructor(ctx: BridgeContext, config: BridgeConfig, platformTest?: Pick<PlatformPlaneOptions, "coordinatedTest" | "transport" | "clock" | "now" | "taskWrites"> & {
     taskBindingVerifier?: (actor: Readonly<Record<string, unknown>>, taskId: string, sessionId: string) => boolean;
+    taskResources?: Omit<SyntheticTaskResourceAssembly, "workspaceRegistry">;
   },
     inventory?: Bridge["taskInventory"], taskCommands?: BridgeTaskCommands) {
     this.taskCommands = taskCommands;
@@ -706,9 +717,14 @@ export class Bridge {
 
     const platformPlane = await this.startPlatformPlane();
     this.platformPlane = platformPlane;
+    let environments: CordisTaskHostOptions["taskEnvironments"];
     if (platformPlane && this.config.platformControlEnabled !== false && this.config.platformEnvironmentFile) {
-      this.stopEnvironmentSync = startEnvironmentSync(platformPlane.environmentChannel(), this.config.platformEnvironmentFile,
-        id => this.requireWorkspaces().pathFor(id));
+      const channel = platformPlane.environmentChannel();
+      const pathFor = (id: string) => this.requireWorkspaces().pathFor(id);
+      const sync = startEnvironmentSync(channel, this.config.platformEnvironmentFile, pathFor);
+      this.stopEnvironmentSync = sync;
+      environments = taskEnvironments(channel, sync.refresh, this.config.platformEnvironmentFile, pathFor,
+        sessionReady(() => this.optionalService<TaskSessionQuery>("sessionQuery"), this.ctx.sessionController as unknown as TaskSessionState));
       // P8 preview only: no executor, toolbox or occupancy holder is wired, so approved runs stay untouched.
       if (this.config.platformEnvironmentSetupPreview === true) {
         this.stopEnvironmentSetup = startEnvironmentSetup(platformPlane.environmentChannel(), {
@@ -744,7 +760,9 @@ export class Bridge {
 
     const configTaskWrites = this.config.platformTaskWritesEnabled === true;
     const configTaskDiscovery = this.config.platformTaskDiscoveryEnabled === true;
-    const taskWritesEnabled = (Boolean(this.taskCommands) && this.platformTest?.taskWrites === true) || configTaskWrites;
+    // No production resource fence exists. Configuration alone can only enable discovery.
+    if (configTaskWrites) this.log("warn", "platformTaskWritesEnabled ignored: no production exclusive resource fence; discovery only");
+    const taskWritesEnabled = Boolean(this.taskCommands) && this.platformTest?.taskWrites === true;
     const taskDiscoveryEnabled = Boolean(this.taskInventory) || configTaskDiscovery || configTaskWrites;
 
     if (platformPlane && (configTaskDiscovery || configTaskWrites) && (!this.taskInventory || (!this.taskCommands && configTaskWrites))) {
@@ -772,7 +790,14 @@ export class Bridge {
         const epoch = active.botHostGrants?.find(g => g.accountId === accountId && g.nodeId === nodeId)?.grantEpoch;
         return typeof epoch === "number" ? { state: "granted", epoch } : { state: "revoked" };
       };
+      // M1-C: only a synthetic test injection composes resource claims; a bad assembly throws (start fails closed).
+      let hostRef: CordisTaskHost | undefined;
+      const taskResources = this.composeTaskResourceClaims(() => hostRef);
+      this.taskResourceAdapter = taskResources;
       const host = new CordisTaskHost({
+        ...(taskResources ? { resourceClaims: taskResources.resourceClaims } : {}),
+        actions: [],
+        taskEnvironments: environments,
         tools: this.optionalService<CordisTaskHostOptions["tools"]>("tools"),
         dbPath: join(this.dataDir, "task-host.sqlite"),
         hostId: this.hostId,
@@ -803,6 +828,7 @@ export class Bridge {
           this.log("warn", `cordis task ${phase}${sessionId ? ` (${sessionId})` : ""}: ${error instanceof Error ? error.message : String(error)}`);
         },
       });
+      hostRef = host;
       this.cordisTaskHost = host;
       await host.recover();
       if (host.isRecovered) {
@@ -1084,7 +1110,7 @@ export class Bridge {
       }
       provider = await this.bindProviderOnce();
     }
-    const { taskBindingVerifier: _taskBindingVerifier, ...planeTest } = this.platformTest ?? {};
+    const { taskBindingVerifier: _taskBindingVerifier, taskResources: _taskResources, ...planeTest } = this.platformTest ?? {};
     const plane = new PlatformPlane({
       hostId: this.hostId,
       hostName: this.hostName,
@@ -1099,7 +1125,7 @@ export class Bridge {
       ...(this.config.platformProviderEnabled === true ? { rebindProvider: () => this.bindProviderOnce() } : {}),
       ...planeTest,
       taskDiscovery: Boolean(this.taskInventory) || this.config.platformTaskDiscoveryEnabled === true || this.config.platformTaskWritesEnabled === true,
-      taskWrites: (Boolean(this.taskCommands) && this.platformTest?.taskWrites === true) || this.config.platformTaskWritesEnabled === true,
+      taskWrites: Boolean(this.taskCommands) && this.platformTest?.taskWrites === true,
       taskInteractions: this.taskModeActive && this.pending !== undefined,
       taskExports: this.taskModeActive && this.config.platformTaskExportsEnabled === true && this.files !== undefined,
       onRecipientRetired: (sessionId, accountId) => this.retireSessionRecipient(accountId, sessionId),
@@ -1146,9 +1172,7 @@ export class Bridge {
   }
 
   private get activeTaskCommands(): BridgeTaskCommands | undefined {
-    if (this.taskCommands) return this.taskCommands;
-    if (this.config.platformTaskWritesEnabled === true && this.cordisTaskHost) return this.cordisTaskHost;
-    return undefined;
+    return this.taskCommands;
   }
 
   private get activeTaskInventory(): ((scope: BotDshRequestScope, args: Record<string, unknown>) => Promise<unknown>) | undefined {
@@ -1301,6 +1325,28 @@ export class Bridge {
   }
 
   /** Active Bridge-native Plan 1 CordisTaskHost when task mode is configured (diagnostics/tests). */
+  /**
+   * M1-C: compose the P5 resource adapter from the synthetic test injection, adding the in-process DSH observer.
+   * Undefined without the injection (the plugin entry never passes one). Throws when the assembly is refused.
+   */
+  private composeTaskResourceClaims(host: () => CordisTaskHost | undefined): AssembledTaskResourceClaims | undefined {
+    const options = this.platformTest?.taskResources;
+    if (!options) return undefined;
+    const workspaceRegistry = () => this.optionalService<WorkspaceRegistryLike>("workspaceRegistry");
+    const runOf = (runId: string) => {
+      const record = host()?.resourceClaimRecords().find(r => r.requestId === runId);
+      return record && { sessionId: record.sessionId, settled: record.releasable };
+    };
+    return assembleSyntheticTaskResourceClaims({
+      ...options,
+      workspaceRegistry,
+      observers: [
+        createInProcessDshObserver({ workspaceRegistry, agents: () => this.optionalService<TaskAgentRegistryLike>("agents"), runOf }),
+        ...(options.observers ?? []),
+      ],
+    });
+  }
+
   get activeCordisTaskHost(): CordisTaskHost | undefined {
     return this.cordisTaskHost;
   }
@@ -2696,6 +2742,8 @@ export class Bridge {
     for (const key of [...this.taskContexts.keys()]) this.dropTaskContext(key);
     this.cordisTaskHost?.close();
     this.cordisTaskHost = undefined;
+    this.taskResourceAdapter?.close();
+    this.taskResourceAdapter = undefined;
     this.pluginInteractions.dispose();
     if (this.ownerRetryTimer !== undefined) clearTimeout(this.ownerRetryTimer);
     if (this.maintenanceTimer !== undefined) clearInterval(this.maintenanceTimer);

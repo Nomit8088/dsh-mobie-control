@@ -16,6 +16,8 @@ import { type TrustKeyset } from "./trust-keys.ts";
 export declare const BOT_PROTOCOL_VERSION: "bot/v1";
 export declare const BOT_PROTOCOL_PATH: "/bot/v1";
 export declare const BOT_SCHEMA_VERSION: 1;
+/** Max fixed-version file reference ids selected by one explicit target task input. */
+export declare const BOT_TASK_FILE_REFERENCE_MAX_PER_INPUT = 8;
 export declare const BOT_CAP_MULTI_USER_GROUPS = "bot/v1/multi-user-groups";
 export declare const BOT_SHARED_GROUP_ANCHOR = "shared-group";
 export declare const BOT_SHARED_GROUP_POLICY_TTL_MS = 25000;
@@ -994,6 +996,8 @@ export interface BotContextV1 {
     readonly taskInteractions?: true;
     /** Explicit read-only task deliverable snapshots (`bot/task/file/*`). Requires {@link BOT_CAP_TASK_FILES} and {@link tasksView}. */
     readonly taskFiles?: true;
+    /** Explicit fixed-version task file references; requires {@link BOT_CAP_TASK_FILE_REFS}, {@link taskFiles}, {@link tasksView} and node `dshDispatch.taskFileRefs`. */
+    readonly taskFileRefs?: true;
     /** Explicit node offline queue (`bot/task/queue/*`, `queue_item_updated` events). Requires {@link BOT_CAP_TASK_QUEUE} and {@link tasksView}. */
     readonly taskQueue?: true;
     /** Explicit managed task execution (`bot/task/send` and `bot/task/status`). Requires {@link BOT_CAP_TASKS_EXECUTE} and node `dshDispatch.taskWrites`. */

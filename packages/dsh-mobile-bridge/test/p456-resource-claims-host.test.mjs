@@ -1,3 +1,4 @@
+import { coordinates, taskEnvironments } from "./fixtures/task-environment.mjs";
 // P5 × Cordis host: exclusive host resource claims on the managed `submit` path.
 // Synthetic DSH fakes, a synthetic trusted probe, temp directories and temp SQLite files only.
 import assert from "node:assert/strict";
@@ -210,6 +211,7 @@ function openHost(t, { tree, dsh, ctl, name = "a", hostId = "h_p456", resources,
   const ledger = new TaskResourceClaims(tree.ledgerPath, MACHINE, ctl.probe);
   const resourceCalls = [];
   const host = new CordisTaskHost({
+    taskEnvironments,
     dbPath: join(tree.root, `task-host-${name}.sqlite`),
     hostId,
     sessionController: dsh.sessionController,
@@ -243,7 +245,7 @@ function openHost(t, { tree, dsh, ctl, name = "a", hostId = "h_p456", resources,
     async bind(workspaceId, taskId = "task_1") {
       const payload = {
         scope: actor, grantId: "g_1", actions: [...ALL_TASK_ACTIONS], contextId: `ctx_bind_${workspaceId}_${taskId}`,
-        contextDigest: sha(workspaceId), expiresAt: state.nowMs + 120_000, target: { hostId, workspaceId, grantEpoch: state.grantEpoch },
+        contextDigest: sha(workspaceId), expiresAt: state.nowMs + 120_000, target: { ...coordinates, hostId, workspaceId, grantEpoch: state.grantEpoch },
       };
       const bound = await host.run(makeCommand(actor, hostId, taskId, "bind", payload), payload, false, () => {}, actor);
       assert.equal(bound?.phase, "bound");
@@ -252,7 +254,7 @@ function openHost(t, { tree, dsh, ctl, name = "a", hostId = "h_p456", resources,
     message(workspaceId, sessionId, contextId, { taskId = "task_1", revision = 1, text = `run ${contextId}` } = {}) {
       const payload = {
         scope: actor, grantId: "g_1", actions: [...ALL_TASK_ACTIONS], contextId, contextDigest: sha(contextId),
-        expiresAt: state.nowMs + 120_000, target: { hostId, workspaceId, sessionId, grantEpoch: state.grantEpoch },
+        expiresAt: state.nowMs + 120_000, target: { ...coordinates, hostId, workspaceId, sessionId, grantEpoch: state.grantEpoch },
         messages: [{ text }],
       };
       return { sessionId, cmd: makeCommand(actor, hostId, taskId, "message", payload, revision), payload };
@@ -297,6 +299,7 @@ test("P5 host claims: default config creates no claim table and keeps the submit
   const dsh = createDsh(["ws_wt1"]);
   const state = { nowMs: 1_700_000_000_000, grantEpoch: 3 };
   const host = new CordisTaskHost({
+    taskEnvironments,
     dbPath: join(tree.root, "plain.sqlite"), hostId: "h_p456", sessionController: dsh.sessionController,
     sessions: () => dsh.sessionStore, agents: () => dsh.agentRegistry, workspaceRegistry: () => dsh.workspaceRegistry,
     grant: () => state.grantEpoch, controlPollAgeMs: () => 0, now: () => state.nowMs,
@@ -502,7 +505,7 @@ test("P5 host claims: prompt failure keeps the claim until a confirmed stop and 
   assert.equal(env.record(m2).state, "released");
 });
 
-test("P5 host claims: revoked authorization refuses before acquire; revocation during a run stops it and keeps the claim until stopped", async t => {
+test("P5 host claims: revoked authorization refuses before acquire; revocation during a managed run keeps the claim until independent stop evidence", async t => {
   const tree = makeTree(t);
   const state = { nowMs: 1_700_000_000_000, grantEpoch: 3 };
   const dsh = createDsh(["ws_wt1"]);
@@ -513,20 +516,26 @@ test("P5 host claims: revoked authorization refuses before acquire; revocation d
   const m1 = env.message("ws_wt1", sid, "ctx_live");
   assert.equal((await env.submit(m1))?.phase, "accepted");
   const agent = dsh.agents.get(sid);
-  agent.startTurn();
+  const turn = agent.startTurn();
 
   // Revoked mid-run: the stop path runs, but the probe cannot yet prove the exact run stopped.
   ctl.overrides.set(env.record(m1).requestId, "unknown");
   state.grantEpoch = 4;
   const result = await env.host.reconcileGrants();
-  assert.deepEqual(result.confirmed, [sid]);
-  assert.equal(agent.status, "idle", "the Bot turn was cancelled");
+  assert.deepEqual(result.confirmed, []);
+  assert.deepEqual(result.failed, []);
+  assert.deepEqual(env.host.stopUndeliveredRecords().map(r => [r.sessionId, r.commandIds]), [[sid, [m1.cmd.commandId]]]);
+  assert.equal(agent.status, "running");
+  assert.deepEqual([env.record(m1).state, env.record(m1).releasable], ["held", false]);
+  agent.finishTurn(turn);
+  assert.deepEqual((await env.host.reconcileGrants()).confirmed, [], "natural completion is not a delivered stop");
+  assert.deepEqual(env.host.stopUndeliveredRecords(), []);
   assert.deepEqual([env.record(m1).state, env.record(m1).releasable], ["held", true]);
   assert.equal(env.ledger.active().length, 1);
   // A tombstoned root's status gives no evidence and never releases.
   await assert.rejects(env.status(m1), { code: "permission/denied" });
   assert.equal(env.record(m1).state, "held");
-  ctl.overrides.delete(env.record(m1).requestId); // probe now derives `stopped` from the cancelled turn
+  ctl.overrides.delete(env.record(m1).requestId); // probe now derives `stopped` from the finished turn
   await env.host.reconcileGrants();
   assert.equal(env.record(m1).state, "released");
 

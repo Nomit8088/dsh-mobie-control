@@ -2,7 +2,8 @@ import { DatabaseSync } from "node:sqlite";
 import { TaskJournal, type TaskCommand, type TaskReceipt } from "@dsh-mobile/protocol/task-journal";
 import type { BotDshRequestScope } from "./bot-dsh-transport.ts";
 import { type TaskAction } from "./task-host.ts";
-import type { TaskResource, TaskResourceClaims } from "./task-resource-claims.ts";
+import type { TaskResource, TaskResourceClaims, TaskResourceConflict } from "./task-resource-claims.ts";
+import type { TaskEnvironments } from "./task-environment.ts";
 import type { WorkspaceRegistryLike } from "./workspaces.ts";
 export declare const DEFAULT_CORDIS_TASK_LEASE_WINDOW_MS = 35000;
 export declare const MAX_CORDIS_TASK_LEASE_TTL_MS = 60000;
@@ -175,6 +176,15 @@ export interface CordisTaskResourceClaims {
         readonly workspaceId: string;
         readonly sessionId: string;
     }): readonly TaskResource[] | null;
+    /**
+     * Optional read-only overlap view of the workspace against every active claim (A4). Discovery never shows an
+     * overlapping workspace as idle, and bind creates no session while it reports anything but `clear`. It is not a
+     * mutex: only `ledger.acquire` in submit excludes a concurrent claim. Omitted: the earlier behaviour.
+     */
+    conflicts?(target: {
+        readonly hostId: string;
+        readonly workspaceId: string;
+    }): TaskResourceConflict;
 }
 /** @deprecated Only for callers of the older adapter. A thrown error never proves non-execution. */
 export declare class TaskResourcesBlockedError extends Error {
@@ -193,6 +203,20 @@ export interface CordisResourceClaimRecord {
     claimId?: string;
     reason?: string;
 }
+/**
+ * T4 diagnostic: a managed root whose stop was needed but not delivered, because the host has no atomic stop of the
+ * original turn. Nothing was sent to DSH; the claim stays held. Cleared once the original Bot turn is proven ended.
+ */
+export interface CordisStopUndeliveredRecord {
+    sessionId: string;
+    /** Open Bot commands of this root whose run may still be live. */
+    commandIds: string[];
+    /** Why a stop was needed: tombstone or root stop reason. */
+    cause: string;
+    attempts: number;
+    firstAt: number;
+    lastAt: number;
+}
 export interface CordisTaskHostOptions {
     tools?: {
         guard?(fn: (exec: {
@@ -209,6 +233,7 @@ export interface CordisTaskHostOptions {
     sessions?: () => TaskSessionStoreLike | undefined;
     agents?: () => TaskAgentRegistryLike | undefined;
     sessionPersistence?: () => TaskSessionPersistenceLike | undefined;
+    taskEnvironments?: TaskEnvironments;
     workspaceRegistry?: () => WorkspaceRegistryLike | undefined;
     /** Currently applied Bot host grant epoch for `(accountId, nodeId)`, or undefined when revoked/unavailable/untrusted. */
     grant: (accountId: string, nodeId: string) => number | undefined;
@@ -311,6 +336,8 @@ export declare class CordisTaskHost {
     private readonly leases;
     private readonly inFlightSubmits;
     private readonly pendingWithdrawals;
+    /** T4: managed roots whose needed stop was not delivered (in memory; every stop path recomputes it). */
+    private readonly stopUndelivered;
     /** Roots that recovery could not process yet (`no-persistence`, `already-owned`) and retries with backoff (R2 N-9 / R3 N3-2). */
     private readonly unrecoveredRoots;
     private unrecoveredRetryAt;
@@ -413,6 +440,8 @@ export declare class CordisTaskHost {
      * an unreadable log count as running, so a Bot turn is never left running (fail-closed toward stopping Bot work).
      */
     private latestBotTurnRunning;
+    /** T4: remember that a managed root needed a stop that was not sent. Reported once per change of the open set. */
+    private recordStopUndelivered;
     private stopLiveSession;
     /**
      * R11: while recovery is deferred by a fence, a Bot turn that survived a Bridge restart in the same DSH process would
@@ -458,6 +487,16 @@ export declare class CordisTaskHost {
         retryIntervalMs?: number;
     }): void;
     private authorize;
+    private environmentCurrent;
+    private running;
+    /**
+     * A4: read-only ledger view of one workspace. `absent` without the optional view (earlier behaviour). A throw is
+     * `unknown`. Discovery shows idle only for `clear`; bind refuses only a proven `conflict`, because an unknown
+     * inventory still reaches submit, where the ledger records a durable `unverified` refusal before any prompt.
+     */
+    private resourceConflict;
+    private workspaceRunning;
+    private verifyEnvironment;
     private adapter;
     /** `BridgeTaskCommands.run` entry point for `/mobile/bot-v2`. */
     run(command: TaskCommand, payload: unknown, statusOnly: boolean, recheck: () => void, actor?: Readonly<Record<string, unknown>>): Promise<TaskReceipt | null>;
@@ -493,6 +532,8 @@ export declare class CordisTaskHost {
     sessionsForActor(actor: Readonly<Record<string, unknown>>): string[];
     /** Pending unconfirmed withdrawal session IDs (diagnostics & tests). */
     pendingWithdrawalSessions(): string[];
+    /** T4: managed roots whose needed stop was not delivered, oldest first (diagnostics & tests). */
+    stopUndeliveredRecords(): CordisStopUndeliveredRecord[];
     /** Roots recovery skipped (`no-persistence`, `already-owned`) and keeps retrying (diagnostics & tests). */
     unrecoveredRootSessions(): string[];
     /** Persisted P5 claim rows, oldest first (diagnostics & tests). Empty when claims are not configured. */

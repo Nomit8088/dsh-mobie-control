@@ -41,9 +41,20 @@ type Blocked = {
     | 'resource' | 'claim' | 'identity' | 'storage';
   kind?: TaskResource['kind'];
 };
+/** Read-only answer of {@link TaskResourceClaims.conflicts}. Stale as soon as it returns. */
+export type TaskResourceConflict =
+  | { state: 'clear' }
+  | { state: 'conflict'; kind: TaskResource['kind'] }
+  | { state: 'unknown'; reason: 'inventory' | 'storage' };
+
 const pause = (reason: Blocked['reason']): Blocked => ({ state: 'paused', reason });
 const validId = (id: string) => typeof id === 'string' && /^[\w.:@+-]{1,256}$/.test(id);
 const digest = (body: string) => createHash('sha256').update(body).digest('hex');
+
+/** Canonical host identity of one resource, as stored in the ledger. Throws when the identity is invalid or ambiguous. */
+export function canonicalTaskResource(resource: TaskResource): TaskResource {
+  return canonical(resource);
+}
 
 function canonical(resource: TaskResource): TaskResource {
   const { kind } = resource;
@@ -84,8 +95,8 @@ function normalize(request: TaskResourceRequest): TaskResourceRequest {
 interface StoredClaim { claim: TaskResourceClaim; files: string[][] }
 
 // Match both the canonical name and the object, including ancestors reached through mount aliases.
-function identities(claim: TaskResourceClaim) {
-  return claim.resources.map(resource => {
+function identities(resources: readonly TaskResource[]) {
+  return resources.map(resource => {
     const files: string[] = [];
     if ('path' in resource) {
       let path = resource.path;
@@ -113,6 +124,11 @@ function overlaps(a: TaskResource, b: TaskResource, left: string[], right: strin
   }
   if ('port' in a && 'port' in b) return a.port === b.port;
   return 'id' in a && 'id' in b && a.kind === b.kind && a.id === b.id;
+}
+
+/** First canonical resource of `resources` that overlaps any resource of the held claim. */
+function overlapping(resources: readonly TaskResource[], files: string[][], held: StoredClaim) {
+  return resources.find((a, i) => held.claim.resources.some((b, j) => overlaps(a, b, files[i], held.files[j])));
 }
 
 /** One durable file per host across all processes and owners. All claims are exclusive.
@@ -149,7 +165,7 @@ export class TaskResourceClaims {
       const { claim, files } = JSON.parse(row.body);
       if (claim.hostId !== this.hostId || claim.claimId !== row.claim_id || !validId(claim.claimId)
           || !isDeepStrictEqual(claim, { ...normalize(claim), hostId: this.hostId, claimId: row.claim_id })
-          || !isDeepStrictEqual(files, identities(claim))) throw new Error('unverified claim');
+          || !isDeepStrictEqual(files, identities(claim.resources))) throw new Error('unverified claim');
       return { claim, files };
     });
   }
@@ -187,6 +203,31 @@ export class TaskResourceClaims {
     } catch { return pause('inventory'); }
   }
 
+  /**
+   * Side-effect-free overlap check of `resources` against every active claim of every process on this host, with
+   * the same canonical names, file identities (aliases, symlinks, ancestors) and overlap rules as {@link acquire}.
+   * It takes no write lock, never calls the probe and writes nothing. For discovery and before creating a session
+   * only: the answer can be stale when it returns, so it is never a substitute for {@link acquire}, which alone
+   * excludes a concurrent claim. An unreadable inventory or ledger is `unknown`, never `clear`.
+   */
+  conflicts(resources: readonly TaskResource[]): TaskResourceConflict {
+    let query: TaskResource[];
+    let files: string[][];
+    try {
+      if (!Array.isArray(resources) || !resources.length) throw new Error('empty resources');
+      query = Array.from(resources, canonical);
+      files = identities(query);
+    } catch { return { state: 'unknown', reason: 'inventory' }; }
+    let active: StoredClaim[];
+    try { active = this.records(); }
+    catch { return { state: 'unknown', reason: 'storage' }; }
+    for (const held of active) {
+      const conflict = overlapping(query, files, held);
+      if (conflict) return { state: 'conflict', kind: conflict.kind };
+    }
+    return { state: 'clear' };
+  }
+
   acquire(request: TaskResourceRequest & { intentId?: string }): { state: 'acquired'; claim: TaskResourceClaim } | Blocked {
     return this.transaction(() => {
       let claim: TaskResourceClaim;
@@ -198,11 +239,10 @@ export class TaskResourceClaims {
       try { claim = { ...normalize(request), hostId: this.hostId, claimId }; }
       catch { return pause('inventory'); }
       const active = this.records();
-      const files = identities(claim);
+      const files = identities(claim.resources);
       for (const held of active) {
         if (held.claim.ownerRunId === claim.ownerRunId) return pause('ownerRun');
-        const conflict = claim.resources.find((a, i) =>
-          held.claim.resources.some((b, j) => overlaps(a, b, files[i], held.files[j])));
+        const conflict = overlapping(claim.resources, files, held);
         if (conflict) return { state: 'waiting', reason: 'claim', kind: conflict.kind } as const;
       }
       const body = JSON.stringify({ claim, files });

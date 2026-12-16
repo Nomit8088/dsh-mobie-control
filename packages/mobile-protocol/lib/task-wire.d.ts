@@ -4,14 +4,22 @@ import type { SkillVerifyContext } from './skill-sign.ts';
 export declare const BOT_TASK_PATH = "/mobile/bot-v2";
 export declare const PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH = "/api/v1/bot-nodes/task-directory";
 export declare const PLATFORM_BOT_NODE_TASK_LEASES_PATH = "/api/v1/bot-nodes/task-leases";
-export declare const BOT_TASK_METHODS: readonly ["task/discover", "task/bind", "task/context/put", "task/submit", "task/status", "task/pending", "task/export/list", "task/export/chunk"];
+export declare const BOT_TASK_METHODS: readonly ["task/discover", "task/bind", "task/context/put", "task/submit", "task/status", "task/pending", "task/export/list", "task/export/chunk", "task/input/chunk"];
 export type BotTaskMethod = typeof BOT_TASK_METHODS[number];
 /** Read-only v2 methods: no `command`, allowed with `taskWrites: false`, scoped to one bound task session. */
 export declare const BOT_TASK_READ_METHODS: readonly ["task/pending", "task/export/list", "task/export/chunk"];
 export type BotTaskReadMethod = typeof BOT_TASK_READ_METHODS[number];
 export declare function isBotTaskReadMethod(m: unknown): m is BotTaskReadMethod;
-/** Optional host capabilities that an old Gateway may reject at registration (HTTP 400 fallback). */
-export declare const BOT_TASK_OPTIONAL_METHODS: readonly ["task/pending", "task/export/list", "task/export/chunk"];
+/** Node-to-Bridge target input staging methods. Never read-only: these write isolated staging bytes. */
+export declare const BOT_TASK_INPUT_METHODS: readonly ["task/input/chunk"];
+export type BotTaskInputMethod = typeof BOT_TASK_INPUT_METHODS[number];
+export declare function isBotTaskInputMethod(m: unknown): m is BotTaskInputMethod;
+/**
+ * Optional host capabilities that an old Gateway may reject at registration (HTTP 400 fallback).
+ * This is a registration fallback list, not the read-only allow-list: `BOT_TASK_READ_METHODS` stays
+ * read-only and never contains `task/input/chunk`.
+ */
+export declare const BOT_TASK_OPTIONAL_METHODS: readonly ["task/pending", "task/export/list", "task/export/chunk", "task/input/chunk"];
 /** Raw bytes per `task/export/chunk` (base64 stays inside the 256 KiB v2 inbound frame cap). */
 export declare const BOT_TASK_EXPORT_CHUNK_BYTES: number;
 /** Largest declared file that may be snapshotted. Larger files are listed ineligible (`too_large`), never truncated. */
@@ -171,4 +179,40 @@ export declare function botTaskProofSigningBytes(role: 'host-proof' | 'bot-node-
 export declare function parseBotTaskPendingResponse(value: unknown): BotTaskPendingResponseWire | null;
 export declare function parseBotTaskExportListResponse(value: unknown): BotTaskExportListResponseWire | null;
 export declare function parseBotTaskExportChunkResponse(value: unknown): BotTaskExportChunkResponseWire | null;
+export interface BotTaskInputChunkRequestWire {
+    readonly taskId: string;
+    readonly bindingRevision: number;
+    readonly referenceId: string;
+    readonly digest: string;
+    readonly bytes: number;
+    readonly offset: number;
+    /** Base64 of exactly the bytes `offset..offset+decodedLength`. */
+    readonly data: string;
+}
+export interface BotTaskInputChunkResponseWire {
+    /** Contiguous bytes accepted so far, including idempotent replay. */
+    readonly nextOffset: number;
+    /** True only when nextOffset === bytes and full-file SHA-256 equals digest. */
+    readonly verified: boolean;
+    /** Opaque target-side attachment reference; present only with verified=true. Never a path. */
+    readonly attachmentRef?: string;
+}
+export declare function parseBotTaskInputChunkRequest(value: unknown): BotTaskInputChunkRequestWire | null;
+export declare function parseBotTaskInputChunkResponse(value: unknown): BotTaskInputChunkResponseWire | null;
+/**
+ * One verified target task input attachment. The node places the resolved metadata in the target
+ * message command payload after `task/input/chunk` verified that exact attachmentRef; the Bridge
+ * host must cross-check it against its own staged record and the task binding before using it.
+ * The current Cordis task host proves only text prompt input; host consumption of this entry is
+ * not claimed until a file-part path is verified (see implementation notes).
+ */
+export interface BotTaskInputAttachmentWire {
+    readonly referenceId: string;
+    readonly attachmentRef: string;
+    readonly digest: string;
+    readonly bytes: number;
+    readonly name: string;
+    readonly mime?: string;
+}
+export declare function parseBotTaskInputAttachments(value: unknown): readonly BotTaskInputAttachmentWire[] | null;
 export {};

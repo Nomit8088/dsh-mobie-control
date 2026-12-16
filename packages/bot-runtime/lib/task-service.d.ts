@@ -218,7 +218,10 @@ export declare class TaskService {
         check: () => void;
         token: string | undefined;
     }>;
-    recordStatus(input: TaskScope, ref: TaskStatusRef, sources: TaskSources, token: string, reply: TaskReceipt): Promise<TaskReceipt | undefined>;
+    recordStatus(input: TaskScope, ref: TaskStatusRef, sources: TaskSources, token: string, reply: TaskReceipt): Promise<{
+        receipt: TaskReceipt;
+        verifySnapshot: () => void;
+    } | undefined>;
     authorized(input: TaskScope, id: string, sources: TaskSources): Promise<TaskAuthority>;
     /** Persist the host's creation receipt before attempting any further discovery or submission. */
     recordBinding(input: TaskScope, authority: TaskAuthority, sessionId: string, sources: TaskSources): Promise<TaskAuthority>;

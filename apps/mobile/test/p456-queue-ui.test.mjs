@@ -114,6 +114,7 @@ test("buttons per state: edit/withdraw for staged, withdraw only when revoked, s
 // ---------------------------------------------------------------------------
 
 const modalUrl = new URL("../src/ui/codex/BotTaskCenterModal.tsx", import.meta.url).href;
+const panelUrl = new URL("./BotTaskDispatchPanel.tsx", modalUrl).href;
 const alerts = [];
 globalThis.__p456Alerts = alerts;
 const stubs = {
@@ -132,12 +133,12 @@ globalThis.__p456Palette = { colors: codexColors("dark"), metrics };
 const prefix = "cetus-p456-ui-test:";
 const hooks = registerHooks({
   resolve(specifier, context, next) {
-    return context.parentURL === modalUrl && Object.hasOwn(stubs, specifier)
+    return [modalUrl, panelUrl].includes(context.parentURL) && Object.hasOwn(stubs, specifier)
       ? { url: prefix + specifier, shortCircuit: true } : next(specifier, context);
   },
   load(url, context, next) {
     if (url.startsWith(prefix)) return { format: "module", shortCircuit: true, source: stubs[url.slice(prefix.length)] };
-    if (url !== modalUrl) return next(url, context);
+    if (url !== modalUrl && url !== panelUrl) return next(url, context);
     return {
       format: "module",
       shortCircuit: true,
@@ -148,6 +149,7 @@ const hooks = registerHooks({
   },
 });
 const { BotTaskCenterOverlay } = await import(modalUrl);
+const { BotTaskDispatchPanel } = await import(panelUrl);
 hooks.deregister();
 
 const expand = node => (node && typeof node.type === "function" ? expand(node.type(node.props)) : node);
@@ -321,7 +323,8 @@ test("view-only states: offline, stale after reconnect, terminal items and unkno
   assert.match(allText(stale), /已重新连接/);
 
   const unknown = render({ items: [makeQueueItem({ reason: "confirm" })], queuePatch: { unknown: { qi_1: "submit" } } });
-  assert.match(allText(unknown), /沿用原操作编号/);
+  assert.match(allText(unknown), /只核对原命令/);
+  assert.equal(buttons(unknown, "提交").length, 0);
 
   const noExec = render({ items: [makeQueueItem({ reason: "confirm" })], props: { taskQueueSubmitSupported: false } });
   assert.equal(buttons(noExec, "提交").length, 0);
@@ -352,4 +355,23 @@ test("BotChatScreen wires queue actions, confirmed submit and no node-queue word
   // Read paths never write: detail open/refresh only list.
   const openToList = store.slice(store.indexOf("async openTaskDetail("), store.indexOf("private async fetchTaskEventsIntoDetail("));
   assert.doesNotMatch(openToList, /taskQueue\.(stage|edit|withdraw|submit|review)\(/);
+});
+
+test("dispatch card shows full original and separates authorization from send", () => {
+  const taskDispatch = { state: null };
+  const store = { taskDispatch, taskDispatchContext: () => ({}), getSnapshot: () => ({}) };
+  const panel = () => BotTaskDispatchPanel({ store });
+  assert.match(allText(panel()), /选择本人消息/);
+  const original = "\n原文".repeat(400) + "最后一行  ";
+  const items = [{ source: "human", messageId: "m1", text: original }];
+  taskDispatch.state = { preview: { taskId: "task_1" }, selected: items, sources: [], routes: [],
+    evidence: { items, deniedActions: [] }, route: { target: makeTaskView().target, expiresAt: Date.now() + 60000 } };
+  const text = allText(panel());
+  assert.ok(text.includes(original));
+  assert.match(text, /确认授权/);
+  assert.match(text, /拒绝授权/);
+  assert.doesNotMatch(text, /发送到上述电脑/);
+  taskDispatch.state.authorized = true;
+  assert.equal(buttons(panel(), "发送到上述电脑").length, 1);
+  assert.equal(BotTaskDispatchPanel({ store: { ...store, taskDispatchContext: () => null } }), null);
 });

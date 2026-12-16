@@ -1,9 +1,18 @@
+import { BOT_TASK_FILE_REFERENCE_MAX_PER_INPUT } from "./bot-contracts.js";
+import { BOT_TASK_EXPORT_MAX_BYTES } from "./task-wire.js";
+export { BOT_TASK_FILE_REFERENCE_MAX_PER_INPUT } from "./bot-contracts.js";
 export const BOT_CAP_TASKS = 'bot/v1/tasks';
 export const BOT_CAP_TASKS_VIEW = 'bot/v1/tasks-view';
 export const BOT_CAP_TASK_INTERACTIONS = 'bot/v1/task-interactions';
 export const BOT_CAP_TASKS_EXECUTE = 'bot/v1/tasks-execute';
 /** P4-D read-only task deliverable snapshots (`bot/task/file/*`). Requires {@link BOT_CAP_TASKS_VIEW}. */
 export const BOT_CAP_TASK_FILES = 'bot/v1/task-files';
+/**
+ * P5 fixed-version task file references (`bot/task/file/attach/preview`, `bot/task/file/attach`,
+ * `bot/task/send.fileReferenceIds`). Requires {@link BOT_CAP_TASKS_VIEW}, {@link BOT_CAP_TASK_FILES},
+ * node `dshDispatch.taskFileRefs` and Bridge `platformTaskInputsEnabled`; every side is default off.
+ */
+export const BOT_CAP_TASK_FILE_REFS = 'bot/v1/task-file-refs';
 /**
  * P5 node queue (`bot/task/queue/*`) and `queue_item_updated` events. Requires {@link BOT_CAP_TASKS_VIEW}.
  * `bot/task/queue/submit` additionally requires {@link BOT_CAP_TASKS_EXECUTE}. Sessions without this
@@ -114,13 +123,15 @@ const fields = {
     'bot/task/list': ['hostId', 'state', 'cursor', 'limit'],
     'bot/task/get': ['taskId'],
     'bot/task/events': ['taskId', 'afterSeq', 'limit'],
-    'bot/task/send': ['taskId'],
+    'bot/task/send': ['taskId', 'fileReferenceIds'],
     'bot/task/status': ['taskId', 'commandId', 'requestId'],
     'bot/task/file/list': ['taskId', 'cursor', 'limit'],
     'bot/task/file/exports': ['taskId'],
     'bot/task/file/snapshot': ['taskId', 'exportId'],
     'bot/task/file/read': ['snapshotId', 'digest', 'offset', 'length'],
     'bot/task/file/change': ['snapshotId', 'action'],
+    'bot/task/file/attach/preview': ['snapshotId', 'digest', 'destinationTaskId', 'destinationBindingRevision'],
+    'bot/task/file/attach': ['snapshotId', 'digest', 'destinationTaskId', 'destinationBindingRevision', 'confirmationId'],
     'bot/task/queue/list': ['taskId'],
     'bot/task/queue/stage': ['operationId', 'taskId', 'expectedRevision', 'messageId', 'expiresAt'],
     'bot/task/queue/edit': ['operationId', 'taskId', 'itemId', 'expectedRevision', 'messageId'],
@@ -150,6 +161,19 @@ export const TASK_FILE_RPC_METHODS = [
 /** `bot/task/file/*` methods; gated by {@link BOT_CAP_TASK_FILES} plus the `taskFiles` context marker. */
 export function isTaskFileRpcMethod(method) {
     return TASK_FILE_RPC_METHODS.includes(method);
+}
+/**
+ * Fixed-version reference issue methods. They stay separate from {@link TASK_FILE_RPC_METHODS}
+ * so an old `taskFiles`-only client never dispatches them; they require {@link BOT_CAP_TASK_FILE_REFS}.
+ * Preview is read-only; attach only records an `issued` reference and never writes bytes, quotas,
+ * events, task actions or workspaces.
+ */
+export const TASK_FILE_REFERENCE_RPC_METHODS = [
+    'bot/task/file/attach/preview',
+    'bot/task/file/attach',
+];
+export function isTaskFileReferenceRpcMethod(method) {
+    return TASK_FILE_REFERENCE_RPC_METHODS.includes(method);
 }
 /**
  * `bot/task/queue/*`; gated by {@link BOT_CAP_TASK_QUEUE} plus the `taskQueue` context marker.
@@ -184,6 +208,7 @@ export function checkTaskArgs(method, args) {
             const v = args[k];
             if (v === undefined) {
                 return (method === 'bot/task/message' && k === 'actions')
+                    || (method === 'bot/task/send' && k === 'fileReferenceIds')
                     || k === 'cursor'
                     || k === 'limit'
                     || (method === 'bot/task/context/read' && k === 'taskId')
@@ -216,6 +241,12 @@ export function checkTaskArgs(method, args) {
                     && new Set(v).size === v.length
                     && v.every(x => k === 'actions' ? inList(BOT_TASK_ACTIONS, x) : id(x));
             }
+            if (k === 'fileReferenceIds') {
+                return Array.isArray(v) && v.length > 0 && v.length <= BOT_TASK_FILE_REFERENCE_MAX_PER_INPUT
+                    && new Set(v).size === v.length && v.every(id);
+            }
+            if (k === 'destinationBindingRevision')
+                return posInt(v);
             return id(v);
         });
 }
@@ -247,6 +278,54 @@ export const BOT_TASK_EXPORT_INELIGIBLE_REASONS = [
     'type_denied',
     'absent',
 ];
+export const BOT_TASK_FILE_REFERENCE_STATES = [
+    'issued',
+    'staging',
+    'verified',
+    'consumed',
+    'failed',
+    'revoked',
+    'expired',
+];
+/** Why a fixed-version reference did not reach or stay usable. Never carries a host path. */
+export const BOT_TASK_FILE_REFERENCE_REASONS = [
+    'digest_mismatch',
+    'binding_changed',
+    'quota_exceeded',
+    'too_large',
+    'revoked',
+    'expired',
+    'copy_failed',
+];
+/** Why a task cannot currently receive a fixed-version reference; never a success path. */
+export const BOT_TASK_FILE_REFERENCE_TARGET_REASONS = ['unbound', 'unconfirmed', 'detached', 'denied', 'expired'];
+/**
+ * Client-side readiness check before calling preview/attach. Prefer an already bound, confirmed
+ * target task (`recordState` created/authorized and `target.sessionId` present, e.g. a task
+ * prepared against an existing DSH session after `bot/task/confirm`). A fresh task whose session is
+ * created by its first bind is explicitly `unbound` here: do not preview/attach into it, send its
+ * first message through the existing task flow, then reuse that bound task.
+ */
+export function resolveBotTaskFileReferenceTarget(view, now) {
+    if (view.recordState === 'detached' || view.state === 'detached')
+        return { attachable: false, reason: 'detached' };
+    if (view.recordState === 'denied')
+        return { attachable: false, reason: 'denied' };
+    if (view.state === 'expired' || now >= view.expiresAt)
+        return { attachable: false, reason: 'expired' };
+    if (view.recordState !== 'authorized' && view.recordState !== 'created') {
+        return { attachable: false, reason: 'unconfirmed' };
+    }
+    const sessionId = view.target.sessionId;
+    if (!sessionId)
+        return { attachable: false, reason: 'unbound' };
+    return {
+        attachable: true,
+        destinationTaskId: view.taskId,
+        destinationBindingRevision: view.bindingRevision,
+        destinationSessionId: sessionId,
+    };
+}
 function parseActionList(value) {
     if (!Array.isArray(value) || value.length > BOT_TASK_ACTIONS.length)
         return null;
@@ -466,6 +545,103 @@ export function parseBotTaskFileChangeResponse(value) {
         return null;
     return { snapshotId: value.snapshotId, state: value.state, pinned: value.pinned, revision: value.revision };
 }
+export function parseBotTaskFileReferencePreview(value) {
+    if (!isPlain(value) || !hasOnlyKeys(value, [
+        'snapshotId', 'digest', 'bytes', 'name', 'mime', 'sourceTaskId', 'destinationTaskId',
+        'destinationBindingRevision', 'spaceId',
+    ]))
+        return null;
+    if (!id(value.snapshotId) || !sha256Hex(value.digest) || !nonNegInt(value.bytes)
+        || value.bytes > BOT_TASK_EXPORT_MAX_BYTES || !fileName(value.name)
+        || !id(value.sourceTaskId) || !id(value.destinationTaskId)
+        || !posInt(value.destinationBindingRevision) || !id(value.spaceId)
+        || (value.mime !== undefined && !mimeText(value.mime)))
+        return null;
+    return {
+        snapshotId: value.snapshotId,
+        digest: value.digest,
+        bytes: value.bytes,
+        name: value.name,
+        ...(value.mime !== undefined ? { mime: value.mime } : {}),
+        sourceTaskId: value.sourceTaskId,
+        destinationTaskId: value.destinationTaskId,
+        destinationBindingRevision: value.destinationBindingRevision,
+        spaceId: value.spaceId,
+    };
+}
+export function parseBotTaskFileAttachPreviewResponse(value) {
+    if (!isPlain(value) || !hasOnlyKeys(value, ['confirmationId', 'confirmationDigest', 'expiresAt', 'preview']))
+        return null;
+    const preview = parseBotTaskFileReferencePreview(value.preview);
+    if (!id(value.confirmationId) || !sha256Hex(value.confirmationDigest)
+        || !nonNegInt(value.expiresAt) || !preview)
+        return null;
+    return {
+        confirmationId: value.confirmationId,
+        confirmationDigest: value.confirmationDigest,
+        expiresAt: value.expiresAt,
+        preview,
+    };
+}
+export function parseBotTaskFileReferenceView(value) {
+    if (!isPlain(value) || !hasOnlyKeys(value, [
+        'referenceId', 'snapshotId', 'digest', 'bytes', 'name', 'mime', 'sourceTaskId',
+        'destinationTaskId', 'destinationBindingRevision', 'state', 'reason', 'attachmentRef',
+        'consumedAt', 'consumedCommandId', 'consumedRequestId', 'createdAt', 'expiresAt', 'updatedAt', 'revision',
+    ]))
+        return null;
+    if (!id(value.referenceId) || !id(value.snapshotId) || !sha256Hex(value.digest)
+        || !nonNegInt(value.bytes) || value.bytes > BOT_TASK_EXPORT_MAX_BYTES || !fileName(value.name)
+        || !id(value.sourceTaskId) || !id(value.destinationTaskId) || !posInt(value.destinationBindingRevision)
+        || !inList(BOT_TASK_FILE_REFERENCE_STATES, value.state)
+        || !nonNegInt(value.createdAt) || !nonNegInt(value.expiresAt) || !nonNegInt(value.updatedAt)
+        || !posInt(value.revision)
+        || (value.mime !== undefined && !mimeText(value.mime))
+        || (value.reason !== undefined && !inList(BOT_TASK_FILE_REFERENCE_REASONS, value.reason))
+        || (value.attachmentRef !== undefined && !id(value.attachmentRef)))
+        return null;
+    const verified = value.state === 'verified' || value.state === 'consumed';
+    // Only a fully verified (or later consumed) reference exposes an attachment reference.
+    if (verified !== (value.attachmentRef !== undefined))
+        return null;
+    if (value.state === 'consumed') {
+        if (!nonNegInt(value.consumedAt) || !id(value.consumedCommandId) || !id(value.consumedRequestId))
+            return null;
+    }
+    else if (value.consumedAt !== undefined || value.consumedCommandId !== undefined || value.consumedRequestId !== undefined) {
+        return null;
+    }
+    const failure = value.state === 'failed' || value.state === 'revoked' || value.state === 'expired';
+    if (!failure && value.reason !== undefined)
+        return null;
+    return {
+        referenceId: value.referenceId,
+        snapshotId: value.snapshotId,
+        digest: value.digest,
+        bytes: value.bytes,
+        name: value.name,
+        ...(value.mime !== undefined ? { mime: value.mime } : {}),
+        sourceTaskId: value.sourceTaskId,
+        destinationTaskId: value.destinationTaskId,
+        destinationBindingRevision: value.destinationBindingRevision,
+        state: value.state,
+        ...(value.reason !== undefined ? { reason: value.reason } : {}),
+        ...(value.attachmentRef !== undefined ? { attachmentRef: value.attachmentRef } : {}),
+        ...(value.consumedAt !== undefined ? { consumedAt: value.consumedAt } : {}),
+        ...(value.consumedCommandId !== undefined ? { consumedCommandId: value.consumedCommandId } : {}),
+        ...(value.consumedRequestId !== undefined ? { consumedRequestId: value.consumedRequestId } : {}),
+        createdAt: value.createdAt,
+        expiresAt: value.expiresAt,
+        updatedAt: value.updatedAt,
+        revision: value.revision,
+    };
+}
+export function parseBotTaskFileAttachResponse(value) {
+    if (!isPlain(value) || !hasOnlyKeys(value, ['reference']))
+        return null;
+    const reference = parseBotTaskFileReferenceView(value.reference);
+    return reference ? { reference } : null;
+}
 export function parseBotTaskView(value) {
     if (!isPlain(value) || !hasOnlyKeys(value, [
         'taskId', 'originThreadId', 'spaceId', 'revision', 'bindingRevision', 'lastSeq',
@@ -542,7 +718,9 @@ export function parseBotTaskListResponse(value) {
     };
 }
 export function parseBotTaskGetResponse(value) {
-    if (!isPlain(value) || !hasOnlyKeys(value, ['task', 'commands', 'pendingHints', 'files', 'syncedAt']))
+    if (!isPlain(value) || !hasOnlyKeys(value, [
+        'task', 'commands', 'pendingHints', 'files', 'fileReferences', 'syncedAt',
+    ]))
         return null;
     const task = parseBotTaskView(value.task);
     if (!task || !Array.isArray(value.commands) || !Array.isArray(value.pendingHints) || !Array.isArray(value.files)
@@ -577,7 +755,29 @@ export function parseBotTaskGetResponse(value) {
         seenFiles.add(file.snapshotId);
         files.push(file);
     }
-    return { task, commands, pendingHints, files, syncedAt: value.syncedAt };
+    let fileReferences;
+    if (value.fileReferences !== undefined) {
+        if (!Array.isArray(value.fileReferences) || value.fileReferences.length > 100)
+            return null;
+        fileReferences = [];
+        const seenRefs = new Set();
+        for (const raw of value.fileReferences) {
+            const reference = parseBotTaskFileReferenceView(raw);
+            if (!reference || reference.destinationTaskId !== task.taskId
+                || seenRefs.has(reference.referenceId))
+                return null;
+            seenRefs.add(reference.referenceId);
+            fileReferences.push(reference);
+        }
+    }
+    return {
+        task,
+        commands,
+        pendingHints,
+        files,
+        ...(fileReferences ? { fileReferences } : {}),
+        syncedAt: value.syncedAt,
+    };
 }
 const EVENT_SOURCES = ['human', 'bot', 'dsh', 'system'];
 export function parseBotTaskEventItem(value) {

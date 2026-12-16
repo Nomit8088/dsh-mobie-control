@@ -64,7 +64,7 @@ COPY packages/bot-runtime/tsconfig.build.json packages/bot-runtime/
 
 RUN pnpm --filter @dsh-mobile/bot-runtime build
 
-COPY deploy/bot-runtime/entrypoint.mjs deploy/bot-runtime/backup-sqlite.mjs deploy/bot-runtime/
+COPY deploy/bot-runtime/entrypoint.mjs deploy/bot-runtime/backup-sqlite.mjs deploy/bot-runtime/restore-point.mjs deploy/bot-runtime/
 
 # Keep application layer owned by root and read-only to the runtime user
 RUN chmod -R a+rX /opt/cetus-bot

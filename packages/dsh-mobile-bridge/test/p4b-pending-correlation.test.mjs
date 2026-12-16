@@ -1,3 +1,4 @@
+import { coordinates, taskEnvironments } from "./fixtures/task-environment.mjs";
 import assert from "node:assert/strict";
 import { randomBytes, sign, verify } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -866,6 +867,7 @@ test("CordisTaskHost binding gate isolates task/pending to active non-withdrawn 
   ]);
   let liveGrant = 8;
   const host = new CordisTaskHost({
+    taskEnvironments, agents: () => new Map(wsSessions.map(id => [id, { status: "idle", inbox: { nextTurn: [], nextStep: [] } }])),
     dbPath: join(dir, "task-host.sqlite"),
     hostId: f.hostId,
     sessionController: {
@@ -912,7 +914,7 @@ test("CordisTaskHost binding gate isolates task/pending to active non-withdrawn 
   // Bind task_1 -> s_bound_1 and task_2 -> s_bound_2 via CordisTaskHost.run, plus resume s_resumed under task_1.
   const bindPayload = (scope) => ({
     scope,
-    target: { hostId: f.hostId, workspaceId: "ws1", grantEpoch: 8 },
+    target: { ...coordinates, hostId: f.hostId, workspaceId: "ws1", grantEpoch: 8 },
     actions: ["inspect"],
     expiresAt: f.now + 60_000,
   });
@@ -942,7 +944,7 @@ test("CordisTaskHost binding gate isolates task/pending to active non-withdrawn 
   // Resume existing native session s_resumed under task_1.
   const resumePayload = {
     scope: f.actor,
-    target: { hostId: f.hostId, workspaceId: "ws1", sessionId: "s_resumed", grantEpoch: 8 },
+    target: { ...coordinates, hostId: f.hostId, workspaceId: "ws1", sessionId: "s_resumed", grantEpoch: 8 },
     actions: ["inspect"],
     expiresAt: f.now + 60_000,
     messages: [{ messageId: "m1", text: "resume existing session" }],

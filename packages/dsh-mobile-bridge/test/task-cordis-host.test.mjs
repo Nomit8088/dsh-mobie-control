@@ -1,3 +1,4 @@
+import { coordinates, taskEnvironments } from "./fixtures/task-environment.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -403,9 +404,10 @@ function createCordisFixture({ workspaces = [{ id: "ws_1", path: "/srv/repo", ti
         if (!entry.materialized) disk.delete(sid);
       }
     },
+    makeLiveAgent,
     seedNativeSession(workspaceId, sessionId, title) {
       wsMap.get(workspaceId).sessionIds.push(sessionId);
-      ensureDisk(sessionId, true);
+      makeLiveAgent(sessionId, { materialized: true });
       if (title) titles.set(sessionId, title);
     },
   };
@@ -454,6 +456,7 @@ test("Plan 1 CordisTaskHost: bind -> submit -> flush -> multi-turn completion wi
   let pollAge = 500;
 
   const host = new CordisTaskHost({
+    taskEnvironments,
     dbPath: join(dir, "task-host.sqlite"),
     hostId,
     sessionController: dsh.sessionController,
@@ -477,7 +480,7 @@ test("Plan 1 CordisTaskHost: bind -> submit -> flush -> multi-turn completion wi
     contextId: "ctx_bind",
     contextDigest: sha("ctx_bind"),
     expiresAt: nowMs + 120_000,
-    target: { hostId, workspaceId: "ws_1", grantEpoch },
+    target: { ...coordinates, hostId, workspaceId: "ws_1", grantEpoch },
   };
   const bindCmd = makeCommand(actor, hostId, taskId, "bind", bindPayload);
   const bound = await host.run(bindCmd, bindPayload, false, () => {}, actor);
@@ -504,7 +507,7 @@ test("Plan 1 CordisTaskHost: bind -> submit -> flush -> multi-turn completion wi
     contextId: "ctx_m1",
     contextDigest: sha("ctx_m1"),
     expiresAt: nowMs + 120_000,
-    target: { hostId, workspaceId: "ws_1", sessionId: bound.sessionId, grantEpoch },
+    target: { ...coordinates, hostId, workspaceId: "ws_1", sessionId: bound.sessionId, grantEpoch },
     messages: [{ text: "Modify files and run tests via bash" }],
   };
   const msg1Cmd = makeCommand(actor, hostId, taskId, "message", msg1Payload);
@@ -565,6 +568,7 @@ test("Plan 1 CordisTaskHost: U1 queued crash recovery appends native inbox cance
   const dbPath = join(dir, "task-host.sqlite");
 
   const makeHost = (onRecoverStep) => new CordisTaskHost({
+    taskEnvironments,
     dbPath,
     hostId,
     sessionController: dsh.sessionController,
@@ -583,14 +587,14 @@ test("Plan 1 CordisTaskHost: U1 queued crash recovery appends native inbox cance
   await h1.recover();
   const bindPayload = {
     scope: actor, grantId: "g", actions: ["inspect"], contextId: "c0", contextDigest: sha("c0"),
-    expiresAt: nowMs + 60_000, target: { hostId, workspaceId: "ws_1", grantEpoch },
+    expiresAt: nowMs + 60_000, target: { ...coordinates, hostId, workspaceId: "ws_1", grantEpoch },
   };
   const bindCmd = makeCommand(actor, hostId, "task_u1", "bind", bindPayload);
   const bound = await h1.run(bindCmd, bindPayload, false, () => {}, actor);
 
   const msgPayload = {
     scope: actor, grantId: "g", actions: ["inspect"], contextId: "c1", contextDigest: sha("c1"),
-    expiresAt: nowMs + 60_000, target: { hostId, workspaceId: "ws_1", sessionId: bound.sessionId, grantEpoch },
+    expiresAt: nowMs + 60_000, target: { ...coordinates, hostId, workspaceId: "ws_1", sessionId: bound.sessionId, grantEpoch },
     messages: [{ text: "Queued before crash" }],
   };
   const msgCmd = makeCommand(actor, hostId, "task_u1", "message", msgPayload);
@@ -663,6 +667,7 @@ test("Plan 1 CordisTaskHost: P0-05 mid-turn crash closes open tool calls & step 
   const actor = makeActor();
 
   const makeHost = () => new CordisTaskHost({
+    taskEnvironments,
     dbPath,
     hostId,
     sessionController: dsh.sessionController,
@@ -679,12 +684,12 @@ test("Plan 1 CordisTaskHost: P0-05 mid-turn crash closes open tool calls & step 
   await h1.recover();
   const bindPayload = {
     scope: actor, grantId: "g", actions: ["writeCode"], contextId: "c0", contextDigest: sha("c0"),
-    expiresAt: nowMs + 60_000, target: { hostId, workspaceId: "ws_1", grantEpoch },
+    expiresAt: nowMs + 60_000, target: { ...coordinates, hostId, workspaceId: "ws_1", grantEpoch },
   };
   const bound = await h1.run(makeCommand(actor, hostId, "task_p005", "bind", bindPayload), bindPayload, false, () => {}, actor);
   const msgPayload = {
     scope: actor, grantId: "g", actions: ["writeCode"], contextId: "c1", contextDigest: sha("c1"),
-    expiresAt: nowMs + 60_000, target: { hostId, workspaceId: "ws_1", sessionId: bound.sessionId, grantEpoch },
+    expiresAt: nowMs + 60_000, target: { ...coordinates, hostId, workspaceId: "ws_1", sessionId: bound.sessionId, grantEpoch },
     messages: [{ text: "Run bash and write file" }],
   };
   const msgCmd = makeCommand(actor, hostId, "task_p005", "message", msgPayload);
@@ -724,6 +729,7 @@ test("Plan 1 CordisTaskHost: withdrawn/expired/V-8 roots never touch JSONL and V
   const dbPath = join(dir, "task-host.sqlite");
 
   const makeHost = (onRecoverStep) => new CordisTaskHost({
+    taskEnvironments,
     dbPath,
     hostId,
     sessionController: dsh.sessionController,
@@ -741,11 +747,12 @@ test("Plan 1 CordisTaskHost: withdrawn/expired/V-8 roots never touch JSONL and V
   await h1.recover();
   const sessionsByTag = {};
   for (const [tag, acc] of [["ok", "acc_ok"], ["revoked", "acc_revoked"], ["expired", "acc_ok"], ["v8", "acc_v8"], ["bad", "acc_bad"]]) {
+    dsh.wsMap.set(tag, { id:tag, path:`/srv/${tag}`, title:tag, sessionIds:[] });
     const actor = makeActor({ accountId: acc });
     const exp = tag === "expired" ? nowMs + 10_000 : nowMs + 120_000;
-    const bp = { scope: actor, grantId: "g", actions: ["inspect"], contextId: `b_${tag}`, contextDigest: sha(`b_${tag}`), expiresAt: exp, target: { hostId, workspaceId: "ws_1", grantEpoch: 1 } };
+    const bp = { scope: actor, grantId: "g", actions: ["inspect"], contextId: `b_${tag}`, contextDigest: sha(`b_${tag}`), expiresAt: exp, target: { ...coordinates, hostId, workspaceId: tag, grantEpoch: 1 } };
     const b = await h1.run(makeCommand(actor, hostId, `t_${tag}`, "bind", bp), bp, false, () => {}, actor);
-    const mp = { scope: actor, grantId: "g", actions: ["inspect"], contextId: `m_${tag}`, contextDigest: sha(`m_${tag}`), expiresAt: exp, target: { hostId, workspaceId: "ws_1", sessionId: b.sessionId, grantEpoch: 1 }, messages: [{ text: `msg ${tag}` }] };
+    const mp = { scope: actor, grantId: "g", actions: ["inspect"], contextId: `m_${tag}`, contextDigest: sha(`m_${tag}`), expiresAt: exp, target: { ...coordinates, hostId, workspaceId: tag, sessionId: b.sessionId, grantEpoch: 1 }, messages: [{ text: `msg ${tag}` }] };
     await h1.run(makeCommand(actor, hostId, `t_${tag}`, "message", mp), mp, false, () => {}, actor);
     dsh.agents.get(b.sessionId).startTurn();
     sessionsByTag[tag] = b.sessionId;
@@ -800,6 +807,7 @@ test("Plan 1 CordisTaskHost: U2 monotonic lease stops agent on disconnect, ignor
   let grantEpoch = 9;
 
   const host = new CordisTaskHost({
+    taskEnvironments,
     dbPath: join(dir, "task-host.sqlite"),
     hostId,
     sessionController: dsh.sessionController,
@@ -818,18 +826,18 @@ test("Plan 1 CordisTaskHost: U2 monotonic lease stops agent on disconnect, ignor
 
   const actor = makeActor();
   // 1) Pre-delivery tombstone on bound-only session when grant changes before submit.
-  const bp0 = { scope: actor, grantId: "g0", actions: ["inspect"], contextId: "b0", contextDigest: sha("b0"), expiresAt: wallMs + 300_000, target: { hostId, workspaceId: "ws_1", grantEpoch } };
+  const bp0 = { scope: actor, grantId: "g0", actions: ["inspect"], contextId: "b0", contextDigest: sha("b0"), expiresAt: wallMs + 300_000, target: { ...coordinates, hostId, workspaceId: "ws_1", grantEpoch } };
   const bound0 = await host.run(makeCommand(actor, hostId, "t_pre", "bind", bp0), bp0, false, () => {}, actor);
   grantEpoch = 10;
   const rec0 = await host.reconcileGrants();
   assert.deepEqual(rec0.confirmed, [bound0.sessionId]);
-  const mp0 = { scope: actor, grantId: "g0", actions: ["inspect"], contextId: "m0", contextDigest: sha("m0"), expiresAt: wallMs + 300_000, target: { hostId, workspaceId: "ws_1", sessionId: bound0.sessionId, grantEpoch: 10 }, messages: [{ text: "Blocked by tombstone" }] };
+  const mp0 = { scope: actor, grantId: "g0", actions: ["inspect"], contextId: "m0", contextDigest: sha("m0"), expiresAt: wallMs + 300_000, target: { ...coordinates, hostId, workspaceId: "ws_1", sessionId: bound0.sessionId, grantEpoch: 10 }, messages: [{ text: "Blocked by tombstone" }] };
   await assert.rejects(host.run(makeCommand(actor, hostId, "t_pre", "message", mp0), mp0, false, () => {}, actor), { code: "permission/denied" });
 
   // 2) Active session: wall-clock rollback cannot stop autonomous monotonic lease expiry during disconnect!
-  const bp1 = { scope: actor, grantId: "g1", actions: ["writeCode"], contextId: "b1", contextDigest: sha("b1"), expiresAt: wallMs + 300_000, target: { hostId, workspaceId: "ws_1", grantEpoch } };
+  const bp1 = { scope: actor, grantId: "g1", actions: ["writeCode"], contextId: "b1", contextDigest: sha("b1"), expiresAt: wallMs + 300_000, target: { ...coordinates, hostId, workspaceId: "ws_1", grantEpoch } };
   const bound1 = await host.run(makeCommand(actor, hostId, "t_live", "bind", bp1), bp1, false, () => {}, actor);
-  const mp1 = { scope: actor, grantId: "g1", actions: ["writeCode"], contextId: "m1", contextDigest: sha("m1"), expiresAt: wallMs + 300_000, target: { hostId, workspaceId: "ws_1", sessionId: bound1.sessionId, grantEpoch }, messages: [{ text: "Long turn" }] };
+  const mp1 = { scope: actor, grantId: "g1", actions: ["writeCode"], contextId: "m1", contextDigest: sha("m1"), expiresAt: wallMs + 300_000, target: { ...coordinates, hostId, workspaceId: "ws_1", sessionId: bound1.sessionId, grantEpoch }, messages: [{ text: "Long turn" }] };
   await host.run(makeCommand(actor, hostId, "t_live", "message", mp1), mp1, false, () => {}, actor);
   const agent1 = dsh.agents.get(bound1.sessionId);
   agent1.startTurn();
@@ -848,9 +856,9 @@ test("Plan 1 CordisTaskHost: U2 monotonic lease stops agent on disconnect, ignor
 
   // 3) P1-4: completed idle multi-turn session is NOT killed by renewLeases() when control plane disconnects.
   pollAge = 0;
-  const bp2 = { scope: actor, grantId: "g2", actions: ["inspect"], contextId: "b2", contextDigest: sha("b2"), expiresAt: wallMs + 3_900_000, target: { hostId, workspaceId: "ws_1", grantEpoch } };
+  const bp2 = { scope: actor, grantId: "g2", actions: ["inspect"], contextId: "b2", contextDigest: sha("b2"), expiresAt: wallMs + 3_900_000, target: { ...coordinates, hostId, workspaceId: "ws_1", grantEpoch } };
   const bound2 = await host.run(makeCommand(actor, hostId, "t_idle", "bind", bp2), bp2, false, () => {}, actor);
-  const mp2 = { scope: actor, grantId: "g2", actions: ["inspect"], contextId: "m2", contextDigest: sha("m2"), expiresAt: wallMs + 3_900_000, target: { hostId, workspaceId: "ws_1", sessionId: bound2.sessionId, grantEpoch }, messages: [{ text: "Quick turn" }] };
+  const mp2 = { scope: actor, grantId: "g2", actions: ["inspect"], contextId: "m2", contextDigest: sha("m2"), expiresAt: wallMs + 3_900_000, target: { ...coordinates, hostId, workspaceId: "ws_1", sessionId: bound2.sessionId, grantEpoch }, messages: [{ text: "Quick turn" }] };
   await host.run(makeCommand(actor, hostId, "t_idle", "message", mp2), mp2, false, () => {}, actor);
   const agent2 = dsh.agents.get(bound2.sessionId);
   const t2 = agent2.startTurn();
@@ -895,6 +903,7 @@ test("Plan 1 CordisTaskHost: native session resume, archived refusal, actor isol
   const nowMs = 1_700_000_000_000;
   const grantEpoch = 2;
   const host = new CordisTaskHost({
+    taskEnvironments,
     dbPath: join(dir, "task-host.sqlite"),
     hostId,
     sessionController: dsh.sessionController,
@@ -913,7 +922,7 @@ test("Plan 1 CordisTaskHost: native session resume, archived refusal, actor isol
   const actorB = makeActor({ botId: "bot_B" });
 
   // Bind a session for actorA.
-  const bpA = { scope: actorA, grantId: "g", actions: ["inspect"], contextId: "bA", contextDigest: sha("bA"), expiresAt: nowMs + 60_000, target: { hostId, workspaceId: "ws_1", grantEpoch } };
+  const bpA = { scope: actorA, grantId: "g", actions: ["inspect"], contextId: "bA", contextDigest: sha("bA"), expiresAt: nowMs + 60_000, target: { ...coordinates, hostId, workspaceId: "ws_1", grantEpoch } };
   const boundA = await host.run(makeCommand(actorA, hostId, "t_a", "bind", bpA), bpA, false, () => {}, actorA);
 
   // Discover pagination for actorA: 1 workspace + 52 native + 1 boundA = 54 items across 2 pages (50 + 4).
@@ -948,7 +957,7 @@ test("Plan 1 CordisTaskHost: native session resume, archived refusal, actor isol
   // Resuming an unarchived native session directly via submit succeeds, while archived session is refused.
   const nativeMsg = {
     scope: actorA, grantId: "g", actions: ["writeCode"], contextId: "m_nat", contextDigest: sha("m_nat"),
-    expiresAt: nowMs + 60_000, target: { hostId, workspaceId: "ws_1", sessionId: "s_native_01", grantEpoch },
+    expiresAt: nowMs + 60_000, target: { ...coordinates, hostId, workspaceId: "ws_1", sessionId: "s_native_01", grantEpoch },
     messages: [{ text: "Resume native session" }],
   };
   const resNative = await host.run(makeCommand(actorA, hostId, "t_nat", "message", nativeMsg), nativeMsg, false, () => {}, actorA);
@@ -956,7 +965,7 @@ test("Plan 1 CordisTaskHost: native session resume, archived refusal, actor isol
 
   const archMsg = {
     ...nativeMsg, contextId: "m_arch", contextDigest: sha("m_arch"),
-    target: { hostId, workspaceId: "ws_1", sessionId: "s_native_52", grantEpoch },
+    target: { ...coordinates, hostId, workspaceId: "ws_1", sessionId: "s_native_52", grantEpoch },
   };
   await assert.rejects(host.run(makeCommand(actorA, hostId, "t_arch", "message", archMsg), archMsg, false, () => {}, actorA), { code: "permission/denied" });
 });
@@ -1008,6 +1017,7 @@ test("R1 regression P0-1 (R11): untrusted clock / unready authority defers recov
   const grantEpoch = 4;
 
   const makeHost = () => new CordisTaskHost({
+    taskEnvironments,
     dbPath,
     hostId,
     sessionController: dsh.sessionController,
@@ -1027,9 +1037,9 @@ test("R1 regression P0-1 (R11): untrusted clock / unready authority defers recov
   const actor = makeActor();
   const h1 = makeHost();
   await h1.recover();
-  const bp = { scope: actor, grantId: "g", actions: ["writeCode"], contextId: "b", contextDigest: sha("b"), expiresAt: trustedNow + 60_000, target: { hostId, workspaceId: "ws_1", grantEpoch } };
+  const bp = { scope: actor, grantId: "g", actions: ["writeCode"], contextId: "b", contextDigest: sha("b"), expiresAt: trustedNow + 60_000, target: { ...coordinates, hostId, workspaceId: "ws_1", grantEpoch } };
   const bound = await h1.run(makeCommand(actor, hostId, "t1", "bind", bp), bp, false, () => {}, actor);
-  const mp = { scope: actor, grantId: "g", actions: ["writeCode"], contextId: "m1", contextDigest: sha("m1"), expiresAt: trustedNow + 60_000, target: { hostId, workspaceId: "ws_1", sessionId: bound.sessionId, grantEpoch }, messages: [{ text: "Running turn" }] };
+  const mp = { scope: actor, grantId: "g", actions: ["writeCode"], contextId: "m1", contextDigest: sha("m1"), expiresAt: trustedNow + 60_000, target: { ...coordinates, hostId, workspaceId: "ws_1", sessionId: bound.sessionId, grantEpoch }, messages: [{ text: "Running turn" }] };
   await h1.run(makeCommand(actor, hostId, "t1", "message", mp), mp, false, () => {}, actor);
   dsh.agents.get(bound.sessionId).startTurn();
   h1.close();
@@ -1060,11 +1070,12 @@ test("R1 regression P0-1 (R11): untrusted clock / unready authority defers recov
   const st = await h2.run(makeCommand(actor, hostId, "t1", "message", mp), undefined, true, () => {}, actor);
   assert.equal(st?.phase, "failed");
 
+  dsh.makeLiveAgent(bound.sessionId);
   // R11: a live trust halt is a temporary fence. It takes no active step: requests are refused, the lease is not
   // renewed, and the Bot turn ends when its execution lease runs out (no tombstone before that).
-  const bp2 = { scope: actor, grantId: "g2", actions: ["writeCode"], contextId: "b2", contextDigest: sha("b2"), expiresAt: trustedNow + 120_000, target: { hostId, workspaceId: "ws_1", grantEpoch } };
+  const bp2 = { scope: actor, grantId: "g2", actions: ["writeCode"], contextId: "b2", contextDigest: sha("b2"), expiresAt: trustedNow + 120_000, target: { ...coordinates, hostId, workspaceId: "ws_1", grantEpoch } };
   const bound2 = await h2.run(makeCommand(actor, hostId, "t2", "bind", bp2), bp2, false, () => {}, actor);
-  const mp2 = { scope: actor, grantId: "g2", actions: ["writeCode"], contextId: "m2", contextDigest: sha("m2"), expiresAt: trustedNow + 120_000, target: { hostId, workspaceId: "ws_1", sessionId: bound2.sessionId, grantEpoch }, messages: [{ text: "Active when trust halts" }] };
+  const mp2 = { scope: actor, grantId: "g2", actions: ["writeCode"], contextId: "m2", contextDigest: sha("m2"), expiresAt: trustedNow + 120_000, target: { ...coordinates, hostId, workspaceId: "ws_1", sessionId: bound2.sessionId, grantEpoch }, messages: [{ text: "Active when trust halts" }] };
   const m2cmd = makeCommand(actor, hostId, "t2", "message", mp2);
   await h2.run(m2cmd, mp2, false, () => {}, actor);
   const agent2 = dsh.agents.get(bound2.sessionId);
@@ -1093,6 +1104,7 @@ test("R1 regression P0-2: healthy completed multi-turn session survives restart 
   const grantEpoch = 6;
 
   const makeHost = () => new CordisTaskHost({
+    taskEnvironments,
     dbPath,
     hostId,
     sessionController: dsh.sessionController,
@@ -1109,9 +1121,9 @@ test("R1 regression P0-2: healthy completed multi-turn session survives restart 
   const actor = makeActor();
   const h1 = makeHost();
   await h1.recover();
-  const bp = { scope: actor, grantId: "g", actions: ["writeCode"], contextId: "b", contextDigest: sha("b"), expiresAt: nowMs + 300_000, target: { hostId, workspaceId: "ws_1", grantEpoch } };
+  const bp = { scope: actor, grantId: "g", actions: ["writeCode"], contextId: "b", contextDigest: sha("b"), expiresAt: nowMs + 300_000, target: { ...coordinates, hostId, workspaceId: "ws_1", grantEpoch } };
   const bound = await h1.run(makeCommand(actor, hostId, "t_mt", "bind", bp), bp, false, () => {}, actor);
-  const mp1 = { scope: actor, grantId: "g", actions: ["writeCode"], contextId: "m1", contextDigest: sha("m1"), expiresAt: nowMs + 300_000, target: { hostId, workspaceId: "ws_1", sessionId: bound.sessionId, grantEpoch }, messages: [{ text: "Turn 1" }] };
+  const mp1 = { scope: actor, grantId: "g", actions: ["writeCode"], contextId: "m1", contextDigest: sha("m1"), expiresAt: nowMs + 300_000, target: { ...coordinates, hostId, workspaceId: "ws_1", sessionId: bound.sessionId, grantEpoch }, messages: [{ text: "Turn 1" }] };
   const cmd1 = makeCommand(actor, hostId, "t_mt", "message", mp1);
   await h1.run(cmd1, mp1, false, () => {}, actor);
   const turn1 = dsh.agents.get(bound.sessionId).startTurn();
@@ -1131,6 +1143,7 @@ test("R1 regression P0-2: healthy completed multi-turn session survives restart 
   // Turn 1 status is still completed, and Turn 2 resumes cleanly on the exact same session!
   const st1 = await h2.run(cmd1, undefined, true, () => {}, actor);
   assert.equal(st1?.phase, "completed");
+  dsh.makeLiveAgent(bound.sessionId);
   const mp2 = { ...mp1, contextId: "m2", contextDigest: sha("m2"), messages: [{ text: "Turn 2 after >35s restart" }] };
   const acc2 = await h2.run(makeCommand(actor, hostId, "t_mt", "message", mp2, 2), mp2, false, () => {}, actor);
   assert.equal(acc2?.phase, "accepted");
@@ -1146,6 +1159,7 @@ test("R1 regression P0-3: bind() flushes lazy session to disk before returning b
   const nowMs = 1_700_000_000_000;
   const grantEpoch = 2;
   const makeHost = () => new CordisTaskHost({
+    taskEnvironments,
     dbPath,
     hostId,
     sessionController: dsh.sessionController,
@@ -1161,7 +1175,7 @@ test("R1 regression P0-3: bind() flushes lazy session to disk before returning b
   const actor = makeActor();
   const h1 = makeHost();
   await h1.recover();
-  const bp = { scope: actor, grantId: "g", actions: ["inspect"], contextId: "b", contextDigest: sha("b"), expiresAt: nowMs + 120_000, target: { hostId, workspaceId: "ws_1", grantEpoch } };
+  const bp = { scope: actor, grantId: "g", actions: ["inspect"], contextId: "b", contextDigest: sha("b"), expiresAt: nowMs + 120_000, target: { ...coordinates, hostId, workspaceId: "ws_1", grantEpoch } };
   const bindCmd = makeCommand(actor, hostId, "t_bind", "bind", bp);
   const bound = await h1.run(bindCmd, bp, false, () => {}, actor);
   assert.equal(bound?.phase, "bound");
@@ -1192,6 +1206,7 @@ test("R1 regression P1-1 & P1-2: cold revoke avoids session/not-found, live revo
   let grantEpoch = 5;
 
   const host = new CordisTaskHost({
+    taskEnvironments,
     dbPath: join(dir, "task-host.sqlite"),
     hostId,
     sessionController: dsh.sessionController,
@@ -1208,18 +1223,20 @@ test("R1 regression P1-1 & P1-2: cold revoke avoids session/not-found, live revo
 
   const actor = makeActor();
   // 1) Cold session (bind then drop live agent without withdrawing): reconcileGrants() must NOT call sessionController.cancel()!
-  const bpCold = { scope: actor, grantId: "g", actions: ["inspect"], contextId: "bc", contextDigest: sha("bc"), expiresAt: nowMs + 120_000, target: { hostId, workspaceId: "ws_1", grantEpoch } };
+  dsh.wsMap.set("ws_cold", { id:"ws_cold", path:"/srv/cold", title:"cold", sessionIds:[] });
+  const bpCold = { scope: actor, grantId: "g", actions: ["inspect"], contextId: "bc", contextDigest: sha("bc"), expiresAt: nowMs + 120_000, target: { ...coordinates, hostId, workspaceId: "ws_cold", grantEpoch } };
   const bCold = await host.run(makeCommand(actor, hostId, "t_cold", "bind", bpCold), bpCold, false, () => {}, actor);
   dsh.agents.delete(bCold.sessionId);
   dsh.sessions.delete(bCold.sessionId);
 
   // 2) Live session A with hung prompt() AND live session B running with async whenIdle(30ms).
-  const bpA = { scope: actor, grantId: "g", actions: ["writeCode"], contextId: "ba", contextDigest: sha("ba"), expiresAt: nowMs + 120_000, target: { hostId, workspaceId: "ws_1", grantEpoch } };
+  const bpA = { scope: actor, grantId: "g", actions: ["writeCode"], contextId: "ba", contextDigest: sha("ba"), expiresAt: nowMs + 120_000, target: { ...coordinates, hostId, workspaceId: "ws_1", grantEpoch } };
   const bA = await host.run(makeCommand(actor, hostId, "t_a", "bind", bpA), bpA, false, () => {}, actor);
-  const bpB = { scope: actor, grantId: "g", actions: ["writeCode"], contextId: "bb", contextDigest: sha("bb"), expiresAt: nowMs + 120_000, target: { hostId, workspaceId: "ws_1", grantEpoch } };
+  dsh.wsMap.set("ws_2", { id:"ws_2", path:"/srv/other", title:"other", sessionIds:[] });
+  const bpB = { scope: actor, grantId: "g", actions: ["writeCode"], contextId: "bb", contextDigest: sha("bb"), expiresAt: nowMs + 120_000, target: { ...coordinates, hostId, workspaceId: "ws_2", grantEpoch } };
   const bB = await host.run(makeCommand(actor, hostId, "t_b", "bind", bpB), bpB, false, () => {}, actor);
 
-  const mpB = { scope: actor, grantId: "g", actions: ["writeCode"], contextId: "mb", contextDigest: sha("mb"), expiresAt: nowMs + 120_000, target: { hostId, workspaceId: "ws_1", sessionId: bB.sessionId, grantEpoch }, messages: [{ text: "Session B running" }] };
+  const mpB = { scope: actor, grantId: "g", actions: ["writeCode"], contextId: "mb", contextDigest: sha("mb"), expiresAt: nowMs + 120_000, target: { ...coordinates, hostId, workspaceId: "ws_2", sessionId: bB.sessionId, grantEpoch }, messages: [{ text: "Session B running" }] };
   await host.run(makeCommand(actor, hostId, "t_b", "message", mpB), mpB, false, () => {}, actor);
   const agentB = dsh.agents.get(bB.sessionId);
   agentB.startTurn();
@@ -1230,7 +1247,7 @@ test("R1 regression P1-1 & P1-2: cold revoke avoids session/not-found, live revo
   const enteredA = Promise.withResolvers();
   const neverA = Promise.withResolvers();
   dsh.promptGates.set(bA.sessionId, { enter: () => enteredA.resolve(), wait: neverA.promise });
-  const mpA = { scope: actor, grantId: "g", actions: ["writeCode"], contextId: "ma", contextDigest: sha("ma"), expiresAt: nowMs + 120_000, target: { hostId, workspaceId: "ws_1", sessionId: bA.sessionId, grantEpoch }, messages: [{ text: "Hung prompt A" }] };
+  const mpA = { scope: actor, grantId: "g", actions: ["writeCode"], contextId: "ma", contextDigest: sha("ma"), expiresAt: nowMs + 120_000, target: { ...coordinates, hostId, workspaceId: "ws_1", sessionId: bA.sessionId, grantEpoch }, messages: [{ text: "Hung prompt A" }] };
   const submitAPromise = host.run(makeCommand(actor, hostId, "t_a", "message", mpA), mpA, false, () => {}, actor);
   await enteredA.promise;
 
@@ -1272,6 +1289,7 @@ test("R1 regression P1-3, P1-4 & P2-1: real DSH projections title & page({addres
 
   // Omit `sessionPersistence` to force real `sessionController.page({ address: { kind: 'session', sessionId } })` path!
   const host = new CordisTaskHost({
+    taskEnvironments,
     dbPath: join(dir, "task-host.sqlite"),
     hostId,
     sessionController: dsh.sessionController,
@@ -1297,7 +1315,7 @@ test("R1 regression P1-3, P1-4 & P2-1: real DSH projections title & page({addres
   assert.equal(disc.items[0].title, "My Real DSH Title");
 
   // Submit onto native session, then drop live session so evidence() MUST fall back to `sessionController.page({ address })`!
-  const mp = { scope: actor, grantId: "g", actions: ["inspect"], contextId: "m_nat", contextDigest: sha("m_nat"), expiresAt: nowMs + 120_000, target: { hostId, workspaceId: "ws_1", sessionId: "s_nat_1", grantEpoch }, messages: [{ text: "Page fallback test" }] };
+  const mp = { scope: actor, grantId: "g", actions: ["inspect"], contextId: "m_nat", contextDigest: sha("m_nat"), expiresAt: nowMs + 120_000, target: { ...coordinates, hostId, workspaceId: "ws_1", sessionId: "s_nat_1", grantEpoch }, messages: [{ text: "Page fallback test" }] };
   const cmd = makeCommand(actor, hostId, "t_nat", "message", mp);
   await host.run(cmd, mp, false, () => {}, actor);
   const turn = dsh.agents.get("s_nat_1").startTurn();
@@ -1324,8 +1342,9 @@ test("R1 regression P1-3, P1-4 & P2-1: real DSH projections title & page({addres
   host.db.prepare("UPDATE cordis_task_roots SET failed=1 WHERE session_id=?").run("s_nat_1");
   await assert.rejects(host.run(cmd, undefined, true, () => {}, actor), { code: "permission/denied" });
 
+  dsh.makeLiveAgent("s_nat_1");
   // P2-1: retryErrors ring buffer is capped at 200 entries even after 220 failures.
-  const bp2 = { scope: actor, grantId: "g", actions: ["inspect"], contextId: "b2", contextDigest: sha("b2"), expiresAt: nowMs + 120_000, target: { hostId, workspaceId: "ws_1", grantEpoch } };
+  const bp2 = { scope: actor, grantId: "g", actions: ["inspect"], contextId: "b2", contextDigest: sha("b2"), expiresAt: nowMs + 120_000, target: { ...coordinates, hostId, workspaceId: "ws_1", grantEpoch } };
   const b2 = await host.run(makeCommand(actor, hostId, "t_err", "bind", bp2), bp2, false, () => {}, actor);
   // N5-3 (R11): only a running Bot turn is cancelled, so start one to exercise the failing cancel path.
   const mp2 = { ...bp2, contextId: "m_err", contextDigest: sha("m_err"), target: { ...bp2.target, sessionId: b2.sessionId }, messages: [{ text: "bot turn" }] };
@@ -1346,6 +1365,7 @@ test("R9 regression: lease expiry whose stop path rejects (flush on a closed DSH
   const grantEpoch = 2;
   const errors = [];
   const host = new CordisTaskHost({
+    taskEnvironments,
     dbPath: join(dir, "task-host.sqlite"),
     hostId,
     sessionController: dsh.sessionController,
@@ -1368,7 +1388,7 @@ test("R9 regression: lease expiry whose stop path rejects (flush on a closed DSH
   t.after(() => process.off("unhandledRejection", onUnhandled));
 
   const actor = makeActor();
-  const bp = { scope: actor, grantId: "g", actions: ["writeCode"], contextId: "b", contextDigest: sha("b"), expiresAt: nowMs + 120_000, target: { hostId, workspaceId: "ws_1", grantEpoch } };
+  const bp = { scope: actor, grantId: "g", actions: ["writeCode"], contextId: "b", contextDigest: sha("b"), expiresAt: nowMs + 120_000, target: { ...coordinates, hostId, workspaceId: "ws_1", grantEpoch } };
   const bound = await host.run(makeCommand(actor, hostId, "t_lock", "bind", bp), bp, false, () => {}, actor);
   const mp = { ...bp, contextId: "m", contextDigest: sha("m"), target: { ...bp.target, sessionId: bound.sessionId }, messages: [{ text: "lock test" }] };
   await host.run(makeCommand(actor, hostId, "t_lock", "message", mp), mp, false, () => {}, actor);

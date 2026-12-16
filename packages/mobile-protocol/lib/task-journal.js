@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { platformCanonicalJson } from "./platform-sign.js";
 import { PLATFORM_MAX_SIGNED_BYTES } from "./platform.js";
 export const taskHash = (value) => createHash('sha256').update(platformCanonicalJson(value)).digest('hex');
@@ -46,6 +47,49 @@ export function isTaskCommand(value) {
 export function isTaskReceipt(command, value) {
     return !!value && typeof value === 'object' && !Array.isArray(value) && isTaskCommand(command)
         && value.requestId === `task_${identity(command)}` && validReceipt(command, value);
+}
+/** Host only, from a durable pending -> refused decision mutually exclusive with entering create. */
+export function bindRefusalProof(ctx, decision) {
+    try {
+        const { command: c, original, payload, targetDigest } = ctx;
+        const { target, scope } = payload;
+        const { requestId } = original;
+        const { stage, sourceSeq, refusal } = decision;
+        if (ctx.hostVersion !== 'task.bindRefusal/v1' || ctx.nodeVersion !== ctx.hostVersion
+            || !isTaskCommand(c) || c.kind !== 'bind' || c.taskId !== original.taskId || c.commandId !== original.commandId
+            || requestId !== `task_${identity(c)}` || taskHash(payload) !== c.payloadDigest || taskHash(target) !== targetDigest
+            || decision.taskId !== c.taskId || decision.commandId !== c.commandId || decision.requestId !== requestId
+            || decision.payloadDigest !== c.payloadDigest || decision.targetDigest !== targetDigest
+            || !['platformId', 'accountId', 'nodeId', 'botId', 'spaceId'].every(k => scope[k] === c[k])
+            || target.hostId !== c.hostId || !token(target.workspaceId) || !token(target.projectId) || !token(target.versionFamily)
+            || !Number.isSafeInteger(target.grantEpoch) || Number(target.grantEpoch) < 0 || 'sessionId' in target || 'messages' in payload
+            || !token(payload.grantId) || !token(payload.contextId) || typeof payload.contextDigest !== 'string'
+            || !/^[a-f0-9]{64}$/.test(payload.contextDigest) || !Number.isSafeInteger(payload.expiresAt) || payload.expiresAt <= 0
+            || !Array.isArray(payload.actions) || !payload.actions.length || !payload.actions.every(token)
+            || stage !== 'refused-before-create' || !Number.isSafeInteger(sourceSeq) || sourceSeq <= 0
+            || (refusal !== 'busy' && refusal !== 'unverified'))
+            return null;
+        const sessionId = `s_${createHash('sha256').update(`${c.commandId}\0${requestId}`).digest('hex').slice(0, 32)}`;
+        const proof = { taskId: c.taskId, commandId: c.commandId, requestId, sessionId, targetDigest, payloadDigest: c.payloadDigest,
+            phase: 'cancelled', stage, sourceSeq, refusal };
+        return { ...proof, refusalDigest: taskHash(['task.bindRefusal/v1', c, proof]) };
+    }
+    catch {
+        return null;
+    }
+}
+/** Compare authenticated replies with the original intent and all prior terminal observations.
+ * The digest binds fields, it cannot attest to host behavior or authorize a retry. */
+export function verifyBindRefusal(ctx, reply, prior) {
+    if (!reply || typeof reply !== 'object' || !Array.isArray(prior))
+        return 'unknown';
+    const proof = bindRefusalProof(ctx, reply);
+    if (!proof || !isDeepStrictEqual(reply, proof))
+        return 'unknown';
+    for (const observed of prior)
+        if (!isDeepStrictEqual(observed, proof))
+            return 'unknown';
+    return 'refused';
 }
 function receiptDigest(c, receipt) {
     if (rank[receipt.phase] < 2 && receipt.turnId === undefined && receipt.sourceSeq === undefined)

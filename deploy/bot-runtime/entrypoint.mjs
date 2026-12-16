@@ -6,6 +6,7 @@ import { b64urlEncode, isPlatformBase64url } from "../../packages/mobile-protoco
 import {
   createBotRuntimeServer, createDeepSeekSearchBackend, createPublicUrlReader, loadBotRuntimeConfig, startBotModelConfigPolling,
 } from "../../packages/bot-runtime/lib/index.js";
+import { holdRestoreGuard } from "./restore-point.mjs";
 
 function loadOrCreateNodeKeyPair(keyPath, autoInit) {
   let privateKey;
@@ -163,6 +164,9 @@ function readMailOptions(connectorKey) {
   };
 }
 
+/** Held until the process exits; a module-level reference keeps the lock connection from being collected. */
+let restoreGuard;
+
 async function main() {
   const configPath = process.env.BOT_CONFIG_PATH || "/etc/cetus-bot/bots.json";
   const keyPath = process.env.BOT_NODE_KEY_PATH || "/etc/cetus-bot/node-ed25519.pem";
@@ -175,6 +179,10 @@ async function main() {
     ...(process.env.BOT_LISTEN_HOST ? { listenHost: process.env.BOT_LISTEN_HOST } : {}),
     ...(process.env.BOT_LISTEN_PORT ? { listenPort: Number(process.env.BOT_LISTEN_PORT) } : {}),
   };
+
+  // Refuse to open (or auto-create keys in) a data directory whose restore has not completed, and keep the restore
+  // lock shared for the life of this process so no restore can start underneath the runtime.
+  restoreGuard = holdRestoreGuard(config.dataDir);
 
   const searchKeyFile = process.env.BOT_DEEPSEEK_SEARCH_API_KEY_FILE;
   const searchKey = searchKeyFile ? readFileSync(searchKeyFile, "utf8") : process.env.DEEPSEEK_API_KEY;

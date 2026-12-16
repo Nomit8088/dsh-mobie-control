@@ -1,38 +1,20 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { deflateSync } from 'node:zlib';
+import { git, syntheticRepo } from './fixtures/synthetic-repo.mjs';
 import { environmentRepoKey, environmentRootIdentity, parseEnvironmentMapping, probeEnvironment } from '../src/environment-probe.ts';
 
 const remote = 'https://example.invalid/team/demo.git';
 const branch = 'release/4.5.x';
 const result = async f => Object.fromEntries((await probeEnvironment(f.config, f.options)).checks.map(c => [c.name, c.reason ?? c.state]));
-const gitEnv = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null' };
-function git(root, ...args) { execFileSync('git', args, { cwd: root, env: gitEnv, stdio: 'pipe' }); }
-
 async function fixture(t) {
   const home = await realpath(await mkdtemp(join(tmpdir(), 'environment probe ')));
   t.after(() => rm(home, { recursive: true, force: true }));
   const volume = join(home, 'external disk'), root = join(volume, 'demo'), trees = join(volume, 'trees');
   await mkdir(root, { recursive: true }); await mkdir(trees);
-  git(root, 'init', '--template=', '-b', branch);
-  git(root, 'remote', 'add', 'origin', remote);
-  // Synthetic empty tree and HEAD, with no user Git identity or commit command.
-  async function object(type, value) {
-    const data = Buffer.from(`${type} ${Buffer.byteLength(value)}\0${value}`);
-    const id = createHash('sha1').update(data).digest('hex');
-    const dir = join(root, '.git', 'objects', id.slice(0, 2));
-    await mkdir(dir, { recursive: true }); await writeFile(join(dir, id.slice(2)), deflateSync(data));
-    return id;
-  }
-  const who = 'fixture <fixture@example.invalid> 1000000000 +0000';
-  const head = await object('commit', `tree ${await object('tree', '')}\nauthor ${who}\ncommitter ${who}\n\nfixture\n`);
-  await mkdir(join(root, '.git', 'refs', 'heads', 'release'), { recursive: true });
-  await writeFile(join(root, '.git', 'refs', 'heads', branch), `${head}\n`);
+  const head = await syntheticRepo(root, branch, remote);
   const repoKey = environmentRepoKey(remote);
   const config = {
     environmentRevision: 1,

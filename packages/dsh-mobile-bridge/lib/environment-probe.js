@@ -28,6 +28,11 @@ export function parseEnvironmentMapping(value) {
             || !(p.runtime === 'native' || p.runtime === 'native-rosetta' || p.runtime === 'container' || p.runtime === 'none'))
             return null;
         const project = { root: p.root, repoKey: p.repoKey, version: p.version, runtime: p.runtime };
+        if (p.workspaceIdentity !== undefined) {
+            if (!digest(p.workspaceIdentity))
+                return null;
+            project.workspaceIdentity = p.workspaceIdentity;
+        }
         const worktreeRoot = p.worktreeRoot ?? (object(value.workspace) ? value.workspace.worktreeRoot : undefined);
         if (worktreeRoot !== undefined) {
             if (!local(worktreeRoot))
@@ -207,7 +212,7 @@ async function repository(git, main, work) {
     if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(head))
         throw new Error('git-unsafe');
     const dirty = await dirtyState(work, builtin);
-    return { repoKey, head, branch, dirty };
+    return { repoKey, head, branch, dirty, gitDir };
 }
 function matches(family, actual) {
     const prefix = family.replace(/\.x$/, '');
@@ -355,6 +360,7 @@ export async function probeEnvironment(config, options) {
     if (!facts.branch)
         return finish();
     set('branch', 'ready');
+    options.watchGit?.(repo.gitDir, repo.branch);
     if (!actual)
         return finish();
     set('versionMatch', 'ready', undefined, actual);
@@ -485,7 +491,7 @@ export async function probeEnvironment(config, options) {
             return discard('versionMatch', 'version-mismatch');
         if (current.digest !== initial.digest)
             return discard();
-        if (latest.branch !== repo.branch || latest.head !== repo.head || latest.dirty !== repo.dirty)
+        if (latest.gitDir !== repo.gitDir || latest.branch !== repo.branch || latest.head !== repo.head || latest.dirty !== repo.dirty)
             return discard();
     }
     catch {

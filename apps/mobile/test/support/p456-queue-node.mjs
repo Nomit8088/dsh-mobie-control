@@ -46,7 +46,7 @@ export function makeQueueItem(extra = {}) {
     messageId: "m_follow_1",
     taskRevision: 2,
     contextRevision: 1,
-    expiresAt: 8_000,
+    expiresAt: Date.now() + 600_000,
     recordedAt: 1_500,
     ...extra,
   };

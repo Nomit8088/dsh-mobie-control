@@ -200,6 +200,7 @@ import {
   supportsBotTasksView,
   type BotConnectionHandle,
 } from "../transport/bot-connection.ts";
+import { BotTaskDispatch, knownTaskVersion } from "./bot-task-dispatch.ts";
 import {
   BotTaskQueueController,
   currentTaskQueueState,
@@ -873,6 +874,7 @@ export class BotStore {
   private taskReconcileEpoch = 0;
   private cachedTaskScope: BotTaskCacheScope | null = null;
   private readonly taskFiles: BotTaskFilesController<BotTaskFileToken>;
+  readonly taskDispatch: BotTaskDispatch;
   private readonly taskQueue: BotTaskQueueController<BotTaskFileToken>;
   private lastTrackedTurn: { turnId: string; lastSeq: number } | null = null;
   private computerActiveTurnId: string | null = null;
@@ -898,6 +900,20 @@ export class BotStore {
       : options;
     this.taskFiles = this.createTaskFilesController(taskFileBytes);
     this.taskQueue = this.createTaskQueueController();
+    this.taskDispatch = new BotTaskDispatch({
+      context: () => this.taskDispatchContext(),
+      messages: () => this.snapshot.active?.messages ?? [],
+      used: () => this.taskQueue.usedElsewhere(""),
+      platformId: () => this.owner?.platformId ?? null,
+      sha256: bytes => this.sha256Hex(bytes),
+      detail: () => this.snapshot.active?.tasks.detail?.task,
+      changed: () => this.updateActive(a => ({ ...a })),
+      now: () => this.now(),
+      operationId: async () => `dispatch_${b64urlEncode(await this.options.crypto.randomBytes(16))}`,
+      request: (context, method, args) => this.taskRequest(context, method, args),
+      denied: error => this.handleTaskPermissionDenied(null, error),
+      refresh: taskId => { if (taskId) void this.openTaskDetail(taskId); else void this.refreshTasks(); },
+    });
     this.groups = new BotGroupStore(options);
     this.skillResources = new SkillResourcesStore({ account: options.account, crypto: options.crypto, now: options.now });
     this.spaces = this.createSpacesStore();
@@ -940,6 +956,8 @@ export class BotStore {
     if (next.active?.managedSkills && (next.active.connectionState !== "connected" || next.active.context !== this.snapshot.active?.context)) {
       next = { ...next, active: { ...next.active, managedSkills: undefined } };
     }
+    if (next.active?.context !== this.snapshot.active?.context || next.active?.activeThreadId !== this.snapshot.active?.activeThreadId
+      || next.active?.connectionState !== "connected") this.taskDispatch.reset();
     this.snapshot = next;
     for (const listener of this.listeners) {
       try { listener(); } catch { /* UI observer */ }
@@ -1078,6 +1096,7 @@ export class BotStore {
   setForeground(foreground: boolean): void {
     if (this.foreground === foreground) return;
     this.foreground = foreground;
+    if (!foreground && this.taskDispatch.state) this.taskDispatch.cancel();
     if (foreground) this.syncSession();
     this.groups.setForeground(foreground);
     if (foreground) void this.knowledge.onForeground();
@@ -2997,7 +3016,7 @@ export class BotStore {
     const targetThreadId = this.currentThreadId(conn);
     try {
       const history = (await conn.rpc("bot/history", { threadId: targetThreadId, limit: 40, ...historyOrder(conn.context) })) as BotHistoryPage;
-      if (this.connection !== conn) return false;
+      if (!this.isCurrentAuthorizedConnection(conn) || (history.threadId !== undefined && history.threadId !== targetThreadId)) return false;
       const active = this.snapshot.active;
       if (active && active.messages === latestMessages && (active.activeThreadId ?? conn.context.threadId) === targetThreadId) {
         const next = applyLatestHistory(active, history, Boolean(historyOrder(conn.context)));
@@ -3388,6 +3407,32 @@ export class BotStore {
     return result;
   }
 
+  async refreshTaskSources(context: BotContextV1): Promise<void> {
+    const active = this.snapshot.active;
+    if (this.connection && active && !active.inFlightRequest && !active.streaming && !active.loadingHistory
+      && this.taskDispatchContext() === context && active.messages.some(m => m.messageId.startsWith("local:"))) {
+      await this.refreshRecoveryHistory(this.connection);
+    }
+  }
+
+  private taskMainThread(context: BotContextV1): boolean {
+    const active = this.snapshot.active;
+    const thread = context.threadId;
+    return active?.activeThreadId === thread && !thread.startsWith("group:") && !this.spaces.threadSpace(thread)
+      && !this.spaces.sendTarget(thread) && active.threads.some(t => t.threadId === thread && t.isMain && !t.archived);
+  }
+
+  taskDispatchContext(): BotContextV1 | null {
+    const conn = this.connection;
+    const active = this.snapshot.active;
+    const context = active?.context;
+    if (!conn || !context || !this.foreground || !this.taskMainThread(context) || !supportsBotTasksView(context) || !supportsBotTasksExecute(context)
+      || active.tasks.degradedReason === "no_permission" || active.tasks.degradedReason === "revoked"
+      || Math.min(context.leaseExpiresAt, context.policyExpiresAt) <= this.now()
+      || !this.isCurrentTaskScope(conn, context, context.threadId, botTaskScopeKey(context, context.threadId))) return null;
+    return context;
+  }
+
   async taskRequest(context: BotContextV1, method: TaskRpcMethod, args: Record<string, unknown>, signal?: AbortSignal) {
     const conn = this.connection;
     const requiresView = isTaskViewRpcMethod(method)
@@ -3431,6 +3476,7 @@ export class BotStore {
   }
 
   private bumpAllTaskEpochs(): void {
+    this.taskDispatch.reset();
     this.taskFiles.reset();
     this.taskQueue.reset();
     this.taskWipeEpoch++;
@@ -3442,6 +3488,7 @@ export class BotStore {
   }
 
   private bumpTaskDetailEpochs(): void {
+    this.taskDispatch.reset();
     this.taskFiles.reset();
     this.taskQueue.reset();
     this.taskDetailEpoch++;
@@ -5129,6 +5176,9 @@ export class BotStore {
     }
     // The connection view lists every currently authorized host: drop cached tasks/drafts of revoked hosts.
     this.options.taskCache?.retireHostsExcept(context.nodeId, context.botId, new Set(result.hosts.map(h => h.hostId)));
+    const review = this.taskDispatch.state;
+    if (review && (!result.botEnabled || input.action === "toggle" || review.routes.some(route =>
+      !result.hosts.some(host => host.hostId === route.target.hostId)))) this.taskDispatch.cancel();
     if (input.action === "toggle") {
       if (!result.botEnabled) {
         this.bumpAllTaskEpochs();
@@ -6462,11 +6512,15 @@ export class BotStore {
 
   // ----- P5 Node-held Follow-ups (`bot/task/queue/*`, logic in ./bot-task-queue.ts) -----
 
+  private followUpMessages(active: ActiveBotSessionSnapshot) {
+    return active.messages.filter(m => !m.truncated && this.taskDispatch.available(active.context, m.messageId));
+  }
+
   private createTaskQueueController(): BotTaskQueueController<BotTaskFileToken> {
     return new BotTaskQueueController<BotTaskFileToken>({
       session: () => {
         const active = this.snapshot.active;
-        return active ? { tasks: active.tasks, activeThreadId: active.activeThreadId, messages: active.messages } : null;
+        return active ? { tasks: active.tasks, activeThreadId: active.activeThreadId, messages: this.followUpMessages(active) } : null;
       },
       updateTasks: updater => this.updateActive(a => {
         const tasks = updater(a.tasks);
@@ -6475,15 +6529,16 @@ export class BotStore {
       liveToken: () => {
         const conn = this.connection;
         const context = this.snapshot.active?.context ?? null;
-        if (!conn || !context || !supportsBotTaskQueue(context)) return null;
+        if (!conn || !context || !this.taskMainThread(context) || !supportsBotTaskQueue(context)) return null;
         const threadId = this.currentThreadId(conn);
         const scopeKey = botTaskScopeKey(context, threadId);
         return this.isCurrentTaskScope(conn, context, threadId, scopeKey) ? { conn, context, threadId, scopeKey } : null;
       },
-      isLive: token => supportsBotTaskQueue(token.context)
+      isLive: token => this.taskMainThread(token.context) && supportsBotTaskQueue(token.context)
         && this.isCurrentTaskScope(token.conn, token.context, token.threadId, token.scopeKey),
       supported: () => supportsBotTaskQueue(this.snapshot.active?.context),
-      submitSupported: token => supportsBotTaskQueueSubmit(token.context),
+      submitSupported: token => supportsBotTaskQueueSubmit(token.context) && this.taskDispatchContext() === token.context
+        && !this.taskDispatch.state && knownTaskVersion(this.snapshot.active?.tasks.detail?.task.target.versionFamily ?? ""),
       request: (token, method, args) => this.taskRequest(token.context, method, args),
       newOperationId: async () => `qop_${b64urlEncode(await this.options.crypto.randomBytes(12))}`,
       now: () => this.now(),
@@ -6504,7 +6559,7 @@ export class BotStore {
     return taskQueueStageCandidates({
       task: detail.task,
       activeThreadId: active.activeThreadId,
-      messages: active.messages,
+      messages: this.followUpMessages(active),
       items: currentTaskQueueState(active.tasks)?.items ?? [],
       evidence: detail.evidence?.items ?? [],
       usedElsewhere: this.taskQueue.usedElsewhere(taskId),

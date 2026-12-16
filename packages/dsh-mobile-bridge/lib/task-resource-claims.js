@@ -6,6 +6,10 @@ import { isDeepStrictEqual } from 'node:util';
 const pause = (reason) => ({ state: 'paused', reason });
 const validId = (id) => typeof id === 'string' && /^[\w.:@+-]{1,256}$/.test(id);
 const digest = (body) => createHash('sha256').update(body).digest('hex');
+/** Canonical host identity of one resource, as stored in the ledger. Throws when the identity is invalid or ambiguous. */
+export function canonicalTaskResource(resource) {
+    return canonical(resource);
+}
 function canonical(resource) {
     const { kind } = resource;
     switch (kind) {
@@ -47,8 +51,8 @@ function normalize(request) {
     return { owner, taskId, ownerRunId, resources: ordered };
 }
 // Match both the canonical name and the object, including ancestors reached through mount aliases.
-function identities(claim) {
-    return claim.resources.map(resource => {
+function identities(resources) {
+    return resources.map(resource => {
         const files = [];
         if ('path' in resource) {
             let path = resource.path;
@@ -77,6 +81,10 @@ function overlaps(a, b, left, right) {
     if ('port' in a && 'port' in b)
         return a.port === b.port;
     return 'id' in a && 'id' in b && a.kind === b.kind && a.id === b.id;
+}
+/** First canonical resource of `resources` that overlaps any resource of the held claim. */
+function overlapping(resources, files, held) {
+    return resources.find((a, i) => held.claim.resources.some((b, j) => overlaps(a, b, files[i], held.files[j])));
 }
 /** One durable file per host across all processes and owners. All claims are exclusive.
  * A single row owns the whole set. Closing the connection or missing heartbeats never releases it. */
@@ -111,7 +119,7 @@ export class TaskResourceClaims {
             const { claim, files } = JSON.parse(row.body);
             if (claim.hostId !== this.hostId || claim.claimId !== row.claim_id || !validId(claim.claimId)
                 || !isDeepStrictEqual(claim, { ...normalize(claim), hostId: this.hostId, claimId: row.claim_id })
-                || !isDeepStrictEqual(files, identities(claim)))
+                || !isDeepStrictEqual(files, identities(claim.resources)))
                 throw new Error('unverified claim');
             return { claim, files };
         });
@@ -161,6 +169,39 @@ export class TaskResourceClaims {
             return pause('inventory');
         }
     }
+    /**
+     * Side-effect-free overlap check of `resources` against every active claim of every process on this host, with
+     * the same canonical names, file identities (aliases, symlinks, ancestors) and overlap rules as {@link acquire}.
+     * It takes no write lock, never calls the probe and writes nothing. For discovery and before creating a session
+     * only: the answer can be stale when it returns, so it is never a substitute for {@link acquire}, which alone
+     * excludes a concurrent claim. An unreadable inventory or ledger is `unknown`, never `clear`.
+     */
+    conflicts(resources) {
+        let query;
+        let files;
+        try {
+            if (!Array.isArray(resources) || !resources.length)
+                throw new Error('empty resources');
+            query = Array.from(resources, canonical);
+            files = identities(query);
+        }
+        catch {
+            return { state: 'unknown', reason: 'inventory' };
+        }
+        let active;
+        try {
+            active = this.records();
+        }
+        catch {
+            return { state: 'unknown', reason: 'storage' };
+        }
+        for (const held of active) {
+            const conflict = overlapping(query, files, held);
+            if (conflict)
+                return { state: 'conflict', kind: conflict.kind };
+        }
+        return { state: 'clear' };
+    }
     acquire(request) {
         return this.transaction(() => {
             let claim;
@@ -177,11 +218,11 @@ export class TaskResourceClaims {
                 return pause('inventory');
             }
             const active = this.records();
-            const files = identities(claim);
+            const files = identities(claim.resources);
             for (const held of active) {
                 if (held.claim.ownerRunId === claim.ownerRunId)
                     return pause('ownerRun');
-                const conflict = claim.resources.find((a, i) => held.claim.resources.some((b, j) => overlaps(a, b, files[i], held.files[j])));
+                const conflict = overlapping(claim.resources, files, held);
                 if (conflict)
                     return { state: 'waiting', reason: 'claim', kind: conflict.kind };
             }

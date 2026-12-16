@@ -10,6 +10,7 @@ type Check = EnvironmentProbe['checks'][number];
 type Tool = 'git' | 'poetry' | 'uv' | 'task' | 'glab';
 type Project = {
   root: string; repoKey: string; version: string; runtime: EnvironmentConfig['instance']['runtime'];
+  workspaceIdentity?: string;
   python?: string; pythonVersion?: string; pythonArch?: string; pythonSha256?: string;
   worktreeRoot?: string; envFiles?: string[]; dependencyPaths?: string[];
 };
@@ -18,6 +19,8 @@ export interface EnvironmentProbeOptions {
   roots: Record<string, Root>;
   projects: Record<string, Project>;
   pathFor: (workspaceId: string) => string | undefined;
+  /** Local only. Capture metadata locations after confinement and before the second Git read. */
+  watchGit?: (directory: string, branch: string) => void;
   now?: () => number;
   platform?: NodeJS.Platform;
   arch?: string;
@@ -48,6 +51,7 @@ export function parseEnvironmentMapping(value: unknown): EnvironmentLocalMapping
     if (!text(id) || !object(p) || !local(p.root) || !digest(p.repoKey) || !version(p.version)
       || !(p.runtime === 'native' || p.runtime === 'native-rosetta' || p.runtime === 'container' || p.runtime === 'none')) return null;
     const project: Project = { root: p.root, repoKey: p.repoKey, version: p.version, runtime: p.runtime };
+    if (p.workspaceIdentity !== undefined) { if (!digest(p.workspaceIdentity)) return null; project.workspaceIdentity = p.workspaceIdentity; }
     const worktreeRoot = p.worktreeRoot ?? (object(value.workspace) ? value.workspace.worktreeRoot : undefined);
     if (worktreeRoot !== undefined) { if (!local(worktreeRoot)) return null; project.worktreeRoot = worktreeRoot; }
     if (p.python !== undefined) { if (!local(p.python)) return null; project.python = p.python; }
@@ -178,7 +182,7 @@ async function repository(git: string, main: string, work: string) {
   const branch = await builtin('rev-parse', '--abbrev-ref', 'HEAD');
   if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(head)) throw new Error('git-unsafe');
   const dirty = await dirtyState(work, builtin);
-  return { repoKey, head, branch, dirty };
+  return { repoKey, head, branch, dirty, gitDir };
 }
 
 function matches(family: string, actual: string) {
@@ -281,6 +285,7 @@ export async function probeEnvironment(config: EnvironmentConfig, options: Envir
   if (i.branch && i.branch !== repo.branch) return stop('branch', 'branch-conflict');
   if (!facts.branch) return finish();
   set('branch', 'ready');
+  options.watchGit?.(repo.gitDir, repo.branch);
   if (!actual) return finish();
   set('versionMatch', 'ready', undefined, actual);
   const observe = async (name: EnvironmentCheckName, reason: string) => {
@@ -349,7 +354,7 @@ export async function probeEnvironment(config: EnvironmentConfig, options: Envir
     if (current.denied) return discard('path', 'path-denied');
     if (versionEvidence(template.versionFamily, p.version, latest.branch, current.value).conflict) return discard('versionMatch', 'version-mismatch');
     if (current.digest !== initial.digest) return discard();
-    if (latest.branch !== repo.branch || latest.head !== repo.head || latest.dirty !== repo.dirty) return discard();
+    if (latest.gitDir !== repo.gitDir || latest.branch !== repo.branch || latest.head !== repo.head || latest.dirty !== repo.dirty) return discard();
   } catch { return discard(); }
   return finish();
 }

@@ -21,7 +21,7 @@ import { isPlatformBase64url, platformExact, platformInteger } from "./platform.
 import { b64urlDecode, base64Decode, utf8 } from "./util.js";
 import { BOT_CAP_SPACES, BOT_SPACE_RPC_METHODS, isBotSpaceId, isBotSpaceRpcMethod, isBotTurnSpaceRoute, parseBotSpaceRpcArgs } from "./bot-spaces.js";
 import { BOT_CAP_KNOWLEDGE, BOT_KNOWLEDGE_RPC_METHODS, isBotKnowledgeRpcMethod, parseBotKnowledgeRpcArgs } from "./bot-knowledge.js";
-import { BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_FILES, BOT_CAP_TASK_QUEUE, BOT_CAP_TASKS_EXECUTE, TASK_RPC_METHODS, isTaskRpcMethod, checkTaskArgs } from "./bot-tasks.js";
+import { BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_FILES, BOT_CAP_TASK_FILE_REFS, BOT_CAP_TASK_QUEUE, BOT_CAP_TASKS_EXECUTE, TASK_RPC_METHODS, isTaskRpcMethod, checkTaskArgs } from "./bot-tasks.js";
 export const BOT_RPC_METHODS = [
     ...TASK_RPC_METHODS,
     "bot/turn/send",
@@ -340,7 +340,7 @@ const checkBotChatFeatures = v => platformExact(v, {
 const checkBotContextV1 = v => {
     if (!isPlainRecord(v))
         return false;
-    const { modelEfforts, selectedReasoningEffort, modelOptions, googleConnection, cliConnectors, mcpConnections, mailConnection, gitlabConnection, cteamConnection, obsidianConnection, dshDispatch, tasks, tasksView, taskInteractions, taskFiles, taskQueue, tasksExecute, spaces, knowledge, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, agentProfile, skills, managedSkillSpaceId, groups, groupSenderName, multiUserGroups, ...rest } = v;
+    const { modelEfforts, selectedReasoningEffort, modelOptions, googleConnection, cliConnectors, mcpConnections, mailConnection, gitlabConnection, cteamConnection, obsidianConnection, dshDispatch, tasks, tasksView, taskInteractions, taskFiles, taskFileRefs, taskQueue, tasksExecute, spaces, knowledge, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, agentProfile, skills, managedSkillSpaceId, groups, groupSenderName, multiUserGroups, ...rest } = v;
     if (!checkBotContextBase(rest))
         return false;
     const context = rest;
@@ -367,6 +367,8 @@ const checkBotContextV1 = v => {
     if (Object.hasOwn(v, "taskInteractions") && (taskInteractions !== true || !context.negotiatedCaps.includes(BOT_CAP_TASK_INTERACTIONS) || tasksView !== true || tasks !== true || !managedSkillSpaceId || dshDispatch !== true))
         return false;
     if (Object.hasOwn(v, "taskFiles") && (taskFiles !== true || !context.negotiatedCaps.includes(BOT_CAP_TASK_FILES) || tasksView !== true || tasks !== true || !managedSkillSpaceId || dshDispatch !== true))
+        return false;
+    if (Object.hasOwn(v, "taskFileRefs") && (taskFileRefs !== true || !context.negotiatedCaps.includes(BOT_CAP_TASK_FILE_REFS) || taskFiles !== true || tasksView !== true || tasks !== true || !managedSkillSpaceId || dshDispatch !== true))
         return false;
     if (Object.hasOwn(v, "taskQueue") && (taskQueue !== true || !context.negotiatedCaps.includes(BOT_CAP_TASK_QUEUE) || tasksView !== true || tasks !== true || !managedSkillSpaceId || dshDispatch !== true))
         return false;

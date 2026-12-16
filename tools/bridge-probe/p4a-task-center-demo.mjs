@@ -74,35 +74,35 @@ async function waitFor(predicate, timeoutMs = 4_000) {
   throw new Error("Timed out waiting for condition");
 }
 
-export async function createP4aIsolatedStack({ taskWrites = false, seedHosts = true, taskQueue = false, history = null } = {}) {
+export async function createP4aIsolatedStack({ taskWrites = false, seedHosts = true, taskQueue = false, history = null, managed = null } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "cetus-p4a-e2e-"));
-  let now = Date.now();
+  let now = managed?.now ?? Date.now();
   const gatewayKey = generateBotEd25519KeyPair();
-  const nodeKey = generateBotEd25519KeyPair();
+  const nodeKey = managed?.nodeKey ?? generateBotEd25519KeyPair();
   const deviceCrypto = createNodeDeviceCrypto();
   const deviceIdentity = await deviceCrypto.ensureIdentity();
   const devicePubB64 = deviceIdentity.publicKeyB64url;
   const deviceKeyFingerprint = sha256Hex(Buffer.from(devicePubB64, "base64url"));
   const deviceId = deviceIdentity.deviceId;
 
-  const platformId = "plat_p4a_demo";
+  const platformId = managed?.platformId ?? "plat_p4a_demo";
   const platformOrigin = "https://platform.example.com";
-  const nodeId = "bn_0123456789abcdef0123456789abcdef";
+  const nodeId = managed?.nodeId ?? "bn_0123456789abcdef0123456789abcdef";
   const botId = "bot_p4a";
-  const accountId = `acc_${b64urlEncode(randomBytes(16))}`;
+  const accountId = managed?.accountId ?? `acc_${b64urlEncode(randomBytes(16))}`;
   const registrationId = `reg_${b64urlEncode(randomBytes(16))}`;
   const loginSessionId = `ls_${b64urlEncode(randomBytes(16))}`;
   const spaceId = `space_${randomBytes(16).toString("hex")}`;
-  const hostMac = "h_11111111111111111111111111111111";
+  const hostMac = managed?.hostId ?? "h_11111111111111111111111111111111";
   const hostWin = "h_22222222222222222222222222222222";
   const threadId = botMainThreadId(botId, accountId);
 
   const keyset = botTrustState(platformId, gatewayKey.publicKeyB64Url, now).keyset;
-  const authEpoch = { account: 1, node: 1, registration: 1, botGrant: 1 };
+  const authEpoch = { account: managed?.authEpoch.account ?? 1, node: managed?.authEpoch.node ?? 1, registration: 1, botGrant: 1 };
   let policyRevision = 1;
   let hostMacEnabled = seedHosts;
-  let hostWinEnabled = seedHosts;
-  let hostMacGrantEpoch = 3;
+  let hostWinEnabled = !managed && seedHosts;
+  let hostMacGrantEpoch = managed?.grantEpoch ?? 3;
   let hostWinGrantEpoch = 4;
   let botGrantStatus = "enabled";
 
@@ -121,7 +121,7 @@ export async function createP4aIsolatedStack({ taskWrites = false, seedHosts = t
       schemaVersion: 1, purpose: "bot-policy", issuer: platformId, audience: { kind: "bot-node", nodeId },
       kid: botKid(gatewayKey.publicKeyB64Url),
       payload: {
-        schemaVersion: 1, nodeId, policyRevision: policyRevision++, nodeEpoch: 1, nodeStatus: "enabled", nodeApproval: "approved",
+        schemaVersion: 1, nodeId, policyRevision: policyRevision++, nodeEpoch: authEpoch.node, nodeStatus: "enabled", nodeApproval: "approved",
         issuedAt: now - 1_000, expiresAt: now + 3_600_000,
         bots: [{ botId, status: "enabled", definitionRevision: 1, allowedModels: ["mock/a"], capabilityPacks: ["core"] }],
         accountPolicies: [{
@@ -222,6 +222,13 @@ export async function createP4aIsolatedStack({ taskWrites = false, seedHosts = t
       getSkillContext: () => ({ maxPrivateSkills: 5, publicCount: 0, privateCount: 0 }),
     });
     const fakeSync = { getTrustedTime: () => ({ now, trusted: true, lastTrustedNow: now }) };
+    server = managed ? await managed.createServer({ config, admission, ledger, nodeKey, now }) : demoServer(config, admission, fakeSync);
+    const addr = await server.listen();
+    serverPort = addr.port;
+    return server;
+  }
+
+  function demoServer(config, admission, fakeSync) {
     const dshDispatch = new BotDshDispatch({
       admission, ledger, nodeKeyPair: nodeKey,
       dial: async () => { throw new Error("unexpected raw dial"); },
@@ -266,7 +273,7 @@ export async function createP4aIsolatedStack({ taskWrites = false, seedHosts = t
         && (!filter.sessionId || c.sessionId === filter.sessionId));
     };
 
-    server = new BotWssServer({
+    return new BotWssServer({
       admission, engine, ledger, sandbox: {}, host: "127.0.0.1", port: 0, now: () => now,
       dshDispatch,
       dshTaskWrites: currentTaskWrites,
@@ -284,9 +291,6 @@ export async function createP4aIsolatedStack({ taskWrites = false, seedHosts = t
         },
       } : {}),
     });
-    const addr = await server.listen();
-    serverPort = addr.port;
-    return server;
   }
 
   await startServer(taskWrites);
@@ -359,6 +363,7 @@ export async function createP4aIsolatedStack({ taskWrites = false, seedHosts = t
     cache,
     now: () => now,
     heartbeatIntervalMs: 60_000,
+    ...(managed ? { spacesReconnectDelaysMs: [0] } : {}),
   });
   store.syncSession();
   store.confirmRegistration({ registrationId, epoch: 1 });
@@ -435,8 +440,10 @@ export async function createP4aIsolatedStack({ taskWrites = false, seedHosts = t
       store.setForeground(false);
       store.closeBot();
       if (server) await server.close();
+      await managed?.stop();
       ledger.close();
-      rmSync(dir, { recursive: true, force: true });
+      try { await managed?.afterClose?.(); }
+      finally { rmSync(dir, { recursive: true, force: true }); }
     },
   };
 }

@@ -1,3 +1,4 @@
+import { coordinates, taskEnvironments } from "./fixtures/task-environment.mjs";
 // R9 / R2 re-review regressions for CordisTaskHost (N-1, N-2, N-3, N-4, N-7, N-8, N-9).
 // Uses the same DSH 0.2.2-rc.4-faithful in-memory fixture as task-cordis-host.test.mjs.
 import assert from "node:assert/strict";
@@ -14,6 +15,7 @@ const sha = text => createHash("sha256").update(text, "utf8").digest("hex");
 /** Minimal DSH 0.2.2-rc.4-faithful fixture: lazy create, live agents, real backward `page()` semantics. */
 function createDsh() {
   const ws = { id: "ws_1", path: "/srv/repo", title: "Repo", sessionIds: [] };
+  const workspaces = new Map([[ws.id, ws]]);
   const archived = new Set();
   const disk = new Map();
   const agents = new Map();
@@ -96,7 +98,8 @@ function createDsh() {
 
   const sessionController = {
     async create({ workspaceId, sessionId }) {
-      assert.equal(workspaceId, ws.id);
+      const ws = workspaces.get(workspaceId);
+      assert.ok(ws);
       if (!ws.sessionIds.includes(sessionId)) ws.sessionIds.push(sessionId);
       if (!agents.has(sessionId)) makeAgent(sessionId);
       return { sessionId };
@@ -140,10 +143,10 @@ function createDsh() {
     },
   };
   return {
-    ws, archived, disk, agents, sessions, pageCalls, forked, makeAgent, entryFor, push,
+    ws, workspaces, archived, disk, agents, sessions, pageCalls, forked, makeAgent, entryFor, push,
     sessionController, sessionStore,
     agentRegistry: { get: id => agents.get(id) },
-    workspaceRegistry: { list: () => [ws], get: id => (id === ws.id ? ws : undefined), get archivedSessionIds() { return [...archived]; } },
+    workspaceRegistry: { list: () => [...workspaces.values()], get: id => workspaces.get(id), get archivedSessionIds() { return [...archived]; } },
     setFlushFails(n) { flushFails = n; },
     crash() { agents.clear(); sessions.clear(); for (const [k, v] of [...disk]) if (!v.materialized) disk.delete(k); },
   };
@@ -158,8 +161,9 @@ function world(t, overrides = {}) {
   const dir = mkdtempSync(join(tmpdir(), "cordis-r2-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const dsh = createDsh();
-  const s = { now: 1_700_000_000_000, mono: 1_000, ready: true, trusted: true, grant: { state: "granted", epoch: 5 }, errors: [], pollAge: 0 };
+  const s = { count:0, workspaces: dsh.workspaces, now: 1_700_000_000_000, mono: 1_000, ready: true, trusted: true, grant: { state: "granted", epoch: 5 }, errors: [], pollAge: 0 };
   const make = (extra = {}) => new CordisTaskHost({
+    taskEnvironments,
     dbPath: join(dir, "host.sqlite"), hostId: "h_r2",
     sessionController: dsh.sessionController,
     sessions: () => dsh.sessionStore,
@@ -178,8 +182,10 @@ function world(t, overrides = {}) {
 }
 
 async function bindAndSubmit(host, a, s, taskId, text, { expires = 120_000 } = {}) {
+  const workspaceId = `ws_${++s.count}`;
+  if (s.count > 1) s.workspaces.set(workspaceId, { id: workspaceId, path: `/srv/${workspaceId}`, title: workspaceId, sessionIds: [] });
   const bp = { scope: a, grantId: "g", actions: ["writeCode"], contextId: `b_${taskId}`, contextDigest: sha(`b_${taskId}`),
-    expiresAt: s.now + expires, target: { hostId: "h_r2", workspaceId: "ws_1", grantEpoch: 5 } };
+    expiresAt: s.now + expires, target: { ...coordinates, hostId: "h_r2", workspaceId, grantEpoch: 5 } };
   const bound = await host.run(cmd(a, "h_r2", taskId, "bind", bp), bp, false, () => {}, a);
   const mp = { ...bp, contextId: `m_${taskId}`, contextDigest: sha(`m_${taskId}`), target: { ...bp.target, sessionId: bound.sessionId }, messages: [{ text }] };
   const mcmd = cmd(a, "h_r2", taskId, "message", mp);
@@ -250,7 +256,7 @@ test("R11 fence: a fence that outlasts the execution lease expires the Bot turn 
   // The expired root stays closed even after the grant comes back.
   s.grant = { state: "granted", epoch: 5 };
   const mp2 = { scope: a, grantId: "g", actions: ["writeCode"], contextId: "m_long_2", contextDigest: sha("m_long_2"), expiresAt: s.now + 120_000,
-    target: { hostId: "h_r2", workspaceId: "ws_1", grantEpoch: 5, sessionId: bound.sessionId }, messages: [{ text: "after expiry" }] };
+    target: { ...coordinates, hostId: "h_r2", workspaceId: "ws_1", grantEpoch: 5, sessionId: bound.sessionId }, messages: [{ text: "after expiry" }] };
   await assert.rejects(host.run(cmd(a, "h_r2", "t_fence_long", "message", mp2, 2), mp2, false, () => {}, a), { code: "permission/denied" });
   void mcmd;
 });
@@ -309,6 +315,7 @@ test("R2 N-2: a restart after op.expires_at still closes a completed turn read-o
   assert.deepEqual(await h2.recover(), []);
   assert.equal(h2.db.prepare("SELECT COUNT(*) AS n FROM cordis_task_tombstones").get().n, 0);
   assert.equal(dsh.disk.get(bound.sessionId).appends.length, 0, "zero log writes (V-8)");
+  dsh.makeAgent(bound.sessionId);
   const mp2 = { ...mp, expiresAt: s.now + 120_000, contextId: "m_n2_b", contextDigest: sha("m_n2_b"), messages: [{ text: "fresh turn 2" }] };
   const acc2 = await h2.run(cmd(a, "h_r2", "t_n2", "message", mp2, 2), mp2, false, () => {}, a);
   assert.equal(acc2?.phase, "accepted");
@@ -339,7 +346,7 @@ test("R2 N-3: a lease re-armed by renewLeases while onLeaseExpired waits for the
 });
 
 test("R2 N-4: page() fallback walks real DSH backward pages (>1000 messages) and returns the full contiguous log", async t => {
-  const { dsh, s, make } = world(t, { sessions: () => undefined, agents: () => undefined });
+  const { dsh, s, make } = world(t, { sessions: () => undefined });
   const host = make();
   t.after(() => host.close());
   await host.recover();
@@ -359,7 +366,7 @@ test("R2 N-4: page() fallback walks real DSH backward pages (>1000 messages) and
     dsh.push(e, "turn/end", { turn: 10_000 + i, reason: { kind: "completed" } });
   }
   const mp = { scope: a, grantId: "g", actions: ["inspect"], contextId: "m_long", contextDigest: sha("m_long"), expiresAt: s.now + 120_000,
-    target: { hostId: "h_r2", workspaceId: "ws_1", sessionId: sid, grantEpoch: 5 }, messages: [{ text: "after long history" }] };
+    target: { ...coordinates, hostId: "h_r2", workspaceId: "ws_1", sessionId: sid, grantEpoch: 5 }, messages: [{ text: "after long history" }] };
   const mcmd = cmd(a, "h_r2", "t_long", "message", mp);
   // A live agent accepts the prompt; afterwards the host only has the cold page() path.
   const agent = dsh.makeAgent(sid);
@@ -524,7 +531,7 @@ test("R3 N3-2: an unrecoverable root is logged once and retried with exponential
 });
 
 test("R3 N3-5: the page() fallback fails closed for a forked session instead of counting inherited events as own", async t => {
-  const { dsh, s, make } = world(t, { sessions: () => undefined, agents: () => undefined });
+  const { dsh, s, make } = world(t, { sessions: () => undefined });
   const host = make();
   t.after(() => host.close());
   await host.recover();
@@ -534,7 +541,7 @@ test("R3 N3-5: the page() fallback fails closed for a forked session instead of 
   dsh.forked.set(sid, "s_parent");
   const e = dsh.entryFor(sid, true);
   const mp = { scope: a, grantId: "g", actions: ["inspect"], contextId: "m_fk", contextDigest: sha("m_fk"), expiresAt: s.now + 120_000,
-    target: { hostId: "h_r2", workspaceId: "ws_1", sessionId: sid, grantEpoch: 5 }, messages: [{ text: "on forked" }] };
+    target: { ...coordinates, hostId: "h_r2", workspaceId: "ws_1", sessionId: sid, grantEpoch: 5 }, messages: [{ text: "on forked" }] };
   const mcmd = cmd(a, "h_r2", "t_fk", "message", mp);
   const agent = dsh.makeAgent(sid);
   const accepted = await host.run(mcmd, mp, false, () => {}, a);
@@ -638,7 +645,7 @@ test("R4 N4-4 (R11): a definite revocation is tombstoned and stopped while a fen
   assert.equal(host2.db.prepare("SELECT COUNT(*) AS n FROM cordis_task_tombstones WHERE session_id=?").get(F.bound.sessionId).n, 0);
 });
 test("R4 N4-5: a DSH ordinary fork (no parentSessionId, `session/end-seed {inherited:true}`) never matches an inherited request", async t => {
-  const { dsh, s, make } = world(t, { sessions: () => undefined, agents: () => undefined });
+  const { dsh, s, make } = world(t, { sessions: () => undefined });
   const host = make();
   t.after(() => host.close());
   await host.recover();
@@ -647,7 +654,7 @@ test("R4 N4-5: a DSH ordinary fork (no parentSessionId, `session/end-seed {inher
   dsh.ws.sessionIds.push(sid);
   const e = dsh.entryFor(sid, true);
   const mp = { scope: a, grantId: "g", actions: ["inspect"], contextId: "m_of", contextDigest: sha("m_of"), expiresAt: s.now + 120_000,
-    target: { hostId: "h_r2", workspaceId: "ws_1", sessionId: sid, grantEpoch: 5 }, messages: [{ text: "copied prompt" }] };
+    target: { ...coordinates, hostId: "h_r2", workspaceId: "ws_1", sessionId: sid, grantEpoch: 5 }, messages: [{ text: "copied prompt" }] };
   const mcmd = cmd(a, "h_r2", "t_of", "message", mp);
   // Submit on the parent copy first so the op and request id are recorded, then rebuild the log as a forked child whose
   // INHERITED prefix contains that same request completing, followed by DSH's inherited cut marker.
@@ -669,12 +676,16 @@ test("R11 N5-3: a queued Bot input whose lease expires is removed without cancel
   await host.recover();
   const a = actor();
   const bp = { scope: a, grantId: "g", actions: ["writeCode"], contextId: "b_n53", contextDigest: sha("b_n53"),
-    expiresAt: s.now + 120_000, target: { hostId: "h_r2", workspaceId: "ws_1", grantEpoch: 5 } };
+    expiresAt: s.now + 120_000, target: { ...coordinates, hostId: "h_r2", workspaceId: "ws_1", grantEpoch: 5 } };
   const bound = await host.run(cmd(a, "h_r2", "t_n53", "bind", bp), bp, false, () => {}, a);
   const agent = dsh.agents.get(bound.sessionId);
-  // The owner is running their own turn when the Bot input arrives and waits in the inbox.
-  agent.enqueue("owner_rpc", "owner turn");
-  agent.startTurn();
+  // The owner wins the race inside prompt(), after the host's last idle check.
+  const prompt = dsh.sessionController.prompt.bind(dsh.sessionController);
+  dsh.sessionController.prompt = (...args) => {
+    agent.enqueue("owner_rpc", "owner turn");
+    agent.startTurn();
+    return prompt(...args);
+  };
   const mp = { ...bp, contextId: "m_n53", contextDigest: sha("m_n53"), target: { ...bp.target, sessionId: bound.sessionId }, messages: [{ text: "bot input" }] };
   const accepted = await host.run(cmd(a, "h_r2", "t_n53", "message", mp), mp, false, () => {}, a);
   assert.equal(accepted?.phase, "accepted");
@@ -714,7 +725,7 @@ test("R11 P2-A: a Bot input that never reached the live log does not make a revo
   await host.recover();
   const a = actor();
   const bp = { scope: a, grantId: "g", actions: ["writeCode"], contextId: "b_p2a", contextDigest: sha("b_p2a"),
-    expiresAt: s.now + 120_000, target: { hostId: "h_r2", workspaceId: "ws_1", grantEpoch: 5 } };
+    expiresAt: s.now + 120_000, target: { ...coordinates, hostId: "h_r2", workspaceId: "ws_1", grantEpoch: 5 } };
   const bound = await host.run(cmd(a, "h_r2", "t_p2a", "bind", bp), bp, false, () => {}, a);
   const agent = dsh.agents.get(bound.sessionId);
   agent.enqueue("owner_rpc", "owner turn");

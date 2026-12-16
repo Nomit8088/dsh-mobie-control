@@ -1,3 +1,4 @@
+import { coordinates, taskEnvironments } from "./fixtures/task-environment.mjs";
 import assert from "node:assert/strict";
 import { createHash, randomBytes, sign, verify } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -647,6 +648,7 @@ async function createCordisReadFixture(t, f) {
   const wsSessions = ["s_native"];
   const created = new Map();
   const host = new CordisTaskHost({
+    taskEnvironments, agents: () => new Map(wsSessions.map(id => [id, { status: "idle", inbox: { nextTurn: [], nextStep: [] } }])),
     dbPath: join(dir, "task-host.sqlite"),
     hostId: f.hostId,
     sessionController: {
@@ -674,7 +676,7 @@ async function createCordisReadFixture(t, f) {
   });
   t.after(() => host.close());
   await host.recover();
-  const payload = { scope: f.actor, target: { hostId: f.hostId, workspaceId: "ws1", grantEpoch: 8 }, actions: ["inspect"], expiresAt: f.now + 300_000 };
+  const payload = { scope: f.actor, target: { ...coordinates, hostId: f.hostId, workspaceId: "ws1", grantEpoch: 8 }, actions: ["inspect"], expiresAt: f.now + 300_000 };
   const command = {
     platformId: f.actor.platformId, accountId: f.actor.accountId, nodeId: f.actor.nodeId, botId: f.actor.botId, spaceId: f.actor.spaceId,
     hostId: f.hostId, taskId: "task_1", commandId: "cmd_bind_p4d", kind: "bind", revision: 0, payloadDigest: taskHash(payload),

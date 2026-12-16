@@ -5,7 +5,7 @@ import { CAP_ENVIRONMENTS_V1, ENVIRONMENT_HEADER, ENVIRONMENT_PATHS, parseEnviro
 import { parseEnvironmentMapping, probeEnvironment } from "./environment-probe.js";
 import { signPlatformRequest } from "./platform-http.js";
 /** One serial sweep per host. Checks never run on a stale policy or an unverified page. */
-export async function syncEnvironments(channel, probe) {
+export async function syncEnvironments(channel, probe, retryReport = true) {
     const initial = channel.authority();
     if (!initial)
         return;
@@ -65,7 +65,7 @@ export async function syncEnvironments(channel, probe) {
             const receipt = await send('report', {
                 operationId: 'op_' + randomBytes(16).toString('hex'), instanceId: plan.instance.instanceId,
                 expectedRevision: plan.environmentRevision, configDigest: plan.configDigest, probeSeq: plan.probeSeq, probe: result
-            });
+            }, retryReport);
             if (!platformExact(receipt, { revision: v => v === plan.environmentRevision, probeSeq: v => v === plan.probeSeq }))
                 throw new Error('environment: unknown receipt');
         }
@@ -74,10 +74,10 @@ export async function syncEnvironments(channel, probe) {
 export function startEnvironmentSync(channel, file, pathFor) {
     let stopped = false, running;
     const guarded = { ...channel, authority: () => stopped ? undefined : channel.authority() };
-    async function tick() {
+    async function tick(probe) {
         if (!isAbsolute(file) || !guarded.authority())
             return;
-        await syncEnvironments(guarded, async (plan) => {
+        await syncEnvironments(guarded, probe ?? (async (plan) => {
             const now = () => guarded.authority()?.time.now ?? Date.now();
             try {
                 const handle = await open(file, 'r');
@@ -96,12 +96,21 @@ export function startEnvironmentSync(channel, file, pathFor) {
             }
             catch { /* A local failure never discloses paths or raw tool output. */ }
             return { observedAt: now(), checks: [{ name: 'path', state: 'unknown', reason: 'not-observed' }] };
-        });
+        }), !probe);
+    }
+    // A plan advances the Gateway probe sequence. Never overlap the timer and a task sweep.
+    async function refresh(probe) {
+        if (running)
+            await running;
+        if (stopped || running)
+            throw new Error('environment: busy');
+        running = tick(probe).finally(() => { running = undefined; });
+        await running;
     }
     const poll = () => { if (!stopped && !running)
         running = tick().catch(() => undefined).finally(() => { running = undefined; }); };
     const timer = setInterval(poll, 60_000);
     timer.unref();
     poll();
-    return async () => { stopped = true; clearInterval(timer); await running; };
+    return Object.assign(async () => { stopped = true; clearInterval(timer); await running; }, { refresh });
 }

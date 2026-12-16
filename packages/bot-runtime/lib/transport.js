@@ -1456,6 +1456,10 @@ export class BotWssServer {
             if (isTaskRpcMethod(frame.method)) {
                 try {
                     const { threadId, ...args } = frame.args;
+                    // Never drop confirmed attachments and dispatch a text-only command.
+                    if (frame.method === 'bot/task/send' && 'fileReferenceIds' in args) {
+                        throw new BotError('capability/unavailable');
+                    }
                     // Main-topic-only task paths (queue, execute) compare against this Bot user's main topic.
                     const isMainThread = threadId === botMainThreadId(session.botId, session.accountId);
                     const tasksViewSupported = session.context.tasksView === true

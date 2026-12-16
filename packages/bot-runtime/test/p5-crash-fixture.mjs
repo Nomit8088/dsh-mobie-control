@@ -106,6 +106,11 @@ export async function openPair(dir, cut = () => {}, history = 'completed') {
   const external = controller(dir, cut, history);
   const node = openNode(dir, external.ids);
   const host = new CordisTaskHost({ dbPath: join(dir, 'host.sqlite'), hostId: target.hostId, now,
+    agents: () => ({ get: id => external.ids().includes(id) && !external.events(id).length
+      ? { status: 'idle', inbox: { nextTurn: [], nextStep: [] } } : undefined }),
+    taskEnvironments: async () => new Map([['ws', { projectId: 'demo', versionFamily: '4.x',
+      environmentRevision: 3, policyRevision: 7, identity: 'crash-test', actions: ['inspect'],
+      current: path => path === dir, sessionReady: async id => external.ids().includes(id) }]]),
     sessionController: external.sessionController, sessionPersistence: external.sessionPersistence,
     workspaceRegistry: external.workspaceRegistry, controlPollAgeMs: () => 0,
     grant: (account, id) => account === scope.accountId && id === scope.nodeId ? target.grantEpoch : undefined });

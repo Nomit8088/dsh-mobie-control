@@ -4,6 +4,7 @@ import { type SessionControllerLike } from "./sessions.ts";
 import { type BridgeConfig, type HostDescriptor } from "./types.ts";
 import { type TaskCommand, type TaskReceipt } from "@dsh-mobile/protocol/task-journal";
 import { CordisTaskHost } from "./task-cordis-host.ts";
+import { type SyntheticTaskResourceAssembly } from "./task-resource-adapter.ts";
 import { type PlatformPlaneOptions } from "./platform-plane.ts";
 import { platformBusinessEndpointReport, preExecuteAdapter } from "./bridge-rpc-helpers.ts";
 export { preExecuteAdapter, platformBusinessEndpointReport };
@@ -112,8 +113,10 @@ export declare class Bridge {
     private readonly taskInventory?;
     private readonly taskBindingVerifier?;
     private cordisTaskHost;
+    private taskResourceAdapter;
     constructor(ctx: BridgeContext, config: BridgeConfig, platformTest?: Pick<PlatformPlaneOptions, "coordinatedTest" | "transport" | "clock" | "now" | "taskWrites"> & {
         taskBindingVerifier?: (actor: Readonly<Record<string, unknown>>, taskId: string, sessionId: string) => boolean;
+        taskResources?: Omit<SyntheticTaskResourceAssembly, "workspaceRegistry">;
     }, inventory?: Bridge["taskInventory"], taskCommands?: BridgeTaskCommands);
     get hostDescriptor(): HostDescriptor;
     start(): Promise<void>;
@@ -135,6 +138,11 @@ export declare class Bridge {
     /** Number of currently buffered chunked task contexts in memory (diagnostics/tests). */
     get activeTaskContextCount(): number;
     /** Active Bridge-native Plan 1 CordisTaskHost when task mode is configured (diagnostics/tests). */
+    /**
+     * M1-C: compose the P5 resource adapter from the synthetic test injection, adding the in-process DSH observer.
+     * Undefined without the injection (the plugin entry never passes one). Throws when the assembly is refused.
+     */
+    private composeTaskResourceClaims;
     get activeCordisTaskHost(): CordisTaskHost | undefined;
     /** Immediately purge buffered task contexts whose grant or policy revision is no longer active. */
     reconcileTaskContexts(policy?: HostPolicySnapshot | null): number;

@@ -11,7 +11,7 @@
  *  - `stage`, `edit`, `withdraw` and `submit` are issued ONLY from explicit user calls. Opening, refreshing,
  *    reconnecting and event handling only ever `list`; `review` is an explicit 复核.
  *  - Each user action gets a fresh `operationId`; an action whose outcome is unknown keeps its exact arguments so a
- *    retry of the same action re-sends the same `operationId`.
+ *    retry of a non-submit edit reuses the operation. Unknown submissions are read-only.
  *  - Every response is checked with the protocol parsers plus `taskId` / `itemId` / `messageId` matching.
  *  - Node responses carry no message text; the UI only shows text the phone already holds for the `messageId`.
  */
@@ -52,7 +52,7 @@ export interface BotTaskQueueViewState {
   readonly reviewed: Readonly<Record<string, true>>;
   /** Keyed by `itemId`, or `stage` for a new item. */
   readonly busy: Readonly<Record<string, BotTaskQueueAction>>;
-  /** Writes whose result is unknown; a retry re-sends the same operation. Keyed like `busy`. */
+  /** Writes whose result is unknown; only non-submit operations may be retried. Keyed like `busy`. */
   readonly unknown: Readonly<Record<string, BotTaskQueueWriteAction>>;
   readonly error: string | null;
   readonly notice: string | null;
@@ -67,7 +67,7 @@ export type BotTaskQueueResult<T = undefined> =
 export const TASK_QUEUE_UNSUPPORTED_TEXT = "当前节点不支持节点暂存。跟进内容请在线发送，或先保存为手机草稿。";
 export const TASK_QUEUE_SUBMIT_UNSUPPORTED_TEXT = "当前节点未开启受管执行，暂存项不能从手机提交。";
 export const TASK_QUEUE_OFFLINE_TEXT = "当前未连接节点，暂存操作需在线进行。";
-export const TASK_QUEUE_UNKNOWN_TEXT = "结果未知，未自动重试。可先刷新核对；再次点同一操作会沿用原操作编号，不会重复执行。";
+export const TASK_QUEUE_UNKNOWN_TEXT = "结果未知，请刷新核对。提交结果未知时只核对原命令，不再提交。";
 /** Default lifetime of a staged follow-up (bounded by the task grant expiry). */
 export const TASK_QUEUE_STAGE_TTL_MS = 24 * 60 * 60 * 1000;
 export const TASK_QUEUE_STAGE_CANDIDATES = 5;
@@ -155,6 +155,7 @@ function isUnknownOutcome(error: unknown): boolean {
 export interface BotTaskQueueLocalMessage {
   readonly messageId: string;
   readonly role: "user" | "assistant";
+  readonly truncated?: boolean;
   readonly text: string;
   readonly createdAt: number;
 }
@@ -192,7 +193,7 @@ export function taskQueueStageCandidates(input: {
   const out: BotTaskQueueCandidate[] = [];
   for (let i = input.messages.length - 1; i >= 0 && out.length < (input.limit ?? TASK_QUEUE_STAGE_CANDIDATES); i--) {
     const message = input.messages[i]!;
-    if (message.role !== "user" || message.messageId.startsWith("local:") || !ID_RE.test(message.messageId)) continue;
+    if (message.truncated || message.role !== "user" || message.messageId.startsWith("local:") || !ID_RE.test(message.messageId)) continue;
     if (used.has(message.messageId)) continue;
     used.add(message.messageId);
     out.push({ messageId: message.messageId, text: message.text, createdAt: message.createdAt });
@@ -202,7 +203,7 @@ export function taskQueueStageCandidates(input: {
 
 /** The phone's own text for a queued `messageId`, or null when this phone does not hold it. */
 export function taskQueueLocalText(messageId: string, messages: readonly BotTaskQueueLocalMessage[]): string | null {
-  const found = messages.find(message => message.messageId === messageId && message.role === "user");
+  const found = messages.find(message => message.messageId === messageId && !message.truncated && message.role === "user");
   return found ? found.text : null;
 }
 
@@ -606,6 +607,11 @@ export class BotTaskQueueController<Token> {
           notice: "已复核暂存项",
         };
       });
+      // A status-only review may have settled the prior command on the node.
+      if (parsed.item.reason === "confirm" && ctx.detail.task.needsVerification) {
+        await this.host.refreshDetail(taskId);
+        if (!live()) return failure("turn/cancelled", "视图已变化");
+      }
       return { ok: true, value: parsed.item };
     } catch (error) {
       if (!live()) return failure("turn/cancelled", "视图已变化");
@@ -637,17 +643,25 @@ export class BotTaskQueueController<Token> {
     const pendingKey = `${ctx.key}|submit|${itemId}`;
     const prior = this.pending.get(pendingKey);
     const item = this.queue(taskId)?.items.find(entry => entry.itemId === itemId);
-    if (!prior && (!item || !taskQueueItemSubmittable(item))) {
+    if (prior || ctx.detail.task.needsVerification || ctx.detail.task.latestCommand?.refusal) {
+      return failure("dsh/result-unknown", TASK_QUEUE_UNKNOWN_TEXT);
+    }
+    if (ctx.detail.task.state === "waiting_answer" || ctx.detail.task.state === "waiting_approval"
+      || ctx.detail.pendingHints.some(h => h.state === "open" || h.state === "continued")) {
+      return failure("dsh/target-changed", "请先在工作台处理原提问或审批");
+    }
+    if (!item || !taskQueueItemSubmittable(item) || item.expiresAt <= this.host.now() || ctx.detail.task.expiresAt <= this.host.now()
+      || !taskQueueLocalText(item.messageId, this.host.session()?.messages ?? [])?.trim()) {
       return failure("dsh/target-changed", "该暂存项当前不能提交，请先复核");
     }
     const epoch = this.epoch;
     let receipt: BotTaskStatusReceipt | undefined;
-    const result = await this.write(taskId, ctx.key, "submit", itemId, pendingKey, async () => prior?.args ?? {
+    const result = await this.write(taskId, ctx.key, "submit", itemId, pendingKey, async () => ({
       operationId: await this.host.newOperationId(),
       taskId,
       itemId,
-      expectedRevision: item!.queueRevision,
-    }, raw => {
+      expectedRevision: item.queueRevision,
+    }), raw => {
       const parsed = parseBotTaskQueueSubmitResponse(raw);
       receipt = parsed?.receipt;
       return parsed && parsed.item.taskId === taskId && parsed.item.itemId === itemId ? parsed.item : null;
@@ -695,16 +709,18 @@ export class BotTaskQueueController<Token> {
     if (state?.stale && (action === "stage" || state.reviewed[busyKey] !== true)) {
       return failure("stale", "已重新连接，请先复核或刷新暂存项");
     }
+    if (state?.unknown[busyKey] === "submit") return failure("dsh/result-unknown", TASK_QUEUE_UNKNOWN_TEXT);
     if (state?.busy[busyKey]) return failure("busy", "操作进行中，请稍候");
     const epoch = this.epoch;
     const live = () => this.epoch === epoch && this.host.isLive(token);
     this.setBusy(taskId, key, busyKey, action);
+    const detail = this.context(taskId)?.detail;
     const args = await buildArgs();
-    if (!live()) {
+    if (!live() || (action === "submit" && (!this.host.submitSupported(token) || detail !== this.context(taskId)?.detail))) {
       this.setBusy(taskId, key, busyKey, null);
       return failure("turn/cancelled", "视图已变化");
     }
-    // Remember before sending: a lost response leaves the exact operation for a same-action retry.
+    // Remember before sending: a lost submit response blocks another submit until a terminal read.
     this.pending.delete(pendingKey);
     this.pending.set(pendingKey, { action, busyKey, args });
     while (this.pending.size > MAX_PENDING_OPS) {

@@ -6,6 +6,7 @@ type Project = {
     repoKey: string;
     version: string;
     runtime: EnvironmentConfig['instance']['runtime'];
+    workspaceIdentity?: string;
     python?: string;
     pythonVersion?: string;
     pythonArch?: string;
@@ -22,6 +23,8 @@ export interface EnvironmentProbeOptions {
     roots: Record<string, Root>;
     projects: Record<string, Project>;
     pathFor: (workspaceId: string) => string | undefined;
+    /** Local only. Capture metadata locations after confinement and before the second Git read. */
+    watchGit?: (directory: string, branch: string) => void;
     now?: () => number;
     platform?: NodeJS.Platform;
     arch?: string;

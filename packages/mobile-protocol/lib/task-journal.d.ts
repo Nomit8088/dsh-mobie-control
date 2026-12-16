@@ -35,6 +35,50 @@ export declare function taskRefusal(c: TaskCommand, requestId: string, sessionId
 };
 export declare function isTaskCommand(value: unknown): value is TaskCommand;
 export declare function isTaskReceipt(command: TaskCommand, value: unknown): value is TaskReceipt;
+export interface BindRefusalContext {
+    command: TaskCommand;
+    original: Pick<TaskCommand, 'taskId' | 'commandId'> & {
+        requestId: string;
+    };
+    targetDigest: string;
+    payload: {
+        scope: Partial<CommandKey>;
+        target: Record<string, unknown>;
+        actions: readonly string[];
+        grantId: string;
+        contextId: string;
+        contextDigest: string;
+        expiresAt: number;
+    };
+    hostVersion?: 'task.bindRefusal/v1';
+    nodeVersion?: 'task.bindRefusal/v1';
+}
+/** Host only, from a durable pending -> refused decision mutually exclusive with entering create. */
+export declare function bindRefusalProof(ctx: BindRefusalContext, decision: {
+    taskId: string;
+    commandId: string;
+    requestId: string;
+    payloadDigest: string;
+    targetDigest: string;
+    stage: 'refused-before-create';
+    sourceSeq: number;
+    refusal: TaskRefusal;
+}): {
+    refusalDigest: string;
+    taskId: string;
+    commandId: string;
+    requestId: string;
+    sessionId: string;
+    targetDigest: string;
+    payloadDigest: string;
+    phase: "cancelled";
+    stage: "refused-before-create";
+    sourceSeq: number;
+    refusal: TaskRefusal;
+} | null;
+/** Compare authenticated replies with the original intent and all prior terminal observations.
+ * The digest binds fields, it cannot attest to host behavior or authorize a retry. */
+export declare function verifyBindRefusal(ctx: BindRefusalContext, reply: unknown, prior: readonly unknown[]): "unknown" | "refused";
 /** A newly inserted intent is the only token to attempt an external effect. A crash consumes it too. */
 export declare class TaskJournal {
     private readonly db;

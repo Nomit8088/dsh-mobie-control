@@ -91,6 +91,8 @@ import { BotConfirmationCard } from "../ui/codex/BotConfirmationCard.tsx";
 import { BotMemoryCapsule } from "../ui/codex/BotMemoryCapsule.tsx";
 import { BotReplySources } from "../ui/codex/BotReplySources.tsx";
 import { BotSchedulesSheet } from "../ui/codex/BotSchedulesSheet.tsx";
+import { BotTaskDispatchPanel } from "../ui/codex/BotTaskDispatchPanel.tsx";
+import { knownTaskVersion } from "../store/bot-task-dispatch.ts";
 import { BotTaskCenterOverlay } from "../ui/codex/BotTaskCenterModal.tsx";
 import { botTaskSummaryBarView } from "../ui/codex/bot-task-view.ts";
 import { BotThreadsSheet } from "../ui/codex/BotThreadsSheet.tsx";
@@ -685,8 +687,12 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const threadSpaceLabel = supportsSpaces ? threadSpaceSubtitle(spacesSnapshot, spaceThreadId) : null;
   const taskInteractionsSupported = supportsBotTaskInteractions(active?.context);
   const taskFilesSupported = supportsBotTaskFiles(active?.context);
-  const taskQueueSupported = supportsBotTaskQueue(active?.context);
-  const taskQueueSubmitSupported = supportsBotTaskQueueSubmit(active?.context);
+  const dispatchContext = active && !revoked ? botStore?.taskDispatchContext() : null;
+  const taskQueueSupported = supportsBotTaskQueue(active?.context) && spaceThreadId === active?.context?.threadId
+    && !botStore?.spaces.threadSpace(spaceThreadId) && !botStore?.spaces.sendTarget(spaceThreadId ?? "");
+  const taskQueueSubmitSupported = !!dispatchContext && !botStore?.taskDispatch.state && supportsBotTaskQueueSubmit(active?.context)
+    && knownTaskVersion(active?.tasks.detail?.task.target.versionFamily ?? "") && !active?.tasks.detail?.task.needsVerification
+    && !active?.tasks.detail?.task.latestCommand?.refusal && !active?.tasks.detail?.pendingHints.some(h => h.state === "open" || h.state === "continued");
   const openTaskQueueKey = active?.tasks.detail?.taskId ?? null;
   // Zero-RPC: the user's own sent messages that may be staged as a follow-up of the open task.
   const taskQueueCandidates = useMemo(
@@ -715,10 +721,11 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const openTaskCenter = useCallback(() => {
     Keyboard.dismiss();
     setTaskCenterOpen(true);
+    if (dispatchContext) void botStore?.refreshTaskSources(dispatchContext);
     if (botStore && isConnected && taskState.supported) {
       void botStore.refreshTasks();
     }
-  }, [botStore, isConnected, taskState.supported]);
+  }, [botStore, isConnected, taskState.supported, dispatchContext]);
   const scheduleThreadTitles = useMemo(() => scheduleThreadNames(active?.threads ?? []), [active?.threads]);
   const threadCapsule = useMemo(
     () => botThreadCapsuleView(active?.threads ?? [], active?.activeThreadId ?? active?.context?.threadId),
@@ -2132,6 +2139,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
 
       <BotTaskCenterOverlay
         visible={taskCenterOpen}
+        dispatchPanel={botStore && dispatchContext ? <BotTaskDispatchPanel store={botStore} /> : null}
         botTitle={title}
         connectionState={active?.connectionState}
         offlineReadOnly={offlineReadOnly}
@@ -2154,7 +2162,11 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         onEditQueueItem={(taskId, itemId, messageId) => void botStore?.editTaskQueueItem(taskId, itemId, messageId).then(reportTaskQueueResult)}
         onWithdrawQueueItem={(taskId, itemId) => void botStore?.withdrawTaskQueueItem(taskId, itemId).then(reportTaskQueueResult)}
         onReviewQueueItem={(taskId, itemId) => void botStore?.reviewTaskQueueItem(taskId, itemId).then(reportTaskQueueResult)}
-        onSubmitQueueItem={(taskId, itemId) => void botStore?.submitTaskQueueItem(taskId, itemId, { confirmed: true }).then(reportTaskQueueResult)}
+        onSubmitQueueItem={(taskId, itemId) => {
+          if (!botStore || !dispatchContext || botStore.taskDispatchContext() !== dispatchContext
+            || botStore.getSnapshot().active?.tasks !== taskState) return;
+          void botStore.submitTaskQueueItem(taskId, itemId, { confirmed: true }).then(reportTaskQueueResult);
+        }}
         workbench={businessSnapshot}
         onClose={() => {
           botStore?.closeTaskDetail();

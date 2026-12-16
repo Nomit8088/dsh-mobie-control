@@ -23,6 +23,8 @@ import { b64urlDecode, utf8 } from "./util.js";
 export const BOT_PROTOCOL_VERSION = "bot/v1";
 export const BOT_PROTOCOL_PATH = "/bot/v1";
 export const BOT_SCHEMA_VERSION = 1;
+/** Max fixed-version file reference ids selected by one explicit target task input. */
+export const BOT_TASK_FILE_REFERENCE_MAX_PER_INPUT = 8;
 export const BOT_CAP_MULTI_USER_GROUPS = "bot/v1/multi-user-groups";
 export const BOT_SHARED_GROUP_ANCHOR = "shared-group";
 export const BOT_SHARED_GROUP_POLICY_TTL_MS = 25_000;

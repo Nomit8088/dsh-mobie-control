@@ -7,6 +7,8 @@ export interface EnvironmentChannel {
     authority(): Authority | undefined;
 }
 /** One serial sweep per host. Checks never run on a stale policy or an unverified page. */
-export declare function syncEnvironments(channel: EnvironmentChannel, probe: (plan: EnvironmentPlan) => Promise<EnvironmentProbe>): Promise<void>;
-export declare function startEnvironmentSync(channel: EnvironmentChannel, file: string, pathFor: (id: string) => string | undefined): () => Promise<void>;
+export declare function syncEnvironments(channel: EnvironmentChannel, probe: (plan: EnvironmentPlan) => Promise<EnvironmentProbe>, retryReport?: boolean): Promise<void>;
+export declare function startEnvironmentSync(channel: EnvironmentChannel, file: string, pathFor: (id: string) => string | undefined): (() => Promise<void>) & {
+    refresh: (probe: (plan: EnvironmentPlan) => Promise<EnvironmentProbe>) => Promise<void>;
+};
 export {};
