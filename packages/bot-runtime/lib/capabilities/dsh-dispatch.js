@@ -2,6 +2,7 @@ import { createTool } from "@mastra/core/tools";
 import { z } from "zod";
 import { BotError, botValueCanonicalJson } from "@dsh-mobile/protocol";
 import { redactDshText } from "../dsh-dispatch.js";
+import { personalTool } from "./personal.js";
 export const isDshWriteTool = (tool) => tool === "bot_dsh_dispatch" || tool === "bot_dsh_stop";
 const hostId = z.string().regex(/^h_[0-9a-f]{32}$/u);
 const id = z.string().regex(/^[\w.:@+-]{1,256}$/u);
@@ -58,6 +59,8 @@ export function createDshDispatchTools(options) {
     return {
         approvalDetails: (tool, args) => prepared.get(key(tool, args))?.details,
         tools: {
+            ...(options.original && !session.groupScope && session.context.personal && session.scope.personalDefinitionRevision !== undefined
+                ? { bot_dsh_personal: personalTool(service, session, signal, options.original, options.onReceipt) } : {}),
             bot_dsh_read: createTool({ id: "bot_dsh_read", requireApproval: false, inputSchema: readInput,
                 description: "Read only the explicitly granted DSH hosts, registered workspaces, active sessions, and bounded recent text. Check list_hosts before selecting a host.",
                 execute: args => service.read(session, args, signal) }),

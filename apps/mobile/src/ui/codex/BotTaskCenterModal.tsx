@@ -776,6 +776,9 @@ export function BotTaskCenterOverlay({
             <Text accessibilityRole="header" style={text(fonts.title, { color: colors.text, weight: "600" })}>
               命令回执与主机查证
             </Text>
+            <Hint accessibilityLiveRegion="polite">{connected
+              ? "受理或排队后仍需等待执行结果。任务完成后，工作区可能仍被占用。"
+              : "当前仅供查看。切网、解锁或重新打开后，请先刷新并核对原命令，结果不明时请勿重发。"}</Hint>
             {detail.commands.length === 0 ? (
               <Hint>尚无已记录的主机命令回执。</Hint>
             ) : (
@@ -830,7 +833,7 @@ export function BotTaskCenterOverlay({
               <ActionButton size="sm" style={styles.touch} label="本人复核原命令（只读，保留锁定）"
                 onPress={() => onReviewConflict(task.taskId)} />
             ) : null}
-            {detail.conflictAudit ? <Hint>{detail.conflictAudit}</Hint> : null}
+            {detail.conflictAudit ? <Hint>{detail.conflictAudit} · 复核只记录结论，原文仍受保护。</Hint> : null}
             {detail.reconcileMessage ? (
               <Text accessibilityLiveRegion="polite" style={text(fonts.tiny, { color: colors.warn })}>
                 {detail.reconcileMessage}
@@ -1243,7 +1246,7 @@ function TaskQueueSection({
           />
         ) : null}
       </View>
-      <Hint>{TASK_QUEUE_SECTION_HINT}</Hint>
+      <Hint>{TASK_QUEUE_SECTION_HINT} 暂存后尚未发送，重连时只核对状态。提交前请再次检查原文和目标。</Hint>
       <Text style={text(fonts.micro, { color: colors.textTertiary })}>
         最后同步 {formatTaskSyncTime(queue?.syncedAt ?? null)}
         {!connected ? ` · ${TASK_QUEUE_OFFLINE_TEXT}` : ""}

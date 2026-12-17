@@ -16,11 +16,7 @@ import z from "@deepseek-ai/schemastery";
 import { ProviderWriterRegistry } from "./platform-writer-registry.js";
 export const name = "mobile-platform-provider";
 export const Config = z.object({ runtimeRoot: z.string().required(), root: z.string().required() });
-// Compatibility families, not pinned artifacts. The provider adapts to whatever
-// dsh / cordis / JSONL backend is actually installed within the supported major
-// line (the same <0.3.0 range the bridge declares in engines.dsh). Exact patch,
-// prerelease and artifact digests are discovered at load time and recorded in the
-// provider identity instead of being hard-coded here.
+// The host and its JSONL backend must match the audited release before identity issuance.
 const dshPackage = "@deepseek-ai/dsh";
 const cordisPackage = "@deepseek-ai/cordis";
 const backendPackage = "@deepseek-ai/dsh-session-persistence-jsonl";
@@ -67,7 +63,7 @@ function installedManifest(root, expected) {
         throw new Error("provider: unsupported installed artifact");
     return manifest;
 }
-const supportedDsh = (v) => { const m = /^(\d+)\.(\d+)\.(\d+)/.exec(v); return !!m && m[1] === "0" && m[2] === "2" && Number(m[3]) >= 1; };
+const supportedDsh = "0.3.0-rc.3";
 const majorOf = (v) => { const m = /^(\d+)\./.exec(v); return m ? Number(m[1]) : Number.NaN; };
 function original(value) {
     return value && typeof value === 'object' ? Reflect.get(value, Symbol.for('cordis.original')) ?? value : value;
@@ -85,7 +81,7 @@ export async function apply(ctx, config) {
     };
     const verifyInstalledRuntime = async () => {
         const dsh = installedManifest(config.runtimeRoot, dshPackage);
-        if (!supportedDsh(dsh.version))
+        if (dsh.version !== supportedDsh)
             throw new Error(`provider: unsupported dsh line ${dsh.version}`);
         const cordisRoot = join(config.runtimeRoot, "node_modules", cordisPackage);
         const cordis = installedManifest(cordisRoot, cordisPackage);
@@ -99,6 +95,8 @@ export async function apply(ctx, config) {
             throw new Error("provider: unsupported Cordis artifact");
         const pkg = join(config.runtimeRoot, "node_modules", backendPackage);
         const backendManifest = installedManifest(pkg, backendPackage);
+        if (backendManifest.version !== supportedDsh)
+            throw new Error(`provider: unsupported JSONL version ${backendManifest.version}`);
         const entry = realpathSync.native(join(pkg, "lib/index.js"));
         // Discovered at load, not pinned: the digest only has to stay stable across the
         // import below and is recorded in the provider identity for evidence.

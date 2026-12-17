@@ -563,10 +563,13 @@ for (const failAt of [1,2]) test(`lock write failure ${failAt} retains original 
   assert.equal(f.d.available(f.store.taskDispatchContext(),'m0'),false);
   assert.ok(f.taskCache.dispatchLocks.has('failed'));
   f.storage.set=set;
-  await f.taskCache.saveDispatchLocks();
+  // A failed transaction must never overwrite a potentially newer snapshot on flush.
+  const before = await f.storage.get('bot.dispatch.locks.v1');
+  await assert.rejects(f.taskCache.saveDispatchLocks());
   const reopened=new BotTaskSnapshotCache(f.storage); await reopened.init(f.session);
   assert.ok(reopened.dispatchLocks.has('failed'));
-  assert.ok(reopened.dispatchLocks.size>1);
+  assert.equal(await f.storage.get('bot.dispatch.locks.v1'),before);
+  assert.ok(f.taskCache.dispatchLocks.size>1);
   assert.equal(f.counts.create,0);
   t.diagnostic(JSON.stringify({id,writes,failAt,...f.counts,selectable:false}));
 });
@@ -1093,7 +1096,7 @@ test('lock writers with distinct wrappers over one backend serialize before comp
   const f=await setup(t);
   const firstDone=Promise.withResolvers();
   const writers=await Promise.all([0,1].map(async i=>{
-    const wrapped={get:k=>f.storage.get(k),set:async(k,v)=>{
+    const wrapped={commitDispatchLocks:f.storage.commitDispatchLocks,get:k=>f.storage.get(k),set:async(k,v)=>{
       if(i===1 && k==='bot.dispatch.locks.guard.v1') await firstDone.promise;
       return f.storage.set(k,v);
     },delete:k=>f.storage.delete(k)};

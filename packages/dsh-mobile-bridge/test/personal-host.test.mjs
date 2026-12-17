@@ -1,0 +1,212 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempDisposableSync, mkdirSync, realpathSync, symlinkSync, writeFileSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Bridge } from '../lib/bridge.js';
+import { SessionService } from '../lib/sessions.js';
+import { WorkspaceService } from '../lib/workspaces.js';
+import { parsePersonalHostReply } from '@dsh-mobile/protocol';
+
+const hostId = 'h_'+'a'.repeat(32), sessionId = 's1', requestId = 'request-0001';
+function setup(t) {
+  const temp = mkdtempDisposableSync(join(tmpdir(),'personal-'));
+  const dataDir = realpathSync.native(temp.path);
+  t.after(() => temp.remove());
+  const projectRoot = join(dataDir,'projects'), worktreeRoot = join(dataDir,'trees');
+  const path = join(projectRoot,'source');
+  mkdirSync(path,{recursive:true}); mkdirSync(worktreeRoot);
+  const scope = {accountId:'owner',nodeId:'node',hostId,grantEpoch:1,authorize() {}};
+  const grant = {accountId:'owner',nodeId:'node',hostId,grantEpoch:1,botId:'bot',hostApprovalRequired:true,projectRoot,worktreeRoot};
+  const policy = {hostId,hostStatus:'enabled',hostApproval:'approved',issuedAt:0,expiresAt:100,mode:'exclusive',
+    exclusiveOwnerAccountId:'owner',members:[{accountId:'owner',status:'enabled'}],botHostGrants:[grant]};
+  const workspaces = [{id:'w1',path,sessionIds:[sessionId]}];
+  const events = [], calls = [], others = [];
+  const session = {id:sessionId,header:{cwd:path},get seq(){return events.length},snapshotEvents:()=>[...events]};
+  const agent = {id:sessionId,session,status:'idle',inbox:{nextStep:[],nextTurn:[]}};
+  const state = {pendingInput:[],permission:'workspace-write',flush:true};
+  const services = {agents:{get:id=>id===sessionId ? agent : undefined},sessions:{flush:async()=>state.flush},
+    permissionPresets:{current:()=>state.permission,resolve:sandbox=>({sandbox,approval:state.approval??'ask'})},approval:{request(){assert.fail('Bot must never answer owner approvals')}}};
+  const controller = {
+    resolveAgent:async()=>({agent}),list:async()=>({items:[{sessionId},...others]}),
+    state:async()=>({active:true,cursor:session.seq-1,running:agent.status==='running',queue:[...agent.inbox.nextTurn,...agent.inbox.nextStep],pendingInput:state.pendingInput}),
+    projections:async()=>({asOfSeq:session.seq-1,values:{}}),
+    async create(args){ calls.push(args);workspaces[0].sessionIds.push('s2');return {sessionId:'s2'} },
+    async prompt(args){ calls.push(args);return {accepted:true} },
+    cancel(args){ calls.push(args);return {accepted:true} },
+  };
+  const bridge = new Bridge({sessionController:controller,get:name=>services[name]}, {personalBot:grant,dataDir});
+  bridge.hostId = hostId;
+  bridge.platformPlane = {businessAvailable:true,time:()=>({trusted:true,now:1}),trust:{isHalted:()=>false},
+    authority:{isLoaded:true,current:{},effectivePolicy:()=>policy}};
+  bridge.sessions = new SessionService(controller);
+  bridge.pending = {botSnapshot:()=>({items:[]})};
+  bridge.workspaces = new WorkspaceService({list:()=>workspaces,archivedSessionIds:[]},{
+    async create({path}) {const workspaceId=`w${workspaces.length+1}`;workspaces.push({id:workspaceId,path,sessionIds:[]});return {workspace:{workspaceId}}},
+    rename(){},delete(){},
+  },{defaultWorkspacePath:path});
+  t.after(()=>bridge.personalHost?.close());
+  async function run(args) {
+    const result = await bridge.handleBotDshRequest(scope,{id:'1',method:'personal/control',args:{botId:'bot',...args}});
+    assert.ok(parsePersonalHostReply(result.value));
+    return result.value;
+  }
+  const observe = async id=>(await run({action:'observe',sessionId,...(id ? {requestId:id} : {})})).observation;
+  const send = cursor=>run({action:'send',sessionId,requestId,text:'hello',cursor});
+  function append(type,data){events.push({seq:events.length,type,data,time:100})}
+  function turn(n,kind,rpcId) {
+    const message={id:`m${n}`,role:'user',source:{kind:'user',rpcId},content:[{type:'text',text:'hello'}]};
+    append('agent/inbox/spliced',{target:'next-turn',start:0,inserted:[message]});
+    append('turn/start',{turn:n});
+    append('agent/inbox/spliced',{target:'next-turn',start:0,inserted:[],removedCount:1});
+    append('user/message',message);
+    if (kind) append('turn/end',{turn:n,reason:{kind}});
+  }
+  return {scope,grant,bridge,policy,state,agent,events,calls,others,run,observe,send,turn,path,controller,workspaces};
+}
+
+test('personal lease, current owner, grant and approval gates apply at dispatch',async t=>{
+  const {scope,grant,bridge,policy,state,calls,observe,send,run,controller}=setup(t);
+  const identity=JSON.stringify(['owner','node',hostId,1]);
+  assert.equal(bridge.personalAuthorized(identity,'bot'),true);
+  assert.deepEqual(await run({action:'discover'}),{personal:true,defaultWorkspaceId:'w1'});
+  assert.equal(bridge.personalHost,undefined);
+  await assert.rejects(run({action:'discover',botId:'wrong'}),{code:'permission/denied'});
+  assert.equal(bridge.personalAuthorized(identity,'other'),false);
+  await assert.rejects(run({action:'observe',sessionId,botId:'other'}),{code:'permission/denied'});
+  scope.grantEpoch=2;
+  await assert.rejects(observe(),{code:'permission/denied'});
+  scope.grantEpoch=1;
+  grant.hostApprovalRequired=false;
+  await assert.rejects(observe(),{code:'permission/denied'});
+  grant.hostApprovalRequired=true;
+  const {cursor}=await observe();
+  state.permission='danger-full-access';
+  await assert.rejects(send(cursor),{code:'permission/denied'});
+  state.permission='workspace-write';state.approval='never';
+  await assert.rejects(send(cursor),{code:'permission/denied'});
+  state.approval='ask';
+  await assert.rejects(bridge.handleBotDshRequest(scope,{method:'session/send',args:{}}),{code:'permission/denied'});
+  const read=controller.state;
+  controller.state=async()=>{policy.botHostGrants=[];return read()};
+  await assert.rejects(send(cursor),{code:'permission/denied'});
+  assert.equal(bridge.personalAuthorized(identity,'bot'),false);
+  assert.equal(calls.length,0);
+});
+
+test('create receipt survives process reopen and an uncertain create is never retried',async t=>{
+  const {run,bridge,calls,controller}=setup(t);
+  const request={action:'open',workspaceId:'w1',requestId};
+  const value=await run(request);
+  assert.deepEqual(value,{workspaceId:'w1',sessionId:'s2'});
+  bridge.personalHost.close();bridge.personalHost=undefined;
+  assert.deepEqual(await run(request),value);
+  assert.deepEqual(calls,[{workspaceId:'w1'}]);
+  controller.create=async()=>{calls.push('lost');throw Error('lost')};
+  const uncertain={...request,requestId:'request-0002'};
+  await assert.rejects(run(uncertain));await assert.rejects(run(uncertain));
+  assert.equal(calls.length,2);
+});
+
+test('only an exact persisted input and turn end complete the Bot request, even after owner X',async t=>{
+  const {calls,observe,send,turn,agent,state,events}=setup(t);
+  const initial=await observe();assert.equal(initial.state,'idle');
+  assert.deepEqual(await send(initial.cursor),{accepted:true});
+  assert.equal((await observe(requestId)).state,'unknown');
+  await assert.rejects(send(initial.cursor));
+  assert.equal(calls.length,1);assert.equal(calls[0].mode,'queue');
+  turn(1,null,calls[0].requestId);agent.status='running';
+  assert.equal((await observe(requestId)).requestId,requestId);
+  state.pendingInput=['approval'];assert.equal((await observe(requestId)).state,'waiting');
+  state.pendingInput=[];agent.status='idle';events.push({seq:4,type:'turn/end',data:{turn:1,reason:{kind:'completed'}}});
+  turn(2,'error','owner');
+  state.flush=undefined;await assert.rejects(observe(requestId),{code:'operation/unknown'});
+  state.flush=true;
+  const after=await observe(requestId);assert.equal(after.completedId,requestId);assert.equal(after.state,'failed');
+  assert.equal((await observe('other-0001')).completedId,undefined);
+  events[3].data.content[0].text='changed';
+  assert.equal((await observe(requestId)).state,'unknown');
+});
+
+test('yield to native queue and same directory, reject stale stop and cancel only this session',async t=>{
+  const {observe,send,turn,agent,run,calls,others,path,events}=setup(t);
+  agent.inbox.nextStep.push({id:'owner'});
+  const native=await observe();assert.equal(native.nativePending,true);await assert.rejects(send(native.cursor));
+  agent.inbox.nextStep=[];others.push({sessionId:'s3',running:true,cwd:path});
+  const conflict=await observe();assert.equal(conflict.state,'conflict');await assert.rejects(send(conflict.cursor));
+  others.length=0;turn(1,null,'owner');agent.status='running';
+  const stop=cursor=>run({action:'stop',sessionId,cursor});
+  const current=await observe();events.push({type:'step/start',seq:4,data:{}});
+  await assert.rejects(stop(current.cursor));await stop((await observe()).cursor);
+  assert.deepEqual(calls,[{sessionId}]);
+});
+
+test('aborted request keeps its own endedId and a later normal owner turn cannot complete it',async t=>{
+  const {observe,send,turn,calls}=setup(t);
+  await send((await observe()).cursor);turn(1,'aborted',calls[0].requestId);
+  const stopped=await observe(requestId);assert.equal(stopped.state,'stopped');assert.equal(stopped.endedId,requestId);
+  turn(2,'completed','owner');const later=await observe(requestId);
+  assert.equal(later.state,'completed');assert.equal(later.endedId,requestId);assert.equal(later.completedId,undefined);
+});
+
+test('authorized roots permit registration and local new-branch worktree only',async t=>{
+  const {run,path,grant,workspaces}=setup(t);
+  const workspace=(mode,name,extra={})=>run({action:'workspace',mode,name,...extra});
+  for(const name of ['..','../evil','a/b','a\\b','-b','/tmp']) await assert.rejects(workspace('create',name));
+  symlinkSync(grant.worktreeRoot,join(grant.projectRoot,'link'),'dir');await assert.rejects(workspace('register','link'));
+  const newProject=await workspace('create','项目1');assert.equal(workspaces[1].id,newProject.workspaceId);
+  mkdirSync(join(grant.projectRoot,'existing'));await workspace('register','existing');
+  const git=(...args)=>execFileSync('git',args,{cwd:path,encoding:'utf8',env:{...process.env,GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null'}}).trim();
+  git('init','-q');writeFileSync(join(path,'note'),'base');git('add','note');
+  git('-c','user.name=fixture','-c','user.email=fixture@example.invalid','commit','-qm','base');
+  const original=git('branch','--show-current');writeFileSync(join(path,'note'),'owner changes');
+  await workspace('worktree','feature',{workspaceId:'w1'});
+  const linked=join(grant.worktreeRoot,'feature');
+  assert.equal(git('-C',linked,'branch','--show-current'),'cetus/feature');
+  assert.equal(git('branch','--show-current'),original);assert.equal(git('remote'),'');
+  assert.equal(readFileSync(join(path,'note'),'utf8'),'owner changes');assert.equal(readFileSync(join(linked,'note'),'utf8'),'base');
+  await assert.rejects(workspace('worktree','feature',{workspaceId:'w1'}));
+  git('branch','cetus/conflict');await assert.rejects(workspace('worktree','conflict',{workspaceId:'w1'}));
+});
+
+test('node → host → owner panel keeps pending items after an intervening desktop stop and later success',async t=>{
+  const {PersonalQueue}=await import('../../bot-runtime/lib/personal-queue.js');
+  const {DatabaseSync}=await import('node:sqlite');
+  const {registerPanel}=await import('../lib/personal-panel.js');
+  const {run,calls,turn,agent,bridge}=setup(t);
+  const db=new DatabaseSync(':memory:');
+  const node=new PersonalQueue(db);
+  const identity=JSON.stringify(['owner','node',hostId,1]);
+  let route;
+  const close=registerPanel({register(r){route=r;return async()=>{};}},identity,'bot',()=>bridge.personalAuthorized(identity,'bot'));
+  t.after(async()=>{await close(); await node.close(); db.close();});
+  node.attach({personalEpoch:()=> 'epoch', personal:(_,host,req)=>{assert.equal(host,hostId); return run(req);}});
+  const actor={nodeId:'node',accountId:'owner',botId:'bot',scope:{permissions:{dshDispatch:true}},
+    context:{personal:true,dshDispatch:true,negotiatedCaps:['bot/v1/personal']}};
+  const request=(args)=>node.request(actor,{hostId,sessionId,...args});
+  const list=()=>request({action:'list'});
+  const web=async args=>{
+    const result=await route.fetch(new Request('http://localhost/api/cetus/queue',{method:'POST',
+      headers:{'content-type':'application/json','x-cetus-panel':'1'},body:JSON.stringify({hostId,sessionId,...args})}));
+    assert.equal(result.status,200);
+    return result.json();
+  };
+  agent.status='running';
+  await request({action:'enqueue',text:'draft',id:'intent01'});
+  await request({action:'enqueue',text:'second',id:'intent02'});
+  await list(); await list();
+  const {view}=await web({action:'list'});
+  await web({action:'edit',id:'intent01',revision:view.revision,text:'hello'});
+  assert.equal((await list()).items[0].text,'hello');
+  turn(1,'aborted','desktop1'); turn(2,'completed','desktop2'); agent.status='idle';
+  const interrupted=await list();
+  assert.equal(interrupted.state,'completed'); assert.equal(interrupted.paused,true); assert.equal(calls.length,0);
+  await request({action:'resume',revision:interrupted.revision});
+  await list(); assert.equal(calls[0].content[0].text,'hello');
+  turn(3,'completed',calls[0].requestId);
+  agent.inbox.nextTurn.push({id:'desktop3'});
+  await list(); await list(); assert.equal(calls.length,1);
+  agent.inbox.nextTurn=[]; turn(4,'completed','desktop3');
+  await list(); assert.equal(calls.length,2); assert.equal(calls[1].content[0].text,'second');
+});

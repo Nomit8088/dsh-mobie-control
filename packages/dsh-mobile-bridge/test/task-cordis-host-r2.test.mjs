@@ -350,7 +350,7 @@ test("R2 N-3: a lease re-armed by renewLeases while onLeaseExpired waits for the
 });
 
 test("R2 N-4: page() fallback walks real DSH backward pages (>1000 messages) and returns the full contiguous log", async t => {
-  const { dsh, s, make } = world(t, { sessions: () => undefined });
+  const { dsh, s, make } = world(t);
   const host = make();
   t.after(() => host.close());
   await host.recover();
@@ -380,7 +380,7 @@ test("R2 N-4: page() fallback walks real DSH backward pages (>1000 messages) and
   assert.equal(accepted?.phase, "accepted");
   const turn = agent.startTurn();
   agent.finishTurn(turn);
-  dsh.agents.clear();
+  dsh.crash();
   dsh.sessions.clear();
 
   dsh.pageCalls.length = 0;
@@ -535,7 +535,7 @@ test("R3 N3-2: an unrecoverable root is logged once and retried with exponential
 });
 
 test("R3 N3-5: the page() fallback fails closed for a forked session instead of counting inherited events as own", async t => {
-  const { dsh, s, make } = world(t, { sessions: () => undefined });
+  const { dsh, s, make } = world(t);
   const host = make();
   t.after(() => host.close());
   await host.recover();
@@ -551,7 +551,7 @@ test("R3 N3-5: the page() fallback fails closed for a forked session instead of 
   const accepted = await host.run(mcmd, mp, false, () => {}, a);
   assert.equal(accepted?.phase, "accepted");
   agent.finishTurn(agent.startTurn());
-  dsh.agents.clear();
+  dsh.crash();
   dsh.sessions.clear();
   dsh.pageCalls.length = 0;
   const st = await host.run(mcmd, undefined, true, () => {}, a);
@@ -649,7 +649,7 @@ test("R4 N4-4 (R11): a definite revocation is tombstoned and stopped while a fen
   assert.equal(host2.db.prepare("SELECT COUNT(*) AS n FROM cordis_task_tombstones WHERE session_id=?").get(F.bound.sessionId).n, 0);
 });
 test("R4 N4-5: a DSH ordinary fork (no parentSessionId, `session/end-seed {inherited:true}`) never matches an inherited request", async t => {
-  const { dsh, s, make } = world(t, { sessions: () => undefined });
+  const { dsh, s, make } = world(t);
   const host = make();
   t.after(() => host.close());
   await host.recover();
@@ -666,7 +666,7 @@ test("R4 N4-5: a DSH ordinary fork (no parentSessionId, `session/end-seed {inher
   await host.run(mcmd, mp, false, () => {}, a);
   agent.finishTurn(agent.startTurn());
   dsh.push(e, "session/end-seed", { inherited: true }); // fork cut: everything above is inherited
-  dsh.agents.clear();
+  dsh.crash();
   dsh.sessions.clear();
   const st = await host.run(mcmd, undefined, true, () => {}, a);
   assert.notEqual(st?.phase, "completed", "an inherited completion must not be reported as this session's own");

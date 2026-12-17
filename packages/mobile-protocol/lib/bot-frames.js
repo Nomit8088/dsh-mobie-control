@@ -12,6 +12,7 @@ import { BOT_CAP_MCP_CONNECTIONS, isBotMcpConnectionsContext, parseBotMcpConnect
 import { BOT_CAP_MAIL_CONNECTION, isBotMailConnectionContext, parseBotMailConnectionRequest, } from "./bot-mail.js";
 import { BOT_CAP_CTEAM_CONNECTION, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_OBSIDIAN_CONNECTION, parseBotCTeamConnectionRequest, parseBotGitLabConnectionRequest, parseBotObsidianConnectionRequest, } from "./bot-app-connections.js";
 import { BOT_CAP_DSH_DISPATCH, parseBotDshDispatches, parseBotDshConnectionRequest, } from "./bot-dsh.js";
+import { BOT_CAP_PERSONAL, parsePersonalRequest } from "./personal.js";
 import { BOT_CAP_COMPUTER, checkBotComputerStateFrame, isBotComputerContext, parseBotComputerControlArgs, parseBotComputerSettingsSetArgs, parseBotComputerStreamCloseArgs, } from "./bot-computer.js";
 import { BOT_CAP_TURN_SOURCES, isBotConnectorHints, isBotTurnSources, } from "./bot-turn-sources.js";
 import { BOT_CAP_GROUPS, BOT_CAP_GROUP_SENDER_NAME, BOT_GROUP_RPC_METHODS, checkBotGroupPushFrame, isBotGroupRpcMethod, isBotGroupsContext, parseBotGroupRpcArgs, } from "./bot-groups.js";
@@ -57,7 +58,7 @@ export const BOT_RPC_METHODS = [
     "bot/gitlab/connection",
     "bot/cteam/connection",
     "bot/obsidian/connection",
-    "bot/dsh/connection",
+    "bot/personal", "bot/dsh/connection",
     "bot/computer/status",
     "bot/computer/stream/open",
     "bot/computer/stream/close",
@@ -340,7 +341,7 @@ const checkBotChatFeatures = v => platformExact(v, {
 const checkBotContextV1 = v => {
     if (!isPlainRecord(v))
         return false;
-    const { modelEfforts, selectedReasoningEffort, modelOptions, googleConnection, cliConnectors, mcpConnections, mailConnection, gitlabConnection, cteamConnection, obsidianConnection, dshDispatch, tasks, tasksView, taskInteractions, taskFiles, taskFileRefs, taskQueue, tasksExecute, taskAnchors, taskCommandRead, spaces, knowledge, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, agentProfile, skills, managedSkillSpaceId, groups, groupSenderName, multiUserGroups, ...rest } = v;
+    const { modelEfforts, selectedReasoningEffort, modelOptions, googleConnection, cliConnectors, mcpConnections, mailConnection, gitlabConnection, cteamConnection, obsidianConnection, dshDispatch, personal, tasks, tasksView, taskInteractions, taskFiles, taskFileRefs, taskQueue, tasksExecute, taskAnchors, taskCommandRead, spaces, knowledge, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, agentProfile, skills, managedSkillSpaceId, groups, groupSenderName, multiUserGroups, ...rest } = v;
     if (!checkBotContextBase(rest))
         return false;
     const context = rest;
@@ -379,6 +380,8 @@ const checkBotContextV1 = v => {
         || tasksExecute !== true || !context.negotiatedCaps.includes(BOT_CAP_TASK_ANCHORS)))
         return false;
     if (Object.hasOwn(v, "tasksExecute") && (tasksExecute !== true || !context.negotiatedCaps.includes(BOT_CAP_TASKS_EXECUTE) || tasks !== true || !managedSkillSpaceId || dshDispatch !== true))
+        return false;
+    if (Object.hasOwn(v, "personal") && (personal !== true || dshDispatch !== true || !context.negotiatedCaps.includes(BOT_CAP_PERSONAL)))
         return false;
     if (Object.hasOwn(v, "dshDispatch") && (dshDispatch !== true || !context.negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH)))
         return false;
@@ -868,6 +871,12 @@ export function parseBotRpcArgs(method, rawArgs) {
                     : parseBotObsidianConnectionRequest(args);
             if (!request)
                 throw new BotError("protocol/args-invalid", "invalid connector request");
+            return request;
+        }
+        case "bot/personal": {
+            const request = parsePersonalRequest(args);
+            if (!request)
+                throw new BotError("protocol/args-invalid", "invalid personal queue request");
             return request;
         }
         case "bot/dsh/connection": {

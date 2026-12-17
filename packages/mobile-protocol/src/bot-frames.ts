@@ -152,6 +152,7 @@ import {
   BOT_CAP_DSH_DISPATCH, parseBotDshDispatches, parseBotDshConnectionRequest,
   type BotDshConnectionRequest, type BotDshDispatchReceipt,
 } from "./bot-dsh.ts";
+import { BOT_CAP_PERSONAL, parsePersonalRequest, type PersonalRequest } from "./personal.ts";
 import {
   BOT_CAP_COMPUTER,
   type BotComputerControlArgs,
@@ -412,6 +413,7 @@ export interface BotRpcArgsMap extends BotGroupRpcArgsMap, TaskRpcArgsMap, BotSp
   "bot/gitlab/connection": BotGitLabConnectionRequest;
   "bot/cteam/connection": BotCTeamConnectionRequest;
   "bot/obsidian/connection": BotObsidianConnectionRequest;
+  "bot/personal": PersonalRequest;
   "bot/dsh/connection": BotDshConnectionRequest;
   "bot/computer/status": Record<string, never>;
   "bot/computer/stream/open": Record<string, never>;
@@ -468,7 +470,7 @@ export const BOT_RPC_METHODS: readonly BotRpcMethod[] = [
   "bot/gitlab/connection",
   "bot/cteam/connection",
   "bot/obsidian/connection",
-  "bot/dsh/connection",
+  "bot/personal", "bot/dsh/connection",
   "bot/computer/status",
   "bot/computer/stream/open",
   "bot/computer/stream/close",
@@ -960,7 +962,7 @@ const checkBotContextV1: Check = v => {
     gitlabConnection,
     cteamConnection,
     obsidianConnection,
-    dshDispatch, tasks, tasksView, taskInteractions, taskFiles, taskFileRefs, taskQueue, tasksExecute, taskAnchors, taskCommandRead,
+    dshDispatch, personal, tasks, tasksView, taskInteractions, taskFiles, taskFileRefs, taskQueue, tasksExecute, taskAnchors, taskCommandRead,
     spaces, knowledge,
     computer,
     chatFeatures,
@@ -998,6 +1000,7 @@ const checkBotContextV1: Check = v => {
   if (Object.hasOwn(v, "taskAnchors") && (taskAnchors !== true || tasksView !== true
     || tasksExecute !== true || !context.negotiatedCaps.includes(BOT_CAP_TASK_ANCHORS))) return false;
   if (Object.hasOwn(v, "tasksExecute") && (tasksExecute !== true || !context.negotiatedCaps.includes(BOT_CAP_TASKS_EXECUTE) || tasks !== true || !managedSkillSpaceId || dshDispatch !== true)) return false;
+  if (Object.hasOwn(v, "personal") && (personal !== true || dshDispatch !== true || !context.negotiatedCaps.includes(BOT_CAP_PERSONAL))) return false;
   if (Object.hasOwn(v, "dshDispatch") && (dshDispatch !== true || !context.negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH))) return false;
   if (Object.hasOwn(v, "spaces") && (spaces !== true || !context.negotiatedCaps.includes(BOT_CAP_SPACES))) return false;
   if (Object.hasOwn(v, "knowledge") && (knowledge !== true || spaces !== true || !context.negotiatedCaps.includes(BOT_CAP_KNOWLEDGE))) return false;
@@ -1503,6 +1506,11 @@ export function parseBotRpcArgs(method: BotRpcMethod, rawArgs: unknown): unknown
       return request;
     }
 
+    case "bot/personal": {
+      const request = parsePersonalRequest(args);
+      if (!request) throw new BotError("protocol/args-invalid", "invalid personal queue request");
+      return request;
+    }
     case "bot/dsh/connection": {
       const request = parseBotDshConnectionRequest(args);
       if (!request) throw new BotError("protocol/args-invalid", "invalid DSH connection request");

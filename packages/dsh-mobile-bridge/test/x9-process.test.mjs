@@ -61,7 +61,7 @@ test('X9 only a held first instruction with no descendants and continuous file c
   snapshot.filesContained = true;
   assert.equal(ledger.claimStart(claim, identity).state, 'paused');
   snapshot.root = 'suspended';
-  for (const patch of [{ descendants: 1 }, { pending: 1 }, { filesContained: undefined }, { sealed: undefined }, { complete: false }, { timedOut: true, sealed: false }]) {
+  for (const patch of [{ descendants: 1 }, { pending: 1 }, { filesContained: undefined }, { sealed: undefined }, { complete: false }, { timedOut: true }]) {
     Object.assign(snapshot, patch);
     assert.equal(ledger.claimStart(claim, identity).state, 'paused');
     Object.assign(snapshot, { descendants: 0, pending: 0, filesContained: true, sealed: true, complete: true, timedOut: false });

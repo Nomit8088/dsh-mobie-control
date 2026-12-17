@@ -1,5 +1,6 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign as cryptoSign, verify as cryptoVerify, } from "node:crypto";
-import { BOT_CAP_AGENT_PROFILE, BOT_CAP_BROWSER, BOT_CAP_CHAT_FEATURES, BOT_CAP_CORE, BOT_CAP_COMPUTER, BOT_CAP_MEMORY, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_CLI_CONNECTORS, BOT_CAP_MCP_CONNECTIONS, BOT_CAP_MAIL_CONNECTION, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_CTEAM_CONNECTION, BOT_CAP_DSH_DISPATCH, BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_FILES, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASK_BIND_REFUSAL, BOT_CAP_TASK_ANCHORS, BOT_CAP_TASK_COMMAND_READ, BOT_CAP_TASKS_EXECUTE, BOT_CAP_OBSIDIAN_CONNECTION, BOT_CAP_MODEL_OPTIONS, BOT_CAP_REASONING, BOT_CAP_RECENT_HISTORY, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_CAP_SKILLS, BOT_CAP_MANAGED_SKILLS, BOT_CAP_MANAGED_SKILLS_DISPATCH, BOT_CAP_THREADS, BOT_CAP_THREAD_SUGGEST, BOT_CAP_TURN_SOURCES, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_CAP_GROUPS, BOT_CAP_GROUP_SENDER_NAME, BOT_CAP_KNOWLEDGE, BOT_CAP_SPACES, BOT_CAP_MULTI_USER_GROUPS, BOT_SHARED_GROUP_ANCHOR, BOT_SHARED_GROUP_MAX_PER_ACCOUNT, BOT_GROUP_MAX_BOTS, BOT_GROUP_MAX_CHAIN_REPLIES, BOT_GROUP_MAX_GROUPS_PER_ACCOUNT, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, PLATFORM_CHALLENGE_LIFETIME_MS, b64urlDecode, b64urlEncode, botAuthEpochsEqual, botMainThreadId, botSigningBytes, checkPlatformTime, computeBotBindingId, sameBotSharedGroupScope, computeBotOfferDigest, isBotChatImageMimeType, parseBotHandshakeFrame, verifyBotAppProof, verifyBotNodeProof, verifyBotSigned, } from "@dsh-mobile/protocol";
+import { isPersonalQueueActor } from "./personal-queue.js";
+import { BOT_CAP_AGENT_PROFILE, BOT_CAP_BROWSER, BOT_CAP_CHAT_FEATURES, BOT_CAP_CORE, BOT_CAP_COMPUTER, BOT_CAP_MEMORY, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_PERSONAL, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_CLI_CONNECTORS, BOT_CAP_MCP_CONNECTIONS, BOT_CAP_MAIL_CONNECTION, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_CTEAM_CONNECTION, BOT_CAP_DSH_DISPATCH, BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_FILES, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASK_BIND_REFUSAL, BOT_CAP_TASK_ANCHORS, BOT_CAP_TASK_COMMAND_READ, BOT_CAP_TASKS_EXECUTE, BOT_CAP_OBSIDIAN_CONNECTION, BOT_CAP_MODEL_OPTIONS, BOT_CAP_REASONING, BOT_CAP_RECENT_HISTORY, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_CAP_SKILLS, BOT_CAP_MANAGED_SKILLS, BOT_CAP_MANAGED_SKILLS_DISPATCH, BOT_CAP_THREADS, BOT_CAP_THREAD_SUGGEST, BOT_CAP_TURN_SOURCES, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_CAP_GROUPS, BOT_CAP_GROUP_SENDER_NAME, BOT_CAP_KNOWLEDGE, BOT_CAP_SPACES, BOT_CAP_MULTI_USER_GROUPS, BOT_SHARED_GROUP_ANCHOR, BOT_SHARED_GROUP_MAX_PER_ACCOUNT, BOT_GROUP_MAX_BOTS, BOT_GROUP_MAX_CHAIN_REPLIES, BOT_GROUP_MAX_GROUPS_PER_ACCOUNT, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, PLATFORM_CHALLENGE_LIFETIME_MS, b64urlDecode, b64urlEncode, botAuthEpochsEqual, botMainThreadId, botSigningBytes, checkPlatformTime, computeBotBindingId, sameBotSharedGroupScope, computeBotOfferDigest, isBotChatImageMimeType, parseBotHandshakeFrame, verifyBotAppProof, verifyBotNodeProof, verifyBotSigned, } from "@dsh-mobile/protocol";
 import { dshTaskQueueEnabled, dshTaskWritesEnabled, getEffectiveBotDefinition, resolveBotMemoryConfig, resolveEffectiveQuotas, } from "./config.js";
 import { BotModelCatalogManager } from "./model-catalog.js";
 // ---------------------------------------------------------------------------
@@ -535,17 +536,31 @@ export class BotAdmissionController {
     checkScheduleAccess(botId, accountId) {
         return this.checkAccountBotAccess(botId, accountId, "schedules");
     }
+    // Only a sealed observe/send can outlive the phone connection. Keep the original login deadline,
+    // device, policy, owner, definition and revocation checks, without issuing or modifying a lease.
+    checkPersonalQueueAccess(session) {
+        if (!isPersonalQueueActor(session) || session.groupScope || !session.context.personal
+            || !session.context.negotiatedCaps.includes(BOT_CAP_PERSONAL)
+            || this.getBotConfig(session.botId)?.ownerAccountId !== session.accountId
+            || !Number.isSafeInteger(session.loginAbsoluteExpiresAt)) {
+            return { allowed: false, code: 'permission/denied', revokeReason: 'grant_disabled' };
+        }
+        return this.checkActorAccess(session, session.loginAbsoluteExpiresAt);
+    }
     /**
      * Synchronous runtime access fence invoked on every streaming chunk, tool step,
      * RPC call, and heartbeat.
      */
     checkRuntimeAccess(session) {
+        return this.checkActorAccess(session, session.leaseExpiresAt);
+    }
+    checkActorAccess(session, deadline) {
         const time = this.getEffectiveTime();
         const fresh = this.loadFreshPolicy(time);
         if (!fresh.ok) {
             return { allowed: false, code: "authority/unavailable", revokeReason: fresh.reason };
         }
-        if (time.now >= session.leaseExpiresAt || time.now >= session.loginAbsoluteExpiresAt) {
+        if (time.now >= deadline || time.now >= session.loginAbsoluteExpiresAt) {
             return { allowed: false, code: "auth/expired", revokeReason: "lease_expired" };
         }
         const evalRes = this.evaluatePolicyForLease(fresh.policy, {
@@ -558,7 +573,7 @@ export class BotAdmissionController {
             deviceKeyFingerprint: session.deviceKeyFingerprint,
             authEpoch: session.authEpoch,
             ...(session.groupScope ? { groupScope: session.groupScope } : {}),
-            expiresAt: session.leaseExpiresAt,
+            expiresAt: deadline,
             loginAbsoluteExpiresAt: session.loginAbsoluteExpiresAt,
         }, time);
         if (!evalRes.ok) {
@@ -1158,6 +1173,9 @@ export class BotNodeHandshakeSession {
             }
             if (cap === BOT_CAP_PERSONAL_SETTINGS)
                 return true;
+            if (cap === BOT_CAP_PERSONAL)
+                return !lease.groupScope && admission.localBot.ownerAccountId === lease.accountId
+                    && scope.permissions.dshDispatch === true && this.#offeredCaps.includes(BOT_CAP_DSH_DISPATCH);
             if (cap === BOT_CAP_MEMORY)
                 return true;
             if (cap === BOT_CAP_THREADS)
@@ -1276,6 +1294,7 @@ export class BotNodeHandshakeSession {
             ...(negotiatedCaps.includes(BOT_CAP_TASK_ANCHORS) ? { taskAnchors: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_TASKS_EXECUTE) ? { tasksExecute: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH) ? { dshDispatch: true } : {}),
+            ...(negotiatedCaps.includes(BOT_CAP_PERSONAL) ? { personal: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_SPACES) ? { spaces: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_SPACES) && negotiatedCaps.includes(BOT_CAP_KNOWLEDGE) ? { knowledge: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_COMPUTER) && computerContext ? { computer: computerContext } : {}),

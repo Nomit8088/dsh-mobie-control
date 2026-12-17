@@ -162,7 +162,7 @@ export function BotDshHostsScreen({ client, initialDirectory, registrationId, bo
       {directory ? (
         <View style={{ gap: metrics.space.sm }}>
           <Text accessibilityRole="header" style={text(fonts.title, { color: colors.text, weight: "700" })}>账号授权的电脑</Text>
-          <Hint>逐台选择允许派发的电脑。每个 Bot 需要单独开启派发。</Hint>
+          <Hint>逐台授权后，还需为每个 Bot 开启派发。个人会话沿用目标电脑的 DSH 权限，可访问工作区、接续会话并执行指令。敏感操作仍需本人在工作台审批。</Hint>
           {directory.hosts.map(host => {
             const enabled = host.status === "enabled";
             const name = host.displayAlias ?? host.displayName;

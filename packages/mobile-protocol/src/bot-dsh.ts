@@ -17,7 +17,7 @@ export const BOT_DSH_MAX_RECEIPTS_PER_TURN = 8;
 
 export const BOT_DSH_METHODS = [
   "workspace/list", "session/list", "session/list/page", "session/search", "session/history",
-  "session/activity", "session/settings/get", "pending/snapshot", "session/create", "session/send", "session/stop",
+  "session/activity", "session/settings/get", "pending/snapshot", "session/create", "session/send", "session/stop", "personal/control",
 ] as const;
 export type BotDshMethod = typeof BOT_DSH_METHODS[number];
 

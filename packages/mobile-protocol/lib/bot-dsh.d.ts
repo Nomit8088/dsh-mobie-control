@@ -6,7 +6,7 @@ export declare const PLATFORM_APP_BOT_DSH_GRANTS_PATH: "/api/v1/app/bot-dsh/gran
 export declare const PLATFORM_BOT_NODE_DSH_LEASES_PATH: "/api/v1/bot-nodes/dsh-leases";
 export declare const BOT_DSH_MAX_HOSTS = 256;
 export declare const BOT_DSH_MAX_RECEIPTS_PER_TURN = 8;
-export declare const BOT_DSH_METHODS: readonly ["workspace/list", "session/list", "session/list/page", "session/search", "session/history", "session/activity", "session/settings/get", "pending/snapshot", "session/create", "session/send", "session/stop"];
+export declare const BOT_DSH_METHODS: readonly ["workspace/list", "session/list", "session/list/page", "session/search", "session/history", "session/activity", "session/settings/get", "pending/snapshot", "session/create", "session/send", "session/stop", "personal/control"];
 export type BotDshMethod = typeof BOT_DSH_METHODS[number];
 interface HostLabel {
     readonly hostId: string;

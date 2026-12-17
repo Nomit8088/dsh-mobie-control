@@ -22,6 +22,13 @@ export declare const TASK_CONTEXT_LIMITS: {
     readonly maxParts: number;
     readonly ttlMs: 120000;
 };
+interface WebEntry {
+    label: string;
+    url: string;
+    open: boolean;
+}
+/** Use the same scoped contribution as dsh web. Never log an entry or forward it to another origin. */
+export declare function ownerEntry(ctx: BridgeContext, server: object, origin: string): string;
 export interface BridgeContext {
     sessionController: SessionControllerLike;
     userQuestions: {
@@ -31,9 +38,8 @@ export interface BridgeContext {
     webServer: {
         getOrigin(): string;
     };
-    connection: {
-        authenticatedUrl(baseUrl: string): string;
-    };
+    connection: object;
+    emit(server: object, event: "webserver/entry-url", origin: string, entries: WebEntry[]): void;
     logger: {
         info(message: string): void;
         warn(message: string): void;
@@ -159,6 +165,8 @@ export declare class Bridge {
     private taskContextDeadlines;
     private putTaskContext;
     private takeTaskContext;
+    private personalHost?;
+    personalAuthorized(scope: string, botId: string): boolean;
     private handleBotDshRequest;
     private handleRequest;
     private handleNasRequest;

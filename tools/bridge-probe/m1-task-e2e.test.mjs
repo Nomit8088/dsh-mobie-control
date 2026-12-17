@@ -269,7 +269,7 @@ test('M1 lost creation reply: reconnect reads only and reconciles the exact bind
     before: pending.phase, after: s.ledger.tasks.journal.status(command).phase }));
 });
 
-for (const damaged of [false, true]) test(`M1 original command read and direct status, reordered bind index=${damaged}`, async t => {
+for (const damaged of [false, 'reordered', 'missing-both', 'missing-head', 'replaced-context']) test(`M1 original command read and direct status, damage=${damaged}`, async t => {
   const s = await setup(t);
   const taskId = await s.prepare(false);
   await s.run('send');
@@ -283,9 +283,20 @@ for (const damaged of [false, true]) test(`M1 original command read and direct s
   assert.equal(lookups(), 0);
   if (damaged) {
     const bind = s.frames.find(r => r.method === 'task/bind').args.command;
-    assert.equal(db.prepare("UPDATE task_records SET rowid=(SELECT max(rowid)+1 FROM task_records) WHERE kind='command' AND id=?").run(bind.commandId).changes, 1);
-    await assert.rejects(rpc('bot/task/status', ref), { code: 'dsh/result-unknown' });
-    await assert.rejects(rpc('bot/task/command/get', ref), { code: 'dsh/result-unknown' });
+    if (damaged === 'replaced-context') {
+      assert.equal(db.prepare(`UPDATE task_records SET data=json_set(data,'$.contextId','replacement')
+        WHERE kind='context' AND id=(SELECT json_extract(data,'$.contextId') FROM task_records WHERE kind='command' AND id=?)`).run(command.commandId).changes, 1);
+    } else if (damaged === 'missing-both') {
+      assert.equal(db.prepare("DELETE FROM task_records WHERE kind='command' AND id=?").run(bind.commandId).changes, 1);
+      assert.equal(db.prepare('DELETE FROM task_commands WHERE command_id=?').run(bind.commandId).changes, 1);
+    } else if (damaged === 'missing-head') {
+      assert.equal(db.prepare("DELETE FROM task_records WHERE kind='commandHead' AND id=?").run(taskId).changes, 1);
+    } else {
+      assert.equal(db.prepare("UPDATE task_records SET rowid=(SELECT max(rowid)+1 FROM task_records) WHERE kind='command' AND id=?").run(bind.commandId).changes, 1);
+    }
+    const code = damaged === 'replaced-context' ? 'permission/denied' : 'dsh/result-unknown';
+    await assert.rejects(rpc('bot/task/status', ref), { code });
+    await assert.rejects(rpc('bot/task/command/get', ref), { code });
   } else {
     const reply = await rpc('bot/task/command/get', ref);
     assert.equal(reply.taskId, taskId);

@@ -220,6 +220,7 @@ export declare class BotAdmissionController {
         readonly allowed: false;
         readonly reason: string;
     };
+    checkPersonalQueueAccess(session: BotSessionActor): BotRuntimeFenceResult;
     /**
      * Synchronous runtime access fence invoked on every streaming chunk, tool step,
      * RPC call, and heartbeat.
@@ -238,6 +239,7 @@ export declare class BotAdmissionController {
         readonly scope?: BotActorScope;
         readonly groupScope?: BotSharedGroupScope;
     }): BotRuntimeFenceResult;
+    private checkActorAccess;
     private personalPolicyAllows;
     evaluatePolicyForLease(policy: BotNodePolicySnapshot, lease: Pick<BotLease, "nodeId" | "botId" | "accountId" | "registrationId" | "deviceId" | "loginSessionId" | "deviceKeyFingerprint" | "authEpoch" | "expiresAt" | "loginAbsoluteExpiresAt" | "groupScope">, time: PlatformTime): {
         readonly ok: true;

@@ -820,6 +820,7 @@ export interface BotContextV1 {
   readonly cteamConnection?: true;
   readonly obsidianConnection?: true;
   readonly dshDispatch?: true;
+  readonly personal?: true;
   readonly tasks?: true;
   /** Explicit read-only managed task projection (`bot/task/list`, `bot/task/get`, `bot/task/events`, task-scoped `bot/task/context/read`). Requires {@link BOT_CAP_TASKS_VIEW}. */
   readonly tasksView?: true;

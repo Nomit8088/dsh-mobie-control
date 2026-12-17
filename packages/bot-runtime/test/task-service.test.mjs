@@ -2161,3 +2161,45 @@ test('P5 refusal: a takeover still requires positive idle evidence on the first 
   await assert.rejects(sendTo(f, task, delivered), changed);
   assert.deepEqual(delivered, []);
 });
+
+test('history rejects substituted context identities and missing command heads', async t => {
+  const f = fixture(t);
+  const context = await f.build();
+  const preview = await f.prepare(context);
+  await f.confirm(preview);
+  const db = f.database();
+  const {owner,data} = db.prepare("SELECT owner,data FROM task_records WHERE kind='task'").get();
+  const task = JSON.parse(data);
+  const history = () => f.service().history(owner, task);
+  assert.deepEqual(history(), []);
+  db.exec('SAVEPOINT tamper');
+  db.exec(`UPDATE task_records SET data=json_set(data,'$.contextId','different') WHERE kind='context'`);
+  assert.throws(history);
+  db.exec("ROLLBACK TO tamper; DELETE FROM task_records WHERE kind='commandHead'");
+  assert.throws(history);
+});
+
+test('malformed legacy metadata cannot block another owner from opening the service', t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec('CREATE TABLE task_records(owner TEXT,kind TEXT,id TEXT,data TEXT,PRIMARY KEY(owner,kind,id)) STRICT');
+  for (const kind of ['command','prepared','receipt']) db.prepare('INSERT INTO task_records VALUES(?,?,?,?)').run('bad',kind,'x','{');
+  const service = new TaskService({db});
+  const task = { taskId:'id', contextId:'ctx' };
+  assert.throws(() => service.history('bad',task));
+  assert.equal(db.prepare('SELECT count(*) n FROM task_records').get().n,3);
+});
+
+test('index creation failure stops startup and preserves legacy rows', t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  new TaskService({db});
+  db.exec(`DROP INDEX task_command_by_task;
+    INSERT INTO task_records VALUES('old','command','id','{}');
+    PRAGMA query_only=ON`);
+  assert.throws(() => new TaskService({db}), /readonly/);
+  assert.equal(db.prepare('SELECT data FROM task_records WHERE owner=?').get('old').data,'{}');
+  db.exec('PRAGMA query_only=OFF');
+  new TaskService({db});
+  assert.equal(db.prepare('SELECT count(*) n FROM task_records').get().n,1);
+});

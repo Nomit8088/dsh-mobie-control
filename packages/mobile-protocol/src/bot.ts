@@ -172,6 +172,7 @@ export * from "./bot-groups.ts";
 export * from "./bot-shared-groups.ts";
 export * from "./bot-computer.ts";
 export * from "./bot-dsh.ts";
+export * from "./personal.ts";
 export * from "./bot-node.ts";
 export * from "./bot-directory.ts";
 export * from "./bot-personal.ts";

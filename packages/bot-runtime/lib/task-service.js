@@ -188,6 +188,10 @@ export class TaskService {
         owner TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL,
         PRIMARY KEY(owner,kind,id)
       ) STRICT;
+      CREATE INDEX IF NOT EXISTS task_command_by_task ON task_records(owner,json_extract(data,'$.command.taskId')) WHERE json_valid(data) AND kind='command';
+      CREATE INDEX IF NOT EXISTS task_prepared_by_task ON task_records(owner,json_extract(data,'$.taskId')) WHERE json_valid(data) AND kind='prepared';
+      CREATE INDEX IF NOT EXISTS task_receipt_by_task ON task_records(owner,json_extract(data,'$.response.taskId')) WHERE json_valid(data) AND kind='receipt';
+      CREATE INDEX IF NOT EXISTS task_invalid_metadata ON task_records(owner,kind) WHERE NOT json_valid(data);
       CREATE TABLE IF NOT EXISTS task_bindings (
         session_key TEXT PRIMARY KEY, owner TEXT NOT NULL, task_id TEXT NOT NULL, UNIQUE(owner,task_id)
       ) STRICT;
@@ -376,22 +380,30 @@ export class TaskService {
     }
     // Seed only at initial preparation. Extend inside TaskJournal.begin's transaction.
     // The independent head catches loss/reordering even when both tables agree.
-    commandHead(owner, task) {
+    commandHead(owner, task, verified) {
+        if (this.db.prepare(`SELECT 1 FROM task_records WHERE owner=? AND kind IN ('command','receipt','prepared')
+      AND NOT json_valid(data) LIMIT 1`).get(owner))
+            return;
         const stored = this.get(owner, 'commandHead', task.taskId);
         if (!stored || this.hasUncorroboratedCommand(owner, task))
             return;
         let head = taskHash([owner, task.taskId]);
         let previous = 0;
-        const rows = this.db.prepare(`SELECT r.id,r.data,j.rowid AS position,j.* FROM task_records r
+        const rows = this.db.prepare(`SELECT r.id,r.data,j.rowid AS position,j.*,ctx.data AS context FROM task_records r
+      LEFT JOIN task_records ctx ON ctx.owner=r.owner AND ctx.kind='context' AND ctx.id=json_extract(r.data,'$.contextId')
       LEFT JOIN task_commands j ON j.command_id=r.id WHERE r.owner=? AND r.kind='command'
-      AND json_extract(r.data,'$.command.taskId')=? ORDER BY r.rowid`);
+      AND json_valid(r.data) AND json_extract(r.data,'$.command.taskId')=? ORDER BY r.rowid`);
         for (const row of rows.iterate(owner, task.taskId)) {
             const { command, contextId } = JSON.parse(String(row.data));
             if (command.commandId !== row.id || !Number.isSafeInteger(row.position) || Number(row.position) <= previous
-                || !this.get(owner, 'context', contextId))
+                || !row.context)
+                return;
+            const context = JSON.parse(String(row.context));
+            if (context?.contextId !== contextId)
                 return;
             try {
-                this.journal.verifyStoredReceipt(command, row);
+                const receipt = this.journal.verifyStoredReceipt(command, row);
+                verified?.set(command.commandId, { command, context, receipt });
             }
             catch {
                 return;
@@ -401,6 +413,10 @@ export class TaskService {
         }
         if (head !== stored.digest)
             return;
+        // Only skip the owner-context scan if every journal ID has metadata for this owner.
+        if (!this.db.prepare(`SELECT 1 FROM task_commands j WHERE NOT EXISTS
+      (SELECT 1 FROM task_records r WHERE r.owner=? AND r.kind='command' AND r.id=j.command_id) LIMIT 1`).get(owner))
+            return head;
         // Legacy orphan checks still cover journal-only rows. Stream owner contexts
         // instead of making unrelated tasks compete for a single 8192-row budget.
         const orphan = this.db.prepare(`SELECT 1 FROM task_commands j WHERE command_id=? AND NOT EXISTS
@@ -1605,17 +1621,21 @@ export class TaskService {
             this.queue.assertNoClaim(owner, task.taskId);
             requireTask(!this.get(owner, 'statusCheck', task.taskId) && !this.get(owner, 'firstCall', task.taskId), 'dsh/target-changed');
         }
+        const verified = new Map();
+        const head = this.commandHead(owner, task, verified);
         const ids = this.db.prepare(`SELECT id FROM task_records
-        WHERE owner=? AND kind='prepared' AND json_extract(data,'$.taskId')=?
+        WHERE owner=? AND json_valid(data) AND kind='prepared' AND json_extract(data,'$.taskId')=?
       UNION SELECT json_extract(data,'$.response.contextId') AS id FROM task_records
-        WHERE owner=? AND kind='receipt' AND json_extract(data,'$.response.taskId')=?
+        WHERE owner=? AND json_valid(data) AND kind='receipt' AND json_extract(data,'$.response.taskId')=?
           AND json_type(data,'$.response.contextId')='text'
       UNION SELECT json_extract(data,'$.contextId') AS id FROM task_records
-        WHERE owner=? AND kind='command' AND json_extract(data,'$.command.taskId')=?`)
+        WHERE owner=? AND json_valid(data) AND kind='command' AND json_extract(data,'$.command.taskId')=?`)
             .all(owner, task.taskId, owner, task.taskId, owner, task.taskId);
         const phase = (kind, ref) => {
             const id = taskHash([task.taskId, kind, ref]);
-            const original = this.get(owner, 'command', id);
+            const cached = verified.get(id);
+            const original = cached ? { command: cached.command, contextId: cached.context.contextId }
+                : this.get(owner, 'command', id);
             if (!original) {
                 // An uncorroborated legacy intent cannot prove either submission or absence.
                 if (this.db.prepare('SELECT 1 FROM task_commands WHERE command_id=?').get(id))
@@ -1623,9 +1643,9 @@ export class TaskService {
                 return;
             }
             const { command, contextId } = original;
+            const receipt = cached?.receipt ?? this.journal.status(command);
             requireTask(command.commandId === id && command.kind === kind && command.taskId === task.taskId
                 && command.hostId === task.target.hostId && (kind === 'bind' || contextId === ref), 'dsh/target-changed');
-            const receipt = this.journal.status(command);
             requireTask(receipt && (!receipt.sessionId || !task.target.sessionId || receipt.sessionId === task.target.sessionId), 'dsh/target-changed');
             // A refused message remains in the unconsumed prefix for the next explicit preview.
             return receipt.refusal ? undefined : receipt.phase;
@@ -1636,8 +1656,8 @@ export class TaskService {
         const accepted = [];
         const contexts = new Set([task.contextId, ...ids.map(row => String(row.id))]);
         for (const id of contexts) {
-            const context = this.get(owner, 'context', id);
-            if (!context || 'deltaStart' in context)
+            const context = verified.get(taskHash([task.taskId, 'message', id]))?.context ?? this.get(owner, 'context', id);
+            if (!context || context.contextId !== id || 'deltaStart' in context)
                 throw new BotError('dsh/result-unknown');
             const state = phase('message', id);
             if (!state)
@@ -1651,7 +1671,7 @@ export class TaskService {
             if (['accepted', 'queued', 'running', 'completed', 'failed', 'cancelled'].includes(state))
                 accepted.push(context);
         }
-        if (!this.commandHead(owner, task))
+        if (!head)
             throw new BotError('dsh/result-unknown');
         return accepted;
     }

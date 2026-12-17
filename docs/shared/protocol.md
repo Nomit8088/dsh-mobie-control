@@ -1,5 +1,11 @@
 # Bridge 业务与 APK 更新协议
 
+## 个人工作台队列
+
+[协议定义](../../packages/mobile-protocol/src/personal.ts)在普通私聊协商 `bot/v1/personal` 和 DSH 调度能力，并要求 `context.personal` 明确为真。`bot/personal` 的目标由主机和会话共同确定。`list` 读实时状态，`enqueue` 带独立意图号和原文。`edit`、`remove`、`pause`、`resume`、`clear`、`stop` 带预期修订号。最多 128 条，每条最多 16000 个 UTF-16 代码单元，整体还受帧上限约束。文本相同的新意图可以分别入队。
+
+普通 `/mobile/bot-v1` 上的 `personal/control` 支持发现个人授权和默认工作区、管理工作区、开空会话、观察、发送及停止。节点以 `observe` 交换视图与 Web 操作，按原请求和修订号处理后回传确认。`accepted` 只表示已受理。会话状态、原请求正常或异常结束证据、原生待发项分别判断。未知结果禁止自动重放。`/mobile/bot-v2` 的受管任务协议独立。
+
 状态：当前维护。本文定义 Host/Bridge 共用业务方法、帧格式、[Bot 应用连接器扩展](#bot-应用连接器协议)与 APK 更新分发。当前 `mobile/v3` 握手、策略、会话 ACL 及原操作契约见[公网平台协议](platform.md)（已彻底移除废弃的 `mobile/v2` 独立链路）。
 
 ## 1. 范围与责任

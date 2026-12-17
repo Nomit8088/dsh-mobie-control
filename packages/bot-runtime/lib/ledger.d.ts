@@ -4,6 +4,8 @@ import { BotSpaceStore } from "./space-scope.ts";
 import { BotSpaceLabels } from "./space-service.ts";
 import { BotSpaceTransferStore } from "./space-transfer.ts";
 import { TaskService, type TaskScope } from "./task-service.ts";
+import { PersonalQueue } from "./personal-queue.ts";
+import { PersonalOpen } from "./personal-open.ts";
 import { TaskFileStore, type TaskFileStoreOptions } from "./task-files.ts";
 import { TaskCommands } from "./task-command.ts";
 import { type BotAccountUsageItem, type BotComputerExecPolicy, type BotComputerSettings, type BotHistoryItem, type BotGrantStatus, type BotLoginRevocation, type BotPendingConfirmation, type BotPersonaPreset, type BotPersonalCommand, type BotPersonalNodeAck, type BotPersonalSettings, type BotPersonalSettingsSetArgs, type BotReasoningEffort, type BotSigned, type BotTurnTerminalStatus, type BotTurnUsage, type TrustKeyset, type TrustState } from "@dsh-mobile/protocol";
@@ -159,6 +161,8 @@ export declare function utcDayKey(timestampMs?: number): string;
  */
 export declare class BotLedger {
     #private;
+    readonly personal: PersonalQueue;
+    readonly personalOpen: PersonalOpen;
     readonly google: BotGoogleStore;
     readonly cli: BotCliStore;
     readonly mcp: BotMcpStore;

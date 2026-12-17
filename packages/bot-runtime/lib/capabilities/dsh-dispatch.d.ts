@@ -1,6 +1,7 @@
 import { type BotDshDispatchReceipt } from "@dsh-mobile/protocol";
 import type { BotSessionActor } from "../admission.ts";
 import { type BotDshDispatch } from "../dsh-dispatch.ts";
+import type { BotLedger } from "../ledger.ts";
 import type { BotToolMap } from "./registry.ts";
 export declare const isDshWriteTool: (tool: string) => tool is "bot_dsh_dispatch" | "bot_dsh_stop";
 export interface DshApprovalDetails {
@@ -15,6 +16,11 @@ export declare function createDshDispatchTools(options: {
     session: BotSessionActor;
     signal: AbortSignal;
     consumeApproval: (tool: string, callId: string | undefined, args: unknown, binding: Record<string, unknown>) => void;
+    original?: {
+        ledger: BotLedger;
+        turnId: string;
+        text: string;
+    };
     onReceipt: (receipt: BotDshDispatchReceipt) => void;
 }): {
     tools: BotToolMap;

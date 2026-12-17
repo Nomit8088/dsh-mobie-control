@@ -308,6 +308,8 @@ class BotDshConnection {
             connectionId: this.id,
             accountId: lease.payload.accountId,
             nodeId: lease.payload.nodeId,
+            hostId: lease.payload.hostId,
+            grantEpoch: lease.payload.botHostGrantEpoch,
             authorize: () => {
                 if (!this.recheck())
                     throw new BridgeError("permission/denied");

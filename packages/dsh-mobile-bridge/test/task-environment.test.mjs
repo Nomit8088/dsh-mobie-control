@@ -21,6 +21,7 @@ async function fixture(t, workspaces, taskEnvironments) {
   const registry = { get:id => workspaces.find(w => w.id === id), list:() => workspaces, archivedSessionIds:[] };
   const host = new CordisTaskHost({ hostId, dbPath:join(dir, 'host.sqlite'), now:() => now, grant:() => 5, controlPollAgeMs:() => 0,
     workspaceRegistry:() => registry, agents:() => agents, taskEnvironments,
+    sessions:() => ({ get:id => agents.get(id)?.session, async flush(session) { return agents.get(session.id)?.session === session; } }),
     sessionController:{
       async create({sessionId,workspaceId}) { calls.create++; agents.set(sessionId,idle(sessionId)); registry.get(workspaceId).sessionIds.push(sessionId); return {sessionId}; },
       async prompt({sessionId}) { calls.prompt++; calls.last = sessionId; return {accepted:true}; },

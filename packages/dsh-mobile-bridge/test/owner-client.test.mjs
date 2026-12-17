@@ -5,6 +5,21 @@ import { once } from "node:events";
 import { WebSocketServer } from "ws";
 import { OwnerEventClient } from "../src/owner-client.ts";
 
+import { ownerEntry } from "../src/bridge.ts";
+
+test("rc.3 owner uses the scoped web entry only, rejects ambiguous or foreign providers", () => {
+  const server = {}, origin = "http://127.0.0.1:1234";
+  const entry = { label: "dsh web", open: true, url: origin + "/?token=fixture" };
+  const resolve = (...values) => ownerEntry({emit(subject, event, base, entries) {
+    assert.equal(subject, server); assert.equal(event, "webserver/entry-url"); assert.equal(base, origin);
+    entries.push(...values);
+  }}, server, origin);
+  assert.equal(resolve(entry), entry.url);
+  assert.throws(() => resolve(entry, entry));
+  assert.throws(() => resolve({...entry, url: "http://example.invalid/"}));
+  assert.throws(() => resolve());
+});
+
 async function host(t, { holdConnect = false } = {}) {
   const received = [];
   let connectResponse;

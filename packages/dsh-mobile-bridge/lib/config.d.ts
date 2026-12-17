@@ -79,6 +79,25 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     platformId: z<string, string, "plain">;
     /** Optional MagicDNS name to advertise for the Bot DSH endpoint. */
     botDshTailnetHost: z<string, string, "plain">;
+    personalBot: z<({
+        accountId?: string | null | undefined;
+        nodeId?: string | null | undefined;
+        hostId?: string | null | undefined;
+        grantEpoch?: number | null | undefined;
+        botId?: string | null | undefined;
+        projectRoot?: string | null | undefined;
+        worktreeRoot?: string | null | undefined;
+        hostApprovalRequired?: boolean | null | undefined;
+    } & import("@deepseek-ai/cosmokit").Dict) | undefined, Schemastery.ObjectT<NoInfer<{
+        accountId: z<string, string, "plain">;
+        nodeId: z<string, string, "plain">;
+        hostId: z<string, string, "plain">;
+        grantEpoch: z<number, number, "plain">;
+        botId: z<string, string, "plain">;
+        projectRoot: z<string, string, "plain">;
+        worktreeRoot: z<string, string, "plain">;
+        hostApprovalRequired: z<boolean, boolean, "plain">;
+    }>> | undefined, "plain">;
     /**
      * Enable the platform control loop (poll → durable commit → ACK) even before
      * the first mobile/v3 connection. Defaults on when an origin is configured.
@@ -192,6 +211,25 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     platformId: z<string, string, "plain">;
     /** Optional MagicDNS name to advertise for the Bot DSH endpoint. */
     botDshTailnetHost: z<string, string, "plain">;
+    personalBot: z<({
+        accountId?: string | null | undefined;
+        nodeId?: string | null | undefined;
+        hostId?: string | null | undefined;
+        grantEpoch?: number | null | undefined;
+        botId?: string | null | undefined;
+        projectRoot?: string | null | undefined;
+        worktreeRoot?: string | null | undefined;
+        hostApprovalRequired?: boolean | null | undefined;
+    } & import("@deepseek-ai/cosmokit").Dict) | undefined, Schemastery.ObjectT<NoInfer<{
+        accountId: z<string, string, "plain">;
+        nodeId: z<string, string, "plain">;
+        hostId: z<string, string, "plain">;
+        grantEpoch: z<number, number, "plain">;
+        botId: z<string, string, "plain">;
+        projectRoot: z<string, string, "plain">;
+        worktreeRoot: z<string, string, "plain">;
+        hostApprovalRequired: z<boolean, boolean, "plain">;
+    }>> | undefined, "plain">;
     /**
      * Enable the platform control loop (poll → durable commit → ACK) even before
      * the first mobile/v3 connection. Defaults on when an origin is configured.

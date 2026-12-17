@@ -607,26 +607,16 @@ export class BotTaskSnapshotCache {
   private committedGuard: string | null = null;
   private async writeLocks(raw: string) {
     this.parseLocks(raw);
-    if ((await this.storage.get(LOCK_KEY) ?? null) !== this.committedLocks
-      || (await this.storage.get(LOCK_GUARD) ?? null) !== this.committedGuard) throw Error("stale lock snapshot");
-    // Keep the old array readable on downgrade. Interrupted writes and stale sidecars
-    // (including writes by an older client) fail closed on the next open.
+    if (!this.storage.commitDispatchLocks) throw Error("native lock transaction unavailable");
     const digest = bytesToHex(sha256(utf8(raw)));
-    const marker = `writing:${digest}`;
-    await this.storage.set(LOCK_GUARD,marker);
-    if (await this.storage.get(LOCK_GUARD) !== marker) throw Error("lock guard unavailable");
-    // A later explicit flush may persist the failure only over our own interrupted write.
-    this.committedGuard = marker;
-    await this.storage.set(LOCK_KEY,raw);
-    if (await this.storage.get(LOCK_KEY) !== raw) throw Error("lock verification failed");
-    await this.storage.set(LOCK_GUARD,digest);
+    await this.storage.commitDispatchLocks(this.committedLocks, this.committedGuard, raw, digest);
     if (await this.storage.get(LOCK_GUARD) !== digest || await this.storage.get(LOCK_KEY) !== raw) throw Error("lock commit failed");
     this.committedLocks = raw;
     this.committedGuard = digest;
   }
   saveDispatchLocks(): Promise<void> {
     const job = Promise.all([this.pending,lockWriter]).then(async () => {
-      if ((this.dispatchLocks.has("failed") && !this.committedGuard?.startsWith("writing:"))
+      if (this.dispatchLocks.has("failed")
         || this.dispatchLocks.size > MAX_LOCKS) throw Error("lock storage unavailable");
       await this.writeLocks(JSON.stringify([...this.dispatchLocks]));
     });

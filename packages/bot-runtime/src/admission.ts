@@ -8,6 +8,7 @@ import {
   verify as cryptoVerify,
   type KeyObject,
 } from "node:crypto";
+import { isPersonalQueueActor } from './personal-queue.ts';
 import {
   BOT_CAP_AGENT_PROFILE,
   BOT_CAP_BROWSER,
@@ -15,7 +16,7 @@ import {
   BOT_CAP_CORE,
   BOT_CAP_COMPUTER,
   BOT_CAP_MEMORY,
-  BOT_CAP_PERSONAL_SETTINGS,
+  BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_PERSONAL,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_CLI_CONNECTORS,
   BOT_CAP_MCP_CONNECTIONS,
@@ -837,6 +838,18 @@ export class BotAdmissionController {
     return this.checkAccountBotAccess(botId, accountId, "schedules");
   }
 
+  // Only a sealed observe/send can outlive the phone connection. Keep the original login deadline,
+  // device, policy, owner, definition and revocation checks, without issuing or modifying a lease.
+  checkPersonalQueueAccess(session: BotSessionActor): BotRuntimeFenceResult {
+    if (!isPersonalQueueActor(session) || session.groupScope || !session.context.personal
+      || !session.context.negotiatedCaps.includes(BOT_CAP_PERSONAL)
+      || this.getBotConfig(session.botId)?.ownerAccountId !== session.accountId
+      || !Number.isSafeInteger(session.loginAbsoluteExpiresAt)) {
+      return { allowed: false, code: 'permission/denied', revokeReason: 'grant_disabled' };
+    }
+    return this.checkActorAccess(session, session.loginAbsoluteExpiresAt);
+  }
+
   /**
    * Synchronous runtime access fence invoked on every streaming chunk, tool step,
    * RPC call, and heartbeat.
@@ -855,12 +868,16 @@ export class BotAdmissionController {
     readonly scope?: BotActorScope;
     readonly groupScope?: BotSharedGroupScope;
   }): BotRuntimeFenceResult {
+    return this.checkActorAccess(session, session.leaseExpiresAt);
+  }
+
+  private checkActorAccess(session: Parameters<BotAdmissionController['checkRuntimeAccess']>[0], deadline: number): BotRuntimeFenceResult {
     const time = this.getEffectiveTime();
     const fresh = this.loadFreshPolicy(time);
     if (!fresh.ok) {
       return { allowed: false, code: "authority/unavailable", revokeReason: fresh.reason };
     }
-    if (time.now >= session.leaseExpiresAt || time.now >= session.loginAbsoluteExpiresAt) {
+    if (time.now >= deadline || time.now >= session.loginAbsoluteExpiresAt) {
       return { allowed: false, code: "auth/expired", revokeReason: "lease_expired" };
     }
 
@@ -874,7 +891,7 @@ export class BotAdmissionController {
       deviceKeyFingerprint: session.deviceKeyFingerprint,
       authEpoch: session.authEpoch,
       ...(session.groupScope ? { groupScope: session.groupScope } : {}),
-      expiresAt: session.leaseExpiresAt,
+      expiresAt: deadline,
       loginAbsoluteExpiresAt: session.loginAbsoluteExpiresAt,
     }, time);
 
@@ -1602,6 +1619,8 @@ export class BotNodeHandshakeSession {
         return this.#offeredCaps.includes(BOT_CAP_GROUPS) && Boolean(admission.localBot.ownerAccountId === lease.accountId && scope.allowedModels.length);
       }
       if (cap === BOT_CAP_PERSONAL_SETTINGS) return true;
+      if (cap === BOT_CAP_PERSONAL) return !lease.groupScope && admission.localBot.ownerAccountId === lease.accountId
+        && scope.permissions.dshDispatch === true && this.#offeredCaps.includes(BOT_CAP_DSH_DISPATCH);
       if (cap === BOT_CAP_MEMORY) return true;
       if (cap === BOT_CAP_THREADS) return true;
       if (cap === BOT_CAP_THREAD_SUGGEST) return this.#offeredCaps.includes(BOT_CAP_THREADS);
@@ -1696,6 +1715,7 @@ export class BotNodeHandshakeSession {
       ...(negotiatedCaps.includes(BOT_CAP_TASK_ANCHORS) ? { taskAnchors: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_TASKS_EXECUTE) ? { tasksExecute: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH) ? { dshDispatch: true as const } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_PERSONAL) ? { personal: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_SPACES) ? { spaces: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_SPACES) && negotiatedCaps.includes(BOT_CAP_KNOWLEDGE) ? { knowledge: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_COMPUTER) && computerContext ? { computer: computerContext } : {}),

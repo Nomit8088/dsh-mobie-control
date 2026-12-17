@@ -60,6 +60,11 @@ export interface BridgeConfig {
   platformId?: string;
   /** Optional Tailnet DNS name for the Bot DSH endpoint. */
   botDshTailnetHost?: string;
+  /** Separate fixed-owner opt-in. A Bot lease alone never grants personal control. */
+  personalBot?: {
+    accountId: string; nodeId: string; hostId: string; grantEpoch: number; botId: string;
+    projectRoot: string; worktreeRoot: string; hostApprovalRequired: boolean;
+  };
   /** Run the platform control poll loop even before a mobile/v3 connection. */
   platformControlEnabled?: boolean;
   /** Opt in to sending independently delivered live alerts to this same platform. */

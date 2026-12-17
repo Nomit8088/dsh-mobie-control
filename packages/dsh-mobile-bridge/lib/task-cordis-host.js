@@ -1,10 +1,8 @@
 /**
  * Automatic stops freeze the root and remove only known Bot input. Neither session-level
  * cancel API selects an exact turn. Even a live snapshot can lag the owner's next turn.
- * - Zero DeepSeek Harness source modifications; operates solely on public Cordis
- *   APIs shipped in DSH 0.2.2-rc.4 (`ctx.sessionController`, `ctx.sessions`,
- *   `ctx.agents`, `ctx.sessionPersistence`, `ctx.workspaceRegistry`) while
- *   remaining compatible with 0.3.0-rc.1.
+ * - Targets DSH 0.3.0-rc.3 through Cordis services. The session store now lives in
+ *   dsh-session-store. Structural fixtures from 0.2.2-rc.4 remain regression cases.
  * - Single-user full native capability model (D7/D8): skills are governed
  *   uniformly by Gateway skill sync, and Bot-dispatched sessions retain full
  *   native DSH capabilities (no kernel `TaskOrigin` action/skill/bash narrowing).
@@ -701,14 +699,14 @@ export class CordisTaskHost {
     async flushDurability(sessionId) {
         const sessions = this.options.sessions?.();
         const liveSession = sessions?.get(sessionId) ?? this.options.agents?.()?.get(sessionId)?.session;
-        if (liveSession && sessions?.flush) {
-            await sessions.flush(liveSession);
+        if (liveSession) {
+            // SessionStore returns false when no session/flush listener ran. A global flush cannot prove live admission.
+            need(await sessions?.flush?.(liveSession) === true);
             return;
         }
         const persistence = this.options.sessionPersistence?.();
-        if (persistence?.flush) {
-            await persistence.flush();
-        }
+        need(persistence?.flush);
+        await persistence.flush();
     }
     clearLease(sessionId) {
         const existing = this.leases.get(sessionId);

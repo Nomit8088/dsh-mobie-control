@@ -762,6 +762,7 @@ export async function createNativePlatformTransport(options: NativePlatformTrans
 export function createNativePlatformStore(): KeyValueStore {
   const nativeModule = getNativeModule();
   return {
+    commitDispatchLocks: (oldRaw, oldGuard, raw, digest) => nativeModule.commitDispatchLocks(oldRaw, oldGuard, raw, digest),
     get: (key: string): Promise<string | null> => nativeModule.platformSecureGet(key),
     set: async (key: string, value: string): Promise<void> => {
       await nativeModule.platformSecureSet(key, value);

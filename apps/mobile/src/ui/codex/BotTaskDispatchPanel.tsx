@@ -7,7 +7,7 @@ import { useCodexColors, useCodexFonts } from "./tokens.ts";
 import { formatTaskActionLabel } from "./bot-task-view.ts";
 
 function targetLabel(t: BotTaskTargetView) {
-  return `${t.hostId} · ${t.projectId} · ${t.versionFamily} · 工作区 ${t.workspaceId}\n${t.sessionId ? `接续 ${t.sessionId}` : "新建会话"} · ${t.title}`;
+  return `电脑 ${t.hostId} · 项目 ${t.projectId} · 版本 ${t.versionFamily}\n工作区 ${t.workspaceId}\n${t.sessionId ? `接续 ${t.sessionId}` : "新建会话"} · ${t.title}`;
 }
 
 export function BotTaskDispatchPanel({ store }: { store: BotStore }) {
@@ -67,7 +67,7 @@ export function BotTaskDispatchPanel({ store }: { store: BotStore }) {
           {evidence.deniedActions.length ? <Hint>禁止动作 {evidence.deniedActions.map(formatTaskActionLabel).join("、")}</Hint> : null}
           {!preview ? <ActionButton label="生成授权预览" disabled={busy || evidence.deniedActions.includes("inspect")}
             onPress={() => void dispatch.run(state, "prepare")} /> : <>
-            <Hint>任务 {preview.taskId} · 授权后仍需单独发送</Hint>
+            <Hint>任务 {preview.taskId} · 共 {evidence.items.length} 条原文 · {authorized ? "已授权，等待本人发送" : "授权后仍需单独发送"}</Hint>
             {authorized ? <ActionButton label="发送到上述电脑" variant="primary" disabled={busy} onPress={() => void dispatch.run(state, "send")} /> : <>
               <ActionButton label="已核对完整原文、目标和有效期，确认授权" disabled={busy} onPress={() => void dispatch.run(state, "allow")} />
               <ActionButton label="拒绝授权，不投递" variant="danger" disabled={busy} onPress={() => void dispatch.run(state, "deny")} />

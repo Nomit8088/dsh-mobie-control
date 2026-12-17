@@ -334,6 +334,8 @@ export function createBotRuntimeServer(options) {
             return platformSyncRef.issueDshLease(body, signal);
         },
     }) : undefined;
+    if (dshDispatch)
+        ledger.personal.attach(dshDispatch);
     let engineRef = null;
     const spaceRuntime = spacesOn ? new BotSpaceRuntime({
         admission,
@@ -716,10 +718,13 @@ export function createBotRuntimeServer(options) {
             if (platformSyncRef && options.platformSync?.autoStart !== false) {
                 platformSyncRef.start();
             }
+            if (dshDispatch)
+                ledger.personal.start();
             return listening;
         },
         async stop() {
             unsubscribeComputerBridgeEngine?.();
+            await ledger.personal.close();
             dshDispatch?.close();
             await dshRelay?.close();
             modelCatalog.stop();

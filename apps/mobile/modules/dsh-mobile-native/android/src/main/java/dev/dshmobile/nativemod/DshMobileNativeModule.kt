@@ -1249,6 +1249,15 @@ class DshMobileNativeModule : Module() {
       }
     }
 
+    AsyncFunction("commitDispatchLocks") { oldRaw: String?, oldGuard: String?, raw: String, digest: String, promise: Promise ->
+      try {
+        platformSecureStore.commitDispatchLocks(oldRaw, oldGuard, raw, digest)
+        promise.resolve(null)
+      } catch (error: Throwable) {
+        promise.rejectNative(error)
+      }
+    }
+
     AsyncFunction("platformSecureSet") { key: String, value: String, promise: Promise ->
       try {
         platformSecureStore.set(key, value)

@@ -6,6 +6,7 @@
  */
 
 export interface KeyValueStore {
+  commitDispatchLocks?(oldRaw: string | null, oldGuard: string | null, raw: string, digest: string): Promise<void>;
   get(key: string): Promise<string | null>;
   set(key: string, value: string): Promise<void>;
   delete(key: string): Promise<void>;

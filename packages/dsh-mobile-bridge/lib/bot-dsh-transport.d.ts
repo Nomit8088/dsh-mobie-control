@@ -39,6 +39,8 @@ export interface BotDshRequestScope {
     readonly connectionId: string;
     readonly accountId: string;
     readonly nodeId: string;
+    readonly hostId?: string;
+    readonly grantEpoch?: number;
     authorize(): void;
     /** Trusted wall clock from the admission gate's time anchor (throws fail-closed when untrusted). */
     trustedNow?(): number;

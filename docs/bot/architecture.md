@@ -1,5 +1,11 @@
 # 独立 Bot 运行时与双轨权限模型架构设计
 
+## 个人工作台调度
+
+[个人调度工具](../../packages/bot-runtime/src/capabilities/personal.ts)仅供交互私聊使用。Bot 按明确指示、项目和版本、上下文连续性检查已授权主机、工作区及现有会话。候选不明时询问。一般事务可用已登记的默认工作区，新任务开独立会话，继续任务沿用原会话。工具只投递当前本人文字原文，按回合预留首发意图。已尝试创建而回执丢失时，先核对目标主机已有会话。
+
+[节点队列](../../packages/bot-runtime/src/personal-queue.ts)保留独立的发送意图和修订号。正常完成且原生待发为空才接续。等待人处理、停止、失败、授权失效、主机不可用、写入冲突和结果未知均阻断继续投递。个人工作台与下述受管任务分开，详见[线协议](../shared/protocol.md#个人工作台队列)。
+
 本文记录独立 Bot 运行时、工作台与 Bot 的权限模型，以及各阶段实现与验收。M0–M4 落地 `/bot/v1` 线协议、`ledger.sqlite`、只读隔离浏览器、Gateway 双轨控制面及零正文推送，并在 Android 提供双形态首页和免 Tailnet 的 Bot 会话。M4.5 增加个人 Bot 自建，账号级治理随后在 Gateway v16 引入。Gateway schema 19 引入多人协作群（见 [§16](#16-phase-4b-多人协作群)）。Phase 2 在 Phase 1 基线 `200f7ab` 上接入应用连接器和无人值守只读能力。Phase 3 在 `2c982d9` 上接入 Bot 调度 DSH 主机（见 [§14](#14-phase-3bot-调度-dsh-开发主机)）。真实环境验收见[功能现状](../shared/feature-matrix.md#phase-3-验收状态)。[系统架构](../shared/architecture.md) · [公网平台协议](../shared/platform.md) · [安全与权限](../shared/security.md)
 
 [受管任务](../shared/protocol.md#受管任务协议)使用独立的私聊状态和短租约。节点任务记录保存来源标识与摘要，按原账号、Bot、话题从 Mastra 回读本人消息。模型未挂载受管执行工具。受管命令仅支持 Node.js 主线程，查询中断后由本人主动核对原命令。直接追加和明确重新确认的区别见[权限与恢复边界](../shared/security.md)。

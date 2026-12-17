@@ -15,7 +15,29 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 const ENTRY = new URL("../src/index.ts", import.meta.url).href;
+
+function profile(t, version = '0.3.0-rc.3', name = '@deepseek-ai/dsh') {
+  const root = mkdtempSync(join(tmpdir(), 'bridge-entry-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const installAnchor = join(root, 'package.json');
+  writeFileSync(installAnchor, JSON.stringify({ name, version }));
+  return key => key === 'profileContext' ? { installAnchor } : undefined;
+}
+
+test('direct load rejects absent, foreign and unsupported hosts despite configured dshVersion', async t => {
+  const { Bridge } = await import('../src/bridge.ts');
+  const { apply } = await import(ENTRY);
+  const start = t.mock.method(Bridge.prototype, 'start', async () => {});
+  for (const get of [() => undefined, profile(t, '0.2.2-rc.4'), profile(t, '0.3.0-rc.3+local'), profile(t, '0.3.0-rc.3', 'other')]) {
+    await assert.rejects(apply({ get }, { dshVersion: '0.3.0-rc.3' }), /unsupported DSH host/);
+  }
+  assert.equal(start.mock.callCount(), 0);
+});
 
 test("apply returns the async cleanup Cordis collects, without a dispose event listener", async (t) => {
   const { Bridge } = await import(new URL("../src/bridge.ts", import.meta.url).href);
@@ -23,7 +45,10 @@ test("apply returns the async cleanup Cordis collects, without a dispose event l
   const calls = [];
   t.mock.method(Bridge.prototype, "start", async function () { calls.push("started"); });
   t.mock.method(Bridge.prototype, "stop", async function () { await Promise.resolve(); calls.push("stopped"); });
-  const dispose = await apply({ sessionController: {}, get() {}, on() { throw new Error("dispose is not a lifecycle event"); } });
+  const fs = (await import('node:fs')).default;
+  const original = fs.realpathSync;
+  const dispose = await apply({ sessionController: {}, get: profile(t), on() { throw new Error("dispose is not a lifecycle event"); } });
+  assert.equal(fs.realpathSync, original);
   assert.deepEqual(calls, ["started"]);
   assert.equal(typeof dispose, "function");
   await dispose();
@@ -37,7 +62,7 @@ test("apply closes partial startup and propagates the failure to Cordis", async 
   let stopped = false;
   t.mock.method(Bridge.prototype, "start", async function () { throw failure; });
   t.mock.method(Bridge.prototype, "stop", async function () { stopped = true; });
-  await assert.rejects(apply({ sessionController: {}, get() {} }), (error) => error === failure);
+  await assert.rejects(apply({ sessionController: {}, get: profile(t) }), (error) => error === failure);
   assert.equal(stopped, true);
 });
 

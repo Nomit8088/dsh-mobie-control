@@ -536,6 +536,7 @@ export interface DshMobileNativeApi {
   // ---- platform secure store (contracts/storage.ts KeyValueStore, phase C item 16) -----
   /** Android Keystore AES-GCM + AtomicFile store; durable on resolve, failures always reject. */
   platformSecureGet(key: string): Promise<string | null>;
+  commitDispatchLocks(oldRaw: string | null, oldGuard: string | null, raw: string, digest: string): Promise<void>;
   platformSecureSet(key: string, value: string): Promise<void>;
   platformSecureDelete(key: string): Promise<void>;
   platformSecureKeys(prefix: string): Promise<string[]>;

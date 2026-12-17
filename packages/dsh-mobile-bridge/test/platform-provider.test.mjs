@@ -10,6 +10,26 @@ import * as row from '../src/platform-provider.ts';
 import { PlatformPlane } from '../src/platform-plane.ts';
 
 const runtimeRoot = process.env.DSH_PHASE_A_RUNTIME_ROOT;
+
+test('bridge targets the audited DSH and Node versions', async () => {
+  const { engines } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(engines.dsh, '0.3.0-rc.3');
+  assert.equal(engines.node, '^24.22.3 || >=26.13.1');
+});
+
+test('only the exact DSH target reaches Cordis verification and missing Cordis never grants identity', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-version-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const version of ['0.3.0-rc.3', '0.2.2-rc.4', '0.3.0-rc.2', '0.3.0-rc.30', '0.3.0', '0.3.0-rc.3+local']) {
+    await writeFile(join(root, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version }));
+    const warnings = [];
+    const cleanup = await row.apply({ reflect: { _getImpl: () => ({}) }, logger: { warn: msg => warnings.push(msg) },
+      provide: () => assert.fail('unexpected identity') }, { root, runtimeRoot: root });
+    await cleanup();
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], version === '0.3.0-rc.3' ? /ENOENT.*cordis/ : /unsupported dsh/, version);
+  }
+});
 test('a claimed capability or serialized identity cannot bind', async () => {
   const {publicKey} = await generateEd25519Identity();
   await assert.rejects(row.bindPlatformProvider({ reader: {get: () => ({verified:true})}, hostId: await deriveHostId(publicKey),

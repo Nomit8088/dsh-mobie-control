@@ -82,6 +82,14 @@ export function createMemoryStore() {
   return {
     map,
     async get(key) { return map.has(key) ? map.get(key) : null; },
+    async commitDispatchLocks(oldRaw, oldGuard, raw, digest) {
+      const key='bot.dispatch.locks.v1', guard='bot.dispatch.locks.guard.v1';
+      if ((await this.get(key)) !== oldRaw || (await this.get(guard)) !== oldGuard) throw Error('stale');
+      // Simulate interrupted persistence for the existing fault-injection tests.
+      await this.set(guard,`writing:${digest}`);
+      await this.set(key,raw);
+      await this.set(guard,digest);
+    },
     async set(key, value) { map.set(key, value); },
     async delete(key) { map.delete(key); },
   };

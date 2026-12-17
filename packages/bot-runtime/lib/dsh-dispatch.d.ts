@@ -1,4 +1,4 @@
-import { type BotDshConnectionRequest, type BotDshConnectionView, type BotDshDispatchReceipt, type BotDshHostSummary, type BotDshLeaseRequest, type BotTaskMethod, type PlatformSigned } from "@dsh-mobile/protocol";
+import { type PersonalHostRequest, type PersonalHostReply, type BotDshConnectionRequest, type BotDshConnectionView, type BotDshDispatchReceipt, type BotDshHostSummary, type BotDshLeaseRequest, type BotTaskMethod, type PlatformSigned } from "@dsh-mobile/protocol";
 import { type BotAdmissionController, type BotSessionActor, type Ed25519KeyPair } from "./admission.ts";
 import type { DshDialer } from "./dsh-transport.ts";
 import type { BotLedger } from "./ledger.ts";
@@ -111,6 +111,8 @@ export declare class BotDshDispatch {
     matchesAuthorizedTarget(session: BotSessionActor, target: Pick<TaskCandidate, "hostId" | "grantEpoch" | "switchRevision" | "expiresAt">): boolean;
     private settings;
     private target;
+    personalEpoch(session: BotSessionActor, hostId: string): string;
+    personal(session: BotSessionActor, hostId: string, request: PersonalHostRequest, signal: AbortSignal, expected?: string): Promise<PersonalHostReply>;
     enforcePolicy(): void;
     close(): void;
     status(session: BotSessionActor): {

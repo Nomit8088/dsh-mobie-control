@@ -1,9 +1,11 @@
 import { randomBytes, sign } from "node:crypto";
 import {
+  BOT_CAP_PERSONAL, parsePersonalHostRequest, parsePersonalHostReply, type PersonalHostRequest, type PersonalHostReply,
   BotError, botDshProofSigningBytes, parseBotDshChallenge, platformCanonicalJson, b64urlDecode,
   type BotDshConnectionRequest, type BotDshConnectionView, type BotDshDispatchReceipt, type BotDshHostSummary,
   type BotDshLeaseRequest, type BotDshMethod, type BotDshOffer, type BotTaskMethod, type PlatformSigned,
 } from "@dsh-mobile/protocol";
+import { isPersonalQueueActor } from './personal-queue.ts';
 import { nodeSha256Hex, nodeVerifyEd25519, type BotAdmissionController, type BotSessionActor, type Ed25519KeyPair } from "./admission.ts";
 import type { DshDialer, DshSocket } from "./dsh-transport.ts";
 import type { BotLedger } from "./ledger.ts";
@@ -17,7 +19,7 @@ const SETUP_MS = 6_000;
 const RPC_MS = 8_000;
 const PROBE_CONCURRENCY = 12;
 const PROBE_CACHE_MS = 4_000;
-const WRITE_METHODS = new Set<BotDshMethod>(["session/create", "session/send", "session/stop"]);
+const WRITE_METHODS = new Set<BotDshMethod>(["session/create", "session/send", "session/stop", "personal/control"]);
 
 type Row = Record<string, unknown>;
 const row = (value: unknown): Row => value && typeof value === "object" && !Array.isArray(value) ? value as Row : {};
@@ -164,9 +166,9 @@ export class BotDshDispatch {
     return result;
   }
 
-  private hosts(session: BotSessionActor): readonly BotDshHostSummary[] {
+  private hosts(session: BotSessionActor, queue = false): readonly BotDshHostSummary[] {
     if (session.context.dshDispatch !== true || session.scope.permissions.dshDispatch !== true) throw new BotError("permission/denied");
-    const access = this.options.admission.checkRuntimeAccess(session);
+    const access = queue ? this.options.admission.checkPersonalQueueAccess(session) : this.options.admission.checkRuntimeAccess(session);
     if (!access.allowed) throw new BotError(access.code);
     const account = this.options.admission.getAccountPolicy(access.policy, session.accountId);
     if (account?.status !== "enabled" || account.permissions.dshDispatch !== true) throw new BotError("permission/denied");
@@ -249,14 +251,59 @@ export class BotDshDispatch {
     return this.options.ledger.getDshDispatchSettings(session.botId, session.accountId);
   }
 
-  private target(session: BotSessionActor, hostId: string, revision?: number): BotDshHostSummary {
-    const host = this.hosts(session).find(item => item.hostId === hostId);
+  private target(session: BotSessionActor, hostId: string, revision?: number, queue = false): BotDshHostSummary {
+    const host = this.hosts(session, queue).find(item => item.hostId === hostId);
     if (!host) throw new BotError("permission/denied");
     if (revision !== undefined) {
       const settings = this.settings(session);
       if (!settings.enabled || settings.revision !== revision) throw new BotError("dsh/target-changed");
     }
     return host;
+  }
+
+  personalEpoch(session: BotSessionActor, hostId: string): string {
+    if (session.groupScope || !session.context.personal || !session.context.negotiatedCaps.includes(BOT_CAP_PERSONAL)) {
+      throw new BotError("permission/denied");
+    }
+    const revision = this.settings(session).revision;
+    const host = this.target(session, hostId, revision, isPersonalQueueActor(session, hostId));
+    return taskHash([session.accountId, session.botId, session.nodeId, hostId, revision, host.grantEpoch,
+      host.tailnetEndpoint, host.tlsSpkiSha256B64]);
+  }
+
+  async personal(session: BotSessionActor, hostId: string, request: PersonalHostRequest, signal: AbortSignal,
+    expected?: string): Promise<PersonalHostReply> {
+    const queue = isPersonalQueueActor(session);
+    if (queue && (!isPersonalQueueActor(session, hostId, request, expected)
+      || !['observe', 'send'].includes(request.action))) throw new BotError('permission/denied');
+    const args = parsePersonalHostRequest(request);
+    if (!args || args.botId !== session.botId || (args.action === "observe" && args.view && args.view.hostId !== hostId)) {
+      throw new BotError("permission/denied");
+    }
+    const epoch = this.personalEpoch(session, hostId);
+    if (expected !== undefined && expected !== epoch) throw new BotError("dsh/target-changed");
+    const revision = this.settings(session).revision;
+    return this.withHost(session, this.target(session, hostId, revision, queue), revision, signal, async client => {
+      const reply = parsePersonalHostReply(await client.request("personal/control", args));
+      if (!reply || this.personalEpoch(session, hostId) !== epoch) throw new BotError("dsh/result-unknown");
+      switch (args.action) {
+        case "discover":
+          if ("personal" in reply) return reply;
+          break;
+        case "observe":
+          if ("observation" in reply && (!reply.command || (reply.command.request.hostId === hostId &&
+              reply.command.request.sessionId === args.sessionId))) return reply;
+          break;
+        case "open":
+          if ("workspaceId" in reply && reply.workspaceId === args.workspaceId && reply.sessionId) return reply;
+          break;
+        case "workspace":
+          if ("workspaceId" in reply && !reply.sessionId) return reply;
+          break;
+        default: if ("accepted" in reply) return reply;
+      }
+      throw new BotError("dsh/result-unknown");
+    }, queue);
   }
 
   enforcePolicy(): void {
@@ -317,9 +364,9 @@ export class BotDshDispatch {
   }
 
   private async withHost<T>(session: BotSessionActor, host: BotDshHostSummary, revision: number | undefined,
-    parent: AbortSignal, run: (client: DshClient) => Promise<T>): Promise<T> {
+    parent: AbortSignal, run: (client: DshClient) => Promise<T>, queue = false): Promise<T> {
     const authorize = () => {
-      const current = this.target(session, host.hostId, revision);
+      const current = this.target(session, host.hostId, revision, queue);
       if (current.grantEpoch !== host.grantEpoch || current.tailnetEndpoint !== host.tailnetEndpoint
           || current.tlsSpkiSha256B64 !== host.tlsSpkiSha256B64) throw new BotError("dsh/target-changed");
     };

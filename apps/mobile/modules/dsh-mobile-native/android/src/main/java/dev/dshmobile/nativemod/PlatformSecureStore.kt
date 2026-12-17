@@ -4,6 +4,10 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
+import android.system.Os
+import android.system.OsConstants
+import java.io.RandomAccessFile
+import java.security.MessageDigest
 import org.json.JSONObject
 import java.io.File
 import java.security.KeyStore
@@ -43,35 +47,91 @@ internal class PlatformSecureStore(
   fileName: String = "dsh-mobile-platform-secrets.json",
 ) {
   private val file = AtomicFile(File(context.applicationContext.noBackupFilesDir, fileName))
-  private val lock = Any()
+  private val mutexFile = File(file.baseFile.path + ".lock")
+  private val witness = AtomicFile(File(file.baseFile.path + ".dispatch"))
+
+  // All users of this encrypted map participate, including credential and notification writes.
+  private inline fun <T> exclusive(block: () -> T): T = synchronized(processLock) {
+    RandomAccessFile(mutexFile, "rw").use { handle ->
+      handle.channel.lock().use { block() }
+    }
+  }
+
+  private fun sha256(raw: String): String = MessageDigest.getInstance("SHA-256")
+    .digest(raw.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+
+  private fun syncDirectory() {
+    val fd = Os.open(file.baseFile.parent!!, OsConstants.O_RDONLY or OsConstants.O_DIRECTORY, 0)
+    try { Os.fsync(fd) } finally { Os.close(fd) }
+  }
+
+  private fun checkWitness(records: Map<String,String>) {
+    val raw = records[LOCKS]?.let(::decrypt)
+    val guard = records[GUARD]?.let(::decrypt)
+    check((raw == null && guard == null) || (raw != null && sha256(raw) == guard))
+    if (records.containsKey(WITNESS) || witness.baseFile.exists() || File(witness.baseFile.path + ".bak").exists()) {
+      check(guard != null && witness.openRead().use { it.readBytes().decodeToString() } == guard)
+    }
+  }
+
+  fun commitDispatchLocks(oldRaw: String?, oldGuard: String?, raw: String, digest: String) = exclusive {
+    val records = readRecords()
+    checkWitness(records)
+    check(records[LOCKS]?.let(::decrypt) == oldRaw && records[GUARD]?.let(::decrypt) == oldGuard)
+    check(raw.length <= 8192 * 192 && sha256(raw) == digest)
+    records[LOCKS] = encrypt(raw)
+    records[GUARD] = encrypt(digest)
+    records[WITNESS] = encrypt("v1")
+    // A crash between the independent witness and the atomic pair freezes the next open.
+    val stream = witness.startWrite()
+    try {
+      stream.write(digest.toByteArray(Charsets.UTF_8))
+      stream.fd.sync()
+      witness.finishWrite(stream)
+    } catch (error: Throwable) {
+      witness.failWrite(stream)
+      throw error
+    }
+    syncDirectory()
+    check(witness.openRead().use { it.readBytes().decodeToString() } == digest)
+    writeRecords(records)
+    syncDirectory()
+    val committed = readRecords()
+    check(committed == records)
+    checkWitness(committed)
+  }
   private val random = SecureRandom()
 
-  fun get(logicalKey: String): String? = synchronized(lock) {
+  fun get(logicalKey: String): String? = exclusive {
     validateKey(logicalKey)
-    val record = readRecords()[logicalKey] ?: return null
+    val records = readRecords()
+    if (logicalKey == LOCKS || logicalKey == GUARD) checkWitness(records)
+    val record = records[logicalKey] ?: return@exclusive null
     decrypt(record)
   }
 
-  fun set(logicalKey: String, value: String) = synchronized(lock) {
+  fun set(logicalKey: String, value: String) = exclusive {
     validateKey(logicalKey)
     val records = readRecords()
+    check(logicalKey != LOCKS && logicalKey != GUARD)
     records[logicalKey] = encrypt(value)
     writeRecords(records)
   }
 
-  fun delete(logicalKey: String) = synchronized(lock) {
+  fun delete(logicalKey: String) = exclusive {
     validateKey(logicalKey)
     val records = readRecords()
-    if (records.remove(logicalKey) == null) return
+    check(logicalKey != LOCKS && logicalKey != GUARD)
+    if (records.remove(logicalKey) == null) return@exclusive
     writeRecords(records)
   }
 
-  fun keys(prefix: String = ""): List<String> = synchronized(lock) {
+  fun keys(prefix: String = ""): List<String> = exclusive {
     readRecords().keys.filter { it.startsWith(prefix) }.sorted()
   }
 
   private fun validateKey(logicalKey: String) {
-    if (logicalKey.isBlank() || logicalKey.length > 200) {
+    if (logicalKey == WITNESS || logicalKey.isBlank() || logicalKey.length > 200) {
       throw PlatformSecureStoreException(PlatformSecureStoreException.INVALID_KEY, "invalid platform storage key")
     }
   }
@@ -120,13 +180,13 @@ internal class PlatformSecureStore(
   }
 
   private fun readRecords(): LinkedHashMap<String, String> {
-    if (!file.baseFile.exists()) return LinkedHashMap()
+    if (!file.baseFile.exists() && !File(file.baseFile.path + ".bak").exists()) return LinkedHashMap()
     val bytes = try {
       file.openRead().use { it.readBytes() }
     } catch (_: Throwable) {
       throw PlatformSecureStoreException(PlatformSecureStoreException.READ_FAILED, "cannot read platform store")
     }
-    if (bytes.isEmpty()) return LinkedHashMap()
+    if (bytes.isEmpty()) throw PlatformSecureStoreException(PlatformSecureStoreException.READ_FAILED, "empty platform store")
     val json = try {
       JSONObject(String(bytes, Charsets.UTF_8))
     } catch (_: Throwable) {
@@ -147,6 +207,7 @@ internal class PlatformSecureStore(
     val stream = file.startWrite()
     try {
       stream.write(json.toString().toByteArray(Charsets.UTF_8))
+      stream.fd.sync()
       // Commit point: only after this returns is the value truly durable.
       file.finishWrite(stream)
     } catch (error: Throwable) {
@@ -156,6 +217,10 @@ internal class PlatformSecureStore(
   }
 
   companion object {
+    private val processLock = Any()
+    private const val WITNESS = "bot.dispatch.locks.witness.v1"
+    private const val LOCKS = "bot.dispatch.locks.v1"
+    private const val GUARD = "bot.dispatch.locks.guard.v1"
     @Volatile private var instance: PlatformSecureStore? = null
 
     fun get(context: Context): PlatformSecureStore = instance ?: synchronized(this) {

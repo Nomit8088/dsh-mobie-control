@@ -1,5 +1,9 @@
 # 模块兼容与依赖规则
 
+## 个人工作台兼容性
+
+个人模式限 DSH `0.3.0-rc.3`，需配套 Bridge、Bot 节点与 App。缺少协商位时隐藏入口。旧通道不会自动获得新权限，个人操作失败后禁止切回旧写方法。Web 面板依赖主机提供所有者专用的 `connection.fetch` 路由。升级或回退前暂停队列、核对已尝试的消息及新会话，并在停写状态下一致备份节点账本和宿主 `personal-host.sqlite`。旧版无法消费个人队列。保留独立去重证据，避免单边回滚后重复派发。
+
 ## 任务证据升级与回退
 
 队列清理收紧后，额外内容块、重复入队或位置变化会保留待核输入。回退旧版前冻结相关自动路径并核清队列，避免误删。文件记录核对只供内部诊断，不新增线协议、表或授权。
@@ -75,7 +79,7 @@ P1-G 不改 schema、线格式和能力位，只放宽 Gateway 对当前 `applie
 
 P1-H [个人技能库模式](protocol.md#个人技能库模式)不改 schema、包格式、清单字段、签名用途和 `plan/download/report`。Gateway（`CETUS_SKILL_LIBRARY`）与 Bridge（`platformSkillLibrary`）默认都关闭，关闭时与 P1-G 相同。新增内容都靠协商出现：`x-cetus-skill-library` 请求头不在签名范围内，旧 Gateway 忽略它；`library` 通道、`kind` 和节点 `inventory` 在旧 Gateway 或未开启时按未知路径处理（挑战申请返回 400，直接请求返回 404，都不带资源头），Bridge 据此显示「Gateway 不支持」并保留原有上传与拉取；`list` 的 `library: true` 只在请求带头时返回；`bot/v1/managed-skills-dispatch` 只对协商了它的 App 连接返回 Bot 状态行，旧 App 列表不变。旧节点对新 Gateway 照常拉取，不调用 `inventory`。新节点对旧 Gateway 每轮多一次失败的 `inventory` 请求，状态记为未知。开启库模式要求 Gateway 与 Bridge 同批升级，Bot 节点和 App 可以晚升。库模式下 Bridge 不注册受管提供者，改为写本人用户技能根，这是有意放开的边界，见[安全模型](security.md#skill-资源授权)。回退时先关闭两端开关，用户根中的文件和 Bridge 私有备份保留，关闭开关不会改变 Gateway 数据版本。包格式新增顶层 `README.md` 与 `agents/`、`assets/` 目录：含这些文件的发布只能由当前 Bridge 与 Bot 节点安装，旧消费端会回报 `invalid-bundle` 并保留上一版，因此 Bot 节点需同批升级。技能描述上限从 320 放宽到 1024 个字符，描述超过 320 的发布同样只能由当前消费端安装，旧 App 的 Gateway 技能列表遇到这类项会整页判为格式无效；Bot 帧仍限 320，节点截取后下发。库模式下允许内容含本机路径的包只发给电脑，Bot 节点和非库模式 Bridge 会拒收。
 
-Bridge 声明 DSH `>=0.2.1-rc.2 <0.3.0`。升级宿主时按[宿主实现事实](implementation-facts.md)与[平台准入](platform.md#生产准入与验收)检查实际服务、已加载产物和物理历史域。平台固定 owner 的 provider 适配按具体版本和运行产物验证，见[Bridge 开发](../bridge/development.md)。
+Bridge 声明 DSH `0.3.0-rc.3`（精确预发行版，Node `^24.22.3 || >=26.13.1`）。升级宿主时按[宿主实现事实](implementation-facts.md)与[平台准入](platform.md#生产准入与验收)检查实际服务、已加载产物和物理历史域。平台固定 owner 的 provider 适配按具体版本和运行产物验证，见[Bridge 开发](../bridge/development.md)。
 
 | 能力 | 缺失时的行为 |
 | --- | --- |

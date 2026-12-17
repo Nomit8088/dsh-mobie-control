@@ -1592,7 +1592,7 @@ export class MastraEngine {
                 Object.assign(assembled, (await loadingUserMcp).tools);
                 signal.throwIfAborted();
             }
-            for (const tool of ["bot_dsh_read", "bot_dsh_dispatch", "bot_dsh_stop", "bot_dsh_environments"])
+            for (const tool of ["bot_dsh_read", "bot_dsh_dispatch", "bot_dsh_stop", "bot_dsh_environments", "bot_dsh_personal"])
                 delete assembled[tool];
             if (!unattended && dshTools && (!gate || gate.dshHosts.size > 0)) {
                 Object.assign(assembled, gate ? restrictDshTools(dshTools, gate) : dshTools);
@@ -2031,6 +2031,7 @@ export class MastraEngine {
             const dsh = dshService && dshSession && dshSession.botId === scope.botId && dshSession.accountId === scope.accountId
                 && scope.permissions.dshDispatch === true && dshService.usable(dshSession)
                 ? createDshDispatchTools({ service: dshService, session: dshSession, signal: turnController.signal,
+                    ...(!groupContext && !attachments?.length ? { original: { ledger: this.#ledger, turnId, text } } : {}),
                     consumeApproval: (tool, callId, args, binding) => {
                         if (dshDispatches.length >= BOT_DSH_MAX_RECEIPTS_PER_TURN && tool === "bot_dsh_dispatch")
                             throw new BotError("capability/unavailable");

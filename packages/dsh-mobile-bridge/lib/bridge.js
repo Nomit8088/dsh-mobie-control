@@ -7,7 +7,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { mkdir } from "node:fs/promises";
 import { parsePublicPlatformOrigin, BRIDGE_CAPABILITIES, CAP_ATTACHMENT, CAP_DEVICE, CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE, CAP_PENDING_INTERACTION_KEY, CAP_SESSION_QUEUE, DEFAULT_LIMITS, DEFAULT_SNAPSHOT_MAX_BYTES } from "@dsh-mobile/protocol";
-import { BridgeError, toWireError } from "@dsh-mobile/protocol";
+import { BridgeError, parsePersonalHostRequest, toWireError } from "@dsh-mobile/protocol";
+import { PersonalHost } from "./personal-host.js";
 import { BOT_TASK_EXPORT_CHUNK_BYTES, isBotTaskReadMethod } from "@dsh-mobile/protocol";
 import { BOT_DSH_METHODS, isTailnetHost, makeResError, makeResOk, platformCanonicalJson } from "@dsh-mobile/protocol";
 import { CAP_NAS, NAS_LIMITS, parseNasTarget, parseNasReadRequest } from "@dsh-mobile/protocol";
@@ -173,6 +174,16 @@ function botDshHistory(records) {
         return [{ type: "event", event: { type, seq, time, data: projected },
                 ...(truncated === undefined ? {} : { truncated }), ...(originalBytes === undefined ? {} : { originalBytes }) }];
     });
+}
+/** Use the same scoped contribution as dsh web. Never log an entry or forward it to another origin. */
+export function ownerEntry(ctx, server, origin) {
+    const entries = [];
+    ctx.emit(server, "webserver/entry-url", origin, entries);
+    const selected = entries.filter(entry => entry.label === "dsh web" && entry.open === true);
+    if (selected.length !== 1 || new URL(selected[0].url).origin !== new URL(origin).origin) {
+        throw new BridgeError("interaction/unavailable");
+    }
+    return selected[0].url;
 }
 export class Bridge {
     sessionAttachments;
@@ -567,14 +578,13 @@ export class Bridge {
         // Capture the injected services while this plugin activation owns them.
         // Asynchronous owner callbacks must not resolve an inactive context.
         const webServer = this.ctx.webServer;
-        const connection = this.ctx.connection;
         const pendingSource = this.optionalService("typertGateway");
         const freshness = typeof pendingSource?.getPendingRemoteEvents === "function" && typeof this.ctx.on === "function"
             ? new PendingFreshness(pendingSource, (event, handler, prepend) => this.ctx.on(event, handler, prepend)) : undefined;
         this.pendingFreshness = freshness;
         const owner = new OwnerEventClient({
             getOrigin: () => webServer.getOrigin(),
-            authenticatedUrl: (baseUrl) => connection.authenticatedUrl(baseUrl),
+            authenticatedUrl: (baseUrl) => ownerEntry(this.ctx, webServer, baseUrl),
             log: (level, message) => this.log(level, message),
         }, {
             beforeStreamOpen: () => freshness?.beforeOpen(),
@@ -1461,6 +1471,31 @@ export class Bridge {
             entry?.context?.close();
         }
     }
+    personalHost;
+    personalAuthorized(scope, botId) {
+        const config = this.config.personalBot;
+        const plane = this.platformPlane;
+        if (this.stopped || this.taskModeActive || !plane?.businessAvailable || !config || config.hostApprovalRequired !== true
+            || !config.projectRoot || !config.worktreeRoot || !botId || config.botId !== botId || this.hostId !== config.hostId
+            || scope !== JSON.stringify([config.accountId, config.nodeId, config.hostId, config.grantEpoch]))
+            return false;
+        try {
+            const time = plane.time();
+            if (!time.trusted || !plane.authority.isLoaded || plane.authority.unavailable !== undefined
+                || plane.authority.current.pendingRestrictionRevision !== undefined || plane.trust.isHalted())
+                return false;
+            const policy = plane.authority.effectivePolicy();
+            return !!policy && policy.hostId === this.hostId && policy.hostStatus === 'enabled' && policy.hostApproval === 'approved'
+                && policy.issuedAt <= time.now && time.now < policy.expiresAt && policy.mode === 'exclusive'
+                && policy.exclusiveOwnerAccountId === config.accountId
+                && policy.members.some(m => m.accountId === config.accountId && m.status === 'enabled')
+                && policy.botHostGrants?.some(g => g.accountId === config.accountId && g.nodeId === config.nodeId
+                    && g.grantEpoch === config.grantEpoch) === true;
+        }
+        catch {
+            return false;
+        }
+    }
     async handleBotDshRequest(scope, frame) {
         if (this.taskModeActive || scope.taskLease)
             throw new BridgeError("permission/denied");
@@ -1473,7 +1508,49 @@ export class Bridge {
         const listScope = { key: scope.connectionId, connectionId: scope.connectionId, authorizationRevision: 0,
             canRead: () => true, authorize: scope.authorize };
         let value;
+        if (this.config.personalBot && ['session/create', 'session/send', 'session/stop'].includes(method)) {
+            throw new BridgeError('permission/denied');
+        }
         switch (method) {
+            case 'personal/control': {
+                const request = parsePersonalHostRequest(args);
+                const grant = this.config.personalBot;
+                if (!request || !grant)
+                    throw new BridgeError('permission/denied');
+                const identity = JSON.stringify([scope.accountId, scope.nodeId, scope.hostId, scope.grantEpoch]);
+                const authorize = () => {
+                    scope.authorize();
+                    if (!this.personalAuthorized(identity, request.botId))
+                        throw new BridgeError('permission/denied');
+                };
+                authorize();
+                if (request.action === 'discover') {
+                    const workspaces = this.requireWorkspaces();
+                    const { defaultWorkspaceId } = workspaces.list([]);
+                    value = defaultWorkspaceId && workspaces.pathFor(defaultWorkspaceId) ? { personal: true, defaultWorkspaceId } : { personal: true };
+                    break;
+                }
+                value = await botDshWrite(async () => {
+                    const host = this.personalHost ??= new PersonalHost(this.dataDir);
+                    return host.control(identity, grant, request, {
+                        sessions, controller: this.ctx.sessionController, workspaces: this.requireWorkspaces(), authorize,
+                        agent: id => this.optionalService('agents')?.get(id),
+                        pending: id => this.requirePending().botSnapshot().items.some(item => item.sessionId === id),
+                        flush: session => this.optionalService('sessions')?.flush?.(session),
+                        approval: session => {
+                            const presets = this.optionalService('permissionPresets');
+                            const mode = presets?.current(session);
+                            if (!presets || (mode !== 'read-only' && mode !== 'workspace-write'))
+                                return false;
+                            const spec = presets.resolve(mode);
+                            return spec.sandbox === mode && spec.approval === 'ask'
+                                && typeof this.optionalService('approval')?.request === 'function';
+                        },
+                    });
+                });
+                authorize();
+                break;
+            }
             case "workspace/list": {
                 botDshArgs(args);
                 const workspaces = this.requireWorkspaces();
@@ -2764,6 +2841,7 @@ export class Bridge {
         if (this.stopped)
             return;
         this.stopped = true;
+        this.personalHost?.close();
         // C-03 lifecycle: (1) stop admission FIRST — from this instant no new
         // platform business may start and every publication fence denies, so a
         // deferred callback/stream cannot publish after the host starts closing.

@@ -91,6 +91,8 @@ import { BotConfirmationCard } from "../ui/codex/BotConfirmationCard.tsx";
 import { BotMemoryCapsule } from "../ui/codex/BotMemoryCapsule.tsx";
 import { BotReplySources } from "../ui/codex/BotReplySources.tsx";
 import { BotSchedulesSheet } from "../ui/codex/BotSchedulesSheet.tsx";
+import { personalTargets } from "../store/personal-queue.ts";
+import { PersonalSessionSheet } from "../ui/codex/PersonalSessionSheet.tsx";
 import { BotTaskDispatchPanel } from "../ui/codex/BotTaskDispatchPanel.tsx";
 import { knownTaskVersion } from "../store/bot-task-dispatch.ts";
 import { BotTaskCenterOverlay } from "../ui/codex/BotTaskCenterModal.tsx";
@@ -359,6 +361,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const [attachmentSheetOpen, setAttachmentSheetOpen] = useState(false);
   const [modelPickerContext, setModelPickerContext] = useState<BotContextV1 | null>(null);
   const [schedulesOpen, setSchedulesOpen] = useState(false);
+  const [queueContext, setQueueContext] = useState<BotContextV1 | null>(null);
   const [taskCenterOpen, setTaskCenterOpen] = useState(false);
   const [threadsOpen, setThreadsOpen] = useState(false);
   const [memoryScreen, setMemoryScreen] = useState<{ visible: boolean; scope: BotMemoryScope }>({
@@ -685,6 +688,12 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const supportsSpaces = isConnected && spacesSnapshot.supported;
   const spaceThreadId = active?.activeThreadId ?? active?.context?.threadId ?? null;
   const threadSpaceLabel = supportsSpaces ? threadSpaceSubtitle(spacesSnapshot, spaceThreadId) : null;
+  const personalContext = appForeground && active?.context ? botStore?.personalContext() : null;
+  const queueTargets = useMemo(() => personalContext && personalContext === active?.context
+    ? personalTargets(active.messages) : [], [personalContext, active?.context, active?.messages]);
+  useEffect(() => {
+    if (personalContext !== queueContext || !queueTargets.length) setQueueContext(null);
+  }, [personalContext, queueContext, queueTargets.length]);
   const taskInteractionsSupported = supportsBotTaskInteractions(active?.context);
   const taskFilesSupported = supportsBotTaskFiles(active?.context);
   const dispatchContext = active && !revoked ? botStore?.taskDispatchContext() : null;
@@ -1939,6 +1948,8 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         </Pressable>
       ) : null}
 
+      {personalContext && queueTargets.length > 0 && <ActionButton label={`个人会话 · 选择工作区与队列 (${queueTargets.length})`}
+        size="sm" onPress={() => { Keyboard.dismiss(); setQueueContext(personalContext); }} />}
       {taskSummaryBar.visible ? (
         <Pressable
           accessibilityRole="button"
@@ -2137,6 +2148,9 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
       </KeyboardViewport>
       </View>
 
+      {botStore && queueContext && personalContext === queueContext && queueTargets.length > 0 &&
+        <PersonalSessionSheet store={botStore} context={queueContext} targets={queueTargets}
+          onClose={() => setQueueContext(null)} onOpen={onOpenDshReceipt} />}
       <BotTaskCenterOverlay
         visible={taskCenterOpen}
         dispatchPanel={botStore && dispatchContext ? <BotTaskDispatchPanel store={botStore} /> : null}

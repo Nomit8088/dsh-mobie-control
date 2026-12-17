@@ -1066,7 +1066,15 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     try { await (supportsFollow ? business.followSession(current) : business.refreshHistory(current)); }
     finally { if (current()) setRefreshing(false); }
   }, "暂时无法加载会话消息，请重试");
-  const stop = () => run(async () => { await business.stopSession(); return "已请求停止"; }, "未能确认停止请求");
+  const stop = () => run(async () => {
+    const latest = business.getSnapshot();
+    if (AppState.currentState !== "active" || !latest.history || (supportsFollow && !latest.following)
+      || !isTurnRunning(latest, sessionId) || latest.chat?.turnBoundary?.seq !== boundary?.seq) {
+      return "会话状态已变化，请同步后再确认停止";
+    }
+    await business.stopSession();
+    return "已请求停止";
+  }, "未能确认停止请求");
   const loadOlder = () => run(async () => {
     setLoadingOlder(true);
     try { await business.loadOlderHistory(current); }
@@ -1696,6 +1704,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
           <Text style={muted}>{state.files ? `共 ${state.files.length} 个交付文件` : "点击加载交付文件"}</Text>
           <ActionButton label={state.files === null ? "加载列表" : "刷新"} size="sm" disabled={busy} onPress={refreshFiles} />
         </View>
+        <Text style={muted}>按会话交付记录读取电脑上的当前版本。文件可能已变更或移除。</Text>
         {state.filesTruncated && <Text style={text(fonts.tiny, { color: colors.warn })}>仅列出部分交付文件</Text>}
         {state.files?.length === 0 && !state.filesTruncated && <Text style={muted}>没有交付文件</Text>}
         {state.files?.map(({ seq, index, name, inWorkspace, kind, absent }) => {
@@ -1756,6 +1765,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     case "attachments":
       sheetBody = !allowAttachments ? <Text style={muted}>此电脑未开放附件</Text> : busy || !draftReady ?
         <Text accessibilityLiveRegion="polite" style={muted}>{busy ? "正在处理当前操作…" : "正在恢复会话草稿…"}</Text> : <Card style={cardGroup}>
+          <Text style={muted}>上传完成后仍需发送。提交后无法撤回，送达也无法证明模型已读取。</Text>
           <SheetRow title="拍照" icon={<CameraIcon color={colors.text} />} onPress={() => addAttachments(pickFromCamera)} />
           <SheetRow title="从相册选择" icon={<GalleryIcon color={colors.text} />} onPress={() => addAttachments(pickFromLibrary)} />
           <SheetRow title="选择文件" icon={<FileIcon color={colors.text} />} onPress={() => addAttachments(pickFromFiles)} />
@@ -1913,7 +1923,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     avatarStatus === "disconnected" && activeTurn ? "更新已断开 · 上次同步时仍在运行" : SESSION_AVATAR_LABELS[avatarStatus];
   const currentModel = modelView?.settings.model;
   const currentModelOption = modelView?.catalog?.models.find((model) => model.provider === currentModel?.provider && model.model === currentModel.model);
-  const showStop = activeTurn && state.caps.includes("session/stop");
+  const showStop = activeTurn && !!state.history && (!supportsFollow || state.following) && state.caps.includes("session/stop");
   const headerText = <>
     <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.header, { color: colors.text, weight: "600" })}>{title}</Text>
     <View accessibilityLiveRegion="polite" style={{ flexDirection: "row", flexWrap: "wrap", columnGap: metrics.space.xs }}>

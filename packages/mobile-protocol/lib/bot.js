@@ -5,6 +5,7 @@ export * from "./bot-groups.js";
 export * from "./bot-shared-groups.js";
 export * from "./bot-computer.js";
 export * from "./bot-dsh.js";
+export * from "./personal.js";
 export * from "./bot-node.js";
 export * from "./bot-directory.js";
 export * from "./bot-personal.js";

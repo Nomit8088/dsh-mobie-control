@@ -11,6 +11,7 @@ import { type BotMcpConnectionRequest } from "./bot-mcp.ts";
 import { type BotMailConnectionRequest } from "./bot-mail.ts";
 import { type BotCTeamConnectionRequest, type BotGitLabConnectionRequest, type BotObsidianConnectionRequest } from "./bot-app-connections.ts";
 import { type BotDshConnectionRequest, type BotDshDispatchReceipt } from "./bot-dsh.ts";
+import { type PersonalRequest } from "./personal.ts";
 import { type BotComputerControlArgs, type BotComputerSettingsSetArgs, type BotComputerStateFrame, type BotComputerStreamCloseArgs } from "./bot-computer.ts";
 import { type BotConnectorHint, type BotTurnSource } from "./bot-turn-sources.ts";
 import { type BotGroupPushFrame, type BotGroupRpcArgsMap } from "./bot-groups.ts";
@@ -208,6 +209,7 @@ export interface BotRpcArgsMap extends BotGroupRpcArgsMap, TaskRpcArgsMap, BotSp
     "bot/gitlab/connection": BotGitLabConnectionRequest;
     "bot/cteam/connection": BotCTeamConnectionRequest;
     "bot/obsidian/connection": BotObsidianConnectionRequest;
+    "bot/personal": PersonalRequest;
     "bot/dsh/connection": BotDshConnectionRequest;
     "bot/computer/status": Record<string, never>;
     "bot/computer/stream/open": Record<string, never>;

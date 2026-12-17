@@ -1,5 +1,11 @@
 # Bridge 开发与配置
 
+## 个人 Bot 通道
+
+在独占主机普通 Bot 通道显式设置 `personalBot`。将 `accountId`、`nodeId`、`hostId`、`grantEpoch` 与当前平台授权逐项核对，`botId` 指向本人 Bot。`projectRoot` 和 `worktreeRoot` 分别指向预先准备的物理目录，`hostApprovalRequired` 必须为 `true`。项目名限单段，注册和新建使用项目根下的直接子目录。并行写可从已注册的 Git 主仓 HEAD 创建独立工作树和 `cetus/` 本地分支。不会自动合入、推送或清理部分结果。默认工作区需预先登记。
+
+配置个人模式后普通 `session/create`、`session/send`、`session/stop` 被关闭。发送前核对会话位置、原生输入、审批服务及权限预设。仅接受 `read-only` 和 `workspace-write`。在 DSH Web 的插件配置页展开「本人待发队列」，按会话查看和管理节点近期同步的待发文字。面板只通过宿主所有者路由 `POST /api/cetus/queue` 交换数据，无新增监听端口。视图过期或节点拒绝操作时，以节点新视图和原会话为准。
+
 撤权清理仅移除能唯一匹配原请求、消息 ID、文本摘要、入队事件、队列及位置的单文本输入。含额外文件块、重复事件或队列位置不符时保留现场，核对原命令，禁止补发。冷恢复构造移除记录也要核对原始事件。宿主没有提供跨进程原子比较删除保证。
 
 内部只读诊断 `observeTaskFiles` 要求可信原命令、完整授权坐标及原会话。`associated` 仅表示本地关联，`inbox-match` 与 `turn-match` 分别表示有序文件摘要和长度匹配入队记录或原回合记录。同内容可能对应不同票据，不能据此认定原票据已纳入、模型已读取或资源可以释放。未注册生产入口。
@@ -29,7 +35,7 @@ pnpm test:bridge:probe
 pnpm test:protocol
 ```
 
-`build:bridge` 先构建共享 protocol，再生成 Bridge `lib`、类型声明及编译后的相对导入。发行包另包含 [Web 客户端](../../packages/dsh-mobile-bridge/client/index.js)和 [Cordis 补丁](../../packages/dsh-mobile-bridge/cordis.patch.yml)。构建后要在目标 DSH profile 重新加载插件。包的 DSH engines 范围为 `>=0.2.1-rc.2 <0.3.0`，宿主可选接口的证据与适用版本见[宿主实现事实](../shared/implementation-facts.md)。
+`build:bridge` 先构建共享 protocol，再生成 Bridge `lib`、类型声明及编译后的相对导入。发行包另包含 [Web 客户端](../../packages/dsh-mobile-bridge/client/index.js)和 [Cordis 补丁](../../packages/dsh-mobile-bridge/cordis.patch.yml)。构建后要在目标 DSH profile 重新加载插件。包的 DSH engines 范围为 `0.3.0-rc.3`（精确预发行版，Node `^24.22.3 || >=26.13.1`），宿主可选接口的证据与适用版本见[宿主实现事实](../shared/implementation-facts.md)。
 
 `/compact` 单独使用 120 秒宿主执行时限。引用候选按需调用宿主的 `fileReferences` 和 `sessionReferenceResolver`。回合 diff 使用 `workspaceChanges` 按持久会话事件的序号查询宿主暂存的比较结果。宿主重启或释放会话后，原事件可能仍可读取，但快照不再可用。协商和权限范围见[业务协议](../shared/protocol.md)及[安全模型](../shared/security.md)。
 

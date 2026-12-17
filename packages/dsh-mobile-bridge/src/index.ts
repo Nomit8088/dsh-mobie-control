@@ -13,9 +13,11 @@
  * the configuration page silently disappears. Every shipped DSH plugin uses the
  * named-only shape for this reason.
  */
-import "./patch-realpath.ts";
+import { readFileSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import { Bridge, type BridgeContext } from "./bridge.ts";
 import type { BridgeConfig } from "./types.ts";
+import { registerPanel } from "./personal-panel.ts";
 
 export { Config } from "./config.ts";
 
@@ -29,9 +31,23 @@ export const name = "dsh-mobile-bridge";
 export const inject = ["sessionController", "userQuestions", "webServer", "connection"] as const;
 
 export async function apply(ctx: BridgeContext, config: BridgeConfig = {}): Promise<() => Promise<void>> {
-  const bridge = new Bridge(ctx, config);
+  // A direct Cordis patch can bypass bundle compatibility checks. Use the launcher-owned anchor.
+  const profile = ctx.get("profileContext") as { installAnchor?: unknown } | undefined;
+  const anchor = profile?.installAnchor;
+  const host = typeof anchor === "string" && isAbsolute(anchor) ? JSON.parse(readFileSync(anchor, "utf8")) : null;
+  if (host?.name !== "@deepseek-ai/dsh" || host.version !== "0.3.0-rc.3") {
+    throw new Error("unsupported DSH host: expected @deepseek-ai/dsh@0.3.0-rc.3");
+  }
+  const bridge = new Bridge(ctx, { ...config, dshVersion: host.version });
+  let closePanel: ReturnType<typeof registerPanel> | undefined;
   try {
     await bridge.start();
+    const owner = config.personalBot;
+    const registry = owner && (ctx.connection as { fetch?: Parameters<typeof registerPanel>[0] })?.fetch;
+    if (owner && registry) {
+      const scope = JSON.stringify([owner.accountId, owner.nodeId, owner.hostId, owner.grantEpoch]);
+      closePanel = registerPanel(registry, scope, owner.botId, () => bridge.personalAuthorized(scope, owner.botId));
+    }
   } catch (error) {
     await bridge.stop();
     throw error;
@@ -39,5 +55,7 @@ export async function apply(ctx: BridgeContext, config: BridgeConfig = {}): Prom
   // Cordis collects the returned disposer and awaits it before clearing the
   // injected services or reapplying the plugin. `on("dispose")` is an ordinary
   // event listener in current DSH, so it leaves sockets/timers alive on reload.
-  return () => bridge.stop();
+  return async () => {
+    try { await closePanel?.(); } finally { await bridge.stop(); }
+  };
 }

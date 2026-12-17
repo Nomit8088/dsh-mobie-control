@@ -894,7 +894,7 @@ test("CordisTaskHost binding gate isolates task/pending to active non-withdrawn 
     },
     sessions: () => ({
       get: sid => agents.get(sid)?.session,
-      async flush() {},
+      async flush(session) { return agents.get(session.id)?.session === session; },
     }),
     workspaceRegistry: () => ({
       list: () => [{ id: "ws1", path: "/work/repo", title: "Repo", sessionIds: wsSessions, createdAt: "now", updatedAt: "now" }],

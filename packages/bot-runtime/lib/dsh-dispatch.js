@@ -1,5 +1,6 @@
 import { randomBytes, sign } from "node:crypto";
-import { BotError, botDshProofSigningBytes, parseBotDshChallenge, platformCanonicalJson, b64urlDecode, } from "@dsh-mobile/protocol";
+import { BOT_CAP_PERSONAL, parsePersonalHostRequest, parsePersonalHostReply, BotError, botDshProofSigningBytes, parseBotDshChallenge, platformCanonicalJson, b64urlDecode, } from "@dsh-mobile/protocol";
+import { isPersonalQueueActor } from "./personal-queue.js";
 import { nodeSha256Hex, nodeVerifyEd25519 } from "./admission.js";
 import { requestDshTask } from "./dsh-task-client.js";
 import { candidateSchema, taskAction } from "./task-context.js";
@@ -9,7 +10,7 @@ const SETUP_MS = 6_000;
 const RPC_MS = 8_000;
 const PROBE_CONCURRENCY = 12;
 const PROBE_CACHE_MS = 4_000;
-const WRITE_METHODS = new Set(["session/create", "session/send", "session/stop"]);
+const WRITE_METHODS = new Set(["session/create", "session/send", "session/stop", "personal/control"]);
 const row = (value) => value && typeof value === "object" && !Array.isArray(value) ? value : {};
 const rows = (value) => Array.isArray(value) ? value.map(row) : [];
 const id = (value) => typeof value === "string" && /^[\w.:@+-]{1,256}$/u.test(value) ? value : undefined;
@@ -126,10 +127,10 @@ export class BotDshDispatch {
             throw new BotError("dsh/target-changed");
         return result;
     }
-    hosts(session) {
+    hosts(session, queue = false) {
         if (session.context.dshDispatch !== true || session.scope.permissions.dshDispatch !== true)
             throw new BotError("permission/denied");
-        const access = this.options.admission.checkRuntimeAccess(session);
+        const access = queue ? this.options.admission.checkPersonalQueueAccess(session) : this.options.admission.checkRuntimeAccess(session);
         if (!access.allowed)
             throw new BotError(access.code);
         const account = this.options.admission.getAccountPolicy(access.policy, session.accountId);
@@ -234,8 +235,8 @@ export class BotDshDispatch {
     settings(session) {
         return this.options.ledger.getDshDispatchSettings(session.botId, session.accountId);
     }
-    target(session, hostId, revision) {
-        const host = this.hosts(session).find(item => item.hostId === hostId);
+    target(session, hostId, revision, queue = false) {
+        const host = this.hosts(session, queue).find(item => item.hostId === hostId);
         if (!host)
             throw new BotError("permission/denied");
         if (revision !== undefined) {
@@ -244,6 +245,56 @@ export class BotDshDispatch {
                 throw new BotError("dsh/target-changed");
         }
         return host;
+    }
+    personalEpoch(session, hostId) {
+        if (session.groupScope || !session.context.personal || !session.context.negotiatedCaps.includes(BOT_CAP_PERSONAL)) {
+            throw new BotError("permission/denied");
+        }
+        const revision = this.settings(session).revision;
+        const host = this.target(session, hostId, revision, isPersonalQueueActor(session, hostId));
+        return taskHash([session.accountId, session.botId, session.nodeId, hostId, revision, host.grantEpoch,
+            host.tailnetEndpoint, host.tlsSpkiSha256B64]);
+    }
+    async personal(session, hostId, request, signal, expected) {
+        const queue = isPersonalQueueActor(session);
+        if (queue && (!isPersonalQueueActor(session, hostId, request, expected)
+            || !['observe', 'send'].includes(request.action)))
+            throw new BotError('permission/denied');
+        const args = parsePersonalHostRequest(request);
+        if (!args || args.botId !== session.botId || (args.action === "observe" && args.view && args.view.hostId !== hostId)) {
+            throw new BotError("permission/denied");
+        }
+        const epoch = this.personalEpoch(session, hostId);
+        if (expected !== undefined && expected !== epoch)
+            throw new BotError("dsh/target-changed");
+        const revision = this.settings(session).revision;
+        return this.withHost(session, this.target(session, hostId, revision, queue), revision, signal, async (client) => {
+            const reply = parsePersonalHostReply(await client.request("personal/control", args));
+            if (!reply || this.personalEpoch(session, hostId) !== epoch)
+                throw new BotError("dsh/result-unknown");
+            switch (args.action) {
+                case "discover":
+                    if ("personal" in reply)
+                        return reply;
+                    break;
+                case "observe":
+                    if ("observation" in reply && (!reply.command || (reply.command.request.hostId === hostId &&
+                        reply.command.request.sessionId === args.sessionId)))
+                        return reply;
+                    break;
+                case "open":
+                    if ("workspaceId" in reply && reply.workspaceId === args.workspaceId && reply.sessionId)
+                        return reply;
+                    break;
+                case "workspace":
+                    if ("workspaceId" in reply && !reply.sessionId)
+                        return reply;
+                    break;
+                default: if ("accepted" in reply)
+                    return reply;
+            }
+            throw new BotError("dsh/result-unknown");
+        }, queue);
     }
     enforcePolicy() {
         for (const { authorize, controller } of this.#active) {
@@ -308,9 +359,9 @@ export class BotDshDispatch {
         return this.hosts(session).map(({ hostId, displayName, displayAlias, grantEpoch }) => ({ hostId, displayName, displayAlias,
             online: hosts.some(host => host.hostId === hostId && host.grantEpoch === grantEpoch) && online.get(hostId) === true }));
     }
-    async withHost(session, host, revision, parent, run) {
+    async withHost(session, host, revision, parent, run, queue = false) {
         const authorize = () => {
-            const current = this.target(session, host.hostId, revision);
+            const current = this.target(session, host.hostId, revision, queue);
             if (current.grantEpoch !== host.grantEpoch || current.tailnetEndpoint !== host.tailnetEndpoint
                 || current.tlsSpkiSha256B64 !== host.tlsSpkiSha256B64)
                 throw new BotError("dsh/target-changed");

@@ -100,6 +100,12 @@ export async function openHost(dir, { hostId, accountId, now, authEpoch, grantEp
   const host = new CordisTaskHost({
     hostId, dbPath: join(dir, 'host.sqlite'), now: () => now, controlPollAgeMs: () => 0, grant: () => grantEpoch,
     workspaceRegistry: () => registry, agents: () => agents, sessionController: controller,
+    sessions: () => ({ get: id => agents.get(id)?.session,
+      async flush(session) {
+        if (agents.get(session.id)?.session !== session) return false;
+        await writeFile(join(dir, 'fixture-history.json'), JSON.stringify([...histories]), { flush: true });
+        return true;
+      } }),
     taskEnvironments: environments, resourceClaims: adapter.resourceClaims,
   });
   await host.recover();

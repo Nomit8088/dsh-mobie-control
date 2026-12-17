@@ -59,6 +59,7 @@ function controller(dir, cut, history) {
     },
   };
   const sessionPersistence = () => ({
+    async flush() { assert.equal(db.isTransaction, false); },
     async open(id, access) {
       if (!ids().includes(id)) throw new Error('missing session');
       return { id, access, inheritedEventCount: 0, async read(offset) { return { events: events(id).slice(offset) }; },
@@ -107,6 +108,8 @@ export async function openPair(dir, cut = () => {}, history = 'completed') {
   const node = openNode(dir, external.ids);
   const idleAgents = new Map();
   const host = new CordisTaskHost({ dbPath: join(dir, 'host.sqlite'), hostId: target.hostId, now,
+    sessions: () => ({ get: id => external.events(id).length ? undefined : idleAgents.get(id)?.session,
+      async flush(session) { return idleAgents.get(session.id)?.session === session && !external.db.isTransaction; } }),
     agents: () => ({ get(id) {
       // Only the pre-prompt session is live. Reopen recorded events through persistence after a crash.
       if (!external.ids().includes(id) || external.events(id).length) return undefined;

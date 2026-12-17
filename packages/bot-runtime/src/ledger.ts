@@ -4,6 +4,8 @@ import { BotSpaceStore } from "./space-scope.ts";
 import { BotSpaceLabels } from "./space-service.ts";
 import { BotSpaceTransferStore } from "./space-transfer.ts";
 import { TaskService, type TaskScope } from "./task-service.ts";
+import { PersonalQueue } from "./personal-queue.ts";
+import { PersonalOpen } from "./personal-open.ts";
 import { TaskFileStore, type TaskFileStoreOptions } from "./task-files.ts";
 import { TaskCommands } from "./task-command.ts";
 import { TaskJournal, taskHash } from "@dsh-mobile/protocol/task-journal";
@@ -392,6 +394,8 @@ function sanitizeAuditField(value: string | null | undefined, maxLen: number): s
  */
 export class BotLedger {
   readonly #db: DatabaseSync;
+  readonly personal: PersonalQueue;
+  readonly personalOpen: PersonalOpen;
   readonly google: BotGoogleStore;
   readonly cli: BotCliStore;
   readonly mcp: BotMcpStore;
@@ -478,6 +482,8 @@ export class BotLedger {
     this.#db.exec("PRAGMA journal_mode = WAL;");
     this.#db.exec("PRAGMA foreign_keys = ON;");
     this.#db.exec("PRAGMA busy_timeout = 5000;");
+    this.personal = new PersonalQueue(this.#db);
+    this.personalOpen = new PersonalOpen(this.#db);
     this.google = new BotGoogleStore(this.#db);
     this.cli = new BotCliStore(this.#db);
     this.mcp = new BotMcpStore(this.#db);
@@ -2784,6 +2790,8 @@ export class BotLedger {
 
   purgeUserRecords(botId: string, accountId: string, now = Date.now()): void {
     this.runTransaction(() => {
+      this.personal.purge(botId, accountId);
+      this.personalOpen.purge(botId, accountId);
       this.removeUserGroupMemberships(botId, accountId, now);
       this.#db.prepare("DELETE FROM user_model_prefs WHERE bot_id = ? AND account_id = ?").run(botId, accountId);
       this.#db.prepare("DELETE FROM bot_computer_settings WHERE bot_id = ? AND account_id = ?").run(botId, accountId);
@@ -2814,6 +2822,8 @@ export class BotLedger {
    * private skills) for `accountId` when an account is deprovisioned or wiped.
    */
   purgeAccountRecords(accountId: string, now = Date.now()): void {
+    this.personal.purge(null, accountId);
+    this.personalOpen.purge(null, accountId);
     void this.#taskFiles?.purgeAccount(accountId).catch(() => {});
     this.memories.purgeAccountMemories(accountId);
     this.threads.purgeAccountThreads(accountId);

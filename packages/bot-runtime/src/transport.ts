@@ -2313,6 +2313,14 @@ export class BotWssServer {
           }
           break;
         }
+        case "bot/personal":
+          if (!this.#options.dshDispatch || !session.context.personal || !livePerms?.dshDispatch
+            || this.#admission.getBotConfig(session.botId)?.ownerAccountId !== session.accountId) {
+            throw new BotError("permission/denied");
+          }
+          value = await this.#ledger.personal.request(session, frame.args, conn.closedSignal.signal);
+          if (conn.closed || !this.#admission.checkRuntimeAccess(session).allowed) return;
+          break;
         case "bot/dsh/connection":
           if (!this.#options.dshDispatch || session.context.dshDispatch !== true || livePerms?.dshDispatch !== true) {
             throw new BotError("permission/denied");

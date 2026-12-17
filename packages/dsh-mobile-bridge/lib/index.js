@@ -13,8 +13,10 @@
  * the configuration page silently disappears. Every shipped DSH plugin uses the
  * named-only shape for this reason.
  */
-import "./patch-realpath.js";
+import { readFileSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import { Bridge } from "./bridge.js";
+import { registerPanel } from "./personal-panel.js";
 export { Config } from "./config.js";
 export const name = "dsh-mobile-bridge";
 /**
@@ -25,9 +27,23 @@ export const name = "dsh-mobile-bridge";
  */
 export const inject = ["sessionController", "userQuestions", "webServer", "connection"];
 export async function apply(ctx, config = {}) {
-    const bridge = new Bridge(ctx, config);
+    // A direct Cordis patch can bypass bundle compatibility checks. Use the launcher-owned anchor.
+    const profile = ctx.get("profileContext");
+    const anchor = profile?.installAnchor;
+    const host = typeof anchor === "string" && isAbsolute(anchor) ? JSON.parse(readFileSync(anchor, "utf8")) : null;
+    if (host?.name !== "@deepseek-ai/dsh" || host.version !== "0.3.0-rc.3") {
+        throw new Error("unsupported DSH host: expected @deepseek-ai/dsh@0.3.0-rc.3");
+    }
+    const bridge = new Bridge(ctx, { ...config, dshVersion: host.version });
+    let closePanel;
     try {
         await bridge.start();
+        const owner = config.personalBot;
+        const registry = owner && ctx.connection?.fetch;
+        if (owner && registry) {
+            const scope = JSON.stringify([owner.accountId, owner.nodeId, owner.hostId, owner.grantEpoch]);
+            closePanel = registerPanel(registry, scope, owner.botId, () => bridge.personalAuthorized(scope, owner.botId));
+        }
     }
     catch (error) {
         await bridge.stop();
@@ -36,5 +52,12 @@ export async function apply(ctx, config = {}) {
     // Cordis collects the returned disposer and awaits it before clearing the
     // injected services or reapplying the plugin. `on("dispose")` is an ordinary
     // event listener in current DSH, so it leaves sockets/timers alive on reload.
-    return () => bridge.stop();
+    return async () => {
+        try {
+            await closePanel?.();
+        }
+        finally {
+            await bridge.stop();
+        }
+    };
 }

@@ -11,7 +11,7 @@
  * port-release polling. Nothing here modifies the P1 probe.
  */
 import { spawn, execFile } from 'node:child_process';
-import { createWriteStream, existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { createWriteStream, existsSync, realpathSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { connect as netConnect } from 'node:net';
 import { promisify } from 'node:util';
@@ -95,8 +95,9 @@ export function resolveDshBin() {
 export function dshVersion() {
   try {
     const bin = resolveDshBin();
-    const packageJson = path.join(bin, '..', '..', '..', 'package.json');
-    return JSON.parse(readFileSync(packageJson, 'utf8')).version;
+    const packageJson = path.resolve(path.dirname(realpathSync(bin)), '..', 'package.json');
+    const host = JSON.parse(readFileSync(packageJson, 'utf8'));
+    return host.name === '@deepseek-ai/dsh' && typeof host.version === 'string' ? host.version : 'unknown';
   } catch {
     return 'unknown';
   }
@@ -153,15 +154,19 @@ export function buildStandardPresetOverride() {
 
 /**
  * Write the bridge plugin patch for one temporary dsh instance.
- * Entry path is absolute (`packages/dsh-mobile-bridge/src/index.ts`), loaded by
- * Node 24 type stripping — the P1-verified mechanism (implementation-facts J1).
+ * Exercise the same built entry as the packaged plugin.
  */
 export function writePatchFile({ root, patchPath, bridgePort, adminPort, dataDir, hostName, tailnetHost, timedAskUser = false }) {
+  const bridge = path.join(root, 'packages', 'dsh-mobile-bridge');
+  const version = dshVersion();
+  const manifest = JSON.parse(readFileSync(path.join(bridge, 'package.json'), 'utf8'));
+  if (version === 'unknown' || version !== manifest.engines.dsh) throw new Error('Expected DSH ' + manifest.engines.dsh);
+  const entry = realpathSync(path.join(bridge, 'lib', 'index.js'));
   const bindHost = resolveTailnetHost(tailnetHost);
   const configLines = [
     '- insert:',
     '    - id: dsh-mobile-bridge',
-    '      name: "' + path.join(root, 'packages', 'dsh-mobile-bridge', 'src', 'index.ts').replace(/\\/g, '/') + '"',
+    '      name: "' + entry.replace(/\\/g, '/') + '"',
     '      config:',
     '        host: "' + bindHost + '"',
     '        port: ' + bridgePort,
@@ -169,7 +174,7 @@ export function writePatchFile({ root, patchPath, bridgePort, adminPort, dataDir
     '        adminPort: ' + adminPort,
     '        hostName: "' + String(hostName).replace(/"/g, "'") + '"',
     '        dataDir: "' + dataDir.replace(/\\/g, '/') + '"',
-    '        dshVersion: "0.2.1-rc.2"',
+    '        dshVersion: "' + version + '"',
     '        maxMessages: 50',
   ];
   const lines = configLines.slice();

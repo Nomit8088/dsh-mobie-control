@@ -3,6 +3,8 @@ import { z } from "zod";
 import { BotError, botValueCanonicalJson, type BotDshDispatchReceipt } from "@dsh-mobile/protocol";
 import type { BotSessionActor } from "../admission.ts";
 import { redactDshText, type BotDshDispatch, type DshPreparedTarget, type DshWriteRequest } from "../dsh-dispatch.ts";
+import { personalTool } from "./personal.ts";
+import type { BotLedger } from "../ledger.ts";
 import type { BotToolMap } from "./registry.ts";
 
 export const isDshWriteTool = (tool: string) => tool === "bot_dsh_dispatch" || tool === "bot_dsh_stop";
@@ -34,6 +36,7 @@ export interface DshApprovalDetails {
 export function createDshDispatchTools(options: {
   service: BotDshDispatch; session: BotSessionActor; signal: AbortSignal;
   consumeApproval: (tool: string, callId: string | undefined, args: unknown, binding: Record<string, unknown>) => void;
+  original?: {ledger: BotLedger; turnId: string; text: string};
   onReceipt: (receipt: BotDshDispatchReceipt) => void;
 }): { tools: BotToolMap; approvalDetails: (tool: string, args: unknown) => DshApprovalDetails | undefined } {
   const { service, session, signal } = options;
@@ -74,6 +77,8 @@ export function createDshDispatchTools(options: {
   return {
     approvalDetails: (tool, args) => prepared.get(key(tool, args))?.details,
     tools: {
+      ...(options.original && !session.groupScope && session.context.personal && session.scope.personalDefinitionRevision !== undefined
+        ? { bot_dsh_personal: personalTool(service, session, signal, options.original, options.onReceipt) } : {}),
       bot_dsh_read: createTool({ id: "bot_dsh_read", requireApproval: false, inputSchema: readInput,
         description: "Read only the explicitly granted DSH hosts, registered workspaces, active sessions, and bounded recent text. Check list_hosts before selecting a host.",
         execute: args => service.read(session, args, signal) }),

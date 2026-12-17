@@ -12,13 +12,13 @@ export function observeProcessTree(observer, claimId, identity) {
         // Bind the supervisor's fresh measurement to this call, including retries within the same generation.
         const challenge = randomUUID();
         const result = structuredClone(observer?.(claimId, challenge));
-        if (process.hrtime.bigint() - start >= 500000000n)
+        if (!result || result.challenge !== challenge || result.claimId !== claimId || !isDeepStrictEqual(result.identity, identity))
             return 'unknown';
-        if (!result || result.challenge !== challenge || result.claimId !== claimId || !isDeepStrictEqual(result.identity, identity)
-            || result.timedOut !== false)
-            return 'unknown';
+        // A late response cannot authorize release, but a matching breach must survive restart.
         if (result.sealed === false || result.filesContained === false)
             return 'breached';
+        if (result.timedOut !== false || process.hrtime.bigint() - start >= 500000000n)
+            return 'unknown';
         if (result.complete !== true || result.sealed !== true || result.filesContained !== true
             || ![result.descendants, result.pending].every(n => Number.isSafeInteger(n) && n >= 0))
             return 'unknown';

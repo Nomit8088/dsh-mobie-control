@@ -662,7 +662,7 @@ async function createCordisReadFixture(t, f) {
     },
     sessions: () => ({
       get: (sid) => created.get(sid) ?? (sid === "s_native" ? { id: sid, seq: 0, snapshotEvents: () => [] } : undefined),
-      async flush() {},
+      async flush(session) { return created.get(session.id) === session; },
     }),
     workspaceRegistry: () => ({
       list: () => [{ id: "ws1", path: "/work", title: "Work", sessionIds: wsSessions, createdAt: "now", updatedAt: "now" }],

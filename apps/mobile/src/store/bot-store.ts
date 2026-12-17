@@ -23,6 +23,11 @@ import {
   BOT_CAP_COMPUTER,
   BOT_CAP_CTEAM_CONNECTION,
   BOT_CAP_DSH_DISPATCH,
+  BOT_CAP_PERSONAL,
+  parsePersonalRequest,
+  parsePersonalView,
+  type PersonalRequest,
+  type PersonalView,
   BOT_CAP_TASKS,
   BOT_CAP_TASK_COMMAND_READ,
   BOT_CAP_TASK_ANCHORS,
@@ -5254,6 +5259,28 @@ export class BotStore {
   isCurrentDshConnection(context: BotContextV1): boolean {
     return this.connection?.context === context && context.dshDispatch === true
       && this.isCurrentCapabilityConnection(BOT_CAP_DSH_DISPATCH);
+  }
+
+  personalContext(): BotContextV1 | null {
+    const active = this.snapshot.active;
+    const context = active?.context;
+    if (!context || !this.foreground || active.offlineReadOnly || !this.isCurrentDshConnection(context)
+      || context.personal !== true || !context.negotiatedCaps.includes(BOT_CAP_PERSONAL)
+      || Math.min(context.leaseExpiresAt, context.policyExpiresAt) <= this.now()
+      || !this.taskMainThread(context)) return null;
+    return context;
+  }
+
+  async personalQueue(context: BotContextV1, request: PersonalRequest, signal: AbortSignal): Promise<PersonalView> {
+    const conn = this.connection;
+    const current = () => !signal.aborted && this.connection === conn && this.personalContext() === context;
+    if (!conn || !current()) throw new BotError("capability/unavailable");
+    const input = parsePersonalRequest(request);
+    if (!input) throw new BotError("protocol/args-invalid");
+    const result = parsePersonalView(await conn.rpc("bot/personal", input, { signal }));
+    if (!current() || !result || result.hostId !== input.hostId || result.sessionId !== input.sessionId
+      || result.revision < (input.revision ?? 0)) throw new BotError("dsh/result-unknown");
+    return result;
   }
 
   async dshConnection(context: BotContextV1, request: BotDshConnectionRequest, signal?: AbortSignal): Promise<BotDshConnectionView> {

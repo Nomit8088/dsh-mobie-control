@@ -132,6 +132,13 @@ export const Config = z.object({
   platformId: z.string(),
   /** Optional MagicDNS name to advertise for the Bot DSH endpoint. */
   botDshTailnetHost: z.string(),
+  personalBot: z.union([
+    z.object({
+      accountId: z.string(), nodeId: z.string(), hostId: z.string(), grantEpoch: z.number(), botId: z.string(),
+      projectRoot: z.string(), worktreeRoot: z.string(), hostApprovalRequired: z.boolean(),
+    }),
+    z.const(undefined),
+  ]),
   /**
    * Enable the platform control loop (poll → durable commit → ACK) even before
    * the first mobile/v3 connection. Defaults on when an origin is configured.

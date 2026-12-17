@@ -37,6 +37,9 @@ window.__ModuleLoader__.load({
     var inject = ["slots", "locale", "configForms"];
 
     var zh = {
+      queue: "本人待发队列", choose: "选择 DSH 会话", pause: "暂停", resume: "继续", clear: "清空待发", edit: "编辑", remove: "移除",
+      applying: "等待节点确认", stale: "当前无可用队列，或节点已离线", changed: "操作未确认，请核对最新队列", confirm: "清空所有尚未发送的消息？",
+      waiting: "等待中", sending: "发送中", accepted: "已接收", unknown: "结果未知", running: "运行中", stopped: "已停止", completed: "已完成", failed: "失败", conflict: "写入冲突", idle: "空闲",
       summary: "Tailscale 虚拟内网桥：手机 App 连本机 DSH 的端口与默认 Workspace。",
       title: "DSH Mobile Tailscale 桥",
       intro: "手机 App 通过这里配置的端口直连本机 DSH。所有改动写入当前 profile，重启 DSH 后生效。",
@@ -69,6 +72,9 @@ window.__ModuleLoader__.load({
     };
 
     var en = {
+      queue: "Personal outbox", choose: "Choose a DSH session", pause: "Pause", resume: "Resume", clear: "Clear pending", edit: "Edit", remove: "Remove",
+      applying: "Waiting for node confirmation", stale: "No live queue available", changed: "Change unconfirmed. Check the current queue.", confirm: "Clear all unsent messages?",
+      waiting: "Waiting", sending: "Sending", accepted: "Accepted", unknown: "Unknown", running: "Running", stopped: "Stopped", completed: "Completed", failed: "Failed", conflict: "Write conflict", idle: "Idle",
       summary: "Tailscale bridge: the port the phone app uses to reach this DSH, plus its default workspace.",
       title: "DSH Mobile Tailscale bridge",
       intro: "The phone app connects directly to this DSH over the port configured here. Changes are written to the active profile and apply after a DSH restart.",
@@ -198,6 +204,77 @@ window.__ModuleLoader__.load({
         return ctx.locale.register(NS, { zh: zh, en: en });
       }, "dsh-mobile-bridge: dictionaries");
 
+      async function panelRequest(body, signal) {
+        var response = await fetch(new URL('api/cetus/queue', document.baseURI), {
+          method: 'POST', mode: 'same-origin', redirect: 'error', cache: 'no-store', signal: signal,
+          headers: { 'Content-Type': 'application/json', 'X-Cetus-Panel': '1' }, body: JSON.stringify(body),
+        });
+        if (!response.ok) throw new Error('panel unavailable');
+        return response.json();
+      }
+
+      function PersonalQueue() {
+        var [session, select] = React.useState('');
+        var [sessions, update] = React.useState([]);
+        var [snapshot, show] = React.useState(null);
+        var [busy, lock] = React.useState(false);
+        var [error, warn] = React.useState(false);
+        var [open, toggle] = React.useState(false);
+        React.useEffect(function () {
+          if (!open || busy) return;
+          var controller = new AbortController();
+          var timer;
+          async function refresh() {
+            var timeout = setTimeout(function () {
+              if (!controller.signal.aborted) { controller.abort(); show(null); update([]); }
+            }, 8000);
+            try {
+              var result = await panelRequest({ action: 'sessions' }, controller.signal);
+              var current = result.sessions.find(function (s) { return s.sessionId === session; });
+              var data = current && await panelRequest({ action: 'list', hostId: current.hostId, sessionId: session }, controller.signal);
+              if (!controller.signal.aborted) { update(result.sessions); show(data || null); }
+            } catch (_) {
+              if (!controller.signal.aborted) { show(null); update([]); }
+            } finally {
+              clearTimeout(timeout);
+              if (!controller.signal.aborted) timer = setTimeout(refresh, 2500);
+            }
+          }
+          refresh();
+          return function () { controller.abort(); clearTimeout(timer); };
+        }, [session, busy, open]);
+        var view = snapshot && snapshot.view;
+        function button(action, item) {
+          return h('button', { type: 'button', style: S.button, disabled: busy || snapshot.pending, onClick: async function () {
+            var args = { action: action, hostId: view.hostId, sessionId: session, revision: view.revision };
+            if (item) args.id = item.id;
+            if (action === 'edit') {
+              args.text = window.prompt(t('edit'), item.text);
+              if (!args.text || !args.text.trim() || args.text === item.text) return;
+            }
+            if (action === 'clear' && !window.confirm(t('confirm'))) return;
+            lock(true); warn(false);
+            try { show(await panelRequest(args, AbortSignal.timeout(8000))); }
+            catch (_) { show(null); warn(true); }
+            finally { lock(false); }
+          } }, t(action));
+        }
+        return h('details', { onToggle: function (e) { toggle(e.currentTarget.open); if (!e.currentTarget.open) show(null); } },
+          h('summary', { style: S.heading }, t('queue')),
+          !sessions.length ? h('p', null, t('stale')) : h('select', { value: session, disabled: busy, style: S.input,
+            onChange: function (e) { show(null); warn(false); select(e.target.value); } },
+            h('option', { value: '' }, t('choose')), sessions.map(function (s) {
+              return h('option', { key: s.sessionId, value: s.sessionId }, s.sessionId + ' · ' + s.count);
+            })),
+          error && h('p', { role: 'alert' }, t('changed')),
+          view && view.sessionId === session && h('div', null,
+            h('p', { role: 'status' }, t(view.state || 'unknown'), ' · ', snapshot.pending ? t('applying') : view.reason),
+            button(view.paused ? 'resume' : 'pause'), button('clear'),
+            h('ol', null, view.items.map(function (item) { return h('li', { key: item.id }, t(item.state),
+              h('div', { style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, item.text),
+              item.state === 'waiting' && button('edit', item), item.state === 'waiting' && button('remove', item)); }))));
+      }
+
       /** One page for the whole bundle; the form comes from the Host namespace. */
       function BridgeConfigPage(props) {
         var view = props.view;
@@ -301,6 +378,7 @@ window.__ModuleLoader__.load({
 
         return h("div", { style: S.card },
           h("h3", { style: S.heading }, t("title")),
+          h(PersonalQueue),
           h("p", { style: S.intro }, t("intro")),
           rows,
           h("div", { style: S.divider }),
