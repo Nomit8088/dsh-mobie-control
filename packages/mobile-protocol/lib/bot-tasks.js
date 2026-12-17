@@ -26,6 +26,8 @@ export const BOT_CAP_TASK_REFUSAL = 'bot/v1/task-refusal';
  * so a node sends it only after this capability is negotiated; old nodes never send it.
  */
 export const BOT_CAP_TASK_BIND_REFUSAL = 'bot/v1/task-bind-refusal';
+/** Read-only proof of the original bind and first message outside the recent window. */
+export const BOT_CAP_TASK_ANCHORS = 'bot/v1/task-anchors';
 /** Max raw bytes per `bot/task/file/read` window (base64 stays well inside the 224 KiB view budget). */
 export const BOT_TASK_FILE_CHUNK_BYTES = 128 * 1024;
 /** Canonical zero-content notification dedup key shared by workbench pending pushes and Bot task pending hints. */
@@ -738,7 +740,7 @@ export function parseBotTaskListResponse(value) {
 }
 export function parseBotTaskGetResponse(value) {
     if (!isPlain(value) || !hasOnlyKeys(value, [
-        'task', 'commands', 'pendingHints', 'files', 'fileReferences', 'syncedAt',
+        'task', 'commands', 'commandAnchors', 'pendingHints', 'files', 'fileReferences', 'syncedAt',
     ]))
         return null;
     const task = parseBotTaskView(value.task);
@@ -755,6 +757,34 @@ export function parseBotTaskGetResponse(value) {
             return null;
         seenCmds.add(cmd.commandId);
         commands.push(cmd);
+    }
+    let commandAnchors;
+    const anchors = value.commandAnchors;
+    if (anchors !== undefined) {
+        if (!isPlain(anchors) || !hasOnlyKeys(anchors, ['bind', 'first', 'total'])
+            || !posInt(anchors.total) || anchors.total <= 200 || commands.length !== 200)
+            return null;
+        const bind = parseCommandView(anchors.bind);
+        const first = parseCommandView(anchors.first);
+        if (!bind || bind.kind !== 'bind' || !bind.sessionId || bind.sessionId !== task.target.sessionId
+            || bind.phase !== 'bound' || bind.needsVerification || !posInt(bind.revision)
+            || bind.revision + 1 !== task.bindingRevision || !first || first.kind !== 'message'
+            || JSON.stringify(task.latestCommand) !== JSON.stringify(commands.at(-1)))
+            return null;
+        // With exactly 201 commands the first message is also the start of the window.
+        if (anchors.total === 201 && JSON.stringify(first) !== JSON.stringify(commands[0]))
+            return null;
+        const ids = new Set([bind.commandId]);
+        const requests = new Set([bind.requestId]);
+        for (const cmd of anchors.total === 201 ? commands : [first, ...commands]) {
+            if (cmd.kind !== 'message' || cmd.revision !== task.bindingRevision
+                || (cmd.sessionId !== undefined && cmd.sessionId !== bind.sessionId)
+                || ids.has(cmd.commandId) || requests.has(cmd.requestId))
+                return null;
+            ids.add(cmd.commandId);
+            requests.add(cmd.requestId);
+        }
+        commandAnchors = { bind, first, total: anchors.total };
     }
     const pendingHints = [];
     const seenHints = new Set();
@@ -792,6 +822,7 @@ export function parseBotTaskGetResponse(value) {
     return {
         task,
         commands,
+        ...(commandAnchors ? { commandAnchors } : {}),
         pendingHints,
         files,
         ...(fileReferences ? { fileReferences } : {}),

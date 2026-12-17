@@ -8,9 +8,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  parseBotTaskStatusReceipt, BOT_CAP_TASK_BIND_REFUSAL, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_REFUSAL,
+  BOT_CAP_TASK_ANCHORS, parseBotTaskStatusReceipt, BOT_CAP_TASK_BIND_REFUSAL, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_REFUSAL,
 } from "@dsh-mobile/protocol";
-import { BIND_REFUSAL_VERSION, TaskJournal, agreeBindRefusal } from "@dsh-mobile/protocol/task-journal";
+import { taskHash, BIND_REFUSAL_VERSION, TaskJournal, agreeBindRefusal } from "@dsh-mobile/protocol/task-journal";
 import { TaskService } from "../../../packages/bot-runtime/lib/task-service.js";
 import { TaskCommands } from "../../../packages/bot-runtime/lib/task-command.js";
 import { projectTaskExecuteValue } from "../../../packages/bot-runtime/lib/transport.js";
@@ -24,7 +24,7 @@ import { QUEUE_CAPS, QUEUE_MARKERS } from "./support/p456-queue-node.mjs";
 const CHANNEL = agreeBindRefusal({ authenticated: true, version: BIND_REFUSAL_VERSION },
   { authenticated: true, version: BIND_REFUSAL_VERSION });
 
-async function setup(t, { outcome = "busy", oldEndpoint = false } = {}) {
+async function setup(t, { outcome = "busy", anchors = false, oldEndpoint = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "c7-bind-refusal-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const nodePath = join(dir, "node.db"), hostPath = join(dir, "host.db");
@@ -49,9 +49,9 @@ async function setup(t, { outcome = "busy", oldEndpoint = false } = {}) {
     matchesLocal(items) { return items.every(m => facts.some(f => isDeepStrictEqual(f, m))); },
     matchesSnapshot(items, target) { return sources.matchesLocal(items) && directory.some(d => isDeepStrictEqual(d, target)); },
   };
-  const view = { tasksViewSupported: true, taskQueueSupported: true, taskRefusalSupported: true, bindRefusalSupported: true,
+  const view = { taskAnchors: anchors, tasksViewSupported: true, taskQueueSupported: true, taskRefusalSupported: true, bindRefusalSupported: true,
     canExecute: true, resolveHost: () => ({ grantEpoch: 2, switchRevision: 1, online: true }) };
-  const effects = { errors: [], filter: (_method, value) => value };
+  const effects = { database: () => nodeDb, view, errors: [], filter: (_method, value) => value };
   effects.append=async(taskId,expectedRevision,messageId='m1')=>{
     await service.handle(states.scope,'bot/task/message',{taskId,messageIds:[messageId],operationId:`append_${messageId}`,expectedRevision},sources,view);
     return commands.send(states.scope,taskId,sources,call);
@@ -106,8 +106,8 @@ async function setup(t, { outcome = "busy", oldEndpoint = false } = {}) {
   const h = await createTaskHarness(t, {
     taskCache: storage => new BotTaskSnapshotCache(storage),
     history: () => history,
-    caps: [...QUEUE_CAPS, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_BIND_REFUSAL],
-    markers: { ...QUEUE_MARKERS, taskInteractions: true },
+    caps: [...QUEUE_CAPS, ...(anchors ? [BOT_CAP_TASK_ANCHORS] : []), BOT_CAP_TASK_REFUSAL, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_BIND_REFUSAL],
+    markers: { ...QUEUE_MARKERS, ...(anchors ? {taskAnchors:true} : {}), taskInteractions: true },
     async handleTask({ method, args: { threadId, ...args } }, ok, fail) {
       const scope = { platformId: h.session.platformId, accountId: h.accountId, nodeId: h.nodeId, botId: h.botId, threadId,
         spaceId: SPACE_1, deviceId: h.session.deviceId, accountEpoch: 1, nodeEpoch: 1, deviceEpoch: 1, botGrantEpoch: 3 };
@@ -797,4 +797,188 @@ test(`same revision guarded ${fault}`,async t=>{
     assert.equal(queryGate(d().task,good).allowed,true);
     assert.equal((await f.store.reconcileTaskStatus(id,good.commandId,good.requestId)).phase,'accepted');
   }
+});
+
+// Insert journal-backed historical messages between two real submissions. No host calls for the synthetic prefix.
+function fillHistory(db, total, latest, sessionId) {
+  const journal = new TaskJournal(db);
+  const { owner, data } = db.prepare("SELECT owner,data FROM task_records WHERE kind='command' AND id=?").get(latest.commandId);
+  const base = JSON.parse(data);
+  const context = db.prepare("SELECT data FROM task_records WHERE kind='context' AND owner=? ORDER BY rowid LIMIT 1").get(owner);
+  const insert = db.prepare('INSERT INTO task_records VALUES (?,?,?,?)');
+  for (let i=3;i<total;i++) {
+    const contextId = `history_${i}`;
+    const command = {...base.command, commandId:taskHash([base.command.taskId,'message',contextId])};
+    insert.run(owner,'context',contextId,JSON.stringify({...JSON.parse(context.data),contextId}));
+    insert.run(owner,'command',command.commandId,JSON.stringify({command,contextId}));
+    const { receipt } = journal.begin(command);
+    journal.record(command,{...receipt,phase:'completed',sessionId,sourceSeq:i,turnId:`turn_${i}`});
+  }
+  db.prepare('UPDATE task_records SET rowid=(SELECT max(rowid)+1 FROM task_records) WHERE id=?').run(latest.commandId);
+  db.prepare('UPDATE task_commands SET rowid=(SELECT max(rowid)+1 FROM task_commands) WHERE command_id=?').run(latest.commandId);
+}
+
+for (const total of [199,200,201,500,1000,1201]) test(`bounded history ${total}`, async t => {
+  const f=await setup(t,{outcome:'created',anchors:true}), id=await f.ready();
+  const detail=()=>f.active().tasks.detail;
+  f.effects.reply='unknown'; await f.run('send'); await waitFor(()=>detail()?.task.latestCommand?.kind==='message');
+  const first=detail().task.latestCommand;
+  f.effects.complete=1;
+  await f.store.reconcileTaskStatus(id,first.commandId,first.requestId);
+  await f.store.refreshTaskDetail(id);
+  await followup(f,id,'append','m1',true);
+  await f.store.refreshTaskDetail(id);
+  const latest=detail().task.latestCommand;
+  assert.notEqual(first.commandId,latest.commandId);
+  fillHistory(f.effects.database(),total,latest,detail().task.target.sessionId);
+  f.reopenNode(); f.reopenHost(); await f.taskCache.flush();
+  const cache=new BotTaskSnapshotCache(f.storage); await cache.init(f.session);
+  const {BotTaskDispatch}=await import('../src/store/bot-task-dispatch.ts');
+  f.store.taskDispatch=new BotTaskDispatch({...f.d.host,locks:cache.dispatchLocks,persist:()=>cache.saveDispatchLocks()});
+  await f.store.refreshTaskDetail(id);
+  assert.equal(detail().commands.length,Math.min(total,200));
+  assert.equal(detail().commandAnchors?.total,total>200?total:undefined);
+  if(total>200) assert.equal(detail().commandAnchors.first.commandId,first.commandId);
+  const count=f.counts.status;
+  assert.equal(await f.store.reconcileTaskStatus(id,latest.commandId,first.requestId),null);
+  assert.equal(queryGate(detail().task,latest).allowed,true);
+  assert.equal((await f.store.reconcileTaskStatus(id,latest.commandId,latest.requestId))?.requestId,latest.requestId);
+  assert.equal(f.counts.status,count+1);
+  if(total>200) {
+    const db=f.effects.database();
+    const middle=taskHash([id,'message',`history_${Math.floor(total/2)}`]);
+    const damage = [
+      ["DELETE FROM task_records WHERE kind='command' AND id=?",middle],
+      ["UPDATE task_commands SET receipt='{}' WHERE command_id=?",middle],
+      ["UPDATE task_records SET rowid=(SELECT max(rowid)+1 FROM task_records) WHERE kind='command' AND id=?",middle],
+    ];
+    for (const [sql,key] of damage) {
+      db.exec('SAVEPOINT fault');
+      assert.equal(db.prepare(sql).run(key).changes,1);
+      await f.store.refreshTaskDetail(id);
+      assert.equal(detail().commandAnchors,undefined,sql);
+      assert.equal(queryGate(detail().task,latest).allowed,false);
+      db.exec('ROLLBACK TO fault; RELEASE fault');
+    }
+    f.effects.view.taskAnchors=false; await f.store.refreshTaskDetail(id);
+    assert.equal(detail().commandAnchors,undefined);
+    assert.equal(queryGate(detail().task,latest).allowed,false);
+  }
+  assert.equal(f.counts.create,1); assert.equal(f.counts.submit,2); assert.equal(f.sent().length,1);
+});
+
+for (const fault of ['duplicate','truncated','silent','interrupted','capacity','continuous']) test(`lock integrity ${fault}`, async t => {
+  const f=await setup(t,{outcome:'created'});
+  await f.ready();
+  const key='bot.dispatch.locks.v1';
+  const save=f.storage.set.bind(f.storage);
+  if (fault==='capacity') for(let i=0;i<4096;i++) f.taskCache.dispatchLocks.set(taskHash(i),'pending');
+  if (fault==='continuous') f.storage.set=async()=>{throw Error('ENOSPC')};
+  if (fault==='silent') f.storage.set=async(k,v)=>k===key ? undefined : save(k,v);
+  await f.run('send'); await f.taskCache.flush();
+  if (['capacity','continuous','silent'].includes(fault)) {
+    assert.equal(f.counts.delivery,0);
+    assert.equal(f.taskCache.dispatchLocks.get('failed'),'1');
+  } else {
+    await waitFor(()=>f.active().tasks.detail?.task.latestCommand?.kind==='message');
+    await f.taskCache.flush();
+    const raw=await f.storage.get(key);
+    const pairs=JSON.parse(raw);
+    if (fault==='duplicate') await save(key,JSON.stringify([...pairs,pairs[0]]));
+    if (fault==='truncated') await save(key,JSON.stringify(pairs.slice(1)));
+    if (fault==='interrupted') await save('bot.dispatch.locks.guard.v1','writing');
+    const cache=new BotTaskSnapshotCache(f.storage); await cache.init(f.session);
+    assert.equal(cache.dispatchLocks.get('failed'),'1');
+    assert.equal(f.counts.delivery,2);
+  }
+});
+
+for (const reason of ['historical','contradiction','missing']) test(`immutable conflict review ${reason}`,async t => {
+  const f=await setup(t,{outcome:'created'}), id=await f.ready();
+  await f.run('send'); await waitFor(()=>f.active().tasks.detail?.task.latestCommand?.kind==='message');
+  const context=f.store.taskDispatchContext(), intent=f.d.intent(context,id);
+  const locks=f.taskCache.dispatchLocks;
+  locks.set(intent,'conflict');
+  if (reason==='contradiction') locks.set(`${intent}/session`,taskHash('different'));
+  if (reason==='missing') locks.delete(`${intent}/messageRequest`);
+  await f.taskCache.saveDispatchLocks();
+  f.reopenNode(); await f.store.refreshTaskDetail(id); await f.taskCache.flush();
+  const detail=f.active().tasks.detail, latest=detail.task.latestCommand;
+  assert.match(detail.reconcileMessage,reason==='historical'?/历史误判/:reason==='missing'?/证据不足/:/证据冲突/);
+  assert.equal(queryGate(detail.task,latest).allowed,false);
+  assert.equal(await f.store.reconcileTaskStatus(id,latest.commandId,latest.requestId),null);
+  const cache=new BotTaskSnapshotCache(f.storage); await cache.init(f.session);
+  assert.equal(cache.dispatchLocks.get(intent),'conflict');
+  assert.ok(cache.dispatchLocks.has(`${intent}/review`));
+  assert.equal(f.counts.status,0); assert.equal(f.sent().length,1);
+  assert.equal(f.d.available(context,'m0'),false);
+});
+
+for (const mode of ['reflected-cap','legacy','budget']) test(`history fallback ${mode}`,async t=>{
+  const f=await setup(t,{outcome:'created',anchors:mode==='budget'}), id=await f.ready();
+  await f.run('send'); await waitFor(()=>f.active().tasks.detail?.task.latestCommand?.kind==='message');
+  const d=()=>f.active().tasks.detail;
+  const first=d().task.latestCommand;
+  f.effects.complete=1;
+  await f.store.reconcileTaskStatus(id,first.commandId,first.requestId);
+  await f.store.refreshTaskDetail(id);
+  await followup(f,id,'append','m1',true); await f.store.refreshTaskDetail(id);
+  const latest=d().task.latestCommand;
+  const db=f.effects.database();
+  fillHistory(db,201,latest,d().task.target.sessionId);
+  f.effects.view.taskAnchors=true;
+  if (mode==='budget') {
+    db.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<8193)
+      INSERT INTO task_records SELECT (SELECT owner FROM task_records WHERE kind='command' LIMIT 1),'context','over_'||i,'{}' FROM n`);
+  } else if(mode==='reflected-cap') {
+    const ctx=f.store.taskDispatchContext();
+    ctx.negotiatedCaps=[...ctx.negotiatedCaps,BOT_CAP_TASK_ANCHORS];
+    assert.equal(ctx.taskAnchors,undefined);
+  }
+  const count=f.counts.status;
+  await f.store.refreshTaskDetail(id);
+  if (mode==='budget') assert.match(d().task.summary,/超出查证范围/);
+  else assert.ok(d().error);
+  assert.equal(d().commandAnchors,undefined);
+  assert.equal(await f.store.reconcileTaskStatus(id,latest.commandId,latest.requestId),null);
+  assert.equal(f.counts.status,count); assert.equal(f.sent().length,1);
+});
+
+test('legacy lock upgrade and old writer after rollback retain freeze',async t=>{
+  const f=await setup(t,{outcome:'created'}), id=await f.ready();
+  await f.run('send'); await waitFor(()=>f.active().tasks.detail?.task.latestCommand?.kind==='message');
+  await f.taskCache.flush();
+  const key='bot.dispatch.locks.v1',guard='bot.dispatch.locks.guard.v1';
+  await f.storage.delete(guard);
+  const cache=new BotTaskSnapshotCache(f.storage); await cache.init(f.session);
+  assert.deepEqual(cache.dispatchLocks,f.taskCache.dispatchLocks);
+  await cache.saveDispatchLocks();
+  const old=new Map(JSON.parse(await f.storage.get(key)));
+  const intent=f.d.intent(f.store.taskDispatchContext(),id);
+  assert.equal(old.get(intent),'pending');
+  old.set(intent,'conflict'); await f.storage.set(key,JSON.stringify([...old]));
+  const reopened=new BotTaskSnapshotCache(f.storage); await reopened.init(f.session);
+  assert.equal(reopened.dispatchLocks.get('failed'),'1');
+  assert.equal(f.sent().length,1);
+});
+
+for(const fault of ['suffix','orphan-pin','orphan-intent','only-pending']) test(`legacy lock corruption ${fault}`,async t=>{
+  const f=await setup(t,{outcome:'created'}),id=await f.ready();
+  await f.run('send'); await waitFor(()=>f.active().tasks.detail?.task.latestCommand?.kind==='message');
+  await f.taskCache.flush();
+  const context=f.store.taskDispatchContext(),intent=f.d.intent(context,id);
+  const pairs=[...f.taskCache.dispatchLocks];
+  if(fault==='suffix') pairs.push([`${intent}/commanD`,taskHash(0)]);
+  if(fault==='orphan-pin') pairs.push([`${taskHash(0)}/command`,taskHash(1)]);
+  if(fault==='orphan-intent') pairs.push([taskHash(0),'pending']);
+  if(fault==='only-pending') pairs.splice(0,pairs.length,[intent,'pending']);
+  await f.storage.delete('bot.dispatch.locks.guard.v1');
+  await f.storage.set('bot.dispatch.locks.v1',JSON.stringify(pairs));
+  const cache=new BotTaskSnapshotCache(f.storage); await cache.init(f.session);
+  const {BotTaskDispatch}=await import('../src/store/bot-task-dispatch.ts');
+  const dispatch=new BotTaskDispatch({...f.d.host,locks:cache.dispatchLocks});
+  const cmd=f.active().tasks.detail.task.latestCommand;
+  assert.equal(dispatch.canQueryMessage(context,id,cmd.commandId,cmd.requestId),false);
+  assert.equal(dispatch.available(context,'m0'),false);
+  assert.equal(cache.dispatchLocks.get('failed'),'1');
 });

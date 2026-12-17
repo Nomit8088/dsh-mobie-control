@@ -6,6 +6,7 @@
 import type {
   BotContextV1,
   BotTaskAction,
+  BotTaskGetResponse,
   BotTaskBusinessState,
   BotTaskCommandPhase,
   BotTaskCommandView,
@@ -56,6 +57,7 @@ export interface BotTaskEventsState {
 }
 
 export interface BotTaskDetailState {
+  readonly commandAnchors?: BotTaskGetResponse["commandAnchors"];
   readonly taskId: string;
   readonly task: BotTaskView;
   readonly commands: readonly BotTaskCommandView[];

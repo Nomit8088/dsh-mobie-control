@@ -1,5 +1,5 @@
 import { detectMemorySecret } from "./memory-guard.js";
-import { BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_FILES, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASK_BIND_REFUSAL, BOT_CAP_TASKS_EXECUTE, isTaskExecuteRpcMethod, isTaskFileRpcMethod, isTaskQueueRpcMethod, isTaskRpcMethod, isTaskViewRpcMethod, parseBotTaskPendingResponse, } from "@dsh-mobile/protocol";
+import { BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_FILES, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASK_BIND_REFUSAL, BOT_CAP_TASK_ANCHORS, BOT_CAP_TASKS_EXECUTE, isTaskExecuteRpcMethod, isTaskFileRpcMethod, isTaskQueueRpcMethod, isTaskRpcMethod, isTaskViewRpcMethod, parseBotTaskPendingResponse, } from "@dsh-mobile/protocol";
 import { randomBytes } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
@@ -1629,6 +1629,8 @@ export class BotWssServer {
                             tasksViewSupported,
                             taskInteractionsSupported,
                             taskQueueSupported, taskRefusalSupported, bindRefusalSupported,
+                            taskAnchors: frame.method === "bot/task/get" && tasksViewSupported && executeSupported && isMainThread
+                                && session.context.taskAnchors === true && session.context.negotiatedCaps.includes(BOT_CAP_TASK_ANCHORS),
                             ...(readPendingHints ? { readPendingHints } : {}),
                             ...(taskFilesSupported ? {
                                 readFiles: (taskId) => this.#options.taskFiles.filesForTask(scope, taskId, resolveHost),

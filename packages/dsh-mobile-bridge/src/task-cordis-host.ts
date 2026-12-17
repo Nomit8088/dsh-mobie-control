@@ -18,6 +18,7 @@
  *   - U2 35 s monotonic execution lease anchored to `PlatformPlane.controlPollAgeMs`
  *     with durable tombstones and per-command stop diagnostics.
  */
+import { matchesTaskInput, traceTaskInput } from "./task-host-trace.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -359,16 +360,6 @@ function transaction<T>(db: DatabaseSync, run: () => T): T {
   }
 }
 
-function extractUserMessageText(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content
-    .filter((p): p is { type: string; text: string } =>
-      Boolean(p && typeof p === "object" && (p as Record<string, unknown>).type === "text" && typeof (p as Record<string, unknown>).text === "string"))
-    .map(p => p.text)
-    .join("");
-}
-
 function extractSummaryTitle(item: Record<string, unknown>): unknown {
   if (typeof item.title === "string") return item.title;
   const proj = item.projections as { values?: { title?: unknown } } | undefined;
@@ -510,142 +501,7 @@ export function inspectCordisTaskEvents(
   textDigest: string,
   inheritedEventCount = 0,
 ): CordisEventTrace {
-  const inbox: Record<"next-turn" | "next-step", CordisUserMessageLike[]> = { "next-turn": [], "next-step": [] };
-  let openTurn: number | null = null;
-  let matchedMessageId: string | undefined;
-  let insertSeq: number | undefined;
-  let cancelSeq: number | undefined;
-  let claimedTurn: number | undefined;
-  let claimedSeq: number | undefined;
-  let turnEnd: { turn: number; seq: number; reasonKind: string } | undefined;
-
-  for (let i = 0; i < events.length; i++) {
-    const event = events[i]!;
-    if (!Number.isSafeInteger(event.seq) || event.seq !== i) return { status: "corrupted" };
-    const own = event.seq >= inheritedEventCount;
-    const data = event.data;
-    if (!data || typeof data !== "object") return { status: "corrupted" };
-
-    switch (event.type) {
-      case "turn/start": {
-        if (typeof data.turn !== "number" || !Number.isSafeInteger(data.turn)) return { status: "corrupted" };
-        openTurn = data.turn;
-        break;
-      }
-      case "agent/inbox/spliced": {
-        const target = data.target;
-        if (target !== "next-turn" && target !== "next-step") return { status: "corrupted" };
-        const start = data.start;
-        const removedCount = data.removedCount === undefined ? 0 : data.removedCount;
-        const inserted = data.inserted;
-        if (typeof start !== "number" || !Number.isSafeInteger(start) || start < 0
-          || typeof removedCount !== "number" || !Number.isSafeInteger(removedCount) || removedCount < 0
-          || start + removedCount > inbox[target].length || !Array.isArray(inserted)) {
-          return { status: "corrupted" };
-        }
-        const removed = inbox[target].splice(start, removedCount, ...(inserted as CordisUserMessageLike[]));
-        if (own) {
-          if (matchedMessageId !== undefined && removed.some(m => m?.id === matchedMessageId)) {
-            if (data.outcome === "canceled") {
-              if (claimedTurn === undefined) cancelSeq = event.seq;
-            } else if (openTurn !== null && claimedTurn === undefined) {
-              claimedTurn = openTurn;
-              claimedSeq = event.seq;
-            }
-          }
-          for (const rawMsg of inserted as CordisUserMessageLike[]) {
-            if (!rawMsg || typeof rawMsg !== "object") continue;
-            const src = rawMsg.source;
-            if ((src?.kind === "user" || src?.kind === "retry") && src.rpcId === requestId) {
-              if (sha256(extractUserMessageText(rawMsg.content)) !== textDigest) return { status: "corrupted" };
-              if (matchedMessageId === undefined) {
-                matchedMessageId = rawMsg.id;
-                insertSeq = event.seq;
-              }
-            }
-          }
-        }
-        break;
-      }
-      case "user/message": {
-        if (!own) break;
-        const msg = data as unknown as CordisUserMessageLike;
-        const src = msg.source;
-        if ((src?.kind === "user" || src?.kind === "retry") && src.rpcId === requestId) {
-          if (sha256(extractUserMessageText(msg.content)) !== textDigest) return { status: "corrupted" };
-          if (matchedMessageId === undefined) {
-            matchedMessageId = msg.id;
-            insertSeq = event.seq;
-          }
-          if (openTurn !== null && claimedTurn === undefined) {
-            claimedTurn = openTurn;
-            claimedSeq = event.seq;
-          }
-        }
-        break;
-      }
-      case "turn/end": {
-        if (typeof data.turn !== "number" || !Number.isSafeInteger(data.turn)) return { status: "corrupted" };
-        if (own && claimedTurn !== undefined && data.turn === claimedTurn && turnEnd === undefined) {
-          const reason = data.reason as { kind?: unknown } | undefined;
-          turnEnd = {
-            turn: data.turn,
-            seq: event.seq,
-            reasonKind: typeof reason?.kind === "string" ? reason.kind : "error",
-          };
-        }
-        openTurn = null;
-        break;
-      }
-      default:
-        break;
-    }
-  }
-
-  if (turnEnd !== undefined && claimedTurn !== undefined) {
-    const status = turnEnd.reasonKind === "completed" ? "completed"
-      : turnEnd.reasonKind === "aborted" ? "cancelled" : "failed";
-    return { status, messageId: matchedMessageId, insertSeq, sourceSeq: turnEnd.seq, turnId: String(claimedTurn), openTurn };
-  }
-  if (claimedTurn !== undefined && claimedSeq !== undefined) {
-    return { status: "running", messageId: matchedMessageId, insertSeq, sourceSeq: claimedSeq, turnId: String(claimedTurn), openTurn };
-  }
-  if (cancelSeq !== undefined) {
-    return { status: "cancelled", messageId: matchedMessageId, insertSeq, sourceSeq: cancelSeq, openTurn };
-  }
-  if (matchedMessageId !== undefined && insertSeq !== undefined) {
-    const nextTurnIdx = inbox["next-turn"].findIndex(m => m?.id === matchedMessageId);
-    if (nextTurnIdx >= 0) {
-      return { status: "queued", messageId: matchedMessageId, insertSeq, sourceSeq: insertSeq, inboxTarget: "next-turn", inboxIndex: nextTurnIdx, openTurn };
-    }
-    const nextStepIdx = inbox["next-step"].findIndex(m => m?.id === matchedMessageId);
-    if (nextStepIdx >= 0) {
-      return { status: "queued", messageId: matchedMessageId, insertSeq, sourceSeq: insertSeq, inboxTarget: "next-step", inboxIndex: nextStepIdx, openTurn };
-    }
-    return { status: "missing", messageId: matchedMessageId, insertSeq, openTurn };
-  }
-  return { status: "missing", openTurn };
-}
-
-// The managed sender emits a single text block. A text projection hides extra files.
-function originalTextOnly(content: unknown): boolean {
-  return Array.isArray(content) && content.length === 1 && content[0]?.type === "text" && typeof content[0].text === "string";
-}
-
-function uniqueQueuedInput(events: readonly CordisSessionEventLike[], trace: CordisEventTrace, requestId: string): boolean {
-  let found = false;
-  for (const { type, data, seq } of events) {
-    const messages = type === "agent/inbox/spliced" ? data.inserted as CordisUserMessageLike[]
-      : type === "user/message" ? [data as unknown as CordisUserMessageLike] : [];
-    for (const msg of messages) {
-      if (msg?.id !== trace.messageId && msg?.source?.rpcId !== requestId) continue;
-      if (found || seq !== trace.insertSeq || type !== "agent/inbox/spliced" || data.target !== trace.inboxTarget
-        || msg.id !== trace.messageId || msg.source?.kind !== "user" || msg.source.rpcId !== requestId
-        || !originalTextOnly(msg.content)) return false;
-      found = true;
-    }
-  }
-  return found;
+  return traceTaskInput(events, requestId, textDigest, inheritedEventCount);
 }
 
 /**
@@ -660,7 +516,7 @@ export function buildCanceledInboxClosers(
   const trace = inspectCordisTaskEvents(events, requestId, textDigest, inheritedEventCount);
   const last = events.at(-1);
   if (trace.status !== "queued" || trace.openTurn !== null || trace.inboxTarget === undefined
-    || trace.inboxIndex === undefined || !last || !uniqueQueuedInput(events, trace, requestId)) {
+    || trace.inboxIndex === undefined || !last) {
     return null;
   }
   return [{
@@ -836,6 +692,10 @@ export class CordisTaskHost {
         actions TEXT NOT NULL,
         closure TEXT,
         closed INTEGER NOT NULL DEFAULT 0
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS cordis_task_observations (
+        command_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, session_id TEXT NOT NULL,
+        message_id TEXT NOT NULL, insert_seq INTEGER NOT NULL, turn_id TEXT, terminal TEXT
       ) STRICT;
       CREATE TABLE IF NOT EXISTS cordis_task_tombstones (
         session_id TEXT PRIMARY KEY,
@@ -1054,8 +914,10 @@ export class CordisTaskHost {
     const liveSession = this.options.sessions?.()?.get(sessionId) ?? this.options.agents?.()?.get(sessionId)?.session;
     if (liveSession && liveSession.id !== sessionId) return null;
     if (liveSession?.snapshotEvents) {
+      const events = liveSession.snapshotEvents(0);
+      if (events.length !== liveSession.seq || liveSession.id !== sessionId) return null;
       return {
-        events: liveSession.snapshotEvents(0),
+        events,
         inheritedEventCount: liveSession.inheritedEventCount ?? 0,
       };
     }
@@ -1095,7 +957,7 @@ export class CordisTaskHost {
             },
             AbortSignal.timeout(5_000),
           );
-          if (!Array.isArray(res.records)) return null;
+          if (!Array.isArray(res.records) || typeof res.hasMore !== "boolean" || (throughSeq !== undefined && res.cursor !== throughSeq)) return null;
           if (throughSeq === undefined) {
             if (typeof res.cursor !== "number" || !Number.isSafeInteger(res.cursor) || res.cursor < -1) return null;
             throughSeq = res.cursor;
@@ -1106,6 +968,7 @@ export class CordisTaskHost {
           if (res.hasMore !== true) {
             pages.unshift(pageEvents);
             const events = pages.flat();
+            if (events.length !== throughSeq + 1) return null;
             // R4 N4-5: DSH marks a seeded (forked) child's inherited cut with `session/end-seed { inherited: true }`
             // at seq == inheritedEventCount, and the final such marker identifies the cut (dsh-session Session ctor).
             let inheritedEventCount = 0;
@@ -1445,7 +1308,7 @@ export class CordisTaskHost {
     if (latest.closed === 1) return true;
     const snapshot = await this.readSessionEvents(sessionId);
     if (!snapshot) return false;
-    const trace = inspectCordisTaskEvents(snapshot.events, latest.request_id, latest.text_digest, snapshot.inheritedEventCount);
+    const trace = this.observeOriginal(latest, snapshot.events, snapshot.inheritedEventCount);
     if (TERMINAL_PHASES.has(trace.status)) {
       this.markOpClosedIfOpen(sessionId, latest.command_id);
       if (this.originalEnded(latest, snapshot.events, snapshot.inheritedEventCount)) this.claimSettled(sessionId, latest.command_id);
@@ -1552,8 +1415,24 @@ export class CordisTaskHost {
     }
   }
 
+  // A pin only constrains later observations. Always reconstruct the evidence from the host.
+  private observeOriginal(op: OpRow, events: readonly CordisSessionEventLike[], inherited = 0): CordisEventTrace {
+    const trace = traceTaskInput(events, op.request_id, op.text_digest, inherited);
+    if (!trace.messageId || trace.insertSeq === undefined) return trace;
+    if (!this.isDbOpen()) return { status: "corrupted" };
+    const terminal = TERMINAL_PHASES.has(trace.status) ? JSON.stringify([trace.status, trace.sourceSeq]) : null;
+    const pinned = this.db.prepare(
+      `INSERT INTO cordis_task_observations(command_id,request_id,session_id,message_id,insert_seq,turn_id,terminal)
+       VALUES(?,?,?,?,?,?,?) ON CONFLICT(command_id) DO UPDATE SET turn_id=excluded.turn_id,terminal=excluded.terminal
+       WHERE request_id=excluded.request_id AND session_id=excluded.session_id AND message_id=excluded.message_id
+         AND insert_seq=excluded.insert_seq AND (turn_id IS NULL OR turn_id=excluded.turn_id)
+         AND (terminal IS NULL OR terminal=excluded.terminal)`,
+    ).run(op.command_id, op.request_id, op.session_id, trace.messageId, trace.insertSeq, trace.turnId ?? null, terminal);
+    return pinned.changes === 1 ? trace : { status: "corrupted" };
+  }
+
   private originalEnded(op: OpRow, events: readonly CordisSessionEventLike[], inherited = 0): boolean {
-    const trace = inspectCordisTaskEvents(events, op.request_id, op.text_digest, inherited);
+    const trace = this.observeOriginal(op, events, inherited);
     if (op.closure || !TERMINAL_PHASES.has(trace.status)) return false;
     if (!trace.turnId) return trace.status === "cancelled";
     const end = events.find(event => event.seq === trace.sourceSeq);
@@ -1578,16 +1457,18 @@ export class CordisTaskHost {
     const agent = this.options.agents?.()?.get(sessionId);
     if (agent && agent.id === sessionId && agent.session.id === sessionId) {
       const inbox = [...agent.inbox.nextTurn, ...agent.inbox.nextStep];
-      const events = inbox.length ? agent.session.snapshotEvents?.(0) : undefined;
       for (const msg of inbox) {
         const op = ops.find(row => row.request_id === msg.source?.rpcId);
-        if (!op || !events || !msg.id || msg.source?.kind !== "user") continue;
-        if (inbox.filter(other => other.id === msg.id || other.source?.rpcId === op.request_id).length !== 1) continue;
-        const trace = inspectCordisTaskEvents(events, op.request_id, op.text_digest, agent.session.inheritedEventCount);
+        if (!op || !msg.id || msg.source?.kind !== "user") continue;
+        const events = agent.session.snapshotEvents?.(0);
+        if (!events || events.length !== agent.session.seq) continue;
+        const trace = this.observeOriginal(op, events, agent.session.inheritedEventCount);
         const lane = trace.inboxTarget === "next-turn" ? agent.inbox.nextTurn : agent.inbox.nextStep;
         if (trace.status === "queued" && trace.messageId === msg.id && trace.inboxIndex !== undefined
-          && lane[trace.inboxIndex]?.id === msg.id && originalTextOnly(msg.content) && uniqueQueuedInput(events, trace, op.request_id)
-          && sha256(extractUserMessageText(msg.content)) === op.text_digest) agent.inbox.remove(msg.id);
+          && lane[trace.inboxIndex] === msg && matchesTaskInput(msg, op.request_id, op.text_digest)
+          && [...agent.inbox.nextTurn, ...agent.inbox.nextStep].filter(other => other.id === msg.id || other.source?.rpcId === op.request_id).length === 1
+          && this.options.agents?.()?.get(sessionId) === agent && agent.session.id === sessionId
+          && agent.session.seq === events.length) agent.inbox.remove(msg.id);
       }
       await this.flushDurability(sessionId);
     }
@@ -1741,7 +1622,7 @@ export class CordisTaskHost {
             if (!this.rootStoppedReason(root) && !preTomb && !grantChanged) {
               const roSnap = await this.readSessionEvents(sessionId);
               if (roSnap) {
-                const roTrace = inspectCordisTaskEvents(roSnap.events, latestOp.request_id, latestOp.text_digest, roSnap.inheritedEventCount);
+                const roTrace = this.observeOriginal(latestOp, roSnap.events, roSnap.inheritedEventCount);
                 if (roTrace.status === "completed") {
                   if (!this.isDbOpen()) return undefined;
                   transaction(this.db, () => {
@@ -1796,10 +1677,13 @@ export class CordisTaskHost {
             }
 
             try {
+              const validHandle = () => handle.access === "write" && handle.id === sessionId
+                && (!handle.header || handle.header.id === sessionId);
+              if (!validHandle()) return { sessionId, commandId: latestOp.command_id, closed: false, reason: "mismatch" };
               const { events } = await handle.read(0);
               if (!this.isDbOpen()) return undefined;
               const inherited = handle.inheritedEventCount ?? 0;
-              const trace = inspectCordisTaskEvents(events, latestOp.request_id, latestOp.text_digest, inherited);
+              const trace = this.observeOriginal(latestOp, events, inherited);
 
               if (trace.status === "corrupted") {
                 transaction(this.db, () => {
@@ -1913,6 +1797,10 @@ export class CordisTaskHost {
               }
 
               // V-8: recheck authorization, trusted clock & expiry after persisting intent and before touching the physical log.
+              const before = await handle.read(0);
+              if (!validHandle() || !isDeepStrictEqual(events, before.events)) {
+                return { sessionId, commandId: latestOp.command_id, closed: false, reason: "mismatch" };
+              }
               const haltedAfterIntent = usable();
               if (haltedAfterIntent) {
                 if (haltedAfterIntent === "deferred") {
@@ -1929,6 +1817,10 @@ export class CordisTaskHost {
               await handle.append(plan);
               await handle.flush();
               await this.options.onRecoverStep?.("recover.physical", sessionId);
+              const after = await handle.read(0);
+              if (!validHandle() || !isDeepStrictEqual([...events, ...plan], after.events)) {
+                return { sessionId, commandId: latestOp.command_id, closed: false, reason: "mismatch" };
+              }
 
               if (!this.isDbOpen()) return undefined;
               transaction(this.db, () => {
@@ -2512,7 +2404,7 @@ export class CordisTaskHost {
             const snap = await self.readSessionEvents(sessionId);
             need(self.isDbOpen());
             const priorTrace = snap
-              ? inspectCordisTaskEvents(snap.events, latestPrior.request_id, latestPrior.text_digest, snap.inheritedEventCount)
+              ? self.observeOriginal(latestPrior, snap.events, snap.inheritedEventCount)
               : null;
             need(priorTrace && priorTrace.status === "completed");
             transaction(self.db, () => {
@@ -2618,6 +2510,12 @@ export class CordisTaskHost {
             need(res?.accepted === true);
             await self.flushDurability(sessionId);
             need(self.isDbOpen());
+            const op = self.getOpByCommand(command.commandId);
+            const live = self.options.agents?.()?.get(sessionId)?.session;
+            const events = live?.snapshotEvents?.(0);
+            if (op && live?.id === sessionId && events && events.length === live.seq) {
+              self.observeOriginal(op, events, live.inheritedEventCount);
+            }
             const rootAfter = self.getRoot(sessionId);
             if (self.getTombstone(sessionId) || rootAfter?.withdrawn || rootAfter?.expired) {
               await self.stopLiveSession(sessionId).catch(() => undefined);
@@ -2662,7 +2560,7 @@ export class CordisTaskHost {
         const snapshot = await self.readSessionEvents(op.session_id);
         recheck();
         if (!snapshot) return undefined;
-        const trace = inspectCordisTaskEvents(snapshot.events, op.request_id, op.text_digest, snapshot.inheritedEventCount);
+        const trace = self.observeOriginal(op, snapshot.events, snapshot.inheritedEventCount);
         if (trace.status === "missing" || trace.status === "corrupted") return undefined;
 
         // P0-2: Opportunistically record closed=1 and clear active lease_expires whenever evidence observes a terminal phase.

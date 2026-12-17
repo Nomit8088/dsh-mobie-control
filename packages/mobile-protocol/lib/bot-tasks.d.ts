@@ -25,6 +25,8 @@ export type TaskRefusal = 'busy' | 'unverified';
  * so a node sends it only after this capability is negotiated; old nodes never send it.
  */
 export declare const BOT_CAP_TASK_BIND_REFUSAL: "bot/v1/task-bind-refusal";
+/** Read-only proof of the original bind and first message outside the recent window. */
+export declare const BOT_CAP_TASK_ANCHORS: "bot/v1/task-anchors";
 /** Verified host proof that a bind was refused before any session creation. Not a TaskReceipt phase. */
 export interface BotTaskBindRefusal {
     readonly refusal: TaskRefusal;
@@ -345,6 +347,11 @@ export interface BotTaskListResponse {
 export interface BotTaskGetResponse {
     readonly task: BotTaskView;
     readonly commands: readonly BotTaskCommandView[];
+    readonly commandAnchors?: {
+        readonly bind: BotTaskCommandView;
+        readonly first: BotTaskCommandView;
+        readonly total: number;
+    };
     readonly pendingHints: readonly BotTaskPendingHintView[];
     readonly files: readonly BotTaskFileRefView[];
     /** Present only for a session that negotiated {@link BOT_CAP_TASK_FILE_REFS}. */

@@ -187,6 +187,8 @@ export declare class TaskJournal {
     private readonly db;
     constructor(db: DatabaseSync);
     private readRow;
+    /** Integrity check for local journal joins only. Never authorizes a write or a wire receipt. */
+    verifyStoredReceipt(c: TaskCommand, row: Record<string, unknown>): TaskReceipt;
     status(c: TaskCommand): TaskReceipt | undefined;
     begin(c: TaskCommand, check?: () => void, bind?: BindIntent): {
         fresh: boolean;

@@ -75,9 +75,10 @@ export async function openStack(t) {
       async next(signal) {
         const [data] = await once(socket, 'message', { signal });
         // Hold a real Bridge reply past a shortened receive deadline or until the phone redials.
-        if (method === 'task/submit' && ['timeout', 'redial'].includes(fault.mode)) {
+        if ((method === 'task/submit' && ['timeout', 'redial'].includes(fault.mode))
+          || (method === 'task/bind' && fault.mode === 'bind-timeout')) {
           fault.hits++;
-          const deadline = fault.mode === 'timeout' ? AbortSignal.any([signal, AbortSignal.timeout(20)]) : signal;
+          const deadline = fault.mode === 'redial' ? signal : AbortSignal.any([signal, AbortSignal.timeout(20)]);
           if (!deadline.aborted) await once(deadline, 'abort');
           deadline.throwIfAborted();
         }

@@ -355,7 +355,13 @@ export class TaskJournal {
   private readRow(c: TaskCommand) {
     const row = this.db.prepare('SELECT * FROM task_commands WHERE command_id=?').get(c.commandId);
     if (!row) return;
-    if (row.principal !== identity(c) || row.kind !== c.kind || row.revision !== c.revision || row.digest !== c.payloadDigest)
+    return { receipt: this.verifyStoredReceipt(c, row), raw: String(row.receipt) };
+  }
+
+  /** Integrity check for local journal joins only. Never authorizes a write or a wire receipt. */
+  verifyStoredReceipt(c: TaskCommand, row: Record<string, unknown>): TaskReceipt {
+    if (row.command_id !== c.commandId || row.principal !== identity(c) || row.kind !== c.kind
+      || row.revision !== c.revision || row.digest !== c.payloadDigest)
       throw new Error('command conflict');
     const raw = String(row.receipt);
     const stored = JSON.parse(raw);
@@ -365,7 +371,7 @@ export class TaskJournal {
     if (row.request_id !== `task_${row.principal}` || !validReceipt(c,receipt) || receipt.requestId !== row.request_id)
       throw new Error('invalid persisted receipt');
     if (progressDigest !== receiptDigest(c,receipt)) throw new Error('invalid persisted receipt');
-    return {receipt:receipt as TaskReceipt,raw};
+    return receipt as TaskReceipt;
   }
 
   status(c: TaskCommand): TaskReceipt | undefined { return this.readRow(c)?.receipt; }

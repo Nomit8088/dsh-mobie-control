@@ -13,6 +13,7 @@ export interface TaskViewHostInfo {
     readonly online?: boolean;
 }
 export interface TaskViewContext {
+    readonly taskAnchors?: boolean;
     readonly tasksViewSupported: boolean;
     readonly canExecute: boolean;
     readonly resolveHost: (hostId: string) => TaskViewHostInfo | null;
@@ -96,6 +97,7 @@ export declare class TaskService {
     private isBindingProofValid;
     private readReceiptSafe;
     private hasUncorroboratedCommand;
+    private commandAnchors;
     private projectCommandView;
     private readProjectedPendingHints;
     private isTaskPendingSyncable;

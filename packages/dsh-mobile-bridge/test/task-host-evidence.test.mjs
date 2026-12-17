@@ -90,6 +90,29 @@ for (const [label, mutate] of Object.entries({
   assert.equal(f.observe(), 'associated');
 });
 
+test('H8 revoke during snapshot invalidates even a complete host match', t => {
+  const f = batch(t);
+  f.link();
+  f.session.snapshotEvents = () => {
+    f.store.revokeAll();
+    return f.events;
+  };
+  assert.equal(f.observe(), 'unknown');
+});
+
+for (const [reason, mutate] of Object.entries({
+  'wrong digest': f => { f.message.content[1].attachment.attachmentId = `sha256:${digest('other')}`; },
+  'missing original claim': f => { f.events[2].type = 'other'; },
+  'missing original recording': f => { f.events[3].type = 'other'; },
+  'wrong destination': f => { f.binding.workspaceId = 'other'; },
+  'invalid discard outcome': f => { f.events[2].data.outcome = 'edited'; },
+})) test(`H8 attachment evidence rejects ${reason}`, t => {
+  const f = batch(t);
+  f.link();
+  mutate(f);
+  assert.equal(f.observe(), reason === 'wrong destination' ? 'unknown' : 'associated');
+});
+
 test('H7 duplicate accepted before receipt resolution cannot certify the new batch', t => {
   const f = batch(t);
   f.link();

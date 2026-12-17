@@ -291,3 +291,38 @@ test('P4-B interaction correlation contracts: taskInteractions coupling, task/pe
     proto.pendingInteractionNotificationKey('h_1', 's_1', 'ik_2'),
   );
 });
+
+test('old nodes may echo task anchors but cannot assert the marker without view and execute', () => {
+  const caps = [...baseContext().negotiatedCaps, BOT_CAP_TASKS_EXECUTE, 'bot/v1/task-anchors'];
+  const context = baseContext({ negotiatedCaps: caps, tasksExecute: true });
+  assert.equal(parseBotContextV1(context)?.taskAnchors, undefined);
+  assert.equal(parseBotContextV1({ ...context, taskAnchors: true })?.taskAnchors, true);
+  for (const key of ['tasksView', 'tasksExecute']) {
+    const invalid = { ...context, taskAnchors: true };
+    delete invalid[key];
+    assert.equal(parseBotContextV1(invalid), null);
+  }
+  assert.equal(parseBotContextV1({ ...context, taskAnchors: true, negotiatedCaps: caps.slice(0, -1) }), null);
+});
+
+test('long task anchors preserve the exact overlap and reject conflicting command identities', () => {
+  const task = { ...sampleTaskView(), bindingRevision: 2 };
+  const command = i => ({ ...task.latestCommand, revision: 2, commandId: i.toString(16).padStart(64, '0'),
+    requestId: `task_${(i + 10000).toString(16).padStart(64, '0')}`, sessionId: task.target.sessionId });
+  const bind = { ...command(0), revision: 1, kind: 'bind', phase: 'bound', needsVerification: false };
+  delete bind.verificationReason;
+  const first = command(1);
+  for (const total of [201, 202, 500, 1000, 5000]) {
+    const commands = Array.from({ length: 200 }, (_, i) => command(total - 200 + i));
+    const detail = { task: { ...task, latestCommand: commands.at(-1) }, commands,
+      commandAnchors: { bind, first, total }, files: [], pendingHints: [], syncedAt: 1 };
+    assert.deepEqual(parseBotTaskGetResponse(detail), detail);
+    for (const change of [{ total: 200 }, { total: 1.1 }, { extra: true }, { first: commands[1] },
+      { first: { ...first, requestId: bind.requestId } }, { bind: { ...bind, sessionId: 'other' } },
+      { first: { ...first, revision: 1 } }, { bind: { ...bind, phase: 'completed' } }, { total: total === 201 ? 202 : 201 }]) {
+      assert.equal(parseBotTaskGetResponse({ ...detail, commandAnchors: { bind, first, total, ...change } }), null);
+    }
+    assert.equal(parseBotTaskGetResponse({ ...detail, commands: commands.slice(1) }), null);
+    assert.equal(parseBotTaskGetResponse({ ...detail, task }), null);
+  }
+});

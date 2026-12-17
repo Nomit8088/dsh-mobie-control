@@ -77,6 +77,9 @@ function createDsh() {
       },
       startTurn() {
         const msg = inbox.nextTurn.shift();
+        // Reattached agents continue the persisted turn counter, including seeded long histories.
+        const lastTurn = e.events.findLast(event => event.type === "turn/start")?.data.turn ?? 0;
+        nextTurn = Math.max(nextTurn, lastTurn + 1);
         const turn = nextTurn++;
         status = "running";
         push(e, "turn/start", { turn });
@@ -456,7 +459,7 @@ test("R2 N-9: a root skipped for missing persistence is reported and retried unt
   persistence = {
     async open(_sid, access) {
       return {
-        inheritedEventCount: 0,
+        id: _sid, access, inheritedEventCount: 0,
         async read() { return { events: structuredClone(e.events) }; },
         async append(events) { assert.equal(access, "write"); for (const ev of events) e.events.push(structuredClone(ev)); e.appends.push(events); },
         async flush() {}, async close() {},

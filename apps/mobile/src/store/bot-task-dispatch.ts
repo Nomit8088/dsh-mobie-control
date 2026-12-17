@@ -225,10 +225,55 @@ export class BotTaskDispatch {
     void this.host.persist?.().catch(() => this.sent.set(intent,"conflict"));
     return this.sent.get(intent) !== "conflict";
   }
+  private history(detail: NonNullable<BotTasksSessionState["detail"]>) {
+    const { commands, commandAnchors: anchors } = detail;
+    if (!anchors) return commands;
+    return [anchors.bind, anchors.first, ...commands.slice(anchors.total === 201 ? 1 : 0)];
+  }
+  // Re-read the original pins without rewriting any decision. An older conflict
+  // has no provenance, so even a complete match is only a candidate for review.
+  reviewConflict(context: BotContextV1, detail: NonNullable<BotTasksSessionState["detail"]>) {
+    const intent = this.intent(context,detail.taskId);
+    if (this.sent.has("failed")) return "本机锁记录无法核实，请本人检查存储和原主机，勿重发";
+    if (this.sent.get(intent) !== "conflict") return;
+    const { task } = detail;
+    const [bind,first] = this.history(detail);
+    const key = `${intent}/review`;
+    const manual = "，锁定保留，请本人在原主机核查，勿重发";
+    if (detail.error || task.recordState !== "authorized" || task.target.hostOnline !== true
+      || task.expiresAt <= this.host.now() || !task.canExecute) return "证据不足" + manual;
+    // The UI masks a conflicting bind after the first publication.
+    if (bind?.kind === "bind" && bind.phase === "unknown" && this.sent.has(key)) {
+      return detail.reconcileMessage ?? "证据不足" + manual;
+    }
+    let result = "证据不足";
+    if (bind?.kind === "bind" && bind.phase === "bound" && !bind.needsVerification && bind.sessionId
+      && first?.kind === "message" && first.revision === bind.revision + 1) {
+      const fields = { command:bind.commandId, request:bind.requestId, session:bind.sessionId, proof:["bound"],
+        messageCommand:first.commandId, messageRequest:first.requestId };
+      const entries = Object.entries(fields);
+      const untyped = this.sent.get(`${intent}/untypedRequest`);
+      if (bind.sessionId !== task.target.sessionId || (first.sessionId && first.sessionId !== bind.sessionId)
+        || (untyped && untyped !== this.hash(first.requestId) && untyped !== this.hash(bind.requestId))
+        || entries.some(([k,v]) => this.sent.has(`${intent}/${k}`) && this.sent.get(`${intent}/${k}`) !== this.hash(v))) {
+        result = "证据冲突";
+      } else if (entries.every(([k]) => this.sent.has(`${intent}/${k}`))) result = "原绑定与首条消息相符，可能为历史误判";
+    }
+    const digest = this.hash([intent,result,bind?.commandId ?? null,first?.commandId ?? null]);
+    if (this.sent.get(key) !== digest) {
+      this.sent.set(key,digest);
+      void this.host.persist?.().catch(() => this.sent.set("failed","1"));
+    }
+    return result + manual;
+  }
   private classifySend(intent: string, detail: NonNullable<BotTasksSessionState["detail"]>) {
-    const { task, commands } = detail;
-    const request = this.sent.get(`${intent}/untypedRequest`) ?? this.sent.get(`${intent}/messageRequest`);
-    if (!request || task.recordState !== "authorized" || task.taskId !== detail.taskId) return false;
+    const { task } = detail;
+    const commands = this.history(detail);
+    if (detail.error || task.recordState !== "authorized" || task.taskId !== detail.taskId) return false;
+    const first = commands[1];
+    const request = this.sent.get(`${intent}/untypedRequest`) ?? this.sent.get(`${intent}/messageRequest`)
+      ?? (this.sent.has(`${intent}/creating`) && first?.kind === "message" ? this.hash(first.requestId) : undefined);
+    if (!request) return false;
     const bind = commands.find(c => c.kind === "bind");
     if (!bind) return false;
     if (this.hash(bind.requestId) === request && !this.sent.has(`${intent}/messageRequest`)) {
@@ -253,10 +298,12 @@ export class BotTaskDispatch {
   canQueryMessage(context: BotContextV1, taskId: string, command: string, request: string,
     detail = this.host.tasks?.()?.detail) {
     const intent = this.intent(context,taskId);
-    if (!this.sent.has(`${intent}/untypedRequest`) && !this.sent.has(`${intent}/messageRequest`)) return true;
     if (this.sent.get(intent) === "conflict" || this.sent.has("failed")) return false;
+    if (!this.sent.has(intent)) return true;
+    if (this.sent.get(`${intent}/resuming`) === this.hash(true) && !this.sent.has(`${intent}/creating`)) return true;
     if (detail?.taskId !== taskId || detail.error || detail.task.taskId !== taskId || detail.task.recordState !== "authorized") return false;
-    const { commands, task } = detail;
+    const { task } = detail;
+    const commands = this.history(detail);
     const session = task.target.sessionId;
     const latest = task.latestCommand;
     const bind = commands[0], first = commands[1], current = commands.at(-1);
@@ -291,7 +338,7 @@ export class BotTaskDispatch {
       const intent = this.intent(context,task.taskId);
       if (!this.sent.has(intent)) continue;
       if (this.sent.get(intent) === "pending" || this.sent.has("failed")) pending.add(task.taskId);
-      const commands = task === detail?.task ? [...detail.commands,task.latestCommand] : [task.latestCommand];
+      const commands = task === detail?.task ? [...this.history(detail),task.latestCommand] : [task.latestCommand];
       for (const cmd of commands) {
         if (cmd?.kind !== "bind" || !cmd.commandId || !cmd.requestId) continue;
         const key = JSON.stringify([tasks.scopeKey,task.taskId,cmd.commandId,cmd.requestId]);
@@ -384,9 +431,10 @@ export class BotTaskDispatch {
       if (route && action !== "resolve" && action !== "deny") check(!routeBlock(route, this.host.now()));
       if (method === "bot/task/send") {
         const intent = this.intent(context,String(args.taskId));
-        check(original || !this.sent.has(intent));
+        check(!this.sent.has("failed") && this.sent.get(intent) !== "conflict" && (original || !this.sent.has(intent)));
         const previous = selected.map(m => this.sent.get(this.key(context,m.messageId)));
         this.sent.set(intent,"pending");
+        if (!this.sent.has(`${intent}/creating`)) this.pin(intent,route?.target.sessionId ? "resuming" : "creating",true);
         for (const m of selected) this.sent.set(this.key(context,m.messageId),intent);
         await this.host.persist?.();
         check(live() && this.sent.get(intent) === "pending" && !this.sent.has("failed"));

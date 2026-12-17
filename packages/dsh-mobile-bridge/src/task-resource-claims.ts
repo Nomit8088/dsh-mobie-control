@@ -1,3 +1,4 @@
+import { observeProcessTree, validProcessIdentity, type TaskProcessIdentity, type TaskProcessObserver } from './task-process-boundary.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, relative, sep } from 'node:path';
@@ -92,7 +93,13 @@ function normalize(request: TaskResourceRequest): TaskResourceRequest {
   return { owner, taskId, ownerRunId, resources: ordered };
 }
 
-interface StoredClaim { claim: TaskResourceClaim; files: string[][] }
+type Tracking = { state: 'reserved' } | { state: 'executing' | 'stopRequested'; identity: TaskProcessIdentity };
+interface StoredClaim { claim: TaskResourceClaim; files: string[][]; tracking?: Tracking }
+
+// Old readers reject the envelope. The claim suffix also prevents a missing envelope from looking legacy.
+function encode({ claim, files, tracking }: StoredClaim) {
+  return JSON.stringify(tracking ? { tracked: { claim, files }, tracking } : { claim, files });
+}
 
 // Match both the canonical name and the object, including ancestors reached through mount aliases.
 function identities(resources: readonly TaskResource[]) {
@@ -138,7 +145,10 @@ export class TaskResourceClaims {
   private readonly hostId: string;
   private readonly probe: TaskResourceProbe;
 
-  constructor(dbPath: string, hostId: string, probe: TaskResourceProbe) {
+  private readonly observe?: TaskProcessObserver;
+
+  constructor(dbPath: string, hostId: string, probe: TaskResourceProbe, observe?: TaskProcessObserver) {
+    this.observe = observe;
     if (!validId(hostId) || !isAbsolute(dbPath)) throw new Error('invalid host ledger');
     this.hostId = hostId;
     this.probe = probe;
@@ -162,11 +172,18 @@ export class TaskResourceClaims {
   private records(): StoredClaim[] {
     return this.db.prepare('SELECT * FROM task_resource_claims ORDER BY claim_id').all().map(row => {
       if (typeof row.body !== 'string' || digest(row.body) !== row.digest) throw new Error('damaged claim');
-      const { claim, files } = JSON.parse(row.body);
+      const parsed = JSON.parse(row.body);
+      const { claim, files } = parsed.tracked ?? parsed;
+      const tracking = parsed.tracking;
+      if (claim.claimId.endsWith('.tree') !== !!tracking || !!parsed.tracked !== !!tracking
+        || (tracking && !isDeepStrictEqual(tracking, { state: 'reserved' })
+          && (!['executing', 'stopRequested'].includes(tracking.state) || !validProcessIdentity(tracking.identity)))) {
+        throw new Error('unverified process registration');
+      }
       if (claim.hostId !== this.hostId || claim.claimId !== row.claim_id || !validId(claim.claimId)
           || !isDeepStrictEqual(claim, { ...normalize(claim), hostId: this.hostId, claimId: row.claim_id })
           || !isDeepStrictEqual(files, identities(claim.resources))) throw new Error('unverified claim');
-      return { claim, files };
+      return tracking ? { claim, files, tracking } : { claim, files };
     });
   }
 
@@ -228,14 +245,16 @@ export class TaskResourceClaims {
     return { state: 'clear' };
   }
 
-  acquire(request: TaskResourceRequest & { intentId?: string }): { state: 'acquired'; claim: TaskResourceClaim } | Blocked {
+  acquire(request: TaskResourceRequest & { intentId?: string; trackProcess?: boolean }): { state: 'acquired'; claim: TaskResourceClaim } | Blocked {
     return this.transaction(() => {
       let claim: TaskResourceClaim;
       // Recovery supplies a correlation id, never the release handle. Reusing an intent
       // must not allow a stale handle to release a later run.
       const prefix = request.intentId;
       if (prefix !== undefined && (typeof prefix !== 'string' || !/^[a-f0-9-]{36}$/.test(prefix))) return pause('identity');
-      const claimId = prefix ? `${prefix}.${randomUUID()}` : randomUUID();
+      if (request.trackProcess !== undefined && typeof request.trackProcess !== 'boolean') return pause('identity');
+      const tracking = request.trackProcess ? { state: 'reserved' } as const : undefined;
+      const claimId = (prefix ? `${prefix}.${randomUUID()}` : randomUUID()) + (tracking ? '.tree' : '');
       try { claim = { ...normalize(request), hostId: this.hostId, claimId }; }
       catch { return pause('inventory'); }
       const active = this.records();
@@ -245,14 +264,15 @@ export class TaskResourceClaims {
         const conflict = overlapping(claim.resources, files, held);
         if (conflict) return { state: 'waiting', reason: 'claim', kind: conflict.kind } as const;
       }
-      const body = JSON.stringify({ claim, files });
+      const record = tracking ? { claim, files, tracking } : { claim, files };
+      const body = encode(record);
       const blocked = this.inspect(claim, 'acquire');
       if (blocked) return blocked;
       if (!isDeepStrictEqual(normalize(request).resources, claim.resources)) return pause('inventory');
       const inserted = this.db.prepare('INSERT INTO task_resource_claims VALUES (?,?,?)')
         .run(claim.claimId, body, digest(body));
       const current = this.records();
-      if (inserted.changes !== 1 || !current.some(c => isDeepStrictEqual(c, { claim, files }))
+      if (inserted.changes !== 1 || !current.some(c => isDeepStrictEqual(c, record))
           || !isDeepStrictEqual(current.filter(c => c.claim.claimId !== claim.claimId), active)) {
         throw new Error('claim not recorded');
       }
@@ -260,13 +280,50 @@ export class TaskResourceClaims {
     });
   }
 
+  registerProcess(handle: TaskResourceClaim, identity: TaskProcessIdentity) {
+    return this.updateProcess(handle, 'executing', identity);
+  }
+
+  /** Records intent only. Never send a signal to a numeric PID. */
+  requestStop(handle: TaskResourceClaim) {
+    return this.updateProcess(handle, 'stopRequested');
+  }
+
+  private updateProcess(handle: TaskResourceClaim, state: 'executing' | 'stopRequested', supplied?: TaskProcessIdentity) {
+    return this.transaction(() => {
+      const row = this.records().find(r => isDeepStrictEqual(r.claim, handle));
+      if (!row?.tracking || row.tracking.state !== (state === 'executing' ? 'reserved' : 'executing')) return pause('identity');
+      const identity = row.tracking.state === 'reserved' ? structuredClone(supplied) : row.tracking.identity;
+      if (!identity || !validProcessIdentity(identity)
+        || observeProcessTree(this.observe, row.claim.claimId, identity) !== 'executing') return pause('ownerRun');
+      row.tracking = { state, identity };
+      const body = encode(row);
+      const updated = this.db.prepare('UPDATE task_resource_claims SET body=?,digest=? WHERE claim_id=?')
+        .run(body, digest(body), row.claim.claimId);
+      if (updated.changes !== 1 || !this.records().some(r => isDeepStrictEqual(r, row))) throw new Error('registration failed');
+      return { state };
+    });
+  }
+
+  verifyProcess(handle: TaskResourceClaim) {
+    try {
+      const row = this.records().find(r => isDeepStrictEqual(r.claim, handle));
+      if (row?.tracking && row.tracking.state !== 'reserved') {
+        return { state: observeProcessTree(this.observe, row.claim.claimId, row.tracking.identity) };
+      }
+    } catch { /* Missing or corrupt registration is never evidence of exit. */ }
+    return { state: 'unknown' } as const;
+  }
+
   /** A point-in-time check only. The caller still needs continuous OS enforcement until termination. */
   checkStart(handle: TaskResourceClaim): { state: 'held' } | Blocked {
     try {
-      if (!this.active().some(c => isDeepStrictEqual(c, handle))) return pause('identity');
+      const held = () => this.records().some(r => isDeepStrictEqual(r.claim, handle)
+        && (!r.tracking || r.tracking.state === 'reserved'));
+      if (!held()) return pause('identity');
       const blocked = this.inspect(handle, 'acquire');
       if (blocked) return blocked;
-      return this.active().some(c => isDeepStrictEqual(c, handle)) ? { state: 'held' } : pause('identity');
+      return held() ? { state: 'held' } : pause('identity');
     } catch { return pause('storage'); }
   }
 
@@ -277,6 +334,9 @@ export class TaskResourceClaims {
       if (!claim || !isDeepStrictEqual(handle, claim)) return pause('identity');
       const blocked = this.inspect(claim, 'release', proof);
       if (blocked) return blocked;
+      if (claim.claimId.endsWith('.tree') && (proof === 'neverStarted' || this.verifyProcess(claim).state !== 'releasable')) {
+        return pause('ownerRun');
+      }
       // A file may have been replaced while the host was checking occupancy.
       this.active();
       const removed = this.db.prepare('DELETE FROM task_resource_claims WHERE claim_id=?').run(claim.claimId);

@@ -833,6 +833,8 @@ export interface BotContextV1 {
   readonly taskQueue?: true;
   /** Explicit managed task execution (`bot/task/send` and `bot/task/status`). Requires {@link BOT_CAP_TASKS_EXECUTE} and node `dshDispatch.taskWrites`. */
   readonly tasksExecute?: true;
+  /** Explicit support for original command proofs. Legacy nodes can echo unknown caps. */
+  readonly taskAnchors?: true;
   /** P7: negotiated `bot/v1/spaces`; topic routing and `bot/space/*` are available. */
   readonly spaces?: true;
   /** P6: negotiated `bot/v1/knowledge` (requires `spaces`); `bot/knowledge/*` are available. */

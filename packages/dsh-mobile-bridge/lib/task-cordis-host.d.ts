@@ -430,6 +430,7 @@ export declare class CordisTaskHost {
      * Safe to invoke both before delivery (pre-delivery tombstone) and during an active turn.
      */
     private terminateSessionUnlocked;
+    private observeOriginal;
     private originalEnded;
     private stopLiveSession;
     /**

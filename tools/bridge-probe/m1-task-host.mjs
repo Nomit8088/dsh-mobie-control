@@ -41,7 +41,7 @@ export async function openHost(dir, { hostId, accountId, now, authEpoch, grantEp
   function attach(id, events) {
     histories.set(id, events);
     agents.set(id, { status: 'idle', inbox: { nextTurn: [], nextStep: [] },
-      session: { id, snapshotEvents: (offset = 0) => events.slice(offset) } });
+      session: { id, inheritedEventCount: 0, get seq() { return events.length; }, snapshotEvents: (offset = 0) => events.slice(offset) } });
   }
   for (const [id, events] of histories) attach(id, events);
   const workspace = { id: 'ws', path: root, title: 'Untrusted title', sessionIds: [...histories.keys()] };
@@ -73,8 +73,11 @@ export async function openHost(dir, { hostId, accountId, now, authEpoch, grantEp
       // No deduplication here. Each delivery consumes one synthetic turn, even on a duplicate.
       const events = histories.get(sessionId), turn = events.length + 1;
       const emit = (type, data) => events.push({ type, data, seq: events.length, time: now });
+      const message = { id: `msg_${turn}`, role: 'user', source: { kind: 'user', rpcId: requestId }, content };
+      emit('agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 0, inserted: [structuredClone(message)] });
       emit('turn/start', { turn });
-      emit('user/message', { id: `msg_${turn}`, role: 'user', source: { kind: 'user', rpcId: requestId }, content });
+      emit('agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [] });
+      emit('user/message', message);
       emit('turn/end', { turn, reason: { kind: 'completed' } });
       appendFileSync(sink, JSON.stringify({ sessionId, requestId, content }) + '\n');
       fence.descendants.set(requestId, 'stopped');

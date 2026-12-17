@@ -61,7 +61,7 @@ function controller(dir, cut, history) {
   const sessionPersistence = () => ({
     async open(id, access) {
       if (!ids().includes(id)) throw new Error('missing session');
-      return { id, inheritedEventCount: 0, async read(offset) { return { events: events(id).slice(offset) }; },
+      return { id, access, inheritedEventCount: 0, async read(offset) { return { events: events(id).slice(offset) }; },
         async append(batch) { assert.equal(access, 'write'); append(id, batch); }, async flush() {}, async close() {} };
     },
   });

@@ -28,6 +28,8 @@ export type TaskRefusal = 'busy' | 'unverified';
  * so a node sends it only after this capability is negotiated; old nodes never send it.
  */
 export const BOT_CAP_TASK_BIND_REFUSAL = 'bot/v1/task-bind-refusal' as const;
+/** Read-only proof of the original bind and first message outside the recent window. */
+export const BOT_CAP_TASK_ANCHORS = 'bot/v1/task-anchors' as const;
 /** Verified host proof that a bind was refused before any session creation. Not a TaskReceipt phase. */
 export interface BotTaskBindRefusal {
   readonly refusal: TaskRefusal;
@@ -594,6 +596,11 @@ export interface BotTaskListResponse {
 export interface BotTaskGetResponse {
   readonly task: BotTaskView;
   readonly commands: readonly BotTaskCommandView[];
+  readonly commandAnchors?: {
+    readonly bind: BotTaskCommandView;
+    readonly first: BotTaskCommandView;
+    readonly total: number;
+  };
   readonly pendingHints: readonly BotTaskPendingHintView[];
   readonly files: readonly BotTaskFileRefView[];
   /** Present only for a session that negotiated {@link BOT_CAP_TASK_FILE_REFS}. */
@@ -1113,7 +1120,7 @@ export function parseBotTaskListResponse(value: unknown): BotTaskListResponse | 
 
 export function parseBotTaskGetResponse(value: unknown): BotTaskGetResponse | null {
   if (!isPlain(value) || !hasOnlyKeys(value, [
-    'task', 'commands', 'pendingHints', 'files', 'fileReferences', 'syncedAt',
+    'task', 'commands', 'commandAnchors', 'pendingHints', 'files', 'fileReferences', 'syncedAt',
   ])) return null;
   const task = parseBotTaskView(value.task);
   if (!task || !Array.isArray(value.commands) || !Array.isArray(value.pendingHints) || !Array.isArray(value.files)
@@ -1128,6 +1135,30 @@ export function parseBotTaskGetResponse(value: unknown): BotTaskGetResponse | nu
     if (!cmd || seenCmds.has(cmd.commandId)) return null;
     seenCmds.add(cmd.commandId);
     commands.push(cmd);
+  }
+  let commandAnchors: BotTaskGetResponse['commandAnchors'];
+  const anchors = value.commandAnchors;
+  if (anchors !== undefined) {
+    if (!isPlain(anchors) || !hasOnlyKeys(anchors, ['bind', 'first', 'total'])
+      || !posInt(anchors.total) || anchors.total <= 200 || commands.length !== 200) return null;
+    const bind = parseCommandView(anchors.bind);
+    const first = parseCommandView(anchors.first);
+    if (!bind || bind.kind !== 'bind' || !bind.sessionId || bind.sessionId !== task.target.sessionId
+      || bind.phase !== 'bound' || bind.needsVerification || !posInt(bind.revision)
+      || bind.revision + 1 !== task.bindingRevision || !first || first.kind !== 'message'
+      || JSON.stringify(task.latestCommand) !== JSON.stringify(commands.at(-1))) return null;
+    // With exactly 201 commands the first message is also the start of the window.
+    if (anchors.total === 201 && JSON.stringify(first) !== JSON.stringify(commands[0])) return null;
+    const ids = new Set([bind.commandId]);
+    const requests = new Set([bind.requestId]);
+    for (const cmd of anchors.total === 201 ? commands : [first, ...commands]) {
+      if (cmd.kind !== 'message' || cmd.revision !== task.bindingRevision
+        || (cmd.sessionId !== undefined && cmd.sessionId !== bind.sessionId)
+        || ids.has(cmd.commandId) || requests.has(cmd.requestId)) return null;
+      ids.add(cmd.commandId);
+      requests.add(cmd.requestId);
+    }
+    commandAnchors = { bind, first, total: anchors.total };
   }
   const pendingHints: BotTaskPendingHintView[] = [];
   const seenHints = new Set<string>();
@@ -1161,6 +1192,7 @@ export function parseBotTaskGetResponse(value: unknown): BotTaskGetResponse | nu
   return {
     task,
     commands,
+    ...(commandAnchors ? { commandAnchors } : {}),
     pendingHints,
     files,
     ...(fileReferences ? { fileReferences } : {}),

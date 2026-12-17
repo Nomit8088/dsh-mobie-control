@@ -238,3 +238,33 @@ test('M1 bound topic is excluded even with the managed space id', async t => {
   assert.equal(s.frames.length, 0);
   s.verify(0, []);
 });
+
+test('M1 lost creation reply: reconnect reads only and reconciles the exact bind once', async t => {
+  const s = await setup(t);
+  const taskId = await s.prepare(false);
+  s.fault.mode = 'bind-timeout';
+  await s.run('send');
+  assert.equal(s.fault.hits, 1);
+  s.verify(1, []);
+  const bind = s.frames.find(r => r.method === 'task/bind');
+  const { command } = bind.args;
+  const pending = s.ledger.tasks.journal.status(command);
+  assert.equal(pending.phase, 'unknown');
+  assert.equal(bind.response.value.phase, 'bound');
+  await s.store.reconnectActive();
+  await s.store.openTaskDetail(taskId);
+  await waitFor(() => s.active().tasks.detail?.loading === false, 'reopened bind');
+  const detail = s.active().tasks.detail.task;
+  assert.equal(detail.needsVerification, true);
+  assert.equal(s.count('bot/task/status'), 0);
+  assert.equal(s.count('bot/task/send'), 1);
+  const status = await s.store.reconcileTaskStatus(taskId, command.commandId, pending.requestId);
+  assert.equal(status?.phase, 'bound');
+  assert.equal(status.sessionId, s.dsh.calls.creates[0]);
+  assert.deepEqual(s.frames.filter(r => r.method === 'task/status').map(r => r.args.command), [command]);
+  assert.equal(s.count('bot/task/send'), 1);
+  s.verify(1, []);
+  t.diagnostic(JSON.stringify({ taskId, commandId: command.commandId, requestId: pending.requestId,
+    sessionId: status.sessionId, statusCalls: s.count('bot/task/status'), sendCalls: s.count('bot/task/send'),
+    before: pending.phase, after: s.ledger.tasks.journal.status(command).phase }));
+});

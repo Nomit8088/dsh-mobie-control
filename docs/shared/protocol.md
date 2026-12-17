@@ -1924,6 +1924,8 @@ Bridge 按连接类型硬编码方法白名单（`BOT_DSH_METHODS`），白名�
 
 ### 受管任务协议
 
+长任务详情保留最近 200 条命令。手机与节点协商 `bot/v1/task-anchors` 且节点明确返回 `taskAnchors: true` 时，原主话题的 `bot/task/get` 才可额外返回 `commandAnchors`。双方仍需任务查看与执行权限。`bind` 是原会话绑定，`first` 是首条消息，`total` 是命令总数。绑定完成后版本加一，后续消息沿用该绑定版本。总数为 201 时首条消息与窗口第一项必须完全一致。其余情况拒绝重复命令或请求、矛盾会话与版本。只可按已核实的原身份查证，不能据此重投、解锁其他消息或推定窗口外中间消息的结果。
+
 `bot/v1/tasks` 仅用于个人 Bot 私聊。节点要求本人空间、话题和 DSH 调度能力，客户端同时检查 `tasks: true`。请求必须携带本人 `threadId`，写请求另带 `operationId`。共享群和个人群均拒绝。显式执行与只读对账入口 `bot/task/send` 与 `bot/task/status` 另受独立可选能力位 `bot/v1/tasks-execute`（对应 `bot/accepted.context.tasksExecute: true`）与节点写开关 `dshDispatch.taskWrites`（默认关闭）双重门禁保护；模型工具、群聊与无人值守定时任务不可调用。方法和字段见[请求契约](../../packages/mobile-protocol/src/bot-tasks.ts)。
 
 执行和队列要求本人受管技能空间、未绑定业务空间的私聊主话题。节点与宿主分别记录绑定和消息命令。绑定成功只确定目标会话。回包丢失、取消请求无结论、回执矛盾或缺少持久记录时保持 `unknown`，只用原 `taskId`、`commandId`、`requestId` 查证，复核主体、授权代次、目标、载荷摘要、回合与来源序号。受理、排队和运行均未完成。`completed` 才表明该命令完成。`failed`、`cancelled` 分别表示失败和取消，均不能推断未产生副作用。

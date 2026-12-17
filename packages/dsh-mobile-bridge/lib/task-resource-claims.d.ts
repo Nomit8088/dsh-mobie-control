@@ -1,3 +1,4 @@
+import { type TaskProcessIdentity, type TaskProcessObserver } from './task-process-boundary.ts';
 /** Host-local identities only. Use databaseFile for a local file and database for a logical instance. */
 export type TaskResource = {
     kind: 'directory' | 'environment' | 'databaseFile';
@@ -55,7 +56,8 @@ export declare class TaskResourceClaims {
     private readonly db;
     private readonly hostId;
     private readonly probe;
-    constructor(dbPath: string, hostId: string, probe: TaskResourceProbe);
+    private readonly observe?;
+    constructor(dbPath: string, hostId: string, probe: TaskResourceProbe, observe?: TaskProcessObserver);
     close(): void;
     /** For trusted recovery only. An unreadable ledger must not look empty. */
     active(): TaskResourceClaim[];
@@ -72,10 +74,24 @@ export declare class TaskResourceClaims {
     conflicts(resources: readonly TaskResource[]): TaskResourceConflict;
     acquire(request: TaskResourceRequest & {
         intentId?: string;
+        trackProcess?: boolean;
     }): {
         state: 'acquired';
         claim: TaskResourceClaim;
     } | Blocked;
+    registerProcess(handle: TaskResourceClaim, identity: TaskProcessIdentity): Blocked | {
+        state: "executing" | "stopRequested";
+    };
+    /** Records intent only. Never send a signal to a numeric PID. */
+    requestStop(handle: TaskResourceClaim): Blocked | {
+        state: "executing" | "stopRequested";
+    };
+    private updateProcess;
+    verifyProcess(handle: TaskResourceClaim): {
+        state: string;
+    } | {
+        readonly state: "unknown";
+    };
     /** A point-in-time check only. The caller still needs continuous OS enforcement until termination. */
     checkStart(handle: TaskResourceClaim): {
         state: 'held';

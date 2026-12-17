@@ -374,6 +374,70 @@ export class TaskService {
         }
         return false;
     }
+    // Compare the independent journal order with the task index. Never infer the first
+    // message from a suffix, or use a missing/corrupt journal receipt as an anchor.
+    commandAnchors(scope, owner, task, viewCtx) {
+        const session = task.target.sessionId;
+        if (!session || !viewCtx.taskAnchors || !viewCtx.canExecute || task.state !== "authorized")
+            return;
+        // Journal keys are one-way hashes. Independently enumerate possible message IDs
+        // within this authenticated owner, since task_events retains only the last 500.
+        const contexts = this.db.prepare("SELECT id FROM task_records WHERE owner=? AND kind='context' LIMIT 8193").all(owner);
+        if (contexts.length > 8192)
+            return;
+        const unmatched = new Set(contexts.map(row => taskHash([task.taskId, "message", String(row.id)])));
+        const firstCall = this.get(owner, "firstCall", task.taskId);
+        const statusCheck = this.get(owner, "statusCheck", task.taskId);
+        const rows = this.db.prepare(`SELECT r.id,r.data,j.rowid AS position,j.* FROM task_records r
+      LEFT JOIN task_commands j ON j.command_id=r.id WHERE r.owner=? AND r.kind='command'
+      AND json_extract(r.data,'$.command.taskId')=? ORDER BY r.rowid ASC`);
+        let total = 0, previous = 0;
+        let bind, first;
+        let current;
+        for (const row of rows.iterate(owner, task.taskId)) {
+            const entry = JSON.parse(String(row.data));
+            const { command: c, contextId } = entry;
+            const kind = total === 0 ? "bind" : "message";
+            if (!Number.isSafeInteger(row.position) || Number(row.position) <= previous || c.kind !== kind
+                || c.commandId !== row.id || c.commandId !== taskHash([task.taskId, kind, total ? contextId : "initial"])
+                || c.hostId !== task.target.hostId || c.platformId !== scope.platformId || c.nodeId !== scope.nodeId
+                || c.accountId !== scope.accountId || c.botId !== scope.botId || c.spaceId !== scope.spaceId
+                || c.revision !== task.bindingRevision - (total ? 0 : 1))
+                return;
+            if (total && !unmatched.delete(c.commandId))
+                return;
+            let receipt;
+            try {
+                receipt = this.journal.verifyStoredReceipt(c, row);
+            }
+            catch {
+                return;
+            }
+            if (receipt.sessionId ? receipt.sessionId !== session : contextId !== task.contextId)
+                return;
+            if (total === 0) {
+                bind = this.projectCommandView(entry, firstCall, statusCheck, false).view;
+                if (bind.phase !== "bound" || bind.needsVerification || bind.sessionId !== session)
+                    return;
+            }
+            else if (total === 1) {
+                if (current !== contextId)
+                    return;
+                first = this.projectCommandView(entry, firstCall, statusCheck, false).view;
+                if (first.refusal && !viewCtx.taskRefusalSupported)
+                    return;
+            }
+            previous = Number(row.position);
+            current = contextId;
+            total++;
+        }
+        if (!bind || !first || current !== task.contextId)
+            return;
+        if (unmatched.size && this.db.prepare(`SELECT 1 FROM json_each(?) AS ids
+      JOIN task_commands AS j ON j.command_id=ids.value LIMIT 1`).get(JSON.stringify([...unmatched])))
+            return;
+        return { bind, first, total };
+    }
     projectCommandView(entry, firstCall, statusCheck, bindRefusalSupported) {
         const { command, contextId } = entry;
         const status = this.readReceiptSafe(command);
@@ -493,11 +557,10 @@ export class TaskService {
         }
         const firstCall = this.get(owner, "firstCall", task.taskId);
         const statusCheck = this.get(owner, "statusCheck", task.taskId);
-        const commandRows = this.db.prepare("SELECT data FROM task_records WHERE owner=? AND kind='command' AND json_extract(data,'$.command.taskId')=? ORDER BY rowid ASC").all(owner, task.taskId);
+        const commandRows = this.db.prepare("SELECT data FROM task_records WHERE owner=? AND kind='command' AND json_extract(data,'$.command.taskId')=? ORDER BY rowid DESC LIMIT 200").all(owner, task.taskId).reverse();
         const bindRefusalSupported = false;
         const projectedEntries = commandRows
             .map(row => JSON.parse(String(row.data)))
-            .slice(-200)
             .map(entry => this.projectCommandView(entry, firstCall, statusCheck, bindRefusalSupported));
         const currentContextEntry = [...projectedEntries].reverse().find(entry => entry.view.kind === "message" && entry.contextId === task.contextId);
         if (currentContextEntry
@@ -875,13 +938,12 @@ export class TaskService {
         const firstCall = this.get(owner, "firstCall", task.taskId);
         const statusCheck = this.get(owner, "statusCheck", task.taskId);
         const activeGuard = firstCall ?? statusCheck;
-        const commandRows = this.db.prepare("SELECT data FROM task_records WHERE owner=? AND kind='command' AND json_extract(data,'$.command.taskId')=? ORDER BY rowid ASC").all(owner, task.taskId);
+        const commandRows = this.db.prepare("SELECT data FROM task_records WHERE owner=? AND kind='command' AND json_extract(data,'$.command.taskId')=? ORDER BY rowid DESC LIMIT 200").all(owner, task.taskId).reverse();
         const bindRefusalSupported = viewCtx.bindRefusalSupported === true && viewCtx.canExecute
             && hostAuthorized(hostInfo, task) && hostInfo.online === true && !task.target.sessionId
             && task.state === "authorized" && syncedAt < task.expiresAt;
         const projectedEntries = commandRows
             .map(row => JSON.parse(String(row.data)))
-            .slice(-200)
             .map(entry => this.projectCommandView(entry, firstCall, statusCheck, bindRefusalSupported));
         const commands = projectedEntries.map(({ view }) => {
             if (viewCtx.taskRefusalSupported || !view.refusal)
@@ -1798,9 +1860,15 @@ export class TaskService {
             this.projectQueueForRead(owner, task.taskId, sources);
             const syncedAt = this.now();
             const detail = this.projectTaskDetail(scope, owner, task, host, viewCtx, syncedAt);
+            // A damaged 201-row history can look like an intact 200-row projection.
+            const checkHistory = viewCtx.taskAnchors === true && detail.task.canExecute && host.online === true
+                && task.bindingRevision > 1 && detail.task.latestCommand?.kind === "message";
+            const anchors = checkHistory ? this.commandAnchors(scope, owner, task, viewCtx) : undefined;
             const response = {
-                task: detail.task,
+                task: checkHistory && !anchors ? { ...detail.task, canReconcileStatus: false,
+                    summary: "历史证据不足或超出查证范围，请本人在原主机核查，勿重发" } : detail.task,
                 commands: detail.commands,
+                ...(anchors && anchors.total > 200 ? { commandAnchors: anchors } : {}),
                 pendingHints: viewCtx.taskInteractionsSupported === true ? detail.pendingHints : [],
                 files: viewCtx.readFiles ? viewCtx.readFiles(task.taskId).slice(0, 100) : [],
                 syncedAt,

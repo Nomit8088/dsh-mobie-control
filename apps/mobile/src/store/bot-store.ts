@@ -24,6 +24,7 @@ import {
   BOT_CAP_CTEAM_CONNECTION,
   BOT_CAP_DSH_DISPATCH,
   BOT_CAP_TASKS,
+  BOT_CAP_TASK_ANCHORS,
   BOT_CAP_TASK_REFUSAL,
   BOT_CAP_TASK_BIND_REFUSAL,
   isTaskExecuteRpcMethod,
@@ -973,11 +974,14 @@ export class BotStore {
       if (live && current.context && tasks !== current.tasks) this.taskDispatch.inspect(current.context,tasks,this.bindConflicts);
       const detail = tasks.detail;
       const latest = detail?.task.latestCommand;
-      if (current.context && detail?.task.canReconcileStatus && latest?.kind === "message"
-        && current.context.negotiatedCaps.includes(BOT_CAP_TASK_BIND_REFUSAL)
+      const review = live && current.context && current.tasks.snapshotSource === "live" && current.tasks.detail
+        && latest?.kind === "message" ? this.taskDispatch.reviewConflict(current.context,current.tasks.detail) : undefined;
+      if (review && detail) {
+        tasks = { ...tasks, detail: { ...detail, task: { ...detail.task, canReconcileStatus: false }, reconcileMessage: review } };
+      } else if (current.context && detail?.task.canReconcileStatus && latest?.kind === "message"
         && !this.taskDispatch.canQueryMessage(current.context,detail.taskId,latest.commandId,latest.requestId,detail)) {
         tasks = { ...tasks, detail: { ...detail, task: { ...detail.task, canReconcileStatus: false },
-          reconcileMessage: "消息记录不完整或不一致，结果待核实，请刷新任务详情" } };
+          reconcileMessage: "消息记录不完整或不一致，结果待核实，请刷新任务详情。仍无法核实请本人在原主机核查，勿重发" } };
       }
       if (tasks !== current.tasks) next = { ...next, active: { ...current, tasks } };
     }
@@ -3497,6 +3501,11 @@ export class BotStore {
     ) {
       throw new BotError("turn/cancelled");
     }
+    if (result && typeof result === "object" && "commandAnchors" in result
+      && (method !== "bot/task/get" || !supportsBotTasksView(context) || !supportsBotTasksExecute(context)
+        || context.taskAnchors !== true || !context.negotiatedCaps.includes(BOT_CAP_TASK_ANCHORS))) {
+      throw new BotError("protocol/bad-frame", "未协商任务历史查证");
+    }
     if (!context.negotiatedCaps.includes(BOT_CAP_TASK_REFUSAL) && hasTaskRefusal(result)) {
       throw new BotError("protocol/bad-frame", "未协商任务拒绝回执");
     }
@@ -4245,6 +4254,7 @@ export class BotStore {
             detail: {
               taskId,
               task: detailRes.task,
+              commandAnchors: detailRes.commandAnchors,
               commands: detailRes.commands,
               pendingHints: detailRes.pendingHints,
               files: detailRes.files,
@@ -4436,6 +4446,7 @@ export class BotStore {
             detail: {
               taskId: targetTaskId,
               task: detailRes.task,
+              commandAnchors: detailRes.commandAnchors,
               commands: detailRes.commands,
               pendingHints: detailRes.pendingHints,
               files: detailRes.files,
@@ -5047,8 +5058,9 @@ export class BotStore {
 
     const recorded = detail.commands.find(c => c.commandId === commandId)
       ?? (detail.task.latestCommand?.commandId === commandId ? detail.task.latestCommand : undefined);
-    if (recorded?.kind === "message" && context.negotiatedCaps.includes(BOT_CAP_TASK_BIND_REFUSAL)
-      && !this.taskDispatch.canQueryMessage(context,taskId,commandId,requestId)) return null;
+    if (recorded?.kind === "message" && (!detail.task.canReconcileStatus || detail.error
+      || detail.task.latestCommand?.commandId !== commandId || detail.task.latestCommand.requestId !== requestId
+      || !this.taskDispatch.canQueryMessage(context,taskId,commandId,requestId))) return null;
     if (recorded?.kind === "bind" && context.negotiatedCaps.includes(BOT_CAP_TASK_BIND_REFUSAL)
       && !this.taskDispatch.canQuery(context,taskId,commandId,requestId)) return null;
     if (!commandId || !requestId || !recorded || recorded.requestId !== requestId) {
@@ -5460,6 +5472,7 @@ export class BotStore {
               ? {
                   ...curDetail,
                   task: live,
+                  commandAnchors: detailRes.commandAnchors,
                   commands: detailRes.commands,
                   pendingHints: detailRes.pendingHints,
                   files: detailRes.files,

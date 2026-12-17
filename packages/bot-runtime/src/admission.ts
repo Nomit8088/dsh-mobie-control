@@ -22,7 +22,7 @@ import {
   BOT_CAP_MAIL_CONNECTION,
   BOT_CAP_GITLAB_CONNECTION,
   BOT_CAP_CTEAM_CONNECTION,
-  BOT_CAP_DSH_DISPATCH, BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_FILES, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASK_BIND_REFUSAL, BOT_CAP_TASKS_EXECUTE,
+  BOT_CAP_DSH_DISPATCH, BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_FILES, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASK_BIND_REFUSAL, BOT_CAP_TASK_ANCHORS, BOT_CAP_TASKS_EXECUTE,
   BOT_CAP_OBSIDIAN_CONNECTION,
   BOT_CAP_MODEL_OPTIONS,
   BOT_CAP_REASONING,
@@ -1625,7 +1625,8 @@ export class BotNodeHandshakeSession {
       if (cap === BOT_CAP_TASKS_VIEW || cap === BOT_CAP_TASK_REFUSAL) return !!managedSpace && scope.permissions.dshDispatch === true
         && this.#offeredCaps.includes(BOT_CAP_TASKS) && this.#offeredCaps.includes(BOT_CAP_DSH_DISPATCH)
         && this.#offeredCaps.includes(BOT_CAP_THREADS);
-      if (cap === BOT_CAP_TASK_BIND_REFUSAL) return this.#controller.taskBindRefusalEnabled && this.#controller.taskWritesEnabled() && !!managedSpace
+      if (cap === BOT_CAP_TASK_BIND_REFUSAL || cap === BOT_CAP_TASK_ANCHORS) return (cap === BOT_CAP_TASK_ANCHORS
+        || this.#controller.taskBindRefusalEnabled) && this.#controller.taskWritesEnabled() && !!managedSpace
         && scope.permissions.dshDispatch === true && this.#offeredCaps.includes(BOT_CAP_TASKS_EXECUTE)
         && this.#offeredCaps.includes(BOT_CAP_TASKS_VIEW) && this.#offeredCaps.includes(BOT_CAP_TASKS)
         && this.#offeredCaps.includes(BOT_CAP_DSH_DISPATCH) && this.#offeredCaps.includes(BOT_CAP_THREADS);
@@ -1690,6 +1691,7 @@ export class BotNodeHandshakeSession {
       ...(negotiatedCaps.includes(BOT_CAP_TASK_QUEUE) && negotiatedCaps.includes(BOT_CAP_TASKS_VIEW)
         && negotiatedCaps.includes(BOT_CAP_TASKS) && negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH) && managedSpace
         ? { taskQueue: true as const } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_TASK_ANCHORS) ? { taskAnchors: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_TASKS_EXECUTE) ? { tasksExecute: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH) ? { dshDispatch: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_SPACES) ? { spaces: true as const } : {}),

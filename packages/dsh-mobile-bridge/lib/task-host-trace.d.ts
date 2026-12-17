@@ -1,0 +1,9 @@
+import type { CordisEventTrace, CordisSessionEventLike, CordisUserMessageLike } from "./task-cordis-host.ts";
+interface ExpectedFile {
+    digest: string;
+    bytes: number;
+}
+export declare function matchesTaskInput(message: CordisUserMessageLike, requestId: string, textDigest: string, files?: readonly ExpectedFile[]): boolean;
+/** A claim by itself is not a recording. Only a unique queue → claim → user/message chain can finish. */
+export declare function traceTaskInput(events: readonly CordisSessionEventLike[], requestId: string, textDigest: string, inherited?: number, files?: readonly ExpectedFile[]): CordisEventTrace;
+export {};

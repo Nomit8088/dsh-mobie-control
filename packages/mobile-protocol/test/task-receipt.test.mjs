@@ -122,3 +122,21 @@ test('r8 U1: cancelled permits turnless pre-turn cancellation with monotonic sou
   assert.deepEqual(journal.record(started,running),running);
   assert.throws(()=>journal.record(started,{...r2,phase:'cancelled',sessionId:'s',sourceSeq:3}),/invalid receipt/);
 });
+
+test('joined command evidence rejects swapped row IDs, owners, payloads and damaged receipts', t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const journal = new TaskJournal(db);
+  const command = { platformId: 'p', accountId: 'a', nodeId: 'n', botId: 'b', spaceId: 'sp', hostId: 'h',
+    taskId: 't', commandId: 'one', revision: 2, kind: 'message', payloadDigest: taskHash('test') };
+  const { receipt } = journal.begin(command);
+  const row = db.prepare('SELECT * FROM task_commands').get();
+  assert.deepEqual(journal.verifyStoredReceipt(command, row), receipt);
+  for (const field of Object.keys(row)) {
+    assert.throws(() => journal.verifyStoredReceipt(command, { ...row, [field]: 'swapped' }));
+  }
+  for (const key of ['accountId', 'platformId', 'nodeId', 'spaceId', 'hostId', 'taskId', 'botId']) {
+    assert.throws(() => journal.verifyStoredReceipt({ ...command, [key]: 'other' }, row));
+  }
+  assert.deepEqual(journal.status(command), receipt);
+});
