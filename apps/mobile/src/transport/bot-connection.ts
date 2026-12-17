@@ -30,6 +30,7 @@ import {
   BOT_CAP_TASK_FILES,
   BOT_CAP_TASK_QUEUE,
   BOT_CAP_TASK_REFUSAL,
+  BOT_CAP_TASK_BIND_REFUSAL,
   BOT_CAP_GITLAB_CONNECTION,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_GROUPS,
@@ -135,6 +136,7 @@ export const BOT_CLIENT_CAPS = [
   BOT_CAP_TASK_FILES,
   BOT_CAP_TASK_QUEUE,
   BOT_CAP_TASK_REFUSAL,
+  BOT_CAP_TASK_BIND_REFUSAL,
   BOT_CAP_CHAT_FEATURES,
   BOT_CAP_TURN_STATUS,
   BOT_CAP_TURN_SOURCES,
@@ -191,6 +193,11 @@ export function supportsBotTasksExecute(context: BotContextV1 | null | undefined
   return supportsBotTasks(context)
     && context?.tasksExecute === true
     && context.negotiatedCaps.includes(BOT_CAP_TASKS_EXECUTE);
+}
+
+/** Optional pre-create bind refusal projection on task views and status receipts. */
+export function supportsBotTaskBindRefusal(context: BotContextV1 | null | undefined): boolean {
+  return supportsBotTasksView(context) && context?.negotiatedCaps.includes(BOT_CAP_TASK_BIND_REFUSAL) === true;
 }
 
 /** P5 node queue (`bot/task/queue/*`): negotiated cap AND the `taskQueue` marker on top of the read-only task view. */

@@ -1,3 +1,4 @@
+import { BIND_CONFLICT, cachedCommand, cachedTask } from "./bot-tasks.ts";
 /**
  * Keystore-encrypted offline read-only task snapshot & local ordinary draft cache (P4-C).
  *
@@ -302,6 +303,13 @@ function boundCommands(
   return tail;
 }
 
+// A later list or detail refresh must not replace a local conflict with a stale refusal.
+function keepConflict(previous: BotTaskView | undefined, next: BotTaskView): BotTaskView {
+  return previous?.summary === BIND_CONFLICT && previous.latestCommand?.kind === "bind"
+    && previous.latestCommand.commandId === next.latestCommand?.commandId
+    && previous.latestCommand.requestId === next.latestCommand.requestId ? previous : next;
+}
+
 function sanitizeDetailSnapshot(
   raw: unknown,
   spaceId: string,
@@ -311,8 +319,8 @@ function sanitizeDetailSnapshot(
   if (!parsed) return null;
   if (parsed.task.spaceId !== spaceId || parsed.task.originThreadId !== threadId) return null;
   return {
-    task: parsed.task,
-    commands: boundCommands(parsed.task, parsed.commands),
+    task: cachedTask(parsed.task),
+    commands: boundCommands(parsed.task, parsed.commands).map(cachedCommand),
     pendingHints: parsed.pendingHints,
     files: parsed.files,
     syncedAt: parsed.syncedAt,
@@ -382,7 +390,7 @@ function parseStoredScopeEntry(value: unknown, owner: BotCacheSessionOwner): Sto
       return null;
     }
     seenItemIds.add(parsedItem.taskId);
-    items.push(parsedItem);
+    items.push(cachedTask(parsedItem));
   }
 
   const rawDetails = asPlainObject(row.details);
@@ -558,7 +566,26 @@ export class BotTaskSnapshotCache {
     return this.pending;
   }
 
+  // Independent of display eviction. No raw source text, IDs or proof values on disk.
+  readonly dispatchLocks = new Map<string,string>();
+  saveDispatchLocks(): Promise<void> {
+    const raw = JSON.stringify([...this.dispatchLocks]);
+    const job = this.pending.then(() => this.storage.set("bot.dispatch.locks.v1",raw));
+    this.pending = job.catch(async () => {
+      this.dispatchLocks.set("failed","1");
+      // A transient failure may still allow a durable stop marker. Never replay the RPC.
+      await this.storage.set("bot.dispatch.locks.v1",JSON.stringify([...this.dispatchLocks])).catch(() => {});
+    });
+    return job;
+  }
   async init(session: BotCacheSessionOwner | null): Promise<void> {
+    try {
+      const locks = await this.storage.get("bot.dispatch.locks.v1");
+      if (locks) for (const pair of JSON.parse(locks)) {
+        if (!Array.isArray(pair) || pair.length !== 2 || pair.some(v => typeof v !== "string" || !v)) throw Error();
+        this.dispatchLocks.set(pair[0],pair[1]);
+      }
+    } catch { this.dispatchLocks.set("failed","1"); }
     this.owner = session;
     this.registration = undefined;
     const rev = ++this.revision;
@@ -645,6 +672,7 @@ export class BotTaskSnapshotCache {
   ): void {
     if (!this.matchesLiveOwnerAndReg(scope) || !isValidScope(scope) || !isTimestamp(syncedAt)) return;
 
+    const prior = this.scopes.find(e => e.scopeKey === botTaskCacheScopeKey(scope));
     const sanitized: BotTaskView[] = [];
     const seenIds = new Set<string>();
     for (const rawItem of items) {
@@ -654,7 +682,7 @@ export class BotTaskSnapshotCache {
       if (RESERVED_KEYS.has(parsed.taskId)) continue;
       if (seenIds.has(parsed.taskId)) continue;
       seenIds.add(parsed.taskId);
-      sanitized.push(parsed);
+      sanitized.push(keepConflict(prior?.details[parsed.taskId]?.task, cachedTask(parsed)));
     }
 
     const key = botTaskCacheScopeKey(scope);
@@ -722,7 +750,8 @@ export class BotTaskSnapshotCache {
     const key = botTaskCacheScopeKey(scope);
     const existing = this.scopes.find(e => e.scopeKey === key) ?? null;
     const now = this.now();
-    const task = sanitized.task;
+    const task = keepConflict(existing?.details[sanitized.task.taskId]?.task, sanitized.task);
+    if (task !== sanitized.task) return;
 
     const existingItems = existing?.items ?? [];
     const idx = existingItems.findIndex(item => item.taskId === task.taskId);

@@ -1,6 +1,7 @@
 import { randomBytes, sign } from "node:crypto";
 import { BotError, b64urlDecode, botTaskProofSigningBytes, checkPlatformWindow, isBotTaskReadMethod, parseBotTaskChallenge, parseBotTaskLeaseRequest, platformCanonicalJson, platformExact, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex, nodeVerifyEd25519 } from "./admission.js";
+import { agreeBindRefusal, bindRefusalProofSigningBytes, parseBindRefusalAccepted, parseBindRefusalChallenge, BIND_REFUSAL_VERSION, } from "@dsh-mobile/protocol/task-journal";
 /** Bridge errors a read-only method may report verbatim. Everything else stays `dsh/unavailable`. */
 const READ_PASSTHROUGH_CODES = new Set([
     "file/conflict", "file/not-found", "file/too-large", "file/type-denied", "deliverable/invalid-range", "dsh/target-changed",
@@ -133,7 +134,7 @@ export async function openDshTaskSession(options) {
 }
 /** One lease, one authenticated channel, one RPC. A lost write response never triggers a resend. */
 export async function requestDshTask(options) {
-    const { sync, nodeKeyPair, dial, authorize, method } = options;
+    const { sync, nodeKeyPair, dial, authorize, method, bindRefusal } = options;
     const readOnly = isBotTaskReadMethod(method);
     const signal = AbortSignal.any([options.signal, AbortSignal.timeout(25_000)]);
     const check = () => { signal.throwIfAborted(); authorize(); };
@@ -175,24 +176,62 @@ export async function requestDshTask(options) {
     };
     let socket;
     let sent = false;
+    let channel;
     try {
         current();
-        socket = await dial({ taskVersion: 2, tailnetEndpoint, tlsSpkiSha256B64 }, signal);
-        current();
-        const offer = { t: "platform/task-offer", schemaVersion: 2, lease, connectionNonce: randomBytes(32).toString("base64url") };
-        const text = platformCanonicalJson(offer);
-        socket.send(text);
-        const challenge = parseBotTaskChallenge(JSON.parse(await socket.next(signal)));
-        const digest = nodeSha256Hex(Buffer.from(text));
-        if (!challenge || !nodeVerifyEd25519(b64urlDecode(binding.hostPublicKey), botTaskProofSigningBytes("host-proof", digest, challenge.nonce), b64urlDecode(challenge.hostProof)))
-            throw new BotError("auth/invalid");
-        current();
-        const proof = sign(null, botTaskProofSigningBytes("bot-node-proof", digest, challenge.nonce), nodeKeyPair.privateKey);
-        socket.send(platformCanonicalJson({ t: "platform/task-hello", schemaVersion: 2, botNodeProof: proof.toString("base64url") }));
-        if (!platformExact(JSON.parse(await socket.next(signal)), { t: t => t === "platform/task-accepted", schemaVersion: v => v === 2 })) {
-            throw new BotError("dsh/unavailable");
-        }
-        current();
+        const open = async (v3) => {
+            const s = await dial({ taskVersion: 2, tailnetEndpoint, tlsSpkiSha256B64 }, signal);
+            try {
+                current();
+                const connectionNonce = randomBytes(32).toString("base64url");
+                const offer = v3
+                    ? { t: "platform/task-offer", schemaVersion: 3, lease, connectionNonce, bindRefusal: BIND_REFUSAL_VERSION }
+                    : { t: "platform/task-offer", schemaVersion: 2, lease, connectionNonce };
+                const text = platformCanonicalJson(offer);
+                s.send(text);
+                const first = JSON.parse(await s.next(signal));
+                // An old host rejects schema v3 unparsed and closes. Only that explicit rejection may downgrade this connection.
+                if (v3 && platformExact(first, { t: t => t === "platform/bot-rejected", schemaVersion: v => v === 1,
+                    code: value => value === "protocol/bad-frame" })) {
+                    s.close();
+                    return null;
+                }
+                const challenge = v3 ? parseBindRefusalChallenge(first) : parseBotTaskChallenge(first);
+                const digest = nodeSha256Hex(Buffer.from(text));
+                const transcript = v3 ? bindRefusalProofSigningBytes : botTaskProofSigningBytes;
+                if (!challenge || !nodeVerifyEd25519(b64urlDecode(binding.hostPublicKey), transcript("host-proof", digest, challenge.nonce), b64urlDecode(challenge.hostProof)))
+                    throw new BotError("auth/invalid");
+                current();
+                const proof = sign(null, transcript("bot-node-proof", digest, challenge.nonce), nodeKeyPair.privateKey);
+                s.send(platformCanonicalJson(v3
+                    ? { t: "platform/task-hello", schemaVersion: 3, botNodeProof: proof.toString("base64url") }
+                    : { t: "platform/task-hello", schemaVersion: 2, botNodeProof: proof.toString("base64url") }));
+                const accepted = JSON.parse(await s.next(signal));
+                const acceptedOk = v3
+                    ? parseBindRefusalAccepted(accepted) !== null
+                    : platformExact(accepted, { t: t => t === "platform/task-accepted", schemaVersion: v => v === 2 });
+                if (!acceptedOk)
+                    throw new BotError("dsh/unavailable");
+                current();
+                if (!v3)
+                    return { socket: s };
+                const hostVersion = challenge.bindRefusal;
+                const negotiated = agreeBindRefusal({ authenticated: true, version: BIND_REFUSAL_VERSION }, { authenticated: true, version: hostVersion });
+                if (!negotiated)
+                    throw new BotError("dsh/unavailable");
+                return { socket: s, channel: negotiated };
+            }
+            catch (error) {
+                s.close();
+                throw error;
+            }
+        };
+        const opened = (bindRefusal === true ? await open(true) : null) ?? await open(false);
+        if (!opened)
+            throw new BotError("dsh/host-offline");
+        socket = opened.socket;
+        channel = opened.channel;
+        options.onBindChannel?.(channel);
         sent = true;
         socket.send(frame);
         const response = JSON.parse(await socket.next(signal));

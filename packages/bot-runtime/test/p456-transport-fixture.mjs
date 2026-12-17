@@ -87,7 +87,7 @@ export function connectWs(url) {
   };
 }
 
-export async function createTaskServerFixture(t, { taskWrites = false, taskQueue = false, callHandler, lookupHandler, discoveredItems } = {}) {
+export async function createTaskServerFixture(t, { taskWrites = false, taskBindRefusalEnabled = false, taskQueue = false, callHandler, lookupHandler, discoveredItems } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "bot-p456-rpc-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const now = Date.now();
@@ -192,7 +192,7 @@ export async function createTaskServerFixture(t, { taskWrites = false, taskQueue
     getTime: () => ({ now, trusted: true, lastTrustedNow: now }),
     getKeyset: () => keyset,
     getSignedPolicy: () => currentPolicy,
-    managedSkillsEnabled: true,
+    managedSkillsEnabled: true, taskBindRefusalEnabled,
     getSkillContext: () => ({ maxPrivateSkills: 5, publicCount: 0, privateCount: 0 }),
   });
 

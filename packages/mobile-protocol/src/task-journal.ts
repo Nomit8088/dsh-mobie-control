@@ -4,7 +4,9 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { DatabaseSync } from 'node:sqlite';
 import { platformCanonicalJson } from './platform-sign.ts';
-import { PLATFORM_MAX_SIGNED_BYTES } from './platform.ts';
+import { PLATFORM_MAX_SIGNED_BYTES, isPlatformBase64url } from './platform.ts';
+import { BOT_TASK_PATH, parseBotTaskChallenge, parseBotTaskHello, parseBotTaskOffer, type BotTaskSignedLease } from './task-wire.ts';
+import { utf8 } from './util.ts';
 
 export interface CommandKey {
   platformId: string; accountId: string; nodeId: string; botId: string; spaceId: string;
@@ -128,6 +130,71 @@ export function negotiatedBind(channel?: BindChannel): channel is BindChannel {
   return channel?.authenticated === true && channel.hostVersion === BIND_REFUSAL_VERSION
     && channel.nodeVersion === BIND_REFUSAL_VERSION;
 }
+
+/** One side's authenticated capability claim: the transport decides authenticity, never a request or reply body. */
+export interface BindRefusalCapability { readonly authenticated: boolean; readonly version?: unknown }
+/** Both sides must be authenticated and speak the same bind refusal version. */
+export function agreeBindRefusal(node: BindRefusalCapability | undefined, host: BindRefusalCapability | undefined): BindChannel | undefined {
+  if (!node || !host || node.authenticated !== true || host.authenticated !== true) return;
+  if (node.version !== BIND_REFUSAL_VERSION || host.version !== BIND_REFUSAL_VERSION) return;
+  return Object.freeze({authenticated: true, hostVersion: BIND_REFUSAL_VERSION, nodeVersion: BIND_REFUSAL_VERSION} as const);
+}
+
+/** A node that supports bind refusal offers schema version 3 of the task handshake. Old hosts reject v3 unparsed. */
+export interface BindRefusalOffer {
+  t: 'platform/task-offer'; schemaVersion: 3; lease: BotTaskSignedLease; connectionNonce: string;
+  bindRefusal: typeof BIND_REFUSAL_VERSION;
+}
+export interface BindRefusalChallenge {
+  t: 'platform/task-challenge'; schemaVersion: 3; nonce: string; hostProof: string;
+  bindRefusal: typeof BIND_REFUSAL_VERSION;
+}
+export interface BindRefusalHello { t: 'platform/task-hello'; schemaVersion: 3; botNodeProof: string }
+export interface BindRefusalAccepted {
+  t: 'platform/task-accepted'; schemaVersion: 3; bindRefusal: typeof BIND_REFUSAL_VERSION;
+}
+const exactKeys = (value: object, keys: readonly string[]) => {
+  const own = Object.keys(value);
+  return own.length === keys.length && keys.every(key => Object.hasOwn(value, key));
+};
+/** Strict v3 parsers. The v2 envelope is validated by the unchanged v2 parser, so no legacy rule is relaxed. */
+export function parseBindRefusalOffer(value: unknown): BindRefusalOffer | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const v = value as Record<string, unknown>;
+  if (v.t !== 'platform/task-offer' || v.schemaVersion !== 3 || v.bindRefusal !== BIND_REFUSAL_VERSION
+    || !exactKeys(v, ['t','schemaVersion','lease','connectionNonce','bindRefusal'])) return null;
+  return parseBotTaskOffer({t: 'platform/task-offer', schemaVersion: 2, lease: v.lease, connectionNonce: v.connectionNonce})
+    ? value as BindRefusalOffer : null;
+}
+export function parseBindRefusalChallenge(value: unknown): BindRefusalChallenge | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const v = value as Record<string, unknown>;
+  if (v.t !== 'platform/task-challenge' || v.schemaVersion !== 3 || v.bindRefusal !== BIND_REFUSAL_VERSION
+    || !exactKeys(v, ['t','schemaVersion','nonce','hostProof','bindRefusal'])) return null;
+  return parseBotTaskChallenge({t: 'platform/task-challenge', schemaVersion: 2, nonce: v.nonce, hostProof: v.hostProof})
+    ? value as BindRefusalChallenge : null;
+}
+export function parseBindRefusalHello(value: unknown): BindRefusalHello | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const v = value as Record<string, unknown>;
+  if (v.t !== 'platform/task-hello' || v.schemaVersion !== 3
+    || !exactKeys(v, ['t','schemaVersion','botNodeProof'])) return null;
+  return parseBotTaskHello({t: 'platform/task-hello', schemaVersion: 2, botNodeProof: v.botNodeProof})
+    ? value as BindRefusalHello : null;
+}
+export function parseBindRefusalAccepted(value: unknown): BindRefusalAccepted | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const v = value as Record<string, unknown>;
+  if (v.t !== 'platform/task-accepted' || v.schemaVersion !== 3 || v.bindRefusal !== BIND_REFUSAL_VERSION
+    || !exactKeys(v, ['t','schemaVersion','bindRefusal'])) return null;
+  return value as BindRefusalAccepted;
+}
+/** Distinct transcript domain for v3. A proof made for v2 can never verify a v3 connection or vice versa. */
+export function bindRefusalProofSigningBytes(role: 'host-proof' | 'bot-node-proof', offerDigest: string, hostNonce: string): Uint8Array {
+  if ((role !== 'host-proof' && role !== 'bot-node-proof') || !/^[a-f0-9]{64}$/.test(offerDigest)
+    || !isPlatformBase64url(hostNonce, 32)) throw new TypeError('Invalid bind refusal transcript');
+  return utf8(platformCanonicalJson(['dsh-mobile/bot-task-bind-refusal/v1', BOT_TASK_PATH, role, offerDigest, hostNonce]));
+}
 function makeProof(c: TaskCommand, requestId: string, targetDigest: string, sourceSeq: number, refusal: TaskRefusal) {
   const stage = 'refused-before-create' as const;
   const sessionId = `s_${createHash('sha256').update(`${c.commandId}\0${requestId}`).digest('hex').slice(0,32)}`;
@@ -144,13 +211,20 @@ export function isBindCandidate(c: TaskCommand, value: unknown, channel?: BindCh
     && Number.isSafeInteger(sourceSeq) && sourceSeq > 0 && (refusal === 'busy' || refusal === 'unverified')
     && isDeepStrictEqual(value,makeProof(c,`task_${identity(c)}`,targetDigest,sourceSeq,refusal));
 }
-type BindIntent = {channel: BindChannel; payload: unknown; side: 'host' | 'node'};
+/** `host` carries the channel negotiated on the connection that is creating. A `node` intent is local bookkeeping:
+ * it records what this node supports before any connection exists and can never authorise or publish a refusal. */
+type BindIntent =
+  | { readonly channel: BindChannel; readonly payload: unknown; readonly side: 'host' }
+  | { readonly channel?: BindChannel; readonly nodeVersion?: typeof BIND_REFUSAL_VERSION;
+      readonly payload: unknown; readonly side: 'node' };
 
-function bindContext(command: TaskCommand, requestId: string, intent: BindIntent): BindRefusalContext {
+function bindContext(command: TaskCommand, requestId: string, intent: {
+  readonly payload: unknown; readonly side: 'host' | 'node'; readonly hostVersion: string; readonly nodeVersion: string;
+}): BindRefusalContext {
   const payload = intent.payload as BindRefusalContext['payload'];
   const original = {taskId:command.taskId,commandId:command.commandId,requestId};
   return {command,original,payload,targetDigest:taskHash(payload.target),
-    hostVersion:intent.channel.hostVersion,nodeVersion:intent.channel.nodeVersion};
+    hostVersion:intent.hostVersion as BindRefusalContext['hostVersion'],nodeVersion:intent.nodeVersion as BindRefusalContext['nodeVersion']};
 }
 
 /** Only digests and immutable coordinates survive. The host never needs to reload a lease or message. */
@@ -165,8 +239,15 @@ class BindDecisions {
     ) STRICT`);
   }
   pending(c: TaskCommand, id: string, intent: BindIntent) {
-    if (!this.db.isTransaction || !negotiatedBind(intent.channel)) throw new Error('invalid bind channel');
-    const ctx = bindContext(c,id,intent);
+    const nodeChannel = intent.side === 'node'
+      ? (negotiatedBind(intent.channel) ? intent.channel
+        : intent.nodeVersion === BIND_REFUSAL_VERSION ? {hostVersion:intent.nodeVersion,nodeVersion:intent.nodeVersion} : undefined)
+      : undefined;
+    if (!this.db.isTransaction || (intent.side === 'host'
+      ? !negotiatedBind(intent.channel) : nodeChannel === undefined)) throw new Error('invalid bind channel');
+    const ctx = bindContext(c,id,intent.side === 'host'
+      ? {payload:intent.payload,side:'host',hostVersion:intent.channel.hostVersion,nodeVersion:intent.channel.nodeVersion}
+      : {payload:intent.payload,side:'node',hostVersion:nodeChannel!.hostVersion,nodeVersion:nodeChannel!.nodeVersion});
     const {targetDigest,payload} = ctx;
     if (!validBindContext(ctx)) throw new Error('invalid bind intent');
     const coordinates = JSON.stringify({version:BIND_REFUSAL_VERSION,taskId:c.taskId,hostId:c.hostId,
@@ -212,18 +293,37 @@ class BindDecisions {
     if (row?.side !== 'host' || (row.state !== 'busy' && row.state !== 'unverified')) return null;
     return makeProof(c,id,row.target,row.seq,row.state);
   }
+  /** The node's own durable observation of a verified host proof. Never a host decision and never a send permit. */
+  confirmed(c: TaskCommand, id: string): BindProof | undefined {
+    if (this.db.isTransaction || !isTaskCommand(c) || c.kind !== 'bind') return;
+    try {
+      if (this.db.prepare('SELECT receipt FROM task_commands WHERE command_id=? AND request_id=?').get(c.commandId,id)?.receipt
+        !== JSON.stringify({requestId:id,phase:'unknown'})) return;
+      const row = this.read(c,id);
+      // The sealed node state stores the host sequence independently of the local primary key.
+      // Legacy digest-only rows lack that provenance, even when the two sequences happen to coincide.
+      if (row?.side !== 'node' || !row.state.startsWith('[')) return;
+      const [refusal,sourceSeq,digest] = JSON.parse(row.state);
+      if ((refusal !== 'busy' && refusal !== 'unverified') || !Number.isSafeInteger(sourceSeq) || sourceSeq < 1
+        || row.state !== JSON.stringify([refusal,sourceSeq,digest])) return;
+      const proof = makeProof(c,id,row.target,sourceSeq,refusal);
+      if (proof.refusalDigest === digest) return proof;
+    } catch { return; } // Corrupt or unavailable storage cannot attest a refusal.
+  }
   observe(c: TaskCommand, id: string, payload: unknown, channel: BindChannel | undefined, reply: unknown) {
-    if (!negotiatedBind(channel)) return;
+    if (this.db.isTransaction || !negotiatedBind(channel)) return;
     const row = this.read(c,id);
     if (row?.side !== 'node' || row.state === 'conflict') return;
-    const ctx = bindContext(c,id,{payload,channel,side:'node'});
+    const ctx = bindContext(c,id,{payload,side:'node',hostVersion:channel.hostVersion,nodeVersion:channel.nodeVersion});
     if (row.target !== ctx.targetDigest || verifyBindRefusal(ctx,reply,[]) !== 'refused') return;
     const proof = reply as BindProof;
-    if (row.state !== proof.refusalDigest) {
-      this.change(c,id,row,row.state === 'pending' ? proof.refusalDigest : 'conflict');
-      if (row.state !== 'pending') return;
+    const observed = JSON.stringify([proof.refusal,proof.sourceSeq,proof.refusalDigest]);
+    if (row.state !== observed) {
+      const matches = row.state === 'pending' || row.state === proof.refusalDigest;
+      this.change(c,id,row,matches ? observed : 'conflict');
+      if (!matches) return;
     }
-    return proof;
+    if (this.confirmed(c,id)?.refusalDigest === proof.refusalDigest) return proof;
   }
   beforeBound(c: TaskCommand, id: string) {
     const row = this.read(c,id);

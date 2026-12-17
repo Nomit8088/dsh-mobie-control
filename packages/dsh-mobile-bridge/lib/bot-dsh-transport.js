@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
 import { BOT_DSH_PATH, botTaskProofSigningBytes, parseBotTaskOffer, parseBotTaskHello, BridgeError, CLOSE_CODES, DEFAULT_LIMITS, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES, botDshProofSigningBytes, isTailnetHost, makeResError, parseBotDshEndpoint, parseBotDshHello, parseBotDshOffer, parsePlatformCanonicalWire, platformCanonicalJson, platformExact, } from "@dsh-mobile/protocol";
 import { sha256Hex, verifyEd25519 } from "./platform-http.js";
+import { agreeBindRefusal, bindRefusalProofSigningBytes, parseBindRefusalHello, parseBindRefusalOffer, BIND_REFUSAL_VERSION, } from "@dsh-mobile/protocol/task-journal";
 const require = createRequire(import.meta.url);
 const BotWebSocketServer = require("ws").WebSocketServer;
 const MAX_PENDING = 8;
@@ -25,14 +26,22 @@ export class BotDshHandshake {
     signer;
     tasks;
     taskWrites;
-    constructor(admission, signer, tasks = false, taskWrites = false) {
+    /** Host side of the optional bind refusal capability. Off unless the task writer itself can decide. */
+    bindRefusal;
+    /** Wire version this connection negotiated; 3 only with an authenticated v3 offer and host support. */
+    version = 2;
+    /** Present only after a complete v3 hello; never derived from a request or reply body. */
+    channel;
+    constructor(admission, signer, tasks = false, taskWrites = false, bindRefusal = false) {
         this.taskWrites = taskWrites;
         this.tasks = tasks;
+        this.bindRefusal = tasks && bindRefusal;
         this.admission = admission;
         this.signer = signer;
     }
     offer(raw) {
-        const offer = this.tasks ? parseBotTaskOffer(raw) : parseBotDshOffer(raw);
+        const v3 = this.tasks && this.bindRefusal ? parseBindRefusalOffer(raw) : null;
+        const offer = v3 ?? (this.tasks ? parseBotTaskOffer(raw) : parseBotDshOffer(raw));
         if (!offer || this.transcript)
             return this.rejected("protocol/bad-frame");
         const decision = this.admission.recheckBotDsh(offer.lease);
@@ -40,8 +49,14 @@ export class BotDshHandshake {
             return this.rejected(decision.code);
         const digest = sha256Hex(platformCanonicalJson(offer));
         const nonce = randomBytes(32).toString("base64url");
-        const hostProof = this.signer.sign((this.tasks ? botTaskProofSigningBytes : botDshProofSigningBytes)("host-proof", digest, nonce));
-        this.transcript = { lease: offer.lease, digest, nonce };
+        const bytes = v3 ? bindRefusalProofSigningBytes : this.tasks ? botTaskProofSigningBytes : botDshProofSigningBytes;
+        const hostProof = this.signer.sign(bytes("host-proof", digest, nonce));
+        this.transcript = { lease: offer.lease, digest, nonce, v3: Boolean(v3) };
+        this.version = v3 ? 3 : 2;
+        if (v3) {
+            return { t: "platform/task-challenge", schemaVersion: 3, nonce, hostProof: Buffer.from(hostProof).toString("base64url"),
+                bindRefusal: BIND_REFUSAL_VERSION };
+        }
         if (this.tasks)
             return { t: "platform/task-challenge", schemaVersion: 2, nonce, hostProof: Buffer.from(hostProof).toString("base64url") };
         return { t: "platform/bot-challenge", schemaVersion: 1, nonce, hostProof: Buffer.from(hostProof).toString("base64url") };
@@ -49,15 +64,23 @@ export class BotDshHandshake {
     hello(raw) {
         const transcript = this.transcript;
         delete this.transcript;
-        const hello = this.tasks ? parseBotTaskHello(raw) : parseBotDshHello(raw);
+        const v3 = transcript?.v3 === true;
+        const hello = v3 ? parseBindRefusalHello(raw) : this.tasks ? parseBotTaskHello(raw) : parseBotDshHello(raw);
         if (!transcript || !hello)
             return { code: "protocol/bad-frame" };
         const decision = this.admission.recheckBotDsh(transcript.lease);
         if (!decision.admit)
             return { code: decision.code };
-        const message = (this.tasks ? botTaskProofSigningBytes : botDshProofSigningBytes)("bot-node-proof", transcript.digest, transcript.nonce);
+        const bytes = v3 ? bindRefusalProofSigningBytes : this.tasks ? botTaskProofSigningBytes : botDshProofSigningBytes;
+        const message = bytes("bot-node-proof", transcript.digest, transcript.nonce);
         if (!verifyEd25519(Buffer.from(decision.grant.nodePublicKey, "base64url"), message, Buffer.from(hello.botNodeProof, "base64url"))) {
             return { code: "auth/invalid" };
+        }
+        if (v3) {
+            const channel = agreeBindRefusal({ authenticated: true, version: BIND_REFUSAL_VERSION }, { authenticated: true, version: BIND_REFUSAL_VERSION });
+            if (!channel)
+                return { code: "protocol/bad-frame" };
+            this.channel = channel;
         }
         return { lease: transcript.lease };
     }
@@ -130,6 +153,7 @@ class BotDshConnection {
     id = "bot-dsh-" + randomBytes(16).toString("hex");
     handshake;
     lease;
+    bindChannel;
     closing = false;
     offered = false;
     handshakeTimer;
@@ -262,9 +286,14 @@ class BotDshConnection {
             return;
         }
         this.lease = hello.lease;
+        this.bindChannel = this.handshake.channel;
         clearTimeout(this.handshakeTimer);
         if (this.recheck())
-            this.send(platformCanonicalJson(this.handshake.tasks ? { t: "platform/task-accepted", schemaVersion: 2 } : { t: "platform/bot-accepted", schemaVersion: 1 }));
+            this.send(platformCanonicalJson(this.handshake.tasks
+                ? (this.handshake.version === 3
+                    ? { t: "platform/task-accepted", schemaVersion: 3, bindRefusal: BIND_REFUSAL_VERSION }
+                    : { t: "platform/task-accepted", schemaVersion: 2 })
+                : { t: "platform/bot-accepted", schemaVersion: 1 }));
     }
     async dispatch(lease, frame) {
         if (this.inFlight.size >= DEFAULT_LIMITS.maxInFlight || !this.transport.acquireRequest()) {
@@ -275,6 +304,7 @@ class BotDshConnection {
         const scope = {
             taskWrites: this.handshake.taskWrites,
             ...(lease.purpose === "bot-task-lease" ? { taskLease: lease } : {}),
+            ...(this.bindChannel ? { bindChannel: this.bindChannel } : {}),
             connectionId: this.id,
             accountId: lease.payload.accountId,
             nodeId: lease.payload.nodeId,

@@ -2,6 +2,8 @@
 
 状态：当前维护。适用 `apps/mobile`。源码分层见[模块说明](../../apps/mobile/README.md)，版本规则见[独立发布](../releases.md)。
 
+绑定时按原意图保存请求、命令、会话和决定的指纹。新建任务的发送结果既可能属于绑定，也可能属于随后首条消息。无拒绝证明的 `unknown` 先保留请求指纹。待授权详情到达后，按绑定会话、有序的命令记录和请求身份区分绑定与首条消息。`revision` 是绑定版本，同一次绑定下的消息可以同版本。查证当前消息时同时匹配 `commandId` 和 `requestId`。节点仅投影最近 200 条命令，受保护的新建任务缺少原绑定或首条消息记录时保持待核实。消息回执丢失时保留已确认的绑定，只查证原消息。首次回复与后续视图冲突时冻结原文。手机漏收拒绝后，只有当前连接的原任务可取得本地查证资格，执行权限保持关闭。验证时先经过实际界面门禁，再核对原文列表和投递次数。
+
 [派发面板](../../apps/mobile/src/ui/codex/BotTaskDispatchPanel.tsx)通过 [store](../../apps/mobile/src/store/bot-task-dispatch.ts)分开处理目标发现、原文修订、授权和发送。检查本人私聊主话题、连接上下文和[协商能力](../shared/protocol.md#受管任务协议)，切换后丢弃过期响应。已有任务走[节点暂存](../../apps/mobile/src/store/bot-task-queue.ts)，重连不触发提交。回环验证见[联合用例](../../tools/bridge-probe/m1-task-e2e.test.mjs)，另需签名 APK 和真机验证。
 
 ## 环境与入口

@@ -4,6 +4,7 @@ import {
   type BotContextV1, type BotTaskAction, type BotTaskEvidenceMessage, type BotTaskTargetView,
   type BotTaskView, type TaskRpcMethod,
 } from "@dsh-mobile/protocol";
+import type { BotTasksSessionState } from "./bot-tasks.ts";
 import type { BotChatMessage } from "./bot-store.ts";
 
 interface Candidate extends BotTaskTargetView {
@@ -36,6 +37,10 @@ type Rpc = (method: TaskRpcMethod, args: Record<string, unknown>) => Promise<unk
 interface Host {
   context(): BotContextV1 | null;
   messages(): readonly BotChatMessage[];
+  tasks?(): BotTasksSessionState | undefined;
+  locks?: Map<string,string>;
+  persist?(): Promise<void>;
+  login?(): string | undefined;
   used(): ReadonlySet<string>;
   detail(): BotTaskView | undefined;
   now(): number;
@@ -157,14 +162,14 @@ export class BotTaskDispatch {
   private readonly host: Host;
   private owner: BotContextV1 | null = null;
   private numbers = new Map<string, number>();
-  private readonly sent = new Set<string>();
+  private readonly sent: Map<string,string>;
   state: DispatchState | null = null;
-  constructor(host: Host) { this.host = host; }
+  constructor(host: Host) { this.host = host; this.sent = host.locks ?? new Map(); }
   reset() { this.owner = null; this.state = null; this.numbers.clear(); }
   cancel() { this.reset(); this.host.changed(); }
   private set(state: DispatchState) { this.state = state; this.host.changed(); }
   private key(context: BotContextV1, messageId: string) {
-    return JSON.stringify([context.nodeId, context.accountId, context.botId, context.threadId, messageId]);
+    return this.hash(["source",this.host.platformId(),context.nodeId, context.accountId, context.botId, context.threadId, messageId]);
   }
   // Recompute the node's ordered evidence and preview digests, including the authenticated actor.
   private scope(context: BotContextV1) {
@@ -175,8 +180,171 @@ export class BotTaskDispatch {
   private hash(value: unknown) {
     return this.host.sha256(new TextEncoder().encode(botValueCanonicalJson(value)));
   }
+  private intent(context: BotContextV1, taskId: string) {
+    return this.hash(["intent",this.scope(context),this.host.login?.() ?? "",context.bindingId ?? "",taskId]);
+  }
+  // Persist only fingerprints. The first nonempty coordinate or decision is immutable.
+  private pin(intent: string, field: string, value: unknown) {
+    const key = `${intent}/${field}`;
+    const digest = this.hash(value);
+    const old = this.sent.get(key);
+    if (!old) this.sent.set(key,digest);
+    else if (old !== digest) this.sent.set(intent,"conflict");
+    return !old || old !== digest;
+  }
+  // Unknown contributes identity only. A positive observation is never overwritten by a late reply.
+  private observe(intent: string, request: string, command?: string,
+    proof?: {refusal:string;sourceSeq:number}, session?: string, confirmed = false) {
+    let changed = this.pin(intent,"request",request);
+    if (command) changed = this.pin(intent,"command",command) || changed;
+    if (session) {
+      changed = this.pin(intent,"proof",["bound"]) || changed;
+      changed = this.pin(intent,"session",session) || changed;
+    }
+    if (proof) {
+      changed = this.pin(intent,"proof",[proof.refusal,proof.sourceSeq]) || changed;
+      if (confirmed && this.sent.get(intent) === "pending") {
+        this.sent.set(intent,"verified");
+        changed = true;
+      }
+    }
+    return changed;
+  }
+  canQuery(context: BotContextV1, taskId: string, command: string, request: string) {
+    const intent = this.intent(context,taskId);
+    if (!this.sent.has(intent)) return true;
+    return !this.sent.has("failed") && this.sent.get(intent) !== "conflict"
+      && this.sent.get(`${intent}/request`) === this.hash(request)
+      && this.sent.get(`${intent}/command`) === this.hash(command);
+  }
+  status(context: BotContextV1, taskId: string, command: string, request: string, proof: {refusal:string;sourceSeq:number} | undefined, consistent: boolean, session?: string) {
+    const intent = this.intent(context,taskId);
+    if (!this.sent.has(intent)) return;
+    if (!consistent) this.sent.set(intent,"conflict");
+    this.observe(intent,request,command,proof,session,true);
+    void this.host.persist?.().catch(() => this.sent.set(intent,"conflict"));
+    return this.sent.get(intent) !== "conflict";
+  }
+  private classifySend(intent: string, detail: NonNullable<BotTasksSessionState["detail"]>) {
+    const { task, commands } = detail;
+    const request = this.sent.get(`${intent}/untypedRequest`) ?? this.sent.get(`${intent}/messageRequest`);
+    if (!request || task.recordState !== "authorized" || task.taskId !== detail.taskId) return false;
+    const bind = commands.find(c => c.kind === "bind");
+    if (!bind) return false;
+    if (this.hash(bind.requestId) === request && !this.sent.has(`${intent}/messageRequest`)) {
+      return this.pin(intent,"request",bind.requestId);
+    }
+    // The node returns insertion order (possibly a suffix). Revision identifies the
+    // binding, not an individual message. Never substitute the latest for the first.
+    const message = commands.find(c => c.kind === "message" && this.hash(c.requestId) === request);
+    if (bind.phase === "bound" && !message) {
+      if (this.sent.has(`${intent}/messageCommand`) || !commands.some(c => c.kind === "message")) return false;
+    }
+    if (bind.phase !== "bound" || bind.needsVerification || !bind.sessionId || bind.sessionId !== task.target.sessionId
+      || !message || message.commandId === bind.commandId || message.requestId === bind.requestId
+      || (message.sessionId && message.sessionId !== bind.sessionId)) {
+      this.sent.set(intent,"conflict");
+      return true;
+    }
+    if (commands[0] !== bind || commands[1] !== message || message.revision !== bind.revision + 1) return false;
+    const changed = this.pin(intent,"messageRequest",message.requestId);
+    return this.pin(intent,"messageCommand",message.commandId) || changed;
+  }
+  canQueryMessage(context: BotContextV1, taskId: string, command: string, request: string,
+    detail = this.host.tasks?.()?.detail) {
+    const intent = this.intent(context,taskId);
+    if (!this.sent.has(`${intent}/untypedRequest`) && !this.sent.has(`${intent}/messageRequest`)) return true;
+    if (this.sent.get(intent) === "conflict" || this.sent.has("failed")) return false;
+    if (detail?.taskId !== taskId || detail.error || detail.task.taskId !== taskId || detail.task.recordState !== "authorized") return false;
+    const { commands, task } = detail;
+    const session = task.target.sessionId;
+    const latest = task.latestCommand;
+    const bind = commands[0], first = commands[1], current = commands.at(-1);
+    if (!session || !task.canExecute || !task.canReconcileStatus || task.target.hostOnline === false
+      || latest?.kind !== "message" || latest.commandId !== command || latest.requestId !== request
+      || latest.phase === "completed" || latest.phase === "cancelled" || latest.phase === "failed"
+      || (latest.sessionId && latest.sessionId !== session) || latest.phase !== current?.phase
+      || current.commandId !== command || current.requestId !== request || current.revision !== latest.revision
+      || bind?.kind !== "bind" || bind.phase !== "bound" || bind.needsVerification || bind.sessionId !== session
+      || !this.canQuery(context,taskId,bind.commandId,bind.requestId)
+      || !first || this.sent.get(`${intent}/messageCommand`) !== this.hash(first.commandId)
+      || this.sent.get(`${intent}/messageRequest`) !== this.hash(first.requestId)) return false;
+    const ids = new Set([bind.commandId]), requests = new Set([bind.requestId]);
+    for (const row of commands.slice(1)) {
+      if (row.kind !== "message" || row.revision !== bind.revision + 1 || (row.sessionId && row.sessionId !== session)
+        || ids.has(row.commandId) || requests.has(row.requestId)) return false;
+      ids.add(row.commandId);
+      requests.add(row.requestId);
+    }
+    return true;
+  }
+  inspect(context: BotContextV1, tasks: BotTasksSessionState, conflicts: Set<string>) {
+    const detail = tasks.detail;
+    const pending = new Set<string>();
+    const rows = [...tasks.items,...tasks.summaryItems,...(detail ? [detail.task] : [])];
+    let dirty = false;
+    if (detail) {
+      const intent = this.intent(context,detail.taskId);
+      if (this.sent.get(intent) === "pending") dirty = this.classifySend(intent,detail);
+    }
+    for (const task of rows) {
+      const intent = this.intent(context,task.taskId);
+      if (!this.sent.has(intent)) continue;
+      if (this.sent.get(intent) === "pending" || this.sent.has("failed")) pending.add(task.taskId);
+      const commands = task === detail?.task ? [...detail.commands,task.latestCommand] : [task.latestCommand];
+      for (const cmd of commands) {
+        if (cmd?.kind !== "bind" || !cmd.commandId || !cmd.requestId) continue;
+        const key = JSON.stringify([tasks.scopeKey,task.taskId,cmd.commandId,cmd.requestId]);
+        if (this.sent.get(intent) !== "conflict") {
+          const untyped = this.sent.get(`${intent}/untypedRequest`);
+          if (untyped && cmd.bindRefusal && untyped !== this.hash(cmd.requestId)) {
+            this.sent.set(intent,"conflict");
+            dirty = true;
+          }
+          dirty = this.observe(intent,cmd.requestId,cmd.commandId,cmd.bindRefusal,cmd.sessionId ?? task.target.sessionId) || dirty;
+          if (cmd.sessionId && task.target.sessionId) dirty = this.pin(intent,"session",task.target.sessionId) || dirty;
+          if (this.sent.has("failed") || conflicts.has(key)) { this.sent.set(intent,"conflict"); dirty = true; }
+        }
+        if (this.sent.get(intent) === "conflict") conflicts.add(key);
+      }
+    }
+    // A later row can contradict an earlier one in this same publication.
+    for (const task of rows) {
+      const cmd = task.latestCommand;
+      if (cmd?.kind === "bind" && this.sent.get(this.intent(context,task.taskId)) === "conflict") {
+        conflicts.add(JSON.stringify([tasks.scopeKey,task.taskId,cmd.commandId,cmd.requestId]));
+      }
+    }
+    const review = this.state;
+    if (review && !review.busy && !review.original && this.owner === context) {
+      const blocked = (m: Source) => {
+        const prior = this.sent.get(this.key(context,m.messageId));
+        return !!prior && this.sent.get(prior) !== "verified";
+      };
+      if (review.selected.some(blocked)) this.reset();
+      else if (review.sources.some(blocked)) this.state = { ...review, sources: review.sources.filter(m => !blocked(m)) };
+    }
+    if (dirty) void this.host.persist?.().catch(() => this.sent.set("failed","1"));
+    return pending;
+  }
   available(context: BotContextV1 | null, messageId: string) {
-    return !!context && !this.sent.has(this.key(context, messageId));
+    if (!context || this.host.context() !== context || this.sent.has("failed")) return false;
+    const prior = this.sent.get(this.key(context, messageId));
+    if (!prior) return true;
+    return this.canReuse(context,prior);
+  }
+  private canReuse(context: BotContextV1, prior: string) {
+    const tasks = this.host.tasks?.();
+    if (this.sent.get(prior) !== "verified" || tasks?.snapshotSource !== "live" || tasks.degradedReason !== "none") return false;
+    return [...tasks.items,...tasks.summaryItems,...(tasks.detail ? [tasks.detail.task] : [])].some(task => {
+      const cmd = task.latestCommand;
+      return this.intent(context,task.taskId) === prior && task.state === "cancelled" && task.recordState === "authorized"
+        && task.expiresAt > this.host.now() && task.target.hostOnline !== false && !task.needsVerification
+        && cmd?.kind === "bind" && !!cmd.bindRefusal && !cmd.needsVerification
+        && this.sent.get(`${prior}/request`) === this.hash(cmd.requestId)
+        && this.sent.get(`${prior}/command`) === this.hash(cmd.commandId)
+        && this.sent.get(`${prior}/proof`) === this.hash([cmd.bindRefusal.refusal,cmd.bindRefusal.sourceSeq]);
+    });
   }
   private candidates(context: BotContextV1) {
     const used = this.host.used();
@@ -193,6 +361,7 @@ export class BotTaskDispatch {
   }
   toggle(state: DispatchState, item: Source) {
     if (this.state !== state || state.busy || state.original || state.preview || !state.sources.includes(item)) return;
+    if (!this.available(this.owner,item.messageId)) return this.cancel();
     const selected = state.selected.includes(item) ? state.selected.filter(x => x !== item) : [...state.selected, item];
     if (selected.length <= 200) this.set({ ...state, selected, routes: [], notice: "" });
   }
@@ -214,8 +383,15 @@ export class BotTaskDispatch {
       check(live() && checkTaskArgs(method, { ...args, threadId: context.threadId }));
       if (route && action !== "resolve" && action !== "deny") check(!routeBlock(route, this.host.now()));
       if (method === "bot/task/send") {
+        const intent = this.intent(context,String(args.taskId));
+        check(original || !this.sent.has(intent));
+        const previous = selected.map(m => this.sent.get(this.key(context,m.messageId)));
+        this.sent.set(intent,"pending");
+        for (const m of selected) this.sent.set(this.key(context,m.messageId),intent);
+        await this.host.persist?.();
+        check(live() && this.sent.get(intent) === "pending" && !this.sent.has("failed"));
+        if (!original) check(previous.every(prior => !prior || this.canReuse(context,prior)));
         sent = true;
-        for (const m of selected) this.sent.add(this.key(context, m.messageId));
       }
       const result = await this.host.request(context, method, args);
       check(live());
@@ -317,6 +493,22 @@ export class BotTaskDispatch {
       }
       const receipt = parseBotTaskStatusReceipt(await rpc("bot/task/send", { taskId }));
       check(receipt && (!route.target.sessionId || receipt.sessionId === route.target.sessionId));
+      if (!route.target.sessionId) {
+        const intent = this.intent(context,taskId);
+        if (receipt.phase === "unknown" && !receipt.bindRefusal) {
+          // send returns either command. Keep the identity without guessing the kind.
+          this.pin(intent,"untypedRequest",receipt.requestId);
+        } else if (receipt.phase === "unknown" || receipt.phase === "bound") {
+          this.observe(intent,receipt.requestId,undefined,receipt.bindRefusal,receipt.sessionId,true);
+        } else {
+          // After binding, send can return the subsequent message's own request.
+          this.pin(intent,"messageRequest",receipt.requestId);
+          this.pin(intent,"proof",["bound"]);
+          this.pin(intent,"session",receipt.sessionId);
+        }
+        await this.host.persist?.();
+        check(live());
+      }
       finish({ busy: false, sources: [], selected: [], routes: [], notice: "请在任务详情核对原命令回执" });
       this.host.refresh(taskId);
     } catch (error) {

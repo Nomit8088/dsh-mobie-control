@@ -2,7 +2,7 @@ import { type HostPolicySnapshot } from "@dsh-mobile/protocol";
 import { type MobileInteractionsService } from "./plugin-interactions.ts";
 import { type SessionControllerLike } from "./sessions.ts";
 import { type BridgeConfig, type HostDescriptor } from "./types.ts";
-import { type TaskCommand, type TaskReceipt } from "@dsh-mobile/protocol/task-journal";
+import { type BindChannel, type BindProof, type TaskCommand, type TaskReceipt } from "@dsh-mobile/protocol/task-journal";
 import { CordisTaskHost } from "./task-cordis-host.ts";
 import { type SyntheticTaskResourceAssembly } from "./task-resource-adapter.ts";
 import { type PlatformPlaneOptions } from "./platform-plane.ts";
@@ -10,6 +10,8 @@ import { platformBusinessEndpointReport, preExecuteAdapter } from "./bridge-rpc-
 export { preExecuteAdapter, platformBusinessEndpointReport };
 export interface BridgeTaskCommands {
     run(command: TaskCommand, payload: unknown, statusOnly: boolean, recheck: () => void, actor?: Readonly<Record<string, unknown>>): Promise<TaskReceipt | null>;
+    /** Optional negotiated pre-create refusal. Only used when the connection also negotiated task.bindRefusal/v1. */
+    runNegotiatedBind?(command: TaskCommand, payload: unknown, statusOnly: boolean, recheck: () => void, actor: Readonly<Record<string, unknown>>, channel: BindChannel): Promise<TaskReceipt | BindProof | null>;
 }
 export declare const TASK_CONTEXT_LIMITS: {
     readonly contexts: 8;
@@ -132,6 +134,9 @@ export declare class Bridge {
      */
     private startPlatformPlane;
     private get activeTaskCommands();
+    /** Bind refusal is advertised only when the configured writer can take a negotiated pre-create decision. */
+    private get bindRefusalEnabled();
+    private runTaskCommand;
     private get activeTaskInventory();
     private get taskModeActive();
     private handleTaskRequest;

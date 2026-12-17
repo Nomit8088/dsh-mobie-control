@@ -1,0 +1,66 @@
+import {DatabaseSync} from 'node:sqlite';
+import * as j from '../src/task-journal.ts';
+import assert from 'node:assert/strict';
+import {mkdtempSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+const root=mkdtempSync(tmpdir()+'/seq-');
+const scope={platformId:'platform',accountId:'owner',nodeId:'node',botId:'bot',spaceId:'space',deviceEpoch:1};
+const payload={scope,target:{hostId:'mac',workspaceId:'repo',projectId:'demo',versionFamily:'v1',grantEpoch:1},grantId:'g',actions:['inspect'],contextId:'ctx',contextDigest:j.taskHash([]),expiresAt:1000};
+const c={platformId:'platform',accountId:'owner',nodeId:'node',botId:'bot',spaceId:'space',hostId:'mac',kind:'bind',taskId:'t',commandId:j.taskHash(['t','bind','initial']),revision:1,payloadDigest:j.taskHash(payload)};
+const channel={authenticated:true,hostVersion:j.BIND_REFUSAL_VERSION,nodeVersion:j.BIND_REFUSAL_VERSION};
+const hostDb=new DatabaseSync(root+'/host.sqlite'), db=new DatabaseSync(root+'/node.sqlite');
+const host=new j.TaskJournal(hostDb),node=new j.TaskJournal(db);
+const intent={side:'host',channel,payload};
+host.begin({...c,taskId:'previous',commandId:j.taskHash(['previous','bind','initial'])},undefined,intent);
+const id=node.begin(c,undefined,{side:'node',nodeVersion:j.BIND_REFUSAL_VERSION,payload}).receipt.requestId;
+host.begin(c,undefined,intent);host.bindDecisions.decide(c,id,'busy');
+const proof=host.bindDecisions.proof(c,id,channel);
+assert.equal(proof.sourceSeq,2);assert.equal(node.bindDecisions.observe(c,id,payload,channel,proof),proof);
+const before=node.bindDecisions.confirmed(c,id);
+console.log({hostSeq:proof.sourceSeq,nodeSeq:db.prepare('SELECT seq FROM task_bind_decisions_v1').get().seq,observed:true,before});
+db.close();hostDb.close();
+const reopened=new DatabaseSync(root+'/node.sqlite');
+const after=new j.TaskJournal(reopened).bindDecisions.confirmed(c,id);
+reopened.close();console.log({after});assert.deepEqual(after,proof);assert.deepEqual(before,proof);
+
+// Two fresh hosts observe different commands on a node with existing history.
+const local = new DatabaseSync(root+'/node.sqlite');
+const journal = new j.TaskJournal(local);
+for (const hostId of ['linux','win']) {
+  const remote = new DatabaseSync(':memory:');
+  const h = new j.TaskJournal(remote);
+  const data = {...payload,target:{...payload.target,hostId}};
+  const cmd = {...c,hostId,taskId:hostId,commandId:j.taskHash([hostId,'bind','initial']),payloadDigest:j.taskHash(data)};
+  const req = journal.begin(cmd,undefined,{side:'node',channel,payload:data}).receipt.requestId;
+  h.begin(cmd,undefined,{side:'host',channel,payload:data});
+  h.bindDecisions.decide(cmd,req,'unverified');
+  const reply = h.bindDecisions.proof(cmd,req,channel);
+  assert.equal(reply.sourceSeq,1);
+  const observe = () => journal.bindDecisions.observe(cmd,req,data,channel,reply);
+  const confirmed = () => journal.bindDecisions.confirmed(cmd,req);
+  local.exec(`CREATE TRIGGER stop_write BEFORE UPDATE ON task_bind_decisions_v1 BEGIN SELECT RAISE(ABORT,'fault'); END`);
+  assert.throws(observe,/fault/);
+  assert.equal(confirmed(),undefined);
+  local.exec('DROP TRIGGER stop_write');
+  assert.equal(observe(),reply);
+  assert.equal(observe(),reply);
+  assert.deepEqual(confirmed(),reply);
+  const row = local.prepare('SELECT * FROM task_bind_decisions_v1 WHERE command_id=?').get(cmd.commandId);
+  assert.ok(row.seq > reply.sourceSeq);
+  const legacy = reply.refusalDigest;
+  local.prepare('UPDATE task_bind_decisions_v1 SET state=?,seal=? WHERE command_id=?').run(legacy,
+    j.taskHash([cmd,req,'node',row.target_digest,row.coordinates,row.seq,legacy]),cmd.commandId);
+  assert.equal(confirmed(),undefined);
+  assert.equal(observe(),reply);
+  local.exec('BEGIN');
+  assert.equal(confirmed(),undefined);
+  local.exec('ROLLBACK');
+  remote.close();
+}
+local.close();
+const checkDb = new DatabaseSync(root+'/node.sqlite');
+const check = new j.TaskJournal(checkDb);
+assert.deepEqual(check.bindDecisions.confirmed(c,id),proof);
+checkDb.prepare('UPDATE task_bind_decisions_v1 SET state=? WHERE command_id=?').run(JSON.stringify(['busy',1,proof.refusalDigest]),c.commandId);
+assert.equal(check.bindDecisions.confirmed(c,id),undefined);
+checkDb.close();

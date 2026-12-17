@@ -1,3 +1,4 @@
+import { canLookupPendingBind } from "../../store/bot-tasks.ts";
 /**
  * Pure-TS view-model helpers for the managed Bot Task Center & Task Detail UI (P4-A).
  * Zero React Native imports so `node --test` verifies every status label, degradation message,
@@ -48,6 +49,9 @@ export function isBotTaskActiveState(state: BotTaskBusinessState): boolean {
 }
 
 export function describeBotTaskState(state: BotTaskBusinessState, latest?: BotTaskCommandView): BotTaskStatePresentation {
+  if (latest?.kind === "bind" && latest.phase === "unknown" && latest.bindRefusal) {
+    return { label: "创建前已拒绝", tone: "warn", active: false, accessibilityLabel: "任务状态：创建前已拒绝，未创建会话" };
+  }
   if (state === "cancelled" && describeTaskRefusal(latest)) {
     return { label: "未执行", tone: "warn", active: false, accessibilityLabel: "任务状态：未执行" };
   }
@@ -374,13 +378,17 @@ export function canExplicitlyReconcileCommand(
   if (options.revoked) return { allowed: false, reason: "权限已撤销" };
   if (options.offlineReadOnly || !options.connected) return { allowed: false, reason: "当前离线，重连后方可核对主机状态" };
   if (task.target.hostOnline === false) return { allowed: false, reason: "目标电脑当前离线，无法查证主机状态" };
+  if (command?.kind === "bind" && command.bindRefusal) {
+    return { allowed: false, reason: "宿主已确认创建前拒绝，未创建会话，无需重复查证" };
+  }
+  if (options.executeSupported && canLookupPendingBind(task,command)) return { allowed: true };
   if (!options.executeSupported || !task.canExecute) {
     return { allowed: false, reason: "节点未开启受管执行能力，请前往原工作台核对会话" };
   }
   if (!command || !command.commandId || !command.requestId) {
     return { allowed: false, reason: "缺少原命令坐标，无法发起查证，请前往工作台核对" };
   }
-  if (task.latestCommand && command.commandId !== task.latestCommand.commandId) {
+  if (task.latestCommand && (command.commandId !== task.latestCommand.commandId || command.requestId !== task.latestCommand.requestId)) {
     return { allowed: false, reason: "该历史命令已被后续命令替代，请核对最新命令" };
   }
   if (command.kind === "bind" && command.phase === "bound" && !command.needsVerification) {

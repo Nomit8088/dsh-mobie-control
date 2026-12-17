@@ -2,6 +2,7 @@ import { type BotTaskDirectoryRequest, type BotTaskMethod } from "@dsh-mobile/pr
 import { type Ed25519KeyPair } from "./admission.ts";
 import type { DshDialer } from "./dsh-transport.ts";
 import type { BotPlatformSync } from "./platform-sync.ts";
+import { type BindChannel } from "@dsh-mobile/protocol/task-journal";
 export interface DshTaskRequest {
     sync: Pick<BotPlatformSync, "taskDirectory" | "issueTaskLease" | "getTrustedTime">;
     nodeKeyPair: Ed25519KeyPair;
@@ -19,6 +20,10 @@ export interface DshTaskRequest {
         taskId: string;
     });
     onDirectory?: (revision: number, caps: readonly BotTaskMethod[]) => void;
+    /** Offer schema v3 on this connection. The claim is authenticated by the handshake transcript, never the reply. */
+    bindRefusal?: boolean;
+    /** Receives the channel negotiated on this exact connection (only after a verified v3 handshake). */
+    onBindChannel?: (channel: BindChannel | undefined) => void;
     method: BotTaskMethod;
     args: unknown;
 }

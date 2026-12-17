@@ -1,6 +1,6 @@
 import { isMainThread } from 'node:worker_threads';
 import { BotError } from '@dsh-mobile/protocol';
-import { TaskJournal, taskHash, negotiatedBind, type BindChannel, type BindProof, type TaskCommand, type TaskReceipt } from '@dsh-mobile/protocol/task-journal';
+import { TaskJournal, taskHash, negotiatedBind, BIND_REFUSAL_VERSION, type BindChannel, type BindProof, type TaskCommand, type TaskReceipt } from '@dsh-mobile/protocol/task-journal';
 import type { BotTaskQueueItemResponse, BotTaskQueueSubmitResponse } from '@dsh-mobile/protocol';
 import type { TaskAuthority, TaskScope, TaskService, TaskSources, TaskViewContext } from './task-service.ts';
 import { parseTaskQueueRequest, type QueueSources } from './task-queue.ts';
@@ -8,9 +8,16 @@ import { digest, requireTask } from './task-context.ts';
 
 export type TaskStatusRef = Pick<TaskCommand, 'taskId' | 'commandId'> & Pick<TaskReceipt, 'requestId'>;
 export type TaskResult = TaskReceipt & {readonly bindRefusal?: BindProof};
-type Channel = {readonly bindChannel?: BindChannel};
-export type TaskLookup = Channel & ((command: Readonly<TaskCommand>, requestId: string, expectedEpoch?: number) => Promise<TaskReceipt | BindProof | null>);
-export type TaskCall = Channel & ((command: TaskCommand, payload: unknown, statusOnly: boolean) => Promise<TaskReceipt | BindProof | null>);
+type ReportChannel = (channel: BindChannel) => void;
+type Channel = {
+  /** A pre-negotiated channel (synthetic injection). Real sockets use the invocation-local callback. */
+  readonly bindChannel?: BindChannel;
+  /** This client negotiates `task.bindRefusal/v1` on the connection it opens for this call. */
+  readonly bindRefusal?: boolean;
+};
+const mayNegotiateBind = (client: Channel) => negotiatedBind(client.bindChannel) || client.bindRefusal === true;
+export type TaskLookup = Channel & ((command: Readonly<TaskCommand>, requestId: string, expectedEpoch?: number, report?: ReportChannel) => Promise<TaskReceipt | BindProof | null>);
+export type TaskCall = Channel & ((command: TaskCommand, payload: unknown, statusOnly: boolean, report?: ReportChannel) => Promise<TaskReceipt | BindProof | null>);
 
 export function encodeTaskCommand(scope: TaskScope, grant: TaskAuthority, kind: TaskCommand['kind']) {
   try {
@@ -148,16 +155,17 @@ export class TaskCommands {
     let verifyFinal = check;
     await this.tasks.duringStatusCheck(actor,command,token,async () => {
       let reply: TaskReceipt | null;
+      let channel = lookup.bindChannel;
       check();
       try {
-        reply = command.kind === 'bind' && negotiatedBind(lookup.bindChannel)
-          ? await lookup({...command},key.requestId,grantEpoch)
+        reply = command.kind === 'bind' && mayNegotiateBind(lookup)
+          ? await lookup({...command},key.requestId,grantEpoch,c => { channel = c; })
           : await lookup({...command},key.requestId);
       }
       catch { sources.assertAccess(); throw new BotError('dsh/result-unknown'); }
       if (reply && reply.requestId !== key.requestId) throw new BotError('dsh/target-changed');
       if (!reply || reply.phase === 'unknown') return false;
-      const saved = await this.tasks.recordStatus(actor,key,sources,token,structuredClone(reply),lookup.bindChannel);
+      const saved = await this.tasks.recordStatus(actor,key,sources,token,structuredClone(reply),channel);
       if (!saved) return false;
       // A status lookup may release a claim. Validate the freshly pinned snapshot
       // used to record the receipt, including the host's updated running flag.
@@ -189,23 +197,31 @@ export class TaskCommands {
     // Another writer can insert the same intent before BEGIN IMMEDIATE. Only a
     // new intent consumes first-write state. Existing ones share status fencing.
     let token: string | undefined;
-    const channel = kind === 'bind' && negotiatedBind(call.bindChannel) ? call.bindChannel : undefined;
+    const negotiate = kind === 'bind' && mayNegotiateBind(call);
     const {fresh,receipt} = this.journal.begin(command, () => {
       if (!this.journal.status(command)) token = this.tasks.checkCurrentGrant(scope,grant,command);
-    },channel ? {channel,payload,side:'node'} : undefined);
+    },negotiate ? {nodeVersion: BIND_REFUSAL_VERSION, payload, side: 'node'} : undefined);
     if (!fresh) {
       const ref = {taskId:command.taskId,commandId:command.commandId,requestId:receipt.requestId};
-      const result = await this.status(scope,ref,sources,Object.assign(
-        (c: TaskCommand) => call(c,structuredClone(payload),true),{bindChannel:channel}));
+      const retry = ((c: TaskCommand, _requestId: string, _expectedEpoch?: number, report?: ReportChannel) =>
+        call(c,structuredClone(payload),true,report)) as TaskLookup;
+      Object.defineProperty(retry,'bindChannel',{get:() => call.bindChannel,enumerable:true});
+      Object.defineProperty(retry,'bindRefusal',{get:() => call.bindRefusal,enumerable:true});
+      const result = await this.status(scope,ref,sources,retry);
       // Explicit message retries expose the last durable progress on missing evidence.
       // A missing bind result must never authorize adoption or a new message.
       return result.phase === 'unknown' && kind === 'message' ? receipt : result;
     }
     if (!token) throw new BotError('dsh/target-changed');
+    let channel = call.bindChannel;
     const result = await this.tasks.duringFirstCall(scope,grant,command,token,async () => {
-      try { return await call({...command},structuredClone(payload),false); }
+      try {
+        const reply = await call({...command},structuredClone(payload),false,c => { channel = c; });
+        sources.assertAccess();
+        return reply;
+      }
       catch { sources.assertAccess(); throw new BotError('dsh/result-unknown'); }
-    },channel);
+    },() => channel);
     sources.assertAccess();
     return result;
   }

@@ -6,11 +6,15 @@ export type TaskStatusRef = Pick<TaskCommand, 'taskId' | 'commandId'> & Pick<Tas
 export type TaskResult = TaskReceipt & {
     readonly bindRefusal?: BindProof;
 };
+type ReportChannel = (channel: BindChannel) => void;
 type Channel = {
+    /** A pre-negotiated channel (synthetic injection). Real sockets use the invocation-local callback. */
     readonly bindChannel?: BindChannel;
+    /** This client negotiates `task.bindRefusal/v1` on the connection it opens for this call. */
+    readonly bindRefusal?: boolean;
 };
-export type TaskLookup = Channel & ((command: Readonly<TaskCommand>, requestId: string, expectedEpoch?: number) => Promise<TaskReceipt | BindProof | null>);
-export type TaskCall = Channel & ((command: TaskCommand, payload: unknown, statusOnly: boolean) => Promise<TaskReceipt | BindProof | null>);
+export type TaskLookup = Channel & ((command: Readonly<TaskCommand>, requestId: string, expectedEpoch?: number, report?: ReportChannel) => Promise<TaskReceipt | BindProof | null>);
+export type TaskCall = Channel & ((command: TaskCommand, payload: unknown, statusOnly: boolean, report?: ReportChannel) => Promise<TaskReceipt | BindProof | null>);
 export declare function encodeTaskCommand(scope: TaskScope, grant: TaskAuthority, kind: TaskCommand['kind']): {
     command: TaskCommand;
     payload: {

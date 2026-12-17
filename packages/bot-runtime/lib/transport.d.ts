@@ -119,6 +119,11 @@ export interface BotWssServerOptions {
  * `/bot/v1` WebSocket transport server (designed to sit behind a TLS reverse proxy
  * on loopback or bind ephemeral loopback ports for testing).
  */
+/** App-visible projection of execute results. Internal proof digests and channel facts never cross the wire. */
+export declare function projectTaskExecuteValue(method: string, value: unknown, flags: {
+    readonly taskRefusalSupported: boolean;
+    readonly bindRefusalSupported: boolean;
+}): unknown;
 export declare class BotWssServer {
     #private;
     constructor(options: BotWssServerOptions);

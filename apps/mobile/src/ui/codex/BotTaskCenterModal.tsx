@@ -40,7 +40,7 @@ import {
   type BotTaskQueueViewState,
 } from "../../store/bot-task-queue.ts";
 import type { BotTaskLocalDraft } from "../../store/bot-task-cache.ts";
-import { describeTaskRefusal, isTerminalTaskState, type BotTaskDetailState, type BotTasksSessionState } from "../../store/bot-tasks.ts";
+import { describeBindRefusal, describeTaskRefusal, isTerminalTaskState, type BotTaskDetailState, type BotTasksSessionState } from "../../store/bot-tasks.ts";
 import { correlateTaskPendingHint } from "../../store/pending-correlation.ts";
 import type { PendingSettlementStatus, PlatformBusinessState } from "../../store/platform-business/types.ts";
 import { useScreenInsets } from "../hooks/useScreenInsets.ts";
@@ -779,7 +779,10 @@ export function BotTaskCenterOverlay({
             ) : (
               detail.commands.map(cmd => {
                 const refusal = describeTaskRefusal(cmd);
-                const phaseView = refusal ? { label: "未执行", tone: "warn" as const } : describeCommandPhase(cmd.phase);
+                const bindRefusal = describeBindRefusal(cmd);
+                const phaseView = refusal
+                  ? { label: "未执行", tone: "warn" as const }
+                  : bindRefusal ? { label: "创建前已拒绝", tone: "warn" as const } : describeCommandPhase(cmd.phase);
                 const cmdGate = canExplicitlyReconcileCommand(task, cmd, {
                   executeSupported: tasks.executeSupported,
                   connected,
@@ -803,6 +806,7 @@ export function BotTaskCenterOverlay({
                       session: {cmd.sessionId ?? "未知"} · turn: {cmd.turnId ?? "未分配"} · sourceSeq: {cmd.sourceSeq ?? "—"}
                     </Text>
                     {refusal ? <Hint>{refusal}</Hint> : null}
+                    {bindRefusal ? <Hint>{bindRefusal}</Hint> : null}
                     {cmdGate.allowed ? (
                       <View style={styles.inlineRow}>
                         <ActionButton

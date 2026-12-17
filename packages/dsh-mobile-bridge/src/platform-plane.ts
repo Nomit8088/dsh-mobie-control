@@ -1028,9 +1028,9 @@ export class PlatformPlane {
       ? this.bindings.get(bindingId) : undefined;
   }
 
-  /** A fresh proof transcript on the independent Bot socket. */
-  createBotDshHandshake(tasks = false): BotDshHandshake {
-    return new BotDshHandshake(this.admission, this.hostSigner, tasks, this.taskWrites);
+  /** A fresh proof transcript on the independent Bot socket. Bind refusal is offered only to task writers that can decide. */
+  createBotDshHandshake(tasks = false, bindRefusal = false): BotDshHandshake {
+    return new BotDshHandshake(this.admission, this.hostSigner, tasks, this.taskWrites, bindRefusal && this.taskWrites);
   }
 
   /** A fresh handshake session for one mobile/v3 connection. */

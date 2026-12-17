@@ -20,6 +20,17 @@ export declare const BOT_CAP_TASK_QUEUE: "bot/v1/task-queue";
 /** Optional public reason for a verified pre-prompt resource refusal. */
 export declare const BOT_CAP_TASK_REFUSAL: "bot/v1/task-refusal";
 export type TaskRefusal = 'busy' | 'unverified';
+/**
+ * Optional `bindRefusal` projection for a verified pre-create bind refusal. Old App parsers reject unknown fields,
+ * so a node sends it only after this capability is negotiated; old nodes never send it.
+ */
+export declare const BOT_CAP_TASK_BIND_REFUSAL: "bot/v1/task-bind-refusal";
+/** Verified host proof that a bind was refused before any session creation. Not a TaskReceipt phase. */
+export interface BotTaskBindRefusal {
+    readonly refusal: TaskRefusal;
+    /** The host's durable decision sequence; compares equal across views and status receipts. */
+    readonly sourceSeq: number;
+}
 /** Max raw bytes per `bot/task/file/read` window (base64 stays well inside the 224 KiB view budget). */
 export declare const BOT_TASK_FILE_CHUNK_BYTES: number;
 /** Canonical zero-content notification dedup key shared by workbench pending pushes and Bot task pending hints. */
@@ -136,6 +147,8 @@ export interface BotTaskCommandView {
     readonly revision: number;
     readonly phase: BotTaskCommandPhase;
     readonly refusal?: TaskRefusal;
+    /** Negotiated `bot/v1/task-bind-refusal`: bind created nothing after a durable pre-create host decision. */
+    readonly bindRefusal?: BotTaskBindRefusal;
     readonly sessionId?: string;
     readonly turnId?: string;
     readonly sourceSeq?: number;
@@ -444,6 +457,8 @@ export interface BotTaskStatusReceipt {
     readonly requestId: string;
     readonly phase: BotTaskCommandPhase;
     readonly refusal?: TaskRefusal;
+    /** Negotiated `bot/v1/task-bind-refusal`: phase stays `unknown`; no session was created. */
+    readonly bindRefusal?: BotTaskBindRefusal;
     readonly sessionId?: string;
     readonly turnId?: string;
     readonly sourceSeq?: number;

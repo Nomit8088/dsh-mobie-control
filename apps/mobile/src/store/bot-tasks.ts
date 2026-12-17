@@ -275,6 +275,31 @@ export function describeTaskRefusal(receipt?: BotTaskStatusReceipt): string | nu
   }
 }
 
+/** Reject unsolicited bind refusal fields before they can enter a live view or its offline cache. */
+export function hasTaskBindRefusal(result: unknown): boolean {
+  const hasField = (value: unknown) => !!value && typeof value === "object" && "bindRefusal" in value;
+  const hasItem = (value: unknown) => !!value && typeof value === "object" && (
+    ("latestCommand" in value && hasField(value.latestCommand)) || ("original" in value && hasField(value.original))
+  );
+  if (!result || typeof result !== "object") return false;
+  return hasField(result) || ("receipt" in result && hasField(result.receipt))
+    || ("task" in result && hasItem(result.task)) || ("item" in result && hasItem(result.item))
+    || ("commands" in result && Array.isArray(result.commands) && result.commands.some(hasField))
+    || ("items" in result && Array.isArray(result.items) && result.items.some(hasItem));
+}
+
+/** A bind command proved to have been refused before session creation. Never a "not created" claim from a timeout. */
+export function describeBindRefusal(command?: Pick<BotTaskCommandView, "kind" | "phase" | "bindRefusal">): string | null {
+  if (!command || command.kind !== "bind" || command.phase !== "unknown" || !command.bindRefusal) return null;
+  if (command.bindRefusal.refusal === "busy") {
+    return "工作区资源被占用，宿主在创建会话前拒绝，本次未创建会话。如需再次发起，请重新选择原文并确认新任务。";
+  }
+  if (command.bindRefusal.refusal === "unverified") {
+    return "宿主无法核验工作区资源，在创建会话前拒绝，本次未创建会话。如需再次发起，请重新选择原文并确认新任务。";
+  }
+  return null;
+}
+
 export function isTerminalTaskState(state: BotTaskBusinessState): boolean {
   return state === "completed"
     || state === "failed"
@@ -308,6 +333,79 @@ function deriveTaskStateFromCommandPhase(
   }
 }
 
+export const BIND_CONFLICT = "绑定证据冲突，结果待核实，仅可核对原命令";
+function unknownBind(command: BotTaskCommandView): BotTaskCommandView {
+  const { commandId, requestId, revision } = command;
+  return { commandId, requestId, revision, kind: "bind", phase: "unknown", needsVerification: true, verificationReason: "receipt_unknown" };
+}
+function freezeBind(task: BotTaskView, command: BotTaskCommandView, syncedAt: number): BotTaskView {
+  return { ...task, syncedAt, state: "verifying", canReconcileStatus: false, summary: BIND_CONFLICT, latestCommand: command,
+    needsVerification: true, verificationReason: "receipt_unknown" };
+}
+export function cachedCommand(command: BotTaskCommandView): BotTaskCommandView {
+  return command.bindRefusal ? unknownBind(command) : command;
+}
+export function cachedTask(task: BotTaskView): BotTaskView {
+  return task.latestCommand?.bindRefusal ? { ...freezeBind(task, unknownBind(task.latestCommand), task.syncedAt),
+    summary: "结果待核实，请联网核对原命令", canReconcileStatus: false } : task;
+}
+
+// Local provenance cannot be supplied by a wire field or restored from the display cache.
+const lookupOnly = new WeakSet<BotTaskView>();
+export function canLookupPendingBind(task: BotTaskView, cmd?: BotTaskCommandView) {
+  return lookupOnly.has(task) && task.state === "verifying" && task.canReconcileStatus
+    && task.recordState === "authorized" && task.target.hostOnline === true && !task.target.sessionId
+    && cmd?.kind === "bind" && cmd.phase === "unknown" && cmd.needsVerification && !cmd.bindRefusal
+    && !!cmd.commandId && !!cmd.requestId && task.latestCommand?.commandId === cmd.commandId
+    && task.latestCommand.requestId === cmd.requestId;
+}
+
+/** Compare every live projection before publishing any of them. Keep only conflict coordinates across reconnects. */
+export function guardBindViews(tasks: BotTasksSessionState, live: boolean, conflicts: Set<string>, previous?: BotTasksSessionState, pending?: ReadonlySet<string>): BotTasksSessionState {
+  const detail = tasks.detail;
+  const all = [...tasks.items, ...tasks.summaryItems, ...(detail ? [detail.task] : [])];
+  const key = (task: BotTaskView, cmd: BotTaskCommandView) => JSON.stringify([tasks.scopeKey,task.taskId,cmd.commandId,cmd.requestId]);
+  const seen = new Map<string, string>();
+  // Compare consecutive live snapshots too, even when a refresh replaces list and detail together.
+  if (live && previous?.scopeKey === tasks.scopeKey && previous.snapshotSource === "live" && previous.degradedReason === "none") {
+    for (const item of [...previous.items,...previous.summaryItems,...(previous.detail ? [previous.detail.task] : [])]) {
+      const cmd = item.latestCommand;
+      if (cmd?.bindRefusal) seen.set(key(item,cmd), JSON.stringify([cmd.bindRefusal.refusal,cmd.bindRefusal.sourceSeq]));
+      else if (cmd?.kind === "bind" && cmd.phase === "bound") seen.set(key(item,cmd),cmd.phase);
+    }
+  }
+  const note = (task: BotTaskView, cmd?: BotTaskCommandView) => {
+    if (cmd?.kind !== "bind") return;
+    const id = key(task,cmd);
+    if (cmd.phase === "unknown" && !cmd.bindRefusal && task.summary !== BIND_CONFLICT) return;
+    const value = cmd.bindRefusal ? JSON.stringify([cmd.bindRefusal.refusal, cmd.bindRefusal.sourceSeq]) : cmd.phase;
+    if (task.summary === BIND_CONFLICT || (cmd.bindRefusal && (task.target?.sessionId || task.needsVerification || task.state !== "cancelled"))
+      || (seen.has(id) && seen.get(id) !== value && (value.startsWith("[") || seen.get(id)?.startsWith("[")))) conflicts.add(id);
+    seen.set(id,value);
+  };
+  for (const task of all) note(task,task.latestCommand);
+  if (detail) for (const cmd of detail.commands) note(detail.task,cmd);
+  const project = (task: BotTaskView) => {
+    const cmd = task.latestCommand;
+    if (cmd?.kind === "bind" && conflicts.has(key(task,cmd))) return freezeBind(task,unknownBind(cmd),task.syncedAt);
+    if (lookupOnly.has(task) && (!live || !pending?.has(task.taskId))) return { ...task, canReconcileStatus: false };
+    if (live && tasks.snapshotSource === "live" && tasks.executeSupported && pending?.has(task.taskId)
+      && cmd?.bindRefusal && task.state === "cancelled" && task.recordState === "authorized"
+      && task.target.hostOnline === true && !task.target.sessionId && task.expiresAt > task.syncedAt) {
+      const view = { ...cachedTask(task), canReconcileStatus: true, summary: "结果待核实，请查证原绑定命令" };
+      lookupOnly.add(view);
+      return view;
+    }
+    return live && !pending?.has(task.taskId) ? task : cachedTask(task);
+  };
+  const task = detail && project(detail.task);
+  const commands = detail?.commands.map(cmd => conflicts.has(key(detail.task,cmd)) ? unknownBind(cmd) : live && !pending?.has(detail.taskId) ? cmd : cachedCommand(cmd));
+  const changed = detail && (task !== detail.task || commands?.some((cmd,i) => cmd !== detail.commands[i]));
+  if (!changed && all.every(item => project(item) === item)) return tasks;
+  return { ...tasks, items: tasks.items.map(project), summaryItems: tasks.summaryItems.map(project),
+    detail: changed && task && commands ? { ...detail, task, commands, reconcileMessage: task.summary ?? null } : detail };
+}
+
 /**
  * Applies a verified `bot/task/status` receipt to a task and its command list.
  *
@@ -337,14 +435,39 @@ export function reconcileTaskCommandView(
   const replaceCommand = (updated: BotTaskCommandView): readonly BotTaskCommandView[] =>
     cmdIndex >= 0 ? commands.map((c, i) => (i === cmdIndex ? updated : c)) : commands;
 
+  if (existing.kind === "bind" && (task.summary === BIND_CONFLICT
+    || (existing.bindRefusal && (!receipt.bindRefusal || existing.bindRefusal.refusal !== receipt.bindRefusal.refusal
+      || existing.bindRefusal.sourceSeq !== receipt.bindRefusal.sourceSeq))
+    || (receipt.bindRefusal && (existing.phase !== "unknown" || task.target?.sessionId)))) {
+    const unknown = unknownBind(existing);
+    return { task: freezeBind(task, unknown, nextSyncedAt), commands: replaceCommand(unknown), matched: true, consistent: false };
+  }
   if (receipt.phase === "unknown") {
+    if (receipt.bindRefusal && existing.kind !== "bind") return { task, commands, matched: true, consistent: false };
     if (isTerminalCommandPhase(existing.phase)) {
-      return {
-        task: nextSyncedAt === task.syncedAt ? task : { ...task, syncedAt: nextSyncedAt },
-        commands,
-        matched: true,
-        consistent: true,
+      return { task: { ...task, syncedAt: nextSyncedAt }, commands, matched: true, consistent: true };
+    }
+    if (receipt.bindRefusal) {
+      const { verificationReason: _settledReason, ...settledBase } = existing;
+      const updatedCmd: BotTaskCommandView = {
+        ...settledBase,
+        bindRefusal: receipt.bindRefusal,
+        needsVerification: false,
       };
+      const nextCommands = replaceCommand(updatedCmd);
+      const { verificationReason: _drop, ...baseTask } = task;
+      const nextTask: BotTaskView = isLatest
+        ? {
+            ...baseTask,
+            state: isTerminalTaskState(task.state) ? task.state : "cancelled",
+            latestCommand: updatedCmd,
+            canExecute: false,
+            canReconcileStatus: false,
+            needsVerification: false,
+            syncedAt: nextSyncedAt,
+          }
+        : { ...task, syncedAt: nextSyncedAt };
+      return { task: nextTask, commands: nextCommands, matched: true, consistent: true };
     }
     const updatedCmd: BotTaskCommandView = {
       ...existing,

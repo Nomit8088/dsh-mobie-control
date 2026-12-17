@@ -28,6 +28,8 @@ export interface TaskViewContext {
     /** P5 queue: session negotiated `bot/v1/task-queue` and the `taskQueue` marker. Without it queue events are stripped. */
     readonly taskQueueSupported?: boolean;
     readonly taskRefusalSupported?: boolean;
+    /** Negotiated `bot/v1/task-bind-refusal`: project verified pre-create bind refusals; old Apps get the unknown fallback. */
+    readonly bindRefusalSupported?: boolean;
 }
 /** Coordinates a task-file operation may use. Never exposed on the App wire. */
 export interface TaskFileTarget {
@@ -164,7 +166,7 @@ export declare class TaskService {
     private checkGrantSnapshot;
     checkCurrentGrant(scope: TaskScope, grant: TaskAuthority, command: TaskCommand): string | undefined;
     private bindResult;
-    duringFirstCall(scope: TaskScope, grant: TaskAuthority, command: TaskCommand, token: string, run: () => Promise<TaskReceipt | null>, channel?: BindChannel): Promise<TaskResult>;
+    duringFirstCall(scope: TaskScope, grant: TaskAuthority, command: TaskCommand, token: string, run: () => Promise<TaskReceipt | null>, channel?: () => BindChannel | undefined): Promise<TaskResult>;
     duringStatusCheck(scope: TaskScope, command: TaskCommand, token: string, run: () => Promise<boolean | undefined>): Promise<void>;
     private finishCheck;
     private acceptedCount;

@@ -2,6 +2,8 @@
 
 ## 任务证据升级与回退
 
+队列清理收紧后，额外内容块、重复入队或位置变化会保留待核输入。回退旧版前冻结相关自动路径并核清队列，避免误删。文件记录核对只供内部诊断，不新增线协议、表或授权。
+
 宿主停止诊断使用 `cordis_task_stops`，命令日志的可选绑定决定使用 `task_bind_decisions_v1`，私有暂存目录内的附件关联使用独立 SQLite 表 `input_v1`。首次打开按需建表，重复打开保留原记录。升级前停写并对各库及日志做一致快照。并发打开须遵循数据库事务和暂存目录独占约束，冲突、建表失败或证据损坏时停止相关写入，保留原库供核验。旧数据缺少证据时保持未知，不从空目录或缺失会话推断未执行。
 
 字节过期清理与命令证据保留分别处理。旧版本无法识别新增决定及诊断，禁止新旧进程混写。降级前核清未决命令、本人回合、后代和占用，停止相关入口，保存升级后增量。只在无新受理或已完成对账的前提下恢复一致快照。单独回退代码不能撤销已创建的会话或恢复已清理的附件。
@@ -24,6 +26,7 @@
 | `bot/v1/task-interactions` 或 Bridge `pending/interaction-key` | 前者缺失时只在工作台处理待办，后者缺失时不做跨入口关联去重。 |
 | `bot/v1/task-files` | 只保留前往原工作台的入口。 |
 | `bot/v1/task-queue` | App 提示不支持节点暂存，不发 `bot/task/queue/*`。新节点向未协商的客户端省略 `queue_item_updated`，事件游标仍前进。 |
+| `bot/v1/task-bind-refusal` | 旧 App 不接收绑定拒绝字段。节点到宿主默认使用 v2，仅在升级握手首帧收到严格匹配的旧版 `protocol/bad-frame` 时允许另连一次 v2，不重发业务请求。旧决定摘要不足以单独确认拒绝。 |
 | `bot/v1/task-refusal` | 新节点向旧 App 省略 `refusal`，仍可见 `cancelled` 和事件摘要。旧节点的严格解析器拒绝新宿主拒绝回执，结果按未知处理。旧宿主缺少证明时也不能推断未执行。 |
 
 旧 Gateway 以 HTTP 400 拒绝含 `task/pending`、`task/export/list`、`task/export/chunk` 的登记时，Bridge 去掉全部可选只读方法后重试。目录缺这些方法时节点按 `capability/unavailable` 降级。`BotTaskFileRefView` 增加 `taskId`、`hostId`、`pinned`、`reason?`，`digest` 仅在 `ready` 时出现，`updatedAt` 必填。此前节点 `bot/task/get.files` 恒为空。手机离线快照使用独立 Keystore 记录，不迁移旧数据。

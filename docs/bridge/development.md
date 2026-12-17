@@ -1,5 +1,9 @@
 # Bridge 开发与配置
 
+撤权清理仅移除能唯一匹配原请求、消息 ID、文本摘要、入队事件、队列及位置的单文本输入。含额外文件块、重复事件或队列位置不符时保留现场，核对原命令，禁止补发。冷恢复构造移除记录也要核对原始事件。宿主没有提供跨进程原子比较删除保证。
+
+内部只读诊断 `observeTaskFiles` 要求可信原命令、完整授权坐标及原会话。`associated` 仅表示本地关联，`inbox-match` 与 `turn-match` 分别表示有序文件摘要和长度匹配入队记录或原回合记录。同内容可能对应不同票据，不能据此认定原票据已纳入、模型已读取或资源可以释放。未注册生产入口。
+
 状态：当前维护。适用 `@dsh-mobile/bridge` 的构建、DSH 安装与托管连接。命令从仓库根目录执行，推荐 Node.js 24，使用根锁文件与 pnpm 工作区。本机 macOS 的工具链入口见[本机 macOS 工具链](../shared/local-toolchain.md)。
 
 [受管任务](../shared/protocol.md#受管任务协议)默认关闭，常规实例没有 `/mobile/bot-v2` 监听入口，个人工作台 `/mobile/v3` 保持原有边界。在配置中显式开启 `platformTaskDiscoveryEnabled` 或 `platformTaskWritesEnabled`（均默认 `false`，且不在 Web 表单暴露）或构造注入时才挂出 `/mobile/bot-v2`，并在同一实例上与普通 `/mobile/bot-v1` 保持互斥。生产 `platformTaskWritesEnabled` 只触发告警和发现，不授予写握手、执行处理器或分片上传。发现配置也可能在监听前打开 `<dataDir>/task-host.sqlite` 并运行恢复与授权对账。内置宿主动作列表为空。写路径依赖隔离测试注入，不能用配置代替。
@@ -167,6 +171,8 @@ pnpm deploy:v3:apply    # pnpm build:bridge -> 冷启动 -> 轮询 /admin/debug�
 共享模式准入目前由 `coordinatedTest` 隔离夹具提供同根完整清单、同步全写者围栏和恢复水位证据。生产 provider 的当前授权路径为固定 owner 独享。共享、换主和迁移的生产边界见[现状表](../shared/feature-matrix.md)。
 
 ### 主机资源互斥
+
+隔离测试中的绑定拒绝使用逐连接认证的独立签名域。只有具备决定能力的写入装配才协商升级。开始创建之后不得补签拒绝。详见[受管任务协议](../shared/protocol.md#受管任务协议)。
 
 [TaskResourceClaims](../../packages/dsh-mobile-bridge/src/task-resource-claims.ts) 是每台主机所有进程共用的持久 SQLite 占用库。申请方提供全部工作目录及共享资源（数据库文件、逻辑库、服务、依赖、端口），可信宿主同步探针须证明清单完整、工作树干净、直接 DSH 会话、其他写入者和残留均未占用，事务一次取得整组独占资源。心跳超时不释放，不清理工作树或停止进程。逻辑数据库、服务和依赖的别名归一及持续隔离依赖宿主探针。
 

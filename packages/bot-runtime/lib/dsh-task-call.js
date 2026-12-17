@@ -10,7 +10,7 @@ export const DSH_TASK_INLINE_BYTES = MAX_INBOUND_FRAME_BYTES - 64 * 1024;
  * Buffers are released within 120 s at most. Writes, binds and status calls are never retried.
  */
 export const DSH_TASK_PART_RETRY_DELAYS_MS = [1_000, 3_000, 6_000];
-export function createDshTaskCall({ scope, bindChannel, inlineBytes = DSH_TASK_INLINE_BYTES, verifyHostGrant, trackOperation, partRetryDelaysMs = DSH_TASK_PART_RETRY_DELAYS_MS, ...client }) {
+export function createDshTaskCall({ scope, bindChannel, bindRefusal, inlineBytes = DSH_TASK_INLINE_BYTES, verifyHostGrant, trackOperation, partRetryDelaysMs = DSH_TASK_PART_RETRY_DELAYS_MS, ...client }) {
     if (!Number.isSafeInteger(inlineBytes) || inlineBytes < 1 || inlineBytes > DSH_TASK_INLINE_BYTES)
         throw new BotError('dsh/target-changed');
     if (!Array.isArray(partRetryDelaysMs) || partRetryDelaysMs.length > 5
@@ -18,13 +18,15 @@ export function createDshTaskCall({ scope, bindChannel, inlineBytes = DSH_TASK_I
         throw new BotError('dsh/target-changed');
     const retryDelays = [...partRetryDelaysMs];
     const scopeDigest = taskHash(scope);
-    const send = async (command, payload, statusOnly) => {
+    const send = async (command, payload, statusOnly, report) => {
         const grantEpoch = payload?.target?.grantEpoch;
         if (typeof grantEpoch !== 'number' || !Number.isSafeInteger(grantEpoch) || grantEpoch <= 0) {
             throw new BotError('dsh/target-changed');
         }
         const original = { ...command };
         const { accountId, hostId, taskId } = original;
+        const negotiate = bindRefusal === true && original.kind === 'bind';
+        let negotiated;
         const hostAuthorize = () => {
             client.authorize();
             verifyHostGrant?.(hostId, grantEpoch);
@@ -37,6 +39,7 @@ export function createDshTaskCall({ scope, bindChannel, inlineBytes = DSH_TASK_I
                 request: { accountId, hostId, grantEpoch, scopeDigest, purpose: 'task', taskId },
                 method,
                 args,
+                ...(negotiate ? { bindRefusal: true, onBindChannel: (c) => { negotiated = c; } } : {}),
             });
             let body = { payload };
             if (Buffer.byteLength(platformCanonicalJson(payload)) > inlineBytes) {
@@ -91,20 +94,23 @@ export function createDshTaskCall({ scope, bindChannel, inlineBytes = DSH_TASK_I
             }
             const value = await call(statusOnly ? 'task/status' : original.kind === 'bind' ? 'task/bind' : 'task/submit', { scope, command: original, ...body });
             hostAuthorize();
-            if (verifyHostGrant && isBindCandidate(original, value, bindChannel))
+            const channel = negotiated;
+            if (verifyHostGrant && channel && isBindCandidate(original, value, channel)) {
+                report?.(channel);
                 return value;
+            }
             if (value === null || isTaskReceipt(original, value))
                 return value;
             throw new BotError('dsh/target-changed');
         };
         return trackOperation ? await trackOperation(hostAuthorize, client.signal, run) : await run(client.signal);
     };
-    return Object.assign(send, { bindChannel });
+    return Object.assign(send, { bindRefusal: bindRefusal === true || !!bindChannel });
 }
 /** Independent read-only status lookup using digest-only `task/status { scope, command }` (U3 + U5). */
-export function createDshTaskLookup({ scope, bindChannel, resolveGrantEpoch, trackOperation, ...client }) {
+export function createDshTaskLookup({ scope, bindChannel, bindRefusal, resolveGrantEpoch, trackOperation, ...client }) {
     const scopeDigest = taskHash(scope);
-    const lookup = async (command, requestId, expectedEpoch) => {
+    const lookup = async (command, requestId, expectedEpoch, report) => {
         const original = { ...command };
         const grantEpoch = resolveGrantEpoch(original.hostId);
         if (expectedEpoch !== undefined && grantEpoch !== expectedEpoch)
@@ -112,6 +118,8 @@ export function createDshTaskLookup({ scope, bindChannel, resolveGrantEpoch, tra
         if (typeof grantEpoch !== 'number' || !Number.isSafeInteger(grantEpoch) || grantEpoch <= 0) {
             throw new BotError('permission/denied');
         }
+        const negotiate = bindRefusal === true && original.kind === 'bind';
+        let negotiated;
         const hostAuthorize = () => {
             client.authorize();
             if (resolveGrantEpoch(original.hostId) !== grantEpoch) {
@@ -133,17 +141,21 @@ export function createDshTaskLookup({ scope, bindChannel, resolveGrantEpoch, tra
                 },
                 method: 'task/status',
                 args: { scope, command: original },
+                ...(negotiate ? { bindRefusal: true, onBindChannel: (c) => { negotiated = c; } } : {}),
             });
             hostAuthorize();
-            if (isBindCandidate(original, value, bindChannel) && value.requestId === requestId)
+            const channel = negotiated;
+            if (channel && isBindCandidate(original, value, channel) && value.requestId === requestId) {
+                report?.(channel);
                 return value;
+            }
             if (value === null || isTaskReceipt(original, value))
                 return value;
             throw new BotError('dsh/target-changed');
         };
         return trackOperation ? await trackOperation(hostAuthorize, client.signal, run) : await run(client.signal);
     };
-    return Object.assign(lookup, { bindChannel });
+    return Object.assign(lookup, { bindRefusal: bindRefusal === true || !!bindChannel });
 }
 /** Read-only zero-content pending interaction reader over `/mobile/bot-v2` `task/pending`. Works with `taskWrites: false`. */
 export function createDshTaskPendingReader({ scope, resolveGrantEpoch, trackOperation, ...client }) {

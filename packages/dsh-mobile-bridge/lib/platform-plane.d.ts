@@ -241,8 +241,8 @@ export declare class PlatformPlane {
      * become platform trust.
      */
     protected resolvePlatformBinding(bindingId: string): LocalBinding | undefined;
-    /** A fresh proof transcript on the independent Bot socket. */
-    createBotDshHandshake(tasks?: boolean): BotDshHandshake;
+    /** A fresh proof transcript on the independent Bot socket. Bind refusal is offered only to task writers that can decide. */
+    createBotDshHandshake(tasks?: boolean, bindRefusal?: boolean): BotDshHandshake;
     /** A fresh handshake session for one mobile/v3 connection. */
     createHandshakeSession(): PlatformHandshakeSession;
     /** One poll → reconcile outstanding ACKs → apply/commit/ACK deliveries. */

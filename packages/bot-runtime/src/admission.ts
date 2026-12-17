@@ -22,7 +22,7 @@ import {
   BOT_CAP_MAIL_CONNECTION,
   BOT_CAP_GITLAB_CONNECTION,
   BOT_CAP_CTEAM_CONNECTION,
-  BOT_CAP_DSH_DISPATCH, BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_FILES, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASKS_EXECUTE,
+  BOT_CAP_DSH_DISPATCH, BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_FILES, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASK_BIND_REFUSAL, BOT_CAP_TASKS_EXECUTE,
   BOT_CAP_OBSIDIAN_CONNECTION,
   BOT_CAP_MODEL_OPTIONS,
   BOT_CAP_REASONING,
@@ -245,6 +245,8 @@ export interface BotAdmissionControllerOptions {
   readonly managedSkillsEnabled?: boolean;
   /** P4-D: a node-local task file snapshot store is configured. Gates `BOT_CAP_TASK_FILES`. Default false. */
   readonly taskFilesEnabled?: boolean;
+  /** Only an assembly with both negotiated bind send and lookup clients may opt in. */
+  readonly taskBindRefusalEnabled?: boolean;
   /** P7: the runtime wired space routing (`spaces.enabled`). Gates `BOT_CAP_SPACES`. Default false. */
   readonly spacesEnabled?: boolean;
   /** P6: the runtime wired a knowledge service (requires spaces). Gates `BOT_CAP_KNOWLEDGE`. Default false. */
@@ -297,6 +299,7 @@ export class BotAdmissionController {
   readonly #getPublicWebReadiness?: BotAdmissionControllerOptions["getPublicWebReadiness"];
   readonly #managedSkillsEnabled: boolean;
   readonly #taskFilesEnabled: boolean;
+  readonly taskBindRefusalEnabled: boolean;
   readonly #spacesEnabled: boolean;
   readonly #knowledgeEnabled: boolean;
   readonly #getSkillContext?: BotAdmissionControllerOptions["getSkillContext"];
@@ -325,6 +328,7 @@ export class BotAdmissionController {
     this.#getPublicWebReadiness = options.getPublicWebReadiness;
     this.#managedSkillsEnabled = options.managedSkillsEnabled === true;
     this.#taskFilesEnabled = options.taskFilesEnabled === true;
+    this.taskBindRefusalEnabled = options.taskBindRefusalEnabled === true;
     this.#spacesEnabled = options.spacesEnabled === true;
     this.#knowledgeEnabled = this.#spacesEnabled && options.knowledgeEnabled === true;
     this.#getSkillContext = options.getSkillContext;
@@ -1621,6 +1625,10 @@ export class BotNodeHandshakeSession {
       if (cap === BOT_CAP_TASKS_VIEW || cap === BOT_CAP_TASK_REFUSAL) return !!managedSpace && scope.permissions.dshDispatch === true
         && this.#offeredCaps.includes(BOT_CAP_TASKS) && this.#offeredCaps.includes(BOT_CAP_DSH_DISPATCH)
         && this.#offeredCaps.includes(BOT_CAP_THREADS);
+      if (cap === BOT_CAP_TASK_BIND_REFUSAL) return this.#controller.taskBindRefusalEnabled && this.#controller.taskWritesEnabled() && !!managedSpace
+        && scope.permissions.dshDispatch === true && this.#offeredCaps.includes(BOT_CAP_TASKS_EXECUTE)
+        && this.#offeredCaps.includes(BOT_CAP_TASKS_VIEW) && this.#offeredCaps.includes(BOT_CAP_TASKS)
+        && this.#offeredCaps.includes(BOT_CAP_DSH_DISPATCH) && this.#offeredCaps.includes(BOT_CAP_THREADS);
       if (cap === BOT_CAP_TASK_INTERACTIONS) return !!managedSpace && scope.permissions.dshDispatch === true
         && this.#offeredCaps.includes(BOT_CAP_TASKS_VIEW) && this.#offeredCaps.includes(BOT_CAP_TASKS)
         && this.#offeredCaps.includes(BOT_CAP_DSH_DISPATCH) && this.#offeredCaps.includes(BOT_CAP_THREADS);

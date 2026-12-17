@@ -21,6 +21,11 @@ export const BOT_CAP_TASK_FILE_REFS = 'bot/v1/task-file-refs';
 export const BOT_CAP_TASK_QUEUE = 'bot/v1/task-queue';
 /** Optional public reason for a verified pre-prompt resource refusal. */
 export const BOT_CAP_TASK_REFUSAL = 'bot/v1/task-refusal';
+/**
+ * Optional `bindRefusal` projection for a verified pre-create bind refusal. Old App parsers reject unknown fields,
+ * so a node sends it only after this capability is negotiated; old nodes never send it.
+ */
+export const BOT_CAP_TASK_BIND_REFUSAL = 'bot/v1/task-bind-refusal';
 /** Max raw bytes per `bot/task/file/read` window (base64 stays well inside the 224 KiB view budget). */
 export const BOT_TASK_FILE_CHUNK_BYTES = 128 * 1024;
 /** Canonical zero-content notification dedup key shared by workbench pending pushes and Bot task pending hints. */
@@ -362,12 +367,22 @@ function parseTargetView(value) {
         ...(value.hostOnline !== undefined ? { hostOnline: value.hostOnline } : {}),
     };
 }
+function parseBindRefusalValue(value) {
+    if (!isPlain(value) || !hasOnlyKeys(value, ['refusal', 'sourceSeq']))
+        return null;
+    if (value.refusal !== 'busy' && value.refusal !== 'unverified')
+        return null;
+    if (!Number.isSafeInteger(value.sourceSeq) || value.sourceSeq <= 0)
+        return null;
+    return { refusal: value.refusal, sourceSeq: value.sourceSeq };
+}
 function parseCommandView(value) {
     if (!isPlain(value) || !hasOnlyKeys(value, [
         'commandId', 'requestId', 'kind', 'revision', 'phase', 'sessionId', 'turnId', 'sourceSeq',
-        'needsVerification', 'verificationReason', 'refusal',
+        'needsVerification', 'verificationReason', 'refusal', 'bindRefusal',
     ]))
         return null;
+    const bindRefusal = value.bindRefusal === undefined ? null : parseBindRefusalValue(value.bindRefusal);
     if (!id(value.commandId) || !id(value.requestId)
         || (value.kind !== 'bind' && value.kind !== 'message')
         || !nonNegInt(value.revision)
@@ -379,6 +394,9 @@ function parseCommandView(value) {
             requestId: value.requestId, phase: value.phase, sessionId: value.sessionId, turnId: value.turnId,
             sourceSeq: value.sourceSeq, refusal: value.refusal,
         })))
+        || (value.bindRefusal !== undefined && (!bindRefusal || value.kind !== 'bind' || value.phase !== 'unknown'
+            || value.needsVerification || value.refusal !== undefined || value.sessionId !== undefined
+            || value.turnId !== undefined || value.sourceSeq !== undefined))
         || typeof value.needsVerification !== 'boolean'
         || (value.verificationReason !== undefined && !inList(BOT_TASK_VERIFICATION_REASONS, value.verificationReason))) {
         return null;
@@ -393,6 +411,7 @@ function parseCommandView(value) {
         ...(value.turnId !== undefined ? { turnId: value.turnId } : {}),
         ...(value.sourceSeq !== undefined ? { sourceSeq: value.sourceSeq } : {}),
         ...(value.refusal !== undefined ? { refusal: value.refusal } : {}),
+        ...(bindRefusal ? { bindRefusal } : {}),
         needsVerification: value.needsVerification,
         ...(value.verificationReason !== undefined ? { verificationReason: value.verificationReason } : {}),
     };
@@ -1033,17 +1052,20 @@ export function parseBotTaskContextReadResponse(value) {
     };
 }
 export function parseBotTaskStatusReceipt(value) {
-    if (!isPlain(value) || !hasOnlyKeys(value, ['requestId', 'phase', 'sessionId', 'turnId', 'sourceSeq', 'refusal']))
+    if (!isPlain(value) || !hasOnlyKeys(value, ['requestId', 'phase', 'sessionId', 'turnId', 'sourceSeq', 'refusal', 'bindRefusal']))
         return null;
     if (!id(value.requestId) || !inList(BOT_TASK_COMMAND_PHASES, value.phase))
         return null;
     if (value.refusal !== undefined && (value.phase !== 'cancelled' || value.turnId !== undefined
         || (value.refusal !== 'busy' && value.refusal !== 'unverified') || !nonNegInt(value.sourceSeq) || value.sourceSeq === 0))
         return null;
+    const bindRefusal = value.bindRefusal === undefined ? null : parseBindRefusalValue(value.bindRefusal);
+    if (value.bindRefusal !== undefined && (!bindRefusal || value.phase !== 'unknown' || value.refusal !== undefined))
+        return null;
     if (value.phase === 'unknown') {
         if (value.sessionId !== undefined || value.turnId !== undefined || value.sourceSeq !== undefined)
             return null;
-        return { requestId: value.requestId, phase: 'unknown' };
+        return { requestId: value.requestId, phase: 'unknown', ...(bindRefusal ? { bindRefusal } : {}) };
     }
     if (value.phase === 'bound') {
         if (!id(value.sessionId) || value.turnId !== undefined || value.sourceSeq !== undefined)

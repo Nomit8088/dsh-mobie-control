@@ -1,5 +1,6 @@
 import type { TaskRefusal } from './bot-tasks.ts';
 import type { DatabaseSync } from 'node:sqlite';
+import { type BotTaskSignedLease } from './task-wire.ts';
 export interface CommandKey {
     platformId: string;
     accountId: string;
@@ -86,6 +87,45 @@ export interface BindChannel {
     readonly nodeVersion: typeof BIND_REFUSAL_VERSION;
 }
 export declare function negotiatedBind(channel?: BindChannel): channel is BindChannel;
+/** One side's authenticated capability claim: the transport decides authenticity, never a request or reply body. */
+export interface BindRefusalCapability {
+    readonly authenticated: boolean;
+    readonly version?: unknown;
+}
+/** Both sides must be authenticated and speak the same bind refusal version. */
+export declare function agreeBindRefusal(node: BindRefusalCapability | undefined, host: BindRefusalCapability | undefined): BindChannel | undefined;
+/** A node that supports bind refusal offers schema version 3 of the task handshake. Old hosts reject v3 unparsed. */
+export interface BindRefusalOffer {
+    t: 'platform/task-offer';
+    schemaVersion: 3;
+    lease: BotTaskSignedLease;
+    connectionNonce: string;
+    bindRefusal: typeof BIND_REFUSAL_VERSION;
+}
+export interface BindRefusalChallenge {
+    t: 'platform/task-challenge';
+    schemaVersion: 3;
+    nonce: string;
+    hostProof: string;
+    bindRefusal: typeof BIND_REFUSAL_VERSION;
+}
+export interface BindRefusalHello {
+    t: 'platform/task-hello';
+    schemaVersion: 3;
+    botNodeProof: string;
+}
+export interface BindRefusalAccepted {
+    t: 'platform/task-accepted';
+    schemaVersion: 3;
+    bindRefusal: typeof BIND_REFUSAL_VERSION;
+}
+/** Strict v3 parsers. The v2 envelope is validated by the unchanged v2 parser, so no legacy rule is relaxed. */
+export declare function parseBindRefusalOffer(value: unknown): BindRefusalOffer | null;
+export declare function parseBindRefusalChallenge(value: unknown): BindRefusalChallenge | null;
+export declare function parseBindRefusalHello(value: unknown): BindRefusalHello | null;
+export declare function parseBindRefusalAccepted(value: unknown): BindRefusalAccepted | null;
+/** Distinct transcript domain for v3. A proof made for v2 can never verify a v3 connection or vice versa. */
+export declare function bindRefusalProofSigningBytes(role: 'host-proof' | 'bot-node-proof', offerDigest: string, hostNonce: string): Uint8Array;
 declare function makeProof(c: TaskCommand, requestId: string, targetDigest: string, sourceSeq: number, refusal: TaskRefusal): {
     refusalDigest: string;
     taskId: string;
@@ -102,10 +142,17 @@ declare function makeProof(c: TaskCommand, requestId: string, targetDigest: stri
 export type BindProof = ReturnType<typeof makeProof>;
 /** Wire integrity only. The consumer must also verify the local intent and prior decisions. */
 export declare function isBindCandidate(c: TaskCommand, value: unknown, channel?: BindChannel): value is BindProof;
+/** `host` carries the channel negotiated on the connection that is creating. A `node` intent is local bookkeeping:
+ * it records what this node supports before any connection exists and can never authorise or publish a refusal. */
 type BindIntent = {
-    channel: BindChannel;
-    payload: unknown;
-    side: 'host' | 'node';
+    readonly channel: BindChannel;
+    readonly payload: unknown;
+    readonly side: 'host';
+} | {
+    readonly channel?: BindChannel;
+    readonly nodeVersion?: typeof BIND_REFUSAL_VERSION;
+    readonly payload: unknown;
+    readonly side: 'node';
 };
 /** Only digests and immutable coordinates survive. The host never needs to reload a lease or message. */
 declare class BindDecisions {
@@ -117,6 +164,8 @@ declare class BindDecisions {
     private change;
     decide(c: TaskCommand, id: string, outcome: TaskRefusal | 'creating'): outcome is "creating";
     proof(c: TaskCommand, id: string, channel?: BindChannel): BindProof | null;
+    /** The node's own durable observation of a verified host proof. Never a host decision and never a send permit. */
+    confirmed(c: TaskCommand, id: string): BindProof | undefined;
     observe(c: TaskCommand, id: string, payload: unknown, channel: BindChannel | undefined, reply: unknown): {
         refusalDigest: string;
         taskId: string;

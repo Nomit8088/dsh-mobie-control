@@ -374,17 +374,29 @@ export class TaskService {
         }
         return false;
     }
-    projectCommandView(entry, firstCall, statusCheck) {
+    projectCommandView(entry, firstCall, statusCheck, bindRefusalSupported) {
         const { command, contextId } = entry;
         const status = this.readReceiptSafe(command);
         const receipt = status?.receipt ?? { requestId: commandRequestId(command), phase: "unknown" };
         const guardActive = firstCall?.commandId === command.commandId || statusCheck?.commandId === command.commandId;
         const phase = receipt.phase;
+        // Only the node's own durable observation under a negotiated channel counts. A read failure falls back to unknown.
+        const confirmed = bindRefusalSupported && status && !status.corrupted && !guardActive && command.kind === "bind"
+            ? (() => { try {
+                return this.journal.bindDecisions.confirmed(command, receipt.requestId);
+            }
+            catch {
+                return;
+            } })()
+            : undefined;
         let needsVerification = false;
         let verificationReason;
         if (guardActive) {
             needsVerification = true;
             verificationReason = "in_flight_check";
+        }
+        else if (confirmed) {
+            // The host proved it refused before creating. Nothing was created; no status check is owed.
         }
         else if (!status || status.corrupted || phase === "unknown") {
             needsVerification = true;
@@ -425,6 +437,8 @@ export class TaskService {
             revision: command.revision,
             phase,
             ...(!needsVerification && receipt.refusal ? { refusal: receipt.refusal } : {}),
+            ...(confirmed && bindRefusalSupported
+                ? { bindRefusal: { refusal: confirmed.refusal, sourceSeq: confirmed.sourceSeq } } : {}),
             ...(receipt.sessionId !== undefined ? { sessionId: receipt.sessionId } : {}),
             ...(receipt.turnId !== undefined ? { turnId: receipt.turnId } : {}),
             ...(receipt.sourceSeq !== undefined ? { sourceSeq: receipt.sourceSeq } : {}),
@@ -480,10 +494,11 @@ export class TaskService {
         const firstCall = this.get(owner, "firstCall", task.taskId);
         const statusCheck = this.get(owner, "statusCheck", task.taskId);
         const commandRows = this.db.prepare("SELECT data FROM task_records WHERE owner=? AND kind='command' AND json_extract(data,'$.command.taskId')=? ORDER BY rowid ASC").all(owner, task.taskId);
+        const bindRefusalSupported = false;
         const projectedEntries = commandRows
             .map(row => JSON.parse(String(row.data)))
             .slice(-200)
-            .map(entry => this.projectCommandView(entry, firstCall, statusCheck));
+            .map(entry => this.projectCommandView(entry, firstCall, statusCheck, bindRefusalSupported));
         const currentContextEntry = [...projectedEntries].reverse().find(entry => entry.view.kind === "message" && entry.contextId === task.contextId);
         if (currentContextEntry
             && !currentContextEntry.view.needsVerification
@@ -861,10 +876,13 @@ export class TaskService {
         const statusCheck = this.get(owner, "statusCheck", task.taskId);
         const activeGuard = firstCall ?? statusCheck;
         const commandRows = this.db.prepare("SELECT data FROM task_records WHERE owner=? AND kind='command' AND json_extract(data,'$.command.taskId')=? ORDER BY rowid ASC").all(owner, task.taskId);
+        const bindRefusalSupported = viewCtx.bindRefusalSupported === true && viewCtx.canExecute
+            && hostAuthorized(hostInfo, task) && hostInfo.online === true && !task.target.sessionId
+            && task.state === "authorized" && syncedAt < task.expiresAt;
         const projectedEntries = commandRows
             .map(row => JSON.parse(String(row.data)))
             .slice(-200)
-            .map(entry => this.projectCommandView(entry, firstCall, statusCheck));
+            .map(entry => this.projectCommandView(entry, firstCall, statusCheck, bindRefusalSupported));
         const commands = projectedEntries.map(({ view }) => {
             if (viewCtx.taskRefusalSupported || !view.refusal)
                 return view;
@@ -1023,10 +1041,19 @@ export class TaskService {
                         }
                         break;
                     default:
-                        state = "verifying";
-                        needsVerification = true;
-                        verificationReason = "receipt_unknown";
-                        summary = "等待核对原命令回执";
+                        if (currentContextCommand.bindRefusal) {
+                            // Verified pre-create refusal: the session was never created and the task is closed for this intent.
+                            state = "cancelled";
+                            summary = currentContextCommand.bindRefusal.refusal === "busy"
+                                ? "宿主在创建会话前拒绝：工作区资源被占用，未创建会话"
+                                : "宿主在创建会话前拒绝：无法核验工作区资源，未创建会话";
+                        }
+                        else {
+                            state = "verifying";
+                            needsVerification = true;
+                            verificationReason = "receipt_unknown";
+                            summary = "等待核对原命令回执";
+                        }
                         break;
                 }
             }
@@ -1092,6 +1119,7 @@ export class TaskService {
             && Boolean(task.grantId)
             && !expired
             && Boolean(currentContextCommand)
+            && !currentContextCommand.bindRefusal
             && (currentContextCommand.needsVerification
                 || !["completed", "failed", "cancelled"].includes(currentContextCommand.phase));
         const target = {
@@ -1383,7 +1411,7 @@ export class TaskService {
             checkOwner();
             if (command.kind === 'bind' && response?.phase === 'cancelled') {
                 this.checkGrantSnapshot(grant);
-                const result = this.bindResult(scope, grant, command, response, channel);
+                const result = this.bindResult(scope, grant, command, response, channel?.());
                 this.checkGrantSnapshot(grant);
                 return result;
             }

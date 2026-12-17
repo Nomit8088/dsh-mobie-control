@@ -4,6 +4,7 @@ import type { WebSocket } from "ws";
 import { type BotTaskSignedLease, type BotTaskChallenge, type BotDshBridgeReply, type PlatformErrorCode, type PlatformSigned, type ReqFrame, type ResFrame } from "@dsh-mobile/protocol";
 import type { PlatformAdmissionGate } from "./platform-admission.ts";
 import { type Ed25519Signer } from "./platform-http.ts";
+import { type BindChannel, type BindRefusalChallenge } from "@dsh-mobile/protocol/task-journal";
 type BotLease = PlatformSigned<"bot-dsh-lease"> | BotTaskSignedLease;
 type BotDshRejectCode = PlatformErrorCode | "protocol/bad-frame";
 export declare function botDshEndpointFor(mobileEndpoint: string, dnsHost?: string): string | null;
@@ -14,8 +15,14 @@ export declare class BotDshHandshake {
     private readonly signer;
     readonly tasks: boolean;
     readonly taskWrites: boolean;
-    constructor(admission: PlatformAdmissionGate, signer: Ed25519Signer, tasks?: boolean, taskWrites?: boolean);
-    offer(raw: unknown): BotDshBridgeReply | BotTaskChallenge;
+    /** Host side of the optional bind refusal capability. Off unless the task writer itself can decide. */
+    readonly bindRefusal: boolean;
+    /** Wire version this connection negotiated; 3 only with an authenticated v3 offer and host support. */
+    version: 2 | 3;
+    /** Present only after a complete v3 hello; never derived from a request or reply body. */
+    channel: BindChannel | undefined;
+    constructor(admission: PlatformAdmissionGate, signer: Ed25519Signer, tasks?: boolean, taskWrites?: boolean, bindRefusal?: boolean);
+    offer(raw: unknown): BotDshBridgeReply | BotTaskChallenge | BindRefusalChallenge;
     hello(raw: unknown): {
         lease: BotLease;
     } | {
@@ -27,6 +34,8 @@ export declare class BotDshHandshake {
 export interface BotDshRequestScope {
     readonly taskWrites: boolean;
     readonly taskLease?: BotTaskSignedLease;
+    /** Negotiated on this exact connection; only task writers with a pre-create decision receive one. */
+    readonly bindChannel?: BindChannel;
     readonly connectionId: string;
     readonly accountId: string;
     readonly nodeId: string;
@@ -64,6 +73,7 @@ declare class BotDshConnection {
     readonly id: string;
     private readonly handshake;
     private lease?;
+    private bindChannel?;
     private closing;
     private offered;
     private handshakeTimer?;

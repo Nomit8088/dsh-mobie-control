@@ -349,6 +349,27 @@ export function inspectCordisTaskEvents(events, requestId, textDigest, inherited
     }
     return { status: "missing", openTurn };
 }
+// The managed sender emits a single text block. A text projection hides extra files.
+function originalTextOnly(content) {
+    return Array.isArray(content) && content.length === 1 && content[0]?.type === "text" && typeof content[0].text === "string";
+}
+function uniqueQueuedInput(events, trace, requestId) {
+    let found = false;
+    for (const { type, data, seq } of events) {
+        const messages = type === "agent/inbox/spliced" ? data.inserted
+            : type === "user/message" ? [data] : [];
+        for (const msg of messages) {
+            if (msg?.id !== trace.messageId && msg?.source?.rpcId !== requestId)
+                continue;
+            if (found || seq !== trace.insertSeq || type !== "agent/inbox/spliced" || data.target !== trace.inboxTarget
+                || msg.id !== trace.messageId || msg.source?.kind !== "user" || msg.source.rpcId !== requestId
+                || !originalTextOnly(msg.content))
+                return false;
+            found = true;
+        }
+    }
+    return found;
+}
 /**
  * Build the native DSH `agent/inbox/spliced` cancel closer for a pre-turn queued command (U1).
  */
@@ -356,7 +377,7 @@ export function buildCanceledInboxClosers(events, requestId, textDigest, inherit
     const trace = inspectCordisTaskEvents(events, requestId, textDigest, inheritedEventCount);
     const last = events.at(-1);
     if (trace.status !== "queued" || trace.openTurn !== null || trace.inboxTarget === undefined
-        || trace.inboxIndex === undefined || !last) {
+        || trace.inboxIndex === undefined || !last || !uniqueQueuedInput(events, trace, requestId)) {
         return null;
     }
     return [{
@@ -1238,10 +1259,12 @@ export class CordisTaskHost {
                 const op = ops.find(row => row.request_id === msg.source?.rpcId);
                 if (!op || !events || !msg.id || msg.source?.kind !== "user")
                     continue;
-                if (inbox.some(other => other !== msg && (other.id === msg.id || other.source?.rpcId === op.request_id)))
+                if (inbox.filter(other => other.id === msg.id || other.source?.rpcId === op.request_id).length !== 1)
                     continue;
                 const trace = inspectCordisTaskEvents(events, op.request_id, op.text_digest, agent.session.inheritedEventCount);
-                if (trace.status === "queued" && trace.messageId === msg.id
+                const lane = trace.inboxTarget === "next-turn" ? agent.inbox.nextTurn : agent.inbox.nextStep;
+                if (trace.status === "queued" && trace.messageId === msg.id && trace.inboxIndex !== undefined
+                    && lane[trace.inboxIndex]?.id === msg.id && originalTextOnly(msg.content) && uniqueQueuedInput(events, trace, op.request_id)
                     && sha256(extractUserMessageText(msg.content)) === op.text_digest)
                     agent.inbox.remove(msg.id);
             }

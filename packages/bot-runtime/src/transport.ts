@@ -4,7 +4,7 @@ import {
   BOT_CAP_TASKS_VIEW,
   BOT_CAP_TASK_FILES,
   BOT_CAP_TASK_INTERACTIONS,
-  BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL,
+  BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASK_BIND_REFUSAL,
   BOT_CAP_TASKS_EXECUTE,
   isTaskExecuteRpcMethod,
   isTaskFileRpcMethod,
@@ -291,6 +291,33 @@ function isAccountOrGrantRevoke(reason: BotAccessRevokedReason): boolean {
  * `/bot/v1` WebSocket transport server (designed to sit behind a TLS reverse proxy
  * on loopback or bind ephemeral loopback ports for testing).
  */
+/** App-visible projection of execute results. Internal proof digests and channel facts never cross the wire. */
+export function projectTaskExecuteValue(method: string, value: unknown, flags: {
+  readonly taskRefusalSupported: boolean;
+  readonly bindRefusalSupported: boolean;
+}): unknown {
+  const result = value as { receipt?: object };
+  if (!result || typeof result !== "object") return value;
+  const receipt = method === "bot/task/queue/submit" ? result.receipt : result;
+  if (receipt && "refusal" in receipt) {
+    const { refusalDigest: _proof, refusal, ...legacy } = receipt as import("@dsh-mobile/protocol/task-journal").TaskReceipt;
+    const visible = flags.taskRefusalSupported ? { ...legacy, refusal } : legacy;
+    value = method === "bot/task/queue/submit" ? { ...result, receipt: visible } : visible;
+  }
+  if ((method === "bot/task/send" || method === "bot/task/status") && "bindRefusal" in result) {
+    const { bindRefusal, ...legacy } = result as {
+      bindRefusal?: import("@dsh-mobile/protocol/task-journal").BindProof;
+    } & Record<string, unknown>;
+    const proof = bindRefusal;
+    const visible = flags.bindRefusalSupported && proof && proof.phase === "cancelled"
+      && proof.requestId === legacy.requestId
+      && (proof.refusal === "busy" || proof.refusal === "unverified")
+      && Number.isSafeInteger(proof.sourceSeq) && proof.sourceSeq > 0;
+    value = visible ? { ...legacy, bindRefusal: { refusal: proof!.refusal, sourceSeq: proof!.sourceSeq } } : legacy;
+  }
+  return value;
+}
+
 export class BotWssServer {
   readonly #options: BotWssServerOptions;
   readonly #admission: BotAdmissionController;
@@ -1775,6 +1802,8 @@ export class BotWssServer {
             && session.context.taskQueue === true && session.context.negotiatedCaps.includes(BOT_CAP_TASK_QUEUE);
           const executeSupported = this.#options.dshTaskWrites === true && Boolean(this.#options.dshDispatch)
             && session.context.tasksExecute === true && session.context.negotiatedCaps.includes(BOT_CAP_TASKS_EXECUTE);
+          const bindRefusalSupported = tasksViewSupported && executeSupported && isMainThread
+            && session.context.negotiatedCaps.includes(BOT_CAP_TASK_BIND_REFUSAL);
           if (isTaskQueueRpcMethod(frame.method)) {
             if (!taskQueueSupported) throw new BotError("capability/unavailable");
             if (frame.method === "bot/task/queue/submit"
@@ -1903,7 +1932,7 @@ export class BotWssServer {
             const viewCtx: TaskViewContext = {
               tasksViewSupported,
               taskInteractionsSupported,
-              taskQueueSupported, taskRefusalSupported,
+              taskQueueSupported, taskRefusalSupported, bindRefusalSupported,
               ...(readPendingHints ? { readPendingHints } : {}),
               ...(taskFilesSupported ? {
                 readFiles: (taskId: string) => this.#options.taskFiles!.filesForTask(scope, taskId, resolveHost),
@@ -1941,13 +1970,7 @@ export class BotWssServer {
           assertAccess();
           // Keep the host proof local. Shape replayed queue receipts for this connection too.
           if (isTaskExecuteRpcMethod(frame.method) || frame.method === "bot/task/queue/submit") {
-            const result = value as { receipt?: object };
-            const receipt = frame.method === "bot/task/queue/submit" ? result.receipt : result;
-            if (receipt && "refusal" in receipt) {
-              const { refusalDigest: _proof, refusal, ...legacy } = receipt as import("@dsh-mobile/protocol/task-journal").TaskReceipt;
-              const visible = taskRefusalSupported ? { ...legacy, refusal } : legacy;
-              value = frame.method === "bot/task/queue/submit" ? { ...result, receipt: visible } : visible;
-            }
+            value = projectTaskExecuteValue(frame.method, value, { taskRefusalSupported, bindRefusalSupported });
           }
           this.sendFrame(conn,{ t:"res",id:frame.id,ok:true,value });
           return;

@@ -7,8 +7,10 @@ import type { TaskScope } from './task-service.ts';
 type TaskTrackOperation = <T>(authorize: () => void, parent: AbortSignal, run: (signal: AbortSignal) => Promise<T>) => Promise<T>;
 type TaskCallOptions = Pick<DshTaskRequest, 'sync' | 'nodeKeyPair' | 'dial' | 'authorize' | 'signal'> & {
     scope: TaskScope;
-    /** Inject only from an authenticated, version-pinned synthetic channel. */
+    /** Legacy hint for epoch checks only. Never authenticates a socket. */
     bindChannel?: BindChannel;
+    /** Negotiate `task.bindRefusal/v1` on the connection opened for a bind request (default off). */
+    bindRefusal?: boolean;
     /** Canonical payload bytes sent inline. Larger payloads are uploaded with task/context/put first. */
     inlineBytes?: number;
     /** Verify that the target host & grantEpoch are still authorized on this session (P1-5). */
@@ -20,8 +22,10 @@ type TaskCallOptions = Pick<DshTaskRequest, 'sync' | 'nodeKeyPair' | 'dial' | 'a
 };
 type TaskLookupOptions = Pick<DshTaskRequest, 'sync' | 'nodeKeyPair' | 'dial' | 'authorize' | 'signal'> & {
     scope: TaskScope;
-    /** Inject only from an authenticated, version-pinned synthetic channel. */
+    /** Legacy hint for epoch checks only. Never authenticates a socket. */
     bindChannel?: BindChannel;
+    /** Negotiate `task.bindRefusal/v1` on the connection opened for a bind status lookup (default off). */
+    bindRefusal?: boolean;
     /** Resolve the live authorized host grantEpoch for `hostId`, or undefined when revoked/unavailable. */
     resolveGrantEpoch: (hostId: string) => number | undefined;
     /** Register host-bound status lookups so enforcePolicy() aborts in-flight TLS channels on single-host revocation (P1-5). */
@@ -49,9 +53,9 @@ export declare const DSH_TASK_INLINE_BYTES: number;
  * Buffers are released within 120 s at most. Writes, binds and status calls are never retried.
  */
 export declare const DSH_TASK_PART_RETRY_DELAYS_MS: readonly number[];
-export declare function createDshTaskCall({ scope, bindChannel, inlineBytes, verifyHostGrant, trackOperation, partRetryDelaysMs, ...client }: TaskCallOptions): TaskCall;
+export declare function createDshTaskCall({ scope, bindChannel, bindRefusal, inlineBytes, verifyHostGrant, trackOperation, partRetryDelaysMs, ...client }: TaskCallOptions): TaskCall;
 /** Independent read-only status lookup using digest-only `task/status { scope, command }` (U3 + U5). */
-export declare function createDshTaskLookup({ scope, bindChannel, resolveGrantEpoch, trackOperation, ...client }: TaskLookupOptions): TaskLookup;
+export declare function createDshTaskLookup({ scope, bindChannel, bindRefusal, resolveGrantEpoch, trackOperation, ...client }: TaskLookupOptions): TaskLookup;
 /** Read-only zero-content pending interaction reader over `/mobile/bot-v2` `task/pending`. Works with `taskWrites: false`. */
 export declare function createDshTaskPendingReader({ scope, resolveGrantEpoch, trackOperation, ...client }: TaskPendingReaderOptions): TaskPendingReader;
 type TaskExportReaderOptions = Pick<DshTaskRequest, 'sync' | 'nodeKeyPair' | 'dial' | 'authorize' | 'signal'> & {

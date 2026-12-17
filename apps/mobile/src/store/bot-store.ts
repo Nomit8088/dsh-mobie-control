@@ -25,6 +25,7 @@ import {
   BOT_CAP_DSH_DISPATCH,
   BOT_CAP_TASKS,
   BOT_CAP_TASK_REFUSAL,
+  BOT_CAP_TASK_BIND_REFUSAL,
   isTaskExecuteRpcMethod,
   isTaskFileRpcMethod,
   isTaskQueueRpcMethod,
@@ -240,6 +241,8 @@ import {
   botTaskScopeKey,
   createEmptyBotTasksState,
   deriveTaskDegradedReason,
+  describeBindRefusal,
+  hasTaskBindRefusal, guardBindViews,
   hasTaskRefusal,
   isTerminalTaskState,
   mergeEvidenceMessages,
@@ -904,6 +907,10 @@ export class BotStore {
       context: () => this.taskDispatchContext(),
       messages: () => this.snapshot.active?.messages ?? [],
       used: () => this.taskQueue.usedElsewhere(""),
+      tasks: () => this.snapshot.active?.tasks,
+      locks: options.taskCache?.dispatchLocks,
+      persist: options.taskCache ? () => options.taskCache!.saveDispatchLocks() : undefined,
+      login: () => this.owner?.loginSessionId,
       platformId: () => this.owner?.platformId ?? null,
       sha256: bytes => this.sha256Hex(bytes),
       detail: () => this.snapshot.active?.tasks.detail?.task,
@@ -952,7 +959,28 @@ export class BotStore {
     return () => { this.listeners.delete(listener); };
   };
 
+  private readonly bindConflicts = new Set<string>();
   private publish(next: BotStoreSnapshot): void {
+    const current = next.active;
+    if (current?.tasks) {
+      const live = current.connectionState === "connected" && !current.offlineReadOnly && current.tasks.degradedReason === "none"
+        && current.context?.negotiatedCaps.includes(BOT_CAP_TASK_BIND_REFUSAL) === true
+        && supportsBotTasksExecute(current.context) && supportsBotTasksView(current.context)
+        && Math.min(current.context.leaseExpiresAt,current.context.policyExpiresAt) > this.now();
+      const pending = live && current.context && current.tasks.snapshotSource === "live"
+        ? this.taskDispatch.inspect(current.context,current.tasks,this.bindConflicts) : undefined;
+      let tasks = guardBindViews(current.tasks,live,this.bindConflicts,this.snapshot.active?.tasks,pending);
+      if (live && current.context && tasks !== current.tasks) this.taskDispatch.inspect(current.context,tasks,this.bindConflicts);
+      const detail = tasks.detail;
+      const latest = detail?.task.latestCommand;
+      if (current.context && detail?.task.canReconcileStatus && latest?.kind === "message"
+        && current.context.negotiatedCaps.includes(BOT_CAP_TASK_BIND_REFUSAL)
+        && !this.taskDispatch.canQueryMessage(current.context,detail.taskId,latest.commandId,latest.requestId,detail)) {
+        tasks = { ...tasks, detail: { ...detail, task: { ...detail.task, canReconcileStatus: false },
+          reconcileMessage: "消息记录不完整或不一致，结果待核实，请刷新任务详情" } };
+      }
+      if (tasks !== current.tasks) next = { ...next, active: { ...current, tasks } };
+    }
     if (next.active?.managedSkills && (next.active.connectionState !== "connected" || next.active.context !== this.snapshot.active?.context)) {
       next = { ...next, active: { ...next.active, managedSkills: undefined } };
     }
@@ -3472,6 +3500,9 @@ export class BotStore {
     if (!context.negotiatedCaps.includes(BOT_CAP_TASK_REFUSAL) && hasTaskRefusal(result)) {
       throw new BotError("protocol/bad-frame", "未协商任务拒绝回执");
     }
+    if ((!supportsBotTasksView(context) || !supportsBotTasksExecute(context) || !context.negotiatedCaps.includes(BOT_CAP_TASK_BIND_REFUSAL)) && hasTaskBindRefusal(result)) {
+      throw new BotError("protocol/bad-frame", "未协商任务绑定拒绝回执");
+    }
     return result;
   }
 
@@ -3860,7 +3891,7 @@ export class BotStore {
         const cacheScope = this.buildTaskCacheScope(context, threadId);
         if (cacheScope) {
           this.cachedTaskScope = cacheScope;
-          this.options.taskCache?.recordListSnapshot(cacheScope, nextItemsForCache, parsed.syncedAt, {
+          this.options.taskCache?.recordListSnapshot(cacheScope, this.snapshot.active?.tasks.items ?? nextItemsForCache, parsed.syncedAt, {
             completeUnfiltered,
           });
         }
@@ -3969,7 +4000,7 @@ export class BotStore {
         const cacheScope = this.buildTaskCacheScope(context, threadId);
         if (cacheScope) {
           this.cachedTaskScope = cacheScope;
-          this.options.taskCache?.recordListSnapshot(cacheScope, nextItemsForCache, parsed.syncedAt, {
+          this.options.taskCache?.recordListSnapshot(cacheScope, this.snapshot.active?.tasks.items ?? nextItemsForCache, parsed.syncedAt, {
             completeUnfiltered: !parsed.nextCursor,
           });
         }
@@ -4236,8 +4267,8 @@ export class BotStore {
       if (openCacheScope) {
         this.cachedTaskScope = openCacheScope;
         this.options.taskCache?.recordDetailSnapshot(openCacheScope, {
-          task: detailRes.task,
-          commands: detailRes.commands,
+          task: this.snapshot.active?.tasks.detail?.taskId === detailRes.task.taskId ? this.snapshot.active.tasks.detail.task : detailRes.task,
+          commands: this.snapshot.active?.tasks.detail?.taskId === detailRes.task.taskId ? this.snapshot.active.tasks.detail.commands : detailRes.commands,
           pendingHints: detailRes.pendingHints,
           files: detailRes.files,
           syncedAt: detailRes.syncedAt,
@@ -4427,8 +4458,8 @@ export class BotStore {
       if (refreshCacheScope) {
         this.cachedTaskScope = refreshCacheScope;
         this.options.taskCache?.recordDetailSnapshot(refreshCacheScope, {
-          task: detailRes.task,
-          commands: detailRes.commands,
+          task: this.snapshot.active?.tasks.detail?.taskId === detailRes.task.taskId ? this.snapshot.active.tasks.detail.task : detailRes.task,
+          commands: this.snapshot.active?.tasks.detail?.taskId === detailRes.task.taskId ? this.snapshot.active.tasks.detail.commands : detailRes.commands,
           pendingHints: detailRes.pendingHints,
           files: detailRes.files,
           syncedAt: detailRes.syncedAt,
@@ -5016,6 +5047,10 @@ export class BotStore {
 
     const recorded = detail.commands.find(c => c.commandId === commandId)
       ?? (detail.task.latestCommand?.commandId === commandId ? detail.task.latestCommand : undefined);
+    if (recorded?.kind === "message" && context.negotiatedCaps.includes(BOT_CAP_TASK_BIND_REFUSAL)
+      && !this.taskDispatch.canQueryMessage(context,taskId,commandId,requestId)) return null;
+    if (recorded?.kind === "bind" && context.negotiatedCaps.includes(BOT_CAP_TASK_BIND_REFUSAL)
+      && !this.taskDispatch.canQuery(context,taskId,commandId,requestId)) return null;
     if (!commandId || !requestId || !recorded || recorded.requestId !== requestId) {
       this.updateActive(a =>
         a.tasks.detail?.taskId === taskId
@@ -5067,6 +5102,10 @@ export class BotStore {
       if (!isCurrent()) return null;
       const receipt = parseBotTaskStatusReceipt(raw);
       if (!receipt || receipt.requestId !== requestId) {
+        if (receipt && recorded.kind === "bind") {
+          this.taskDispatch.status(context,taskId,commandId,requestId,undefined,false);
+          this.bindConflicts.add(JSON.stringify([scopeKey,taskId,commandId,requestId]));
+        }
         throw new BotError("protocol/bad-frame", "任务状态回执格式无效或 requestId 不匹配");
       }
       const syncedAt = this.now();
@@ -5083,11 +5122,14 @@ export class BotStore {
           syncedAt,
         );
         consistent = reconciled.consistent;
-        const reconcileMessage = !reconciled.consistent
-          ? "回执与原命令坐标冲突，未覆盖原状态；请前往工作台核对"
-          : receipt.phase === "unknown"
-            ? "结果待核实，未自动重发；请检查原主机或前往工作台核对"
-            : null;
+        if (recorded.kind === "bind" && this.taskDispatch.status(context,taskId,commandId,requestId,receipt.bindRefusal,consistent,receipt.sessionId) === false) consistent = false;
+        const reconcileMessage = !consistent
+          ? "回执与原命令坐标冲突，结果待核实，请前往工作台核对"
+          : receipt.bindRefusal
+            ? describeBindRefusal({ kind: "bind", phase: "unknown", bindRefusal: receipt.bindRefusal })
+            : receipt.phase === "unknown"
+              ? "结果待核实，未自动重发；请检查原主机或前往工作台核对"
+              : null;
         const nextSyncedAt = Math.max(curDetail.syncedAt, syncedAt);
         reconciledDetailForCache = {
           task: reconciled.task,
@@ -5133,6 +5175,8 @@ export class BotStore {
         this.handleTaskPermissionDenied(taskId, error);
         return null;
       }
+      // The node may already have persisted a conflict before the status RPC failed.
+      if (recorded.bindRefusal) this.bindConflicts.add(JSON.stringify([scopeKey,taskId,commandId,requestId]));
       const message = error instanceof BotError && error.code === "dsh/result-unknown"
         ? "结果待核实，未自动重发；请检查原主机或前往工作台核对"
         : error instanceof BotError

@@ -1,5 +1,5 @@
 import { detectMemorySecret } from "./memory-guard.js";
-import { BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_FILES, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASKS_EXECUTE, isTaskExecuteRpcMethod, isTaskFileRpcMethod, isTaskQueueRpcMethod, isTaskRpcMethod, isTaskViewRpcMethod, parseBotTaskPendingResponse, } from "@dsh-mobile/protocol";
+import { BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_FILES, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASK_BIND_REFUSAL, BOT_CAP_TASKS_EXECUTE, isTaskExecuteRpcMethod, isTaskFileRpcMethod, isTaskQueueRpcMethod, isTaskRpcMethod, isTaskViewRpcMethod, parseBotTaskPendingResponse, } from "@dsh-mobile/protocol";
 import { randomBytes } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
@@ -57,6 +57,28 @@ function isAccountOrGrantRevoke(reason) {
  * `/bot/v1` WebSocket transport server (designed to sit behind a TLS reverse proxy
  * on loopback or bind ephemeral loopback ports for testing).
  */
+/** App-visible projection of execute results. Internal proof digests and channel facts never cross the wire. */
+export function projectTaskExecuteValue(method, value, flags) {
+    const result = value;
+    if (!result || typeof result !== "object")
+        return value;
+    const receipt = method === "bot/task/queue/submit" ? result.receipt : result;
+    if (receipt && "refusal" in receipt) {
+        const { refusalDigest: _proof, refusal, ...legacy } = receipt;
+        const visible = flags.taskRefusalSupported ? { ...legacy, refusal } : legacy;
+        value = method === "bot/task/queue/submit" ? { ...result, receipt: visible } : visible;
+    }
+    if ((method === "bot/task/send" || method === "bot/task/status") && "bindRefusal" in result) {
+        const { bindRefusal, ...legacy } = result;
+        const proof = bindRefusal;
+        const visible = flags.bindRefusalSupported && proof && proof.phase === "cancelled"
+            && proof.requestId === legacy.requestId
+            && (proof.refusal === "busy" || proof.refusal === "unverified")
+            && Number.isSafeInteger(proof.sourceSeq) && proof.sourceSeq > 0;
+        value = visible ? { ...legacy, bindRefusal: { refusal: proof.refusal, sourceSeq: proof.sourceSeq } } : legacy;
+    }
+    return value;
+}
 export class BotWssServer {
     #options;
     #admission;
@@ -1473,6 +1495,8 @@ export class BotWssServer {
                         && session.context.taskQueue === true && session.context.negotiatedCaps.includes(BOT_CAP_TASK_QUEUE);
                     const executeSupported = this.#options.dshTaskWrites === true && Boolean(this.#options.dshDispatch)
                         && session.context.tasksExecute === true && session.context.negotiatedCaps.includes(BOT_CAP_TASKS_EXECUTE);
+                    const bindRefusalSupported = tasksViewSupported && executeSupported && isMainThread
+                        && session.context.negotiatedCaps.includes(BOT_CAP_TASK_BIND_REFUSAL);
                     if (isTaskQueueRpcMethod(frame.method)) {
                         if (!taskQueueSupported)
                             throw new BotError("capability/unavailable");
@@ -1604,7 +1628,7 @@ export class BotWssServer {
                         const viewCtx = {
                             tasksViewSupported,
                             taskInteractionsSupported,
-                            taskQueueSupported, taskRefusalSupported,
+                            taskQueueSupported, taskRefusalSupported, bindRefusalSupported,
                             ...(readPendingHints ? { readPendingHints } : {}),
                             ...(taskFilesSupported ? {
                                 readFiles: (taskId) => this.#options.taskFiles.filesForTask(scope, taskId, resolveHost),
@@ -1645,13 +1669,7 @@ export class BotWssServer {
                     assertAccess();
                     // Keep the host proof local. Shape replayed queue receipts for this connection too.
                     if (isTaskExecuteRpcMethod(frame.method) || frame.method === "bot/task/queue/submit") {
-                        const result = value;
-                        const receipt = frame.method === "bot/task/queue/submit" ? result.receipt : result;
-                        if (receipt && "refusal" in receipt) {
-                            const { refusalDigest: _proof, refusal, ...legacy } = receipt;
-                            const visible = taskRefusalSupported ? { ...legacy, refusal } : legacy;
-                            value = frame.method === "bot/task/queue/submit" ? { ...result, receipt: visible } : visible;
-                        }
+                        value = projectTaskExecuteValue(frame.method, value, { taskRefusalSupported, bindRefusalSupported });
                     }
                     this.sendFrame(conn, { t: "res", id: frame.id, ok: true, value });
                     return;

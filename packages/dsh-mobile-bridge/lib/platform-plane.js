@@ -988,9 +988,9 @@ export class PlatformPlane {
         return this.hasDomainAuthority() && this.clock().monotonicMs - this.checkpointTime < 60_000
             ? this.bindings.get(bindingId) : undefined;
     }
-    /** A fresh proof transcript on the independent Bot socket. */
-    createBotDshHandshake(tasks = false) {
-        return new BotDshHandshake(this.admission, this.hostSigner, tasks, this.taskWrites);
+    /** A fresh proof transcript on the independent Bot socket. Bind refusal is offered only to task writers that can decide. */
+    createBotDshHandshake(tasks = false, bindRefusal = false) {
+        return new BotDshHandshake(this.admission, this.hostSigner, tasks, this.taskWrites, bindRefusal && this.taskWrites);
     }
     /** A fresh handshake session for one mobile/v3 connection. */
     createHandshakeSession() {

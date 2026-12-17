@@ -765,7 +765,7 @@ export class Bridge {
         const botTaskTransport = (taskDiscoveryEnabled || taskWritesEnabled) && platformPlane && botEndpointConfigured ? new BotDshTransport({
             admission: platformPlane.admission,
             available: () => !this.stopped && platformPlane.businessAvailable,
-            createHandshake: () => platformPlane.createBotDshHandshake(true),
+            createHandshake: () => platformPlane.createBotDshHandshake(true, this.bindRefusalEnabled),
             maxFrameBytes: this.config.outboundMaxBytes ?? DEFAULT_LIMITS.maxFrameBytes,
             onRequest: (scope, frame) => this.handleTaskRequest(scope, frame),
             onClose: id => this.sessions?.closeConnection(id),
@@ -1082,6 +1082,17 @@ export class Bridge {
     get activeTaskCommands() {
         return this.taskCommands;
     }
+    /** Bind refusal is advertised only when the configured writer can take a negotiated pre-create decision. */
+    get bindRefusalEnabled() {
+        return Boolean(this.taskCommands) && this.platformTest?.taskWrites === true
+            && typeof this.taskCommands?.runNegotiatedBind === "function";
+    }
+    runTaskCommand(commands, scope, command, payload, statusOnly, actor) {
+        if (scope.bindChannel && command.kind === "bind" && typeof commands.runNegotiatedBind === "function") {
+            return commands.runNegotiatedBind(command, payload, statusOnly, scope.authorize, actor, scope.bindChannel);
+        }
+        return commands.run(command, payload, statusOnly, scope.authorize, actor);
+    }
     get activeTaskInventory() {
         if (this.taskInventory)
             return this.taskInventory;
@@ -1209,7 +1220,7 @@ export class Bridge {
                 return makeResOk(frame.id, value);
             }
             if (digestOnly) {
-                const value = await commands.run(command, undefined, true, scope.authorize, actor);
+                const value = await this.runTaskCommand(commands, scope, command, undefined, true, actor);
                 scope.authorize();
                 return makeResOk(frame.id, value);
             }
@@ -1224,7 +1235,7 @@ export class Bridge {
             catch {
                 throw new BridgeError("permission/denied");
             }
-            const value = await commands.run(command, payload, statusMethod, scope.authorize, actor);
+            const value = await this.runTaskCommand(commands, scope, command, payload, statusMethod, actor);
             scope.authorize();
             return makeResOk(frame.id, value);
         }
