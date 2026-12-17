@@ -860,42 +860,40 @@ test("CordisTaskHost binding gate isolates task/pending to active non-withdrawn 
   });
 
   const wsSessions = ["s_private", "s_resumed"];
-  const createdSessions = new Map();
-  const eventsBySession = new Map([
-    ["s_private", []],
-    ["s_resumed", []],
-  ]);
+  const agents = new Map();
+  function attach(id) {
+    const events = [];
+    const session = { id, inheritedEventCount: 0, get seq() { return events.length; }, snapshotEvents: () => structuredClone(events) };
+    agents.set(id, { id, session, events, status: "idle", inbox: { nextTurn: [], nextStep: [] } });
+  }
+  wsSessions.forEach(attach);
   let liveGrant = 8;
   const host = new CordisTaskHost({
-    taskEnvironments, agents: () => new Map(wsSessions.map(id => [id, { status: "idle", inbox: { nextTurn: [], nextStep: [] } }])),
+    taskEnvironments, agents: () => agents,
     dbPath: join(dir, "task-host.sqlite"),
     hostId: f.hostId,
     sessionController: {
       async create({ sessionId }) {
         wsSessions.push(sessionId);
-        createdSessions.set(sessionId, { id: sessionId, seq: 0, snapshotEvents: () => eventsBySession.get(sessionId) ?? [] });
-        eventsBySession.set(sessionId, []);
+        attach(sessionId);
         return { sessionId };
       },
       async prompt({ sessionId, requestId, content }) {
-        const list = eventsBySession.get(sessionId) ?? [];
-        list.push({
-          type: "user/message",
-          seq: list.length,
-          time: f.now,
-          data: { id: `m_${list.length}`, source: { kind: "user", rpcId: requestId }, content },
-        });
-        eventsBySession.set(sessionId, list);
+        const agent = agents.get(sessionId);
+        const list = agent.events;
+        const append = (type, data) => list.push({ type, seq: list.length, time: f.now, data });
+        const message = { id: `m_${list.length}`, role: "user", source: { kind: "user", rpcId: requestId }, content };
+        append("agent/inbox/spliced", { target: "next-turn", start: 0, inserted: [message] });
+        append("turn/start", { turn: 1 });
+        append("agent/inbox/spliced", { target: "next-turn", start: 0, removedCount: 1, inserted: [] });
+        append("user/message", message);
+        agent.status = "running";
         return { accepted: true };
       },
       async cancel() { return { accepted: true }; },
     },
     sessions: () => ({
-      get(sid) {
-        if (createdSessions.has(sid)) return createdSessions.get(sid);
-        if (eventsBySession.has(sid)) return { id: sid, seq: eventsBySession.get(sid).length, snapshotEvents: () => eventsBySession.get(sid) };
-        return undefined;
-      },
+      get: sid => agents.get(sid)?.session,
       async flush() {},
     }),
     workspaceRegistry: () => ({

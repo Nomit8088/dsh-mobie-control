@@ -24,6 +24,7 @@ import {
   BOT_CAP_CTEAM_CONNECTION,
   BOT_CAP_DSH_DISPATCH,
   BOT_CAP_TASKS,
+  BOT_CAP_TASK_COMMAND_READ,
   BOT_CAP_TASK_ANCHORS,
   BOT_CAP_TASK_REFUSAL,
   BOT_CAP_TASK_BIND_REFUSAL,
@@ -976,8 +977,13 @@ export class BotStore {
       const latest = detail?.task.latestCommand;
       const review = live && current.context && current.tasks.snapshotSource === "live" && current.tasks.detail
         && latest?.kind === "message" ? this.taskDispatch.reviewConflict(current.context,current.tasks.detail) : undefined;
+      const canReviewConflict = !!(live && current.context && detail && current.tasks.snapshotSource === "live"
+        && this.supportsCommandRead(current.context) && this.taskDispatch.conflictCommands(current.context,detail));
+      if (detail && !!detail.canReviewConflict !== canReviewConflict) {
+        tasks = { ...tasks, detail: { ...detail, canReviewConflict, conflictAudit: undefined } };
+      }
       if (review && detail) {
-        tasks = { ...tasks, detail: { ...detail, task: { ...detail.task, canReconcileStatus: false }, reconcileMessage: review } };
+        tasks = { ...tasks, detail: { ...detail, canReviewConflict, task: { ...detail.task, canReconcileStatus: false }, reconcileMessage: review } };
       } else if (current.context && detail?.task.canReconcileStatus && latest?.kind === "message"
         && !this.taskDispatch.canQueryMessage(current.context,detail.taskId,latest.commandId,latest.requestId,detail)) {
         tasks = { ...tasks, detail: { ...detail, task: { ...detail.task, canReconcileStatus: false },
@@ -3465,6 +3471,13 @@ export class BotStore {
     return context;
   }
 
+  private supportsCommandRead(context: BotContextV1) {
+    return supportsBotTasksView(context) && supportsBotTasksExecute(context)
+      && context.taskAnchors === true && context.taskCommandRead === true
+      && context.negotiatedCaps.includes(BOT_CAP_TASK_ANCHORS) && context.negotiatedCaps.includes(BOT_CAP_TASK_COMMAND_READ)
+      && Math.min(context.leaseExpiresAt,context.policyExpiresAt) > this.now();
+  }
+
   async taskRequest(context: BotContextV1, method: TaskRpcMethod, args: Record<string, unknown>, signal?: AbortSignal) {
     const conn = this.connection;
     const requiresView = isTaskViewRpcMethod(method)
@@ -3473,6 +3486,7 @@ export class BotStore {
     const requiresFiles = isTaskFileRpcMethod(method);
     const requiresQueue = isTaskQueueRpcMethod(method);
     const hasCaps = supportsBotTasks(context)
+      && (method !== "bot/task/command/get" || this.supportsCommandRead(context))
       && (!requiresView || supportsBotTasksView(context))
       && (!requiresExecute || supportsBotTasksExecute(context))
       && (!requiresFiles || supportsBotTaskFiles(context))
@@ -3501,6 +3515,7 @@ export class BotStore {
     ) {
       throw new BotError("turn/cancelled");
     }
+    if (method === "bot/task/command/get" && !this.supportsCommandRead(context)) throw new BotError("capability/unavailable");
     if (result && typeof result === "object" && "commandAnchors" in result
       && (method !== "bot/task/get" || !supportsBotTasksView(context) || !supportsBotTasksExecute(context)
         || context.taskAnchors !== true || !context.negotiatedCaps.includes(BOT_CAP_TASK_ANCHORS))) {
@@ -5008,6 +5023,29 @@ export class BotStore {
           : a,
       );
     }
+  }
+
+  private reviewingConflict = false;
+  async reviewTaskConflict(taskId: string) {
+    const active = this.snapshot.active;
+    const detail = active?.tasks.detail;
+    const context = active?.context;
+    if (this.reviewingConflict || !context || !detail?.canReviewConflict || detail.taskId !== taskId) return;
+    const epoch = this.taskDetailEpoch;
+    const current = () => {
+      const latest = this.snapshot.active;
+      return this.taskDetailEpoch === epoch && latest?.context === context && latest.tasks.detail?.taskId === taskId
+        && latest.tasks.detail.syncedAt === detail.syncedAt && latest.tasks.detail.canReviewConflict === true
+        && latest.activeThreadId === active.activeThreadId && this.supportsCommandRead(context)
+        && this.isCurrentDshConnection(context);
+    };
+    this.reviewingConflict = true;
+    try {
+      const conflictAudit = await this.taskDispatch.auditConflict(context,detail,current)
+        .catch(() => "无法保存复核记录，保留锁定，勿重发");
+      if (conflictAudit && current()) this.updateActive(a => ({ ...a, tasks: { ...a.tasks,
+        detail: { ...a.tasks.detail!, conflictAudit } } }));
+    } finally { this.reviewingConflict = false; }
   }
 
   /**

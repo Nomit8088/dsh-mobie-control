@@ -204,7 +204,7 @@ for (const mode of ['off','client-only','missing-view','revoked','authorized']) 
   assert.equal(accepted.context.negotiatedCaps.includes(p.BOT_CAP_TASK_BIND_REFUSAL),mode === 'authorized');
 });
 
-for (const mode of ['off', 'old-app', 'no-view', 'no-execute', 'revoked', 'authorized']) {
+for (const mode of ['off', 'old-app', 'no-anchors', 'no-view', 'no-execute', 'revoked', 'authorized']) {
   test(`original task anchors admission: ${mode}`, async t => {
     const f = await createTaskServerFixture(t, { taskWrites: mode !== 'off', taskBindRefusalEnabled: false });
     if (mode === 'revoked') f.revokeDsh();
@@ -213,7 +213,8 @@ for (const mode of ['off', 'old-app', 'no-view', 'no-execute', 'revoked', 'autho
     await ws.waitOpen();
     const caps = [p.BOT_CAP_CORE, p.BOT_CAP_THREADS, p.BOT_CAP_SKILLS, p.BOT_CAP_MANAGED_SKILLS,
       p.BOT_CAP_DSH_DISPATCH, p.BOT_CAP_TASKS];
-    if (mode !== 'old-app') caps.push(p.BOT_CAP_TASK_ANCHORS);
+    if (!['old-app', 'no-anchors'].includes(mode)) caps.push(p.BOT_CAP_TASK_ANCHORS);
+    if (mode !== 'old-app') caps.push(p.BOT_CAP_TASK_COMMAND_READ);
     if (mode !== 'no-view') caps.push(p.BOT_CAP_TASKS_VIEW);
     if (mode !== 'no-execute') caps.push(p.BOT_CAP_TASKS_EXECUTE);
     const accepted = await ws.handshake(appClientFor(f), caps);
@@ -221,6 +222,8 @@ for (const mode of ['off', 'old-app', 'no-view', 'no-execute', 'revoked', 'autho
     const context = p.parseBotContextV1(accepted.context);
     assert.ok(context);
     assert.equal(context.negotiatedCaps.includes(p.BOT_CAP_TASK_ANCHORS), mode === 'authorized');
+    assert.equal(context.negotiatedCaps.includes(p.BOT_CAP_TASK_COMMAND_READ), mode === 'authorized');
+    assert.equal(context.taskCommandRead, mode === 'authorized' ? true : undefined);
     assert.equal(context.taskAnchors, mode === 'authorized' ? true : undefined);
     assert.equal(context.tasksExecute, ['off', 'no-execute', 'revoked'].includes(mode) ? undefined : true);
   });

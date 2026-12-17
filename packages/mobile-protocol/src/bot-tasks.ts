@@ -30,6 +30,8 @@ export type TaskRefusal = 'busy' | 'unverified';
 export const BOT_CAP_TASK_BIND_REFUSAL = 'bot/v1/task-bind-refusal' as const;
 /** Read-only proof of the original bind and first message outside the recent window. */
 export const BOT_CAP_TASK_ANCHORS = 'bot/v1/task-anchors' as const;
+/** Read one durable command without invoking host reconciliation. */
+export const BOT_CAP_TASK_COMMAND_READ = 'bot/v1/task-command-read' as const;
 /** Verified host proof that a bind was refused before any session creation. Not a TaskReceipt phase. */
 export interface BotTaskBindRefusal {
   readonly refusal: TaskRefusal;
@@ -157,6 +159,7 @@ const fields = {
   'bot/task/detach': ['operationId', 'taskId', 'expectedRevision'],
   'bot/task/list': ['hostId', 'state', 'cursor', 'limit'],
   'bot/task/get': ['taskId'],
+  'bot/task/command/get': ['taskId', 'commandId', 'requestId'],
   'bot/task/events': ['taskId', 'afterSeq', 'limit'],
   'bot/task/send': ['taskId', 'fileReferenceIds'],
   'bot/task/status': ['taskId', 'commandId', 'requestId'],
@@ -177,7 +180,7 @@ const fields = {
 
 export type TaskRpcMethod = keyof typeof fields;
 export const TASK_RPC_METHODS = Object.keys(fields) as TaskRpcMethod[];
-export const TASK_VIEW_RPC_METHODS = ['bot/task/list', 'bot/task/get', 'bot/task/events'] as const;
+export const TASK_VIEW_RPC_METHODS = ['bot/task/list', 'bot/task/get', 'bot/task/events', 'bot/task/command/get'] as const;
 export type TaskViewRpcMethod = (typeof TASK_VIEW_RPC_METHODS)[number];
 export const TASK_EXECUTE_RPC_METHODS = ['bot/task/send', 'bot/task/status'] as const;
 export type TaskExecuteRpcMethod = (typeof TASK_EXECUTE_RPC_METHODS)[number];
@@ -189,7 +192,7 @@ export function isTaskRpcMethod(method: string): method is TaskRpcMethod {
 }
 
 export function isTaskViewRpcMethod(method: string): method is TaskViewRpcMethod {
-  return method === 'bot/task/list' || method === 'bot/task/get' || method === 'bot/task/events';
+  return method === 'bot/task/list' || method === 'bot/task/get' || method === 'bot/task/events' || method === 'bot/task/command/get';
 }
 
 export function isTaskExecuteRpcMethod(method: string): method is TaskExecuteRpcMethod {
@@ -771,6 +774,17 @@ function parseBindRefusalValue(value: unknown): BotTaskBindRefusal | null {
   if (!Number.isSafeInteger(value.sourceSeq) || (value.sourceSeq as number) <= 0) return null;
   return { refusal: value.refusal, sourceSeq: value.sourceSeq as number };
 }
+export function parseBotTaskCommandReadResponse(
+  value: unknown,
+  expected: { taskId: string; commandId: string; requestId: string },
+): { taskId: string; command: BotTaskCommandView } | null {
+  if (!isPlain(value) || !hasOnlyKeys(value, ['taskId', 'command'])
+    || !id(value.taskId) || value.taskId !== expected.taskId) return null;
+  const command = parseCommandView(value.command);
+  if (!command || command.commandId !== expected.commandId || command.requestId !== expected.requestId) return null;
+  return { taskId: value.taskId, command };
+}
+
 function parseCommandView(value: unknown): BotTaskCommandView | null {
   if (!isPlain(value) || !hasOnlyKeys(value, [
     'commandId', 'requestId', 'kind', 'revision', 'phase', 'sessionId', 'turnId', 'sourceSeq',

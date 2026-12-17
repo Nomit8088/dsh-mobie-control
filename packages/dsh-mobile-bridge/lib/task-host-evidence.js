@@ -1,5 +1,5 @@
 import { BOT_TASK_EXPORT_MAX_BYTES, parseBotTaskInputAttachments } from "@dsh-mobile/protocol";
-import { traceTaskInput } from "./task-host-trace.js";
+import { snapshotTaskSession, traceTaskInput } from "./task-host-trace.js";
 import { durableScope, scopeKey } from "./task-input-receipts.js";
 /** Local diagnostic only. The original command and session must come from trusted stores.
  * A byte match cannot identify an upload receipt, prove reading or authorize release. */
@@ -17,7 +17,7 @@ export function observeTaskFiles(store, authority, session, original) {
             || row.attachmentRef !== file.attachmentRef || row.digest !== file.digest || row.bytes !== file.bytes;
     }))
         return "unknown";
-    const events = session.snapshotEvents?.(0);
+    const events = snapshotTaskSession(session, binding.sessionId);
     const current = authority.recheck();
     if (!durableScope(current) || scopeKey(current) !== original.scope || current.sessionId !== session.id)
         return "unknown";

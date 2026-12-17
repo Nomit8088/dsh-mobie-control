@@ -67,6 +67,8 @@ export interface BotTaskDetailState {
   readonly loading: boolean;
   readonly reconciling: boolean;
   readonly reconcileMessage: string | null;
+  readonly canReviewConflict?: boolean;
+  readonly conflictAudit?: string;
   readonly error: string | null;
   readonly evidence: BotTaskEvidenceState | null;
   readonly events: BotTaskEventsState | null;

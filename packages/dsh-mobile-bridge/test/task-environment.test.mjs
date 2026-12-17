@@ -15,13 +15,14 @@ const now = 1700000000000, hostId = 'host';
 async function fixture(t, workspaces, taskEnvironments) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'task-env-')));
   const calls = { create:0, prompt:0 }, agents = new Map();
-  const idle = () => ({status:'idle',inbox:{nextStep:[],nextTurn:[]}});
-  for (const ws of workspaces) for (const id of ws.sessionIds) agents.set(id,idle());
+  const idle = id => ({status:'idle',inbox:{nextStep:[],nextTurn:[]},
+    session:{id,seq:0,inheritedEventCount:0,snapshotEvents:()=>[]}});
+  for (const ws of workspaces) for (const id of ws.sessionIds) agents.set(id,idle(id));
   const registry = { get:id => workspaces.find(w => w.id === id), list:() => workspaces, archivedSessionIds:[] };
   const host = new CordisTaskHost({ hostId, dbPath:join(dir, 'host.sqlite'), now:() => now, grant:() => 5, controlPollAgeMs:() => 0,
     workspaceRegistry:() => registry, agents:() => agents, taskEnvironments,
     sessionController:{
-      async create({sessionId,workspaceId}) { calls.create++; agents.set(sessionId,idle()); registry.get(workspaceId).sessionIds.push(sessionId); return {sessionId}; },
+      async create({sessionId,workspaceId}) { calls.create++; agents.set(sessionId,idle(sessionId)); registry.get(workspaceId).sessionIds.push(sessionId); return {sessionId}; },
       async prompt({sessionId}) { calls.prompt++; calls.last = sessionId; return {accepted:true}; },
     } });
   t.after(async () => { host.close(); await rm(dir, {recursive:true,force:true}); });

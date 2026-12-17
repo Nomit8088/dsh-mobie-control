@@ -15,9 +15,15 @@ export function observeProcessTree(observer, claimId, identity) {
         if (process.hrtime.bigint() - start >= 500000000n)
             return 'unknown';
         if (!result || result.challenge !== challenge || result.claimId !== claimId || !isDeepStrictEqual(result.identity, identity)
-            || result.complete !== true || result.sealed !== true || result.timedOut !== false
+            || result.timedOut !== false)
+            return 'unknown';
+        if (result.sealed === false || result.filesContained === false)
+            return 'breached';
+        if (result.complete !== true || result.sealed !== true || result.filesContained !== true
             || ![result.descendants, result.pending].every(n => Number.isSafeInteger(n) && n >= 0))
             return 'unknown';
+        if (result.root === 'suspended' && !result.descendants && !result.pending)
+            return 'suspended';
         if (result.root === 'alive')
             return 'executing';
         if (result.root !== 'exited')

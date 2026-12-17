@@ -101,6 +101,7 @@ export interface BotTaskCenterOverlayProps {
   readonly onRefreshDetail: (taskId: string) => void;
   readonly onLoadMoreEvidence: (taskId: string) => void;
   readonly onLoadMoreEvents: (taskId: string) => void;
+  readonly onReviewConflict?: (taskId: string) => void;
   readonly onReconcileStatus: (taskId: string, commandId: string, requestId: string) => void;
   readonly onOpenWorkbench: (receipt: BotDshDispatchReceipt, options?: { interactionKey?: string }) => void;
   readonly onSaveLocalDraft?: (taskId: string, text: string) => void;
@@ -327,6 +328,7 @@ export function BotTaskCenterOverlay({
   onRefreshDetail,
   onLoadMoreEvidence,
   onLoadMoreEvents,
+  onReviewConflict,
   onReconcileStatus,
   onOpenWorkbench,
   onSaveLocalDraft,
@@ -824,6 +826,11 @@ export function BotTaskCenterOverlay({
                 );
               })
             )}
+            {connected && detail.canReviewConflict && onReviewConflict ? (
+              <ActionButton size="sm" style={styles.touch} label="本人复核原命令（只读，保留锁定）"
+                onPress={() => onReviewConflict(task.taskId)} />
+            ) : null}
+            {detail.conflictAudit ? <Hint>{detail.conflictAudit}</Hint> : null}
             {detail.reconcileMessage ? (
               <Text accessibilityLiveRegion="polite" style={text(fonts.tiny, { color: colors.warn })}>
                 {detail.reconcileMessage}

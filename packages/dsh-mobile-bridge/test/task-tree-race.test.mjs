@@ -13,7 +13,7 @@ function open(db, root) {
   return new TaskResourceClaims(db, 'machine', (claim, phase) => ({ inventory: 'complete', directDsh: 'idle',
     externalWriters: 'idle', residual: 'idle', worktree: 'clean', ownerRun: phase === 'release' ? 'stopped' : 'notStarted',
     resources: claim.resources.map(() => 'idle') }), (claimId, challenge) => ({ claimId, challenge, identity,
-    root, descendants: 0, pending: 0, sealed: true, complete: true, timedOut: false }));
+    root: typeof root === 'function' ? root() : root, filesContained: true, descendants: 0, pending: 0, sealed: true, complete: true, timedOut: false }));
 }
 if (!isMainThread) {
   const { db, request, claim, index, barrier } = workerData;
@@ -27,9 +27,12 @@ if (!isMainThread) {
   const path = mkdtempSync(join(tmpdir(), 'claim-race-'));
   const db = join(path, 'ledger');
   const request = reserve(path);
-  const ledger = open(db, 'alive');
+  let root = 'suspended';
+  const ledger = open(db, () => root);
   t.after(() => ledger.close());
   const { claim } = ledger.acquire(request);
+  assert.equal(ledger.claimStart(claim, identity).state, 'claimed');
+  root = 'alive';
   assert.equal(ledger.registerProcess(claim, identity).state, 'executing');
   const barrier = new Int32Array(new SharedArrayBuffer(4));
   const workers = [0, 1, 2].map(index => new Worker(new URL(import.meta.url), { workerData: { db, request, claim, index, barrier } }));

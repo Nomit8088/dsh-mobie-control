@@ -1,5 +1,13 @@
 import { createHash } from "node:crypto";
-import type { CordisEventTrace, CordisSessionEventLike, CordisUserMessageLike } from "./task-cordis-host.ts";
+import type { CordisEventTrace, CordisSessionEventLike, CordisUserMessageLike, TaskSessionLike } from "./task-cordis-host.ts";
+
+export function snapshotTaskSession(session: TaskSessionLike, sessionId: string) {
+  const { seq, inheritedEventCount } = session;
+  if (session.id !== sessionId) return undefined;
+  const events = session.snapshotEvents?.(0);
+  return events && events.length === seq && session.seq === seq && session.id === sessionId
+    && session.inheritedEventCount === inheritedEventCount ? events : undefined;
+}
 
 interface ExpectedFile { digest: string; bytes: number }
 

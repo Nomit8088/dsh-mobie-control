@@ -13,10 +13,13 @@ export interface TaskProcessObservation {
   challenge: string;
   claimId: string;
   identity: TaskProcessIdentity;
-  root: 'alive' | 'exited' | 'unknown';
+  // Suspended means held before the first instruction, not a running process paused later.
+  root: 'suspended' | 'alive' | 'exited' | 'unknown';
   descendants: number;
   pending: number;
   sealed: boolean;
+  /** Enforced continuously for the whole domain since creation, including inherited handles. */
+  filesContained: boolean;
   complete: boolean;
   timedOut: boolean;
 }
@@ -39,8 +42,11 @@ export function observeProcessTree(observer: TaskProcessObserver | undefined, cl
     const result = structuredClone(observer?.(claimId, challenge));
     if (process.hrtime.bigint() - start >= 500_000_000n) return 'unknown';
     if (!result || result.challenge !== challenge || result.claimId !== claimId || !isDeepStrictEqual(result.identity, identity)
-      || result.complete !== true || result.sealed !== true || result.timedOut !== false
+      || result.timedOut !== false) return 'unknown';
+    if (result.sealed === false || result.filesContained === false) return 'breached';
+    if (result.complete !== true || result.sealed !== true || result.filesContained !== true
       || ![result.descendants, result.pending].every(n => Number.isSafeInteger(n) && n >= 0)) return 'unknown';
+    if (result.root === 'suspended' && !result.descendants && !result.pending) return 'suspended';
     if (result.root === 'alive') return 'executing';
     if (result.root !== 'exited') return 'unknown';
     return result.descendants || result.pending ? 'residual' : 'releasable';

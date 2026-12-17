@@ -181,3 +181,13 @@ for (const [reason, observation] of Object.entries({
   assert.equal(dsh.counts.prompt, 1);
   assert.equal(dsh.counts.inboxRemove, 0);
 });
+
+test('H9 attachment diagnostic rejects a session tail rollback during capture', t => {
+  const f = batch(t);
+  f.link();
+  f.session.snapshotEvents = () => {
+    f.events.pop();
+    return f.events;
+  };
+  assert.equal(f.observe(), 'associated');
+});

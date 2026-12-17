@@ -27,6 +27,8 @@ export type TaskRefusal = 'busy' | 'unverified';
 export declare const BOT_CAP_TASK_BIND_REFUSAL: "bot/v1/task-bind-refusal";
 /** Read-only proof of the original bind and first message outside the recent window. */
 export declare const BOT_CAP_TASK_ANCHORS: "bot/v1/task-anchors";
+/** Read one durable command without invoking host reconciliation. */
+export declare const BOT_CAP_TASK_COMMAND_READ: "bot/v1/task-command-read";
 /** Verified host proof that a bind was refused before any session creation. Not a TaskReceipt phase. */
 export interface BotTaskBindRefusal {
     readonly refusal: TaskRefusal;
@@ -78,6 +80,7 @@ declare const fields: {
     readonly 'bot/task/detach': readonly ["operationId", "taskId", "expectedRevision"];
     readonly 'bot/task/list': readonly ["hostId", "state", "cursor", "limit"];
     readonly 'bot/task/get': readonly ["taskId"];
+    readonly 'bot/task/command/get': readonly ["taskId", "commandId", "requestId"];
     readonly 'bot/task/events': readonly ["taskId", "afterSeq", "limit"];
     readonly 'bot/task/send': readonly ["taskId", "fileReferenceIds"];
     readonly 'bot/task/status': readonly ["taskId", "commandId", "requestId"];
@@ -97,7 +100,7 @@ declare const fields: {
 };
 export type TaskRpcMethod = keyof typeof fields;
 export declare const TASK_RPC_METHODS: TaskRpcMethod[];
-export declare const TASK_VIEW_RPC_METHODS: readonly ["bot/task/list", "bot/task/get", "bot/task/events"];
+export declare const TASK_VIEW_RPC_METHODS: readonly ["bot/task/list", "bot/task/get", "bot/task/events", "bot/task/command/get"];
 export type TaskViewRpcMethod = (typeof TASK_VIEW_RPC_METHODS)[number];
 export declare const TASK_EXECUTE_RPC_METHODS: readonly ["bot/task/send", "bot/task/status"];
 export type TaskExecuteRpcMethod = (typeof TASK_EXECUTE_RPC_METHODS)[number];
@@ -470,6 +473,14 @@ export interface BotTaskStatusReceipt {
     readonly turnId?: string;
     readonly sourceSeq?: number;
 }
+export declare function parseBotTaskCommandReadResponse(value: unknown, expected: {
+    taskId: string;
+    commandId: string;
+    requestId: string;
+}): {
+    taskId: string;
+    command: BotTaskCommandView;
+} | null;
 export declare function parseBotTaskPendingHintView(value: unknown): BotTaskPendingHintView | null;
 export declare function parseBotTaskFileView(value: unknown): BotTaskFileView | null;
 export declare function parseBotTaskFileListResponse(value: unknown): BotTaskFileListResponse | null;

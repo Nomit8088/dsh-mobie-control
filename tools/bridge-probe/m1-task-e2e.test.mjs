@@ -268,3 +268,36 @@ test('M1 lost creation reply: reconnect reads only and reconciles the exact bind
     sessionId: status.sessionId, statusCalls: s.count('bot/task/status'), sendCalls: s.count('bot/task/send'),
     before: pending.phase, after: s.ledger.tasks.journal.status(command).phase }));
 });
+
+for (const damaged of [false, true]) test(`M1 original command read and direct status, reordered bind index=${damaged}`, async t => {
+  const s = await setup(t);
+  const taskId = await s.prepare(false);
+  await s.run('send');
+  s.verify(1, [original]);
+  const command = s.frames.find(r => r.method === 'task/submit').args.command;
+  const receipt = s.ledger.tasks.journal.status(command);
+  const ref = { taskId, commandId: command.commandId, requestId: receipt.requestId };
+  const rpc = (method, args) => s.store.taskRequest(s.active().context, method, args);
+  const db = s.ledger.tasks.db;
+  const lookups = () => s.frames.filter(r => r.method === 'task/status').length;
+  assert.equal(lookups(), 0);
+  if (damaged) {
+    const bind = s.frames.find(r => r.method === 'task/bind').args.command;
+    assert.equal(db.prepare("UPDATE task_records SET rowid=(SELECT max(rowid)+1 FROM task_records) WHERE kind='command' AND id=?").run(bind.commandId).changes, 1);
+    await assert.rejects(rpc('bot/task/status', ref), { code: 'dsh/result-unknown' });
+    await assert.rejects(rpc('bot/task/command/get', ref), { code: 'dsh/result-unknown' });
+  } else {
+    const reply = await rpc('bot/task/command/get', ref);
+    assert.equal(reply.taskId, taskId);
+    assert.equal(reply.command.commandId, ref.commandId);
+    assert.equal(reply.command.requestId, ref.requestId);
+    assert.equal(reply.command.phase, receipt.phase);
+  }
+  for (const key of Object.keys(ref)) {
+    await assert.rejects(rpc('bot/task/command/get', { ...ref, [key]: 'other' }));
+  }
+  assert.equal(lookups(), 0);
+  assert.deepEqual(s.ledger.tasks.journal.status(command), receipt);
+  s.verify(1, [original]);
+  t.diagnostic(JSON.stringify({ damaged, reads: s.count('bot/task/command/get'), status: s.count('bot/task/status'), hostLookups: lookups() }));
+});

@@ -1,4 +1,12 @@
 import { createHash } from "node:crypto";
+export function snapshotTaskSession(session, sessionId) {
+    const { seq, inheritedEventCount } = session;
+    if (session.id !== sessionId)
+        return undefined;
+    const events = session.snapshotEvents?.(0);
+    return events && events.length === seq && session.seq === seq && session.id === sessionId
+        && session.inheritedEventCount === inheritedEventCount ? events : undefined;
+}
 export function matchesTaskInput(message, requestId, textDigest, files = []) {
     const parts = message.content;
     return message.role === "user" && message.source?.kind === "user" && message.source.rpcId === requestId

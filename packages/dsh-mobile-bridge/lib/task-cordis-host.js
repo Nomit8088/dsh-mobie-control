@@ -18,7 +18,7 @@
  *   - U2 35 s monotonic execution lease anchored to `PlatformPlane.controlPollAgeMs`
  *     with durable tombstones and per-command stop diagnostics.
  */
-import { matchesTaskInput, traceTaskInput } from "./task-host-trace.js";
+import { matchesTaskInput, snapshotTaskSession, traceTaskInput } from "./task-host-trace.js";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -337,6 +337,9 @@ export class CordisTaskHost {
         closure TEXT,
         closed INTEGER NOT NULL DEFAULT 0
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS cordis_task_prefixes (
+        session_id TEXT PRIMARY KEY, event_count INTEGER NOT NULL, digest TEXT NOT NULL
+      ) STRICT;
       CREATE TABLE IF NOT EXISTS cordis_task_observations (
         command_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, session_id TEXT NOT NULL,
         message_id TEXT NOT NULL, insert_seq INTEGER NOT NULL, turn_id TEXT, terminal TEXT
@@ -563,12 +566,16 @@ export class CordisTaskHost {
         return taskHash([scope, taskId]);
     }
     async readSessionEvents(sessionId) {
-        const liveSession = this.options.sessions?.()?.get(sessionId) ?? this.options.agents?.()?.get(sessionId)?.session;
+        const stored = this.options.sessions?.()?.get(sessionId);
+        const attached = this.options.agents?.()?.get(sessionId)?.session;
+        if (stored && attached && stored !== attached)
+            return null;
+        const liveSession = stored ?? attached;
         if (liveSession && liveSession.id !== sessionId)
             return null;
         if (liveSession?.snapshotEvents) {
-            const events = liveSession.snapshotEvents(0);
-            if (events.length !== liveSession.seq || liveSession.id !== sessionId)
+            const events = snapshotTaskSession(liveSession, sessionId);
+            if (!events)
                 return null;
             return {
                 events,
@@ -1084,12 +1091,38 @@ export class CordisTaskHost {
         }
     }
     // A pin only constrains later observations. Always reconstruct the evidence from the host.
+    // A contiguous snapshot alone cannot expose a lost tail. Remember the longest observed
+    // prefix across commands and restarts, without persisting any event payload.
+    pinPrefix(sessionId, events, inherited) {
+        const prior = this.db.prepare("SELECT event_count,digest FROM cordis_task_prefixes WHERE session_id=?").get(sessionId);
+        const count = prior?.event_count ?? 0;
+        if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0 || count > events.length)
+            return false;
+        const hash = createHash("sha256").update(JSON.stringify([sessionId, inherited]));
+        for (let i = 0; i < events.length; i++) {
+            if (prior && i === count && hash.copy().digest("hex") !== prior.digest)
+                return false;
+            // Object keys can be reordered on reload. Keep array order and own keys such as __proto__.
+            hash.update("\n").update(JSON.stringify(events[i], (_, value) => {
+                if (!value || typeof value !== "object" || Array.isArray(value))
+                    return value;
+                return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
+            }));
+        }
+        const digest = hash.digest("hex");
+        if (prior && count === events.length)
+            return digest === prior.digest;
+        return this.db.prepare(`INSERT INTO cordis_task_prefixes VALUES(?,?,?) ON CONFLICT(session_id)
+      DO UPDATE SET event_count=excluded.event_count,digest=excluded.digest WHERE event_count=? AND digest=?`)
+            .run(sessionId, events.length, digest, count, prior?.digest ?? null).changes === 1;
+    }
     observeOriginal(op, events, inherited = 0) {
         const trace = traceTaskInput(events, op.request_id, op.text_digest, inherited);
+        if (trace.status === "corrupted" || !this.isDbOpen() || !this.pinPrefix(op.session_id, events, inherited)) {
+            return { status: "corrupted" };
+        }
         if (!trace.messageId || trace.insertSeq === undefined)
             return trace;
-        if (!this.isDbOpen())
-            return { status: "corrupted" };
         const terminal = TERMINAL_PHASES.has(trace.status) ? JSON.stringify([trace.status, trace.sourceSeq]) : null;
         const pinned = this.db.prepare(`INSERT INTO cordis_task_observations(command_id,request_id,session_id,message_id,insert_seq,turn_id,terminal)
        VALUES(?,?,?,?,?,?,?) ON CONFLICT(command_id) DO UPDATE SET turn_id=excluded.turn_id,terminal=excluded.terminal
@@ -1130,16 +1163,18 @@ export class CordisTaskHost {
                 const op = ops.find(row => row.request_id === msg.source?.rpcId);
                 if (!op || !msg.id || msg.source?.kind !== "user")
                     continue;
-                const events = agent.session.snapshotEvents?.(0);
-                if (!events || events.length !== agent.session.seq)
+                const session = agent.session;
+                const events = snapshotTaskSession(session, sessionId);
+                if (!events || agent.session !== session)
                     continue;
-                const trace = this.observeOriginal(op, events, agent.session.inheritedEventCount);
+                const trace = this.observeOriginal(op, events, session.inheritedEventCount);
                 const lane = trace.inboxTarget === "next-turn" ? agent.inbox.nextTurn : agent.inbox.nextStep;
                 if (trace.status === "queued" && trace.messageId === msg.id && trace.inboxIndex !== undefined
                     && lane[trace.inboxIndex] === msg && matchesTaskInput(msg, op.request_id, op.text_digest)
                     && [...agent.inbox.nextTurn, ...agent.inbox.nextStep].filter(other => other.id === msg.id || other.source?.rpcId === op.request_id).length === 1
                     && this.options.agents?.()?.get(sessionId) === agent && agent.session.id === sessionId
-                    && agent.session.seq === events.length)
+                    && (this.options.sessions?.()?.get(sessionId) ?? session) === session
+                    && agent.session === session && session.seq === events.length)
                     agent.inbox.remove(msg.id);
             }
             await this.flushDurability(sessionId);
@@ -2075,6 +2110,10 @@ export class CordisTaskHost {
                         self.claimSettled(sessionId, latestPrior.command_id);
                     }
                     const current = await self.verifyEnvironment(command, body.target, body.actions);
+                    // DSH can acknowledge a prior request without delivering this prompt.
+                    const before = await self.readSessionEvents(sessionId);
+                    need(before && self.isDbOpen() && traceTaskInput(before.events, requestId, textDigest, before.inheritedEventCount).status === "missing"
+                        && self.pinPrefix(sessionId, before.events, before.inheritedEventCount));
                     // R11: re-check after the awaited log read and before any op row or lease is written. From here to the
                     // prompt there is no await, so a fence that starts meanwhile leaves no op and no lease behind.
                     check();
@@ -2156,17 +2195,34 @@ export class CordisTaskHost {
                         check();
                         need(self.leaseTtlMs(body.expiresAt) !== null);
                         current();
+                        const session = self.options.agents?.()?.get(sessionId)?.session;
+                        need(session?.id === sessionId && (self.options.sessions?.()?.get(sessionId) ?? session) === session
+                            && (session.inheritedEventCount ?? 0) === before.inheritedEventCount
+                            && isDeepStrictEqual(snapshotTaskSession(session, sessionId), before.events));
+                        const observeLive = () => {
+                            need(self.isDbOpen());
+                            const op = self.getOpByCommand(command.commandId);
+                            if (self.options.agents?.()?.get(sessionId)?.session !== session
+                                || (self.options.sessions?.()?.get(sessionId) ?? session) !== session)
+                                return;
+                            const events = snapshotTaskSession(session, sessionId);
+                            if (op && events)
+                                self.observeOriginal(op, events, session.inheritedEventCount);
+                        };
                         prompted = true;
-                        const res = await self.options.sessionController.prompt({ sessionId, requestId, mode: "queue", content: [{ type: "text", text }] }, AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]));
-                        need(res?.accepted === true);
-                        await self.flushDurability(sessionId);
-                        need(self.isDbOpen());
-                        const op = self.getOpByCommand(command.commandId);
-                        const live = self.options.agents?.()?.get(sessionId)?.session;
-                        const events = live?.snapshotEvents?.(0);
-                        if (op && live?.id === sessionId && events && events.length === live.seq) {
-                            self.observeOriginal(op, events, live.inheritedEventCount);
+                        const pending = self.options.sessionController.prompt({ sessionId, requestId, mode: "queue", content: [{ type: "text", text }] }, AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]));
+                        // Capture synchronous admission before yielding. Always consume the promise even if observation fails.
+                        let res;
+                        try {
+                            observeLive();
                         }
+                        finally {
+                            res = await pending;
+                        }
+                        need(res?.accepted === true);
+                        observeLive();
+                        await self.flushDurability(sessionId);
+                        observeLive();
                         const rootAfter = self.getRoot(sessionId);
                         if (self.getTombstone(sessionId) || rootAfter?.withdrawn || rootAfter?.expired) {
                             await self.stopLiveSession(sessionId).catch(() => undefined);

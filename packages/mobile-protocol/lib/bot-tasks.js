@@ -28,6 +28,8 @@ export const BOT_CAP_TASK_REFUSAL = 'bot/v1/task-refusal';
 export const BOT_CAP_TASK_BIND_REFUSAL = 'bot/v1/task-bind-refusal';
 /** Read-only proof of the original bind and first message outside the recent window. */
 export const BOT_CAP_TASK_ANCHORS = 'bot/v1/task-anchors';
+/** Read one durable command without invoking host reconciliation. */
+export const BOT_CAP_TASK_COMMAND_READ = 'bot/v1/task-command-read';
 /** Max raw bytes per `bot/task/file/read` window (base64 stays well inside the 224 KiB view budget). */
 export const BOT_TASK_FILE_CHUNK_BYTES = 128 * 1024;
 /** Canonical zero-content notification dedup key shared by workbench pending pushes and Bot task pending hints. */
@@ -129,6 +131,7 @@ const fields = {
     'bot/task/detach': ['operationId', 'taskId', 'expectedRevision'],
     'bot/task/list': ['hostId', 'state', 'cursor', 'limit'],
     'bot/task/get': ['taskId'],
+    'bot/task/command/get': ['taskId', 'commandId', 'requestId'],
     'bot/task/events': ['taskId', 'afterSeq', 'limit'],
     'bot/task/send': ['taskId', 'fileReferenceIds'],
     'bot/task/status': ['taskId', 'commandId', 'requestId'],
@@ -147,13 +150,13 @@ const fields = {
     'bot/task/queue/submit': ['operationId', 'taskId', 'itemId', 'expectedRevision'],
 };
 export const TASK_RPC_METHODS = Object.keys(fields);
-export const TASK_VIEW_RPC_METHODS = ['bot/task/list', 'bot/task/get', 'bot/task/events'];
+export const TASK_VIEW_RPC_METHODS = ['bot/task/list', 'bot/task/get', 'bot/task/events', 'bot/task/command/get'];
 export const TASK_EXECUTE_RPC_METHODS = ['bot/task/send', 'bot/task/status'];
 export function isTaskRpcMethod(method) {
     return Object.hasOwn(fields, method);
 }
 export function isTaskViewRpcMethod(method) {
-    return method === 'bot/task/list' || method === 'bot/task/get' || method === 'bot/task/events';
+    return method === 'bot/task/list' || method === 'bot/task/get' || method === 'bot/task/events' || method === 'bot/task/command/get';
 }
 export function isTaskExecuteRpcMethod(method) {
     return method === 'bot/task/send' || method === 'bot/task/status';
@@ -377,6 +380,15 @@ function parseBindRefusalValue(value) {
     if (!Number.isSafeInteger(value.sourceSeq) || value.sourceSeq <= 0)
         return null;
     return { refusal: value.refusal, sourceSeq: value.sourceSeq };
+}
+export function parseBotTaskCommandReadResponse(value, expected) {
+    if (!isPlain(value) || !hasOnlyKeys(value, ['taskId', 'command'])
+        || !id(value.taskId) || value.taskId !== expected.taskId)
+        return null;
+    const command = parseCommandView(value.command);
+    if (!command || command.commandId !== expected.commandId || command.requestId !== expected.requestId)
+        return null;
+    return { taskId: value.taskId, command };
 }
 function parseCommandView(value) {
     if (!isPlain(value) || !hasOnlyKeys(value, [

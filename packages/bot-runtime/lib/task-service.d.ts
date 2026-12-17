@@ -1,7 +1,7 @@
 import { TaskQueue, type QueueResult, type QueueSources, type TaskQueueRequest } from './task-queue.ts';
 export { parseTaskQueueRequest, type TaskQueueRequest } from './task-queue.ts';
 import type { DatabaseSync } from "node:sqlite";
-import { type BotTaskQueueItemResponse, type BotTaskQueueItemView, type BotTaskQueueListResponse, type BotTaskQueueState, type BotTaskQueueSubmitResponse, type BotTaskBusinessState, type BotTaskCommandPhase, type BotTaskContextReadResponse, type BotTaskEventKind, type BotTaskEventsResponse, type BotTaskFileRefView, type BotTaskGetResponse, type BotTaskListResponse, type BotTaskPendingHintView } from "@dsh-mobile/protocol";
+import { type BotTaskQueueItemResponse, type BotTaskQueueItemView, type BotTaskQueueListResponse, type BotTaskQueueState, type BotTaskQueueSubmitResponse, type BotTaskBusinessState, type BotTaskCommandPhase, type BotTaskCommandView, type BotTaskContextReadResponse, type BotTaskEventKind, type BotTaskEventsResponse, type BotTaskFileRefView, type BotTaskGetResponse, type BotTaskListResponse, type BotTaskPendingHintView } from "@dsh-mobile/protocol";
 import { type BindChannel, type TaskCommand, type TaskReceipt } from '@dsh-mobile/protocol/task-journal';
 import { type TaskStatusRef, type TaskResult } from './task-command.ts';
 import { type TaskAction, type TaskCandidate, type TaskMessage, type TaskScope, type TaskSources } from "./task-context.ts";
@@ -97,6 +97,7 @@ export declare class TaskService {
     private isBindingProofValid;
     private readReceiptSafe;
     private hasUncorroboratedCommand;
+    private commandHead;
     private commandAnchors;
     private projectCommandView;
     private readProjectedPendingHints;
@@ -216,6 +217,10 @@ export declare class TaskService {
     private applyAppend;
     private queueSnapshot;
     private verifyTask;
+    readCommand(input: TaskScope, ref: TaskStatusRef, sources: TaskSources, viewCtx: TaskViewContext): Promise<{
+        taskId: string;
+        command: BotTaskCommandView;
+    }>;
     private withStatus;
     statusCommand(input: TaskScope, ref: TaskStatusRef, sources: TaskSources): Promise<{
         command: TaskCommand;

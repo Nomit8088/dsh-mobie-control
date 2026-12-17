@@ -104,6 +104,7 @@ export async function openStack(t) {
       const client = { nodeKeyPair, sync, dial, trackOperation: dshDispatch.trackTaskOperation.bind(dshDispatch) };
       return new BotWssServer({ admission, engine, ledger, sandbox, host: '127.0.0.1', port: 0, now: () => now,
         dshDispatch, dshTaskWrites: true, dshTaskQueue: true,
+        isHostOnline: id => id === hostId && frames.some(r => r.response?.value !== undefined) ? true : undefined,
         createTaskCall: ({ session, ...options }) => createDshTaskCall({ ...client, ...options,
           verifyHostGrant: (id, epoch) => assert.equal(dshDispatch.grantEpochForHost(session, id), epoch) }),
         createTaskLookup: ({ session, ...options }) => createDshTaskLookup({ ...client, ...options,

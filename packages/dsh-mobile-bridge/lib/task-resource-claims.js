@@ -51,6 +51,12 @@ function normalize(request) {
     }
     return { owner, taskId, ownerRunId, resources: ordered };
 }
+function validTracking(value) {
+    if (value.state === 'ready')
+        return isDeepStrictEqual(value, { state: 'ready' });
+    return ['claimed', 'running', 'stopping', 'breached'].includes(value.state) && validProcessIdentity(value.identity)
+        && isDeepStrictEqual(value, { state: value.state, identity: value.identity });
+}
 // Old readers reject the envelope. The claim suffix also prevents a missing envelope from looking legacy.
 function encode({ claim, files, tracking }) {
     return JSON.stringify(tracking ? { tracked: { claim, files }, tracking } : { claim, files });
@@ -126,9 +132,9 @@ export class TaskResourceClaims {
             const parsed = JSON.parse(row.body);
             const { claim, files } = parsed.tracked ?? parsed;
             const tracking = parsed.tracking;
+            // X8 reservations may already have launched. Never upgrade them to a fresh start.
             if (claim.claimId.endsWith('.tree') !== !!tracking || !!parsed.tracked !== !!tracking
-                || (tracking && !isDeepStrictEqual(tracking, { state: 'reserved' })
-                    && (!['executing', 'stopRequested'].includes(tracking.state) || !validProcessIdentity(tracking.identity)))) {
+                || (tracking && (!claim.claimId.endsWith('.v2.tree') || !validTracking(tracking)))) {
                 throw new Error('unverified process registration');
             }
             if (claim.hostId !== this.hostId || claim.claimId !== row.claim_id || !validId(claim.claimId)
@@ -226,8 +232,8 @@ export class TaskResourceClaims {
                 return pause('identity');
             if (request.trackProcess !== undefined && typeof request.trackProcess !== 'boolean')
                 return pause('identity');
-            const tracking = request.trackProcess ? { state: 'reserved' } : undefined;
-            const claimId = (prefix ? `${prefix}.${randomUUID()}` : randomUUID()) + (tracking ? '.tree' : '');
+            const tracking = request.trackProcess ? { state: 'ready' } : undefined;
+            const claimId = (prefix ? `${prefix}.${randomUUID()}` : randomUUID()) + (tracking ? '.v2.tree' : '');
             try {
                 claim = { ...normalize(request), hostId: this.hostId, claimId };
             }
@@ -260,6 +266,10 @@ export class TaskResourceClaims {
             return { state: 'acquired', claim };
         });
     }
+    /** Single winner before resume. Losing or uncertain callers must never resume or retry. */
+    claimStart(handle, identity) {
+        return this.updateProcess(handle, 'claimed', identity);
+    }
     registerProcess(handle, identity) {
         return this.updateProcess(handle, 'executing', identity);
     }
@@ -269,37 +279,83 @@ export class TaskResourceClaims {
     }
     updateProcess(handle, state, supplied) {
         return this.transaction(() => {
-            const row = this.records().find(r => isDeepStrictEqual(r.claim, handle));
-            if (!row?.tracking || row.tracking.state !== (state === 'executing' ? 'reserved' : 'executing'))
+            const rows = this.records();
+            const row = rows.find(r => isDeepStrictEqual(r.claim, handle));
+            const previous = { claimed: 'ready', executing: 'claimed', stopRequested: 'running' };
+            if (!row?.tracking || row.tracking.state !== previous[state])
                 return pause('identity');
-            const identity = row.tracking.state === 'reserved' ? structuredClone(supplied) : row.tracking.identity;
+            const identity = row.tracking.state === 'ready' ? structuredClone(supplied) : row.tracking.identity;
             if (!identity || !validProcessIdentity(identity)
-                || observeProcessTree(this.observe, row.claim.claimId, identity) !== 'executing')
+                || (state === 'executing' && !isDeepStrictEqual(identity, supplied)))
+                return pause('identity');
+            const start = process.hrtime.bigint();
+            if (state === 'claimed') {
+                for (const peer of rows) {
+                    if (!peer.tracking || peer.tracking.state === 'ready')
+                        continue;
+                    const other = peer.tracking.identity;
+                    if (other.boundary === identity.boundary || (other.boot === identity.boot && other.pid === identity.pid)) {
+                        return pause('identity');
+                    }
+                }
+                const blocked = this.inspect(row.claim, 'acquire');
+                if (blocked)
+                    return blocked;
+            }
+            const expected = state === 'claimed' ? 'suspended' : 'executing';
+            if (this.observeTracked(row, identity, start) !== expected)
                 return pause('ownerRun');
-            row.tracking = { state, identity };
-            const body = encode(row);
-            const updated = this.db.prepare('UPDATE task_resource_claims SET body=?,digest=? WHERE claim_id=?')
-                .run(body, digest(body), row.claim.claimId);
-            if (updated.changes !== 1 || !this.records().some(r => isDeepStrictEqual(r, row)))
-                throw new Error('registration failed');
+            const next = { claimed: 'claimed', executing: 'running', stopRequested: 'stopping' };
+            row.tracking = { state: next[state], identity };
+            this.saveTracking(row);
             return { state };
         });
     }
-    verifyProcess(handle) {
-        try {
-            const row = this.records().find(r => isDeepStrictEqual(r.claim, handle));
-            if (row?.tracking && row.tracking.state !== 'reserved') {
-                return { state: observeProcessTree(this.observe, row.claim.claimId, row.tracking.identity) };
-            }
+    saveTracking(row) {
+        const body = encode(row);
+        const updated = this.db.prepare('UPDATE task_resource_claims SET body=?,digest=? WHERE claim_id=?')
+            .run(body, digest(body), row.claim.claimId);
+        if (updated.changes !== 1)
+            throw new Error('registration failed');
+        // A concurrent path change must not roll back the negative observation.
+        if (row.tracking?.state === 'breached') {
+            const stored = this.db.prepare('SELECT body,digest FROM task_resource_claims WHERE claim_id=?').get(row.claim.claimId);
+            if (stored?.body !== body || stored.digest !== digest(body))
+                throw new Error('breach not recorded');
         }
-        catch { /* Missing or corrupt registration is never evidence of exit. */ }
-        return { state: 'unknown' };
+        else if (!this.records().some(r => isDeepStrictEqual(r, row)))
+            throw new Error('registration failed');
+    }
+    // Called under BEGIN IMMEDIATE. A confirmed breach cannot be undone by a later positive snapshot.
+    observeTracked(row, identity, start) {
+        if (process.hrtime.bigint() - start >= 500000000n)
+            return 'unknown';
+        const state = observeProcessTree(this.observe, row.claim.claimId, identity);
+        if (state === 'breached') {
+            row.tracking = { state: 'breached', identity };
+            this.saveTracking(row);
+            return 'unknown';
+        }
+        return process.hrtime.bigint() - start >= 500000000n ? 'unknown' : state;
+    }
+    verifyTracked(row, start) {
+        if (row.tracking?.state !== 'running' && row.tracking?.state !== 'stopping')
+            return 'unknown';
+        const state = this.observeTracked(row, row.tracking.identity, start);
+        return state === 'suspended' ? 'unknown' : state;
+    }
+    verifyProcess(handle) {
+        const result = this.transaction(() => {
+            const row = this.records().find(r => isDeepStrictEqual(r.claim, handle));
+            return row ? this.verifyTracked(row, process.hrtime.bigint()) : 'unknown';
+        });
+        return { state: typeof result === 'string' ? result : 'unknown' };
     }
     /** A point-in-time check only. The caller still needs continuous OS enforcement until termination. */
     checkStart(handle) {
         try {
             const held = () => this.records().some(r => isDeepStrictEqual(r.claim, handle)
-                && (!r.tracking || r.tracking.state === 'reserved'));
+                && !r.tracking);
             if (!held())
                 return pause('identity');
             const blocked = this.inspect(handle, 'acquire');
@@ -313,20 +369,22 @@ export class TaskResourceClaims {
     }
     release(handle, proof) {
         return this.transaction(() => {
-            const active = this.active();
-            const claim = active.find(c => c.claimId === handle.claimId);
-            if (!claim || !isDeepStrictEqual(handle, claim))
+            const rows = this.records();
+            const row = rows.find(r => isDeepStrictEqual(r.claim, handle));
+            if (!row)
                 return pause('identity');
+            const claim = row.claim;
+            const start = process.hrtime.bigint();
             const blocked = this.inspect(claim, 'release', proof);
             if (blocked)
                 return blocked;
-            if (claim.claimId.endsWith('.tree') && (proof === 'neverStarted' || this.verifyProcess(claim).state !== 'releasable')) {
+            if (row.tracking && (proof === 'neverStarted' || this.verifyTracked(row, start) !== 'releasable')) {
                 return pause('ownerRun');
             }
             // A file may have been replaced while the host was checking occupancy.
             this.active();
             const removed = this.db.prepare('DELETE FROM task_resource_claims WHERE claim_id=?').run(claim.claimId);
-            const remaining = active.filter(c => c.claimId !== claim.claimId);
+            const remaining = rows.filter(r => r !== row).map(r => r.claim);
             if (removed.changes !== 1 || !isDeepStrictEqual(this.active(), remaining)) {
                 throw new Error('release failed');
             }

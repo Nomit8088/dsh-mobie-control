@@ -1,4 +1,5 @@
-import type { CordisEventTrace, CordisSessionEventLike, CordisUserMessageLike } from "./task-cordis-host.ts";
+import type { CordisEventTrace, CordisSessionEventLike, CordisUserMessageLike, TaskSessionLike } from "./task-cordis-host.ts";
+export declare function snapshotTaskSession(session: TaskSessionLike, sessionId: string): readonly CordisSessionEventLike[] | undefined;
 interface ExpectedFile {
     digest: string;
     bytes: number;

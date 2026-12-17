@@ -105,9 +105,18 @@ export function openNode(dir, ids) {
 export async function openPair(dir, cut = () => {}, history = 'completed') {
   const external = controller(dir, cut, history);
   const node = openNode(dir, external.ids);
+  const idleAgents = new Map();
   const host = new CordisTaskHost({ dbPath: join(dir, 'host.sqlite'), hostId: target.hostId, now,
-    agents: () => ({ get: id => external.ids().includes(id) && !external.events(id).length
-      ? { status: 'idle', inbox: { nextTurn: [], nextStep: [] } } : undefined }),
+    agents: () => ({ get(id) {
+      // Only the pre-prompt session is live. Reopen recorded events through persistence after a crash.
+      if (!external.ids().includes(id) || external.events(id).length) return undefined;
+      if (!idleAgents.has(id)) {
+        const session = { id, inheritedEventCount: 0, get seq() { return external.events(id).length; },
+          snapshotEvents: (offset = 0) => external.events(id).slice(offset) };
+        idleAgents.set(id, { id, session, status: 'idle', inbox: { nextTurn: [], nextStep: [] } });
+      }
+      return idleAgents.get(id);
+    } }),
     taskEnvironments: async () => new Map([['ws', { projectId: 'demo', versionFamily: '4.x',
       environmentRevision: 3, policyRevision: 7, identity: 'crash-test', actions: ['inspect'],
       current: path => path === dir, sessionReady: async id => external.ids().includes(id) }]]),

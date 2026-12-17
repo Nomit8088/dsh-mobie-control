@@ -8,12 +8,12 @@ import { test } from 'node:test';
 import { TaskResourceClaims } from '../lib/task-resource-claims.js';
 
 const root = { pid: 312, birth: 'creation-1', boot: 'boot-1', boundary: 'job-1' };
-function fixture(t) {
+function fixture(t, preclaim = true) {
   const path = mkdtempSync(join(tmpdir(), 'x8-'));
   const db = join(path, 'ledger');
   const request = { owner: 'owner', ownerRunId: 'run', taskId: 'task', resources: [
     { kind: 'directory', path }, { kind: 'service', id: 'shared' }] };
-  const state = { root: 'alive', descendants: 0, pending: 0, sealed: true, complete: true, timedOut: false };
+  const state = { filesContained: true, root: 'suspended', descendants: 0, pending: 0, sealed: true, complete: true, timedOut: false };
   const probe = (claim, phase) => ({ inventory: 'complete', directDsh: 'idle', externalWriters: 'idle', residual: 'idle',
     worktree: 'clean', ownerRun: phase === 'release' ? 'stopped' : 'notStarted', resources: claim.resources.map(() => 'idle') });
   const observe = (_, challenge) => ({ challenge, claimId: claim.claimId, identity: root, ...state });
@@ -24,6 +24,8 @@ function fixture(t) {
   };
   const ledger = open();
   const { claim } = ledger.acquire({ ...request, trackProcess: true });
+  if (preclaim) assert.equal(ledger.claimStart(claim, root).state, 'claimed');
+  state.root = 'alive';
   return { state, ledger, request, claim, open, db };
 }
 
@@ -52,7 +54,8 @@ test('X8 reserved before launch, stop is only intent, restart needs independent 
   assert.notEqual(next.claimId, claim.claimId);
   assert.equal(ledger.requestStop(claim).state, 'paused');
   assert.equal(ledger.release(claim).state, 'paused');
-  state.root = 'alive';
+  state.root = 'suspended';
+  assert.equal(ledger.claimStart(next, root).state, 'paused');
   assert.equal(ledger.registerProcess(next, root).state, 'paused', 'old evidence cannot bind new generation');
 });
 
@@ -88,7 +91,7 @@ test('X8 own private child survives parent failure, pipe closure and exit never 
   const { createInterface } = await import('node:readline');
   const { fileURLToPath } = await import('node:url');
   const { once } = await import('node:events');
-  const { open, claim, db } = fixture(t);
+  const { open, claim, db } = fixture(t, false);
   const cwd = join(db, '..', 'work');
   const temp = join(db, '..', 'temp');
   mkdirSync(cwd); mkdirSync(temp);
@@ -109,6 +112,7 @@ test('X8 own private child survives parent failure, pipe closure and exit never 
   // The private pipe is not a sealed OS boundary. Never promote the handshake into a trusted registration.
   const ledger = open((_, challenge) => ({ challenge, claimId: claim.claimId, identity, root: 'alive', sealed: false,
     complete: false, timedOut: false, pending: 0, descendants: 0 }));
+  assert.equal(ledger.claimStart(claim, identity).state, 'paused');
   assert.equal(ledger.registerProcess(claim, identity).state, 'paused');
   child.stdin.end(parent.birth);
   assert.deepEqual(await exit, [42, null]);

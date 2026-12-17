@@ -79,18 +79,23 @@ export declare class TaskResourceClaims {
         state: 'acquired';
         claim: TaskResourceClaim;
     } | Blocked;
+    /** Single winner before resume. Losing or uncertain callers must never resume or retry. */
+    claimStart(handle: TaskResourceClaim, identity: TaskProcessIdentity): Blocked | {
+        state: "claimed";
+    };
     registerProcess(handle: TaskResourceClaim, identity: TaskProcessIdentity): Blocked | {
-        state: "executing" | "stopRequested";
+        state: "executing";
     };
     /** Records intent only. Never send a signal to a numeric PID. */
     requestStop(handle: TaskResourceClaim): Blocked | {
-        state: "executing" | "stopRequested";
+        state: "stopRequested";
     };
     private updateProcess;
+    private saveTracking;
+    private observeTracked;
+    private verifyTracked;
     verifyProcess(handle: TaskResourceClaim): {
-        state: string;
-    } | {
-        readonly state: "unknown";
+        readonly state: "unknown" | "executing" | "residual" | "releasable";
     };
     /** A point-in-time check only. The caller still needs continuous OS enforcement until termination. */
     checkStart(handle: TaskResourceClaim): {

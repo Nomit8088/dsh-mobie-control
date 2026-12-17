@@ -1,3 +1,4 @@
+import * as proto from '../src/index.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
@@ -115,7 +116,7 @@ function sampleTaskView(extra = {}) {
 
 test('task view methods are classified separately from task execute methods and validate args strictly', () => {
   assert.equal(BOT_CAP_TASKS_VIEW, 'bot/v1/tasks-view');
-  assert.deepEqual(TASK_VIEW_RPC_METHODS, ['bot/task/list', 'bot/task/get', 'bot/task/events']);
+  assert.deepEqual(TASK_VIEW_RPC_METHODS, ['bot/task/list', 'bot/task/get', 'bot/task/events', 'bot/task/command/get']);
   assert.deepEqual(TASK_EXECUTE_RPC_METHODS, ['bot/task/send', 'bot/task/status']);
   for (const method of TASK_VIEW_RPC_METHODS) {
     assert.equal(isTaskRpcMethod(method), true);
@@ -324,5 +325,27 @@ test('long task anchors preserve the exact overlap and reject conflicting comman
     }
     assert.equal(parseBotTaskGetResponse({ ...detail, commands: commands.slice(1) }), null);
     assert.equal(parseBotTaskGetResponse({ ...detail, task }), null);
+  }
+});
+
+test('command read binds all three coordinates and requires explicit negotiation', () => {
+  const caps = [...baseContext().negotiatedCaps, BOT_CAP_TASKS_EXECUTE, proto.BOT_CAP_TASK_ANCHORS, proto.BOT_CAP_TASK_COMMAND_READ];
+  const context = baseContext({ negotiatedCaps: caps, tasksExecute: true, taskAnchors: true });
+  assert.equal(parseBotContextV1(context)?.taskCommandRead, undefined);
+  const active = { ...context, taskCommandRead: true };
+  assert.equal(parseBotContextV1(active)?.taskCommandRead, true);
+  assert.equal(parseBotContextV1({ ...active, negotiatedCaps: caps.slice(0, -1) }), null);
+  assert.equal(parseBotContextV1({ ...active, taskAnchors: undefined }), null);
+  const { taskId, latestCommand: command } = sampleTaskView();
+  const ref = { taskId, commandId: command.commandId, requestId: command.requestId };
+  const args = { threadId: 'main', ...ref };
+  const method = 'bot/task/command/get';
+  assert.ok(proto.checkTaskArgs(method, args));
+  assert.ok(!proto.isTaskExecuteRpcMethod(method));
+  assert.ok(!proto.checkTaskArgs(method, { ...args, actions: ['send'] }));
+  assert.deepEqual(proto.parseBotTaskCommandReadResponse({ taskId, command }, ref), { taskId, command });
+  for (const key of Object.keys(ref)) {
+    assert.ok(!proto.checkTaskArgs(method, { ...args, [key]: undefined }));
+    assert.equal(proto.parseBotTaskCommandReadResponse({ taskId, command }, { ...ref, [key]: 'other' }), null);
   }
 });

@@ -1,5 +1,5 @@
 import { BOT_TASK_EXPORT_MAX_BYTES, parseBotTaskInputAttachments } from "@dsh-mobile/protocol";
-import { traceTaskInput } from "./task-host-trace.ts";
+import { snapshotTaskSession, traceTaskInput } from "./task-host-trace.ts";
 import type { TaskSessionLike } from "./task-cordis-host.ts";
 import { durableScope, scopeKey } from "./task-input-receipts.ts";
 import type { TaskInputCommandAssociation, TaskInputStagingAuthority, TaskInputStagingStore } from "./task-input-staging.ts";
@@ -21,7 +21,7 @@ export function observeTaskFiles(
       || row.attachmentRef !== file.attachmentRef || row.digest !== file.digest || row.bytes !== file.bytes;
   })) return "unknown";
 
-  const events = session.snapshotEvents?.(0);
+  const events = snapshotTaskSession(session, binding.sessionId);
   const current = authority.recheck();
   if (!durableScope(current) || scopeKey(current) !== original.scope || current.sessionId !== session.id) return "unknown";
   // Revocation can invalidate the receipt while the session snapshot is being taken.

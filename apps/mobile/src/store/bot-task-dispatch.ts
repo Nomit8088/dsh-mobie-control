@@ -1,9 +1,10 @@
 import {
   BOT_CAP_TASK_REFUSAL, BOT_TASK_ACTIONS, BotError, botValueCanonicalJson, checkTaskArgs,
-  parseBotTaskContextReadResponse, parseBotTaskGetResponse, parseBotTaskStatusReceipt,
+  parseBotTaskCommandReadResponse, parseBotTaskContextReadResponse, parseBotTaskGetResponse, parseBotTaskStatusReceipt,
   type BotContextV1, type BotTaskAction, type BotTaskEvidenceMessage, type BotTaskTargetView,
   type BotTaskView, type TaskRpcMethod,
 } from "@dsh-mobile/protocol";
+import { MAX_LOCKS } from "./bot-task-cache.ts";
 import type { BotTasksSessionState } from "./bot-tasks.ts";
 import type { BotChatMessage } from "./bot-store.ts";
 
@@ -241,7 +242,7 @@ export class BotTaskDispatch {
     const key = `${intent}/review`;
     const manual = "，锁定保留，请本人在原主机核查，勿重发";
     if (detail.error || task.recordState !== "authorized" || task.target.hostOnline !== true
-      || task.expiresAt <= this.host.now() || !task.canExecute) return "证据不足" + manual;
+      || task.expiresAt <= this.host.now()) return "证据不足" + manual;
     // The UI masks a conflicting bind after the first publication.
     if (bind?.kind === "bind" && bind.phase === "unknown" && this.sent.has(key)) {
       return detail.reconcileMessage ?? "证据不足" + manual;
@@ -266,6 +267,63 @@ export class BotTaskDispatch {
     }
     return result + manual;
   }
+  conflictCommands(context: BotContextV1, detail: NonNullable<BotTasksSessionState["detail"]>) {
+    const intent = this.intent(context,detail.taskId);
+    const [bind,first] = this.history(detail);
+    if (this.sent.has("failed") || this.sent.get(intent) !== "conflict" || !this.host.persist
+      || detail.error || detail.loading || detail.task.recordState !== "authorized"
+      || detail.task.target.hostOnline !== true || detail.task.expiresAt <= this.host.now()
+      || bind?.kind !== "bind") return;
+    if (!first && detail.task.latestCommand?.kind === "bind") return [bind];
+    if (first?.kind === "message") return [bind,first];
+  }
+
+  async auditConflict(context: BotContextV1, detail: NonNullable<BotTasksSessionState["detail"]>, current: () => boolean) {
+    const pair = this.conflictCommands(context,detail);
+    if (!pair || !current()) return;
+    const intent = this.intent(context,detail.taskId);
+    if (this.sent.size >= MAX_LOCKS) return "本机审计空间不足，未复核，保留锁定";
+    const observed = [];
+    let outcome = "unknown";
+    try {
+      for (const {commandId,requestId} of pair) {
+        const ref = {taskId:detail.taskId,commandId,requestId};
+        const raw = await this.host.request(context,"bot/task/command/get",ref);
+        if (!current()) return;
+        const result = parseBotTaskCommandReadResponse(raw,ref);
+        check(result);
+        observed.push(result.command);
+      }
+      const [bind,first] = observed;
+      if (pair.length === 1 && bind?.kind === "bind" && bind.bindRefusal && !bind.needsVerification) {
+        const pins = {command:bind.commandId,request:bind.requestId,proof:[bind.bindRefusal.refusal,bind.bindRefusal.sourceSeq]};
+        const fields = Object.entries(pins);
+        if (this.sent.has(`${intent}/session`) || this.sent.has(`${intent}/messageRequest`)
+          || fields.some(([k,v]) => this.sent.has(`${intent}/${k}`) && this.sent.get(`${intent}/${k}`) !== this.hash(v))) outcome = "conflict";
+        else if (fields.every(([k]) => this.sent.has(`${intent}/${k}`))) outcome = "matched";
+      } else if (bind && first && bind.phase === "bound" && bind.sessionId && !bind.needsVerification
+        && first.phase !== "unknown" && !first.needsVerification && first.sessionId) {
+        const pins = {command:bind.commandId,request:bind.requestId,session:bind.sessionId,proof:["bound"],
+          messageCommand:first.commandId,messageRequest:first.requestId};
+        const fields = Object.entries(pins);
+        const untyped = this.sent.get(`${intent}/untypedRequest`);
+        if (bind.kind !== "bind" || first.kind !== "message" || first.revision !== bind.revision + 1
+          || first.revision !== detail.task.bindingRevision || bind.sessionId !== detail.task.target.sessionId
+          || first.sessionId !== bind.sessionId || (untyped && untyped !== this.hash(bind.requestId) && untyped !== this.hash(first.requestId))
+          || fields.some(([k,v]) => this.sent.has(`${intent}/${k}`) && this.sent.get(`${intent}/${k}`) !== this.hash(v))) outcome = "conflict";
+        else if (fields.every(([k]) => this.sent.has(`${intent}/${k}`))) outcome = "matched";
+      }
+    } catch { /* The owner attempted review, but the node did not supply both proofs. */ }
+    if (!current() || !this.conflictCommands(context,detail)) return;
+    const at = this.host.now();
+    let index = this.sent.size;
+    while (this.sent.has(`${intent}/audit/${at}/${index}/${outcome}`)) index++;
+    const key = `${intent}/audit/${at}/${index}/${outcome}`;
+    this.sent.set(key,this.hash([key,pair,observed]));
+    await this.host.persist!();
+    return (outcome === "matched" ? "原号相符" : outcome === "conflict" ? "原号冲突" : "证据不足") + "，已记录本人复核，保留锁定，勿重发";
+  }
+
   private classifySend(intent: string, detail: NonNullable<BotTasksSessionState["detail"]>) {
     const { task } = detail;
     const commands = this.history(detail);
@@ -432,11 +490,17 @@ export class BotTaskDispatch {
       if (method === "bot/task/send") {
         const intent = this.intent(context,String(args.taskId));
         check(!this.sent.has("failed") && this.sent.get(intent) !== "conflict" && (original || !this.sent.has(intent)));
+        // Reserve room for the intent, its immutable pins and a later owner review.
+        if (this.sent.size + selected.length + 12 > MAX_LOCKS) {
+          finish({ ...state, busy: false, notice: "本机锁记录空间不足，已停止投递。请保留原记录并核查存储。" });
+          throw Error("lock capacity exhausted");
+        }
         const previous = selected.map(m => this.sent.get(this.key(context,m.messageId)));
         this.sent.set(intent,"pending");
         if (!this.sent.has(`${intent}/creating`)) this.pin(intent,route?.target.sessionId ? "resuming" : "creating",true);
         for (const m of selected) this.sent.set(this.key(context,m.messageId),intent);
         await this.host.persist?.();
+        check(Math.min(context.leaseExpiresAt,context.policyExpiresAt) > this.host.now());
         check(live() && this.sent.get(intent) === "pending" && !this.sent.has("failed"));
         if (!original) check(previous.every(prior => !prior || this.canReuse(context,prior)));
         sent = true;

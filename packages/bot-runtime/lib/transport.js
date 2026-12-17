@@ -1,5 +1,5 @@
 import { detectMemorySecret } from "./memory-guard.js";
-import { BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_FILES, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASK_BIND_REFUSAL, BOT_CAP_TASK_ANCHORS, BOT_CAP_TASKS_EXECUTE, isTaskExecuteRpcMethod, isTaskFileRpcMethod, isTaskQueueRpcMethod, isTaskRpcMethod, isTaskViewRpcMethod, parseBotTaskPendingResponse, } from "@dsh-mobile/protocol";
+import { BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_FILES, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASK_BIND_REFUSAL, BOT_CAP_TASK_ANCHORS, BOT_CAP_TASK_COMMAND_READ, BOT_CAP_TASKS_EXECUTE, isTaskExecuteRpcMethod, isTaskFileRpcMethod, isTaskQueueRpcMethod, isTaskRpcMethod, isTaskViewRpcMethod, parseBotTaskPendingResponse, } from "@dsh-mobile/protocol";
 import { randomBytes } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
@@ -1629,7 +1629,8 @@ export class BotWssServer {
                             tasksViewSupported,
                             taskInteractionsSupported,
                             taskQueueSupported, taskRefusalSupported, bindRefusalSupported,
-                            taskAnchors: frame.method === "bot/task/get" && tasksViewSupported && executeSupported && isMainThread
+                            taskAnchors: (frame.method === "bot/task/get" || frame.method === "bot/task/command/get")
+                                && tasksViewSupported && executeSupported && isMainThread
                                 && session.context.taskAnchors === true && session.context.negotiatedCaps.includes(BOT_CAP_TASK_ANCHORS),
                             ...(readPendingHints ? { readPendingHints } : {}),
                             ...(taskFilesSupported ? {
@@ -1641,7 +1642,17 @@ export class BotWssServer {
                             resolveHost,
                         };
                         const statusPath = executeSupported && this.#options.createTaskLookup !== undefined;
-                        if (frame.method === "bot/task/queue/submit" || (frame.method === "bot/task/queue/review" && statusPath)) {
+                        if (frame.method === "bot/task/command/get") {
+                            if (!viewCtx.taskAnchors || session.context.taskCommandRead !== true
+                                || !session.context.negotiatedCaps.includes(BOT_CAP_TASK_COMMAND_READ)) {
+                                throw new BotError("capability/unavailable");
+                            }
+                            assertAccess();
+                            value = await this.#ledger.tasks.readCommand(scope, {
+                                taskId: String(args.taskId), commandId: String(args.commandId), requestId: String(args.requestId),
+                            }, sources, viewCtx);
+                        }
+                        else if (frame.method === "bot/task/queue/submit" || (frame.method === "bot/task/queue/review" && statusPath)) {
                             // Host-facing queue steps share the execute fence: a revocation aborts the lookup or send.
                             const timeoutSignal = AbortSignal.any([conn.closedSignal.signal, AbortSignal.timeout(60_000)]);
                             value = await this.#options.dshDispatch.trackTaskOperation(assertAccess, timeoutSignal, async (signal) => {

@@ -550,7 +550,9 @@ function fitScopes(
 const LOCK_KEY = "bot.dispatch.locks.v1";
 const LOCK_GUARD = "bot.dispatch.locks.guard.v1";
 // Stop before another delivery. Evicting by age could make an old source reusable.
-const MAX_LOCKS = 4096;
+export const MAX_LOCKS = 8192;
+// Different storage wrappers can address the same native key. Compare only after earlier writes settle.
+let lockWriter = Promise.resolve();
 
 export class BotTaskSnapshotCache {
   private scopes: readonly StoredBotTaskScopeEntry[] = EMPTY_SCOPES;
@@ -573,30 +575,64 @@ export class BotTaskSnapshotCache {
 
   // Independent of display eviction. No raw source text, IDs or proof values on disk.
   readonly dispatchLocks = new Map<string,string>();
+  private parseLocks(locks: string) {
+    const pairs = JSON.parse(locks);
+    if (!Array.isArray(pairs) || pairs.length > MAX_LOCKS) throw Error();
+    const restored = new Map<string,string>();
+    const referenced = new Set<string>();
+    const state = (value?: string) => value === "pending" || value === "verified" || value === "conflict";
+    const hash = /^[a-f0-9]{64}$/;
+    const pin = /^[a-f0-9]{64}\/(request|command|proof|session|untypedRequest|messageRequest|messageCommand|creating|resuming|review|audit\/\d+\/\d+\/(matched|unknown|conflict))$/;
+    for (const pair of pairs) {
+      if (!Array.isArray(pair) || pair.length !== 2 || pair.some(v => typeof v !== "string") || restored.has(pair[0])) throw Error();
+      const [key,value] = pair;
+      if (key === "failed") {
+        if (value !== "1") throw Error();
+      } else if (hash.test(key)) {
+        if (hash.test(value)) referenced.add(value);
+        else if (!state(value)) throw Error();
+      } else if (!pin.test(key) || !hash.test(value)) throw Error();
+      restored.set(key,value);
+    }
+    for (const intent of referenced) if (!state(restored.get(intent))) throw Error();
+    for (const [key,value] of restored) {
+      if (key.includes("/") && !state(restored.get(key.slice(0,64)))) throw Error();
+      // Reuse after a confirmed refusal can leave the prior decision without a source.
+      if (state(value) && !referenced.has(key)
+        && !(value === "verified" && restored.has(`${key}/proof`) && restored.has(`${key}/request`))) throw Error();
+    }
+    return restored;
+  }
+  private committedLocks: string | null = null;
+  private committedGuard: string | null = null;
   private async writeLocks(raw: string) {
+    this.parseLocks(raw);
+    if ((await this.storage.get(LOCK_KEY) ?? null) !== this.committedLocks
+      || (await this.storage.get(LOCK_GUARD) ?? null) !== this.committedGuard) throw Error("stale lock snapshot");
     // Keep the old array readable on downgrade. Interrupted writes and stale sidecars
     // (including writes by an older client) fail closed on the next open.
     const digest = bytesToHex(sha256(utf8(raw)));
-    await this.storage.set(LOCK_GUARD,"writing");
-    if (await this.storage.get(LOCK_GUARD) !== "writing") throw Error("lock guard unavailable");
+    const marker = `writing:${digest}`;
+    await this.storage.set(LOCK_GUARD,marker);
+    if (await this.storage.get(LOCK_GUARD) !== marker) throw Error("lock guard unavailable");
+    // A later explicit flush may persist the failure only over our own interrupted write.
+    this.committedGuard = marker;
     await this.storage.set(LOCK_KEY,raw);
     if (await this.storage.get(LOCK_KEY) !== raw) throw Error("lock verification failed");
     await this.storage.set(LOCK_GUARD,digest);
-    if (await this.storage.get(LOCK_GUARD) !== digest) throw Error("lock commit failed");
+    if (await this.storage.get(LOCK_GUARD) !== digest || await this.storage.get(LOCK_KEY) !== raw) throw Error("lock commit failed");
+    this.committedLocks = raw;
+    this.committedGuard = digest;
   }
   saveDispatchLocks(): Promise<void> {
-    const job = this.pending.then(async () => {
-      if (this.dispatchLocks.size > MAX_LOCKS) throw Error("lock capacity exhausted");
+    const job = Promise.all([this.pending,lockWriter]).then(async () => {
+      if ((this.dispatchLocks.has("failed") && !this.committedGuard?.startsWith("writing:"))
+        || this.dispatchLocks.size > MAX_LOCKS) throw Error("lock storage unavailable");
       await this.writeLocks(JSON.stringify([...this.dispatchLocks]));
     });
-    this.pending = job.catch(async () => {
-      this.dispatchLocks.set("failed","1");
-      if (this.dispatchLocks.size <= MAX_LOCKS) {
-        await this.writeLocks(JSON.stringify([...this.dispatchLocks])).catch(() => {});
-      } else {
-        await this.storage.set(LOCK_GUARD,"full").catch(() => {});
-      }
-    });
+    // Never overwrite a newer or damaged snapshot in an error handler.
+    this.pending = job.catch(() => { this.dispatchLocks.set("failed","1"); });
+    lockWriter = this.pending;
     return job;
   }
   async init(session: BotCacheSessionOwner | null): Promise<void> {
@@ -604,34 +640,13 @@ export class BotTaskSnapshotCache {
     try {
       const locks = await this.storage.get(LOCK_KEY);
       const guard = await this.storage.get(LOCK_GUARD);
-      if (locks != null && locks.length > MAX_LOCKS * 160) throw Error();
+      if (locks != null && locks.length > MAX_LOCKS * 192) throw Error();
       if (guard != null && (!locks || guard !== bytesToHex(sha256(utf8(locks))))) throw Error();
-      const pairs = JSON.parse(locks ?? "[]");
-      if (!Array.isArray(pairs) || pairs.length > MAX_LOCKS) throw Error();
-      const restored = new Map<string,string>();
-      const referenced = new Set<string>();
-      const state = (value?: string) => value === "pending" || value === "verified" || value === "conflict";
-      const hash = /^[a-f0-9]{64}$/;
-      const pin = /^[a-f0-9]{64}\/(request|command|proof|session|untypedRequest|messageRequest|messageCommand|creating|resuming|review)$/;
-      for (const pair of pairs) {
-        if (!Array.isArray(pair) || pair.length !== 2 || pair.some(v => typeof v !== "string") || restored.has(pair[0])) throw Error();
-        const [key,value] = pair;
-        if (key === "failed") {
-          if (value !== "1") throw Error();
-        } else if (hash.test(key)) {
-          if (hash.test(value)) referenced.add(value);
-          else if (!state(value)) throw Error();
-        } else if (!pin.test(key) || !hash.test(value)) throw Error();
-        restored.set(key,value);
-      }
-      for (const intent of referenced) if (!state(restored.get(intent))) throw Error();
-      for (const [key,value] of restored) {
-        if (key.includes("/") && !state(restored.get(key.slice(0,64)))) throw Error();
-        // Reuse after a confirmed refusal can leave the prior decision without a source.
-        if (state(value) && !referenced.has(key)
-          && !(value === "verified" && restored.has(`${key}/proof`) && restored.has(`${key}/request`))) throw Error();
-        this.dispatchLocks.set(key,value);
-      }
+      const restored = this.parseLocks(locks ?? "[]");
+      if (this.committedLocks !== null && this.committedLocks !== locks) throw Error("changed lock snapshot");
+      this.committedLocks = locks ?? null;
+      this.committedGuard = guard ?? null;
+      for (const [key,value] of restored) this.dispatchLocks.set(key,value);
     } catch { this.dispatchLocks.set("failed","1"); }
     this.owner = session;
     this.registration = undefined;

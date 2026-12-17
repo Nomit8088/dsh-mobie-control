@@ -374,18 +374,47 @@ export class TaskService {
         }
         return false;
     }
-    // Compare the independent journal order with the task index. Never infer the first
-    // message from a suffix, or use a missing/corrupt journal receipt as an anchor.
-    commandAnchors(scope, owner, task, viewCtx) {
+    // Seed only at initial preparation. Extend inside TaskJournal.begin's transaction.
+    // The independent head catches loss/reordering even when both tables agree.
+    commandHead(owner, task) {
+        const stored = this.get(owner, 'commandHead', task.taskId);
+        if (!stored || this.hasUncorroboratedCommand(owner, task))
+            return;
+        let head = taskHash([owner, task.taskId]);
+        let previous = 0;
+        const rows = this.db.prepare(`SELECT r.id,r.data,j.rowid AS position,j.* FROM task_records r
+      LEFT JOIN task_commands j ON j.command_id=r.id WHERE r.owner=? AND r.kind='command'
+      AND json_extract(r.data,'$.command.taskId')=? ORDER BY r.rowid`);
+        for (const row of rows.iterate(owner, task.taskId)) {
+            const { command, contextId } = JSON.parse(String(row.data));
+            if (command.commandId !== row.id || !Number.isSafeInteger(row.position) || Number(row.position) <= previous
+                || !this.get(owner, 'context', contextId))
+                return;
+            try {
+                this.journal.verifyStoredReceipt(command, row);
+            }
+            catch {
+                return;
+            }
+            previous = Number(row.position);
+            head = taskHash([head, command, contextId]);
+        }
+        if (head !== stored.digest)
+            return;
+        // Legacy orphan checks still cover journal-only rows. Stream owner contexts
+        // instead of making unrelated tasks compete for a single 8192-row budget.
+        const orphan = this.db.prepare(`SELECT 1 FROM task_commands j WHERE command_id=? AND NOT EXISTS
+      (SELECT 1 FROM task_records WHERE owner=? AND kind='command' AND id=j.command_id)`);
+        for (const row of this.db.prepare("SELECT id FROM task_records WHERE owner=? AND kind='context'").iterate(owner)) {
+            if (orphan.get(taskHash([task.taskId, 'message', row.id]), owner))
+                return;
+        }
+        return head;
+    }
+    commandAnchors(scope, owner, task) {
         const session = task.target.sessionId;
-        if (!session || !viewCtx.taskAnchors || !viewCtx.canExecute || task.state !== "authorized")
+        if (!session || task.state !== "authorized")
             return;
-        // Journal keys are one-way hashes. Independently enumerate possible message IDs
-        // within this authenticated owner, since task_events retains only the last 500.
-        const contexts = this.db.prepare("SELECT id FROM task_records WHERE owner=? AND kind='context' LIMIT 8193").all(owner);
-        if (contexts.length > 8192)
-            return;
-        const unmatched = new Set(contexts.map(row => taskHash([task.taskId, "message", String(row.id)])));
         const firstCall = this.get(owner, "firstCall", task.taskId);
         const statusCheck = this.get(owner, "statusCheck", task.taskId);
         const rows = this.db.prepare(`SELECT r.id,r.data,j.rowid AS position,j.* FROM task_records r
@@ -403,8 +432,6 @@ export class TaskService {
                 || c.hostId !== task.target.hostId || c.platformId !== scope.platformId || c.nodeId !== scope.nodeId
                 || c.accountId !== scope.accountId || c.botId !== scope.botId || c.spaceId !== scope.spaceId
                 || c.revision !== task.bindingRevision - (total ? 0 : 1))
-                return;
-            if (total && !unmatched.delete(c.commandId))
                 return;
             let receipt;
             try {
@@ -424,17 +451,12 @@ export class TaskService {
                 if (current !== contextId)
                     return;
                 first = this.projectCommandView(entry, firstCall, statusCheck, false).view;
-                if (first.refusal && !viewCtx.taskRefusalSupported)
-                    return;
             }
             previous = Number(row.position);
             current = contextId;
             total++;
         }
         if (!bind || !first || current !== task.contextId)
-            return;
-        if (unmatched.size && this.db.prepare(`SELECT 1 FROM json_each(?) AS ids
-      JOIN task_commands AS j ON j.command_id=ids.value LIMIT 1`).get(JSON.stringify([...unmatched])))
             return;
         return { bind, first, total };
     }
@@ -941,7 +963,7 @@ export class TaskService {
         const commandRows = this.db.prepare("SELECT data FROM task_records WHERE owner=? AND kind='command' AND json_extract(data,'$.command.taskId')=? ORDER BY rowid DESC LIMIT 200").all(owner, task.taskId).reverse();
         const bindRefusalSupported = viewCtx.bindRefusalSupported === true && viewCtx.canExecute
             && hostAuthorized(hostInfo, task) && hostInfo.online === true && !task.target.sessionId
-            && task.state === "authorized" && syncedAt < task.expiresAt;
+            && task.state === "authorized" && syncedAt < task.expiresAt && !!this.commandHead(owner, task);
         const projectedEntries = commandRows
             .map(row => JSON.parse(String(row.data)))
             .map(entry => this.projectCommandView(entry, firstCall, statusCheck, bindRefusalSupported));
@@ -1428,6 +1450,10 @@ export class TaskService {
         requireTask(!this.queue.stopped(owner, task.taskId), 'dsh/target-changed');
         this.checkGrantSnapshot(grant);
         // Keep original metadata across grant/context replacement, without copying the message body.
+        const head = this.commandHead(owner, task);
+        if (!head)
+            throw new BotError('dsh/result-unknown');
+        this.save(owner, 'commandHead', task.taskId, { digest: taskHash([head, command, task.contextId]) });
         this.save(owner, 'command', command.commandId, { command, contextId: task.contextId });
         const first = { commandId: command.commandId, contextId: task.contextId, token: newId('call'), pid: process.pid };
         this.save(owner, 'firstCall', task.taskId, first);
@@ -1625,6 +1651,8 @@ export class TaskService {
             if (['accepted', 'queued', 'running', 'completed', 'failed', 'cancelled'].includes(state))
                 accepted.push(context);
         }
+        if (!this.commandHead(owner, task))
+            throw new BotError('dsh/result-unknown');
         return accepted;
     }
     // A failed or pre-turn cancelled command stays submitted. The host may refuse further input on that
@@ -1861,14 +1889,16 @@ export class TaskService {
             const syncedAt = this.now();
             const detail = this.projectTaskDetail(scope, owner, task, host, viewCtx, syncedAt);
             // A damaged 201-row history can look like an intact 200-row projection.
-            const checkHistory = viewCtx.taskAnchors === true && detail.task.canExecute && host.online === true
-                && task.bindingRevision > 1 && detail.task.latestCommand?.kind === "message";
-            const anchors = checkHistory ? this.commandAnchors(scope, owner, task, viewCtx) : undefined;
+            const checkHistory = viewCtx.canExecute && host.online === true && task.state === 'authorized' && syncedAt < task.expiresAt;
+            const needsAnchors = task.bindingRevision > 1 && detail.task.latestCommand?.kind === "message";
+            const anchors = checkHistory && needsAnchors ? this.commandAnchors(scope, owner, task) : undefined;
+            const damaged = checkHistory && (!this.commandHead(owner, task) || (needsAnchors && !anchors));
             const response = {
-                task: checkHistory && !anchors ? { ...detail.task, canReconcileStatus: false,
+                task: damaged ? { ...detail.task, canReconcileStatus: false,
                     summary: "历史证据不足或超出查证范围，请本人在原主机核查，勿重发" } : detail.task,
                 commands: detail.commands,
-                ...(anchors && anchors.total > 200 ? { commandAnchors: anchors } : {}),
+                ...(!damaged && viewCtx.taskAnchors && anchors && anchors.total > 200
+                    && (!anchors.first.refusal || viewCtx.taskRefusalSupported) ? { commandAnchors: anchors } : {}),
                 pendingHints: viewCtx.taskInteractionsSupported === true ? detail.pendingHints : [],
                 files: viewCtx.readFiles ? viewCtx.readFiles(task.taskId).slice(0, 100) : [],
                 syncedAt,
@@ -2164,6 +2194,8 @@ export class TaskService {
                     deniedActions: [...evidence.deniedActions],
                 };
                 this.save(owner, "task", task.taskId, task);
+                if (!previous)
+                    this.save(owner, 'commandHead', task.taskId, { digest: taskHash([owner, task.taskId]) });
                 preflightMessage(scope, this.authority(task, evidence.messages.slice(this.acceptedCount(context))));
                 this.save(owner, "prepared", context.contextId, { taskId: task.taskId });
                 this.appendEvent(owner, task, {
@@ -2469,6 +2501,26 @@ export class TaskService {
         usable(target, task.actions, this.now());
         return { scope, owner, task, result, target };
     }
+    // Node journal only. No host status acquisition, queue projection or decision writes.
+    async readCommand(input, ref, sources, viewCtx) {
+        requireTask(viewCtx.tasksViewSupported && viewCtx.canExecute && viewCtx.taskAnchors, 'capability/unavailable');
+        ref = { ...ref };
+        const { scope, owner, task, result, target } = await this.verifyTask(input, ref.taskId, sources, 'status');
+        this.checkSnapshot(owner, task, result.messages, target, sources);
+        const host = viewCtx.resolveHost(task.target.hostId);
+        requireTask(hostAuthorized(host, task) && host.online === true, 'permission/denied');
+        if (!this.commandHead(owner, task))
+            throw new BotError('dsh/result-unknown');
+        const entry = this.load(owner, 'command', ref.commandId);
+        requireTask(entry.command.taskId === task.taskId && entry.command.commandId === ref.commandId, 'dsh/target-changed');
+        if (task.bindingRevision > 1 && entry.command.kind === 'message' && !this.commandAnchors(scope, owner, task)) {
+            throw new BotError('dsh/result-unknown');
+        }
+        const { view } = this.projectCommandView(entry, this.get(owner, 'firstCall', task.taskId), this.get(owner, 'statusCheck', task.taskId), !!viewCtx.bindRefusalSupported && !task.target.sessionId);
+        requireTask(view.requestId === ref.requestId && (!view.refusal || viewCtx.taskRefusalSupported), 'dsh/target-changed');
+        sources.assertAccess();
+        return { taskId: task.taskId, command: view };
+    }
     // Reconstruct the original payload from verified sources. No claim, first-write guard or intent creation.
     async withStatus(input, ref, sources, operation, run) {
         const { scope, owner, task, result, target } = await this.verifyTask(input, ref.taskId, sources, 'status');
@@ -2478,6 +2530,9 @@ export class TaskService {
             const grant = this.authority(task, result.messages.slice(count));
             const { command } = encodeTaskCommand(scope, grant, task.target.sessionId ? 'message' : 'bind');
             requireTask(command.commandId === ref.commandId, 'dsh/target-changed');
+            if (task.bindingRevision > 1 && command.kind === 'message' && !this.commandAnchors(scope, owner, task)) {
+                throw new BotError('dsh/result-unknown');
+            }
             const receipt = this.journal.status(command);
             requireTask(receipt && receipt.requestId === ref.requestId, 'dsh/target-changed');
             requireTask(command.kind !== 'message' || receipt.phase === 'unknown' || receipt.sessionId === grant.target.sessionId, 'dsh/target-changed');

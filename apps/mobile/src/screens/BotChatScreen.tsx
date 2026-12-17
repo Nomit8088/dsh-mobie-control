@@ -2181,6 +2181,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         onRefreshDetail={taskId => void botStore?.refreshTaskDetail(taskId)}
         onLoadMoreEvidence={taskId => void botStore?.loadMoreTaskEvidence(taskId)}
         onLoadMoreEvents={taskId => void botStore?.loadMoreTaskEvents(taskId)}
+        onReviewConflict={taskId => void botStore?.reviewTaskConflict(taskId)}
         onReconcileStatus={(taskId, commandId, requestId) => {
           void botStore?.reconcileTaskStatus(taskId, commandId, requestId);
         }}
