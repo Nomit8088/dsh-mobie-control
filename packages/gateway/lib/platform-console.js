@@ -125,7 +125,7 @@ export function page(title, content, context, current, script = '', headingActio
 export function consoleTable(title, headings, records, empty = '暂无记录。', filterLabel) {
     if (!records.length)
         return `<div class="empty"><strong>${escape(title)}</strong><p>${escape(empty)}</p></div>`;
-    const filter = filterLabel ? `<div class="table-tools" hidden><label>${escape(filterLabel)}<span class="search-field">${icon('search')}<input type="search" autocomplete="off"></span></label><span role="status"></span></div>` : '';
+    const filter = filterLabel ? `<div class="table-tools" hidden><span class="search-field">${icon('search')}<input type="search" aria-label="${escape(filterLabel)}" placeholder="${escape(filterLabel)}" autocomplete="off"></span><span role="status"></span></div>` : '';
     return `<div class="table-card"${filterLabel ? ' data-table-filter' : ''}>
     <div class="table-heading"><h3>${escape(title)}</h3>${filter}</div>
     <div class="frame" role="region" aria-label="${escape(title)}" tabindex="0"><table><thead><tr>${headings.map(label => `<th scope="col">${escape(label)}</th>`).join('')}</tr></thead><tbody>${records.map(record => `<tr>${record.map(cell => `<td>${cell}</td>`).join('')}</tr>`).join('')}</tbody></table></div>

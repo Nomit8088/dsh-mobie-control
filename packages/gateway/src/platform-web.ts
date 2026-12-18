@@ -54,7 +54,7 @@ const reviewDetail = /^\/console\/(devices|instances)\/([A-Za-z0-9_-]+)\/review\
 const entityReceiptDetail = /^\/console\/(users|devices|instances)\/([A-Za-z0-9_-]+)\/receipt\/(op_[A-Za-z0-9_-]{22})$/;
 const sectionReceiptDetail = /^\/console(?:\/(devices))?\/receipt\/(op_[A-Za-z0-9_-]{22})$/;
 const nasSavedPage = /^\/console\/nas\/saved$/;
-const botsRouteDetail = /^\/console\/bots(?:\/(saved|saved-first))?$/;
+const botsRouteDetail = /^\/console\/bots(?:\/(saved|saved-first)|\/list\/(all|acc_[A-Za-z0-9_-]{22}|bn_[a-f0-9]{32})\/([1-9]\d{0,7}))?$/;
 const botAccountApiPath = /^\/api\/v1\/admin\/bot-accounts\/(acc_[A-Za-z0-9_-]{22})$/;
 const relationshipDetail = /^\/console\/relationships(?:\/(acc_[A-Za-z0-9_-]{22})(?:\/(saved|bot-saved|bot-saved-first|review-unchanged|op_[A-Za-z0-9_-]{22}))?)?$/;
 const webhookEditPage = /^\/me\/webhooks\/(wh_[A-Za-z0-9_-]{22})$/;
@@ -72,6 +72,7 @@ function parseConsoleReturnTo(value: unknown): { base: string; hash: string } | 
     || base === CONSOLE_ROUTES.devices
     || base === CONSOLE_ROUTES.nas
     || base === CONSOLE_ROUTES.bots
+    || (base.startsWith('/console/bots/list/') && botsRouteDetail.test(base))
     || /^\/console\/users\/acc_[A-Za-z0-9_-]{22}$/.test(base)
     || /^\/console\/devices\/reg_[A-Za-z0-9_-]{22}$/.test(base)
     || /^\/console\/instances\/h_[0-9a-f]{32}(?:\/members)?$/.test(base)
@@ -329,7 +330,7 @@ export class PlatformWeb {
         const stats = new Map<string, AccountDirectoryStats>(directory.map(acc => [acc.accountId, {
           phones: phones.filter(p => p.accountId === acc.accountId && p.status !== 'revoked').length,
           hosts: hosts.filter(({ host }) => host.exclusiveOwnerAccountId === acc.accountId).length,
-          bots: this.bots.accountBotView(acc.accountId, now).used,
+          bots: this.bots.accountBotSummary(acc.accountId, now).used,
         }]));
         return consoleUsers(context, directory, undefined, stats);
       }
@@ -339,9 +340,10 @@ export class PlatformWeb {
         const botNodes = this.bots.consoleBotNodes(accountId, now);
         const accountSummaries = directory.map(account => ({
           account,
-          view: this.bots.accountBotView(account.accountId, now),
+          view: this.bots.accountBotSummary(account.accountId, now),
         }));
-        const userBots = this.bots.allUserBots(accountId);
+        const scope = botsMatch?.[2];
+        const userBots = this.bots.userBotPage(accountId, Number(botsMatch?.[3] ?? 1), scope === 'all' ? undefined : scope);
         const savedTag = botsMatch?.[1];
         const savedNotice = savedTag === 'saved-first' ? 'saved-first' : savedTag === 'saved' ? 'saved' : undefined;
         return consoleBots(context, botNodes, accountSummaries, userBots, {

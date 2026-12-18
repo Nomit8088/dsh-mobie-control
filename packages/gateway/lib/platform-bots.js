@@ -1061,7 +1061,7 @@ export class PlatformBots {
         } : null;
         return { schemaVersion: 1, creation, bots: this.personalRows(accountId).map(row => this.personalItem(row)) };
     }
-    accountBotView(accountId, now) {
+    accountBotSummary(accountId, now) {
         const account = this.account(accountId);
         const policyRow = this.accountPolicyRow(accountId);
         const rawPolicy = policyRow ? this.parseAccountPolicyRow(policyRow) : null;
@@ -1081,6 +1081,9 @@ export class PlatformBots {
             activeSchedules: usageRow.active_schedules,
             updatedAt: usageRow.updated_at,
         } : null;
+        return { policy, used: this.personalCount(accountId), dayKey, usageToday };
+    }
+    accountBotView(accountId, now) {
         const allNodes = this.all('SELECT * FROM platform_bot_nodes ORDER BY coalesce(display_alias,display_name), node_id');
         const nodeNameById = new Map(allNodes.map(n => [n.node_id, n.display_alias ?? n.display_name]));
         const nodes = allNodes
@@ -1108,15 +1111,22 @@ export class PlatformBots {
             operationId: row.current_operation_id,
             applied: this.get('SELECT status FROM platform_bot_personal_operations WHERE operation_id=?', row.current_operation_id)?.status === 'applied',
         }));
-        return { policy, used: this.personalCount(accountId), dayKey, usageToday, nodes, bots };
+        return { ...this.accountBotSummary(accountId, now), nodes, bots };
     }
-    allUserBots(actorId) {
+    userBotPage(actorId, requestedPage, scope) {
         this.admin(actorId);
+        const pageSize = 25;
+        const column = scope?.startsWith('acc_') ? 'owner_account_id' : 'node_id';
+        const where = `state<>'deleted'${scope ? ` AND ${column}=?` : ''}`;
+        const args = scope ? [scope] : [];
+        const total = this.get(`SELECT count(*) AS total FROM platform_bot_personal_items WHERE ${where}`, ...args).total;
+        const pages = Math.max(1, Math.ceil(total / pageSize));
+        const page = Math.min(requestedPage, pages);
         const nodes = this.all('SELECT * FROM platform_bot_nodes');
         const nodeNameById = new Map(nodes.map(n => [n.node_id, n.display_alias ?? n.display_name]));
-        const rows = this.all(`SELECT * FROM platform_bot_personal_items WHERE state<>'deleted'
-       ORDER BY created_at DESC, bot_id LIMIT 512`);
-        return rows.map(row => ({
+        const rows = this.all(`SELECT * FROM platform_bot_personal_items WHERE ${where}
+       ORDER BY created_at DESC, bot_id LIMIT ? OFFSET ?`, ...args, pageSize, (page - 1) * pageSize);
+        const items = rows.map(row => ({
             nodeId: row.node_id,
             nodeName: nodeNameById.get(row.node_id) ?? row.node_id,
             botId: row.bot_id,
@@ -1129,6 +1139,7 @@ export class PlatformBots {
             operationId: row.current_operation_id,
             applied: this.get('SELECT status FROM platform_bot_personal_operations WHERE operation_id=?', row.current_operation_id)?.status === 'applied',
         }));
+        return { items, total, pages, page, scope };
     }
     setAccountBotPolicy(actorId, accountId, input) {
         requirePlatform(isPlatformAccountId(accountId) &&

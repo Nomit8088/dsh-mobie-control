@@ -359,7 +359,11 @@ test('Schema v11->v19 migration preserves accounts, drops single-key keysets and
 
 test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation, and desensitized FCM+Webhook push', async t => {
   const root = mkdtempSync(join(tmpdir(), 'cetus-bot-control-e2e-'));
-  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  let server;
+  t.after(async () => {
+    await server?.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  });
 
   const dataDir = join(root, 'authority');
   const dbPath = join(dataDir, 'platform.sqlite');
@@ -404,7 +408,7 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
   const baseNow = Date.now();
   let now = baseNow;
   const clock = { wall: () => now, monotonic: () => now - baseNow };
-  const server = await startPlatform({
+  server = await startPlatform({
     dbPath,
     witnessPath,
     origin,
@@ -418,7 +422,6 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
       resolveUrl: async () => ['93.184.216.34'],
     },
   });
-  t.after(() => server.close());
 
   // Activate admin & login web session
   const csrfPre = await sendHttp(server.port, 'GET', '/api/v1/auth/web-csrf');
@@ -708,6 +711,16 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
   });
   assert.equal(createBotRes.status, 200, createBotRes.text);
   const botId = createBotRes.json.botId;
+
+  const list = (scope, session = adminWeb) => sendHttp(server.port, 'GET', `/console/bots/list/${scope}/1`, undefined, { Cookie: session.cookie });
+  assert.ok(botsCatalogPage.text.includes(`/console/bots/list/${alice.accountId}/1#tab-bots`));
+  assert.match((await list(alice.accountId)).text, /Research Bot/);
+  assert.match((await list(nodeId)).text, /Research Bot/);
+  const other = await list(bob.accountId);
+  assert.equal(other.status, 200);
+  assert.doesNotMatch(other.text, /Research Bot/);
+  const ordinary = await loginWebAdmin(server.port, 'bob', 'BobPass123!');
+  assert.equal((await list(alice.accountId, ordinary)).status, 403);
 
   const syncRes = await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, {
     nodeId,
@@ -1114,7 +1127,11 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
 
 test('Schema v16->v17 drops legacy Gateway connector tables and keeps connectors permission toggle', async t => {
   const root = mkdtempSync(join(tmpdir(), 'cetus-v17-drop-connectors-'));
-  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  let server;
+  t.after(async () => {
+    await server?.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  });
   const dbPath = join(root, 'authority', 'platform.sqlite');
   const witnessPath = join(root, 'witness', 'platform.sqlite');
   const signingKey = pemKey(generateKeyPairSync('ed25519'));
@@ -1134,8 +1151,7 @@ test('Schema v16->v17 drops legacy Gateway connector tables and keeps connectors
     rawDb.close();
   }
 
-  const server = await startPlatform({ dbPath, witnessPath, origin, signingKey, port: 0, trustPlannerIntervalMs: 0 });
-  t.after(() => server.close());
+  server = await startPlatform({ dbPath, witnessPath, origin, signingKey, port: 0, trustPlannerIntervalMs: 0 });
 
   for (const [method, path, expectedStatus] of [
     ['GET', '/api/v1/connectors/github/callback?state=x&code=y', 400],
@@ -1157,7 +1173,11 @@ test('Schema v16->v17 drops legacy Gateway connector tables and keeps connectors
 
 test('personal Bot creation: eligibility, signed node apply, owner-only access, quota, disable, and replay', async t => {
   const root = mkdtempSync(join(tmpdir(), 'cetus-personal-bots-'));
-  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  let server;
+  t.after(async () => {
+    await server?.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  });
   const dataDir = join(root, 'authority');
   const witnessPath = join(root, 'witness', 'witness.sqlite');
   const signingKeyPair = generateKeyPairSync('ed25519');
@@ -1171,11 +1191,10 @@ test('personal Bot creation: eligibility, signed node apply, owner-only access, 
   const { token: adminToken } = JSON.parse(boot.stdout);
   const baseNow = Date.now();
   let now = baseNow;
-  const server = await startPlatform({
+  server = await startPlatform({
     dbPath: join(dataDir, 'platform.sqlite'), witnessPath, origin, signingKey: pemKey(signingKeyPair), port: 0,
     clock: { wall: () => now, monotonic: () => now - baseNow },
   });
-  t.after(() => server.close());
 
   const csrfPre = await sendHttp(server.port, 'GET', '/api/v1/auth/web-csrf');
   await sendHttp(server.port, 'POST', '/api/v1/auth/activate', { token: adminToken, password: 'AdminPassword123!' }, {

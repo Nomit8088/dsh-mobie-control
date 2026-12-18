@@ -1,4 +1,4 @@
-export declare const GATEWAY_VERSION = "0.1.0";
+export declare const GATEWAY_VERSION = "0.2.0";
 export interface GatewayConfig {
     port?: number;
     host?: string;

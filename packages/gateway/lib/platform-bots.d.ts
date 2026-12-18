@@ -232,8 +232,27 @@ export declare class PlatformBots {
     private personalNodeAvailable;
     private personalNodeHasCapacity;
     personalAppDirectory(accountId: string, now: number): BotPersonalAppDirectory;
+    accountBotSummary(accountId: string, now: number): Omit<AccountBotManagementView, 'nodes' | 'bots'>;
     accountBotView(accountId: string, now: number): AccountBotManagementView;
-    allUserBots(actorId: string): AccountBotItemView[];
+    userBotPage(actorId: string, requestedPage: number, scope?: string): {
+        items: {
+            nodeId: string;
+            nodeName: string;
+            botId: string;
+            ownerAccountId: string;
+            displayName: string;
+            avatar: "whale:slate" | "whale:blue" | "whale:teal" | "whale:amber" | "whale:rose" | "whale:violet" | "wave:slate" | "wave:blue" | "wave:teal" | "wave:amber" | "wave:rose" | "wave:violet" | "star:slate" | "star:blue" | "star:teal" | "star:amber" | "star:rose" | "star:violet" | "moon:slate" | "moon:blue" | "moon:teal" | "moon:amber" | "moon:rose" | "moon:violet" | "leaf:slate" | "leaf:blue" | "leaf:teal" | "leaf:amber" | "leaf:rose" | "leaf:violet" | "spark:slate" | "spark:blue" | "spark:teal" | "spark:amber" | "spark:rose" | "spark:violet" | "bun:slate" | "bun:blue" | "bun:teal" | "bun:amber" | "bun:rose" | "bun:violet" | "relay:slate" | "relay:blue" | "relay:teal" | "relay:amber" | "relay:rose" | "relay:violet" | "penguin:slate" | "penguin:blue" | "penguin:teal" | "penguin:amber" | "penguin:rose" | "penguin:violet" | "nailoong:slate" | "nailoong:blue" | "nailoong:teal" | "nailoong:amber" | "nailoong:rose" | "nailoong:violet" | "gemini:slate" | "gemini:blue" | "gemini:teal" | "gemini:amber" | "gemini:rose" | "gemini:violet" | "grok:slate" | "grok:blue" | "grok:teal" | "grok:amber" | "grok:rose" | "grok:violet" | "kit-t:slate" | "kit-t:blue" | "kit-t:teal" | "kit-t:amber" | "kit-t:rose" | "kit-t:violet";
+            state: "ready" | "failed" | "disabled" | "preparing" | "deleting" | "deleted";
+            createdAt: number;
+            revision: number;
+            operationId: string;
+            applied: boolean;
+        }[];
+        total: number;
+        pages: number;
+        page: number;
+        scope: string | undefined;
+    };
     setAccountBotPolicy(actorId: string, accountId: string, input: SetAccountBotPolicyInput): {
         policy: AccountBotPolicySettings;
         isFirstEnableForAccount: boolean;
