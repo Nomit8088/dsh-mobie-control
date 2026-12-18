@@ -69,7 +69,9 @@ function fixture(t, library = true) {
       subjectEpochs: [], revokedLoginSessions: [], fixedOwnerDomainId: sha256(hostId) };
     db.prepare('INSERT INTO platform_control_hosts(host_id,entity) VALUES (?,?)').run(hostId, JSON.stringify({ approval: 'approved', status: 'enabled',
       hostKeyFingerprint: sha256(hostId), mode, exclusiveOwnerAccountId: mode === 'exclusive' ? accountId : null, pendingModeOperationId: null, hostEpoch: 1,
-      desiredRevision: 1, appliedRevision: 1, policyExpiresAt: expiresAt }));
+      schemaVersion: 1, hostId, publicKey: rawKey(generateKeyPairSync('ed25519').publicKey), displayName: 'Laptop', description: '',
+      osVersion: 'fixture', dshVersion: 'fixture', bridgeVersion: 'fixture', createdAt: f.now, updatedAt: f.now,
+      desiredRevision: 1, appliedRevision: 1, policyIssuedAt: f.now, policyExpiresAt: expiresAt }));
     db.prepare('INSERT INTO platform_fixed_claims VALUES (?,?,?,?,?,1)').run(sha256(hostId), hostId, accountId, hostId, accountId);
     db.prepare('INSERT INTO platform_control_members VALUES (?,?,?)').run(hostId, accountId, JSON.stringify(member));
     db.prepare('INSERT INTO platform_control_policies VALUES (?,1,?)').run(hostId, JSON.stringify(policy));
@@ -579,6 +581,9 @@ test('HTTPS switch on: library channel always echoes, other skill channels echo 
 
 test('Chromium library console hides multi-user controls and changes kind, resolves a conflict, rolls back, deletes and restores', async t => {
   const f = fixture(t), { alice, store } = f;
+  const alias = store.db.prepare('UPDATE platform_control_hosts SET display_alias=? WHERE host_id=?');
+  alias.run('工作电脑 <A>', f.hostA.targetId);
+  alias.run('其他账号电脑', f.hostC.targetId);
   const first = await f.upload(f.hostA, { slug: 'notes', body: '# Notes\n\nSynthetic notes.\n' });
   await f.apply(f.hostA);
   const second = await f.upload(f.hostA, { slug: 'notes', skillId: first.skillId, baseReleaseId: first.releaseId, version: '2.0.0', body: 'Version two' });
@@ -624,7 +629,10 @@ test('Chromium library console hides multi-user controls and changes kind, resol
     assert.ok(!text.includes(hidden), hidden);
   }
   assert.equal(await page.locator('#ownership').count(), 0);
-  for (const shown of ['种类 · 仅电脑', '当前版本 2.0.0', '电脑 ' + f.hostA.targetId, '冲突 · 本机版 2.1.0', '已装版本 2.0.0']) assert.ok(text.includes(shown), shown);
+  for (const shown of ['种类 · 仅电脑', '当前版本 2.0.0', '工作电脑 <A>', 'Laptop', '冲突 · 本机版 2.1.0', '已装版本 2.0.0',
+    '与当前版一致', '目标版本 2.0.0', '无安装记录', '电脑安装情况 · 3 台']) assert.ok(text.includes(shown), shown);
+  assert.ok(!(await page.content()).includes('其他账号电脑'));
+  assert.equal(await page.getByRole('link', { name: /工作电脑/ }).getAttribute('href'), '/console/instances/' + f.hostA.targetId);
   // Conflict: keep the Gateway version. The local copy stays retrievable as a rejected candidate.
   await click('预览保留 Gateway 版');
   await page.locator('#preview').getByText('三方核对').waitFor();
@@ -633,7 +641,11 @@ test('Chromium library console hides multi-user controls and changes kind, resol
   assert.equal(await page.getByText('冲突 · 本机版').count(), 0);
   // Kind: Bot starts, computer runs. Choose the Bot and space, preview, confirm. No new version.
   await page.getByText('修改种类', { exact: true }).click();
+  await page.getByText('普通跨电脑同步').waitFor();
+  await page.getByLabel('种类').selectOption('bot');
+  await page.getByText('在自己的节点上直接运行').waitFor();
   await page.getByLabel('种类').selectOption('dispatch');
+  await page.getByText('由电脑上的 DSH 执行').waitFor();
   await click('添加 Bot');
   await page.getByLabel('节点 ID').fill(f.nodeTarget.targetId);
   await page.getByLabel('Bot ID').fill(f.nodeTarget.botId);

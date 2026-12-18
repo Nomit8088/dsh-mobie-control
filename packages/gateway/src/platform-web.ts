@@ -827,7 +827,11 @@ export class PlatformWeb {
       if (path === environmentPage) renderEnvironmentPage(res, context);
       else if (webhookPage) htmlResponse(res, 200, this.renderWebhooksPage(context, webhookEdit?.[1]));
       else if (path === PLATFORM_WEB_WEBHOOKS_PATH) jsonResponse(res, 200, this.webhooks.list(accountId));
-      else if (path === CONSOLE_ROUTES.skills) htmlResponse(res, 200, consoleSkills(context, this.skillLibrary));
+      else if (path === CONSOLE_ROUTES.skills) {
+        const names = this.skillLibrary ? this.store.transaction(now => Object.fromEntries(
+          this.control.consoleHosts(accountId, now).map(view => [view.host.hostId, view.displayName]))) : undefined;
+        htmlResponse(res, 200, consoleSkills(context, this.skillLibrary, names));
+      }
       else if (path === CONSOLE_ROUTES.trust) {
         requirePlatform(this.trust, 'resource/not-found');
         htmlResponse(res, 200, consoleTrust(context, this.trust.status()));
