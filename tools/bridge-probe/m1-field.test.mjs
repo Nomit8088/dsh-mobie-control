@@ -9,7 +9,7 @@ import { inspect } from './m1-field.mjs';
 const hash = value => createHash('sha256').update(value).digest('hex');
 const root = mkdtempSync(join(tmpdir(), 'm1-field-'));
 const bridgeRoot = join(root, 'bridge');
-const runningVersion = '0.3.0-rc.3';
+const runningVersion = '0.3.0-rc.4';
 mkdirSync(join(bridgeRoot, 'lib'), { recursive: true });
 writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: runningVersion }));
 writeFileSync(join(bridgeRoot, 'package.json'), JSON.stringify({ name: '@dsh-mobile/bridge', engines: { dsh: runningVersion } }));

@@ -35,7 +35,7 @@ pnpm test:bridge:probe
 pnpm test:protocol
 ```
 
-`build:bridge` 先构建共享 protocol，再生成 Bridge `lib`、类型声明及编译后的相对导入。发行包另包含 [Web 客户端](../../packages/dsh-mobile-bridge/client/index.js)和 [Cordis 补丁](../../packages/dsh-mobile-bridge/cordis.patch.yml)。构建后要在目标 DSH profile 重新加载插件。包的 DSH engines 范围为 `0.3.0-rc.3`（精确预发行版，Node `^24.22.3 || >=26.13.1`），宿主可选接口的证据与适用版本见[宿主实现事实](../shared/implementation-facts.md)。
+`build:bridge` 先构建共享 protocol，再生成 Bridge `lib`、类型声明及编译后的相对导入。发行包另包含 [Web 客户端](../../packages/dsh-mobile-bridge/client/index.js)和 [Cordis 补丁](../../packages/dsh-mobile-bridge/cordis.patch.yml)。构建后要在目标 DSH profile 重新加载插件。包的 DSH engines 范围为 `0.3.0-rc.4`（精确预发行版，Node `^24.22.3 || >=26.13.1`），宿主可选接口的证据与适用版本见[宿主实现事实](../shared/implementation-facts.md)。
 
 `/compact` 单独使用 120 秒宿主执行时限。引用候选按需调用宿主的 `fileReferences` 和 `sessionReferenceResolver`。回合 diff 使用 `workspaceChanges` 按持久会话事件的序号查询宿主暂存的比较结果。宿主重启或释放会话后，原事件可能仍可读取，但快照不再可用。协商和权限范围见[业务协议](../shared/protocol.md)及[安全模型](../shared/security.md)。
 
@@ -279,7 +279,7 @@ Handler 接收 actionId、校验后的 values 与 `{sessionId, deviceId, signal}
 
 仓库键必须等于去凭据远端的 `environmentRepoKey`，远端只接受 ssh、https、http、git 和 scp 写法，不得含密码、查询串或片段。工具和解释器的真实路径不得位于任一根之内，预览只比对摘要、不运行它们。`stage` 工具在执行时复制到 `<根>/.cetus-setup/tools/<名称>-<版本>/`。目标路径逐段 `lstat`，链接、跨卷、非空目录、同名换源和已有 `.venv` 都阻断。工作区注册以宿主注册表为准，没有注册能力时显示人工项。
 
-[执行器](../../packages/dsh-mobile-bridge/src/environment-setup-executor.ts)、[本机回执](../../packages/dsh-mobile-bridge/src/environment-setup-journal.ts)和[受限工具箱](../../packages/dsh-mobile-bridge/src/environment-setup-toolbox.ts)只在测试中注入假工具运行。回执按 run 原子写入 `<目录>/<runId>.json`，每步先记意图、再记结果，并保存本 run 创建资源的身份与树摘要。工具箱只用 `execFile` 固定参数、隔离环境变量和超时，Git 禁用钩子、限制协议，认证失败转为等待登录，只有本人在管理台点击继续后才重做该步。每个 run 使用回执目录下的私有 HOME，结束时仅清理空目录。占用接口 `SetupOccupancy` 由 P8 预留 `acquire` 和可选 `peek`，尚未接入 P5 占用库（适配器只在测试注入，生产仍是 `unknownOccupancy`）。[协议](../shared/protocol.md#环境初始化) · [演示](../../tools/environment-setup/README.md)
+[执行器](../../packages/dsh-mobile-bridge/src/environment-setup-executor.ts)、[本机回执](../../packages/dsh-mobile-bridge/src/environment-setup-journal.ts)和[受限工具箱](../../packages/dsh-mobile-bridge/src/environment-setup-toolbox.ts)只在测试中注入假工具运行。回执按 run 原子写入 `<目录>/<runId>.json`，每步先记意图、再记结果，并保存本 run 创建资源的身份与树摘要。工具箱只用 `execFile` 固定参数、隔离环境变量和超时，Git 禁用钩子、限制协议，认证失败转为等待登录，只有本人在管理台点击继续后才重做该步。每个 run 使用回执目录下的私有 HOME，结束时仅清理空目录。[占用适配器](../../packages/dsh-mobile-bridge/src/environment-setup-occupancy.ts)在隔离测试中将 `SetupOccupancy` 接入 P5 `TaskResourceClaims` 账本。生产 Bridge 仍使用 `unknownOccupancy`，占用未知时阻断执行。[协议](../shared/protocol.md#环境初始化) · [演示](../../tools/environment-setup/README.md)
 
 **本机核实与封存。** 隔离宿主将本机终端的 `readline/promises` 接口作为 `dialog` 调用 `inspectSetupOnHost(channel, deps, runId, revision, dialog)`。直接回车只读退出，输入完整运行号才请求封存并上报，仍须单独在管理台结清。内部用本人管理台的运行号调用 [recoverSetupDelivery](../../packages/dsh-mobile-bridge/src/environment-setup-verification.ts)，得到仅供核实的计划。调用 `verifySetupRunLocal(plan, deps, revision)` 进行只读核对。`localOwner` 必须验证本机本人，`inspectExecutor` 必须覆盖原执行者和孤儿后代，`occupancy.peek` 必须检查包括本 run 在内的全部相关占用。缺失日志、卷或进程证明、映射变化、外部修改或剩余占用均须保留。本人再次确认后调用 [sealAndReportSetup](../../packages/dsh-mobile-bridge/src/platform-environment-setup.ts)，在原锁下复核、永久封存旧 run、签名上报。网络失败也保留封存，刷新修订后从头核实。仅验证 API 和合成宿主，未安装终端工具。
 

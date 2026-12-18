@@ -98,10 +98,11 @@ test("dirty entries are dropped without taking the good rows down", () => {
   assert.deepEqual(view.items.map((item) => item.id).sort(), ["good", "whitespace-id"]);
 });
 
-test("non-text content blocks never invent text", () => {
+test("attachment-only messages retain a label, mixed content stays non-editable and reasoning stays hidden", () => {
   const view = parseInboxProjection({
     "next-turn": [
       { id: "img", role: "user", content: [{ type: "image", attachment: { id: "a1" } }], source: { kind: "user" } },
+      { id: "file", role: "user", content: [{ type: "text", text: "看看" }, { type: "file", attachment: { name: "notes.md", path: "/private" } }] },
       { id: "reason", role: "user", content: [{ type: "reasoning", text: "思考" }], source: { kind: "user" } },
       { id: "mixed", role: "user", content: [{ type: "reasoning", text: "思考" }, { type: "text", text: "真正的文本" }], source: { kind: "user" } },
       { id: "weird", role: "user", content: [{ type: "text", text: 42 }, { type: "text" }, null], source: { kind: "user" } },
@@ -109,8 +110,11 @@ test("non-text content blocks never invent text", () => {
     "next-step": [],
   });
   assert.equal(view.status, "ready");
-  // Only the one block that is genuinely `{type:'text', text:string}` survives.
-  assert.deepEqual(view.items, [{ id: "mixed", text: "真正的文本", target: "next-turn" }]);
+  assert.deepEqual(view.items, [
+    { id: "img", text: "[图片] 图片", target: "next-turn" },
+    { id: "file", text: "[文件] notes.md\n看看", target: "next-turn" },
+    { id: "mixed", text: "真正的文本", target: "next-turn" },
+  ]);
 });
 
 test("multiple text blocks join in order and trim each part", () => {

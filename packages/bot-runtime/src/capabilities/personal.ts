@@ -8,6 +8,10 @@ import { redactDshText, type BotDshDispatch } from '../dsh-dispatch.ts';
 
 const hostId = z.string().regex(/^h_[a-f0-9]{32}$/u);
 const id = z.string().regex(/^[\w.:@+-]{1,256}$/u);
+function versions(text:string|undefined) {
+  if (typeof text !== 'string') return new Set<string>();
+  return new Set(Array.from(text.matchAll(/(?<![\d.])v?(\d+\.\d+)(?:\.(?:\d+|x))?(?!\d|\.\d)/giu), match=>match[1]!));
+}
 const inputSchema = z.discriminatedUnion('action', [
   z.strictObject({action:z.literal('inspect'),hostId}),
   z.strictObject({action:z.literal('sessions'),hostId,workspaceId:id}),
@@ -21,10 +25,11 @@ export function personalTool(service:BotDshDispatch, actor:BotSessionActor, sign
   original:{text:string;turnId:string;ledger:BotLedger}, receipt:(r:BotDshDispatchReceipt)=>void) {
   const {botId,accountId} = actor;
   const {text,turnId,ledger} = original;
+  const requested = versions(text);
   const intent = taskHash(['personal',accountId,botId,turnId]);
   type Workspace = {workspaceId:string;title:string};
   type Session = {sessionId:string;workspaceId:string;status:string;title:string};
-  const inspected = new Map<string,{epoch:string;workspaces:Workspace[];sessions:Map<string,Session[]>}>();
+  const inspected = new Map<string,{epoch:string;workspaces:Workspace[];sessions:Map<string,{sessions:Session[];hasMore:boolean}>}>();
   const deny = () => new BotError('dsh/target-changed');
   return createTool({id:'bot_dsh_personal',requireApproval:false,inputSchema,
     description: `For personal DSH work requested by the current user only. Read list_hosts first. Inspect authorized hosts and sessions before routing. Respect explicit machine, project, version and session, then continuity and verified context. Ask about ambiguity. Use the default workspace for general work. For new tasks open a new session. For continuation use the one matching existing session. Register or create only the requested project. Prefer a standalone worktree for parallel writes. Never switch hosts on failure. Route sends only this user's original message once. Report queued separately from delivered and finished. Do not retry unknown outcomes.`,
@@ -55,14 +60,27 @@ export function personalTool(service:BotDshDispatch, actor:BotSessionActor, sign
       const current = await service.read(actor,{action:'list_sessions',hostId,workspaceId},signal) as {sessions:Session[];hasMore:boolean};
       if (current.sessions.some(s=>s.workspaceId!==workspaceId)) throw deny();
       if (args.action==='sessions') {
-        host.sessions.set(workspaceId,current.sessions);
-        return current;
+        host.sessions.set(workspaceId,current);
+        return {...current,requestedVersions:[...requested]};
       }
       const previous = host.sessions.get(workspaceId);
       const fresh = args.choice==='new_task' || args.choice==='explicit_new';
-      if (!previous || fresh === !!args.sessionId || (args.choice==='only_match' && (current.hasMore || current.sessions.length!==1))
-        || (!fresh && ![previous,current.sessions].every(list=>list.some(s=>s.sessionId===args.sessionId)))
-        || (!args.choice.startsWith('explicit_') && JSON.stringify(previous)!==JSON.stringify(current.sessions))) throw deny();
+      if (!previous || fresh === !!args.sessionId || (!args.choice.startsWith('explicit_')
+        && (previous.hasMore || current.hasMore || JSON.stringify(previous.sessions)!==JSON.stringify(current.sessions)))) throw deny();
+      const selected = current.sessions.find(s=>s.sessionId===args.sessionId);
+      if (!fresh && (!selected || !previous.sessions.some(s=>s.sessionId===selected.sessionId && s.title===selected.title))) throw deny();
+      const {workspaces} = await service.read(actor,{action:'list_workspaces',hostId},signal) as {workspaces:Workspace[]};
+      if (!workspaces.some(w=>w.workspaceId===workspaceId && w.title===workspace.title)) throw deny();
+      const matches = (title:string) => {
+        const labels = versions(title);
+        return !requested.size || !labels.size || (labels.size===1 && requested.has([...labels][0]!));
+      };
+      if (requested.size>1 || !matches(workspace.title) || (selected && !matches(selected.title))) throw deny();
+      if (requested.size && !versions(workspace.title).size && (!selected || !versions(selected.title).size)) throw deny();
+      if (args.choice==='only_match') {
+        const candidates = current.sessions.filter(s=>matches(s.title));
+        if (candidates.length!==1 || candidates[0]?.sessionId!==args.sessionId) throw deny();
+      }
       if (!parsePersonalRequest({action:'enqueue',hostId,sessionId:'check',id:intent,text})) throw new BotError('protocol/args-invalid');
       if (epoch !== service.personalEpoch(actor,hostId)) throw deny();
       const destination = taskHash([epoch,workspaceId,args.sessionId ?? null]);

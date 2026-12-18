@@ -18,8 +18,7 @@ export function matchesTaskInput(message, requestId, textDigest, files = []) {
                 && part.attachment.bytes === file.bytes;
         });
 }
-/** A claim by itself is not a recording. Only a unique queue → claim → user/message chain can finish. */
-export function traceTaskInput(events, requestId, textDigest, inherited = 0, files = []) {
+export function traceTaskInput(events, requestId, textDigest, inherited = 0, files = [], channel = 'task') {
     const invalid = { status: "corrupted" };
     if (!requestId || !Number.isSafeInteger(inherited) || inherited < 0 || inherited > events.length)
         return invalid;
@@ -30,6 +29,7 @@ export function traceTaskInput(events, requestId, textDigest, inherited = 0, fil
     let openTurn = null;
     let target;
     let turnId;
+    let enteredStep = false;
     let recorded;
     let ended;
     for (let seq = 0; seq < events.length; seq++) {
@@ -45,7 +45,11 @@ export function traceTaskInput(events, requestId, textDigest, inherited = 0, fil
                 return invalid;
             lastTurn = turn;
             claimedNextTurn = false;
+            enteredStep = false;
             openTurn = turn;
+        }
+        else if (type === 'step/start') {
+            enteredStep = true;
         }
         else if (type === "agent/inbox/spliced") {
             const { target: lane, start, inserted, outcome } = data;
@@ -71,9 +75,20 @@ export function traceTaskInput(events, requestId, textDigest, inherited = 0, fil
             }
             let index = start;
             for (const message of inserted) {
-                if (typeof message?.id !== "string" || !message.id || message.id === target?.messageId)
+                if (typeof message?.id !== "string" || !message.id)
                     return invalid;
-                if (message.source?.rpcId === requestId) {
+                if (message.id === target?.messageId) {
+                    // ReactLoopInbox.returnClaims prepends the unopened batch just before the failed turn closes.
+                    const next = events[seq + 1];
+                    const kind = next?.data?.reason?.kind;
+                    if (channel !== 'personal' || openTurn === null || turnId !== String(openTurn) || enteredStep || ended
+                        || recorded !== undefined || lane !== 'next-turn' || start !== 0 || count
+                        || next?.type !== 'turn/end' || next.data.turn !== openTurn || (kind !== 'aborted' && kind !== 'error')
+                        || !matchesTaskInput(message, requestId, textDigest, files))
+                        return invalid;
+                    turnId = undefined;
+                }
+                else if (message.source?.rpcId === requestId) {
                     if (seq < inherited || target || ids.has(message.id) || lane !== "next-turn"
                         || !matchesTaskInput(message, requestId, textDigest, files))
                         return invalid;
@@ -98,7 +113,8 @@ export function traceTaskInput(events, requestId, textDigest, inherited = 0, fil
                 return invalid;
             if (target && String(openTurn) === turnId) {
                 const kind = data.reason?.kind;
-                if (recorded === undefined || typeof kind !== "string" || !["completed", "aborted", "error", "blocked", "interrupted"].includes(kind))
+                if (recorded === undefined || typeof kind !== "string" || (!["completed", "aborted", "error", "blocked", "interrupted"].includes(kind)
+                    && !(channel === 'personal' && kind === 'max-tokens')))
                     return invalid;
                 ended = { ...target, turnId, sourceSeq: seq, status: kind === "completed" ? "completed" : kind === "aborted" ? "cancelled" : "failed" };
             }
@@ -109,6 +125,10 @@ export function traceTaskInput(events, requestId, textDigest, inherited = 0, fil
         return { status: "missing", openTurn };
     if (ended)
         return { ...ended, openTurn };
+    // preStep and prepareRequest await plugins before the first user/message is recorded.
+    if (channel === 'personal' && turnId !== undefined && String(openTurn) === turnId && recorded === undefined) {
+        return { status: 'claimed' };
+    }
     if (turnId !== undefined)
         return recorded === undefined ? invalid : { ...target, status: "running", turnId, sourceSeq: recorded, openTurn };
     const inboxIndex = lanes["next-turn"].indexOf(target.messageId);

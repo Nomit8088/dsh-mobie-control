@@ -1,7 +1,7 @@
 /**
  * Automatic stops freeze the root and remove only known Bot input. Neither session-level
  * cancel API selects an exact turn. Even a live snapshot can lag the owner's next turn.
- * - Targets DSH 0.3.0-rc.3 through Cordis services. The session store now lives in
+ * - Targets DSH 0.3.0-rc.4 through Cordis services. The session store now lives in
  *   dsh-session-store. Structural fixtures from 0.2.2-rc.4 remain regression cases.
  * - Single-user full native capability model (D7/D8): skills are governed
  *   uniformly by Gateway skill sync, and Bot-dispatched sessions retain full

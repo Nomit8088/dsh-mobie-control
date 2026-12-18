@@ -158,7 +158,10 @@ function botDshHistory(records) {
         const event = data;
         const turn = typeof event.turn === "number" ? event.turn : undefined;
         if (type === "turn/start" || type === "turn/end") {
-            return [{ type: "event", event: { type, seq, time, data: { turn, reason: typeof event.reason === "string" ? event.reason : undefined } } }];
+            const kind = event.reason?.kind;
+            const reason = typeof event.reason === 'string' ? event.reason : typeof kind === 'string'
+                && ['completed', 'aborted', 'error', 'blocked', 'interrupted', 'max-tokens', 'forked'].includes(kind) ? kind : undefined;
+            return [{ type: "event", event: { type, seq, time, data: { turn, reason } } }];
         }
         const user = type === "user/message";
         if (!user && type !== "assistant/message")
@@ -1535,6 +1538,8 @@ export class Bridge {
                     return host.control(identity, grant, request, {
                         sessions, controller: this.ctx.sessionController, workspaces: this.requireWorkspaces(), authorize,
                         agent: id => this.optionalService('agents')?.get(id),
+                        agents: () => this.optionalService('agents')?.list?.() ?? [],
+                        jobs: id => this.optionalService('jobs')?.list(id),
                         pending: id => this.requirePending().botSnapshot().items.some(item => item.sessionId === id),
                         flush: session => this.optionalService('sessions')?.flush?.(session),
                         approval: session => {

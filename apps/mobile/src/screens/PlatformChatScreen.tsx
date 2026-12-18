@@ -1069,10 +1069,12 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const stop = () => run(async () => {
     const latest = business.getSnapshot();
     if (AppState.currentState !== "active" || !latest.history || (supportsFollow && !latest.following)
-      || !isTurnRunning(latest, sessionId) || latest.chat?.turnBoundary?.seq !== boundary?.seq) {
+      || !isTurnRunning(latest, sessionId) || latest.chat?.turnBoundary !== boundary
+      || (!boundary?.running && latest.chat?.streaming?.attemptId !== state.chat?.streaming?.attemptId)
+      || (!supportsFollow && latest.history !== state.history)) {
       return "会话状态已变化，请同步后再确认停止";
     }
-    await business.stopSession();
+    await business.stopSession(() => current() && AppState.currentState === "active");
     return "已请求停止";
   }, "未能确认停止请求");
   const loadOlder = () => run(async () => {
@@ -1468,7 +1470,9 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const updateQueue = async (itemId: string, change: Parameters<PlatformBusinessStore["updateQueue"]>[1]) => {
     try {
       if (change.kind === "steer" && !isTurnRunning(business.getSnapshot(), sessionId)) throw new PlatformBusinessRpcError("session/steer-unavailable");
-      await business.updateQueue(itemId, change);
+      const expected = queue?.status === "ready" && queue.items.find(item => item.id === itemId);
+      if (!expected) throw new PlatformBusinessRpcError("session/queue-item-not-found");
+      await business.updateQueue(itemId, change, expected);
     } catch (error) {
       // Both refusals mean this row is stale (already steered, claimed or
       // removed): re-read the inbox so it can no longer be acted on.

@@ -15,7 +15,7 @@ export function inspect(expected, observed, now = Date.now()) {
   const manifest = JSON.parse(readFileSync(resolve(expected.bridgeRoot, 'package.json'), 'utf8'));
   const entry = realpathSync(resolve(expected.bridgeRoot, 'lib/index.js'));
   const host = JSON.parse(readFileSync(resolve(expected.dshRoot, 'package.json'), 'utf8'));
-  checks.host = host.version === '0.3.0-rc.3' && realpathSync(expected.dshRoot) === realpathSync(observed.dshRoot) && host.name === '@deepseek-ai/dsh' && host.version === manifest.engines.dsh && host.version === observed.runningVersion;
+  checks.host = host.version === '0.3.0-rc.4' && realpathSync(expected.dshRoot) === realpathSync(observed.dshRoot) && host.name === '@deepseek-ai/dsh' && host.version === manifest.engines.dsh && host.version === observed.runningVersion;
   const version = typeof observed.nodeVersion === 'string' && /^(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})$/.exec(observed.nodeVersion);
   const [, major, minor, patch] = version ? version.map(Number) : [];
   checks.node = major === 24 && (minor > 22 || minor === 22 && patch >= 3)

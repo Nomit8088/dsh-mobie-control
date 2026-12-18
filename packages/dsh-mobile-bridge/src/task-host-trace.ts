@@ -26,7 +26,11 @@ export function matchesTaskInput(message: CordisUserMessageLike, requestId: stri
 
 /** A claim by itself is not a recording. Only a unique queue → claim → user/message chain can finish. */
 export function traceTaskInput(events: readonly CordisSessionEventLike[], requestId: string, textDigest: string,
-  inherited = 0, files: readonly ExpectedFile[] = []): CordisEventTrace {
+  inherited?: number, files?: readonly ExpectedFile[]): CordisEventTrace;
+export function traceTaskInput(events: readonly CordisSessionEventLike[], requestId: string, textDigest: string,
+  inherited: number | undefined, files: readonly ExpectedFile[], channel: 'personal'): CordisEventTrace | {status:'claimed'};
+export function traceTaskInput(events: readonly CordisSessionEventLike[], requestId: string, textDigest: string,
+  inherited = 0, files: readonly ExpectedFile[] = [], channel: 'task' | 'personal' = 'task'): CordisEventTrace | {status:'claimed'} {
   const invalid = { status: "corrupted" } as const;
   if (!requestId || !Number.isSafeInteger(inherited) || inherited < 0 || inherited > events.length) return invalid;
   const lanes: Record<"next-turn" | "next-step", string[]> = { "next-turn": [], "next-step": [] };
@@ -36,6 +40,7 @@ export function traceTaskInput(events: readonly CordisSessionEventLike[], reques
   let openTurn: number | null = null;
   let target: { messageId: string; insertSeq: number } | undefined;
   let turnId: string | undefined;
+  let enteredStep = false;
   let recorded: number | undefined;
   let ended: CordisEventTrace | undefined;
   for (let seq = 0; seq < events.length; seq++) {
@@ -48,7 +53,10 @@ export function traceTaskInput(events: readonly CordisSessionEventLike[], reques
       if (openTurn !== null || typeof turn !== "number" || !Number.isSafeInteger(turn) || turn <= lastTurn) return invalid;
       lastTurn = turn;
       claimedNextTurn = false;
+      enteredStep = false;
       openTurn = turn;
+    } else if (type === 'step/start') {
+      enteredStep = true;
     } else if (type === "agent/inbox/spliced") {
       const { target: lane, start, inserted, outcome } = data;
       const count = data.removedCount === undefined ? 0 : data.removedCount;
@@ -68,8 +76,17 @@ export function traceTaskInput(events: readonly CordisSessionEventLike[], reques
       }
       let index = start;
       for (const message of inserted as CordisUserMessageLike[]) {
-        if (typeof message?.id !== "string" || !message.id || message.id === target?.messageId) return invalid;
-        if (message.source?.rpcId === requestId) {
+        if (typeof message?.id !== "string" || !message.id) return invalid;
+        if (message.id === target?.messageId) {
+          // ReactLoopInbox.returnClaims prepends the unopened batch just before the failed turn closes.
+          const next = events[seq + 1];
+          const kind = (next?.data?.reason as {kind?: unknown})?.kind;
+          if (channel !== 'personal' || openTurn === null || turnId !== String(openTurn) || enteredStep || ended
+            || recorded !== undefined || lane !== 'next-turn' || start !== 0 || count
+            || next?.type !== 'turn/end' || next.data.turn !== openTurn || (kind !== 'aborted' && kind !== 'error')
+            || !matchesTaskInput(message, requestId, textDigest, files)) return invalid;
+          turnId = undefined;
+        } else if (message.source?.rpcId === requestId) {
           if (seq < inherited || target || ids.has(message.id) || lane !== "next-turn"
             || !matchesTaskInput(message, requestId, textDigest, files)) return invalid;
           target = { messageId: message.id, insertSeq: seq };
@@ -89,7 +106,8 @@ export function traceTaskInput(events: readonly CordisSessionEventLike[], reques
       if (openTurn === null || data.turn !== openTurn) return invalid;
       if (target && String(openTurn) === turnId) {
         const kind = (data.reason as { kind?: unknown } | undefined)?.kind;
-        if (recorded === undefined || typeof kind !== "string" || !["completed", "aborted", "error", "blocked", "interrupted"].includes(kind)) return invalid;
+        if (recorded === undefined || typeof kind !== "string" || (!["completed", "aborted", "error", "blocked", "interrupted"].includes(kind)
+          && !(channel === 'personal' && kind === 'max-tokens'))) return invalid;
         ended = { ...target, turnId, sourceSeq: seq, status: kind === "completed" ? "completed" : kind === "aborted" ? "cancelled" : "failed" };
       }
       openTurn = null;
@@ -97,6 +115,10 @@ export function traceTaskInput(events: readonly CordisSessionEventLike[], reques
   }
   if (!target) return { status: "missing", openTurn };
   if (ended) return { ...ended, openTurn };
+  // preStep and prepareRequest await plugins before the first user/message is recorded.
+  if (channel === 'personal' && turnId !== undefined && String(openTurn) === turnId && recorded === undefined) {
+    return {status:'claimed'};
+  }
   if (turnId !== undefined) return recorded === undefined ? invalid : { ...target, status: "running", turnId, sourceSeq: recorded, openTurn };
   const inboxIndex = lanes["next-turn"].indexOf(target.messageId);
   return inboxIndex < 0 ? invalid : { ...target, status: "queued", inboxTarget: "next-turn", inboxIndex, sourceSeq: target.insertSeq, openTurn };

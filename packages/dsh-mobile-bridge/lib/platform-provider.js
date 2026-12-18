@@ -14,6 +14,7 @@ import { pathToFileURL } from "node:url";
 import { deriveHostId } from "@dsh-mobile/protocol";
 import z from "@deepseek-ai/schemastery";
 import { ProviderWriterRegistry } from "./platform-writer-registry.js";
+import { supportedDsh } from "./host-version.js";
 export const name = "mobile-platform-provider";
 export const Config = z.object({ runtimeRoot: z.string().required(), root: z.string().required() });
 // The host and its JSONL backend must match the audited release before identity issuance.
@@ -63,7 +64,6 @@ function installedManifest(root, expected) {
         throw new Error("provider: unsupported installed artifact");
     return manifest;
 }
-const supportedDsh = "0.3.0-rc.3";
 const majorOf = (v) => { const m = /^(\d+)\./.exec(v); return m ? Number(m[1]) : Number.NaN; };
 function original(value) {
     return value && typeof value === 'object' ? Reflect.get(value, Symbol.for('cordis.original')) ?? value : value;
@@ -188,7 +188,10 @@ export async function apply(ctx, config) {
             const strictImpl = ctx.reflect._getImpl("sessionPersistence", true);
             if (strictImpl !== existing)
                 throw new Error("provider: existing persistence implementation not strictly visible");
-            if (backend?.name !== "session-persistence-jsonl" || backend?.constructor?.name !== "JsonlSessionPersistence" || typeof backend?.list !== "function") {
+            // rc.4 uses the service key as its name. Check the installed class as well as the owning fiber.
+            const { JsonlSessionPersistence } = await import(__rewriteRelativeImportExtension(pathToFileURL(runtime.entry).href));
+            if (backend?.name !== "sessionPersistence" || !(backend instanceof JsonlSessionPersistence)
+                || typeof backend.list !== "function" || hash(readFileSync(runtime.entry)) !== runtime.backendSha256) {
                 throw new Error("provider: existing persistence backend mismatch");
             }
             if (typeof backend.root !== "string")

@@ -47,10 +47,11 @@ export function SessionQueueDock({ items, busy, canUpdate, canSteer, onSave, onD
   const fonts = useCodexFonts();
   const [expanded, setExpanded] = useState(false);
   const [openId, setOpenId] = useState<string | null>(null);
-  const [edit, setEdit] = useState<string | null>(null);
+  const [edit, setEdit] = useState<{ original: string; value: string } | null>(null);
   // The card follows the live queue: once the host sends or removes the message it closes by itself.
   const opened = items.find((item) => item.id === openId) ?? null;
-  const editing = opened !== null && canUpdate ? edit : null;
+  const editing = opened !== null && canUpdate ? edit?.value ?? null : null;
+  const changed = opened?.text !== edit?.original || !opened?.textOnly;
   const multiple = items.length > 1;
   const open = !multiple || expanded;
   const label = `${items.length} 条待发送`;
@@ -79,7 +80,7 @@ export function SessionQueueDock({ items, busy, canUpdate, canSteer, onSave, onD
         <Text numberOfLines={2} ellipsizeMode="tail"
           style={text(fonts.small, { color: colors.text, flex: 1, lineHeight: Math.round(fonts.small * 1.4) })}>{item.text}</Text>
       </Pressable>
-      {canEdit(item) && <RowButton label="编辑待发送消息" disabled={busy} onPress={() => { setEdit(item.text); setOpenId(item.id); }}>
+      {canEdit(item) && <RowButton label="编辑待发送消息" disabled={busy} onPress={() => { setEdit({ original: item.text, value: item.text }); setOpenId(item.id); }}>
         <PencilIcon size={16} color={colors.textSecondary} />
       </RowButton>}
       {canUpdate && <RowButton label="删除待发送消息" disabled={busy} onPress={() => onDelete(item)}>
@@ -103,13 +104,13 @@ export function SessionQueueDock({ items, busy, canUpdate, canSteer, onSave, onD
           </Text>}
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
             {canUpdate && <ActionButton label="删除" variant="danger" disabled={busy} onPress={() => onDelete(opened)} />}
-            {canEdit(opened) && <ActionButton label="编辑" disabled={busy} onPress={() => setEdit(opened.text)} />}
+            {canEdit(opened) && <ActionButton label="编辑" disabled={busy} onPress={() => setEdit({ original: opened.text, value: opened.text })} />}
             {canSendNow(opened) && <ActionButton label="立即发送" variant="primary" disabled={busy}
               onPress={() => { closeCard(); onSendNow(opened.id); }} />}
           </View>
         </> : <>
           <TextInput accessibilityLabel="编辑待发送消息" value={editing} editable={!busy} multiline autoFocus
-            maxLength={MAX_MESSAGE_LENGTH} onChangeText={setEdit} textAlignVertical="top"
+            maxLength={MAX_MESSAGE_LENGTH} onChangeText={value => edit && setEdit({ ...edit, value })} textAlignVertical="top"
             style={{ color: colors.text, fontSize: fonts.body, minHeight: 140, maxHeight: 280, borderWidth: 1, borderColor: colors.border,
               borderRadius: metrics.radius.card, backgroundColor: colors.bgRow, padding: metrics.space.md }} />
           <Text style={text(fonts.tiny, { color: editing.length >= MAX_MESSAGE_LENGTH ? colors.warn : colors.textSecondary, textAlign: "right" })}>
@@ -117,9 +118,10 @@ export function SessionQueueDock({ items, busy, canUpdate, canSteer, onSave, onD
           </Text>
           <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: metrics.space.sm }}>
             <ActionButton label="取消" disabled={busy} onPress={() => setEdit(null)} />
-            <ActionButton label="保存" variant="primary" disabled={busy || !editing.trim() || editing.length > MAX_MESSAGE_LENGTH}
+            <ActionButton label="保存" variant="primary" disabled={busy || changed || !editing.trim() || editing.length > MAX_MESSAGE_LENGTH}
               onPress={() => onSave(opened.id, editing, closeCard)} />
           </View>
+          {changed && <Text style={text(fonts.small, { color: colors.textSecondary })}>消息已在其他端更新，取消编辑后可查看新内容。</Text>}
         </>}
       </View>}
     </CodexSheet>

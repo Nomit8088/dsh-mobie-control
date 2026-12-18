@@ -19,6 +19,7 @@
  *    service keeps its own per-connection window cap.
  */
 import { realpath } from "node:fs/promises";
+import { isAbsolute } from "node:path";
 import { BridgeError, DEFAULT_LIMITS, } from "@dsh-mobile/protocol";
 /** Mirrors `dsh-fs-local`'s binary heuristic: a NUL in the leading sample ⇒ binary. */
 const BINARY_SAMPLE_BYTES = 4096;
@@ -247,9 +248,14 @@ export class FileService {
             return undefined;
         }
     }
+    resolvePath(path, cwd, signal) {
+        // Without the owning session's cwd, fs-local would resolve legacy relative paths against the host cwd.
+        if (!cwd?.trim() && !isAbsolute(path))
+            throw new BridgeError("file/not-found");
+        return this.fs.resolve(path, { cwd, signal });
+    }
     async resolveWithRoot(declaredPath, workspaceRoot, rootTarget, check, signal) {
-        // Same base rule as resolveDeclared: relative declarations resolve against the owning session's workspace.
-        const target = await this.fs.resolve(declaredPath, { cwd: workspaceRoot, signal });
+        const target = await this.resolvePath(declaredPath, workspaceRoot, signal);
         check();
         const path = this.fs.processPath(target);
         const inWorkspace = rootTarget === undefined ? undefined : this.fs.contains(rootTarget, target);
@@ -464,9 +470,7 @@ export class FileService {
     async resolveDeclared(sessionId, declaredPath, check, signal) {
         const workspaceRoot = await this.workspaceRootOf(sessionId);
         check();
-        // Legacy declarations may be relative; their base is the OWNING session's
-        // workspace (dsh-tool-present README), never this process's cwd.
-        const target = await this.fs.resolve(declaredPath, { cwd: workspaceRoot, signal });
+        const target = await this.resolvePath(declaredPath, workspaceRoot, signal);
         check();
         const displayPath = this.fs.processPath(target);
         let inWorkspace;

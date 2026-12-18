@@ -2,7 +2,7 @@
 
 ## 个人工作台兼容性
 
-个人模式限 DSH `0.3.0-rc.3`，需配套 Bridge、Bot 节点与 App。缺少协商位时隐藏入口。旧通道不会自动获得新权限，个人操作失败后禁止切回旧写方法。Web 面板依赖主机提供所有者专用的 `connection.fetch` 路由。升级或回退前暂停队列、核对已尝试的消息及新会话，并在停写状态下一致备份节点账本和宿主 `personal-host.sqlite`。旧版无法消费个人队列。保留独立去重证据，避免单边回滚后重复派发。
+个人模式限 DSH `0.3.0-rc.4`，需配套 Bridge、Bot 节点与 App。缺少协商位时隐藏入口。旧通道不会自动获得新权限，个人操作失败后禁止切回旧写方法。Web 面板依赖主机提供所有者专用的 `connection.fetch` 路由。升级或回退前暂停队列、核对已尝试的消息及新会话，并在停写状态下一致备份节点账本和宿主 `personal-host.sqlite`。旧版无法消费个人队列。保留独立去重证据，避免单边回滚后重复派发。
 
 ## 任务证据升级与回退
 
@@ -79,7 +79,7 @@ P1-G 不改 schema、线格式和能力位，只放宽 Gateway 对当前 `applie
 
 P1-H [个人技能库模式](protocol.md#个人技能库模式)不改 schema、包格式、清单字段、签名用途和 `plan/download/report`。Gateway（`CETUS_SKILL_LIBRARY`）与 Bridge（`platformSkillLibrary`）默认都关闭，关闭时与 P1-G 相同。新增内容都靠协商出现：`x-cetus-skill-library` 请求头不在签名范围内，旧 Gateway 忽略它；`library` 通道、`kind` 和节点 `inventory` 在旧 Gateway 或未开启时按未知路径处理（挑战申请返回 400，直接请求返回 404，都不带资源头），Bridge 据此显示「Gateway 不支持」并保留原有上传与拉取；`list` 的 `library: true` 只在请求带头时返回；`bot/v1/managed-skills-dispatch` 只对协商了它的 App 连接返回 Bot 状态行，旧 App 列表不变。旧节点对新 Gateway 照常拉取，不调用 `inventory`。新节点对旧 Gateway 每轮多一次失败的 `inventory` 请求，状态记为未知。开启库模式要求 Gateway 与 Bridge 同批升级，Bot 节点和 App 可以晚升。库模式下 Bridge 不注册受管提供者，改为写本人用户技能根，这是有意放开的边界，见[安全模型](security.md#skill-资源授权)。回退时先关闭两端开关，用户根中的文件和 Bridge 私有备份保留，关闭开关不会改变 Gateway 数据版本。包格式新增顶层 `README.md` 与 `agents/`、`assets/` 目录：含这些文件的发布只能由当前 Bridge 与 Bot 节点安装，旧消费端会回报 `invalid-bundle` 并保留上一版，因此 Bot 节点需同批升级。技能描述上限从 320 放宽到 1024 个字符，描述超过 320 的发布同样只能由当前消费端安装，旧 App 的 Gateway 技能列表遇到这类项会整页判为格式无效；Bot 帧仍限 320，节点截取后下发。库模式下允许内容含本机路径的包只发给电脑，Bot 节点和非库模式 Bridge 会拒收。
 
-Bridge 声明 DSH `0.3.0-rc.3`（精确预发行版，Node `^24.22.3 || >=26.13.1`）。升级宿主时按[宿主实现事实](implementation-facts.md)与[平台准入](platform.md#生产准入与验收)检查实际服务、已加载产物和物理历史域。平台固定 owner 的 provider 适配按具体版本和运行产物验证，见[Bridge 开发](../bridge/development.md)。
+Bridge 声明 DSH `0.3.0-rc.4`（精确预发行版，Node `^24.22.3 || >=26.13.1`）。升级宿主时按[宿主实现事实](implementation-facts.md)与[平台准入](platform.md#生产准入与验收)检查实际服务、已加载产物和物理历史域。平台固定 owner 的 provider 适配按具体版本和运行产物验证，见[Bridge 开发](../bridge/development.md)。
 
 | 能力 | 缺失时的行为 |
 | --- | --- |
@@ -100,7 +100,7 @@ Bridge 声明 DSH `0.3.0-rc.3`（精确预发行版，Node `^24.22.3 || >=26.13.
 | Google Workspace 连接器 | 需要新版 App 与配置了 Google OAuth 的 Bot Runtime，支持 Gmail/Calendar/Drive 全量读写（并兼容旧只读令牌）。新 App 同时检查 `bot/v1/google-connection` 和握手上下文中的 `googleConnection: true`。Google 回调部署在 Bot 域名，由节点直接调用 Google。[节点配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp) |
 | 自定义远程 MCP | 需要新版 App 与支持 `bot/v1/mcp-connections` 和 `mcpConnections` 握手字段的 Bot Runtime，以及账号的 `connectors` 权限。OAuth 2.1 自动发现登录另需节点公网反代暴露 `/oauth/mcp/callback` 与 `/oauth/mcp/client-metadata.json`（未配置公网 origin 时仍可使用 Bearer Token / 自定义请求头 / 无鉴权模式）。旧节点忽略该能力，现有 Gateway 无需迁移。[节点配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp) |
 | Bot 聊天能力 | `bot/v1/chat-features` 按需返回 `chatFeatures`。新 App 在旧节点继续提供文字聊天，等实际报告读取能力后开放附件。旧 App 未请求此能力时不会收到新增字段，可继续连接新节点。原有附件引用仍可解析，聊天提交不支持的格式会返回明确错误。现有 Gateway 无需迁移。参考 [Bot 协议](../bot/architecture.md#64-botv1-聊天能力协商)。 |
-| Bot 恢复、分页与来源 | `bot/v1/turn-status`、`bot/v1/recent-history`、`bot/v1/turn-sources` 各自需要显式握手字段。旧节点只刷新历史，使用原分页方向，回复继续显示普通 Markdown。旧 App 可连新节点并收到原有帧。现有 Gateway 无需迁移。[Bot 协议](../bot/architecture.md#63-会话帧断线恢复确认卡片与附件契约-p0-6) |
+| Bot 恢复、分页与来源 | `bot/v1/turn-status`、`bot/v1/recent-history`、`bot/v1/turn-sources` 各自需要显式握手字段。旧节点只刷新历史，使用原分页方向，回复继续显示普通 Markdown。旧 App 可连新节点并收到原有帧。现有 Gateway 无需迁移。[Bot 协议](../bot/architecture.md#63-会话帧断线恢复确认卡片与附件契约p0-6) |
 | Bot 模型选项与思考强度 | `bot/v1/reasoning` 协商思考档位和 `bot/model/set` 的 `reasoningEffort` 参数。配套 App 与 Bot Runtime 通过 `bot/v1/model-options` 和握手字段 `modelOptions: true` 在打开选择器时更新目录。任一缺失时，App 沿用握手提供的选项。旧 App 每次建立新连接时读取当前目录。Gateway 继续签发账号模型分配策略。[Bot 模型选项协议](protocol.md#bot-模型选项协议) |
 | Bot 记忆、多话题、人格配置与只读 Skills（Phase 1） | 分别经可选能力 `bot/v1/memory`、`bot/v1/threads`、`bot/v1/agent-profile`、`bot/v1/skills` 协商，现有 Gateway 与 Bridge 无需迁移或改动。未协商 `bot/v1/memory` 的旧端不收到 `memory` 上下文字段与 `memoryEvents`；未协商 `bot/v1/threads` 时无缝沿用默认主会话 `main:${botId}:${accountId}`；未协商 `bot/v1/agent-profile` 时 `bot/personal/settings/{get,set}` 保持原 `{ revision, instructions }`（上限 `4,000` 字符）精确结构；未协商 `bot/v1/skills` 时隐藏 Skill 管理入口与字段。新 App 连旧节点时自动隐藏相应 UI 并在调用 `personalSettings` 时剔除扩展字段。[Bot 架构 §12](../bot/architecture.md#12-通用-personal-agent-底座phase-1记忆多话题人格编排与只读-skills) |
 | Bot 话题自动命名与另开话题建议 | 自动命名在节点内完成，不改线格式；`bot_threads` 以幂等 `ALTER TABLE ADD COLUMN` 新增 `title_auto`、`suggested_at_count`，旧库无需手动迁移。建议经可选能力 `bot/v1/thread-suggest`（需同时提供 `bot/v1/threads`）协商，节点只向协商了该能力的连接发送 `bot/turn/terminal` 与 `bot/history` 中的 `threadSuggestion`。旧 App 收到原帧形状；新 App 连旧节点时不显示建议，话题胶囊照常工作。Gateway 与 Bridge 无需改动。[话题建议协议](protocol.md#bot-话题建议协议) |
@@ -136,6 +136,8 @@ Bridge 声明 DSH `0.3.0-rc.3`（精确预发行版，Node `^24.22.3 || >=26.13.
 
 ## 环境初始化兼容性
 
-[环境初始化](protocol.md#环境初始化)使用独立能力头，不改变 `environments/v1` 的请求、计划和回执。旧 Bridge 不轮询初始化路径，Gateway 上的 run 停在等待预览。旧 Gateway 对初始化路径返回 404 或缺少回显时，新 Bridge 保持只读、不报错。Bridge 的 `platformEnvironmentSetupPreview` 默认关闭，开启后也只预览，Gateway 因主机报告 `executor: disabled` 拒绝批准。签名用途 `host-environment-setup` 加入 dsh 域，Gateway 按既有规则为新增用途发布新密钥。初始化表在 v24/v25 平台库上加性创建，库版本不变，正式编号待并行阶段整合时统一。旧程序打开含该表的库时忽略它，降级再升级后遗留的旧 run 依赖预览与审批时效失效。 P8 可靠性增量不改变协议与 SQLite schema：本机回执锁改为 `<runId>.lock` / `<runId>.lock.<n>` 代次文件，旧版只认 `.lock`，新旧版本不得同时对同一 run 执行（旧版本来也不执行初始化）；`SetupOccupancy` 适配器只在测试注入，生产仍是 `unknownOccupancy`。
+[环境初始化](protocol.md#环境初始化)使用独立能力头，不改变 `environments/v1` 的请求、计划和回执。旧 Bridge 不轮询初始化路径，Gateway 上的 run 停在等待预览。旧 Gateway 对初始化路径返回 404 或缺少回显时，新 Bridge 保持只读、不报错。Bridge 的 `platformEnvironmentSetupPreview` 默认关闭，开启后也只预览，Gateway 因主机报告 `executor: disabled` 拒绝批准。签名用途 `host-environment-setup` 加入 dsh 域，Gateway 按既有规则为新增用途发布新密钥。初始化表在 v24/v25 平台库上加性创建，不单独升版。版本号相同也需核对列、索引和旧程序能否识别当前运行状态，见[回退前检查](../gateway/operations.md#回退前检查)。
+
+本机回执锁改为 `<runId>.lock` / `<runId>.lock.<n>` 代次文件，旧版只认 `.lock`，新旧版本不得同时对同一 run 执行（旧版本来也不执行初始化）；`SetupOccupancy` 适配器只在测试注入，生产仍是 `unknownOccupancy`。
 
 R2 为初始化表加可空 `evidence` 并更新唯一索引，增加 `abandoned` 终态。旧 Gateway 不识别封存，旧 Bridge 会拒绝含 `journalRequired` 的投递。不得混用版本执行同一 run。旧日志缺核实事实时保持阻断。回退前停派发，保留原机日志、所有代次锁和隔离目录，核对未结清实例及平台库与见证的同批备份。禁止在旧版本恢复封存的执行。未注入本机认证、进程树证明或安全登录代理时对应动作不可用。

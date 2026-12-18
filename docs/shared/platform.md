@@ -185,7 +185,7 @@ Phase 2 扩展现有控制接口与签名策略。`GET/POST /api/v1/admin/bot-ac
 | `enterpriseConnectors` | 与 `connectors` 同时开启，允许账号使用节点已配置的 CTeam。 |
 | `intranetConnectors` | 与 `connectors` 同时开启，允许对应连接器使用节点精确放行的白名单路由。CTeam 仍需企业连接器权限。 |
 
-节点通过 `POST /api/v1/bot-nodes/report` 在 `capabilities` 中上报可选布尔值 `gitlabConnector`、`cteamConnector` 和 `obsidianConnector`。管理台「Bot 与节点」显示上报能力。节点须启用对应连接器，CTeam 还须配置有效的 `cteam.openApi` 映射。报告只描述物理能力，执行仍按当前策略、账号连接状态和单 Bot 开关复核。[账号策略与节点上报契约](../../packages/mobile-protocol/src/bot-contracts.ts) · [节点配置](../../deploy/bot-runtime/README.md#gitlab-cteam-与-obsidian)
+节点通过 `POST /api/v1/bot-nodes/report` 在 `capabilities` 中上报可选布尔值 `gitlabConnector`、`cteamConnector` 和 `obsidianConnector`。管理台「Bot 与节点」显示上报能力。节点须启用对应连接器，CTeam 还须配置有效的 `cteam.openApi` 映射。报告只描述物理能力，执行仍按当前策略、账号连接状态和单 Bot 开关复核。[账号策略与节点上报契约](../../packages/mobile-protocol/src/bot-contracts.ts) · [节点配置](../../deploy/bot-runtime/README.md#gitlabcteam-与-obsidian)
 
 App 经已认证的 `/bot/v1` 直接与节点交互。QQ 邮箱、GitHub / 飞书 / 企业微信 CLI、Google Workspace 和远程 MCP 分别使用 `bot/mail/connection`、`bot/cli/connection`、`bot/google/connection` 和 `bot/mcp/connection`。Google、MCP 的 OAuth 回调及 MCP SEP-991 元数据部署在 Bot 域名。GitLab、CTeam、Obsidian 的可选能力与 RPC 见[应用连接器协议](protocol.md#bot-应用连接器协议)。
 

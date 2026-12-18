@@ -158,6 +158,7 @@ echo '=== gradle assembleRelease ==='
 
 apk="$app_root/android/app/build/outputs/apk/release/app-release.apk"
 [ -f "$apk" ] || { echo "release APK was not produced" >&2; exit 1; }
+bash "$repo_root/tools/android-env/check-platform-bundle.sh" "$apk"
 
 version_name="$("$sdk/build-tools/37.0.0/aapt2" dump badging "$apk" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -1)"
 version_code="$("$sdk/build-tools/37.0.0/aapt2" dump badging "$apk" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" | head -1)"

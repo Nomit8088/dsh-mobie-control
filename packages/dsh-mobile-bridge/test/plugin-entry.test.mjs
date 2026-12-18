@@ -21,7 +21,7 @@ import { join } from 'node:path';
 
 const ENTRY = new URL("../src/index.ts", import.meta.url).href;
 
-function profile(t, version = '0.3.0-rc.3', name = '@deepseek-ai/dsh') {
+function profile(t, version = '0.3.0-rc.4', name = '@deepseek-ai/dsh') {
   const root = mkdtempSync(join(tmpdir(), 'bridge-entry-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const installAnchor = join(root, 'package.json');
@@ -33,8 +33,8 @@ test('direct load rejects absent, foreign and unsupported hosts despite configur
   const { Bridge } = await import('../src/bridge.ts');
   const { apply } = await import(ENTRY);
   const start = t.mock.method(Bridge.prototype, 'start', async () => {});
-  for (const get of [() => undefined, profile(t, '0.2.2-rc.4'), profile(t, '0.3.0-rc.3+local'), profile(t, '0.3.0-rc.3', 'other')]) {
-    await assert.rejects(apply({ get }, { dshVersion: '0.3.0-rc.3' }), /unsupported DSH host/);
+  for (const get of [() => undefined, profile(t, '0.3.0-rc.3'), profile(t, '0.3.0-rc.4+local'), profile(t, '0.3.0-rc.4', 'other')]) {
+    await assert.rejects(apply({ get }, { dshVersion: '0.3.0-rc.4' }), /unsupported DSH host/);
   }
   assert.equal(start.mock.callCount(), 0);
 });

@@ -24,15 +24,16 @@ export interface QueueSnapshot {
 }
 
 export function allowsChange(view: PersonalView, action: PersonalChange): boolean {
+  if ("text" in action && (!action.text.trim() || action.text.length > 16000 || /[\0\p{Cs}]/u.test(action.text))) return false;
   switch (action.action) {
     case "list": return true;
-    case "enqueue": return !!action.text.trim() && action.text.length <= 16000;
-    case "edit": case "remove": return (action.action !== "edit" || (!!action.text.trim() && action.text.length <= 16000))
-      && view.items.some(i => i.id === action.id && i.state === "waiting");
+    case "enqueue": return true;
+    case "edit": case "remove": return view.items.some(i => i.id === action.id && i.state === "waiting");
     case "stop": return view.state === "running";
     case "clear": return view.items.some(i => i.state === "waiting");
     case "pause": return !view.paused;
-    case "resume": return view.paused && !view.items.some(i => i.state === "unknown");
+    case "resume": return view.paused && view.state !== "unknown" && view.state !== "conflict"
+      && !view.items.some(i => i.state === "unknown");
   }
 }
 
@@ -71,7 +72,11 @@ export class PersonalQueue {
     const { view, busy, uncertain } = this.snapshot;
     const read = change.action === "list";
     if (signal.aborted || busy || (read && this.reading)) return false;
-    if (!read && (!view || !allowsChange(view, change) || (change.action !== "enqueue" && expected !== view.revision))) return false;
+    if (!read && !view) return false;
+    if (!read && view && (change.action !== "enqueue" && expected !== view.revision || !allowsChange(view, change))) {
+      this.update({ ...this.snapshot, notice: "会话或队列已变化，未执行操作。请重新核对。" });
+      return false;
+    }
     const generation = ++this.generation;
     this.reading = read;
     const { hostId, sessionId } = this.target;
@@ -86,7 +91,12 @@ export class PersonalQueue {
       if (action.action === "stop") {
         const fresh = await this.request({ ...target, action: "list" }, signal);
         if (signal.aborted) return false;
-        if (fresh.revision !== expected || fresh.state !== "running") throw new Error("stale stop");
+        if (fresh.revision < this.revision) throw new Error("stale result");
+        if (fresh.revision !== expected || fresh.state !== "running") {
+          this.revision = fresh.revision;
+          this.update({ ...this.snapshot, view: fresh, busy: false, notice: "会话已变化，未发送停止请求。请重新核对。" });
+          return false;
+        }
       }
       if (action.action === "enqueue") sending = { id: action.id, text: action.text };
       const result = await this.request({ ...target, ...action,
@@ -94,13 +104,14 @@ export class PersonalQueue {
       if (generation !== this.generation) return false;
       if (result.revision < this.revision) throw new Error("stale result");
       this.revision = result.revision;
-      pending = pending.filter(message => !result.items.some(i => i.id === message.id));
+      pending = pending.filter(message => !result.items.some(i => i.id === message.id && i.text === message.text));
       this.update({ view: result, busy: false, uncertain: pending,
         notice: pending.length ? "有入队结果待核对。请查看原会话，勿重复发送。" : "" });
       return true;
     } catch {
       if (generation === this.generation) this.update({ view: null, busy: false,
-        notice: read ? "无法同步，请检查电脑授权和连接。" : "操作结果待核对。请刷新并查看原会话，勿重复操作。",
+        notice: read ? "无法同步，请检查电脑授权和连接。" : change.action === "enqueue" && !sending
+          ? "未能准备消息，未发送。请刷新后重试。" : "操作结果待核对。请刷新并查看原会话，勿重复操作。",
         uncertain: sending ? [...pending, sending] : pending });
       return false;
     } finally {

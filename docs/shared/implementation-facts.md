@@ -1,6 +1,10 @@
 # Bridge 依赖的 DSH 宿主行为
 
-状态：当前维护。会话、事件、工作区和加载事实以 DSH `0.2.1-rc.2` 的核对基线记录；平台 provider 与历史目录扫描在 `0.2.1-rc.2`（Cordis 4.0.5）和 `0.2.2-rc.4`（Cordis 4.1.x）上核对（provider 真实 Cordis 回归 + 线上 `/admin/debug`）。升级时核对实际安装产物、运行时服务和完整实例域。[兼容](compatibility.md) · [Bridge 开发](../bridge/development.md)
+当前目标为 DSH `0.3.0-rc.4`，隔离核对 Cordis 4.2.1 和同版 JSONL。下文标注旧版本的观测仅供追溯。升级时核对实际安装产物、运行时服务和完整实例域。[兼容](compatibility.md) · [Bridge 开发](../bridge/development.md)
+
+启动检查分三层。启动器检查 `engines.dsh`，Bridge 另查 `profileContext.installAnchor`，历史域提供方还检查实际 JSONL 服务。插件管理器显示已启用时仍要检查运行阶段、监听状态与身份绑定。共存时服务名是 `sessionPersistence`，需同时验证安装包导出的类、所属 fiber 和物理根。若验证失败，保留宿主历史服务并拒发身份。`reflect._getImpl` 属于私有实现，升级应重跑真实共存、接管和卸载测试。
+
+在隔离目录设置 `DSH_PHASE_A_RUNTIME_ROOT`、`DSH_SKILL_RUNTIME_ROOT` 和 `DSH_SDK_ROOT` 指向 CLI 包根目录，再执行 `pnpm test:bridge`。原生工具使用 `ToolsService.setRoot(new NativeToolRegistry())`，按 Agent 作用域注册并经过宿主策略。验证历史目录时只使用独立 HOME 与测试会话，并单独以 Node 只读权限运行目录探针。
 
 ## 会话控制与事件
 
@@ -52,8 +56,8 @@ Host approval / question 服务负责 pending 仲裁，Bridge 通过宿主内部
 
 ## 环境初始化验证边界
 
-基线 `cdc7214` 加 P8 未提交改动，macOS arm64，Node 24。[协议](../../packages/mobile-protocol/test/environment-setup.test.mjs)、[只读预览](../../packages/dsh-mobile-bridge/test/environment-setup-preview.test.mjs)、[执行器](../../packages/dsh-mobile-bridge/test/environment-setup-executor.test.mjs)、[Gateway 服务与管理台](../../packages/gateway/test/platform-environment-setup.test.mjs)和[跨主机联测](../../packages/gateway/test/platform-environment-setup-e2e.test.mjs)全部在临时目录、临时 SQLite 和回环 HTTPS 中运行。uv、poetry、git 的 clone 和依赖安装由临时目录中的假工具完成，远端为夹具仓库。预览零写以前后文件树快照（类型、大小、inode、mtime、ctime）和子进程入口拦截验证。联测覆盖预览后批准执行、回执丢失重放、动作前后与落账后三处主机崩溃、Gateway 重启、撤权、代次变化、例行续期、取消与过期后取消、配置变更、跨主机隔离、旧 Gateway、只预览主机、占用争用、缺登录与手动注册后的继续。Windows 样本以 posix 路径模拟，盘符、Junction、大小写和 ACL 未实测。真实试验主机、真实工具与网络、P5 占用生产接线和安装版 DSH 工作区注册均未验证。[演示](../../tools/environment-setup/README.md)
+P8 初次隔离验证基于 `cdc7214` 和当时的开发增量，macOS arm64，Node 24。[协议](../../packages/mobile-protocol/test/environment-setup.test.mjs)、[只读预览](../../packages/dsh-mobile-bridge/test/environment-setup-preview.test.mjs)、[执行器](../../packages/dsh-mobile-bridge/test/environment-setup-executor.test.mjs)、[Gateway 服务与管理台](../../packages/gateway/test/platform-environment-setup.test.mjs)和[跨主机联测](../../packages/gateway/test/platform-environment-setup-e2e.test.mjs)全部在临时目录、临时 SQLite 和回环 HTTPS 中运行。uv、poetry、git 的 clone 和依赖安装由临时目录中的假工具完成，远端为夹具仓库。预览零写以前后文件树快照（类型、大小、inode、mtime、ctime）和子进程入口拦截验证。联测覆盖预览后批准执行、回执丢失重放、动作前后与落账后三处主机崩溃、Gateway 重启、撤权、代次变化、例行续期、取消与过期后取消、配置变更、跨主机隔离、旧 Gateway、只预览主机、占用争用、缺登录与手动注册后的继续。Windows 样本以 posix 路径模拟，盘符、Junction、大小写和 ACL 未实测。真实试验主机、真实工具与网络、P5 占用生产接线和安装版 DSH 工作区注册均未验证。[演示](../../tools/environment-setup/README.md)
 
-**C 会话可靠性增量（2026-12-15）。** [跨进程锁](../../packages/dsh-mobile-bridge/test/environment-setup-lock.test.mjs)用真实子进程验证：4 进程 16 轮每轮恰一个所有者（修复前同负载 40 轮 28 轮双持有）、SIGKILL 后立即接管、PID 复用和残缺 token fail-closed、迟到释放不删新代次；[占用适配](../../packages/dsh-mobile-bridge/test/environment-setup-occupancy.test.mjs)与 P5 `TaskResourceClaims` 共用同一临时 SQLite 账本，覆盖项目目录、Worktree、databaseFile、database、service、dependency、port、environment 的冲突、同 run 中断后收养与 peek；[平台差异](../../packages/dsh-mobile-bridge/test/environment-setup-platform.test.mjs)覆盖 Mac/Windows 解释器布局与工作区注册、不可读根 unknown、只读根 path-denied。跨进程锁只在 macOS 实测；Windows 硬链接语义、P5 生产接线与真实执行仍未验证。
+**锁与占用适配验证（2026-12-15）。** [跨进程锁](../../packages/dsh-mobile-bridge/test/environment-setup-lock.test.mjs)用真实子进程验证：4 进程 16 轮每轮恰一个所有者（修复前同负载 40 轮 28 轮双持有）、SIGKILL 后立即接管、PID 复用和残缺 token fail-closed、迟到释放不删新代次；[占用适配](../../packages/dsh-mobile-bridge/test/environment-setup-occupancy.test.mjs)与 P5 `TaskResourceClaims` 共用同一临时 SQLite 账本，覆盖项目目录、Worktree、databaseFile、database、service、dependency、port、environment 的冲突、同 run 中断后收养与 peek；[平台差异](../../packages/dsh-mobile-bridge/test/environment-setup-platform.test.mjs)覆盖 Mac/Windows 解释器布局与工作区注册、不可读根 unknown、只读根 path-denied。跨进程锁只在 macOS 实测；Windows 硬链接语义、P5 生产接线与真实执行仍未验证。
 
 R2 在同一隔离范围增加[重启核实与封存联测](../../packages/gateway/test/platform-environment-setup-seal-e2e.test.mjs)、[本机核实](../../packages/dsh-mobile-bridge/test/environment-setup-verification.test.mjs)和[外部改动回退](../../packages/dsh-mobile-bridge/test/environment-setup-rollback-window.test.mjs)。登录仅以模拟提供方、固定假工具和本机回环验证。未验证真实私有源、SSH、系统凭据存储或真实进程树证明。

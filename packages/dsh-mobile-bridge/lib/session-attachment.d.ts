@@ -1,8 +1,14 @@
-import { type SessionAttachmentArgs, type SessionAttachmentValue } from "@dsh-mobile/protocol";
+import { type SessionAttachmentArgs, type SessionAttachmentValue, type SessionRecord } from "@dsh-mobile/protocol";
+type ImageRef = Pick<SessionAttachmentValue, "attachmentId" | "mediaType" | "bytes" | "width" | "height">;
 export interface SessionAttachmentControllerLike {
+    page(request: Record<string, unknown>, signal: AbortSignal): Promise<{
+        records: readonly SessionRecord[];
+        hasMore: boolean;
+    }>;
     attachment?(args: {
         sessionId: string;
         attachmentId: string;
+        attachment: ImageRef;
     }): Promise<{
         attachment: unknown;
         data: unknown;
@@ -30,6 +36,7 @@ export declare class SessionAttachmentService {
     private readonly now;
     constructor(controller: SessionAttachmentControllerLike, maxFrameBytes?: number, now?: () => number);
     get available(): boolean;
+    private reference;
     private key;
     private prune;
     private publish;
@@ -38,3 +45,4 @@ export declare class SessionAttachmentService {
     retireSession(connectionId: string, sessionId: string): void;
     dispose(): void;
 }
+export {};

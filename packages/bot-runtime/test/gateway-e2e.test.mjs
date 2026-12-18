@@ -21,6 +21,7 @@ import {
   PLATFORM_APP_BOT_GROUPS_PATH,
   PLATFORM_BOT_GROUP_CONNECT_PATH,
   BOT_CAP_DSH_DISPATCH,
+  BOT_CAP_PERSONAL,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_SCHEDULES,
   BOT_CAP_SEARCH,
@@ -1220,8 +1221,9 @@ test("Gateway, Bot and Bridge enforce fixed-owner grants, exact fallback approva
   t.after(() => releasePrompt());
   const bridgeOptions = { origin: ORIGIN, gatewayPort: port, platformId: platformIdForTest };
   const intended = await startDshBridgeFixture(t, { ...bridgeOptions, title: "Office", startOffline: true });
+  const personal = 'bot_dsh_personal';
   const spare = await startDshBridgeFixture(t, { ...bridgeOptions, title: "Spare", tailnetIp: "100.64.1.3", onPrompt: async () => {
-    if (spare.calls.prompt.length === 2) {
+    if (spare.calls.prompt.length === 3) {
       promptStarted();
       await heldPrompt;
     }
@@ -1262,7 +1264,11 @@ test("Gateway, Bot and Bridge enforce fixed-owner grants, exact fallback approva
     async doStream(options) {
       const names = options.tools?.map(tool => tool.name) ?? [];
       tools.push({ scheduled: false, names });
-      const call = options.prompt.at(-1)?.role === "tool" ? null : requests.shift();
+      const lastTool = options.prompt.at(-1)?.role === "tool";
+      const personalContinuation = lastTool && requests.length > 0
+        && (requests[0]?.tool === personal || typeof requests[0] === 'function');
+      const step = personalContinuation ? requests.shift() : lastTool ? null : requests.shift();
+      const call = typeof step === 'function' ? step(options.prompt.at(-1)?.content?.[0]?.output?.value) : step;
       const chunks = call ? [{ type: "tool-call", toolName: call.tool, toolCallId: `dsh_${++serial}`, input: JSON.stringify(call.args) }]
         : [{ type: "text-start", id: "text" }, { type: "text-delta", id: "text", delta: "DSH step checked." }, { type: "text-end", id: "text" }];
       return { stream: new ReadableStream({ start(controller) {
@@ -1338,7 +1344,7 @@ test("Gateway, Bot and Bridge enforce fixed-owner grants, exact fallback approva
     assert.equal(accepted.t, "bot/accepted", JSON.stringify(accepted));
     return { client, context: accepted.context, botId };
   };
-  const caps = [BOT_CAP_CORE, BOT_CAP_DSH_DISPATCH, BOT_CAP_SCHEDULES];
+  const caps = [BOT_CAP_CORE, BOT_CAP_DSH_DISPATCH, BOT_CAP_SCHEDULES, BOT_CAP_PERSONAL];
   const { client, botId: ownerBotId, context: ownerContext } = await connect(owner, caps);
   assert.equal(ownerContext.dshDispatch, true);
   const other = await connect(outsider, caps);
@@ -1388,6 +1394,36 @@ test("Gateway, Bot and Bridge enforce fixed-owner grants, exact fallback approva
   assert.deepEqual(intended.calls.prompt, []);
   assert.deepEqual(privateHost.calls.prompt, []);
   assert.ok(tools.find(call => call.names.includes("bot_dsh_read")));
+
+  assert.equal(ownerContext.personal, true);
+  const disablePersonal = spare.enablePersonal({ accountId: owner.accountId, nodeId, botId: ownerBotId,
+    grantEpoch: accountPolicy(owner).dshHosts.find(h => h.hostId === spare.hostId).grantEpoch });
+  const target = { hostId: spare.hostId, workspaceId: spare.workspaceId };
+  const text = '继续 Project 5.3 会话，检查测试结果。';
+
+  requests.push({ tool: 'bot_dsh_read', args: { action: 'list_hosts' } },
+    { tool: personal, args: { action: 'inspect', hostId: spare.hostId } },
+    { tool: personal, args: { action: 'sessions', ...target } },
+    result => {
+      const page = typeof result === 'string' ? JSON.parse(result) : result;
+      assert.equal(page.hasMore, false);
+      assert.deepEqual(page.requestedVersions, ['5.3']);
+      const index = page.sessions.findIndex(s => s.title === 'Project 5.3');
+      assert.ok(index >= 50, `Expected a match beyond the first page, got ${index}`);
+      return { tool: personal, args: { action: 'route', ...target, sessionId: page.sessions[index].sessionId, choice: 'only_match' } };
+    });
+  const routed = await client.rpc('bot/turn/send', { requestId: 'personal_route', text });
+  assert.equal(routed.ok, true);
+  const receipt = await terminal(routed.value.turnId);
+  assert.equal(receipt.dshDispatches?.[0]?.sessionId, spare.sessionId, JSON.stringify(receipt));
+  await waitUntil(async () => {
+    const view = await client.rpc('bot/personal', { action: 'list', hostId: spare.hostId, sessionId: spare.sessionId });
+    return view.value?.state === 'completed' && view.value.items.length === 0;
+  }, 8000, 'Bridge traced the exact input through turn/end');
+  assert.equal(spare.calls.prompt.length, 2);
+  assert.equal(spare.calls.prompt[1].sessionId, spare.sessionId);
+  assert.deepEqual(spare.calls.prompt[1].content, [{ type: 'text', text }]);
+  disablePersonal();
 
   const again = await sendTool("dsh_revoke", "bot_dsh_dispatch", { action: "send_to_session", hostId: spare.hostId,
     sessionId: "fixture-created-1", instruction: "Summarize the unit test results." });

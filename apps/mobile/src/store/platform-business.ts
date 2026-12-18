@@ -109,7 +109,9 @@ import { DEFAULT_ATTACHMENT_LIMITS, makeAttachmentLocalId } from "../attachments
 import { NewSessionDrafts, type NewSessionDraft, type NewSessionDraftPending, type NewSessionDraftTarget } from "../chat/new-session-draft.ts";
 import { composerPrompt, draftKey, isDraftSkillName, type PersistedDraft, type PersistedDraftAttachment } from "../chat/draft.ts";
 import { existingDraftStorage } from "../chat/existing-draft-storage.ts";
-import { createChatReducer } from "../chat/index.ts";
+import { chatTurnActive, createChatReducer } from "../chat/index.ts";
+import { latestTurnRunning } from "../chat/transcript.ts";
+import type { QueuedMessageView } from "../chat/queue.ts";
 import { classifyApprovalRisk } from "../chat/approval-risk.ts";
 import { encodeReadingPosition, parseReadingPosition, readingPositionKey } from "../chat/reading-position.ts";
 import type { ChatEventMeta, ChatReducer, ChatViewState } from "../contracts/chat.ts";
@@ -2185,7 +2187,7 @@ export class PlatformBusinessStore {
     if (this.state.caps.includes("session/list")) await this.listSessions();
   }
 
-  async updateQueue(itemId: string, action: QueueItemAction): Promise<void> {
+  async updateQueue(itemId: string, action: QueueItemAction, expected?: QueuedMessageView): Promise<void> {
     const active = this.requireSessionRead();
     const { sessionId } = this.state;
     if (!this.state.caps.includes(CAP_SESSION_QUEUE) || sessionId === null) throw denied();
@@ -2194,6 +2196,14 @@ export class PlatformBusinessStore {
     const guard = this.selection(active, sessionId);
     const operationId = await this.operationId();
     guard.check();
+    if (expected) {
+      const queue = this.chatReducer?.getState().queue;
+      const item = queue?.status === "ready" && queue.items.find(row => row.id === itemId);
+      if (!item || item.id !== expected.id || item.target !== expected.target || item.text !== expected.text
+        || item.textOnly !== expected.textOnly || (action.kind === "edit" && !item.textOnly)) {
+        throw new PlatformBusinessRpcError("session/queue-item-not-found");
+      }
+    }
     const result = await guard.settle(active.rpc.request("session/queue/update", {
       sessionId, operationId, itemId, action: normalized,
     }, guard.request), true);
@@ -2270,17 +2280,31 @@ export class PlatformBusinessStore {
     await active.rpc.request("attachment/abort", { uploadId }).catch(() => undefined);
   }
 
-  async stopSession(): Promise<void> {
+  async stopSession(isCurrent: () => boolean = () => true): Promise<void> {
     const active = this.requireSessionRead();
-    const { sessionId } = this.state;
-    if (sessionId === null || !this.state.caps.includes("session/stop")) throw denied();
+    const { sessionId, history, chat, caps } = this.state;
+    if (sessionId === null || !history || !caps.includes("session/stop")) throw denied();
     const guard = this.selection(active, sessionId);
+    const reducer = this.chatReducer;
+    const sameTurn = () => {
+      if (!caps.includes("session/subscribe")) return this.state.history === history && latestTurnRunning(history) === true;
+      if (!this.state.following || !reducer || this.chatReducer !== reducer || !chat) return false;
+      // The reducer may have advanced before the next coalesced UI publication.
+      const live = reducer.getState();
+      if (live.turnBoundary !== chat.turnBoundary) return false;
+      if (live.turnBoundary?.running) return true;
+      if (live.streaming) return live.streaming.attemptId === chat.streaming?.attemptId
+        && live.streaming.startedAfterSeq >= (live.turnBoundary?.seq ?? 0);
+      return !live.turnBoundary && !chat.streaming && chatTurnActive(live);
+    };
+    if (!isCurrent() || !sameTurn()) throw unavailable();
     const operationId = await this.operationId();
     guard.check();
+    if (!isCurrent() || !sameTurn()) throw unavailable();
     const result = await guard.settle(active.rpc.request("session/stop", { sessionId, operationId }, guard.request), true);
     guard.check();
     if (result?.accepted !== true) throw badFrame();
-    this.applyChat((reducer) => reducer.noteStopAccepted(), true);
+    if (sameTurn()) this.applyChat((chat) => chat.noteStopAccepted(), true);
   }
 
   async refreshPending(): Promise<void> {

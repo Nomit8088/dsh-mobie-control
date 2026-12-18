@@ -6,13 +6,15 @@
 
 普通 `/mobile/bot-v1` 上的 `personal/control` 支持发现个人授权和默认工作区、管理工作区、开空会话、观察、发送及停止。节点以 `observe` 交换视图与 Web 操作，按原请求和修订号处理后回传确认。`accepted` 只表示已受理。会话状态、原请求正常或异常结束证据、原生待发项分别判断。未知结果禁止自动重放。`/mobile/bot-v2` 的受管任务协议独立。
 
+个人停止命令只在在线时执行。节点重新观察运行状态、游标、位置、中断记录和原生待发项，有在途队首时另核对原请求。返回过期、结果未知或状态变化时先刷新会话。宿主的 `cancel` 作用于调用时的当前运行，无法原子指定历史回合。断线后不补发停止命令。
+
 状态：当前维护。本文定义 Host/Bridge 共用业务方法、帧格式、[Bot 应用连接器扩展](#bot-应用连接器协议)与 APK 更新分发。当前 `mobile/v3` 握手、策略、会话 ACL 及原操作契约见[公网平台协议](platform.md)（已彻底移除废弃的 `mobile/v2` 独立链路）。
 
 ## 1. 范围与责任
 
 托管 App 经内嵌 Tailscale 使用 `/mobile/v3` 连接 Bridge，由平台签发授权，Bridge 按当前策略执行（不再提供 `/mobile/v2` 或本机扫码配对/管理页面；本机 admin 仅保留 loopback JSON 诊断接口）。Gateway 提供 APK 分发和公网控制面。
 
-会话业务适配 `ctx.sessionController`；持久事件、assistant 流、审批提问与可选能力见 §4–§7。独立 Bot 的[回合状态与断线恢复](../bot/architecture.md#63-会话帧断线恢复确认卡片与附件契约-p0-6)、[Bot 聊天能力协商](../bot/architecture.md#64-botv1-聊天能力协商)、[连接应用](../bot/architecture.md#11-连接应用)及[通用 Personal Agent 底座（记忆、多话题、人格编排与只读 Skills）](../bot/architecture.md#12-通用-personal-agent-底座phase-1记忆多话题人格编排与只读-skills)见 Bot 架构文档。本文的 DSH owner `$events` 仲裁是宿主内部服务，与 APK 分发 Gateway 无关。适用的宿主版本与 API 见[会话控制与事件](implementation-facts.md#会话控制与事件)、[审批、提问和 owner 会话](implementation-facts.md#审批提问和-owner-会话)及[工作区](implementation-facts.md#工作区)。
+会话业务适配 `ctx.sessionController`；持久事件、assistant 流、审批提问与可选能力见 §4–§7。独立 Bot 的[回合状态与断线恢复](../bot/architecture.md#63-会话帧断线恢复确认卡片与附件契约p0-6)、[Bot 聊天能力协商](../bot/architecture.md#64-botv1-聊天能力协商)、[连接应用](../bot/architecture.md#11-连接应用)及[通用 Personal Agent 底座（记忆、多话题、人格编排与只读 Skills）](../bot/architecture.md#12-通用-personal-agent-底座phase-1记忆多话题人格编排与只读-skills)见 Bot 架构文档。本文的 DSH owner `$events` 仲裁是宿主内部服务，与 APK 分发 Gateway 无关。适用的宿主版本与 API 见[会话控制与事件](implementation-facts.md#会话控制与事件)、[审批、提问和 owner 会话](implementation-facts.md#审批提问和-owner-会话)及[工作区](implementation-facts.md#工作区)。
 
 源码依据：[常量](../../packages/mobile-protocol/src/constants.ts)、[帧](../../packages/mobile-protocol/src/frames.ts)、[签名](../../packages/mobile-protocol/src/sign.ts)、[端点校验](../../packages/mobile-protocol/src/tailnet.ts)。
 

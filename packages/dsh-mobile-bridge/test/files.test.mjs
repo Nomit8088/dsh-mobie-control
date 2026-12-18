@@ -128,6 +128,23 @@ test("stat uses the exact history cut and original file index", async () => {
   assert.equal(value.description, undefined); // description lives on the event, not the stat
 });
 
+test("relative declarations never fall back to the host cwd when session lookup fails", async () => {
+  const sessions = fakeSessions([presentedEvent(5, [{ path: "a.md" }, { path: "/absolute.md" }])]);
+  sessions.list = async () => { throw new Error("session list unavailable"); };
+  const file = { version: "v1", bytes: TEXT_BYTES };
+  const fs = fakeFs(new Map([[WORKSPACE + "\\a.md", file], ["\\absolute.md", file]]));
+  const resolved = [];
+  const resolve = fs.resolve;
+  fs.resolve = (path, options) => { resolved.push(path); return resolve(path, options); };
+  const service = new FileService({ fs, sessions });
+  const args = { sessionId: "s_1", target: { seq: 5, index: 0 } };
+  await assert.rejects(service.read(SCOPE, "c1", args), { code: "file/not-found" });
+  await assert.rejects(service.locate(SCOPE, args), { code: "file/not-found" });
+  await assert.rejects(service.declaredTarget(SCOPE, args), { code: "file/not-found" });
+  assert.deepEqual(resolved, []);
+  assert.equal((await service.stat(SCOPE, { ...args, target: { seq: 5, index: 1 } })).version, "v1");
+});
+
 test("stat reports out-of-workspace declarations instead of hiding them", async () => {
   const secret = new TextEncoder().encode("-----BEGIN PRIVATE KEY-----\n");
   const service = makeService(

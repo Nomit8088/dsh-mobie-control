@@ -8,6 +8,8 @@ interface Dependencies {
     controller: SessionControllerLike;
     workspaces: WorkspaceService;
     agent(id: string): TaskAgentLike | undefined;
+    agents?(): readonly TaskAgentLike[];
+    jobs(id?: string): readonly Record<string, unknown>[] | undefined;
     pending(id: string): boolean;
     approval(session: TaskSessionLike): boolean;
     flush(session: TaskSessionLike): Promise<boolean | void> | undefined;

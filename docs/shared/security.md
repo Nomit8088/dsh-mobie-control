@@ -6,6 +6,8 @@
 
 个人消息使用 DSH 的实际权限与审批机制。模型无法通过个人工具回答提问、放行敏感操作或选择免审批策略。主机策略决定具体何时询问。电脑和手机共享当前会话，停止仅针对当前运行，后台进程及其文件占用可能继续存在。冲突检查不能证明外部 IDE、服务或其他进程已释放资源。
 
+个人 Bot 仅在同名的 `workspace-write` 或 `read-only` 预设解析为对应沙箱且 `approval=ask` 时允许投递。管理员需核对审批处理器只允许本人应答。DSH 的 `ask` 只处理工具实际提出的请求，其他插件仍可能参与决议。`danger-full-access` 会直接放行文件和命令，即使搭配 `ask` 也不能保证敏感操作逐项询问。Bridge 保留该限制，不修改本人的原生会话权限。`never` 会拒绝需要询问的请求，无法用作本人审批。
+
 任务历史的协商字段仅用于读取既有授权下的原命令证据。手机本地摘要可发现部分损坏和中断，无法抵御整库回滚或同时删除数据与摘要。历史冲突复核只保存最近判断的指纹，不授予解锁权限。宿主进程观察依赖受信监督器，挑战值无法识别由失信监督器重新包装的旧快照。
 
 状态：当前维护。覆盖公网平台、Bridge 业务连接、App 本机权限、文件及 APK。协议细节见[平台](platform.md)与[业务和更新](protocol.md)。
@@ -105,7 +107,7 @@ Bridge 只在固定所有者的独占实例、成员有效且没有 `botHostGran
 
 ### Phase 2 连接器出站与无人值守边界
 
-- GitLab、CTeam 和 Obsidian 的默认公网路由仅接受规范 DNS 主机的 HTTPS/443。命中节点 `intranetHostAllowlist` 的精确主机、端口与连接器类型时，路由要求账号同时开启 `connectors`、`intranetConnectors`，即使该主机解析到公网 IP。白名单额外接受 RFC 1918 和 IPv6 ULA 的 DNS 结果。Tailnet 地址与域名、回环、链路本地、云元数据以及平台和节点自身主机均被拒绝。节点检查全部 DNS 结果并固定实际拨号 IP，HTTPS 校验原主机名与证书，拒绝所有重定向。只有 GitLab 和 CTeam 的白名单规则可显式设置 `allowHttp: true`，此时 HTTP 请求在链路上明文传输令牌。Obsidian 始终使用 HTTPS，匹配白名单的 `gitlab` 类。内网例外只用于这三种连接器，浏览器、公开网页读取与远程 MCP 继续执行各自公网规则。[网络实现](../../packages/bot-runtime/src/connector-http.ts) · [节点配置](../../deploy/bot-runtime/README.md#gitlab-cteam-与-obsidian)
+- GitLab、CTeam 和 Obsidian 的默认公网路由仅接受规范 DNS 主机的 HTTPS/443。命中节点 `intranetHostAllowlist` 的精确主机、端口与连接器类型时，路由要求账号同时开启 `connectors`、`intranetConnectors`，即使该主机解析到公网 IP。白名单额外接受 RFC 1918 和 IPv6 ULA 的 DNS 结果。Tailnet 地址与域名、回环、链路本地、云元数据以及平台和节点自身主机均被拒绝。节点检查全部 DNS 结果并固定实际拨号 IP，HTTPS 校验原主机名与证书，拒绝所有重定向。只有 GitLab 和 CTeam 的白名单规则可显式设置 `allowHttp: true`，此时 HTTP 请求在链路上明文传输令牌。Obsidian 始终使用 HTTPS，匹配白名单的 `gitlab` 类。内网例外只用于这三种连接器，浏览器、公开网页读取与远程 MCP 继续执行各自公网规则。[网络实现](../../packages/bot-runtime/src/connector-http.ts) · [节点配置](../../deploy/bot-runtime/README.md#gitlabcteam-与-obsidian)
 - 节点在已认证的 Bot 会话内接受凭据，以 AES-256-GCM 按平台、节点、账号、连接器和修订隔离落库。连接视图与模型工具均不回传凭据。CTeam 还要求 `enterpriseConnectors` 与节点明确的只读接口映射。GitLab 的受限写操作逐次绑定确认与连接修订。Obsidian 的默认笔记写入策略为逐次确认，手动切换自动写笔记后仍受 Markdown 路径、目录和配额约束。运行时复核实时授权，并对撤权中的操作发出中止信号。[连接服务](../../packages/bot-runtime/src/app-connections.ts)
 - Obsidian Git 在独立编译 worker 中通过 `execFile` 直接运行，固定参数与环境，HTTPS 保留证书和主机名校验并固定已审核 IP，关闭重定向、代理、hooks、子模块与凭据助手。Git 进程组受超时与取消约束。库同步仅允许快进，推送禁止强制覆盖，冲突返回明确状态。Vault 路径相对于 `vault:/`，只有获准的 Markdown 笔记可写，Skills 目录只通过 Git 同步读入。路径、软链接和文件、Vault 配额在节点复核。[Git 调用](../../packages/bot-runtime/src/obsidian-git.ts) · [Vault 实现](../../packages/bot-runtime/src/obsidian-vault.ts)
 - 无人值守模型只获得基础只读工具与显式放行的 Google Workspace、QQ 邮箱、GitLab、CTeam、Obsidian 读工具，要求实时授权、连接有效且当前 Bot 已开启。原有公网搜索和只读浏览器仍按权限开放。禁止挂载第三方 CLI、所有 MCP、电脑控制、应用写入、审批型下载和定时任务管理工具。任务使用账号允许模型，复核当前策略并计入共享 UTC 日配额。提醒推送只携带脱敏投递信息。[任务运行](../../packages/bot-runtime/src/engine/mastra-engine.ts) · [Bot 架构](../bot/architecture.md#133-无人值守定时任务)

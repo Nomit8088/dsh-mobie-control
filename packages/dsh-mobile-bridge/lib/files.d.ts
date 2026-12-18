@@ -130,6 +130,7 @@ export declare class FileService {
     realpathOf(path: string): Promise<string>;
     private scanDeclarations;
     private rootTargetOf;
+    private resolvePath;
     private resolveWithRoot;
     stat(scope: FileScope, args: {
         sessionId: string;

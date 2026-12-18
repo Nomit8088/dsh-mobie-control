@@ -12,18 +12,15 @@ test('installed DSH runtime carries true exec.agent, scopes tools, preserves sou
  const require = createRequire(pathToFileURL(sdkRoot + '/package.json'));
  const load = async name => import(pathToFileURL(require.resolve(name)).href);
  const { Context } = await load('@deepseek-ai/cordis');
- const { ToolRuntime } = await load('@deepseek-ai/dsh-tools');
- const { NativeToolExecutor } = await load('@deepseek-ai/dsh-tool-executor-native');
+ const { ToolsService } = await load('@deepseek-ai/dsh-tools');
+ const { NativeToolRegistry } = await load('@deepseek-ai/dsh-tool-registry-native');
  const { createScope, scopeTarget } = await load('@deepseek-ai/dsh-scope');
  const { createUserMessage } = await load('@deepseek-ai/dsh-llm');
  const ctx = new Context();
  ctx.provide('systemPrompt', { tools:()=>()=>{}, section:()=>()=>{} });
- const runtime = new ToolRuntime(ctx);
- // The installed SDK dispatches batches through a contributed executor. Keep
- // its real policy/dispatch pipeline inside this isolated composition.
- const executor = new NativeToolExecutor(ctx);
- const disposeExecutor = runtime.setExecutor(executor);
- t.after(disposeExecutor);
+ const runtime = new ToolsService(ctx);
+ const registry = new NativeToolRegistry();
+ t.after(runtime.setRoot(registry));
  const messages=[];
  const agent={id:'real-agent',session:{id:'real-agent',requestHeader:()=>({config:{provider:'p',model:'m'}})},steer:message=>{messages.push(JSON.parse(JSON.stringify(message)));},inject:()=>{}};
  const scope=createScope(ctx,agent);agent.ctx=scope.ctx;
@@ -42,7 +39,7 @@ test('installed DSH runtime carries true exec.agent, scopes tools, preserves sou
  const message=createUserMessage({id:'original-human',content:[{type:'text',text:'real goal'}],source:{kind:'user'}});
  const carrier=scopeTarget(agent,agent),signal=new AbortController().signal;
  t.after(async () => { channel.dispose(); await scope.dispose(); });
- assert.equal(runtime.selectExecutor(agent),executor);
+ assert.ok(registry.get('device_control_discover',agent));
  const execute = async (name, callId, args) => {
   const batch = await ctx.get('tools').execute({
    calls:[{type:'tool-call',id:callId,name,arguments:JSON.stringify(args)}],agent,signal,

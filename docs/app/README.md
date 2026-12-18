@@ -12,4 +12,4 @@
 
 跨模块接口和运行范围见[协议](../shared/protocol.md)、[权限模型](../shared/security.md)与[现状表](../shared/feature-matrix.md)。发布规则见[独立发布](../releases.md)。
 
-设置、账号和电脑管理见[使用说明](usage.md#侧栏账号与电脑管理)。后台连接与可选独立推送的接线见[开发指南](development.md#设置账号与电脑管理)，实测范围见[现状表](../shared/feature-matrix.md#目标环境验收)。
+设置、账号和电脑管理见[使用说明](usage.md#侧栏账号与电脑管理)。后台连接与可选独立推送的接线见[开发指南](development.md#设置账号与电脑管理)，推送条件见[现状表](../shared/feature-matrix.md#部署与环境依赖)。

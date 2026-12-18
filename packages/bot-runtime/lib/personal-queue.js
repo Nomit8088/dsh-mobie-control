@@ -177,8 +177,15 @@ export class PersonalQueue {
         });
         if (request.action === 'stop') {
             q.actor = actor;
-            const live = await this.call(q, { action: 'observe', botId: actor.botId, sessionId }, signal);
-            if (!('observation' in live) || live.observation.state !== 'running' || live.observation.cursor !== q.cursor
+            const head = pending(q.view);
+            const requestId = head && hash(id, head.id);
+            const live = await this.call(q, { action: 'observe', botId: actor.botId, sessionId,
+                ...(requestId ? { requestId } : {}) }, signal);
+            if (!('observation' in live))
+                throw unknown();
+            const { state, cursor, nativePending, requestId: observed, completedId, endedId, location, interruption } = live.observation;
+            if (state !== 'running' || cursor !== q.cursor || nativePending || observed !== requestId
+                || completedId || endedId || location !== q.location || interruption !== q.interruption
                 || this.read(id)?.view.revision !== q.view.revision)
                 throw changed();
             const result = await this.call(q, { action: 'stop', botId: actor.botId, sessionId, cursor: q.cursor }, signal);
@@ -325,7 +332,11 @@ export class PersonalQueue {
                 if (!current || current.epoch !== before.epoch)
                     return;
                 const head = pending(current.view);
-                if (sending ? head?.id !== sending : current.view.revision !== view.revision)
+                // A concurrent edit or enqueue does not resolve an observation failure.
+                if (head?.id !== (sending ?? original?.id))
+                    return;
+                if (!sending && current.view.revision !== view.revision && (current.view.paused
+                    || current.cursor !== before.cursor || identity(current.actor) !== identity(before.actor)))
                     return;
                 if (head)
                     head.state = 'unknown';
@@ -347,8 +358,11 @@ export class PersonalQueue {
     async tick() {
         if (this.shutdown.signal.aborted || !this.dispatch)
             return;
-        const rows = this.db.prepare('SELECT id FROM personal_queues WHERE wake<=? ORDER BY wake LIMIT 8').all(Date.now());
-        await Promise.allSettled(rows.map(row => this.poll(String(row.id))));
+        const rows = this.db.prepare('SELECT id,wake FROM personal_queues WHERE wake<=? ORDER BY wake LIMIT 8').all(Date.now());
+        await Promise.allSettled(rows.map(row => this.poll(String(row.id)).catch(() => {
+            // Back off unreadable rows without replacing their data or a newer wake time.
+            this.db.prepare('UPDATE personal_queues SET wake=? WHERE id=? AND wake=?').run(Date.now() + 10000, row.id, row.wake);
+        })));
     }
     start() {
         if (!this.timer)

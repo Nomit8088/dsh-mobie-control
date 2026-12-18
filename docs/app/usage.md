@@ -159,7 +159,7 @@ Gateway 开启个人技能库模式时，这一栏改名为「个人技能库」
 
 #### CTeam
 
-「CTeam」只在当前 Bot 连接已协商该能力时显示。需要管理员开启企业连接器权限，并由节点配置工作项查询接口。打开详情，填写 CTeam 用户 ID 和访问令牌，点「验证并保存」。Bot 可搜索工作项、按编号查找或读取详情。内网部署另需管理员和节点放行。[节点配置](../../deploy/bot-runtime/README.md#gitlab-cteam-与-obsidian)
+「CTeam」只在当前 Bot 连接已协商该能力时显示。需要管理员开启企业连接器权限，并由节点配置工作项查询接口。打开详情，填写 CTeam 用户 ID 和访问令牌，点「验证并保存」。Bot 可搜索工作项、按编号查找或读取详情。内网部署另需管理员和节点放行。[节点配置](../../deploy/bot-runtime/README.md#gitlabcteam-与-obsidian)
 
 #### Obsidian
 

@@ -105,15 +105,16 @@ function SessionQueue({ store, context, target, onOpen, onClose }: Props & { tar
       onPress={() => {
         const queue = queueRef.current;
         if (!queue || !view || busy || intent.current !== version) return;
-        intent.current++;
-        setDraft("");
-        void queue.run({ action: "enqueue", text: draft });
+        const submitted = ++intent.current;
+        void queue.run({ action: "enqueue", text: draft }).then(ok => {
+          if (ok && queueRef.current === queue && intent.current === submitted) setDraft("");
+        });
       }} />
     {view?.items.map((item, index) => <Card key={item.id}>
       <Hint>{index + 1} · {items[item.state]}</Hint>
       <Text selectable style={body}>{item.text}</Text>
       {edit?.id === item.id ? <>
-        <TextInput accessibilityLabel="编辑待发原文" multiline value={edit.text} style={input} onChangeText={value => setEdit({ ...edit, text: value })} />
+        <TextInput accessibilityLabel="编辑待发原文" editable={!busy} multiline value={edit.text} style={input} onChangeText={value => setEdit({ ...edit, text: value })} />
         {view.revision !== edit.revision && <Hint>队列已变化，请取消编辑后重新核对。</Hint>}
         <View style={row}>
           <ActionButton size="sm" label="保存" disabled={busy || view.revision !== edit.revision || !allowsChange(view, { action: "edit", ...edit })}

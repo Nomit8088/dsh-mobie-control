@@ -457,13 +457,35 @@ export class BotDshDispatch {
         return { hostId: host.hostId, workspaces: list.map(({ path: _path, ...workspace }) => workspace) };
       }
       if (request.action === "list_sessions") {
-        const result = row(await client.request("session/list/page", { limit: 50,
-          ...(request.workspaceId ? { workspaceId: request.workspaceId } : {}) }));
+        // Bridge cursors are scoped to this authenticated connection.
+        const items: Row[] = [];
+        const seen = new Set<string>();
+        const cursors = new Set<string>();
+        let cursor: string | undefined;
+        do {
+          const page = row(await client.request("session/list/page", { limit: 50,
+            ...(request.workspaceId ? { workspaceId: request.workspaceId } : {}), ...(cursor ? { cursor } : {}) }));
+          if (!Array.isArray(page.items) || page.items.length > 50 || typeof page.hasMore !== 'boolean'
+            || (page.hasMore ? !page.items.length || !id(page.nextCursor) : page.nextCursor !== undefined)) {
+            throw new BotError('dsh/target-changed');
+          }
+          for (const item of rows(page.items)) {
+            const sessionId = id(item.sessionId);
+            if (!sessionId || seen.has(sessionId) || (request.workspaceId && item.workspaceId !== request.workspaceId)) {
+              throw new BotError('dsh/target-changed');
+            }
+            seen.add(sessionId);
+            items.push(item);
+          }
+          cursor = id(page.nextCursor);
+          if (cursor && cursors.has(cursor)) throw new BotError('dsh/target-changed');
+          if (cursor) cursors.add(cursor);
+        } while (cursor && cursors.size < 20);
         const pending = await this.pending(client);
-        return { hostId: host.hostId, sessions: rows(result.items).flatMap(item => {
+        return { hostId: host.hostId, sessions: items.flatMap(item => {
           const summary = this.sessionSummary(item, pending);
           return summary ? [summary] : [];
-        }), hasMore: result.hasMore === true };
+        }), hasMore: !!cursor };
       }
       const item = await this.session(client, request.sessionId);
       const pending = await this.pending(client);

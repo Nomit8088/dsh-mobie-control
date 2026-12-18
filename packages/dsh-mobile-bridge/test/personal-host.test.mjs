@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempDisposableSync, mkdirSync, realpathSync, symlinkSync, writeFileSync, readFileSync } from 'node:fs';
+import { mkdtempDisposableSync, mkdirSync, realpathSync, renameSync, symlinkSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Bridge } from '../lib/bridge.js';
@@ -25,9 +25,10 @@ function setup(t) {
   const events = [], calls = [], others = [];
   const session = {id:sessionId,header:{cwd:path},get seq(){return events.length},snapshotEvents:()=>[...events]};
   const agent = {id:sessionId,session,status:'idle',inbox:{nextStep:[],nextTurn:[]}};
-  const state = {pendingInput:[],permission:'workspace-write',flush:true};
-  const services = {agents:{get:id=>id===sessionId ? agent : undefined},sessions:{flush:async()=>state.flush},
-    permissionPresets:{current:()=>state.permission,resolve:sandbox=>({sandbox,approval:state.approval??'ask'})},approval:{request(){assert.fail('Bot must never answer owner approvals')}}};
+  const state = {pendingInput:[],permission:'workspace-write',flush:true,agents:[agent],jobs:[]};
+  const services = {agents:{get:id=>state.agents.find(a=>a.id===id),list:()=>state.agents},sessions:{flush:async()=>state.flush},
+    jobs:{list:id=>state.jobs?.filter(job=>id === undefined || job.owner===undefined || job.owner===id)},
+    permissionPresets:{current:()=>state.permission,resolve:sandbox=>({sandbox:state.sandbox??sandbox,approval:state.approval??'ask'})},approval:{request(){assert.fail('Bot must never answer owner approvals')}}};
   const controller = {
     resolveAgent:async()=>({agent}),list:async()=>({items:[{sessionId},...others]}),
     state:async()=>({active:true,cursor:session.seq-1,running:agent.status==='running',queue:[...agent.inbox.nextTurn,...agent.inbox.nextStep],pendingInput:state.pendingInput}),
@@ -63,7 +64,7 @@ function setup(t) {
     append('user/message',message);
     if (kind) append('turn/end',{turn:n,reason:{kind}});
   }
-  return {scope,grant,bridge,policy,state,agent,events,calls,others,run,observe,send,turn,path,controller,workspaces};
+  return {scope,grant,bridge,policy,state,agent,events,calls,others,run,observe,send,turn,path,controller,workspaces,services,append};
 }
 
 test('personal lease, current owner, grant and approval gates apply at dispatch',async t=>{
@@ -82,8 +83,13 @@ test('personal lease, current owner, grant and approval gates apply at dispatch'
   await assert.rejects(observe(),{code:'permission/denied'});
   grant.hostApprovalRequired=true;
   const {cursor}=await observe();
-  state.permission='danger-full-access';
+  for (const preset of ['danger-full-access','auto','custom','alias']) {
+    state.permission=preset;state.sandbox=preset==='danger-full-access' ? preset : 'workspace-write';
+    await assert.rejects(send(cursor),{code:'permission/denied'});
+  }
+  state.permission='workspace-write';state.sandbox='danger-full-access';
   await assert.rejects(send(cursor),{code:'permission/denied'});
+  delete state.sandbox;
   state.permission='workspace-write';state.approval='never';
   await assert.rejects(send(cursor),{code:'permission/denied'});
   state.approval='ask';
@@ -148,6 +154,98 @@ test('aborted request keeps its own endedId and a later normal owner turn cannot
   const stopped=await observe(requestId);assert.equal(stopped.state,'stopped');assert.equal(stopped.endedId,requestId);
   turn(2,'completed','owner');const later=await observe(requestId);
   assert.equal(later.state,'completed');assert.equal(later.endedId,requestId);assert.equal(later.completedId,undefined);
+});
+
+test('a registered session path replaced by a symlink cannot authorize a new send',async t=>{
+  const {observe,grant,path,calls}=setup(t);
+  renameSync(path,path+'-saved');symlinkSync(grant.worktreeRoot,path,'dir');
+  await assert.rejects(observe(),{code:'operation/unknown'});
+  assert.equal(calls.length,0);
+});
+
+test('open replay cannot rebind a receipt to a different physical workspace',async t=>{
+  const {run,grant,workspaces,calls}=setup(t);
+  const request={action:'open',workspaceId:'w1',requestId};
+  await run(request);
+  workspaces[0].path=grant.worktreeRoot;
+  await assert.rejects(run(request),{code:'operation/unknown'});
+  assert.equal(calls.length,1);
+});
+
+test('overlapping live children, projected directories and outstanding jobs block personal sends',async t=>{
+  const {observe,send,state,grant,path,others,workspaces,calls}=setup(t);
+  const child=join(path,'child');mkdirSync(child);
+  const sibling=path+'2';mkdirSync(sibling);
+  const {cursor}=await observe();
+  const peer={id:'child',status:'running',session:{header:{cwd:child}},inbox:{nextStep:[],nextTurn:[]}};
+  state.agents.push(peer);
+  assert.equal((await observe()).state,'conflict');
+  peer.session.header.cwd=grant.projectRoot;
+  assert.equal((await observe()).state,'conflict');
+  peer.session.header.cwd=sibling;
+  assert.equal((await observe()).state,'idle');
+  workspaces.push({id:'w2',path:sibling,sessionIds:['child']});
+  others.push({sessionId:'child',cwd:sibling,projections:{values:{workingDirectory:child}}});
+  assert.equal((await observe()).state,'conflict');
+  peer.status='idle';
+  state.jobs=[{owner:'child',status:'running'}];
+  assert.equal((await observe()).state,'conflict');
+  others.length=0;
+  assert.equal((await observe()).state,'idle');
+  state.jobs=[{owner:sessionId,status:'stopping'}];
+  assert.equal((await observe()).state,'conflict');
+  await assert.rejects(send(cursor));assert.equal(calls.length,0);
+  state.jobs[0].status='killed';
+  assert.equal((await observe()).state,'unknown');
+});
+
+test('jobs outside the live agent registry still fence their own workspace',async t=>{
+  const {state,observe,workspaces,others,grant,path}=setup(t);
+  state.jobs=[{owner:'cold',status:'running'}];
+  workspaces[0].sessionIds.push('cold');
+  assert.equal((await observe()).state,'conflict');
+  workspaces[0].sessionIds.pop();others.push({sessionId:'cold',cwd:path});
+  assert.equal((await observe()).state,'conflict');
+  others[0].cwd=grant.worktreeRoot;
+  assert.equal((await observe()).state,'idle');
+});
+
+test('unowned activity and unavailable jobs block sends but preserve observation and stop',async t=>{
+  const {state,services,observe,send,agent,run,calls,turn}=setup(t);
+  state.jobs=[{status:'running'}];
+  const uncertain=await observe();assert.equal(uncertain.state,'unknown');
+  await assert.rejects(send(uncertain.cursor));assert.equal(calls.length,0);
+  state.jobs=[{id:'old',status:'failed',startedAt:5,finishedAt:8}];
+  assert.equal((await observe()).state,'idle');
+  services.jobs.list=()=>{throw Error('reload')};
+  assert.equal((await observe()).state,'unknown');
+  delete services.jobs;
+  assert.equal((await observe()).state,'unknown');
+  turn(1,null,'owner');agent.status='running';
+  await run({action:'stop',sessionId,cursor:(await observe()).cursor});
+  assert.equal(calls.length,1);
+});
+
+test('failed and killed job views require matching producer settlement until registry removal',async t=>{
+  const {state,observe,append}=setup(t);
+  const job={id:'bash-123',owner:sessionId,startedAt:10,finishedAt:20,status:'failed'};
+  state.jobs=[job];
+  const settle=props=>append('job/settled',{...job,jobId:job.id,producerReported:true,cause:'producer',...props});
+  assert.equal((await observe()).state,'unknown');
+  settle({producerReported:false,cause:'teardown'});
+  assert.equal((await observe()).state,'unknown');
+  settle({owner:'other'});settle({finishedAt:21});
+  assert.equal((await observe()).state,'unknown');
+  settle({});
+  assert.equal((await observe()).state,'idle');
+  job.status='killed';
+  assert.equal((await observe()).state,'unknown');
+  settle({cause:'kill'});
+  assert.equal((await observe()).state,'idle');
+  job.status='completed';
+  assert.equal((await observe()).state,'idle');
+  state.jobs=[];
+  assert.equal((await observe()).state,'idle');
 });
 
 test('authorized roots permit registration and local new-branch worktree only',async t=>{

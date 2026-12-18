@@ -714,7 +714,7 @@ GitLab、CTeam 和 Obsidian 按账号保存连接，连接成功后默认对该�
 | CTeam | 节点固定 `baseUrl` 和显式 `cteam.openApi` 读操作映射，账号额外需要 `enterpriseConnectors`。用户提供 `userId` 与访问令牌，`bot_cteam_read` 只开放搜索工作项、按编号查找及按 32 位十六进制 UUID 读详情。仅开启 `cteam.enabled` 时能力缺席。 |
 | Obsidian | 每账号一份 HTTPS Git 仓库与分支。`bot_obsidian_read` 浏览目录、查最近更新、搜索和读取 Markdown。`bot_obsidian_write` 仅创建、追加或更新允许目录的笔记，执行策略为默认逐次确认 `always_ask` 或自动写笔记 `auto_notes`。 |
 
-[运行时连接服务](../../packages/bot-runtime/src/app-connections.ts) · [模型工具](../../packages/bot-runtime/src/capabilities/app-connections.ts) · [节点配置](../../deploy/bot-runtime/README.md#gitlab-cteam-与-obsidian)
+[运行时连接服务](../../packages/bot-runtime/src/app-connections.ts) · [模型工具](../../packages/bot-runtime/src/capabilities/app-connections.ts) · [节点配置](../../deploy/bot-runtime/README.md#gitlabcteam-与-obsidian)
 
 ### P6 隔离知识库服务
 

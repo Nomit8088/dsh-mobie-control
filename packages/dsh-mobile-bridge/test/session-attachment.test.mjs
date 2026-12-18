@@ -11,9 +11,16 @@ function image(bytes = 100000, extra = {}) {
   const data = Buffer.alloc(bytes, 12);
   return { attachment: { attachmentId: `sha256:${createHash("sha256").update(data).digest("hex")}`, mediaType: "image/png", bytes, width: 100, height: 100, ...extra }, data: data.toString("base64") };
 }
+function history(attachment, seq = 1) {
+  const content = [{ type: "image", attachment }];
+  return { records: [{ type: "event", event: { type: "user/message", seq, data: { role: "user", content } } }], hasMore: false };
+}
 function fixture(options = {}) {
   let loaded = options.image ?? image(); let calls = 0; let now = 0; let allowed = true;
-  const controller = { attachment: async (args) => { calls++; assert.equal(args.sessionId, "s1"); return loaded; } };
+  const controller = {
+    page: async ({ address }) => address.sessionId === "s1" ? history(loaded.attachment) : { records: [], hasMore: false },
+    attachment: async (args) => { calls++; assert.equal(args.sessionId, "s1"); assert.deepEqual(args.attachment, loaded.attachment); return loaded; },
+  };
   const service = new SessionAttachmentService(controller, options.budget ?? 1024 * 1024, () => now);
   const ctx = { connectionId: "c1", generation: 1, scope: { deviceId: "d1", bindingId: "b1" }, requestId: "r1", authorize() { if (!allowed) throw new BridgeError("auth/binding-revoked"); } };
   const args = { sessionId: "s1", attachmentId: loaded.attachment.attachmentId };
@@ -35,6 +42,37 @@ test("durable image windows reconstruct exact data with bounded frames and scope
   const eof = await h.service.read(h.ctx, { ...h.args, offset });
   assert.equal(eof.length, 0); assert.equal(eof.eof, true);
   await assert.rejects(h.service.read(h.ctx, { ...h.args, offset: offset + 1 }), rejected("protocol/args-invalid"));
+});
+
+test("rc.4 reads only an image reference found in the addressed session's user history", async () => {
+  const h = fixture();
+  const loaded = image();
+  const cursors = [];
+  h.controller.page = async ({ address, beforeSeq }) => {
+    assert.equal(address.kind, "session");
+    cursors.push(beforeSeq);
+    if (beforeSeq === 10 && address.sessionId === "s1") return history(loaded.attachment);
+    const page = history(loaded.attachment, 10);
+    page.records[0].event.type = "tool/result";
+    page.hasMore = beforeSeq === undefined;
+    return page;
+  };
+  await assert.rejects(h.service.read(h.ctx, { ...h.args, sessionId: "foreign" }), rejected("session/attachment-invalid"));
+  assert.equal(h.calls, 0);
+  await h.service.read(h.ctx, h.args);
+  assert.deepEqual(cursors, [undefined, 10, undefined, 10]);
+  assert.equal(h.calls, 1);
+});
+
+test("missing history, stalled paging and loss of authority never issue a host image read", async () => {
+  const h = fixture();
+  h.controller.page = undefined;
+  assert.equal(h.service.available, false);
+  h.controller.page = async () => ({ ...history(image(3).attachment), hasMore: true });
+  await assert.rejects(h.service.read(h.ctx, h.args), rejected("session/attachment-read-failed"));
+  h.controller.page = async () => { h.revoke(); return history(image().attachment); };
+  await assert.rejects(h.service.read(h.ctx, h.args), rejected("auth/binding-revoked"));
+  assert.equal(h.calls, 0);
 });
 
 test("input validation rejects upload ids, paths, unsafe offsets and oversized windows before host access", async () => {
@@ -77,8 +115,10 @@ test("cache keys isolate session, connection, binding and generation and expire 
 
 test("authorization and connection release block cached bytes and late host results", async () => {
   for (const action of ["revoke", "release", "dispose"]) {
-    const h = fixture(); const gate = deferred(); h.controller.attachment = () => gate.promise;
+    const h = fixture(); const gate = deferred(); const started = deferred();
+    h.controller.attachment = () => { started.resolve(); return gate.promise; };
     const waiting = h.service.read(h.ctx, h.args);
+    await started.promise;
     if (action === "revoke") h.revoke(); else if (action === "release") h.service.releaseConnection(h.ctx.connectionId); else h.service.dispose();
     gate.resolve(image());
     await assert.rejects(waiting, rejected(action === "revoke" ? "auth/binding-revoked" : "session/attachment-unavailable"));
@@ -90,8 +130,10 @@ test("authorization and connection release block cached bytes and late host resu
 
 test("host work is globally bounded even if disconnected host operations ignore cancellation", async () => {
   const h = fixture(); const gates = [deferred(), deferred()]; let index = 0;
-  h.controller.attachment = () => gates[index++].promise;
+  const started = deferred();
+  h.controller.attachment = () => { if (index === 1) started.resolve(); return gates[index++].promise; };
   const first = h.service.read(h.ctx, h.args); const second = h.service.read({ ...h.ctx, connectionId: "c2" }, h.args);
+  await started.promise;
   h.service.releaseConnection("c1");
   await assert.rejects(h.service.read({ ...h.ctx, connectionId: "c3" }, h.args), rejected("session/attachment-busy"));
   gates.forEach((gate) => gate.resolve(image()));
@@ -113,7 +155,7 @@ test("missing host method and host errors degrade safely without leaking host di
 });
 
 function rpcFixture() {
-  const loaded = image(32); const ctx = { sessionController: { attachment: async () => loaded }, get: () => undefined };
+  const loaded = image(32); const ctx = { sessionController: { page: async () => history(loaded.attachment), attachment: async () => loaded }, get: () => undefined };
   const bridge = new Bridge(ctx, { dataDir: ".tmp/unused-history-image" });
   bridge.store = { current: { version: 3 } };
   let admitted = { admit: true };
@@ -150,8 +192,10 @@ test("dispatch advertises only actual host support and requires negotiated read 
 
 test("dispatch rechecks binding, lease, revocation and generation before releasing asynchronous data", async () => {
   for (const change of ["closed", "expired", "revoked", "generation"]) {
-    const h = rpcFixture(); const gate = deferred(); h.ctx.sessionController.attachment = () => gate.promise;
+    const h = rpcFixture(); const gate = deferred(); const started = deferred();
+    h.ctx.sessionController.attachment = () => { started.resolve(); return gate.promise; };
     const waiting = h.rpc();
+    await started.promise;
     if (change === "closed") h.connection.state = "closed";
     if (change === "expired") h.deny("auth/expired");
     if (change === "revoked") h.deny("auth/binding-revoked");

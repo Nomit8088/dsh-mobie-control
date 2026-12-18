@@ -39,7 +39,7 @@ import { GoalService } from "./goals.ts";
 import { ScheduleService } from "./schedules.ts";
 import { PluginActionRegistry, type MobileInteractionsService } from "./plugin-interactions.ts";
 import { CAP_PLUGIN_INTERACTIONS, SCHEDULE_CAPABILITIES } from "@dsh-mobile/protocol";
-import { ActivityService } from "./activity.ts";
+import { ActivityService, type JobsLike } from "./activity.ts";
 import { AdminServer } from "./admin.ts";
 import { loadOrCreateAdminToken } from "./admin-token.ts";
 import { AttachmentService, type AttachmentScope, type FileUploadsLike } from "./attachments.ts";
@@ -69,6 +69,7 @@ import {
   CordisTaskHost,
   type CordisGrantState,
   type CordisTaskHostOptions,
+  type TaskAgentLike,
   type TaskAgentRegistryLike,
   type TaskSessionControllerLike,
   type TaskSessionPersistenceLike,
@@ -211,7 +212,10 @@ function botDshHistory(records: SessionRecord[]): SessionRecord[] {
     const event = data as Record<string, unknown>;
     const turn = typeof event.turn === "number" ? event.turn : undefined;
     if (type === "turn/start" || type === "turn/end") {
-      return [{ type: "event", event: { type, seq, time, data: { turn, reason: typeof event.reason === "string" ? event.reason : undefined } } }];
+      const kind = (event.reason as { kind?: unknown } | undefined)?.kind;
+      const reason = typeof event.reason === 'string' ? event.reason : typeof kind === 'string'
+        && ['completed','aborted','error','blocked','interrupted','max-tokens','forked'].includes(kind) ? kind : undefined;
+      return [{ type: "event", event: { type, seq, time, data: { turn, reason } } }];
     }
     const user = type === "user/message";
     if (!user && type !== "assistant/message") return [];
@@ -1599,6 +1603,8 @@ export class Bridge {
           return host.control(identity,grant,request,{
             sessions, controller:this.ctx.sessionController, workspaces:this.requireWorkspaces(), authorize,
             agent:id => this.optionalService<TaskAgentRegistryLike>('agents')?.get(id),
+            agents:() => this.optionalService<{list?(): TaskAgentLike[]}>('agents')?.list?.() ?? [],
+            jobs:id => this.optionalService<JobsLike>('jobs')?.list(id),
             pending:id => this.requirePending().botSnapshot().items.some(item => item.sessionId === id),
             flush:session => this.optionalService<TaskSessionStoreLike>('sessions')?.flush?.(session),
             approval:session => {

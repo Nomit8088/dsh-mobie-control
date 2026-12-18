@@ -1,6 +1,16 @@
 import { createHash } from "node:crypto";
 import { BridgeError, DEFAULT_LIMITS, SESSION_ATTACHMENT_LIMITS as LIMITS, makeResOk, parseSessionAttachmentArgs } from "@dsh-mobile/protocol";
 const codeOf = (error) => typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
+function imageRef(value, id) {
+    const ref = value;
+    if (!ref || ref.attachmentId !== id || !["image/png", "image/jpeg", "image/webp", "image/gif"].includes(ref.mediaType) ||
+        ![ref.bytes, ref.width, ref.height].every(n => Number.isSafeInteger(n) && n > 0))
+        throw new BridgeError("session/attachment-invalid");
+    if (ref.bytes > LIMITS.maxBytes || ref.width > LIMITS.maxDimension || ref.height > LIMITS.maxDimension ||
+        ref.width * ref.height > LIMITS.maxPixels)
+        throw new BridgeError("session/attachment-too-large");
+    return ref;
+}
 /** A short, bounded immutable cache avoids re-reading a full host log for every
  * small wire window. Entries are scoped to the exact connection, binding,
  * generation, session and durable id; every release rechecks live authority. */
@@ -16,7 +26,34 @@ export class SessionAttachmentService {
         this.maxFrameBytes = maxFrameBytes;
         this.now = now;
     }
-    get available() { return !this.disposed && typeof this.controller?.attachment === "function"; }
+    get available() { return !this.disposed && typeof this.controller?.attachment === "function" && typeof this.controller.page === "function"; }
+    // rc.4 reads a supplied reference without checking membership. Only trust image blocks in this session's user messages.
+    async reference({ sessionId, attachmentId }, current) {
+        const signal = AbortSignal.timeout(15_000);
+        let beforeSeq;
+        for (;;) {
+            signal.throwIfAborted();
+            const page = await this.controller.page({ address: { kind: "session", sessionId }, beforeSeq, maxMessages: 200 }, signal);
+            current();
+            for (const { event } of page.records) {
+                if (event.type !== "user/message")
+                    continue;
+                const content = event.data?.content;
+                if (!Array.isArray(content))
+                    continue;
+                for (const part of content) {
+                    if (part?.type === "image" && part.attachment?.attachmentId === attachmentId)
+                        return imageRef(part.attachment, attachmentId);
+                }
+            }
+            if (!page.hasMore)
+                throw new BridgeError("session/attachment-invalid");
+            const oldest = page.records[0]?.event.seq;
+            if (!Number.isSafeInteger(oldest) || oldest < 1 || (beforeSeq !== undefined && oldest >= beforeSeq))
+                throw new BridgeError("session/attachment-read-failed");
+            beforeSeq = oldest;
+        }
+    }
     key(ctx, args) {
         return JSON.stringify([ctx.connectionId, ctx.generation, ctx.scope.deviceId, ctx.scope.bindingId, args.sessionId, args.attachmentId]);
     }
@@ -59,24 +96,19 @@ export class SessionAttachmentService {
             if (image === undefined) {
                 let loaded;
                 try {
-                    loaded = await this.controller.attachment({ sessionId: args.sessionId, attachmentId: args.attachmentId });
+                    const attachment = await this.reference(args, current);
+                    current();
+                    loaded = await this.controller.attachment({ sessionId: args.sessionId, attachmentId: args.attachmentId, attachment });
                 }
                 catch (error) {
                     current();
                     const code = codeOf(error);
-                    if (["session/not-found", "session/attachment-invalid"].includes(code))
+                    if (["session/not-found", "session/attachment-invalid", "session/attachment-too-large"].includes(code))
                         throw new BridgeError(code);
                     throw new BridgeError("session/attachment-read-failed");
                 }
                 current();
-                const ref = loaded?.attachment;
-                if (!ref || ref.attachmentId !== args.attachmentId || !["image/png", "image/jpeg", "image/webp", "image/gif"].includes(String(ref.mediaType)) ||
-                    !Number.isSafeInteger(ref.bytes) || ref.bytes <= 0 || !Number.isSafeInteger(ref.width) || !Number.isSafeInteger(ref.height) ||
-                    ref.width <= 0 || ref.height <= 0)
-                    throw new BridgeError("session/attachment-invalid");
-                if (ref.bytes > LIMITS.maxBytes || ref.width > LIMITS.maxDimension || ref.height > LIMITS.maxDimension ||
-                    ref.width * ref.height > LIMITS.maxPixels)
-                    throw new BridgeError("session/attachment-too-large");
+                const ref = imageRef(loaded?.attachment, args.attachmentId);
                 if (typeof loaded.data !== "string" || loaded.data.length !== Math.ceil(ref.bytes / 3) * 4 ||
                     !/^[A-Za-z0-9+/]*={0,2}$/.test(loaded.data))
                     throw new BridgeError("session/attachment-invalid");

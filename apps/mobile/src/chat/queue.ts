@@ -28,16 +28,16 @@
  * tested directly under `node --test` (RN component trees are not testable).
  */
 
+import { extractUserAttachments } from "./parse.ts";
+
 /** Which inbox list a queued message sits in. */
 export type QueueTarget = "next-turn" | "next-step";
 
 /**
  * One queued prompt as the phone renders it.
  *
- * `text` is the joined non-empty text blocks. Attachments in queued prompts are
- * deliberately NOT surfaced this round (the feature explicitly excludes
- * attachments from the queue): a queued message whose only content is an image
- * therefore has no text and is dropped rather than shown as a blank row.
+ * `text` is the display summary. Attached messages include labels and cannot
+ * be edited as plain text, which would discard their attachments.
  */
 export interface QueuedMessageView {
   /** DSH `MessageId`; unique across both lists and stable across polls. */
@@ -134,7 +134,8 @@ function parseList(value: unknown, target: QueueTarget, seen: Set<string>): Queu
     if (message.role !== "user") continue;
     const id = typeof message.id === "string" ? message.id.trim() : "";
     if (id.length === 0 || seen.has(id)) continue;
-    const text = textOf(message.content);
+    const labels = extractUserAttachments({ content: message.content }).map(a => `[${a.kind === "image" ? "图片" : "文件"}] ${a.name}`);
+    const text = [...labels, textOf(message.content)].filter(Boolean).join("\n");
     if (text.length === 0) continue;
     seen.add(id);
     const rpcId = rpcIdOf(message.source);

@@ -225,18 +225,15 @@ window.__ModuleLoader__.load({
           var controller = new AbortController();
           var timer;
           async function refresh() {
-            var timeout = setTimeout(function () {
-              if (!controller.signal.aborted) { controller.abort(); show(null); update([]); }
-            }, 8000);
+            var signal = AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]);
             try {
-              var result = await panelRequest({ action: 'sessions' }, controller.signal);
+              var result = await panelRequest({ action: 'sessions' }, signal);
               var current = result.sessions.find(function (s) { return s.sessionId === session; });
-              var data = current && await panelRequest({ action: 'list', hostId: current.hostId, sessionId: session }, controller.signal);
-              if (!controller.signal.aborted) { update(result.sessions); show(data || null); }
+              var data = current && await panelRequest({ action: 'list', hostId: current.hostId, sessionId: session }, signal);
+              if (!signal.aborted) { update(result.sessions); show(data || null); }
             } catch (_) {
               if (!controller.signal.aborted) { show(null); update([]); }
             } finally {
-              clearTimeout(timeout);
               if (!controller.signal.aborted) timer = setTimeout(refresh, 2500);
             }
           }

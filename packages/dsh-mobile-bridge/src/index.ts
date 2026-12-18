@@ -18,6 +18,7 @@ import { isAbsolute } from "node:path";
 import { Bridge, type BridgeContext } from "./bridge.ts";
 import type { BridgeConfig } from "./types.ts";
 import { registerPanel } from "./personal-panel.ts";
+import { supportedDsh } from "./host-version.ts";
 
 export { Config } from "./config.ts";
 
@@ -35,8 +36,8 @@ export async function apply(ctx: BridgeContext, config: BridgeConfig = {}): Prom
   const profile = ctx.get("profileContext") as { installAnchor?: unknown } | undefined;
   const anchor = profile?.installAnchor;
   const host = typeof anchor === "string" && isAbsolute(anchor) ? JSON.parse(readFileSync(anchor, "utf8")) : null;
-  if (host?.name !== "@deepseek-ai/dsh" || host.version !== "0.3.0-rc.3") {
-    throw new Error("unsupported DSH host: expected @deepseek-ai/dsh@0.3.0-rc.3");
+  if (host?.name !== "@deepseek-ai/dsh" || host.version !== supportedDsh) {
+    throw new Error(`unsupported DSH host: expected @deepseek-ai/dsh@${supportedDsh}`);
   }
   const bridge = new Bridge(ctx, { ...config, dshVersion: host.version });
   let closePanel: ReturnType<typeof registerPanel> | undefined;

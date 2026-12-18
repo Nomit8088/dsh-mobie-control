@@ -17,6 +17,7 @@ import { readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { Bridge } from "./bridge.js";
 import { registerPanel } from "./personal-panel.js";
+import { supportedDsh } from "./host-version.js";
 export { Config } from "./config.js";
 export const name = "dsh-mobile-bridge";
 /**
@@ -31,8 +32,8 @@ export async function apply(ctx, config = {}) {
     const profile = ctx.get("profileContext");
     const anchor = profile?.installAnchor;
     const host = typeof anchor === "string" && isAbsolute(anchor) ? JSON.parse(readFileSync(anchor, "utf8")) : null;
-    if (host?.name !== "@deepseek-ai/dsh" || host.version !== "0.3.0-rc.3") {
-        throw new Error("unsupported DSH host: expected @deepseek-ai/dsh@0.3.0-rc.3");
+    if (host?.name !== "@deepseek-ai/dsh" || host.version !== supportedDsh) {
+        throw new Error(`unsupported DSH host: expected @deepseek-ai/dsh@${supportedDsh}`);
     }
     const bridge = new Bridge(ctx, { ...config, dshVersion: host.version });
     let closePanel;

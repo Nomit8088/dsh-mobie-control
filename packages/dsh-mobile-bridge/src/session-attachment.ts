@@ -1,9 +1,12 @@
 import { createHash } from "node:crypto";
 import { BridgeError, DEFAULT_LIMITS, SESSION_ATTACHMENT_LIMITS as LIMITS, makeResOk, parseSessionAttachmentArgs,
-  type SessionAttachmentArgs, type SessionAttachmentValue, type ImageMediaType } from "@dsh-mobile/protocol";
+  type SessionAttachmentArgs, type SessionAttachmentValue, type ImageMediaType, type SessionRecord } from "@dsh-mobile/protocol";
+
+type ImageRef = Pick<SessionAttachmentValue, "attachmentId" | "mediaType" | "bytes" | "width" | "height">;
 
 export interface SessionAttachmentControllerLike {
-  attachment?(args: { sessionId: string; attachmentId: string }): Promise<{ attachment: unknown; data: unknown }>;
+  page(request: Record<string, unknown>, signal: AbortSignal): Promise<{ records: readonly SessionRecord[]; hasMore: boolean }>;
+  attachment?(args: { sessionId: string; attachmentId: string; attachment: ImageRef }): Promise<{ attachment: unknown; data: unknown }>;
 }
 export interface ImageReadContext {
   connectionId: string;
@@ -25,6 +28,15 @@ interface ImageEntry {
 interface Pending { connectionId: string; sessionId: string; cancelled: boolean }
 const codeOf = (error: unknown) => typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
 
+function imageRef(value: unknown, id: string): ImageRef {
+  const ref = value as ImageRef | undefined;
+  if (!ref || ref.attachmentId !== id || !["image/png", "image/jpeg", "image/webp", "image/gif"].includes(ref.mediaType) ||
+      ![ref.bytes, ref.width, ref.height].every(n => Number.isSafeInteger(n) && n > 0)) throw new BridgeError("session/attachment-invalid");
+  if (ref.bytes > LIMITS.maxBytes || ref.width > LIMITS.maxDimension || ref.height > LIMITS.maxDimension ||
+      ref.width * ref.height > LIMITS.maxPixels) throw new BridgeError("session/attachment-too-large");
+  return ref;
+}
+
 /** A short, bounded immutable cache avoids re-reading a full host log for every
  * small wire window. Entries are scoped to the exact connection, binding,
  * generation, session and durable id; every release rechecks live authority. */
@@ -38,7 +50,29 @@ export class SessionAttachmentService {
   constructor(controller: SessionAttachmentControllerLike, maxFrameBytes: number = DEFAULT_LIMITS.maxFrameBytes, now: () => number = Date.now) {
     this.controller = controller; this.maxFrameBytes = maxFrameBytes; this.now = now;
   }
-  get available(): boolean { return !this.disposed && typeof this.controller?.attachment === "function"; }
+  get available(): boolean { return !this.disposed && typeof this.controller?.attachment === "function" && typeof this.controller.page === "function"; }
+  // rc.4 reads a supplied reference without checking membership. Only trust image blocks in this session's user messages.
+  private async reference({ sessionId, attachmentId }: SessionAttachmentArgs, current: () => void): Promise<ImageRef> {
+    const signal = AbortSignal.timeout(15_000);
+    let beforeSeq: number | undefined;
+    for (;;) {
+      signal.throwIfAborted();
+      const page = await this.controller.page({ address: { kind: "session", sessionId }, beforeSeq, maxMessages: 200 }, signal);
+      current();
+      for (const { event } of page.records) {
+        if (event.type !== "user/message") continue;
+        const content = (event.data as { content?: unknown } | null)?.content;
+        if (!Array.isArray(content)) continue;
+        for (const part of content) {
+          if (part?.type === "image" && part.attachment?.attachmentId === attachmentId) return imageRef(part.attachment, attachmentId);
+        }
+      }
+      if (!page.hasMore) throw new BridgeError("session/attachment-invalid");
+      const oldest = page.records[0]?.event.seq;
+      if (!Number.isSafeInteger(oldest) || oldest < 1 || (beforeSeq !== undefined && oldest >= beforeSeq)) throw new BridgeError("session/attachment-read-failed");
+      beforeSeq = oldest;
+    }
+  }
   private key(ctx: ImageReadContext, args: SessionAttachmentArgs): string {
     return JSON.stringify([ctx.connectionId, ctx.generation, ctx.scope.deviceId, ctx.scope.bindingId, args.sessionId, args.attachmentId]);
   }
@@ -74,27 +108,26 @@ export class SessionAttachmentService {
       let image = this.cache.get(key);
       if (image === undefined) {
         let loaded: { attachment: unknown; data: unknown };
-        try { loaded = await this.controller.attachment!({ sessionId: args.sessionId, attachmentId: args.attachmentId }); }
+        try {
+          const attachment = await this.reference(args, current);
+          current();
+          loaded = await this.controller.attachment!({ sessionId: args.sessionId, attachmentId: args.attachmentId, attachment });
+        }
         catch (error) {
           current();
           const code = codeOf(error);
-          if (["session/not-found", "session/attachment-invalid"].includes(code)) throw new BridgeError(code);
+          if (["session/not-found", "session/attachment-invalid", "session/attachment-too-large"].includes(code)) throw new BridgeError(code);
           throw new BridgeError("session/attachment-read-failed");
         }
         current();
-        const ref = loaded?.attachment as Record<string, unknown> | undefined;
-        if (!ref || ref.attachmentId !== args.attachmentId || !["image/png", "image/jpeg", "image/webp", "image/gif"].includes(String(ref.mediaType)) ||
-            !Number.isSafeInteger(ref.bytes) || (ref.bytes as number) <= 0 || !Number.isSafeInteger(ref.width) || !Number.isSafeInteger(ref.height) ||
-            (ref.width as number) <= 0 || (ref.height as number) <= 0) throw new BridgeError("session/attachment-invalid");
-        if ((ref.bytes as number) > LIMITS.maxBytes || (ref.width as number) > LIMITS.maxDimension || (ref.height as number) > LIMITS.maxDimension ||
-            (ref.width as number) * (ref.height as number) > LIMITS.maxPixels) throw new BridgeError("session/attachment-too-large");
-        if (typeof loaded.data !== "string" || loaded.data.length !== Math.ceil((ref.bytes as number) / 3) * 4 ||
+        const ref = imageRef(loaded?.attachment, args.attachmentId);
+        if (typeof loaded.data !== "string" || loaded.data.length !== Math.ceil(ref.bytes / 3) * 4 ||
             !/^[A-Za-z0-9+/]*={0,2}$/.test(loaded.data)) throw new BridgeError("session/attachment-invalid");
         const data = Buffer.from(loaded.data, "base64");
         if (data.length !== ref.bytes || data.toString("base64") !== loaded.data ||
             createHash("sha256").update(data).digest("hex") !== args.attachmentId.slice(7)) throw new BridgeError("session/attachment-invalid");
-        image = { connectionId: ctx.connectionId, sessionId: args.sessionId, data, attachmentId: args.attachmentId, mediaType: ref.mediaType as ImageMediaType,
-          width: ref.width as number, height: ref.height as number, expiresAt: this.now() + LIMITS.cacheTtlMs };
+        image = { connectionId: ctx.connectionId, sessionId: args.sessionId, data, attachmentId: args.attachmentId, mediaType: ref.mediaType,
+          width: ref.width, height: ref.height, expiresAt: this.now() + LIMITS.cacheTtlMs };
         current();
         this.publish(key, image);
       }

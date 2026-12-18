@@ -74,6 +74,52 @@ export async function startDshBridgeFixture(t, {
   };
   const ctx = { sessionController: controller, get: () => undefined };
   const bridge = new Bridge(ctx, { dataDir });
+  bridge.hostId = hostId;
+  function enablePersonal(grant) {
+    bridge.config.personalBot = { ...grant, hostId, hostApprovalRequired: true, projectRoot: root, worktreeRoot: cwd };
+    const events = [];
+    const session = { id: sessionId, header: { cwd }, get seq() { return events.length; }, snapshotEvents: () => [...events] };
+    const agent = { id: sessionId, session, status: 'idle', inbox: { nextStep: [], nextTurn: [] } };
+    const services = { jobs: { list: () => [] }, agents: { list: () => [agent], get: id => id === sessionId ? agent : undefined }, sessions: { flush: async () => true },
+      permissionPresets: { current: () => 'workspace-write', resolve: sandbox => ({ sandbox, approval: 'ask' }) },
+      approval: { request() { assert.fail('Unexpected owner approval'); } } };
+    ctx.get = name => services[name];
+    const resolveAgent = controller.resolveAgent;
+    controller.resolveAgent = async id => id === sessionId ? { agent } : resolveAgent(id);
+    controller.state = async () => ({ active: true, cursor: session.seq - 1, running: false, queue: [], pendingInput: [] });
+    controller.projections = async () => ({ asOfSeq: session.seq - 1, values: { sessionListMetadata: { blank: false } } });
+    Object.assign(rows.get(sessionId), { running: false, projections: { values: { title: 'Project 5.3' } } });
+    for (const row of rows.values()) {
+      row.running = false;
+      if (row.sessionId !== sessionId) row.projections = { values: { title: 'Project 4.5' } };
+    }
+    for (let i = 0; i < 50; i++) {
+      const id = `older-version-${i}`;
+      rows.set(id, { sessionId: id, cwd, running: false, blank: false, pinned: true,
+        updatedAt: Date.now(), projections: { values: { title: 'Project 4.5' } } });
+      workspace.sessionIds.push(id);
+    }
+    // The controller returns insertion order. Keep the only matching session on page two.
+    const target = rows.get(sessionId);
+    rows.delete(sessionId);
+    rows.set(sessionId, target);
+    const prompt = controller.prompt;
+    controller.prompt = async args => {
+      const result = await prompt(args);
+      if (args.sessionId === sessionId) {
+        const message = { id: 'm1', role: 'user', source: { kind: 'user', rpcId: args.requestId }, content: args.content };
+        const append = (type, data) => events.push({ seq: events.length, type, data, time: Date.now() });
+        append('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [message] });
+        append('turn/start', { turn: 1 });
+        append('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [], removedCount: 1 });
+        append('user/message', message);
+        append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+        rows.get(sessionId).running = false;
+      }
+      return result;
+    };
+    return () => { delete bridge.config.personalBot; };
+  }
   bridge.platformPlane = plane;
   bridge.store = { current: {} };
   bridge.workspaces = new WorkspaceService({ list: () => [workspace], get: id => id === workspaceId ? workspace : undefined, archivedSessionIds: [] }, undefined);
@@ -97,6 +143,7 @@ export async function startDshBridgeFixture(t, {
     unsubscribe();
     await stopListening();
     bridge.pending.dispose();
+    bridge.personalHost?.close();
     bridge.sessions.dispose();
     await plane.stop();
     rmSync(root, { recursive: true, force: true });
@@ -121,5 +168,5 @@ export async function startDshBridgeFixture(t, {
   assert.equal(plane.time().trusted, true);
   if (startOffline) await stopListening();
   return { plane, hostId, domainId: plane.domain.domainId, endpoint, botEndpoint, port, pin: tls.spkiFingerprint,
-    tls, calls, workspaceId, sessionId, cwd, stopListening };
+    tls, calls, workspaceId, sessionId, cwd, stopListening, enablePersonal };
 }

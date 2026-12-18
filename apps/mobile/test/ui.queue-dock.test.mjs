@@ -108,6 +108,16 @@ test('the card edits and saves, then closes through the done callback', () => {
   assert.equal(all(h.render()).find((node) => node.type === 'CodexSheet').props.visible, false);
 });
 
+test('a concurrent desktop edit or attachment prevents overwriting the updated message', () => {
+  const h = harness(base());
+  byLabel(h.render(), '编辑待发送消息').props.onPress();
+  for (const updated of [item({ text: '电脑修改' }), item({ textOnly: undefined })]) {
+    h.set({ items: [updated] });
+    assert.equal(byLabel(h.render(), '保存').props.disabled, true);
+    assert.equal(byLabel(h.render(), '编辑待发送消息').props.disabled ?? false, false);
+  }
+});
+
 test('the card closes once the message leaves the queue and send-now closes it first', () => {
   const sent = [];
   const h = harness(base({ onSendNow: (id) => sent.push(id) }));

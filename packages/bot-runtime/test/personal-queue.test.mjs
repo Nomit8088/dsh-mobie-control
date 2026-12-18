@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
@@ -26,6 +28,7 @@ function fixture(t, path=':memory:') {
         host.reads.push(request);
         await host.observe?.(request);
         return {observation: {state: host.state, cursor: host.cursor, nativePending: host.nativePending,
+          ...(host.interruption ? {interruption: host.interruption} : {}), ...(host.location ? {location: host.location} : {}),
           ...(request.requestId ? {requestId: request.requestId} : {}),
           ...(host.completedId ? {completedId: host.completedId} : {}), ...(host.endedId ? {endedId: host.endedId} : {})},
           ...(host.command ? {command: host.command} : {})};
@@ -137,6 +140,96 @@ test('personal: stop is online-only, rechecks current cursor, no blind cancellat
   assert.equal(host.sends.length,0);
 });
 
+test('personal: stop checks the original request even when a native turn has the same observed cursor', async t => {
+  const {rpc,host} = fixture(t);
+  await rpc(enqueue(1)); await rpc(list);
+  const running = await rpc(list);
+  const id = host.sends[0].requestId;
+  host.completedId = id;
+  await assert.rejects(rpc({action:'stop',revision:running.revision}), {code:'dsh/target-changed'});
+  assert.equal(host.reads.at(-1).requestId,id);
+  assert.equal(host.stops.length,0);
+  assert.equal((await rpc(list)).paused,true);
+});
+
+test('personal: stop requires a clean live observation and never retries a lost response', async t => {
+  const {rpc,host,queue} = fixture(t);
+  await rpc(enqueue(1)); await rpc(list);
+  host.nativePending = true;
+  const running = await rpc(list);
+  await assert.rejects(rpc({action:'stop',revision:running.revision}));
+  assert.equal(host.stops.length,0);
+  host.nativePending = false;
+  const current = await rpc(list);
+  const call = host.personal;
+  host.personal = async (...args) => {
+    const reply = await call(...args);
+    if (args[2].action === 'stop') throw new Error('response lost');
+    return reply;
+  };
+  await assert.rejects(rpc({action:'stop',revision:current.revision}),/response lost/);
+  await queue.tick();
+  assert.equal((await rpc(list)).paused,true);
+  assert.equal(host.stops.length,1);
+});
+
+test('personal: concurrent enqueue cannot erase a failed observation', async t => {
+  const {rpc,host,queue} = fixture(t);
+  await rpc(enqueue(1));
+  host.observe = async () => { await rpc(enqueue(2)); throw new Error('offline'); };
+  await queue.tick();
+  host.observe = undefined;
+  const view = await rpc(list);
+  assert.equal(view.paused,true);
+  assert.deepEqual(view.items.map(i=>i.state),['waiting','waiting']);
+  assert.equal(host.sends.length,0);
+  await rpc({action:'resume',revision:view.revision});
+  await queue.tick();
+  assert.equal(host.sends.length,1);
+});
+
+test('personal: unreadable records cannot starve the next healthy queue', async t => {
+  const {rpc,host,queue,db} = fixture(t);
+  for (let n=0; n<8; n++) db.prepare('INSERT INTO personal_queues VALUES(?,?,?,?,?)').run(`bad${n}`,'only','owner','{',0);
+  await rpc(enqueue(1));
+  await queue.tick(); await queue.tick();
+  assert.equal(host.sends.length,1);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM personal_queues WHERE data='{'").get().n,8);
+});
+
+test('personal: a later completion cannot mask an interruption or workspace change', async t => {
+  const {rpc,host} = fixture(t);
+  Object.assign(host,{state:'waiting',interruption:'none',location:'original'});
+  await rpc(enqueue(1)); await rpc(list);
+  Object.assign(host,{state:'completed',interruption:'cancelled'});
+  const paused = await rpc(list);
+  assert.equal(paused.reason,'interrupted');
+  assert.equal(host.sends.length,0);
+  await rpc({action:'resume',revision:paused.revision});
+  host.location = 'moved';
+  const moved = await rpc(list);
+  assert.equal(moved.state,'unknown');
+  await assert.rejects(rpc({action:'resume',revision:moved.revision}));
+  host.location = 'original';
+  const restored = await rpc(list);
+  assert.equal(restored.paused,true);
+  assert.equal(host.sends.length,0);
+  await rpc({action:'resume',revision:restored.revision}); await rpc(list);
+  assert.equal(host.sends.length,1);
+});
+
+test('personal: revocation during live stop verification prevents cancellation and freezes the suffix', async t => {
+  const {rpc,host,queue} = fixture(t);
+  await rpc(enqueue(1)); await rpc(enqueue(2)); await rpc(list);
+  const running = await rpc(list);
+  host.observe = () => { host.epoch = 'other-grant'; };
+  await assert.rejects(rpc({action:'stop',revision:running.revision}));
+  await queue.tick();
+  await assert.rejects(rpc(list));
+  assert.equal(host.stops.length,0);
+  assert.equal(host.sends.length,1);
+});
+
 test('personal: revoke, invalid target, group and missing capability never send', async t => {
   const {rpc, host, queue} = fixture(t);
   await assert.rejects(rpc(enqueue(1), {...actor,groupScope:{}}));
@@ -223,6 +316,58 @@ test('personal: restart while sending and concurrent consumer use original ID, n
   await b.rpc(list);
   assert.equal(b.host.sends.length,1);
   assert.notEqual(b.host.sends[0].requestId,original);
+});
+
+for (const point of ['sending','accepted','unknown']) test(`personal: SIGKILL at ${point} preserves the original and fences the suffix`, async t => {
+  const dir = mkdtempSync(join(tmpdir(),'personal-crash-'));
+  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  const requests = [enqueue(1,'original'),enqueue(2,'suffix')].map(r=>({...target,...r}));
+  const child = fileURLToPath(new URL('./personal-queue-crash-child.mjs',import.meta.url));
+  const result = spawnSync(process.execPath,[child],{timeout:15000,encoding:'utf8',input:JSON.stringify({dir,point,actor,requests})});
+  assert.ifError(result.error);
+  assert.equal(result.signal,'SIGKILL',result.stderr);
+  const original = JSON.parse(readFileSync(join(dir,'host.jsonl'),'utf8'));
+  assert.equal(original.action,'send');
+  assert.equal(original.text,'original');
+  const {rpc,db,host} = fixture(t,join(dir,'ledger.sqlite'));
+  const saved = JSON.parse(db.prepare('SELECT data FROM personal_queues').get().data).view;
+  assert.deepEqual(saved.items.map(i=>i.state),[point,'waiting']);
+  assert.deepEqual(await rpc(requests[0]),saved);
+  host.state = 'running';
+  await rpc(list);
+  assert.equal(host.reads[0].requestId,original.requestId);
+  if (point === 'accepted') {
+    host.state = 'waiting';
+    host.nativePending = true;
+    const waiting = await rpc(list);
+    assert.deepEqual(waiting.items.map(i=>i.state),['accepted','waiting']);
+    await assert.rejects(rpc({action:'stop',revision:waiting.revision}),{code:'dsh/target-changed'});
+    assert.equal(host.stops.length,0);
+    host.nativePending = false;
+  }
+  if (point === 'unknown') {
+    host.state = 'completed';
+    host.completedId = 'unrelated';
+    const blocked = await rpc(list);
+    assert.equal(blocked.items[0].state,'unknown');
+    await assert.rejects(rpc({action:'resume',revision:blocked.revision}),{code:'dsh/result-unknown'});
+    await assert.rejects(rpc({action:'remove',id:enqueue(1).id,revision:blocked.revision}),{code:'dsh/target-changed'});
+  }
+  host.state = 'completed';
+  host.completedId = original.requestId;
+  const reconciled = await rpc(list);
+  assert.deepEqual(reconciled.items.map(i=>i.id),[enqueue(2).id]);
+  assert.equal(reconciled.paused,point === 'unknown');
+  assert.equal(host.sends.length,0);
+  if (reconciled.paused) {
+    await rpc(list);
+    assert.equal(host.sends.length,0);
+    await rpc({action:'resume',revision:reconciled.revision});
+  }
+  delete host.completedId;
+  await rpc(list); await rpc(list);
+  assert.deepEqual(host.sends.map(r=>r.text),['suffix']);
+  assert.notEqual(host.sends[0].requestId,original.requestId);
 });
 
 test('personal: sealed work outlives phone lease only, does not renew a session or bypass revocation', async t => {

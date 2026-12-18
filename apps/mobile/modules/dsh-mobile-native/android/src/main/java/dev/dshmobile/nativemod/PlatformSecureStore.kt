@@ -61,8 +61,12 @@ internal class PlatformSecureStore(
     .digest(raw.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
 
   private fun syncDirectory() {
-    val fd = Os.open(file.baseFile.parent!!, OsConstants.O_RDONLY or OsConstants.O_DIRECTORY, 0)
-    try { Os.fsync(fd) } finally { Os.close(fd) }
+    // Android's public SDK omits O_DIRECTORY. Validate the opened descriptor before syncing.
+    val fd = Os.open(file.baseFile.parent!!, OsConstants.O_RDONLY or OsConstants.O_NONBLOCK, 0)
+    try {
+      check(OsConstants.S_ISDIR(Os.fstat(fd).st_mode))
+      Os.fsync(fd)
+    } finally { Os.close(fd) }
   }
 
   private fun checkWitness(records: Map<String,String>) {

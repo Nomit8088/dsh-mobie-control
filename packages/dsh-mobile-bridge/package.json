@@ -2,7 +2,7 @@
   "name": "@dsh-mobile/bridge",
   "version": "0.2.0",
   "type": "module",
-  "description": "DSH Host plugin: mobile/v2 bridge over Tailscale pinned TLS",
+  "description": "DSH Host plugin: mobile/v3 bridge over Tailscale pinned TLS",
   "main": "./lib/index.js",
   "types": "./lib/index.d.ts",
   "exports": {
@@ -34,7 +34,7 @@
   ],
   "engines": {
     "node": "^24.22.3 || >=26.13.1",
-    "dsh": "0.3.0-rc.3"
+    "dsh": "0.3.0-rc.4"
   },
   "dsh": {
     "manifestVersion": 1,

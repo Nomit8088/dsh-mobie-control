@@ -1,6 +1,6 @@
 # Android App / Cetus
 
-状态：当前维护。源码包 `@dsh-mobile/mobile` 当前版本为 `0.7.8`，Android `versionCode` 为 `34`。首次完成平台登录和手机接入后进入首页，可切换账号获授权的电脑并打开独立会话窗口。曾连接电脑的有效登录可直接进入首页，等待连接期间可按工作区浏览该电脑的缓存会话，恢复连接后沿用所选工作区。实时业务经内嵌 Tailnet 直连 `/mobile/v3`。本地助手和手机控制在通过平台门禁后可用。
+状态：当前维护。源码包 `@dsh-mobile/mobile` 当前版本为 `0.7.10`，Android `versionCode` 为 `36`。首次完成平台登录和手机接入后进入首页，可切换账号获授权的电脑并打开独立会话窗口。曾连接电脑的有效登录可直接进入首页，等待连接期间可按工作区浏览该电脑的缓存会话，恢复连接后沿用所选工作区。实时业务经内嵌 Tailnet 直连 `/mobile/v3`。本地助手和手机控制在通过平台门禁后可用。
 
 个人 Bot 的[任务中心](../../docs/app/usage.md#bot-任务中心)按协商能力展示任务、原文和回执。首派与节点暂存续发须本人分步确认，仅供隔离验证。
 
@@ -12,9 +12,9 @@
 
 个人 Bot 和群聊的 Markdown 回复沿可用消息列宽排版。只有来源、记忆或交付物的回复直接显示附属卡片。群聊分别显示连接和回复状态。消息已经保存时，回复失败会在聊天底部单独提示。[Bot 群聊](../../docs/app/usage.md#bot-群聊)
 
-个人和托管 Bot 都可从「Bot 设置与详情 → GitHub」连接自己的 GitHub 账号并为当前 Bot 选择仓库，平台需已启用 GitHub 连接器。「更多连接器」可浏览其他应用。通过 Bots 首页或账号管理的「连接应用」可查看和断开账号级连接。[连接应用使用说明](../../docs/app/usage.md#连接应用)
+管理员为账号开启 `connectors` 后，可从 Bot 设置或「账号管理」打开[连接应用](../../docs/app/usage.md#连接应用)。GitHub 由 Bot 节点的 `gh` CLI 提供，支持设备码或个人访问令牌登录。
 
-在已配置 Google 的节点上，打开在线 Bot 的「Bot 设置与详情 → Google」，选择服务并在系统浏览器完成 Google 授权。回到 Cetus 后，单独为当前 Bot 保存已获批准的只读权限。Gmail 覆盖整个邮箱，Calendar 仅限主日历，Drive 可搜索账号可访问的文件并读取支持的文档和纯文本。每个 Cetus 账号在每个 Bot 节点可连接一个 Google 账号。撤销此 Bot 的访问只影响该 Bot，断开 Google 账号会撤销当前 Cetus 账号在该节点上的全部 Bot 的 Google 访问。更换 Google 账号前请先断开。
+在配置 Google OAuth 的节点上，从 Gmail、Google Drive 或 Google Calendar 任一入口授权。新授权申请三项服务的读写权限，默认供该账号在此节点的全部 Bot 使用。断开 Google 账号会影响这些 Bot。旧授权的可用操作取决于已有权限。[服务与授权范围](../../docs/app/usage.md#googlegmail--google-drive--google-calendar)
 
 已获 Mac 控制权限的 Bot 可从聊天顶部电脑图标打开 P2P 实时画面。直连节点支持时，点「专属 Chrome」查看此 Bot 的独立浏览器，点「桌面」返回副屏。点击浏览器任务卡会优先请求 Chrome 画面。旧节点只显示桌面。切换等待服务端确认，新画面显示前暂停键鼠输入。
 
