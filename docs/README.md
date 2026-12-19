@@ -28,6 +28,7 @@
 
 ## 设计规划
 
+- [Cetus Bot 聊天体验升级与个人总协调者开发设计](开发设计/Cetus-Bot-聊天体验升级与个人总协调者.md)覆盖私聊排版、分层调度、任务跟进和话题生命周期，按 P1～P6 分期验收。本文描述目标设计。
 - [Cetus 多端智能调度与资源管理体系](开发设计/Cetus多端智能调度与资源管理/00-总体架构与产品设计.md)涵盖 Gateway 技能与环境管理、Bot 调度 DSH、离线恢复、交付物和知识隔离。参阅[当前进度](开发设计/Cetus多端智能调度与资源管理/10-实施计划与验收方案.md#当前进度)和[现场验收清单](开发设计/Cetus多端智能调度与资源管理/10-实施计划与验收方案.md#验收check_list)。已实现范围见[现状表](shared/feature-matrix.md)。
 - [独立 Bot 架构与权限设计](bot/architecture.md)记录独立 Bot 运行时（`packages/bot-runtime`）、三轨正交权限模型、P0 架构决策（ADR-1 至 ADR-8）、M0–M4 落地记录、M4.5 个人 Bot 自建和应用连接器设计。
 - [Mac mini Admin 专属 Bot 电脑控制设计](bot/mac-computer.md)记录 M0 实测结论，以及面向 Admin 独占的 Mac mini 本机配置感知、审批制本机命令、虚拟副屏 Computer Use 与 Tailnet P2P 实时观看/接管架构（ADR-C1 至 ADR-C7 与 M1–M4 实施计划）。
