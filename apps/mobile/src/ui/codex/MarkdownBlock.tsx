@@ -3,6 +3,7 @@ import { memo, useMemo, type ReactNode } from "react";
 import { Linking, ScrollView, Text, View } from "react-native";
 
 import { CodeBlock } from "./CodeBlock.tsx";
+import { ReplyTable } from "./ReplyTable.tsx";
 import { text } from "./Primitives.tsx";
 import { parseMarkdown, safeMarkdownUrl, type MarkdownInline, type MarkdownNode } from "./markdown.ts";
 import { metrics, useCodexColors, useCodexFonts, useCodexFontScale, type CodexColors, type CodexFontSizes } from "./tokens.ts";
@@ -60,29 +61,33 @@ function blockContent(
   linksEnabled: boolean,
   onCopyCode?: (code: string) => void,
   selectable = true,
+  reply = false,
 ): ReactNode[] {
+  const nested = (children: MarkdownNode[]) => blockContent(children, colors, fonts, fontScale, linksEnabled, onCopyCode, selectable, reply);
   return nodes.map((node, index) => {
     const key = `${node.type}:${String(index)}`;
     if (node.type === "paragraph" || node.type === "heading") {
       const heading = node.type === "heading";
-      const baseSize = heading ? [26, 23, 20, 18, 16, 15][node.level - 1] ?? metrics.font.body : metrics.font.body;
+      const sizes = reply ? [20, 18] : [26, 23, 20, 18, 16, 15];
+      const baseSize = heading ? sizes[node.level - 1] ?? (reply ? 16 : metrics.font.body) : 16;
       const size = heading ? Math.round(baseSize * fontScale * 2) / 2 : fonts.body;
+      const lineHeight = Math.round(reply ? (heading ? baseSize + 8 : 25) * fontScale : size * 1.5);
       return (
         <Text
           key={key}
           selectable={selectable}
           accessibilityRole={heading ? "header" : undefined}
-          style={text(size, { color: colors.text, weight: heading ? "700" : "400", lineHeight: Math.round(size * 1.5) })}
+          style={text(size, { color: colors.text, weight: heading ? "700" : "400", lineHeight })}
         >
           {inlineContent(node.children, colors, fonts, linksEnabled)}
         </Text>
       );
     }
     if (node.type === "code") {
-      return <CodeBlock key={key} language={node.language ?? ""} code={node.content} onCopy={onCopyCode} />;
+      return <CodeBlock key={key} language={node.language ?? ""} code={node.rawContent ?? node.content} onCopy={onCopyCode} privateReply={reply} />;
     }
     if (node.type === "quote") {
-      return <View key={key} style={{ borderLeftWidth: 3, borderLeftColor: colors.borderStrong, paddingLeft: metrics.space.md, gap: metrics.space.sm, minWidth: 0 }}>{blockContent(node.children, colors, fonts, fontScale, linksEnabled, onCopyCode, selectable)}</View>;
+      return <View key={key} style={{ borderLeftWidth: 3, borderLeftColor: colors.borderStrong, paddingLeft: metrics.space.md, gap: metrics.space.sm, minWidth: 0 }}>{nested(node.children)}</View>;
     }
     if (node.type === "rule") return <View key={key} style={{ height: 1, backgroundColor: colors.border, marginVertical: metrics.space.xs }} />;
     if (node.type === "list") {
@@ -93,12 +98,14 @@ function blockContent(
               <Text style={text(fonts.body, { color: colors.textSecondary, lineHeight: Math.round(fonts.body * 1.53), minWidth: node.ordered ? 28 : 18, textAlign: "right" })}>
                 {item.checked !== undefined ? item.checked ? "☑" : "☐" : node.ordered ? `${String(node.start + itemIndex)}.` : "•"}
               </Text>
-              <View style={{ flex: 1, minWidth: 0, gap: metrics.space.sm }}>{blockContent(item.children, colors, fonts, fontScale, linksEnabled, onCopyCode, selectable)}</View>
+              <View style={{ flex: 1, minWidth: 0, gap: metrics.space.sm }}>{nested(item.children)}</View>
             </View>
           ))}
         </View>
       );
     }
+    if (reply) return <ReplyTable key={key} node={node} colors={colors} size={fonts.small} selectable={selectable}
+      renderCell={cell => inlineContent(cell, colors, fonts, linksEnabled)} />;
     return (
       <ScrollView key={key} horizontal nestedScrollEnabled style={{ maxWidth: "100%" }}>
         <View accessibilityLabel="表格" style={{ borderWidth: 1, borderColor: colors.border, borderRadius: metrics.radius.card / 2, overflow: "hidden" }}>
@@ -117,16 +124,20 @@ function blockContent(
   });
 }
 
-export const MarkdownBlock = memo(function MarkdownBlock({ source, linksEnabled = true, onCopyCode, selectable = true }: {
-  source: string;
+type MarkdownProps = ({ source: string; nodes?: never } | { nodes: MarkdownNode[]; source?: never }) & {
   linksEnabled?: boolean;
   onCopyCode?: ((code: string) => void) | undefined;
   /** Off when a parent long-press reveals message actions, so text selection does not swallow the gesture. */
   selectable?: boolean;
-}) {
+};
+
+export const MarkdownBlock = memo(function MarkdownBlock({ source, nodes, linksEnabled = true, onCopyCode, selectable = true }: MarkdownProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const fontScale = useCodexFontScale();
-  const blocks = useMemo(() => parseMarkdown(source), [source]);
-  return <View style={{ alignSelf: "stretch", maxWidth: "100%", minWidth: 0, gap: metrics.space.md }}>{blockContent(blocks, colors, fonts, fontScale, linksEnabled, onCopyCode, selectable)}</View>;
+  const blocks = useMemo(() => nodes ?? parseMarkdown(source), [source, nodes]);
+  const ramp = nodes ? { ...fonts, body: fonts.title, small: Math.round(14 * fontScale * 2) / 2 } : fonts;
+  return <View style={{ alignSelf: "stretch", maxWidth: "100%", minWidth: 0, gap: nodes ? 6 : metrics.space.md }}>
+    {blockContent(blocks, colors, ramp, fontScale, linksEnabled, onCopyCode, selectable, !!nodes)}
+  </View>;
 });

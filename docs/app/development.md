@@ -67,7 +67,8 @@ CETUS_GRADLE_MIRROR=https://mirrors.cloud.tencent.com/gradle \
 - **受管技能**在[我的 Skills](../../apps/mobile/src/screens/BotSkillsScreen.tsx)与显式指定 Bot 的[连接应用](../../apps/mobile/src/screens/AppConnectionsScreen.tsx)复用[同一组件](../../apps/mobile/src/screens/BotManagedSkills.tsx)和 [BotStore](../../apps/mobile/src/store/bot-store.ts) 的连接内状态。通过已登记手机签名建立的个人 Bot 通道读取[受管摘要与开关](../../packages/mobile-protocol/src/bot-managed-skills.ts)。同时检查就绪状态、原 Skills 能力、新能力和握手空间，防止旧节点回显未知能力。按当前行的稳定 ID、空间与开关修订提交，成功、冲突或结果未知后重新读取列表。断线清除摘要，迟到响应按连接、登记、登录和平台代次丢弃。受管项不写入旧 `disabledSkillIds` 或离线缓存。参见[回环测试](../../apps/mobile/test/bot-phase1-store.test.mjs)和[界面测试](../../apps/mobile/test/ui.app-connections.test.mjs)。
 - **平台技能**位于同一组件下方，读取 Gateway [Skill 资源接口](../shared/protocol.md#skill-资源契约)的 App 通道。[平台账号客户端](../../apps/mobile/src/agent/platform-account.ts)的 `skillResource()` 以 `app-register` 证明发出请求，挑战和业务请求都带 `x-cetus-resources: resources/v1`，并用[响应校验](../../apps/mobile/src/agent/skill-resources.ts)检查结果，列表与写入结果直接复用 protocol 的 `isSkillListResponse`、`isSkillWriteResult`。传输层暴露响应头时要求回显。Android 原生传输目前不返回响应头，真机上只凭 404/405/501、挑战 `400 request/invalid` 和严格校验判断旧 Gateway。JS 侧已做好准备：[原生适配](../../apps/mobile/src/native/index.ts)在原生结果带 `headers` 时，只按 `PLATFORM_EXPOSED_RESPONSE_HEADERS`（当前为 `x-cetus-resources`）保留小写名称和短字符串值，格式不对时视为已暴露但为空，回显检查因此失败关闭；不带该字段时行为不变。原生侧方案（未实施，需另行确认后改 Kotlin 并构建 APK）：`PlatformApiTransport.kt` 在读取正文前，按同一允许表取响应头，放入返回 Map 的 `headers`，其余响应头不出原生层；补 JVM 单测，覆盖大小写、重复头和缺失三种情况，再用真机分别对接新、旧 Gateway 核对 `skillResource()` 的支持判断。[状态层](../../apps/mobile/src/store/skill-resources.ts)由 BotStore 随登录和登记重置，同一时间只有一个请求。卸载、恢复、版本切换和上游跟踪先预览，再用新的 operationId、原 `expectedRevision` 和 `confirmationId` 提交。过期确认不发送，403 清空列表后重读，409 要求重新预览。结果未知时只保留原 method 与 operationId 供 `status` 核对。账号、登录、登记、Gateway origin、客户端代次或页面上下文变化后丢弃迟到结果。可见操作由[视图投影](../../apps/mobile/src/store/skill-resources-view.ts)按角色和本账号目标计算，不提供管理员下架。参见[状态测试](../../apps/mobile/test/skill-resources.store.test.mjs)。
 - **Bot 会话缓存**在初始化阶段随当前登录读回。`BotStore.syncSession()` 将该登录直接交给 `BotCache`，保留同一登录的记录，并在登录变更时清理旧记录。进入会话时先投影本机文字历史，授权并连接 `/bot/v1` 后读取最新一页。手机登记或 Bot 授权代次变更时，页面丢弃旧预览。
-- **Bot 聊天布局**由个人 Bot 与群聊共用的[气泡组件](../../apps/mobile/src/ui/codex/ChatBubbles.tsx)处理。历史和流式 Markdown 都在确定的消息列宽下测量，避免嵌套列表等块在按内容收窄的容器中出现宽高不一致。时间线略过空正文且没有附属内容的 Bot 记录。有来源、记忆、交付物或调度回执时仍显示对应卡片。显示过滤在分页和消息合并之后执行。
+- **Bot 聊天布局**在正式构建中由个人 Bot 与群聊共用的[气泡组件](../../apps/mobile/src/ui/codex/ChatBubbles.tsx)处理。历史和流式 Markdown 都在确定的消息列宽下测量，避免嵌套列表等块在按内容收窄的容器中出现宽高不一致。时间线略过空正文且没有附属内容的 Bot 记录。有来源、记忆、交付物或调度回执时仍显示对应卡片。显示过滤在分页和消息合并之后执行。
+- **私聊回复**的开发开关、增量投影和对照步骤见[私聊回复与阅读定位](#私聊回复与阅读定位)。
 - **Bot 分组**只写在本机 [bot-home-prefs.ts](../../apps/mobile/src/store/bot-home-prefs.ts)，由 [bot-folders.ts](../../apps/mobile/src/store/bot-folders.ts) 做校验和投影。一个 Bot 最多属于一个分组；没有分组时列表仍按个人 / 已授权两段显示。不进入协议或 Gateway。撤销或删除走原来的 `removeKey`，分组名会留下。
 
 - **Bot 聊天能力**由节点在握手报告。会话页按可读 MIME 控制附件入口，按有效模型清单判断图片可用性。切换到图片模型发送只传单次 `modelOverride`。公开搜索和网页读取状态位于 Bot 设置，搜索失败详情通过现有工具进度帧显示。聊天状态层按原 `requestId` 查询回合结果。待核对 ID 和时间沿用加密缓存的完整隔离键。最新历史游标、状态查询和回复来源分别检查握手标记。附件上传沿用分片协议，聊天输入区逐个保留成功或失败状态。[协议](../bot/architecture.md#64-botv1-聊天能力协商)
@@ -169,6 +170,32 @@ App 版本源为包版本、Expo 版本及 `APP_VERSION_FALLBACK`。每次发布
 豆包少女、故障机器人和花生企鹅的头部原画保存在[角色资源目录](../../apps/mobile/assets/bot-avatars)。在 macOS 上运行 `node tools/brand-assets/build-bot-portraits.mjs` 可依据这三张原画重新生成 256 × 256 透明表情与配件图层。脚本使用系统 `sips`，通过角色各自的坐标对齐脸部、头饰和领口。
 
 奶龙、Gemini、Grok 和呆猫使用定稿的 256 × 256 PNG，底图、表情与配件分别放在[角色资源目录](../../apps/mobile/assets/bot-avatars)、[表情目录](../../apps/mobile/assets/bot-avatar-expressions)与[配件目录](../../apps/mobile/assets/bot-avatar-accessories)。[头像组件](../../apps/mobile/src/ui/brand/AvatarPortrait.tsx)按同一坐标叠画底图、局部表情和配件，并对整组应用动作。替换素材时保留各层的透明留白和对齐关系。修改预设取值时同步检查[共用头像契约](../../packages/mobile-protocol/src/bot-contracts.ts)和[升级兼容](../shared/compatibility.md#宿主能力与可选扩展)。
+
+## 私聊回复与阅读定位
+
+- **私聊回复计划**已接入[聊天屏](../../apps/mobile/src/screens/BotChatScreen.tsx)的 `PRIVATE_REPLY_GROUPS` 开关。开发态默认开启，正式构建默认关闭。设为 `false` 后重新加载，直接回到 `ChatBubbleRow` 和 `source`，不构造计划。私聊历史助手和公开流式正文使用[回复组](../../apps/mobile/src/ui/codex/BotReplyGroup.tsx)，包括可读离线历史。用户、群聊、工作台与本机助手沿用原入口。
+  - [解析器](../../apps/mobile/src/ui/codex/markdown.ts)的 `parseMarkdownWithPositions(text)` 在顶层节点外记录原文 UTF-16 半开区间，旧 `parseMarkdown(content, depth)` 和渲染器的 `source` 入口保持原行为。[planReply](../../apps/mobile/src/chat/bot-reply-plan.ts) 支持 `turnId`，由 [BotStore](../../apps/mobile/src/store/bot-store.ts) 通过终帧和消息对象的弱引用关联运行，缺少可信关联的历史只按 `messageId` 一条一组。仅传公开正文 `text`、原消息 ID、隔离键 `scope` 和修订 `sourceRevision`。流中修订用序号，历史用正文，等长替换也会更新。按平台、账号及其代次、节点、Bot、话题、消息或话题空间与连接状态隔离。连接代次和话题变化时失效，别名、行窗和锚点不写入缓存。
+  - [MarkdownBlock](../../apps/mobile/src/ui/codex/MarkdownBlock.tsx) 直接渲染 `parts[].nodes`，按 `bubble`、`wide`、`outer` 分别排头像旁气泡、宽块和外侧短泡。计划在位置解析时启用 `{ literalMath: true }`，在原容器内逐字保留公式，单个美元符不跨块配对。连续标题与正文合排，标题后的表格和代码各自独立，标题与这些结构均用宽布局。空正文无片段，附件、来源、审批和工具仍走原事件。
+  - 整组复制取原文，段复制取 `text.slice(start, end)`，代码按钮优先取代码节点的 `rawContent`，保留代码内的换行和空白。截断时注明仅复制已加载部分。离线禁外链。[剪贴板适配器](../../apps/mobile/src/plugins/clipboard.ts)通过 `available` 检查 `setPluginCopyOwner` 和 `copyPluginText` 是否均存在，不试写。旧实现可省略标记。无适配器或任一原生方法缺失时，新组隐藏整组和分段复制及对应读屏动作，仅在用户点「分享代码」时将代码正文交给系统分享。取消或分享失败不报告复制成功。具备复制能力时等待原生写入完成，保留原点击的 3 秒期限及所有者校验。拒绝、过期、撤权或所有者失效均不重试、不续期、不转分享。
+  - [增量扫描](../../apps/mobile/src/chat/bot-reply-stream.ts)接收同一作用域的完整累计正文。纯追加调用 `planReply(source, previous, "append")`，保留末行和未闭容器。超过 4 KiB 的开放段暂显字面内容。终帧用 `frame.text ?? 同轮累计正文`，空串有效。`"final"` 从受影响块及前一歧义块重建。重复或倒退的序号不能覆盖已确定结果，未知结果仍走原请求核实。
+  - 续写代码围栏时从累计源文本确定行尾长度。去缩进后，原来只有空格的末行会变空，相邻的 CR 与 LF 也可能来自两次换行。[分片测试](../../apps/mobile/test/bot-reply-stream.test.mjs)分别检查节点位置、`content` 和不可枚举的 `rawContent`。[组件测试](../../apps/mobile/test/bot-reply-table.test.mjs)核对流中与终帧的实际展示、复制和主动分享值。
+  - 新旧视图共用审批和续接状态。重连优先采用连接上下文的活动回合。缺少该信息时，已关闭审批的重放、旧回合的结算不能替换活动回合的续接位置。无序号关闭仍按审批身份生效。用[本地连接测试](../../apps/mobile/test/bot-reply-identity.test.mjs)检查待审批列表及 `bot/turn/subscribe` 发出的 `turnId` 和 `afterSeq`。测试只使用合成事件。
+  - [页面订阅](../../apps/mobile/src/chat/bot-reply-view.ts)只合并绘制。首批立即显示，后续同轮文字约 50ms 更新，停止、审批、失败及其他业务变化立即刷新。逆序列表在顶层节点间分窗，保留段复制范围和组尾的原业务卡。代码每次展开 100 行，表格每次展开 50 行。表格测量和字号见[界面规范](ui-style.md#主题与状态)。
+  - [阅读定位](../../apps/mobile/src/ui/codex/BotReading.tsx)以索引 0 为最新。拖动及惯性中停止跟随，超过 48dp 展示回底，释放后小于 20dp 或主动回底恢复。按片段键、UTF-16 起点和屏内位置校正布局变化。新增公开正文置点，回放、推理和排版不置点。审批仍由顶栏定位，转轮按当前组查找。关闭新视图不迁移数据，仍保留终帧去重、隐藏内部推理、复制结果检查和文件授权复核。
+
+### 本地回归与设备对照
+
+从仓库根目录执行以下命令。最后一条各场景约 60 秒。压力夹具仅生成合成数据，Node 时钟统计不包含原生排版和绘制。
+
+```sh
+node --test apps/mobile/test/bot-reply-*.test.mjs apps/mobile/test/bot-reading.test.mjs apps/mobile/test/plugin.clipboard.test.mjs
+node apps/mobile/test/fixtures/bot-reply-pressure.mjs --ten
+node apps/mobile/test/fixtures/bot-reply-pressure.mjs history text code table --real
+```
+
+Android 补验在有授权的隔离测试设备和独立 Release 测试入口执行，先关后开 `PRIVATE_REPLY_GROUPS`，保持设备、系统、刷新率、主题、字号、窗口和构建参数一致。仅测试入口引入[压力数据](../../apps/mobile/src/chat/bot-reply-pressure.ts)，用 `makePressureCase(name, visit)` 初始化合成历史，`replayPressure(reply, emit, undefined, controller.signal)` 的回调更新同一助手行的公开正文，退出时取消。分别测千条历史、100 KiB 长文、2000 行代码和 500 行表格，每秒 30 次增量持续 60 秒，每场景重复进出 10 次。用实际测试包名设置 `PACKAGE`，每轮前运行 `adb shell dumpsys gfxinfo "$PACKAGE" reset`，前后运行 `adb shell dumpsys meminfo "$PACKAGE"`，结束采集 `adb shell dumpsys gfxinfo "$PACKAGE" framestats`。结合 Perfetto FrameTimeline 和测试入口首个可见增量的时间标记核对实际绘制、长帧分布及内存。用相同几何下片段前后位置差除以密度得到 dp。60Hz 建议帧间隔 P95 ≤32ms、首个可见增量到绘制 P95 ≤150ms、锚点误差 ≤4dp。
+
+另核查 320/360/390/412dp、横屏和分屏、深浅色与 1/1.3/2 倍系统字号，检查长路径、表格和代码无裁切，键盘、分页、展开与旋转后仍可接续阅读。核对减少动画、TalkBack 的发送者、正文、业务卡和操作顺序，以及系统剪贴板失败、取消分享、文件目录选择后撤权与离线回退。
 
 ## 验证范围
 

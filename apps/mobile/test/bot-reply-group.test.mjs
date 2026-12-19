@@ -1,0 +1,451 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { runInNewContext } from "node:vm";
+import ts from "typescript";
+import { planReply } from "../src/chat/bot-reply-plan.ts";
+import { replyRows } from "../src/chat/bot-reply-view.ts";
+import { createPluginClipboard } from "../src/plugins/clipboard.ts";
+import * as markdown from "../src/ui/codex/markdown.ts";
+import { metrics, scaledCodexFonts, codexColors } from "../src/ui/codex/palette.ts";
+import * as mentions from "../src/chat/group-mentions.ts";
+
+// 与 bot-chat-bubbles 一样转译真实 TSX，只替换原生控件、主题和 hook 环境。
+const read = path => readFileSync(new URL(`../src/${path}.tsx`, import.meta.url), "utf8");
+const screen = read("screens/BotChatScreen");
+function section(start, end) {
+  const a = screen.indexOf(start), b = screen.indexOf(end, a);
+  assert.ok(a >= 0 && b > a, start);
+  return screen.slice(a, b);
+}
+const compile = source => ts.transpileModule(source, { compilerOptions: {
+  jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS,
+} }).outputText;
+const components = ["CodeBlock", "ReplyTable", "MarkdownBlock", "ChatBubbles", "BotReplyGroup"].map(name =>
+  [name, compile(read(`ui/codex/${name}`))]);
+const row = compile(`${section("const PRIVATE_REPLY_GROUPS", "export function BotChatScreen")}
+  exports.render = (item) => {
+    ${section("const spaceThreadId =", "const threadSpaceLabel =")}
+    ${section("const renderTranscriptItem =", "// Single-slot prioritized edge banner")}
+    return renderTranscriptItem({item, index: 0});
+  }`);
+const jsx = (type, props, key) => ({ type, props, key });
+function all(node, type) {
+  if (Array.isArray(node)) return node.flatMap(child => all(child, type));
+  if (!node?.props) return [];
+  return [...(node.type === type ? [node] : []), ...all(node.props.children, type)];
+}
+const tick = () => new Promise(resolve => setImmediate(resolve));
+test("旧私聊实际复制回调等待写入，拒绝不报告成功，缺失不暴露动作", async () => {
+  const callbacks = compile(`${section("const handleCopyText =", "const isConnected =")} exports.copy = handleCopyText;`);
+  const notices = [];
+  function copyWith(pluginClipboard) {
+    const exports = {};
+    runInNewContext(callbacks, {exports, pluginClipboard, useMemo: f => f(), showToast: (...args) => notices.push(args)});
+    return exports.copy;
+  }
+  assert.equal(copyWith(createPluginClipboard({})), undefined);
+  const pending = Promise.withResolvers();
+  const copy = copyWith({copy: () => pending.promise});
+  const done = copy('代码');
+  await tick();
+  assert.deepEqual(notices, []);
+  pending.reject(new Error('拒绝'));
+  await assert.rejects(done, /拒绝/);
+  assert.deepEqual(notices, [['复制失败','warn']]);
+});
+
+test("同轮多章节只画一次署名、时间、业务卡，流式长按后可复制刚到达的公开正文", async () => {
+  const f = fixture();
+  const source = {text:'## 标题\n正文。\n\n'.repeat(100),scope:'s',turnId:'t',sourceRevision:1};
+  const rows = replyRows({kind:'message',key:'m'},planReply(source));
+  assert.ok(rows.length > 1);
+  const tree = rows.map(r=>f.render(source.text,{sources:[{}]},'message',r.section));
+  for (const type of ['Time','Avatar','Sources']) assert.equal(all(tree,type).length,1);
+  const live = fixture();
+  function paint(text) {
+    live.env.active.streaming = { text, turnId:'t', tools:[], reasoning:'不展示' };
+    const plan = planReply({...source,text},undefined,'append');
+    return live.render('',{},'streaming',replyRows({kind:'streaming',key:'s'},plan)[0].section);
+  }
+  all(paint('首批'), 'Pressable')[0].props.onLongPress();
+  const actions = all(paint('首批与追加'), 'Pressable').filter(p=>p.props.accessibilityRole==='button');
+  actions[0].props.onPress();
+  await tick();
+  assert.deepEqual(live.copied,['首批与追加']);
+});
+test("真实预览回调丢弃被替换、关闭及换话题后的结果，保存取消与撤权不分享", async () => {
+  const active = { context: {threadId: "T"}, connectionState: "connected" };
+  const requests = [], shared = [], notices = [], saves = [];
+  let cleanup, allowed = true;
+  const env = { exports: {}, useCallback: f => f, useLayoutEffect: f => { cleanup = f(); },
+    mounted: { current: true }, previewRequest: { current: null }, active, spaceThreadId: "T", threadSpaceKey: "S",
+    accountGeneration: 1, platformAccount: { currentGeneration: () => 1 }, isConnected:true, offlineReadOnly:false,
+    botStore: {getSnapshot: () => ({active}), isCurrentDeliverableConnection: () => allowed,
+      readDeliverable: (id, signal) => new Promise(resolve => requests.push({id, signal, resolve}))},
+    resolveDeliverablePreview: file => ({textPreview: {name:file.fileName,text:file.fileName}}), AbortController,
+    saveBytesToPhone: async (...args) => { saves.push(args); return false; }, Share: {share: async v => shared.push(v)},
+    previewState: {}, savingDeliverable:false, setSavingDeliverable() {}, setDeliverablesSheetOpen() {},
+    setPreviewState: state => { env.previewState = state; }, setPreviewNotice: n => notices.push(n) };
+  runInNewContext(compile(`${section("const closeDeliverable =", "// P4-D task deliverable snapshots")}
+    exports.actions = [handleOpenDeliverable, closeDeliverable, handleSaveDeliverable, handleShareDeliverable];`), env);
+  const [open, close, save, share] = env.exports.actions;
+  const first = open({deliverableId:'a'}), next = open({deliverableId:'b'});
+  assert.equal(requests[0].signal.aborted,true);
+  requests[1].resolve({fileName:'b'}); await next;
+  requests[0].resolve({fileName:'a'}); await first;
+  assert.equal(env.previewState.loaded.fileName,'b');
+  save(); await tick(); assert.equal(saves.length,1); assert.ok(!notices.some(Boolean));
+  share(); allowed = false; share(); save();
+  assert.equal(shared.length,1); assert.equal(saves.length,1);
+  allowed = true;
+  const last = open({deliverableId:'c'}); close(); requests[2].resolve({fileName:'c'}); await last;
+  assert.equal(env.previewState.visible,false);
+  const other = open({deliverableId:'d'}); active.activeThreadId='U'; cleanup();
+  requests[3].resolve({fileName:'d'}); await other;
+  assert.equal(requests[3].signal.aborted,true);
+  assert.equal(env.previewState.loaded,null);
+});
+function fixture(dev = true, scale = 1, scheme = "light") {
+  const plans = [], parsed = [], copied = [], notices = [], links = [], shared = [];
+  const slots = [];
+  let cursor = 0;
+  function useMemo(factory, deps) {
+    const i = cursor++;
+    if (!slots[i] || deps.some((v, j) => slots[i].deps[j] !== v)) slots[i] = { deps, value: factory() };
+    return slots[i].value;
+  }
+  const react = { memo: f => f, useMemo, useCallback: f => f, useEffect() {}, useRef: current => ({ current }),
+    useState(value) {
+      const i = cursor++;
+      if (!(i in slots)) slots[i] = value;
+      return [slots[i], next => { slots[i] = next; }];
+    } };
+  const native = { Text: "Text", View: "View", Pressable: "Pressable", ScrollView: "ScrollView", useWindowDimensions: () => ({fontScale:1,width:390,height:844}),
+    Share: { share: async data => shared.push(data.message) }, Linking: { openURL: async url => links.push(url) } };
+  const tokens = { metrics, useCodexColors: () => codexColors(scheme), useCodexFontScale: () => scale,
+    useCodexFonts: () => scaledCodexFonts(scale) };
+  const text = (fontSize, style) => ({ fontSize, ...style });
+  const modules = { react, "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" }, "react-native": native,
+    "./tokens.ts": tokens, "./Primitives.tsx": { text }, "./ChatRows.tsx": { MessageTime: "Time", BubbleAction: "Action" },
+    "./ChatEffects.tsx": { ChatReveal: "Reveal" }, "../../chat/group-mentions.ts": mentions,
+    "./markdown.ts": { ...markdown, parseMarkdown(value) { parsed.push(value); return markdown.parseMarkdown(value); } },
+    "../../chat/bot-reply-plan.ts": { planReply(input) { plans.push(input); return planReply(input); } } };
+  const env = { __DEV__: dev, require: id => modules[id], setTimeout: () => 1, ...native, text, metrics, useMemo,
+    active: { context: { accountId: "A", threadId: "T" }, connectionState: "connected", activeThreadId: "T" },
+    nodeId: "N", botId: "B", session: { accountId: "A" }, platformAccount: { currentGeneration: () => 1 },
+    botStore: { spaces: { messageRoute: () => null } }, spacesSnapshot: { threadRoutes: {} },
+    avatar: "cat", accessory: "cap", title: "小鲸", bubbleAvatar: "avatar", ChatReveal: "Reveal", BotAvatar: "Avatar",
+    messageRunEdges: () => ({ first: true, last: true }), botRunRoles: [], edge: {}, turnFocus: {}, recoveryMessageId: null,
+    threadSuggestion: null, computerRecordByMessageId: new Map(), dshAuthorized: false, offlineReadOnly: false, isConnected: true,
+    BotReplySources: "Sources", BotMemoryCapsule: "Memory", supportsMemory: true, revoked: false, handleCopyText() {},
+    pluginClipboard: { copy: async value => { copied.push(value); } }, showToast: (...args) => notices.push(args),
+    fonts: tokens.useCodexFonts(), colors: tokens.useCodexColors(), BotToolCallGroup: "Tools", streamingHasComputerActivity: false,
+    PulseView: "Pulse", styles: {}, BotConfirmationCard: "Confirmation", focusPulse: 0 };
+  for (const [name, source] of components) {
+    const exports = {};
+    runInNewContext(source, { ...env, exports });
+    modules[`./${name}.tsx`] = exports;
+    Object.assign(env, exports);
+  }
+  env.exports = {};
+  runInNewContext(row, env);
+  function render(content, extra = {}, kind = "message", section) {
+    cursor = 0;
+    const msg = { messageId: "m", role: "assistant", text: content, createdAt: 123, ...extra };
+    env.locatedMessages = new Map([[msg.messageId, msg]]);
+    const result = env.exports.render({ kind, key: "row", messageId: msg.messageId, confirmId: "c", section });
+    return result.type === env.BotReplyGroup ? result.type(result.props) : result;
+  }
+  return { env, render, plans, parsed, copied, notices, links, shared,
+    blocks: tree => all(tree, env.MarkdownBlock).map(block => block.type(block.props)) };
+}
+
+test("正式构建走旧气泡及 source，开发态用户、流式和审批独立", () => {
+  const old = fixture(false);
+  const bubble = all(old.render("旧消息"), old.env.ChatBubbleRow)[0];
+  const frame = bubble.type(bubble.props);
+  assert.equal(frame.type, old.env.PeerBubbleFrame);
+  const [body] = old.blocks(frame);
+  assert.equal(all(body, "Text")[0].props.style.fontSize, metrics.font.body);
+  assert.deepEqual(old.parsed, ["旧消息"]);
+  assert.equal(old.plans.length, 0);
+  const f = fixture();
+  assert.equal(all(f.render("用户", { role: "user" }), f.env.ChatBubbleRow).length, 1);
+  f.env.active.streaming = { text: "增量", tools: [], turnId: "t", reasoning: "不可公开" };
+  const { parts } = planReply({scope:"S",turnId:"t",text:"增量",sourceRevision:1});
+  const stream = f.render("", {}, "streaming", {parts,first:true,last:true});
+  assert.equal(all(stream,"Tools").length,1);
+  assert.equal(all(stream,"Time").length,0);
+  assert.doesNotMatch(JSON.stringify(stream),/不可公开/);
+  f.blocks(stream);
+  assert.deepEqual(f.parsed, []);
+  old.env.active.streaming = f.env.active.streaming;
+  const legacy = old.render("", {}, "streaming");
+  assert.equal(legacy.type, old.env.PeerBubbleFrame);
+  assert.doesNotMatch(JSON.stringify(legacy), /不可公开/);
+  f.env.visibleConfirmations = [{ confirmation: { confirmId: "c" } }];
+  f.env.isConnected = false;
+  assert.equal(f.render("", {}, "confirmation").props.answerable, false);
+  assert.equal(f.plans.length, 0);
+});
+
+const table = "|序号|名称|\r\n|---|---|\r\n|1|a\\|b|";
+const mixed = `好🐋。\r\n\r\n再看。\r\n\r\n## 清单\r\n${table}\r\n\r\n\x60\x60\x60js\r\nfoo()\r\n\x60\x60\x60\r\n\r\n补充。`;
+test("短泡转宽、标题表格代码独立、外侧收口，节点无需再次解析", () => {
+  const f = fixture();
+  const tree = f.render(mixed);
+  const parts = all(tree, "Pressable").filter(p => p.props.delayLongPress);
+  assert.deepEqual(all(tree, "View").filter(v => v.key).map(v => v.key), planReply(f.plans[0]).parts.map(p => p.key));
+  assert.deepEqual(parts.map(p => p.props.style.alignSelf), ["flex-start", "flex-start", "stretch", "stretch", "stretch", "flex-start"]);
+  assert.deepEqual(parts.map(p => !!p.props.style.backgroundColor), [true, true, false, false, false, true]);
+  const rows = all(tree, "View").filter(v => v.props.style.gap === 8 && v.props.style.alignItems === "flex-start");
+  assert.deepEqual(rows.map(r => !!r.props.children[0]), [true, true, false, false, false, false]);
+  assert.deepEqual(all(tree, "Avatar").map(a => [a.props.size, a.props.accessory]), [[34, "cap"]]);
+  assert.equal(all(tree, "Time").length, 1);
+  const blocks = f.blocks(tree);
+  const [sheet] = all(blocks, f.env.ReplyTable);
+  assert.ok(JSON.stringify(sheet.props.node.rows).includes("a|b"));
+  assert.equal(all(blocks, f.env.CodeBlock)[0].props.code, "foo()");
+  assert.deepEqual(f.parsed, []);
+});
+
+test("同一历史行跳过无关帧，等长修订、身份、话题、空间和重连均失效", () => {
+  const { env, render, plans } = fixture();
+  render("甲", { reasoning: "内部", turnId: "未知" });
+  env.active.streaming = { lastSeq: 2 };
+  render("甲");
+  assert.equal(plans.length, 1);
+  assert.deepEqual(Object.keys(plans[0]).sort(), ["messageId", "scope", "sourceRevision", "text"]);
+  render("乙");
+  assert.notEqual(plans[0].sourceRevision, plans[1].sourceRevision);
+  env.active.activeThreadId = "U";
+  render("乙");
+  env.spacesSnapshot.threadRoutes.U = { spaceId: "S" };
+  render("乙");
+  env.session.accountId = "B";
+  render("乙");
+  assert.equal(new Set(plans.map(p => p.scope)).size, 4);
+  env.active.context = { ...env.active.context };
+  render("乙");
+  render("乙", { messageId: "m2" });
+  assert.equal(plans.length, 7);
+  assert.equal(plans.at(-1).messageId, "m2");
+});
+
+test("卡片单独保留、门禁不放宽、无正文仍有截断提示", () => {
+  const f = fixture();
+  const cards = { sources: [{}], memoryEvents: [{}], dshDispatches: [{ hostName: "受限" }] };
+  f.env.offlineReadOnly = true;
+  const tree = f.render("  ", cards);
+  assert.equal(all(tree, "Pressable").length, 0);
+  assert.equal(all(tree, f.env.MarkdownBlock).length, 0);
+  assert.equal(all(tree, "Sources")[0].props.linksEnabled, false);
+  assert.equal(all(tree, "Memory")[0].props.canMutate, false);
+  assert.match(all(f.render("", { truncated: true }), "Text")[0].props.children, /已截断.*仅复制已加载部分/);
+});
+
+test("恢复、电脑预览、获准回执、来源、记忆和交付按原序，离线收窄操作", () => {
+  const { env, render } = fixture();
+  const calls = [];
+  Object.assign(env, { recoveryMessageId: "m", recoveryNotice: jsx("Recovery", {}), canShowComputerEntry: true,
+    BotComputerPreviewCard: "Computer", openComputerModal() {}, liveThumb: null, thumbSyncing: false, platformOverlay: null,
+    LaptopIcon: "Laptop", Hint: "Hint", ChevronRightIcon: "Arrow", FileTypeBadge: "File", formatByteSize: String,
+    measurePreviewSource() {}, Keyboard: { dismiss() {} }, handleOpenDeliverable: d => calls.push(d), onOpenDshReceipt: r => calls.push(r) });
+  env.computerRecordByMessageId.set("m", { live: true, turnId: "t" });
+  const file = { deliverableId: "file", fileName: "a.ts", bytes: 1 };
+  const receipt = { sessionId: "test", hostName: "示例" };
+  const cards = { deliverables: [file], sources: [{}], memoryEvents: [{}], dshDispatches: [receipt] };
+  env.isConnected = false;
+  env.offlineReadOnly = true;
+  const locked = render("", cards);
+  assert.equal(all(locked, "Computer")[0].props.onPress, undefined);
+  assert.deepEqual(all(locked, "Pressable").map(p => p.props.disabled), [true]);
+  env.isConnected = env.dshAuthorized = true;
+  env.offlineReadOnly = false;
+  const tree = render("", cards);
+  const stack = all(tree, "Recovery")[0];
+  assert.equal(stack, env.recoveryNotice);
+  const container = all(tree, "View").find(v => v.props.style.paddingLeft === 0);
+  assert.deepEqual(Array.from(container.props.children.flat().filter(Boolean), c => c.type),
+    ["Recovery", "View", "Pressable", "Sources", "Memory", "View"]);
+  assert.equal(all(tree, "Computer")[0].props.onPress, env.openComputerModal);
+  for (const button of all(tree, "Pressable")) button.props.onPress();
+  assert.deepEqual(calls, [receipt, file]);
+});
+
+test("长按和读屏按 UTF-16 复制，整组保留首尾空行，代码只取内容并等待实际结果", async () => {
+  const f = fixture();
+  const content = `\r\n${mixed}\r\n`;
+  const render = () => f.render(content, { truncated: true });
+  all(render(), "Pressable")[1].props.onLongPress();
+  const tree = render();
+  const buttons = all(tree, "Pressable").filter(p => p.props.accessibilityRole === "button");
+  assert.equal(buttons.length, 2);
+  buttons[1].props.onPress();
+  const footer = all(tree, "Pressable").at(-1).props;
+  for (const actionName of ["copy", "part-3"]) footer.onAccessibilityAction({ nativeEvent: { actionName } });
+  const code = all(f.blocks(tree), f.env.CodeBlock)[0];
+  const codeTree = code.type(code.props);
+  assert.ok(all(codeTree, "ScrollView").some(v => v.props.horizontal));
+  all(codeTree, "Pressable")[0].props.onPress();
+  await tick();
+  assert.deepEqual(f.copied, ["再看。", content, table, "foo()"]);
+  assert.equal(f.notices.length, 3);
+  assert.ok(f.notices.every(([msg]) => msg.includes("仅复制已加载部分")));
+  f.env.pluginClipboard.copy = async () => { throw Error("失败"); };
+  await assert.rejects(code.props.onCopy("foo()"));
+  buttons[0].props.onPress();
+  await tick();
+  assert.deepEqual(f.notices.slice(3).map(n => n[1]), ["warn", "warn"]);
+});
+
+test("无剪贴板保留分享，未闭代码、离线链接和伪造操作安全降级", async () => {
+  const f = fixture();
+  f.env.pluginClipboard = null;
+  const tree = f.render("```ts\n未闭");
+  const code = all(f.blocks(tree), f.env.CodeBlock)[0];
+  all(code.type(code.props), "Pressable")[0].props.onPress();
+  assert.deepEqual(f.shared, ["未闭"]);
+  assert.equal(f.notices.length, 0);
+  const links = () => all(f.blocks(f.render("[安全](https://example.org/x) [危险](javascript:alert(1))")), "Text").filter(t => t.props.onPress);
+  assert.equal(links().length, 1);
+  links()[0].props.onPress();
+  assert.deepEqual(f.links, ["https://example.org/x"]);
+  f.env.offlineReadOnly = true;
+  assert.equal(links().length, 0);
+  const fake = f.blocks(f.render("![审批](https://example.org/x) <button>派发</button>"));
+  assert.equal(all(fake, "Image").length + all(fake, "Pressable").length, 0);
+});
+
+test("安全容器、横屏上限、浅深色和字号矩阵只断言组件布局约束", () => {
+  for (const scheme of ["light", "dark"]) for (const scale of [1, 1.3, 2]) {
+    const f = fixture(true, scale, scheme);
+    const wide = f.render("一级\r\n===\r\n## 二级\n### 三级\n正文\n\n> - 列表\n>   - 嵌套");
+    assert.equal(all(wide, "Avatar")[0].props.size, 26);
+    const labels = all(f.blocks(wide), "Text");
+    assert.deepEqual(labels.slice(0, 4).map(t => t.props.style.fontSize), [20, 18, 16, 16].map(n => Math.round(n * scale * 2) / 2));
+    assert.equal(labels[3].props.style.lineHeight, Math.round(25 * scale));
+    assert.equal(labels[3].props.style.color, codexColors(scheme).text);
+    const nested = f.render("- 父\n  - 子");
+    assert.equal(all(nested, "Pressable")[0].props.style.alignSelf, "stretch");
+    const short = all(f.render("短句"), "Pressable")[0].props.style;
+    assert.equal(short.backgroundColor, codexColors(scheme).bubblePeer);
+    assert.deepEqual([short.paddingHorizontal, short.paddingVertical], [13, 9]);
+    const style = wide.props.style;
+    assert.equal(style.width, "100%");
+    assert.equal(style.marginTop + metrics.space.md, 16);
+    for (const [width, expected] of [[320, 288], [360, 328], [390, 358], [412, 380], [900, 720]]) {
+      const available = width - 2 * metrics.space.lg;
+      assert.equal(Math.min(available, style.maxWidth) - 2 * (style.paddingHorizontal ?? 0), expected);
+    }
+  }
+});
+
+const sample = "说明🐋。\r\n\r\n```js\r\nfoo()\r\n```\r\n\r\n补充。";
+function codeView(f) {
+  const tree = f.render(sample, { sources: [{}], reasoning: "内部", truncated: true });
+  const code = all(f.blocks(tree), f.env.CodeBlock)[0];
+  const button = all(code.type(code.props), "Pressable")[0].props;
+  return { tree, button, label: button.accessibilityLabel, caption: button.children.props.children };
+}
+
+for (const shape of ["全缺", "仅复制", "仅所有者", "null"]) {
+  test(`${shape}时只在点击分享代码后分享代码正文，隐藏组和段复制`, async () => {
+    const f = fixture();
+    const calls = [];
+    const native = {};
+    if (shape === "仅复制") native.copyPluginText = async () => calls.push("复制");
+    if (shape === "仅所有者") native.setPluginCopyOwner = () => calls.push("所有者");
+    f.env.pluginClipboard = shape === "null" ? null : createPluginClipboard(native);
+    if (f.env.pluginClipboard) assert.equal(f.env.pluginClipboard.available, false);
+    f.env.offlineReadOnly = true;
+    const { tree, button, label, caption } = codeView(f);
+    const presses = all(tree, "Pressable");
+    assert.ok(presses.every(p => p.props.onAccessibilityAction === undefined));
+    assert.equal(all(tree, "Time").length, 1);
+    assert.equal(all(tree, "Sources")[0].props.linksEnabled, false);
+    assert.deepEqual([calls.length, f.shared.length], [0, 0]);
+    button.onPress();
+    await tick();
+    const actions = presses.flatMap(p => p.props.accessibilityActions ?? []).map(a => a.label);
+    presses[0].props.onLongPress?.();
+    const buttons = all(codeView(f).tree, "Pressable").filter(p => p.props.accessibilityRole === "button");
+    assert.deepEqual({ label, caption, calls, shared: f.shared, notices: f.notices, actions,
+      longPress: presses.some(p => !!p.props.onLongPress), buttons: buttons.length },
+    { label: "分享代码", caption: "分享代码", calls: [], shared: ["foo()"], notices: [], actions: [], longPress: false, buttons: 0 });
+  });
+}
+
+test("模拟系统分享取消或拒绝均无成功反馈、重试或未处理异常", async () => {
+  for (const cancel of [true, false]) {
+    const f = fixture();
+    f.env.pluginClipboard = createPluginClipboard({});
+    f.env.Share.share = async data => {
+      f.shared.push({ ...data });
+      if (cancel) return { action: "dismissedAction" };
+      throw Error("分享不可用");
+    };
+    const { button, label } = codeView(f);
+    assert.equal(label, "分享代码");
+    button.onPress();
+    await tick();
+    assert.deepEqual(f.shared, [{ message: "foo()" }]);
+    assert.equal(codeView(f).label, "分享代码");
+    assert.deepEqual(f.notices, []);
+  }
+});
+
+test("完整适配器等待成功，写入拒绝、过期、撤权或所有者失效只失败一次", async () => {
+  for (const outcome of ["成功", "拒绝", "过期", "撤权", "所有者失效"]) {
+    const f = fixture();
+    const owners = [], writes = [];
+    const pending = Promise.withResolvers();
+    f.env.pluginClipboard = createPluginClipboard({
+      setPluginCopyOwner: token => owners.push(token),
+      async copyPluginText(value, deadline, token) {
+        writes.push({ value, deadline, token });
+        await pending.promise;
+        if (token !== owners.at(-1)) throw Error("所有者失效");
+      },
+    });
+    assert.equal(f.env.pluginClipboard.available, true);
+    const { button, label, tree } = codeView(f);
+    assert.equal(label, "复制代码");
+    assert.ok(all(tree, "Pressable").some(p => p.props.accessibilityActions?.length));
+    assert.deepEqual([owners.length, writes.length], [0, 0]);
+    const start = Date.now();
+    button.onPress();
+    assert.equal(writes[0].value, "foo()");
+    assert.equal(writes[0].token, owners[0]);
+    assert.ok(writes[0].deadline >= start + 3000 && writes[0].deadline <= Date.now() + 3000);
+    await tick();
+    assert.equal(codeView(f).label, "复制代码");
+    if (outcome === "所有者失效") f.env.pluginClipboard.retire();
+    if (outcome === "成功" || outcome === "所有者失效") pending.resolve();
+    else pending.reject(Error(outcome));
+    await tick();
+    const after = codeView(f);
+    assert.equal(after.label, outcome === "成功" ? "已复制代码" : "复制代码");
+    assert.equal(after.caption, outcome === "成功" ? "已复制" : "复制");
+    assert.deepEqual(f.notices, outcome === "成功" ? [] : [["复制失败", "warn"]]);
+    assert.deepEqual(owners, outcome === "所有者失效" ? [writes[0].token, ""] : [writes[0].token]);
+    assert.deepEqual([writes.length, f.shared.length], [1, 0]);
+  }
+});
+
+test("成功后再次点击被拒绝会清除旧反馈，不转入分享", async () => {
+  const f = fixture();
+  let count = 0;
+  f.env.pluginClipboard = createPluginClipboard({ setPluginCopyOwner() {}, async copyPluginText() {
+    if (++count === 2) throw Error("写入被拒绝");
+  } });
+  await codeView(f).button.onPress();
+  const success = codeView(f);
+  assert.equal(success.label, "已复制代码");
+  await success.button.onPress();
+  assert.equal(codeView(f).label, "复制代码");
+  assert.equal(count, 2);
+  assert.deepEqual(f.notices, [["复制失败", "warn"]]);
+  assert.deepEqual(f.shared, []);
+});

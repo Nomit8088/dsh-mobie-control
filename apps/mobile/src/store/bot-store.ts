@@ -316,6 +316,13 @@ export interface BotChatMessage {
   readonly threadSuggestion?: BotThreadSuggestion;
 }
 
+// Only a terminal frame establishes this link. Never infer it from text or an ID prefix.
+const replyTurns = new WeakMap<BotChatMessage, string>();
+
+export function replyTurnId(message: BotChatMessage): string | undefined {
+  return replyTurns.get(message);
+}
+
 export interface BotStreamingTurn {
   readonly turnId: string;
   readonly requestId: string;
@@ -382,6 +389,9 @@ export interface ActiveBotSessionSnapshot {
   readonly nodeDisplayName: string;
   readonly description: string;
   readonly connectionState: BotConnectionState;
+  readonly connectionSerial?: number;
+  /** Live visible assistant text only. History and replay update the body without notifying readers. */
+  readonly replyBodyRevision?: number;
   readonly offlineReadOnly: boolean;
   readonly offlineSavedAt: number | null;
   readonly context: BotContextV1 | null;
@@ -465,7 +475,18 @@ interface BotSpaceToken {
 interface BotTurnReplay {
   readonly turnId: string;
   throughSeq: number | null;
+  readonly approvals: Map<string, { seq: number; confirmation: BotPendingConfirmation }>;
+  readonly pendingBodySeqs: number[];
   pendingCompletion: { seq: number; previousCompletedTurnId: string | null } | null;
+}
+
+interface BotTurnProgress {
+  seq: number;
+  threadId?: string;
+  superseded?: boolean;
+  terminal?: "unknown" | "final";
+  approvalsThrough?: number;
+  closed?: Set<string>;
 }
 
 type PersonalCreateIntent = Extract<BotPersonalMutation, { type: "create" }> & {
@@ -730,7 +751,10 @@ function mergeHistoryItems(
       const old = previous.get(message.messageId);
       if (!old) return message;
       const { truncated: _cachedPreview, dshDispatches: _previousDshDispatches, ...metadata } = old;
-      return { ...metadata, ...message };
+      const merged = { ...metadata, ...message };
+      const turnId = replyTurnId(old);
+      if (turnId && merged.role === "assistant") replyTurns.set(merged, turnId);
+      return merged;
     });
   }
   const seen = new Set(existing.map(m => m.messageId));
@@ -886,10 +910,10 @@ export class BotStore {
   private readonly taskFiles: BotTaskFilesController<BotTaskFileToken>;
   readonly taskDispatch: BotTaskDispatch;
   private readonly taskQueue: BotTaskQueueController<BotTaskFileToken>;
-  private lastTrackedTurn: { turnId: string; lastSeq: number } | null = null;
+  private readonly trackedByThread = new Map<string, string>();
   private computerActiveTurnId: string | null = null;
   private turnReplay: BotTurnReplay | null = null;
-  private readonly seenTerminalTurnIds = new Set<string>();
+  private readonly turnProgress = new Map<string, BotTurnProgress>();
   private readonly deliverableCache = new Map<string, BotLoadedDeliverable>();
   private readonly threadStates = new Map<
     string,
@@ -1186,8 +1210,6 @@ export class BotStore {
         if (this.foreground) void this.refreshPersonalDirectory();
       }
       this.teardownConnection("registration-changed");
-      this.lastTrackedTurn = null;
-      this.seenTerminalTurnIds.clear();
       this.threadStates.clear();
       if (this.snapshot.recentPreviews && Object.keys(this.snapshot.recentPreviews).length > 0) {
         this.publish({ ...this.snapshot, recentPreviews: {} });
@@ -1381,7 +1403,6 @@ export class BotStore {
     this.directoryAbort = null;
     this.resetPersonalAuthorization();
     this.teardownConnection("session-invalidated");
-    this.seenTerminalTurnIds.clear();
     this.threadStates.clear();
     this.options.publicTransport.closeAll?.();
     // Bootstrap has already loaded the cache for this login. Set the target owner directly.
@@ -1815,8 +1836,7 @@ export class BotStore {
 
     this.bumpAllTaskEpochs();
     this.cachedTaskScope = null;
-    this.lastTrackedTurn = null;
-    this.seenTerminalTurnIds.clear();
+    this.resetTurnProgress();
     this.deliverableCache.clear();
     this.threadStates.clear();
 
@@ -1900,9 +1920,7 @@ export class BotStore {
     this.spacesReconnectRun++;
     this.teardownConnection("user-closed");
     this.cachedTaskScope = null;
-    this.lastTrackedTurn = null;
     this.computerActiveTurnId = null;
-    this.seenTerminalTurnIds.clear();
     this.threadStates.clear();
     if (this.snapshot.active !== null) {
       this.publish({ ...this.snapshot, active: null });
@@ -2054,7 +2072,11 @@ export class BotStore {
         verify: this.options.verify,
         signal: controller.signal,
         heartbeatIntervalMs: this.options.heartbeatIntervalMs,
-        onPush: frame => this.handlePushFrame(nodeId, botId, gen, frame),
+        onPush: frame => {
+          if (isStillTarget() && platformGenerationMatches(platformGeneration, this.options.account.currentGeneration())) {
+            this.handlePushFrame(nodeId, botId, gen, frame);
+          }
+        },
         onRevoked: frame => this.handleRevoked(nodeId, botId, gen, frame.reason),
         onClosed: info => this.handleSocketClosed(nodeId, botId, gen, conn, info),
       });
@@ -2068,6 +2090,14 @@ export class BotStore {
       this.connectionSerials.set(conn, ++this.connectionSerial);
       this.connectAbort = null;
       const ctx = conn.context;
+      if (active.context && active.context.authEpoch.botGrant !== ctx.authEpoch.botGrant) this.resetTurnProgress();
+      if (ctx.activeTurn) {
+        const { threadId, turnId, lastSeq } = ctx.activeTurn;
+        this.trackTurn(threadId, turnId);
+        const progress = this.progressFor(turnId);
+        progress.threadId = threadId;
+        progress.approvalsThrough = Math.max(progress.approvalsThrough ?? 0, lastSeq);
+      }
       const chatFeatures = ctx.negotiatedCaps.includes(BOT_CAP_CHAT_FEATURES) ? ctx.chatFeatures : undefined;
       const dirEntry = this.snapshot.bots.find(b => b.nodeId === nodeId && b.bot.botId === botId);
 
@@ -2143,6 +2173,7 @@ export class BotStore {
         return {
           ...a,
           connectionState: "connected",
+          connectionSerial: this.connectionSerial,
           offlineReadOnly: false,
           offlineSavedAt: null,
           context: ctx,
@@ -2154,7 +2185,7 @@ export class BotStore {
           ...contextReasoning(ctx),
           imageModels: chatFeatures?.imageModels ?? [],
           attachmentMimeTypes: chatFeatures?.attachmentMimeTypes,
-          pendingConfirmations: ctx.pendingConfirmations.map(c => ({ confirmation: c, submitting: false })),
+          pendingConfirmations: this.approvalSnapshot(ctx.pendingConfirmations),
           tasks: nextTasks,
           computer: computerCtx,
           computerStateMode: computerCtx?.controlMode ?? null,
@@ -2236,7 +2267,6 @@ export class BotStore {
     isStillTarget: () => boolean,
   ): Promise<void> {
     const ctx = conn.context;
-    const prevTracked = this.lastTrackedTurn;
     const targetThreadId = this.currentThreadId(conn);
 
     // Fetch latest persisted history for the active thread
@@ -2261,7 +2291,8 @@ export class BotStore {
     if (!isStillTarget() || this.connection !== conn) return;
 
     // Resume in-progress turn or catch up missed events after reconnect (`afterSeq`).
-    const turnIdToSub = ctx.activeTurn?.turnId ?? prevTracked?.turnId ?? this.snapshot.active?.inFlightRequest?.turnId;
+    const turnIdToSub = this.trackedByThread.get(ctx.activeTurn?.threadId ?? this.currentThreadId(conn))
+      ?? this.snapshot.active?.inFlightRequest?.turnId;
     if (turnIdToSub) await this.resumeTurn(conn, turnIdToSub, dirEntry, isStillTarget);
     if (!isStillTarget() || this.connection !== conn) return;
     const pending = this.snapshot.active?.inFlightRequest;
@@ -2311,6 +2342,15 @@ export class BotStore {
     }
   }
 
+  private liveBodyChange(turnId: string, seq: number): boolean {
+    const replay = this.turnReplay;
+    if (replay?.turnId !== turnId) return true;
+    if (replay.throughSeq !== null) return seq > replay.throughSeq;
+    // Pushes may arrive before subscribe resolves. Keep sequence numbers only.
+    replay.pendingBodySeqs.push(seq);
+    return false;
+  }
+
   private async resumeTurn(
     conn: BotConnectionHandle,
     turnIdToSub: string,
@@ -2318,10 +2358,11 @@ export class BotStore {
     isStillTarget: () => boolean,
   ): Promise<void> {
     const ctx = conn.context;
-    const targetThreadId = this.snapshot.active?.streaming?.threadId ?? this.currentThreadId(conn);
-    const prevTracked = this.lastTrackedTurn;
-    const afterSeq = prevTracked && prevTracked.turnId === turnIdToSub ? prevTracked.lastSeq : 0;
-    const replay: BotTurnReplay = { turnId: turnIdToSub, throughSeq: null, pendingCompletion: null };
+    const progress = this.turnProgress.get(turnIdToSub);
+    const targetThreadId = progress?.threadId ?? this.currentThreadId(conn);
+    const afterSeq = progress?.seq ?? 0;
+    const before = this.snapshot.active?.pendingConfirmations ?? [];
+    const replay: BotTurnReplay = { turnId: turnIdToSub, throughSeq: null, pendingCompletion: null, pendingBodySeqs: [], approvals: new Map() };
     this.turnReplay = replay;
     try {
       const sub = (await conn.rpc("bot/turn/subscribe", {
@@ -2335,9 +2376,16 @@ export class BotStore {
         activeTurn?: BotContextV1["activeTurn"];
         pendingConfirmations?: readonly BotPendingConfirmation[];
       };
-      if (!isStillTarget() || this.turnReplay !== replay) return;
+      if (!isStillTarget() || this.turnReplay !== replay || !this.isCurrentAuthorizedConnection(conn)) return;
       // The response's lastSeq covers the buffered frames sent through the push channel.
-      replay.throughSeq = sub.lastSeq ?? Number.POSITIVE_INFINITY;
+      const through = sub.lastSeq ?? Number.POSITIVE_INFINITY;
+      replay.throughSeq = through;
+      const live = replay.pendingBodySeqs.filter(seq => seq > through).length;
+      replay.pendingBodySeqs.length = 0;
+      if (live && this.connection === conn && this.currentThreadId(conn) === targetThreadId) {
+        this.updateActive(a => ({ ...a, replyBodyRevision: (a.replyBodyRevision ?? 0) + live }));
+        if (!isStillTarget() || this.turnReplay !== replay) return;
+      }
       const pending = replay.pendingCompletion;
       replay.pendingCompletion = null;
       if (pending && pending.seq > replay.throughSeq) {
@@ -2346,20 +2394,13 @@ export class BotStore {
           : a);
       }
       if (!isStillTarget() || this.connection !== conn) return;
-      if (sub.pendingConfirmations) {
-        this.updateActive(a => ({
-          ...a,
-          pendingConfirmations: sub.pendingConfirmations!.map(c => ({ confirmation: c, submitting: false })),
-        }));
-      }
+      this.applyReplayApprovals(replay, before, sub.pendingConfirmations, sub.lastSeq);
       if (sub.gap || !sub.active) {
         // Reload history snapshot to ensure zero missing turns if buffer wrapped or turn completed while offline.
         const refreshed = (await conn.rpc("bot/history", { threadId: targetThreadId, limit: 40, ...historyOrder(ctx) })) as BotHistoryPage;
-        if (!isStillTarget() || this.connection !== conn) return;
+        if (!isStillTarget() || this.turnReplay !== replay || !this.isCurrentAuthorizedConnection(conn)) return;
         this.updateActive(a => {
-          if ((a.activeThreadId ?? ctx.threadId) !== targetThreadId) {
-            return sub.active ? a : { ...a, streaming: null };
-          }
+          if ((a.activeThreadId ?? ctx.threadId) !== targetThreadId || (a.streaming && a.streaming.turnId !== turnIdToSub)) return a;
           return {
             ...a,
             ...applyLatestHistory(a, refreshed, Boolean(historyOrder(ctx))),
@@ -2373,6 +2414,11 @@ export class BotStore {
       }
     } catch {
       /* Subscribe failure is non-fatal; history is already synced. */
+      replay.throughSeq ??= Number.POSITIVE_INFINITY;
+      replay.pendingBodySeqs.length = 0;
+      if (isStillTarget() && this.turnReplay === replay && this.isCurrentAuthorizedConnection(conn)) {
+        this.applyReplayApprovals(replay, before);
+      }
     }
   }
 
@@ -2474,7 +2520,7 @@ export class BotStore {
     this.knowledge.reset();
     this.deliverableCache.clear();
     this.threadStates.clear();
-    this.lastTrackedTurn = null;
+    this.resetTurnProgress();
     this.computerActiveTurnId = null;
     const remainingBots = this.snapshot.bots.filter(b => !(b.nodeId === nodeId && b.bot.botId === botId));
     const active = this.snapshot.active;
@@ -2522,14 +2568,94 @@ export class BotStore {
     } catch { /* observer */ }
   }
 
+  private resetTurnProgress(): void {
+    this.trackedByThread.clear();
+    this.turnProgress.clear();
+  }
+
+  private progressFor(turnId: string): BotTurnProgress {
+    let progress = this.turnProgress.get(turnId);
+    if (!progress) {
+      progress = { seq: 0 };
+      this.turnProgress.set(turnId, progress);
+    }
+    return progress;
+  }
+
+  private trackTurn(threadId: string, turnId: string): void {
+    const previous = this.trackedByThread.get(threadId);
+    if (previous === turnId) return;
+    // A handshake can identify a turn before any of its buffered frames reach us (seq = 0).
+    if (previous) this.progressFor(previous).superseded = true;
+    this.progressFor(turnId).superseded = false;
+    this.trackedByThread.set(threadId, turnId);
+  }
+
+  private retireApproval(turnId: string, confirmId: string): void {
+    const progress = this.progressFor(turnId);
+    (progress.closed ??= new Set()).add(confirmId);
+  }
+
+  private approvalSnapshot(snapshot: readonly BotPendingConfirmation[], live: readonly BotConfirmationEntry[] = []): BotConfirmationEntry[] {
+    const cards = new Map<string, BotConfirmationEntry>();
+    for (const confirmation of snapshot) {
+      const progress = this.turnProgress.get(confirmation.turnId);
+      if (progress?.terminal === "final" || progress?.closed?.has(confirmation.confirmId)) continue;
+      cards.set(confirmation.confirmId, { confirmation, submitting: false });
+    }
+    for (const entry of live) cards.set(entry.confirmation.confirmId, entry);
+    return [...cards.values()];
+  }
+
+  private applyReplayApprovals(replay: BotTurnReplay, before: readonly BotConfirmationEntry[], snapshot?: readonly BotPendingConfirmation[], lastSeq?: number): void {
+    if (!snapshot && !replay.approvals.size) return;
+    // The response and replay can arrive in one socket read, before the RPC continuation runs.
+    const progress = this.progressFor(replay.turnId);
+    if (snapshot && lastSeq !== undefined) progress.approvalsThrough = Math.max(progress.approvalsThrough ?? 0, lastSeq);
+    const pending = [...(snapshot ?? [])];
+    for (const { seq, confirmation } of replay.approvals.values()) {
+      if (seq > (progress.approvalsThrough ?? 0)) pending.push(confirmation);
+    }
+    replay.approvals.clear();
+    // The snapshot covers all visible turns. Preserve cards pushed while the RPC was in flight.
+    this.updateActive(a => ({ ...a, pendingConfirmations: this.approvalSnapshot(pending,
+      snapshot ? a.pendingConfirmations.filter(entry => !before.includes(entry)) : a.pendingConfirmations) }));
+  }
+
   private handlePushFrame(nodeId: string, botId: string, gen: number, frame: BotPushFrame): void {
     if (gen !== this.sessionGeneration) return;
     const active = this.snapshot.active;
     if (!active || active.nodeId !== nodeId || active.botId !== botId) return;
 
+    // A definitive terminal seals its turn. An unknown outcome can still be reconciled by newer events.
+    if (frame.t === "bot/turn/started" || frame.t === "bot/turn/delta" || frame.t === "bot/tool/progress" ||
+      frame.t === "bot/turn/terminal" || frame.t === "bot/confirm/request" || frame.t === "bot/confirm/closed") {
+      const { turnId, threadId, seq } = frame;
+      if (frame.t === "bot/confirm/request" && frame.confirmation.turnId !== turnId) return;
+      const progress = this.progressFor(turnId);
+      if (progress.threadId && progress.threadId !== threadId) return;
+      progress.threadId = threadId;
+      const tracked = this.trackedByThread.get(threadId);
+      if (frame.t === "bot/confirm/closed") {
+        // Legacy closes have no sequence. Even a late close can settle its own outstanding card.
+        this.retireApproval(turnId, frame.confirmId);
+        if (seq !== undefined && !progress.terminal) progress.seq = Math.max(progress.seq, seq);
+      } else {
+        if (progress.terminal === "final" || frame.seq <= progress.seq) return;
+        // A late result or approval can settle its own turn, but cannot displace a newer stream.
+        const stream = frame.t !== "bot/turn/terminal" && frame.t !== "bot/confirm/request";
+        if (stream && progress.superseded) return;
+        if (!progress.superseded && (!tracked || stream || this.turnProgress.get(tracked)?.terminal === "final")) {
+          this.trackTurn(threadId, turnId);
+        }
+        progress.seq = frame.seq;
+        if (frame.t === "bot/confirm/request" && (frame.seq <= (progress.approvalsThrough ?? 0) ||
+          progress.closed?.has(frame.confirmation.confirmId))) return;
+      }
+    }
+
     switch (frame.t) {
       case "bot/turn/started": {
-        this.lastTrackedTurn = { turnId: frame.turnId, lastSeq: frame.seq };
         if (supportsBotSpaces(active.context)) {
           this.spaces.onTurnStarted(frame);
           this.recordCachedThreadSpace(frame.threadId, frame.turnId);
@@ -2574,8 +2700,6 @@ export class BotStore {
           const currentThread = a.activeThreadId ?? a.context?.threadId;
           if (currentThread && frame.threadId !== currentThread) return a;
           const current = a.streaming;
-          if (current && current.turnId === frame.turnId && frame.seq <= current.lastSeq) return a;
-          this.lastTrackedTurn = { turnId: frame.turnId, lastSeq: frame.seq };
           const base: BotStreamingTurn =
             current && current.turnId === frame.turnId
               ? current
@@ -2590,8 +2714,10 @@ export class BotStore {
                   reasoning: "",
                   tools: [],
                 };
+          const live = frame.kind === "text" && frame.delta.trim() && this.liveBodyChange(frame.turnId, frame.seq);
           return {
             ...a,
+            ...(live && { replyBodyRevision: (a.replyBodyRevision ?? 0) + 1 }),
             streaming: {
               ...base,
               lastSeq: frame.seq,
@@ -2608,8 +2734,6 @@ export class BotStore {
           const currentThread = a.activeThreadId ?? a.context?.threadId;
           if (currentThread && frame.threadId !== currentThread) return a;
           const current = a.streaming;
-          if (current && current.turnId === frame.turnId && frame.seq <= current.lastSeq) return a;
-          this.lastTrackedTurn = { turnId: frame.turnId, lastSeq: frame.seq };
           const base: BotStreamingTurn =
             current && current.turnId === frame.turnId
               ? current
@@ -2648,7 +2772,11 @@ export class BotStore {
       }
 
       case "bot/confirm/request": {
-        this.lastTrackedTurn = { turnId: frame.turnId, lastSeq: Math.max(this.lastTrackedTurn?.lastSeq ?? 0, frame.seq) };
+        const replay = this.turnReplay;
+        if (replay?.turnId === frame.turnId && replay.throughSeq === null) {
+          replay.approvals.set(frame.confirmation.confirmId, { seq: frame.seq, confirmation: frame.confirmation });
+          return;
+        }
         this.updateActive(a => {
           if (a.pendingConfirmations.some(c => c.confirmation.confirmId === frame.confirmation.confirmId)) {
             return a;
@@ -2665,12 +2793,9 @@ export class BotStore {
       }
 
       case "bot/confirm/closed": {
-        if (frame.seq !== undefined) {
-          this.lastTrackedTurn = { turnId: frame.turnId, lastSeq: Math.max(this.lastTrackedTurn?.lastSeq ?? 0, frame.seq) };
-        }
         this.updateActive(a => ({
           ...a,
-          pendingConfirmations: a.pendingConfirmations.filter(c => c.confirmation.confirmId !== frame.confirmId),
+          pendingConfirmations: a.pendingConfirmations.filter(c => c.confirmation.turnId !== frame.turnId || c.confirmation.confirmId !== frame.confirmId),
         }));
         try {
           this.options.onConfirmClosed?.({ nodeId, botId, confirmId: frame.confirmId });
@@ -2679,12 +2804,14 @@ export class BotStore {
       }
 
       case "bot/turn/terminal": {
-        this.lastTrackedTurn = { turnId: frame.turnId, lastSeq: frame.seq };
         const currentThreadId = active.activeThreadId ?? active.context?.threadId;
         const isCurrentThread = !currentThreadId || frame.threadId === currentThreadId;
         let completedTurnId = active.completedTurnId;
-        if (isCurrentThread && !this.seenTerminalTurnIds.has(frame.turnId)) {
-          this.seenTerminalTurnIds.add(frame.turnId);
+        const progress = this.progressFor(frame.turnId);
+        if (this.turnReplay?.turnId === frame.turnId) this.turnReplay.approvals.clear();
+        const wasUnknown = progress.terminal === "unknown";
+        progress.terminal = frame.status === "unknown" ? "unknown" : "final";
+        if (isCurrentThread) {
           if (frame.status === "completed") {
             const replay = this.turnReplay;
             if (replay?.turnId !== frame.turnId || (replay.throughSeq !== null && frame.seq > replay.throughSeq)) {
@@ -2714,9 +2841,14 @@ export class BotStore {
         }
         let nextMessagesForCache: BotChatMessage[] | null = null;
         this.updateActive(a => {
-          const finalText = frame.text ?? (a.streaming?.turnId === frame.turnId ? a.streaming.text : "");
           const messages = [...a.messages];
+          // A resolved request can replace a provisional ID. Only the terminal's own alias proves that link.
+          const provisionalIndex = wasUnknown ? messages.findIndex(m => replyTurnId(m) === frame.turnId) : -1;
+          const provisional = provisionalIndex >= 0 ? messages.splice(provisionalIndex, 1)[0] : undefined;
           const finishedStreaming = a.streaming?.turnId === frame.turnId ? a.streaming : null;
+          const accumulated = finishedStreaming?.text ?? provisional?.text;
+          const finalText = frame.text ?? accumulated ?? "";
+          const cards = provisional ? { ...provisional, ...frame } : frame;
           const computerTools = finishedStreaming
             ? finishedStreaming.tools.filter(t => t.toolName.toLowerCase().startsWith("bot_computer_"))
             : [];
@@ -2727,33 +2859,44 @@ export class BotStore {
             this.computerActiveTurnId = null;
           }
           let assistantMsgId: string | null = null;
+          let liveBody = false;
           if (
             finalText.trim() ||
-            frame.deliverables?.length ||
-            frame.sources?.length ||
-            frame.dshDispatches?.length ||
-            frame.connectorHints?.length ||
-            frame.memoryEvents?.length ||
-            frame.threadSuggestion
+            cards.deliverables?.length ||
+            cards.sources?.length ||
+            cards.dshDispatches?.length ||
+            cards.connectorHints?.length ||
+            cards.memoryEvents?.length ||
+            cards.threadSuggestion
           ) {
-            assistantMsgId = frame.assistantMessageId ?? `turn:${frame.turnId}`;
+            assistantMsgId = frame.assistantMessageId ?? provisional?.messageId ?? `turn:${frame.turnId}`;
             const assistantMsg: BotChatMessage = {
               messageId: assistantMsgId,
               role: "assistant",
               text: finalText,
               createdAt: frame.finishedAt,
-              ...(frame.deliverables && frame.deliverables.length > 0 ? { deliverables: frame.deliverables } : {}),
-              ...(frame.sources?.length ? { sources: frame.sources } : {}),
-              ...(frame.dshDispatches?.length ? { dshDispatches: frame.dshDispatches } : {}),
-              ...(frame.connectorHints?.length ? { connectorHints: frame.connectorHints } : {}),
-              ...(frame.memoryEvents?.length ? { memoryEvents: frame.memoryEvents } : {}),
+              ...(cards.deliverables?.length ? { deliverables: cards.deliverables } : {}),
+              ...(cards.sources?.length ? { sources: cards.sources } : {}),
+              ...(cards.dshDispatches?.length ? { dshDispatches: cards.dshDispatches } : {}),
+              ...(cards.connectorHints?.length ? { connectorHints: cards.connectorHints } : {}),
+              ...(cards.memoryEvents?.length ? { memoryEvents: cards.memoryEvents } : {}),
+              ...(!frame.threadSuggestion && provisional?.threadSuggestion ? { threadSuggestion: provisional.threadSuggestion } : {}),
               ...(frame.threadSuggestion ? { threadSuggestion: frame.threadSuggestion } : {}),
             };
+            replyTurns.set(assistantMsg, frame.turnId);
             const existingIdx = messages.findIndex(m => m.messageId === assistantMsgId);
+            const previous = accumulated ?? messages[existingIdx]?.text ?? "";
+            liveBody = !!finalText.trim() && finalText.trim() !== previous.trim()
+              && this.liveBodyChange(frame.turnId, frame.seq);
             if (existingIdx >= 0) messages[existingIdx] = assistantMsg;
+            else if (provisionalIndex >= 0) messages.splice(provisionalIndex, 0, assistantMsg);
             else messages.push(assistantMsg);
           }
           let nextComputerTurnRecords = a.computerTurnRecords;
+          if (provisional && provisional.messageId !== assistantMsgId) {
+            nextComputerTurnRecords = a.computerTurnRecords.flatMap(record => record.turnId !== frame.turnId
+              ? [record] : assistantMsgId ? [{ ...record, messageId: assistantMsgId }] : []);
+          }
           if (usedComputer && assistantMsgId) {
             const lastTool = computerTools.length > 0 ? computerTools[computerTools.length - 1] : null;
             const summary = lastTool?.summary?.trim()
@@ -2796,6 +2939,7 @@ export class BotStore {
             messages,
             streaming: a.streaming?.turnId === frame.turnId ? null : a.streaming,
             completedTurnId,
+            ...(liveBody && { replyBodyRevision: (a.replyBodyRevision ?? 0) + 1 }),
             inFlightRequest: nextInFlight,
             turnRecovery,
             pendingConfirmations: a.pendingConfirmations.filter(c => c.confirmation.turnId !== frame.turnId),
@@ -3140,7 +3284,8 @@ export class BotStore {
         argsDigest: entry.confirmation.argsDigest,
         decision,
       });
-      if (this.connection !== conn) return false;
+      if (!this.isCurrentAuthorizedConnection(conn)) return false;
+      this.retireApproval(entry.confirmation.turnId, confirmId);
       this.updateActive(a => ({
         ...a,
         pendingConfirmations: a.pendingConfirmations.filter(c => c.confirmation.confirmId !== confirmId),
@@ -3148,11 +3293,13 @@ export class BotStore {
       return true;
     } catch (error) {
       const botErr = error instanceof BotError ? error : new BotError("internal/error", String(error));
+      if (!this.isCurrentAuthorizedConnection(conn)) return false;
       const terminal =
         botErr.code === "confirm/already-consumed" ||
         botErr.code === "confirm/expired" ||
         botErr.code === "confirm/closed" ||
         botErr.code === "confirm/not-found";
+      if (terminal) this.retireApproval(entry.confirmation.turnId, confirmId);
       this.updateActive(a => ({
         ...a,
         pendingConfirmations: terminal
@@ -5258,6 +5405,7 @@ export class BotStore {
 
   isCurrentDshConnection(context: BotContextV1): boolean {
     return this.connection?.context === context && context.dshDispatch === true
+      && Math.min(context.leaseExpiresAt, context.policyExpiresAt) > this.now()
       && this.isCurrentCapabilityConnection(BOT_CAP_DSH_DISPATCH);
   }
 
@@ -6710,14 +6858,28 @@ export class BotStore {
 
   // ----- Chunked Deliverable Reading (`bot/deliverable/read`) -------------
 
-  async readDeliverable(deliverableId: string, signal?: AbortSignal): Promise<BotLoadedDeliverable> {
-    const cached = this.deliverableCache.get(deliverableId);
-    if (cached) return cached;
-
+  isCurrentDeliverableConnection(context: BotContextV1): boolean {
     const conn = this.connection;
-    if (!conn || !conn.isOpen()) {
+    return conn !== null && conn.context === context && this.isCurrentAuthorizedConnection(conn)
+      && Math.min(context.leaseExpiresAt, context.policyExpiresAt) > this.now();
+  }
+
+  async readDeliverable(deliverableId: string, signal?: AbortSignal): Promise<BotLoadedDeliverable> {
+    if (signal?.aborted) throw new BotError("turn/cancelled", "读取交付物已取消");
+    const conn = this.connection;
+    if (!conn || !this.isCurrentDeliverableConnection(conn.context)) {
       throw new BotError("transport/internal", "未连接到 Bot 节点");
     }
+    const threadId = this.currentThreadId(conn);
+    const checkCurrent = () => {
+      if (signal?.aborted || this.connection !== conn || !this.isCurrentDeliverableConnection(conn.context)
+          || this.currentThreadId(conn) !== threadId) {
+        throw new BotError("turn/cancelled", "读取交付物已取消");
+      }
+    };
+    const cacheKey = JSON.stringify([threadId, deliverableId]);
+    const cached = this.deliverableCache.get(cacheKey);
+    if (cached) return cached;
 
     const chunkSize = Math.min(
       conn.context.limits.maxDeliverableChunkBytes,
@@ -6732,12 +6894,13 @@ export class BotStore {
     let expectedSha256 = "";
 
     while (true) {
-      if (signal?.aborted) throw new BotError("turn/cancelled", "读取交付物已取消");
+      checkCurrent();
       const chunk = (await conn.rpc(
         "bot/deliverable/read",
         { deliverableId, offset, length: chunkSize },
         { signal },
       )) as BotDeliverableChunk;
+      checkCurrent();
 
       if (offset === 0) {
         totalBytes = chunk.bytes;
@@ -6766,6 +6929,7 @@ export class BotStore {
       throw new BotError("deliverable/invalid-range", "交付物校验和或字节长度不匹配");
     }
 
+    checkCurrent();
     const loaded: BotLoadedDeliverable = {
       deliverableId,
       fileName,
@@ -6774,14 +6938,12 @@ export class BotStore {
       byteLength: combined.byteLength,
       sha256: expectedSha256,
     };
-    if (this.connection === conn) {
-      // Bound in-memory deliverable cache to at most 8 items per open bot session.
-      if (this.deliverableCache.size >= 8) {
-        const oldest = this.deliverableCache.keys().next().value;
-        if (oldest !== undefined) this.deliverableCache.delete(oldest);
-      }
-      this.deliverableCache.set(deliverableId, loaded);
+    // Bound in-memory deliverable cache to at most 8 items per open bot session.
+    if (this.deliverableCache.size >= 8) {
+      const oldest = this.deliverableCache.keys().next().value;
+      if (oldest !== undefined) this.deliverableCache.delete(oldest);
     }
+    this.deliverableCache.set(cacheKey, loaded);
     return loaded;
   }
 
@@ -6876,6 +7038,7 @@ export class BotStore {
     const conn = this.connection;
     this.connection = null;
     this.turnReplay = null;
+    if (reason !== "redial") this.resetTurnProgress();
     this.deliverableCache.clear();
     if (conn) {
       try { conn.close(1000, reason); } catch { /* ignore */ }

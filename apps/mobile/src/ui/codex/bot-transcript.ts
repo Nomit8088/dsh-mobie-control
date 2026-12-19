@@ -1,4 +1,5 @@
 import type { ScrubRow } from "./turn-scrubber-model.ts";
+import type { ReplyPart } from "../../chat/bot-reply-plan.ts";
 
 /**
  * Rows for the inverted bot transcript. Index 0 is the visual bottom, so the
@@ -9,6 +10,9 @@ export interface BotTranscriptRow {
   readonly kind: "message" | "streaming" | "reconnecting" | "recovery" | "history" | "confirmation";
   readonly messageId?: string;
   readonly confirmId?: string;
+  readonly groupKey?: string;
+  readonly start?: number;
+  readonly section?: { first: boolean; last: boolean; parts: ReplyPart[] };
 }
 
 export function buildBotTranscriptRows(input: {
@@ -46,6 +50,7 @@ export function botScrubTranscript(
 ): ScrubRow[] {
   const byId = new Map(messages.map(message => [message.messageId, message]));
   return rows.map((row, index): ScrubRow => {
+    if (row.section && !row.section.first) return { kind: "date", key: row.key, label: "" };
     if (row.kind === "message" && row.messageId) {
       const message = byId.get(row.messageId);
       if (message) {
@@ -58,7 +63,7 @@ export function botScrubTranscript(
             id: message.messageId,
             seq: index + 1,
             time: message.createdAt,
-            text: message.text,
+            text: message.text.slice(0, 512),
           },
         };
       }

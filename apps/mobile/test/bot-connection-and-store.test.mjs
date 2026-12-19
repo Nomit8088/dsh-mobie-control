@@ -1022,13 +1022,16 @@ test("BotStore signals each successful live turn once and preserves it through h
   assert.equal((await h.store.sendMessage("ledger replay")).status, "completed");
   assert.equal(completedTurnId(), null);
 
-  async function pushTerminal(turnId, status, text = turnId) {
+  function sendTerminal(turnId, status, text = turnId) {
     const frame = {
       t: "bot/turn/terminal", turnId, status, text, threadId: "thr_main",
       requestId: `req_${turnId}`, seq: 1, finishedAt: Date.now(),
     };
     for (const sock of h.activeSockets) sock.send(encodeBotFrame(frame));
-    await waitFor(() => h.store.getSnapshot().active?.messages.some(m => m.text === text));
+  }
+  async function pushTerminal(turnId, status) {
+    sendTerminal(turnId, status);
+    await waitFor(() => h.store.getSnapshot().active?.messages.some(m => m.text === turnId));
   }
 
   await pushTerminal("turn_failed", "failed");
@@ -1043,8 +1046,12 @@ test("BotStore signals each successful live turn once and preserves it through h
   assert.equal(completedTurnId(), "turn_live_1");
   await pushTerminal("turn_live_2", "completed");
   assert.equal(completedTurnId(), "turn_live_2");
-  await pushTerminal("turn_live_2", "completed", "duplicate of latest turn");
-  await pushTerminal("turn_live_1", "completed", "duplicate of older turn");
+  sendTerminal("turn_live_2", "completed", "duplicate of latest turn");
+  sendTerminal("turn_live_1", "completed", "duplicate of older turn");
+  // Wait for the next ordered event, without requiring a replay to overwrite the body.
+  await pushTerminal("turn_barrier", "cancelled");
+  const bodies = h.store.getSnapshot().active.messages.map(m => m.text);
+  assert.deepEqual(bodies.filter(text => text.startsWith("turn_live_") || text.startsWith("duplicate of")), ["turn_live_1", "turn_live_2"]);
   assert.equal(completedTurnId(), "turn_live_2");
 });
 
@@ -1209,6 +1216,56 @@ test("BotStore distinguishes buffered completion from a live completion after re
   await h.store.reconnectActive();
   assert.equal(h.rpcCalls.filter(c => c.method === "bot/turn/subscribe").at(-1)?.args.afterSeq, 2);
   assert.equal(h.store.getSnapshot().active?.completedTurnId, "turn_resumed");
+});
+
+test("B6 handshake cursor and pending approval are authoritative across devices and retired on login/generation change", async t => {
+  const h = await createBotTestHarness(t);
+  await h.store.openBot(h.nodeId, h.botId);
+  const active = () => h.store.getSnapshot().active;
+  const push = frame => [...h.activeSockets].at(-1).send(encodeBotFrame(frame));
+  const at = Date.now();
+  const old = { turnId: "turn_old", threadId: "thr_main" };
+  const turn = { turnId: "turn_current", threadId: "thr_main" };
+  const confirmation = { turnId: turn.turnId, confirmId: "cfm_current", toolCallId: "tc_current", toolName: "browser_submit",
+    title: "提交", summary: "确认", argsDigest: "a".repeat(64), argsPreview: {}, createdAt: at, expiresAt: at + 60_000 };
+  push({ ...old, t: "bot/turn/delta", seq: 9, kind: "text", delta: "old", at });
+  await waitFor(() => active().streaming?.text === "old");
+  h.setActiveTurnSnapshot({ ...turn, requestId: "req_current", status: "awaiting_confirmation", model: "deepseek-chat", startedAt: at, lastSeq: 3 });
+  h.setPendingConfirmations([confirmation]);
+  h.setSubscribeReplayEvents([{ ...turn, t: "bot/turn/delta", seq: 2, kind: "text", delta: "current", at },
+    { ...turn, t: "bot/confirm/request", seq: 3, confirmation }], { active: true });
+  await h.store.reconnectActive();
+  await waitFor(() => active().streaming?.text === "current");
+  assert.deepEqual(h.rpcCalls.filter(c => c.method === "bot/turn/subscribe").at(-1).args, { ...turn, afterSeq: 0 });
+  assert.deepEqual(active().pendingConfirmations.map(e => e.confirmation), [confirmation]);
+  const close = { ...turn, t: "bot/confirm/closed", seq: 4, confirmId: confirmation.confirmId, reason: "declined", at };
+  h.bumpGeneration();
+  push(close);
+  const start = h.rpcCalls.length;
+  await h.store.refreshSchedules();
+  assert.ok(h.rpcCalls.slice(start).some(c => c.method === "bot/schedule/list"));
+  assert.equal(active().pendingConfirmations.length, 1);
+  h.replaceLogin();
+  h.store.syncSession();
+  assert.equal(active(), null);
+});
+
+test("B6 first replay after a fresh live start cannot steal the new stream even at cursor zero", async t => {
+  const h = await createBotTestHarness(t);
+  const start = turnId => ({ t: "bot/turn/started", threadId: "thr_main", turnId, seq: 1, requestId: `req_${turnId}`,
+    model: "deepseek-chat", startedAt: Date.now() });
+  const delta = turnId => ({ t: "bot/turn/delta", threadId: "thr_main", turnId, seq: 2, kind: "text", delta: turnId, at: Date.now() });
+  h.setActiveTurnSnapshot({ turnId: "turn_a", threadId: "thr_main", requestId: "req_turn_a", model: "deepseek-chat",
+    status: "running", lastSeq: 3, startedAt: Date.now() });
+  h.setSubscribeReplayEvents([], { active: true, liveEvents: [start("turn_b"), delta("turn_b"), start("turn_a"), delta("turn_a")] });
+  await h.store.openBot(h.nodeId, h.botId);
+  await h.store.refreshSchedules();
+  assert.equal(h.store.getSnapshot().active.streaming?.text, "turn_b");
+  h.setActiveTurnSnapshot(null);
+  h.setSubscribeReplayEvents([], { active: true });
+  await h.store.reconnectActive();
+  assert.deepEqual(h.rpcCalls.filter(c => c.method === "bot/turn/subscribe").map(c => [c.args.turnId, c.args.afterSeq]),
+    [["turn_a", 0], ["turn_b", 2]]);
 });
 
 test("BotStore rejects spoofed node-proof with auth/node-key-mismatch", async t => {

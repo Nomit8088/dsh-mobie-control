@@ -2,6 +2,10 @@
 
 ## 移动端会话菜单与 Bot 设置
 
+私聊修复回归覆盖缩进围栏分片、同文终帧和重读历史的一致性，以及审批关闭后的旧事件重放。在 `24889f1` 加工作树增量上，运行 `node --test apps/mobile/test/bot-reply-{stream,table,identity}.test.mjs`，通过组件夹具检查显示、复制与分享参数，通过本地 WebSocket 检查卡片和实际重连订阅。未执行真实审批。
+
+Android [Bot 私聊回复与阅读定位](../app/development.md#私聊回复与阅读定位)在开发态默认开启，正式构建保留旧视图。2026-12-19 在 `24889f1` 加工作树增量上验证了[分片与终帧](../../apps/mobile/test/bot-reply-stream.test.mjs)、[测量与展开](../../apps/mobile/test/bot-reply-table.test.mjs)、[身份和重放](../../apps/mobile/test/bot-reply-identity.test.mjs)、[阅读锚点](../../apps/mobile/test/bot-reading.test.mjs)、[组件回退](../../apps/mobile/test/bot-reply-group.test.mjs)和 App 类型。隔离副本执行 `pnpm --filter @dsh-mobile/mobile export:android` 生成 Android Hermes 包。四种 Node 合成压力场景各跑十轮虚拟时钟及一轮 60 秒实时输入。表格字宽和滚动位置由夹具模拟。APK、真机尺寸和手势、TalkBack、系统分享与剪贴板、真实授权环境及 Release 新旧路径帧间隔、绘制延迟、内存和锚点误差仍待验证。
+
 当前 App 开发版的工作台悬浮菜单、Bot 快捷入口和全屏设置已完成组件测试、类型检查和 Android JS 导出。实际设备上的滚动位置、拖拽与下拉刷新互斥、系统返回、深浅色、大字号和 TalkBack 仍待验收。
 
 ## 个人远程工作台

@@ -14,7 +14,7 @@ import { useHaptics } from "../ui/codex/Motion.tsx";
  *  - Turns with `outcome === "unknown"` are never silently auto-replayed; user reconciles history first.
  *  - Remote Bot never invokes phone `ControlService`.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -69,7 +69,10 @@ import type { ViewerMode } from "../preview/viewer/model.ts";
 import { createNativeSpeechInput } from "../speech/native.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { botAppearancePreference, botPrefKey, botThreadSuggestionKey } from "../store/bot-home-prefs.ts";
-import type { BotLoadedDeliverable, BotStoreSnapshot } from "../store/bot-store.ts";
+import { replyTurnId, type BotLoadedDeliverable, type BotStoreSnapshot } from "../store/bot-store.ts";
+import { planReply, type ReplyPlan } from "../chat/bot-reply-plan.ts";
+import { replyPaintStore, replyRows } from "../chat/bot-reply-view.ts";
+import { BotLatestButton, useBotReading } from "../ui/codex/BotReading.tsx";
 import { createEmptyBotTasksState } from "../store/bot-tasks.ts";
 import { isBotDshTool } from "../store/bot-dsh-view.ts";
 import type { PlatformBusinessState } from "../store/platform-business.ts";
@@ -85,6 +88,7 @@ import {
 import { ChatAvatar } from "../ui/brand/ChatAvatar.tsx";
 import { AttachmentDock } from "../ui/codex/AttachmentDock.tsx";
 import { BotAvatar } from "../ui/codex/BotAvatar.tsx";
+import { BotReplyGroup } from "../ui/codex/BotReplyGroup.tsx";
 import { BotComputerModal } from "../ui/codex/BotComputerModal.tsx";
 import { BotComputerPreviewCard } from "../ui/codex/BotComputerPreviewCard.tsx";
 import { BotConfirmationCard } from "../ui/codex/BotConfirmationCard.tsx";
@@ -146,7 +150,7 @@ import { formatByteSize } from "../ui/codex/session-progress.ts";
 import { botModelName, botModelOption, botModelSelection } from "../ui/codex/bot-model-name.ts";
 import { SessionModelPicker, modelEffortLabel } from "../ui/codex/SessionModelPicker.tsx";
 import { CodexSheet, SheetRow } from "../ui/codex/Sheet.tsx";
-import { activeTurnIndexFromVisibleRows, extractTurnAnchors, type TurnAnchor } from "../ui/codex/turn-scrubber-model.ts";
+import { activeTurnIndexFromVisibleRows, extractTurnAnchors, stripMarkdownForPreview, type TurnAnchor } from "../ui/codex/turn-scrubber-model.ts";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
@@ -302,6 +306,8 @@ function deriveBotStatus(input: {
   return { label: "未连接", tone: "muted" };
 }
 
+const PRIVATE_REPLY_GROUPS = typeof __DEV__ !== "undefined" && __DEV__;
+
 export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }: BotChatScreenProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
@@ -320,7 +326,9 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     workbenchAvailability,
     settingsStore,
   } = useAppStore(state => state.deps);
-  const snapshot = useSyncExternalStore(botStore?.subscribe ?? noSubscription, botStore?.getSnapshot ?? noSnapshot);
+  const paint = useMemo(() => PRIVATE_REPLY_GROUPS && botStore ? replyPaintStore(botStore) : null, [botStore, nodeId, botId]);
+  const snapshot = useSyncExternalStore(paint?.subscribe ?? botStore?.subscribe ?? noSubscription,
+    paint?.getSnapshot ?? botStore?.getSnapshot ?? noSnapshot);
   const businessSnapshot = useSyncExternalStore(
     platformBusiness?.subscribe ?? noSubscription,
     platformBusiness?.getSnapshot ?? noBusinessSnapshot,
@@ -390,10 +398,11 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   );
   const [liveThumb, setLiveThumb] = useState<{ turnId: string; dataUri: string } | null>(null);
   const [thumbSyncing, setThumbSyncing] = useState(false);
-  const [reasoningSheet, setReasoningSheet] = useState<string | null>(null);
+  const previewRequest = useRef<AbortController | null>(null);
   const [savingDeliverable, setSavingDeliverable] = useState(false);
   const [previewNotice, setPreviewNotice] = useState<string | undefined>(undefined);
   const [previewState, setPreviewState] = useState<{
+    request?: AbortController;
     visible: boolean;
     summary: BotDeliverableSummary | null;
     loading: boolean;
@@ -477,13 +486,14 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     }
   }, [speechSession, speechState.phase]);
 
-  const handleCopyText = useCallback(
+  const handleCopyText = useMemo(() => !pluginClipboard || pluginClipboard.available === false ? undefined :
     (value: string) => {
-      if (!pluginClipboard) return;
-      void pluginClipboard.copy(value, Date.now() + 3_000).then(
+      const result = pluginClipboard.copy(value, Date.now() + 3_000);
+      void result.then(
         () => showToast("已复制到剪贴板", "success"),
         () => showToast("复制失败", "warn"),
       );
+      return result;
     },
     [pluginClipboard, showToast],
   );
@@ -703,6 +713,15 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const supportsSkills = caps.includes(BOT_CAP_SKILLS);
   const supportsSpaces = isConnected && spacesSnapshot.supported;
   const spaceThreadId = active?.activeThreadId ?? active?.context?.threadId ?? null;
+  const accountGeneration = platformAccount?.currentGeneration();
+  const threadRoute = spaceThreadId ? spacesSnapshot.threadRoutes[spaceThreadId] : undefined;
+  const threadSpaceKey = JSON.stringify([threadRoute?.spaceId, threadRoute?.contextId]);
+  // 同话题重连也按上下文对象失效，不把授权对象交给计划。
+  const replyScope = useMemo(() => PRIVATE_REPLY_GROUPS ? {
+    key: JSON.stringify([session?.platformOrigin, session?.accountId, accountGeneration, nodeId, botId,
+      active?.context?.accountId, active?.connectionState, active?.connectionSerial, offlineReadOnly, spaceThreadId, threadSpaceKey]),
+  } : null, [session?.platformOrigin, session?.accountId, accountGeneration, nodeId, botId,
+    active?.context, active?.connectionState, active?.connectionSerial, offlineReadOnly, spaceThreadId, threadSpaceKey]);
   const threadSpaceLabel = supportsSpaces ? threadSpaceSubtitle(spacesSnapshot, spaceThreadId) : null;
   const personalContext = appForeground && active?.context ? botStore?.personalContext() : null;
   const queueTargets = useMemo(() => personalContext && personalContext === active?.context
@@ -907,44 +926,108 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     if (showConfirmations) {
       Keyboard.dismiss();
       setFocusPulse(value => value + 1);
-      transcriptRef.current?.scrollToIndex({ index: 0, animated: !reduceMotion, viewPosition: 1 });
+      if (replyScope) reading.scrollToIndex(transcriptRows.findIndex(row => row.kind === "confirmation"), 1);
+      else transcriptRef.current?.scrollToIndex({ index: 0, animated: !reduceMotion, viewPosition: 1 });
     } else scrollToLatest(true);
   };
-  const transcriptRows = useMemo(() => buildBotTranscriptRows({
+  const locatedMessages = useMemo(() => new Map(transcriptMessages.map(message => [message.messageId, message] as const)), [transcriptMessages]);
+  const baseRows = useMemo(() => buildBotTranscriptRows({
     messageIds: transcriptMessages.map(message => message.messageId),
     confirmationIds: visibleConfirmations.map(entry => entry.confirmation.confirmId),
     streaming: active?.streaming != null,
     reconnecting: isReconnecting,
     showRecovery: Boolean(recoveryRequest && !revoked && !recoveryInline),
     showTailHistory: !recentHistory && hasHistoryPage,
-  }), [transcriptMessages, active?.streaming, hasHistoryPage, isReconnecting, recentHistory, recoveryInline, recoveryRequest, revoked, visibleConfirmations]);
-  const turnAnchors = useMemo(
-    () => extractTurnAnchors(botScrubTranscript(transcriptRows, transcriptMessages, active?.streaming?.text ?? "")),
-    [transcriptMessages, active?.streaming?.text, transcriptRows],
-  );
+  }), [transcriptMessages, isStreaming, hasHistoryPage, isReconnecting, recentHistory, recoveryInline, recoveryRequest, revoked, visibleConfirmations]);
+  const stream = active?.streaming;
+  const previousPlan = useRef<ReplyPlan | undefined>(undefined);
+  const livePlan = useMemo(() => stream && replyScope ? planReply({ scope: JSON.stringify([replyScope.key, threadSpaceKey]),
+    turnId: stream.turnId, text: stream.text, sourceRevision: stream.lastSeq }, previousPlan.current, "append") : undefined,
+  [stream, replyScope, threadSpaceKey]);
+  useLayoutEffect(() => { previousPlan.current = livePlan; }, [livePlan]);
+  const historyCache = useMemo(() => new WeakMap<object, { spaceKey: string; rows: BotTranscriptRow[] }>(), [replyScope]);
+  // 短历史仅在可见时由组组件解析。长文与可信终帧在列表层排章节，流式刷新不重算历史。
+  const historyRows = useMemo(() => !replyScope ? baseRows : baseRows.flatMap(row => {
+    const message = row.messageId ? locatedMessages.get(row.messageId) : undefined;
+    if (!message || message.role !== "assistant") return [row];
+    const turnId = replyTurnId(message);
+    if (!turnId && message.text.length < 2048) return [row];
+    const route = botStore?.spaces.messageRoute(message.messageId);
+    const spaceKey = route?.threadId === spaceThreadId ? JSON.stringify([route.spaceId, route.contextId]) : threadSpaceKey;
+    const cached = historyCache.get(message);
+    if (cached?.spaceKey === spaceKey) return cached.rows;
+    const source = { scope: JSON.stringify([replyScope.key, spaceKey]), messageId: message.messageId,
+      text: message.text, sourceRevision: message.text };
+    const rows = replyRows(row, turnId ? planReply({ ...source, turnId }, previousPlan.current, "final") : planReply(source));
+    historyCache.set(message, { spaceKey, rows });
+    return rows;
+  }), [baseRows, replyScope, locatedMessages, botStore, spacesSnapshot, spaceThreadId, threadSpaceKey, historyCache]);
+  const streamIndex = useMemo(() => historyRows.findIndex(row => row.kind === "streaming"), [historyRows]);
+  const transcriptRows = useMemo(() => {
+    if (!livePlan) return historyRows;
+    if (streamIndex < 0) return historyRows;
+    const rows = historyRows.slice();
+    rows.splice(streamIndex, 1, ...replyRows(rows[streamIndex]!, livePlan));
+    return rows;
+  }, [historyRows, livePlan, streamIndex]);
+  const extraChapters = transcriptRows.length - historyRows.length;
+  const botRunRoles = useMemo(() => {
+    const roles = historyRows.map((row): MessageRunRole => {
+      if (row.kind === "streaming") return "assistant";
+      if (row.kind === "history") return "break";
+      const message = row.messageId ? locatedMessages.get(row.messageId) : undefined;
+      return message && (message.role === "user" || message.text.trim() || message.truncated) ? message.role : "inside";
+    });
+    if (extraChapters) roles.splice(streamIndex, 0, ...Array<MessageRunRole>(extraChapters).fill("assistant"));
+    return roles;
+  }, [historyRows, locatedMessages, streamIndex, extraChapters]);
+  const reading = useBotReading({ scope: replyScope?.key ?? "", rows: transcriptRows, listRef: transcriptRef,
+    bodyRevision: active?.replyBodyRevision ?? 0, reduceMotion, enabled: !!replyScope });
+  // 转轮只在历史或章节数量变化时更新索引，流中只改最后一个预览。
+  const historicalAnchors = useMemo(() => {
+    if (!settings.showSessionTurnScrubber) return [];
+    const anchors = extractTurnAnchors(botScrubTranscript(historyRows, transcriptMessages, ""));
+    if (extraChapters) for (const anchor of anchors) anchor.rowIndex += extraChapters;
+    return anchors;
+  }, [settings.showSessionTurnScrubber, historyRows, transcriptMessages, extraChapters]);
+  const previewPrefix = stream?.text.slice(0, 512);
+  const turnAnchors = useMemo(() => {
+    const last = historicalAnchors.at(-1);
+    if (!last || !previewPrefix) return historicalAnchors;
+    const value = stripMarkdownForPreview(previewPrefix);
+    if (!value) return historicalAnchors;
+    const assistantPreview = value.length <= 140 ? value : `${value.slice(0, 139).trimEnd()}…`;
+    return [...historicalAnchors.slice(0, -1), { ...last, assistantPreview }];
+  }, [historicalAnchors, previewPrefix]);
   const turnAnchorsRef = useRef(turnAnchors);
   turnAnchorsRef.current = turnAnchors;
   const transcriptRowsRef = useRef(transcriptRows);
   transcriptRowsRef.current = transcriptRows;
-  const viewabilityConfig = useRef({ itemVisiblePercentThreshold: 20 });
-  const onViewableItemsChanged = useRef(({ viewableItems }: { viewableItems: Array<{ index?: number | null }> }) => {
+  const viewabilityConfig = useRef(PRIVATE_REPLY_GROUPS ? { viewAreaCoveragePercentThreshold: 20 } : { itemVisiblePercentThreshold: 20 });
+  const currentScope = useRef(replyScope);
+  useLayoutEffect(() => { currentScope.current = replyScope; }, [replyScope]);
+  const onViewableItemsChanged = useCallback(({ viewableItems }: { viewableItems: Array<{ index?: number | null }> }) => {
+    if (currentScope.current !== replyScope) return;
     const indices = viewableItems.map(entry => entry.index).filter((value): value is number => typeof value === "number");
+    if (replyScope && !indices.length) return;
     const next = activeTurnIndexFromVisibleRows(turnAnchorsRef.current, indices);
     setActiveTurnIndex(prev => (prev === next ? prev : next));
-  });
+  }, [replyScope]);
   useEffect(() => {
     if (turnAnchors.length === 0) setActiveTurnIndex(-1);
     else if (activeTurnIndex < 0 || activeTurnIndex >= turnAnchors.length) setActiveTurnIndex(turnAnchors.length - 1);
   }, [activeTurnIndex, turnAnchors.length]);
   const scrollToTurn = useCallback((anchor: TurnAnchor) => {
+    if (currentScope.current !== replyScope) return;
     Keyboard.dismiss();
     const list = transcriptRowsRef.current;
     const index = list.findIndex(row => row.key === anchor.rowKey);
-    const targetIndex = index >= 0 ? index : anchor.rowIndex;
+    const targetIndex = index >= 0 || replyScope ? index : anchor.rowIndex;
     if (targetIndex < 0 || targetIndex >= list.length) return;
     setTurnFocus(previous => ({ key: anchor.rowKey, pulse: previous.pulse + 1 }));
-    transcriptRef.current?.scrollToIndex({ index: targetIndex, animated: !reduceMotion, viewPosition: 0.75 });
-  }, [reduceMotion]);
+    if (replyScope) reading.scrollToIndex(targetIndex, 0.75);
+    else transcriptRef.current?.scrollToIndex({ index: targetIndex, animated: !reduceMotion, viewPosition: 0.75 });
+  }, [reduceMotion, replyScope, reading.scrollToIndex]);
 
   const handleSend = useCallback(async (modelOverride?: string) => {
     if (!botStore || !canSend || sendingDraft.current || (needsImageModel && !modelOverride)) return;
@@ -955,7 +1038,8 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     const refs = attachments;
     updateDraft("");
     setAttachmentDrafts([]);
-    scrollToLatest(false);
+    if (replyScope) reading.scrollToLatest(false);
+    else scrollToLatest(false);
     try {
       const result = await botStore.sendMessage(textToSend, { attachments: refs, ...(modelOverride ? { modelOverride } : {}) });
       if (mounted.current && !result.ok) {
@@ -968,7 +1052,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     } finally {
       sendingDraft.current = false;
     }
-  }, [attachmentDrafts, attachments, botStore, canSend, draft, needsImageModel, scrollToLatest, showToast, speechSession, updateDraft]);
+  }, [attachmentDrafts, attachments, botStore, canSend, draft, needsImageModel, scrollToLatest, replyScope, reading.scrollToLatest, showToast, speechSession, updateDraft]);
 
   const uploadDrafts = useCallback(async (drafts: readonly DraftAttachment[]) => {
     if (!botStore || !attachmentMimeTypes || !mounted.current || attachmentUpload.current) return;
@@ -1044,9 +1128,30 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     }
   }, [active?.context, attachmentDrafts.length, attachmentMimeTypes, botId, botStore, nodeId, showToast, uploadDrafts]);
 
+  const closeDeliverable = useCallback(() => {
+    previewRequest.current?.abort();
+    previewRequest.current = null;
+    setPreviewNotice(undefined);
+    setSavingDeliverable(false);
+    setPreviewState({ visible: false, summary: null, loading: false, loaded: null, file: null, textPreview: null, error: null });
+  }, []);
+  useLayoutEffect(() => {
+    closeDeliverable();
+    setDeliverablesSheetOpen(false);
+    return () => previewRequest.current?.abort();
+  }, [active?.context, accountGeneration, spaceThreadId, threadSpaceKey, isConnected, offlineReadOnly, closeDeliverable]);
+  const canReadFile = useCallback(() => {
+    const current = botStore?.getSnapshot().active;
+    return mounted.current && !!current?.context && current.context === active?.context && !current.offlineReadOnly &&
+      current.connectionState === "connected" && (current.activeThreadId ?? current.context.threadId) === spaceThreadId &&
+      platformAccount?.currentGeneration() === accountGeneration && botStore?.isCurrentDeliverableConnection(current.context) === true;
+  }, [botStore, active?.context, spaceThreadId, platformAccount, accountGeneration]);
   const handleOpenDeliverable = useCallback(
     async (summary: BotDeliverableSummary) => {
-      if (!botStore) return;
+      if (!botStore || !canReadFile()) return;
+      previewRequest.current?.abort();
+      const request = previewRequest.current = new AbortController();
+      setSavingDeliverable(false);
       setPreviewNotice(undefined);
       setPreviewState({
         visible: true,
@@ -1058,10 +1163,11 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         error: null,
       });
       try {
-        const loaded = await botStore.readDeliverable(summary.deliverableId);
+        const loaded = await botStore.readDeliverable(summary.deliverableId, request.signal);
+        if (request.signal.aborted || !canReadFile()) return;
         const resolved = resolveDeliverablePreview(loaded);
-        if (!mounted.current) return;
         setPreviewState({
+          request,
           visible: true,
           summary,
           loading: false,
@@ -1071,7 +1177,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
           error: null,
         });
       } catch (error) {
-        if (!mounted.current) return;
+        if (request.signal.aborted || !canReadFile()) return;
         setPreviewState({
           visible: true,
           summary,
@@ -1083,32 +1189,35 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         });
       }
     },
-    [botStore],
+    [botStore, canReadFile],
   );
 
+  const currentFile = useCallback(() => !!previewState.request && !previewState.request.signal.aborted && canReadFile(),
+    [previewState.request, canReadFile]);
   const handleSaveDeliverable = useCallback(() => {
     const loaded = previewState.loaded;
-    if (!loaded || savingDeliverable) return;
+    if (!loaded || savingDeliverable || !currentFile()) return;
     setSavingDeliverable(true);
     setPreviewNotice(undefined);
-    void saveBytesToPhone(loaded.fileName, loaded.bytes, loaded.mimeType || "application/octet-stream", () => mounted.current)
+    void saveBytesToPhone(loaded.fileName, loaded.bytes, loaded.mimeType || "application/octet-stream", currentFile)
       .then(
         saved => {
-          if (mounted.current && saved) setPreviewNotice("已保存到所选手机文件夹");
+          if (currentFile() && saved) setPreviewNotice("已保存到所选手机文件夹");
         },
         () => {
-          if (mounted.current) setPreviewNotice("未能保存文件，请重试");
+          if (currentFile()) setPreviewNotice("未能保存文件，请重试");
         },
       )
       .finally(() => {
-        if (mounted.current) setSavingDeliverable(false);
+        if (currentFile()) setSavingDeliverable(false);
       });
-  }, [previewState.loaded, savingDeliverable]);
+  }, [previewState.loaded, savingDeliverable, currentFile]);
 
   const handleShareDeliverable = useCallback(() => {
+    if (!currentFile()) return;
     if (previewState.textPreview) {
       void Share.share({ message: previewState.textPreview.text }).catch(() => {
-        if (mounted.current) setPreviewNotice("暂时无法分享此内容");
+        if (currentFile()) setPreviewNotice("暂时无法分享此内容");
       });
       return;
     }
@@ -1118,13 +1227,13 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
       try {
         const decoded = new TextDecoder("utf-8", { fatal: true }).decode(loaded.bytes);
         void Share.share({ message: decoded }).catch(() => {
-          if (mounted.current) setPreviewNotice("暂时无法分享此内容");
+          if (currentFile()) setPreviewNotice("暂时无法分享此内容");
         });
       } catch {
         setPreviewNotice("二进制文件请使用「保存到手机」后分享");
       }
     }
-  }, [previewState.loaded, previewState.textPreview]);
+  }, [previewState.loaded, previewState.textPreview, currentFile]);
 
   // P4-D task deliverable snapshots: verified read via the store, preview reuses the deliverable viewer.
   const [taskFilePreview, setTaskFilePreview] = useState<{
@@ -1435,14 +1544,6 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     </View>
   ) : null;
 
-  const locatedMessages = new Map(transcriptMessages.map(message => [message.messageId, message] as const));
-  // Card-only replies belong inside the run but do not claim a bubble's avatar or timestamp.
-  const botRunRoles: MessageRunRole[] = transcriptRows.map(row => {
-    if (row.kind === "streaming") return "assistant";
-    if (row.kind === "history") return "break";
-    const message = row.messageId ? locatedMessages.get(row.messageId) : undefined;
-    return message && (message.role === "user" || message.text.trim() || message.truncated) ? message.role : "inside";
-  });
   const showEmptyTranscript = transcriptMessages.length === 0 && active?.streaming == null;
   const transcriptFooter = (recentHistory && hasHistoryPage) || showEmptyTranscript ? (
     <View style={{ gap: metrics.space.md }}>
@@ -1516,8 +1617,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
       );
     }
     if (item.kind === "streaming" && active?.streaming) {
-      return (
-        <PeerBubbleFrame avatar={bubbleAvatar} runEdges={messageRunEdges(botRunRoles, index, true)} stretchBody header={<>
+      const tools = <>
             <BotToolCallGroup turnId={active.streaming.turnId}
               tools={active.streaming.tools.filter(tool => dshAuthorized || !isBotDshTool(tool.toolName))} />
             {streamingHasComputerActivity && active.computer ? (() => {
@@ -1546,27 +1646,20 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
                 />
               );
             })() : null}
-          </>}>
-            {active.streaming.reasoning.trim().length > 0 ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="查看思考过程"
-                onPress={() => setReasoningSheet(active.streaming?.reasoning ?? null)}
-                style={({ pressed }) => [
-                  styles.reasoningBtn,
-                  { backgroundColor: colors.bg, opacity: pressed ? 0.75 : 1 },
-                ]}
-              >
-                <ThinkIcon size={15} color={colors.textSecondary} />
-                <Text style={text(fonts.small, { color: colors.textSecondary, weight: "500" })}>
-                  深度思考 · 点击查看
-                </Text>
-                <ChevronRightIcon size={11} color={colors.textTertiary} />
-              </Pressable>
-            ) : null}
+          </>;
+      if (replyScope && item.section && active.streaming.text.trim()) {
+        return <BotReplyGroup scope={replyScope} spaceKey={threadSpaceKey} section={item.section} streaming
+          messageId={active.streaming.turnId} content={active.streaming.text} time={active.streaming.startedAt} truncated={undefined}
+          name={title} renderAvatar={size => <BotAvatar avatar={avatar} accessory={accessory} name={title} size={size} />}
+          enter={false} linksEnabled={isConnected && !offlineReadOnly} clipboard={pluginClipboard} notify={showToast}>
+          {tools}
+        </BotReplyGroup>;
+      }
+      return (
+        <PeerBubbleFrame avatar={bubbleAvatar} runEdges={messageRunEdges(botRunRoles, index, true)} stretchBody header={tools}>
             <ChatReveal signal={!!active.streaming.text.trim()}>
             {active.streaming.text.trim().length > 0 ? (
-              <MarkdownBlock source={active.streaming.text} linksEnabled={!offlineReadOnly} onCopyCode={handleCopyText} />
+              <MarkdownBlock source={active.streaming.text} linksEnabled={isConnected && !offlineReadOnly} onCopyCode={handleCopyText} />
             ) : (
               <Text style={text(fonts.body, { color: colors.textSecondary })}>正在组织回答…</Text>
             )}
@@ -1581,30 +1674,17 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     }
     const msg = item.messageId ? locatedMessages.get(item.messageId) : undefined;
     if (!msg) return <View />;
-    return (
-      <View style={{ gap: metrics.space.xs }}>
-        <ChatReveal enter={edge.fresh === msg.messageId}>
-        <ChatBubbleRow
-          role={msg.role}
-          content={msg.text}
-          time={msg.createdAt}
-          truncated={msg.truncated}
-          avatar={bubbleAvatar}
-          runEdges={messageRunEdges(botRunRoles, index, true)}
-          linksEnabled={!offlineReadOnly}
-          onCopyText={pluginClipboard ? handleCopyText : undefined}
-        />
-        </ChatReveal>
+    const grouped = item.kind === "message" && msg.role === "assistant" ? replyScope : null;
+    const cards = item.section && !item.section.last ? null : <>
         {turnFocus.key === item.key && <CardFocus pulse={turnFocus.pulse} />}
-        {/* Cards that belong to a Bot reply line up with its bubble, not with the avatar. */}
-        <View style={{ gap: metrics.space.xs, paddingLeft: msg.role === "assistant" ? BUBBLE_INDENT : 0 }}>
+        <View style={{ gap: metrics.space.xs, paddingLeft: !grouped && msg.role === "assistant" ? BUBBLE_INDENT : 0 }}>
         {msg.messageId === recoveryMessageId ? recoveryNotice : null}
         {(() => {
           const computerRecord = computerRecordByMessageId.get(msg.messageId);
           if (!computerRecord || active?.computer?.botEnabled === false) return null;
           const canOpenLive = computerRecord.live && canShowComputerEntry && isConnected && !offlineReadOnly;
           return (
-            <View style={{ alignSelf: "flex-start", width: "94%" }}>
+            <View style={{ alignSelf: "flex-start", width: grouped ? "100%" : "94%" }}>
               <BotComputerPreviewCard
                 mode={canOpenLive ? "live_completed" : "expired_locked"}
                 stateMode={canOpenLive ? active?.computerStateMode : null}
@@ -1714,7 +1794,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
               >
                 <FileTypeBadge name={deliv.fileName} size={38} />
                 <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                  <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600" })}>
+                  <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>
                     {deliv.fileName}
                   </Text>
                   <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textTertiary })}>
@@ -1727,6 +1807,25 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
           </View>
         ) : null}
         </View>
+    </>;
+    if (grouped) {
+      const route = botStore.spaces.messageRoute(msg.messageId);
+      const threadSpace = spaceThreadId ? spacesSnapshot.threadRoutes[spaceThreadId] : undefined;
+      const space = route?.threadId === spaceThreadId ? route : threadSpace;
+      return <BotReplyGroup scope={grouped} spaceKey={JSON.stringify([space?.spaceId, space?.contextId])}
+        section={item.section} messageId={msg.messageId} content={msg.text} time={msg.createdAt} truncated={msg.truncated}
+        name={title} renderAvatar={size => <BotAvatar avatar={avatar} accessory={accessory} name={title} size={size} />}
+        enter={edge.fresh === msg.messageId} linksEnabled={isConnected && !offlineReadOnly}
+        clipboard={pluginClipboard} notify={showToast}>{cards}</BotReplyGroup>;
+    }
+    return (
+      <View style={{ gap: metrics.space.xs }}>
+        <ChatReveal enter={edge.fresh === msg.messageId}>
+          <ChatBubbleRow role={msg.role} content={msg.text} time={msg.createdAt} truncated={msg.truncated}
+            avatar={bubbleAvatar} runEdges={messageRunEdges(botRunRoles, index, true)}
+            linksEnabled={isConnected && !offlineReadOnly} onCopyText={handleCopyText} />
+        </ChatReveal>
+        {cards}
       </View>
     );
   };
@@ -2038,6 +2137,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
           </ScrollView>
         ) : (
         <FlatList
+          key={replyScope?.key}
           ref={transcriptRef}
           inverted
           data={transcriptRows}
@@ -2049,9 +2149,9 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
           keyboardShouldPersistTaps="handled"
           onScroll={({ nativeEvent }) => setAwayFromLatest(nativeEvent.contentOffset.y > 112)}
           scrollEventThrottle={64}
-          onViewableItemsChanged={onViewableItemsChanged.current}
+          onViewableItemsChanged={onViewableItemsChanged}
           viewabilityConfig={viewabilityConfig.current}
-          maintainVisibleContentPosition={{ minIndexForVisible: 0, autoscrollToTopThreshold: 36 }}
+          maintainVisibleContentPosition={replyScope ? undefined : { minIndexForVisible: 0, autoscrollToTopThreshold: 36 }}
           onScrollToIndexFailed={(info) => {
             transcriptRef.current?.scrollToOffset({ offset: Math.max(0, info.averageItemLength * info.index), animated: false });
             setTimeout(() => {
@@ -2061,18 +2161,19 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
               }
             }, 80);
           }}
+          {...(replyScope ? reading.listProps : {})}
           ListFooterComponent={transcriptFooter}
         />
         )}
         {settings.showSessionTurnScrubber ? (
-          <ChatTurnScrubber key={`${currentBotKey}:${active?.activeThreadId ?? active?.context?.threadId ?? ""}`}
+          <ChatTurnScrubber key={replyScope?.key ?? `${currentBotKey}:${active?.activeThreadId ?? active?.context?.threadId ?? ""}`}
             anchors={turnAnchors}
             activeIndex={activeTurnIndex}
             hasMore={active?.hasMoreHistory === true}
             onSelectTurn={scrollToTurn}
           />
         ) : null}
-        {awayFromLatest ? (
+        {!replyScope && awayFromLatest ? (
           <ChatReveal enter style={{ position: "absolute", end: metrics.space.lg, bottom: metrics.space.sm }}>
             <Pressable accessibilityRole="button" onPress={locateLatest}
               accessibilityLabel={showConfirmations ? `定位到${visibleConfirmations.length}项待确认` : "回到最新"}
@@ -2087,11 +2188,16 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         ) : null}
         </View>
 
+        {replyScope && reading.showLatest && !attachmentSheetOpen && !previewState.visible && !taskFilePreview.visible && (
+          <View style={{ height: 60 }}>
+            <BotLatestButton hasNewBody={reading.hasNewBody} onPress={() => reading.scrollToLatest(true)} />
+          </View>
+        )}
         <CodexComposer onFocusChange={setComposing}
           value={draft}
           onChange={updateDraft}
           onSend={() => void handleSend()}
-          onStop={isStreaming ? () => void botStore.cancelActiveTurn("user_cancelled") : undefined}
+          onStop={isStreaming ? () => { paint?.flush(); void botStore.cancelActiveTurn("user_cancelled"); } : undefined}
           stopLabel="停止生成"
           onAttachments={
             supportsAttachments
@@ -2681,20 +2787,6 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         </ScrollView>
       </CodexSheet>
 
-      {/* Reasoning modal sheet */}
-      <CodexSheet
-        visible={reasoningSheet !== null}
-        title="深度思考过程"
-        bottomInset={insets.bottom}
-        onClose={() => setReasoningSheet(null)}
-      >
-        <ScrollView nestedScrollEnabled style={{ maxHeight: 360, paddingHorizontal: metrics.space.xl }}>
-          <Text selectable style={text(fonts.small, { color: colors.textSecondary, lineHeight: Math.round(fonts.small * 1.5) })}>
-            {reasoningSheet ?? ""}
-          </Text>
-        </ScrollView>
-      </CodexSheet>
-
       {/* Deliverable Preview Modal with Save & Share wired (D4) */}
       <DeliverablePreviewModal
         visible={previewState.visible}
@@ -2717,10 +2809,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
             : undefined
         }
         onShare={canShareLoaded ? handleShareDeliverable : undefined}
-        onClose={() => {
-          setPreviewNotice(undefined);
-          setPreviewState({ visible: false, summary: null, loading: false, loaded: null, file: null, textPreview: null, error: null });
-        }}
+        onClose={closeDeliverable}
       />
 
       {/* P4-D task deliverable snapshot preview (verified bytes; save warns about the independent copy) */}
@@ -3001,15 +3090,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: metrics.space.lg,
     alignItems: "center",
     gap: metrics.space.sm,
-  },
-  reasoningBtn: {
-    minHeight: 44,
-    alignSelf: "flex-start",
-    flexDirection: "row",
-    alignItems: "center",
-    gap: metrics.space.sm,
-    paddingHorizontal: metrics.space.md,
-    borderRadius: 22,
   },
   receiptCard: {
     minHeight: 44,

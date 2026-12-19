@@ -12,6 +12,8 @@
 
 个人 Bot 和群聊的 Markdown 回复沿可用消息列宽排版。只有来源、记忆或交付物的回复直接显示附属卡片。群聊分别显示连接和回复状态。消息已经保存时，回复失败会在聊天底部单独提示。[Bot 群聊](../../docs/app/usage.md#bot-群聊)
 
+开发态默认预览[私聊回复组与阅读定位](../../docs/app/development.md#私聊回复与阅读定位)，历史与流式正文共用短泡、宽块和自适应表格。正式构建默认保留原气泡。实际换行、读屏和 Release 性能待真机验证。
+
 管理员为账号开启 `connectors` 后，可从 Bot 设置或「账号管理」打开[连接应用](../../docs/app/usage.md#连接应用)。GitHub 由 Bot 节点的 `gh` CLI 提供，支持设备码或个人访问令牌登录。
 
 在配置 Google OAuth 的节点上，从 Gmail、Google Drive 或 Google Calendar 任一入口授权。新授权申请三项服务的读写权限，默认供该账号在此节点的全部 Bot 使用。断开 Google 账号会影响这些 Bot。旧授权的可用操作取决于已有权限。[服务与授权范围](../../docs/app/usage.md#googlegmail--google-drive--google-calendar)

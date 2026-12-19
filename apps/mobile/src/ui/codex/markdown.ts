@@ -8,10 +8,10 @@ export type MarkdownInline =
 export type MarkdownNode =
   | { type: "paragraph"; children: MarkdownInline[] }
   | { type: "heading"; level: number; children: MarkdownInline[] }
-  | { type: "code"; language?: string; content: string; closed: boolean }
+  | { type: "code"; language?: string; content: string; closed: boolean; rawContent?: string }
   | { type: "quote"; children: MarkdownNode[] }
   | { type: "list"; ordered: boolean; start: number; items: MarkdownListItem[] }
-  | { type: "table"; alignments: ("left" | "center" | "right")[]; header: MarkdownInline[][]; rows: MarkdownInline[][][] }
+  | { type: "table"; alignments: ("left" | "center" | "right")[]; header: MarkdownInline[][]; rows: MarkdownInline[][][]; partialRow?: boolean }
   | { type: "rule" };
 
 export interface MarkdownListItem {
@@ -47,9 +47,20 @@ function isEscaped(source: string, index: number): boolean {
   return count % 2 === 1;
 }
 
-function delimiterEnd(source: string, delimiter: string, start: number): number {
+function delimiterEnd(source: string, delimiter: string, start: number, literalMath: boolean): number {
   let index = source.indexOf(delimiter, start);
+  let cursor = start;
   while (index !== -1) {
+    // 外层强调寻找结束符时，同样跳过公式内的乘号和下划线。
+    while (literalMath && cursor < index) {
+      const char = source[cursor];
+      const end = char === "$" || char === "\\" ? markdownMathEnd(source, cursor) : undefined;
+      cursor = end ?? cursor + (char === "\\" ? 2 : 1);
+    }
+    if (cursor > index) {
+      index = source.indexOf(delimiter, cursor);
+      continue;
+    }
     const marker = delimiter[0]!;
     let end = index + delimiter.length;
     while (source[end] === marker) end += 1;
@@ -88,6 +99,11 @@ function pairedDelimiters(source: string, opening: string, closing: string, igno
   return pairs;
 }
 
+/** Shared pairing for inline parsing and literal fallback across block boundaries. */
+export function markdownLinkPairs(source: string) {
+  return { brackets: pairedDelimiters(source, "[", "]"), parens: pairedDelimiters(source, "(", ")", true) };
+}
+
 /** Parse a balanced inline link, including URLs containing parentheses. */
 function readLink(source: string, start: number, brackets: Map<number, number>, parens: Map<number, number>): { label: string; destination: string; end: number } | undefined {
   const labelEnd = brackets.get(start);
@@ -101,7 +117,31 @@ function readLink(source: string, start: number, brackets: Map<number, number>, 
   return { label, destination: (match[1] ?? match[2] ?? "").replace(/\\([\\()])/g, "$1"), end: end + 1 };
 }
 
+/** 行内公式只在当前文本内配对，遇到代码时让原解析器处理。 */
+export function markdownMathEnd(source: string, start: number, limit = source.length): number | undefined {
+  const marker = source[start];
+  const next = source[start + 1];
+  const closer = marker === "$" ? (next === "$" ? "$$" : "$")
+    : marker === "\\" && next === "(" ? "\\)" : marker === "\\" && next === "[" ? "\\]" : undefined;
+  if (!closer || (closer === "$" && /\s/.test(next ?? ""))) return undefined;
+  const possiblePrice = closer === "$" && /\d/.test(next ?? "");
+  for (let i = start + closer.length; i < limit; i += 1) {
+    if (source[i] === "`") return undefined;
+    if (possiblePrice && /[。，、！？；：]/.test(source[i]!)) return undefined;
+    if (source.startsWith(closer, i)) {
+      if (closer === "$" && (/\s/.test(source[i - 1]!) || /[\d$]/.test(source[i + 1] ?? ""))) return undefined;
+      return i + closer.length;
+    }
+    if (source[i] === "\\") i += 1;
+  }
+  return undefined;
+}
+
 export function parseMarkdownInline(source: string, depth = 0): MarkdownInline[] {
+  return parseInline(source, depth, false);
+}
+
+function parseInline(source: string, depth: number, literalMath: boolean): MarkdownInline[] {
   if (!source) return [];
   if (depth >= MAX_DEPTH) return [{ type: "text", content: source }];
   const nodes: MarkdownInline[] = [];
@@ -116,6 +156,14 @@ export function parseMarkdownInline(source: string, depth = 0): MarkdownInline[]
   };
   for (let index = 0; index < source.length;) {
     const char = source[index]!;
+    if (literalMath && (char === "$" || char === "\\")) {
+      const end = markdownMathEnd(source, index);
+      if (end !== undefined) {
+        append(source.slice(index, end));
+        index = end;
+        continue;
+      }
+    }
     if (char === "\\" && /[!"#$%&'()*+,\-./:;<=>?@[\]\\^_`{|}~]/.test(source[index + 1] ?? "")) {
       append(source[index + 1]!);
       index += 2;
@@ -140,10 +188,10 @@ export function parseMarkdownInline(source: string, depth = 0): MarkdownInline[]
     }
     const image = char === "!" && source[index + 1] === "[";
     if (char === "[" || image) {
-      linkPairs ??= { brackets: pairedDelimiters(source, "[", "]"), parens: pairedDelimiters(source, "(", ")", true) };
+      linkPairs ??= markdownLinkPairs(source);
       const link = readLink(source, image ? index + 1 : index, linkPairs.brackets, linkPairs.parens);
       if (link) {
-        const children = parseMarkdownInline(link.label, depth + 1);
+        const children = parseInline(link.label, depth + 1, literalMath);
         if (image) nodes.push(...children);
         else nodes.push({ type: "link", destination: link.destination, children });
         index = link.end;
@@ -165,9 +213,9 @@ export function parseMarkdownInline(source: string, depth = 0): MarkdownInline[]
       // Underscores inside identifiers are literal (file_name, snake_case).
       if (delimiter.includes("_") && /[\p{L}\p{N}]/u.test(source[index - 1] ?? "")) continue;
       if (missingClosers.has(delimiter)) continue;
-      const end = delimiterEnd(source, delimiter, index + delimiter.length);
+      const end = delimiterEnd(source, delimiter, index + delimiter.length, literalMath);
       if (end === -1) { missingClosers.add(delimiter); continue; }
-      let children = parseMarkdownInline(source.slice(index + delimiter.length, end), depth + 1);
+      let children = parseInline(source.slice(index + delimiter.length, end), depth + 1, literalMath);
       if (delimiter.length === 3) children = [{ type: "strong", children }];
       nodes.push({ type: delimiter === "~~" ? "delete" : delimiter.length === 2 ? "strong" : "emphasis", children });
       index = end + delimiter.length;
@@ -230,14 +278,68 @@ function startsBlock(lines: string[], index: number): boolean {
 
 /** Display AST; an unclosed streaming fence owns all remaining lines. */
 export function parseMarkdown(content: string, depth = 0): MarkdownNode[] {
+  return parseBlocks(content, depth);
+}
+
+export interface PositionedMarkdownBlock {
+  node: MarkdownNode;
+  start: number;
+  end: number;
+  deferred?: boolean;
+  tailLine?: number;
+  lastItem?: number;
+}
+
+// Hermes 未必有 TextEncoder。只需判断阈值，避免为长段分配字节数组。
+function exceedsInlineBudget(value: string): boolean {
+  if (value.length > 4096) return true;
+  if (value.length <= 1365) return false;
+  let bytes = 0;
+  for (const char of value) {
+    const n = char.codePointAt(0)!;
+    bytes += n < 128 ? 1 : n < 2048 ? 2 : n < 65536 ? 3 : 4;
+    if (bytes > 4096) return true;
+  }
+  return false;
+}
+
+/** Top-level UTF-16 ranges exclude separator lines but include source indentation. */
+export function parseMarkdownWithPositions(content: string, options?: { literalMath?: boolean; streaming?: boolean }): PositionedMarkdownBlock[] {
+  const located: PositionedMarkdownBlock[] = [];
+  parseBlocks(content, 0, located, options?.literalMath, options?.streaming);
+  return located;
+}
+
+function parseBlocks(content: string, depth: number, located?: PositionedMarkdownBlock[], literalMath = false, streaming = false,
+  parentEndings?: string[]): MarkdownNode[] {
   if (!content || typeof content !== "string") return [];
   if (depth >= MAX_DEPTH) return [{ type: "paragraph", children: [{ type: "text", content }] }];
+  const inline = (value: string) => parseInline(value, 0, literalMath);
+  const endings = parentEndings ?? (content.includes("\r") ? content.match(/\r\n?|\n/g) : undefined);
   const lines = content.replace(/\r\n?/g, "\n").split("\n");
+  const offsets = [0];
+  if (located || streaming) {
+    for (let i = 0; i < lines.length - 1; i += 1) {
+      const end = offsets[i]! + lines[i]!.length;
+      offsets.push(end + (content.startsWith("\r\n", end) ? 2 : 1));
+    }
+  }
   const blocks: MarkdownNode[] = [];
   let index = 0;
+  let first = 0;
+  const nested = (body: string[], start: number) => {
+    // 去掉列表或引用前缀后仍沿用父容器的行尾，供嵌套代码复制。
+    return parseBlocks(body.join("\n"), depth + 1, undefined, literalMath, streaming && index === lines.length,
+      endings?.slice(start, start + body.length - 1));
+  };
+  const emit = (node: MarkdownNode) => {
+    blocks.push(node);
+    if (located) located.push({ node, start: offsets[first]!, end: offsets[index - 1]! + lines[index - 1]!.length });
+  };
   while (index < lines.length) {
     const line = lines[index]!;
     if (!line.trim()) { index += 1; continue; }
+    first = index;
     const fence = fenceStart(line);
     if (fence && !(fence[1]!.startsWith("`") && fence[2]!.includes("`"))) {
       const marker = fence[1]!;
@@ -257,17 +359,21 @@ export function parseMarkdown(content: string, depth = 0): MarkdownNode[] {
         index += 1;
       }
       // split() creates one empty terminal line; it isn't an extra code newline.
+      const rawContent = endings ? body.map((line, i) => i + 1 === body.length ? line : line + endings[first + 1 + i]).join("") : body.join("\n");
       if (!closed && body[body.length - 1] === "" && content.endsWith("\n")) body.pop();
-      blocks.push({ type: "code", language: fence[2]!.trim().split(/\s+/)[0] || undefined, content: body.join("\n"), closed });
+      const code: MarkdownNode = { type: "code", language: fence[2]!.trim().split(/\s+/)[0] || undefined, content: body.join("\n"), closed };
+      // 复制用原始行尾，保留旧展示节点的可枚举结构。
+      Object.defineProperty(code, "rawContent", { value: rawContent });
+      emit(code);
       continue;
     }
     const heading = headingStart(line);
     if (heading) {
-      blocks.push({ type: "heading", level: heading[1]!.length, children: parseMarkdownInline((heading[2] ?? "").replace(/[ \t]+#+[ \t]*$/, "")) });
       index += 1;
+      emit({ type: "heading", level: heading[1]!.length, children: inline((heading[2] ?? "").replace(/[ \t]+#+[ \t]*$/, "")) });
       continue;
     }
-    if (rule(line)) { blocks.push({ type: "rule" }); index += 1; continue; }
+    if (rule(line)) { index += 1; emit({ type: "rule" }); continue; }
     if (quoteStart(line)) {
       const quoted: string[] = [];
       while (index < lines.length) {
@@ -276,16 +382,18 @@ export function parseMarkdown(content: string, depth = 0): MarkdownNode[] {
         quoted.push(match[1]!);
         index += 1;
       }
-      blocks.push({ type: "quote", children: parseMarkdown(quoted.join("\n"), depth + 1) });
+      emit({ type: "quote", children: nested(quoted, first) });
       continue;
     }
     const list = listStart(line);
     if (list) {
       const ordered = /^\d/.test(list[2]!);
       const items: MarkdownListItem[] = [];
+      let lastItem = index;
       while (index < lines.length) {
         const item = listStart(lines[index]!);
         if (!item || /^\d/.test(item[2]!) !== ordered || item[1]!.length !== list[1]!.length) break;
+        lastItem = index;
         const contentIndent = item[1]!.length + item[2]!.length + item[3]!.length;
         const body = [item[4]!];
         index += 1;
@@ -303,14 +411,15 @@ export function parseMarkdown(content: string, depth = 0): MarkdownNode[] {
         }
         const task = /^\[([ xX])\][ \t]+(.*)$/.exec(body[0]!);
         if (task) body[0] = task[2]!;
-        items.push({ children: parseMarkdown(body.join("\n"), depth + 1), ...(task ? { checked: task[1]!.toLowerCase() === "x" } : {}) });
+        items.push({ children: nested(body, lastItem), ...(task ? { checked: task[1]!.toLowerCase() === "x" } : {}) });
         // A blank between sibling list items still belongs to the same list.
         let nextIndex = index;
         while (nextIndex < lines.length && !lines[nextIndex]!.trim()) nextIndex += 1;
         const sibling = listStart(lines[nextIndex] ?? "");
         if (sibling && /^\d/.test(sibling[2]!) === ordered && sibling[1]!.length === list[1]!.length) index = nextIndex;
       }
-      blocks.push({ type: "list", ordered, start: ordered ? Number.parseInt(list[2]!, 10) : 1, items });
+      emit({ type: "list", ordered, start: ordered ? Number.parseInt(list[2]!, 10) : 1, items });
+      if (streaming && located) located.at(-1)!.lastItem = offsets[lastItem];
       continue;
     }
     const table = tableHeader(lines, index);
@@ -319,10 +428,11 @@ export function parseMarkdown(content: string, depth = 0): MarkdownNode[] {
       const rows: MarkdownInline[][][] = [];
       while (index < lines.length && lines[index]!.trim() && lines[index]!.includes("|") && !fenceStart(lines[index]!)) {
         const cells = tableCells(lines[index]!);
-        rows.push(table.cells.map((_, column) => parseMarkdownInline(cells[column] ?? "")));
+        rows.push(table.cells.map((_, column) => inline(cells[column] ?? "")));
         index += 1;
       }
-      blocks.push({ type: "table", alignments: table.alignments, header: table.cells.map((cell) => parseMarkdownInline(cell)), rows });
+      emit({ type: "table", alignments: table.alignments, header: table.cells.map(inline), rows,
+        ...(streaming && rows.length && index === lines.length ? { partialRow: true } : {}) });
       continue;
     }
     const paragraph = [line];
@@ -332,9 +442,17 @@ export function parseMarkdown(content: string, depth = 0): MarkdownNode[] {
       index += 1;
     }
     if (index < lines.length && /^ {0,3}(?:=+|-+)[ \t]*$/.test(lines[index]!)) {
-      blocks.push({ type: "heading", level: lines[index]!.trim().startsWith("=") ? 1 : 2, children: parseMarkdownInline(paragraph.join("\n")) });
       index += 1;
-    } else blocks.push({ type: "paragraph", children: parseMarkdownInline(paragraph.join("\n")) });
+      emit({ type: "heading", level: lines[index - 1]!.trim().startsWith("=") ? 1 : 2, children: inline(paragraph.join("\n")) });
+    } else if (streaming && (index === lines.length || (index === lines.length - 1 && !lines[index]!.trim())) &&
+      exceedsInlineBudget(content.slice(offsets[first], offsets[index - 1]! + lines[index - 1]!.length))) {
+      const raw = content.slice(offsets[first], offsets[index - 1]! + lines[index - 1]!.length);
+      emit({ type: "paragraph", children: [{ type: "text", content: raw }] });
+      if (located) {
+        located.at(-1)!.deferred = true;
+        located.at(-1)!.tailLine = offsets[index - 1]! - offsets[first]!;
+      }
+    } else emit({ type: "paragraph", children: inline(paragraph.join("\n")) });
   }
   return blocks;
 }
