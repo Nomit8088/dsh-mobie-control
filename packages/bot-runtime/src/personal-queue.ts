@@ -11,7 +11,14 @@ interface PersonalDispatch {
   personalEpoch(session: BotSessionActor, hostId: string): string;
   personal(session: BotSessionActor, hostId: string, request: PersonalHostRequest, signal: AbortSignal, expected: string): Promise<PersonalHostReply>;
 }
+export interface PersonalQueueObservation {
+  nodeId:string; botId:string; accountId:string; threadId:string; sourceTurnId:string; sourceMessageId:string;
+  authEpoch:BotSessionActor['authEpoch']; botGrantEpoch:number; hostId:string; sessionId:string; itemId:string;
+  requestId:string; epoch:string; revision:number;
+  phase:'waiting'|'sending'|'accepted'|'unknown'|'running'|'turn_end'|'interrupted'|'removed';
+}
 interface Queue {
+  origins?: PersonalQueueObservation[];
   actor: BotSessionActor;
   epoch: string;
   view: PersonalView;
@@ -49,6 +56,8 @@ export function isPersonalQueueActor(actor: BotSessionActor, hostId?: string, re
 
 /** A queue is local to the authenticated owner and a single bot-v1 host session. */
 export class PersonalQueue {
+  /** Synchronous ledger projection in the queue transaction. Never send notifications here. */
+  onObservation?: (event: PersonalQueueObservation) => void;
   private readonly db: DatabaseSync;
   private dispatch?: PersonalDispatch;
   private readonly shutdown = new AbortController();
@@ -125,23 +134,47 @@ export class PersonalQueue {
     return true;
   }
 
-  private apply(q: Queue, request: PersonalRequest) {
+  private observe(q:Queue, itemId:string, phase:PersonalQueueObservation['phase']) {
+    const origin = q.origins?.find(o => o.itemId === itemId);
+    if (!origin || origin.phase === phase) return;
+    origin.phase = phase;
+    origin.revision++;
+    this.onObservation?.(structuredClone(origin));
+    if (phase === 'removed' || phase === 'turn_end' || phase === 'interrupted') {
+      q.origins = q.origins!.filter(o => o !== origin);
+    }
+  }
+
+  private apply(q: Queue, request: PersonalRequest, actor?: BotSessionActor, sourceTurnId?: string) {
     const v = q.view;
     if (request.action === 'list') return;
     if (request.action === 'enqueue') {
       if (!this.receipt(q, 'app', request.id, hash(v.hostId, v.sessionId, request.text))) return;
       v.items = [...v.items, {id: request.id, text: request.text, state: 'waiting'}];
+      if (this.onObservation && sourceTurnId && actor?.scope.threadId && actor.authEpoch && actor.scope.botGrantEpoch
+        && request.id === hash('personal', actor.accountId, actor.botId, sourceTurnId)) {
+        const origin: PersonalQueueObservation = {nodeId:actor.nodeId, botId:actor.botId, accountId:actor.accountId,
+          threadId:actor.scope.threadId, sourceTurnId, sourceMessageId:`user:${sourceTurnId}`,
+          authEpoch:actor.authEpoch, botGrantEpoch:actor.scope.botGrantEpoch, hostId:v.hostId, sessionId:v.sessionId,
+          itemId:request.id, requestId:hash(keyFor(actor,v),request.id), epoch:q.epoch, revision:1, phase:'waiting'};
+        (q.origins ??= []).push(origin);
+        this.onObservation(structuredClone(origin));
+      }
     } else {
       if (request.revision !== v.revision) throw changed();
       switch (request.action) {
         case 'edit': case 'remove': {
           const item = v.items.find(i => i.id === request.id);
           if (item?.state !== 'waiting') throw changed();
+          // An edit breaks the link to the original human message.
+          if (request.action === 'remove' || request.text !== item.text) this.observe(q, item.id, 'removed');
           if (request.action === 'edit') item.text = request.text;
           else v.items = v.items.filter(i => i !== item);
           break;
         }
-        case 'clear': v.items = v.items.filter(i => i.state !== 'waiting'); break;
+        case 'clear':
+          for (const item of v.items) if (item.state === 'waiting') this.observe(q, item.id, 'removed');
+          v.items = v.items.filter(i => i.state !== 'waiting'); break;
         case 'pause': pause(v, 'paused'); break;
         case 'resume':
           if (!v.paused || pending(v)?.state === 'unknown' || v.state === 'unknown' || v.state === 'conflict') throw unknown();
@@ -158,7 +191,7 @@ export class PersonalQueue {
     v.revision++;
   }
 
-  async request(actor: BotSessionActor, args: PersonalRequest, signal?: AbortSignal): Promise<PersonalView> {
+  async request(actor: BotSessionActor, args: PersonalRequest, signal?: AbortSignal, sourceTurnId?: string): Promise<PersonalView> {
     const request = parsePersonalRequest(args);
     if (!request) throw new BotError('protocol/args-invalid');
     signal?.throwIfAborted();
@@ -180,7 +213,7 @@ export class PersonalQueue {
         current.view.revision++;
         current.actor = queueActor(actor);
       }
-      this.apply(current, request);
+      this.apply(current, request, actor, sourceTurnId);
       this.save(id, current);
       return current;
     });
@@ -240,12 +273,14 @@ export class PersonalQueue {
       if (!requestId || observation.requestId !== requestId || (completedId && endedId)
         || (completedId && completedId !== requestId) || (endedId && endedId !== requestId)) throw unknown();
       if (completedId === requestId || endedId === requestId) {
+        this.observe(q, head.id, completedId ? 'turn_end' : 'interrupted');
         v.items = v.items.slice(1);
         if (endedId) pause(v, 'stopped');
       } else if (state !== 'running' && state !== 'waiting') {
         head.state = 'unknown';
+        this.observe(q, head.id, 'unknown');
         pause(v, 'unknown');
-      }
+      } else if (state === 'running') this.observe(q, head.id, 'running');
     }
     if (state === 'unknown' || state === 'conflict') pause(v, state);
     if ((state === 'stopped' || state === 'failed') && !q.resumed) pause(v, state);
@@ -284,6 +319,7 @@ export class PersonalQueue {
         if (ready && !reply.command) {
           v.items[0]!.state = 'sending';
           sending = v.items[0]!.id;
+          this.observe(q, sending, 'sending');
           delete q.resumed;
         }
         if (v.revision === view.revision && (JSON.stringify(v) !== JSON.stringify(view) || q.cursor !== before.cursor)) v.revision++;
@@ -300,6 +336,7 @@ export class PersonalQueue {
         const head = current && pending(current.view);
         if (!current || !head || head.id !== sending || head.state !== 'sending') return;
         head.state = 'accepted';
+        this.observe(current, head.id, 'accepted');
         current.view.revision++;
         this.save(id, current);
       });
@@ -314,6 +351,7 @@ export class PersonalQueue {
         if (!sending && current.view.revision !== view.revision && (current.view.paused
           || current.cursor !== before.cursor || identity(current.actor) !== identity(before.actor))) return;
         if (head) head.state = 'unknown';
+        if (head) this.observe(current, head.id, 'unknown');
         current.view.state = 'unknown';
         pause(current.view, 'unknown');
         current.view.revision++;

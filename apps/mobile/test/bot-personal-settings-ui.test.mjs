@@ -180,8 +180,11 @@ test("routine thread labels use titles, mark the current thread, and hide raw ID
 const sheetUrl = new URL("../src/ui/codex/BotSchedulesSheet.tsx", import.meta.url).href;
 const radioUrl = new URL("../src/ui/codex/PersonaPresetRadioList.tsx", import.meta.url).href;
 const personalUrl = new URL("../src/screens/PersonalBotSettings.tsx", import.meta.url).href;
-const rendered = new Set([sheetUrl, radioUrl, personalUrl]);
+const pushSettingsUrl = new URL("../src/ui/codex/BotTaskPushSettings.tsx", import.meta.url).href;
+const rendered = new Set([sheetUrl, radioUrl, personalUrl, pushSettingsUrl]);
 const stubs = {
+  "../../store/AppStoreProvider.tsx": "export const useAppStore = () => globalThis.__settingsUi.deps;",
+  "./Controls.tsx": "export const CodexSwitch = 'CodexSwitch';",
   "../store/bot-home-prefs.ts": "export const botPrefKey = () => '';",
   "../store/AppStoreProvider.tsx": "export const useAppStore = () => globalThis.__settingsUi.account;",
   "../theme/appearance-identity.ts": "export const botAvatarPreset = value => value;",
@@ -195,7 +198,7 @@ const stubs = {
   "./connector-ui.tsx": "export const ConnectorPage = 'ConnectorPage';",
   "./AppConnectionsScreen.tsx": "export const AppConnectionsModal = 'AppConnectionsModal', BotConnectorSettingsRows = 'BotConnectorSettingsRows';",
   "./BotSpacePolicyPanel.tsx": "export const BotSpacePolicyPanel = 'BotSpacePolicyPanel';",
-  react: "export const useEffect = () => {}, useRef = current => ({current}), useState = value => globalThis.__settingsUi.useState(value);",
+  react: "export const useEffect = () => {}, useRef = current => ({current}), useState = value => globalThis.__settingsUi.useState(value), useSyncExternalStore = (listen, read) => read();",
   "react/jsx-runtime": "export const Fragment = 'Fragment'; export const jsx = (type, props) => ({ type, props }); export const jsxs = jsx;",
   "react-native": `export const Keyboard = { dismiss() {} }, View = "View", Text = "Text", Pressable = "Pressable", TextInput = "TextInput",
     ScrollView = "ScrollView", ActivityIndicator = "ActivityIndicator";
@@ -227,11 +230,32 @@ const hooks = registerHooks({
 const { BotSchedulesSheet, BOT_SCHEDULE_UNATTENDED_HINT } = await import(sheetUrl);
 const { PersonaPresetRadioList } = await import(radioUrl);
 const { PersonalBotSettings } = await import(personalUrl);
+const { BotTaskPushSettings } = await import(pushSettingsUrl);
 hooks.deregister();
 
 const kids = node => [node?.props?.children].flat(Infinity).filter(child => child && typeof child === "object");
 const all = node => [node, ...kids(node).flatMap(all)];
 const strings = node => all(node).flatMap(item => [item?.props?.children].flat(Infinity).filter(child => typeof child === "string"));
+
+test("task switches keep per-Bot preferences, disable blocked channels and hide old nodes", () => {
+  const ctx = { nodeId: "n", botId: "b", taskPush: true, dshDispatch: true, negotiatedCaps: ["bot/v1/task-push", "bot/v1/dsh-dispatch"] };
+  const state = { taskPush: true, notifications: "enabled", milestoneStatus: "channelDisabled",
+    botPreferences: [{ nodeId: "n", botId: "b", kinds: ["bot/task-result"], synced: true }] };
+  const changes = [];
+  globalThis.__settingsUi.deps = {
+    botStore: { getSnapshot: () => ({ active: { connectionState: "connected", context: ctx } }) },
+    platformPush: { getSnapshot: () => state, setTaskPushKinds: (context, kinds) => { changes.push([context, kinds]); return true; } },
+  };
+  try {
+    assert.equal(BotTaskPushSettings({ botId: "other" }), null);
+    const rows = all(BotTaskPushSettings()).filter(row => row.type === "CodexSwitch").map(row => row.props);
+    assert.deepEqual(rows.map(row => [row.value, row.disabled]), [[false, true], [false, false], [true, false]]);
+    rows[1].onValueChange(true);
+    assert.deepEqual(changes, [[ctx, ["bot/task-result", "bot/task-attention"]]]);
+    delete ctx.taskPush;
+    assert.equal(BotTaskPushSettings(), null);
+  } finally { delete globalThis.__settingsUi.deps; }
+});
 
 const schedule = (scheduleId, threadId, extra = {}) => ({
   scheduleId, botId: "b", threadId, prompt: `prompt ${scheduleId}`, cron: "0 9 * * *", timezone: "Asia/Shanghai",

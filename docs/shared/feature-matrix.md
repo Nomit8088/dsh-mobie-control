@@ -4,6 +4,36 @@
 
 2026-12-19 在 `6137ea2` 加工作树增量上验证[聊天阅读与引用](../app/development.md#聊天阅读与引用)。App 类型检查、自动化测试、Android JS 导出及 Chromium 离线预览通过。真实会话样本目录为空，对应回放跳过。Android 真机仍需核对双指缩放、选区柄与系统菜单、长块边缘拖动、倒序列表在流式增长时的阅读位置。未构建或安装 APK。
 
+## 异步跟进验证范围
+
+在同一基线的未提交版本上，[真实引擎回环](../../packages/bot-runtime/test/p4-clear.test.mjs)覆盖清空、删除、发送挂起和 SQLite 重开。[同批提醒](../../packages/bot-runtime/test/p4-batch.test.mjs)用合成事件验证跨事项审批优先。[卡片回环](../../apps/mobile/test/p4-dispatch-card.test.mjs)用签名节点和模拟电脑验证临时认领、目标变化与多卡交错。独立连接模拟多端，未使用不同物理设备。
+
+基于 `dbc7794377f1` 与未提交的目标选择改动。`node --test packages/bot-runtime/test/p4-*.test.mjs` 覆盖签名回环、脚本模型、原请求观察、双端竞争和 SQLite 子进程强杀。`node --test apps/mobile/test/p4-*.test.mjs` 覆盖重连、操作冲突与通知导航。隔离 Android 预构建、Gradle 和 JVM 渠道策略已验证。
+
+当前普通宿主可核验原轮，个人队列和受管命令按原记录更新。生产适配器没有通用阶段成果和整体完成证据。阶段及最终汇报使用合成事实验证。真实宿主、签名 APK、真机渠道、冷启动、锁屏、强停、勿扰与实际到达率待验。受管生产写保持关闭。
+
+## Bot 私聊委托与选目标
+
+[改派与版本回归](../../packages/bot-runtime/test/p3-reassignment.test.mjs)使用脚本模型和隔离话题，覆盖动态工具与聚合开关交叉的 96 组，以及真实调度类配本地传输替身的 20 组。运行 `node --test packages/bot-runtime/test/p3-{reassignment,target}.test.mjs` 可同时复核[同名异版、排除条件与旧引用](../../packages/bot-runtime/test/p3-target.test.mjs)。错误目标在普通确认或个人入队前阻断，正确目标每轮只写一次。
+
+节点的[会话目标回归](../../packages/bot-runtime/test/p3-selection-boundary.test.mjs)与[个人工作区回归](../../packages/bot-runtime/test/p3-workspace-boundary.test.mjs)交叉测试动态工具和聚合两项开关。`node --test packages/bot-runtime/test/p3-*-boundary.test.mjs` 在隔离引擎中核对模型请求、普通确认和个人写入。工作区用例分别在服务层及真实调度类的本地模拟传输层计数。四句目标缺失反例均无错误预览或入队，创建、注册和工作树正例各写一次。该测试不会连接真实主机。
+
+以 `dbc7794` 为基线。节点默认关闭 `dshDispatch.executionTargets`。开启后用[选目标协议](protocol.md#私聊目标选择)处理歧义，旧端文字澄清。关闭后逐步读取仍执行授权、材料和目标复核。`node --test packages/{mobile-protocol,bot-runtime}/test/p3-*.test.mjs apps/mobile/test/p3-*.test.mjs` 覆盖真实解析器、签名回环、脚本模型、模拟主机及手机组件。隔离副本 `pnpm verify` 和 `pnpm --filter @dsh-mobile/mobile export:android` 通过。待实测不同版本宿主与手机、真实模型、弱网与 APK。受管写保持关闭。
+
+从仓库根目录运行 `node packages/bot-runtime/test/p3-cost.mjs --b10 <已备依赖的基线副本>`，再去掉参数运行三次。以下按 B10、逐步、聚合排列，统计脚本模型捕获的整轮请求、模拟探测与外部读取、模拟入队次数。输入使用本地 `o200k_base`，聚合列取中位数，随机引用会影响分词。无本地词表时[脚本](../../packages/bot-runtime/test/p3-cost.mjs)标明估算法。未测供应商计费、缓存与真实生成。
+
+| 场景与结果 | 模型请求 | 外读 | 入队 | 整轮输入估算 |
+| --- | --- | --- | --- | --- |
+| 目录完整，同一会话收到本人原文 | 5/5/3 | 8/16/9 | 1/1/1 | 5599/5629/2621 |
+| 多版本补一页后澄清 | 4/4/2 | 6/6/6 | 0/0/0 | 4200/4220/1709 |
+| 补 19 页仍不完整，澄清 | 4/4/2 | 24/24/24 | 0/0/0 | 4573/4593/1514 |
+| 离线，询问用户 | 2/2/2 | 1/1/1 | 0/0/0 | 1814/1814/1514 |
+| 授权关闭 | 1/1/1 | 0/0/0 | 0/0/0 | 514/514/514 |
+| 同话题有已确认方案，B10 澄清，新增核对后接续 | 1/5/3 | 0/22/15 | 0/1/1 | 523/6129/2901 |
+| 缺方案，澄清 | 1/5/2 | 0/15/8 | 0/0/0 | 523/6129/1704 |
+
+下节 P2 历史夹具复现 B10 输入 5591。原夹具缺在线证据，当前两档均不写。仅补在线证据后输入 5607/5607/2625，模型请求 5/5/3，按服务方法计读 6/14/8，均入队一次。该计数与逐个模拟 Bridge 请求的表格分开。单目标聚合比 B10 多一次个人发现，用于写前复核。
+
 ## Bot 请求授权与上下文
 
 2026-12-19 在 `989afa3` 加工作树增量上，使用隔离账本、脚本模型、本地 WebSocket 和两种 HTTP 回环适配器验证[请求和补载](../../packages/bot-runtime/test/p2-engine.test.mjs)、[调度限制](../../packages/bot-runtime/test/p2-dsh-engine.test.mjs)、[双账号连接](../../packages/bot-runtime/test/p2-transport.test.mjs)与[来源过滤](../../packages/bot-runtime/test/p2-access.test.mjs)。动态选择、预算和稳定前缀默认关闭。个人私聊人格可回退。App 通过独立副本 Android JS 导出。真实模型生成、人工盲评、供应商缓存、计费、真机与真实外部调用仍待授权验证。

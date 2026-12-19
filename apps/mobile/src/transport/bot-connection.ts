@@ -23,6 +23,10 @@ import {
   BOT_CAP_CORE,
   BOT_CAP_CTEAM_CONNECTION,
   BOT_CAP_DSH_DISPATCH,
+  BOT_CAP_ROUTE_OPTIONS,
+  BOT_CAP_PENDING_DISPATCH, BOT_CAP_COORD_VIEW, BOT_CAP_TASK_PUSH, isBotCoordMethod, parseBotCoordRpcArgs,
+  isBotRouteRpcMethod,
+  parseBotRouteRpcArgs,
   BOT_CAP_PERSONAL,
   BOT_CAP_TASKS,
   BOT_CAP_TASKS_VIEW,
@@ -132,6 +136,8 @@ export const BOT_CLIENT_CAPS = [
   BOT_CAP_CTEAM_CONNECTION,
   BOT_CAP_OBSIDIAN_CONNECTION,
   BOT_CAP_DSH_DISPATCH,
+  BOT_CAP_ROUTE_OPTIONS,
+  BOT_CAP_PENDING_DISPATCH, BOT_CAP_COORD_VIEW, BOT_CAP_TASK_PUSH,
   BOT_CAP_PERSONAL,
   BOT_CAP_TASKS,
   BOT_CAP_TASKS_VIEW,
@@ -165,6 +171,11 @@ export function supportsGroupSenderName(context: BotContextV1 | null | undefined
 
 export function supportsBotModelOptions(context: BotContextV1 | null | undefined): boolean {
   return context?.modelOptions === true && context.negotiatedCaps.includes(BOT_CAP_MODEL_OPTIONS);
+}
+
+export function supportsBotRouteOptions(context: BotContextV1 | null | undefined): boolean {
+  return context?.routeOptions === true && context.negotiatedCaps.includes(BOT_CAP_ROUTE_OPTIONS)
+    && context.dshDispatch === true && context.negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH);
 }
 
 export function supportsBotTasks(context: BotContextV1 | null | undefined): boolean {
@@ -367,6 +378,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
     const pendingPings: Array<{ resolve: (at: number) => void; reject: (err: unknown) => void; timer: ReturnType<typeof setTimeout> }> = [];
     let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
     let acceptsGroupPushes = false;
+    let acceptsCoordChanges = false;
 
     const failAllPending = (error: unknown) => {
       for (const [id, entry] of pendingRpcs.entries()) {
@@ -589,6 +601,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
           return;
         }
         acceptsGroupPushes = (options.groups === true || Boolean(shared)) && ctx.groups?.enabled === true && ctx.negotiatedCaps.includes(BOT_CAP_GROUPS);
+        acceptsCoordChanges = !shared && ctx.coordView === true && ctx.negotiatedCaps.includes(BOT_CAP_COORD_VIEW);
         if (shared && (!acceptsGroupPushes || ctx.multiUserGroups !== true || !ctx.negotiatedCaps.includes(BOT_CAP_MULTI_USER_GROUPS))) {
           stop({ code: 1008, reason: "groups-unsupported", error: new BotError("capability/unavailable") });
           return;
@@ -617,6 +630,15 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
           }
           if (rpcOptions?.signal?.aborted) {
             return Promise.reject(new BotError("turn/cancelled", "rpc aborted"));
+          }
+          if (isBotCoordMethod(method)) {
+            const supported = method.startsWith("bot/dispatch/") ? ctx.pendingDispatch && ctx.negotiatedCaps.includes(BOT_CAP_PENDING_DISPATCH) : acceptsCoordChanges;
+            if (!supported || shared || !ctx.dshDispatch) return Promise.reject(new BotError("capability/unavailable"));
+            if (!parseBotCoordRpcArgs(method,args)) return Promise.reject(new BotError("protocol/args-invalid"));
+          }
+          if (isBotRouteRpcMethod(method)) {
+            if (!supportsBotRouteOptions(ctx)) return Promise.reject(new BotError("capability/unavailable"));
+            if (!parseBotRouteRpcArgs(method, args)) return Promise.reject(new BotError("protocol/args-invalid"));
           }
           if (shared && (!SHARED_GROUP_RPCS.has(method) || !("groupId" in args) || args.groupId !== shared.groupId
             || (method === "bot/group/update" && ("title" in args || "botIds" in args)))) {
@@ -794,6 +816,9 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
             && frame.t !== "bot/group/confirm/request" && frame.t !== "bot/group/confirm/closed"))) options.onPush(frame);
           return;
         }
+        case "bot/coord/changed":
+          if (acceptsCoordChanges) options.onPush(frame);
+          return;
         case "bot/turn/started":
         case "bot/turn/delta":
         case "bot/tool/progress":

@@ -18,6 +18,7 @@ const BOT_REJECTION_PRESETS = [
 
 export interface BotConfirmationCardProps {
   confirmation: BotPendingConfirmation;
+  routeChanged?: boolean;
   focusPulse?: number;
   answerable: boolean;
   busy: boolean;
@@ -35,6 +36,7 @@ export interface BotConfirmationCardProps {
  */
 export function BotConfirmationCard({
   confirmation,
+  routeChanged,
   focusPulse = 0,
   answerable,
   busy,
@@ -64,6 +66,16 @@ export function BotConfirmationCard({
   const actions = useMemo(() => getBotConfirmationActions(confirmation), [confirmation]);
   const ttl = formatRemainingTtl(confirmation.expiresAt, now);
   const canAct = answerable && !ttl.expired && !busy;
+
+  if (routeChanged) return (
+    <View style={[styles.card, { backgroundColor: colors.bgElevated, borderColor: colors.warn }]}>
+      <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.text })}>
+        已改选目标，原预览已失效。请等待新预览。若本轮结束仍未收到，请重新明确委托。
+      </Text>
+      <ActionButton label="拒绝旧请求" variant="danger" disabled={!canAct} onPress={() => onRespond({ approved: false })} />
+      {error ? <Text accessibilityRole="alert" style={text(fonts.tiny, { color: colors.danger })}>{error}</Text> : null}
+    </View>
+  );
 
   return (
     <View

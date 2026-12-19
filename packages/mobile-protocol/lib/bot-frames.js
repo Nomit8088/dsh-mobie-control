@@ -20,11 +20,15 @@ import { platformParseData } from "./platform-data.js";
 import { checkPlatformWindow } from "./platform-sign.js";
 import { isPlatformBase64url, platformExact, platformInteger } from "./platform.js";
 import { b64urlDecode, base64Decode, utf8 } from "./util.js";
+import { BOT_CAP_ROUTE_OPTIONS, BOT_ROUTE_RPC_METHODS, isBotRouteRpcMethod, parseBotRouteRpcArgs } from "./bot-route.js";
+import { BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH, BOT_COORD_RPC_METHODS, isBotCoordChanged, isBotCoordMethod, parseBotCoordRpcArgs } from "./bot-coord.js";
 import { BOT_CAP_SPACES, BOT_SPACE_RPC_METHODS, isBotSpaceId, isBotSpaceRpcMethod, isBotTurnSpaceRoute, parseBotSpaceRpcArgs } from "./bot-spaces.js";
 import { BOT_CAP_KNOWLEDGE, BOT_KNOWLEDGE_RPC_METHODS, isBotKnowledgeRpcMethod, parseBotKnowledgeRpcArgs } from "./bot-knowledge.js";
 import { BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_FILES, BOT_CAP_TASK_FILE_REFS, BOT_CAP_TASK_QUEUE, BOT_CAP_TASKS_EXECUTE, BOT_CAP_TASK_ANCHORS, BOT_CAP_TASK_COMMAND_READ, TASK_RPC_METHODS, isTaskRpcMethod, checkTaskArgs } from "./bot-tasks.js";
 export const BOT_RPC_METHODS = [
     ...TASK_RPC_METHODS,
+    ...BOT_ROUTE_RPC_METHODS,
+    ...BOT_COORD_RPC_METHODS,
     "bot/turn/send",
     "bot/turn/cancel",
     "bot/turn/subscribe",
@@ -341,7 +345,7 @@ const checkBotChatFeatures = v => platformExact(v, {
 const checkBotContextV1 = v => {
     if (!isPlainRecord(v))
         return false;
-    const { modelEfforts, selectedReasoningEffort, modelOptions, googleConnection, cliConnectors, mcpConnections, mailConnection, gitlabConnection, cteamConnection, obsidianConnection, dshDispatch, personal, tasks, tasksView, taskInteractions, taskFiles, taskFileRefs, taskQueue, tasksExecute, taskAnchors, taskCommandRead, spaces, knowledge, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, agentProfile, skills, managedSkillSpaceId, groups, groupSenderName, multiUserGroups, ...rest } = v;
+    const { modelEfforts, selectedReasoningEffort, modelOptions, googleConnection, cliConnectors, mcpConnections, mailConnection, gitlabConnection, cteamConnection, obsidianConnection, pendingDispatch, coordView, taskPush, dshDispatch, routeOptions, personal, tasks, tasksView, taskInteractions, taskFiles, taskFileRefs, taskQueue, tasksExecute, taskAnchors, taskCommandRead, spaces, knowledge, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, agentProfile, skills, managedSkillSpaceId, groups, groupSenderName, multiUserGroups, ...rest } = v;
     if (!checkBotContextBase(rest))
         return false;
     const context = rest;
@@ -384,6 +388,14 @@ const checkBotContextV1 = v => {
     if (Object.hasOwn(v, "personal") && (personal !== true || dshDispatch !== true || !context.negotiatedCaps.includes(BOT_CAP_PERSONAL)))
         return false;
     if (Object.hasOwn(v, "dshDispatch") && (dshDispatch !== true || !context.negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH)))
+        return false;
+    for (const [flag, cap] of [["pendingDispatch", BOT_CAP_PENDING_DISPATCH], ["coordView", BOT_CAP_COORD_VIEW], ["taskPush", BOT_CAP_TASK_PUSH]]) {
+        if (Object.hasOwn(v, flag) && (v[flag] !== true || dshDispatch !== true || context.botId === BOT_SHARED_GROUP_ANCHOR
+            || !context.negotiatedCaps.includes(cap)))
+            return false;
+    }
+    if (Object.hasOwn(v, "routeOptions") && (routeOptions !== true || dshDispatch !== true
+        || context.botId === BOT_SHARED_GROUP_ANCHOR || !context.negotiatedCaps.includes(BOT_CAP_ROUTE_OPTIONS)))
         return false;
     if (Object.hasOwn(v, "spaces") && (spaces !== true || !context.negotiatedCaps.includes(BOT_CAP_SPACES)))
         return false;
@@ -581,6 +593,18 @@ export function parseBotRpcArgs(method, rawArgs) {
         if (!checkTaskArgs(method, args))
             throw new BotError("protocol/args-invalid");
         return args;
+    }
+    if (isBotCoordMethod(method)) {
+        const parsed = parseBotCoordRpcArgs(method, args);
+        if (!parsed)
+            throw new BotError("protocol/args-invalid", `invalid ${method} args`);
+        return parsed;
+    }
+    if (isBotRouteRpcMethod(method)) {
+        const parsed = parseBotRouteRpcArgs(method, args);
+        if (!parsed)
+            throw new BotError("protocol/args-invalid", `invalid ${method} args`);
+        return parsed;
     }
     if (isBotSpaceRpcMethod(method)) {
         const parsed = parseBotSpaceRpcArgs(method, args);
@@ -1201,6 +1225,10 @@ export function parseBotServerFrame(rawText, maxBytes = BOT_DEFAULT_LIMITS.maxFr
         throw new BotError("protocol/bad-frame", "frame must be an object with string field t");
     }
     switch (snap.t) {
+        case "bot/coord/changed":
+            if (!isBotCoordChanged(snap))
+                throw new BotError("protocol/bad-frame");
+            return snap;
         case "bot/challenge":
         case "bot/accepted":
         case "bot/rejected": {

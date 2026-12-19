@@ -1,3 +1,4 @@
+import { BotCoordStore } from "./bot-coord.ts";
 /**
  * Pure-TS state store for independent remote Bots (`/bot/v1`, M4).
  *
@@ -23,6 +24,10 @@ import {
   BOT_CAP_COMPUTER,
   BOT_CAP_CTEAM_CONNECTION,
   BOT_CAP_DSH_DISPATCH,
+  parseBotRouteCurrentResponse,
+  parseBotRouteListResponse,
+  parseBotRouteSelectResponse,
+  type BotRouteListResponse,
   BOT_CAP_PERSONAL,
   parsePersonalRequest,
   parsePersonalView,
@@ -197,6 +202,7 @@ import {
   connectBotSession,
   supportsBotKnowledge,
   supportsBotModelOptions,
+  supportsBotRouteOptions,
   supportsBotSpaces,
   supportsBotTaskFiles,
   supportsBotTaskQueue,
@@ -234,7 +240,7 @@ import { requestedConnector, type ConnectorRequest } from "./bot-connector-guide
 import { BotKnowledgeStore } from "./bot-knowledge.ts";
 import { BotSpacePolicyStore } from "./bot-space-policy.ts";
 import { botPrefKey, getBotHomePrefsStore } from "./bot-home-prefs.ts";
-import { botDshApprovalTarget, isBotDshWriteTool, scopedDshTasks } from "./bot-dsh-view.ts";
+import { botDshApprovalTarget, isBotDshWriteTool, isBotRouteApproval, scopedDshTasks } from "./bot-dsh-view.ts";
 import {
   BOT_TASK_CACHE_LIMITS,
   BotTaskSnapshotCache,
@@ -347,7 +353,18 @@ export interface BotTurnRecovery {
   readonly status: BotTurnStatusResponse["status"] | "checking" | "legacy" | "unavailable";
 }
 
+export interface BotRouteChoice extends BotRouteListResponse {
+  readonly sourceMessageId: string;
+  readonly text: string;
+  readonly intentId: string;
+  readonly busy: boolean;
+  readonly selectedOptionId?: string;
+  readonly canReselect?: boolean;
+  readonly error?: string;
+}
+
 export interface BotConfirmationEntry {
+  readonly routeChanged?: boolean;
   readonly confirmation: BotPendingConfirmation;
   readonly submitting: boolean;
   readonly error?: string;
@@ -390,6 +407,7 @@ export interface ActiveBotSessionSnapshot {
   readonly connectionSerial?: number;
   readonly connectorRequest?: (ConnectorRequest & { messageId: string; threadId: string; context: BotContextV1 }) | null;
   readonly dshAccess?: { context: BotContextV1; hosts: ReadonlySet<string> } | null;
+  readonly routeChoice?: BotRouteChoice | null;
   /** Live visible assistant text only. History and replay update the body without notifying readers. */
   readonly replyBodyRevision?: number;
   readonly offlineReadOnly: boolean;
@@ -486,6 +504,9 @@ interface BotTurnProgress {
   superseded?: boolean;
   terminal?: "unknown" | "final";
   approvalsThrough?: number;
+  replacingConfirmId?: string;
+  routeUncertain?: boolean;
+  selectedRoute?: { intentId: string; revision: number; optionId: string };
   closed?: Set<string>;
 }
 
@@ -872,8 +893,16 @@ export class BotStore {
   readonly knowledge: BotKnowledgeStore<BotSpaceToken>;
   /** Gateway space policy of one personal Bot (owner choice only; Gateway and node decide the grant). */
   readonly spacePolicies: BotSpacePolicyStore;
+  readonly coord = new BotCoordStore({
+    now: () => this.now(),
+    operationId: async () => `coord_${b64urlEncode(await this.options.crypto.randomBytes(16))}`,
+    current: (conn, threadId) => this.foreground && this.connection === conn && this.currentThreadId(conn) === threadId
+      && this.isCurrentDshConnection(conn.context) && !this.spaces.getSnapshot().threadRoutes[threadId],
+  });
   private connectionSerial = 0;
   private dshViewRevision = 0;
+  private routeRequest?: AbortController;
+  private routeExpiry?: ReturnType<typeof setTimeout>;
   private spacesReconnectRun = 0;
   private spacesReconnect: Promise<SpacesReconnectOutcome> = Promise.resolve("skipped");
   private readonly connectionSerials = new WeakMap<BotConnectionHandle, number>();
@@ -1023,9 +1052,24 @@ export class BotStore {
     if (next.active?.managedSkills && (next.active.connectionState !== "connected" || next.active.context !== this.snapshot.active?.context)) {
       next = { ...next, active: { ...next.active, managedSkills: undefined } };
     }
+    if ((this.routeRequest || next.active?.routeChoice) && (!this.foreground || !next.active?.streaming
+      || next.active.streaming.turnId !== this.snapshot.active?.streaming?.turnId
+      || next.active.context !== this.snapshot.active?.context || next.active.connectionState !== "connected"
+      || next.active.activeThreadId !== this.snapshot.active?.activeThreadId || next.active.offlineReadOnly
+      || next.active.dshAccess?.hosts.size === 0 || (this.snapshot.active?.dshAccess && !next.active.dshAccess))) {
+      this.cancelRoutes();
+      if (next.active?.routeChoice) next = { ...next, active: { ...next.active, routeChoice: null } };
+    }
     if (next.active?.context !== this.snapshot.active?.context || next.active?.activeThreadId !== this.snapshot.active?.activeThreadId
       || next.active?.connectionState !== "connected") this.taskDispatch.reset();
+    const choice = next.active?.routeChoice;
+    if (choice?.selectedOptionId && next.active) {
+      const canReselect = !!this.routeApproval(next.active);
+      if (choice.canReselect !== canReselect) next = { ...next, active: { ...next.active,
+        routeChoice: { ...choice, canReselect, ...(canReselect && { error: undefined }) } } };
+    }
     this.snapshot = next;
+    this.coord.bind(next.active, this.connection);
     for (const listener of this.listeners) {
       try { listener(); } catch { /* UI observer */ }
     }
@@ -1163,13 +1207,15 @@ export class BotStore {
   setForeground(foreground: boolean): void {
     if (this.foreground === foreground) return;
     this.foreground = foreground;
+    this.coord.bind(this.snapshot.active, this.connection);
     if (!foreground && this.taskDispatch.state) this.taskDispatch.cancel();
-    if (!foreground && this.snapshot.active?.dshAccess) this.updateActive(a => ({ ...a, dshAccess: null }));
+    if (!foreground && (this.snapshot.active?.dshAccess || this.routeRequest)) this.updateActive(a => ({ ...a, dshAccess: null }));
     if (foreground) this.syncSession();
     this.groups.setForeground(foreground);
     if (foreground) void this.knowledge.onForeground();
     if (foreground) {
       if (this.owner) {
+        void this.refreshRoutes();
         void this.refreshDirectory();
         const active = this.snapshot.active;
         if (active && (active.connectionState === "offline" || active.connectionState === "error") && this.registration) {
@@ -2597,6 +2643,7 @@ export class BotStore {
   private retireApproval(turnId: string, confirmId: string): void {
     const progress = this.progressFor(turnId);
     (progress.closed ??= new Set()).add(confirmId);
+    if (progress.replacingConfirmId === confirmId) progress.replacingConfirmId = undefined;
   }
 
   private approvalSnapshot(snapshot: readonly BotPendingConfirmation[], live: readonly BotConfirmationEntry[] = []): BotConfirmationEntry[] {
@@ -2604,7 +2651,8 @@ export class BotStore {
     for (const confirmation of snapshot) {
       const progress = this.turnProgress.get(confirmation.turnId);
       if (progress?.terminal === "final" || progress?.closed?.has(confirmation.confirmId)) continue;
-      cards.set(confirmation.confirmId, { confirmation, submitting: false });
+      cards.set(confirmation.confirmId, { confirmation, submitting: false,
+        ...(progress?.replacingConfirmId && isBotRouteApproval(confirmation.toolName) && { routeChanged: true }) });
     }
     for (const entry of live) cards.set(entry.confirmation.confirmId, entry);
     return [...cards.values()];
@@ -2630,6 +2678,8 @@ export class BotStore {
     const active = this.snapshot.active;
     if (!active || active.nodeId !== nodeId || active.botId !== botId) return;
 
+    if (frame.t === "bot/coord/changed") return this.coord.changed(frame);
+    if (frame.t === "bot/turn/terminal" && frame.threadId === (active.activeThreadId ?? active.context?.threadId)) void this.coord.refresh();
     // A definitive terminal seals its turn. An unknown outcome can still be reconciled by newer events.
     if (frame.t === "bot/turn/started" || frame.t === "bot/turn/delta" || frame.t === "bot/tool/progress" ||
       frame.t === "bot/turn/terminal" || frame.t === "bot/confirm/request" || frame.t === "bot/confirm/closed") {
@@ -2771,6 +2821,8 @@ export class BotStore {
             streaming: { ...base, lastSeq: frame.seq, tools },
           };
         });
+        if (frame.toolName === "bot_resolve_execution_target" && frame.phase === "progress"
+          && this.snapshot.active?.streaming?.turnId === frame.turnId) void this.refreshRoutes();
         return;
       }
 
@@ -2788,7 +2840,8 @@ export class BotStore {
             ...a,
             pendingConfirmations: [
               ...a.pendingConfirmations,
-              { confirmation: frame.confirmation, submitting: false },
+              { confirmation: frame.confirmation, submitting: false,
+                ...(this.progressFor(frame.turnId).replacingConfirmId && isBotRouteApproval(frame.confirmation.toolName) && { routeChanged: true }) },
             ],
           };
         });
@@ -3271,7 +3324,15 @@ export class BotStore {
     const conn = this.connection;
     if (!active || !conn || !conn.isOpen()) return false;
     const entry = active.pendingConfirmations.find(c => c.confirmation.confirmId === confirmId);
-    if (!entry || entry.submitting) return false;
+    if (!entry || entry.submitting || (entry.routeChanged && decision.approved)) return false;
+    if (decision.approved && isBotRouteApproval(entry.confirmation.toolName)) {
+      const turnId = entry.confirmation.turnId;
+      const progress = this.turnProgress.get(turnId);
+      if (!this.foreground || (progress?.threadId && progress.threadId !== this.currentThreadId(conn))
+        || entry.confirmation.expiresAt <= this.now() || progress?.routeUncertain) return false;
+    }
+    if (entry.confirmation.toolName === "bot_dsh_personal" && (!supportsBotRouteOptions(conn.context)
+      || conn.context.personal !== true || !conn.context.negotiatedCaps.includes(BOT_CAP_PERSONAL))) return false;
     if (isBotDshWriteTool(entry.confirmation.toolName)) {
       const target = botDshApprovalTarget(entry.confirmation);
       if (!this.isCurrentDshConnection(conn.context) || !target || active.dshAccess?.context !== conn.context
@@ -5422,6 +5483,145 @@ export class BotStore {
       && this.isCurrentCapabilityConnection(BOT_CAP_DSH_DISPATCH);
   }
 
+  private cancelRoutes(): void {
+    this.routeRequest?.abort();
+    this.routeRequest = undefined;
+    clearTimeout(this.routeExpiry);
+    this.routeExpiry = undefined;
+  }
+
+  private routeConnection(): BotConnectionHandle | null {
+    const conn = this.connection;
+    const active = this.snapshot.active;
+    const turn = active?.streaming;
+    if (!conn || !turn || !this.foreground || active.offlineReadOnly || active.dshAccess?.hosts.size === 0
+      || !supportsBotRouteOptions(conn.context) || !this.isCurrentDshConnection(conn.context)
+      || turn.threadId !== this.currentThreadId(conn) || turn.threadId.startsWith("group:")) return null;
+    const spaces = this.spaces.getSnapshot();
+    if ((spaces.turnRoutes[turn.turnId] || spaces.threadRoutes[turn.threadId]) && !active.dshAccess?.hosts.size) return null;
+    return conn;
+  }
+
+  private clearRoutes(message?: string): void {
+    this.cancelRoutes();
+    this.updateActive(a => ({ ...a, routeChoice: null, ...(message && { lastError: message }) }));
+  }
+
+  private expireRoutes(conn: BotConnectionHandle, request: AbortController, expiresAt: number): void {
+    clearTimeout(this.routeExpiry);
+    this.routeExpiry = setTimeout(() => {
+      if (this.routeRequest === request) this.clearRoutes("目标选择已过期，请在原对话重新核对。");
+    }, Math.min(expiresAt, conn.context.leaseExpiresAt, conn.context.policyExpiresAt) - this.now());
+  }
+
+  private routeFailure(request: AbortController, error: unknown, selecting = false): void {
+    if (this.routeRequest !== request) return;
+    const code = error instanceof BotError ? error.code : null;
+    if (!this.routeConnection() || code === "permission/denied" || code === "capability/unavailable") this.clearRoutes();
+    else if (code === "dsh/target-changed") this.clearRoutes("目标或版本已变化，请在原对话重新核对。");
+    else this.clearRoutes(selecting ? "选择结果待核实，请查看原回合，勿重复提交。" : "暂时无法核对目标，请在原对话澄清。");
+  }
+
+  async refreshRoutes(): Promise<void> {
+    const conn = this.routeConnection();
+    const active = this.snapshot.active;
+    const turn = active?.streaming;
+    if (!conn || !turn || active.routeChoice?.busy || this.turnProgress.get(turn.turnId)?.routeUncertain) return;
+    const signalTool = turn.tools.find(tool => tool.toolName === "bot_resolve_execution_target" && tool.phase === "progress");
+    if (!signalTool) return;
+    const sourceMessageId = `user:${turn.turnId}`;
+    const text = active.messages.find(m => m.role === "user" && !m.truncated && (m.messageId === sourceMessageId
+      || (m.messageId === `local:${turn.requestId}` && active.inFlightRequest?.turnId === turn.turnId
+        && active.inFlightRequest.requestId === turn.requestId)))?.text;
+    if (!text) return;
+    this.cancelRoutes();
+    const request = this.routeRequest = new AbortController();
+    if (active.routeChoice) this.updateActive(a => ({ ...a, routeChoice: null }));
+    try {
+      const current = parseBotRouteCurrentResponse(await conn.rpc("bot/route/current",
+        { threadId: turn.threadId, sourceMessageId }, { signal: request.signal }));
+      if (request.signal.aborted || this.routeConnection() !== conn) return;
+      if (!current?.intentId || current.intentId !== signalTool.toolCallId || current.expiresAt <= this.now()) {
+        this.clearRoutes();
+        return;
+      }
+      const { intentId, revision, expiresAt } = current;
+      const selected = this.progressFor(turn.turnId).selectedRoute;
+      this.expireRoutes(conn, request, expiresAt);
+      await this.readRoutePage(conn, request, { sourceMessageId, text, intentId, revision, expiresAt, options: [], complete: false, busy: false,
+        ...(selected?.intentId === intentId && selected.revision === revision && { selectedOptionId: selected.optionId }) });
+    } catch (error) { this.routeFailure(request, error); }
+  }
+
+  async loadMoreRoutes(choice: BotRouteChoice): Promise<void> {
+    const conn = this.routeConnection();
+    const request = this.routeRequest;
+    if (!conn || !request || choice !== this.snapshot.active?.routeChoice || choice.busy || !choice.nextCursor
+      || choice.expiresAt <= this.now()) return;
+    this.updateActive(a => ({ ...a, routeChoice: { ...choice, busy: true } }));
+    await this.readRoutePage(conn, request, choice);
+  }
+
+  private async readRoutePage(conn: BotConnectionHandle, request: AbortController, choice: BotRouteChoice): Promise<void> {
+    const cursor = choice.nextCursor;
+    try {
+      const page = parseBotRouteListResponse(await conn.rpc("bot/route/list", {
+        threadId: this.currentThreadId(conn), intentId: choice.intentId, ...(cursor && { cursor }),
+      }, { signal: request.signal }));
+      if (request.signal.aborted || this.routeConnection() !== conn) return;
+      if (!page || page.revision !== choice.revision || page.expiresAt !== choice.expiresAt || page.expiresAt <= this.now()
+        || (cursor && page.nextCursor === cursor) || page.options.some(o => choice.options.some(old => old.optionId === o.optionId))) {
+        throw new BotError("dsh/target-changed");
+      }
+      this.updateActive(a => ({ ...a, routeChoice: { ...choice, ...page, busy: false, nextCursor: page.nextCursor,
+        options: [...choice.options, ...page.options] } }));
+    } catch (error) { this.routeFailure(request, error); }
+  }
+
+  private routeApproval(active: ActiveBotSessionSnapshot): BotConfirmationEntry | undefined {
+    if (!active.dshAccess || active.dshAccess.context !== active.context) return;
+    return active.pendingConfirmations.find(({ confirmation, routeChanged, submitting }) => !routeChanged && !submitting
+      && confirmation.turnId === active.streaming?.turnId && isBotRouteApproval(confirmation.toolName)
+      && confirmation.expiresAt > this.now() && active.dshAccess?.hosts.has(botDshApprovalTarget(confirmation)?.hostId ?? ""));
+  }
+
+  async selectRoute(choice: BotRouteChoice, optionId: string): Promise<void> {
+    const conn = this.routeConnection();
+    const request = this.routeRequest;
+    const active = this.snapshot.active;
+    if (!conn || !request || !active?.streaming || active.routeChoice !== choice || choice.busy || !choice.complete
+      || choice.expiresAt <= this.now() || choice.selectedOptionId === optionId
+      || !choice.options.some(option => option.optionId === optionId && option.available)) return;
+    const { threadId, turnId } = active.streaming;
+    const oldApproval = (entry: BotConfirmationEntry) => entry.confirmation.turnId === turnId
+      && isBotRouteApproval(entry.confirmation.toolName);
+    const previous = this.routeApproval(active);
+    if (choice.selectedOptionId ? !previous || !choice.canReselect : active.pendingConfirmations.some(oldApproval)) return;
+    if (previous) this.progressFor(turnId).replacingConfirmId = previous.confirmation.confirmId;
+    this.updateActive(a => ({ ...a, routeChoice: { ...choice, busy: true, selectedOptionId: undefined },
+      pendingConfirmations: a.pendingConfirmations.map(entry => oldApproval(entry) ? { ...entry, routeChanged: true } : entry) }));
+    try {
+      const operationId = `route_${b64urlEncode(await this.options.crypto.randomBytes(16))}`;
+      if (request.signal.aborted || this.routeConnection() !== conn || choice.expiresAt <= this.now()) return;
+      const progress = this.progressFor(turnId);
+      progress.routeUncertain = true;
+      const result = parseBotRouteSelectResponse(await conn.rpc("bot/route/select", {
+        threadId, intentId: choice.intentId, optionId, operationId, expectedRevision: choice.revision,
+      }, { signal: request.signal }));
+      if (request.signal.aborted || this.routeConnection() !== conn) return;
+      if (!result || result.intentId !== choice.intentId || result.revision <= choice.revision
+        || result.expiresAt <= this.now()) throw new BotError("dsh/result-unknown");
+      this.expireRoutes(conn, request, result.expiresAt);
+      progress.routeUncertain = false;
+      progress.selectedRoute = { intentId: choice.intentId, revision: result.revision, optionId };
+      const selected = { ...choice, busy: false, revision: result.revision, expiresAt: result.expiresAt, selectedOptionId: optionId,
+        canReselect: undefined, ...(previous && { error: "改选后原预览已失效，请等待新预览。若本轮结束仍未收到，请重新明确委托。" }) };
+      // The node invalidates outstanding page cursors on every revision change.
+      if (choice.nextCursor) await this.readRoutePage(conn, request, { ...selected, options: [], nextCursor: undefined });
+      else this.updateActive(a => ({ ...a, routeChoice: { ...selected, nextCursor: undefined } }));
+    } catch (error) { this.routeFailure(request, error, true); }
+  }
+
   personalContext(): BotContextV1 | null {
     const active = this.snapshot.active;
     const context = active?.context;
@@ -5452,6 +5652,7 @@ export class BotStore {
     if (!conn || !current()) throw new BotError("capability/unavailable");
     const input = parseBotDshConnectionRequest(request);
     if (!input) throw new BotError("protocol/args-invalid");
+    if (input.action === "toggle" && this.routeRequest) this.clearRoutes();
     const revision = ++this.dshViewRevision;
     let result: BotDshConnectionView | null;
     try {
@@ -5463,6 +5664,7 @@ export class BotStore {
       }
     } catch (error) {
       if (revision === this.dshViewRevision && this.connection === conn && (!signal?.aborted || input.action === "toggle")) {
+        if (this.routeRequest) this.clearRoutes();
         this.updateActive(a => ({ ...a, dshAccess: null }));
       }
       throw error;
@@ -5899,6 +6101,23 @@ export class BotStore {
     }
   }
 
+  async refreshPushThread(threadId: string, isCurrent: () => boolean): Promise<boolean> {
+    const conn = this.connection;
+    if (!conn || !this.foreground || !isCurrent()) return false;
+    if (!conn.context.negotiatedCaps.includes(BOT_CAP_THREADS)) {
+      return threadId === conn.context.threadId && threadId === this.currentThreadId(conn) && this.isCurrentAuthorizedConnection(conn)
+        && await this.refreshRecoveryHistory(conn) && this.foreground && isCurrent() && this.isCurrentAuthorizedConnection(conn);
+    }
+    const current = () => this.foreground && isCurrent() && this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn);
+    const before = this.currentThreadId(conn);
+    const threads = await this.refreshThreads();
+    if (!current() || before !== this.currentThreadId(conn) || !threads.some(t => t.threadId === threadId)) return false;
+    if (!(await (before === threadId ? this.refreshRecoveryHistory(conn) : this.selectThread(threadId)))) return false;
+    if (!current() || this.currentThreadId(conn) !== threadId) return false;
+    await this.coord.refresh();
+    return current() && this.currentThreadId(conn) === threadId;
+  }
+
   async selectThread(threadId: string, signal?: AbortSignal): Promise<boolean> {
     const active = this.snapshot.active;
     const conn = this.connection;
@@ -5943,7 +6162,7 @@ export class BotStore {
         { threadId, limit: 40, ...historyOrder(conn.context) },
         { signal },
       )) as BotHistoryPage;
-      if (signal?.aborted || this.connection !== conn) return false;
+      if (signal?.aborted || this.connection !== conn || (page.threadId !== undefined && page.threadId !== threadId)) return false;
       this.updateActive(a => {
         if (a.activeThreadId !== threadId) return a;
         return {
@@ -6079,7 +6298,7 @@ export class BotStore {
         throw new BotError("turn/cancelled", "Bot 连接已变更");
       }
       const parsed = parseBotThreadClearResponse(raw);
-      if (!parsed) throw new BotError("protocol/args-invalid", "清空上下文响应无效");
+      if (!parsed || parsed.thread.threadId !== targetId) throw new BotError("protocol/args-invalid", "清空上下文响应无效");
       this.threadStates.set(targetId, {
         messages: [],
         historyCursor: null,
@@ -6088,6 +6307,8 @@ export class BotStore {
       });
       const isTargetCurrentlyActive = (this.snapshot.active?.activeThreadId ?? conn.context.threadId) === targetId;
       if (isTargetCurrentlyActive) {
+        // Revoke the old binding before updateActive rebinds this same thread and socket.
+        this.coord.clear();
         this.bumpAllTaskEpochs();
       }
       this.updateActive(a => {

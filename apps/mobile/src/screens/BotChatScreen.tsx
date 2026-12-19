@@ -35,6 +35,7 @@ import {
   BOT_CAP_ATTACHMENTS,
   BOT_CAP_CHAT_FEATURES,
   BOT_CAP_MEMORY,
+  BOT_CAP_PERSONAL,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_RECENT_HISTORY,
   BOT_CAP_SCHEDULES,
@@ -78,12 +79,13 @@ import { ParagraphActions } from "../ui/codex/ParagraphActions.tsx";
 import { QuoteCards } from "../ui/codex/QuoteCards.tsx";
 import { decodeQuotes, encodeQuotes, hasQuote, type ChatQuote } from "../chat/quote-cards.ts";
 import { createEmptyBotTasksState } from "../store/bot-tasks.ts";
-import { botDshApprovalTarget, isBotDshTool, scopedDshHosts, scopedDshTasks } from "../store/bot-dsh-view.ts";
+import { botDshApprovalTarget, isBotDshTool, isBotRouteApproval, scopedDshHosts, scopedDshTasks } from "../store/bot-dsh-view.ts";
 import type { PlatformBusinessState } from "../store/platform-business.ts";
 import { resolveBotAppearance } from "../theme/bot-appearance.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
 import {
   supportsBotModelOptions,
+  supportsBotRouteOptions,
   supportsBotTaskFiles,
   supportsBotTaskInteractions,
   supportsBotTaskQueue,
@@ -96,11 +98,14 @@ import { BotReplyGroup } from "../ui/codex/BotReplyGroup.tsx";
 import { BotComputerModal } from "../ui/codex/BotComputerModal.tsx";
 import { BotComputerPreviewCard } from "../ui/codex/BotComputerPreviewCard.tsx";
 import { BotConfirmationCard } from "../ui/codex/BotConfirmationCard.tsx";
+import { BotCoordCard } from "../ui/codex/BotCoordCard.tsx";
+import { BotTaskPushSettings } from "../ui/codex/BotTaskPushSettings.tsx";
 import { BotMemoryCapsule } from "../ui/codex/BotMemoryCapsule.tsx";
 import { BotReplySources } from "../ui/codex/BotReplySources.tsx";
 import { BotSchedulesSheet } from "../ui/codex/BotSchedulesSheet.tsx";
 import { personalTargets } from "../store/personal-queue.ts";
 import { PersonalSessionSheet } from "../ui/codex/PersonalSessionSheet.tsx";
+import { BotRouteChoicePanel } from "../ui/codex/BotRouteChoicePanel.tsx";
 import { BotTaskDispatchPanel } from "../ui/codex/BotTaskDispatchPanel.tsx";
 import { knownTaskVersion } from "../store/bot-task-dispatch.ts";
 import { BotTaskCenterOverlay } from "../ui/codex/BotTaskCenterModal.tsx";
@@ -518,7 +523,10 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const dshContext = appForeground && canManageDsh ? active.context : null;
   const botHosts = dshContext && active?.dshAccess?.context === dshContext ? active.dshAccess.hosts : null;
   const dshThread = active?.activeThreadId ?? dshContext?.threadId ?? "";
-  const dshApproval = active?.pendingConfirmations.find(c => isBotDshTool(c.confirmation.toolName))?.confirmation;
+  const hasPersonalAccess = dshContext?.personal === true && dshContext.negotiatedCaps.includes(BOT_CAP_PERSONAL);
+  const canConfirmPersonal = hasPersonalAccess && supportsBotRouteOptions(dshContext);
+  const dshApproval = active?.pendingConfirmations.find(c => isBotDshTool(c.confirmation.toolName)
+    && (c.confirmation.toolName !== "bot_dsh_personal" || canConfirmPersonal))?.confirmation;
   const dshTurn = dshApproval?.turnId ?? active?.streaming?.turnId;
   const dshSpace = (dshTurn && spacesSnapshot.turnRoutes[dshTurn]?.spaceId) || botStore?.spaces.sendTarget(dshThread)
     || spacesSnapshot.threadRoutes[dshThread]?.spaceId;
@@ -527,13 +535,22 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const dshHosts = !dshSpace ? botHosts : spaceAccess && spaceAccess.context === dshContext && spaceAccess.source === botHosts
     && spaceAccess.space === dshSpace && spaceAccess.revision === spaceRevision ? spaceAccess.hosts : null;
   const dshAuthorized = !!dshHosts?.size;
+  const routeChoice = dshContext && active?.connectionState === "connected" && !active.offlineReadOnly
+    && (dshSpace ? dshAuthorized : botHosts?.size !== 0) ? active.routeChoice : null;
   const hasDshReceipt = useMemo(() => active?.messages.some(message => message.dshDispatches?.length
     && (dshSpace || !botStore?.spaces.messageRoute(message.messageId))), [active?.messages, botStore, dshSpace, spacesSnapshot.turnRoutes]);
   const needsDsh = detailsOpen || taskCenterRequested || !!active?.tasks.items.length || !!active?.tasks.summaryItems.length
-    || !!dshApproval
-    || active?.streaming?.tools.some(tool => isBotDshTool(tool.toolName)) || hasDshReceipt;
+    || !!dshApproval || !!(dshSpace && active?.routeChoice)
+    || active?.streaming?.tools.some(tool => tool.toolName !== "bot_resolve_execution_target" && isBotDshTool(tool.toolName)
+      && (tool.toolName !== "bot_dsh_personal" || hasPersonalAccess)) || hasDshReceipt;
+  const coordSnapshot = useSyncExternalStore(botStore?.coord?.subscribe ?? noSubscription, botStore?.coord?.getSnapshot ?? (() => null));
+  const coord = appForeground && !revoked && active && !dshSpace && coordSnapshot?.nodeId === nodeId && coordSnapshot.botId === botId
+    && coordSnapshot.threadId === (active.activeThreadId ?? active.context?.threadId) ? coordSnapshot : null;
+  const coordHosts = coord?.online ? dshHosts : active?.dshAccess?.context === active?.context ? active?.dshAccess?.hosts : null;
+  const coordPending = coord?.pending.filter(p => coordHosts?.has(p.preview.hostId) && !spacesSnapshot.turnRoutes[p.turnId]?.spaceId) ?? [];
+  const needsAccess = needsDsh || !!coord?.pending.length || !!coord?.goals.some(g => g.items.some(i => i.receipt));
   useEffect(() => {
-    if (!dshContext || !botStore || !needsDsh) return;
+    if (!dshContext || !botStore || !needsAccess) return;
     const controller = new AbortController();
     // The node's account-wide list probes hosts. Never use it for discovery inside a routed space.
     if (dshSpace) {
@@ -548,13 +565,14 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
       void botStore.dshConnection(dshContext, { action: "list" }, controller.signal).catch(() => {});
     }
     return () => controller.abort();
-  }, [botStore, dshContext, needsDsh, detailsOpen, dshSpace, spaceRevision, dshSpace ? botHosts : null, platformAccount, nodeId, botId, dshApproval?.confirmId]);
+  }, [botStore, dshContext, needsAccess, detailsOpen, dshSpace, spaceRevision, dshSpace ? botHosts : null, platformAccount, nodeId, botId, dshApproval?.confirmId]);
   const taskCenterOpen = dshAuthorized && taskCenterRequested;
   useEffect(() => { if (!dshAuthorized) setTaskCenterOpen(false); }, [dshAuthorized]);
   const visibleConfirmations = useMemo(() => (active?.pendingConfirmations ?? []).filter(entry =>
-    !isBotDshTool(entry.confirmation.toolName) || (dshHosts?.has(botDshApprovalTarget(entry.confirmation)?.hostId ?? "")
+    !isBotDshTool(entry.confirmation.toolName) || ((entry.confirmation.toolName !== "bot_dsh_personal" || canConfirmPersonal)
+      && dshHosts?.has(botDshApprovalTarget(entry.confirmation)?.hostId ?? "")
       && (spacesSnapshot.turnRoutes[entry.confirmation.turnId]?.spaceId ?? spacesSnapshot.threadRoutes[dshThread]?.spaceId) === dshSpace)),
-    [active?.pendingConfirmations, dshHosts, dshSpace, dshThread, spacesSnapshot.turnRoutes, spacesSnapshot.threadRoutes]);
+    [active?.pendingConfirmations, canConfirmPersonal, dshHosts, dshSpace, dshThread, spacesSnapshot.turnRoutes, spacesSnapshot.threadRoutes]);
   const canManageComputerSettings = canManageBotComputerSettings(active?.context, active?.computer, revoked);
   const canShowComputerEntry = shouldShowBotComputerEntry(active?.context, active?.computer, revoked);
   const computerCapsule = canShowComputerEntry
@@ -993,13 +1011,14 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   };
   const locatedMessages = useMemo(() => new Map(transcriptMessages.map(message => [message.messageId, message] as const)), [transcriptMessages]);
   const baseRows = useMemo(() => buildBotTranscriptRows({
+    ...(coord && { reports: coord.goals.flatMap(g => g.events), messageTimes: new Map(transcriptMessages.map(m => [m.messageId,m.createdAt])) }),
     messageIds: transcriptMessages.map(message => message.messageId),
     confirmationIds: visibleConfirmations.map(entry => entry.confirmation.confirmId),
     streaming: active?.streaming != null,
     reconnecting: isReconnecting,
     showRecovery: Boolean(recoveryRequest && !revoked && !recoveryInline),
     showTailHistory: !recentHistory && hasHistoryPage,
-  }), [transcriptMessages, isStreaming, hasHistoryPage, isReconnecting, recentHistory, recoveryInline, recoveryRequest, revoked, visibleConfirmations]);
+  }), [coord?.goals, transcriptMessages, isStreaming, hasHistoryPage, isReconnecting, recentHistory, recoveryInline, recoveryRequest, revoked, visibleConfirmations]);
   const stream = active?.streaming;
   const previousPlan = useRef<ReplyPlan | undefined>(undefined);
   const livePlan = useMemo(() => stream && replyScope ? planReply({ scope: JSON.stringify([replyScope.key, threadSpaceKey]),
@@ -1674,6 +1693,12 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     </View>
   ) : undefined;
   const renderTranscriptItem = ({ item, index }: { item: BotTranscriptRow; index: number }) => {
+    if (item.kind === "report" && item.report) return <View style={[styles.resumeNotice, { backgroundColor: colors.bgElevated, borderColor: colors.borderStrong }]}>
+      <Text style={text(fonts.small, { color: colors.text, flex: 1 })}>
+        {item.report.kind === "milestone" ? "阶段成果" : item.report.kind === "failure" ? "任务异常" : "任务结果"}
+        {` · ${new Date(item.report.occurredAt).toLocaleString()}\n${item.report.summary ?? "请在跟进卡中核实"}`}
+      </Text>
+    </View>;
     if (item.kind === "history") return <View>{historyControl}</View>;
     if (item.kind === "recovery") return recoveryNotice ?? <View />;
     if (item.kind === "reconnecting") {
@@ -1693,6 +1718,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         <BotConfirmationCard
           focusPulse={index === 0 ? focusPulse : 0}
           confirmation={entry.confirmation}
+          routeChanged={entry.routeChanged}
           answerable={isConnected && !offlineReadOnly && !revoked}
           busy={entry.submitting}
           error={entry.error}
@@ -1795,15 +1821,15 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         {dshAuthorized && (!botStore.spaces.messageRoute(msg.messageId) || botStore.spaces.messageRoute(msg.messageId)?.spaceId === dshSpace)
           ? msg.dshDispatches?.filter(receipt => dshHosts?.has(receipt.hostId)).map((receipt, index) => (
           <Pressable key={`${receipt.hostId}:${receipt.sessionId}:${index}`} accessibilityRole="button"
-            accessibilityLabel={`在工作台打开 ${receipt.hostName} 的会话`}
+            accessibilityLabel={`在工作台打开关联会话，${receipt.hostName}，${receipt.workspaceName}，尾号 ${receipt.sessionId.slice(-8)}`}
             onPress={() => { Keyboard.dismiss(); onOpenDshReceipt(receipt); }}
             style={({ pressed }) => [styles.receiptCard, { backgroundColor: colors.bgElevated,
               borderColor: colors.border, opacity: pressed ? 0.75 : 1 }]}>
             <LaptopIcon size={16} color={colors.textSecondary} />
             <View style={{ flex: 1, gap: 2 }}>
-              <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>在工作台打开会话</Text>
+              <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>关联会话 · 在工作台打开</Text>
               <Hint>{receipt.hostName} · {receipt.workspaceName}</Hint>
-              <Text style={text(fonts.tiny, { color: colors.textSecondary })}>{receipt.sessionId}</Text>
+              <Text style={text(fonts.tiny, { color: colors.textSecondary })}>会话尾号 {receipt.sessionId.slice(-8)}</Text>
             </View>
             <ChevronRightIcon size={11} color={colors.textTertiary} />
           </Pressable>
@@ -2179,6 +2205,14 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         </Pressable>
       ) : null}
 
+      {coord && <BotCoordCard key={JSON.stringify([nodeId, botId, coord.threadId, active?.connectionSerial])}
+        store={botStore.coord} snapshot={coord} pending={coordPending} bottomInset={insets.bottom}
+        onOpen={receipt => { if (isConnected && dshAuthorized && dshHosts?.has(receipt.hostId)) onOpenDshReceipt(receipt); }}
+        hosts={dshAuthorized ? dshHosts : null} />}
+      {routeChoice && <BotRouteChoicePanel key={routeChoice.intentId} store={botStore} choice={routeChoice}
+        approvalVisible={visibleConfirmations.some(entry => entry.confirmation.turnId === active?.streaming?.turnId
+          && isBotRouteApproval(entry.confirmation.toolName) && !entry.routeChanged && !entry.submitting
+          && entry.confirmation.expiresAt > Date.now())} />}
       {personalContext && queueTargets.length > 0 && <ActionButton label={`接续会话 · ${queueTargets.length}`}
         size="sm" style={{ marginHorizontal: metrics.space.lg, marginVertical: metrics.space.xs }} onPress={() => { Keyboard.dismiss(); setQueueContext(personalContext); }} />}
       {canShowTasksMenu && taskSummaryBar.visible ? (
@@ -2275,7 +2309,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
           onChange={editText}
           onSend={() => void handleSend()}
           onStop={isStreaming ? () => { paint?.flush(); void botStore.cancelActiveTurn("user_cancelled"); } : undefined}
-          stopLabel="停止生成"
+          stopLabel="停止 Bot 回复"
           onAttachments={
             supportsAttachments
               ? () => {
@@ -2329,7 +2363,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
                   : hasUnknownTurn
                     ? "上一条消息的发送状态待确认"
                     : isStreaming
-                      ? "正在回复，点右侧红色按钮可停止…"
+                      ? "正在回复，右侧按钮仅停止 Bot 回复…"
                       : `给 ${title} 发消息…`
           }
           disabled={composerDisabled}
@@ -2820,6 +2854,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
                   {hasDeviceSettings ? <SettingsRow icon={ConnectorsIcon} title="应用与设备" onPress={() => setFallbackDetailsPage("devices")} /> : null}
                 </SettingsGroup>
               ) : null}
+              <BotTaskPushSettings />
               <SettingsGroup title="通用">
                 {workbenchToggle ? <SettingsRow icon={LaptopIcon} title="在工作台显示" toggle={workbenchToggle} onPress={workbenchToggle.onToggle} /> : null}
                 <SettingsRow icon={GearIcon} title="更多设置" onPress={() => setFallbackDetailsPage("more")} />

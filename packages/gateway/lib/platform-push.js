@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { PLATFORM_CLOCK_TOLERANCE_MS, platformCanonicalJson, PUSH_AUTHORIZATION_LIFETIME_MS, PUSH_CAPABILITY, PUSH_EVENT_LIFETIME_MS, PUSH_HOST_PRESENCE_MS, PUSH_KINDS, PUSH_MAX_RECIPIENTS, } from '@dsh-mobile/protocol';
+import { BOT_TASK_PUSH_KINDS, PLATFORM_CLOCK_TOLERANCE_MS, platformCanonicalJson, PUSH_AUTHORIZATION_LIFETIME_MS, PUSH_CAPABILITY, PUSH_EVENT_LIFETIME_MS, PUSH_HOST_PRESENCE_MS, PUSH_KINDS, PUSH_MAX_RECIPIENTS, } from '@dsh-mobile/protocol';
 import { PlatformHttpError, requirePlatform, sha256 } from "./platform-common.js";
 import { PlatformWebhook } from "./platform-webhook.js";
 const MAX_CHANNELS = 4_096;
@@ -118,7 +118,14 @@ export class PlatformPush {
       ORDER BY l.rowid DESC LIMIT 1`, deviceId, keyFingerprint);
         return row?.login_session_id;
     }
+    clearTaskSubscriptions(registrationId) {
+        // Task kinds require fresh opt-in on each generation, including a change of login.
+        this.run(`DELETE FROM platform_bot_push_subscriptions WHERE registration_id=? AND kind IN (${BOT_TASK_PUSH_KINDS.map(() => '?').join(',')})`, registrationId, ...BOT_TASK_PUSH_KINDS);
+    }
     invalidateChannel(channel) {
+        this.clearTaskSubscriptions(channel.registration_id);
+        this.run(`UPDATE platform_bot_push_deliveries SET state='invalidated',claim_until=NULL,attempt_id=NULL
+      WHERE registration_id=? AND login_id=? AND generation=? AND state<>'invalidated'`, channel.registration_id, channel.login_id, channel.generation);
         this.run(`UPDATE platform_push_deliveries SET state='invalidated',claim_until=NULL,attempt_id=NULL
       WHERE registration_id=? AND login_id=? AND generation=? AND state<>'invalidated'`, channel.registration_id, channel.login_id, channel.generation);
     }
@@ -153,8 +160,10 @@ export class PlatformPush {
                     this.retireChannel(found);
                 }
             }
-            if (!previous)
+            if (!previous) {
                 this.room('channels', MAX_CHANNELS);
+                this.clearTaskSubscriptions(identity.registrationId);
+            }
             if (previous && (!sameLogin || input.channelGeneration > previous.generation || !active))
                 this.invalidateChannel(previous);
             if (previous && !sameLogin)

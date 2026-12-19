@@ -29,10 +29,16 @@ export const BOT_PUSH_EVENT_LIFETIME_MS = 600_000 as const;
 // Bot Push & Webhook event contracts (isolated from DSH pd_ / pe_ / ps_)
 // ---------------------------------------------------------------------------
 
+export const BOT_TASK_PUSH_KINDS = ["bot/task-milestone", "bot/task-attention", "bot/task-result"] as const;
+export type BotTaskPushKind = (typeof BOT_TASK_PUSH_KINDS)[number];
+export const isBotTaskPushKind = (v: unknown): v is BotTaskPushKind =>
+  BOT_TASK_PUSH_KINDS.some(kind => kind === v);
+
 export const BOT_PUSH_KINDS = [
   "bot/turn-ended",
   "bot/confirm-request",
   "bot/schedule-fired",
+  ...BOT_TASK_PUSH_KINDS,
 ] as const;
 
 export type BotPushKind = (typeof BOT_PUSH_KINDS)[number];
@@ -114,6 +120,35 @@ export interface BotPushRevokeRequest {
 
 export type BotPushEventRequest = BotPushPublishRequest | BotPushRevokeRequest;
 
+/** Read-only, node-authenticated probe on the events path. Never sends new kinds to legacy gateways. */
+export interface BotTaskPushCapabilitiesRequest {
+  readonly schemaVersion: 1;
+  readonly action: "capabilities";
+  readonly botId: string;
+  readonly accountId: string;
+  readonly policyRevision: number;
+}
+
+export interface BotTaskPushCapabilitiesResponse {
+  readonly schemaVersion: 1;
+  readonly action: "capabilities";
+  readonly kinds: readonly BotTaskPushKind[];
+}
+
+export function parseBotTaskPushCapabilitiesRequest(value: unknown): BotTaskPushCapabilitiesRequest | null {
+  return platformParseData<BotTaskPushCapabilitiesRequest>(value, v => platformExact(v, {
+    schemaVersion: literal(1), action: literal("capabilities"), botId: isBotId,
+    accountId: isAccountId, policyRevision: positiveInt,
+  }));
+}
+
+export function parseBotTaskPushCapabilitiesResponse(value: unknown): BotTaskPushCapabilitiesResponse | null {
+  return platformParseData<BotTaskPushCapabilitiesResponse>(value, v => platformExact(v, {
+    schemaVersion: literal(1), action: literal("capabilities"),
+    kinds: checkArray<string>(isBotTaskPushKind, k => k, BOT_TASK_PUSH_KINDS.length),
+  }));
+}
+
 export type BotPushEventResponse = {
   readonly schemaVersion: 1;
   readonly eventId: string;
@@ -151,6 +186,7 @@ export interface BotPushPreferencesResponse {
 
 export interface BotPushStatusRequest {
   readonly schemaVersion: 1;
+  readonly taskPush?: true;
   readonly registrationId: string;
   readonly nodeId: string;
   readonly botId: string;
@@ -158,6 +194,7 @@ export interface BotPushStatusRequest {
 
 export type BotPushStatusResponse = {
   readonly schemaVersion: 1;
+  readonly taskPush?: true;
   readonly nodeAvailable: boolean;
 } & (
   | { readonly channelGeneration: null; readonly channelActive: false; readonly channelState: "missing" }
@@ -298,6 +335,7 @@ export function parseBotPushPreferencesResponse(value: unknown): BotPushPreferen
 export function parseBotPushStatusRequest(value: unknown): BotPushStatusRequest | null {
   return platformParseData<BotPushStatusRequest>(value, v =>
     platformExact(v, {
+      ...(isPlainRecord(v) && Object.hasOwn(v, "taskPush") ? { taskPush: literal(true) } : {}),
       schemaVersion: literal(1),
       registrationId: isRegistrationId,
       nodeId: isBotNodeId,
@@ -307,9 +345,12 @@ export function parseBotPushStatusRequest(value: unknown): BotPushStatusRequest 
 }
 
 export function parseBotPushStatusResponse(value: unknown): BotPushStatusResponse | null {
-  const base = { schemaVersion: literal(1), nodeAvailable: checkBool };
-  return platformParseData<BotPushStatusResponse>(value, v =>
-    platformExact(v, {
+  return platformParseData<BotPushStatusResponse>(value, v => {
+    const base = {
+      schemaVersion: literal(1), nodeAvailable: checkBool,
+      ...(isPlainRecord(v) && Object.hasOwn(v, "taskPush") ? { taskPush: literal(true) } : {}),
+    };
+    return platformExact(v, {
       ...base,
       channelGeneration: x => x === null,
       channelActive: literal(false),
@@ -326,8 +367,8 @@ export function parseBotPushStatusResponse(value: unknown): BotPushStatusRespons
       channelGeneration: positiveInt,
       channelActive: literal(false),
       channelState: oneOf(["retired", "invalid-token"]),
-    }),
-  );
+    });
+  });
 }
 
 export function parseBotPushResolveRequest(value: unknown): BotPushResolveRequest | null {

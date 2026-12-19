@@ -11,10 +11,13 @@ export const BOT_PUSH_EVENT_LIFETIME_MS = 600_000;
 // ---------------------------------------------------------------------------
 // Bot Push & Webhook event contracts (isolated from DSH pd_ / pe_ / ps_)
 // ---------------------------------------------------------------------------
+export const BOT_TASK_PUSH_KINDS = ["bot/task-milestone", "bot/task-attention", "bot/task-result"];
+export const isBotTaskPushKind = (v) => BOT_TASK_PUSH_KINDS.some(kind => kind === v);
 export const BOT_PUSH_KINDS = [
     "bot/turn-ended",
     "bot/confirm-request",
     "bot/schedule-fired",
+    ...BOT_TASK_PUSH_KINDS,
 ];
 export const isBotPushEventId = (v) => typeof v === "string" && /^bpe_[0-9a-f]{64}$/.test(v);
 export const isBotPushDeliveryId = (v) => typeof v === "string" && v.startsWith("bpd_") && isPlatformBase64url(v.slice(4), 24);
@@ -38,6 +41,18 @@ export function botPushEventIdentityBytes(nodeId, botId, kind, threadId, source)
 }
 export function makeBotPushEventId(nodeId, botId, kind, threadId, source, sha256Hex) {
     return `bpe_${sha256Hex(botPushEventIdentityBytes(nodeId, botId, kind, threadId, source))}`;
+}
+export function parseBotTaskPushCapabilitiesRequest(value) {
+    return platformParseData(value, v => platformExact(v, {
+        schemaVersion: literal(1), action: literal("capabilities"), botId: isBotId,
+        accountId: isAccountId, policyRevision: positiveInt,
+    }));
+}
+export function parseBotTaskPushCapabilitiesResponse(value) {
+    return platformParseData(value, v => platformExact(v, {
+        schemaVersion: literal(1), action: literal("capabilities"),
+        kinds: checkArray(isBotTaskPushKind, k => k, BOT_TASK_PUSH_KINDS.length),
+    }));
 }
 const checkDecimalPositive = v => typeof v === "string" && /^[1-9][0-9]{0,15}$/.test(v) && positiveInt(Number(v));
 const checkBool = v => typeof v === "boolean";
@@ -124,6 +139,7 @@ export function parseBotPushPreferencesResponse(value) {
 }
 export function parseBotPushStatusRequest(value) {
     return platformParseData(value, v => platformExact(v, {
+        ...(isPlainRecord(v) && Object.hasOwn(v, "taskPush") ? { taskPush: literal(true) } : {}),
         schemaVersion: literal(1),
         registrationId: isRegistrationId,
         nodeId: isBotNodeId,
@@ -131,25 +147,30 @@ export function parseBotPushStatusRequest(value) {
     }));
 }
 export function parseBotPushStatusResponse(value) {
-    const base = { schemaVersion: literal(1), nodeAvailable: checkBool };
-    return platformParseData(value, v => platformExact(v, {
-        ...base,
-        channelGeneration: x => x === null,
-        channelActive: literal(false),
-        channelState: literal("missing"),
-    }) ||
-        platformExact(v, {
+    return platformParseData(value, v => {
+        const base = {
+            schemaVersion: literal(1), nodeAvailable: checkBool,
+            ...(isPlainRecord(v) && Object.hasOwn(v, "taskPush") ? { taskPush: literal(true) } : {}),
+        };
+        return platformExact(v, {
             ...base,
-            channelGeneration: positiveInt,
-            channelActive: literal(true),
-            channelState: literal("active"),
-        }) ||
-        platformExact(v, {
-            ...base,
-            channelGeneration: positiveInt,
+            channelGeneration: x => x === null,
             channelActive: literal(false),
-            channelState: oneOf(["retired", "invalid-token"]),
-        }));
+            channelState: literal("missing"),
+        }) ||
+            platformExact(v, {
+                ...base,
+                channelGeneration: positiveInt,
+                channelActive: literal(true),
+                channelState: literal("active"),
+            }) ||
+            platformExact(v, {
+                ...base,
+                channelGeneration: positiveInt,
+                channelActive: literal(false),
+                channelState: oneOf(["retired", "invalid-token"]),
+            });
+    });
 }
 export function parseBotPushResolveRequest(value) {
     return platformParseData(value, v => platformExact(v, {

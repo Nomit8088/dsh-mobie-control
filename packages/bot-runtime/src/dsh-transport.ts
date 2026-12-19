@@ -6,11 +6,12 @@ import { isIP, type Socket } from "node:net";
 import { connect as connectTls, type ConnectionOptions, type TLSSocket } from "node:tls";
 import { WebSocket, WebSocketServer } from "ws";
 import {
-  BOT_DSH_PATH, BOT_TASK_PATH, parseBotTaskEndpoint, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES,
+  BOT_DSH_PATH, BOT_DSH_OBSERVE, BOT_DSH_OBSERVE_HEADER, BOT_TASK_PATH, parseBotTaskEndpoint, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES,
   isPlatformBase64url, isTailnetHost, parseBotDshEndpoint,
 } from "@dsh-mobile/protocol";
 
 export interface DshSocket {
+  readonly observeAdvertised?: boolean;
   send(text: string): void;
   /** Read the next text message. Only one read may be pending. An aborted read closes the socket. */
   next(signal: AbortSignal): Promise<string>;
@@ -158,6 +159,7 @@ function verifyPeerPin(socket: TLSSocket, expectedPin: string): void {
 }
 
 class TextWebSocket implements DshSocket {
+  observeAdvertised = false;
   readonly #ws: WebSocket;
   readonly #closed = new AbortController();
   readonly #queue: { text: string; bytes: number }[] = [];
@@ -297,6 +299,10 @@ export async function openDirectDshSocket(
     // Node uses this socket directly, without an HTTPS Agent or a second connection.
     const ws = new WebSocket(url, { ...WS_LIMITS, createConnection: () => socket, followRedirects: false });
     channel = new TextWebSocket(ws);
+    const direct = channel;
+    ws.once('upgrade', response => {
+      direct.observeAdvertised = !target.taskVersion && response.headers[BOT_DSH_OBSERVE_HEADER] === BOT_DSH_OBSERVE;
+    });
     channel.own(signal);
     await waitForConnection(ws, "open", deadline.signal);
     deadline.check();

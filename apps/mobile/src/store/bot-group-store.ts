@@ -1192,6 +1192,7 @@ export class BotGroupStore {
     const turn = chain?.activeTurn;
     const confirmation = turn?.confirmations.find(item => item.confirmId === confirmId);
     if (!chain || !turn || !confirmation || active.confirming || confirmation.expiresAt <= (this.options.now?.() ?? Date.now())) return;
+    if (confirmation.toolName === "bot_dsh_personal") throw new BotError("permission/denied");
     if (isBotDshWriteTool(confirmation.toolName) && (!this.canShowDshActivity(target, botDshApprovalTarget(confirmation)?.hostId ?? "")
       || (decision.approved && decision.grantScope === "turn"))) throw new BotError("permission/denied");
     this.updateActive({ confirming: confirmId, error: null });

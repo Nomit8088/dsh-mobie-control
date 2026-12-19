@@ -667,6 +667,13 @@ export function validateBotRuntimeConfig(config) {
         || (dsh.mode !== undefined && dsh.mode !== "direct" && dsh.mode !== "relay"))) {
         throw new BotError("protocol/args-invalid", "dshDispatch requires an enabled flag and a direct or relay mode");
     }
+    for (const flag of ["pendingDispatch", "coordView", "taskPush"]) {
+        if (dsh?.[flag] !== undefined && typeof dsh[flag] !== "boolean")
+            throw new BotError("protocol/args-invalid", `dshDispatch.${flag} must be a boolean`);
+    }
+    if (dsh?.executionTargets !== undefined && typeof dsh.executionTargets !== "boolean") {
+        throw new BotError("protocol/args-invalid", "dshDispatch.executionTargets must be a boolean");
+    }
     if (dsh?.taskWrites !== undefined && typeof dsh.taskWrites !== "boolean") {
         throw new BotError("protocol/args-invalid", "dshDispatch.taskWrites must be a boolean");
     }

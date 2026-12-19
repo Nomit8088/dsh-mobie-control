@@ -42,6 +42,8 @@ internal class CetusPushNotifications private constructor(private val context: C
       else -> "tokenPending"
     }
     return mapOf("status" to status,
+      "taskPush" to true,
+      "milestoneStatus" to if (provider == "available") notificationStatus(MILESTONE_CHANNEL) else "unsupported",
       "notificationStatus" to if (provider == "unsupported" || provider == "notConfigured") "unsupported" else notificationStatus(),
       "backgroundRestricted" to (Build.VERSION.SDK_INT >= 28 && context.getSystemService(ActivityManager::class.java).isBackgroundRestricted),
       "scopeKey" to scope?.scopeKey, "token" to token?.takeIf { status == "ready" },
@@ -240,7 +242,10 @@ internal class CetusPushNotifications private constructor(private val context: C
     val envelope = CetusPushPolicy.envelope(data) ?: return
     val (scope, now) = checkedScope(current) ?: return
     val hostId = CetusPushPolicy.eligibleHost(envelope, now, scope.absoluteExpiresAt, current.activeGeneration, current.preferences) ?: return
-    if (CetusPushProvider.status(context) != "available" || notificationStatus() != "enabled" ||
+    val kind = current.preferences[hostId]?.kindFor(envelope.subscriptionId) ?: return
+    val silent = kind == CetusPushPolicy.MILESTONE
+    val channel = if (silent) MILESTONE_CHANNEL else CHANNEL_ID
+    if (CetusPushProvider.status(context) != "available" || notificationStatus(channel) != "enabled" ||
       envelope.deliveryId in current.opens) return
     val key = CetusPushPolicy.dedupKey(scope.scopeKey, hostId, envelope.eventId)
     val seen = CetusPushPolicy.claim(current.seen, key, now) ?: return
@@ -251,7 +256,8 @@ internal class CetusPushNotifications private constructor(private val context: C
     click.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
     click.data = Uri.Builder().scheme("dshmobile").authority(OPEN_AUTHORITY).appendPath(open.token).build()
     val intent = PendingIntent.getActivity(context, 0, click, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_ONE_SHOT)
-    val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+    val notification = NotificationCompat.Builder(context, channel)
+      .setSilent(silent)
       .setSmallIcon(android.R.drawable.ic_dialog_info)
       .setContentTitle("Cetus 有新提醒")
       .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
@@ -327,6 +333,17 @@ internal class CetusPushNotifications private constructor(private val context: C
     }
   }
 
+  @Synchronized fun matchesBotOpen(scopeKey: String, deliveryId: String, nodeId: String, botId: String, kind: String, eventId: String): Boolean {
+    val current = state ?: return false
+    val (scope, now) = checkedScope(current) ?: return false
+    val open = current.opens[deliveryId] ?: return false
+    return scope.scopeKey == scopeKey && open.tapped && validOpen(current, open, now) &&
+      CetusPushPolicy.isBotDelivery(deliveryId) && CetusPushPolicy.botEventId.matches(eventId) &&
+      CetusPushPolicy.parseBotTargetKey(open.hostId) == (nodeId to botId) &&
+      current.preferences[open.hostId]?.kindFor(open.subscriptionId) == kind &&
+      open.eventKey == CetusPushPolicy.dedupKey(scopeKey, open.hostId, eventId)
+  }
+
   @Synchronized fun ackOpen(deliveryId: String): Boolean {
     val current = state ?: return false
     if (current.opens[deliveryId]?.tapped != true) return false
@@ -355,13 +372,16 @@ internal class CetusPushNotifications private constructor(private val context: C
       persisted.optLong("absoluteExpiresAt") == scope.absoluteExpiresAt
   }.getOrDefault(false)
 
-  private fun notificationStatus(): String = when {
+  private fun notificationStatus(channel: String = CHANNEL_ID): String = when {
     Build.VERSION.SDK_INT < 26 -> "unsupported"
     !NotificationManagerCompat.from(context).areNotificationsEnabled() -> "appNotificationsDisabled"
     else -> {
-      if (manager.getNotificationChannel(CHANNEL_ID) == null) manager.createNotificationChannel(
-        NotificationChannel(CHANNEL_ID, "独立推送", NotificationManager.IMPORTANCE_DEFAULT))
-      if ((manager.getNotificationChannel(CHANNEL_ID)?.importance ?: NotificationManager.IMPORTANCE_NONE) == NotificationManager.IMPORTANCE_NONE)
+      if (manager.getNotificationChannel(channel) == null) manager.createNotificationChannel(
+        if (channel == MILESTONE_CHANNEL) NotificationChannel(channel, "Bot 阶段进展", NotificationManager.IMPORTANCE_LOW).apply {
+          setSound(null, null)
+          enableVibration(false)
+        } else NotificationChannel(channel, "独立推送", NotificationManager.IMPORTANCE_DEFAULT))
+      if ((manager.getNotificationChannel(channel)?.importance ?: NotificationManager.IMPORTANCE_NONE) == NotificationManager.IMPORTANCE_NONE)
         "channelDisabled" else "enabled"
     }
   }
@@ -382,6 +402,7 @@ internal class CetusPushNotifications private constructor(private val context: C
     const val STATE_CHANGED = "onPushStateChanged"
     const val OPENED = "onPushOpen"
     private const val CHANNEL_ID = "cetus_push"
+    private const val MILESTONE_CHANNEL = "cetus_bot_milestone"
     private const val OPEN_AUTHORITY = "push-open"
     private const val NOTIFICATION_ID = 6846
     @Volatile private var instance: CetusPushNotifications? = null

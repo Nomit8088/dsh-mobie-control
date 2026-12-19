@@ -90,6 +90,7 @@ async function listener(t, f, callbacks) {
   const { material: tls } = await generateTlsMaterial("Fixture", ["100.64.0.1"]);
   const sockets = new Set();
   const botDshTransport = new BotDshTransport({
+    allowObserve: callbacks.allowObserve,
     admission: f.plane.admission, available: () => f.plane.businessAvailable,
     createHandshake: () => f.plane.createBotDshHandshake(callbacks.tasks), maxFrameBytes: 1024 * 1024,
     onRequest: callbacks.onRequest, onClose: callbacks.onClose ?? (() => {}),
@@ -119,6 +120,7 @@ async function listener(t, f, callbacks) {
       },
     });
     sockets.add(socket);
+    socket.once('upgrade', response => { socket.advertised = response.headers['x-cetus-observe']; });
     socket.once("close", () => sockets.delete(socket));
     await once(socket, "open");
     return socket;

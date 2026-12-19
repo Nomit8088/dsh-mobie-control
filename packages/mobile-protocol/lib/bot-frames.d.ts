@@ -172,10 +172,12 @@ export interface BotDeliverableReadArgs {
     readonly offset?: number;
     readonly length?: number;
 }
+import { type BotRouteRpcArgsMap } from "./bot-route.ts";
+import { type BotCoordChanged, type BotCoordRpcArgsMap } from "./bot-coord.ts";
 import { type BotSpaceRpcArgsMap, type BotTurnSpaceRoute } from "./bot-spaces.ts";
 import { type BotKnowledgeRpcArgsMap } from "./bot-knowledge.ts";
 import { type TaskRpcArgsMap } from "./bot-tasks.ts";
-export interface BotRpcArgsMap extends BotGroupRpcArgsMap, TaskRpcArgsMap, BotSpaceRpcArgsMap, BotKnowledgeRpcArgsMap {
+export interface BotRpcArgsMap extends BotGroupRpcArgsMap, TaskRpcArgsMap, BotRouteRpcArgsMap, BotCoordRpcArgsMap, BotSpaceRpcArgsMap, BotKnowledgeRpcArgsMap {
     "bot/turn/send": BotTurnSendArgs;
     "bot/turn/cancel": BotTurnCancelArgs;
     "bot/turn/subscribe": BotTurnSubscribeArgs;
@@ -326,7 +328,7 @@ export interface BotAccessRevokedFrame {
     readonly authEpoch?: BotAuthEpoch;
     readonly at: number;
 }
-export type BotPushFrame = BotTurnStartedFrame | BotTurnDeltaFrame | BotToolProgressFrame | BotConfirmRequestFrame | BotConfirmClosedFrame | BotTurnTerminalFrame | BotAccessRevokedFrame | BotComputerStateFrame | BotGroupPushFrame;
+export type BotPushFrame = BotCoordChanged | BotTurnStartedFrame | BotTurnDeltaFrame | BotToolProgressFrame | BotConfirmRequestFrame | BotConfirmClosedFrame | BotTurnTerminalFrame | BotAccessRevokedFrame | BotComputerStateFrame | BotGroupPushFrame;
 export type BotClientFrame = BotOfferFrame | BotHelloFrame | BotReqFrame | BotPingFrame | BotByeFrame;
 export type BotServerFrame = BotChallengeFrame | BotAcceptedFrame | BotRejectedFrame | BotResFrame | BotPushFrame | BotPongFrame | BotByeFrame | BotErrorFrame;
 export declare function computeBotOfferDigest(offer: BotOfferFrame, sha256Hex: BotSha256Hex): string;

@@ -6,6 +6,10 @@
 
 时间线留言使用操作 ID 标识讨论，按需通过主会话 `prompt` 通知智能体。测试要分开模拟保存成功、通知未知和请求生效。Team 写入后读取宿主值。[子代理投递](../../packages/dsh-mobile-bridge/src/activity.ts)使用 `prompt` 的用户身份和 `steer` 投递，需验证跨树、归档祖先、不可接续、重复请求和授权撤销。回执未知时核对宿主记录，禁止自动重发。
 
+## 普通派发只读观察
+
+[观察适配器](../../packages/dsh-mobile-bridge/src/dispatch-observation.ts)在发送前将原 RPC、授权范围摘要、会话、内容摘要和起始位置登记到 `dispatch-observation.sqlite`。查证需稳定事件快照，核对原消息与轮次，结束时确认保存成功。无法证明时退回静态回执。用 `node --test packages/dsh-mobile-bridge/test/p4-observe.test.mjs` 验证跨主体和迟到请求。
+
 ## 会话模型目录
 
 Bridge 优先使用 `modelController.catalog()`，仅在该方法缺失时使用旧版 `sessionController.modelCatalog()`。独立目录为空或读取失败时禁用模型切换，预设和权限目录仍独立加载。切换模型仍通过 `sessionController.selectModel()` 执行。

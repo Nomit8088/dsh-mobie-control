@@ -10,9 +10,11 @@ export const PLATFORM_APP_BOT_DSH_GRANTS_PATH = "/api/v1/app/bot-dsh/grants";
 export const PLATFORM_BOT_NODE_DSH_LEASES_PATH = "/api/v1/bot-nodes/dsh-leases";
 export const BOT_DSH_MAX_HOSTS = 256;
 export const BOT_DSH_MAX_RECEIPTS_PER_TURN = 8;
+export const BOT_DSH_OBSERVE = 'coord/observe-v1';
+export const BOT_DSH_OBSERVE_HEADER = 'x-cetus-observe';
 export const BOT_DSH_METHODS = [
     "workspace/list", "session/list", "session/list/page", "session/search", "session/history",
-    "session/activity", "session/settings/get", "pending/snapshot", "session/create", "session/send", "session/stop", "personal/control",
+    "session/activity", "session/settings/get", "pending/snapshot", "session/create", "session/send", "session/stop", "personal/control", "coord/observe",
 ];
 const version = (v) => v === 1;
 const positive = (v) => platformInteger(v) && v > 0;
@@ -63,8 +65,27 @@ export function parseBotDshSignedLease(v) {
     const lease = parsePlatformSigned(v);
     return lease?.purpose === "bot-dsh-lease" ? lease : null;
 }
-export const parseBotDshOffer = (v) => platformParseData(v, value => platformExact(value, {
-    t: t => t === "platform/bot-offer", schemaVersion: version, lease: l => parseBotDshSignedLease(l) !== null, connectionNonce: nonce,
+const digest = (v) => typeof v === 'string' && /^[a-f0-9]{64}$/u.test(v);
+const observeCapability = (v) => v === BOT_DSH_OBSERVE;
+const offerFields = {
+    t: (t) => t === "platform/bot-offer", schemaVersion: version, lease: (l) => parseBotDshSignedLease(l) !== null, connectionNonce: nonce,
+};
+export const parseBotDshOffer = (v) => platformParseData(v, value => platformExact(value, offerFields)
+    || platformExact(value, { ...offerFields, observe: o => platformExact(o, { capability: observeCapability, scopeDigest: digest }) }));
+export function isBotDshAccepted(v, observe) {
+    const fields = { t: (t) => t === 'platform/bot-accepted', schemaVersion: version };
+    return platformExact(v, observe ? { ...fields, observe: observeCapability } : fields);
+}
+const dispatchId = (v) => typeof v === 'string' && /^bot_[a-f0-9]{32}$/u.test(v);
+export const parseDshObserveRequest = (v) => platformParseData(v, value => platformExact(value, {
+    sessionId: s => typeof s === 'string' && /^[\w.:@+-]{1,256}$/u.test(s), requestId: dispatchId,
+}));
+export const parseDshObserveReply = (v) => platformParseData(v, value => platformExact(value, {
+    resetRequired: r => r === false,
+    records: r => Array.isArray(r) && r.length === 1 && platformExact(r[0], {
+        sourceId: digest, requestId: dispatchId, runId: digest, revision: positive, at: positive,
+        kind: k => k === 'bound' || k === 'running' || k === 'turn_end' || k === 'failed' || k === 'cancelled',
+    }),
 }));
 export const parseBotDshChallenge = (v) => platformParseData(v, value => platformExact(value, {
     t: t => t === "platform/bot-challenge", schemaVersion: version, nonce, hostProof: proof,

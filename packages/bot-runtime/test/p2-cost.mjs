@@ -86,6 +86,7 @@ async function sample(version, mode, scenario) {
   const state = { scenario };
   ledger.personal.request = async (_actor, { id, text }) => {
     assert.equal(text, scenario.text);
+    state.writes++;
     state.executions++;
     return { paused: false, items: [{ id, state: "queued" }] };
   };
@@ -106,7 +107,8 @@ async function sample(version, mode, scenario) {
         state.executions++;
         if (action === "list_workspaces") return { workspaces: [{ workspaceId: "Cetus", title: "Cetus" }] };
         if (action === "list_sessions") return { sessions: [{ workspaceId: "Cetus", sessionId: "synthetic", title: "首页", status: "idle" }], hasMore: false };
-        return { hosts: [{ hostId, displayName: "Cetus", workspaceId: "Cetus" }] };
+        // B7 保留原样。当前节点需要明确在线证据才能复核目标。
+        return { hosts: [{ hostId, displayName: "Cetus", workspaceId: "Cetus", ...(!baseline && { online: true }) }] };
       },
       personalEpoch: () => "synthetic",
       personal: async (_, _host, { action }) => {
@@ -117,6 +119,7 @@ async function sample(version, mode, scenario) {
       prepare: async () => ({ host: { hostId, grantEpoch: 1, displayName: "Cetus" }, switchRevision: 1, workspaceId: "Cetus", workspaceName: "Cetus" }),
       execute: async (_session, _request, _target, _signal, approve) => {
         approve();
+        state.writes++;
         state.executions++;
         return { hostId, hostName: "Cetus", workspaceName: "Cetus", sessionId: "synthetic" };
       } },
@@ -138,7 +141,7 @@ async function sample(version, mode, scenario) {
       const scope = { nodeId, botId, accountId, threadId, botGrantEpoch: 1, personalDefinitionRevision: 1,
         allowedModels: [modelId], defaultModel: modelId, quotas: DEFAULT_BOT_ACCOUNT_QUOTAS, capabilityPacks: ["core"],
         permissions: { search: false, browser: false, schedules: !!scenario.schedules, dshDispatch: !!scenario.dsh, connectors: !!scenario.mcp } };
-      Object.assign(state, { calls: [], discovered: [], executions: 0, turnId, discoverySteps: [] });
+      Object.assign(state, { calls: [], discovered: [], executions: 0, writes: 0, turnId, discoverySteps: [] });
       const started = performance.now();
       let firstMs, terminal;
       for await (const event of engine.sendTurnStream({ scope, turnId, requestId: `req_${turnId}`, threadId, text,
@@ -170,6 +173,7 @@ async function sample(version, mode, scenario) {
         terminal = event;
       }
       assert.equal(terminal?.status, "completed", JSON.stringify(terminal));
+      assert.equal(state.writes, Number(scenario.name === "delegate" || scenario.name === "approval"));
       assert.ok(firstMs !== undefined && state.calls.length);
       return { calls: state.calls, firstMs, discovered: state.discovered, discoverySteps: state.discoverySteps, executions: state.executions };
     }
@@ -193,12 +197,14 @@ async function sample(version, mode, scenario) {
       if (scenario.previous) assert.ok(request.includes(scenario.previous[0]));
       if (scenario.name === "longHistory") assert.equal(request.includes("Cetus 首页开发说明。".repeat(100)), mode !== "full");
       const plan = state.scenario.plan ?? [];
+      // 当前个人路由另有两次目标扫描（每次四读），普通审批三次（每次三读）。
+      const expectedExecutions = { delegate: baseline ? 7 : 15, approval: baseline ? 2 : 11, multiMcp: 1, discoverMcp: 1 };
       const success = result.calls.length === plan.length + 1 && plan.every(([name], i) => {
         const call = result.calls[i].output;
         return call.toolName === name && result.calls[i + 1].messages.some(message => message.role === "tool" &&
           message.content.some(part => part.toolCallId === call.toolCallId && part.type === "tool-result" &&
             !part.output?.type?.startsWith("error") && !part.output?.value?.error));
-      }) && result.executions === ({ delegate: 7, approval: 2, multiMcp: 1, discoverMcp: 1 }[scenario.name] ?? 0);
+      }) && result.executions === (expectedExecutions[scenario.name] ?? 0);
       if (!success) console.error(version, mode, scenario.name, JSON.stringify(result.calls.at(-1).messages.at(-1)));
       const extraClarifications = Number(scenario.name !== "ambiguous" && result.calls.at(-1).output === "请明确要查询的目标。");
       rows.push({ version, api, mode, name: scenario.name, cache, success, extraClarifications, ...result });

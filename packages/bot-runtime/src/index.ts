@@ -690,6 +690,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     idleTimeoutMs: options.idleTimeoutMs,
     accessCheckIntervalMs: options.accessCheckIntervalMs,
     now: () => getTime().now,
+    coordPublisher: () => notificationsRef ?? undefined,
     onTurnTerminal: evt => {
       if (evt.status === "completed" || evt.status === "failed" || evt.status === "incomplete") {
         notificationsRef?.notifyTurnEnded({
@@ -839,6 +840,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
       nodeId: config.nodeId,
       admission,
       publishEvent: (req, signal) => platformSync.publishPushEvent(req, signal),
+      taskPushCapabilities: (req, signal) => platformSync.taskPushCapabilities(req, signal),
       now: () => getTime().now,
       retryDelayMs: syncOpts.notificationRetryDelayMs,
       onError: err => syncOpts.onNotificationError?.(err),

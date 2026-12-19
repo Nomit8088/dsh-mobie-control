@@ -1094,13 +1094,14 @@ export class PlatformBusinessStore {
     void (async () => {
       // A live event is a hint. The host's pending projection confirms it is still answerable.
       const pending = await connection.rpc.request("pending/list", {}, { sessionId: event.sessionId, isCurrent });
-      if (!Array.isArray(pending?.items) || !pending.items.some(item => {
-        const current = parsePending(item);
-        return current?.sessionId === event.sessionId && current.kind === event.kind && current.pendingId === event.pendingId
-          && current.answerable && (current.expiresAt === undefined || current.expiresAt > this.options.account.sampleTrustedTime().now);
-      })) return;
+      if (!Array.isArray(pending?.items)) return;
+      const match = pending.items.map(item => parsePending(item)).find(item => item?.sessionId === event.sessionId
+        && item.kind === event.kind && item.pendingId === event.pendingId && item.answerable
+        && (item.expiresAt === undefined || item.expiresAt > this.options.account.sampleTrustedTime().now));
+      if (!match) return;
       const accessRevision = connection.context.mode === "shared" ? await this.notificationAccessRevision(connection, state, event.sessionId, isCurrent) : undefined;
       if (!isCurrent() || !allowed() || (connection.context.mode === "shared" && accessRevision === undefined)) return;
+      if (this.options.shouldNotifyPending?.(identity.hostId, match, state.caps?.includes(CAP_PENDING_INTERACTION_KEY) === true) === false) return;
       await notifications.record({ recordId: event.id, pushEventId: event.id, kind: event.kind, sessionId: event.sessionId,
         pendingId: event.pendingId, accessRevision, scopeKey: platformScopeKey(identity), actionIds: [], createdAt: Date.now(),
         expiresAt: Date.now() + Math.min(15 * 60_000, event.expiresAt - this.options.account.sampleTrustedTime().now),

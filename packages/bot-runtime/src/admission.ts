@@ -25,6 +25,8 @@ import {
   BOT_CAP_CTEAM_CONNECTION,
   BOT_CAP_DSH_DISPATCH, BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_FILES, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASK_BIND_REFUSAL, BOT_CAP_TASK_ANCHORS, BOT_CAP_TASK_COMMAND_READ, BOT_CAP_TASKS_EXECUTE,
   BOT_CAP_OBSIDIAN_CONNECTION,
+  BOT_CAP_ROUTE_OPTIONS,
+  BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH,
   BOT_CAP_MODEL_OPTIONS,
   BOT_CAP_REASONING,
   BOT_CAP_RECENT_HISTORY,
@@ -363,6 +365,16 @@ export class BotAdmissionController {
   /** True only when node config explicitly opts into `dshDispatch.enabled && dshDispatch.taskWrites`. */
   taskWritesEnabled(): boolean {
     return dshTaskWritesEnabled(this.#config);
+  }
+
+  routeOptionsEnabled(): boolean {
+    return this.#config.dshDispatch?.enabled === true && this.#config.dshDispatch.executionTargets === true;
+  }
+
+  coordEnabled(cap: string): boolean {
+    const dsh = this.#config.dshDispatch;
+    return dsh?.enabled === true && (cap === BOT_CAP_PENDING_DISPATCH ? dsh.pendingDispatch === true
+      : cap === BOT_CAP_COORD_VIEW ? dsh.coordView === true : cap === BOT_CAP_TASK_PUSH && dsh.taskPush === true && dsh.coordView === true);
   }
 
   /** True only when the runtime wired a task file snapshot store (P4-D). */
@@ -1665,6 +1677,13 @@ export class BotNodeHandshakeSession {
         && scope.permissions.dshDispatch === true && this.#offeredCaps.includes(BOT_CAP_TASKS)
         && this.#offeredCaps.includes(BOT_CAP_DSH_DISPATCH) && this.#offeredCaps.includes(BOT_CAP_THREADS);
       if (cap === BOT_CAP_DSH_DISPATCH) return scope.permissions.dshDispatch === true;
+      if (cap === BOT_CAP_COORD_VIEW || cap === BOT_CAP_PENDING_DISPATCH || cap === BOT_CAP_TASK_PUSH) {
+        return !lease.groupScope && this.#controller.coordEnabled(cap) && scope.permissions.dshDispatch === true
+          && this.#offeredCaps.includes(BOT_CAP_DSH_DISPATCH) && this.#offeredCaps.includes(BOT_CAP_THREADS)
+          && (cap === BOT_CAP_COORD_VIEW || (this.#offeredCaps.includes(BOT_CAP_COORD_VIEW) && this.#controller.coordEnabled(BOT_CAP_COORD_VIEW)));
+      }
+      if (cap === BOT_CAP_ROUTE_OPTIONS) return !lease.groupScope && this.#controller.routeOptionsEnabled()
+        && scope.permissions.dshDispatch === true && this.#offeredCaps.includes(BOT_CAP_DSH_DISPATCH);
       if (cap === BOT_CAP_COMPUTER) return scope.permissions.computer === true && computerContext !== null;
       return true;
     });
@@ -1715,6 +1734,10 @@ export class BotNodeHandshakeSession {
       ...(negotiatedCaps.includes(BOT_CAP_TASK_ANCHORS) ? { taskAnchors: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_TASKS_EXECUTE) ? { tasksExecute: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH) ? { dshDispatch: true as const } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_ROUTE_OPTIONS) ? { routeOptions: true as const } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_COORD_VIEW) ? { coordView: true as const } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_PENDING_DISPATCH) ? { pendingDispatch: true as const } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_TASK_PUSH) ? { taskPush: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_PERSONAL) ? { personal: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_SPACES) ? { spaces: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_SPACES) && negotiatedCaps.includes(BOT_CAP_KNOWLEDGE) ? { knowledge: true as const } : {}),
@@ -1761,6 +1784,8 @@ export class BotNodeHandshakeSession {
       activeTurn,
       pendingConfirmations: pendingConfirmations.filter(item => {
         if (this.#controller.ledger.getTurnById(item.turnId)?.threadId.startsWith("group:")) return false;
+        // A personal route preview belongs only to the socket that selected the target.
+        if (item.toolName === "bot_dsh_personal") return false;
         if (item.toolName !== "bot_dsh_dispatch" && item.toolName !== "bot_dsh_stop") return true;
         return negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH)
           && admission.accountPolicy.dshHosts?.some(host => host.hostId === item.argsPreview.hostId) === true;

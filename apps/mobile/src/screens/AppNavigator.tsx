@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
-import { Alert, AppState, BackHandler, View } from "react-native";
-import type { BotDshDispatchReceipt } from "@dsh-mobile/protocol";
+import { Alert, AppState, BackHandler, Text, View } from "react-native";
+import type { BotDshDispatchReceipt, BotPushResolveResponse } from "@dsh-mobile/protocol";
 
 import { useAppStore, useAppStoreApi } from "../store/AppStoreProvider.tsx";
 import { newSessionDraftKey, type NewSessionDraftTarget } from "../chat/new-session-draft.ts";
@@ -226,16 +226,68 @@ export function AppNavigator() {
     return () => groupController.close(target);
   }, [groupController, groupId, groupNodeId, groupScope, groupShared]);
 
+  const [openingBot, setOpeningBot] = useState<{ target: BotPushResolveResponse; authorized: () => boolean; routes: typeof routes } | null>(null);
   useEffect(() => {
-    if (!platformPush) return;
+    if (!platformPush || !botStore) return;
     return platformPush.observeBotOpens((target, authorized) => {
       if (draftBusy.current || AppState.currentState !== "active" || !authorized()) return;
       setNewSession(null);
-      store.setState({
-        routes: [{ name: "home" }, { name: "bot_chat", nodeId: target.nodeId, botId: target.botId }],
-      });
-    }, () => Alert.alert("无法打开提醒", "该 Bot 提醒已过期，或当前无法访问该 Bot。"));
-  }, [platformPush, store]);
+      const next: typeof routes = [{ name: "home" }, { name: "bot_chat", nodeId: target.nodeId, botId: target.botId }];
+      setOpeningBot({ target, authorized, routes: next });
+      store.setState({ routes: next });
+    }, () => Alert.alert("无法打开提醒", "该 Bot 提醒已过期，或当前无法访问该 Bot。"),
+    () => !draftBusy.current && AppState.currentState === "active");
+  }, [platformPush, botStore, store]);
+
+  useEffect(() => {
+    if (!openingBot || !botStore) return;
+    if (openingBot.routes !== routes) { setOpeningBot(null); return; }
+    const { target, authorized } = openingBot;
+    let stopped = false;
+    let reading = false;
+    const current = () => !stopped && store.getState().routes === routes && authorized() && AppState.currentState === "active";
+    const finish = (ok: boolean) => {
+      if (stopped || store.getState().routes !== routes) return;
+      if (!ok || !current()) {
+        back();
+        if (AppState.currentState === "active") Alert.alert("无法打开提醒", "提醒已过期，或无法核实原话题。请重新连接后查看。");
+      }
+      stopped = true;
+      setOpeningBot(null);
+    };
+    const check = () => {
+      if (!current()) return finish(false);
+      const active = botStore.getSnapshot().active;
+      if (!active || active.nodeId !== target.nodeId || active.botId !== target.botId || reading) return;
+      if (active.revokedReason) return finish(false);
+      if (active.connectionState !== "connected" || !active.context || active.offlineReadOnly) return;
+      const ctx = active.context;
+      if (!platformPush?.canReadBotOpen(target, ctx)) return finish(false);
+      reading = true;
+      const sameConnection = () => current() && platformPush.canReadBotOpen(target, ctx);
+      void botStore.refreshPushThread(target.threadId, sameConnection).then(ok => finish(ok && sameConnection()), () => finish(false));
+    };
+    const unsubscribe = botStore.subscribe(check);
+    const timer = setTimeout(() => finish(false), Math.max(0, target.expiresAt - Date.now()));
+    check();
+    return () => { stopped = true; clearTimeout(timer); unsubscribe(); };
+  }, [openingBot, routes, botStore, platformPush, store, back]);
+
+  useEffect(() => {
+    if (route.name !== "bot_chat" || !platformPush || !botStore || openingBot) return;
+    const retire = () => {
+      const view = botStore.coord.getSnapshot();
+      const active = botStore.getSnapshot().active;
+      if (AppState.currentState !== "active" || !view?.online || view.busy || view.error || !active?.context
+        || (active.activeThreadId ?? active.context.threadId) !== view.threadId || view.nodeId !== route.nodeId || view.botId !== route.botId
+        || active.nodeId !== route.nodeId || active.botId !== route.botId) return;
+      platformPush.retireReadEvents(active.context, view.threadId, view.goals.flatMap(row => row.events));
+    };
+    const unsubscribe = botStore.coord.subscribe(retire);
+    const onResume = AppState.addEventListener("change", retire);
+    retire();
+    return () => { unsubscribe(); onResume.remove(); };
+  }, [route, platformPush, botStore, openingBot]);
 
   const receiptOpen = useRef<{ routes: typeof routes } | null>(null);
   const openDshReceipt = (receipt: BotDshDispatchReceipt, options?: { interactionKey?: string }) => {
@@ -351,8 +403,13 @@ export function AppNavigator() {
     {route.name === "bot_account_library" && botAccountLibrary && routeScope === botScope &&
       <BotAccountLibraryScreen key={route.personalScope} library={botAccountLibrary} scope={route.personalScope} onBack={back} />}
     {route.name === "bot_chat" && (routeScope === undefined || routeScope === botScope) &&
-      <BotChatScreen key={`${route.nodeId}:${route.botId}`} nodeId={route.nodeId} botId={route.botId} personalScope={route.personalScope}
-        onOpenDshReceipt={openDshReceipt} />}
+      <View style={{ flex: 1, display: openingBot?.routes === routes ? "none" : "flex" }}>
+        <BotChatScreen key={`${route.nodeId}:${route.botId}`} nodeId={route.nodeId} botId={route.botId} personalScope={route.personalScope}
+          onOpenDshReceipt={openDshReceipt} />
+      </View>}
+    {openingBot?.routes === routes && <View style={{ flex: 1, justifyContent: "center", alignItems: "center" }}>
+      <Text accessibilityLiveRegion="polite" style={{ color: colors.text }}>等待连接并核对原话题…</Text>
+    </View>}
     {(route.name === "bot_group_create" || route.name === "bot_group_join") && groupController && route.groupScope === groupScope && (() => {
       const enter = (target: BotGroupTarget) => {
         const current = store.getState().routes;

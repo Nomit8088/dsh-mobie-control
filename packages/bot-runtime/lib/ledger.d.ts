@@ -5,6 +5,7 @@ import { BotSpaceLabels } from "./space-service.ts";
 import { BotSpaceTransferStore } from "./space-transfer.ts";
 import { TaskService, type TaskScope } from "./task-service.ts";
 import { PersonalQueue } from "./personal-queue.ts";
+import { CoordLedger } from "./coord-ledger.ts";
 import { PersonalOpen } from "./personal-open.ts";
 import { TaskFileStore, type TaskFileStoreOptions } from "./task-files.ts";
 import { TaskCommands } from "./task-command.ts";
@@ -162,6 +163,7 @@ export declare function utcDayKey(timestampMs?: number): string;
 export declare class BotLedger {
     #private;
     readonly personal: PersonalQueue;
+    readonly coord: CoordLedger;
     readonly personalOpen: PersonalOpen;
     readonly google: BotGoogleStore;
     readonly cli: BotCliStore;

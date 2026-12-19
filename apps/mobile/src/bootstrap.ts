@@ -293,6 +293,10 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         outbox,
         verifiedRegistration: computers.getRegistration,
         allowsReminder: (hostId, kind) => platformBackground?.allowsReminder(hostId, kind) ?? false,
+        shouldNotifyPending: (hostId, item, hasInteractionKeyCap) => pendingNotificationDedup.shouldNotify({
+          source: "workbench", hostId, sessionId: item.sessionId, kind: item.kind, hasInteractionKeyCap,
+          ...(item.interactionKey ? { interactionKey: item.interactionKey } : {}),
+        }).notify,
         onPendingReminderClosed: (hostId, reminderId, meta) => {
           if (isPushEventId(reminderId)) platformPush?.retireEvent(hostId, reminderId);
           if (meta?.sessionId && meta?.interactionKey) {
@@ -365,6 +369,10 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       const nativePush = getNativePlatformPush();
       if (nativePush) {
         const push = platformPush = new PlatformPush({ native: nativePush, account: platformClient,
+          botContext: () => {
+            const active = localBotStore.getSnapshot().active;
+            return active?.connectionState === "connected" && !active.offlineReadOnly ? active.context : null;
+          },
           admission: () => {
             const session = platformClient.getAuthorizedSession();
             const registration = computers.getRegistration();
@@ -384,6 +392,18 @@ export async function createAppDependencies(): Promise<AppDependencies> {
               registrationEpoch: registration.epoch, absoluteExpiresAt: session.absoluteExpiresAt },
               hosts, routeReady: overlay.getReadyRegistrationId() === registration.registrationId };
           },
+        });
+        let botContext = localBotStore.getSnapshot().active?.context;
+        let revokedTarget = "";
+        localBotStore.subscribe(() => {
+          const active = localBotStore.getSnapshot().active;
+          const revoked = active?.revokedReason && ["grant_revoked", "grant_disabled", "account_disabled", "registration_revoked",
+            "login_revoked", "node_revoked", "epoch_mismatch"].includes(active.revokedReason) ? `${active.nodeId}:${active.botId}` : "";
+          if (active && revoked && revoked !== revokedTarget) void push.revokeBot(active.nodeId, active.botId).catch(() => push.schedule());
+          revokedTarget = revoked;
+          if (active?.context === botContext) return;
+          botContext = active?.context;
+          push.schedule();
         });
         let previous = "";
         background.subscribe(() => {

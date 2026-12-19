@@ -11,6 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import {
   BOT_MIN_APP_VERSION,
+  BOT_TASK_PUSH_KINDS,
   BOT_SHARED_GROUP_ANCHOR,
   BOT_SHARED_GROUP_INVITE_TTL_MS,
   BOT_SHARED_GROUP_POLICY_TTL_MS,
@@ -904,6 +905,7 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
   assert.equal(parsedStatus.channelState, 'active');
   assert.equal(parsedStatus.channelActive, true);
   assert.equal(parsedStatus.nodeAvailable, true);
+  assert.equal(Object.hasOwn(parsedStatus, 'taskPush'), false);
 
   // Configure an account-level Generic Webhook for Alice
   const whSaveRes = await appRequest(server.port, 'POST', PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH, {
@@ -1031,6 +1033,51 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
   });
   assert.equal(bobResolve.status, 404);
 
+  await t.test('task push needs a live subscription, probes reveal no recipients, rotation invalidates deliveries', async () => {
+    const app = (path, fields) => appRequest(server.port, 'POST', path, {
+      accessToken: alice.accessToken, deviceId: alice.deviceId, deviceKey: alice.deviceKey, registrationId: alice.registrationId,
+      body: { schemaVersion: 1, registrationId: alice.registrationId, ...fields },
+    });
+    const push = fields => botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, {
+      nodeId, nodeKey, body: { schemaVersion: 1, ...fields },
+    });
+    const requestId = () => `req_${b64urlEncode(randomBytes(16))}`;
+    const scope = { botId, accountId: alice.accountId, policyRevision: appliedSnapshot.policyRevision };
+    const probe = () => push({ ...scope, action: 'capabilities' });
+    const status = await app(PLATFORM_APP_BOT_PUSH_STATUS_PATH, { nodeId, botId, taskPush: true });
+    assert.equal(parseBotPushStatusResponse(status.json).taskPush, true);
+    assert.deepEqual((await probe()).json, { schemaVersion: 1, action: 'capabilities', kinds: [] });
+    assert.equal((await push({ ...scope, action: 'capabilities', accountId: bob.accountId })).status, 403);
+    const subscribe = channelGeneration => app(PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH, {
+      nodeId, botId, channelGeneration, revision: channelGeneration + 1, requestId: requestId(),
+      kinds: [...prefRes.json.subscriptions.map(s => s.kind), ...BOT_TASK_PUSH_KINDS],
+    });
+    const subscriptions = parseBotPushPreferencesResponse((await subscribe(1)).json).subscriptions;
+    assert.deepEqual(subscriptions.slice(0, 3), prefRes.json.subscriptions);
+    assert.deepEqual((await probe()).json, { schemaVersion: 1, action: 'capabilities', kinds: BOT_TASK_PUSH_KINDS });
+    const kind = 'bot/task-milestone';
+    const taskId = makeBotPushEventId(nodeId, botId, kind, threadId, 'task1', sha256Hex);
+    const publish = () => push({ ...scope, action: 'publish', requestId: requestId(), eventId: taskId,
+      threadId, kind, occurredAt: now, expiresAt: now + 300_000 });
+    assert.equal((await publish()).json.queued, 1);
+    assert.equal((await publish()).status, 200);
+    for (let i = 0; i < 80 && sentFcm.length < 2; i++) await delay(25);
+    const data = sentFcm[1].data;
+    assert.deepEqual(Object.keys(data).sort(), Object.keys(fcmMsg.data).sort());
+    assert.equal(data.eventId, taskId);
+    assert.equal(data.subscriptionId, subscriptions.find(s => s.kind === kind).subscriptionId);
+    const resolve = () => app(PLATFORM_APP_BOT_PUSH_RESOLVE_PATH, { deliveryId: data.deliveryId });
+    assert.equal(parseBotPushResolveResponse((await resolve()).json).kind, kind);
+    assert.equal((await app(PLATFORM_APP_PUSH_CHANNEL_PATH, { requestId: requestId(), action: 'bind',
+      channelGeneration: 2, provider: 'fcm', token: 'fcm-token-alice-002' })).status, 200);
+    assert.deepEqual((await probe()).json.kinds, []);
+    assert.equal((await resolve()).status, 404);
+    const renewed = parseBotPushPreferencesResponse((await subscribe(2)).json).subscriptions;
+    assert.notEqual(renewed.find(s => s.kind === kind).subscriptionId, data.subscriptionId);
+    assert.equal((await publish()).json.queued, 0);
+    assert.equal(sentWebhooks.length, 1);
+  });
+
   // 8. Disabling Alice's account-level Bot policy via JSON API activates revocation fence (subsequent push delivers 0 notifications)
   const revokeRes = await sendHttp(server.port, 'POST', `/api/v1/admin/bot-accounts/${alice.accountId}`, {
     nodeId,
@@ -1086,7 +1133,7 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
   assert.equal(postRevokePub.status, 403);
   assert.equal(postRevokePub.json.error, 'permission/denied');
   await delay(100);
-  assert.equal(sentFcm.length, 1, 'Revoked account must receive zero further FCM deliveries');
+  assert.equal(sentFcm.length, 2, 'Revoked account must receive zero further FCM deliveries');
   assert.equal(sentWebhooks.length, 1, 'Revoked account must receive zero further Webhook deliveries');
 
   // 9. Admin rotates Bot node key -> old key is immediately rejected, new key authenticates cleanly

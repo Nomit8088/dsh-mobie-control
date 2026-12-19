@@ -18,6 +18,8 @@ export interface NativePushScope {
 export interface NativePushState {
   status: "unsupported" | "notConfigured" | "playServicesUnavailable" | "tokenPending" | "tokenUnavailable" | "ready" | "storageUnavailable";
   notificationStatus: "unsupported" | "appNotificationsDisabled" | "channelDisabled" | "enabled";
+  taskPush?: true;
+  milestoneStatus?: NativePushState["notificationStatus"];
   backgroundRestricted: boolean;
   scopeKey: string | null;
   /** Provider credential for a protected Gateway channel bind. */
@@ -60,6 +62,7 @@ export interface NativePlatformPush extends EventEmitter<NativePushEvents> {
   applyBotPreference?(scopeKey: string, channelGeneration: number, nodeId: string, botId: string, revision: number, subscriptions: BotPushSubscription[]): boolean;
   retireBotEvent?(scopeKey: string, nodeId: string, botId: string, eventId: string): boolean;
   drainOpens(): Promise<NativePushOpen[]>;
+  matchesBotOpen?(scopeKey: string, deliveryId: string, nodeId: string, botId: string, kind: BotPushKind, eventId: string): boolean;
   ackOpen(deliveryId: string): Promise<boolean>;
 }
 

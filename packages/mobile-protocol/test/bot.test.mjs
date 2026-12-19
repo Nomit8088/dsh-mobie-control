@@ -1079,7 +1079,8 @@ describe("bot/v1 cross-platform wire protocol", () => {
     assert.deepEqual(parseBotConnectResponse(connectRes), connectRes);
 
     // Bot push contracts
-    assert.deepEqual(BOT_PUSH_KINDS, ["bot/turn-ended", "bot/confirm-request", "bot/schedule-fired"]);
+    assert.deepEqual(BOT_PUSH_KINDS, ["bot/turn-ended", "bot/confirm-request", "bot/schedule-fired",
+      "bot/task-milestone", "bot/task-attention", "bot/task-result"]);
     const bpe = makeBotPushEventId(fx.nodeId, fx.botId, "bot/confirm-request", "main:bot_research:acc_1", "cfm_1", sha256Hex);
     assert.equal(isBotPushEventId(bpe), true);
     const bpd = `bpd_${b64urlEncode(randomBytes(24))}`;

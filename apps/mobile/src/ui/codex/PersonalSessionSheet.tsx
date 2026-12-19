@@ -33,7 +33,7 @@ export function PersonalSessionSheet(props: Props) {
     onBack={target ? () => select(null) : undefined} title={target ? "个人会话队列" : "接续会话"}>
     <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.md }}>
       {target ? <SessionQueue {...props} target={target} /> : <>
-        <ManagementGroup title="本话题派发的会话" hint="新建或查看全部会话，请前往工作台。">
+        <ManagementGroup title="本话题的关联会话" hint="新建或查看全部会话，请前往工作台。">
           {props.targets.map(t => <ManagementRow key={JSON.stringify([t.hostId, t.sessionId])}
             leading={<LaptopIcon color={colors.textSecondary} size={20} />} label={t.workspaceName}
             subtitle={`${t.hostName} · 会话 ${t.sessionId.slice(-8)}`}
@@ -109,10 +109,10 @@ function SessionQueue({ store, context, target, onOpen, onClose }: Props & { tar
           disabled={busy || !allowsChange(view, { action: view.paused ? "resume" : "pause" })}
           onPress={() => void queueRef.current?.run({ action: view.paused ? "resume" : "pause" }, view.revision)} />
         <ActionButton size="sm" label="清空待发" disabled={busy || !allowsChange(view, { action: "clear" })} onPress={() => confirm("clear")} />
-        <ActionButton size="sm" variant="danger" label="停止当前会话" disabled={busy || view.state !== "running"} onPress={() => confirm("stop")} />
+        <ActionButton size="sm" variant="danger" label="停止电脑当前运行" disabled={busy || view.state !== "running"} onPress={() => confirm("stop")} />
       </View>
     </>}
-    <Hint>节点接收后，手机离线仍会顺序投递。电脑队列优先，正常答完再发下一条。</Hint>
+    <Hint>仅排队发送你输入的原文。暂停队列不停止当前运行。手机离线后，节点仍可在电脑正常答完后接续投递。</Hint>
     <TextInput multiline accessibilityLabel="个人会话消息" style={input} value={draft} onChangeText={value => { intent.current++; setDraft(value); }}
       placeholderTextColor={colors.textSecondary} placeholder="输入要发给此会话的文字" />
     {draft.length > 16000 && <Hint>每条最多 16000 字符，请拆分发送。</Hint>}
@@ -128,7 +128,7 @@ function SessionQueue({ store, context, target, onOpen, onClose }: Props & { tar
     {view?.items.map((item, index) => <Card key={item.id}>
       <Hint>{index + 1} · {items[item.state]}</Hint>
       <Text selectable style={body}>{item.text}</Text>
-      {edit?.id === item.id ? <>
+      {item.state === "waiting" && (edit?.id === item.id ? <>
         <TextInput accessibilityLabel="编辑待发原文" editable={!busy} multiline value={edit.text} style={input} onChangeText={value => setEdit({ ...edit, text: value })} />
         {view.revision !== edit.revision && <Hint>队列已变化，请取消编辑后重新核对。</Hint>}
         <View style={row}>
@@ -136,11 +136,11 @@ function SessionQueue({ store, context, target, onOpen, onClose }: Props & { tar
             onPress={() => void queueRef.current?.run({ action: "edit", text: edit.text, id: item.id }, edit.revision).then(ok => { if (ok) setEdit(null); })} />
           <ActionButton size="sm" label="取消编辑" onPress={() => setEdit(null)} />
         </View>
-      </> : item.state === "waiting" && <View style={row}>
-        <ActionButton size="sm" label="编辑" disabled={busy || !!edit && view.items.some(i => i.id === edit.id)}
+      </> : <View style={row}>
+        <ActionButton size="sm" label="编辑" disabled={busy || !!edit && view.items.some(i => i.id === edit.id && i.state === "waiting")}
           onPress={() => setEdit({ id: item.id, text: item.text, revision: view.revision })} />
         <ActionButton size="sm" label="删除" disabled={busy} onPress={() => confirm("remove", item.id)} />
-      </View>}
+      </View>)}
     </Card>)}
   </View>;
 }

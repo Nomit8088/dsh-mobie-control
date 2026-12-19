@@ -25,6 +25,8 @@ export function isPersonalQueueActor(actor, hostId, request, epoch) {
 }
 /** A queue is local to the authenticated owner and a single bot-v1 host session. */
 export class PersonalQueue {
+    /** Synchronous ledger projection in the queue transaction. Never send notifications here. */
+    onObservation;
     db;
     dispatch;
     shutdown = new AbortController();
@@ -98,7 +100,18 @@ export class PersonalQueue {
         this.db.prepare('INSERT INTO personal_receipts VALUES(?,?,?,?,?)').run(...params, digest, keyFor(q.actor, q.view));
         return true;
     }
-    apply(q, request) {
+    observe(q, itemId, phase) {
+        const origin = q.origins?.find(o => o.itemId === itemId);
+        if (!origin || origin.phase === phase)
+            return;
+        origin.phase = phase;
+        origin.revision++;
+        this.onObservation?.(structuredClone(origin));
+        if (phase === 'removed' || phase === 'turn_end' || phase === 'interrupted') {
+            q.origins = q.origins.filter(o => o !== origin);
+        }
+    }
+    apply(q, request, actor, sourceTurnId) {
         const v = q.view;
         if (request.action === 'list')
             return;
@@ -106,6 +119,15 @@ export class PersonalQueue {
             if (!this.receipt(q, 'app', request.id, hash(v.hostId, v.sessionId, request.text)))
                 return;
             v.items = [...v.items, { id: request.id, text: request.text, state: 'waiting' }];
+            if (this.onObservation && sourceTurnId && actor?.scope.threadId && actor.authEpoch && actor.scope.botGrantEpoch
+                && request.id === hash('personal', actor.accountId, actor.botId, sourceTurnId)) {
+                const origin = { nodeId: actor.nodeId, botId: actor.botId, accountId: actor.accountId,
+                    threadId: actor.scope.threadId, sourceTurnId, sourceMessageId: `user:${sourceTurnId}`,
+                    authEpoch: actor.authEpoch, botGrantEpoch: actor.scope.botGrantEpoch, hostId: v.hostId, sessionId: v.sessionId,
+                    itemId: request.id, requestId: hash(keyFor(actor, v), request.id), epoch: q.epoch, revision: 1, phase: 'waiting' };
+                (q.origins ??= []).push(origin);
+                this.onObservation(structuredClone(origin));
+            }
         }
         else {
             if (request.revision !== v.revision)
@@ -116,6 +138,9 @@ export class PersonalQueue {
                     const item = v.items.find(i => i.id === request.id);
                     if (item?.state !== 'waiting')
                         throw changed();
+                    // An edit breaks the link to the original human message.
+                    if (request.action === 'remove' || request.text !== item.text)
+                        this.observe(q, item.id, 'removed');
                     if (request.action === 'edit')
                         item.text = request.text;
                     else
@@ -123,6 +148,9 @@ export class PersonalQueue {
                     break;
                 }
                 case 'clear':
+                    for (const item of v.items)
+                        if (item.state === 'waiting')
+                            this.observe(q, item.id, 'removed');
                     v.items = v.items.filter(i => i.state !== 'waiting');
                     break;
                 case 'pause':
@@ -144,7 +172,7 @@ export class PersonalQueue {
         }
         v.revision++;
     }
-    async request(actor, args, signal) {
+    async request(actor, args, signal, sourceTurnId) {
         const request = parsePersonalRequest(args);
         if (!request)
             throw new BotError('protocol/args-invalid');
@@ -171,7 +199,7 @@ export class PersonalQueue {
                 current.view.revision++;
                 current.actor = queueActor(actor);
             }
-            this.apply(current, request);
+            this.apply(current, request, actor, sourceTurnId);
             this.save(id, current);
             return current;
         });
@@ -247,14 +275,18 @@ export class PersonalQueue {
                 || (completedId && completedId !== requestId) || (endedId && endedId !== requestId))
                 throw unknown();
             if (completedId === requestId || endedId === requestId) {
+                this.observe(q, head.id, completedId ? 'turn_end' : 'interrupted');
                 v.items = v.items.slice(1);
                 if (endedId)
                     pause(v, 'stopped');
             }
             else if (state !== 'running' && state !== 'waiting') {
                 head.state = 'unknown';
+                this.observe(q, head.id, 'unknown');
                 pause(v, 'unknown');
             }
+            else if (state === 'running')
+                this.observe(q, head.id, 'running');
         }
         if (state === 'unknown' || state === 'conflict')
             pause(v, state);
@@ -300,6 +332,7 @@ export class PersonalQueue {
                 if (ready && !reply.command) {
                     v.items[0].state = 'sending';
                     sending = v.items[0].id;
+                    this.observe(q, sending, 'sending');
                     delete q.resumed;
                 }
                 if (v.revision === view.revision && (JSON.stringify(v) !== JSON.stringify(view) || q.cursor !== before.cursor))
@@ -320,6 +353,7 @@ export class PersonalQueue {
                 if (!current || !head || head.id !== sending || head.state !== 'sending')
                     return;
                 head.state = 'accepted';
+                this.observe(current, head.id, 'accepted');
                 current.view.revision++;
                 this.save(id, current);
             });
@@ -340,6 +374,8 @@ export class PersonalQueue {
                     return;
                 if (head)
                     head.state = 'unknown';
+                if (head)
+                    this.observe(current, head.id, 'unknown');
                 current.view.state = 'unknown';
                 pause(current.view, 'unknown');
                 current.view.revision++;

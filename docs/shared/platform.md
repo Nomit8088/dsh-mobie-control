@@ -1,5 +1,7 @@
 # 公网平台与 mobile/v3 契约
 
+Bot 的发布、状态、偏好和点击解析沿用现有端点。任务扩展仅在各端与当前登记订阅均支持时启用 `bot/task-milestone`、`bot/task-attention`、`bot/task-result`。数据载荷不含业务正文。原生工作台按 `interactionKey` 关联同一交互，由 `interaction/closed` 结算。收到 Bot 进度不能批准工作台操作。
+
 状态：当前维护。适用于 Gateway 控制面、托管 App 和配置平台的 Bridge。部署、管理和恢复操作见[网关运维](../gateway/operations.md)。共用业务方法和 APK 分发见[共享协议](protocol.md)。
 
 ## 网络与信任

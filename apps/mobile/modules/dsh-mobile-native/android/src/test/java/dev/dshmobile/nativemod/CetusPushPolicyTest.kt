@@ -92,5 +92,20 @@ object CetusPushPolicyTest {
     val botSeen = checkNotNull(CetusPushPolicy.claim(seen, botDedupKey, now))
     check(CetusPushPolicy.claim(botSeen, botDedupKey, now + 1000) == null)
     println("PASS bot push envelope (bpe_/bpd_/bps_), prefix isolation, scope fence, and dedup")
+    val tasks = listOf("bot/task-milestone", "bot/task-attention", "bot/task-result")
+    val ids = tasks.mapIndexed { i, key -> key to "bps_" + i.toString().repeat(32) }.toMap()
+    val requested = CetusPushPolicy.Preference(3, tasks.toSet())
+    check(requested.apply(3, ids - tasks.first(), true) == null)
+    check(requested.apply(3, ids.mapValues { botSub }, true) == null)
+    val confirmed = checkNotNull(requested.apply(3, ids, true))
+    check(confirmed.kindFor(botSub) == null)
+    for ((key, id) in ids) {
+      check(confirmed.kindFor(id) == key)
+      check((confirmed.kindFor(id) == CetusPushPolicy.MILESTONE) == (key == "bot/task-milestone"))
+      val task = botMessage.copy(subscriptionId = id)
+      check(CetusPushPolicy.eligibleTarget(task, now, now + 30_000, 3, mapOf(botTarget to confirmed)) == botTarget)
+      check(CetusPushPolicy.eligibleTarget(task, now, now + 30_000, 3, mapOf(botTarget to requested)) == null)
+    }
+    println("PASS unique registered task subscription maps only milestones to silent delivery")
   }
 }

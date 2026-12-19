@@ -244,6 +244,43 @@ test("same-target followup sends only the human delta, narrows permission and bl
   await assert.rejects(f.rpc("message", args), changed);
 });
 
+test('P4 only original message receipts project after restart, with no new write',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'p4-managed-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const f=fixture(t,join(dir,'commands.sqlite'));
+  const {taskId}=await f.confirm(await f.prepare(await f.build()));
+  const events=[];
+  f.service().onObservation=e=>{if(e.phase==='recorded') assert.ok(f.database().isTransaction);events.push(e);};
+  const commands=f.commands();
+  let ref;
+  await commands.send(taskId,async command=>{
+    assert.equal(events.length,1);
+    ref={taskId,commandId:command.commandId,requestId:commands.journal.status(command).requestId};
+    return {requestId:ref.requestId,sessionId:'s1',phase:'accepted'};
+  });
+  f.open();f.service().onObservation=e=>events.push(e);
+  await f.commands().status(ref,async()=>({requestId:ref.requestId,sessionId:'s1',phase:'running',turnId:'one',sourceSeq:1}));
+  await f.commands().status(ref,async()=>({requestId:ref.requestId,sessionId:'s1',phase:'completed',turnId:'one',sourceSeq:2}));
+  await f.commands().status(ref,async()=>assert.fail('terminal does not need lookup'));
+  assert.deepEqual(events.map(e=>e.phase),['recorded','accepted','running','completed']);
+  assert.ok(events.every(e=>e.requestId===ref.requestId && e.sourceMessageId==='u' && e.scope.threadId==='topic' && e.scope.spaceId==='dev'));
+  assert.ok(!JSON.stringify(events).includes('禁止写入'));
+});
+
+test('P4 activating managed observation after dispatch cannot backfill historical commands',async t=>{
+  const f=fixture(t);
+  const {taskId}=await f.confirm(await f.prepare(await f.build()));
+  const commands=f.commands();
+  let ref;
+  await commands.send(taskId,async command=>{
+    ref={taskId,commandId:command.commandId,requestId:commands.journal.status(command).requestId};
+    return {requestId:ref.requestId,sessionId:'s1',phase:'accepted'};
+  });
+  f.service().onObservation=()=>assert.fail('historical receipt is not a new dispatch');
+  const receipt=await commands.status(ref,async()=>({requestId:ref.requestId,sessionId:'s1',phase:'completed',turnId:'one',sourceSeq:2}));
+  assert.equal(receipt.phase,'completed');
+});
+
 test("TaskCommands reuses a durable creation and consults status only for repeated sends of the same context", async t => {
   const dir = mkdtempSync(join(tmpdir(), "cetus-task-commands-"));
   const f = fixture(t, join(dir, "commands.sqlite"));

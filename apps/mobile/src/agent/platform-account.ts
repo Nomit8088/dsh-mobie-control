@@ -1703,10 +1703,11 @@ export class PlatformAccountClient {
     nodeId: string,
     botId: string,
     signal?: AbortSignal,
+    taskPush?: true,
   ): Promise<PlatformAccountResult<BotPushStatusResponse>> {
     return this.pushRequest(
       PLATFORM_APP_BOT_PUSH_STATUS_PATH,
-      { registrationId, nodeId, botId },
+      { registrationId, nodeId, botId, ...(taskPush && { taskPush }) },
       parseBotPushStatusRequest,
       parseBotPushStatusResponse,
       signal,

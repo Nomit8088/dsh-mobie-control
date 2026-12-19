@@ -1,5 +1,6 @@
 import { type ConnectionOptions, type TLSSocket } from "node:tls";
 export interface DshSocket {
+    readonly observeAdvertised?: boolean;
     send(text: string): void;
     /** Read the next text message. Only one read may be pending. An aborted read closes the socket. */
     next(signal: AbortSignal): Promise<string>;

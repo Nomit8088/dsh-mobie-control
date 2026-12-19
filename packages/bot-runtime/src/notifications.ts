@@ -3,6 +3,11 @@ import {
   BOT_PUSH_EVENT_LIFETIME_MS,
   b64urlEncode,
   makeBotPushEventId,
+  isBotTaskPushKind,
+  parseBotPushEventRequest,
+  type BotTaskPushKind,
+  type BotTaskPushCapabilitiesRequest,
+  type BotTaskPushCapabilitiesResponse,
   type BotPushEventRequest,
   type BotPushEventResponse,
   type BotPushKind,
@@ -14,6 +19,9 @@ import { nodeSha256Hex, type BotAdmissionController } from "./admission.ts";
 export interface BotNotificationPublisherOptions {
   readonly nodeId: string;
   readonly admission: BotAdmissionController;
+  readonly taskPushCapabilities?: (
+    request: BotTaskPushCapabilitiesRequest, signal?: AbortSignal,
+  ) => Promise<BotTaskPushCapabilitiesResponse>;
   readonly publishEvent: (
     request: BotPushEventRequest,
     signal?: AbortSignal,
@@ -51,6 +59,7 @@ function makeRequestId(): string {
 export class BotNotificationPublisher {
   readonly #nodeId: string;
   readonly #admission: BotAdmissionController;
+  readonly #taskPushCapabilities: BotNotificationPublisherOptions["taskPushCapabilities"];
   readonly #publishEvent: BotNotificationPublisherOptions["publishEvent"];
   readonly #now: () => number;
   readonly #maxQueueSize: number;
@@ -67,6 +76,7 @@ export class BotNotificationPublisher {
   constructor(options: BotNotificationPublisherOptions) {
     this.#nodeId = options.nodeId;
     this.#admission = options.admission;
+    this.#taskPushCapabilities = options.taskPushCapabilities;
     this.#publishEvent = options.publishEvent;
     this.#now = options.now ?? (() => Date.now());
     this.#maxQueueSize = options.maxQueueSize ?? 256;
@@ -126,6 +136,53 @@ export class BotNotificationPublisher {
       occurredAt,
       expiresAt,
     };
+  }
+
+  /** The durable outbox owns retries. Do not rebase an old task onto a new policy. */
+  async publishTaskOnce(input: {
+    readonly botId: string;
+    readonly accountId: string;
+    readonly threadId: string;
+    readonly kind: BotTaskPushKind;
+    readonly eventId: string;
+    readonly occurredAt: number;
+    readonly expiresAt: number;
+    readonly policyRevision: number;
+    readonly reauthorize?: () => boolean;
+  }, signal?: AbortSignal): Promise<"recorded" | "revoked" | "unsupported" | "denied"> {
+    if (!this.#taskPushCapabilities || !isBotTaskPushKind(input.kind)) return "unsupported";
+    const { botId, accountId, policyRevision, eventId, threadId, kind, occurredAt, expiresAt } = input;
+    const request = parseBotPushEventRequest({
+      schemaVersion: 1, action: "publish", requestId: makeRequestId(),
+      botId, accountId, policyRevision, eventId, threadId, kind, occurredAt, expiresAt,
+    });
+    const live = () => {
+      if (this.#stopped || expiresAt <= this.#now()) return false;
+      const access = this.#admission.checkAccountBotAccess(botId, accountId);
+      return access.allowed && access.policy.policyRevision === policyRevision && (input.reauthorize?.() ?? true);
+    };
+    if (!request || !live()) return "denied";
+    const abort = signal ? AbortSignal.any([signal, this.#abortController.signal]) : this.#abortController.signal;
+    abort.throwIfAborted();
+    const capabilities = await this.#taskPushCapabilities({
+      schemaVersion: 1, action: "capabilities", botId, accountId, policyRevision,
+    }, abort);
+    abort.throwIfAborted();
+    if (!capabilities.kinds.includes(kind)) return "unsupported";
+    if (!live()) return "denied";
+    const result = await this.#publishEvent(request, abort);
+    if (result.eventId !== eventId) throw new Error("mismatched bot push event");
+    return result.state;
+  }
+
+  async revokeTaskOnce(input: { readonly eventId: string; readonly expiresAt: number }, signal?: AbortSignal): Promise<void> {
+    // Revocations must still pass after the grant or subscription disappears.
+    const abort = signal ? AbortSignal.any([signal, this.#abortController.signal]) : this.#abortController.signal;
+    abort.throwIfAborted();
+    const result = await this.#publishEvent({
+      schemaVersion: 1, action: "revoke", requestId: makeRequestId(), eventId: input.eventId, expiresAt: input.expiresAt,
+    }, abort);
+    if (result.eventId !== input.eventId || result.state !== "revoked") throw new Error("invalid bot push revocation");
   }
 
   notifyTurnEnded(input: {

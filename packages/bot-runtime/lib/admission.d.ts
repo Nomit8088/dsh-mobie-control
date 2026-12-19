@@ -134,6 +134,8 @@ export declare class BotAdmissionController {
     get modelCatalog(): BotModelCatalogManager;
     /** True only when node config explicitly opts into `dshDispatch.enabled && dshDispatch.taskWrites`. */
     taskWritesEnabled(): boolean;
+    routeOptionsEnabled(): boolean;
+    coordEnabled(cap: string): boolean;
     /** True only when the runtime wired a task file snapshot store (P4-D). */
     /** P5 node queue switch (`dshDispatch.taskQueue === true`). Gates `BOT_CAP_TASK_QUEUE`. Default false. */
     taskQueueEnabled(): boolean;

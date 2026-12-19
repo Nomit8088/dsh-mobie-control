@@ -9,7 +9,9 @@ internal object CetusPushPolicy {
   private const val DEDUP_LIFETIME_MS = 605_000L // The source event can be retried for up to ten minutes.
   const val MAX_SEEN = 2048
   val kinds = setOf("session/turn-ended", "approval/request", "question/request")
-  val botKinds = setOf("bot/turn-ended", "bot/confirm-request", "bot/schedule-fired")
+  const val MILESTONE = "bot/task-milestone"
+  val taskKinds = setOf(MILESTONE, "bot/task-attention", "bot/task-result")
+  val botKinds = setOf("bot/turn-ended", "bot/confirm-request", "bot/schedule-fired") + taskKinds
   val hostId = Regex("h_[0-9a-f]{32}")
   val botNodeId = Regex("bn_[0-9a-f]{32}")
   val botId = Regex("[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
@@ -55,6 +57,8 @@ internal object CetusPushPolicy {
   )
 
   data class Preference(val revision: Long, val kinds: Set<String>, val subscriptions: Map<String, String>? = null) {
+    fun kindFor(id: String): String? = subscriptions?.entries?.singleOrNull { it.value == id }?.key?.takeIf { it in kinds }
+
     fun apply(revision: Long, subscriptions: Map<String, String>, isBot: Boolean = false): Preference? {
       val subRegex = if (isBot) botSubscriptionId else subscriptionId
       return copy(subscriptions = subscriptions).takeIf {
@@ -92,7 +96,7 @@ internal object CetusPushPolicy {
     val expectBot = message.targetKind == "bot"
     return preferences.entries.singleOrNull { (targetId, preference) ->
       isBotTarget(targetId) == expectBot &&
-        preference.subscriptions?.any { (kind, id) -> kind in preference.kinds && id == message.subscriptionId } == true
+        preference.kindFor(message.subscriptionId) in allowedKindsForTarget(targetId)
     }?.key
   }
 

@@ -899,7 +899,7 @@ export function BotComputerModal({
               <View style={{ gap: metrics.space.xs }}>
                 <View style={[styles.floatingConfirmBar, { backgroundColor: colors.bgHeader, borderColor: colors.warn }]}>
                   <Text style={text(fonts.tiny, { color: colors.warn, weight: "600", flex: 1 })}>
-                    {`有 ${pendingConfirmations.length} 项待审批操作（可在此直接批准/拒绝）`}
+                    {`有 ${pendingConfirmations.length} 项待审批操作`}
                   </Text>
                   <Pressable
                     accessibilityRole="button"
@@ -912,7 +912,9 @@ export function BotComputerModal({
                 </View>
                 <ScrollView style={{ maxHeight: orientation.isLandscape ? 220 : 320 }} nestedScrollEnabled>
                   <BotConfirmationCard
+                    key={firstConfirmation.confirmation.confirmId}
                     confirmation={firstConfirmation.confirmation}
+                    routeChanged={firstConfirmation.routeChanged}
                     answerable
                     busy={firstConfirmation.submitting}
                     error={firstConfirmation.error}
@@ -931,7 +933,7 @@ export function BotComputerModal({
               >
                 <AlertCircleIcon size={14} color={colors.warn} />
                 <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.warn, weight: "600", flex: 1 })}>
-                  {`待审批：${firstConfirmation.confirmation.title || firstConfirmation.confirmation.toolName}（点击处理）`}
+                  {firstConfirmation.routeChanged ? "目标已改选，原确认已失效（点击处理）" : `待审批：${firstConfirmation.confirmation.title || firstConfirmation.confirmation.toolName}（点击处理）`}
                 </Text>
               </Pressable>
             )}

@@ -222,6 +222,7 @@ export interface PlatformBusinessOptions {
   notifications?: PlatformNotificationRuntime;
   verifiedRegistration?: () => { registrationId: string; epoch: number } | null;
   onPendingReminderClosed?: (hostId: string, reminderId: string, meta?: PendingReminderClosedMeta) => void;
+  shouldNotifyPending?: (hostId: string, item: PendingItem, hasInteractionKeyCap: boolean) => boolean;
   allowsReminder?: (hostId: string, kind: "turn-result" | "approval" | "question") => boolean;
   /** Optional settings bucket for composer drafts and reading anchors. */
   settings?: KeyValueStore;

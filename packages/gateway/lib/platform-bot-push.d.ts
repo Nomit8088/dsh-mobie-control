@@ -1,4 +1,4 @@
-import { type BotPushEventRequest, type BotPushEventResponse, type BotPushPreferencesRequest, type BotPushPreferencesResponse, type BotPushResolveResponse, type BotPushStatusResponse } from '@dsh-mobile/protocol';
+import { type BotTaskPushCapabilitiesRequest, type BotTaskPushCapabilitiesResponse, type BotPushEventRequest, type BotPushEventResponse, type BotPushPreferencesRequest, type BotPushPreferencesResponse, type BotPushResolveResponse, type BotPushStatusResponse } from '@dsh-mobile/protocol';
 import type { PlatformBots } from './platform-bots.ts';
 import type { PlatformControl } from './platform-control.ts';
 import type { PushAppIdentity } from './platform-push.ts';
@@ -26,8 +26,9 @@ export declare class PlatformBotPush {
     private latestLogin;
     private assertPhone;
     private eligibleChannel;
-    status(identity: PushAppIdentity, nodeId: string, botId: string, now: number): BotPushStatusResponse;
+    status(identity: PushAppIdentity, nodeId: string, botId: string, now: number, taskPush?: true): BotPushStatusResponse;
     writePreferences(identity: PushAppIdentity, input: BotPushPreferencesRequest, now: number): BotPushPreferencesResponse;
+    taskCapabilities(nodeId: string, input: BotTaskPushCapabilitiesRequest, now: number): BotTaskPushCapabilitiesResponse;
     writeEvent(nodeId: string, input: BotPushEventRequest, now: number): BotPushEventResponse;
     private checkNewEvent;
     private publish;

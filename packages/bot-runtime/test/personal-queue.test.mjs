@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { BOT_CAP_CORE, BOT_CAP_DSH_DISPATCH, BOT_CAP_PERSONAL } from '@dsh-mobile/protocol';
 import { PersonalQueue } from '../lib/personal-queue.js';
+import { taskHash } from '@dsh-mobile/protocol/task-journal';
 import { appClientFor, connectWs, createTaskServerFixture } from './p456-transport-fixture.mjs';
 
 const target = {hostId: `h_${'1'.repeat(32)}`, sessionId: 'sessionA'};
@@ -47,6 +48,56 @@ function fixture(t, path=':memory:') {
   const rpc = (r, s=actor) => queue.request(s, {...target, ...r});
   return {host, db, queue, rpc};
 }
+
+test('P4 personal records the original item across restart, not the later thread or desktop turn',async t=>{
+  const dir = mkdtempSync(join(tmpdir(),'p4-queue-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const path = join(dir,'queue.sqlite');
+  const owner = {...actor,authEpoch:{botGrant:3},scope:{...actor.scope,botGrantEpoch:3,threadId:'topic'}};
+  const item = turn=>({...target,action:'enqueue',id:taskHash(['personal',actor.accountId,actor.botId,turn]),text:'private'});
+  const events=[];
+  const first=fixture(t,path);
+  first.queue.onObservation=e=>{assert.ok(first.db.isTransaction);events.push(e);};
+  await first.queue.request(owner,item('a'),undefined,'a');
+  await first.queue.request(owner,item('a'),undefined,'a');
+  await first.queue.tick();
+  const id=first.host.sends[0].requestId;
+  await first.queue.close();
+  const second=fixture(t,path);
+  second.queue.onObservation=e=>events.push(e);
+  const later={...owner,scope:{...owner.scope,threadId:'other'}};
+  second.host.state='running';
+  await second.rpc(list,later);
+  second.host.completedId=id;
+  await second.rpc(list,later);
+  assert.deepEqual(events.map(e=>e.phase),['waiting','sending','accepted','running','turn_end']);
+  assert.ok(events.every(e=>e.requestId===id && e.threadId==='topic' && e.sourceMessageId==='user:a' && e.botGrantEpoch===3));
+  assert.equal(second.host.sends.length,0);
+  assert.ok(!JSON.stringify(events).includes('private'));
+  const view=await second.queue.request(later,item('b'),undefined,'b');
+  await second.rpc({action:'edit',revision:view.revision,id:item('b').id,text:'new'},later);
+  assert.deepEqual(events.slice(-2).map(e=>[e.threadId,e.phase]),[['other','waiting'],['other','removed']]);
+  await second.queue.request(later,item('c'));
+  assert.equal(events.length,7);
+});
+
+test('P4 origin projection and personal intent roll back together before delivery',async t=>{
+  const {queue,host,db}=fixture(t);
+  const s={...actor,authEpoch:{botGrant:3},scope:{...actor.scope,botGrantEpoch:3,threadId:'origin'}};
+  const input={...target,action:'enqueue',id:taskHash(['personal',actor.accountId,actor.botId,'x']),text:'task'};
+  queue.onObservation=()=>{throw new Error('rollback');};
+  await assert.rejects(queue.request(s,input,undefined,'x'),/rollback/);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM personal_receipts').get().n,0);
+  await queue.tick();assert.equal(host.sends.length,0);
+  const events=[];
+  queue.onObservation=e=>events.push(e);
+  await queue.request(s,input,undefined,'x');
+  await queue.tick();
+  host.endedId=host.sends[0].requestId;
+  host.state='completed';
+  await queue.request(s,{...target,action:'list'});
+  assert.deepEqual(events.map(e=>e.phase),['waiting','sending','accepted','interrupted']);
+});
 
 test('personal: one durable intent, exact original, consecutive identical text and native priority', async t => {
   const {host, rpc, queue} = fixture(t);

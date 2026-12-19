@@ -7,7 +7,7 @@ const MODEL = "mock/p7-engine";
 const usage = { inputTokens: 5, outputTokens: 5, totalTokens: 10 };
 
 /** Scripted model: a queued plan of tool calls per turn, then a fixed reply. Records every request. */
-function scriptedModel() {
+export function scriptedModel() {
   const model = {
     calls: [],
     label: "",

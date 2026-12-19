@@ -70,7 +70,7 @@ export declare class BotManagedSkills {
         resources: readonly string[];
         enabled: boolean;
         available: boolean;
-        unavailableReason?: "conflict" | "space" | "unavailable" | "disabled" | "model" | "connector" | "dependency" | "resource";
+        unavailableReason?: "conflict" | "space" | "unavailable" | "disabled" | "connector" | "dependency" | "resource" | "model";
         mode?: "dispatch";
         missing?: readonly BotManagedSkillMissing[];
         missingConnectors?: readonly string[];

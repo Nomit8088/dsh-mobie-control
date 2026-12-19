@@ -53,9 +53,10 @@ function localTls(expected = TAILNET_ADDRESS) {
   };
 }
 
-async function bridge(t, upgrade, onConnection, path = BOT_DSH_PATH) {
+async function bridge(t, upgrade, onConnection, path = BOT_DSH_PATH, observe = false) {
   const server = createHttpsServer(tls);
   const wss = new WebSocketServer({ noServer: true });
+  if (observe) wss.on('headers', h => h.push('x-cetus-observe: coord/observe-v1'));
   const sockets = new Set();
   server.on("connection", socket => {
     sockets.add(socket);
@@ -82,6 +83,16 @@ async function bridge(t, upgrade, onConnection, path = BOT_DSH_PATH) {
   const { port } = server.address();
   return { metrics, target: { tailnetEndpoint: `wss://${HOST}:${port}${path}`, tlsSpkiSha256B64: pin } };
 }
+
+test('P4 discovery is local to the pinned v1 socket and never follows the next connection',async t=>{
+  for (const [path,advertised] of [[BOT_DSH_PATH,true],[BOT_DSH_PATH,false],[BOT_TASK_PATH,true]]) {
+    const {target}=await bridge(t,undefined,undefined,path,advertised);
+    const socket=await openDirectDshSocket({...target,...(path===BOT_TASK_PATH?{taskVersion:2}:{})},noAbort,
+      {lookup:lookupTailnet,connectTls:localTls()});
+    assert.equal(socket.observeAdvertised,path===BOT_DSH_PATH && advertised);
+    socket.close();
+  }
+});
 
 test("task mode is explicit on both relay hops and direct TLS, and pins the exact v2 path", { timeout: 5000 }, async t => {
   const { metrics, target } = await bridge(t, undefined, undefined, BOT_TASK_PATH);

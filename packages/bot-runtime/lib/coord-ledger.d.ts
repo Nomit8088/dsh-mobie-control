@@ -1,0 +1,160 @@
+import type { DatabaseSync } from "node:sqlite";
+import { type BotCoordEvent, type BotCoordGoal, type BotCoordItem, type BotCoordRpcArgsMap, type BotDispatchDecision, type BotDispatchPending, type BotTaskPushKind } from "@dsh-mobile/protocol";
+import type { PendingAction } from "./pending-action.ts";
+export interface CoordScope {
+    nodeId: string;
+    botId: string;
+    accountId: string;
+    spaceId: string;
+    threadId: string;
+}
+export interface CoordBinding {
+    hostId: string;
+    grantEpoch: number;
+    switchRevision: number;
+    accountEpoch: number;
+    nodeEpoch: number;
+    botGrantEpoch: number;
+    personalEpoch?: string;
+    sessionId?: string;
+    loginSessionId?: string;
+    loginExpiresAt?: number;
+}
+export interface CoordSource extends CoordScope {
+    route: BotCoordItem["route"];
+    requestId: string;
+    sourceMessageId: string;
+    auth: CoordBinding;
+    sourceRef?: string;
+}
+export interface CoordRow extends CoordSource, BotCoordItem {
+    goalId: string;
+    sourceRevision: number;
+    runId?: string;
+    ended?: boolean;
+    observation?: {
+        sourceId: string;
+        revision: number;
+        kind: string;
+        verifiedAt: number;
+    };
+}
+export type CoordProbe = Pick<CoordRow, keyof CoordScope | 'itemId' | 'requestId' | 'auth' | 'route' | 'delivery' | 'revision' | 'sourceRevision' | 'runId' | 'observation' | 'ended'>;
+export type CoordView = CoordScope & {
+    visible: (row: CoordProbe) => boolean;
+};
+export interface CoordFact {
+    observation?: CoordRow['observation'];
+    receipt?: BotCoordItem["receipt"];
+    revision: number;
+    kind: BotCoordEvent["kind"];
+    summary: string;
+    at: number;
+    delivery?: BotCoordItem["delivery"];
+    execution?: BotCoordItem["execution"];
+    pending?: BotCoordItem["pending"];
+    runId?: string;
+    stageId?: string;
+    evidenceRef?: string;
+    ended?: boolean;
+    sessionId?: string;
+    historical?: boolean;
+    nativeApproval?: boolean;
+    snapshot?: boolean;
+    expiresAt?: number;
+}
+export interface Report {
+    eventId: string;
+    itemId: string;
+    kind: BotTaskPushKind;
+    occurredAt: number;
+    expiresAt: number;
+    attempts: number;
+    status: string;
+}
+/** Shares the turn journal connection. Nested source writes participate in the caller's commit. */
+export declare class CoordLedger {
+    private readonly db;
+    private batch?;
+    onChange?: (row: CoordRow, lastSeq: number) => void;
+    constructor(db: DatabaseSync);
+    atomic<T>(write: () => T): T;
+    beginErase(bot: string, account: string, thread: string): void;
+    cancelErase(bot: string, account: string, thread: string): void;
+    erasing(bot: string, account: string, thread: string): boolean;
+    purge(bot: string | null, account: string, thread?: string): void;
+    row(itemId: string): CoordRow | undefined;
+    contact(itemId: string, revision: number, freshness: BotCoordItem['freshness'], observation?: CoordRow['observation']): void;
+    claimed(confirmId: string, requestId: string): boolean;
+    detached(turnId: string): boolean;
+    isPendingReport(eventId: string): boolean;
+    private readonly cursors;
+    following(s: Pick<CoordScope, 'accountId' | 'botId'>): CoordProbe[];
+    find(source: CoordSource): CoordRow | undefined;
+    /** Only a pre-write intent may establish provenance. Never infer a new association from a later receipt. */
+    start(source: CoordSource, fact: CoordFact): string;
+    private settleProbe;
+    append(itemId: string, fact: CoordFact): boolean;
+    private schedule;
+    due(now: number): Report[];
+    report(r: Report, status: string, nextAt: number): boolean;
+    revalidate(now: number, allowed: (row: CoordRow) => boolean): void;
+    detach(scope: CoordScope, auth: CoordBinding, action: PendingAction, settle: () => void): void;
+    private pending;
+    private change;
+    sweep(now: number, restart?: boolean): void;
+    invalidate(itemId: string, now: number): void;
+    invalidateOwner(botId: string, accountId: string, now: number): void;
+    decide(view: CoordView, args: BotDispatchDecision, now: number, verify: (a: PendingAction, r: CoordRow) => boolean): {
+        value: any;
+    } | {
+        action?: PendingAction | undefined;
+        row?: CoordRow | undefined;
+        value: {
+            confirmId: string;
+            revision: number;
+            state: "claimed" | "denied";
+        };
+    };
+    finish(confirmId: string, state: "unknown" | "settled" | "invalidated", now: number, itemId?: string): void;
+    items(view: CoordView, goalId: string): CoordRow[];
+    private goal;
+    get(view: CoordView, goalId: string, now: number): {
+        goal: BotCoordGoal;
+        items: {
+            freshness: "offline" | "current" | "stale";
+            revision: number;
+            updatedAt: number;
+            receipt?: import("@dsh-mobile/protocol").BotDshDispatchReceipt | undefined;
+            itemId: string;
+            route: "personal" | "managed" | "ordinary";
+            delivery: "sending" | "accepted" | "unknown" | "failed" | "queued" | "denied" | "prepared";
+            execution: "unknown" | "running" | "interrupted" | "failed" | "cancelled" | "succeeded";
+            pending: "none" | "question" | "approval";
+        }[];
+        lastSeq: number;
+        syncedAt: number;
+    };
+    events(view: CoordView, args: BotCoordRpcArgsMap["bot/coord/events"], now: number): {
+        goalId: string;
+        events: BotCoordEvent[];
+        nextSeq: number;
+        hasMore: boolean;
+        resetRequired: boolean;
+    };
+    list(view: CoordView, args: BotCoordRpcArgsMap["bot/coord/list"], now: number, dispatch?: boolean): {
+        nextCursor: string;
+        items: BotDispatchPending[];
+    } | {
+        nextCursor?: undefined;
+        items: BotDispatchPending[];
+    } | {
+        nextCursor: string;
+        goals: BotCoordGoal[];
+        syncedAt: number;
+    } | {
+        nextCursor?: undefined;
+        goals: BotCoordGoal[];
+        syncedAt: number;
+    };
+}
