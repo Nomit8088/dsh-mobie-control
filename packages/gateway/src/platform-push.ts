@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import type { SQLInputValue } from 'node:sqlite';
 import {
+  BOT_TASK_PUSH_KINDS,
   PLATFORM_CLOCK_TOLERANCE_MS, platformCanonicalJson, PUSH_AUTHORIZATION_LIFETIME_MS, PUSH_CAPABILITY,
   PUSH_EVENT_LIFETIME_MS, PUSH_HOST_PRESENCE_MS, PUSH_KINDS, PUSH_MAX_RECIPIENTS, type PushCapabilities, type PushChannelRequest,
   type PushChannelResponse, type PushDeviceProviderName, type PushEventRequest, type PushEventResponse, type PushKind, type PushPreferencesRequest,
@@ -158,7 +159,17 @@ export class PlatformPush {
     return row?.login_session_id;
   }
 
+  private clearTaskSubscriptions(registrationId: string): void {
+    // Task kinds require fresh opt-in on each generation, including a change of login.
+    this.run(`DELETE FROM platform_bot_push_subscriptions WHERE registration_id=? AND kind IN (${BOT_TASK_PUSH_KINDS.map(() => '?').join(',')})`,
+      registrationId, ...BOT_TASK_PUSH_KINDS);
+  }
+
   private invalidateChannel(channel: Channel): void {
+    this.clearTaskSubscriptions(channel.registration_id);
+    this.run(`UPDATE platform_bot_push_deliveries SET state='invalidated',claim_until=NULL,attempt_id=NULL
+      WHERE registration_id=? AND login_id=? AND generation=? AND state<>'invalidated'`,
+    channel.registration_id, channel.login_id, channel.generation);
     this.run(`UPDATE platform_push_deliveries SET state='invalidated',claim_until=NULL,attempt_id=NULL
       WHERE registration_id=? AND login_id=? AND generation=? AND state<>'invalidated'`,
     channel.registration_id, channel.login_id, channel.generation);
@@ -197,7 +208,10 @@ export class PlatformPush {
           this.retireChannel(found);
         }
       }
-      if (!previous) this.room('channels', MAX_CHANNELS);
+      if (!previous) {
+        this.room('channels', MAX_CHANNELS);
+        this.clearTaskSubscriptions(identity.registrationId);
+      }
       if (previous && (!sameLogin || input.channelGeneration > previous.generation || !active)) this.invalidateChannel(previous);
       if (previous && !sameLogin) this.run('DELETE FROM platform_push_preferences WHERE registration_id=?', identity.registrationId);
       const stable = previous && sameLogin && input.channelGeneration === previous.generation && active;

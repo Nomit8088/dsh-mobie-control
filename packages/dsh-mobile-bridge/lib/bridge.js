@@ -9,6 +9,7 @@ import { mkdir } from "node:fs/promises";
 import { parsePublicPlatformOrigin, BRIDGE_CAPABILITIES, CAP_ATTACHMENT, CAP_DEVICE, CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE, CAP_PENDING_INTERACTION_KEY, CAP_SESSION_QUEUE, DEFAULT_LIMITS, DEFAULT_SNAPSHOT_MAX_BYTES } from "@dsh-mobile/protocol";
 import { BridgeError, parsePersonalHostRequest, toWireError } from "@dsh-mobile/protocol";
 import { PersonalHost } from "./personal-host.js";
+import { DispatchObservation, dispatchRpcId } from "./dispatch-observation.js";
 import { BOT_TASK_EXPORT_CHUNK_BYTES, isBotTaskReadMethod } from "@dsh-mobile/protocol";
 import { BOT_DSH_METHODS, isTailnetHost, makeResError, makeResOk, platformCanonicalJson } from "@dsh-mobile/protocol";
 import { CAP_NAS, NAS_LIMITS, parseNasTarget, parseNasReadRequest } from "@dsh-mobile/protocol";
@@ -765,6 +766,8 @@ export class Bridge {
         if (!botEndpointConfigured)
             this.log("warn", "botDshTailnetHost must be a .ts.net DNS name");
         const botDshTransport = platformPlane && botEndpointConfigured ? new BotDshTransport({
+            allowObserve: !this.config.personalBot && !this.taskModeActive && !!this.optionalService('agents')?.get
+                && !!this.optionalService('sessions')?.flush,
             admission: platformPlane.admission,
             available: () => !this.stopped && platformPlane.businessAvailable,
             createHandshake: () => platformPlane.createBotDshHandshake(),
@@ -1475,6 +1478,14 @@ export class Bridge {
         }
     }
     personalHost;
+    observations;
+    observationHost(sessions) {
+        return {
+            resolve: (id) => sessions.resolveAgent(id),
+            agent: (id) => this.optionalService('agents')?.get(id),
+            flush: (session) => this.optionalService('sessions')?.flush?.(session),
+        };
+    }
     personalAuthorized(scope, botId) {
         const config = this.config.personalBot;
         const plane = this.platformPlane;
@@ -1650,6 +1661,13 @@ export class Bridge {
                 }
                 break;
             }
+            case 'coord/observe': {
+                if (!scope.observeScope || this.config.personalBot)
+                    throw new BridgeError('permission/denied');
+                const observations = this.observations ??= new DispatchObservation(this.dataDir);
+                value = await observations.read(scope, args, this.observationHost(sessions));
+                break;
+            }
             case "session/send": {
                 botDshArgs(args, "sessionId", "requestId", "mode", "content");
                 const send = parseSendArgs(args);
@@ -1657,8 +1675,15 @@ export class Bridge {
                     || !args.content.every(part => Object.keys(part).length === 2)) {
                     throw new BridgeError("protocol/args-invalid", "Bot DSH sends support queued plain text");
                 }
-                const requestId = "bot_dsh_" + sha256Hex(JSON.stringify([scope.accountId, scope.nodeId, send.requestId]));
+                const requestId = dispatchRpcId(scope, send.requestId);
                 const content = send.content.flatMap(part => part.type === "text" ? [{ type: "text", text: part.text }] : []);
+                if (scope.observeScope) {
+                    if (content.length !== 1)
+                        throw new BridgeError('protocol/args-invalid');
+                    const observations = this.observations ??= new DispatchObservation(this.dataDir);
+                    await observations.reserve(scope, { sessionId: send.sessionId, requestId: send.requestId }, content[0].text, this.observationHost(sessions));
+                    scope.authorize();
+                }
                 value = await botDshWrite(() => sessions.prompt({ sessionId: send.sessionId, requestId, mode: "queue", content }, scope.authorize));
                 break;
             }
@@ -2847,6 +2872,7 @@ export class Bridge {
             return;
         this.stopped = true;
         this.personalHost?.close();
+        this.observations?.close();
         // C-03 lifecycle: (1) stop admission FIRST — from this instant no new
         // platform business may start and every publication fence denies, so a
         // deferred callback/stream cannot publish after the host starts closing.

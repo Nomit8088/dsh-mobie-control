@@ -1,5 +1,5 @@
 import { createHmac } from 'node:crypto';
-import type { BotPushKind, PushKind, WebhookChannel, WebhookErrorCode } from '@dsh-mobile/protocol';
+import type { BotPushKind, BotTaskPushKind, PushKind, WebhookChannel, WebhookErrorCode } from '@dsh-mobile/protocol';
 import type { WebhookHttpRequest, WebhookHttpResult } from './platform-webhook-net.ts';
 
 export type WebhookEventKind = PushKind | 'webhook/test' | 'system/trust';
@@ -16,7 +16,7 @@ export interface WebhookNotificationContext {
 }
 
 export interface BotWebhookNotificationContext {
-  kind: BotPushKind;
+  kind: Exclude<BotPushKind, BotTaskPushKind>;
   nodeId: string;
   botId: string;
   botDisplayName: string;
@@ -204,7 +204,7 @@ export function buildWebhookRequest(
   }
 }
 
-const BOT_EVENT_COPY: Record<BotPushKind, { title: string; summary: string; urgent: boolean }> = {
+const BOT_EVENT_COPY: Record<BotWebhookNotificationContext['kind'], { title: string; summary: string; urgent: boolean }> = {
   'bot/turn-ended': {
     title: '[Cetus Bot] 回合已完成',
     summary: 'Bot 回合已完成，请打开 Cetus App 查看结果。',

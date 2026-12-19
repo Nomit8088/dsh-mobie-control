@@ -12,7 +12,7 @@ import { createTool } from "@mastra/core/tools";
 import { z } from "zod";
 import { LibSQLStore } from "@mastra/libsql";
 import { Memory, asUserTurn } from "@mastra/memory";
-import { BOT_DEFAULT_LIMITS, BOT_DSH_MAX_RECEIPTS_PER_TURN, BotError, botAgentId, botMainThreadId, botResourceId, botValueCanonicalJson, isBotGroupId, isBotId, toBotWireError, } from "@dsh-mobile/protocol";
+import { BOT_DEFAULT_LIMITS, BOT_DSH_MAX_RECEIPTS_PER_TURN, BotError, botAgentId, botMainThreadId, botResourceId, botValueCanonicalJson, isBotGroupId, isBotId, parseBotCoordResult, toBotWireError, } from "@dsh-mobile/protocol";
 import { StreamErrorRetryProcessor } from "@mastra/core/processors";
 import { nodeSha256Hex } from "../admission.js";
 import { classifyComputerExecRisk, evaluateComputerExecPrecheck, formatComputerToolProgressSummary, mountAdminComputerTools, } from "../capabilities/computer.js";
@@ -23,10 +23,12 @@ import { createConnectorTools } from "./connector-tools.js";
 import { createContextAccess, projectGroupContext } from "./context-access.js";
 import { ActionTools } from "./action-tools.js";
 import { dependencyMounted, discovery, guardTools, projectMcp, readSources, selectWriteServer, stableTools } from "./turn-capabilities.js";
-import { instructionOf, permitsDelegation, turnIntent } from "./turn-intent.js";
+import { asksTaskStatus, instructionOf, permitsDelegation, requestedRoute, turnIntent } from "./turn-intent.js";
 import { selectContextHistory, selectContextMemories, contextCacheKey } from "./context-budget.js";
 import { appConnectorAccessForSchedule } from "../app-connector-access.js";
 import { createDshDispatchTools, isDshWriteTool } from "../capabilities/dsh-dispatch.js";
+import { ExecutionTargets } from "../execution-target.js";
+import { digestApproval, dispatchActor, dispatchAuthorization } from "../pending-action.js";
 import { createEnvironmentTools } from "../capabilities/environments.js";
 import { THREAD_SUGGEST_GUIDANCE, createThreadSuggestTool, isThreadSuggestionEligible, } from "../capabilities/thread-suggest.js";
 import { loadPublicReadOnlyMcpTools, resolveBotSearchOptions, } from "../capabilities/search.js";
@@ -808,6 +810,36 @@ export class MastraEngine {
         });
         this.#backgroundTasks.add(task);
     }
+    /** Mastra 1.86 parks both workflow layers under one run ID and mirrors the approval on the assistant message. */
+    async retireDispatchRun(threadId, resourceId, runId, toolCallId) {
+        const workflows = await this.#storage.getStore("workflows");
+        const memory = await this.#storage.getStore("memory");
+        if (!workflows || !memory || !runId || !toolCallId)
+            return false;
+        const { messages } = await memory.listMessages({ threadId, resourceId, perPage: 16, includeTotal: false,
+            orderBy: { field: "createdAt", direction: "DESC" } });
+        const message = messages.find(m => {
+            if (m.role !== "assistant" || m.threadId !== threadId || m.resourceId !== resourceId)
+                return false;
+            const pending = m.content.metadata?.pendingToolApprovals;
+            return pending && Object.keys(pending).length === 1 && pending[toolCallId]?.runId === runId
+                && pending[toolCallId].toolName === "bot_dsh_dispatch";
+        });
+        if (!message)
+            return false;
+        const parts = message.content.parts.filter(p => p.type !== "tool-invocation" || p.toolInvocation.toolCallId !== toolCallId);
+        if (parts.length === message.content.parts.length)
+            return false;
+        const runs = await Promise.all(["executionWorkflow", "agentic-loop"].map(workflowName => workflows.getWorkflowRunById({ runId, workflowName })));
+        if (runs.some(run => !run || run.runId !== runId || run.resourceId !== resourceId))
+            return false;
+        for (const run of runs) {
+            await workflows.deleteWorkflowRunById({ workflowName: run.workflowName, runId, storageVersion: run.storageVersion });
+        }
+        const { pendingToolApprovals: _removed, ...metadata } = message.content.metadata ?? {};
+        await memory.saveMessages({ messages: [{ ...message, content: { ...message.content, parts, metadata } }] });
+        return true;
+    }
     async loadChronologicalThreadMessages(threadId, resourceId) {
         const memoryStore = await this.#storage.getStore("memory");
         if (!memoryStore)
@@ -1586,7 +1618,7 @@ export class MastraEngine {
                 }
                 signal.throwIfAborted();
             }
-            for (const tool of ["bot_dsh_read", "bot_dsh_dispatch", "bot_dsh_stop", "bot_dsh_environments", "bot_dsh_personal"])
+            for (const tool of ["bot_dsh_read", "bot_dsh_dispatch", "bot_dsh_stop", "bot_dsh_environments", "bot_dsh_personal", "bot_resolve_execution_target"])
                 delete assembled[tool];
             if (!unattended && dshTools && (!gate || gate.dshHosts.size > 0)) {
                 Object.assign(assembled, gate ? restrictDshTools(dshTools, gate) : dshTools);
@@ -1652,7 +1684,7 @@ export class MastraEngine {
                                     || key === "bot_wecom_cli" || key === "bot_mail" || key.startsWith("mcp_")
                                     ? "connectors"
                                     : undefined;
-                const groupToolPermission = key.startsWith("bot_dsh_") ? "dshDispatch"
+                const groupToolPermission = key.startsWith("bot_dsh_") || key === "bot_resolve_execution_target" ? "dshDispatch"
                     : /^(?:bot_gitlab_|bot_cteam_|bot_obsidian_)/.test(key) ? "connectors" : undefined;
                 const permission = requiredPerm ?? groupToolPermission;
                 const wrapped = Object.create(Object.getPrototypeOf(tool));
@@ -1774,6 +1806,8 @@ export class MastraEngine {
         assertAccess?.();
         signal.throwIfAborted();
         const now = this.#now();
+        if (!groupContext && this.#ledger.coord.erasing(scope.botId, scope.accountId, threadId))
+            throw new BotError('turn/busy');
         const intent = this.#ledger.beginTurnIntent({
             botId: intentBotId,
             accountId: scope.accountId,
@@ -1913,6 +1947,56 @@ export class MastraEngine {
                 handle.spaceCheck = checkSpace;
                 spaceGuarded = true;
             }
+            const userMessageId = `user:${turnId}`;
+            const author = groupContext
+                ? { id: "group-participant", name: "Current group participant", role: "user" }
+                : { id: scope.accountId, name: scope.accountId, role: "user" };
+            if (input.coordStatus && memory && !groupContext && !attachments?.length && !input.spaceTarget && !spaceRoute?.spaceId
+                && scope.permissions.dshDispatch && asksTaskStatus(text)) {
+                const check = () => {
+                    turnController.signal.throwIfAborted();
+                    assertAccess?.("dshDispatch");
+                    checkSpace();
+                };
+                check();
+                const reply = await input.coordStatus();
+                check();
+                if (reply?.trim()) {
+                    this.#ledger.markTurnDispatched(turnId, this.#now());
+                    yield { type: "started", turnId, requestId, threadId, model: effectiveModel, startedAt: now };
+                    const store = await this.#storage.getStore("memory");
+                    if (!store)
+                        throw new BotError("turn/failed");
+                    check();
+                    const assistantMessageId = `assistant:${turnId}`;
+                    // Adjacent snapshot turns can finish within one millisecond. Keep history order independent of message IDs.
+                    const previousAt = this.listRecentHistory(threadId, memory.resource, 1).items[0]?.createdAt ?? 0;
+                    const askedAt = Math.max(now, previousAt + 1);
+                    const answeredAt = Math.max(askedAt + 1, this.#now());
+                    const messages = [
+                        { messageId: userMessageId, role: "user", content: text, createdAt: askedAt },
+                        { messageId: assistantMessageId, role: "assistant", content: reply, createdAt: answeredAt },
+                    ];
+                    await store.saveMessages({ messages: messages.map(m => ({
+                            id: m.messageId, threadId, resourceId: memory.resource, role: m.role, createdAt: new Date(m.createdAt),
+                            content: { format: 2, parts: [{ type: "text", text: m.role === "user" ? asUserTurn(author, text).content : reply }] },
+                        })) });
+                    try {
+                        check();
+                    }
+                    catch (error) {
+                        await this.#memory.deleteMessages([userMessageId, assistantMessageId]);
+                        throw error;
+                    }
+                    this.#ledger.threads.indexHistoryMessages(scope.botId, scope.accountId, threadId, messages, answeredAt);
+                    this.#ledger.threads.applyAutoTitle(scope.botId, scope.accountId, threadId, answeredAt);
+                    this.#ledger.settleTurn(turnId, "completed", { usage: totalUsage, estimatedTokens: 0 }, answeredAt);
+                    settled = true;
+                    yield { type: "terminal", turnId, requestId, threadId, status: "completed", text: reply, assistantMessageId,
+                        usage: totalUsage, finishedAt: answeredAt };
+                    return;
+                }
+            }
             const profile = !groupPrivacy || groupPrivacy.personalInstructions || groupPrivacy.personalMemory || groupPrivacy.privateSkills
                 ? this.#ledger.getPersonalSettingsProfile(scope.botId, scope.accountId) : undefined;
             const memoryEnabled = profile?.memoryEnabled ?? false;
@@ -1956,6 +2040,7 @@ export class MastraEngine {
             let history = [];
             const scopedMemory = spaceRoute || groupGlobalOnly ? { memory: this.#ledger.spaceMemory, accountId: scope.accountId } : undefined;
             let contextAccess = createContextAccess([], threadId, scopedMemory);
+            let recent;
             let availableIds = new Set();
             if (memory) {
                 // L3 dynamic token rolling compression leaves raw history in mastra.sqlite.
@@ -1970,8 +2055,17 @@ export class MastraEngine {
                 for (let i = 0; i < existingMessages.length; i += 500) {
                     const page = existingMessages.slice(i, i + 500);
                     const evidence = this.#ledger.readTurnEvidence(scope.botId, scope.accountId, threadId, page.map(m => m.id));
-                    for (const m of page) {
+                    for (const [index, m] of page.entries()) {
                         const receipt = evidence.get(m.id);
+                        if (recent && m.role === "user" && m.id.startsWith("user:") && this.#ledger.coord.detached(m.id.slice(5))) {
+                            recent = undefined;
+                        }
+                        if (receipt?.dshDispatches?.length && i + index >= existingMessages.length - this.#memoryConfig.hotMaxMessages) {
+                            const indexed = this.#ledger.threads.getIndexedMessage(scope.botId, scope.accountId, m.id);
+                            const sameSpace = spaceRoute?.spaceId ? indexed?.spaceId === spaceRoute.spaceId && indexed.contextId === spaceRoute.contextId
+                                : !indexed?.spaceId;
+                            recent = sameSpace && receipt.dshDispatches.length === 1 ? receipt.dshDispatches[0] : undefined;
+                        }
                         if (m.role !== "user" && (receipt?.dshDispatches?.length || receipt?.connectorHints?.length || receipt?.sources?.length)) {
                             Object.assign(m, { role: "tool", content: {}, text: "" });
                         }
@@ -2057,7 +2151,6 @@ export class MastraEngine {
                 this.#computerTurns.set(turnId, computerTurnState);
             }
             const approvedAppWrites = new Map();
-            const digestApproval = (args, binding) => nodeSha256Hex(Buffer.from(botValueCanonicalJson(binding ? { args, binding } : args)));
             const consumeApproval = (tool, callId, args, binding) => {
                 const approved = callId ? approvedAppWrites.get(callId) : undefined;
                 if (!callId || !approved || approved.tool !== tool || approved.digest !== digestApproval(args, binding)) {
@@ -2068,7 +2161,8 @@ export class MastraEngine {
             const dshService = this.#options.dshDispatch;
             const dshSession = scope.permissions.dshDispatch && input.dshSession?.botId === scope.botId
                 && input.dshSession.accountId === scope.accountId && input.dshSession.nodeId === scope.nodeId
-                && input.dshSession.context.dshDispatch ? input.dshSession : undefined;
+                && input.dshSession.context.dshDispatch
+                ? (!groupContext && input.trackDispatch ? dispatchActor(input.dshSession, threadId) : input.dshSession) : undefined;
             const grant = () => {
                 const current = dshSession && dshService?.turnGrant(dshSession);
                 if (!current)
@@ -2106,8 +2200,17 @@ export class MastraEngine {
                 checkServers(loadedServers);
             };
             handle.spaceCheck = checkTurn;
+            const instruction = instructionOf(text);
+            const targets = dshSession && dshService && initialGrant ? new ExecutionTargets({
+                service: dshService, actor: dshSession, signal: turnController.signal, hosts, threadId, turnId, text, recent, checkTurn,
+                personal: !groupContext && !!dshSession.context.personal && dshSession.scope.personalDefinitionRevision !== undefined && !attachments?.length
+                    && requestedRoute(instruction) !== "ordinary" && turnIntent(instruction) !== "stop",
+            }) : undefined;
             const dsh = dshSession && dshService && initialGrant
                 ? createDshDispatchTools({ service: dshService, session: dshSession, signal: turnController.signal, hosts,
+                    trackDispatch: groupContext ? undefined : input.trackDispatch,
+                    targets, checkTurn, aggregate: !groupContext && (this.#options.executionTargets ?? this.#config.dshDispatch?.executionTargets),
+                    routeChoice: !groupContext && ["continue", "create", "dispatch"].includes(turnIntent(instruction)) ? input.routeChoice : undefined,
                     ...(!groupContext && !attachments?.length ? { original: { ledger: this.#ledger, turnId, text } } : {}),
                     consumeApproval: (tool, callId, args, binding) => {
                         if (dshDispatches.length >= BOT_DSH_MAX_RECEIPTS_PER_TURN && tool === "bot_dsh_dispatch")
@@ -2124,7 +2227,6 @@ export class MastraEngine {
             if (dsh && dshSession && !groupContext && this.#options.listEnvironments) {
                 Object.assign(dsh.tools, createEnvironmentTools(dshSession, turnController.signal, this.#options.listEnvironments));
             }
-            const instruction = instructionOf(text);
             const publicSearch = turnIntent(instruction) === "external" && /联网|网页|网上|web search/iu.test(instruction);
             const reads = readSources(servers, text);
             const selected = !publicSearch ? reads.selected ?? selectWriteServer(servers, text) : undefined;
@@ -2199,10 +2301,6 @@ export class MastraEngine {
             assertAccess?.();
             turnController.signal.throwIfAborted();
             const labels = attachmentContent?.labels ?? [];
-            const userMessageId = `user:${turnId}`;
-            const author = groupContext
-                ? { id: "group-participant", name: "Current group participant", role: "user" }
-                : { id: scope.accountId, name: scope.accountId, role: "user" };
             const authoredMessage = {
                 ...asUserTurn(author, labels.length > 0 ? `${text}\n\n${labels.join("\n")}` : text),
                 id: userMessageId,
@@ -2417,9 +2515,11 @@ export class MastraEngine {
             let currentStream = await agent.stream(messages, streamOptions());
             currentStreamRef = { get current() { return currentStream; } };
             const toolCallsById = new Map();
+            let detached;
             let continueLoop = true;
             while (continueLoop) {
                 continueLoop = false;
+                let approvalCount = 0;
                 let pendingApproval = null;
                 for await (const chunk of currentStream.fullStream) {
                     if (!turnController.signal.aborted)
@@ -2537,6 +2637,7 @@ export class MastraEngine {
                     else if (cType === "tool-call-approval") {
                         if (shared)
                             throw new BotError("capability/forbidden");
+                        approvalCount++;
                         pendingApproval = {
                             runId: String(payload?.runId ?? currentStream.runId ?? ""),
                             toolCallId: String(payload?.toolCallId ?? ""),
@@ -2665,6 +2766,27 @@ export class MastraEngine {
                     const summary = !approvalDetails && spaceRoute?.spaceId && pendingApproval.toolName.startsWith("bot_schedule_")
                         ? `${described.summary} · space ${spaceRoute.spaceId}` : described.summary;
                     const ttlMs = this.#options.confirmationTtlMs ?? BOT_DEFAULT_LIMITS.confirmationTtlMs;
+                    if (input.detachDispatch && approvalCount === 1 && pendingApproval.toolName === "bot_dsh_dispatch"
+                        && dshDetails && dshSession && dshService && dsh && memory && !groupContext && !attachments?.length
+                        && !input.spaceTarget && !spaceRoute?.spaceId && !dshDispatches.length) {
+                        checkTurn();
+                        const prepared = dsh.pendingDispatch(pendingApproval.args);
+                        const authorization = dispatchAuthorization(dshSession, dshService);
+                        const createdAt = this.#now();
+                        const expiresAt = Math.min(createdAt + ttlMs, targets.expiresAt);
+                        const card = parseBotCoordResult("bot/dispatch/pending", { items: [{ confirmId, turnId, revision: 1,
+                                    toolCallId: pendingApproval.toolCallId, argsDigest, expiresAt, preview: { ...dshDetails.preview, title, summary } }] })?.items[0];
+                        if (prepared && authorization && card && expiresAt > createdAt
+                            && this.readTaskText({ ...scope, threadId }, userMessageId) === text
+                            && await this.retireDispatchRun(threadId, memory.resource, pendingApproval.runId, pendingApproval.toolCallId)) {
+                            detached = { ...prepared, authorization, confirmId, toolCallId: card.toolCallId, argsDigest, preview: card.preview,
+                                title, summary, createdAt, expiresAt, args: pendingApproval.args, binding: dshDetails.binding,
+                                nodeId: scope.nodeId, botId: scope.botId, accountId: scope.accountId, threadId, turnId, requestId,
+                                sourceMessageId: userMessageId, text,
+                                settlement: { ...(hasUsage ? { usage: totalUsage } : {}), estimatedTokens: estimateFallbackTokens() } };
+                            break;
+                        }
+                    }
                     const created = this.#ledger.createConfirmation({
                         confirmId,
                         nodeId: scope.nodeId,
@@ -2704,7 +2826,7 @@ export class MastraEngine {
                         accountId: scope.accountId,
                         toolCallId: pendingApproval.toolCallId,
                         ttlMs,
-                        signal: turnController.signal,
+                        signal: dshDetails?.changed ? AbortSignal.any([turnController.signal, dshDetails.changed]) : turnController.signal,
                         handle,
                     });
                     yield {
@@ -2736,6 +2858,16 @@ export class MastraEngine {
                                 reason: decisionOutcome.reason,
                                 at: this.#now(),
                             };
+                        }
+                        if (!turnController.signal.aborted && decisionOutcome.reason === "cancelled" && dshDetails?.changed?.aborted) {
+                            checkTurn();
+                            const reason = dsh?.reselect(pendingApproval.toolName);
+                            if (!reason)
+                                throw new BotError("dsh/target-changed");
+                            currentStream = await agent.declineToolCall({ runId: pendingApproval.runId, toolCallId: pendingApproval.toolCallId,
+                                reason, ...streamOptions() });
+                            continueLoop = true;
+                            continue;
                         }
                         if (decisionOutcome.reason === "expired") {
                             const finishedAt = this.#now();
@@ -2776,6 +2908,7 @@ export class MastraEngine {
                     if (turnController.signal.aborted)
                         break;
                     if (decisionOutcome.approved) {
+                        dshDetails?.assertCurrent?.();
                         // Server-side double check: ONLY activate turn grant when tool is `bot_computer_exec`,
                         // risk is L2 (`standard`), policy is `smart`, and Bot computer control is still enabled.
                         if (decisionOutcome.grantScope === "turn" && isComputerExec && execRisk?.level === "standard") {
@@ -2933,10 +3066,22 @@ export class MastraEngine {
                     });
                 });
             }
-            this.#ledger.settleTurn(turnId, "completed", {
-                ...(hasUsage ? { usage: totalUsage } : {}),
-                estimatedTokens: estimateFallbackTokens(),
-            }, finishedAt);
+            if (detached) {
+                if (toolsCleanup)
+                    await toolsCleanup();
+                toolsCleanup = null;
+                checkTurn();
+                if (this.#now() >= detached.expiresAt)
+                    throw new BotError("confirm/expired");
+                dsh.releaseDispatch(detached.args);
+                input.detachDispatch(detached);
+                this.#activeTurns.delete(turnId);
+            }
+            else {
+                this.#ledger.settleTurn(turnId, "completed", {
+                    ...(hasUsage ? { usage: totalUsage } : {}), estimatedTokens: estimateFallbackTokens(),
+                }, finishedAt);
+            }
             settled = true;
             this.#ledger.appendAudit({
                 at: finishedAt,
@@ -3304,6 +3449,27 @@ export class MastraEngine {
     async updateThread(scope, threadId, patch) {
         return this.#ledger.threads.updateThread(scope.botId, scope.accountId, threadId, patch, this.#now());
     }
+    async eraseThreadMessages(scope, threadId) {
+        const { botId, accountId } = scope;
+        const existing = await this.#memory.getThreadById({ threadId });
+        for (const handle of this.#activeTurns.values()) {
+            if (handle.botId === botId && handle.accountId === accountId && handle.threadId === threadId)
+                throw new BotError('turn/busy');
+        }
+        this.#ledger.coord.beginErase(botId, accountId, threadId);
+        try {
+            if (existing)
+                await this.#memory.deleteThread(threadId);
+        }
+        catch (error) {
+            // Only a confirmed intact store can restore the old pending cards.
+            if (await this.#memory.getThreadById({ threadId }).catch(() => null))
+                this.#ledger.coord.cancelErase(botId, accountId, threadId);
+            else
+                this.#ledger.coord.purge(botId, accountId, threadId);
+            throw error;
+        }
+    }
     async clearThread(scope, threadId) {
         const now = this.#now();
         const current = this.#ledger.threads.resolveOwnedThread(scope.botId, scope.accountId, threadId, now);
@@ -3314,17 +3480,13 @@ export class MastraEngine {
         }
         const resourceId = botResourceId(scope.botId, scope.accountId);
         const existingMessages = await this.loadChronologicalThreadMessages(threadId, resourceId);
-        const existingThread = await this.#memory.getThreadById({ threadId }).catch(() => null);
-        if (existingThread) {
-            await this.#memory.deleteThread(threadId);
-        }
-        // Recreate empty Mastra thread immediately so any schedules targeting this thread remain healthy
-        await this.ensureThread(scope.botId, scope.accountId, threadId, current.title);
+        await this.eraseThreadMessages(scope, threadId);
         // Clear ONLY L3 summary and thread history index (L1/L2 memories remain untouched)
         this.#actions.clear(scope.nodeId, scope.accountId, scope.botId);
         const cleared = this.#ledger.threads.clearThreadData(scope.botId, scope.accountId, threadId, now);
         // P7: the topic keeps its primary space; its temporary contexts and their history go with the messages.
         this.#ledger.forgetSpaceThread(scope.botId, scope.accountId, threadId, { keepBinding: true });
+        await this.ensureThread(scope.botId, scope.accountId, threadId, current.title);
         return {
             thread: cleared.thread,
             clearedMessages: Math.max(existingMessages.length, cleared.clearedIndexCount),
@@ -3344,10 +3506,7 @@ export class MastraEngine {
         if (this.#ledger.countActiveSchedulesForThread(scope.botId, scope.accountId, threadId) > 0) {
             throw new BotError("thread/has-active-schedules", "thread has active schedules; pause or delete them first");
         }
-        const existingThread = await this.#memory.getThreadById({ threadId }).catch(() => null);
-        if (existingThread) {
-            await this.#memory.deleteThread(threadId);
-        }
+        await this.eraseThreadMessages(scope, threadId);
         this.#ledger.threads.deleteThreadRecord(scope.botId, scope.accountId, threadId, now);
         this.#actions.clear(scope.nodeId, scope.accountId, scope.botId);
         this.#ledger.forgetSpaceThread(scope.botId, scope.accountId, threadId, { keepBinding: false });

@@ -1,5 +1,6 @@
 import type { ScrubRow } from "./turn-scrubber-model.ts";
 import type { ReplyPart } from "../../chat/bot-reply-plan.ts";
+import type { BotCoordEvent } from "@dsh-mobile/protocol";
 
 /**
  * Rows for the inverted bot transcript. Index 0 is the visual bottom, so the
@@ -7,7 +8,8 @@ import type { ReplyPart } from "../../chat/bot-reply-plan.ts";
  */
 export interface BotTranscriptRow {
   readonly key: string;
-  readonly kind: "message" | "streaming" | "reconnecting" | "recovery" | "history" | "confirmation";
+  readonly kind: "message" | "streaming" | "reconnecting" | "recovery" | "history" | "confirmation" | "report";
+  readonly report?: BotCoordEvent;
   readonly messageId?: string;
   readonly confirmId?: string;
   readonly groupKey?: string;
@@ -17,6 +19,8 @@ export interface BotTranscriptRow {
 
 export function buildBotTranscriptRows(input: {
   messageIds: readonly string[];
+  reports?: readonly BotCoordEvent[];
+  messageTimes?: ReadonlyMap<string,number>;
   confirmationIds: readonly string[];
   streaming: boolean;
   reconnecting: boolean;
@@ -34,11 +38,22 @@ export function buildBotTranscriptRows(input: {
   if (input.streaming) rows.push({ key: "streaming", kind: "streaming" });
   if (input.showRecovery) rows.push({ key: "recovery", kind: "recovery" });
   if (input.showTailHistory) rows.push({ key: "history", kind: "history" });
+  const reports = input.reports?.filter(e => e.kind === "milestone" || e.kind === "failure" || e.kind === "final")
+    .sort((a,b) => b.occurredAt - a.occurredAt || b.seq - a.seq) ?? [];
+  let next = 0;
+  const insertReports = (since: number) => {
+    while (next < reports.length && reports[next]!.occurredAt >= since) {
+      const report = reports[next++]!;
+      rows.push({key:`report:${report.eventId}`,kind:"report",report});
+    }
+  };
   for (let index = input.messageIds.length - 1; index >= 0; index -= 1) {
     const messageId = input.messageIds[index];
     if (!messageId) continue;
+    insertReports(input.messageTimes?.get(messageId) ?? Infinity);
     rows.push({ key: messageId, kind: "message", messageId });
   }
+  insertReports(0);
   return rows;
 }
 

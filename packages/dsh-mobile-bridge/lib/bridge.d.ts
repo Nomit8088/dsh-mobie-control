@@ -166,6 +166,8 @@ export declare class Bridge {
     private putTaskContext;
     private takeTaskContext;
     private personalHost?;
+    private observations?;
+    private observationHost;
     personalAuthorized(scope: string, botId: string): boolean;
     private handleBotDshRequest;
     private handleRequest;

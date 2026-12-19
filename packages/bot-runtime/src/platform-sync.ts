@@ -49,6 +49,9 @@ import {
   parseBotNodeUsageReportResponse,
   parseBotPersonalNodeSyncResponse,
   parseBotPushEventResponse,
+  parseBotTaskPushCapabilitiesResponse,
+  type BotTaskPushCapabilitiesRequest,
+  type BotTaskPushCapabilitiesResponse,
   parseBotSigned,
   parseBotDshSignedLease,
   parsePlatformSigned,
@@ -1037,6 +1040,23 @@ export class BotPlatformSync {
         if (command.payload.change.type === "delete") break;
       }
     }
+  }
+
+  async taskPushCapabilities(
+    request: BotTaskPushCapabilitiesRequest,
+    signal?: AbortSignal,
+  ): Promise<BotTaskPushCapabilitiesResponse> {
+    const response = await this.authenticatedNodeRequest({
+      path: PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, method: "POST", purpose: "bot-node-push", body: request, signal,
+    }).catch(error => {
+      // An old Gateway only recognizes publish/revoke on this endpoint.
+      if (error instanceof PlatformSyncHttpError && error.status === 400 && error.code === "request/invalid") return null;
+      throw error;
+    });
+    if (!response) return { schemaVersion: 1, action: "capabilities", kinds: [] };
+    const parsed = parseBotTaskPushCapabilitiesResponse(response.body);
+    if (!parsed) throw new BotError("authority/unavailable", "invalid bot-push capabilities");
+    return parsed;
   }
 
   async publishPushEvent(

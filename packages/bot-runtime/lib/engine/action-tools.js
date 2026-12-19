@@ -1,6 +1,6 @@
 import { BotError } from "@dsh-mobile/protocol";
 import { z } from "zod";
-import { connectorOf, historyRequest, instructionOf, negated, readRequest, turnIntent } from "./turn-intent.js";
+import { connectorOf, historyRequest, instructionOf, negated, readRequest, requestedRoute, turnIntent } from "./turn-intent.js";
 /** Keep the original Mastra prototype, approval hooks, scope guards and access fences. */
 function guarded(tool, inputSchema, description) {
     const validate = (raw) => {
@@ -44,7 +44,7 @@ function dshTools(tools, intent, text, target, allowedHosts) {
                 if (value && shape[key])
                     shape[key] = z.literal(value);
             }
-            if (action === "route") {
+            if (action === "route" && !shape.targetRef) {
                 if (intent === "create") {
                     shape.choice = z.literal("explicit_new");
                     delete shape.sessionId;
@@ -55,7 +55,7 @@ function dshTools(tools, intent, text, target, allowedHosts) {
                 }
             }
             if (action === "workspace") {
-                const mode = /worktree/iu.test(text) ? "worktree" : /注册/u.test(text) ? "register" : "create";
+                const mode = /worktree|工作树/iu.test(text) ? "worktree" : /注册|\bregister\b/iu.test(text) ? "register" : "create";
                 shape.mode = z.literal(mode);
                 if (mode !== "worktree")
                     delete shape.workspaceId;
@@ -69,12 +69,19 @@ function dshTools(tools, intent, text, target, allowedHosts) {
             out[id] = guarded(tool, schemas.length === 1 ? schemas[0] : z.union(schemas), `${names.join(", ")}. ${guidance}`);
     }
     const read = (...actions) => add("bot_dsh_read", ["list_hosts", ...actions], "Read granted DSH targets only. Respect the user's selection.");
+    const resolver = tools.bot_resolve_execution_target;
+    const route = requestedRoute(text);
+    if (route === 'manual' || (route === 'personal' && !tools.bot_dsh_personal))
+        return out;
     switch (intent) {
         case "ambiguous": break;
         case "hosts":
             read();
             break;
         case "workspaces":
+            if (resolver && /^(?:请|帮我|请帮我)?(?:核查|核实|查明).{0,128}项目/u.test(text) && !negated.test(text)) {
+                out.bot_resolve_execution_target = resolver;
+            }
             if (target.hostId)
                 add("bot_dsh_read", ["list_workspaces"], "Read the specified host's registered workspaces.");
             else
@@ -94,6 +101,8 @@ function dshTools(tools, intent, text, target, allowedHosts) {
             read("list_sessions", "get_session_summary");
             break;
         case "stop":
+            if (route === 'personal' || /暂停队列|停止回复|停止\s*Bot/iu.test(text))
+                break;
             if (!target.hostId || !target.sessionId)
                 read("list_sessions");
             add("bot_dsh_stop", ["stop"], "Confirm the exact session before stopping it.");
@@ -102,7 +111,19 @@ function dshTools(tools, intent, text, target, allowedHosts) {
         case "create":
         case "dispatch": {
             const workspace = intent === "create" && !/会话|session/iu.test(text);
-            const ordinary = /普通(?:通道|派发)|ordinary dispatch/iu.test(text);
+            const ordinary = route === 'ordinary';
+            if (!workspace && resolver) {
+                out.bot_resolve_execution_target = resolver;
+                if (tools.bot_dsh_personal && !ordinary) {
+                    add("bot_dsh_personal", ["route"], "Use the verified targetRef once. Queue only this user's original message. Never retry.");
+                }
+                else {
+                    const actions = intent === "dispatch" ? ["send_to_session", "create_and_send"]
+                        : [intent === "create" ? "create_and_send" : "send_to_session"];
+                    add("bot_dsh_dispatch", actions, "Request confirmation with the verified targetRef. Only create if explicitly selected. Never retry.");
+                }
+                break;
+            }
             if (tools.bot_dsh_personal && !ordinary) {
                 read();
                 add("bot_dsh_personal", workspace ? ["inspect", "workspace"] : ["inspect", "sessions", "route"], workspace ? "Inspect first. Only prepare the requested workspace." : "Inspect first, then check sessions. Ask if ambiguous. Route the original message once. Queued is not delivered. Never retry unknown outcomes.");
@@ -253,10 +274,12 @@ export class ActionTools {
         if (!dynamic && !discovery && !narrow) {
             // Preserve legacy tools and approval flows. Never expose personal routing as a fallback.
             for (const [id, tool] of Object.entries(tools)) {
-                if (!id.startsWith("bot_dsh_") && !id.startsWith("mcp_"))
+                if (!id.startsWith("bot_dsh_") && id !== "bot_resolve_execution_target" && !id.startsWith("mcp_"))
                     selected[id] ??= tool;
             }
         }
+        if (discovery || intent !== turnIntent(instruction))
+            delete selected.bot_resolve_execution_target;
         const needsDiscovery = dynamic && !discovery && intent !== "chat" && intent !== "clarify" && intent !== "deferred"
             && (intent === "ambiguous" || !Object.keys(selected).length);
         return { tools: Object.fromEntries(Object.keys(selected).sort().map(id => [id, selected[id]])), needsDiscovery, intent };

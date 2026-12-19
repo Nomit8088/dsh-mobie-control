@@ -295,8 +295,16 @@ function inFlight(check: StatusCheck) {
   catch (error) { return (error as NodeJS.ErrnoException).code !== 'ESRCH'; }
 }
 
+export interface ManagedCommandObservation {
+  scope: TaskScope; sourceMessageId: string; sourceMessageIds: string[];
+  taskId:string; commandId:string; requestId:string; hostId:string; sessionId:string;
+  grantEpoch:number; switchRevision:number; turnId?:string; sourceSeq?:number;
+  phase:'recorded'|'accepted'|'queued'|'running'|'completed'|'cancelled'|'failed';
+}
+
 /** No dispatch or lease acquisition. Source callbacks are supplied by the authenticated caller on every invocation. */
 export class TaskService {
+  onObservation?: (event: ManagedCommandObservation) => void;
   private readonly db: DatabaseSync;
   private readonly journal: TaskJournal;
   readonly queue: TaskQueue;
@@ -1435,6 +1443,32 @@ export class TaskService {
     return true;
   }
 
+  private observeCommand(scope:TaskScope, grant:TaskAuthority, command:TaskCommand, receipt?:TaskReceipt) {
+    const {hostId, sessionId, grantEpoch, switchRevision} = grant.target;
+    if (!this.onObservation || command.kind !== 'message' || !sessionId || !grant.messages.length
+      || grant.messages.some(m => m.threadId !== scope.threadId || m.spaceId !== scope.spaceId || m.source !== 'human')) return;
+    const sourceMessageIds = grant.messages.map(m => m.messageId);
+    const requestId = commandRequestId(command);
+    const origin = {scope:{...scope}, sourceMessageIds, sourceMessageId:sourceMessageIds.at(-1)!,
+      hostId, sessionId, grantEpoch, switchRevision, taskId:command.taskId, commandId:command.commandId, requestId};
+    const owner = digest(scope);
+    const identity = taskHash(origin);
+    if (!receipt) {
+      this.save(owner,'coordOrigin',command.commandId,{identity});
+      this.onObservation({...origin, phase:'recorded'});
+      return;
+    }
+    // The journal commits independently. An exact status check may repair the projection after a crash.
+    const {phase, sourceSeq, turnId} = receipt;
+    if (receipt.requestId !== requestId || receipt.sessionId !== sessionId || phase === 'bound' || phase === 'unknown'
+      || (phase !== 'accepted' && sourceSeq === undefined)) return;
+    const prior = this.get<{identity:string; progress?:string}>(owner,'coordOrigin',command.commandId);
+    const progress = taskHash(receipt);
+    if (prior?.identity !== identity || prior.progress === progress) return;
+    this.onObservation({...origin, phase, ...(turnId ? {turnId} : {}), ...(sourceSeq === undefined ? {} : {sourceSeq})});
+    this.save(owner,'coordOrigin',command.commandId,{identity,progress});
+  }
+
   private project(owner: string, command: TaskCommand, reply: TaskReceipt, grant: TaskAuthority,
     kind: 'firstCall' | 'statusCheck', token: string) {
     const priorReceipt = this.journal.status(command);
@@ -1648,6 +1682,7 @@ export class TaskService {
       contextId: task.contextId,
       state: "verifying",
     });
+    this.observeCommand(scope,grant,command);
     return first.token;
   }
 
@@ -1693,6 +1728,7 @@ export class TaskService {
         receipt = this.project(owner,command,response,grant,'firstCall',token);
         // A discarded older running reply cannot turn accepted into proof of idleness.
         requireTask(receipt.phase !== 'accepted' || response.phase === 'accepted','dsh/target-changed');
+        this.observeCommand(scope,grant,command,receipt);
       } else {
         receipt = this.journal.status(command);
         requireTask(receipt,'dsh/target-changed');
@@ -2716,9 +2752,11 @@ export class TaskService {
   }
 
   statusCommand(input: TaskScope, ref: TaskStatusRef, sources: TaskSources) {
-    return this.withStatus(input,ref,sources,'acquire',(scope,grant,command,receipt,check) => ({
-      command,receipt,check,grantEpoch:grant.target.grantEpoch,token:this.checkCurrentGrant(scope,grant,command),
-    }));
+    return this.withStatus(input,ref,sources,'acquire',(scope,grant,command,receipt,check) => {
+      const token = this.checkCurrentGrant(scope,grant,command);
+      this.observeCommand(scope,grant,command,receipt);
+      return {command,receipt,check,grantEpoch:grant.target.grantEpoch,token};
+    });
   }
 
   recordStatus(input: TaskScope, ref: TaskStatusRef, sources: TaskSources, token: string, reply: TaskReceipt, channel?: BindChannel) {
@@ -2738,6 +2776,7 @@ export class TaskService {
         return {receipt,verifySnapshot};
       }
       const saved = this.project(owner,command,reply,grant,'statusCheck',token);
+      this.observeCommand(scope,grant,command,saved);
       return saved.phase === reply.phase && saved.sourceSeq === reply.sourceSeq ? { receipt: saved, verifySnapshot } : undefined;
     });
   }

@@ -39,6 +39,7 @@ export interface BotWssServerOptions {
     readonly mail?: BotMailConnections;
     readonly appConnections?: BotAppConnections;
     readonly dshDispatch?: BotDshDispatch;
+    readonly coordPublisher?: () => import("./notifications.ts").BotNotificationPublisher | undefined;
     /** Node-config-only write switch (`dshTaskWritesEnabled(config)`). Default false. */
     readonly dshTaskWrites?: boolean;
     /** Node-config-only P5 queue switch (`dshTaskQueueEnabled(config)`). Gates `bot/task/queue/*`. Default false. */
@@ -148,6 +149,7 @@ export declare class BotWssServer {
     private handleNotionCallback;
     private handleUpgrade;
     private canSeeDshHost;
+    private canSeeConfirmation;
     private sendFrame;
     private closeConnection;
     private attachConnection;
@@ -215,6 +217,7 @@ export declare class BotWssServer {
      * grant (runtime access, DSH switch revision, host grant), not by this socket, so it may finish after the RPC replies.
      */
     private handleTaskFileRpc;
+    private notifyThreadReset;
     private handleRpc;
     private resolveTurnTools;
     private rpcTurnSend;

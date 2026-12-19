@@ -5,6 +5,7 @@ import { BotSpaceLabels } from "./space-service.ts";
 import { BotSpaceTransferStore } from "./space-transfer.ts";
 import { TaskService, type TaskScope } from "./task-service.ts";
 import { PersonalQueue } from "./personal-queue.ts";
+import { CoordLedger } from "./coord-ledger.ts";
 import { PersonalOpen } from "./personal-open.ts";
 import { TaskFileStore, type TaskFileStoreOptions } from "./task-files.ts";
 import { TaskCommands } from "./task-command.ts";
@@ -395,6 +396,7 @@ function sanitizeAuditField(value: string | null | undefined, maxLen: number): s
 export class BotLedger {
   readonly #db: DatabaseSync;
   readonly personal: PersonalQueue;
+  readonly coord: CoordLedger;
   readonly personalOpen: PersonalOpen;
   readonly google: BotGoogleStore;
   readonly cli: BotCliStore;
@@ -482,6 +484,7 @@ export class BotLedger {
     this.#db.exec("PRAGMA journal_mode = WAL;");
     this.#db.exec("PRAGMA foreign_keys = ON;");
     this.#db.exec("PRAGMA busy_timeout = 5000;");
+    this.coord = new CoordLedger(this.#db);
     this.personal = new PersonalQueue(this.#db);
     this.personalOpen = new PersonalOpen(this.#db);
     this.google = new BotGoogleStore(this.#db);
@@ -491,7 +494,7 @@ export class BotLedger {
     this.appConnections = new BotAppConnectionStore(this.#db);
     this.groups = new BotGroupStore(this.#db);
     this.memories = new BotMemoryStore(this.#db);
-    this.threads = new BotThreadStore(this.#db);
+    this.threads = new BotThreadStore(this.#db, (botId, accountId, threadId) => this.coord.purge(botId, accountId, threadId));
     this.skills = new BotSkillStore(this.#db);
     this.#db.exec(`
       CREATE TABLE IF NOT EXISTS task_inputs (source_key TEXT PRIMARY KEY, digest TEXT NOT NULL) STRICT;
@@ -770,6 +773,7 @@ export class BotLedger {
   }
 
   private runTransaction<T>(fn: () => T): T {
+    if (this.#db.isTransaction) return this.coord.atomic(fn);
     this.#db.exec("BEGIN IMMEDIATE;");
     try {
       const result = fn();
@@ -1448,7 +1452,8 @@ export class BotLedger {
       `).run(Number.MAX_SAFE_INTEGER, delta, now, reservation.day_key, reservation.account_id);
       this.writeTurnSettlement(turnId, status, details, now);
     });
-    this.notifyUsageChanged();
+    if (this.#db.isTransaction) queueMicrotask(() => this.notifyUsageChanged());
+    else this.notifyUsageChanged();
   }
 
   private writeTurnSettlement(
@@ -1484,6 +1489,9 @@ export class BotLedger {
    */
   reconcileCrashedTurns(now = Date.now()): { unknownTurnIds: string[]; incompleteTurnIds: string[] } {
     return this.runTransaction(() => {
+      this.coord.sweep(now, true);
+      this.#db.prepare(`UPDATE confirmations SET status='expired',settled_at=? WHERE status='pending'
+        AND turn_id IN (SELECT turn_id FROM turn_intents WHERE status IN ('intent','dispatched'))`).run(now);
       const dispatched = this.#db
         .prepare("SELECT turn_id FROM turn_intents WHERE status = 'dispatched'")
         .all() as Array<{ turn_id: string }>;
@@ -2378,9 +2386,12 @@ export class BotLedger {
   }
 
   setDshDispatchEnabled(botId: string, accountId: string, enabled: boolean): void {
-    this.#db.prepare(`INSERT INTO bot_dsh_dispatch_settings (bot_id, account_id, enabled, revision) VALUES (?, ?, ?, 1)
-      ON CONFLICT(bot_id, account_id) DO UPDATE SET enabled = excluded.enabled, revision = revision + 1
-      WHERE enabled <> excluded.enabled`).run(botId, accountId, enabled ? 1 : 0);
+    this.runTransaction(() => {
+      this.#db.prepare(`INSERT INTO bot_dsh_dispatch_settings (bot_id, account_id, enabled, revision) VALUES (?, ?, ?, 1)
+        ON CONFLICT(bot_id, account_id) DO UPDATE SET enabled = excluded.enabled, revision = revision + 1
+        WHERE enabled <> excluded.enabled`).run(botId, accountId, enabled ? 1 : 0);
+      if (!enabled) this.coord.invalidateOwner(botId,accountId,this.#taskNow?.() ?? Date.now());
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -2791,6 +2802,7 @@ export class BotLedger {
   purgeUserRecords(botId: string, accountId: string, now = Date.now()): void {
     this.runTransaction(() => {
       this.personal.purge(botId, accountId);
+      this.coord.purge(botId, accountId);
       this.personalOpen.purge(botId, accountId);
       this.removeUserGroupMemberships(botId, accountId, now);
       this.#db.prepare("DELETE FROM user_model_prefs WHERE bot_id = ? AND account_id = ?").run(botId, accountId);
@@ -2823,6 +2835,7 @@ export class BotLedger {
    */
   purgeAccountRecords(accountId: string, now = Date.now()): void {
     this.personal.purge(null, accountId);
+    this.coord.purge(null, accountId);
     this.personalOpen.purge(null, accountId);
     void this.#taskFiles?.purgeAccount(accountId).catch(() => {});
     this.memories.purgeAccountMemories(accountId);

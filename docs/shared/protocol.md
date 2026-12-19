@@ -1,5 +1,19 @@
 # Bridge 业务与 APK 更新协议
 
+## 原话题异步跟进
+
+私聊双方在话题和 DSH 派发能力之上协商 `bot/v1/coord-view`。`bot/v1/pending-dispatch` 和 `bot/v1/task-push` 分别协商，均依赖视图。只有 accepted 确认后才发送对应帧。[严格契约](../../packages/mobile-protocol/src/bot-coord.ts)拒绝额外字段。
+
+| 方法 | 行为 |
+| --- | --- |
+| `bot/dispatch/pending`、`bot/dispatch/decide` | 按原话题列出未决预览。决定绑定原回合、工具调用、确认号、参数摘要和修订，期限内同 `operationId` 同参复用首结果，异参冲突。认领后读视图核对投递。 |
+| `bot/coord/list`、`bot/coord/get` | 仅返回当前可读的目标及事项。列表默认 20、上限 50，游标绑定授权范围、条件和快照。单页上限 224 KiB。 |
+| `bot/coord/events`、`bot/coord/watch`、`bot/coord/changed` | 按目标和 `afterSeq` 续读，断档按 `resetRequired` 重新读快照。watch 切换当前话题，changed 只通知失效。 |
+
+清空或删除成功后，其他已协商并观察该话题的授权连接收到原格式 `bot/coord/changed`。`revision` 与 `lastSeq` 同为 0 时，`goalId` 携带话题 ID 的 UTF-8 SHA-256 小写十六进制摘要，只供核对当前观察范围。匹配时先清除旧视图再补读，不用此值查询目标。旧端仍可按普通失效通知重读。
+
+普通直连先发现 `x-cetus-observe`，再将 `coord/observe-v1` 和范围摘要绑定到签名握手。`coord/observe` 只查已登记的原请求和会话，返回最新单条快照。历史回执不补登记。个人队列沿用原项和实际请求，受管命令沿用原任务与命令回执。三路均不得按会话号推断整体成功。
+
 ## 个人工作台队列
 
 [协议定义](../../packages/mobile-protocol/src/personal.ts)在普通私聊协商 `bot/v1/personal` 和 DSH 调度能力，并要求 `context.personal` 明确为真。`bot/personal` 的目标由主机和会话共同确定。`list` 读实时状态，`enqueue` 带独立意图号和原文。`edit`、`remove`、`pause`、`resume`、`clear`、`stop` 带预期修订号。最多 128 条，每条最多 16000 个 UTF-16 代码单元，整体还受帧上限约束。文本相同的新意图可以分别入队。
@@ -1929,6 +1943,18 @@ Bridge 按连接类型硬编码方法白名单（`BOT_DSH_METHODS`），白名�
 - 新增错误码：`dsh/unavailable`（可重试）、`dsh/host-offline`（可重试）、`dsh/target-changed`，以及 `dsh/result-unknown`（写操作结果未知，用户需在原主机和会话核对，不得自动重放）。
 
 [契约](../../packages/mobile-protocol/src/bot-dsh.ts) · [节点调度](../../packages/bot-runtime/src/dsh-dispatch.ts) · [模型工具](../../packages/bot-runtime/src/capabilities/dsh-dispatch.ts)
+
+### 私聊目标选择
+
+`/bot/v1` 的可选能力 `bot/v1/route-options` 须与 `bot/v1/dsh-dispatch` 一起协商，并且握手上下文同时有 `routeOptions: true` 和 `dshDispatch: true`。仅限当前连接发起的活动私聊委托。节点复用 `bot/tool/progress`，`toolName` 为 `bot_resolve_execution_target`，`phase` 为 `progress`，`toolCallId` 对应本轮意图。收到信号后再读，普通聊天不轮询。详见[类型与解析](../../packages/mobile-protocol/src/bot-route.ts)。
+
+| 方法 | 入参 | 返回与边界 |
+| --- | --- | --- |
+| `bot/route/current` | `threadId, sourceMessageId` | 本人原消息对应的 `intentId, revision, expiresAt`，无匹配返回 `{}`。不创建意图 |
+| `bot/route/list` | `threadId, intentId, cursor?, limit?` | `revision, expiresAt, options, complete, nextCursor?`。默认 20，最多 50，整页最多 224 KiB。`complete` 表示目录证据完整，展示是否还有下一页看 `nextCursor` |
+| `bot/route/select` | `threadId, intentId, optionId, operationId, expectedRevision` | `intentId, revision, selectionRef, expiresAt`。同意图同操作同参复用结果，异参冲突或旧修订返回 `dsh/target-changed`。选择不批准、不创建、不发送 |
+
+选项只有不透明 `optionId`、`hostLabel`、`workspaceLabel`、可选 `sessionLabel`、`mode`（`new` 或 `continue`）和 `available`。标签最多 512 个 UTF-16 单元。引用、游标和选择只在原作用域有效，改选后丢弃旧游标和旧确认。手机不发送裸主机、会话 ID 或授权字段。明选个人目标时 `bot_dsh_personal` 的原确认预览使用 `action: enqueue`，标明本人原文。未协商不下发该预览。原四字段回执不变。
 
 ### 受管任务协议
 

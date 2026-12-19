@@ -36,7 +36,8 @@ export interface ThreadHistorySearchHit {
  */
 export declare class BotThreadStore {
     #private;
-    constructor(db: DatabaseSync);
+    private readonly onClear?;
+    constructor(db: DatabaseSync, onClear?: ((botId: string, accountId: string, threadId: string) => void) | undefined);
     /**
      * Additive, idempotent columns on `bot_threads`:
      * - `title_auto`: 1 while the title is the runtime default or derived by auto-titling, 0 once a user set it.

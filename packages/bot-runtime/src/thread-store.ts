@@ -117,7 +117,7 @@ const AUTO_TITLE_CANDIDATES = 5;
 export class BotThreadStore {
   readonly #db: DatabaseSync;
 
-  constructor(db: DatabaseSync) {
+  constructor(db: DatabaseSync, private readonly onClear?: (botId: string, accountId: string, threadId: string) => void) {
     this.#db = db;
     this.#db.exec(`
       CREATE TABLE IF NOT EXISTS bot_threads (
@@ -727,6 +727,7 @@ export class BotThreadStore {
           WHERE thread_id = ? AND bot_id = ? AND account_id = ?
         `)
         .run(now, threadId, botId, accountId);
+      this.onClear?.(botId, accountId, threadId);
       return {
         thread: this.getThread(botId, accountId, threadId)!,
         clearedIndexCount: indexed.length,
@@ -754,6 +755,7 @@ export class BotThreadStore {
       this.#db
         .prepare("DELETE FROM bot_threads WHERE thread_id = ? AND bot_id = ? AND account_id = ?")
         .run(threadId, botId, accountId);
+      this.onClear?.(botId, accountId, threadId);
     });
   }
 

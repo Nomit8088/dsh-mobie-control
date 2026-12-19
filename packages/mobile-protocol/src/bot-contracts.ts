@@ -820,6 +820,11 @@ export interface BotContextV1 {
   readonly cteamConnection?: true;
   readonly obsidianConnection?: true;
   readonly dshDispatch?: true;
+  /** 旧节点可能仅回显能力名，需同时核对本标记与调度能力。 */
+  readonly routeOptions?: true;
+  readonly pendingDispatch?: true;
+  readonly coordView?: true;
+  readonly taskPush?: true;
   readonly personal?: true;
   readonly tasks?: true;
   /** Explicit read-only managed task projection (`bot/task/list`, `bot/task/get`, `bot/task/events`, task-scoped `bot/task/context/read`). Requires {@link BOT_CAP_TASKS_VIEW}. */

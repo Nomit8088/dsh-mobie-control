@@ -1,6 +1,8 @@
 import type { BotAttachmentRef, BotCliConnector, BotConnectorHint, BotConfirmClosedReason, BotConfirmDecision, BotDeliverableSummary, BotDshDispatchReceipt, BotGoogleService, BotGroupMemoryItem, BotGroupMessage, BotGroupQuotaMode, BotGroupVisibilityMode, BotMailProvider, BotMemoryChangeEvent, BotHistoryArgs, BotHistoryPage, BotPendingConfirmation, BotPersonaPreset, BotSchedule, BotScheduleCreateArgs, BotScheduleUpdateArgs, BotThreadSuggestion, BotThreadSummary, BotTurnSource, BotTurnTerminalStatus, BotTurnSpaceRoute, BotTurnUsage, BotWireError } from "@dsh-mobile/protocol";
 import type { AppConnectorAccess } from "../app-connector-access.ts";
 import type { BotSessionActor } from "../admission.ts";
+import type { PendingAction } from "../pending-action.ts";
+import type { DshPreparedTarget } from "../dsh-dispatch.ts";
 import type { GroupExecutionPrivacy } from "./group-orchestrator.ts";
 import type { CliExecResult } from "../cli-connections.ts";
 import type { BotConnectorStatusItem } from "../connector-status.ts";
@@ -96,6 +98,14 @@ export interface GroupExecutionContext {
     };
     readonly privacy: GroupExecutionPrivacy;
 }
+export interface RouteChoice {
+    readonly targetRef: string;
+    readonly selectionRef: string;
+    readonly changed?: AbortSignal;
+    assertCurrent(): void;
+    claim(): void;
+    newest?(): RouteChoice | undefined;
+}
 export interface BotSendTurnInput {
     readonly scope: BotActorScope;
     readonly turnId: string;
@@ -128,6 +138,13 @@ export interface BotSendTurnInput {
     readonly assertAccess?: (require?: BotAccessRequirement) => void;
     readonly appConnectorActor?: AppConnectorAccess;
     readonly dshSession?: BotSessionActor;
+    /** Read an authorized, sanitized task snapshot for this exact topic. */
+    readonly coordStatus?: () => Promise<string | undefined>;
+    /** Synchronously persist the private action and settle the chat turn in one transaction. */
+    readonly detachDispatch?: (action: PendingAction) => void;
+    readonly trackDispatch?: (phase: "sending" | "created" | "accepted" | "unknown", requestId: string, target: DshPreparedTarget, receipt?: BotDshDispatchReceipt) => void;
+    /** Interactive target selection, scoped to this turn. Selection is never a write approval. */
+    readonly routeChoice?: (targets: import("../execution-target.ts").ExecutionTargets, signal: AbortSignal, checkTurn: () => void) => Promise<RouteChoice | undefined>;
     /** Google Workspace access bound to the originating account's authenticated Bot session. */
     readonly google?: {
         readonly services: readonly BotGoogleService[];

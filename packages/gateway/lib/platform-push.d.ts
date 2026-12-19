@@ -32,6 +32,7 @@ export declare class PlatformPush {
     private event;
     private assertPhone;
     private latestLogin;
+    private clearTaskSubscriptions;
     private invalidateChannel;
     private retireChannel;
     writeChannel(identity: PushAppIdentity, input: PushChannelRequest, now: number): PushChannelResponse;

@@ -35,20 +35,20 @@ export declare const cteamOpenApiSchema: z.ZodObject<{
         }>;
         segments: z.ZodArray<z.ZodString>;
         userId: z.ZodEnum<{
-            query: "query";
             body: "body";
+            query: "query";
         }>;
         query: z.ZodObject<{
             in: z.ZodEnum<{
-                query: "query";
                 body: "body";
+                query: "query";
             }>;
             name: z.ZodString;
         }, z.core.$strict>;
         limit: z.ZodObject<{
             in: z.ZodEnum<{
-                query: "query";
                 body: "body";
+                query: "query";
             }>;
             name: z.ZodString;
         }, z.core.$strict>;
@@ -65,14 +65,14 @@ export declare const cteamOpenApiSchema: z.ZodObject<{
         }>;
         segments: z.ZodArray<z.ZodUnion<readonly [z.ZodString, z.ZodString]>>;
         userId: z.ZodEnum<{
-            query: "query";
             body: "body";
+            query: "query";
         }>;
         uuid: z.ZodObject<{
             in: z.ZodEnum<{
                 path: "path";
-                query: "query";
                 body: "body";
+                query: "query";
             }>;
             name: z.ZodString;
         }, z.core.$strict>;

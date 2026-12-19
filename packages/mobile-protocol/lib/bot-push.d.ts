@@ -5,7 +5,10 @@ export declare const PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH: "/api/v1/app/bot-pu
 export declare const PLATFORM_APP_BOT_PUSH_STATUS_PATH: "/api/v1/app/bot-push/status";
 export declare const PLATFORM_APP_BOT_PUSH_RESOLVE_PATH: "/api/v1/app/bot-push/resolve";
 export declare const BOT_PUSH_EVENT_LIFETIME_MS: 600000;
-export declare const BOT_PUSH_KINDS: readonly ["bot/turn-ended", "bot/confirm-request", "bot/schedule-fired"];
+export declare const BOT_TASK_PUSH_KINDS: readonly ["bot/task-milestone", "bot/task-attention", "bot/task-result"];
+export type BotTaskPushKind = (typeof BOT_TASK_PUSH_KINDS)[number];
+export declare const isBotTaskPushKind: (v: unknown) => v is BotTaskPushKind;
+export declare const BOT_PUSH_KINDS: readonly ["bot/turn-ended", "bot/confirm-request", "bot/schedule-fired", "bot/task-milestone", "bot/task-attention", "bot/task-result"];
 export type BotPushKind = (typeof BOT_PUSH_KINDS)[number];
 export declare const isBotPushEventId: (v: unknown) => v is string;
 export declare const isBotPushDeliveryId: (v: unknown) => v is string;
@@ -35,6 +38,21 @@ export interface BotPushRevokeRequest {
     readonly expiresAt: number;
 }
 export type BotPushEventRequest = BotPushPublishRequest | BotPushRevokeRequest;
+/** Read-only, node-authenticated probe on the events path. Never sends new kinds to legacy gateways. */
+export interface BotTaskPushCapabilitiesRequest {
+    readonly schemaVersion: 1;
+    readonly action: "capabilities";
+    readonly botId: string;
+    readonly accountId: string;
+    readonly policyRevision: number;
+}
+export interface BotTaskPushCapabilitiesResponse {
+    readonly schemaVersion: 1;
+    readonly action: "capabilities";
+    readonly kinds: readonly BotTaskPushKind[];
+}
+export declare function parseBotTaskPushCapabilitiesRequest(value: unknown): BotTaskPushCapabilitiesRequest | null;
+export declare function parseBotTaskPushCapabilitiesResponse(value: unknown): BotTaskPushCapabilitiesResponse | null;
 export type BotPushEventResponse = {
     readonly schemaVersion: 1;
     readonly eventId: string;
@@ -67,12 +85,14 @@ export interface BotPushPreferencesResponse {
 }
 export interface BotPushStatusRequest {
     readonly schemaVersion: 1;
+    readonly taskPush?: true;
     readonly registrationId: string;
     readonly nodeId: string;
     readonly botId: string;
 }
 export type BotPushStatusResponse = {
     readonly schemaVersion: 1;
+    readonly taskPush?: true;
     readonly nodeAvailable: boolean;
 } & ({
     readonly channelGeneration: null;

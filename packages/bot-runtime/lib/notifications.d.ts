@@ -1,8 +1,9 @@
-import { type BotPushEventRequest, type BotPushEventResponse } from "@dsh-mobile/protocol";
+import { type BotTaskPushKind, type BotTaskPushCapabilitiesRequest, type BotTaskPushCapabilitiesResponse, type BotPushEventRequest, type BotPushEventResponse } from "@dsh-mobile/protocol";
 import { type BotAdmissionController } from "./admission.ts";
 export interface BotNotificationPublisherOptions {
     readonly nodeId: string;
     readonly admission: BotAdmissionController;
+    readonly taskPushCapabilities?: (request: BotTaskPushCapabilitiesRequest, signal?: AbortSignal) => Promise<BotTaskPushCapabilitiesResponse>;
     readonly publishEvent: (request: BotPushEventRequest, signal?: AbortSignal) => Promise<BotPushEventResponse>;
     readonly now?: () => number;
     readonly maxQueueSize?: number;
@@ -27,6 +28,22 @@ export declare class BotNotificationPublisher {
     constructor(options: BotNotificationPublisherOptions);
     private enqueue;
     private buildPublish;
+    /** The durable outbox owns retries. Do not rebase an old task onto a new policy. */
+    publishTaskOnce(input: {
+        readonly botId: string;
+        readonly accountId: string;
+        readonly threadId: string;
+        readonly kind: BotTaskPushKind;
+        readonly eventId: string;
+        readonly occurredAt: number;
+        readonly expiresAt: number;
+        readonly policyRevision: number;
+        readonly reauthorize?: () => boolean;
+    }, signal?: AbortSignal): Promise<"recorded" | "revoked" | "unsupported" | "denied">;
+    revokeTaskOnce(input: {
+        readonly eventId: string;
+        readonly expiresAt: number;
+    }, signal?: AbortSignal): Promise<void>;
     notifyTurnEnded(input: {
         readonly botId: string;
         readonly accountId: string;

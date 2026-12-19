@@ -1,0 +1,275 @@
+import {
+  BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_COORD_MAX_LIMIT, BotError, botAuthEpochsEqual,
+  isBotCoordChanged, parseBotCoordResult, parseBotCoordRpcArgs,
+  type BotContextV1, type BotCoordChanged, type BotCoordEvent, type BotCoordGoal, type BotCoordMethod,
+  type BotCoordResults, type BotRpcArgsMap, type BotDispatchPending, type BotDispatchState,
+} from "@dsh-mobile/protocol";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
+import type { BotConnectionHandle } from "../transport/bot-connection.ts";
+import type { ActiveBotSessionSnapshot } from "./bot-store.ts";
+
+type Timeline = BotCoordResults["bot/coord/get"] & { events: BotCoordEvent[]; truncated: boolean };
+export interface BotCoordSnapshot {
+  nodeId: string; botId: string; threadId: string;
+  online: boolean; busy: boolean; error?: string; watching: boolean;
+  pending: BotDispatchPending[]; pendingCursor?: string;
+  goals: Timeline[]; goalCursor?: string;
+  decision?: { confirmId: string; state: BotDispatchState | "submitting" | "check" };
+}
+interface Options {
+  now(): number;
+  current(conn: BotConnectionHandle, threadId: string): boolean;
+  operationId(): Promise<string>;
+}
+interface Binding {
+  conn: BotConnectionHandle; threadId: string; controller: AbortController;
+  pending: boolean; view: boolean; dirty: boolean;
+  work?: Promise<void>;
+  resume?: Timeline[];
+  hosts?: ReadonlySet<string>;
+}
+
+function sameScope(a: BotContextV1, b: BotContextV1) {
+  return a.nodeId === b.nodeId && a.botId === b.botId && a.accountId === b.accountId && a.deviceId === b.deviceId
+    && a.registrationId === b.registrationId && a.bindingId === b.bindingId && a.policyRevision === b.policyRevision
+    && botAuthEpochsEqual(a.authEpoch, b.authEpoch);
+}
+
+/** Memory only. Coordination reads and decisions never enter chat/turn recovery. */
+export class BotCoordStore {
+  private readonly options: Options;
+  private readonly listeners = new Set<() => void>();
+  private state: BotCoordSnapshot | null = null;
+  private binding?: Binding;
+  private context?: BotContextV1;
+  private expiry?: ReturnType<typeof setTimeout>;
+
+  constructor(options: Options) { this.options = options; }
+  readonly getSnapshot = () => this.state;
+  readonly subscribe = (listener: () => void) => {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  };
+  private publish(state: BotCoordSnapshot | null) {
+    this.state = state;
+    for (const listener of this.listeners) {
+      try { listener(); } catch { /* A UI observer must not interrupt session cleanup. */ }
+    }
+  }
+  private detach() {
+    const old = this.binding;
+    this.binding = undefined;
+    old?.controller.abort();
+    if (old?.view && old.conn.isOpen() && Math.min(old.conn.context.leaseExpiresAt, old.conn.context.policyExpiresAt) > this.options.now()) {
+      void old.conn.rpc("bot/coord/watch", { threadId: old.threadId, enabled: false }).catch(() => {});
+    }
+  }
+  clear() {
+    this.detach();
+    clearTimeout(this.expiry);
+    this.context = undefined;
+    if (this.state) this.publish(null);
+  }
+
+  bind(active: ActiveBotSessionSnapshot | null, conn: BotConnectionHandle | null) {
+    const ctx = active?.context;
+    const threadId = active?.activeThreadId ?? ctx?.threadId;
+    if (!active || !ctx || !threadId || threadId.startsWith("group:") || active.connectionState === "revoked"
+      || active.revokedReason || ctx.nodeId !== active.nodeId || ctx.botId !== active.botId
+      || active.dshAccess?.hosts.size === 0 || Math.min(ctx.leaseExpiresAt, ctx.policyExpiresAt) <= this.options.now()) return this.clear();
+    if (this.context && (!sameScope(this.context, ctx) || this.state?.threadId !== threadId)) this.clear();
+    if (active.connectionState !== "connected" || active.offlineReadOnly) {
+      this.detach();
+      if (this.state?.online) this.publish({ ...this.state, online: false, busy: false, watching: false, decision: undefined });
+      return;
+    }
+    if (!conn || conn.context !== ctx || !this.options.current(conn, threadId)) return this.clear();
+    const hosts = active.dshAccess?.context === ctx ? active.dshAccess.hosts : undefined;
+    if (this.binding?.conn === conn && this.binding.threadId === threadId) {
+      const old = this.binding.hosts;
+      this.binding.hosts = hosts;
+      if (!old || [...old].every(host => hosts?.has(host))) return;
+      this.clear();
+    }
+    const pending = ctx.pendingDispatch === true && ctx.negotiatedCaps.includes(BOT_CAP_PENDING_DISPATCH);
+    const view = ctx.coordView === true && ctx.negotiatedCaps.includes(BOT_CAP_COORD_VIEW);
+    if (!pending && !view) return this.clear();
+    this.detach();
+    this.context = ctx;
+    clearTimeout(this.expiry);
+    this.expiry = setTimeout(() => this.clear(), Math.min(ctx.leaseExpiresAt, ctx.policyExpiresAt) - this.options.now());
+    this.expiry.unref?.();
+    this.binding = { conn, threadId, pending, view, controller: new AbortController(), dirty: false, hosts,
+      resume: view ? this.state?.goals : undefined };
+    this.publish({ nodeId: ctx.nodeId, botId: ctx.botId, threadId, online: true, busy: false, watching: false,
+      pending: [], goals: [] });
+    void this.refresh();
+  }
+
+  private current(b: Binding) {
+    if (this.binding !== b) return false;
+    if (this.options.current(b.conn, b.threadId)
+      && Math.min(b.conn.context.leaseExpiresAt, b.conn.context.policyExpiresAt) > this.options.now()) return true;
+    this.clear();
+    return false;
+  }
+  private async request<M extends BotCoordMethod>(b: Binding, method: M, args: BotRpcArgsMap[M]): Promise<BotCoordResults[M]> {
+    if (!this.current(b) || !parseBotCoordRpcArgs(method, args)) throw new Error("Invalid coordination request");
+    const raw = await b.conn.rpc(method, args, { signal: b.controller.signal }).catch(error => {
+      if (this.binding === b && error instanceof BotError && (error.code.startsWith("auth/")
+        || error.code === "permission/denied" || error.code === "capability/forbidden")) this.clear();
+      throw error;
+    });
+    const result = parseBotCoordResult(method, raw);
+    if (!this.current(b) || !result) throw new Error("Invalid coordination reply");
+    return result;
+  }
+
+  changed(frame: BotCoordChanged) {
+    const b = this.binding, prior = this.state;
+    if (!b?.view || !prior || !isBotCoordChanged(frame) || !this.current(b)) return;
+    if (frame.revision === 0 && frame.lastSeq === 0) {
+      // Zero sequence invalidates only this watch, even when switching between long thread IDs.
+      if (frame.goalId !== bytesToHex(sha256(utf8ToBytes(b.threadId)))) return;
+      // Keep the watch on this socket, but fence off all old reads and pending decisions.
+      this.binding = { conn: b.conn, threadId: b.threadId, hosts: b.hosts, view: b.view,
+        pending: b.pending, controller: new AbortController(), dirty: false };
+      b.controller.abort();
+      this.publish({ nodeId: prior.nodeId, botId: prior.botId, threadId: b.threadId, online: true,
+        watching: prior.watching, busy: false, pending: [], goals: [] });
+    }
+    void this.refresh();
+  }
+
+  private async timeline(b: Binding, entry: BotCoordGoal, previous?: Timeline): Promise<Timeline> {
+    const { threadId } = b;
+    const { goalId } = entry;
+    const snapshot = async () => {
+      const value = await this.request(b, "bot/coord/get", { threadId, goalId });
+      if (value.goal.goalId !== goalId || value.goal.originThreadId !== threadId || value.goal.revision < entry.revision) throw new Error("Wrong goal");
+      return value;
+    };
+    let detail = await snapshot();
+    const target = detail.lastSeq;
+    let afterSeq = previous?.lastSeq ?? 0;
+    let events = previous?.events ?? [];
+    let truncated = previous?.truncated ?? false;
+    // Bound catch-up to the newest two pages. A gap replaces history with a verified snapshot.
+    const retained = 2 * BOT_COORD_MAX_LIMIT;
+    if (afterSeq > detail.lastSeq || detail.lastSeq - afterSeq > retained) {
+      afterSeq = Math.max(0, detail.lastSeq - retained);
+      events = [];
+      truncated = afterSeq > 0;
+    }
+    while (afterSeq < target) {
+      const limit = Math.min(BOT_COORD_MAX_LIMIT, target - afterSeq);
+      const page = await this.request(b, "bot/coord/events", { threadId, goalId, afterSeq, limit });
+      if (page.goalId !== goalId) throw new Error("Wrong event scope");
+      if (page.resetRequired || page.events[0]?.seq !== afterSeq + 1
+        || (!page.hasMore && page.nextSeq < target) || page.events.some(e => events.some(old => old.eventId === e.eventId))) {
+        return { ...await snapshot(), events: [], truncated: true };
+      }
+      events = events.concat(page.events);
+      afterSeq = page.nextSeq;
+      if (afterSeq > target || (afterSeq === target && page.hasMore)) {
+        // An event committed between get and events. Keep the contiguous prefix and resume from what we read.
+        detail = await snapshot();
+        if (detail.lastSeq < afterSeq) throw new Error("Event ahead of verified snapshot");
+        if (detail.lastSeq > afterSeq) b.dirty = true;
+      }
+    }
+    return { ...detail, lastSeq: afterSeq, events: events.slice(-retained), truncated: truncated || events.length > retained };
+  }
+
+  async refresh(more?: "pending" | "goals") {
+    const b = this.binding, prior = this.state;
+    if (!b || !prior || !this.current(b)) return;
+    if (prior.busy) { if (!more) b.dirty = true; return b.work; }
+    if ((more === "pending" && !prior.pendingCursor) || (more === "goals" && !prior.goalCursor)) return;
+    b.work = this.read(b, prior, more);
+    return b.work;
+  }
+
+  private async read(b: Binding, prior: BotCoordSnapshot, more?: "pending" | "goals") {
+    const { threadId } = b;
+    const next: BotCoordSnapshot = { ...prior, error: undefined };
+    this.publish({ ...prior, busy: true });
+    if (b.view && !prior.watching) {
+      try { next.watching = (await this.request(b, "bot/coord/watch", { threadId, enabled: true })).enabled; }
+      catch { next.watching = false; }
+    }
+    try {
+      if (b.pending && more !== "goals") {
+        const page = await this.request(b, "bot/dispatch/pending", { threadId, ...(more && { cursor: prior.pendingCursor }) });
+        next.pending = more ? prior.pending.concat(page.items) : page.items;
+        if (new Set(next.pending.map(p => p.confirmId)).size !== next.pending.length) throw new Error("Duplicate approval");
+        next.pendingCursor = page.nextCursor;
+      }
+    } catch {
+      next.pending = []; next.pendingCursor = undefined;
+      next.error = "暂时无法核实待办，点刷新重试。";
+      if (more) b.dirty = true;
+    }
+    try {
+      if (b.view && more !== "pending") {
+        const page = await this.request(b, "bot/coord/list", { threadId, ...(more && { cursor: prior.goalCursor }) });
+        next.goals = more ? [...prior.goals] : [];
+        if (page.goals.some(goal => goal.originThreadId !== threadId || next.goals.some(g => g.goal.goalId === goal.goalId))) {
+          throw new Error("Invalid goal scope");
+        }
+        // A detail read can wait on a host. Limit concurrent reads on this Bot socket.
+        for (let i = 0; i < page.goals.length; i += 3) {
+          const details = await Promise.all(page.goals.slice(i, i + 3).map(goal =>
+            this.timeline(b, goal, (b.resume ?? prior.goals).find(g => g.goal.goalId === goal.goalId))));
+          next.goals.push(...details);
+        }
+        next.goalCursor = page.nextCursor;
+      }
+    } catch {
+      // An unreadable page can mean that visibility changed. Never keep stale previews or counts.
+      next.goals = []; next.goalCursor = undefined;
+      next.error = "暂时无法核实本话题，点刷新重试。";
+      if (more) b.dirty = true;
+    }
+    if (!this.current(b)) return;
+    b.resume = undefined;
+    if (b.dirty) {
+      // A peer may have cleared the thread during this read. Keep actions disabled until the new read finishes.
+      b.dirty = false;
+      await this.read(b, { ...prior, watching: next.watching });
+      return;
+    }
+    if (b.view && !more && !next.error) {
+      // A claim confirms receipt of a decision only. No item-to-confirmation mapping is on the wire.
+      if (next.decision?.state === "claimed" || (!next.goals.length && !next.pending.length)) next.decision = undefined;
+    }
+    this.publish(next);
+  }
+
+  async decide(row: BotDispatchPending, approved: boolean) {
+    const b = this.binding, prior = this.state;
+    if (!b?.pending || !prior || prior.busy || !prior.pending.includes(row) || !this.current(b) || !b.hosts?.has(row.preview.hostId)) return;
+    if (row.expiresAt <= this.options.now()) return this.refresh();
+    b.work = this.submit(b, prior, row, approved);
+    return b.work;
+  }
+
+  private async submit(b: Binding, prior: BotCoordSnapshot, row: BotDispatchPending, approved: boolean) {
+    const { confirmId, turnId, toolCallId, argsDigest, revision } = row;
+    this.publish({ ...prior, busy: true, decision: { confirmId, state: "submitting" } });
+    let state: BotDispatchState | "check" = "check";
+    try {
+      const operationId = await this.options.operationId();
+      if (row.expiresAt > this.options.now()) {
+        const result = await this.request(b, "bot/dispatch/decide", {
+          threadId: b.threadId, confirmId, turnId, toolCallId, argsDigest, operationId, approved, expectedRevision: revision,
+        });
+        if (result.confirmId === confirmId && result.revision >= revision) state = result.state;
+      } else state = "expired";
+    } catch { /* Conflict or missing receipt: only read back, never resubmit. */ }
+    if (!this.current(b)) return;
+    b.dirty = false;
+    await this.read(b, { ...prior, pending: prior.pending.filter(p => p !== row), decision: { confirmId, state } });
+  }
+}

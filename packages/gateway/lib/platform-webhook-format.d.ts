@@ -1,4 +1,4 @@
-import type { BotPushKind, PushKind, WebhookChannel, WebhookErrorCode } from '@dsh-mobile/protocol';
+import type { BotPushKind, BotTaskPushKind, PushKind, WebhookChannel, WebhookErrorCode } from '@dsh-mobile/protocol';
 import type { WebhookHttpRequest, WebhookHttpResult } from './platform-webhook-net.ts';
 export type WebhookEventKind = PushKind | 'webhook/test' | 'system/trust';
 export interface WebhookNotificationContext {
@@ -12,7 +12,7 @@ export interface WebhookNotificationContext {
     systemSummary?: string;
 }
 export interface BotWebhookNotificationContext {
-    kind: BotPushKind;
+    kind: Exclude<BotPushKind, BotTaskPushKind>;
     nodeId: string;
     botId: string;
     botDisplayName: string;

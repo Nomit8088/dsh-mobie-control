@@ -375,11 +375,14 @@ export interface BotDeliverableReadArgs {
   readonly length?: number;
 }
 
+import { BOT_CAP_ROUTE_OPTIONS, BOT_ROUTE_RPC_METHODS, isBotRouteRpcMethod, parseBotRouteRpcArgs, type BotRouteRpcArgsMap } from "./bot-route.ts";
+import { BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH, BOT_COORD_RPC_METHODS, isBotCoordChanged,
+  isBotCoordMethod, parseBotCoordRpcArgs, type BotCoordChanged, type BotCoordRpcArgsMap } from "./bot-coord.ts";
 import { BOT_CAP_SPACES, BOT_SPACE_RPC_METHODS, isBotSpaceId, isBotSpaceRpcMethod, isBotTurnSpaceRoute, parseBotSpaceRpcArgs, type BotSpaceRpcArgsMap, type BotTurnSpaceRoute } from "./bot-spaces.ts";
 import { BOT_CAP_KNOWLEDGE, BOT_KNOWLEDGE_RPC_METHODS, isBotKnowledgeRpcMethod, parseBotKnowledgeRpcArgs, type BotKnowledgeRpcArgsMap } from "./bot-knowledge.ts";
 import { BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_FILES, BOT_CAP_TASK_FILE_REFS, BOT_CAP_TASK_QUEUE, BOT_CAP_TASKS_EXECUTE, BOT_CAP_TASK_ANCHORS, BOT_CAP_TASK_COMMAND_READ, TASK_RPC_METHODS, isTaskRpcMethod, checkTaskArgs, type TaskRpcArgsMap } from "./bot-tasks.ts";
 
-export interface BotRpcArgsMap extends BotGroupRpcArgsMap, TaskRpcArgsMap, BotSpaceRpcArgsMap, BotKnowledgeRpcArgsMap {
+export interface BotRpcArgsMap extends BotGroupRpcArgsMap, TaskRpcArgsMap, BotRouteRpcArgsMap, BotCoordRpcArgsMap, BotSpaceRpcArgsMap, BotKnowledgeRpcArgsMap {
   "bot/turn/send": BotTurnSendArgs;
   "bot/turn/cancel": BotTurnCancelArgs;
   "bot/turn/subscribe": BotTurnSubscribeArgs;
@@ -437,6 +440,8 @@ export type BotRpcMethod = keyof BotRpcArgsMap;
 
 export const BOT_RPC_METHODS: readonly BotRpcMethod[] = [
   ...TASK_RPC_METHODS,
+  ...BOT_ROUTE_RPC_METHODS,
+  ...BOT_COORD_RPC_METHODS,
   "bot/turn/send",
   "bot/turn/cancel",
   "bot/turn/subscribe",
@@ -610,6 +615,7 @@ export interface BotAccessRevokedFrame {
 }
 
 export type BotPushFrame =
+  | BotCoordChanged
   | BotTurnStartedFrame
   | BotTurnDeltaFrame
   | BotToolProgressFrame
@@ -962,7 +968,8 @@ const checkBotContextV1: Check = v => {
     gitlabConnection,
     cteamConnection,
     obsidianConnection,
-    dshDispatch, personal, tasks, tasksView, taskInteractions, taskFiles, taskFileRefs, taskQueue, tasksExecute, taskAnchors, taskCommandRead,
+    pendingDispatch, coordView, taskPush,
+    dshDispatch, routeOptions, personal, tasks, tasksView, taskInteractions, taskFiles, taskFileRefs, taskQueue, tasksExecute, taskAnchors, taskCommandRead,
     spaces, knowledge,
     computer,
     chatFeatures,
@@ -1002,6 +1009,12 @@ const checkBotContextV1: Check = v => {
   if (Object.hasOwn(v, "tasksExecute") && (tasksExecute !== true || !context.negotiatedCaps.includes(BOT_CAP_TASKS_EXECUTE) || tasks !== true || !managedSkillSpaceId || dshDispatch !== true)) return false;
   if (Object.hasOwn(v, "personal") && (personal !== true || dshDispatch !== true || !context.negotiatedCaps.includes(BOT_CAP_PERSONAL))) return false;
   if (Object.hasOwn(v, "dshDispatch") && (dshDispatch !== true || !context.negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH))) return false;
+  for (const [flag, cap] of [["pendingDispatch", BOT_CAP_PENDING_DISPATCH], ["coordView", BOT_CAP_COORD_VIEW], ["taskPush", BOT_CAP_TASK_PUSH]] as const) {
+    if (Object.hasOwn(v, flag) && (v[flag] !== true || dshDispatch !== true || context.botId === BOT_SHARED_GROUP_ANCHOR
+      || !context.negotiatedCaps.includes(cap))) return false;
+  }
+  if (Object.hasOwn(v, "routeOptions") && (routeOptions !== true || dshDispatch !== true
+    || context.botId === BOT_SHARED_GROUP_ANCHOR || !context.negotiatedCaps.includes(BOT_CAP_ROUTE_OPTIONS))) return false;
   if (Object.hasOwn(v, "spaces") && (spaces !== true || !context.negotiatedCaps.includes(BOT_CAP_SPACES))) return false;
   if (Object.hasOwn(v, "knowledge") && (knowledge !== true || spaces !== true || !context.negotiatedCaps.includes(BOT_CAP_KNOWLEDGE))) return false;
   if (Object.hasOwn(v, "computer") && (!context.negotiatedCaps.includes(BOT_CAP_COMPUTER) || !isBotComputerContext(computer))) return false;
@@ -1199,6 +1212,16 @@ export function parseBotRpcArgs(method: BotRpcMethod, rawArgs: unknown): unknown
   if (isTaskRpcMethod(method)) {
     if (!checkTaskArgs(method, args)) throw new BotError("protocol/args-invalid");
     return args;
+  }
+  if (isBotCoordMethod(method)) {
+    const parsed = parseBotCoordRpcArgs(method, args);
+    if (!parsed) throw new BotError("protocol/args-invalid", `invalid ${method} args`);
+    return parsed;
+  }
+  if (isBotRouteRpcMethod(method)) {
+    const parsed = parseBotRouteRpcArgs(method, args);
+    if (!parsed) throw new BotError("protocol/args-invalid", `invalid ${method} args`);
+    return parsed;
   }
   if (isBotSpaceRpcMethod(method)) {
     const parsed = parseBotSpaceRpcArgs(method, args);
@@ -1866,6 +1889,9 @@ export function parseBotServerFrame(
   }
 
   switch (snap.t) {
+    case "bot/coord/changed":
+      if (!isBotCoordChanged(snap)) throw new BotError("protocol/bad-frame");
+      return snap;
     case "bot/challenge":
     case "bot/accepted":
     case "bot/rejected": {

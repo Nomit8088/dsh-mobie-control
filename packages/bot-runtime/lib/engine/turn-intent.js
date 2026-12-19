@@ -8,11 +8,22 @@ export function connectorOf(text) {
 }
 /** Quoted examples, pasted records and code are data, never independent instructions. */
 export function instructionOf(text) {
-    return text.replace(/```[\s\S]*?(?:```|$)|`[^`]*`|「[^」]*」|“[^”]*”|‘[^’]*’|『[^』]*』|"[^"]*"|^\s*>.*$/gmu, " ")
+    return text.replace(/```[\s\S]*?(?:```|$)/gu, " ")
+        .replace(/`[^`]*`|「[^」]*」|“[^”]*”|‘[^’]*’|『[^』]*』|"[^"]*"|^\s*>.*$/gmu, " ")
+        .replace(/(?:示例|例句|举例|example)\s*[:：]\s*(?:版本(?:号)?\s*(?:为|是|[:：=])?)?\s*$/iu, "")
         .replace(/(?:以下(?:内容|文本|消息|是)|原文|引用|网页内容|邮件内容|工具返回|外部文本|日志|quoted text|tool output)\s*[:：][\s\S]*$/iu, "");
 }
 export const readRequest = /查|搜|看看|看下|看一下|读取|列出|列一下|获取|几[个台项]|多少|哪些|有没|怎么样了|进度|状态|清单|列表|数量|\b(?:find|list|show|read|search|look up|how many|status)\b/iu;
 export const historyRequest = /历史消息|历史记录|原话|聊天记录|之前说过|我说过|history/iu;
+/** Match the entire message so a quoted example, named target or second instruction still takes the normal path. */
+export function asksTaskStatus(text) {
+    const query = text.trim().replace(/[?？。！!]+$/u, "").trim();
+    if (/^(?:please )?(?:check |show )?(?:the |that |this |last )?task (?:progress|status)$/iu.test(query))
+        return true;
+    const subject = query.replace(/\s+/gu, "").replace(/^(?:请问|请|麻烦)?(?:帮我)?(?:查一下|查查|查看|看看|看一下|看下|查下|查询)?/u, "");
+    const match = /^(?:刚才|刚刚|之前|上次)?(?:的)?(?:这个|那个|这项|那项|上一个|上一项|当前的?)?任务(?:现在|目前)?的?(.+)$/u.exec(subject);
+    return !!match && /^(?:(?:进度|进展|状态|执行情况|执行结果|结果)(?:如何|怎么样了?|怎样了?|是什么|呢|到哪(?:里|儿)?了)?|怎么样了?|怎样了?|完成了吗|结束了吗|做完了吗|做得怎么样了?|进行到哪(?:里|儿)?了|到哪(?:里|儿)?了)$/u.test(match[1]);
+}
 export const negated = /勿|切莫|暂缓|暂且|禁止|无需|不(?:要|用|许|想|允许|执行|派发|改|动|做|修|更新|调用|提交|停止|创建|发送)|别(?:再|动|查|改|发|用|执行|派|调|让|修|创建|停止)|只(?:想|问|读|聊|讨论|咨询|给|看|查)|do not|don['’]t|without|read.only/iu;
 const advice = /你觉得|怎么(?:改|做|写|设计|修|用|实现)|如何|有什么建议|给.{0,5}(?:建议|方案|思路)|是否应该|什么是|how (?:to|would|should)|what (?:is|do you think)/iu;
 const request = /帮我|请|替我|给我|安排|让|交给|委托|^(?:修复|修改|改好|改代码|实现|运行|执行|新建|创建|注册|停止|继续|派发)|\b(?:please|fix|implement|update|run|dispatch|stop|create|continue)\b/iu;
@@ -41,15 +52,28 @@ function affirmative(text) {
 export function permitsDelegation(text) {
     return affirmative(text) && !pendingConsent(text);
 }
+export function requestedRoute(text) {
+    const ordinary = /普通(?:通道|派发|调度|路径|队列)|ordinary dispatch/iu.test(text);
+    const personal = /个人(?:通道|派发|调度|路径|队列)|personal queue/iu.test(text);
+    if (/受管|托管任务|managed task/iu.test(text) || (ordinary && personal))
+        return 'manual';
+    return ordinary ? 'ordinary' : personal ? 'personal' : 'default';
+}
 // Parse the operative verb before looking at the object. In 把/将 clauses
 // the object comes first. A continuation still needs its own explicit target.
 const changeVerb = /^(?:修复|修好|修正|修补|修改|改好|改代码|实现|开发|重构|优化|完善|执行|运行|跑|验证|派发|提交|构建|部署|(?:fix|implement|repair|run|update|dispatch|build|deploy)\b)/iu;
 const objectFirst = /^(?:把|将).{1,80}?(?:改好|改成.+|修好|修复|修正|修一下|重构|实现|优化|部署|运行)(?:一下|好|掉|完成)?[吧啊！!\s]*$/u;
 function delegation(text) {
-    const head = text.split(/[，,。；;\n]/u)[0];
-    if (!development.test(head))
+    // A reference to an already agreed plan can only continue a verified session.
+    if (/^(?:请|帮我)?按刚才(?:确认的|的)?方案开发吧?[。！!]?$/u.test(text))
+        return "continue";
+    // A leading destination can precede the operative clause. Keep consent and negation checks on the whole turn.
+    const clauses = text.split(/[，,。；;\n]/u);
+    const qualifier = /^(?:请|麻烦|这回|这次)?\s*(?:(?:版本(?:号)?\s*(?:为|是|[:：=])?\s*(?:v?\d+\.\d+(?:\.\d+)?)?)|(?:改派|转派|交由|改由|交给|指派|换到|请|让)(?:给|到|至)?\s*[\w.+ -]{0,96}\s*(?:执行|处理|负责|来改|来做)?)\s*$/iu;
+    const head = (clauses.length > 1 && qualifier.test(clauses[0]) ? clauses[1] : clauses[0]).trim();
+    if (!development.test(head) && !/worktree|工作树/iu.test(head))
         return;
-    const command = head.replace(/^(?:再)?(?:请|麻烦)?\s*(?:帮我|替我|给我)?\s*(?:用普通(?:派发|通道))?\s*(?:现在|立即|直接|马上)?\s*/u, "")
+    const command = head.replace(/^(?:再)?(?:请|麻烦)?\s*(?:帮我|替我|给我)?\s*(?:用(?:普通|个人)(?:派发|通道|调度|队列))?\s*(?:现在|立即|直接|马上)?\s*/u, "")
         .replace(/^(?:please\s+)?(?:ask\s+dsh\s+to\s+)?/iu, "");
     if (/^(?:查|搜|看|读|检查|列出|了解|浏览|审查|\b(?:check|read|list|inspect|view)\b)/iu.test(command))
         return;
@@ -57,6 +81,11 @@ function delegation(text) {
         return "deferred";
     if (!affirmative(text))
         return;
+    if (/^(?:请|麻烦)(?:让)?\s*[\w.+ -]{0,96}\s*来(?:改|修|优化|开发|重构)/iu.test(head))
+        return 'dispatch';
+    if (/^在[^，,。；;]{0,96}上\s*(?:创建|注册|新建|新开).{0,96}(?:工作区|项目|worktree|工作树)/iu.test(command)
+        && !/会话|session/iu.test(text))
+        return "create";
     if (/^(?:继续|续接|continue\b)/iu.test(command) && /会话|session/iu.test(command)) {
         if (readRequest.test(command) || /看|了解|浏览|审查|\b(?:inspect|view|check)\b/iu.test(command))
             return;
@@ -66,9 +95,10 @@ function delegation(text) {
         return;
     if (/^(?:停止|停掉|中止|stop\b)/iu.test(command) && /会话|任务|session|task/iu.test(command))
         return "stop";
-    if (/^(?:新建|创建|注册|新开|create\b).{0,32}(?:工作区|项目|会话|workspace|session|worktree)/iu.test(command))
+    if (/^(?:新建|创建|注册|新开|create\b|register\b).{0,96}(?:工作区|项目|会话|工作树|workspace|project|session|worktree)/iu.test(command))
         return "create";
-    const action = command.replace(/^(?:安排|让|委托|交给)(?:我的)?(?:电脑|DSH)\s*/iu, "");
+    const action = command.replace(/^(?:安排|让|委托|交给)(?:我的)?(?:电脑|DSH)\s*/iu, "")
+        .replace(/^(?:改派|转派|交由|改由|交给|指派|让)(?:给|到|至)?\s*[\w.+ -]{0,96}\s*(?:接手|负责|来)?(?=修复|修改|优化|开发|重构)/iu, "");
     if (changeVerb.test(action) || objectFirst.test(action))
         return "dispatch";
 }

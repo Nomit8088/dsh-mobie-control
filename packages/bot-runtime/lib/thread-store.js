@@ -37,8 +37,10 @@ const AUTO_TITLE_CANDIDATES = 5;
  * (`thread_history_index` / `thread_history_fts`), strictly isolated by `(botId, accountId)`.
  */
 export class BotThreadStore {
+    onClear;
     #db;
-    constructor(db) {
+    constructor(db, onClear) {
+        this.onClear = onClear;
         this.#db = db;
         this.#db.exec(`
       CREATE TABLE IF NOT EXISTS bot_threads (
@@ -526,6 +528,7 @@ export class BotThreadStore {
           WHERE thread_id = ? AND bot_id = ? AND account_id = ?
         `)
                 .run(now, threadId, botId, accountId);
+            this.onClear?.(botId, accountId, threadId);
             return {
                 thread: this.getThread(botId, accountId, threadId),
                 clearedIndexCount: indexed.length,
@@ -553,6 +556,7 @@ export class BotThreadStore {
             this.#db
                 .prepare("DELETE FROM bot_threads WHERE thread_id = ? AND bot_id = ? AND account_id = ?")
                 .run(threadId, botId, accountId);
+            this.onClear?.(botId, accountId, threadId);
         });
     }
     /** Exact owner lookup of one indexed message, e.g. to verify the source space of a transfer. */

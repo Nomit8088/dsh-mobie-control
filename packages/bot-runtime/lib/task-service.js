@@ -165,6 +165,7 @@ function inFlight(check) {
 }
 /** No dispatch or lease acquisition. Source callbacks are supplied by the authenticated caller on every invocation. */
 export class TaskService {
+    onObservation;
     db;
     journal;
     queue;
@@ -1268,6 +1269,34 @@ export class TaskService {
         requireTask(receipt.phase === 'bound' && row.digest === taskHash([command, receipt.requestId, receipt.sessionId]), 'dsh/target-changed');
         return true;
     }
+    observeCommand(scope, grant, command, receipt) {
+        const { hostId, sessionId, grantEpoch, switchRevision } = grant.target;
+        if (!this.onObservation || command.kind !== 'message' || !sessionId || !grant.messages.length
+            || grant.messages.some(m => m.threadId !== scope.threadId || m.spaceId !== scope.spaceId || m.source !== 'human'))
+            return;
+        const sourceMessageIds = grant.messages.map(m => m.messageId);
+        const requestId = commandRequestId(command);
+        const origin = { scope: { ...scope }, sourceMessageIds, sourceMessageId: sourceMessageIds.at(-1),
+            hostId, sessionId, grantEpoch, switchRevision, taskId: command.taskId, commandId: command.commandId, requestId };
+        const owner = digest(scope);
+        const identity = taskHash(origin);
+        if (!receipt) {
+            this.save(owner, 'coordOrigin', command.commandId, { identity });
+            this.onObservation({ ...origin, phase: 'recorded' });
+            return;
+        }
+        // The journal commits independently. An exact status check may repair the projection after a crash.
+        const { phase, sourceSeq, turnId } = receipt;
+        if (receipt.requestId !== requestId || receipt.sessionId !== sessionId || phase === 'bound' || phase === 'unknown'
+            || (phase !== 'accepted' && sourceSeq === undefined))
+            return;
+        const prior = this.get(owner, 'coordOrigin', command.commandId);
+        const progress = taskHash(receipt);
+        if (prior?.identity !== identity || prior.progress === progress)
+            return;
+        this.onObservation({ ...origin, phase, ...(turnId ? { turnId } : {}), ...(sourceSeq === undefined ? {} : { sourceSeq }) });
+        this.save(owner, 'coordOrigin', command.commandId, { identity, progress });
+    }
     project(owner, command, reply, grant, kind, token) {
         const priorReceipt = this.journal.status(command);
         if (command.kind === 'message') {
@@ -1485,6 +1514,7 @@ export class TaskService {
             contextId: task.contextId,
             state: "verifying",
         });
+        this.observeCommand(scope, grant, command);
         return first.token;
     }
     bindResult(scope, grant, command, reply, channel) {
@@ -1527,6 +1557,7 @@ export class TaskService {
                 receipt = this.project(owner, command, response, grant, 'firstCall', token);
                 // A discarded older running reply cannot turn accepted into proof of idleness.
                 requireTask(receipt.phase !== 'accepted' || response.phase === 'accepted', 'dsh/target-changed');
+                this.observeCommand(scope, grant, command, receipt);
             }
             else {
                 receipt = this.journal.status(command);
@@ -2564,9 +2595,11 @@ export class TaskService {
         return operation === 'acquire' ? this.atomic(verify) : verify();
     }
     statusCommand(input, ref, sources) {
-        return this.withStatus(input, ref, sources, 'acquire', (scope, grant, command, receipt, check) => ({
-            command, receipt, check, grantEpoch: grant.target.grantEpoch, token: this.checkCurrentGrant(scope, grant, command),
-        }));
+        return this.withStatus(input, ref, sources, 'acquire', (scope, grant, command, receipt, check) => {
+            const token = this.checkCurrentGrant(scope, grant, command);
+            this.observeCommand(scope, grant, command, receipt);
+            return { command, receipt, check, grantEpoch: grant.target.grantEpoch, token };
+        });
     }
     recordStatus(input, ref, sources, token, reply, channel) {
         return this.withStatus(input, ref, sources, 'record', (scope, grant, command, _receipt, verifySnapshot) => {
@@ -2585,6 +2618,7 @@ export class TaskService {
                 return { receipt, verifySnapshot };
             }
             const saved = this.project(owner, command, reply, grant, 'statusCheck', token);
+            this.observeCommand(scope, grant, command, saved);
             return saved.phase === reply.phase && saved.sourceSeq === reply.sourceSeq ? { receipt: saved, verifySnapshot } : undefined;
         });
     }

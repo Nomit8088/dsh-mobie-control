@@ -43,11 +43,15 @@ export function botDshGrantChange(directory: BotDshHostsDirectory, hostId: strin
 }
 
 export function isBotDshTool(name: string): boolean {
-  return name.startsWith("bot_dsh_");
+  return name.startsWith("bot_dsh_") || name === "bot_resolve_execution_target";
 }
 
 export function isBotDshWriteTool(name: string): boolean {
-  return name === "bot_dsh_dispatch" || name === "bot_dsh_stop";
+  return isBotRouteApproval(name) || name === "bot_dsh_stop";
+}
+
+export function isBotRouteApproval(name: string): boolean {
+  return name === "bot_dsh_dispatch" || name === "bot_dsh_personal";
 }
 
 export function botDshApprovalTarget(confirmation: BotPendingConfirmation) {
@@ -55,11 +59,13 @@ export function botDshApprovalTarget(confirmation: BotPendingConfirmation) {
   if (!args) return null;
   const { action, hostId, hostName, workspaceName, sessionId, sessionName, instruction } = args;
   if (confirmation.toolName === "bot_dsh_stop" ? action !== "stop"
+    : confirmation.toolName === "bot_dsh_personal" ? action !== "enqueue"
     : confirmation.toolName !== "bot_dsh_dispatch" || (action !== "create_and_send" && action !== "send_to_session")) return null;
   if (typeof hostId !== "string" || !/^h_[0-9a-f]{32}$/u.test(hostId)
     || typeof hostName !== "string" || !hostName.trim()
     || typeof workspaceName !== "string" || !workspaceName.trim()
-    || (action !== "create_and_send" && (typeof sessionId !== "string" || !sessionId.trim()))) return null;
+    || (action !== "create_and_send" && !(action === "enqueue" && sessionId === undefined)
+      && (typeof sessionId !== "string" || !sessionId.trim()))) return null;
   return {
     action, hostId, hostName, workspaceName,
     sessionId: typeof sessionId === "string" ? sessionId : undefined,

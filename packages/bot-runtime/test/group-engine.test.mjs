@@ -459,6 +459,12 @@ test("a known DSH receipt survives explicit group cancellation and stays private
     dshDispatch: {
       usable: () => true,
       turnGrant: () => ({ revision: 1, hosts: [{ hostId, grantEpoch: 1 }] }),
+      read: async (_, { action }) => {
+        if (action === "list_hosts") return { hosts: [{ ...target.host, online: true }] };
+        if (action === "list_workspaces") return { workspaces: [{ workspaceId: target.workspaceId, title: target.workspaceName }] };
+        if (action === "list_sessions") return { sessions: [{ workspaceId: target.workspaceId, sessionId: target.sessionId, title: target.sessionName }], hasMore: false };
+        throw new Error("unexpected read");
+      },
       prepare: async () => target,
       async execute(_actor, request, _target, signal, consumeApproval) {
         signal.throwIfAborted();

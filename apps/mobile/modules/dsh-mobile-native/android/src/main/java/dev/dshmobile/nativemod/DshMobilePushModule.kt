@@ -71,6 +71,9 @@ class DshMobilePushModule : Module() {
       push.drainOpens()
     }.runOnQueue(Queues.MAIN)
     AsyncFunction("ackOpen") { id: String -> push().ackOpen(id) }
+    Function("matchesBotOpen") { scopeKey: String, deliveryId: String, nodeId: String, botId: String, kind: String, eventId: String ->
+      push().matchesBotOpen(scopeKey, deliveryId, nodeId, botId, kind, eventId)
+    }
   }
 
   private fun positive(value: Double): Long = requireNotNull(CetusPushPolicy.positiveInteger(value)) { "Invalid push revision or generation" }

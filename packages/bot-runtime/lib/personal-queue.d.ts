@@ -5,9 +5,28 @@ interface PersonalDispatch {
     personalEpoch(session: BotSessionActor, hostId: string): string;
     personal(session: BotSessionActor, hostId: string, request: PersonalHostRequest, signal: AbortSignal, expected: string): Promise<PersonalHostReply>;
 }
+export interface PersonalQueueObservation {
+    nodeId: string;
+    botId: string;
+    accountId: string;
+    threadId: string;
+    sourceTurnId: string;
+    sourceMessageId: string;
+    authEpoch: BotSessionActor['authEpoch'];
+    botGrantEpoch: number;
+    hostId: string;
+    sessionId: string;
+    itemId: string;
+    requestId: string;
+    epoch: string;
+    revision: number;
+    phase: 'waiting' | 'sending' | 'accepted' | 'unknown' | 'running' | 'turn_end' | 'interrupted' | 'removed';
+}
 export declare function isPersonalQueueActor(actor: BotSessionActor, hostId?: string, request?: PersonalHostRequest, epoch?: string): boolean;
 /** A queue is local to the authenticated owner and a single bot-v1 host session. */
 export declare class PersonalQueue {
+    /** Synchronous ledger projection in the queue transaction. Never send notifications here. */
+    onObservation?: (event: PersonalQueueObservation) => void;
     private readonly db;
     private dispatch?;
     private readonly shutdown;
@@ -21,8 +40,9 @@ export declare class PersonalQueue {
     private transaction;
     private save;
     private receipt;
+    private observe;
     private apply;
-    request(actor: BotSessionActor, args: PersonalRequest, signal?: AbortSignal): Promise<PersonalView>;
+    request(actor: BotSessionActor, args: PersonalRequest, signal?: AbortSignal, sourceTurnId?: string): Promise<PersonalView>;
     private background;
     private call;
     private reconcile;

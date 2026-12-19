@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { BOT_PUSH_EVENT_LIFETIME_MS, BOT_PUSH_KINDS, PLATFORM_CLOCK_TOLERANCE_MS, PUSH_AUTHORIZATION_LIFETIME_MS, botCanonicalJson, } from '@dsh-mobile/protocol';
+import { BOT_PUSH_EVENT_LIFETIME_MS, BOT_PUSH_KINDS, BOT_TASK_PUSH_KINDS, isBotTaskPushKind, PLATFORM_CLOCK_TOLERANCE_MS, PUSH_AUTHORIZATION_LIFETIME_MS, botCanonicalJson, } from '@dsh-mobile/protocol';
 import { PlatformHttpError, requirePlatform, sha256 } from "./platform-common.js";
 import { MAX_WEBHOOK_ATTEMPTS } from "./platform-webhook.js";
 import { buildBotWebhookRequest } from "./platform-webhook-format.js";
@@ -29,6 +29,8 @@ function botKindToWebhookPushKind(kind) {
     return kind === 'bot/confirm-request' ? 'approval/request' : 'session/turn-ended';
 }
 function webhookMatchesBotEvent(hook, kind) {
+    if (isBotTaskPushKind(kind))
+        return false;
     const hostIds = parseJsonStringArray(hook.host_ids);
     // Webhooks pinned to specific DSH hosts do not match Bot events; global webhooks (hostIds = []) match Bots.
     if (hostIds.length > 0)
@@ -141,7 +143,7 @@ export class PlatformBotPush {
             return null;
         return elig;
     }
-    status(identity, nodeId, botId, now) {
+    status(identity, nodeId, botId, now, taskPush) {
         const phone = this.assertPhone(identity);
         this.bots.botPushSubjectEligibility({
             accountId: identity.accountId,
@@ -154,7 +156,7 @@ export class PlatformBotPush {
         }, now);
         const presence = this.bots.nodePresence(nodeId, now);
         const nodeAvailable = this.hasDeviceProvider() && presence.state === 'online';
-        const base = { schemaVersion: 1, nodeAvailable };
+        const base = { schemaVersion: 1, nodeAvailable, ...(taskPush ? { taskPush: true } : {}) };
         const channel = this.channel(identity.registrationId);
         if (channel?.login_id !== identity.loginId) {
             return { ...base, channelGeneration: null, channelActive: false, channelState: 'missing' };
@@ -229,6 +231,17 @@ export class PlatformBotPush {
             });
             return { schemaVersion: 1, revision: input.revision, subscriptions };
         });
+    }
+    taskCapabilities(nodeId, input, now) {
+        const policy = this.bots.botPushPolicy(nodeId, now);
+        requirePlatform(input.policyRevision === policy.policyRevision, 'revision/conflict');
+        const account = this.bots.botWebhookAccountEligibility(nodeId, input.botId, input.accountId, now);
+        requirePlatform(account?.policyRevision === input.policyRevision, 'permission/denied');
+        const kinds = BOT_TASK_PUSH_KINDS.filter(kind => this.hasDeviceProvider() &&
+            this.all(`SELECT c.* FROM platform_bot_push_subscriptions s
+        JOIN platform_push_channels c USING(registration_id)
+        WHERE s.node_id=? AND s.bot_id=? AND s.kind=? AND c.account_id=? AND c.token IS NOT NULL`, nodeId, input.botId, kind, input.accountId).some(channel => this.eligibleChannel(channel, nodeId, input.botId, input.policyRevision, now)));
+        return { schemaVersion: 1, action: 'capabilities', kinds };
     }
     writeEvent(nodeId, input, now) {
         return this.request(now, nodeId, 'bot-event', input, () => {
@@ -308,7 +321,7 @@ export class PlatformBotPush {
             }
         }
         // 2. Enqueue account-level Webhook deliveries
-        if (this.webhooks.enabled) {
+        if (this.webhooks.enabled && !isBotTaskPushKind(input.kind)) {
             const hooks = this.all('SELECT * FROM platform_push_webhooks WHERE account_id=? AND enabled=1', input.accountId);
             const hookAdditions = [];
             for (const hook of hooks) {
@@ -574,7 +587,7 @@ export class PlatformBotPush {
             if (row?.state !== 'sending' || row.attempt_id !== claim.attemptId)
                 return null;
             const live = this.authorizeWebhookDelivery(row, now);
-            if (!live || live.expiresAt <= now || !live.event.kind) {
+            if (!live || live.expiresAt <= now || !live.event.kind || isBotTaskPushKind(live.event.kind)) {
                 this.invalidateWebhookDelivery(row.delivery_id);
                 return null;
             }

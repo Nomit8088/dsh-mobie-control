@@ -6,7 +6,9 @@ export declare const PLATFORM_APP_BOT_DSH_GRANTS_PATH: "/api/v1/app/bot-dsh/gran
 export declare const PLATFORM_BOT_NODE_DSH_LEASES_PATH: "/api/v1/bot-nodes/dsh-leases";
 export declare const BOT_DSH_MAX_HOSTS = 256;
 export declare const BOT_DSH_MAX_RECEIPTS_PER_TURN = 8;
-export declare const BOT_DSH_METHODS: readonly ["workspace/list", "session/list", "session/list/page", "session/search", "session/history", "session/activity", "session/settings/get", "pending/snapshot", "session/create", "session/send", "session/stop", "personal/control"];
+export declare const BOT_DSH_OBSERVE: "coord/observe-v1";
+export declare const BOT_DSH_OBSERVE_HEADER: "x-cetus-observe";
+export declare const BOT_DSH_METHODS: readonly ["workspace/list", "session/list", "session/list/page", "session/search", "session/history", "session/activity", "session/settings/get", "pending/snapshot", "session/create", "session/send", "session/stop", "personal/control", "coord/observe"];
 export type BotDshMethod = typeof BOT_DSH_METHODS[number];
 interface HostLabel {
     readonly hostId: string;
@@ -45,6 +47,11 @@ export interface BotDshOffer {
     readonly schemaVersion: 1;
     readonly lease: PlatformSigned<"bot-dsh-lease">;
     readonly connectionNonce: string;
+    /** Present only after discovery on this pinned socket. Both proofs cover the complete offer. */
+    readonly observe?: {
+        capability: typeof BOT_DSH_OBSERVE;
+        scopeDigest: string;
+    };
 }
 export interface BotDshChallenge {
     readonly t: "platform/bot-challenge";
@@ -60,6 +67,7 @@ export interface BotDshHello {
 export type BotDshBridgeReply = BotDshChallenge | {
     readonly t: "platform/bot-accepted";
     readonly schemaVersion: 1;
+    readonly observe?: typeof BOT_DSH_OBSERVE;
 } | {
     readonly t: "platform/bot-rejected";
     readonly schemaVersion: 1;
@@ -93,6 +101,26 @@ export declare const parseBotDshGrantRequest: (v: unknown) => BotDshGrantRequest
 export declare const parseBotDshLeaseRequest: (v: unknown) => BotDshLeaseRequest | null;
 export declare function parseBotDshSignedLease(v: unknown): PlatformSigned<"bot-dsh-lease"> | null;
 export declare const parseBotDshOffer: (v: unknown) => BotDshOffer | null;
+export declare function isBotDshAccepted(v: unknown, observe: boolean): boolean;
+/** One exact request has one current snapshot. No event history or continuation cursor is exposed. */
+export interface DshObserveRequest {
+    sessionId: string;
+    requestId: string;
+}
+export interface DshObserveRecord {
+    sourceId: string;
+    requestId: string;
+    runId: string;
+    revision: number;
+    at: number;
+    kind: 'bound' | 'running' | 'turn_end' | 'failed' | 'cancelled';
+}
+export interface DshObserveReply {
+    records: [DshObserveRecord];
+    resetRequired: false;
+}
+export declare const parseDshObserveRequest: (v: unknown) => DshObserveRequest | null;
+export declare const parseDshObserveReply: (v: unknown) => DshObserveReply | null;
 export declare const parseBotDshChallenge: (v: unknown) => BotDshChallenge | null;
 export declare const parseBotDshHello: (v: unknown) => BotDshHello | null;
 /** Bind each proof to its direction, the exact lease and client nonce in the offer, and a fresh host nonce. */

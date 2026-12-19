@@ -14,10 +14,12 @@ export const PLATFORM_APP_BOT_DSH_GRANTS_PATH = "/api/v1/app/bot-dsh/grants" as 
 export const PLATFORM_BOT_NODE_DSH_LEASES_PATH = "/api/v1/bot-nodes/dsh-leases" as const;
 export const BOT_DSH_MAX_HOSTS = 256;
 export const BOT_DSH_MAX_RECEIPTS_PER_TURN = 8;
+export const BOT_DSH_OBSERVE = 'coord/observe-v1' as const;
+export const BOT_DSH_OBSERVE_HEADER = 'x-cetus-observe' as const;
 
 export const BOT_DSH_METHODS = [
   "workspace/list", "session/list", "session/list/page", "session/search", "session/history",
-  "session/activity", "session/settings/get", "pending/snapshot", "session/create", "session/send", "session/stop", "personal/control",
+  "session/activity", "session/settings/get", "pending/snapshot", "session/create", "session/send", "session/stop", "personal/control", "coord/observe",
 ] as const;
 export type BotDshMethod = typeof BOT_DSH_METHODS[number];
 
@@ -59,6 +61,8 @@ export interface BotDshOffer {
   readonly schemaVersion: 1;
   readonly lease: PlatformSigned<"bot-dsh-lease">;
   readonly connectionNonce: string;
+  /** Present only after discovery on this pinned socket. Both proofs cover the complete offer. */
+  readonly observe?: { capability: typeof BOT_DSH_OBSERVE; scopeDigest: string };
 }
 export interface BotDshChallenge {
   readonly t: "platform/bot-challenge";
@@ -72,7 +76,7 @@ export interface BotDshHello {
   readonly botNodeProof: string;
 }
 export type BotDshBridgeReply = BotDshChallenge
-  | { readonly t: "platform/bot-accepted"; readonly schemaVersion: 1 }
+  | { readonly t: "platform/bot-accepted"; readonly schemaVersion: 1; readonly observe?: typeof BOT_DSH_OBSERVE }
   | { readonly t: "platform/bot-rejected"; readonly schemaVersion: 1; readonly code: string };
 
 export interface BotDshOnlineHost extends HostLabel { readonly online: boolean }
@@ -139,8 +143,35 @@ export function parseBotDshSignedLease(v: unknown): PlatformSigned<"bot-dsh-leas
   const lease = parsePlatformSigned(v);
   return lease?.purpose === "bot-dsh-lease" ? lease : null;
 }
-export const parseBotDshOffer = (v: unknown) => platformParseData<BotDshOffer>(v, value => platformExact(value, {
-  t: t => t === "platform/bot-offer", schemaVersion: version, lease: l => parseBotDshSignedLease(l) !== null, connectionNonce: nonce,
+const digest = (v: unknown) => typeof v === 'string' && /^[a-f0-9]{64}$/u.test(v);
+const observeCapability = (v: unknown) => v === BOT_DSH_OBSERVE;
+const offerFields = {
+  t: (t: unknown) => t === "platform/bot-offer", schemaVersion: version, lease: (l: unknown) => parseBotDshSignedLease(l) !== null, connectionNonce: nonce,
+};
+export const parseBotDshOffer = (v: unknown) => platformParseData<BotDshOffer>(v, value => platformExact(value, offerFields)
+  || platformExact(value, {...offerFields, observe: o => platformExact(o, {capability: observeCapability, scopeDigest: digest})}));
+export function isBotDshAccepted(v: unknown, observe: boolean): boolean {
+  const fields = {t: (t: unknown) => t === 'platform/bot-accepted', schemaVersion: version};
+  return platformExact(v, observe ? {...fields, observe: observeCapability} : fields);
+}
+
+/** One exact request has one current snapshot. No event history or continuation cursor is exposed. */
+export interface DshObserveRequest {sessionId: string; requestId: string}
+export interface DshObserveRecord {
+  sourceId: string; requestId: string; runId: string; revision: number; at: number;
+  kind: 'bound' | 'running' | 'turn_end' | 'failed' | 'cancelled';
+}
+export interface DshObserveReply {records: [DshObserveRecord]; resetRequired: false}
+const dispatchId = (v: unknown) => typeof v === 'string' && /^bot_[a-f0-9]{32}$/u.test(v);
+export const parseDshObserveRequest = (v: unknown) => platformParseData<DshObserveRequest>(v, value => platformExact(value, {
+  sessionId: s => typeof s === 'string' && /^[\w.:@+-]{1,256}$/u.test(s), requestId: dispatchId,
+}));
+export const parseDshObserveReply = (v: unknown) => platformParseData<DshObserveReply>(v, value => platformExact(value, {
+  resetRequired: r => r === false,
+  records: r => Array.isArray(r) && r.length === 1 && platformExact(r[0], {
+    sourceId: digest, requestId: dispatchId, runId: digest, revision: positive, at: positive,
+    kind: k => k === 'bound' || k === 'running' || k === 'turn_end' || k === 'failed' || k === 'cancelled',
+  }),
 }));
 export const parseBotDshChallenge = (v: unknown) => platformParseData<BotDshChallenge>(v, value => platformExact(value, {
   t: t => t === "platform/bot-challenge", schemaVersion: version, nonce, hostProof: proof,

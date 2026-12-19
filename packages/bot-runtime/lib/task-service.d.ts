@@ -76,8 +76,24 @@ export interface TaskAuthority {
     bindingRevision: number;
     expiresAt: number;
 }
+export interface ManagedCommandObservation {
+    scope: TaskScope;
+    sourceMessageId: string;
+    sourceMessageIds: string[];
+    taskId: string;
+    commandId: string;
+    requestId: string;
+    hostId: string;
+    sessionId: string;
+    grantEpoch: number;
+    switchRevision: number;
+    turnId?: string;
+    sourceSeq?: number;
+    phase: 'recorded' | 'accepted' | 'queued' | 'running' | 'completed' | 'cancelled' | 'failed';
+}
 /** No dispatch or lease acquisition. Source callbacks are supplied by the authenticated caller on every invocation. */
 export declare class TaskService {
+    onObservation?: (event: ManagedCommandObservation) => void;
     private readonly db;
     private readonly journal;
     readonly queue: TaskQueue;
@@ -156,6 +172,7 @@ export declare class TaskService {
     private stopActive;
     private projectTaskDetail;
     private bindingVerified;
+    private observeCommand;
     private project;
     private atomic;
     private get;

@@ -21,6 +21,7 @@ import {
   botCanonicalJson, isBotNodeId, isPlatformBase64url,
   parseBotConnectRequest, parseBotNodeChallengeRequest, parseBotNodeControlPollRequest, parseBotNodeHttpSignedProof,
   parseBotPushEventRequest, parseBotPushPreferencesRequest, parseBotPushResolveRequest, parseBotPushStatusRequest,
+  parseBotTaskPushCapabilitiesRequest,
   parsePlatformSessionInventoryReport, parsePlatformSigned, parsePlatformTimeRequest,
   parseOverlayEnrollRequest, parseOverlayNodeRequest, parsePlatformAppVersionReport, parseSessionShareAuthorizationRequest, platformCanonicalJson, platformShareTargetBytes,
   PLATFORM_OVERLAY_ENROLL_PATH as enrollPath, PLATFORM_OVERLAY_NODES_PATH as nodePath, PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_BRIDGE_SESSION_REPORTS_PATH,
@@ -755,7 +756,7 @@ export class PlatformApi {
       case PLATFORM_APP_BOT_PUSH_STATUS_PATH: {
         const input = parseBotPushStatusRequest(body);
         requirePlatform(input);
-        jsonResponse(res, 200, consume(now => this.botPush.status(pushIdentity(input.registrationId), input.nodeId, input.botId, now))); return;
+        jsonResponse(res, 200, consume(now => this.botPush.status(pushIdentity(input.registrationId), input.nodeId, input.botId, now, input.taskPush))); return;
       }
       case PLATFORM_APP_BOT_PUSH_RESOLVE_PATH: {
         const input = parseBotPushResolveRequest(body);
@@ -1327,11 +1328,14 @@ export class PlatformApi {
         jsonResponse(res, 200, result); return;
       }
       case PLATFORM_BOT_NODE_PUSH_EVENTS_PATH: {
-        const input = parseBotPushEventRequest(body);
+        const input = parseBotPushEventRequest(body) ?? parseBotTaskPushCapabilitiesRequest(body);
         requirePlatform(input);
         const { nodeId, now, result } = consume(now => {
           const nodeId = identity().nodeId;
-          return { nodeId, now, result: this.botPush.writeEvent(nodeId, input, now) };
+          const result = input.action === 'capabilities'
+            ? this.botPush.taskCapabilities(nodeId, input, now)
+            : this.botPush.writeEvent(nodeId, input, now);
+          return { nodeId, now, result };
         });
         this.bots.noteNodeContact(nodeId, now);
         jsonResponse(res, 200, result); return;

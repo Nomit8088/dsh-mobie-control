@@ -152,6 +152,11 @@ export interface BotDshRelayConfig {
 import { type TaskAction } from "./task-context.ts";
 export interface BotDshDispatchConfig {
     readonly enabled: boolean;
+    /** Opt in to a single read-only lookup. Both paths revalidate the target before dispatch. */
+    readonly executionTargets?: boolean;
+    readonly pendingDispatch?: boolean;
+    readonly coordView?: boolean;
+    readonly taskPush?: boolean;
     readonly mode?: "direct" | "relay";
     /** Opt-in managed task execution switch (defaults to off). Gates `bot/v1/tasks-execute`, `bot/task/send`, `bot/task/status`, and host write actions. */
     readonly taskWrites?: boolean;

@@ -1,5 +1,9 @@
 # Bridge 开发与配置
 
+## 普通派发只读观察
+
+[观察适配器](../../packages/dsh-mobile-bridge/src/dispatch-observation.ts)在发送前将原 RPC、授权范围摘要、会话、内容摘要和起始位置登记到 `dispatch-observation.sqlite`。查证需稳定事件快照，核对原消息与轮次，结束时确认保存成功。无法证明时退回静态回执。用 `node --test packages/dsh-mobile-bridge/test/p4-observe.test.mjs` 验证跨主体和迟到请求。
+
 ## 会话模型目录
 
 Bridge 优先使用 `modelController.catalog()`，仅在该方法缺失时使用旧版 `sessionController.modelCatalog()`。独立目录为空或读取失败时禁用模型切换，预设和权限目录仍独立加载。切换模型仍通过 `sessionController.selectModel()` 执行。

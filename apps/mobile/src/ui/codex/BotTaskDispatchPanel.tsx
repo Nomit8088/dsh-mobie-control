@@ -27,6 +27,7 @@ export function BotTaskDispatchPanel({ store }: { store: BotStore }) {
     </View>;
   }
   const { busy, sources, selected, route, routes, evidence, original, preview, authorized } = state;
+  const expired = !!route && route.expiresAt <= Date.now();
   const changed = evidence && (evidence.items.length !== selected.length || evidence.items.some((m, i) => m.messageId !== selected[i]?.messageId));
   const body = text(fonts.small, { color: colors.text });
   return <Card>
@@ -57,19 +58,20 @@ export function BotTaskDispatchPanel({ store }: { store: BotStore }) {
       {route && evidence ? <>
         <Text selectable style={body}>{targetLabel(route.target)}</Text>
         <Text style={body}>环境修订 {route.target.environmentRevision} · 动作 {formatTaskActionLabel("inspect")} · 有效至 {new Date(route.expiresAt).toLocaleString()}</Text>
-        <Hint>动作声明无法限制电脑上的原生工具，请先核实只读环境。{original ? "下方为完整原文，节点只投递未受理的后缀。" : ""}</Hint>
-        {changed ? <ActionButton label="按新顺序修订并重新读取原文" disabled={busy || !selected.length}
+        <Hint>“只分析”仅声明动作，不提供只读沙箱。请先核实电脑环境。{original ? "下方为完整原文，节点只投递未受理的后缀。" : ""}</Hint>
+        {expired ? <Hint>目标已过期，请重新核对。</Hint> : null}
+        {changed ? <ActionButton label="按新顺序修订并重新读取原文" disabled={busy || expired || !selected.length}
           onPress={() => void dispatch.run(state, "revise")} /> : <>
           {evidence.items.map((m, i) => <View key={m.messageId}>
             <Hint>原文 {i + 1} · {m.source === "human" ? "本人" : m.source} · {m.messageId}</Hint>
             <Text selectable style={body}>{m.text}</Text>
           </View>)}
           {evidence.deniedActions.length ? <Hint>禁止动作 {evidence.deniedActions.map(formatTaskActionLabel).join("、")}</Hint> : null}
-          {!preview ? <ActionButton label="生成授权预览" disabled={busy || evidence.deniedActions.includes("inspect")}
+          {!preview ? <ActionButton label="生成授权预览" disabled={busy || expired || evidence.deniedActions.includes("inspect")}
             onPress={() => void dispatch.run(state, "prepare")} /> : <>
-            <Hint>任务 {preview.taskId} · 共 {evidence.items.length} 条原文 · {authorized ? "已授权，等待本人发送" : "授权后仍需单独发送"}</Hint>
-            {authorized ? <ActionButton label="发送到上述电脑" variant="primary" disabled={busy} onPress={() => void dispatch.run(state, "send")} /> : <>
-              <ActionButton label="已核对完整原文、目标和有效期，确认授权" disabled={busy} onPress={() => void dispatch.run(state, "allow")} />
+            <Hint>任务 {preview.taskId} · 共 {evidence.items.length} 条原文 · {expired ? "预览已失效" : authorized ? "已授权，等待本人发送" : "授权后仍需单独发送"}</Hint>
+            {authorized ? <ActionButton label="发送到上述电脑" variant="primary" disabled={busy || expired} onPress={() => void dispatch.run(state, "send")} /> : <>
+              <ActionButton label="已核对完整原文、目标和有效期，确认授权" disabled={busy || expired} onPress={() => void dispatch.run(state, "allow")} />
               <ActionButton label="拒绝授权，不投递" variant="danger" disabled={busy} onPress={() => void dispatch.run(state, "deny")} />
             </>}
           </>}

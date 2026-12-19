@@ -44,6 +44,7 @@ test("T19 routed private chat never probes account hosts, including missing and 
   let state = null, lists = 0, reads = 0;
   const hosts = new Set(["host", "other"]);
   const env = { exports: {}, AbortController, useMemo: f => f(), useState: () => [state, value => { state = value; }], useEffect: f => f(),
+    noSubscription: () => {}, useSyncExternalStore: (_, read) => read(), revoked: false,
     appForeground: true, active: { context, tasks: { items: [], summaryItems: [] }, messages: [], pendingConfirmations: [], dshAccess: { context, hosts } },
     botStore: { isCurrentDshConnection: () => true, spaces: { sendTarget() {} }, dshConnection: async () => { lists++; } },
     spacesSnapshot: { threadRoutes: {}, turnRoutes: {}, items: [] }, detailsOpen: false, taskCenterRequested: false, botId: "A", nodeId: "N", scopedDshHosts,

@@ -41,6 +41,7 @@ export interface MastraEngineOptions {
     readonly skillManager?: BotSkillManager;
     readonly appConnections?: BotAppConnections;
     readonly dshDispatch?: BotDshDispatch;
+    readonly executionTargets?: boolean;
     readonly listEnvironments?: BotPlatformSync["listEnvironments"];
     readonly scheduledGoogle?: BotGoogleConnections;
     readonly scheduledMail?: BotMailConnections;
@@ -116,6 +117,8 @@ export declare class MastraEngine implements BotEngine {
         resourceId: string;
     }>;
     private scheduleBackgroundTask;
+    /** Mastra 1.86 parks both workflow layers under one run ID and mirrors the approval on the assistant message. */
+    private retireDispatchRun;
     private loadChronologicalThreadMessages;
     start(): Promise<void>;
     stop(): Promise<void>;
@@ -189,6 +192,7 @@ export declare class MastraEngine implements BotEngine {
         readonly pinned?: boolean;
         readonly archived?: boolean;
     }): Promise<BotThreadSummary>;
+    private eraseThreadMessages;
     clearThread(scope: BotActorScope, threadId: string): Promise<{
         readonly thread: BotThreadSummary;
         readonly clearedMessages: number;

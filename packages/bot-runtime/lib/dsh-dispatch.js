@@ -1,5 +1,5 @@
 import { randomBytes, sign } from "node:crypto";
-import { BOT_CAP_PERSONAL, parsePersonalHostRequest, parsePersonalHostReply, BotError, botDshProofSigningBytes, parseBotDshChallenge, platformCanonicalJson, b64urlDecode, } from "@dsh-mobile/protocol";
+import { BOT_DSH_OBSERVE, isBotDshAccepted, parseDshObserveRequest, parseDshObserveReply, BOT_CAP_PERSONAL, parsePersonalHostRequest, parsePersonalHostReply, BotError, botDshProofSigningBytes, parseBotDshChallenge, platformCanonicalJson, b64urlDecode, } from "@dsh-mobile/protocol";
 import { isPersonalQueueActor } from "./personal-queue.js";
 import { nodeSha256Hex, nodeVerifyEd25519 } from "./admission.js";
 import { requestDshTask } from "./dsh-task-client.js";
@@ -352,7 +352,7 @@ export class BotDshDispatch {
                     online.set(host.hostId, cached.online);
                     continue;
                 }
-                const ready = await this.withHost(session, host, revision, deadline, async () => true).catch(() => false);
+                const ready = await this.withHost(session, host, revision, deadline, async () => true, false, allowed).catch(() => false);
                 online.set(host.hostId, ready);
                 if (this.#probes.size > 512)
                     this.#probes.clear();
@@ -369,10 +369,13 @@ export class BotDshDispatch {
         return this.hosts(session).filter(h => !allowed || allowed.has(h.hostId)).map(({ hostId, displayName, displayAlias, grantEpoch }) => ({ hostId, displayName, displayAlias,
             online: hosts.some(host => host.hostId === hostId && host.grantEpoch === grantEpoch) && online.get(hostId) === true }));
     }
-    async withHost(session, host, revision, parent, run, queue = false) {
+    async withHost(session, host, revision, parent, run, queue = false, allowed, wantObserve = false) {
         const authorize = () => {
+            if (allowed && !allowed.has(host.hostId))
+                throw new BotError("permission/denied");
             const current = this.target(session, host.hostId, revision, queue);
             if (current.grantEpoch !== host.grantEpoch || current.tailnetEndpoint !== host.tailnetEndpoint
+                || current.displayName !== host.displayName || current.displayAlias !== host.displayAlias
                 || current.tlsSpkiSha256B64 !== host.tlsSpkiSha256B64)
                 throw new BotError("dsh/target-changed");
         };
@@ -391,6 +394,7 @@ export class BotDshDispatch {
             }
         }, 1_000).unref();
         let ws;
+        let observe = false;
         try {
             const setup = AbortSignal.any([signal, AbortSignal.timeout(SETUP_MS)]);
             const lease = await this.options.issueLease({ accountId: session.accountId, hostId: host.hostId, grantEpoch: host.grantEpoch }, setup);
@@ -407,7 +411,10 @@ export class BotDshDispatch {
                 }
                 setup.throwIfAborted();
                 authorize();
-                const offer = { t: "platform/bot-offer", schemaVersion: 1, lease, connectionNonce: randomBytes(32).toString("base64url") };
+                observe = wantObserve && ws.observeAdvertised === true && !session.groupScope && !!session.scope.threadId;
+                const offer = { t: "platform/bot-offer", schemaVersion: 1, lease, connectionNonce: randomBytes(32).toString("base64url"),
+                    ...(observe ? { observe: { capability: BOT_DSH_OBSERVE, scopeDigest: taskHash([session.nodeId, session.accountId,
+                                session.botId, session.scope.threadId, session.scope.botGrantEpoch, host.hostId, host.grantEpoch, revision]) } } : {}) };
                 const text = platformCanonicalJson(offer);
                 ws.send(text);
                 const challenge = parseBotDshChallenge(JSON.parse(await ws.next(setup)));
@@ -422,7 +429,7 @@ export class BotDshDispatch {
                 const proof = sign(null, botDshProofSigningBytes("bot-node-proof", offerDigest, challenge.nonce), this.options.nodeKeyPair.privateKey);
                 ws.send(platformCanonicalJson({ t: "platform/bot-hello", schemaVersion: 1, botNodeProof: proof.toString("base64url") }));
                 const accepted = row(JSON.parse(await ws.next(setup)));
-                if (accepted.t !== "platform/bot-accepted" || accepted.schemaVersion !== 1 || Object.keys(accepted).length !== 2) {
+                if (!isBotDshAccepted(accepted, observe)) {
                     throw new BotError("dsh/unavailable");
                 }
             }
@@ -432,7 +439,9 @@ export class BotDshDispatch {
                 throw error instanceof BotError ? error : new BotError("dsh/host-offline");
             }
             const socket = ws;
-            return await run({ request: async (method, args) => {
+            return await run({ observe, request: async (method, args) => {
+                    if (method === 'coord/observe' && !observe)
+                        throw new BotError('capability/unavailable');
                     authorize();
                     signal.throwIfAborted();
                     const requestId = randomBytes(16).toString("hex");
@@ -455,6 +464,10 @@ export class BotDshDispatch {
                     if (response.ok === true)
                         return response.value;
                     const code = row(response.error).code;
+                    if (method === "session/create" && code === "operation/unknown") {
+                        const sessionId = id(row(row(response.error).details).sessionId);
+                        throw new BotError("dsh/result-unknown", undefined, sessionId ? { sessionId } : undefined);
+                    }
                     if (code === "operation/unknown" || code === "session/send-unknown")
                         throw new BotError("dsh/result-unknown");
                     if (code === "permission/denied")
@@ -470,7 +483,23 @@ export class BotDshDispatch {
             ws?.close();
         }
     }
-    async read(session, request, signal, allowed) {
+    async observe(session, target, signal, allowed) {
+        const args = parseDshObserveRequest({ sessionId: target.sessionId, requestId: target.requestId });
+        if (!args || session.groupScope || !Number.isSafeInteger(target.switchRevision))
+            throw new BotError('permission/denied');
+        const host = this.target(session, target.hostId, target.switchRevision);
+        if (host.grantEpoch !== target.grantEpoch)
+            throw new BotError('dsh/target-changed');
+        return this.withHost(session, host, target.switchRevision, signal, async (client) => {
+            if (!client.observe)
+                return null;
+            const record = parseDshObserveReply(await client.request('coord/observe', { ...args }))?.records[0];
+            if (!record || record.requestId !== args.requestId)
+                throw new BotError('dsh/result-unknown');
+            return record;
+        }, false, allowed, true);
+    }
+    async read(session, request, signal, allowed, internal = false) {
         const settings = this.settings(session);
         if (!settings.enabled)
             throw new BotError("permission/denied");
@@ -481,45 +510,25 @@ export class BotDshDispatch {
         const host = this.target(session, request.hostId, settings.revision);
         return this.withHost(session, host, settings.revision, signal, async (client) => {
             if (request.action === "list_workspaces") {
-                const list = await this.workspaces(client);
-                return { hostId: host.hostId, workspaces: list.map(({ path: _path, ...workspace }) => workspace) };
+                const { items, incomplete } = await this.workspaces(client);
+                const truncated = incomplete || items.some(item => item.rawTitle.length > 160);
+                return { hostId: host.hostId, workspaces: items.map(({ workspaceId, title, path, rawTitle }) => ({ workspaceId, title,
+                        ...(internal ? { directoryDigest: taskHash([path, rawTitle]) } : {}) })),
+                    ...(truncated ? { truncated } : {}) };
             }
             if (request.action === "list_sessions") {
-                // Bridge cursors are scoped to this authenticated connection.
-                const items = [];
-                const seen = new Set();
-                const cursors = new Set();
-                let cursor;
-                do {
-                    const page = row(await client.request("session/list/page", { limit: 50,
-                        ...(request.workspaceId ? { workspaceId: request.workspaceId } : {}), ...(cursor ? { cursor } : {}) }));
-                    if (!Array.isArray(page.items) || page.items.length > 50 || typeof page.hasMore !== 'boolean'
-                        || (page.hasMore ? !page.items.length || !id(page.nextCursor) : page.nextCursor !== undefined)) {
-                        throw new BotError('dsh/target-changed');
-                    }
-                    for (const item of rows(page.items)) {
-                        const sessionId = id(item.sessionId);
-                        if (!sessionId || seen.has(sessionId) || (request.workspaceId && item.workspaceId !== request.workspaceId)) {
-                            throw new BotError('dsh/target-changed');
-                        }
-                        seen.add(sessionId);
-                        items.push(item);
-                    }
-                    cursor = id(page.nextCursor);
-                    if (cursor && cursors.has(cursor))
-                        throw new BotError('dsh/target-changed');
-                    if (cursor)
-                        cursors.add(cursor);
-                } while (cursor && cursors.size < 20);
+                const { items, hasMore, truncated } = await this.sessions(client, request.workspaceId ? { workspaceId: request.workspaceId } : {});
                 const pending = await this.pending(client);
-                return { hostId: host.hostId, sessions: items.flatMap(item => {
-                        const summary = this.sessionSummary(item, pending);
-                        return summary ? [summary] : [];
-                    }), hasMore: !!cursor };
+                return { hostId: host.hostId, sessions: items.map(item => this.sessionSummary(item, pending)), hasMore,
+                    ...(truncated ? { truncated } : {}) };
             }
             const item = await this.session(client, request.sessionId);
             const pending = await this.pending(client);
-            const { records } = row(await client.request("session/history", { sessionId: request.sessionId, maxMessages: 8 }));
+            const history = row(await client.request("session/history", { sessionId: request.sessionId, maxMessages: 8 }));
+            const { records } = history;
+            if (!Array.isArray(records))
+                throw new BotError("dsh/target-changed");
+            let truncated = history.truncated === true || (typeof item.title === "string" && item.title.length > 160);
             const excerpts = rows(records).slice(-16).flatMap(record => {
                 const event = row(record.event);
                 if (event.type !== "user/message" && event.type !== "assistant/message")
@@ -528,98 +537,167 @@ export class BotDshDispatch {
                 const message = row(data.message);
                 const parts = data.content ?? message.content;
                 const rawText = typeof parts === "string" ? parts : rows(parts).filter(p => p.type === "text").map(p => p.text).join("\n");
+                if (record.truncated === true || rawText.length > 600)
+                    truncated = true;
                 const text = redactDshText(rawText, 600);
                 return text ? [{ role: event.type === "user/message" ? "user" : "assistant", text }] : [];
             }).slice(-8);
-            return { hostId: host.hostId, session: this.sessionSummary(item, pending), excerpts };
-        });
+            return { hostId: host.hostId, session: this.sessionSummary(item, pending), excerpts, ...(truncated ? { truncated } : {}) };
+        }, false, allowed);
     }
     async workspaces(client) {
         const result = row(await client.request("workspace/list", {}));
-        return rows(result.items).flatMap(workspace => {
+        if (!Array.isArray(result.items))
+            throw new BotError("dsh/target-changed");
+        const seen = new Set();
+        let incomplete = result.truncated === true || result.hasMore === true || result.nextCursor !== undefined
+            || (result.total !== undefined && result.total !== result.items.length);
+        const items = rows(result.items).map(workspace => {
             const workspaceId = id(workspace.workspaceId);
-            if (!workspaceId || typeof workspace.path !== "string")
-                return [];
+            if (!workspaceId || seen.has(workspaceId) || typeof workspace.path !== "string" || !workspace.path
+                || typeof workspace.title !== "string")
+                throw new BotError("dsh/target-changed");
+            seen.add(workspaceId);
+            if (workspace.truncated === true)
+                incomplete = true;
             const title = redactDshText(workspace.title, 160) || workspaceId;
-            return [{ workspaceId, title, path: workspace.path }];
+            return { workspaceId, title, path: workspace.path, rawTitle: workspace.title };
         });
+        return { items, incomplete };
     }
     async pending(client) {
         const result = row(await client.request("pending/snapshot", {}));
         return new Set(rows(result.items).filter(item => item.kind === "approval").map(item => id(item.sessionId)));
     }
+    // Both enumeration and exact lookup use the same connection-bound Bridge snapshot.
+    async sessions(client, filter) {
+        const items = [];
+        const seen = new Set();
+        const cursors = new Set();
+        let cursor;
+        let total;
+        let truncated = false;
+        do {
+            const page = row(await client.request("session/list/page", { limit: 50, ...filter, ...(cursor ? { cursor } : {}) }));
+            if (!cursor)
+                total = page.total;
+            if (!Array.isArray(page.items) || page.items.length > 50 || typeof page.hasMore !== "boolean"
+                || (page.hasMore ? !page.items.length || !id(page.nextCursor) : page.nextCursor !== undefined)
+                || page.total !== total || (total !== undefined && !Number.isSafeInteger(total)))
+                throw new BotError("dsh/target-changed");
+            if (page.truncated === true || page.titlesPending === true)
+                truncated = true;
+            for (const item of rows(page.items)) {
+                const sessionId = id(item.sessionId);
+                if (!sessionId || seen.has(sessionId) || (filter.workspaceId && item.workspaceId !== filter.workspaceId)
+                    || (item.workspaceId !== undefined && !id(item.workspaceId)) || (item.title !== undefined && typeof item.title !== "string")) {
+                    throw new BotError("dsh/target-changed");
+                }
+                // Exact lookup compares the full raw title. Only enumeration projects all titles to short labels.
+                if (item.truncated === true || (!filter.query && typeof item.title === "string" && item.title.length > 160))
+                    truncated = true;
+                seen.add(sessionId);
+                items.push(item);
+            }
+            cursor = id(page.nextCursor);
+            if (typeof total === "number" && (cursor ? items.length >= total : items.length !== total))
+                throw new BotError("dsh/target-changed");
+            if (cursor && cursors.has(cursor))
+                throw new BotError("dsh/target-changed");
+            if (cursor)
+                cursors.add(cursor);
+        } while (cursor && cursors.size < 20);
+        return { items, hasMore: !!cursor, truncated };
+    }
     async session(client, sessionId) {
-        const list = row(await client.request("session/list/page", { query: sessionId, archived: "show", limit: 100 }));
-        const item = rows(list.items).find(item => item.sessionId === sessionId);
-        if (!item)
+        const list = await this.sessions(client, { query: sessionId, archived: "show" });
+        const item = list.items.find(item => item.sessionId === sessionId);
+        if (!item || list.hasMore || list.truncated)
             throw new BotError("dsh/target-changed");
         return item;
     }
     sessionSummary(item, pending) {
         const sessionId = id(item.sessionId);
-        if (!sessionId)
-            return null;
         return { sessionId, title: redactDshText(item.title, 160) || sessionId,
             workspaceId: id(item.workspaceId) ?? null, status: pending.has(sessionId) ? "awaiting_approval" : item.running === true ? "running" : "idle" };
     }
     async resolveTarget(client, request, host, switchRevision) {
         const session = request.action === "create_and_send" ? null : await this.session(client, request.sessionId);
-        const workspaces = await this.workspaces(client);
-        const workspace = request.action === "create_and_send"
-            ? workspaces.find(item => request.workspaceId ? item.workspaceId === request.workspaceId : item.path === request.cwd)
-            : workspaces.find(item => item.workspaceId === session?.workspaceId);
-        if (request.action === "create_and_send" && !workspace)
+        const { items, incomplete } = await this.workspaces(client);
+        const matches = request.action === "create_and_send"
+            ? items.filter(item => request.workspaceId ? item.workspaceId === request.workspaceId : item.path === request.cwd)
+            : items.filter(item => item.workspaceId === session?.workspaceId);
+        if (incomplete || ((request.action === "create_and_send" || session?.workspaceId) && matches.length !== 1))
             throw new BotError("dsh/target-changed");
+        const workspace = matches[0];
         if (request.action === "stop" && session?.running !== true)
             throw new BotError("dsh/target-changed", "The DSH session has no active turn");
         return { host, switchRevision, workspaceId: workspace?.workspaceId ?? null, workspaceName: workspace?.title ?? "Ungrouped",
+            targetDigest: taskHash([request, workspace?.path ?? null, workspace?.rawTitle ?? null, session?.title ?? null, session?.archived ?? false]),
             sessionId: session ? request.action === "create_and_send" ? null : request.sessionId : null,
             sessionName: session ? redactDshText(session.title, 160) || String(session.sessionId) : null };
     }
-    async prepare(session, request, signal) {
+    async prepare(session, request, signal, allowed) {
         const { revision } = this.settings(session);
         const host = this.target(session, request.hostId, revision);
-        return this.withHost(session, host, revision, signal, client => this.resolveTarget(client, request, host, revision));
+        return this.withHost(session, host, revision, signal, client => this.resolveTarget(client, request, host, revision), false, allowed);
     }
-    async execute(session, request, target, signal, consumeApproval) {
+    async execute(session, request, target, signal, consumeApproval, allowed, onCreated, sendRequestId) {
+        if (sendRequestId !== undefined && !/^bot_[0-9a-f]{32}$/.test(sendRequestId))
+            throw new BotError("protocol/args-invalid");
         if (target.host.hostId !== request.hostId)
             throw new BotError("dsh/target-changed");
         return this.withHost(session, target.host, target.switchRevision, signal, async (client) => {
             const live = await this.resolveTarget(client, request, target.host, target.switchRevision);
-            if (live.workspaceId !== target.workspaceId || live.workspaceName !== target.workspaceName
+            if (live.targetDigest !== target.targetDigest || live.workspaceId !== target.workspaceId || live.workspaceName !== target.workspaceName
                 || live.sessionId !== target.sessionId || live.sessionName !== target.sessionName)
                 throw new BotError("dsh/target-changed");
             consumeApproval();
             if (request.action === "stop") {
-                await client.request("session/stop", { sessionId: request.sessionId });
+                const result = row(await client.request("session/stop", { sessionId: request.sessionId }));
+                if (result.accepted !== true)
+                    throw new BotError("dsh/result-unknown");
                 return { stopped: true, sessionId: request.sessionId };
             }
+            const association = (sessionId) => ({ hostId: target.host.hostId,
+                hostName: redactDshText(target.host.displayAlias ?? target.host.displayName, 160) || target.host.hostId,
+                sessionId, workspaceName: target.workspaceName });
             let sessionId;
             if (request.action === "create_and_send") {
                 const created = row(await client.request("session/create", { workspaceId: target.workspaceId,
-                    ...(request.title ? { title: request.title } : {}) }));
+                    ...(request.title ? { title: request.title } : {}) }).catch(error => {
+                    // Bridge may confirm creation but lose the title update. Only retain its lookup coordinate.
+                    const createdId = error instanceof BotError && error.code === "dsh/result-unknown" ? id(error.details?.sessionId) : undefined;
+                    if (!createdId)
+                        throw error;
+                    onCreated?.(association(createdId));
+                    throw new BotError("dsh/result-unknown");
+                }));
                 const createdId = id(created.sessionId);
-                if (!createdId)
+                if (!createdId || created.workspaceId !== target.workspaceId)
                     throw new BotError("dsh/result-unknown");
                 sessionId = createdId;
             }
             else {
                 sessionId = request.sessionId;
             }
+            const receipt = association(sessionId);
             try {
-                const result = row(await client.request("session/send", { sessionId, requestId: `bot_${randomBytes(16).toString("hex")}`,
+                // Record the created session before send so a lost response still leaves the original lookup coordinates.
+                if (request.action === "create_and_send")
+                    onCreated?.(receipt);
+                const result = row(await client.request("session/send", { sessionId, requestId: sendRequestId ?? `bot_${randomBytes(16).toString("hex")}`,
                     mode: "queue", content: [{ type: "text", text: request.instruction }] }));
                 if (result.accepted !== true)
                     throw new BotError("dsh/result-unknown");
             }
             catch (error) {
                 if (request.action === "create_and_send") {
-                    throw new BotError("dsh/result-unknown", `Check session ${sessionId} on the original DSH host before retrying.`);
+                    throw new BotError("dsh/result-unknown", "Check the original DSH session. Do not create another session or resend.");
                 }
                 throw error;
             }
-            return { hostId: target.host.hostId, hostName: redactDshText(target.host.displayAlias ?? target.host.displayName, 160) || target.host.hostId,
-                sessionId, workspaceName: target.workspaceName };
-        });
+            return receipt;
+        }, false, allowed, sendRequestId !== undefined && request.action !== 'stop');
     }
 }

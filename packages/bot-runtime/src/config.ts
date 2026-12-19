@@ -229,6 +229,11 @@ import { taskAction, type TaskAction } from "./task-context.ts";
 
 export interface BotDshDispatchConfig {
   readonly enabled: boolean;
+  /** Opt in to a single read-only lookup. Both paths revalidate the target before dispatch. */
+  readonly executionTargets?: boolean;
+  readonly pendingDispatch?: boolean;
+  readonly coordView?: boolean;
+  readonly taskPush?: boolean;
   readonly mode?: "direct" | "relay";
   /** Opt-in managed task execution switch (defaults to off). Gates `bot/v1/tasks-execute`, `bot/task/send`, `bot/task/status`, and host write actions. */
   readonly taskWrites?: boolean;
@@ -1059,6 +1064,12 @@ export function validateBotRuntimeConfig(config: BotRuntimeConfig): BotRuntimeCo
   if (dsh !== undefined && (!dsh || typeof dsh !== "object" || Array.isArray(dsh) || typeof dsh.enabled !== "boolean"
     || (dsh.mode !== undefined && dsh.mode !== "direct" && dsh.mode !== "relay"))) {
     throw new BotError("protocol/args-invalid", "dshDispatch requires an enabled flag and a direct or relay mode");
+  }
+  for (const flag of ["pendingDispatch", "coordView", "taskPush"] as const) {
+    if (dsh?.[flag] !== undefined && typeof dsh[flag] !== "boolean") throw new BotError("protocol/args-invalid", `dshDispatch.${flag} must be a boolean`);
+  }
+  if (dsh?.executionTargets !== undefined && typeof dsh.executionTargets !== "boolean") {
+    throw new BotError("protocol/args-invalid", "dshDispatch.executionTargets must be a boolean");
   }
   if (dsh?.taskWrites !== undefined && typeof dsh.taskWrites !== "boolean") {
     throw new BotError("protocol/args-invalid", "dshDispatch.taskWrites must be a boolean");

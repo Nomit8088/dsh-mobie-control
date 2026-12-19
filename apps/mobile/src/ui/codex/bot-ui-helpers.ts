@@ -400,6 +400,8 @@ const CONNECTOR_TOOL_LABELS: Readonly<Record<string, readonly [string, string, s
   bot_obsidian_read: ["正在读取 Obsidian 笔记", "已读取 Obsidian 笔记", "读取 Obsidian 笔记未完成"],
   bot_obsidian_write: ["正在写入 Obsidian 笔记", "已写入 Obsidian 笔记", "写入 Obsidian 笔记未完成", "等待确认写入 Obsidian 笔记"],
   bot_dsh_read: ["正在查看 DSH 主机", "已查看 DSH 主机", "查看 DSH 主机未完成"],
+  bot_resolve_execution_target: ["正在核对委托目标", "已查询委托目标", "委托目标待核实"],
+  bot_dsh_personal: ["正在处理个人会话", "已返回个人会话信息", "个人会话操作待核实", "等待确认加入个人队列"],
   bot_dsh_dispatch: ["正在向 DSH 主机派发任务", "已向 DSH 主机派发任务", "向 DSH 主机派发任务未完成", "等待确认派发任务到 DSH 主机"],
   bot_dsh_stop: ["正在停止 DSH 会话回合", "已停止 DSH 会话回合", "停止 DSH 会话回合未完成", "等待确认停止 DSH 会话回合"],
   bot_thread_suggest_new: ["正在整理话题建议", "已建议另开话题", "话题建议未完成"],
@@ -827,16 +829,24 @@ export function formatBotConfirmation(confirmation: BotPendingConfirmation): For
       approvalDisabled: true,
     };
     const stop = target.action === "stop";
-    const action = stop ? "停止 DSH 回合" : target.action === "create_and_send" ? "新建 DSH 会话并派发" : "续发至 DSH 会话";
+    const enqueue = target.action === "enqueue";
+    const action = stop ? "停止 DSH 回合" : enqueue ? `${target.sessionId ? "接续" : "新建"}会话 · 加入个人队列`
+      : target.action === "create_and_send" ? "新建 DSH 会话并派发" : "续发至 DSH 会话";
+    const missing = !stop && !target.instruction?.trim();
+    const suffix = target.sessionId ? `会话尾号 ${target.sessionId.slice(-8)}。` : "";
     rows.push({ label: "电脑", value: target.hostName }, { label: "电脑 ID", value: target.hostId },
       { label: "工作区", value: target.workspaceName });
     if (target.sessionId) rows.push({ label: "会话 ID", value: target.sessionId });
     if (target.sessionName) rows.push({ label: "会话名称", value: target.sessionName });
-    if (target.instruction) rows.push({ label: "指令预览", value: target.instruction });
+    if (target.instruction) rows.push({ label: enqueue ? "本人原文预览" : "指令预览", value: target.instruction });
     return {
       title: action,
-      approveLabel: stop ? "允许停止" : "允许派发",
-      confirmAgainLabel: stop ? "再次点击 · 确认停止" : "再次点击 · 确认派发",
+      summary: stop ? "仅请求停止电脑上的当前回合。" : missing
+        ? "无法核对拟发指令，请拒绝并重新提出委托。"
+        : `${suffix}${enqueue ? "仅将本人原文加入队列，按顺序投递。" : ""}预览可能已脱敏或截短，请核对后再确认。`,
+      ...(missing ? { approvalDisabled: true } : {}),
+      approveLabel: stop ? "允许停止" : enqueue ? "允许入队" : "允许派发",
+      confirmAgainLabel: stop ? "再次点击 · 确认停止" : enqueue ? "再次点击 · 确认入队" : "再次点击 · 确认派发",
       rows,
       ...(rawJson ? { rawJson } : {}),
     };

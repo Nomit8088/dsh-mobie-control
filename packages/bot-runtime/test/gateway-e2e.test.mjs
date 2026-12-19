@@ -1362,7 +1362,9 @@ test("Gateway, Bot and Bridge enforce fixed-owner grants, exact fallback approva
 
   async function sendTool(requestId, tool, args) {
     requests.push({ tool, args });
-    const text = args.action === "create_and_send" ? "请用普通派发新建 DSH 会话并运行测试" : "请用普通派发继续指定的 DSH 会话";
+    const text = args.action === "create_and_send"
+      ? `请用普通派发新建 DSH 会话并运行测试，主机 ${args.hostId}，workspaceId=${args.workspaceId}`
+      : `请用普通派发继续指定的 DSH 会话，主机 ${args.hostId}，sessionId=${args.sessionId}`;
     const sent = await client.rpc("bot/turn/send", { requestId, text });
     assert.equal(sent.ok, true, JSON.stringify(sent));
     return sent.value.turnId;
@@ -1402,7 +1404,7 @@ test("Gateway, Bot and Bridge enforce fixed-owner grants, exact fallback approva
   const disablePersonal = spare.enablePersonal({ accountId: owner.accountId, nodeId, botId: ownerBotId,
     grantEpoch: accountPolicy(owner).dshHosts.find(h => h.hostId === spare.hostId).grantEpoch });
   const target = { hostId: spare.hostId, workspaceId: spare.workspaceId };
-  const text = '继续 Project 5.3 会话，检查测试结果。';
+  const text = `继续 Project 5.3 会话，检查测试结果。主机 ${spare.hostId}，workspaceId=${spare.workspaceId}`;
 
   requests.push({ tool: 'bot_dsh_read', args: { action: 'list_hosts' } },
     { tool: personal, args: { action: 'inspect', hostId: spare.hostId } },

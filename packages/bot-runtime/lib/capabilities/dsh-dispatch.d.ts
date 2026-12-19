@@ -3,8 +3,13 @@ import type { BotSessionActor } from "../admission.ts";
 import { type BotDshDispatch } from "../dsh-dispatch.ts";
 import type { BotLedger } from "../ledger.ts";
 import type { BotToolMap } from "./registry.ts";
-export declare const isDshWriteTool: (tool: string) => tool is "bot_dsh_dispatch" | "bot_dsh_stop";
+import { type ExecutionTargets } from "../execution-target.ts";
+import type { BotSendTurnInput } from "../engine/types.ts";
+import type { PendingAction } from "../pending-action.ts";
+export declare const isDshWriteTool: (tool: string) => tool is "bot_dsh_personal" | "bot_dsh_dispatch" | "bot_dsh_stop";
 export interface DshApprovalDetails {
+    readonly changed?: AbortSignal;
+    readonly assertCurrent?: () => void;
     readonly binding: Record<string, unknown>;
     readonly preview: Record<string, unknown>;
     readonly title: string;
@@ -16,6 +21,11 @@ export declare function createDshDispatchTools(options: {
     session: BotSessionActor;
     signal: AbortSignal;
     hosts?: ReadonlySet<string>;
+    targets?: ExecutionTargets;
+    aggregate?: boolean;
+    checkTurn?: () => void;
+    routeChoice?: BotSendTurnInput["routeChoice"];
+    trackDispatch?: BotSendTurnInput["trackDispatch"];
     consumeApproval: (tool: string, callId: string | undefined, args: unknown, binding: Record<string, unknown>) => void;
     original?: {
         ledger: BotLedger;
@@ -26,4 +36,7 @@ export declare function createDshDispatchTools(options: {
 }): {
     tools: BotToolMap;
     approvalDetails: (tool: string, args: unknown) => DshApprovalDetails | undefined;
+    pendingDispatch: (args: unknown) => Pick<PendingAction, "target" | "request" | "catalog"> | undefined;
+    releaseDispatch: (args: unknown) => void;
+    reselect: (tool: string) => string | undefined;
 };

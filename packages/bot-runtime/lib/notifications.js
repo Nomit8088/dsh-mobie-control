@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { BOT_PUSH_EVENT_LIFETIME_MS, b64urlEncode, makeBotPushEventId, } from "@dsh-mobile/protocol";
+import { BOT_PUSH_EVENT_LIFETIME_MS, b64urlEncode, makeBotPushEventId, isBotTaskPushKind, parseBotPushEventRequest, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex } from "./admission.js";
 function makeRequestId() {
     return `req_${b64urlEncode(randomBytes(16))}`;
@@ -19,6 +19,7 @@ function makeRequestId() {
 export class BotNotificationPublisher {
     #nodeId;
     #admission;
+    #taskPushCapabilities;
     #publishEvent;
     #now;
     #maxQueueSize;
@@ -33,6 +34,7 @@ export class BotNotificationPublisher {
     constructor(options) {
         this.#nodeId = options.nodeId;
         this.#admission = options.admission;
+        this.#taskPushCapabilities = options.taskPushCapabilities;
         this.#publishEvent = options.publishEvent;
         this.#now = options.now ?? (() => Date.now());
         this.#maxQueueSize = options.maxQueueSize ?? 256;
@@ -75,6 +77,48 @@ export class BotNotificationPublisher {
             occurredAt,
             expiresAt,
         };
+    }
+    /** The durable outbox owns retries. Do not rebase an old task onto a new policy. */
+    async publishTaskOnce(input, signal) {
+        if (!this.#taskPushCapabilities || !isBotTaskPushKind(input.kind))
+            return "unsupported";
+        const { botId, accountId, policyRevision, eventId, threadId, kind, occurredAt, expiresAt } = input;
+        const request = parseBotPushEventRequest({
+            schemaVersion: 1, action: "publish", requestId: makeRequestId(),
+            botId, accountId, policyRevision, eventId, threadId, kind, occurredAt, expiresAt,
+        });
+        const live = () => {
+            if (this.#stopped || expiresAt <= this.#now())
+                return false;
+            const access = this.#admission.checkAccountBotAccess(botId, accountId);
+            return access.allowed && access.policy.policyRevision === policyRevision && (input.reauthorize?.() ?? true);
+        };
+        if (!request || !live())
+            return "denied";
+        const abort = signal ? AbortSignal.any([signal, this.#abortController.signal]) : this.#abortController.signal;
+        abort.throwIfAborted();
+        const capabilities = await this.#taskPushCapabilities({
+            schemaVersion: 1, action: "capabilities", botId, accountId, policyRevision,
+        }, abort);
+        abort.throwIfAborted();
+        if (!capabilities.kinds.includes(kind))
+            return "unsupported";
+        if (!live())
+            return "denied";
+        const result = await this.#publishEvent(request, abort);
+        if (result.eventId !== eventId)
+            throw new Error("mismatched bot push event");
+        return result.state;
+    }
+    async revokeTaskOnce(input, signal) {
+        // Revocations must still pass after the grant or subscription disappears.
+        const abort = signal ? AbortSignal.any([signal, this.#abortController.signal]) : this.#abortController.signal;
+        abort.throwIfAborted();
+        const result = await this.#publishEvent({
+            schemaVersion: 1, action: "revoke", requestId: makeRequestId(), eventId: input.eventId, expiresAt: input.expiresAt,
+        }, abort);
+        if (result.eventId !== input.eventId || result.state !== "revoked")
+            throw new Error("invalid bot push revocation");
     }
     notifyTurnEnded(input) {
         const request = this.buildPublish({

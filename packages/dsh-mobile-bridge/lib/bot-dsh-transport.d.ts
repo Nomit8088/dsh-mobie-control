@@ -11,6 +11,7 @@ export declare function botDshEndpointFor(mobileEndpoint: string, dnsHost?: stri
 /** The node proves possession of the key in the current persisted grant. */
 export declare class BotDshHandshake {
     private transcript?;
+    observeScope?: string;
     private readonly admission;
     private readonly signer;
     readonly tasks: boolean;
@@ -22,7 +23,7 @@ export declare class BotDshHandshake {
     /** Present only after a complete v3 hello; never derived from a request or reply body. */
     channel: BindChannel | undefined;
     constructor(admission: PlatformAdmissionGate, signer: Ed25519Signer, tasks?: boolean, taskWrites?: boolean, bindRefusal?: boolean);
-    offer(raw: unknown): BotDshBridgeReply | BotTaskChallenge | BindRefusalChallenge;
+    offer(raw: unknown, allowObserve?: boolean): BotDshBridgeReply | BotTaskChallenge | BindRefusalChallenge;
     hello(raw: unknown): {
         lease: BotLease;
     } | {
@@ -32,6 +33,7 @@ export declare class BotDshHandshake {
     private rejected;
 }
 export interface BotDshRequestScope {
+    readonly observeScope?: string;
     readonly taskWrites: boolean;
     readonly taskLease?: BotTaskSignedLease;
     /** Negotiated on this exact connection; only task writers with a pre-create decision receive one. */
@@ -48,6 +50,7 @@ export interface BotDshRequestScope {
     leaseRemainingMs?(): number;
 }
 export interface BotDshTransportOptions {
+    readonly allowObserve?: boolean;
     available(): boolean;
     createHandshake(): BotDshHandshake;
     admission: PlatformAdmissionGate;
