@@ -51,6 +51,8 @@ export interface BotModelProviderConfig {
     readonly baseUrl?: string;
     readonly headers?: Readonly<Record<string, string>>;
     readonly api?: "chat" | "responses";
+    /** Keep this provider's discovered and static models out of the Gateway catalog. Defaults to true. */
+    readonly exposeToGateway?: boolean;
     /** Automatically discover models via OpenAI-compatible GET `<baseUrl>/models` (e.g. Magpie). */
     readonly discoverModels?: boolean;
     /** Trust this discovery endpoint's model input modalities and reasoning levels. */

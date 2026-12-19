@@ -76,6 +76,30 @@
 
 启用 `discoverModels` 后，节点默认每 5 分钟查询一次提供商目录，可用 `discoveryIntervalMs` 调整。对可信的 Magpie 端点，同时开启 `discoverModelCapabilities: true`，节点会读取 `modalities.input` 和 `reasoning_levels` 或 `supported_reasoning_levels`，保留协议支持的图片模态和思考档位。未启用能力发现的模型使用手工声明或纯文本默认值。模型目录中的元数据属于提供商声明，实际效果仍需按路由验证。[Magpie 目录契约](https://usemagpie.ai/docs/integrate#gateway)
 
+节点可以保留本机 Ollama 或其他兼容端点的配置，但如果不希望它们进入账号模型池，应显式设置 `exposeToGateway: false`。该设置同时屏蔽该 provider 的自动发现结果和顶层 `models[]` 中相同 `providerId` 的静态模型。当前节点只依赖 Magpie 时，建议类似下面配置，并删除 `providers.ollama.discoverModels: true`：
+
+```json
+{
+  "providers": {
+    "magpie": {
+      "providerId": "magpie",
+      "baseUrl": "http://host.docker.internal:3425/v1",
+      "apiKey": "magpie-local",
+      "discoverModels": true,
+      "discoverModelCapabilities": true,
+      "discoveryIntervalMs": 60000
+    },
+    "ollama": {
+      "providerId": "ollama",
+      "baseUrl": "http://host.docker.internal:11434/v1",
+      "exposeToGateway": false
+    }
+  }
+}
+```
+
+发现连续失败两次后，节点会清除该 provider 的旧发现模型并立即重新上报 Gateway，避免失联端点的模型长期可分配。一次短暂失败仍保留上一份目录，等待下一次成功刷新。
+
 顶层 `models[]` 按完整 ID 逐字段覆盖对应自动发现条目。省略的字段继承上游能力。显式设置 `inputModalities: ["text"]` 可关闭该路由的图片输入。`reasoningEfforts` 取值为 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`，声明的列表必须非空且无重复。App 选中的档位经 `bot/model/set` 保存在 Bot 节点，并通过 `reasoning_effort` 传给 OpenAI 兼容端点。
 
 容器入口每 5 秒检查 `BOT_CONFIG_PATH`（默认 `/etc/cetus-bot/bots.json`）中的顶层 `models[]`。有效变更整组生效，读取或校验失败时继续使用上一次有效目录。保留配置目录的只读挂载，使用宿主机上的目录内文件进行更新。其他启动配置（包括 `providers` 和能力发现开关）在启动时读取。升级 Bot Runtime 时可以一并启用能力发现，后续编辑 `models[]` 无需重启。配套 App 打开会话模型选择器时向 Bot 节点读取最新选项。已获账号授权的模型可以直接更新能力，新增模型 ID 仍由 Gateway 分配。[Bot 模型选项协议](../../docs/shared/protocol.md#bot-模型选项协议)

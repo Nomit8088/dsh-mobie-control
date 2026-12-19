@@ -70,6 +70,8 @@ export class BotPlatformSync {
     #timeAnchor = null;
     #lastTrustSyncMonotonic = -Infinity;
     #lastReportedCatalogDigest = null;
+    #catalogReportInFlight = null;
+    #catalogReportPending = false;
     #lastReportedUsageDigest = null;
     #usageDirty = false;
     #usageTimer = null;
@@ -587,6 +589,30 @@ export class BotPlatformSync {
         return parsed;
     }
     async reportCatalog(signal, force = false) {
+        if (this.#catalogReportInFlight) {
+            this.#catalogReportPending = true;
+            return this.#catalogReportInFlight;
+        }
+        const reportPromise = this.reportCatalogOnce(signal, force);
+        this.#catalogReportInFlight = reportPromise;
+        try {
+            return await reportPromise;
+        }
+        finally {
+            this.#catalogReportInFlight = null;
+            if (this.#catalogReportPending && this.#running && this.#nodeApproved && !this.#abortController?.signal.aborted) {
+                this.#catalogReportPending = false;
+                void this.reportCatalog(this.#abortController?.signal).catch(err => {
+                    if (!this.#abortController?.signal.aborted)
+                        this.#onSyncError?.(err, "catalog-report");
+                });
+            }
+            else {
+                this.#catalogReportPending = false;
+            }
+        }
+    }
+    async reportCatalogOnce(signal, force = false) {
         const capabilities = this.#getNodeCapabilities();
         const models = this.#modelCatalog.listModels();
         const catalogDigest = nodeSha256Hex(Buffer.from(botCanonicalJson({ capabilities, models }), "utf8"));

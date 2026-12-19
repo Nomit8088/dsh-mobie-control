@@ -24,9 +24,11 @@ export declare class BotModelCatalogManager {
     /** Replace the complete local models list. On validation failure the current catalog stays active. */
     replaceStaticModels(models: readonly BotModelConfigEntry[] | undefined): boolean;
     private discoveryProviders;
+    private providerExposed;
     private rebuild;
     discoverProvider(key: string, provider: BotModelProviderConfig, signal?: AbortSignal): Promise<boolean>;
     private fetchDiscoveredModels;
+    private handleDiscoveryFailure;
     refreshNow(signal?: AbortSignal): Promise<readonly BotModelMetadata[]>;
     start(): Promise<void>;
     stop(): void;

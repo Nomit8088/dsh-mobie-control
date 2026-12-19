@@ -598,6 +598,9 @@ export function validateBotRuntimeConfig(config) {
             if (typeof provider.providerId !== "string" || provider.providerId.trim().length === 0) {
                 throw new BotError("protocol/args-invalid", `provider "${key}" requires providerId`);
             }
+            if (provider.exposeToGateway !== undefined && typeof provider.exposeToGateway !== "boolean") {
+                throw new BotError("protocol/args-invalid", `provider "${key}" exposeToGateway must be a boolean`);
+            }
             if (provider.discoverModelCapabilities !== undefined && typeof provider.discoverModelCapabilities !== "boolean") {
                 throw new BotError("protocol/args-invalid", `provider "${key}" discoverModelCapabilities must be a boolean`);
             }

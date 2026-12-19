@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { BOT_MAX_MODELS_PER_NODE, BOT_MODEL_INPUT_MODALITIES, BOT_REASONING_EFFORTS, botCanonicalJson, parseBotModelMetadata, } from "@dsh-mobile/protocol";
 import { normalizeStaticModelEntries, resolveProviderCredentials, } from "./config.js";
 const DEFAULT_DISCOVERY_INTERVAL_MS = 5 * 60_000;
+const DISCOVERY_FAILURES_BEFORE_EXPIRY = 2;
 const DISCOVERY_TIMEOUT_MS = 10_000;
 const MAX_DISCOVERY_BODY_BYTES = 2 * 1024 * 1024;
 function matchesPattern(value, pattern) {
@@ -119,6 +120,7 @@ export class BotModelCatalogManager {
     #onError;
     #staticById;
     #discoveredByProvider = new Map();
+    #discoveryFailuresByProvider = new Map();
     #discoveringByProvider = new Map();
     #discoveryAbort = new AbortController();
     #merged = [];
@@ -160,7 +162,10 @@ export class BotModelCatalogManager {
     discoveryProviders() {
         if (!this.#config.providers)
             return [];
-        return Object.entries(this.#config.providers).filter(([, p]) => p.discoverModels === true);
+        return Object.entries(this.#config.providers).filter(([, p]) => p.discoverModels === true && p.exposeToGateway !== false);
+    }
+    providerExposed(providerId) {
+        return !Object.values(this.#config.providers ?? {}).some(provider => provider.providerId === providerId && provider.exposeToGateway === false);
     }
     rebuild(notify) {
         const mergedMap = new Map();
@@ -186,6 +191,8 @@ export class BotModelCatalogManager {
         }
         // 2. Add any statically configured models not returned by discovery.
         for (const { model: staticEntry } of this.#staticById.values()) {
+            if (staticEntry.providerId !== undefined && !this.providerExposed(staticEntry.providerId))
+                continue;
             if (mergedMap.has(staticEntry.id))
                 continue;
             if (mergedMap.size >= BOT_MAX_MODELS_PER_NODE)
@@ -272,7 +279,18 @@ export class BotModelCatalogManager {
         }
         combinedSignal.throwIfAborted();
         this.#discoveredByProvider.set(key, discovered);
+        this.#discoveryFailuresByProvider.delete(key);
         return this.rebuild(true);
+    }
+    handleDiscoveryFailure(key, providerId, error) {
+        this.#onError?.(providerId, error);
+        const failures = (this.#discoveryFailuresByProvider.get(key) ?? 0) + 1;
+        this.#discoveryFailuresByProvider.set(key, failures);
+        if (failures < DISCOVERY_FAILURES_BEFORE_EXPIRY)
+            return;
+        this.#discoveryFailuresByProvider.delete(key);
+        if (this.#discoveredByProvider.delete(key))
+            this.rebuild(true);
     }
     async refreshNow(signal) {
         const providers = this.discoveryProviders();
@@ -282,7 +300,7 @@ export class BotModelCatalogManager {
             }
             catch (error) {
                 if (!signal?.aborted)
-                    this.#onError?.(provider.providerId || key, error);
+                    this.handleDiscoveryFailure(key, provider.providerId || key, error);
             }
         }));
         return this.#merged;
@@ -304,7 +322,7 @@ export class BotModelCatalogManager {
                     return;
                 void this.discoverProvider(key, provider).catch(error => {
                     if (!lifecycle.aborted)
-                        this.#onError?.(provider.providerId || key, error);
+                        this.handleDiscoveryFailure(key, provider.providerId || key, error);
                 });
             }, intervalMs);
             timer.unref?.();
@@ -314,6 +332,7 @@ export class BotModelCatalogManager {
     stop() {
         this.#discoveryAbort.abort();
         this.#discoveringByProvider.clear();
+        this.#discoveryFailuresByProvider.clear();
         for (const timer of this.#timers)
             clearInterval(timer);
         this.#timers = [];

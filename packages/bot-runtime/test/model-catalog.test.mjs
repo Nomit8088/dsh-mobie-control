@@ -197,6 +197,32 @@ describe("BotModelCatalogManager (static models + Magpie /v1/models auto-discove
       ...baseConfig,
       providers: { magpie: { providerId: "magpie", discoverModelCapabilities: "true" } },
     }), /discoverModelCapabilities must be a boolean/);
+    assert.throws(() => validateBotRuntimeConfig({
+      ...baseConfig,
+      providers: { magpie: { providerId: "magpie", exposeToGateway: "false" } },
+    }), /exposeToGateway must be a boolean/);
+  });
+
+  test("can hide a provider from both discovery and the Gateway catalog", async () => {
+    const config = validateBotRuntimeConfig({
+      ...baseConfig,
+      providers: {
+        magpie: { providerId: "magpie", baseUrl: "https://magpie.example.com/v1", discoverModels: true },
+        ollama: { providerId: "ollama", baseUrl: "http://127.0.0.1:11434/v1", discoverModels: true, exposeToGateway: false },
+      },
+      models: [{ id: "ollama/qwen3:8b" }, { id: "magpie/static" }],
+    });
+    const requests = [];
+    const catalog = new BotModelCatalogManager({
+      config,
+      fetch: async url => {
+        requests.push(String(url));
+        return Response.json({ data: [{ id: "live" }] });
+      },
+    });
+    await catalog.refreshNow();
+    assert.deepEqual(requests, ["https://magpie.example.com/v1/models"]);
+    assert.deepEqual(catalog.listModels().map(model => model.id), ["magpie/live", "magpie/static"]);
   });
 
   test("keeps static models and reports error without crashing when upstream /v1/models fails", async () => {
@@ -223,5 +249,30 @@ describe("BotModelCatalogManager (static models + Magpie /v1/models auto-discove
     assert.equal(errors.length, 1);
     assert.equal(errors[0].providerId, "magpie");
     assert.deepEqual(models.map(m => m.id), ["magpie/gpt-5-mini"]);
+  });
+
+  test("expires discovered models after two consecutive refresh failures", async () => {
+    let requests = 0;
+    const changedSnapshots = [];
+    const catalog = new BotModelCatalogManager({
+      config: validateBotRuntimeConfig({
+        ...baseConfig,
+        providers: { magpie: { providerId: "magpie", baseUrl: "https://magpie.example.com/v1", discoverModels: true } },
+      }),
+      fetch: async () => {
+        requests += 1;
+        if (requests === 1) return Response.json({ data: [{ id: "live" }] });
+        throw new Error("Magpie unavailable");
+      },
+      onChanged: models => changedSnapshots.push(models.map(model => model.id)),
+    });
+
+    await catalog.refreshNow();
+    assert.deepEqual(catalog.listModels().map(model => model.id), ["magpie/live"]);
+    await catalog.refreshNow();
+    assert.deepEqual(catalog.listModels().map(model => model.id), ["magpie/live"]);
+    await catalog.refreshNow();
+    assert.deepEqual(catalog.listModels(), []);
+    assert.deepEqual(changedSnapshots, [["magpie/live"], []]);
   });
 });

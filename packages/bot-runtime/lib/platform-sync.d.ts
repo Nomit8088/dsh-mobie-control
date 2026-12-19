@@ -99,6 +99,7 @@ export declare class BotPlatformSync {
     }>;
     registerNode(signal?: AbortSignal): Promise<BotNodeRegisterResponse>;
     reportCatalog(signal?: AbortSignal, force?: boolean): Promise<BotNodeReportResponse | null>;
+    private reportCatalogOnce;
     /**
      * Notifies the synchronizer that the local model pool or node capabilities changed
      * (for example after a periodic Magpie `/v1/models` refresh) and schedules an immediate re-report.

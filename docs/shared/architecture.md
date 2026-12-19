@@ -21,7 +21,7 @@ Android 经 Gateway HTTPS 管理本人身份、设备和逐机授权。任务原
 | 模块 | 职责 | 源码入口 |
 | --- | --- | --- |
 | Bridge | 平台登记与 `/mobile/v3` 业务准入、Tailnet 业务连接、DSH 会话适配、pending 仲裁与宿主文件读取 | [插件](../../packages/dsh-mobile-bridge/src/index.ts) · [Bridge](../../packages/dsh-mobile-bridge/src/bridge.ts) |
-| Bot Runtime | 独立个人代理运行时（V1 代码基线，规划为第四产品 `bot/vX.Y.Z`）：`/bot/v1` 双向 Ed25519 准入、`ledger.sqlite` 真源、Mastra 引擎、只读隔离浏览器与沙箱 FS；支持 Magpie `/v1/models` 模型池自动发现上报、Gateway 账号级权限/模型/UTC 配额执行、脱敏日用量上报、全员用户自建 Bot 及可选 Admin 专属 Mac 电脑控制反向桥接 | [Bot Runtime](../../packages/bot-runtime/src/index.ts) · [Bot 架构](../bot/architecture.md) |
+| Bot Runtime | 独立个人代理运行时（V1 代码基线，规划为第四产品 `bot/vX.Y.Z`）：`/bot/v1` 双向 Ed25519 准入、`ledger.sqlite` 真源、Mastra 引擎、只读隔离浏览器与沙箱 FS；支持 Magpie `/v1/models` 模型池自动发现上报、provider 暴露过滤、Gateway 账号级权限/模型/UTC 配额执行、脱敏日用量上报、全员用户自建 Bot 及可选 Admin 专属 Mac 电脑控制反向桥接 | [Bot Runtime](../../packages/bot-runtime/src/index.ts) · [Bot 架构](../bot/architecture.md) |
 | Mac Computer Daemon | 运行于 macOS 宿主机的独立原生守护进程与稳定签名 `CetusComputerHelper.app`：维护双虚拟屏（主屏供用户、副屏供 Bot）、本机配置画像、审批制命令执行、Playwright 后台专属 Chrome、受窗口归属限制的副屏视觉操控、HID 自动礼让、敏感应用黑名单与 Tailnet P2P TLS+SPKI 实时画面流 | [Mac Daemon](../../packages/mac-computer-daemon/src/index.ts) · [Mac 电脑控制设计](../bot/mac-computer.md) |
 | App | 平台登录、两层手机接入、双形态首页（顶部 Bots + 按权显隐工作台）、`/mobile/v3` 与 `/bot/v1` 会话、隔离缓存、交付物、本地助手和 Android 权限 | [App](../../apps/mobile/App.tsx) · [依赖组装](../../apps/mobile/src/bootstrap.ts) |
 | Gateway | 公网账户、审核、DSH + Bot 双轨策略、overlay、零正文推送与管理台，另有 APK 签名校验、发布及分发 | [平台](../../packages/gateway/src/platform-server.ts) · [分发](../../packages/gateway/src/server.ts) |

@@ -576,7 +576,7 @@ M4 全部 6 项核心交付（Android 原生 `PublicWssTransport` 与 `bpe_`/`bp
 
 ### 10.3 `bot-runtime`
 
-- `BotRuntimeConfig` 移除静态 `bots[]` 与 `personalBotTemplateId`，新增顶层可选 `models[]`（声明静态模型或为自动发现模型补充 `displayName`/`inputModalities`/`reasoningEfforts`）、`systemPrompt` 与节点硬上限 `maxQuotas`；`providers.<id>` 支持 `discoverModels: true`（如 Magpie `/v1/models`）与 `includeModels`/`excludeModels` glob 过滤。
+- `BotRuntimeConfig` 移除静态 `bots[]` 与 `personalBotTemplateId`，新增顶层可选 `models[]`（声明静态模型或为自动发现模型补充 `displayName`/`inputModalities`/`reasoningEfforts`）、`systemPrompt` 与节点硬上限 `maxQuotas`；`providers.<id>` 支持 `discoverModels: true`（如 Magpie `/v1/models`）、`includeModels`/`excludeModels` glob 过滤和 `exposeToGateway: false` provider 隔离。
 - 新增 `BotModelCatalogManager` 维护静态与自动发现合并后的模型池，发现变化时触发 `reportCatalog` 重新上报 Gateway。
 - `ledger.sqlite` 统一使用 `account_daily_usage` 与 `account_token_reservations` 按 `(account_id, day_key)` 计量（UTC 00:00 重置），交互回合与后台定时任务共享同一账号日预算与活跃定时任务上限，删除重建不清零；用量变化通过防抖上报至 Gateway `POST /api/v1/bot-nodes/usage`。
 - `MastraEngine` 与 `BotWssServer` 对所有用户自建 Bot 按 `accountPolicy.permissions ∩ 节点物理能力` 动态开放 `search`、`browser`、`schedules` 与 `connectors`（撤销单项权限实时拦截工具与 RPC 并关闭浏览器上下文/暂停定时任务，不断开普通聊天 WS；停用账号策略或移出当前模型则即时断连退权）。用户「使用说明」仅保存在节点 `ledger.sqlite`，不进入 Gateway 或推送正文。

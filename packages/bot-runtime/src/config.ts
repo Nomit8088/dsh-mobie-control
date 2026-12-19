@@ -101,6 +101,8 @@ export interface BotModelProviderConfig {
   readonly baseUrl?: string;
   readonly headers?: Readonly<Record<string, string>>;
   readonly api?: "chat" | "responses";
+  /** Keep this provider's discovered and static models out of the Gateway catalog. Defaults to true. */
+  readonly exposeToGateway?: boolean;
   /** Automatically discover models via OpenAI-compatible GET `<baseUrl>/models` (e.g. Magpie). */
   readonly discoverModels?: boolean;
   /** Trust this discovery endpoint's model input modalities and reasoning levels. */
@@ -985,6 +987,9 @@ export function validateBotRuntimeConfig(config: BotRuntimeConfig): BotRuntimeCo
       }
       if (typeof provider.providerId !== "string" || provider.providerId.trim().length === 0) {
         throw new BotError("protocol/args-invalid", `provider "${key}" requires providerId`);
+      }
+      if (provider.exposeToGateway !== undefined && typeof provider.exposeToGateway !== "boolean") {
+        throw new BotError("protocol/args-invalid", `provider "${key}" exposeToGateway must be a boolean`);
       }
       if (provider.discoverModelCapabilities !== undefined && typeof provider.discoverModelCapabilities !== "boolean") {
         throw new BotError("protocol/args-invalid", `provider "${key}" discoverModelCapabilities must be a boolean`);

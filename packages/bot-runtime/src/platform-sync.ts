@@ -200,6 +200,8 @@ export class BotPlatformSync {
   #timeAnchor: PlatformTimeAnchor | null = null;
   #lastTrustSyncMonotonic = -Infinity;
   #lastReportedCatalogDigest: string | null = null;
+  #catalogReportInFlight: Promise<BotNodeReportResponse | null> | null = null;
+  #catalogReportPending = false;
   #lastReportedUsageDigest: string | null = null;
   #usageDirty = false;
   #usageTimer: NodeJS.Timeout | null = null;
@@ -751,6 +753,28 @@ export class BotPlatformSync {
   }
 
   async reportCatalog(signal?: AbortSignal, force = false): Promise<BotNodeReportResponse | null> {
+    if (this.#catalogReportInFlight) {
+      this.#catalogReportPending = true;
+      return this.#catalogReportInFlight;
+    }
+    const reportPromise = this.reportCatalogOnce(signal, force);
+    this.#catalogReportInFlight = reportPromise;
+    try {
+      return await reportPromise;
+    } finally {
+      this.#catalogReportInFlight = null;
+      if (this.#catalogReportPending && this.#running && this.#nodeApproved && !this.#abortController?.signal.aborted) {
+        this.#catalogReportPending = false;
+        void this.reportCatalog(this.#abortController?.signal).catch(err => {
+          if (!this.#abortController?.signal.aborted) this.#onSyncError?.(err, "catalog-report");
+        });
+      } else {
+        this.#catalogReportPending = false;
+      }
+    }
+  }
+
+  private async reportCatalogOnce(signal?: AbortSignal, force = false): Promise<BotNodeReportResponse | null> {
     const capabilities = this.#getNodeCapabilities();
     const models = this.#modelCatalog.listModels();
     const catalogDigest = nodeSha256Hex(Buffer.from(botCanonicalJson({ capabilities, models }), "utf8"));
