@@ -1,4 +1,4 @@
-import type { SessionJob, SessionJobChunk, SessionJobOutputValue, SessionRecord } from "@dsh-mobile/protocol";
+import type { SessionActivityHistoryValue, SessionJob, SessionJobChunk, SessionJobOutputValue, SessionRecord } from "@dsh-mobile/protocol";
 import { ChatRowsCache, createChatReducer } from "../../chat/index.ts";
 import { transcriptRows, type TranscriptRow } from "../../chat/transcript.ts";
 
@@ -107,6 +107,24 @@ export function buildSubagentRows(
 ): TranscriptRow[] {
   const reducer = createChatReducer(childSessionId);
   reducer.applySnapshot({ cursor, records: [...records], hasMore, projections: {} }, childSessionId);
-  // transcriptRows returns newest-first for inverted FlatList; reverse for chronological sheet display.
+  // transcriptRows returns newest-first for inverted FlatList; reverse for chronological display.
   return transcriptRows(new ChatRowsCache().getRows(reducer.getState(), [], null)).reverse();
+}
+
+export function mergeAgentHistory(current: SessionActivityHistoryValue | null, page: SessionActivityHistoryValue, older: boolean) {
+  if (!current || current.childSessionId !== page.childSessionId || current.sessionId !== page.sessionId) return page;
+  const [first, last] = older ? [page, current] : [current, page];
+  const seen = new Set(last.records.map(({ event }) => event.seq));
+  // A disjoint latest page may have skipped events. Restart paging from that cut instead of hiding a gap.
+  if (!older && (!page.hasMore || !current.records.some(({ event }) => seen.has(event.seq)))) return page;
+  const records = [...first.records.filter(({ event }) => !seen.has(event.seq)), ...last.records];
+  return { ...last, records, hasMore: first.hasMore, truncated: first.truncated || last.truncated };
+}
+
+export function recordedUserMessages(records: readonly SessionRecord[]): Set<string> {
+  const ids = new Set<string>();
+  for (const { event: { type, data } } of records) {
+    if (type === "user/message" && data && typeof data === "object" && "id" in data && typeof data.id === "string") ids.add(data.id);
+  }
+  return ids;
 }

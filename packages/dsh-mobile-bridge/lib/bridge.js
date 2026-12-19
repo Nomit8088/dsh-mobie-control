@@ -27,6 +27,7 @@ import { NotificationService } from "./notifications.js";
 import { CAP_NOTIFICATION_PENDING, CAP_NOTIFICATION_SUBSCRIBE, PUSH_CAPABILITY, PUSH_EVENT_LIFETIME_MS } from "@dsh-mobile/protocol";
 import { hostPushEventId } from "./push.js";
 import { GoalService } from "./goals.js";
+import { CollaborationService, collaborationMethods } from "./collaboration.js";
 import { ScheduleService } from "./schedules.js";
 import { PluginActionRegistry } from "./plugin-interactions.js";
 import { CAP_PLUGIN_INTERACTIONS, SCHEDULE_CAPABILITIES } from "@dsh-mobile/protocol";
@@ -191,6 +192,7 @@ export function ownerEntry(ctx, server, origin) {
 export class Bridge {
     sessionAttachments;
     activity;
+    collaboration;
     sessionReferences;
     goals;
     schedules;
@@ -271,6 +273,7 @@ export class Bridge {
             getService: (name) => this.optionalService(name),
             ...(this.config.outboundMaxBytes === undefined ? {} : { maxFrameBytes: this.config.outboundMaxBytes }),
         });
+        this.collaboration = new CollaborationService(ctx.sessionController, name => this.optionalService(name), this.activity, this.config.outboundMaxBytes);
         const dshHome = process.env.DSH_HOME ?? join(homedir(), ".dsh");
         this.dataDir = this.config.dataDir ?? join(dshHome, "mobile-bridge");
     }
@@ -2016,6 +2019,27 @@ export class Bridge {
                     return makeResOk(id, this.requireSessions().unsubscribe(connection.id, requireString(args, "subId")));
                 case "session/activity":
                     return makeResOk(id, await this.activity.list({ sessionId: requireString(args, "sessionId") }, organization));
+                case "session/timeline/get":
+                case "session/timeline/update":
+                case "session/team/get":
+                case "session/team/update":
+                case "session/activity/send": {
+                    const authorize = () => {
+                        guard();
+                        if (connection.platformAuthorization?.mode !== "exclusive" || connection.platformContext?.principal.accountId !== principal.accountId ||
+                            !connection.negotiatedCapabilities.includes(frame.method) || !this.canCollaborate(connection.platformContext, frame.method, true)) {
+                            throw new BridgeError("protocol/unsupported-capability");
+                        }
+                    };
+                    authorize();
+                    this.responseFences.set(frame, authorize);
+                    const value = await this.collaboration.request(frame.method, args, {
+                        authorize, accountId: principal.accountId, signal: connection.signal,
+                        archived: sessionId => this.workspaces?.archivedSessionIds().includes(sessionId) === true,
+                    });
+                    authorize();
+                    return makeResOk(id, value);
+                }
                 case "session/activity/history": {
                     const childSessionId = requireString(args, "childSessionId");
                     if (shared)
@@ -2257,8 +2281,20 @@ export class Bridge {
         return !!policy?.fixedOwnerDomainId && policy.mode === "exclusive"
             && policy.exclusiveOwnerAccountId === context.principal.accountId;
     }
+    canCollaborate(context, method, negotiated = false) {
+        if (context?.mode !== "exclusive" || !context.actions.includes("session.read"))
+            return false;
+        if (!method.endsWith("/get") && !context.actions.includes("session.create"))
+            return false;
+        const policy = this.platformPlane?.authority.effectivePolicy();
+        // After live Timeline unload, an already-negotiated read clears the phone's old progress.
+        return policy?.mode === "exclusive" && policy.exclusiveOwnerAccountId === context.principal.accountId &&
+            ((negotiated && method === "session/timeline/get") || this.collaboration.supports(method));
+    }
     platformCapabilities(shared, context) {
         const base = this.capabilities();
+        if (!shared)
+            base.push(...collaborationMethods.filter(method => this.canCollaborate(context, method)));
         if (!shared && this.canListSessionReferences(context) && this.sessionReferences.available)
             base.push(CAP_SESSION_REFERENCES);
         const allowed = shared ? base.filter((cap) => PLATFORM_SHARED_METHODS.has(cap) || [CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE,
@@ -2488,6 +2524,9 @@ export class Bridge {
         const caps = [];
         const activity = this.activity.support;
         for (const cap of BRIDGE_CAPABILITIES) {
+            // Negotiated only for the authenticated platform owner, never generic/Bot connections.
+            if (collaborationMethods.some(method => method === cap))
+                continue;
             if (cap === CAP_PLUGIN_INTERACTIONS && !this.pluginInteractionsProvided)
                 continue;
             if (SCHEDULE_CAPABILITIES.includes(cap) && !this.scheduleCapabilityAvailable(cap))

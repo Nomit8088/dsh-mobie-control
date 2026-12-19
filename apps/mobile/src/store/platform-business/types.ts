@@ -15,6 +15,8 @@ import type {
   SessionAccessView,
   SessionActivityValue,
   SessionGoalValue,
+  SessionTeamValue,
+  SessionTimelineValue,
   SessionPage,
   DeliverableTarget,
 } from "@dsh-mobile/protocol";
@@ -146,6 +148,14 @@ export function visiblePlatformSessions(state: PlatformBusinessState) {
   return byWorkspace === null ? null : applyArchivedFilter(byWorkspace, state.archivedFilter ?? "hide");
 }
 
+/** Shared by the composer and the final send check after asynchronous ID generation. */
+export function canMessageAgent(state: PlatformBusinessState, sessionId: string, id: string): boolean {
+  const agent = state.activity?.subagents.find((entry) => entry.id === id);
+  return state.mode === "exclusive" && !state.accessLost && state.active !== null && state.sessionId === sessionId &&
+    state.activity?.sessionId === sessionId && state.activity.support.subagents && state.caps.includes("session/activity/send") &&
+    state.caps.includes("session/activity/history") && agent?.mode === "continuable" && agent.historyAvailable && !agent.diagnostic;
+}
+
 export interface PlatformBusinessState {
   readonly active: (PlatformScope & PlatformRuntimeFence) | null;
   readonly hostLabel: string | null;
@@ -171,6 +181,8 @@ export interface PlatformBusinessState {
   readonly recentTurns: readonly HostNotificationEvent[];
   readonly pendingFocus: Pick<PendingItem, "sessionId" | "kind" | "pendingId"> | null;
   readonly goal: SessionGoalValue | null;
+  readonly timeline: SessionTimelineValue | null;
+  readonly team: SessionTeamValue | null;
   readonly activity: SessionActivityValue | null;
   readonly commands: readonly HostCommandSummary[] | null;
   readonly skills: readonly HostSkillSummary[] | null;
@@ -249,7 +261,7 @@ export interface ConnectionNotifications {
 export const emptySelection = {
   sessionId: null, pendingFocus: null, history: null, historyStatus: null, chat: null, following: false, access: null,
   files: null, filesTruncated: false, preview: null, fileBytes: null, accessLost: false,
-  goal: null, activity: null, commands: null, skills: null, schedules: null, pluginViews: null,
+  goal: null, timeline: null, team: null, activity: null, commands: null, skills: null, schedules: null, pluginViews: null,
 };
 
 export const emptyState: PlatformBusinessState = {

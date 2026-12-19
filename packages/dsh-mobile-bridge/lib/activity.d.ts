@@ -1,7 +1,18 @@
-import { type SessionActivityValue, type SessionActivityHistoryValue, type SessionJobChunk, type SessionJobOutputValue, type SessionJobKillValue } from "@dsh-mobile/protocol";
+import { type SessionActivitySendValue, type SessionActivityValue, type SessionActivityHistoryValue, type SessionJobChunk, type SessionJobOutputValue, type SessionJobKillValue } from "@dsh-mobile/protocol";
 import { type SessionControllerLike } from "./sessions.ts";
 export interface SubagentsLike {
     listDescendants(sessionId: string, signal?: AbortSignal): Promise<readonly Record<string, unknown>[]>;
+    prompt?(request: {
+        requestId: string;
+        childSessionId: string;
+        delivery: "steer";
+        content: [{
+            type: "text";
+            text: string;
+        }];
+    }, signal: AbortSignal): Promise<{
+        messageId: string;
+    }>;
 }
 export interface JobsLike {
     list(caller?: string): readonly Record<string, unknown>[];
@@ -24,12 +35,14 @@ export declare class ActivityService {
     constructor(controller: SessionControllerLike, options: ActivityOptions);
     private service;
     private subagents;
+    get canSendSubagent(): boolean;
     private jobs;
     get support(): SessionActivityValue["support"];
     private get budget();
     private signal;
     /** Cold-safe existence check. No prompt, resolveAgent, or Agent activation. */
     private assertSession;
+    private catalog;
     private descendants;
     private jobView;
     private ownedJob;
@@ -46,6 +59,7 @@ export declare class ActivityService {
         beforeSeq?: number;
         maxMessages?: number;
     }, authorize?: () => void, canRead?: (sessionId: string) => boolean): Promise<SessionActivityHistoryValue>;
+    sendSubagent(args: unknown, authorize: () => void, canRead: (sessionId: string) => boolean, connectionSignal: AbortSignal): Promise<SessionActivitySendValue>;
     output(args: {
         sessionId: string;
         jobId: string;

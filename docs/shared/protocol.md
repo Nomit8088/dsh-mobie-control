@@ -354,6 +354,11 @@ App 随 `platform/offer` 提交业务租约。随后双方核对 `platform/chall
 | `workspace/remove` | `{workspaceId}` | `{workspaceId}`；工作区管理，不授予任意目录删除 |
 | `control/catalog` | `{}` | `ControlCatalog`：无凭据模型/预设/权限选项及 canSelect/canManage 标志 |
 | `session/settings/get` | `{sessionId}` | `SessionControlSettings`：会话 ID、可选 model/preset/permission、blank/running |
+| `session/timeline/get` | `{sessionId}` | [会话协作](#工作台会话协作)的 `SessionTimelineValue`，包含任务树、讨论和分层报告 |
+| `session/timeline/update` | `{sessionId,operationId,...TimelineAction}` | 更新后的 `SessionTimelineValue`，可带智能体通知结果 |
+| `session/team/get` | `{sessionId}` | `{sessionId,enabled}`，当前根会话的 Agent Team 模式 |
+| `session/team/update` | `{sessionId,operationId,enabled}` | `{sessionId,enabled}`，写入后读回的实际值 |
+| `session/activity/send` | `{sessionId,operationId,childSessionId,text}` | `{sessionId,childSessionId,messageId}`，子代理收件箱回执 |
 | `session/settings/update` | `{sessionId,model?,preset?,permission?,operationId?}` | 读回更新后的 `SessionControlSettings`；共享 `mobile/v3` 需要 `operationId` |
 | `command/list` | `{sessionId}` | `{commands,truncated?}`；当前 Agent 可执行命令目录 |
 | `command/execute` | `{sessionId,requestId,name,args?,operationId?}` | `CommandExecuteValue`。共享 `mobile/v3` 需要 `operationId`，结果未知时用原 ID 核对。`compact` 使用独立执行时限 |
@@ -1088,6 +1093,17 @@ follow 流只转发 `event` 与 `assistant` 帧，不推送 projection 变更。
 写入 action 为 `{kind:"edit",objective?,maxGoalRounds?}` 或 `{kind:"pause"|"resume"|"clear"}`。编辑至少提供一项；objective 为非空文本，移动通道上限 32000 字符，轮数上限为正安全整数，可低于已开始轮数。编辑保留原阶段和 activation；恢复仅在 active/paused/blocked 且预算有余时由宿主受理。暂停及清除不取消当前回合，clear 返回下一 revision 的 tombstone 并保留会话记录。此扩展不提供 create/complete/block。
 
 读写能力分别按本地服务方法公布，缺少能力时客户端只读。更新要求当前平台授权，并传递界面打开时的目标引用做 CAS；`goal/stale-revision`、`goal/not-found` 与 `goal/invalid-transition` 后刷新权威状态、不自动重放。其他目标错误 `goal/invalid-params`、`goal/unavailable`、`goal/operation-failed` 同样不自动重试。跨主机、连接和会话的在途结果不得影响新范围。
+
+### 工作台会话协作
+
+方法总表中的 `session/timeline/*`、`session/team/*` 和 `session/activity/send` 分别协商同名 capability，限当前独占实例所有者的工作台连接。`sessionId` 指向可见、未归档的主会话。写入使用 UUID v4 `operationId`。字段和校验见[协议定义](../../packages/mobile-protocol/src/timeline.ts)，与 `session/goal/*` 分开。
+
+已协商 `session/timeline/get` 但当前会话未启用时间线时，返回 `enabled: false`、空树列表、空讨论和空报告，拒绝时间线写入。Bridge 在进程内按账号与操作 ID 合并在途写入并短期保留回执。同一操作 ID 更换方法或参数会返回 `session/request-id-conflict`。重复读取 Team 和时间线结果时重新获取当前状态。
+
+- 时间线快照用 `activeTreeId` 标识当前树。`done` 记录已完成步数与总步数，`timeShare` 用于同级加权。`periodsMs` 可省略。报告的 `start`、`end` 是毫秒时间戳，`level` 为层级，`children` 只引用实际子报告 ID。`source: no-activity` 与未收到报告分开表达。`truncated` 表示部分记录未返回，不能据此判定历史记录不存在。
+- `annotate` 接受任务树、任务或报告 `target` 及 `text`。`control` 只接受任务树或任务，另传 `intent`（`pause` 或 `resume`）。两者正文上限 4000 个 UTF-16 代码单元。`priority` 传 `tree`、`task` 和 `priority`（P0 至 P3 或 `null` 清除显式设置）。
+- 讨论保存、智能体通知与控制生效分别判断。`notification: unknown` 可能出现在已保存讨论的成功响应中。`control.delivery: accepted` 表示送达，实际效果核对 `control.outcome` 和任务状态。暂停不调用回合停止。
+- 子代理消息仅接受非空文本，最多 16000 个 UTF-16 代码单元。收件箱回执不代表子代理已经处理消息。遇到 `operation/unknown` 或断线丢失回执时，按原会话刷新核对，禁止自动重放。`operationId` 不保证跨进程永久去重。
 
 ### 5.15 主会话回合结束通知
 

@@ -356,7 +356,7 @@ export function SettingsAppearanceScreen() {
           value={settings.haptics} onValueChange={setHaptics} />
       </ManagementGroup>
       <ManagementGroup title="会话页面" hint="工作台会话和 Bot 会话都会使用这些开关。工作台里关闭后，计划、队列和活动仍可在右上角「会话详情」查看；记录转轮关闭后，两侧会话都不再显示右侧刻度。">
-        <AppearanceSwitch label="计划" subtitle="在会话顶部显示计划和操作"
+        <AppearanceSwitch label="计划与时间线" subtitle="在会话顶部显示当前进度"
           value={settings.showSessionGoal} onValueChange={setShowSessionGoal} />
         <AppearanceSwitch label="发送队列" subtitle="在输入框上方显示待发送消息"
           value={settings.showSessionSendQueue} onValueChange={setShowSessionSendQueue} />

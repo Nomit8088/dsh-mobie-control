@@ -4,19 +4,30 @@ import { registerHooks } from 'node:module';
 import test from 'node:test';
 import ts from 'typescript';
 import { codexColors, metrics } from '../src/ui/codex/palette.ts';
+import { mergeAgentHistory, recordedUserMessages } from '../src/ui/codex/activity-helpers.ts';
+import { canMessageAgent } from '../src/store/platform-business/types.ts';
 
 const composerUrl = new URL('../src/ui/codex/Composer.tsx', import.meta.url).href;
 const jobUrl = new URL('../src/ui/codex/ActivityDetailViews.tsx', import.meta.url).href;
-const modules = new Set([composerUrl, jobUrl]);
+const activityUrl = new URL('../src/ui/codex/SessionActivityScreen.tsx', import.meta.url).href;
+const listUrl = new URL('../src/ui/codex/SessionActivityList.tsx', import.meta.url).href;
+const modules = new Set([composerUrl, jobUrl, activityUrl, listUrl]);
 const stubs = {
   react: 'export const useState = value => globalThis.__sessionUi.useState(value), useRef = value => globalThis.__sessionUi.useRef(value), useEffect = (fn, deps) => globalThis.__sessionUi.useEffect(fn, deps);',
   'react/jsx-runtime': 'export const Fragment = Symbol(); export const jsx = (type, props) => ({ type, props }); export const jsxs = jsx;',
-  'react-native': 'export const View = "View", Text = "Text", Pressable = "Pressable", ScrollView = "ScrollView", TextInput = "TextInput", ActivityIndicator = "ActivityIndicator"; export const useWindowDimensions = () => globalThis.__sessionUi.dimensions; export const AppState = { addEventListener: () => ({ remove() {} }) };',
-  './icons.tsx': 'export const ArrowUpIcon = "ArrowUpIcon", ChatBubbleIcon = "ChatBubbleIcon", ChevronDownIcon = "ChevronDownIcon", MicIcon = "MicIcon", PlusIcon = "PlusIcon", SlidersIcon = "SlidersIcon", StopIcon = "StopIcon";',
+  'react-native': 'export const Modal = "Modal", View = "View", Text = "Text", Pressable = "Pressable", ScrollView = "ScrollView", TextInput = "TextInput", ActivityIndicator = "ActivityIndicator"; export const useWindowDimensions = () => globalThis.__sessionUi.dimensions; export const AppState = { addEventListener: () => ({ remove() {} }) };',
+  './icons.tsx': 'export const RefreshIcon = "RefreshIcon", ChevronRightIcon = "ChevronRightIcon", ArrowUpIcon = "ArrowUpIcon", ChatBubbleIcon = "ChatBubbleIcon", ChevronDownIcon = "ChevronDownIcon", MicIcon = "MicIcon", PlusIcon = "PlusIcon", SlidersIcon = "SlidersIcon", StopIcon = "StopIcon";',
   './ChatEffects.tsx': 'export const ChatReveal = "ChatReveal", ComposerInput = "TextInput", useComposerHeight = height => height;',
   './Motion.tsx': 'export const useHaptics = () => () => {}, ScalePressable = "Pressable";',
   './tokens.ts': 'export const { metrics, colors } = globalThis.__sessionUiPalette; export const useCodexColors = () => colors, useCodexFonts = () => metrics.font;',
-  './Primitives.tsx': 'export const text = (fontSize, style) => ({ fontSize, ...style }); export const ActionButton = "ActionButton", Badge = "Badge", Card = "Card", Pill = "Pill";',
+  './Primitives.tsx': 'export const text = (fontSize, style) => ({ fontSize, ...style }); export const ListRow = "ListRow", ActionButton = "ActionButton", Badge = "Badge", Card = "Card", Pill = "Pill";',
+  './TopBar.tsx': 'export const TopBar="TopBar", TopBarBackButton="TopBarBackButton", TopBarTitle="TopBarTitle";',
+  './SessionActionIcon.tsx': 'export const SessionActionIcon="SessionActionIcon";',
+  '../hooks/useScreenInsets.ts': 'export const useScreenInsets=()=>({bottom:0}), screenEdges=()=>({});',
+  '../hooks/KeyboardViewport.tsx': 'export const KeyboardViewport="KeyboardViewport";',
+  '../../screens/platform-chat/helpers.ts': 'export const failureLabel=(_,fallback)=>fallback;',
+  '../../protocol/platform-client.ts': 'export const PlatformBusinessRpcError=Error;',
+  '@dsh-mobile/protocol': 'export const MAX_SUBAGENT_TEXT=16000;',
   './SessionPermissionPicker.tsx': 'export const PermissionPresetIcon = "PermissionPresetIcon";',
   './ChatRows.tsx': 'export const ChatRow = "ChatRow";',
   './ToolCallViews.tsx': 'export const ToolCallDetail = "ToolCallDetail";',
@@ -38,7 +49,9 @@ const hooks = registerHooks({
   },
 });
 const { CodexComposer, ComposerIconButton } = await import(composerUrl);
-const { JobStopButton } = await import(jobUrl);
+const { JobStopButton, JobOutputView } = await import(jobUrl);
+const { SessionActivityScreen } = await import(activityUrl);
+const { SessionActivityList } = await import(listUrl);
 hooks.deregister();
 
 function fixture(width = 390, height = 800) {
@@ -48,8 +61,8 @@ function fixture(width = 390, height = 800) {
     dimensions: { width, height, fontScale: 1 },
     useState(value) {
       const index = cursor++;
-      if (!(index in slots)) slots[index] = value;
-      return [slots[index], (next) => { slots[index] = next; }];
+      if (!(index in slots)) slots[index] = typeof value === 'function' ? value() : value;
+      return [slots[index], (next) => { slots[index] = typeof next === 'function' ? next(slots[index]) : next; }];
     },
     useRef(value) { return slots[cursor++] ??= { current: value }; },
     useEffect() {},
@@ -65,6 +78,95 @@ function children(node) { return [node?.props?.children].flat(Infinity).filter(B
 function allNodes(node) { return [node, ...children(node).flatMap(allNodes)]; }
 
 const noop = () => {};
+const child = { id: 'A', depth: 2, mode: 'continuable', historyAvailable: true, activity: 'inactive' };
+const state = { sessionId: 'S', active: {}, mode: 'exclusive', caps: ['session/activity', 'session/activity/send', 'session/activity/history'],
+  activity: { sessionId: 'S', support: { subagents: true }, subagents: [child], jobs: [] } };
+
+test('direct messages require a live exclusive session and a readable continuable child', () => {
+  assert.equal(canMessageAgent(state, 'S', 'A'), true);
+  for (const patch of [{ accessLost: true }, { active: null }, { mode: 'shared' }, { sessionId: 'T' }, { caps: ['session/activity/history'] }]) {
+    assert.equal(canMessageAgent({ ...state, ...patch }, 'S', 'A'), false);
+  }
+  for (const patch of [{ mode: 'one-shot' }, { diagnostic: 'corrupt' }, { historyAvailable: false }, { id: 'B' }]) {
+    assert.equal(canMessageAgent({ ...state, activity: { ...state.activity, subagents: [{ ...child, ...patch }] } }, 'S', 'A'), false);
+  }
+});
+
+test('activity list opens an independent child conversation and sends only to that child', async () => {
+  let snapshot = state;
+  const calls = [];
+  const business = { getSnapshot: () => snapshot, refreshActivity: async () => {},
+    sendSubagentMessage: async (...args) => { calls.push(args); return { messageId: 'm1' }; } };
+  const route = SessionActivityScreen({ business, state, sessionId: 'S', tab: 'agents', onClose: noop });
+  const session = fixture(), pages = fixture(), detail = fixture();
+  const render = () => {
+    const page = session(route.type, route.props);
+    const modal = pages(page.type, page.props);
+    assert.equal(modal.type, 'Modal');
+    return allNodes(modal).find(node => node.type === SessionActivityList || node.props?.agent);
+  };
+  const list = render();
+  const row = allNodes(fixture()(list.type, list.props)).find(node => node.type === 'ListRow');
+  row.props.onPress();
+  const input = () => {
+    const chat = render();
+    return allNodes(detail(chat.type, chat.props)).find(node => node.type === CodexComposer)?.props;
+  };
+  input().onChange('继续检查');
+  snapshot = { ...state, active: {} };
+  await input().onSend();
+  assert.deepEqual(calls, []);
+  snapshot = state;
+  const editor = input();
+  await Promise.all([editor.onSend(), editor.onSend()]);
+  assert.deepEqual(calls, [['A', '继续检查']]);
+  assert.equal(input().value, '');
+  business.sendSubagentMessage = async () => { throw Object.assign(new Error(), { code: 'operation/unknown' }); };
+  input().onChange('结果待核对');
+  await input().onSend();
+  assert.equal(input().value, '结果待核对');
+  assert.equal(input().disabled, true);
+});
+
+test('history pagination keeps the latest cut and only durable user messages settle inbox receipts', () => {
+  const page = (...seqs) => ({ sessionId: 'S', childSessionId: 'A', cursor: seqs.at(-1), hasMore: true,
+    records: seqs.map(seq => ({ event: { seq, type: 'user/message', data: { id: 'm' + seq } } })) });
+  const older = mergeAgentHistory(page(3, 4), { ...page(1, 2, 3), hasMore: false }, true);
+  const latest = mergeAgentHistory(older, page(4, 5), false);
+  assert.equal(latest.cursor, 5);
+  assert.equal(latest.hasMore, false);
+  assert.deepEqual([...recordedUserMessages([...latest.records, { event: { type: 'agent/inbox/spliced', data: { id: 'm6' } } }])],
+    ['m1', 'm2', 'm3', 'm4', 'm5']);
+  assert.deepEqual(mergeAgentHistory(latest, page(9), false), page(9));
+});
+
+test('background task route keeps stop independent of output support and rechecks status before stopping', async () => {
+  const job = { id: 'j', status: 'running', label: 'test', kind: 'shell', output: { total: 8 } };
+  const activity = { ...state.activity, jobs: [job], support: { jobKill: true, jobOutput: false } };
+  const source = { ...state, activity, caps: [...state.caps, 'session/job/kill'] };
+  const stopped = [];
+  let live = source;
+  const business = { getSnapshot: () => live, killJob: async id => stopped.push(id), refreshActivity: async () => {} };
+  const root = SessionActivityScreen({ business, state: source, sessionId: 'S', tab: 'jobs', onClose: noop });
+  const session = fixture()(root.type, root.props);
+  const pages = fixture();
+  const route = () => allNodes(pages(session.type, session.props));
+  const list = route().find(node => node.type === SessionActivityList);
+  const buttons = allNodes(fixture()(list.type, list.props));
+  assert.ok(buttons.find(node => node.type === JobStopButton));
+  buttons.find(node => node.type === 'ListRow').props.onPress();
+  const details = route().find(node => node.props?.job);
+  const view = allNodes(fixture()(details.type, details.props)).find(node => node.type === JobOutputView);
+  assert.equal(view.props.canReadOutput, false);
+  assert.equal(view.props.canKill, true);
+  live = { ...source, activity: { ...activity, jobs: [{ ...job, status: 'completed' }] } };
+  view.props.onKill();
+  assert.deepEqual(stopped, []);
+  live = source;
+  view.props.onKill();
+  assert.deepEqual(stopped, ['j']);
+});
+
 test('model and send stay in one toolbar with or without the turn-only action', () => {
   const compose = (width, options) => fixture(width)(CodexComposer, {
     value: '', onChange: noop, onSend: noop, onSendOptions: options, onAttachments: noop, onVoice: noop,

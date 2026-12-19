@@ -89,6 +89,90 @@ test('foreign, external and diagnostic child histories cannot reach the session 
   assert.equal(calls.some(([name]) => ['follow', 'page'].includes(name)), false);
 });
 
+const sendArgs = { sessionId: 'parent', childSessionId: 'child', operationId: 'c8956d81-a714-4cc9-a35d-bfa347bef40e', text: '  请继续\n核对  ' };
+function writableFixture(rows) {
+  const { service, services: { subagents }, calls } = fixture({ rows });
+  const connection = new AbortController();
+  const prompts = [];
+  subagents.prompt = async (request, signal) => {
+    prompts.push({ request, signal });
+    return { messageId: 'message-1' };
+  };
+  const send = (args = {}, authorize = () => {}, canRead = () => true) =>
+    service.sendSubagent({ ...sendArgs, ...args }, authorize, canRead, connection.signal);
+  return { service, subagents, send, calls, prompts, connection };
+}
+
+test('subagent prompt targets a running or idle local child as the human, with the exact accepted message id', async () => {
+  for (const activity of ['running', 'inactive']) {
+    const { service, send, prompts, calls } = writableFixture([
+      { kind: 'child', id: 'middle', parentId: 'parent', depth: 1, mode: 'one-shot', activity: 'inactive' },
+      { kind: 'child', id: 'child', parentId: 'middle', depth: 2, mode: 'continuable', activity },
+    ]);
+    assert.equal(service.canSendSubagent, true);
+    const seen = [];
+    assert.deepEqual(await send({}, undefined, id => { seen.push(id); return true; }),
+      { sessionId: 'parent', childSessionId: 'child', messageId: 'message-1' });
+    assert.deepEqual(seen, ['child', 'middle', 'parent']);
+    assert.deepEqual(prompts.map(value => value.request), [{ requestId: sendArgs.operationId, childSessionId: 'child', delivery: 'steer', content: [{ type: 'text', text: sendArgs.text }] }]);
+    assert.equal(prompts[0].signal, calls[0][2]);
+    assert.deepEqual(calls[0].slice(0, 2), ['descendants', 'parent']);
+  }
+});
+
+test('a host with only Agent messaging must never impersonate the parent to send a user prompt', async () => {
+  const { service, subagents, send, prompts } = writableFixture();
+  subagents.sendMessage = subagents.prompt;
+  delete subagents.prompt;
+  assert.equal(service.canSendSubagent, false);
+  await assert.rejects(send(), { code: 'activity/unavailable' });
+  assert.deepEqual(prompts, []);
+});
+
+test('subagent prompt rejects malformed input, foreign children and every read-only mode before delivery', async () => {
+  const { send, prompts, calls } = writableFixture();
+  for (const args of [{ text: ' ' }, { text: 'x'.repeat(16001) }, { operationId: 'bad' }, { delivery: 'queue' }]) {
+    await assert.rejects(send(args), { code: 'protocol/args-invalid' });
+  }
+  assert.deepEqual(calls, []);
+  for (const childSessionId of ['unrelated', 'external', 'broken', 'nested']) {
+    await assert.rejects(send({ childSessionId }), { code: 'activity/not-owned' });
+  }
+  assert.deepEqual(prompts, []);
+});
+
+test('each prompt checks fresh ancestry, rejects hidden, duplicate and malformed paths and rechecks authorization', async () => {
+  const root = { kind: 'child', id: 'middle', parentId: 'parent', depth: 1, mode: 'continuable' };
+  const child = { ...root, id: 'child', parentId: 'middle', depth: 2 };
+  const rows = [root, child];
+  const { send, prompts, subagents, connection } = writableFixture(rows);
+  await send();
+  await assert.rejects(send({}, undefined, id => id !== 'middle'), { code: 'activity/not-owned' });
+  for (const invalid of [[root, child, child], [child], [{ ...root, parentId: 'foreign' }, child], [root, { ...child, kind: 'diagnostic' }], [root, { ...child, depth: 1 }]]) {
+    rows.splice(0, rows.length, ...invalid);
+    await assert.rejects(send(), { code: 'activity/not-owned' });
+  }
+  let revoked = false;
+  subagents.listDescendants = async () => { revoked = true; return [root, child]; };
+  await assert.rejects(send({}, () => { if (revoked) throw new Error('revoked'); }), /revoked/);
+  subagents.listDescendants = async () => { connection.abort(); return [root, child]; };
+  await assert.rejects(send(), { name: 'AbortError' });
+  assert.equal(prompts.length, 1);
+});
+
+test('prompt failures separate refusals from uncertain outcomes without replay or provider details', async () => {
+  const { send, subagents } = writableFixture();
+  let attempts = 0;
+  for (const [code, expected] of [['subagent/unauthorized', 'activity/not-owned'], ['subagent/not-resumable', 'activity/not-owned'],
+    ['subagent/delivery-unavailable', 'activity/operation-failed'], ['gateway/internal', 'operation/unknown'], ['gateway/cancelled', 'operation/unknown']]) {
+    subagents.prompt = async () => { attempts++; throw Object.assign(new Error('private upstream detail'), { code }); };
+    await assert.rejects(send(), error => error.code === expected && !error.message.includes('private upstream detail'));
+  }
+  assert.equal(attempts, 5);
+  subagents.prompt = async () => ({ messageId: ' ' });
+  await assert.rejects(send(), { code: 'operation/unknown' });
+});
+
 test('job output and cancellation reject foreign and globally unowned jobs before touching work', async () => {
   const { service, calls } = fixture();
   for (const jobId of ['foreign', 'global', 'missing']) {

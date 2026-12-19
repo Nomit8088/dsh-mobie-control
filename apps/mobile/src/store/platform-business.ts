@@ -27,6 +27,12 @@ import {
   decodeScheduleValue,
   isDurableAttachmentId,
   isPlatformShareTargetList,
+  isSessionActivitySendArgs,
+  isSessionActivitySendValue,
+  isSessionTeamUpdateArgs,
+  isSessionTeamValue,
+  isSessionTimelineUpdateArgs,
+  isSessionTimelineValue,
   fromUtf8,
   parseDevPreviewCloseValue,
   parseDevPreviewOpenValue,
@@ -86,6 +92,10 @@ import {
   type HostSkillSummary,
   type SessionActivityValue,
   type SessionActivityHistoryValue,
+  type SessionActivitySendValue,
+  type SessionTeamValue,
+  type SessionTimelineValue,
+  type TimelineAction,
   type SessionGoalAction,
   type PluginInteractionView,
   type PluginInteractionsInvokeValue,
@@ -169,6 +179,7 @@ import {
   SESSION_ATTACHMENT_CACHE_MAX_BYTES,
   SESSION_ATTACHMENT_CACHE_MAX_ENTRIES,
   badFrame,
+  canMessageAgent,
   denied,
   emptySelection,
   emptyState,
@@ -224,6 +235,9 @@ export class PlatformBusinessStore {
   private listGeneration = 0;
   private historyGeneration = 0;
   private goalReadGeneration = 0;
+  private timelineReadGeneration = 0;
+  private teamReadGeneration = 0;
+  private activityReadGeneration = 0;
   private currentFile: AbortController | null = null;
   private resourceAbort: AbortController | null = null;
   private readonly connectionNotifications = new WeakMap<PlatformConnection, ConnectionNotifications>();
@@ -1105,6 +1119,9 @@ export class PlatformBusinessStore {
     this.publish({ ...this.state, caps,
       canCreate: active.context.actions.includes("session.create") && caps.includes("session/create"),
       canFork: active.context.actions.includes("session.fork") && caps.includes("session/fork"),
+      ...(!caps.includes("session/timeline/get") && { timeline: null }),
+      ...(!caps.includes("session/team/get") && { team: null }),
+      ...(!caps.includes("session/activity") && { activity: null }),
       ...(!caps.includes(CAP_WORKSPACE_LIST) && { workspaces: null, workspaceId: null }),
     });
   }
@@ -1447,6 +1464,16 @@ export class PlatformBusinessStore {
     const bytes = await this.options.crypto.randomBytes(16);
     if (bytes.length !== 16) throw new PlatformBusinessRpcError("operation/unknown");
     return "bop_" + b64urlEncode(bytes);
+  }
+
+  /** Host collaboration APIs require a UUID instead of the legacy bop_ operation ID. */
+  private async collaborationId(): Promise<string> {
+    const bytes = await this.options.crypto.randomBytes(16);
+    if (bytes.length !== 16) throw new PlatformBusinessRpcError("operation/unknown");
+    bytes[6] = (bytes[6]! & 0x0f) | 0x40;
+    bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+    const hex = toHex(bytes);
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
   }
 
   private accessView(active: Active, sessionId: string, value: unknown): SessionAccessView {
@@ -2584,15 +2611,92 @@ export class PlatformBusinessStore {
     return next;
   }
 
+  private collaboration(method: "session/timeline/get" | "session/timeline/update" | "session/team/get" | "session/team/update" | "session/activity/send") {
+    const active = this.requireSessionRead();
+    const { sessionId } = this.state;
+    const supported = () => this.state.caps.includes(method)
+      && (method !== "session/timeline/update" || this.state.caps.includes("session/timeline/get"))
+      && (method !== "session/team/update" || this.state.caps.includes("session/team/get"));
+    if (active.context.mode !== "exclusive" || sessionId === null || !supported()) throw denied();
+    const guard = this.selection(active, sessionId);
+    const check = () => {
+      guard.check();
+      if (!supported()) throw denied();
+    };
+    return { active, sessionId, request: guard.request, check };
+  }
+
+  async refreshTimeline(): Promise<SessionTimelineValue> {
+    const { active, sessionId, request, check } = this.collaboration("session/timeline/get");
+    const generation = ++this.timelineReadGeneration;
+    const timeline = await active.rpc.request("session/timeline/get", { sessionId }, request);
+    check();
+    if (!isSessionTimelineValue(timeline) || timeline.sessionId !== sessionId) throw badFrame();
+    if (generation === this.timelineReadGeneration) this.publish({ ...this.state, timeline });
+    return timeline;
+  }
+
+  async updateTimeline(action: TimelineAction): Promise<SessionTimelineValue> {
+    const { active, sessionId, request, check } = this.collaboration("session/timeline/update");
+    const args = { ...action, sessionId, operationId: await this.collaborationId() };
+    check();
+    if (!this.state.timeline?.enabled || this.state.timeline.sessionId !== sessionId) throw denied();
+    if (!isSessionTimelineUpdateArgs(args)) throw new PlatformBusinessRpcError("request/invalid");
+    const timeline = await active.rpc.request("session/timeline/update", args, request);
+    check();
+    if (!isSessionTimelineValue(timeline) || timeline.sessionId !== sessionId) throw badFrame();
+    this.timelineReadGeneration += 1;
+    this.publish({ ...this.state, timeline });
+    return timeline;
+  }
+
+  async loadTeam(): Promise<SessionTeamValue> {
+    const { active, sessionId, request, check } = this.collaboration("session/team/get");
+    const generation = ++this.teamReadGeneration;
+    const team = await active.rpc.request("session/team/get", { sessionId }, request);
+    check();
+    if (!isSessionTeamValue(team) || team.sessionId !== sessionId) throw badFrame();
+    if (generation === this.teamReadGeneration) this.publish({ ...this.state, team });
+    return team;
+  }
+
+  async setTeamEnabled(enabled: boolean): Promise<SessionTeamValue> {
+    const { active, sessionId, request, check } = this.collaboration("session/team/update");
+    const args = { sessionId, enabled, operationId: await this.collaborationId() };
+    check();
+    if (this.state.team?.sessionId !== sessionId) throw denied();
+    if (!isSessionTeamUpdateArgs(args)) throw new PlatformBusinessRpcError("request/invalid");
+    const team = await active.rpc.request("session/team/update", args, request);
+    check();
+    if (!isSessionTeamValue(team) || team.sessionId !== sessionId) throw badFrame();
+    this.teamReadGeneration += 1;
+    this.publish({ ...this.state, team });
+    return team;
+  }
+
+  async sendSubagentMessage(childSessionId: string, text: string): Promise<SessionActivitySendValue> {
+    const { active, sessionId, request, check } = this.collaboration("session/activity/send");
+    const args = { sessionId, childSessionId, text, operationId: await this.collaborationId() };
+    check();
+    if (!canMessageAgent(this.state, sessionId, childSessionId)) throw denied();
+    if (!isSessionActivitySendArgs(args)) throw new PlatformBusinessRpcError("request/invalid");
+    const sent = await active.rpc.request("session/activity/send", args, request);
+    check();
+    if (!isSessionActivitySendValue(sent) || sent.sessionId !== sessionId || sent.childSessionId !== childSessionId) throw badFrame();
+    return sent;
+  }
+
   async refreshActivity(): Promise<SessionActivityValue> {
     const active = this.requireSessionRead();
     const { sessionId } = this.state;
     if (sessionId === null || !this.state.caps.includes("session/activity")) throw denied();
     const guard = this.selection(active, sessionId);
+    const generation = ++this.activityReadGeneration;
     const result = await guard.settle(active.rpc.request("session/activity", { sessionId }, guard.request), true);
     guard.check();
+    if (!this.state.caps.includes("session/activity")) throw denied();
     const activity = parseActivity(result, sessionId);
-    this.publish({ ...this.state, activity });
+    if (generation === this.activityReadGeneration) this.publish({ ...this.state, activity });
     return activity;
   }
 

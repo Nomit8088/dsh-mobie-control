@@ -117,7 +117,24 @@ export function parseActivity(value: unknown, sessionId: string): SessionActivit
   const row = businessRecord(value);
   const support = businessRecord(row?.support);
   if (!row || row.sessionId !== sessionId || !Array.isArray(row.subagents) || !Array.isArray(row.jobs) || row.truncated !== true && row.truncated !== false
-    || support === undefined) throw badFrame();
+    || !support || ![support.subagents, support.jobs, support.jobOutput, support.jobKill].every((v) => typeof v === "boolean")) throw badFrame();
+  const ids = new Set<string>();
+  for (const item of row.subagents) {
+    const agent = businessRecord(item);
+    if (!agent || typeof agent.id !== "string" || !agent.id.trim() || agent.id === sessionId || ids.has(agent.id)
+      || typeof agent.parentSessionId !== "string" || typeof agent.depth !== "number" || !Number.isSafeInteger(agent.depth) || agent.depth < 1
+      || typeof agent.mode !== "string" || !["one-shot", "continuable", "external", "unknown"].includes(agent.mode)
+      || typeof agent.activity !== "string" || !["running", "inactive", "unknown"].includes(agent.activity)
+      || typeof agent.historyAvailable !== "boolean" || typeof agent.hasChildren !== "boolean"
+      || (agent.label !== undefined && typeof agent.label !== "string")
+      || (agent.diagnostic !== undefined && (typeof agent.diagnostic !== "string" || !["unsupported", "corrupt", "unavailable"].includes(agent.diagnostic)))) throw badFrame();
+    ids.add(agent.id);
+  }
+  for (const item of row.jobs) {
+    const id = businessRecord(item)?.id;
+    if (typeof id !== "string") throw badFrame();
+    parseJobRecord(item, sessionId, id);
+  }
   return row as unknown as SessionActivityValue;
 }
 

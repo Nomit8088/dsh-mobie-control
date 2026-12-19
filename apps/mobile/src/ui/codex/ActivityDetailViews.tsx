@@ -72,6 +72,7 @@ export function JobStopButton({ label, disabled, onStop }: { label: string; disa
 
 export interface JobOutputViewProps {
   job: JobOutputBuffer["job"];
+  canReadOutput: boolean;
   buffer: JobOutputBuffer | null;
   loading: boolean;
   error?: string | undefined;
@@ -86,6 +87,7 @@ export interface JobOutputViewProps {
 
 export function JobOutputView({
   job,
+  canReadOutput,
   buffer,
   loading,
   error,
@@ -99,7 +101,7 @@ export function JobOutputView({
 }: JobOutputViewProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
-  const displayJob = buffer?.job ?? job;
+  const displayJob = job;
   const muted = text(fonts.small, { color: colors.textSecondary, lineHeight: Math.round(fonts.small * 1.45) });
   const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
 
@@ -123,7 +125,7 @@ export function JobOutputView({
         </View>
         {displayJob.progress ? <Text style={muted}>{displayJob.progress}</Text> : null}
         {displayJob.detail ? <Text selectable style={text(fonts.tiny, { color: colors.textTertiary })}>{displayJob.detail}</Text> : null}
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm, alignItems: "center" }}>
+        {canReadOutput && <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm, alignItems: "center" }}>
           <ActionButton label={loading ? "读取中…" : "刷新输出"} size="sm" variant="primary" disabled={busy || loading} onPress={() => onRefresh(false)} />
           <ActionButton label="从头读取" size="sm" disabled={busy || loading} onPress={() => onRefresh(true)} />
           {displayJob.status === "running" ? (
@@ -140,7 +142,7 @@ export function JobOutputView({
           {buffer?.plainText && onCopyText ? (
             <ActionButton label="复制输出" size="sm" disabled={loading} onPress={() => onCopyText(buffer.plainText)} />
           ) : null}
-        </View>
+        </View>}
       </Card>
       {error ? (
         <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.danger })}>{error}</Text>
@@ -159,13 +161,13 @@ export function JobOutputView({
         </View>
       ) : null}
       <Card style={{ backgroundColor: colors.bgSection, padding: metrics.space.md }}>
-        {loading && !buffer ? (
+        {!canReadOutput ? <Text style={muted}>此电脑未开放任务输出</Text> : loading && !buffer ? (
           <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm, paddingVertical: metrics.space.lg }}>
             <ActivityIndicator size="small" color={colors.textSecondary} />
             <Text style={muted}>正在读取任务输出…</Text>
           </View>
         ) : buffer && buffer.segments.length > 0 ? (
-          <ScrollView ref={scrollRef} nestedScrollEnabled style={{ maxHeight: 320 }}>
+          <ScrollView ref={scrollRef} nestedScrollEnabled style={{ maxHeight: 520 }}>
             <ScrollView horizontal nestedScrollEnabled>
               <View style={{ minWidth: "100%" }}>
                 {buffer.segments.map((segment, index) => (
@@ -201,7 +203,6 @@ export interface SubagentHistoryViewProps {
   loading: boolean;
   loadingOlder: boolean;
   error?: string | undefined;
-  onRefresh: () => void;
   onLoadOlder: () => void;
   onCopyText?: ((value: string) => void) | undefined;
 }
@@ -215,7 +216,6 @@ export function SubagentHistoryView({
   loading,
   loadingOlder,
   error,
-  onRefresh,
   onLoadOlder,
   onCopyText,
 }: SubagentHistoryViewProps) {
@@ -296,29 +296,9 @@ export function SubagentHistoryView({
 
   return (
     <View style={{ gap: metrics.space.md }}>
-      <Card>
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm }}>
-          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-            <Text selectable style={text(fonts.body, { color: colors.text, weight: "600" })}>{subagent.label ?? subagent.id}</Text>
-            <Text style={text(fonts.tiny, { color: colors.textSecondary })}>{`模式 ${subagent.mode} · 层级 ${subagent.depth}`}</Text>
-          </View>
-          <Badge label={subagent.activity} tone={subagent.activity === "running" ? "running" : "idle"} />
-        </View>
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
-          <ActionButton label={loading ? "读取中…" : "刷新记录"} size="sm" variant="primary" disabled={loading || loadingOlder} onPress={onRefresh} />
-          {hasMore && oldest !== undefined ? (
-            <ActionButton
-              label={loadingOlder ? "加载中…" : "加载更早记录"}
-              size="sm"
-              disabled={loading || loadingOlder}
-              onPress={onLoadOlder}
-            />
-          ) : null}
-        </View>
-        {truncated ? (
-          <Text style={text(fonts.tiny, { color: colors.warn })}>部分历史消息受帧大小限制已裁剪或截断</Text>
-        ) : null}
-      </Card>
+      {hasMore && oldest !== undefined && <ActionButton label={loadingOlder ? "加载中…" : "加载更早记录"}
+        size="sm" disabled={loading || loadingOlder} onPress={onLoadOlder} />}
+      {truncated && <Text style={text(fonts.tiny, { color: colors.warn })}>部分历史消息受帧大小限制已裁剪或截断</Text>}
       {error ? <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.danger })}>{error}</Text> : null}
       {loading && records.length === 0 ? (
         <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm, paddingVertical: metrics.space.lg }}>

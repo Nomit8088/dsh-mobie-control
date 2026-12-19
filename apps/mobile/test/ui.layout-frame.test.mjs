@@ -35,7 +35,7 @@ test("resolveLayoutFrame uses the phone rail below the wide breakpoint and a ses
 test("landscape detail sheets are the session panel, not pickers or full-screen previews", () => {
   assert.equal(isLandscapeDetailSheet("session"), true);
   assert.equal(isLandscapeDetailSheet("plan"), true);
-  assert.equal(isLandscapeDetailSheet("activity"), true);
+  for (const page of ["activity", "job-output", "subagent-history", "timeline"]) assert.equal(isLandscapeDetailSheet(page), false);
   assert.equal(isLandscapeDetailSheet("model"), false);
   assert.equal(isLandscapeDetailSheet("preview"), false);
   assert.equal(isLandscapeDetailSheet("dev-preview"), false);

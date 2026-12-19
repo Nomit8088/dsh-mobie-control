@@ -1,5 +1,11 @@
 # Bridge 开发与配置
 
+## 工作台会话协作
+
+[协作适配器](../../packages/dsh-mobile-bridge/src/collaboration.ts)通过 `sessionController` 核对主会话，再按需使用宿主 `timeline` 和 `agentTeams`。按服务方法分别开放[五项可选能力](../shared/protocol.md#工作台会话协作)，只允许[独占实例所有者](../shared/security.md#工作台会话协作授权)。时间线快照优先保留完整当前树，不能容纳时返回帧超限，避免截断子任务改变权重。讨论和报告优先保留近期记录。
+
+时间线留言使用操作 ID 标识讨论，按需通过主会话 `prompt` 通知智能体。测试要分开模拟保存成功、通知未知和请求生效。Team 写入后读取宿主值。[子代理投递](../../packages/dsh-mobile-bridge/src/activity.ts)使用 `prompt` 的用户身份和 `steer` 投递，需验证跨树、归档祖先、不可接续、重复请求和授权撤销。回执未知时核对宿主记录，禁止自动重发。
+
 ## 会话模型目录
 
 Bridge 优先使用 `modelController.catalog()`，仅在该方法缺失时使用旧版 `sessionController.modelCatalog()`。独立目录为空或读取失败时禁用模型切换，预设和权限目录仍独立加载。切换模型仍通过 `sessionController.selectModel()` 执行。

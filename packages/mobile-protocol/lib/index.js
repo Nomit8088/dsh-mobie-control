@@ -10,6 +10,7 @@ export * from "./goals.js";
 export * from "./controls.js";
 export * from "./methods.js";
 export * from "./activity.js";
+export * from "./timeline.js";
 export * from "./device-control.js";
 export * from "./notifications.js";
 export * from "./session-attachment.js";

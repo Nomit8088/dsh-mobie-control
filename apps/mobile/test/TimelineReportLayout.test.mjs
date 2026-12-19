@@ -1,0 +1,51 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { reportLayout, reportPeriod, reportRange } from "../src/ui/codex/TimelineReportLayout.ts";
+
+const minute = 60_000;
+const report = (id, level, start, end) => ({ id, level, start: start * minute, end: end * minute });
+
+test("report columns share a descending time ruler and leave uncovered intervals blank", () => {
+  const reports = Object.freeze([
+    report("early", 0, 0, 15), report("hour", 1, 0, 60), report("last", 0, 60, 75), report("middle", 0, 45, 60),
+  ]);
+  const view = { reports, periodsMs: [15 * minute, 60 * minute, 240 * minute] };
+  for (const size of [48, 60, 200]) {
+    const { columns, ticks, height } = reportLayout(view, size);
+    assert.equal(height, size * 5);
+    assert.deepEqual(ticks.map(t => t.at / minute), [75, 60, 45, 15, 0]);
+    assert.deepEqual(columns.map(c => c.title), ["15分钟", "1小时", "4小时"]);
+    assert.deepEqual(columns[0].blocks.map(b => [b.report.id, b.top, b.height]), [
+      ["last", 0, size], ["middle", size, size], ["early", 4 * size, size],
+    ]);
+    assert.deepEqual(columns[1].blocks, [{ report: reports[1], top: size, height: size * 4 }]);
+    assert.deepEqual(columns[2].blocks, []);
+  }
+});
+
+test("custom levels, absent periods, empty and truncated history never assume default periods", () => {
+  assert.deepEqual(reportLayout({ reports: [] }, 60), { columns: [], ticks: [], height: 0 });
+  assert.equal(reportPeriod(90 * minute, 1), "90分钟");
+  assert.equal(reportPeriod(1440 * minute, 2), "1天");
+  const { columns } = reportLayout({ reports: [report("rollup", 4, 0, 120)] }, 60);
+  assert.equal(columns[4].title, "第5层");
+  assert.equal(columns[4].blocks[0].height, 60);
+});
+
+test("short and overlapping intervals stay tappable and a long gap stays bounded", () => {
+  const reports = [report("r1", 0, 0, 0.1), report("r2", 0, 0.05, 0.15), report("r3", 0, 100000, 100001), report("r4", 0, 0.04, 0.15)];
+  const { columns, ticks, height } = reportLayout({ reports, periodsMs: [15 * minute] }, 60);
+  assert.ok(ticks.some(t => t.compressed));
+  assert.ok(height < 1000);
+  const blocks = columns[0].blocks;
+  for (const [index, block] of blocks.entries()) {
+    assert.ok(block.height >= 48);
+    assert.ok(block.top + block.height <= (blocks[index + 1]?.top ?? height));
+  }
+});
+
+test("report details keep both local dates when an interval crosses midnight", () => {
+  const start = new Date(2026, 10, 2, 23, 53).getTime();
+  assert.equal(reportRange({ start, end: start + 5 * minute }), "11/2 23:53 – 23:58");
+  assert.equal(reportRange({ start, end: start + 15 * minute }), "11/2 23:53 – 11/3 00:08");
+});

@@ -60,6 +60,7 @@ export interface BridgeContext {
 export declare class Bridge {
     private readonly sessionAttachments;
     private readonly activity;
+    private readonly collaboration;
     private readonly sessionReferences;
     private readonly goals;
     private readonly schedules;
@@ -182,6 +183,7 @@ export declare class Bridge {
     private platformListScope;
     private retireSessionRecipient;
     private canListSessionReferences;
+    private canCollaborate;
     private platformCapabilities;
     private handleSharedBusiness;
     /**

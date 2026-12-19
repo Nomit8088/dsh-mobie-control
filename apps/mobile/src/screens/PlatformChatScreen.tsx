@@ -1,9 +1,9 @@
 import { ChatReveal, CardFocus, ResultLine, useLiveEdge } from "../ui/codex/ChatEffects.tsx";
 import { cardOffset, turnSummary } from "../ui/codex/chat-feedback.ts";
 import { useHaptics } from "../ui/codex/Motion.tsx";
-import { CAP_ATTACHMENT, CAP_DEV_PREVIEW, CAP_SESSION_QUEUE, CAP_PLATFORM_SESSION_ACCESS, CAP_SESSION_ATTACHMENT, CAP_SESSION_REFERENCES, CAP_SESSION_TURN_DIFF, CAP_WORKSPACE_GIT_DIFF, CAP_WORKSPACE_TREE, GOAL_MAX_OBJECTIVE_CHARS, utf8, type SessionGoalAction, type DeliverableTarget, type HostCommandSummary, type HostSkillSummary, type ImageMediaType, type ModelSelection, type QuestionItem, type SessionJob, type SessionRecord, type SessionSubagent, type TurnDiffSummary, type WorkspaceTreeEntry } from "@dsh-mobile/protocol";
+import { CAP_ATTACHMENT, CAP_DEV_PREVIEW, CAP_SESSION_QUEUE, CAP_PLATFORM_SESSION_ACCESS, CAP_SESSION_ATTACHMENT, CAP_SESSION_REFERENCES, CAP_SESSION_TURN_DIFF, CAP_WORKSPACE_GIT_DIFF, CAP_WORKSPACE_TREE, GOAL_MAX_OBJECTIVE_CHARS, utf8, type SessionGoalAction, type DeliverableTarget, type HostCommandSummary, type HostSkillSummary, type ImageMediaType, type ModelSelection, type QuestionItem, type TurnDiffSummary, type WorkspaceTreeEntry } from "@dsh-mobile/protocol";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { Alert, Animated, AppState, Easing, FlatList, Keyboard, Pressable, Share, StyleSheet, Text, TextInput, View } from "react-native";
+import { Alert, Animated, AppState, Easing, FlatList, Keyboard, Pressable, Share, StyleSheet, Switch, Text, TextInput, View } from "react-native";
 
 import { getNativeModule } from "../../modules/dsh-mobile-native/index.ts";
 import { DEFAULT_ATTACHMENT_LIMITS } from "../attachments/limits.ts";
@@ -31,8 +31,9 @@ import { platformScopeKey } from "../store/platform-scope.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
 import { SessionAvatar } from "../ui/brand/SessionAvatar.tsx";
 import { SESSION_AVATAR_LABELS, liveSessionAvatarCompletion, sessionAvatarFromChat } from "../ui/brand/session-avatar-status.ts";
-import { JobOutputView, SubagentHistoryView } from "../ui/codex/ActivityDetailViews.tsx";
-import { appendJobOutput, oldestRecordSeq, type JobOutputBuffer } from "../ui/codex/activity-helpers.ts";
+import { SessionActivityScreen } from "../ui/codex/SessionActivityScreen.tsx";
+import { TimelineModal } from "../ui/codex/TimelineModal.tsx";
+import { timelineSummary } from "../ui/codex/TimelineModel.ts";
 import { AttachmentDock } from "../ui/codex/AttachmentDock.tsx";
 import { copyOrShareText } from "../ui/codex/copy-text.ts";
 import { DeliverablePreviewModal } from "../ui/codex/DeliverablePreview.tsx";
@@ -52,7 +53,7 @@ import { buildScreenshotDraftPrompt } from "../dev-preview/policy.ts";
 import type { OfflineOutboxItem } from "../store/platform-outbox.ts";
 import { CodexComposer, ComposerIconButton } from "../ui/codex/Composer.tsx";
 import { ComposerSuggestions, type ComposerSuggestion } from "../ui/codex/ComposerSuggestions.tsx";
-import { CameraIcon, ChevronDownIcon, ChevronRightIcon, CloseIcon, FileIcon, GalleryIcon, RefreshIcon, SparkIcon, StopIcon } from "../ui/codex/icons.tsx";
+import { CameraIcon, ChevronDownIcon, ChevronRightIcon, CloseIcon, FileIcon, GalleryIcon, ClockIcon, SparkIcon, StopIcon } from "../ui/codex/icons.tsx";
 import { ActionButton, Badge, Card, Pill, text } from "../ui/codex/Primitives.tsx";
 import { SessionCommandPicker } from "../ui/codex/SessionCommandPicker.tsx";
 import { modelEffortLabel, SessionModelPicker } from "../ui/codex/SessionModelPicker.tsx";
@@ -60,7 +61,7 @@ import { PermissionPresetIcon, SessionPermissionPicker, SessionPresetPicker } fr
 import { imageFilenameWithExt, isHighRiskPermissionPreset, permissionOptionLabel, presetOptionLabel } from "../ui/codex/session-permissions.ts";
 import { formatByteSize } from "../ui/codex/session-progress.ts";
 import { SessionActionIcon } from "../ui/codex/SessionActionIcon.tsx";
-import { isLiveJob, SessionActivityList, type ActivitySelection } from "../ui/codex/SessionActivityList.tsx";
+import { isLiveJob, type ActivityTab } from "../ui/codex/SessionActivityList.tsx";
 import { SessionProgressStrip, TodoMeter } from "../ui/codex/SessionProgressStrip.tsx";
 import { SessionQueueDock } from "../ui/codex/SessionQueueDock.tsx";
 import { SessionStatistics } from "../ui/codex/SessionStatistics.tsx";
@@ -86,13 +87,11 @@ import {
   type FileFailure,
   type FileSelection,
   type ImagePreviewState,
-  type JobDetailState,
   type LoadState,
   type ModelView,
   type Pending,
   type RunAction,
   type Sheet,
-  type SubagentDetailState,
 } from "./platform-chat/types.ts";
 import { TopBarBackButton } from "../ui/codex/TopBar.tsx";
 
@@ -177,15 +176,10 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const [forkNotice, setForkNotice] = useState("");
   const [pendingApproval, setPendingApproval] = useState<Pending | null>(null);
   const [goalDraft, setGoalDraft] = useState<{ id: string; revision: number; text: string } | null>(null);
-  const [expandedActivity, setExpandedActivity] = useState<ActivitySelection | null>(null);
-  const [jobDetail, setJobDetail] = useState<JobDetailState | null>(null);
-  const jobDetailRef = useRef(jobDetail);
-  jobDetailRef.current = jobDetail;
-  const jobDetailVersion = useRef(0);
-  const [subagentDetail, setSubagentDetail] = useState<SubagentDetailState | null>(null);
-  const subagentDetailRef = useRef(subagentDetail);
-  subagentDetailRef.current = subagentDetail;
-  const subagentVersion = useRef(0);
+  const [activityTab, setActivityTab] = useState<ActivityTab | null>(null);
+  const [timelineOpen, setTimelineOpen] = useState(false);
+  const [timelineStale, setTimelineStale] = useState(false);
+  const [teamRead, setTeamRead] = useState<LoadState>({});
   const [imagePreview, setImagePreview] = useState<ImagePreviewState | null>(null);
   const [imagePreviewNotice, setImagePreviewNotice] = useState("");
   const imagePreviewAbort = useRef<AbortController | null>(null);
@@ -439,12 +433,15 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const projectedGoal = state.chat?.goal;
   const directGoal = state.goal?.goal;
   const currentGoal = state.goal === null ? projectedGoal : directGoal;
-  const todos = state.chat?.todos?.filter((item) => item.content.trim().length > 0) ?? [];
+  const canReadTimeline = state.mode === "exclusive" && state.caps.includes("session/timeline/get");
+  const timeline = canReadTimeline && state.timeline?.sessionId === sessionId && state.timeline.enabled ? state.timeline : null;
+  const summary = useMemo(() => timeline && timelineSummary(timeline), [timeline]);
+  const canReadTeam = state.mode === "exclusive" && state.caps.includes("session/team/get");
+  const team = state.team?.sessionId === sessionId ? state.team : null;
+  const todos = timeline ? [] : state.chat?.todos?.filter((item) => item.content.trim().length > 0) ?? [];
   const hasPlan = Boolean(currentGoal || todos.length);
   const canLoadGoal = state.caps.includes("session/goal/get");
   const canReadActivities = state.caps.includes("session/activity");
-  const canReadJobOutput = state.activity?.support.jobOutput === true && state.caps.includes("session/job/output");
-  const canStopJob = state.activity?.support.jobKill === true && state.caps.includes("session/job/kill");
   const showActivities = settings.showSessionActivities && canReadActivities;
   const observeGoal = canLoadGoal && (settings.showSessionGoal || sheet === "plan");
   const projectedGoalId = projectedGoal?.id;
@@ -453,9 +450,44 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   useEffect(() => {
     if (observeGoal && owner) void business.loadGoal().catch(() => undefined);
   }, [business, owner, sessionId, observeGoal, projectedGoalId, projectedGoalRevision, projectedGoalAbsent]);
+  const runningAgents = state.activity?.subagents.filter(agent => agent.activity === "running").length ?? 0;
+  const runningJobs = state.activity?.jobs.filter(job => isLiveJob(job.status)).length ?? 0;
+  const liveActivity = runningAgents + runningJobs > 0;
+  const observeTimeline = canReadTimeline && !activityTab && (settings.showSessionGoal || timelineOpen || sheet === "session");
   useEffect(() => {
-    if (showActivities && owner) void business.refreshActivity().catch(() => undefined);
-  }, [business, owner, sessionId, showActivities]);
+    if (!timeline) setTimelineOpen(false);
+  }, [timeline]);
+  useEffect(() => { setTimelineStale(false); }, [state.timeline]);
+  useEffect(() => {
+    if (!owner || !state.history || state.accessLost) return;
+    const activity = showActivities && !activityTab && !timelineOpen;
+    if (!observeTimeline && !activity) return;
+    let loading = false;
+    let disposed = false;
+    const refreshPanels = async () => {
+      if (disposed || loading || !current() || AppState.currentState !== "active") return;
+      loading = true;
+      const previous = business.getSnapshot().timeline;
+      const [result] = await Promise.allSettled([observeTimeline && business.refreshTimeline(), activity && business.refreshActivity()]);
+      if (!disposed && current() && result.status === "rejected" && previous === business.getSnapshot().timeline) setTimelineStale(true);
+      loading = false;
+    };
+    void refreshPanels();
+    const interval = setInterval(refreshPanels, activeTurn || liveActivity || timelineOpen ? 5000 : 30000);
+    const listener = AppState.addEventListener("change", next => { if (next === "active") void refreshPanels(); });
+    return () => { disposed = true; clearInterval(interval); listener.remove(); };
+  }, [business, owner, sessionId, !!state.history, state.accessLost, activeTurn, liveActivity, observeTimeline, showActivities, activityTab, timelineOpen]);
+  useEffect(() => {
+    if (!canReadTeam || sheet !== "session" || !owner) return;
+    let disposed = false;
+    setTeamRead({ loading: true });
+    void business.loadTeam().then(() => {
+      if (!disposed && current()) setTeamRead({});
+    }).catch(() => {
+      if (!disposed && current()) setTeamRead({ error: "读取失败，点按重试" });
+    });
+    return () => { disposed = true; };
+  }, [business, sessionId, owner, canReadTeam, sheet]);
   const prompt = composerPrompt(draft.text, draft.skill);
   const compactDraft = draft.text.trim() === "/compact" && canListCommands && draft.skill === undefined && draft.attachments.length === 0;
   const canSend = canWrite && draftReady && (!compactDraft || (!commandUnavailable && !pendingCompaction && !activeTurn)) && prompt.length <= DRAFT_LIMIT &&
@@ -526,8 +558,9 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   useEffect(() => {
     setExportPreview(null);
     setExportNotice("");
-    setJobDetail(null);
-    setSubagentDetail(null);
+    setActivityTab(null);
+    setTimelineOpen(false);
+    setTimelineStale(false);
     imagePreviewAbort.current?.abort();
     imagePreviewAbort.current = null;
     setImagePreview(null);
@@ -828,15 +861,6 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       return next;
     });
   };
-  const clearJobOutput = () => {
-    jobDetailVersion.current += 1;
-    jobDetailRef.current = null;
-    setJobDetail(null);
-  };
-  const clearActivitySelection = () => {
-    setExpandedActivity(null);
-    clearJobOutput();
-  };
   const popSheet = () => {
     Keyboard.dismiss();
     setNotice("");
@@ -844,11 +868,6 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       fileAttempt.current = null;
       setFileStatus(null);
       business.closeFile();
-    } else if (sheetOpenRef.current === "activity") {
-      clearActivitySelection();
-    } else if (sheetOpenRef.current === "subagent-history") {
-      subagentVersion.current += 1;
-      setSubagentDetail(null);
     }
     updateSheetStack((previous) => previous.slice(0, -1));
   };
@@ -860,173 +879,14 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       setFileStatus(null);
       business.closeFile();
     }
-    clearActivitySelection();
-    subagentVersion.current += 1;
-    setSubagentDetail(null);
     sheetOpenRef.current = null;
     updateSheetStack(() => []);
   };
-  const refreshActivity = () => run(async () => { await business.refreshActivity(); }, "暂时无法读取子代理与后台任务");
-  const openActivitySheet = (fromDetails = false) => {
-    if (fromDetails) pushSheet("activity");
-    else openSheet("activity");
-    refreshActivity();
-  };
-  const loadJobOutput = (job: SessionJob, fromStart = false) => {
-    if (!current() || !canReadJobOutput) return;
-    const version = ++jobDetailVersion.current;
-    const existing = jobDetailRef.current;
-    const isSameJob = existing?.job.id === job.id;
-    const from = fromStart ? 0 : (isSameJob ? existing.buffer?.next ?? 0 : 0);
-    setJobDetail((previous) => ({
-      job: previous?.job.id === job.id ? previous.job : job,
-      buffer: fromStart || previous?.job.id !== job.id ? null : previous.buffer,
-      loading: true,
-      autoRefresh: previous?.job.id === job.id ? previous.autoRefresh : isLiveJob(job.status),
-    }));
-    void business.readJobOutput(job.id, { from }).then((response) => {
-      if (!current() || version !== jobDetailVersion.current) return;
-      setJobDetail((previous) => {
-        const prevBuffer = !fromStart && previous?.job.id === response.job.id ? previous.buffer : null;
-        const buffer = appendJobOutput(prevBuffer, response);
-        return {
-          job: response.job,
-          buffer,
-          loading: false,
-          autoRefresh: isLiveJob(response.job.status) && (previous?.autoRefresh ?? false),
-        };
-      });
-    }).catch((error: unknown) => {
-      if (!current() || version !== jobDetailVersion.current) return;
-      setJobDetail((previous) => previous ? {
-        ...previous,
-        loading: false,
-        autoRefresh: false,
-        error: failureLabel(error, "无法读取后台任务输出"),
-      } : null);
-    });
-  };
-  const selectActivity = (next: ActivitySelection) => {
-    const collapse = expandedActivity?.kind === next.kind && expandedActivity.id === next.id;
-    clearJobOutput();
-    setExpandedActivity(collapse ? null : next);
-    if (!collapse && next.kind === "job") {
-      const job = state.activity?.jobs.find((item) => item.id === next.id);
-      if (job) loadJobOutput(job, true);
-    }
-  };
-  const openJobOutput = (job: SessionJob) => {
-    pushSheet("job-output");
-    const details = jobDetailRef.current;
-    if (details?.job.id !== job.id || details.error) loadJobOutput(job, details?.job.id !== job.id);
-  };
-  const stopJob = (job: SessionJob) => run(async () => {
-    const latest = business.getSnapshot().activity?.jobs.find((item) => item.id === job.id);
-    if (latest?.status !== "running") return;
-    await business.killJob(job.id);
-    if (!current()) return;
-    const refreshed = await business.refreshActivity().catch(() => null);
-    if (!current()) return;
-    const openDetails = jobDetailRef.current;
-    if (openDetails?.job.id === job.id) {
-      loadJobOutput(refreshed?.jobs.find((item) => item.id === job.id) ?? openDetails.job);
-    }
-    return "已请求停止任务";
-  }, "暂时无法停止任务");
-  const observingJob = sheet === "job-output" || (sheet === "activity" && expandedActivity?.kind === "job" &&
-    state.activity?.jobs.some((job) => job.id === expandedActivity.id));
-  useEffect(() => {
-    if (!observingJob || !canReadJobOutput || !jobDetail?.autoRefresh || !isLiveJob(jobDetail.job.status)) return;
-    const observedSheet = sheet;
-    const observedId = jobDetail.job.id;
-    const timer = setInterval(() => {
-      const latest = jobDetailRef.current;
-      if (!current() || action.current || sheetOpenRef.current !== observedSheet || latest?.job.id !== observedId || !latest.autoRefresh ||
-        latest.loading || !isLiveJob(latest.job.status) || AppState.currentState !== "active") return;
-      loadJobOutput(latest.job);
-    }, 2500);
-    return () => clearInterval(timer);
-  }, [sheet, observingJob, canReadJobOutput, jobDetail?.autoRefresh, jobDetail?.job.id, jobDetail?.job.status]);
-  const observingLiveOutput = observingJob && canReadJobOutput && jobDetail?.autoRefresh && isLiveJob(jobDetail.job.status);
-  const hasLiveActivity = state.activity?.jobs.some((job) => isLiveJob(job.status)) === true ||
-    state.activity?.subagents.some((agent) => agent.activity === "running") === true;
-  useEffect(() => {
-    if (sheet !== "activity" || !canReadActivities || !hasLiveActivity || observingLiveOutput) return;
-    let loading = false;
-    const timer = setInterval(() => {
-      if (loading || action.current || !current() || sheetOpenRef.current !== "activity" || AppState.currentState !== "active") return;
-      loading = true;
-      void business.refreshActivity().catch(() => undefined).finally(() => { loading = false; });
-    }, 5000);
-    return () => clearInterval(timer);
-  }, [business, owner, sessionId, sheet, canReadActivities, hasLiveActivity, observingLiveOutput]);
-  const openSubagentHistory = (subagent: SessionSubagent) => {
-    if (!current() || !state.caps.includes("session/activity/history")) return;
-    const version = ++subagentVersion.current;
-    pushSheet("subagent-history");
-    setSubagentDetail({
-      subagent,
-      records: [],
-      cursor: null,
-      hasMore: false,
-      truncated: false,
-      loading: true,
-      loadingOlder: false,
-    });
-    void business.loadSubagentHistory(subagent.id).then((page) => {
-      if (!current() || version !== subagentVersion.current) return;
-      setSubagentDetail({
-        subagent,
-        records: page.records,
-        cursor: page.cursor,
-        hasMore: page.hasMore,
-        truncated: page.truncated,
-        loading: false,
-        loadingOlder: false,
-      });
-    }).catch((error: unknown) => {
-      if (!current() || version !== subagentVersion.current) return;
-      setSubagentDetail((previous) => previous ? {
-        ...previous,
-        loading: false,
-        error: failureLabel(error, "无法读取子代理记录"),
-      } : null);
-    });
-  };
-  const loadOlderSubagentHistory = () => {
-    const activeDetail = subagentDetailRef.current;
-    if (!current() || !activeDetail || activeDetail.cursor === null || !activeDetail.hasMore || activeDetail.loadingOlder || activeDetail.loading) {
-      return;
-    }
-    const beforeSeq = oldestRecordSeq(activeDetail.records);
-    if (beforeSeq === undefined) return;
-    const version = ++subagentVersion.current;
-    setSubagentDetail((previous) => previous ? { ...previous, loadingOlder: true, error: undefined } : null);
-    void business.loadSubagentHistory(activeDetail.subagent.id, {
-      throughSeq: activeDetail.cursor,
-      beforeSeq,
-    }).then((page) => {
-      if (!current() || version !== subagentVersion.current) return;
-      setSubagentDetail((previous) => {
-        if (!previous || previous.subagent.id !== page.childSessionId) return previous;
-        const existingSeqs = new Set(previous.records.map((item) => item.event.seq));
-        const older = page.records.filter((item) => !existingSeqs.has(item.event.seq));
-        return {
-          ...previous,
-          records: [...older, ...previous.records],
-          hasMore: page.hasMore,
-          truncated: previous.truncated || page.truncated,
-          loadingOlder: false,
-        };
-      });
-    }).catch((error: unknown) => {
-      if (!current() || version !== subagentVersion.current) return;
-      setSubagentDetail((previous) => previous ? {
-        ...previous,
-        loadingOlder: false,
-        error: failureLabel(error, "未能加载更早的子代理记录"),
-      } : null);
-    });
+  const openPanel = (target: ActivityTab | "timeline") => {
+    speechRef.current?.cancel();
+    closeSheet();
+    if (target === "timeline") setTimelineOpen(true);
+    else setActivityTab(target);
   };
   const closeImagePreview = () => {
     imagePreviewAbort.current?.abort();
@@ -1411,8 +1271,6 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const todoProgress = todoCount > 0 ? `${todosComplete}/${todoCount}` : undefined;
   const planSummary = currentGoal ? [planStatus, todoProgress].filter(Boolean).join(" · ") :
     todoProgress ? `${todoProgress} 已完成` : "";
-  const runningActivities = state.activity === null ? null : state.activity.subagents.filter((agent) => agent.activity === "running").length +
-    state.activity.jobs.filter((job) => isLiveJob(job.status)).length;
   const planEditor = editingPlan && <View style={{ padding: metrics.space.sm, gap: metrics.space.xs }}>
     <TextInput accessibilityLabel="编辑计划" multiline editable={!busy} value={editingPlan.text} maxLength={GOAL_MAX_OBJECTIVE_CHARS}
       onChangeText={(value) => setGoalDraft({ ...editingPlan, text: value })} style={[input, { minHeight: 44, maxHeight: 120 }]} />
@@ -1431,38 +1289,59 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     </ComposerIconButton>}
     <ComposerIconButton label="删除计划" disabled={busy} onPress={() => confirmPlanDeletion(planRef)}><SessionActionIcon kind="delete" /></ComposerIconButton>
   </>;
-  const showPlan = settings.showSessionGoal && hasPlan;
-  const activitySummary = runningActivities === null ? "" : runningActivities > 0 ? `${runningActivities} 项运行中` : "暂无运行中";
-  const progressRow = (kind: "plan" | "activity", divided?: "top" | "left") => {
-    const plan = kind === "plan";
-    const summary = plan ? [planSummary, !resumePlan && currentGoal?.phase !== "complete" && currentStep].filter(Boolean).join(" · ") : activitySummary;
-    return <Pressable accessibilityRole="button"
-      accessibilityLabel={plan ? [`查看${planTitle}`, summary].filter(Boolean).join("，") : ["子代理与后台任务", summary].filter(Boolean).join("，")}
-      onPress={plan ? () => openSheet("plan") : () => openActivitySheet()}
-      style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 44, flexDirection: "row", alignItems: "center",
-        gap: metrics.space.sm, paddingHorizontal: metrics.space.md,
-        borderTopWidth: divided === "top" ? 1 : 0, borderLeftWidth: divided === "left" ? 1 : 0, borderColor: colors.hairline,
+  const showPlan = settings.showSessionGoal && (hasPlan || !!timeline);
+  const activityButton = (tab: ActivityTab, label: string, count: number | undefined, active: number) => (
+    <Pressable accessibilityRole="button" accessibilityLabel={count === undefined ? label : `${label} ${count}，${active} 项运行中`}
+      onPress={() => openPanel(tab)} style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 44, flexDirection: "row",
+        alignItems: "center", justifyContent: "center", gap: metrics.space.xs, paddingHorizontal: metrics.space.sm,
+        borderLeftWidth: tab === "jobs" ? StyleSheet.hairlineWidth : 0, borderColor: colors.hairline,
         backgroundColor: pressed ? colors.bgPill : "transparent" })}>
-      <SessionActionIcon kind={plan ? "goal" : "activity"} />
-      <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600", flexShrink: 1 })}>{plan ? planTitle : "子代理与后台任务"}</Text>
-      {summary ? <Text numberOfLines={1} style={text(fonts.tiny, { color: plan && paused ? colors.warn : colors.textSecondary, flex: 1, textAlign: "right" })}>{summary}</Text> : <View style={{ flex: 1 }} />}
+      {!active && <SessionActionIcon kind={tab === "agents" ? "activity" : "terminal"} />}
+      <Text numberOfLines={1} style={text(fonts.small, { weight: "600", color: colors.text, flexShrink: 1 })}>{label}{count === undefined ? "" : ` ${count}${state.activity?.truncated ? "+" : ""}`}</Text>
+      {!!active && <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.mentionInk })}>{active} 运行</Text>}
       <ChevronRightIcon color={colors.textSecondary} />
-      {plan && todoCount > 0 && <View style={{ position: "absolute", left: metrics.space.md, right: metrics.space.md, bottom: 1 }}>
+    </Pressable>
+  );
+  const percent = summary ? Math.floor(summary.progress * 100) : 0;
+  const progressCard = (direction: "column" | "row", plan: boolean, activity: boolean, fill = false) => (plan || activity) ? <Card style={{ ...cardGroup, ...(fill ? { flex: 1 } : null), flexDirection: direction }}>
+    {plan && (summary ? <Pressable accessibilityRole="button" accessibilityLabel={`查看时间线，${summary.title}，${percent}%`}
+      onPress={() => openPanel("timeline")} style={({ pressed }) => ({ ...(direction === "row" && { flex: 1 }), minWidth: 0, minHeight: 52,
+        paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.sm, gap: metrics.space.xs, backgroundColor: pressed ? colors.bgPill : "transparent" })}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
+        <ClockIcon size={16} color={colors.mentionInk} />
+        <Text numberOfLines={1} style={text(fonts.small, { flex: 1, color: timelineStale ? colors.warn : colors.text, weight: "600" })}>{timelineStale ? `待刷新 · ${summary.title}` : summary.title}</Text>
+        <Text style={text(fonts.small, { color: colors.mentionInk, weight: "600" })}>{percent}%</Text>
+        <ChevronRightIcon color={colors.textSecondary} />
+      </View>
+      <View style={{ height: 5, backgroundColor: colors.border, borderRadius: 3 }}>
+        <View style={{ height: 5, width: `${summary.progress * 100}%`, borderRadius: 3, backgroundColor: colors.mentionInk }} />
+      </View>
+    </Pressable> : <Pressable accessibilityRole="button" onPress={() => openSheet("plan")}
+      style={({ pressed }) => ({ ...(direction === "row" && { flex: 1 }), minWidth: 0, minHeight: 44, flexDirection: "row", alignItems: "center",
+        gap: metrics.space.sm, paddingHorizontal: metrics.space.md, backgroundColor: pressed ? colors.bgPill : "transparent" })}>
+      <SessionActionIcon kind="goal" />
+      <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>{planTitle}</Text>
+      <Text numberOfLines={1} style={text(fonts.tiny, { color: paused ? colors.warn : colors.textSecondary, flex: 1, textAlign: "right" })}>
+        {[planSummary, !resumePlan && currentGoal?.phase !== "complete" && currentStep].filter(Boolean).join(" · ")}
+      </Text>
+      <ChevronRightIcon color={colors.textSecondary} />
+      {todoCount > 0 && <View style={{ position: "absolute", left: metrics.space.md, right: metrics.space.md, bottom: 1 }}>
         <TodoMeter completed={todosComplete} total={todoCount} />
       </View>}
-    </Pressable>;
-  };
-  const progressCard = (direction: "column" | "row", plan: boolean, activity: boolean, fill = false) => (plan || activity) ? <Card style={{ ...cardGroup, ...(fill ? { flex: 1 } : null), flexDirection: direction }}>
-    {plan && progressRow("plan")}
-    {activity && progressRow("activity", plan ? (direction === "row" ? "left" : "top") : undefined)}
+    </Pressable>)}
+    {activity && <View style={{ flexDirection: "row", ...(direction === "row" && { flex: 1.35 }), borderColor: colors.hairline,
+      borderTopWidth: plan && direction === "column" ? StyleSheet.hairlineWidth : 0, borderLeftWidth: plan && direction === "row" ? StyleSheet.hairlineWidth : 0 }}>
+      {activityButton("agents", "子代理", state.activity?.subagents.length, runningAgents)}
+      {activityButton("jobs", "后台任务", state.activity?.jobs.length, runningJobs)}
+    </View>}
   </Card> : null;
   const sessionPanels = (showPlan || showActivities) ? <View style={{ marginHorizontal: metrics.space.lg, marginTop: metrics.space.xs }}>
     {progressCard("column", showPlan, showActivities)}
   </View> : null;
   const landscapePlan = showPlan;
-  const landscapeActivity = showActivities && (runningActivities ?? 0) > 0;
+  const landscapeActivity = showActivities && liveActivity;
   const landscapeProgress = landscapePlan || landscapeActivity;
-  const progressRecall = [landscapePlan ? planTitle : "", landscapeActivity ? "子代理" : ""].filter(Boolean).join(" · ");
+  const progressRecall = [landscapePlan ? (timeline ? "时间线" : planTitle) : "", landscapeActivity ? "会话活动" : ""].filter(Boolean).join(" · ");
   const landscapePanels = frame.landscape && !keyboardOpen && landscapeProgress && !landscapeProgressCollapsed ? <View style={{ marginHorizontal: metrics.space.lg, marginTop: metrics.space.xs, flexDirection: "row", alignItems: "center" }}>
     {progressCard(landscapePlan && landscapeActivity ? "row" : "column", landscapePlan, landscapeActivity, true)}
     <ComposerIconButton label="收起计划和活动" onPress={() => setLandscapeProgressCollapsed(true)}>
@@ -1502,7 +1381,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     }, "未能确认队列消息保存，请重新同步会话后核对")}
     onDelete={deleteQueued} onSendNow={(id) => run(() => updateQueue(id, { kind: "steer" }), "未能确认发送，请重新同步会话后核对")} /> : null;
   const queueDock = settings.showSessionSendQueue ? queueContent : null;
-  const planInDetails = !settings.showSessionGoal && (hasPlan || canLoadGoal);
+  const planInDetails = (!settings.showSessionGoal || !!timeline) && (hasPlan || canLoadGoal);
   const queueInDetails = !settings.showSessionSendQueue && state.caps.includes("session/projections");
   const activitiesInDetails = !settings.showSessionActivities && canReadActivities;
   let sheetBody: ReactNode = null;
@@ -1511,7 +1390,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       sheetBody = <>
         {state.chat?.metrics && <SessionStatistics value={state.chat.metrics} />}
         {button(supportsFollow ? state.following ? "重新同步会话" : "接收会话更新" : "刷新会话历史", refresh)}
-        {(state.caps.includes("file") || canDevPreview || canReadWorkspaceGitDiff || canReadWorkspaceTree || canReadModel || hasMoreActions || planInDetails || queueInDetails || activitiesInDetails) && (
+        {(state.caps.includes("file") || canDevPreview || canReadWorkspaceGitDiff || canReadWorkspaceTree || canReadModel || hasMoreActions || canReadTeam || timeline || planInDetails || queueInDetails || activitiesInDetails) && (
           <Card style={cardGroup}>
             {canDevPreview && (
               <SheetRow
@@ -1541,9 +1420,14 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
               pushSheet("files");
               if (business.getSnapshot().files === null) refreshFiles();
             }} />}
-            {(planInDetails || (frame.landscape && showPlan)) && menu(planTitle, "plan", planSummary || undefined)}
+            {canReadTimeline && timelineStale && !timeline && <SheetRow title="时间线" note="读取失败，点按重试" onPress={() => run(async () => {
+              await business.refreshTimeline();
+            }, "暂时无法读取时间线")} />}
+            {timeline && (!showPlan || frame.landscape) && <SheetRow title="时间线" note={summary?.title ?? ""} onPress={() => openPanel("timeline")}
+              trailing={<ChevronRightIcon color={colors.textSecondary} />} />}
+            {(planInDetails || (!timeline && frame.landscape && showPlan)) && menu(planTitle, "plan", planSummary || undefined)}
             {queueInDetails && menu("发送队列", "queue", queue && queueStripSummary(queue, 0, { online: true, supported: true }))}
-            {(activitiesInDetails || (frame.landscape && showActivities)) && <SheetRow title="子代理与后台任务" onPress={() => openActivitySheet(true)}
+            {(activitiesInDetails || (frame.landscape && showActivities)) && <SheetRow title="子代理与后台任务" onPress={() => openPanel("agents")}
               trailing={<ChevronRightIcon color={colors.textSecondary} />} />}
             {canReadModel && <SheetRow
               title="权限预设"
@@ -1552,6 +1436,23 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
               onPress={() => openPermission(true)}
               trailing={<ChevronRightIcon color={colors.textSecondary} />}
             />}
+            {canReadTeam && (teamRead.error ? <SheetRow title="Agent Team" note={teamRead.error} onPress={() => run(async () => {
+              await business.loadTeam();
+              setTeamRead({});
+            })} /> : <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md, padding: metrics.space.md }}>
+              <View style={{ flex: 1 }}>
+                <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>Agent Team</Text>
+                <Text style={muted}>{teamRead.loading ? "读取中…" : "使用共享任务板协作，关闭后保留任务和子代理"}</Text>
+              </View>
+              {team && !teamRead.loading && <Switch accessibilityLabel="Agent Team" value={team.enabled}
+                disabled={busy || !state.caps.includes("session/team/update")} onValueChange={enabled => run(async () => {
+                  try { await business.setTeamEnabled(enabled); }
+                  catch (error) {
+                    if (current()) await business.loadTeam().catch(() => { if (current()) setTeamRead({ error: "读取失败，点按重试" }); });
+                    throw error;
+                  }
+                }, "设置结果未确认，请重新核对")} />}
+            </View>)}
             {canReadModel && <SheetRow
               title="Agent 预设"
               note={presetOptionLabel(currentPreset, presetOptions)}
@@ -1595,48 +1496,6 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         {state.chat !== null && <ActionButton label="刷新发送队列" size="sm" disabled={busy}
           onPress={() => run(() => business.refreshProjections(), "暂时无法刷新发送队列")} />}
       </>;
-      break;
-    case "activity":
-      sheetBody = canReadActivities ? <SessionActivityList activity={state.activity} selection={expandedActivity}
-        output={expandedActivity?.kind === "job" && jobDetail?.job.id === expandedActivity.id ? jobDetail : null}
-        canReadOutput={canReadJobOutput} canReadHistory={state.caps.includes("session/activity/history")} canStop={canStopJob}
-        busy={busy} onSelect={selectActivity} onOutput={openJobOutput} onHistory={openSubagentHistory} onStop={stopJob} /> : null;
-      break;
-    case "job-output":
-      sheetBody = jobDetail && (
-        <JobOutputView
-          job={jobDetail.job}
-          buffer={jobDetail.buffer}
-          loading={jobDetail.loading}
-          error={jobDetail.error}
-          busy={busy}
-          canKill={canStopJob && state.activity?.jobs.some((job) => job.id === jobDetail.job.id && job.status === "running") === true}
-          autoRefresh={jobDetail.autoRefresh}
-          onToggleAutoRefresh={() => setJobDetail((previous) => previous ? { ...previous, autoRefresh: !previous.autoRefresh } : null)}
-          onRefresh={(fromStart = false) => {
-            if (jobDetailRef.current) loadJobOutput(jobDetailRef.current.job, fromStart);
-          }}
-          onCopyText={copyText}
-          onKill={() => stopJob(jobDetail.job)}
-        />
-      );
-      break;
-    case "subagent-history":
-      sheetBody = subagentDetail && (
-        <SubagentHistoryView
-          subagent={subagentDetail.subagent}
-          records={subagentDetail.records}
-          cursor={subagentDetail.cursor}
-          hasMore={subagentDetail.hasMore}
-          truncated={subagentDetail.truncated}
-          loading={subagentDetail.loading}
-          loadingOlder={subagentDetail.loadingOlder}
-          error={subagentDetail.error}
-          onRefresh={() => openSubagentHistory(subagentDetail.subagent)}
-          onLoadOlder={loadOlderSubagentHistory}
-          onCopyText={copyText}
-        />
-      );
       break;
     case "send-options":
       sheetBody = <Card style={cardGroup}>
@@ -1988,7 +1847,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         <Text style={text(fonts.large, { color: colors.textSecondary, weight: "600" })}>⋯</Text>
       </ComposerIconButton>
     </View>
-    {!frame.landscape && sessionPanels}
+    {!frame.landscape && !keyboardOpen && sessionPanels}
     <View style={{ flex: 1, flexDirection: "row", minHeight: 0, ...(frame.landscape && landscapeSide) }}>
     {frame.wide ? <WideSessionColumn state={state} busy={busy} onOpen={(id) => {
       if (id === sessionId || busy) return;
@@ -2119,14 +1978,17 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     </KeyboardViewport>
     </View>
     {detailOpen && sheet !== null && isLandscapeDetailSheet(sheet) ? <ChatDetailPanel title={sheet === "plan" ? planTitle : sheetTitles[sheet]} onClose={closeSheet}
-      onBack={sheetStack.length > 1 ? popSheet : undefined}
-      headerAction={sheet === "activity" && canReadActivities ? <ComposerIconButton label="刷新活动" disabled={busy} onPress={refreshActivity}>
-        <RefreshIcon color={colors.textSecondary} />
-      </ComposerIconButton> : undefined}>
+      onBack={sheetStack.length > 1 ? popSheet : undefined}>
       {sheetBody}
       {showNotice(busy ? "操作提交中…" : notice)}
     </ChatDetailPanel> : null}
     </View>
+    <SessionActivityScreen business={business} state={state} sessionId={sessionId} title={title} tab={activityTab}
+      onClose={() => setActivityTab(null)} onCopyText={copyText} />
+    {timelineOpen && timeline && !state.accessLost && <TimelineModal
+      view={timelineStale ? { ...timeline, error: "上次刷新失败，正在显示之前的进度。请刷新后再操作。" } : timeline} onClose={() => setTimelineOpen(false)}
+      onRefresh={async () => { await business.refreshTimeline(); }}
+      {...(state.caps.includes("session/timeline/update") && { onEdit: async (edit) => { await business.updateTimeline(edit); } })} />}
     {sheet === "model" && <SessionModelPicker visible onClose={closeSheet} bottomInset={insets.bottom}
       models={modelView?.catalog?.models ?? []} {...(currentModel && { current: currentModel })}
       loading={modelRead.loading ?? false} saving={modelSaving} {...(modelRead.error && { error: modelRead.error })}
@@ -2165,10 +2027,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       <CodexSheet visible onClose={closeSheet} onBack={sheetStack.length > 1 ? popSheet : undefined}
         title={sheet === "plan" ? planTitle : sheetTitles[sheet]} bottomInset={insets.bottom}
         placement={landscapeDetail ? "end" : "bottom"}
-        headerAction={sheet === "activity" && canReadActivities ? <ComposerIconButton label="刷新活动" disabled={busy} onPress={refreshActivity}>
-          <RefreshIcon color={colors.textSecondary} />
-        </ComposerIconButton> : undefined}
-        avoidKeyboard={sheet === "plan" || sheet === "queue" || sheet === "activity"}>
+        avoidKeyboard={sheet === "plan" || sheet === "queue"}>
         <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.sm }}>
           {sheetBody}
           {showNotice(busy ? "操作提交中…" : notice)}

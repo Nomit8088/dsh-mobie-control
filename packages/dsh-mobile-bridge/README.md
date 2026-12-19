@@ -1,5 +1,7 @@
 # DSH Mobile Bridge
 
+[工作台会话协作](../../docs/bridge/development.md#工作台会话协作)按宿主能力向独占实例所有者开放时间线、Agent Team 设置和可接续子代理消息。共享实例沿用原有活动权限。
+
 [主机资源互斥](../../docs/bridge/development.md)提供独立验证入口，生产执行路径未启用。
 
 状态：当前维护。`@dsh-mobile/bridge` 是加载到电脑 DSH 的 Cordis 插件。源码版本为 `0.2.0`，发布与 tag 规则见[独立发布](../../docs/releases.md)。仅面向 DSH `0.3.0-rc.4` 和 Node.js `^24.22.3 || >=26.13.1`，原历史域 provider 要求同版 JSONL 后端，宿主服务的可用范围以实际协商和[宿主实现事实](../../docs/shared/implementation-facts.md)为准。

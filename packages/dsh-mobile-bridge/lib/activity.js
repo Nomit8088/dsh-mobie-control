@@ -1,11 +1,12 @@
 /**
- * Read-only activity adapters verified against installed DSH declarations:
- * dsh-subagent SubagentRuntime.listDescendants, dsh-jobs JobRegistry
+ * Activity adapters verified against installed DSH declarations:
+ * dsh-subagent SubagentRuntime.listDescendants/prompt, dsh-jobs JobRegistry
  * list/get/readAt/kill, dsh-api-session-controller page/follow subagent address.
- * Never resolveAgent, resume a child, consume jobs.read, or retain a follow.
+ * Only an explicit user prompt may wake a child. Reads never activate Agents,
+ * consume jobs.read, or retain a follow.
  */
 import { Buffer } from "node:buffer";
-import { BridgeError, DEFAULT_LIMITS } from "@dsh-mobile/protocol";
+import { BridgeError, DEFAULT_LIMITS, isSessionActivitySendArgs, isSessionActivitySendValue } from "@dsh-mobile/protocol";
 import { fitSnapshotToBudget, mapUpstreamError } from "./sessions.js";
 const MAX_ROWS = 128;
 const MAX_OUTPUT_BYTES = 64 * 1024;
@@ -52,6 +53,7 @@ export class ActivityService {
         const value = this.service("subagents");
         return typeof value?.listDescendants === "function" ? value : undefined;
     }
+    get canSendSubagent() { return typeof this.subagents()?.prompt === "function"; }
     jobs() {
         const value = this.service("jobs");
         return typeof value?.list === "function" && typeof value?.get === "function" ? value : undefined;
@@ -73,19 +75,20 @@ export class ActivityService {
             throw mapUpstreamError(error);
         }
     }
-    async descendants(sessionId) {
-        const subagents = this.subagents();
+    async catalog(sessionId, subagents = this.subagents(), signal = this.signal()) {
         if (subagents === undefined)
             throw new BridgeError("activity/unavailable");
-        let rows;
         try {
-            rows = await subagents.listDescendants(sessionId, this.signal());
+            return await subagents.listDescendants(sessionId, signal);
         }
         catch (error) {
             if (unavailable(error))
                 throw new BridgeError("activity/unavailable");
             throw mapUpstreamError(error);
         }
+    }
+    async descendants(sessionId) {
+        const rows = await this.catalog(sessionId);
         return rows.flatMap((row) => {
             if (typeof row.id !== "string" || typeof row.parentId !== "string" || !integer(row.depth) || row.depth === 0)
                 return [];
@@ -212,6 +215,60 @@ export class ActivityService {
             throw new BridgeError("activity/history-unavailable", "snapshot has no valid cursor");
         const fitted = fitSnapshotToBudget("activity", { cursor, records: [...records], hasMore, projections: {} }, this.budget);
         return { sessionId: args.sessionId, childSessionId: args.childSessionId, cursor, records: fitted.records, hasMore: fitted.hasMore, truncated: fitted.records.length < records.length || fitted.records.some((record) => record.truncated === true) };
+    }
+    async sendSubagent(args, authorize, canRead, connectionSignal) {
+        if (!isSessionActivitySendArgs(args))
+            throw new BridgeError("protocol/args-invalid");
+        const { sessionId, childSessionId, operationId, text } = args;
+        authorize();
+        const subagents = this.subagents();
+        if (typeof subagents?.prompt !== "function")
+            throw new BridgeError("activity/unavailable");
+        const signal = AbortSignal.any([connectionSignal, this.signal()]);
+        signal.throwIfAborted();
+        // A prompt addresses the child directly. Check the entire path against a fresh
+        // catalog, including hidden intermediates, before passing that id to the host.
+        const rows = await this.catalog(sessionId, subagents, signal);
+        authorize();
+        const catalog = new Map();
+        for (const row of rows) {
+            if (typeof row?.id === "string")
+                catalog.set(row.id, catalog.has(row.id) ? null : row);
+        }
+        let id = childSessionId;
+        const target = catalog.get(id);
+        if (target?.mode !== "continuable" || !integer(target.depth) || !target.depth || target.depth > rows.length)
+            throw new BridgeError("activity/not-owned");
+        for (let depth = target.depth; depth > 0; depth--) {
+            const row = catalog.get(id);
+            if (row?.kind !== "child" || row.depth !== depth || typeof row.parentId !== "string" || id === sessionId || !canRead(id)
+                || (row.mode !== "continuable" && row.mode !== "one-shot"))
+                throw new BridgeError("activity/not-owned");
+            id = row.parentId;
+        }
+        if (id !== sessionId || !canRead(sessionId))
+            throw new BridgeError("activity/not-owned");
+        authorize();
+        signal.throwIfAborted();
+        let receipt;
+        try {
+            // DSH records a human source for prompt. sendMessage is Agent-authored.
+            receipt = await subagents.prompt({ requestId: operationId, childSessionId, delivery: "steer", content: [{ type: "text", text }] }, signal);
+        }
+        catch (error) {
+            switch (object(error)?.code) {
+                case "subagent/not-resumable":
+                case "subagent/unauthorized": throw new BridgeError("activity/not-owned");
+                case "subagent/delivery-unavailable": throw new BridgeError("activity/operation-failed");
+                case "gateway/bad-request": throw new BridgeError("protocol/args-invalid");
+                default: throw new BridgeError("operation/unknown");
+            }
+        }
+        authorize();
+        const value = { sessionId, childSessionId, messageId: receipt?.messageId };
+        if (!isSessionActivitySendValue(value))
+            throw new BridgeError("operation/unknown");
+        return value;
     }
     async output(args, authorize) {
         const from = boundedInt(args.from, 0, Number.MAX_SAFE_INTEGER, true);

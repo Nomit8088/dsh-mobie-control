@@ -10,6 +10,7 @@ export * from "./goals.ts";
 export * from "./controls.ts";
 export * from "./methods.ts";
 export * from "./activity.ts";
+export * from "./timeline.ts";
 export * from "./device-control.ts";
 export * from "./notifications.ts";
 export * from "./session-attachment.ts";

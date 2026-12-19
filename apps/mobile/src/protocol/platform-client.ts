@@ -22,9 +22,11 @@ const COMPACTION_REQUEST_TIMEOUT_MS = 135_000;
 /** Shared business envelopes on an already accepted v3 connection. No dial or retry. */
 type MutatingMethod = "session/create" | "session/fork" | "session/send" | "session/stop" | "session/queue/update"
   | "session/rename" | "session/archive" | "session/unarchive" | "session/pin" | "session/unpin" | "session/reorder"
+  | "session/timeline/update" | "session/team/update" | "session/activity/send"
   | "session/goal/update" | "session/job/kill" | "approval/respond" | "question/respond" | "session/settings/update" | "command/execute";
 type ReadMethod = "host/info" | "workspace/list" | "session/list" | "session/search" | "session/history" | "session/subscribe" | "session/unsubscribe" | "session/projections" | "session/attachment" | "pending/list" | "notification/subscribe"
   | "session/goal/get" | "session/activity" | "session/activity/history" | "session/job/output" | "command/list" | "skill/list"
+  | "session/timeline/get" | "session/team/get"
   | "control/catalog" | "session/settings/get" | "session/references/list"
   | "session/turn-diff/summary" | "session/turn-diff/patch"
   | "workspace/git-diff/summary" | "workspace/git-diff/patch" | "workspace/tree" | "workspace/file/read"

@@ -7,6 +7,7 @@ import type { ScheduleMethodArgsMap, ScheduleMethodValueMap } from "./schedules.
 import type { PluginInteractionMethodArgsMap, PluginInteractionMethodValueMap } from "./plugin-interactions.ts";
 import type { DeviceControlMethodArgsMap, DeviceControlMethodValueMap } from "./device-control.ts";
 import type { SessionActivityValue, SessionActivityHistoryValue, SessionJobOutputValue, SessionJobKillValue } from "./activity.ts";
+import type { SessionActivitySendArgs, SessionActivitySendValue, SessionTeamUpdateArgs, SessionTeamValue, SessionTimelineUpdateArgs, SessionTimelineValue } from "./timeline.ts";
 import type { SessionGoalUpdateArgs, SessionGoalValue } from "./goals.ts";
 import type { HostInfo } from "./frames.ts";
 import type { NotificationSubscribeArgs, NotificationSubscribeValue } from "./notifications.ts";
@@ -311,6 +312,11 @@ export interface MethodArgsMap extends DeviceControlMethodArgsMap, ScheduleMetho
   "session/turn-diff/summary": TurnDiffArgs;
   "session/turn-diff/patch": TurnDiffPatchArgs;
   "session/activity": { sessionId: string };
+  "session/activity/send": SessionActivitySendArgs;
+  "session/timeline/get": { sessionId: string };
+  "session/timeline/update": SessionTimelineUpdateArgs;
+  "session/team/get": { sessionId: string };
+  "session/team/update": SessionTeamUpdateArgs;
   "session/activity/history": { sessionId: string; childSessionId: string; throughSeq?: number; beforeSeq?: number; maxMessages?: number };
   "session/job/output": { sessionId: string; jobId: string; from?: number; maxBytes?: number };
   "session/job/kill": { sessionId: string; jobId: string; reason?: string };
@@ -456,6 +462,11 @@ export type MethodValueMap = DeviceControlMethodValueMap & ScheduleMethodValueMa
   "notification/subscribe": NotificationSubscribeValue;
   "notification/unsubscribe": Record<string, never>;
   "session/activity": SessionActivityValue;
+  "session/activity/send": SessionActivitySendValue;
+  "session/timeline/get": SessionTimelineValue;
+  "session/timeline/update": SessionTimelineValue;
+  "session/team/get": SessionTeamValue;
+  "session/team/update": SessionTeamValue;
   "session/activity/history": SessionActivityHistoryValue;
   "session/job/output": SessionJobOutputValue;
   "session/job/kill": SessionJobKillValue;
