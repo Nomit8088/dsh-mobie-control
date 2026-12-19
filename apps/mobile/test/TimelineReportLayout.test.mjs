@@ -1,9 +1,20 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { reportLayout, reportPeriod, reportRange } from "../src/ui/codex/TimelineReportLayout.ts";
+import { reportLayout, reportOffset, reportPeriod, reportRange } from "../src/ui/codex/TimelineReportLayout.ts";
 
 const minute = 60_000;
 const report = (id, level, start, end) => ({ id, level, start: start * minute, end: end * minute });
+
+test("zoom and refresh retain the visible time even between changed report boundaries", () => {
+  const old = [{ at: 100, top: 0 }, { at: 80, top: 60 }, { at: 40, top: 180 }];
+  const next = [{ at: 120, top: 0 }, { at: 100, top: 90 }, { at: 60, top: 270 }, { at: 40, top: 360 }];
+  assert.equal(reportOffset(old, next, 0), 0);
+  assert.equal(reportOffset(old, next, 30), 135);
+  assert.equal(reportOffset(old, next, 90), 225);
+  assert.equal(reportOffset(next, old, 225), 90);
+  assert.equal(reportOffset(old, next.slice(0, 2), 150), 90);
+  assert.equal(reportOffset(old, [], 10), 0);
+});
 
 test("report columns share a descending time ruler and leave uncovered intervals blank", () => {
   const reports = Object.freeze([

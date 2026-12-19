@@ -30,7 +30,8 @@ function TimelinePage({ view, onClose, onEdit, onRefresh }: Props) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const insets = useScreenInsets();
-  const [reports, setReports] = useState(false);
+  const [tab, setTab] = useState<"tasks" | "reports">();
+  const reports = tab === "reports";
   const [selection, setSelection] = useState<string>();
   const [path, setPath] = useState<Target[]>([]);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
@@ -103,19 +104,28 @@ function TimelinePage({ view, onClose, onEdit, onRefresh }: Props) {
         <View style={{ flex: 1 }}>
           <View style={{ flex: 1 }} pointerEvents={target ? "none" : "auto"} accessibilityElementsHidden={!!target}
             importantForAccessibility={target ? "no-hide-descendants" : "auto"}>
-            <View style={[styles.tabs, { borderColor: colors.border }]}>
+            <View accessibilityRole="tablist" style={[styles.tabs, { borderColor: colors.border }]}>
               {["任务进度", "进展报告"].map((title, index) => {
                 const selected = reports === (index === 1);
                 return <Pressable key={title} accessibilityRole="tab" accessibilityState={{ selected }}
-                  onPress={() => setReports(index === 1)} style={styles.tab}>
+                  onPress={() => { if (!selected) setTab(index === 1 ? "reports" : "tasks"); }} style={styles.tab}>
                   <Text style={text(fonts.body, { color: selected ? colors.text : colors.textSecondary, weight: selected ? "600" : "400",
                     paddingVertical: 10, borderBottomWidth: 2, borderColor: selected ? colors.text : "transparent" })}>{title}</Text>
                 </Pressable>;
               })}
             </View>
-            {reports ? <TimelineReportChart view={view} onOpen={openReport} /> :
-              <TimelineTasks key={tree?.id} tree={tree} trees={view.trees} select={setSelection} model={model}
-                open={task => { if (tree) setPath([{ kind: "task", tree: tree.id, task }]); }} />}
+            {/* Keep both native scroll views measured after the first visit. */}
+            <View style={{ flex: 1 }}>
+              <View style={[StyleSheet.absoluteFill, { opacity: reports ? 0 : 1 }]} pointerEvents={reports ? "none" : "auto"}
+                accessibilityElementsHidden={reports} importantForAccessibility={reports ? "no-hide-descendants" : "auto"}>
+                <TimelineTasks key={tree?.id} tree={tree} trees={view.trees} select={setSelection} model={model}
+                  open={task => { if (tree) setPath([{ kind: "task", tree: tree.id, task }]); }} />
+              </View>
+              {tab && <View style={[StyleSheet.absoluteFill, { opacity: reports ? 1 : 0 }]} pointerEvents={reports ? "auto" : "none"}
+                accessibilityElementsHidden={!reports} importantForAccessibility={reports ? "auto" : "no-hide-descendants"}>
+                <TimelineReportChart view={view} onOpen={openReport} />
+              </View>}
+            </View>
           </View>
           {target && <View key={key} style={[StyleSheet.absoluteFill, { backgroundColor: colors.bg }]}>
             <ScrollView ref={detailScroll} keyboardShouldPersistTaps="handled" style={{ flex: 1 }} contentContainerStyle={styles.content}>

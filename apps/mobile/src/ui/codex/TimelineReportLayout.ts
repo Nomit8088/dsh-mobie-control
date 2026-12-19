@@ -2,6 +2,20 @@ import type { SessionTimelineValue, TimelineReport } from "@dsh-mobile/protocol"
 
 const MINUTE = 60_000;
 
+type Tick = { at: number; top: number };
+
+/** Map the time at the top of the viewport through both non-linear rulers. */
+export function reportOffset(before: Tick[], after: Tick[], offset: number) {
+  if (offset <= 0 || !before.length || !after.length) return 0;
+  const i = before.findLastIndex(t => t.top <= offset);
+  const a = before[i]!, b = before[i + 1];
+  const time = b ? a.at + (b.at - a.at) * (offset - a.top) / (b.top - a.top) : a.at;
+  const j = after.findLastIndex(t => t.at >= time);
+  if (j < 0) return 0;
+  const start = after[j]!, end = after[j + 1];
+  return end ? start.top + (end.top - start.top) * (start.at - time) / (start.at - end.at) : start.top;
+}
+
 export function reportPeriod(period: number | undefined, level: number): string {
   if (!period || period < MINUTE) return `第${level + 1}层`;
   if (period % (1440 * MINUTE) === 0) return `${period / (1440 * MINUTE)}天`;

@@ -6,7 +6,7 @@ import { useTheme } from "../../theme/ThemeProvider.tsx";
 import { sessionAvatarRing } from "../brand/session-avatar-status.ts";
 import { ChevronRightIcon } from "./icons.tsx";
 import { ListRow, text } from "./Primitives.tsx";
-import { reportLayout, reportPeriod, reportRange, reportTime } from "./TimelineReportLayout.ts";
+import { reportLayout, reportOffset, reportPeriod, reportRange, reportTime } from "./TimelineReportLayout.ts";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 interface ReportProps {
@@ -16,6 +16,7 @@ interface ReportProps {
 
 const tones = ["processing", "question", "thinking", "approval", "completed"] as const;
 const zoomSteps = [48, 60, 90, 135, 200];
+const chartPadding = 18;
 
 function reportTitle(report: TimelineReport) {
   return report.summary.progress[0] || (report.source === "no-activity" ? "此时段无活动" : "进展报告");
@@ -41,14 +42,12 @@ export function TimelineReportChart({ view, onOpen }: ReportProps) {
     const old = previous.current;
     previous.current = layout;
     if (old === layout || !offset) return;
-    const anchor = old.ticks.findLast(t => t.top <= offset);
-    const next = anchor && ticks.find(t => t.at === anchor.at);
-    const y = anchor && next ? next.top + offset - anchor.top : 0;
-    if (y !== offset) {
+    const y = Math.min(reportOffset(old.ticks, ticks, offset), Math.max(0, height + 2 * chartPadding - viewport));
+    if (Math.abs(y - offset) >= 0.5) {
       setOffset(y);
       scroll.current?.scrollTo({ y, animated: false });
     }
-  }, [layout, offset, ticks]);
+  }, [layout, offset, ticks, height, viewport]);
 
   const muted = text(fonts.tiny, { color: colors.textSecondary });
   const latest = ticks[0];
@@ -96,7 +95,7 @@ export function TimelineReportChart({ view, onOpen }: ReportProps) {
         </Pressable>;
       })}
     </View>
-    <ScrollView ref={scroll} style={{ flex: 1 }} contentContainerStyle={{ paddingVertical: 18 }}
+    <ScrollView ref={scroll} style={{ flex: 1 }} contentContainerStyle={{ paddingVertical: chartPadding }}
       scrollEventThrottle={64} onScroll={e => setOffset(Math.max(0, e.nativeEvent.contentOffset.y))}
       onLayout={e => { if (e.nativeEvent.layout.height > 0) setViewport(e.nativeEvent.layout.height); }}>
       <View style={{ height, flexDirection: "row", paddingLeft: ruler }}>
