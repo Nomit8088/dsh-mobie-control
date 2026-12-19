@@ -1,5 +1,6 @@
 import type { DeliverableTarget, ImageMediaType } from "@dsh-mobile/protocol";
 import type { DraftAttachment } from "../../attachments/types.ts";
+import type { ChatQuote } from "../../chat/quote-cards.ts";
 import type { ChatAttachmentView } from "../../contracts/chat.ts";
 import type { PlatformBusinessState, PlatformBusinessStore } from "../../store/platform-business.ts";
 
@@ -7,7 +8,7 @@ export const DRAFT_LIMIT = 4000;
 
 export type Pending = PlatformBusinessState["pending"][number];
 export type RunAction = (action: () => Promise<string | void>, fallback?: string) => void;
-export type Draft = { text: string; attachments: DraftAttachment[]; skill?: string | undefined };
+export type Draft = { text: string; quotes?: ChatQuote[]; attachments: DraftAttachment[]; skill?: string | undefined };
 export type BasicSheet = "session" | "more" | "plan" | "queue" | "fork" | "plugins" | "files" | "preview" | "attachments" | "tool" | "reasoning" | "send-options" | "workspace-tree" | "dev-preview";
 export type Sheet = BasicSheet | "commands" | "model" | "permission" | "preset";
 export type ModelView = Awaited<ReturnType<PlatformBusinessStore["loadSessionModel"]>>;

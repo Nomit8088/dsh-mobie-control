@@ -179,6 +179,14 @@ App 版本源为包版本、Expo 版本及 `APP_VERSION_FALLBACK`。每次发布
 
 奶龙、Gemini、Grok 和呆猫使用定稿的 256 × 256 PNG，底图、表情与配件分别放在[角色资源目录](../../apps/mobile/assets/bot-avatars)、[表情目录](../../apps/mobile/assets/bot-avatar-expressions)与[配件目录](../../apps/mobile/assets/bot-avatar-accessories)。[头像组件](../../apps/mobile/src/ui/brand/AvatarPortrait.tsx)按同一坐标叠画底图、局部表情和配件，并对整组应用动作。替换素材时保留各层的透明留白和对齐关系。修改预设取值时同步检查[共用头像契约](../../packages/mobile-protocol/src/bot-contracts.ts)和[升级兼容](../shared/compatibility.md#宿主能力与可选扩展)。
 
+## 聊天阅读与引用
+
+[引用编解码](../../apps/mobile/src/chat/quote-cards.ts)按行转义引文，保留首行技能，发送前按编码后的总长度校验。只有格式能完整往返的用户消息才显示卡片。来源标签仅供阅读，不能作为身份、授权或命令依据。[工作台复制](../../apps/mobile/src/chat/answer-copy.ts)按用户消息、回合坐标和分叉点分组，只取落盘的助手正文。长按另取当时的正文快照。[选词弹层](../../apps/mobile/src/ui/codex/ParagraphActions.tsx)只接受本机文本的 UTF-16 选区位置。
+
+[字号缩放](../../apps/mobile/src/ui/codex/ChatZoom.tsx)在消息列表内叠加外观字号，松手保存比例。主会话和个人 Bot 倒序列表以偏移零为最新，子代理正序列表以距底距离判断，均容许 1 个布局单位的误差。验收时在上翻、流式增量、回到底部及横屏切换时检查阅读位置。
+
+[离线图表](../../apps/mobile/src/preview/viewer/diagram.ts)按需在隔离的 Worker 中运行 `beautiful-mermaid`，5 秒超时。源码最多 16000 个 UTF-16 单元，支持常见流程、时序、类、状态、实体关系及 XY 图语法。生成的 SVG 只作为图片加载。修改后运行 `pnpm --filter @dsh-mobile/mobile build:preview`，同步生成文件，并设置 `CHROME_PATH` 后运行 `pnpm --filter @dsh-mobile/mobile test:preview:browser`。
+
 ## 私聊回复与阅读定位
 
 - **私聊回复计划**已接入[聊天屏](../../apps/mobile/src/screens/BotChatScreen.tsx)的 `PRIVATE_REPLY_GROUPS` 开关。开发态默认开启，正式构建默认关闭。设为 `false` 后重新加载，直接回到 `ChatBubbleRow` 和 `source`，不构造计划。私聊历史助手和公开流式正文使用[回复组](../../apps/mobile/src/ui/codex/BotReplyGroup.tsx)，包括可读离线历史。用户、群聊、工作台与本机助手沿用原入口。
@@ -189,7 +197,7 @@ App 版本源为包版本、Expo 版本及 `APP_VERSION_FALLBACK`。每次发布
   - 续写代码围栏时从累计源文本确定行尾长度。去缩进后，原来只有空格的末行会变空，相邻的 CR 与 LF 也可能来自两次换行。[分片测试](../../apps/mobile/test/bot-reply-stream.test.mjs)分别检查节点位置、`content` 和不可枚举的 `rawContent`。[组件测试](../../apps/mobile/test/bot-reply-table.test.mjs)核对流中与终帧的实际展示、复制和主动分享值。
   - 新旧视图共用审批和续接状态。重连优先采用连接上下文的活动回合。缺少该信息时，已关闭审批的重放、旧回合的结算不能替换活动回合的续接位置。无序号关闭仍按审批身份生效。用[本地连接测试](../../apps/mobile/test/bot-reply-identity.test.mjs)检查待审批列表及 `bot/turn/subscribe` 发出的 `turnId` 和 `afterSeq`。测试只使用合成事件。
   - [页面订阅](../../apps/mobile/src/chat/bot-reply-view.ts)只合并绘制。首批立即显示，后续同轮文字约 50ms 更新，停止、审批、失败及其他业务变化立即刷新。逆序列表在顶层节点间分窗，保留段复制范围和组尾的原业务卡。代码每次展开 100 行，表格每次展开 50 行。表格测量和字号见[界面规范](ui-style.md#主题与状态)。
-  - [阅读定位](../../apps/mobile/src/ui/codex/BotReading.tsx)以索引 0 为最新。拖动及惯性中停止跟随，超过 48dp 展示回底，释放后小于 20dp 或主动回底恢复。按片段键、UTF-16 起点和屏内位置校正布局变化。新增公开正文置点，回放、推理和排版不置点。审批仍由顶栏定位，转轮按当前组查找。关闭新视图不迁移数据，仍保留终帧去重、隐藏内部推理、复制结果检查和文件授权复核。
+  - [阅读定位](../../apps/mobile/src/ui/codex/BotReading.tsx)以索引 0 为最新。拖动及惯性中停止跟随，回到最新端恢复。按片段键、UTF-16 起点和屏内位置校正布局变化。新增公开正文置点，回放、推理和排版不置点。审批仍由顶栏定位，转轮按当前组查找。关闭新视图不迁移数据，仍保留终帧去重、隐藏内部推理、复制结果检查和文件授权复核。
 
 ### 本地回归与设备对照
 

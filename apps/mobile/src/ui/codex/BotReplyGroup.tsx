@@ -1,11 +1,12 @@
-import { useCallback, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useMemo, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 
-import { planReply, type ReplyPart } from "../../chat/bot-reply-plan.ts";
+import { planReply } from "../../chat/bot-reply-plan.ts";
 import type { BotTranscriptRow } from "./bot-transcript.ts";
 import type { PluginClipboard } from "../../contracts/plugin-interactions.ts";
 import { ChatReveal } from "./ChatEffects.tsx";
-import { MessageTime } from "./ChatRows.tsx";
+import { BubbleAction, MessageTime } from "./ChatRows.tsx";
+import { ParagraphActions } from "./ParagraphActions.tsx";
 import { MarkdownBlock } from "./MarkdownBlock.tsx";
 import { text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
@@ -25,11 +26,12 @@ interface Props {
   linksEnabled: boolean;
   clipboard: PluginClipboard | null | undefined;
   notify: (message: string, tone: "success" | "warn") => void;
+  onQuote?: ((value: string) => void) | undefined;
   children: ReactNode;
 }
 
 export function BotReplyGroup({ scope, spaceKey, messageId, content, time, truncated, name, renderAvatar,
-  section, streaming, enter, linksEnabled, clipboard: adapter, notify, children }: Props) {
+  section, streaming, enter, linksEnabled, clipboard: adapter, notify, onQuote, children }: Props) {
   const clipboard = adapter?.available === false ? null : adapter;
   const colors = useCodexColors();
   const fonts = useCodexFonts();
@@ -37,9 +39,6 @@ export function BotReplyGroup({ scope, spaceKey, messageId, content, time, trunc
     text: content, sourceRevision: content }).parts, [scope, spaceKey, messageId, content, section]);
   const head = section?.first ?? true;
   const tail = section?.last ?? true;
-  const [selection, setSelection] = useState<ReplyPart | null>(null);
-  const selected = selection && (parts.includes(selection) ? selection :
-    streaming ? parts.find(part => part.key === selection.key) : null);
   const first = head ? parts[0] : undefined;
   const write = useCallback(async (value: string) => {
     try {
@@ -50,14 +49,12 @@ export function BotReplyGroup({ scope, spaceKey, messageId, content, time, trunc
       throw error; // 让 CodeBlock 等到写入成功再显示已复制。
     }
   }, [clipboard, notify]);
-  const copy = (part?: ReplyPart) => {
-    setSelection(null);
-    void write(part ? content.slice(part.start, part.end) : content).then(
+  const copy = (value = content) => {
+    void write(value).then(
       () => notify(truncated ? "已复制到剪贴板 · 仅复制已加载部分" : "已复制到剪贴板", "success"),
       () => undefined,
     );
   };
-  const toggle = (part: ReplyPart) => setSelection(selected === part ? null : part);
   // screenEdges 和列表已留安全区及左右 16dp。只限制阅读列上限，补足列表的组间距。
   return <View accessibilityLiveRegion="none" style={{ width: "100%", maxWidth: 720, alignSelf: "center", gap: 5, marginTop: (head ? 16 : 5) - metrics.space.md }}>
     <ChatReveal enter={head && enter}>
@@ -75,12 +72,13 @@ export function BotReplyGroup({ scope, spaceKey, messageId, content, time, trunc
               {part === first ? renderAvatar(34) : null}
             </View>}
             <View style={{ flex: 1, minWidth: 0 }}>
-              <Pressable accessible={false} onLongPress={clipboard ? () => toggle(part) : undefined} delayLongPress={320}
-                style={{ alignSelf: stretch ? "stretch" : "flex-start", maxWidth: "100%", minWidth: 0,
+              <View style={{ alignSelf: stretch ? "stretch" : "flex-start", maxWidth: "100%", minWidth: 0,
                   ...(!wide && { backgroundColor: colors.bubblePeer, borderRadius: 16, borderTopLeftRadius: part === first ? 5 : 16,
                     paddingHorizontal: 13, paddingVertical: 9 }) }}>
-                <MarkdownBlock nodes={part.nodes} linksEnabled={linksEnabled} selectable={false} onCopyCode={clipboard ? write : undefined} />
-              </Pressable>
+                <ParagraphActions text={content.slice(part.start, part.end)} onCopy={clipboard ? copy : undefined} onQuote={onQuote}>
+                  <MarkdownBlock nodes={part.nodes} linksEnabled={linksEnabled} selectable={false} onCopyCode={clipboard ? write : undefined} />
+                </ParagraphActions>
+              </View>
             </View>
           </View>;
         })}
@@ -89,12 +87,9 @@ export function BotReplyGroup({ scope, spaceKey, messageId, content, time, trunc
     </ChatReveal>
     {tail && children}
     {parts.length > 0 && <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-      {clipboard && selected && [undefined, selected].map(part => <Pressable key={part ? "part" : "all"}
-        accessibilityRole="button" onPress={() => copy(part)} style={{ minHeight: 44, justifyContent: "center" }}>
-        <Text style={text(fonts.small, { color: colors.accent })}>{part ? "复制此段" : "复制整组"}</Text>
-      </Pressable>)}
+      {clipboard && tail && !streaming && <BubbleAction kind="copy" accessibilityLabel="复制本轮完整回答" onPress={() => copy()} />}
       {/* 操作挂在组尾，正文、链接和代码按钮保留独立的读屏焦点。 */}
-      <Pressable accessible={!!clipboard} onLongPress={clipboard ? () => toggle(parts[0]!) : undefined} hitSlop={8}
+      <Pressable accessible={!!clipboard} hitSlop={8}
         style={clipboard && (!tail || streaming) ? { width: "100%", minHeight: 1 } : undefined}
         accessibilityLabel={!tail || streaming ? "本节复制操作" : undefined}
         accessibilityActions={clipboard ? [{ name: "copy", label: "复制整组" },
@@ -103,7 +98,7 @@ export function BotReplyGroup({ scope, spaceKey, messageId, content, time, trunc
           if (actionName === "copy") copy();
           else {
             const part = parts.find((_, i) => actionName === `part-${i}`);
-            if (part) copy(part);
+            if (part) copy(content.slice(part.start, part.end));
           }
         } : undefined}>
         {tail && !streaming && <MessageTime time={time} />}

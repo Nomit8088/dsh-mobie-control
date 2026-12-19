@@ -73,7 +73,7 @@ export interface ChatToolItem {
 
 export type ChatItem =
   | { kind: "user"; id: string; seq: number; time: number; text: string; truncated?: boolean; attachments?: ChatAttachmentView[] }
-  | { kind: "assistant"; id: string; seq: number; time: number; text: string; truncated?: boolean }
+  | { kind: "assistant"; id: string; seq: number; time: number; text: string; truncated?: boolean; turn?: number }
   | ChatToolItem
   | { kind: "notice"; id: string; seq: number; time: number; text: string; severity: "info" | "warn"; compaction?: {
       recordCount?: number; tokenCount?: number; sourceSeq?: number; compactionId?: string; completedCommandId?: string;

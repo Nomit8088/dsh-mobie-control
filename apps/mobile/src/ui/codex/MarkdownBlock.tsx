@@ -1,14 +1,12 @@
 /** Native Markdown for assistant replies. */
 import { memo, useMemo, type ReactNode } from "react";
-import { Linking, ScrollView, Text, View } from "react-native";
+import { Linking, Text, View } from "react-native";
 
 import { CodeBlock } from "./CodeBlock.tsx";
 import { ReplyTable } from "./ReplyTable.tsx";
 import { text } from "./Primitives.tsx";
 import { parseMarkdown, safeMarkdownUrl, type MarkdownInline, type MarkdownNode } from "./markdown.ts";
 import { metrics, useCodexColors, useCodexFonts, useCodexFontScale, type CodexColors, type CodexFontSizes } from "./tokens.ts";
-
-const TABLE_COLUMN_WIDTH = 168;
 
 /** Accept only safe destinations even when called independently of the parser. */
 function openLink(destination: string): void {
@@ -104,23 +102,8 @@ function blockContent(
         </View>
       );
     }
-    if (reply) return <ReplyTable key={key} node={node} colors={colors} size={fonts.small} selectable={selectable}
-      renderCell={cell => inlineContent(cell, colors, fonts, linksEnabled)} />;
-    return (
-      <ScrollView key={key} horizontal nestedScrollEnabled style={{ maxWidth: "100%" }}>
-        <View accessibilityLabel="表格" style={{ borderWidth: 1, borderColor: colors.border, borderRadius: metrics.radius.card / 2, overflow: "hidden" }}>
-          {[node.header, ...node.rows].map((row, rowIndex) => (
-            <View key={String(rowIndex)} style={{ flexDirection: "row", backgroundColor: rowIndex === 0 ? colors.bgRow : colors.bgElevated }}>
-              {row.map((cell, column) => (
-                <View key={String(column)} style={{ width: TABLE_COLUMN_WIDTH, padding: metrics.space.sm, borderTopWidth: rowIndex === 0 ? 0 : 1, borderTopColor: colors.border, borderLeftWidth: column === 0 ? 0 : 1, borderLeftColor: colors.border }}>
-                  <Text selectable={selectable} style={text(fonts.small, { color: colors.text, weight: rowIndex === 0 ? "600" : "400", lineHeight: Math.round(fonts.small * 1.5), textAlign: node.alignments[column] ?? "left" })}>{inlineContent(cell, colors, fonts, linksEnabled)}</Text>
-                </View>
-              ))}
-            </View>
-          ))}
-        </View>
-      </ScrollView>
-    );
+    return <ReplyTable key={key} node={node} colors={colors} size={fonts.small} selectable={selectable} adaptive={reply} onCopy={onCopyCode}
+      renderCell={(cell, size) => inlineContent(cell, colors, size ? { ...fonts, small: size } : fonts, linksEnabled)} />;
   });
 }
 

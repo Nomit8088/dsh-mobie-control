@@ -49,12 +49,12 @@ function fixture() {
   return { render, calls, props, cell, flush, exports };
 }
 
-test('T02 拖动与惯性暂停，48/20 边界、回放与新增正文分离', () => {
+test('T02 拖动与惯性暂停，仅偏移归零恢复跟随，回放与新增正文分离', () => {
   const { props, render, calls, flush, cell } = fixture();
   props.onScrollBeginDrag(scroll(0));
-  props.onScroll(scroll(48));
+  props.onScroll(scroll(0));
   assert.equal(render().showLatest, false);
-  props.onScroll(scroll(49));
+  props.onScroll(scroll(1));
   assert.equal(render().showLatest, true);
   props.onScrollEndDrag(scroll(18));
   props.onMomentumScrollBegin(scroll(18));
@@ -66,7 +66,7 @@ test('T02 拖动与惯性暂停，48/20 边界、回放与新增正文分离', (
   render({ bodyRevision: 2 });
   assert.equal(render().hasNewBody, true);
   props.onScrollBeginDrag(scroll(20));
-  props.onScrollEndDrag(scroll(19));
+  props.onScrollEndDrag(scroll(0));
   flush();
   assert.equal(render().hasNewBody, false);
   assert.equal(render().showLatest, false);
@@ -131,7 +131,7 @@ test('T02 旧话题布局、重试和按钮回调无效，关闭后不注入事�
   assert.deepEqual(Object.keys(render({ enabled: false }).listProps), []);
 });
 
-test('T02 手动回底动画的中间帧不重现按钮或新内容点，近底释放后新内容跟到零', () => {
+test('T02 手动回底动画的中间帧不重现按钮或新内容点，近底释放后保留历史位置', () => {
   const { render, props, calls, flush } = fixture();
   props.onScrollBeginDrag(scroll(0));
   props.onScrollEndDrag(scroll(180));
@@ -144,11 +144,15 @@ test('T02 手动回底动画的中间帧不重现按钮或新内容点，近底�
   assert.equal(render().hasNewBody, false);
   props.onMomentumScrollEnd(scroll(0));
   props.onScrollBeginDrag(scroll(0));
-  props.onScrollEndDrag(scroll(19));
+  props.onScrollEndDrag(scroll(6));
   flush();
+  render({ bodyRevision: 3 });
   props.onContentSizeChange(390, 1000);
   flush();
-  assert.deepEqual(calls, [{ offset: 0, animated: true }, { offset: 0, animated: false }]);
+  assert.deepEqual(calls, [{ offset: 0, animated: true }]);
+  assert.equal(render().hasNewBody, true);
+  props.onScroll(scroll(0));
+  assert.equal(render({ bodyRevision: 4 }).hasNewBody, false);
 });
 
 test('T02 超屏章节可见时支持负屏内位置，拖动开始取消待执行的布局校正', () => {

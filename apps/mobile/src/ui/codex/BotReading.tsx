@@ -94,8 +94,8 @@ function createSession(initial: Options, redraw: () => void) {
     offset = Math.max(0, event.nativeEvent.contentOffset.y);
     if (returning && offset > 0) return;
     returning = false;
-    if (offset > 48) following = false;
-    show(offset > 48);
+    following = !moving && offset === 0;
+    show(offset > 0, offset > 0 && indicator.hasNewBody);
     if (frame === undefined) remember();
   }
   function begin(event: Scroll) {
@@ -109,7 +109,7 @@ function createSession(initial: Options, redraw: () => void) {
     frame = undefined;
     if (!active) return;
     moving = false;
-    following = offset < 20;
+    following = offset === 0;
     if (following) show(false, false);
     remember();
   }

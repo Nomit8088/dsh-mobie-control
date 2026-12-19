@@ -5,7 +5,7 @@
  * the design previewer); this module only adds the React hook that resolves the
  * palette for the active theme.
  */
-import { useMemo } from "react";
+import { createContext, useContext, useMemo } from "react";
 import { FONT_SCALE_FACTORS } from "../../theme/types.ts";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
 import { codexColors, scaledCodexFonts, type CodexColors, type CodexFontSizes } from "./palette.ts";
@@ -27,10 +27,12 @@ export function useCodexColors(): CodexColors {
   return codexColors(resolvedScheme);
 }
 
-/** Multiplier corresponding to the active font-size preference. */
+export const ChatFontScale = createContext(1);
+
+/** Only the transcript subtree supplies an additional reading scale. */
 export function useCodexFontScale(): number {
   const { settings } = useTheme();
-  return FONT_SCALE_FACTORS[settings.fontScale];
+  return FONT_SCALE_FACTORS[settings.fontScale] * useContext(ChatFontScale);
 }
 
 /** Resolved font ramp scaled by the user's appearance preference. */

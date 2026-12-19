@@ -6,6 +6,7 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import * as XLSX from "xlsx";
 import { buildViewerDocument } from "../src/preview/viewer/document.ts";
+import { diagramDocument } from "../src/preview/viewer/diagram.ts";
 
 const chrome = process.env.CHROME_PATH ?? "C:/Program Files/Google/Chrome/Application/chrome.exe";
 const temp = await mkdtemp(path.join(os.tmpdir(), "dsh-viewer-smoke-"));
@@ -203,8 +204,19 @@ try {
   assert.equal(await evaluate("window.__workerTerminated"), true);
   console.log("PASS spreadsheet worker deadline / worker termination / visible failure");
 
+  for (const [name, code] of Object.entries({
+    flow: 'graph TD\n A[你好] --> B', sequence: 'sequenceDiagram\n A->>B: </script><script>window.bad=1</script>',
+    chart: 'xychart-beta\n x-axis [A,B]\n y-axis 0 --> 10\n bar [3,8]',
+  })) {
+    documents.set('/' + name, diagramDocument(code, nonce));
+    await call('Page.navigate', { url: base + '/' + name });
+    await until(`location.pathname === '/${name}' && document.images[0]?.naturalWidth > 0`);
+    assert.equal(await evaluate('!!window.bad || !!document.querySelector("svg")'), false);
+    assert.equal(await evaluate('document.images[0].clientWidth === innerWidth'), true);
+  }
+  console.log('PASS isolated Mermaid flow, sequence and chart images');
   assert.equal(responses.some((url) => /^https?:/.test(url) && !url.startsWith(base)), false, "viewer loaded an external HTTP response");
-  console.log("All 11 offline viewer browser smoke scenarios passed.");
+  console.log("All offline viewer browser smoke scenarios passed.");
 } catch (error) {
   activeError = error;
   console.error("Viewer smoke failed:", error);

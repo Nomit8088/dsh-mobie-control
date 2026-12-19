@@ -1074,9 +1074,11 @@ class ChatReducerImpl implements ChatReducer {
       return;
     }
     const truncated = this.itemTruncatedFlag(text);
+    const { turn } = extractTurnCoordinates(event.data);
     this.upsertItem({
       kind: "assistant",
       id: "assistant_" + seq,
+      ...(turn !== undefined && { turn }),
       seq,
       time,
       text,

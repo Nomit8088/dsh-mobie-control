@@ -1,5 +1,6 @@
 import { ChatReveal, CardFocus, ResultLine, useLiveEdge } from "../ui/codex/ChatEffects.tsx";
-import { cardOffset, turnSummary } from "../ui/codex/chat-feedback.ts";
+import { atLiveEdge, cardOffset, historyAnchor, turnSummary } from "../ui/codex/chat-feedback.ts";
+import { ChatZoom } from "../ui/codex/ChatZoom.tsx";
 import { useHaptics } from "../ui/codex/Motion.tsx";
 import { CAP_ATTACHMENT, CAP_DEV_PREVIEW, CAP_SESSION_QUEUE, CAP_PLATFORM_SESSION_ACCESS, CAP_SESSION_ATTACHMENT, CAP_SESSION_REFERENCES, CAP_SESSION_TURN_DIFF, CAP_WORKSPACE_GIT_DIFF, CAP_WORKSPACE_TREE, GOAL_MAX_OBJECTIVE_CHARS, utf8, type SessionGoalAction, type DeliverableTarget, type HostCommandSummary, type HostSkillSummary, type ImageMediaType, type ModelSelection, type QuestionItem, type TurnDiffSummary, type WorkspaceTreeEntry } from "@dsh-mobile/protocol";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
@@ -16,7 +17,10 @@ import { appendDiffQuote, type DiffLineSelection } from "../chat/diff-quote.ts";
 import { composerPrompt, isDraftSkillName } from "../chat/draft.ts";
 import { rankInputCandidates, replaceTrigger, type InputTrigger } from "../chat/input-trigger.ts";
 import type { QueuedMessageView } from "../chat/queue.ts";
-import { appendMessageQuote } from "../chat/message-quote.ts";
+import { messageText } from "../chat/message-quote.ts";
+import { fullAnswers } from "../chat/answer-copy.ts";
+import { decodeQuotes, encodeQuotes, hasQuote, quotePreview, type ChatQuote } from "../chat/quote-cards.ts";
+import { QuoteCards } from "../ui/codex/QuoteCards.tsx";
 import { orderPendingCards, pendingMatches, transcriptRows, type TranscriptRow } from "../chat/transcript.ts";
 import type { ChatAttachmentView, ChatItem, ChatToolItem } from "../contracts/chat.ts";
 import type { SpeechSession, SpeechSnapshot } from "../contracts/speech.ts";
@@ -169,6 +173,13 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const [expandedTools, setExpandedTools] = useState<ReadonlySet<string>>(() => new Set());
   const [reasoning, setReasoning] = useState("");
   const [awayFromLatest, setAwayFromLatest] = useState(false);
+  const [pinching, setPinching] = useState(false);
+  const turnRetry = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const cancelTurnRetry = () => {
+    clearTimeout(turnRetry.current);
+    turnRetry.current = undefined;
+  };
+  useEffect(() => cancelTurnRetry, [sessionId]);
   const [activeTurnIndex, setActiveTurnIndex] = useState(-1);
   const jumpAnim = useRef(new Animated.Value(0)).current;
   const transcriptRef = useRef<FlatList<TranscriptRow>>(null);
@@ -233,10 +244,15 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   };
   const changeDraft = (next: Draft) => {
     if (!owner || !current() || !restored.current) return;
+    const savedText = encodeQuotes(next.text, next.quotes ?? []);
+    if (savedText.length > DRAFT_LIMIT) {
+      showToast("正文和引用合计过长，请缩短正文或移除引用", "warn");
+      return;
+    }
     const edit = ++revision.current;
     latestDraft.current = next;
     setDraft(next);
-    void business.saveDraft(sessionId, next.text, next.attachments, owner, next.skill, 300).then(() => {
+    void business.saveDraft(sessionId, savedText, next.attachments, owner, next.skill, 300).then(() => {
       if (current() && revision.current === edit) setDraftNotice("");
     }).catch(() => {
       if (current() && revision.current === edit) setDraftNotice("草稿未能保存到手机，当前输入仍保留");
@@ -255,7 +271,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         if (cancelled || !current()) return;
         const saved = await business.loadDraft(sessionId);
         if (cancelled || !current() || !saved) return;
-        const next = { text: saved.text, skill: saved.skill, attachments: saved.attachments.map((item) => ({ localId: item.attachmentId,
+        const next = { ...decodeQuotes(saved.text), skill: saved.skill, attachments: saved.attachments.map((item) => ({ localId: item.attachmentId,
           kind: item.kind, name: item.name ?? item.attachmentId, byteLength: 0, attachmentId: item.attachmentId })) };
         latestDraft.current = next;
         setDraft(next);
@@ -326,6 +342,8 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const chatForRows = state.chat ?? fallbackChat;
   const rows = useMemo(() => chatForRows === null ? [] : transcriptRows(rowsCache.getRows(chatForRows, [], owner), chatForRows.turnForkPoints,
     state.caps.includes(CAP_SESSION_TURN_DIFF) ? chatForRows.turnDiffMarkers : undefined), [chatForRows, owner, rowsCache, state.caps]);
+  // Streaming deltas change the transient row, not the durable reply boundaries.
+  const answers = useMemo(() => fullAnswers(rows), [chatForRows?.items, chatForRows?.turnForkPoints]);
   const haptic = useHaptics();
   const boundary = state.chat?.turnBoundary;
   const capturedStart = useRef<{ owner: typeof owner; sessionId: string; seq: number; cursor: number; end?: number } | null>(null);
@@ -488,8 +506,11 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     });
     return () => { disposed = true; };
   }, [business, sessionId, owner, canReadTeam, sheet]);
-  const prompt = composerPrompt(draft.text, draft.skill);
-  const compactDraft = draft.text.trim() === "/compact" && canListCommands && draft.skill === undefined && draft.attachments.length === 0;
+  const prompt = composerPrompt(encodeQuotes(draft.text, draft.quotes ?? []), draft.skill);
+  const bodyLimit = (value: Draft) => value.quotes?.length
+    ? Math.max(0, DRAFT_LIMIT - composerPrompt(encodeQuotes("x", value.quotes), value.skill).length + 1)
+    : DRAFT_LIMIT;
+  const compactDraft = !draft.quotes?.length && draft.text.trim() === "/compact" && canListCommands && draft.skill === undefined && draft.attachments.length === 0;
   const canSend = canWrite && draftReady && (!compactDraft || (!commandUnavailable && !pendingCompaction && !activeTurn)) && prompt.length <= DRAFT_LIMIT &&
     (draft.skill === undefined || canListSkills) && (draft.attachments.length === 0 || allowAttachments) &&
     draft.attachments.every((item) => item.attachmentId !== undefined) && hasSendableContent(prompt, draft.attachments);
@@ -507,20 +528,27 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       if (outcome === "failed") showToast("复制失败", "error");
     });
   };
-  const quoteMessage = (item: ChatItem) => {
-    if (!canWrite || !draftReady || action.current) return;
-    const next = appendMessageQuote(latestDraft.current.text, item);
-    if (next === null) return;
-    if (next.length > DRAFT_LIMIT) {
-      showToast(`草稿最多可输入 ${DRAFT_LIMIT} 个字符，未能加入引用`, "warn");
+  const addQuote = (quote: ChatQuote) => {
+    if (!current() || !canWrite || !draftReady || action.current || !quote.text.trim()) return;
+    const previous = latestDraft.current;
+    const existing = previous.quotes ?? [];
+    if (hasQuote(existing, quote)) { showToast("这段内容已引用", "info"); return; }
+    const quotes = [...existing, quote];
+    const encoded = encodeQuotes(previous.text, quotes);
+    if (encoded.length > DRAFT_LIMIT || composerPrompt(encoded, previous.skill).length > DRAFT_LIMIT) {
+      showToast("引用后将超出消息长度限制，请选择较短的片段", "warn");
       return;
     }
-    changeText(next);
+    changeDraft({ ...previous, quotes });
+  };
+  const quoteMessage = (item: ChatItem) => {
+    const quote = messageText(item);
+    if (quote) addQuote(quote);
   };
   const quoteDiff = (selection: DiffLineSelection) => {
     if (!canWrite || !draftReady || action.current) return;
     const next = appendDiffQuote(latestDraft.current.text, selection);
-    if (next.length > DRAFT_LIMIT) {
+    if (next.length > bodyLimit(latestDraft.current)) {
       showToast(`草稿最多可输入 ${DRAFT_LIMIT} 个字符，未能加入代码引用`, "warn");
       return;
     }
@@ -558,6 +586,8 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   useEffect(() => {
     setExportPreview(null);
     setExportNotice("");
+    setAwayFromLatest(false);
+    setPinching(false);
     setActivityTab(null);
     setTimelineOpen(false);
     setTimelineStale(false);
@@ -710,6 +740,10 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   }, "无法将超长粘贴保存为附件");
   const editComposerText = (value: string) => {
     if (action.current) return;
+    if (value.length <= DRAFT_LIMIT && value.length > bodyLimit(latestDraft.current)) {
+      setNotice("正文和引用合计过长，请缩短正文或移除引用");
+      return;
+    }
     const decision = evaluateComposerTextChange(latestDraft.current.text, value, {
       limit: DRAFT_LIMIT,
       allowAttachment: allowAttachments,
@@ -732,7 +766,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     if (!current() || !canWrite || !draftReady || action.current || skill.commandConflict || !isDraftSkillName(skill.name)) return;
     const previous = latestDraft.current;
     const body = at ? replaceTrigger(previous.text, at, "") : previous.text;
-    if (composerPrompt(body, skill.name).length > DRAFT_LIMIT) {
+    if (composerPrompt(encodeQuotes(body, previous.quotes ?? []), skill.name).length > DRAFT_LIMIT) {
       setNotice("请缩短草稿后再添加技能");
       closeSheet();
       return;
@@ -807,7 +841,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   };
   const insertReference = (at: InputTrigger, mention: string, directory: boolean) => {
     const insert = directory || /^\s/u.test(draft.text.slice(at.end)) ? mention : `${mention} `;
-    if (draft.text.length - (at.end - at.start) + insert.length > DRAFT_LIMIT) {
+    if (draft.text.length - (at.end - at.start) + insert.length > bodyLimit(draft)) {
       setNotice("草稿空间不足，未插入引用");
       return;
     }
@@ -996,7 +1030,9 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         throw new PlatformBusinessRpcError("session/steer-unavailable");
       }
       const value = latestDraft.current;
-      await business.sendMessage(buildSendContent(composerPrompt(value.text, value.skill), value.attachments), mode);
+      const outgoing = composerPrompt(encodeQuotes(value.text, value.quotes ?? []), value.skill);
+      if (outgoing.length > DRAFT_LIMIT) return "消息过长，请缩短正文或移除引用";
+      await business.sendMessage(buildSendContent(outgoing, value.attachments), mode);
       if (current() && latestDraft.current === value) {
         const empty: Draft = { text: "", attachments: [] };
         revision.current += 1;
@@ -1112,7 +1148,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       return;
     }
     const baseDraft = latestDraft.current;
-    const promptUpdate = buildScreenshotDraftPrompt(baseDraft.text, context, DRAFT_LIMIT);
+    const promptUpdate = buildScreenshotDraftPrompt(baseDraft.text, context, bodyLimit(baseDraft));
     changeDraft({
       ...baseDraft,
       text: promptUpdate.text,
@@ -1368,7 +1404,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       catch { if (current()) setNotice("操作已确认，暂时无法刷新队列"); }
     }
   };
-  const deleteQueued = (item: QueuedMessageView) => Alert.alert("删除待发送消息", item.text.slice(0, 200), [
+  const deleteQueued = (item: QueuedMessageView) => Alert.alert("删除待发送消息", quotePreview(item.text).slice(0, 200), [
     { text: "取消", style: "cancel" },
     { text: "删除", style: "destructive", onPress: () => run(() => updateQueue(item.id, { kind: "remove" }), "未能确认删除，请重新同步会话后核对") },
   ]);
@@ -1520,7 +1556,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
                 const insert = value.effects.flatMap((effect) => effect.type === "insert" ? [effect.text] : []).join("");
                 if (insert) {
                   if (revision.current !== version || AppState.currentState !== "active") return "插件操作已完成，未改写当前草稿";
-                  if (latestDraft.current.text.length + insert.length > DRAFT_LIMIT) return "插件返回的文字超出草稿长度限制，原输入已保留";
+                  if (latestDraft.current.text.length + insert.length > bodyLimit(latestDraft.current)) return "插件返回的文字超出草稿长度限制，原输入已保留";
                   changeText(latestDraft.current.text + insert);
                 }
                 return "插件操作已完成";
@@ -1673,6 +1709,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     }).start();
   }, [awayFromLatest, jumpAnim, reduceMotion]);
   const scrollToTurn = (anchor: TurnAnchor) => {
+    cancelTurnRetry();
     Keyboard.dismiss();
     const listRows = rowsRef.current;
     const index = listRows.findIndex((row) => row.key === anchor.rowKey);
@@ -1686,6 +1723,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     });
   };
   const jumpToLatest = () => {
+    cancelTurnRetry();
     Keyboard.dismiss();
     const target = pendingHere.findLast(item => item.answerable);
     const layout = pendingLayout.current;
@@ -1860,21 +1898,29 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       <MessageColumn>
       {landscapePanels}
       <View style={{ flex: 1, position: "relative" }}>
+      <ChatZoom key={sessionId} onPinchingChange={setPinching}>
       <FlatList<TranscriptRow> ref={transcriptRef} inverted data={rows} extraData={expandedTools} keyExtractor={(row) => row.key} style={{ flex: 1 }} keyboardShouldPersistTaps="handled"
+        onScrollBeginDrag={cancelTurnRetry}
         onLayout={({ nativeEvent }) => { pendingLayout.current.viewport = nativeEvent.layout.height; }}
-        onScroll={({ nativeEvent }) => setAwayFromLatest(nativeEvent.contentOffset.y > 112)} scrollEventThrottle={64}
+        onScroll={({ nativeEvent }) => setAwayFromLatest(!atLiveEdge(nativeEvent.contentOffset.y))} scrollEventThrottle={16}
         onViewableItemsChanged={onViewableItemsChanged.current}
         viewabilityConfig={viewabilityConfig.current}
         onScrollToIndexFailed={(info) => {
+          if (turnRetry.current !== undefined) return;
+          const key = rowsRef.current[info.index]?.key;
+          if (!key) return;
           transcriptRef.current?.scrollToOffset({ offset: Math.max(0, info.averageItemLength * info.index), animated: false });
-          setTimeout(() => {
+          turnRetry.current = setTimeout(() => {
             if (!mounted.current) return;
-            if (info.index < rowsRef.current.length) {
-              transcriptRef.current?.scrollToIndex({ index: info.index, animated: !reduceMotion, viewPosition: 0.75 });
+            const index = rowsRef.current.findIndex(row => row.key === key);
+            if (index >= 0) {
+              transcriptRef.current?.scrollToIndex({ index, animated: !reduceMotion, viewPosition: 0.75 });
             }
+            turnRetry.current = undefined;
           }, 80);
         }}
-        maintainVisibleContentPosition={{ minIndexForVisible: 0, autoscrollToTopThreshold: 36 }}
+        removeClippedSubviews={false} showsVerticalScrollIndicator={!settings.showSessionTurnScrubber || turnAnchors.length < 3}
+        maintainVisibleContentPosition={awayFromLatest ? historyAnchor : undefined}
         contentContainerStyle={{ paddingHorizontal: metrics.space.lg, paddingVertical: metrics.space.sm, gap: metrics.space.md }}
         ListEmptyComponent={state.history === null || pendingHere.length === 0 ? <View style={{ alignItems: "center", paddingVertical: metrics.space.xl, gap: metrics.space.sm }}>
           <Text accessibilityLiveRegion="polite" style={muted}>
@@ -1885,7 +1931,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         </View> : undefined}
         ListHeaderComponent={pendingHeader}
         ListFooterComponent={state.chat?.hasMore || olderLoading ? <ActionButton label={olderLoading ? "正在加载更早的消息…" : "加载更早的消息"}
-          variant="secondary" disabled={busy || olderLoading} onPress={loadOlder} /> : undefined}
+          variant="secondary" disabled={busy || olderLoading} onPress={loadOlder} /> : rows.length === 1 ? <View style={{ height: 1 }} /> : undefined}
         renderItem={({ item, index }) => item.kind === "turnDiff" ? <TurnDiffPanel business={business} sessionId={sessionId} eventSeq={item.eventSeq}
           onOpenFullScreen={(summary, fileIndex) => {
             Keyboard.dismiss();
@@ -1896,6 +1942,8 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
           compactionOutcomeUnknown={pendingCompaction?.status === "unknown" && item.kind === "item" && item.item.id === compactCommand?.id}
           onOpenTool={openTool} onOpenReasoning={openReasoning} onCopyText={copyText}
           onQuoteMessage={canWrite && draftReady ? quoteMessage : undefined}
+          onQuoteText={canWrite && draftReady ? (text, kind) => addQuote({ text, kind }) : undefined}
+          fullAnswer={item.kind === "item" ? answers.get(item.item.id) : undefined}
           onForkTurn={state.canFork ? (point) => {
             if (action.current || !current()) return;
             if (forkPoint?.atSeq !== point.atSeq) setForkNotice("");
@@ -1905,8 +1953,9 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
           {...(state.caps.includes("file") ? { onOpenDeliverable: selectFile } : {})}
           {...(state.caps.includes(CAP_SESSION_ATTACHMENT) ? { onOpenImageAttachment: openImageAttachment } : {})} /></ChatReveal>
           {focus.key === `turn:${item.key}` && <CardFocus pulse={focus.pulse} />}</View>} />
+      </ChatZoom>
         {settings.showSessionTurnScrubber && (
-          <ChatTurnScrubber key={sessionId} anchors={turnAnchors} activeIndex={activeTurnIndex} hasMore={state.chat?.hasMore === true} onSelectTurn={scrollToTurn} />
+          <ChatTurnScrubber key={sessionId} hidden={keyboardOpen || pinching} anchors={turnAnchors} activeIndex={activeTurnIndex} hasMore={state.chat?.hasMore === true} onSelectTurn={scrollToTurn} />
         )}
         {floatingJumpButton}
       </View>
@@ -1952,6 +2001,10 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         sendLabel={activeTurn ? "排队发送" : "发送消息"}
         placeholder={activeTurn ? "追加消息…" : "发送消息…"} disabled={busy || !draftReady} canSend={canSend}
         sending={sending} bottomInset={insets.bottom} dock={queueDock} accessory={<>
+          {!!draft.quotes?.length && <QuoteCards quotes={draft.quotes} onRemove={index => {
+            const previous = latestDraft.current;
+            if (previous.quotes && !action.current) changeDraft({ ...previous, quotes: previous.quotes.filter((_, i) => i !== index) });
+          }} />}
           {draft.attachments.length > 0 && <ChatReveal enter signal={draft.attachments.length}><AttachmentDock drafts={draft.attachments} uploads={uploads} disabled={busy}
             onRemove={removeAttachment} onRetry={(item) => run(async () => await uploadDraft(item) ? "附件已上传" : "附件上传失败，可重试或移除")} /></ChatReveal>}
           {draft.skill && <Pressable accessibilityRole="button" accessibilityLabel={`移除技能 ${draft.skill}`} disabled={busy}
@@ -1963,7 +2016,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
           </Pressable>}
           {draft.attachments.length > 0 && !allowAttachments && showNotice("此电脑未开放附件，请移除附件后发送", true)}
           {draft.skill !== undefined && !canListSkills && showNotice("此电脑未开放技能，请移除技能后发送", true)}
-          {prompt.length > DRAFT_LIMIT && showNotice("消息与技能名称合计超出长度限制，请缩短草稿", true)}
+          {prompt.length > DRAFT_LIMIT && showNotice("消息、引用与技能名称合计超出长度限制，请缩短草稿", true)}
           {!draftReady && showNotice("正在恢复会话草稿…")}
           {voiceBusy && showNotice(voice.phase === "listening" ? "正在聆听…" : voice.phase === "transcribing" ? "正在识别…" : "正在启动语音…")}
           {voice.error && showNotice(voice.error === "permission_denied" || voice.error === "permission_blocked" ?

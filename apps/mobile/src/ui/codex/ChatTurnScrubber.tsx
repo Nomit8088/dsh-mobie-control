@@ -24,11 +24,13 @@ export function ChatTurnScrubber({
   anchors,
   activeIndex,
   hasMore,
+  hidden,
   onSelectTurn,
 }: {
   anchors: readonly TurnAnchor[];
   activeIndex: number;
   hasMore: boolean;
+  hidden?: boolean;
   onSelectTurn: (anchor: TurnAnchor) => void;
 }) {
   const colors = useCodexColors();
@@ -144,9 +146,9 @@ export function ChatTurnScrubber({
 
   const panResponder = useRef(
     PanResponder.create({
-      onStartShouldSetPanResponder: () => true,
+      onStartShouldSetPanResponder: event => event.nativeEvent.touches.length === 1,
       onMoveShouldSetPanResponder: (_event, gesture) =>
-        Math.abs(gesture.dy) > 3 && Math.abs(gesture.dy) >= Math.abs(gesture.dx),
+        gesture.numberActiveTouches === 1 && Math.abs(gesture.dy) > 3 && Math.abs(gesture.dy) >= Math.abs(gesture.dx),
       onPanResponderTerminationRequest: () => !verticalLockedRef.current,
       onPanResponderGrant: (event) => {
         measureBounds();
@@ -203,14 +205,14 @@ export function ChatTurnScrubber({
   ).current;
 
   useEffect(() => {
-    if (anchors.length < 3) {
+    if (hidden || anchors.length < 3) {
       scrubIndexRef.current = null;
       setScrubIndex(null);
       setPopoverVisible(false);
     }
-  }, [anchors.length]);
+  }, [anchors.length, hidden]);
 
-  if (anchors.length < 3) return null;
+  if (hidden || anchors.length < 3) return null;
 
   const fallbackActive = clamp(activeIndex >= 0 ? activeIndex : anchors.length - 1, 0, anchors.length - 1);
   const displayIndex = clamp(scrubIndex ?? fallbackActive, 0, anchors.length - 1);
@@ -244,7 +246,7 @@ export function ChatTurnScrubber({
         top: 16,
         bottom: 68,
         left: 0,
-        right: 4,
+        right: 0,
       }}
     >
       {popoverVisible && previewAnchor && (
@@ -301,37 +303,25 @@ export function ChatTurnScrubber({
       )}
       <View
         ref={railRef}
-        accessible
-        accessibilityRole="adjustable"
-        accessibilityLabel={`记录转轮，共 ${anchors.length} 轮，当前第 ${displayIndex + 1} 轮`}
-        accessibilityValue={{ min: 1, max: anchors.length, now: displayIndex + 1, text: `第 ${displayIndex + 1} 轮${previewAnchor && saved.has(previewAnchor.rowKey) ? "，已标记" : ""}` }}
-        accessibilityActions={[{ name: "increment" }, { name: "decrement" }, { name: "toggle", label: "标记或取消标记" }]}
-        onAccessibilityAction={({ nativeEvent: { actionName } }) => {
-          if (actionName === "toggle" && previewAnchor) { toggleSaved(previewAnchor.rowKey); return; }
-          const next = anchors[displayIndex + (actionName === "increment" ? 1 : -1)];
-          if (next) { haptic("selection"); onSelectTurn(next); }
-        }}
+        pointerEvents="box-none"
         onLayout={() => measureBounds()}
-        {...panResponder.panHandlers}
-        style={{
-          position: "absolute",
-          top: 0,
-          bottom: 0,
-          right: 0,
-          width: 32,
-          paddingRight: 4,
-          justifyContent: "center",
-          alignItems: "flex-end",
-        }}
+        style={{ position: "absolute", top: 0, bottom: 0, right: 0, width: metrics.space.lg, justifyContent: "center" }}
       >
         <View
           ref={ticksRef}
-          onLayout={() => measureBounds()}
-          style={{
-            paddingVertical: 10,
-            gap: tickCount > 20 ? 5 : 7,
-            alignItems: "flex-end",
+          accessible
+          accessibilityRole="adjustable"
+          accessibilityLabel={`记录转轮，共 ${anchors.length} 轮，当前第 ${displayIndex + 1} 轮`}
+          accessibilityValue={{ min: 1, max: anchors.length, now: displayIndex + 1, text: `第 ${displayIndex + 1} 轮${previewAnchor && saved.has(previewAnchor.rowKey) ? "，已标记" : ""}` }}
+          accessibilityActions={[{ name: "increment" }, { name: "decrement" }, { name: "toggle", label: "标记或取消标记" }]}
+          onAccessibilityAction={({ nativeEvent: { actionName } }) => {
+            if (actionName === "toggle" && previewAnchor) { toggleSaved(previewAnchor.rowKey); return; }
+            const next = anchors[displayIndex + (actionName === "increment" ? 1 : -1)];
+            if (next) { haptic("selection"); onSelectTurn(next); }
           }}
+          onLayout={() => measureBounds()}
+          {...panResponder.panHandlers}
+          style={{ paddingVertical: 10, paddingRight: 2, gap: tickCount > 20 ? 5 : 7, alignItems: "flex-end" }}
         >
           {Array.from({ length: tickCount }, (_, tickIndex) => {
             const tick = scrubberTickMetrics(tickIndex, displayTick);
@@ -340,8 +330,9 @@ export function ChatTurnScrubber({
             return (
               <View
                 key={tickIndex}
+                pointerEvents="none"
                 style={{
-                  width: tick.width + (mark?.files ? 5 : 0),
+                  width: Math.min(scrubbing ? 23 : metrics.space.lg - 2, tick.width + (mark?.files ? 5 : 0)),
                   height: tick.active ? 2.5 : 2,
                   borderRadius: 2,
                   backgroundColor: color ?? (tick.active ? colors.text : colors.textTertiary),

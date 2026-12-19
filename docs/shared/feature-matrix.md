@@ -1,5 +1,9 @@
 # 功能现状与环境依赖
 
+## App 聊天阅读
+
+2026-12-19 在 `6137ea2` 加工作树增量上验证[聊天阅读与引用](../app/development.md#聊天阅读与引用)。App 类型检查、自动化测试、Android JS 导出及 Chromium 离线预览通过。真实会话样本目录为空，对应回放跳过。Android 真机仍需核对双指缩放、选区柄与系统菜单、长块边缘拖动、倒序列表在流式增长时的阅读位置。未构建或安装 APK。
+
 ## Bot 请求授权与上下文
 
 2026-12-19 在 `989afa3` 加工作树增量上，使用隔离账本、脚本模型、本地 WebSocket 和两种 HTTP 回环适配器验证[请求和补载](../../packages/bot-runtime/test/p2-engine.test.mjs)、[调度限制](../../packages/bot-runtime/test/p2-dsh-engine.test.mjs)、[双账号连接](../../packages/bot-runtime/test/p2-transport.test.mjs)与[来源过滤](../../packages/bot-runtime/test/p2-access.test.mjs)。动态选择、预算和稳定前缀默认关闭。个人私聊人格可回退。App 通过独立副本 Android JS 导出。真实模型生成、人工盲评、供应商缓存、计费、真机与真实外部调用仍待授权验证。

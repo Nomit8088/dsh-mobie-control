@@ -5,6 +5,24 @@ import { measurePreviewSource, takePreviewSource } from "../src/ui/codex/preview
 import { extractTurnAnchors, timelineMarks } from "../src/ui/codex/turn-scrubber-model.ts";
 import { botScrubTranscript, buildBotTranscriptRows } from "../src/ui/codex/bot-transcript.ts";
 import { chatAvatarAction } from "../src/ui/brand/avatar-motion.ts";
+import { atLiveEdge, historyAnchor } from "../src/ui/codex/chat-feedback.ts";
+
+test("live following ends immediately after rounding tolerance and resumes only at zero", () => {
+  assert.deepEqual([-3, 0, 0.5, 1, 1.1, 6, 36, 112, 2, 0].map(atLiveEdge),
+    [true, true, true, true, false, false, false, false, false, true]);
+});
+
+test("inverted history uses the stable sibling of the streaming row without auto-return", () => {
+  assert.equal(historyAnchor.autoscrollToTopThreshold, undefined);
+  // RN offsets by the displacement of the first eligible native child.
+  const before = [{ key: 'stream', top: 0 }, { key: 'prior', top: 180 }];
+  const anchor = before[historyAnchor.minIndexForVisible];
+  for (const after of [[{ key: 'stream', top: 0 }, { key: 'prior', top: 220 }],
+    [{ key: 'new', top: 0 }, { key: 'stream', top: 40 }, { key: 'prior', top: 220 }]]) {
+    const shift = after.find(row => row.key === anchor.key).top - anchor.top;
+    assert.equal(6 + shift, 46);
+  }
+});
 
 test("sheet leaves horizontal swipes and scrolled content alone, header expands", () => {
   assert.equal(captureSheetDrag(30, 18, true, 0), false);

@@ -135,7 +135,9 @@ test("chat page drops the thread bar and wires the capsule, sheet and suggestion
   // Tapping creates the suggested thread and only prefills; it never sends.
   const handler = chatSource.slice(chatSource.indexOf("const handleThreadSuggestion"), chatSource.indexOf("const handleThreadSuggestion") + 1200);
   assert.match(handler, /await botStore\.createThread\(target\.title\)/);
-  assert.match(handler, /updateDraft\(target\.triggerText\)/);
+  assert.match(handler, /const scope = draftKey\(next\?\.activeThreadId/);
+  assert.match(handler, /!drafts\.get\(scope\)\?\.trim\(\)/);
+  assert.match(handler, /updateDraft\(target\.triggerText, scope\)/);
   assert.doesNotMatch(handler, /handleSend|sendMessage|sendTurn/);
   assert.match(chatSource, /accessibilityLabel="不用另开话题"/);
   // The sheet hosts one-tap 新话题, the named form, and 清空当前上下文.

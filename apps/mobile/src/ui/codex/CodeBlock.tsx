@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, Share, Text, View } from "react-native";
 
 import { text } from "./Primitives.tsx";
+import { useMarkdownScroll } from "./MarkdownScroll.tsx";
+import { DiagramPreview } from "./DiagramPreview.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 const lineBatch = 100;
@@ -16,6 +18,9 @@ export function CodeBlock({ language, code, onCopy, privateReply = false }: {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const [limit, setLimit] = useState(lineBatch);
+  const [clipped, setClipped] = useState(false);
+  const [diagram, setDiagram] = useState<string>();
+  const scroll = useMarkdownScroll(clipped);
   const visible = useMemo(() => {
     if (!privateReply) return code;
     // 只扫描当前行窗，保留原始换行，复制和分享始终使用全文。
@@ -40,21 +45,21 @@ export function CodeBlock({ language, code, onCopy, privateReply = false }: {
   }, []);
 
   const shareOnly = !onCopy;
-  const handleAction = async () => {
+  const handleAction = async (value = code) => {
     const id = ++request.current;
     setCopiedCode(undefined);
     try {
       if (!onCopy) {
-        await Share.share({ message: code });
+        await Share.share({ message: value });
         return;
       }
-      await onCopy(code);
+      await onCopy(value);
     } catch {
       // 写入被拒绝不能转为分享，分享失败也不重试。
       return;
     }
     if (!mounted.current || id !== request.current) return;
-    setCopiedCode(code);
+    setCopiedCode(value);
     if (timer.current !== undefined) clearTimeout(timer.current);
     timer.current = setTimeout(() => {
       if (mounted.current) setCopiedCode(undefined);
@@ -66,21 +71,29 @@ export function CodeBlock({ language, code, onCopy, privateReply = false }: {
     <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", backgroundColor: colors.bgRow,
       paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.xs, borderBottomWidth: 1, borderBottomColor: colors.border }}>
       <Text style={text(fonts.tiny, { color: colors.textTertiary, flexShrink: 1 })}>{language || "代码"}</Text>
+      {language.toLowerCase() === "mermaid" && code.length <= 16000 && /^\s*(?:graph|flowchart|sequenceDiagram|classDiagram|stateDiagram(?:-v2)?|erDiagram|xychart(?:-beta)?)\b/i.test(code) &&
+        <Pressable accessibilityRole="button" onPress={() => setDiagram(code)} style={{ justifyContent: "center", minHeight: 44 }}>
+          <Text style={text(fonts.small, { color: colors.accent })}>全屏看图</Text>
+        </Pressable>}
       <Pressable accessibilityRole="button" accessibilityLabel={shareOnly ? "分享代码" : copied ? "已复制代码" : "复制代码"}
-        hitSlop={{ top: 8, bottom: 8, left: 12, right: 12 }} onPress={handleAction}
+        hitSlop={{ top: 8, bottom: 8, left: 12, right: 12 }} onPress={() => handleAction()}
         style={({ pressed }) => ({ opacity: pressed ? 0.65 : 1 })}>
         <Text style={text(fonts.tiny, { color: copied && !shareOnly ? colors.online : colors.text, weight: "600" })}>
           {shareOnly ? "分享代码" : copied ? "已复制" : "复制"}
         </Text>
       </Pressable>
     </View>
-    <ScrollView nestedScrollEnabled style={{ maxHeight: 220 }}>
-      <ScrollView horizontal nestedScrollEnabled contentContainerStyle={{ padding: metrics.space.md }}>
-        <Text selectable style={text(fonts.small, { color: colors.text, mono: true, lineHeight: Math.round(fonts.small * 1.5), flexShrink: 0 })}>
-          {visible || " "}
-        </Text>
+    {diagram && <DiagramPreview code={diagram} close={() => setDiagram(undefined)} shareOnly={shareOnly} copy={() => handleAction(diagram)} />}
+    <View {...scroll.handlers} collapsable={false} onLayout={({ nativeEvent: { layout } }) => scroll.viewport(layout.width, layout.height)}>
+      <ScrollView ref={scroll.vertical} scrollEnabled={false} style={{ maxHeight: 220 }}>
+        <ScrollView ref={scroll.horizontal} horizontal scrollEnabled={!clipped} contentContainerStyle={{ padding: metrics.space.md }}
+          onContentSizeChange={(width, height) => { scroll.content(width, height); setClipped(height > 220); }}>
+          <Text selectable style={text(fonts.small, { color: colors.text, mono: true, lineHeight: Math.round(fonts.small * 1.5), flexShrink: 0 })}>
+            {visible || " "}
+          </Text>
+        </ScrollView>
       </ScrollView>
-    </ScrollView>
+    </View>
     {visible.length < code.length && <Pressable accessibilityRole="button" onPress={() => setLimit(n => n + lineBatch)}
       style={{ minHeight: 48, alignItems: "center", justifyContent: "center" }}>
       <Text style={text(fonts.small, { color: colors.accent })}>展开更多代码（已显示 {limit} 行）</Text>

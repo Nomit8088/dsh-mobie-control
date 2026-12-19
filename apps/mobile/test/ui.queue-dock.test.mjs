@@ -4,6 +4,7 @@ import { registerHooks } from 'node:module';
 import test from 'node:test';
 import ts from 'typescript';
 import { codexColors, metrics } from '../src/ui/codex/palette.ts';
+import { encodeQuotes } from '../src/chat/quote-cards.ts';
 
 const dockUrl = new URL('../src/ui/codex/SessionQueueDock.tsx', import.meta.url).href;
 const stubs = {
@@ -15,6 +16,7 @@ const stubs = {
   './Primitives.tsx': 'export const text = (fontSize, style) => ({ fontSize, ...style }); export const ActionButton = "ActionButton";',
   './SessionActionIcon.tsx': 'export const SessionActionIcon = "SessionActionIcon";',
   './Sheet.tsx': 'export const CodexSheet = "CodexSheet";',
+  './QuoteCards.tsx': 'export const QuoteCards = "QuoteCards";',
   './tokens.ts': 'export const { metrics, colors } = globalThis.__queuePalette; export const useCodexColors = () => colors, useCodexFonts = () => metrics.font;',
 };
 globalThis.__queuePalette = { colors: codexColors('light'), metrics };
@@ -106,6 +108,19 @@ test('the card edits and saves, then closes through the done callback', () => {
   save.props.onPress();
   assert.deepEqual(saves, [['m1', '改后的内容']]);
   assert.equal(all(h.render()).find((node) => node.type === 'CodexSheet').props.visible, false);
+});
+
+test('queued quote cards stay out of the input and editing preserves the skill and remaining quote', () => {
+  const quotes = [{ kind: 'user', text: '问题' }, { kind: 'assistant', text: '分析' }];
+  const saved = [];
+  const h = harness(base({items: [item({text: '/review\n' + encodeQuotes('继续', quotes)})], onSave: (_, text) => saved.push(text)}));
+  byLabel(h.render(), '编辑待发送消息').props.onPress();
+  const input = all(h.render()).find(n => n.type === 'TextInput');
+  assert.equal(input.props.value, '继续');
+  input.props.onChangeText('检查');
+  all(h.render()).find(n => n.type === 'QuoteCards').props.onRemove(0);
+  byLabel(h.render(), '保存').props.onPress();
+  assert.deepEqual(saved, ['/review\n' + encodeQuotes('检查', quotes.slice(1))]);
 });
 
 test('a concurrent desktop edit or attachment prevents overwriting the updated message', () => {

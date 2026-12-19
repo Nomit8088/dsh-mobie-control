@@ -8,7 +8,7 @@ import * as markdown from "../src/ui/codex/markdown.ts";
 import { metrics, scaledCodexFonts, codexColors } from "../src/ui/codex/palette.ts";
 
 const jsx = (type, props, key) => ({ type, props, key });
-const components = ["CodeBlock", "ReplyTable", "MarkdownBlock"].map(name => {
+const components = ["MarkdownScroll", "CodeBlock", "ReplyTable", "MarkdownBlock"].map(name => {
   const url = new URL(`../src/ui/codex/${name}.tsx`, import.meta.url);
   return [name, ts.transpileModule(readFileSync(url, "utf8"), { compilerOptions: {
     jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS,
@@ -44,7 +44,8 @@ function fixture() {
     },
   };
   const modules = { react, "react/jsx-runtime": { jsx, jsxs: jsx }, "./markdown.ts": markdown,
-    "react-native": { View: "View", Text: "Text", ScrollView: "ScrollView", Pressable: "Pressable",
+    "../hooks/useScreenInsets.ts": { useScreenInsets: () => ({ bottom: 0 }), screenEdges: () => ({}) },
+    "react-native": { View: "View", Text: "Text", Modal: "Modal", ScrollView: "ScrollView", Pressable: "Pressable",
       useWindowDimensions: () => window, Share: { share: async data => shared.push(data.message) } },
     "./tokens.ts": { metrics, useCodexColors: () => codexColors("dark"), useCodexFontScale: () => scale,
       useCodexFonts: () => scaledCodexFonts(scale) },
@@ -60,7 +61,12 @@ function fixture() {
     const [child] = tree.props.children;
     return typeof child.type === "function" ? child.type(child.props) : child;
   }
-  return { render, window, shared, setScale(value) { scale = value; } };
+  function preview(table) {
+    const active = table.props.children.find(child => typeof child?.type === "function");
+    const start = cursor;
+    return () => { cursor = start; return active.type(active.props); };
+  }
+  return { render, window, shared, preview, setScale(value) { scale = value; } };
 }
 const layout = width => ({ nativeEvent: { layout: { width } } });
 const probes = tree => all(tree, "Text").filter(t => t.onLayout);
@@ -94,7 +100,7 @@ test("表格按表头与首行原生字形锁宽，后续长路径换行，读�
   const value = all(next, "Text").find(t => t.accessibilityLabel?.includes(path));
   assert.match(value.accessibilityLabel, /第2行.*工作区名称/);
   assert.equal(value.numberOfLines, undefined);
-  assert.equal(all(next, "Text")[2].style.textAlign, "right");
+  assert.equal(all(next, "Text").find(t => t.accessibilityLabel === "第1行，序号，1").style.textAlign, "right");
 });
 
 test("首行残片只预览，测量视图不参与点击和朗读，完整首行的实测值改变列宽", () => {
@@ -149,7 +155,58 @@ test("长表分批展开，旧 source 保留原列宽", () => {
   all(ready, "Pressable")[0].onPress();
   assert.ok(cells(render()).length > count);
   const legacy = fixture().render({ source: sample });
-  assert.ok(all(legacy, "View").some(v => v.style.width === 168));
+  assert.ok(all(legacy, "View").some(v => v.style?.width === 168));
+});
+
+const touch = (...coords) => ({ nativeEvent: { touches: coords.map(([pageX, pageY]) => ({ pageX, pageY })) } });
+const area = tree => all(tree, "View").find(v => v.onResponderStart);
+const button = (tree, name) => all(tree, "Pressable").find(p => p.accessibilityLabel === name);
+
+test("长表格与代码接管双向拖动，边界处不让渡手势，短内容保留外层滚动", () => {
+  for (const source of [sample, "```js\nconst msg = 1;\n``` "]) {
+    const f = fixture(), render = () => f.render({ source });
+    const short = render();
+    assert.equal(area(short).onStartShouldSetResponder(), false);
+    const content = all(short, "ScrollView").find(v => v.onContentSizeChange);
+    if (content) content.onContentSizeChange(500, 600);
+    else all(short, "View").filter(v => v.onLayout).at(-1).onLayout({ nativeEvent: { layout: { width: 500, height: 600 } } });
+    const long = render(), region = area(long), [vertical, horizontal] = all(long, "ScrollView");
+    assert.equal(region.onStartShouldSetResponder(), true);
+    assert.equal(region.onResponderGrant(), true);
+    region.onLayout({ nativeEvent: { layout: { width: 320, height: 180 } } });
+    const x = [], y = [];
+    horizontal.ref.current = { scrollTo: p => x.push(p.x) };
+    vertical.ref.current = { scrollTo: p => y.push(p.y) };
+    region.onResponderStart(touch([200, 550]));
+    region.onResponderMove(touch([0, 0]));
+    region.onResponderMove(touch([-30, -10]));
+    assert.equal(region.onResponderTerminationRequest(), false);
+    region.onResponderMove(touch([200, 550]));
+    assert.deepEqual(x, [180, 180, 0]);
+    assert.deepEqual(y, [420, 420, 0]);
+  }
+});
+
+test("表格预览独立捏合缩放、复原、适宽，复制未展开的 Markdown 原文后返回", async () => {
+  const f = fixture(), copied = [];
+  const source = sample.replaceAll("\n", "\r\n") + "\r\n|2|**说明** 丨 \\| |".repeat(60);
+  const render = () => f.render({ source, onCopyCode: value => copied.push(value) });
+  button(render(), "全屏查看表格").onPress();
+  const preview = f.preview(render());
+  area(preview()).onLayout({ nativeEvent: { layout: { width: 252, height: 500 } } });
+  const ready = preview(), region = area(ready);
+  assert.equal(widths(ready)[0], 126);
+  region.onResponderStart(touch([0, 0], [50, 0]));
+  region.onResponderMove(touch([0, 0], [100, 0]));
+  assert.equal(widths(preview())[0], 252);
+  button(preview(), "恢复原始大小").onPress();
+  assert.equal(widths(preview())[0], 168);
+  button(preview(), "适应宽度").onPress();
+  assert.equal(widths(preview())[0], 126);
+  await button(preview(), "复制原始 Markdown 表格").onPress();
+  assert.deepEqual(copied, [source]);
+  all(preview(), "Modal")[0].onRequestClose();
+  assert.equal(render().props.children.some(child => typeof child?.type === "function"), false);
 });
 
 test("多列乱序回调只收一次，短状态和数字收紧，空间不足时优先名称", () => {

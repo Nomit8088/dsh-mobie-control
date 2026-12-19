@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
 import ts from 'typescript';
+import { assistantMessage, record, userMessage } from '../../../tools/reducer-fixtures/build.mjs';
+import { decodeQuotes } from '../src/chat/quote-cards.ts';
 import { codexColors, metrics } from '../src/ui/codex/palette.ts';
 import { mergeAgentHistory, recordedUserMessages } from '../src/ui/codex/activity-helpers.ts';
 import { canMessageAgent } from '../src/store/platform-business/types.ts';
@@ -13,7 +15,7 @@ const activityUrl = new URL('../src/ui/codex/SessionActivityScreen.tsx', import.
 const listUrl = new URL('../src/ui/codex/SessionActivityList.tsx', import.meta.url).href;
 const modules = new Set([composerUrl, jobUrl, activityUrl, listUrl]);
 const stubs = {
-  react: 'export const useState = value => globalThis.__sessionUi.useState(value), useRef = value => globalThis.__sessionUi.useRef(value), useEffect = (fn, deps) => globalThis.__sessionUi.useEffect(fn, deps);',
+  react: 'export const useMemo = fn => fn(), useState = value => globalThis.__sessionUi.useState(value), useRef = value => globalThis.__sessionUi.useRef(value), useEffect = (fn, deps) => globalThis.__sessionUi.useEffect(fn, deps);',
   'react/jsx-runtime': 'export const Fragment = Symbol(); export const jsx = (type, props) => ({ type, props }); export const jsxs = jsx;',
   'react-native': 'export const Modal = "Modal", View = "View", Text = "Text", Pressable = "Pressable", ScrollView = "ScrollView", TextInput = "TextInput", ActivityIndicator = "ActivityIndicator"; export const useWindowDimensions = () => globalThis.__sessionUi.dimensions; export const AppState = { addEventListener: () => ({ remove() {} }) };',
   './icons.tsx': 'export const RefreshIcon = "RefreshIcon", ChevronRightIcon = "ChevronRightIcon", ArrowUpIcon = "ArrowUpIcon", ChatBubbleIcon = "ChatBubbleIcon", ChevronDownIcon = "ChevronDownIcon", MicIcon = "MicIcon", PlusIcon = "PlusIcon", SlidersIcon = "SlidersIcon", StopIcon = "StopIcon";',
@@ -30,6 +32,8 @@ const stubs = {
   '@dsh-mobile/protocol': 'export const MAX_SUBAGENT_TEXT=16000;',
   './SessionPermissionPicker.tsx': 'export const PermissionPresetIcon = "PermissionPresetIcon";',
   './ChatRows.tsx': 'export const ChatRow = "ChatRow";',
+  './QuoteCards.tsx': 'export const QuoteCards = "QuoteCards";',
+  './ChatZoom.tsx': 'export const ChatZoom = "ChatZoom";',
   './ToolCallViews.tsx': 'export const ToolCallDetail = "ToolCallDetail";',
 };
 globalThis.__sessionUiPalette = { colors: codexColors('light'), metrics };
@@ -49,7 +53,7 @@ const hooks = registerHooks({
   },
 });
 const { CodexComposer, ComposerIconButton } = await import(composerUrl);
-const { JobStopButton, JobOutputView } = await import(jobUrl);
+const { JobStopButton, JobOutputView, SubagentHistoryView } = await import(jobUrl);
 const { SessionActivityScreen } = await import(activityUrl);
 const { SessionActivityList } = await import(listUrl);
 hooks.deregister();
@@ -92,11 +96,7 @@ test('direct messages require a live exclusive session and a readable continuabl
   }
 });
 
-test('activity list opens an independent child conversation and sends only to that child', async () => {
-  let snapshot = state;
-  const calls = [];
-  const business = { getSnapshot: () => snapshot, refreshActivity: async () => {},
-    sendSubagentMessage: async (...args) => { calls.push(args); return { messageId: 'm1' }; } };
+function childChat(business) {
   const route = SessionActivityScreen({ business, state, sessionId: 'S', tab: 'agents', onClose: noop });
   const session = fixture(), pages = fixture(), detail = fixture();
   const render = () => {
@@ -108,10 +108,21 @@ test('activity list opens an independent child conversation and sends only to th
   const list = render();
   const row = allNodes(fixture()(list.type, list.props)).find(node => node.type === 'ListRow');
   row.props.onPress();
-  const input = () => {
+  const nodes = () => {
     const chat = render();
-    return allNodes(detail(chat.type, chat.props)).find(node => node.type === CodexComposer)?.props;
+    return allNodes(detail(chat.type, chat.props));
   };
+  const input = () => nodes().find(node => node.type === CodexComposer)?.props;
+  const history = () => nodes().find(node => node.type === SubagentHistoryView).props;
+  return { input, history, nodes };
+}
+
+test('activity list opens an independent child conversation and sends only to that child', async () => {
+  let snapshot = state;
+  const calls = [];
+  const business = { getSnapshot: () => snapshot, refreshActivity: async () => {},
+    sendSubagentMessage: async (...args) => { calls.push(args); return { messageId: 'm1' }; } };
+  const { input } = childChat(business);
   input().onChange('继续检查');
   snapshot = { ...state, active: {} };
   await input().onSend();
@@ -126,6 +137,96 @@ test('activity list opens an independent child conversation and sends only to th
   await input().onSend();
   assert.equal(input().value, '结果待核对');
   assert.equal(input().disabled, true);
+});
+
+test('child transcript exposes complete answers on the last paragraph and only quotes into writable chats', () => {
+  const records = [userMessage(1, 1000, '问题'), assistantMessage(2, 2000, '第一段'), assistantMessage(3, 3000, '第二段', { step: 2 })].map(record);
+  const rows = onQuote => allNodes(fixture()(SubagentHistoryView, { subagent: child, records, cursor: 3, onQuote }))
+    .filter(node => node.type === 'ChatRow' && node.props.row.kind === 'item').map(node => node.props);
+  const quotes = [];
+  const [user, first, last] = rows(value => quotes.push(value));
+  assert.equal(first.fullAnswer, undefined);
+  assert.equal(last.fullAnswer, '第一段\n\n第二段');
+  user.onQuoteMessage(user.row.item);
+  first.onQuoteText('一段', 'assistant');
+  assert.deepEqual(quotes, [{ kind: 'user', text: '问题' }, { kind: 'assistant', text: '一段' }]);
+  assert.ok(rows().every(row => !row.onQuoteMessage && !row.onQuoteText));
+});
+
+test('child quotes are removable, separate from the draft, length checked, retained on failure and sent once', async () => {
+  const calls = [];
+  const { input, history, nodes } = childChat({ getSnapshot: () => state, refreshActivity: async () => {},
+    sendSubagentMessage: async (id, value) => {
+      calls.push([id, value]);
+      if (calls.length === 1) throw Object.assign(new Error(), { code: 'operation/unknown' });
+      return { messageId: 'm2' };
+    } });
+  const cards = () => allNodes(input().accessory).find(node => node?.type === 'QuoteCards')?.props;
+  const quote = { kind: 'assistant', text: '只引用本段' };
+  history().onQuote(quote);
+  history().onQuote(quote);
+  history().onQuote({ kind: 'user', text: '另一条' });
+  assert.equal(cards().quotes.length, 2);
+  cards().onRemove(1);
+  assert.deepEqual(cards().quotes, [quote]);
+  assert.equal(input().value, '');
+  assert.equal(input().canSend, true);
+  input().onChange('x'.repeat(15999));
+  assert.equal(input().canSend, false);
+  await input().onSend();
+  assert.equal(calls.length, 0);
+  input().onChange('请解释');
+  await input().onSend();
+  assert.equal(input().disabled, true);
+  assert.equal(cards().onRemove, undefined);
+  assert.deepEqual(cards().quotes, [quote]);
+  assert.equal(history().onQuote, undefined);
+  allNodes(input().accessory).find(node => node.props?.label === '已核对，恢复编辑').props.onPress();
+  await input().onSend();
+  assert.equal(input().value, '');
+  assert.equal(cards(), undefined);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1][0], 'A');
+  assert.deepEqual(decodeQuotes(calls[1][1]), { text: '请解释', quotes: [quote] });
+  assert.deepEqual(nodes().find(node => node.type === 'QuoteCards').props.quotes, [quote]);
+});
+
+test('child scroll pauses six pixels from latest, preserves disjoint pages and resumes at the edge or by button', async () => {
+  let seq = 1;
+  const { history, nodes, input } = childChat({ getSnapshot: () => state, refreshActivity: async () => {},
+    sendSubagentMessage: async () => ({ messageId: 'm' }),
+    loadSubagentHistory: async () => ({ sessionId: 'S', childSessionId: 'A', cursor: seq, hasMore: true,
+      records: [{ event: { seq, type: 'user/message', data: { id: 'm' + seq } } }] }) });
+  const refresh = async () => {
+    nodes().find(node => node.props?.label === '刷新子代理记录').props.onPress();
+    await Promise.resolve();
+  };
+  const scroll = () => nodes().find(node => node.type === 'ScrollView').props;
+  const move = y => scroll().onScroll({ nativeEvent: { contentOffset: { y }, layoutMeasurement: { height: 400 }, contentSize: { height: 1000 } } });
+  let jumps = 0;
+  scroll().ref.current = { scrollToEnd: () => jumps++ };
+  await refresh();
+  scroll().onContentSizeChange();
+  assert.equal(jumps, 1);
+  move(594);
+  assert.ok(nodes().some(node => node.props?.label === '回到最新'));
+  seq = 9;
+  await refresh();
+  assert.equal(history().cursor, 1);
+  input().onChange('测试');
+  await input().onSend();
+  scroll().onContentSizeChange();
+  assert.equal(jumps, 1);
+  // A late older-page reply must not replace the disjoint cut selected by the user.
+  history().onLoadOlder();
+  nodes().find(node => node.props?.label === '有新内容 ↓').props.onPress();
+  await Promise.resolve();
+  assert.equal(history().cursor, 9);
+  assert.equal(jumps, 2);
+  move(590);
+  move(600);
+  scroll().onContentSizeChange();
+  assert.equal(jumps, 3);
 });
 
 test('history pagination keeps the latest cut and only durable user messages settle inbox receipts', () => {

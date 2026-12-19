@@ -2,6 +2,7 @@ import { MAX_SUBAGENT_TEXT, type SessionActivityHistoryValue, type SessionJob, t
 import { useEffect, useRef, useState } from "react";
 import { AppState, Modal, ScrollView, Text, View } from "react-native";
 
+import { encodeQuotes, hasQuote, type ChatQuote } from "../../chat/quote-cards.ts";
 import { PlatformBusinessRpcError } from "../../protocol/platform-client.ts";
 import { failureLabel } from "../../screens/platform-chat/helpers.ts";
 import type { PlatformBusinessState, PlatformBusinessStore } from "../../store/platform-business.ts";
@@ -10,9 +11,12 @@ import { KeyboardViewport } from "../hooks/KeyboardViewport.tsx";
 import { screenEdges, useScreenInsets } from "../hooks/useScreenInsets.ts";
 import { JobOutputView, SubagentHistoryView } from "./ActivityDetailViews.tsx";
 import { appendJobOutput, mergeAgentHistory, oldestRecordSeq, recordedUserMessages, type JobOutputBuffer } from "./activity-helpers.ts";
+import { atLiveEdge } from "./chat-feedback.ts";
+import { ChatZoom } from "./ChatZoom.tsx";
 import { CodexComposer, ComposerIconButton } from "./Composer.tsx";
 import { ChevronRightIcon, RefreshIcon } from "./icons.tsx";
 import { ActionButton, ListRow, text } from "./Primitives.tsx";
+import { QuoteCards } from "./QuoteCards.tsx";
 import { agentDescription, AGENT_ACTIVITY_LABELS, isLiveJob, SessionActivityList, type ActivitySelection, type ActivityTab } from "./SessionActivityList.tsx";
 import { TopBar, TopBarBackButton, TopBarTitle } from "./TopBar.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
@@ -29,7 +33,8 @@ interface Props {
 
 interface Conversation {
   draft: string;
-  awaiting: { messageId: string; value: string }[];
+  quotes: ChatQuote[];
+  awaiting: { messageId: string; value: string; quotes: ChatQuote[] }[];
   sending?: boolean;
   error?: string;
   uncertain?: boolean;
@@ -203,22 +208,60 @@ function AgentChat({ agent, available, business, state, sessionId, title, back, 
   const scroll = useRef<React.ComponentRef<typeof ScrollView>>(null);
   const restore = useRef(positions.get(agent.id));
   const follow = useRef(restore.current === undefined);
+  const [jump, setJump] = useState<"new" | "away" | null>(follow.current ? null : "away");
+  const pendingPage = useRef<SessionActivityHistoryValue | null>(null);
+  const resume = () => {
+    positions.delete(agent.id);
+    follow.current = true;
+    restore.current = undefined;
+    setJump(null);
+    if (pendingPage.current) {
+      setHistory(pendingPage.current);
+      pendingPage.current = null;
+    }
+  };
   const canRead = available && agent.historyAvailable && state.caps.includes("session/activity/history");
   const canSend = canMessageAgent(state, sessionId, agent.id);
-  const conversation: Conversation = conversations.get(agent.id) ?? { draft: "", awaiting: [] };
-  const { draft, awaiting, uncertain } = conversation;
+  const conversation: Conversation = conversations.get(agent.id) ?? { draft: "", quotes: [], awaiting: [] };
+  const { draft, quotes, awaiting, uncertain } = conversation;
+  const payload = encodeQuotes(draft, quotes);
+  const tooLong = payload.length > MAX_SUBAGENT_TEXT;
+  const editable = canSend && !conversation.sending && !uncertain;
+  const addQuote = (value: ChatQuote) => {
+    if (!editable || sending.current || !current() || !value.text.trim()) return;
+    if (hasQuote(quotes, value)) return update(agent.id, { ...conversation, error: "已经引用了这段文字" });
+    const next = [...quotes, value];
+    if (encodeQuotes(draft, next).length > MAX_SUBAGENT_TEXT) {
+      return update(agent.id, { ...conversation, error: "加入引用后消息过长，请选择较短的片段" });
+    }
+    update(agent.id, { draft, awaiting, quotes: next });
+  };
   const read = async (older = false) => {
     if (reading.current || !canRead || !current()) return;
     const beforeSeq = history && oldestRecordSeq(history.records);
     if (older && (!history?.hasMore || beforeSeq == null)) return;
+    const pendingAtStart = pendingPage.current;
     reading.current = true;
     setLoading(older ? "older" : "latest");
     setError("");
-    if (older) follow.current = false;
     try {
       const page = await business.loadSubagentHistory(agent.id, older && history && beforeSeq != null
         ? { throughSeq: history.cursor, beforeSeq } : undefined);
-      if (current()) setHistory((previous) => mergeAgentHistory(previous, page, older));
+      if (!current() || (older && pendingAtStart !== pendingPage.current)) return;
+      if (older) {
+        follow.current = false;
+        setJump(previous => previous ?? "away");
+      } else if (!follow.current && history && page.cursor > history.cursor) {
+        setJump("new");
+      }
+      const merged = mergeAgentHistory(history, page, older);
+      // A non-overlapping poll would discard the page currently being read.
+      if (!older && !follow.current && history && page.hasMore && merged === page) {
+        pendingPage.current = page;
+      } else {
+        if (!older) pendingPage.current = null;
+        setHistory(merged);
+      }
     } catch (err) {
       setError(failureLabel(err, "无法读取子代理记录"));
     } finally {
@@ -236,20 +279,19 @@ function AgentChat({ agent, available, business, state, sessionId, title, back, 
   }, [history, conversation]);
 
   const send = async () => {
-    if (!draft.trim() || draft.length > MAX_SUBAGENT_TEXT || conversation.sending || sending.current || uncertain ||
+    if (!payload.trim() || tooLong || !editable || sending.current ||
       !current() || !canMessageAgent(business.getSnapshot(), sessionId, agent.id)) return;
     sending.current = true;
-    update(agent.id, { draft, awaiting, sending: true });
+    update(agent.id, { draft, quotes, awaiting, sending: true });
     try {
-      const result = await business.sendSubagentMessage(agent.id, draft);
-      update(agent.id, { draft: "", awaiting: [...awaiting, { messageId: result.messageId, value: draft }] });
-      restore.current = undefined;
-      follow.current = true;
+      const result = await business.sendSubagentMessage(agent.id, payload);
+      update(agent.id, { draft: "", quotes: [], awaiting: [...awaiting, { messageId: result.messageId, value: draft, quotes }] });
+      if (!follow.current) setJump("new");
       if (current()) refresh();
     } catch (err) {
       const unknown = !(err instanceof PlatformBusinessRpcError) ||
         ["operation/unknown", "transport/request-timeout", "authority/unavailable", "protocol/bad-frame"].includes(err.code);
-      update(agent.id, { draft, awaiting, uncertain: unknown, error: unknown ? "发送结果未知，请先核对记录，避免重复发送"
+      update(agent.id, { draft, quotes, awaiting, uncertain: unknown, error: unknown ? "发送结果未知，请先核对记录，避免重复发送"
         : failureLabel(err, "消息未发送，已保留草稿") });
     } finally {
       sending.current = false;
@@ -268,36 +310,52 @@ function AgentChat({ agent, available, business, state, sessionId, title, back, 
       <Text numberOfLines={1} style={[muted, { flex: 1 }]}>{`返回主会话 · ${title}`}</Text>
       <ChevronRightIcon color={colors.textSecondary} />
     </ListRow>
-    <ScrollView ref={scroll} style={{ flex: 1 }} keyboardShouldPersistTaps="handled"
-      contentContainerStyle={{ padding: metrics.space.lg, gap: metrics.space.md }}
-      onScroll={({ nativeEvent: event }) => {
-        if (!history || restore.current !== undefined) return;
-        follow.current = event.contentOffset.y + event.layoutMeasurement.height >= event.contentSize.height - 48;
-        if (follow.current) positions.delete(agent.id);
-        else positions.set(agent.id, event.contentOffset.y);
-      }} scrollEventThrottle={100}
-      onContentSizeChange={() => {
-        if (restore.current !== undefined && history) {
-          scroll.current?.scrollTo({ y: restore.current, animated: false });
-          restore.current = undefined;
-        } else if (follow.current) scroll.current?.scrollToEnd({ animated: false });
-      }}>
-      {canRead ? <SubagentHistoryView subagent={agent} records={history?.records ?? []} cursor={history?.cursor ?? null}
-        hasMore={!!history?.hasMore} truncated={!!history?.truncated} loading={loading === "latest"} loadingOlder={loading === "older"}
-        error={error} onLoadOlder={() => void read(true)} onCopyText={onCopyText} />
-        : <Text style={muted}>{available ? "当前无法读取此子代理的记录" : "此子代理已不在当前活动列表中"}</Text>}
-      {canRead && awaiting.map((receipt) => <View key={receipt.messageId} style={{ alignSelf: "flex-end", maxWidth: "84%", gap: 4 }}>
-        <Text selectable style={text(fonts.body, { color: colors.invert, backgroundColor: colors.text, borderRadius: metrics.radius.chip,
-          padding: metrics.space.md })}>{receipt.value}</Text>
-        <Text style={muted}>已送达收件箱，等待记录同步</Text>
-      </View>)}
-    </ScrollView>
+    <View style={{ flex: 1 }}>
+      <ChatZoom>
+        <ScrollView ref={scroll} style={{ flex: 1 }} keyboardShouldPersistTaps="handled"
+          contentContainerStyle={{ padding: metrics.space.lg, gap: metrics.space.md }}
+          onScroll={({ nativeEvent: event }) => {
+            if (!history || restore.current !== undefined) return;
+            if (atLiveEdge(event.contentSize.height - event.layoutMeasurement.height - event.contentOffset.y)) {
+              if (!follow.current) resume();
+            } else {
+              if (follow.current) setJump("away");
+              follow.current = false;
+              positions.set(agent.id, event.contentOffset.y);
+            }
+          }} scrollEventThrottle={16}
+          onLayout={() => { if (history && follow.current) scroll.current?.scrollToEnd({ animated: false }); }}
+          onContentSizeChange={() => {
+            if (restore.current !== undefined && history) {
+              scroll.current?.scrollTo({ y: restore.current, animated: false });
+              restore.current = undefined;
+            } else if (follow.current) scroll.current?.scrollToEnd({ animated: false });
+          }}>
+          {canRead ? <SubagentHistoryView subagent={agent} records={history?.records ?? []} cursor={history?.cursor ?? null}
+            hasMore={!!history?.hasMore} truncated={!!history?.truncated} loading={loading === "latest"} loadingOlder={loading === "older"}
+            error={error} onLoadOlder={() => void read(true)} onCopyText={onCopyText} {...(editable && { onQuote: addQuote })} />
+            : <Text style={muted}>{available ? "当前无法读取此子代理的记录" : "此子代理已不在当前活动列表中"}</Text>}
+          {canRead && awaiting.map((receipt) => <View key={receipt.messageId} style={{ alignSelf: "flex-end", maxWidth: "84%", gap: 4 }}>
+            {!!receipt.quotes.length && <QuoteCards quotes={receipt.quotes} />}
+            {!!receipt.value.trim() && <Text selectable style={text(fonts.body, { color: colors.invert, backgroundColor: colors.text, borderRadius: metrics.radius.chip,
+              padding: metrics.space.md })}>{receipt.value}</Text>}
+            <Text style={muted}>已送达收件箱，等待记录同步</Text>
+          </View>)}
+        </ScrollView>
+      </ChatZoom>
+      {canRead && jump && <ActionButton label={jump === "new" ? "有新内容 ↓" : "回到最新"} size="sm"
+        style={{ position: "absolute", right: metrics.space.lg, bottom: metrics.space.sm }}
+        onPress={() => { resume(); scroll.current?.scrollToEnd({ animated: false }); }} />}
+    </View>
     {canSend ? <CodexComposer inputLabel={`给${label}的消息`} placeholder={`给「${label}」发送消息…`}
-      value={draft} onChange={(value) => update(agent.id, { draft: value, awaiting })} maxLength={MAX_SUBAGENT_TEXT}
-      sendLabel={`发送给${label}`} onSend={send} sending={!!conversation.sending} disabled={!!conversation.sending || !!uncertain}
-      canSend={!!draft.trim()} bottomInset={0} accessory={conversation.error ? <View style={{ gap: metrics.space.xs }}>
-        <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.warn })}>{conversation.error}</Text>
-        {uncertain && <ActionButton label="已核对，恢复编辑" size="sm" onPress={() => update(agent.id, { draft, awaiting })} />}
+      value={draft} onChange={(value) => update(agent.id, { draft: value, quotes, awaiting })} maxLength={MAX_SUBAGENT_TEXT}
+      sendLabel={`发送给${label}`} onSend={send} sending={!!conversation.sending} disabled={!editable}
+      canSend={!!payload.trim() && !tooLong} bottomInset={0} accessory={quotes.length || conversation.error || tooLong ? <View style={{ gap: metrics.space.xs }}>
+        {!!quotes.length && <QuoteCards quotes={quotes} {...(editable && { onRemove: (index: number) =>
+          update(agent.id, { draft, awaiting, quotes: quotes.filter((_, i) => i !== index) }) })} />}
+        {(conversation.error || tooLong) && <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.warn })}>
+          {conversation.error || `含引用的消息不能超过 ${MAX_SUBAGENT_TEXT} 个字符`}</Text>}
+        {uncertain && <ActionButton label="已核对，恢复编辑" size="sm" onPress={() => update(agent.id, { draft, quotes, awaiting })} />}
       </View> : null} /> : <Text style={[muted, { textAlign: "center", padding: metrics.space.md }]}>
       {agent.mode === "one-shot" ? "单次子代理，仅可查看记录" : "当前子代理会话只读"}
     </Text>}

@@ -1,4 +1,5 @@
 import type { TranscriptRow } from "../../chat/transcript.ts";
+import { quotePreview } from "../../chat/quote-cards.ts";
 
 export type ScrubRow = TranscriptRow & { deliveredFiles?: number; awaitingConfirmation?: boolean };
 
@@ -49,7 +50,7 @@ export function extractTurnAnchors(rows: readonly ScrubRow[], pendingAtTail = fa
     if (!row) continue;
 
     if (row.kind === "item" && row.item.kind === "user") {
-      const rawText = row.item.text.replace(/\s+/g, " ").trim();
+      const rawText = quotePreview(row.item.text).replace(/\s+/g, " ").trim();
       const firstAttachment = row.item.attachments?.[0]?.name?.trim();
       const userText = rawText
         ? clampPreview(rawText, MAX_USER_PREVIEW_CHARS)

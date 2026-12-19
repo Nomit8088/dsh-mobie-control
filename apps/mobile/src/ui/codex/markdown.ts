@@ -11,7 +11,7 @@ export type MarkdownNode =
   | { type: "code"; language?: string; content: string; closed: boolean; rawContent?: string }
   | { type: "quote"; children: MarkdownNode[] }
   | { type: "list"; ordered: boolean; start: number; items: MarkdownListItem[] }
-  | { type: "table"; alignments: ("left" | "center" | "right")[]; header: MarkdownInline[][]; rows: MarkdownInline[][][]; partialRow?: boolean }
+  | { type: "table"; alignments: ("left" | "center" | "right")[]; header: MarkdownInline[][]; rows: MarkdownInline[][][]; partialRow?: boolean; rawContent?: string }
   | { type: "rule" };
 
 export interface MarkdownListItem {
@@ -431,8 +431,12 @@ function parseBlocks(content: string, depth: number, located?: PositionedMarkdow
         rows.push(table.cells.map((_, column) => inline(cells[column] ?? "")));
         index += 1;
       }
-      emit({ type: "table", alignments: table.alignments, header: table.cells.map(inline), rows,
-        ...(streaming && rows.length && index === lines.length ? { partialRow: true } : {}) });
+      const grid: MarkdownNode = { type: "table", alignments: table.alignments, header: table.cells.map(inline), rows,
+        ...(streaming && rows.length && index === lines.length ? { partialRow: true } : {}) };
+      const source = lines.slice(first, index);
+      const rawContent = endings ? source.map((line, i) => i + 1 === source.length ? line : line + endings[first + i]).join("") : source.join("\n");
+      Object.defineProperty(grid, "rawContent", { value: rawContent });
+      emit(grid);
       continue;
     }
     const paragraph = [line];

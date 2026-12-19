@@ -12,6 +12,7 @@ import { AccessibilityInfo, useColorScheme } from "react-native";
 import { getNativeModule } from "../../modules/dsh-mobile-native/index.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
 import {
+  chatZoomPercent,
   type FontScaleName,
   type ResolvedScheme,
   type ThemeMode,
@@ -34,6 +35,7 @@ export const SETTINGS_AVATAR_STORAGE_KEY = "appearance.avatar";
 export interface AppearanceSettings {
   mode: ThemeMode;
   fontScale: FontScaleName;
+  chatZoom: number;
   haptics: boolean;
   simplifiedShadows: boolean;
   showSessionGoal: boolean;
@@ -47,6 +49,7 @@ export interface AppearanceSettings {
 const DEFAULT_SETTINGS: AppearanceSettings = {
   mode: "dark",
   fontScale: "standard",
+  chatZoom: 100,
   haptics: true,
   simplifiedShadows: false,
   showSessionGoal: true,
@@ -65,6 +68,7 @@ export interface ThemeContextValue {
   settingsLoaded: boolean;
   setMode(mode: ThemeMode): void;
   setFontScale(fontScale: FontScaleName): void;
+  setChatZoom(percent: number): void;
   setHaptics(value: boolean): void;
   setSimplifiedShadows(value: boolean): void;
   setShowSessionGoal(value: boolean): void;
@@ -102,6 +106,7 @@ function parseSettings(raw: string | null, hasCustomAvatar: boolean): Appearance
         fontScale === "small" || fontScale === "standard" || fontScale === "large"
           ? fontScale
           : DEFAULT_SETTINGS.fontScale,
+      chatZoom: chatZoomPercent(record.chatZoom),
       haptics: typeof record.haptics === "boolean" ? record.haptics : DEFAULT_SETTINGS.haptics,
       simplifiedShadows: typeof simplifiedShadows === "boolean" ? simplifiedShadows : DEFAULT_SETTINGS.simplifiedShadows,
       showSessionGoal: typeof showSessionGoal === "boolean" ? showSessionGoal : DEFAULT_SETTINGS.showSessionGoal,
@@ -201,6 +206,7 @@ export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
 
   const setMode = useCallback((mode: ThemeMode) => update({ mode }), [update]);
   const setFontScale = useCallback((fontScale: FontScaleName) => update({ fontScale }), [update]);
+  const setChatZoom = useCallback((percent: number) => update({ chatZoom: chatZoomPercent(percent) }), [update]);
   const setHaptics = useCallback((haptics: boolean) => update({ haptics }), [update]);
   const setSimplifiedShadows = useCallback(
     (simplifiedShadows: boolean) => update({ simplifiedShadows }),
@@ -268,6 +274,7 @@ export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
       settingsLoaded,
       setMode,
       setFontScale,
+      setChatZoom,
       setHaptics,
       setSimplifiedShadows,
       setShowSessionGoal,
@@ -287,6 +294,7 @@ export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
       settingsLoaded,
       setMode,
       setFontScale,
+      setChatZoom,
       setHaptics,
       setSimplifiedShadows,
       setShowSessionGoal,

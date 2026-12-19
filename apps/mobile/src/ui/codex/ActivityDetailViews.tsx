@@ -1,8 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, AppState, Pressable, ScrollView, Text, View } from "react-native";
 import type { SessionRecord, SessionSubagent } from "@dsh-mobile/protocol";
 
+import { fullAnswers } from "../../chat/answer-copy.ts";
 import { messageRunEdges, transcriptRunRole } from "../../chat/message-runs.ts";
+import { messageText } from "../../chat/message-quote.ts";
+import type { ChatQuote } from "../../chat/quote-cards.ts";
 import { ChatRow } from "./ChatRows.tsx";
 import { StopIcon } from "./icons.tsx";
 import { ActionButton, Badge, Card, Pill, text } from "./Primitives.tsx";
@@ -204,6 +207,7 @@ export interface SubagentHistoryViewProps {
   loadingOlder: boolean;
   error?: string | undefined;
   onLoadOlder: () => void;
+  onQuote?: (value: ChatQuote) => void;
   onCopyText?: ((value: string) => void) | undefined;
 }
 
@@ -217,6 +221,7 @@ export function SubagentHistoryView({
   loadingOlder,
   error,
   onLoadOlder,
+  onQuote,
   onCopyText,
 }: SubagentHistoryViewProps) {
   const colors = useCodexColors();
@@ -226,11 +231,10 @@ export function SubagentHistoryView({
   const [detailReasoning, setDetailReasoning] = useState<string | null>(null);
   const muted = text(fonts.small, { color: colors.textSecondary, lineHeight: Math.round(fonts.small * 1.45) });
 
-  const rows = cursor !== null
-    ? buildSubagentRows(subagent.id, cursor, records, hasMore)
-    : [];
-  const runRoles = rows.map(transcriptRunRole);
-  const oldest = oldestRecordSeq(records);
+  const { rows, runRoles, answers, oldest } = useMemo(() => {
+    const rows = cursor === null ? [] : buildSubagentRows(subagent.id, cursor, records, hasMore);
+    return { rows, runRoles: rows.map(transcriptRunRole), answers: fullAnswers([...rows].reverse()), oldest: oldestRecordSeq(records) };
+  }, [subagent.id, cursor, records, hasMore]);
 
   const toggleTools = (items: readonly ChatToolItem[]) => {
     const first = items[0];
@@ -319,6 +323,14 @@ export function SubagentHistoryView({
               onOpenTool={setDetailTool}
               onOpenReasoning={setDetailReasoning}
               onCopyText={onCopyText}
+              fullAnswer={row.kind === "item" ? answers.get(row.item.id) : undefined}
+              {...(onQuote && {
+                onQuoteText: (text, kind) => onQuote({ text, kind }),
+                onQuoteMessage: item => {
+                  const value = messageText(item);
+                  if (value) onQuote({ kind: value.kind, text: value.text, ...(value.truncated && { truncated: true }) });
+                },
+              })}
             />
           ))}
         </View>

@@ -4,7 +4,9 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Animated, Easing, Pressable, Text, View } from "react-native";
 import { isDurableAttachmentId } from "@dsh-mobile/protocol";
 
-import { messageText } from "../../chat/message-quote.ts";
+import { decodeQuotes } from "../../chat/quote-cards.ts";
+import { QuoteCards } from "./QuoteCards.tsx";
+import { ParagraphActions } from "./ParagraphActions.tsx";
 import { messageDate, type TranscriptRow, type TurnForkPoint } from "../../chat/transcript.ts";
 import type { MessageRunEdges } from "../../chat/message-runs.ts";
 import type { ChatAttachmentView, ChatItem, ChatToolItem } from "../../contracts/chat.ts";
@@ -21,6 +23,7 @@ import { ToolCallGroup } from "./ToolCallViews.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 type Message = Extract<ChatItem, { kind: "assistant" | "user" }>;
+type QuoteText = (text: string, kind: Message["kind"]) => void;
 
 export function MessageTime({ time }: { time: number }) {
   const colors = useCodexColors();
@@ -59,17 +62,18 @@ export function BubbleAction({ kind, accessibilityLabel, onPress }: {
   </Pressable>;
 }
 
-function UserBubble({ item, onCopyText, onQuoteMessage, onOpenImageAttachment }: {
+function UserBubble({ item, onCopyText, onQuoteMessage, onQuoteText, onOpenImageAttachment }: {
   item: Extract<Message, { kind: "user" }>;
+  onQuoteText?: QuoteText | undefined;
   onCopyText?: ((value: string) => void) | undefined;
   onQuoteMessage?: ((item: ChatItem) => void) | undefined;
   onOpenImageAttachment?: ((attachment: ChatAttachmentView) => void) | undefined;
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
-  const body = item.text.trim();
-  const canCopy = Boolean(body && onCopyText);
-  const canQuote = Boolean(onQuoteMessage && messageText(item) !== null);
+  const { text: body, quotes } = decodeQuotes(item.text);
+  const canCopy = Boolean(body.trim() && onCopyText);
+  const canQuote = Boolean(body.trim() && onQuoteMessage);
   return <View style={{ alignSelf: "flex-end", alignItems: "flex-end", maxWidth: "86%", gap: metrics.space.xs }}>
     {item.attachments?.map((attachment, index) => {
       const canPreview = attachment.kind === "image" && isDurableAttachmentId(attachment.attachmentId) && onOpenImageAttachment !== undefined;
@@ -127,25 +131,29 @@ function UserBubble({ item, onCopyText, onQuoteMessage, onOpenImageAttachment }:
         </View>
       </View>;
     })}
-    {(body || item.truncated) ? <View style={{ maxWidth: "100%", paddingHorizontal: metrics.space.lg,
+    {(body.trim() || quotes.length || item.truncated) ? <View style={{ maxWidth: "100%", paddingHorizontal: metrics.space.lg,
       paddingVertical: metrics.space.md, borderRadius: 22, borderBottomRightRadius: 6, backgroundColor: colors.accentSoft,
       gap: metrics.space.xs }}>
-      {body ? <Text selectable style={text(fonts.body, {
+      {quotes.length > 0 && <QuoteCards quotes={quotes} />}
+      {body.trim() ? <ParagraphActions plain text={body} onCopy={onCopyText} onQuote={onQuoteText && (value => onQuoteText(value, "user"))}>
+        <Text selectable={!onCopyText && !onQuoteText} style={text(fonts.body, {
         color: colors.text, lineHeight: Math.round(fonts.body * 1.45),
-      })}>{item.text}</Text> : null}
+      })}>{body}</Text></ParagraphActions> : null}
       {item.truncated && <Text style={text(fonts.tiny, { color: colors.warn })}>内容过长 · 已截断</Text>}
     </View> : null}
     <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.xs }}>
-      {canQuote && <BubbleAction kind="quote" accessibilityLabel="引用此消息" onPress={() => onQuoteMessage?.(item)} />}
-      {canCopy && <BubbleAction kind="copy" accessibilityLabel="复制此消息" onPress={() => onCopyText?.(item.text)} />}
+      {canQuote && <BubbleAction kind="quote" accessibilityLabel="引用此消息" onPress={() => onQuoteMessage?.({ ...item, text: body })} />}
+      {canCopy && <BubbleAction kind="copy" accessibilityLabel="复制此消息" onPress={() => onCopyText?.(body)} />}
       <MessageTime time={item.time} />
     </View>
   </View>;
 }
 
 function AssistantBubble({ content, reasoning, time, truncated, streaming = false, linksEnabled = true, onOpenReasoning, onCopyText, onQuote, onFork,
-  assistantIdentity, runEdges = SOLO_RUN }: {
+  assistantIdentity, runEdges = SOLO_RUN, onQuoteText, fullAnswer }: {
   content: string;
+  onQuoteText?: QuoteText | undefined;
+  fullAnswer?: string | undefined;
   reasoning?: string | undefined;
   time?: number;
   truncated?: boolean | undefined;
@@ -161,16 +169,13 @@ function AssistantBubble({ content, reasoning, time, truncated, streaming = fals
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const { settings } = useTheme();
-  const [revealed, setRevealed] = useState(false);
   const hasText = content.trim().length > 0;
   const hasReasoning = reasoning !== undefined && reasoning.trim().length > 0 && onOpenReasoning !== undefined;
   const canCopy = !streaming && hasText && onCopyText !== undefined;
   const canQuote = !streaming && hasText && onQuote !== undefined;
   const canFork = !streaming && hasText && onFork !== undefined;
   const hasActions = canCopy || canQuote || canFork;
-  // Earlier replies in a run keep their actions behind a long press; the last reply always shows them.
-  const actionsOnDemand = !runEdges.last && !streaming && hasActions;
-  const showActions = (time !== undefined || hasActions) && (!actionsOnDemand || revealed);
+  const showActions = (time !== undefined || hasActions) && (runEdges.last || !!fullAnswer || canFork);
   // The framed card separates replies from user bubbles and keeps long Markdown answers readable.
   const body = <View style={{ paddingHorizontal: metrics.space.lg, paddingVertical: metrics.space.md, borderRadius: 18, borderBottomLeftRadius: 4,
     backgroundColor: colors.bg, borderWidth: 1, borderColor: streaming ? colors.borderStrong : colors.border, gap: metrics.space.sm }}>
@@ -185,7 +190,9 @@ function AssistantBubble({ content, reasoning, time, truncated, streaming = fals
       <ChevronRightIcon size={11} color={colors.textTertiary} />
     </Pressable>}
     {(hasText || (streaming && !hasReasoning)) && <ChatReveal signal={streaming ? hasText : undefined}>
-    {hasText && <MarkdownBlock source={content} linksEnabled={linksEnabled} onCopyCode={onCopyText} selectable={!actionsOnDemand} />}
+    {hasText && <ParagraphActions text={content} onCopy={onCopyText} onQuote={onQuoteText && (value => onQuoteText(value, "assistant"))}>
+      <MarkdownBlock source={content} linksEnabled={linksEnabled} onCopyCode={onCopyText} selectable={!onCopyText && !onQuoteText} />
+    </ParagraphActions>}
     {streaming && !hasText && !hasReasoning && <Text style={text(fonts.body, { color: colors.textSecondary })}>正在组织回答…</Text>}
     </ChatReveal>}
     {streaming && (hasText || !hasReasoning) && (
@@ -195,22 +202,16 @@ function AssistantBubble({ content, reasoning, time, truncated, streaming = fals
     )}
     {truncated && <Text style={text(fonts.tiny, { color: colors.warn })}>内容过长 · 已截断</Text>}
   </View>;
-  return <View style={{ alignSelf: "flex-start", width: "94%", gap: metrics.space.xs, marginTop: runEdges.first ? 0 : -metrics.space.xs }}>
+  return <View style={{ alignSelf: "flex-start", width: "100%", gap: metrics.space.xs, marginTop: runEdges.first ? 0 : -metrics.space.xs }}>
     {runEdges.first && <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
       {assistantIdentity?.avatar ?? <SessionAvatar status="history" variant="reply" />}
       <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600", flexShrink: 1 })}>
         {assistantIdentity?.name ?? resolveAssistantDisplayName(settings.assistantName)}
       </Text>
     </View>}
-    {actionsOnDemand ? <Pressable onLongPress={() => setRevealed((value) => !value)} delayLongPress={320}
-      accessibilityHint={revealed ? "长按收起操作" : "长按显示复制等操作"}
-      accessibilityActions={[{ name: "longpress", label: revealed ? "收起操作" : "显示操作" }]}
-      onAccessibilityAction={(event) => { if (event.nativeEvent.actionName === "longpress") setRevealed((value) => !value); }}
-      style={({ pressed }) => ({ borderRadius: 18, opacity: pressed ? 0.8 : 1 })}>
-      {body}
-    </Pressable> : body}
+    {body}
     {showActions && <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 2 }}>
-      {canCopy && <BubbleAction kind="copy" accessibilityLabel="复制助手回复" onPress={() => onCopyText(content)} />}
+      {canCopy && <BubbleAction kind="copy" accessibilityLabel={fullAnswer ? "复制本轮完整回答" : "复制助手回复"} onPress={() => onCopyText(fullAnswer ?? content)} />}
       {canQuote && <BubbleAction kind="quote" accessibilityLabel="引用助手回复" onPress={onQuote} />}
       {canFork && <BubbleAction kind="fork" accessibilityLabel="从此轮分叉" onPress={onFork} />}
       {time !== undefined && <MessageTime time={time} />}
@@ -220,8 +221,10 @@ function AssistantBubble({ content, reasoning, time, truncated, streaming = fals
 
 const SOLO_RUN: MessageRunEdges = { first: true, last: true };
 
-export function ChatMessageRow({ item, linksEnabled = true, onCopyText, onQuoteMessage, onOpenImageAttachment, onFork, assistantIdentity, runEdges }: {
+export function ChatMessageRow({ item, linksEnabled = true, onCopyText, onQuoteMessage, onQuoteText, fullAnswer, onOpenImageAttachment, onFork, assistantIdentity, runEdges }: {
   item: Message;
+  onQuoteText?: QuoteText | undefined;
+  fullAnswer?: string | undefined;
   linksEnabled?: boolean;
   onCopyText?: ((value: string) => void) | undefined;
   onQuoteMessage?: ((item: ChatItem) => void) | undefined;
@@ -232,10 +235,10 @@ export function ChatMessageRow({ item, linksEnabled = true, onCopyText, onQuoteM
   runEdges?: MessageRunEdges | undefined;
 }) {
   return item.kind === "user"
-    ? <UserBubble item={item} onCopyText={onCopyText} onQuoteMessage={onQuoteMessage} onOpenImageAttachment={onOpenImageAttachment} />
+    ? <UserBubble item={item} onCopyText={onCopyText} onQuoteMessage={onQuoteMessage} onQuoteText={onQuoteText} onOpenImageAttachment={onOpenImageAttachment} />
     : <AssistantBubble content={item.text} time={item.time} truncated={item.truncated} linksEnabled={linksEnabled}
         onCopyText={onCopyText} onFork={onFork} assistantIdentity={assistantIdentity} runEdges={runEdges}
-        onQuote={onQuoteMessage && messageText(item) !== null ? () => onQuoteMessage(item) : undefined} />;
+        onQuoteText={onQuoteText} fullAnswer={fullAnswer} onQuote={onQuoteMessage ? () => onQuoteMessage(item) : undefined} />;
 }
 
 function CompactionIcon() {
@@ -334,8 +337,10 @@ function CompactionSummary({ item, onCopyText }: {
   </View>;
 }
 
-export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenReasoning, onOpenDeliverable, onOpenImageAttachment, onCopyText, onQuoteMessage, onForkTurn, compactionOutcomeUnknown, runEdges }: {
+export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenReasoning, onOpenDeliverable, onOpenImageAttachment, onCopyText, onQuoteMessage, onQuoteText, fullAnswer, onForkTurn, compactionOutcomeUnknown, runEdges }: {
   row: TranscriptRow;
+  onQuoteText?: QuoteText | undefined;
+  fullAnswer?: string | undefined;
   runEdges?: MessageRunEdges | undefined;
   expandedTools: ReadonlySet<string>;
   onToggleTools: (items: readonly ChatToolItem[]) => void;
@@ -351,7 +356,7 @@ export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenR
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   if (row.kind === "streaming") return <AssistantBubble content={row.text} reasoning={row.reasoningText} streaming onOpenReasoning={onOpenReasoning}
-    onCopyText={onCopyText} runEdges={runEdges} />;
+    onCopyText={onCopyText} onQuoteText={onQuoteText} runEdges={runEdges} />;
   if (row.kind === "date") {
     const line = { flex: 1, height: 1, backgroundColor: colors.hairline };
     return <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm, paddingVertical: metrics.space.xs }}>
@@ -368,6 +373,7 @@ export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenR
   const { item, forkPoint } = row;
   if (item.kind === "user" || item.kind === "assistant") {
     return <ChatMessageRow item={item} onCopyText={onCopyText} onQuoteMessage={onQuoteMessage} onOpenImageAttachment={onOpenImageAttachment}
+      onQuoteText={onQuoteText} fullAnswer={fullAnswer}
       onFork={forkPoint && onForkTurn ? () => onForkTurn(forkPoint) : undefined} runEdges={runEdges} />;
   }
   if (item.kind === "tool") return tools([item]);

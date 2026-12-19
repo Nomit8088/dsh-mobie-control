@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { Pressable, ScrollView, Text, View, useWindowDimensions } from "react-native";
+import { Modal, Pressable, ScrollView, Share, Text, View, useWindowDimensions } from "react-native";
+import { screenEdges, useScreenInsets } from "../hooks/useScreenInsets.ts";
+import { useMarkdownScroll } from "./MarkdownScroll.tsx";
 import { text } from "./Primitives.tsx";
 import type { MarkdownInline, MarkdownNode } from "./markdown.ts";
 import { metrics, type CodexColors } from "./tokens.ts";
@@ -37,16 +39,25 @@ function columns(available: number, em: number, names: string[], values: string[
   return widths.map(w => w + 2 * padding);
 }
 
-export function ReplyTable({ node, colors, size, selectable, renderCell }: {
+interface TableProps {
   node: Extract<MarkdownNode, { type: "table" }>;
   colors: CodexColors;
   size: number;
   selectable: boolean;
-  renderCell: (cell: MarkdownInline[]) => ReactNode;
-}) {
+  adaptive: boolean;
+  onCopy?: ((value: string) => void | Promise<unknown>) | undefined;
+  renderCell: (cell: MarkdownInline[], size?: number) => ReactNode;
+}
+
+export function ReplyTable({ node, colors, size, selectable, renderCell, adaptive, onCopy }: TableProps) {
   const window = useWindowDimensions();
   const [width, setWidth] = useState(0);
   const [limit, setLimit] = useState(pageSize);
+  const [expanded, setExpanded] = useState(false);
+  const [height, setHeight] = useState(0);
+  const maxHeight = Math.max(144, Math.min(320, Math.floor(window.height * 0.4)));
+  const clipped = height > maxHeight;
+  const scroll = useMarkdownScroll(clipped);
   const available = Math.max(0, width - 2);
   const first = node.partialRow && node.rows.length === 1 ? undefined : node.rows[0];
   const names = node.header.map(label);
@@ -60,25 +71,35 @@ export function ReplyTable({ node, colors, size, selectable, renderCell }: {
   const [lock, setLock] = useState<{ batch: typeof batch; widths: number[] }>();
   const locked = lock?.batch === batch;
   const em = size * window.fontScale;
-  const widths = locked ? lock.widths : names.map(() => Math.max(2 * em + 2 * padding, Math.floor(available / names.length)));
-  const horizontal = widths.reduce((sum, w) => sum + w, 0) > available;
-  const cellStyle = (header: boolean, column: number) => text(size, { color: colors.text, weight: header ? "600" : "400",
-    lineHeight: Math.round(size * 1.5), textAlign: node.alignments[column] ?? "left" });
+  const widths = !adaptive ? names.map(() => 168) : locked ? lock.widths : names.map(() => Math.max(2 * em + 2 * padding, Math.floor(available / names.length)));
+  const gridWidth = widths.reduce((sum, w) => sum + w, 0);
+  const horizontal = gridWidth > available;
+  const cellStyle = (header: boolean, column: number, font = size) => text(font, { color: colors.text, weight: header ? "600" : "400",
+    lineHeight: Math.round(font * 1.5), textAlign: node.alignments[column] ?? "left" });
   const rows = [node.header, ...node.rows.slice(0, limit)];
-  const grid = <View>{rows.map((row, r) => (
+  const grid = (scale = 1, full = false) => <View style={{ width: gridWidth * scale, flexShrink: 0 }} onLayout={full ? undefined : event => {
+    const { width, height } = event.nativeEvent.layout;
+    scroll.content(width, height);
+    setHeight(height);
+  }}>{rows.map((row, r) => (
     <View key={r} style={{ flexDirection: "row", backgroundColor: r ? colors.bgElevated : colors.bgRow }}>
-      {row.map((cell, c) => <View key={c} style={{ width: widths[c], minWidth: 0,
-        paddingHorizontal: padding, paddingVertical: metrics.space.sm, borderTopWidth: r ? 1 : 0, borderColor: colors.border }}>
+      {row.map((cell, c) => <View key={c} style={{ width: widths[c]! * scale, minWidth: 0,
+        paddingHorizontal: padding * scale, paddingVertical: metrics.space.sm * scale, borderTopWidth: r ? 1 : 0, borderColor: colors.border }}>
         <Text selectable={selectable} accessibilityRole={r ? undefined : "header"}
           accessibilityLabel={r ? `第${r}行，${names[c] || `第${c + 1}列`}，${label(cell)}` : names[c]}
-          style={cellStyle(!r, c)}>{renderCell(cell)}</Text>
+          style={cellStyle(!r, c, size * scale)}>{renderCell(cell, size * scale)}</Text>
       </View>)}
     </View>
   ))}</View>;
   const more = Math.min(pageSize, node.rows.length - limit);
+  const body = horizontal ? <ScrollView ref={scroll.horizontal} horizontal style={{ flexShrink: 0 }} nestedScrollEnabled={!clipped} scrollEnabled={!clipped}>{grid()}</ScrollView> : grid();
+  const next = more > 0 && <Pressable accessibilityRole="button" onPress={() => setLimit(count => count + pageSize)}
+    style={{ minHeight: 48, flexShrink: 1, alignItems: "center", justifyContent: "center" }}>
+    <Text style={text(size, { color: colors.accent })}>展开后 {more} 行（共 {node.rows.length} 行）</Text>
+  </Pressable>;
   return <View onLayout={event => setWidth(Math.floor(event.nativeEvent.layout.width))}
     style={{ alignSelf: "stretch", minWidth: 0, borderWidth: 1, borderColor: colors.border, borderRadius: metrics.radius.card / 2, overflow: "hidden" }}>
-    {available > 0 && first && !locked && <View key={key} pointerEvents="none" importantForAccessibility="no-hide-descendants"
+    {adaptive && available > 0 && first && !locked && <View key={key} pointerEvents="none" importantForAccessibility="no-hide-descendants"
       accessibilityElementsHidden style={{ position: "absolute", width: "100%", height: 1, opacity: 0 }}>
       {/* 横向内容区不限制文字宽度，测量与可见单元格共用字重、行内样式和系统缩放。 */}
       <ScrollView horizontal scrollEnabled={false} contentContainerStyle={{ alignItems: "flex-start" }}>
@@ -93,10 +114,77 @@ export function ReplyTable({ node, colors, size, selectable, renderCell }: {
           }}>{cell.length ? renderCell(cell) : " "}</Text>)}
       </ScrollView>
     </View>}
-    {horizontal ? <ScrollView horizontal nestedScrollEnabled>{grid}</ScrollView> : grid}
-    {more > 0 && <Pressable accessibilityRole="button" onPress={() => setLimit(count => count + pageSize)}
-      style={{ minHeight: 48, alignItems: "center", justifyContent: "center" }}>
-      <Text style={text(size, { color: colors.accent })}>展开后 {more} 行（共 {node.rows.length} 行）</Text>
-    </Pressable>}
+    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: metrics.space.sm }}>
+      {next || <Text style={text(size, { color: colors.textSecondary })}>表格 · {node.rows.length} 行</Text>}
+      <Pressable accessibilityRole="button" accessibilityLabel="全屏查看表格" onPress={() => setExpanded(true)}
+        style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}>
+        <View style={{ width: 16, height: 16, flexWrap: "wrap", gap: 4 }}>
+          {[0, 1, 2, 3].map(i => <View key={i} style={{ width: 6, height: 6, borderColor: colors.textSecondary,
+            borderTopWidth: i % 2 ? 0 : 2, borderBottomWidth: i % 2 ? 2 : 0, borderLeftWidth: i < 2 ? 2 : 0, borderRightWidth: i < 2 ? 0 : 2 }} />)}
+        </View>
+      </Pressable>
+    </View>
+    <View {...(clipped || horizontal ? scroll.handlers : {})} collapsable={false} onLayout={({ nativeEvent: { layout } }) => scroll.viewport(layout.width, layout.height)}>
+      {clipped ? <ScrollView ref={scroll.vertical} scrollEnabled={false} style={{ height: maxHeight }}>{body}</ScrollView> : body}
+    </View>
+    {expanded && <TablePreview grid={grid} next={next} colors={colors} raw={node.rawContent} onCopy={onCopy}
+      width={gridWidth} close={() => setExpanded(false)} />}
   </View>;
+}
+
+function TablePreview({ grid, next, colors, raw, onCopy, width, close }: {
+  grid: (scale: number, full: boolean) => ReactNode;
+  next: ReactNode;
+  colors: CodexColors;
+  raw: string | undefined;
+  onCopy: TableProps["onCopy"];
+  width: number;
+  close: () => void;
+}) {
+  const insets = useScreenInsets();
+  const [viewport, setViewport] = useState(0);
+  const [manual, setManual] = useState<number>();
+  const [notice, setNotice] = useState("");
+  const fit = Math.max(0.4, Math.min(1, viewport ? viewport / width : 1));
+  const scale = manual ?? fit;
+  const zoom = (factor: number) => setManual(previous => Math.max(0.4, Math.min(3, (previous ?? fit) * factor)));
+  const scroll = useMarkdownScroll(true, zoom, () => setManual(manual === undefined ? 1 : undefined));
+  const copy = async () => {
+    if (!raw) return;
+    setNotice("");
+    try {
+      if (onCopy) await onCopy(raw);
+      else await Share.share({ message: raw });
+    } catch { setNotice(onCopy ? "复制失败" : "分享失败"); }
+  };
+  const button = (title: string, press: () => void, label = title) => <Pressable accessibilityRole="button" accessibilityLabel={label} onPress={press}
+    style={{ minHeight: 44, minWidth: 44, alignItems: "center", justifyContent: "center", paddingHorizontal: 8 }}>
+    <Text style={text(metrics.font.body, { color: colors.mentionInk })}>{title}</Text>
+  </Pressable>;
+  return <Modal visible statusBarTranslucent onRequestClose={close}>
+    <View style={{ flex: 1, ...screenEdges(insets), paddingBottom: insets.bottom, backgroundColor: colors.bg }}>
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+        {button("返回", close)}
+        <Text accessibilityLiveRegion="polite" style={text(metrics.font.body, { color: colors.text, weight: "600" })}>{notice || "表格预览"}</Text>
+        {raw && button(onCopy ? "复制" : "分享", copy, onCopy ? "复制原始 Markdown 表格" : "分享原始 Markdown 表格")}
+      </View>
+      <View {...scroll.handlers} collapsable={false} style={{ flex: 1 }} onLayout={({ nativeEvent: { layout } }) => {
+        scroll.viewport(layout.width, layout.height);
+        setViewport(layout.width);
+      }}>
+        <ScrollView ref={scroll.vertical} scrollEnabled={false} style={{ flex: 1 }}>
+          <ScrollView ref={scroll.horizontal} horizontal style={{ flexShrink: 0 }} scrollEnabled={false} onContentSizeChange={scroll.content}>
+            {grid(scale, true)}
+          </ScrollView>
+        </ScrollView>
+      </View>
+      {next}
+      <View style={{ flexDirection: "row", justifyContent: "center", flexWrap: "wrap" }}>
+        {button("−", () => zoom(1 / 1.2), "缩小表格")}
+        {button(`${Math.round(scale * 100)}%`, () => setManual(1), "恢复原始大小")}
+        {button("＋", () => zoom(1.2), "放大表格")}
+        {button("适应宽度", () => setManual(undefined))}
+      </View>
+    </View>
+  </Modal>;
 }

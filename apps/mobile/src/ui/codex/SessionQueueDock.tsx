@@ -2,6 +2,8 @@ import { useState, type ReactNode } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 
 import type { QueuedMessageView } from "../../chat/queue.ts";
+import { decodeQuotes, encodeQuotes, quotePreview } from "../../chat/quote-cards.ts";
+import { QuoteCards } from "./QuoteCards.tsx";
 import { ArrowUpIcon, PencilIcon, TrashIcon } from "./icons.tsx";
 import { RotatingChevron } from "./Motion.tsx";
 import { ActionButton, text } from "./Primitives.tsx";
@@ -47,10 +49,16 @@ export function SessionQueueDock({ items, busy, canUpdate, canSteer, onSave, onD
   const fonts = useCodexFonts();
   const [expanded, setExpanded] = useState(false);
   const [openId, setOpenId] = useState<string | null>(null);
-  const [edit, setEdit] = useState<{ original: string; value: string } | null>(null);
+  const [edit, setEdit] = useState<({ original: string; prefix: string } & ReturnType<typeof decodeQuotes>) | null>(null);
+  const beginEdit = (original: string) => {
+    const { text, quotes } = decodeQuotes(original);
+    const prefix = quotes.length && original.startsWith("/") ? original.slice(0, original.indexOf("\n") + 1) : "";
+    setEdit({ original, prefix, text: text.slice(prefix.length), quotes });
+  };
   // The card follows the live queue: once the host sends or removes the message it closes by itself.
   const opened = items.find((item) => item.id === openId) ?? null;
-  const editing = opened !== null && canUpdate ? edit?.value ?? null : null;
+  const editing = opened !== null && canUpdate && edit ? edit.prefix + encodeQuotes(edit.text, edit.quotes) : null;
+  const shown = decodeQuotes(opened?.text ?? "");
   const changed = opened?.text !== edit?.original || !opened?.textOnly;
   const multiple = items.length > 1;
   const open = !multiple || expanded;
@@ -72,15 +80,15 @@ export function SessionQueueDock({ items, busy, canUpdate, canSteer, onSave, onD
     </Pressable>}
     {open && items.map((item, index) => <View key={item.id} style={{ minHeight: 52, flexDirection: "row", alignItems: "center",
       paddingLeft: metrics.space.xs, borderTopWidth: multiple || index > 0 ? 1 : 0, borderTopColor: colors.border }}>
-      <Pressable accessibilityRole="button" accessibilityLabel={`待发送消息，${item.text}`} accessibilityHint="查看完整内容"
+      <Pressable accessibilityRole="button" accessibilityLabel={`待发送消息，${quotePreview(item.text)}`} accessibilityHint="查看完整内容"
         onPress={() => { setEdit(null); setOpenId(item.id); }}
         style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 52, flexDirection: "row", alignItems: "center", gap: metrics.space.sm,
           paddingLeft: metrics.space.sm, paddingVertical: metrics.space.sm, opacity: pressed ? 0.7 : 1 })}>
         {!multiple && <SessionActionIcon kind="queue" />}
         <Text numberOfLines={2} ellipsizeMode="tail"
-          style={text(fonts.small, { color: colors.text, flex: 1, lineHeight: Math.round(fonts.small * 1.4) })}>{item.text}</Text>
+          style={text(fonts.small, { color: colors.text, flex: 1, lineHeight: Math.round(fonts.small * 1.4) })}>{quotePreview(item.text)}</Text>
       </Pressable>
-      {canEdit(item) && <RowButton label="编辑待发送消息" disabled={busy} onPress={() => { setEdit({ original: item.text, value: item.text }); setOpenId(item.id); }}>
+      {canEdit(item) && <RowButton label="编辑待发送消息" disabled={busy} onPress={() => { beginEdit(item.text); setOpenId(item.id); }}>
         <PencilIcon size={16} color={colors.textSecondary} />
       </RowButton>}
       {canUpdate && <RowButton label="删除待发送消息" disabled={busy} onPress={() => onDelete(item)}>
@@ -94,23 +102,28 @@ export function SessionQueueDock({ items, busy, canUpdate, canSteer, onSave, onD
     <CodexSheet visible={opened !== null} onClose={closeCard} title="待发送消息" subtitle={opened ? TARGET_HINT[opened.target] : undefined}
       bottomInset={0} avoidKeyboard>
       {opened && <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.md }}>
-        {editing === null ? <>
+        {editing === null || !edit ? <>
           <View style={{ backgroundColor: colors.bgRow, borderRadius: metrics.radius.card, borderWidth: 1, borderColor: colors.border,
             padding: metrics.space.md }}>
-            <Text selectable style={text(fonts.body, { color: colors.text, lineHeight: Math.round(fonts.body * 1.5) })}>{opened.text}</Text>
+            {shown.quotes.length > 0 && <QuoteCards quotes={shown.quotes} />}
+            {!!shown.text && <Text selectable style={text(fonts.body, { color: colors.text, lineHeight: Math.round(fonts.body * 1.5) })}>{shown.text}</Text>}
           </View>
           {canUpdate && opened.textOnly !== true && <Text style={text(fonts.small, { color: colors.textSecondary })}>
             此消息含非文本内容，无法在手机上编辑。
           </Text>}
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
             {canUpdate && <ActionButton label="删除" variant="danger" disabled={busy} onPress={() => onDelete(opened)} />}
-            {canEdit(opened) && <ActionButton label="编辑" disabled={busy} onPress={() => setEdit({ original: opened.text, value: opened.text })} />}
+            {canEdit(opened) && <ActionButton label="编辑" disabled={busy} onPress={() => beginEdit(opened.text)} />}
             {canSendNow(opened) && <ActionButton label="立即发送" variant="primary" disabled={busy}
               onPress={() => { closeCard(); onSendNow(opened.id); }} />}
           </View>
         </> : <>
-          <TextInput accessibilityLabel="编辑待发送消息" value={editing} editable={!busy} multiline autoFocus
-            maxLength={MAX_MESSAGE_LENGTH} onChangeText={value => edit && setEdit({ ...edit, value })} textAlignVertical="top"
+          {!!edit.prefix && <Text style={text(fonts.small, { color: colors.textSecondary })}>{edit.prefix.trim()}</Text>}
+          {edit.quotes.length > 0 && <QuoteCards quotes={edit.quotes} onRemove={index => {
+            if (!busy) setEdit({ ...edit, quotes: edit.quotes.filter((_, i) => i !== index) });
+          }} />}
+          <TextInput accessibilityLabel="编辑待发送消息" value={edit.text} editable={!busy} multiline autoFocus
+            maxLength={MAX_MESSAGE_LENGTH} onChangeText={value => setEdit({ ...edit, text: value })} textAlignVertical="top"
             style={{ color: colors.text, fontSize: fonts.body, minHeight: 140, maxHeight: 280, borderWidth: 1, borderColor: colors.border,
               borderRadius: metrics.radius.card, backgroundColor: colors.bgRow, padding: metrics.space.md }} />
           <Text style={text(fonts.tiny, { color: editing.length >= MAX_MESSAGE_LENGTH ? colors.warn : colors.textSecondary, textAlign: "right" })}>

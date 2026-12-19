@@ -11,6 +11,9 @@ import { splitMentionText, type MentionCandidate } from "../../chat/group-mentio
 import type { MessageRunEdges } from "../../chat/message-runs.ts";
 import { BubbleAction, MessageTime } from "./ChatRows.tsx";
 import { MarkdownBlock } from "./MarkdownBlock.tsx";
+import { ParagraphActions } from "./ParagraphActions.tsx";
+import { QuoteCards } from "./QuoteCards.tsx";
+import { decodeQuotes } from "../../chat/quote-cards.ts";
 import { text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
@@ -101,8 +104,10 @@ function MentionText({ content, mentions, self }: { content: string; mentions: r
 }
 
 export function ChatBubbleRow({ role, content, time, truncated, avatar, name, runEdges = SOLO, linksEnabled = true, onCopyText, plain = false, lead,
-  tone, selfAvatar, mentions, onAvatarLongPress, avatarLongPressLabel }: {
+  tone, selfAvatar, mentions, onAvatarLongPress, avatarLongPressLabel, privateChat, onQuote }: {
   role: "user" | "assistant";
+  privateChat?: boolean;
+  onQuote?: ((value: string) => void) | undefined;
   onAvatarLongPress?: (() => void) | undefined;
   avatarLongPressLabel?: string | undefined;
   tone?: "bot" | "member";
@@ -128,7 +133,7 @@ export function ChatBubbleRow({ role, content, time, truncated, avatar, name, ru
   const [revealed, setRevealed] = useState(false);
   const hasText = content.trim().length > 0;
   const canCopy = hasText && onCopyText !== undefined;
-  const toggle = canCopy ? () => setRevealed((value) => !value) : undefined;
+  const toggle = !privateChat && canCopy ? () => setRevealed((value) => !value) : undefined;
   const label = revealed ? "收起操作" : "显示复制等操作";
   const meta = <MessageMeta align={role === "user" ? "flex-end" : "flex-start"} time={time} showTime={runEdges.last} revealed={revealed}
     actions={canCopy ? <BubbleAction kind="copy" accessibilityLabel={role === "user" ? "复制此消息" : "复制 Bot 回复"}
@@ -136,23 +141,33 @@ export function ChatBubbleRow({ role, content, time, truncated, avatar, name, ru
 
   if (role === "assistant") {
     if (!hasText && !lead && !truncated) return null;
-    return <PeerBubbleFrame avatar={avatar} name={name} runEdges={runEdges} footer={meta} onLongPress={toggle} longPressLabel={label} tone={tone}
+    const markdown = <MarkdownBlock source={content} linksEnabled={linksEnabled} onCopyCode={onCopyText} selectable={false} />;
+    const footer = privateChat && canCopy ? <View style={{ flexDirection: "row", alignItems: "center" }}>
+      <BubbleAction kind="copy" accessibilityLabel="复制本轮完整回答" onPress={() => onCopyText(content)} />{meta}
+    </View> : meta;
+    return <PeerBubbleFrame avatar={avatar} name={name} runEdges={runEdges} footer={footer} onLongPress={toggle} longPressLabel={label} tone={tone}
       onAvatarLongPress={onAvatarLongPress} avatarLongPressLabel={avatarLongPressLabel} stretchBody={hasText && !plain}>
       {lead ? <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>{lead}</Text> : null}
       {!hasText ? null : plain
         ? <MentionText content={content} mentions={mentions} self={false} />
-        : <MarkdownBlock source={content} linksEnabled={linksEnabled} onCopyCode={onCopyText} selectable={false} />}
+        : privateChat ? <ParagraphActions text={content} onQuote={onQuote} onCopy={onCopyText}>{markdown}</ParagraphActions> : markdown}
       {truncated ? <Text style={text(fonts.tiny, { color: colors.warn })}>内容过长 · 已截断</Text> : null}
     </PeerBubbleFrame>;
   }
+  const sent = privateChat ? decodeQuotes(content) : undefined;
   const bubble = <View style={{ backgroundColor: colors.bubbleSelf, borderRadius: RADIUS,
+    ...(sent?.quotes.length && { alignSelf: "stretch" as const }),
     borderTopRightRadius: runEdges.first ? TAIL_RADIUS : RADIUS,
     paddingHorizontal: metrics.space.md + 2, paddingVertical: metrics.space.sm + 2, gap: metrics.space.xs }}>
     {lead ? <Text style={text(fonts.small, { color: colors.bubbleSelfInk, weight: "600", opacity: 0.72 })}>{lead}</Text> : null}
-    {hasText ? <MentionText content={content} mentions={mentions} self /> : null}
+    {sent?.quotes.length ? <QuoteCards quotes={sent.quotes} /> : null}
+    {sent ? (sent.text ? <ParagraphActions plain text={sent.text} onCopy={onCopyText} onQuote={onQuote}>
+      <MentionText content={sent.text} mentions={mentions} self />
+    </ParagraphActions> : null) : hasText ? <MentionText content={content} mentions={mentions} self /> : null}
     {truncated ? <Text style={text(fonts.tiny, { color: colors.bubbleSelfInk, opacity: 0.72 })}>内容过长 · 已截断</Text> : null}
   </View>;
   const column = <View style={{ alignSelf: "flex-end", alignItems: "flex-end", maxWidth: selfAvatar ? "100%" : "80%", flexShrink: 1,
+    ...(sent?.quotes.length && { width: "80%" as const }),
     gap: metrics.space.xs, marginTop: runEdges.first || selfAvatar ? 0 : -metrics.space.sm }}>
     {toggle ? <Pressable onLongPress={toggle} delayLongPress={320} accessibilityHint={label}
       accessibilityActions={[{ name: "longpress", label }]}

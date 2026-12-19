@@ -1,5 +1,15 @@
 import type { ChatViewState } from "../../contracts/chat.ts";
 
+/** Allow only rounding at the live edge, including overscroll beyond it. */
+export function atLiveEdge(distance: number): boolean {
+  return distance <= 1;
+}
+
+// Inverted lists grow down from index zero in native coordinates. The next
+// cell's origin tracks both growth within the newest row and inserted rows.
+// At zero let the list stay there without a native scroll-away / scroll-back.
+export const historyAnchor = { minIndexForVisible: 1 } as const;
+
 export interface LiveEdge {
   scope: string;
   ready: boolean;

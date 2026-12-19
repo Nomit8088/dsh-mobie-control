@@ -11,6 +11,7 @@ import { scopedDshHosts } from "../src/store/bot-dsh-view.ts";
 import * as markdown from "../src/ui/codex/markdown.ts";
 import { metrics, scaledCodexFonts, codexColors } from "../src/ui/codex/palette.ts";
 import * as mentions from "../src/chat/group-mentions.ts";
+import { encodeQuotes, decodeQuotes, hasQuote } from "../src/chat/quote-cards.ts";
 
 // 与 bot-chat-bubbles 一样转译真实 TSX，只替换原生控件、主题和 hook 环境。
 const read = path => readFileSync(new URL(`../src/${path}.tsx`, import.meta.url), "utf8");
@@ -23,7 +24,7 @@ function section(start, end) {
 const compile = source => ts.transpileModule(source, { compilerOptions: {
   jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS,
 } }).outputText;
-const components = ["CodeBlock", "ReplyTable", "MarkdownBlock", "ChatBubbles", "BotReplyGroup"].map(name =>
+const components = ["MarkdownScroll", "CodeBlock", "ReplyTable", "MarkdownBlock", "ChatBubbles", "BotReplyGroup"].map(name =>
   [name, compile(read(`ui/codex/${name}`))]);
 const row = compile(`${section("const PRIVATE_REPLY_GROUPS", "export function BotChatScreen")}
   exports.render = (item) => {
@@ -38,6 +39,34 @@ function all(node, type) {
   return [...(node.type === type ? [node] : []), ...all(node.props.children, type)];
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
+
+test("私聊草稿保留引文和正文，拒绝重复、超长、换话题和撤权后的引用", () => {
+  const source = compile(`${section("const MAX_BOT_TURN_TEXT", "export function BotChatScreen")}
+    ${section("const updateDraft =", "// Native speech-to-draft")}
+    ${section("const quoteText =", "const activeScheduleCount =")}
+    exports.add = quoteText; exports.edit = editText;`);
+  const active = { connectionState: 'connected' };
+  const draftRef = { current: { scope: 'A', composer: decodeQuotes('正文') } };
+  const warnings = [];
+  let drafts = new Map();
+  const env = { exports: {}, useCallback: f => f, encodeQuotes, hasQuote, draftRef, draftScope: 'A',
+    draftRevision: { current: 0 }, sendingDraft: { current: false }, botStore: { getSnapshot: () => ({ active }) },
+    showToast: s => warnings.push(s), isConnected: true, offlineReadOnly: false, revoked: false,
+    setDrafts: fn => { drafts = fn(drafts); draftRef.current.composer = decodeQuotes(drafts.get('A')); } };
+  runInNewContext(source, env);
+  env.exports.add('assistant', '片段', true);
+  env.exports.edit('追问');
+  env.exports.add('assistant', '片段');
+  env.exports.add('user', 'x'.repeat(64_000));
+  draftRef.current.scope = 'B';
+  env.exports.add('user', '过期引用');
+  env.exports.edit('过期语音');
+  draftRef.current.scope = 'A';
+  active.connectionState = 'revoked';
+  env.exports.add('user', '撤权');
+  assert.equal(warnings.length, 2);
+  assert.deepEqual(decodeQuotes(drafts.get('A')), { text: '追问', quotes: [{ kind: 'assistant', text: '片段', truncated: true }] });
+});
 test("T19 routed private chat never probes account hosts, including missing and empty space grants", async () => {
   const body = compile(`${section("const canManageDsh =", "const taskCenterOpen =")} exports.hosts = dshHosts;`);
   const context = { threadId: "t", registrationId: "r" };
@@ -106,24 +135,27 @@ test("旧私聊实际复制回调等待写入，拒绝不报告成功，缺失�
   assert.deepEqual(notices, [['复制失败','warn']]);
 });
 
-test("同轮多章节只画一次署名、时间、业务卡，流式长按后可复制刚到达的公开正文", async () => {
+test("同轮多章节只画一次署名、时间、业务卡及完整复制，流式长按保留选中时刻的公开正文", async () => {
   const f = fixture();
   const source = {text:'## 标题\n正文。\n\n'.repeat(100),scope:'s',turnId:'t',sourceRevision:1};
   const rows = replyRows({kind:'message',key:'m'},planReply(source));
   assert.ok(rows.length > 1);
   const tree = rows.map(r=>f.render(source.text,{sources:[{}]},'message',r.section));
-  for (const type of ['Time','Avatar','Sources']) assert.equal(all(tree,type).length,1);
+  for (const type of ['Time','Avatar','Sources','Action']) assert.equal(all(tree,type).length,1);
+  all(tree,'Action')[0].props.onPress();
+  await tick();
+  assert.deepEqual(f.copied, [source.text]);
   const live = fixture();
   function paint(text) {
     live.env.active.streaming = { text, turnId:'t', tools:[], reasoning:'不展示' };
     const plan = planReply({...source,text},undefined,'append');
     return live.render('',{},'streaming',replyRows({kind:'streaming',key:'s'},plan)[0].section);
   }
-  all(paint('首批'), 'Pressable')[0].props.onLongPress();
-  const actions = all(paint('首批与追加'), 'Pressable').filter(p=>p.props.accessibilityRole==='button');
-  actions[0].props.onPress();
+  const menu = all(paint('首批'), 'ParagraphActions')[0].props;
+  assert.equal(all(paint('首批与追加'), 'Action').length, 0);
+  menu.onCopy(menu.text);
   await tick();
-  assert.deepEqual(live.copied,['首批与追加']);
+  assert.deepEqual(live.copied,['首批']);
 });
 test("真实预览回调丢弃被替换、关闭及换话题后的结果，保存取消与撤权不分享", async () => {
   const active = { context: {threadId: "T"}, connectionState: "connected" };
@@ -179,6 +211,7 @@ function fixture(dev = true, scale = 1, scheme = "light") {
   const text = (fontSize, style) => ({ fontSize, ...style });
   const modules = { react, "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" }, "react-native": native,
     "./tokens.ts": tokens, "./Primitives.tsx": { text }, "./ChatRows.tsx": { MessageTime: "Time", BubbleAction: "Action" },
+    "./ParagraphActions.tsx": { ParagraphActions: "ParagraphActions" },
     "./ChatEffects.tsx": { ChatReveal: "Reveal" }, "../../chat/group-mentions.ts": mentions,
     "./markdown.ts": { ...markdown, parseMarkdown(value) { parsed.push(value); return markdown.parseMarkdown(value); } },
     "../../chat/bot-reply-plan.ts": { planReply(input) { plans.push(input); return planReply(input); } } };
@@ -189,7 +222,7 @@ function fixture(dev = true, scale = 1, scheme = "light") {
     avatar: "cat", accessory: "cap", title: "小鲸", bubbleAvatar: "avatar", ChatReveal: "Reveal", BotAvatar: "Avatar",
     messageRunEdges: () => ({ first: true, last: true }), botRunRoles: [], edge: {}, turnFocus: {}, recoveryMessageId: null,
     threadSuggestion: null, computerRecordByMessageId: new Map(), dshAuthorized: false, dshHosts: new Set(), offlineReadOnly: false, isConnected: true,
-    request: null, connectionGuide: undefined,
+    request: null, connectionGuide: undefined, quoteText: undefined, ParagraphActions: "ParagraphActions",
     BotReplySources: "Sources", BotMemoryCapsule: "Memory", supportsMemory: true, revoked: false, handleCopyText() {},
     pluginClipboard: { copy: async value => { copied.push(value); } }, showToast: (...args) => notices.push(args),
     fonts: tokens.useCodexFonts(), colors: tokens.useCodexColors(), BotToolCallGroup: "Tools", streamingHasComputerActivity: false,
@@ -247,7 +280,7 @@ const mixed = `好🐋。\r\n\r\n再看。\r\n\r\n## 清单\r\n${table}\r\n\r\n\
 test("短泡转宽、标题表格代码独立、外侧收口，节点无需再次解析", () => {
   const f = fixture();
   const tree = f.render(mixed);
-  const parts = all(tree, "Pressable").filter(p => p.props.delayLongPress);
+  const parts = all(tree, "View").filter(p => p.props.children?.type === "ParagraphActions");
   assert.deepEqual(all(tree, "View").filter(v => v.key).map(v => v.key), planReply(f.plans[0]).parts.map(p => p.key));
   assert.deepEqual(parts.map(p => p.props.style.alignSelf), ["flex-start", "flex-start", "stretch", "stretch", "stretch", "flex-start"]);
   assert.deepEqual(parts.map(p => !!p.props.style.backgroundColor), [true, true, false, false, false, true]);
@@ -332,11 +365,13 @@ test("长按和读屏按 UTF-16 复制，整组保留首尾空行，代码只取
   const f = fixture();
   const content = `\r\n${mixed}\r\n`;
   const render = () => f.render(content, { truncated: true });
-  all(render(), "Pressable")[1].props.onLongPress();
+  const quoted = [];
+  f.env.quoteText = (...args) => quoted.push(args);
   const tree = render();
-  const buttons = all(tree, "Pressable").filter(p => p.props.accessibilityRole === "button");
-  assert.equal(buttons.length, 2);
-  buttons[1].props.onPress();
+  const paragraph = all(tree, "ParagraphActions")[1].props;
+  paragraph.onCopy(paragraph.text);
+  paragraph.onQuote("再看");
+  assert.deepEqual(quoted, [["assistant", "再看", true]]);
   const footer = all(tree, "Pressable").at(-1).props;
   for (const actionName of ["copy", "part-3"]) footer.onAccessibilityAction({ nativeEvent: { actionName } });
   const code = all(f.blocks(tree), f.env.CodeBlock)[0];
@@ -349,7 +384,7 @@ test("长按和读屏按 UTF-16 复制，整组保留首尾空行，代码只取
   assert.ok(f.notices.every(([msg]) => msg.includes("仅复制已加载部分")));
   f.env.pluginClipboard.copy = async () => { throw Error("失败"); };
   await assert.rejects(code.props.onCopy("foo()"));
-  buttons[0].props.onPress();
+  all(tree, "Action")[0].props.onPress();
   await tick();
   assert.deepEqual(f.notices.slice(3).map(n => n[1]), ["warn", "warn"]);
 });
@@ -382,8 +417,9 @@ test("安全容器、横屏上限、浅深色和字号矩阵只断言组件布�
     assert.equal(labels[3].props.style.lineHeight, Math.round(25 * scale));
     assert.equal(labels[3].props.style.color, codexColors(scheme).text);
     const nested = f.render("- 父\n  - 子");
-    assert.equal(all(nested, "Pressable")[0].props.style.alignSelf, "stretch");
-    const short = all(f.render("短句"), "Pressable")[0].props.style;
+    const wrapper = tree => all(tree, "View").find(p => p.props.children?.type === "ParagraphActions").props.style;
+    assert.equal(wrapper(nested).alignSelf, "stretch");
+    const short = wrapper(f.render("短句"));
     assert.equal(short.backgroundColor, codexColors(scheme).bubblePeer);
     assert.deepEqual([short.paddingHorizontal, short.paddingVertical], [13, 9]);
     const style = wide.props.style;
@@ -416,6 +452,7 @@ for (const shape of ["全缺", "仅复制", "仅所有者", "null"]) {
     f.env.offlineReadOnly = true;
     const { tree, button, label, caption } = codeView(f);
     const presses = all(tree, "Pressable");
+    assert.ok(all(tree, "ParagraphActions").every(p => !p.props.onCopy));
     assert.ok(presses.every(p => p.props.onAccessibilityAction === undefined));
     assert.equal(all(tree, "Time").length, 1);
     assert.equal(all(tree, "Sources")[0].props.linksEnabled, false);

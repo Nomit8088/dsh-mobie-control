@@ -73,6 +73,10 @@ import { canManageConnector, connectorGuide } from "../store/bot-connector-guide
 import { planReply, type ReplyPlan } from "../chat/bot-reply-plan.ts";
 import { replyPaintStore, replyRows } from "../chat/bot-reply-view.ts";
 import { BotLatestButton, useBotReading } from "../ui/codex/BotReading.tsx";
+import { ChatZoom } from "../ui/codex/ChatZoom.tsx";
+import { ParagraphActions } from "../ui/codex/ParagraphActions.tsx";
+import { QuoteCards } from "../ui/codex/QuoteCards.tsx";
+import { decodeQuotes, encodeQuotes, hasQuote, type ChatQuote } from "../chat/quote-cards.ts";
 import { createEmptyBotTasksState } from "../store/bot-tasks.ts";
 import { botDshApprovalTarget, isBotDshTool, scopedDshHosts, scopedDshTasks } from "../store/bot-dsh-view.ts";
 import type { PlatformBusinessState } from "../store/platform-business.ts";
@@ -307,6 +311,7 @@ function deriveBotStatus(input: {
 }
 
 const PRIVATE_REPLY_GROUPS = typeof __DEV__ !== "undefined" && __DEV__;
+const MAX_BOT_TURN_TEXT = 64_000; // bot/turn/send counts the encoded text, including quotes.
 
 export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }: BotChatScreenProps) {
   const colors = useCodexColors();
@@ -361,11 +366,9 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const [fallbackComputerError, setFallbackComputerError] = useState<string | null>(null);
   const [deliverablesSheetOpen, setDeliverablesSheetOpen] = useState(false);
   const [composing, setComposing] = useState(false);
-  const [draft, setDraft] = useState("");
-  const draftRef = useRef("");
+  const [drafts, setDrafts] = useState(() => new Map<string, string>());
   const draftRevision = useRef(0);
   const sendingDraft = useRef(false);
-  draftRef.current = draft;
 
   const [attachmentDrafts, setAttachmentDrafts] = useState<readonly BotAttachmentDraft[]>([]);
   const [uploadingAttachment, setUploadingAttachment] = useState(false);
@@ -389,6 +392,17 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const [spacePickerOpen, setSpacePickerOpen] = useState(false);
   const [transferSheetOpen, setTransferSheetOpen] = useState(false);
   const spacesSnapshot = useSyncExternalStore(botStore?.spaces.subscribe ?? noSubscription, botStore?.spaces.getSnapshot ?? noSpacesSnapshot);
+  const draftOwner = JSON.stringify([session?.platformOrigin, session?.accountId, platformAccount?.currentGeneration(), nodeId, botId]);
+  const draftKey = useCallback((thread: string | null) => {
+    const route = thread ? botStore?.spaces.getSnapshot().threadRoutes[thread] : undefined;
+    return JSON.stringify([draftOwner, thread, route?.spaceId, route?.contextId]);
+  }, [draftOwner, botStore]);
+  const draftScope = draftKey(active?.activeThreadId ?? active?.context?.threadId ?? null);
+  const draft = drafts.get(draftScope) ?? "";
+  const composer = useMemo(() => decodeQuotes(draft), [draft]);
+  const draftRef = useRef({ scope: draftScope, composer });
+  useLayoutEffect(() => { draftRef.current = { scope: draftScope, composer }; }, [draftScope, composer]);
+  useLayoutEffect(() => { setDrafts(new Map()); }, [draftOwner]);
   const [computerModalOpen, setComputerModalOpen] = useState(false);
   const [appForeground, setAppForeground] = useState(() => AppState.currentState === "active");
   const [computerSupport] = useState(() => getNativeBotComputerSupport());
@@ -413,12 +427,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   }>({ visible: false, summary: null, loading: false, loaded: null, file: null, textPreview: null, error: null });
 
   const transcriptRef = useRef<FlatList<BotTranscriptRow>>(null);
-  const [awayFromLatest, setAwayFromLatest] = useState(false);
   const [activeTurnIndex, setActiveTurnIndex] = useState(-1);
-  const scrollToLatest = useCallback((animated: boolean) => {
-    setAwayFromLatest(false);
-    transcriptRef.current?.scrollToOffset({ offset: 0, animated: animated && !reduceMotion });
-  }, [reduceMotion]);
   const mounted = useRef(true);
 
   useEffect(() => {
@@ -441,27 +450,31 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     if (!canConnect) void botStore?.refreshPersonalDirectory();
   }, [botStore, canConnect]);
 
-  const updateDraft = useCallback((next: string) => {
+  const updateDraft = useCallback((next: string, scope = draftScope) => {
     draftRevision.current += 1;
-    setDraft(next);
-  }, []);
+    setDrafts(previous => {
+      const result = new Map(previous);
+      if (next) result.set(scope, next); else result.delete(scope);
+      return result;
+    });
+  }, [draftScope]);
+  const editText = useCallback((text: string) => {
+    if (draftRef.current.scope === draftScope) updateDraft(encodeQuotes(text, draftRef.current.composer.quotes));
+  }, [draftScope, updateDraft]);
 
   // Native speech-to-draft session, strictly scoped to this Bot conversation.
   const speechSession = useMemo(() => {
     const input = createNativeSpeechInput(getNativeModule());
     return input.createSession({
       readDraft: () => ({
-        scope: `bot:${nodeId}:${botId}`,
+        scope: draftScope,
         revision: draftRevision.current,
-        text: draftRef.current,
+        text: draftRef.current.composer.text,
       }),
-      applyDraft: (nextText: string) => {
-        draftRevision.current += 1;
-        setDraft(nextText);
-      },
+      applyDraft: editText,
       foreground: AppState.currentState === "active",
     });
-  }, [nodeId, botId]);
+  }, [draftScope, editText]);
 
   const speechState = useSyncExternalStore(speechSession.subscribe, speechSession.getSnapshot);
 
@@ -710,7 +723,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
       setLiveThumb(null);
       setFallbackDetailsPage("menu");
       setChatConnector(null);
-      setDraft("");
+      setDrafts(new Map());
       attachmentUpload.current?.abort();
       setAttachmentDrafts([]);
       setUploadingAttachment(false);
@@ -845,8 +858,10 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     try {
       await botStore.createThread(target.title);
       // Prefill only an empty composer so a draft in progress is never replaced; the user sends it.
-      const prefilled = Boolean(target.triggerText) && !draftRef.current.trim();
-      if (prefilled) updateDraft(target.triggerText);
+      const next = botStore.getSnapshot().active;
+      const scope = draftKey(next?.activeThreadId ?? next?.context?.threadId ?? null);
+      const prefilled = Boolean(target.triggerText) && !drafts.get(scope)?.trim();
+      if (prefilled) updateDraft(target.triggerText, scope);
       showToast(`已切换到新话题「${target.title}」${prefilled ? "，原问题已填入输入框" : ""}`, "success");
     } catch (err) {
       setPageDismissedSuggestions(previous => {
@@ -857,7 +872,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
       void prefsStore?.restoreThreadSuggestion(botThreadSuggestionKey(currentBotKey, target.messageId)).catch(() => {});
       showToast(err instanceof Error ? err.message : "创建话题失败", "error");
     }
-  }, [botStore, currentBotKey, dismissThreadSuggestion, prefsStore, showToast, updateDraft]);
+  }, [botStore, currentBotKey, dismissThreadSuggestion, draftKey, drafts, prefsStore, showToast, updateDraft]);
 
   // First-chat persona quick picks: read the stored preset once per connection while the
   // owner's personal transcript is empty; the row renders only after the read says `default`.
@@ -931,7 +946,18 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const noAssignedModels = isConnected && !offlineReadOnly && modelOptions.length === 0;
   const composerDisabled =
     !isConnected || offlineReadOnly || revoked || noAssignedModels || hasUnknownTurn || isStreaming || isSending || isAwaitingReply || uploadingAttachment;
-  const canSend = !composerDisabled && !hasFailedAttachment && (draft.trim().length > 0 || attachments.length > 0);
+  const tooLong = draft.length > MAX_BOT_TURN_TEXT;
+  const canSend = !composerDisabled && !hasFailedAttachment && !tooLong && (draft.trim().length > 0 || attachments.length > 0);
+  const quoteText = isConnected && !offlineReadOnly && !revoked ? (kind: ChatQuote["kind"], text: string, truncated?: boolean) => {
+    if (!text.trim() || draftRef.current.scope !== draftScope || sendingDraft.current ||
+      botStore?.getSnapshot().active?.connectionState !== "connected") return;
+    const quote = { kind, text, ...(truncated && { truncated: true }) };
+    const current = draftRef.current.composer;
+    if (hasQuote(current.quotes, quote)) return showToast("这段已引用", "warn");
+    const next = encodeQuotes(current.text, [...current.quotes, quote]);
+    if (next.length > MAX_BOT_TURN_TEXT) return showToast("引用过长，请缩小选区后再试", "warn");
+    updateDraft(next);
+  } : undefined;
   const activeScheduleCount = (active?.schedules ?? []).filter(item => item.status === "active").length;
   const selectedModelId = active?.selectedModel ?? chatFeatures?.defaultModel ?? undefined;
   const selectedModelHasEfforts = selectedModelId !== undefined && (modelEfforts?.[selectedModelId]?.length ?? 0) > 0;
@@ -956,18 +982,14 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const [turnFocus, setTurnFocus] = useState({ key: "", pulse: 0 });
   const [focusPulse, setFocusPulse] = useState(0);
   const latestId = transcriptMessages.at(-1)?.messageId;
-  const edge = useLiveEdge({ scope: `${currentBotKey}:${active?.activeThreadId ?? active?.context?.threadId ?? ""}`,
-    latest: latestId, streaming: !!active?.streaming, ready: isConnected && !active?.loadingHistory },
-    awayFromLatest, `${latestId}:${active?.streaming?.lastSeq ?? 0}`);
   const showConfirmations = visibleConfirmations.length > 0;
   const locateLatest = () => {
     haptic("selection");
     if (showConfirmations) {
       Keyboard.dismiss();
       setFocusPulse(value => value + 1);
-      if (replyScope) reading.scrollToIndex(transcriptRows.findIndex(row => row.kind === "confirmation"), 1);
-      else transcriptRef.current?.scrollToIndex({ index: 0, animated: !reduceMotion, viewPosition: 1 });
-    } else scrollToLatest(true);
+      reading.scrollToIndex(transcriptRows.findIndex(row => row.kind === "confirmation"), 1);
+    } else reading.scrollToLatest(true);
   };
   const locatedMessages = useMemo(() => new Map(transcriptMessages.map(message => [message.messageId, message] as const)), [transcriptMessages]);
   const baseRows = useMemo(() => buildBotTranscriptRows({
@@ -1020,8 +1042,12 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     if (extraChapters) roles.splice(streamIndex, 0, ...Array<MessageRunRole>(extraChapters).fill("assistant"));
     return roles;
   }, [historyRows, locatedMessages, streamIndex, extraChapters]);
-  const reading = useBotReading({ scope: replyScope?.key ?? "", rows: transcriptRows, listRef: transcriptRef,
-    bodyRevision: active?.replyBodyRevision ?? 0, reduceMotion, enabled: !!replyScope });
+  const readingScope = replyScope?.key ?? draftScope;
+  const reading = useBotReading({ scope: readingScope, rows: transcriptRows, listRef: transcriptRef,
+    bodyRevision: active?.replyBodyRevision ?? 0, reduceMotion, enabled: true });
+  const edge = useLiveEdge({ scope: readingScope,
+    latest: latestId, streaming: !!active?.streaming, ready: isConnected && !active?.loadingHistory },
+    reading.showLatest, `${latestId}:${active?.streaming?.lastSeq ?? 0}`);
   // 转轮只在历史或章节数量变化时更新索引，流中只改最后一个预览。
   const historicalAnchors = useMemo(() => {
     if (!settings.showSessionTurnScrubber) return [];
@@ -1064,9 +1090,8 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     const targetIndex = index >= 0 || replyScope ? index : anchor.rowIndex;
     if (targetIndex < 0 || targetIndex >= list.length) return;
     setTurnFocus(previous => ({ key: anchor.rowKey, pulse: previous.pulse + 1 }));
-    if (replyScope) reading.scrollToIndex(targetIndex, 0.75);
-    else transcriptRef.current?.scrollToIndex({ index: targetIndex, animated: !reduceMotion, viewPosition: 0.75 });
-  }, [reduceMotion, replyScope, reading.scrollToIndex]);
+    reading.scrollToIndex(targetIndex, 0.75);
+  }, [replyScope, reading.scrollToIndex]);
 
   const handleSend = useCallback(async (modelOverride?: string) => {
     if (!botStore || !canSend || sendingDraft.current || (needsImageModel && !modelOverride)) return;
@@ -1076,13 +1101,12 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     const textToSend = draft;
     const refs = attachments;
     updateDraft("");
+    const clearedRevision = draftRevision.current;
     setAttachmentDrafts([]);
-    if (replyScope) reading.scrollToLatest(false);
-    else scrollToLatest(false);
     try {
       const result = await botStore.sendMessage(textToSend, { attachments: refs, ...(modelOverride ? { modelOverride } : {}) });
-      if (mounted.current && !result.ok) {
-        if (result.code !== "turn/result-unknown") {
+      if (mounted.current && draftRef.current.scope === draftScope && !result.ok) {
+        if (result.code !== "turn/result-unknown" && clearedRevision === draftRevision.current && botStore.getSnapshot().active?.connectionState !== "revoked") {
           updateDraft(textToSend);
           setAttachmentDrafts(attachmentDrafts);
         }
@@ -1091,7 +1115,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     } finally {
       sendingDraft.current = false;
     }
-  }, [attachmentDrafts, attachments, botStore, canSend, draft, needsImageModel, scrollToLatest, replyScope, reading.scrollToLatest, showToast, speechSession, updateDraft]);
+  }, [attachmentDrafts, attachments, botStore, canSend, draft, draftScope, needsImageModel, showToast, speechSession, updateDraft]);
 
   const uploadDrafts = useCallback(async (drafts: readonly DraftAttachment[]) => {
     if (!botStore || !attachmentMimeTypes || !mounted.current || attachmentUpload.current) return;
@@ -1713,6 +1737,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
           </>;
       if (replyScope && item.section && active.streaming.text.trim()) {
         return <BotReplyGroup scope={replyScope} spaceKey={threadSpaceKey} section={item.section} streaming
+          onQuote={quoteText && (value => quoteText("assistant", value))}
           messageId={active.streaming.turnId} content={active.streaming.text} time={active.streaming.startedAt} truncated={undefined}
           name={title} renderAvatar={size => <BotAvatar avatar={avatar} accessory={accessory} name={title} size={size} />}
           enter={false} linksEnabled={isConnected && !offlineReadOnly} clipboard={pluginClipboard} notify={showToast}>
@@ -1723,7 +1748,9 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         <PeerBubbleFrame avatar={bubbleAvatar} runEdges={messageRunEdges(botRunRoles, index, true)} stretchBody header={tools}>
             <ChatReveal signal={!!active.streaming.text.trim()}>
             {active.streaming.text.trim().length > 0 ? (
-              <MarkdownBlock source={active.streaming.text} linksEnabled={isConnected && !offlineReadOnly} onCopyCode={handleCopyText} />
+              <ParagraphActions text={active.streaming.text} onCopy={handleCopyText} onQuote={quoteText && (value => quoteText("assistant", value))}>
+                <MarkdownBlock source={active.streaming.text} selectable={false} linksEnabled={isConnected && !offlineReadOnly} onCopyCode={handleCopyText} />
+              </ParagraphActions>
             ) : (
               <Text style={text(fonts.body, { color: colors.textSecondary })}>正在组织回答…</Text>
             )}
@@ -1874,6 +1901,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
       const threadSpace = spaceThreadId ? spacesSnapshot.threadRoutes[spaceThreadId] : undefined;
       const space = route?.threadId === spaceThreadId ? route : threadSpace;
       return <BotReplyGroup scope={grouped} spaceKey={JSON.stringify([space?.spaceId, space?.contextId])}
+        onQuote={quoteText && (value => quoteText("assistant", value, msg.truncated))}
         section={item.section} messageId={msg.messageId} content={msg.text} time={msg.createdAt} truncated={msg.truncated}
         name={title} renderAvatar={size => <BotAvatar avatar={avatar} accessory={accessory} name={title} size={size} />}
         enter={edge.fresh === msg.messageId} linksEnabled={isConnected && !offlineReadOnly}
@@ -1882,7 +1910,8 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     return (
       <View style={{ gap: metrics.space.xs }}>
         <ChatReveal enter={edge.fresh === msg.messageId}>
-          <ChatBubbleRow role={msg.role} content={msg.text} time={msg.createdAt} truncated={msg.truncated}
+          <ChatBubbleRow privateChat role={msg.role} content={msg.text} time={msg.createdAt} truncated={msg.truncated}
+            onQuote={quoteText && (value => quoteText(msg.role, value, msg.truncated))}
             avatar={bubbleAvatar} runEdges={messageRunEdges(botRunRoles, index, true)}
             linksEnabled={isConnected && !offlineReadOnly} onCopyText={handleCopyText} />
         </ChatReveal>
@@ -2192,13 +2221,14 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
       <KeyboardViewport>
         <MessageColumn>
         <View style={styles.transcriptArea}>
+        <ChatZoom>
         {transcriptRows.length === 0 ? (
           <ScrollView style={styles.transcript} contentContainerStyle={styles.transcriptContent} keyboardShouldPersistTaps="handled">
             {transcriptFooter}
           </ScrollView>
         ) : (
         <FlatList
-          key={replyScope?.key}
+          key={readingScope}
           ref={transcriptRef}
           inverted
           data={transcriptRows}
@@ -2208,24 +2238,13 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
           style={styles.transcript}
           contentContainerStyle={styles.transcriptContent}
           keyboardShouldPersistTaps="handled"
-          onScroll={({ nativeEvent }) => setAwayFromLatest(nativeEvent.contentOffset.y > 112)}
-          scrollEventThrottle={64}
           onViewableItemsChanged={onViewableItemsChanged}
           viewabilityConfig={viewabilityConfig.current}
-          maintainVisibleContentPosition={replyScope ? undefined : { minIndexForVisible: 0, autoscrollToTopThreshold: 36 }}
-          onScrollToIndexFailed={(info) => {
-            transcriptRef.current?.scrollToOffset({ offset: Math.max(0, info.averageItemLength * info.index), animated: false });
-            setTimeout(() => {
-              if (!mounted.current) return;
-              if (info.index < transcriptRowsRef.current.length) {
-                transcriptRef.current?.scrollToIndex({ index: info.index, animated: !reduceMotion, viewPosition: 0.75 });
-              }
-            }, 80);
-          }}
-          {...(replyScope ? reading.listProps : {})}
+          {...reading.listProps}
           ListFooterComponent={transcriptFooter}
         />
         )}
+        </ChatZoom>
         {settings.showSessionTurnScrubber ? (
           <ChatTurnScrubber key={replyScope?.key ?? `${currentBotKey}:${active?.activeThreadId ?? active?.context?.threadId ?? ""}`}
             anchors={turnAnchors}
@@ -2234,29 +2253,26 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
             onSelectTurn={scrollToTurn}
           />
         ) : null}
-        {!replyScope && awayFromLatest ? (
+        {!replyScope && reading.showLatest ? (
           <ChatReveal enter style={{ position: "absolute", end: metrics.space.lg, bottom: metrics.space.sm }}>
             <Pressable accessibilityRole="button" onPress={locateLatest}
               accessibilityLabel={showConfirmations ? `定位到${visibleConfirmations.length}项待确认` : "回到最新"}
               style={({ pressed }) => [styles.backToLatest, { backgroundColor: pressed ? colors.bgRow : colors.bgElevated,
                 borderColor: showConfirmations ? colors.warn : colors.borderStrong }]}>
-              {showConfirmations || edge.unread ? <Text style={text(fonts.small, { color: showConfirmations ? colors.warn : colors.text })}>
+              {showConfirmations || edge.unread || reading.hasNewBody ? <Text style={text(fonts.small, { color: showConfirmations ? colors.warn : colors.text })}>
                 {showConfirmations ? `待确认 · ${visibleConfirmations.length}` : "有新内容"}
               </Text> : null}
               <ChevronDownIcon size={17} color={showConfirmations ? colors.warn : colors.text} />
             </Pressable>
           </ChatReveal>
         ) : null}
-        </View>
-
         {replyScope && reading.showLatest && !attachmentSheetOpen && !previewState.visible && !taskFilePreview.visible && (
-          <View style={{ height: 60 }}>
-            <BotLatestButton hasNewBody={reading.hasNewBody} onPress={() => reading.scrollToLatest(true)} />
-          </View>
+          <BotLatestButton hasNewBody={reading.hasNewBody} onPress={() => reading.scrollToLatest(true)} />
         )}
+        </View>
         <CodexComposer onFocusChange={setComposing}
-          value={draft}
-          onChange={updateDraft}
+          value={composer.text}
+          onChange={editText}
           onSend={() => void handleSend()}
           onStop={isStreaming ? () => { paint?.flush(); void botStore.cancelActiveTurn("user_cancelled"); } : undefined}
           stopLabel="停止生成"
@@ -2321,8 +2337,11 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
           sending={isSending || uploadingAttachment}
           bottomInset={Math.max(insets.bottom, metrics.space.sm)}
           accessory={
-            attachmentDrafts.length > 0 || supportsSpaces ? (
+            attachmentDrafts.length > 0 || supportsSpaces || composer.quotes.length > 0 || tooLong ? (
               <View style={{ gap: metrics.space.xs }}>
+                {composer.quotes.length > 0 && <QuoteCards key={draftScope} quotes={composer.quotes}
+                  onRemove={index => updateDraft(encodeQuotes(composer.text, composer.quotes.filter((_, i) => i !== index)))} />}
+                {tooLong && <Hint>消息与引用合计不能超过 64000 个字符，请删减后发送。</Hint>}
                 {supportsSpaces ? (
                   <>
                     <BotSpaceTransferCard store={botStore} onToast={showToast} onPrepareAgain={() => setTransferSheetOpen(true)} />

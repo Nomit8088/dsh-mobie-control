@@ -1,5 +1,6 @@
 import type { ScrubRow } from "./turn-scrubber-model.ts";
 import type { ReplyPart } from "../../chat/bot-reply-plan.ts";
+import { decodeQuotes } from "../../chat/quote-cards.ts";
 
 /**
  * Rows for the inverted bot transcript. Index 0 is the visual bottom, so the
@@ -63,7 +64,7 @@ export function botScrubTranscript(
             id: message.messageId,
             seq: index + 1,
             time: message.createdAt,
-            text: message.text.slice(0, 512),
+            text: (message.role === "user" ? decodeQuotes(message.text).text : message.text).slice(0, 512),
           },
         };
       }

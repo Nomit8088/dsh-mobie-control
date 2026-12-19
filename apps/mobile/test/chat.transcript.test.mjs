@@ -27,6 +27,7 @@ test("a missing timestamp preserves the message without inserting a day", () => 
 });
 
 const event = (seq, type, data = {}, surfaceOp) => ({ seq, type, time: at(21, 0, seq), data, surfaceOp });
+import { fullAnswers } from '../src/chat/answer-copy.ts';
 const assistant = (seq, turn, value = `Reply ${seq}`) => event(seq, "assistant/message", {
   turn, message: { role: "assistant", content: [{ type: "text", text: value }] },
 }, "append");
@@ -53,6 +54,14 @@ test("only the closing assistant reply gets a fork point after the durable inclu
     [9, { atSeq: 10, turn: 2, time: at(21, 0, 10) }],
     [5, { atSeq: 7, turn: 1, time: at(21, 0, 7) }],
   ]);
+});
+
+test('real reducer and transcript keep multi-step copied answers separate without user or fork rows', () => {
+  const reducer = createChatReducer('session');
+  snapshot(reducer, [assistant(1, 1, '前一轮'), assistant(2, 2, '第一段'), event(3, 'tool/call'),
+    event(4, 'tool/result'), assistant(5, 2, '第二段')]);
+  const rows = transcriptRows(buildChatRows(reducer.getState(), []));
+  assert.deepEqual([...fullAnswers(rows).values()], ['第一段\n\n第二段', '前一轮']);
 });
 
 test("older coordinate-less history needs both durable boundaries and a contiguous page seam", () => {

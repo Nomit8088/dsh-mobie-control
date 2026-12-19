@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import test from "node:test";
 import ts from "typescript";
+import { encodeQuotes } from "../src/chat/quote-cards.ts";
 
 const bubbleUrl = new URL("../src/ui/codex/ChatBubbles.tsx", import.meta.url).href;
 const prefix = "bot-bubble-test:";
@@ -12,6 +13,8 @@ const stubs = {
   "react-native": "export const View = 'View', Text = 'Text', Pressable = 'Pressable';",
   "./ChatRows.tsx": "export const BubbleAction = 'BubbleAction', MessageTime = 'MessageTime';",
   "./MarkdownBlock.tsx": "export const MarkdownBlock = 'MarkdownBlock';",
+  "./ParagraphActions.tsx": "export const ParagraphActions = 'ParagraphActions';",
+  "./QuoteCards.tsx": "export const QuoteCards = 'QuoteCards';",
   "./Primitives.tsx": "export const text = (fontSize, style) => ({ fontSize, ...style });",
   "./tokens.ts": `export const metrics = { space: { xs: 4, sm: 8, md: 12, xl: 20 } };
     export const useCodexColors = () => ({ bubblePeer: 'gray', bubbleMember: 'blue' });
@@ -34,6 +37,29 @@ const { ChatBubbleRow, PeerBubbleFrame } = await import(bubbleUrl);
 hooks.deregister();
 
 const assistant = { role: "assistant", avatar: "avatar", time: 1 };
+
+test("private user messages separate quotes from plain body while group text stays literal", () => {
+  const quotes = [{ kind: "assistant", text: "*引用*" }];
+  const content = encodeQuotes("*提问*", quotes);
+  const user = { role: "user", avatar: null, time: 1, content };
+  const [bubble] = ChatBubbleRow({ ...user, privateChat: true }).props.children;
+  const [, cards, actions] = bubble.props.children;
+  assert.deepEqual(cards.props.quotes, quotes);
+  assert.equal(actions.props.plain, true);
+  assert.equal(actions.props.text, "*提问*");
+  const [group] = ChatBubbleRow(user).props.children;
+  assert.equal(group.props.children[2].props.content, content);
+});
+
+test("private assistant exposes separate selected text and whole-answer actions", () => {
+  const results = [];
+  const response = ChatBubbleRow({ ...assistant, content: "段一\n段二", privateChat: true,
+    onCopyText: text => results.push(text), onQuote: text => results.push(text) });
+  const menu = response.props.children.find(c => c?.type === "ParagraphActions");
+  menu.props.onQuote("段二");
+  response.props.footer.props.children[0].props.onPress();
+  assert.deepEqual(results, ["段二", "段一\n段二"]);
+});
 
 function bubbleWrapper(frame) {
   const [, column] = frame.props.children;
