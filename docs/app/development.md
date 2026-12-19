@@ -90,6 +90,14 @@ CETUS_GRADLE_MIRROR=https://mirrors.cloud.tencent.com/gradle \
 
 [业务 store](../../apps/mobile/src/store/platform-business.ts)校验独立 binding，完成 `/mobile/v3` 握手与持久 scope 接线后才发布连接。同一 boot 内可复用有效的已验证时间锚，失效时重新同步签名时间。回到前台时检查已有连接是否仍获授权，距离上次有效响应达到 5 秒时探活，沿用两次心跳未响应才关闭的策略。电脑列表刷新与已知电脑的重连并行，重拨仍需当前手机登记和握手授权。账号页诊断区提供可信时间、绑定、租约、WSS、业务握手和前台探活的耗时。接口及错误见[共享协议](../shared/protocol.md)。
 
+### 电脑授权恢复
+
+[默认网络观察器](../../apps/mobile/src/native/default-network.ts)复用 Android 默认网络回调。无载荷事件仅提示重新读取可用和阻止标志，不传网络标识。已知默认网络丢失或本应用被阻止时，暂停前台工作台、概览和后台的新拨号，不因此断开已建立的连接。恢复后前台仅提前唤醒普通网络失败的重试。授权拒绝、限流、503 和证书错误保留原处理结果。旧版原生模块或网络状态未知时沿用原重试路径。网络回调不会重发任何消息。
+
+[原生 WSS](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/PinnedTransport.kt)只在固定指纹的升级请求收到 HTTP 503 时读取单值 `Retry-After`（1 至 3 位十进制秒，限制在 1～300 秒）与 `X-Cetus-Error: authority/refreshing`。JS 只接收时间和布尔标记。旧端缺少提示或格式错误时默认 5 秒。前后台、手动重试和概览查询共享同一电脑当前主体的冷却期。普通网络失败沿用退避，指纹不符、404 和明确拒绝访问会停止自动重试。账号页诊断只记录阶段、耗时、错误码、重试提示、503 次数及未发送租约的复用情况。
+
+仅当原生明确报告 503 且 WSS 尚未打开，[连接层](../../apps/mobile/src/transport/platform-business.ts)才能证明未发送 `platform/offer`。已验证的绑定和租约只在内存中复用，限同一主体和代次，自首次拨号开始最多 30 秒，不延长租约或绑定原期限。每次重试检查登录、手机登记代次、设备、电脑、可信时间和租约，重新生成连接随机数并在发送前验证签名。已经打开的连接、结果未知、撤权、账号或登记变更均不能复用。重连只恢复接入与历史读取，离线输入需手动加入待发再确认发送。回归见[连接恢复](../../apps/mobile/test/platform-connection-recovery.test.mjs)和[后台服务](../../apps/mobile/test/platform-background.test.mjs)，原生验证使用下文的 Tailnet TLS 用例。
+
 - [首页](../../apps/mobile/src/screens/PlatformHomeScreen.tsx)承载电脑切换与[会话列表](../../apps/mobile/src/ui/codex/PlatformBusinessPanel.tsx)。[导航器](../../apps/mobile/src/screens/AppNavigator.tsx)根据业务选中的会话显示独立[会话窗口](../../apps/mobile/src/screens/PlatformChatScreen.tsx)。连接、会话和本地投影按登录及 scope 隔离。`assistantStream: true` 的快照及实时帧进入[聊天 reducer](../../apps/mobile/src/chat/index.ts)，订阅异常结束时按当前会话重新同步，缺少跟进能力时从已保存历史渲染消息和工具活动。
 - [会话缓存](../../apps/mobile/src/store/platform-recent.ts)使用 Android Keystore 加密存储，归属当前平台、登录和设备，每台电脑的记录还校验手机登记代次及业务绑定。来源包括已认证的会话和工作区列表、最新历史窗口及已确认的订阅消息。目录、会话和全局容量均有限制。工作区选择随电脑记录保存，首页在初次同步完成时仅恢复仍在有效目录中的选择。重新取得授权列表后更新目录并清除不可见记录。[离线会话页](../../apps/mobile/src/screens/PlatformCachedChatScreen.tsx)读取本机文字缓存，实时业务 store 恢复授权并读取同一会话后，导航在当前位置切换到实时会话。
 - [新建会话页](../../apps/mobile/src/screens/NewSessionScreen.tsx)独立于连接和会话列表组件。其草稿按登录、电脑绑定及工作区保存，断线期间保留正文、配置和已选择的本机附件。页内提供「工作区」选择行：从「全部工作区」进入时先要求选择具体工作区，未选择前不能创建，避免静默落未分组；切换工作区时把当前正文、模型和技能带入目标工作区的草稿。使用 `session/create` 回执中的 ID 操作空白会话。提交首条消息前复核技能冲突，读回模型设置并上传附件。已知会话 ID 用于继续失败的步骤。共享实例在结果未知时按原 ID 查询，始终由当前授权决定是否继续。收到 `accepted: true` 后刷新列表并尝试打开会话。已有会话的草稿先登记最新编辑，再异步写入本机。[草稿存储](../../apps/mobile/src/chat/new-session-draft.ts) · [首发流程](../../apps/mobile/src/store/platform-business.ts)

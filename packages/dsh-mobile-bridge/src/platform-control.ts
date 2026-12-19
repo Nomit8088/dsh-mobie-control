@@ -56,7 +56,8 @@ import type { AuthorityOperationResult, AuthoritySnapshot, AuthorityStore, Autho
 import { PlatformSessionError, type PlatformSessionService, type PlatformShareReceiptVerification } from "./platform-session-service.ts";
 import type { PlatformTrustStore } from "./platform-trust.ts";
 import type { PlatformHttpTransport, PlatformProofKey, PlatformIdentityFields } from "./platform-http.ts";
-import { sha256Hex, signPlatformRequest } from "./platform-http.ts";
+import { platformRetryAfterMs, sha256Hex, signPlatformRequest } from "./platform-http.ts";
+import { ControlStream } from './platform-control-stream.ts';
 
 /** The wire shape of one control delivery (subset the bridge consumes). */
 export interface WireControlDelivery {
@@ -173,6 +174,9 @@ export function controlAckResultDigest(
 }
 
 export class PlatformControlClient {
+  private readonly stream = new ControlStream();
+  get streamDiagnostics() { return this.stream.diagnostics; }
+  closeStream() { this.stream.close(); }
   private readonly hostId: string;
   private readonly transport: PlatformHttpTransport;
   private readonly nasTransport: PlatformHttpTransport;
@@ -337,18 +341,7 @@ export class PlatformControlClient {
 
   /** One poll. `waitMs` is bounded by the caller to the gateway's 25_000 ceiling. */
   async poll(afterCursor: number, reconcileOperationIds: string[] = [], waitMs = 0): Promise<WireControlPoll> {
-    const payload = { afterCursor, reconcileOperationIds, waitMs };
-    const { headers } = await signPlatformRequest(this.transport, this.signer, {
-      method: "GET",
-      path: "/api/v1/bridge/control",
-      payload,
-      identity: this.identity,
-    });
-    const response = await this.transport.send({ method: "GET", path: "/api/v1/bridge/control", headers });
-    if (response.status !== 200) {
-      throw new Error(`control: poll failed (${response.status}) ${response.text}`);
-    }
-    return response.json<WireControlPoll>();
+    return this.stream.poll(this.transport, this.signer, this.identity, afterCursor, reconcileOperationIds, waitMs);
   }
 
   /** Long-poll convenience: keep polling until a delivery arrives or the budget elapses. */
@@ -756,15 +749,20 @@ export class PlatformControlClient {
   }
 
   private async postAck(ack: ControlAckBody): Promise<ControlAckResponse> {
+    const signal = AbortSignal.timeout(8_000);
     const { headers, body } = await signPlatformRequest(this.transport, this.signer, {
+      control: true, timeoutMs: 5_000, signal,
       method: "POST",
       path: "/api/v1/bridge/control-acks",
       payload: ack,
       identity: this.identity,
     });
-    const response = await this.transport.send({ method: "POST", path: "/api/v1/bridge/control-acks", headers, body });
+    const response = await this.transport.send({ method: "POST", path: "/api/v1/bridge/control-acks", headers, body,
+      control: true, timeoutMs: 5_000, signal });
     if (response.status !== 200) {
-      throw new Error(`control: ack failed (${response.status}) ${response.text}`);
+      throw Object.assign(new Error(`control: ack failed (${response.status})`), {
+        status: response.status, retryAfterMs: platformRetryAfterMs(response.headers?.['retry-after']),
+      });
     }
     return response.json<ControlAckResponse>();
   }

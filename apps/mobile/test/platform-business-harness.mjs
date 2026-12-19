@@ -200,7 +200,7 @@ export function fakeTransport(f, rpcHandler = async () => { throw new Error("une
   };
 }
 
-function makeStore(f, overrides = {}) {
+export function makeStore(f, overrides = {}) {
   const account = overrides.account ?? fakeAccount(f, overrides.accountOptions);
   const transport = overrides.transport ?? fakeTransport(f, overrides.rpc);
   const store = new PlatformBusinessStore({

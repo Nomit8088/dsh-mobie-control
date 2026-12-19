@@ -34,7 +34,7 @@ export interface TransportDeps {
     /** Optional diagnostic reason when `isPlatformAvailable()` returns false. */
     platformUnavailableReason?: () => string;
     /** Optional best-effort recovery trigger on rejected `/mobile/v3` upgrade. */
-    onPlatformUnavailableUpgrade?: () => void;
+    onPlatformUnavailableUpgrade?: (reason: string) => void;
     /** Optional authenticated dev-preview HTTP reverse-proxy handler under `/mobile/v3/dev-preview/*`. */
     devPreviewHttp?: (request: IncomingMessage, response: ServerResponse) => boolean;
     /** Optional authenticated dev-preview WebSocket upgrade handler under `/mobile/v3/dev-preview/*`. */

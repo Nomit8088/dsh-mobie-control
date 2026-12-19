@@ -14,8 +14,8 @@
  * layer is not allowed to fork.
  */
 import { createHash, createPrivateKey, createPublicKey, sign as nodeSign, verify as nodeVerify } from "node:crypto";
-import { request as httpRequest } from "node:http";
-import { request as httpsRequest } from "node:https";
+import { Agent as HttpAgent, request as httpRequest } from "node:http";
+import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
 import {
   CAP_RESOURCES_V1, ENVIRONMENT_HEADER, CAP_ENVIRONMENTS_V1, ENVIRONMENT_PATHS,
   CAP_ENVIRONMENT_SETUP_V1, ENVIRONMENT_SETUP_HEADER, ENVIRONMENT_SETUP_PATHS,
@@ -107,6 +107,10 @@ export interface PlatformHttpRequest {
   path: string;
   headers?: Record<string, string>;
   body?: string;
+  /** Total deadline, including agent queueing and response body. */
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  control?: boolean;
 }
 
 export interface PlatformHttpResponse {
@@ -119,7 +123,15 @@ export interface PlatformHttpResponse {
 export interface PlatformHttpTransport {
   /** The configured public HTTPS origin this transport is bound to (used to Host-check). */
   readonly origin: string;
+  readonly baseUrl?: string;
   send(request: PlatformHttpRequest): Promise<PlatformHttpResponse>;
+  close?(): void;
+}
+
+export function platformRetryAfterMs(value: string | string[] | undefined): number | undefined {
+  if (typeof value !== "string" || !/^\d+$/.test(value)) return undefined;
+  const ms = Number(value) * 1000;
+  return Number.isSafeInteger(ms) ? ms : undefined;
 }
 
 const LOOPBACK = new Set(["127.0.0.1", "::1", "localhost"]);
@@ -143,10 +155,30 @@ export function createNodePlatformTransport(options: { baseUrl: string; origin: 
     throw new TypeError("platform-http: transport must use the trusted HTTPS origin (or loopback http for isolated tests)");
   }
   const doRequest = base.protocol === "https:" ? httpsRequest : httpRequest;
+  const Agent = base.protocol === "https:" ? HttpsAgent : HttpAgent;
   const timeoutMs = options.timeoutMs ?? 35_000;
+  const control = new Agent({ keepAlive: true, maxSockets: 2, maxFreeSockets: 1, timeout: timeoutMs });
+  const background = new Agent({ keepAlive: true, maxSockets: 6, maxFreeSockets: 2, timeout: timeoutMs });
+  const pending = new Set<() => void>();
+  const closedError = () => Object.assign(new Error("platform-http: transport closed"), { code: "ERR_TRANSPORT_CLOSED" });
+  let closed = false;
   return {
     origin,
+    baseUrl: options.baseUrl,
+    close() {
+      if (closed) return;
+      closed = true;
+      for (const cancel of pending) cancel();
+      for (const agent of [control, background]) {
+        // Node may allocate a replacement while draining already-cancelled queued requests.
+        agent.keepSocketAlive = () => false;
+        agent.destroy();
+      }
+    },
     send(request) {
+      if (closed) return Promise.reject(closedError());
+      const abortedError = () => Object.assign(new Error("platform-http: request aborted"), { code: "ABORT_ERR" });
+      if (request.signal?.aborted) return Promise.reject(abortedError());
       const payload = request.body;
       const headers: Record<string, string> = {
         Host: originHost,
@@ -157,6 +189,7 @@ export function createNodePlatformTransport(options: { baseUrl: string; origin: 
         headers["Content-Length"] = String(Buffer.byteLength(payload));
         headers["Content-Type"] = headers["Content-Type"] ?? "application/json";
       }
+      let cleanup: (() => void) | undefined;
       return new Promise<PlatformHttpResponse>((resolve, reject) => {
         const req = doRequest(
           {
@@ -165,7 +198,7 @@ export function createNodePlatformTransport(options: { baseUrl: string; origin: 
             port: base.port || (base.protocol === "https:" ? 443 : 80),
             path: request.path,
             method: request.method,
-            agent: false,
+            agent: request.control ? control : background,
             headers,
           },
           (res) => {
@@ -186,9 +219,33 @@ export function createNodePlatformTransport(options: { baseUrl: string; origin: 
           },
         );
         req.on("error", reject);
-        req.setTimeout(timeoutMs, () => req.destroy(new Error(`platform-http: ${request.method} ${request.path} timed out`)));
+        // A queued ClientRequest may not emit its error until a socket becomes available.
+        const fail = (error: Error) => { req.destroy(error); reject(error); };
+        const timeout = (phase: "connect" | "request") => fail(Object.assign(
+          new Error(`platform-http: ${request.method} ${request.path} timed out`), { code: "ETIMEDOUT", phase },
+        ));
+        const cancel = () => fail(closedError());
+        const abort = () => fail(abortedError());
+        pending.add(cancel);
+        request.signal?.addEventListener("abort", abort, { once: true });
+        let connecting: NodeJS.Timeout | undefined;
+        req.once("socket", socket => {
+          if (!socket.connecting || req.destroyed) return;
+          connecting = setTimeout(() => timeout("connect"), 4_000);
+          socket.once(base.protocol === "https:" ? "secureConnect" : "connect", () => clearTimeout(connecting));
+        });
+        // Keep inactivity semantics for large background transfers without an explicit deadline.
+        const total = request.timeoutMs ?? (request.control ? timeoutMs : undefined);
+        const deadline = total === undefined ? undefined : setTimeout(() => timeout("request"), total);
+        if (total === undefined) req.setTimeout(timeoutMs, () => timeout("request"));
+        cleanup = () => {
+          clearTimeout(connecting);
+          clearTimeout(deadline);
+          request.signal?.removeEventListener("abort", abort);
+          pending.delete(cancel);
+        };
         req.end(payload);
-      });
+      }).finally(() => cleanup?.());
     },
   };
 }
@@ -227,9 +284,7 @@ function encodeHeader(value: unknown): string {
 export async function signPlatformRequest(
   transport: PlatformHttpTransport,
   key: PlatformProofKey,
-  input: {
-    method: "GET" | "POST";
-    path: string;
+  input: Pick<PlatformHttpRequest, "method" | "path" | "timeoutMs" | "signal" | "control"> & {
     payload: unknown;
     identity: PlatformIdentityFields;
     bearer?: string;
@@ -245,6 +300,9 @@ export async function signPlatformRequest(
   const challengeResponse = await transport.send({
     method: "POST",
     path: "/api/v1/auth/challenges",
+    timeoutMs: input.timeoutMs,
+    signal: input.signal,
+    control: input.control,
     headers: input.bearer === undefined ? resourceHeaders : { Authorization: `Bearer ${input.bearer}` },
     body: platformCanonicalJson({
       path: input.path,
@@ -259,6 +317,7 @@ export async function signPlatformRequest(
     // `challengeStatus` and `challengeResources` let a caller tell an unknown path from a negotiated refusal.
     throw Object.assign(new Error(`platform-http: challenge failed (${challengeResponse.status}) ${challengeResponse.text}`), {
       challengeStatus: challengeResponse.status,
+      retryAfterMs: platformRetryAfterMs(challengeResponse.headers?.["retry-after"]),
       challengeResources: challengeResponse.headers?.['x-cetus-resources'] === CAP_RESOURCES_V1,
     });
   }

@@ -229,7 +229,36 @@ export interface PlatformBusinessAvailabilityDiagnostics {
   catalogRevision: number | undefined;
   lastCatalogError: string | undefined;
   lastPollError: string | undefined;
+  controlLoop: {
+    mode: 'off' | 'normal' | 'recovery';
+    inFlight: boolean;
+    consecutiveFailures: number;
+    retryInMs: number | null;
+    lastRoundMs: number | null;
+    lastRecoveryMs: number | null;
+  };
+  stream: PlatformControlClient['streamDiagnostics'];
   phoneBindingsCount: number;
+}
+
+// A raw failure may contain response bodies, credentials, operation IDs or socket addresses.
+function pollFailure(error: unknown) {
+  const e = error as { status?: number; challengeStatus?: number; retryAfterMs?: number; code?: string; phase?: string } | null;
+  const status = e?.status ?? e?.challengeStatus;
+  const retryAfter = e?.retryAfterMs;
+  const retryAfterMs = typeof retryAfter === 'number' && Number.isFinite(retryAfter) && retryAfter > 0
+    ? Math.ceil(retryAfter) : 0;
+  if (typeof status === 'number' && Number.isInteger(status) && status >= 400 && status <= 599) {
+    return { code: `http-${status}`, slow: status < 500 && status !== 408, retryAfterMs };
+  }
+  switch (e?.code) {
+    case 'ETIMEDOUT': return { code: e.phase === 'connect' ? 'connect-timeout' : 'request-timeout', slow: false, retryAfterMs };
+    case 'ENOTFOUND': case 'EAI_AGAIN': return { code: 'dns', slow: false, retryAfterMs };
+    case 'ECONNRESET': case 'ECONNREFUSED': case 'ENETUNREACH': case 'EHOSTUNREACH': case 'EPIPE':
+      return { code: 'network', slow: false, retryAfterMs };
+    case 'ABORT_ERR': return { code: 'aborted', slow: false, retryAfterMs };
+    default: return { code: 'control-failed', slow: false, retryAfterMs };
+  }
 }
 
 export interface PlatformPlaneDurabilityReport {
@@ -254,6 +283,7 @@ export class PlatformPlane {
   private readonly bridgeVersion: string;
   private readonly origin_: string;
   private readonly transport: PlatformHttpTransport;
+  private readonly ownsTransports: boolean;
   private readonly hostSigner: Ed25519Signer;
   private readonly shortRequestTransport: PlatformHttpTransport;
   private verifiedProvider: PlatformVerifiedProvider | undefined;
@@ -491,6 +521,15 @@ export class PlatformPlane {
       catalogRevision: this.observedCatalogRevision,
       lastCatalogError: this.lastCatalogError,
       lastPollError: this.lastPollError,
+      controlLoop: {
+        mode: this.controlWaitMs === undefined ? 'off' : this.quickPoll ? 'recovery' : 'normal',
+        inFlight: this.polling,
+        consecutiveFailures: this.pollFailures,
+        retryInMs: this.retryAt === undefined ? null : Math.max(0, this.retryAt - this.clock().monotonicMs),
+        lastRoundMs: this.lastRoundMs,
+        lastRecoveryMs: this.lastRecoveryMs,
+      },
+      stream: this.control.streamDiagnostics,
       phoneBindingsCount: this.bindings.size,
     };
   }
@@ -537,6 +576,14 @@ export class PlatformPlane {
   private readonly now: () => number;
   private bootSample: PlatformClockSample;
   private controlTimer: ReturnType<typeof setTimeout> | undefined;
+  private controlWaitMs: number | undefined;
+  private quickPoll = true;
+  private pollFailures = 0;
+  private retryAt: number | undefined;
+  private wakeAfter = 0;
+  private recoveryStarted: number | undefined;
+  private lastRoundMs: number | null = null;
+  private lastRecoveryMs: number | null = null;
   private refreshTimer: ReturnType<typeof setTimeout> | undefined;
   private nasReportTimer: ReturnType<typeof setTimeout> | undefined;
   private polling = false;
@@ -573,6 +620,7 @@ export class PlatformPlane {
     this.endpoint = options.endpoint;
     const identity = this.providerIdentity;
     if (identity && identity.hostId === this.hostId) this.domain = new FixedOwnerDomain(identity.canonicalRoot);
+    this.ownsTransports = options.transport === undefined;
     this.transport = options.transport ?? createNodePlatformTransport({ baseUrl: options.origin, origin: options.origin });
     this.shortRequestTransport = options.transport ?? createNodePlatformTransport({ baseUrl: options.origin, origin: options.origin, timeoutMs: 5_000 });
 
@@ -1065,7 +1113,6 @@ export class PlatformPlane {
     // already inside one commit/ACK completes (authority is fsynced per commit,
     // so it is never lost), but nothing new begins after stopAdmission().
     if (this.stopped) return poll;
-    this.lastPollError = undefined;
     if (!this.providerIdentity && this.rebindProvider) {
       await this.tryRecoverProvider().catch(() => false);
     }
@@ -1093,6 +1140,7 @@ export class PlatformPlane {
     const pollMono = this.clock().monotonicMs;
     this.checkpointTime = pollMono;
     this.lastPollSuccessMono = pollMono;
+    this.lastPollError = undefined;
     const policy = this.authority.current.policy;
     const bindings = new Map<string, LocalBinding>();
     if (policy && this.hasDomainAuthority() && Array.isArray(poll.phoneBindings)) {
@@ -1134,52 +1182,66 @@ export class PlatformPlane {
     await new Promise<void>((resolve) => this.idleWaiters.push(resolve));
   }
 
-  /**
-   * Runtime control loop: a bounded long-poll against the real B route
-   * (`GET /api/v1/bridge/control` with `waitMs <= 25_000`) instead of a tight
-   * interval that re-polls with `waitMs: 0`. Each iteration long-polls for a
-   * delivery (or the wait ceiling), applies/ACKs it, then immediately re-polls;
-   * the loop is single-flight and stops on `stop()`.
-   */
-  startControlLoop(options: { waitMs?: number } = {}): void {
-    if (this.controlTimer !== undefined) return;
-    const waitMs = Math.min(Math.max(options.waitMs ?? 25_000, 0), 25_000);
-    // Small exponential backoff on consecutive failures (a hung/failed long
-    // poll or a reconciliation mismatch must not spin at 0ms). Resets on a
-    // successful round; capped at 30s.
-    let backoffMs = 0;
-    const schedule = (delayMs = 0): void => {
+  /** The first round shares the loop's single-flight and shutdown fences. */
+  async startControlLoop(options: { waitMs?: number } = {}): Promise<void> {
+    if (this.controlWaitMs !== undefined || this.stopped) return;
+    this.controlWaitMs = Math.min(Math.max(options.waitMs ?? 25_000, 0), 25_000);
+    await this.runControlPoll();
+  }
+
+  /** A stale mobile upgrade may shorten network backoff, never a server cooldown or an in-flight round. */
+  wakeControlLoop(): void {
+    if (this.stopped || this.polling || this.controlTimer === undefined) return;
+    const now = this.clock().monotonicMs;
+    if (now < this.wakeAfter) return;
+    this.wakeAfter = now + 5_000;
+    clearTimeout(this.controlTimer);
+    this.quickPoll = true;
+    void this.runControlPoll();
+  }
+
+  private async runControlPoll(): Promise<void> {
+    if (this.stopped || this.polling || this.controlWaitMs === undefined) return;
+    this.controlTimer = undefined;
+    this.retryAt = undefined;
+    this.polling = true;
+    const started = this.clock().monotonicMs;
+    const waitMs = this.quickPoll ? 0 : this.controlWaitMs;
+    let delay = 0;
+    try {
+      const round = await this.track(() => this.pollOnce(waitMs));
       if (this.stopped) return;
-      this.controlTimer = setTimeout(() => {
-        void (async () => {
-          if (this.polling || this.stopped) {
-            schedule(0);
-            return;
-          }
-          this.polling = true;
-          let idleDelay = 0;
-          try {
-            const round = await this.track(() => this.pollOnce(waitMs));
-            if (!round.deliveries.length && (round.reconciliation?.length || round.restrictionPendingRevision != null)) idleDelay = 1_000;
-            backoffMs = 0;
-          } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            if (message !== this.lastPollError) {
-              this.lastPollError = message;
-              this.logFn?.("warn", `platform control poll failed: ${message}`);
-            }
-            // Transient network/authority/reconciliation-mismatch errors are
-            // retried after a bounded backoff on the next tick.
-            backoffMs = backoffMs === 0 ? 1_000 : Math.min(backoffMs * 2, 30_000);
-          } finally {
-            this.polling = false;
-          }
-          schedule(backoffMs || idleDelay);
-        })();
-      }, delayMs);
-      this.controlTimer.unref?.();
-    };
-    schedule();
+      this.quickPoll = false;
+      this.pollFailures = 0;
+      this.lastPollError = undefined;
+      if (this.recoveryStarted !== undefined) {
+        this.lastRecoveryMs = Math.max(0, this.clock().monotonicMs - this.recoveryStarted);
+        this.recoveryStarted = undefined;
+      }
+      if (!round.deliveries.length && (round.reconciliation?.length || round.restrictionPendingRevision != null)) delay = 1_000;
+    } catch (error) {
+      if (this.stopped) return;
+      const now = this.clock().monotonicMs;
+      const failure = pollFailure(error);
+      this.quickPoll = true;
+      this.recoveryStarted ??= now;
+      const failures = this.pollFailures++;
+      const base = failure.slow ? Math.min(30_000, 5_000 * 2 ** Math.min(failures, 3))
+        : [1_000, 2_000, 3_000][failures] ?? 5_000;
+      delay = Math.min(2_147_483_647, Math.max(failure.retryAfterMs, base) + Math.floor(Math.random() * 250));
+      if (failure.slow || failure.retryAfterMs) this.wakeAfter = Math.max(this.wakeAfter, now + delay);
+      if (failure.code !== this.lastPollError) {
+        this.lastPollError = failure.code;
+        this.logFn?.('warn', `platform control poll failed: ${failure.code}`);
+      }
+    } finally {
+      this.polling = false;
+      this.lastRoundMs = Math.max(0, this.clock().monotonicMs - started);
+    }
+    if (this.stopped) return;
+    if (delay) this.retryAt = this.clock().monotonicMs + delay;
+    this.controlTimer = setTimeout(() => void this.runControlPoll(), delay);
+    this.controlTimer.unref?.();
   }
 
   /**
@@ -1287,6 +1349,9 @@ export class PlatformPlane {
     this.admission.stopAdmission();
     this.stopped = true;
     this.healthy = false;
+    this.controlWaitMs = undefined;
+    this.retryAt = undefined;
+    this.control.closeStream?.();
     this.lastPollSuccessMono = undefined;
     this.verifiedProvider?.close();
     if (this.controlTimer !== undefined) {
@@ -1302,6 +1367,10 @@ export class PlatformPlane {
     // 2) drain: let an in-flight poll/refresh round settle before the caller
     //    closes the transport, so no ACK/publish runs after close.
     await this.drain();
+    if (this.ownsTransports) {
+      this.transport.close?.();
+      this.shortRequestTransport.close?.();
+    }
   }
 
   durabilityReport(): PlatformPlaneDurabilityReport {

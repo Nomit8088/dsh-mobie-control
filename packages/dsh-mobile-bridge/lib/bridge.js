@@ -837,7 +837,12 @@ export class Bridge {
             // refused at the upgrade (it answers HTTP 503 until a provider verifies).
             isPlatformAvailable: () => platformPlane !== undefined && platformPlane.businessAvailable,
             platformUnavailableReason: () => platformPlane?.businessAvailabilityDiagnostics().reason ?? "platform-plane-uninitialized",
-            onPlatformUnavailableUpgrade: () => { void platformPlane?.tryRecoverProvider().catch(() => undefined); },
+            onPlatformUnavailableUpgrade: (reason) => {
+                if (reason === 'checkpoint-stale')
+                    platformPlane?.wakeControlLoop();
+                else
+                    void platformPlane?.tryRecoverProvider().catch(() => undefined);
+            },
             devPreviewHttp: (request, response) => this.devPreview?.handleHttpRequest(request, response) ?? false,
             devPreviewUpgrade: (request, socket, head) => this.devPreview?.handleUpgrade(request, socket, head) ?? false,
         }, {
@@ -1060,10 +1065,9 @@ export class Bridge {
         }
         if (this.config.platformControlEnabled !== false) {
             plane.startNasReporting(this.nas);
-            let startLoopImmediate = true;
+            const initialPoll = plane.startControlLoop();
             if (plane.available) {
                 let initialPollTimer;
-                const initialPoll = plane.pollOnce(0);
                 try {
                     await Promise.race([
                         initialPoll,
@@ -1073,24 +1077,14 @@ export class Bridge {
                         }),
                     ]);
                 }
-                catch (error) {
-                    const message = error instanceof Error ? error.message : String(error);
-                    this.log("warn", "initial platform control poll deferred: " + message);
-                    if (message === "initial control poll timed out") {
-                        startLoopImmediate = false;
-                        void initialPoll.catch(() => undefined).finally(() => {
-                            if (!this.stopped)
-                                plane.startControlLoop();
-                        });
-                    }
+                catch {
+                    this.log("warn", "initial platform control poll deferred");
                 }
                 finally {
                     if (initialPollTimer !== undefined)
                         clearTimeout(initialPollTimer);
                 }
             }
-            if (startLoopImmediate)
-                plane.startControlLoop();
             // Bounded keyset + trusted-time refresh so long-running planes do not rely on
             // a single boot-time bootstrap. Each refresh is independently fail-closed
             // (updateKeyset halts trust on a bad rotation; time falls back to untrusted).

@@ -1,3 +1,4 @@
+import { type ControlStreamRead } from '@dsh-mobile/protocol';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 /** Unauthenticated trust health for external monitors. */
 export declare const PLATFORM_TRUST_HEALTH_PATH: "/healthz/trust";
@@ -7,6 +8,7 @@ import { PlatformBots } from './platform-bots.ts';
 import { PlatformBotPush } from './platform-bot-push.ts';
 import { PlatformControl } from './platform-control.ts';
 import { PlatformSigning } from './platform-signing.ts';
+import { type ProofIdentity } from './platform-proof.ts';
 import type { PlatformStore } from './platform-store.ts';
 import type { PlatformReleaseCatalog } from './platform-release.ts';
 import { PlatformPush } from './platform-push.ts';
@@ -21,6 +23,8 @@ export declare class PlatformApi {
     private readonly versions;
     private readonly releaseWeb;
     private readonly polling;
+    private readonly streams;
+    private readonly controlStats;
     private readonly botPolling;
     private readonly store;
     private readonly auth;
@@ -47,6 +51,11 @@ export declare class PlatformApi {
     private signPolicy;
     private controlResult;
     private delivery;
+    authorizeStream(req: IncomingMessage): ProofIdentity;
+    attachStream(actor: ProofIdentity, close: () => void): {
+        detach: () => void;
+        read: (input: ControlStreamRead) => Promise<unknown>;
+    };
     private poll;
     handle(req: IncomingMessage, res: ServerResponse, path: string): Promise<void>;
     private proven;

@@ -35,6 +35,7 @@ interface Admission {
   readonly loginSessionId: string;
   readonly registrationEpoch: number;
   readonly overlayReady: boolean;
+  readonly networkOffline?: boolean;
   readonly hosts: readonly BackgroundCandidate[];
 }
 
@@ -56,7 +57,8 @@ export interface PlatformBackgroundSnapshot {
 }
 
 interface BackgroundHold {
-  ready: Promise<{ ok: true; identity: Fence; capabilities?: readonly PlatformReminderKind[] } | { ok: false; denied: boolean }>;
+  ready: Promise<{ ok: true; identity: Fence; capabilities?: readonly PlatformReminderKind[] }
+    | { ok: false; denied: boolean; retryAfterMs?: number; stop?: boolean }>;
   release(): void;
 }
 
@@ -243,7 +245,7 @@ export class PlatformBackground {
           host.denied = false;
           host.retryAt = 0;
         }
-        if (host.candidate.offline && !candidate.offline) {
+        if (host.candidate.offline && !candidate.offline && host.retryAt !== Infinity) {
           host.retryAt = 0;
           host.failures = 0;
         }
@@ -268,7 +270,7 @@ export class PlatformBackground {
     let next = Infinity;
     const now = Date.now();
     for (const host of this.hosts.values()) {
-      if (!overlayReady || dials >= maxConcurrentDials || host.controller || host.candidate.offline || !this.canHold(host)) continue;
+      if (!overlayReady || admission?.networkOffline || dials >= maxConcurrentDials || host.controller || host.candidate.offline || !this.canHold(host)) continue;
       if (host.retryAt > now) { next = Math.min(next, host.retryAt); continue; }
       dials++;
       this.start(host);
@@ -300,11 +302,11 @@ export class PlatformBackground {
     host.controller = controller;
     const current = () => !controller.signal.aborted && this.hosts.get(host.candidate.hostId) === host
       && sameAdmission(host.admission, this.options.admission());
-    const failed = (denied: boolean) => {
+    const failed = (denied: boolean, retryAfterMs?: number, stop?: boolean) => {
       if (!current() || host.controller !== controller) return;
       this.release(host);
       host.denied = denied;
-      host.retryAt = Date.now() + Math.min(maxRetryMs, retryBaseMs * 2 ** host.failures++);
+      host.retryAt = stop ? Infinity : Date.now() + (retryAfterMs ?? Math.min(maxRetryMs, retryBaseMs * 2 ** host.failures++));
       this.schedule();
     };
     const hold = this.options.hold(host.candidate.hostId, controller.signal, () => {
@@ -313,7 +315,7 @@ export class PlatformBackground {
     });
     void hold.ready.then(result => {
       if (!current()) { hold.release(); return; }
-      if (!result.ok) { failed(result.denied); return; }
+      if (!result.ok) { failed(result.denied, result.retryAfterMs, result.stop); return; }
       host.connection = result.identity;
       host.hasConnected = true;
       host.capabilities = result.capabilities;
@@ -359,7 +361,7 @@ export class PlatformBackground {
       const enabled = host.preferences.backgroundEnabled;
       const unauthorized = host.candidate.denied || !host.candidate.canConnect || host.denied;
       const status: PlatformBackgroundHostStatus = unauthorized ? "notAuthorized" : !enabled ? "off"
-        : !this.options.service ? "unsupported" : this.service?.backgroundRestricted || this.service?.userStopped ? "restricted"
+        : !this.options.service ? "unsupported" : this.service?.backgroundRestricted || this.service?.userStopped || host.retryAt === Infinity ? "restricted"
         : host.connection ? "connected" : host.hasConnected ? "reconnecting" : host.controller ? "connecting" : "retrying";
       if (enabled && !unauthorized) enabledCount++;
       if (host.connection) connectedCount++;

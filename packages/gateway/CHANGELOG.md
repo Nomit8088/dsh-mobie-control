@@ -8,6 +8,8 @@
 
 - 增加初始化占用及最后联系展示、已签名原机封存证据和本人结清。旧回执与缺日志取消不能释放占用。[初始化协议](../../docs/shared/protocol.md#环境初始化)
 
+- 支持按主机证明协商的只读控制 WebSocket，保留 HTTPS 长轮询和独立 ACK。新增[管理员控制通道指标](../../docs/gateway/operations.md#控制通道诊断)，反向代理仅为专用路径放行升级。
+
 - 修复 P8 初始化报告重放：同 operationId 的 `report` 重放仍返回同一回执，但 `control` 按当前投递、绑定代次、审批时效、取消与配置重新判定，不再沿用历史 `continue` 值。[协议](../../docs/shared/protocol.md#环境初始化)
 
 - 主机登记与任务租约随共享协议接受可选只读方法 `task/pending`、`task/export/list`、`task/export/chunk`。Gateway 不读取正文；旧版 Gateway 以 HTTP 400 拒绝时 Bridge 去掉这些方法重新登记。

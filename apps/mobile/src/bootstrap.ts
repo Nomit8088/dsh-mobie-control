@@ -82,6 +82,7 @@ import { createPlatformHostPreferences } from "./store/platform-host-preferences
 import { createWorkbenchAvailability, type WorkbenchAvailability } from "./store/workbench-availability.ts";
 import { createPlatformNotificationTaps } from "./native/platform-notification-taps.ts";
 import { createPlatformBackgroundService } from "./native/platform-background-service.ts";
+import { observeDefaultNetwork } from "./native/default-network.ts";
 import { createNotificationSettings } from "./native/notification-settings.ts";
 import { resolveAppVersion } from "./version.ts";
 
@@ -280,7 +281,9 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         syncNativeLogin();
         platformBackground?.schedule();
       });
+      const defaultNetwork = observeDefaultNetwork(nativeModule);
       platformBusiness = new PlatformBusinessStore({
+        defaultNetwork,
         account: platformClient,
         platformId: PLATFORM_AUTHORITY_ID,
         platformOrigin,
@@ -349,6 +352,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
           const directory = computers.getSnapshot();
           return { identity: { platformId, platformOrigin, accountId, registrationId }, loginSessionId, registrationEpoch: epoch,
             overlayReady: overlay.getReadyRegistrationId() === registrationId,
+            networkOffline: defaultNetwork.getSnapshot() === "offline",
             hosts: (directory.rows ?? []).map(row => ({ hostId: row.hostId, canConnect: allowsCachedHost(row, accountId),
               denied: directory.denied.has(row.hostId), offline: computerPresence(directory, row.hostId) === "offline" })) };
         },
@@ -359,6 +363,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         onPreferenceSaved: () => platformPush?.applyLocalIntents() ?? Promise.resolve(),
       });
       const background = platformBackground;
+      defaultNetwork.subscribe(() => background.schedule());
       computers.subscribe(() => background.schedule());
       overlay.subscribe(() => background.schedule());
       background.subscribe(() => {

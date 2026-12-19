@@ -1,5 +1,13 @@
 import type { PlatformBusinessStore } from "./platform-business.ts";
 
+export type SessionRecoveryTarget = { hostId: string; sessionId: string; bindingId: string; loginSessionId: string };
+
+/** Keep an offline edit only for the same selection object and registration, even after a reconnect. */
+export function recoveryDraftText(target: SessionRecoveryTarget | null | false, epoch: number | undefined,
+  draft: { target: SessionRecoveryTarget; epoch?: number; text: string } | null): string {
+  return target && draft?.target === target && draft.epoch === epoch ? draft.text : "";
+}
+
 /** Reopen a cached target only after the current authenticated connection has populated its session directory. */
 export async function restoreCachedSelection(
   business: Pick<PlatformBusinessStore, "getSnapshot" | "loadCapabilities" | "listSessions" | "openHistory">,

@@ -52,6 +52,10 @@ export interface PlatformHttpRequest {
     path: string;
     headers?: Record<string, string>;
     body?: string;
+    /** Total deadline, including agent queueing and response body. */
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    control?: boolean;
 }
 export interface PlatformHttpResponse {
     status: number;
@@ -62,8 +66,11 @@ export interface PlatformHttpResponse {
 export interface PlatformHttpTransport {
     /** The configured public HTTPS origin this transport is bound to (used to Host-check). */
     readonly origin: string;
+    readonly baseUrl?: string;
     send(request: PlatformHttpRequest): Promise<PlatformHttpResponse>;
+    close?(): void;
 }
+export declare function platformRetryAfterMs(value: string | string[] | undefined): number | undefined;
 /**
  * Node HTTP(S) transport bound to a single public HTTPS origin.
  *
@@ -105,9 +112,7 @@ export interface PlatformProofKey {
  * helper only computes it, so a single call can be retried against a fresh
  * challenge when a proof is rejected.
  */
-export declare function signPlatformRequest(transport: PlatformHttpTransport, key: PlatformProofKey, input: {
-    method: "GET" | "POST";
-    path: string;
+export declare function signPlatformRequest(transport: PlatformHttpTransport, key: PlatformProofKey, input: Pick<PlatformHttpRequest, "method" | "path" | "timeoutMs" | "signal" | "control"> & {
     payload: unknown;
     identity: PlatformIdentityFields;
     bearer?: string;

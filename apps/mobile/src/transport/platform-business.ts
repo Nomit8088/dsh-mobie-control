@@ -11,6 +11,20 @@ import { assertBusinessRoute } from "../native/business-route.ts";
 
 type Accepted = Extract<PlatformResponseOutcome, { kind: "accepted" }>;
 
+/** Only a rejected upgrade proves that this socket never sent the lease offer. */
+export class BridgeUpgradeUnavailable extends Error {
+  readonly code = "ERR_BRIDGE_UNAVAILABLE";
+  readonly retryAfterMs: number;
+  readonly authorityRefreshing: boolean;
+
+  constructor(retryAfterMs?: number, refreshing?: boolean) {
+    super("ERR_BRIDGE_UNAVAILABLE");
+    this.retryAfterMs = typeof retryAfterMs === "number" && Number.isInteger(retryAfterMs)
+      && retryAfterMs >= 1_000 && retryAfterMs <= 300_000 ? retryAfterMs : 5_000;
+    this.authorityRefreshing = refreshing === true;
+  }
+}
+
 export interface PlatformBusinessConnectOptions {
   transport: PinnedTransport;
   url: string;
@@ -111,8 +125,11 @@ export function connectPlatformBusiness(options: PlatformBusinessConnectOptions)
           } catch (error) { stop(error); }
         }),
         onText: (text) => { void handle(text).catch(stop); },
-        onError: (_message, nativeCode) => {
+        onError: (_message, nativeCode, upgrade) => {
           const code = safePlatformCode(nativeCode) ?? "authority/unavailable";
+          if (state === "connecting" && code === "ERR_BRIDGE_UNAVAILABLE" && upgrade?.httpStatus === 503) {
+            return stop(new BridgeUpgradeUnavailable(upgrade.retryAfterMs, upgrade.authorityRefreshing));
+          }
           stop(Object.assign(new Error(code), { code }));
         },
         onClose: () => stop(new PlatformHandshakeClientError("authority/unavailable"), false),

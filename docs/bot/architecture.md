@@ -37,7 +37,7 @@
 1. **产品交互目标与 V1 收敛边界**：Cetus 同时承接两类心智——面向普通用户的 **Personal Agent / Bot（极简持续主会话、白名单模型、定时任务、只读隔离浏览器）** 与面向开发者的 **DSH 工程工作台（多主机、工作区树、Diff 审查、分叉、本地预览）**。App 首页按权限自然分流：仅获 Bot 授权的普通用户只见 Bots（且免 Tailnet 入网门槛）；同时获工作台授权的用户看到“顶部 Bots + 下方工作台”共存视图。**V1 收敛为 `core + search + 只读隔离浏览器（含截图与确认卡片）`、每 `(botId, accountId)` 单一持续主会话**；多租户站点登录与人工接管、工作台快捷置顶入口、`media-openfilm` 明确排入 V1.1 / M5。
 2. **核心解耦决策**：**Bot 与 DSH 彻底解耦**。DSH + Bridge 继续专注做工程工作台，不承载多用户 Bot 逻辑，也不破坏现有 `exclusive` 固定 owner 域的安全铁律；Bot 由独立的 Node.js + TypeScript 服务 `packages/bot-runtime` 托管，可单独部署在服务器/容器，也可与 DSH 在同一台物理机上经容器隔离并排运行。
 3. **三轨正交权限模型与有界退权**：Gateway 统一管账号、已审核手机与授权画布，往下拆成三条互不隐含的轨道——① DSH 工作台权限（现有 `Membership + PhoneGrant` 不变）；② Bot 使用权限（新增账号级 `BotGrant` + 绑定登录/设备的 `BotLease`）；③ 手机本机权限（现有 `ControlService` 不变）。所有撤销语义定义为可验证的有界 SLA（`pollInterval ≤ 30s` + 在途逐帧检查 + 定时触发前二次复核 + Gateway 失联超策略有效期 fail-closed）。
-4. **传输信任链与安全基线**：Bot 节点使用独立公网域名接入（如 `wss://bots.example.com/bot/v1`，保持现有 Gateway [Caddyfile](../../deploy/Caddyfile) 拒绝 WebSocket upgrade 的安全不变量）。公网节点采用「系统 CA + SNI/主机名校验 + 禁 3xx + 基于 Gateway 签名 `BotBinding.nodePublicKey` 的双向 Ed25519 握手」；`bot-runtime` 硬性禁用任意 Shell/脚本执行，所有能力按能力包白名单装配，浏览器经**每上下文进程内防 SSRF/DNS 重绑定过滤代理**与容器化边界隔离。
+4. **传输信任链与安全基线**：Bot 节点使用独立公网域名接入（如 `wss://bots.example.com/bot/v1`，保持现有 Gateway [Caddyfile](../../deploy/Caddyfile) 拒绝 Bot 业务 WebSocket 升级 的安全不变量）。公网节点采用「系统 CA + SNI/主机名校验 + 禁 3xx + 基于 Gateway 签名 `BotBinding.nodePublicKey` 的双向 Ed25519 握手」；`bot-runtime` 硬性禁用任意 Shell/脚本执行，所有能力按能力包白名单装配，浏览器经**每上下文进程内防 SSRF/DNS 重绑定过滤代理**与容器化边界隔离。
 5. **引擎选型与可控边界**：选用 **Mastra 核心公开包（仅使用 Apache-2.0 覆盖包与子路径，严禁导入任何 `*/ee` 商业许可子路径）** 作为 `packages/bot-runtime` 默认执行内核，精确锁定 `1.86.0` 基线；外层通过 `BotEngine` 接口、`ledger.sqlite` 安全与控制真源（与 Mastra `mastra.sqlite` 物理分库）和 `schedules.prepare` 退权钩子严守边界。
 
 ---
@@ -357,7 +357,7 @@ export interface BotEngine {
 ### 6.1 接入域与传输信任链（ADR-1）
 
 1. **独立节点域名模型**：
-   - Gateway 公网 origin（如 `https://platform.example.com`）继续保持 [Caddyfile](../../deploy/Caddyfile) 拒绝所有 WebSocket upgrade 的安全不变量（由 [deploy/platform.test.mjs](../../deploy/platform.test.mjs) 守护），不将 Gateway 变成数据面代理；
+   - Gateway 公网 origin（如 `https://platform.example.com`）继续保持 [Caddyfile](../../deploy/Caddyfile) 仅允许 Bridge 专用控制路径升级的约束（由 [deploy/platform.test.mjs](../../deploy/platform.test.mjs) 守护），不将 Gateway 变成数据面代理；
    - 每个 `bot-runtime` 节点拥有独立接入端点（例如独立子域名 `wss://bots.example.com/bot/v1`），在节点注册时向 Gateway 上报并经管理员审核；同机部署时由 Caddy 新增独立子域站点块反代至 `bot-runtime` 的 loopback 端口。
 2. **`BotBinding` 信任载荷**（对齐 [PlatformBusinessBinding](../../packages/mobile-protocol/src/platform.ts) 字段模式）：
    - 字段包含：`schemaVersion: 1`、`platformId`、`platformOrigin`、`nodeId`、`botId`、`accountId`、`registrationId`、`deviceId`、`deviceKeyFingerprint`、`bindingId`（确定性域分离 SHA-256）、`transport ("public-wss" | "tailnet-wss")`、`socketUrl`、`tlsSpkiSha256B64`（`public-wss` 为 `null`；`tailnet-wss` 必填）、`nodePublicKey`、`nodeKeyFingerprint`、`definitionRevision`、`grantEpoch`、`leaseId`、`expiresAt`；
@@ -542,7 +542,7 @@ M4 全部 6 项核心交付（Android 原生 `PublicWssTransport` 与 `bpe_`/`bp
 
 | 编号 | 决策主题 | 最终拍板结论 |
 | --- | --- | --- |
-| **ADR-1** | 接入域与传输信任链 | 独立节点域名（`wss://<public-dns>/bot/v1`，预留 `tailnet-wss`），保持 Gateway Caddy 拒绝 WebSocket upgrade；`public-wss` 采用系统 CA + SNI + 禁 3xx + Gateway 签名 `BotBinding.nodePublicKey` 双向 Ed25519 握手，不对 ACME 叶证书强 pin SPKI |
+| **ADR-1** | 接入域与传输信任链 | 独立节点域名（`wss://<public-dns>/bot/v1`，预留 `tailnet-wss`），保持 Gateway Caddy 拒绝 Bot 业务 WebSocket 升级；`public-wss` 采用系统 CA + SNI + 禁 3xx + Gateway 签名 `BotBinding.nodePublicKey` 双向 Ed25519 握手，不对 ACME 叶证书强 pin SPKI |
 | **ADR-2** | 授权粒度与有界退权 SLA | `BotGrant` 为账号级，`BotLease` 绑定登录与设备（停用单台手机仅踢该手机）；退权承诺改为有界 SLA（`poll ≤ 30s` + 在途逐帧检查 + `schedules.prepare` 触发前复核 + Gateway 失联超策略期 fail-closed） |
 | **ADR-3** | Mastra 数据模型与双库真源 | V1 每 `(botId, accountId)` 单一主会话 + 强制 threaded schedule（禁用 threadless），显式 `mastra.startWorkers()`，接受 best-effort 触发语义；`ledger.sqlite` 为安全/幂等/归属真源、`mastra.sqlite` 为引擎存储，按 intent/对账兜底无跨库原子事务 |
 | **ADR-4** | 隔离浏览器安全架构 | 进程内每上下文防 SSRF / 防 DNS 重绑定过滤代理 + `context.route` 协议硬禁 + 下载沙箱配额 + 目录级 Profile 隔离叠加非 root 容器边界；V1 限定公网只读浏览与截图/确认卡片 |

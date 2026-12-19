@@ -335,11 +335,17 @@ internal class PinnedTransport(
           else -> "ERR_TRANSPORT"
         }
         if (httpStatus != null) {
+          // Only expose bounded hints from the pinned upgrade response, never arbitrary headers.
+          val unavailable = response.takeIf { httpStatus == 503 }
+          val retrySeconds = unavailable?.headers("Retry-After")?.singleOrNull()
+            ?.takeIf { it.matches(Regex("[0-9]{1,3}")) }?.toInt()?.coerceIn(1, 300)
           emitSocketEvent(
             socketId,
             "error",
             "errorCode" to errorCode,
             "httpStatus" to httpStatus,
+            "retryAfterMs" to retrySeconds?.times(1000),
+            "authorityRefreshing" to (unavailable?.headers("X-Cetus-Error")?.singleOrNull() == "authority/refreshing"),
             "message" to (t.message ?: "websocket failure (HTTP $httpStatus)")
           )
         } else {

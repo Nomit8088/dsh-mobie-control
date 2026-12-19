@@ -8,6 +8,12 @@
 
 受管登记只说明端点和策略状态。核查固定所有者、手机登记、账号到节点与主机的授权代次以及主机已应用修订。平台租约不能证明命令已受理、原回合已停或资源已释放。平台与见证恢复后仍须按原身份核对节点和宿主记录，禁止通过回退授权代次恢复写入。参见[节点停写恢复点](../../deploy/bot-runtime/README.md#节点停写恢复点)。
 
+## 控制通道诊断
+
+管理员在同源 Web 登录后可读取 `GET /api/v1/admin/control-health`。`streams` 和 `polling` 是当前连接和轮询数，`streamOpens`、`streamReplies`、`httpReplies`、`httpTakeovers` 是进程启动以来的累计值。`lastReplyMs` 包含等待策略变更的时间。指标不含账号或主机标识。`/healthz/trust` 只反映签名信任状态。
+
+升级仅开放[主机控制路径](../shared/platform.md#bridge-持久控制连接)。每主机最多一条流、每分钟最多 120 次读取，最多 128 条流，35 秒未读取或连接满 15 分钟关闭。故障排查时先核对反向代理路径和子协议，再对照 Bridge 的检查点年龄和回退次数。恢复 HTTP 不要求重置绑定或数据库。
+
 ## 构建与运行
 
 使用 Node.js 24 和仓库锁定的 pnpm，从仓库根目录运行。本机 macOS 的工具链入口见[本机 macOS 工具链](../shared/local-toolchain.md)。

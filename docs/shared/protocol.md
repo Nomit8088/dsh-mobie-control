@@ -22,6 +22,8 @@
 
 个人停止命令只在在线时执行。节点重新观察运行状态、游标、位置、中断记录和原生待发项，有在途队首时另核对原请求。返回过期、结果未知或状态变化时先刷新会话。宿主的 `cancel` 作用于调用时的当前运行，无法原子指定历史回合。断线后不补发停止命令。
 
+`/mobile/v3` 升级遇到授权检查点过期时返回 HTTP 503、`Retry-After: 5` 和 `X-Cetus-Error: authority/refreshing`。其他准入未就绪仍返回 `authority/unavailable`。仅固定指纹通道的升级响应提供重试提示。Bridge 与 Gateway 另行协商[持久控制连接](platform.md#bridge-持久控制连接)，手机握手和会话帧保持兼容。
+
 状态：当前维护。本文定义 Host/Bridge 共用业务方法、帧格式、[Bot 应用连接器扩展](#bot-应用连接器协议)与 APK 更新分发。当前 `mobile/v3` 握手、策略、会话 ACL 及原操作契约见[公网平台协议](platform.md)（已彻底移除废弃的 `mobile/v2` 独立链路）。
 
 ## 1. 范围与责任

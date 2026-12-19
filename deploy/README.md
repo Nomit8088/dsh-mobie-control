@@ -4,7 +4,9 @@
 
 ## 公网 HTTPS 与平台配置
 
-为控制面保留稳定的公网 DNS 名。A/AAAA 指向可达的反代，放通 TCP 443，并按 ACME/HTTP 重定向需要放通 80。[Caddyfile](Caddyfile)在域名终止公网 CA TLS，保留请求 `Host`，移除转发来源头并拒绝 WebSocket upgrade。Node 只监听同机 loopback。App 内嵌的 Tailscale 与电脑的 Tailscale 直接承载业务，Gateway 可在 tailnet 外运行。
+为控制面保留稳定的公网 DNS 名。A/AAAA 指向可达的反代，放通 TCP 443，并按 ACME/HTTP 重定向需要放通 80。[Caddyfile](Caddyfile)在域名终止公网 CA TLS，保留请求 `Host`，移除转发来源头，仅在 `/api/v1/bridge/control-stream` 放行 WebSocket 升级。Node 只监听同机 loopback。App 内嵌的 Tailscale 与电脑的 Tailscale 直接承载业务，Gateway 可在 tailnet 外运行。
+
+更新 Gateway 和反代时保留子协议与主机证明请求头，禁止记录证明内容。`/mobile/v3` 和 Bot 业务路径仍拒绝升级。运行 `pnpm test:deploy` 验证 Caddy TLS、控制升级和业务路径隔离，详见[控制通道诊断](../docs/gateway/operations.md#控制通道诊断)。
 
 公网 APK 下载限流使用标准 Caddy 的 `{http.request.remote.host}`。反代在 `GET/HEAD /v1/updates/apk/*` 上用连接对端 IP 覆盖 `X-Cetus-Apk-Rate-Client`，在其他路由移除该头。Gateway 只在平台回环入口读取该头，且只接受一个合法 IP。此头仅用于匿名下载限流，全部客户端仍受该入口的聚合预算约束。使用其他反代时按同一契约配置，以保留逐客户端配额。[APK 分发预算](../docs/gateway/operations.md#apk-分发与旧快照)
 

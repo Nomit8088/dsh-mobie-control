@@ -2,16 +2,17 @@ import type { PhoneRegistration } from "@dsh-mobile/protocol";
 import type { PlatformAccountFailure, PlatformAccountResult } from "../../agent/platform-account.ts";
 import { safePlatformCode, type PlatformFailureDiagnostics, type PlatformRequestDiagnostic } from "../../contracts/platform-diagnostics.ts";
 import type { PlatformBusinessConnectResult } from "../../store/platform-business.ts";
+import { hostAccessDenied } from "../../store/platform-computers.ts";
 
 type Failure = Exclude<PlatformBusinessConnectResult, { ok: true }> & PlatformFailureDiagnostics;
 
-export function failureLabel(failure: Failure, fallbackStage: string): string {
+export function failureLabel(failure: Failure, fallbackStage: string, concise = false): string {
   const code = safePlatformCode(failure.code);
   let reason: string;
   switch (code) {
     case "ERR_TAILNET_PAUSED": reason = "内置网络已暂停，请在连接设置中恢复"; break;
     case "ERR_TAILNET_NOT_READY": reason = "内置网络尚未就绪，请检查网络登录状态"; break;
-    case "ERR_BRIDGE_UNAVAILABLE": reason = "电脑端平台服务暂未就绪，请检查 DSH bridge 状态后稍后重试"; break;
+    case "ERR_BRIDGE_UNAVAILABLE": reason = failure.authorityRefreshing ? "电脑正在恢复平台连接" : "电脑端平台服务暂未就绪"; break;
     case "ERR_BRIDGE_ENDPOINT_NOT_FOUND": reason = "电脑端未开启托管连接入口（HTTP 404），请检查 DSH bridge 配置"; break;
     case "ERR_TLS_PIN_MISMATCH": reason = "实例证书指纹不匹配，请联系管理员核对绑定"; break;
     case "auth/expired": reason = "授权已过期，请核对登录状态后重新申请"; break;
@@ -30,7 +31,7 @@ export function failureLabel(failure: Failure, fallbackStage: string): string {
       break;
     default:
       switch (failure.error) {
-        case "network": reason = "无法连接平台，请检查内置网络"; break;
+        case "network": reason = "手机暂时无法连接平台"; break;
         case "timeout": reason = "请求超时，请重试"; break;
         case "unauthorized": case "not-logged-in": reason = "请核对账号信息并重新登录"; break;
         case "storage": reason = "本机安全存储失败，请重试"; break;
@@ -40,6 +41,7 @@ export function failureLabel(failure: Failure, fallbackStage: string): string {
         default: reason = failure.status === 400 ? "平台未接受请求，请核对输入" : "平台请求未完成";
       }
   }
+  if (concise) return reason;
   const detail = failure.detail === "missing-member" || failure.detail === "missing-phone-grant" ? failure.detail : undefined;
   return [failure.stage ?? fallbackStage, reason, failure.status && `HTTP ${failure.status}`, code ?? failure.error, detail].filter(Boolean).join(" · ");
 }
@@ -52,6 +54,27 @@ export function foregroundConnectRetryMs(attempts: number, outcome: "ok" | "retr
   if (outcome === "stop") return null;
   if (outcome === "ok") return FOREGROUND_CONNECT_RETRY_MS[attempts] ?? null;
   return FOREGROUND_TRANSPORT_RETRY_MS[Math.min(attempts, FOREGROUND_TRANSPORT_RETRY_MS.length - 1)] ?? 60_000;
+}
+
+export function foregroundFailureDelay(attempts: number, failure: Failure): number | null {
+  if (hostAccessDenied(failure) || failure.code === "ERR_TLS_PIN_MISMATCH" || failure.code === "ERR_BRIDGE_ENDPOINT_NOT_FOUND"
+    || failure.error === "unauthorized" || failure.error === "not-logged-in") return null;
+  if (failure.code === "ERR_BRIDGE_UNAVAILABLE") return failure.retryAfterMs ?? 5_000;
+  const retry = foregroundConnectRetryMs(attempts, "retry");
+  if ("recoverable" in failure) return failure.recoverable || failure.code === "instance/mode-blocked" ? retry : null;
+  if (failure.error !== "connection-unavailable") return null;
+  switch (failure.code) {
+    case undefined: case "authority/unavailable": case "rate/limited": case "instance/mode-blocked": case "auth/expired":
+    case "ERR_TAILNET_NOT_READY": case "ERR_TRANSPORT": case "ERR_SOCKET_CLOSED": case "ERR_SOCKET_UNKNOWN":
+    case "ERR_SOCKET_SEND_FAILED": return retry;
+    default: return null;
+  }
+}
+
+export function networkRetryCanWake(failure: Failure): boolean {
+  if (foregroundFailureDelay(0, failure) === null || failure.retryAfterMs !== undefined || failure.status !== undefined) return false;
+  if (failure.code) return ["network", "timeout", "ERR_TAILNET_NOT_READY", "ERR_TRANSPORT", "ERR_SOCKET_CLOSED", "ERR_SOCKET_UNKNOWN", "ERR_SOCKET_SEND_FAILED"].includes(failure.code);
+  return failure.error === "network" || failure.error === "timeout" || failure.error === "connection-unavailable";
 }
 
 export function homeConnectionLabel(input: {
@@ -94,7 +117,10 @@ export function diagnosticLines(entries: readonly PlatformRequestDiagnostic[]): 
       });
       const trust = detail.trust === "reused" ? "复用可信时间" : detail.trust === "synced" ? "已在线校时" : undefined;
       const label = detail.path === "mobile/v3 attach" ? "mobile/v3 会话接续" : "mobile/v3 建连";
-      return [at, label, connectLabels[detail.outcome], total, trust, ...stages, safePlatformCode(detail.code)].filter(Boolean).join(" · ");
+      return [at, label, connectLabels[detail.outcome], total, trust, ...stages, safePlatformCode(detail.code),
+        detail.authorityRefreshing && "电脑正在刷新授权", detail.reusedLease && "复用未发送租约",
+        detail.retryAfterMs && `HTTP 503，${detail.retryAfterMs} ms 后重试`, detail.failures && `503 累计 ${detail.failures} 次`,
+        detail.recoveryMs !== undefined && `恢复用时 ${detail.recoveryMs} ms`].filter(Boolean).join(" · ");
     }
     return [at, entry.path, entry.status && `HTTP ${entry.status}`, entry.code, total].filter(Boolean).join(" · ");
   });

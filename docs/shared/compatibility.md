@@ -67,6 +67,10 @@ P7 [空间路由](../bot/architecture.md#p7-空间路由与记忆隔离)与 P6 �
 
 [P6 知识库](../bot/architecture.md#p6-隔离知识库服务)的线上入口随上述能力协商，旧端缺少可信绑定时无权访问新库。Obsidian 库须配置 `accountIds`，名单外账号写同一库 ID 不会触发克隆或旧连接保护。未登记保护的旧连接在 `disconnect` 与撤权时仍删除副本，含未推送提交，迁移前须先登记保护。节点本地新增 `knowledge_git_protection` 和 `knowledge_git_legacy`，保护标记按规范化 URL 散列，覆盖所有分支、大小写和常用 `.git` 后缀差异。接入前须核对服务端别名和仅大小写不同的仓库。登记保护后须保留目标标记、加密的旧来源与策略元数据及隔离副本。原令牌不随元数据归档。旧目录整体隔离为 `obsidian-quarantine-<旧修订>`，包含旧 Skill 源文件和可能存在的未决工作区、暂存及备份。旧派生 Skill 从账号目录撤下，尚未自动导入独立技能空间。存在保护记录时，无法判定原目标的残留副本也隔离待核实。回退时停用新入口，保留上述数据并关闭不识别保护的旧节点 Obsidian 能力，禁止沿用旧写策略、恢复旧令牌或自动补推。其他未登记目标沿用现有协议。
 
+## 弱网恢复与回退
+
+三端可独立升级。旧 Gateway 缺少协商头时继续 HTTPS 长轮询。新版 Gateway 接受旧 Bridge，更新反代配置后支持[主机控制流](platform.md#bridge-持久控制连接)。反代拒绝升级时 Bridge 回退，恢复旧反代规则即可阻止新的升级。已建连接最长 15 分钟。没有数据表迁移。旧 App 继续按 503 处理，新 App 缺少间隔时默认等待 5 秒。原生响应头和网络事件需要新版 Android 包。
+
 ## 部署与升级组合
 
 [专属 Chrome](../bot/mac-computer.md#专属-chrome)要求更新 Mac Daemon、Swift Helper 和 Bot Runtime，并在 Mac 的「应用程序」中安装正式版 Google Chrome。新版 App 仅在 P2P `ready` 声明 `browserReady: true` 时提供切源。旧端仍可使用桌面流，旧版 Helper 缺少窗口归属保护，升级 Daemon 时须同时替换并核验 Helper。无需迁移个人 Chrome 数据或调整 Gateway 权限。

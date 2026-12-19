@@ -125,7 +125,7 @@ import type { QueuedMessageView } from "../chat/queue.ts";
 import { classifyApprovalRisk } from "../chat/approval-risk.ts";
 import { encodeReadingPosition, parseReadingPosition, readingPositionKey } from "../chat/reading-position.ts";
 import type { ChatEventMeta, ChatReducer, ChatViewState } from "../contracts/chat.ts";
-import type { PlatformAccountClient, PlatformAccountFailure } from "../agent/platform-account.ts";
+import type { PlatformAccountClient, PlatformAccountFailure, PlatformBusinessConnectBundle } from "../agent/platform-account.ts";
 import { platformEd25519Verify } from "../agent/platform-verify.ts";
 import type { DeviceCrypto } from "../contracts/crypto.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
@@ -138,7 +138,7 @@ import type { PlatformNotificationRuntime } from "../native/platform-notificatio
 import { businessRecord, PlatformBusinessRpcError, type PlatformBusinessRpcView } from "../protocol/platform-client.ts";
 import { createPlatformNasClient, type PlatformNasStatus } from "../protocol/platform-nas.ts";
 import { PlatformConnections, type PlatformConnection, type PlatformConnectionSubject } from "../transport/platform-connections.ts";
-import { connectPlatformBusiness, type PlatformBusinessConnectOptions } from "../transport/platform-business.ts";
+import { BridgeUpgradeUnavailable, connectPlatformBusiness, type PlatformBusinessConnectOptions } from "../transport/platform-business.ts";
 import type { PlatformRecentSessions } from "./platform-recent.ts";
 import { applyArchivedFilter, applyArchivedSet } from "../ui/codex/session-organization.ts";
 import { hostAccessDenied, type ComputerAccessCheck } from "./platform-computers.ts";
@@ -244,6 +244,14 @@ export class PlatformBusinessStore {
   private readonly retiredSessions = new WeakMap<PlatformConnection, Set<string>>();
   private readonly notificationCheckpoints = new Map<string, NotificationCursor>();
   private readonly connections: PlatformConnections<Exclude<PlatformBusinessConnectResult, { ok: true }>>;
+  private readonly upgradeRetries = new Map<string, {
+    subject: PlatformConnectionSubject;
+    generation: ReturnType<PlatformAccountClient["currentGeneration"]>;
+    started: number; failures: number; nextAt: number; authorityRefreshing: boolean;
+    unused?: PlatformBusinessConnectBundle;
+    unusedUntil: number;
+    cleanup: ReturnType<typeof setTimeout>;
+  }>();
   private chatReducer: ChatReducer | null = null;
   private readonly attachmentStops = new Map<string, AbortController>();
   private readonly sessionAttachmentCache = new Map<string, { scopeKey: string; sessionId: string; value: SessionAttachmentData }>();
@@ -259,11 +267,13 @@ export class PlatformBusinessStore {
   private chatImmediate = false;
 
   private readonly options: Options;
+  readonly defaultNetwork: Options["defaultNetwork"];
   private readonly newSessionDrafts: NewSessionDrafts;
   private readonly deniedDraftHosts = new Map<string, string>();
 
   constructor(options: Options) {
     this.options = options;
+    this.defaultNetwork = options.defaultNetwork;
     this.connections = new PlatformConnections<Exclude<PlatformBusinessConnectResult, { ok: true }>>({
       open: (subject, controller, isCurrent, callbacks) => this.openHost(subject, controller, isCurrent, callbacks),
       current: subject => this.currentSubject(subject),
@@ -381,7 +391,7 @@ export class PlatformBusinessStore {
     if (this.state !== emptyState) this.publish(emptyState);
   }
 
-  private async openHost(subject: PlatformBindingSubject, controller: AbortController, isCurrent: () => boolean,
+  private async openHost(subject: PlatformConnectionSubject, controller: AbortController, isCurrent: () => boolean,
     callbacks: Pick<PlatformBusinessConnectOptions, "onText" | "onClosed">): Promise<
     Exclude<PlatformBusinessConnectResult, { ok: true }> | {
       ok: true;
@@ -394,6 +404,19 @@ export class PlatformBusinessStore {
     const { account } = options;
     const generation = account.currentGeneration();
     const started = platformMonotonicNow();
+    const retry = this.upgradeRetries.get(subject.hostId);
+    const previous = retry && retry.subject.registrationId === subject.registrationId && this.currentSubject(retry.subject)
+      && platformGenerationMatches(retry.generation, generation) ? retry : undefined;
+    if (previous && previous.nextAt > started) {
+      return { ok: false, error: "connection-unavailable", code: "ERR_BRIDGE_UNAVAILABLE", status: 503,
+        stage: "ws", retryAfterMs: Math.ceil(previous.nextAt - started), authorityRefreshing: previous.authorityRefreshing };
+    }
+    // Take before the first await. A failed or cancelled handshake cannot put the offer back.
+    if (retry) clearTimeout(retry.cleanup);
+    this.upgradeRetries.delete(subject.hostId);
+    let unused: PlatformBusinessConnectBundle | undefined;
+    let reusedLease = false;
+    let unavailable: BridgeUpgradeUnavailable | undefined;
     let stageStarted = started;
     let stage: PlatformConnectStage = "syncTime";
     const stages: Partial<Record<PlatformConnectStage, number>> = {};
@@ -423,12 +446,21 @@ export class PlatformBusinessStore {
       nextStage("binding");
       let incoming: Awaited<ReturnType<PlatformAccountClient["getBusinessBinding"]>>;
       let activation: Awaited<ReturnType<PlatformAccountClient["activate"]>>;
-      if (typeof account.prepareBusinessConnect === "function") {
+      const saved = previous?.unused;
+      if (saved && !platformGenerationMatches(generation, account.currentGeneration())) return failed("stale-generation");
+      if (saved && previous && platformMonotonicNow() < previous.unusedUntil && saved.binding.expiresAt > time.now
+        && saved.activation.lease.expiresAt > time.now && account.canRetryBusinessLease?.(saved.activation.lease, subject)) {
+        unused = saved;
+        reusedLease = true;
+        incoming = { ok: true, value: saved.binding };
+        activation = { ok: true, value: saved.activation };
+      } else if (typeof account.prepareBusinessConnect === "function") {
         const prepared = await account.prepareBusinessConnect({
           hostId: subject.hostId, registrationId: subject.registrationId, signal: controller.signal,
         });
         if (!isCurrent()) return failed("stale-generation");
         if (!prepared.ok) return rejected(prepared);
+        unused = prepared.value;
         incoming = { ok: true, value: prepared.value.binding };
         activation = { ok: true, value: prepared.value.activation };
       } else {
@@ -454,7 +486,7 @@ export class PlatformBusinessStore {
       nextStage("ws");
       const nonce = b64urlEncode(await options.crypto.randomBytes(32));
       const bindingCurrent = () => {
-        if (!isCurrent()) return false;
+        if (!isCurrent() || (reusedLease && !connected && !platformGenerationMatches(generation, account.currentGeneration()))) return false;
         const sample = account.sampleTrustedTime();
         return checkPlatformTime(sample).ok && sample.now < binding.expiresAt;
       };
@@ -472,7 +504,7 @@ export class PlatformBusinessStore {
           sha256Hex: (bytes) => toHex(sha256(bytes)), time: () => account.sampleTrustedTime(), isCurrent: bindingCurrent,
         },
         signal: controller.signal,
-        onSocketOpen: () => nextStage("handshake"),
+        onSocketOpen: () => { unused = undefined; nextStage("handshake"); },
         ...callbacks,
       });
       const expiresAt = Math.min(binding.expiresAt, accepted.lease.expiresAt, accepted.context.policyExpiresAt);
@@ -493,10 +525,30 @@ export class PlatformBusinessStore {
         authorized,
       };
     } catch (error) {
+      if (error instanceof BridgeUpgradeUnavailable && isCurrent() && platformGenerationMatches(generation, account.currentGeneration())) {
+        unavailable = error;
+        const nextAt = platformMonotonicNow() + error.retryAfterMs;
+        const unusedUntil = reusedLease && previous ? previous.unusedUntil : started + 30_000;
+        const cleanup = setTimeout(() => {
+          const entry = this.upgradeRetries.get(subject.hostId);
+          if (entry?.cleanup === cleanup) this.upgradeRetries.delete(subject.hostId);
+        }, Math.max(30_000, error.retryAfterMs + 1_000));
+        (cleanup as unknown as { unref?: () => void }).unref?.();
+        this.upgradeRetries.set(subject.hostId, {
+          subject, generation, nextAt, started: previous?.started ?? started, failures: (previous?.failures ?? 0) + 1,
+          authorityRefreshing: error.authorityRefreshing, unused: nextAt < unusedUntil ? unused : undefined, unusedUntil, cleanup,
+        });
+        return rejected({ ok: false, error: "connection-unavailable", code: error.code, status: 503,
+          retryAfterMs: error.retryAfterMs, authorityRefreshing: error.authorityRefreshing });
+      }
       return failed(platformExceptionCode(error) ?? "connection-unavailable");
     } finally {
       stages[stage] = platformElapsedMs(stageStarted);
       account.recordConnectionDiagnostic({ path: "mobile/v3 connect", durationMs: platformElapsedMs(started), stages, trust,
+        ...(unavailable && { retryAfterMs: unavailable.retryAfterMs, authorityRefreshing: unavailable.authorityRefreshing,
+          failures: (previous?.failures ?? 0) + 1 }),
+        ...(reusedLease && { reusedLease }),
+        ...(connected && previous && { recoveryMs: platformElapsedMs(previous.started), failures: previous.failures }),
         outcome: connected ? "connected" : controller.signal.aborted ? "cancelled" : "failed", code: failureCode }, generation);
     }
   }
@@ -520,6 +572,10 @@ export class PlatformBusinessStore {
   }
 
   private revokeConnections(matches: (subject: PlatformConnectionSubject) => boolean): void {
+    for (const [key, retry] of this.upgradeRetries) if (matches(retry.subject)) {
+      clearTimeout(retry.cleanup);
+      this.upgradeRetries.delete(key);
+    }
     for (const [key, attempt] of this.compactionAttempts) {
       if (matches(attempt.subject)) this.compactionAttempts.delete(key);
     }
@@ -534,6 +590,8 @@ export class PlatformBusinessStore {
   }
 
   invalidateConnections(): void {
+    for (const retry of this.upgradeRetries.values()) clearTimeout(retry.cleanup);
+    this.upgradeRetries.clear();
     this.compactionAttempts.clear();
     this.disconnect();
     this.connections.invalidate(() => true);
@@ -1190,7 +1248,10 @@ export class PlatformBusinessStore {
       ready: hold.ready.then(async result => {
         if (!result.ok) {
           if (!signal.aborted && this.currentSubject(subject)) this.retireDeniedHost({ hostId, registrationId, session, failure: result });
-          return { ok: false, denied: hostAccessDenied(result) } as const;
+          return { ok: false, denied: hostAccessDenied(result),
+            ...(result.retryAfterMs && { retryAfterMs: result.retryAfterMs }),
+            ...((result.code === "ERR_TLS_PIN_MISMATCH" || result.code === "ERR_BRIDGE_ENDPOINT_NOT_FOUND"
+              || result.error === "not-logged-in" || result.error === "unauthorized") && { stop: true }) } as const;
         }
         const { connection } = result;
         if (signal.aborted || !connection.isCurrent() || !connection.context.actions.includes("session.read")) return { ok: false, denied: true } as const;

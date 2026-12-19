@@ -39,7 +39,7 @@ import { ActionButton, Hint, ListRow, text } from "../ui/codex/Primitives.tsx";
 import { CodexSheet, Drawer, SheetRow } from "../ui/codex/Sheet.tsx";
 import { WorkbenchBotsSection } from "../ui/codex/WorkbenchBotsSection.tsx";
 import { DotIcon, FileIcon, GearIcon, InboxIcon, MenuIcon, PlusIcon, PowerIcon, RefreshIcon, SearchIcon, SidebarIcon, SparkIcon, ThinkIcon } from "../ui/codex/icons.tsx";
-import { failureLabel, foregroundConnectRetryMs, homeConnectionLabel, instanceAvailability } from "../ui/codex/platform-account-view.ts";
+import { failureLabel, foregroundConnectRetryMs, foregroundFailureDelay, homeConnectionLabel, instanceAvailability, networkRetryCanWake } from "../ui/codex/platform-account-view.ts";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { useBotHomePrefs } from "../ui/hooks/useBotHomePrefs.ts";
@@ -75,27 +75,15 @@ export function PlatformHomeScreen(props: HomeStateProps) {
 
 type RecentSnapshot = ReturnType<PlatformRecentSessions["getSnapshot"]>;
 type RecentHost = RecentSnapshot["hosts"][number];
-type ConnectFailure = Exclude<PlatformBusinessConnectResult, { ok: true }>;
 type Computer = { hostId: string; title: string; iconKey: ComputerIconKey; instance?: PlatformInstance; cached?: RecentHost };
 
 const noSubscription = () => () => {};
+const unknownNetwork = () => "unknown" as const;
 const noBotSnapshot = (): BotStoreSnapshot | null => null;
 const noGroupSnapshot = () => EMPTY_BOT_GROUPS;
 const emptyRecent: RecentSnapshot = { preferredHostId: null, autoConnectSuppressed: false, hosts: [] };
 const noRecent = () => emptyRecent;
 
-
-function retryable(failure: ConnectFailure) {
-  if (hostAccessDenied(failure)) return false;
-  if ("recoverable" in failure) return failure.recoverable || failure.code === "instance/mode-blocked";
-  if (failure.error !== "connection-unavailable") return false;
-  switch (failure.code) {
-    case undefined: case "authority/unavailable": case "rate/limited": case "instance/mode-blocked": case "auth/expired":
-    case "ERR_BRIDGE_UNAVAILABLE": case "ERR_TAILNET_NOT_READY": case "ERR_TRANSPORT":
-    case "ERR_SOCKET_CLOSED": case "ERR_SOCKET_UNKNOWN": case "ERR_SOCKET_SEND_FAILED": return true;
-    default: return false;
-  }
-}
 
 function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onConnectionStatus, onOpenCachedSession,
   client, accountId, platformOrigin, settingsStore, loginSessionId, business, overlay, recent, directory, botStore, accountLibrary,
@@ -139,6 +127,9 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   const [appState, setAppState] = useState(AppState.currentState);
   const [modeGreeting, setModeGreeting] = useState<{ mode: DualHomeMode; request: AvatarMotionRequest }>();
   const foreground = maintainConnection && appState === "active";
+  const network = useSyncExternalStore(business?.defaultNetwork?.subscribe ?? noSubscription,
+    business?.defaultNetwork?.getSnapshot ?? unknownNetwork);
+  const phoneOffline = network === "offline";
   const keepConnected = useRef(maintainConnection);
   keepConnected.current = maintainConnection;
   const ready = phase === "ready";
@@ -148,7 +139,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   const [selection, setSelection] = useState<{ hostId: string; reconnect: boolean; retryDenied?: boolean } | null>(null);
   const [forcedHost, setForcedHost] = useState<string | null>(null);
   const [connectingId, setConnectingId] = useState<string | null>(null);
-  const [retry, setRetry] = useState<{ hostId: string; attempts: number; nextAt: number | null } | null>(null);
+  const [retry, setRetry] = useState<{ hostId: string; attempts: number; nextAt: number | null; refreshing: boolean; networkRetry: boolean } | null>(null);
   const [notice, setNotice] = useState("");
   const dial = useRef<{ hostId: string; controller: AbortController } | null>(null);
   const [drawer, setDrawer] = useState(false);
@@ -176,7 +167,6 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     const app = AppState.addEventListener("change", (next) => {
       if (next !== "active") {
         cancelDial();
-        setRetry(null);
       }
       setAppState(next);
     });
@@ -186,7 +176,6 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   const admissionBlocked = phase === "blocked" || phase === "unregistered" || phase === "pending";
   useEffect(() => {
     if (!foreground || admissionBlocked) cancelDial();
-    if (!foreground) setRetry(null);
   }, [admissionBlocked, cancelDial, foreground]);
   useEffect(() => () => { dial.current?.controller.abort(); dial.current = null; }, []);
 
@@ -215,13 +204,18 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   const forceDial = targetHostId !== null && forcedHost === targetHostId;
   const targetRetry = retry?.hostId === targetHostId ? retry : null;
   const lastPresence = useRef({ hostId: targetHostId, value: targetPresence });
+  const lastNetwork = useRef(network);
   const handledRecovery = useRef(0);
 
   useEffect(() => {
     const previous = lastPresence.current;
     lastPresence.current = { hostId: targetHostId, value: targetPresence };
-    if (targetPresence === "online" && previous.hostId === targetHostId && previous.value === "offline") setRetry(null);
-  }, [targetHostId, targetPresence]);
+    const restored = lastNetwork.current === "offline" && network === "online";
+    lastNetwork.current = network;
+    if (restored || (targetPresence === "online" && previous.hostId === targetHostId && previous.value === "offline")) {
+      setRetry(value => value?.hostId === targetHostId && value.networkRetry ? null : value);
+    }
+  }, [targetHostId, targetPresence, network]);
 
   useEffect(() => {
     if (handledRecovery.current === retryRecovery) return;
@@ -239,19 +233,21 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     if (active?.hostId === recoveryHostId || connectingId === recoveryHostId) onConnectionStatus("connecting");
     else if (targetPresence === "offline" && !forceDial) onConnectionStatus("offline");
     else if (!business || !overlay || admissionBlocked || targetDenied || !targetCanConnect || targetRetry?.nextAt === null) onConnectionStatus("failed");
+    else if (phoneOffline) onConnectionStatus("phoneOffline");
+    else if (targetRetry?.refreshing) onConnectionStatus("refreshing");
     else onConnectionStatus("connecting");
   }, [active, admissionBlocked, business, connectingId, forceDial, onConnectionStatus, overlay, recoveryHostId,
-    targetCanConnect, targetDenied, targetPresence, targetRetry]);
+    phoneOffline, targetCanConnect, targetDenied, targetPresence, targetRetry]);
 
   useEffect(() => {
-    if (!foreground || !ready || !business || !targetHostId || !targetOriginalName || !targetCanConnect
+    if (!foreground || phoneOffline || !ready || !business || !targetHostId || !targetOriginalName || !targetCanConnect
       || active || connectingId || targetDenied || (targetPresence === "offline" && !forceDial)) return;
     if (targetRetry?.nextAt === null) return;
     const attempts = targetRetry?.attempts ?? 0;
     const timer = setTimeout(() => {
       const registrationId = overlay?.getReadyRegistrationId();
       const current = directory?.getSnapshot();
-      if (!registrationId || dial.current || business.getSnapshot().active || !isCurrentHome()) return;
+      if (!registrationId || dial.current || business.getSnapshot().active || !isCurrentHome() || business.defaultNetwork?.getSnapshot() === "offline") return;
       if (current?.denied.has(targetHostId) && !retryDenied) return;
       if (current?.rows && !current.rows.some(row => row.hostId === targetHostId && instanceAvailability(row, accountId).connect)) return;
       if (current && computerPresence(current, targetHostId) === "offline" && !forceDial) return;
@@ -265,13 +261,16 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
       void business.connect({ hostId: targetHostId, displayName: targetOriginalName, registrationId, signal })
         .catch(() => ({ ok: false, error: "connection-unavailable" } as const)).then((result: PlatformBusinessConnectResult) => {
           if (signal.aborted || !isCurrentHome() || dial.current?.controller !== controller) return;
+          const delay = result.ok ? foregroundConnectRetryMs(attempts, "ok") : foregroundFailureDelay(attempts, result);
           if (!result.ok) {
             if (hostAccessDenied(result)) setSelection(current => current?.hostId === targetHostId ? { ...current, retryDenied: false } : current);
-            const label = computerPresentation(directory?.getSnapshot() ?? emptyComputers(), targetHostId, targetOriginalName).title;
-            setNotice(failureLabel(result, `连接${label}`));
+            const reason = failureLabel(result, "", true);
+            setNotice(delay === null ? reason : `${reason}，${Math.ceil(delay / 1000)} 秒后重试`);
           }
-          const delay = foregroundConnectRetryMs(attempts, result.ok ? "ok" : retryable(result) ? "retry" : "stop");
-          setRetry({ hostId: targetHostId, attempts: attempts + 1, nextAt: delay === null ? null : Date.now() + delay });
+          const nextAttempts = !result.ok && result.code === "ERR_BRIDGE_UNAVAILABLE" ? 0 : attempts + 1;
+          setRetry({ hostId: targetHostId, attempts: nextAttempts, nextAt: delay === null ? null : Date.now() + delay,
+            networkRetry: !result.ok && networkRetryCanWake(result),
+            refreshing: !result.ok && result.authorityRefreshing === true });
         }).finally(() => {
           if (dial.current?.controller !== controller) return;
           dial.current = null;
@@ -280,7 +279,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     }, Math.max(0, (targetRetry?.nextAt ?? 0) - Date.now()));
     return () => clearTimeout(timer);
   }, [accountId, active, business, connectingId, directory, forceDial, foreground, isCurrentHome, overlay, ready, retryDenied,
-    targetCanConnect, targetDenied, targetHostId, targetOriginalName, targetPresence, targetRetry]);
+    phoneOffline, targetCanConnect, targetDenied, targetHostId, targetOriginalName, targetPresence, targetRetry]);
 
   const overviewActive = inboxOpen || computerPicker;
   useEffect(() => {
@@ -288,7 +287,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     setOverviewBusy(false);
     const controller = new AbortController();
     const { signal } = controller;
-    if (!overviewRequest || !overviewActive || !visible || !foreground || !business || !ready || !instances.rows || instances.failure || connectingId) return;
+    if (!overviewRequest || !overviewActive || !visible || !foreground || phoneOffline || !business || !ready || !instances.rows || instances.failure || connectingId) return;
     const registrationId = overlay?.getReadyRegistrationId();
     if (!registrationId) return;
     const connectableHosts = instances.rows.filter((item) => instanceAvailability(item, accountId).connect);
@@ -319,7 +318,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
       if (!signal.aborted) setOverviewBusy(false);
     })();
     return () => { controller.abort(); app.remove(); clearTimeout(expiry); };
-  }, [accountId, active, business, connectingId, foreground, isCurrentHome, instances.rows, instances.failure, overlay, overviewActive, overviewRequest, ready, visible]);
+  }, [accountId, active, business, connectingId, foreground, isCurrentHome, instances.rows, instances.failure, overlay, overviewActive, overviewRequest, phoneOffline, ready, visible]);
 
   const closeComputerPicker = () => {
     setComputerPicker(false);
@@ -401,7 +400,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   const showConnecting = connectingId !== null || waitingForConnection;
   const offlineLabel = selectedOffline && selectedComputer ? `${selectedComputer.title} 离线` : null;
   const connectionLabel = homeConnectionLabel({
-    showConnecting, connecting: connectingId !== null, networkReady: ready, offlineLabel,
+    showConnecting, connecting: connectingId !== null, networkReady: ready && !phoneOffline, offlineLabel,
     denied: targetDenied, notice, presence: selectedPresence,
   });
   const listNotice = instances.failure && failureLabel(instances.failure, "查询电脑");
@@ -647,7 +646,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     {workbenchBotsTopSection()}
     {renderCachedSessions?.() ?? <ScrollView style={{ flex: 1 }} contentContainerStyle={{ flexGrow: 1, justifyContent: "center" }}>
       {showConnecting || (!selectedComputer && instances.rows === null && !instances.failure && directory)
-        ? <HomeLoading label={selectedComputer ? `正在连接 ${selectedComputer.title}…` : "正在查询电脑…"} />
+        ? <HomeLoading label={phoneOffline ? "正在等待手机网络恢复…" : selectedComputer ? `正在连接 ${selectedComputer.title}…` : "正在查询电脑…"} />
         : <HomeEmpty title={selectedComputer?.title ?? (computers.size ? "选择一台电脑" : instances.failure ? "暂时无法查询电脑" : "暂无可用电脑")}>
           <Hint>{notice || (!business ? "电脑连接服务不可用" : !selectedComputer && !ready ? phase ? overlayLabels[phase] : "托管网络服务不可用"
             : instances.rows?.length === 0 ? "请联系平台管理员分配电脑。" : listNotice || null)}</Hint>

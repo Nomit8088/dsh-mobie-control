@@ -71,6 +71,10 @@ Android [Bot 私聊回复与阅读定位](../app/development.md#私聊回复与�
 
 状态：当前维护。源码基线为 App 0.7.10 / Android versionCode 36、Bridge 0.2.0、Gateway 0.1.0、Bot Runtime 0.1.0。环境结论以目标部署、实际宿主和设备记录为准。[发布规范](../releases.md)
 
+## 三端弱网恢复
+
+隔离环境已验证[主机认证、断流接续和拒绝重放](../../packages/dsh-mobile-bridge/test/platform-control.test.mjs)、[恢复调度与授权截止](../../packages/dsh-mobile-bridge/test/control-recovery.test.mjs)、[手机重试与材料复用](../../apps/mobile/test/platform-connection-recovery.test.mjs)。真实宽带中断后的恢复耗时、前后台切换和真机体验需在新版部署后核验。参见[兼容与回退](compatibility.md#弱网恢复与回退)。
+
 ## 当前实现
 
 合成测试覆盖歧义队列保留、文件记录按序核对和后代状态未知时继续占用。原票据纳入、真实读取、系统隔离和跨进程终止仍待现场验证。

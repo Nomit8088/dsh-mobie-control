@@ -1,5 +1,6 @@
 import { ENVIRONMENT_HEADER, CAP_ENVIRONMENTS_V1, ENVIRONMENT_PATHS as envPaths, parseEnvironmentRequest } from '@dsh-mobile/protocol';
 import { PlatformEnvironments } from "./platform-environments.js";
+import { CONTROL_STREAM_HEADER, CONTROL_STREAM_HELLO, CONTROL_STREAM_PATH, CONTROL_STREAM_VERSION } from '@dsh-mobile/protocol';
 import { CAP_ENVIRONMENT_SETUP_V1, ENVIRONMENT_SETUP_HEADER, ENVIRONMENT_SETUP_PATHS as setupPaths, parseEnvironmentSetupRequest } from '@dsh-mobile/protocol';
 import { PlatformEnvironmentSetup } from "./platform-environment-setup.js";
 import { randomBytes } from 'node:crypto';
@@ -152,6 +153,7 @@ const proofRoutes = {
     [PLATFORM_BOT_GROUP_CONNECT_PATH]: ['lease-request', 'POST', false],
     '/api/v1/bridge/registrations': ['host-register', 'POST', true],
     '/api/v1/bridge/control': ['host-control', 'GET', true],
+    [CONTROL_STREAM_PATH]: ['host-control', 'GET', true],
     '/api/v1/bridge/control-acks': ['host-control-ack', 'POST', true],
     [PLATFORM_SHARE_AUTHORIZATIONS_PATH]: ['session-share', 'POST', true],
     [PLATFORM_BRIDGE_SESSION_REPORTS_PATH]: ['host-control', 'POST', true],
@@ -211,7 +213,9 @@ export class PlatformApi {
     web;
     versions;
     releaseWeb;
-    polling = new Set();
+    polling = new Map();
+    streams = new Map();
+    controlStats = { streamOpens: 0, streamReplies: 0, httpReplies: 0, httpTakeovers: 0, lastReplyMs: 0 };
     botPolling = new Set();
     store;
     auth;
@@ -363,14 +367,56 @@ export class PlatformApi {
                 schemaVersion: 1, purpose: 'login-revocation', payload: revocation,
             }, { kind: 'host', hostId }, revocation.operationId)) };
     }
-    async poll(req, res, hostId, cursor, ids, wait) {
+    authorizeStream(req) {
+        emptyBody(req);
+        requirePlatform(!header(req, 'origin') && !header(req, 'cookie') && !header(req, 'authorization'));
+        this.store.rate('proof:use', 600, 60_000);
+        const proof = parsePlatformSigned(encodedHeader(req, 'x-platform-proof'));
+        requirePlatform(proof?.purpose === 'host-proof', 'auth/invalid');
+        const context = exact(encodedHeader(req, 'x-platform-identity'), targetFields);
+        const path = CONTROL_STREAM_PATH;
+        const bodyDigest = sha256(platformCanonicalJson(CONTROL_STREAM_HELLO));
+        requirePlatform(sha256(platformCanonicalJson(encodedHeader(req, 'x-platform-poll'))) === bodyDigest);
+        const identity = () => this.identity({ path, bodyDigest, ...context }, req);
+        return this.proofs.consume(proof.payload.challenge.challengeId, proof, { path, method: 'GET', purpose: 'host-control', host: true, bodyDigest }, identity, identity);
+    }
+    attachStream(actor, close) {
+        const hostId = actor.issuer;
+        requirePlatform(this.streams.size < 128 && !this.streams.has(hostId) && !this.polling.has(hostId), 'rate/limited');
+        this.streams.set(hostId, close);
+        this.controlStats.streamOpens++;
+        const live = () => this.streams.get(hostId) === close;
+        return {
+            detach: () => {
+                if (live()) {
+                    this.streams.delete(hostId);
+                    this.polling.delete(hostId);
+                }
+            },
+            read: (input) => {
+                requirePlatform(live(), 'auth/invalid');
+                this.store.rate(`control-stream:${hostId}`, 120, 60_000);
+                const now = this.store.transaction(now => {
+                    requirePlatform(this.control.hostKey(hostId)?.keyFingerprint === actor.keyFingerprint, 'auth/invalid');
+                    this.versions.recordHostContact(hostId, now);
+                    return now;
+                });
+                this.control.noteHostContact(hostId, now);
+                return this.poll(live, hostId, input.afterCursor, input.reconcileOperationIds, input.waitMs, actor.keyFingerprint);
+            },
+        };
+    }
+    async poll(live, hostId, cursor, ids, wait, fingerprint) {
         requirePlatform(this.polling.size < 128 && !this.polling.has(hostId), 'rate/limited');
-        this.polling.add(hostId);
-        const deadline = performance.now() + wait;
+        const ticket = Symbol();
+        this.polling.set(hostId, ticket);
+        const started = performance.now();
+        const deadline = started + wait;
         try {
-            while (!res.destroyed && !req.socket.destroyed) {
+            while (live() && this.polling.get(hostId) === ticket) {
                 const response = this.store.transaction(now => {
-                    requirePlatform(this.control.hostKey(hostId), 'auth/invalid');
+                    const key = this.control.hostKey(hostId);
+                    requirePlatform(key && (!fingerprint || key.keyFingerprint === fingerprint), 'auth/invalid');
                     const response = this.control.poll(hostId, cursor, 1, ids, revision => this.signing.cachedDelivery('host-policy', `${hostId}:${revision}`) !== null);
                     return {
                         ...response, deliveries: response.deliveries.map(d => this.delivery(hostId, d, now)),
@@ -378,18 +424,35 @@ export class PlatformApi {
                     };
                 });
                 if (response.deliveries.length || response.reconciliation.length || response.restrictionPendingRevision !== null
-                    || performance.now() >= deadline)
+                    || performance.now() >= deadline) {
+                    this.controlStats[fingerprint ? 'streamReplies' : 'httpReplies']++;
+                    this.controlStats.lastReplyMs = Math.round(performance.now() - started);
                     return response;
+                }
                 await delay(Math.min(1_000, Math.max(1, deadline - performance.now())));
             }
             return null;
         }
         finally {
-            this.polling.delete(hostId);
+            if (this.polling.get(hostId) === ticket)
+                this.polling.delete(hostId);
         }
     }
     async handle(req, res, path) {
+        if (path === CONTROL_STREAM_PATH)
+            throw new PlatformHttpError('resource/not-found');
         const method = req.method;
+        if (method === 'GET' && path === '/api/v1/admin/control-health') {
+            emptyBody(req);
+            requirePlatform(header(req, 'authorization') === undefined, 'permission/denied');
+            const session = platformWebSession(req);
+            requirePlatform(session, 'auth/invalid');
+            const current = this.auth.webPrincipal(session.token, false);
+            requirePlatform(current, 'auth/invalid');
+            requirePlatform(current.account.role === 'admin', 'permission/denied');
+            jsonResponse(res, 200, { ...this.controlStats, streams: this.streams.size, polling: this.polling.size });
+            return;
+        }
         if (path.startsWith('/api/v1/trust/'))
             requirePlatform(header(req, 'authorization') === undefined && header(req, 'cookie') === undefined);
         if (method === 'GET' && path === PLATFORM_PUSH_CAPABILITIES_PATH) {
@@ -1185,7 +1248,14 @@ export class PlatformApi {
                     return { hostId, now };
                 });
                 this.control.noteHostContact(hostId, now);
-                const result = await this.poll(req, res, hostId, input.afterCursor, input.reconcileOperationIds, input.waitMs);
+                // A fresh authenticated HTTP resume takes over a half-open stream.
+                const takeover = this.streams.get(hostId);
+                if (takeover) {
+                    this.controlStats.httpTakeovers++;
+                    takeover();
+                }
+                const result = await this.poll(() => !res.destroyed && !req.socket.destroyed, hostId, input.afterCursor, input.reconcileOperationIds, input.waitMs);
+                res.setHeader(CONTROL_STREAM_HEADER, CONTROL_STREAM_VERSION);
                 if (!res.destroyed)
                     jsonResponse(res, 200, result);
                 return;

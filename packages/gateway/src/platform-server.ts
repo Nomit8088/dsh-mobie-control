@@ -8,6 +8,7 @@ import { MAX_ARTIFACT_BYTES } from './updates.ts';
 import { PlatformOverlay } from './platform-overlay.ts';
 import type { OverlayCloud } from './platform-overlay-cloud.ts';
 import { PlatformApi } from './platform-api.ts';
+import { installControlStream } from './platform-control-stream.ts';
 import { PlatformBots } from './platform-bots.ts';
 import { PlatformBotPush } from './platform-bot-push.ts';
 import { PlatformPush } from './platform-push.ts';
@@ -163,6 +164,7 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
   const store = new PlatformStore(options);
   const overlay = new PlatformOverlay(store, options.overlayCloud);
   const listeners: Server[] = [];
+  let stopStreams: (() => void) | undefined;
   let releases: PlatformReleaseCatalog | undefined;
   try {
     const signing = new PlatformSigning(store, options.signingKey);
@@ -241,6 +243,7 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
       });
     });
     listener.maxConnections = 256;
+    stopStreams = installControlStream(listener, api, expectedHost);
     listeners.push(listener);
     const port = await listen(listener, options.port, '127.0.0.1');
     let distributionPort: number | undefined;
@@ -280,6 +283,7 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
     plannerTimer?.unref();
     let closing: Promise<void> | undefined;
     return { port, distributionPort, timeouts, close() {
+      stopStreams?.();
       if (plannerTimer) clearInterval(plannerTimer);
       closing ??= Promise.all([...listeners.map(stop), push.close(), botPush.close(), overlay.close()]).then(() => {
         try { releases?.close(); } finally { store.close(); }
@@ -287,6 +291,7 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
       return closing;
     } };
   } catch (error) {
+    stopStreams?.();
     await Promise.all(listeners.map(stop));
     try { releases?.close(); } finally { store.close(); }
     throw error;

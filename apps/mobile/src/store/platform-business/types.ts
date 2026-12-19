@@ -211,9 +211,11 @@ export type PlatformBusinessConnectResult = { ok: true } | PlatformAccountFailur
 });
 
 export interface PlatformBusinessOptions {
+  defaultNetwork?: ReturnType<typeof import("../../native/default-network.ts").observeDefaultNetwork>;
   account: Pick<PlatformAccountClient, "getSession" | "getAuthorizedSession" | "getScope" | "getDeviceId" | "getDeviceKeyFingerprint" | "currentGeneration" |
     "getTrust" | "getEffectiveKeyset" | "sampleTrustedTime" | "ensureBusinessTime" | "activate" | "acceptScope" | "getBusinessBinding" | "recordConnectionDiagnostic"> & {
     prepareBusinessConnect?: PlatformAccountClient["prepareBusinessConnect"];
+    canRetryBusinessLease?: PlatformAccountClient["canRetryBusinessLease"];
   };
   platformId: string;
   platformOrigin: string;
