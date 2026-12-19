@@ -16,6 +16,7 @@ export interface ControlSessionControllerLike {
 }
 type Row = Record<string, unknown>;
 interface AgentLike { session: unknown; ctx?: unknown; options?: unknown; status: string }
+interface ModelControllerLike { catalog?(): Promise<unknown> }
 interface PresetsLike {
   remoteExportList?(): Promise<unknown>;
   select?(agent: AgentLike, preset: string): Promise<string>;
@@ -71,8 +72,9 @@ export class ControlSettingsService {
   }
 
   get available(): boolean {
-    const { presets, permissions } = this.services();
-    return typeof this.controller.modelCatalog === "function" || typeof presets?.remoteExportList === "function" || typeof permissions?.catalog === "function";
+    const { modelController, presets, permissions } = this.services();
+    return typeof modelController?.catalog === "function" || typeof this.controller.modelCatalog === "function"
+      || typeof presets?.remoteExportList === "function" || typeof permissions?.catalog === "function";
   }
 
   get settingsAvailable(): boolean {
@@ -85,6 +87,7 @@ export class ControlSettingsService {
 
   private services() {
     return {
+      modelController: this.optionalService("modelController") as ModelControllerLike | undefined,
       presets: this.optionalService("agentPresets") as PresetsLike | undefined,
       permissions: this.optionalService("permissionPresets") as PermissionsLike | undefined,
       commands: this.optionalService("commands") as CommandsLike | undefined,
@@ -93,9 +96,10 @@ export class ControlSettingsService {
 
   async catalog(): Promise<ControlCatalog> {
     try {
-      const { presets, permissions, commands } = this.services();
+      const { modelController, presets, permissions, commands } = this.services();
       const sources = await Promise.allSettled([
-        Promise.resolve().then(() => this.controller.modelCatalog?.()),
+        Promise.resolve().then(() => typeof modelController?.catalog === "function"
+          ? modelController.catalog() : this.controller.modelCatalog?.()),
         Promise.resolve().then(() => presets?.remoteExportList?.()),
         Promise.resolve().then(() => permissions?.catalog?.()),
       ]);

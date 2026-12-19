@@ -47,6 +47,34 @@ function fixture({ blank = true, running = false, missing = [] } = {}) {
   return { service: new ControlSettingsService({ get: (name) => services[name] }, controller), calls, controller, services, values, agent };
 }
 
+test('standalone model controller enables selection without other catalogs', async () => {
+  const { service, services, controller, calls } = fixture({ missing: ['agentPresets', 'permissionPresets'] });
+  services.modelController = { catalog: controller.modelCatalog };
+  delete controller.modelCatalog;
+  assert.equal(service.settingsAvailable, true);
+  const catalog = await service.catalog();
+  assert.equal(catalog.canSelectModel, true);
+  assert.deepEqual(catalog.models[0].reasoningEfforts, ['low', 'high']);
+  const model = { provider: 'p', model: 'm', reasoningEffort: 'high' };
+  await service.update({ sessionId: 's1', model });
+  assert.deepEqual(calls, [['model', { sessionId: 's1', ...model }]]);
+});
+
+test('empty or failed standalone catalog never retries the legacy source', async () => {
+  const { service, services, controller } = fixture();
+  let legacyCalls = 0;
+  controller.modelCatalog = async () => { legacyCalls++; };
+  for (const catalog of [async () => ({ groups: [] }), async () => { throw new Error('offline'); }]) {
+    services.modelController = { catalog };
+    const result = await service.catalog();
+    assert.deepEqual(result.models, []);
+    assert.equal(result.canSelectModel, false);
+    assert.equal(result.canSelectPreset, true);
+    assert.equal(result.canSelectPermission, true);
+  }
+  assert.equal(legacyCalls, 0);
+});
+
 test('throwing optional service lookups do not break capability advertisement', async () => {
   const { controller } = fixture();
   const service = new ControlSettingsService({ get() { throw new Error('service not registered'); } }, controller);

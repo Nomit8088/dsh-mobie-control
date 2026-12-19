@@ -1,5 +1,9 @@
 # Bridge 开发与配置
 
+## 会话模型目录
+
+Bridge 优先使用 `modelController.catalog()`，仅在该方法缺失时使用旧版 `sessionController.modelCatalog()`。独立目录为空或读取失败时禁用模型切换，预设和权限目录仍独立加载。切换模型仍通过 `sessionController.selectModel()` 执行。
+
 ## 个人 Bot 通道
 
 在独占主机普通 Bot 通道显式设置 `personalBot`。将 `accountId`、`nodeId`、`hostId`、`grantEpoch` 与当前平台授权逐项核对，`botId` 指向本人 Bot。`projectRoot` 和 `worktreeRoot` 分别指向预先准备的物理目录，`hostApprovalRequired` 必须为 `true`。项目名限单段，注册和新建使用项目根下的直接子目录。并行写可从已注册的 Git 主仓 HEAD 创建独立工作树和 `cetus/` 本地分支。不会自动合入、推送或清理部分结果。默认工作区需预先登记。

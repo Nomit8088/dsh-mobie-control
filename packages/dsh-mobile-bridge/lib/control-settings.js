@@ -48,8 +48,9 @@ export class ControlSettingsService {
         this.controller = controller;
     }
     get available() {
-        const { presets, permissions } = this.services();
-        return typeof this.controller.modelCatalog === "function" || typeof presets?.remoteExportList === "function" || typeof permissions?.catalog === "function";
+        const { modelController, presets, permissions } = this.services();
+        return typeof modelController?.catalog === "function" || typeof this.controller.modelCatalog === "function"
+            || typeof presets?.remoteExportList === "function" || typeof permissions?.catalog === "function";
     }
     get settingsAvailable() {
         return this.available && typeof this.controller.resolveAgent === "function" && typeof this.controller.projections === "function";
@@ -64,6 +65,7 @@ export class ControlSettingsService {
     }
     services() {
         return {
+            modelController: this.optionalService("modelController"),
             presets: this.optionalService("agentPresets"),
             permissions: this.optionalService("permissionPresets"),
             commands: this.optionalService("commands"),
@@ -71,9 +73,10 @@ export class ControlSettingsService {
     }
     async catalog() {
         try {
-            const { presets, permissions, commands } = this.services();
+            const { modelController, presets, permissions, commands } = this.services();
             const sources = await Promise.allSettled([
-                Promise.resolve().then(() => this.controller.modelCatalog?.()),
+                Promise.resolve().then(() => typeof modelController?.catalog === "function"
+                    ? modelController.catalog() : this.controller.modelCatalog?.()),
                 Promise.resolve().then(() => presets?.remoteExportList?.()),
                 Promise.resolve().then(() => permissions?.catalog?.()),
             ]);
