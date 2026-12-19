@@ -291,7 +291,8 @@ const mocks = {
   "bot-group-store.ts": "export const groupErrorMessage = () => '群聊错误';",
   "bot-ui-helpers.ts": "export const formatBotMemoryCategory = value => value; export const formatLocalDateTime = () => '刚刚';",
   "Controls.tsx": "export const CodexSwitch = 'Switch';",
-  "ManagementPage.tsx": "export const ManagementPage = 'ManagementPage', ManagementGroup = 'ManagementGroup', ManagementRow = 'ManagementRow';",
+  "icons.tsx": "export const LaptopIcon = 'LaptopIcon', ThinkIcon = 'ThinkIcon', SparkIcon = 'SparkIcon';",
+  "ManagementPage.tsx": "export const ManagementHero = 'ManagementHero', ManagementPage = 'ManagementPage', ManagementGroup = 'ManagementGroup', ManagementRow = 'ManagementRow';",
   "MarkdownBlock.tsx": "export const MarkdownBlock = 'MarkdownBlock';",
   "Primitives.tsx": "export const ActionButton = 'ActionButton', Badge = 'Badge', Card = 'Card', Hint = 'Hint', Pill = 'Pill'; export const text = () => ({});",
   "SearchField.tsx": "export const SearchField = 'SearchField';",
@@ -459,12 +460,12 @@ test("multiple nodes show a picker first; back from a node returns to the picker
   const ui = screenHarness(library);
   await ui.flush();
   assert.deepEqual(ui.titles(), ["我的记忆与 Skills"]);
-  assert.match(ui.text(), /每个 Bot 节点各自保存一份账号记忆/);
+  assert.match(ui.text(), /不跨节点同步/);
   assert.ok(ui.get("节点A") && ui.get("节点B"));
   assert.equal(library.calls.some(call => call[0] === "open"), false);
   await ui.press("节点B");
   assert.deepEqual(library.calls.filter(call => call[0] === "open"), [["open", NODE_B, 7]]);
-  assert.deepEqual(ui.titles(), ["我的记忆与 Skills · 节点B"]);
+  assert.deepEqual(ui.titles(), ["我的记忆与 Skills"]);
   const page = ui.find((_p, type) => type === "ManagementPage");
   page.onBack();
   await ui.flush();
@@ -479,27 +480,27 @@ test("a single node opens directly; memory is L1-only and Skills have no per-Bot
   await ui.flush();
   assert.deepEqual(library.calls.filter(call => call[0] === "open"), [["open", NODE_A, 7]]);
   assert.deepEqual(library.calls.find(call => call[0] === "foreground"), ["foreground", true]);
-  assert.deepEqual(ui.titles(), ["我的记忆与 Skills · 节点A"]);
-  assert.match(ui.text(), /「节点A」这个节点/);
+  assert.deepEqual(ui.titles(), ["我的记忆与 Skills"]);
+  assert.equal(ui.find((_p, type) => type === "ManagementHero").title, "节点A");
 
   await ui.press("我的记忆（L1）");
   await new Promise(resolve => setTimeout(resolve, 10));
   await ui.flush();
-  assert.ok(ui.titles().includes("我的记忆（L1）· 节点A"));
-  assert.match(ui.text(), /每个 Bot 节点各自保存一份账号记忆/);
+  assert.ok(ui.titles().includes("我的记忆（L1）"));
+  assert.match(ui.text(), /仅在此节点共享/);
   assert.match(ui.text(), /称呼我为阿陈/);
   assert.doesNotMatch(ui.text(), /本 Bot 记忆（L2）/);
   assert.ok(library.memoryCalls.length > 0 && library.memoryCalls.every(([, scope]) => scope === "account"));
-  ui.find(p => p.title === "我的记忆（L1）· 节点A").onBack();
+  ui.find(p => p.title === "我的记忆（L1）").onBack();
   await ui.flush();
 
   await ui.press("我的 Skills");
   await new Promise(resolve => setTimeout(resolve, 10));
   await ui.flush();
-  assert.ok(ui.titles().includes("我的 Skills · 节点A"));
+  assert.ok(ui.titles().includes("我的 Skills"));
   assert.match(ui.text(), /周报/);
   assert.equal(ui.nodes().filter(node => node.type === "Switch").length, 0, "no per-Bot enable switch");
-  ui.find(p => p.title === "我的 Skills · 节点A").onBack();
+  ui.find(p => p.title === "我的 Skills").onBack();
   await ui.flush();
 
   ui.find((_p, type) => type === "ManagementPage").onBack();
@@ -520,15 +521,15 @@ test("missing capabilities hide entries and retirement closes open panels", asyn
   assert.ok(ui.get("我的 Skills"));
 
   await ui.press("我的 Skills");
-  assert.ok(ui.titles().includes("我的 Skills · 节点A"));
+  assert.ok(ui.titles().includes("我的 Skills"));
   library.setActive({ state: "offline", generation: 51, skills: false, error: "与此节点的连接已断开。" });
   await ui.flush();
-  assert.deepEqual(ui.titles(), ["我的记忆与 Skills · 节点A"], "panel closed after retirement");
+  assert.deepEqual(ui.titles(), ["我的记忆与 Skills"], "panel closed after retirement");
   assert.match(ui.text(), /与此节点的连接已断开/);
   await ui.press("重新连接");
   assert.deepEqual(library.calls.at(-1), ["reconnect"]);
 
   library.setActive({ state: "online", generation: 52, skills: true, memory: { maxPerScope: 300 } });
   await ui.flush();
-  assert.equal(ui.titles().includes("我的 Skills · 节点A"), false, "a reconnect does not reopen the previous panel");
+  assert.equal(ui.titles().includes("我的 Skills"), false, "a reconnect does not reopen the previous panel");
 });

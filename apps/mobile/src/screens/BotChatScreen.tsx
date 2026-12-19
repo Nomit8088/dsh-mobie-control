@@ -128,6 +128,10 @@ import {
   CloseIcon,
   FileIcon,
   GalleryIcon,
+  GearIcon,
+  FolderIcon,
+  ConnectorsIcon,
+  SparkIcon,
   LaptopIcon,
   ThinkIcon,
 } from "../ui/codex/icons.tsx";
@@ -153,7 +157,8 @@ import { AppConnectionsModal, BotConnectorSettingsRows, type BotConnectorRoute }
 import { BotMemoryScreen } from "./BotMemoryScreen.tsx";
 import { BotManagedSkills } from "./BotManagedSkills.tsx";
 import { BotSkillsScreen } from "./BotSkillsScreen.tsx";
-import { PersonalBotSettings } from "./PersonalBotSettings.tsx";
+import { ConnectorPage } from "./connector-ui.tsx";
+import { PersonalBotSettings, SettingsGroup, SettingsRow } from "./PersonalBotSettings.tsx";
 import { BotSpacesScreen } from "./BotSpacesScreen.tsx";
 import { BotSpaceComposerChip, BotSpacePickerSheet, BotSpaceTransferCard, BotSpaceTransferSheet } from "../ui/codex/BotSpaceChatParts.tsx";
 import { SPACES_LEGACY_MEMORY_TEXT, threadSpaceSubtitle } from "../ui/codex/bot-space-view.ts";
@@ -340,8 +345,10 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const canConnect = lifecycle === undefined || lifecycle === "ready";
 
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [quickOpen, setQuickOpen] = useState(false);
+  const [startInMemory, setStartInMemory] = useState(false);
   const [chatConnector, setChatConnector] = useState<BotConnectorHint | null>(null);
-  const [fallbackDetailsPage, setFallbackDetailsPage] = useState<"menu" | "computer" | BotConnectorRoute>("menu");
+  const [fallbackDetailsPage, setFallbackDetailsPage] = useState<"menu" | "memory" | "devices" | "more" | "computer" | BotConnectorRoute>("menu");
   const [fallbackComputerBusy, setFallbackComputerBusy] = useState(false);
   const [fallbackComputerError, setFallbackComputerError] = useState<string | null>(null);
   const [deliverablesSheetOpen, setDeliverablesSheetOpen] = useState(false);
@@ -641,6 +648,9 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
 
   useEffect(() => {
     if (revoked) {
+      setQuickOpen(false);
+      setStartInMemory(false);
+      setDetailsOpen(false);
       setComputerModalOpen(false);
       setTaskCenterOpen(false);
       setThreadsOpen(false);
@@ -658,6 +668,12 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
       setUploadingAttachment(false);
     }
   }, [revoked]);
+
+  useEffect(() => {
+    if (typeof fallbackDetailsPage !== "string" && (!session || (fallbackDetailsPage.initialConnectorId === "dsh" && !dshAuthorized))) {
+      setFallbackDetailsPage(session ? "devices" : "menu");
+    }
+  }, [fallbackDetailsPage, session, dshAuthorized]);
   useEffect(() => {
     if (!canShowComputerEntry) {
       setComputerModalOpen(false);
@@ -1244,14 +1260,39 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         }
       : undefined;
 
-  const summaryParts = ["我的 Bot", currentModelLabel].filter(Boolean).join(" · ");
+  const statusLabel = canConnect ? botStatus.label : lifecycle === "unverified" ? "正在核对 Bot" : personalBotStateLabel[lifecycle];
+  const summaryParts = [statusLabel, currentModelLabel].filter(Boolean).join(" · ");
+  const canOpenMemory = canConnect && isConnected && (supportsMemory ||
+    (canManagePersonal && supportsAgentProfile && caps.includes(BOT_CAP_PERSONAL_SETTINGS)));
+  function openSettings(memory: boolean) {
+    setQuickOpen(false);
+    setStartInMemory(memory);
+    setFallbackDetailsPage(memory ? "memory" : "menu");
+    setDetailsOpen(true);
+  }
+  const quickMenu = (
+    <CodexSheet visible={quickOpen} bottomInset={insets.bottom} onClose={() => setQuickOpen(false)}>
+      <View accessible accessibilityLabel={`${title}，${statusLabel}`} style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md, padding: metrics.space.xl }}>
+        <BotAvatar avatar={avatar} accessory={accessory} name={title} size={42} />
+        <View style={{ flex: 1 }}>
+          <Text style={text(fonts.body, { weight: "600", color: colors.text })}>{title}</Text>
+          <Text style={text(fonts.small, { color: colors.textSecondary })}>{statusLabel}</Text>
+        </View>
+      </View>
+      {canOpenMemory ? <SheetRow icon={<ThinkIcon size={19} color={colors.textSecondary} />} title="管理记忆" onPress={() => openSettings(true)} /> : null}
+      <SheetRow icon={<GearIcon size={19} color={colors.textSecondary} />} title="Bot 设置" onPress={() => openSettings(false)} />
+    </CodexSheet>
+  );
   const webCapabilitySummary = chatFeatures
     ? `联网搜索 ${webStateLabel[chatFeatures.webSearch]} · 网页读取 ${webStateLabel[chatFeatures.webRead]}`
     : isConnected ? "此节点尚未报告联网和附件读取能力" : undefined;
 
+  const hasDeviceSettings = Boolean(webCapabilitySummary || (canManageComputerSettings && isConnected && active?.computer) ||
+    (session && platformAccount && !revoked && (liveEntry || cachedEntry || active?.context)));
+
   // Non-ready personal Bot lifecycle stage (preparing / failed / deleting / deleted / disabled / unverified)
   if (!canConnect) {
-    const label = lifecycle === "unverified" ? "正在核对 Bot" : personalBotStateLabel[lifecycle!];
+    const label = statusLabel;
     const notice =
       lifecycle === "preparing"
         ? "正在为你的个人 Bot 初始化专属隔离空间。就绪后会自动连接，也可以先返回首页稍后再进。"
@@ -1283,10 +1324,10 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
           {canManagePersonal ? (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="Bot 设置"
+              accessibilityLabel="Bot 更多操作"
               onPress={() => {
                 Keyboard.dismiss();
-                setDetailsOpen(true);
+                setQuickOpen(true);
               }}
               style={({ pressed }) => [styles.headerBtn, { backgroundColor: pressed ? colors.bgRow : "transparent" }]}
             >
@@ -1327,6 +1368,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
             {!waitForStatus ? <ActionButton label="返回首页" onPress={back} /> : null}
           </View>
         </ScrollView>
+        {canManagePersonal ? quickMenu : null}
         {canManagePersonal && personalItem && ownerScope !== null ? (
           <PersonalBotSettings
             visible={detailsOpen}
@@ -1887,10 +1929,10 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
 
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="Bot 设置与详情"
+          accessibilityLabel="Bot 更多操作"
           onPress={() => {
             Keyboard.dismiss();
-            setDetailsOpen(true);
+            setQuickOpen(true);
           }}
           style={({ pressed }) => [styles.headerBtn, { backgroundColor: pressed ? colors.bgRow : "transparent" }]}
         >
@@ -1948,8 +1990,8 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         </Pressable>
       ) : null}
 
-      {personalContext && queueTargets.length > 0 && <ActionButton label={`个人会话 · 选择工作区与队列 (${queueTargets.length})`}
-        size="sm" onPress={() => { Keyboard.dismiss(); setQueueContext(personalContext); }} />}
+      {personalContext && queueTargets.length > 0 && <ActionButton label={`接续会话 · ${queueTargets.length}`}
+        size="sm" style={{ marginHorizontal: metrics.space.lg, marginVertical: metrics.space.xs }} onPress={() => { Keyboard.dismiss(); setQueueContext(personalContext); }} />}
       {taskSummaryBar.visible ? (
         <Pressable
           accessibilityRole="button"
@@ -2302,10 +2344,13 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         onToast={showToast}
       />
 
-      {/* Unified Bot Settings & Details Sheet */}
+      {quickMenu}
       {canManagePersonal && personalItem && ownerScope !== null ? (
         <PersonalBotSettings
           visible={detailsOpen}
+          initialPage={startInMemory ? "memory" : "menu"}
+          taskCenterOpen={taskCenterOpen}
+          showReconnect={!isConnected}
           item={personalItem}
           scope={ownerScope}
           store={botStore}
@@ -2363,22 +2408,16 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
           }}
           onClose={() => setDetailsOpen(false)}
         />
-      ) : detailsOpen && typeof fallbackDetailsPage !== "string" && platformAccount && !revoked ? (
-        <AppConnectionsModal {...fallbackDetailsPage} client={platformAccount} target={{ nodeId, botId, displayName: title }}
-          onClose={() => setFallbackDetailsPage("menu")} />
+      ) : !detailsOpen || taskCenterOpen ? null : typeof fallbackDetailsPage !== "string" ? (
+        session && platformAccount && !revoked && (fallbackDetailsPage.initialConnectorId !== "dsh" || dshAuthorized) ? <AppConnectionsModal {...fallbackDetailsPage} client={platformAccount} target={{ nodeId, botId, displayName: title }}
+          onClose={() => setFallbackDetailsPage("devices")} /> : null
       ) : (
-        <CodexSheet
-          visible={detailsOpen}
-          title={fallbackDetailsPage === "computer" ? "Mac 电脑控制" : "Bot 设置与详情"}
-          bottomInset={insets.bottom}
-          onBack={fallbackDetailsPage === "computer" ? () => {
+        <ConnectorPage key={fallbackDetailsPage}
+          title={{ menu: "Bot 设置", devices: "应用与设备", computer: "Mac 电脑控制", memory: "记忆", more: "更多设置" }[fallbackDetailsPage]}
+          onBack={() => {
             setFallbackComputerError(null);
-            setFallbackDetailsPage("menu");
-          } : undefined}
-          onClose={() => {
-            setFallbackComputerError(null);
-            setFallbackDetailsPage("menu");
-            setDetailsOpen(false);
+            if (fallbackDetailsPage === "menu" || (startInMemory && fallbackDetailsPage === "memory")) setDetailsOpen(false);
+            else setFallbackDetailsPage(fallbackDetailsPage === "computer" ? "devices" : "menu");
           }}
         >
           {fallbackDetailsPage === "computer" && canManageComputerSettings && isConnected && active?.computer ? (() => {
@@ -2399,7 +2438,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
               );
             };
             return (
-              <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.md }}>
+              <View style={{ gap: metrics.space.md }}>
                 <Pressable
                   accessibilityRole="switch"
                   accessibilityLabel="允许此 Bot 控制我的 Mac"
@@ -2490,156 +2529,118 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
                 ) : null}
               </View>
             );
-          })() : (
-          <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.md }}>
-            <Card style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md }}>
-              <BotAvatar avatar={avatar} accessory={accessory} name={title} size={46} />
-              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                <Text numberOfLines={1} style={text(fonts.body, { color: colors.text, weight: "700" })}>
-                  {title}
-                </Text>
-                <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textSecondary })}>
-                  {summaryParts}
-                </Text>
-              </View>
-              {!revoked ? (
-                <ActionButton
-                  label="重连"
-                  size="sm"
-                  disabled={active?.connectionState === "connecting" || active?.connectionState === "reconnecting"}
+          })() : fallbackDetailsPage === "computer" ? <Hint>电脑控制当前不可用</Hint> : fallbackDetailsPage === "devices" ? (
+            <>
+              {webCapabilitySummary ? <Hint>{webCapabilitySummary}</Hint> : null}
+              {canManageComputerSettings && isConnected && active?.computer ? (
+                <SheetRow
+                  title="Mac 电脑控制"
+                  note={
+                    active.computer.botEnabled !== false
+                      ? `已开启 · ${formatBotComputerExecPolicyLabel(active.computer.execPolicy)}`
+                      : "已关闭"
+                  }
                   onPress={() => {
-                    setDetailsOpen(false);
-                    void botStore.reconnectActive();
+                    setFallbackComputerError(null);
+                    setFallbackDetailsPage("computer");
+                    void botStore.getComputerSettings().catch(() => undefined);
                   }}
                 />
               ) : null}
-            </Card>
-
-            {webCapabilitySummary ? <Hint>{webCapabilitySummary}</Hint> : null}
-            {canManageComputerSettings && isConnected && active?.computer ? (
-              <SheetRow
-                title="Mac 电脑控制"
-                note={
-                  active.computer.botEnabled !== false
-                    ? `已开启 · ${formatBotComputerExecPolicyLabel(active.computer.execPolicy)}`
-                    : "已关闭"
-                }
-                onPress={() => {
-                  setFallbackComputerError(null);
-                  setFallbackDetailsPage("computer");
-                  void botStore.getComputerSettings().catch(() => undefined);
-                }}
-              />
-            ) : null}
-            {session && !revoked && (liveEntry || cachedEntry || active?.context) ? (
-              <BotConnectorSettingsRows onOpen={setFallbackDetailsPage} dshAuthorized={dshAuthorized} />
-            ) : null}
-            {canShowTasksMenu ? (
-              <SheetRow
-                title="任务中心"
-                note={tasksMenuSubtitle}
-                onPress={() => {
-                  setDetailsOpen(false);
-                  openTaskCenter();
-                }}
-              />
-            ) : null}
-            {supportsSpaces ? (
-              <SheetRow
-                title="空间、记忆与知识库"
-                note="归类旧记忆、管理各空间记忆与知识库"
-                onPress={() => {
-                  setDetailsOpen(false);
-                  setSpacesScreenOpen(true);
-                }}
-              />
-            ) : null}
-            {isConnected && supportsMemory ? (
+              {session && platformAccount && !revoked && (liveEntry || cachedEntry || active?.context) ? (
+                <BotConnectorSettingsRows onOpen={setFallbackDetailsPage} dshAuthorized={dshAuthorized} />
+              ) : null}
+            </>
+          ) : fallbackDetailsPage === "memory" ? (
+            isConnected && supportsMemory ? (
               <>
                 <SheetRow
                   title="我的记忆（L1）"
                   note={supportsSpaces ? "未分类旧记忆，不会注入" : "跨 Bot 共享的称呼、偏好与长期背景"}
                   onPress={() => {
-                    setDetailsOpen(false);
                     setMemoryScreen({ visible: true, scope: "account" });
                   }}
                 />
                 <SheetRow
-                  title="本 Bot 记忆（L2）"
+                  title="专属记忆（L2）"
                   note={supportsSpaces ? "未分类旧记忆，不会注入" : "仅本 Bot 生效的工作记忆与项目背景"}
                   onPress={() => {
-                    setDetailsOpen(false);
                     setMemoryScreen({ visible: true, scope: "bot" });
                   }}
                 />
               </>
-            ) : null}
-            {isConnected && supportsSkills ? (
-              <SheetRow
-                title="我的 Skills"
-                note={skillsSummarySubtitle || "管理只读 Markdown 指南"}
-                onPress={() => {
-                  setDetailsOpen(false);
-                  setSkillsOpen(true);
-                }}
-              />
-            ) : null}
+            ) : <Hint>记忆当前不可用</Hint>
+          ) : fallbackDetailsPage === "more" ? (
+            <>
+              <Hint>{summaryParts}</Hint>
+              {!revoked ? <ActionButton label="重连" disabled={active?.connectionState === "connecting" || active?.connectionState === "reconnecting"} onPress={() => void botStore.reconnectActive()} /> : null}
+              {canShowTasksMenu ? (
+                <SheetRow
+                  title="任务中心"
+                  note={tasksMenuSubtitle}
+                  onPress={openTaskCenter}
+                />
+              ) : null}
+              {active?.description ? (
+                <Card style={{ gap: metrics.space.xs }}>
+                  <Text style={text(fonts.tiny, { color: colors.textTertiary, weight: "600" })}>简介</Text>
+                  <Text style={text(fonts.small, { color: colors.textSecondary })}>{active.description}</Text>
+                </Card>
+              ) : null}
 
-            {workbenchToggle ? (
-              <Pressable
-                accessibilityRole="switch"
-                accessibilityLabel="在工作台显示"
-                accessibilityState={{ checked: workbenchToggle.enabled }}
-                onPress={workbenchToggle.onToggle}
-                style={({ pressed }) => ({
-                  paddingHorizontal: metrics.space.md,
-                  paddingVertical: metrics.space.md,
-                  borderRadius: metrics.radius.card,
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                  backgroundColor: pressed ? colors.bgRow : colors.bgElevated,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: metrics.space.md,
-                })}
-              >
+              {deliverables.length > 0 && !offlineReadOnly ? (
+                <ActionButton
+                  label={`查看本会话全部交付物（${deliverables.length}）`}
+                  onPress={() => setDeliverablesSheetOpen(true)}
+                />
+              ) : null}
+
+              <Hint>
+                {`连接状态：${botStatus.label}${active?.nodeDisplayName ? ` · 节点：${active.nodeDisplayName}` : ""}`}
+              </Hint>
+            </>
+          ) : (
+            <>
+              <Card style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md }}>
+                <BotAvatar avatar={avatar} accessory={accessory} name={title} size={46} />
                 <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                  <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>在工作台显示</Text>
-                  <Text style={text(fonts.micro, { color: colors.textSecondary })}>
-                    开启后在工作台顶部 Bots 折叠区快速进入
+                  <Text numberOfLines={1} style={text(fonts.body, { color: colors.text, weight: "700" })}>
+                    {title}
+                  </Text>
+                  <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textSecondary })}>
+                    {summaryParts}
                   </Text>
                 </View>
-                <CodexSwitch
-                  accessibilityLabel="在工作台显示"
-                  value={workbenchToggle.enabled}
-                  onValueChange={() => workbenchToggle.onToggle()}
-                />
-              </Pressable>
-            ) : null}
-
-            {active?.description ? (
-              <Card style={{ gap: metrics.space.xs }}>
-                <Text style={text(fonts.tiny, { color: colors.textTertiary, weight: "600" })}>简介</Text>
-                <Text style={text(fonts.small, { color: colors.textSecondary })}>{active.description}</Text>
+                {!isConnected && !revoked ? (
+                  <ActionButton
+                    label="重连"
+                    size="sm"
+                    disabled={active?.connectionState === "connecting" || active?.connectionState === "reconnecting"}
+                    onPress={() => {
+                      setDetailsOpen(false);
+                      void botStore.reconnectActive();
+                    }}
+                  />
+                ) : null}
               </Card>
-            ) : null}
 
-            {deliverables.length > 0 && !offlineReadOnly ? (
-              <ActionButton
-                label={`查看本会话全部交付物（${deliverables.length}）`}
-                onPress={() => {
-                  setDetailsOpen(false);
-                  setDeliverablesSheetOpen(true);
-                }}
-              />
-            ) : null}
-
-            <Hint>
-              {`连接状态：${botStatus.label}${active?.nodeDisplayName ? ` · 节点：${active.nodeDisplayName}` : ""}`}
-            </Hint>
-          </View>
+              {canOpenMemory ? <SettingsGroup title="个性化">
+                <SettingsRow icon={ThinkIcon} title="记忆" onPress={() => setFallbackDetailsPage("memory")} />
+              </SettingsGroup> : null}
+              {supportsSpaces || (isConnected && supportsSkills) || hasDeviceSettings ? (
+                <SettingsGroup title="能力与资源">
+                  {isConnected && supportsSkills ? <SettingsRow icon={SparkIcon} title="技能" note={skillsSummarySubtitle} onPress={() => setSkillsOpen(true)} /> : null}
+                  {supportsSpaces ? <SettingsRow icon={FolderIcon} title="空间与知识库" onPress={() => setSpacesScreenOpen(true)} /> : null}
+                  {hasDeviceSettings ? <SettingsRow icon={ConnectorsIcon} title="应用与设备" onPress={() => setFallbackDetailsPage("devices")} /> : null}
+                </SettingsGroup>
+              ) : null}
+              <SettingsGroup title="通用">
+                {workbenchToggle ? <SettingsRow icon={LaptopIcon} title="在工作台显示" toggle={workbenchToggle} onPress={workbenchToggle.onToggle} /> : null}
+                <SettingsRow icon={GearIcon} title="更多设置" onPress={() => setFallbackDetailsPage("more")} />
+              </SettingsGroup>
+            </>
           )}
-        </CodexSheet>
+        </ConnectorPage>
       )}
 
       {/* Session Deliverables List Sheet (deduplicated from bottom of transcript) */}

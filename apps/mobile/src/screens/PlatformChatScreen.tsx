@@ -416,7 +416,9 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const modelUnavailable = !canReadModel ? "此电脑未提供会话模型设置" :
     !state.caps.includes("session/settings/update") || !state.caps.includes("control/catalog") ? "此电脑仅提供只读会话模型" :
     ownerOnlyReason ?? (modelRunning ? "本轮结束后可修改" :
-      modelView?.catalog?.canSelectModel === false ? "此电脑未开放模型选择" : undefined);
+      modelView?.catalog?.canSelectModel === false
+        ? (modelView.catalog.models.length ? "电脑端暂不支持切换模型" : "未收到电脑端的可选模型列表，暂时无法切换")
+        : undefined);
   const permissionOptions = modelView?.catalog?.permissions ?? [];
   const currentPermission = modelView?.settings.permission;
   const permissionHighRisk = Boolean(currentPermission && isHighRiskPermissionPreset(currentPermission));

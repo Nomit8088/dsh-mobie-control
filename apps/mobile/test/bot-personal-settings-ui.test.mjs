@@ -42,7 +42,7 @@ test("persona menu subtitle never shows an unread preset name", () => {
   assert.equal(personaMenuNote(false, summary("loading")), "可选 · 指导 Bot 如何回复");
 
   // The menu row is fed by the read summary, not by the hard-coded initial saved preset.
-  assert.match(settingsSource, /note=\{personaMenuNote\(agentProfileAvailable, settingsSummary\)\}/);
+  assert.match(settingsSource, /summaryStatus === "ready" \? personaMenuNote\(true, settingsSummary\)/);
   assert.doesNotMatch(settingsSource, /formatPersonaPresetLabel\(savedPersonaPreset\)/);
   assert.match(settingsSource, /useState<PersonalSettingsSummaryStatus>\("loading"\)/);
 });
@@ -52,15 +52,16 @@ test("summary read runs on any page with its own controller and never steals set
   const end = settingsSource.indexOf("// Editor read for");
   assert.ok(start > 0 && end > start);
   const summaryEffect = settingsSource.slice(settingsSource.indexOf("useEffect(", start), end);
-  assert.match(summaryEffect, /if \(!visible \|\| !instructionsAvailable \|\| !agentProfileAvailable\) return;/);
+  assert.match(summaryEffect, /if \(!visible \|\| !memoryEditable\) return;/);
   assert.doesNotMatch(summaryEffect, /\bpage\b/);
   assert.doesNotMatch(summaryEffect, /settingsAbort/);
   assert.match(summaryEffect, /settings\.revision < latestSettingsRevision\.current/);
   // The editor read keeps owning settingsAbort for both editing pages; saving reads it.
   const editor = settingsSource.slice(end, settingsSource.indexOf("async function updateComputerSettings"));
   assert.match(editor, /settingsAbort\.current = controller;/);
-  assert.match(editor, /page !== "instructions" && page !== "memorySettings"/);
-  assert.match(editor, /if \(instructionsAttempt === 0\)/);
+  assert.match(editor, /page !== "instructions" && !\(page === "memory" && memoryEditable\)/);
+  assert.match(editor, /if \(!preserveDraft\.current\)/);
+  assert.match(settingsSource, /preserveDraft\.current = true;/);
   assert.match(settingsSource, /const controller = settingsAbort\.current;/);
 });
 
@@ -74,14 +75,14 @@ test("memory menu subtitle reflects read switch states", () => {
   );
 });
 
-test("memory switches live on their own memorySettings page next to the L1/L2 rows", () => {
+test("memory switches live on their own memory page next to the L1/L2 rows", () => {
   const instructionsStart = settingsSource.indexOf('{page === "instructions" ? (');
-  const memoryStart = settingsSource.indexOf('{page === "memorySettings" ? (');
-  const computerStart = settingsSource.indexOf('{page === "computer" && computerSettingsOption ? (');
+  const memoryStart = settingsSource.indexOf('{page === "memory" ? (');
+  const computerStart = settingsSource.indexOf('{page === "computer" && ready && computerSettingsOption ? (');
   assert.ok(instructionsStart > 0 && memoryStart > instructionsStart && computerStart > memoryStart);
   const instructionsPage = settingsSource.slice(instructionsStart, memoryStart);
   const memoryPage = settingsSource.slice(memoryStart, computerStart);
-  for (const label of ['accessibilityLabel="自动记忆"', 'accessibilityLabel="继承我的账号记忆（L1）"']) {
+  for (const label of ['accessibilityLabel="自动记忆"', 'accessibilityLabel="使用账号记忆"']) {
     assert.doesNotMatch(instructionsPage, new RegExp(label.replace(/[()（）]/g, "\\$&")));
     assert.ok(memoryPage.includes(label), `${label} on memory page`);
   }
@@ -89,14 +90,9 @@ test("memory switches live on their own memorySettings page next to the L1/L2 ro
   assert.match(instructionsPage, /saveSettings\("instructions"\)/);
   assert.match(memoryPage, /saveSettings\("memory"\)/);
 
-  const l2 = settingsSource.indexOf('title="本 Bot 记忆（L2）"');
-  const memoryRow = settingsSource.indexOf('title="记忆设置"');
-  const skillsRow = settingsSource.indexOf('title="我的 Skills"');
-  assert.ok(l2 > 0 && memoryRow > l2 && skillsRow > memoryRow, "memory settings row sits right after L1/L2");
-  assert.match(
-    settingsSource,
-    /item\.state === "ready" && instructionsAvailable && agentProfileAvailable \? \(\s*<SheetRow title="记忆设置" note=\{memoryMenuNote\(settingsSummary\)\}/,
-  );
+  assert.match(memoryPage, /title="我的记忆"[\s\S]*onOpenMemory\("account"\)/);
+  assert.match(memoryPage, /title="专属记忆"[\s\S]*onOpenMemory\("bot"\)/);
+  assert.match(memoryPage, /!memoryEditable/);
 });
 
 test("each page submits only its own fields and never rewrites disabledSkillIds", () => {
@@ -183,11 +179,25 @@ test("routine thread labels use titles, mark the current thread, and hide raw ID
 
 const sheetUrl = new URL("../src/ui/codex/BotSchedulesSheet.tsx", import.meta.url).href;
 const radioUrl = new URL("../src/ui/codex/PersonaPresetRadioList.tsx", import.meta.url).href;
-const rendered = new Set([sheetUrl, radioUrl]);
+const personalUrl = new URL("../src/screens/PersonalBotSettings.tsx", import.meta.url).href;
+const rendered = new Set([sheetUrl, radioUrl, personalUrl]);
 const stubs = {
-  react: "export const useState = value => globalThis.__settingsUi.useState(value);",
+  "../store/bot-home-prefs.ts": "export const botPrefKey = () => '';",
+  "../store/AppStoreProvider.tsx": "export const useAppStore = () => globalThis.__settingsUi.account;",
+  "../theme/appearance-identity.ts": "export const botAvatarPreset = value => value;",
+  "../ui/codex/BotAppearancePicker.tsx": "export const BotIdentityFields = 'BotIdentityFields';",
+  "../ui/codex/BotAvatar.tsx": "export const BotAvatar = 'BotAvatar';",
+  "../ui/codex/bot-ui-helpers.ts": "export const BOT_COMPUTER_EXEC_POLICY_OPTIONS = [], formatBotComputerExecPolicyLabel = String;",
+  "../ui/codex/Controls.tsx": "export const CodexSwitch = 'CodexSwitch';",
+  "../ui/codex/Sheet.tsx": "export const SheetRow = 'SheetRow';",
+  "../ui/codex/icons.tsx": `export const ChevronRightIcon = '', ConnectorsIcon = '', FolderIcon = '', GearIcon = '', LaptopIcon = '',
+    PencilIcon = '', SparkIcon = '', ThinkIcon = '', ChatBubbleIcon = '';`,
+  "./connector-ui.tsx": "export const ConnectorPage = 'ConnectorPage';",
+  "./AppConnectionsScreen.tsx": "export const AppConnectionsModal = 'AppConnectionsModal', BotConnectorSettingsRows = 'BotConnectorSettingsRows';",
+  "./BotSpacePolicyPanel.tsx": "export const BotSpacePolicyPanel = 'BotSpacePolicyPanel';",
+  react: "export const useEffect = () => {}, useRef = current => ({current}), useState = value => globalThis.__settingsUi.useState(value);",
   "react/jsx-runtime": "export const Fragment = 'Fragment'; export const jsx = (type, props) => ({ type, props }); export const jsxs = jsx;",
-  "react-native": `export const View = "View", Text = "Text", Pressable = "Pressable", TextInput = "TextInput",
+  "react-native": `export const Keyboard = { dismiss() {} }, View = "View", Text = "Text", Pressable = "Pressable", TextInput = "TextInput",
     ScrollView = "ScrollView", ActivityIndicator = "ActivityIndicator";
     export const StyleSheet = { create: styles => styles, hairlineWidth: 1 };`,
   "./Motion.tsx": 'export const RotatingChevron = "RotatingChevron";',
@@ -196,6 +206,8 @@ const stubs = {
   "./Sheet.tsx": 'export const CodexSheet = "CodexSheet";',
   "./tokens.ts": "export const { metrics, colors } = globalThis.__settingsPalette; export const useCodexColors = () => colors, useCodexFonts = () => metrics.font;",
 };
+stubs["../ui/codex/tokens.ts"] = stubs["./tokens.ts"];
+stubs["../ui/codex/Primitives.tsx"] = stubs["./Primitives.tsx"];
 globalThis.__settingsPalette = { colors: codexColors("light"), metrics };
 globalThis.__settingsUi = { useState: value => [value, () => {}] };
 const prefix = "cetus-settings-ui-test:";
@@ -214,6 +226,7 @@ const hooks = registerHooks({
 });
 const { BotSchedulesSheet, BOT_SCHEDULE_UNATTENDED_HINT } = await import(sheetUrl);
 const { PersonaPresetRadioList } = await import(radioUrl);
+const { PersonalBotSettings } = await import(personalUrl);
 hooks.deregister();
 
 const kids = node => [node?.props?.children].flat(Infinity).filter(child => child && typeof child === "object");
@@ -267,4 +280,112 @@ test("persona radio list is single-line and only the selected option shows its d
   assert.ok(texts.includes("先给结论与下一步行动清单，聚焦推进事项与落地执行。"));
   assert.ok(!texts.includes("温和、直接、有条理，像可靠的个人助理一样交流。"), "unselected descriptions stay hidden");
   for (const radio of radios) assert.ok(radio.props.style({ pressed: false }).minHeight >= 44);
+});
+
+function settingsFixture(extra = {}, authorized = false) {
+  let index, closed = 0;
+  const state = [];
+  const props = {
+    visible: true, item: { state: "ready", displayName: "Bot" }, store: { registrationId: () => null, spacePolicies: { available: true } },
+    onClose: () => closed++, ...extra,
+  };
+  function render() {
+    index = 0;
+    const previous = globalThis.__settingsUi;
+    globalThis.__settingsUi = {
+      account: { getAuthorizedSession: () => authorized },
+      useState(initial) {
+        const i = index++;
+        if (!(i in state)) state[i] = initial;
+        return [state[i], value => { state[i] = value; }];
+      },
+    };
+    try { return PersonalBotSettings(props); } finally { globalThis.__settingsUi = previous; }
+  }
+  const row = title => all(render()).find(n => n.props.title === title)?.props;
+  return { props, render, row, closed: () => closed, back: () => render().props.onBack(), open: title => row(title).onPress() };
+}
+
+test("task center suspends the settings modal and returns to more without leaving chat", () => {
+  const ui = settingsFixture({ tasksOption: { subtitle: "任务", onPress: () => { ui.props.taskCenterOpen = true; } } });
+  ui.open("更多设置");
+  ui.open("任务中心");
+  assert.equal(ui.render(), null);
+  ui.props.taskCenterOpen = false;
+  assert.equal(ui.render().props.title, "更多设置");
+  assert.equal(ui.closed(), 0);
+});
+
+test("chat shortcuts keep topic and schedule actions in their existing header slots", () => {
+  const quick = chatSource.slice(chatSource.indexOf("const quickMenu ="), chatSource.indexOf("const webCapabilitySummary ="));
+  assert.match(quick, /BotAvatar/);
+  assert.match(quick, /statusLabel/);
+  assert.match(quick, /canOpenMemory \? <SheetRow .*title="管理记忆" .*openSettings\(true\)/);
+  assert.match(quick, /title="Bot 设置" .*openSettings\(false\)/);
+  assert.doesNotMatch(quick, /话题|定时/);
+  assert.match(chatSource, /initialPage=\{startInMemory \? "memory" : "menu"\}/);
+  assert.match(chatSource, /const canOpenMemory = canConnect && isConnected &&/);
+});
+
+test("available persona, memory, skills, workbench and deliverables routes preserve callbacks", () => {
+  const actions = [];
+  const ui = settingsFixture({ instructionsAvailable: true, agentProfileAvailable: true,
+    onOpenSkills: () => actions.push("skills"), workbenchToggle: { enabled: true, onToggle: () => actions.push("toggle") },
+    deliverablesOption: { count: 2, onPress: () => actions.push("files") } });
+  for (const title of ["人格与指令", "记忆"]) {
+    ui.open(title);
+    assert.equal(ui.render().props.title, title);
+    ui.back();
+  }
+  ui.open("技能");
+  ui.open("在工作台显示");
+  ui.open("更多设置");
+  ui.open("本会话交付物（2）");
+  assert.deepEqual(actions, ["skills", "toggle", "files"]);
+  assert.equal(ui.closed(), 0);
+});
+
+test("full-screen settings return through devices, space resources and delete confirmation", () => {
+  const ui = settingsFixture({ computerSettingsOption: { enabled: false }, onReconnect: noop }, true);
+  assert.equal(ui.render().type, "ConnectorPage");
+  assert.equal(ui.row("删除 Bot"), undefined);
+  ui.open("应用与设备");
+  ui.open("Mac 电脑控制");
+  ui.back();
+  assert.equal(ui.render().props.title, "应用与设备");
+  const connectors = all(ui.render()).find(n => n.type === "BotConnectorSettingsRows");
+  assert.equal(connectors.props.dshAuthorized, false);
+  connectors.props.onOpen({});
+  ui.render().props.onClose();
+  assert.equal(ui.render().props.title, "应用与设备");
+  ui.back();
+  ui.open("空间与知识库");
+  ui.open("空间与资源");
+  ui.back();
+  assert.equal(ui.render().props.title, "空间与知识库");
+  ui.back();
+  ui.open("更多设置");
+  assert.ok(all(ui.render()).some(n => n.props.label === "重连"));
+  ui.open("删除 Bot");
+  ui.back();
+  assert.equal(ui.render().props.title, "更多设置");
+  ui.back();
+  assert.equal(ui.closed(), 0);
+  ui.back();
+  assert.equal(ui.closed(), 1);
+});
+
+test("offline settings hide unauthorized controls and memory shortcut preserves L1/L2 scope", () => {
+  const offline = settingsFixture({ showReconnect: true, onReconnect: noop });
+  for (const name of ["个性化", "应用与设备", "空间与知识库", "在工作台显示", "技能"]) assert.equal(offline.row(name), undefined);
+  assert.ok(all(offline.render()).some(n => n.props.label === "重连"));
+  const scopes = [];
+  const ui = settingsFixture({ initialPage: "memory", onOpenMemory: scope => scopes.push(scope) });
+  ui.open("我的记忆");
+  ui.open("专属记忆");
+  assert.deepEqual(scopes, ["account", "bot"]);
+  assert.equal(ui.closed(), 0);
+  assert.equal(all(ui.render()).some(n => n.type === "CodexSwitch"), false);
+  ui.back();
+  assert.equal(ui.closed(), 1);
 });

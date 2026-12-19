@@ -5,7 +5,9 @@ import type { BotStore } from "../../store/bot-store.ts";
 import { allowsChange, PersonalQueue, type QueueSnapshot } from "../../store/personal-queue.ts";
 import { ActionButton, Card, Hint, text } from "./Primitives.tsx";
 import { CodexSheet } from "./Sheet.tsx";
-import { useCodexColors, useCodexFonts } from "./tokens.ts";
+import { ManagementGroup, ManagementRow } from "./ManagementPage.tsx";
+import { LaptopIcon } from "./icons.tsx";
+import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 const states: Record<PersonalState, string> = {
   idle: "空闲", running: "执行中", waiting: "等待本人操作", completed: "本轮完成",
@@ -26,16 +28,21 @@ export function PersonalSessionSheet(props: Props) {
   const [selected, select] = useState<BotDshDispatchReceipt | null>(null);
   const target = props.targets.find(t => t.hostId === selected?.hostId && t.sessionId === selected.sessionId
     && t.workspaceName === selected.workspaceName);
+  const colors = useCodexColors();
   return <CodexSheet visible bottomInset={0} avoidKeyboard onClose={props.onClose}
-    onBack={target ? () => select(null) : undefined} title={target ? "个人会话队列" : "选择电脑、工作区与会话"}>
-    {target ? <SessionQueue {...props} target={target} /> : <View style={{ gap: 12 }}>
-      <Hint>以下来自本话题的派发回执。完整会话列表及新建入口在本人工作台。个人操作沿用电脑 DSH 权限，敏感操作由本人审批。</Hint>
-      {props.targets.map(t => <Card key={JSON.stringify([t.hostId, t.sessionId])}>
-        <Hint>{t.hostName} · {t.workspaceName}</Hint>
-        <Hint>{t.hostId} · {t.sessionId}</Hint>
-        <ActionButton label="接续此会话" onPress={() => select(t)} />
-      </Card>)}
-    </View>}
+    onBack={target ? () => select(null) : undefined} title={target ? "个人会话队列" : "接续会话"}>
+    <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.md }}>
+      {target ? <SessionQueue {...props} target={target} /> : <>
+        <ManagementGroup title="本话题派发的会话" hint="新建或查看全部会话，请前往工作台。">
+          {props.targets.map(t => <ManagementRow key={JSON.stringify([t.hostId, t.sessionId])}
+            leading={<LaptopIcon color={colors.textSecondary} size={20} />} label={t.workspaceName}
+            subtitle={`${t.hostName} · 会话 ${t.sessionId.slice(-8)}`}
+            accessibilityLabel={`接续此会话，${t.workspaceName}，${t.hostName}，尾号 ${t.sessionId.slice(-8)}`}
+            onPress={() => select(t)} />)}
+        </ManagementGroup>
+        <Hint>沿用电脑的 DSH 权限，敏感操作需本人审批。</Hint>
+      </>}
+    </View>
   </CodexSheet>;
 }
 
@@ -44,6 +51,7 @@ function SessionQueue({ store, context, target, onOpen, onClose }: Props & { tar
   const fonts = useCodexFonts();
   const body = text(fonts.body, { color: colors.text });
   const [snapshot, setSnapshot] = useState<QueueSnapshot>({ view: null, busy: false, notice: "正在核对会话…" });
+  const [showIds, setShowIds] = useState(false);
   const [draft, setDraft] = useState("");
   const intent = useRef(0);
   const version = intent.current;
@@ -75,7 +83,14 @@ function SessionQueue({ store, context, target, onOpen, onClose }: Props & { tar
     ]);
   };
   return <View style={{ gap: 12 }}>
-    <Text selectable style={body}>{target.hostName} · {target.workspaceName}{"\n"}{target.sessionId}</Text>
+    <ManagementGroup>
+      <ManagementRow label={target.workspaceName} subtitle={`${target.hostName} · 会话 ${sessionId.slice(-8)}`}
+        leading={<LaptopIcon color={colors.textSecondary} size={20} />} expanded={showIds}
+        accessibilityLabel="查看电脑与会话标识" onPress={() => setShowIds(value => !value)} />
+      {showIds ? <Text selectable style={text(fonts.small, { color: colors.textSecondary, padding: metrics.space.md })}>
+        {`电脑 ID\n${hostId}\n会话 ID\n${sessionId}`}
+      </Text> : null}
+    </ManagementGroup>
     <View style={row}>
       <ActionButton size="sm" label="刷新" disabled={busy} onPress={() => void queueRef.current?.run({ action: "list" })} />
       <ActionButton size="sm" label="在本人工作台接续" onPress={() => { onClose(); onOpen(target); }} />
