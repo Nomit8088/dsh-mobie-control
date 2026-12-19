@@ -174,7 +174,11 @@ function runCli(root, label, args) {
 
 test('Gateway projects optional Bot permissions, enforces the admin-only computer grant, and displays node capabilities', async t => {
   const root = mkdtempSync(join(tmpdir(), 'cetus-gw-bot-computer-'));
-  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  let server;
+  t.after(async () => {
+    await server?.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  });
 
   const dataDir = join(root, 'authority');
   const dbPath = join(dataDir, 'platform.sqlite');
@@ -199,7 +203,7 @@ test('Gateway projects optional Bot permissions, enforces the admin-only compute
   const now = baseNow;
   const clock = { wall: () => now, monotonic: () => now - baseNow };
 
-  const server = await startPlatform({
+  server = await startPlatform({
     dbPath,
     witnessPath,
     origin,
@@ -208,7 +212,6 @@ test('Gateway projects optional Bot permissions, enforces the admin-only compute
     clock,
     trustPlannerIntervalMs: 0,
   });
-  t.after(() => server.close());
 
   const csrfPre = await sendHttp(server.port, 'GET', '/api/v1/auth/web-csrf');
   const preCookie = csrfPre.headers['set-cookie'][0].split(';')[0];
@@ -416,8 +419,8 @@ test('Gateway projects optional Bot permissions, enforces the admin-only compute
 
   const botsPage = await sendHttp(server.port, 'GET', '/console/bots', undefined, adminWeb.headers);
   assert.equal(botsPage.status, 200, botsPage.text);
-  for (const badge of ['GitLab', 'CTeam', 'Obsidian', '企业连接器', '内网连接器']) {
-    assert.ok(botsPage.text.includes(`<span class="pill active">${badge}</span>`));
+  for (const capability of ['GitLab', 'CTeam', 'Obsidian', '企业连接器', '内网连接器']) {
+    assert.ok(botsPage.text.includes(`<li>${capability}</li>`));
   }
 
   // 4. Admin account CAN enable permissions.computer = true (both root and bobadmin)

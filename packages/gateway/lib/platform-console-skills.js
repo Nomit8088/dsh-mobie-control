@@ -1,9 +1,9 @@
 import { CAP_RESOURCES_V1, CAP_SKILL_LIBRARY_V1, SKILL_LIBRARY_HEADER } from '@dsh-mobile/protocol';
 import { sha256 } from "./platform-common.js";
 import { CONSOLE_ROUTES, escape, page } from "./platform-console.js";
-export function consoleSkills({ principal, csrf }, library = false) {
+export function consoleSkills({ principal, csrf }, library = false, names = {}) {
     if (library)
-        return consoleLibrary({ principal, csrf });
+        return consoleLibrary({ principal, csrf }, names);
     return page('技能中心', `<p class="muted">只列出当前账号可见的技能。发布或变更权限前，请核对候选、风险和分发范围。</p>
     <div id="skills" data-account="${escape(principal.account.accountId)}" data-csrf="${escape(csrf)}" data-session="${sha256(principal.loginSessionId)}">
       <div class="actions"><label>归属 <select id="ownership"><option value="">全部</option><option value="personal">个人</option><option value="shared">共享</option><option value="builtin">内置</option></select></label>
@@ -342,9 +342,9 @@ export const SKILLS_SCRIPT = `(() => {
  * Personal library view. Only the owner's personal skills, published automatically to all of the owner's computers.
  * Ownership filter, grants, per-target editing, publish mode, forks, upstream tracking and review rejection stay hidden.
  */
-function consoleLibrary({ principal, csrf }) {
-    return page('技能库', `<p class="muted">本人技能自动发布到本人所有电脑。修改种类、回退或删除前请核对预览。</p>
-    <div id="skills" data-account="${escape(principal.account.accountId)}" data-csrf="${escape(csrf)}" data-session="${sha256(principal.loginSessionId)}">
+function consoleLibrary({ principal, csrf }, names) {
+    return page('技能库', `<p class="muted">技能自动分发到符合条件的电脑。安装状态以电脑最近一次回报为准。修改种类可指定哪些 Bot 能使用技能。</p>
+    <div id="skills" data-hosts="${escape(JSON.stringify(names))}" data-account="${escape(principal.account.accountId)}" data-csrf="${escape(csrf)}" data-session="${sha256(principal.loginSessionId)}">
       <div class="actions"><button id="reload">刷新</button><button id="reconcile" hidden>查询原操作</button></div>
       <p id="feedback" role="status" class="notice">正在读取技能…</p><div id="preview"></div><div id="catalog"></div>
       <button id="next" hidden>下一页</button></div>`, { principal, csrf }, CONSOLE_ROUTES.skills, `<script>${LIBRARY_SCRIPT}</script>`);
@@ -447,7 +447,13 @@ export const LIBRARY_SCRIPT = `(() => {
     await load();
     note(method === 'preview' ? '原预览已生成，尚未提交。请重新预览并确认。' : '已核实原操作成功 · 修订 ' + receipt.result.revision);
   }
-  const targetName = t => t.targetKind === 'host' ? '电脑 ' + t.targetId : 'Bot ' + t.botId + ' · 节点 ' + t.targetId + ' · 空间 ' + t.spaceId;
+  const hosts = new Map(Object.entries(JSON.parse(byId('skills').dataset.hosts)));
+  const targetName = t => t.targetKind === 'host' ? (hosts.get(t.targetId) || '电脑') + ' · ' + t.targetId : 'Bot ' + t.botId + ' · 节点 ' + t.targetId + ' · 空间 ' + t.spaceId;
+  const kindHelp = {
+    computer:'在电脑上的 DSH 中使用。普通跨电脑同步选这一项即可，Bot 不能调用。',
+    bot:'指定的 Bot 在自己的节点上直接运行，电脑也能使用。技能须允许模型调用且不含脚本。',
+    dispatch:'指定的 Bot 可发起任务，由电脑上的 DSH 执行。适合需要电脑本地文件或工具的技能。'
+  };
   const kindOf = (executors, targets) => executors.includes('bot') ? 'bot' : targets.some(t => t.targetKind === 'node') ? 'dispatch' : 'computer';
   function showDiff(item, diff, title) {
     preview.replaceChildren();
@@ -504,7 +510,8 @@ export const LIBRARY_SCRIPT = `(() => {
     box.oninput = () => preview.replaceChildren();
     const current = kindOf(executors,item.targets);
     const kind = field(box,'种类',current,kindLabel);
-    add(box,'p','Bot 直接执行需技能无脚本且允许模型调用。Bot 发起、电脑执行只记录可发起的 Bot，由电脑执行。','muted');
+    const help = add(box,'p','','muted');
+    help.setAttribute('aria-live','polite');
     const list = add(box,'div');
     const rows = new Map();
     function insert(t) {
@@ -517,21 +524,24 @@ export const LIBRARY_SCRIPT = `(() => {
     }
     item.targets.filter(t => t.targetKind === 'node').forEach(insert);
     const more = button(box,'添加 Bot',() => { preview.replaceChildren(); insert({}); });
-    kind.onchange = () => { list.hidden = more.hidden = kind.value === 'computer'; };
+    kind.onchange = () => {
+      help.textContent = kindHelp[kind.value];
+      list.hidden = more.hidden = kind.value === 'computer';
+    };
     kind.onchange();
     button(add(box,'p'),'预览修改种类',() => propose(item,'kind',{skillId:item.skillId,
       executors:kind.value === 'bot' ? ['bot','dsh'] : ['dsh'], bots:kind.value === 'computer' ? [] : Array.from(rows.values(),read => read())}),'button-primary');
   }
   async function render(item) {
     const card = add(catalog,'section');
-    add(card,'h2',item.name + ' · ' + item.slug);
+    add(card,'h2',item.name === item.slug ? item.name : item.name + ' · ' + item.slug);
     add(card,'p',item.description);
-    add(card,'code',item.skillId + ' · 编辑修订 ' + item.revision);
-    add(card,'p',item.currentReleaseId ? '当前版本 ' + item.currentVersion : '尚未发布');
+    const meta = add(card,'div','','actions');
+    add(meta,'strong',item.currentReleaseId ? 'Gateway 当前版本 ' + item.currentVersion : '尚未发布');
     let executors = [];
     if (item.currentReleaseId) {
       executors = (await request('diff',{skillId:item.skillId,fromId:item.currentReleaseId,toId:item.currentReleaseId})).after.executors;
-      add(card,'p','种类 · ' + kindLabel[kindOf(executors,item.targets)],'pill');
+      add(meta,'span','种类 · ' + kindLabel[kindOf(executors,item.targets)],'pill');
     }
     if (item.retiredRevision) {
       add(card,'p','已删除 · 删除修订 ' + item.retiredRevision,'pill off');
@@ -553,16 +563,35 @@ export const LIBRARY_SCRIPT = `(() => {
         if (conflict) button(actions,'预览保留 Gateway 版',() => propose(item,'reject',{candidateId}));
       }
     }
-    for (const install of item.installs || []) {
-      if (install.target.targetKind !== 'host') continue;
-      const row = add(card,'div','','panel');
+    const installs = new Map((item.installs || []).filter(i => i.target.targetKind === 'host').map(i => [i.target.targetId,i]));
+    const ids = new Set([...hosts.keys(), ...installs.keys()]);
+    const panel = add(card,'div','','panel');
+    add(panel,'strong','电脑安装情况 · ' + ids.size + ' 台');
+    for (const id of ids) {
+      const install = installs.get(id);
+      const row = add(panel,'p','','actions');
+      const name = add(row,'a',(hosts.get(id) || '未命名电脑') + ' · ' + id.slice(-6));
+      name.href = '/console/instances/' + encodeURIComponent(id);
+      name.title = id;
+      if (!install) {
+        add(row,'span','无安装记录','pill');
+        continue;
+      }
       const removing = install.action === 'remove';
-      add(row,'strong',(removing && install.state === 'pending' ? '等待移除' : status[install.state]),
-        install.state === 'applied' ? 'pill active' : ['pending','deferred'].includes(install.state) ? 'pill pending' : 'pill off');
-      add(row,'p',targetName(install.target));
-      add(row,'div',install.appliedVersion ? '已装版本 ' + install.appliedVersion : '暂无成功实装回报');
-      if (install.error) add(row,'p','失败原因 · ' + install.error,'confirm');
+      const current = !removing && install.state === 'applied' && item.currentReleaseId && install.appliedReleaseId === item.currentReleaseId;
+      const label = current ? '与当前版一致' : removing && install.state === 'pending' ? '等待移除'
+        : install.state === 'applied' ? '版本待核对' : status[install.state];
+      add(row,'span',label,current ? 'pill active' : ['pending','deferred','applied'].includes(install.state) ? 'pill pending' : 'pill off');
+      if (install.state !== 'removed') {
+        add(row,'code',install.appliedVersion ? '已装版本 ' + install.appliedVersion : '暂无成功安装回报');
+        if (!current && !removing && install.desiredVersion) add(row,'span','目标版本 ' + install.desiredVersion,'muted');
+      }
+      if (install.error) add(row,'span','失败原因 · ' + install.error,'confirm');
     }
+    const info = add(card,'details','','fold');
+    add(info,'summary','技能与电脑 ID');
+    add(info,'code',item.skillId + ' · 编辑修订 ' + item.revision);
+    for (const id of ids) add(info,'p',targetName({targetKind:'host',targetId:id}));
     if (!item.retiredRevision && item.currentReleaseId) {
       kindEditor(card,item,executors);
       const box = add(card,'details','','fold');

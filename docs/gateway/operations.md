@@ -72,7 +72,7 @@ node packages/gateway/lib/cli.js platform-trust-status --data-dir $authority --w
 
 - **root 钥保管**：root 文件放在 authority 数据目录与常规备份之外，权限 `0600`，另做两份离线备份。root 丢失后 leaf 私钥无法解密，只能重建平台信任。
 - **状态与告警**：管理台“签名与信任”页（`/console/trust`，仅管理员）显示状态、离影响业务的时间、root 指纹、文档版本、两域 leaf 钥窗口和规划器结果；不显示私钥材料。`GET /healthz/trust` 无需登录，只返回 `{status, timeToImpactMs, reason}`，红色时为 503，供外部监控轮询。规划器失败立即黄色，离影响业务不足 48 小时黄色、不足 24 小时红色；每次状态变化写审计 `trust.health`，并向启用的**管理员**账号 Webhook 推送 `system/trust` 脱敏提醒。
-- **管理台操作**：立即重签、立即运行规划器、提前轮换（仍预发布 24 小时）与紧急撤销。紧急撤销要求重新输入管理员密码和 kid 前 12 位；该 kid 签发的租约立即失效、手机需重新绑定，同域替代钥立即启用。参数与有效期不能在页面修改，也不提供暂停自动轮换。
+- **管理台操作**适用于全站。在「签名密钥」中按签名域核对截止时间，展开「平台身份与指纹」查看平台 ID 和 Root 指纹。可立即重签或运行规划器。提前轮换（仍预发布 24 小时）与紧急撤销默认收起。撤销时选择密钥，输入原因、管理员密码和 kid 前 12 位。所有账号中由该 kid 签发的租约立即失效，受影响的手机需重新绑定，同域替代钥立即启用。参数与有效期不能在页面修改，也不提供暂停自动轮换。
 - **CLI**（写命令都需要 `--origin`、`--witness` 与 `--signing-key-file`）：`platform-trust-status` 运行一次规划器并输出状态；`platform-trust-rotate --domain dsh|bot`；`platform-trust-revoke --kid <kid> --reason <text>`；`platform-trust-root-rotate --new-signing-key-file <PEM>`。root 轮换前先停止服务，由旧 root 签署指向新 root 的声明并以新 root 重新加密 leaf 私钥，之后用新 PEM 启动；消费者沿轮换链自动更新，`platformId` 不变。
 - **从 schema 14 升级**：首次以新版本打开数据库会迁移到 schema 15，删除旧 `platform_trust`、`platform_keysets`、`platform_bot_trust`、`platform_bot_keysets` 并清空签名对象缓存；账号、实例、手机登记和策略保留，`platformId` 不变，原签名 PEM 成为 root。升级后的 Bridge、App 与 bot-runtime 会丢弃旧格式信任并从同 origin 重新固定 root，无需重新配对；旧版本消费者无法解析新文档，必须同时升级。消费者手里由旧密钥签名的实例策略和 Bot 节点策略会在下一次控制轮询时被重签替换（见[策略重签](../shared/platform.md#签名信任与密钥轮换)）。生产于 2026-12-03 由 schema 13 迁移：先用在线备份的库副本运行 `platform-trust-status` 验证迁移结果，再停服、打包备份 authority 与见证目录，切换镜像后核对 `/healthz/trust` 为绿。
 - **root 离线副本**：生产 root 的离线副本在本机外置盘 `android-toolchain/keys/platform-root/`，核对方法见[本机工具链](../shared/local-toolchain.md#平台-root-密钥离线副本)。
@@ -107,7 +107,7 @@ node packages/gateway/lib/cli.js platform-trust-status --data-dir $authority --w
 
 Gateway 从旧版本升级到 schema 16 时会在事务中创建账号级 Bot 策略、节点能力/模型池与 UTC 日用量表（`platform_bot_node_catalogs`、`platform_bot_account_policies`、`platform_bot_account_usage`），移除静态官方 Bot 与模板表并保留既有账号、电脑、手机与信任键。升级前按常规备份 SQLite 与见证文件。
 
-「Bot 与节点」（`/console/bots`）统一展示已登记 Bot 节点与物理能力/已上报模型池（含 Magpie 自动发现与静态配置计数）、全站账号 Bot 策略与今日 UTC 用量总览，以及全部用户 Bot 清单。进入账号详情的「Bot 权限」标签页（`/console/users/<accountId>#tab-bots`）或调用 JSON 管理 API（`GET/POST /api/v1/admin/bot-accounts/<accountId>`）可配置单账号的完整策略：
+「Bot 与节点」（`/console/bots`）分栏展示节点与模型、账号与配额、用户 Bot 和跨账号群聊。展开节点能力和模型池可核对 Magpie 自动发现与静态配置计数。在「账号与配额」搜索用户名，核对今日 UTC 用量，点击 Bot 配额数字或「查看 Bot」按账号 ID 查看。也可从节点行查看该节点托管的 Bot。用户 Bot 每页 25 条，搜索只匹配本页，顶部概况始终统计全站。进入账号详情的「Bot 权限」标签页（`/console/users/<accountId>#tab-bots`）或调用 JSON 管理 API（`GET/POST /api/v1/admin/bot-accounts/<accountId>`）可配置单账号的完整策略。
 
 - **托管节点与自建名额**：选择已批准且启用的 Bot 节点、开启/停用该账号的 Bot 总开关、设置是否允许新建及 Bot 数量上限（1–32）。该账号名下已有 Bot 后，须先删除全部 Bot 方可更换托管节点，避免节点侧用量与定义账本失配。
 - **功能权限（账号级）**：基础对话与附件（`core`）随账号启用自动开放；宿主 Shell 与脚本执行永久禁止。管理员按账号分别勾选 `search`（联网搜索与网页读取）、`browser`（受控只读浏览器）、`schedules`（定时任务与审批）、`connectors`（Bot 节点侧应用连接器与自定义远程 MCP 总开关），生效时与节点物理能力取交集。CTeam 须另勾选 `enterpriseConnectors`，使用节点白名单出站路由须另勾选 `intranetConnectors`。
@@ -251,6 +251,10 @@ CI 从密钥库注入 `CETUS_APK_UPLOAD_KEY`。Windows 本机也可复用当前�
 4. 写入超时或响应丢失后，在原登录会话、原标签页点击「查询原操作」。该标签页仅暂存方法、操作 ID 和参数摘要，刷新后仍可查询。核对成功后再继续，预览回执不代表已批准。未知时保留操作 ID 并核对审计与当前修订，避免再次提交。撤权后原回执也受当前权限检查。
 
 **个人技能库模式。** 只有一个人使用时，以环境变量 `CETUS_SKILL_LIBRARY=1`（也接受 `true`、`yes`）启动 Gateway，默认关闭。此开关不改 schema。关闭时路由、响应和审核规则不变，关闭后已发布的版本、目标和记录都保留。开启后，本人的个人技能自动发布到本人所有符合主机授权条件的电脑，新电脑在策略回执后补装。主机可经 `library` 通道代表所有者操作，约定见[共享协议](../shared/protocol.md#个人技能库模式)。管理台切换为精简视图：隐藏归属筛选、授权、逐台目标、发布模式、个人副本、上游跟踪和审核拒绝，显示种类（仅电脑、Bot 直接执行、Bot 发起电脑执行）、版本、各电脑实装、冲突、历史回退、下架和恢复。修改种类和冲突处理都先预览后确认，冲突可选「发布本机版」或「保留 Gateway 版」。Bot 和空间仍按 ID 填写。
+
+技能卡片按当前账号关联的电脑展示，优先显示别名，重名时可用 ID 末六位区分。点击名称打开电脑详情，展开「技能与电脑 ID」可查看完整标识。只有电脑回报安装成功且发布 ID 与 Gateway 当前版一致，才显示「与当前版一致」。「无安装记录」表示该电脑没有对应记录，可检查电脑授权和策略回执。修改电脑别名或成员关系后重新加载页面。
+
+只需跨电脑同步时保留「仅电脑」。选「Bot 直接执行」时，指定 Bot 可在节点运行允许模型调用且不含脚本的技能，电脑仍可使用。选「Bot 发起、电脑执行」时，指定 Bot 发起任务，电脑上的 DSH 负责执行。
 
 ### Skill 上传存储
 

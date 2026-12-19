@@ -75,7 +75,7 @@ Android [Bot 私聊回复与阅读定位](../app/development.md#私聊回复与�
 
 [个人队列](protocol.md#个人工作台队列)、工作区调度和 DSH Web 面板处于隔离候选验证阶段。目标版本为 DSH `0.3.0-rc.4`。隔离 Web 与 Chromium 已验证加载及队列操作，授权和节点使用测试数据。真实 Android 设备、本人审批和实际网络下的多端联合验收仍待完成。
 
-状态：当前维护。源码基线为 App 0.7.11 / Android versionCode 37、Bridge 0.2.0、Gateway 0.1.0、Bot Runtime 0.1.0。环境结论以目标部署、实际宿主和设备记录为准。[发布规范](../releases.md)
+状态：当前维护。源码基线为 App 0.7.11 / Android versionCode 37、Bridge 0.2.0、Gateway 0.2.0、Bot Runtime 0.1.0。环境结论以目标部署、实际宿主和设备记录为准。[发布规范](../releases.md)
 
 ## 三端弱网恢复
 

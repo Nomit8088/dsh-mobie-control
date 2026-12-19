@@ -96,6 +96,14 @@ export const CONSOLE_UI_SCRIPT = String.raw `(() => {
     el.textContent = formatLocalTime(parsed);
   }
 
+  for (const table of document.querySelectorAll('.bot-catalog table, .trust-dashboard table')) {
+    const headers = table.tHead.rows[0].cells;
+    for (const row of table.tBodies[0].rows) {
+      for (const cell of row.cells) cell.dataset.label = headers[cell.cellIndex].textContent;
+    }
+    table.classList.add('stackable');
+  }
+
   // Filter tables
   for (const card of document.querySelectorAll('[data-table-filter]')) {
     const tools = card.querySelector('.table-tools');
@@ -104,17 +112,33 @@ export const CONSOLE_UI_SCRIPT = String.raw `(() => {
     const empty = card.querySelector('.filter-empty');
     if (!tools || !field || !status || !empty) continue;
     const rows = Array.from(card.querySelectorAll('tbody tr'), row => [row, row.textContent.toLowerCase()]);
+    const size = Number(card.parentElement.dataset.pageSize) || Infinity;
+    let page = 0;
+    const previous = document.createElement('button');
+    const next = document.createElement('button');
+    if (rows.length > size) {
+      previous.type = next.type = 'button';
+      previous.textContent = '上一页';
+      next.textContent = '下一页';
+      tools.append(previous, next);
+    }
     const filterRows = () => {
       const terms = field.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
       let count = 0;
       for (const [row, text] of rows) {
-        row.hidden = !terms.every(term => text.includes(term));
-        if (!row.hidden) count++;
+        const match = terms.every(term => text.includes(term));
+        row.hidden = !match || Math.floor(count / size) !== page;
+        if (match) count++;
       }
       empty.hidden = count !== 0;
       status.textContent = terms.length ? '匹配 ' + count + ' / ' + rows.length + ' 条' : '共 ' + rows.length + ' 条';
+      previous.disabled = page === 0;
+      next.disabled = (page + 1) * size >= count;
+      if (count > size) status.textContent += ' · 第 ' + (page + 1) + ' / ' + Math.ceil(count / size) + ' 页';
     };
-    field.addEventListener('input', filterRows);
+    previous.onclick = () => { page--; filterRows(); };
+    next.onclick = () => { page++; filterRows(); };
+    field.addEventListener('input', () => { page = 0; filterRows(); });
     filterRows();
     tools.hidden = false;
   }

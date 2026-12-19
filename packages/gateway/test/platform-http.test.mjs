@@ -2052,6 +2052,9 @@ test('admin console trust page shows schedule only; actions are CSRF-bound, revo
   assert.match(pageHtml, /签名与信任/);
   assert.match(pageHtml, /DSH 电脑 叶子密钥/);
   assert.match(pageHtml, /Bot 叶子密钥/);
+  assert.match(pageHtml, /<details class="danger-fold trust-revoke"><summary>紧急撤销/);
+  assert.match(pageHtml, /<option value="">请选择签名域和密钥/);
+  assert.match(pageHtml, /<textarea id="trust-revoke-reason"[^>]+required/);
   for (const { private_key: sealed } of env.readDb('SELECT private_key FROM trust_keys')) assert.equal(pageHtml.includes(sealed), false);
   assert.equal(pageHtml.includes('PRIVATE KEY'), false);
   const latestVersion = () => env.readDb('SELECT max(version) AS v FROM trust_keysets')[0].v;
