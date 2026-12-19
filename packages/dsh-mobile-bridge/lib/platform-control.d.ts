@@ -112,6 +112,16 @@ export interface ControlClientOptions {
  */
 export declare function controlAckResultDigest(hostId: string, delivery: Pick<WireControlDelivery, "operationId" | "cursor" | "desiredRevision">, result: Omit<ControlAckBody, "resultDigest">): string;
 export declare class PlatformControlClient {
+    private readonly stream;
+    get streamDiagnostics(): {
+        negotiated: boolean;
+        connected: boolean;
+        fallbacks: number;
+        lastFailure: "timeout" | "upgrade" | "read" | undefined;
+        lastReplyAgeMs: number | null;
+        cooldownMs: number;
+    };
+    closeStream(): void;
     private readonly hostId;
     private readonly transport;
     private readonly nasTransport;

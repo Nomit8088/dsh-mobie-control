@@ -195,7 +195,9 @@ function ensureSocketEventSubscription(nativeModule: DshMobileNativeModule): voi
         state.handlers.onText(event.text ?? "");
         break;
       case "error":
-        state.handlers.onError(describeSocketFailure(event), event.errorCode);
+        state.handlers.onError(describeSocketFailure(event), event.errorCode, {
+          httpStatus: event.httpStatus, retryAfterMs: event.retryAfterMs, authorityRefreshing: event.authorityRefreshing,
+        });
         break;
       case "close": {
         if (state.closed) return;

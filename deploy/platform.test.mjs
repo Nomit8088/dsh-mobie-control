@@ -12,6 +12,11 @@ import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import selfsigned from 'selfsigned';
+import { WebSocket } from 'ws';
+import { CONTROL_STREAM_HELLO, CONTROL_STREAM_PATH, CONTROL_STREAM_VERSION } from '../packages/mobile-protocol/src/control-stream.ts';
+import { createNodePlatformTransport, ed25519SignerFromIdentity, signPlatformRequest } from '../packages/dsh-mobile-bridge/src/platform-http.ts';
+import { PlatformPlane } from '../packages/dsh-mobile-bridge/src/platform-plane.ts';
+import { PlatformStore } from '../packages/gateway/src/platform-store.ts';
 
 const host = 'platform.fixture.example.com';
 const origin = `https://${host}`;
@@ -122,6 +127,33 @@ test('Caddy serves the console and enforces APK quotas over verified TLS', async
   for (const flag of ['Secure', 'HttpOnly', 'SameSite=Strict']) assert.ok(session.includes(flag));
   assert.equal((await call('/console', { headers: { Cookie: session.split(';')[0] } })).status, 200);
   assert.equal((await call('/mobile/v3', { headers: { Upgrade: 'websocket', Connection: 'Upgrade' } })).status, 404);
+
+  const keys = generateKeyPairSync('ed25519');
+  const hostIdentity = { publicKey: keys.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32),
+    privateKey: keys.privateKey.export({ format: 'der', type: 'pkcs8' }) };
+  const hostId = `h_${randomBytes(16).toString('hex')}`;
+  const transport = createNodePlatformTransport({ baseUrl: `http://127.0.0.1:${port}`, origin });
+  const store = new PlatformStore({ origin, dbPath: join(env.CETUS_PLATFORM_DATA_DIR, 'platform.sqlite'), witnessPath: env.CETUS_PLATFORM_WITNESS });
+  const platformId = store.issuer;
+  store.close();
+  const plane = new PlatformPlane({ hostId, hostIdentity, hostName: 'TLS test', origin, platformId, transport,
+    dataDir: dir, dshVersion: 'fixture', bridgeVersion: 'fixture' });
+  try {
+    await plane.start({ registerHost: false });
+    await plane.registerHost();
+    const proof = await signPlatformRequest(transport, ed25519SignerFromIdentity(hostIdentity), {
+      method: 'GET', path: CONTROL_STREAM_PATH, payload: CONTROL_STREAM_HELLO,
+      identity: { hostId, deviceId: null, registrationId: null, publicKey: null },
+    });
+    const ws = new WebSocket(`wss://127.0.0.1:${tlsPort}${CONTROL_STREAM_PATH}`, CONTROL_STREAM_VERSION,
+      { headers: { ...proof.headers, Host: host }, ca: cert.cert, servername: host, handshakeTimeout: 3000 });
+    try {
+      await once(ws, 'open');
+      ws.send(JSON.stringify({ seq: 1, waitMs: 0, afterCursor: 0, reconcileOperationIds: [] }));
+      const [message] = await once(ws, 'message', { signal: AbortSignal.timeout(3000) });
+      assert.equal(JSON.parse(message).poll.controlCursor, 0);
+    } finally { ws.terminate(); }
+  } finally { await plane.stop(); transport.close(); }
 
   const manifest = '/v1/updates/apk/manifest';
   for (let i = 0; i < 30; i++) assert.equal((await request(port, manifest)).status, 404);

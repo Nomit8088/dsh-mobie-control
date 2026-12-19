@@ -234,6 +234,9 @@ test("prepareBusinessConnect uses single batched endpoint when supported and fal
   assert.equal(batched.ok, true);
   assert.equal(batched.value.binding.hostId, modern.hostId);
   assert.equal(batched.value.activation.lease.hostId, modern.hostId);
+  assert.equal(modern.client.canRetryBusinessLease(batched.value.activation.lease, modern), true);
+  assert.equal(modern.client.canRetryBusinessLease(batched.value.activation.lease, { ...modern, hostId: "other" }), false);
+  assert.equal(modern.client.canRetryBusinessLease({ ...batched.value.activation.lease, expiresAt: 0 }, modern), false);
   assert.equal(batched.value.presence?.state, "online");
   assert.deepEqual(
     modern.requests.map((r) => r.path),

@@ -22,7 +22,7 @@ import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
 import { MessageColumn } from "../ui/hooks/MessageColumn.tsx";
 import { screenEdges, useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 
-export type SessionRecoveryStatus = "connecting" | "offline" | "failed";
+export type SessionRecoveryStatus = "connecting" | "refreshing" | "offline" | "phoneOffline" | "failed" | "draft";
 
 const noOutboxSub = () => () => {};
 const EMPTY_OUTBOX_SNAPSHOT = { revision: 0, totalItems: 0 } as const;
@@ -37,6 +37,8 @@ export function PlatformCachedChatScreen({
   workspace,
   history,
   status,
+  draftText,
+  setDraftText,
   onBack,
   onRetry,
 }: {
@@ -48,6 +50,8 @@ export function PlatformCachedChatScreen({
   workspace?: string | undefined;
   history: OfflinePlatformHistory | null;
   status: SessionRecoveryStatus;
+  draftText: string;
+  setDraftText: (text: string) => void;
   onBack: () => void;
   onRetry: () => void;
 }) {
@@ -62,7 +66,6 @@ export function PlatformCachedChatScreen({
     platformOutbox?.subscribe ?? noOutboxSub,
     platformOutbox?.getSnapshot ?? emptyOutboxSnap,
   );
-  const [draftText, setDraftText] = useState("");
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
@@ -115,9 +118,10 @@ export function PlatformCachedChatScreen({
   const connecting = status === "connecting";
   // The cached reader mirrors the live chat page: same title bar, transcript and composer.
   // Connecting only adds the avatar ring, a sweeping hairline and the header status text.
-  const statusLabel = connecting ? "正在连接…" : status === "offline" ? "电脑离线" : "暂时无法恢复会话";
+  const statusLabel = status === "phoneOffline" ? "等待手机网络恢复" : status === "refreshing" ? "电脑正在恢复平台连接" : status === "draft" ? "已连接 · 正在编辑离线草稿"
+    : connecting ? "本机缓存 · 正在连接…" : status === "offline" ? "电脑离线" : "暂时无法恢复会话";
   const sessionContext = [computer, workspace].filter(Boolean).join(" / ");
-  const offlineQueue = canQueue && !connecting;
+  const offlineQueue = canQueue && (!connecting || draftText.length > 0);
   const messages = useMemo(
     () =>
       history?.messages
@@ -166,7 +170,7 @@ export function PlatformCachedChatScreen({
             </PulseView>
           </View>
         </View>
-        {connecting ? (
+        {connecting || status === "draft" ? (
           // Keeps the title width identical to the live page so nothing shifts once the session opens.
           <ComposerIconButton label="会话详情，连接后可用" disabled onPress={() => {}}>
             <Text style={text(fonts.large, { color: colors.textSecondary, weight: "600" })}>⋯</Text>
@@ -204,7 +208,7 @@ export function PlatformCachedChatScreen({
               <Text accessibilityLiveRegion="polite" style={text(fonts.body, { color: colors.textSecondary, textAlign: "center" })}>
                 {connecting ? `正在连接到 ${computer}…` : "此会话的历史尚未缓存"}
               </Text>
-              {!connecting && <ActionButton label="重新连接" variant="secondary" onPress={onRetry} />}
+              {!connecting && status !== "draft" && <ActionButton label="重新连接" variant="secondary" onPress={onRetry} />}
             </View>
           )}
           {history && away && <ActionButton label="回到最新" style={{ position: "absolute", right: metrics.space.lg, bottom: metrics.space.sm }}
@@ -225,7 +229,7 @@ export function PlatformCachedChatScreen({
           bottomInset={insets.bottom}
           accessory={offlineQueue ? (
             <Text style={text(fonts.micro, { color: colors.textTertiary, paddingHorizontal: metrics.space.md })}>
-              仅加密保存在本机，恢复连接后需手动确认发送
+              {status === "draft" ? "加入离线待发或清空输入后返回实时会话，消息仍需确认发送" : "仅加密保存在本机，恢复连接后需手动确认发送"}
             </Text>
           ) : undefined}
         />

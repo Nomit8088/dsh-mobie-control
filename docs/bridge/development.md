@@ -4,6 +4,12 @@
 
 Bridge 优先使用 `modelController.catalog()`，仅在该方法缺失时使用旧版 `sessionController.modelCatalog()`。独立目录为空或读取失败时禁用模型切换，预设和权限目录仍独立加载。切换模型仍通过 `sessionController.selectModel()` 执行。
 
+## 控制连接恢复
+
+控制与后台 HTTP 请求分池，分别最多 2 和 6 个连接，建连含 TLS 限时 4 秒。控制挑战和快速读取各限 5 秒，整轮限 8 秒，正常 HTTP 轮询按等待时间增加预算。网络失败依次退避 1、2、3、5 秒并加少量随机延时。检查点过期时，手机触发的唤醒有 5 秒冷却，还须遵守服务端限流。技能库同步批量检查新目录，离线后等待常规扫描，保留授权续期和签名校验。
+
+在本机受保护的 `/admin/debug` 检查 `platform.controlLoop` 的失败次数、重试剩余时间、最近耗时和恢复耗时，`platform.stream` 显示协商结果、连接状态、最近回复年龄、回退次数及冷却时间。配合 `subConditions.checkpointAgeMs`、`reason` 和 `lastPollError` 区分授权过期、网络中断及拒绝。升级失败后暂停尝试 5 分钟，已连通后读失败暂停 30 秒，此期间使用 HTTPS。详见[控制帧和恢复语义](../shared/platform.md#bridge-持久控制连接)。
+
 ## 个人 Bot 通道
 
 在独占主机普通 Bot 通道显式设置 `personalBot`。将 `accountId`、`nodeId`、`hostId`、`grantEpoch` 与当前平台授权逐项核对，`botId` 指向本人 Bot。`projectRoot` 和 `worktreeRoot` 分别指向预先准备的物理目录，`hostApprovalRequired` 必须为 `true`。项目名限单段，注册和新建使用项目根下的直接子目录。并行写可从已注册的 Git 主仓 HEAD 创建独立工作树和 `cetus/` 本地分支。不会自动合入、推送或清理部分结果。默认工作区需预先登记。

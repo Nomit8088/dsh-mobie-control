@@ -478,14 +478,14 @@ export class MobileTransport {
             if (upgrade.action === "reject") {
                 if (upgrade.status === 503) {
                     const now = this.now();
+                    const detail = this.deps.platformUnavailableReason?.() ?? upgrade.reason;
                     if (now - this.lastUnavailableLogAt >= 10_000) {
                         this.lastUnavailableLogAt = now;
-                        const detail = this.deps.platformUnavailableReason?.() ?? upgrade.reason;
                         this.log("warn", "rejected /mobile/v3 upgrade (HTTP 503): " + detail);
                     }
-                    this.deps.onPlatformUnavailableUpgrade?.();
-                    socket.write("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nX-Cetus-Error: authority/unavailable\r\nConnection: close\r\n\r\n");
-                    socket.destroy();
+                    this.deps.onPlatformUnavailableUpgrade?.(detail);
+                    const code = detail === 'checkpoint-stale' ? 'authority/refreshing' : 'authority/unavailable';
+                    socket.end(`HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nX-Cetus-Error: ${code}\r\nConnection: close\r\n\r\n`, () => socket.destroy());
                     return;
                 }
                 socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");

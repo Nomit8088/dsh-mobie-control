@@ -28,14 +28,13 @@ import { WebhookSettingsScreen } from "./WebhookSettingsScreen.tsx";
 import { PlatformAccountScreen } from "./PlatformAccountScreen.tsx";
 import { PlatformComputersScreen, PlatformComputerDetailScreen } from "./PlatformComputersScreen.tsx";
 import { computerPresentation, emptyComputers, noComputersSubscription } from "../store/platform-computers.ts";
-import { restoreCachedSelection } from "../store/platform-session-recovery.ts";
+import { recoveryDraftText, restoreCachedSelection, type SessionRecoveryTarget } from "../store/platform-session-recovery.ts";
 import { openBotDshReceipt } from "../store/bot-dsh-view.ts";
 
 const noBusinessSubscription = () => () => {};
 const noBusinessState = () => null;
 const noRecent = () => null;
 
-type SessionRecoveryTarget = { hostId: string; sessionId: string; bindingId: string; loginSessionId: string };
 
 export function AppNavigator() {
   const colors = useCodexColors();
@@ -67,6 +66,7 @@ export function AppNavigator() {
   const cache = useSyncExternalStore(recent?.subscribe ?? noBusinessSubscription, recent?.getSnapshot ?? noRecent);
   const [newSession, setNewSession] = useState<NewSessionDraftTarget | null>(null);
   const [recovery, setRecovery] = useState<SessionRecoveryTarget | null>(null);
+  const [offlineDraft, setOfflineDraft] = useState<{ target: SessionRecoveryTarget; epoch?: number; text: string } | null>(null);
   const [connectionStatus, setConnectionStatus] = useState<SessionRecoveryStatus>("connecting");
   const [failedRecovery, setFailedRecovery] = useState<{ target: SessionRecoveryTarget; generation: number; retry: number } | null>(null);
   const [retryRecovery, setRetryRecovery] = useState(0);
@@ -75,6 +75,7 @@ export function AppNavigator() {
   const replaceRecovery = useCallback((target: SessionRecoveryTarget | null) => {
     recoveryRef.current = target;
     setRecovery(target);
+    setOfflineDraft(null);
     setRetryRecovery(0);
     setConnectionStatus("connecting");
     setFailedRecovery(null);
@@ -93,12 +94,15 @@ export function AppNavigator() {
   const recovering = route.name === "home" && !newSession && cachedTarget;
   const matchesSelection = recovering && active?.hostId === recovering.hostId && active.bindingId === recovering.bindingId
     && selected === recovering.sessionId;
-  const liveChat = selected !== null && (!matchesSelection || businessState?.history !== null);
+  const cachedHostScope = recovering ? recent?.getCachedHostScope(recovering.hostId) ?? null : null;
+  const draftText = recoveryDraftText(recovering, cachedHostScope?.registrationEpoch, offlineDraft);
+  // Do not unmount the offline composer while the user is still editing this exact session.
+  const readyWithDraft = matchesSelection && businessState?.history !== null && draftText.length > 0;
+  const liveChat = selected !== null && (!matchesSelection || businessState?.history !== null) && !readyWithDraft;
   const cachedChat = recovering && !liveChat ? recovering : null;
   const cachedRow = cachedHost?.sessionList?.find(row => row.sessionId === cachedChat?.sessionId)
     ?? cachedHost?.sessions.find(row => row.sessionId === cachedChat?.sessionId);
   const cachedWorkspace = cachedHost?.workspaces?.find(row => row.workspaceId === cachedRow?.workspaceId)?.title;
-  const cachedHostScope = cachedChat ? recent?.getCachedHostScope(cachedChat.hostId) ?? null : null;
   const history = cachedChat ? recent?.getHistory(cachedChat.hostId, cachedChat.sessionId, cachedChat.bindingId) ?? null : null;
   const visibleHost = newSession?.scope.hostId ?? cachedChat?.hostId ?? active?.hostId;
   const computerTitle = useSyncExternalStore(platformComputers?.subscribe ?? noComputersSubscription, () => visibleHost
@@ -159,7 +163,7 @@ export function AppNavigator() {
   };
   const recoveryFailed = (matchesSelection && businessState?.historyStatus === "failed")
     || (failedRecovery?.target === cachedChat && failedRecovery.generation === active?.connectionGeneration && failedRecovery.retry === retryRecovery);
-  const cachedChatStatus = recoveryFailed ? "failed" : connectionStatus;
+  const cachedChatStatus = readyWithDraft ? "draft" : recoveryFailed ? "failed" : connectionStatus;
 
   useEffect(() => {
     const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
@@ -303,6 +307,9 @@ export function AppNavigator() {
       <PlatformChatScreen key={`${JSON.stringify(businessState.active)}:${selected}`} business={business} state={businessState}
         sessionId={selected} computerTitle={computerTitle} onBack={closeChat} />}
     {cachedChat && <PlatformCachedChatScreen key={`${cachedChat.bindingId}:${cachedChat.sessionId}`}
+      draftText={draftText} setDraftText={text => {
+        if (recoveryRef.current === cachedChat) setOfflineDraft(text ? { target: cachedChat, epoch: cachedHostScope?.registrationEpoch, text } : null);
+      }}
       sessionId={cachedChat.sessionId} scope={cachedHostScope?.scope ?? null} registrationEpoch={cachedHostScope?.registrationEpoch}
       title={cachedRow?.title || cachedChat.sessionId}
       computer={computerTitle || cachedHost?.displayName || "电脑"} workspace={cachedWorkspace} history={history}

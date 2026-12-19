@@ -23,7 +23,8 @@
  */
 import { BridgeError, decidePlatformPolicyInstall, isRestrictiveControl, parseNasAuthorization, parseNasListResponse, parseNasReport, PLATFORM_NAS_AUTHORIZE_PATH, PLATFORM_NAS_REPORT_PATH, parseControlOperation, parsePlatformSessionInventoryReport, parsePlatformSigned, parseSessionShareAuthorizationRequest, parseSessionShareAuthorizationResponse, PLATFORM_BRIDGE_SESSION_REPORTS_PATH, PLATFORM_ERROR_CODES, PLATFORM_SHARE_AUTHORIZATIONS_PATH, platformCanonicalJson, verifyPlatformSigned, } from "@dsh-mobile/protocol";
 import { PlatformSessionError } from "./platform-session-service.js";
-import { sha256Hex, signPlatformRequest } from "./platform-http.js";
+import { platformRetryAfterMs, sha256Hex, signPlatformRequest } from "./platform-http.js";
+import { ControlStream } from "./platform-control-stream.js";
 function deliveryDigest(delivery) {
     const parsed = delivery.kind === "operation" ? parseControlOperation(delivery.operation) : null;
     const operation = parsed && {
@@ -54,6 +55,9 @@ export function controlAckResultDigest(hostId, delivery, result) {
     }));
 }
 export class PlatformControlClient {
+    stream = new ControlStream();
+    get streamDiagnostics() { return this.stream.diagnostics; }
+    closeStream() { this.stream.close(); }
     hostId;
     transport;
     nasTransport;
@@ -218,18 +222,7 @@ export class PlatformControlClient {
     // ---- poll / ack -----------------------------------------------------------
     /** One poll. `waitMs` is bounded by the caller to the gateway's 25_000 ceiling. */
     async poll(afterCursor, reconcileOperationIds = [], waitMs = 0) {
-        const payload = { afterCursor, reconcileOperationIds, waitMs };
-        const { headers } = await signPlatformRequest(this.transport, this.signer, {
-            method: "GET",
-            path: "/api/v1/bridge/control",
-            payload,
-            identity: this.identity,
-        });
-        const response = await this.transport.send({ method: "GET", path: "/api/v1/bridge/control", headers });
-        if (response.status !== 200) {
-            throw new Error(`control: poll failed (${response.status}) ${response.text}`);
-        }
-        return response.json();
+        return this.stream.poll(this.transport, this.signer, this.identity, afterCursor, reconcileOperationIds, waitMs);
     }
     /** Long-poll convenience: keep polling until a delivery arrives or the budget elapses. */
     async pollUntilDelivery(afterCursor, options = {}) {
@@ -650,15 +643,20 @@ export class PlatformControlClient {
         this.pendingAcks.add(delivery.operationId);
     }
     async postAck(ack) {
+        const signal = AbortSignal.timeout(8_000);
         const { headers, body } = await signPlatformRequest(this.transport, this.signer, {
+            control: true, timeoutMs: 5_000, signal,
             method: "POST",
             path: "/api/v1/bridge/control-acks",
             payload: ack,
             identity: this.identity,
         });
-        const response = await this.transport.send({ method: "POST", path: "/api/v1/bridge/control-acks", headers, body });
+        const response = await this.transport.send({ method: "POST", path: "/api/v1/bridge/control-acks", headers, body,
+            control: true, timeoutMs: 5_000, signal });
         if (response.status !== 200) {
-            throw new Error(`control: ack failed (${response.status}) ${response.text}`);
+            throw Object.assign(new Error(`control: ack failed (${response.status})`), {
+                status: response.status, retryAfterMs: platformRetryAfterMs(response.headers?.['retry-after']),
+            });
         }
         return response.json();
     }

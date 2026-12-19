@@ -62,6 +62,8 @@ export interface NativeSocketEvent {
   /** Stable native error code for `event === "error"` (e.g. `ERR_TLS_PIN_MISMATCH`). */
   errorCode?: string;
   httpStatus?: number;
+  retryAfterMs?: number;
+  authorityRefreshing?: boolean;
   expectedSpkiB64?: string;
   actualSpkiB64?: string;
 }
@@ -309,6 +311,7 @@ export interface DshMobileNativeApi {
   speechStart?(requestId: string): Promise<void>;
   speechStop?(requestId: string): Promise<void>;
   speechCancel?(requestId: string): Promise<void>;
+  getDefaultNetworkStatus?(): { networkAvailable?: boolean; networkBlocked?: boolean };
   /** Phone UI only: bounded local diagnostics, never exposed as model tools. */
   diagnosticsPrepare?(): Promise<unknown>;
   diagnosticsGetSystemFacts?(): Promise<unknown>;
@@ -572,6 +575,7 @@ export interface DshMobileNativeApi {
 }
 
 export type DshMobileNativeEvents = {
+  onDefaultNetworkChanged: () => void;
   onSpeechEvent: (event: SpeechNativeEvent) => void;
   onNotificationAction: (action: NativeNotificationAction) => void;
   onBackgroundState: (snapshot: NativeBackgroundState) => void;

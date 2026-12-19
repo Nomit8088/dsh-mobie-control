@@ -10,7 +10,8 @@ export type PlatformProbeOutcome = "pong" | "rpc" | "timeout" | "closed" | "stal
 
 export type PlatformConnectionDiagnostic =
   | { path: "mobile/v3 connect" | "mobile/v3 attach"; durationMs: number; stages: Partial<Record<PlatformConnectStage | "acquire", number>>;
-      outcome: "connected" | "failed" | "cancelled"; trust?: "reused" | "synced"; code?: string }
+      outcome: "connected" | "failed" | "cancelled"; trust?: "reused" | "synced"; code?: string;
+      retryAfterMs?: number; authorityRefreshing?: boolean; reusedLease?: boolean; recoveryMs?: number; failures?: number }
   | { path: "mobile/v3 foreground probe"; durationMs: number; outcome: PlatformProbeOutcome };
 
 export function platformMonotonicNow(): number {
@@ -23,6 +24,8 @@ export function platformElapsedMs(started: number): number {
 
 export interface PlatformFailureDiagnostics {
   readonly stage?: PlatformConnectStage;
+  readonly retryAfterMs?: number;
+  readonly authorityRefreshing?: boolean;
   readonly status?: number;
   readonly code?: string;
   readonly detail?: string;

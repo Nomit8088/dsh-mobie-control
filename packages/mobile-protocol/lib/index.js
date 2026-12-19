@@ -1,5 +1,6 @@
 /** Shared protocol package: the single source of truth for bridge, gateway and app. */
 export * from "./constants.js";
+export * from "./control-stream.js";
 export * from "./errors.js";
 export * from "./account.js";
 export * from "./util.js";

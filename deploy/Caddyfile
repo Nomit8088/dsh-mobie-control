@@ -6,7 +6,10 @@
 }
 
 {$CETUS_PLATFORM_ORIGIN} {
-	@upgrade header Upgrade *
+	@upgrade {
+		header Upgrade *
+		not path /api/v1/bridge/control-stream
+	}
 	respond @upgrade 404
 	@apk_download {
 		method GET HEAD

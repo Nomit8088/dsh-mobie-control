@@ -40,6 +40,7 @@ function fixture(t, initialService = off) {
     hold(hostId, signal, onClosed) {
       const pending = Promise.withResolvers();
       opens.push({ hostId, signal, close: onClosed,
+        fail: fields => pending.resolve({ ok: false, denied: false, ...fields }),
         ready: () => pending.resolve({ ok: true, identity: { ...identity, hostId, bindingId: hostId, connectionGeneration: opens.length } }),
       });
       return { ready: pending.promise, release() {} };
@@ -49,6 +50,46 @@ function fixture(t, initialService = off) {
   t.after(() => { background.setForeground(false); admission = null; background.invalidate(); });
   return { background, update, requests, opens, observe: state => { system = state; notify(state); } };
 }
+
+test("background respects upgrade delay while pin failures stop independently", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const { background, opens } = fixture(t);
+  background.setForeground(true);
+  await setImmediate();
+  opens[0].fail({ retryAfterMs: 7000 });
+  opens[1].fail({ stop: true });
+  await setImmediate();
+  t.mock.timers.tick(6999);
+  await setImmediate();
+  assert.equal(opens.length, 2);
+  t.mock.timers.tick(1);
+  await setImmediate();
+  assert.deepEqual(opens.map(open => open.hostId), ["A", "B", "A"]);
+  assert.equal(background.getSnapshot().hosts.get("B").status, "restricted");
+});
+
+test("known phone network loss pauses new background holds without retiring a working socket", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const { background, update, opens } = fixture(t);
+  background.setForeground(true);
+  update({ networkOffline: true });
+  await setImmediate();
+  assert.equal(opens.length, 0);
+  update({ networkOffline: false });
+  await setImmediate();
+  opens[0].ready();
+  opens[1].fail({ retryAfterMs: 7000 });
+  await setImmediate();
+  update({ networkOffline: true });
+  await setImmediate();
+  t.mock.timers.tick(8000);
+  await setImmediate();
+  assert.equal(opens.length, 2);
+  assert.equal(opens[0].signal.aborted, false);
+  update({ networkOffline: false });
+  await setImmediate();
+  assert.deepEqual(opens.map(open => open.hostId), ["A", "B", "B"]);
+});
 
 test("starts one service for two ready computers and retains retries while backgrounded", async t => {
   const { background, update, opens, requests, observe } = fixture(t);

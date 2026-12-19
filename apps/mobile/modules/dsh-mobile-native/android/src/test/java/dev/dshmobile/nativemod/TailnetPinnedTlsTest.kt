@@ -187,12 +187,15 @@ class TailnetPinnedTlsTest private constructor(private val certificates: Path) {
   private fun wssHttpRejected(status: Int, expectedCode: String) {
     Harness("wss-http-$status") { socket, _ ->
       val reason = if (status == 503) "Service Unavailable" else "Not Found"
-      socket.outputStream.write("HTTP/1.1 $status $reason\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".toByteArray(Charsets.US_ASCII))
+      val hints = "Retry-After: 7\r\nX-Cetus-Error: authority/refreshing\r\n"
+      socket.outputStream.write("HTTP/1.1 $status $reason\r\n${hints}Connection: close\r\nContent-Length: 0\r\n\r\n".toByteArray(Charsets.US_ASCII))
       socket.outputStream.flush()
     }.use { h ->
       h.transport.openSocket(h.wss, h.tls.pin, 1)
       val error = h.event("error")
       check(error["errorCode"] == expectedCode && error["httpStatus"] == status) { "Expected $expectedCode/$status, got $error" }
+      check(error["retryAfterMs"] == if (status == 503) 7000 else null)
+      check(error["authorityRefreshing"] == (status == 503))
       h.event("close")
       h.tls.done.bounded(); h.proxy.done.bounded()
     }

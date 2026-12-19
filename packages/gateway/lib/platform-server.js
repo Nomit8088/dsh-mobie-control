@@ -7,6 +7,7 @@ import { requireRelease } from "./platform-release-contract.js";
 import { MAX_ARTIFACT_BYTES } from "./updates.js";
 import { PlatformOverlay } from "./platform-overlay.js";
 import { PlatformApi } from "./platform-api.js";
+import { installControlStream } from "./platform-control-stream.js";
 import { PlatformBots } from "./platform-bots.js";
 import { PlatformBotPush } from "./platform-bot-push.js";
 import { PlatformPush } from "./platform-push.js";
@@ -129,6 +130,7 @@ export async function startPlatform(options) {
     const store = new PlatformStore(options);
     const overlay = new PlatformOverlay(store, options.overlayCloud);
     const listeners = [];
+    let stopStreams;
     let releases;
     try {
         const signing = new PlatformSigning(store, options.signingKey);
@@ -222,6 +224,7 @@ export async function startPlatform(options) {
             });
         });
         listener.maxConnections = 256;
+        stopStreams = installControlStream(listener, api, expectedHost);
         listeners.push(listener);
         const port = await listen(listener, options.port, '127.0.0.1');
         let distributionPort;
@@ -268,6 +271,7 @@ export async function startPlatform(options) {
         plannerTimer?.unref();
         let closing;
         return { port, distributionPort, timeouts, close() {
+                stopStreams?.();
                 if (plannerTimer)
                     clearInterval(plannerTimer);
                 closing ??= Promise.all([...listeners.map(stop), push.close(), botPush.close(), overlay.close()]).then(() => {
@@ -282,6 +286,7 @@ export async function startPlatform(options) {
             } };
     }
     catch (error) {
+        stopStreams?.();
         await Promise.all(listeners.map(stop));
         try {
             releases?.close();

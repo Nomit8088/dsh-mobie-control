@@ -1,5 +1,6 @@
 /** Shared protocol package: the single source of truth for bridge, gateway and app. */
 export * from "./constants.ts";
+export * from "./control-stream.ts";
 export * from "./errors.ts";
 export * from "./account.ts";
 export * from "./util.ts";

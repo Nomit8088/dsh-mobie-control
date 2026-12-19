@@ -428,10 +428,10 @@ export class HostSkillLibrary {
     if (!(await this.scanRoot()) || !this.state || !this.massCheck()) return;
     await this.pull();
     if (!(await this.checkRoot()) || !(await this.scanRoot()) || !this.massCheck()) return;
-    await this.reconcile();
+    const settling = await this.reconcile();
     await this.save();
-    const unsettled = Object.values(this.state.skills).some(rec => (rec.status === 'dirty' && rec.observed && !rec.upload) || rec.status === 'missing');
-    if (unsettled || this.fresh.size) this.schedule(this.quiet);
+    // Only local stability checks need a short timer. Offline work waits for the regular scan.
+    if (settling) this.schedule(this.quiet);
   }
 
   private async pull() {
@@ -529,6 +529,7 @@ export class HostSkillLibrary {
   private async reconcile() {
     const state = this.state!;
     const now = this.now();
+    let settling = false;
     for (const rec of Object.values(state.skills)) {
       const scan = this.scanned.get(rec.slug);
       if (rec.status === 'retired' || rec.status === 'adopt-pending') continue;
@@ -536,32 +537,47 @@ export class HostSkillLibrary {
         if (!rec.base || rec.status === 'importing') { rec.status = 'missing'; continue; }
         rec.present = false;
         if (rec.status === 'delete-pending') continue;
-        if (rec.missingSince === undefined) Object.assign(rec, { status: 'missing', missingSince: now, observed: undefined });
-        else if (now - rec.missingSince >= this.quiet) {
+        if (rec.missingSince === undefined) {
+          Object.assign(rec, { status: 'missing', missingSince: now, observed: undefined });
+          settling = true;
+        } else if (now - rec.missingSince >= this.quiet) {
           // Not rebuilt and not reported. The owner confirms (retire) or restores the local folder.
           Object.assign(rec, { status: 'delete-pending', reason: undefined });
           this.options.log('info', 'personal skill library folder deleted locally; waiting for confirmation');
-        }
+        } else settling = true;
         continue;
       }
       rec.present = true;
       rec.missingSince = undefined;
       if (scan.class !== 'ok') continue;
       await this.track(rec, scan, now);
+      if (rec.status === 'dirty' && rec.observed && rec.stableSince !== undefined && now - rec.stableSince < this.quiet) settling = true;
     }
-    for (const [slug, scan] of this.scanned) {
-      if (Object.hasOwn(state.skills, slug) || scan.class !== 'ok') {
+    for (const slug of this.fresh.keys()) {
+      if (this.scanned.get(slug)?.class !== 'ok' || Object.hasOwn(state.skills, slug)) {
         this.fresh.delete(slug);
+        this.waiting.delete(slug);
+      }
+    }
+    const candidates: string[] = [];
+    for (const [slug, scan] of this.scanned) {
+      if (Object.hasOwn(state.skills, slug) || scan.class !== 'ok') continue;
+      const seen = this.fresh.get(slug);
+      if (seen?.tree !== scan.tree) {
+        this.fresh.set(slug, { tree: scan.tree, since: now });
+        settling = true;
         continue;
       }
-      const seen = this.fresh.get(slug);
-      if (seen?.tree !== scan.tree) { this.fresh.set(slug, { tree: scan.tree!, since: now }); continue; }
-      if (now - seen.since < this.quiet) continue;
-      await this.importNew([slug]);
+      if (now - seen.since < this.quiet) settling = true;
+      else candidates.push(slug);
     }
+    if (candidates.length && !this.revoked && this.gateway !== 'offline') await this.importNew(candidates);
+    return settling;
   }
 
   private async track(rec: Rec, scan: { tree: string; files: SkillFileData[]; front: Front }, now: number) {
+    const defer = this.revoked || this.gateway === 'offline';
+    if (defer && (rec.upload || rec.status === 'importing')) return;
     if (rec.upload) return this.send(rec);
     if (rec.status === 'importing') return this.snapshot(rec, scan);
     if (rec.base && scan.tree === rec.base.tree) {
@@ -580,7 +596,7 @@ export class HostSkillLibrary {
       Object.assign(rec, { status: 'dirty', reason: undefined, observed: scan.tree, stableSince: now });
       return;
     }
-    if (now - (rec.stableSince ?? now) < this.quiet) return;
+    if (defer || now - (rec.stableSince ?? now) < this.quiet) return;
     await this.snapshot(rec, scan);
   }
 
@@ -1388,6 +1404,7 @@ export function startHostLibrary(plane: Pick<PlatformPlane, 'skillChannel'>, con
     clearTimeout(timer);
     return library.sync().finally(() => {
       if (stopped) return;
+      clearTimeout(timer);
       timer = setTimeout(run, settings.scanMs ?? 30_000);
       timer.unref();
     });

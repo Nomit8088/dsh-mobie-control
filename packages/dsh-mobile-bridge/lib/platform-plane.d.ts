@@ -101,6 +101,15 @@ export interface PlatformBusinessAvailabilityDiagnostics {
     catalogRevision: number | undefined;
     lastCatalogError: string | undefined;
     lastPollError: string | undefined;
+    controlLoop: {
+        mode: 'off' | 'normal' | 'recovery';
+        inFlight: boolean;
+        consecutiveFailures: number;
+        retryInMs: number | null;
+        lastRoundMs: number | null;
+        lastRecoveryMs: number | null;
+    };
+    stream: PlatformControlClient['streamDiagnostics'];
     phoneBindingsCount: number;
 }
 export interface PlatformPlaneDurabilityReport {
@@ -124,6 +133,7 @@ export declare class PlatformPlane {
     private readonly bridgeVersion;
     private readonly origin_;
     private readonly transport;
+    private readonly ownsTransports;
     private readonly hostSigner;
     private readonly shortRequestTransport;
     private verifiedProvider;
@@ -169,6 +179,14 @@ export declare class PlatformPlane {
     private readonly now;
     private bootSample;
     private controlTimer;
+    private controlWaitMs;
+    private quickPoll;
+    private pollFailures;
+    private retryAt;
+    private wakeAfter;
+    private recoveryStarted;
+    private lastRoundMs;
+    private lastRecoveryMs;
     private refreshTimer;
     private nasReportTimer;
     private polling;
@@ -251,16 +269,13 @@ export declare class PlatformPlane {
     private track;
     /** Bounded wait until every tracked platform round finished. */
     drain(): Promise<void>;
-    /**
-     * Runtime control loop: a bounded long-poll against the real B route
-     * (`GET /api/v1/bridge/control` with `waitMs <= 25_000`) instead of a tight
-     * interval that re-polls with `waitMs: 0`. Each iteration long-polls for a
-     * delivery (or the wait ceiling), applies/ACKs it, then immediately re-polls;
-     * the loop is single-flight and stops on `stop()`.
-     */
+    /** The first round shares the loop's single-flight and shutdown fences. */
     startControlLoop(options?: {
         waitMs?: number;
-    }): void;
+    }): Promise<void>;
+    /** A stale mobile upgrade may shorten network backoff, never a server cooldown or an in-flight round. */
+    wakeControlLoop(): void;
+    private runControlPoll;
     /**
      * Bounded periodic refresh of the signing keyset and the trusted-time anchor.
      *

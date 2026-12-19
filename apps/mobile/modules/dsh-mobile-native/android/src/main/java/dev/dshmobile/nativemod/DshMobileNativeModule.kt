@@ -91,7 +91,9 @@ class DshMobileNativeModule : Module() {
 
   private val documentPicker by lazy { DeviceDocumentPicker(appContext.applicationContext) }
   private val diagnosticExporter by lazy { DiagnosticExporter(appContext.applicationContext) }
-  private val networkStatus by lazy { CetusNetworkStatus(appContext.applicationContext) }
+  private val networkStatus by lazy {
+    CetusNetworkStatus(appContext.applicationContext) { sendEvent("onDefaultNetworkChanged", emptyMap<String, Boolean>()) }
+  }
   private val speechRecognizer by lazy { CetusSpeechRecognizer(appContext.applicationContext) { sendEvent("onSpeechEvent", it) } }
   private fun requestSpeechPermission(complete: (String) -> Unit) {
     try {
@@ -234,7 +236,8 @@ class DshMobileNativeModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("DshMobileNative")
 
-    Events("onSocketEvent", "onPublicWssEvent", "onUpdateDownloadEvent", "onNotificationAction", "onSpeechEvent", "onBackgroundState")
+    Events("onSocketEvent", "onPublicWssEvent", "onUpdateDownloadEvent", "onNotificationAction", "onSpeechEvent", "onBackgroundState", "onDefaultNetworkChanged")
+    Function("getDefaultNetworkStatus") { networkStatus.facts() }
 
     // Synchronous JSI setter retires a queued MAIN effect before it touches the clipboard.
     Function("setPluginCopyOwner") { token: String ->

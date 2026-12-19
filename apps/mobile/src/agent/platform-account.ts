@@ -2397,6 +2397,12 @@ export class PlatformAccountClient {
     return ok(scope);
   }
 
+  /** Only for a verified local lease after a pre-offer rejection. offer() verifies the signature again. */
+  canRetryBusinessLease(lease: BusinessLease, input: { hostId: string; registrationId: string }): boolean {
+    const session = this.getAuthorizedSession();
+    return !!session && this.clock() < lease.expiresAt && this.validateLease(lease, input, session) === null;
+  }
+
   private validateLease(
     lease: BusinessLease,
     input: { hostId: string; registrationId: string },

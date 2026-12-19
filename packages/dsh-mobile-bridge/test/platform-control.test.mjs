@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, randomBytes, sign, verify } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { request as httpRequest } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { WebSocket } from 'ws';
+import { CONTROL_STREAM_PATH, CONTROL_STREAM_VERSION, CONTROL_STREAM_HELLO } from '@dsh-mobile/protocol';
+import { signPlatformRequest } from '../src/platform-http.ts';
 import {
   PLATFORM_REQUIRED_CAPABILITIES, PLATFORM_REPLAY_RETENTION_MS, parseControlOperation, platformCanonicalJson, platformSigningBytes,
 } from '@dsh-mobile/protocol';
@@ -189,6 +192,75 @@ function appHello(hostChallenge, key) {
   return { t: 'platform/hello', proof: { ...unsigned, signature } };
 }
 
+test('negotiated host stream authenticates, reuses, rejects replay and resumes over HTTP', async t => {
+  const key = identityKey();
+  const env = await setup(t);
+  const baseUrl = `http://127.0.0.1:${env.port}`;
+  const transport = createNodePlatformTransport({ baseUrl, origin });
+  const plane = new PlatformPlane({ hostId, hostName: 'Stream Host', hostIdentity: {
+    publicKey: Buffer.from(key.raw, 'base64url'), privateKey: key.privateKey.export({ format: 'der', type: 'pkcs8' }),
+  }, origin, platformId: env.issuer, dataDir: env.dir, dshVersion: 'fixture', bridgeVersion: 'fixture', transport });
+  t.after(async () => { await plane.stop(); transport.close(); });
+  await plane.start({ registerHost: false });
+  await plane.registerHost();
+  const client = plane.control;
+  const first = await client.poll(0);
+  assert.equal(client.streamDiagnostics.negotiated, true);
+  const read = () => client.poll(first.controlCursor, [], 20);
+  await read();
+  assert.equal(client.streamDiagnostics.connected, true, JSON.stringify(client.streamDiagnostics));
+  const socket = client.stream.ws;
+  await read();
+  assert.equal(client.stream.ws, socket);
+  assert.equal(client.streamDiagnostics.fallbacks, 0);
+  const health = '/api/v1/admin/control-health';
+  assert.equal((await env.call(health)).status, 401);
+  await activate(env.call, env.bootstrap().token);
+  const admin = await webLogin(env.call);
+  const stats = expectJson(await env.call(health, { headers: admin.headers }), 200);
+  assert.equal(stats.streams, 1);
+  assert.equal(stats.streamReplies, 2);
+  assert.equal(stats.httpReplies, 1);
+  assert.ok(!JSON.stringify(stats).includes(hostId));
+  const interrupted = client.poll(first.controlCursor, [], 10_000);
+  socket.terminate();
+  assert.deepEqual(await interrupted, first);
+  assert.equal(client.streamDiagnostics.fallbacks, 1);
+  assert.equal(client.streamDiagnostics.connected, false);
+  assert.ok(client.streamDiagnostics.cooldownMs > 0);
+  // A legacy reverse proxy rejects the upgrade. The same round must resume without a long wait.
+  const legacy = createServer((_, res) => res.writeHead(404).end());
+  await new Promise(resolve => legacy.listen(0, '127.0.0.1', resolve));
+  const realURL = transport.baseUrl;
+  client.stream.retryAt = 0;
+  transport.baseUrl = `http://127.0.0.1:${legacy.address().port}`;
+  try { assert.deepEqual(await client.poll(0, [], 25_000), first); }
+  finally { transport.baseUrl = realURL; legacy.close(); }
+  assert.equal(client.streamDiagnostics.lastFailure, 'upgrade');
+  assert.ok(client.streamDiagnostics.cooldownMs > 200_000);
+  const { headers } = await signPlatformRequest(transport, client.signer, {
+    method: 'GET', path: CONTROL_STREAM_PATH, payload: CONTROL_STREAM_HELLO, identity: client.identity,
+  });
+  const upgrade = proof => new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${env.port}${CONTROL_STREAM_PATH}`, CONTROL_STREAM_VERSION,
+      { headers: { Host: host, ...proof }, handshakeTimeout: 2000 });
+    ws.on('error', reject);
+    ws.once('unexpected-response', (_, res) => { res.destroy(); resolve(res.statusCode); ws.terminate(); });
+    ws.once('open', () => resolve(ws));
+  });
+  assert.ok((await upgrade({})) >= 400);
+  assert.ok((await upgrade({ ...headers, Origin: origin })) >= 400);
+  assert.ok((await upgrade({ ...headers, Host: 'wrong.invalid' })) >= 400);
+  const accepted = await upgrade(headers);
+  assert.equal(accepted.readyState, WebSocket.OPEN);
+  assert.equal(await upgrade(headers), 401);
+  const closed = new Promise(resolve => accepted.once('close', resolve));
+  accepted.send(JSON.stringify({ seq: 2, afterCursor: 0, waitMs: 0, reconcileOperationIds: [] }));
+  await closed;
+  client.closeStream();
+  await assert.rejects(() => read(), /abort/i);
+});
+
 test('real bridge control client persists-then-ACKs a signed control op, survives a lost ACK, applies a login revocation, and completes a gateway-issued-lease mobile/v3 handshake', async t => {
   const bridge = identityKey();
   const pin = { hostId, publicKey: bridge.raw };
@@ -213,7 +285,7 @@ test('real bridge control client persists-then-ACKs a signed control op, survive
   const baseTransport = createNodePlatformTransport({ baseUrl: `http://127.0.0.1:${env.port}`, origin });
   let ackFault;
   const transport = {
-    origin,
+    origin, baseUrl: baseTransport.baseUrl,
     async send(req) {
       const fault = req.path === '/api/v1/bridge/control-acks' ? ackFault : undefined;
       if (fault === 'unsent') throw new Error('simulated ACK send failure');
@@ -253,10 +325,13 @@ test('real bridge control client persists-then-ACKs a signed control op, survive
   const approval = expectJson(await post(env.call, '/api/v1/admin/control-operations',
     { type: 'instance.approval.set', payload: { hostId, approved: true }, expectedRevision: 0, operationId: operationId() }, web.headers), 200);
   assert.equal(approval.status, 'applied');
+  await plane.control.poll(0, []);
+  const pendingMode = plane.control.poll(0, [], 12_000);
   const mode = await submit('instance.mode.set', { hostId, mode: 'shared', exclusiveOwnerAccountId: null }, 1);
   assert.equal(mode.status, 'pending_sync');
 
-  const [modeDelivery] = (await plane.control.poll(0, [])).deliveries;
+  const [modeDelivery] = (await pendingMode).deliveries;
+  assert.equal(plane.control.streamDiagnostics.connected, true);
   // The real Gateway commits the ACK; dropping its frozen delivery cannot advance the host cursor.
   ackFault = 'missing-delivery';
   await assert.rejects(() => plane.control.applyAndAck(modeDelivery), /ACK frozen proposal mismatch/);
