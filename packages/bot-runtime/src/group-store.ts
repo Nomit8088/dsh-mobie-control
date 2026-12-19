@@ -64,6 +64,8 @@ export interface GroupUpdatePatch {
 }
 
 export type GroupMessageInput = Omit<BotGroupMessage, "seq" | "messageId" | "createdAt"> & {
+  /** Local provenance only, never serialized on the wire. */
+  readonly toolFree?: boolean;
   readonly messageId?: string;
   readonly createdAt?: number;
 };
@@ -349,6 +351,9 @@ export class BotGroupStore {
       );
       CREATE INDEX IF NOT EXISTS idx_bot_group_messages_chain
         ON bot_group_messages (group_id, chain_id, seq) WHERE chain_id IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS bot_group_plain_replies (
+        message_id TEXT PRIMARY KEY REFERENCES bot_group_messages(message_id) ON DELETE CASCADE
+      );
       CREATE TABLE IF NOT EXISTS bot_group_summaries (
         group_id TEXT PRIMARY KEY REFERENCES bot_groups(group_id) ON DELETE CASCADE,
         through_seq INTEGER NOT NULL CHECK (through_seq >= 1),
@@ -748,7 +753,14 @@ export class BotGroupStore {
     `).get(input.groupId, seq, messageId, input.senderKind, input.senderId, input.senderName, input.senderAvatar ?? null,
       input.chainId ?? null, input.turnId ?? null, input.replyToMessageId ?? null, input.mentions ? JSON.stringify(input.mentions) : null,
       input.text, input.metadata ? JSON.stringify(input.metadata) : null, createdAt) as unknown as RawMessage;
+    if (input.senderKind === "bot" && input.toolFree) {
+      this.#db.prepare("INSERT INTO bot_group_plain_replies VALUES (?)").run(messageId);
+    }
     return mapMessage(row);
+  }
+
+  isPlainReply(messageId: string) {
+    return !!this.#db.prepare("SELECT 1 FROM bot_group_plain_replies WHERE message_id = ?").get(messageId);
   }
 
   appendMessage(input: GroupMessageInput): BotGroupMessage {

@@ -358,6 +358,7 @@ test("single-account group resumes an approved connector write with group contex
       return { ref, data: text };
     } },
     appConnections: {
+      turnVersion: () => "v1",
       status: (_, kind) => kind === "gitlab" ? { id: "gitlab", label: "GitLab", status: "connected" } : undefined,
       listGitlabForTools: () => ({ revision: 7, instances: [{ instanceId: "a".repeat(32), alias: null, host: "gitlab.example.com" }] }),
       async useGitlab(target, request, signal, approval) {
@@ -457,6 +458,7 @@ test("a known DSH receipt survives explicit group cancellation and stays private
     sandbox: {},
     dshDispatch: {
       usable: () => true,
+      turnGrant: () => ({ revision: 1, hosts: [{ hostId, grantEpoch: 1 }] }),
       prepare: async () => target,
       async execute(_actor, request, _target, signal, consumeApproval) {
         signal.throwIfAborted();
@@ -473,7 +475,7 @@ test("a known DSH receipt survives explicit group cancellation and stays private
     const turnId = `dsh_${status}`;
     const events = [];
     for await (const event of engine.sendTurnStream({
-      scope, turnId, requestId: `group/${turnId}`, groupContext: groupContext(), dshSession: { botId, accountId },
+      scope, turnId, requestId: `group/${turnId}`, groupContext: groupContext(), dshSession: { botId, accountId, nodeId, context: { dshDispatch: true } },
       text: "Please ask DSH to update the docs", signal: controller.signal,
       assertAccess: () => controller.signal.throwIfAborted(),
     })) {

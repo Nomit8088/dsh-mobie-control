@@ -22,6 +22,8 @@ export interface GroupUpdatePatch {
     readonly now?: number;
 }
 export type GroupMessageInput = Omit<BotGroupMessage, "seq" | "messageId" | "createdAt"> & {
+    /** Local provenance only, never serialized on the wire. */
+    readonly toolFree?: boolean;
     readonly messageId?: string;
     readonly createdAt?: number;
 };
@@ -146,6 +148,7 @@ export declare class BotGroupStore {
     listChainMessages(groupId: string, chainId: string): BotGroupMessage[];
     private nextMessageSeq;
     private insertMessage;
+    isPlainReply(messageId: string): boolean;
     appendMessage(input: GroupMessageInput): BotGroupMessage;
     private isActiveMember;
     getChain(groupId: string, chainId: string): GroupChainRecord | null;

@@ -26,6 +26,7 @@ export type BotModelResolver = (modelId: string, context: {
 }) => unknown;
 export interface MastraEngineOptions {
     readonly config: BotRuntimeConfig;
+    readonly p2?: BotRuntimeConfig["p2"];
     readonly ledger: BotLedger;
     readonly sandbox: BotSandboxFs;
     readonly admission?: BotAdmissionController;

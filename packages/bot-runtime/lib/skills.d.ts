@@ -22,16 +22,14 @@ export interface PublicSkillRecord {
     readonly content: string;
     readonly updatedAt: number;
 }
-/**
- * Reserved Phase 2 extension point for filtering read-only Skill visibility
- * based on account permissions, node-configured connectors, and future enterprise/vault connectors.
- */
 export interface BotSkillPermissionContext {
     readonly accountId: string;
     readonly botId: string;
     readonly permissions: BotAccountPermissions;
     readonly configuredConnectors?: ReadonlySet<string>;
     readonly isConnectorAuthorized?: (connectorId: string) => boolean;
+    /** Additional live check for model turns, including search and other non-account tools. */
+    readonly turnConnectorAvailable?: (connectorId: string) => boolean;
     /** Shared groups can use node public skills backed only by public web tools. */
     readonly publicOnly?: boolean;
     readonly managedSkillSpaceId?: string;

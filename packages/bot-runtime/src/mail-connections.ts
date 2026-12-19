@@ -97,6 +97,10 @@ export class BotMailConnections {
     return this.#providers.includes(provider);
   }
 
+  turnVersion(actor: BotConnectorActor) {
+    return this.store.get(this.accountKey(actor)).revision;
+  }
+
   isAvailable(session: BotSessionActor, provider: BotMailProvider): boolean {
     return this.isAvailableForActor(session, provider, () => this.assertAccess(session));
   }

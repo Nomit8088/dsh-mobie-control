@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Linking, Pressable, Text, View } from "react-native";
 import type { BotConnectorHint, BotTurnSource } from "@dsh-mobile/protocol";
 import { ChevronDownIcon, ChevronRightIcon, FileIcon, GlobeIcon } from "./icons.tsx";
-import { ActionButton, Hint, text } from "./Primitives.tsx";
+import { ActionButton, text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 const sourceLabels: Record<BotTurnSource["kind"], string> = {
@@ -16,17 +16,16 @@ const sourceLabels: Record<BotTurnSource["kind"], string> = {
   mcp: "自定义 MCP",
 };
 
-export function BotReplySources({ sources, connectorHints, linksEnabled, onManageConnector, onLinkError }: {
+export function BotReplySources({ sources, guide, linksEnabled, onLinkError }: {
   sources?: readonly BotTurnSource[];
-  connectorHints?: readonly BotConnectorHint[];
+  guide?: { connector: BotConnectorHint; label: string; onPress: () => void } | undefined;
   linksEnabled: boolean;
-  onManageConnector?: (connector: BotConnectorHint) => void;
   onLinkError: () => void;
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const [expanded, setExpanded] = useState(false);
-  if (!sources?.length && !connectorHints?.length) return null;
+  if (!sources?.length && !guide) return null;
   return (
     <View style={{ gap: metrics.space.xs }}>
       {sources?.length ? (
@@ -59,15 +58,8 @@ export function BotReplySources({ sources, connectorHints, linksEnabled, onManag
           }) : null}
         </>
       ) : null}
-      {connectorHints?.map(connector => (
-        <View key={connector} style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: metrics.space.sm }}>
-          <Hint>{`本轮无法访问 ${sourceLabels[connector]}。`}</Hint>
-          {onManageConnector ? (
-            <ActionButton label={`检查 ${sourceLabels[connector]} 连接`} size="sm"
-              onPress={() => onManageConnector(connector)} />
-          ) : null}
-        </View>
-      ))}
+      {guide ? <ActionButton label={guide.label === "连接设置" ? guide.label : `${sourceLabels[guide.connector]} · ${guide.label}`}
+        size="sm" onPress={guide.onPress} /> : null}
     </View>
   );
 }

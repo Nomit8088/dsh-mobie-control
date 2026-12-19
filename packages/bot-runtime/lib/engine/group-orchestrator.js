@@ -119,7 +119,8 @@ export class GroupOrchestrator {
             plannedBotIds: live.plannedBotIds, queuedBotIds: live.queue.filter(id => !live.retiredBotIds.has(id)), startedAt: live.record.createdAt,
             ...(turn && !live.abort.signal.aborted && !turn.abort.signal.aborted ? { activeTurn: {
                     ...turn.speaker, text: turn.text,
-                    confirmations: [...turn.confirmations.values()].filter(confirmation => confirmation.expiresAt > this.options.now() && this.options.confirmationVisible(viewer, confirmation)),
+                    confirmations: [...turn.confirmations.values()].filter(confirmation => confirmation.expiresAt > this.options.now() && this.options.confirmationVisible(turn.access.actor, confirmation)
+                        && this.options.confirmationVisible(viewer, confirmation)),
                 } } : {}),
         };
     }
@@ -415,6 +416,7 @@ export class GroupOrchestrator {
                     } } : {}),
             };
             const tools = privacy.privateConnectors ? await this.options.turnTools(access, signal, assertAccess) : {};
+            let toolFree = true;
             assertAccess();
             for await (const event of this.options.engine.sendTurnStream({
                 ...tools, scope: access.actor.scope, groupContext, signal, assertAccess, turnId, requestId: `group/${turnId}`,
@@ -447,10 +449,13 @@ export class GroupOrchestrator {
                         break;
                     }
                     case "tool_progress":
+                        if (event.toolName !== "bot_group_handoff")
+                            toolFree = false;
                         this.emit(live, { t: "bot/group/tool/progress", ...speaker, toolCallId: event.toolCallId, toolName: event.toolName,
                             phase: event.phase, ...(!shared && event.summary ? { summary: event.summary.slice(0, 2048) } : {}), at: event.at });
                         break;
                     case "confirm_request":
+                        toolFree = false;
                         if (shared)
                             throw new BotError("capability/forbidden");
                         turn.confirmations.set(event.confirmation.confirmId, event.confirmation);
@@ -498,7 +503,7 @@ export class GroupOrchestrator {
             const message = terminal.status === "completed" || dshDispatches?.length
                 ? store.appendMessage({ groupId: group.groupId, senderKind: "bot", senderId: access.botId, senderName: access.name,
                     ...(access.avatar ? { senderAvatar: access.avatar } : {}), chainId: live.record.chainId, turnId,
-                    replyToMessageId: live.original.messageId, text, createdAt: terminal.finishedAt,
+                    replyToMessageId: live.original.messageId, text, createdAt: terminal.finishedAt, toolFree,
                     ...(Object.keys(metadata).length ? { metadata } : {}) }) : undefined;
             if (terminal.status === "completed" && handoffBotId && !live.queue.includes(handoffBotId)
                 && live.attempted + live.queue.length < Math.min(live.group.maxChainReplies, this.checkChain(live).maxChainReplies)) {

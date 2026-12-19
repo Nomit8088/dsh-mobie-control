@@ -88,12 +88,13 @@ export function createMailConnectorTools(params: {
   readonly now: () => number;
   readonly readOnlyOnly?: boolean;
 }): BotToolMap {
-  if (params.mail.providers.length === 0) return {};
-  const defaultProvider = params.mail.providers[0]!;
+  const providers = params.mail.providers.filter(provider => params.mail.isAvailable?.(provider) === true);
+  if (!providers.length) return {};
+  const defaultProvider = providers[0]!;
   const id = "bot_mail";
   const readOnly = params.readOnlyOnly === true;
   const readFields = {
-    provider: z.enum(params.mail.providers as [BotMailProvider, ...BotMailProvider[]]).optional(),
+    provider: z.enum(providers).optional().describe(`Defaults to ${defaultProvider}`),
     folder: z.string().min(1).max(128).optional(),
     unreadOnly: z.boolean().optional(),
     limit: z.number().int().min(1).max(20).optional(),
@@ -123,7 +124,6 @@ export function createMailConnectorTools(params: {
           "send (to, subject, body, optional cc/bcc/inReplyTo); create_draft (to, subject, body, optional cc);",
           "mark_read (uid); mark_unread (uid); delete (uid).",
         ]),
-        "Status unavailable means QQ Mail is not connected yet; ask the user to connect QQ Mail in App Connections.",
       ].join(" "),
       inputSchema,
       outputSchema: z.object({
@@ -154,11 +154,13 @@ export function createMailConnectorTools(params: {
         if (params.signal.aborted) throw new BotError("turn/cancelled");
         let outcome = "failed";
         try {
-          if (params.mail.isAvailable && !params.mail.isAvailable(provider)) {
+          if (!providers.includes(provider) || !params.mail.isAvailable?.(provider)) {
             outcome = "unavailable";
             return { status: "unavailable" as const, items: [], truncated: false };
           }
           const result = await params.mail.execute(request, params.signal);
+          if (params.signal.aborted) throw new BotError("turn/cancelled");
+          if (!params.mail.isAvailable?.(provider)) throw new BotError("capability/unavailable");
           outcome = "allowed";
           switch (result.action) {
             case "list_folders":

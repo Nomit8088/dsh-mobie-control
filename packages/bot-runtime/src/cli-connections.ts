@@ -208,6 +208,12 @@ export class BotCliConnections {
       : Boolean(this.options.wecom);
   }
 
+  readonly #changes = new Map<string, number>();
+  turnVersion(session: BotSessionActor, connector: BotCliConnector) {
+    const key = this.accountKey(session, connector);
+    return [this.#changes.get(key), this.#changes.get(JSON.stringify([key, session.botId]))];
+  }
+
   isEnabledForBot(session: BotSessionActor, connector: BotCliConnector): boolean {
     if (!this.isConfigured(connector)) return false;
     const row = this.store.get(this.accountKey(session, connector));
@@ -512,6 +518,7 @@ export class BotCliConnections {
     const disabledBots = row.disabledBots.filter(item => item.botId !== session.botId);
     if (!enabled) disabledBots.push({ botId: session.botId, epoch: session.authEpoch.botGrant });
     this.store.write(key, row, { ...row, revision: row.revision + 1, disabledBots });
+    this.#changes.set(JSON.stringify([key, session.botId]), row.revision + 1);
     return this.view(session, connector);
   }
 
@@ -530,6 +537,7 @@ export class BotCliConnections {
     }
     await rm(dir, { recursive: true, force: true });
     this.store.write(key, row, { ...row, revision: row.revision + 1, connected: false, label: "", disabledBots: [] });
+    this.#changes.set(key, row.revision + 1);
     return null;
   }
 
@@ -563,6 +571,7 @@ export class BotCliConnections {
   private persistConnected(session: BotSessionActor, connector: BotCliConnector, label: string): void {
     const key = this.accountKey(session, connector);
     const row = this.store.get(key);
+    this.#changes.set(key, row.revision + 1);
     this.store.write(key, row, {
       revision: row.revision + 1,
       label,

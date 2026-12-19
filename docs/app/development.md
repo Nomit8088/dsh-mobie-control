@@ -8,6 +8,10 @@
 
 [派发面板](../../apps/mobile/src/ui/codex/BotTaskDispatchPanel.tsx)通过 [store](../../apps/mobile/src/store/bot-task-dispatch.ts)分开处理目标发现、原文修订、授权和发送。检查本人私聊主话题、连接上下文和[协商能力](../shared/protocol.md#受管任务协议)，切换后丢弃过期响应。已有任务走[节点暂存](../../apps/mobile/src/store/bot-task-queue.ts)，重连不触发提交。回环验证见[联合用例](../../tools/bridge-probe/m1-task-e2e.test.mjs)，另需签名 APK 和真机验证。
 
+## 本人私聊连接引导
+
+仅对本人可管理的实时私聊请求，在客户端按现有连接视图显示「去连接」「为此 Bot 启用」或通用设置入口。点击进入设置，授权和启用另行操作。旧节点保留原管理入口。群聊、引用、知识问答、受限空间和历史重放不生成个人引导，不向模型写入卡片或重发原请求。规则覆盖常见中文表达，无法可靠判断时不触发。DSH 专属操作核对发言 Bot 和具体主机。受限空间无匹配版本或可信主机视图时隐藏入口，不自动探测。更新后复跑 `pnpm typecheck:app`、`pnpm test:app`，在独立副本执行 `pnpm --filter @dsh-mobile/mobile export:android`。
+
 ## 环境与入口
 
 推荐 Node.js 24、pnpm 11.7.0。App 使用 Expo 58、React Native 0.88、React 19 和 Zustand 5，Kotlin 通过 Expo Modules 接入。运行原生能力需要 development build 或正式 APK。
@@ -97,7 +101,7 @@ CETUS_GRADLE_MIRROR=https://mirrors.cloud.tencent.com/gradle \
 - [CLI 连接页](../../apps/mobile/src/screens/BotCliConnectionScreen.tsx)通过 [`bot/cli/connection`](../../packages/mobile-protocol/src/bot-cli-connectors.ts) 统一管理节点上的 GitHub（`gh` 设备码 / PAT）、飞书（授权链接 / 二维码）与企业微信（扫码），登录后默认对该账号在当前节点上的全部 Bot 启用，支持单 Bot 开关与账号级断开。
 - [Google 页](../../apps/mobile/src/screens/BotGoogleConnectionScreen.tsx)通过 [`bot/google/connection`](../../packages/mobile-protocol/src/bot-google.ts) 管理节点侧 Google OAuth 读写连接，默认勾选全部三项服务，完成后即连即用并支持实时开关。
 - [QQ 邮箱页](../../apps/mobile/src/screens/BotMailConnectionScreen.tsx)通过 [`bot/mail/connection`](../../packages/mobile-protocol/src/bot-mail.ts) 在账号级验证并管理 QQ 邮箱 IMAP/SMTP 授权码。
-- [精选远程 MCP 预设页](../../apps/mobile/src/screens/BotMcpPresetScreen.tsx)与[自定义 MCP 页](../../apps/mobile/src/screens/BotMcpConnectionScreen.tsx)均通过 [`bot/mcp/connection`](../../packages/mobile-protocol/src/bot-mcp.ts) 管理官方托管预设（Notion / Atlassian / Linear / Vercel / Cloudflare / Sentry / Supabase / Context7 / DeepWiki）与任意远程 HTTPS MCP 服务（OAuth 2.1 浏览器登录 + 前台自动核对、Bearer Token、自定义请求头、无鉴权）及工具发现展示。[节点配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp)
+- [精选远程 MCP 预设页](../../apps/mobile/src/screens/BotMcpPresetScreen.tsx)与[自定义 MCP 页](../../apps/mobile/src/screens/BotMcpConnectionScreen.tsx)均通过 [`bot/mcp/connection`](../../packages/mobile-protocol/src/bot-mcp.ts) 管理官方托管预设（Notion / Atlassian / Linear / Vercel / Cloudflare / Sentry / Supabase / Context7 / DeepWiki）与任意远程 HTTPS MCP 服务（OAuth 2.1 浏览器登录 + 前台自动核对、Bearer Token、自定义请求头、无鉴权）及工具发现展示。聊天可用动作由[节点本地审核规则](../bot/architecture.md#113-自定义远程-mcpoauth-21--bearer--headers)与当轮请求共同确定。目录中发现的工具可能尚未获准用于聊天。[节点配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp)
 - [NAS 文件页](../../apps/mobile/src/screens/PlatformNasScreen.tsx)只在选定实例的 `host/info` 公布 `nas/read/v1` 时进入读取流程。目录及文件请求随原连接、账号和页面代次失效。文件按版本分片读取，复用离线查看器及 Android 保存入口。
 - [通知设置适配器](../../apps/mobile/src/native/notification-settings.ts)复用已安装原生模块读取 Android 应用通知总开关、通道、后台服务和系统限制，页面进入及 App 回到前台时刷新。旧包缺少读数时保留未知，打开通知设置失败时由 React Native 尝试打开应用详情。支持本机试发，以及逐台持久化的后台连接和提醒偏好。[现状表](../shared/feature-matrix.md#当前实现)
 

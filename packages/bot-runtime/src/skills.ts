@@ -62,16 +62,14 @@ export interface PublicSkillRecord {
   readonly updatedAt: number;
 }
 
-/**
- * Reserved Phase 2 extension point for filtering read-only Skill visibility
- * based on account permissions, node-configured connectors, and future enterprise/vault connectors.
- */
 export interface BotSkillPermissionContext {
   readonly accountId: string;
   readonly botId: string;
   readonly permissions: BotAccountPermissions;
   readonly configuredConnectors?: ReadonlySet<string>;
   readonly isConnectorAuthorized?: (connectorId: string) => boolean;
+  /** Additional live check for model turns, including search and other non-account tools. */
+  readonly turnConnectorAvailable?: (connectorId: string) => boolean;
   /** Shared groups can use node public skills backed only by public web tools. */
   readonly publicOnly?: boolean;
   readonly managedSkillSpaceId?: string;
@@ -320,10 +318,9 @@ export function isSkillAuthorizedForScope(
   requiredConnectors: readonly string[],
   ctx: BotSkillPermissionContext,
 ): boolean {
-  if (ctx.publicOnly) {
-    return requiredConnectors.every(req => ctx.permissions.search && (req === "search" || req === "web"));
-  }
   for (const req of requiredConnectors) {
+    if (ctx.publicOnly && req !== "search" && req !== "web") return false;
+    if (ctx.turnConnectorAvailable && !verified(ctx.turnConnectorAvailable, req)) return false;
     if (req === "search" || req === "web") {
       if (!ctx.permissions.search) return false;
       continue;
@@ -341,27 +338,23 @@ export function isSkillAuthorizedForScope(
       continue;
     }
     if (req === "dsh") {
-      if (ctx.permissions.dshDispatch !== true || ctx.isConnectorAuthorized?.(req) !== true) return false;
+      if (ctx.permissions.dshDispatch !== true || !verified(ctx.isConnectorAuthorized, req)) return false;
       continue;
     }
     if (!ctx.permissions.connectors) return false;
     if (req === "cteam" && ctx.permissions.enterpriseConnectors !== true) return false;
-    if (ctx.isConnectorAuthorized) {
-      if (!ctx.isConnectorAuthorized(req)) return false;
-      continue;
-    }
-    if (req === "gitlab" || req === "cteam" || req === "obsidian") return false;
-    if (ctx.configuredConnectors && ctx.configuredConnectors.size > 0) {
-      // Built-in standard connector IDs check node configuration when known.
-      if (
-        (req === "google" || req === "github" || req === "feishu" || req === "wecom" || req === "mail" || req === "qq" || req === "mcp") &&
-        !ctx.configuredConnectors.has(req)
-      ) {
-        return false;
-      }
-    }
+    if (!verified(ctx.isConnectorAuthorized, req)) return false;
   }
   return true;
+}
+
+function verified(check: ((id: string) => boolean) | undefined, id: string): boolean {
+  try {
+    return check?.(id) === true;
+  } catch {
+    // An unavailable connector must not suppress unrelated skills.
+    return false;
+  }
 }
 
 /**

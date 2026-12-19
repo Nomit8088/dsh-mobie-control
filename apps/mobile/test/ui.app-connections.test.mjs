@@ -898,6 +898,33 @@ test("GitHub screen supports device-code login, PAT login, and account-level dis
   } finally { f.dispose(); }
 });
 
+test("T19 opening a Bot's settings only reads, enabling requires another explicit press and preserves other Google grants", async () => {
+  const f = fixture();
+  try {
+    f.setActiveBot(support);
+    f.openSettings(support);
+    const cli = { connector: "feishu", label: "test", revision: 5, state: "connected", enabledForBot: false };
+    const google = { email: "test@example.com", revision: 7, state: "connected", services: ["gmail", "calendar", "drive"], grantedServices: ["drive"] };
+    f.setCliHandler(({ action }) => action === "list" ? { action, connections: [cli] }
+      : { action, connection: { ...cli, enabledForBot: action === "toggle" } });
+    f.setGoogleHandler(({ action, services }) => ({ action, connection: { ...google, grantedServices: services ?? google.grantedServices } }));
+    await f.flush();
+    await f.press("连接应用");
+    await f.press("飞书");
+    assert.ok(f.cliRequests.every(({ input }) => ["list", "view"].includes(input.action)));
+    await f.press("为 支持 Bot 启用飞书");
+    assert.deepEqual(f.cliRequests.at(-1).input, { action: "toggle", revision: 5, connector: "feishu", enabled: true });
+    assert.equal(f.lookup("为 支持 Bot 启用飞书"), undefined);
+    await f.back();
+    await f.press("Gmail");
+    assert.ok(f.googleRequests.every(({ input }) => input.action === "view"));
+    await f.press("为 支持 Bot 启用 Gmail");
+    assert.deepEqual(f.googleRequests.at(-1).input, { action: "grant", revision: 7, services: ["drive", "gmail"] });
+    assert.equal(f.lookup("为 支持 Bot 启用 Gmail"), undefined);
+    assert.deepEqual(f.urls, []);
+  } finally { f.dispose(); }
+});
+
 test("Feishu (including post-init step) and WeCom CLI screens handle URL and QR challenges without Bot labels", async () => {
   const f = fixture();
   try {

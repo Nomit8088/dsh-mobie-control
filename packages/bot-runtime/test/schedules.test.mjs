@@ -643,7 +643,8 @@ describe("M1 MastraEngine schedules, multi-user isolation, asUserTurn, and confi
           expectScheduleActor(actor);
           return { status: actor.permissions().connectors ? "connected" : "unavailable" };
         },
-        listGitlabForTools: () => ({ revision: 1, instances: [] }),
+        turnVersion: () => "v1",
+        listGitlabForTools: () => ({ revision: 1, instances: [{ instanceId: "a".repeat(32), alias: null, host: "gitlab.example" }] }),
         obsidianForTools: () => ({ revision: 1, value: { writePolicy: "enabled" } }),
         useGitlab: (actor, request) => recordRead("gitlab", actor, request, { items: [] }),
         useCteam: (actor, request) => recordRead("cteam", actor, request, { items: [] }),

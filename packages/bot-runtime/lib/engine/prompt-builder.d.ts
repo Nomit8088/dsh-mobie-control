@@ -11,6 +11,8 @@ export interface AgentPromptInput {
     readonly baseSystemPrompt: string;
     /** Layer 2: Persona preset & natural communication guidelines + current timestamp. */
     readonly personaPreset: BotPersonaPreset;
+    readonly answerStyleEnabled?: boolean;
+    readonly stablePrefix?: boolean;
     readonly botDisplayName?: string;
     readonly nowMs: number;
     /** Layer 3: User custom instructions (up to 8,000 chars). */

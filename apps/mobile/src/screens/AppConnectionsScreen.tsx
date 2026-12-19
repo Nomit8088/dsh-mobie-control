@@ -356,6 +356,7 @@ export function AppConnectionsModal({ client, target, initialConnectorId, onClos
         key={pageKey}
         store={botStore ?? null}
         target={resolvedTarget}
+        botName={target?.displayName}
         connector={selectedPage}
         isCurrent={isCurrent}
         clipboard={clipboard}
@@ -369,6 +370,7 @@ export function AppConnectionsModal({ client, target, initialConnectorId, onClos
         key={pageKey}
         store={botStore ?? null}
         target={resolvedTarget}
+        botName={target?.displayName}
         focusService={googleFocusService(selectedPage)}
         isCurrent={isCurrent}
         onClose={closeSubPage}

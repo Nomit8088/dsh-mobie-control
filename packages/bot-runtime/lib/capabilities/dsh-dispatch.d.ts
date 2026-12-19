@@ -15,6 +15,7 @@ export declare function createDshDispatchTools(options: {
     service: BotDshDispatch;
     session: BotSessionActor;
     signal: AbortSignal;
+    hosts?: ReadonlySet<string>;
     consumeApproval: (tool: string, callId: string | undefined, args: unknown, binding: Record<string, unknown>) => void;
     original?: {
         ledger: BotLedger;

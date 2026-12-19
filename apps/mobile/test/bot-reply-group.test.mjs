@@ -6,6 +6,8 @@ import ts from "typescript";
 import { planReply } from "../src/chat/bot-reply-plan.ts";
 import { replyRows } from "../src/chat/bot-reply-view.ts";
 import { createPluginClipboard } from "../src/plugins/clipboard.ts";
+import { canManageConnector } from "../src/store/bot-connector-guide.ts";
+import { scopedDshHosts } from "../src/store/bot-dsh-view.ts";
 import * as markdown from "../src/ui/codex/markdown.ts";
 import { metrics, scaledCodexFonts, codexColors } from "../src/ui/codex/palette.ts";
 import * as mentions from "../src/chat/group-mentions.ts";
@@ -36,6 +38,55 @@ function all(node, type) {
   return [...(node.type === type ? [node] : []), ...all(node.props.children, type)];
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
+test("T19 routed private chat never probes account hosts, including missing and empty space grants", async () => {
+  const body = compile(`${section("const canManageDsh =", "const taskCenterOpen =")} exports.hosts = dshHosts;`);
+  const context = { threadId: "t", registrationId: "r" };
+  let state = null, lists = 0, reads = 0;
+  const hosts = new Set(["host", "other"]);
+  const env = { exports: {}, AbortController, useMemo: f => f(), useState: () => [state, value => { state = value; }], useEffect: f => f(),
+    appForeground: true, active: { context, tasks: { items: [], summaryItems: [] }, messages: [], pendingConfirmations: [], dshAccess: { context, hosts } },
+    botStore: { isCurrentDshConnection: () => true, spaces: { sendTarget() {} }, dshConnection: async () => { lists++; } },
+    spacesSnapshot: { threadRoutes: {}, turnRoutes: {}, items: [] }, detailsOpen: false, taskCenterRequested: false, botId: "A", nodeId: "N", scopedDshHosts,
+    platformAccount: { async listBotSpacePolicies() { reads++; return { ok: true, value: { items: [] } }; } } };
+  const render = () => runInNewContext(body, { ...env });
+  render();
+  assert.equal(lists, 0);
+  env.detailsOpen = true;
+  env.spacesSnapshot.threadRoutes.t = { spaceId: "s" };
+  render();
+  assert.equal(env.exports.hosts, null);
+  env.spacesSnapshot.items.push({ spaceId: "s", revision: 3 });
+  render();
+  await tick();
+  assert.equal(state.hosts.size, 0);
+  assert.equal(reads, 1);
+  assert.equal(lists, 0);
+  env.spacesSnapshot.threadRoutes = {};
+  render();
+  assert.equal(lists, 1);
+});
+
+test("T19 actual chat action only navigates to settings and rechecks account and topic at press time", () => {
+  const request = { connector: "feishu", context: { cliConnectors: { feishu: true } }, messageId: "m", threadId: "T" };
+  const snapshot = { personal: { scope: 7 }, active: { connectorRequest: request, activeThreadId: "T" } };
+  const routes = [];
+  const env = { exports: {}, appForeground: true, ownerScope: 7, request, guide: { request, label: "为此 Bot 启用" },
+    canManageConnector, botStore: { getSnapshot: () => snapshot, spaces: { threadSpace: () => null }, isCurrentCliConnection: () => true },
+    Keyboard: { dismiss() {} }, setChatConnector: route => routes.push(route.initialConnectorId) };
+  runInNewContext(compile(`${section("const connectionGuide =", "const botStatus =")} exports.action = connectionGuide;`), env);
+  const f = fixture();
+  Object.assign(f.env, { connectionGuide: env.exports.action, request });
+  const action = all(f.render("暂时无法读取"), "Sources")[0].props.guide;
+  action.onPress();
+  snapshot.active.activeThreadId = "other";
+  action.onPress();
+  snapshot.active.activeThreadId = "T";
+  snapshot.personal.scope = 8;
+  action.onPress();
+  assert.deepEqual(routes, ["feishu"]);
+  assert.doesNotMatch(read("screens/BotGroupChatScreen"), /connectorHints|onManageConnector|AppConnectionsModal/);
+});
+
 test("旧私聊实际复制回调等待写入，拒绝不报告成功，缺失不暴露动作", async () => {
   const callbacks = compile(`${section("const handleCopyText =", "const isConnected =")} exports.copy = handleCopyText;`);
   const notices = [];
@@ -137,7 +188,8 @@ function fixture(dev = true, scale = 1, scheme = "light") {
     botStore: { spaces: { messageRoute: () => null } }, spacesSnapshot: { threadRoutes: {} },
     avatar: "cat", accessory: "cap", title: "小鲸", bubbleAvatar: "avatar", ChatReveal: "Reveal", BotAvatar: "Avatar",
     messageRunEdges: () => ({ first: true, last: true }), botRunRoles: [], edge: {}, turnFocus: {}, recoveryMessageId: null,
-    threadSuggestion: null, computerRecordByMessageId: new Map(), dshAuthorized: false, offlineReadOnly: false, isConnected: true,
+    threadSuggestion: null, computerRecordByMessageId: new Map(), dshAuthorized: false, dshHosts: new Set(), offlineReadOnly: false, isConnected: true,
+    request: null, connectionGuide: undefined,
     BotReplySources: "Sources", BotMemoryCapsule: "Memory", supportsMemory: true, revoked: false, handleCopyText() {},
     pluginClipboard: { copy: async value => { copied.push(value); } }, showToast: (...args) => notices.push(args),
     fonts: tokens.useCodexFonts(), colors: tokens.useCodexColors(), BotToolCallGroup: "Tools", streamingHasComputerActivity: false,
@@ -254,7 +306,7 @@ test("恢复、电脑预览、获准回执、来源、记忆和交付按原序�
     measurePreviewSource() {}, Keyboard: { dismiss() {} }, handleOpenDeliverable: d => calls.push(d), onOpenDshReceipt: r => calls.push(r) });
   env.computerRecordByMessageId.set("m", { live: true, turnId: "t" });
   const file = { deliverableId: "file", fileName: "a.ts", bytes: 1 };
-  const receipt = { sessionId: "test", hostName: "示例" };
+  const receipt = { sessionId: "test", hostId: "host-1", hostName: "示例" };
   const cards = { deliverables: [file], sources: [{}], memoryEvents: [{}], dshDispatches: [receipt] };
   env.isConnected = false;
   env.offlineReadOnly = true;
@@ -263,6 +315,8 @@ test("恢复、电脑预览、获准回执、来源、记忆和交付按原序�
   assert.deepEqual(all(locked, "Pressable").map(p => p.props.disabled), [true]);
   env.isConnected = env.dshAuthorized = true;
   env.offlineReadOnly = false;
+  assert.equal(all(render("", cards), "Pressable").length, 1);
+  env.dshHosts.add(receipt.hostId);
   const tree = render("", cards);
   const stack = all(tree, "Recovery")[0];
   assert.equal(stack, env.recoveryNotice);

@@ -1353,14 +1353,17 @@ test("Gateway, Bot and Bridge enforce fixed-owner grants, exact fallback approva
   const initial = await client.rpc("bot/dsh/connection", { action: "list" });
   assert.equal(initial.ok, true, JSON.stringify(initial));
   assert.equal(initial.value.botEnabled, false);
-  assert.deepEqual(Object.fromEntries(initial.value.hosts.map(host => [host.hostId, host.online])), { [intended.hostId]: false, [spare.hostId]: true });
+  assert.deepEqual(initial.value.hosts, [], "disabled Bot does not probe any hosts");
   assert.equal(JSON.stringify(initial).includes(privateHost.hostId), false);
   assert.equal(JSON.stringify(initial).includes(spare.botEndpoint), false);
-  assert.equal((await client.rpc("bot/dsh/connection", { action: "toggle", botEnabled: true })).value.botEnabled, true);
+  const enabled = await client.rpc("bot/dsh/connection", { action: "toggle", botEnabled: true });
+  assert.equal(enabled.value.botEnabled, true);
+  assert.deepEqual(Object.fromEntries(enabled.value.hosts.map(host => [host.hostId, host.online])), { [intended.hostId]: false, [spare.hostId]: true });
 
   async function sendTool(requestId, tool, args) {
     requests.push({ tool, args });
-    const sent = await client.rpc("bot/turn/send", { requestId, text: "Check the selected DSH development host." });
+    const text = args.action === "create_and_send" ? "请用普通派发新建 DSH 会话并运行测试" : "请用普通派发继续指定的 DSH 会话";
+    const sent = await client.rpc("bot/turn/send", { requestId, text });
     assert.equal(sent.ok, true, JSON.stringify(sent));
     return sent.value.turnId;
   }

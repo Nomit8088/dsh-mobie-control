@@ -152,7 +152,9 @@ export async function prepareThreadHotContext(params: {
     );
   }
 
-  const existing = space ? threadStore.getSummary(botId, accountId, threadId, { spaceId }) : threadStore.getSummary(botId, accountId, threadId);
+  const stored = space ? threadStore.getSummary(botId, accountId, threadId, { spaceId }) : threadStore.getSummary(botId, accountId, threadId);
+  const authorized = new Set(allMessages.map(m => m.id));
+  const existing = stored?.coveredMessageIds.every(id => authorized.has(id)) ? stored : null;
   const coveredSet = new Set<string>(existing?.coveredMessageIds ?? []);
   const hotMessages = allMessages.filter(m => !coveredSet.has(m.id));
   const hotTokens = hotMessages.reduce((sum, m) => sum + estimateTextTokens(m.text) + 8, 0);

@@ -5,7 +5,7 @@ import {
   BOT_ERROR_CODES, BOT_GROUP_MAX_ATTACHMENTS, BOT_GROUP_MAX_CHAIN_REPLIES, BotError, b64urlEncode, checkBotGroupAttachmentRef, isBotGroupId,
   isBotSharedGroupBotIds, isBotSharedGroupInviteToken, isBotSharedGroupTitle, sameBotSharedGroupScope, BOT_SHARED_GROUP_ANCHOR,
   type BotSharedGroupInvitesResponse, type BotSharedGroupScope, type BotSharedGroupView,
-  parseBotGroupRpcArgs, parseBotGroupRpcResult, parseBotMemoryDeleteResponse, parseBotMemoryUpsertResponse,
+  parseBotDshConnectionView, parseBotGroupRpcArgs, parseBotGroupRpcResult, parseBotMemoryDeleteResponse, parseBotMemoryUpsertResponse,
   type AppBotDirectoryItem, type BotAccessRevokedReason, type BotAttachmentRef, type BotConfirmDecision, type BotDshDispatchReceipt,
   type BotGroupCreateArgs, type BotGroupDetail, type BotGroupMessage, type BotGroupRoutingMode, type BotGroupRpcArgsMap, type BotGroupRpcMethod,
   type BotGroupRpcResultMap, type BotGroupSummary, type BotGroupUpdateArgs, type BotGroupsContext,
@@ -15,7 +15,7 @@ import { platformGenerationMatches } from "../contracts/platform-transport.ts";
 import { encodeBase64 } from "../preview/model.ts";
 import { connectBotSession, supportsGroupSenderName, type BotConnectionHandle } from "../transport/bot-connection.ts";
 import { botCacheOwnerKey, type BotCacheRegistration } from "./bot-cache.ts";
-import { botDshApprovalTarget, isBotDshWriteTool } from "./bot-dsh-view.ts";
+import { botDshApprovalTarget, isBotDshTool, isBotDshWriteTool } from "./bot-dsh-view.ts";
 import { groupMemberGrants, sameGroupGrants } from "./bot-group-cache.ts";
 import { applyGroupFrame, mergeGroupMessages, type GroupChainFrame, type GroupTranscript } from "./bot-group-transcript.ts";
 export type { GroupActiveChain, GroupActiveTurn, GroupToolActivity } from "./bot-group-transcript.ts";
@@ -93,6 +93,7 @@ export interface ActiveBotGroup extends BotGroupTarget, GroupTranscript {
   readonly attachmentPolicy?: GroupAttachmentPolicy | null;
   readonly memoryEnabled?: boolean;
   readonly undoneMemoryEventIds?: readonly string[];
+  readonly dshAccess?: ReadonlyMap<string, { grantEpoch: number; expires: number; hosts: ReadonlySet<string> }>;
 }
 
 export interface BotGroupsSnapshot {
@@ -127,6 +128,7 @@ interface GroupRoute extends BotGroupTarget {
   timer: ReturnType<typeof setTimeout> | null;
   /** Attachment refs committed on the current anchor connection; reset with the socket. */
   uploads: Map<string, BotAttachmentRef>;
+  dshReads: Map<string, AbortController>;
 }
 
 export function groupErrorMessage(error: unknown): string {
@@ -715,7 +717,7 @@ export class BotGroupStore {
     this.dropPendingReply(undefined, target);
     const cached = target.shared ? undefined : this.options.cache.getGroups().find(entry => groupKey(entry.summary.group) === key);
     const route: GroupRoute = { ...target, abort: null, conn: null, anchor: null, cachedPreview: Boolean(cached),
-      reload: 0, revision: 0, frames: null, retry: 0, timer: null, uploads: new Map() };
+      reload: 0, revision: 0, frames: null, retry: 0, timer: null, uploads: new Map(), dshReads: new Map() };
     this.route = route;
     this.publish({ active: {
       ...target, contentGeneration: route.revision, state: "connecting",
@@ -750,6 +752,8 @@ export class BotGroupStore {
 
   private closeRouteSocket(route: GroupRoute): void {
     route.reload++;
+    for (const read of route.dshReads.values()) read.abort();
+    route.dshReads.clear();
     if (route.timer) clearTimeout(route.timer);
     route.timer = null;
     route.frames = null;
@@ -933,10 +937,12 @@ export class BotGroupStore {
 
   private async hydrate(route: GroupRoute, conn: BotConnectionHandle): Promise<void> {
     const sequence = ++route.reload;
+    for (const read of route.dshReads.values()) read.abort();
+    route.dshReads.clear();
     const current = () => this.route === route && route.conn === conn && sequence === route.reload;
     const { groupId } = route;
     if (route.shared) route.frames = [];
-    this.updateActive({ state: "connecting", loadingHistory: false, error: null,
+    this.updateActive({ state: "connecting", loadingHistory: false, error: null, dshAccess: new Map(),
       ...(route.shared ? { messages: [], chain: null, cursor: null, nextCursor: null, summary: null, notice: null } : {}) });
     try {
       const detail = this.checkSummary(route.nodeId, await this.rpc(conn, "bot/group/get", { groupId }), groupId, route.shared);
@@ -957,6 +963,7 @@ export class BotGroupStore {
         messages: page.items, nextCursor: page.nextCursor, pending: chain && pending?.requestId === chain.requestId ? null : pending ?? null });
       for (const frame of frames ?? []) this.applyFrame(frame, false);
       this.updateActive({ state: "online" });
+      this.refreshDshSpeakers();
       route.retry = 0;
       route.cachedPreview = false;
       this.rememberTranscript();
@@ -1082,6 +1089,13 @@ export class BotGroupStore {
       }
     }
     this.updateActive({ ...next, pending, notice });
+    if (frame.t === "bot/group/confirm/request" && isBotDshWriteTool(frame.confirmation.toolName)) {
+      this.invalidateDshSpeaker(active.nodeId, frame.speakerBotId);
+    }
+    if (persist && (next.messages !== active.messages || frame.t === "bot/group/confirm/request"
+      || (frame.t === "bot/group/tool/progress" && isBotDshTool(frame.toolName)))) {
+      this.refreshDshSpeakers();
+    }
     if (persist && (next.messages !== active.messages || frame.t === "bot/group/chain/terminal")) this.rememberTranscript();
   }
 
@@ -1104,6 +1118,7 @@ export class BotGroupStore {
       if (!current()) return;
       if (page.groupId !== target.groupId) throw new BotError("protocol/bad-frame");
       this.updateActive({ messages: mergeGroupMessages(page.items, this.snapshot.active!.messages), nextCursor: page.nextCursor });
+      this.refreshDshSpeakers();
     } catch (error) {
       if (current()) this.updateActive({ error: groupErrorMessage(error) });
     } finally {
@@ -1177,8 +1192,8 @@ export class BotGroupStore {
     const turn = chain?.activeTurn;
     const confirmation = turn?.confirmations.find(item => item.confirmId === confirmId);
     if (!chain || !turn || !confirmation || active.confirming || confirmation.expiresAt <= (this.options.now?.() ?? Date.now())) return;
-    if (isBotDshWriteTool(confirmation.toolName) && (!this.hasDsh(conn)
-      || (decision.approved && (decision.grantScope === "turn" || !botDshApprovalTarget(confirmation))))) throw new BotError("permission/denied");
+    if (isBotDshWriteTool(confirmation.toolName) && (!this.canShowDshActivity(target, botDshApprovalTarget(confirmation)?.hostId ?? "")
+      || (decision.approved && decision.grantScope === "turn"))) throw new BotError("permission/denied");
     this.updateActive({ confirming: confirmId, error: null });
     try {
       await this.rpc(conn, "bot/group/confirm/respond", { groupId: target.groupId, chainId: chain.chainId, speakerBotId: turn.speakerBotId,
@@ -1194,21 +1209,78 @@ export class BotGroupStore {
 
   private hasDsh(conn: BotConnectionHandle): boolean {
     return conn.context.dshDispatch === true && conn.context.negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH)
+      && Math.min(conn.context.policyExpiresAt, conn.context.leaseExpiresAt) > (this.options.now?.() ?? Date.now())
       && platformGenerationMatches(conn.generation, this.options.account.currentGeneration());
   }
 
-  /** Whether the current personal-group connection may show DSH tool activity, matching the single-chat filter. */
-  canShowDshActivity(target: BotGroupTarget): boolean {
+  invalidateDshSpeaker(nodeId: string, botId: string): void {
+    if (!this.route || this.route.shared || this.route.nodeId !== nodeId) return;
+    this.route.dshReads.get(botId)?.abort();
+    this.route.dshReads.delete(botId);
+    const dshAccess = new Map(this.snapshot.active?.dshAccess);
+    if (dshAccess.delete(botId)) this.updateActive({ dshAccess });
+  }
+
+  private refreshDshSpeakers(): void {
+    const route = this.route;
+    const active = this.snapshot.active;
+    if (!route?.conn || route.shared || active?.state !== "online" || !this.hasDsh(route.conn)) return;
+    const turn = active.chain?.activeTurn;
+    const speakers = new Set(active.messages.filter(m => m.senderKind === "bot" && m.metadata?.dshDispatches?.length).map(m => m.senderId));
+    if (turn?.confirmations.some(c => isBotDshTool(c.toolName)) || turn?.tools?.some(t => isBotDshTool(t.toolName))) speakers.add(turn.speakerBotId);
+    for (const botId of speakers) {
+      if (route.dshReads.has(botId) || this.speakerHosts(route, botId)) continue;
+      const speaker = this.anchors().find(a => a.nodeId === route.nodeId && a.botId === botId);
+      if (speaker && active.summary?.members.some(m => m.botId === botId && m.ready && m.status === "active")) {
+        void this.readDshSpeaker(route, route.conn, speaker);
+      }
+    }
+  }
+
+  // The group socket belongs to the anchor. Its Bot switch cannot authorize a different speaker.
+  private async readDshSpeaker(route: GroupRoute, anchor: BotConnectionHandle, speaker: GroupAnchor): Promise<void> {
+    const read = new AbortController();
+    const reload = route.reload;
+    const { botId, grantEpoch } = speaker;
+    route.dshReads.set(botId, read);
+    let conn: BotConnectionHandle | undefined;
+    try {
+      conn = anchor.context.botId === botId ? anchor : await this.dial(speaker, read.signal, () => {});
+      if (!this.hasDsh(conn) || conn.context.botId !== botId) return;
+      const result = parseBotDshConnectionView(await conn.rpc("bot/dsh/connection", { action: "list" }, { signal: read.signal }));
+      if (!result || !conn.isOpen() || !this.hasDsh(conn) || read.signal.aborted || this.route !== route || route.conn !== anchor || route.reload !== reload) return;
+      const dshAccess = new Map(this.snapshot.active?.dshAccess);
+      dshAccess.set(botId, { grantEpoch, expires: Math.min(conn.context.leaseExpiresAt, conn.context.policyExpiresAt),
+        hosts: new Set(result.botEnabled ? result.hosts.map(h => h.hostId) : []) });
+      this.updateActive({ dshAccess });
+    } catch { /* Keep the original approval in the transcript, with no action until verified. */ }
+    finally {
+      if (conn && conn !== anchor) conn.close(1000, "speaker-view-complete");
+      if (route.dshReads.get(botId) === read) route.dshReads.delete(botId);
+    }
+  }
+
+  private speakerHosts(target: BotGroupTarget, botId: string) {
     const conn = this.route?.conn;
     const active = this.snapshot.active;
-    return Boolean(conn?.isOpen() && active?.state === "online" && !active.shared && sameTarget(active, target) && this.hasDsh(conn));
+    const access = active?.dshAccess?.get(botId);
+    if (!conn?.isOpen() || !active || active.state !== "online" || active.shared || !sameTarget(active, target) || !this.hasDsh(conn)
+      || !access || access.expires <= (this.options.now?.() ?? Date.now())
+      || !this.anchors().some(a => a.botId === botId && a.nodeId === target.nodeId && a.grantEpoch === access.grantEpoch)) return null;
+    return access.hosts;
+  }
+
+  canShowDshActivity(target: BotGroupTarget, hostId?: string): boolean {
+    const turn = this.snapshot.active?.chain?.activeTurn;
+    const hosts = turn && this.speakerHosts(target, turn.speakerBotId);
+    return hostId === undefined ? !!hosts?.size : hosts?.has(hostId) === true;
   }
 
   dshReceiptContext(target: BotGroupTarget, receipt: BotDshDispatchReceipt): BotConnectionHandle | null {
     const conn = this.route?.conn;
     const active = this.snapshot.active;
-    return conn?.isOpen() && active?.state === "online" && !active.shared && sameTarget(active, target) && this.hasDsh(conn)
-      && active.messages.some(message => message.metadata?.dshDispatches?.includes(receipt)) ? conn : null;
+    const message = active?.messages.find(m => m.senderKind === "bot" && m.metadata?.dshDispatches?.includes(receipt));
+    return conn && message && this.speakerHosts(target, message.senderId)?.has(receipt.hostId) ? conn : null;
   }
 
   async update(target: BotGroupTarget, patch: BotGroupUpdateArgs): Promise<BotGroupDetail> {

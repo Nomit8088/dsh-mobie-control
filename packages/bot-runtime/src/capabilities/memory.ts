@@ -13,10 +13,11 @@ import {
   type BotMemoryChangeEvent,
 } from "@dsh-mobile/protocol";
 import type { BotMemoryStore, MemoryUpsertResult } from "../memory-store.ts";
+import { createContextAccess, type ContextAccess } from "../engine/context-access.ts";
 import { GLOBAL_MEMORY_CATEGORIES, isExplicitGlobalRequest, type BotSpaceMemory, type SpaceMemoryView } from "../space-memory.ts";
 import type { SpaceRoute } from "../space-scope.ts";
 import type { BotSkillManager, BotSkillPermissionContext } from "../skills.ts";
-import type { BotThreadStore } from "../thread-store.ts";
+import type { BotThreadStore, ThreadHistorySearchHit } from "../thread-store.ts";
 import type { BotActorScope } from "../types.ts";
 import type { BotToolMap } from "./registry.ts";
 
@@ -52,11 +53,33 @@ function summarizeChange(prefix: string, content: string): string {
   return `${prefix}：${clipped}`;
 }
 
+function historyMatches(hits: ThreadHistorySearchHit[], access: ContextAccess, query: string, limit = 8) {
+  return hits.filter(access.history).slice(0, limit).map(({ messageId, threadId, role, createdAt, content }) => {
+    // Keep the matched wording even when the decision was near the end of a long post.
+    let excerpt = content;
+    if (content.length > 600) {
+      const index = content.toLowerCase().indexOf(query.trim().toLowerCase());
+      const start = Math.max(0, Math.min(index - 170, content.length - 598));
+      const end = start + 598;
+      excerpt = (start ? "…" : "") + content.slice(start, end).replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/g, "") + (end < content.length ? "…" : "");
+    }
+    return { messageId, threadId, role, excerpt, createdAt };
+  });
+}
+
+function savedMemoryProjection(result: MemoryUpsertResult, access: ContextAccess) {
+  if (!result.previous || access.memory(result.previous)) return result.item;
+  // Upsert can reuse an earlier slot's key and tags even when the caller never supplied them.
+  const { key: _key, tags: _tags, ...item } = result.item;
+  return { ...item, tags: [] };
+}
+
 export interface CreateMemoryAndSkillToolsOptions {
   readonly scope: BotActorScope;
   readonly threadId: string;
   readonly memoryStore?: BotMemoryStore;
   readonly threadStore?: BotThreadStore;
+  readonly contextAccess?: ContextAccess;
   readonly skillManager?: BotSkillManager;
   readonly skillPermissionContext?: BotSkillPermissionContext;
   readonly disabledSkillIds?: readonly string[];
@@ -111,7 +134,8 @@ export function createPersonalAgentTools(options: CreateMemoryAndSkillToolsOptio
   } = options;
 
   const tools: BotToolMap = {};
-  if (space) Object.assign(tools, createSpaceMemoryTools(options, space));
+  const access = options.contextAccess ?? createContextAccess([], threadId, space && { memory: space.memory, accountId: scope.accountId });
+  if (space) Object.assign(tools, createSpaceMemoryTools(options, space, access));
   if (memoryStore && !space) {
     tools.bot_memory_search = createTool({
       id: "bot_memory_search",
@@ -138,7 +162,7 @@ export function createPersonalAgentTools(options: CreateMemoryAndSkillToolsOptio
           limit: input.limit ?? 10,
           includeAccountScope: inheritAccountMemory,
         });
-        return { items };
+        return { items: items.filter(access.memory) };
       },
     });
   }
@@ -160,17 +184,9 @@ export function createPersonalAgentTools(options: CreateMemoryAndSkillToolsOptio
           accountId: scope.accountId,
           query: input.query,
           threadId: input.currentThreadOnly === false ? undefined : threadId,
-          limit: input.limit ?? 8,
+          limit: 25,
         });
-        return {
-          matches: hits.map(h => ({
-            messageId: h.messageId,
-            threadId: h.threadId,
-            role: h.role,
-            excerpt: h.content.length > 600 ? `${h.content.slice(0, 599)}…` : h.content,
-            createdAt: h.createdAt,
-          })),
-        };
+        return { matches: historyMatches(hits, access, input.query, input.limit) };
       },
     });
   }
@@ -224,7 +240,7 @@ export function createPersonalAgentTools(options: CreateMemoryAndSkillToolsOptio
               : {}),
             at: now(),
           });
-          return { saved: true, created: res.created, item: res.item };
+          return { saved: true, created: res.created, item: savedMemoryProjection(res, access) };
         } catch (error) {
           if (error instanceof BotError) {
             return { error: true, code: error.code, message: error.message };
@@ -290,7 +306,7 @@ export function createPersonalAgentTools(options: CreateMemoryAndSkillToolsOptio
               : {}),
             at: now(),
           });
-          return { updated: true, item: res.item };
+          return { updated: true, item: savedMemoryProjection(res, access) };
         } catch (error) {
           if (error instanceof BotError) {
             return { error: true, code: error.code, message: error.message };
@@ -387,7 +403,7 @@ function toolError(error: unknown): { error: true; code: string; message: string
  * model cannot name a space or an account. Each tool re-checks the grant before reading or writing
  * and again before returning, so a revoke, logout or policy change mid-call returns nothing.
  */
-function createSpaceMemoryTools(options: CreateMemoryAndSkillToolsOptions, space: PersonalAgentSpaceContext): BotToolMap {
+function createSpaceMemoryTools(options: CreateMemoryAndSkillToolsOptions, space: PersonalAgentSpaceContext, access: ContextAccess): BotToolMap {
   const { scope, threadId, threadStore, memoryEnabled, inheritAccountMemory, maxAccountMemories, maxBotMemories,
     unattended, eventCollector, now } = options;
   const { route, memory } = space;
@@ -432,7 +448,7 @@ function createSpaceMemoryTools(options: CreateMemoryAndSkillToolsOptions, space
         return { items: [], note: "Account memory inheritance is disabled for this Bot." };
       }
       check();
-      const items = memory.search(view, input.query, { scope: requestedScope, category: input.category, limit: input.limit ?? 10 });
+      const items = memory.search(view, input.query, { scope: requestedScope, category: input.category, limit: input.limit ?? 10 }).filter(access.memory);
       check();
       return { items };
     },
@@ -459,19 +475,12 @@ function createSpaceMemoryTools(options: CreateMemoryAndSkillToolsOptions, space
           accountId: scope.accountId,
           query: input.query,
           threadId: wholeSpace ? undefined : contextId,
-          limit: input.limit ?? 8,
+          limit: 25,
           space: wholeSpace ? { spaceId: route.spaceId } : { spaceId: route.spaceId, contextId },
         });
+        const matches = historyMatches(hits, access, input.query, input.limit);
         check();
-        return {
-          matches: hits.map(h => ({
-            messageId: h.messageId,
-            threadId: h.threadId,
-            role: h.role,
-            excerpt: h.content.length > 600 ? `${h.content.slice(0, 599)}…` : h.content,
-            createdAt: h.createdAt,
-          })),
-        };
+        return { matches };
       },
     });
   }
@@ -524,7 +533,7 @@ function createSpaceMemoryTools(options: CreateMemoryAndSkillToolsOptions, space
           : memory.saveSpace(view, { ...fields, source: "tool", actor: "ai", maxPerScope: maxBotMemories, now: now() });
         recordChange(res.created ? "created" : "updated", evidence ? "account" : "bot", res);
         check();
-        return { saved: true, created: res.created, item: res.item, ...(evidence ? { level: "global", note: globalNote } : {}) };
+        return { saved: true, created: res.created, item: savedMemoryProjection(res, access), ...(evidence ? { level: "global", note: globalNote } : {}) };
       } catch (error) {
         return toolError(error);
       }
@@ -569,7 +578,7 @@ function createSpaceMemoryTools(options: CreateMemoryAndSkillToolsOptions, space
         }
         recordChange("updated", input.scope, res);
         check();
-        return { updated: true, item: res.item, ...(level === "global" ? { level: "global", note: globalNote } : {}) };
+        return { updated: true, item: savedMemoryProjection(res, access), ...(level === "global" ? { level: "global", note: globalNote } : {}) };
       } catch (error) {
         return toolError(error);
       }

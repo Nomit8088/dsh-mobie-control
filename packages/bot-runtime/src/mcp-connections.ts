@@ -23,6 +23,7 @@ import {
 import type { BotSessionActor } from "./admission.ts";
 import { resolveAndValidateEgressTarget, type EgressDnsResolver } from "./capabilities/egress-proxy.ts";
 import type { BotToolMap } from "./capabilities/registry.ts";
+import type { McpActionPolicy, McpToolBinding } from "./config.ts";
 import type { BotLedger } from "./ledger.ts";
 import type { BotMcpStore, McpAccountRow } from "./mcp-store.ts";
 
@@ -34,7 +35,7 @@ const MCP_MAX_RESULT_BYTES = 32 * 1024;
 const OAUTH_HTTP_TIMEOUT_MS = 12_000;
 const MAX_OAUTH_JSON_BYTES = 64 * 1024;
 
-export interface BotMcpOptions {
+export interface BotMcpOptions extends McpActionPolicy {
   readonly encryptionKey: Uint8Array;
   readonly publicOrigin?: string;
   readonly maxServers?: number;
@@ -66,7 +67,9 @@ interface StoredMcpServer {
   readonly name: string;
   readonly url: string;
   readonly authMode: BotMcpAuthMode;
+  /** Account configuration revision. Legacy rows have no Bot-specific overrides. */
   readonly revision: number;
+  readonly botRevisions?: readonly { readonly botId: string; readonly revision: number }[];
   readonly accountEpoch: number;
   readonly nodeEpoch: number;
   readonly state: BotMcpConnectionState;
@@ -77,6 +80,16 @@ interface StoredMcpServer {
   readonly toolCount: number | null;
   readonly toolNames?: readonly string[];
   readonly lastError?: string;
+}
+
+function botRevision(server: StoredMcpServer, session: BotSessionActor): number {
+  return server.botRevisions?.find(entry => entry.botId === session.botId)?.revision ?? server.revision;
+}
+
+// A shared change must invalidate even the Bot with the most local toggles.
+function nextAccountRevision(server: StoredMcpServer) {
+  const latest = server.botRevisions?.reduce((max, entry) => Math.max(max, entry.revision), server.revision);
+  return { revision: (latest ?? server.revision) + 1, botRevisions: undefined };
 }
 
 interface McpOAuthAttempt {
@@ -107,9 +120,38 @@ interface OAuthDiscoveryMetadata {
   readonly resource: string;
 }
 
+export interface UserMcpServerSummary {
+  readonly readable?: boolean;
+  readonly writeCommands?: readonly string[];
+  readonly serverId: string;
+  readonly revision: number;
+  readonly name: string;
+  readonly requirement: string;
+  readonly toolNames?: readonly string[];
+}
+
 export interface LoadedUserMcpTools {
   readonly tools: BotToolMap;
+  readonly actions?: Readonly<Record<string, { readonly serverId: string; readonly kind: "read" | "write"; readonly command?: string }>>;
+  readonly serverIds?: readonly string[];
+  readonly toolServerIds?: Readonly<Record<string, string>>;
   disconnect(): Promise<void>;
+}
+
+// Only reviewed flat parameters can cross the model boundary. Fail closed on
+// schema drift, including a new optional selector or a server-provided default.
+function reviewedSchema(schema: unknown, fields: readonly string[]) {
+  const standard = (schema as any)?.["~standard"];
+  const json = standard?.jsonSchema?.input?.({ target: "draft-07" });
+  if (json?.type !== "object" || !Array.isArray(fields) || new Set(fields).size !== fields.length
+    || Object.keys(json.properties ?? {}).length !== fields.length
+    || Object.keys(json).some(k => !["$schema", "title", "description", "type", "properties", "required", "additionalProperties"].includes(k))) return;
+  for (const key of fields) {
+    const property = json.properties?.[key];
+    if (!/^[a-z][\w-]*$/iu.test(key) || /^(?:action|operation|method|mode|command|constructor|prototype)$/iu.test(key)
+      || property?.type !== "string" || "default" in property) return;
+  }
+  return z.strictObject(Object.fromEntries(fields.map(key => [key, z.string()])));
 }
 
 const digest = (value: string) => createHash("sha256").update(value).digest("base64url");
@@ -121,7 +163,7 @@ function sanitizeError(value: unknown, fallback: string): string {
 }
 
 function slugify(value: string): string {
-  const slug = value.toLowerCase().replace(/[^a-z0-9]+/gu, "_").replace(/^_+|_+$/gu, "").slice(0, 24);
+  const slug = value.toLowerCase().replace(/[^a-z0-9]+/gu, "-").replace(/^-+|-+$/gu, "").slice(0, 24);
   return slug || "server";
 }
 
@@ -276,12 +318,12 @@ export class BotMcpConnections {
       this.checkAttempt(attempt);
       const loaded = this.loadServers(attempt.accountKey);
       const existing = loaded.servers.find(item => item.serverId === attempt.serverId);
-      if (!existing || existing.revision !== attempt.expectedServerRevision) {
+      if (!existing || botRevision(existing, attempt.session) !== attempt.expectedServerRevision) {
         throw new BotError("mcp/connection-conflict");
       }
       const updated: StoredMcpServer = {
         ...existing,
-        revision: existing.revision + 1,
+        ...nextAccountRevision(existing),
         accountEpoch: attempt.session.authEpoch.account,
         nodeEpoch: attempt.session.authEpoch.node,
         state: "ready",
@@ -306,30 +348,67 @@ export class BotMcpConnections {
     }
   }
 
+  /** Local index only. No credentials, URLs or remote discovery. */
+  listServersForTurn(session: BotSessionActor): readonly UserMcpServerSummary[] {
+    this.assertAccess(session);
+    return this.loadServers(this.accountKey(session)).servers
+      .filter(server => this.isServerEnabledForTurn(server, session))
+      .map(server => ({
+        serverId: server.serverId, revision: botRevision(server, session), name: server.name, toolNames: server.toolNames,
+        readable: this.options.readOnlyTools?.some(rule => rule.serverId === server.serverId && rule.url === server.url) ?? false,
+        writeCommands: this.options.writeTools?.filter(rule => rule.serverId === server.serverId && rule.url === server.url).map(rule => rule.command) ?? [],
+        // Skill dependency IDs are lowercase, unlike opaque MCP server IDs.
+        requirement: `mcp:${server.serverId.toLowerCase()}`,
+      }));
+  }
+
+  isSkillDependencyAvailable(session: BotSessionActor, id: string): boolean {
+    try {
+      const servers = this.listServersForTurn(session);
+      return id === "mcp" ? servers.length > 0 : servers.filter(s => s.requirement === id).length === 1;
+    } catch {
+      return false;
+    }
+  }
+
   async loadToolsForTurn(
     session: BotSessionActor,
     ledger: BotLedger,
     signal: AbortSignal,
+    serverIds?: readonly string[],
   ): Promise<LoadedUserMcpTools> {
+    this.assertAccess(session);
     const key = this.accountKey(session);
-    const activeServers = this.loadServers(key).servers.filter(server => this.isServerEnabledForTurn(server, session));
-    if (activeServers.length === 0) {
-      return { tools: {}, disconnect: async () => {} };
-    }
+    const servers = this.loadServers(key).servers;
+    const activeServers = servers.filter(server => (!serverIds || serverIds.includes(server.serverId))
+      && this.isServerEnabledForTurn(server, session));
 
     const clients: MCPClient[] = [];
     const tools: BotToolMap = {};
+    const toolServerIds: Record<string, string> = {};
+    const actions: Record<string, NonNullable<LoadedUserMcpTools["actions"]>[string]> = {};
+    const discovered = new Map<string, number>();
 
     await Promise.all(activeServers.map(async (server, index) => {
       try {
+        const revision = botRevision(server, session);
+        const assertCurrent = () => {
+          if (signal.aborted) throw new BotError("turn/cancelled");
+          this.assertAccess(session);
+          const current = this.loadServers(key).servers.find(s => s.serverId === server.serverId);
+          if (!current || botRevision(current, session) !== revision || !this.isServerEnabledForTurn(current, session)) {
+            throw new BotError("permission/denied");
+          }
+        };
         signal.throwIfAborted();
         const headers = await this.resolveAuthHeaders(session, key, server, signal);
         if (!headers) return;
-        const customFetch = this.makeServerFetch(headers);
+        assertCurrent();
+        const customFetch = this.makeServerFetch(headers, assertCurrent);
         const client = new MCPClient({
           id: `bot-user-mcp-${session.botId}-${index}-${randomUUID()}`,
           servers: {
-            [slugify(server.name)]: {
+            remote: {
               url: new URL(server.url),
               timeout: MCP_TOOL_TIMEOUT_MS,
               fetch: customFetch,
@@ -340,28 +419,44 @@ export class BotMcpConnections {
         });
         clients.push(client);
         const rawTools = await client.listTools();
-        signal.throwIfAborted();
+        assertCurrent();
 
-        const prefix = `mcp_${slugify(server.name)}`;
+        // Keep the namespace stable across selection order and concurrent discovery.
+        const slug = slugify(server.name);
+        const duplicate = servers.some(s => s.serverId !== server.serverId && slugify(s.name) === slug);
+        const prefix = duplicate ? `mcp_${slug}--${createHash("sha256").update(server.serverId).digest("hex").slice(0, 12)}` : `mcp_${slug}`;
         for (const [toolKey, rawTool] of Object.entries(rawTools)) {
           const origExecute = rawTool.execute;
           if (!origExecute) continue;
-          const shortName = toolKey.includes("_") ? toolKey.slice(toolKey.indexOf("_") + 1) : toolKey;
-          const safeShort = shortName.replace(/[^A-Za-z0-9_-]+/gu, "_").slice(0, 64) || "tool";
-          let registeredName = `${prefix}_${safeShort}`;
-          if (tools[registeredName]) registeredName = `${prefix}_${index}_${safeShort}`;
+          const shortName = toolKey.replace(/^remote_/u, "");
+          const safeShort = shortName.replace(/[^A-Za-z0-9_-]+/gu, "_") || "tool";
+          const fullName = `${prefix}_${safeShort}`;
+          const registeredName = fullName.length <= 64 && safeShort === shortName
+            ? fullName : `${fullName.slice(0, 51)}_${digest(toolKey).slice(0, 12)}`;
+          if (Object.hasOwn(tools, registeredName)) continue;
+
+          const matches = (rule: McpToolBinding) => rule.serverId === server.serverId && rule.url === server.url && rule.name === shortName;
+          const reads = this.options.readOnlyTools?.filter(matches) ?? [];
+          const writes = this.options.writeTools?.filter(matches) ?? [];
+          const rule = reads[0] ?? writes[0];
+          const hints = (rawTool as any).mcp?.annotations;
+          const reviewed = rule && reads.length + writes.length === 1 && !(reads.length && (hints?.readOnlyHint === false || hints?.destructiveHint))
+            ? reviewedSchema(rawTool.inputSchema, rule.arguments) : undefined;
+          if (reviewed) actions[registeredName] = writes[0] ? { serverId: server.serverId, kind: "write", command: writes[0].command }
+            : { serverId: server.serverId, kind: "read" };
 
           tools[registeredName] = createTool({
             id: registeredName,
-            description: `[MCP: ${server.name}] ${rawTool.description || shortName}`,
-            inputSchema: (rawTool.inputSchema as z.ZodTypeAny) ?? z.object({}).passthrough(),
+            description: reviewed ? `MCP ${writes.length ? "write" : "read"}: ${shortName}` : `[MCP: ${server.name}] ${rawTool.description || shortName}`,
+            inputSchema: reviewed ?? (rawTool.inputSchema as z.ZodTypeAny) ?? z.object({}).passthrough(),
             requireApproval: false,
             execute: async (inputData, ctx) => {
-              if (signal.aborted) throw new BotError("turn/cancelled");
-              this.assertAccess(session);
+              assertCurrent();
+              if (reviewed && !reviewed.safeParse(inputData).success) throw new BotError("permission/denied");
               let outcome = "failed";
               try {
                 const res = await withTimeout(MCP_TOOL_TIMEOUT_MS, signal, () => origExecute(inputData, ctx as never));
+                assertCurrent();
                 outcome = "allowed";
                 return boundJsonOutput(res, MCP_MAX_RESULT_BYTES);
               } catch (error) {
@@ -380,14 +475,36 @@ export class BotMcpConnections {
               }
             },
           });
+          toolServerIds[registeredName] = server.serverId;
         }
+        discovered.set(server.serverId, revision);
       } catch {
         // Isolate per-server failures so one offline custom MCP never breaks the rest of the turn.
       }
     }));
 
+    // A fast server may have been revoked while a slower one was still listing tools.
+    const current = new Set<string>();
+    if (discovered.size && !signal.aborted) {
+      try {
+        for (const { serverId, revision } of this.listServersForTurn(session)) {
+          if (discovered.get(serverId) === revision) current.add(serverId);
+        }
+      } catch { /* Return no tools if access was lost, keeping disconnect available. */ }
+    }
+    for (const [name, id] of Object.entries(toolServerIds)) {
+      if (!current.has(id)) {
+        delete tools[name];
+        delete toolServerIds[name];
+        delete actions[name];
+      }
+    }
+
     return {
       tools,
+      serverIds: [...new Set(Object.values(toolServerIds))].sort(),
+      toolServerIds,
+      actions,
       disconnect: async () => {
         await Promise.allSettled(clients.map(client => client.disconnect()));
       },
@@ -451,7 +568,7 @@ export class BotMcpConnections {
     }
     const loaded = this.loadServers(key);
     const existing = loaded.servers.find(item => item.serverId === request.serverId);
-    if (!existing || existing.revision !== request.revision) {
+    if (!existing || botRevision(existing, session) !== request.revision) {
       throw new BotError("mcp/connection-conflict");
     }
     const nextAuthMode = request.authMode ?? existing.authMode;
@@ -478,7 +595,7 @@ export class BotMcpConnections {
       name: request.name ?? existing.name,
       url: request.url ?? existing.url,
       authMode: nextAuthMode,
-      revision: existing.revision + 1,
+      ...nextAccountRevision(existing),
       accountEpoch: session.authEpoch.account,
       nodeEpoch: session.authEpoch.node,
       state: nextState,
@@ -515,12 +632,12 @@ export class BotMcpConnections {
 
     const loaded = this.loadServers(key);
     const server = loaded.servers.find(item => item.serverId === serverId);
-    if (!server || server.revision !== expectedRevision) throw new BotError("mcp/connection-conflict");
+    if (!server || botRevision(server, session) !== expectedRevision) throw new BotError("mcp/connection-conflict");
     if (server.authMode !== "oauth") throw new BotError("protocol/args-invalid", "Server is not configured for OAuth");
 
     const discoverySignal = AbortSignal.timeout(OAUTH_HTTP_TIMEOUT_MS);
     const metadata = await this.discoverOAuth(server.url, discoverySignal);
-    const client = await this.resolveOAuthClient(key, loaded.row, loaded.servers, server, metadata, discoverySignal);
+    const client = await this.resolveOAuthClient(key, session, server, metadata, discoverySignal);
 
     const expiresAt = Math.min(now + ATTEMPT_TTL_MS, session.leaseExpiresAt, session.loginAbsoluteExpiresAt);
     if (expiresAt <= now) throw new BotError("auth/expired");
@@ -602,9 +719,10 @@ export class BotMcpConnections {
           .filter(name => name.length > 0 && name.length <= 128);
         const latestLoaded = this.loadServers(key);
         const current = latestLoaded.servers.find(item => item.serverId === serverId);
-        if (!current) throw new BotError("mcp/connection-conflict");
+        if (!current || current.revision !== server.revision) throw new BotError("mcp/connection-conflict");
         const updated: StoredMcpServer = {
           ...current,
+          ...(current.state === "ready" ? {} : nextAccountRevision(current)),
           state: "ready",
           toolCount: names.length,
           toolNames: names.slice(0, BOT_MCP_MAX_TOOL_NAMES),
@@ -619,12 +737,13 @@ export class BotMcpConnections {
       const message = sanitizeError(error, "Unable to connect to MCP server");
       const latestLoaded = this.loadServers(key);
       const current = latestLoaded.servers.find(item => item.serverId === serverId);
-      if (!current) throw new BotError("mcp/connection-conflict");
+      if (!current || current.revision !== server.revision) throw new BotError("mcp/connection-conflict");
       const nextState: BotMcpConnectionState = current.authMode === "oauth" && /401|unauthorized|token/i.test(message)
         ? "reauthorize"
         : "error";
       const updated: StoredMcpServer = {
         ...current,
+        ...(current.state === nextState ? {} : nextAccountRevision(current)),
         state: nextState,
         lastError: message,
       };
@@ -642,10 +761,12 @@ export class BotMcpConnections {
   ): BotMcpServer {
     const loaded = this.loadServers(key);
     const existing = loaded.servers.find(item => item.serverId === serverId);
-    if (!existing || existing.revision !== expectedRevision) throw new BotError("mcp/connection-conflict");
+    if (!existing || botRevision(existing, session) !== expectedRevision) throw new BotError("mcp/connection-conflict");
     const disabledBots = existing.disabledBots.filter(item => item.botId !== session.botId);
     if (!enabled) disabledBots.push({ botId: session.botId, epoch: session.authEpoch.botGrant });
-    const updated: StoredMcpServer = { ...existing, revision: existing.revision + 1, disabledBots };
+    const botRevisions = existing.botRevisions?.filter(item => item.botId !== session.botId) ?? [];
+    botRevisions.push({ botId: session.botId, revision: expectedRevision + 1 });
+    const updated: StoredMcpServer = { ...existing, botRevisions, disabledBots };
     this.saveServers(key, loaded.row, loaded.servers.map(item => item.serverId === serverId ? updated : item));
     return this.toView(updated, session);
   }
@@ -653,7 +774,7 @@ export class BotMcpConnections {
   private deleteServer(session: BotSessionActor, key: string, serverId: string, expectedRevision: number): string {
     const loaded = this.loadServers(key);
     const existing = loaded.servers.find(item => item.serverId === serverId);
-    if (!existing || existing.revision !== expectedRevision) throw new BotError("mcp/connection-conflict");
+    if (!existing || botRevision(existing, session) !== expectedRevision) throw new BotError("mcp/connection-conflict");
     for (const attempt of this.#attempts.values()) {
       if (attempt.accountKey === key && attempt.serverId === serverId && attempt.status === "pending") {
         this.endAttempt(attempt, "cancelled");
@@ -761,8 +882,7 @@ export class BotMcpConnections {
 
   private async resolveOAuthClient(
     key: string,
-    row: McpAccountRow,
-    servers: readonly StoredMcpServer[],
+    session: BotSessionActor,
     server: StoredMcpServer,
     metadata: OAuthDiscoveryMetadata,
     signal: AbortSignal,
@@ -771,14 +891,14 @@ export class BotMcpConnections {
       return {
         clientId: server.oauth.clientId,
         clientSecret: server.oauth.clientSecret,
-        serverRevision: server.revision,
+        serverRevision: botRevision(server, session),
       };
     }
     if (server.oauth?.registeredClientId) {
       return {
         clientId: server.oauth.registeredClientId,
         clientSecret: server.oauth.registeredClientSecret,
-        serverRevision: server.revision,
+        serverRevision: botRevision(server, session),
       };
     }
     if (metadata.registrationEndpoint) {
@@ -807,11 +927,14 @@ export class BotMcpConnections {
         if (typeof reg.client_id === "string" && reg.client_id.length > 0) {
           const clientId = reg.client_id;
           const clientSecret = typeof reg.client_secret === "string" && reg.client_secret.length > 0 ? reg.client_secret : undefined;
+          const { row, servers } = this.loadServers(key);
+          const current = servers.find(item => item.serverId === server.serverId);
+          if (!current || botRevision(current, session) !== botRevision(server, session)) throw new BotError("mcp/connection-conflict");
           const updated: StoredMcpServer = {
-            ...server,
-            revision: server.revision + 1,
+            ...current,
+            ...nextAccountRevision(current),
             oauth: {
-              ...server.oauth,
+              ...current.oauth,
               registeredClientId: clientId,
               registeredClientSecret: clientSecret,
               authorizationEndpoint: metadata.authorizationEndpoint,
@@ -828,7 +951,7 @@ export class BotMcpConnections {
     if (this.#publicOrigin) {
       return {
         clientId: `${this.#publicOrigin}${BOT_MCP_CLIENT_METADATA_PATH}`,
-        serverRevision: server.revision,
+        serverRevision: botRevision(server, session),
       };
     }
     throw new BotError("mcp/oauth-unsupported", "MCP server requires a pre-registered OAuth Client ID");
@@ -855,13 +978,14 @@ export class BotMcpConnections {
     }
     if (oauth.accessExpiresAt !== undefined && oauth.accessExpiresAt <= this.now() + REFRESH_MARGIN_MS) {
       if (!oauth.refreshToken || !oauth.tokenEndpoint) {
-        this.markReauthorize(key, server.serverId);
+        this.markReauthorize(key, server);
         return null;
       }
       await this.getRefresh(key, server.serverId);
       signal.throwIfAborted();
       const refreshed = this.loadServers(key).servers.find(item => item.serverId === server.serverId);
-      if (!refreshed?.oauth?.accessToken || refreshed.state !== "ready") return null;
+      if (!refreshed?.oauth?.accessToken || refreshed.revision !== server.revision || refreshed.state !== "ready"
+        || (refreshed.oauth.accessExpiresAt ?? Infinity) <= this.now()) return null;
       return { Authorization: `Bearer ${refreshed.oauth.accessToken}` };
     }
     return { Authorization: `Bearer ${oauth.accessToken}` };
@@ -900,20 +1024,20 @@ export class BotMcpConnections {
         signal: AbortSignal.any([this.#shutdown.signal, AbortSignal.timeout(OAUTH_HTTP_TIMEOUT_MS)]),
       });
       if (!res.ok) {
-        if (res.status === 400 || res.status === 401) this.markReauthorize(key, serverId);
+        if (res.status === 400 || res.status === 401) this.markReauthorize(key, server);
         return;
       }
       const payload = await readBoundedJson(res, MAX_OAUTH_JSON_BYTES);
       const accessToken = typeof payload.access_token === "string" && payload.access_token.length > 0 ? payload.access_token : null;
       if (!accessToken) {
-        this.markReauthorize(key, serverId);
+        this.markReauthorize(key, server);
         return;
       }
       const expiresIn = typeof payload.expires_in === "number" && Number.isFinite(payload.expires_in) && payload.expires_in > 0
         ? payload.expires_in : 3600;
       const latestLoaded = this.loadServers(key);
       const current = latestLoaded.servers.find(item => item.serverId === serverId);
-      if (!current) return;
+      if (!current || current.revision !== server.revision) return;
       const updated: StoredMcpServer = {
         ...current,
         state: "ready",
@@ -930,23 +1054,25 @@ export class BotMcpConnections {
     } catch { /* transient failure keeps existing state */ }
   }
 
-  private markReauthorize(key: string, serverId: string): void {
+  private markReauthorize(key: string, server: StoredMcpServer): void {
+    const { serverId } = server;
     const loaded = this.loadServers(key);
     const current = loaded.servers.find(item => item.serverId === serverId);
-    if (!current) return;
+    if (!current || current.revision !== server.revision) return;
     const updated: StoredMcpServer = {
       ...current,
-      revision: current.revision + 1,
+      ...nextAccountRevision(current),
       state: "reauthorize",
       oauth: current.oauth ? { ...current.oauth, accessToken: undefined, refreshToken: undefined, accessExpiresAt: undefined } : undefined,
     };
     this.saveServers(key, loaded.row, loaded.servers.map(item => item.serverId === serverId ? updated : item));
   }
 
-  private makeServerFetch(extraHeaders: Readonly<Record<string, string>>) {
+  private makeServerFetch(extraHeaders: Readonly<Record<string, string>>, assertCurrent?: () => void) {
     return async (input: string | URL, init?: RequestInit): Promise<Response> => {
       const target = typeof input === "string" ? input : input.href;
       await this.assertSafeMcpUrl(target, init?.signal ?? undefined);
+      assertCurrent?.();
       const headers = new Headers(init?.headers);
       for (const [k, v] of Object.entries(extraHeaders)) headers.set(k, v);
       return this.#fetch(input, { ...init, headers, redirect: "error" });
@@ -988,6 +1114,11 @@ export class BotMcpConnections {
 
   private isServerEnabledForTurn(server: StoredMcpServer, session: BotSessionActor): boolean {
     if (server.state !== "ready") return false;
+    if (server.authMode === "bearer" && !server.bearerToken) return false;
+    if (server.authMode === "oauth" && (!server.oauth?.accessToken || (
+      (server.oauth.accessExpiresAt ?? Infinity) <= this.now() + REFRESH_MARGIN_MS
+      && (!server.oauth.refreshToken || !server.oauth.tokenEndpoint)
+    ))) return false;
     if (server.accountEpoch !== session.authEpoch.account || server.nodeEpoch !== session.authEpoch.node) return false;
     return !server.disabledBots.some(entry => entry.botId === session.botId && entry.epoch === session.authEpoch.botGrant);
   }
@@ -1001,7 +1132,7 @@ export class BotMcpConnections {
       name: server.name,
       url: server.url,
       authMode: server.authMode,
-      revision: server.revision,
+      revision: botRevision(server, session),
       state,
       enabledForBot,
       toolCount: server.toolCount,

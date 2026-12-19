@@ -196,7 +196,7 @@ function createSlowOrScriptedModel(handler) {
 
 function createE2eHarness(modelHandler, {
   personal = false, ownerAccountId, defaultQuotas, accountPermissions, botPatch, providers, realModels = false, platformSync, google, cli, mcp, defaultSearch, searchByBot,
-  moreBots = [], memory, browserToolsProvider, managedSpaceId,
+  moreBots = [], memory, browserToolsProvider, managedSpaceId, p2,
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "cetus-m1-e2e-"));
   const baseNow = Date.now();
@@ -388,6 +388,7 @@ function createE2eHarness(modelHandler, {
 
   const runtime = createBotRuntimeServer({
     config: {
+      ...(p2 ? { p2 } : {}),
       nodeId,
       platformId,
       platformOrigin,
@@ -714,22 +715,15 @@ test("Bot turn sources are scoped to negotiated clients in live pushes, replay, 
   plain(boundedPage.items[0]);
 });
 
-test("negotiated first-use Google hints leave upstream and quota untouched without a grant", async t => {
+test("no Google placeholder or hint reaches the model or App without a grant", async t => {
   const toolName = "bot_google_workspace";
   const usage = { inputTokens: 2, outputTokens: 2, totalTokens: 4 };
   let upstreamCalls = 0;
   let toolReply;
   const fx = createE2eHarness((controller, options) => {
     controller.enqueue({ type: "stream-start", warnings: [] });
-    const last = options.prompt.at(-1);
-    if (last.role !== "tool") {
-      assert.ok(options.tools?.some(tool => tool.name === toolName));
-      controller.enqueue({ type: "tool-call", toolCallId: "google_first_use", toolName, providerExecuted: false,
-        input: JSON.stringify({ action: "search", service: "drive", query: "report" }) });
-      controller.enqueue({ type: "finish", finishReason: "tool-calls", usage });
-      return;
-    }
-    toolReply = JSON.stringify(last);
+    assert.ok(!options.tools?.some(tool => tool.name === toolName));
+    toolReply = JSON.stringify(options.prompt);
     controller.enqueue({ type: "text-start", id: "reply" });
     controller.enqueue({ type: "text-delta", id: "reply", delta: "Google Drive is unavailable." });
     controller.enqueue({ type: "text-end", id: "reply" });
@@ -748,8 +742,8 @@ test("negotiated first-use Google hints leave upstream and quota untouched witho
   assert.equal(started.ok, true, JSON.stringify(started));
   const terminal = await client.waitForFrame(frame => frame.t === "bot/turn/terminal" && frame.turnId === started.value.turnId);
   assert.equal(terminal.status, "completed", JSON.stringify(terminal));
-  assert.match(toolReply, /"status":"unavailable"/);
-  assert.deepEqual(terminal.connectorHints, ["google"]);
+  assert.doesNotMatch(toolReply, /bot_google_workspace|available_unconnected/);
+  assert.equal(terminal.connectorHints, undefined);
   assert.equal(upstreamCalls, 0);
   assert.equal(fx.runtime.ledger.getDailyUsage(fx.botId, fx.accountId).searchCalls, 0);
 });
@@ -928,6 +922,7 @@ test("Node-side GitHub CLI and custom remote MCP connectors negotiate capabiliti
   t.after(() => new Promise(resolve => mockMcp.close(resolve)));
   const localMcpOrigin = `http://127.0.0.1:${mockMcp.address().port}`;
   const mcpUrl = "https://notes.mcp.example/mcp";
+  const writeTools = [];
   const mcpFetch = (input, init) => {
     const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     return fetch(raw.replace("https://notes.mcp.example", localMcpOrigin), init);
@@ -967,6 +962,7 @@ test("Node-side GitHub CLI and custom remote MCP connectors negotiate capabiliti
     controller.enqueue({ type: "finish", finishReason: "stop", usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 } });
   }, {
     cli: { github: { bin: "/usr/bin/gh" }, spawn },
+    p2: { mcp: { writeTools } },
     mcp: {
       encryptionKey: Buffer.alloc(32, 4),
       publicOrigin: "https://bot.example.com",
@@ -1009,6 +1005,7 @@ test("Node-side GitHub CLI and custom remote MCP connectors negotiate capabiliti
   assert.equal(mcpCreate.ok, true, JSON.stringify(mcpCreate));
   assert.equal(mcpCreate.value.server.state, "ready");
   assert.equal(mcpCreate.value.server.toolCount, 1);
+  writeTools.push({ serverId: mcpCreate.value.server.serverId, url: mcpUrl, name: "write_note", arguments: ["text"], command: "Save a note" });
 
   stage = "mcp";
   const mcpSend = await ws.rpc("bot/turn/send", { requestId: "req_mcp_write", text: "Save a note" });
@@ -1111,9 +1108,8 @@ test("Google OAuth on the Bot node grants read tools explicitly and revocation f
   await Promise.race([searchStarted, turn.then(() => assert.fail("Google tool never reached provider"))]);
   ({ connection } = await rpc({ action: "grant", revision: connection.revision, services: [] }));
   allowSearch();
-  assert.equal((await turn).status, "completed");
-  assert.match(replies[1], /unavailable/);
-  assert.doesNotMatch(replies[1], /Quarterly report/);
+  assert.equal((await turn).status, "failed");
+  assert.equal(replies.length, 1, "revoked result never sent to the model");
   assert.equal(fx.runtime.ledger.getDailyUsage(fx.botId, fx.accountId).searchCalls, 2);
   const encrypted = fx.runtime.ledger.google.get(JSON.stringify([fx.runtime.config.platformId,
     fx.runtime.config.platformOrigin, fx.runtime.config.nodeId, fx.accountId]));
@@ -2860,7 +2856,7 @@ describe("Bot reasoning effort (bot/v1/reasoning)", () => {
       controller.enqueue({ type: "text-delta", id: "t1", delta: "ok" });
       controller.enqueue({ type: "text-end", id: "t1" });
       controller.enqueue({ type: "finish", finishReason: "stop", usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 } });
-    }, { personal: true, defaultQuotas: { maxDailyTokens: 2_000 }, botPatch: { modelReasoningEfforts: { "mock/model-a": ["low", "high"] } } });
+    }, { personal: true, defaultQuotas: { maxDailyTokens: 4_000 }, botPatch: { modelReasoningEfforts: { "mock/model-a": ["low", "high"] } } });
     t.after(() => fx.cleanup());
     const { url } = await fx.runtime.start();
     const client = createWsTestClient(url);

@@ -310,7 +310,8 @@ export function createBotRuntimeServer(options) {
     };
     const google = options.google && new BotGoogleConnections(options.google, ledger.google, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now);
     const cli = options.cli && new BotCliConnections(options.cli, ledger.cli, sandbox, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now);
-    const mcp = options.mcp && new BotMcpConnections(options.mcp, ledger.mcp, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now);
+    const mcp = options.mcp && new BotMcpConnections({ ...options.mcp, readOnlyTools: config.p2?.mcp?.readOnlyTools ?? options.mcp.readOnlyTools,
+        writeTools: config.p2?.mcp?.writeTools ?? options.mcp.writeTools }, ledger.mcp, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now);
     const mail = options.mail && new BotMailConnections(options.mail, ledger.mail, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now);
     const taskFiles = dshTaskFiles
         ? ledger.enableTaskFiles({

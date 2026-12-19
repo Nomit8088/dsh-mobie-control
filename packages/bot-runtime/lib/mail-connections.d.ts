@@ -81,6 +81,7 @@ export declare class BotMailConnections {
     constructor(options: BotMailOptions, store: BotMailStore, platformId: string, platformOrigin: string, assertAccess: (session: BotSessionActor) => void, now: () => number);
     advertised(): BotMailConnectionContext | undefined;
     isConfigured(provider: BotMailProvider): boolean;
+    turnVersion(actor: BotConnectorActor): number;
     isAvailable(session: BotSessionActor, provider: BotMailProvider): boolean;
     isAvailableForActor(actor: BotConnectorActor, provider: BotMailProvider, assertAccess: () => void): boolean;
     private isConnected;

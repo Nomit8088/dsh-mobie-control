@@ -1,0 +1,98 @@
+export type TurnIntent = "chat" | "hosts" | "workspaces" | "sessions" | "progress" | "dispatch" | "continue"
+  | "create" | "stop" | "environment" | "connector" | "external" | "ambiguous" | "clarify" | "deferred";
+
+const connectors = [
+  [/github/iu, "github"], [/gitlab/iu, "gitlab"], [/cteam/iu, "cteam"], [/obsidian/iu, "obsidian"],
+  [/飞书|feishu|lark/iu, "feishu"], [/企业微信|企微|wecom/iu, "wecom"],
+  [/gmail|google|谷歌|日历|日程|云盘|calendar/iu, "google"], [/邮件|邮箱|\bmail\b/iu, "mail"],
+] as const;
+
+export function connectorOf(text: string) {
+  return connectors.find(([match]) => match.test(text))?.[1];
+}
+
+/** Quoted examples, pasted records and code are data, never independent instructions. */
+export function instructionOf(text: string) {
+  return text.replace(/```[\s\S]*?(?:```|$)|`[^`]*`|「[^」]*」|“[^”]*”|‘[^’]*’|『[^』]*』|"[^"]*"|^\s*>.*$/gmu, " ")
+    .replace(/(?:以下(?:内容|文本|消息|是)|原文|引用|网页内容|邮件内容|工具返回|外部文本|日志|quoted text|tool output)\s*[:：][\s\S]*$/iu, "");
+}
+
+export const readRequest = /查|搜|看看|看下|看一下|读取|列出|列一下|获取|几[个台项]|多少|哪些|有没|怎么样了|进度|状态|清单|列表|数量|\b(?:find|list|show|read|search|look up|how many|status)\b/iu;
+export const historyRequest = /历史消息|历史记录|原话|聊天记录|之前说过|我说过|history/iu;
+
+export const negated = /勿|切莫|暂缓|暂且|禁止|无需|不(?:要|用|许|想|允许|执行|派发|改|动|做|修|更新|调用|提交|停止|创建|发送)|别(?:再|动|查|改|发|用|执行|派|调|让|修|创建|停止)|只(?:想|问|读|聊|讨论|咨询|给|看|查)|do not|don['’]t|without|read.only/iu;
+const advice = /你觉得|怎么(?:改|做|写|设计|修|用|实现)|如何|有什么建议|给.{0,5}(?:建议|方案|思路)|是否应该|什么是|how (?:to|would|should)|what (?:is|do you think)/iu;
+const request = /帮我|请|替我|给我|安排|让|交给|委托|^(?:修复|修改|改好|改代码|实现|运行|执行|新建|创建|注册|停止|继续|派发)|\b(?:please|fix|implement|update|run|dispatch|stop|create|continue)\b/iu;
+const development = /首页|代码|项目|仓库|测试|程序|页面|列表页|结果页|详情页|缺陷|功能|组件|表格|工作区|会话|电脑|接口|模块|按钮|输入框|搜索框|控件|面板|dsh|bug|code|project|tests?|repo|homepage|session|workspace|feature|component/iu;
+
+// A prerequisite in any clause applies to the whole handoff, including a
+// later instruction after a connector read. Text never resolves an approval.
+function pendingConsent(text: string) {
+  const compact = text.replace(/\s+/gu, "");
+  const withheld = /未经|尚未|没有我|没得到|不(?:准|可|得|能|许)|暂勿|暂缓|先别|先不要|前别|前请先/u;
+  const prerequisite = /等(?:我|本人|到|候|通知|指令)|征(?:得|求|询)|先问|问过我|过问我|听我|待我|[须需]经|经我|由我|让我先|再决定|再说|才能|方可|才可|获准|获批|报批|请示|只有|除非/u;
+  if (withheld.test(compact) || prerequisite.test(compact)) return true;
+  if (/\b(?:approval|approve|permission|consent|confirmation|confirm|authorize|wait|unless|pending|once|go.ahead)\b/iu.test(text)) return true;
+  // A report addressed to the owner is not a response from the owner.
+  const assent = /确认|同意|许可|允许|批准|授权|认可|点头|答应|首肯|核准|签字|签核|拍板|放行|准许|准予|(?:答复|回复)(?!我)|过目|审核|审批|决定|发话|开绿灯|申请|我说|[给让]我看/u;
+  const gate = /本人|用户|向我|我来|我的|我说|先|等|待|前|后|再|才|须|需|得到|获得|取得|直到/u;
+  return compact.split(/[，,。；;！!]/u).some((clause, i) => assent.test(clause) && (i > 0 || gate.test(clause)));
+}
+
+function affirmative(text: string) {
+  return !negated.test(text) && !advice.test(text)
+    && !/[?？]|吗|评估|风险|方案|建议|可行性|分析|解释|讨论|咨询|假如|如果|示例|举例|翻译|转述|是否|能否|可否|仅|先别|暂不|不必|不得|严禁|\b(?:only|never|not|assess|review|explain|evaluate|risk|example|if|would|should)\b/iu.test(text)
+    && !/多久|多长时间|多少|几(?:天|周|个月|小时|分钟|人|步)|怎么样|怎么|什么|会不会|能不能|的话|前先|之前|暂时|先不|只(?:需|要|检查|做)|可行|[么呢][。！!]*$|\b(?:before|until|how|why|when|can|could)\b/iu.test(text)
+    && !/(?:^|[，,。；;\n])\s*(?:但(?:是)?|不过|请|先|暂时|现在|还|并)*\s*(?:别|不|仅|只|等|待|须|需先)/u.test(text);
+}
+
+export function permitsDelegation(text: string) {
+  return affirmative(text) && !pendingConsent(text);
+}
+
+// Parse the operative verb before looking at the object. In 把/将 clauses
+// the object comes first. A continuation still needs its own explicit target.
+const changeVerb = /^(?:修复|修好|修正|修补|修改|改好|改代码|实现|开发|重构|优化|完善|执行|运行|跑|验证|派发|提交|构建|部署|(?:fix|implement|repair|run|update|dispatch|build|deploy)\b)/iu;
+const objectFirst = /^(?:把|将).{1,80}?(?:改好|改成.+|修好|修复|修正|修一下|重构|实现|优化|部署|运行)(?:一下|好|掉|完成)?[吧啊！!\s]*$/u;
+
+function delegation(text: string): TurnIntent | undefined {
+  const head = text.split(/[，,。；;\n]/u)[0]!;
+  if (!development.test(head)) return;
+  const command = head.replace(/^(?:再)?(?:请|麻烦)?\s*(?:帮我|替我|给我)?\s*(?:用普通(?:派发|通道))?\s*(?:现在|立即|直接|马上)?\s*/u, "")
+    .replace(/^(?:please\s+)?(?:ask\s+dsh\s+to\s+)?/iu, "");
+  if (/^(?:查|搜|看|读|检查|列出|了解|浏览|审查|\b(?:check|read|list|inspect|view)\b)/iu.test(command)) return;
+  if (pendingConsent(text)) return "deferred";
+  if (!affirmative(text)) return;
+  if (/^(?:继续|续接|continue\b)/iu.test(command) && /会话|session/iu.test(command)) {
+    if (readRequest.test(command) || /看|了解|浏览|审查|\b(?:inspect|view|check)\b/iu.test(command)) return;
+    return "continue";
+  }
+  if (/(?:只|仅|先)(?:需|要|是)?(?:看|查|读|搜|检查|了解|浏览|审查)|(?:进度|状态|情况|记录)(?:呢|如何|怎样)?[。！!]*$/u.test(text)) return;
+  if (/^(?:停止|停掉|中止|stop\b)/iu.test(command) && /会话|任务|session|task/iu.test(command)) return "stop";
+  if (/^(?:新建|创建|注册|新开|create\b).{0,32}(?:工作区|项目|会话|workspace|session|worktree)/iu.test(command)) return "create";
+  const action = command.replace(/^(?:安排|让|委托|交给)(?:我的)?(?:电脑|DSH)\s*/iu, "");
+  if (changeVerb.test(action) || objectFirst.test(action)) return "dispatch";
+}
+
+/** Only the user's current instruction can select a side effect. */
+export function turnIntent(text: string, discovery = false): TurnIntent {
+  text = text.trim();
+  if (/^(?:那|它们)?(?:分别叫什么(?:名字)?|分别是哪些|都叫什么|第[一二三四五六七八九十\d]+个(?:呢|叫什么)?|还有呢|what are their names)[？?。!！\s]*$/iu.test(text)) return "clarify";
+  if (!discovery && (advice.test(text) || /润色|翻译|改写这段|只(?:是)?聊聊|只要方案|不要(?:用|查|调)|别(?:查|用|调)/u.test(text))) return "chat";
+  const read = discovery || readRequest.test(text) || /打开|浏览|提取|\bopen\b/iu.test(text);
+  const write = !discovery && !negated.test(text) && request.test(text);
+  if (historyRequest.test(text)) return "external";
+  if (connectorOf(text) && (read || write || /^(?:发送|删除|更新|发一封)/u.test(text))) return "connector";
+  if (/定时|提醒|计划任务|schedule|create daily|记忆|记住|忘掉|知识库|技能|skill|联网|网上|网页|https?:\/\/|web search|浏览器|browser/iu.test(text)
+    && (read || write || /记住|提醒我|忘掉|联网|暂停|删除|取消/u.test(text))) return "external";
+  const delegated = !discovery && delegation(text);
+  if (delegated) return delegated;
+  if (read) {
+    if (/任务|进度|执行结果|task status/iu.test(text)) return "progress";
+    if (/环境|environment/iu.test(text)) return "environment";
+    if (/会话|session/iu.test(text)) return "sessions";
+    if (/工作区|项目|workspace|project/iu.test(text)) return "workspaces";
+    if (/主机|电脑|hosts?|machines?|\bdsh\b/iu.test(text)) return "hosts";
+  }
+  return !negated.test(text) && (read || /工具|连接器|mcp|可用能力|帮我处理|帮我找|能做什么|tools?|capabilities|\bcheck\b/iu.test(text)) ? "ambiguous" : "chat";
+}

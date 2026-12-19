@@ -152,6 +152,11 @@ export class BotCliConnections {
             : connector === "feishu" ? Boolean(this.options.feishu)
                 : Boolean(this.options.wecom);
     }
+    #changes = new Map();
+    turnVersion(session, connector) {
+        const key = this.accountKey(session, connector);
+        return [this.#changes.get(key), this.#changes.get(JSON.stringify([key, session.botId]))];
+    }
     isEnabledForBot(session, connector) {
         if (!this.isConfigured(connector))
             return false;
@@ -445,6 +450,7 @@ export class BotCliConnections {
         if (!enabled)
             disabledBots.push({ botId: session.botId, epoch: session.authEpoch.botGrant });
         this.store.write(key, row, { ...row, revision: row.revision + 1, disabledBots });
+        this.#changes.set(JSON.stringify([key, session.botId]), row.revision + 1);
         return this.view(session, connector);
     }
     async disconnect(session, connector, revision) {
@@ -465,6 +471,7 @@ export class BotCliConnections {
         }
         await rm(dir, { recursive: true, force: true });
         this.store.write(key, row, { ...row, revision: row.revision + 1, connected: false, label: "", disabledBots: [] });
+        this.#changes.set(key, row.revision + 1);
         return null;
     }
     async persistAfterAttempt(session, attempt) {
@@ -497,6 +504,7 @@ export class BotCliConnections {
     persistConnected(session, connector, label) {
         const key = this.accountKey(session, connector);
         const row = this.store.get(key);
+        this.#changes.set(key, row.revision + 1);
         this.store.write(key, row, {
             revision: row.revision + 1,
             label,

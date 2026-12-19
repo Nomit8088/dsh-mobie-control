@@ -480,6 +480,25 @@ export function validateBotRuntimeConfig(config) {
     if (!config || typeof config !== "object") {
         throw new BotError("protocol/args-invalid", "BotRuntimeConfig must be an object");
     }
+    const rollout = config.p2;
+    if (rollout?.mcp !== undefined) {
+        const rules = rollout.mcp;
+        if (!rules || typeof rules !== "object" || Array.isArray(rules) || ["readOnlyTools", "writeTools"].some(key => {
+            const list = rules[key];
+            return list !== undefined && (!Array.isArray(list) || list.some(rule => !rule || typeof rule !== "object"
+                || ![rule.serverId, rule.url, rule.name, ...(key === "writeTools" ? [rule.command] : [])].every(v => typeof v === "string" && v.trim())
+                || !Array.isArray(rule.arguments) || !rule.arguments.every((v) => typeof v === "string")));
+        }))
+            throw new BotError("protocol/args-invalid", "invalid p2 MCP bindings");
+    }
+    if (rollout !== undefined && (!rollout || typeof rollout !== "object" || Array.isArray(rollout)
+        || [rollout.dynamic, rollout.persona, rollout.stablePrefix, rollout.budget].some(v => v !== undefined && typeof v !== "boolean")
+        || (rollout.botIds !== undefined && (!Array.isArray(rollout.botIds) || rollout.botIds.some(v => typeof v !== "string" || !v)))
+        || (rollout.adapters !== undefined && (!Array.isArray(rollout.adapters) || rollout.adapters.some(v => v !== "chat" && v !== "responses")))
+        || (rollout.modelWindows !== undefined && (!rollout.modelWindows || typeof rollout.modelWindows !== "object" || Array.isArray(rollout.modelWindows)
+            || Object.values(rollout.modelWindows).some(n => !Number.isSafeInteger(n) || n < 1))))) {
+        throw new BotError("protocol/args-invalid", "invalid p2 settings");
+    }
     if (!isBotNodeId(config.nodeId)) {
         throw new BotError("protocol/args-invalid", `invalid nodeId: ${String(config.nodeId)}`);
     }

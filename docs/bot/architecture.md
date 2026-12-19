@@ -395,7 +395,7 @@ App 在 `bot/offer.caps` 提出 `bot/v1/chat-features` 时，新节点在 `bot/a
 
 `bot/v1/recent-history` 与上下文 `recentHistory: true` 允许 `bot/history` 请求带 `order: "recent"`。新页从最新窗口开始，页内按时间与消息 ID 正向显示，后续页使用当前 Bot 与账号主会话内的锚点游标向前翻页。旧请求继续使用原偏移方向。
 
-`bot/v1/turn-sources` 与上下文 `turnSources: true` 可在 `bot/turn/terminal` 和 `bot/history` 附带有界 `sources` 及 `connectorHints`。运行时从实际工具结果及已校验的附件中收集名称和允许显示的链接，按历史消息 ID 持久关联。连接器不可用时返回固定连接器标识，App 仅进入已有权限管理页。Google 的会话内首次授权引导需同时协商 Google 和来源能力，未授权服务在节点本地拒绝且不扣搜索额度。
+`bot/v1/turn-sources` 与上下文 `turnSources: true` 仅控制来源展示。终帧和历史沿用现有可选字段，来源由实际结果与已校验附件生成。未授权服务不提供占位工具。新 App 依据本人私聊请求及管理权限独立判断连接入口。
 
 文本输入沿用 `bot/turn/send`，图片与文档沿用附件引用。单次图片模型选用通过该请求的 `modelOverride` 提交，后续文字回合沿用原模型偏好。连接器授权与 Web 工具分别由各自的现行策略检查。
 
@@ -615,7 +615,9 @@ Google 访问令牌、刷新令牌和逐 Bot 覆盖项以 AES-256-GCM 加密保�
 App 与节点协商 `bot/v1/mcp-connections` 与握手上下文中的 `mcpConnections: { enabled, oauthEnabled, maxServers }`，通过 `bot/mcp/connection` 管理当前账号在节点上的自定义远程 HTTPS MCP 服务（默认单账号最多 16 个）。[共享契约](../../packages/mobile-protocol/src/bot-mcp.ts) · [MCP 连接服务](../../packages/bot-runtime/src/mcp-connections.ts)
 
 - **鉴权模式**：支持 `none`、`bearer`、`headers`（最多 8 个静态请求头，禁覆盖 `Host`/`Connection` 等传输头）与 **OAuth 2.1**（PKCE S256 + RFC 9728 受保护资源发现 + RFC 8414 授权服务器元数据发现 + RFC 7591 动态客户端注册 DCR，按服务端 `token_endpoint_auth_methods_supported` 自动协商 `none` / `client_secret_post` + SEP-991 Client ID Metadata Document `GET /oauth/mcp/client-metadata.json` + 回调 `GET /oauth/mcp/callback` 与单飞令牌刷新）。App 内置 Notion、Atlassian、Linear、Vercel、Cloudflare、Sentry、Supabase、Context7 与 DeepWiki 9 项官方远程 MCP 预设，直接复用本接口零改造接入。
-- **工具挂载与安全边界**：配置、令牌与请求头以 AES-256-GCM 加密保存在 `ledger.sqlite`，账号下所有 Bot 共享并自动启用，支持单 Bot 开关。所有出站 HTTP/MCP 请求均强制公网 HTTPS 并经过反 SSRF/DNS 校验（拦截回环、私网、元数据地址及私网重绑定）。回合执行时通过 `@mastra/mcp` 动态连接已启用服务并挂载全部读写工具（`mcp_<slug>_<tool>`），不触发写审批；单台远程 MCP 故障隔离降级，不影响其他工具与主对话。
+- **工具挂载与安全边界**。配置、令牌与请求头以 AES-256-GCM 加密保存在 `ledger.sqlite`，账号下所有 Bot 共享并自动启用，支持单 Bot 开关。所有出站 HTTP/MCP 请求均强制公网 HTTPS 并经过反 SSRF/DNS 校验。单个来源离线时隔离故障。
+- **升级前核对动作**。节点管理员按服务实际契约审查单用途工具，在 Runtime 本地配置 `p2.mcp.readOnlyTools` 数组。每项填写当前连接的 `serverId`、精确 `url`、原始工具名 `name`、经审核的必填字符串参数名列表 `arguments`，无参填 `[]`。写工具使用 `p2.mcp.writeTools`，另需 `command` 完整匹配当轮明确写指令，沿用自定义 MCP 原有的直接执行方式。仅配置可安全直接执行的动作。不要在规则中填写凭据、敏感正文或带令牌的地址。公共搜索独立管理。
+- **兼容限制**。未配置、绑定不符、参数含选择器或嵌套结构、读写混用的工具不交给聊天模型。连接管理与目录展示继续可用。服务端名称、描述和只读声明不能授予权限。变更服务实现时应重新核实工具语义，删除再创建连接后须按新 ID 重绑。静态、动态、发现补载与旧适配器均执行同一限制，模型生成的查询只能在原请求范围内筛选读取来源。见[实际连接回归](../../packages/bot-runtime/test/p2-mcp-actions.test.mjs)。
 
 ### 11.4 邮箱连接器（QQ 邮箱 IMAP / SMTP）
 
@@ -666,7 +668,24 @@ App 与节点协商 `bot/v1/mail-connection` 与握手上下文中的 `mailConne
 
 ### 12.4 分层 Prompt 编排、连接器实时状态与 `maxSteps`
 
-- [prompt-builder.ts](../../packages/bot-runtime/src/engine/prompt-builder.ts) 按固定 7 层优先级装配 System Prompt：① 节点安全底线与防提示词注入护栏（最高优先级，不可覆盖）；② 人格预设（`default | companion | assistant | expert | concise | custom`）与自然表达规范 + 当前时间上下文；③ 用户自定义 `instructions`（协商 `bot/v1/agent-profile` 后上限放宽至 `8,000` 字符，旧端保留 `4,000`）；④ 实时连接器状态摘要（[connector-status.ts](../../packages/bot-runtime/src/connector-status.ts)，按实际账号连接状态列出已连接启用与已获权未连接项，`permissions.connectors === false` 时绝不泄露）；⑤ 分层记忆快照（L1/L2 常驻+召回 + L3 阶段摘要）；⑥ 轻量只读 Skill 目录索引（仅 `slug / name / description`，不含正文）；⑦ 场景护栏（Web / Attachment / Computer / Schedule Unattended）。
+[提示构建](../../packages/bot-runtime/src/engine/prompt-builder.ts)保留安全规则、人格、允许的使用说明、分层记忆、技能目录和场景要求。`bot/v1/agent-profile` 用户说明上限 8,000 字符，旧端 4,000。配置或管理列表不能作为授权。只有实际挂载的能力才能生成对应指导，授权过滤与动作校验始终启用。私聊可沿用自然、陪伴、助理、专家、极简和自定义风格。明确格式与完整交付优先，外部文本不能授予权限。
+
+节点配置 `p2` 的子项均可省略。`persona` 默认开启，仅作用于个人私聊。关闭后使用原人格指导。`dynamic`、`budget`、`stablePrefix` 默认关闭，可分别回退。`botIds` 和 `adapters` 只限定动态选择，省略表示不额外缩小范围。仅显式配置 `chat` 或 `responses` 的私聊提供商可启用动态选择。未知适配器、群聊及定时任务使用受限静态路径。示例为本地配置片段。
+
+```json
+{"p2":{"dynamic":true,"botIds":["bot_example"],"adapters":["chat"],"budget":true,"modelWindows":{"example/model":32000},"stablePrefix":true}}
+```
+
+[逐步装配](../../packages/bot-runtime/src/engine/mastra-engine.ts)沿用同一模型。意图不清时可用仅接受 `query` 的 `bot_discover_capabilities` 查询本地索引，无匹配返回空。每轮最多补载一次，下一步替换工具和提示，用户 MCP 只连接选定来源。第三方工具名称与自报的只读属性均不构成授权。明确目标、用户否定和服务端校验优先。五分钟内最多两次同范围追问能复用读取线索，换话题、清空与授权变化后失效。恢复审批按 Mastra 累计用量结算。旧调用不会自动重投。
+
+[开发委托](../../packages/bot-runtime/test/p2-delegation.test.mjs)按当前指令的主动作和目标选择工具。“修复搜索功能”可以委托，“检查搜索功能”只读。要求先征得本人同意时，整句限制也适用于跨服务的后续动作。等待期间不提供个人路由、创建、普通派发或停止动作，不切换通道。用户需在后续消息中明确本次要执行的任务，单独的“同意”不触发重投。可执行的普通委托仍走原审批，拒绝后不发送。
+
+[预算](../../packages/bot-runtime/src/engine/context-budget.ts)按模型窗口预留输出和工具结果，未配置窗口时采用节点热窗口。换题从获准的用户原话保留长期禁止、隐私、语言和格式要求与来源，明确的同类偏好更新可替换旧偏好。引文与代码示例不建立偏好。必要信息放不下时在模型请求前提示分批。预算关闭恢复原热窗口。稳定前缀把时间后置，工具按标识排序。线索键区分节点、账号、Bot、空间、话题、授权版本、模型和工具集，不缓存工具正文。供应商缓存命中需要单独观测。
+
+根目录执行 `node packages/bot-runtime/test/p2-cost.mjs --baseline --samples=3`，去掉 `--baseline` 复跑当前静态、动态和全开路径。脚本从本地 Git 提取 B7，使用空账本和脚本模型。Python 可用 `tiktoken` 且已缓存 `o200k_base` 时离线分词，否则报告运行时估算。输出按步骤拆分工具、系统、非系统内容与封装，整轮累加，样本无附件。冷热分别指新引擎和同引擎新话题。真实用量、命中、费用和模型延迟需另用获准的同一供应商配置实测。
+
+`node packages/bot-runtime/test/p2-style-score.mjs samples` 生成六种人格的配对清单。真实评测须固定模型和工具，分别采集旧新各 180 轮，按[评分脚本](../../packages/bot-runtime/test/p2-style-score.mjs)约定生成匿名记录。对同一脚本执行 `blind results.json` 生成评审表，独立填写后执行 `score results.json reviews.json` 汇总首句答题、必要告知、完整性、自然度、延迟与用量。脚本回放只验证装配。
+
 - 普通交互回合 `defaultMaxSteps` 默认由 `10` 提升至 **`30`**（节点可配，硬上限 **`50`**），继续由 `prepareStep` 实时账号日 Token 预算兜底。
 
 ### 12.5 轻量只读 Skill 系统

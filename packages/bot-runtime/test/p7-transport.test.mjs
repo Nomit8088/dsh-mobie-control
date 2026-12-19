@@ -65,8 +65,8 @@ test("two empty topics bind to personal and dev spaces through spaceTarget; requ
   assert.ok(dText.includes(MARK.dev) && dText.includes(MARK.knowledgeDev));
   assertNone(pText, [MARK.dev, MARK.knowledgeDev, MARK.gitlabStatus, MARK.obsidianStatus, MARK.mcpStatus], "personal request");
   assertNone(dText, [MARK.personal, MARK.knowledgePersonal, MARK.obsidianStatus, MARK.mcpStatus], "dev request");
-  // The dev space binds gitlab (read), so only its status reaches the dev prompt.
-  assert.ok(dText.includes(MARK.gitlabStatus));
+  // Space binding alone does not establish a live account connection.
+  assertNone(dText, [MARK.gitlabStatus], "dev without connected instance");
   // Generic extension/MCP tools are not mounted in routed turns; knowledge tools are.
   for (const call of [...p2.calls, ...d2.calls].filter(c => c.kind === "stream")) {
     assert.equal(call.tools.includes(MARK.extraTool), false, "extension tool mounted in a routed turn");
@@ -154,9 +154,9 @@ test("a client without bot/v1/spaces keeps ordinary chat and is refused bound to
   const chat = await f.turn(legacy, { text: "普通聊天" });
   assert.equal(chat.terminal.status, "completed", JSON.stringify(chat.terminal.error));
   assert.equal(chat.started.space, undefined);
-  // A client without spaces keeps the legacy tool set and connector statuses (documented behaviour).
+  // A legacy session keeps independent extensions but cannot inject management statuses.
   assert.ok(chat.calls.find(c => c.kind === "stream").tools.includes(MARK.extraTool));
-  assert.ok(visible(chat.calls).includes(MARK.obsidianStatus));
+  assertNone(visible(chat.calls), [MARK.obsidianStatus, MARK.gitlabStatus, MARK.mcpStatus], "legacy statuses");
   assertNone(visible(chat.calls), [MARK.personal, MARK.dev, MARK.knowledgePersonal], "legacy request");
   assert.equal(chat.calls.find(c => c.kind === "stream").tools.includes("bot_knowledge_probe"), false);
   const bound = await f.turn(legacy, { threadId: personal, text: "读个人话题" });

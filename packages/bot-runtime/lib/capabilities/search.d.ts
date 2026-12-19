@@ -85,7 +85,24 @@ export declare function createGoogleConnectionTool(params: {
     readonly now: () => number;
     readonly readOnlyOnly?: boolean;
 }): Tool<{
-    action: "search" | "read";
+    name?: unknown;
+    content?: unknown;
+    mimeType?: unknown;
+    parentId?: unknown;
+    summary?: unknown;
+    start?: unknown;
+    end?: unknown;
+    description?: unknown;
+    location?: unknown;
+    attendees?: unknown;
+    to?: unknown;
+    cc?: unknown;
+    bcc?: unknown;
+    subject?: unknown;
+    body?: unknown;
+    threadId?: unknown;
+    inReplyTo?: unknown;
+    action: "search" | "send" | "read" | "create_draft" | "create_event" | "update_event" | "delete_event" | "create_file" | "update_file";
     service: "gmail" | "calendar" | "drive";
     query?: string | undefined;
     id?: string | undefined;

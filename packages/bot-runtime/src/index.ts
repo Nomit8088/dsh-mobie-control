@@ -472,7 +472,9 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
   );
 
   const mcp = options.mcp && new BotMcpConnections(
-    options.mcp, ledger.mcp, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now,
+    { ...options.mcp, readOnlyTools: config.p2?.mcp?.readOnlyTools ?? options.mcp.readOnlyTools,
+      writeTools: config.p2?.mcp?.writeTools ?? options.mcp.writeTools },
+    ledger.mcp, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now,
   );
 
   const mail = options.mail && new BotMailConnections(

@@ -44,7 +44,6 @@ import {
   isBotChatImageMimeType,
   type BotAttachmentRef,
   type BotComputerExecPolicy,
-  type BotConnectorHint,
   type BotContextV1,
   type BotDshDispatchReceipt,
   type BotMemoryScope,
@@ -70,11 +69,12 @@ import { createNativeSpeechInput } from "../speech/native.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { botAppearancePreference, botPrefKey, botThreadSuggestionKey } from "../store/bot-home-prefs.ts";
 import { replyTurnId, type BotLoadedDeliverable, type BotStoreSnapshot } from "../store/bot-store.ts";
+import { canManageConnector, connectorGuide } from "../store/bot-connector-guide.ts";
 import { planReply, type ReplyPlan } from "../chat/bot-reply-plan.ts";
 import { replyPaintStore, replyRows } from "../chat/bot-reply-view.ts";
 import { BotLatestButton, useBotReading } from "../ui/codex/BotReading.tsx";
 import { createEmptyBotTasksState } from "../store/bot-tasks.ts";
-import { isBotDshTool } from "../store/bot-dsh-view.ts";
+import { botDshApprovalTarget, isBotDshTool, scopedDshHosts, scopedDshTasks } from "../store/bot-dsh-view.ts";
 import type { PlatformBusinessState } from "../store/platform-business.ts";
 import { resolveBotAppearance } from "../theme/bot-appearance.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
@@ -355,7 +355,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [quickOpen, setQuickOpen] = useState(false);
   const [startInMemory, setStartInMemory] = useState(false);
-  const [chatConnector, setChatConnector] = useState<BotConnectorHint | null>(null);
+  const [chatConnector, setChatConnector] = useState<BotConnectorRoute | null>(null);
   const [fallbackDetailsPage, setFallbackDetailsPage] = useState<"menu" | "memory" | "devices" | "more" | "computer" | BotConnectorRoute>("menu");
   const [fallbackComputerBusy, setFallbackComputerBusy] = useState(false);
   const [fallbackComputerError, setFallbackComputerError] = useState<string | null>(null);
@@ -377,7 +377,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const [modelPickerContext, setModelPickerContext] = useState<BotContextV1 | null>(null);
   const [schedulesOpen, setSchedulesOpen] = useState(false);
   const [queueContext, setQueueContext] = useState<BotContextV1 | null>(null);
-  const [taskCenterOpen, setTaskCenterOpen] = useState(false);
+  const [taskCenterRequested, setTaskCenterOpen] = useState(false);
   const [threadsOpen, setThreadsOpen] = useState(false);
   const [memoryScreen, setMemoryScreen] = useState<{ visible: boolean; scope: BotMemoryScope }>({
     visible: false,
@@ -501,9 +501,47 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const isConnected = active?.connectionState === "connected";
   const offlineReadOnly = active?.offlineReadOnly === true;
   const revoked = active?.connectionState === "revoked";
-  const dshAuthorized = !!active?.context && botStore?.isCurrentDshConnection(active.context) === true;
+  const canManageDsh = !!active?.context && botStore?.isCurrentDshConnection(active.context) === true;
+  const dshContext = appForeground && canManageDsh ? active.context : null;
+  const botHosts = dshContext && active?.dshAccess?.context === dshContext ? active.dshAccess.hosts : null;
+  const dshThread = active?.activeThreadId ?? dshContext?.threadId ?? "";
+  const dshApproval = active?.pendingConfirmations.find(c => isBotDshTool(c.confirmation.toolName))?.confirmation;
+  const dshTurn = dshApproval?.turnId ?? active?.streaming?.turnId;
+  const dshSpace = (dshTurn && spacesSnapshot.turnRoutes[dshTurn]?.spaceId) || botStore?.spaces.sendTarget(dshThread)
+    || spacesSnapshot.threadRoutes[dshThread]?.spaceId;
+  const spaceRevision = spacesSnapshot.items.find(item => item.spaceId === dshSpace)?.revision;
+  const [spaceAccess, setSpaceAccess] = useState<{ context: BotContextV1; space: string; revision: number; hosts: ReadonlySet<string>; source: ReadonlySet<string> } | null>(null);
+  const dshHosts = !dshSpace ? botHosts : spaceAccess && spaceAccess.context === dshContext && spaceAccess.source === botHosts
+    && spaceAccess.space === dshSpace && spaceAccess.revision === spaceRevision ? spaceAccess.hosts : null;
+  const dshAuthorized = !!dshHosts?.size;
+  const hasDshReceipt = useMemo(() => active?.messages.some(message => message.dshDispatches?.length
+    && (dshSpace || !botStore?.spaces.messageRoute(message.messageId))), [active?.messages, botStore, dshSpace, spacesSnapshot.turnRoutes]);
+  const needsDsh = detailsOpen || taskCenterRequested || !!active?.tasks.items.length || !!active?.tasks.summaryItems.length
+    || !!dshApproval
+    || active?.streaming?.tools.some(tool => isBotDshTool(tool.toolName)) || hasDshReceipt;
+  useEffect(() => {
+    if (!dshContext || !botStore || !needsDsh) return;
+    const controller = new AbortController();
+    // The node's account-wide list probes hosts. Never use it for discovery inside a routed space.
+    if (dshSpace) {
+      setSpaceAccess(null);
+      if (!botHosts?.size || !platformAccount || !spaceRevision) return;
+      void platformAccount.listBotSpacePolicies({ nodeId, botId, registrationId: dshContext.registrationId }, controller.signal).then(result => {
+        if (!result.ok || !result.value || controller.signal.aborted || !botStore.isCurrentDshConnection(dshContext)) return;
+        const hosts = scopedDshHosts(botHosts, result.value.items, botId, dshSpace, spaceRevision);
+        setSpaceAccess({ context: dshContext, space: dshSpace, revision: spaceRevision, hosts, source: botHosts });
+      }).catch(() => {});
+    } else {
+      void botStore.dshConnection(dshContext, { action: "list" }, controller.signal).catch(() => {});
+    }
+    return () => controller.abort();
+  }, [botStore, dshContext, needsDsh, detailsOpen, dshSpace, spaceRevision, dshSpace ? botHosts : null, platformAccount, nodeId, botId, dshApproval?.confirmId]);
+  const taskCenterOpen = dshAuthorized && taskCenterRequested;
+  useEffect(() => { if (!dshAuthorized) setTaskCenterOpen(false); }, [dshAuthorized]);
   const visibleConfirmations = useMemo(() => (active?.pendingConfirmations ?? []).filter(entry =>
-    dshAuthorized || !isBotDshTool(entry.confirmation.toolName)), [active?.pendingConfirmations, dshAuthorized]);
+    !isBotDshTool(entry.confirmation.toolName) || (dshHosts?.has(botDshApprovalTarget(entry.confirmation)?.hostId ?? "")
+      && (spacesSnapshot.turnRoutes[entry.confirmation.turnId]?.spaceId ?? spacesSnapshot.threadRoutes[dshThread]?.spaceId) === dshSpace)),
+    [active?.pendingConfirmations, dshHosts, dshSpace, dshThread, spacesSnapshot.turnRoutes, spacesSnapshot.threadRoutes]);
   const canManageComputerSettings = canManageBotComputerSettings(active?.context, active?.computer, revoked);
   const canShowComputerEntry = shouldShowBotComputerEntry(active?.context, active?.computer, revoked);
   const computerCapsule = canShowComputerEntry
@@ -680,10 +718,10 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   }, [revoked]);
 
   useEffect(() => {
-    if (typeof fallbackDetailsPage !== "string" && (!session || (fallbackDetailsPage.initialConnectorId === "dsh" && !dshAuthorized))) {
+    if (typeof fallbackDetailsPage !== "string" && (!session || (fallbackDetailsPage.initialConnectorId === "dsh" && !canManageDsh))) {
       setFallbackDetailsPage(session ? "devices" : "menu");
     }
-  }, [fallbackDetailsPage, session, dshAuthorized]);
+  }, [fallbackDetailsPage, session, canManageDsh]);
   useEffect(() => {
     if (!canShowComputerEntry) {
       setComputerModalOpen(false);
@@ -723,15 +761,16 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   } : null, [session?.platformOrigin, session?.accountId, accountGeneration, nodeId, botId,
     active?.context, active?.connectionState, active?.connectionSerial, offlineReadOnly, spaceThreadId, threadSpaceKey]);
   const threadSpaceLabel = supportsSpaces ? threadSpaceSubtitle(spacesSnapshot, spaceThreadId) : null;
-  const personalContext = appForeground && active?.context ? botStore?.personalContext() : null;
+  const personalContext = dshAuthorized && !dshSpace && active?.context ? botStore?.personalContext() : null;
   const queueTargets = useMemo(() => personalContext && personalContext === active?.context
-    ? personalTargets(active.messages) : [], [personalContext, active?.context, active?.messages]);
+    ? personalTargets(active.messages.filter(message => !botStore?.spaces.messageRoute(message.messageId))).filter(receipt => dshHosts?.has(receipt.hostId))
+    : [], [personalContext, active?.context, active?.messages, dshHosts, botStore]);
   useEffect(() => {
     if (personalContext !== queueContext || !queueTargets.length) setQueueContext(null);
   }, [personalContext, queueContext, queueTargets.length]);
   const taskInteractionsSupported = supportsBotTaskInteractions(active?.context);
   const taskFilesSupported = supportsBotTaskFiles(active?.context);
-  const dispatchContext = active && !revoked ? botStore?.taskDispatchContext() : null;
+  const dispatchContext = dshAuthorized && !dshSpace ? botStore?.taskDispatchContext() : null;
   const taskQueueSupported = supportsBotTaskQueue(active?.context) && spaceThreadId === active?.context?.threadId
     && !botStore?.spaces.threadSpace(spaceThreadId) && !botStore?.spaces.sendTarget(spaceThreadId ?? "");
   const taskQueueSubmitSupported = !!dispatchContext && !botStore?.taskDispatch.state && supportsBotTaskQueueSubmit(active?.context)
@@ -749,12 +788,12 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     // Zero-RPC: label snapshots that already have a verified phone copy for this scope and digest.
     if (botStore && openTaskFilesKey) void botStore.checkTaskFileLocalCopies(openTaskFilesKey);
   }, [botStore, openTaskFilesKey, openTaskFiles]);
-  const taskState = useMemo(() => active?.tasks ?? createEmptyBotTasksState(), [active?.tasks]);
+  const taskState = useMemo(() => active?.tasks && dshHosts ? scopedDshTasks(active.tasks, dshHosts) : createEmptyBotTasksState(), [active?.tasks, dshHosts]);
   const taskSummaryBar = useMemo(
     () => botTaskSummaryBarView(taskState, { revoked, hasUnknownTurn }),
     [taskState, revoked, hasUnknownTurn],
   );
-  const canShowTasksMenu = Boolean(!revoked && (taskState.supported || taskState.baseSupported || dshAuthorized || taskState.items.length > 0));
+  const canShowTasksMenu = dshAuthorized && (taskState.supported || taskState.baseSupported || taskState.items.length > 0);
   const tasksMenuSubtitle = taskSummaryBar.visible
     ? `${taskSummaryBar.label} · ${taskSummaryBar.detail}`
     : taskState.supported
@@ -910,9 +949,9 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   // History includes tool-only assistant records. Keep rows that carry reply cards or a preview.
   const transcriptMessages = useMemo(() => (active?.messages ?? []).filter(message =>
     message.role === "user" || message.text.trim() || message.truncated || message.deliverables?.length ||
-    message.dshDispatches?.length || message.sources?.length || message.connectorHints?.length ||
+    message.dshDispatches?.some(receipt => dshHosts?.has(receipt.hostId)) || message.sources?.length ||
     message.memoryEvents?.length || message.threadSuggestion || computerRecordByMessageId.has(message.messageId)
-  ), [active?.messages, computerRecordByMessageId]);
+  ), [active?.messages, computerRecordByMessageId, dshHosts]);
   const haptic = useHaptics();
   const [turnFocus, setTurnFocus] = useState({ key: "", pulse: 0 });
   const [focusPulse, setFocusPulse] = useState(0);
@@ -1325,15 +1364,6 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     showToast(res.message, "warn");
   }, [showToast]);
 
-  if (!botStore) {
-    return (
-      <View style={[styles.screen, { backgroundColor: colors.bg, justifyContent: "center", padding: metrics.space.xl, ...screenEdges(insets) }]}>
-        <Hint>Bot 服务不可用</Hint>
-        <ActionButton label="返回" onPress={back} style={{ alignSelf: "flex-start", marginTop: metrics.space.md }} />
-      </View>
-    );
-  }
-
   const liveEntry = snapshot?.bots.find(item => item.nodeId === nodeId && item.bot.botId === botId);
   const cachedEntry = snapshot?.cachedBots.find(item => item.nodeId === nodeId && item.botId === botId);
   const title = personalItem?.displayName ?? liveEntry?.bot.displayName ?? cachedEntry?.displayName ?? active?.displayName ?? "Bot";
@@ -1348,6 +1378,40 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     Boolean(personalItem) &&
     ownerScope !== null &&
     (lifecycle === "ready" || lifecycle === "failed" || lifecycle === "disabled");
+
+  const request = canManagePersonal && lifecycle === "ready" && platformAccount && isConnected && !offlineReadOnly && !threadRoute
+    && active?.connectorRequest && active.connectorRequest.context === active.context && active.connectorRequest.threadId === spaceThreadId
+    && botStore && canManageConnector(botStore, active.context, active.connectorRequest.connector) ? active.connectorRequest : null;
+  const [guide, setGuide] = useState<{ request: NonNullable<typeof request>; label: string } | null>(null);
+  useEffect(() => {
+    setGuide(null);
+    if (!request || !botStore || !appForeground || chatConnector || detailsOpen) return;
+    const controller = new AbortController();
+    void connectorGuide(botStore, request.context, request, controller.signal).then(label => {
+      if (!controller.signal.aborted && label) setGuide({ request, label });
+    });
+    return () => controller.abort();
+  }, [request, botStore, appForeground, chatConnector, detailsOpen]);
+  useEffect(() => { setChatConnector(null); }, [request]);
+  if (!botStore) {
+    return (
+      <View style={[styles.screen, { backgroundColor: colors.bg, justifyContent: "center", padding: metrics.space.xl, ...screenEdges(insets) }]}>
+        <Hint>Bot 服务不可用</Hint>
+        <ActionButton label="返回" onPress={back} style={{ alignSelf: "flex-start", marginTop: metrics.space.md }} />
+      </View>
+    );
+  }
+  const connectionGuide = appForeground && request && guide?.request === request ? {
+    connector: request.connector, label: guide.label, onPress: () => {
+      const current = botStore.getSnapshot();
+      if (current.active?.connectorRequest !== request || current.personal.scope !== ownerScope
+        || (current.active.activeThreadId ?? current.active.context?.threadId) !== request.threadId
+        || botStore.spaces.threadSpace(request.threadId) || !canManageConnector(botStore, request.context, request.connector)) return;
+      Keyboard.dismiss();
+      const id = request.service === "calendar" ? "google-calendar" : request.service === "drive" ? "google-drive" : request.service ?? request.connector;
+      setChatConnector(guide.label === "连接设置" ? {} : { initialConnectorId: id });
+    },
+  } : undefined;
 
   const botStatus = deriveBotStatus({
     connectionState: active?.connectionState,
@@ -1701,7 +1765,8 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
             </View>
           );
         })()}
-        {dshAuthorized ? msg.dshDispatches?.map((receipt, index) => (
+        {dshAuthorized && (!botStore.spaces.messageRoute(msg.messageId) || botStore.spaces.messageRoute(msg.messageId)?.spaceId === dshSpace)
+          ? msg.dshDispatches?.filter(receipt => dshHosts?.has(receipt.hostId)).map((receipt, index) => (
           <Pressable key={`${receipt.hostId}:${receipt.sessionId}:${index}`} accessibilityRole="button"
             accessibilityLabel={`在工作台打开 ${receipt.hostName} 的会话`}
             onPress={() => { Keyboard.dismiss(); onOpenDshReceipt(receipt); }}
@@ -1716,13 +1781,9 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
             <ChevronRightIcon size={11} color={colors.textTertiary} />
           </Pressable>
         )) : null}
-        {msg.sources?.length || msg.connectorHints?.length ? (
-          <BotReplySources sources={msg.sources} connectorHints={msg.connectorHints}
+        {msg.sources?.length || (connectionGuide && request?.messageId === msg.messageId) ? (
+          <BotReplySources sources={msg.sources} guide={request?.messageId === msg.messageId ? connectionGuide : undefined}
             linksEnabled={isConnected && !offlineReadOnly}
-            onManageConnector={isConnected && platformAccount ? connector => {
-              Keyboard.dismiss();
-              setChatConnector(connector);
-            } : undefined}
             onLinkError={() => showToast("无法打开来源链接", "warn")} />
         ) : null}
         {msg.role === "assistant" && msg.memoryEvents?.length && supportsMemory ? (
@@ -2091,7 +2152,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
 
       {personalContext && queueTargets.length > 0 && <ActionButton label={`接续会话 · ${queueTargets.length}`}
         size="sm" style={{ marginHorizontal: metrics.space.lg, marginVertical: metrics.space.xs }} onPress={() => { Keyboard.dismiss(); setQueueContext(personalContext); }} />}
-      {taskSummaryBar.visible ? (
+      {canShowTasksMenu && taskSummaryBar.visible ? (
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={taskSummaryBar.accessibilityLabel}
@@ -2370,8 +2431,8 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         }}
       />
 
-      {chatConnector && platformAccount && !revoked ? (
-        <AppConnectionsModal initialConnectorId={chatConnector} client={platformAccount}
+      {chatConnector && request && platformAccount ? (
+        <AppConnectionsModal {...chatConnector} client={platformAccount}
           target={{ nodeId, botId, displayName: title }} onClose={() => setChatConnector(null)} />
       ) : null}
 
@@ -2482,7 +2543,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
               : undefined
           }
           skillsSubtitle={skillsSummarySubtitle}
-          dshAuthorized={dshAuthorized}
+          dshAuthorized={canManageDsh}
           computerSettingsOption={
             canManageComputerSettings && isConnected && active?.computer
               ? {
@@ -2515,7 +2576,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
           onClose={() => setDetailsOpen(false)}
         />
       ) : !detailsOpen || taskCenterOpen ? null : typeof fallbackDetailsPage !== "string" ? (
-        session && platformAccount && !revoked && (fallbackDetailsPage.initialConnectorId !== "dsh" || dshAuthorized) ? <AppConnectionsModal {...fallbackDetailsPage} client={platformAccount} target={{ nodeId, botId, displayName: title }}
+        session && platformAccount && !revoked && (fallbackDetailsPage.initialConnectorId !== "dsh" || canManageDsh) ? <AppConnectionsModal {...fallbackDetailsPage} client={platformAccount} target={{ nodeId, botId, displayName: title }}
           onClose={() => setFallbackDetailsPage("devices")} /> : null
       ) : (
         <ConnectorPage key={fallbackDetailsPage}
@@ -2654,7 +2715,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
                 />
               ) : null}
               {session && platformAccount && !revoked && (liveEntry || cachedEntry || active?.context) ? (
-                <BotConnectorSettingsRows onOpen={setFallbackDetailsPage} dshAuthorized={dshAuthorized} />
+                <BotConnectorSettingsRows onOpen={setFallbackDetailsPage} dshAuthorized={canManageDsh} />
               ) : null}
             </>
           ) : fallbackDetailsPage === "memory" ? (

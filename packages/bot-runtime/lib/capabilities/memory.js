@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { createTool } from "@mastra/core/tools";
 import { z } from "zod";
 import { BOT_MEMORY_CATEGORIES, BOT_MEMORY_MAX_CONTENT, BOT_MEMORY_MAX_EVENTS_PER_TURN, BOT_MEMORY_MAX_KEY, BOT_MEMORY_MAX_TAGS, BOT_MEMORY_MAX_TAG_LEN, BotError, } from "@dsh-mobile/protocol";
+import { createContextAccess } from "../engine/context-access.js";
 import { GLOBAL_MEMORY_CATEGORIES, isExplicitGlobalRequest } from "../space-memory.js";
 export function createTurnMemoryEventCollector() {
     const events = [];
@@ -28,6 +29,26 @@ function summarizeChange(prefix, content) {
     const clipped = compact.length > 60 ? `${compact.slice(0, 59)}…` : compact;
     return `${prefix}：${clipped}`;
 }
+function historyMatches(hits, access, query, limit = 8) {
+    return hits.filter(access.history).slice(0, limit).map(({ messageId, threadId, role, createdAt, content }) => {
+        // Keep the matched wording even when the decision was near the end of a long post.
+        let excerpt = content;
+        if (content.length > 600) {
+            const index = content.toLowerCase().indexOf(query.trim().toLowerCase());
+            const start = Math.max(0, Math.min(index - 170, content.length - 598));
+            const end = start + 598;
+            excerpt = (start ? "…" : "") + content.slice(start, end).replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/g, "") + (end < content.length ? "…" : "");
+        }
+        return { messageId, threadId, role, excerpt, createdAt };
+    });
+}
+function savedMemoryProjection(result, access) {
+    if (!result.previous || access.memory(result.previous))
+        return result.item;
+    // Upsert can reuse an earlier slot's key and tags even when the caller never supplied them.
+    const { key: _key, tags: _tags, ...item } = result.item;
+    return { ...item, tags: [] };
+}
 /**
  * Creates strictly scoped, read/write guarded Personal Agent tools:
  * - `bot_memory_search` (read-only)
@@ -38,8 +59,9 @@ function summarizeChange(prefix, content) {
 export function createPersonalAgentTools(options) {
     const { scope, threadId, memoryStore, threadStore, skillManager, skillPermissionContext, disabledSkillIds = [], memoryEnabled, inheritAccountMemory, maxAccountMemories, maxBotMemories, unattended, eventCollector, now, space, } = options;
     const tools = {};
+    const access = options.contextAccess ?? createContextAccess([], threadId, space && { memory: space.memory, accountId: scope.accountId });
     if (space)
-        Object.assign(tools, createSpaceMemoryTools(options, space));
+        Object.assign(tools, createSpaceMemoryTools(options, space, access));
     if (memoryStore && !space) {
         tools.bot_memory_search = createTool({
             id: "bot_memory_search",
@@ -65,7 +87,7 @@ export function createPersonalAgentTools(options) {
                     limit: input.limit ?? 10,
                     includeAccountScope: inheritAccountMemory,
                 });
-                return { items };
+                return { items: items.filter(access.memory) };
             },
         });
     }
@@ -85,17 +107,9 @@ export function createPersonalAgentTools(options) {
                     accountId: scope.accountId,
                     query: input.query,
                     threadId: input.currentThreadOnly === false ? undefined : threadId,
-                    limit: input.limit ?? 8,
+                    limit: 25,
                 });
-                return {
-                    matches: hits.map(h => ({
-                        messageId: h.messageId,
-                        threadId: h.threadId,
-                        role: h.role,
-                        excerpt: h.content.length > 600 ? `${h.content.slice(0, 599)}…` : h.content,
-                        createdAt: h.createdAt,
-                    })),
-                };
+                return { matches: historyMatches(hits, access, input.query, input.limit) };
             },
         });
     }
@@ -146,7 +160,7 @@ export function createPersonalAgentTools(options) {
                             : {}),
                         at: now(),
                     });
-                    return { saved: true, created: res.created, item: res.item };
+                    return { saved: true, created: res.created, item: savedMemoryProjection(res, access) };
                 }
                 catch (error) {
                     if (error instanceof BotError) {
@@ -206,7 +220,7 @@ export function createPersonalAgentTools(options) {
                             : {}),
                         at: now(),
                     });
-                    return { updated: true, item: res.item };
+                    return { updated: true, item: savedMemoryProjection(res, access) };
                 }
                 catch (error) {
                     if (error instanceof BotError) {
@@ -295,7 +309,7 @@ function toolError(error) {
  * model cannot name a space or an account. Each tool re-checks the grant before reading or writing
  * and again before returning, so a revoke, logout or policy change mid-call returns nothing.
  */
-function createSpaceMemoryTools(options, space) {
+function createSpaceMemoryTools(options, space, access) {
     const { scope, threadId, threadStore, memoryEnabled, inheritAccountMemory, maxAccountMemories, maxBotMemories, unattended, eventCollector, now } = options;
     const { route, memory } = space;
     const view = {
@@ -338,7 +352,7 @@ function createSpaceMemoryTools(options, space) {
                 return { items: [], note: "Account memory inheritance is disabled for this Bot." };
             }
             check();
-            const items = memory.search(view, input.query, { scope: requestedScope, category: input.category, limit: input.limit ?? 10 });
+            const items = memory.search(view, input.query, { scope: requestedScope, category: input.category, limit: input.limit ?? 10 }).filter(access.memory);
             check();
             return { items };
         },
@@ -363,19 +377,12 @@ function createSpaceMemoryTools(options, space) {
                     accountId: scope.accountId,
                     query: input.query,
                     threadId: wholeSpace ? undefined : contextId,
-                    limit: input.limit ?? 8,
+                    limit: 25,
                     space: wholeSpace ? { spaceId: route.spaceId } : { spaceId: route.spaceId, contextId },
                 });
+                const matches = historyMatches(hits, access, input.query, input.limit);
                 check();
-                return {
-                    matches: hits.map(h => ({
-                        messageId: h.messageId,
-                        threadId: h.threadId,
-                        role: h.role,
-                        excerpt: h.content.length > 600 ? `${h.content.slice(0, 599)}…` : h.content,
-                        createdAt: h.createdAt,
-                    })),
-                };
+                return { matches };
             },
         });
     }
@@ -427,7 +434,7 @@ function createSpaceMemoryTools(options, space) {
                     : memory.saveSpace(view, { ...fields, source: "tool", actor: "ai", maxPerScope: maxBotMemories, now: now() });
                 recordChange(res.created ? "created" : "updated", evidence ? "account" : "bot", res);
                 check();
-                return { saved: true, created: res.created, item: res.item, ...(evidence ? { level: "global", note: globalNote } : {}) };
+                return { saved: true, created: res.created, item: savedMemoryProjection(res, access), ...(evidence ? { level: "global", note: globalNote } : {}) };
             }
             catch (error) {
                 return toolError(error);
@@ -473,7 +480,7 @@ function createSpaceMemoryTools(options, space) {
                 }
                 recordChange("updated", input.scope, res);
                 check();
-                return { updated: true, item: res.item, ...(level === "global" ? { level: "global", note: globalNote } : {}) };
+                return { updated: true, item: savedMemoryProjection(res, access), ...(level === "global" ? { level: "global", note: globalNote } : {}) };
             }
             catch (error) {
                 return toolError(error);

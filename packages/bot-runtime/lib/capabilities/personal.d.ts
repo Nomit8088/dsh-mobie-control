@@ -23,6 +23,6 @@ export declare function personalTool(service: BotDshDispatch, actor: BotSessionA
     action: "route";
     hostId: string;
     workspaceId: string;
-    choice: "only_match" | "explicit_session" | "new_task" | "explicit_new";
+    choice: "explicit_new" | "only_match" | "explicit_session" | "new_task";
     sessionId?: string | undefined;
 }, unknown, unknown, unknown, import("@mastra/core/tools").ToolExecutionContext<unknown, unknown, unknown>, "bot_dsh_personal", unknown>;

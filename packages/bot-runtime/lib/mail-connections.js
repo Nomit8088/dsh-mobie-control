@@ -36,6 +36,9 @@ export class BotMailConnections {
     isConfigured(provider) {
         return this.#providers.includes(provider);
     }
+    turnVersion(actor) {
+        return this.store.get(this.accountKey(actor)).revision;
+    }
     isAvailable(session, provider) {
         return this.isAvailableForActor(session, provider, () => this.assertAccess(session));
     }

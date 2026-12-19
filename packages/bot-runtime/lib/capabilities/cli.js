@@ -42,6 +42,8 @@ const DESCRIPTIONS = {
 export function createCliConnectorTools(params) {
     const tools = {};
     for (const connector of params.cli.connectors) {
+        if (!params.cli.isAvailable?.(connector))
+            continue;
         const meta = DESCRIPTIONS[connector];
         tools[meta.id] = createTool({
             id: meta.id,
@@ -63,11 +65,15 @@ export function createCliConnectorTools(params) {
                     throw new BotError("turn/cancelled");
                 let outcome = "failed";
                 try {
-                    if (params.cli.isAvailable && !params.cli.isAvailable(connector)) {
+                    if (!params.cli.isAvailable?.(connector)) {
                         outcome = "unavailable";
                         return { status: "unavailable", stdout: "", stderr: "", truncated: false };
                     }
                     const result = await params.cli.execute(connector, args, params.signal);
+                    if (params.signal.aborted)
+                        throw new BotError("turn/cancelled");
+                    if (!params.cli.isAvailable?.(connector))
+                        throw new BotError("capability/unavailable");
                     outcome = result.exitCode === 0 ? "allowed" : "cli_error";
                     return {
                         status: result.exitCode === 0 ? "ok" : "error",

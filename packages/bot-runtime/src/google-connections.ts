@@ -243,12 +243,14 @@ export class BotGoogleConnections {
           grants.push({ botId: session.botId, epoch: session.authEpoch.botGrant, services: nextServices });
         }
         this.save(key, row, { ...record, grants }, true);
+        this.#changes.set(JSON.stringify([key, session.botId]), row.revision + 1);
         return { action: request.action, connection: this.view(session, key) };
       }
       case "disconnect": {
         const row = this.store.get(key);
         if (!row.sealed || row.revision !== request.revision) throw new BotError("google/connection-conflict");
         this.store.write(key, row, { revision: row.revision + 1, sealed: null });
+        this.#changes.set(key, row.revision + 1);
         for (const attempt of this.#attempts.values()) {
           if (attempt.accountKey === key && attempt.status === "pending") this.endAttempt(attempt, "cancelled");
         }
@@ -330,6 +332,7 @@ export class BotGoogleConnections {
       const grants = previous && this.currentEpoch(previous, attempt.session) && sameClient ? previous.grants : [];
       this.save(key, row, { ...identity, clientId: this.options.clientId, accountEpoch: account, nodeEpoch: node,
         services, grants: this.restrictGrants(grants, services), ...this.tokenFields(tokens, refreshToken) }, true);
+      this.#changes.set(key, row.revision + 1);
       this.endAttempt(attempt, "connected");
       return true;
     } catch {
@@ -344,6 +347,12 @@ export class BotGoogleConnections {
 
   private tokenFields(tokens: GoogleOAuthTokens, refreshToken: string) {
     return { accessToken: tokens.accessToken, refreshToken, accessExpiresAt: this.now() + tokens.expiresIn * 1000 };
+  }
+
+  readonly #changes = new Map<string, number>();
+  turnVersion(actor: BotConnectorActor) {
+    const key = this.accountKey(actor);
+    return [this.#changes.get(key), this.#changes.get(JSON.stringify([key, actor.botId]))];
   }
 
   availableServices(session: BotSessionActor): readonly BotGoogleService[] {

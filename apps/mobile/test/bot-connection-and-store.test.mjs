@@ -328,7 +328,7 @@ async function createBotTestHarness(t, options = {}) {
         case "bot/obsidian/connection":
         case "bot/task/resolve":
         case "bot/dsh/connection":
-          return options.appConnections?.handle(clientFrame, replyOk, replyErr);
+          return options.appConnections?.handle(clientFrame, replyOk, replyErr, expectedOffer.binding.botId);
         case "bot/schedule/list":
           return replyOk({ schedules });
         case "bot/schedule/create": {
@@ -553,7 +553,7 @@ async function createBotTestHarness(t, options = {}) {
       nodePublicKey: b64urlEncode(nodePub),
       nodeKeyFingerprint: nodeKeyFp,
       definitionRevision: 1,
-      grantEpoch: 3,
+      grantEpoch: targetBotId === "writer" ? writerDirItem.grantEpoch : botDirItem.grantEpoch,
       leaseId,
       expiresAt: now + 300_000,
     };
@@ -575,7 +575,7 @@ async function createBotTestHarness(t, options = {}) {
           leaseId,
           loginSessionId,
           deviceKeyFingerprint,
-          authEpoch: { account: 1, node: 1, registration: 1, botGrant: 3 },
+          authEpoch: { account: 1, node: 1, registration: 1, botGrant: binding.grantEpoch },
           policyRevision: 1,
           issuedAt: now,
           expiresAt: now + 300_000,
@@ -676,8 +676,11 @@ test("Bot DSH needs the negotiated marker and uses the current Bot socket for it
   await current.store.openBot(current.nodeId, current.botId);
   const context = current.store.getSnapshot().active.context;
   assert.equal(current.store.isCurrentDshConnection(context), true);
+  assert.equal(current.store.getSnapshot().active.dshAccess, null);
   assert.deepEqual(await current.store.dshConnection(context, { action: "list" }), { botEnabled: false, hosts });
+  assert.equal(current.store.getSnapshot().active.dshAccess.hosts.size, 0);
   assert.deepEqual(await current.store.dshConnection(context, { action: "toggle", botEnabled: true }), { botEnabled: true, hosts });
+  assert.deepEqual([...current.store.getSnapshot().active.dshAccess.hosts], [hosts[0].hostId]);
   assert.deepEqual(current.rpcCalls.filter(call => call.method === "bot/dsh/connection").map(call => call.args),
     [{ action: "list" }, { action: "toggle", botEnabled: true }]);
   defer = true;
@@ -690,11 +693,16 @@ test("Bot DSH needs the negotiated marker and uses the current Bot socket for it
 });
 
 test("Bot DSH confirmations are one-shot and receipts project from terminal and history without entering cache", async t => {
+  const receipt = { hostId: "h_" + "c".repeat(32), hostName: "Studio", workspaceName: "Repo", sessionId: "session-42" };
+  let allowed = false;
   const h = await createBotTestHarness(t, { appConnections: {
     caps: [BOT_CAP_DSH_DISPATCH], markers: { dshDispatch: true },
+    handle(_frame, reply, deny) {
+      if (!allowed) return deny("permission/denied", "revoked");
+      reply({ botEnabled: true, hosts: [{ hostId: receipt.hostId, displayName: "Studio", displayAlias: null, online: true }] });
+    },
   } });
   await h.store.openBot(h.nodeId, h.botId);
-  const receipt = { hostId: "h_" + "c".repeat(32), hostName: "Studio", workspaceName: "Repo", sessionId: "session-42" };
   const now = Date.now();
   const confirmation = { confirmId: "c_dsh", turnId: "turn_dsh", toolCallId: "call_dsh", toolName: "bot_dsh_dispatch",
     title: "Confirm", summary: "Studio", argsDigest: "c".repeat(64), createdAt: now, expiresAt: now + 60_000,
@@ -703,6 +711,16 @@ test("Bot DSH confirmations are one-shot and receipts project from terminal and 
     sock.send(encodeBotFrame({ t: "bot/confirm/request", turnId: "turn_dsh", threadId: "thr_main", seq: 1, confirmation }));
   }
   await waitFor(() => h.store.getSnapshot().active?.pendingConfirmations.length === 1);
+  const refresh = () => h.store.dshConnection(h.store.getSnapshot().active.context, { action: "list" });
+  assert.equal(await h.store.respondConfirmation("c_dsh", { approved: true }), false);
+  allowed = true;
+  await refresh();
+  allowed = false;
+  await assert.rejects(refresh(), { code: "permission/denied" });
+  assert.equal(h.store.getSnapshot().active.dshAccess, null);
+  assert.equal(await h.store.respondConfirmation("c_dsh", { approved: true }), false);
+  allowed = true;
+  await refresh();
   assert.equal(await h.store.respondConfirmation("c_dsh", { approved: true, grantScope: "turn" }), false);
   assert.equal(h.rpcCalls.some(call => call.method === "bot/confirm/respond"), false);
   assert.equal(await h.store.respondConfirmation("c_dsh", { approved: true }), true);
@@ -1561,6 +1579,54 @@ test("BotStore discards model option replies superseded by a refresh, model save
   assert.deepEqual(active().modelEfforts, { "deepseek-reasoner": ["max"] });
   await h.store.reconnectActive();
   assert.equal(active().loadingModelOptions, false);
+});
+
+test("T19 personal group checks actual speaker, exact DSH host and current switch without consuming approvals", async t => {
+  const groupId = "grp_dsh", createdAt = Date.now(), hostId = `h_${"d".repeat(32)}`;
+  const members = ["research", "writer"].map(botId => ({ botId, displayName: botId, status: "active", ready: true }));
+  const confirmation = { confirmId: "confirm_writer", turnId: "turn_writer", toolCallId: "tool_writer", toolName: "bot_dsh_stop",
+    title: "Stop", summary: "Review", argsDigest: "a".repeat(64), createdAt, expiresAt: createdAt + 60_000,
+    argsPreview: { action: "stop", hostId, hostName: "Studio", workspaceName: "Work", sessionId: "s_1" } };
+  const activeChain = { chainId: "chain_test", requestId: "req_test", seq: 3, plannedBotIds: ["writer"], queuedBotIds: [], startedAt: createdAt,
+    activeTurn: { speakerBotId: "writer", botName: "Writer", turnId: "turn_writer", text: "", confirmations: [confirmation] } };
+  let enabled = false;
+  const reads = [];
+  const h = await createBotTestHarness(t, {
+    appConnections: { caps: [BOT_CAP_DSH_DISPATCH], markers: { dshDispatch: true }, handle(frame, reply, _error, botId) {
+      reads.push(botId);
+      assert.deepEqual(frame.args, { action: "list" });
+      reply({ botEnabled: enabled, hosts: [{ hostId, displayName: "Studio", displayAlias: null, online: true }] });
+    } },
+    groups: { context: { enabled: true, maxGroupsPerAccount: 32, maxBotsPerGroup: 8, maxChainReplies: 5 }, handle(_ws, frame, reply) {
+      const summary = { group: { groupId, nodeId: h.nodeId, ownerAccountId: h.accountId, title: "Projects", visibilityMode: "single_account",
+        routingMode: "auto", maxChainReplies: 3, quotaMode: "trigger_account", status: "active", revision: 1, createdAt, updatedAt: createdAt }, members, latestMessage: null, running: true };
+      switch (frame.method) {
+        case "bot/group/list": return reply({ items: [summary] });
+        case "bot/group/get": return reply({ ...summary, activeChain });
+        case "bot/group/history": return reply({ groupId, items: [], nextCursor: null, hasMore: false });
+        case "bot/group/turn/subscribe": return reply({ activeChain });
+        default: assert.fail(frame.method);
+      }
+    } },
+  });
+  const target = { nodeId: h.nodeId, groupId };
+  const groups = h.store.groups;
+  await h.store.openBot(h.nodeId, h.botId);
+  groups.setHomeVisible(true);
+  await waitFor(() => groups.getSnapshot().groups.length === 1);
+  groups.setHomeVisible(false);
+  groups.open(target, groups.getSnapshot().scope);
+  await waitFor(() => groups.getSnapshot().active?.dshAccess?.has("writer"));
+  assert.equal(groups.canShowDshActivity(target, hostId), false);
+  await assert.rejects(groups.confirm(target, confirmation.confirmId, { approved: true }), { code: "permission/denied" });
+  assert.equal(groups.getSnapshot().active.chain.activeTurn.confirmations.length, 1);
+  enabled = true;
+  groups.reconnect();
+  await waitFor(() => groups.canShowDshActivity(target, hostId));
+  assert.equal(groups.canShowDshActivity(target, `h_${"e".repeat(32)}`), false);
+  assert.deepEqual(reads, ["writer", "writer"]);
+  h.bumpGeneration();
+  assert.equal(groups.canShowDshActivity(target, hostId), false);
 });
 
 test("group route recovers snapshot and speaker approval without replacing personal Bot or replaying sends", async t => {

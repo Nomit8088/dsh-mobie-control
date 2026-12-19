@@ -798,6 +798,7 @@ export class BotWssServer {
       }
     }
 
+    this.#engine.enforceSpaceGrants?.();
     // Also abort any active turn whose user/grant is no longer authorized even if WS disconnected
     for (const buf of this.#turnsById.values()) {
       if (buf.done) continue;
@@ -1250,6 +1251,7 @@ export class BotWssServer {
           browser: session.scope.permissions.browser && livePerms.browser,
           schedules: session.scope.permissions.schedules && livePerms.schedules,
           connectors: session.scope.permissions.connectors && livePerms.connectors,
+          dshDispatch: session.scope.permissions.dshDispatch === true && livePerms.dshDispatch === true,
           ...(session.scope.permissions.computer === true && livePerms.computer === true ? { computer: true } : {}),
           ...(session.scope.permissions.enterpriseConnectors === true && livePerms.enterpriseConnectors === true ? { enterpriseConnectors: true } : {}),
           ...(session.scope.permissions.intranetConnectors === true && livePerms.intranetConnectors === true ? { intranetConnectors: true } : {}),
@@ -1264,6 +1266,8 @@ export class BotWssServer {
         ...(session.context.negotiatedCaps.includes(BOT_CAP_MANAGED_SKILLS_DISPATCH) ? { managedDispatch: true } : {}),
         managedAccess: () => this.#admission.checkRuntimeAccess(session).allowed,
         managedConnector: (id: string) => {
+          if (id === "dsh") return !!session.context.dshDispatch && this.#options.dshDispatch?.usable(session) === true;
+          if (id === "mcp" || id.startsWith("mcp:")) return this.#options.mcp?.isSkillDependencyAvailable(session, id) === true;
           if (id === "google") return !!session.context.googleConnection && !!this.#options.google?.availableServices(session).length;
           if (id === "mail" || id === "qq") return !!session.context.mailConnection && !!this.#options.mail?.isAvailable(session, "qq");
           const cli = BOT_CLI_CONNECTORS.find(kind => kind === id);
@@ -1278,9 +1282,20 @@ export class BotWssServer {
         },
       } : {}),
       configuredConnectors: configured,
-      ...(this.#options.isSkillConnectorAuthorized
-        ? { isConnectorAuthorized: (id: string) => this.#options.isSkillConnectorAuthorized!(id, session) }
-        : {}),
+      isConnectorAuthorized: id => {
+        if (id === "dsh") return !!session.context.dshDispatch && this.#options.dshDispatch?.usable(session) === true;
+        if (!effectivePerms.connectors) return false;
+        if (id === "mcp" || id.startsWith("mcp:")) return this.#options.mcp?.isSkillDependencyAvailable(session, id) === true;
+        if (id === "google" || id.startsWith("google:")) {
+          const services = this.#options.google?.availableServices(session) ?? [];
+          return services.some(service => id === "google" || id === `google:${service}`);
+        }
+        if (id === "mail" || id.startsWith("mail:") || id === "qq") return BOT_MAIL_PROVIDERS.some(p =>
+          (id === "mail" || id === p || id === `mail:${p}`) && this.#options.mail?.isAvailable(session, p));
+        const cli = BOT_CLI_CONNECTORS.find(kind => kind === id);
+        if (cli) return this.#options.cli?.isEnabledForBot(session, cli) === true;
+        return this.#options.isSkillConnectorAuthorized?.(id, session) === true;
+      },
     };
   }
 
@@ -1385,7 +1400,8 @@ export class BotWssServer {
     }
     if (!message.metadata?.dshDispatches?.length) return message;
     const { dshDispatches, ...metadata } = message.metadata;
-    const visible = dshDispatches.filter(entry => this.canSeeDshHost(session, entry.hostId));
+    const speaker = message.senderKind === "bot" ? this.#admission.resolveGroupSpeaker(session, message.senderId) : null;
+    const visible = dshDispatches.filter(entry => this.canSeeDshHost(speaker, entry.hostId));
     return { ...message, metadata: { ...metadata, ...(visible.length ? { dshDispatches: visible } : {}) } };
   }
 
@@ -1439,7 +1455,7 @@ export class BotWssServer {
       if (group.visibilityMode === "single_account" && !conn.groupWatches.has(group.groupId)) continue;
       if (group.visibilityMode === "multi_account" && (frame.t === "bot/group/confirm/request" || frame.t === "bot/group/confirm/closed")) continue;
       if (frame.t === "bot/group/confirm/request" && isDshWriteTool(frame.confirmation.toolName)
-        && !this.canSeeDshHost(session, frame.confirmation.argsPreview.hostId)) continue;
+        && !this.canSeeDshHost(this.#admission.resolveGroupSpeaker(session, frame.speakerBotId), frame.confirmation.argsPreview.hostId)) continue;
       if (frame.t === "bot/group/turn/terminal" && frame.message) {
         const message = this.groupMessageForViewer(session, frame.message);
         const { metadata: _metadata, ...plain } = message;
@@ -2618,6 +2634,7 @@ export class BotWssServer {
         }
       }
 
+      if (frame.method.endsWith("/connection")) this.#engine.enforceSpaceGrants?.();
       this.sendFrame(conn, { t: "res", id: frame.id, ok: true, value });
     } catch (error) {
       this.sendFrame(conn, {
@@ -2638,36 +2655,37 @@ export class BotWssServer {
     const cli = this.#options.cli;
     const mcp = this.#options.mcp;
     const mail = this.#options.mail;
-    const showHints = session.context.turnSources === true;
-    const cliConnectors: BotCliConnector[] = cli && session.scope.permissions.connectors
+    const allowed = session.scope.permissions.connectors && livePerms?.connectors === true;
+    const cliConnectors: BotCliConnector[] = cli && allowed && session.context.cliConnectors
       ? BOT_CLI_CONNECTORS.filter(connector =>
-          cli.isConfigured(connector) && (showHints || cli.isEnabledForBot(session, connector)))
+          cli.isConfigured(connector) && cli.isEnabledForBot(session, connector))
       : [];
-    const showMailHints = Boolean(session.context.mailConnection) && showHints;
-    const mailProviders: BotMailProvider[] = mail && session.scope.permissions.connectors
+    const mailProviders: BotMailProvider[] = mail && allowed && session.context.mailConnection
       ? BOT_MAIL_PROVIDERS.filter(provider =>
-          mail.isConfigured(provider) && (showMailHints || mail.isAvailable(session, provider)))
+          mail.isConfigured(provider) && mail.isAvailable(session, provider))
       : [];
-    const showGoogleHints = session.context.googleConnection === true && showHints;
-    const googleServices = session.scope.permissions.connectors
-      ? (showGoogleHints ? BOT_GOOGLE_SERVICES : google?.availableServices(session))
-      : undefined;
-    const connectorStatuses =
-      this.#options.connectorStatusRegistry && livePerms
-        ? await this.#options.connectorStatusRegistry.collect({ session, livePermissions: livePerms })
-        : undefined;
+    const googleServices = allowed && session.context.googleConnection ? google?.availableServices(session) : undefined;
+    const connectorVersion = () => JSON.stringify([
+      ...cliConnectors.map(c => [c, cli!.turnVersion(session, c), cli!.isEnabledForBot(session, c)]),
+      mailProviders.length && [mail!.turnVersion(session), mailProviders.map(p => mail!.isAvailable(session, p))],
+      googleServices?.length && [google!.turnVersion(session), google!.availableServices(session)],
+    ]);
+    const version = connectorVersion();
+    const check = () => {
+      assertAccess("connectors");
+      if (connectorVersion() !== version) throw new BotError("permission/denied");
+    };
     const skillPermissionContext = this.buildSkillPermissionContext(session, livePerms);
     return {
-      ...(connectorStatuses?.length ? { connectorStatuses } : {}),
+      ...(allowed ? { connectorVersion, appConnectorActor: appConnectorAccessForSession(this.#admission, session) } : {}),
       skillPermissionContext,
-      appConnectorActor: appConnectorAccessForSession(this.#admission, session),
       ...(session.context.dshDispatch ? { dshSession: session } : {}),
       ...(google && googleServices?.length ? { google: {
         services: googleServices,
-        ...(showGoogleHints ? { isAvailable: (service: (typeof BOT_GOOGLE_SERVICES)[number]) => {
-          assertAccess("connectors");
+        isAvailable: (service: (typeof BOT_GOOGLE_SERVICES)[number]) => {
+          check();
           return google.availableServices(session).includes(service);
-        } } : {}),
+        },
         execute: async (request, signal) => {
           assertAccess("connectors");
           signal.throwIfAborted();
@@ -2684,7 +2702,7 @@ export class BotWssServer {
         cli: {
           connectors: cliConnectors,
           isAvailable: (connector: BotCliConnector) => {
-            assertAccess("connectors");
+            check();
             return cli.isEnabledForBot(session, connector);
           },
           execute: async (connector: BotCliConnector, cliArgs: readonly string[], signal: AbortSignal) => {
@@ -2697,17 +2715,18 @@ export class BotWssServer {
           },
         },
       } : {}),
-      ...(mcp && session.scope.permissions.connectors ? {
-        loadUserMcpTools: async (signal: AbortSignal) => {
-          assertAccess("connectors");
-          return mcp.loadToolsForTurn(session, this.#ledger, signal);
+      ...(mcp && allowed && session.context.mcpConnections ? {
+        listUserMcpServers: () => { check(); return mcp.listServersForTurn(session); },
+        loadUserMcpTools: async (signal: AbortSignal, serverIds?: readonly string[]) => {
+          check();
+          return mcp.loadToolsForTurn(session, this.#ledger, signal, serverIds);
         },
       } : {}),
       ...(mail && mailProviders.length ? {
         mail: {
           providers: mailProviders,
           isAvailable: (provider: BotMailProvider) => {
-            assertAccess("connectors");
+            check();
             return mail.isAvailable(session, provider);
           },
           execute: async (request, signal) => {

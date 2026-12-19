@@ -29,7 +29,7 @@ export function spaceToolGate(route) {
     for (const resource of inSpace ? route.resources : []) {
         if (resource.resourceType === "connector")
             connectors.set(resource.resourceId, resource.actions);
-        else if (resource.resourceType === "dsh-host")
+        else if (resource.resourceType === "dsh-host" && resource.actions.includes("dispatch"))
             dshHosts.add(resource.resourceId);
     }
     const read = (connector) => connectors.get(connector)?.includes("read") === true;

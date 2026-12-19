@@ -1,5 +1,6 @@
 import { type BotMemoryChangeEvent } from "@dsh-mobile/protocol";
 import type { BotMemoryStore } from "../memory-store.ts";
+import { type ContextAccess } from "../engine/context-access.ts";
 import { type BotSpaceMemory } from "../space-memory.ts";
 import type { SpaceRoute } from "../space-scope.ts";
 import type { BotSkillManager, BotSkillPermissionContext } from "../skills.ts";
@@ -17,6 +18,7 @@ export interface CreateMemoryAndSkillToolsOptions {
     readonly threadId: string;
     readonly memoryStore?: BotMemoryStore;
     readonly threadStore?: BotThreadStore;
+    readonly contextAccess?: ContextAccess;
     readonly skillManager?: BotSkillManager;
     readonly skillPermissionContext?: BotSkillPermissionContext;
     readonly disabledSkillIds?: readonly string[];

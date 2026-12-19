@@ -104,7 +104,6 @@ import {
   isBotMemoryChangeEvents,
   isBotThreadSuggestion,
   isBotTurnSources,
-  isBotConnectorHints,
   type AppBotDirectoryItem,
   type BotAccessRevokedReason,
   type BotAttachmentRef,
@@ -121,7 +120,6 @@ import {
   type BotComputerStreamCloseResult,
   type BotComputerStreamOpenResult,
   type BotConfirmDecision,
-  type BotConnectorHint,
   type BotCTeamConnectionRequest,
   type BotCTeamConnectionResponse,
   type BotGitLabConnectionRequest,
@@ -232,10 +230,11 @@ import {
 import { BotGroupStore } from "./bot-group-store.ts";
 import { SkillResourcesStore } from "./skill-resources.ts";
 import { BotSpacesStore, type BotSpaceScopeInfo } from "./bot-spaces.ts";
+import { requestedConnector, type ConnectorRequest } from "./bot-connector-guide.ts";
 import { BotKnowledgeStore } from "./bot-knowledge.ts";
 import { BotSpacePolicyStore } from "./bot-space-policy.ts";
 import { botPrefKey, getBotHomePrefsStore } from "./bot-home-prefs.ts";
-import { botDshApprovalTarget, isBotDshWriteTool } from "./bot-dsh-view.ts";
+import { botDshApprovalTarget, isBotDshWriteTool, scopedDshTasks } from "./bot-dsh-view.ts";
 import {
   BOT_TASK_CACHE_LIMITS,
   BotTaskSnapshotCache,
@@ -310,7 +309,6 @@ export interface BotChatMessage {
   readonly deliverables?: readonly BotDeliverableSummary[];
   readonly dshDispatches?: readonly BotDshDispatchReceipt[];
   readonly sources?: readonly BotTurnSource[];
-  readonly connectorHints?: readonly BotConnectorHint[];
   readonly memoryEvents?: readonly BotMemoryChangeEvent[];
   /** `bot/v1/thread-suggest`: the Bot suggests continuing the triggering request in a new thread. */
   readonly threadSuggestion?: BotThreadSuggestion;
@@ -390,6 +388,8 @@ export interface ActiveBotSessionSnapshot {
   readonly description: string;
   readonly connectionState: BotConnectionState;
   readonly connectionSerial?: number;
+  readonly connectorRequest?: (ConnectorRequest & { messageId: string; threadId: string; context: BotContextV1 }) | null;
+  readonly dshAccess?: { context: BotContextV1; hosts: ReadonlySet<string> } | null;
   /** Live visible assistant text only. History and replay update the body without notifying readers. */
   readonly replyBodyRevision?: number;
   readonly offlineReadOnly: boolean;
@@ -740,7 +740,6 @@ function mergeHistoryItems(
       createdAt: item.createdAt,
       ...(dshDispatches?.length ? { dshDispatches } : {}),
       ...(isBotTurnSources(item.sources) ? { sources: item.sources } : {}),
-      ...(isBotConnectorHints(item.connectorHints) ? { connectorHints: item.connectorHints } : {}),
       ...(isBotMemoryChangeEvents(item.memoryEvents) ? { memoryEvents: item.memoryEvents } : {}),
       ...(item.role === "assistant" && isBotThreadSuggestion(item.threadSuggestion) ? { threadSuggestion: item.threadSuggestion } : {}),
     });
@@ -874,6 +873,7 @@ export class BotStore {
   /** Gateway space policy of one personal Bot (owner choice only; Gateway and node decide the grant). */
   readonly spacePolicies: BotSpacePolicyStore;
   private connectionSerial = 0;
+  private dshViewRevision = 0;
   private spacesReconnectRun = 0;
   private spacesReconnect: Promise<SpacesReconnectOutcome> = Promise.resolve("skipped");
   private readonly connectionSerials = new WeakMap<BotConnectionHandle, number>();
@@ -1164,6 +1164,7 @@ export class BotStore {
     if (this.foreground === foreground) return;
     this.foreground = foreground;
     if (!foreground && this.taskDispatch.state) this.taskDispatch.cancel();
+    if (!foreground && this.snapshot.active?.dshAccess) this.updateActive(a => ({ ...a, dshAccess: null }));
     if (foreground) this.syncSession();
     this.groups.setForeground(foreground);
     if (foreground) void this.knowledge.onForeground();
@@ -2174,6 +2175,8 @@ export class BotStore {
           ...a,
           connectionState: "connected",
           connectionSerial: this.connectionSerial,
+          dshAccess: null,
+          connectorRequest: null,
           offlineReadOnly: false,
           offlineSavedAt: null,
           context: ctx,
@@ -2865,7 +2868,6 @@ export class BotStore {
             cards.deliverables?.length ||
             cards.sources?.length ||
             cards.dshDispatches?.length ||
-            cards.connectorHints?.length ||
             cards.memoryEvents?.length ||
             cards.threadSuggestion
           ) {
@@ -2878,7 +2880,6 @@ export class BotStore {
               ...(cards.deliverables?.length ? { deliverables: cards.deliverables } : {}),
               ...(cards.sources?.length ? { sources: cards.sources } : {}),
               ...(cards.dshDispatches?.length ? { dshDispatches: cards.dshDispatches } : {}),
-              ...(cards.connectorHints?.length ? { connectorHints: cards.connectorHints } : {}),
               ...(cards.memoryEvents?.length ? { memoryEvents: cards.memoryEvents } : {}),
               ...(!frame.threadSuggestion && provisional?.threadSuggestion ? { threadSuggestion: provisional.threadSuggestion } : {}),
               ...(frame.threadSuggestion ? { threadSuggestion: frame.threadSuggestion } : {}),
@@ -2933,10 +2934,15 @@ export class BotStore {
           const turnRecovery: BotTurnRecovery | null = recovered
             ? { request: { ...pending, turnId: frame.turnId }, status: frame.status }
             : a.turnRecovery;
+          const request = pending?.text && !recovered && frame.status === "completed" && !frame.threadId.startsWith("group:")
+            && (!pending.turnId || pending.turnId === frame.turnId) && !this.spaces.threadSpace(frame.threadId)
+            && !this.spaces.messageRoute(`local:${frame.requestId}`) ? requestedConnector(pending.text) : null;
 
           return {
             ...a,
             messages,
+            connectorRequest: request && assistantMsgId && a.context
+              ? { ...request, messageId: assistantMsgId, threadId: frame.threadId, context: a.context } : null,
             streaming: a.streaming?.turnId === frame.turnId ? null : a.streaming,
             completedTurnId,
             ...(liveBody && { replyBodyRevision: (a.replyBodyRevision ?? 0) + 1 }),
@@ -3062,6 +3068,7 @@ export class BotStore {
     this.updateActive(a => ({
       ...a,
       messages: [...a.messages, userMessage],
+      connectorRequest: null,
       inFlightRequest: pending,
       turnRecovery: null,
       lastError: null,
@@ -3265,9 +3272,11 @@ export class BotStore {
     if (!active || !conn || !conn.isOpen()) return false;
     const entry = active.pendingConfirmations.find(c => c.confirmation.confirmId === confirmId);
     if (!entry || entry.submitting) return false;
-    if (isBotDshWriteTool(entry.confirmation.toolName)
-      && (!this.isCurrentDshConnection(conn.context)
-        || (decision.approved && (decision.grantScope === "turn" || !botDshApprovalTarget(entry.confirmation))))) return false;
+    if (isBotDshWriteTool(entry.confirmation.toolName)) {
+      const target = botDshApprovalTarget(entry.confirmation);
+      if (!this.isCurrentDshConnection(conn.context) || !target || active.dshAccess?.context !== conn.context
+        || !active.dshAccess.hosts.has(target.hostId) || (decision.approved && decision.grantScope === "turn")) return false;
+    }
 
     this.updateActive(a => ({
       ...a,
@@ -3472,6 +3481,7 @@ export class BotStore {
       && this.snapshot.active?.connectionState === "connected"
       && this.snapshot.active.context === context
       && context.googleConnection === true
+      && Math.min(context.leaseExpiresAt, context.policyExpiresAt) > this.now()
       && context.negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION)
       && this.registration?.registrationId === context.registrationId
       && this.registration.epoch === context.authEpoch.registration
@@ -3505,6 +3515,7 @@ export class BotStore {
       && this.snapshot.active?.connectionState === "connected"
       && this.snapshot.active.context === context
       && context.cliConnectors !== undefined
+      && Math.min(context.leaseExpiresAt, context.policyExpiresAt) > this.now()
       && context.negotiatedCaps.includes(BOT_CAP_CLI_CONNECTORS)
       && this.registration?.registrationId === context.registrationId
       && this.registration.epoch === context.authEpoch.registration
@@ -3571,6 +3582,7 @@ export class BotStore {
       && this.snapshot.active?.connectionState === "connected"
       && this.snapshot.active.context === context
       && context.mailConnection !== undefined
+      && Math.min(context.leaseExpiresAt, context.policyExpiresAt) > this.now()
       && context.negotiatedCaps.includes(BOT_CAP_MAIL_CONNECTION)
       && this.registration?.registrationId === context.registrationId
       && this.registration.epoch === context.authEpoch.registration
@@ -3617,6 +3629,7 @@ export class BotStore {
     const active = this.snapshot.active;
     const context = active?.context;
     if (!conn || !context || !this.foreground || !this.taskMainThread(context) || !supportsBotTasksView(context) || !supportsBotTasksExecute(context)
+      || (active.dshAccess?.context === context && !active.dshAccess.hosts.size)
       || active.tasks.degradedReason === "no_permission" || active.tasks.degradedReason === "revoked"
       || Math.min(context.leaseExpiresAt, context.policyExpiresAt) <= this.now()
       || !this.isCurrentTaskScope(conn, context, context.threadId, botTaskScopeKey(context, context.threadId))) return null;
@@ -5413,6 +5426,7 @@ export class BotStore {
     const active = this.snapshot.active;
     const context = active?.context;
     if (!context || !this.foreground || active.offlineReadOnly || !this.isCurrentDshConnection(context)
+      || (active.dshAccess?.context === context && !active.dshAccess.hosts.size)
       || context.personal !== true || !context.negotiatedCaps.includes(BOT_CAP_PERSONAL)
       || Math.min(context.leaseExpiresAt, context.policyExpiresAt) <= this.now()
       || !this.taskMainThread(context)) return null;
@@ -5421,7 +5435,8 @@ export class BotStore {
 
   async personalQueue(context: BotContextV1, request: PersonalRequest, signal: AbortSignal): Promise<PersonalView> {
     const conn = this.connection;
-    const current = () => !signal.aborted && this.connection === conn && this.personalContext() === context;
+    const current = () => !signal.aborted && this.connection === conn && this.personalContext() === context
+      && this.snapshot.active?.dshAccess?.hosts.has(request.hostId) !== false;
     if (!conn || !current()) throw new BotError("capability/unavailable");
     const input = parsePersonalRequest(request);
     if (!input) throw new BotError("protocol/args-invalid");
@@ -5437,18 +5452,29 @@ export class BotStore {
     if (!conn || !current()) throw new BotError("capability/unavailable");
     const input = parseBotDshConnectionRequest(request);
     if (!input) throw new BotError("protocol/args-invalid");
-    const raw = await conn.rpc("bot/dsh/connection", input, { signal });
-    if (!current()) throw new BotError("turn/cancelled");
-    const result = parseBotDshConnectionView(raw);
-    if (!result || (input.action === "toggle" && result.botEnabled !== input.botEnabled)) {
-      throw new Error("Invalid DSH connection response");
+    const revision = ++this.dshViewRevision;
+    let result: BotDshConnectionView | null;
+    try {
+      const raw = await conn.rpc("bot/dsh/connection", input, { signal });
+      if (!current() || revision !== this.dshViewRevision) throw new BotError("turn/cancelled");
+      result = parseBotDshConnectionView(raw);
+      if (!result || (input.action === "toggle" && result.botEnabled !== input.botEnabled)) {
+        throw new Error("Invalid DSH connection response");
+      }
+    } catch (error) {
+      if (revision === this.dshViewRevision && this.connection === conn && (!signal?.aborted || input.action === "toggle")) {
+        this.updateActive(a => ({ ...a, dshAccess: null }));
+      }
+      throw error;
     }
-    // The connection view lists every currently authorized host: drop cached tasks/drafts of revoked hosts.
-    this.options.taskCache?.retireHostsExcept(context.nodeId, context.botId, new Set(result.hosts.map(h => h.hostId)));
+    const hosts = new Set(result.botEnabled ? result.hosts.map(h => h.hostId) : []);
+    this.updateActive(a => ({ ...a, dshAccess: { context, hosts }, tasks: scopedDshTasks(a.tasks, hosts) }));
+    this.options.taskCache?.retireHostsExcept(context.nodeId, context.botId, hosts);
     const review = this.taskDispatch.state;
     if (review && (!result.botEnabled || input.action === "toggle" || review.routes.some(route =>
       !result.hosts.some(host => host.hostId === route.target.hostId)))) this.taskDispatch.cancel();
     if (input.action === "toggle") {
+      this.groups.invalidateDshSpeaker(context.nodeId, context.botId);
       if (!result.botEnabled) {
         this.bumpAllTaskEpochs();
         this.options.taskCache?.retireBot(context.nodeId, context.botId);

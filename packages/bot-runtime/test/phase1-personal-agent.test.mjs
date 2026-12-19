@@ -400,10 +400,13 @@ describe("Phase 1: Personal Agent memory, threads, skills, prompt & backward com
         permissions: { search: true, browser: false, schedules: true, connectors: false },
         configuredConnectors: new Set(["qq", "mail"]),
       };
-      const withConnCtx = {
+      const configuredOnly = {
         ...noConnCtx,
         permissions: { search: true, browser: false, schedules: true, connectors: true },
       };
+      assert.deepEqual(manager.getPromptCatalog(configuredOnly, []).map(s => s.slug), ["daily-brief"]);
+      assert.throws(() => manager.readForTool(configuredOnly, [], "mail-triage"), { code: "skill/not-found" });
+      const withConnCtx = { ...configuredOnly, isConnectorAuthorized: id => id === "qq" };
 
       // Unauthorized account cannot see `mail-triage` or escaped symlink `secret`
       const catNoConn = manager.getPromptCatalog(noConnCtx, []);
@@ -538,7 +541,7 @@ describe("Phase 1: Personal Agent memory, threads, skills, prompt & backward com
     const idx7 = prompt.indexOf("[Turn Scenario Guardrails]");
     assert.ok(idx1 >= 0 && idx1 < idx2 && idx2 < idx3 && idx3 < idx4 && idx4 < idx5 && idx5 < idx6 && idx6 < idx7);
     assert.match(prompt, /Obsidian Vault \(342 notes\)/);
-    assert.match(prompt, /NAS Files/);
+    assert.doesNotMatch(prompt, /NAS Files/);
     assert.match(prompt, /称呼我阿明/);
     assert.match(prompt, /负责年度总结/);
     assert.match(prompt, /L3_STAGE_SUMMARY/);
@@ -924,9 +927,9 @@ describe("Phase 1: Personal Agent memory, threads, skills, prompt & backward com
       assert.equal(termMem.memoryEvents[0].action, "created");
       assert.equal(termMem.memoryEvents[0].scope, "account");
 
-      // Verify prompt included live connector status (Phase 2 provider) + skill catalog
+      // A status provider alone cannot authorize an unmounted connector.
       const firstSysMsg = observedPrompts[0]?.find(m => m.role === "system")?.content ?? "";
-      assert.match(String(firstSysMsg), /Obsidian Vault/);
+      assert.doesNotMatch(String(firstSysMsg), /Obsidian Vault/);
       assert.match(String(firstSysMsg), /`meeting-prep`/);
 
       // Verify history carries memoryEvents for modern client, stripped for legacy client

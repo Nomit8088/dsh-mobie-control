@@ -30,6 +30,8 @@ interface StoredConnection {
   readonly nodeEpoch: number;
   readonly token: string;
   readonly disabledBots: readonly string[];
+  readonly generation?: string;
+  readonly botGenerations?: Readonly<Record<string, string>>;
   readonly intranet: boolean;
 }
 
@@ -57,7 +59,7 @@ const obsidianWriteActions = { create_note: "create", append_note: "append", upd
 function toggleBot<T extends StoredConnection>(record: T, botId: string, enabled: boolean): T {
   const disabledBots = record.disabledBots.filter(id => id !== botId);
   if (!enabled) disabledBots.push(botId);
-  return { ...record, disabledBots };
+  return { ...record, disabledBots, botGenerations: { ...record.botGenerations, [botId]: randomBytes(16).toString("hex") } };
 }
 
 function viewFlags(entry: StoredConnection, actor: AppConnectorAccess, revision: number) {
@@ -161,7 +163,8 @@ export class BotAppConnections {
   }
 
   private stamp(actor: AppConnectorAccess, token: string, intranet: boolean, previous?: StoredConnection | null): StoredConnection {
-    return { token, intranet, accountEpoch: actor.authEpoch.account, nodeEpoch: actor.authEpoch.node, disabledBots: previous?.disabledBots ?? [] };
+    return { token, intranet, generation: randomBytes(16).toString("hex"), accountEpoch: actor.authEpoch.account,
+      nodeEpoch: actor.authEpoch.node, disabledBots: previous?.disabledBots ?? [] };
   }
 
   private run<T>(actor: AppConnectorAccess, kind: BotAppConnector, intranet: boolean, outer: AbortSignal | undefined, run: (signal: AbortSignal) => Promise<T>, remoteUrl?: string): Promise<T> {
@@ -537,7 +540,8 @@ export class BotAppConnections {
         return { action: "sync", connection: obsidianView(value, actor, revision), status };
       }
       if (!("revision" in args) || revision !== args.revision) throw conflict();
-      const next = args.action === "toggle" ? toggleBot(value, actor.botId, args.botEnabled) : { ...value, writePolicy: args.writePolicy };
+      const next = args.action === "toggle" ? toggleBot(value, actor.botId, args.botEnabled)
+        : { ...value, generation: randomBytes(16).toString("hex"), writePolicy: args.writePolicy };
       const nextRevision = this.save("obsidian", actor, revision, next);
       return { action: args.action, connection: obsidianView(next, actor, nextRevision) };
     }), remoteUrl);
@@ -602,22 +606,37 @@ export class BotAppConnections {
     }), value.remoteUrl);
   }
 
-  status(actor: AppConnectorAccess, kind: BotAppConnector): BotConnectorStatusItem | undefined {
+  /** Account CAS revisions also change when a different Bot toggles access. Bind turns only to effective grants. */
+  turnVersion(actor: AppConnectorAccess, kinds: readonly BotAppConnector[] = ["gitlab", "cteam", "obsidian"]): string {
+    return JSON.stringify([actor.nodeId, actor.accountId, actor.botId, actor.authEpoch, kinds.map(kind => {
+      const entries = this.connectionState(actor, kind)?.usable;
+      return entries?.length ? [kind, entries.map(entry => ["instanceId" in entry ? entry.instanceId : kind,
+        entry.generation, entry.botGenerations?.[actor.botId]])] : null;
+    })]);
+  }
+
+  private connectionState(actor: AppConnectorAccess, kind: BotAppConnector) {
     try {
       const { intranetAllowed } = this.check(actor, kind);
       const data = this.load<readonly StoredGitLab[] | StoredCTeam | StoredObsidian>(kind, actor);
       const entries = Array.isArray(data.value) ? data.value as readonly StoredGitLab[] : data.value ? [data.value as StoredCTeam | StoredObsidian] : [];
       if (kind === "cteam" && data.value && (data.value as StoredCTeam).baseUrl !== canonicalBase(this.config.cteam!.baseUrl, "cteam")) {
-        return { id: kind, label: labels[kind], status: "available_unconnected" };
+        return { connected: false, usable: [] };
       }
       const visible = entries.filter(entry => (!("remoteUrl" in entry) || !this.store.protectedRepository(repositoryKey(entry.remoteUrl))) &&
         (!this.isIntranet(kind, entry) || intranetAllowed));
       const connected = visible.filter(entry => viewFlags(entry, actor, data.revision).state === "connected");
-      const usable = connected.some(entry => this.available(kind, entry, actor, data.revision, intranetAllowed));
-      return { id: kind, label: labels[kind], status: usable ? "connected" : connected.length ? "disabled_for_bot" : "available_unconnected" };
+      const usable = connected.filter(entry => this.available(kind, entry, actor, data.revision, intranetAllowed));
+      return { connected: connected.length > 0, usable };
     } catch {
       return undefined;
     }
+  }
+
+  status(actor: AppConnectorAccess, kind: BotAppConnector): BotConnectorStatusItem | undefined {
+    const state = this.connectionState(actor, kind);
+    if (!state) return undefined;
+    return { id: kind, label: labels[kind], status: state.usable.length ? "connected" : state.connected ? "disabled_for_bot" : "available_unconnected" };
   }
 
   private async eraseVault(accountId: string) {

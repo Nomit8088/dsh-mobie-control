@@ -35,6 +35,7 @@ export interface DshApprovalDetails {
 /** Call only for an authenticated interactive turn, never from the scheduler. */
 export function createDshDispatchTools(options: {
   service: BotDshDispatch; session: BotSessionActor; signal: AbortSignal;
+  hosts?: ReadonlySet<string>;
   consumeApproval: (tool: string, callId: string | undefined, args: unknown, binding: Record<string, unknown>) => void;
   original?: {ledger: BotLedger; turnId: string; text: string};
   onReceipt: (receipt: BotDshDispatchReceipt) => void;
@@ -81,7 +82,7 @@ export function createDshDispatchTools(options: {
         ? { bot_dsh_personal: personalTool(service, session, signal, options.original, options.onReceipt) } : {}),
       bot_dsh_read: createTool({ id: "bot_dsh_read", requireApproval: false, inputSchema: readInput,
         description: "Read only the explicitly granted DSH hosts, registered workspaces, active sessions, and bounded recent text. Check list_hosts before selecting a host.",
-        execute: args => service.read(session, args, signal) }),
+        execute: args => service.read(session, args, signal, options.hosts) }),
       bot_dsh_dispatch: createTool({ id: "bot_dsh_dispatch", requireApproval: true, inputSchema: dispatchInput,
         description: "Request confirmation to send a development task to the explicitly chosen DSH host, workspace or session. Ask the user before switching to a different host. DSH executes the approved task.",
         beforeApproval: args => before("bot_dsh_dispatch", args),

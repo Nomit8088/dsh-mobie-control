@@ -88,9 +88,10 @@ function heroMeta(focusService?: BotGoogleService): { title: string; icon: Conne
   };
 }
 
-export function BotGoogleConnectionScreen({ store, target, focusService, isCurrent, onClose }: {
+export function BotGoogleConnectionScreen({ store, target, botName, focusService, isCurrent, onClose }: {
   store: BotStore | null;
   target: ConnectionBotTarget;
+  botName?: string;
   focusService?: BotGoogleService;
   isCurrent: () => boolean;
   onClose: () => void;
@@ -116,6 +117,7 @@ export function BotGoogleConnectionScreen({ store, target, focusService, isCurre
         key={context.leaseId}
         store={store}
         context={context}
+        botName={botName}
         hero={hero}
         isCurrent={isCurrent}
         attempt={attempt?.scope === scope ? attempt : null}
@@ -146,9 +148,10 @@ export function BotGoogleConnectionScreen({ store, target, focusService, isCurre
   );
 }
 
-function GoogleConnectionPage({ store, context, hero, isCurrent, attempt, setAttempt, onClose }: {
+function GoogleConnectionPage({ store, context, botName, hero, isCurrent, attempt, setAttempt, onClose }: {
   store: BotStore;
   context: BotContextV1;
+  botName?: string;
   hero: { title: string; icon: ConnectorIconKind; subtitle: string };
   isCurrent: () => boolean;
   attempt: Attempt | null;
@@ -282,7 +285,7 @@ function GoogleConnectionPage({ store, context, hero, isCurrent, attempt, setAtt
     : !connection
       ? { label: "未连接", tone: "idle" as const }
       : canUse
-        ? { label: "已连接 · 全部 Bot 可用", tone: "connected" as const }
+        ? { label: "已连接", tone: "connected" as const }
         : { label: "需重新授权", tone: "warn" as const };
 
   return (
@@ -322,7 +325,7 @@ function GoogleConnectionPage({ store, context, hero, isCurrent, attempt, setAtt
           >
             <ConnectorCardRow
               label={connection?.email ?? "未连接"}
-              subtitle={connection ? (canUse ? "已为当前账号下全部 Bot 自动生效" : "授权已失效，请重新连接") : "一次授权同时连接三项 Google Workspace 应用"}
+              subtitle={connection ? (canUse ? "账号已连接" : "授权已失效，请重新连接") : "一次授权同时连接三项 Google Workspace 应用"}
               value={
                 connection ? (
                   <ConnectorStatusBadge label={canUse ? "已连接" : "需重连"} tone={canUse ? "connected" : "warn"} />
@@ -355,6 +358,17 @@ function GoogleConnectionPage({ store, context, hero, isCurrent, attempt, setAtt
             })}
           </ConnectorInfoCard>
 
+          {botName && canUse ? approved.filter(service => !connection.grantedServices.includes(service)).map(service => (
+            <ActionButton key={service} label={`为 ${botName} 启用 ${SERVICE_META[service].name}`} disabled={busy || !!attempt}
+              onPress={() => run(async signal => {
+                try {
+                  const result = await request({ action: "grant", revision: connection.revision, services: [...connection.grantedServices, service] }, signal);
+                  if (result?.action === "grant") setView({ state: "ready", connection: result.connection });
+                } catch (error) {
+                  if (current(signal)) return googleError(error, "无法启用，请刷新核对。");
+                }
+              })} />
+          )) : null}
           {needsAuthAction ? (
             <ActionButton
               label={!connection ? "连接 Google" : canUse ? "补充授权剩余服务" : "重新授权 Google"}

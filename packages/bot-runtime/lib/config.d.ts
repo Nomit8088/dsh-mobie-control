@@ -214,7 +214,31 @@ export interface BotSpacesConfig {
 }
 /** True only when node config explicitly opts into P7 space routing. */
 export declare function spacesEnabled(config: Pick<BotRuntimeConfig, "spaces">): boolean;
+export interface McpToolBinding {
+    readonly serverId: string;
+    readonly url: string;
+    readonly name: string;
+    readonly arguments: readonly string[];
+}
+/** Operator-reviewed single-purpose tools. Remote annotations cannot add entries. */
+export interface McpActionPolicy {
+    readonly readOnlyTools?: readonly McpToolBinding[];
+    readonly writeTools?: readonly (McpToolBinding & {
+        readonly command: string;
+    })[];
+}
 export interface BotRuntimeConfig {
+    /** Local rollouts only. No setting disables the authorization fence. */
+    readonly p2?: {
+        readonly dynamic?: boolean;
+        readonly botIds?: readonly string[];
+        readonly adapters?: readonly ("chat" | "responses")[];
+        readonly persona?: boolean;
+        readonly stablePrefix?: boolean;
+        readonly budget?: boolean;
+        readonly modelWindows?: Readonly<Record<string, number>>;
+        readonly mcp?: McpActionPolicy;
+    };
     readonly nodeId: string;
     readonly nodeDisplayName?: string;
     readonly platformId: string;

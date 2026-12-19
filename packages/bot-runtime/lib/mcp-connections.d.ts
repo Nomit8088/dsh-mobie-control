@@ -2,9 +2,10 @@ import { type BotMcpConnectionRequest, type BotMcpConnectionResponse, type BotMc
 import type { BotSessionActor } from "./admission.ts";
 import { type EgressDnsResolver } from "./capabilities/egress-proxy.ts";
 import type { BotToolMap } from "./capabilities/registry.ts";
+import type { McpActionPolicy } from "./config.ts";
 import type { BotLedger } from "./ledger.ts";
 import type { BotMcpStore } from "./mcp-store.ts";
-export interface BotMcpOptions {
+export interface BotMcpOptions extends McpActionPolicy {
     readonly encryptionKey: Uint8Array;
     readonly publicOrigin?: string;
     readonly maxServers?: number;
@@ -12,8 +13,24 @@ export interface BotMcpOptions {
     readonly resolve?: EgressDnsResolver;
     readonly fetch?: typeof fetch;
 }
+export interface UserMcpServerSummary {
+    readonly readable?: boolean;
+    readonly writeCommands?: readonly string[];
+    readonly serverId: string;
+    readonly revision: number;
+    readonly name: string;
+    readonly requirement: string;
+    readonly toolNames?: readonly string[];
+}
 export interface LoadedUserMcpTools {
     readonly tools: BotToolMap;
+    readonly actions?: Readonly<Record<string, {
+        readonly serverId: string;
+        readonly kind: "read" | "write";
+        readonly command?: string;
+    }>>;
+    readonly serverIds?: readonly string[];
+    readonly toolServerIds?: Readonly<Record<string, string>>;
     disconnect(): Promise<void>;
 }
 export declare class BotMcpConnections {
@@ -30,7 +47,10 @@ export declare class BotMcpConnections {
     clientMetadataDocument(): Record<string, unknown> | null;
     request(session: BotSessionActor, request: BotMcpConnectionRequest): Promise<BotMcpConnectionResponse>;
     oauthCallback(params: URLSearchParams): Promise<boolean>;
-    loadToolsForTurn(session: BotSessionActor, ledger: BotLedger, signal: AbortSignal): Promise<LoadedUserMcpTools>;
+    /** Local index only. No credentials, URLs or remote discovery. */
+    listServersForTurn(session: BotSessionActor): readonly UserMcpServerSummary[];
+    isSkillDependencyAvailable(session: BotSessionActor, id: string): boolean;
+    loadToolsForTurn(session: BotSessionActor, ledger: BotLedger, signal: AbortSignal, serverIds?: readonly string[]): Promise<LoadedUserMcpTools>;
     private createServer;
     private updateServer;
     private startOAuth;

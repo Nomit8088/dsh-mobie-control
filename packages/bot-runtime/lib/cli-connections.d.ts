@@ -40,6 +40,7 @@ export declare class BotCliConnections {
     close(): void;
     advertised(): BotCliConnectorsContext | undefined;
     isConfigured(connector: BotCliConnector): boolean;
+    turnVersion(session: BotSessionActor, connector: BotCliConnector): (number | undefined)[];
     isEnabledForBot(session: BotSessionActor, connector: BotCliConnector): boolean;
     request(session: BotSessionActor, request: BotCliConnectionRequest): Promise<BotCliConnectionResponse>;
     execute(session: BotSessionActor, connector: BotCliConnector, args: readonly string[], signal: AbortSignal): Promise<CliExecResult>;

@@ -3,7 +3,29 @@ import {
   type BotDshDispatchReceipt,
   type BotDshHostsDirectory,
   type BotPendingConfirmation,
+  type BotSpacePolicyGrant,
 } from "@dsh-mobile/protocol";
+import type { BotTasksSessionState } from "./bot-tasks.ts";
+
+export function scopedDshHosts(hosts: ReadonlySet<string>, grants: readonly BotSpacePolicyGrant[], botId: string, spaceId: string, revision: number) {
+  const grant = grants.find(item => item.botId === botId && item.spaceId === spaceId && item.enabled && item.revision === revision);
+  return new Set(grant?.resources.flatMap(resource => resource.resourceType === "dsh-host" && resource.actions.includes("dispatch")
+    && hosts.has(resource.resourceId) ? [resource.resourceId] : []));
+}
+
+export function scopedDshTasks(tasks: BotTasksSessionState, hosts: ReadonlySet<string>): BotTasksSessionState {
+  const visible = (item: BotTasksSessionState["items"][number]) => hosts.has(item.target.hostId);
+  if (tasks.items.every(visible) && tasks.summaryItems.every(visible) && tasks.knownHosts.every(item => hosts.has(item.hostId))
+    && (!tasks.hostFilter || hosts.has(tasks.hostFilter)) && (!tasks.detail || visible(tasks.detail.task))
+    && Object.values(tasks.localDrafts).every(draft => hosts.has(draft.hostId))) return tasks;
+  return {
+    ...tasks, items: tasks.items.filter(visible), summaryItems: tasks.summaryItems.filter(visible),
+    knownHosts: tasks.knownHosts.filter(item => hosts.has(item.hostId)),
+    hostFilter: tasks.hostFilter && hosts.has(tasks.hostFilter) ? tasks.hostFilter : null,
+    localDrafts: Object.fromEntries(Object.entries(tasks.localDrafts).filter(([, draft]) => hosts.has(draft.hostId))),
+    ...(tasks.detail && !visible(tasks.detail.task) ? { detail: null, selectedTaskId: null, files: null, queue: null } : {}),
+  };
+}
 
 export function canShowBotDshHosts(
   directory: BotDshHostsDirectory | null,

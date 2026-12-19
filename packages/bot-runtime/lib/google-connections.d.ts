@@ -95,6 +95,7 @@ export declare class BotGoogleConnections {
     callback(params: URLSearchParams): Promise<boolean>;
     private restrictGrants;
     private tokenFields;
+    turnVersion(actor: BotConnectorActor): (number | undefined)[];
     availableServices(session: BotSessionActor): readonly BotGoogleService[];
     availableServicesForActor(actor: BotConnectorActor, assertAccess: () => void): readonly BotGoogleService[];
     private granted;

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { botDshGrantChange, canShowBotDshHosts, openBotDshReceipt } from "../src/store/bot-dsh-view.ts";
+import { botDshGrantChange, canShowBotDshHosts, openBotDshReceipt, scopedDshHosts, scopedDshTasks } from "../src/store/bot-dsh-view.ts";
 import { formatBotConfirmation, getBotConfirmationActions } from "../src/ui/codex/bot-ui-helpers.ts";
 
 const nodeId = "bn_" + "1".repeat(32);
@@ -10,6 +10,25 @@ const registrationId = "reg_AAAAAAAAAAAAAAAAAAAAAA";
 const host = { hostId, displayName: "Studio", displayAlias: "Work", status: "revoked", grantEpoch: 2, revision: 4 };
 const directory = { nodeId, hosts: [host] };
 const receipt = { hostId, hostName: "Studio", workspaceName: "Project", sessionId: "session-42" };
+
+test("T19 space access intersects Bot hosts, revision and grant, removing hidden tasks and auxiliary views", () => {
+  const grant = { botId: "A", spaceId: "space", enabled: true, revision: 2,
+    resources: [{ resourceType: "dsh-host", resourceId: hostId, actions: ["dispatch"] }] };
+  const allowed = (patch = {}, hosts = [hostId, otherHostId]) => scopedDshHosts(new Set(hosts), [{ ...grant, ...patch }], "A", "space", 2);
+  for (const patch of [{ enabled: false }, { botId: "B" }, { spaceId: "elsewhere" }, { revision: 1 }, { resources: [] }]) {
+    assert.equal(allowed(patch).size, 0);
+  }
+  assert.equal(allowed({}, [otherHostId]).size, 0);
+  assert.deepEqual([...allowed()], [hostId]);
+  const items = [{ target: { hostId } }, { target: { hostId: otherHostId } }];
+  const task = scopedDshTasks({ items, summaryItems: items, knownHosts: items.map(i => i.target), hostFilter: otherHostId,
+    detail: { task: items[1] }, localDrafts: { hidden: { hostId: otherHostId } }, selectedTaskId: "hidden", queue: {}, files: {} }, allowed());
+  assert.deepEqual(task.items, [items[0]]);
+  assert.deepEqual(task.summaryItems, [items[0]]);
+  assert.deepEqual(task.knownHosts, [{ hostId }]);
+  assert.deepEqual(task.localDrafts, {});
+  for (const field of ["detail", "selectedTaskId", "queue", "files", "hostFilter"]) assert.equal(task[field], null);
+});
 
 test("connector hub hides DSH until a current host directory and any explicit Bot both authorize it", () => {
   const global = { current: true, hasBotTarget: false, botAuthorized: false };

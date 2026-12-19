@@ -205,10 +205,11 @@ export function resolveSkillPlaceholders(content, extraPlaceholders) {
  * in their catalog or list responses.
  */
 export function isSkillAuthorizedForScope(requiredConnectors, ctx) {
-    if (ctx.publicOnly) {
-        return requiredConnectors.every(req => ctx.permissions.search && (req === "search" || req === "web"));
-    }
     for (const req of requiredConnectors) {
+        if (ctx.publicOnly && req !== "search" && req !== "web")
+            return false;
+        if (ctx.turnConnectorAvailable && !verified(ctx.turnConnectorAvailable, req))
+            return false;
         if (req === "search" || req === "web") {
             if (!ctx.permissions.search)
                 return false;
@@ -230,7 +231,7 @@ export function isSkillAuthorizedForScope(requiredConnectors, ctx) {
             continue;
         }
         if (req === "dsh") {
-            if (ctx.permissions.dshDispatch !== true || ctx.isConnectorAuthorized?.(req) !== true)
+            if (ctx.permissions.dshDispatch !== true || !verified(ctx.isConnectorAuthorized, req))
                 return false;
             continue;
         }
@@ -238,22 +239,19 @@ export function isSkillAuthorizedForScope(requiredConnectors, ctx) {
             return false;
         if (req === "cteam" && ctx.permissions.enterpriseConnectors !== true)
             return false;
-        if (ctx.isConnectorAuthorized) {
-            if (!ctx.isConnectorAuthorized(req))
-                return false;
-            continue;
-        }
-        if (req === "gitlab" || req === "cteam" || req === "obsidian")
+        if (!verified(ctx.isConnectorAuthorized, req))
             return false;
-        if (ctx.configuredConnectors && ctx.configuredConnectors.size > 0) {
-            // Built-in standard connector IDs check node configuration when known.
-            if ((req === "google" || req === "github" || req === "feishu" || req === "wecom" || req === "mail" || req === "qq" || req === "mcp") &&
-                !ctx.configuredConnectors.has(req)) {
-                return false;
-            }
-        }
     }
     return true;
+}
+function verified(check, id) {
+    try {
+        return check?.(id) === true;
+    }
+    catch {
+        // An unavailable connector must not suppress unrelated skills.
+        return false;
+    }
 }
 /**
  * Safely scans a read-only node public Skills directory (`.md` files only, max depth 2).

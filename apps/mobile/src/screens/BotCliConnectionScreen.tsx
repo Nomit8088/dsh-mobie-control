@@ -115,9 +115,10 @@ function validateChallenge(connector: BotCliConnector, challenge: BotCliChalleng
   return null;
 }
 
-export function BotCliConnectionScreen({ store, target, connector, isCurrent, clipboard, onClose }: {
+export function BotCliConnectionScreen({ store, target, botName, connector, isCurrent, clipboard, onClose }: {
   store: BotStore | null;
   target: ConnectionBotTarget;
+  botName?: string;
   connector: BotCliConnector;
   isCurrent: () => boolean;
   clipboard?: PluginClipboard;
@@ -145,6 +146,7 @@ export function BotCliConnectionScreen({ store, target, connector, isCurrent, cl
         key={`${context.leaseId}:${connector}`}
         store={store}
         context={context}
+        botName={botName}
         connector={connector}
         isCurrent={isCurrent}
         clipboard={clipboard}
@@ -176,9 +178,10 @@ export function BotCliConnectionScreen({ store, target, connector, isCurrent, cl
   );
 }
 
-function CliConnectionPage({ store, context, connector, isCurrent, clipboard, attempt, setAttempt, onClose }: {
+function CliConnectionPage({ store, context, botName, connector, isCurrent, clipboard, attempt, setAttempt, onClose }: {
   store: BotStore;
   context: BotContextV1;
+  botName?: string;
   connector: BotCliConnector;
   isCurrent: () => boolean;
   clipboard?: PluginClipboard;
@@ -347,12 +350,13 @@ function CliConnectionPage({ store, context, connector, isCurrent, clipboard, at
 
   const connection = view.state === "ready" ? view.connection : null;
   const connected = connection?.state === "connected";
+  const disabledForBot = botName && connected && !connection.enabledForBot;
   const heroStatus = view.state === "loading"
     ? { label: "同步中…", tone: "muted" as const }
     : !connection
       ? { label: "未连接", tone: "idle" as const }
       : connected
-        ? { label: "已连接 · 全部 Bot 可用", tone: "connected" as const }
+        ? { label: disabledForBot ? "已连接 · 此 Bot 未启用" : "已连接", tone: "connected" as const }
         : { label: "待完成授权", tone: "warn" as const };
 
   return (
@@ -425,10 +429,10 @@ function CliConnectionPage({ store, context, connector, isCurrent, clipboard, at
 
       {view.state === "ready" ? (
         <>
-          <ConnectorInfoCard title={meta.accountTitle} hint={meta.accountHint}>
+          <ConnectorInfoCard title={meta.accountTitle} hint={disabledForBot ? `启用后，${botName} 可以使用此账号的 ${meta.title} 连接。` : meta.accountHint}>
             <ConnectorCardRow
               label={connection?.label ?? "未连接"}
-              subtitle={connection ? (connected ? "当前账号下所有 Bot 均可直接使用" : "完成授权后将自动生效") : "连接后即可在全部 Bot 对话中使用"}
+              subtitle={connection ? (connected ? "账号已连接" : "完成授权后将自动生效") : "连接后即可在全部 Bot 对话中使用"}
               value={
                 connection ? (
                   <ConnectorStatusBadge label={connected ? "已连接" : "需授权"} tone={connected ? "connected" : "warn"} />
@@ -437,6 +441,15 @@ function CliConnectionPage({ store, context, connector, isCurrent, clipboard, at
             />
           </ConnectorInfoCard>
 
+          {disabledForBot ? <ActionButton label={`为 ${botName} 启用${meta.title}`} disabled={busy || !!attempt}
+            onPress={() => run(async signal => {
+              try {
+                const result = await request({ action: "toggle", connector, revision: connection.revision, enabled: true }, signal);
+                if (result?.action === "toggle" && result.connection?.connector === connector) setView({ state: "ready", connection: result.connection });
+              } catch (error) {
+                if (current(signal)) return cliError(error, "无法启用，请刷新核对。");
+              }
+            })} /> : null}
           <ActionButton
             label={connection ? meta.reconnect : meta.connect}
             variant={connected ? "secondary" : "primary"}

@@ -146,9 +146,16 @@ export class BotDshDispatch {
             return false;
         }
     }
+    /** Local policy snapshot only. Never dial a host to decide whether to expose a tool. */
+    turnGrant(session) {
+        if (!session.context.dshDispatch || !this.usable(session))
+            return undefined;
+        const { revision } = this.settings(session);
+        return { revision, hosts: this.hosts(session).map(({ hostId, grantEpoch }) => ({ hostId, grantEpoch })) };
+    }
     canSee(session, hostId) {
         try {
-            return this.hosts(session).some(host => host.hostId === hostId);
+            return this.settings(session).enabled && this.hosts(session).some(host => host.hostId === hostId);
         }
         catch {
             return false;
@@ -177,7 +184,10 @@ export class BotDshDispatch {
             const host = this.hosts(session).find(item => item.hostId === hostId);
             if (!host)
                 return undefined;
-            const key = JSON.stringify([session.accountId, host.hostId, host.grantEpoch, host.tailnetEndpoint, host.tlsSpkiSha256B64]);
+            const { enabled, revision } = this.settings(session);
+            if (!enabled)
+                return undefined;
+            const key = JSON.stringify([session.nodeId, session.accountId, session.botId, revision, host.hostId, host.grantEpoch, host.tailnetEndpoint, host.tlsSpkiSha256B64]);
             const cached = this.#probes.get(key);
             return cached && cached.expires > Date.now() ? cached.online : undefined;
         }
@@ -325,18 +335,18 @@ export class BotDshDispatch {
             this.options.ledger.setDshDispatchEnabled(session.botId, session.accountId, request.botEnabled);
             this.enforcePolicy();
         }
-        const hosts = await this.listHosts(session, signal);
-        return { botEnabled: this.settings(session).enabled, hosts };
+        const { enabled, revision } = this.settings(session);
+        return { botEnabled: enabled, hosts: enabled ? await this.listHosts(session, signal, revision) : [] };
     }
-    async listHosts(session, signal, revision) {
-        const hosts = this.hosts(session);
+    async listHosts(session, signal, revision, allowed) {
+        const hosts = this.hosts(session).filter(h => !allowed || allowed.has(h.hostId));
         const deadline = AbortSignal.any([signal, AbortSignal.timeout(PROBE_MS)]);
         const online = new Map();
         let next = 0;
         const worker = async () => {
             while (!deadline.aborted && next < hosts.length) {
                 const host = hosts[next++];
-                const key = JSON.stringify([session.accountId, host.hostId, host.grantEpoch, host.tailnetEndpoint, host.tlsSpkiSha256B64]);
+                const key = JSON.stringify([session.nodeId, session.accountId, session.botId, revision, host.hostId, host.grantEpoch, host.tailnetEndpoint, host.tlsSpkiSha256B64]);
                 const cached = this.#probes.get(key);
                 if (cached && cached.expires > Date.now()) {
                     online.set(host.hostId, cached.online);
@@ -356,7 +366,7 @@ export class BotDshDispatch {
             if (!current.enabled || current.revision !== revision)
                 throw new BotError("dsh/target-changed");
         }
-        return this.hosts(session).map(({ hostId, displayName, displayAlias, grantEpoch }) => ({ hostId, displayName, displayAlias,
+        return this.hosts(session).filter(h => !allowed || allowed.has(h.hostId)).map(({ hostId, displayName, displayAlias, grantEpoch }) => ({ hostId, displayName, displayAlias,
             online: hosts.some(host => host.hostId === hostId && host.grantEpoch === grantEpoch) && online.get(hostId) === true }));
     }
     async withHost(session, host, revision, parent, run, queue = false) {
@@ -460,12 +470,14 @@ export class BotDshDispatch {
             ws?.close();
         }
     }
-    async read(session, request, signal) {
+    async read(session, request, signal, allowed) {
         const settings = this.settings(session);
         if (!settings.enabled)
             throw new BotError("permission/denied");
         if (request.action === "list_hosts")
-            return { hosts: await this.listHosts(session, signal, settings.revision) };
+            return { hosts: await this.listHosts(session, signal, settings.revision, allowed) };
+        if (allowed && !allowed.has(request.hostId))
+            throw new BotError("permission/denied");
         const host = this.target(session, request.hostId, settings.revision);
         return this.withHost(session, host, settings.revision, signal, async (client) => {
             if (request.action === "list_workspaces") {

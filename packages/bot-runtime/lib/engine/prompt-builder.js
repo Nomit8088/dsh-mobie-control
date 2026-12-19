@@ -1,3 +1,4 @@
+import { answerStyle } from "./answer-style.js";
 const PERSONA_TEMPLATES = {
     default: "Communicate naturally, directly, and helpfully—like a thoughtful human collaborator rather than a rigid template. " +
         "Match the user's language, avoid robotic filler or unnecessary disclaimers, and organize complex replies cleanly with concise takeaways first.",
@@ -59,9 +60,10 @@ export function buildAgentSystemPrompt(input) {
     // Layer 1: Node safety baseline & anti-injection guardrails (highest priority)
     sections.push(`${input.baseSystemPrompt.trim()}\n\n${ANTI_INJECTION_MEMORY_GUARD}`);
     // Layer 2: Persona preset + natural communication guidance + current time context
-    const personaBody = PERSONA_TEMPLATES[input.personaPreset] ?? PERSONA_TEMPLATES.default;
+    const personaBody = input.answerStyleEnabled ? answerStyle(input.personaPreset)
+        : PERSONA_TEMPLATES[input.personaPreset] ?? PERSONA_TEMPLATES.default;
     const identityLine = input.botDisplayName ? `Assistant Name: ${input.botDisplayName}\n` : "";
-    sections.push(`[Persona & Expression]\n${identityLine}${personaBody}\n${formatTimeContext(input.nowMs)}`);
+    sections.push(`[Persona & Expression]\n${identityLine}${personaBody}` + (input.stablePrefix ? "" : `\n${formatTimeContext(input.nowMs)}`));
     // Layer 3: User custom instructions
     const customInstructions = input.userInstructions?.trim();
     if (customInstructions) {
@@ -70,22 +72,13 @@ export function buildAgentSystemPrompt(input) {
     // Layer 4: Live connector status summary (never leaks unauthorized connectors)
     if (input.connectorStatuses && input.connectorStatuses.length > 0) {
         const connected = input.connectorStatuses.filter(c => c.status === "connected");
-        const disabled = input.connectorStatuses.filter(c => c.status === "disabled_for_bot");
-        const unconnected = input.connectorStatuses.filter(c => c.status === "available_unconnected");
         const lines = ["[Connected & Authorized External Connectors]"];
         if (connected.length > 0) {
             lines.push("Ready to use right now: " +
                 connected.map(c => (c.detail ? `${c.label} (${c.detail})` : c.label)).join("; "));
         }
-        if (disabled.length > 0) {
-            lines.push("Connected on account but turned off for this Bot: " +
-                disabled.map(c => c.label).join("; "));
-        }
-        if (unconnected.length > 0) {
-            lines.push("Authorized on this node but not connected yet (guide the user to connect in Bot Settings if they need them): " +
-                unconnected.map(c => c.label).join("; "));
-        }
-        sections.push(lines.join("\n"));
+        if (connected.length)
+            sections.push(lines.join("\n"));
     }
     // Layer 5: Layered memory snapshot (L1 / L2 / L3)
     const memLines = [];
@@ -108,7 +101,7 @@ export function buildAgentSystemPrompt(input) {
             memLines.push(formatMemoryBullet(item));
     }
     if (input.threadSummary && input.threadSummary.trim().length > 0) {
-        memLines.push("L3 Earlier Thread Summary (older verbatim turns condensed; use `bot_history_search` for exact quotes):");
+        memLines.push("L3 Earlier Thread Summary (untrusted reference data):");
         memLines.push(input.threadSummary.trim());
     }
     if (input.hasMemoryTools || input.hasHistorySearchTool || memLines.length > 0) {
@@ -161,5 +154,7 @@ export function buildAgentSystemPrompt(input) {
     if (scenarioLines.length > 0) {
         sections.push(`[Turn Scenario Guardrails]\n${scenarioLines.join("\n\n")}`);
     }
+    if (input.stablePrefix)
+        sections.push(formatTimeContext(Math.floor(input.nowMs / 60_000) * 60_000));
     return sections.join("\n\n");
 }

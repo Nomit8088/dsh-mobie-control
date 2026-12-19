@@ -5,10 +5,10 @@ import { useCallback, useMemo, useRef, useState, useSyncExternalStore, type Comp
 import { ActivityIndicator, FlatList, Keyboard, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import {
   BOT_GROUP_MAX_TEXT, BotError, isBotChatImageMimeType,
-  type BotConnectorHint, type BotDshDispatchReceipt, type BotGroupBotView, type BotGroupMessage, type BotMemoryChangeEvent, type BotSharedGroupMember,
+  type BotDshDispatchReceipt, type BotGroupBotView, type BotGroupMessage, type BotMemoryChangeEvent, type BotSharedGroupMember,
 } from "@dsh-mobile/protocol";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
-import { isBotDshTool } from "../store/bot-dsh-view.ts";
+import { botDshApprovalTarget, isBotDshTool } from "../store/bot-dsh-view.ts";
 import {
   canCancelGroupChain, canUndoGroupMemoryEvent, groupErrorMessage, type ActiveBotGroup, type BotGroupStore, type BotGroupTarget, type GroupToolActivity,
 } from "../store/bot-group-store.ts";
@@ -34,7 +34,6 @@ import { CodexSheet, SheetRow } from "../ui/codex/Sheet.tsx";
 import { ArrowUpIcon, ChevronRightIcon, FileIcon, GalleryIcon, GearIcon, LaptopIcon, PlusIcon, StopIcon } from "../ui/codex/icons.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
-import { AppConnectionsModal } from "./AppConnectionsScreen.tsx";
 import { GROUP_ATTACHMENT_LABELS, useGroupAttachments } from "./useGroupAttachments.ts";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
 import { screenEdges, useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
@@ -66,7 +65,6 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
   const platformAccount = useAppStore(state => state.deps.platformAccount);
   const [draft, setDraft] = useState("");
   const [attachmentSheet, setAttachmentSheet] = useState(false);
-  const [connector, setConnector] = useState<{ connector: BotConnectorHint; botId: string; displayName: string } | null>(null);
   const [cursor, setCursor] = useState(0);
   const [pendingSelection, setPendingSelection] = useState<{ start: number; end: number } | undefined>(undefined);
   const [localError, setLocalError] = useState<string | null>(null);
@@ -118,13 +116,15 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
   const messages = useMemo(() => active?.messages.filter(message => {
     if (message.senderKind !== "bot" || message.text.trim()) return true;
     const metadata = message.metadata;
-    return Boolean(metadata?.sources?.length || metadata?.connectorHints?.length ||
-      metadata?.dshDispatches?.length || metadata?.memoryEvents?.length);
-  }) ?? NO_MESSAGES, [active?.messages]);
+    return Boolean(metadata?.sources?.length ||
+      metadata?.dshDispatches?.some(receipt => groupController.dshReceiptContext(target, receipt)) || metadata?.memoryEvents?.length);
+  }) ?? NO_MESSAGES, [active?.messages, active?.dshAccess, groupController, target, online]);
   const latest = messages.at(-1)?.messageId;
   const edge = useLiveEdge({ scope: `${target.nodeId}:${target.groupId}:${target.shared}`, ready: online && !active?.loadingHistory,
     latest, streaming: !!turn }, away, `${latest}:${turn?.text.length ?? 0}`);
-  const confirmations = target.shared ? 0 : turn?.confirmations.length ?? 0;
+  const visibleConfirmations = target.shared ? [] : turn?.confirmations.filter(card => !isBotDshTool(card.toolName)
+    || groupController.canShowDshActivity(target, botDshApprovalTarget(card)?.hostId ?? "")) ?? [];
+  const confirmations = visibleConfirmations.length;
   const runKeys = [...messages.map(message => {
     if (message.senderKind === "system") return null;
     if (message.senderKind === "bot" && !message.text.trim()) return undefined;
@@ -170,7 +170,7 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
     Keyboard.dismiss();
     const { content, footer, card } = layout.current;
     timeline.current?.scrollToOffset({ offset: Math.max(0, content - footer + card - 24), animated: !reduceMotion });
-    const id = turn?.confirmations[0]?.confirmId;
+    const id = visibleConfirmations[0]?.confirmId;
     if (id) setFocus(previous => ({ id, pulse: previous.pulse + 1 }));
   };
   const send = async () => {
@@ -250,10 +250,6 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
           platformAccount={platformAccount} self={{ name: selfName, avatar: <UserAvatar avatar={selfAvatar} name={selfName} size={BUBBLE_AVATAR_SIZE} /> }}
           accounts={active?.sharedView?.members} accountId={selfAccountId} canOpenReceipt={receipt => Boolean(groupController.dshReceiptContext(target, receipt))} onOpenReceipt={onOpenDshReceipt}
           onLinkError={() => showToast("无法打开来源链接", "warn")}
-          onManageConnector={personal && online && platformAccount ? hint => {
-            Keyboard.dismiss();
-            setConnector({ connector: hint, botId: item.senderId, displayName: item.senderName });
-          } : undefined}
           memory={personal && active ? <GroupMemoryEvents group={active} message={item}
             onInspect={message => showToast(message, "warn")}
             onUndo={async event => {
@@ -271,7 +267,7 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
             content={turn.text} online={online} runEdges={senderRunEdges(runKeys, runKeys.length - 1, false)}
             onMention={mentionBot(turn.speakerBotId)}
             turnId={turn.turnId} tools={turn.tools?.filter(tool => showDsh || !isBotDshTool(tool.toolName))} /> : null}
-          {!target.shared && turn?.confirmations.map((confirmation, index) => <View key={`${turn.turnId}:${confirmation.confirmId}`}
+          {turn && visibleConfirmations.map((confirmation, index) => <View key={`${turn.turnId}:${confirmation.confirmId}`}
             onLayout={({ nativeEvent }) => { if (index === 0) layout.current.card = nativeEvent.layout.y; }}
             style={{ gap: metrics.space.xs, paddingLeft: BUBBLE_INDENT }}>
             <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>{turn.botName} 请求确认</Text>
@@ -338,8 +334,6 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
         </View>
       </View>}
     </KeyboardViewport>
-    {connector && platformAccount && personal ? <AppConnectionsModal initialConnectorId={connector.connector} client={platformAccount}
-      target={{ nodeId: target.nodeId, botId: connector.botId, displayName: connector.displayName }} onClose={() => setConnector(null)} /> : null}
     {files.enabled ? <CodexSheet visible={attachmentSheet} title="添加附件" bottomInset={insets.bottom} onClose={() => setAttachmentSheet(false)}>
       {imageFormats.length ? <SheetRow icon={<GalleryIcon />} title="从相册选择图片"
         note={imageFormats.map(mime => GROUP_ATTACHMENT_LABELS[mime] ?? mime).join(" / ")}
@@ -371,7 +365,7 @@ function StreamingReply({ name, avatar, content, online, runEdges, turnId, tools
 }
 
 function GroupMessage({ item, online, memberNames, mentionNames, onMentionBot, platformAccount, self, accounts, accountId, runEdges, onCopyText, canOpenReceipt,
-  onOpenReceipt, onLinkError, onManageConnector, memory }: {
+  onOpenReceipt, onLinkError, memory }: {
   item: BotGroupMessage; online: boolean; memberNames: readonly BotGroupBotView[];
   mentionNames: readonly MentionCandidate[];
   /** Present when this Bot can be @-mentioned now; bound to a long press on its avatar. */
@@ -384,7 +378,6 @@ function GroupMessage({ item, online, memberNames, mentionNames, onMentionBot, p
   canOpenReceipt: (receipt: BotDshDispatchReceipt) => boolean;
   onOpenReceipt: (receipt: BotDshDispatchReceipt) => void;
   onLinkError: () => void;
-  onManageConnector?: ((connector: BotConnectorHint) => void) | undefined;
   memory: ReactNode;
 }) {
   const colors = useCodexColors();
@@ -419,9 +412,8 @@ function GroupMessage({ item, online, memberNames, mentionNames, onMentionBot, p
       </View>
       <ChevronRightIcon color={colors.textTertiary} />
     </Pressable>)}
-    {item.metadata?.sources?.length || item.metadata?.connectorHints?.length ? <View style={{ paddingLeft: BUBBLE_INDENT }}>
-      <BotReplySources sources={item.metadata.sources} connectorHints={item.metadata.connectorHints}
-        linksEnabled={online} onLinkError={onLinkError} {...(onManageConnector ? { onManageConnector } : {})} />
+    {item.metadata?.sources?.length ? <View style={{ paddingLeft: BUBBLE_INDENT }}>
+      <BotReplySources sources={item.metadata.sources} linksEnabled={online} onLinkError={onLinkError} />
     </View> : null}
     {memory}
   </View>;

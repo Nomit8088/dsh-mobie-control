@@ -51,7 +51,7 @@ export function spaceToolGate(route: SpaceRoute | undefined): SpaceToolGate | un
   const dshHosts = new Set<string>();
   for (const resource of inSpace ? route.resources : []) {
     if (resource.resourceType === "connector") connectors.set(resource.resourceId, resource.actions);
-    else if (resource.resourceType === "dsh-host") dshHosts.add(resource.resourceId);
+    else if (resource.resourceType === "dsh-host" && resource.actions.includes("dispatch")) dshHosts.add(resource.resourceId);
   }
   const read = (connector: BotSpaceConnectorId) => connectors.get(connector)?.includes("read") === true;
   const write = (connector: BotSpaceConnectorId) => read(connector) && connectors.get(connector)?.includes("write") === true;

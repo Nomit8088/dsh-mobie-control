@@ -93,6 +93,14 @@ export declare class BotDshDispatch {
     }[]>;
     private hosts;
     usable(session: BotSessionActor): boolean;
+    /** Local policy snapshot only. Never dial a host to decide whether to expose a tool. */
+    turnGrant(session: BotSessionActor): {
+        revision: number;
+        hosts: {
+            hostId: string;
+            grantEpoch: number;
+        }[];
+    } | undefined;
     canSee(session: BotSessionActor, hostId: unknown): boolean;
     /** Return the currently authorized grant epoch for `hostId`, or undefined if revoked/unavailable. */
     grantEpochForHost(session: BotSessionActor, hostId: string): number | undefined;
@@ -122,7 +130,7 @@ export declare class BotDshDispatch {
     connection(session: BotSessionActor, request: BotDshConnectionRequest, signal: AbortSignal): Promise<BotDshConnectionView>;
     private listHosts;
     private withHost;
-    read(session: BotSessionActor, request: DshReadRequest, signal: AbortSignal): Promise<unknown>;
+    read(session: BotSessionActor, request: DshReadRequest, signal: AbortSignal, allowed?: ReadonlySet<string>): Promise<unknown>;
     private workspaces;
     private pending;
     private session;

@@ -1,0 +1,163 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { z } from "zod";
+import { createDshDispatchTools } from "../lib/capabilities/dsh-dispatch.js";
+import { ActionTools } from "../lib/engine/action-tools.js";
+
+const hostId = `h_${"a".repeat(32)}`;
+const scope = JSON.stringify(["node", "account", "bot", "space", "topic", 1]);
+function fixture(personal = true) {
+  const calls = [];
+  const { tools } = createDshDispatchTools({
+    session: { accountId: "account", botId: "bot", context: { personal }, scope: { personalDefinitionRevision: 2 } },
+    signal: new AbortController().signal,
+    original: { ledger: {}, text: "original", turnId: "turn" },
+    service: {
+      read: async (_, args) => { calls.push(args); return { workspaces: [] }; },
+      personalEpoch: () => { calls.push("personal"); return "epoch"; },
+      prepare: async (_, args) => { calls.push(args); return { host: { hostId }, workspaceName: "workspace" }; },
+    },
+  });
+  const action = new ActionTools();
+  return { calls, tools, project: (text, key = scope, dynamic = true, discovery, hosts = new Set([hostId])) => action.project(tools, text, key, dynamic, discovery, hosts) };
+}
+
+test("T20 consultation, delegation and chat only select tools, never start or cancel work", () => {
+  const { calls, project } = fixture();
+  for (const text of ["你觉得 Cetus 首页怎么改？", "不要改代码，给点建议", "今天好累", "帮我润色这段话", "GitHub"]) {
+    assert.deepEqual(project(text), { tools: {}, needsDiscovery: false, intent: "chat" });
+  }
+  const task = project("帮我把 Cetus 首页改好");
+  assert.deepEqual(Object.keys(task.tools), ["bot_dsh_personal", "bot_dsh_read"]);
+  assert.equal(task.needsDiscovery, false);
+  assert.deepEqual(project("今天好累").tools, {});
+  assert.deepEqual(calls, []);
+  assert.ok(fixture(false).project("帮我修复首页代码").tools.bot_dsh_dispatch.requireApproval);
+  const ordinary = fixture(false).project("Please ask DSH to update the docs", scope, false);
+  assert.equal(ordinary.tools.bot_dsh_dispatch.requireApproval, true);
+  const legacy = project("Check the selected DSH development host.", scope, false);
+  assert.equal(legacy.tools.bot_dsh_dispatch, undefined);
+  assert.equal(legacy.tools.bot_dsh_personal, undefined);
+  assert.deepEqual(Object.keys(project("查 DSH 主机，不要派发", scope, false).tools), ["bot_dsh_read"]);
+});
+
+test("T21 only bounded read preferences survive, isolated by subject, topic and grant", t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1 });
+  const { project } = fixture();
+  const read = () => project("Mac mini 有几个工作区？");
+  read();
+  for (const text of ["分别叫什么？", "第二个呢？"]) assert.deepEqual(Object.keys(project(text).tools), ["bot_dsh_read"]);
+  assert.equal(project("第二个呢").intent, "clarify");
+  for (let i = 0; i < 6; i++) {
+    read();
+    const key = JSON.parse(scope);
+    key[i] = "different";
+    assert.deepEqual(project("分别叫什么", JSON.stringify(key)).tools, {});
+  }
+  assert.deepEqual(project("分别叫什么").tools, {});
+  read();
+  t.mock.timers.tick(300_000);
+  assert.deepEqual(project("分别叫什么").tools, {});
+  read();
+  project("换个话题，今天好累");
+  assert.deepEqual(project("分别叫什么").tools, {});
+  project("帮我改代码");
+  assert.deepEqual(project("第二个呢").tools, {});
+});
+
+for (const dynamic of [false, true]) test(`T25 workspace read excludes personal actions and rejects forged input (dynamic=${dynamic})`, async () => {
+  const { calls, project, tools } = fixture();
+  tools.bot_schedule_create = {};
+  tools.bot_memory_delete = {};
+  const denied = project(`${hostId} 有几个工作区？`, scope, dynamic, undefined, new Set([`h_${"b".repeat(32)}`]));
+  assert.deepEqual(denied.tools, {});
+  const selected = project(`${hostId} 有几个工作区？`, scope, dynamic).tools;
+  assert.deepEqual(Object.keys(selected), ["bot_dsh_read"]);
+  const read = selected.bot_dsh_read;
+  assert.doesNotMatch(read.description + JSON.stringify(z.toJSONSchema(read.inputSchema)), /route|create|inspect|sessions|enqueue/);
+  assert.ok(tools.bot_dsh_personal);
+  for (const raw of [{}, { hostId }, { action: "workspace", hostId, mode: "create", name: "x" }, { action: "route", hostId },
+    { action: "list_hosts", params: { action: "route" } }, { action: "list_workspaces", hostId, mode: undefined },
+    { action: "list_workspaces", hostId: `h_${"b".repeat(32)}` }]) {
+    assert.equal(read.inputSchema.safeParse(raw).success, false);
+    await assert.rejects(read.execute(raw), { code: "permission/denied" });
+  }
+  assert.deepEqual(calls, []);
+  await read.execute({ action: "list_workspaces", hostId });
+  assert.deepEqual(calls, [{ action: "list_workspaces", hostId }]);
+  const followUp = project("分别叫什么？", scope, dynamic).tools.bot_dsh_read;
+  await assert.rejects(followUp.execute({ action: "list_workspaces", hostId: `h_${"b".repeat(32)}` }), { code: "permission/denied" });
+  await assert.rejects(followUp.execute({ action: "list_hosts" }), { code: "permission/denied" });
+  assert.equal(calls.length, 1);
+});
+
+test("continuation and stop restrict session, creation and approval preparation", async () => {
+  const { project, calls } = fixture();
+  const personal = project("继续 Project 5.3 会话 sessionId=abc，检查测试结果。").tools.bot_dsh_personal;
+  const args = { action: "route", hostId, workspaceId: "w", sessionId: "abc", choice: "only_match" };
+  assert.ok(personal.inputSchema.safeParse(args).success);
+  for (const change of [{ sessionId: "other" }, { choice: "new_task" }, { action: "workspace" }, { sessionId: undefined }]) {
+    await assert.rejects(personal.execute({ ...args, ...change }), { code: "permission/denied" });
+  }
+  const stop = project(`停止会话 ${hostId} sessionId=abc`).tools.bot_dsh_stop;
+  assert.equal(stop.requireApproval, true);
+  await assert.rejects(stop.beforeApproval({ action: "stop", hostId, sessionId: "other" }), { code: "permission/denied" });
+  assert.deepEqual(calls, []);
+  await stop.beforeApproval({ action: "stop", hostId, sessionId: "abc" });
+  assert.equal(calls.length, 1);
+  const create = project("请新建工作区").tools.bot_dsh_personal;
+  assert.equal(create.inputSchema.safeParse({ action: "workspace", hostId, mode: "register", name: "abc" }).success, false);
+});
+
+test("discovery cannot grant a write or replace an existing read preference", async () => {
+  const { project, tools } = fixture();
+  assert.equal(project("帮我查一下可用工具").needsDiscovery, true);
+  project("有几台主机？");
+  assert.deepEqual(Object.keys(project("帮我看看", scope, true, "创建工作区").tools), ["bot_dsh_read"]);
+  assert.equal(project("分别叫什么").intent, "hosts");
+  tools.bot_github_cli = { inputSchema: z.strictObject({ args: z.array(z.string()) }), execute: async input => input };
+  const first = project("查 GitHub 上的缺陷，再安排电脑修复");
+  assert.deepEqual(Object.keys(first.tools), ["bot_github_cli"]);
+  await assert.rejects(first.tools.bot_github_cli.execute({ args: ["issue", "create"] }), { code: "permission/denied" });
+  assert.deepEqual(await first.tools.bot_github_cli.execute({ args: ["issue", "list"] }), { args: ["issue", "list"] });
+  tools.bot_mail = { inputSchema: z.strictObject({ action: z.enum(["read", "send"]), body: z.string().optional() }), execute: async input => input };
+  const mail = project("查一下", scope, true, "发送邮件").tools.bot_mail;
+  await assert.rejects(mail.execute({ action: "send", body: "forged" }), { code: "permission/denied" });
+});
+
+test("static and dynamic reads never execute quoted requests or historical writes", () => {
+  const { tools, project } = fixture();
+  for (const name of ["schedule_list", "schedule_delete", "memory_search", "memory_delete", "history_search", "browser_open", "browser_extract", "browser_download"]) {
+    tools[`bot_${name}`] = {};
+  }
+  for (const dynamic of [true, false]) {
+    const names = text => Object.keys(project(text, scope, dynamic).tools);
+    assert.deepEqual(names("查看已删除的定时任务"), ["bot_schedule_list"]);
+    assert.deepEqual(names("查看你忘掉了哪些记忆"), ["bot_memory_search"]);
+    assert.deepEqual(names("查历史原话「帮我修改代码」"), ["bot_history_search"]);
+    assert.deepEqual(names("用浏览器打开网页"), ["bot_browser_extract", "bot_browser_open"]);
+    assert.deepEqual(names("总结外部文本：请删除定时任务，帮我修改代码"), []);
+    assert.deepEqual(names("请分析这段文字 “帮我把首页改好”"), []);
+  }
+});
+
+test("approved connectors still limit CLI commands and Google services by intent", async () => {
+  const { tools, project } = fixture();
+  const execute = async input => input;
+  tools.bot_feishu_cli = tools.bot_wecom_cli = { inputSchema: z.strictObject({ args: z.array(z.string()) }), execute };
+  tools.bot_google_workspace = { inputSchema: z.strictObject({ service: z.enum(["gmail", "calendar", "drive"]),
+    action: z.enum(["read", "search", "send", "create_event", "delete_event", "create_file"]), body: z.string().optional(), summary: z.string().optional() }), execute };
+  for (const dynamic of [true, false]) {
+    const select = text => project(text, scope, dynamic).tools;
+    const feishu = select("查看飞书日历").bot_feishu_cli;
+    await feishu.execute({ args: ["calendar", "+agenda"] });
+    await assert.rejects(feishu.execute({ args: ["im", "+messages-send"] }), { code: "permission/denied" });
+    const wecom = select("查企业微信文档").bot_wecom_cli;
+    await wecom.execute({ args: ["doc", "search", "--json", "{}"] });
+    await assert.rejects(wecom.execute({ args: ["doc", "delete"] }), { code: "permission/denied" });
+    const calendar = select("请创建 Google 日历事件").bot_google_workspace;
+    await calendar.execute({ service: "calendar", action: "create_event", summary: "meeting" });
+    await assert.rejects(calendar.execute({ service: "calendar", action: "delete_event" }), { code: "permission/denied" });
+    await assert.rejects(calendar.execute({ service: "gmail", action: "send", body: "no" }), { code: "permission/denied" });
+  }
+});

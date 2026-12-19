@@ -179,7 +179,9 @@ export interface BotSendTurnInput {
     readonly execute: (connector: BotCliConnector, args: readonly string[], signal: AbortSignal) => Promise<CliExecResult>;
   };
   /** Custom remote MCP servers configured by the account on this Bot node. */
-  readonly loadUserMcpTools?: (signal: AbortSignal) => Promise<LoadedUserMcpTools>;
+  readonly listUserMcpServers?: () => readonly import("../mcp-connections.ts").UserMcpServerSummary[];
+  readonly loadUserMcpTools?: (signal: AbortSignal, serverIds?: readonly string[]) => Promise<LoadedUserMcpTools>;
+  readonly connectorVersion?: () => string;
   /** IMAP/SMTP mail connectors (e.g. QQ Mail) bound to the account. */
   readonly mail?: {
     readonly providers: readonly BotMailProvider[];
@@ -232,6 +234,7 @@ export interface BotRespondConfirmationInput {
 }
 
 export interface BotEngine {
+  enforceSpaceGrants?(): void;
   readTaskText?(scope: BotActorScope, messageId: string): string | null;
   start(): Promise<void>;
   stop(): Promise<void>;

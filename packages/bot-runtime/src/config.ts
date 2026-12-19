@@ -329,7 +329,31 @@ export function spacesEnabled(config: Pick<BotRuntimeConfig, "spaces">): boolean
   return config.spaces?.enabled === true;
 }
 
+export interface McpToolBinding {
+  readonly serverId: string;
+  readonly url: string;
+  readonly name: string;
+  readonly arguments: readonly string[];
+}
+
+/** Operator-reviewed single-purpose tools. Remote annotations cannot add entries. */
+export interface McpActionPolicy {
+  readonly readOnlyTools?: readonly McpToolBinding[];
+  readonly writeTools?: readonly (McpToolBinding & { readonly command: string })[];
+}
+
 export interface BotRuntimeConfig {
+  /** Local rollouts only. No setting disables the authorization fence. */
+  readonly p2?: {
+    readonly dynamic?: boolean;
+    readonly botIds?: readonly string[];
+    readonly adapters?: readonly ("chat" | "responses")[];
+    readonly persona?: boolean;
+    readonly stablePrefix?: boolean;
+    readonly budget?: boolean;
+    readonly modelWindows?: Readonly<Record<string, number>>;
+    readonly mcp?: McpActionPolicy;
+  };
   readonly nodeId: string;
   readonly nodeDisplayName?: string;
   readonly platformId: string;
@@ -833,6 +857,24 @@ export function normalizeStaticModelEntries(models: readonly BotModelConfigEntry
 export function validateBotRuntimeConfig(config: BotRuntimeConfig): BotRuntimeConfig {
   if (!config || typeof config !== "object") {
     throw new BotError("protocol/args-invalid", "BotRuntimeConfig must be an object");
+  }
+  const rollout = config.p2;
+  if (rollout?.mcp !== undefined) {
+    const rules = rollout.mcp;
+    if (!rules || typeof rules !== "object" || Array.isArray(rules) || ["readOnlyTools", "writeTools"].some(key => {
+      const list = rules[key as keyof typeof rules];
+      return list !== undefined && (!Array.isArray(list) || list.some(rule => !rule || typeof rule !== "object"
+        || ![rule.serverId, rule.url, rule.name, ...(key === "writeTools" ? [rule.command] : [])].every(v => typeof v === "string" && v.trim())
+        || !Array.isArray(rule.arguments) || !rule.arguments.every((v: unknown) => typeof v === "string")));
+    })) throw new BotError("protocol/args-invalid", "invalid p2 MCP bindings");
+  }
+  if (rollout !== undefined && (!rollout || typeof rollout !== "object" || Array.isArray(rollout)
+    || [rollout.dynamic, rollout.persona, rollout.stablePrefix, rollout.budget].some(v => v !== undefined && typeof v !== "boolean")
+    || (rollout.botIds !== undefined && (!Array.isArray(rollout.botIds) || rollout.botIds.some(v => typeof v !== "string" || !v)))
+    || (rollout.adapters !== undefined && (!Array.isArray(rollout.adapters) || rollout.adapters.some(v => v !== "chat" && v !== "responses")))
+    || (rollout.modelWindows !== undefined && (!rollout.modelWindows || typeof rollout.modelWindows !== "object" || Array.isArray(rollout.modelWindows)
+      || Object.values(rollout.modelWindows).some(n => !Number.isSafeInteger(n) || n < 1))))) {
+    throw new BotError("protocol/args-invalid", "invalid p2 settings");
   }
   if (!isBotNodeId(config.nodeId)) {
     throw new BotError("protocol/args-invalid", `invalid nodeId: ${String(config.nodeId)}`);
