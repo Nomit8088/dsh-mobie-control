@@ -824,6 +824,9 @@ export interface BotContextV1 {
   readonly routeOptions?: true;
   readonly pendingDispatch?: true;
   readonly coordView?: true;
+  readonly coordTopics?: true;
+  /** Explicit P6 plan projection and item cancellation support. */
+  readonly coordPlan?: true;
   readonly taskPush?: true;
   readonly personal?: true;
   readonly tasks?: true;

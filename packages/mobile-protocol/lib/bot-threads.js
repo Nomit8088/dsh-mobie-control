@@ -23,6 +23,10 @@ const isPositiveInt = (v) => platformInteger(v) && v > 0;
 export function botCustomThreadId(botId, accountId, token) {
     return `t:${botId}:${accountId}:${token}`;
 }
+/** Reserved projection IDs route to the read-only task view, never to a chat turn. */
+export function isBotCoordTopicId(value) {
+    return typeof value === "string" && value.length <= 256 && /^t:[\w.@+-]+:[\w.@+-]+:ct_[a-f0-9]{32}$/.test(value);
+}
 /**
  * Checks whether a threadId strictly belongs to `(botId, accountId)`:
  * either the deterministic main thread `main:${botId}:${accountId}`

@@ -24,7 +24,7 @@ import {
   BOT_CAP_CTEAM_CONNECTION,
   BOT_CAP_DSH_DISPATCH,
   BOT_CAP_ROUTE_OPTIONS,
-  BOT_CAP_PENDING_DISPATCH, BOT_CAP_COORD_VIEW, BOT_CAP_TASK_PUSH, isBotCoordMethod, parseBotCoordRpcArgs,
+  BOT_CAP_PENDING_DISPATCH, BOT_CAP_COORD_VIEW, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_PLAN, BOT_CAP_TASK_PUSH, isBotCoordMethod, parseBotCoordRpcArgs,
   isBotRouteRpcMethod,
   parseBotRouteRpcArgs,
   BOT_CAP_PERSONAL,
@@ -137,7 +137,7 @@ export const BOT_CLIENT_CAPS = [
   BOT_CAP_OBSIDIAN_CONNECTION,
   BOT_CAP_DSH_DISPATCH,
   BOT_CAP_ROUTE_OPTIONS,
-  BOT_CAP_PENDING_DISPATCH, BOT_CAP_COORD_VIEW, BOT_CAP_TASK_PUSH,
+  BOT_CAP_PENDING_DISPATCH, BOT_CAP_COORD_VIEW, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_PLAN, BOT_CAP_TASK_PUSH,
   BOT_CAP_PERSONAL,
   BOT_CAP_TASKS,
   BOT_CAP_TASKS_VIEW,
@@ -632,9 +632,17 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
             return Promise.reject(new BotError("turn/cancelled", "rpc aborted"));
           }
           if (isBotCoordMethod(method)) {
-            const supported = method.startsWith("bot/dispatch/") ? ctx.pendingDispatch && ctx.negotiatedCaps.includes(BOT_CAP_PENDING_DISPATCH) : acceptsCoordChanges;
+            const supported = method.startsWith("bot/dispatch/") ? ctx.pendingDispatch && ctx.negotiatedCaps.includes(BOT_CAP_PENDING_DISPATCH)
+              : (method === "bot/coord/plan" || method === "bot/coord/hold" || method === "bot/coord/cancel")
+                ? ctx.coordPlan === true && ctx.negotiatedCaps.includes(BOT_CAP_COORD_PLAN) && acceptsCoordChanges
+                : acceptsCoordChanges;
             if (!supported || shared || !ctx.dshDispatch) return Promise.reject(new BotError("capability/unavailable"));
-            if (!parseBotCoordRpcArgs(method,args)) return Promise.reject(new BotError("protocol/args-invalid"));
+            const parsed = parseBotCoordRpcArgs(method,args);
+            if (!parsed) return Promise.reject(new BotError("protocol/args-invalid"));
+            if ((method === "bot/coord/topic" || "across" in parsed)
+              && (!ctx.coordTopics || !ctx.threadsSummary || !ctx.negotiatedCaps.includes(BOT_CAP_COORD_TOPICS))) {
+              return Promise.reject(new BotError("capability/unavailable"));
+            }
           }
           if (isBotRouteRpcMethod(method)) {
             if (!supportsBotRouteOptions(ctx)) return Promise.reject(new BotError("capability/unavailable"));

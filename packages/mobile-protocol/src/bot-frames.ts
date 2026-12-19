@@ -376,7 +376,7 @@ export interface BotDeliverableReadArgs {
 }
 
 import { BOT_CAP_ROUTE_OPTIONS, BOT_ROUTE_RPC_METHODS, isBotRouteRpcMethod, parseBotRouteRpcArgs, type BotRouteRpcArgsMap } from "./bot-route.ts";
-import { BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH, BOT_COORD_RPC_METHODS, isBotCoordChanged,
+import { BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH, BOT_COORD_RPC_METHODS, isBotCoordChanged,
   isBotCoordMethod, parseBotCoordRpcArgs, type BotCoordChanged, type BotCoordRpcArgsMap } from "./bot-coord.ts";
 import { BOT_CAP_SPACES, BOT_SPACE_RPC_METHODS, isBotSpaceId, isBotSpaceRpcMethod, isBotTurnSpaceRoute, parseBotSpaceRpcArgs, type BotSpaceRpcArgsMap, type BotTurnSpaceRoute } from "./bot-spaces.ts";
 import { BOT_CAP_KNOWLEDGE, BOT_KNOWLEDGE_RPC_METHODS, isBotKnowledgeRpcMethod, parseBotKnowledgeRpcArgs, type BotKnowledgeRpcArgsMap } from "./bot-knowledge.ts";
@@ -968,7 +968,7 @@ const checkBotContextV1: Check = v => {
     gitlabConnection,
     cteamConnection,
     obsidianConnection,
-    pendingDispatch, coordView, taskPush,
+    pendingDispatch, coordView, coordTopics, coordPlan, taskPush,
     dshDispatch, routeOptions, personal, tasks, tasksView, taskInteractions, taskFiles, taskFileRefs, taskQueue, tasksExecute, taskAnchors, taskCommandRead,
     spaces, knowledge,
     computer,
@@ -1013,6 +1013,10 @@ const checkBotContextV1: Check = v => {
     if (Object.hasOwn(v, flag) && (v[flag] !== true || dshDispatch !== true || context.botId === BOT_SHARED_GROUP_ANCHOR
       || !context.negotiatedCaps.includes(cap))) return false;
   }
+  if (Object.hasOwn(v, "coordTopics") && (coordTopics !== true || coordView !== true || !threadsSummary
+    || !context.negotiatedCaps.includes(BOT_CAP_COORD_TOPICS))) return false;
+  if (Object.hasOwn(v, "coordPlan") && (coordPlan !== true || coordView !== true || !dshDispatch
+    || !context.negotiatedCaps.includes(BOT_CAP_COORD_PLAN))) return false;
   if (Object.hasOwn(v, "routeOptions") && (routeOptions !== true || dshDispatch !== true
     || context.botId === BOT_SHARED_GROUP_ANCHOR || !context.negotiatedCaps.includes(BOT_CAP_ROUTE_OPTIONS))) return false;
   if (Object.hasOwn(v, "spaces") && (spaces !== true || !context.negotiatedCaps.includes(BOT_CAP_SPACES))) return false;

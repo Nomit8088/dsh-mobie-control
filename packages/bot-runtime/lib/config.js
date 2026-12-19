@@ -670,9 +670,16 @@ export function validateBotRuntimeConfig(config) {
         || (dsh.mode !== undefined && dsh.mode !== "direct" && dsh.mode !== "relay"))) {
         throw new BotError("protocol/args-invalid", "dshDispatch requires an enabled flag and a direct or relay mode");
     }
-    for (const flag of ["pendingDispatch", "coordView", "taskPush"]) {
+    for (const flag of ["pendingDispatch", "coordView", "coordTopics", "coordPlan", "autoCreateTopics", "autoArchiveTopics", "taskPush"]) {
         if (dsh?.[flag] !== undefined && typeof dsh[flag] !== "boolean")
             throw new BotError("protocol/args-invalid", `dshDispatch.${flag} must be a boolean`);
+    }
+    if (dsh?.topicArchiveDays !== undefined && (!Number.isSafeInteger(dsh.topicArchiveDays * 86_400_000)
+        || !Number.isSafeInteger(dsh.topicArchiveDays) || dsh.topicArchiveDays < 1)) {
+        throw new BotError("protocol/args-invalid", "dshDispatch.topicArchiveDays must be a positive integer day count");
+    }
+    if (dsh?.coordMaxConcurrent !== undefined && (!Number.isSafeInteger(dsh.coordMaxConcurrent) || dsh.coordMaxConcurrent < 1 || dsh.coordMaxConcurrent > 8)) {
+        throw new BotError("protocol/args-invalid", "dshDispatch.coordMaxConcurrent must be an integer from 1 to 8");
     }
     if (dsh?.executionTargets !== undefined && typeof dsh.executionTargets !== "boolean") {
         throw new BotError("protocol/args-invalid", "dshDispatch.executionTargets must be a boolean");

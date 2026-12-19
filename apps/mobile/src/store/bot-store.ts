@@ -1,4 +1,5 @@
 import { BotCoordStore } from "./bot-coord.ts";
+import { BotCoordCenter, parseCoordQuestion, type CoordLookup } from "./bot-coord-topics.ts";
 /**
  * Pure-TS state store for independent remote Bots (`/bot/v1`, M4).
  *
@@ -22,8 +23,13 @@ import {
   BOT_CAP_CHAT_FEATURES,
   BOT_CAP_CLI_CONNECTORS,
   BOT_CAP_COMPUTER,
+  BOT_CAP_COORD_TOPICS,
+  BOT_CAP_COORD_VIEW,
+  BOT_COORD_TOPICS_CHANGED,
+  BOT_COORD_TOPICS_RESET,
   BOT_CAP_CTEAM_CONNECTION,
   BOT_CAP_DSH_DISPATCH,
+  parseBotCoordResult,
   parseBotRouteCurrentResponse,
   parseBotRouteListResponse,
   parseBotRouteSelectResponse,
@@ -106,6 +112,8 @@ import {
   base64Decode,
   b64urlEncode,
   isBotChatImageMimeType,
+  isBotCoordTopicId,
+  isOwnedBotThreadId,
   isBotMemoryChangeEvents,
   isBotThreadSuggestion,
   isBotTurnSources,
@@ -235,7 +243,7 @@ import {
 } from "./bot-cache.ts";
 import { BotGroupStore } from "./bot-group-store.ts";
 import { SkillResourcesStore } from "./skill-resources.ts";
-import { BotSpacesStore, type BotSpaceScopeInfo } from "./bot-spaces.ts";
+import { BotSpacesStore, SPACES_DENIED_TEXT, type BotSpaceScopeInfo } from "./bot-spaces.ts";
 import { requestedConnector, type ConnectorRequest } from "./bot-connector-guide.ts";
 import { BotKnowledgeStore } from "./bot-knowledge.ts";
 import { BotSpacePolicyStore } from "./bot-space-policy.ts";
@@ -893,8 +901,22 @@ export class BotStore {
   readonly knowledge: BotKnowledgeStore<BotSpaceToken>;
   /** Gateway space policy of one personal Bot (owner choice only; Gateway and node decide the grant). */
   readonly spacePolicies: BotSpacePolicyStore;
+  readonly coordCenter = new BotCoordCenter();
+  private topicEpoch = 0;
+  private topicListRequest = 0;
+  private deniedTopicHosts?: ReadonlySet<string>;
+  private topicsIncludeArchived = false;
   readonly coord = new BotCoordStore({
     now: () => this.now(),
+    denied: conn => {
+      if (this.connection !== conn || !conn.context.coordTopics) return;
+      // Revoke before publishing. Otherwise the ordinary snapshot update can bind a new watch immediately.
+      this.dshViewRevision++;
+      const hosts = new Set<string>();
+      this.deniedTopicHosts = hosts;
+      this.updateActive(a => ({ ...a, dshAccess: { context: conn.context, hosts }, tasks: scopedDshTasks(a.tasks, hosts) }));
+      this.clearCoordTopics();
+    },
     operationId: async () => `coord_${b64urlEncode(await this.options.crypto.randomBytes(16))}`,
     current: (conn, threadId) => this.foreground && this.connection === conn && this.currentThreadId(conn) === threadId
       && this.isCurrentDshConnection(conn.context) && !this.spaces.getSnapshot().threadRoutes[threadId],
@@ -984,6 +1006,13 @@ export class BotStore {
     this.groups = new BotGroupStore(options);
     this.skillResources = new SkillResourcesStore({ account: options.account, crypto: options.crypto, now: options.now });
     this.spaces = this.createSpacesStore();
+    this.spaces.subscribe(() => {
+      if (this.snapshot?.active?.context?.coordTopics && !this.supportsCoordTopics()) this.clearCoordTopics();
+    });
+    this.coord.subscribe(() => {
+      const ctx = this.snapshot?.active?.context;
+      if (ctx?.coordTopics && !this.coord.getSnapshot() && !this.isCurrentDshConnection(ctx)) this.clearCoordTopics();
+    });
     this.knowledge = this.createKnowledgeStore();
     this.spacePolicies = new BotSpacePolicyStore({
       account: options.account,
@@ -1067,6 +1096,17 @@ export class BotStore {
       const canReselect = !!this.routeApproval(next.active);
       if (choice.canReselect !== canReselect) next = { ...next, active: { ...next.active,
         routeChoice: { ...choice, canReselect, ...(canReselect && { error: undefined }) } } };
+    }
+    const old = this.snapshot.active;
+    if (old?.context?.coordTopics && (next.active?.context !== old.context || next.active.activeThreadId !== old.activeThreadId
+      || next.active.connectionState !== "connected" || next.active.offlineReadOnly || !this.foreground
+      || (old.dshAccess && old.dshAccess !== next.active.dshAccess && [...old.dshAccess.hosts].some(id => !next.active?.dshAccess?.hosts.has(id))))) {
+      this.topicEpoch++;
+      this.topicListRequest++;
+      if (this.deniedTopicHosts && old.dshAccess?.hosts === this.deniedTopicHosts) this.dshViewRevision++;
+      this.topicsIncludeArchived = false;
+      this.coordCenter.close();
+      if (next.active) next = { ...next, active: { ...next.active, threads: next.active.threads.filter(t => !isBotCoordTopicId(t.threadId)) } };
     }
     this.snapshot = next;
     this.coord.bind(next.active, this.connection);
@@ -1207,6 +1247,7 @@ export class BotStore {
   setForeground(foreground: boolean): void {
     if (this.foreground === foreground) return;
     this.foreground = foreground;
+    if (!foreground) this.coordCenter.close();
     this.coord.bind(this.snapshot.active, this.connection);
     if (!foreground && this.taskDispatch.state) this.taskDispatch.cancel();
     if (!foreground && (this.snapshot.active?.dshAccess || this.routeRequest)) this.updateActive(a => ({ ...a, dshAccess: null }));
@@ -1889,7 +1930,7 @@ export class BotStore {
 
     const cachedThreads = this.options.cache.getActiveThreads(nodeId, botId);
     const initialThreads: BotThreadSummary[] = cachedThreads
-      ? cachedThreads.threads.map(t => ({
+      ? cachedThreads.threads.filter(t => !isBotCoordTopicId(t.threadId)).map(t => ({
           threadId: t.threadId,
           title: t.title,
           isMain: t.isMain,
@@ -2137,6 +2178,10 @@ export class BotStore {
       this.connectionSerials.set(conn, ++this.connectionSerial);
       this.connectAbort = null;
       const ctx = conn.context;
+      if (isBotCoordTopicId(ctx.threadId) || isBotCoordTopicId(ctx.activeTurn?.threadId)) {
+        conn.close(1008, "invalid chat thread");
+        return;
+      }
       if (active.context && active.context.authEpoch.botGrant !== ctx.authEpoch.botGrant) this.resetTurnProgress();
       if (ctx.activeTurn) {
         const { threadId, turnId, lastSeq } = ctx.activeTurn;
@@ -2157,10 +2202,11 @@ export class BotStore {
             ? ctx.computer
             : null;
         const supportsThreads = ctx.negotiatedCaps.includes(BOT_CAP_THREADS);
-        const resolvedThreadId =
+        const preferredThreadId =
           supportsThreads && a.activeThreadId
             ? a.activeThreadId
             : (ctx.threadsSummary?.activeThreadId ?? ctx.threadId);
+        const resolvedThreadId = isBotCoordTopicId(preferredThreadId) ? ctx.threadId : preferredThreadId;
         const baseSupported = supportsBotTasks(ctx);
         const tasksSupported = supportsBotTasksView(ctx);
         const tasksExecuteSupported = supportsBotTasksExecute(ctx);
@@ -2678,7 +2724,21 @@ export class BotStore {
     const active = this.snapshot.active;
     if (!active || active.nodeId !== nodeId || active.botId !== botId) return;
 
-    if (frame.t === "bot/coord/changed") return this.coord.changed(frame);
+    if (frame.t === "bot/coord/changed") {
+      const reset = frame.revision === 0 && frame.lastSeq === 0;
+      if (reset && frame.goalId === BOT_COORD_TOPICS_RESET && active.context?.coordTopics
+        && active.context.negotiatedCaps.includes(BOT_CAP_COORD_TOPICS)) {
+        this.coord.changed(frame);
+        void this.recheckCoordTopics(active.context);
+      } else if (((reset && frame.goalId === BOT_COORD_TOPICS_CHANGED) || this.coord.changed(frame)) && this.supportsCoordTopics()) {
+        if (reset && frame.goalId !== BOT_COORD_TOPICS_CHANGED) this.clearCoordTopics();
+        const target = this.coordCenter.refreshTarget();
+        if (target) void this.openCoord(target, true);
+        void this.refreshThreads({ topicsOnly: true });
+      }
+      return;
+    }
+    if ("threadId" in frame && isBotCoordTopicId(frame.threadId)) return;
     if (frame.t === "bot/turn/terminal" && frame.threadId === (active.activeThreadId ?? active.context?.threadId)) void this.coord.refresh();
     // A definitive terminal seals its turn. An unknown outcome can still be reconciled by newer events.
     if (frame.t === "bot/turn/started" || frame.t === "bot/turn/delta" || frame.t === "bot/tool/progress" ||
@@ -3071,7 +3131,7 @@ export class BotStore {
   ): Promise<{ ok: true; turnId?: string; status: string } | { ok: false; code: string; message: string }> {
     const active = this.snapshot.active;
     const conn = this.connection;
-    if (!active || !conn || !conn.isOpen()) {
+    if (!active || !conn || !conn.isOpen() || isBotCoordTopicId(this.currentThreadId(conn))) {
       return { ok: false, code: "transport/internal", message: "当前未连接到 Bot 节点" };
     }
     if (active.inFlightRequest?.outcome === "unknown") {
@@ -5670,7 +5730,9 @@ export class BotStore {
       throw error;
     }
     const hosts = new Set(result.botEnabled ? result.hosts.map(h => h.hostId) : []);
+    if (!this.snapshot.active?.dshAccess && this.coordCenter.getSnapshot()?.error) this.coordCenter.close();
     this.updateActive(a => ({ ...a, dshAccess: { context, hosts }, tasks: scopedDshTasks(a.tasks, hosts) }));
+    if (this.supportsCoordTopics()) void this.refreshThreads({ topicsOnly: true });
     this.options.taskCache?.retireHostsExcept(context.nodeId, context.botId, hosts);
     const review = this.taskDispatch.state;
     if (review && (!result.botEnabled || input.action === "toggle" || review.routes.some(route =>
@@ -6062,35 +6124,161 @@ export class BotStore {
     return conn !== null && conn.context.negotiatedCaps.includes(cap) && this.isCurrentAuthorizedConnection(conn);
   }
 
+  private coordTopicScope(): boolean {
+    const a = this.snapshot.active, ctx = a?.context;
+    const threadId = a?.activeThreadId ?? ctx?.threadId;
+    return !!(a && this.foreground && ctx?.coordTopics === true && ctx.coordView === true && ctx.threadsSummary
+      && ctx.negotiatedCaps.includes(BOT_CAP_COORD_TOPICS) && ctx.negotiatedCaps.includes(BOT_CAP_COORD_VIEW)
+      && ctx.negotiatedCaps.includes(BOT_CAP_THREADS) && this.isCurrentDshConnection(ctx)
+      && !a.offlineReadOnly && !a.revokedReason
+      && threadId && !threadId.startsWith("group:") && !isBotCoordTopicId(threadId)
+      && this.spaces.getSnapshot().error !== SPACES_DENIED_TEXT && !this.spaces.threadSpace(threadId) && !this.spaces.sendTarget(threadId)
+      && !(a.streaming && this.spaces.getSnapshot().turnRoutes[a.streaming.turnId]));
+  }
+
+  supportsCoordTopics(): boolean {
+    const a = this.snapshot.active;
+    return !!(a?.dshAccess?.hosts.size && a.dshAccess.context === a.context && this.coordTopicScope());
+  }
+
+  private discardCoordSummaries() {
+    this.topicListRequest++;
+    this.updateActive(a => a.threads.some(t => isBotCoordTopicId(t.threadId))
+      ? { ...a, threads: a.threads.filter(t => !isBotCoordTopicId(t.threadId)) } : a);
+  }
+
+  private clearCoordTopics() {
+    this.topicEpoch++;
+    this.coordCenter.close();
+    this.discardCoordSummaries();
+  }
+
+  private async recheckCoordTopics(context: BotContextV1) {
+    const link = this.coordCenter.getSnapshot()?.link;
+    this.clearCoordTopics();
+    if (!this.supportsCoordTopics()) return;
+    const pending = link && this.coordCenter.checkingAccess(true);
+    try {
+      await this.dshConnection(context, { action: "list" });
+      if (link && pending === this.coordCenter.getSnapshot() && this.supportsCoordTopics()) {
+        await this.openCoord({ kind: "topic", threadId: link.topicThreadId ?? link.originThreadId,
+          goalId: link.topicThreadId ? undefined : link.goalId, refresh: true });
+      }
+    } catch {
+      // A failed or superseded access check cannot restore any previous detail.
+    } finally {
+      if (pending === this.coordCenter.getSnapshot()) this.coordCenter.close();
+    }
+  }
+
+  /** A watch can be refused for one private topic. Verify the new thread before any host access. */
+  private async retryTopicAccess(conn: BotConnectionHandle, threadId: string, signal?: AbortSignal) {
+    const epoch = this.topicEpoch, revision = this.dshViewRevision;
+    const current = () => !signal?.aborted && this.connection === conn && epoch === this.topicEpoch
+      && this.currentThreadId(conn) === threadId && revision === this.dshViewRevision && this.coordTopicScope()
+      && this.deniedTopicHosts && this.snapshot.active?.dshAccess?.hosts === this.deniedTopicHosts;
+    if (!current()) return;
+    try {
+      const raw = await conn.rpc("bot/coord/list", { threadId, limit: 1 }, { signal });
+      if (current() && parseBotCoordResult("bot/coord/list", raw)?.goals.every(g => g.originThreadId === threadId)) {
+        await this.dshConnection(conn.context, { action: "list" }, signal);
+      }
+    } catch { /* Stay denied on this thread. Never retry in response to a state publication. */ }
+  }
+
+  private openCoord(lookup: CoordLookup, background = false) {
+    const conn = this.connection, hosts = this.snapshot.active?.dshAccess?.hosts;
+    if (!conn || !hosts || !this.supportsCoordTopics()) return Promise.resolve();
+    const epoch = this.topicEpoch, threadId = this.currentThreadId(conn);
+    const { botId, accountId } = conn.context;
+    return this.coordCenter.open({
+      conn, hosts, threadId, now: this.now(),
+      current: () => this.topicEpoch === epoch && this.connection === conn && this.supportsCoordTopics(),
+      allowedOrigin: id => (id === conn.context.threadId || isOwnedBotThreadId(id, botId, accountId))
+        && !isBotCoordTopicId(id) && !this.spaces.threadSpace(id),
+      discardSummaries: () => this.discardCoordSummaries(),
+    }, lookup, background);
+  }
+
+  openCoordCenter() { return this.openCoord({ kind: "center" }); }
+  openCoordTopic(threadId: string, goalId?: string) {
+    const center = this.coordCenter.getSnapshot();
+    const minRevision = goalId ? Math.max(
+      center?.goals.find(g => g.goalId === goalId)?.revision ?? 0,
+      center?.detail?.goal.goalId === goalId ? center.detail.goal.revision : 0,
+      this.coord.getSnapshot()?.goals.find(g => g.goal.goalId === goalId)?.goal.revision ?? 0,
+    ) : 0;
+    return this.openCoord({ kind: "topic", threadId, goalId, minRevision });
+  }
+  closeCoordCenter() { this.coordCenter.close(); }
+  tryCoordQuery(text: string): boolean {
+    const query = parseCoordQuestion(text);
+    if (!query || !this.coordTopicScope()) return false;
+    if (!this.snapshot.active?.dshAccess) {
+      this.coordCenter.checkingAccess(false);
+      return true;
+    }
+    if (!this.supportsCoordTopics()) return false;
+    void this.openCoord(query);
+    return true;
+  }
+
+  private canEditTopic(threadId: string) {
+    return this.supportsCoordTopics() && (this.snapshot.active?.threads.some(t => t.threadId === threadId)
+      || this.coordCenter.getSnapshot()?.link?.topicThreadId === threadId);
+  }
+
+  private topicChangeFailed(epoch: number, error: unknown): never {
+    if (epoch === this.topicEpoch) this.clearCoordTopics();
+    if (error instanceof BotError && (error.code === "permission/denied" || error.code === "thread/not-found")) {
+      throw new BotError("permission/denied", "当前无法更改任务话题，请刷新列表。");
+    }
+    throw new BotError("turn/result-unknown", "任务话题变更结果待核实，请刷新列表。");
+  }
+
   private persistActiveThreads(threads: readonly BotThreadSummary[], activeThreadId?: string): void {
     const scope = this.activeCacheScope();
     if (!scope) return;
-    this.options.cache.recordThreads(scope, threads, activeThreadId);
+    this.options.cache.recordThreads(scope, threads.filter(t => !isBotCoordTopicId(t.threadId)), activeThreadId);
   }
 
-  async refreshThreads(options: { includeArchived?: boolean; signal?: AbortSignal } = {}): Promise<readonly BotThreadSummary[]> {
+  async refreshThreads(options: { includeArchived?: boolean; signal?: AbortSignal; topicsOnly?: boolean } = {}): Promise<readonly BotThreadSummary[]> {
     const conn = this.connection;
     if (!conn || !this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn)) return [];
-    this.updateActive(a => ({ ...a, threadsLoading: true, threadsError: null }));
+    const allowTopics = this.supportsCoordTopics();
+    if (options.topicsOnly && !allowTopics) return [];
+    const request = ++this.topicListRequest;
+    if (!options.topicsOnly) {
+      this.topicsIncludeArchived = !!options.includeArchived;
+      this.updateActive(a => ({ ...a, threadsLoading: true, threadsError: null }));
+    }
+    const includeArchived = options.topicsOnly ? this.topicsIncludeArchived : options.includeArchived;
     try {
       const raw = await conn.rpc(
         "bot/thread/list",
-        options.includeArchived !== undefined ? { includeArchived: options.includeArchived } : {},
+        includeArchived !== undefined ? { includeArchived } : {},
         { signal: options.signal },
       );
       if (options.signal?.aborted || !this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn)) return [];
       const parsed = parseBotThreadListResponse(raw);
       if (!parsed) throw new BotError("protocol/args-invalid", "话题列表响应无效");
-      this.updateActive(a => ({
-        ...a,
-        threads: parsed.threads,
-        threadsLoading: false,
-        threadsError: null,
-      }));
-      this.persistActiveThreads(parsed.threads, this.snapshot.active?.activeThreadId ?? conn.context.threadId);
-      return parsed.threads;
+      const live = request === this.topicListRequest && allowTopics && this.supportsCoordTopics();
+      if (options.topicsOnly && !live) return [];
+      const threads = parsed.threads.filter(t => !isBotCoordTopicId(t.threadId) || (live && !t.isMain
+        && isOwnedBotThreadId(t.threadId, conn.context.botId, conn.context.accountId)));
+      if (options.topicsOnly) {
+        this.updateActive(a => ({ ...a, threads: [...a.threads.filter(t => !isBotCoordTopicId(t.threadId)),
+          ...threads.filter(t => isBotCoordTopicId(t.threadId))] }));
+      } else {
+        this.updateActive(a => ({ ...a, threadsLoading: false, threadsError: null,
+          threads: live ? threads : [...threads, ...a.threads.filter(t => isBotCoordTopicId(t.threadId))] }));
+        this.persistActiveThreads(threads, this.snapshot.active?.activeThreadId ?? conn.context.threadId);
+      }
+      return threads;
     } catch (error) {
       if (this.connection !== conn) return [];
+      if (allowTopics && request === this.topicListRequest && !options.signal?.aborted) this.clearCoordTopics();
+      if (options.topicsOnly) return [];
       const botErr = error instanceof BotError ? error : null;
       this.updateActive(a => ({
         ...a,
@@ -6103,7 +6291,7 @@ export class BotStore {
 
   async refreshPushThread(threadId: string, isCurrent: () => boolean): Promise<boolean> {
     const conn = this.connection;
-    if (!conn || !this.foreground || !isCurrent()) return false;
+    if (!conn || !this.foreground || !isCurrent() || isBotCoordTopicId(threadId)) return false;
     if (!conn.context.negotiatedCaps.includes(BOT_CAP_THREADS)) {
       return threadId === conn.context.threadId && threadId === this.currentThreadId(conn) && this.isCurrentAuthorizedConnection(conn)
         && await this.refreshRecoveryHistory(conn) && this.foreground && isCurrent() && this.isCurrentAuthorizedConnection(conn);
@@ -6121,7 +6309,7 @@ export class BotStore {
   async selectThread(threadId: string, signal?: AbortSignal): Promise<boolean> {
     const active = this.snapshot.active;
     const conn = this.connection;
-    if (!active || !conn || !this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn)) return false;
+    if (!active || !conn || isBotCoordTopicId(threadId) || !this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn)) return false;
     const currentId = active.activeThreadId ?? conn.context.threadId;
     if (currentId === threadId && active.historyLoaded) return true;
 
@@ -6183,6 +6371,9 @@ export class BotStore {
           const dirEntry = this.snapshot.bots.find(b => b.nodeId === updated.nodeId && b.bot.botId === updated.botId);
           this.persistActiveHistory(updated.messages, updated.hasMoreHistory, dirEntry);
         }
+        if (switchedThread && this.deniedTopicHosts && this.deniedTopicHosts === active.dshAccess?.hosts) {
+          await this.retryTopicAccess(conn, threadId, signal);
+        }
       }
       return true;
     } catch (error) {
@@ -6213,7 +6404,7 @@ export class BotStore {
         throw new BotError("turn/cancelled", "Bot 连接已变更");
       }
       const parsed = parseBotThreadCreateResponse(raw);
-      if (!parsed) throw new BotError("protocol/args-invalid", "创建话题响应无效");
+      if (!parsed || isBotCoordTopicId(parsed.thread.threadId)) throw new BotError("protocol/args-invalid", "创建话题响应无效");
 
       const currentActive = this.snapshot.active;
       if (currentActive) {
@@ -6251,6 +6442,9 @@ export class BotStore {
       });
       const updated = this.snapshot.active;
       if (updated) this.persistActiveThreads(updated.threads, created.threadId);
+      if (this.deniedTopicHosts && this.deniedTopicHosts === currentActive?.dshAccess?.hosts) {
+        await this.retryTopicAccess(conn, created.threadId, signal);
+      }
       if (supportsBotTasksView(conn.context)) {
         void this.refreshTasks();
       }
@@ -6263,24 +6457,42 @@ export class BotStore {
 
   async updateThread(args: BotThreadUpdateArgs, signal?: AbortSignal): Promise<BotThreadSummary> {
     const conn = this.connection;
-    if (!conn || !this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn)) {
+    const topic = isBotCoordTopicId(args.threadId), epoch = this.topicEpoch;
+    if (!conn || !this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn)
+      || (topic && (!this.canEditTopic(args.threadId) || args.title !== undefined))) {
       throw new BotError("capability/unavailable", "当前 Bot 节点未启用多话题能力");
     }
     try {
-      const raw = await conn.rpc("bot/thread/update", args, { signal });
-      if (signal?.aborted || !this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn)) {
+      const raw = await conn.rpc("bot/thread/update", args, { signal }).catch(async error => {
+        if (!topic || signal?.aborted || this.topicEpoch !== epoch || !this.supportsCoordTopics()
+          || !(error instanceof BotError) || !error.code.startsWith("transport/")) throw error;
+        // A missing receipt may follow a committed restore. Reconcile this exact ID without replaying the write.
+        const result = parseBotThreadListResponse(await conn.rpc("bot/thread/list", { includeArchived: true }, { signal }));
+        const thread = result?.threads.find(t => t.threadId === args.threadId);
+        if (!thread || (args.pinned !== undefined && thread.pinned !== args.pinned)
+          || (args.archived !== undefined && thread.archived !== args.archived)) throw error;
+        return { thread };
+      });
+      if (signal?.aborted || !this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn)
+        || (topic && (epoch !== this.topicEpoch || !this.supportsCoordTopics()))) {
         throw new BotError("turn/cancelled", "Bot 连接已变更");
       }
       const parsed = parseBotThreadUpdateResponse(raw);
-      if (!parsed) throw new BotError("protocol/args-invalid", "更新话题响应无效");
-      this.updateActive(a => ({
-        ...a,
-        threads: a.threads.map(t => (t.threadId === parsed.thread.threadId ? parsed.thread : t)),
-      }));
+      if (!parsed || parsed.thread.threadId !== args.threadId || (topic && parsed.thread.isMain)) throw new BotError("protocol/args-invalid", "更新话题响应无效");
+      if (topic) this.topicListRequest++;
+      this.updateActive(a => {
+        const row = parsed.thread;
+        if (topic && row.archived && !this.topicsIncludeArchived) return { ...a, threads: a.threads.filter(t => t.threadId !== row.threadId) };
+        if (topic && !a.threads.some(t => t.threadId === row.threadId)) return { ...a, threads: [...a.threads, row] };
+        return { ...a, threads: a.threads.map(t => t.threadId === row.threadId ? row : t) };
+      });
       const updated = this.snapshot.active;
-      if (updated) this.persistActiveThreads(updated.threads, updated.activeThreadId ?? conn.context.threadId);
+      if (updated && !topic) this.persistActiveThreads(updated.threads, updated.activeThreadId ?? conn.context.threadId);
+      const link = this.coordCenter.getSnapshot()?.link;
+      if (topic && link?.topicThreadId === args.threadId) await this.openCoordTopic(link.originThreadId, link.goalId);
       return parsed.thread;
     } catch (error) {
+      if (topic) this.topicChangeFailed(epoch, error);
       if (error instanceof BotError) throw new BotError(error.code, humanizeBotRpcError(error.code, error.message));
       throw error;
     }
@@ -6292,6 +6504,7 @@ export class BotStore {
       throw new BotError("capability/unavailable", "当前 Bot 节点未启用清空话题上下文能力");
     }
     const targetId = threadId ?? this.currentThreadId(conn);
+    if (isBotCoordTopicId(targetId)) throw new BotError("capability/unavailable", "任务话题不能清空聊天记录");
     try {
       const raw = await conn.rpc("bot/thread/clear", { threadId: targetId }, { signal });
       if (signal?.aborted || !this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn)) {
@@ -6299,6 +6512,7 @@ export class BotStore {
       }
       const parsed = parseBotThreadClearResponse(raw);
       if (!parsed || parsed.thread.threadId !== targetId) throw new BotError("protocol/args-invalid", "清空上下文响应无效");
+      if (conn.context.coordTopics) this.clearCoordTopics();
       this.threadStates.set(targetId, {
         messages: [],
         historyCursor: null,
@@ -6350,16 +6564,22 @@ export class BotStore {
 
   async deleteThread(threadId: string, signal?: AbortSignal): Promise<BotThreadDeleteResponse> {
     const conn = this.connection;
-    if (!conn || !this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn)) {
+    const topic = isBotCoordTopicId(threadId), epoch = this.topicEpoch;
+    if (!conn || !this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn) || (topic && !this.canEditTopic(threadId))) {
       throw new BotError("capability/unavailable", "当前 Bot 节点未启用多话题能力");
     }
     try {
       const raw = await conn.rpc("bot/thread/delete", { threadId }, { signal });
-      if (signal?.aborted || !this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn)) {
+      if (signal?.aborted || !this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn) || (topic && epoch !== this.topicEpoch)) {
         throw new BotError("turn/cancelled", "Bot 连接已变更");
       }
       const parsed = parseBotThreadDeleteResponse(raw);
-      if (!parsed) throw new BotError("protocol/args-invalid", "删除话题响应无效");
+      if (!parsed || parsed.threadId !== threadId) throw new BotError("protocol/args-invalid", "删除话题响应无效");
+      if (topic) {
+        this.topicEpoch++;
+        this.topicListRequest++;
+        this.coordCenter.close();
+      } else if (conn.context.coordTopics) this.clearCoordTopics();
       this.threadStates.delete(threadId);
       const wasActive = this.snapshot.active?.activeThreadId === threadId;
       if (wasActive) {
@@ -6371,12 +6591,13 @@ export class BotStore {
         ...(wasActive ? { tasks: this.createConnectedTasksState(conn.context, conn.context.threadId) } : {}),
       }));
       const updated = this.snapshot.active;
-      if (updated) this.persistActiveThreads(updated.threads, wasActive ? conn.context.threadId : (updated.activeThreadId ?? conn.context.threadId));
+      if (updated && !topic) this.persistActiveThreads(updated.threads, wasActive ? conn.context.threadId : (updated.activeThreadId ?? conn.context.threadId));
       if (wasActive) {
         await this.selectThread(conn.context.threadId, signal);
       }
       return parsed;
     } catch (error) {
+      if (topic) this.topicChangeFailed(epoch, error);
       if (error instanceof BotError) throw new BotError(error.code, humanizeBotRpcError(error.code, error.message));
       throw error;
     }

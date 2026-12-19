@@ -50,10 +50,14 @@ function pendingConsent(text: string) {
   return compact.split(/[，,。；;！!]/u).some((clause, i) => assent.test(clause) && (i > 0 || gate.test(clause)));
 }
 
+// A verb in the title of a previous task is not consent to dispatch it again.
+const progressQuestion = /(?:进度|进展|状态|任务|项目|完成|进行|执行|做)(?:现在|目前)?(?:做得)?(?:怎样了?|怎么样了?|咋样了?|(?:做|进行)?到哪(?:里|儿|一步|个阶段)?了?|完成了几个|做完了吗|完成了吗)[呢啊吗?？。！!\s]*$/u;
+const confirmationQuestion = /有没有|没(?:有)?[呀啊呢嘛吧么吗？?。！!\s]*$/u;
+
 function affirmative(text: string) {
-  return !negated.test(text) && !advice.test(text)
+  return !progressQuestion.test(text) && !confirmationQuestion.test(text) && !negated.test(text) && !advice.test(text)
     && !/[?？]|吗|评估|风险|方案|建议|可行性|分析|解释|讨论|咨询|假如|如果|示例|举例|翻译|转述|是否|能否|可否|仅|先别|暂不|不必|不得|严禁|\b(?:only|never|not|assess|review|explain|evaluate|risk|example|if|would|should)\b/iu.test(text)
-    && !/多久|多长时间|多少|几(?:天|周|个月|小时|分钟|人|步)|怎么样|怎么|什么|会不会|能不能|的话|前先|之前|暂时|先不|只(?:需|要|检查|做)|可行|[么呢][。！!]*$|\b(?:before|until|how|why|when|can|could)\b/iu.test(text)
+    && !/多久|多长时间|多少|几(?:天|周|个月|小时|分钟|人|步)|怎么样|怎么|怎样|咋样|到哪(?:里|儿|一步|个阶段)?了|什么|会不会|能不能|的话|前先|之前|暂时|先不|只(?:需|要|检查|做)|可行|[么呢][。！!]*$|\b(?:before|until|how|why|when|can|could)\b/iu.test(text)
     && !/(?:^|[，,。；;\n])\s*(?:但(?:是)?|不过|请|先|暂时|现在|还|并)*\s*(?:别|不|仅|只|等|待|须|需先)/u.test(text);
 }
 
@@ -109,6 +113,7 @@ export function turnIntent(text: string, discovery = false): TurnIntent {
   const read = discovery || readRequest.test(text) || /打开|浏览|提取|\bopen\b/iu.test(text);
   const write = !discovery && !negated.test(text) && request.test(text);
   if (historyRequest.test(text)) return "external";
+  if (progressQuestion.test(text) || (text.includes("任务") && confirmationQuestion.test(text))) return "progress";
   if (connectorOf(text) && (read || write || /^(?:发送|删除|更新|发一封)/u.test(text))) return "connector";
   if (/定时|提醒|计划任务|schedule|create daily|记忆|记住|忘掉|知识库|技能|skill|联网|网上|网页|https?:\/\/|web search|浏览器|browser/iu.test(text)
     && (read || write || /记住|提醒我|忘掉|联网|暂停|删除|取消/u.test(text))) return "external";

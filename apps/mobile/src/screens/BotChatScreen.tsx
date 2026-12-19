@@ -43,6 +43,7 @@ import {
   BOT_CAP_THREADS,
   BOT_DEFAULT_LIMITS,
   isBotChatImageMimeType,
+  isBotCoordTopicId,
   type BotAttachmentRef,
   type BotComputerExecPolicy,
   type BotContextV1,
@@ -99,6 +100,7 @@ import { BotComputerModal } from "../ui/codex/BotComputerModal.tsx";
 import { BotComputerPreviewCard } from "../ui/codex/BotComputerPreviewCard.tsx";
 import { BotConfirmationCard } from "../ui/codex/BotConfirmationCard.tsx";
 import { BotCoordCard } from "../ui/codex/BotCoordCard.tsx";
+import { BotCoordTopics } from "../ui/codex/BotCoordTopics.tsx";
 import { BotTaskPushSettings } from "../ui/codex/BotTaskPushSettings.tsx";
 import { BotMemoryCapsule } from "../ui/codex/BotMemoryCapsule.tsx";
 import { BotReplySources } from "../ui/codex/BotReplySources.tsx";
@@ -482,6 +484,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   }, [draftScope, editText]);
 
   const speechState = useSyncExternalStore(speechSession.subscribe, speechSession.getSnapshot);
+  const voiceBusy = speechState.phase === "listening" || speechState.phase === "starting" || speechState.phase === "transcribing";
 
   useEffect(() => {
     void speechSession.refresh();
@@ -548,7 +551,9 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     && coordSnapshot.threadId === (active.activeThreadId ?? active.context?.threadId) ? coordSnapshot : null;
   const coordHosts = coord?.online ? dshHosts : active?.dshAccess?.context === active?.context ? active?.dshAccess?.hosts : null;
   const coordPending = coord?.pending.filter(p => coordHosts?.has(p.preview.hostId) && !spacesSnapshot.turnRoutes[p.turnId]?.spaceId) ?? [];
-  const needsAccess = needsDsh || !!coord?.pending.length || !!coord?.goals.some(g => g.items.some(i => i.receipt));
+  const checkingTopicAccess = dshContext?.coordTopics === true && !dshSpace && !botHosts
+    && active?.connectionState === "connected" && !active.offlineReadOnly;
+  const needsAccess = needsDsh || checkingTopicAccess || !!coord?.pending.length || !!coord?.goals.some(g => g.items.some(i => i.receipt));
   useEffect(() => {
     if (!dshContext || !botStore || !needsAccess) return;
     const controller = new AbortController();
@@ -567,6 +572,15 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     return () => controller.abort();
   }, [botStore, dshContext, needsAccess, detailsOpen, dshSpace, spaceRevision, dshSpace ? botHosts : null, platformAccount, nodeId, botId, dshApproval?.confirmId]);
   const taskCenterOpen = dshAuthorized && taskCenterRequested;
+  const coordCenter = useSyncExternalStore(botStore?.coordCenter.subscribe ?? noSubscription,
+    botStore?.coordCenter.getSnapshot ?? (() => null));
+  const coordTopics = dshAuthorized && !dshSpace && botStore?.supportsCoordTopics() === true;
+  const topicAccessNotice = checkingTopicAccess && coordCenter?.error && !coordCenter.detail && !coordCenter.answer && !coordCenter.goals.length;
+  const currentTopics = () => {
+    const current = botStore?.getSnapshot().active;
+    return coordTopics && current?.context === dshContext && current?.dshAccess?.hosts === dshHosts
+      && (current?.activeThreadId ?? current?.context?.threadId) === dshThread && botStore?.supportsCoordTopics() === true;
+  };
   useEffect(() => { if (!dshAuthorized) setTaskCenterOpen(false); }, [dshAuthorized]);
   const visibleConfirmations = useMemo(() => (active?.pendingConfirmations ?? []).filter(entry =>
     !isBotDshTool(entry.confirmation.toolName) || ((entry.confirmation.toolName !== "bot_dsh_personal" || canConfirmPersonal)
@@ -824,10 +838,10 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     () => botTaskSummaryBarView(taskState, { revoked, hasUnknownTurn }),
     [taskState, revoked, hasUnknownTurn],
   );
-  const canShowTasksMenu = dshAuthorized && (taskState.supported || taskState.baseSupported || taskState.items.length > 0);
+  const canShowTasksMenu = dshAuthorized && (coordTopics || taskState.supported || taskState.baseSupported || taskState.items.length > 0);
   const tasksMenuSubtitle = taskSummaryBar.visible
     ? `${taskSummaryBar.label} · ${taskSummaryBar.detail}`
-    : taskState.supported
+    : coordTopics ? "跨话题查看任务进度" : taskState.supported
       ? (taskState.items.length > 0 ? `共 ${taskState.items.length} 个已关联任务` : "查看已关联的受管任务")
       : taskState.degradedReason === "old_node"
         ? "当前节点仅支持基础工作台入口"
@@ -840,10 +854,11 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
       void botStore.refreshTasks();
     }
   }, [botStore, isConnected, taskState.supported, dispatchContext]);
-  const scheduleThreadTitles = useMemo(() => scheduleThreadNames(active?.threads ?? []), [active?.threads]);
+  const chatThreads = useMemo(() => (active?.threads ?? []).filter(t => !isBotCoordTopicId(t.threadId)), [active?.threads]);
+  const scheduleThreadTitles = useMemo(() => scheduleThreadNames(chatThreads), [chatThreads]);
   const threadCapsule = useMemo(
-    () => botThreadCapsuleView(active?.threads ?? [], active?.activeThreadId ?? active?.context?.threadId),
-    [active?.threads, active?.activeThreadId, active?.context?.threadId],
+    () => botThreadCapsuleView(chatThreads, active?.activeThreadId ?? active?.context?.threadId),
+    [chatThreads, active?.activeThreadId, active?.context?.threadId],
   );
   // Used or dismissed suggestions are remembered per account on this phone, so they stay hidden after restarts.
   // The page-local set covers the moment before the write lands and phones without a prefs scope.
@@ -1113,10 +1128,14 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   }, [replyScope, reading.scrollToIndex]);
 
   const handleSend = useCallback(async (modelOverride?: string) => {
-    if (!botStore || !canSend || sendingDraft.current || (needsImageModel && !modelOverride)) return;
-    sendingDraft.current = true;
+    if (!botStore || !canSend || sendingDraft.current || (needsImageModel && !modelOverride) || draftRef.current.scope !== draftScope) return;
     speechSession.cancel();
     Keyboard.dismiss();
+    if (!attachments.length && !composer.quotes.length && botStore.tryCoordQuery(draft)) {
+      if (botStore.supportsCoordTopics()) updateDraft("");
+      return;
+    }
+    sendingDraft.current = true;
     const textToSend = draft;
     const refs = attachments;
     updateDraft("");
@@ -1134,7 +1153,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     } finally {
       sendingDraft.current = false;
     }
-  }, [attachmentDrafts, attachments, botStore, canSend, draft, draftScope, needsImageModel, showToast, speechSession, updateDraft]);
+  }, [attachmentDrafts, attachments, botStore, canSend, composer.quotes.length, draft, draftScope, needsImageModel, showToast, speechSession, updateDraft]);
 
   const uploadDrafts = useCallback(async (drafts: readonly DraftAttachment[]) => {
     if (!botStore || !attachmentMimeTypes || !mounted.current || attachmentUpload.current) return;
@@ -1444,6 +1463,39 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
       </View>
     );
   }
+  const originThreadId = coordCenter?.link?.originThreadId;
+  const sameThread = originThreadId === dshThread;
+  const originBlock = (session: typeof active, input: typeof composer) => {
+    if (!originThreadId || sameThread) return null;
+    if (!coordTopics || isBotCoordTopicId(originThreadId) || botStore.spaces.threadSpace(originThreadId)
+      || (originThreadId !== dshContext?.threadId && !session?.threads.some(t => t.threadId === originThreadId))) {
+      return "无法确认发起话题的访问权限，请刷新话题列表。";
+    }
+    if (session?.streaming || session?.inFlightRequest) return "请等当前回复结束或核实发送状态后再切换。";
+    if (attachmentDrafts.length || uploadingAttachment) return "请先处理当前话题的附件。";
+    if (input.quotes.length) return "请先处理当前话题的引用。";
+    if (input.text || voiceBusy) return "请先处理当前话题的草稿或语音输入。";
+    return null;
+  };
+  const originAction = originThreadId ? {
+    reason: originBlock(active, composer),
+    onPress: async () => {
+      if (!currentTopics() || botStore.coordCenter.getSnapshot() !== coordCenter) return;
+      if (!sameThread && (sendingDraft.current || attachmentUpload.current || attachmentPickerOpen.current
+        || draftRef.current.scope !== draftScope || originBlock(botStore.getSnapshot().active, draftRef.current.composer))) return;
+      botStore.closeCoordCenter();
+      if (taskCenterOpen) {
+        setTaskCenterOpen(false);
+        setDetailsOpen(false);
+      }
+      if (sameThread) return;
+      const loaded = await botStore.selectThread(originThreadId);
+      const current = botStore.getSnapshot().active;
+      if (!loaded && mounted.current && current?.context === dshContext && current?.activeThreadId === originThreadId) {
+        showToast("未能加载发起话题，请在话题列表重新核实。", "warn");
+      }
+    },
+  } : undefined;
   const connectionGuide = appForeground && request && guide?.request === request ? {
     connector: request.connector, label: guide.label, onPress: () => {
       const current = botStore.getSnapshot();
@@ -2207,6 +2259,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
 
       {coord && <BotCoordCard key={JSON.stringify([nodeId, botId, coord.threadId, active?.connectionSerial])}
         store={botStore.coord} snapshot={coord} pending={coordPending} bottomInset={insets.bottom}
+        onOpenTopic={coordTopics ? goalId => { if (currentTopics()) void botStore.openCoordTopic(coord.threadId, goalId); } : undefined}
         onOpen={receipt => { if (isConnected && dshAuthorized && dshHosts?.has(receipt.hostId)) onOpenDshReceipt(receipt); }}
         hosts={dshAuthorized ? dshHosts : null} />}
       {routeChoice && <BotRouteChoicePanel key={routeChoice.intentId} store={botStore} choice={routeChoice}
@@ -2344,11 +2397,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
               : undefined
           }
           onVoice={!composerDisabled && speechState.availability !== "unavailable" ? handleToggleVoice : undefined}
-          voiceBusy={
-            speechState.phase === "listening" ||
-            speechState.phase === "starting" ||
-            speechState.phase === "transcribing"
-          }
+          voiceBusy={voiceBusy}
           voiceDisabled={composerDisabled}
           voiceLabel={speechState.phase === "listening" ? "停止语音输入" : "语音输入"}
           inputLabel={`发送给 ${title} 的消息`}
@@ -2415,6 +2464,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
           onClose={() => setQueueContext(null)} onOpen={onOpenDshReceipt} />}
       <BotTaskCenterOverlay
         visible={taskCenterOpen}
+        onOpenCoordCenter={coordTopics ? () => { if (currentTopics()) void botStore.openCoordCenter(); } : undefined}
         dispatchPanel={botStore && dispatchContext ? <BotTaskDispatchPanel store={botStore} /> : null}
         botTitle={title}
         connectionState={active?.connectionState}
@@ -2959,8 +3009,12 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         }}
       />
 
+      {coordCenter && (coordTopics || topicAccessNotice) ? <BotCoordTopics key={coordCenter.detail?.goal.goalId} store={botStore}
+        center={coordCenter} origins={scheduleThreadTitles} originAction={originAction} bottomInset={insets.bottom} /> : null}
+
       {/* Multi-thread Switcher & Context Reset Sheet (`/bot/v1/threads`) */}
       <BotThreadsSheet
+        key={JSON.stringify([draftOwner, active?.connectionSerial])}
         visible={threadsOpen}
         bottomInset={insets.bottom}
         threads={active?.threads ?? []}
@@ -2970,6 +3024,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         canMutate={isConnected && !offlineReadOnly && !revoked && !isStreaming}
         onClose={() => setThreadsOpen(false)}
         onRefresh={includeArchived => void botStore.refreshThreads({ includeArchived })}
+        onOpenTopic={coordTopics ? threadId => { if (currentTopics()) void botStore.openCoordTopic(threadId); } : undefined}
         onSelect={async threadId => {
           await botStore.selectThread(threadId);
         }}
@@ -2977,12 +3032,14 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
           await botStore.createThread(title);
         }}
         onUpdate={async args => {
+          if (isBotCoordTopicId(args.threadId) && !currentTopics()) throw new Error("连接已变更，请重新查看话题");
           await botStore.updateThread(args);
         }}
         onClear={async threadId => {
           await botStore.clearThread(threadId);
         }}
         onDelete={async threadId => {
+          if (isBotCoordTopicId(threadId) && !currentTopics()) throw new Error("连接已变更，请重新查看话题");
           await botStore.deleteThread(threadId);
         }}
         onToast={showToast}

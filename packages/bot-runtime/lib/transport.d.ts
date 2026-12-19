@@ -217,6 +217,9 @@ export declare class BotWssServer {
      * grant (runtime access, DSH switch revision, host grant), not by this socket, so it may finish after the RPC replies.
      */
     private handleTaskFileRpc;
+    private checkTopicGrant;
+    private resetTopics;
+    private topicReaders;
     private notifyThreadReset;
     private handleRpc;
     private resolveTurnTools;

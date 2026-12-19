@@ -1,5 +1,13 @@
 # 独立 Bot 运行时与双轨权限模型架构设计
 
+## 任务话题
+
+节点从本人原文识别明确的长期跟进或分阶段汇报要求。普通委托登记或脱离生成、个人消息入队、受管命令登记时，分别核对原回合、消息或已确认的来源。只有首次可信登记可在协调事务内[建立关联](../../packages/bot-runtime/src/coord-topics.ts)。同名、同会话、调用工具、子代理数量和执行时长均不能单独触发。只有长期措辞而没有可登记的委托时，按原聊天处理。无法安全提取名称时显示通用标题。
+
+`coord_topic` 以目标为主键，仅保存入口与管理状态。普通聊天列表优先保留原有名额，剩余位置合并任务摘要。已有关联在列表放不下时仍可由原卡或中心访问。删除任务话题清除关联 ID，保留原目标，迟到结果不补建。清空发起聊天遵循下节规则，另保留不可还原正文的来源摘要用于去重。
+
+在同一 SQLite 写事务中按候选修订和当前授权复核归档条件。查看不会延长保留期。显式恢复同一入口会重新计时，原有完成事实仍保留。新增事项才重新打开目标、清除完成标记并提升修订。见[配置与回退](../shared/compatibility.md#任务话题升级与回退)。
+
 ## 原话题跟进
 
 清空或删除前在本地账本登记话题，阻止旧确认越过下一次写入边界。话题索引清理、可见目标删除、未决材料释放、私有查证和撤销记录转存共用一次 SQLite 事务。若在 Mastra 与账本两次写入之间崩溃，重启时保守作废该话题的协调内容，不能据此推断两库消息均已删除。已清空的回合不能从内存订阅重放。
@@ -744,6 +752,8 @@ GitLab、CTeam 和 Obsidian 按账号保存连接，连接成功后默认对该�
 [运行时连接服务](../../packages/bot-runtime/src/app-connections.ts) · [模型工具](../../packages/bot-runtime/src/capabilities/app-connections.ts) · [节点配置](../../deploy/bot-runtime/README.md#gitlabcteam-与-obsidian)
 
 ### P6 隔离知识库服务
+
+P6 计划协调使用独立的 `bot/v1/coord-plan` 能力，与知识库权限分开。节点从原请求坐标构造事项图，事务内验证依赖和同源冲突，再按资源键认领。App 只显示获授权事项和汇总，计划读取不切换草稿或订阅。未协商、撤权、目标变化、离线和丢回执均保持冻结或未知，逐项取消复用 operation 去重。完整的双机和生产宿主派发仍待现场验收。
 
 [节点入口](../../packages/bot-runtime/src/knowledge-node.ts)、[个人连接](../../packages/bot-runtime/src/knowledge-personal.ts)由[知识库服务](../../packages/bot-runtime/src/knowledge-service.ts)装配，节点配置 `spaces.knowledge` 启用后经 `bot/knowledge/*`、路由回合的 `bot_knowledge_search|read` 工具和节点 OAuth 路由对外，默认关闭。下文 Phase 2 的旧库策略仅适用于未登记保护的目标。
 

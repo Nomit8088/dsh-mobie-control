@@ -1,5 +1,18 @@
 # Bridge 业务与 APK 更新协议
 
+## 任务话题与跨话题只读查询
+
+个人 Bot 双方在 `bot/v1/threads`、`bot/v1/dsh-dispatch` 和 `bot/v1/coord-view` 之上协商 `bot/v1/coord-topics`。必须同时有 accepted 上下文的 `threadsSummary`、`dshDispatch: true`、`coordView: true` 和 `coordTopics: true`。仅回显能力名时不发送扩展请求。账号、Bot、节点和许可空间由服务端确定。
+
+| 请求 | 读取范围与结果 |
+| --- | --- |
+| `bot/coord/topic {threadId,goalId}` | 只查已授权目标。返回 `{goalId,originThreadId,revision}`，有关联时同时给出 `topicThreadId` 和 `archived`。无关联回发起处，无权与不存在同样拒绝。 |
+| `bot/coord/list {threadId,across:true,...}` | 沿用原筛选、分页和响应格式。可按 `topicThreadId` 精确定位，或同时提供 `since`、`until` 限制目标登记时间（UTC 毫秒，含起点不含终点）。无 `across` 时保持原范围。 |
+| `bot/thread/list` | 合并可见的任务摘要，沿用 `includeArchived`。任务 ID 使用自定义话题格式，后缀为 `ct_` 和 32 位小写十六进制。 |
+| `bot/thread/update`、`bot/thread/delete` | 任务话题只管理置顶、归档、恢复与删除。普通历史、正文发送、清空和派发不可使用任务话题 ID。 |
+
+用获准的 `originThreadId` 和 `goalId` 读取原 `get`、`events`，继续按原授权复核。读取不移动 `watch` 或领取待办。仅在协商任务话题并观察时，`bot/coord/changed` 用双零修订和序号通知补读。`goalId` 为 `topics` 表示跨话题缓存失效，须重新核权，为 `topics_changed` 表示其他话题有可见更新。这两种通知均不携带目标标识或正文。普通推送仍回原入口。
+
 ## 原话题异步跟进
 
 私聊双方在话题和 DSH 派发能力之上协商 `bot/v1/coord-view`。`bot/v1/pending-dispatch` 和 `bot/v1/task-push` 分别协商，均依赖视图。只有 accepted 确认后才发送对应帧。[严格契约](../../packages/mobile-protocol/src/bot-coord.ts)拒绝额外字段。
@@ -2064,6 +2077,16 @@ App 与节点协商 `bot/v1/task-bind-refusal` 后，获授权的主话题可在
 `BotTaskQueueItemView` 只含标识：`taskId`、`itemId`、`ordinal`、`queueRevision`、`state`、`reason?`、`messageId`、`taskRevision`、`contextRevision`、`expiresAt`、`recordedAt`、`commandId?`、`original?`，不含原文、路径或授权快照。`state` 为 `staged`、`withdrawn`、`expired`、`claimed`、`submitted`。`reason` 只随 `staged` 和 `claimed` 出现：`await-host`（等待复联复核）、`confirm`（可由本人确认提交）、`earlier-item`、`host-busy`、`context-changed`、`verify-original`（需先核实原命令，附 `original` 回执）、`stop-undelivered`、`revoked`（任务已不可执行，只能撤回）。`commandId` 仅随 `submitted` 出现，宿主进度经任务命令视图中同一命令的 `phase`、`turnId`、`sourceSeq` 表达。
 
 事件 `queue_item_updated` 同时带 `itemId`、`ordinal`、`queueRevision`、`queueState`，其他事件不得带这些字段。未协商 `bot/v1/task-queue` 的会话收不到这些事件，`nextSeq` 仍越过被省略的序号，`bot/task/get` 形状不变。查看、刷新、重连和 `review` 不创建命令；只有本人显式 `submit` 且原因为 `confirm` 时节点才领取并追加上下文，再按 `bot/task/send` 的语义提交一次。暂存不接受正式提问答复、审批回复或其他任务已用的消息，被拒返回 `permission/denied` 或 `protocol/args-invalid`。提交一项后，同任务原上下文上的剩余暂存项会显示 `context-changed`，只能撤回，不能沿用原确认。
+
+## P6 跨端独立事项协调扩展
+
+节点可选协商 `bot/v1/coord-plan`，要求已协商 `bot/v1/coord-view`、`dshDispatch` 和私聊上下文。旧节点只回显能力名或未返回 `context.coordPlan` 时，App 不请求扩展，原话题跟进和 P5 只读投影保持可用。扩展不读取草稿、附件、订阅或跨话题正文，也不会因为模型或跨话题读取自动发起委托。
+
+`bot/coord/plan {threadId, goalId}` 返回当前授权目标的独立事项图。每项只有原协调行的最小状态、`dependsOn`、可选 `resourceKey`、`ready` 和阻断原因。节点在提交前拒绝重复项、越权引用和环路，且以服务端派生的账号、Bot、节点和空间作用域存储。依赖未成功、授权撤回、目标离线、同树资源已领取或目标被冻结时，事项保持阻断。计划读取不领取资源、不创建会话、不改变当前话题。
+
+`bot/coord/cancel {threadId, goalId, itemId, operationId, expectedRevision}` 只冻结尚未受理的事项。已受理、结果未知或已完成的事项返回 `already-finished` 或 `unknown`，必须沿原请求查证。相同 `operationId` 与参数在有效期内复用首结果，异参返回冲突。逐项取消不删除事件、回执或资源证据。计划冻结后未发事项不再就绪，已发事项继续按原停止和查证流程处理。
+
+资源认领是节点内事务闸门。同一 `scope + resourceKey` 串行，独立工作树或可证明互斥的资源可以并行，但同时认领数受节点 `dshDispatch.coordMaxConcurrent` 限制，默认 2、上限 8。未提供资源键时按目标主机形成保守认领键。重启清除进程级认领并把在途结果保持未知，不能凭缓存重发。部分结果保留逐项证据，汇总只在所有叶子成功且主目标验收条件满足时标为完成，展示可见项的收到数与失败数，不把单个回执推断为整体成功。
 
 ## Bot 空间与知识库协议（P6、P7）
 

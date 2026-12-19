@@ -11,6 +11,10 @@
 
 ## DSH 任务派发的前置条件与排障
 
+可选[长期任务话题](../../docs/shared/compatibility.md#任务话题升级与回退)沿用当前个人 Bot 和主机授权。`dshDispatch.coordTopics`、`autoCreateTopics`、`autoArchiveTopics` 均默认关闭。升级前验证同一份有数据账本可由前后两个版本重开，先启用读取，再分别验证自动创建与归档。缺可信整体终态时不得用主机离线时间代替完成证明。
+
+P6 计划协调的 `dshDispatch.coordPlan` 默认关闭，`coordMaxConcurrent` 默认 2、上限 8。启用前在停写副本验证独立事项环路拒绝、同一资源串行、并发上限、部分结果汇总、逐项取消幂等和重启未知恢复。能力缺失、撤权、离线或目标修订变化时节点只返回阻断或未知，不能自动扇出、重试或抢占资源。回退先冻结未发项并保留计划、认领和去重记录。
+
 1. 在节点的 `bots.json` 手工配置 `skills.managedSpaces`，按[受管技能](../../docs/bot/architecture.md#受管技能)填写测试账号、个人 Bot、空间和资源列表。Gateway 不会自动下发这个映射。检查平台同步和目标宿主授权，只有经批准的写入环境才开启节点 `dshDispatch.taskWrites` 和 Bridge 的 `platformTaskWritesEnabled`。
 2. App 握手须声明 `bot/v1/core`、`bot/v1/threads`、`bot/v1/skills`、`bot/v1/managed-skills`、`bot/v1/dsh-dispatch` 和 `bot/v1/tasks`，执行还需 `bot/v1/tasks-execute`。在 `bot/accepted` 核实协商结果。通过 `bot/dsh/connection` 的 `toggle` 打开连接后再 resolve。任务能力缺失时先查空间映射和能力位，`permission/denied` 时核实开关和授权，勿自动重投写入。
 3. 任务交付物快照另需节点 `dshDispatch.taskFiles: true`（默认关闭，与写开关无关）和 Bridge `platformTaskExportsEnabled`。快照存于节点数据目录 `task-files/`，配额 `dshDispatch.taskFileQuotaBytes`（默认 256 MiB，按账号、Bot、空间计）、保留期 `dshDispatch.taskFileRetentionDays`（默认 90 天，收藏不自动清理）。见[交付物快照](../../docs/shared/protocol.md#任务视图待办关联与交付物快照p4)。

@@ -94,6 +94,18 @@ for (const dynamic of [true, false]) test(`T13/20/25 只对有效委托和明确
   assert.deepEqual(offline.reads, []);
 });
 
+test('T09 已有任务名称含命令动词，进度问句不产生本人队列写入', async t => {
+  const f = await fixture(t, { personal: true });
+  for (const suffix of ['做到哪一步了', '进展怎样了', '做得咋样了', '做好了没', '修好了没', '搞定了没', '完成了没有呀', '，完成了没']) {
+    const question = '修复 Cetus 首页的任务' + suffix;
+    f.next = targetRef => ['bot_dsh_personal', { action: 'route', targetRef }];
+    const result = await f.run(question, { plan: [resolve] });
+    assert.equal(result.confirmations.length, 0);
+    assert.deepEqual(f.writes, [], question);
+    assert.ok(result.calls.every(call => !call.tools.includes(resolver) && !call.tools.includes('bot_dsh_personal')));
+  }
+});
+
 for (const personal of [true, false]) test(`T04/06 聚合引用回原路 personal=${personal}`, async t => {
   const f = await fixture(t, { personal });
   f.next = targetRef => personal ? ['bot_dsh_personal', { action: 'route', targetRef }]

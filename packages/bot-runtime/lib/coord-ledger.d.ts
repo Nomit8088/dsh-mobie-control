@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
-import { type BotCoordEvent, type BotCoordGoal, type BotCoordItem, type BotCoordRpcArgsMap, type BotDispatchDecision, type BotDispatchPending, type BotTaskPushKind } from "@dsh-mobile/protocol";
+import { type BotCoordEvent, type BotCoordGoal, type BotCoordItem, type BotCoordPlanItem, type BotCoordRpcArgsMap, type BotDispatchDecision, type BotDispatchPending, type BotTaskPushKind } from "@dsh-mobile/protocol";
 import type { PendingAction } from "./pending-action.ts";
+import { CoordTopics, type TopicIntent } from "./coord-topics.ts";
 export interface CoordScope {
     nodeId: string;
     botId: string;
@@ -63,6 +64,18 @@ export interface CoordFact {
     snapshot?: boolean;
     expiresAt?: number;
 }
+export interface CoordPlanEntry {
+    source: CoordSource;
+    fact: CoordFact;
+    label?: string;
+    dependsOn?: readonly (number | string)[];
+    resourceKey?: string;
+}
+interface PlanMeta {
+    label: string;
+    dependsOn: string[];
+    resourceKey?: string;
+}
 export interface Report {
     eventId: string;
     itemId: string;
@@ -75,6 +88,7 @@ export interface Report {
 /** Shares the turn journal connection. Nested source writes participate in the caller's commit. */
 export declare class CoordLedger {
     private readonly db;
+    readonly topics: CoordTopics;
     private batch?;
     onChange?: (row: CoordRow, lastSeq: number) => void;
     constructor(db: DatabaseSync);
@@ -92,14 +106,86 @@ export declare class CoordLedger {
     following(s: Pick<CoordScope, 'accountId' | 'botId'>): CoordProbe[];
     find(source: CoordSource): CoordRow | undefined;
     /** Only a pre-write intent may establish provenance. Never infer a new association from a later receipt. */
-    start(source: CoordSource, fact: CoordFact): string;
+    start(source: CoordSource, fact: CoordFact, longTerm?: TopicIntent): string;
+    /** Create one goal with several independent source requests. A cycle or duplicate dependency is rejected atomically. */
+    createPlan(entries: readonly CoordPlanEntry[], longTerm?: TopicIntent): {
+        goalId: string;
+        itemIds: string[];
+    };
+    private startPlanItem;
+    planMeta(itemId: string): PlanMeta | undefined;
+    private activeClaim;
+    /** Read-only plan projection. It never claims a target or starts a source request. */
+    plan(view: CoordView, goalId: string, now: number): {
+        goalId: string;
+        revision: number;
+        items: BotCoordPlanItem[];
+        summary: {
+            total: number;
+            ready: number;
+            received: number;
+            successful: number;
+            failed: number;
+            blocked: number;
+        };
+        syncedAt: number;
+    };
+    /** Claim a ready item and its resource. The claim is the only concurrency gate. */
+    claimPlanItem(view: CoordView, goalId: string, itemId: string, expectedRevision: number, now: number, maxConcurrent?: number): {
+        ready: boolean;
+        goalId: string;
+        sourceRevision: number;
+        runId?: string;
+        ended?: boolean;
+        observation?: {
+            sourceId: string;
+            revision: number;
+            kind: string;
+            verifiedAt: number;
+        };
+        route: BotCoordItem["route"];
+        requestId: string;
+        sourceMessageId: string;
+        auth: CoordBinding;
+        sourceRef?: string;
+        nodeId: string;
+        botId: string;
+        accountId: string;
+        spaceId: string;
+        threadId: string;
+        receipt?: import("@dsh-mobile/protocol").BotDshDispatchReceipt;
+        itemId: string;
+        delivery: "prepared" | "queued" | "sending" | "accepted" | "denied" | "failed" | "unknown";
+        execution: "unknown" | "running" | "succeeded" | "failed" | "cancelled" | "interrupted";
+        pending: "none" | "approval" | "question";
+        freshness: "current" | "stale" | "offline";
+        revision: number;
+        updatedAt: number;
+    };
+    /** Cancel only work that has not been accepted. Accepted work remains auditable and is checked on the original host. */
+    cancelPlanItem(view: CoordView, goalId: string, itemId: string, operationId: string, expectedRevision: number, now: number): any;
+    holdPlan(view: CoordView, goalId: string, operationId: string, expectedRevision: number, held: boolean, now: number): any;
+    freezePlan(view: CoordView, goalId: string, now: number): {
+        goalId: string;
+        revision: number;
+        items: BotCoordPlanItem[];
+        summary: {
+            total: number;
+            ready: number;
+            received: number;
+            successful: number;
+            failed: number;
+            blocked: number;
+        };
+        syncedAt: number;
+    };
     private settleProbe;
     append(itemId: string, fact: CoordFact): boolean;
     private schedule;
     due(now: number): Report[];
     report(r: Report, status: string, nextAt: number): boolean;
     revalidate(now: number, allowed: (row: CoordRow) => boolean): void;
-    detach(scope: CoordScope, auth: CoordBinding, action: PendingAction, settle: () => void): void;
+    detach(scope: CoordScope, auth: CoordBinding, action: PendingAction, settle: () => void, longTerm?: TopicIntent): void;
     private pending;
     private change;
     sweep(now: number, restart?: boolean): void;
@@ -158,3 +244,4 @@ export declare class CoordLedger {
         syncedAt: number;
     };
 }
+export {};

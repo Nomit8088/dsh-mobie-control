@@ -26,6 +26,17 @@ test('T12/T30 旧端可回显能力，独立开关须协商并启用私聊调度
     selectedModel: 'mock/a', modelCatalog: ['mock/a'], capabilityPacks: ['core'], activeTurn: null, pendingConfirmations: [],
   };
   assert.deepEqual(p.parseBotContextV1(legacy), legacy);
+  const topics = { ...legacy, coordView: true, coordTopics: true, threadsSummary: { activeThreadId: threadId, totalCount: 1 },
+    negotiatedCaps: [...legacy.negotiatedCaps, p.BOT_CAP_COORD_VIEW, p.BOT_CAP_THREADS, p.BOT_CAP_COORD_TOPICS] };
+  assert.deepEqual(p.parseBotContextV1(topics), topics);
+  for (const cap of [p.BOT_CAP_COORD_VIEW, p.BOT_CAP_THREADS, p.BOT_CAP_COORD_TOPICS]) {
+    assert.equal(p.parseBotContextV1({ ...topics, negotiatedCaps: topics.negotiatedCaps.filter(c => c !== cap) }), null);
+  }
+  for (const k of ['coordView', 'threadsSummary', 'dshDispatch']) {
+    const copy = { ...topics };
+    delete copy[k];
+    assert.equal(p.parseBotContextV1(copy), null);
+  }
   for (const [flag, cap] of Object.entries({ pendingDispatch: 'bot/v1/pending-dispatch', coordView: 'bot/v1/coord-view', taskPush: 'bot/v1/task-push' })) {
     const echo = { ...legacy, negotiatedCaps: [...legacy.negotiatedCaps, cap] };
     const active = { ...echo, [flag]: true };

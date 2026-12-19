@@ -1,22 +1,27 @@
 import { createHash, randomBytes } from "node:crypto";
-import { BotError, BOT_COORD_DEFAULT_LIMIT, BOT_COORD_PAGE_BYTES, BOT_PUSH_EVENT_LIFETIME_MS, botValueCanonicalJson, makeBotPushEventId, parseBotCoordResult } from "@dsh-mobile/protocol";
+import { BotError, BOT_COORD_DEFAULT_LIMIT, BOT_COORD_PAGE_BYTES, BOT_PUSH_EVENT_LIFETIME_MS, botValueCanonicalJson, isBotThreadTitle, makeBotPushEventId, parseBotCoordResult } from "@dsh-mobile/protocol";
+import { CoordTopics, coordOwner as owner } from "./coord-topics.js";
 const uid = (prefix) => prefix + randomBytes(16).toString("hex");
 const sha = (data) => createHash("sha256").update(data).digest("hex");
 const digest = (data) => sha(botValueCanonicalJson(data));
 const denied = () => new BotError("permission/denied");
 const conflict = () => new BotError("dsh/target-changed");
-const owner = (s) => JSON.stringify([s.nodeId, s.accountId, s.botId, s.spaceId]);
+const entryLabel = (entry, index) => {
+    const label = entry.label?.trim();
+    return label && [...label].length <= 80 && !/[\u0000-\u001f\u007f-\u009f\ud800-\udfff]/u.test(label) ? label : `事项 ${index + 1}`;
+};
 const ref = (s) => digest([s.route, s.auth.hostId, s.sourceRef ?? s.requestId]);
 const material = (action) => ({ confirmId: action.confirmId, turnId: action.turnId,
     toolCallId: action.toolCallId, argsDigest: action.argsDigest, revision: 1, expiresAt: action.expiresAt, preview: action.preview });
 /** Shares the turn journal connection. Nested source writes participate in the caller's commit. */
 export class CoordLedger {
     db;
+    topics;
     batch;
     onChange;
     constructor(db) {
         this.db = db;
-        this.atomic(() => {
+        this.topics = this.atomic(() => {
             db.exec(`CREATE TABLE IF NOT EXISTS coord_version(version INTEGER PRIMARY KEY) STRICT;
         INSERT OR IGNORE INTO coord_version VALUES(1);
         CREATE TABLE IF NOT EXISTS coord_goal(scope TEXT NOT NULL, goalId TEXT PRIMARY KEY, accountId TEXT NOT NULL, botId TEXT NOT NULL,
@@ -41,12 +46,22 @@ export class CoordLedger {
         CREATE INDEX IF NOT EXISTS coord_due ON report_outbox(status,nextAt);
         CREATE TABLE IF NOT EXISTS coord_erasing(botId TEXT NOT NULL,accountId TEXT NOT NULL,threadId TEXT NOT NULL,
           PRIMARY KEY(botId,accountId,threadId)) STRICT;
+        CREATE TABLE IF NOT EXISTS coord_erased(botId TEXT NOT NULL,accountId TEXT NOT NULL,sourceHash TEXT NOT NULL,
+          PRIMARY KEY(botId,accountId,sourceHash)) STRICT;
         CREATE TABLE IF NOT EXISTS coord_probe(itemId TEXT PRIMARY KEY,scope TEXT NOT NULL,source TEXT NOT NULL,
           expiresAt INTEGER,record TEXT NOT NULL,UNIQUE(scope,source)) STRICT;
-        CREATE TABLE IF NOT EXISTS coord_revoke(eventId TEXT PRIMARY KEY,expiresAt INTEGER NOT NULL,
-          nextAt INTEGER NOT NULL,attempts INTEGER NOT NULL) STRICT;`);
+         CREATE TABLE IF NOT EXISTS coord_revoke(eventId TEXT PRIMARY KEY,expiresAt INTEGER NOT NULL,
+           nextAt INTEGER NOT NULL,attempts INTEGER NOT NULL) STRICT;`);
+            db.exec(`CREATE TABLE IF NOT EXISTS coord_plan_item(itemId TEXT PRIMARY KEY REFERENCES coord_item ON DELETE CASCADE,
+         goalId TEXT NOT NULL REFERENCES coord_goal ON DELETE CASCADE, label TEXT NOT NULL DEFAULT '', dependsOn TEXT NOT NULL DEFAULT '[]', resourceKey TEXT,
+         frozen INTEGER NOT NULL DEFAULT 0, UNIQUE(goalId,itemId)) STRICT;
+         CREATE INDEX IF NOT EXISTS coord_plan_resource ON coord_plan_item(goalId,resourceKey);
+         CREATE TABLE IF NOT EXISTS coord_resource_claim(scope TEXT NOT NULL,resourceKey TEXT NOT NULL,itemId TEXT NOT NULL
+           REFERENCES coord_item ON DELETE CASCADE,claimedAt INTEGER NOT NULL,revision INTEGER NOT NULL DEFAULT 0,
+           PRIMARY KEY(scope,resourceKey), UNIQUE(itemId)) STRICT;`);
             if (db.prepare("SELECT 1 FROM coord_version WHERE version<>1").get())
                 throw new Error("Unsupported coordination schema");
+            return new CoordTopics(db, this);
         });
     }
     atomic(write) {
@@ -97,6 +112,11 @@ export class CoordLedger {
         WHERE (status IN ('sent','revoke') OR (status='pending' AND attempts>0))
         AND itemId IN (SELECT itemId FROM coord_item WHERE goalId IN (${goals}))`).run(...args);
             if (thread) {
+                // Late source callbacks must not recreate an erased goal, even after its private probe expires.
+                const retired = this.db.prepare('INSERT OR IGNORE INTO coord_erased VALUES(?,?,?)');
+                for (const g of this.db.prepare(`SELECT botId,scope,sourceMessageId FROM coord_goal WHERE goalId IN (${goals})`).all(...args)) {
+                    retired.run(g.botId, account, digest([g.scope, thread, g.sourceMessageId]));
+                }
                 const items = this.db.prepare(`SELECT record,source FROM coord_item WHERE goalId IN (${goals})
           AND json_extract(record,'$.route')='ordinary' AND json_extract(record,'$.delivery') IN ('unknown','sending')`).all(...args);
                 for (const item of items) {
@@ -107,6 +127,7 @@ export class CoordLedger {
                 }
             }
             else {
+                this.db.prepare('DELETE FROM coord_erased WHERE accountId=? AND (? IS NULL OR botId=?)').run(account, bot, bot);
                 for (const table of ['coord_operation', 'coord_probe'])
                     this.db.prepare(`DELETE FROM ${table} WHERE json_extract(scope,'$[1]')=?
           AND (? IS NULL OR json_extract(scope,'$[2]')=?)`).run(account, bot, bot);
@@ -164,14 +185,18 @@ export class CoordLedger {
         return row && JSON.parse(String(row.record));
     }
     /** Only a pre-write intent may establish provenance. Never infer a new association from a later receipt. */
-    start(source, fact) {
+    start(source, fact, longTerm) {
         return this.atomic(() => {
             if (this.find(source) || this.db.prepare('SELECT 1 FROM coord_probe WHERE scope=? AND source=?').get(owner(source), ref(source)))
                 throw conflict();
             const scope = owner(source);
-            this.db.prepare(`INSERT INTO coord_goal(scope,goalId,accountId,botId,originThreadId,sourceMessageId,title,createdAt,updatedAt)
+            if (this.erasing(source.botId, source.accountId, source.threadId) || this.db.prepare('SELECT 1 FROM coord_erased WHERE botId=? AND accountId=? AND sourceHash=?')
+                .get(source.botId, source.accountId, digest([scope, source.threadId, source.sourceMessageId])))
+                throw conflict();
+            const title = longTerm && isBotThreadTitle(longTerm.title) && [...longTerm.title].length <= 80 ? longTerm.title : '电脑任务';
+            const created = this.db.prepare(`INSERT INTO coord_goal(scope,goalId,accountId,botId,originThreadId,sourceMessageId,title,createdAt,updatedAt)
         VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(scope,originThreadId,sourceMessageId) DO NOTHING`)
-                .run(scope, uid("g_"), source.accountId, source.botId, source.threadId, source.sourceMessageId, "电脑任务", fact.at, fact.at);
+                .run(scope, uid("g_"), source.accountId, source.botId, source.threadId, source.sourceMessageId, title, fact.at, fact.at);
             const goalId = String(this.db.prepare("SELECT goalId FROM coord_goal WHERE scope=? AND originThreadId=? AND sourceMessageId=?")
                 .get(scope, source.threadId, source.sourceMessageId).goalId);
             const itemId = uid("i_");
@@ -181,7 +206,229 @@ export class CoordLedger {
                 .run(itemId, scope, goalId, ref(source), JSON.stringify(row), goalId);
             if (!this.append(itemId, fact))
                 throw conflict();
+            if (created.changes && longTerm)
+                this.topics.bind(source, goalId, longTerm);
             return itemId;
+        });
+    }
+    /** Create one goal with several independent source requests. A cycle or duplicate dependency is rejected atomically. */
+    createPlan(entries, longTerm) {
+        if (!entries.length || entries.length > 32)
+            throw new BotError("protocol/args-invalid");
+        return this.atomic(() => {
+            const ids = [];
+            for (const [index, entry] of entries.entries()) {
+                if (!entry?.source || !entry.fact || !entry.source.sourceMessageId)
+                    throw new BotError("protocol/args-invalid");
+                if (index === 0)
+                    ids.push(this.start(entry.source, entry.fact, longTerm));
+                else {
+                    const first = this.row(ids[0]);
+                    if (!first)
+                        throw denied();
+                    if (owner(entry.source) !== owner(first) || entry.source.threadId !== first.threadId)
+                        throw new BotError("protocol/args-invalid");
+                    ids.push(this.startPlanItem(first.goalId, entry.source, entry.fact));
+                }
+            }
+            const first = this.row(ids[0]);
+            if (!first)
+                throw denied();
+            const dependencies = entries.map((entry, index) => {
+                const values = [...(entry.dependsOn ?? [])].map(value => typeof value === "number" ? ids[value] : value);
+                if (values.some(value => !value || !ids.includes(value) || value === ids[index] || new Set(values).size !== values.length)) {
+                    throw new BotError("protocol/args-invalid");
+                }
+                return values;
+            });
+            // Kahn's algorithm keeps dependency validation deterministic and avoids recursive stack growth.
+            const remaining = dependencies.map((values, index) => ({ index, values: new Set(values) }));
+            const processed = new Set();
+            while (processed.size < remaining.length) {
+                const done = new Set(remaining.filter(row => !processed.has(ids[row.index]) && row.values.size === 0).map(row => ids[row.index]));
+                if (!done.size)
+                    throw new BotError("protocol/args-invalid");
+                for (const value of done)
+                    processed.add(value);
+                for (const row of remaining)
+                    for (const value of done)
+                        row.values.delete(value);
+            }
+            const insert = this.db.prepare("INSERT OR REPLACE INTO coord_plan_item(itemId,goalId,label,dependsOn,resourceKey,frozen) VALUES(?,?,?,?,?,0)");
+            for (const [index, itemId] of ids.entries()) {
+                const resourceKey = entries[index].resourceKey;
+                if (resourceKey !== undefined && (!/^[A-Za-z0-9._:-]{1,128}$/.test(resourceKey)))
+                    throw new BotError("protocol/args-invalid");
+                insert.run(itemId, first.goalId, entryLabel(entries[index], index), JSON.stringify(dependencies[index]), resourceKey ?? null);
+            }
+            return { goalId: first.goalId, itemIds: ids };
+        });
+    }
+    startPlanItem(goalId, source, fact) {
+        if (this.find(source) || this.db.prepare('SELECT 1 FROM coord_probe WHERE scope=? AND source=?').get(owner(source), ref(source)))
+            throw conflict();
+        if (this.erasing(source.botId, source.accountId, source.threadId))
+            throw conflict();
+        const itemId = uid("i_");
+        const row = { ...source, goalId, itemId, delivery: "prepared", execution: "unknown", pending: "none", freshness: "current",
+            revision: 0, sourceRevision: -1, updatedAt: fact.at };
+        this.db.prepare(`INSERT INTO coord_item SELECT ?,?,?,count(*),?,? FROM coord_item WHERE goalId=?`)
+            .run(itemId, owner(source), goalId, ref(source), JSON.stringify(row), goalId);
+        if (!this.append(itemId, fact))
+            throw conflict();
+        return itemId;
+    }
+    planMeta(itemId) {
+        const raw = this.db.prepare("SELECT label,dependsOn,resourceKey FROM coord_plan_item WHERE itemId=?").get(itemId);
+        if (!raw)
+            return;
+        let dependsOn;
+        try {
+            dependsOn = JSON.parse(String(raw.dependsOn));
+        }
+        catch {
+            throw denied();
+        }
+        if (!Array.isArray(dependsOn) || !dependsOn.every(value => typeof value === "string"))
+            throw denied();
+        return { label: raw.label || "事项", dependsOn: dependsOn, ...(raw.resourceKey ? { resourceKey: raw.resourceKey } : {}) };
+    }
+    activeClaim(scope, resourceKey, exceptItem) {
+        const row = this.db.prepare("SELECT itemId FROM coord_resource_claim WHERE scope=? AND resourceKey=?").get(scope, resourceKey);
+        return row?.itemId && row.itemId !== exceptItem ? String(row.itemId) : undefined;
+    }
+    /** Read-only plan projection. It never claims a target or starts a source request. */
+    plan(view, goalId, now) {
+        const rows = this.items(view, goalId);
+        const goalRaw = this.db.prepare("SELECT * FROM coord_goal WHERE goalId=? AND scope=?").get(goalId, owner(view));
+        if (!goalRaw)
+            throw denied();
+        const frozen = Number(goalRaw.hold) === 1;
+        const byId = new Map(rows.map(row => [row.itemId, row]));
+        let ready = 0, received = 0, successful = 0, failed = 0, blocked = 0;
+        const items = rows.map(row => {
+            const meta = this.planMeta(row.itemId);
+            const deps = meta?.dependsOn ?? [];
+            const unmet = deps.some(id => byId.get(id)?.execution !== "succeeded");
+            const resourceConflict = !!meta?.resourceKey && !!this.activeClaim(owner(view), meta.resourceKey, row.itemId);
+            const authorized = view.visible(row);
+            const complete = row.execution === "succeeded";
+            const receivedItem = row.delivery === "accepted" || row.delivery === "unknown" || row.execution !== "unknown";
+            received += Number(receivedItem);
+            successful += Number(complete);
+            failed += Number(row.execution === "failed" || row.execution === "cancelled" || row.execution === "interrupted");
+            let reason;
+            if (complete)
+                reason = "completed";
+            else if (frozen || row.ended || row.delivery === "denied")
+                reason = "frozen";
+            else if (!authorized)
+                reason = "authorization";
+            else if (unmet)
+                reason = "dependency";
+            else if (resourceConflict)
+                reason = "resource-conflict";
+            else if (row.freshness === "offline")
+                reason = "offline";
+            const canRun = !reason;
+            ready += Number(canRun);
+            blocked += Number(!canRun && !complete);
+            const item = { itemId: row.itemId, label: meta?.label ?? "事项", route: row.route, delivery: row.delivery, execution: row.execution,
+                pending: row.pending, freshness: row.freshness, revision: row.revision, updatedAt: Math.max(row.updatedAt, now), dependsOn: deps,
+                ready: canRun, ...(reason && { reason }), ...(meta?.resourceKey && { resourceKey: meta.resourceKey }) };
+            return item;
+        });
+        return { goalId, revision: this.goal(goalRaw).revision,
+            items, summary: { total: rows.length, ready, received, successful, failed, blocked }, syncedAt: now };
+    }
+    /** Claim a ready item and its resource. The claim is the only concurrency gate. */
+    claimPlanItem(view, goalId, itemId, expectedRevision, now, maxConcurrent = 2) {
+        return this.atomic(() => {
+            if (!Number.isSafeInteger(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > 8)
+                throw new BotError("protocol/args-invalid");
+            const [row] = this.items(view, goalId).filter(item => item.itemId === itemId);
+            if (!row || row.revision !== expectedRevision)
+                throw conflict();
+            const goal = this.db.prepare("SELECT hold FROM coord_goal WHERE goalId=? AND scope=?").get(goalId, owner(view));
+            if (!goal || Number(goal.hold) === 1)
+                throw conflict();
+            const meta = this.planMeta(itemId);
+            if (!meta)
+                throw new BotError("capability/unavailable");
+            if (meta.dependsOn.some(id => this.row(id)?.execution !== "succeeded"))
+                throw conflict();
+            const claimKey = meta.resourceKey ?? `host:${row.auth.hostId}`;
+            if (this.activeClaim(owner(view), claimKey, itemId))
+                throw new BotError("dsh/target-changed");
+            const active = Number(this.db.prepare(`SELECT count(*) count FROM coord_resource_claim c JOIN coord_item i ON i.itemId=c.itemId
+        WHERE c.scope=? AND json_extract(i.record,'$.delivery') IN ('prepared','queued','sending','accepted')
+        AND json_extract(i.record,'$.execution') IN ('unknown','running')`).get(owner(view))?.count ?? 0);
+            if (active >= maxConcurrent)
+                throw new BotError("transport/rate-limited");
+            this.db.prepare("INSERT INTO coord_resource_claim(scope,resourceKey,itemId,claimedAt,revision) VALUES(?,?,?,?,?)").run(owner(view), claimKey, itemId, now, row.revision);
+            return { ...row, ready: true };
+        });
+    }
+    /** Cancel only work that has not been accepted. Accepted work remains auditable and is checked on the original host. */
+    cancelPlanItem(view, goalId, itemId, operationId, expectedRevision, now) {
+        return this.atomic(() => {
+            const requestDigest = digest({ goalId, itemId, expectedRevision });
+            const prior = this.db.prepare("SELECT argsDigest,result,expiresAt FROM coord_operation WHERE scope=? AND operationId=?")
+                .get(owner(view), operationId);
+            if (prior) {
+                if (prior.argsDigest !== requestDigest || Number(prior.expiresAt) <= now)
+                    throw conflict();
+                return JSON.parse(String(prior.result));
+            }
+            const [row] = this.items(view, goalId).filter(item => item.itemId === itemId);
+            if (!row || row.revision !== expectedRevision)
+                throw conflict();
+            if (row.execution === "succeeded" || row.ended || row.delivery === "accepted" || row.delivery === "unknown") {
+                const result = { goalId, itemId, revision: row.revision, state: row.delivery === "unknown" ? "unknown" : "already-finished" };
+                this.db.prepare("INSERT INTO coord_operation VALUES(?,?,?,?,?)").run(owner(view), operationId, requestDigest, JSON.stringify(result), now + 24 * 60 * 60 * 1000);
+                return result;
+            }
+            const changed = this.append(itemId, { at: now, revision: row.sourceRevision + 1, kind: "closed", delivery: "denied", execution: "cancelled", ended: true, summary: "已取消，未派发" });
+            if (!changed)
+                throw conflict();
+            this.db.prepare("DELETE FROM coord_resource_claim WHERE itemId=?").run(itemId);
+            const next = this.row(itemId);
+            const result = { goalId, itemId, revision: next.revision, state: "cancelled" };
+            this.db.prepare("INSERT INTO coord_operation VALUES(?,?,?,?,?)").run(owner(view), operationId, requestDigest, JSON.stringify(result), now + 24 * 60 * 60 * 1000);
+            return result;
+        });
+    }
+    holdPlan(view, goalId, operationId, expectedRevision, held, now) {
+        return this.atomic(() => {
+            const requestDigest = digest({ goalId, expectedRevision, held });
+            const prior = this.db.prepare("SELECT argsDigest,result,expiresAt FROM coord_operation WHERE scope=? AND operationId=?")
+                .get(owner(view), operationId);
+            if (prior) {
+                if (prior.argsDigest !== requestDigest || Number(prior.expiresAt) <= now)
+                    throw conflict();
+                return JSON.parse(String(prior.result));
+            }
+            const goal = this.db.prepare("SELECT revision FROM coord_goal WHERE goalId=? AND scope=?").get(goalId, owner(view));
+            if (!goal || Number(goal.revision) !== expectedRevision)
+                throw conflict();
+            this.items(view, goalId);
+            const revision = expectedRevision + 1;
+            this.db.prepare("UPDATE coord_goal SET hold=?,revision=?,updatedAt=max(updatedAt,?) WHERE goalId=? AND scope=?")
+                .run(Number(held), revision, now, goalId, owner(view));
+            this.db.prepare("UPDATE coord_plan_item SET frozen=? WHERE goalId=?").run(Number(held), goalId);
+            const result = { goalId, revision, held };
+            this.db.prepare("INSERT INTO coord_operation VALUES(?,?,?,?,?)").run(owner(view), operationId, requestDigest, JSON.stringify(result), now + 24 * 60 * 60 * 1000);
+            return result;
+        });
+    }
+    freezePlan(view, goalId, now) {
+        return this.atomic(() => {
+            this.items(view, goalId);
+            const changed = this.db.prepare("UPDATE coord_goal SET hold=1,revision=revision+1,updatedAt=max(updatedAt,?) WHERE goalId=? AND scope=?").run(now, goalId, owner(view));
+            if (!changed.changes)
+                throw conflict();
+            this.db.prepare("UPDATE coord_plan_item SET frozen=1 WHERE goalId=?").run(goalId);
+            return this.plan(view, goalId, now);
         });
     }
     settleProbe(itemId, fact) {
@@ -214,7 +461,8 @@ export class CoordLedger {
                 return this.settleProbe(itemId, fact);
             if (row.execution === "succeeded" || fact.revision <= row.sourceRevision || (row.runId && fact.runId && row.runId !== fact.runId)
                 || (fact.execution === "succeeded" && fact.kind !== "final")
-                || (fact.kind === "final" && (row.delivery !== "accepted" || row.pending !== "none" || row.execution === "failed" || row.execution === "cancelled"))
+                || (fact.kind === "final" && (row.delivery !== "accepted" || row.pending !== "none" || row.execution === "failed" || row.execution === "cancelled" || row.execution === 'interrupted'
+                    || fact.delivery && fact.delivery !== 'accepted' || fact.pending && fact.pending !== 'none'))
                 || (row.ended && fact.kind !== "final") || (fact.kind === "final" && (!fact.evidenceRef || !fact.runId || fact.execution !== "succeeded"))
                 || (fact.kind === "milestone" && (!fact.stageId || !fact.evidenceRef || !fact.runId)))
                 return false;
@@ -250,7 +498,7 @@ export class CoordLedger {
                 row.ended = true;
             const complete = fact.kind === "final" && !this.db.prepare(`SELECT 1 FROM coord_item WHERE goalId=? AND itemId<>?
         AND json_extract(record,'$.execution')<>'succeeded'`).get(row.goalId, itemId);
-            const seq = Number(this.db.prepare(`UPDATE coord_goal SET revision=revision+1,updatedAt=max(updatedAt,?),completedAt=? WHERE goalId=? RETURNING revision`)
+            const seq = Number(this.db.prepare(`UPDATE coord_goal SET revision=revision+1,updatedAt=max(updatedAt,?),completedAt=max(updatedAt,?) WHERE goalId=? RETURNING revision`)
                 .get(at, complete ? at : null, row.goalId).revision);
             const event = { eventId: uid("e_"), itemId, seq, kind: fact.kind, occurredAt: fact.at, revision: row.revision,
                 ...(fact.stageId && { stageId: fact.stageId }), summary: fact.summary };
@@ -258,6 +506,9 @@ export class CoordLedger {
                 throw conflict();
             this.db.prepare("UPDATE coord_item SET record=? WHERE itemId=?").run(JSON.stringify(row), itemId);
             this.db.prepare("INSERT INTO coord_event VALUES(?,?,?,?,?,?)").run(event.eventId, row.goalId, itemId, seq, sourceKey, JSON.stringify(event));
+            if (row.ended || row.execution === "succeeded" || row.execution === "failed" || row.execution === "cancelled" || row.execution === "interrupted") {
+                this.db.prepare("DELETE FROM coord_resource_claim WHERE itemId=?").run(itemId);
+            }
             this.schedule(row, event, fact.kind === "final" && !complete ? { ...fact, historical: true } : fact);
             queueMicrotask(() => {
                 if (this.onChange && this.db.isOpen && this.db.prepare("SELECT 1 FROM coord_event WHERE eventId=?").get(event.eventId))
@@ -313,7 +564,7 @@ export class CoordLedger {
             this.db.prepare("UPDATE report_outbox SET status='revoke',nextAt=? WHERE itemId=? AND status='sent'").run(now, row.itemId);
         }
     }
-    detach(scope, auth, action, settle) {
+    detach(scope, auth, action, settle, longTerm) {
         return this.atomic(() => {
             if (!parseBotCoordResult("bot/dispatch/pending", { items: [material(action)] }))
                 throw conflict();
@@ -322,7 +573,7 @@ export class CoordLedger {
                 spaceId: scope.spaceId, route: "ordinary", auth, sourceMessageId: action.sourceMessageId, requestId };
             const { hostId, hostName, workspaceName, sessionId } = action.preview;
             const itemId = this.start(source, { revision: 0, kind: "pending", pending: "approval", summary: "等待本人确认普通派发", at: action.createdAt, expiresAt: action.expiresAt,
-                ...(sessionId && { receipt: { hostId, hostName, workspaceName, sessionId } }) });
+                ...(sessionId && { receipt: { hostId, hostName, workspaceName, sessionId } }) }, longTerm);
             const body = JSON.stringify(action);
             this.db.prepare(`INSERT INTO pending_dispatch VALUES(?,?,?,?,?,?,'pending',1,?,?,?)`)
                 .run(action.confirmId, itemId, owner(scope), action.turnId, action.toolCallId, requestId, action.expiresAt, sha(body), body);
@@ -347,6 +598,8 @@ export class CoordLedger {
     sweep(now, restart = false) {
         this.atomic(() => {
             if (restart) {
+                // Claims are process-local safety fences. A restart never assumes a resource is still held.
+                this.db.prepare("DELETE FROM coord_resource_claim").run();
                 for (const r of this.db.prepare('SELECT * FROM coord_erasing').all())
                     this.purge(String(r.botId), String(r.accountId), String(r.threadId));
             }
@@ -433,9 +686,16 @@ export class CoordLedger {
         });
     }
     items(view, goalId) {
-        const rows = this.db.prepare(`SELECT record FROM coord_item WHERE scope=? AND goalId=? ORDER BY ordinal`).all(owner(view), goalId)
-            .map(r => JSON.parse(String(r.record)));
-        if (!rows.length || !rows.every(row => row.threadId === view.threadId && view.visible(row)))
+        const rows = this.db.prepare(`SELECT i.itemId,i.scope,i.record FROM coord_item i JOIN coord_goal g USING(goalId)
+      WHERE g.scope=? AND g.goalId=? AND g.originThreadId=? ORDER BY i.ordinal`).all(owner(view), goalId, view.threadId)
+            .map(r => {
+            const row = JSON.parse(String(r.record));
+            if (r.itemId !== row.itemId || r.scope !== owner(view) || typeof row.sourceMessageId !== "string")
+                throw denied();
+            return row;
+        });
+        if (!rows.length || this.erasing(view.botId, view.accountId, view.threadId)
+            || !rows.every(row => row.threadId === view.threadId && owner(row) === owner(view) && row.goalId === goalId && view.visible(row)))
             throw denied();
         return rows;
     }
@@ -445,7 +705,7 @@ export class CoordLedger {
     }
     get(view, goalId, now) {
         const items = this.items(view, goalId).map(({ itemId, route, receipt, delivery, execution, pending, freshness, revision, updatedAt, observation }) => ({ itemId, route, delivery, execution, pending, ...(receipt && delivery !== "denied" && { receipt }),
-            freshness: freshness === "current" && now - Math.max(updatedAt, observation?.verifiedAt ?? 0) > 60000 ? "stale" : freshness, revision, updatedAt }));
+            freshness: freshness === "current" && execution !== 'succeeded' && now - Math.max(updatedAt, observation?.verifiedAt ?? 0) > 60000 ? "stale" : freshness, revision, updatedAt }));
         const goal = this.goal(this.db.prepare("SELECT * FROM coord_goal WHERE goalId=?").get(goalId));
         return { goal, items, lastSeq: goal.revision, syncedAt: now };
     }
@@ -460,14 +720,20 @@ export class CoordLedger {
         return { goalId, events, nextSeq, hasMore: nextSeq < lastSeq, resetRequired: false };
     }
     list(view, args, now, dispatch = false) {
-        const rows = this.db.prepare(`SELECT * FROM coord_goal WHERE scope=? AND originThreadId=? ORDER BY updatedAt DESC,goalId`)
-            .all(owner(view), view.threadId);
+        const across = !dispatch && args.across === true;
+        const { topicThreadId, since, until } = args;
+        if ((topicThreadId !== undefined || since !== undefined || until !== undefined) && !across)
+            throw denied();
+        const rows = this.db.prepare(`SELECT g.*, t.archived FROM coord_goal g LEFT JOIN coord_topic t USING(goalId)
+      WHERE g.scope=? AND (? IS NULL OR g.originThreadId=?) AND (? IS NULL OR t.threadId=?)
+      AND (? IS NULL OR (g.createdAt>=? AND g.createdAt<?)) ORDER BY g.updatedAt DESC,g.goalId`)
+            .all(owner(view), across ? null : view.threadId, view.threadId, topicThreadId ?? null, topicThreadId ?? null, since ?? null, since ?? null, until ?? null);
         const goals = [], items = [];
         for (const raw of rows) {
             const goal = this.goal(raw);
             let visible;
             try {
-                visible = this.items(view, goal.goalId);
+                visible = this.items(across ? { ...view, threadId: goal.originThreadId } : view, goal.goalId);
             }
             catch {
                 continue;
@@ -479,13 +745,13 @@ export class CoordLedger {
                         items.push(material(JSON.parse(String(p.body))));
                 }
             }
-            else if (!args.filter || args.filter === "pending" && visible.some(r => r.pending !== "none")
+            else if (!args.filter || args.filter === 'archived' && raw.archived === 1 || args.filter === "pending" && visible.some(r => r.pending !== "none")
                 || args.filter === "completed" && goal.completedAt || args.filter === "active" && !goal.completedAt && visible.some(r => !r.ended))
                 goals.push(goal);
         }
         const all = dispatch ? items : goals;
         const limit = args.limit ?? BOT_COORD_DEFAULT_LIMIT;
-        const snapshot = digest([owner(view), view.threadId, dispatch, args.filter ?? null, limit, all]);
+        const snapshot = digest([owner(view), view.threadId, dispatch, across, topicThreadId ?? null, since ?? null, until ?? null, args.filter ?? null, limit, all]);
         const cursor = (i) => `${i}.${digest([snapshot, i])}`;
         const start = args.cursor ? Number(args.cursor.split(".")[0]) : 0;
         if (args.cursor && (!Number.isSafeInteger(start) || start <= 0 || start >= all.length || args.cursor !== cursor(start)))

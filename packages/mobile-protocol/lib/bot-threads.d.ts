@@ -64,6 +64,8 @@ export interface BotThreadDeleteResponse {
     readonly deleted: true;
 }
 export declare function botCustomThreadId(botId: string, accountId: string, token: string): string;
+/** Reserved projection IDs route to the read-only task view, never to a chat turn. */
+export declare function isBotCoordTopicId(value: unknown): boolean;
 /**
  * Checks whether a threadId strictly belongs to `(botId, accountId)`:
  * either the deterministic main thread `main:${botId}:${accountId}`

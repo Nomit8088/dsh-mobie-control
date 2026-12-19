@@ -1,5 +1,11 @@
 # 功能现状与环境依赖
 
+## 长期任务话题
+
+基于 `f99cda1` 的工作区运行 `node --test packages/{mobile-protocol,bot-runtime}/test/p5-*.test.mjs apps/mobile/test/p5-*.test.mjs`。[签名回环](../../apps/mobile/test/p5-loop.test.mjs)使用两个本机连接、真实节点和模拟电脑，覆盖原卡、中心、追问、撤权和归档恢复。[账本测试](../../packages/bot-runtime/test/p5-ledger.test.mjs)用隔离 SQLite 和合成整体终态验证预演与并发写入。设置 `CETUS_P5_BASE` 指向带依赖和原构建产物的独立旧版根目录可复测有数据升级与回退。
+
+现有宿主没有通用整体完成证据，真实任务缺证据时保留活跃状态。接入可验证的原请求、运行及交付证据后再测生产适配器。真实多设备、系统推送、真机读屏和长列表滚动仍待验证。详见[开关和回退](compatibility.md#任务话题升级与回退)。
+
 ## App 聊天阅读
 
 2026-12-19 在 `6137ea2` 加工作树增量上验证[聊天阅读与引用](../app/development.md#聊天阅读与引用)。App 类型检查、自动化测试、Android JS 导出及 Chromium 离线预览通过。真实会话样本目录为空，对应回放跳过。Android 真机仍需核对双指缩放、选区柄与系统菜单、长块边缘拖动、倒序列表在流式增长时的阅读位置。未构建或安装 APK。
@@ -69,7 +75,7 @@ Android [Bot 私聊回复与阅读定位](../app/development.md#私聊回复与�
 
 [个人队列](protocol.md#个人工作台队列)、工作区调度和 DSH Web 面板处于隔离候选验证阶段。目标版本为 DSH `0.3.0-rc.4`。隔离 Web 与 Chromium 已验证加载及队列操作，授权和节点使用测试数据。真实 Android 设备、本人审批和实际网络下的多端联合验收仍待完成。
 
-状态：当前维护。源码基线为 App 0.7.10 / Android versionCode 36、Bridge 0.2.0、Gateway 0.1.0、Bot Runtime 0.1.0。环境结论以目标部署、实际宿主和设备记录为准。[发布规范](../releases.md)
+状态：当前维护。源码基线为 App 0.7.11 / Android versionCode 37、Bridge 0.2.0、Gateway 0.1.0、Bot Runtime 0.1.0。环境结论以目标部署、实际宿主和设备记录为准。[发布规范](../releases.md)
 
 ## 三端弱网恢复
 
@@ -88,6 +94,7 @@ P4～P8 已合入，见[当前进度](../开发设计/Cetus多端智能调度与
 | 公网平台、登录、手机审核、overlay | Gateway 提供账号关系画布、原地审核、拖拽关联与 App、Bridge API。审核后代发一次性入网凭据，按实际 Cloud 登记确认节点，停用后通过 outbox 追踪云端删除。[网关运维](../gateway/operations.md) |
 | 平台签名信任与自动密钥轮换 | Gateway schema 15：root 只签 keyset 文档，`dsh`/`bot` leaf 钥自动轮换，文档每小时重签；Bridge、App、bot-runtime 按 root 签名应用文档、离线后自动恢复；管理台“签名与信任”页、`/healthz/trust` 与管理员 `system/trust` Webhook 提醒。[平台协议](platform.md#签名信任与密钥轮换) · [运维](../gateway/operations.md#签名信任运维) |
 | P5 资源拒绝与查证 | [可信拒绝回执](protocol.md#主机资源拒绝回执p5)区分资源被占用和资源核验未通过，只有确认未投递才显示未执行。受理后丢包保持待核实，只查原命令。占用探针限隔离注入，生产、双机与真实外部占用未验收。 |
+| P6 独立事项计划与资源认领 | 共享协议、Bot Runtime 和 App transport/store 已接入可选 `bot/v1/coord-plan`、依赖图校验、同资源串行认领、部分结果汇总、逐项取消幂等和重启后未知恢复。专项测试覆盖环路、同树冲突、不同资源并行、撤权边界和旧端降级。Bridge 真实派发、双机、安装版、外网、真机与物理断电仍待现场验收。 |
 | P6 知识库隔离 | [知识库服务](../bot/architecture.md#p6-隔离知识库服务)经 `bot/v1/knowledge` 接入 App 与路由回合，默认关闭。合成环境以回环 Gateway、真实节点与 App store 验证空间授权、双库只读快进、旧库保护、Notion 专属授权、根页、移动与撤权、模板取消、模拟 Notion 根页和临时主机提交回执，以及 Obsidian 只读同步零提交零推送和跨空间转移单次写入。合成仓库复现 Git 更新时普通文件的临时双链接与零链接。扫描间隔缩短至 1 ms 后，第 32 次加压试验捕获 `.git` 下瞬时符号链接，即使复查时已消失也按 `unsafe-vault` 拒绝，仍可能偶发同步失败。历史失败缺路径，无法确定是否同一原因。真实 Notion 上游、只读 Git 凭据、真机及 M2 现场验收未做。 |
 | P7 空间与记忆隔离 | [空间路由](../bot/architecture.md#p7-空间路由与记忆隔离)已接入传输层、App（空间选择、记忆管理、知识库、转移确认）与 Gateway [空间策略](../gateway/operations.md#空间资源策略)，节点开关默认关闭。跨端演示 `tools/bridge-probe/p67-spaces-e2e.test.mjs` 覆盖 E08–E10 合成场景：两空间互不命中、伪造目标被拒、撤权中止在途回合、旧端降级与设备切换。同账号同 Bot 的两空间夹具覆盖话题主空间、临时上下文、历史 FTS 与短词、摘要、模型请求、自动提取、定时任务、存量分类与回退、跨空间转移预览及单次确认，未归类记忆不注入；构建节点后运行 `node --test packages/bot-runtime/test/p7-*.test.mjs`。未部署，M2 待现场验收。 |
 | 研发环境 | [个人管理台](platform.md#个人研发环境)、Bridge 只读观测与 Bot 授权摘要已在[隔离夹具](implementation-facts.md#环境检测验证边界)验证。未部署，个人库拔盘联验、安装版、Windows 实机与双机仍待验收。 |

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
-import { Keyboard, Text, View } from "react-native";
-import type { BotCoordEvent, BotDispatchPending, BotDshDispatchReceipt } from "@dsh-mobile/protocol";
-import type { BotCoordSnapshot, BotCoordStore } from "../../store/bot-coord.ts";
+import { Keyboard, Text, View, type TextStyle } from "react-native";
+import type { BotCoordEvent, BotCoordResults, BotDispatchPending, BotDshDispatchReceipt } from "@dsh-mobile/protocol";
+import type { BotCoordSnapshot, BotCoordStore, BotCoordTimeline } from "../../store/bot-coord.ts";
 import { ActionButton, Card, Hint, text } from "./Primitives.tsx";
 import { CodexSheet } from "./Sheet.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
@@ -45,12 +45,37 @@ function latestReport(goals: BotCoordSnapshot["goals"]) {
   return summary ? `${kinds[latest.kind]} · ${summary}` : kinds[latest.kind];
 }
 
-export function BotCoordCard({ store, snapshot, pending, bottomInset, onOpen, hosts }: {
+export function renderCoordTimeline({ items, syncedAt, events, truncated }: BotCoordTimeline, body: TextStyle,
+  origin?: { hosts?: ReadonlySet<string> | null; onOpen?: (receipt: BotDshDispatchReceipt) => void }) {
+  return <>
+    <Hint>上次同步 {time(syncedAt)}</Hint>
+    {items.map(item => <View key={item.itemId}>
+      <Text style={body}>{routes[item.route]} · {delivery[item.delivery]} · {execution[item.execution]}</Text>
+      <Hint>{freshness[item.freshness]} · {time(item.updatedAt)}</Hint>
+      {item.receipt && origin?.hosts?.has(item.receipt.hostId) && origin.onOpen ?
+        <ActionButton label={`工作台查证 · ${item.receipt.hostName} · 尾号 ${item.receipt.sessionId.slice(-8)}`}
+          onPress={() => origin.onOpen?.(item.receipt!)} /> : null}
+      {item.pending === "approval" && item.route === "ordinary" && item.delivery === "prepared"
+        ? <Hint>{origin ? "等待本人在本话题确认普通派发。" : "等待本人在发起话题确认普通派发。"}</Hint>
+        : item.pending !== "none" ? <Hint>{item.pending === "approval" ? "待审批" : "待补充回答"}，请在原工作台处理。</Hint> : null}
+    </View>)}
+    {truncated ? <Hint>部分历史不可用，当前状态已重新核实。</Hint> : null}
+    {events.map(event => <View key={event.eventId}>
+      <Hint>{time(event.occurredAt)} · {kinds[event.kind]}</Hint>
+      {event.summary ? <Text style={body}>{event.summary}</Text> : null}
+    </View>)}
+  </>;
+}
+
+export function BotCoordCard({ store, snapshot, pending, bottomInset, onOpen, hosts, onOpenTopic }: {
   onOpen?: (receipt: BotDshDispatchReceipt) => void; hosts?: ReadonlySet<string> | null;
+  onOpenTopic?: (goalId: string) => void;
   store: BotCoordStore; snapshot: BotCoordSnapshot; pending: BotDispatchPending[]; bottomInset: number;
 }) {
   const [open, setOpen] = useState(false);
   const [armed, setArmed] = useState<BotDispatchPending | null>(null);
+  const [plans, setPlans] = useState<Record<string, BotCoordResults["bot/coord/plan"]>>({});
+  const [planBusy, setPlanBusy] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now);
   const colors = useCodexColors();
   const fonts = useCodexFonts();
@@ -71,6 +96,24 @@ export function BotCoordCard({ store, snapshot, pending, bottomInset, onOpen, ho
   const label = online ? titleLine : `${titleLine} · 离线只读`;
   const display = [...label];
   const disabled = !online || busy;
+  const loadPlan = async (goalId: string) => {
+    if (planBusy) return;
+    setPlanBusy(goalId);
+    try {
+      const plan = await store.plan(goalId);
+      if (plan) setPlans(previous => ({ ...previous, [goalId]: plan }));
+    } finally { setPlanBusy(null); }
+  };
+  const planAction = async (goalId: string, action: () => Promise<unknown>) => {
+    if (planBusy) return;
+    setPlanBusy(goalId);
+    try {
+      await action();
+      const plan = await store.plan(goalId);
+      if (plan) setPlans(previous => ({ ...previous, [goalId]: plan }));
+    }
+    finally { setPlanBusy(null); }
+  };
   return <>
     <ActionButton label={display.length > 24 ? display.slice(0, 23).join("") + "…" : label}
       accessibilityLabel={label} size="sm" variant={count ? "primary" : "secondary"}
@@ -104,24 +147,26 @@ export function BotCoordCard({ store, snapshot, pending, bottomInset, onOpen, ho
           </Card>;
         })}
         {snapshot.pendingCursor && online ? <ActionButton label="更多待办" disabled={busy} onPress={() => void store.refresh("pending")} /> : null}
-        {goals.map(({ goal, items, syncedAt, events, truncated }) => <Card key={goal.goalId}>
-          <Text style={title}>{goal.title}</Text>
-          <Hint>上次同步 {time(syncedAt)}</Hint>
-          {items.map(item => <View key={item.itemId}>
-            <Text style={body}>{routes[item.route]} · {delivery[item.delivery]} · {execution[item.execution]}</Text>
-            <Hint>{freshness[item.freshness]} · {time(item.updatedAt)}</Hint>
-            {online && item.receipt && hosts?.has(item.receipt.hostId) && onOpen ?
-              <ActionButton label={`工作台查证 · ${item.receipt.hostName} · 尾号 ${item.receipt.sessionId.slice(-8)}`}
-                onPress={() => { setOpen(false); onOpen(item.receipt!); }} /> : null}
-            {item.pending === "approval" && item.route === "ordinary" && item.delivery === "prepared"
-              ? <Hint>等待本人在本话题确认普通派发。</Hint>
-              : item.pending !== "none" ? <Hint>{item.pending === "approval" ? "待审批" : "待补充回答"}，请在原工作台处理。</Hint> : null}
-          </View>)}
-          {truncated ? <Hint>部分历史不可用，当前状态已重新核实。</Hint> : null}
-          {events.map(event => <View key={event.eventId}>
-            <Hint>{time(event.occurredAt)} · {kinds[event.kind]}</Hint>
-            {event.summary ? <Text style={body}>{event.summary}</Text> : null}
-          </View>)}
+        {goals.map(timeline => <Card key={timeline.goal.goalId}>
+          <Text style={title}>{timeline.goal.title}</Text>
+          {online && onOpenTopic ? <ActionButton label="查看任务话题" accessibilityLabel={`查看任务话题 ${timeline.goal.title}`}
+            onPress={() => { setArmed(null); setOpen(false); onOpenTopic(timeline.goal.goalId); }} /> : null}
+          {online ? <ActionButton label={planBusy === timeline.goal.goalId ? "计划处理中…" : plans[timeline.goal.goalId] ? "刷新独立事项" : "查看独立事项计划"}
+            disabled={!!planBusy} onPress={() => void loadPlan(timeline.goal.goalId)} /> : null}
+          {plans[timeline.goal.goalId] ? <View style={{ gap: metrics.space.xs }}>
+            <Hint>{`独立事项 ${plans[timeline.goal.goalId]!.summary.received}/${plans[timeline.goal.goalId]!.summary.total} · 成功 ${plans[timeline.goal.goalId]!.summary.successful} · 失败 ${plans[timeline.goal.goalId]!.summary.failed}`}</Hint>
+            {online ? <ActionButton label={timeline.goal.hold ? "解除计划暂停" : "暂停未发事项"} disabled={!!planBusy}
+              onPress={() => void planAction(timeline.goal.goalId, () => store.holdPlan(timeline.goal.goalId, plans[timeline.goal.goalId]!.revision, !timeline.goal.hold))} /> : null}
+            {plans[timeline.goal.goalId]!.items.map(item => <View key={item.itemId}>
+              <Text style={body}>{item.label} · {routes[item.route]} · {delivery[item.delivery]} · {execution[item.execution]}</Text>
+              <Hint>{item.ready ? "可按原入口执行" : `暂不可执行：${item.reason ?? "状态未就绪"}`}</Hint>
+              {online && item.ready && item.delivery === "prepared" ? <ActionButton label="取消此事项" disabled={!!planBusy}
+                onPress={() => void planAction(timeline.goal.goalId, () => store.cancelPlanItem(timeline.goal.goalId, item.itemId, item.revision))} /> : null}
+            </View>)}
+          </View> : null}
+          {renderCoordTimeline(timeline, body, { hosts, onOpen: online && onOpen ? receipt => {
+            setArmed(null); setOpen(false); onOpen(receipt);
+          } : undefined })}
         </Card>)}
         {snapshot.goalCursor && online ? <ActionButton label="更多跟进" disabled={busy} onPress={() => void store.refresh("goals")} /> : null}
         {!pending.length && !goals.length && !busy && !error && !snapshot.decision ? <Hint>本话题暂无待办和跟进。</Hint> : null}

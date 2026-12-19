@@ -296,9 +296,10 @@ export class BotLedger {
     constructor(dbPath, options) {
         this.#taskNow = options?.now;
         this.#db = new DatabaseSync(dbPath);
+        // A simultaneous reopen can contend with the last connection's WAL checkpoint.
+        this.#db.exec("PRAGMA busy_timeout = 5000;");
         this.#db.exec("PRAGMA journal_mode = WAL;");
         this.#db.exec("PRAGMA foreign_keys = ON;");
-        this.#db.exec("PRAGMA busy_timeout = 5000;");
         this.coord = new CoordLedger(this.#db);
         this.personal = new PersonalQueue(this.#db);
         this.personalOpen = new PersonalOpen(this.#db);

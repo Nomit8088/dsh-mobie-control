@@ -83,6 +83,7 @@ import { TopBar, TopBarBackButton, TopBarTitle } from "./TopBar.tsx";
 
 export interface BotTaskCenterOverlayProps {
   readonly dispatchPanel?: React.ReactNode;
+  readonly onOpenCoordCenter?: () => void;
   readonly visible: boolean;
   readonly botTitle: string;
   readonly connectionState: BotConnectionState | undefined;
@@ -310,6 +311,7 @@ function describeConnectionLabel(state: BotConnectionState | undefined, offlineR
 
 export function BotTaskCenterOverlay({
   dispatchPanel,
+  onOpenCoordCenter,
   visible,
   botTitle,
   connectionState,
@@ -965,6 +967,7 @@ export function BotTaskCenterOverlay({
   }
 
   // List view (任务中心)
+  const canBrowseTopics = connected && !!onOpenCoordCenter;
   const hostFilters = extractTaskHostFilters(tasks.items, tasks.knownHosts, tasks.hostFilter);
   return (
     <View style={[styles.screen, { backgroundColor: colors.bg }]}>
@@ -989,8 +992,9 @@ export function BotTaskCenterOverlay({
       </TopBar>
 
       <ScrollView style={styles.scroll} contentContainerStyle={[styles.scrollContent, { paddingBottom: metrics.space.xxl + insets.bottom }]}>
+        {canBrowseTopics ? <ActionButton label="跨话题跟进" onPress={onOpenCoordCenter} /> : null}
         {dispatchPanel}
-        {degradedBanner ? (
+        {degradedBanner && !(canBrowseTopics && (tasks.degradedReason === "old_node" || tasks.degradedReason === "no_permission")) ? (
           <Card style={[styles.noticeCard, { borderColor: toneColor(degradedBanner.tone, colors) }]}>
             <Text style={text(fonts.small, { color: toneColor(degradedBanner.tone, colors), weight: "600" })}>
               {degradedBanner.title}
@@ -1066,10 +1070,10 @@ export function BotTaskCenterOverlay({
         ) : tasks.items.length === 0 ? (
           <Card style={styles.sectionCard}>
             <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>
-              暂无已关联任务
+              {canBrowseTopics ? "暂无已关联受管任务" : "暂无已关联任务"}
             </Text>
             <Hint>
-              任务中心只显示本人明确关联的受管任务，不会自动收录电脑上的全部会话。返回原话题继续对话不会停止任何任务。
+              这里只显示本人明确关联的受管任务，不会自动收录电脑上的全部会话。返回原话题继续对话不会停止任何任务。
             </Hint>
           </Card>
         ) : (

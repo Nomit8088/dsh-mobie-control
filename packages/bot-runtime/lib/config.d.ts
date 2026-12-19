@@ -158,6 +158,14 @@ export interface BotDshDispatchConfig {
     readonly executionTargets?: boolean;
     readonly pendingDispatch?: boolean;
     readonly coordView?: boolean;
+    readonly coordTopics?: boolean;
+    /** P6 dependency graph, resource claims and explicit item cancellation. Default off. */
+    readonly coordPlan?: boolean;
+    /** Maximum concurrently claimed P6 items per account/Bot/space. Default 2. */
+    readonly coordMaxConcurrent?: number;
+    readonly autoCreateTopics?: boolean;
+    readonly autoArchiveTopics?: boolean;
+    readonly topicArchiveDays?: number;
     readonly taskPush?: boolean;
     readonly mode?: "direct" | "relay";
     /** Opt-in managed task execution switch (defaults to off). Gates `bot/v1/tasks-execute`, `bot/task/send`, `bot/task/status`, and host write actions. */

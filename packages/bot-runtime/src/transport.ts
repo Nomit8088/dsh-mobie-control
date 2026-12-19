@@ -3,7 +3,7 @@ import { RouteOptions } from "./route-options.ts";
 import { CoordService } from "./coord-service.ts";
 import {
   BOT_CAP_ROUTE_OPTIONS, isBotRouteRpcMethod, parseBotRouteRpcArgs,
-  isBotCoordMethod, parseBotCoordRpcArgs,
+  BOT_CAP_COORD_PLAN, BOT_COORD_TOPICS_CHANGED, BOT_COORD_TOPICS_RESET, BOT_THREAD_MAX_PER_BOT, isBotCoordMethod, isBotCoordTopicId, parseBotCoordRpcArgs,
   BOT_CAP_TASKS,
   BOT_CAP_TASKS_VIEW,
   BOT_CAP_TASK_FILES,
@@ -243,6 +243,7 @@ interface TurnBuffer {
 interface ConnectionContext {
   coordWatch?: string;
   coordThread?: string;
+  coordGrant?: string;
   readonly id: string;
   route?: RouteOptions;
   readonly ws: WebSocket;
@@ -373,13 +374,19 @@ export class BotWssServer {
     if (options.dshDispatch && typeof this.#admission.coordEnabled === "function" && this.#ledger.coord) {
       this.#coord = new CoordService(this.#ledger,this.#admission,options.dshDispatch,this.#now,
         (s,threadId,id) => this.#engine.readTaskText?.({...s.scope,threadId},id) ?? null,options.coordPublisher ?? (() => undefined));
+      this.#coord.onArchived = (owner, id) => {
+        for (const peer of this.topicReaders(undefined, owner, id)) this.resetTopics(peer);
+      };
       this.#ledger.coord.onChange = (row,lastSeq) => {
         for (const conn of this.#connections) {
           const s = conn.session;
-          if (!s?.context.coordView || conn.closed || conn.coordWatch !== row.threadId || s.accountId !== row.accountId || s.botId !== row.botId) continue;
+          if (!s?.context.coordView || conn.closed || !conn.coordWatch || s.accountId !== row.accountId || s.botId !== row.botId) continue;
+          const across = conn.coordWatch !== row.threadId;
+          if (across && (!s.context.coordTopics || !this.#admission.checkRuntimeAccess(s).allowed)) continue;
           try {
             this.#ledger.coord.items(this.#coord!.view(s,row.threadId),row.goalId);
-            this.sendFrame(conn,{t:"bot/coord/changed",goalId:row.goalId,revision:lastSeq,lastSeq});
+            if (across) this.sendFrame(conn,{t:"bot/coord/changed",goalId:BOT_COORD_TOPICS_CHANGED,revision:0,lastSeq:0});
+            else this.sendFrame(conn,{t:"bot/coord/changed",goalId:row.goalId,revision:lastSeq,lastSeq});
           } catch { /* No metadata for revoked targets. */ }
         }
       };
@@ -826,7 +833,10 @@ export class BotWssServer {
     for (const conn of [...this.#connections]) {
       if (!conn.authenticated || !conn.session) continue;
       const check = this.#admission.checkRuntimeAccess(conn.session);
-      if (check.allowed) continue;
+      if (check.allowed) {
+        if (conn.session.context.coordTopics) this.checkTopicGrant(conn, conn.session);
+        continue;
+      }
 
       revokedCount++;
       this.revokeConnection(conn, check.revokeReason, check.currentEpoch);
@@ -1196,6 +1206,7 @@ export class BotWssServer {
           : accepted;
         conn.authenticated = true;
         conn.session = { ...step.session, context };
+        if (context.coordTopics) this.checkTopicGrant(conn, conn.session);
         const groupId = step.session.groupScope?.groupId;
         const group = groupId && this.#ledger.groups.getGroup(groupId);
         if (group) conn.groupWatches.set(group.groupId, group.revision);
@@ -1828,6 +1839,28 @@ export class BotWssServer {
     }
   }
 
+  private checkTopicGrant(conn: ConnectionContext, session: BotAuthenticatedSession) {
+    const grant = JSON.stringify([this.#options.dshDispatch?.turnGrant(session),
+      this.#admission.managedSkillSpace(session.accountId, session.botId)?.spaceId]);
+    if (conn.coordGrant !== grant && conn.coordWatch) this.resetTopics(conn);
+    conn.coordGrant = grant;
+  }
+
+  private resetTopics(conn: ConnectionContext) {
+    this.sendFrame(conn, { t: "bot/coord/changed", goalId: BOT_COORD_TOPICS_RESET, revision: 0, lastSeq: 0 });
+  }
+
+  private topicReaders(sender: ConnectionContext | undefined, owner: Pick<BotAuthenticatedSession, 'accountId' | 'botId' | 'nodeId'>, topicId: string) {
+    return [...this.#connections].filter(peer => {
+      const s = peer.session;
+      if (peer === sender || peer.closed || !peer.coordWatch || !s?.context.coordTopics || s.groupScope
+        || s.botId !== owner.botId || s.accountId !== owner.accountId || s.nodeId !== owner.nodeId) return false;
+      try {
+        return this.#coord?.listTopics(s, true).some(t => t.threadId === topicId);
+      } catch { return false; }
+    });
+  }
+
   private notifyThreadReset(sender: ConnectionContext, owner: BotAuthenticatedSession, threadId: string): void {
     // Keep durable request digests, but never replay the erased transcript through turn/subscribe.
     const key = this.userKey(owner.botId, owner.accountId);
@@ -1842,12 +1875,14 @@ export class BotWssServer {
     if (retained) this.#turnsByUser.set(key, retained.filter(id => this.#turnsById.has(id)));
     for (const peer of this.#connections) {
       const s = peer.session;
-      if (peer === sender || peer.closed || peer.coordWatch !== threadId || !s?.context.coordView || s.groupScope
+      if (peer === sender || peer.closed || !peer.coordWatch || !s?.context.coordView || s.groupScope
         || s.botId !== owner.botId || s.nodeId !== owner.nodeId || s.accountId !== owner.accountId) continue;
       try {
         if (!this.#coord || !this.#admission.checkRuntimeAccess(s).allowed) continue;
         this.#coord.view(s,threadId);
-        this.sendFrame(peer,{ t:'bot/coord/changed', goalId:nodeSha256Hex(Buffer.from(threadId)), revision:0, lastSeq:0 });
+        if (peer.coordWatch === threadId) {
+          this.sendFrame(peer,{ t:'bot/coord/changed', goalId:nodeSha256Hex(Buffer.from(threadId)), revision:0, lastSeq:0 });
+        } else if (s.context.coordTopics) this.resetTopics(peer);
       } catch { /* A revoked watch receives no metadata. */ }
     }
   }
@@ -1861,10 +1896,30 @@ export class BotWssServer {
     try {
       if (session.groupScope && !isBotGroupRpcMethod(frame.method)) throw new BotError("group/forbidden");
       const livePerms = this.#admission.getAccountPolicy(livePolicy, session.accountId)?.permissions;
+      // A task projection is not a chat, space, queue, approval or history source.
+      if ("threadId" in frame.args && isBotCoordTopicId(frame.args.threadId)) {
+        if (!this.#coord || !session.context.coordTopics || !livePerms?.dshDispatch) throw new BotError("permission/denied");
+        const threadId = String(frame.args.threadId);
+        const readers = this.topicReaders(conn, session, threadId);
+        let value;
+        if (frame.method === "bot/thread/update" && frame.args.title === undefined) {
+          value = { thread: this.#coord.updateTopic(session, threadId, frame.args) };
+        } else if (frame.method === "bot/thread/delete") {
+          this.#coord.deleteTopic(session, threadId);
+          value = { threadId, deleted: true };
+        } else throw new BotError("permission/denied");
+        for (const peer of readers) this.resetTopics(peer);
+        this.sendFrame(conn, { t: "res", id: frame.id, ok: true, value });
+        return;
+      }
       if (isBotCoordMethod(frame.method)) {
         if (!this.#coord) throw new BotError("capability/unavailable");
         const args = parseBotCoordRpcArgs(frame.method,frame.args);
         if (!args || !livePerms?.dshDispatch || this.resolveSessionThreadId(session,args.threadId) !== args.threadId) throw new BotError("permission/denied");
+        if ((frame.method === "bot/coord/plan" || frame.method === "bot/coord/hold" || frame.method === "bot/coord/cancel")
+          && (session.context.coordPlan !== true || !session.context.negotiatedCaps.includes(BOT_CAP_COORD_PLAN))) {
+          throw new BotError("capability/unavailable");
+        }
         const value = await this.#coord.rpc(conn,session,frame.method,args);
         this.sendFrame(conn,{t:"res",id:frame.id,ok:true,value});
         return;
@@ -1947,7 +2002,8 @@ export class BotWssServer {
               const sources = this.createTaskSources(session, threadId, scope, assertAccess, signal);
               if (frame.method === "bot/task/send") {
                 const call = this.#options.createTaskCall!({ session, scope, authorize: assertAccess, signal });
-                return await this.#ledger.commands.send(scope, String(args.taskId), sources, call);
+                const send = () => this.#ledger.commands.send(scope, String(args.taskId), sources, call);
+                return await (this.#coord ? this.#coord.withSource(conn, session, send) : send());
               }
               const lookup = this.#options.createTaskLookup!({ session, scope, authorize: assertAccess, signal });
               return await this.#ledger.commands.status(
@@ -2069,7 +2125,8 @@ export class BotWssServer {
                   return await this.#ledger.commands.reviewQueuedRpc(scope, args, tracked, viewCtx, lookup);
                 }
                 const call = this.#options.createTaskCall!({ session, scope, authorize: assertAccess, signal });
-                return await this.#ledger.commands.submitQueued(scope, args, tracked, viewCtx, lookup, call);
+                const submit = () => this.#ledger.commands.submitQueued(scope, args, tracked, viewCtx, lookup, call);
+                return await (this.#coord ? this.#coord.withSource(conn, session, submit) : submit());
               });
             } else if (frame.method === "bot/task/queue/review") {
               value = await this.#ledger.commands.reviewQueuedRpc(scope, args, sources, viewCtx);
@@ -2256,7 +2313,15 @@ export class BotWssServer {
                 now: this.#now(),
               });
           // P7: a session without spaces never lists topics bound to a space (titles and summaries stay hidden).
-          value = { threads: threads.filter(thread => this.topicVisible(session, thread.threadId)) };
+          const visible = threads.filter(thread => this.topicVisible(session, thread.threadId));
+          if (this.#coord && session.context.coordTopics && this.#options.dshDispatch?.usable(session)) {
+            // Manual threads keep their original slots, even after a downgrade or a change of authority.
+            const remaining = (frame.args.limit ?? BOT_THREAD_MAX_PER_BOT) - visible.length;
+            if (remaining > 0) visible.push(...this.#coord.listTopics(session, frame.args.includeArchived).slice(0,remaining));
+            visible.sort((a,b) => Number(b.isMain) - Number(a.isMain) || Number(b.pinned) - Number(a.pinned)
+              || (b.lastMessageAt ?? b.updatedAt) - (a.lastMessageAt ?? a.updatedAt) || b.createdAt - a.createdAt);
+          }
+          value = { threads: visible.slice(0, frame.args.limit ?? BOT_THREAD_MAX_PER_BOT) };
           break;
         }
         case "bot/thread/create": {
@@ -2983,9 +3048,10 @@ export class BotWssServer {
     };
     if (conn.coordThread !== threadId) delete conn.coordWatch;
     conn.coordThread = threadId;
+    const personalText = !spaceTarget && !args.attachments?.length && !this.#ledger.spaces.threadScope(session.botId,session.accountId,threadId)
+      ? args.text : undefined;
     const iterable = this.#engine.sendTurnStream({
-      ...(!spaceTarget && !args.attachments?.length && !this.#ledger.spaces.threadScope(session.botId,session.accountId,threadId)
-        ? this.#coord?.hooks(conn,session,threadId,turnId,assertAccess) : {}),
+      ...(personalText !== undefined ? this.#coord?.hooks(conn,session,threadId,turnId,assertAccess,personalText) : {}),
       scope: threadId === session.scope.threadId ? session.scope : { ...session.scope, threadId },
       ...(session.context.routeOptions && !args.attachments?.length ? { routeChoice } : {}),
       turnId,
@@ -3008,7 +3074,7 @@ export class BotWssServer {
     this.#pendingTurnSends.set(rk, (this.#pendingTurnSends.get(rk) ?? 0) + 1);
     let firstStep: IteratorResult<BotStreamEvent>;
     try {
-      firstStep = await iterator.next();
+      firstStep = await (this.#coord ? this.#coord.withSource(conn, session, () => iterator.next(), turnId, personalText) : iterator.next());
     } finally {
       const remaining = this.#pendingTurnSends.get(rk)! - 1;
       if (remaining > 0) this.#pendingTurnSends.set(rk, remaining);
@@ -3040,7 +3106,8 @@ export class BotWssServer {
     this.registerTurnBuffer(liveBuf);
 
     // Pump first event and remaining stream in background (detached from WS disconnect)
-    void this.pumpTurnStream(liveBuf, firstEvent, iterator, session).finally(() => {
+    const pump = () => this.pumpTurnStream(liveBuf, firstEvent, iterator, session);
+    void (this.#coord ? this.#coord.withSource(conn, session, pump, turnId, personalText) : pump()).finally(() => {
       if (conn.route?.sourceMessageId === `user:${turnId}`) {
         conn.route.close();
         delete conn.route;

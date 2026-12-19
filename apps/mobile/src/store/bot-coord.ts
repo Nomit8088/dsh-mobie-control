@@ -1,5 +1,5 @@
 import {
-  BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_COORD_MAX_LIMIT, BotError, botAuthEpochsEqual,
+  BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_COORD_MAX_LIMIT, BOT_COORD_TOPICS_RESET, BotError, botAuthEpochsEqual,
   isBotCoordChanged, parseBotCoordResult, parseBotCoordRpcArgs,
   type BotContextV1, type BotCoordChanged, type BotCoordEvent, type BotCoordGoal, type BotCoordMethod,
   type BotCoordResults, type BotRpcArgsMap, type BotDispatchPending, type BotDispatchState,
@@ -9,24 +9,27 @@ import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
 import type { BotConnectionHandle } from "../transport/bot-connection.ts";
 import type { ActiveBotSessionSnapshot } from "./bot-store.ts";
 
-type Timeline = BotCoordResults["bot/coord/get"] & { events: BotCoordEvent[]; truncated: boolean };
+export type BotCoordTimeline = BotCoordResults["bot/coord/get"] & { events: BotCoordEvent[]; truncated: boolean };
+type TimelineRead = <M extends "bot/coord/get" | "bot/coord/events">(method: M, args: BotRpcArgsMap[M]) => Promise<BotCoordResults[M]>;
 export interface BotCoordSnapshot {
   nodeId: string; botId: string; threadId: string;
   online: boolean; busy: boolean; error?: string; watching: boolean;
   pending: BotDispatchPending[]; pendingCursor?: string;
-  goals: Timeline[]; goalCursor?: string;
+  goals: BotCoordTimeline[]; goalCursor?: string;
   decision?: { confirmId: string; state: BotDispatchState | "submitting" | "check" };
+  plan?: BotCoordResults["bot/coord/plan"];
 }
 interface Options {
   now(): number;
   current(conn: BotConnectionHandle, threadId: string): boolean;
+  denied?(conn: BotConnectionHandle): void;
   operationId(): Promise<string>;
 }
 interface Binding {
   conn: BotConnectionHandle; threadId: string; controller: AbortController;
   pending: boolean; view: boolean; dirty: boolean;
   work?: Promise<void>;
-  resume?: Timeline[];
+  resume?: BotCoordTimeline[];
   hosts?: ReadonlySet<string>;
 }
 
@@ -118,7 +121,10 @@ export class BotCoordStore {
     if (!this.current(b) || !parseBotCoordRpcArgs(method, args)) throw new Error("Invalid coordination request");
     const raw = await b.conn.rpc(method, args, { signal: b.controller.signal }).catch(error => {
       if (this.binding === b && error instanceof BotError && (error.code.startsWith("auth/")
-        || error.code === "permission/denied" || error.code === "capability/forbidden")) this.clear();
+        || error.code === "permission/denied" || error.code === "capability/forbidden")) {
+        this.options.denied?.(b.conn);
+        this.clear();
+      }
       throw error;
     });
     const result = parseBotCoordResult(method, raw);
@@ -126,12 +132,49 @@ export class BotCoordStore {
     return result;
   }
 
-  changed(frame: BotCoordChanged) {
+  /** P6 read-only plan projection. It never changes the current thread or claims a target. */
+  async plan(goalId: string): Promise<BotCoordResults["bot/coord/plan"] | undefined> {
+    const b = this.binding, state = this.state;
+    if (!b || !state || !b.view || b.conn.context.coordPlan !== true
+      || !b.conn.context.negotiatedCaps.includes(BOT_CAP_COORD_PLAN)) return;
+    const goal = state.goals.find(item => item.goal.goalId === goalId)?.goal;
+    if (!goal || !this.current(b)) return;
+    return this.request(b, "bot/coord/plan", { threadId: goal.originThreadId, goalId });
+  }
+
+  /** Cancel one unsubmitted plan item with the original revision and an idempotent operation id. */
+  async cancelPlanItem(goalId: string, itemId: string, expectedRevision: number): Promise<BotCoordResults["bot/coord/cancel"] | undefined> {
+    const b = this.binding, state = this.state;
+    if (!b || !state || !b.view || b.conn.context.coordPlan !== true
+      || !b.conn.context.negotiatedCaps.includes(BOT_CAP_COORD_PLAN)) return;
+    const goal = state.goals.find(item => item.goal.goalId === goalId)?.goal;
+    if (!goal || !this.current(b)) return;
+    const operationId = await this.options.operationId();
+    const result = await this.request(b, "bot/coord/cancel", { threadId: goal.originThreadId, goalId, itemId, operationId, expectedRevision });
+    if (this.current(b)) void this.refresh();
+    return result;
+  }
+
+  async holdPlan(goalId: string, expectedRevision: number, held: boolean): Promise<BotCoordResults["bot/coord/hold"] | undefined> {
+    const b = this.binding, state = this.state;
+    if (!b || !state || !b.view || b.conn.context.coordPlan !== true
+      || !b.conn.context.negotiatedCaps.includes(BOT_CAP_COORD_PLAN)) return;
+    const goal = state.goals.find(item => item.goal.goalId === goalId)?.goal;
+    if (!goal || !this.current(b)) return;
+    const operationId = await this.options.operationId();
+    const result = await this.request(b, "bot/coord/hold", { threadId: goal.originThreadId, goalId, operationId, expectedRevision, held });
+    if (this.current(b)) void this.refresh();
+    return result;
+  }
+
+  changed(frame: BotCoordChanged): boolean {
     const b = this.binding, prior = this.state;
-    if (!b?.view || !prior || !isBotCoordChanged(frame) || !this.current(b)) return;
+    if (!b?.view || !prior || !isBotCoordChanged(frame) || !this.current(b)) return false;
     if (frame.revision === 0 && frame.lastSeq === 0) {
-      // Zero sequence invalidates only this watch, even when switching between long thread IDs.
-      if (frame.goalId !== bytesToHex(sha256(utf8ToBytes(b.threadId)))) return;
+      // A P4 reset belongs only to its original watch. P5 also invalidates the authorized topic list.
+      const allTopics = frame.goalId === BOT_COORD_TOPICS_RESET && b.conn.context.coordTopics === true
+        && b.conn.context.negotiatedCaps.includes(BOT_CAP_COORD_TOPICS);
+      if (!allTopics && frame.goalId !== bytesToHex(sha256(utf8ToBytes(b.threadId)))) return false;
       // Keep the watch on this socket, but fence off all old reads and pending decisions.
       this.binding = { conn: b.conn, threadId: b.threadId, hosts: b.hosts, view: b.view,
         pending: b.pending, controller: new AbortController(), dirty: false };
@@ -140,13 +183,15 @@ export class BotCoordStore {
         watching: prior.watching, busy: false, pending: [], goals: [] });
     }
     void this.refresh();
+    return true;
   }
 
-  private async timeline(b: Binding, entry: BotCoordGoal, previous?: Timeline): Promise<Timeline> {
-    const { threadId } = b;
-    const { goalId } = entry;
+  /** The caller verifies the origin, the reader only fetches that goal's original snapshot and events. */
+  static async timeline(read: TimelineRead, entry: Pick<BotCoordGoal, "goalId" | "originThreadId" | "revision">,
+    previous?: BotCoordTimeline, onNewEvents?: () => void): Promise<BotCoordTimeline> {
+    const { goalId, originThreadId: threadId } = entry;
     const snapshot = async () => {
-      const value = await this.request(b, "bot/coord/get", { threadId, goalId });
+      const value = await read("bot/coord/get", { threadId, goalId });
       if (value.goal.goalId !== goalId || value.goal.originThreadId !== threadId || value.goal.revision < entry.revision) throw new Error("Wrong goal");
       return value;
     };
@@ -164,7 +209,7 @@ export class BotCoordStore {
     }
     while (afterSeq < target) {
       const limit = Math.min(BOT_COORD_MAX_LIMIT, target - afterSeq);
-      const page = await this.request(b, "bot/coord/events", { threadId, goalId, afterSeq, limit });
+      const page = await read("bot/coord/events", { threadId, goalId, afterSeq, limit });
       if (page.goalId !== goalId) throw new Error("Wrong event scope");
       if (page.resetRequired || page.events[0]?.seq !== afterSeq + 1
         || (!page.hasMore && page.nextSeq < target) || page.events.some(e => events.some(old => old.eventId === e.eventId))) {
@@ -176,7 +221,7 @@ export class BotCoordStore {
         // An event committed between get and events. Keep the contiguous prefix and resume from what we read.
         detail = await snapshot();
         if (detail.lastSeq < afterSeq) throw new Error("Event ahead of verified snapshot");
-        if (detail.lastSeq > afterSeq) b.dirty = true;
+        if (detail.lastSeq > afterSeq) onNewEvents?.();
       }
     }
     return { ...detail, lastSeq: afterSeq, events: events.slice(-retained), truncated: truncated || events.length > retained };
@@ -221,7 +266,8 @@ export class BotCoordStore {
         // A detail read can wait on a host. Limit concurrent reads on this Bot socket.
         for (let i = 0; i < page.goals.length; i += 3) {
           const details = await Promise.all(page.goals.slice(i, i + 3).map(goal =>
-            this.timeline(b, goal, (b.resume ?? prior.goals).find(g => g.goal.goalId === goal.goalId))));
+            BotCoordStore.timeline((method, args) => this.request(b, method, args), goal,
+              (b.resume ?? prior.goals).find(g => g.goal.goalId === goal.goalId), () => { b.dirty = true; })));
           next.goals.push(...details);
         }
         next.goalCursor = page.nextCursor;

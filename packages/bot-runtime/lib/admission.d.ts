@@ -136,6 +136,15 @@ export declare class BotAdmissionController {
     taskWritesEnabled(): boolean;
     routeOptionsEnabled(): boolean;
     coordEnabled(cap: string): boolean;
+    coordTopicOptions(): {
+        autoCreate: boolean;
+        autoArchive: boolean;
+        archiveDays: number;
+        maxPerBot: number;
+    };
+    coordPlanOptions(): {
+        maxConcurrent: number;
+    };
     /** True only when the runtime wired a task file snapshot store (P4-D). */
     /** P5 node queue switch (`dshDispatch.taskQueue === true`). Gates `BOT_CAP_TASK_QUEUE`. Default false. */
     taskQueueEnabled(): boolean;

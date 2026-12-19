@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { WebSocket } from "ws";
+import { CoordLedger } from "../lib/coord-ledger.js";
+import { BotThreadStore } from "../lib/thread-store.js";
 import {
   BOT_CAP_CORE,
   BOT_CAP_DSH_DISPATCH,
@@ -345,6 +347,39 @@ test("P4-D store: cross-bot / cross-space / cross-account snapshot probes -> fil
   // A dropped host grant blocks reads immediately (no name leak).
   f.hostState.grantEpoch = 9;
   await assert.rejects(f.store.read(f.ctx(), { snapshotId: snap.file.snapshotId, digest: snap.file.digest, offset: 0, length: 4 }), { code: "file/not-found" });
+});
+
+test("T10 归档恢复保留原任务引用，过期交付物不能重新读取或补传", async t => {
+  const f = await createStoreFixture(t, { retentionMs: 1000 });
+  const taskId = await f.seedTask();
+  f.fake.put(42, 0, "draft.md", "fixture", "v1");
+  const { file } = await f.snapshotOf(taskId, "draft.md");
+  assert.equal((await f.readAll(file)).toString(), "fixture");
+  const threads = new BotThreadStore(f.db);
+  threads.ensureMainThread(f.scope.botId, f.scope.accountId, f.clock.time);
+  const coord = new CoordLedger(f.db);
+  const view = { ...f.scope, visible: row => row.auth.hostId === f.hostId };
+  const sourceRef = JSON.stringify([taskId, "cmd", "req"]);
+  const item = coord.start({ ...f.scope, sourceRef, route: "managed", requestId: "req", sourceMessageId: "m1",
+    auth: { hostId: f.hostId, grantEpoch: 5, switchRevision: 1 } },
+    { revision: 0, kind: "progress", summary: "已受理", at: f.clock.time, delivery: "accepted" },
+    { title: "文档复核", maxPerBot: 10 });
+  assert.ok(coord.append(item, { revision: 1, kind: "final", runId: "run", evidenceRef: "fixture", execution: "succeeded",
+    summary: "隔离终态", at: f.clock.time }));
+  const { goalId } = coord.row(item);
+  const id = coord.topics.get(view, goalId).topicThreadId;
+  const calls = { ...f.fake.calls };
+  f.clock.time += 7 * 86_400_000;
+  assert.equal(f.store.prune(), 1);
+  await f.store.settle();
+  const [candidate] = coord.topics.preview(view, f.clock.time);
+  assert.ok(coord.topics.archive(view, candidate, f.clock.time));
+  assert.ok(coord.topics.get(view, goalId).archived);
+  assert.equal(coord.topics.update(view, id, { archived: false }, ++f.clock.time).threadId, id);
+  assert.equal(coord.row(item).sourceRef, sourceRef);
+  assert.equal(f.store.list(f.ctx(), { taskId }).items[0].state, "expired");
+  await assert.rejects(f.readAll(file), { code: "file/not-ready" });
+  assert.deepEqual(f.fake.calls, calls);
 });
 
 test("P4-D store: pin/unpin/delete; expiry prunes unpinned only; revocation marks revoked and deletes blobs", async t => {

@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
-import { BOT_THREAD_MAX_TITLE, type BotThreadSummary, type BotThreadUpdateArgs } from "@dsh-mobile/protocol";
+import { BOT_THREAD_MAX_TITLE, isBotCoordTopicId, type BotThreadSummary, type BotThreadUpdateArgs } from "@dsh-mobile/protocol";
 import { formatLocalDateTime } from "./bot-ui-helpers.ts";
 import { ActionButton, Badge, Card, Hint, text } from "./Primitives.tsx";
 import { CodexSheet } from "./Sheet.tsx";
@@ -17,6 +17,7 @@ export interface BotThreadsSheetProps {
   readonly onClose: () => void;
   readonly onRefresh: (includeArchived: boolean) => void;
   readonly onSelect: (threadId: string) => Promise<void>;
+  readonly onOpenTopic?: (threadId: string) => void;
   readonly onCreate: (title?: string) => Promise<void>;
   readonly onUpdate: (args: BotThreadUpdateArgs) => Promise<void>;
   readonly onClear: (threadId: string) => Promise<void>;
@@ -32,7 +33,7 @@ export interface BotThreadsSheetProps {
 export function BotThreadsSheet({
   visible,
   bottomInset,
-  threads,
+  threads: summaries,
   activeThreadId,
   loading,
   error,
@@ -40,6 +41,7 @@ export function BotThreadsSheet({
   onClose,
   onRefresh,
   onSelect,
+  onOpenTopic,
   onCreate,
   onUpdate,
   onClear,
@@ -58,6 +60,12 @@ export function BotThreadsSheet({
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (isBotCoordTopicId(confirmDeleteId) && (!onOpenTopic || !summaries.some(t => t.threadId === confirmDeleteId))) {
+      setConfirmDeleteId(null);
+    }
+  }, [confirmDeleteId, onOpenTopic, summaries]);
+
   const resetLocalState = () => {
     setCreating(false);
     setNewTitle("");
@@ -70,6 +78,7 @@ export function BotThreadsSheet({
 
   const handleClose = () => {
     resetLocalState();
+    setShowArchived(false);
     onClose();
   };
 
@@ -111,7 +120,8 @@ export function BotThreadsSheet({
     });
   };
 
-  const currentThread = threads.find(t => t.threadId === activeThreadId) ?? threads.find(t => t.isMain) ?? null;
+  const threads = onOpenTopic ? summaries : summaries.filter(t => !isBotCoordTopicId(t.threadId));
+  const currentThread = threads.find(t => t.threadId === activeThreadId && !isBotCoordTopicId(t.threadId)) ?? threads.find(t => t.isMain) ?? null;
 
   return (
     <CodexSheet
@@ -261,6 +271,7 @@ export function BotThreadsSheet({
             contentContainerStyle={{ gap: metrics.space.sm, paddingBottom: metrics.space.sm }}
           >
             {threads.map(thread => {
+              const task = isBotCoordTopicId(thread.threadId);
               const isActive = thread.threadId === activeThreadId;
               const isRenaming = renamingId === thread.threadId;
               const isConfirmDelete = confirmDeleteId === thread.threadId;
@@ -272,15 +283,21 @@ export function BotThreadsSheet({
                 >
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityLabel={`切换到话题 ${thread.title}`}
+                    accessibilityLabel={`${task ? "查看任务话题" : "切换到话题"} ${thread.title}`}
+                    accessibilityHint={task ? thread.archived ? "只读查看已归档的进度" : "只读查看进度" : undefined}
                     disabled={busy || isRenaming}
                     onPress={() => {
+                      if (task) {
+                        handleClose();
+                        onOpenTopic?.(thread.threadId);
+                        return;
+                      }
                       void runAction(async () => {
                         await onSelect(thread.threadId);
                         handleClose();
                       });
                     }}
-                    style={{ gap: 4 }}
+                    style={{ gap: 4, minHeight: 44 }}
                   >
                     <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.xs, flexWrap: "wrap" }}>
                       <Text
@@ -295,7 +312,7 @@ export function BotThreadsSheet({
                       {thread.archived ? <Badge label="已归档" tone="muted" /> : null}
                     </View>
                     <Text style={text(fonts.micro, { color: colors.textTertiary })}>
-                      {`${thread.messageCount} 条消息${thread.lastMessageAt ? ` · 最近 ${formatLocalDateTime(thread.lastMessageAt)}` : ""}`}
+                      {task ? "任务话题 · 只读" : `${thread.messageCount} 条消息${thread.lastMessageAt ? ` · 最近 ${formatLocalDateTime(thread.lastMessageAt)}` : ""}`}
                     </Text>
                     {thread.summary ? (
                       <Text numberOfLines={2} style={text(fonts.tiny, { color: colors.textSecondary })}>
@@ -337,7 +354,7 @@ export function BotThreadsSheet({
                     </View>
                   ) : canMutate ? (
                     <View style={styles.threadActionRow}>
-                      <Pressable
+                      {!task ? <Pressable
                         accessibilityRole="button"
                         disabled={busy}
                         onPress={() => {
@@ -348,12 +365,14 @@ export function BotThreadsSheet({
                         hitSlop={6}
                       >
                         <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>重命名</Text>
-                      </Pressable>
-                      <Pressable
+                      </Pressable> : null}
+                      {task && thread.archived ? null : <Pressable
                         accessibilityRole="button"
+                        style={task ? styles.topicAction : undefined}
                         disabled={busy}
                         onPress={() =>
                           void runAction(async () => {
+                            setConfirmDeleteId(null);
                             await onUpdate({ threadId: thread.threadId, pinned: !thread.pinned });
                           })
                         }
@@ -362,26 +381,29 @@ export function BotThreadsSheet({
                         <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>
                           {thread.pinned ? "取消置顶" : "置顶"}
                         </Text>
-                      </Pressable>
-                      {!thread.isMain ? (
+                      </Pressable>}
+                      {!thread.isMain && (!task || thread.archived) ? (
                         <Pressable
                           accessibilityRole="button"
+                          style={task ? styles.topicAction : undefined}
                           disabled={busy}
                           onPress={() =>
                             void runAction(async () => {
+                              setConfirmDeleteId(null);
                               await onUpdate({ threadId: thread.threadId, archived: !thread.archived });
                             })
                           }
                           hitSlop={6}
                         >
                           <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>
-                            {thread.archived ? "取消归档" : "归档"}
+                            {task ? "继续跟进" : thread.archived ? "取消归档" : "归档"}
                           </Text>
                         </Pressable>
                       ) : null}
                       {!thread.isMain ? (
                         <Pressable
                           accessibilityRole="button"
+                          style={task ? styles.topicAction : undefined}
                           disabled={busy}
                           onPress={() => {
                             setConfirmClearId(null);
@@ -390,8 +412,8 @@ export function BotThreadsSheet({
                               return;
                             }
                             void runAction(async () => {
-                              await onDelete(thread.threadId);
                               setConfirmDeleteId(null);
+                              await onDelete(thread.threadId);
                               onToast("已删除话题", "success");
                             });
                           }}
@@ -404,6 +426,7 @@ export function BotThreadsSheet({
                       ) : null}
                     </View>
                   ) : null}
+                  {task && isConfirmDelete ? <Hint>删除后无法恢复此入口。发起话题的记录和待办会保留，删除不会停止电脑上的任务。</Hint> : null}
                 </Card>
               );
             })}
@@ -429,6 +452,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "space-between",
   },
+  topicAction: { minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center" },
   threadActionRow: {
     flexDirection: "row",
     alignItems: "center",

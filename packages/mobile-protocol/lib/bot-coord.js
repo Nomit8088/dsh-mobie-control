@@ -1,14 +1,21 @@
 import { platformParseData } from "./platform-data.js";
 import { platformExact, platformInteger } from "./platform.js";
 import { utf8 } from "./util.js";
+import { isBotCoordTopicId } from "./bot-threads.js";
 import { checkBotDshDispatchReceipt } from "./bot-dsh.js";
 export const BOT_CAP_PENDING_DISPATCH = "bot/v1/pending-dispatch";
 export const BOT_CAP_COORD_VIEW = "bot/v1/coord-view";
+export const BOT_CAP_COORD_TOPICS = "bot/v1/coord-topics";
+/** Optional P6 plan projection and per-item cancellation. */
+export const BOT_CAP_COORD_PLAN = "bot/v1/coord-plan";
+/** With zero revision and sequence, invalidate only the cross-topic projection. */
+export const BOT_COORD_TOPICS_RESET = "topics";
+export const BOT_COORD_TOPICS_CHANGED = "topics_changed";
 export const BOT_CAP_TASK_PUSH = "bot/v1/task-push";
 export const BOT_COORD_DEFAULT_LIMIT = 20;
 export const BOT_COORD_MAX_LIMIT = 50;
 export const BOT_COORD_PAGE_BYTES = 224 * 1024;
-export const BOT_COORD_RPC_METHODS = ["bot/dispatch/pending", "bot/dispatch/decide", "bot/coord/list", "bot/coord/get", "bot/coord/events", "bot/coord/watch"];
+export const BOT_COORD_RPC_METHODS = ["bot/dispatch/pending", "bot/dispatch/decide", "bot/coord/list", "bot/coord/get", "bot/coord/events", "bot/coord/watch", "bot/coord/topic", "bot/coord/plan", "bot/coord/hold", "bot/coord/cancel"];
 export function isBotCoordMethod(method) {
     return typeof method === "string" && BOT_COORD_RPC_METHODS.includes(method);
 }
@@ -32,10 +39,22 @@ export function parseBotCoordRpcArgs(method, raw) {
         switch (method) {
             case "bot/dispatch/pending": return platformExact(x, page);
             case "bot/dispatch/decide": return platformExact(x, { threadId, ...binding, approved: bool, operationId: id, expectedRevision: n });
-            case "bot/coord/list": return platformExact(x, { ...page, ...optional(x, "filter", choice("active", "pending", "completed", "archived")) });
+            case "bot/coord/list": {
+                const fields = { ...page, ...optional(x, "filter", choice("active", "pending", "completed", "archived")) };
+                if (x.across !== true)
+                    return platformExact(x, fields);
+                const across = { ...fields, across: (v) => v === true };
+                if (Object.hasOwn(x, "since"))
+                    return platformExact(x, { ...across, since: n, until: n }) && Number(x.since) < Number(x.until);
+                return platformExact(x, { ...across, ...optional(x, "topicThreadId", isBotCoordTopicId) });
+            }
+            case "bot/coord/topic":
             case "bot/coord/get": return platformExact(x, { threadId, goalId: key });
             case "bot/coord/events": return platformExact(x, { threadId, goalId: key, afterSeq: n, ...limit });
             case "bot/coord/watch": return platformExact(x, { threadId, enabled: bool });
+            case "bot/coord/plan": return platformExact(x, { threadId, goalId: key });
+            case "bot/coord/hold": return platformExact(x, { threadId, goalId: key, operationId: id, expectedRevision: n, held: bool });
+            case "bot/coord/cancel": return platformExact(x, { threadId, goalId: key, itemId: key, operationId: id, expectedRevision: n });
             default: return false;
         }
     });
@@ -50,12 +69,20 @@ const preview = (x) => object(x) && platformExact(x, {
 });
 const pending = (x) => platformExact(x, { ...binding, revision: positive, expiresAt: positive, preview });
 const goal = (x) => object(x) && platformExact(x, { goalId: key, title: text(80), revision: n, originThreadId: threadId,
-    updatedAt: n, ...optional(x, "completedAt", n), hold: v => v === false });
+    updatedAt: n, ...optional(x, "completedAt", n), hold: bool });
 const item = (x) => object(x) && platformExact(x, { itemId: key, route: choice("ordinary", "personal", "managed"),
     ...(x.route === "ordinary" ? optional(x, "receipt", checkBotDshDispatchReceipt) : {}),
     delivery: choice("prepared", "queued", "sending", "accepted", "denied", "failed", "unknown"),
     execution: choice("unknown", "running", "succeeded", "failed", "cancelled", "interrupted"),
     pending: choice("none", "approval", "question"), freshness: choice("current", "stale", "offline"), revision: n, updatedAt: n });
+const planItem = (x) => object(x) && platformExact(x, { itemId: key, label: text(80), route: choice("ordinary", "personal", "managed"),
+    ...(x.route === "ordinary" ? optional(x, "receipt", checkBotDshDispatchReceipt) : {}),
+    delivery: choice("prepared", "queued", "sending", "accepted", "denied", "failed", "unknown"),
+    execution: choice("unknown", "running", "succeeded", "failed", "cancelled", "interrupted"),
+    pending: choice("none", "approval", "question"), freshness: choice("current", "stale", "offline"), revision: n, updatedAt: n,
+    dependsOn: v => Array.isArray(v) && v.length <= BOT_COORD_MAX_LIMIT && v.every(key) && new Set(v).size === v.length, ready: bool,
+    ...optional(x, "reason", choice("dependency", "resource-conflict", "authorization", "offline", "frozen", "completed")),
+    ...optional(x, "resourceKey", key) });
 const event = (x) => object(x) && platformExact(x, { eventId: key, itemId: key, seq: positive,
     kind: choice("progress", "milestone", "pending", "closed", "failure", "final"), occurredAt: n, revision: n,
     ...optional(x, "stageId", key), ...optional(x, "summary", text(240)) });
@@ -70,11 +97,19 @@ export function parseBotCoordResult(method, raw) {
             case "bot/dispatch/pending": return platformExact(x, { items: rows("confirmId", pending), ...cursor });
             case "bot/dispatch/decide": return platformExact(x, { confirmId: id, revision: positive, state: choice("claimed", "settled", "unknown", "denied", "expired", "invalidated") });
             case "bot/coord/list": return platformExact(x, { goals: rows("goalId", goal), ...cursor, syncedAt: n });
+            case "bot/coord/topic": return !isBotCoordTopicId(x.originThreadId) && platformExact(x, {
+                goalId: key, originThreadId: threadId, revision: n,
+                ...(Object.hasOwn(x, "topicThreadId") ? { topicThreadId: isBotCoordTopicId, archived: bool } : {}),
+            });
             case "bot/coord/get": return platformExact(x, { goal, items: rows("itemId", item), lastSeq: n, syncedAt: n });
             case "bot/coord/events": return platformExact(x, { goalId: key, events: rows("eventId", event), nextSeq: n, hasMore: bool, resetRequired: bool })
                 && Array.isArray(x.events) && (!x.resetRequired || (!x.hasMore && !x.events.length)) && (!x.hasMore || x.events.length > 0)
                 && x.events.every((e, i, all) => e.seq === Number(x.nextSeq) - all.length + i + 1);
             case "bot/coord/watch": return platformExact(x, { enabled: bool });
+            case "bot/coord/plan": return platformExact(x, { goalId: key, revision: n, items: rows("itemId", planItem),
+                summary: (v) => object(v) && platformExact(v, { total: n, ready: n, received: n, successful: n, failed: n, blocked: n }), syncedAt: n });
+            case "bot/coord/hold": return platformExact(x, { goalId: key, revision: positive, held: bool });
+            case "bot/coord/cancel": return platformExact(x, { goalId: key, itemId: key, revision: positive, state: choice("cancelled", "already-finished", "unknown") });
             default: return false;
         }
     });

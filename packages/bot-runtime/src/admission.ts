@@ -26,7 +26,7 @@ import {
   BOT_CAP_DSH_DISPATCH, BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_FILES, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASK_BIND_REFUSAL, BOT_CAP_TASK_ANCHORS, BOT_CAP_TASK_COMMAND_READ, BOT_CAP_TASKS_EXECUTE,
   BOT_CAP_OBSIDIAN_CONNECTION,
   BOT_CAP_ROUTE_OPTIONS,
-  BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH,
+  BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH,
   BOT_CAP_MODEL_OPTIONS,
   BOT_CAP_REASONING,
   BOT_CAP_RECENT_HISTORY,
@@ -109,6 +109,7 @@ import {
   dshTaskWritesEnabled,
   getEffectiveBotDefinition,
   resolveBotMemoryConfig,
+  resolveBotThreadsConfig,
   resolveEffectiveQuotas,
   type BotRuntimeConfig,
   type EffectiveBotDefinition,
@@ -373,8 +374,25 @@ export class BotAdmissionController {
 
   coordEnabled(cap: string): boolean {
     const dsh = this.#config.dshDispatch;
-    return dsh?.enabled === true && (cap === BOT_CAP_PENDING_DISPATCH ? dsh.pendingDispatch === true
-      : cap === BOT_CAP_COORD_VIEW ? dsh.coordView === true : cap === BOT_CAP_TASK_PUSH && dsh.taskPush === true && dsh.coordView === true);
+    if (!dsh?.enabled) return false;
+    if (cap === BOT_CAP_PENDING_DISPATCH) return dsh.pendingDispatch === true;
+    return dsh.coordView === true && (cap === BOT_CAP_COORD_VIEW || cap === BOT_CAP_TASK_PUSH && dsh.taskPush === true
+      || cap === BOT_CAP_COORD_TOPICS && dsh.coordTopics === true
+      || cap === BOT_CAP_COORD_PLAN && dsh.coordPlan === true);
+  }
+
+  coordTopicOptions() {
+    const enabled = this.coordEnabled(BOT_CAP_COORD_TOPICS);
+    const dsh = this.#config.dshDispatch;
+    return {
+      autoCreate: enabled && dsh?.autoCreateTopics === true,
+      autoArchive: enabled && dsh?.autoArchiveTopics === true,
+      archiveDays: dsh?.topicArchiveDays ?? 7,
+      maxPerBot: resolveBotThreadsConfig(this.#config).maxPerBot,
+    };
+  }
+  coordPlanOptions() {
+    return { maxConcurrent: Math.min(8, Math.max(1, this.#config.dshDispatch?.coordMaxConcurrent ?? 2)) };
   }
 
   /** True only when the runtime wired a task file snapshot store (P4-D). */
@@ -1677,8 +1695,10 @@ export class BotNodeHandshakeSession {
         && scope.permissions.dshDispatch === true && this.#offeredCaps.includes(BOT_CAP_TASKS)
         && this.#offeredCaps.includes(BOT_CAP_DSH_DISPATCH) && this.#offeredCaps.includes(BOT_CAP_THREADS);
       if (cap === BOT_CAP_DSH_DISPATCH) return scope.permissions.dshDispatch === true;
-      if (cap === BOT_CAP_COORD_VIEW || cap === BOT_CAP_PENDING_DISPATCH || cap === BOT_CAP_TASK_PUSH) {
+      if (cap === BOT_CAP_COORD_VIEW || cap === BOT_CAP_PENDING_DISPATCH || cap === BOT_CAP_TASK_PUSH || cap === BOT_CAP_COORD_TOPICS || cap === BOT_CAP_COORD_PLAN) {
         return !lease.groupScope && this.#controller.coordEnabled(cap) && scope.permissions.dshDispatch === true
+          && (cap !== BOT_CAP_COORD_TOPICS && cap !== BOT_CAP_COORD_PLAN || !!admission.accountPolicy.dshHosts?.length
+            && this.#controller.ledger.getDshDispatchSettings(lease.botId, lease.accountId).enabled)
           && this.#offeredCaps.includes(BOT_CAP_DSH_DISPATCH) && this.#offeredCaps.includes(BOT_CAP_THREADS)
           && (cap === BOT_CAP_COORD_VIEW || (this.#offeredCaps.includes(BOT_CAP_COORD_VIEW) && this.#controller.coordEnabled(BOT_CAP_COORD_VIEW)));
       }
@@ -1736,6 +1756,8 @@ export class BotNodeHandshakeSession {
       ...(negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH) ? { dshDispatch: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_ROUTE_OPTIONS) ? { routeOptions: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_COORD_VIEW) ? { coordView: true as const } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_COORD_TOPICS) ? { coordTopics: true as const } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_COORD_PLAN) ? { coordPlan: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_PENDING_DISPATCH) ? { pendingDispatch: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_TASK_PUSH) ? { taskPush: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_PERSONAL) ? { personal: true as const } : {}),

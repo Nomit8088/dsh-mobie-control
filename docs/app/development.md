@@ -1,5 +1,7 @@
 # App 开发、构建与交付
 
+[跨话题跟进](../../apps/mobile/src/store/bot-coord-topics.ts)限显式协商后的当前授权连接。以原目标和事件序号读取时间线，单独保留内存视图。切换连接、话题和权限时丢弃迟到结果。任务行打开只读面板，后台摘要不得调用手动创建、切题、订阅或消息恢复。明确的进度问句走只读 RPC，结果不写聊天缓存。运行 `node --test apps/mobile/test/p5-*.test.mjs` 核对签名回环和组件操作，真机另测输入法、滚动锚点、流式增长及 TalkBack。
+
 本机清空成功或收到[同话题失效通知](../shared/protocol.md#原话题异步跟进)时立即更换跟进绑定，丢弃旧预览、决定和迟到读取。首次认领响应只证明决定已被接收，补读后以原事项和事件为准。多卡不能按标题、会话或返回顺序配对。用 `node --test apps/mobile/test/p4-*.test.mjs` 覆盖签名回环、实际卡片、断线和多端交错。
 
 [跟进状态](../../apps/mobile/src/store/bot-coord.ts)按登录、登记、节点、Bot 和话题隔离，每个目标在内存保留最近 100 条事件。提醒点击先解析再连业务，话题匹配后重读。原生编译后另运行 `dev.dshmobile.nativemod.CetusPushPolicyTest` 的 JVM main，核对唯一订阅、代次、去重和静默渠道。设备验证另测权限拒绝、强停、锁屏和账号切换。
@@ -82,6 +84,7 @@ CETUS_GRADLE_MIRROR=https://mirrors.cloud.tencent.com/gradle \
 - **Bot 聊天布局**在正式构建中由个人 Bot 与群聊共用的[气泡组件](../../apps/mobile/src/ui/codex/ChatBubbles.tsx)处理。历史和流式 Markdown 都在确定的消息列宽下测量，避免嵌套列表等块在按内容收窄的容器中出现宽高不一致。时间线略过空正文且没有附属内容的 Bot 记录。有来源、记忆、交付物或调度回执时仍显示对应卡片。显示过滤在分页和消息合并之后执行。
 - **私聊回复**的开发开关、增量投影和对照步骤见[私聊回复与阅读定位](#私聊回复与阅读定位)。
 - **私聊目标选择**由 [BotStore](../../apps/mobile/src/store/bot-store.ts) 在前台收到同轮工具进度后按本人消息读取。候选仅在内存中展示，断线、切话题、切身份、退后台、撤权或过期时清理。空间内不为候选探测账号的全部电脑，缺少空间主机依据时隐藏。核对[候选面板](../../apps/mobile/src/ui/codex/BotRouteChoicePanel.tsx)与原确认卡的联动可运行 `node --test apps/mobile/test/p3-*.test.mjs`。真机需另验小屏、大字号、读屏、切后台及弱网改选。见[选目标协议](../shared/protocol.md#私聊目标选择)。
+- **P6 独立事项计划**由 [bot-connection.ts](../../apps/mobile/src/transport/bot-connection.ts) 声明可选 `bot/v1/coord-plan`，连接层同时核对 `context.coordPlan` 和 `coordView` 后才允许 `bot/coord/plan`、`bot/coord/cancel`。 [bot-coord.ts](../../apps/mobile/src/store/bot-coord.ts) 只保留当前连接内的计划读取和逐项取消调用，不写入聊天缓存，不切换草稿、附件或订阅。旧节点、撤权、目标变化、离线和未知结果均降级到 P5 只读跟进。专项回归为 `node --test packages/mobile-protocol/test/p6-plan.test.mjs packages/bot-runtime/test/p6-plan.test.mjs`。
 - **Bot 分组**只写在本机 [bot-home-prefs.ts](../../apps/mobile/src/store/bot-home-prefs.ts)，由 [bot-folders.ts](../../apps/mobile/src/store/bot-folders.ts) 做校验和投影。一个 Bot 最多属于一个分组；没有分组时列表仍按个人 / 已授权两段显示。不进入协议或 Gateway。撤销或删除走原来的 `removeKey`，分组名会留下。
 
 - **Bot 聊天能力**由节点在握手报告。会话页按可读 MIME 控制附件入口，按有效模型清单判断图片可用性。切换到图片模型发送只传单次 `modelOverride`。公开搜索和网页读取状态位于 Bot 设置，搜索失败详情通过现有工具进度帧显示。聊天状态层按原 `requestId` 查询回合结果。待核对 ID 和时间沿用加密缓存的完整隔离键。最新历史游标、状态查询和回复来源分别检查握手标记。附件上传沿用分片协议，聊天输入区逐个保留成功或失败状态。[协议](../bot/architecture.md#64-botv1-聊天能力协商)
