@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- 补充 [Bot–Bridge–DSH 接入规范](../../docs/shared/bot-bridge-extension.md)，记录 Gateway 对账号、Bot、主机授权、策略修订和 lease 的接入边界。
+
 - 现有 Bot 通知接口按当前登记和订阅修订支持阶段、关注、结果三类提醒，保留旧偏好。发布与点击解析均核对授权。
 
 ## 0.2.0 · 2026-12-18

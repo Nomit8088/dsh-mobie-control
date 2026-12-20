@@ -41,7 +41,7 @@ node --test tools/bridge-probe/phase-c-fixed-owner-integration.test.mjs
 
 [E01 安装版演练](e01-installed-drill.mjs)不在 `pnpm verify` 中，须设置 `DSH_SKILL_RUNTIME_ROOT` 和经本人确认的空目录 `CETUS_E01_ROOT`，命令见 [Bridge 开发](../../docs/bridge/development.md#受管技能同步)。
 
-> 已移除随 `mobile/v2` 废弃的独立探针脚本（原 `bridge-probe.mjs`、`admin-api-check.mjs`、`admin-page-render.mjs`、`pairing-fixture.mjs`）。
+> 已移除废弃的独立探针脚本（原 `bridge-probe.mjs`、`admin-api-check.mjs`、`admin-page-render.mjs`、`pairing-fixture.mjs`）。
 > 下文 `## 测试实例说明` 中若有提及，均只针对当前宿主夹具规则。
 
 ## 多端调度基线

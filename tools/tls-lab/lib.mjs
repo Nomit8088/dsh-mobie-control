@@ -1,5 +1,5 @@
 /**
- * DSH mobile — mobile/v2 tailnet TLS lab shared helpers.
+ * DSH mobile — mobile/v3 tailnet TLS lab shared helpers.
  *
  * Purpose: verify self-signed certificate generation (selfsigned 5.5.0), SPKI
  * SHA-256 pinning (base64url), and the exact Node/ws client behavior for a

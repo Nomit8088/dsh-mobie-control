@@ -11,7 +11,7 @@ JVM 入口使用本地 JDK 和 Gradle 依赖缓存，结果保存在忽略的 `p
 
 ## 独立 Bridge 业务 TLS
 
-独立实验验证证书生成与轮换、SPKI SHA-256 base64url 指纹、正确与错误 pin、HTTPS/WSS 及 TLS 1.2+。指定本机 Tailnet IP，业务路径为 `/mobile/v2`。
+独立实验验证证书生成与轮换、SPKI SHA-256 base64url 指纹、正确与错误 pin、HTTPS/WSS 及 TLS 1.2+。指定本机 Tailnet IP，当前工作台业务路径为 `/mobile/v3`。该实验只验证传输层，不代表完整 `/mobile/v3` 业务握手。
 
 | 文件 | 作用 |
 |---|---|

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSH mobile — mobile/v2 tailnet TLS lab: certificate generation / inspection.
+ * DSH mobile — mobile/v3 tailnet TLS lab: certificate generation / inspection.
  *
  * Generates the bridge listener certificate with selfsigned@5.5.0
  * (CN=DSH Mobile Bridge, SAN = the explicit local tailnet IP)

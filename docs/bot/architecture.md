@@ -22,7 +22,7 @@
 
 [节点队列](../../packages/bot-runtime/src/personal-queue.ts)保留独立的发送意图和修订号。正常完成且原生待发为空才接续。等待人处理、停止、失败、授权失效、主机不可用、写入冲突和结果未知均阻断继续投递。个人工作台与下述受管任务分开，详见[线协议](../shared/protocol.md#个人工作台队列)。
 
-本文记录独立 Bot 运行时、工作台与 Bot 的权限模型，以及各阶段实现与验收。M0–M4 落地 `/bot/v1` 线协议、`ledger.sqlite`、只读隔离浏览器、Gateway 双轨控制面及零正文推送，并在 Android 提供双形态首页和免 Tailnet 的 Bot 会话。M4.5 增加个人 Bot 自建，账号级治理随后在 Gateway v16 引入。Gateway schema 19 引入多人协作群（见 [§16](#16-phase-4b-多人协作群)）。Phase 2 在 Phase 1 基线 `200f7ab` 上接入应用连接器和无人值守只读能力。Phase 3 在 `2c982d9` 上接入 Bot 调度 DSH 主机（见 [§14](#14-phase-3bot-调度-dsh-开发主机)）。真实环境验收见[功能现状](../shared/feature-matrix.md#phase-3-验收状态)。[系统架构](../shared/architecture.md) · [公网平台协议](../shared/platform.md) · [安全与权限](../shared/security.md)
+本文记录独立 Bot 运行时、工作台与 Bot 的权限模型，以及各阶段实现与验收。M0–M4 落地 `/bot/v1` 线协议、`ledger.sqlite`、只读隔离浏览器、Gateway 双轨控制面及零正文推送，并在 Android 提供双形态首页和免 Tailnet 的 Bot 会话。M4.5 增加个人 Bot 自建，账号级治理随后在 Gateway v16 引入。Gateway schema 19 引入多人协作群（见 [§16](#16-phase-4b-多人协作群)）。Phase 2 在 Phase 1 基线 `200f7ab` 上接入应用连接器和无人值守只读能力。Phase 3 在 `2c982d9` 上接入 Bot 调度 DSH 主机（见 [§14](#14-phase-3bot-调度-dsh-开发主机)）。真实环境验收见[功能现状](../shared/feature-matrix.md#phase-3-验收状态)。[系统架构](../shared/architecture.md) · [Bot–Bridge–DSH 接入规范](../shared/bot-bridge-extension.md) · [公网平台协议](../shared/platform.md) · [安全与权限](../shared/security.md)
 
 [受管任务](../shared/protocol.md#受管任务协议)使用独立的私聊状态和短租约。节点任务记录保存来源标识与摘要，按原账号、Bot、话题从 Mastra 回读本人消息。模型未挂载受管执行工具。受管命令仅支持 Node.js 主线程，查询中断后由本人主动核对原命令。直接追加和明确重新确认的区别见[权限与恢复边界](../shared/security.md)。
 
@@ -457,7 +457,7 @@ Schema 从 v11 升级至 **v12**，完全独立于 `platform_control_hosts` 外�
 ### 7.3 运维部署与发布归属（补齐 P1）
 
 - **部署资产**：新增 `deploy/bot-runtime/`（Debian/glibc 基础镜像、非 root UID/GID、独立只读密钥挂载、内盘数据卷承载 `ledger.sqlite` + `mastra.sqlite` + 用户沙箱、`/healthz` 健康检查、脱敏结构化日志与指标、单写者约束、Caddy 独立子域反代模板、节点密钥轮换与双库一致备份脚本）；严禁将生产密钥或持久数据库放于未加密外置盘。
-- **发布归属**：`packages/bot-runtime` 规划为**独立第四产品**（tag 规范 `bot/vX.Y.Z`）；M0–M3 期间以 `0.0.0` 内部开发态演进，待 M3 端到端验收完成后同步更新 [module-release.mjs](../../tools/release/module-release.mjs)、[独立发布规范](../releases.md)、根 `README.md` 与 `AGENTS.md`。
+- **发布归属**：`packages/bot-runtime` 当前是仓库内部私有包，随 Bridge、Gateway 和 App 的工作区验证交付，不单独创建 `bot/vX.Y.Z` 产品 tag。历史设计曾规划独立产品，当前发布入口以[独立发布规范](../releases.md)和[项目工作约定](../../AGENTS.md)为准。
 
 ---
 

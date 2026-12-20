@@ -139,7 +139,7 @@ Known real-capture boundaries (as established with e2e):
 - **Historical captures did not trigger compaction through the then-current mobile/v1 whitelist** (no
   `compact` method); a real compaction capture must come from a desktop/DSH
   native session. Synthetic `samples/compaction-replace.json` covers the reducer
-  path and is the recorded evidence for these captures. Current clients may expose host commands through optional `command/execute`; that does not turn the existing recordings into new mobile/v2 or device acceptance.
+  path and is the recorded evidence for these captures. Current clients may expose host commands through optional `command/execute`; reducer fixtures do not prove transport or device acceptance.
 - hash convention: bytes/SHA-256 of the complete JSON file including the
   trailing newline (`Get-FileHash`-compatible). Existing capture files are not
   rewritten; new scenarios use new file names.

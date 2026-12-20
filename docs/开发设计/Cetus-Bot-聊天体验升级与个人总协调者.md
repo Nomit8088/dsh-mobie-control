@@ -358,7 +358,7 @@ archiveIfDue(goal, now):
 
 #### 接口改动
 
-P1、P2 无线上字段变化。P3 新增内部只读目标解析，复用原执行工具，增加可选候选读取和选择。P4 单独协商独立待办、协调视图与只读观察，保留原任务事件枚举。P5 在节点内部建立关联，沿用话题列表与恢复入口。P6 增加计划预览与按项关联。详见文末[接口文档](#接口文档)。所有新增接口均为提案，禁止客户端假设宿主已提供。
+P1、P2 无线上字段变化。P3 新增内部只读目标解析，复用原执行工具，增加可选候选读取和选择。P4 单独协商独立待办、协调视图与只读观察，保留原任务事件枚举。P5 在节点内部建立关联，沿用话题列表与恢复入口。P6 增加计划预览与按项关联。详见文末[接口文档](#接口文档)。本段保留设计阶段的提案边界，当前已实现范围以[能力基线审计](../shared/bot-bridge-baseline.md)、[功能现状](../shared/feature-matrix.md)和协议源码为准，隔离实现不等于生产或真机验收完成。
 
 #### 其他
 
@@ -520,7 +520,7 @@ P1、P2 无线上字段变化。P3 新增内部只读目标解析，复用原执
 
 `Goal` 为 `{goalId,title,revision,originThreadId,updatedAt,completedAt?,hold}`，`hold` 为 P6 前始终为 false 的布尔字段，对应目标表 `hold INTEGER NOT NULL DEFAULT 0`。`Item` 为 `{itemId,route,delivery,execution,pending,freshness,revision,updatedAt}`。`Event` 为 `{eventId,itemId,seq,kind,occurredAt,revision,stageId?,summary?}`，`kind` 仅 `progress/milestone/pending/closed/failure/final`。可见摘要按读时权限重新过滤。标识为不透明值，`reason` 为受限原因码。完整工具参数、原始证据和 DSH 凭据不出现在这些响应中。
 
-**观察端提案**　普通与个人通道新增仅在双方注册、租约允许并协商 `coord/observe-v1` 后可用的 `coord/observe`。复用同一认证连接，输入 `{sessionId,requestId,after?,limit?}`，返回 `{records:[{sourceId,requestId,runId,revision,kind,stageId?,evidenceRef?,at}],next?,resetRequired}`。`kind` 限 `bound/running/stage_done/turn_end/goal_done/failed/cancelled`。服务端只允许查到该授权主体自身已提交的请求，逐页核实主机、会话和范围。新版本在发送前持久化随机请求 ID，个人队列须能证明队列项到实际请求的映射。`goal_done` 必须有宿主可验证的目标终态和证据引用。若宿主只有回合通知，禁用相应结果能力。不得仅由 Bridge 合成成功。受管通道继续独立使用原任务证据，不能将 v2 绑定搬到 v1。
+**观察端提案（历史设计边界）**　当前 Bridge 的 `coord/observe` 仅对已登记的普通 `/mobile/bot-v1` 观察范围开放，`personalBot` handler 明确拒绝。个人队列使用 Runtime 内部查证，受管通道使用 `/mobile/bot-v2` 的任务证据。新增个人通道能力需另行定义协议、scope、租约和测试。复用同一认证连接，输入 `{sessionId,requestId,after?,limit?}`，返回 `{records:[{sourceId,requestId,runId,revision,kind,stageId?,evidenceRef?,at}],next?,resetRequired}`。`kind` 限 `bound/running/stage_done/turn_end/goal_done/failed/cancelled`。服务端只允许查到该授权主体自身已提交的请求，逐页核实主机、会话和范围。新版本在发送前持久化随机请求 ID，个人队列须能证明队列项到实际请求的映射。`goal_done` 必须有宿主可验证的目标终态和证据引用。若宿主只有回合通知，禁用相应结果能力。不得仅由 Bridge 合成成功。受管通道继续独立使用原任务证据，不能将 v2 绑定搬到 v1。
 
 **推送端提案**　当前 `BOT_PUSH_KINDS` 仅包含回合结束、确认和定时任务。建议在[独立推送](../shared/platform.md#独立推送)中按节点、Gateway、手机三方支持增加 `bot/task-milestone`、`bot/task-attention`、`bot/task-result`。保持[推送请求和响应字段](../../packages/mobile-protocol/src/bot-push.ts#L91-L198)，仅在支持新枚举的组合中启用。无新增公开 HTTP 路径。
 

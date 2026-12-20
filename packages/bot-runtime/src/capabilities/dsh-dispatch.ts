@@ -232,7 +232,7 @@ export function createDshDispatchTools(options: {
         description: "Read only the explicitly granted DSH hosts, registered workspaces, active sessions, and bounded recent text. Check list_hosts before selecting a host.",
         execute: args => service.read(session, args, signal, options.hosts) }),
       bot_dsh_dispatch: createTool({ id: "bot_dsh_dispatch", requireApproval: true, inputSchema: aggregate ? referenceInput : dispatchInput,
-        description: "Request confirmation to send a development task to the explicitly chosen DSH host, workspace or session. Ask the user before switching to a different host. DSH executes the approved task.",
+        description: "Request confirmation to send a development task to the explicitly chosen DSH host, workspace or session. Ask the user before switching to a different host. DSH executes the approved task. Never retry when the result is unknown, and never use Computer tools as a fallback.",
         beforeApproval: args => before("bot_dsh_dispatch", args),
         execute: (args, context) => execute("bot_dsh_dispatch", args, context?.agent?.toolCallId) }),
       bot_dsh_stop: createTool({ id: "bot_dsh_stop", requireApproval: true, inputSchema: stopInput,

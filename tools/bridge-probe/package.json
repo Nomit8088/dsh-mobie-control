@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
-  "description": "P1 fake-phone acceptance probe: mobile/v2 over pinned system-tailnet TLS, sessions, streaming, idempotency, pending, revocation, DSH restart",
+  "description": "P1 fake-phone acceptance probe: mobile/v3 over pinned system-tailnet TLS, sessions, streaming, idempotency, pending, revocation, DSH restart",
   "dependencies": {
     "ws": "^8.22.0"
   },

@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * DSH mobile — mobile/v2 tailnet TLS + SPKI pinning verification lab (real run, no mocks).
+ * DSH mobile — mobile/v3 tailnet TLS + SPKI pinning verification lab (real run, no mocks).
  *
  * Verifies, against real Node 24 TLS sockets and a real ws WebSocketServer:
  *   1. selfsigned@5.5.0 certificate: CN=DSH Mobile Bridge, SAN = the selected
  *      local tailnet IP, 365 days, persisted as PEM in .tmp/tls-lab/
  *   2. canonical pin = base64url(sha256(SPKI DER)): host side (PEM) and client
  *      side (peer certificate from the live handshake) derive the same value
- *   3. HTTPS server + WebSocketServer on /mobile/v2; ws client with
+ *   3. HTTPS server + WebSocketServer on /mobile/v3; ws client with
  *      (a) manual SPKI pin -> success + app ping/pong + protocol ping/pong
  *      (b) wrong pin     -> failure, exact Node/ws error shape recorded
  *      (c) ca = pinned cert + rejectUnauthorized:true comparison
@@ -122,7 +122,7 @@ async function closeWs(ws) {
   } catch { /* ignore */ }
 }
 
-/** Application-level ping/pong frame (mobile/v2 §2.5 style). */
+/** Application-level ping/pong frame used only for transport testing. */
 async function appPing(ws, id = 'c_1') {
   const t0 = Date.now();
   ws.send(JSON.stringify({ t: 'ping', id, ts: Date.now() }));
@@ -212,7 +212,7 @@ async function startBridgeServer({ port, certPem, keyPem, label }) {
     stats.tlsClientErrors.push({ code: err.code ?? null, message: err.message });
   });
 
-  const wss = new WebSocketServer({ server: httpsServer, path: '/mobile/v2' });
+  const wss = new WebSocketServer({ server: httpsServer, path: '/mobile/v3' });
   wss.on('connection', (ws, req) => {
     stats.wsConnections += 1;
     ws.on('error', () => { /* client resets are expected in negative tests */ });
@@ -267,7 +267,7 @@ async function main() {
     port: PORT,
     tailnetHost: HOST,
   };
-  log('=== DSH mobile mobile/v2 tailnet TLS lab ===');
+  log('=== DSH mobile mobile/v3 tailnet TLS lab ===');
   log(JSON.stringify(env));
   log('');
 
@@ -341,13 +341,13 @@ async function main() {
     activeServer = await startBridgeServer({ port: PORT, certPem: cert1.certPem, keyPem: cert1.keyPem, label: 'primary' });
     report.steps['3.server'] = {
       listening: activeServer.address,
-      wssPath: '/mobile/v2',
+        wssPath: '/mobile/v3',
       minVersion: 'TLSv1.2',
       httpsRoutes: ['/health'],
     };
     recordCheck({
       id: 'server.start',
-      title: 'https.createServer + WebSocketServer(/mobile/v2) 监听 ' + HOST + ':' + PORT,
+        title: 'https.createServer + WebSocketServer(/mobile/v3) 监听 ' + HOST + ':' + PORT,
       pass: Boolean(activeServer.address) && activeServer.address.port === PORT,
       evidence: activeServer.address,
     });

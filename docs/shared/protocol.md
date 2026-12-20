@@ -404,7 +404,7 @@ App 随 `platform/offer` 提交业务租约。随后双方核对 `platform/chall
 | `dev-preview/close` | `{previewId}` | `{closed}`。销毁预览会话并断开所有转发 HTTP/WS 套接字（§5.20） |
 | `skill/list` | `{sessionId}` 或 `{draft:true,workspaceId?}` | `{skills,truncated?}`；新草稿无 Agent，不提供命令冲突判断 |
 
-`ModelSelection = {provider,model,reasoningEffort?}`。模型、预设或含它们的混合补丁要求空闲，仅 permission 的更新可在运行中经宿主官方 `/permission` 修改并读回。DSH 0.2.2-rc.4 的 `selectModel` 另在后台保存新会话的宿主默认模型与思考强度，Bridge 依据会话投影读回当前会话的选择值。托管共享会话仅允许当前会话所有者更改设置及执行已列出的宿主命令，写入记录原 `operationId` 并接受结算核验。独享沿用固定 owner 授权。完整类型见[方法映射](../../packages/mobile-protocol/src/methods.ts)和[配置类型](../../packages/mobile-protocol/src/controls.ts)。
+`ModelSelection = {provider,model,reasoningEffort?}`。模型、预设或含它们的混合补丁要求空闲，仅 permission 的更新可在运行中经宿主官方 `/permission` 修改并读回。当前支持的 DSH `0.3.0-rc.4` 的 `selectModel` 另在后台保存新会话的宿主默认模型与思考强度，Bridge 依据会话投影读回当前会话的选择值。托管共享会话仅允许当前会话所有者更改设置及执行已列出的宿主命令，写入记录原 `operationId` 并接受结算核验。独享沿用固定 owner 授权。完整类型见[方法映射](../../packages/mobile-protocol/src/methods.ts)和[配置类型](../../packages/mobile-protocol/src/controls.ts)。
 
 手机附件能力位为 `attachment`，以上传方法 `attachment/begin`、`attachment/chunk`、`attachment/commit` 和 `attachment/abort` 提供传输。`skill/list` 的技能通过用户草稿首行 `/名称` 随 `session/send` 交给宿主识别。
 - `SessionSummary` 只下发手机需要的字段（bridge 裁剪）：`sessionId`、`title`、`running`、`blank`、
@@ -1935,6 +1935,8 @@ Phase 2 在 `/bot/v1` 增加三个可选能力。App 同时检查 `negotiatedCap
 [请求与响应解析器](../../packages/mobile-protocol/src/bot-app-connections.ts) · [握手与错误码](../../packages/mobile-protocol/src/bot-contracts.ts) · [帧校验](../../packages/mobile-protocol/src/bot-frames.ts) · [平台权限和能力上报](platform.md#应用连接器与节点边界)
 
 ## Bot DSH 调度协议
+
+新增或扩展 Bot–Bridge–DSH 能力时，先遵循[统一接入规范](bot-bridge-extension.md)。本文继续记录当前线协议的具体字段和方法。
 
 Phase 3 让 Bot 节点作为调度层连接获授权主机上的 Bridge，由 DSH 执行开发任务。授权与签名策略见[平台协议](platform.md#bot--dsh-逐机调度授权)。
 

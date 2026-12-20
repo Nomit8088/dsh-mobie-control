@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
-  "description": "mobile/v2 protocol types, codecs and state machines",
+  "description": "Cetus shared mobile, Bot and task protocol types, codecs and state machines",
   "main": "./lib/index.js",
   "types": "./lib/index.d.ts",
   "exports": {

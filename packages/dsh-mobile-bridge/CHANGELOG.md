@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- 补充 [Bot–Bridge–DSH 接入规范](../../docs/shared/bot-bridge-extension.md)，明确 `/mobile/v3`、`/mobile/bot-v1`、`/mobile/bot-v2` 的职责边界、方法白名单、授权复核和未知结果语义。
+
 - 新增[工作台会话协作](../../docs/shared/protocol.md#工作台会话协作)可选接口，独占实例所有者可读写时间线与 Agent Team，向名册内可接续子代理发送文本。按方法协商并复核主会话及父链归属，区分讨论保存、通知结果和任务状态。真实宿主与 Android 联调待验收。
 
 - 普通 Bot 直连协商后按原请求查验排队、运行和本轮结束。缺少稳定快照时保留原回执。
@@ -115,7 +117,7 @@
 
 - 新增部署工具 `tools/bridge-platform-preflight.mjs`（origin/issuer、runtimeRoot、历史目录扫描、旧平台认领体检）与 `tools/bridge-v3-deploy.mjs`（v2/陈旧拷贝守卫 + 构建 + 冷启动 + `/admin/debug` 验收）。
 
-- 移除 Bridge 扫码配对页、配对码签发（包括启动时签发）及 `/mobile/v2/pair/claim`。DSH Web 与 loopback 管理入口转到绑定列表，仍可查看和吊销本机授权。独立 `/mobile/v2` 保留已有有效绑定的连接，新设备通过 Gateway 登记并使用 `/mobile/v3`。
+- （历史版本记录）移除 Bridge 扫码配对页、配对码签发（包括启动时签发）及 `/mobile/v2/pair/claim`。当时的迁移描述曾写独立 `/mobile/v2` 保留已有有效绑定。当前 Bridge 已移除该业务路径，只接受 `/mobile/v3`，新旧端兼容边界以[统一接入规范](../../docs/shared/bot-bridge-extension.md)和[兼容规则](../../docs/shared/compatibility.md)为准。
 
 - 平台控制支持公网 HTTPS origin，业务 binding 继续校验 Tailnet endpoint；保留主机身份并重启可上报新的 Tailnet 地址。
 

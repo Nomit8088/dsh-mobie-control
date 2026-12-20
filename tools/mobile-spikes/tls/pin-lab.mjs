@@ -40,7 +40,7 @@ const args = process.argv.slice(2);
 const hostFlag = args.indexOf('--tailnet-host');
 const HOST = resolveTailnetHost(hostFlag < 0 ? process.env.CETUS_TAILNET_HOST : args[hostFlag + 1]);
 const DEVICE_IDENTITY_FRAME =
-  '{"t":"hello","v":"mobile/v2","nonce":"lab-nonce","hostId":"h_lab","deviceId":"d_lab","bindingId":"b_lab","authEpoch":1,"proof":{"alg":"Ed25519","sig":"lab"}}';
+  '{"t":"hello","v":"mobile/v3","nonce":"lab-nonce","hostId":"h_lab","deviceId":"d_lab","bindingId":"b_lab","authEpoch":1,"proof":{"alg":"Ed25519","sig":"lab"}}';
 
 /** base64url(sha256(SPKI DER)) — the canonical value in QR `fp` (protocol §3.2.1). */
 function spkiPinFromCertDer(rawDer) {
@@ -229,7 +229,7 @@ async function main() {
   const counters = { httpRequests: 0, wsUpgrades: 0, wsFrames: 0 };
   const server = https.createServer({ cert: pems.cert, key: pems.private, minVersion: 'TLSv1.2' }, (req, res) => {
     counters.httpRequests += 1;
-    if (req.method === 'POST' && req.url === '/mobile/v2/pair/claim') {
+    if (req.method === 'POST' && req.url === '/mobile/v3/pair/claim') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end('{"ok":true,"lab":"pair-claim"}');
       return;
@@ -266,7 +266,7 @@ async function main() {
       httpsInfo = pinned.info;
       const response = await rawHttpsRequest(pinned.socket, {
         method: 'POST',
-        pathName: '/mobile/v2/pair/claim',
+    pathName: '/mobile/v3/pair/claim',
         body: DEVICE_IDENTITY_FRAME,
       });
       record('https.correctPin', response.status === 200, { status: response.status, tls: pinned.info });

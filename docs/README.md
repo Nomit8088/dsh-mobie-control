@@ -20,6 +20,9 @@
 - [安全与权限](shared/security.md)覆盖身份、传输、手机能力、文件和更新的信任边界。
 - [兼容与依赖](shared/compatibility.md)覆盖升级要求和可选能力。
 - [宿主实现事实](shared/implementation-facts.md)覆盖 Bridge 依赖的带版本 DSH 行为。
+- [Bot–Bridge–DSH 接入规范](shared/bot-bridge-extension.md)是新增 DSH 能力暴露给 Bot 的统一接入流程、权限、兼容和验收入口。
+- [能力基线审计](shared/bot-bridge-baseline.md)记录当前协议、实现、授权、测试和生命周期语义。
+- [冲突与过时项清单](shared/bot-bridge-conflicts.md)记录本轮扫描发现的历史残留、口径冲突和处理建议。
 - [功能现状与环境依赖](shared/feature-matrix.md)记录当前实现与部署/环境前提。
 
 ## 本机开发环境
