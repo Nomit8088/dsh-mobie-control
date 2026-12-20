@@ -22,6 +22,8 @@ import { fileURLToPath } from 'node:url';
 // Built module; absent before the first build, so the identity check is optional.
 const physical = await import(new URL('../packages/dsh-mobile-bridge/lib/physical-domain.js', import.meta.url))
   .catch(() => null);
+const bridgeVersion = await import(new URL('../packages/dsh-mobile-bridge/lib/host-version.js', import.meta.url))
+  .catch(() => null);
 
 const repoRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const args = Object.fromEntries(process.argv.slice(2).map((a) => {
@@ -103,9 +105,10 @@ if (!runtimeRoot || !isAbsolute(runtimeRoot)) {
     const dsh = JSON.parse(await readFile(join(runtimeRoot, 'package.json'), 'utf8'));
     if (dsh.name !== '@deepseek-ai/dsh') fail(`runtimeRoot package is ${dsh.name}, expected @deepseek-ai/dsh`);
     else {
-      const m = /^0\.2\.(\d+)/.exec(dsh.version);
-      if (!m || Number(m[1]) < 1) fail(`dsh version ${dsh.version} unsupported (need 0.2.x patch >= 1)`);
-      else ok(`dsh ${dsh.version} in supported family`);
+      const expected = bridgeVersion?.supportedDsh;
+      if (typeof expected !== 'string' || dsh.version !== expected) {
+        fail(`dsh version ${dsh.version} unsupported (Bridge requires ${expected ?? '(unknown)'})`);
+      } else ok(`dsh ${dsh.version} matches Bridge supported version`);
     }
     const cordis = JSON.parse(await readFile(join(runtimeRoot, 'node_modules/@deepseek-ai/cordis/package.json'), 'utf8'));
     if (!/^4\./.test(cordis.version)) fail(`cordis ${cordis.version} unsupported (need 4.x)`);
