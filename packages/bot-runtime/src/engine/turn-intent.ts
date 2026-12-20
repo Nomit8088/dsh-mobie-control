@@ -110,7 +110,7 @@ export function turnIntent(text: string, discovery = false): TurnIntent {
   text = text.trim();
   if (/^(?:那|它们)?(?:分别叫什么(?:名字)?|分别是哪些|都叫什么|第[一二三四五六七八九十\d]+个(?:呢|叫什么)?|还有呢|what are their names)[？?。!！\s]*$/iu.test(text)) return "clarify";
   if (!discovery && (advice.test(text) || /润色|翻译|改写这段|只(?:是)?聊聊|只要方案|不要(?:用|查|调)|别(?:查|用|调)/u.test(text))) return "chat";
-  const read = discovery || readRequest.test(text) || /打开|浏览|提取|\bopen\b/iu.test(text);
+  const read = discovery || readRequest.test(text) || /打开|浏览|提取|截图|截屏|下载|\b(?:open|screenshot|download)\b/iu.test(text);
   const write = !discovery && !negated.test(text) && request.test(text);
   if (historyRequest.test(text)) return "external";
   if (progressQuestion.test(text) || (text.includes("任务") && confirmationQuestion.test(text))) return "progress";

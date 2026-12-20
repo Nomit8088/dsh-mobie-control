@@ -141,6 +141,42 @@ test("static and dynamic reads never execute quoted requests or historical write
   }
 });
 
+test("dynamic projection preserves the authorized Computer family and browser actions", () => {
+  const { tools, project } = fixture();
+  for (const name of [
+    "computer_profile", "computer_exec", "computer_observe", "computer_mouse", "computer_keyboard", "computer_app",
+    "computer_browser", "computer_browser_confirm", "browser_open", "browser_extract", "browser_screenshot", "browser_download",
+  ]) tools[`bot_${name}`] = {};
+  tools.bot_web_search = {};
+  tools.bot_read_public_url = {};
+
+  assert.deepEqual(
+    Object.keys(project("检查 Mac 屏幕", scope, true).tools),
+    ["bot_computer_app", "bot_computer_keyboard", "bot_computer_mouse", "bot_computer_observe", "bot_computer_profile"],
+  );
+  assert.deepEqual(
+    Object.keys(project("check screen", scope, true).tools),
+    ["bot_computer_app", "bot_computer_keyboard", "bot_computer_mouse", "bot_computer_observe", "bot_computer_profile"],
+  );
+  assert.deepEqual(
+    Object.keys(project("用浏览器打开网页并截图", scope, true).tools),
+    ["bot_browser_extract", "bot_browser_open", "bot_browser_screenshot"],
+  );
+  assert.deepEqual(
+    Object.keys(project("用浏览器下载这个文件", scope, true).tools),
+    ["bot_browser_download", "bot_browser_extract", "bot_browser_open"],
+  );
+  assert.deepEqual(Object.keys(project("网页截图", scope, true).tools), ["bot_browser_extract", "bot_browser_open", "bot_browser_screenshot"]);
+  assert.deepEqual(Object.keys(project("浏览器下载这个文件", scope, true).tools), ["bot_browser_download", "bot_browser_extract", "bot_browser_open"]);
+  assert.deepEqual(
+    Object.keys(project("用 Mac Chrome 打开网页", scope, true).tools),
+    ["bot_computer_browser", "bot_computer_browser_confirm", "bot_computer_profile"],
+  );
+  assert.deepEqual(Object.keys(project("帮我处理一下", scope, true, "检查 Mac 屏幕").tools), []);
+  assert.deepEqual(Object.keys(project("Mac mini 有几个工作区？", scope, true).tools), ["bot_dsh_read"]);
+  assert.deepEqual(Object.keys(project("查看 DSH 主机", scope, true).tools), ["bot_dsh_read"]);
+});
+
 test("approved connectors still limit CLI commands and Google services by intent", async () => {
   const { tools, project } = fixture();
   const execute = async input => input;

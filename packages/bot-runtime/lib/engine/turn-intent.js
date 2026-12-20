@@ -112,7 +112,7 @@ export function turnIntent(text, discovery = false) {
         return "clarify";
     if (!discovery && (advice.test(text) || /润色|翻译|改写这段|只(?:是)?聊聊|只要方案|不要(?:用|查|调)|别(?:查|用|调)/u.test(text)))
         return "chat";
-    const read = discovery || readRequest.test(text) || /打开|浏览|提取|\bopen\b/iu.test(text);
+    const read = discovery || readRequest.test(text) || /打开|浏览|提取|截图|截屏|下载|\b(?:open|screenshot|download)\b/iu.test(text);
     const write = !discovery && !negated.test(text) && request.test(text);
     if (historyRequest.test(text))
         return "external";

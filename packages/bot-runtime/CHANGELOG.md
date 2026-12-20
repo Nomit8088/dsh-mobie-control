@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 修复 P2 dynamic 回合丢失已授权 Computer、专属 Mac Chrome、浏览器截图和下载工具的问题。动态投影现在按用户明确的桌面或浏览器动作保留对应工具，同时继续排除 DSH 工作区、会话和进度查询的 Computer 工具。
+
 - 补充 [Bot–Bridge–DSH 接入规范](../../docs/shared/bot-bridge-extension.md)，统一 DSH 工具装配、Computer 边界、确认、降级和结果未知处理要求。
 
 - DSH 工作区、会话、进度和未完成任务查询优先使用 Bridge 只读工具。此类查询不再挂载 Mac Computer 工具，避免把结构化工作区读取误路由为桌面检查。
