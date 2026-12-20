@@ -64,7 +64,8 @@ function dshTools(tools: Tools, intent: TurnIntent, text: string, target: Return
     }
     if (schemas.length) out[id] = guarded(tool, schemas.length === 1 ? schemas[0]! : z.union(schemas), `${names.join(", ")}. ${guidance}`);
   }
-  const read = (...actions: string[]) => add("bot_dsh_read", ["list_hosts", ...actions], "Read granted DSH targets only. Respect the user's selection.");
+  const read = (...actions: string[]) => add("bot_dsh_read", ["list_hosts", ...actions],
+    "For DSH workspaces, sessions, progress, or unfinished tasks, use this Bridge read-only tool first. Do not inspect the Mac desktop or use computer tools for those queries. Read granted DSH targets only and respect the user's selection.");
   const resolver = tools.bot_resolve_execution_target;
   const route = requestedRoute(text);
   if (route === 'manual' || (route === 'personal' && !tools.bot_dsh_personal)) return out;

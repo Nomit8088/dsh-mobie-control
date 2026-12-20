@@ -216,7 +216,8 @@ for (const dynamic of [false, true]) test(`T25 forged model calls never probe, e
     ["bot_dsh_read", { hostId }], ["bot_dsh_read", { action: "list_workspaces", hostId: other }],
   ] });
   assert.deepEqual(result.calls[0].tools, ["bot_dsh_read"]);
-  assert.doesNotMatch(JSON.stringify(result.calls[0].definitions), /route|create|inspect|enqueue|list_sessions|send_to_session/);
+  assert.doesNotMatch(JSON.stringify(result.calls[0].definitions.map(definition => definition.inputSchema)), /route|create|inspect|enqueue|list_sessions|send_to_session/);
+  assert.match(JSON.stringify(result.calls[0].definitions), /Bridge read-only tool first/);
   assert.equal(result.terminal.status, "completed", JSON.stringify(result.terminal.error));
   assert.equal(toolOutputs(result.calls.at(-1).prompt).length, 6);
   assert.equal(result.confirmations.length, 0);

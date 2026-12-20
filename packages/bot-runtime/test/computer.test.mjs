@@ -1021,6 +1021,16 @@ describe("M2 Mac mini computer control (config, bridge, isolation, vision loop, 
       "bot_computer_observe",
       "bot_computer_profile",
     ]);
+
+    const workspaceTurn = await adminClient.rpc("bot/turn/send", {
+      requestId: "req_admin_workspace_read",
+      text: "查看 DSH 工作区和未完成任务",
+      modelOverride: "openai/gpt-4.1-vision",
+    });
+    assert.equal(workspaceTurn.ok, true);
+    await adminClient.waitForFrame(f => f.t === "bot/turn/terminal" && f.turnId === workspaceTurn.value.turnId);
+    assert.equal(observedToolsByCall.pop().some(name => name.startsWith("bot_computer_")), false,
+      "Bridge workspace and progress reads MUST NOT mount computer tools");
   });
 
   test("dedicated Chrome routes text interactions and binds one explicit confirmation to the original action", async t => {
