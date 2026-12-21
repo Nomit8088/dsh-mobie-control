@@ -129,11 +129,13 @@ export declare class BotGroupStore {
     }): BotGroupMember[];
     updateGroup(groupId: string, expectedRevision: number, patch: GroupUpdatePatch): BotGroupRecord;
     private setBotMembers;
+    /** Latest persisted sender label for a Bot in this group, used to keep deleted members readable. */
+    getLatestBotSenderName(groupId: string, botId: string): string | undefined;
     /** Account-scoped grant removal can run inside the ledger's operation transaction. */
-    removeBotMemberships(botId: string, accountId: string, now?: number, nodeId?: string): string[];
-    removeDeletedBotMemberships(nodeId: string, botId: string, now?: number): string[];
+    removeBotMemberships(botId: string, accountId: string, now?: number, nodeId?: string, displayAlias?: string): string[];
+    removeDeletedBotMemberships(nodeId: string, botId: string, now?: number, displayAlias?: string): string[];
     /** Call after syncing the complete authoritative grant mirror in the same ledger transaction. */
-    removeUnavailableBotMemberships(nodeId: string, enabledBotIds: readonly string[], now: number): string[];
+    removeUnavailableBotMemberships(nodeId: string, enabledBotIds: readonly string[], now: number, displayNames?: ReadonlyMap<string, string>): string[];
     private removeMemberships;
     deleteGroup(groupId: string, expectedRevision?: number): boolean;
     purgeOwnedSingleAccountGroups(ownerAccountId: string): number;

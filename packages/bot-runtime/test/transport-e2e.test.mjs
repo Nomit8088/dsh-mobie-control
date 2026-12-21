@@ -3158,3 +3158,118 @@ test("group WSS routes approvals to the actual speaker and presents them only in
   assert.equal(fx.runtime.ledger.getTurnById(turnId), null);
   assert.equal(fx.runtime.ledger.getConfirmation(confirmId), null);
 });
+
+test("CET-13: deleting personal Bots keeps history and readable names, and recreated Bots never inherit identity or permissions", async t => {
+  const bot1 = { botId: "personal_del_1", name: "小助手甲" };
+  const bot2 = { botId: "personal_del_2", name: "小助手乙" };
+  const bot3 = { botId: "personal_del_3", name: "小助手丙" };
+  const bot4 = { botId: "personal_keep_4", name: "观察员丁" };
+  const recreatedSame = { botId: "personal_re_same", name: "小助手甲" };
+  const recreatedDiff = { botId: "personal_re_diff", name: "全新助手戊" };
+  let replyCount = 0;
+  const fx = createE2eHarness(async controller => {
+    const id = `cet13-${++replyCount}`;
+    controller.enqueue({ type: "stream-start", warnings: [] });
+    controller.enqueue({ type: "text-start", id });
+    controller.enqueue({ type: "text-delta", id, delta: `第 ${replyCount} 条回复` });
+    finishGroupModel(controller, id);
+  }, { moreBots: [bot1, bot2, bot3, bot4, recreatedSame, recreatedDiff] });
+  t.after(() => fx.cleanup());
+  const { url } = await fx.runtime.start();
+
+  // `moreBots` are already seeded in `personal_bot_definitions` at revision 1 by the E2E harness.
+  const deletePersonal = (bot, revision) => {
+    const op = `op_cet13_${bot.botId}_r${revision}`;
+    const command = {
+      schemaVersion: 1, operationId: op, botId: bot.botId, platformId: fx.runtime.config.platformId, nodeId: fx.runtime.config.nodeId,
+      ownerAccountId: fx.accountId, revision, change: { type: "delete" },
+    };
+    return fx.runtime.ledger.beginPersonalOperation(command, createHash("sha256").update(JSON.stringify(command)).digest("hex"));
+  };
+
+  // Case 3 (control): group with bot1, bot2, bot3, bot4 — delete 1..3, keep bot4 active.
+  const c4 = await groupConnect(t, url, fx.makeAppClient(bot4));
+  const grpWithFourth = (await groupRpc(c4, "bot/group/create", { title: "保留第四只", botIds: [bot1.botId, bot2.botId, bot3.botId, bot4.botId] })).group.groupId;
+  const sentControl = await groupRpc(c4, "bot/group/turn/send", { groupId: grpWithFourth, requestId: "req_cet13_ctrl",
+    text: "请回复", mentions: [bot1.botId, bot4.botId] });
+  await c4.waitForFrame(groupChainTerminal(sentControl.chainId));
+
+  // Case 1 & 2: group with only bot1, bot2, bot3 — delete all three!
+  const c1 = await groupConnect(t, url, fx.makeAppClient(bot1));
+  const grpAllDeleted = (await groupRpc(c1, "bot/group/create", { title: "全删对照群", botIds: [bot1.botId, bot2.botId, bot3.botId] })).group.groupId;
+  const sentAll = await groupRpc(c1, "bot/group/turn/send", { groupId: grpAllDeleted, requestId: "req_cet13_all",
+    text: "删除前留痕", mentions: [bot1.botId, bot2.botId] });
+  await c1.waitForFrame(groupChainTerminal(sentAll.chainId));
+  c1.close();
+
+  // Delete bot1, bot2, bot3 (mimicking real personal Bot deletion clearing display_name & revoking grants).
+  for (const bot of [bot1, bot2, bot3]) {
+    const del = deletePersonal(bot, 2);
+    assert.ok(del);
+    fx.runtime.ledger.finishPersonalOperation({
+      operationId: del.operationId, botId: bot.botId, revision: 2, status: "applied", descriptor: null, error: null,
+    });
+  }
+  const current = fx.runtime.admission.loadFreshPolicy().policy;
+  const removedIds = new Set([bot1.botId, bot2.botId, bot3.botId]);
+  fx.runtime.admission.applySignedPolicy(fx.makePolicy({
+    grants: current.grants.map(grant => removedIds.has(grant.botId) ? { ...grant, status: "revoked", grantEpoch: 2 } : grant),
+  }));
+  await fx.runtime.server.enforcePolicyNow();
+
+  // Verify Case 3: keeping 4th Bot keeps group accessible, history intact, bot1..3 removed with readable names.
+  const ctrlDetail = await groupRpc(c4, "bot/group/get", { groupId: grpWithFourth });
+  assert.equal(ctrlDetail.group.groupId, grpWithFourth);
+  assert.equal(ctrlDetail.members.find(m => m.botId === bot4.botId)?.status, "active");
+  assert.equal(ctrlDetail.members.find(m => m.botId === bot4.botId)?.ready, true);
+  for (const bot of [bot1, bot2, bot3]) {
+    const view = ctrlDetail.members.find(m => m.botId === bot.botId);
+    assert.equal(view?.status, "removed");
+    assert.equal(view?.ready, false);
+    assert.equal(view?.displayName, bot.name, `deleted ${bot.botId} must not expose raw internal ID`);
+    assert.doesNotMatch(view?.displayName ?? "", /^personal_/);
+  }
+  const ctrlHistory = await groupRpc(c4, "bot/group/history", { groupId: grpWithFourth });
+  assert.deepEqual(ctrlHistory.items.filter(m => m.senderKind === "bot").map(m => m.senderName), [bot1.name, bot4.name]);
+
+  // Verify Case 1: reconnect with same-name recreated Bot (new botId) — same groupId & history, NO membership/permission!
+  const cSame = await groupConnect(t, url, fx.makeAppClient(recreatedSame));
+  const sameList = (await groupRpc(cSame, "bot/group/list")).items;
+  const sameSummary = sameList.find(item => item.group.groupId === grpAllDeleted);
+  assert.ok(sameSummary, "preserved personal group is visible once the node regains an anchor Bot");
+  assert.equal(sameSummary.members.some(m => m.botId === recreatedSame.botId), false, "same-name new Bot must NOT inherit membership");
+  for (const bot of [bot1, bot2, bot3]) {
+    const view = sameSummary.members.find(m => m.botId === bot.botId);
+    assert.equal(view?.status, "removed");
+    assert.equal(view?.ready, false);
+    assert.equal(view?.displayName, bot.name);
+    assert.doesNotMatch(view?.displayName ?? "", /^personal_/);
+  }
+  const sameHistory = await groupRpc(cSame, "bot/group/history", { groupId: grpAllDeleted });
+  assert.deepEqual(sameHistory.items.filter(m => m.senderKind === "bot").map(m => m.senderName), [bot1.name, bot2.name]);
+  // Mentioning the same-name new Bot does NOT let it speak before explicit addition.
+  const deniedMention = await groupRpc(cSame, "bot/group/turn/send", {
+    groupId: grpAllDeleted, requestId: "req_cet13_same_mention", text: "@小助手甲 回复我", mentions: [recreatedSame.botId],
+  });
+  const sameTerm = await cSame.waitForFrame(groupChainTerminal(deniedMention.chainId));
+  assert.equal(sameTerm.status, "failed");
+  assert.equal(sameTerm.error?.code, "group/member-invalid");
+
+  // Verify Case 2: reconnect with different-name recreated Bot — identical groupId & history, NO membership/permission!
+  const cDiff = await groupConnect(t, url, fx.makeAppClient(recreatedDiff));
+  const diffList = (await groupRpc(cDiff, "bot/group/list")).items;
+  const diffSummary = diffList.find(item => item.group.groupId === grpAllDeleted);
+  assert.ok(diffSummary);
+  assert.equal(diffSummary.members.some(m => m.botId === recreatedDiff.botId), false, "different-name new Bot must NOT inherit membership");
+  const diffHistory = await groupRpc(cDiff, "bot/group/history", { groupId: grpAllDeleted });
+  assert.deepEqual(diffHistory.items.filter(m => m.senderKind === "bot").map(m => m.senderName), [bot1.name, bot2.name]);
+  // Explicit join grants permission.
+  const joined = await groupRpc(cDiff, "bot/group/update", {
+    groupId: grpAllDeleted, expectedRevision: diffSummary.group.revision, botIds: [recreatedSame.botId, recreatedDiff.botId],
+  });
+  assert.deepEqual(joined.members.filter(m => m.status === "active").map(m => m.botId), [recreatedSame.botId, recreatedDiff.botId]);
+  const afterJoin = await groupRpc(cDiff, "bot/group/turn/send", {
+    groupId: grpAllDeleted, requestId: "req_cet13_after_join", text: "加入后回复", mentions: [recreatedDiff.botId],
+  });
+  assert.equal((await cDiff.waitForFrame(groupChainTerminal(afterJoin.chainId))).status, "completed");
+});

@@ -340,7 +340,9 @@ function GroupSettingsForm({ groupController, scope, active, latest, members, on
   const needsReload = conflict || (advanced && dirty);
   const online = active.state === "online" && !!active.limits;
   const canEdit = online && !busy && !advanced && !conflict;
-  const choices = [...members.values(), ...draft.botIds.filter(id => !members.has(id)).map(id => ({ botId: id, displayName: id, available: false }))];
+  const choices = [...members.values(), ...draft.botIds.filter(id => !members.has(id)).map(id => ({
+    botId: id, displayName: active.summary?.members.find(member => member.botId === id)?.displayName ?? "已移除 Bot", available: false,
+  }))];
   const invalidMembers = changes.botIds !== undefined && (changes.botIds.length < BOT_GROUP_MIN_BOTS || changes.botIds.length > maxBots
     || changes.botIds.some(id => !members.get(id)?.available));
   const invalidReplies = changes.maxChainReplies !== undefined && changes.maxChainReplies > maxReplies;

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 修复个人群 Bot 删除或退权后 `groupSummary` 成员显示名回退为内部 `botId` 的问题（CET-13）：移除成员时保留最后已知显示名到 `display_alias`（或回退至该群最新消息的 `sender_name`），`groupSummary` 缺失时兜底显示「已删除 Bot」，重新显式加入时清理旧别名；历史消息署名保持可读，新建同名/异名 Bot 不会继承旧成员身份或权限。
+
 - Timeline observer 与 DSH dialer 现在只接受已登记的 session/tree projection 坐标，严格核对 task、attempt、sourceRef、binding、summary session/tree，失败保持 `unknown` 或 `revoked`，不自动重发写请求。Timeline capability scope 绑定 lease、Bot/space/thread、host grant、auth epoch 和 Gateway policy revision。
 - 生产 Runtime 默认把 `BotLedger` 的 Timeline projection registry 接入 DSH dispatch。集成方在创建或恢复 task attempt 时调用 `registerTimelineProjection`，读取路径按完整 binding 坐标查询，仍可注入更严格的外部 verifier。
 

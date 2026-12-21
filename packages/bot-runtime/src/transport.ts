@@ -1426,7 +1426,11 @@ export class BotWssServer {
         const bot = this.#admission.getBotConfig(member.memberId);
         const owned = bot?.ownerAccountId === group.ownerAccountId ? bot : undefined;
         const avatar = owned?.avatar;
-        return { botId: member.memberId, displayName: member.displayAlias ?? owned?.displayName ?? member.memberId,
+        const historyName = owned?.displayName?.trim() || member.displayAlias?.trim()
+          ? undefined
+          : this.#ledger.groups.getLatestBotSenderName(group.groupId, member.memberId);
+        const displayName = owned?.displayName?.trim() || member.displayAlias?.trim() || historyName || "已删除 Bot";
+        return { botId: member.memberId, displayName,
           ...(isBotPersonalAvatar(avatar) ? { avatar } : {}), status: member.status,
           ready: member.status === "active" && (group.visibilityMode === "multi_account"
              ? owned !== undefined : !!this.#admission.resolveGroupSpeaker(session, member.memberId)) };

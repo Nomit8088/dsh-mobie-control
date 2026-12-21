@@ -1013,7 +1013,7 @@ export class BotLedger {
           instructions = CASE WHEN excluded.deleted = 1 THEN '' ELSE personal_bot_definitions.instructions END
       `).run(botId, platformId, nodeId, ownerAccountId, operationId, revision,
         change.type === "upsert" ? change.displayName : "", change.type === "upsert" ? change.avatar : null, deleted ? 1 : 0);
-      if (deleted) this.groups.removeDeletedBotMemberships(nodeId, botId);
+      if (deleted) this.groups.removeDeletedBotMemberships(nodeId, botId, undefined, current?.displayName);
       return this.getPersonalBotDefinition(botId);
     });
   }
@@ -1361,7 +1361,17 @@ export class BotLedger {
         }
       }
 
-      this.groups.removeUnavailableBotMemberships(payload.nodeId, payload.bots.filter(bot => bot.status === "enabled").map(bot => bot.botId), now);
+      const knownNames = new Map<string, string>();
+      const personalRows = this.#db
+        .prepare("SELECT bot_id, display_name FROM personal_bot_definitions WHERE node_id = ? AND trim(display_name) <> ''")
+        .all(payload.nodeId) as Array<{ bot_id: string; display_name: string }>;
+      for (const row of personalRows) knownNames.set(row.bot_id, row.display_name);
+      this.groups.removeUnavailableBotMemberships(
+        payload.nodeId,
+        payload.bots.filter(bot => bot.status === "enabled").map(bot => bot.botId),
+        now,
+        knownNames,
+      );
       if (payload.sharedGroups !== undefined) this.groups.applySharedGroups(payload.nodeId, payload.sharedGroups, now);
 
       // Synchronize login revocations carried in snapshot and prune expired entries
@@ -2109,8 +2119,9 @@ export class BotLedger {
   }
 
   private removeUserGroupMemberships(botId: string, accountId: string, now: number): void {
-    const nodeId = this.getPersonalBotDefinition(botId)?.nodeId ?? this.getSignedPolicy()?.payload.nodeId;
-    this.groups.removeBotMemberships(botId, accountId, now, nodeId);
+    const personal = this.getPersonalBotDefinition(botId);
+    const nodeId = personal?.nodeId ?? this.getSignedPolicy()?.payload.nodeId;
+    this.groups.removeBotMemberships(botId, accountId, now, nodeId, personal?.displayName);
   }
 
   getGrantStatus(botId: string, accountId: string): { status: BotGrantStatus; grantEpoch: number } | null {

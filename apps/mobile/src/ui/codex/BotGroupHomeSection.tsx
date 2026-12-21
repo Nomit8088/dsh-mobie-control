@@ -26,8 +26,9 @@ const MENU_ACTION = [{ name: "longpress", label: "打开群聊操作菜单" }] a
 function groupPreview(entry: HomeGroupEntry): string {
   if (entry.kind === "shared") return `${entry.shared.members.length} 位成员 · ${entry.members.length} 位 Bot`;
   const latest = entry.summary.latestMessage;
-  return latest ? `${latest.senderName} · ${extractBotPreviewText(latest.text) || "消息"}`
-    : `${entry.members.filter(member => member.status === "active").length} 位 Bot`;
+  if (latest) return `${latest.senderName} · ${extractBotPreviewText(latest.text) || "消息"}`;
+  const count = entry.members.filter(member => member.status === "active").length;
+  return count > 0 ? `${count} 位 Bot` : "暂无可用 Bot";
 }
 
 /**

@@ -170,6 +170,12 @@ function anchorWasRevoked(reason: BotAccessRevokedReason): boolean {
   return reason !== "lease_expired" && reason !== "policy_expired" && reason !== "time_untrusted";
 }
 
+function nodeWideRevocation(reason: BotAccessRevokedReason | undefined): boolean {
+  return reason === "account_disabled" || reason === "registration_revoked" || reason === "login_revoked" || reason === "node_revoked";
+}
+
+const NO_ANCHOR_OFFLINE_MESSAGE = "暂无可连接的同节点 Bot，原群聊历史仍保留在节点上。添加或启用同节点 Bot 后可重新连接查看（新 Bot 不会自动加入该群）。";
+
 function sameTarget(a: BotGroupTarget | undefined | null, b: BotGroupTarget): boolean {
   return a?.nodeId === b.nodeId && a.groupId === b.groupId && a.shared === b.shared;
 }
@@ -319,6 +325,22 @@ export class BotGroupStore {
     else this.stopDiscovery();
   }
 
+  private hasDeletedPersonalBot(nodeId: string): boolean {
+    return this.personal.some(bot => bot.nodeId === nodeId
+      && (bot.state === "deleting" || bot.state === "deleted" || bot.state === "disabled"));
+  }
+
+  private markRetainedSummary(nodeId: string, summary: BotGroupSummary): BotGroupSummary {
+    const members = summary.members.map(member => {
+      const personal = this.personal.find(bot => bot.nodeId === nodeId && bot.botId === member.botId);
+      if (!personal || personal.state === "deleting" || personal.state === "deleted") {
+        return { ...member, status: "removed" as const, ready: false };
+      }
+      return { ...member, ready: personal.state === "ready" && member.status === "active" };
+    });
+    return { ...summary, running: false, members };
+  }
+
   syncDirectory(directory: readonly AppBotDirectoryItem[], personal: readonly BotPersonalItem[]): void {
     if (!this.registration || !this.ownerKey || (this.directory === directory && this.personal === personal)) return;
     const previousDirectory = this.grantDirectory();
@@ -328,32 +350,52 @@ export class BotGroupStore {
     const grants = this.grantDirectory();
     const anchors = this.anchors();
     const currentKeys = new Set(anchors.map(item => `${item.nodeId}:${item.botId}:${item.grantEpoch}`));
-    for (const nodeId of this.checkedNodes.keys()) {
+    const retainedNodes = new Set<string>();
+    for (const nodeId of [...this.checkedNodes.keys()]) {
       if (anchors.some(anchor => anchor.nodeId === nodeId)) continue;
       this.checkedNodes.delete(nodeId);
       this.options.cache.reconcileNodeGroups(nodeId, new Set());
+      const keepInMemory = this.hasDeletedPersonalBot(nodeId);
+      if (keepInMemory) retainedNodes.add(nodeId);
       for (const [key, summary] of this.summaries) {
-        if (summary.group.nodeId === nodeId) this.summaries.delete(key);
+        if (summary.group.nodeId !== nodeId) continue;
+        if (keepInMemory) this.summaries.set(key, this.markRetainedSummary(nodeId, summary));
+        else this.summaries.delete(key);
       }
     }
-    for (const summary of this.summaries.values()) {
+    for (const summary of [...this.summaries.values()]) {
+      if (retainedNodes.has(summary.group.nodeId)) continue;
+      const nodeHasAnchor = anchors.some(anchor => anchor.nodeId === summary.group.nodeId);
+      if (!nodeHasAnchor && this.hasDeletedPersonalBot(summary.group.nodeId)) {
+        retainedNodes.add(summary.group.nodeId);
+        this.summaries.set(groupKey(summary.group), this.markRetainedSummary(summary.group.nodeId, summary));
+        continue;
+      }
       const previous = groupMemberGrants(summary, previousDirectory);
       const current = groupMemberGrants(summary, grants);
       if (previous && !sameGroupGrants(previous, current)) this.invalidateGroup(summary.group, "configuration");
     }
     const route = this.route;
-    if (route?.cachedPreview && !this.options.cache.getGroups().some(entry => sameTarget(entry.summary.group, route))) {
+    if (route && !route.shared && retainedNodes.has(route.nodeId)) {
+      const retainedSummary = this.summaries.get(groupKey(route)) ?? this.snapshot.active?.summary ?? null;
+      this.closeRouteSocket(route);
+      this.updateActive({ ...(retainedSummary ? { summary: retainedSummary } : {}) });
+      this.markOffline(NO_ANCHOR_OFFLINE_MESSAGE);
+    } else if (route?.cachedPreview && !this.options.cache.getGroups().some(entry => sameTarget(entry.summary.group, route))) {
       route.cachedPreview = false;
       this.updateActive({ contentGeneration: ++route.revision, summary: null, messages: [] });
     }
-    if (route && !route.shared && previousAnchors.some(anchor => anchor.nodeId === route.nodeId) && !anchors.some(anchor => anchor.nodeId === route.nodeId)) {
+    if (route && !route.shared && !retainedNodes.has(route.nodeId)
+      && previousAnchors.some(anchor => anchor.nodeId === route.nodeId)
+      && !anchors.some(anchor => anchor.nodeId === route.nodeId)) {
       this.unavailable(route, new BotError("group/forbidden"));
-    } else if (route?.anchor && !route.shared && !currentKeys.has(`${route.anchor.nodeId}:${route.anchor.botId}:${route.anchor.grantEpoch}`)) {
+    } else if (route?.anchor && !route.shared && !retainedNodes.has(route.nodeId)
+      && !currentKeys.has(`${route.anchor.nodeId}:${route.anchor.botId}:${route.anchor.grantEpoch}`)) {
       this.closeRouteSocket(route);
       this.updateActive({ contentGeneration: ++route.revision });
       this.markOffline("Bot 授权已变更，正在核对群聊。");
       if (this.foreground) void this.dialRoute(route);
-    } else if (route && !route.conn && !route.abort && this.snapshot.active?.state !== "unavailable" && this.foreground) {
+    } else if (route && !route.conn && !route.abort && this.snapshot.active?.state !== "unavailable" && this.foreground && !retainedNodes.has(route.nodeId)) {
       void this.dialRoute(route);
     }
     this.publishHome();
@@ -370,20 +412,34 @@ export class BotGroupStore {
     const item = this.directory.find(entry => entry.nodeId === nodeId && entry.bot.botId === botId);
     if (item) this.blockedAnchors.set(`${nodeId}:${botId}`, item.grantEpoch);
     this.options.cache.retireBot(nodeId, botId);
-    for (const summary of this.summaries.values()) {
-      if (summary.group.nodeId === nodeId && summary.members.some(member => member.botId === botId && member.status === "active")) {
-        this.invalidateGroup(summary.group, "configuration");
-      }
-    }
+    const hardRevoke = nodeWideRevocation(reason);
     const nodeHasAnchor = this.anchors().some(anchor => anchor.nodeId === nodeId);
-    if (!nodeHasAnchor) {
+    const retainOnEmpty = !hardRevoke && !nodeHasAnchor && this.hasDeletedPersonalBot(nodeId);
+    if (nodeHasAnchor) {
+      for (const summary of this.summaries.values()) {
+        if (summary.group.nodeId === nodeId && summary.members.some(member => member.botId === botId && member.status === "active")) {
+          this.invalidateGroup(summary.group, "configuration");
+        }
+      }
+    } else {
       this.checkedNodes.delete(nodeId);
       this.options.cache.reconcileNodeGroups(nodeId, new Set());
-      for (const [key, summary] of this.summaries) if (summary.group.nodeId === nodeId) this.summaries.delete(key);
+      for (const [key, summary] of this.summaries) {
+        if (summary.group.nodeId !== nodeId) continue;
+        if (retainOnEmpty) this.summaries.set(key, this.markRetainedSummary(nodeId, summary));
+        else this.summaries.delete(key);
+      }
     }
     const route = this.route;
     if (route?.nodeId === nodeId && !route.shared && !nodeHasAnchor) {
-      this.unavailable(route, new BotError("group/forbidden"));
+      if (retainOnEmpty) {
+        this.closeRouteSocket(route);
+        const retainedSummary = this.summaries.get(groupKey(route)) ?? this.snapshot.active?.summary ?? null;
+        this.updateActive({ ...(retainedSummary ? { summary: retainedSummary } : {}) });
+        this.markOffline(NO_ANCHOR_OFFLINE_MESSAGE);
+      } else {
+        this.unavailable(route, new BotError("group/forbidden"));
+      }
     } else if (!route?.shared && route?.anchor?.nodeId === nodeId && route.anchor.botId === botId) {
       this.closeRouteSocket(route);
       this.updateActive({ contentGeneration: ++route.revision });
@@ -785,7 +841,7 @@ export class BotGroupStore {
     const anchor = route.shared ? null : this.anchors().find(item => item.nodeId === route.nodeId);
     const shared = route.shared ? this.sharedGroups.get(route.groupId) : undefined;
     if (!anchor && !shared) {
-      this.markOffline("暂时没有可连接的同节点 Bot。");
+      this.markOffline(route.shared ? "暂时没有可连接的同节点 Bot。" : NO_ANCHOR_OFFLINE_MESSAGE);
       return;
     }
     if (route.timer) clearTimeout(route.timer);
@@ -985,7 +1041,9 @@ export class BotGroupStore {
     const context = conn.context;
     if (route.shared || !anchor || context.botId !== anchor.botId) return { anchorBot: null, attachmentPolicy: null, memoryEnabled: false };
     const caps = context.negotiatedCaps;
-    const displayName = this.personal.find(bot => bot.nodeId === anchor.nodeId && bot.botId === anchor.botId)?.displayName ?? anchor.botId;
+    const displayName = this.personal.find(bot => bot.nodeId === anchor.nodeId && bot.botId === anchor.botId)?.displayName
+      || this.directory.find(item => item.nodeId === anchor.nodeId && item.bot.botId === anchor.botId)?.bot.displayName
+      || "当前 Bot";
     const mimeTypes = caps.includes(BOT_CAP_ATTACHMENTS) && caps.includes(BOT_CAP_CHAT_FEATURES) ? context.chatFeatures?.attachmentMimeTypes ?? [] : [];
     return {
       anchorBot: { botId: anchor.botId, displayName },
