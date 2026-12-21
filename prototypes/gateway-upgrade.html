@@ -170,31 +170,7 @@
     .fact span { color: var(--muted); }
     .fact strong { text-align: right; font-weight: 600; max-width: 65%; }
     .fact strong code { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
-    .timeline { display: grid; gap: 0; }
-    .step { display: grid; grid-template-columns: 21px minmax(0, 1fr); gap: 9px; min-height: 43px; position: relative; }
-    .step:not(:last-child)::before { content: ""; position: absolute; left: 9px; top: 20px; bottom: -2px; width: 1px; background: var(--line-strong); }
-    .step-mark { width: 19px; height: 19px; border: 1px solid var(--line-strong); background: white; border-radius: 50%; display: grid; place-items: center; z-index: 1; color: var(--muted); font-size: 10px; }
-    .step.done .step-mark { color: white; border-color: var(--ok); background: var(--ok); }
-    .step.active .step-mark { color: var(--accent); border-color: var(--accent); box-shadow: 0 0 0 3px rgba(11,110,114,.1); }
-    .step-title { font-size: 11px; font-weight: 700; line-height: 19px; }
-    .step-copy { color: var(--muted); font-size: 10px; line-height: 1.45; }
-    .step.active .step-title { color: var(--accent-dark); }
-    .execution-card { margin-top: 13px; padding: 11px; background: #fafafa; border: 1px dashed var(--line-strong); border-radius: 9px; }
-    .execution-card strong { display: block; font-size: 11px; }
-    .execution-card p { margin: 5px 0 0; color: var(--secondary); font-size: 10px; line-height: 1.5; }
-
-    .modal-backdrop { position: fixed; inset: 0; background: rgba(24,24,27,.4); display: none; place-items: center; padding: 20px; z-index: 10; }
-    .modal-backdrop.open { display: grid; }
-    .modal { width: min(560px, 100%); background: white; border-radius: 15px; box-shadow: var(--shadow); overflow: hidden; }
-    .modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 19px 20px 15px; border-bottom: 1px solid var(--line); }
-    .modal-head h2 { margin: 0; font-size: 17px; }
-    .modal-head p { margin: 5px 0 0; color: var(--muted); font-size: 11px; }
-    .modal-body { padding: 18px 20px; display: grid; gap: 16px; }
-    .modal-note { padding: 11px 12px; border-radius: 9px; color: #6b4c00; background: var(--warn-soft); font-size: 11px; line-height: 1.55; }
-    .check-list { display: grid; gap: 8px; }
-    .check-row { display: flex; align-items: center; gap: 8px; font-size: 11px; }
-    .check-row i { width: 16px; height: 16px; border-radius: 50%; background: var(--ok-soft); color: var(--ok); display: grid; place-items: center; font-style: normal; font-size: 10px; }
-    .modal-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 14px 20px; border-top: 1px solid var(--line); background: var(--surface-soft); }
+    .component[hidden] { display: none; }
 
     @media (max-width: 980px) {
       .app { grid-template-columns: 70px minmax(0, 1fr); }
@@ -242,7 +218,8 @@
         </div>
         <div class="nav-group" style="margin-top: 20px">
           <div class="nav-title">系统运维</div>
-          <a class="nav-item active" href="#"><span class="nav-icon">◇</span><span>版本管理</span></a>
+          <a class="nav-item" href="#"><span class="nav-icon">◇</span><span>版本管理</span></a>
+          <a class="nav-item active" href="#"><span class="nav-icon">▣</span><span>升级中心</span></a>
           <a class="nav-item" href="#"><span class="nav-icon">≡</span><span>操作与审计</span></a>
           <a class="nav-item" href="#"><span class="nav-icon">⌁</span><span>签名与信任</span></a>
         </div>
@@ -255,145 +232,84 @@
     <main class="main">
       <header class="topbar">
         <div class="breadcrumbs"><span>系统运维</span><span>/</span><strong>升级中心</strong></div>
-        <div class="top-actions"><button class="icon-button" title="刷新版本状态" onclick="refreshPage()">↻</button><button class="icon-button" title="通知">♧</button></div>
+        <div class="top-actions">只读示例</div>
       </header>
 
       <section class="content">
         <div class="page-heading">
-          <div><div class="eyebrow">Release operations</div><h1>升级中心</h1><p class="lead">集中查看 App、Gateway、Bot Runtime 与 Bridge 的运行版本，并从各自已有的执行入口发起升级。</p></div>
-          <div class="updated">最近同步 · 2026-12-20 13:06 CST</div>
+          <div><div class="eyebrow">版本管理</div><h1>升级中心</h1><p class="lead">查看 App 更新源、实例兼容性和 Gateway 信任健康。</p></div>
+          <div class="updated">示例数据 · 不连接实际服务</div>
         </div>
 
         <div class="metrics">
           <div class="metric"><div class="metric-label">已纳管组件</div><div class="metric-value">4 <span class="metric-note">个产品</span></div></div>
-          <div class="metric"><div class="metric-label">可升级实例</div><div class="metric-value">2 <span class="metric-note warn">需处理</span></div></div>
-          <div class="metric"><div class="metric-label">正在执行</div><div class="metric-value" id="running-count">0 <span class="metric-note">个操作</span></div></div>
-          <div class="metric"><div class="metric-label">版本健康度</div><div class="metric-value">75% <span class="metric-note ok">3 / 4</span></div></div>
+          <div class="metric"><div class="metric-label">存在新版本</div><div class="metric-value">2 <span class="metric-note">个实例</span></div></div>
+          <div class="metric"><div class="metric-label">忙碌实例</div><div class="metric-value">1 <span class="metric-note warn">个节点</span></div></div>
+          <div class="metric"><div class="metric-label">App 版本落后</div><div class="metric-value">3 <span class="metric-note">台设备</span></div></div>
         </div>
 
         <div class="notice">
           <div class="notice-mark">i</div>
-          <div><strong>升级会复用现有执行入口</strong><p>Bridge 交给 DSH 插件管理器，Bot 交给现有 Docker Compose，Gateway 交给现有 systemd / Compose。页面只记录签名操作，只有重新上线并完成版本核对后才显示“升级成功”。</p></div>
+          <div><strong>兼容性预检仅供参考</strong><p>元数据匹配不代表实例具备执行能力。App 发布与撤回沿用发布目录，更新源对账不代表设备已安装。</p></div>
         </div>
 
         <div class="workspace">
           <section class="panel">
-            <div class="panel-head"><div><h2>组件版本</h2><p>选择实例查看兼容性、来源和升级动作</p></div><button class="button button-small" onclick="refreshPage()">重新同步</button></div>
+            <div class="panel-head"><div><h2>组件版本</h2><p>选择组件查看状态和检查依据</p></div></div>
             <div class="panel-body">
-              <div class="filters"><button class="filter active" data-filter="all" onclick="filterRows('all', this)">全部</button><button class="filter" data-filter="upgrade" onclick="filterRows('upgrade', this)">有可用升级</button><button class="filter" data-filter="online" onclick="filterRows('online', this)">在线</button></div>
+              <div class="filters"><button class="filter active" data-filter="all">全部</button><button class="filter" data-filter="candidate">有新版本</button><button class="filter" data-filter="busy">忙碌</button></div>
               <div class="component-list" id="component-list">
-                <button class="component selected" data-id="gateway" data-status="upgrade online" onclick="selectComponent('gateway', this)">
-                  <div><div class="component-top"><span class="component-name">Gateway 主服务</span><span class="pill pill-warn"><i class="pill-dot"></i>可升级</span></div><div class="component-meta"><span>生产控制面</span><span>·</span><code>gateway-prod-01</code></div><div class="version-flow"><span class="version-old">0.1.0</span><span class="arrow">→</span><span class="version-new">0.2.0</span></div></div>
-                  <div class="component-side"><span class="pill pill-ok"><i class="pill-dot"></i>在线</span><span class="executor">systemd / Compose</span></div>
+                <button class="component selected" data-id="gateway" data-status="readonly">
+                  <div><div class="component-top"><span class="component-name">Gateway 主服务</span><span class="pill pill-neutral">永久只读</span></div><div class="version-flow">0.2.0</div></div>
+                  <div class="component-side"><span class="pill pill-ok">信任健康</span><code>/healthz/trust</code></div>
                 </button>
-                <button class="component" data-id="bot" data-status="upgrade online" onclick="selectComponent('bot', this)">
-                  <div><div class="component-top"><span class="component-name">Bot Runtime · Mac mini</span><span class="pill pill-warn"><i class="pill-dot"></i>可升级</span></div><div class="component-meta"><span>个人 Bot 节点</span><span>·</span><code>bot_mac_mini</code></div><div class="version-flow"><span class="version-old">0.1.0</span><span class="arrow">→</span><span class="version-new">0.1.2</span></div></div>
-                  <div class="component-side"><span class="pill pill-ok"><i class="pill-dot"></i>在线</span><span class="executor">Docker Compose</span></div>
+                <button class="component" data-id="bot" data-status="candidate busy">
+                  <div><div class="component-top"><span class="component-name">Bot Runtime · Mac mini</span><span class="pill pill-warn">忙碌</span></div><div class="component-meta"><code>bot_mac_mini</code></div><div class="version-flow"><span class="version-old">0.1.0</span><span class="arrow">→</span><span class="version-new">0.1.2</span></div></div>
+                  <div class="component-side"><span class="pill pill-ok">在线</span><span class="executor">有活跃回合</span></div>
                 </button>
-                <button class="component" data-id="bridge" data-status="online" onclick="selectComponent('bridge', this)">
-                  <div><div class="component-top"><span class="component-name">Bridge · Mac mini</span><span class="pill pill-blue"><i class="pill-dot"></i>已满足</span></div><div class="component-meta"><span>DSH 工作台插件</span><span>·</span><code>host_7d2c…a91e</code></div><div class="version-flow"><span class="version-old">0.2.0</span><span class="arrow">→</span><span class="version-new">0.3.0</span></div></div>
-                  <div class="component-side"><span class="pill pill-ok"><i class="pill-dot"></i>在线</span><span class="executor">DSH pluginManager</span></div>
+                <button class="component" data-id="bridge" data-status="candidate">
+                  <div><div class="component-top"><span class="component-name">Bridge · Mac mini</span><span class="pill pill-blue">缺少升级能力</span></div><div class="component-meta"><code>host_7d2c…a91e</code></div><div class="version-flow"><span class="version-old">0.2.0</span><span class="arrow">→</span><span class="version-new">0.3.0</span></div></div>
+                  <div class="component-side"><span class="pill pill-ok">在线</span><span class="executor">空闲</span></div>
                 </button>
-                <button class="component" data-id="app" data-status="online" onclick="selectComponent('app', this)">
-                  <div><div class="component-top"><span class="component-name">Cetus Android App</span><span class="pill pill-neutral"><i class="pill-dot"></i>最新</span></div><div class="component-meta"><span>已登记设备 · 18 台</span><span>·</span><code>versionCode 36</code></div><div class="version-flow"><span class="version-old">0.7.10</span><span class="arrow">→</span><span class="version-new">0.7.10</span></div></div>
-                  <div class="component-side"><span class="pill pill-ok"><i class="pill-dot"></i>在线</span><span class="executor">APK signed update</span></div>
+                <button class="component" data-id="app" data-status="feed">
+                  <div><div class="component-top"><span class="component-name">Cetus Android App</span><span class="pill pill-neutral">更新源</span></div><div class="component-meta"><span>已登记设备 · 18 台</span><code>versionCode 36</code></div><div class="version-flow">0.7.10</div></div>
+                  <div class="component-side"><span class="pill pill-warn">3 台落后</span><span class="executor">签名 APK</span></div>
                 </button>
               </div>
             </div>
           </section>
 
-          <aside class="panel detail" id="detail-panel"></aside>
+          <aside class="panel detail" id="detail-panel" aria-live="polite"></aside>
         </div>
       </section>
     </main>
   </div>
 
-  <div class="modal-backdrop" id="modal-backdrop" role="presentation" onclick="closeModal(event)">
-    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" onclick="event.stopPropagation()">
-      <div class="modal-head"><div><h2 id="modal-title">发起升级</h2><p id="modal-subtitle">升级操作会先完成预检，再交给现有部署入口。</p></div><button class="icon-button" onclick="closeModal()">×</button></div>
-      <div class="modal-body"><div class="modal-note" id="modal-note">提交后，Gateway 只会显示“已发起”。只有目标实例重新上线并回报目标版本，操作才会结算为成功。</div><div class="check-list"><div class="check-row"><i>✓</i> 目标版本已通过制品摘要与兼容性校验</div><div class="check-row"><i>✓</i> 目标实例当前在线，最近联系时间小于 2 分钟</div><div class="check-row"><i>✓</i> 升级前会保留恢复点和原操作 ID</div><div class="check-row"><i>✓</i> 失败时保留未知状态，不自动重发写操作</div></div></div>
-      <div class="modal-foot"><button class="button" onclick="closeModal()">取消</button><button class="button button-primary" onclick="startUpgrade()">确认发起升级</button></div>
-    </div>
-  </div>
-
   <script>
-    const details = {
-      gateway: {
-        kicker: 'Gateway · 生产控制面', title: 'Gateway 主服务', status: '<span class="pill pill-warn"><i class="pill-dot"></i>可升级</span>', desc: '升级会交给现有 systemd / Docker Compose 部署入口。Gateway 服务自身不持有 Docker 控制权限。', old: '0.1.0', next: '0.2.0', executor: 'systemd / Compose',
-        facts: [['实例', '<code>gateway-prod-01</code>'], ['当前提交', '<code>4f2a9c1</code>'], ['目标制品', '<code>ghcr.io/...@sha256:91e…</code>'], ['数据库', 'schema 24 → 25'], ['预计中断', '约 20–45 秒']],
-        action: '升级 Gateway', actionHint: '提交后等待部署入口接单', source: 'OCI 镜像 · SHA-256 固定', mode: 'gateway'
-      },
-      bot: {
-        kicker: 'Bot Runtime · Mac mini', title: 'Bot Runtime · Mac mini', status: '<span class="pill pill-warn"><i class="pill-dot"></i>可升级</span>', desc: '升级前冻结新写入并建立恢复点，再由现有 Docker Compose 重建单写者容器。', old: '0.1.0', next: '0.1.2', executor: 'Docker Compose',
-        facts: [['节点', '<code>bot_mac_mini</code>'], ['当前提交', '<code>aa90c4e</code>'], ['目标制品', '<code>ghcr.io/...@sha256:ca8…</code>'], ['数据卷', 'ledger / mastra / knowledge'], ['恢复点', '升级前强制创建']],
-        action: '升级 Bot Runtime', actionHint: '先停写，再切换单副本', source: 'OCI 镜像 · SHA-256 固定', mode: 'bot'
-      },
-      bridge: {
-        kicker: 'Bridge · DSH 工作台插件', title: 'Bridge · Mac mini', status: '<span class="pill pill-blue"><i class="pill-dot"></i>有可用版本</span>', desc: '通过 DSH 原生 pluginManager 更新。同一 GitHub 仓库与插件目录保持不变，目标版本固定到完整 commit。', old: '0.2.0', next: '0.3.0', executor: 'DSH pluginManager',
-        facts: [['宿主', '<code>host_7d2c…a91e</code>'], ['DSH', '<code>0.3.0-rc.4</code>'], ['GitHub', '<code>github.com/Nomit8088/…</code>'], ['提交', '<code>8b72a4c…</code>'], ['重启', 'HMR 可用时无需重启']],
-        action: '升级 Bridge', actionHint: '交给 DSH 插件管理器执行', source: 'GitHub · 固定 commit', mode: 'bridge'
-      },
-      app: {
-        kicker: 'Cetus Android App', title: 'Cetus Android App', status: '<span class="pill pill-neutral"><i class="pill-dot"></i>最新</span>', desc: 'App 继续使用现有签名 APK 更新流程。当前已登记设备都没有更高的 versionCode。', old: '0.7.10', next: '0.7.10', executor: 'APK signed update',
-        facts: [['设备范围', '18 台已登记设备'], ['versionCode', '<code>36</code>'], ['更新清单', '当前 live'], ['签名', 'Ed25519 + Android APK'], ['动作', '无需升级']],
-        action: '查看 App 发布', actionHint: '当前没有更高版本', source: 'Gateway APK 发布目录', mode: 'app'
-      }
+    const facts = {
+      gateway: [['当前版本', '0.2.0'], ['/healthz/trust', 'green'], ['管理范围', '永久只读']],
+      bot: [['健康', '健康'], ['忙闲', '忙碌 · 活跃回合'], ['运行摘要', 'sha256:03ad…'], ['候选摘要', 'sha256:ca81…'], ['离线签名', '已验证'], ['协议与能力', '匹配'], ['数据库版本', '3 · 要求至少 4'], ['元数据检查', '不兼容'], ['升级能力', '未声明']],
+      bridge: [['健康', '健康'], ['忙闲', '空闲'], ['运行摘要', 'sha256:7d2c…'], ['候选摘要', 'sha256:e5da…'], ['离线签名', '已验证'], ['DSH', '0.3.0-rc.4'], ['元数据检查', '通过'], ['升级能力', '未声明']],
+      app: [['当前更新源', '0.7.10 · 36'], ['候选草稿', '0.7.11 · 37 · 未校验'], ['最新', '12 台'], ['落后', '3 台'], ['离线', '2 台'], ['未上报', '1 台'], ['发布与撤回', '沿用发布目录']]
     };
-    let selected = 'gateway';
-    let started = false;
-
-    function renderDetail() {
-      const item = details[selected];
-      const active = started && selected === 'gateway';
-      const timeline = active ? `
-        <div class="step done"><div class="step-mark">✓</div><div><div class="step-title">请求已签名</div><div class="step-copy">操作 ID <code>op_20261220_7f4a</code> 已写入审计。</div></div></div>
-        <div class="step active"><div class="step-mark">•</div><div><div class="step-title">等待部署入口接单</div><div class="step-copy">当前状态是“已发起”，尚未证明目标版本已运行。</div></div></div>
-        <div class="step"><div class="step-mark">3</div><div><div class="step-title">服务重新上线</div><div class="step-copy">等待健康检查和原服务恢复。</div></div></div>
-        <div class="step"><div class="step-mark">4</div><div><div class="step-title">版本核对并结算</div><div class="step-copy">只在回报 0.2.0 且摘要匹配后显示成功。</div></div></div>` : `
-        <div class="step done"><div class="step-mark">✓</div><div><div class="step-title">版本上报已接收</div><div class="step-copy">Gateway 已记录当前运行版本和最近联系时间。</div></div></div>
-        <div class="step ${item.mode === 'app' ? '' : 'active'}"><div class="step-mark">${item.mode === 'app' ? '2' : '•'}</div><div><div class="step-title">${item.mode === 'app' ? '等待更高版本发布' : '升级动作可发起'}</div><div class="step-copy">${item.actionHint}。</div></div></div>
-        <div class="step"><div class="step-mark">3</div><div><div class="step-title">重新上线后核对</div><div class="step-copy">以实际回报版本作为最终结果。</div></div></div>`;
+    const rows = [...document.querySelectorAll('.component')];
+    for (const row of rows) row.onclick = () => {
+      for (const other of rows) {
+        other.classList.toggle('selected', other === row);
+        other.setAttribute('aria-pressed', String(other === row));
+      }
       document.querySelector('#detail-panel').innerHTML = `
-        <div class="detail-hero"><div class="detail-kicker">${item.kicker}</div><div class="detail-title"><h2>${item.title}</h2>${item.status}</div><p class="detail-desc">${item.desc}</p><div class="detail-version"><div class="version-box"><span>当前运行</span><strong>${item.old}</strong></div><div class="version-arrow">→</div><div class="version-box target"><span>已发布目标</span><strong>${item.next}</strong></div></div><div class="detail-actions"><button class="button button-primary" ${item.mode === 'app' ? 'disabled' : ''} onclick="openModal()">${active ? '升级已发起' : item.action}</button><button class="button" onclick="showOperation()">操作记录</button></div></div>
-        <div class="detail-section"><h3>升级来源与执行入口</h3><div class="fact-list">${item.facts.map(([label, value]) => `<div class="fact"><span>${label}</span><strong>${value}</strong></div>`).join('')}</div></div>
-        <div class="detail-section"><h3>操作状态</h3><div class="timeline">${timeline}</div>${active ? '<div class="execution-card"><strong>已发起 · 等待目标机器回报</strong><p>此状态不会自动变成成功。重新上线、版本回报或失败证据到达后，系统再结算本次操作。</p></div>' : ''}</div>`;
-    }
-
-    function selectComponent(id, element) {
-      selected = id;
-      started = false;
-      document.querySelectorAll('.component').forEach(row => row.classList.remove('selected'));
-      element.classList.add('selected');
-      renderDetail();
-    }
-    function filterRows(filter, button) {
-      document.querySelectorAll('.filter').forEach(item => item.classList.remove('active'));
-      button.classList.add('active');
-      document.querySelectorAll('.component').forEach(row => { row.hidden = filter !== 'all' && !row.dataset.status.includes(filter); });
-    }
-    function openModal() {
-      if (details[selected].mode === 'app') return;
-      document.querySelector('#modal-title').textContent = `发起${details[selected].action}`;
-      document.querySelector('#modal-subtitle').textContent = `${details[selected].executor} · ${details[selected].source}`;
-      document.querySelector('#modal-backdrop').classList.add('open');
-    }
-    function closeModal(event) { if (!event || event.target === document.querySelector('#modal-backdrop')) document.querySelector('#modal-backdrop').classList.remove('open'); }
-    function startUpgrade() {
-      if (selected !== 'gateway') { closeModal(); return; }
-      started = true;
-      document.querySelector('#running-count').innerHTML = '1 <span class="metric-note warn">等待回报</span>';
-      closeModal();
-      renderDetail();
-    }
-    function showOperation() {
-      alert(started ? '操作 op_20261220_7f4a：已发起，等待 gateway-prod-01 回报目标版本。' : '当前选中实例暂无在途升级操作。');
-    }
-    function refreshPage() {
-      const button = document.querySelector('.top-actions .icon-button');
-      button.textContent = '✓';
-      setTimeout(() => button.textContent = '↻', 900);
-    }
-    renderDetail();
+        <div class="detail-hero"><div class="detail-kicker">只读详情</div><div class="detail-title"><h2>${row.querySelector('.component-name').textContent}</h2></div></div>
+        <div class="detail-section"><div class="fact-list">${facts[row.dataset.id].map(([label, value]) => `<div class="fact"><span>${label}</span><strong>${value}</strong></div>`).join('')}</div></div>`;
+    };
+    const filters = document.querySelectorAll('.filter');
+    for (const button of filters) button.onclick = () => {
+      for (const other of filters) other.classList.toggle('active', other === button);
+      const filter = button.dataset.filter;
+      for (const row of rows) row.hidden = filter !== 'all' && !row.dataset.status.includes(filter);
+      if (document.querySelector('.component.selected').hidden) rows.find(row => !row.hidden).click();
+    };
+    rows[0].click();
   </script>
 </body>
 </html>

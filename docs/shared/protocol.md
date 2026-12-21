@@ -2302,7 +2302,25 @@ Gateway 校验制品并决定对外发布的版本。App 和 Android 独立验�
 - 未配置发布目录时返回 `{"error":"updates-disabled"}`，**不会**回落到进程 CWD。
 - `platform-start` 经平台公网 HTTPS origin 从 `<data-dir>/release-catalog` 提供当前发布的清单及其 APK，匿名请求不带平台 Cookie、Bearer 或设备凭据。默认 `start` 保留旧分发目录 `<dataDir>/updates` 的只读服务，`platform-start` 的可选独立 HTTPS 监听器继续服务既有分发客户端。
 
+### Bridge 与 Bot Runtime 运行观测
+
+支持 `upgrade/v1/observation` 的实例独立上报[运行观测](../../packages/mobile-protocol/src/platform-version.ts)。Bridge 向 `POST /api/v1/bridge/observation` 提交 `host-control` 持钥证明，Bot Runtime 向 `POST /api/v1/bot-nodes/observation` 提交 `bot-node-control` 持钥证明。沿用各自的一次性挑战、规范 JSON 和签名流程，绑定请求路径、方法、正文摘要与已批准且启用的主机或节点密钥。身份从证明取得，正文禁止附加 `hostId`、`nodeId`、时间戳等字段。成功返回 HTTP 200 和 `{ "reportedAt": 1797834000000 }`，时间为 Gateway 接收时的 Unix 毫秒数。
+
+| 必填字段 | 取值与含义 |
+| --- | --- |
+| `capability` | 固定为 `upgrade/v1/observation`。旧端可省略整次请求。 |
+| `protocol`、`capabilities` | 实际业务协议和去重能力数组，最多 128 项。每个标识以字母或数字开头，其余可含字母、数字、点、下划线、冒号、斜线及短横线，最长 128 字符。业务能力不得带 `upgrade/` 前缀。 |
+| `databaseVersion` | Bot 可确认的数据库版本正整数，未知或 Bridge 填 `null`。 |
+| `actualReference` | 实例自报的运行包或构建摘要，格式为 `sha256:` 后接 64 位小写十六进制，未知填 `null`。持钥证明仅确认上报来源和报文完整性，不能据此认定制品通过离线验签或镜像来源可信。 |
+| `health` | `healthy`、`degraded`、`unhealthy` 或 `unknown`。 |
+| `busy`、`busyReasons` | `true` 时必须提供非空且不重复的原因数组。已确认空闲填 `false`，无法判断填 `null`，两者均带空数组。Bridge 原因为 `mobile-v3`、`bot-v1`、`bot-v2`、`approval`、`question`、`agent`、`environment-lock`、`resource-claim`。Bot 原因为 `chat`、`schedule`、`obsidian-git`、`browser`、`computer`、`task`、`plan`。 |
+| `upgradeCapabilities` | 独立的去重能力数组，允许 `upgrade/v1/drain` 和对应产品的 `upgrade/v1/bridge-supervisor` 或 `upgrade/v1/bot-host-agent`。当前发送端填 `[]`，仅供观察，无升级授权。 |
+
+[版本库存](../../packages/gateway/src/platform-version.ts)按实例保留最新样本和授权代次。版本来自各自的注册请求，Bot 复用 `platform_bot_nodes.runtime_version`。版本登记、最后联系和观测时间分别记录，旧数据无法确认登记时间时留空。实例重新注册会清除旧样本，早于重新注册或最近一次观测的挑战不能写回旧状态。授权代次不匹配、未获批准、停用、离线、缺少上报或样本已满 60 秒时，动态观测返回 `null`。控制轮询只更新联系状态。旧 Gateway 不识别观测路径时，发送端继续注册、轮询、确认和处理业务。
+
 ### 4 平台发布管理
+
+Bridge 和 Bot Runtime 使用独立的 `dshmobile/release-manifest/v1`。签名输入由专属域、换行与规范 JSON 正文组成，严格字段、来源、签名和时间窗口见[共享校验器](../../packages/mobile-protocol/src/release-manifest.ts)和[离线工具](../releases.md#bridge-与-bot-runtime-离线清单)。管理台 `GET /api/v1/admin/upgrades` 只读聚合库存、兼容性、App Feed 与真实信任状态，不创建实例操作。发布与撤回仍只修改目录指针，Gateway 没有自身升级接口。
 
 `platform-start` 的 `/console/releases` 使用管理员 Web 会话、精确 Origin 与 CSRF。管理员上传 APK 和离线签名清单原文，服务验证格式、大小、摘要、有效期、签名及递增 `versionCode`。Bridge 和 Gateway 登记受控的版本化制品或镜像 digest；DSH 只做安装版本库存。旧 `/admin/updates` 和单件摘要支持已发布历史库存查询，旧 token 写操作返回 410；旧发布域的变更记录保留为历史证据。
 

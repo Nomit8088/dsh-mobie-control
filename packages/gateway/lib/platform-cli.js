@@ -7,9 +7,12 @@ import { webhookPushEnabledFromEnv } from "./platform-webhook.js";
 import { DEFAULT_PLATFORM_TIMEOUTS, platformServices, startPlatform } from "./platform-server.js";
 import { PlatformSigning } from "./platform-signing.js";
 import { PlatformStore, witnessOutsideDirectory } from "./platform-store.js";
+import { maintainControl, retention } from "./platform-maintenance.js";
+import { PlatformReleaseCatalog } from "./platform-release.js";
+import { releaseIdIsValid } from "./platform-release-contract.js";
 export const platformCommands = ['platform-init', 'platform-start', 'platform-bootstrap', 'platform-recover',
     'platform-status', 'platform-audit', 'platform-trust-status', 'platform-trust-rotate', 'platform-trust-revoke',
-    'platform-trust-root-rotate'];
+    'platform-trust-root-rotate', 'platform-maintain', 'platform-discard-draft'];
 const signingCommands = new Set(['platform-start', 'platform-init', 'platform-trust-status', 'platform-trust-rotate',
     'platform-trust-revoke', 'platform-trust-root-rotate']);
 const timeoutOptions = [
@@ -67,6 +70,35 @@ export async function runPlatformCommand(cmd, values) {
         throw new Error('platform witness must be stored outside the authority data directory');
     }
     const options = { dbPath, origin, witnessPath };
+    if (cmd === 'platform-maintain') {
+        if (values.target !== 'control' || !!values.execute === !!values['dry-run']) {
+            throw new Error('require --target control and exactly one of --dry-run or --execute');
+        }
+        const policy = retention(values['keep-acks'], values['keep-days']);
+        console.log(JSON.stringify(maintainControl(options, { execute: !!values.execute, vacuum: values.vacuum, offline: values.offline, policy }), null, 2));
+        return;
+    }
+    if (cmd === 'platform-discard-draft') {
+        const id = values['release-id'];
+        const revision = Number(values['expected-revision']);
+        if (!values.execute || values['dry-run'] || values.vacuum || !id || !releaseIdIsValid(id) || !Number.isSafeInteger(revision) || revision < 1) {
+            throw new Error('require --release-id, --expected-revision and --execute');
+        }
+        const store = new PlatformStore(options);
+        try {
+            const catalog = new PlatformReleaseCatalog(store, resolve(dataDir, 'release-catalog'), values['update-public-key']);
+            try {
+                console.log(JSON.stringify(catalog.discardDraft(id, revision, 'local:operator', () => { })));
+            }
+            finally {
+                catalog.close();
+            }
+        }
+        finally {
+            store.close();
+        }
+        return;
+    }
     const keyFile = values['signing-key-file'];
     if (signingCommands.has(cmd) && !keyFile)
         throw new Error('platform signing requires --signing-key-file <Ed25519 root PEM>');

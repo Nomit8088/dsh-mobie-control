@@ -20,6 +20,7 @@ import { PlatformHttpError, requirePlatform, sha256 } from "./platform-common.js
 import { wholeDomainConsent } from "./platform-fixed-domain.js";
 import { accountCheck, checkCsrf, cookie, emptyBody, exact, exactWithOptional, fingerprintCheck, formBody, header, hostIdCheck, htmlResponse, integerCheck, jsonBody, jsonResponse, literal, operationIdCheck, positiveCheck, publicKeyCheck, registrationCheck, roleCheck, textCheck } from "./platform-http-wire.js";
 import { PlatformVersionInventory } from "./platform-version.js";
+import { consoleUpgrades, queryUpgrades } from "./platform-upgrades.js";
 import { PlatformWebhook } from "./platform-webhook.js";
 const sessionCookie = '__Host-cetus-platform';
 const preauthCookie = '__Host-cetus-csrf';
@@ -33,7 +34,8 @@ const access = (v) => v === 'enabled' || v === 'disabled' || v === 'revoked';
 const review = (v) => v === 'yes' || v === 'no';
 const revision = (v) => typeof v === 'string' && Number.isSafeInteger(Number(v)) && Number(v) >= 0 && v === String(Number(v));
 const positiveRevision = (v) => revision(v) && v !== '0';
-const consolePages = new Set([CONSOLE_ROUTES.overview, CONSOLE_ROUTES.trust, CONSOLE_ROUTES.users, CONSOLE_ROUTES.devices,
+const upgradesApi = '/api/v1/admin/upgrades';
+const consolePages = new Set([CONSOLE_ROUTES.overview, CONSOLE_ROUTES.trust, CONSOLE_ROUTES.upgrades, CONSOLE_ROUTES.users, CONSOLE_ROUTES.devices,
     CONSOLE_ROUTES.instances, CONSOLE_ROUTES.bots, CONSOLE_ROUTES.skills, CONSOLE_ROUTES.nas, CONSOLE_ROUTES.operations, CONSOLE_ROUTES.audit]);
 const instanceDetail = /^\/console\/instances\/(h_[0-9a-f]{32})\/(?:(members|operations)|(resources)(?:\/(res_[A-Za-z0-9_-]{22}))?)$/;
 const instanceMembersReceipt = /^\/console\/instances\/(h_[0-9a-f]{32})\/members\/receipt\/(op_[A-Za-z0-9_-]{22})$/;
@@ -89,9 +91,11 @@ export class PlatformWeb {
     webhooks;
     bots;
     trust;
+    releases;
     /** Personal library mode shows the simplified skill console. Set by the API from the Gateway switch. */
     skillLibrary = false;
-    constructor(store, auth, control, versions = new PlatformVersionInventory(store, control), overlay, webhooks = new PlatformWebhook(store, control), bots = new PlatformBots(store, control), trust) {
+    constructor(store, auth, control, versions = new PlatformVersionInventory(store, control), overlay, webhooks = new PlatformWebhook(store, control), bots = new PlatformBots(store, control), trust, releases) {
+        this.releases = releases;
         this.trust = trust;
         this.overlay = overlay;
         this.store = store;
@@ -754,7 +758,12 @@ export class PlatformWeb {
             || sectionReceiptDetail.test(path) || nasSavedPage.test(path) || botsRouteDetail.test(path)
             || relationshipDetail.test(path);
         const groupDissolve = path === adminBotGroupDissolvePath || path === consoleBotGroupDissolvePath;
-        const known = path === environmentPage || adminPage || groupDissolve || webhookPage || webhookFormAction || path === PLATFORM_WEB_WEBHOOKS_PATH || webhookApi !== null
+        const upgrades = path === CONSOLE_ROUTES.upgrades || path === upgradesApi;
+        if (upgrades && method !== 'GET')
+            return false;
+        if (upgrades)
+            requirePlatform(header(req, 'authorization') === undefined, 'permission/denied');
+        const known = path === upgradesApi || path === environmentPage || adminPage || groupDissolve || webhookPage || webhookFormAction || path === PLATFORM_WEB_WEBHOOKS_PATH || webhookApi !== null
             || path === CONSOLE_ROUTES.me || path === '/' || path === '/api/v1/me' || path === '/api/v1/me/instances' || path === '/api/v1/me/registrations'
             || path === CONSOLE_ROUTES.logout || path === '/api/v1/auth/logout' || path === CONSOLE_ROUTES.changePassword || path === '/api/v1/me/password'
             || path === CONSOLE_ROUTES.changeProfile || path === PLATFORM_WEB_PROFILE_PATH
@@ -798,6 +807,13 @@ export class PlatformWeb {
             else if (path === CONSOLE_ROUTES.skills) {
                 const names = this.skillLibrary ? this.store.transaction(now => Object.fromEntries(this.control.consoleHosts(accountId, now).map(view => [view.host.hostId, view.displayName]))) : undefined;
                 htmlResponse(res, 200, consoleSkills(context, this.skillLibrary, names));
+            }
+            else if (upgrades) {
+                const snapshot = queryUpgrades(this.versionItems(), this.releases, this.trust?.status(), this.store.trustedNow());
+                if (path === upgradesApi)
+                    jsonResponse(res, 200, snapshot);
+                else
+                    htmlResponse(res, 200, consoleUpgrades(context, snapshot));
             }
             else if (path === CONSOLE_ROUTES.trust) {
                 requirePlatform(this.trust, 'resource/not-found');

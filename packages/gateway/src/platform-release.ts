@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { closeSync } from 'node:fs';
+import { platformCanonicalJson, verifyReleaseManifest } from '@dsh-mobile/protocol';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { apkUpdateContext, b64urlDecode, PLATFORM_BUSINESS_PROTOCOL, UPDATE_MANIFEST_VERSION, UPDATE_SIGNING_PUBLIC_KEY, verifyApkUpdate } from '@dsh-mobile/protocol';
 import { verifyEd25519 } from './platform-signing.ts';
@@ -12,35 +14,41 @@ import {
 } from './platform-release-contract.ts';
 import { configureApkSignature, type ApkSignatureConfig, type ApkSignatureVerifier } from './platform-apk-signature.ts';
 import { ReleaseFiles, sha256, type StoredBlob } from './platform-release-files.ts';
+import { apkHistoryLimit, ReleaseRetention } from './platform-release-retention.ts';
 import { ReleaseDownloads, type ReleaseDownloadListener } from './platform-release-public.ts';
 
 export { PlatformReleaseError } from './platform-release-contract.ts';
 export type { PlatformRelease, ReleaseArtifact, ReleaseDraftInput, ReleaseFeed, ReleaseOperation, ReleaseOperationInput, ReleaseProduct } from './platform-release-contract.ts';
 
+const RELEASE_TABLE = `(
+  release_id TEXT PRIMARY KEY, product TEXT NOT NULL CHECK(product IN ('app','bridge','bot-runtime','gateway')),
+  version TEXT NOT NULL, version_code INTEGER, compatibility TEXT NOT NULL, upgrade_instructions TEXT,
+  status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft','published','withdrawn','discarded')),
+  revision INTEGER NOT NULL DEFAULT 1, created_by TEXT NOT NULL, created_at INTEGER NOT NULL,
+  validated_at INTEGER, expires_at INTEGER, published_at INTEGER, withdrawn_at INTEGER,
+  CHECK(status <> 'discarded' OR published_at IS NULL)
+) STRICT`;
+const CATALOG_KEYS = `CREATE UNIQUE INDEX platform_release_version ON platform_releases(product,version) WHERE status<>'discarded';
+CREATE UNIQUE INDEX platform_release_apk_name ON platform_release_artifacts(reference)
+  WHERE kind='apk' AND discarded=0 AND reference LIKE '/v1/updates/apk/%';`;
+const DISCARD_FLAG = 'discarded INTEGER NOT NULL DEFAULT 0 CHECK(discarded IN (0,1))';
+const FEED_TABLE = `(
+  product TEXT PRIMARY KEY CHECK(product IN ('app','bridge','bot-runtime','gateway')),
+  revision INTEGER NOT NULL DEFAULT 0, live_release_id TEXT REFERENCES platform_releases(release_id),
+  digest TEXT, frozen INTEGER NOT NULL DEFAULT 0 CHECK(frozen IN (0,1))
+) STRICT`;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS platform_release_config (
   singleton INTEGER PRIMARY KEY CHECK(singleton=1), root TEXT NOT NULL
 ) STRICT;
-CREATE TABLE IF NOT EXISTS platform_releases (
-  release_id TEXT PRIMARY KEY, product TEXT NOT NULL CHECK(product IN ('app','bridge','gateway')),
-  version TEXT NOT NULL, version_code INTEGER, compatibility TEXT NOT NULL, upgrade_instructions TEXT,
-  status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft','published','withdrawn')),
-  revision INTEGER NOT NULL DEFAULT 1, created_by TEXT NOT NULL, created_at INTEGER NOT NULL,
-  validated_at INTEGER, expires_at INTEGER, published_at INTEGER, withdrawn_at INTEGER,
-  UNIQUE(product, version)
-) STRICT;
+CREATE TABLE IF NOT EXISTS platform_releases ${RELEASE_TABLE};
 CREATE TABLE IF NOT EXISTS platform_release_artifacts (
   release_id TEXT NOT NULL REFERENCES platform_releases(release_id), target TEXT NOT NULL,
   kind TEXT NOT NULL CHECK(kind IN ('apk','manifest','package','image')), reference TEXT NOT NULL,
-  sha256 TEXT NOT NULL, size_bytes INTEGER, PRIMARY KEY(release_id, target)
+  sha256 TEXT NOT NULL, size_bytes INTEGER, manifest TEXT, ${DISCARD_FLAG}, PRIMARY KEY(release_id, target)
 ) STRICT;
-CREATE UNIQUE INDEX IF NOT EXISTS platform_release_apk_name ON platform_release_artifacts(reference)
-  WHERE kind='apk' AND reference LIKE '/v1/updates/apk/%';
-CREATE TABLE IF NOT EXISTS platform_release_feeds (
-  product TEXT PRIMARY KEY CHECK(product IN ('app','bridge','gateway')),
-  revision INTEGER NOT NULL DEFAULT 0, live_release_id TEXT REFERENCES platform_releases(release_id),
-  digest TEXT, frozen INTEGER NOT NULL DEFAULT 0 CHECK(frozen IN (0,1))
-) STRICT;
+${CATALOG_KEYS}
+CREATE TABLE IF NOT EXISTS platform_release_feeds ${FEED_TABLE};
 CREATE TABLE IF NOT EXISTS platform_release_operations (
   operation_id TEXT PRIMARY KEY, release_id TEXT NOT NULL REFERENCES platform_releases(release_id),
   product TEXT NOT NULL REFERENCES platform_release_feeds(product),
@@ -52,8 +60,48 @@ CREATE TABLE IF NOT EXISTS platform_release_operations (
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS platform_release_pending ON platform_release_operations(product)
   WHERE phase IN ('prepared','materialized','activated');
-INSERT OR IGNORE INTO platform_release_feeds(product) VALUES ('app'),('bridge'),('gateway');
+INSERT OR IGNORE INTO platform_release_feeds(product) VALUES ('app'),('bridge'),('bot-runtime'),('gateway');
 `;
+
+// Catalog schema is independent of the platform/Bot user_version. Only run under the release root lock.
+function migrateCatalog(db: PlatformStore['db']): void {
+  const tables = db.prepare(`SELECT sql FROM sqlite_schema WHERE type='table' AND name IN ('platform_releases','platform_release_feeds')`).all();
+  const signed = db.prepare("SELECT 1 FROM pragma_table_info('platform_release_artifacts') WHERE name='manifest'").get();
+  requireRelease(tables.length === 2 && !db.isTransaction, 'release/storage-invalid', 503);
+  const flagged = db.prepare("SELECT 1 FROM pragma_table_info('platform_release_artifacts') WHERE name='discarded'").get();
+  if (signed && flagged && tables.every(row => String(row.sql).includes("'bot-runtime'"))) return;
+  // SQLite's table replacement procedure keeps child FKs pointing at the original names.
+  db.exec('PRAGMA foreign_keys=OFF');
+  try {
+    db.exec(`BEGIN IMMEDIATE;
+      CREATE TABLE releases_new ${RELEASE_TABLE};
+      INSERT INTO releases_new SELECT * FROM platform_releases;
+      CREATE TABLE feeds_new ${FEED_TABLE};
+      INSERT INTO feeds_new SELECT * FROM platform_release_feeds;
+      DROP TABLE platform_release_feeds;
+      DROP TABLE platform_releases;
+      ALTER TABLE releases_new RENAME TO platform_releases;
+      ALTER TABLE feeds_new RENAME TO platform_release_feeds;
+      INSERT OR IGNORE INTO platform_release_feeds(product) VALUES ('bot-runtime');`);
+    if (!signed) db.exec('ALTER TABLE platform_release_artifacts ADD COLUMN manifest TEXT');
+    if (!flagged) db.exec(`ALTER TABLE platform_release_artifacts ADD COLUMN ${DISCARD_FLAG}`);
+    // Earlier P1 catalogs hid failed drafts in a side table. Preserve their original
+    // version, filename and signed bytes while releasing both uniqueness claims.
+    if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='platform_release_discarded'").get()) {
+      requireRelease(!db.prepare(`SELECT 1 FROM platform_release_discarded d LEFT JOIN platform_releases r USING(release_id)
+        WHERE r.status IS NOT 'draft' OR r.published_at IS NOT NULL`).get(), 'release/storage-invalid', 503);
+      db.exec(`UPDATE platform_releases SET status='discarded' WHERE release_id IN (SELECT release_id FROM platform_release_discarded);
+        UPDATE platform_release_artifacts SET discarded=1 WHERE release_id IN (SELECT release_id FROM platform_release_discarded);
+        DROP TABLE platform_release_discarded;`);
+    }
+    db.exec(`DROP INDEX IF EXISTS platform_release_apk_name; ${CATALOG_KEYS}`);
+    requireRelease(!db.prepare('PRAGMA foreign_key_check').get(), 'release/storage-invalid', 503);
+    db.exec('COMMIT');
+  } finally {
+    if (db.isTransaction) db.exec('ROLLBACK');
+    db.exec('PRAGMA foreign_keys=ON');
+  }
+}
 
 const APK_ADMISSION_SCHEMA = `CREATE TABLE IF NOT EXISTS platform_release_apk_admission (
   release_id TEXT PRIMARY KEY REFERENCES platform_releases(release_id), apk_sha256 TEXT NOT NULL,
@@ -69,18 +117,21 @@ const RELEASES = `SELECT release_id AS releaseId, product, version, version_code
   upgrade_instructions AS upgradeInstructions, status, revision, created_by AS createdBy, created_at AS createdAt,
   validated_at AS validatedAt, expires_at AS expiresAt, published_at AS publishedAt, withdrawn_at AS withdrawnAt
   FROM platform_releases`;
-const ARTIFACTS = 'SELECT target, kind, reference, sha256, size_bytes AS sizeBytes FROM platform_release_artifacts WHERE release_id=? ORDER BY target';
+const ARTIFACTS = 'SELECT target, kind, reference, sha256, size_bytes AS sizeBytes, manifest FROM platform_release_artifacts WHERE release_id=? ORDER BY target';
 const FEEDS = 'SELECT product, revision, live_release_id AS releaseId, digest, frozen FROM platform_release_feeds';
 const APP_APK = 'android';
 const APP_MANIFEST = 'android-manifest';
 const ARTIFACT_LIMIT = 32;
 const AUDIT_ACTOR = 'system:release';
 
-type ReleaseRow = Omit<PlatformRelease, 'compatibility' | 'artifacts'> & { compatibility: string };
-type ArtifactRow = Omit<ReleaseArtifact, 'sizeBytes'> & { sizeBytes: number | null };
+type ReleaseRow = Omit<PlatformRelease, 'compatibility' | 'artifacts' | 'apkArchived'> & { compatibility: string };
+type ArtifactRow = Omit<ReleaseArtifact, 'sizeBytes' | 'manifest'> & { sizeBytes: number | null; manifest: string | null };
 type OperationRow = ReleaseOperation & { targetReleaseId: string | null; candidate: string };
 type FaultPoint = 'after-prepared' | 'after-candidate' | 'after-materialized' | 'before-switch' | 'before-replace' | 'after-switch' | 'after-activated' | 'before-reconcile' | 'after-reconciled';
 export type PlatformReleaseOptions = {
+  apkHistoryLimit?: number;
+  releasePublicKey?: string;
+  botRepositories?: readonly string[];
   fault?: (point: FaultPoint, operation: ReleaseOperation) => void;
   apkSignature?: ApkSignatureConfig;
   verifyApkSignature?: ApkSignatureVerifier;
@@ -110,7 +161,10 @@ export class PlatformReleaseCatalog {
   private readonly store: PlatformStore;
   private readonly options: PlatformReleaseOptions;
   private readonly files: ReleaseFiles;
+  private readonly retention: ReleaseRetention;
   private readonly key: Uint8Array | null;
+  private readonly releasePublicKey: string;
+  private readonly botRepositories: readonly string[];
   private readonly apkSignature: ReturnType<typeof configureApkSignature> | null;
   private readonly downloads: ReleaseDownloads;
   private closed = false;
@@ -119,7 +173,10 @@ export class PlatformReleaseCatalog {
     options: PlatformReleaseOptions = {}) {
     this.store = store;
     this.options = options;
+    const historyLimit = apkHistoryLimit(options.apkHistoryLimit);
     this.key = publicKey(updatePublicKey);
+    this.releasePublicKey = options.releasePublicKey ?? process.env.CETUS_RELEASE_PUBLIC_KEY ?? '';
+    this.botRepositories = options.botRepositories ?? (process.env.CETUS_BOT_REPOSITORIES ?? '').split(',').map(s => s.trim()).filter(Boolean);
     requireRelease(updatePublicKey === null || this.key, 'release/update-key-unavailable', 503);
     this.apkSignature = options.apkSignature ? configureApkSignature(options.apkSignature, options.verifyApkSignature) : null;
     const db = this.store.db.prepare('PRAGMA database_list').all().find(row => row.name === 'main')?.file;
@@ -139,11 +196,12 @@ export class PlatformReleaseCatalog {
       }
       requireRelease(this.store.db.prepare('SELECT root FROM platform_release_config WHERE singleton=1').get()?.root === this.files.root,
         'release/root-mismatch', 409);
+      if (existing) migrateCatalog(this.store.db);
       this.store.db.exec(APK_ADMISSION_SCHEMA);
+      this.retention = new ReleaseRetention(store, this.files, historyLimit);
       const fingerprint = this.key ? sha256(Buffer.from(this.key)) : null;
       this.files.pinUpdateKey(fingerprint, () => this.verifyLegacyUpdateTrust());
-      const retained = this.store.db.prepare("SELECT DISTINCT sha256 FROM platform_release_artifacts WHERE kind IN ('apk','manifest')").all();
-      this.files.pruneStaging(new Set(retained.map(row => String(row.sha256))));
+      this.retention.startup();
       this.downloads = new ReleaseDownloads(segment => this.resolvePublicFile(segment), event => {
         this.store.transaction(now => this.store.audit(now, 'release/public-rate-limited', AUDIT_ACTOR, 'app', JSON.stringify(event)));
       });
@@ -162,7 +220,7 @@ export class PlatformReleaseCatalog {
         else if (feed.releaseId && product === 'app' && !this.apkAdmissionMatches(feed.releaseId)) {
           this.freeze(product, undefined, APK_ADMISSION_REQUIRED);
         } else if (feed.releaseId) {
-          try { this.ensureObjects(feed.releaseId); }
+          try { this.ensureObjects(feed.releaseId, false); }
           catch (error) {
             if (!this.badObject(error)) throw error;
             this.freeze(product, undefined, 'release/object-mismatch');
@@ -173,11 +231,13 @@ export class PlatformReleaseCatalog {
         if (!(error instanceof PlatformReleaseError && error.code === 'release/live-unreadable')) throw error;
       }
     }
+    this.retention.archive();
   }
 
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.retention.close();
     this.files.close();
   }
 
@@ -203,7 +263,8 @@ export class PlatformReleaseCatalog {
       this.verifyLegacyCandidate(pending);
     }
 
-    const ids = this.store.db.prepare("SELECT release_id FROM platform_releases WHERE product='app' AND (validated_at IS NOT NULL OR status<>'draft')")
+    const ids = this.store.db.prepare(`SELECT release_id FROM platform_releases WHERE product='app' AND (validated_at IS NOT NULL OR status<>'draft')
+      AND status<>'discarded'`)
       .all().map(row => String(row.release_id));
     const retained = new Set([...ids, feed.releaseId, pending?.releaseId, pending?.targetReleaseId]);
     for (const id of retained) {
@@ -243,13 +304,59 @@ export class PlatformReleaseCatalog {
   list(): { releases: PlatformRelease[]; operations: ReleaseOperation[]; feeds: ReleaseFeed[] } {
     this.ensureOpen();
     return {
-      releases: (this.store.db.prepare(`${RELEASES} ORDER BY created_at DESC,release_id`).all() as ReleaseRow[]).map(row => this.releaseView(row)),
+      releases: (this.store.db.prepare(`${RELEASES} WHERE status<>'discarded'
+        ORDER BY created_at DESC,release_id`).all() as ReleaseRow[]).map(row => this.releaseView(row)),
       operations: (this.store.db.prepare(`${OPERATIONS} ORDER BY created_at DESC,operation_id`).all() as OperationRow[]).map(operationView),
       feeds: RELEASE_PRODUCTS.map(product => this.feed(product)),
     };
   }
 
   getRelease(releaseId: string): PlatformRelease { return this.releaseView(this.release(releaseId)); }
+
+  // Hash only the requested APK. Listing the catalog must not read every historical binary.
+  apkObjectStatus(releaseId: string): 'available' | 'archived' | 'missing' | 'invalid' {
+    const release = this.getRelease(releaseId);
+    requireRelease(release.product === 'app' && release.publishedAt !== null, 'release/invalid-artifact');
+    const apk = release.artifacts.find(a => a.kind === 'apk');
+    if (!apk) return 'invalid';
+    if (release.apkArchived) return 'archived';
+    try {
+      if (!this.files.objectExists(apk.sha256)) return 'missing';
+      closeSync(this.files.openVerifiedObject(boxedBlob(apk)));
+      return 'available';
+    } catch { return 'invalid'; }
+  }
+
+  signatureStatus(release: PlatformRelease): 'verified' | 'missing' | 'expired' | 'invalid' | 'unconfigured' {
+    return this.checkSignatures(release, this.store.trustedNow());
+  }
+
+  private checkSignatures(release: Pick<PlatformRelease, 'product' | 'version' | 'compatibility' | 'artifacts'>, now: number) {
+    const { product, version, compatibility, artifacts } = release;
+    // Compare requirements only after verification. Never normalize the signed payload.
+    const requirements = (value: ReleaseCompatibility) => platformCanonicalJson(
+      product === 'bridge' && value.capabilities === undefined ? { ...value, capabilities: [] } : value);
+    if (!artifacts.length || artifacts.some(item => !item.manifest)) return 'missing';
+    if (!this.releasePublicKey || (product === 'bot-runtime' && !this.botRepositories.length)) return 'unconfigured';
+    for (const artifact of artifacts) {
+      const signed = artifact.manifest!;
+      if (signed.expiresAt <= now) return 'expired';
+      const manifest = verifyReleaseManifest(signed, { publicKey: this.releasePublicKey, verify: verifyEd25519,
+        now, botRepositories: this.botRepositories, dsh: '0.3.0-rc.4' });
+      if (!manifest || manifest.product !== product || manifest.version !== version || manifest.target !== artifact.target
+        || artifact.kind !== (product === 'bridge' ? 'package' : 'image') || manifest.reference !== artifact.reference
+        || manifest.sha256 !== artifact.sha256 || manifest.sizeBytes !== artifact.sizeBytes
+        || requirements(manifest.compatibility) !== requirements(compatibility)) return 'invalid';
+    }
+    return 'verified';
+  }
+
+  private admit(release: Pick<PlatformRelease, 'product' | 'version' | 'compatibility' | 'artifacts'>, now: number): number | null {
+    if (release.product !== 'bridge' && release.product !== 'bot-runtime') return null;
+    const status = this.checkSignatures(release, now);
+    requireRelease(status === 'verified', `release/offline-manifest-${status}`, status === 'unconfigured' ? 503 : 400);
+    return Math.min(...release.artifacts.map(item => item.manifest!.expiresAt));
+  }
 
   getOperation(operationId: string): ReleaseOperation {
     this.ensureOpen();
@@ -259,9 +366,9 @@ export class PlatformReleaseCatalog {
   }
 
   createDraft(input: unknown, actor: string, authorize: ReleaseAuthorize): PlatformRelease {
-    const draft = parseDraft(input);
+    const draft = parseDraft(input, this.botRepositories);
     return this.write(actor, authorize, now => {
-      requireRelease(!this.store.db.prepare('SELECT 1 FROM platform_releases WHERE product=? AND version=?').get(draft.product, draft.version),
+      requireRelease(!this.store.db.prepare("SELECT 1 FROM platform_releases WHERE product=? AND version=? AND status<>'discarded'").get(draft.product, draft.version),
         'release/version-exists', 409);
       return this.getRelease(this.insertDraft(draft, actor, now));
     });
@@ -271,21 +378,25 @@ export class PlatformReleaseCatalog {
     actor: string, authorize: ReleaseAuthorize): Promise<StoredBlob & { stored: true; releaseId: string; version: string; versionCode: number }> {
     authorize();
     const draft = parseDraft({ product: 'app', version, versionCode, compatibility: { protocol: PLATFORM_BUSINESS_PROTOCOL } });
-    this.appDraftForUpload(draft.version, versionCode, expected);
-    const blob = await this.files.stage(req, MAX_ARTIFACT_BYTES, expected.sha256);
-    return this.write(actor, authorize, now => {
-      const current = this.appDraftForUpload(draft.version, versionCode, blob);
-      const release = current ?? this.release(this.insertDraft(draft, actor, now));
-      const artifact = { target: APP_APK, kind: 'apk' as const, reference: `sha256:${blob.sha256}`, ...blob };
-      if (this.addArtifact(release, artifact)) this.store.audit(now, 'release/artifact-uploaded', actor, release.releaseId, artifact.target);
-      return { stored: true, releaseId: release.releaseId, version: release.version, versionCode, ...blob };
+    const initial = this.appDraftForUpload(draft.version, versionCode, expected);
+    return this.retention.protect(initial?.releaseId, [], async pin => {
+      pin(expected.sha256);
+      const blob = await this.files.stage(req, MAX_ARTIFACT_BYTES, pin, expected.sha256);
+      return this.write(actor, authorize, now => {
+        const current = this.appDraftForUpload(draft.version, versionCode, blob);
+        const release = current ?? this.release(this.insertDraft(draft, actor, now));
+        const artifact = { target: APP_APK, kind: 'apk' as const, reference: `sha256:${blob.sha256}`, ...blob };
+        if (this.addArtifact(release, artifact)) this.store.audit(now, 'release/artifact-uploaded', actor, release.releaseId, artifact.target);
+        return { stored: true as const, releaseId: release.releaseId, version: release.version, versionCode, ...blob };
+      });
     });
   }
 
   registerArtifact(releaseId: string, input: unknown, actor: string, authorize: ReleaseAuthorize): PlatformRelease {
     return this.write(actor, authorize, now => {
       const release = this.draft(releaseId);
-      const artifact = parseRegistration(release.product, release.version, input);
+      const artifact = parseRegistration(release.product, release.version, input, this.botRepositories);
+      this.admit({ ...this.releaseView(release), artifacts: [artifact] }, now);
       if (this.addArtifact(release, artifact)) this.store.audit(now, 'release/artifact-registered', actor, releaseId, artifact.target);
       return this.getRelease(releaseId);
     });
@@ -296,7 +407,14 @@ export class PlatformReleaseCatalog {
     requireRelease(kind === 'apk' || kind === 'manifest', 'release/invalid-artifact');
     const initial = this.draft(releaseId);
     requireRelease(initial.product === 'app', 'release/invalid-artifact');
-    const blob = await this.files.stage(req, kind === 'apk' ? MAX_ARTIFACT_BYTES : MAX_MANIFEST_BYTES);
+    return this.retention.protect(releaseId, this.artifacts(releaseId), async pin => {
+      const blob = await this.files.stage(req, kind === 'apk' ? MAX_ARTIFACT_BYTES : MAX_MANIFEST_BYTES, pin);
+      return this.commitUpload(initial, kind, blob, actor, authorize);
+    });
+  }
+
+  private async commitUpload(initial: ReleaseRow, kind: ReleaseUploadKind, blob: StoredBlob, actor: string, authorize: ReleaseAuthorize) {
+    const { releaseId } = initial;
     const renewed = kind === 'manifest' && initial.expiresAt !== null && initial.expiresAt <= this.store.trustedNow()
       ? await this.verifyAppManifest(initial, this.artifacts(releaseId).find(item => item.kind === 'apk'), blob) : null;
     return this.write(actor, authorize, now => {
@@ -324,8 +442,9 @@ export class PlatformReleaseCatalog {
   }
 
   discardStagedUpload(releaseId: string, target: string, expectedRevision: number, actor: string, authorize: ReleaseAuthorize): PlatformRelease {
-    return this.write(actor, authorize, now => {
+    const result = this.write(actor, authorize, now => {
       const release = this.draft(releaseId);
+      this.retention.checkDiscard(releaseId);
       requireRelease(release.product === 'app' && release.validatedAt === null, 'release/draft-immutable', 409);
       requireRelease(release.revision === expectedRevision, 'release/revision-conflict', 409);
       requireRelease(target === APP_APK || target === APP_MANIFEST, 'release/invalid-artifact');
@@ -334,8 +453,39 @@ export class PlatformReleaseCatalog {
       this.store.db.prepare('DELETE FROM platform_release_artifacts WHERE release_id=? AND target=?').run(releaseId, target);
       this.store.db.prepare('UPDATE platform_releases SET revision=revision+1 WHERE release_id=?').run(releaseId);
       this.store.audit(now, 'release/upload-discarded', actor, releaseId, JSON.stringify({ target, sha256: artifact.sha256 }));
-      return this.getRelease(releaseId);
+      return { release: this.getRelease(releaseId), sha256: artifact.sha256 };
     });
+    this.retention.cleanup([result.sha256]);
+    this.retention.archive();
+    return result.release;
+  }
+
+  discardDraft(releaseId: string, expectedRevision: number, actor: string, authorize: ReleaseAuthorize): { releaseId: string; discarded: true } {
+    const digests = this.write(actor, authorize, now => {
+      const release = this.draft(releaseId);
+      const feed = this.feed(release.product);
+      requireRelease(!feed.frozen && feed.releaseId !== releaseId && this.files.actual(release.product) === feed.digest
+        && release.publishedAt === null, 'release/draft-immutable', 409);
+      this.retention.checkDiscard(releaseId);
+      requireRelease(release.revision === expectedRevision, 'release/revision-conflict', 409);
+      const db = this.store.db;
+      const digests = this.artifacts(releaseId).filter(a => a.kind === 'apk' || a.kind === 'manifest').map(a => a.sha256);
+      if (db.prepare('SELECT 1 FROM platform_release_operations WHERE release_id=? OR target_release_id=?').get(releaseId, releaseId)) {
+        // Keep the foreign keys and evidence of a failed publication intact.
+        changes(db.prepare("UPDATE platform_releases SET status='discarded' WHERE release_id=? AND revision=? AND status='draft' AND published_at IS NULL")
+          .run(releaseId, expectedRevision).changes);
+        db.prepare('UPDATE platform_release_artifacts SET discarded=1 WHERE release_id=?').run(releaseId);
+      } else {
+        db.prepare('DELETE FROM platform_release_apk_admission WHERE release_id=?').run(releaseId);
+        db.prepare('DELETE FROM platform_release_artifacts WHERE release_id=?').run(releaseId);
+        changes(db.prepare("DELETE FROM platform_releases WHERE release_id=? AND revision=? AND status='draft'").run(releaseId, expectedRevision).changes);
+      }
+      this.store.audit(now, 'release/draft-discarded', actor, releaseId, JSON.stringify({ product: release.product, version: release.version, expectedRevision, digests }));
+      return digests;
+    });
+    this.retention.cleanup(digests);
+    this.retention.archive();
+    return { releaseId, discarded: true };
   }
 
   async validate(releaseId: string, actor: string, authorize: ReleaseAuthorize): Promise<PlatformRelease> {
@@ -348,22 +498,23 @@ export class PlatformReleaseCatalog {
       const apk = artifacts.find(item => item.kind === 'apk');
       const signed = artifacts.find(item => item.kind === 'manifest');
       requireRelease(signed, 'release/artifacts-required', 409);
-      manifest = await this.verifyAppManifest(release, apk, boxedBlob(signed));
+      manifest = await this.retention.protect(releaseId, artifacts, () => this.verifyAppManifest(release, apk, boxedBlob(signed)));
     }
     return this.write(actor, authorize, now => {
       const current = this.draft(releaseId);
       requireRelease(current.revision === release.revision, 'release/revision-conflict', 409);
       if (manifest) requireRelease(manifest.expiresAt > now, 'release/manifest-expired');
+      const expiresAt = manifest?.expiresAt ?? this.admit(this.releaseView(current), now);
       if (current.validatedAt === null || (manifest && !this.apkAdmissionMatches(releaseId))) {
         if (manifest) {
           const name = manifest.fileUrl;
-          const existing = this.store.db.prepare("SELECT 1 FROM platform_release_artifacts WHERE kind='apk' AND reference=? AND release_id<>?").get(name, releaseId);
+          const existing = this.store.db.prepare("SELECT 1 FROM platform_release_artifacts WHERE kind='apk' AND discarded=0 AND reference=? AND release_id<>?").get(name, releaseId);
           requireRelease(!existing, 'release/artifact-name-exists', 409);
           this.store.db.prepare('UPDATE platform_release_artifacts SET reference=? WHERE release_id=? AND target=?').run(name, releaseId, APP_APK);
           this.recordApkAdmission(releaseId, manifest);
         }
         this.store.db.prepare('UPDATE platform_releases SET validated_at=?,expires_at=?,revision=revision+1 WHERE release_id=?')
-          .run(now, manifest?.expiresAt ?? null, releaseId);
+          .run(now, expiresAt, releaseId);
         this.store.audit(now, 'release/validated', actor, releaseId);
       }
       return this.getRelease(releaseId);
@@ -451,6 +602,7 @@ export class PlatformReleaseCatalog {
         let targetReleaseId: string | null;
         if (request.action === 'publish') {
           requireRelease(release.status === 'draft' && release.validatedAt !== null, 'release/not-validated-draft', 409);
+          this.admit(this.releaseView(release), now);
           if (release.product === 'app') {
             requireRelease(this.apkAdmissionMatches(release.releaseId), APK_ADMISSION_REQUIRED, 409);
             requireRelease(release.expiresAt !== null && release.expiresAt > now, 'release/manifest-expired', 409);
@@ -495,7 +647,7 @@ export class PlatformReleaseCatalog {
   private release(id: string): ReleaseRow {
     this.ensureOpen();
     requireRelease(releaseIdIsValid(id), 'release/invalid-id');
-    const release = this.store.db.prepare(`${RELEASES} WHERE release_id=?`).get(id) as ReleaseRow | undefined;
+    const release = this.store.db.prepare(`${RELEASES} WHERE release_id=? AND status<>'discarded'`).get(id) as ReleaseRow | undefined;
     requireRelease(release, 'release/not-found', 404);
     return release;
   }
@@ -507,6 +659,7 @@ export class PlatformReleaseCatalog {
   }
 
   private insertDraft(draft: ReturnType<typeof parseDraft>, actor: string, now: number): string {
+    if (draft.artifacts.length) this.admit(draft, now);
     const releaseId = `release_${randomUUID()}`;
     this.store.db.prepare(`INSERT INTO platform_releases(release_id,product,version,version_code,compatibility,upgrade_instructions,created_by,created_at)
       VALUES (?,?,?,?,?,?,?,?)`).run(releaseId, draft.product, draft.version, draft.versionCode ?? null,
@@ -518,7 +671,7 @@ export class PlatformReleaseCatalog {
 
   private appDraftForUpload(version: string, versionCode: number, blob: StoredBlob): ReleaseRow | undefined {
     this.ensureOpen();
-    const row = this.store.db.prepare("SELECT release_id FROM platform_releases WHERE product='app' AND version=?").get(version);
+    const row = this.store.db.prepare("SELECT release_id FROM platform_releases WHERE product='app' AND version=? AND status<>'discarded'").get(version);
     if (!row) return undefined;
     const draft = this.draft(String(row.release_id));
     requireRelease(draft.versionCode === versionCode, 'release/version-code-conflict', 409);
@@ -528,17 +681,21 @@ export class PlatformReleaseCatalog {
   }
 
   private artifacts(releaseId: string): ReleaseArtifact[] {
-    return (this.store.db.prepare(ARTIFACTS).all(releaseId) as ArtifactRow[]).map(({ sizeBytes, ...other }) =>
-      sizeBytes === null ? other : { ...other, sizeBytes });
+    return (this.store.db.prepare(ARTIFACTS).all(releaseId) as ArtifactRow[]).map(({ sizeBytes, manifest, ...other }) =>
+      ({ ...other, ...(sizeBytes === null ? {} : { sizeBytes }), ...(manifest === null ? {} : { manifest: JSON.parse(manifest) }) }));
   }
 
   private releaseView({ compatibility, ...row }: ReleaseRow): PlatformRelease {
-    return { ...row, compatibility: JSON.parse(compatibility) as ReleaseCompatibility, artifacts: this.artifacts(row.releaseId) };
+    const artifacts = this.artifacts(row.releaseId);
+    const apk = artifacts.find(a => a.kind === 'apk');
+    const archived = apk && row.publishedAt !== null && this.retention.archived(apk.sha256);
+    return { ...row, compatibility: JSON.parse(compatibility) as ReleaseCompatibility, artifacts, ...(archived && { apkArchived: true }) };
   }
 
   private insertArtifact(releaseId: string, artifact: ReleaseArtifact): void {
-    this.store.db.prepare('INSERT INTO platform_release_artifacts VALUES (?,?,?,?,?,?)').run(releaseId, artifact.target,
-      artifact.kind, artifact.reference, artifact.sha256, artifact.sizeBytes ?? null);
+    this.store.db.prepare(`INSERT INTO platform_release_artifacts(release_id,target,kind,reference,sha256,size_bytes,manifest)
+      VALUES (?,?,?,?,?,?,?)`).run(releaseId, artifact.target, artifact.kind, artifact.reference, artifact.sha256,
+      artifact.sizeBytes ?? null, artifact.manifest ? platformCanonicalJson(artifact.manifest) : null);
   }
 
   private addArtifact(release: ReleaseRow, artifact: ReleaseArtifact): boolean {
@@ -546,6 +703,7 @@ export class PlatformReleaseCatalog {
     const existing = artifacts.find(item => item.target === artifact.target);
     if (existing) {
       requireRelease(existing.kind === artifact.kind && existing.sha256 === artifact.sha256 && existing.sizeBytes === artifact.sizeBytes
+        && (!artifact.manifest || (existing.manifest && platformCanonicalJson(existing.manifest) === platformCanonicalJson(artifact.manifest)))
         && (existing.reference === artifact.reference || artifact.kind === 'apk'), 'release/target-exists', 409);
       return false;
     }
@@ -589,9 +747,17 @@ export class PlatformReleaseCatalog {
       || (error instanceof PlatformReleaseError && ['release/object-mismatch', 'release/storage-invalid'].includes(error.code));
   }
 
-  private ensureObjects(releaseId: string): void {
-    for (const artifact of this.artifacts(releaseId)) {
-      if (artifact.kind === 'apk' || artifact.kind === 'manifest') this.files.materialize(boxedBlob(artifact));
+  private ensureObjects(releaseId: string, allowStaging = true): void {
+    const artifacts = this.artifacts(releaseId);
+    for (const artifact of artifacts) {
+      if (artifact.kind === 'apk' || artifact.kind === 'manifest') this.files.materialize(boxedBlob(artifact), allowStaging);
+    }
+    if (artifacts.some(a => a.kind === 'apk')) {
+      try { this.verifyLegacyManifest(releaseId); }
+      catch (error) {
+        if (error instanceof PlatformReleaseError) throw new PlatformReleaseError('release/object-mismatch', 503);
+        throw error;
+      }
     }
   }
 
@@ -606,6 +772,13 @@ export class PlatformReleaseCatalog {
       return this.freeze(product, record, APK_ADMISSION_REQUIRED)!;
     }
     if (actual === previous) {
+      if (record.action === 'publish' && (product === 'bridge' || product === 'bot-runtime')) {
+        const release = this.getRelease(record.releaseId);
+        // Only pre-migration Bridge operations have no signed expiry. Never create one via operate().
+        if (this.candidate(product, record.expectedFeedRevision + 1, record.operationId, record.targetReleaseId) !== record.candidate
+          || (product === 'bot-runtime' || release.expiresAt !== null || release.artifacts.some(item => item.manifest))
+            && this.signatureStatus(release) !== 'verified') return this.fail(record, 'release/offline-manifest-invalid');
+      }
       if (record.action === 'publish' && product === 'app') {
         const expiresAt = this.release(record.releaseId).expiresAt;
         if (expiresAt === null || expiresAt <= this.store.trustedNow()) return this.fail(record, 'release/manifest-expired');
@@ -629,7 +802,7 @@ export class PlatformReleaseCatalog {
       }
       this.fault('after-switch', record, inject);
     } else {
-      try { if (record.targetReleaseId) this.ensureObjects(record.targetReleaseId); }
+      try { if (record.targetReleaseId) this.ensureObjects(record.targetReleaseId, false); }
       catch (error) {
         if (this.badObject(error)) return this.freeze(product, record, 'release/object-mismatch')!;
         throw error;
@@ -641,6 +814,7 @@ export class PlatformReleaseCatalog {
     this.fault('before-reconcile', record, inject);
     if (this.files.actual(product) !== target) return this.freeze(product, record, 'release/live-diverged')!;
     record = this.finalize(record);
+    if (product === 'app') this.retention.settled(record.releaseId, record.targetReleaseId);
     this.fault('after-reconciled', record, inject);
     return record;
   }
@@ -688,6 +862,8 @@ export class PlatformReleaseCatalog {
       changes(this.store.db.prepare(`UPDATE platform_release_feeds SET revision=revision+1,live_release_id=?,digest=?
         WHERE product=? AND revision=? AND digest IS ? AND frozen=0`)
         .run(targetReleaseId, targetFeedDigest, product, expectedFeedRevision, previousFeedDigest).changes);
+      if (product === 'app' && action === 'publish') this.store.db.prepare(`DELETE FROM platform_release_apk_archives
+        WHERE sha256 IN (SELECT sha256 FROM platform_release_artifacts WHERE release_id=? AND kind='apk')`).run(releaseId);
       this.store.audit(now, `release/${to}`, record.actor, releaseId, JSON.stringify({ operationId, product, revision: expectedFeedRevision + 1 }));
       return this.finish(record, 'reconciled', now, null);
     });

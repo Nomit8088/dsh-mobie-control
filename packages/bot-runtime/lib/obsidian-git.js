@@ -138,6 +138,8 @@ export function classifyGitFailure(args, stderr) {
             return "offline";
     }
 }
+let activeWorkers = 0;
+export function hasObsidianGitWorker() { return activeWorkers > 0; }
 export function runObsidianGitProcess(command) {
     checkObsidianAbort(command.signal);
     return new Promise((resolve, reject) => {
@@ -150,6 +152,7 @@ export function runObsidianGitProcess(command) {
             stdio: ["ignore", "ignore", "ignore", "ipc"],
             serialization: "advanced",
         });
+        activeWorkers++;
         const stop = () => {
             if (worker.pid !== undefined) {
                 try {
@@ -167,6 +170,7 @@ export function runObsidianGitProcess(command) {
             stop();
         });
         worker.once("close", () => {
+            activeWorkers--;
             clearTimeout(timeout);
             command.signal?.removeEventListener("abort", stop);
             if (command.signal?.aborted)

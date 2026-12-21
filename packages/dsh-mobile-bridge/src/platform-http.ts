@@ -289,6 +289,7 @@ export async function signPlatformRequest(
     identity: PlatformIdentityFields;
     bearer?: string;
     resources?: { platformId: string; time(): PlatformTime };
+    hostControl?: { platformId: string; time(): PlatformTime };
   },
 ): Promise<{ headers: Record<string, string>; body?: string }> {
   const bodyDigest = sha256Hex(platformCanonicalJson(input.payload));
@@ -322,15 +323,16 @@ export async function signPlatformRequest(
     });
   }
   const challenge = challengeResponse.json<PlatformChallenge>();
-  if (input.resources && (challengeResponse.headers[header] !== capability
+  const control = input.resources ?? input.hostControl;
+  if (control && ((input.resources && challengeResponse.headers[header] !== capability)
     || !parsePlatformChallenge(challenge) || challenge.purpose !== 'host-control'
     || challenge.issuer !== input.identity.hostId || challenge.origin !== transport.origin
-    || challenge.audience.kind !== 'platform' || challenge.audience.platformId !== input.resources.platformId
+    || challenge.audience.kind !== 'platform' || challenge.audience.platformId !== control.platformId
     || challenge.subject !== null || challenge.connectionNonce !== null || challenge.loginSessionId !== null
     || challenge.leaseId !== null || challenge.bindingId !== null || challenge.method !== input.method
     || challenge.path !== input.path || challenge.bodyDigest !== bodyDigest
-    || !checkPlatformWindow(challenge.issuedAt, challenge.expiresAt, input.resources.time()).ok)) {
-    throw new Error('platform-http: invalid resource challenge');
+    || !checkPlatformWindow(challenge.issuedAt, challenge.expiresAt, control.time()).ok)) {
+    throw new Error(input.resources ? 'platform-http: invalid resource challenge' : 'platform-http: invalid host control challenge');
   }
   const purpose: "app-proof" | "host-proof" = input.identity.deviceId !== null ? "app-proof" : "host-proof";
   const issuer = input.identity.deviceId ?? input.identity.hostId;

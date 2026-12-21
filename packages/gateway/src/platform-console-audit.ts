@@ -26,6 +26,8 @@ type AuditRow = {
   operation_id: string | null;
   affected_account: string | null;
   result_digest: string | null;
+  operation_status: string | null;
+  delivery_id: string | null;
 };
 
 const eventLabels: Record<string, string> = {
@@ -90,10 +92,14 @@ function summary(row: AuditRow, names: ReadonlyMap<string, string>): string {
   if (row.event === 'control.ack' && detail && ['applied', 'blocked', 'failed', 'unknown'].includes(detail)) {
     const digest = row.result_digest && /^[0-9a-f]{64}$/.test(row.result_digest) ? ` · 结果摘要 ${code(row.result_digest)}` : '';
     const states: Record<string, string> = { applied: '已生效', blocked: '已阻止', failed: '失败', unknown: '结果未知' };
-    return `Bridge ${states[detail]}${digest}${resultLink ? ` · ${resultLink}` : ''}`;
+    return `Bridge ${states[detail]}${digest}${resultLink ? ` · ${resultLink}` : ''}${row.delivery_id ? '' : ' · 仅存审计，投递明细不可用'}`;
   }
-  if (row.event === 'control.submit' && operationIdCheck(detail)) return resultLink || code(detail);
+  if (row.event === 'control.submit' && operationIdCheck(detail)) {
+    const status = row.operation_status;
+    return `${resultLink || code(detail)} · 操作状态 ${status ? code(status) : '无记录'}`;
+  }
   if ((row.event === 'control.login-revocation' || row.event === 'session-share.issue') && operationIdCheck(detail)) {
+    if (row.event === 'control.login-revocation' && !row.delivery_id) return `${code(detail)} · 仅存审计，投递明细不可用`;
     return operationId === detail ? resultLink : `${code(detail)}${resultLink ? ` · ${resultLink}` : ''}`;
   }
   if (row.event === 'control.rejected' && detail) {
@@ -127,12 +133,13 @@ function summary(row: AuditRow, names: ReadonlyMap<string, string>): string {
 
 export function consoleAudit(context: ConsoleContext, store: PlatformStore, id?: string, lookups?: AuditLookups): string {
   const names = labelLookup(lookups);
-  const revocation = `json_extract(d.body,'$.kind')='login-revocation'`;
+  const revocation = `json_extract(CASE WHEN json_valid(d.body) THEN d.body END,'$.kind')='login-revocation'`;
   const revocationAccount = `CASE WHEN ${revocation} THEN json_extract(d.body,'$.revocation.accountId') END`;
-  const recent = `SELECT a.at,a.event,a.actor,a.subject,a.detail,
+  const recent = `SELECT a.at,a.event,a.actor,a.subject,a.detail,d.operation_id AS delivery_id,
       coalesce(o.operation_id, CASE WHEN ${revocation} AND d.parent_operation_id IS NULL THEN d.operation_id END) AS operation_id,
       coalesce(r.account_id, ${revocationAccount}) AS affected_account,
-      CASE WHEN a.event='control.ack' AND a.detail=json_extract(d.ack,'$.status')
+      json_extract(CASE WHEN json_valid(o.body) THEN o.body END,'$.status') AS operation_status,
+      CASE WHEN a.event='control.ack' AND a.detail=json_extract(CASE WHEN json_valid(d.ack) THEN d.ack END,'$.status')
         THEN json_extract(d.ack,'$.resultDigest') END AS result_digest
     FROM platform_audit a
     LEFT JOIN platform_control_outbox d ON d.host_id=CASE a.event WHEN 'control.ack' THEN a.actor WHEN 'control.login-revocation' THEN a.subject END

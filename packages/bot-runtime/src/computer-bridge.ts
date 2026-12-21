@@ -364,6 +364,10 @@ export class ComputerBridgeServer {
     return this.#controlMode;
   }
 
+  get hasComputerActivity(): boolean {
+    return this.#trackedSessions.size > 0 || this.#pendingRpcs.size > 0 || this.#controlMode !== "idle";
+  }
+
   getContext(): BotComputerContext {
     return {
       ...this.#context,

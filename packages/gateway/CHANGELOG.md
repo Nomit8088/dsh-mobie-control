@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+- 增加管理员只读升级中心、Bot Runtime 版本库存和独立持钥观测。App 沿用原 Feed，Gateway 仅展示运行版本与信任状态。
+- 发布目录兼容 v24/v25，新增 Bot Runtime 和 Bridge/Bot 离线清单准入。App 发布后释放无引用暂存，默认保留 live 与最近两版历史 APK，新增受审计的整份草稿废弃。
+- 从未发布的失败候选废弃后释放版本和 APK 文件名，回收无引用的已物化 APK，保留原操作凭证。Bridge 空能力清单支持省略字段或显式空数组，验签仍使用原文。
+- 新增控制面三表定期裁剪、只读预演和停服压缩，回收投递明细后保留原操作及审计。参见[维护指南](../../docs/gateway/operations.md#控制面历史维护)。
+
 - Bot DSH lease 增加当前 Gateway `policyRevision`。Timeline scope digest 可据此在 Bridge 与 Runtime 重新核对策略修订，旧 lease 在策略修订变化后 fail-closed。
 
 - 新增独立 `CETUS_APP_RELEASE_KEY_FILE` 与 App 自动发布 API。会话可使用 `pnpm release:app` 完成 APK 暂存、清单上传、校验和发布，密钥不能操作撤回、Bridge、Gateway 或其他管理台功能。发布响应丢失时按同一 `operationId` 查询，只有 `reconciled` 才报告成功。

@@ -120,6 +120,10 @@ export declare function signPlatformRequest(transport: PlatformHttpTransport, ke
         platformId: string;
         time(): PlatformTime;
     };
+    hostControl?: {
+        platformId: string;
+        time(): PlatformTime;
+    };
 }): Promise<{
     headers: Record<string, string>;
     body?: string;

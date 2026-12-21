@@ -193,6 +193,12 @@ export declare class BotLedger {
     readonly threads: BotThreadStore;
     get tasks(): TaskService;
     get commands(): TaskCommands;
+    /** Read persisted work after a restart, without initializing optional task tables. */
+    upgradeActivity(): {
+        task: boolean;
+        plan: boolean;
+        uncertain: boolean;
+    };
     /** P4-D snapshot store, present only after {@link enableTaskFiles}. */
     get taskFiles(): TaskFileStore | undefined;
     /** Create the P4-D snapshot store on this ledger database (idempotent). Purges follow Bot/account deletion. */

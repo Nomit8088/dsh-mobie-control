@@ -18,6 +18,7 @@ export declare const CONSOLE_ROUTES: {
     readonly me: "/me";
     readonly releases: "/console/releases";
     readonly versions: "/console/versions";
+    readonly upgrades: "/console/upgrades";
     readonly myVersions: "/me/versions";
     readonly myWebhooks: "/me/webhooks";
     readonly control: "/admin/control";

@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   BOT_CONTROL_MAX_WAIT_MS, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER,
+  PLATFORM_BOT_NODE_OBSERVATION_PATH, PLATFORM_BRIDGE_OBSERVATION_PATH,
   PLATFORM_APP_BOTS_PATH, PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH, PLATFORM_APP_BOT_PUSH_RESOLVE_PATH, PLATFORM_APP_BOT_PUSH_STATUS_PATH,
   PLATFORM_BOT_CONNECT_PATH, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH,
   PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_NODE_USAGE_PATH, PLATFORM_TRUST_KEYS_PATH,
@@ -190,6 +191,7 @@ const proofRoutes = {
   '/api/v1/bridge/control-acks': ['host-control-ack', 'POST', true],
   [PLATFORM_SHARE_AUTHORIZATIONS_PATH]: ['session-share', 'POST', true],
   [PLATFORM_BRIDGE_SESSION_REPORTS_PATH]: ['host-control', 'POST', true],
+  [PLATFORM_BRIDGE_OBSERVATION_PATH]: ['host-control', 'POST', true],
   [PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH]: ['host-control', 'POST', true],
   [PLATFORM_BRIDGE_PUSH_EVENTS_PATH]: ['host-control', 'POST', true],
 } as const;
@@ -202,6 +204,7 @@ const botNodeRoutes: Record<string, readonly [BotNodeProofPurpose, 'POST' | 'GET
   '/api/v1/bot-nodes/resources/skills/inventory': ['bot-node-control', 'POST'],
   [PLATFORM_BOT_NODE_REGISTER_PATH]: ['bot-node-register', 'POST'],
   [PLATFORM_BOT_NODE_REPORT_PATH]: ['bot-node-control', 'POST'],
+  [PLATFORM_BOT_NODE_OBSERVATION_PATH]: ['bot-node-control', 'POST'],
   [PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH]: ['bot-node-control', 'POST'],
   [PLATFORM_BOT_NODE_TASK_LEASES_PATH]: ['bot-node-control', 'POST'],
   [PLATFORM_BOT_NODE_DSH_LEASES_PATH]: ['bot-node-control', 'POST'],
@@ -301,7 +304,7 @@ export class PlatformApi {
     this.proofs = new PlatformProofs(store);
     this.botProofs = new PlatformBotProofs(store);
     this.versions = new PlatformVersionInventory(store, control);
-    this.web = new PlatformWeb(store, auth, control, this.versions, overlay, push.webhooks, bots, signing.trust);
+    this.web = new PlatformWeb(store, auth, control, this.versions, overlay, push.webhooks, bots, signing.trust, releases);
     this.web.skillLibrary = this.library;
     this.releaseWeb = new PlatformReleaseWeb(store, auth, control, this.versions, releases);
   }
@@ -312,7 +315,7 @@ export class PlatformApi {
     if (proofRoutes[path][2]) {
       requirePlatform(hostId && !deviceId && !registrationId);
       const metadataRoute = path === envPaths.plan || path === envPaths.report || isSetupHostPath(path) || skillMethodForPath('host', path) !== null || skillMethodForPath('library', path) !== null
-        || path === PLATFORM_SHARE_AUTHORIZATIONS_PATH || path === PLATFORM_BRIDGE_SESSION_REPORTS_PATH
+        || path === PLATFORM_SHARE_AUTHORIZATIONS_PATH || path === PLATFORM_BRIDGE_SESSION_REPORTS_PATH || path === PLATFORM_BRIDGE_OBSERVATION_PATH
         || path === resourceReport || path === resourcePoll || path === resourceAck
         || path === PLATFORM_NAS_REPORT_PATH || path === PLATFORM_NAS_AUTHORIZE_PATH
         || path === PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH || path === PLATFORM_BRIDGE_PUSH_EVENTS_PATH;
@@ -1157,6 +1160,16 @@ export class PlatformApi {
         this.control.noteHostContact(hostId, now);
         jsonResponse(res, 200, result); return;
       }
+      case PLATFORM_BRIDGE_OBSERVATION_PATH: {
+        const { hostId, now } = consume(now => {
+          const hostId = identity().issuer;
+          this.versions.recordObservation('bridge', hostId, body, now, proof.payload.challenge.issuedAt);
+          this.versions.recordHostContact(hostId, now);
+          return { hostId, now };
+        });
+        this.control.noteHostContact(hostId, now);
+        jsonResponse(res, 200, { reportedAt: now }); return;
+      }
       case PLATFORM_BRIDGE_SESSION_REPORTS_PATH: {
         const report = parsePlatformSessionInventoryReport(body);
         requirePlatform(report);
@@ -1221,7 +1234,7 @@ export class PlatformApi {
 
   private botNodeIdentity(path: string, nodeId: string, publicKey: string | null): BotNodeProofIdentity {
     requirePlatform(isBotNodeId(nodeId));
-    const pinned = (path === PLATFORM_BOT_NODE_REPORT_PATH || path === PLATFORM_BOT_NODE_USAGE_PATH
+    const pinned = (path === PLATFORM_BOT_NODE_REPORT_PATH || path === PLATFORM_BOT_NODE_USAGE_PATH || path === PLATFORM_BOT_NODE_OBSERVATION_PATH
       || path === PLATFORM_BOT_NODE_PUSH_EVENTS_PATH || path === PLATFORM_BOT_NODE_DSH_LEASES_PATH
       || path === PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH || path === PLATFORM_BOT_NODE_TASK_LEASES_PATH
       || path === envPaths.nodeList || path === PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH || skillMethodForPath('node', path))
@@ -1324,10 +1337,20 @@ export class PlatformApi {
           const node = identity();
           const registered = this.bots.registerNode(body);
           requirePlatform(registered.nodeId === node.nodeId && registered.publicKey === node.publicKey, 'auth/invalid');
+          this.versions.resetObservation(registered.nodeId, registered.nodeEpoch, now);
           return { registered, now };
         });
         this.bots.noteNodeContact(registered.nodeId, now);
         jsonResponse(res, 202, registered); return;
+      }
+      case PLATFORM_BOT_NODE_OBSERVATION_PATH: {
+        const { nodeId, now } = consume(now => {
+          const nodeId = identity().nodeId;
+          this.versions.recordObservation('bot-runtime', nodeId, body, now, proof.payload.challenge.issuedAt);
+          return { nodeId, now };
+        });
+        this.bots.noteNodeContact(nodeId, now);
+        jsonResponse(res, 200, { reportedAt: now }); return;
       }
       case PLATFORM_BOT_NODE_REPORT_PATH: {
         const { nodeId, now, result } = consume(now => {

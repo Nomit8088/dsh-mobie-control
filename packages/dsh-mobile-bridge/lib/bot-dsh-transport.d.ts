@@ -73,6 +73,7 @@ export declare class BotDshTransport {
     constructor(options: BotDshTransportOptions);
     handleUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer): void;
     hasReadyCapacity(): boolean;
+    get busy(): boolean;
     retire(connection: BotDshConnection): void;
     recheckConnections(): void;
     acquireRequest(): boolean;

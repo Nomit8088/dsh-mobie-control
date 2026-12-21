@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- 新增[升级中心只读观测](../../docs/bridge/development.md#升级中心只读观测)。Bridge 每 30 秒独立签名上报加载时安装树摘要、能力、健康与忙闲原因。旧 Gateway 可继续使用原登记和控制流程，缺少忙闲证据时保留未知，不声明排空或升级能力。
+
 - 收紧 `session/timeline/summary`。未协商 `bot/v1/dsh-timeline-read`、scope digest、lease `policyRevision`、workspace owner 或可信 binding verifier 时均拒绝。Timeline capability 继续独立于 observe，旧客户端保持原只读降级。
 - 生产 Bridge 装配现在直接复核当前 PlatformPlane 的有效 policy、Bot host grant、workspace owner 和可信时间。Bot、space、thread 由已认证 Timeline connection digest 绑定，测试 verifier 仍可覆盖生产判定。
 

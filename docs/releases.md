@@ -80,3 +80,38 @@ prepare 的 `checks: not-run` 表示仅做版本/Git 预检，不是测试通过
 - **Gateway**：当前编译产物与 protocol 依赖、运行配置与部署资产。数据库迁移/备份、在线连接和凭据处理见[网关运维](gateway/operations.md)。
 
 相关文件：[发布工具](../tools/release/module-release.mjs)、[版本检查测试](../tools/release/module-release.test.mjs)、[兼容规则](shared/compatibility.md)。
+
+## Bridge 与 Bot Runtime 离线清单
+
+P1 支持登记制品引用和签名清单。登记不会上传压缩包或镜像，也不会触发节点升级。Bot Runtime 清单独立于上面的版本和 tag 命令。App 继续使用原有 APK 清单。
+
+在隔离发布机上准备专用 Ed25519 密钥对。私钥文件存 PKCS#8 DER，公钥文件存原始 32 字节，均编码为单行、无填充的 base64url 文本。私钥文件仅发布者可读，放在仓库、Gateway 和节点运行环境之外。独立核对公钥后，Gateway 配置 `CETUS_RELEASE_PUBLIC_KEY` 为公钥文本，`CETUS_BOT_REPOSITORIES` 为逗号分隔的完整允许仓库名。缺少可信公钥或相应 Bot 仓库时不能通过校验。
+
+每个目标准备一份 UTF-8 JSON 正文，最多 64 KiB，不含 `sig` 或额外字段。下面是 Bot 示例，签发前按实际制品替换版本、目标、摘要、兼容约束和时间。
+
+```json
+{
+  "v": "dshmobile/release-manifest/v1",
+  "product": "bot-runtime",
+  "version": "1.2.3",
+  "target": "linux-amd64",
+  "reference": "ghcr.io/example/bot@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "compatibility": { "protocol": "bot/v1", "capabilities": [], "minDatabaseVersion": 1 },
+  "issuedAt": 1797811200000,
+  "expiresAt": 1800403200000
+}
+```
+
+- 版本为 `X.Y.Z`。时间为正整数 Unix 毫秒，要求 `issuedAt <= now < expiresAt`。`sha256` 为 64 位小写十六进制。
+- Bot 从可信构建记录取得 OCI digest，必须与 `reference` 的摘要相同。白名单逐项精确匹配 `registry/repo`，禁止 tag、通配符和路径前缀匹配。`sizeBytes` 可选，若提供须为正整数。`capabilities` 列出必要能力，无要求时显式传 `[]`。`minDatabaseVersion` 为最低数据库版本正整数。离线工具不访问 Registry，也不验证运行中的镜像。
+- Bridge 改用 `product: "bridge"`、`target: "npm"` 和 `compatibility: {"protocol":"mobile/v3","dsh":"0.3.0-rc.4"}`，可附 `capabilities`。引用只接受 `@dsh-mobile/bridge@<version>` 或 `https://github.com/Nomit8088/dsh-mobie-control/releases/download/bridge%2Fv<version>/<文件名>.tgz`（也接受 `.tar.gz`）。填入实际压缩包的 `sha256` 与必填的 `sizeBytes`。签发和离线验签都检查同一份包的字节数、摘要及包内 `package/package.json` 的 `name`、`version`、`engines.dsh`。使用普通 npm tar 条目，压缩大小最多 64 MiB，解压最多 256 MiB，拒绝链接和扩展头。Gateway 按当前目标 DSH 精确校验 `dsh`。
+
+从仓库根目录运行[离线工具](../tools/release/release-manifest.mjs)。以下变量分别指向已核对的公钥、私钥和本地制品。Bot 的 `--bot-repository` 应来自独立可信配置。Bridge 将两条命令中的 `--bot-repository ghcr.io/example/bot` 均替换为 `--bridge-package $tarball`。
+
+```powershell
+node tools/release/release-manifest.mjs sign --input body.json --public-key-file $publicKeyFile --private-key-file $privateKeyFile --bot-repository ghcr.io/example/bot --out signed.json
+node tools/release/release-manifest.mjs verify --input signed.json --public-key-file $publicKeyFile --bot-repository ghcr.io/example/bot
+```
+
+[共享协议](../packages/mobile-protocol/src/release-manifest.ts)使用 UTF-8 编码的 `DSHMOBILE-RELEASE-MANIFEST-V1`、一个 LF 和 `platformCanonicalJson` 规范化正文作为签名输入。签发后追加 `sig: {"alg":"Ed25519","sig":"<64 字节签名的无填充 base64url>"}`，用独立公钥自验通过才写入新文件，拒绝覆盖。命令失败返回非零。登记时将签名 JSON 对象原样放入对应制品的 `manifest`，保持版本、目标、引用、摘要、大小及兼容约束一致，Bridge 使用 `kind: "package"`，Bot 使用 `kind: "image"`。参见[网关运维](gateway/operations.md#管理台发布与撤回)。

@@ -1,3 +1,13 @@
+export const PLATFORM_OBSERVATION_SCHEMA = `
+CREATE TABLE IF NOT EXISTS platform_version_observations (
+  target_id TEXT PRIMARY KEY,
+  auth_epoch INTEGER NOT NULL CHECK (auth_epoch > 0),
+  registered_at INTEGER,
+  observed_at INTEGER,
+  report TEXT,
+  CHECK ((observed_at IS NULL) = (report IS NULL))
+) STRICT;
+`;
 export const PLATFORM_VERSION_SCHEMA = `
 CREATE TABLE platform_host_versions (
   host_id TEXT PRIMARY KEY REFERENCES platform_control_hosts(host_id),

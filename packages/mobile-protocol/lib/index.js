@@ -6,6 +6,7 @@ export * from "./account.js";
 export * from "./util.js";
 export * from "./sign.js";
 export * from "./update.js";
+export * from "./release-manifest.js";
 export * from "./frames.js";
 export * from "./goals.js";
 export * from "./controls.js";

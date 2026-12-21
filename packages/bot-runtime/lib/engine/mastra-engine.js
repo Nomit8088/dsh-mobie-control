@@ -461,6 +461,10 @@ export class MastraEngine {
     #scheduleAborts = new Map();
     #scheduleCleanupTimers = new Set();
     #started = false;
+    #preparingSchedules = 0;
+    get started() { return this.#started; }
+    get hasActiveTurn() { return this.#activeTurns.size > 0; }
+    get hasActiveSchedule() { return this.#preparingSchedules > 0 || this.#scheduleAborts.size > 0; }
     #stopped = false;
     constructor(options) {
         this.#options = options;
@@ -517,7 +521,8 @@ export class MastraEngine {
                         return null;
                     // Mastra wakes a threaded schedule with sendSignal and no turn request context.
                     // Without tools and the selected model, the run writes a tool call as plain text.
-                    const requestContext = await this.bindScheduleRun(ctx.schedule.id);
+                    this.#preparingSchedules++;
+                    const requestContext = await this.bindScheduleRun(ctx.schedule.id).finally(() => { this.#preparingSchedules--; });
                     if (!requestContext)
                         return null;
                     return {

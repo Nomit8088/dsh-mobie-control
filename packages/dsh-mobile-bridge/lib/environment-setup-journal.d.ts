@@ -115,6 +115,8 @@ export interface SetupLockOwner {
     generation: number;
     token: string;
 }
+/** Local positive evidence only. Production preview has no cross-process journal root. */
+export declare function hasLocalSetupLock(): boolean;
 /**
  * Generation lock holding `pid:token`. Returns null while another live owner holds it. Calls in one process
  * are serialized; across processes a dead owner's generation is superseded by an O_EXCL creator, never

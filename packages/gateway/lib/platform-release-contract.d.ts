@@ -1,5 +1,5 @@
-import { type SignedApkUpdateManifest } from '@dsh-mobile/protocol';
-export declare const RELEASE_PRODUCTS: readonly ["app", "bridge", "gateway"];
+import { type SignedApkUpdateManifest, type SignedReleaseManifest } from '@dsh-mobile/protocol';
+export declare const RELEASE_PRODUCTS: readonly ["app", "bridge", "bot-runtime", "gateway"];
 export declare const APK_PREFIX = "/v1/updates/apk/";
 export declare const MAX_MANIFEST_BYTES: number;
 export declare class PlatformReleaseError extends Error {
@@ -17,11 +17,13 @@ export type ReleaseArtifact = {
     reference: string;
     sha256: string;
     sizeBytes?: number;
+    manifest?: SignedReleaseManifest;
 };
 export type ReleaseCompatibility = {
     protocol: string;
     capabilities?: string[];
     dsh?: string;
+    minDatabaseVersion?: number;
 };
 export type ReleaseDraftInput = {
     product: ReleaseProduct;
@@ -44,6 +46,7 @@ export type PlatformRelease = Omit<ReleaseDraftInput, 'artifacts' | 'versionCode
     expiresAt: number | null;
     publishedAt: number | null;
     withdrawnAt: number | null;
+    apkArchived?: boolean;
 };
 export type ReleaseOperationInput = {
     operationId: string;
@@ -71,9 +74,10 @@ export type ReleaseFeed = {
     frozen: boolean;
 };
 export declare function releaseIdIsValid(id: unknown): id is string;
+export declare function compareVersion(installed: string, available: string): number | null;
 export declare function parseOperation(input: unknown): ReleaseOperationInput;
-export declare function parseRegistration(product: ReleaseProduct, version: string, input: unknown): ReleaseArtifact;
-export declare function parseDraft(input: unknown): Omit<ReleaseDraftInput, 'artifacts'> & {
+export declare function parseRegistration(product: ReleaseProduct, version: string, input: unknown, botRepositories?: readonly string[]): ReleaseArtifact;
+export declare function parseDraft(input: unknown, botRepositories?: readonly string[]): Omit<ReleaseDraftInput, 'artifacts'> & {
     artifacts: ReleaseArtifact[];
 };
 export declare function manifestFromBytes(bytes: Buffer): SignedApkUpdateManifest;

@@ -1,5 +1,9 @@
 # 功能现状与环境依赖
 
+## 升级中心 P1
+
+在 `4bfe2a2` 基线上以隔离密钥、[生产形 v24/v25 发布目录](../../packages/gateway/test/platform-release.test.mjs)和[控制面副本](../../packages/gateway/test/platform-maintenance.test.mjs)验证迁移、历史回收、压缩与重开。管理员[聚合查询](../../packages/gateway/test/platform-upgrades.test.mjs)复用 App Feed 并只读核对节点和 Gateway。尚未验证生产库容量、生产签名公钥与仓库白名单、真实宿主和镜像部署。P2/P3 的排空、执行、回滚与宿主探针尚未实施。
+
 ## 长期任务话题
 
 基于 `f99cda1` 的工作区运行 `node --test packages/{mobile-protocol,bot-runtime}/test/p5-*.test.mjs apps/mobile/test/p5-*.test.mjs`。[签名回环](../../apps/mobile/test/p5-loop.test.mjs)使用两个本机连接、真实节点和模拟电脑，覆盖原卡、中心、追问、撤权和归档恢复。[账本测试](../../packages/bot-runtime/test/p5-ledger.test.mjs)用隔离 SQLite 和合成整体终态验证预演与并发写入。设置 `CETUS_P5_BASE` 指向带依赖和原构建产物的独立旧版根目录可复测有数据升级与回退。

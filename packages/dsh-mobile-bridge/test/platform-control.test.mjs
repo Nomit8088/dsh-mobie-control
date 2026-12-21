@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { WebSocket } from 'ws';
-import { CONTROL_STREAM_PATH, CONTROL_STREAM_VERSION, CONTROL_STREAM_HELLO } from '@dsh-mobile/protocol';
+import { CONTROL_STREAM_PATH, CONTROL_STREAM_VERSION, CONTROL_STREAM_HELLO, PLATFORM_BRIDGE_OBSERVATION_PATH } from '@dsh-mobile/protocol';
+import { bridgeObservation } from '../src/upgrade-observation.ts';
 import { signPlatformRequest } from '../src/platform-http.ts';
 import {
   PLATFORM_REQUIRED_CAPABILITIES, PLATFORM_REPLAY_RETENTION_MS, parseControlOperation, platformCanonicalJson, platformSigningBytes,
@@ -191,6 +192,36 @@ function appHello(hostChallenge, key) {
   const signature = sign(null, platformSigningBytes(unsigned), key.privateKey).toString('base64url');
   return { t: 'platform/hello', proof: { ...unsigned, signature } };
 }
+
+test('Gateway accepts fresh observations across HTTP and negotiated control stream rounds', async t => {
+  const env = await setup(t), key = identityKey();
+  const transport = createNodePlatformTransport({ baseUrl: `http://127.0.0.1:${env.port}`, origin });
+  const send = transport.send.bind(transport), reports = [];
+  transport.send = async request => {
+    const response = await send(request);
+    if (request.path === PLATFORM_BRIDGE_OBSERVATION_PATH) reports.push([response.status, JSON.parse(request.body).busy]);
+    return response;
+  };
+  const plane = new PlatformPlane({ hostId, hostName: 'Observation Host', hostIdentity: {
+    publicKey: Buffer.from(key.raw, 'base64url'), privateKey: key.privateKey.export({ format: 'der', type: 'pkcs8' }),
+  }, origin, platformId: env.issuer, dataDir: env.dir, dshVersion: 'fixture', bridgeVersion: 'fixture', transport });
+  t.after(async () => { await plane.stop(); transport.close(); });
+  await plane.start();
+  await activate(env.call, env.bootstrap().token);
+  const admin = await webLogin(env.call);
+  expectJson(await post(env.call, '/api/v1/admin/control-operations',
+    { type: 'instance.approval.set', payload: { hostId, approved: true }, expectedRevision: 0, operationId: operationId() }, admin.headers), 200);
+  const first = await plane.control.poll(0);
+  let mobile = false;
+  plane.startObservations(health => bridgeObservation({ health, mobile, ownerReady: true, capabilities: ['host/info'],
+    pending: [], agents: () => [], claims: () => false }));
+  await plane.drain();
+  await plane.control.poll(first.controlCursor, [], 20);
+  assert.equal(plane.control.streamDiagnostics.connected, true);
+  mobile = true;
+  await plane.reportObservation();
+  assert.deepEqual(reports, [[200, false], [200, true]]);
+});
 
 test('negotiated host stream authenticates, reuses, rejects replay and resumes over HTTP', async t => {
   const key = identityKey();

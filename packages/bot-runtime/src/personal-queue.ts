@@ -62,6 +62,7 @@ export class PersonalQueue {
   private dispatch?: PersonalDispatch;
   private readonly shutdown = new AbortController();
   private readonly jobs = new Map<string, Promise<void>>();
+  get hasActiveJob(): boolean { return this.jobs.size > 0; }
   private timer?: NodeJS.Timeout;
 
   constructor(db: DatabaseSync) {

@@ -240,6 +240,8 @@ export async function setupIdentity(path: string) {
 // whose content is still its own token; a taken-over owner can therefore never remove the new owner's file.
 export interface SetupLockOwner { pid: number; generation: number; token: string }
 const held = new Map<string, SetupLockOwner>();
+/** Local positive evidence only. Production preview has no cross-process journal root. */
+export function hasLocalSetupLock(): boolean { return held.size > 0; }
 const gates = new Map<string, Promise<unknown>>();
 const alive = (pid: number) => {
   try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code !== 'ESRCH'; }

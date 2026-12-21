@@ -1,4 +1,4 @@
-import { type BotTaskDirectoryRequest, type BotTaskLeaseRequest, type BotTaskPushCapabilitiesRequest, type BotTaskPushCapabilitiesResponse, type BotDshLeaseRequest, type BotDescriptor, type BotNodeCapabilitiesReport, type BotNodeControlPollResponse, type BotNodeRegisterResponse, type BotNodeReportResponse, type BotNodeUsageReportResponse, type BotPushEventRequest, type BotPushEventResponse, type PlatformTime, type TrustKeyset } from "@dsh-mobile/protocol";
+import { type BotTaskDirectoryRequest, type BotTaskLeaseRequest, type BotTaskPushCapabilitiesRequest, type BotTaskPushCapabilitiesResponse, type BotDshLeaseRequest, type BotDescriptor, type BotNodeCapabilitiesReport, type UpgradeObservation, type BotNodeControlPollResponse, type BotNodeRegisterResponse, type BotNodeReportResponse, type BotNodeUsageReportResponse, type BotPushEventRequest, type BotPushEventResponse, type PlatformTime, type TrustKeyset } from "@dsh-mobile/protocol";
 import { type BotAdmissionController, type BotSessionActor, type Ed25519KeyPair, type PolicyApplyDiff } from "./admission.ts";
 import type { BotRuntimeConfig } from "./config.ts";
 import { type BotLedger, type PersonalBotDefinition } from "./ledger.ts";
@@ -10,6 +10,7 @@ export interface BotPlatformSyncOptions {
     readonly admission: BotAdmissionController;
     readonly modelCatalog?: BotModelCatalogManager;
     readonly getNodeCapabilities?: () => BotNodeCapabilitiesReport;
+    readonly getUpgradeObservation?: () => UpgradeObservation;
     readonly runtimeVersion?: string;
     readonly pollWaitMs?: number;
     readonly initialRetryMs?: number;
@@ -98,6 +99,7 @@ export declare class BotPlatformSync {
         signature: string;
     }>;
     registerNode(signal?: AbortSignal): Promise<BotNodeRegisterResponse>;
+    private observeRuntime;
     reportCatalog(signal?: AbortSignal, force?: boolean): Promise<BotNodeReportResponse | null>;
     private reportCatalogOnce;
     /**

@@ -4,6 +4,8 @@
 
 - 修复普通 DSH 派发无法生成独立确认卡的问题。只有实时目录与准备结果匹配时才能脱离原回合。新派发取代旧回执后，目标不明确时禁止沿用旧会话。创建项目的明确请求也可进入个人工作区核验流程。
 
+- 已审核节点独立签名上报运行构建摘要、协议能力、健康与忙闲分类。旧 Gateway 不支持时降低探测频率，策略同步与模型目录保持独立。仅支持[只读观测](../../docs/bot/architecture.md#节点升级观测)。
+
 - Timeline observer 与 DSH dialer 现在只接受已登记的 session/tree projection 坐标，严格核对 task、attempt、sourceRef、binding、summary session/tree，失败保持 `unknown` 或 `revoked`，不自动重发写请求。Timeline capability scope 绑定 lease、Bot/space/thread、host grant、auth epoch 和 Gateway policy revision。
 - 生产 Runtime 默认把 `BotLedger` 的 Timeline projection registry 接入 DSH dispatch。集成方在创建或恢复 task attempt 时调用 `registerTimelineProjection`，读取路径按完整 binding 坐标查询，仍可注入更严格的外部 verifier。
 

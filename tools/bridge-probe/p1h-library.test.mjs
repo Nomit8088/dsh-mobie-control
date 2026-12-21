@@ -127,6 +127,7 @@ function libraryHost(t, f, net, hostId, { link = false } = {}) {
     trust: () => ({ issuer: f.store.issuer, keyset: f.signing.trust.currentKeyset(), time: plane.time(), verify: verifyEd25519 }) };
   const logs = [];
   const lib = new HostSkillLibrary({ privateRoot, userRoot, channel: wrapped, quietMs: 0, watch: noWatch,
+    now: () => Math.floor(performance.timeOrigin + performance.now()),
     log: (level, message) => logs.push(`${level}: ${message}`) });
   t.after(() => lib.stop());
   const pipeline = dsh();

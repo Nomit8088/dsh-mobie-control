@@ -311,7 +311,14 @@ async function waitUntil(predicate, timeoutMs = 6_000, label = "condition") {
 
 test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation closure, 2-phone isolation, outage fail-closed/recovery, desensitized push & live WAL backup, plus personal Bot provisioning and restart", async t => {
   const root = mkdtempSync(join(tmpdir(), "cetus-m3-gateway-bot-e2e-"));
-  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  let gateway, runtime;
+  t.after(async () => {
+    try { await runtime?.stop(); }
+    finally {
+      try { await gateway?.close(); }
+      finally { rmSync(root, { recursive: true, force: true, maxRetries: 5 }); }
+    }
+  });
 
   const gwDataDir = join(root, "gateway");
   const dbPath = join(gwDataDir, "platform.sqlite");
@@ -362,7 +369,7 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
     },
   };
 
-  let gateway = await startPlatform({
+  gateway = await startPlatform({
     dbPath,
     witnessPath,
     origin: ORIGIN,
@@ -377,9 +384,6 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
     },
   });
   const gatewayPort = gateway.port;
-  t.after(async () => {
-    if (gateway) await gateway.close();
-  });
 
   // Activate admin & create Alice
   {
@@ -587,11 +591,8 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
     onSchedulePrepareDecision: evt => schedulePrepareDecisions.push(evt),
     onScheduleFinish: evt => scheduleFinishes.push(evt),
   };
-  let runtime = createBotRuntimeServer(runtimeOptions);
+  runtime = createBotRuntimeServer(runtimeOptions);
   let listening = await runtime.start();
-  t.after(async () => {
-    await runtime.stop();
-  });
 
   // -------------------------------------------------------------------------
   // Scenario 1: Auto-register -> Admin approve -> Magpie /v1/models discovery & report -> Account policy -> User creates Bot -> Connect, Chat, Usage Report & Push
@@ -626,6 +627,19 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
       && node.models.some(m => m.id === "magpie/gpt-4o-mini" && m.source === "discovered")
       && node.models.some(m => m.id === "magpie/deepseek-r1");
   }, 6_000, "sanitized model catalog & capabilities report");
+
+  await t.test("Gateway stores the approved node's signed runtime observation", async () => {
+    const inventory = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const sample = inventory.prepare("SELECT report FROM platform_version_observations WHERE target_id=?");
+      await waitUntil(() => sample.get(nodeId)?.report, 6_000, "signed runtime observation");
+      const report = JSON.parse(sample.get(nodeId).report);
+      assert.match(report.actualReference, /^sha256:[0-9a-f]{64}$/);
+      assert.equal(report.health, "healthy");
+      assert.equal(report.busy, false);
+      assert.deepEqual(report.upgradeCapabilities, []);
+    } finally { inventory.close(); }
+  });
 
   // Assign Alice an account-level Bot policy with full permissions & discovered models
   const policyRes = await httpJson(

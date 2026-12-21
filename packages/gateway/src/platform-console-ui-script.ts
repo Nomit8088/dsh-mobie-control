@@ -259,19 +259,15 @@ export const CONSOLE_UI_SCRIPT = String.raw`(() => {
     }
     const targetField = draftForm.querySelector('[data-art-target]');
     const refField = draftForm.querySelector('[data-art-ref]');
-    const shaField = draftForm.querySelector('[data-art-sha]');
-    const sizeField = draftForm.querySelector('[data-art-size]');
     const rawArtifacts = draftForm.querySelector('textarea[name=artifacts]');
     if (targetField && refField && rawArtifacts) {
       draftForm.addEventListener('submit', () => {
         const product = productSelect ? productSelect.value : 'app';
-        if (product === 'app' || rawArtifacts.value.trim()) return;
+        if (product !== 'gateway' || rawArtifacts.value.trim()) return;
         const target = targetField.value.trim();
         const reference = refField.value.trim();
         if (!target || !reference) return;
-        const entry = { target, kind: product === 'gateway' ? 'image' : 'package', reference };
-        if (shaField && shaField.value.trim()) entry.sha256 = shaField.value.trim();
-        if (sizeField && sizeField.value.trim()) entry.sizeBytes = Number(sizeField.value.trim());
+        const entry = { target, kind: 'image', reference };
         rawArtifacts.value = JSON.stringify([entry]);
       });
     }

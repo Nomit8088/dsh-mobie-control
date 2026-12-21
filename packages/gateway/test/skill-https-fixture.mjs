@@ -1,9 +1,9 @@
 // Shared isolated HTTPS Gateway fixture: temporary SQLite, keys, TLS certificate and random port.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { generate } from 'selfsigned';
 import { generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, request } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -110,10 +110,14 @@ export async function fixture(t, withNode = false, { program = currentProgram, s
     db.prepare(`INSERT INTO platform_bot_registrations VALUES (?,'demo','bot','',NULL,'{}','[]','enabled',1,1,1)`).run(nodeId);
     db.prepare(`INSERT INTO platform_bot_grants VALUES (?,'demo',?,'user','enabled',1,1,?,1)`).run(nodeId, accountId, accountId);
   });
-  const pem = join(root, 'tls.pem');
-  const cert = execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', `/CN=${hostname}`, '-keyout', pem],
-    { stdio: ['ignore', 'pipe', 'pipe'] });
-  server = createServer({ cert, key: readFileSync(pem) }, (req, res) => {
+  // Allow for a VM clock correction between issuance and the first TLS handshake.
+  const tls = await generate([{ name: 'commonName', value: hostname }], {
+    keySize: 2048, algorithm: 'sha256', notBeforeDate: new Date(Date.now() - 60_000),
+    notAfterDate: new Date(Date.now() + 86_400_000),
+    extensions: [{ name: 'subjectAltName', altNames: [{ type: 2, value: hostname }] }],
+  });
+  const cert = Buffer.from(tls.cert);
+  server = createServer({ cert, key: tls.private }, (req, res) => {
     api.handle(req, res, req.url).catch(error => {
       // Duck-typed so that an older Gateway build's error class maps the same way.
       res.writeHead(error instanceof PlatformHttpError || Number.isInteger(error?.status) ? error.status : 500);

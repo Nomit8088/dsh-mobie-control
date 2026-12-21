@@ -212,6 +212,15 @@ export class BotWssServer {
         }
         return false;
     }
+    get listening() { return this.#httpServer.listening; }
+    get hasActiveChat() {
+        if (this.#groups.hasActiveChain || this.#pendingTurnSends.size)
+            return true;
+        for (const turn of this.#turnsById.values())
+            if (!turn.done)
+                return true;
+        return false;
+    }
     getActiveTurnSnapshot(botId, accountId) {
         const userKey = this.userKey(botId, accountId);
         const ids = this.#turnsByUser.get(userKey);

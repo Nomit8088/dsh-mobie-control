@@ -28,6 +28,7 @@ export interface ObsidianGitProcess {
 export type ObsidianGitRunner = (command: ObsidianGitProcess) => Promise<ObsidianGitResult>;
 export type ObsidianGitWorkerReply = ObsidianGitResult | "git-failed" | "git-unavailable" | "offline" | "authentication-failed";
 export declare function classifyGitFailure(args: readonly string[], stderr: string): "offline" | "authentication-failed" | undefined;
+export declare function hasObsidianGitWorker(): boolean;
 export declare function runObsidianGitProcess(command: ObsidianGitProcess): Promise<ObsidianGitResult>;
 export declare class ObsidianGit {
     #private;

@@ -20,6 +20,7 @@ import { handleConsoleBrandAsset } from "./platform-console-brand.js";
 import { exact, header, htmlResponse, jsonBody, jsonResponse, operationIdCheck, originCheck, safeHeaders, tokenCheck } from "./platform-http-wire.js";
 import { PlatformSigning } from "./platform-signing.js";
 import { PlatformStore } from "./platform-store.js";
+import { platformServiceLock, scheduleControlMaintenance } from "./platform-maintenance.js";
 import { SigningUnavailableError } from "./trust-authority.js";
 /** Planner cadence; each run is idempotent and cheap. */
 export const TRUST_PLANNER_INTERVAL_MS = 10 * 60_000;
@@ -143,7 +144,9 @@ export async function startPlatform(options) {
     const listeners = [];
     let stopStreams;
     let releases;
+    let serviceLock;
     try {
+        serviceLock = platformServiceLock(options.dbPath);
         const signing = new PlatformSigning(store, options.signingKey);
         // Fails closed only when the root itself is unusable; key generation and re-signing are automatic.
         signing.initialize();
@@ -335,11 +338,13 @@ export async function startPlatform(options) {
             }
             catch { /* recorded by the authority; the next round retries */ }
         };
+        const maintenance = scheduleControlMaintenance(options);
         const plannerTimer = plannerInterval > 0 ? setInterval(runPlanner, plannerInterval) : undefined;
         plannerTimer?.unref();
         let closing;
         return { port, distributionPort, timeouts, close() {
                 stopStreams?.();
+                clearInterval(maintenance);
                 if (plannerTimer)
                     clearInterval(plannerTimer);
                 closing ??= Promise.all([...listeners.map(stop), push.close(), botPush.close(), overlay.close()]).then(() => {
@@ -348,6 +353,7 @@ export async function startPlatform(options) {
                     }
                     finally {
                         store.close();
+                        serviceLock?.close();
                     }
                 });
                 return closing;
@@ -361,6 +367,7 @@ export async function startPlatform(options) {
         }
         finally {
             store.close();
+            serviceLock?.close();
         }
         throw error;
     }

@@ -191,6 +191,7 @@ test('version 1 authority stores migrate the fixed-domain and version inventory 
       DROP TABLE platform_host_versions; DROP TABLE platform_app_versions;
       DROP TABLE platform_fixed_claims; DROP TABLE platform_fixed_hosts;
       DROP INDEX platform_control_parent_deliveries;
+      DROP INDEX platform_control_recent_ack;
       ALTER TABLE platform_control_outbox DROP COLUMN parent_operation_id;
       ALTER TABLE platform_control_outbox DROP COLUMN queued_at;
       ALTER TABLE platform_control_outbox DROP COLUMN ack_at;

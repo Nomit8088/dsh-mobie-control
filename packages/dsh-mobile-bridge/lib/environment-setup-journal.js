@@ -218,6 +218,8 @@ export async function setupIdentity(path) {
     return { dev: String(info.dev), ino: String(info.ino), birthtimeNs: String(info.birthtimeNs) };
 }
 const held = new Map();
+/** Local positive evidence only. Production preview has no cross-process journal root. */
+export function hasLocalSetupLock() { return held.size > 0; }
 const gates = new Map();
 const alive = (pid) => {
     try {

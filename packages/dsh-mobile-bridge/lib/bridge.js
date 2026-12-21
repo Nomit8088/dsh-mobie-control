@@ -44,6 +44,7 @@ import { TaskExportService } from "./task-export.js";
 import { FilePreviewService } from "./file-preview.js";
 import { PendingManager } from "./pending.js";
 import { PendingFreshness } from "./pending-freshness.js";
+import { bridgeObservation } from "./upgrade-observation.js";
 import { OwnerEventClient } from "./owner-client.js";
 import { hostCreationErrorSessionId, SessionService } from "./sessions.js";
 import { TitleSummaryService } from "./title-summary.js";
@@ -929,7 +930,20 @@ export class Bridge {
             this.log("error", "admin port " + adminHost + ":" + adminPort + " is unavailable (" + detail + "); " +
                 "the loopback admin API is off. Change adminPort in the plugin configuration if this one needs it.");
         }
+        if (this.config.platformControlEnabled !== false) {
+            platformPlane?.startObservations(health => bridgeObservation({
+                health, capabilities: this.capabilities(), ownerReady: owner.ready,
+                mobile: transport.readyConnections().length > 0,
+                bot: botDshTransport?.busy ?? false, task: botTaskTransport?.busy ?? false,
+                pending: this.requirePending().botSnapshot().items,
+                agents: () => this.optionalService('agents')?.list?.(),
+                claims: () => this.taskResourceAdapter ? this.taskResourceAdapter.ledger.active().length > 0
+                    : configTaskWrites || taskWritesEnabled ? undefined : false,
+                setupPreview: this.stopEnvironmentSetup !== undefined,
+            }));
+        }
         this.maintenanceTimer = setInterval(() => {
+            void platformPlane?.reportObservation();
             this.sessions?.maintainInternalWatches();
             this.attachments?.maintain();
             this.devPreview?.maintain();

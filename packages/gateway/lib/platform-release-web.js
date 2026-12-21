@@ -1,12 +1,12 @@
 import { randomBytes } from 'node:crypto';
 import { PlatformHttpError, platformId, requirePlatform } from "./platform-common.js";
 import { checkCsrf, emptyBody, formBody, header, htmlResponse, jsonResponse } from "./platform-http-wire.js";
-import { PlatformReleaseError, RELEASE_PRODUCTS, releaseIdIsValid } from "./platform-release-contract.js";
+import { compareVersion, PlatformReleaseError, RELEASE_PRODUCTS, releaseIdIsValid } from "./platform-release-contract.js";
 import { platformWebSession } from "./platform-web.js";
 import { consoleTable as table, page as consolePage } from "./platform-console.js";
 import { CONSOLE_STYLE_SOURCE } from "./platform-console-style.js";
 const ROOT = '/console/releases';
-const RELEASE_DETAIL = /^\/console\/releases\/items\/([A-Za-z0-9_-]{1,128})(?:\/(apk|manifest|validate|register|discard-upload))?$/;
+const RELEASE_DETAIL = /^\/console\/releases\/items\/([A-Za-z0-9_-]{1,128})(?:\/(apk|manifest|validate|register|discard-upload|discard-draft))?$/;
 const OPERATION_DETAIL = /^\/console\/releases\/operations\/([A-Za-z0-9_-]{1,128})$/;
 const RESULT = `${ROOT}/operations`;
 const UPLOAD_SCRIPT = `document.querySelectorAll('[data-upload]').forEach(form => {
@@ -37,7 +37,7 @@ const time = (value) => value === null ? '—' : new Date(value).toISOString();
 const hidden = (name, value) => `<input type="hidden" name="${name}" value="${html(value)}">`;
 const operationLink = (id) => `${RESULT}/${id}`;
 const releaseLink = (id) => `${ROOT}/items/${id}`;
-const productName = (product) => ({ app: 'App', bridge: 'Bridge', gateway: 'Gateway', dsh: 'DSH' })[product] ?? product;
+const productName = (product) => ({ app: 'App', bridge: 'Bridge', 'bot-runtime': 'Bot Runtime', gateway: 'Gateway', dsh: 'DSH' })[product] ?? product;
 const number = (value) => {
     requirePlatform(value !== undefined && /^(?:0|[1-9][0-9]*)$/.test(value) && Number.isSafeInteger(Number(value)));
     return Number(value);
@@ -67,20 +67,18 @@ function draftForm(csrf) {
     ${label('版本号（主版本.次版本.修订号）', input('version', 'required maxlength="64" placeholder="例如 0.7.2"'))}
     <div data-for-product="app">${label('Android versionCode（仅 App）', input('versionCode', 'type="number" min="1" max="2100000000"'))}</div>
     ${label('声明支持的协议', input('protocol', 'required maxlength="128" placeholder="例如 mobile/v3"'))}
-    ${label('声明的能力（使用逗号分隔，可选）', input('capabilities', 'maxlength="3200"'))}
-    <div data-for-product="bridge">${label('声明支持的 DSH 范围（Bridge 必填）', input('dsh', 'maxlength="256" placeholder="例如 >=1.14.0 <2.0.0"'))}</div>
-    <div data-for-product="bridge,gateway">${label('已测试的组合与手动升级步骤（Bridge 和 Gateway 必填）', '<textarea name="instructions" maxlength="4000"></textarea>')}</div>
-    <div data-for-product="bridge,gateway" class="artifact-builder">
+    ${label('声明的能力（使用逗号分隔，顺序与清单一致）', input('capabilities', 'maxlength="3200"'))}
+    <div data-for-product="bridge">${label('Bridge 包的 engines.dsh', input('dsh', 'maxlength="256" placeholder="0.3.0-rc.4"'))}</div>
+    <div data-for-product="bot-runtime">${label('最低数据库版本', input('minDatabaseVersion', 'type="number" min="1"'))}</div>
+    <div data-for-product="bridge,bot-runtime,gateway">${label('已测试的组合与手动升级步骤（非 App 必填）', '<textarea name="instructions" maxlength="4000"></textarea>')}</div>
+    <p data-for-product="bridge,bot-runtime">先创建草稿，在详情页粘贴离线签名清单，逐个登记目标。平台只保存引用和清单。</p>
+    <div data-for-product="gateway" class="artifact-builder">
       <strong>快捷登记首个受控制品（自动生成下方 JSON）</strong>
       <label>目标平台（target）<input type="text" data-art-target maxlength="64" placeholder="例如 linux-amd64"></label>
       <label>镜像或软件包引用（reference）<input type="text" data-art-ref maxlength="300" placeholder="ghcr.io/nomit8088/dsh-gateway@sha256:..."></label>
-      <div data-for-product="bridge">
-        <label>SHA-256（Bridge 必填）<input type="text" data-art-sha maxlength="64"></label>
-        <label>文件字节大小（Bridge 必填）<input type="number" data-art-size min="1"></label>
-      </div>
       <details><summary>或直接编辑原始制品 JSON 数组</summary>
         ${label('非 App 的受控制品（JSON 数组，每个目标一个对象）', '<textarea name="artifacts" maxlength="16000" aria-describedby="artifact-example"></textarea>')}
-        <p id="artifact-example">示例：<code>${html(example)}</code>。Bridge 软件包条目须提供 <code>sha256</code> 和 <code>sizeBytes</code>。</p>
+        <p id="artifact-example">示例：<code>${html(example)}</code>。</p>
       </details>
     </div>
     <button type="submit" class="button-primary">创建草稿</button></form></details>`;
@@ -121,17 +119,21 @@ function releaseView(release, feed, csrf, now) {
     <dt>状态与修订号</dt><dd>${releaseStates[release.status]} · ${release.revision}</dd><dt>分发源修订号</dt><dd>${feed.revision}${feed.frozen ? ' · 已冻结' : ''}</dd>
     <dt>Android versionCode</dt><dd>${release.versionCode ?? '—'}</dd><dt>上次校验</dt><dd>${time(release.validatedAt)}</dd><dt>签名清单有效期至</dt><dd>${time(release.expiresAt)}</dd>
     <dt>声明的协议与能力</dt><dd>${html(release.compatibility.protocol)} ${html(release.compatibility.capabilities?.join(', '))}</dd>
-    <dt>声明支持的 DSH 范围</dt><dd>${html(release.compatibility.dsh ?? '—')}</dd><dt>已测试的组合与升级说明</dt><dd>${html(release.upgradeInstructions ?? '—')}</dd></dl>
+    <dt>声明支持的 DSH 范围</dt><dd>${html(release.compatibility.dsh ?? '—')}</dd><dt>最低数据库版本</dt><dd>${html(release.compatibility.minDatabaseVersion ?? '—')}</dd><dt>已测试的组合与升级说明</dt><dd>${html(release.upgradeInstructions ?? '—')}</dd></dl>
     ${table('制品', ['目标', '类型', '引用', 'SHA-256', '字节数', '操作'], release.artifacts.map(artifact => [
         html(artifact.target), artifact.kind, `<code>${html(artifact.reference)}</code>`, `<code>${html(artifact.sha256)}</code>`, String(artifact.sizeBytes ?? '—'),
         release.product === 'app' && release.status === 'draft' && release.validatedAt === null
             ? `<form action="${link}/discard-upload" method="post" aria-label="移除暂存文件 ${html(artifact.target)}">${hidden('csrf', csrf)}${hidden('target', artifact.target)}${hidden('expectedRevision', release.revision)}<button type="submit">移除暂存文件</button></form>` : '—',
-    ]))}${release.status === 'draft' ? `<section><h2>准备发布</h2>${release.product === 'app' && release.validatedAt === null ? `${uploadForm(release, 'apk', csrf)}${uploadForm(release, 'manifest', csrf)}` : ''}${expired ? `<p>请为同一 APK 和下载文件名重新签署清单，然后在此处上传。</p>${uploadForm(release, 'manifest', csrf)}` : ''}
-    ${release.product !== 'app' ? `<form action="${link}/register" method="post" aria-label="登记制品目标">${hidden('csrf', csrf)}
+    ]))}${release.status === 'draft' ? `<section><h2>准备发布</h2>${release.product === 'app' && release.validatedAt === null ? `${uploadForm(release, 'apk', csrf)}${uploadForm(release, 'manifest', csrf)}` : ''}${expired && release.product === 'app' ? `<p>请为同一 APK 和下载文件名重新签署清单，然后在此处上传。</p>${uploadForm(release, 'manifest', csrf)}` : ''}
+    ${release.product === 'bridge' || release.product === 'bot-runtime' ? `<form action="${link}/register" method="post">${hidden('csrf', csrf)}
+      ${label('完整离线签名清单（JSON）', '<textarea name="manifest" maxlength="16000" required></textarea>')}<button type="submit">登记签名制品</button></form>` : ''}
+    ${release.product === 'gateway' ? `<form action="${link}/register" method="post" aria-label="登记制品目标">${hidden('csrf', csrf)}
       ${label('目标', input('target', 'required maxlength="64"'))}${label('受控软件包或镜像引用', input('reference', 'required maxlength="300"'))}
-      ${label('SHA-256（Bridge 必填）', input('sha256', 'maxlength="64"'))}${label('大小（字节，Bridge 必填）', input('sizeBytes', 'type="number" min="1"'))}
+      ${label('SHA-256', input('sha256', 'maxlength="64"'))}${label('大小（字节）', input('sizeBytes', 'type="number" min="1"'))}
       <button type="submit">登记制品目标</button></form>` : ''}
-    <form action="${link}/validate" method="post">${hidden('csrf', csrf)}<button type="submit">校验制品</button></form></section>` : ''}
+    <form action="${link}/validate" method="post">${hidden('csrf', csrf)}<button type="submit">校验制品</button></form>
+    <details class="danger-fold"><summary>废弃整个草稿</summary><form action="${link}/discard-draft" method="post">${hidden('csrf', csrf)}${hidden('expectedRevision', release.revision)}
+    <p>移除此草稿的全部制品，释放无其他引用的暂存文件。</p><button type="submit">确认废弃整个草稿</button></form></details></section>` : ''}
     ${action && !feed.frozen ? (action === 'withdraw'
         ? `<details class="danger-fold"><summary>撤回版本</summary><div class="confirm"><p>撤回后客户端将停止获取该版本分发。</p>${operationForm({ operationId: platformId('op_'), releaseId: release.releaseId,
             expectedRevision: release.revision, expectedFeedRevision: feed.revision, action }, csrf, '确认撤回版本')}</div></details>`
@@ -147,22 +149,11 @@ function operationView(operation, csrf) {
   <dt>变更前摘要</dt><dd><code>${html(previousFeedDigest ?? '无文件')}</code></dd><dt>目标摘要</dt><dd><code>${html(targetFeedDigest)}</code></dd>
   <dt>记录结果</dt><dd>${html(error ?? '—')}</dd></dl>${pending ? `<p>新建操作前请核对实际分发状态。恢复时请使用原操作 ID。</p>${operationForm({ operationId, releaseId, action, expectedRevision, expectedFeedRevision }, csrf, '核对并恢复原操作')}` : ''}`;
 }
-function compareVersion(installed, available) {
-    const pattern = /^(\d+)\.(\d+)\.(\d+)$/;
-    const a = pattern.exec(installed);
-    const b = pattern.exec(available);
-    if (!a || !b)
-        return null;
-    for (const i of [1, 2, 3]) {
-        const difference = BigInt(b[i]) - BigInt(a[i]);
-        if (difference !== 0n)
-            return difference > 0n ? 1 : -1;
-    }
-    return 0;
-}
 function upgrade(item, live, frozen, now) {
     if (item.product === 'dsh')
         return '仅记录版本';
+    if (item.product !== 'app')
+        return '仅展示库存';
     if (frozen)
         return '需核对分发源';
     if (!live)
@@ -177,8 +168,7 @@ function upgrade(item, live, frozen, now) {
         return '请在升级前核实版本';
     if (compare <= 0)
         return '暂无更新版本';
-    return item.product === 'app' ? '请在 App 中检查更新'
-        : `${html(live.upgradeInstructions)} · 请核实此主机的兼容性`;
+    return '请在 App 中检查更新';
 }
 function inventoryTable(inventory, filters, snapshot, actorIsAdmin, csrf, now, instanceReports = []) {
     const { items, nextCursor } = inventory.list(filters);
@@ -195,7 +185,7 @@ function inventoryTable(inventory, filters, snapshot, actorIsAdmin, csrf, now, i
     }) : [];
     const rows = [...items, ...instanceReports].map(item => {
         const release = live(item.product);
-        const id = item.hostId ?? item.registrationId ?? item.deviceId ?? 'Gateway 运行实例';
+        const id = item.nodeId ?? item.hostId ?? item.registrationId ?? item.deviceId ?? 'Gateway 运行实例';
         const freshness = item.status === 'never' ? '从未上报' : item.status === 'offline' ? '上报已过期' : '已上报';
         const contact = item.hostContact === 'online' ? '主机在线' : item.hostContact === 'offline' ? '主机离线'
             : item.hostContact === 'unobserved' ? 'Gateway 启动后尚未联系' : '—';
@@ -203,11 +193,11 @@ function inventoryTable(inventory, filters, snapshot, actorIsAdmin, csrf, now, i
             html(item.version === null ? '—' : `${item.version}${item.versionCode === null ? '' : ` (${item.versionCode})`}`), time(item.lastReportedAt),
             freshness, time(item.lastSeenAt), contact, html(release?.version ?? '—'), upgrade(item, release, feeds.some(feed => feed.product === item.product && feed.frozen), now)];
     });
-    const query = ['product', 'hostId', 'accountId', 'registrationId', 'deviceId'];
+    const query = ['product', 'hostId', 'nodeId', 'accountId', 'registrationId', 'deviceId'];
     const select = `<select name="product"><option value="">全部</option>${products.map(product => `<option value="${product}"${filters.product === product ? ' selected' : ''}>${productName(product)}</option>`).join('')}</select>`;
     return `${actorIsAdmin ? table('当前分发版本', ['产品', '版本', '声明的兼容性'], latest) : ''}
     ${actorIsAdmin ? `<form action="${path}" method="post" aria-label="筛选已安装版本">${hidden('csrf', csrf)}${label('产品', select)}
-    ${label('主机 ID', input('hostId', '', filters.hostId))}${label('账号 ID', input('accountId', '', filters.accountId))}
+    ${label('主机 ID', input('hostId', '', filters.hostId))}${label('Bot 节点 ID', input('nodeId', '', filters.nodeId))}${label('账号 ID', input('accountId', '', filters.accountId))}
     ${label('手机登记 ID', input('registrationId', '', filters.registrationId))}${label('手机设备 ID', input('deviceId', '', filters.deviceId))}
     <button type="submit">筛选版本</button></form>` : ''}
     ${table('已安装版本上报', ['产品', '标识', '最近上报版本', '最近上报时间（UTC）', '上报状态', '最近联系时间（UTC）', '当前联系状态', '已发布版本', '升级说明'], rows)}
@@ -277,11 +267,11 @@ export class PlatformReleaseWeb {
             if (inventory) {
                 const filters = {};
                 if (form) {
-                    fields(form, admin ? ['product', 'hostId', 'accountId', 'registrationId', 'deviceId', 'cursor'] : ['cursor']);
+                    fields(form, admin ? ['product', 'hostId', 'nodeId', 'accountId', 'registrationId', 'deviceId', 'cursor'] : ['cursor']);
                     requirePlatform(!form.product || products.includes(form.product));
                     if (form.product)
                         filters.product = form.product;
-                    for (const key of ['hostId', 'accountId', 'registrationId', 'deviceId', 'cursor'])
+                    for (const key of ['hostId', 'nodeId', 'accountId', 'registrationId', 'deviceId', 'cursor'])
                         if (form[key])
                             filters[key] = form[key];
                 }
@@ -299,7 +289,7 @@ export class PlatformReleaseWeb {
             if (form) {
                 authorize();
                 if (path === `${ROOT}/draft`) {
-                    fields(form, ['product', 'version', 'versionCode', 'protocol', 'capabilities', 'dsh', 'instructions', 'artifacts']);
+                    fields(form, ['product', 'version', 'versionCode', 'protocol', 'capabilities', 'dsh', 'minDatabaseVersion', 'instructions', 'artifacts']);
                     let artifacts;
                     try {
                         artifacts = form.artifacts?.trim() ? JSON.parse(form.artifacts) : undefined;
@@ -310,18 +300,33 @@ export class PlatformReleaseWeb {
                     const release = releases.createDraft({ product: form.product, version: form.version,
                         ...(form.versionCode ? { versionCode: number(form.versionCode) } : {}),
                         compatibility: { protocol: form.protocol, ...(form.dsh ? { dsh: form.dsh } : {}),
-                            ...(form.capabilities ? { capabilities: form.capabilities.split(',').map(value => value.trim()).filter(Boolean) } : {}) },
+                            ...(form.minDatabaseVersion ? { minDatabaseVersion: number(form.minDatabaseVersion) } : {}),
+                            ...(form.capabilities || form.product === 'bot-runtime' ? { capabilities: (form.capabilities ?? '').split(',').map(value => value.trim()).filter(Boolean) } : {}) },
                         ...(form.instructions?.trim() ? { upgradeInstructions: form.instructions } : {}),
                         ...(artifacts === undefined ? {} : { artifacts }) }, actor, authorize);
                     redirect(res, releaseLink(release.releaseId));
                 }
                 else if (detail?.[2] === 'register') {
-                    fields(form, ['target', 'reference', 'sha256', 'sizeBytes']);
+                    fields(form, ['target', 'reference', 'sha256', 'sizeBytes', 'manifest']);
                     const release = releases.getRelease(detail[1]);
-                    releases.registerArtifact(release.releaseId, { target: form.target, reference: form.reference,
-                        kind: release.product === 'gateway' ? 'image' : 'package',
-                        ...(form.sha256 ? { sha256: form.sha256 } : {}), ...(form.sizeBytes ? { sizeBytes: number(form.sizeBytes) } : {}) }, actor, authorize);
+                    let manifest;
+                    if (form.manifest) {
+                        try {
+                            manifest = JSON.parse(form.manifest);
+                        }
+                        catch {
+                            throw new PlatformReleaseError('release/manifest-invalid', 400);
+                        }
+                    }
+                    releases.registerArtifact(release.releaseId, { target: form.target ?? manifest?.target, reference: form.reference ?? manifest?.reference,
+                        kind: release.product === 'bridge' ? 'package' : 'image', ...(form.manifest ? { manifest } : {}),
+                        sha256: form.sha256 || manifest?.sha256, sizeBytes: form.sizeBytes ? number(form.sizeBytes) : manifest?.sizeBytes }, actor, authorize);
                     redirect(res, releaseLink(release.releaseId));
+                }
+                else if (detail?.[2] === 'discard-draft') {
+                    fields(form, ['expectedRevision']);
+                    releases.discardDraft(detail[1], number(form.expectedRevision), actor, authorize);
+                    redirect(res, ROOT);
                 }
                 else if (detail?.[2] === 'discard-upload') {
                     fields(form, ['target', 'expectedRevision']);
@@ -357,7 +362,10 @@ export class PlatformReleaseWeb {
                 const release = snapshot.releases.find(row => row.releaseId === detail[1]);
                 requirePlatform(release, 'resource/not-found');
                 const feed = snapshot.feeds.find(row => row.product === release.product);
-                render(`${productName(release.product)} ${html(release.version)}`, releaseView(release, feed, csrf, this.store.trustedNow()), { upload: release.product === 'app' && release.status === 'draft' });
+                const status = release.product === 'app' && release.publishedAt !== null
+                    ? { available: 'APK 对象摘要已核实', archived: '历史 APK 已归档，保留签名清单与准入证据',
+                        missing: 'APK 对象意外缺失', invalid: 'APK 对象损坏或不可读' }[releases.apkObjectStatus(release.releaseId)] : null;
+                render(`${productName(release.product)} ${html(release.version)}`, (status ? `<p>${status}</p>` : '') + releaseView(release, feed, csrf, this.store.trustedNow()), { upload: release.product === 'app' && release.status === 'draft' });
             }
             else if (operationPath) {
                 const operation = snapshot.operations.find(row => row.operationId === operationPath[1]);

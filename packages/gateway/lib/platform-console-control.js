@@ -77,7 +77,7 @@ const userLink = (id, accounts) => {
     const account = accounts.find(account => account.accountId === id);
     return link(userPath(id), account ? accountLabel(account) : id);
 };
-const versionProduct = { app: 'App', bridge: 'Bridge', dsh: 'DSH', gateway: 'Gateway' };
+const versionProduct = { app: 'App', bridge: 'Bridge', 'bot-runtime': 'Bot Runtime', dsh: 'DSH', gateway: 'Gateway' };
 const versionNumber = (report) => report?.version
     ? escape(report.version) + (report.versionCode === null ? '' : ` · 构建 ${report.versionCode}`) : '未上报';
 function select(name, label, options, selected) {
@@ -907,12 +907,12 @@ function exactDelivery(delivery) {
 }
 function operationDeliveries({ deliveries, deliveryTracking }) {
     if (deliveries.length)
-        return deliveries.map(exactDelivery).join('');
+        return '<p>仅列出仍保留的投递记录。</p>' + deliveries.map(exactDelivery).join('');
     if (deliveryTracking === 'historical')
         return '<p>此历史请求缺少逐实例投递记录。</p>';
     if (deliveryTracking === 'restricted')
         return '<p>逐实例投递历史仅管理员可查看。</p>';
-    return '<p>此操作没有排队的 Bridge 投递。</p>';
+    return '<p>未找到保留的 Bridge 投递记录，请按操作 ID 核对审计事件。</p>';
 }
 export function consoleOperations(context, views, resources = '') {
     return page('控制操作', form(routes.operations, context.csrf, '<p><label>原操作 ID <input name="operationId" required maxlength="25" spellcheck="false" autocomplete="off"></label></p>', '查找操作')

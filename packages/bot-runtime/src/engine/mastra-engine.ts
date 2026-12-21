@@ -688,6 +688,11 @@ export class MastraEngine implements BotEngine {
   readonly #scheduleAborts = new Map<AbortController, { accountId: string; connectors: boolean }>();
   readonly #scheduleCleanupTimers = new Set<NodeJS.Timeout>();
   #started = false;
+  #preparingSchedules = 0;
+
+  get started(): boolean { return this.#started; }
+  get hasActiveTurn(): boolean { return this.#activeTurns.size > 0; }
+  get hasActiveSchedule(): boolean { return this.#preparingSchedules > 0 || this.#scheduleAborts.size > 0; }
   #stopped = false;
 
   constructor(options: MastraEngineOptions) {
@@ -749,7 +754,8 @@ export class MastraEngine implements BotEngine {
           if (!decision) return null;
           // Mastra wakes a threaded schedule with sendSignal and no turn request context.
           // Without tools and the selected model, the run writes a tool call as plain text.
-          const requestContext = await this.bindScheduleRun(ctx.schedule.id);
+          this.#preparingSchedules++;
+          const requestContext = await this.bindScheduleRun(ctx.schedule.id).finally(() => { this.#preparingSchedules--; });
           if (!requestContext) return null;
           return {
             ...decision,

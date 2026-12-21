@@ -194,9 +194,25 @@ node packages/gateway/lib/cli.js audit --limit 50 --data-dir $distribution
 ## 管理台发布与撤回
 
 1. App 发布先完成 Android 包签名，再用离线发布工具基于实际 APK 签署更新清单。APK 可通过[本地上传命令](#用密钥上传-apk)自动暂存，也可由管理员在 `/console/releases` 创建草稿后上传。管理员在详情页上传原始签名清单。APK 和清单分别限 256 MiB 和 64 KiB。Gateway 在启用 APK 准入时校验更新签名、实际字节摘要、二进制清单 `android:versionCode`、APK 包签名和唯一的预期签名证书。App 独立验签，Android 负责安装。[离线发布工具](../../tools/release/publish.mjs) · [APK 更新协议](../shared/protocol.md#apk-更新分发)
-2. 从「版本管理 → 发布目录」选中已校验的草稿并发布。App、Bridge 和 Gateway 各有当前发布。App 新发布的 `versionCode` 须高于该目录已发布的最高值。Bridge 和 Gateway 登记制品引用并提供已测试组合和手动升级说明。从 `/console/versions` 核对端侧版本上报和最近联系时间。[发布管理台](../../packages/gateway/src/platform-release-web.ts)
+2. 从「版本管理 → 发布目录」选中已校验的草稿并发布。App、Bridge、Bot Runtime 和 Gateway 各有独立目录指针。App 新发布的 `versionCode` 须高于该目录已发布的最高值。其余产品登记制品引用并提供已测试组合和手动升级说明。从 `/console/versions` 核对端侧版本上报和最近联系时间。[发布管理台](../../packages/gateway/src/platform-release-web.ts)
 3. 记录原操作 ID，并从实际渠道核对发布或撤回。撤回清空当前 feed，保留发布与审计历史；App 下载的清单和 APK 新请求返回 404，已打开的下载可继续完成。已安装客户端保留本地版本。未校验 App 草稿可移除暂存文件。[发布账本](../../packages/gateway/src/platform-release.ts) · [当前下载实现](../../packages/gateway/src/platform-release-public.ts)
 4. 响应丢失或结算未知时按原操作 ID 重查，避免重发为新操作。中心核对实际 live 摘要，命中目标则补结算，命中前值且证据齐备则续行。存储暂不可读时下载返回 503。摘要可读且与目标、前值均不符时冻结该 feed，保留文件和记录供核对。[发布恢复](../../packages/gateway/src/platform-release.ts)
+
+### 升级中心和离线登记
+
+管理员访问 `/console/upgrades` 或使用同一 Web 会话读取 `GET /api/v1/admin/upgrades`。App 统计按已登记手机的版本报告归类，Feed 对账只说明平台发布状态。Bridge 和 Bot Runtime 使用各自当前发布作为候选，核对节点报告与清单约束。核对通过也不派发任务。Gateway 仅显示当前版本与 `/healthz/trust` 同源的信任状态，原有 Gateway 发布记录只登记元数据。[查询实现](../../packages/gateway/src/platform-upgrades.ts)
+
+1. 在隔离发布机按[离线清单指南](../releases.md#bridge-与-bot-runtime-离线清单)签发并验签。只向 Gateway 提供 `CETUS_RELEASE_PUBLIC_KEY` 的原始公钥 base64url 文本。Bot 另设 `CETUS_BOT_REPOSITORIES`，例如 `ghcr.io/example/cetus-bot`。以逗号分隔完整仓库名，未配置时拒绝准入。环境值在进程创建发布目录时读取。
+2. 在 `/console/releases` 建立对应版本草稿，按原顺序填写协议和能力。Bridge 填精确 `engines.dsh`，本轮支持 `0.3.0-rc.4`。能力栏留空兼容省略 `capabilities` 或显式 `[]` 的 Bridge 清单，签署后不可互改。Bot 填最低数据库版本。每个目标在详情页粘贴完整签名 JSON，再校验、发布。Gateway 不获取包或镜像。签名过期的候选不可用，未发布的可废弃草稿后重新登记。旧无签名 Bridge 记录可查、可对账，不能作为已验签候选。
+3. 首次切换前停写并一致备份数据库、见证与发布根。新版在根锁下事务替换发布和 Feed 两张表的产品约束，制品表增加可空 `manifest`，不改变平台 v24/v25。旧程序不理解第四产品，不能直接混跑或换回。保持数据库路径、issuer 和根绑定，恢复前按[回退前检查](#回退前检查)核对高水位。演练命令为 `node --test packages/gateway/test/platform-release.test.mjs packages/gateway/test/platform-maintenance.test.mjs`，测试自行创建隔离数据库和测试密钥。
+
+### APK 保留与草稿清理
+
+`CETUS_APK_HISTORY_LIMIT` 默认为 `2`，允许十进制整数 `0` 至 `1000`。当前 live 另算，历史按 `published_at` 降序、同毫秒按 `version_code` 降序和发布 ID 排序，撤回也计入。没有 live 时只保留最近 N 个历史版本。相同摘要在所有受保护引用消失后才释放。调大窗口不能恢复已删除的字节。归档标记在 `platform_release_apk_archives`，仍保留签名清单、准入、版本元数据、审计和操作。意外丢失、篡改或 live 分叉须调查，不能手工补归档标记。
+
+草稿和在途操作保留所需暂存文件。未校验 App 草稿可单独移除上传项，废弃整个草稿需要当前修订号。已发布、已撤回、在途和结果未知的目标不可废弃。只有从未发布且已明确废弃的候选才释放版本和 APK 文件名。重新登记时使用新的发布 ID 和操作 ID，App 发布仍须超过已发布的 `versionCode` 高水位。
+
+目录迁移会把旧 `platform_release_discarded` 记录转为 `discarded` 状态，并为版本和 APK 文件名建立条件唯一索引。原操作 ID 仍用于查询或重放原结果。废弃后立即回收无受保护引用的已物化 APK，保留已物化的签名清单、准入和审计。清理失败会在下次独占打开并恢复目录时重试，切勿手动清空暂存目录。[保留规则](../../packages/gateway/src/platform-release-retention.ts) · [本机废弃](#本机废弃发布草稿)
 
 ### 会话自动发布 App
 
@@ -307,3 +323,39 @@ CI 从密钥库注入 `CETUS_APK_UPLOAD_KEY`。Windows 本机也可复用当前�
 **初始化。** 项目卡片的「初始化」按钮只列出该实例可用的配方和范围。填写目标相对路径生成计划后，等待主机预览，核对来源、版本、资源、磁盘、人工项、不适用项、回退边界和阻断风险，逐项确认需确认风险，选择 10、30 或 60 分钟有效期再批准。主机只能预览、预览超过十分钟、主机曾离线或 Gateway 重启后需要重新预览。修改模板、主机或实例会作废未开始的 run，须重新生成计划。已开始的 run 可申请取消，待主机回执后才完成。当前 Bridge 生产接线只预览。离线或时间未知时保留占用，审批过期也不解锁。本人须在原主机重新联网后刷新，核对主机、实例、运行号和修订，在[本机核实入口](../bridge/development.md#环境初始化)检查并封存。刷新后仅在证据有效时显示结清按钮，确认后允许重新预览。管理员无代办权。封存后不得继续或回退旧执行，证据失效或回执丢失时重新核实，主机丢失时保持阻断。[协议与状态](../shared/protocol.md#环境初始化)
 
 **回执容量。** `platform_environment_operations` 目前持续保留原操作回执。按每实例每分钟一条成功报告，全年约 52.56 万条。使用相同表和主键结构的 5 万条合成 SQLite 样本平均约 548 字节，估算每实例每年约 275 MiB，另计 WAL 和备份。集成前评估存储预算。建议长期保留配置保存回执，单独评估报告回执 30 天的对账窗口、时间索引和分批回收。该策略尚未启用，禁止直接清表。未来回收后仍须通过当前计划、修订及序号拒绝旧报告。
+
+## 控制面历史维护
+
+平台每 10 分钟按表各扫描至多 128 条历史，并尝试 `PRAGMA incremental_vacuum(128)`。未启用增量回收的 SQLite 库会复用空页，文件大小可能不变。每台主机默认保留最近 50 条 ACK 和 30 天内的全部 ACK，两个集合取并集。`CETUS_CONTROL_KEEP_ACKS` 和 `CETUS_CONTROL_KEEP_DAYS` 接受正整数，命令行的 `--keep-acks` 和 `--keep-days` 只覆盖本次运行。
+
+未确认、`unknown`、游标未消费、当前及更高修订、撤销关联、缺少可信时间或无法解析的记录均保留。旧策略仅在同一主机和修订没有剩余投递时删除。仅回收对应策略和投递均已清除、已过期且验签通过的 `host-policy` 信封。主机状态、原操作、平台审计和见证高水位不参与裁剪。历史操作可按原 ID 查状态，投递详情只显示仍保留的回执，缺失时请核对 `control.ack` 审计事件。[裁剪实现](../../packages/gateway/src/platform-maintenance.ts) · [副本回归](../../packages/gateway/test/platform-maintenance.test.mjs)
+
+从仓库根目录构建 Gateway，按[平台备份与整机迁移](#平台备份与整机迁移)准备独立、同代、已关闭的主库与见证副本。以下示例仅指向演练副本，origin 须与原库一致。先校准系统时钟，确认两库使用默认回滚日志模式，维护命令会拒绝 WAL 模式，避免只读检查创建伴随文件。预演只读打开两库，`removed` 是三张表各自预计移除的行数。若 schema、issuer、origin 或两库代次不匹配，先停止并调查，禁止手改见证。
+
+```powershell
+$copy = '.tmp/control-drill/authority'
+$copyWitness = '.tmp/control-drill/witness/witness.sqlite'
+$origin = 'https://platform.example.com'
+$params = @('--data-dir', $copy, '--witness', $copyWitness, '--origin', $origin, '--target', 'control', '--keep-acks', '50', '--keep-days', '30')
+node packages/gateway/lib/cli.js platform-maintain @params --dry-run
+```
+
+核对预计行数后可用 `--execute` 在单个事务中裁剪。需要缩小文件时，先停止平台及其他写者，保留完整备份，确保数据库所在卷的可用空间至少为主库大小的两倍。以下命令同时执行裁剪和停服压缩。新版平台监听期间持有 `platform.sqlite.service.sqlite` 锁，禁止手动删除锁文件。旧版进程仍须另行确认已停止。
+
+```powershell
+node packages/gateway/lib/cli.js platform-maintain @params --execute --offline --vacuum
+node packages/gateway/lib/cli.js platform-maintain @params --dry-run
+node packages/gateway/lib/cli.js platform-status --data-dir $copy
+```
+
+对比 `before` 与 `after` 的各表行数、总页数、空闲页数及文件字节数。确认 `integrity` 为 `ok`、`foreignKeyErrors` 为 0、审计行数不变、第二次预演无新增候选。`VACUUM` 在裁剪提交后执行，若压缩失败，先复查库状态和剩余空间再重试。副本重启后抽查原操作、轮询、ACK 对账及授权，再安排正式维护窗口。若结果不符，保持入口关闭，按[回退前检查](#回退前检查)处理，勿单独回滚见证。
+
+### 本机废弃发布草稿
+
+停止持有发布目录的写者，备份平台数据和发布目录。以平台专用本机账号执行，使用[公网平台控制面](#公网平台控制面)中的 `$authority`、`$witness`、`$origin`，从管理台核对草稿 ID 和当前修订后替换示例值。若已固定自定义更新公钥，传入相同的 `--update-public-key`。
+
+```powershell
+node packages/gateway/lib/cli.js platform-discard-draft --data-dir $authority --witness $witness --origin $origin --release-id 'release_00000000-0000-4000-8000-000000000000' --expected-revision 1 --execute
+```
+
+此命令使用常规发布写事务，会推进授权库和见证代次。仅允许废弃修订匹配且没有在途操作的未发布草稿，成功后回收无引用的暂存文件并以 `local:operator` 记录 `release/draft-discarded`。修订冲突时重新核对草稿，禁止直接删除文件或改表。

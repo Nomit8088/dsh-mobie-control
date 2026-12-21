@@ -4,7 +4,7 @@ import { SkillConsumer } from "@dsh-mobile/protocol/skill-consumer";
 import { BotSkillInventoryCache, botManifestAllowed, botSkillAuthority, projectBotSkill } from "./managed-skills.js";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { BOT_CONTROL_MAX_WAIT_MS, CAP_RESOURCES_V1, BOT_CAP_DSH_DISPATCH, BOT_CAP_MANAGED_SKILLS, CAP_ENVIRONMENTS_V1, ENVIRONMENT_HEADER, ENVIRONMENT_NODE_LIST_PATH, isEnvironmentSummaryList, parseEnvironmentRequest, skillMethodForPath, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER, BOT_PERSONAL_SYNC_BATCH, BotError, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH, PLATFORM_BOT_NODE_DSH_LEASES_PATH, PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH, PLATFORM_BOT_NODE_TASK_LEASES_PATH, parseBotTaskDirectoryRequest, parseBotTaskLeaseRequest, parseBotTaskSignedDirectory, parseBotTaskSignedLease, verifyBotTaskDirectory, verifyBotTaskLease, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_NODE_USAGE_PATH, PLATFORM_TIME_PATH, advancePlatformTime, b64urlDecode, b64urlEncode, botCanonicalJson, botNodeControlAckDigestBytes, botNodeHttpProofSigningBytes, botPersonalCommandSigningBytes, checkPlatformWindow, parseBotNodeControlAckRequest, parseBotNodeControlPollResponse, parseBotNodeHttpChallenge, parseBotNodeRegisterResponse, parseBotNodeReportResponse, parseBotNodeUsageReportResponse, parseBotPersonalNodeSyncResponse, parseBotPushEventResponse, parseBotTaskPushCapabilitiesResponse, parseBotSigned, parseBotDshSignedLease, parsePlatformSigned, verifyPlatformSigned, platformCanonicalJson, verifyBotSigned, verifyPlatformTimeResponse, PLATFORM_TRUST_KEYS_PATH, applyTrustBundle, bootstrapTrust, trustEffectiveKeyset, verifyBotPersonalCommand, } from "@dsh-mobile/protocol";
+import { BOT_CONTROL_MAX_WAIT_MS, CAP_RESOURCES_V1, BOT_CAP_DSH_DISPATCH, BOT_CAP_MANAGED_SKILLS, CAP_ENVIRONMENTS_V1, ENVIRONMENT_HEADER, ENVIRONMENT_NODE_LIST_PATH, isEnvironmentSummaryList, parseEnvironmentRequest, skillMethodForPath, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER, BOT_PERSONAL_SYNC_BATCH, BotError, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH, PLATFORM_BOT_NODE_DSH_LEASES_PATH, PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH, PLATFORM_BOT_NODE_TASK_LEASES_PATH, parseBotTaskDirectoryRequest, parseBotTaskLeaseRequest, parseBotTaskSignedDirectory, parseBotTaskSignedLease, verifyBotTaskDirectory, verifyBotTaskLease, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_NODE_USAGE_PATH, PLATFORM_TIME_PATH, advancePlatformTime, b64urlDecode, b64urlEncode, botCanonicalJson, botNodeControlAckDigestBytes, botNodeHttpProofSigningBytes, botPersonalCommandSigningBytes, checkPlatformWindow, parseBotNodeControlAckRequest, parseBotNodeControlPollResponse, parseBotNodeHttpChallenge, parseBotNodeRegisterResponse, parseBotNodeReportResponse, parseBotNodeUsageReportResponse, parseBotPersonalNodeSyncResponse, parseBotPushEventResponse, parseBotTaskPushCapabilitiesResponse, parseBotSigned, parseBotDshSignedLease, parsePlatformSigned, verifyPlatformSigned, platformCanonicalJson, verifyBotSigned, verifyPlatformTimeResponse, PLATFORM_BOT_NODE_OBSERVATION_PATH, parseUpgradeObservation, PLATFORM_TRUST_KEYS_PATH, applyTrustBundle, bootstrapTrust, trustEffectiveKeyset, verifyBotPersonalCommand, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex, nodeVerifyEd25519, } from "./admission.js";
 import { utcDayKey } from "./ledger.js";
 import { BOT_RUNTIME_VERSION } from "./types.js";
@@ -53,6 +53,8 @@ export class BotPlatformSync {
     #admission;
     #modelCatalog;
     #getNodeCapabilities;
+    #getUpgradeObservation;
+    #observationLoop;
     #runtimeVersion;
     #pollWaitMs;
     #initialRetryMs;
@@ -91,6 +93,7 @@ export class BotPlatformSync {
         this.#admission = options.admission;
         this.#modelCatalog = options.modelCatalog ?? options.admission.modelCatalog;
         this.#getNodeCapabilities = options.getNodeCapabilities ?? (() => options.admission.getNodeCapabilities());
+        this.#getUpgradeObservation = options.getUpgradeObservation;
         this.#runtimeVersion = options.runtimeVersion ?? BOT_RUNTIME_VERSION;
         this.#pollWaitMs = Math.max(0, Math.min(options.pollWaitMs ?? DEFAULT_POLL_WAIT_MS, BOT_CONTROL_MAX_WAIT_MS));
         this.#initialRetryMs = options.initialRetryMs ?? DEFAULT_INITIAL_RETRY_MS;
@@ -677,6 +680,32 @@ export class BotPlatformSync {
         this.#nodeApproved = parsed.approval === "approved" && parsed.status === "enabled";
         return parsed;
     }
+    async observeRuntime(signal) {
+        while (this.#getUpgradeObservation && this.#nodeApproved && !signal.aborted) {
+            let delay = 30_000;
+            try {
+                const body = parseUpgradeObservation(this.#getUpgradeObservation(), "bot-runtime");
+                if (!body)
+                    throw new BotError("protocol/args-invalid");
+                const result = await this.authenticatedNodeRequest({
+                    path: PLATFORM_BOT_NODE_OBSERVATION_PATH, method: "POST", purpose: "bot-node-control",
+                    body, signal, timeoutMs: 5_000,
+                });
+                if (!Number.isSafeInteger(result.body?.reportedAt)) {
+                    throw new BotError("authority/unavailable", "invalid bot-node observation response");
+                }
+            }
+            catch (error) {
+                // Older Gateways may reject the new path before issuing a challenge.
+                if (error instanceof PlatformSyncHttpError && ([404, 405, 501].includes(error.status)
+                    || (error.status === 400 && error.code === "request/invalid")))
+                    delay = 15 * 60_000;
+                else if (!signal.aborted)
+                    this.#onSyncError?.(error, "runtime-observation");
+            }
+            await this.sleep(delay, signal);
+        }
+    }
     async reportCatalog(signal, force = false) {
         if (this.#catalogReportInFlight) {
             this.#catalogReportPending = true;
@@ -1056,6 +1085,7 @@ export class BotPlatformSync {
             this.#usageTimer = null;
         }
         this.#abortController?.abort();
+        await this.#observationLoop?.catch(() => { });
         await this.#skillSync?.catch(() => { });
         if (this.#loopPromise) {
             await this.#loopPromise.catch(() => { });
@@ -1088,6 +1118,9 @@ export class BotPlatformSync {
                         }
                         this.#nodeApproved = false;
                     }
+                }
+                if (this.#nodeApproved && this.#getUpgradeObservation && !this.#observationLoop) {
+                    this.#observationLoop = this.observeRuntime(signal).finally(() => { this.#observationLoop = undefined; });
                 }
                 if (this.#nodeApproved && (this.#usageDirty || this.#lastReportedUsageDigest === null)) {
                     try {

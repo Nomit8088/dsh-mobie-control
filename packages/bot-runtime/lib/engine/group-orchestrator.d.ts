@@ -54,6 +54,7 @@ export declare class GroupOrchestrator {
     #private;
     private readonly options;
     constructor(options: GroupOrchestratorOptions);
+    get hasActiveChain(): boolean;
     start(anchor: BotAuthenticatedSession, group: BotGroupRecord, args: BotGroupSendArgs, senderName: string): BotGroupSendResult;
     snapshot(groupId: string, viewer: BotAuthenticatedSession): BotGroupActiveChain | null;
     isRunning(groupId: string): boolean;

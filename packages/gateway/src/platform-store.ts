@@ -1,7 +1,7 @@
 import { ENVIRONMENT_SCHEMA, ENVIRONMENT_TABLES } from './platform-environment-schema.ts';
 import { ENVIRONMENT_SETUP_COLUMNS, ENVIRONMENT_SETUP_SCHEMA } from './platform-environment-setup-schema.ts';
 import { BOT_SPACE_SCHEMA } from './platform-bot-space-schema.ts';
-import { existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { PLATFORM_CLOCK_TOLERANCE_MS, platformInteger } from '@dsh-mobile/protocol';
@@ -182,6 +182,44 @@ function readWitness(db: DatabaseSync): Witness {
   return row;
 }
 
+/** History is disposable. Never migrate, repair a generation gap or publish an authority write here. */
+export function withControlMaintenance<T>(options: PlatformStoreOptions, execute: boolean,
+  run: (db: DatabaseSync, now: number, issuer: string) => T, compact?: (db: DatabaseSync) => void): T {
+  const { dbPath, witnessPath, origin } = options;
+  if (!witnessOutsideDirectory(dirname(dbPath), witnessPath) || preflight(witnessPath, WITNESS_ID) !== 'ready'
+    || preflight(dbPath, APPLICATION_ID) !== 'ready') throw new Error('expected an existing platform database and separate witness');
+  // A regular SQLite read-only connection can still create WAL sidecars. Immutable mode cannot hold a snapshot lock.
+  for (const path of [witnessPath, dbPath]) {
+    const fd = openSync(path, 'r');
+    try {
+      const versions = Buffer.alloc(2);
+      if (readSync(fd, versions, 0, 2, 18) !== 2 || versions[0] !== 1 || versions[1] !== 1) {
+        throw new Error('control maintenance requires rollback-journal SQLite files');
+      }
+    } finally { closeSync(fd); }
+  }
+  const witness = new DatabaseSync(witnessPath, { readOnly: true });
+  try {
+    witness.exec('BEGIN');
+    checkSchema(witness, WITNESS_ID);
+    const high = readWitness(witness);
+    const db = new DatabaseSync(dbPath, { readOnly: !execute });
+    try {
+      configure(db);
+      db.exec(execute ? 'BEGIN IMMEDIATE' : 'BEGIN');
+      checkSchema(db, APPLICATION_ID);
+      const meta = readMeta(db);
+      requirePlatform(meta.origin === origin && meta.issuer === high.issuer && meta.generation === high.generation, 'trust/rollback');
+      const wall = Math.trunc(options.clock?.wall() ?? Date.now());
+      requirePlatform(platformInteger(wall) && meta.trusted_now - wall <= PLATFORM_CLOCK_TOLERANCE_MS, 'auth/time-untrusted');
+      const result = run(db, Math.max(wall, meta.trusted_now), meta.issuer);
+      db.exec('COMMIT');
+      if (execute) compact?.(db);
+      return result;
+    } finally { db.close(); }
+  } finally { witness.close(); }
+}
+
 /** The witness sits outside the authority DB restore domain. The writer lock order is always witness → DB. */
 export class PlatformStore {
   readonly db: DatabaseSync;
@@ -281,6 +319,8 @@ export class PlatformStore {
       for (const [name, type] of ENVIRONMENT_SETUP_COLUMNS) if (!setupColumns.has(name)) db.exec(`ALTER TABLE platform_environment_setup_runs ADD COLUMN ${name} ${type}`);
       // P7 space policy tables are additive on v24 and v25 alike; the final schema number is assigned at integration.
       db.exec(BOT_SPACE_SCHEMA);
+      db.exec(`CREATE INDEX IF NOT EXISTS platform_control_revision ON platform_control_outbox(host_id,revision);
+        CREATE INDEX IF NOT EXISTS platform_control_recent_ack ON platform_control_outbox(host_id,ack_at DESC,cursor DESC) WHERE ack IS NOT NULL;`);
       if (version < VERSION) db.exec(`PRAGMA user_version=${VERSION};`);
       this.issuer = meta.issuer;
       this.sample(meta.trusted_now);

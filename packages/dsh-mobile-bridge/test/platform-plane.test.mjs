@@ -15,7 +15,8 @@ import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { generateEd25519Identity, platformSigningBytes } from "@dsh-mobile/protocol";
+import { generateEd25519Identity, platformSigningBytes, PLATFORM_BRIDGE_OBSERVATION_PATH } from "@dsh-mobile/protocol";
+import { bridgeObservation } from "../src/upgrade-observation.ts";
 import { createHash } from "node:crypto";
 import { PlatformPlane } from "../src/platform-plane.ts";
 import { platformBusinessEndpointReport } from "../src/bridge.ts";
@@ -167,6 +168,60 @@ test("refresh retries the existing signed version registration after startup fai
   assert.deepEqual(JSON.parse(body), JSON.parse(registrations[0].body));
   assert.equal(JSON.parse(body).dshVersion, "test");
   assert.equal(JSON.parse(body).bridgeVersion, "test");
+});
+
+test('observation is independently host-signed, single-flight and optional across Gateway versions', async t => {
+  const { plane, transport } = await makePlane({ withProvider: false });
+  t.after(() => plane.stop());
+  plane.time = () => ({ now: NOW, lastTrustedNow: NOW, trusted: true });
+  plane.bootstrapKeyset = plane.refreshTime = async () => {};
+  await plane.start();
+  assert.equal(transport.registrations.length, 1);
+  assert.equal('busy' in transport.registrations[0], false);
+  const posts = [], challenges = [];
+  let failure = 400, override = {}, mobile = false;
+  const snapshot = health => bridgeObservation({ health, mobile, ownerReady: true, capabilities: ['host/info'],
+    pending: [], agents: () => [], claims: () => false });
+  transport.send = async request => {
+    if (request.path === '/api/v1/auth/challenges') {
+      const challenge = JSON.parse(request.body);
+      challenges.push(challenge);
+      if (failure) return { status: failure, text: 'request/invalid' };
+      return { status: 201, json: () => ({ ...CHALLENGE, issuer: HOST_ID, purpose: 'host-control',
+        path: challenge.path, bodyDigest: challenge.bodyDigest, ...override }) };
+    }
+    posts.push(request);
+    return { status: 200, json: () => ({ reportedAt: NOW }) };
+  };
+  plane.startObservations(snapshot);
+  await plane.drain();
+  assert.equal(plane.available, true);
+  failure = 0;
+  for (override of [{ issuer: 'another-host' }, { purpose: 'host-register' }, { bodyDigest: 'a'.repeat(64) },
+    { path: CHALLENGE.path }, { origin: 'https://another.example.com' }, { expiresAt: NOW }]) await plane.reportObservation();
+  assert.equal(posts.length, 0);
+  override = {};
+  await Promise.all([plane.reportObservation(), plane.reportObservation()]);
+  assert.equal(posts.length, 1);
+  assert.equal(JSON.parse(posts[0].body).health, 'degraded');
+  assert.equal(JSON.parse(posts[0].body).busy, false);
+  plane.currentBusinessPolicy = () => ({});
+  mobile = true;
+  plane.control.registerHost = async () => ({ approval: 'approved', hostId: HOST_ID });
+  await plane.registerHost();
+  await plane.drain();
+  assert.equal(posts.length, 2);
+  const { body, path, headers } = posts[1];
+  assert.equal(path, PLATFORM_BRIDGE_OBSERVATION_PATH);
+  assert.equal(JSON.parse(body).health, 'healthy');
+  assert.deepEqual(JSON.parse(body).busyReasons, ['mobile-v3']);
+  const decode = key => JSON.parse(Buffer.from(headers[key], 'base64url'));
+  assert.deepEqual(decode('X-Platform-Identity'), { hostId: HOST_ID, publicKey: null, deviceId: null, registrationId: null });
+  const { signature, ...unsigned } = decode('X-Platform-Proof');
+  assert.equal(unsigned.purpose, 'host-proof');
+  assert.equal(unsigned.payload.challenge.bodyDigest, createHash('sha256').update(body).digest('hex'));
+  assert.equal(verifyEd25519(Buffer.from(transport.registrations[0].publicKey, 'base64url'), platformSigningBytes(unsigned), Buffer.from(signature, 'base64url')), true);
+  assert.equal(challenges.length, 9);
 });
 
 test("a late business endpoint re-registers with the fixed-owner domain and a standard-base64 pin", async () => {

@@ -127,7 +127,7 @@ export declare class HostSkillLibrary {
         paused?: string | undefined;
         enabled: boolean;
         takenOver: boolean;
-        gateway: "unknown" | "unsupported" | "supported" | "offline";
+        gateway: "unknown" | "unsupported" | "offline" | "supported";
     };
     private libraryPath;
     private pause;
@@ -247,7 +247,7 @@ export declare function startHostLibrary(plane: Pick<PlatformPlane, 'skillChanne
         paused?: string | undefined;
         enabled: boolean;
         takenOver: boolean;
-        gateway: "unknown" | "unsupported" | "supported" | "offline";
+        gateway: "unknown" | "unsupported" | "offline" | "supported";
     };
 };
 export {};

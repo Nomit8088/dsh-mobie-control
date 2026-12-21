@@ -431,6 +431,23 @@ export class BotLedger {
   #tasks?: TaskService;
   get tasks() { return this.#tasks ??= new TaskService({db:this.#db,...(this.#taskNow ? {now:this.#taskNow} : {})}); }
   get commands() { return new TaskCommands(new TaskJournal(this.#db),this.tasks); }
+
+  /** Read persisted work after a restart, without initializing optional task tables. */
+  upgradeActivity() {
+    const exists = (sql: string) => !!this.#db.prepare(sql).get();
+    const hasTable = (name: string) => !!this.#db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
+    const plan = exists("SELECT 1 FROM coord_resource_claim");
+    const commands = hasTable("task_commands");
+    const task = this.personal.hasActiveJob || exists("SELECT 1 FROM pending_dispatch WHERE state='claimed'")
+      || (commands && exists(`SELECT 1 FROM task_commands WHERE json_extract(receipt,'$.phase') IN ('accepted','queued','running')`))
+      || (hasTable("task_records") && exists(`SELECT 1 FROM task_records WHERE kind IN ('firstCall','statusCheck') AND json_extract(data,'$.pid') IS NOT NULL`))
+      || (hasTable("task_queue_items") && exists(`SELECT 1 FROM task_queue_items i JOIN task_queue_facts f USING(owner,item_id)
+          WHERE f.revision=i.head AND json_extract(f.data,'$.state')='claimed'`))
+      || (hasTable("task_file_snapshots") && exists("SELECT 1 FROM task_file_snapshots WHERE state IN ('pending','copying')"));
+    const uncertain = !task && commands && exists(`SELECT 1 FROM task_commands
+      WHERE coalesce(json_extract(receipt,'$.phase'),'unknown') NOT IN ('bound','completed','failed','cancelled')`);
+    return { task, plan, uncertain };
+  }
   #taskFiles?: TaskFileStore;
   /** P4-D snapshot store, present only after {@link enableTaskFiles}. */
   get taskFiles(): TaskFileStore | undefined { return this.#taskFiles; }

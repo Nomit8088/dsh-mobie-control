@@ -202,6 +202,9 @@ export class ComputerBridgeServer {
     get controlMode() {
         return this.#controlMode;
     }
+    get hasComputerActivity() {
+        return this.#trackedSessions.size > 0 || this.#pendingRpcs.size > 0 || this.#controlMode !== "idle";
+    }
     getContext() {
         return {
             ...this.#context,

@@ -8,6 +8,9 @@ export { PlatformReleaseError } from './platform-release-contract.ts';
 export type { PlatformRelease, ReleaseArtifact, ReleaseDraftInput, ReleaseFeed, ReleaseOperation, ReleaseOperationInput, ReleaseProduct } from './platform-release-contract.ts';
 type FaultPoint = 'after-prepared' | 'after-candidate' | 'after-materialized' | 'before-switch' | 'before-replace' | 'after-switch' | 'after-activated' | 'before-reconcile' | 'after-reconciled';
 export type PlatformReleaseOptions = {
+    apkHistoryLimit?: number;
+    releasePublicKey?: string;
+    botRepositories?: readonly string[];
     fault?: (point: FaultPoint, operation: ReleaseOperation) => void;
     apkSignature?: ApkSignatureConfig;
     verifyApkSignature?: ApkSignatureVerifier;
@@ -17,7 +20,10 @@ export declare class PlatformReleaseCatalog {
     private readonly store;
     private readonly options;
     private readonly files;
+    private readonly retention;
     private readonly key;
+    private readonly releasePublicKey;
+    private readonly botRepositories;
     private readonly apkSignature;
     private readonly downloads;
     private closed;
@@ -33,6 +39,10 @@ export declare class PlatformReleaseCatalog {
         feeds: ReleaseFeed[];
     };
     getRelease(releaseId: string): PlatformRelease;
+    apkObjectStatus(releaseId: string): 'available' | 'archived' | 'missing' | 'invalid';
+    signatureStatus(release: PlatformRelease): 'verified' | 'missing' | 'expired' | 'invalid' | 'unconfigured';
+    private checkSignatures;
+    private admit;
     getOperation(operationId: string): ReleaseOperation;
     createDraft(input: unknown, actor: string, authorize: ReleaseAuthorize): PlatformRelease;
     stageAppApk(version: string | undefined, versionCode: number, expected: StoredBlob, req: IncomingMessage, actor: string, authorize: ReleaseAuthorize): Promise<StoredBlob & {
@@ -43,7 +53,12 @@ export declare class PlatformReleaseCatalog {
     }>;
     registerArtifact(releaseId: string, input: unknown, actor: string, authorize: ReleaseAuthorize): PlatformRelease;
     upload(releaseId: string, kind: ReleaseUploadKind, req: IncomingMessage, actor: string, authorize: ReleaseAuthorize): Promise<PlatformRelease>;
+    private commitUpload;
     discardStagedUpload(releaseId: string, target: string, expectedRevision: number, actor: string, authorize: ReleaseAuthorize): PlatformRelease;
+    discardDraft(releaseId: string, expectedRevision: number, actor: string, authorize: ReleaseAuthorize): {
+        releaseId: string;
+        discarded: true;
+    };
     validate(releaseId: string, actor: string, authorize: ReleaseAuthorize): Promise<PlatformRelease>;
     /**
      * Validate and publish an App release through the narrowly scoped automation key.

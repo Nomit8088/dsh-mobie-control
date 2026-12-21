@@ -24,6 +24,7 @@ import { BotModelCatalogManager } from "./model-catalog.js";
 import { BotNotificationPublisher } from "./notifications.js";
 import { BotManagedSkills } from "./managed-skills.js";
 import { BotPlatformSync } from "./platform-sync.js";
+import { createUpgradeObserver } from "./upgrade-observation.js";
 import { BotSkillManager, } from "./skills.js";
 import { BotWssServer } from "./transport.js";
 import { BotSpaceRuntime } from "./space-runtime.js";
@@ -586,6 +587,7 @@ export function createBotRuntimeServer(options) {
             admission,
             modelCatalog,
             getNodeCapabilities,
+            getUpgradeObservation: createUpgradeObserver({ engine, server, ledger, browser, computerBridge }, getNodeCapabilities()),
             runtimeVersion: syncOpts.runtimeVersion,
             pollWaitMs: syncOpts.pollWaitMs,
             initialRetryMs: syncOpts.initialRetryMs,

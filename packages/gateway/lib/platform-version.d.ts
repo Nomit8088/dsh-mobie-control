@@ -1,11 +1,12 @@
-import { type PhoneRegistration, type PlatformAppVersionReport, type PlatformInstance } from '@dsh-mobile/protocol';
+import { type PhoneRegistration, type PlatformAppVersionReport, type PlatformInstance, type UpgradeObservation } from '@dsh-mobile/protocol';
 import type { PlatformControl } from './platform-control.ts';
 import type { PlatformStore } from './platform-store.ts';
-declare const PRODUCTS: readonly ["app", "bridge", "gateway", "dsh"];
+declare const PRODUCTS: readonly ["app", "bridge", "bot-runtime", "gateway", "dsh"];
 export type PlatformVersionProduct = typeof PRODUCTS[number];
 export interface PlatformVersionInventoryQuery {
     product?: PlatformVersionProduct;
     hostId?: string;
+    nodeId?: string;
     accountId?: string;
     registrationId?: string;
     deviceId?: string;
@@ -15,6 +16,10 @@ export interface PlatformVersionInventoryQuery {
 export interface PlatformVersionInventoryItem {
     product: PlatformVersionProduct;
     hostId: string | null;
+    nodeId: string | null;
+    authorized: boolean | null;
+    observedAt: number | null;
+    observation: UpgradeObservation | null;
     accountId: string | null;
     registrationId: string | null;
     deviceId: string | null;
@@ -37,6 +42,8 @@ export declare class PlatformVersionInventory {
     private readonly presence;
     constructor(store: PlatformStore, presence: Pick<PlatformControl, 'hostContact'>);
     recordHostRegistration(host: PlatformInstance, now: number): void;
+    resetObservation(targetId: string, epoch: number, now: number): void;
+    recordObservation(product: 'bridge' | 'bot-runtime', targetId: string, value: unknown, now: number, challengeAt?: number): void;
     recordHostContact(hostId: string, now: number): void;
     bindPhoneRegistration(phone: PhoneRegistration): void;
     recordApp(identity: AppReportIdentity, report: PlatformAppVersionReport, now: number): number;

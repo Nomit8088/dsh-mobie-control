@@ -17,6 +17,7 @@
 import {
   advancePlatformTime,
   CAP_RESOURCES_V1,
+  PLATFORM_BRIDGE_OBSERVATION_PATH, parseUpgradeObservation, type UpgradeObservation,
   CAP_SKILL_LIBRARY_V1,
   parseSkillRequest,
   SKILL_LIBRARY_HEADER,
@@ -301,6 +302,8 @@ export class PlatformPlane {
   private botDshEndpoint: string | undefined;
   /** True after a host registration was accepted; late endpoints then re-register. */
   private registered = false;
+  private observation?: (health: UpgradeObservation['health']) => UpgradeObservation;
+  private reportingObservation = false;
   private refreshRegistration = false;
   private domain?: FixedOwnerDomain;
   private claim?: FixedOwnerClaim;
@@ -1028,6 +1031,8 @@ export class PlatformPlane {
       this.taskExportsActive = false;
     }
     this.registered = true;
+    // Registration invalidates the previous process's sample, including on a periodic refresh.
+    void this.reportObservation();
     return result;
   }
 
@@ -1048,6 +1053,34 @@ export class PlatformPlane {
     if (this.registered && ((this.domain && this.providerIdentity && this.catalogRevision !== undefined) || this.hasCoordinatedTestAuthority())) {
       await this.registerHost();
     }
+  }
+
+  startObservations(snapshot: (health: UpgradeObservation['health']) => UpgradeObservation): void {
+    this.observation = snapshot;
+    void this.reportObservation();
+  }
+
+  /** Independent of both control transports. Older platforms reject this path at challenge time. */
+  async reportObservation(): Promise<void> {
+    const snapshot = this.observation;
+    if (!snapshot || this.stopped || !this.registered || this.reportingObservation || this.trust.isHalted()) return;
+    this.reportingObservation = true;
+    await this.track(async () => {
+      try {
+        const health = !this.available || this.authority.unavailable !== undefined ? 'unhealthy'
+          : this.lastPollError || !this.currentBusinessPolicy() ? 'degraded' : 'healthy';
+        const payload = parseUpgradeObservation(snapshot(health), 'bridge');
+        if (!payload) return;
+        const path = PLATFORM_BRIDGE_OBSERVATION_PATH;
+        const proof = await signPlatformRequest(this.shortRequestTransport, this.hostSigner, {
+          method: 'POST', path, payload,
+          identity: { hostId: this.hostId, deviceId: null, publicKey: null, registrationId: null },
+          hostControl: { platformId: this.platformId, time: () => this.time() },
+        });
+        if (!this.stopped && !this.trust.isHalted()) await this.shortRequestTransport.send({ method: 'POST', path, ...proof });
+      } catch { /* Optional telemetry. Sample current state again on the next tick. */ }
+      finally { this.reportingObservation = false; }
+    });
   }
 
   /** The trusted-time value used by every decision at call time. */
@@ -1348,6 +1381,7 @@ export class PlatformPlane {
     //    pending publication fence now denies.
     this.admission.stopAdmission();
     this.stopped = true;
+    this.observation = undefined;
     this.healthy = false;
     this.controlWaitMs = undefined;
     this.retryAt = undefined;

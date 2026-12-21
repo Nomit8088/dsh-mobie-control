@@ -194,6 +194,7 @@ test('phone restrictions track exact deliveries and preserve historical evidence
   store.db.exec(`DROP TABLE platform_overlay_outbox; DROP TABLE platform_overlay_nodes; ALTER TABLE platform_control_hosts DROP COLUMN display_alias; ALTER TABLE platform_control_phones DROP COLUMN display_alias;
     DROP TABLE platform_resource_empty_reports; DROP TABLE platform_resource_operations; DROP TABLE platform_resource_grants; DROP TABLE platform_resource_registrations;
     DROP INDEX platform_control_parent_deliveries;
+    DROP INDEX platform_control_recent_ack;
     ALTER TABLE platform_control_outbox DROP COLUMN parent_operation_id;
     ALTER TABLE platform_control_outbox DROP COLUMN queued_at;
     ALTER TABLE platform_control_outbox DROP COLUMN ack_at;

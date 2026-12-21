@@ -89,6 +89,9 @@ export interface MastraEngineOptions {
  */
 export declare class MastraEngine implements BotEngine {
     #private;
+    get started(): boolean;
+    get hasActiveTurn(): boolean;
+    get hasActiveSchedule(): boolean;
     constructor(options: MastraEngineOptions);
     get mastra(): Mastra;
     get memory(): Memory;

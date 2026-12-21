@@ -352,7 +352,7 @@ export class PlatformControl {
     consoleOperation(accountId, operationId, now) {
         const operation = this.operation(accountId, operationId);
         if (!operation) {
-            // The live revocation ledger can expire. The original outbox retains the login and all delivery evidence.
+            // A standalone revocation has delivery details only within the outbox retention window.
             const row = this.get(`SELECT json_extract(body,'$.revocation') AS revocation
         FROM platform_control_outbox WHERE operation_id=? AND parent_operation_id IS NULL
           AND json_extract(body,'$.kind')='login-revocation'`, operationId);
@@ -371,8 +371,8 @@ export class PlatformControl {
         }
         const hostId = 'hostId' in operation.payload ? operation.payload.hostId : null;
         const tracking = this.get(`SELECT delivery_tracking FROM platform_control_operations WHERE operation_id=?`, operationId);
-        const deliveryTracking = hostId === null && !tracking?.delivery_tracking ? 'historical' : 'recorded';
         const deliveries = this.consoleDeliveries(now, 'p.parent_operation_id=? OR (p.host_id=? AND p.operation_id=?)', operationId, hostId, operationId);
+        const deliveryTracking = !deliveries.length && (operation.controlCursor > 0 || !tracking?.delivery_tracking) ? 'historical' : 'recorded';
         return { operation, deliveries, deliveryTracking };
     }
     consoleDeliveries(now, condition, ...params) {

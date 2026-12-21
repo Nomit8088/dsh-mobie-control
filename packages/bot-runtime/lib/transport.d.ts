@@ -133,6 +133,8 @@ export declare class BotWssServer {
     get url(): string;
     get activeConnectionCount(): number;
     hasActiveUserConnection(botId: string, accountId: string): boolean;
+    get listening(): boolean;
+    get hasActiveChat(): boolean;
     getActiveTurnSnapshot(botId: string, accountId: string): BotActiveTurnSnapshot | null;
     listen(): Promise<{
         host: string;

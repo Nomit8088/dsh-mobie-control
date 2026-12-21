@@ -22,6 +22,14 @@ Bridge 优先使用 `modelController.catalog()`，仅在该方法缺失时使用
 
 在本机受保护的 `/admin/debug` 检查 `platform.controlLoop` 的失败次数、重试剩余时间、最近耗时和恢复耗时，`platform.stream` 显示协商结果、连接状态、最近回复年龄、回退次数及冷却时间。配合 `subConditions.checkpointAgeMs`、`reason` 和 `lastPollError` 区分授权过期、网络中断及拒绝。升级失败后暂停尝试 5 分钟，已连通后读失败暂停 30 秒，此期间使用 HTTPS。详见[控制帧和恢复语义](../shared/platform.md#bridge-持久控制连接)。
 
+## 升级中心只读观测
+
+启用平台控制且主机登记成功后，Bridge 在监听启动后尝试首次上报，随后每 30 秒重新采样。长轮询与持久控制连接共用这个周期。Bridge 用登记主机钥为 `POST /api/v1/bridge/observation` 单独申请 `host-control` 挑战，校验主机、平台、来源、方法、路径、正文摘要和可信时间后签名。旧 Gateway 拒绝挑战或网络失败时跳过本轮，登记、控制和业务准入保持原流程。Bridge 与 DSH 版本仍随主机登记更新。[上报实现](../../packages/dsh-mobile-bridge/src/platform-plane.ts)
+
+[观测快照](../../packages/dsh-mobile-bridge/src/upgrade-observation.ts)在加载编译模块时计算一次安装树摘要。依次读取 `package.json`、`cordis.patch.yml`、`client/` 和 `lib/`，各目录内按相对路径排序，逐文件散列路径、空字节、十进制字节数、空字节和内容。`actualReference` 的 `sha256:` 值标识该次加载的包树，不能直接与发布 tarball 摘要比较。源码模式、包身份不符或文件无法核实时填 `null`。快照还报告 `mobile/v3`、本地能力和健康状态。业务策略不可用、轮询失败或 owner 事件流未就绪时标记 `degraded`，控制面或本地授权存储不可用时标记 `unhealthy`，信任已停用时停止发送。
+
+忙闲按已认证的手机和两条 Bot 通道、Bot 在途请求、未结审批与提问、本进程运行或排队的 Agent、当前进程持有的环境初始化锁及已接入的任务资源账本汇总。只发原因类别，省略会话、路径和内容。任一忙碌证据优先。其余情况下，owner 未就绪、Agent 或资源状态不可读、启用任务写入但缺少账本、开启环境初始化预览但缺少跨进程锁目录时，`busy` 为 `null`。当前生产仅支持初始化预览和任务发现，资源账本只在隔离装配中接入。`busy: false` 仅描述已接入范围，不能证明主机已排空。`upgradeCapabilities` 为空，Bridge 不执行升级。
+
 ## 个人 Bot 通道
 
 在独占主机普通 Bot 通道显式设置 `personalBot`。将 `accountId`、`nodeId`、`hostId`、`grantEpoch` 与当前平台授权逐项核对，`botId` 指向本人 Bot。`projectRoot` 和 `worktreeRoot` 分别指向预先准备的物理目录，`hostApprovalRequired` 必须为 `true`。项目名限单段，注册和新建使用项目根下的直接子目录。并行写可从已注册的 Git 主仓 HEAD 创建独立工作树和 `cetus/` 本地分支。不会自动合入、推送或清理部分结果。默认工作区需预先登记。

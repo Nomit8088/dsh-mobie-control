@@ -93,7 +93,7 @@ const userLink = (id: string, accounts: readonly PlatformAccount[]) => {
   return link(userPath(id), account ? accountLabel(account) : id);
 };
 
-const versionProduct: Record<PlatformVersionInventoryItem['product'], string> = { app: 'App', bridge: 'Bridge', dsh: 'DSH', gateway: 'Gateway' };
+const versionProduct: Record<PlatformVersionInventoryItem['product'], string> = { app: 'App', bridge: 'Bridge', 'bot-runtime': 'Bot Runtime', dsh: 'DSH', gateway: 'Gateway' };
 const versionNumber = (report: PlatformVersionInventoryItem | undefined) => report?.version
   ? escape(report.version) + (report.versionCode === null ? '' : ` · 构建 ${report.versionCode}`) : '未上报';
 
@@ -1068,10 +1068,10 @@ function exactDelivery(delivery: ConsoleDelivery): string {
 }
 
 function operationDeliveries({ deliveries, deliveryTracking }: ConsoleOperation): string {
-  if (deliveries.length) return deliveries.map(exactDelivery).join('');
+  if (deliveries.length) return '<p>仅列出仍保留的投递记录。</p>' + deliveries.map(exactDelivery).join('');
   if (deliveryTracking === 'historical') return '<p>此历史请求缺少逐实例投递记录。</p>';
   if (deliveryTracking === 'restricted') return '<p>逐实例投递历史仅管理员可查看。</p>';
-  return '<p>此操作没有排队的 Bridge 投递。</p>';
+  return '<p>未找到保留的 Bridge 投递记录，请按操作 ID 核对审计事件。</p>';
 }
 
 export function consoleOperations(context: ConsoleContext, views: ConsoleOperation[], resources = ''): string {

@@ -17,7 +17,7 @@ import { verifyEd25519 } from '../../packages/gateway/src/platform-signing.ts';
 import { fixture, ok, operationId, path } from '../../packages/gateway/test/skill-https-fixture.mjs';
 import { botNode, bridge, deliveryId, deliveryOf, publisher } from './skill-probe-fixture.mjs';
 
-const quiet = { quietMs: 40 };
+const quiet = { quietMs: 40, now: () => Math.floor(performance.timeOrigin + performance.now()) };
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function until(check, label, timeout = 8000) {
   const end = Date.now() + timeout;

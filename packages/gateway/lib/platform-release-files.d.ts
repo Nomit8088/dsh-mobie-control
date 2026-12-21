@@ -16,11 +16,14 @@ export declare class ReleaseFiles {
     close(): void;
     pinUpdateKey(fingerprint: string | null, verifyLegacy: () => void): void;
     pruneStaging(referenced: ReadonlySet<string>): void;
+    removeStaged(digest: string): void;
+    objectExists(digest: string): boolean;
+    archiveApk(blob: StoredBlob, recordIntent: () => void): void;
     private blobPath;
-    stage(req: IncomingMessage, maxBytes: number, expectedSha256?: string): Promise<StoredBlob>;
+    stage(req: IncomingMessage, maxBytes: number, pin: (digest: string) => void, expectedSha256?: string): Promise<StoredBlob>;
     readStaged(blob: StoredBlob, limit: number): Buffer;
     verifyStagedApk(blob: StoredBlob, expectedVersion: number, inspectSignature: (path: string) => Promise<void>): Promise<void>;
-    materialize(blob: StoredBlob): void;
+    materialize(blob: StoredBlob, allowStaging?: boolean): void;
     private copyObject;
     readRetainedManifest(blob: StoredBlob, limit: number): Buffer;
     openVerifiedObject(blob: StoredBlob): number;

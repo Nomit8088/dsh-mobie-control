@@ -19,6 +19,8 @@ export interface PlatformStoreOptions {
 }
 export declare function canonicalPath(path: string): string;
 export declare function witnessOutsideDirectory(dataDir: string, witnessPath: string): boolean;
+/** History is disposable. Never migrate, repair a generation gap or publish an authority write here. */
+export declare function withControlMaintenance<T>(options: PlatformStoreOptions, execute: boolean, run: (db: DatabaseSync, now: number, issuer: string) => T, compact?: (db: DatabaseSync) => void): T;
 /** The witness sits outside the authority DB restore domain. The writer lock order is always witness → DB. */
 export declare class PlatformStore {
     readonly db: DatabaseSync;

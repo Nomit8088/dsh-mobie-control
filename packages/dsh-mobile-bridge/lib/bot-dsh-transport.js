@@ -132,6 +132,9 @@ export class BotDshTransport {
     hasReadyCapacity() {
         return [...this.connections].filter(connection => connection.accepted).length < MAX_READY;
     }
+    get busy() {
+        return this.activeRequests > 0 || [...this.connections].some(connection => connection.accepted);
+    }
     retire(connection) {
         this.connections.delete(connection);
         this.options.onClose(connection.id);

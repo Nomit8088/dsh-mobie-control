@@ -9,7 +9,7 @@ export const CONSOLE_ROUTES = {
   home: '/', login: '/login', activate: '/activate', reset: '/reset', logout: '/logout',
   overview: '/console', relationships: '/console/relationships', users: '/console/users', devices: '/console/devices',
   instances: '/console/instances', bots: '/console/bots', skills: '/console/skills', nas: '/console/nas', operations: '/console/operations',
-  audit: '/console/audit', me: '/me', releases: '/console/releases', versions: '/console/versions',
+  audit: '/console/audit', me: '/me', releases: '/console/releases', versions: '/console/versions', upgrades: '/console/upgrades',
   myVersions: '/me/versions', myWebhooks: '/me/webhooks', control: '/admin/control',
   changeProfile: '/me/profile', changePassword: '/me/password', createAccount: '/admin/users/create',
   trust: '/console/trust', trustAction: '/admin/trust',
@@ -86,6 +86,7 @@ const adminNavGroups: readonly NavGroup[] = [
   ]],
   ['系统运维', [
     [routes.releases, '版本管理', 'releases'],
+    [routes.upgrades, '升级中心', 'instances'],
     [routes.operations, '操作与审计', 'operations'],
     [routes.trust, '签名与信任', 'key'],
   ]],
@@ -117,7 +118,7 @@ export function page(title: string, content: string, context?: ConsoleContext, c
   const flatMenu = navGroups.flatMap(([, items]) => items);
   const section = flatMenu.find(([path]) => path === group)?.[1] ?? '个人中心';
   const tabs = group === routes.operations ? [[routes.operations, '操作记录'], [routes.audit, '审计日志']]
-    : group === routes.releases ? [[routes.releases, '发布目录'], [routes.versions, '版本清单']]
+    : group === routes.releases || group === routes.upgrades ? [[routes.releases, '发布目录'], [routes.versions, '版本清单'], [routes.upgrades, '升级中心']]
     : group === routes.me || group === routes.myVersions || group === routes.myWebhooks
       ? [[routes.me, '个人中心'], [routes.myWebhooks, '通知通道'], [routes.myVersions, '我的版本']] : [];
   const navHtml = account ? renderNavGroups(navGroups, current, group) : '';

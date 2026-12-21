@@ -62,6 +62,9 @@ import {
   verifyPlatformTimeResponse,
   type BotDescriptor,
   type BotNodeCapabilitiesReport,
+  PLATFORM_BOT_NODE_OBSERVATION_PATH,
+  parseUpgradeObservation,
+  type UpgradeObservation,
   type BotNodeControlAckRequest,
   type BotNodeControlDelivery,
   type BotNodeControlPollRequest,
@@ -120,6 +123,7 @@ export interface BotPlatformSyncOptions {
   readonly admission: BotAdmissionController;
   readonly modelCatalog?: BotModelCatalogManager;
   readonly getNodeCapabilities?: () => BotNodeCapabilitiesReport;
+  readonly getUpgradeObservation?: () => UpgradeObservation;
   readonly runtimeVersion?: string;
   readonly pollWaitMs?: number;
   readonly initialRetryMs?: number;
@@ -182,6 +186,8 @@ export class BotPlatformSync {
   readonly #admission: BotAdmissionController;
   readonly #modelCatalog: BotModelCatalogManager;
   readonly #getNodeCapabilities: () => BotNodeCapabilitiesReport;
+  readonly #getUpgradeObservation?: () => UpgradeObservation;
+  #observationLoop?: Promise<void>;
   readonly #runtimeVersion: string;
   readonly #pollWaitMs: number;
   readonly #initialRetryMs: number;
@@ -222,6 +228,7 @@ export class BotPlatformSync {
     this.#admission = options.admission;
     this.#modelCatalog = options.modelCatalog ?? options.admission.modelCatalog;
     this.#getNodeCapabilities = options.getNodeCapabilities ?? (() => options.admission.getNodeCapabilities());
+    this.#getUpgradeObservation = options.getUpgradeObservation;
     this.#runtimeVersion = options.runtimeVersion ?? BOT_RUNTIME_VERSION;
     this.#pollWaitMs = Math.max(0, Math.min(options.pollWaitMs ?? DEFAULT_POLL_WAIT_MS, BOT_CONTROL_MAX_WAIT_MS));
     this.#initialRetryMs = options.initialRetryMs ?? DEFAULT_INITIAL_RETRY_MS;
@@ -840,6 +847,29 @@ export class BotPlatformSync {
     return parsed;
   }
 
+  private async observeRuntime(signal: AbortSignal): Promise<void> {
+    while (this.#getUpgradeObservation && this.#nodeApproved && !signal.aborted) {
+      let delay = 30_000;
+      try {
+        const body = parseUpgradeObservation(this.#getUpgradeObservation(), "bot-runtime");
+        if (!body) throw new BotError("protocol/args-invalid");
+        const result = await this.authenticatedNodeRequest({
+          path: PLATFORM_BOT_NODE_OBSERVATION_PATH, method: "POST", purpose: "bot-node-control",
+          body, signal, timeoutMs: 5_000,
+        });
+        if (!Number.isSafeInteger((result.body as { reportedAt?: number } | null)?.reportedAt)) {
+          throw new BotError("authority/unavailable", "invalid bot-node observation response");
+        }
+      } catch (error) {
+        // Older Gateways may reject the new path before issuing a challenge.
+        if (error instanceof PlatformSyncHttpError && ([404, 405, 501].includes(error.status)
+          || (error.status === 400 && error.code === "request/invalid"))) delay = 15 * 60_000;
+        else if (!signal.aborted) this.#onSyncError?.(error, "runtime-observation");
+      }
+      await this.sleep(delay, signal);
+    }
+  }
+
   async reportCatalog(signal?: AbortSignal, force = false): Promise<BotNodeReportResponse | null> {
     if (this.#catalogReportInFlight) {
       this.#catalogReportPending = true;
@@ -1222,6 +1252,7 @@ export class BotPlatformSync {
       this.#usageTimer = null;
     }
     this.#abortController?.abort();
+    await this.#observationLoop?.catch(() => {});
     await this.#skillSync?.catch(() => {});
     if (this.#loopPromise) {
       await this.#loopPromise.catch(() => {});
@@ -1260,6 +1291,9 @@ export class BotPlatformSync {
           }
         }
 
+        if (this.#nodeApproved && this.#getUpgradeObservation && !this.#observationLoop) {
+          this.#observationLoop = this.observeRuntime(signal).finally(() => { this.#observationLoop = undefined; });
+        }
         if (this.#nodeApproved && (this.#usageDirty || this.#lastReportedUsageDigest === null)) {
           try {
             await this.reportUsage(signal);

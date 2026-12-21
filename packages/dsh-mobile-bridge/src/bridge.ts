@@ -53,6 +53,7 @@ import { TaskExportService } from "./task-export.ts";
 import { FilePreviewService, type OfficeConverterLike } from "./file-preview.ts";
 import { PendingManager, type PendingRecord } from "./pending.ts";
 import { PendingFreshness } from "./pending-freshness.ts";
+import { bridgeObservation } from "./upgrade-observation.ts";
 import { OwnerEventClient } from "./owner-client.ts";
 import { hostCreationErrorSessionId, SessionService, type DsPromptContentPart, type ManualOrderStore, type MobileSink, type ScopedSessionSearch, type SessionControllerLike } from "./sessions.ts";
 import { TitleSummaryService, type SessionSummaryPersistenceLike } from "./title-summary.ts";
@@ -1034,7 +1035,20 @@ export class Bridge {
       );
     }
 
+    if (this.config.platformControlEnabled !== false) {
+      platformPlane?.startObservations(health => bridgeObservation({
+        health, capabilities: this.capabilities(), ownerReady: owner.ready,
+        mobile: transport.readyConnections().length > 0,
+        bot: botDshTransport?.busy ?? false, task: botTaskTransport?.busy ?? false,
+        pending: this.requirePending().botSnapshot().items,
+        agents: () => this.optionalService<{ list?(): TaskAgentLike[] }>('agents')?.list?.(),
+        claims: () => this.taskResourceAdapter ? this.taskResourceAdapter.ledger.active().length > 0
+          : configTaskWrites || taskWritesEnabled ? undefined : false,
+        setupPreview: this.stopEnvironmentSetup !== undefined,
+      }));
+    }
     this.maintenanceTimer = setInterval(() => {
+      void platformPlane?.reportObservation();
       this.sessions?.maintainInternalWatches();
       this.attachments?.maintain();
       this.devPreview?.maintain();

@@ -94,11 +94,13 @@ test('X7 lifecycle V7 complete proof after reopen: exactly one release, no secon
 test('X7 lifecycle defaults, legacy switch, pseudo-native and synthetic adapters never grant an action', async t => {
   const f = isolationFixture(t);
   f.request.platformTaskWritesEnabled = true;
+  const denied = process.platform === 'darwin'
+    ? { state: 'unavailable', reason: 'adapter', enforceableActions: [] }
+    : { state: 'unsupported', reason: 'platform', enforceableActions: [] };
   const plain = await checkTaskExecution(f.request);
-  assert.equal(plain.state, 'unavailable');
-  assert.deepEqual(plain.enforceableActions, []);
+  assert.deepEqual(plain, denied);
   const pseudo = await checkTaskExecution(f.request, { ...f.adapter, mode: 'native' });
-  assert.deepEqual(pseudo, { state: 'unavailable', reason: 'adapter', enforceableActions: [] });
+  assert.deepEqual(pseudo, denied);
   const synthetic = await f.preflight();
   assert.deepEqual(synthetic, { state: 'simulated', reason: 'simulation', enforceableActions: [] });
   assert.equal(f.context.establishments, 1);

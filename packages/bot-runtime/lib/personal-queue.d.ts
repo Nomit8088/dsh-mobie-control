@@ -31,6 +31,7 @@ export declare class PersonalQueue {
     private dispatch?;
     private readonly shutdown;
     private readonly jobs;
+    get hasActiveJob(): boolean;
     private timer?;
     constructor(db: DatabaseSync);
     attach(dispatch: PersonalDispatch): void;

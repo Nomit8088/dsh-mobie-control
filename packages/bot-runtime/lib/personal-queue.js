@@ -31,6 +31,7 @@ export class PersonalQueue {
     dispatch;
     shutdown = new AbortController();
     jobs = new Map();
+    get hasActiveJob() { return this.jobs.size > 0; }
     timer;
     constructor(db) {
         this.db = db;

@@ -57,6 +57,7 @@ import { BotModelCatalogManager } from "./model-catalog.ts";
 import { BotNotificationPublisher } from "./notifications.ts";
 import { BotManagedSkills } from "./managed-skills.ts";
 import { BotPlatformSync } from "./platform-sync.ts";
+import { createUpgradeObserver } from "./upgrade-observation.ts";
 import {
   BotSkillManager,
   type BotSkillPlaceholderResolver,
@@ -752,6 +753,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
       admission,
       modelCatalog,
       getNodeCapabilities,
+      getUpgradeObservation: createUpgradeObserver({ engine, server, ledger, browser, computerBridge }, getNodeCapabilities()),
       runtimeVersion: syncOpts.runtimeVersion,
       pollWaitMs: syncOpts.pollWaitMs,
       initialRetryMs: syncOpts.initialRetryMs,

@@ -56,6 +56,7 @@ export class GroupOrchestrator {
     constructor(options) {
         this.options = options;
     }
+    get hasActiveChain() { return this.#active.size > 0; }
     start(anchor, group, args, senderName) {
         if (this.#closed)
             throw new BotError("authority/unavailable");

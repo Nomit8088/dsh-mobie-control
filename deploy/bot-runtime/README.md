@@ -71,6 +71,8 @@ P6 计划协调的 `dshDispatch.coordPlan` 默认关闭，`coordMaxConcurrent` �
 
    节点启动后会拉取 `/api/v1/trust/keys`（root 签名的统一信任文档）、校准签名时间并向 Gateway 发起 `pending` 节点注册。旧版节点保存的 Bot keyset 信任会被丢弃并重新引导。管理台的运行时版本默认取自 [Bot Runtime 包版本](../../packages/bot-runtime/package.json)，已有部署如设置了 `BOT_RUNTIME_VERSION`，仍优先上报该值。
 
+   已批准并启用的节点向 Gateway 发送[只读升级观测](../../docs/bot/architecture.md#节点升级观测)，每次请求完成后约 30 秒重新采样。旧 Gateway 拒绝新路径时等待 15 分钟再探测，原有业务继续运行。`actualReference` 在启动时按相对路径排序，对运行包 `lib` 下的 JavaScript 文件名、字节数和内容计算 SHA-256。无法读取构建时显示未知。该摘要只标识 Bot 构建，不能证明 OCI 镜像来源或与候选镜像一致。模型热更新不改变摘要。无需挂载 Docker socket 或新增端口。
+
 4. **在 Gateway 管理台审核并配置账号策略**：
    - 登录 Gateway 管理台 → 「Bot 与节点」（`/console/bots`）或「运行概览」待办中心批准新注册的 Bot 节点。
    - 审核通过后，Bot 节点自动向 `POST /api/v1/bot-nodes/report` 上报节点物理能力与可用模型池，并开始长轮询签名策略快照及按 UTC 00:00 周期上报脱敏账号日用量（`POST /api/v1/bot-nodes/usage`）。

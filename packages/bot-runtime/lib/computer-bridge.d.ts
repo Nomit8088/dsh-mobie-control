@@ -107,6 +107,7 @@ export declare class ComputerBridgeServer {
     get daemonId(): string | null;
     get hostName(): string | null;
     get controlMode(): BotComputerStateMode;
+    get hasComputerActivity(): boolean;
     getContext(): BotComputerContext;
     getStateFrame(reason?: string): BotComputerStateFrame;
     onStateChange(listener: (frame: BotComputerStateFrame) => void): () => void;

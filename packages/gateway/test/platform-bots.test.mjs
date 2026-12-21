@@ -50,6 +50,7 @@ import {
   DEFAULT_BOT_ACCOUNT_QUOTAS,
   PLATFORM_BOT_NODE_REGISTER_PATH,
   PLATFORM_BOT_NODE_REPORT_PATH,
+  PLATFORM_BOT_NODE_OBSERVATION_PATH, PLATFORM_BRIDGE_OBSERVATION_PATH, CAP_UPGRADE_OBSERVATION,
   PLATFORM_BOT_NODE_USAGE_PATH,
   PLATFORM_BUSINESS_CONNECT_PATH,
   PLATFORM_KEY_PREPUBLISH_MS,
@@ -181,7 +182,7 @@ async function appRequest(port, method, path, { accessToken, deviceId, deviceKey
   });
 }
 
-async function botNodeRequest(port, method, path, { nodeId, nodeKey, includePublicKey = false, body = undefined, poll = undefined }) {
+async function botNodeRequest(port, method, path, { nodeId, nodeKey, includePublicKey = false, body = undefined, poll = undefined, tampered }) {
   const pubB64 = rawKey(nodeKey.publicKey);
   const fp = ed25519Fingerprint(pubB64);
   const payloadStr = method === 'GET' ? botCanonicalJson(poll) : botCanonicalJson(body);
@@ -204,7 +205,7 @@ async function botNodeRequest(port, method, path, { nodeId, nodeKey, includePubl
   };
   const signature = sign(null, botNodeHttpProofSigningBytes(unsigned), nodeKey.privateKey).toString('base64url');
   const proof = { ...unsigned, signature };
-  return sendHttp(port, method, path, method === 'GET' ? undefined : payloadStr, {
+  return sendHttp(port, method, path, method === 'GET' ? undefined : tampered ? botCanonicalJson(tampered) : payloadStr, {
     [BOT_NODE_PROOF_HEADER]: b64Header(proof),
     [BOT_NODE_IDENTITY_HEADER]: b64Header({ nodeId, publicKey: includePublicKey ? pubB64 : null }),
     ...(method === 'GET' ? { [BOT_NODE_POLL_HEADER]: b64Header(poll) } : {}),
@@ -440,6 +441,8 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
   // Register and activate a live fixed-owner DSH host owned by Bob (so we can verify pure Bot user Alice gets 403 permission/denied on /api/v1/business-connect!)
   const dshHostKey = generateKeyPairSync('ed25519');
   const dshHostId = `h_${'a'.repeat(32)}`;
+  const observation = { capability: CAP_UPGRADE_OBSERVATION, protocol: 'mobile/v3', capabilities: [], databaseVersion: null,
+    actualReference: null, health: 'healthy', busy: false, busyReasons: [], upgradeCapabilities: [] };
   const dshDomainId = 'b'.repeat(64);
   {
     const dshHostCall = async (method, path, body, includePub = false) => {
@@ -471,6 +474,10 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
       endpoint: { socketUrl: 'wss://100.64.0.10:8443/mobile/v3', tlsSpkiSha256B64: Buffer.alloc(32, 7).toString('base64') },
     }, true);
     assert.equal(regHost.status, 202);
+    assert.equal((await sendHttp(server.port, 'POST', '/api/v1/auth/challenges', {
+      path: PLATFORM_BRIDGE_OBSERVATION_PATH, bodyDigest: sha256(platformCanonicalJson(observation)),
+      deviceId: null, publicKey: null, hostId: dshHostId, registrationId: null,
+    })).status, 401);
     assert.equal((await sendHttp(server.port, 'POST', '/api/v1/admin/control-operations', {
       operationId: platformId('op_'), type: 'instance.approval.set', expectedRevision: 0,
       payload: { hostId: dshHostId, approved: true },
@@ -479,6 +486,8 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
       operationId: platformId('op_'), type: 'fixed-owner.claim', expectedRevision: 1,
       hostId: dshHostId, ownerAccountId: bob.accountId, domainId: dshDomainId, consent: wholeDomainConsent,
     }, adminWeb.headers)).status, 202);
+    assert.equal((await dshHostCall('POST', PLATFORM_BRIDGE_OBSERVATION_PATH, { ...observation, hostId: dshHostId })).status, 400);
+    assert.equal((await dshHostCall('POST', PLATFORM_BRIDGE_OBSERVATION_PATH, observation)).status, 200);
     let dshCursor = 0;
     for (let i = 0; i < 3; i++) {
       const p = await dshHostCall('GET', '/api/v1/bridge/control', { afterCursor: dshCursor, reconcileOperationIds: [], waitMs: 0 });
@@ -573,6 +582,10 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
     },
   });
   assert.equal(unapprovedReport.status, 401);
+  const botObservation = { ...observation, protocol: 'bot/v1', busy: true, busyReasons: ['chat'] };
+  const observe = (params = {}) => botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_OBSERVATION_PATH,
+    { nodeId, nodeKey, body: botObservation, ...params });
+  assert.equal((await observe()).status, 401);
 
   // 2. Admin approves Bot node via Console Relationships HTML form (with Origin + CSRF)
   const relPage1 = await sendHttp(server.port, 'GET', `/console/relationships/${alice.accountId}`, undefined, {
@@ -598,6 +611,10 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
   });
   assert.equal(approveNodeRes.status, 303);
   assert.equal(approveNodeRes.headers.location, `/console/relationships/${alice.accountId}/bot-saved#${nodeId}`);
+  assert.equal((await observe({ nodeKey: generateKeyPairSync('ed25519') })).status, 401);
+  assert.equal((await observe({ body: { ...botObservation, nodeId } })).status, 400);
+  assert.equal((await observe({ tampered: { ...botObservation, actualReference: `sha256:${'a'.repeat(64)}` } })).status, 401);
+  assert.equal((await observe()).status, 200);
 
   // 3. Node catalog report strictly rejects sensitive fields (apiKey / systemPrompt)
   const leakyReport = await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_REPORT_PATH, {

@@ -1,10 +1,9 @@
-import { APK_UPDATE_FIELD_ORDER, type SignedApkUpdateManifest } from '@dsh-mobile/protocol';
+import { APK_UPDATE_FIELD_ORDER, isReleaseReferenceAllowed, parseReleaseManifest, type SignedApkUpdateManifest, type SignedReleaseManifest } from '@dsh-mobile/protocol';
 import { isArtifactName, MAX_ARTIFACT_BYTES } from './updates.ts';
 
-export const RELEASE_PRODUCTS = ['app', 'bridge', 'gateway'] as const;
+export const RELEASE_PRODUCTS = ['app', 'bridge', 'bot-runtime', 'gateway'] as const;
 export const APK_PREFIX = '/v1/updates/apk/';
 export const MAX_MANIFEST_BYTES = 64 * 1024;
-const SHA256 = /^[0-9a-f]{64}$/;
 const VERSION = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
 const TARGET = /^[a-z0-9][a-z0-9_.-]{0,63}$/;
 const IDENTIFIER = /^[A-Za-z0-9_-]{1,128}$/;
@@ -34,8 +33,9 @@ export type ReleaseArtifact = {
   reference: string;
   sha256: string;
   sizeBytes?: number;
+  manifest?: SignedReleaseManifest;
 };
-export type ReleaseCompatibility = { protocol: string; capabilities?: string[]; dsh?: string };
+export type ReleaseCompatibility = { protocol: string; capabilities?: string[]; dsh?: string; minDatabaseVersion?: number };
 export type ReleaseDraftInput = {
   product: ReleaseProduct;
   version: string;
@@ -57,6 +57,7 @@ export type PlatformRelease = Omit<ReleaseDraftInput, 'artifacts' | 'versionCode
   expiresAt: number | null;
   publishedAt: number | null;
   withdrawnAt: number | null;
+  apkArchived?: boolean;
 };
 export type ReleaseOperationInput = {
   operationId: string;
@@ -101,6 +102,18 @@ export function releaseIdIsValid(id: unknown): id is string {
   return typeof id === 'string' && IDENTIFIER.test(id);
 }
 
+export function compareVersion(installed: string, available: string): number | null {
+  const pattern = /^(\d+)\.(\d+)\.(\d+)$/;
+  const a = pattern.exec(installed);
+  const b = pattern.exec(available);
+  if (!a || !b) return null;
+  for (const i of [1, 2, 3]) {
+    const difference = BigInt(b[i]!) - BigInt(a[i]!);
+    if (difference !== 0n) return difference > 0n ? 1 : -1;
+  }
+  return 0;
+}
+
 export function parseOperation(input: unknown): ReleaseOperationInput {
   requireRelease(object(input) && Object.keys(input).every(key => ['operationId', 'releaseId', 'action', 'expectedRevision', 'expectedFeedRevision'].includes(key))
     && releaseIdIsValid(input.operationId) && releaseIdIsValid(input.releaseId)
@@ -110,30 +123,32 @@ export function parseOperation(input: unknown): ReleaseOperationInput {
     expectedRevision: input.expectedRevision, expectedFeedRevision: input.expectedFeedRevision };
 }
 
-export function parseRegistration(product: ReleaseProduct, version: string, input: unknown): ReleaseArtifact {
-  requireRelease(object(input) && Object.keys(input).every(key => ['target', 'kind', 'reference', 'sha256', 'sizeBytes'].includes(key))
+export function parseRegistration(product: ReleaseProduct, version: string, input: unknown, botRepositories?: readonly string[]): ReleaseArtifact {
+  requireRelease(object(input) && Object.keys(input).every(key => ['target', 'kind', 'reference', 'sha256', 'sizeBytes', 'manifest'].includes(key))
     && typeof input.target === 'string' && TARGET.test(input.target) && text(input.reference, 300), 'release/invalid-artifact');
   const { kind, reference, target, sha256, sizeBytes } = input;
-  if (product === 'bridge') {
-    const repo = 'https://github.com/Nomit8088/dsh-mobie-control/releases/download/';
-    const path = `${repo}bridge%2Fv${version}/`;
-    requireRelease(kind === 'package' && (reference === `@dsh-mobile/bridge@${version}`
-      || (reference.startsWith(path) && isArtifactName(reference.slice(path.length))))
-      && typeof sha256 === 'string' && SHA256.test(sha256) && integer(sizeBytes, 1), 'release/invalid-artifact');
-    return { target, kind, reference, sha256, sizeBytes };
+  if (product === 'bridge' || product === 'bot-runtime') {
+    requireRelease((kind === 'package' && product === 'bridge' || kind === 'image' && product === 'bot-runtime')
+      && typeof sha256 === 'string' && isReleaseReferenceAllowed(product, version, reference, sha256, botRepositories)
+      && (product === 'bot-runtime' && sizeBytes === undefined || integer(sizeBytes, 1)), 'release/invalid-artifact');
+    const manifest = parseReleaseManifest(input.manifest);
+    requireRelease(manifest, 'release/offline-manifest-required');
+    return { target, kind, reference, sha256, ...(sizeBytes === undefined ? {} : { sizeBytes }), manifest };
   }
   const image = /^ghcr\.io\/nomit8088\/(?:dsh-gateway|dsh-mobie-control\/gateway)@sha256:([0-9a-f]{64})$/.exec(reference);
-  requireRelease(product === 'gateway' && kind === 'image' && image && (sha256 === undefined || sha256 === image[1])
+  requireRelease(product === 'gateway' && !Object.hasOwn(input, 'manifest') && kind === 'image' && image && (sha256 === undefined || sha256 === image[1])
     && (sizeBytes === undefined || integer(sizeBytes, 1)), 'release/invalid-artifact');
   return { target, kind, reference, sha256: image[1], ...(sizeBytes === undefined ? {} : { sizeBytes }) };
 }
 
-export function parseDraft(input: unknown): Omit<ReleaseDraftInput, 'artifacts'> & { artifacts: ReleaseArtifact[] } {
+export function parseDraft(input: unknown, botRepositories?: readonly string[]): Omit<ReleaseDraftInput, 'artifacts'> & { artifacts: ReleaseArtifact[] } {
   requireRelease(object(input) && Object.keys(input).every(key => ['product', 'version', 'versionCode', 'compatibility', 'upgradeInstructions', 'artifacts'].includes(key))
-    && (input.product === 'app' || input.product === 'bridge' || input.product === 'gateway')
+    && (input.product === 'app' || input.product === 'bridge' || input.product === 'bot-runtime' || input.product === 'gateway')
     && text(input.version, 64) && VERSION.test(input.version), 'release/invalid-draft');
   const { compatibility, product, version, versionCode, upgradeInstructions } = input;
-  requireRelease(object(compatibility) && Object.keys(compatibility).every(key => ['protocol', 'capabilities', 'dsh'].includes(key))
+  requireRelease(object(compatibility) && Object.keys(compatibility).every(key => ['protocol', 'capabilities', 'dsh', 'minDatabaseVersion'].includes(key))
+    && (product === 'bot-runtime' ? integer(compatibility.minDatabaseVersion, 1) && Array.isArray(compatibility.capabilities)
+      && compatibility.dsh === undefined : compatibility.minDatabaseVersion === undefined)
     && text(compatibility.protocol, 128)
     && (compatibility.dsh === undefined || text(compatibility.dsh, 256))
     && (product !== 'bridge' || text(compatibility.dsh, 256))
@@ -146,10 +161,11 @@ export function parseDraft(input: unknown): Omit<ReleaseDraftInput, 'artifacts'>
   const rawArtifacts = input.artifacts ?? [];
   requireRelease(Array.isArray(rawArtifacts) && rawArtifacts.length <= 32 && (product !== 'app' || rawArtifacts.length === 0),
     'release/invalid-artifact');
-  const artifacts = rawArtifacts.map(artifact => parseRegistration(product, version, artifact));
+  const artifacts = rawArtifacts.map(artifact => parseRegistration(product, version, artifact, botRepositories));
   requireRelease(new Set(artifacts.map(artifact => artifact.target)).size === artifacts.length, 'release/target-exists', 409);
   return { product, version, versionCode: versionCode as number | undefined, upgradeInstructions: upgradeInstructions as string | undefined,
     compatibility: { protocol: compatibility.protocol,
+      ...(product === 'bot-runtime' ? { minDatabaseVersion: compatibility.minDatabaseVersion as number } : {}),
       ...(compatibility.capabilities === undefined ? {} : { capabilities: [...compatibility.capabilities] }),
       ...(compatibility.dsh === undefined ? {} : { dsh: compatibility.dsh }) }, artifacts };
 }

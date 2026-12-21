@@ -150,6 +150,8 @@ export class GroupOrchestrator {
 
   constructor(private readonly options: GroupOrchestratorOptions) {}
 
+  get hasActiveChain(): boolean { return this.#active.size > 0; }
+
   start(anchor: BotAuthenticatedSession, group: BotGroupRecord, args: BotGroupSendArgs, senderName: string): BotGroupSendResult {
     if (this.#closed) throw new BotError("authority/unavailable");
     this.options.assertAnchor(anchor);

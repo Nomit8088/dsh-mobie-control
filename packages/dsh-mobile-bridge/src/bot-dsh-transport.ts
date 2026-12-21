@@ -183,6 +183,10 @@ export class BotDshTransport {
     return [...this.connections].filter(connection => connection.accepted).length < MAX_READY;
   }
 
+  get busy(): boolean {
+    return this.activeRequests > 0 || [...this.connections].some(connection => connection.accepted);
+  }
+
   retire(connection: BotDshConnection): void {
     this.connections.delete(connection);
     this.options.onClose(connection.id);

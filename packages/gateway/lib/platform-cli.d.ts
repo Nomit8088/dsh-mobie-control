@@ -1,4 +1,4 @@
-export declare const platformCommands: readonly ["platform-init", "platform-start", "platform-bootstrap", "platform-recover", "platform-status", "platform-audit", "platform-trust-status", "platform-trust-rotate", "platform-trust-revoke", "platform-trust-root-rotate"];
+export declare const platformCommands: readonly ["platform-init", "platform-start", "platform-bootstrap", "platform-recover", "platform-status", "platform-audit", "platform-trust-status", "platform-trust-rotate", "platform-trust-revoke", "platform-trust-root-rotate", "platform-maintain", "platform-discard-draft"];
 declare const timeoutOptions: readonly [{
     readonly flag: "headers-timeout-ms";
     readonly env: "CETUS_PLATFORM_HEADERS_TIMEOUT_MS";
@@ -28,6 +28,15 @@ export declare const platformTimeoutHelp: string;
 export declare function skillLibraryEnabledFromEnv(env?: NodeJS.ProcessEnv): boolean;
 export declare function platformTimeoutValuesFromEnv(env: NodeJS.ProcessEnv): TimeoutValues;
 export interface PlatformCliOptions extends TimeoutValues {
+    target?: string;
+    'dry-run'?: boolean;
+    execute?: boolean;
+    offline?: boolean;
+    vacuum?: boolean;
+    'keep-acks'?: string;
+    'keep-days'?: string;
+    'release-id'?: string;
+    'expected-revision'?: string;
     'data-dir'?: string;
     witness?: string;
     origin?: string;

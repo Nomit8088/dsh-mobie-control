@@ -711,9 +711,14 @@ test("P4-D concurrency caps: 2 copies per quota scope, 4 per node; excess gets r
   await assert.rejects(f.snapshotOf(tasks[2], "f0.md", scopes[2]), { code: "transport/rate-limited" });
   release();
   for (const s of started) await f.store.waitForCopy(s.file.snapshotId);
-  f.fake.hooks.beforeChunk = null;
-  const after = await f.snapshotOf(tasks[2], "f0.md", scopes[2]);
-  assert.equal(after.file.state, "copying", "slot freed after copies finish");
+  // Hold the newly admitted copy too. A zero response timeout can lose to a fast disk.
+  const next = Promise.withResolvers();
+  f.fake.hooks.beforeChunk = () => next.promise;
+  let after;
+  try {
+    after = await f.snapshotOf(tasks[2], "f0.md", scopes[2]);
+    assert.equal(after.file.state, "copying", "slot freed after copies finish");
+  } finally { next.resolve(); }
   await f.store.waitForCopy(after.file.snapshotId);
   assert.equal(f.store.list(f.ctx(scopes[2]), {}).items[0].state, "ready");
 });

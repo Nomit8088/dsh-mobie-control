@@ -24,6 +24,7 @@ import type { PlatformControlTestCapability } from './platform-control-test-capa
 import { exact, header, htmlResponse, jsonBody, jsonResponse, operationIdCheck, originCheck, safeHeaders, tokenCheck } from './platform-http-wire.ts';
 import { PlatformSigning } from './platform-signing.ts';
 import { PlatformStore, type PlatformStoreOptions } from './platform-store.ts';
+import { platformServiceLock, scheduleControlMaintenance } from './platform-maintenance.ts';
 import { SigningUnavailableError } from './trust-authority.ts';
 
 /** Planner cadence; each run is idempotent and cheap. */
@@ -178,7 +179,9 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
   const listeners: Server[] = [];
   let stopStreams: (() => void) | undefined;
   let releases: PlatformReleaseCatalog | undefined;
+  let serviceLock: ReturnType<typeof platformServiceLock> | undefined;
   try {
+    serviceLock = platformServiceLock(options.dbPath);
     const signing = new PlatformSigning(store, options.signingKey);
     // Fails closed only when the root itself is unusable; key generation and re-signing are automatic.
     signing.initialize();
@@ -347,21 +350,23 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
         if (result.changed) webhooks.notifyTrustHealth(result.previousLevel, result.status);
       } catch { /* recorded by the authority; the next round retries */ }
     };
+    const maintenance = scheduleControlMaintenance(options);
     const plannerTimer = plannerInterval > 0 ? setInterval(runPlanner, plannerInterval) : undefined;
     plannerTimer?.unref();
     let closing: Promise<void> | undefined;
     return { port, distributionPort, timeouts, close() {
       stopStreams?.();
+      clearInterval(maintenance);
       if (plannerTimer) clearInterval(plannerTimer);
       closing ??= Promise.all([...listeners.map(stop), push.close(), botPush.close(), overlay.close()]).then(() => {
-        try { releases?.close(); } finally { store.close(); }
+        try { releases?.close(); } finally { store.close(); serviceLock?.close(); }
       });
       return closing;
     } };
   } catch (error) {
     stopStreams?.();
     await Promise.all(listeners.map(stop));
-    try { releases?.close(); } finally { store.close(); }
+    try { releases?.close(); } finally { store.close(); serviceLock?.close(); }
     throw error;
   }
 }

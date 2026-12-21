@@ -10,6 +10,15 @@ const options = {
     port: { type: "string" },
     host: { type: "string", default: "0.0.0.0" },
     "data-dir": { type: "string" },
+    target: { type: 'string' },
+    'dry-run': { type: 'boolean' },
+    execute: { type: 'boolean' },
+    vacuum: { type: 'boolean' },
+    offline: { type: 'boolean' },
+    'keep-acks': { type: 'string' },
+    'keep-days': { type: 'string' },
+    'release-id': { type: 'string' },
+    'expected-revision': { type: 'string' },
     witness: { type: "string" },
     origin: { type: "string" },
     "signing-key-file": { type: "string" },
@@ -51,6 +60,8 @@ Usage:
   --signing-key-file is the trust ROOT; leaf signing keys rotate automatically.
   platform-trust-rotate --domain dsh|bot   platform-trust-revoke --kid <kid> --reason <text>
   platform-trust-root-rotate --new-signing-key-file <PEM> (stop the service first)
+  platform-maintain --target control (--dry-run | --execute [--offline --vacuum]) [--keep-acks 50] [--keep-days 30]
+  platform-discard-draft --release-id <id> --expected-revision <revision> --execute
   platform-start accepts --update-public-key and optional read-only HTTPS distribution:
     --distribution-port <port> [--distribution-host 127.0.0.1]
     --distribution-cert-file <PEM> --distribution-key-file <PEM>
@@ -65,6 +76,12 @@ ${platformTimeoutHelp}
     // Reject retired/unknown commands before opening or migrating any database.
     if (positionals.length > 1 || !["start", "status", "audit", ...platformCommands].includes(cmd)) {
         throw new Error(`unknown command: ${positionals.join(" ")}`);
+    }
+    if ((cmd !== 'platform-maintain' && [values.target, values['dry-run'], values.vacuum, values.offline,
+        values['keep-acks'], values['keep-days']].some(value => value !== undefined))
+        || (cmd !== 'platform-discard-draft' && (values['release-id'] !== undefined || values['expected-revision'] !== undefined))
+        || (cmd !== 'platform-maintain' && cmd !== 'platform-discard-draft' && values.execute)) {
+        throw new Error('maintenance options require the corresponding maintenance command');
     }
     if (cmd.startsWith('platform-')) {
         await runPlatformCommand(cmd, values);

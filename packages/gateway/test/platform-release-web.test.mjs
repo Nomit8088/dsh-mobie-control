@@ -6,7 +6,7 @@ import { request as httpsRequest } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { apkUpdateContext, UPDATE_MANIFEST_VERSION } from '@dsh-mobile/protocol';
+import { apkUpdateContext, b64urlEncode, generateEd25519Identity, signReleaseManifest, UPDATE_MANIFEST_VERSION } from '@dsh-mobile/protocol';
 import { platformServices, startPlatform } from '../src/platform-server.ts';
 import { PlatformSigning } from '../src/platform-signing.ts';
 import { PlatformStore } from '../src/platform-store.ts';
@@ -138,6 +138,13 @@ test('optional APK upload key stages only App APKs and can create or reuse draft
   const bridge = await newDraft({ product: 'bridge', version: '8.0.0', protocol: 'mobile/v3', dsh: '8.x', instructions: 'Test upgrade instructions' });
   assert.equal(bridge.status, 303, bridge.text);
   assert.equal((await upload(bridge.headers.location.replace('/console/', '/api/v1/'), { headers })).status, 400);
+  const discard = `${bridge.headers.location}/discard-draft`;
+  const discardData = { expectedRevision: '1', csrf: admin.csrf };
+  assert.equal((await form(discard, { expectedRevision: '1' }, admin)).status, 403);
+  assert.equal((await form(discard, discardData, { ...admin, headers: { ...admin.headers, Origin: `${origin}.invalid` } })).status, 403);
+  assert.equal((await form(discard, { ...discardData, expectedRevision: '2' }, admin)).status, 409);
+  assert.equal((await form(discard, discardData, admin)).status, 303);
+  assert.equal((await request(live.port, bridge.headers.location, { headers: admin.headers })).status, 404);
   assert.match((await request(live.port, consoleItem, { headers: admin.headers })).text, new RegExp(sha256(body)));
 
   for (const invalidHeaders of [{}, admin.headers, { Authorization: `Bearer ${wrongKey}` }]) {
@@ -192,6 +199,9 @@ test('the independent App release key can stage, upload, validate, publish and q
   const updateKey = generateKeyPairSync('ed25519');
   const updatePublicKey = updateKey.publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64url');
   const appReleaseKey = randomBytes(32).toString('base64url');
+  const authority = new PlatformStore({ ...options, initialize: true });
+  try { new PlatformSigning(authority, signingKey).initialize(); }
+  finally { authority.close(); }
   live = await startPlatform({ ...options, signingKey, port: 0, distribution: {
     root: join(root, 'catalog'), updatePublicKey, apkSignature, appReleaseKey,
   } });
@@ -210,13 +220,13 @@ test('the independent App release key can stage, upload, validate, publish and q
     headers: { ...headers, 'Content-Type': 'application/octet-stream' } });
   assert.equal(upload.status, 200, upload.text);
   const publish = await request(live.port, '/api/v1/releases/app/publish', { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ releaseId: receipt.releaseId, operationId }) });
+    body: JSON.stringify({ operationId, releaseId: receipt.releaseId }) });
   assert.equal(publish.status, 200, publish.text);
   const operation = JSON.parse(publish.text);
   assert.deepEqual({ operationId: operation.operationId, releaseId: operation.releaseId, phase: operation.phase },
     { operationId, releaseId: receipt.releaseId, phase: 'reconciled' });
   const repeated = await request(live.port, '/api/v1/releases/app/publish', { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ releaseId: receipt.releaseId, operationId }) });
+    body: JSON.stringify({ operationId, releaseId: receipt.releaseId }) });
   assert.equal(repeated.status, 200, repeated.text);
   assert.equal(JSON.parse(repeated.text).phase, 'reconciled');
   const status = await request(live.port, `/api/v1/releases/app/operations/${operationId}`, { headers });
@@ -258,7 +268,14 @@ test('normal Web release forms, permission fences and pinned read-only HTTPS use
     https: { host: '127.0.0.1', port: 0, tls: { cert: tls.certPem, key: tls.keyPem } } };
   const start = (publicPort = 0) => startPlatform({ ...options, signingKey, port: 0,
     distribution: { ...distribution, https: { ...distribution.https, port: publicPort } } });
-  live = await start();
+  const offlineKey = await generateEd25519Identity();
+  const previousKey = process.env.CETUS_RELEASE_PUBLIC_KEY;
+  process.env.CETUS_RELEASE_PUBLIC_KEY = b64urlEncode(offlineKey.publicKey);
+  try { live = await start(); }
+  finally {
+    if (previousKey === undefined) delete process.env.CETUS_RELEASE_PUBLIC_KEY;
+    else process.env.CETUS_RELEASE_PUBLIC_KEY = previousKey;
+  }
   const post = (path, payload, auth) => form(path, { csrf: auth.csrf, ...payload }, auth);
   const get = (path, auth) => request(live.port, path, { headers: auth?.headers });
   const download = (path, options) => request(live.distributionPort, path, { cert: tls.certPem, ...options });
@@ -270,6 +287,58 @@ test('normal Web release forms, permission fences and pinned read-only HTTPS use
   const user = await login(live.port, 'release.user', JSON.parse(userInvite.text).token);
   assert.equal((await get('/me/versions', user)).status, 200);
   assert.equal((await get('/console/versions', user)).status, 403);
+  const upgrades = '/api/v1/admin/upgrades';
+  const center = '/console/upgrades';
+  const snapshot = async () => {
+    const response = await get(upgrades, admin);
+    assert.equal(response.status, 200, response.text);
+    return JSON.parse(response.text);
+  };
+  await t.test('upgrade center requires an admin Web session and has no execution routes', async () => {
+    assert.ok((await get('/console', admin)).text.includes(`href="${center}"`));
+    assert.ok(!(await get('/me/versions', user)).text.includes(`href="${center}"`));
+    assert.equal((await get(upgrades)).status, 401);
+    for (const path of [upgrades, center]) {
+      assert.equal((await get(path, user)).status, 403);
+      assert.equal((await get(path, { headers: { ...admin.headers, ...uploadHeaders } })).status, 403);
+      assert.equal((await post(path, {}, admin)).status, 404);
+    }
+    assert.equal((await post(`${upgrades}/preflight`, {}, admin)).status, 404);
+    assert.equal((await download(upgrades)).status, 404);
+    const health = JSON.parse((await get('/healthz/trust')).text);
+    assert.deepEqual((await snapshot()).gateway.trust, health);
+  });
+  await t.test('admin Bridge form verifies omitted, empty and nonempty capabilities without rewriting signatures', async () => {
+    const compatibility = { protocol: 'mobile/v3', dsh: '0.3.0-rc.4' };
+    for (const [version, capabilities] of [['1.0.0', []], ['1.0.1', undefined], ['1.0.2', ['tasks', 'files']]]) {
+      const draft = await post('/console/releases/draft', { product: 'bridge', version, ...compatibility,
+        capabilities: capabilities?.join(',') ?? '', instructions: 'Test upgrade instructions' }, admin);
+      assert.equal(draft.status, 303, draft.text);
+      const item = draft.headers.location;
+      const detail = await get(item, admin);
+      assert.ok(detail.text.includes(`action="${item}/register"`));
+      assert.match(detail.text, /<textarea name="manifest"/);
+      const register = manifest => post(`${item}/register`, { manifest: JSON.stringify(manifest) }, admin);
+      const signed = caps => signReleaseManifest(offlineKey, { v: 'dshmobile/release-manifest/v1', product: 'bridge',
+        version, target: 'npm', reference: `@dsh-mobile/bridge@${version}`, sizeBytes: 512, sha256: sha256(version),
+        issuedAt: baseline, expiresAt: baseline + 60000,
+        compatibility: caps === undefined ? compatibility : { ...compatibility, capabilities: caps } });
+      const manifest = await signed(capabilities);
+      assert.equal((await register(await signed(['tasks']))).status, 400);
+      assert.equal((await register({ ...manifest, compatibility: capabilities === undefined
+        ? { ...compatibility, capabilities: [] } : compatibility })).status, 400);
+      const registered = await register(manifest);
+      assert.equal(registered.status, 303, registered.text);
+      assert.equal((await post(`${item}/validate`, {}, admin)).status, 303);
+      const publish = fields((await get(item, admin)).text);
+      assert.equal(publish.action, 'publish');
+      const published = await post('/console/releases/operations', publish, admin);
+      assert.equal(published.status, 303, published.text);
+      const { candidate } = (await snapshot()).bridge;
+      assert.equal(candidate.version, version);
+      assert.equal(candidate.signature, 'verified');
+    }
+  });
   assert.equal((await download('/console/releases')).status, 404);
   assert.equal((await request(live.port, '/console/releases/draft', { method: 'POST', headers: { Authorization: 'Bearer legacy-token' } })).status, 401);
   const draftData = { product: 'app', version: '8.0.0', versionCode: '900', protocol: 'mobile/v3' };
@@ -279,6 +348,13 @@ test('normal Web release forms, permission fences and pinned read-only HTTPS use
   const draft = await post('/console/releases/draft', draftData, admin);
   assert.equal(draft.status, 303, draft.text);
   const item = draft.headers.location;
+  assert.equal((await post(`${item}/discard-draft`, { expectedRevision: '1' }, user)).status, 403);
+  assert.equal((await snapshot()).app.drafts[0].versionCode, 900);
+  const draftView = await get(center, admin);
+  assert.equal(draftView.status, 200, draftView.text);
+  assert.ok(draftView.text.includes(`href="${item}"`));
+  assert.match(draftView.text, /未校验/);
+  assert.doesNotMatch(draftView.text, /<form\b|发起升级|确认升级|重启 Gateway/);
   const detail = await get(item, admin);
   assert.match(detail.text, /type="file"/);
   const policy = detail.headers['content-security-policy'];
@@ -341,6 +417,15 @@ test('normal Web release forms, permission fences and pinned read-only HTTPS use
   const published = await post('/console/releases/operations', publish, admin);
   assert.equal(published.status, 303, published.text);
   const originalResult = published.headers.location;
+  const { app } = await snapshot();
+  assert.equal(app.live.versionCode, 900);
+  assert.equal(app.operations.length, 1);
+  assert.equal(app.operations[0].operationId, publish.operationId);
+  assert.equal(app.operations[0].phase, 'reconciled');
+  const publishedView = (await get(center, admin)).text;
+  assert.ok(publishedView.includes(`href="${originalResult}"`));
+  assert.match(publishedView, /Gateway 更新源已发布并对账/);
+  assert.match(publishedView, /不代表设备已安装/);
   assert.match((await get(originalResult, admin)).text, /已核对 · 已生效/);
   assert.deepEqual((await download(manifestPath)).bytes, renewed);
   assert.deepEqual((await download(fileUrl)).bytes, apk);
@@ -398,4 +483,8 @@ test('normal Web release forms, permission fences and pinned read-only HTTPS use
   assert.equal((await originalDownload(manifestPath)).status, 404);
   assert.equal((await originalDownload(fileUrl)).status, 404);
   assert.equal((await originalDownload(nextUrl)).status, 404);
+  const finalApp = (await snapshot()).app;
+  assert.equal(finalApp.live, null);
+  assert.ok(finalApp.operations.some(op => op.action === 'withdraw' && op.phase === 'reconciled'));
+  assert.match((await get(center, resumed)).text, /Gateway 更新源已撤回并对账/);
 });

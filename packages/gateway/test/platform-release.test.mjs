@@ -1,19 +1,28 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
-import { closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
+import { apkHistoryLimit } from '../src/platform-release-retention.ts';
 import test from 'node:test';
-import { apkUpdateContext, UPDATE_MANIFEST_VERSION } from '@dsh-mobile/protocol';
+import { generateEd25519Identity, b64urlEncode } from '@dsh-mobile/protocol';
+import { runReleaseManifest } from '../../../tools/release/release-manifest.mjs';
+import { BOT_TASK_SCHEMA } from '../src/platform-bot-schema.ts';
+import { maintainControl } from '../src/platform-maintenance.ts';
+import { apkUpdateContext, UPDATE_MANIFEST_VERSION, releaseManifestContext, RELEASE_MANIFEST_VERSION } from '@dsh-mobile/protocol';
 import { PlatformReleaseCatalog } from '../src/platform-release.ts';
+import { queryUpgrades } from '../src/platform-upgrades.ts';
 import { PlatformStore } from '../src/platform-store.ts';
 import { binaryManifest, fakeApk } from './fixtures/apk-zip.mjs';
 import { findApkSignatureConfig, sdkSetupHint, signedApkFixture, unsignedApkFixture } from './fixtures/sdk-apk.mjs';
 
 const actor = 'account_fixture';
+const offline = generateKeyPairSync('ed25519');
+const releasePublicKey = offline.publicKey.export({ format: 'jwk' }).x;
+const issuedAt = Date.now() - 1000;
 const authorize = () => {};
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const prefix = '/v1/updates/apk/';
@@ -53,7 +62,7 @@ function fixture(t, admission = fixtureAdmission) {
   function start(fault, storeFault, verifyKey = publicKey, clock) {
     close();
     store = new PlatformStore({ ...settings, fault: storeFault, clock });
-    catalog = new PlatformReleaseCatalog(store, feedRoot, verifyKey, { ...admission, fault });
+    catalog = new PlatformReleaseCatalog(store, feedRoot, verifyKey, { releasePublicKey, ...admission, fault });
     catalog.recover();
     return catalog;
   }
@@ -64,12 +73,16 @@ function fixture(t, admission = fixtureAdmission) {
   return { root, feedRoot, settings, key, publicKey, start, close, store: () => store };
 }
 
-function registerBridge(target = 'universal', version = '1.2.3') {
-  return { kind: 'package', reference: `@dsh-mobile/bridge@${version}`, target, sha256: digest('fixture'), sizeBytes: 7 };
+function registerBridge(target = 'universal', version = '1.2.3', sha256 = digest('fixture')) {
+  const data = { reference: `@dsh-mobile/bridge@${version}`, target, sha256, sizeBytes: 7 };
+  const body = { v: RELEASE_MANIFEST_VERSION, product: 'bridge', version, ...data,
+    compatibility: { protocol: 'mobile/v3', dsh: '0.3.0-rc.4' }, issuedAt, expiresAt: issuedAt + 3600000 };
+  const sig = sign(null, releaseManifestContext(body), offline.privateKey).toString('base64url');
+  return { kind: 'package', ...data, manifest: { ...body, sig: { alg: 'Ed25519', sig } } };
 }
 
 function bridgeInput(version = '1.2.3', artifacts = [registerBridge('universal', version)]) {
-  return { product: 'bridge', version, artifacts, compatibility: { protocol: 'mobile/v3', dsh: '>=0.48.0 <1.0.0' },
+  return { product: 'bridge', version, artifacts, compatibility: { protocol: 'mobile/v3', dsh: '0.3.0-rc.4' },
     upgradeInstructions: 'Install the pinned package from the local administrator tool.' };
 }
 
@@ -289,6 +302,9 @@ test('only the active App release serves exact signed bytes and APK byte ranges'
   const publish = makeOperation(validated);
   assert.equal(catalog.operate(publish, actor, authorize).phase, 'reconciled');
   assert.equal(catalog.operate(publish, actor, authorize).phase, 'reconciled');
+  const appView = () => queryUpgrades([], catalog, undefined, Date.now()).app;
+  assert.equal(appView().live.versionCode, 12);
+  assert.deepEqual(appView().operations.map(op => op.operationId), [publish.operationId]);
   assert.throws(() => catalog.operate({ ...publish, expectedFeedRevision: 1 }, actor, authorize), codeIs('release/operation-conflict'));
   assert.equal(audit(f.store(), 'release/published', staged.releaseId).length, 1);
   const manifest = await get(manifestPath, { headers: { Range: 'bytes=0-1' } });
@@ -320,6 +336,8 @@ test('only the active App release serves exact signed bytes and APK byte ranges'
   assert.equal((await get(prefix + bump.artifact)).status, 200);
   const active = catalog.getRelease(newer.releaseId);
   assert.equal(catalog.operate(makeOperation(active, 'withdraw', 3, 'withdraw_fixture'), actor, authorize).phase, 'reconciled');
+  assert.equal(appView().live, null);
+  assert.ok(appView().operations.some(op => op.operationId === 'withdraw_fixture' && op.phase === 'reconciled'));
   assert.equal((await get(manifestPath)).status, 404);
   assert.equal((await get(prefix + bump.artifact)).status, 404);
   const older = await stagedApp(f, catalog, appInput(12, '1.2.5'), 'fixture-older.apk');
@@ -337,6 +355,9 @@ test('published App objects are independent of staging and reject same-size corr
   const apkDigest = digest(apk);
   const object = join(f.feedRoot, 'objects', apkDigest);
   const staging = join(f.feedRoot, 'staging', apkDigest);
+  assert.equal(existsSync(staging), false);
+  const draft = catalog.createDraft(appInput(12, '1.2.4'), actor, authorize);
+  await catalog.upload(draft.releaseId, 'apk', request(apk), actor, authorize);
   const stagedStat = statSync(staging);
   assert.notEqual(statSync(object).ino, stagedStat.ino);
   // Simulate a legacy store and confirm recovery separates the verified hard link.
@@ -433,6 +454,145 @@ test('loopback APK proxy falls back to the transport peer for absent or invalid 
   assert.equal((await request('192.0.2.1', 31)).status, 404);
 });
 
+test('offline tool to catalog: exact repository and manifest binding, no image bytes', async t => {
+  const repo = 'registry.example.org/cetus/bot';
+  const key = await generateEd25519Identity();
+  const options = { releasePublicKey: b64urlEncode(key.publicKey), botRepositories: [repo] };
+  const f = fixture(t, options);
+  const path = name => join(f.root, name);
+  const sha256 = digest('isolated image');
+  const compatibility = { protocol: 'bot/v1', capabilities: ['tasks'], minDatabaseVersion: 2 };
+  const data = { product: 'bot-runtime', version: '1.2.3', compatibility };
+  const attributes = { target: 'linux-arm64', reference: `${repo}@sha256:${sha256}`, sha256 };
+  const body = { ...data, ...attributes, v: RELEASE_MANIFEST_VERSION, issuedAt, expiresAt: issuedAt + 3600000 };
+  writeFileSync(path('body'), JSON.stringify(body));
+  writeFileSync(path('public'), options.releasePublicKey);
+  writeFileSync(path('private'), b64urlEncode(key.privateKey), { mode: 0o600 });
+  const manifest = await runReleaseManifest(['sign', '--input', path('body'), '--public-key-file', path('public'),
+    '--private-key-file', path('private'), '--bot-repository', repo, '--out', path('signed')]);
+  const artifact = { ...attributes, kind: 'image', manifest };
+  const input = { ...data, upgradeInstructions: 'Review locally', artifacts: [artifact] };
+  for (const override of [{ releasePublicKey: '' }, { releasePublicKey }, { botRepositories: [] }, { botRepositories: [repo + '-other'] }]) {
+    const other = fixture(t, { ...options, ...override });
+    assert.throws(() => other.start().createDraft(input, actor, authorize), /release\//);
+    other.close();
+  }
+  const catalog = f.start();
+  for (const patch of [{ target: 'other' }, { sizeBytes: 1 }, { manifest: undefined }, { reference: `${repo}:latest` },
+    { sha256: digest('wrong') }, { manifest: { ...manifest, expiresAt: issuedAt + 1 } }, { manifest: registerBridge().manifest }]) {
+    assert.throws(() => catalog.createDraft({ ...input, artifacts: [{ ...artifact, ...patch }] }, actor, authorize), /release\//);
+  }
+  assert.throws(() => catalog.createDraft({ ...input, compatibility: { ...compatibility, minDatabaseVersion: 1 } }, actor, authorize), /offline-manifest-invalid/);
+  const draft = catalog.createDraft(input, actor, authorize);
+  const validated = await catalog.validate(draft.releaseId, actor, authorize);
+  assert.equal(validated.expiresAt, body.expiresAt);
+  assert.equal(catalog.operate(makeOperation(validated), actor, authorize).phase, 'reconciled');
+  const reopened = f.start();
+  assert.equal(reopened.signatureStatus(reopened.getRelease(draft.releaseId)), 'verified');
+  for (const dir of ['staging', 'objects']) assert.deepEqual(readdirSync(join(f.feedRoot, dir)), []);
+});
+
+// Restore the original full version and filename constraints, including early P1's hidden drafts.
+function previousKeys(db) {
+  const sql = db.prepare("SELECT sql FROM sqlite_schema WHERE name='platform_releases'").get().sql;
+  db.exec(`PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE;
+    CREATE TABLE platform_release_discarded(release_id TEXT PRIMARY KEY REFERENCES platform_releases(release_id)) STRICT;
+    INSERT INTO platform_release_discarded SELECT release_id FROM platform_releases WHERE status='discarded';
+    UPDATE platform_releases SET status='draft' WHERE status='discarded';
+    ${sql.replace('platform_releases', 'old_releases').replace(",'discarded'", '').replace("CHECK(status <> 'discarded' OR published_at IS NULL)", 'UNIQUE(product, version)')};
+    INSERT INTO old_releases SELECT * FROM platform_releases;
+    DROP TABLE platform_releases; ALTER TABLE old_releases RENAME TO platform_releases;
+    DROP INDEX platform_release_apk_name;
+    ALTER TABLE platform_release_artifacts DROP COLUMN discarded;
+    CREATE UNIQUE INDEX platform_release_apk_name ON platform_release_artifacts(reference) WHERE kind='apk' AND reference LIKE '/v1/updates/apk/%';
+    COMMIT; PRAGMA foreign_keys=ON;`);
+}
+
+// Produce a populated pre-P1 image under its original root binding. No database or witness is relocated.
+function legacyCatalog(db) {
+  previousKeys(db);
+  db.exec(`PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE;
+    DROP TABLE platform_release_discarded;
+    DELETE FROM platform_release_feeds WHERE product='bot-runtime';
+    ALTER TABLE platform_release_artifacts DROP COLUMN manifest;`);
+  for (const name of ['platform_releases', 'platform_release_feeds']) {
+    const ddl = db.prepare('SELECT sql FROM sqlite_schema WHERE name=?').get(name).sql;
+    db.exec(`${ddl.replace(name, 'legacy').replace("'bot-runtime',", '')};
+      INSERT INTO legacy SELECT * FROM ${name}; DROP TABLE ${name}; ALTER TABLE legacy RENAME TO ${name};`);
+  }
+  db.exec(`INSERT INTO platform_releases(release_id,product,version,compatibility,created_by,created_at,validated_at)
+    VALUES ('legacy_bridge','bridge','0.1.0','{"dsh":"8.x","protocol":"mobile/v3"}','actor',1,2);
+    UPDATE platform_release_feeds SET frozen=1 WHERE product='gateway'; COMMIT; PRAGMA foreign_keys=ON;`);
+  const artifact = { target: 'npm', kind: 'package', reference: '@dsh-mobile/bridge@0.1.0', sha256: digest('old'), sizeBytes: 3 };
+  db.prepare("INSERT INTO platform_release_artifacts VALUES ('legacy_bridge',?,?,?,?,?)").run(...Object.values(artifact));
+  const candidate = JSON.stringify({ product: 'bridge', revision: 1, operationId: 'op_old', releaseId: 'legacy_bridge',
+    artifactsDigest: digest(JSON.stringify([artifact])) });
+  db.prepare(`INSERT INTO platform_release_operations VALUES ('op_old','legacy_bridge','bridge','publish',1,0,
+    'prepared',NULL,?,'legacy_bridge',?,'actor',3,NULL,NULL)`).run(digest(candidate), candidate);
+  assert.throws(() => db.exec("INSERT INTO platform_release_feeds(product) VALUES ('bot-runtime')"), /CHECK/);
+}
+
+for (const version of [24, 25]) test(`production-shaped v${version}: catalog migration rollback, old pending, VACUUM and recovery`, async t => {
+  const f = fixture(t);
+  let catalog = f.start();
+  const db = f.store().db;
+  if (version === 25) db.exec(BOT_TASK_SCHEMA);
+  for (const n of [11, 12]) {
+    const bytes = fakeApk(`release ${n}`, { manifest: binaryManifest('manifest', n) });
+    const { release } = await stagedApp(f, catalog, appInput(n, `1.0.${n}`), `${n}.apk`, bytes);
+    await catalog.publishApp(release.releaseId, `publish_${n}`, actor, authorize);
+    if (n === 11) catalog.operate(makeOperation(catalog.getRelease(release.releaseId), 'withdraw', 1, 'withdraw_11'), actor, authorize);
+  }
+  catalog.createDraft(appInput(13, '1.0.13'), actor, authorize);
+  catalog.close();
+  legacyCatalog(db);
+  const witness = readFileSync(f.settings.witnessPath);
+  const tables = ['platform_releases', 'platform_release_operations', 'platform_release_apk_admission', 'platform_release_config'];
+  const rows = () => [...tables.map(name => db.prepare(`SELECT * FROM ${name} ORDER BY 1`).all()),
+    db.prepare("SELECT * FROM platform_release_feeds WHERE product<>'bot-runtime' ORDER BY product").all(),
+    db.prepare('SELECT release_id,target,kind,reference,sha256,size_bytes FROM platform_release_artifacts ORDER BY 1,2').all(),
+    db.prepare("SELECT name,sql FROM sqlite_schema WHERE type='index' AND tbl_name LIKE 'platform_release%' ORDER BY name").all()];
+  const before = rows();
+  const open = () => new PlatformReleaseCatalog(f.store(), f.feedRoot, f.publicKey, fixtureAdmission);
+  db.exec('CREATE TABLE feeds_new (conflict INTEGER)');
+  assert.throws(open, /already exists/);
+  assert.equal(db.prepare('PRAGMA foreign_keys').get().foreign_keys, 1);
+  assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='releases_new'").get(), undefined);
+  db.exec('DROP TABLE feeds_new');
+  assert.deepEqual(rows(), before);
+  catalog = open();
+  try {
+    const after = rows();
+    assert.deepEqual(after.slice(0, -1), before.slice(0, -1));
+    const unaffected = indexes => indexes.filter(i => !['platform_release_version', 'platform_release_apk_name', 'sqlite_autoindex_platform_releases_2'].includes(i.name));
+    assert.deepEqual(unaffected(after.at(-1)), unaffected(before.at(-1)));
+    assert.equal(after.at(-1).length, before.at(-1).length);
+    for (const name of ['platform_release_version', 'platform_release_apk_name']) {
+      assert.match(after.at(-1).find(i => i.name === name).sql, /CREATE UNIQUE INDEX .*discarded/s);
+    }
+    assert.deepEqual(readFileSync(f.settings.witnessPath), witness);
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, version);
+    assert.equal(catalog.list().feeds.length, 4);
+    assert.equal(catalog.getOperation('op_old').phase, 'prepared');
+    catalog.recover();
+    assert.equal(catalog.getOperation('op_old').phase, 'reconciled');
+    assert.equal(catalog.signatureStatus(catalog.getRelease('legacy_bridge')), 'missing');
+    assert.equal(catalog.list().feeds.find(f => f.product === 'gateway').frozen, true);
+    t.diagnostic(`v${version} releases/operations/admission/config/old feeds/artifacts/indexes ${before.map(a => a.length)}; feeds 3 -> 4`);
+  } finally { catalog.close(); }
+  f.close();
+  const result = maintainControl(f.settings, { execute: true, vacuum: true, offline: true });
+  t.diagnostic(JSON.stringify(result));
+  catalog = f.start();
+  assert.equal(catalog.getOperation('op_old').phase, 'reconciled');
+  assert.equal(catalog.list().feeds[0].frozen, false);
+  assert.equal(f.store().db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+  assert.deepEqual(f.store().db.prepare('PRAGMA foreign_key_check').all(), []);
+  assert.equal(f.store().db.prepare('PRAGMA user_version').get().user_version, version);
+  const old = await stagedApp(f, catalog, appInput(12, '2.0.0'), 'regression.apk');
+  await assert.rejects(catalog.publishApp(old.release.releaseId, 'regression', actor, authorize), /version-code-not-newer/);
+});
+
 test('draft registration controls references, target identity, product independence and CAS', async t => {
   const f = fixture(t);
   const catalog = f.start();
@@ -443,7 +603,7 @@ test('draft registration controls references, target identity, product independe
   await assert.rejects(catalog.validate(draft.releaseId, actor, authorize), codeIs('release/artifacts-required'));
   const first = catalog.registerArtifact(draft.releaseId, registerBridge('linux-x64'), actor, authorize);
   assert.equal(catalog.registerArtifact(draft.releaseId, registerBridge('linux-x64'), actor, authorize).revision, first.revision);
-  assert.throws(() => catalog.registerArtifact(draft.releaseId, { ...registerBridge('linux-x64'), sha256: digest('wrong') }, actor, authorize), codeIs('release/target-exists'));
+  assert.throws(() => catalog.registerArtifact(draft.releaseId, registerBridge('linux-x64', '1.2.3', digest('wrong')), actor, authorize), codeIs('release/target-exists'));
   const second = catalog.registerArtifact(draft.releaseId, registerBridge('win32-x64'), actor, authorize);
   const bridge = await catalog.validate(second.releaseId, actor, authorize);
   const app = catalog.createDraft(appInput(), actor, authorize);
@@ -458,7 +618,7 @@ test('draft registration controls references, target identity, product independe
   assert.throws(() => catalog.operate(makeOperation(bridge, 'publish', 3), actor, authorize), codeIs('release/revision-conflict'));
   catalog.operate(makeOperation(bridge, 'publish', 0, 'publish_bridge'), actor, authorize);
   catalog.operate(makeOperation(gateway, 'publish', 0, 'publish_gateway'), actor, authorize);
-  assert.deepEqual(catalog.list().feeds.map(feed => [feed.product, feed.revision]), [['app', 0], ['bridge', 1], ['gateway', 1]]);
+  assert.deepEqual(catalog.list().feeds.map(feed => [feed.product, feed.revision]), [['app', 0], ['bridge', 1], ['bot-runtime', 0], ['gateway', 1]]);
   assert.throws(() => catalog.registerArtifact(bridge.releaseId, registerBridge('darwin-arm64'), actor, authorize), codeIs('release/draft-immutable'));
 });
 
@@ -556,9 +716,8 @@ test('restart prunes abandoned staging, preserves all release references and rep
   catalog = f.start();
   assert.equal(existsSync(abandonedPartial), false);
   assert.equal(existsSync(abandonedBlob), false);
-  for (const bytes of [apk, first.signed, nextApk, next.signed, draftApk]) {
-    assert.deepEqual(readFileSync(join(staging, digest(bytes))), bytes);
-  }
+  for (const bytes of [apk, first.signed, nextApk, next.signed]) assert.equal(existsSync(join(staging, digest(bytes))), false);
+  assert.deepEqual(readFileSync(join(staging, digest(draftApk))), draftApk);
   assert.equal(catalog.operate(operation, actor, authorize).phase, 'reconciled');
   assert.deepEqual(readFileSync(file), candidate);
   assert.deepEqual(readFileSync(join(f.feedRoot, 'live-app')), candidate);
@@ -752,6 +911,341 @@ function removeUpdateTrustPin(feedRoot, DatabaseSync) {
   finally { owner.close(); }
 }
 
+test('App staging and objects survive every durable cut until reconciliation', async t => {
+  for (const cut of ['after-prepared', 'after-candidate', 'after-materialized', 'before-switch', 'before-replace',
+    'after-switch', 'after-activated', 'before-reconcile', 'after-reconciled']) await t.test(cut, async sub => {
+    const f = fixture(sub);
+    let catalog = f.start(where => { if (where === cut) throw new Error('cut'); });
+    const { release, signed } = await stagedApp(f, catalog);
+    const valid = await catalog.validate(release.releaseId, actor, authorize);
+    const op = makeOperation(valid);
+    assert.throws(() => catalog.operate(op, actor, authorize), codeIs('release/unknown'));
+    assert.throws(() => catalog.discardDraft(valid.releaseId, valid.revision, actor, authorize), codeIs('release/draft-immutable'));
+    for (const bytes of [signed, apk]) assert.equal(existsSync(join(f.feedRoot, 'staging', digest(bytes))), cut !== 'after-reconciled');
+    catalog = f.start();
+    assert.equal(catalog.operate(op, actor, authorize).phase, 'reconciled');
+    assert.equal(audit(f.store(), 'release/published', valid.releaseId).length, 1);
+    assert.deepEqual(readdirSync(join(f.feedRoot, 'staging')), []);
+    for (const bytes of [signed, apk]) assert.deepEqual(readFileSync(join(f.feedRoot, 'objects', digest(bytes))), bytes);
+  });
+});
+
+test('App history retains live plus two, including withdrawals, and only archives verified bytes', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const options = { ...fixtureAdmission, apkHistoryLimit: 1000 };
+  const f = fixture(t, options);
+  const now = Date.now();
+  const clock = { wall: () => now, monotonic: () => 0 };
+  let catalog = f.start(undefined, undefined, f.publicKey, clock);
+  const history = [];
+  const staging = join(f.feedRoot, 'staging');
+  const objects = join(f.feedRoot, 'objects');
+  const size = dir => readdirSync(dir).reduce((total, file) => total + statSync(join(dir, file)).size, 0);
+  for (let code = 12; code < 17; code++) {
+    const bytes = fakeApk(`history-${code}`, { manifest: binaryManifest('manifest', code) });
+    const item = await stagedApp(f, catalog, appInput(code, `1.2.${code}`), `fixture-${code}.apk`, bytes);
+    const valid = await catalog.validate(item.release.releaseId, actor, authorize);
+    const op = makeOperation(valid, 'publish', history.length, `publish_${code}`);
+    assert.equal(catalog.operate(op, actor, authorize).phase, 'reconciled');
+    history.push({ ...item, bytes, op });
+  }
+  const withdraw = (i, revision) => catalog.operate(makeOperation(catalog.getRelease(history[i].release.releaseId),
+    'withdraw', revision, `withdraw_${revision}`), actor, authorize);
+  assert.equal(withdraw(3, 5).phase, 'reconciled');
+  assert.equal(new Set(catalog.list().releases.map(r => r.publishedAt)).size, 1);
+  assert.equal(size(staging), 0);
+  // Recreate a pre-retention store with independent duplicate files, no archive journal or key pin.
+  const highWater = () => ({ witness: f.store().witness.prepare('SELECT * FROM platform_witness').all(),
+    generation: f.store().db.prepare('SELECT generation FROM platform_meta').get().generation });
+  const original = highWater();
+  f.store().db.exec('DROP TABLE platform_release_apk_archives;');
+  f.close();
+  removeUpdateTrustPin(f.feedRoot, DatabaseSync);
+  for (const { bytes, signed } of history) for (const data of [bytes, signed]) writeFileSync(join(staging, digest(data)), data);
+  const before = { staging: size(staging), objects: size(objects) };
+  delete options.apkHistoryLimit;
+  catalog = f.start(undefined, undefined, f.publicKey, clock);
+  assert.deepEqual(highWater(), original);
+  const after = { staging: size(staging), objects: size(objects) };
+  t.diagnostic(JSON.stringify({ before, after, reclaimedBytes: before.staging + before.objects - after.objects }));
+  assert.equal(after.staging, 0);
+  assert.equal(after.objects, before.objects - history[0].bytes.length - history[1].bytes.length);
+  for (const [i, { release, signed, bytes, op }] of history.entries()) {
+    assert.equal(Boolean(catalog.getRelease(release.releaseId).apkArchived), i < 2);
+    assert.equal(catalog.apkObjectStatus(release.releaseId), i < 2 ? 'archived' : 'available');
+    assert.equal(existsSync(join(objects, digest(bytes))), i >= 2);
+    assert.deepEqual(readFileSync(join(objects, digest(signed))), signed);
+    assert.equal(catalog.getOperation(op.operationId).phase, 'reconciled');
+  }
+  assert.equal(f.store().db.prepare('SELECT count(*) n FROM platform_release_apk_admission').get().n, 5);
+  f.close();
+  removeUpdateTrustPin(f.feedRoot, DatabaseSync);
+  const wrong = generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64url');
+  assert.throws(() => f.start(undefined, undefined, wrong), codeIs('release/update-key-mismatch'));
+  catalog = f.start();
+  assert.equal(catalog.list().feeds[0].frozen, false);
+  const range = await (await publicServer(t, () => catalog))(prefix + history[4].artifact, { headers: { Range: 'bytes=1-4' } });
+  assert.equal(range.status, 206);
+  assert.deepEqual(Buffer.from(await range.arrayBuffer()), history[4].bytes.subarray(1, 5));
+  assert.equal(withdraw(4, 6).phase, 'reconciled');
+  assert.equal(catalog.getRelease(history[2].release.releaseId).apkArchived, true);
+  const old = await stagedApp(f, catalog, appInput(12, '2.0.0'), 'older.apk');
+  const rollback = await catalog.validate(old.release.releaseId, actor, authorize);
+  assert.throws(() => catalog.operate(makeOperation(rollback, 'publish', 7), actor, authorize), codeIs('release/version-code-not-newer'));
+  unlinkSync(join(objects, digest(history[3].bytes)));
+  writeFileSync(join(objects, digest(history[4].bytes)), Buffer.alloc(history[4].bytes.length));
+  options.apkHistoryLimit = 0;
+  catalog = f.start();
+  for (const i of [3, 4]) {
+    assert.equal(catalog.getRelease(history[i].release.releaseId).apkArchived, undefined);
+    assert.equal(catalog.apkObjectStatus(history[i].release.releaseId), i === 3 ? 'missing' : 'invalid');
+    assert.equal(f.store().db.prepare('SELECT 1 FROM platform_release_apk_archives WHERE sha256=?').get(digest(history[i].bytes)), undefined);
+  }
+  assert.equal(catalog.list().feeds[0].frozen, false);
+});
+
+test('APK history limit rejects malformed or excessive configuration', () => {
+  for (const limit of [0, '0', '2', 1000]) assert.equal(apkHistoryLimit(limit), Number(limit));
+  for (const limit of ['', ' 1', -1, 1.5, '01', '1e2', 1001, Infinity]) assert.throws(() => apkHistoryLimit(limit), codeIs('release/invalid-apk-history-limit'));
+});
+
+function failedCandidateFixture(t) {
+  const repo = 'registry.example.org/cetus/bot';
+  const f = fixture(t, { ...fixtureAdmission, apkHistoryLimit: 0, botRepositories: [repo] });
+  let now = Date.now();
+  const open = (interrupt = false) => f.start(interrupt ? point => {
+    if (point === 'after-candidate') throw new Error('interrupted');
+  } : undefined, undefined, f.publicKey, { wall: () => now, monotonic: () => 0 });
+  const dates = () => ({ issuedAt: now - 1, expiresAt: now + 60000 });
+  function signedInput(product) {
+    const sha256 = digest(product);
+    const data = product === 'bridge' ? bridgeInput() : { product, version: '1.2.3', upgradeInstructions: 'Review locally',
+      compatibility: { protocol: 'bot/v1', capabilities: [], minDatabaseVersion: 2 } };
+    const { version, compatibility } = data;
+    const artifact = product === 'bridge' ? { target: 'universal', reference: `@dsh-mobile/bridge@${version}`, sizeBytes: 7, sha256 }
+      : { target: 'linux-arm64', reference: `${repo}@sha256:${sha256}`, sha256 };
+    const body = { v: RELEASE_MANIFEST_VERSION, product, version, compatibility, ...artifact, ...dates() };
+    const sig = sign(null, releaseManifestContext(body), offline.privateKey).toString('base64url');
+    return { ...data, artifacts: [{ ...artifact, kind: product === 'bridge' ? 'package' : 'image', manifest: { ...body, sig: { alg: 'Ed25519', sig } } }] };
+  }
+  async function fail(product, id, bytes = apk) {
+    const catalog = open(true);
+    const draft = product === 'app' ? (await stagedApp(f, catalog, appInput(), 'retry.apk', bytes, dates())).release
+      : catalog.createDraft(signedInput(product), actor, authorize);
+    const valid = await catalog.validate(draft.releaseId, actor, authorize);
+    const op = makeOperation(valid, 'publish', 0, id);
+    assert.throws(() => catalog.operate(op, actor, authorize), codeIs('release/unknown'));
+    now += 60001;
+    const recovered = open();
+    const result = recovered.getOperation(id);
+    assert.equal(result.phase, 'failed');
+    assert.equal(result.error, product === 'app' ? 'release/manifest-expired' : 'release/offline-manifest-invalid');
+    return { catalog: recovered, valid, op, result, discard: () => recovered.discardDraft(valid.releaseId, valid.revision, actor, authorize) };
+  }
+  return { ...f, open, dates, signedInput, fail, object: bytes => join(f.feedRoot, 'objects', digest(bytes)) };
+}
+
+test('two expired candidates release materialized APKs immediately and allow the same App version, code and filename', async t => {
+  const f = failedCandidateFixture(t);
+  for (const round of [1, 2]) {
+    const bytes = fakeApk(`attempt ${round}`, { manifest: binaryManifest('manifest', 12) });
+    const { valid, discard, op, result } = await f.fail('app', `failed_${round}`, bytes);
+    const proof = valid.artifacts.find(a => a.kind === 'manifest');
+    assert.ok(existsSync(f.object(bytes)));
+    discard();
+    assert.equal(existsSync(f.object(bytes)), false);
+    const reopened = f.open();
+    assert.equal(reopened.list().releases.length, 0);
+    assert.equal(reopened.list().feeds.find(feed => feed.product === 'app').releaseId, null);
+    assert.deepEqual(readdirSync(join(f.feedRoot, 'staging')), []);
+    assert.equal(existsSync(f.object(bytes)), false);
+    assert.equal(digest(readFileSync(join(f.feedRoot, 'objects', proof.sha256))), proof.sha256);
+    assert.deepEqual(reopened.operate(op, actor, authorize), result);
+    assert.equal(audit(f.store(), 'release/draft-discarded', valid.releaseId).length, 1);
+    t.diagnostic(`round ${round}: staging=0, discarded APK absent, signed manifest retained`);
+  }
+  const catalog = f.open();
+  const staged = await catalog.stageAppApk('1.2.3', 12, { sha256: digest(apk), sizeBytes: apk.length }, request(apk), actor, authorize);
+  const signed = makeManifest(f, appInput(), 'retry.apk', apk, f.dates());
+  await catalog.upload(staged.releaseId, 'manifest', request(signed), actor, authorize);
+  await assert.rejects(catalog.publishApp(staged.releaseId, 'failed_1', actor, authorize), codeIs('release/operation-conflict'));
+  assert.equal((await catalog.publishApp(staged.releaseId, 'replacement', actor, authorize)).phase, 'reconciled');
+  assert.throws(() => catalog.createDraft(appInput(), actor, authorize), codeIs('release/version-exists'));
+  assert.throws(() => catalog.discardDraft(staged.releaseId, catalog.getRelease(staged.releaseId).revision, actor, authorize), /release\//);
+  const lower = await stagedApp(f, catalog, appInput(12, '1.2.4'), 'lower.apk', apk, f.dates());
+  await assert.rejects(catalog.publishApp(lower.release.releaseId, 'lower_code', actor, authorize), /version-code-not-newer/);
+  assert.deepEqual(f.store().db.prepare('PRAGMA foreign_key_check').all(), []);
+});
+
+test('failed candidate cannot collect an APK pinned by a pending upload, even if that upload fails', async t => {
+  const f = failedCandidateFixture(t);
+  const { catalog, discard } = await f.fail('app', 'upload_failure');
+  const receiving = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const stream = Readable.from((async function* () { receiving.resolve(); await resume.promise; yield Buffer.from('wrong'); })());
+  const upload = catalog.stageAppApk('1.2.4', 12, { sha256: digest(apk), sizeBytes: apk.length },
+    Object.assign(stream, { headers: {}, complete: true }), actor, authorize);
+  await receiving.promise;
+  discard();
+  assert.deepEqual(readFileSync(f.object(apk)), apk);
+  resume.resolve();
+  await assert.rejects(upload, codeIs('release/upload-digest-mismatch'));
+  assert.equal(existsSync(f.object(apk)), false);
+});
+
+test('failed candidate keeps a shared APK until the last valid draft releases it', async t => {
+  const f = failedCandidateFixture(t);
+  const { catalog, discard } = await f.fail('app', 'shared_failure');
+  const other = catalog.createDraft(appInput(12, '1.2.4'), actor, authorize);
+  const uploaded = await catalog.upload(other.releaseId, 'apk', request(apk), actor, authorize);
+  discard();
+  const reopened = f.open();
+  assert.deepEqual(readFileSync(f.object(apk)), apk);
+  reopened.discardDraft(other.releaseId, uploaded.revision, actor, authorize);
+  assert.equal(existsSync(f.object(apk)), false);
+});
+
+for (const product of ['app', 'bridge', 'bot-runtime']) test(`early P1 hidden ${product} draft migrates, retries cleanup and releases its version`, async t => {
+  const f = failedCandidateFixture(t);
+  const { catalog, valid, op, result, discard } = await f.fail(product, 'old_operation');
+  if (product === 'app') {
+    const { default: fs } = await import('node:fs');
+    const { syncBuiltinESMExports } = await import('node:module');
+    const unlink = fs.unlinkSync;
+    const mock = t.mock.method(fs, 'unlinkSync', (path, ...args) => {
+      if (String(path).endsWith(join('objects', digest(apk)))) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+      return unlink(path, ...args);
+    });
+    syncBuiltinESMExports();
+    try { discard(); assert.ok(existsSync(f.object(apk))); }
+    finally { mock.mock.restore(); syncBuiltinESMExports(); }
+  } else discard();
+  catalog.close();
+  previousKeys(f.store().db);
+  const reopened = f.open();
+  assert.equal(existsSync(f.object(apk)), false);
+  assert.deepEqual(reopened.list().releases, []);
+  assert.deepEqual(reopened.getOperation(op.operationId), result);
+  const draft = product === 'app' ? (await stagedApp(f, reopened, appInput(), 'retry.apk', apk, f.dates())).release
+    : reopened.createDraft(f.signedInput(product), actor, authorize);
+  assert.notEqual(draft.releaseId, valid.releaseId);
+  const replacement = await reopened.validate(draft.releaseId, actor, authorize);
+  assert.equal(reopened.operate(makeOperation(replacement), actor, authorize).phase, 'reconciled');
+  const final = f.open();
+  assert.deepEqual(final.operate(op, actor, authorize), result);
+  assert.equal(final.getRelease(draft.releaseId).status, 'published');
+  assert.equal(audit(f.store(), 'release/draft-discarded', valid.releaseId).length, 1);
+  assert.deepEqual(f.store().db.prepare('PRAGMA foreign_key_check').all(), []);
+});
+
+test('draft discard checks authority, revision, rollback, shared SHA, validation and audit', async t => {
+  const f = fixture(t);
+  const catalog = f.start();
+  const { release, signed } = await stagedApp(f, catalog);
+  const shared = catalog.createDraft(appInput(12, '1.2.4'), actor, authorize);
+  const uploaded = await catalog.upload(shared.releaseId, 'apk', request(apk), actor, authorize);
+  const staged = bytes => existsSync(join(f.feedRoot, 'staging', digest(bytes)));
+  const discard = (rev, auth = authorize) => catalog.discardDraft(release.releaseId, rev, actor, auth);
+  assert.throws(() => discard(release.revision, () => { throw new Error('denied'); }), /denied/);
+  assert.throws(() => discard(1), codeIs('release/revision-conflict'));
+  assert.throws(() => f.store().transaction(() => { discard(release.revision); throw new Error('rollback'); }), /rollback/);
+  assert.equal(staged(apk) && staged(signed), true);
+  const validation = catalog.validate(release.releaseId, actor, authorize);
+  assert.throws(() => discard(release.revision), codeIs('release/draft-immutable'));
+  const valid = await validation;
+  assert.deepEqual(discard(valid.revision), { releaseId: release.releaseId, discarded: true });
+  assert.equal(audit(f.store(), 'release/draft-discarded', release.releaseId).length, 1);
+  assert.equal(staged(signed), false);
+  assert.equal(staged(apk), true);
+  catalog.discardStagedUpload(shared.releaseId, 'android', uploaded.revision, actor, authorize);
+  assert.equal(staged(apk), false);
+  assert.notEqual(catalog.createDraft(appInput(), actor, authorize).releaseId, release.releaseId);
+});
+
+test('manifest renewal and held incoming streams survive unrelated cleanup and release their pins', async t => {
+  const inspecting = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  let hold = false;
+  const f = fixture(t, { ...fixtureAdmission, async verifyApkSignature(path) {
+    if (hold) { inspecting.resolve(path); await resume.promise; }
+    return fixtureAdmission.verifyApkSignature(path);
+  } });
+  let now = Date.now();
+  const catalog = f.start(undefined, undefined, f.publicKey, { wall: () => now, monotonic: () => 0 });
+  const { release, signed, artifact } = await stagedApp(f, catalog);
+  const valid = await catalog.validate(release.releaseId, actor, authorize);
+  now = JSON.parse(signed).expiresAt + 1;
+  const replacement = makeManifest(f, valid, artifact, apk, { issuedAt: now, expiresAt: now + 60_000 });
+  const shared = catalog.createDraft(appInput(13, '1.2.4'), actor, authorize);
+  const uploaded = await catalog.upload(shared.releaseId, 'manifest', request(replacement), actor, authorize);
+  const receiving = Promise.withResolvers();
+  const incoming = Promise.withResolvers();
+  const stream = Readable.from((async function* () { receiving.resolve(); await incoming.promise; yield apk; })());
+  const later = catalog.createDraft(appInput(14, '1.2.5'), actor, authorize);
+  const upload = catalog.upload(later.releaseId, 'apk', Object.assign(stream, { headers: {}, complete: true }), actor, authorize);
+  await receiving.promise;
+  hold = true;
+  const renewal = catalog.upload(valid.releaseId, 'manifest', request(replacement), actor, authorize);
+  const verificationPath = await inspecting.promise;
+  catalog.discardDraft(shared.releaseId, uploaded.revision, actor, authorize);
+  const staging = join(f.feedRoot, 'staging');
+  assert.deepEqual(readFileSync(join(staging, digest(replacement))), replacement);
+  assert.ok(readdirSync(staging).some(name => name.startsWith('.incoming-')));
+  assert.deepEqual(readFileSync(verificationPath), apk);
+  assert.throws(() => catalog.discardDraft(valid.releaseId, valid.revision, actor, authorize), codeIs('release/draft-immutable'));
+  resume.resolve();
+  incoming.resolve();
+  const [renewed] = await Promise.all([renewal, upload]);
+  assert.equal(existsSync(join(staging, digest(signed))), false);
+  assert.deepEqual(readdirSync(staging).sort(), [digest(apk), digest(replacement)].sort());
+  assert.equal(catalog.operate(makeOperation(renewed), actor, authorize).phase, 'reconciled');
+  assert.deepEqual(readdirSync(staging), [digest(apk)]);
+});
+
+test('cleanup failure after commit retries on restart without changing reconciliation or archive evidence', async t => {
+  const { default: fs } = await import('node:fs');
+  const { syncBuiltinESMExports } = await import('node:module');
+  const f = fixture(t, { ...fixtureAdmission, apkHistoryLimit: 0 });
+  let catalog = f.start();
+  const { release } = await stagedApp(f, catalog);
+  const valid = await catalog.validate(release.releaseId, actor, authorize);
+  const unlink = fs.unlinkSync;
+  const fault = t.mock.method(fs, 'unlinkSync', (path, ...args) => {
+    if (String(path).endsWith(digest(apk))) throw Object.assign(new Error('in use'), { code: 'EBUSY' });
+    return unlink(path, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal(catalog.operate(makeOperation(valid), actor, authorize).phase, 'reconciled');
+    const op = makeOperation(catalog.getRelease(valid.releaseId), 'withdraw', 1, 'withdraw_busy');
+    assert.equal(catalog.operate(op, actor, authorize).phase, 'reconciled');
+    assert.equal(catalog.getRelease(valid.releaseId).apkArchived, undefined);
+    assert.ok(existsSync(join(f.feedRoot, 'staging', digest(apk))));
+  } finally { fault.mock.restore(); syncBuiltinESMExports(); }
+  catalog = f.start();
+  assert.equal(catalog.getRelease(valid.releaseId).apkArchived, true);
+  assert.equal(existsSync(join(f.feedRoot, 'staging', digest(apk))), false);
+  assert.equal(audit(f.store(), 'release/published', valid.releaseId).length, 1);
+});
+
+test('missing live APK freezes even with a staged duplicate, and frozen feeds retain evidence', async t => {
+  const f = fixture(t);
+  let catalog = f.start();
+  const { release } = await stagedApp(f, catalog);
+  const valid = await catalog.validate(release.releaseId, actor, authorize);
+  catalog.operate(makeOperation(valid), actor, authorize);
+  f.close();
+  const staging = join(f.feedRoot, 'staging', digest(apk));
+  writeFileSync(staging, apk);
+  unlinkSync(join(f.feedRoot, 'objects', digest(apk)));
+  catalog = f.start();
+  assert.equal(catalog.list().feeds[0].frozen, true);
+  assert.equal(catalog.getRelease(valid.releaseId).apkArchived, undefined);
+  assert.equal((await (await publicServer(t, () => catalog))(manifestPath)).status, 503);
+  f.start();
+  assert.deepEqual(readFileSync(staging), apk);
+});
+
 test('manifest signing trust survives restart for validated, live, and pending App releases', async t => {
   const { DatabaseSync } = await import('node:sqlite');
   for (const legacy of [false, true]) {
@@ -804,7 +1298,7 @@ test('legacy manifest trust verifies expired withdrawal history under its origin
   catalog.operate(withdrawal, actor, authorize);
   f.close();
   removeUpdateTrustPin(f.feedRoot, DatabaseSync);
-  unlinkSync(join(f.feedRoot, 'staging', digest(signed)));
+  assert.equal(existsSync(join(f.feedRoot, 'staging', digest(signed))), false);
   now = JSON.parse(signed).expiresAt + 1;
 
   const otherKey = generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64url');

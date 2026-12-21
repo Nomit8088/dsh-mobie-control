@@ -432,6 +432,7 @@ export class ReleaseFiles {
 
   pruneStaging(referenced: ReadonlySet<string>): void {
     // Called under the root lock before any request can acquire a staging file.
+    requireRelease(lstatSync(this.staging).isDirectory(), 'release/storage-invalid', 503);
     const interrupted = /^\.incoming-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
     let removed = false;
     for (const entry of readdirSync(this.staging, { withFileTypes: true })) {
@@ -443,12 +444,32 @@ export class ReleaseFiles {
     if (removed) syncDirectory(this.staging);
   }
 
+  removeStaged(digest: string): void {
+    const path = this.blobPath(this.staging, digest);
+    if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) return;
+    unlinkSync(path);
+    syncDirectory(this.staging);
+  }
+
+  objectExists(digest: string): boolean {
+    return !!lstatSync(this.blobPath(this.objects, digest), { throwIfNoEntry: false });
+  }
+
+  archiveApk(blob: StoredBlob, recordIntent: () => void): void {
+    const path = this.blobPath(this.objects, blob.sha256);
+    closeSync(openVerified(path, blob));
+    // A crash on either side of unlink is distinguishable from a missing object.
+    recordIntent();
+    unlinkSync(path);
+    syncDirectory(this.objects);
+  }
+
   private blobPath(directory: string, digest: string): string {
     requireRelease(DIGEST.test(digest) && lstatSync(directory).isDirectory(), 'release/storage-invalid', 503);
     return join(directory, digest);
   }
 
-  async stage(req: IncomingMessage, maxBytes: number, expectedSha256?: string): Promise<StoredBlob> {
+  async stage(req: IncomingMessage, maxBytes: number, pin: (digest: string) => void, expectedSha256?: string): Promise<StoredBlob> {
     const length = req.headers['content-length'];
     requireRelease(length === undefined || (/^\d+$/.test(length) && Number(length) <= maxBytes), 'release/upload-too-large', 413);
     requireRelease(req.headers['content-encoding'] === undefined || req.headers['content-encoding'] === 'identity', 'release/upload-encoding', 415);
@@ -479,6 +500,8 @@ export class ReleaseFiles {
       const destination = this.blobPath(this.staging, blob.sha256);
       linkNew(temporary, destination);
       closeSync(openVerified(destination, blob));
+      // Pin before yielding, including while a replacement manifest awaits verification.
+      pin(blob.sha256);
       return blob;
     } finally {
       try { await file.close(); }
@@ -506,12 +529,12 @@ export class ReleaseFiles {
     } finally { unlinkIfPresent(temporary); }
   }
 
-  materialize(blob: StoredBlob): void {
+  materialize(blob: StoredBlob, allowStaging = true): void {
     const dest = this.blobPath(this.objects, blob.sha256);
     let object: number;
     try { object = openRegular(dest, true); }
     catch (error) {
-      if (!missing(error)) throw error;
+      if (!allowStaging || !missing(error)) throw error;
       this.copyObject(this.blobPath(this.staging, blob.sha256), dest, blob, false);
       return;
     }

@@ -89,7 +89,8 @@ export async function openHost(dir, { hostId, accountId, now, authEpoch, grantEp
   const adapter = assembleSyntheticTaskResourceClaims({
     assembly: 'synthetic-test', ledgerPath: join(dir, 'claims.sqlite'), machineId: 'synthetic',
     workspaceRegistry: () => registry, fence: fence.fence,
-    observers: [createGitWorktreeObserver({ git: GIT }), createInProcessDshObserver({
+    // Model a supported host in this synthetic stack. The observer still checks the real Git worktree.
+    observers: [createGitWorktreeObserver({ git: GIT, platform: 'darwin' }), createInProcessDshObserver({
       workspaceRegistry: () => registry, agents: () => agents, runOf(id) {
         const row = host.resourceClaimRecords().find(r => r.requestId === id);
         return row && { sessionId: row.sessionId, settled: row.releasable };
