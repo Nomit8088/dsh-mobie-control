@@ -20,7 +20,7 @@
 
 ## 工作台会话协作
 
-工作台的[时间线页面](../../apps/mobile/src/ui/codex/TimelineModal.tsx)与[会话活动页面](../../apps/mobile/src/ui/codex/SessionActivityScreen.tsx)使用[业务状态](../../apps/mobile/src/store/platform-business.ts)和[协作协议](../shared/protocol.md#工作台会话协作)。`showSessionGoal` 控制时间线或原计划的顶部入口，Agent Team 读取当前主会话的宿主设置。回归时覆盖跨电脑与会话切换、连接代次变化、旧读取晚于更新返回、仅有读取能力和回执丢失。验证报告层级、变长周期、空档、缩放和未加载的子报告。子代理要分别测试空闲与运行中直发、单次只读、结果未知和返回主会话。真机与宿主验收状态见[现状表](../shared/feature-matrix.md)。
+工作台的[时间线页面](../../apps/mobile/src/ui/codex/TimelineModal.tsx)与[会话活动页面](../../apps/mobile/src/ui/codex/SessionActivityScreen.tsx)使用[业务状态](../../apps/mobile/src/store/platform-business.ts)和[协作协议](../shared/protocol.md#工作台会话协作)。`showSessionGoal` 控制时间线或原计划的顶部入口，Agent Team 读取当前主会话的宿主设置。`PlatformBusinessRpcError` 保留 `details`，`loadCapabilities` 保存 `host.dshVersion` 供核查。回归时覆盖跨电脑与会话切换、连接代次变化、旧读取晚于更新返回、仅有读取能力、错误分类与回读一致以及回执丢失。验证报告层级、变长周期、空档、缩放和未加载的子报告。子代理要分别测试空闲与运行中直发、单次只读、结果未知和返回主会话。真机与宿主验收状态见[现状表](../shared/feature-matrix.md)。
 
 ## 环境与入口
 

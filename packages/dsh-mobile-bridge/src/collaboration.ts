@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import {
-  BridgeError, DEFAULT_LIMITS, isSessionActivitySendArgs, isSessionTeamUpdateArgs, isSessionTimelineUpdateArgs,
+  BridgeError, DEFAULT_LIMITS, ERROR_DEFINITIONS, FATAL_CODES, isSessionActivitySendArgs, isSessionTeamUpdateArgs, isSessionTimelineUpdateArgs,
   isSessionTimelineValue, parseDshTimelineLocateReply, platformCanonicalJson, type SessionActivitySendValue, type SessionTimelineUpdateArgs,
   type SessionTimelineValue, type TimelineAnnotation, type TimelineReport, type TimelineTarget, type TimelineTree,
   type DshTimelineLocateBinding, type DshTimelineLocateReply, type DshTimelineSummary,
@@ -10,6 +10,43 @@ import type { SessionControllerLike } from "./sessions.ts";
 import type { WorkspaceRegistryLike } from "./workspaces.ts";
 
 export const collaborationMethods = ["session/timeline/get", "session/timeline/update", "session/team/get", "session/team/update", "session/activity/send"] as const;
+const SAFE_UPSTREAM_CODE = /^[A-Za-z][A-Za-z0-9._-]{0,63}(?:\/[A-Za-z0-9._-]{1,63}){0,2}$/;
+function safeUpstreamCode(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null || Array.isArray(error)) return undefined;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === "string" && SAFE_UPSTREAM_CODE.test(code) ? code : undefined;
+}
+function teamFailureError(
+  operationId: string,
+  requestedEnabled: boolean,
+  observedEnabled: boolean | undefined,
+  error: unknown,
+  signal: AbortSignal,
+): { error: BridgeError; reason: string; upstreamCode: string | undefined } {
+  const upstreamCode = safeUpstreamCode(error);
+  const stateApplied = observedEnabled === requestedEnabled;
+  const aborted = signal.aborted || (error instanceof Error && error.name === "AbortError");
+  const reason = stateApplied
+    ? "state-applied-with-error"
+    : aborted
+      ? "request-aborted"
+      : upstreamCode
+        ? "host-rejected"
+        : "host-error";
+  const code = stateApplied || aborted
+    ? "operation/unknown"
+    : upstreamCode
+      ? (Object.hasOwn(ERROR_DEFINITIONS, upstreamCode) && !FATAL_CODES.has(upstreamCode) ? upstreamCode : "control/operation-failed")
+      : "operation/unknown";
+  const details: Record<string, unknown> = {
+    operationId,
+    requestedEnabled,
+    reason,
+    ...(observedEnabled === undefined ? {} : { observedEnabled }),
+    ...(upstreamCode === undefined ? {} : { upstreamCode }),
+  };
+  return { error: new BridgeError(code, undefined, details), reason, upstreamCode };
+}
 type Agent = { session: { id: string }; status?: string };
 type Report = TimelineReport & { policy?: string };
 type View = Pick<SessionTimelineValue, "activeTreeId" | "trees" | "annotations" | "error"> & { reports: Report[] };
@@ -162,12 +199,20 @@ export class CollaborationService {
   private readonly get: (name: string) => unknown;
   private readonly activity: ActivityService;
   private readonly budget: number;
+  private readonly log?: (level: "info" | "warn" | "error", message: string) => void;
   private readonly writes = new Map<string, { hash: string; value: Promise<unknown>; expires: number }>();
-  constructor(controller: SessionControllerLike, get: (name: string) => unknown, activity: ActivityService, maxBytes = DEFAULT_LIMITS.maxFrameBytes) {
+  constructor(
+    controller: SessionControllerLike,
+    get: (name: string) => unknown,
+    activity: ActivityService,
+    maxBytes = DEFAULT_LIMITS.maxFrameBytes,
+    log?: (level: "info" | "warn" | "error", message: string) => void,
+  ) {
     this.controller = controller;
     this.get = get;
     this.activity = activity;
     this.budget = Math.floor(maxBytes * 0.75);
+    this.log = log;
   }
 
   supports(method: string): boolean {
@@ -320,12 +365,33 @@ export class CollaborationService {
         if (method === "session/team/update" && isSessionTeamUpdateArgs(args)) {
           await this.once(scope.accountId, method, args, async () => {
             try { await team.setEnabled(agent, args.enabled, scope.signal); }
-            catch { throw new BridgeError("operation/unknown", undefined, { operationId: args.operationId }); }
+            catch (error) {
+              let observedEnabled: boolean | undefined;
+              try {
+                const current = team.isEnabled(agent);
+                if (typeof current === "boolean") observedEnabled = current;
+              } catch { /* Readback failure is recorded by omitting observedEnabled. */ }
+              const mapped = teamFailureError(args.operationId, args.enabled, observedEnabled, error, scope.signal);
+              this.log?.(
+                "warn",
+                `session/team/update failed session=${sessionId.slice(-8)} requested=${args.enabled} observed=${observedEnabled ?? "unknown"} code=${mapped.error.code} reason=${mapped.reason}${mapped.upstreamCode ? ` upstreamCode=${mapped.upstreamCode}` : ""}`,
+              );
+              throw mapped.error;
+            }
           });
           authorize();
         }
         const enabled = team.isEnabled(agent);
-        if (typeof enabled !== "boolean") throw new BridgeError("control/operation-failed");
+        if (typeof enabled !== "boolean") {
+          this.log?.("warn", `${method} returned non-boolean readback session=${sessionId.slice(-8)}`);
+          throw new BridgeError("control/operation-failed", undefined, {
+            reason: "invalid-readback",
+            ...(method === "session/team/update" && isSessionTeamUpdateArgs(args) ? { requestedEnabled: args.enabled } : {}),
+          });
+        }
+        if (method === "session/team/update" && isSessionTeamUpdateArgs(args) && enabled !== args.enabled) {
+          this.log?.("warn", `session/team/update readback mismatch session=${sessionId.slice(-8)} requested=${args.enabled} observed=${enabled}`);
+        }
         return { sessionId, enabled };
       }
       const timeline = this.get("timeline") as Timeline | undefined;
@@ -346,7 +412,12 @@ export class CollaborationService {
       }
     } catch (error) {
       if (error instanceof BridgeError) throw error;
-      throw new BridgeError("internal/upstream-error");
+      const upstreamCode = safeUpstreamCode(error);
+      this.log?.(
+        "warn",
+        `${method} upstream error session=${sessionId.slice(-8)}${upstreamCode ? ` upstreamCode=${upstreamCode}` : ""}`,
+      );
+      throw new BridgeError("internal/upstream-error", undefined, upstreamCode === undefined ? undefined : { upstreamCode });
     }
   }
 

@@ -188,6 +188,7 @@ export declare class Bridge {
     private platformListScope;
     private retireSessionRecipient;
     private canListSessionReferences;
+    private collaborationRejection;
     private canCollaborate;
     private platformCapabilities;
     private handleSharedBusiness;

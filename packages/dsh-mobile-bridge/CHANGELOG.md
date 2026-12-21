@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- 细化协作与 Agent Team 切换错误处理及能力协商一致性（CET-14）：权限/独占/所有者不符与缺少 `session.create` 改返回 `permission/denied`（附 `details.reason`），握手未协商与运行中服务不可用分别标出 `not-negotiated` / `service-unavailable`；`host/info` 对协作能力改为「握手已协商 ∩ 当前仍可用」避免暴露不可调用开关；`session/team/update` 异常时安全透传稳定上游错误码、尝试回读 `isEnabled` 并区分「状态已变更但持久化失败」（`state-applied-with-error`）与宿主拒绝，写入脱敏诊断日志；非布尔回读返回 `invalid-readback`。真实 DSH 宿主联调待验收。
+
 - 收紧 `session/timeline/summary`。未协商 `bot/v1/dsh-timeline-read`、scope digest、lease `policyRevision`、workspace owner 或可信 binding verifier 时均拒绝。Timeline capability 继续独立于 observe，旧客户端保持原只读降级。
 - 生产 Bridge 装配现在直接复核当前 PlatformPlane 的有效 policy、Bot host grant、workspace owner 和可信时间。Bot、space、thread 由已认证 Timeline connection digest 绑定，测试 verifier 仍可覆盖生产判定。
 

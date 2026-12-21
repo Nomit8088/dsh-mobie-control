@@ -276,7 +276,7 @@ export class Bridge {
             getService: (name) => this.optionalService(name),
             ...(this.config.outboundMaxBytes === undefined ? {} : { maxFrameBytes: this.config.outboundMaxBytes }),
         });
-        this.collaboration = new CollaborationService(ctx.sessionController, name => this.optionalService(name), this.activity, this.config.outboundMaxBytes);
+        this.collaboration = new CollaborationService(ctx.sessionController, name => this.optionalService(name), this.activity, this.config.outboundMaxBytes, (level, message) => this.log(level, message));
         const dshHome = process.env.DSH_HOME ?? join(homedir(), ".dsh");
         this.dataDir = this.config.dataDir ?? join(dshHome, "mobile-bridge");
     }
@@ -1859,7 +1859,7 @@ export class Bridge {
                 case "host/info":
                     return makeResOk(id, {
                         host: this.hostDescriptor,
-                        caps: this.platformCapabilities(shared, connection.platformContext),
+                        caps: this.platformCapabilities(shared, connection.platformContext, connection.negotiatedCapabilities),
                         limits: { ...DEFAULT_LIMITS },
                         authEpoch: connection.authEpoch ?? 0,
                     });
@@ -2127,9 +2127,13 @@ export class Bridge {
                 case "session/activity/send": {
                     const authorize = () => {
                         guard();
-                        if (connection.platformAuthorization?.mode !== "exclusive" || connection.platformContext?.principal.accountId !== principal.accountId ||
-                            !connection.negotiatedCapabilities.includes(frame.method) || !this.canCollaborate(connection.platformContext, frame.method, true)) {
-                            throw new BridgeError("protocol/unsupported-capability");
+                        if (connection.platformAuthorization?.mode !== "exclusive" || connection.platformContext?.principal.accountId !== principal.accountId) {
+                            throw new BridgeError("permission/denied", undefined, { reason: "not-exclusive" });
+                        }
+                        const rejection = this.collaborationRejection(connection.platformContext, frame.method, true, connection.negotiatedCapabilities);
+                        if (rejection) {
+                            this.log("warn", `${frame.method} rejected code=${rejection.code} reason=${String(rejection.details?.reason ?? "unknown")}`);
+                            throw rejection;
                         }
                     };
                     authorize();
@@ -2382,20 +2386,34 @@ export class Bridge {
         return !!policy?.fixedOwnerDomainId && policy.mode === "exclusive"
             && policy.exclusiveOwnerAccountId === context.principal.accountId;
     }
-    canCollaborate(context, method, negotiated = false) {
-        if (context?.mode !== "exclusive" || !context.actions.includes("session.read"))
-            return false;
-        if (!method.endsWith("/get") && !context.actions.includes("session.create"))
-            return false;
+    collaborationRejection(context, method, negotiated = false, negotiatedCaps) {
+        if (context?.mode !== "exclusive")
+            return new BridgeError("permission/denied", undefined, { reason: "not-exclusive" });
         const policy = this.platformPlane?.authority.effectivePolicy();
+        if (policy?.mode !== "exclusive")
+            return new BridgeError("permission/denied", undefined, { reason: "not-exclusive" });
+        if (policy.exclusiveOwnerAccountId !== context.principal.accountId)
+            return new BridgeError("permission/denied", undefined, { reason: "not-owner" });
+        if (!context.actions.includes("session.read") || (!method.endsWith("/get") && !context.actions.includes("session.create"))) {
+            return new BridgeError("permission/denied", undefined, { reason: "missing-permission" });
+        }
+        if (negotiatedCaps !== undefined && !negotiatedCaps.includes(method)) {
+            return new BridgeError("protocol/unsupported-capability", undefined, { reason: "not-negotiated" });
+        }
         // After live Timeline unload, an already-negotiated read clears the phone's old progress.
-        return policy?.mode === "exclusive" && policy.exclusiveOwnerAccountId === context.principal.accountId &&
-            ((negotiated && method === "session/timeline/get") || this.collaboration.supports(method));
+        if (!((negotiated && method === "session/timeline/get") || this.collaboration.supports(method))) {
+            return new BridgeError("protocol/unsupported-capability", undefined, { reason: "service-unavailable" });
+        }
+        return null;
     }
-    platformCapabilities(shared, context) {
+    canCollaborate(context, method, negotiated = false) {
+        return this.collaborationRejection(context, method, negotiated) === null;
+    }
+    platformCapabilities(shared, context, negotiatedCaps) {
         const base = this.capabilities();
-        if (!shared)
-            base.push(...collaborationMethods.filter(method => this.canCollaborate(context, method)));
+        if (!shared) {
+            base.push(...collaborationMethods.filter(method => this.canCollaborate(context, method) && (negotiatedCaps === undefined || negotiatedCaps.includes(method))));
+        }
         if (!shared && this.canListSessionReferences(context) && this.sessionReferences.available)
             base.push(CAP_SESSION_REFERENCES);
         const allowed = shared ? base.filter((cap) => PLATFORM_SHARED_METHODS.has(cap) || [CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE,

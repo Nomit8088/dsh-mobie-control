@@ -126,7 +126,7 @@ Bridge 声明 DSH `0.3.0-rc.4`（精确预发行版，Node `^24.22.3 || >=26.13.
 | NAS 共享目录 | 需要支持 NAS 的 Gateway、配置挂载的 `mobile/v3` Bridge，以及能识别 `nas/read/v1` 的 App。旧实例上报的资源不自动取得 NAS 权限。 |
 | 自助账号修改 | 新版 Gateway 提供 App 带设备证明的资料和改密接口。旧 Gateway 可继续登录，App 保留缓存资料，原生写入需要更新 Gateway。 |
 | 交付物扩展 | `file/resource` 需要文件服务，`file/preview` 另需 `officeToPdf.convert` 及转换代次。缺少扩展时保留支持的单文件读取。 |
-| [工作台会话协作](protocol.md#工作台会话协作) | 仅独占实例所有者按方法协商。旧 Bridge、未协商时间线读取或 DSH 未启用时间线时沿用计划和待办。时间线和 Team 分别协商读取与更新，只有读取时保留只读视图。没有 Team 读取能力时隐藏开关。缺少 `session/activity/send` 时子代理按原授权只读，后台任务输出与停止仍各自协商。旧 App 可继续使用原目标与活动接口。 |
+| [工作台会话协作](protocol.md#工作台会话协作) | 仅独占实例所有者按方法协商，`host/info` 仅返回「握手已协商 ∩ 当前仍可用」的协作能力。旧 Bridge、未协商时间线读取或 DSH 未启用时间线时沿用计划和待办。时间线和 Team 分别协商读取与更新，只有读取时保留只读视图。没有 Team 读取能力时隐藏开关。缺少 `session/activity/send` 时子代理按原授权只读，后台任务输出与停止仍各自协商。旧 App 可继续使用原目标与活动接口。 |
 | 会话输入控制 | 模型、命令和技能按宿主能力及当前会话权限开放。缺少配置写入能力时可显示已读到的模型，缺少命令执行时目录仅供查看。手机附件需 `attachment` 能力。输入引用、回合差异、工作区累计 Git Diff 与只读文件树分别协商 `session/references/list`、`session/turn-diff`、`workspace/git-diff` 和 `workspace/tree`（后两者限独占连接）。缺少能力时引用面板显示不可用，时间线省略 diff，会话详情自动隐藏工作区变更与文件树入口。压缩时限修复需同时升级 App 和 Bridge。 |
 | 历史消息图片 | `session/attachment` 只在宿主具备对应方法时协商。缺失时保留图片占位和文字。 |
 | 宿主机开发预览 | `dev-preview/v1` 仅在独占模式且 Bridge 启用预览时协商。旧 Bridge 未声明时 App 自动隐藏入口；新 Bridge 搭配缺少 `devPreviewStart` 原生方法的旧 APK 时显式提示更新安装包，不回退明文直连或外部浏览器；缺少原生截屏方法时提示使用系统截屏后从相册添加。 |

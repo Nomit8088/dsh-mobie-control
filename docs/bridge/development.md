@@ -4,7 +4,7 @@
 
 [协作适配器](../../packages/dsh-mobile-bridge/src/collaboration.ts)通过 `sessionController` 核对主会话，再按需使用宿主 `timeline` 和 `agentTeams`。按服务方法分别开放[五项可选能力](../shared/protocol.md#工作台会话协作)，只允许[独占实例所有者](../shared/security.md#工作台会话协作授权)。时间线快照优先保留完整当前树，不能容纳时返回帧超限，避免截断子任务改变权重。讨论和报告优先保留近期记录。
 
-时间线留言使用操作 ID 标识讨论，按需通过主会话 `prompt` 通知智能体。测试要分开模拟保存成功、通知未知和请求生效。Team 写入后读取宿主值。[子代理投递](../../packages/dsh-mobile-bridge/src/activity.ts)使用 `prompt` 的用户身份和 `steer` 投递，需验证跨树、归档祖先、不可接续、重复请求和授权撤销。回执未知时核对宿主记录，禁止自动重发。
+时间线留言使用操作 ID 标识讨论，按需通过主会话 `prompt` 通知智能体。测试要分开模拟保存成功、通知未知和请求生效。Team 写入后读取宿主值；若 `setEnabled` 抛错，适配器会尝试回读 `isEnabled`，以结构化 `details`（`reason`、`observedEnabled`、`requestedEnabled` 及安全 `upstreamCode`）区分宿主拒绝、请求中断与「状态已变更但持久化失败」并记录脱敏日志。`authorize()` 区分 `not-exclusive`、`not-owner`、`missing-permission`（`permission/denied`）与 `not-negotiated`、`service-unavailable`（`protocol/unsupported-capability`），`host/info` 对协作能力取「握手已协商 ∩ 当前仍可用」。[子代理投递](../../packages/dsh-mobile-bridge/src/activity.ts)使用 `prompt` 的用户身份和 `steer` 投递，需验证跨树、归档祖先、不可接续、重复请求和授权撤销。回执未知时核对宿主记录，禁止自动重发。
 
 Bot 进度回答必须优先使用[时间线进度规范](../shared/timeline-progress.md)。当前 `session/timeline/get` 返回树、任务、讨论和报告，但没有宿主 ETA、Timeline revision、`timeline_pull` 结果或事件游标。Bridge 不得根据工作台 UI 的粗略剩余时间公式向 Bot 伪造 ETA。
 

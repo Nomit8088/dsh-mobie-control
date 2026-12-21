@@ -1174,8 +1174,10 @@ export class PlatformBusinessStore {
     this.requireActive(active);
     if (!Array.isArray(info?.caps) || !info.caps.every((cap) => typeof cap === "string")) throw badFrame();
     const caps = Array.from(new Set<string>(info.caps));
+    const hostRecord = businessRecord(info?.host);
+    const hostVersion = typeof hostRecord?.dshVersion === "string" && hostRecord.dshVersion.length > 0 ? hostRecord.dshVersion : null;
     this.notificationState(active.connection).caps = caps;
-    this.publish({ ...this.state, caps,
+    this.publish({ ...this.state, caps, hostVersion,
       canCreate: active.context.actions.includes("session.create") && caps.includes("session/create"),
       canFork: active.context.actions.includes("session.fork") && caps.includes("session/fork"),
       ...(!caps.includes("session/timeline/get") && { timeline: null }),

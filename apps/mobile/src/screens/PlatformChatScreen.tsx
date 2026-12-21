@@ -82,7 +82,7 @@ import { landscapeSymmetricPadding, screenEdges, useScreenInsets } from "../ui/h
 import { useKeyboardOpen, useLayoutFrame } from "../ui/hooks/useLayoutFrame.ts";
 import { useComposerTrigger } from "../ui/hooks/useComposerTrigger.ts";
 import { useComposerReferences } from "../ui/hooks/useComposerReferences.ts";
-import { attachmentFailure, failureLabel, fileFailure, isTurnRunning } from "./platform-chat/helpers.ts";
+import { attachmentFailure, failureLabel, fileFailure, isTurnRunning, teamFailureLabel } from "./platform-chat/helpers.ts";
 import { SessionPendingCard } from "./platform-chat/SessionPendingCard.tsx";
 import {
   DRAFT_LIMIT,
@@ -501,8 +501,8 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     setTeamRead({ loading: true });
     void business.loadTeam().then(() => {
       if (!disposed && current()) setTeamRead({});
-    }).catch(() => {
-      if (!disposed && current()) setTeamRead({ error: "读取失败，点按重试" });
+    }).catch((error: unknown) => {
+      if (!disposed && current()) setTeamRead({ error: failureLabel(error, "读取失败，点按重试") });
     });
     return () => { disposed = true; };
   }, [business, sessionId, owner, canReadTeam, sheet]);
@@ -1473,19 +1473,43 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
               trailing={<ChevronRightIcon color={colors.textSecondary} />}
             />}
             {canReadTeam && (teamRead.error ? <SheetRow title="Agent Team" note={teamRead.error} onPress={() => run(async () => {
-              await business.loadTeam();
-              setTeamRead({});
-            })} /> : <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md, padding: metrics.space.md }}>
+              setTeamRead({ loading: true });
+              try {
+                await business.loadTeam();
+                if (current()) setTeamRead({});
+              } catch (error) {
+                if (current()) setTeamRead({ error: failureLabel(error, "读取失败，点按重试") });
+                throw error;
+              }
+            }, "暂时无法读取 Agent Team 状态")} /> : <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md, padding: metrics.space.md }}>
               <View style={{ flex: 1 }}>
                 <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>Agent Team</Text>
                 <Text style={muted}>{teamRead.loading ? "读取中…" : "使用共享任务板协作，关闭后保留任务和子代理"}</Text>
               </View>
               {team && !teamRead.loading && <Switch accessibilityLabel="Agent Team" value={team.enabled}
                 disabled={busy || !state.caps.includes("session/team/update")} onValueChange={enabled => run(async () => {
-                  try { await business.setTeamEnabled(enabled); }
-                  catch (error) {
-                    if (current()) await business.loadTeam().catch(() => { if (current()) setTeamRead({ error: "读取失败，点按重试" }); });
-                    throw error;
+                  try {
+                    const updated = await business.setTeamEnabled(enabled);
+                    if (current()) setTeamRead({});
+                    if (updated.enabled !== enabled) {
+                      return `宿主当前仍为${updated.enabled ? "已开启" : "已关闭"}，未与请求一致，请核对宿主状态后重试`;
+                    }
+                    return undefined;
+                  } catch (error) {
+                    let readbackEnabled: boolean | undefined;
+                    if (current()) {
+                      try {
+                        const readback = await business.loadTeam();
+                        readbackEnabled = readback.enabled;
+                        if (current()) setTeamRead({});
+                      } catch (readbackError) {
+                        if (current()) setTeamRead({ error: failureLabel(readbackError, "读取失败，点按重试") });
+                      }
+                    }
+                    if (readbackEnabled === enabled) {
+                      return teamFailureLabel(error, "操作报错，但回读显示宿主状态已变更，未能确认持久化结果", readbackEnabled);
+                    }
+                    return teamFailureLabel(error, "未能确认 Agent Team 设置结果，请刷新核对", readbackEnabled);
                   }
                 }, "设置结果未确认，请重新核对")} />}
             </View>)}
