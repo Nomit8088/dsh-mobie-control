@@ -1914,6 +1914,54 @@ export class PlatformBusinessStore {
     if (needPermission && applied.permission !== desired.permission) throw new PlatformBusinessRpcError("control/permission-unavailable");
   }
 
+  private async applyNewSessionTeam(active: Active, target: NewSessionDraftTarget, sessionId: string, desired: boolean | undefined): Promise<void> {
+    if (desired === undefined) return;
+    const guard = this.newSessionGuard(target, active, sessionId);
+    if (active.context.mode !== "exclusive") {
+      throw new PlatformBusinessRpcError("protocol/unsupported-capability", { reason: "not-exclusive" });
+    }
+    if (!this.state.caps.includes("session/team/get") || !this.state.caps.includes("session/team/update")) {
+      throw new PlatformBusinessRpcError("protocol/unsupported-capability", { reason: "service-unavailable" });
+    }
+    const current = await active.rpc.request("session/team/get", { sessionId }, guard);
+    guard.check();
+    if (!isSessionTeamValue(current) || current.sessionId !== sessionId) throw badFrame();
+    if (current.enabled === desired) return;
+    const operationId = await this.collaborationId();
+    guard.check();
+    let applied: unknown;
+    try {
+      applied = await active.rpc.request("session/team/update", { sessionId, enabled: desired, operationId }, guard);
+    } catch (error) {
+      if (guard.isCurrent() && error instanceof PlatformBusinessRpcError && error.details?.observedEnabled === undefined) {
+        const readback = await active.rpc.request("session/team/get", { sessionId }, guard).catch(() => undefined);
+        if (isSessionTeamValue(readback) && readback.sessionId === sessionId) {
+          const reason = readback.enabled === desired ? "state-applied-with-error" : error.details?.reason;
+          throw new PlatformBusinessRpcError(error.code, {
+            ...error.details,
+            observedEnabled: readback.enabled,
+            requestedEnabled: desired,
+            ...(reason === undefined ? {} : { reason }),
+          });
+        }
+      }
+      throw error;
+    }
+    guard.check();
+    if (!isSessionTeamValue(applied) || applied.sessionId !== sessionId) throw badFrame();
+    // Explicitly read back from host before allowing the first prompt to be sent.
+    const verified = await active.rpc.request("session/team/get", { sessionId }, guard);
+    guard.check();
+    if (!isSessionTeamValue(verified) || verified.sessionId !== sessionId) throw badFrame();
+    if (verified.enabled !== desired) {
+      throw new PlatformBusinessRpcError("control/operation-failed", {
+        reason: "readback-mismatch",
+        requestedEnabled: desired,
+        observedEnabled: verified.enabled,
+      });
+    }
+  }
+
   async sendNewSessionDraft(target: NewSessionDraftTarget, draft: NewSessionDraft, options: {
     save: (draft: NewSessionDraft) => Promise<void>;
     accepted: () => Promise<void>;
@@ -1924,6 +1972,12 @@ export class PlatformBusinessStore {
     const { caps } = this.state;
     const prompt = composerPrompt(draft.text, draft.skill);
     const hasSettings = draft.model !== undefined || draft.preset !== undefined || draft.permission !== undefined;
+    if (draft.teamEnabled !== undefined && (active.context.mode !== "exclusive"
+      || !caps.includes("session/team/get") || !caps.includes("session/team/update"))) {
+      throw new PlatformBusinessRpcError("protocol/unsupported-capability", {
+        reason: active.context.mode !== "exclusive" ? "not-exclusive" : "service-unavailable",
+      });
+    }
     if (!caps.includes("session/send") || !caps.includes("session/list") || !(caps.includes("session/history") || caps.includes("session/subscribe"))
       || prompt.length > 4000 || (!prompt && draft.attachments.length === 0)
       || draft.attachments.length > DEFAULT_ATTACHMENT_LIMITS.maxCount
@@ -1938,6 +1992,7 @@ export class PlatformBusinessStore {
     if (draft.skill && !(await this.listNewSessionSkills(target, sessionId))
       .some(skill => skill.name === draft.skill && !skill.commandConflict)) throw new PlatformBusinessRpcError("skill/unavailable");
     await this.applyNewSessionSettings(active, target, sessionId, { model: draft.model, preset: draft.preset, permission: draft.permission });
+    await this.applyNewSessionTeam(active, target, sessionId, draft.teamEnabled);
     const uploaded: DraftAttachment[] = [];
     for (const item of draft.attachments) {
       guard.check();
