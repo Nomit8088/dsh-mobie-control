@@ -6,6 +6,8 @@
 
 时间线留言使用操作 ID 标识讨论，按需通过主会话 `prompt` 通知智能体。测试要分开模拟保存成功、通知未知和请求生效。Team 写入后读取宿主值。[子代理投递](../../packages/dsh-mobile-bridge/src/activity.ts)使用 `prompt` 的用户身份和 `steer` 投递，需验证跨树、归档祖先、不可接续、重复请求和授权撤销。回执未知时核对宿主记录，禁止自动重发。
 
+Bot 进度回答必须优先使用[时间线进度规范](../shared/timeline-progress.md)。当前 `session/timeline/get` 返回树、任务、讨论和报告，但没有宿主 ETA、Timeline revision、`timeline_pull` 结果或事件游标。Bridge 不得根据工作台 UI 的粗略剩余时间公式向 Bot 伪造 ETA。
+
 ## 普通派发只读观察
 
 [观察适配器](../../packages/dsh-mobile-bridge/src/dispatch-observation.ts)在发送前将原 RPC、授权范围摘要、会话、内容摘要和起始位置登记到 `dispatch-observation.sqlite`。查证需稳定事件快照，核对原消息与轮次，结束时确认保存成功。无法证明时退回静态回执。用 `node --test packages/dsh-mobile-bridge/test/p4-observe.test.mjs` 验证跨主体和迟到请求。

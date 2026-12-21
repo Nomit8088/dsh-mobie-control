@@ -1,4 +1,5 @@
 import { type PlatformSigned } from "./platform.ts";
+import { BOT_CAP_DSH_TIMELINE_READ } from "./bot-dsh-timeline.ts";
 export declare const BOT_DSH_PATH: "/mobile/bot-v1";
 export declare const BOT_CAP_DSH_DISPATCH: "bot/v1/dsh-dispatch";
 export declare const PLATFORM_APP_BOT_DSH_HOSTS_PATH: "/api/v1/app/bot-dsh/hosts";
@@ -8,7 +9,8 @@ export declare const BOT_DSH_MAX_HOSTS = 256;
 export declare const BOT_DSH_MAX_RECEIPTS_PER_TURN = 8;
 export declare const BOT_DSH_OBSERVE: "coord/observe-v1";
 export declare const BOT_DSH_OBSERVE_HEADER: "x-cetus-observe";
-export declare const BOT_DSH_METHODS: readonly ["workspace/list", "session/list", "session/list/page", "session/search", "session/history", "session/activity", "session/settings/get", "pending/snapshot", "session/create", "session/send", "session/stop", "personal/control", "coord/observe"];
+export declare const BOT_DSH_TIMELINE_HEADER: "x-cetus-dsh-timeline-read";
+export declare const BOT_DSH_METHODS: readonly ["workspace/list", "session/list", "session/list/page", "session/search", "session/history", "session/activity", "session/settings/get", "pending/snapshot", "session/create", "session/send", "session/stop", "personal/control", "coord/observe", "session/timeline/summary", "session/timeline/locate"];
 export type BotDshMethod = typeof BOT_DSH_METHODS[number];
 interface HostLabel {
     readonly hostId: string;
@@ -52,6 +54,10 @@ export interface BotDshOffer {
         capability: typeof BOT_DSH_OBSERVE;
         scopeDigest: string;
     };
+    readonly timeline?: {
+        capability: typeof BOT_CAP_DSH_TIMELINE_READ;
+        scopeDigest: string;
+    };
 }
 export interface BotDshChallenge {
     readonly t: "platform/bot-challenge";
@@ -68,6 +74,7 @@ export type BotDshBridgeReply = BotDshChallenge | {
     readonly t: "platform/bot-accepted";
     readonly schemaVersion: 1;
     readonly observe?: typeof BOT_DSH_OBSERVE;
+    readonly timeline?: typeof BOT_CAP_DSH_TIMELINE_READ;
 } | {
     readonly t: "platform/bot-rejected";
     readonly schemaVersion: 1;
@@ -101,7 +108,7 @@ export declare const parseBotDshGrantRequest: (v: unknown) => BotDshGrantRequest
 export declare const parseBotDshLeaseRequest: (v: unknown) => BotDshLeaseRequest | null;
 export declare function parseBotDshSignedLease(v: unknown): PlatformSigned<"bot-dsh-lease"> | null;
 export declare const parseBotDshOffer: (v: unknown) => BotDshOffer | null;
-export declare function isBotDshAccepted(v: unknown, observe: boolean): boolean;
+export declare function isBotDshAccepted(v: unknown, observe: boolean, timeline?: boolean): boolean;
 /** One exact request has one current snapshot. No event history or continuation cursor is exposed. */
 export interface DshObserveRequest {
     sessionId: string;

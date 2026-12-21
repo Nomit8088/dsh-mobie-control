@@ -388,6 +388,9 @@ export class PlatformAdmissionGate {
         return { admit: false, code: "instance/mode-blocked" };
       }
       if (this.verified?.() !== true) return { admit: false, code: "authority/unavailable" };
+      if (signed.purpose !== "bot-task-lease" && lease.policyRevision !== undefined && lease.policyRevision !== policy.policyRevision) {
+        return { admit: false, code: "permission/denied" };
+      }
       const member = policy.members.find(({ accountId }) => accountId === lease.accountId);
       const grant = policy.botHostGrants?.find(({ accountId, nodeId }) => accountId === lease.accountId && nodeId === lease.nodeId);
       if (signed.purpose === "bot-task-lease" && signed.payload.policyRevision !== policy.policyRevision) {

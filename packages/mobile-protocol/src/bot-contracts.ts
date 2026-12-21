@@ -292,6 +292,8 @@ export const BOT_ERROR_DEFINITIONS = {
   "dsh/host-offline": { retryable: true, message: "the authorized DSH host is offline or unreachable" },
   "dsh/target-changed": { retryable: false, message: "the DSH grant or target changed; select it again and request a new confirmation" },
   "dsh/result-unknown": { retryable: false, message: "DSH did not confirm the result; check the original host and session before retrying" },
+  "timeline/not-found": { retryable: false, message: "requested DSH Timeline tree was not found" },
+  "timeline/truncated": { retryable: false, message: "DSH Timeline summary was truncated and cannot be treated as complete" },
   "personal/settings-conflict": { retryable: false, message: "personal bot instructions changed since they were loaded" },
   "google/connection-conflict": { retryable: false, message: "Google connection changed since it was loaded" },
   "cli/connection-conflict": { retryable: false, message: "CLI connection changed since it was loaded" },

@@ -208,7 +208,7 @@ export declare class CoordLedger {
     get(view: CoordView, goalId: string, now: number): {
         goal: BotCoordGoal;
         items: {
-            freshness: "offline" | "current" | "stale";
+            freshness: "offline" | "stale" | "current";
             revision: number;
             updatedAt: number;
             receipt?: import("@dsh-mobile/protocol").BotDshDispatchReceipt | undefined;

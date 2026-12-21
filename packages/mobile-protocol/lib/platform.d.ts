@@ -122,6 +122,7 @@ export interface BotDshLease {
     hostPublicKey: string;
     authEpoch: BotDshAuthEpoch;
     botHostGrantEpoch: number;
+    policyRevision?: number;
     issuedAt: number;
     expiresAt: number;
 }

@@ -10,6 +10,7 @@ import { PersonalOpen } from "./personal-open.ts";
 import { TaskFileStore, type TaskFileStoreOptions } from "./task-files.ts";
 import { TaskCommands } from "./task-command.ts";
 import { TaskJournal, taskHash } from "@dsh-mobile/protocol/task-journal";
+import { randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import {
   BOT_DEFAULT_LIMITS,
@@ -44,6 +45,7 @@ import {
   type BotSigned,
   type BotTurnTerminalStatus,
   type BotTurnUsage,
+  type DshTimelineBinding,
   parseTrustState,
   trustEffectiveKeyset,
   type TrustKeyset,
@@ -58,6 +60,25 @@ import { BotGroupStore } from "./group-store.ts";
 import { BotMemoryStore } from "./memory-store.ts";
 import { BotSkillStore } from "./skill-store.ts";
 import { BotThreadStore } from "./thread-store.ts";
+import { TimelineObserver, type TimelineSummaryReader } from "./timeline-observer.ts";
+
+export interface BotDshDispatchAttemptRecord {
+  readonly taskId: string;
+  readonly attemptId: string;
+  readonly requestId: string;
+  readonly accountId: string;
+  readonly nodeId: string;
+  readonly botId: string;
+  readonly spaceId: string;
+  readonly threadId: string;
+  readonly hostId: string;
+  readonly workspaceId: string;
+  readonly sessionId: string;
+  readonly grantEpoch: number;
+  readonly switchRevision: number;
+  readonly bindingRevision: number;
+  readonly createdAt: number;
+}
 
 export const TURN_NOT_DISPATCHED_ERROR_CODE = "turn/not-dispatched";
 
@@ -435,6 +456,119 @@ export class BotLedger {
     if (row?.digest !== taskHash(text)) return null;
     return {messageId,threadId:scope.threadId,spaceId:scope.spaceId,source:"human" as const,sourceRevision:1,text};
   }
+
+  registerTimelineProjection(input: { taskId: string; attemptId: string; sourceRef: string; binding: DshTimelineBinding }): void {
+    this.#db.prepare(`INSERT INTO bot_dsh_timeline_projections(
+      task_id,attempt_id,source_ref,account_id,node_id,bot_id,space_id,thread_id,host_id,workspace_id,session_id,tree_id,grant_epoch,policy_revision,binding_revision)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(task_id,attempt_id) DO UPDATE SET source_ref=excluded.source_ref,account_id=excluded.account_id,node_id=excluded.node_id,
+      bot_id=excluded.bot_id,space_id=excluded.space_id,thread_id=excluded.thread_id,host_id=excluded.host_id,workspace_id=excluded.workspace_id,
+      session_id=excluded.session_id,tree_id=excluded.tree_id,grant_epoch=excluded.grant_epoch,policy_revision=excluded.policy_revision,
+      binding_revision=excluded.binding_revision`).run(
+      input.taskId, input.attemptId, input.sourceRef, input.binding.accountId, input.binding.nodeId, input.binding.botId,
+      input.binding.spaceId, input.binding.threadId, input.binding.hostId, input.binding.workspaceId, input.binding.sessionId,
+      input.binding.treeId, input.binding.grantEpoch, input.binding.policyRevision, input.binding.bindingRevision);
+  }
+
+  isTimelineProjectionRegistered(input: { taskId: string; attemptId: string; sourceRef: string; binding: DshTimelineBinding }): boolean {
+    return !!this.#db.prepare(`SELECT 1 FROM bot_dsh_timeline_projections WHERE task_id=? AND attempt_id=? AND source_ref=?
+      AND account_id=? AND node_id=? AND bot_id=? AND space_id=? AND thread_id=? AND host_id=? AND workspace_id=? AND session_id=? AND tree_id=?
+      AND grant_epoch=? AND policy_revision=? AND binding_revision=?`).get(
+      input.taskId, input.attemptId, input.sourceRef, input.binding.accountId, input.binding.nodeId, input.binding.botId,
+      input.binding.spaceId, input.binding.threadId, input.binding.hostId, input.binding.workspaceId, input.binding.sessionId,
+      input.binding.treeId, input.binding.grantEpoch, input.binding.policyRevision, input.binding.bindingRevision);
+  }
+
+  recordDshDispatchAttempt(input: Omit<BotDshDispatchAttemptRecord, "taskId" | "attemptId" | "bindingRevision" | "createdAt"> & { createdAt?: number }): BotDshDispatchAttemptRecord {
+    const createdAt = input.createdAt ?? Date.now();
+    const attemptId = `att_${randomBytes(16).toString("hex")}`;
+    this.#db.exec("BEGIN IMMEDIATE");
+    try {
+      const existing = this.#db.prepare(`SELECT task_id, MAX(binding_revision) AS max_rev FROM bot_dsh_dispatch_attempts
+        WHERE account_id=? AND node_id=? AND bot_id=? AND space_id=? AND thread_id=? AND host_id=? AND session_id=?
+        GROUP BY task_id ORDER BY MAX(created_at) DESC LIMIT 1`).get(
+        input.accountId, input.nodeId, input.botId, input.spaceId, input.threadId, input.hostId, input.sessionId,
+      ) as { task_id: string; max_rev: number } | undefined;
+      const taskId = existing?.task_id ?? `task_${randomBytes(16).toString("hex")}`;
+      const bindingRevision = (existing?.max_rev ?? 0) + 1;
+      this.#db.prepare(`INSERT INTO bot_dsh_dispatch_attempts(
+        attempt_id,task_id,request_id,account_id,node_id,bot_id,space_id,thread_id,host_id,workspace_id,session_id,grant_epoch,switch_revision,binding_revision,created_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+        attemptId, taskId, input.requestId, input.accountId, input.nodeId, input.botId, input.spaceId, input.threadId,
+        input.hostId, input.workspaceId, input.sessionId, input.grantEpoch, input.switchRevision, bindingRevision, createdAt,
+      );
+      this.#db.exec("COMMIT");
+      return { ...input, taskId, attemptId, bindingRevision, createdAt };
+    } catch (error) {
+      this.#db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  getLatestDshDispatchAttempt(scope: {
+    accountId: string; nodeId: string; botId: string; spaceId: string; threadId: string; hostId: string; sessionId: string;
+  }): BotDshDispatchAttemptRecord | null {
+    const raw = this.#db.prepare(`SELECT attempt_id,task_id,request_id,account_id,node_id,bot_id,space_id,thread_id,host_id,workspace_id,session_id,grant_epoch,switch_revision,binding_revision,created_at
+      FROM bot_dsh_dispatch_attempts
+      WHERE account_id=? AND node_id=? AND bot_id=? AND space_id=? AND thread_id=? AND host_id=? AND session_id=?
+      ORDER BY binding_revision DESC, created_at DESC LIMIT 1`).get(
+      scope.accountId, scope.nodeId, scope.botId, scope.spaceId, scope.threadId, scope.hostId, scope.sessionId,
+    ) as Record<string, unknown> | undefined;
+    if (!raw) return null;
+    return {
+      taskId: String(raw.task_id),
+      attemptId: String(raw.attempt_id),
+      requestId: String(raw.request_id),
+      accountId: String(raw.account_id),
+      nodeId: String(raw.node_id),
+      botId: String(raw.bot_id),
+      spaceId: String(raw.space_id),
+      threadId: String(raw.thread_id),
+      hostId: String(raw.host_id),
+      workspaceId: String(raw.workspace_id),
+      sessionId: String(raw.session_id),
+      grantEpoch: Number(raw.grant_epoch),
+      switchRevision: Number(raw.switch_revision),
+      bindingRevision: Number(raw.binding_revision),
+      createdAt: Number(raw.created_at),
+    };
+  }
+
+  findTimelineProjectionForAttempt(input: {
+    taskId: string; attemptId: string; accountId: string; nodeId: string; botId: string; spaceId: string; threadId: string; hostId: string; sessionId: string;
+  }): { taskId: string; attemptId: string; sourceRef: string; binding: DshTimelineBinding } | null {
+    const raw = this.#db.prepare(`SELECT task_id,attempt_id,source_ref,account_id,node_id,bot_id,space_id,thread_id,host_id,workspace_id,session_id,tree_id,grant_epoch,policy_revision,binding_revision
+      FROM bot_dsh_timeline_projections
+      WHERE task_id=? AND attempt_id=? AND account_id=? AND node_id=? AND bot_id=? AND space_id=? AND thread_id=? AND host_id=? AND session_id=?`).get(
+      input.taskId, input.attemptId, input.accountId, input.nodeId, input.botId, input.spaceId, input.threadId, input.hostId, input.sessionId,
+    ) as Record<string, unknown> | undefined;
+    if (!raw) return null;
+    return {
+      taskId: String(raw.task_id),
+      attemptId: String(raw.attempt_id),
+      sourceRef: String(raw.source_ref),
+      binding: {
+        accountId: String(raw.account_id),
+        nodeId: String(raw.node_id),
+        botId: String(raw.bot_id),
+        spaceId: String(raw.space_id),
+        threadId: String(raw.thread_id),
+        hostId: String(raw.host_id),
+        workspaceId: String(raw.workspace_id),
+        sessionId: String(raw.session_id),
+        treeId: String(raw.tree_id),
+        grantEpoch: Number(raw.grant_epoch),
+        policyRevision: Number(raw.policy_revision),
+        bindingRevision: Number(raw.binding_revision),
+      },
+    };
+  }
+
+  createTimelineObserver(reader: TimelineSummaryReader, now?: () => number): TimelineObserver {
+    return new TimelineObserver(this.#db, reader, now, {
+      isRegistered: input => this.isTimelineProjectionRegistered(input),
+    });
+  }
   readonly skills: BotSkillStore;
   #spaces?: BotSpaceStore;
   #spaceMemory?: BotSpaceMemory;
@@ -499,6 +633,32 @@ export class BotLedger {
     this.skills = new BotSkillStore(this.#db);
     this.#db.exec(`
       CREATE TABLE IF NOT EXISTS task_inputs (source_key TEXT PRIMARY KEY, digest TEXT NOT NULL) STRICT;
+      CREATE TABLE IF NOT EXISTS bot_dsh_timeline_projections (
+        task_id TEXT NOT NULL, attempt_id TEXT NOT NULL, source_ref TEXT NOT NULL,
+        account_id TEXT NOT NULL, node_id TEXT NOT NULL, bot_id TEXT NOT NULL, space_id TEXT NOT NULL, thread_id TEXT NOT NULL,
+        host_id TEXT NOT NULL, workspace_id TEXT NOT NULL, session_id TEXT NOT NULL, tree_id TEXT NOT NULL,
+        grant_epoch INTEGER NOT NULL, policy_revision INTEGER NOT NULL, binding_revision INTEGER NOT NULL,
+        PRIMARY KEY(task_id, attempt_id)
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS bot_dsh_dispatch_attempts (
+        attempt_id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        node_id TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        space_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        host_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        grant_epoch INTEGER NOT NULL,
+        switch_revision INTEGER NOT NULL,
+        binding_revision INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS bot_dsh_dispatch_attempts_scope
+        ON bot_dsh_dispatch_attempts(account_id, node_id, bot_id, space_id, thread_id, host_id, session_id, binding_revision DESC, created_at DESC);
       CREATE TABLE IF NOT EXISTS node_trust_state (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         signed_policy_json TEXT,

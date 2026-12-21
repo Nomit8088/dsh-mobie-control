@@ -21,9 +21,11 @@
 - [兼容与依赖](shared/compatibility.md)覆盖升级要求和可选能力。
 - [宿主实现事实](shared/implementation-facts.md)覆盖 Bridge 依赖的带版本 DSH 行为。
 - [Bot–Bridge–DSH 接入规范](shared/bot-bridge-extension.md)是新增 DSH 能力暴露给 Bot 的统一接入流程、权限、兼容和验收入口。
+- [Bot 任务进度与 DSH Timeline 规范](shared/timeline-progress.md)定义时间线事实来源、进度口径、ETA、权限、新鲜度和统一只读摘要方向。
 - [能力基线审计](shared/bot-bridge-baseline.md)记录当前协议、实现、授权、测试和生命周期语义。
 - [冲突与过时项清单](shared/bot-bridge-conflicts.md)记录本轮扫描发现的历史残留、口径冲突和处理建议。
 - [功能现状与环境依赖](shared/feature-matrix.md)记录当前实现与部署/环境前提。
+- [A2A 实现与调度台账](shared/a2a-implementation-ledger.md)区分 root 直改、本地验证、worker 调度证据和真实环境验收状态。
 
 ## 本机开发环境
 
@@ -31,9 +33,11 @@
 
 ## 设计规划
 
+- [Gateway 升级中心管理 App、Bridge 与 Bot Runtime](开发设计/Gateway升级中心管理App-Bridge-BotRuntime.md)记录升级编排、双因子离线签名信任、宿主机独立升级代理、状态机、Gateway 存储治理及 P1～P3 分期实施计划（Gateway 自身不纳入自动升级）。
 - [会话自动发布 App 到 Gateway](开发设计/会话自动发布%20App%20到%20Gateway.md)记录已实现的 App 会话自动发布流程、独立服务凭据、接口边界和验收条件。
-- [Cetus Bot 聊天体验升级与个人总协调者开发设计](开发设计/Cetus-Bot-聊天体验升级与个人总协调者.md)覆盖私聊排版、分层调度、任务跟进和话题生命周期，按 P1～P6 分期验收。本文描述目标设计。
-- [Cetus 多端智能调度与资源管理体系](开发设计/Cetus多端智能调度与资源管理/00-总体架构与产品设计.md)涵盖 Gateway 技能与环境管理、Bot 调度 DSH、离线恢复、交付物和知识隔离。参阅[当前进度](开发设计/Cetus多端智能调度与资源管理/10-实施计划与验收方案.md#当前进度)和[现场验收清单](开发设计/Cetus多端智能调度与资源管理/10-实施计划与验收方案.md#验收check_list)。已实现范围见[现状表](shared/feature-matrix.md)。
+ - [Cetus Bot 聊天体验升级与个人总协调者开发设计](开发设计/Cetus-Bot-聊天体验升级与个人总协调者.md)覆盖私聊排版、分层调度、任务跟进和话题生命周期，按 P1～P6 分期验收。本文描述目标设计。
+ - [Cetus Bot–DSH A2A 闭环设计](开发设计/Cetus-Bot-DSH-A2A闭环设计.md)覆盖个人 Bot、DSH 调度、Timeline 观察、人工介入、证据结算和内部 A2A 闭环。本文不修改 DSH 源码，标准 A2A facade 作为后续阶段。
+ - [Cetus 多端智能调度与资源管理体系](开发设计/Cetus多端智能调度与资源管理/00-总体架构与产品设计.md)涵盖 Gateway 技能与环境管理、Bot 调度 DSH、离线恢复、交付物和知识隔离。参阅[当前进度](开发设计/Cetus多端智能调度与资源管理/10-实施计划与验收方案.md#当前进度)和[现场验收清单](开发设计/Cetus多端智能调度与资源管理/10-实施计划与验收方案.md#验收check_list)。已实现范围见[现状表](shared/feature-matrix.md)。
 - [独立 Bot 架构与权限设计](bot/architecture.md)记录独立 Bot 运行时（`packages/bot-runtime`）、三轨正交权限模型、P0 架构决策（ADR-1 至 ADR-8）、M0–M4 落地记录、M4.5 个人 Bot 自建和应用连接器设计。
 - [Mac mini Admin 专属 Bot 电脑控制设计](bot/mac-computer.md)记录 M0 实测结论，以及面向 Admin 独占的 Mac mini 本机配置感知、审批制本机命令、虚拟副屏 Computer Use 与 Tailnet P2P 实时观看/接管架构（ADR-C1 至 ADR-C7 与 M1–M4 实施计划）。
 

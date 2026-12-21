@@ -16,6 +16,8 @@ export type BotNodeProofRequest = {
     bodyDigest: string;
     purpose: BotNodeProofPurpose;
 };
+/** Timeline read is a strict projection of the existing DSH dispatch grant. It never enables writes, files or queue access. */
+export declare function projectBotDshTimelineRead(accountEnabled: boolean, dshDispatch: boolean, nodeSupportsDshDispatch: boolean): boolean;
 export declare function botUtcDayKey(ms: number): string;
 export interface AccountBotPolicySettings {
     readonly nodeId: string;

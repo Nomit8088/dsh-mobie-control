@@ -54,6 +54,7 @@ export * from "./environment-setup.ts";
 export * from "./bot-tasks.ts";
 export * from "./bot-route.ts";
 export * from "./bot-coord.ts";
+export * from "./bot-dsh-timeline.ts";
 export * from "./bot-spaces.ts";
 export * from "./bot-knowledge.ts";
 export * from "./task-wire.ts";

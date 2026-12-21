@@ -40,6 +40,7 @@
     "docs:check": "node tools/docs/check-links.mjs",
     "test:docs": "node --test tools/docs/*.test.mjs",
     "preflight:bridge": "node tools/bridge-platform-preflight.mjs",
+    "probe:a2a-real": "node tools/a2a-real-probe.mjs",
     "deploy:v3": "node tools/bridge-v3-deploy.mjs",
     "deploy:v3:apply": "node tools/bridge-v3-deploy.mjs --yes"
   },

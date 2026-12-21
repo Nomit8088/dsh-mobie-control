@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Timeline observer 与 DSH dialer 现在只接受已登记的 session/tree projection 坐标，严格核对 task、attempt、sourceRef、binding、summary session/tree，失败保持 `unknown` 或 `revoked`，不自动重发写请求。Timeline capability scope 绑定 lease、Bot/space/thread、host grant、auth epoch 和 Gateway policy revision。
+- 生产 Runtime 默认把 `BotLedger` 的 Timeline projection registry 接入 DSH dispatch。集成方在创建或恢复 task attempt 时调用 `registerTimelineProjection`，读取路径按完整 binding 坐标查询，仍可注入更严格的外部 verifier。
+
 - 修复 P2 dynamic 回合丢失已授权 Computer、专属 Mac Chrome、浏览器截图和下载工具的问题。动态投影现在按用户明确的桌面或浏览器动作保留对应工具，同时继续排除 DSH 工作区、会话和进度查询的 Computer 工具。
 
 - 补充 [Bot–Bridge–DSH 接入规范](../../docs/shared/bot-bridge-extension.md)，统一 DSH 工具装配、Computer 边界、确认、降级和结果未知处理要求。

@@ -1,5 +1,13 @@
 # Bridge 业务与 APK 更新协议
 
+## Bot DSH Timeline 只读能力（P1）
+
+共享协议已定义可选 capability `bot/v1/dsh-timeline-read` 和 Bot Bridge 只读方法 `session/timeline/summary`。请求必须同时携带稳定的 `taskId`、独立的 `attemptId`、`sourceRef` 和完整 DSH binding。Bridge 只在当前连接完成该 capability 的 offer/accepted 协商、scope digest 与 lease/auth epoch/policy 一致、workspace registry 能确认 session owner，并且 Runtime/Bridge 提供可信 projection 登记时放行。缺少任一权威来源都 fail-closed。
+
+`weightedProgress` 使用 0 到 10000 的整数基点表示，避免浮点数在严格 wire snapshot 中产生歧义。`truncated` 摘要不得携带 `weightedProgress` 或 `snapshotDigest`。`snapshotDigest` 只标识项目侧 canonical 快照，不表示 DSH Timeline revision。`coord` 的 `revision`、`lastSeq` 和 `freshness` 不能替代它。
+
+该能力只读，不开放 Timeline 编辑、暂停、继续、审批回答、提问回答或任意宿主 RPC。旧 Bridge 或旧 Runtime 缺少 capability 时，继续使用现有 `bot_dsh_read` 和工作台入口，并明确提示 Timeline 摘要不可用。第一期的 `taskId`、`attemptId`、`sourceRef` 只代表 Runtime 已登记的 session/tree projection 坐标，不宣称它们是独立 DSH ledger 任务。未登记坐标、跨 task/attempt/session/tree 拼接和错误 sourceRef 均拒绝。结果未知时只能按原 task、attempt、session 和 request 坐标查证，不得自动重发写操作。
+
 ## 任务话题与跨话题只读查询
 
 个人 Bot 双方在 `bot/v1/threads`、`bot/v1/dsh-dispatch` 和 `bot/v1/coord-view` 之上协商 `bot/v1/coord-topics`。必须同时有 accepted 上下文的 `threadsSummary`、`dshDispatch: true`、`coordView: true` 和 `coordTopics: true`。仅回显能力名时不发送扩展请求。账号、Bot、节点和许可空间由服务端确定。

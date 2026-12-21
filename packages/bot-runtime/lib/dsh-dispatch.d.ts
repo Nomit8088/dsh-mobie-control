@@ -1,7 +1,7 @@
-import { type DshObserveRecord, type PersonalHostRequest, type PersonalHostReply, type BotDshConnectionRequest, type BotDshConnectionView, type BotDshDispatchReceipt, type BotDshHostSummary, type BotDshLeaseRequest, type BotTaskMethod, type PlatformSigned } from "@dsh-mobile/protocol";
+import { type DshObserveRecord, type PersonalHostRequest, type PersonalHostReply, type BotDshConnectionRequest, type BotDshConnectionView, type BotDshDispatchReceipt, type BotDshHostSummary, type BotDshLeaseRequest, type BotTaskMethod, type PlatformSigned, type DshTimelineBinding, type DshTimelineObservation } from "@dsh-mobile/protocol";
 import { type BotAdmissionController, type BotSessionActor, type Ed25519KeyPair } from "./admission.ts";
 import type { DshDialer } from "./dsh-transport.ts";
-import type { BotLedger } from "./ledger.ts";
+import type { BotDshDispatchAttemptRecord, BotLedger } from "./ledger.ts";
 import type { BotPlatformSync } from "./platform-sync.ts";
 import { type TaskAction, type TaskCandidate, type TaskFilter, type TaskScope } from "./task-context.ts";
 /** Keep snippets textual and bounded. Remove common secret formats before truncating. */
@@ -17,6 +17,10 @@ export type DshReadRequest = {
     workspaceId?: string;
 } | {
     action: "get_session_summary";
+    hostId: string;
+    sessionId: string;
+} | {
+    action: "get_timeline_summary";
     hostId: string;
     sessionId: string;
 };
@@ -37,6 +41,15 @@ export type DshWriteRequest = {
     hostId: string;
     sessionId: string;
 };
+export interface DshTimelineReadRequest {
+    readonly hostId: string;
+    readonly grantEpoch: number;
+    readonly switchRevision: number;
+    readonly taskId: string;
+    readonly attemptId: string;
+    readonly sourceRef: string;
+    readonly binding: DshTimelineBinding;
+}
 export interface DshPreparedTarget {
     readonly host: BotDshHostSummary;
     readonly switchRevision: number;
@@ -68,6 +81,8 @@ export declare class BotDshDispatch {
         taskActions?: readonly TaskAction[];
         /** Runs after every enforcePolicy() (policy apply, login revocation, DSH switch toggle). Errors are ignored. */
         onEnforcePolicy?: () => void;
+        /** Authoritative Runtime ledger projection. Missing authority denies Timeline reads. */
+        timelineProjection?: (session: BotSessionActor, request: DshTimelineReadRequest) => boolean;
     });
     discoverTasks(session: BotSessionActor, scope: TaskScope, filter: TaskFilter, authorize: () => void, parentSignal?: AbortSignal): Promise<{
         hostId: string;
@@ -138,6 +153,29 @@ export declare class BotDshDispatch {
         sessionId: string;
         requestId: string;
     }, signal: AbortSignal, allowed?: ReadonlySet<string>): Promise<DshObserveRecord | null>;
+    readTimelineSummary(session: BotSessionActor, request: DshTimelineReadRequest, signal: AbortSignal): Promise<DshTimelineObservation>;
+    /**
+     * Persist a real, independent `taskId` + `attemptId` for an accepted Bot DSH dispatch.
+     * Never fabricates a space, thread, workspace or session coordinate.
+     */
+    recordDispatchAttempt(session: BotSessionActor, target: DshPreparedTarget, sessionId: string, requestId: string): BotDshDispatchAttemptRecord | null;
+    /**
+     * Discover the host session's real active Timeline tree via Bridge `session/timeline/locate`
+     * and atomically register the verified projection in BotLedger. Fails closed if the Gateway
+     * lease omits `policyRevision`, the Bridge rejects the capability/binding, or the session has
+     * no active Timeline tree.
+     */
+    locateAndRegisterTimelineProjection(session: BotSessionActor, attempt: BotDshDispatchAttemptRecord, signal: AbortSignal, allowed?: ReadonlySet<string>): Promise<{
+        taskId: string;
+        attemptId: string;
+        sourceRef: string;
+        binding: DshTimelineBinding;
+    }>;
+    /**
+     * Read the real DSH Timeline summary for a session previously bound by a real Bot dispatch in this
+     * authenticated scope. Never fabricates taskId, attemptId, treeId, or projection records.
+     */
+    observeSessionTimeline(session: BotSessionActor, hostId: string, sessionId: string, signal: AbortSignal, allowed?: ReadonlySet<string>): Promise<DshTimelineObservation>;
     read(session: BotSessionActor, request: DshReadRequest, signal: AbortSignal, allowed?: ReadonlySet<string>, internal?: boolean): Promise<unknown>;
     private workspaces;
     private pending;

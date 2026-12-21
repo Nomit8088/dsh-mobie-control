@@ -73,7 +73,7 @@ export interface BotDshHostGrant {
 }
 export interface BotDshLease {
   schemaVersion: 1; leaseId: string; accountId: string; nodeId: string; nodeKeyFingerprint: string;
-  hostId: string; hostPublicKey: string; authEpoch: BotDshAuthEpoch; botHostGrantEpoch: number;
+  hostId: string; hostPublicKey: string; authEpoch: BotDshAuthEpoch; botHostGrantEpoch: number; policyRevision?: number;
   issuedAt: number; expiresAt: number;
 }
 export interface PlatformSubjectEpoch extends PlatformSubject {
@@ -251,7 +251,9 @@ const botDshGrant: Check = v => platformExact(v, { accountId: account, nodeId: i
   nodeKeyFingerprint: fingerprint, grantEpoch: positive, authEpoch: botDshEpoch });
 const botDshLease: Check = v => platformExact(v, { schemaVersion: literal(1), leaseId: lease, accountId: account, hostId: host,
   nodeId: isBotNodeId, nodeKeyFingerprint: fingerprint, hostPublicKey: publicKey, authEpoch: botDshEpoch,
-  botHostGrantEpoch: positive, issuedAt: platformInteger, expiresAt: platformInteger }) && lifetime(v, BOT_DSH_LEASE_MAX_MS);
+  botHostGrantEpoch: positive,
+  ...(record(v) && Object.hasOwn(v, 'policyRevision') ? { policyRevision: positive } : {}),
+  issuedAt: platformInteger, expiresAt: platformInteger }) && lifetime(v, BOT_DSH_LEASE_MAX_MS);
 const policy: Check = v => platformExact(v, { schemaVersion: literal(1), hostId: host, policyRevision: positive, mode,
   ...(record(v) && Object.hasOwn(v, 'fixedOwnerDomainId') ? { fixedOwnerDomainId: fingerprint } : {}),
   ...(record(v) && Object.hasOwn(v, 'botHostGrants') ? { botHostGrants: array<BotDshHostGrant>(botDshGrant, g => g.nodeId, PLATFORM_MAX_GRANTS) } : {}),

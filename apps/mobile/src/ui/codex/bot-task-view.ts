@@ -22,6 +22,8 @@ import type {
   BotTaskLocalDraftStatus,
   BotTasksSessionState,
 } from "../../store/bot-tasks.ts";
+import { botDshTimelineCard, type BotDshTimelineCard } from "../../store/bot-dsh-timeline.ts";
+import type { DshHumanInteraction, DshTimelineSummary } from "@dsh-mobile/protocol";
 
 export type BotTaskTone = "online" | "warn" | "danger" | "muted" | "neutral";
 
@@ -87,6 +89,11 @@ export function describeBotTaskState(state: BotTaskBusinessState, latest?: BotTa
     case "expired":
       return { label: "授权已过期", tone: "muted", active: false, accessibilityLabel: "任务状态：授权已过期" };
   }
+}
+
+/** Timeline-aware task-center detail projection. It keeps host facts separate from command state. */
+export function botTaskTimelineView(summary: DshTimelineSummary, interactions: readonly DshHumanInteraction[] = []): BotDshTimelineCard {
+  return botDshTimelineCard(summary, interactions);
 }
 
 export function describeCommandPhase(phase: BotTaskCommandPhase): { label: string; tone: BotTaskTone } {

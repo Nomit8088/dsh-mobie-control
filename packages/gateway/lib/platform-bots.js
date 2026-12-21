@@ -21,6 +21,10 @@ function normalizeAccountPermissions(perms, allowComputer) {
         ...(perms.multiUserGroups === true ? { multiUserGroups: true } : {}),
     };
 }
+/** Timeline read is a strict projection of the existing DSH dispatch grant. It never enables writes, files or queue access. */
+export function projectBotDshTimelineRead(accountEnabled, dshDispatch, nodeSupportsDshDispatch) {
+    return accountEnabled === true && dshDispatch === true && nodeSupportsDshDispatch === true;
+}
 export function botUtcDayKey(ms) {
     return new Date(ms).toISOString().slice(0, 10);
 }

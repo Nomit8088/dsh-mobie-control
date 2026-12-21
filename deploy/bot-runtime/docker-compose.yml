@@ -23,6 +23,8 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     env_file:
       - ${BOT_ENV_FILE:-.env}
     environment:

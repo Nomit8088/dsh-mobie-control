@@ -168,3 +168,4 @@ Runtime 先识别意图，再根据当前策略、Bot 开关、主机授权、�
 - Bridge 入口：[bridge.ts](../../packages/dsh-mobile-bridge/src/bridge.ts)、[bot-dsh-transport.ts](../../packages/dsh-mobile-bridge/src/bot-dsh-transport.ts)。
 - Runtime 入口：[dsh-dispatch.ts](../../packages/bot-runtime/src/dsh-dispatch.ts)、[dsh-dispatch capability](../../packages/bot-runtime/src/capabilities/dsh-dispatch.ts)、[action-tools.ts](../../packages/bot-runtime/src/engine/action-tools.ts)、[mastra-engine.ts](../../packages/bot-runtime/src/engine/mastra-engine.ts)。
 - 现状与兼容：[系统架构](architecture.md)、[业务协议](protocol.md)、[兼容规则](compatibility.md)、[安全模型](security.md)、[功能现状](feature-matrix.md)。
+- 任务进度查询必须遵循[Bot 任务进度与 DSH Timeline 规范](timeline-progress.md)。`coord-view` 的 Runtime 协调状态不能替代 DSH Timeline 的任务树，ETA、修订和 watch 只能在宿主提供真实来源后加入协议。

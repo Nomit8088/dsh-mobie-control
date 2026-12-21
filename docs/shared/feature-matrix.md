@@ -105,6 +105,7 @@ P4～P8 已合入，见[当前进度](../开发设计/Cetus多端智能调度与
 | Android 交互反馈 | 工作台待处理折叠和排序、聊天进度与摘要、转轮标记、面板拖动和文件预览转场已接入。已验证 Android JS 导出、原生模块调试单测与 ARM64 Debug 构建。键盘跟随、预测返回、触感、读屏与流畅度待真机验收。[界面规范](../app/ui-style.md) · [设备回归](../app/development.md#验证范围) |
 | Android 首页与会话窗口 | 曾连接电脑的有效登录可直接进入首页，连接恢复与前台探活异步/事件驱动执行。首页按工作区层级树查看在线及本机加密缓存会话、待处理事项和会话搜索，并提供跨电脑「全局收件箱」前台按需聚合待审批/待回答卡片与运行中会话一键直达。离线缓存会话支持向本机加密离线待发队列写入、编辑和删除消息，恢复实时连接后在输入区上方以确认条显式人工确认发送（严禁自动重放）。会话时间线提供富 Markdown、行内折叠工具、命令结果、实时思考、「记录转轮」与悬浮定位钮，顶栏使用带状态环的助手头像，输入区提供模型、思考强度、权限预设、拍照、相册、文件、`@` 引用、`/` 命令与技能，以及排队和介入。组件统一定型为 `ui/codex` 风格。[App 使用](../app/usage.md#实例会话与文件托管首页) |
 | [工作台会话协作](../app/usage.md#任务进度和会话活动) | 已接入加权任务进度、分层报告图与子报告、讨论及控制请求、会话详情中的 Agent Team、独立子代理会话和任务输出页。新接口限独占实例所有者。真实 DSH 与 Android 联调待验收，重点核对旧端降级、权限撤销、暂停生效、团队模式读回、子代理唤醒、回执丢失及窄屏图表。 |
+| Bot 任务进度事实来源 | 当前工作台 `session/timeline/get` 和独立 `session/timeline/summary` 可读 DSH Timeline 树、层级、状态、`done`、权重、讨论和报告。`bot/v1/coord-view` 只表示 Runtime 协调账本，当前没有通过 Bridge 暴露 Timeline revision、宿主 ETA、`timeline_pull`、watch 或事件游标。summary handler 已 fail-closed 要求 Timeline capability、lease/policy scope digest、workspace owner 和可信 projection verifier。缺少真实 verifier 时保持拒绝，整体保持 `review-required`。详见[时间线进度规范](timeline-progress.md)。 |
 | Android 会话面板、压缩与回合 diff | 外观支持独立开关，关闭时入口移至右上角会话详情。顶部卡片显示时间线或原计划与待办，以及会话活动。`/compact` 使用独立长操作时限，回合文件变更使用 `workspace/changes` 和原生快照；协商 `workspace/git-diff` / `workspace/tree` 后在会话详情开放工作区累计 Git Diff（复用 `TurnDiffModal` 高亮、横屏与行引用）及只读文件树与代码预览（复用 `DeliverablePreviewModal`）。具备宿主能力时支持从已验证回合结束事件分叉。[App 使用](../app/usage.md#实例会话与文件托管首页) |
 | Android 手机横屏 | 支持隐藏顶部状态栏、电脑侧栏收起、紧凑聊天和右侧详情、Bots 顶部置顶区，以及设置首页的响应式入口布局。目标设备上的正反横屏、刘海和系统导航样式、软键盘与横屏可读高度待验。[手机横屏](../app/usage.md#手机横屏) |
 | Android 设置、账号与电脑管理 | 首页侧栏提供账号、NAS 文件、本机助手、电脑管理和设置。支持 App 内改显示名称与改密并安全退役会话；电脑别名与图标偏好保存在本机；设置涵盖通知与后台、手机能力与授权、外观与显示（会话头像可选与 Bot 共用的13 款 Q 版预设或相册图片，支持自定义名称）、关于与更新。[App 使用](../app/usage.md#侧栏账号与电脑管理) |
@@ -242,4 +243,14 @@ R2 已在[隔离夹具](implementation-facts.md#环境初始化验证边界)实�
 
 隔离回环已核对原命令只读查询、索引错序和宿主事件前缀。macOS 临时进程验证显式继承的文件描述符在改名后仍可写。挂起认领与持续隔离证明只验证了账本判定，Windows 和完整原生监督仍待现场验证。
 
-M1 仍需核实安装版 DSH 实际加载产物、签名 APK 真机操作、本人授权与审批、Mac 和 Windows 双机目录别名与外部竞争、真实 Tailnet 断线、撤权、冷会话重开及后代终止证据。另需验证目标文件系统锁、物理断电恢复和附件真实输入读取。M1～M3、E01～E11 均未据此签收。
+M1 仍需核实本机 Mac DSH 在当前安全门禁下的 summary、签名 APK 真机操作、本人授权与审批、Windows 宿主目录别名与外部竞争、真实 Tailnet 断线、撤权、冷会话重开及后代终止证据。本机 Mac DSH `0.3.0-rc.4` 已通过 `pnpm preflight:bridge`，该结果只证明配置和实际加载产物可用，不等于 R1 完成。另需验证目标文件系统锁、物理断电恢复和附件真实输入读取。M1～M3、E01～E11 均未据此签收。
+
+## Bot–Bridge–DSH A2A Timeline 闭环第一期（本工作树）
+
+P1～P5 已在当前工作树实现并通过对应的本地构建、类型检查和聚焦回归。共享协议新增 `bot/v1/dsh-timeline-read`、`session/timeline/summary`、task/attempt binding、Timeline observation、evidence、human interaction 和 finalization。Bridge 复用宿主 `timeline.stateOf(agent.session).view` 并计算完整快照 digest。Runtime 的 observer 只接受已登记 projection 坐标，观察失败保持 `unknown`，完成必须同时具备 Timeline、投递、执行、交付和 finalization 证据。App 任务卡显示阶段、阻塞、新鲜度、人工介入和未验证项。Gateway lease 现在携带 `policyRevision`，Timeline scope 绑定 lease、auth epoch、Bot/space/thread、host grant 和 policy。当前仍为 `review-required`，因为真实 Runtime ledger projection verifier、真实 Tailnet、安装版 DSH 和设备证据尚未具备。retired leaf、canonical weighted progress 和 finalization evidence 防伪缺口已修复，不能把本机在线成功样本扩展为通用闭环通过。
+
+本地合成回环 `packages/bot-runtime/test/a2a-loopback.test.mjs` 已通过，Runtime observer 另有可停止的后台 watch 回归，变化只按 snapshot digest 或 freshness 通知。`pnpm verify` 的协议、Bridge、App、Runtime 和 Gateway 大部分测试通过。Gateway 仍有 5 个 Chromium 用例因本机缺少 Playwright headless shell 失败，3 个 APK signing 用例因缺少 Android `apksigner` 跳过。真实 Tailnet、安装版 DSH、Mac/Windows 双机、签名 APK 和 Android 真机尚未验收，因此本节不能标记为真实环境完成。
+
+P7 的逐项证据入口见[真实环境验收清单](a2a-real-acceptance.md)。当前每一项均为 `未执行` 或环境阻塞，不能用本地回环替代。
+
+评审指出的 capability offer/accepted、scope digest、workspace owner、retired leaf 进度口径和 finalization evidence 防伪缺口已修复，并通过新增聚焦回归。Bridge 对缺少 capability、错误 digest、旧 policy、缺少 workspace registry 或未注入可信 binding verifier 的请求 fail-closed。真实 Gateway、Bridge 和 Bot 的历史只读在线检查仍作为单样本记录，不能代表当前安全门禁已在真实部署重跑。主动撤权、审批/提问和 Android 真机链路仍未完成。

@@ -54,6 +54,7 @@ export * from "./environment-setup.js";
 export * from "./bot-tasks.js";
 export * from "./bot-route.js";
 export * from "./bot-coord.js";
+export * from "./bot-dsh-timeline.js";
 export * from "./bot-spaces.js";
 export * from "./bot-knowledge.js";
 export * from "./task-wire.js";

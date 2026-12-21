@@ -1,4 +1,4 @@
-import { type SessionActivitySendValue, type SessionTimelineValue } from "@dsh-mobile/protocol";
+import { type SessionActivitySendValue, type SessionTimelineValue, type DshTimelineLocateBinding, type DshTimelineLocateReply, type DshTimelineSummary } from "@dsh-mobile/protocol";
 import type { ActivityService } from "./activity.ts";
 import type { SessionControllerLike } from "./sessions.ts";
 export declare const collaborationMethods: readonly ["session/timeline/get", "session/timeline/update", "session/team/get", "session/team/update", "session/activity/send"];
@@ -7,6 +7,7 @@ interface RequestScope {
     archived(id: string): boolean;
     accountId: string;
     signal: AbortSignal;
+    verifyTimelineBinding?: (binding: Record<string, unknown>) => void;
 }
 export declare class CollaborationService {
     private readonly controller;
@@ -16,6 +17,17 @@ export declare class CollaborationService {
     private readonly writes;
     constructor(controller: SessionControllerLike, get: (name: string) => unknown, activity: ActivityService, maxBytes?: number);
     supports(method: string): boolean;
+    readTimelineSummary(args: {
+        sessionId: string;
+        taskId: string;
+        attemptId: string;
+        treeId: string;
+        binding?: unknown;
+    }, scope: RequestScope): Promise<DshTimelineSummary>;
+    locateTimeline(args: {
+        sessionId: string;
+        binding: DshTimelineLocateBinding;
+    }, scope: RequestScope): Promise<DshTimelineLocateReply>;
     private once;
     request(method: string, args: Record<string, unknown>, scope: RequestScope): Promise<SessionActivitySendValue | SessionTimelineValue | {
         sessionId: string;

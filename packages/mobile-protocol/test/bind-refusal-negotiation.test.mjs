@@ -10,7 +10,7 @@ const authority = newKey(), host = newKey(), issuer = 'platform-fixture';
 const accountId = `acc_${'A'.repeat(22)}`, hostId = `h_${host.kid.slice(0, 32)}`, nodeId = `bn_${'b'.repeat(32)}`;
 const target = { tailnetEndpoint: `wss://host.test.ts.net:8123${p.BOT_TASK_PATH}`, tlsSpkiSha256B64: 'A'.repeat(43), policyRevision: 3 };
 const directory = { ...target, schemaVersion: 1, accountId, hostId, nodeId, nodeKeyFingerprint: 'b'.repeat(64),
-  hostPublicKey: host.publicKey, authEpoch: { account: 1, host: 2, membership: 3, node: 4 }, botHostGrantEpoch: 2,
+  hostPublicKey: host.publicKey, authEpoch: { account: 1, host: 2, membership: 3, node: 4 }, botHostGrantEpoch: 2, policyRevision: 1,
   issuedAt: 1000, expiresAt: 26000, capabilities: ['task/bind', 'task/status'] };
 const lease = (() => {
   const input = { schemaVersion: 1, issuer, kid: authority.kid, purpose: 'bot-task-lease', audience: { kind: 'host', hostId },

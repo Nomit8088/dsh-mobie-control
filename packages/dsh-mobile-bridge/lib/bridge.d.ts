@@ -1,4 +1,4 @@
-import { type HostPolicySnapshot } from "@dsh-mobile/protocol";
+import { type DshTimelineBinding, type HostPolicySnapshot } from "@dsh-mobile/protocol";
 import { type MobileInteractionsService } from "./plugin-interactions.ts";
 import { type SessionControllerLike } from "./sessions.ts";
 import { type BridgeConfig, type HostDescriptor } from "./types.ts";
@@ -121,10 +121,12 @@ export declare class Bridge {
     private readonly taskContexts;
     private readonly taskInventory?;
     private readonly taskBindingVerifier?;
+    private readonly timelineBindingVerifier?;
     private cordisTaskHost;
     private taskResourceAdapter;
     constructor(ctx: BridgeContext, config: BridgeConfig, platformTest?: Pick<PlatformPlaneOptions, "coordinatedTest" | "transport" | "clock" | "now" | "taskWrites"> & {
         taskBindingVerifier?: (actor: Readonly<Record<string, unknown>>, taskId: string, sessionId: string) => boolean;
+        timelineBindingVerifier?: (binding: DshTimelineBinding) => boolean;
         taskResources?: Omit<SyntheticTaskResourceAssembly, "workspaceRegistry">;
     }, inventory?: Bridge["taskInventory"], taskCommands?: BridgeTaskCommands);
     get hostDescriptor(): HostDescriptor;
@@ -170,6 +172,7 @@ export declare class Bridge {
     private observations?;
     private observationHost;
     personalAuthorized(scope: string, botId: string): boolean;
+    private timelineBindingAllowed;
     private handleBotDshRequest;
     private handleRequest;
     private handleNasRequest;

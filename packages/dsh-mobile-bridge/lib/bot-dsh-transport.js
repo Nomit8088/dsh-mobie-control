@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
-import { BOT_DSH_OBSERVE, BOT_DSH_OBSERVE_HEADER, BOT_DSH_PATH, botTaskProofSigningBytes, parseBotTaskOffer, parseBotTaskHello, BridgeError, CLOSE_CODES, DEFAULT_LIMITS, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES, botDshProofSigningBytes, isTailnetHost, makeResError, parseBotDshEndpoint, parseBotDshHello, parseBotDshOffer, parsePlatformCanonicalWire, platformCanonicalJson, platformExact, } from "@dsh-mobile/protocol";
+import { BOT_CAP_DSH_TIMELINE_READ, BOT_DSH_OBSERVE, BOT_DSH_OBSERVE_HEADER, BOT_DSH_TIMELINE_HEADER, botDshTimelineConnectionScopeDigest, BOT_DSH_PATH, botTaskProofSigningBytes, parseBotTaskOffer, parseBotTaskHello, BridgeError, CLOSE_CODES, DEFAULT_LIMITS, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES, botDshProofSigningBytes, isTailnetHost, makeResError, parseBotDshEndpoint, parseBotDshHello, parseBotDshOffer, parsePlatformCanonicalWire, platformCanonicalJson, platformExact, } from "@dsh-mobile/protocol";
 import { sha256Hex, verifyEd25519 } from "./platform-http.js";
 import { agreeBindRefusal, bindRefusalProofSigningBytes, parseBindRefusalHello, parseBindRefusalOffer, BIND_REFUSAL_VERSION, } from "@dsh-mobile/protocol/task-journal";
 const require = createRequire(import.meta.url);
@@ -23,6 +23,7 @@ export function botDshEndpointFor(mobileEndpoint, dnsHost) {
 export class BotDshHandshake {
     transcript;
     observeScope;
+    timelineScope;
     admission;
     signer;
     tasks;
@@ -46,8 +47,10 @@ export class BotDshHandshake {
         if (!offer || this.transcript)
             return this.rejected("protocol/bad-frame");
         const observe = 'observe' in offer ? offer.observe : undefined;
-        if (observe && (!allowObserve || this.tasks))
+        const timeline = 'timeline' in offer ? offer.timeline : undefined;
+        if ((observe && (!allowObserve || this.tasks)) || (timeline && (!allowObserve || this.tasks || offer.lease.payload.policyRevision === undefined))) {
             return this.rejected('protocol/bad-frame');
+        }
         const decision = this.admission.recheckBotDsh(offer.lease);
         if (!decision.admit)
             return this.rejected(decision.code);
@@ -56,7 +59,8 @@ export class BotDshHandshake {
         const bytes = v3 ? bindRefusalProofSigningBytes : this.tasks ? botTaskProofSigningBytes : botDshProofSigningBytes;
         const hostProof = this.signer.sign(bytes("host-proof", digest, nonce));
         this.transcript = { lease: offer.lease, digest, nonce, v3: Boolean(v3),
-            ...(observe ? { observeScope: sha256Hex(platformCanonicalJson([offer.lease.payload.authEpoch, observe.scopeDigest])) } : {}) };
+            ...(observe ? { observeScope: sha256Hex(platformCanonicalJson([offer.lease.payload.authEpoch, observe.scopeDigest])) } : {}),
+            ...(timeline ? { timelineScope: botDshTimelineConnectionScopeDigest(offer.lease.payload.authEpoch, timeline.scopeDigest, sha256Hex) } : {}) };
         this.version = v3 ? 3 : 2;
         if (v3) {
             return { t: "platform/task-challenge", schemaVersion: 3, nonce, hostProof: Buffer.from(hostProof).toString("base64url"),
@@ -89,6 +93,8 @@ export class BotDshHandshake {
         }
         if (transcript.observeScope)
             this.observeScope = transcript.observeScope;
+        if (transcript.timelineScope)
+            this.timelineScope = transcript.timelineScope;
         return { lease: transcript.lease };
     }
     recheckOffer() {
@@ -108,7 +114,7 @@ export class BotDshTransport {
     constructor(options) {
         this.options = options;
         if (options.allowObserve)
-            this.wss.on('headers', headers => headers.push(`${BOT_DSH_OBSERVE_HEADER}: ${BOT_DSH_OBSERVE}`));
+            this.wss.on('headers', headers => { headers.push(`${BOT_DSH_OBSERVE_HEADER}: ${BOT_DSH_OBSERVE}`); headers.push(`${BOT_DSH_TIMELINE_HEADER}: ${BOT_CAP_DSH_TIMELINE_READ}`); });
     }
     handleUpgrade(request, socket, head) {
         const pending = [...this.connections].filter(connection => !connection.accepted).length;
@@ -260,7 +266,7 @@ class BotDshConnection {
             if (!this.lease) {
                 if (!this.recheck())
                     return;
-                this.handleHandshake(raw.value);
+                await this.handleHandshake(raw.value);
                 return;
             }
             if (!this.recheck())
@@ -302,7 +308,7 @@ class BotDshConnection {
                 ? (this.handshake.version === 3
                     ? { t: "platform/task-accepted", schemaVersion: 3, bindRefusal: BIND_REFUSAL_VERSION }
                     : { t: "platform/task-accepted", schemaVersion: 2 })
-                : { t: "platform/bot-accepted", schemaVersion: 1, ...(this.handshake.observeScope ? { observe: BOT_DSH_OBSERVE } : {}) }));
+                : { t: "platform/bot-accepted", schemaVersion: 1, ...(this.handshake.observeScope ? { observe: BOT_DSH_OBSERVE } : {}), ...(this.handshake.timelineScope ? { timeline: BOT_CAP_DSH_TIMELINE_READ } : {}) }));
     }
     async dispatch(lease, frame) {
         if (this.inFlight.size >= DEFAULT_LIMITS.maxInFlight || !this.transport.acquireRequest()) {
@@ -313,6 +319,9 @@ class BotDshConnection {
         const scope = {
             taskWrites: this.handshake.taskWrites,
             ...(this.handshake.observeScope ? { observeScope: this.handshake.observeScope } : {}),
+            ...(this.handshake.timelineScope ? { timelineScope: this.handshake.timelineScope } : {}),
+            ...(this.handshake.timelineScope ? { timelineLeaseId: lease.payload.leaseId, timelineAuthEpoch: lease.payload.authEpoch,
+                timelinePolicyRevision: lease.payload.policyRevision } : {}),
             ...(lease.purpose === "bot-task-lease" ? { taskLease: lease } : {}),
             ...(this.bindChannel ? { bindChannel: this.bindChannel } : {}),
             connectionId: this.id,

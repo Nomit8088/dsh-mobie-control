@@ -9,7 +9,7 @@ import { CoordLedger } from "./coord-ledger.ts";
 import { PersonalOpen } from "./personal-open.ts";
 import { TaskFileStore, type TaskFileStoreOptions } from "./task-files.ts";
 import { TaskCommands } from "./task-command.ts";
-import { type BotAccountUsageItem, type BotComputerExecPolicy, type BotComputerSettings, type BotHistoryItem, type BotGrantStatus, type BotLoginRevocation, type BotPendingConfirmation, type BotPersonaPreset, type BotPersonalCommand, type BotPersonalNodeAck, type BotPersonalSettings, type BotPersonalSettingsSetArgs, type BotReasoningEffort, type BotSigned, type BotTurnTerminalStatus, type BotTurnUsage, type TrustKeyset, type TrustState } from "@dsh-mobile/protocol";
+import { type BotAccountUsageItem, type BotComputerExecPolicy, type BotComputerSettings, type BotHistoryItem, type BotGrantStatus, type BotLoginRevocation, type BotPendingConfirmation, type BotPersonaPreset, type BotPersonalCommand, type BotPersonalNodeAck, type BotPersonalSettings, type BotPersonalSettingsSetArgs, type BotReasoningEffort, type BotSigned, type BotTurnTerminalStatus, type BotTurnUsage, type DshTimelineBinding, type TrustKeyset, type TrustState } from "@dsh-mobile/protocol";
 import { BotGoogleStore } from "./google-store.ts";
 import { BotCliStore } from "./cli-store.ts";
 import { BotMcpStore } from "./mcp-store.ts";
@@ -19,6 +19,24 @@ import { BotGroupStore } from "./group-store.ts";
 import { BotMemoryStore } from "./memory-store.ts";
 import { BotSkillStore } from "./skill-store.ts";
 import { BotThreadStore } from "./thread-store.ts";
+import { TimelineObserver, type TimelineSummaryReader } from "./timeline-observer.ts";
+export interface BotDshDispatchAttemptRecord {
+    readonly taskId: string;
+    readonly attemptId: string;
+    readonly requestId: string;
+    readonly accountId: string;
+    readonly nodeId: string;
+    readonly botId: string;
+    readonly spaceId: string;
+    readonly threadId: string;
+    readonly hostId: string;
+    readonly workspaceId: string;
+    readonly sessionId: string;
+    readonly grantEpoch: number;
+    readonly switchRevision: number;
+    readonly bindingRevision: number;
+    readonly createdAt: number;
+}
 export declare const TURN_NOT_DISPATCHED_ERROR_CODE = "turn/not-dispatched";
 export type BotTurnIntentStatus = "intent" | "dispatched" | BotTurnTerminalStatus;
 export type BotScheduleLedgerStatus = "pending" | "active" | "paused" | "revoked" | "deleted" | "completed";
@@ -189,6 +207,47 @@ export declare class BotLedger {
         sourceRevision: number;
         text: string;
     } | null;
+    registerTimelineProjection(input: {
+        taskId: string;
+        attemptId: string;
+        sourceRef: string;
+        binding: DshTimelineBinding;
+    }): void;
+    isTimelineProjectionRegistered(input: {
+        taskId: string;
+        attemptId: string;
+        sourceRef: string;
+        binding: DshTimelineBinding;
+    }): boolean;
+    recordDshDispatchAttempt(input: Omit<BotDshDispatchAttemptRecord, "taskId" | "attemptId" | "bindingRevision" | "createdAt"> & {
+        createdAt?: number;
+    }): BotDshDispatchAttemptRecord;
+    getLatestDshDispatchAttempt(scope: {
+        accountId: string;
+        nodeId: string;
+        botId: string;
+        spaceId: string;
+        threadId: string;
+        hostId: string;
+        sessionId: string;
+    }): BotDshDispatchAttemptRecord | null;
+    findTimelineProjectionForAttempt(input: {
+        taskId: string;
+        attemptId: string;
+        accountId: string;
+        nodeId: string;
+        botId: string;
+        spaceId: string;
+        threadId: string;
+        hostId: string;
+        sessionId: string;
+    }): {
+        taskId: string;
+        attemptId: string;
+        sourceRef: string;
+        binding: DshTimelineBinding;
+    } | null;
+    createTimelineObserver(reader: TimelineSummaryReader, now?: () => number): TimelineObserver;
     readonly skills: BotSkillStore;
     /** P7 cross-space transfer previews and single-use approvals (tables created on first use). */
     get spaceTransfers(): BotSpaceTransferStore;

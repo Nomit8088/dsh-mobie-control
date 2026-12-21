@@ -136,7 +136,9 @@ const botDshGrant = v => platformExact(v, { accountId: account, nodeId: isBotNod
     nodeKeyFingerprint: fingerprint, grantEpoch: positive, authEpoch: botDshEpoch });
 const botDshLease = v => platformExact(v, { schemaVersion: literal(1), leaseId: lease, accountId: account, hostId: host,
     nodeId: isBotNodeId, nodeKeyFingerprint: fingerprint, hostPublicKey: publicKey, authEpoch: botDshEpoch,
-    botHostGrantEpoch: positive, issuedAt: platformInteger, expiresAt: platformInteger }) && lifetime(v, BOT_DSH_LEASE_MAX_MS);
+    botHostGrantEpoch: positive,
+    ...(record(v) && Object.hasOwn(v, 'policyRevision') ? { policyRevision: positive } : {}),
+    issuedAt: platformInteger, expiresAt: platformInteger }) && lifetime(v, BOT_DSH_LEASE_MAX_MS);
 const policy = v => platformExact(v, { schemaVersion: literal(1), hostId: host, policyRevision: positive, mode,
     ...(record(v) && Object.hasOwn(v, 'fixedOwnerDomainId') ? { fixedOwnerDomainId: fingerprint } : {}),
     ...(record(v) && Object.hasOwn(v, 'botHostGrants') ? { botHostGrants: array(botDshGrant, g => g.nodeId, PLATFORM_MAX_GRANTS) } : {}),

@@ -74,7 +74,7 @@ async function fixture(t, taskDiscovery = false, taskWrites = false) {
   const audience = { kind: "host", hostId };
   function lease(patch = {}, outer = {}, signing = gateway.privateKey) {
     const payload = { schemaVersion: 1, leaseId: id("lease_"), accountId, nodeId, nodeKeyFingerprint: node.fingerprint,
-      hostId, hostPublicKey: host.b64, authEpoch, botHostGrantEpoch: 8, issuedAt: now - 100,
+      hostId, hostPublicKey: host.b64, authEpoch, botHostGrantEpoch: 8, policyRevision: 1, issuedAt: now - 100,
       expiresAt: now - 100 + BOT_DSH_LEASE_MAX_MS, ...patch };
     const unsigned = { schemaVersion: 1, issuer, purpose: "bot-dsh-lease", audience, kid: gateway.fingerprint, payload, ...outer };
     return { ...unsigned, signature: sign(null, platformSigningBytes(unsigned), signing).toString("base64url") };

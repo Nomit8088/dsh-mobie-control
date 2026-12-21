@@ -1,16 +1,54 @@
-import { randomBytes, sign } from "node:crypto";
-import { BOT_DSH_OBSERVE, isBotDshAccepted, parseDshObserveRequest, parseDshObserveReply, BOT_CAP_PERSONAL, parsePersonalHostRequest, parsePersonalHostReply, BotError, botDshProofSigningBytes, parseBotDshChallenge, platformCanonicalJson, b64urlDecode, } from "@dsh-mobile/protocol";
+import { createHash, randomBytes, sign } from "node:crypto";
+import { BOT_CAP_DSH_TIMELINE_READ, BOT_DSH_OBSERVE, BOT_DSH_TIMELINE_ERROR_CODES, BOT_DSH_TIMELINE_LOCATE_METHOD, BOT_DSH_TIMELINE_METHOD, botDshTimelineScopeDigest, isBotDshAccepted, parseDshObserveRequest, parseDshObserveReply, parseDshTimelineLocateReply, parseDshTimelineSummary, BOT_CAP_PERSONAL, parsePersonalHostRequest, parsePersonalHostReply, BotError, botDshProofSigningBytes, parseBotDshChallenge, platformCanonicalJson, b64urlDecode, } from "@dsh-mobile/protocol";
 import { isPersonalQueueActor } from "./personal-queue.js";
 import { nodeSha256Hex, nodeVerifyEd25519 } from "./admission.js";
 import { requestDshTask } from "./dsh-task-client.js";
 import { candidateSchema, taskAction } from "./task-context.js";
 import { taskHash } from "@dsh-mobile/protocol/task-journal";
-const PROBE_MS = 2_500;
-const SETUP_MS = 6_000;
+const sha256Hex = (value) => createHash("sha256").update(value).digest("hex");
+// A host probe includes the two-step Gateway lease request (challenge + lease)
+// before dialing the Bridge. Keep the batch deadline bounded while allowing
+// container DNS/TLS latency and the Bridge handshake to complete cleanly.
+const PROBE_MS = 20_000;
+const SETUP_MS = 20_000;
 const RPC_MS = 8_000;
 const PROBE_CONCURRENCY = 12;
 const PROBE_CACHE_MS = 4_000;
 const WRITE_METHODS = new Set(["session/create", "session/send", "session/stop", "personal/control"]);
+function probeFailureKind(error) {
+    const code = error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : undefined;
+    if (code === "dsh/target-changed" || code === "permission/denied" || code === "authority/unavailable")
+        return "lease-or-admission";
+    if (code === "auth/invalid" || code === "auth/expired")
+        return "lease-auth";
+    if (code === "dsh/unavailable" || code === "dsh/host-offline")
+        return "endpoint-or-handshake";
+    const message = error instanceof Error ? error.message : String(error);
+    if (/timed out|timeout|aborted/i.test(message))
+        return "timeout";
+    if (/SPKI|certificate|TLS|secureConnect/i.test(message))
+        return "tls";
+    if (/lease|permission|denied|approval|authority|auth/i.test(message))
+        return "lease-or-admission";
+    if (/challenge|handshake|bot-rejected|bad-frame/i.test(message))
+        return "handshake";
+    if (/DNS|ENOTFOUND|ECONN|socket|connect/i.test(message))
+        return "endpoint";
+    return "unknown";
+}
+function probeFailureStatus(error) {
+    if (!error || typeof error !== "object" || !("status" in error))
+        return undefined;
+    const status = error.status;
+    return typeof status === "number" && Number.isInteger(status) ? status : undefined;
+}
+function safeHandshakeReplyType(frame) {
+    const t = frame.t;
+    return t === "platform/bot-challenge" || t === "platform/bot-accepted" || t === "platform/bot-rejected" ? t : "other";
+}
+function safeProtocolCode(value) {
+    return typeof value === "string" && /^[a-z0-9-]{1,32}\/[a-z0-9-]{1,48}$/u.test(value) ? value : null;
+}
 const row = (value) => value && typeof value === "object" && !Array.isArray(value) ? value : {};
 const rows = (value) => Array.isArray(value) ? value.map(row) : [];
 const id = (value) => typeof value === "string" && /^[\w.:@+-]{1,256}$/u.test(value) ? value : undefined;
@@ -352,7 +390,15 @@ export class BotDshDispatch {
                     online.set(host.hostId, cached.online);
                     continue;
                 }
-                const ready = await this.withHost(session, host, revision, deadline, async () => true, false, allowed).catch(() => false);
+                const ready = await this.withHost(session, host, revision, deadline, async () => true, false, allowed).catch(error => {
+                    // Keep host reachability fail-closed while exposing only a bounded,
+                    // non-secret diagnostic for operators. Never log leases, URLs, pins,
+                    // request payloads, or peer-provided content from this path.
+                    console.warn(JSON.stringify({ component: "bot-dsh-host-probe", hostId: host.hostId,
+                        accountId: session.accountId, botId: session.botId, outcome: "offline", kind: probeFailureKind(error),
+                        ...(probeFailureStatus(error) === undefined ? {} : { status: probeFailureStatus(error) }) }));
+                    return false;
+                });
                 online.set(host.hostId, ready);
                 if (this.#probes.size > 512)
                     this.#probes.clear();
@@ -369,7 +415,7 @@ export class BotDshDispatch {
         return this.hosts(session).filter(h => !allowed || allowed.has(h.hostId)).map(({ hostId, displayName, displayAlias, grantEpoch }) => ({ hostId, displayName, displayAlias,
             online: hosts.some(host => host.hostId === hostId && host.grantEpoch === grantEpoch) && online.get(hostId) === true }));
     }
-    async withHost(session, host, revision, parent, run, queue = false, allowed, wantObserve = false) {
+    async withHost(session, host, revision, parent, run, queue = false, allowed, wantObserve = false, wantTimeline = false) {
         const authorize = () => {
             if (allowed && !allowed.has(host.hostId))
                 throw new BotError("permission/denied");
@@ -395,6 +441,7 @@ export class BotDshDispatch {
         }, 1_000).unref();
         let ws;
         let observe = false;
+        let timeline = false;
         try {
             const setup = AbortSignal.any([signal, AbortSignal.timeout(SETUP_MS)]);
             const lease = await this.options.issueLease({ accountId: session.accountId, hostId: host.hostId, grantEpoch: host.grantEpoch }, setup);
@@ -404,7 +451,16 @@ export class BotDshDispatch {
                 const cancelDial = () => controller.abort(setup.reason);
                 setup.addEventListener("abort", cancelDial, { once: true });
                 try {
-                    ws = await this.options.dial(host, signal);
+                    ws = await this.options.dial(host, signal).catch(error => {
+                        console.warn(JSON.stringify({
+                            component: "bot-dsh-handshake",
+                            stage: "dial",
+                            hostId: host.hostId,
+                            accountId: session.accountId,
+                            kind: probeFailureKind(error),
+                        }));
+                        throw error;
+                    });
                 }
                 finally {
                     setup.removeEventListener("abort", cancelDial);
@@ -412,16 +468,40 @@ export class BotDshDispatch {
                 setup.throwIfAborted();
                 authorize();
                 observe = wantObserve && ws.observeAdvertised === true && !session.groupScope && !!session.scope.threadId;
+                timeline = wantTimeline && ws.timelineAdvertised === true && typeof lease.payload.policyRevision === "number"
+                    && !session.groupScope && !!session.scope.threadId && !!session.context.managedSkillSpaceId;
                 const offer = { t: "platform/bot-offer", schemaVersion: 1, lease, connectionNonce: randomBytes(32).toString("base64url"),
                     ...(observe ? { observe: { capability: BOT_DSH_OBSERVE, scopeDigest: taskHash([session.nodeId, session.accountId,
-                                session.botId, session.scope.threadId, session.scope.botGrantEpoch, host.hostId, host.grantEpoch, revision]) } } : {}) };
+                                session.botId, session.scope.threadId, session.scope.botGrantEpoch, host.hostId, host.grantEpoch, revision]) } } : {}),
+                    ...(timeline ? { timeline: { capability: BOT_CAP_DSH_TIMELINE_READ, scopeDigest: botDshTimelineScopeDigest({
+                                leaseId: lease.payload.leaseId, accountId: session.accountId, nodeId: session.nodeId, botId: session.botId,
+                                spaceId: session.context.managedSkillSpaceId, threadId: session.scope.threadId, hostId: host.hostId,
+                                grantEpoch: host.grantEpoch, policyRevision: lease.payload.policyRevision, authEpoch: lease.payload.authEpoch,
+                            }, sha256Hex) } } : {}) };
                 const text = platformCanonicalJson(offer);
                 ws.send(text);
-                const challenge = parseBotDshChallenge(JSON.parse(await ws.next(setup)));
-                if (!challenge)
+                const challengeFrame = row(JSON.parse(await ws.next(setup)));
+                const challenge = parseBotDshChallenge(challengeFrame);
+                if (!challenge) {
+                    console.warn(JSON.stringify({
+                        component: "bot-dsh-handshake",
+                        stage: "offer-challenge",
+                        hostId: host.hostId,
+                        accountId: session.accountId,
+                        replyType: safeHandshakeReplyType(challengeFrame),
+                        rejectCode: challengeFrame.t === "platform/bot-rejected" ? safeProtocolCode(challengeFrame.code) : null,
+                    }));
                     throw new BotError("dsh/unavailable");
+                }
                 const offerDigest = nodeSha256Hex(Buffer.from(text));
                 if (!nodeVerifyEd25519(b64urlDecode(lease.payload.hostPublicKey), botDshProofSigningBytes("host-proof", offerDigest, challenge.nonce), b64urlDecode(challenge.hostProof))) {
+                    console.warn(JSON.stringify({
+                        component: "bot-dsh-handshake",
+                        stage: "host-proof",
+                        hostId: host.hostId,
+                        accountId: session.accountId,
+                        outcome: "auth-invalid",
+                    }));
                     throw new BotError("auth/invalid");
                 }
                 authorize();
@@ -429,7 +509,15 @@ export class BotDshDispatch {
                 const proof = sign(null, botDshProofSigningBytes("bot-node-proof", offerDigest, challenge.nonce), this.options.nodeKeyPair.privateKey);
                 ws.send(platformCanonicalJson({ t: "platform/bot-hello", schemaVersion: 1, botNodeProof: proof.toString("base64url") }));
                 const accepted = row(JSON.parse(await ws.next(setup)));
-                if (!isBotDshAccepted(accepted, observe)) {
+                if (!isBotDshAccepted(accepted, observe, timeline)) {
+                    console.warn(JSON.stringify({
+                        component: "bot-dsh-handshake",
+                        stage: "hello-accepted",
+                        hostId: host.hostId,
+                        accountId: session.accountId,
+                        replyType: safeHandshakeReplyType(accepted),
+                        rejectCode: accepted.t === "platform/bot-rejected" ? safeProtocolCode(accepted.code) : null,
+                    }));
                     throw new BotError("dsh/unavailable");
                 }
             }
@@ -439,8 +527,11 @@ export class BotDshDispatch {
                 throw error instanceof BotError ? error : new BotError("dsh/host-offline");
             }
             const socket = ws;
-            return await run({ observe, request: async (method, args) => {
+            const timelinePolicyRevision = timeline && typeof lease.payload.policyRevision === "number" ? lease.payload.policyRevision : undefined;
+            return await run({ observe, timeline, ...(timelinePolicyRevision !== undefined ? { timelinePolicyRevision } : {}), request: async (method, args) => {
                     if (method === 'coord/observe' && !observe)
+                        throw new BotError('capability/unavailable');
+                    if ((method === 'session/timeline/summary' || method === 'session/timeline/locate') && !timeline)
                         throw new BotError('capability/unavailable');
                     authorize();
                     signal.throwIfAborted();
@@ -472,6 +563,12 @@ export class BotDshDispatch {
                         throw new BotError("dsh/result-unknown");
                     if (code === "permission/denied")
                         throw new BotError("permission/denied");
+                    if (code === "capability/unavailable" || code === "protocol/unknown-method")
+                        throw new BotError("capability/unavailable");
+                    if (code === "timeline/not-found")
+                        throw new BotError("timeline/not-found");
+                    if (code === "timeline/truncated")
+                        throw new BotError("timeline/truncated");
                     if (code === "session/not-found" || code === "workspace/not-found")
                         throw new BotError("dsh/target-changed");
                     throw new BotError("dsh/unavailable");
@@ -499,12 +596,190 @@ export class BotDshDispatch {
             return record;
         }, false, allowed, true);
     }
+    async readTimelineSummary(session, request, signal) {
+        if (session.groupScope || session.context.dshDispatch !== true || session.scope.threadId !== request.binding.threadId
+            || session.botId !== request.binding.botId || session.accountId !== request.binding.accountId || session.nodeId !== request.binding.nodeId
+            || session.context.managedSkillSpaceId !== request.binding.spaceId)
+            throw new BotError("permission/denied");
+        if (!this.options.timelineProjection?.(session, request))
+            throw new BotError("permission/denied");
+        const host = this.target(session, request.hostId, request.switchRevision);
+        if (host.grantEpoch !== request.grantEpoch || request.binding.hostId !== request.hostId)
+            throw new BotError("dsh/target-changed");
+        return this.withHost(session, host, request.switchRevision, signal, async (client) => {
+            const result = row(await client.request("session/timeline/summary", {
+                schemaVersion: 1, taskId: request.taskId, attemptId: request.attemptId, sourceRef: request.sourceRef, binding: request.binding,
+            }));
+            const parsed = parseDshTimelineSummary(result);
+            if (!parsed || parsed.taskId !== request.taskId || parsed.attemptId !== request.attemptId
+                || parsed.sessionId !== request.binding.sessionId || parsed.treeId !== request.binding.treeId) {
+                throw new BotError("dsh/result-unknown");
+            }
+            return { taskId: request.taskId, attemptId: request.attemptId, sourceRef: request.sourceRef, summary: parsed,
+                observedAt: parsed.observedAt, ...(parsed.snapshotDigest ? { snapshotDigest: parsed.snapshotDigest } : {}),
+                freshness: parsed.freshness, truncated: parsed.truncated };
+        }, false, undefined, false, true);
+    }
+    /**
+     * Persist a real, independent `taskId` + `attemptId` for an accepted Bot DSH dispatch.
+     * Never fabricates a space, thread, workspace or session coordinate.
+     */
+    recordDispatchAttempt(session, target, sessionId, requestId) {
+        if (session.groupScope || session.context.dshDispatch !== true
+            || !session.context.managedSkillSpaceId || !session.scope.threadId || !target.workspaceId
+            || typeof this.options.ledger.recordDshDispatchAttempt !== "function") {
+            return null;
+        }
+        return this.options.ledger.recordDshDispatchAttempt({
+            requestId,
+            accountId: session.accountId,
+            nodeId: session.nodeId,
+            botId: session.botId,
+            spaceId: session.context.managedSkillSpaceId,
+            threadId: session.scope.threadId,
+            hostId: target.host.hostId,
+            workspaceId: target.workspaceId,
+            sessionId,
+            grantEpoch: target.host.grantEpoch,
+            switchRevision: target.switchRevision,
+        });
+    }
+    /**
+     * Discover the host session's real active Timeline tree via Bridge `session/timeline/locate`
+     * and atomically register the verified projection in BotLedger. Fails closed if the Gateway
+     * lease omits `policyRevision`, the Bridge rejects the capability/binding, or the session has
+     * no active Timeline tree.
+     */
+    async locateAndRegisterTimelineProjection(session, attempt, signal, allowed) {
+        if (session.groupScope || session.context.dshDispatch !== true
+            || session.accountId !== attempt.accountId || session.nodeId !== attempt.nodeId
+            || session.botId !== attempt.botId || session.context.managedSkillSpaceId !== attempt.spaceId
+            || session.scope.threadId !== attempt.threadId
+            || typeof this.options.ledger.registerTimelineProjection !== "function") {
+            throw new BotError("permission/denied");
+        }
+        if (allowed && !allowed.has(attempt.hostId))
+            throw new BotError("permission/denied");
+        const host = this.target(session, attempt.hostId, attempt.switchRevision);
+        if (host.grantEpoch !== attempt.grantEpoch)
+            throw new BotError("dsh/target-changed");
+        return this.withHost(session, host, attempt.switchRevision, signal, async (client) => {
+            if (!client.timeline || typeof client.timelinePolicyRevision !== "number") {
+                throw new BotError("capability/unavailable");
+            }
+            const locateBinding = {
+                accountId: attempt.accountId,
+                nodeId: attempt.nodeId,
+                botId: attempt.botId,
+                spaceId: attempt.spaceId,
+                threadId: attempt.threadId,
+                hostId: attempt.hostId,
+                workspaceId: attempt.workspaceId,
+                sessionId: attempt.sessionId,
+                grantEpoch: attempt.grantEpoch,
+                policyRevision: client.timelinePolicyRevision,
+                bindingRevision: attempt.bindingRevision,
+            };
+            const located = parseDshTimelineLocateReply(await client.request(BOT_DSH_TIMELINE_LOCATE_METHOD, {
+                schemaVersion: 1,
+                binding: locateBinding,
+            }));
+            if (!located || located.sessionId !== attempt.sessionId)
+                throw new BotError("dsh/result-unknown");
+            if (!located.activeTreeId)
+                throw new BotError("timeline/not-found");
+            const binding = { ...locateBinding, treeId: located.activeTreeId };
+            const projection = {
+                taskId: attempt.taskId,
+                attemptId: attempt.attemptId,
+                sourceRef: BOT_DSH_TIMELINE_METHOD,
+                binding,
+            };
+            this.options.ledger.registerTimelineProjection(projection);
+            return projection;
+        }, false, allowed, false, true);
+    }
+    /**
+     * Read the real DSH Timeline summary for a session previously bound by a real Bot dispatch in this
+     * authenticated scope. Never fabricates taskId, attemptId, treeId, or projection records.
+     */
+    async observeSessionTimeline(session, hostId, sessionId, signal, allowed) {
+        if (session.groupScope || session.context.dshDispatch !== true
+            || !session.context.managedSkillSpaceId || !session.scope.threadId
+            || typeof this.options.ledger.getLatestDshDispatchAttempt !== "function"
+            || typeof this.options.ledger.findTimelineProjectionForAttempt !== "function"
+            || typeof this.options.ledger.createTimelineObserver !== "function") {
+            throw new BotError("capability/unavailable");
+        }
+        if (allowed && !allowed.has(hostId))
+            throw new BotError("permission/denied");
+        const settings = this.settings(session);
+        if (!settings.enabled)
+            throw new BotError("permission/denied");
+        const host = this.target(session, hostId, settings.revision);
+        const attempt = this.options.ledger.getLatestDshDispatchAttempt({
+            accountId: session.accountId,
+            nodeId: session.nodeId,
+            botId: session.botId,
+            spaceId: session.context.managedSkillSpaceId,
+            threadId: session.scope.threadId,
+            hostId,
+            sessionId,
+        });
+        if (!attempt)
+            throw new BotError("permission/denied");
+        if (attempt.grantEpoch !== host.grantEpoch || attempt.switchRevision !== settings.revision) {
+            throw new BotError("dsh/target-changed");
+        }
+        let projection = this.options.ledger.findTimelineProjectionForAttempt({
+            taskId: attempt.taskId,
+            attemptId: attempt.attemptId,
+            accountId: attempt.accountId,
+            nodeId: attempt.nodeId,
+            botId: attempt.botId,
+            spaceId: attempt.spaceId,
+            threadId: attempt.threadId,
+            hostId: attempt.hostId,
+            sessionId: attempt.sessionId,
+        });
+        if (!projection) {
+            projection = await this.locateAndRegisterTimelineProjection(session, attempt, signal, allowed);
+        }
+        const observer = this.options.ledger.createTimelineObserver({
+            read: (req, readSignal) => this.readTimelineSummary(session, {
+                hostId: attempt.hostId,
+                grantEpoch: attempt.grantEpoch,
+                switchRevision: attempt.switchRevision,
+                taskId: req.taskId,
+                attemptId: req.attemptId,
+                sourceRef: req.sourceRef,
+                binding: req.binding,
+            }, readSignal),
+        });
+        try {
+            observer.register(projection);
+            const observed = await observer.observe(projection.taskId, projection.attemptId, signal);
+            if (observed.error || !observed.observation) {
+                const code = BOT_DSH_TIMELINE_ERROR_CODES.includes(observed.error ?? "")
+                    ? observed.error
+                    : "dsh/result-unknown";
+                throw new BotError(code);
+            }
+            return observed.observation;
+        }
+        finally {
+            observer.close();
+        }
+    }
     async read(session, request, signal, allowed, internal = false) {
         const settings = this.settings(session);
         if (!settings.enabled)
             throw new BotError("permission/denied");
         if (request.action === "list_hosts")
             return { hosts: await this.listHosts(session, signal, settings.revision, allowed) };
+        if (request.action === "get_timeline_summary") {
+            return this.observeSessionTimeline(session, request.hostId, request.sessionId, signal, allowed);
+        }
         if (allowed && !allowed.has(request.hostId))
             throw new BotError("permission/denied");
         const host = this.target(session, request.hostId, settings.revision);

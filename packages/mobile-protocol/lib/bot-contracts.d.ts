@@ -270,6 +270,14 @@ export declare const BOT_ERROR_DEFINITIONS: {
         readonly retryable: false;
         readonly message: "DSH did not confirm the result; check the original host and session before retrying";
     };
+    readonly "timeline/not-found": {
+        readonly retryable: false;
+        readonly message: "requested DSH Timeline tree was not found";
+    };
+    readonly "timeline/truncated": {
+        readonly retryable: false;
+        readonly message: "DSH Timeline summary was truncated and cannot be treated as complete";
+    };
     readonly "personal/settings-conflict": {
         readonly retryable: false;
         readonly message: "personal bot instructions changed since they were loaded";

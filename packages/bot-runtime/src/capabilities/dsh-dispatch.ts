@@ -20,6 +20,7 @@ const readInput = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("list_workspaces"), hostId }),
   z.strictObject({ action: z.literal("list_sessions"), hostId, workspaceId: id.optional() }),
   z.strictObject({ action: z.literal("get_session_summary"), hostId, sessionId: id }),
+  z.strictObject({ action: z.literal("get_timeline_summary"), hostId, sessionId: id }),
 ]);
 const dispatchInput = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("create_and_send"), hostId, workspaceId: id.optional(), cwd: z.string().min(1).max(1024).optional(),
@@ -141,7 +142,7 @@ export function createDshDispatchTools(options: {
     if (approved.ref) await verify(approved.ref);
     let recorded = false;
     const track = tool === "bot_dsh_dispatch" ? options.trackDispatch : undefined;
-    const requestId = track ? `bot_${randomBytes(16).toString("hex")}` : undefined;
+    const requestId = tool === "bot_dsh_dispatch" ? `bot_${randomBytes(16).toString("hex")}` : undefined;
     let sending = false;
     try {
       const result = await service.execute(session, approved.request, approved.target, signal, () => {
@@ -160,6 +161,12 @@ export function createDshDispatchTools(options: {
         track?.("accepted", requestId!, approved.target, result);
         sending = false;
         if (!recorded) options.onReceipt(result);
+        const attempt = requestId ? service.recordDispatchAttempt(session, approved.target, result.sessionId, requestId) : null;
+        if (attempt) {
+          // Best-effort real tree discovery: never blocks a confirmed dispatch and never fabricates
+          // a projection when the Gateway lease omits policyRevision or DSH has not created a tree yet.
+          await service.locateAndRegisterTimelineProjection(session, attempt, signal, options.hosts).catch(() => {});
+        }
       }
       return result;
     } catch (error) {
@@ -229,7 +236,7 @@ export function createDshDispatchTools(options: {
       ...(options.original && !session.groupScope && session.context.personal && session.scope.personalDefinitionRevision !== undefined
         ? { bot_dsh_personal: personalTool(service, session, signal, options.original, options.onReceipt, targets, aggregate ? personalGate : undefined, options.checkTurn) } : {}),
       bot_dsh_read: createTool({ id: "bot_dsh_read", requireApproval: false, inputSchema: readInput,
-        description: "Read only the explicitly granted DSH hosts, registered workspaces, active sessions, and bounded recent text. Check list_hosts before selecting a host.",
+        description: "Read only the explicitly granted DSH hosts, registered workspaces, active sessions, bounded recent text, and verified Timeline summaries for bound sessions. Check list_hosts before selecting a host.",
         execute: args => service.read(session, args, signal, options.hosts) }),
       bot_dsh_dispatch: createTool({ id: "bot_dsh_dispatch", requireApproval: true, inputSchema: aggregate ? referenceInput : dispatchInput,
         description: "Request confirmation to send a development task to the explicitly chosen DSH host, workspace or session. Ask the user before switching to a different host. DSH executes the approved task. Never retry when the result is unknown, and never use Computer tools as a fallback.",

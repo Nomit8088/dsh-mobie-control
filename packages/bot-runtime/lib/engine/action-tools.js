@@ -98,7 +98,7 @@ function dshTools(tools, intent, text, target, allowedHosts) {
             read("list_workspaces", "list_sessions");
             break;
         case "progress":
-            read("list_sessions", "get_session_summary");
+            read("list_sessions", "get_session_summary", "get_timeline_summary");
             break;
         case "stop":
             if (route === 'personal' || /暂停队列|停止回复|停止\s*Bot/iu.test(text))

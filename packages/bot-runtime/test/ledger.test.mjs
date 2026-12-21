@@ -492,4 +492,22 @@ describe("user model reasoning effort", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("Timeline projection authority persists exact task, attempt, source and binding coordinates", () => {
+    withLedger(({ ledger, reopen }) => {
+      const binding = {
+        accountId: "acc_alice", nodeId: "node_a", botId: "bot_a", spaceId: "space_a", threadId: "thread_a",
+        hostId: "host_a", workspaceId: "workspace_a", sessionId: "session_a", treeId: "tree_a",
+        grantEpoch: 3, policyRevision: 7, bindingRevision: 2,
+      };
+      const input = { taskId: "task_a", attemptId: "attempt_a", sourceRef: "session/timeline/summary", binding };
+      assert.equal(ledger.isTimelineProjectionRegistered(input), false);
+      ledger.registerTimelineProjection(input);
+      assert.equal(ledger.isTimelineProjectionRegistered(input), true);
+      assert.equal(ledger.isTimelineProjectionRegistered({ ...input, attemptId: "attempt_b" }), false);
+      const reopened = reopen();
+      assert.equal(reopened.isTimelineProjectionRegistered(input), true);
+      assert.equal(reopened.isTimelineProjectionRegistered({ ...input, binding: { ...binding, policyRevision: 8 } }), false);
+    });
+  });
 });

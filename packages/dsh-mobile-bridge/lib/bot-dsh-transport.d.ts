@@ -1,7 +1,7 @@
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import type { WebSocket } from "ws";
-import { type BotTaskSignedLease, type BotTaskChallenge, type BotDshBridgeReply, type PlatformErrorCode, type PlatformSigned, type ReqFrame, type ResFrame } from "@dsh-mobile/protocol";
+import { type BotTaskSignedLease, type BotTaskChallenge, type BotDshAuthEpoch, type BotDshBridgeReply, type PlatformErrorCode, type PlatformSigned, type ReqFrame, type ResFrame } from "@dsh-mobile/protocol";
 import type { PlatformAdmissionGate } from "./platform-admission.ts";
 import { type Ed25519Signer } from "./platform-http.ts";
 import { type BindChannel, type BindRefusalChallenge } from "@dsh-mobile/protocol/task-journal";
@@ -12,6 +12,7 @@ export declare function botDshEndpointFor(mobileEndpoint: string, dnsHost?: stri
 export declare class BotDshHandshake {
     private transcript?;
     observeScope?: string;
+    timelineScope?: string;
     private readonly admission;
     private readonly signer;
     readonly tasks: boolean;
@@ -34,6 +35,7 @@ export declare class BotDshHandshake {
 }
 export interface BotDshRequestScope {
     readonly observeScope?: string;
+    readonly timelineScope?: string;
     readonly taskWrites: boolean;
     readonly taskLease?: BotTaskSignedLease;
     /** Negotiated on this exact connection; only task writers with a pre-create decision receive one. */
@@ -43,6 +45,9 @@ export interface BotDshRequestScope {
     readonly nodeId: string;
     readonly hostId?: string;
     readonly grantEpoch?: number;
+    readonly timelineLeaseId?: string;
+    readonly timelineAuthEpoch?: BotDshAuthEpoch;
+    readonly timelinePolicyRevision?: number;
     authorize(): void;
     /** Trusted wall clock from the admission gate's time anchor (throws fail-closed when untrusted). */
     trustedNow?(): number;

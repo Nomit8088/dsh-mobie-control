@@ -19,7 +19,7 @@ const workspace = { workspaceId: 'w', title: '项目', path: '/private/project' 
 const changed = { code: 'dsh/target-changed' };
 
 // Exercise the real client, including the host proof and per-connection cursors, without network access.
-function fixture(overrides = {}, observation = {}) {
+function fixture(overrides = {}, observation = {}, options = {}) {
   const key = generateBotEd25519KeyPair();
   const host = { hostId, displayName: '电脑', grantEpoch: 1 };
   const settings = { enabled: true, revision: 1 };
@@ -38,7 +38,13 @@ function fixture(overrides = {}, observation = {}) {
     admission: { checkRuntimeAccess: () => ({ allowed: true, policy: {} }),
       getAccountPolicy: () => ({ status: 'enabled', permissions: actor.scope.permissions, dshHosts: [{ ...host }] }) },
     ledger: { getDshDispatchSettings: () => settings }, nodeKeyPair: generateBotEd25519KeyPair(),
-    issueLease: () => ({ payload: { hostPublicKey: key.publicKeyB64Url } }),
+    issueLease: async (_body, leaseSignal) => {
+      if (options.leaseDelayMs) await new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, options.leaseDelayMs);
+        leaseSignal.addEventListener('abort', () => { clearTimeout(timer); reject(leaseSignal.reason); }, { once: true });
+      });
+      return { payload: { hostPublicKey: key.publicKeyB64Url } };
+    },
     dial: async () => {
       connections++;
       let response;
@@ -66,6 +72,44 @@ function fixture(overrides = {}, observation = {}) {
   return { service, calls, host, settings, connections: () => connections,
     read: (action = 'list_sessions', extra = {}) => service.read(actor, { hostId, action, ...extra }, signal) };
 }
+
+test('host probe allows the lease request to finish beyond the old 2.5s window', async () => {
+  const f = fixture({}, {}, { leaseDelayMs: 3_000 });
+  const listed = await f.read('list_hosts');
+  assert.equal(listed.hosts[0].online, true);
+});
+
+test('host probe stays fail-closed and logs safe handshake diagnostics on bridge rejection', async () => {
+  const warnings = [];
+  const origWarn = console.warn;
+  console.warn = (...args) => warnings.push(args.join(' '));
+  try {
+    const key = generateBotEd25519KeyPair();
+    const service = new BotDshDispatch({
+      admission: {
+        checkRuntimeAccess: () => ({ allowed: true, policy: {} }),
+        getAccountPolicy: () => ({ status: 'enabled', permissions: actor.scope.permissions, dshHosts: [{ hostId, displayName: '电脑', grantEpoch: 1, tailnetEndpoint: 'wss://100.64.0.1:3780/mobile/bot-v1', tlsSpkiSha256B64: 'secret-spki-pin-value' }] }),
+      },
+      ledger: { getDshDispatchSettings: () => ({ enabled: true, revision: 1 }) },
+      nodeKeyPair: generateBotEd25519KeyPair(),
+      issueLease: async () => ({ payload: { hostPublicKey: key.publicKeyB64Url } }),
+      dial: async () => ({
+        send() {},
+        async next() { return JSON.stringify({ t: 'platform/bot-rejected', schemaVersion: 1, code: 'permission/denied' }); },
+        close() {},
+      }),
+    });
+    const listed = await service.read(actor, { action: 'list_hosts' }, signal);
+    assert.equal(listed.hosts[0].online, false);
+    const joined = warnings.join('\n');
+    assert.match(joined, /"component":"bot-dsh-handshake"/);
+    assert.match(joined, /"stage":"offer-challenge"/);
+    assert.match(joined, /"rejectCode":"permission\/denied"/);
+    assert.doesNotMatch(joined, /secret-spki-pin-value|100\.64\.0\.1/);
+  } finally {
+    console.warn = origWarn;
+  }
+});
 
 test('P4 observe binds the exact send and thread, and never probes a legacy host with a new RPC',async()=>{
   const requestId = 'bot_'+'c'.repeat(32);
@@ -248,4 +292,131 @@ test('T05 concurrent approvals and two reconnects after crash leave one durable 
   }
   assert.equal(ledger.readTurnEvidence(botId, 'other', turn.threadId, ['user:turn']).size, 0);
   assert.deepEqual(f.calls.filter(m => m !== 'workspace/list'), ['session/create', 'session/send']);
+});
+
+test('A2A Timeline production wiring records independent task/attempt, locates real tree, registers projection, and stays fail-closed', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'p3-timeline-'));
+  const ledger = new BotLedger(join(dir, 'ledger.sqlite'));
+  t.after(() => { ledger.close(); rmSync(dir, { recursive: true, force: true }); });
+  const key = generateBotEd25519KeyPair();
+  const host = { hostId, displayName: 'Mac mini', grantEpoch: 1 };
+  const timelineActor = {
+    accountId: 'acc_owner',
+    botId: 'personal_bot',
+    nodeId: 'bn_node',
+    context: { dshDispatch: true, managedSkillSpaceId: 'space_main' },
+    scope: { threadId: 'main:personal_bot:acc_owner', permissions: { dshDispatch: true } },
+  };
+  ledger.setDshDispatchEnabled(timelineActor.botId, timelineActor.accountId, true);
+  let leasePolicyRevision = undefined;
+  let activeTreeId = null;
+  const calls = [];
+  const service = new BotDshDispatch({
+    admission: {
+      checkRuntimeAccess: () => ({ allowed: true, policy: {} }),
+      getAccountPolicy: () => ({ status: 'enabled', permissions: timelineActor.scope.permissions, dshHosts: [{ ...host }] }),
+    },
+    ledger,
+    nodeKeyPair: generateBotEd25519KeyPair(),
+    timelineProjection: (_session, req) => ledger.isTimelineProjectionRegistered(req),
+    issueLease: async () => ({
+      payload: {
+        leaseId: 'lease_1',
+        hostPublicKey: key.publicKeyB64Url,
+        authEpoch: { account: 2, host: 5, membership: 1, node: 2 },
+        ...(leasePolicyRevision !== undefined ? { policyRevision: leasePolicyRevision } : {}),
+      },
+    }),
+    dial: async () => {
+      let response;
+      let timelineOffered = false;
+      return {
+        observeAdvertised: true,
+        timelineAdvertised: true,
+        send(text) {
+          const frame = JSON.parse(text);
+          if (frame.t === 'platform/bot-offer') {
+            timelineOffered = Boolean(frame.timeline);
+            const nonce = randomBytes(32).toString('base64url');
+            const proof = botDshProofSigningBytes('host-proof', nodeSha256Hex(Buffer.from(text)), nonce);
+            response = { t: 'platform/bot-challenge', schemaVersion: 1, nonce, hostProof: sign(null, proof, key.privateKey).toString('base64url') };
+          } else if (frame.t === 'platform/bot-hello') {
+            response = { t: 'platform/bot-accepted', schemaVersion: 1, ...(timelineOffered ? { timeline: 'bot/v1/dsh-timeline-read' } : {}) };
+          } else {
+            calls.push(frame.method);
+            if (frame.method === 'session/timeline/locate') {
+              response = { t: 'res', id: frame.id, ok: true, value: { schemaVersion: 1, sessionId: 's_real', activeTreeId, treeIds: activeTreeId ? [activeTreeId] : [] } };
+            } else if (frame.method === 'session/timeline/summary') {
+              const { taskId, attemptId, binding } = frame.args;
+              response = {
+                t: 'res', id: frame.id, ok: true, value: {
+                  schemaVersion: 1, taskId, attemptId, sessionId: binding.sessionId, treeId: binding.treeId,
+                  title: 'Real DSH Tree', status: 'active', completedUnits: 2, totalUnits: 3, weightedProgress: 6667,
+                  activeItems: ['step-3'], pendingItems: [], pausedItems: [], blockedItems: [], recentResults: ['verified'],
+                  observedAt: Date.now(), snapshotDigest: 'c'.repeat(64), freshness: 'fresh', truncated: false,
+                },
+              };
+            } else {
+              response = { t: 'res', id: frame.id, ok: false, error: { code: 'protocol/unknown-method' } };
+            }
+          }
+        },
+        async next() { return JSON.stringify(response); },
+        close() {},
+      };
+    },
+  });
+
+  // 1. Unbound session fails closed without forging task/attempt.
+  await assert.rejects(
+    () => service.read(timelineActor, { action: 'get_timeline_summary', hostId, sessionId: 's_real' }, signal),
+    { code: 'permission/denied' },
+  );
+
+  // 2. Real dispatches create a stable taskId and distinct independent attemptIds.
+  const target = { host, switchRevision: ledger.getDshDispatchSettings(timelineActor.botId, timelineActor.accountId).revision, targetDigest: 'd'.repeat(64), workspaceId: 'ws_real', workspaceName: 'Repo', sessionId: null, sessionName: null };
+  const first = service.recordDispatchAttempt(timelineActor, target, 's_real', 'bot_req_1');
+  const second = service.recordDispatchAttempt(timelineActor, target, 's_real', 'bot_req_2');
+  assert.ok(first && second);
+  assert.equal(first.taskId, second.taskId);
+  assert.notEqual(first.attemptId, second.attemptId);
+  assert.notEqual(second.attemptId, second.taskId);
+  assert.notEqual(second.attemptId, second.requestId);
+  assert.equal(second.bindingRevision, 2);
+
+  // 3. Legacy Gateway lease omitting policyRevision fails closed without registering any projection.
+  await assert.rejects(
+    () => service.read(timelineActor, { action: 'get_timeline_summary', hostId, sessionId: 's_real' }, signal),
+    { code: 'capability/unavailable' },
+  );
+  assert.equal(ledger.findTimelineProjectionForAttempt({ ...second }), null);
+
+  // 4. Upgraded Gateway lease + DSH session with no active tree fails closed.
+  leasePolicyRevision = 2864;
+  await assert.rejects(
+    () => service.read(timelineActor, { action: 'get_timeline_summary', hostId, sessionId: 's_real' }, signal),
+    { code: 'timeline/not-found' },
+  );
+  assert.equal(ledger.findTimelineProjectionForAttempt({ ...second }), null);
+
+  // 5. Real activeTreeId from Bridge is atomically registered and read via TimelineObserver.
+  activeTreeId = 'tree_dsh_real_1';
+  const obs = await service.read(timelineActor, { action: 'get_timeline_summary', hostId, sessionId: 's_real' }, signal);
+  assert.equal(obs.taskId, second.taskId);
+  assert.equal(obs.attemptId, second.attemptId);
+  assert.equal(obs.summary.treeId, 'tree_dsh_real_1');
+  assert.equal(obs.summary.status, 'active');
+  assert.equal(obs.freshness, 'fresh');
+  const persisted = ledger.findTimelineProjectionForAttempt({ ...second });
+  assert.ok(persisted);
+  assert.equal(persisted.binding.treeId, 'tree_dsh_real_1');
+  assert.equal(persisted.binding.policyRevision, 2864);
+  assert.deepEqual(calls, ['session/timeline/locate', 'session/timeline/locate', 'session/timeline/summary']);
+
+  // 6. Grant revocation / epoch bump invalidates reads fail-closed.
+  host.grantEpoch = 2;
+  await assert.rejects(
+    () => service.read(timelineActor, { action: 'get_timeline_summary', hostId, sessionId: 's_real' }, signal),
+    { code: 'dsh/target-changed' },
+  );
 });

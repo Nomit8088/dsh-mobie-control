@@ -96,6 +96,33 @@ test("Bot leases require live persisted exclusive membership, exact grant epochs
     "protocol/bad-frame");
 });
 
+test("Timeline read is negotiated independently from the legacy observe capability", async t => {
+  const f = await fixture(t);
+  const signed = f.lease();
+  const base = f.offer(signed);
+  const offer = { ...base, timeline: { capability: "bot/v1/dsh-timeline-read", scopeDigest: "c".repeat(64) } };
+  const handshake = f.plane.createBotDshHandshake();
+  const challenge = checkChallenge(f, offer, handshake.offer(offer, true));
+  const accepted = handshake.hello(hello(f, offer, challenge));
+  assert.deepEqual(accepted, { lease: signed });
+
+  // A legacy Gateway lease without policyRevision remains valid for standard Bot DSH handshakes,
+  // while Timeline read negotiation fails closed without a signed policyRevision.
+  const { policyRevision: _omitted, ...legacyPayload } = signed.payload;
+  const legacyUnsigned = { ...signed, payload: legacyPayload };
+  delete legacyUnsigned.signature;
+  const legacySigned = {
+    ...legacyUnsigned,
+    signature: sign(null, platformSigningBytes(legacyUnsigned), f.gateway.privateKey).toString("base64url"),
+  };
+  const legacyOffer = f.offer(legacySigned);
+  const legacyHandshake = f.plane.createBotDshHandshake();
+  const legacyChallenge = checkChallenge(f, legacyOffer, legacyHandshake.offer(legacyOffer, true));
+  assert.deepEqual(legacyHandshake.hello(hello(f, legacyOffer, legacyChallenge)), { lease: legacySigned });
+  const legacyTimelineOffer = { ...legacyOffer, timeline: { capability: "bot/v1/dsh-timeline-read", scopeDigest: "c".repeat(64) } };
+  assert.equal(f.plane.createBotDshHandshake().offer(legacyTimelineOffer, true).code, "protocol/bad-frame");
+});
+
 async function accept(f, socket, signed) {
   const offer = f.offer(signed);
   const challenge = checkChallenge(f, offer, await send(socket, offer));
@@ -360,4 +387,26 @@ test('default Bridge and plane retain ordinary Bot v1 session listing', {timeout
   const result = await rpc(client,'session/list',{});
   assert.equal(result.ok,true,JSON.stringify(result));
   assert.equal(result.value.items[0].workspaceId,'w1');
+});
+
+test('Timeline summary and locate fail closed without negotiated capability or trusted binding authority', async t => {
+  const f = await fixture(t);
+  const {bridge} = bridgeFixture(f,t);
+  const baseScope = { taskWrites:false, connectionId:'test', accountId:f.accountId, nodeId:'node', hostId:f.hostId, grantEpoch:8, authorize() {} };
+  const args = { schemaVersion:1, taskId:'task', attemptId:'attempt', sourceRef:'session/timeline/summary', binding:{
+    accountId:f.accountId, nodeId:'node', botId:'bot', spaceId:'space', threadId:'thread', hostId:f.hostId,
+    workspaceId:'w1', sessionId:'s1', treeId:'tree', grantEpoch:8, policyRevision:1, bindingRevision:1,
+  }};
+  const { treeId: _omitted, ...locateBinding } = args.binding;
+  const locateArgs = { schemaVersion:1, binding: locateBinding };
+  await assert.rejects(() => bridge.handleBotDshRequest(baseScope, { t:'req', id:'a', method:'session/timeline/summary', args }),
+    error => error.code === 'capability/unavailable');
+  await assert.rejects(() => bridge.handleBotDshRequest(baseScope, { t:'req', id:'a2', method:'session/timeline/locate', args: locateArgs }),
+    error => error.code === 'capability/unavailable');
+  await assert.rejects(() => bridge.handleBotDshRequest({ ...baseScope, timelineScope:'a'.repeat(64), timelineLeaseId:'lease',
+    timelineAuthEpoch:f.authEpoch, timelinePolicyRevision:1 }, { t:'req', id:'b', method:'session/timeline/summary', args }),
+    error => error.code === 'permission/denied');
+  await assert.rejects(() => bridge.handleBotDshRequest({ ...baseScope, timelineScope:'a'.repeat(64), timelineLeaseId:'lease',
+    timelineAuthEpoch:f.authEpoch, timelinePolicyRevision:1 }, { t:'req', id:'b2', method:'session/timeline/locate', args: locateArgs }),
+    error => error.code === 'permission/denied');
 });

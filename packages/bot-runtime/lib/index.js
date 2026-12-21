@@ -40,6 +40,7 @@ export * from "./model-catalog.js";
 export * from "./admission.js";
 export * from "./platform-sync.js";
 export * from "./notifications.js";
+export * from "./timeline-observer.js";
 export * from "./cli-connections.js";
 export * from "./cli-process.js";
 export * from "./cli-store.js";
@@ -329,6 +330,7 @@ export function createBotRuntimeServer(options) {
         taskWrites: dshTaskWrites,
         ...(dshTaskWrites ? { taskActions: dshTaskActions(config) } : {}),
         ...(taskFiles ? { onEnforcePolicy: () => { taskFiles.enforce(); } } : {}),
+        timelineProjection: options.timelineProjection ?? ((_session, request) => ledger.isTimelineProjectionRegistered(request)),
         issueLease: (body, signal) => {
             if (!platformSyncRef)
                 throw new BotError("dsh/unavailable");

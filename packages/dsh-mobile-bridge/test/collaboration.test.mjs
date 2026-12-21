@@ -39,9 +39,10 @@ function fixture({ mode = 'exclusive', owner = 'acc', actions = ['session.read',
       listDescendants: async () => [{ kind: 'child', id: 's2', parentId: sessionId, depth: 1, mode: 'continuable' }],
       prompt: async request => { sends.push(request); return { messageId: 'm1' }; },
     },
+    workspaceRegistry: { list: () => [{ id: 'w1', sessionIds: [sessionId] }] },
   };
   const controller = {
-    list: async () => { calls.push('list'); return { items: [{ sessionId }] }; },
+    list: async () => { calls.push('list'); return { items: [{ sessionId, workspaceId: 'w1' }] }; },
     resolveAgent: async () => { calls.push('resolve'); return { agent }; },
     prompt: async input => { prompts.push(input); return { accepted: true }; },
   };
@@ -122,6 +123,62 @@ test('timeline fits complete active tree and newest reports, without exposing ho
   assert.equal((await f.rpc('session/timeline/get')).ok, false);
 });
 
+test('Bot Timeline summary reuses the host projection and returns a full snapshot digest', async () => {
+  const f = fixture();
+  const value = await f.bridge.collaboration.readTimelineSummary({ sessionId, taskId: 'task_1', attemptId: 'attempt_1', treeId: 'tree' }, {
+    authorize: () => {}, archived: () => false, accountId: 'acc', signal: new AbortController().signal,
+  });
+  assert.deepEqual(value, {
+    schemaVersion: 1, taskId: 'task_1', attemptId: 'attempt_1', sessionId, treeId: 'tree', title: '目标', status: 'active',
+    completedUnits: 1, totalUnits: 2, weightedProgress: 5000, activeItems: ['t1'], pendingItems: [], pausedItems: [], blockedItems: [],
+    recentResults: [], observedAt: value.observedAt, snapshotDigest: value.snapshotDigest, freshness: 'fresh', truncated: false,
+  });
+  assert.match(value.snapshotDigest, /^[a-f0-9]{64}$/);
+  assert.doesNotMatch(JSON.stringify(value), /history|private|contextSeq|policy/);
+  await assert.rejects(() => f.bridge.collaboration.readTimelineSummary({ sessionId, taskId: 'task_1', attemptId: 'attempt_1', treeId: 'missing' }, {
+    authorize: () => {}, archived: () => false, accountId: 'acc', signal: new AbortController().signal,
+  }), error => error.code === 'timeline/not-found');
+});
+
+test('Bot Timeline summary accepts attemptId at request level with a binding that follows the protocol contract', async () => {
+  const f = fixture();
+  const value = await f.bridge.collaboration.readTimelineSummary({
+    sessionId, taskId: 'task_1', attemptId: 'attempt_1', treeId: 'tree',
+    binding: {
+      accountId: 'acc', nodeId: 'node', botId: 'bot', spaceId: 'space', threadId: 'thread',
+      workspaceId: 'w1', sessionId, treeId: 'tree', grantEpoch: 1, policyRevision: 1, bindingRevision: 1,
+    },
+  }, { authorize: () => {}, archived: () => false, accountId: 'acc', signal: new AbortController().signal });
+  assert.equal(value.attemptId, 'attempt_1');
+  await assert.rejects(() => f.bridge.collaboration.readTimelineSummary({
+    sessionId, taskId: 'task_1', attemptId: 'attempt_1', treeId: 'tree',
+    binding: {
+      accountId: 'acc', nodeId: 'node', botId: 'bot', spaceId: 'space', threadId: 'thread',
+      workspaceId: 'other', sessionId, treeId: 'tree', grantEpoch: 1, policyRevision: 1, bindingRevision: 1,
+    },
+  }, { authorize: () => {}, archived: () => false, accountId: 'acc', signal: new AbortController().signal }), error => error.code === 'permission/denied');
+});
+
+test('Timeline summary excludes retired leaves from canonical progress', async () => {
+  const f = fixture();
+  f.view.trees[0].tasks.push({ id: 'retired', parent: null, title: '旧项', description: '', note: '', details: '', status: 'retired', priority: null, timeShare: 99, done: [0, 100], createdAt: 1, updatedAt: 2 });
+  const value = await f.bridge.collaboration.readTimelineSummary({ sessionId, taskId: 'task_1', attemptId: 'attempt_1', treeId: 'tree' }, {
+    authorize: () => {}, archived: () => false, accountId: 'acc', signal: new AbortController().signal,
+  });
+  assert.equal(value.totalUnits, 2);
+  assert.equal(value.weightedProgress, 5000);
+});
+
+test('Timeline summary normalizes unequal leaf shares like DSH measureAll', async () => {
+  const f = fixture();
+  f.view.trees[0].tasks[0].timeShare = 1;
+  f.view.trees[0].tasks.push({ id: 't2', parent: null, title: '第二项', description: '', note: '', details: '', status: 'done', priority: null, timeShare: 2, done: [2, 2], createdAt: 1, updatedAt: 2 });
+  const value = await f.bridge.collaboration.readTimelineSummary({ sessionId, taskId: 'task_1', attemptId: 'attempt_1', treeId: 'tree' }, {
+    authorize: () => {}, archived: () => false, accountId: 'acc', signal: new AbortController().signal,
+  });
+  assert.equal(value.weightedProgress, 8333);
+});
+
 test('priority does not notify, control saves and steers with separate delivery and outcome', async () => {
   const f = fixture();
   const priority = { action: 'priority', tree: 'tree', task: 't1', priority: 'P0' };
@@ -192,4 +249,22 @@ test('simultaneous child sends share a receipt; hidden, archived or mismatched t
   f.controller.list = async () => ({ items: [{ sessionId, origin: 'subagent' }] });
   assert.equal((await send()).error.code, 'session/not-found');
   assert.equal(f.sends.length, 1);
+});
+
+test('locateTimeline returns the host activeTreeId and fails closed on workspace mismatch', async () => {
+  const f = fixture();
+  const baseBinding = {
+    accountId: 'acc', nodeId: 'node', botId: 'bot', spaceId: 'space', threadId: 'thread',
+    hostId: 'host', workspaceId: 'w1', sessionId, grantEpoch: 1, policyRevision: 1, bindingRevision: 1,
+  };
+  const scope = { authorize() {}, archived: () => false, accountId: 'acc', signal: new AbortController().signal };
+  const located = await f.bridge.collaboration.locateTimeline({ sessionId, binding: baseBinding }, scope);
+  assert.deepEqual(located, { schemaVersion: 1, sessionId, activeTreeId: 'tree', treeIds: ['tree'] });
+  f.view.activeTreeId = null;
+  const emptyActive = await f.bridge.collaboration.locateTimeline({ sessionId, binding: baseBinding }, scope);
+  assert.deepEqual(emptyActive, { schemaVersion: 1, sessionId, activeTreeId: null, treeIds: ['tree'] });
+  await assert.rejects(
+    () => f.bridge.collaboration.locateTimeline({ sessionId, binding: { ...baseBinding, workspaceId: 'w-other' } }, scope),
+    error => error.code === 'permission/denied',
+  );
 });

@@ -100,6 +100,7 @@ function delegation(text: string): TurnIntent | undefined {
   if (/(?:只|仅|先)(?:需|要|是)?(?:看|查|读|搜|检查|了解|浏览|审查)|(?:进度|状态|情况|记录)(?:呢|如何|怎样)?[。！!]*$/u.test(text)) return;
   if (/^(?:停止|停掉|中止|stop\b)/iu.test(command) && /会话|任务|session|task/iu.test(command)) return "stop";
   if (/^(?:新建|创建|注册|新开|create\b|register\b).{0,96}(?:工作区|项目|会话|工作树|workspace|project|session|worktree)/iu.test(command)) return "create";
+  if (/^在[^，,。；;]{1,96}\s*(?:新建|创建|新开).{0,48}(?:会话|session)/iu.test(command)) return "create";
   const action = command.replace(/^(?:安排|让|委托|交给)(?:我的)?(?:电脑|DSH)\s*/iu, "")
     .replace(/^(?:改派|转派|交由|改由|交给|指派|让)(?:给|到|至)?\s*[\w.+ -]{0,96}\s*(?:接手|负责|来)?(?=修复|修改|优化|开发|重构)/iu, "");
   if (changeVerb.test(action) || objectFirst.test(action)) return "dispatch";

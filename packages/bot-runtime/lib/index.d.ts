@@ -6,6 +6,7 @@ import type { BotBrowserToolsProvider, BotToolMap } from "./capabilities/registr
 import { type BotSearchCapabilityOptions } from "./capabilities/search.ts";
 import { type BotBrowserConfig, type BotRuntimeConfig } from "./config.ts";
 import { ComputerBridgeServer } from "./computer-bridge.ts";
+import { type DshTimelineReadRequest } from "./dsh-dispatch.ts";
 import { DshTailnetRelayServer, type DshDialer } from "./dsh-transport.ts";
 import { BotConnectorStatusRegistry, type BotConnectorStatusProvider } from "./connector-status.ts";
 import { MastraEngine, type BotModelResolver } from "./engine/mastra-engine.ts";
@@ -33,6 +34,7 @@ export * from "./model-catalog.ts";
 export * from "./admission.ts";
 export * from "./platform-sync.ts";
 export * from "./notifications.ts";
+export * from "./timeline-observer.ts";
 export * from "./cli-connections.ts";
 export * from "./cli-process.ts";
 export * from "./cli-store.ts";
@@ -161,6 +163,8 @@ export interface BotRuntimeServerOptions {
     readonly spaceKnowledge?: SpaceKnowledgePort;
     /** Trusted fixture injection for the built-in knowledge service (dedicated Notion upstream, Git runner, DNS). */
     readonly knowledgeService?: Pick<BotKnowledgeServiceOptions, "notionUpstream" | "gitRunner" | "network" | "env" | "log">;
+    /** Authoritative Runtime projection check. Defaults to BotLedger's durable Timeline projection registry. */
+    readonly timelineProjection?: (session: import("./admission.ts").BotSessionActor, request: DshTimelineReadRequest) => boolean;
 }
 export interface RunningBotRuntime {
     readonly config: BotRuntimeConfig;

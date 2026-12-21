@@ -4,6 +4,13 @@
 
 ## Unreleased
 
+- 收紧 `session/timeline/summary`。未协商 `bot/v1/dsh-timeline-read`、scope digest、lease `policyRevision`、workspace owner 或可信 binding verifier 时均拒绝。Timeline capability 继续独立于 observe，旧客户端保持原只读降级。
+- 生产 Bridge 装配现在直接复核当前 PlatformPlane 的有效 policy、Bot host grant、workspace owner 和可信时间。Bot、space、thread 由已认证 Timeline connection digest 绑定，测试 verifier 仍可覆盖生产判定。
+
+- 修复 Bot DSH Timeline summary 的 binding 适配。`taskId` 和 `attemptId` 按协议从请求顶层读取，workspace binding 在可用的 `workspaceRegistry` 中按 session owner 复核，snapshot digest 改用归一化的公开 Timeline 投影。已在本机真实 Bot–Bridge–DSH 链路验证 summary 返回和 lease 到期断线。
+
+- 新增[Bot 任务进度与 DSH Timeline 规范](../../docs/shared/timeline-progress.md)，核对当前 Timeline 字段、`coord-view` 边界、完成比例、ETA、权限和新鲜度，并规划独立只读摘要 capability。本文只记录规范方向，未宣称宿主 ETA、Timeline revision 或 watch 已接入。
+
 - 补充 [Bot–Bridge–DSH 接入规范](../../docs/shared/bot-bridge-extension.md)，明确 `/mobile/v3`、`/mobile/bot-v1`、`/mobile/bot-v2` 的职责边界、方法白名单、授权复核和未知结果语义。
 
 - 新增[工作台会话协作](../../docs/shared/protocol.md#工作台会话协作)可选接口，独占实例所有者可读写时间线与 Agent Team，向名册内可接续子代理发送文本。按方法协商并复核主会话及父链归属，区分讨论保存、通知结果和任务状态。真实宿主与 Android 联调待验收。

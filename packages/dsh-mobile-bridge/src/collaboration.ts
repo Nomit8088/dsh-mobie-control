@@ -1,11 +1,13 @@
 import { createHash } from "node:crypto";
 import {
   BridgeError, DEFAULT_LIMITS, isSessionActivitySendArgs, isSessionTeamUpdateArgs, isSessionTimelineUpdateArgs,
-  isSessionTimelineValue, platformCanonicalJson, type SessionActivitySendValue, type SessionTimelineUpdateArgs,
+  isSessionTimelineValue, parseDshTimelineLocateReply, platformCanonicalJson, type SessionActivitySendValue, type SessionTimelineUpdateArgs,
   type SessionTimelineValue, type TimelineAnnotation, type TimelineReport, type TimelineTarget, type TimelineTree,
+  type DshTimelineLocateBinding, type DshTimelineLocateReply, type DshTimelineSummary,
 } from "@dsh-mobile/protocol";
 import type { ActivityService } from "./activity.ts";
 import type { SessionControllerLike } from "./sessions.ts";
+import type { WorkspaceRegistryLike } from "./workspaces.ts";
 
 export const collaborationMethods = ["session/timeline/get", "session/timeline/update", "session/team/get", "session/team/update", "session/activity/send"] as const;
 type Agent = { session: { id: string }; status?: string };
@@ -25,6 +27,7 @@ interface RequestScope {
   archived(id: string): boolean;
   accountId: string;
   signal: AbortSignal;
+  verifyTimelineBinding?: (binding: Record<string, unknown>) => void;
 }
 
 // The first policy entry is milliseconds. Later entries multiply the preceding interval.
@@ -92,6 +95,62 @@ function snapshot(sessionId: string, view: View, budget: number, notification?: 
   return result;
 }
 
+function fullSnapshot(sessionId: string, view: View): SessionTimelineValue {
+  return {
+    sessionId, enabled: true, activeTreeId: view.activeTreeId, error: view.error,
+    trees: view.trees.map(projectTree), annotations: view.annotations.map(projectNote), reports: view.reports.map(projectReport),
+  };
+}
+
+function timelineSummary(sessionId: string, view: View, taskId: string, attemptId: string, treeId: string): DshTimelineSummary {
+  const tree = view.trees.find(item => item.id === treeId);
+  if (!tree) throw new BridgeError("timeline/not-found");
+  const childIds = new Set(tree.tasks.flatMap(task => task.parent ? [task.parent] : []));
+  const leaves = tree.tasks.filter(task => !childIds.has(task.id) && task.status !== "retired");
+  const completedUnits = leaves.reduce((sum, task) => sum + Math.min(task.done[0], task.done[1]), 0);
+  const totalUnits = leaves.reduce((sum, task) => sum + task.done[1], 0);
+  // Match DSH timeline's leaf weighting. DSH normalizes sibling shares by the
+  // largest share and then divides by the normalized total. The largest-share
+  // factor cancels, so this is the equivalent weighted mean for the projected
+  // leaf set. Retired leaves have already been removed above.
+  const shareTotal = leaves.reduce((sum, task) => sum + task.timeShare, 0);
+  const weighted = leaves.reduce((sum, task) => sum + task.timeShare * (task.done[1] > 0 ? Math.min(task.done[0] / task.done[1], 1) : 0), 0);
+  const weightedProgress = shareTotal > 0 ? Math.round(weighted / shareTotal * 10000) : undefined;
+  const results = leaves.map(task => task.note || task.details).filter(Boolean).slice(-32);
+  const status = tree.tasks.some(task => task.status === "blocked") ? "blocked"
+    : tree.tasks.some(task => task.status === "active") ? "active"
+      : tree.tasks.some(task => task.status === "paused") ? "paused"
+        : tree.tasks.length > 0 && tree.tasks.every(task => task.status === "done" || task.status === "retired") ? "done" : "pending";
+  const snapshot = {
+    sessionId,
+    activeTreeId: typeof view.activeTreeId === "string" ? view.activeTreeId : null,
+    tree: {
+      id: tree.id,
+      title: typeof tree.title === "string" ? tree.title : "",
+      description: typeof tree.description === "string" ? tree.description : "",
+      createdAt: Number.isFinite(tree.createdAt) ? tree.createdAt : 0,
+      tasks: leaves.map(task => ({
+        id: task.id,
+        parent: typeof task.parent === "string" ? task.parent : null,
+        title: typeof task.title === "string" ? task.title : "",
+        status: task.status,
+        done: Array.isArray(task.done) ? [Number(task.done[0]) || 0, Number(task.done[1]) || 0] : [0, 0],
+        timeShare: Number(task.timeShare) || 0,
+        note: typeof task.note === "string" ? task.note : "",
+        details: typeof task.details === "string" ? task.details : "",
+        updatedAt: Number.isFinite(task.updatedAt) ? task.updatedAt : 0,
+      })),
+    },
+  };
+  return { schemaVersion: 1, taskId, attemptId, sessionId, treeId, title: tree.title, status,
+    completedUnits, totalUnits, ...(weightedProgress === undefined ? {} : { weightedProgress }),
+    activeItems: leaves.filter(task => task.status === "active").map(task => task.id),
+    pendingItems: leaves.filter(task => task.status === "pending").map(task => task.id),
+    pausedItems: leaves.filter(task => task.status === "paused").map(task => task.id),
+    blockedItems: leaves.filter(task => task.status === "blocked").map(task => task.id),
+    recentResults: results, observedAt: Date.now(), snapshotDigest: createHash("sha256").update(platformCanonicalJson(snapshot)).digest("hex"), freshness: "fresh", truncated: false };
+}
+
 function promptText(target: TimelineTarget, note: TimelineAnnotation): string {
   const action = note.control?.action;
   const title = action ? (action === "pause" ? "请在安全节点暂停目标任务" : "请继续目标任务") : "请回复此条时间线讨论";
@@ -122,6 +181,90 @@ export class CollaborationService {
     const timeline = this.get("timeline") as Timeline | undefined;
     return typeof timeline?.stateOf === "function" && typeof timeline.available === "function" && (method === "session/timeline/get" ||
       (method === "session/timeline/update" && typeof timeline.edit === "function" && typeof this.controller.prompt === "function"));
+  }
+
+  async readTimelineSummary(args: { sessionId: string; taskId: string; attemptId: string; treeId: string; binding?: unknown }, scope: RequestScope): Promise<DshTimelineSummary> {
+    const { sessionId, taskId, attemptId, treeId } = args;
+    const authorize = () => {
+      scope.authorize();
+      if (scope.archived(sessionId)) {
+        throw new BridgeError("session/not-found");
+      }
+    };
+    authorize();
+    const visible = await this.controller.list({}, AbortSignal.any([scope.signal, AbortSignal.timeout(5_000)]));
+    authorize();
+    const visibleSession = visible.items.find(item => item.sessionId === sessionId && item.origin !== "subagent");
+    if (!visibleSession) throw new BridgeError("session/not-found");
+    if (args.binding) {
+      const binding = args.binding as Record<string, unknown>;
+      const registry = this.get("workspaceRegistry") as WorkspaceRegistryLike | undefined;
+      if (!registry || typeof registry.list !== "function") throw new BridgeError("permission/denied");
+      const workspace = registry?.list().find(item => item.sessionIds.some(id => id === sessionId));
+      const actualWorkspaceId = visibleSession.workspaceId ?? (workspace ? String(workspace.id) : undefined);
+      if (binding.sessionId !== sessionId || binding.treeId !== treeId
+        || typeof binding.botId !== "string" || typeof binding.spaceId !== "string" || typeof binding.threadId !== "string"
+        || typeof binding.workspaceId !== "string" || !Number.isSafeInteger(binding.bindingRevision)
+        || actualWorkspaceId === undefined || actualWorkspaceId !== binding.workspaceId)
+        throw new BridgeError("permission/denied");
+      scope.verifyTimelineBinding?.(binding);
+    }
+    const resolved = await this.controller.resolveAgent(sessionId);
+    authorize();
+    const agent = "agent" in resolved ? resolved.agent as Agent : undefined;
+    if (agent?.session?.id !== sessionId) throw new BridgeError("session/not-found");
+    const timeline = this.get("timeline") as Timeline | undefined;
+    if (!timeline?.available?.(agent.session)) throw new BridgeError("capability/unavailable");
+    const result = timelineSummary(sessionId, timeline.stateOf(agent.session).view, taskId, attemptId, treeId);
+    authorize();
+    return result;
+  }
+
+  async locateTimeline(args: { sessionId: string; binding: DshTimelineLocateBinding }, scope: RequestScope): Promise<DshTimelineLocateReply> {
+    const { sessionId, binding } = args;
+    const authorize = () => {
+      scope.authorize();
+      if (scope.archived(sessionId)) {
+        throw new BridgeError("session/not-found");
+      }
+    };
+    authorize();
+    const visible = await this.controller.list({}, AbortSignal.any([scope.signal, AbortSignal.timeout(5_000)]));
+    authorize();
+    const visibleSession = visible.items.find(item => item.sessionId === sessionId && item.origin !== "subagent");
+    if (!visibleSession) throw new BridgeError("session/not-found");
+    const registry = this.get("workspaceRegistry") as WorkspaceRegistryLike | undefined;
+    if (!registry || typeof registry.list !== "function") throw new BridgeError("permission/denied");
+    const workspace = registry.list().find(item => item.sessionIds.some(id => id === sessionId));
+    const actualWorkspaceId = visibleSession.workspaceId ?? (workspace ? String(workspace.id) : undefined);
+    if (binding.sessionId !== sessionId
+      || typeof binding.botId !== "string" || typeof binding.spaceId !== "string" || typeof binding.threadId !== "string"
+      || typeof binding.workspaceId !== "string" || !Number.isSafeInteger(binding.bindingRevision)
+      || actualWorkspaceId === undefined || actualWorkspaceId !== binding.workspaceId) {
+      throw new BridgeError("permission/denied");
+    }
+    scope.verifyTimelineBinding?.(binding as unknown as Record<string, unknown>);
+    const resolved = await this.controller.resolveAgent(sessionId);
+    authorize();
+    const agent = "agent" in resolved ? resolved.agent as Agent : undefined;
+    if (agent?.session?.id !== sessionId) throw new BridgeError("session/not-found");
+    const timeline = this.get("timeline") as Timeline | undefined;
+    if (!timeline?.available?.(agent.session)) throw new BridgeError("capability/unavailable");
+    const view = timeline.stateOf(agent.session).view;
+    const seen = new Set<string>();
+    const treeIds: string[] = [];
+    for (const tree of Array.isArray(view.trees) ? view.trees : []) {
+      if (typeof tree?.id === "string" && /^[\w.:@+-]{1,256}$/u.test(tree.id) && !seen.has(tree.id)) {
+        seen.add(tree.id);
+        treeIds.push(tree.id);
+        if (treeIds.length >= 128) break;
+      }
+    }
+    const activeTreeId = typeof view.activeTreeId === "string" && seen.has(view.activeTreeId) ? view.activeTreeId : null;
+    const reply = parseDshTimelineLocateReply({ schemaVersion: 1, sessionId, activeTreeId, treeIds });
+    if (!reply) throw new BridgeError("internal/upstream-error");
+    authorize();
+    return reply;
   }
 
   // Keep only small admission receipts. A replay reads current team/timeline state, never an old snapshot.

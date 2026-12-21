@@ -329,7 +329,7 @@ export class PlatformBotDsh {
     requirePlatform(!this.hasTaskSchema() || !this.get('SELECT 1 FROM platform_bot_task_hosts WHERE host_id=?', input.hostId), 'permission/denied');
     const { host, policy, authEpoch, row } = this.checkAppliedGrant(nodeId, nodeKeyFingerprint, input, now);
     return { schemaVersion: 1, leaseId: platformId('lease_'), accountId: input.accountId, nodeId, nodeKeyFingerprint,
-      hostId: input.hostId, hostPublicKey: host.public_key, authEpoch, botHostGrantEpoch: row.grant_epoch,
+      hostId: input.hostId, hostPublicKey: host.public_key, authEpoch, botHostGrantEpoch: row.grant_epoch, policyRevision: policy.policyRevision,
       issuedAt: now, expiresAt: Math.min(now + BOT_DSH_LEASE_MAX_MS, policy.expiresAt) };
   }
 }

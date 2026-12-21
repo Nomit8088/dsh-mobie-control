@@ -6,6 +6,7 @@ import {
 } from "./platform.ts";
 import { isTailnetHost } from "./tailnet.ts";
 import { utf8 } from "./util.ts";
+import { BOT_CAP_DSH_TIMELINE_READ } from "./bot-dsh-timeline.ts";
 
 export const BOT_DSH_PATH = "/mobile/bot-v1" as const;
 export const BOT_CAP_DSH_DISPATCH = "bot/v1/dsh-dispatch" as const;
@@ -16,10 +17,12 @@ export const BOT_DSH_MAX_HOSTS = 256;
 export const BOT_DSH_MAX_RECEIPTS_PER_TURN = 8;
 export const BOT_DSH_OBSERVE = 'coord/observe-v1' as const;
 export const BOT_DSH_OBSERVE_HEADER = 'x-cetus-observe' as const;
+export const BOT_DSH_TIMELINE_HEADER = 'x-cetus-dsh-timeline-read' as const;
 
 export const BOT_DSH_METHODS = [
   "workspace/list", "session/list", "session/list/page", "session/search", "session/history",
   "session/activity", "session/settings/get", "pending/snapshot", "session/create", "session/send", "session/stop", "personal/control", "coord/observe",
+  "session/timeline/summary", "session/timeline/locate",
 ] as const;
 export type BotDshMethod = typeof BOT_DSH_METHODS[number];
 
@@ -63,6 +66,7 @@ export interface BotDshOffer {
   readonly connectionNonce: string;
   /** Present only after discovery on this pinned socket. Both proofs cover the complete offer. */
   readonly observe?: { capability: typeof BOT_DSH_OBSERVE; scopeDigest: string };
+  readonly timeline?: { capability: typeof BOT_CAP_DSH_TIMELINE_READ; scopeDigest: string };
 }
 export interface BotDshChallenge {
   readonly t: "platform/bot-challenge";
@@ -76,7 +80,7 @@ export interface BotDshHello {
   readonly botNodeProof: string;
 }
 export type BotDshBridgeReply = BotDshChallenge
-  | { readonly t: "platform/bot-accepted"; readonly schemaVersion: 1; readonly observe?: typeof BOT_DSH_OBSERVE }
+  | { readonly t: "platform/bot-accepted"; readonly schemaVersion: 1; readonly observe?: typeof BOT_DSH_OBSERVE; readonly timeline?: typeof BOT_CAP_DSH_TIMELINE_READ }
   | { readonly t: "platform/bot-rejected"; readonly schemaVersion: 1; readonly code: string };
 
 export interface BotDshOnlineHost extends HostLabel { readonly online: boolean }
@@ -145,14 +149,17 @@ export function parseBotDshSignedLease(v: unknown): PlatformSigned<"bot-dsh-leas
 }
 const digest = (v: unknown) => typeof v === 'string' && /^[a-f0-9]{64}$/u.test(v);
 const observeCapability = (v: unknown) => v === BOT_DSH_OBSERVE;
+const timelineCapability = (v: unknown) => v === BOT_CAP_DSH_TIMELINE_READ;
 const offerFields = {
   t: (t: unknown) => t === "platform/bot-offer", schemaVersion: version, lease: (l: unknown) => parseBotDshSignedLease(l) !== null, connectionNonce: nonce,
 };
 export const parseBotDshOffer = (v: unknown) => platformParseData<BotDshOffer>(v, value => platformExact(value, offerFields)
-  || platformExact(value, {...offerFields, observe: o => platformExact(o, {capability: observeCapability, scopeDigest: digest})}));
-export function isBotDshAccepted(v: unknown, observe: boolean): boolean {
+  || platformExact(value, {...offerFields, observe: o => platformExact(o, {capability: observeCapability, scopeDigest: digest})})
+  || platformExact(value, {...offerFields, timeline: o => platformExact(o, {capability: timelineCapability, scopeDigest: digest})})
+  || platformExact(value, {...offerFields, observe: o => platformExact(o, {capability: observeCapability, scopeDigest: digest}), timeline: o => platformExact(o, {capability: timelineCapability, scopeDigest: digest})}));
+export function isBotDshAccepted(v: unknown, observe: boolean, timeline = false): boolean {
   const fields = {t: (t: unknown) => t === 'platform/bot-accepted', schemaVersion: version};
-  return platformExact(v, observe ? {...fields, observe: observeCapability} : fields);
+  return platformExact(v, observe || timeline ? {...fields, ...(observe ? {observe: observeCapability} : {}), ...(timeline ? {timeline: timelineCapability} : {})} : fields);
 }
 
 /** One exact request has one current snapshot. No event history or continuation cursor is exposed. */

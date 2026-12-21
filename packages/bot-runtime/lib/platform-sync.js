@@ -538,27 +538,116 @@ export class BotPlatformSync {
     }
     async issueDshLease(body, signal) {
         const response = await this.authenticatedNodeRequest({ path: PLATFORM_BOT_NODE_DSH_LEASES_PATH,
-            method: "POST", purpose: "bot-node-control", body, signal, timeoutMs: 4_000 }).catch(error => {
+            method: "POST", purpose: "bot-node-control", body, signal, timeoutMs: 10_000 }).catch(error => {
             signal.throwIfAborted();
+            if (error instanceof PlatformSyncHttpError) {
+                console.warn(JSON.stringify({ component: "bot-dsh-lease", stage: "http", hostId: body.hostId,
+                    accountId: body.accountId, outcome: "rejected", status: error.status, code: error.code }));
+            }
+            else if (error instanceof BotError) {
+                console.warn(JSON.stringify({ component: "bot-dsh-lease", stage: "node-auth", hostId: body.hostId,
+                    accountId: body.accountId, outcome: "rejected", code: error.code }));
+            }
+            else {
+                const msg = error instanceof Error ? error.message : "";
+                const reason = /timeout/i.test(msg) ? "timeout" : /abort/i.test(msg) ? "aborted"
+                    : error instanceof Error ? error.name : "unknown";
+                console.warn(JSON.stringify({ component: "bot-dsh-lease", stage: "transport", hostId: body.hostId,
+                    accountId: body.accountId, outcome: "error", reason }));
+            }
             if (error instanceof PlatformSyncHttpError && (error.status === 403 || error.status === 409)) {
                 throw new BotError("dsh/target-changed");
             }
             throw new BotError("dsh/unavailable");
         });
         const lease = parseBotDshSignedLease(response.body);
-        if (!lease || lease.payload.accountId !== body.accountId || lease.payload.hostId !== body.hostId
-            || lease.payload.botHostGrantEpoch !== body.grantEpoch || lease.payload.nodeId !== this.#config.nodeId
-            || lease.payload.nodeKeyFingerprint !== this.#nodeKeyPair.fingerprint
-            || `h_${nodeSha256Hex(b64urlDecode(lease.payload.hostPublicKey)).slice(0, 32)}` !== body.hostId) {
+        if (!lease) {
+            const raw = response.body && typeof response.body === "object" && !Array.isArray(response.body)
+                ? response.body : null;
+            const rawAudience = raw?.audience && typeof raw.audience === "object" && !Array.isArray(raw.audience)
+                ? raw.audience : null;
+            console.warn(JSON.stringify({
+                component: "bot-dsh-lease",
+                stage: "parse-lease",
+                hostId: body.hostId,
+                accountId: body.accountId,
+                status: response.status,
+                outcome: "auth-invalid",
+                kid: typeof raw?.kid === "string" ? raw.kid : null,
+                issuer: typeof raw?.issuer === "string" ? raw.issuer : null,
+                purpose: typeof raw?.purpose === "string" ? raw.purpose : null,
+                audienceKind: typeof rawAudience?.kind === "string" ? rawAudience.kind : null,
+                audienceHostId: typeof rawAudience?.hostId === "string" ? rawAudience.hostId : null,
+            }));
+            throw new BotError("auth/invalid");
+        }
+        const derivedHostId = `h_${nodeSha256Hex(b64urlDecode(lease.payload.hostPublicKey)).slice(0, 32)}`;
+        const checks = {
+            accountMatch: lease.payload.accountId === body.accountId,
+            hostMatch: lease.payload.hostId === body.hostId,
+            grantEpochMatch: lease.payload.botHostGrantEpoch === body.grantEpoch,
+            nodeIdMatch: lease.payload.nodeId === this.#config.nodeId,
+            nodeKeyFingerprintMatch: lease.payload.nodeKeyFingerprint === this.#nodeKeyPair.fingerprint,
+            hostPublicKeyMatchesHostId: derivedHostId === body.hostId,
+        };
+        if (!checks.accountMatch || !checks.hostMatch || !checks.grantEpochMatch
+            || !checks.nodeIdMatch || !checks.nodeKeyFingerprintMatch || !checks.hostPublicKeyMatchesHostId) {
+            console.warn(JSON.stringify({
+                component: "bot-dsh-lease",
+                stage: "payload-mismatch",
+                hostId: body.hostId,
+                accountId: body.accountId,
+                status: response.status,
+                outcome: "auth-invalid",
+                kid: lease.kid,
+                issuer: lease.issuer,
+                audienceKind: lease.audience.kind,
+                audienceHostId: lease.audience.kind === "host" ? lease.audience.hostId : null,
+                payloadHostId: lease.payload.hostId,
+                payloadAccountId: lease.payload.accountId,
+                payloadNodeId: lease.payload.nodeId,
+                payloadGrantEpoch: lease.payload.botHostGrantEpoch,
+                payloadPolicyRevision: lease.payload.policyRevision ?? null,
+                derivedHostId,
+                checks,
+            }));
             throw new BotError("auth/invalid");
         }
         let keyset = this.#ledger.getKeyset();
-        if (!keyset?.keys.some(key => key.kid === lease.kid))
+        const hadKidBeforeSync = Boolean(keyset?.keys.some(key => key.kid === lease.kid));
+        if (!keyset || !hadKidBeforeSync)
             keyset = (await this.syncKeysets(signal)).keyset;
+        const hasKidAfterSync = Boolean(keyset?.keys.some(key => key.kid === lease.kid));
+        const trustedTime = this.getTrustedTime();
+        const timeWindow = checkPlatformWindow(lease.payload.issuedAt, lease.payload.expiresAt, trustedTime);
         const verified = verifyPlatformSigned(lease, { purpose: "bot-dsh-lease", issuer: this.#config.platformId,
-            audience: { kind: "host", hostId: body.hostId }, keyset, time: this.getTrustedTime(), verify: nodeVerifyEd25519 });
-        if (!verified.ok)
+            audience: { kind: "host", hostId: body.hostId }, keyset, time: trustedTime, verify: nodeVerifyEd25519 });
+        if (!verified.ok) {
+            console.warn(JSON.stringify({
+                component: "bot-dsh-lease",
+                stage: "verify-signed",
+                hostId: body.hostId,
+                accountId: body.accountId,
+                status: response.status,
+                outcome: "auth-invalid",
+                kid: lease.kid,
+                issuer: lease.issuer,
+                audienceKind: lease.audience.kind,
+                audienceHostId: lease.audience.kind === "host" ? lease.audience.hostId : null,
+                payloadHostId: lease.payload.hostId,
+                payloadAccountId: lease.payload.accountId,
+                payloadNodeId: lease.payload.nodeId,
+                payloadGrantEpoch: lease.payload.botHostGrantEpoch,
+                payloadPolicyRevision: lease.payload.policyRevision ?? null,
+                timeTrusted: trustedTime.trusted,
+                timeWindowOk: timeWindow.ok,
+                timeWindowError: timeWindow.ok ? null : timeWindow.error,
+                hadKidBeforeSync,
+                hasKidAfterSync,
+                verifyError: verified.error,
+            }));
             throw new BotError("auth/invalid");
+        }
         return lease;
     }
     async registerNode(signal) {

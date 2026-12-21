@@ -39,7 +39,7 @@ import {
   type BotRuntimeConfig,
 } from "./config.ts";
 import { ComputerBridgeServer } from "./computer-bridge.ts";
-import { BotDshDispatch } from "./dsh-dispatch.ts";
+import { BotDshDispatch, type DshTimelineReadRequest } from "./dsh-dispatch.ts";
 import { createDshTaskCall, createDshTaskExportReader, createDshTaskLookup, createDshTaskPendingReader } from "./dsh-task-call.ts";
 import { createTaskFileAuthorityCheck } from "./task-files.ts";
 import { DshTailnetRelayServer, openDirectDshSocket, type DshDialer } from "./dsh-transport.ts";
@@ -80,6 +80,7 @@ export * from "./model-catalog.ts";
 export * from "./admission.ts";
 export * from "./platform-sync.ts";
 export * from "./notifications.ts";
+export * from "./timeline-observer.ts";
 export * from "./cli-connections.ts";
 export * from "./cli-process.ts";
 export * from "./cli-store.ts";
@@ -207,6 +208,8 @@ export interface BotRuntimeServerOptions {
   readonly spaceKnowledge?: SpaceKnowledgePort;
   /** Trusted fixture injection for the built-in knowledge service (dedicated Notion upstream, Git runner, DNS). */
   readonly knowledgeService?: Pick<BotKnowledgeServiceOptions, "notionUpstream" | "gitRunner" | "network" | "env" | "log">;
+  /** Authoritative Runtime projection check. Defaults to BotLedger's durable Timeline projection registry. */
+  readonly timelineProjection?: (session: import("./admission.ts").BotSessionActor, request: DshTimelineReadRequest) => boolean;
 }
 
 export interface RunningBotRuntime {
@@ -497,8 +500,9 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     taskSync: () => platformSyncRef,
     taskWrites: dshTaskWrites,
     ...(dshTaskWrites ? { taskActions: dshTaskActions(config) } : {}),
-    ...(taskFiles ? { onEnforcePolicy: () => { taskFiles.enforce(); } } : {}),
-    issueLease: (body, signal) => {
+     ...(taskFiles ? { onEnforcePolicy: () => { taskFiles.enforce(); } } : {}),
+     timelineProjection: options.timelineProjection ?? ((_session, request) => ledger.isTimelineProjectionRegistered(request)),
+     issueLease: (body, signal) => {
       if (!platformSyncRef) throw new BotError("dsh/unavailable");
       return platformSyncRef.issueDshLease(body, signal);
     },

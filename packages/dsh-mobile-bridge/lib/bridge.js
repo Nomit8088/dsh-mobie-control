@@ -11,7 +11,7 @@ import { BridgeError, parsePersonalHostRequest, toWireError } from "@dsh-mobile/
 import { PersonalHost } from "./personal-host.js";
 import { DispatchObservation, dispatchRpcId } from "./dispatch-observation.js";
 import { BOT_TASK_EXPORT_CHUNK_BYTES, isBotTaskReadMethod } from "@dsh-mobile/protocol";
-import { BOT_DSH_METHODS, isTailnetHost, makeResError, makeResOk, platformCanonicalJson } from "@dsh-mobile/protocol";
+import { BOT_DSH_METHODS, botDshTimelineConnectionScopeDigest, botDshTimelineScopeDigest, isTailnetHost, makeResError, makeResOk, parseDshTimelineLocateRequest, parseDshTimelineSummaryRequest, platformCanonicalJson } from "@dsh-mobile/protocol";
 import { CAP_NAS, NAS_LIMITS, parseNasTarget, parseNasReadRequest } from "@dsh-mobile/protocol";
 import { b64urlEncode, deriveHostId, newHostBootId, nowMs } from "@dsh-mobile/protocol";
 import { generateEd25519Identity } from "@dsh-mobile/protocol";
@@ -254,12 +254,14 @@ export class Bridge {
     taskContexts = new Map();
     taskInventory;
     taskBindingVerifier;
+    timelineBindingVerifier;
     cordisTaskHost;
     taskResourceAdapter;
     constructor(ctx, config, platformTest, inventory, taskCommands) {
         this.taskCommands = taskCommands;
         this.taskInventory = inventory;
         this.taskBindingVerifier = platformTest?.taskBindingVerifier;
+        this.timelineBindingVerifier = platformTest?.timelineBindingVerifier;
         this.platformTest = platformTest;
         this.ctx = ctx;
         this.goals = new GoalService(ctx, ctx.sessionController);
@@ -1507,6 +1509,34 @@ export class Bridge {
             return false;
         }
     }
+    timelineBindingAllowed(scope, binding) {
+        if (this.timelineBindingVerifier)
+            return this.timelineBindingVerifier(binding);
+        const plane = this.platformPlane;
+        if (!plane)
+            return false;
+        try {
+            const time = plane.time();
+            const policy = plane.authority.effectivePolicy();
+            const registry = this.optionalService("workspaceRegistry");
+            const workspace = registry?.list().find(item => item.id === binding.workspaceId && item.sessionIds.includes(binding.sessionId));
+            const grant = policy?.botHostGrants?.find(item => item.accountId === binding.accountId && item.nodeId === binding.nodeId);
+            return time.trusted && plane.authority.isLoaded && plane.authority.unavailable === undefined
+                && policy !== null && policy !== undefined && policy.hostId === binding.hostId
+                && policy.policyRevision === binding.policyRevision && policy.mode === "exclusive"
+                && policy.hostStatus === "enabled" && policy.hostApproval === "approved"
+                && policy.exclusiveOwnerAccountId === binding.accountId
+                && policy.issuedAt <= time.now && time.now < policy.expiresAt
+                && binding.accountId === scope.accountId && binding.nodeId === scope.nodeId
+                && binding.hostId === scope.hostId && binding.grantEpoch === scope.grantEpoch
+                && binding.bindingRevision > 0 && grant?.grantEpoch === binding.grantEpoch
+                && policy.members.some(item => item.accountId === binding.accountId && item.status === "enabled")
+                && workspace !== undefined;
+        }
+        catch {
+            return false;
+        }
+    }
     async handleBotDshRequest(scope, frame) {
         if (this.taskModeActive || scope.taskLease)
             throw new BridgeError("permission/denied");
@@ -1523,6 +1553,58 @@ export class Bridge {
             throw new BridgeError('permission/denied');
         }
         switch (method) {
+            case "session/timeline/summary": {
+                if (!scope.timelineScope || !scope.timelineLeaseId || !scope.timelineAuthEpoch || !scope.timelinePolicyRevision) {
+                    throw new BridgeError("capability/unavailable");
+                }
+                botDshArgs(args, "schemaVersion", "taskId", "attemptId", "sourceRef", "binding");
+                const request = parseDshTimelineSummaryRequest({ schemaVersion: 1, ...args });
+                if (!request || request.binding.accountId !== scope.accountId || request.binding.nodeId !== scope.nodeId
+                    || request.binding.hostId !== scope.hostId || request.binding.grantEpoch !== scope.grantEpoch
+                    || request.binding.policyRevision !== scope.timelinePolicyRevision || !scope.hostId || scope.grantEpoch === undefined
+                    || scope.timelineScope !== botDshTimelineConnectionScopeDigest(scope.timelineAuthEpoch, botDshTimelineScopeDigest({
+                        leaseId: scope.timelineLeaseId, accountId: request.binding.accountId, nodeId: request.binding.nodeId,
+                        botId: request.binding.botId, spaceId: request.binding.spaceId, threadId: request.binding.threadId,
+                        hostId: request.binding.hostId, grantEpoch: request.binding.grantEpoch,
+                        policyRevision: request.binding.policyRevision, authEpoch: scope.timelineAuthEpoch,
+                    }, sha256Hex), sha256Hex) || !this.timelineBindingAllowed(scope, request.binding))
+                    throw new BridgeError("permission/denied");
+                value = await this.collaboration.readTimelineSummary({ sessionId: request.binding.sessionId, taskId: request.taskId,
+                    attemptId: request.attemptId, treeId: request.binding.treeId, binding: request.binding }, { authorize: scope.authorize, archived: id => this.workspaces?.archivedSessionIds().includes(id) === true,
+                    accountId: scope.accountId, signal: AbortSignal.timeout(10_000), verifyTimelineBinding: binding => {
+                        if (!this.timelineBindingAllowed(scope, binding))
+                            throw new BridgeError("permission/denied");
+                    } });
+                break;
+            }
+            case "session/timeline/locate": {
+                if (!scope.timelineScope || !scope.timelineLeaseId || !scope.timelineAuthEpoch || !scope.timelinePolicyRevision) {
+                    throw new BridgeError("capability/unavailable");
+                }
+                botDshArgs(args, "schemaVersion", "binding");
+                const request = parseDshTimelineLocateRequest({ schemaVersion: 1, ...args });
+                if (!request || request.binding.accountId !== scope.accountId || request.binding.nodeId !== scope.nodeId
+                    || request.binding.hostId !== scope.hostId || request.binding.grantEpoch !== scope.grantEpoch
+                    || request.binding.policyRevision !== scope.timelinePolicyRevision || !scope.hostId || scope.grantEpoch === undefined
+                    || scope.timelineScope !== botDshTimelineConnectionScopeDigest(scope.timelineAuthEpoch, botDshTimelineScopeDigest({
+                        leaseId: scope.timelineLeaseId, accountId: request.binding.accountId, nodeId: request.binding.nodeId,
+                        botId: request.binding.botId, spaceId: request.binding.spaceId, threadId: request.binding.threadId,
+                        hostId: request.binding.hostId, grantEpoch: request.binding.grantEpoch,
+                        policyRevision: request.binding.policyRevision, authEpoch: scope.timelineAuthEpoch,
+                    }, sha256Hex), sha256Hex) || !this.timelineBindingAllowed(scope, request.binding))
+                    throw new BridgeError("permission/denied");
+                value = await this.collaboration.locateTimeline({ sessionId: request.binding.sessionId, binding: request.binding }, {
+                    authorize: scope.authorize,
+                    archived: id => this.workspaces?.archivedSessionIds().includes(id) === true,
+                    accountId: scope.accountId,
+                    signal: AbortSignal.timeout(10_000),
+                    verifyTimelineBinding: binding => {
+                        if (!this.timelineBindingAllowed(scope, binding))
+                            throw new BridgeError("permission/denied");
+                    },
+                });
+                break;
+            }
             case 'personal/control': {
                 const request = parsePersonalHostRequest(args);
                 const grant = this.config.personalBot;

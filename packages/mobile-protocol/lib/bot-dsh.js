@@ -3,6 +3,7 @@ import { platformCanonicalJson } from "./platform-sign.js";
 import { isBotNodeId, isPlatformBase64url, parsePlatformSigned, platformExact, platformInteger, } from "./platform.js";
 import { isTailnetHost } from "./tailnet.js";
 import { utf8 } from "./util.js";
+import { BOT_CAP_DSH_TIMELINE_READ } from "./bot-dsh-timeline.js";
 export const BOT_DSH_PATH = "/mobile/bot-v1";
 export const BOT_CAP_DSH_DISPATCH = "bot/v1/dsh-dispatch";
 export const PLATFORM_APP_BOT_DSH_HOSTS_PATH = "/api/v1/app/bot-dsh/hosts";
@@ -12,9 +13,11 @@ export const BOT_DSH_MAX_HOSTS = 256;
 export const BOT_DSH_MAX_RECEIPTS_PER_TURN = 8;
 export const BOT_DSH_OBSERVE = 'coord/observe-v1';
 export const BOT_DSH_OBSERVE_HEADER = 'x-cetus-observe';
+export const BOT_DSH_TIMELINE_HEADER = 'x-cetus-dsh-timeline-read';
 export const BOT_DSH_METHODS = [
     "workspace/list", "session/list", "session/list/page", "session/search", "session/history",
     "session/activity", "session/settings/get", "pending/snapshot", "session/create", "session/send", "session/stop", "personal/control", "coord/observe",
+    "session/timeline/summary", "session/timeline/locate",
 ];
 const version = (v) => v === 1;
 const positive = (v) => platformInteger(v) && v > 0;
@@ -67,14 +70,17 @@ export function parseBotDshSignedLease(v) {
 }
 const digest = (v) => typeof v === 'string' && /^[a-f0-9]{64}$/u.test(v);
 const observeCapability = (v) => v === BOT_DSH_OBSERVE;
+const timelineCapability = (v) => v === BOT_CAP_DSH_TIMELINE_READ;
 const offerFields = {
     t: (t) => t === "platform/bot-offer", schemaVersion: version, lease: (l) => parseBotDshSignedLease(l) !== null, connectionNonce: nonce,
 };
 export const parseBotDshOffer = (v) => platformParseData(v, value => platformExact(value, offerFields)
-    || platformExact(value, { ...offerFields, observe: o => platformExact(o, { capability: observeCapability, scopeDigest: digest }) }));
-export function isBotDshAccepted(v, observe) {
+    || platformExact(value, { ...offerFields, observe: o => platformExact(o, { capability: observeCapability, scopeDigest: digest }) })
+    || platformExact(value, { ...offerFields, timeline: o => platformExact(o, { capability: timelineCapability, scopeDigest: digest }) })
+    || platformExact(value, { ...offerFields, observe: o => platformExact(o, { capability: observeCapability, scopeDigest: digest }), timeline: o => platformExact(o, { capability: timelineCapability, scopeDigest: digest }) }));
+export function isBotDshAccepted(v, observe, timeline = false) {
     const fields = { t: (t) => t === 'platform/bot-accepted', schemaVersion: version };
-    return platformExact(v, observe ? { ...fields, observe: observeCapability } : fields);
+    return platformExact(v, observe || timeline ? { ...fields, ...(observe ? { observe: observeCapability } : {}), ...(timeline ? { timeline: timelineCapability } : {}) } : fields);
 }
 const dispatchId = (v) => typeof v === 'string' && /^bot_[a-f0-9]{32}$/u.test(v);
 export const parseDshObserveRequest = (v) => platformParseData(v, value => platformExact(value, {

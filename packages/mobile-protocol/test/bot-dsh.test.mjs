@@ -19,7 +19,7 @@ test('Bot DSH lease has its own purpose, host audience and 25-second upper bound
     audience: { kind: 'host', hostId }, kid: authority.kid,
     payload: { schemaVersion: 1, leaseId: `lease_${'A'.repeat(22)}`, accountId, hostId,
       hostPublicKey: newKey().publicKey, nodeId, nodeKeyFingerprint: 'b'.repeat(64),
-      authEpoch: epoch, botHostGrantEpoch: 1, issuedAt: 1000, expiresAt: 26_000 } };
+      authEpoch: epoch, botHostGrantEpoch: 1, policyRevision: 1, issuedAt: 1000, expiresAt: 26_000 } };
   const lease = { ...unsigned, signature: sign(null, p.platformSigningBytes(unsigned), authority.privateKey).toString('base64url') };
   const context = { purpose: lease.purpose, issuer, audience: lease.audience, verify: verifyRaw,
     time: { now: 1000, lastTrustedNow: 1000, trusted: true },
@@ -38,12 +38,22 @@ test('Bot DSH lease has its own purpose, host audience and 25-second upper bound
   assert.deepEqual(p.parseBotDshOffer(offer), offer);
   assert.equal(p.parseBotDshOffer({ ...offer, schemaVersion: 2 }), null);
   assert.equal(p.parseBotDshOffer({ ...offer, requestedCaps: ['dsh/tasks/v1'] }), null);
+  const timelineOffer = { ...offer, timeline: { capability: p.BOT_CAP_DSH_TIMELINE_READ, scopeDigest: 'c'.repeat(64) } };
+  assert.deepEqual(p.parseBotDshOffer(timelineOffer), timelineOffer);
+  assert.equal(p.isBotDshAccepted({ t: 'platform/bot-accepted', schemaVersion: 1, timeline: p.BOT_CAP_DSH_TIMELINE_READ }, false, true), true);
+  assert.equal(p.isBotDshAccepted({ t: 'platform/bot-accepted', schemaVersion: 1 }, false, true), false);
   const request = { accountId, hostId, grantEpoch: 1 };
   assert.deepEqual(p.parseBotDshLeaseRequest(request), request);
   assert.equal(p.parseBotDshLeaseRequest({ ...request, purpose: 'discover' }), null);
   assert.equal(p.parseBotDshSignedLease({ ...lease, payload: { ...lease.payload, taskId: 'fixture' } }), null);
   const digest = createHash('sha256').update(p.platformCanonicalJson(offer)).digest('hex');
   assert.notDeepEqual(p.botDshProofSigningBytes('host-proof', digest, nonce), p.botDshProofSigningBytes('bot-node-proof', digest, nonce));
+
+  const { policyRevision: _omitted, ...legacyPayload } = unsigned.payload;
+  const legacyUnsigned = { ...unsigned, payload: legacyPayload };
+  const legacyLease = { ...legacyUnsigned, signature: sign(null, p.platformSigningBytes(legacyUnsigned), authority.privateKey).toString('base64url') };
+  assert.equal(p.verifyPlatformSigned(legacyLease, context).ok, true);
+  assert.equal(p.parseBotDshSignedLease({ ...legacyLease, payload: { ...legacyPayload, policyRevision: 0 } }), null);
 });
 
 test('Host policy cannot project a Bot grant outside its current enabled exclusive owner', () => {
