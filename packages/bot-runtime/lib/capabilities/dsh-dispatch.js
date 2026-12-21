@@ -83,10 +83,12 @@ export function createDshDispatchTools(options) {
                 request = args;
             }
             const target = await service.prepare(session, request, signal, options.hosts);
-            // In standard approval-gated `bot_dsh_dispatch` (non-aggregate), `service.prepare()` already
-            // verified live host authorization, workspace uniqueness, and `targetDigest`, and the user
-            // explicitly approves the preview card before execution. Keep `verifyLegacy` only for `stop`.
-            if (targets && request.action === "stop") {
+            // In standard inline approval-gated `bot_dsh_dispatch` (non-aggregate, non-detachable),
+            // `service.prepare()` already verified live host authorization, workspace uniqueness, and
+            // `targetDigest`, and the user explicitly approves the preview card before execution.
+            // Keep `verifyLegacy` for `stop` and detachable P4 pending-dispatch cards (which require a
+            // verified `targetRef` + `dispatchCatalog` for out-of-turn recheck).
+            if (targets && (request.action === "stop" || (!aggregate && options.detachable))) {
                 bound = await targets.verifyLegacy({ hostId: request.hostId, workspaceId: target.workspaceId ?? undefined,
                     sessionId: target.sessionId ?? undefined });
             }
@@ -145,7 +147,9 @@ export function createDshDispatchTools(options) {
                 sending = false;
                 if (!recorded)
                     options.onReceipt(result);
-                const attempt = requestId ? service.recordDispatchAttempt(session, approved.target, result.sessionId, requestId) : null;
+                const attempt = requestId && typeof service.recordDispatchAttempt === "function"
+                    ? service.recordDispatchAttempt(session, approved.target, result.sessionId, requestId)
+                    : null;
                 if (attempt) {
                     // Best-effort real tree discovery: never blocks a confirmed dispatch and never fabricates
                     // a projection when the Gateway lease omits policyRevision or DSH has not created a tree yet.

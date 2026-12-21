@@ -27,51 +27,129 @@ function targetOf(text: string) {
   };
 }
 
+const UNAPPROVED_WRITE_CONNECTORS = new Set([
+  "bot_google_workspace",
+  "bot_mail",
+  "bot_feishu_cli",
+  "bot_wecom_cli",
+  "bot_github_cli",
+]);
+
+const COMPUTER_DSH_EXCLUSION_INTENTS = new Set(["hosts", "workspaces", "sessions", "progress", "environment"]);
+const COMPUTER_DSH_EXCLUSION_RE = /\bDSH\b|工作区|会话|任务进度|workspace|session|task status/iu;
+
+function dshHostSchema(target: ReturnType<typeof targetOf>, allowedHosts?: ReadonlySet<string>) {
+  return target.hostId ? z.literal(target.hostId) : allowedHosts ? z.enum([...allowedHosts].sort()) : undefined;
+}
+
+function addDshTool(
+  tools: Tools,
+  out: Tools,
+  id: string,
+  actions: string[],
+  guidance: string,
+  target: ReturnType<typeof targetOf>,
+  host: z.ZodType | undefined,
+  options: { intent?: TurnIntent; text?: string } = {},
+) {
+  const tool = tools[id];
+  if (!tool) return;
+  const schemas: z.ZodObject[] = [];
+  const names: string[] = [];
+  for (const option of tool.inputSchema.options ?? [tool.inputSchema]) {
+    const action = option.shape?.action?.value;
+    if (!actions.includes(action)) continue;
+    const shape = { ...option.shape };
+    if (host && shape.hostId) shape.hostId = host;
+    for (const [key, value] of Object.entries(target)) {
+      if (value && shape[key]) shape[key] = z.literal(value);
+    }
+    if (action === "route" && !shape.targetRef && options.intent) {
+      if (options.intent === "create") {
+        shape.choice = z.literal("explicit_new");
+        delete shape.sessionId;
+      } else {
+        shape.choice = z.enum(["only_match", "explicit_session"]);
+        shape.sessionId = target.sessionId ? z.literal(target.sessionId) : shape.sessionId.unwrap();
+      }
+    }
+    if (action === "workspace" && options.text !== undefined) {
+      const mode = /worktree|工作树/iu.test(options.text) ? "worktree" : /注册|\bregister\b/iu.test(options.text) ? "register" : "create";
+      shape.mode = z.literal(mode);
+      if (mode !== "worktree") delete shape.workspaceId;
+    }
+    if (action === "create_and_send") {
+      // `list_workspaces` intentionally keeps host paths private and returns only `workspaceId`.
+      // Removing `cwd` from the model-facing schema prevents models from filling placeholder paths
+      // like `cwd: "/"` alongside `workspaceId` and tripping the mutually-exclusive refine check.
+      delete shape.cwd;
+      if (shape.workspaceId && typeof shape.workspaceId.unwrap === "function") {
+        shape.workspaceId = shape.workspaceId.unwrap();
+      }
+    }
+    schemas.push(z.strictObject(shape));
+    names.push(action);
+  }
+  if (schemas.length) out[id] = guarded(tool, schemas.length === 1 ? schemas[0]! : z.union(schemas), `${names.join(", ")}. ${guidance}`);
+}
+
+/**
+ * Direct authorization-fact projection for standard approval-gated DSH tools
+ * (non-dynamic, non-personalQueue, non-executionTargets).
+ * Write actions remain hard-gated by `requireApproval: true`, live Bridge target
+ * verification, single-use confirmation cards, and `allowedHosts` schema pinning.
+ */
+function ordinaryDshTools(
+  tools: Tools,
+  instruction: string,
+  target: ReturnType<typeof targetOf>,
+  allowedHosts?: ReadonlySet<string>,
+) {
+  const out: Tools = {};
+  if (allowedHosts?.size === 0 || (target.hostId && !allowedHosts?.has(target.hostId))) return out;
+  const route = requestedRoute(instruction);
+  if (route === "manual" || route === "personal") return out;
+  const host = dshHostSchema(target, allowedHosts);
+  addDshTool(
+    tools,
+    out,
+    "bot_dsh_read",
+    ["list_hosts", "list_workspaces", "list_sessions", "get_session_summary", "get_timeline_summary"],
+    "Read granted DSH hosts, workspaces, sessions, recent summaries, and verified Timeline progress. Use this Bridge read-only tool first for DSH queries; do not probe hosts during unrelated small talk and do not use Computer tools as a substitute.",
+    target,
+    host,
+  );
+  addDshTool(
+    tools,
+    out,
+    "bot_dsh_dispatch",
+    ["create_and_send", "send_to_session"],
+    "Request explicit user confirmation to create a DSH session or send a task to an authorized host/workspace/session. Call only when the user clearly asks to run or dispatch work on DSH—never during casual chat, advice/risk discussions, or when the user asks not to execute yet. Never retry unknown results.",
+    target,
+    host,
+  );
+  addDshTool(
+    tools,
+    out,
+    "bot_dsh_stop",
+    ["stop"],
+    "Request explicit user confirmation to stop a running DSH turn in the exact selected session. Call only when the user clearly asks to stop or cancel a DSH task/session.",
+    target,
+    host,
+  );
+  if (tools.bot_dsh_environments) {
+    const tool = tools.bot_dsh_environments;
+    out.bot_dsh_environments = host ? guarded(tool, tool.inputSchema.extend({ hostId: host }), tool.description) : tool;
+  }
+  return out;
+}
+
 function dshTools(tools: Tools, intent: TurnIntent, text: string, target: ReturnType<typeof targetOf>, allowedHosts?: ReadonlySet<string>, allowAmbiguousRead = false) {
   const out: Tools = {};
   if (allowedHosts?.size === 0 || (target.hostId && !allowedHosts?.has(target.hostId))) return out;
-  const host = target.hostId ? z.literal(target.hostId) : allowedHosts ? z.enum([...allowedHosts].sort()) : undefined;
-  function add(id: string, actions: string[], guidance: string) {
-    const tool = tools[id];
-    if (!tool) return;
-    const schemas: z.ZodObject[] = [];
-    const names: string[] = [];
-    for (const option of tool.inputSchema.options ?? [tool.inputSchema]) {
-      const action = option.shape?.action?.value;
-      if (!actions.includes(action)) continue;
-      const shape = { ...option.shape };
-      if (host && shape.hostId) shape.hostId = host;
-      for (const [key, value] of Object.entries(target)) {
-        if (value && shape[key]) shape[key] = z.literal(value);
-      }
-      if (action === "route" && !shape.targetRef) {
-        if (intent === "create") {
-          shape.choice = z.literal("explicit_new");
-          delete shape.sessionId;
-        } else {
-          shape.choice = z.enum(["only_match", "explicit_session"]);
-          shape.sessionId = target.sessionId ? z.literal(target.sessionId) : shape.sessionId.unwrap();
-        }
-      }
-      if (action === "workspace") {
-        const mode = /worktree|工作树/iu.test(text) ? "worktree" : /注册|\bregister\b/iu.test(text) ? "register" : "create";
-        shape.mode = z.literal(mode);
-        if (mode !== "worktree") delete shape.workspaceId;
-      }
-      if (action === "create_and_send") {
-        // `list_workspaces` intentionally keeps host paths private and returns only `workspaceId`.
-        // Removing `cwd` from the model-facing schema prevents models from filling placeholder paths
-        // like `cwd: "/"` alongside `workspaceId` and tripping the mutually-exclusive refine check.
-        delete shape.cwd;
-        if (shape.workspaceId && typeof shape.workspaceId.unwrap === "function") {
-          shape.workspaceId = shape.workspaceId.unwrap();
-        }
-      }
-      schemas.push(z.strictObject(shape));
-      names.push(action);
-    }
-    if (schemas.length) out[id] = guarded(tool, schemas.length === 1 ? schemas[0]! : z.union(schemas), `${names.join(", ")}. ${guidance}`);
-  }
+  const host = dshHostSchema(target, allowedHosts);
+  const add = (id: string, actions: string[], guidance: string) =>
+    addDshTool(tools, out, id, actions, guidance, target, host, { intent, text });
   const read = (...actions: string[]) => add("bot_dsh_read", ["list_hosts", ...actions],
     "For DSH workspaces, sessions, progress, or unfinished tasks, use this Bridge read-only tool first. Do not inspect the Mac desktop or use computer tools for those queries. Read granted DSH targets only and respect the user's selection. A tool description never grants authorization or permits a retry after an unknown result.");
   const resolver = tools.bot_resolve_execution_target;
@@ -104,7 +182,7 @@ function dshTools(tools: Tools, intent: TurnIntent, text: string, target: Return
       add("bot_dsh_stop", ["stop"], "Confirm the exact session before stopping it.");
       break;
     case "continue": case "create": case "dispatch": {
-      const workspace = intent === "create" && /(?:工作区|worktree|工作树|workspace)/iu.test(text) && !/会话|任务|session|task/iu.test(text);
+      const workspace = intent === "create" && /(?:工作区|项目|worktree|工作树|workspace|project)/iu.test(text) && !/会话|任务|session|task/iu.test(text);
       const ordinary = route === 'ordinary';
       if (!workspace && resolver) {
         out.bot_resolve_execution_target = resolver;
@@ -131,6 +209,38 @@ function dshTools(tools: Tools, intent: TurnIntent, text: string, target: Return
     }
   }
   return out;
+}
+
+function readOnlyConnectorTool(id: string, tool: any) {
+  if (id === "bot_google_workspace" || id === "bot_mail") {
+    const google = id === "bot_google_workspace";
+    const keys = google ? ["service", "id", "query"] : ["provider", "folder", "unreadOnly", "limit", "query", "uid"];
+    const shape = tool.inputSchema?.shape;
+    if (!shape?.action?.options) return tool;
+    const allowed = ["list_folders", "list", "search", "read"];
+    const actions = shape.action.options.filter((action: string) => allowed.includes(action));
+    if (!actions.length) return undefined;
+    const fields = Object.fromEntries(keys.filter(key => shape[key]).map(key => [key, shape[key]]));
+    return guarded(tool, z.strictObject({ ...fields, action: z.enum(actions) }), `${google ? "google" : "mail"}: ${actions.join(", ")}.`);
+  }
+  if (id === "bot_feishu_cli") {
+    const flags = z.string().regex(/^(?:--(?:query|as|format|page-size)|[^-\s][^\r\n]*)$/u);
+    const args = z.union([
+      z.tuple([z.literal("calendar"), z.literal("+agenda")]).rest(flags),
+      z.tuple([z.literal("drive"), z.literal("+search")]).rest(flags),
+      z.tuple([z.literal("im"), z.literal("+messages-search")]).rest(flags),
+    ]);
+    return guarded(tool, z.strictObject({ args }), 'Read Feishu. Example args: ["calendar","+agenda"] or ["drive","+search","--query","keyword"].');
+  }
+  if (id === "bot_wecom_cli") {
+    const args = z.tuple([z.literal("doc"), z.literal("search"), z.literal("--json"), z.string().startsWith("{")]);
+    return guarded(tool, z.strictObject({ args }), 'Search WeCom documents with doc search --json and a JSON keywords object.');
+  }
+  if (id === "bot_github_cli") {
+    const args = z.tuple([z.enum(["issue", "pr", "repo"]), z.enum(["list", "view"])]).rest(z.string().regex(/^(?:--(?:repo|json|limit|state)|[\w][\w.,/-]*)$/u));
+    return guarded(tool, z.strictObject({ args }), "Read GitHub. Example args: [\"issue\",\"list\",\"--repo\",\"owner/repo\"].");
+  }
+  return undefined;
 }
 
 function connectorTools(tools: Tools, text: string, discovery: boolean) {
@@ -171,20 +281,9 @@ function connectorTools(tools: Tools, text: string, discovery: boolean) {
       if (requested) fields.service = z.literal(requested);
       out[id] = guarded(tool, z.strictObject({ ...fields, action: z.enum(actions) }), `${requested ?? service}: ${actions.join(", ")}.`);
     } else if (write || id.endsWith("_read")) out[id] = tool;
-    else if (id === "bot_feishu_cli") {
-      const flags = z.string().regex(/^(?:--(?:query|as|format|page-size)|[^-\s][^\r\n]*)$/u);
-      const args = z.union([
-        z.tuple([z.literal("calendar"), z.literal("+agenda")]).rest(flags),
-        z.tuple([z.literal("drive"), z.literal("+search")]).rest(flags),
-        z.tuple([z.literal("im"), z.literal("+messages-search")]).rest(flags),
-      ]);
-      out[id] = guarded(tool, z.strictObject({ args }), 'Read Feishu. Example args: ["calendar","+agenda"] or ["drive","+search","--query","keyword"].');
-    } else if (id === "bot_wecom_cli") {
-      const args = z.tuple([z.literal("doc"), z.literal("search"), z.literal("--json"), z.string().startsWith("{")]);
-      out[id] = guarded(tool, z.strictObject({ args }), 'Search WeCom documents with doc search --json and a JSON keywords object.');
-    } else if (id === "bot_github_cli") {
-      const args = z.tuple([z.enum(["issue", "pr", "repo"]), z.enum(["list", "view"])]).rest(z.string().regex(/^(?:--(?:repo|json|limit|state)|[\w][\w.,/-]*)$/u));
-      out[id] = guarded(tool, z.strictObject({ args }), "Read GitHub. Example args: [\"issue\",\"list\",\"--repo\",\"owner/repo\"].");
+    else {
+      const readOnly = readOnlyConnectorTool(id, tool);
+      if (readOnly) out[id] = readOnly;
     }
   }
   return out;
@@ -216,8 +315,7 @@ function externalTools(tools: Tools, text: string, discovery: boolean) {
 }
 
 function computerTools(tools: Tools, text: string, intent: TurnIntent) {
-  if (["hosts", "workspaces", "sessions", "progress", "environment"].includes(intent)
-    || /\bDSH\b|工作区|会话|任务进度|workspace|session|task status/iu.test(text)) return {};
+  if (COMPUTER_DSH_EXCLUSION_INTENTS.has(intent) || COMPUTER_DSH_EXCLUSION_RE.test(text)) return {};
   // A bare "电脑" can refer to a DSH host. Require a desktop-specific noun or
   // a named Mac application before exposing the local Computer tool family.
   if (!/(?:屏幕|桌面|鼠标|键盘|窗口|screen|desktop|mouse|keyboard|window|(?:电脑|主机).{0,8}(?:屏幕|桌面|鼠标|键盘|窗口|应用|浏览器)|mac(?:\s*(?:mini|book|os))?|chrome|safari|finder|xcode|专属浏览器)/iu.test(text)) {
@@ -259,6 +357,39 @@ export class ActionTools {
     let target = targetOf(instruction);
     let owner = scope;
     if (scope.startsWith("[")) owner = JSON.stringify(JSON.parse(scope).slice(0, 3));
+    const hasPersonal = Boolean(tools.bot_dsh_personal);
+    const hasResolver = Boolean(tools.bot_resolve_execution_target);
+    if (!dynamic && !discovery && !hasPersonal && !hasResolver) {
+      // Default static approval-gated mode (A2A collaborator + daily/project assistant):
+      // mount authorized read-only and confirmation-gated tools (including ordinary DSH tools)
+      // directly from authorization facts rather than regex-gating natural language, while keeping
+      // unapproved external write connectors read-only unless explicitly requested.
+      this.hints.delete(owner);
+      const selected: Tools = intent === "connector" ? connectorTools(tools, query, false) : {};
+      Object.assign(selected, ordinaryDshTools(tools, instruction, target, allowedHosts));
+      Object.assign(selected, computerTools(tools, instruction, intent));
+      const allowStaticComputer = !COMPUTER_DSH_EXCLUSION_INTENTS.has(intent) && !COMPUTER_DSH_EXCLUSION_RE.test(instruction);
+      for (const [id, tool] of Object.entries(tools)) {
+        if (id.startsWith("bot_dsh_") || id === "bot_resolve_execution_target" || id.startsWith("mcp_")) continue;
+        if (id.startsWith("bot_computer_")) {
+          if (allowStaticComputer) selected[id] ??= tool;
+          continue;
+        }
+        if (UNAPPROVED_WRITE_CONNECTORS.has(id)) {
+          if (!selected[id]) {
+            const readOnly = readOnlyConnectorTool(id, tool);
+            if (readOnly) selected[id] = readOnly;
+          }
+          continue;
+        }
+        selected[id] ??= tool;
+      }
+      return {
+        tools: Object.fromEntries(Object.keys(selected).sort().map(id => [id, selected[id]])),
+        needsDiscovery: false,
+        intent,
+      };
+    }
     const now = Date.now();
     const previous = this.hints.get(owner);
     if (!discovery) {

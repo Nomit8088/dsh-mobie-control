@@ -23,6 +23,7 @@ export declare function createDshDispatchTools(options: {
     hosts?: ReadonlySet<string>;
     targets?: ExecutionTargets;
     aggregate?: boolean;
+    detachable?: boolean;
     checkTurn?: () => void;
     routeChoice?: BotSendTurnInput["routeChoice"];
     trackDispatch?: BotSendTurnInput["trackDispatch"];

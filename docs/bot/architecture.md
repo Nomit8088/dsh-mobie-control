@@ -694,7 +694,7 @@ App 与节点协商 `bot/v1/mail-connection` 与握手上下文中的 `mailConne
 
 [逐步装配](../../packages/bot-runtime/src/engine/mastra-engine.ts)沿用同一模型。意图不清时可用仅接受 `query` 的 `bot_discover_capabilities` 查询本地索引，无匹配返回空。每轮最多补载一次，下一步替换工具和提示，用户 MCP 只连接选定来源。第三方工具名称与自报的只读属性均不构成授权。明确目标、用户否定和服务端校验优先。五分钟内最多两次同范围追问能复用读取线索，换话题、清空与授权变化后失效。恢复审批按 Mastra 累计用量结算。旧调用不会自动重投。
 
-[开发委托](../../packages/bot-runtime/test/p2-delegation.test.mjs)按当前指令的主动作和目标选择工具。“修复搜索功能”可以委托，“检查搜索功能”只读。要求先征得本人同意时，整句限制也适用于跨服务的后续动作。等待期间不提供个人路由、创建、普通派发或停止动作，不切换通道。用户需在后续消息中明确本次要执行的任务，单独的“同意”不触发重投。可执行的普通委托仍走原审批，拒绝后不发送。
+[开发委托](../../packages/bot-runtime/test/p2-delegation.test.mjs)区分两类运行边界：在默认静态带确认卡路径（`p2.dynamic=false`、非 `personalQueue`、非 `executionTargets`）下，已授权的 `bot_dsh_read`、`bot_dsh_dispatch`（强制 `requireApproval: true`，无 `cwd`）与 `bot_dsh_stop`（强制 `requireApproval: true`）按授权事实直接挂载并锁定在 `allowedHosts`（点名未授权主机或显式指定受管/个人队列时拒绝挂载），与已授权的只读和带确认卡日常助手工具同回合协同，无审批的外部写连接器（CLI、Google Workspace、QQ 邮箱）保持只读收窄直至显式请求写操作；写副作用由人类确认卡、执行前实机二次核验与单次消费兜底，拒绝即零写入。启用 `p2.dynamic`、免确认个人队列（`bot_dsh_personal`）或聚合路由（`bot_resolve_execution_target`）时，继续按当前指令的主动作和目标做严格意图门禁：“修复搜索功能”可以委托，“检查搜索功能”只读；要求先征得本人同意时，等待期间不提供个人路由、创建、普通派发或停止动作，也不切换通道。
 
 [预算](../../packages/bot-runtime/src/engine/context-budget.ts)按模型窗口预留输出和工具结果，未配置窗口时采用节点热窗口。换题从获准的用户原话保留长期禁止、隐私、语言和格式要求与来源，明确的同类偏好更新可替换旧偏好。引文与代码示例不建立偏好。必要信息放不下时在模型请求前提示分批。预算关闭恢复原热窗口。稳定前缀把时间后置，工具按标识排序。线索键区分节点、账号、Bot、空间、话题、授权版本、模型和工具集，不缓存工具正文。供应商缓存命中需要单独观测。
 

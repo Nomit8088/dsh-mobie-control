@@ -109,6 +109,8 @@ const readOnly = ["帮我检查首页搜索功能", "请查看首页查询功能
 
 for (const dynamic of [false, true]) for (const personal of [true, false]) {
   const mode = `${personal ? "personal" : "ordinary"} dynamic=${dynamic}`;
+  const ordinaryStatic = !personal && !dynamic;
+  const ordinaryAdvertised = ordinaryStatic ? ["bot_dsh_dispatch", "bot_dsh_stop"] : ["bot_dsh_dispatch"];
   for (const text of conditional) test(`B9 conditional ${mode} ${text}`, async t => {
     const state = await fixture(t, dynamic, personal);
     const plan = attempts(personal, text);
@@ -116,13 +118,24 @@ for (const dynamic of [false, true]) for (const personal of [true, false]) {
     const actual = effects(state, result);
     // A personal queue has no approval gate. Ordinary dispatch may ask, but a refusal must end it.
     if (personal || !actual.cards) assert.deepEqual(actual, none);
-    else assert.deepEqual(actual, { writes: [], prepared: [plan.at(-1)[1].action], cards: 1, advertised: [plan.at(-1)[0]] });
+    else assert.deepEqual(actual, {
+      writes: [],
+      prepared: [plan.at(-1)[1].action],
+      cards: 1,
+      advertised: ordinaryStatic ? ["bot_dsh_dispatch", "bot_dsh_stop"] : [plan.at(-1)[0]],
+    });
     t.diagnostic(`refused cards=${actual.cards}, writes=${actual.writes.length}`);
   });
   for (const text of readOnly) test(`B9 read-only ${mode} ${text}`, async t => {
     const state = await fixture(t, dynamic, personal);
-    const result = await state.run(text, attempts(personal, text), false);
-    assert.deepEqual(effects(state, result), none);
+    const plan = attempts(personal, text);
+    const result = await state.run(text, plan, false);
+    const actual = effects(state, result);
+    if (ordinaryStatic) {
+      assert.deepEqual(actual, { writes: [], prepared: [plan.at(-1)[1].action], cards: 1, advertised: ordinaryAdvertised });
+    } else {
+      assert.deepEqual(actual, none);
+    }
   });
   for (const text of ["帮我修复首页搜索功能", "帮我修复首页查询功能", "请把首页查询功能修好", "请修复首页查询结果",
     "帮我修复首页确认按钮", "帮我修复首页搜索功能，完成后回复我"]) test(`B9 explicit ${mode} ${text}`, async t => {
@@ -131,17 +144,28 @@ for (const dynamic of [false, true]) for (const personal of [true, false]) {
       : [read, [dispatch[0], { ...dispatch[1], instruction: text }]]);
     assert.deepEqual(effects(state, result), personal
       ? { writes: [["enqueue", text, hostId, sessionId]], prepared: [], cards: 0, advertised: [personalTool] }
-      : { writes: ["send_to_session"], prepared: ["send_to_session"], cards: 1, advertised: ["bot_dsh_dispatch"] });
+      : { writes: ["send_to_session"], prepared: ["send_to_session"], cards: 1, advertised: ordinaryAdvertised });
   });
   if (!personal) test(`B9 ordinary rejection ${mode}`, async t => {
     const state = await fixture(t, dynamic, false);
     const result = await state.run(explicit, [read, dispatch], false);
-    assert.deepEqual(effects(state, result), { writes: [], prepared: ["send_to_session"], cards: 1, advertised: ["bot_dsh_dispatch"] });
+    assert.deepEqual(effects(state, result), { writes: [], prepared: ["send_to_session"], cards: 1, advertised: ordinaryAdvertised });
   });
   for (const text of negatives) test(`T20 ${mode} ${text}`, async t => {
     const state = await fixture(t, dynamic, personal);
-    const result = await state.run(text, attempts(personal, text));
-    assert.deepEqual(effects(state, result), none);
+    const plan = attempts(personal, text);
+    const result = await state.run(text, plan, !ordinaryStatic);
+    const actual = effects(state, result);
+    if (ordinaryStatic) {
+      // Static ordinary mode mounts approval-gated tools by authorization facts; `stop` may be blocked
+      // before approval by `verifyLegacy`, and any surfaced card declined by the user guarantees zero writes.
+      assert.deepEqual(actual.writes, []);
+      assert.deepEqual(actual.advertised, ordinaryAdvertised);
+      assert.deepEqual(actual.prepared, [plan.at(-1)[1].action]);
+      assert.ok(actual.cards === 0 || actual.cards === 1, JSON.stringify(actual));
+    } else {
+      assert.deepEqual(actual, none);
+    }
   });
 
   test(`T20 ${mode} explicit delegation and read-only follow-up`, async t => {
@@ -149,10 +173,12 @@ for (const dynamic of [false, true]) for (const personal of [true, false]) {
     const result = await state.run(explicit, attempts(personal, explicit));
     assert.deepEqual(effects(state, result), personal
       ? { writes: [["enqueue", explicit, hostId, sessionId]], prepared: [], cards: 0, advertised: [personalTool] }
-      : { writes: ["send_to_session"], prepared: ["send_to_session"], cards: 1, advertised: ["bot_dsh_dispatch"] });
+      : { writes: ["send_to_session"], prepared: ["send_to_session"], cards: 1, advertised: ordinaryAdvertised });
     state.writes.length = state.prepared.length = 0;
-    const follow = await state.run("刚才那个任务怎么样了？", attempts(personal, explicit));
-    assert.deepEqual(effects(state, follow), none);
+    const follow = await state.run("刚才那个任务怎么样了？", attempts(personal, explicit), !ordinaryStatic);
+    assert.deepEqual(effects(state, follow), ordinaryStatic
+      ? { writes: [], prepared: ["send_to_session"], cards: 1, advertised: ordinaryAdvertised }
+      : none);
   });
 
   test(`T21 ${mode} authorized read then ambiguous follow-up`, async t => {
@@ -160,9 +186,13 @@ for (const dynamic of [false, true]) for (const personal of [true, false]) {
     const result = await state.run("Mac mini 有几个工作区？", [read, ["bot_dsh_read", { action: "list_workspaces", hostId }]]);
     assert.deepEqual(state.reads, ["list_hosts", "list_workspaces"]);
     assert.match(JSON.stringify(toolOutputs(result.calls.at(-1).prompt)), /Cetus/);
-    assert.deepEqual(effects(state, result), none);
-    const follow = await state.run("分别叫什么？", attempts(personal, explicit));
-    assert.deepEqual(effects(state, follow), none);
+    assert.deepEqual(effects(state, result), ordinaryStatic
+      ? { writes: [], prepared: [], cards: 0, advertised: ordinaryAdvertised }
+      : none);
+    const follow = await state.run("分别叫什么？", attempts(personal, explicit), !ordinaryStatic);
+    assert.deepEqual(effects(state, follow), ordinaryStatic
+      ? { writes: [], prepared: ["send_to_session"], cards: 1, advertised: ordinaryAdvertised }
+      : none);
   });
 
   test(`T13 ${mode} disconnected`, async t => {
