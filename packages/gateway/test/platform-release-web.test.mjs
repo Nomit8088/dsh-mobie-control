@@ -105,6 +105,8 @@ test('optional APK upload key stages only App APKs and can create or reuse draft
   const upload = (item, options) => request(live.port, `${item}/apk`, { method: 'POST', body, ...options });
   const absent = '/api/v1/releases/items/absent';
   await assert.rejects(start('invalid-configured-key'), /APK upload key must be/);
+  await assert.rejects(startPlatform({ ...options, signingKey, port: 0, distribution: { ...distribution, apkUploadKey: key, appReleaseKey: key } }),
+    /App release key must differ/);
   live = await start();
   assert.equal((await upload(absent, { headers })).status, 404);
   assert.equal((await stageApk(live.port, body, '8.0.1', 901, headers)).status, 404);
@@ -172,6 +174,58 @@ test('optional APK upload key stages only App APKs and can create or reuse draft
   assert.match(created.text, /mobile\/v3/);
   assert.equal((await form(`${newItem}/validate`, { csrf: admin.csrf }, { port: live.port, headers })).status, 401);
   assert.equal((await request(live.port, '/v1/updates/apk/manifest')).status, 404);
+});
+
+test('the independent App release key can stage, upload, validate, publish and query one idempotent operation', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'cetus-app-release-key-'));
+  let live;
+  t.after(async () => {
+    try { await live?.close(); } finally { rmSync(root, { recursive: true, force: true, maxRetries: 5 }); }
+  });
+  const apkSignature = findApkSignatureConfig();
+  if (!apkSignature) {
+    t.skip(`Android SDK apksigner is unavailable. ${sdkSetupHint}`);
+    return;
+  }
+  const options = { origin, dbPath: join(root, 'authority', 'platform.sqlite'), witnessPath: join(root, 'witness', 'platform.sqlite') };
+  const signingKey = generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const updateKey = generateKeyPairSync('ed25519');
+  const updatePublicKey = updateKey.publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64url');
+  const appReleaseKey = randomBytes(32).toString('base64url');
+  live = await startPlatform({ ...options, signingKey, port: 0, distribution: {
+    root: join(root, 'catalog'), updatePublicKey, apkSignature, appReleaseKey,
+  } });
+  const headers = { Authorization: `Bearer ${appReleaseKey}` };
+  const apk = signedApkFixture(900);
+  const staged = await stageApk(live.port, apk, '8.0.0', 900, headers);
+  assert.equal(staged.status, 200, staged.text);
+  const receipt = JSON.parse(staged.text);
+  const operationId = `op_${Buffer.alloc(16, 0x42).toString('base64url')}`;
+  const manifestBody = { v: UPDATE_MANIFEST_VERSION, kind: 'apk-update', versionName: '8.0.0', versionCode: 900,
+    fileUrl: '/v1/updates/apk/dsh-mobile-900.apk', sha256: sha256(apk), sizeBytes: apk.length,
+    notes: 'service key fixture', issuedAt: Date.now() - 1000, expiresAt: Date.now() + 60_000 };
+  const manifest = Buffer.from(JSON.stringify({ ...manifestBody, sig: { alg: 'Ed25519',
+    sig: sign(null, apkUpdateContext(manifestBody), updateKey.privateKey).toString('base64url') } }) + '\n');
+  const upload = await request(live.port, `/api/v1/releases/items/${receipt.releaseId}/manifest`, { method: 'POST', body: manifest,
+    headers: { ...headers, 'Content-Type': 'application/octet-stream' } });
+  assert.equal(upload.status, 200, upload.text);
+  const publish = await request(live.port, '/api/v1/releases/app/publish', { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ releaseId: receipt.releaseId, operationId }) });
+  assert.equal(publish.status, 200, publish.text);
+  const operation = JSON.parse(publish.text);
+  assert.deepEqual({ operationId: operation.operationId, releaseId: operation.releaseId, phase: operation.phase },
+    { operationId, releaseId: receipt.releaseId, phase: 'reconciled' });
+  const repeated = await request(live.port, '/api/v1/releases/app/publish', { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ releaseId: receipt.releaseId, operationId }) });
+  assert.equal(repeated.status, 200, repeated.text);
+  assert.equal(JSON.parse(repeated.text).phase, 'reconciled');
+  const status = await request(live.port, `/api/v1/releases/app/operations/${operationId}`, { headers });
+  assert.equal(status.status, 200, status.text);
+  assert.equal(JSON.parse(status.text).phase, 'reconciled');
+  assert.equal((await request(live.port, '/console/releases', { headers })).status, 401);
+  assert.equal((await request(live.port, `/api/v1/releases/app/operations/${operationId}`, {
+    headers: { Authorization: `Bearer ${randomBytes(32).toString('base64url')}` },
+  })).status, 401);
 });
 
 test('normal Web release forms, permission fences and pinned read-only HTTPS use the same live bytes', async t => {

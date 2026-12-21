@@ -2298,22 +2298,24 @@ Gateway 校验制品并决定对外发布的版本。App 和 Android 独立验�
 
 `platform-start` 的 `/console/releases` 使用管理员 Web 会话、精确 Origin 与 CSRF。管理员上传 APK 和离线签名清单原文，服务验证格式、大小、摘要、有效期、签名及递增 `versionCode`。Bridge 和 Gateway 登记受控的版本化制品或镜像 digest；DSH 只做安装版本库存。旧 `/admin/updates` 和单件摘要支持已发布历史库存查询，旧 token 写操作返回 410；旧发布域的变更记录保留为历史证据。
 
-可选的 `POST /api/v1/releases/app/apk` 接收原始 APK 字节，使用 `Content-Type: application/vnd.android.package-archive`，并提交 `Content-Length`（1 至 256 MiB 对应字节数）、`X-Cetus-Version`（`X.Y.Z`）、`X-Cetus-Version-Code`（1 至 2100000000 的十进制整数）和 `X-Cetus-Apk-Sha256`（64 个小写十六进制字符）。Gateway 校验接收字节的 SHA-256 后，在同一账本事务中创建或复用该 App 版本的草稿并登记 APK。新建草稿的协议兼容字段使用当前 `mobile/v3`。成功返回 HTTP 200，JSON 包含 `stored: true`、`releaseId`、`version`、`versionCode`、`sha256` 和 `sizeBytes`。同一 APK 重试返回同一草稿；同版本的构建号或文件冲突，以及草稿已进入发布操作、发布或撤回，返回 409。草稿与 APK 暂存后需走管理员签名清单、校验和发布流程。
+可选的 `POST /api/v1/releases/app/apk` 接收原始 APK 字节，使用 `Content-Type: application/vnd.android.package-archive`，并提交 `Content-Length`（1 至 256 MiB 对应字节数）、`X-Cetus-Version`（`X.Y.Z`）、`X-Cetus-Version-Code`（1 至 2100000000 的十进制整数）和 `X-Cetus-Apk-Sha256`（64 个小写十六进制字符）。Gateway 校验接收字节的 SHA-256 后，在同一账本事务中创建或复用该 App 版本的草稿并登记 APK。新建草稿的协议兼容字段使用当前 `mobile/v3`。成功返回 HTTP 200，JSON 包含 `stored: true`、`releaseId`、`version`、`versionCode`、`sha256` 和 `sizeBytes`。同一 APK 重试返回同一草稿；同版本的构建号或文件冲突，以及草稿已进入发布操作、发布或撤回，返回 409。旧的 `CETUS_APK_UPLOAD_KEY_FILE` 只允许该 APK 暂存端点。
+
+配置独立 `CETUS_APP_RELEASE_KEY_FILE` 后，自动发布端点使用另一个 32 字节 Bearer key。该密钥可暂存 App APK，并可调用 `POST /api/v1/releases/items/<releaseId>/manifest` 以 `application/octet-stream` 上传不超过 64 KiB 的已签名清单、调用 `POST /api/v1/releases/app/publish` 并提交 `{ "releaseId": "...", "operationId": "op_..." }` 执行清单校验和 App 发布，以及调用 `GET /api/v1/releases/app/operations/<operationId>` 查询原操作。该密钥不能撤回版本、修改草稿字段或操作其他产品。发布操作沿用原 release/feed CAS 和未知结果规则。草稿、APK 和清单暂存后由会话的 `pnpm release:app` 命令按固定顺序完成这些调用。
 
 旧 `POST /api/v1/releases/items/<releaseId>/apk` 继续向已有 App 草稿上传 APK，成功回执为 `200 {"stored":true}`。两条路径均使用 `Authorization: Bearer <key>`，密钥缺失或错误返回 `401 auth/invalid`，端点停用时返回 `404 resource/not-found`。[部署和调用](../gateway/operations.md#用密钥上传-apk)
 
 发布或撤回以 release 修订和独立 feed 修订做 CAS，原 ID 绑定操作者和参数。中心先持久化操作意图与制品引用，再同步并原子切换 live，最后结算 SQLite 与审计。启动或按原 ID 重试时核对 live 摘要。目标已对外可见但最终提交异常时保留未知；目标匹配则补结算，原始值匹配且证据齐备则续行，其他值冻结该 feed。操作步骤见[网关运维](../gateway/operations.md#管理台发布与撤回)。
 
-### 5 发布流程（`tools/release/publish.mjs`）
+### 5 发布流程（`tools/release/app-release.mjs`）
 
 ```powershell
-node tools/release/publish.mjs --apk <release.apk> --secrets <密钥目录> --version-name 0.2.0 --notes "..."
+pnpm release:app --origin https://platform.example.com --apk <release.apk> --secrets <密钥目录> --notes "..."
 ```
 
 - `versionCode` **从 APK 里读**（`aapt2 dump badging`），并拒绝与 `--version-code` 不一致的输入：
   清单与 APK 不一致会让每台手机反复提示更新（清单更高）或永远看不到更新（清单更低）。
 - 写盘后**用公钥自验**才报告成功（"自验通过"≠"手机上一定通过"，但能挡掉绝大多数错误）。
-- 在管理员 Web 上传原 APK 与原 `manifest`，等待校验后发布。App 直接从 live 分发入口获取清单。撤回使相应的新 GET 返回 404，已经开始的传输可能完成，已安装版本由 Android 保留。
+- 命令会通过独立 App 发布密钥上传原 APK 与原 `manifest`，等待校验后发布。只有返回 `phase: "reconciled"` 才报告成功。App 直接从 live 分发入口获取清单。撤回使相应的新 GET 返回 404，已经开始的传输可能完成，已安装版本由 Android 保留。`publish.mjs` 仍可单独用于只生成离线清单和人工管理台流程。
 
 ### 6 App 侧
 

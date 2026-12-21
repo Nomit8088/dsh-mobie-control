@@ -22,6 +22,7 @@
 | `CETUS_TAILSCALE_TAILNET` | Cloud API 目标网络，默认 `-`，表示 OAuth client 所属 tailnet。 |
 | `CETUS_SECRETS_DIR`、`CETUS_WITNESS_DIR` | Compose 使用相同绝对路径挂载，只读密钥目录和可写见证目录。 |
 | `CETUS_APK_UPLOAD_KEY_FILE` | 可选。服务账号可读的 APK 上传密钥文件绝对路径，Compose 中放在只读密钥挂载内。[配置与请求样例](../docs/gateway/operations.md#用密钥上传-apk) |
+| `CETUS_APP_RELEASE_KEY_FILE` | 可选。独立的 App 自动发布密钥文件，内容为单个 base64url 编码的 32 字节值，必须与 APK 暂存密钥不同。仅允许 App 清单上传、校验发布和原操作查询。[自动发布](../docs/gateway/operations.md#会话自动发布-app) |
 | `CETUS_APK_JAVA_PATH`、`CETUS_APK_APKSIGNER_JAR`、`CETUS_APK_CERTIFICATE_SHA256`、`CETUS_DISTRIBUTION_*`、`CETUS_UPDATE_PUBLIC_KEY` | APK 签名准入、可选独立下载监听与更新公钥。[发布和接管配置](../docs/gateway/operations.md#发布写者与下载接管) |
 
 在目标 tailnet 配置 `tagOwners` 中的 `tag:phone`，为 Gateway 创建限定该标签的 OAuth client，授予 `auth_keys` 和 `devices:core`。允许 `tag:phone` 访问获准电脑的业务 TCP 端口（Bridge 默认 3780），检查已有 grants/ACL 的实际生效范围。电脑使用官方客户端加入目标网络。OAuth 密钥只交给 Gateway，启动时读取。只配置一个 secret 来源。无需 overlay 的部署应省略全部 `CETUS_TAILSCALE_*` 配置，此时手机申请入网会返回 `overlay/unavailable`。[手机登记、归属核对和撤销](../docs/gateway/operations.md#手机-overlay-登记与撤销)

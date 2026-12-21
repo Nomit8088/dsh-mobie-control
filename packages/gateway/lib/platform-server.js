@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { PLATFORM_BUSINESS_CONNECT_PATH } from '@dsh-mobile/protocol';
 import { PlatformReleaseCatalog, PlatformReleaseError } from "./platform-release.js";
-import { requireRelease } from "./platform-release-contract.js";
+import { releaseIdIsValid, requireRelease } from "./platform-release-contract.js";
 import { MAX_ARTIFACT_BYTES } from "./updates.js";
 import { PlatformOverlay } from "./platform-overlay.js";
 import { PlatformApi } from "./platform-api.js";
@@ -17,7 +17,7 @@ import { LeasePermissionError, PlatformHttpError, requirePlatform } from "./plat
 import { PlatformControl } from "./platform-control.js";
 import { code, page } from "./platform-console.js";
 import { handleConsoleBrandAsset } from "./platform-console-brand.js";
-import { header, htmlResponse, jsonResponse, originCheck, safeHeaders, tokenCheck } from "./platform-http-wire.js";
+import { exact, header, htmlResponse, jsonBody, jsonResponse, operationIdCheck, originCheck, safeHeaders, tokenCheck } from "./platform-http-wire.js";
 import { PlatformSigning } from "./platform-signing.js";
 import { PlatformStore } from "./platform-store.js";
 import { SigningUnavailableError } from "./trust-authority.js";
@@ -74,7 +74,10 @@ function timeoutValue(label, value, fallback) {
 }
 const releaseUploadPath = (path) => /^\/console\/releases\/items\/[A-Za-z0-9_-]{1,128}\/(?:apk|manifest)$/.test(path);
 const apkUploadPath = /^\/api\/v1\/releases\/items\/([A-Za-z0-9_-]{1,128})\/apk$/;
+const appManifestUploadPath = /^\/api\/v1\/releases\/items\/([A-Za-z0-9_-]{1,128})\/manifest$/;
+const appOperationStatusPath = /^\/api\/v1\/releases\/app\/operations\/(op_[A-Za-z0-9_-]{22})$/;
 const stageAppApkPath = '/api/v1/releases/app/apk';
+const publishAppPath = '/api/v1/releases/app/publish';
 // The server-level requestTimeout admits the largest upload, so the shorter
 // control-plane budget is enforced per request: a client that has not delivered
 // the full request body within requestMs loses the connection.
@@ -120,7 +123,15 @@ export async function startPlatform(options) {
     if (uploadKey !== undefined && !tokenCheck(uploadKey)) {
         throw new TypeError('APK upload key must be a base64url-encoded 32-byte token');
     }
+    const appReleaseKey = options.distribution?.appReleaseKey;
+    if (appReleaseKey !== undefined && !tokenCheck(appReleaseKey)) {
+        throw new TypeError('App release key must be a base64url-encoded 32-byte token');
+    }
+    if (uploadKey !== undefined && appReleaseKey !== undefined && uploadKey === appReleaseKey) {
+        throw new TypeError('App release key must differ from the APK upload key');
+    }
     const expectedUploadKey = uploadKey === undefined ? undefined : Buffer.from(uploadKey, 'ascii');
+    const expectedAppReleaseKey = appReleaseKey === undefined ? undefined : Buffer.from(appReleaseKey, 'ascii');
     const timeouts = {
         headersMs: timeoutValue('headers', options.timeouts?.headersMs, DEFAULT_PLATFORM_TIMEOUTS.headersMs),
         requestMs: timeoutValue('request', options.timeouts?.requestMs, DEFAULT_PLATFORM_TIMEOUTS.requestMs),
@@ -152,10 +163,14 @@ export async function startPlatform(options) {
             safeHeaders(res);
             const path = req.url ?? '';
             const apkUpload = apkUploadPath.exec(path);
+            const appManifestUpload = appManifestUploadPath.exec(path);
+            const appOperationStatus = appOperationStatusPath.exec(path);
             const stageAppApk = path === stageAppApkPath;
             if (releases !== undefined && validDistributionPath(path))
                 limitResponseStream(res, timeouts.downloadMs);
-            else if (releaseUploadPath(path) || (expectedUploadKey && (apkUpload || stageAppApk) && req.method === 'POST')) {
+            else if (releaseUploadPath(path)
+                || ((expectedUploadKey || expectedAppReleaseKey) && (apkUpload || stageAppApk) && req.method === 'POST')
+                || (expectedAppReleaseKey && appManifestUpload && req.method === 'POST')) {
                 req.setTimeout(timeouts.uploadMs, () => req.destroy());
             }
             else
@@ -171,12 +186,18 @@ export async function startPlatform(options) {
                 if (path.includes('//') || !/^\/(?:[A-Za-z0-9_/-]*[A-Za-z0-9_-])?$/.test(path))
                     throw new PlatformHttpError('request/invalid');
                 if (apkUpload || stageAppApk) {
-                    requirePlatform(releases && expectedUploadKey && req.method === 'POST', 'resource/not-found');
+                    requirePlatform(releases && (stageAppApk ? (expectedUploadKey || expectedAppReleaseKey) : expectedUploadKey) && req.method === 'POST', 'resource/not-found');
                     const authorize = () => {
                         const supplied = /^Bearer (\S+)$/i.exec(header(req, 'authorization') ?? '')?.[1];
-                        requirePlatform(tokenCheck(supplied) && timingSafeEqual(expectedUploadKey, Buffer.from(supplied, 'ascii')), 'auth/invalid');
+                        const matchesUpload = Boolean(expectedUploadKey && tokenCheck(supplied) && timingSafeEqual(expectedUploadKey, Buffer.from(supplied, 'ascii')));
+                        const matchesRelease = Boolean(expectedAppReleaseKey && tokenCheck(supplied) && timingSafeEqual(expectedAppReleaseKey, Buffer.from(supplied, 'ascii')));
+                        requirePlatform(apkUpload ? matchesUpload : matchesUpload || matchesRelease, 'auth/invalid');
                     };
-                    const actor = 'service:apk-upload-key';
+                    const supplied = /^Bearer (\S+)$/i.exec(header(req, 'authorization') ?? '')?.[1];
+                    const matchesUpload = Boolean(expectedUploadKey && tokenCheck(supplied) && timingSafeEqual(expectedUploadKey, Buffer.from(supplied, 'ascii')));
+                    const matchesRelease = Boolean(expectedAppReleaseKey && stageAppApk && tokenCheck(supplied) && timingSafeEqual(expectedAppReleaseKey, Buffer.from(supplied, 'ascii')));
+                    requirePlatform(matchesUpload || matchesRelease, 'auth/invalid');
+                    const actor = matchesRelease ? 'service:app-release-key' : 'service:apk-upload-key';
                     if (apkUpload) {
                         await releases.upload(apkUpload[1], 'apk', req, actor, authorize);
                         jsonResponse(res, 200, { stored: true });
@@ -196,6 +217,53 @@ export async function startPlatform(options) {
                         const receipt = await releases.stageAppApk(header(req, 'x-cetus-version'), Number(versionCode), { sha256, sizeBytes }, req, actor, authorize);
                         jsonResponse(res, 200, receipt);
                     }
+                    return;
+                }
+                if (appManifestUpload) {
+                    requirePlatform(releases && expectedAppReleaseKey && req.method === 'POST', 'resource/not-found');
+                    const authorize = () => {
+                        const supplied = /^Bearer (\S+)$/i.exec(header(req, 'authorization') ?? '')?.[1];
+                        requirePlatform(tokenCheck(supplied) && timingSafeEqual(expectedAppReleaseKey, Buffer.from(supplied, 'ascii')), 'auth/invalid');
+                    };
+                    authorize();
+                    requireRelease(header(req, 'content-type') === 'application/octet-stream', 'release/upload-content-type', 415);
+                    await releases.upload(appManifestUpload[1], 'manifest', req, 'service:app-release-key', authorize);
+                    jsonResponse(res, 200, { stored: true });
+                    return;
+                }
+                if (path === publishAppPath) {
+                    requirePlatform(releases && expectedAppReleaseKey && req.method === 'POST', 'resource/not-found');
+                    const authorize = () => {
+                        const supplied = /^Bearer (\S+)$/i.exec(header(req, 'authorization') ?? '')?.[1];
+                        requirePlatform(tokenCheck(supplied) && timingSafeEqual(expectedAppReleaseKey, Buffer.from(supplied, 'ascii')), 'auth/invalid');
+                    };
+                    authorize();
+                    const input = exact(await jsonBody(req), { releaseId: (value) => releaseIdIsValid(value), operationId: operationIdCheck });
+                    try {
+                        const operation = await releases.publishApp(input.releaseId, input.operationId, 'service:app-release-key', authorize);
+                        jsonResponse(res, 200, operation);
+                    }
+                    catch (error) {
+                        if (error instanceof PlatformReleaseError && error.code === 'release/unknown') {
+                            const operation = releases.getOperation(input.operationId);
+                            requireRelease(operation.product === 'app' && operation.actor === 'service:app-release-key', 'release/operation-not-found', 404);
+                            jsonResponse(res, 503, { error: error.code, operationId: operation.operationId, phase: operation.phase });
+                            return;
+                        }
+                        throw error;
+                    }
+                    return;
+                }
+                if (appOperationStatus) {
+                    requirePlatform(releases && expectedAppReleaseKey && req.method === 'GET', 'resource/not-found');
+                    const authorize = () => {
+                        const supplied = /^Bearer (\S+)$/i.exec(header(req, 'authorization') ?? '')?.[1];
+                        requirePlatform(tokenCheck(supplied) && timingSafeEqual(expectedAppReleaseKey, Buffer.from(supplied, 'ascii')), 'auth/invalid');
+                    };
+                    authorize();
+                    const operation = releases.getOperation(appOperationStatus[1]);
+                    requireRelease(operation.product === 'app' && operation.actor === 'service:app-release-key', 'release/operation-not-found', 404);
+                    jsonResponse(res, 200, operation);
                     return;
                 }
                 await api.handle(req, res, path);

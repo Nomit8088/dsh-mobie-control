@@ -179,7 +179,7 @@ App 版本源为包版本、Expo 版本及 `APP_VERSION_FALLBACK`。每次发布
 1. 更新版本与 [CHANGELOG](../../apps/mobile/CHANGELOG.md)，依[签名配置示例](../../apps/mobile/keystore.properties.example)准备仓库外的发布签名。
 2. 构建 Release APK，核对 `versionName`、`versionCode` 和 APK 签名。
 3. 使用[离线发布工具](../../tools/release/publish.mjs)为实际 APK 生成签名清单与发布目录。APK 安装签名和清单签名各有独立信任边界。
-4. 在 Gateway `/console/releases` 上传原 APK 与签名清单，校验后发布并记录操作 ID。通过实际更新地址复核 APK 与清单，再用真机验证查询、下载校验与覆盖安装。[网关运维](../gateway/operations.md)
+4. 默认使用会话自动发布命令将原 APK 和签名清单提交到 Gateway，校验后发布并记录操作 ID。命令为 `pnpm release:app --origin <https origin> --apk <release.apk> --secrets <密钥目录>`。没有自动发布密钥时，仍可在 Gateway `/console/releases` 手动上传原 APK 与签名清单并发布。通过实际更新地址复核 APK 与清单，再用真机验证查询、下载校验与覆盖安装。[网关运维](../gateway/operations.md)
 
 [原生更新接线](../../apps/mobile/src/native/index.ts)使用构建时的平台 HTTPS origin 获取 Gateway 已发布的签名清单和 APK。网络层核对系统 CA 与主机名，拒绝重定向。App 检查清单签名、有效期、构建号和 APK 字节。源码与当前更新产物的版本关系见[模块说明](../../apps/mobile/README.md)。
 

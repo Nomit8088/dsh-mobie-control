@@ -108,10 +108,13 @@ export async function runPlatformCommand(cmd: string, values: PlatformCliOptions
     const timeouts = parseTimeouts(values);
     const uploadKeyFile = process.env.CETUS_APK_UPLOAD_KEY_FILE;
     const apkUploadKey = uploadKeyFile === undefined ? undefined : readFileSync(uploadKeyFile, 'utf8').trim();
+    const appReleaseKeyFile = process.env.CETUS_APP_RELEASE_KEY_FILE;
+    const appReleaseKey = appReleaseKeyFile === undefined ? undefined : readFileSync(appReleaseKeyFile, 'utf8').trim();
     const live = await startPlatform({ ...options, overlayCloud: overlayCloudFromEnv(), pushProvider: pushProviderFromEnv(),
       webhookPush: { enabled: webhookPushEnabledFromEnv() }, skillLibrary: skillLibraryEnabledFromEnv(),
       signingKey: readFileSync(resolve(keyFile!)), port, timeouts,
-      distribution: { root: resolve(dataDir, 'release-catalog'), updatePublicKey: values['update-public-key'], https, apkSignature, apkUploadKey } });
+      distribution: { root: resolve(dataDir, 'release-catalog'), updatePublicKey: values['update-public-key'], https, apkSignature,
+        apkUploadKey, appReleaseKey } });
     console.log(JSON.stringify({ host: '127.0.0.1', port: live.port, origin: options.origin, distributionPort: live.distributionPort, timeouts: live.timeouts }));
     const shutdown = () => { void live.close(); };
     process.once('SIGINT', shutdown);

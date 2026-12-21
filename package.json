@@ -26,6 +26,7 @@
     "release:version": "node tools/release/module-release.mjs version",
     "release:prepare": "node tools/release/module-release.mjs prepare",
     "release:upload": "node tools/release/upload.mjs",
+    "release:app": "node tools/release/app-release.mjs",
     "build:bridge": "pnpm --filter @dsh-mobile/bridge build",
     "build:app": "pnpm --filter @dsh-mobile/mobile build",
     "build:app:macos": "bash tools/android-env/build-android.sh",

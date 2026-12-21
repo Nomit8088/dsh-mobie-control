@@ -21,6 +21,7 @@ export interface PlatformDistributionOptions {
     updatePublicKey?: string;
     apkSignature?: ApkSignatureConfig;
     apkUploadKey?: string;
+    appReleaseKey?: string;
     https?: {
         tls: Pick<HttpsOptions, 'cert' | 'key'>;
         port: number;

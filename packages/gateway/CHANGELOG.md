@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- 新增独立 `CETUS_APP_RELEASE_KEY_FILE` 与 App 自动发布 API。会话可使用 `pnpm release:app` 完成 APK 暂存、清单上传、校验和发布，密钥不能操作撤回、Bridge、Gateway 或其他管理台功能。发布响应丢失时按同一 `operationId` 查询，只有 `reconciled` 才报告成功。
+
 - 补充 [Bot–Bridge–DSH 接入规范](../../docs/shared/bot-bridge-extension.md)，记录 Gateway 对账号、Bot、主机授权、策略修订和 lease 的接入边界。
 
 - 现有 Bot 通知接口按当前登记和订阅修订支持阶段、关注、结果三类提醒，保留旧偏好。发布与点击解析均核对授权。

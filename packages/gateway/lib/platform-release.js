@@ -342,6 +342,31 @@ export class PlatformReleaseCatalog {
             return this.getRelease(releaseId);
         });
     }
+    /**
+     * Validate and publish an App release through the narrowly scoped automation key.
+     * The operation ID is the retry boundary. Repeating the request resumes or returns
+     * the same durable operation instead of creating a second publish operation.
+     */
+    async publishApp(releaseId, operationId, actor, authorize) {
+        requireRelease(releaseIdIsValid(releaseId), 'release/invalid-id');
+        let existing;
+        try {
+            existing = this.getOperation(operationId);
+        }
+        catch (error) {
+            if (!(error instanceof PlatformReleaseError) || error.code !== 'release/operation-not-found')
+                throw error;
+        }
+        if (existing) {
+            requireRelease(existing.product === 'app' && existing.releaseId === releaseId && existing.action === 'publish', 'release/operation-conflict', 409);
+            return this.operate({ operationId, releaseId, action: 'publish',
+                expectedRevision: existing.expectedRevision, expectedFeedRevision: existing.expectedFeedRevision }, actor, authorize);
+        }
+        const validated = await this.validate(releaseId, actor, authorize);
+        const feed = this.feed('app');
+        return this.operate({ operationId, releaseId, action: 'publish',
+            expectedRevision: validated.revision, expectedFeedRevision: feed.revision }, actor, authorize);
+    }
     async verifyAppManifest(release, apk, signed) {
         requireRelease(apk, 'release/artifacts-required', 409);
         requireRelease(this.key, 'release/update-key-unavailable', 503);

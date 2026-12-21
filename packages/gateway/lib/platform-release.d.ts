@@ -45,6 +45,12 @@ export declare class PlatformReleaseCatalog {
     upload(releaseId: string, kind: ReleaseUploadKind, req: IncomingMessage, actor: string, authorize: ReleaseAuthorize): Promise<PlatformRelease>;
     discardStagedUpload(releaseId: string, target: string, expectedRevision: number, actor: string, authorize: ReleaseAuthorize): PlatformRelease;
     validate(releaseId: string, actor: string, authorize: ReleaseAuthorize): Promise<PlatformRelease>;
+    /**
+     * Validate and publish an App release through the narrowly scoped automation key.
+     * The operation ID is the retry boundary. Repeating the request resumes or returns
+     * the same durable operation instead of creating a second publish operation.
+     */
+    publishApp(releaseId: string, operationId: string, actor: string, authorize: ReleaseAuthorize): Promise<ReleaseOperation>;
     private verifyAppManifest;
     private recordApkAdmission;
     private apkAdmissionMatches;

@@ -198,6 +198,22 @@ node packages/gateway/lib/cli.js audit --limit 50 --data-dir $distribution
 3. 记录原操作 ID，并从实际渠道核对发布或撤回。撤回清空当前 feed，保留发布与审计历史；App 下载的清单和 APK 新请求返回 404，已打开的下载可继续完成。已安装客户端保留本地版本。未校验 App 草稿可移除暂存文件。[发布账本](../../packages/gateway/src/platform-release.ts) · [当前下载实现](../../packages/gateway/src/platform-release-public.ts)
 4. 响应丢失或结算未知时按原操作 ID 重查，避免重发为新操作。中心核对实际 live 摘要，命中目标则补结算，命中前值且证据齐备则续行。存储暂不可读时下载返回 503。摘要可读且与目标、前值均不符时冻结该 feed，保留文件和记录供核对。[发布恢复](../../packages/gateway/src/platform-release.ts)
 
+### 会话自动发布 App
+
+为避免每次 App 构建后登录管理台，可在 Gateway 环境文件中配置独立的 `CETUS_APP_RELEASE_KEY_FILE`。该密钥必须是单个无填充 base64url 编码的 32 字节值，并且不能与 `CETUS_APK_UPLOAD_KEY_FILE` 相同。它只允许 App APK 暂存、清单上传、App 发布和本次发布操作的状态查询，不能撤回版本、发布 Bridge/Gateway 或访问管理台。
+
+本地会话在已经完成 APK 构建、签名和版本检查后运行：
+
+```sh
+pnpm release:app --origin https://platform.example.com \
+  --apk apps/mobile/android/app/build/outputs/apk/release/app-release.apk \
+  --secrets /path/to/release-secrets
+```
+
+`CETUS_APP_RELEASE_KEY` 可直接提供发布密钥，也可用 `CETUS_APP_RELEASE_KEY_FILE` 指向本机权限受控的文件。命令复用 `publish.mjs` 生成并自验清单，然后使用同一个 App 发布密钥暂存 APK、上传清单和发布。Gateway 仍执行 APK `versionCode` 递增、清单签名、APK 摘要、二进制版本、Android 证书准入、有效期和 feed CAS。所有重试都复用同一个由 release ID 与 APK 摘要确定的 `operationId`。
+
+命令只在 Gateway 返回 `phase: "reconciled"` 时报告成功。网络响应丢失时按同一个 operation ID 查询，遇到 `unknown`、版本冲突、签名错误、摘要不一致或 feed 冻结会停止，不创建新的发布操作。发布密钥轮换需要替换文件并重启 Gateway，旧密钥不会自动继续有效。
+
 ### 用密钥上传 APK
 
 在 `platform-start` 的运行环境设置 `CETUS_APK_UPLOAD_KEY_FILE` 指向服务账号可读的密钥文件。文件仅存放一个 32 字节随机值的无填充 base64url 编码（43 个字符），可用 `node -p "require('node:crypto').randomBytes(32).toString('base64url')"` 生成。生产可放在部署密钥目录中，文件权限设为 `0600` 或等效 ACL。Gateway 在启动时读取文件，轮换后重启服务。省略该环境变量时上传端点关闭。
