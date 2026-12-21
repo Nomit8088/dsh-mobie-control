@@ -135,6 +135,8 @@ export declare class BotAdmissionController {
     /** True only when node config explicitly opts into `dshDispatch.enabled && dshDispatch.taskWrites`. */
     taskWritesEnabled(): boolean;
     routeOptionsEnabled(): boolean;
+    /** True only when node config explicitly opts into `dshDispatch.personalQueue` (for Bridges with `personalBot` enabled). */
+    personalQueueEnabled(): boolean;
     coordEnabled(cap: string): boolean;
     coordTopicOptions(): {
         autoCreate: boolean;

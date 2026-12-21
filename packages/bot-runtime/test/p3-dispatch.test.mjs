@@ -420,3 +420,97 @@ test('A2A Timeline production wiring records independent task/attempt, locates r
     { code: 'dsh/target-changed' },
   );
 });
+
+test('personal Bots without explicit managedSpaces derive isolated Timeline spaces only while DSH dispatch is approved and enabled', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'p3-personal-space-'));
+  const ledger = new BotLedger(join(dir, 'ledger.sqlite'));
+  t.after(() => { ledger.close(); rmSync(dir, { recursive: true, force: true }); });
+  const key = generateBotEd25519KeyPair();
+  let hosts = [{ hostId, displayName: 'Mac mini', grantEpoch: 1 }];
+  const makeActor = botId => ({
+    accountId: 'acc_owner',
+    botId,
+    nodeId: 'bn_node',
+    context: { dshDispatch: true },
+    scope: { threadId: `main:${botId}:acc_owner`, personalDefinitionRevision: 1, permissions: { dshDispatch: true } },
+  });
+  const botA = makeActor('personal_bot_a');
+  const botB = makeActor('personal_bot_b');
+  const service = new BotDshDispatch({
+    admission: {
+      checkRuntimeAccess: () => ({ allowed: true, policy: {} }),
+      getAccountPolicy: () => ({ status: 'enabled', permissions: { dshDispatch: true }, dshHosts: hosts }),
+    },
+    ledger,
+    nodeKeyPair: generateBotEd25519KeyPair(),
+    timelineProjection: (_session, req) => ledger.isTimelineProjectionRegistered(req),
+    issueLease: async () => ({
+      payload: {
+        leaseId: 'lease_auto',
+        hostPublicKey: key.publicKeyB64Url,
+        authEpoch: { account: 2, host: 5, membership: 1, node: 2 },
+        policyRevision: 2864,
+      },
+    }),
+    dial: async () => {
+      let response;
+      return {
+        observeAdvertised: true,
+        timelineAdvertised: true,
+        send(text) {
+          const frame = JSON.parse(text);
+          if (frame.t === 'platform/bot-offer') {
+            const nonce = randomBytes(32).toString('base64url');
+            const proof = botDshProofSigningBytes('host-proof', nodeSha256Hex(Buffer.from(text)), nonce);
+            response = { t: 'platform/bot-challenge', schemaVersion: 1, nonce, hostProof: sign(null, proof, key.privateKey).toString('base64url') };
+          } else if (frame.t === 'platform/bot-hello') {
+            response = { t: 'platform/bot-accepted', schemaVersion: 1, timeline: 'bot/v1/dsh-timeline-read' };
+          } else if (frame.method === 'session/timeline/locate') {
+            response = { t: 'res', id: frame.id, ok: true, value: { schemaVersion: 1, sessionId: 's_cetus', activeTreeId: 'tree_cetus_1', treeIds: ['tree_cetus_1'] } };
+          } else if (frame.method === 'session/timeline/summary') {
+            const { taskId, attemptId, binding } = frame.args;
+            response = {
+              t: 'res', id: frame.id, ok: true, value: {
+                schemaVersion: 1, taskId, attemptId, sessionId: binding.sessionId, treeId: binding.treeId,
+                title: 'New Bot Tree', status: 'active', completedUnits: 1, totalUnits: 2, weightedProgress: 5000,
+                activeItems: ['s2'], pendingItems: [], pausedItems: [], blockedItems: [], recentResults: ['ok'],
+                observedAt: Date.now(), snapshotDigest: 'e'.repeat(64), freshness: 'fresh', truncated: false,
+              },
+            };
+          }
+        },
+        async next() { return JSON.stringify(response); },
+        close() {},
+      };
+    },
+  });
+
+  // Disabled DSH connection on botA => no Timeline space (fail-closed).
+  assert.equal(service.resolveTimelineSpaceId(botA), undefined);
+  ledger.setDshDispatchEnabled(botA.botId, botA.accountId, true);
+  ledger.setDshDispatchEnabled(botB.botId, botB.accountId, true);
+
+  const spaceA = service.resolveTimelineSpaceId(botA);
+  const spaceB = service.resolveTimelineSpaceId(botB);
+  assert.match(spaceA, /^space_[0-9a-f]{32}$/);
+  assert.match(spaceB, /^space_[0-9a-f]{32}$/);
+  assert.notEqual(spaceA, spaceB);
+
+  // Without approved DSH hosts, space derivation fails closed even if switch is enabled.
+  hosts = [];
+  assert.equal(service.resolveTimelineSpaceId(botA), undefined);
+  hosts = [{ hostId, displayName: 'Mac mini', grantEpoch: 1 }];
+
+  // End-to-end attempt -> locate -> projection -> summary works on a newly created personal Bot without bots.json managedSpaces.
+  const target = { host: hosts[0], switchRevision: ledger.getDshDispatchSettings(botA.botId, botA.accountId).revision, targetDigest: 'f'.repeat(64), workspaceId: 'ws_cetus', workspaceName: 'Repo', sessionId: null, sessionName: null };
+  const attempt = service.recordDispatchAttempt(botA, target, 's_cetus', 'bot_req_cetus');
+  assert.equal(attempt?.spaceId, spaceA);
+  const obs = await service.read(botA, { action: 'get_timeline_summary', hostId, sessionId: 's_cetus' }, signal);
+  assert.equal(obs.summary.treeId, 'tree_cetus_1');
+  assert.equal(obs.freshness, 'fresh');
+  // botB cannot read botA's session projection.
+  await assert.rejects(
+    () => service.read(botB, { action: 'get_timeline_summary', hostId, sessionId: 's_cetus' }, signal),
+    { code: 'permission/denied' },
+  );
+});

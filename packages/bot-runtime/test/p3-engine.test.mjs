@@ -155,13 +155,20 @@ for (const personal of [true, false]) for (const decision of ['confirm', 'change
   });
 }
 
-test('T04/05 逐步路径拒绝歧义且未知结果不再次审批或重投', async t => {
+test('T04/05 逐步路径经确认卡审批且未知结果不再次审批或重投', async t => {
   const f = await fixture(t, { enabled: false });
   const write = ['bot_dsh_dispatch', { action: 'send_to_session', hostId, sessionId, instruction: '修改首页' }];
   f.sessions.push({ ...f.sessions[0], sessionId: 'other' });
-  const denied = await f.run(text, { plan: [write] });
+  const denied = await f.run(text, {
+    plan: [write],
+    async onApproval({ confirmation }, engine) {
+      const { turnId, confirmId, toolCallId, argsDigest } = confirmation;
+      await engine.respondConfirmation({ scope: f.scope, turnId, confirmId, toolCallId, argsDigest, decision: { approved: false } });
+      return true;
+    },
+  });
   assert.ok(!denied.calls[0].tools.includes(resolver));
-  assert.equal(denied.confirmations.length, 0);
+  assert.equal(denied.confirmations.length, 1);
   assert.deepEqual(f.writes, []);
   f.sessions.pop();
   f.unknown = true;

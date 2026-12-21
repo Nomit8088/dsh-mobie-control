@@ -66,15 +66,18 @@ export function requestedRoute(text) {
 // the object comes first. A continuation still needs its own explicit target.
 const changeVerb = /^(?:修复|修好|修正|修补|修改|改好|改代码|实现|开发|重构|优化|完善|执行|运行|跑|验证|派发|提交|构建|部署|(?:fix|implement|repair|run|update|dispatch|build|deploy)\b)/iu;
 const objectFirst = /^(?:把|将).{1,80}?(?:改好|改成.+|修好|修复|修正|修一下|重构|实现|优化|部署|运行)(?:一下|好|掉|完成)?[吧啊！!\s]*$/u;
+// Explicit refusal aimed at the dispatch/creation action itself (not constraints inside a task body,
+// such as "create a session to run a read-only check without modifying files").
+const explicitDispatchNegated = /(?:勿|切莫|暂缓|暂且|禁止|无需|不(?:要|用|许|想|允许)|别(?:再)?)\s*(?:派发|执行|新建|创建|新开|发送|调用|提交|启动|运行)|\b(?:do not|don['’]t)\s+(?:dispatch|create|send|run|execute)\b/iu;
 function delegation(text) {
     // A reference to an already agreed plan can only continue a verified session.
     if (/^(?:请|帮我)?按刚才(?:确认的|的)?方案开发吧?[。！!]?$/u.test(text))
         return "continue";
     // A leading destination can precede the operative clause. Keep consent and negation checks on the whole turn.
-    const clauses = text.split(/[，,。；;\n]/u);
+    const clauses = text.split(/[，,。；;：\n]/u);
     const qualifier = /^(?:请|麻烦|这回|这次)?\s*(?:(?:版本(?:号)?\s*(?:为|是|[:：=])?\s*(?:v?\d+\.\d+(?:\.\d+)?)?)|(?:改派|转派|交由|改由|交给|指派|换到|请|让)(?:给|到|至)?\s*[\w.+ -]{0,96}\s*(?:执行|处理|负责|来改|来做)?)\s*$/iu;
     const head = (clauses.length > 1 && qualifier.test(clauses[0]) ? clauses[1] : clauses[0]).trim();
-    if (!development.test(head) && !/worktree|工作树/iu.test(head))
+    if (!development.test(head) && !/worktree|工作树|派发|任务/iu.test(head))
         return;
     const command = head.replace(/^(?:再)?(?:请|麻烦)?\s*(?:帮我|替我|给我)?\s*(?:用(?:普通|个人)(?:派发|通道|调度|队列))?\s*(?:现在|立即|直接|马上)?\s*/u, "")
         .replace(/^(?:please\s+)?(?:ask\s+dsh\s+to\s+)?/iu, "");
@@ -82,6 +85,24 @@ function delegation(text) {
         return;
     if (pendingConsent(text))
         return "deferred";
+    if (progressQuestion.test(text) || confirmationQuestion.test(text) || advice.test(text))
+        return;
+    // Direction A: when the leading clause itself is an unambiguous session creation or task dispatch
+    // request (without asking a question or forbidding dispatch), allow task-body constraints like
+    // "只读检查", "例如", "两步", "不要改文件" in later clauses because `bot_dsh_dispatch` is gated by
+    // live Bridge target verification and an explicit human approval card.
+    const headAllowsDispatch = affirmative(head) && !/[?？]|吗/u.test(head) && !explicitDispatchNegated.test(text);
+    if (headAllowsDispatch) {
+        if (/^(?:新建|创建|新开|开一个|建一个|create\b).{0,96}(?:会话|任务|session|task)/iu.test(command)
+            || /^在[^，,。；;]{1,96}\s*(?:帮我|替我|给我)?\s*(?:新建|创建|新开|开一个|建一个).{0,48}(?:会话|任务|session|task)/iu.test(command)
+            || /^(?:给|向|让|叫)\s*[^，,。；;]{1,64}?\s*(?:新建|创建|新开|开一个|建一个).{0,48}(?:会话|任务|session|task)/iu.test(command)) {
+            return "create";
+        }
+        if (/^(?:派发|发(?:一个|个)?任务).{0,64}/iu.test(command)
+            || /^(?:给|向|在|用|让|叫)\s*[^，,。；;]{1,64}?\s*(?:上|里|中|的[^，,。；;]{1,64})?\s*(?:帮我|替我|给我)?\s*(?:派发|发(?:一个|个)?任务|执行|运行|跑|修复|修好|修改|改好|开发|实现|重构|优化|排查)/iu.test(command)) {
+            return "dispatch";
+        }
+    }
     if (!affirmative(text))
         return;
     if (/^(?:请|麻烦)(?:让)?\s*[\w.+ -]{0,96}\s*来(?:改|修|优化|开发|重构)/iu.test(head))
@@ -99,8 +120,6 @@ function delegation(text) {
     if (/^(?:停止|停掉|中止|stop\b)/iu.test(command) && /会话|任务|session|task/iu.test(command))
         return "stop";
     if (/^(?:新建|创建|注册|新开|create\b|register\b).{0,96}(?:工作区|项目|会话|工作树|workspace|project|session|worktree)/iu.test(command))
-        return "create";
-    if (/^在[^，,。；;]{1,96}\s*(?:新建|创建|新开).{0,48}(?:会话|session)/iu.test(command))
         return "create";
     const action = command.replace(/^(?:安排|让|委托|交给)(?:我的)?(?:电脑|DSH)\s*/iu, "")
         .replace(/^(?:改派|转派|交由|改由|交给|指派|让)(?:给|到|至)?\s*[\w.+ -]{0,96}\s*(?:接手|负责|来)?(?=修复|修改|优化|开发|重构)/iu, "");

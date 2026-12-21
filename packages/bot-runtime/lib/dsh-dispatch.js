@@ -184,6 +184,24 @@ export class BotDshDispatch {
             return false;
         }
     }
+    /**
+     * Resolve the authoritative Timeline space scope for this authenticated Bot session.
+     * Requires an approved, enabled DSH dispatch connection (`usable(session)`).
+     * Explicit `managedSkillSpaceId` takes precedence; otherwise an exclusive personal Bot
+     * derives a deterministic private space strictly for DSH task/attempt/timeline isolation
+     * without granting any managed-skills or cross-Bot access.
+     */
+    resolveTimelineSpaceId(session) {
+        if (session.groupScope || session.context.dshDispatch !== true || !this.usable(session))
+            return undefined;
+        if (session.context.managedSkillSpaceId)
+            return session.context.managedSkillSpaceId;
+        const ownedPersonal = session.scope.personalDefinitionRevision !== undefined
+            || this.options.admission.getBotConfig?.(session.botId)?.ownerAccountId === session.accountId;
+        if (!ownedPersonal)
+            return undefined;
+        return `space_${sha256Hex(`personal-dsh-timeline/v1:${session.accountId}:${session.botId}`).slice(0, 32)}`;
+    }
     /** Local policy snapshot only. Never dial a host to decide whether to expose a tool. */
     turnGrant(session) {
         if (!session.context.dshDispatch || !this.usable(session))
@@ -468,14 +486,15 @@ export class BotDshDispatch {
                 setup.throwIfAborted();
                 authorize();
                 observe = wantObserve && ws.observeAdvertised === true && !session.groupScope && !!session.scope.threadId;
+                const timelineSpaceId = wantTimeline ? this.resolveTimelineSpaceId(session) : undefined;
                 timeline = wantTimeline && ws.timelineAdvertised === true && typeof lease.payload.policyRevision === "number"
-                    && !session.groupScope && !!session.scope.threadId && !!session.context.managedSkillSpaceId;
+                    && !session.groupScope && !!session.scope.threadId && !!timelineSpaceId;
                 const offer = { t: "platform/bot-offer", schemaVersion: 1, lease, connectionNonce: randomBytes(32).toString("base64url"),
                     ...(observe ? { observe: { capability: BOT_DSH_OBSERVE, scopeDigest: taskHash([session.nodeId, session.accountId,
                                 session.botId, session.scope.threadId, session.scope.botGrantEpoch, host.hostId, host.grantEpoch, revision]) } } : {}),
                     ...(timeline ? { timeline: { capability: BOT_CAP_DSH_TIMELINE_READ, scopeDigest: botDshTimelineScopeDigest({
                                 leaseId: lease.payload.leaseId, accountId: session.accountId, nodeId: session.nodeId, botId: session.botId,
-                                spaceId: session.context.managedSkillSpaceId, threadId: session.scope.threadId, hostId: host.hostId,
+                                spaceId: timelineSpaceId, threadId: session.scope.threadId, hostId: host.hostId,
                                 grantEpoch: host.grantEpoch, policyRevision: lease.payload.policyRevision, authEpoch: lease.payload.authEpoch,
                             }, sha256Hex) } } : {}) };
                 const text = platformCanonicalJson(offer);
@@ -597,9 +616,10 @@ export class BotDshDispatch {
         }, false, allowed, true);
     }
     async readTimelineSummary(session, request, signal) {
+        const timelineSpaceId = this.resolveTimelineSpaceId(session);
         if (session.groupScope || session.context.dshDispatch !== true || session.scope.threadId !== request.binding.threadId
             || session.botId !== request.binding.botId || session.accountId !== request.binding.accountId || session.nodeId !== request.binding.nodeId
-            || session.context.managedSkillSpaceId !== request.binding.spaceId)
+            || !timelineSpaceId || timelineSpaceId !== request.binding.spaceId)
             throw new BotError("permission/denied");
         if (!this.options.timelineProjection?.(session, request))
             throw new BotError("permission/denied");
@@ -625,8 +645,8 @@ export class BotDshDispatch {
      * Never fabricates a space, thread, workspace or session coordinate.
      */
     recordDispatchAttempt(session, target, sessionId, requestId) {
-        if (session.groupScope || session.context.dshDispatch !== true
-            || !session.context.managedSkillSpaceId || !session.scope.threadId || !target.workspaceId
+        const spaceId = this.resolveTimelineSpaceId(session);
+        if (!spaceId || !session.scope.threadId || !target.workspaceId
             || typeof this.options.ledger.recordDshDispatchAttempt !== "function") {
             return null;
         }
@@ -635,7 +655,7 @@ export class BotDshDispatch {
             accountId: session.accountId,
             nodeId: session.nodeId,
             botId: session.botId,
-            spaceId: session.context.managedSkillSpaceId,
+            spaceId,
             threadId: session.scope.threadId,
             hostId: target.host.hostId,
             workspaceId: target.workspaceId,
@@ -651,9 +671,10 @@ export class BotDshDispatch {
      * no active Timeline tree.
      */
     async locateAndRegisterTimelineProjection(session, attempt, signal, allowed) {
+        const timelineSpaceId = this.resolveTimelineSpaceId(session);
         if (session.groupScope || session.context.dshDispatch !== true
             || session.accountId !== attempt.accountId || session.nodeId !== attempt.nodeId
-            || session.botId !== attempt.botId || session.context.managedSkillSpaceId !== attempt.spaceId
+            || session.botId !== attempt.botId || !timelineSpaceId || timelineSpaceId !== attempt.spaceId
             || session.scope.threadId !== attempt.threadId
             || typeof this.options.ledger.registerTimelineProjection !== "function") {
             throw new BotError("permission/denied");
@@ -704,8 +725,8 @@ export class BotDshDispatch {
      * authenticated scope. Never fabricates taskId, attemptId, treeId, or projection records.
      */
     async observeSessionTimeline(session, hostId, sessionId, signal, allowed) {
-        if (session.groupScope || session.context.dshDispatch !== true
-            || !session.context.managedSkillSpaceId || !session.scope.threadId
+        const spaceId = this.resolveTimelineSpaceId(session);
+        if (!spaceId || !session.scope.threadId
             || typeof this.options.ledger.getLatestDshDispatchAttempt !== "function"
             || typeof this.options.ledger.findTimelineProjectionForAttempt !== "function"
             || typeof this.options.ledger.createTimelineObserver !== "function") {
@@ -721,7 +742,7 @@ export class BotDshDispatch {
             accountId: session.accountId,
             nodeId: session.nodeId,
             botId: session.botId,
-            spaceId: session.context.managedSkillSpaceId,
+            spaceId,
             threadId: session.scope.threadId,
             hostId,
             sessionId,

@@ -121,7 +121,9 @@ async function run(t, flags, [suffix, workspaceName, match = false, hostName = '
   assert.equal(calls[0].tools.includes(resolver), aggregate);
   assert.ok(calls[0].tools.includes(tool));
   assert.ok(reads.includes(wire ? 'connect' : 'list_hosts'));
-  assert.equal(confirmations.length, Number(match && !personal));
+  // Direction A: standard approval-gated dispatch (non-aggregate, non-personal) relies on live
+  // prepare + explicit human approval card rather than regex pre-blocking; rejected cards never write.
+  assert.equal(confirmations.length, !personal && (match || !aggregate) ? 1 : 0);
   assert.equal(writes.length, Number(match));
   if (aggregate) {
     assert.equal(resolution?.requiresClarification, !match);

@@ -22,7 +22,7 @@ function targetOf(text) {
         sessionId: text.match(/\bsessionId\s*[:=]\s*([\w.:@+-]+)/iu)?.[1],
     };
 }
-function dshTools(tools, intent, text, target, allowedHosts) {
+function dshTools(tools, intent, text, target, allowedHosts, allowAmbiguousRead = false) {
     const out = {};
     if (allowedHosts?.size === 0 || (target.hostId && !allowedHosts?.has(target.hostId)))
         return out;
@@ -60,8 +60,15 @@ function dshTools(tools, intent, text, target, allowedHosts) {
                 if (mode !== "worktree")
                     delete shape.workspaceId;
             }
-            if (action === "create_and_send" && target.workspaceId)
+            if (action === "create_and_send") {
+                // `list_workspaces` intentionally keeps host paths private and returns only `workspaceId`.
+                // Removing `cwd` from the model-facing schema prevents models from filling placeholder paths
+                // like `cwd: "/"` alongside `workspaceId` and tripping the mutually-exclusive refine check.
                 delete shape.cwd;
+                if (shape.workspaceId && typeof shape.workspaceId.unwrap === "function") {
+                    shape.workspaceId = shape.workspaceId.unwrap();
+                }
+            }
             schemas.push(z.strictObject(shape));
             names.push(action);
         }
@@ -74,7 +81,10 @@ function dshTools(tools, intent, text, target, allowedHosts) {
     if (route === 'manual' || (route === 'personal' && !tools.bot_dsh_personal))
         return out;
     switch (intent) {
-        case "ambiguous": break;
+        case "ambiguous":
+            if (allowAmbiguousRead)
+                read("list_workspaces", "list_sessions", "get_session_summary", "get_timeline_summary");
+            break;
         case "hosts":
             read();
             break;
@@ -110,7 +120,7 @@ function dshTools(tools, intent, text, target, allowedHosts) {
         case "continue":
         case "create":
         case "dispatch": {
-            const workspace = intent === "create" && !/会话|session/iu.test(text);
+            const workspace = intent === "create" && /(?:工作区|worktree|工作树|workspace)/iu.test(text) && !/会话|任务|session|task/iu.test(text);
             const ordinary = route === 'ordinary';
             if (!workspace && resolver) {
                 out.bot_resolve_execution_target = resolver;
@@ -130,7 +140,9 @@ function dshTools(tools, intent, text, target, allowedHosts) {
             }
             else if (!workspace) {
                 read("list_workspaces", "list_sessions");
-                add("bot_dsh_dispatch", [intent === "create" ? "create_and_send" : "send_to_session"], "Request confirmation for the selected DSH target. Ask if ambiguous or offline.");
+                const actions = intent === "dispatch" ? ["create_and_send", "send_to_session"]
+                    : [intent === "create" ? "create_and_send" : "send_to_session"];
+                add("bot_dsh_dispatch", actions, "Request confirmation for the selected DSH target. Ask if ambiguous or offline.");
             }
             break;
         }
@@ -308,12 +320,17 @@ export class ActionTools {
         // capability that the user's instruction did not request.
         Object.assign(selected, computerTools(tools, instruction, intent));
         const narrow = ["hosts", "workspaces", "sessions", "progress", "environment", "clarify", "deferred", "connector", "external"].includes(intent)
-            || text !== instruction || /只读|不要(?:执行|派发|修改|发送)|别(?:改|发|派)|read.only/iu.test(text);
+            || text !== instruction || /不要(?:执行|派发|发送)|别(?:发|派)/iu.test(text);
         if (!dynamic && !discovery && !narrow) {
             // Preserve legacy tools and approval flows. Never expose personal routing as a fallback.
             for (const [id, tool] of Object.entries(tools)) {
                 if (!id.startsWith("bot_dsh_") && id !== "bot_resolve_execution_target" && !id.startsWith("mcp_"))
                     selected[id] ??= tool;
+            }
+            // On ambiguous follow-ups (e.g. "现在再看一下", "我已经授权了") when DSH is already authorized
+            // for this Bot, keep read-only `bot_dsh_read` available within `allowedHosts` without adding any write tools.
+            if (intent === "ambiguous" && tools.bot_dsh_read && !selected.bot_dsh_read) {
+                Object.assign(selected, dshTools({ bot_dsh_read: tools.bot_dsh_read }, "ambiguous", query, target, allowedHosts, true));
             }
         }
         if (discovery || intent !== turnIntent(instruction))

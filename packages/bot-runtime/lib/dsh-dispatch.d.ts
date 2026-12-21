@@ -109,6 +109,14 @@ export declare class BotDshDispatch {
     }[]>;
     private hosts;
     usable(session: BotSessionActor): boolean;
+    /**
+     * Resolve the authoritative Timeline space scope for this authenticated Bot session.
+     * Requires an approved, enabled DSH dispatch connection (`usable(session)`).
+     * Explicit `managedSkillSpaceId` takes precedence; otherwise an exclusive personal Bot
+     * derives a deterministic private space strictly for DSH task/attempt/timeline isolation
+     * without granting any managed-skills or cross-Bot access.
+     */
+    resolveTimelineSpaceId(session: BotSessionActor): string | undefined;
     /** Local policy snapshot only. Never dial a host to decide whether to expose a tool. */
     turnGrant(session: BotSessionActor): {
         revision: number;

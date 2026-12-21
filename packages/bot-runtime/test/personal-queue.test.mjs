@@ -422,7 +422,7 @@ for (const point of ['sending','accepted','unknown']) test(`personal: SIGKILL at
 });
 
 test('personal: sealed work outlives phone lease only, does not renew a session or bypass revocation', async t => {
-  const f = await createTaskServerFixture(t);
+  const f = await createTaskServerFixture(t, { personalQueue: true });
   const {ledger, dshDispatch, hostId} = f;
   const {admission} = dshDispatch.options;
   const queue = ledger.personal;
@@ -464,7 +464,7 @@ test('personal: sealed work outlives phone lease only, does not renew a session 
 });
 
 test('personal: negotiated owner websocket path is independent from task v2', async t => {
-  const f = await createTaskServerFixture(t);
+  const f = await createTaskServerFixture(t, { personalQueue: true });
   f.ledger.personal.attach(f.dshDispatch);
   f.dshDispatch.personal = async () => ({observation:{state:'running',cursor:'live',nativePending:false}});
   for (const enabled of [false,true]) {
@@ -482,4 +482,15 @@ test('personal: negotiated owner websocket path is independent from task v2', as
       assert.equal(f.ledger.getDshDispatchSettings(f.scope.botId,f.scope.accountId).enabled,false);
     }
   }
+});
+
+test('personal: BOT_CAP_PERSONAL stays off by default when personalQueue is not enabled', async t => {
+  const f = await createTaskServerFixture(t);
+  const ws = connectWs(f.url);
+  t.after(() => ws.close());
+  await ws.waitOpen();
+  const accepted = await ws.handshake(appClientFor(f), [BOT_CAP_CORE, BOT_CAP_DSH_DISPATCH, BOT_CAP_PERSONAL]);
+  assert.equal(accepted.t, 'bot/accepted', JSON.stringify(accepted));
+  assert.equal(accepted.context.personal, undefined);
+  assert.equal(accepted.context.dshDispatch, true);
 });

@@ -233,6 +233,8 @@ export interface BotDshDispatchConfig {
   readonly enabled: boolean;
   /** Opt in to a single read-only lookup. Both paths revalidate the target before dispatch. */
   readonly executionTargets?: boolean;
+  /** Opt in to personalBot queue routing (`bot/v1/personal` -> Bridge `personal/control`). Default off so standard Bridges use approval-gated `bot_dsh_dispatch`. */
+  readonly personalQueue?: boolean;
   readonly pendingDispatch?: boolean;
   readonly coordView?: boolean;
   readonly coordTopics?: boolean;
@@ -1078,7 +1080,7 @@ export function validateBotRuntimeConfig(config: BotRuntimeConfig): BotRuntimeCo
     || (dsh.mode !== undefined && dsh.mode !== "direct" && dsh.mode !== "relay"))) {
     throw new BotError("protocol/args-invalid", "dshDispatch requires an enabled flag and a direct or relay mode");
   }
-  for (const flag of ["pendingDispatch", "coordView", "coordTopics", "coordPlan", "autoCreateTopics", "autoArchiveTopics", "taskPush"] as const) {
+  for (const flag of ["personalQueue", "pendingDispatch", "coordView", "coordTopics", "coordPlan", "autoCreateTopics", "autoArchiveTopics", "taskPush"] as const) {
     if (dsh?.[flag] !== undefined && typeof dsh[flag] !== "boolean") throw new BotError("protocol/args-invalid", `dshDispatch.${flag} must be a boolean`);
   }
   if (dsh?.topicArchiveDays !== undefined && (!Number.isSafeInteger(dsh.topicArchiveDays * 86_400_000)

@@ -107,7 +107,10 @@ export function createDshDispatchTools(options: {
         request = args;
       }
       const target = await service.prepare(session, request, signal, options.hosts);
-      if (targets && (!aggregate || request.action === "stop")) {
+      // In standard approval-gated `bot_dsh_dispatch` (non-aggregate), `service.prepare()` already
+      // verified live host authorization, workspace uniqueness, and `targetDigest`, and the user
+      // explicitly approves the preview card before execution. Keep `verifyLegacy` only for `stop`.
+      if (targets && request.action === "stop") {
         bound = await targets.verifyLegacy({ hostId: request.hostId, workspaceId: target.workspaceId ?? undefined,
           sessionId: target.sessionId ?? undefined });
       }

@@ -372,6 +372,11 @@ export class BotAdmissionController {
     return this.#config.dshDispatch?.enabled === true && this.#config.dshDispatch.executionTargets === true;
   }
 
+  /** True only when node config explicitly opts into `dshDispatch.personalQueue` (for Bridges with `personalBot` enabled). */
+  personalQueueEnabled(): boolean {
+    return this.#config.dshDispatch?.enabled === true && this.#config.dshDispatch.personalQueue === true;
+  }
+
   coordEnabled(cap: string): boolean {
     const dsh = this.#config.dshDispatch;
     if (!dsh?.enabled) return false;
@@ -1649,7 +1654,8 @@ export class BotNodeHandshakeSession {
         return this.#offeredCaps.includes(BOT_CAP_GROUPS) && Boolean(admission.localBot.ownerAccountId === lease.accountId && scope.allowedModels.length);
       }
       if (cap === BOT_CAP_PERSONAL_SETTINGS) return true;
-      if (cap === BOT_CAP_PERSONAL) return !lease.groupScope && admission.localBot.ownerAccountId === lease.accountId
+      if (cap === BOT_CAP_PERSONAL) return !lease.groupScope && this.#controller.personalQueueEnabled()
+        && admission.localBot.ownerAccountId === lease.accountId
         && scope.permissions.dshDispatch === true && this.#offeredCaps.includes(BOT_CAP_DSH_DISPATCH);
       if (cap === BOT_CAP_MEMORY) return true;
       if (cap === BOT_CAP_THREADS) return true;

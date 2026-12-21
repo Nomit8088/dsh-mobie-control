@@ -127,6 +127,10 @@ export class BotAdmissionController {
     routeOptionsEnabled() {
         return this.#config.dshDispatch?.enabled === true && this.#config.dshDispatch.executionTargets === true;
     }
+    /** True only when node config explicitly opts into `dshDispatch.personalQueue` (for Bridges with `personalBot` enabled). */
+    personalQueueEnabled() {
+        return this.#config.dshDispatch?.enabled === true && this.#config.dshDispatch.personalQueue === true;
+    }
     coordEnabled(cap) {
         const dsh = this.#config.dshDispatch;
         if (!dsh?.enabled)
@@ -1200,7 +1204,8 @@ export class BotNodeHandshakeSession {
             if (cap === BOT_CAP_PERSONAL_SETTINGS)
                 return true;
             if (cap === BOT_CAP_PERSONAL)
-                return !lease.groupScope && admission.localBot.ownerAccountId === lease.accountId
+                return !lease.groupScope && this.#controller.personalQueueEnabled()
+                    && admission.localBot.ownerAccountId === lease.accountId
                     && scope.permissions.dshDispatch === true && this.#offeredCaps.includes(BOT_CAP_DSH_DISPATCH);
             if (cap === BOT_CAP_MEMORY)
                 return true;

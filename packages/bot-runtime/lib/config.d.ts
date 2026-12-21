@@ -156,6 +156,8 @@ export interface BotDshDispatchConfig {
     readonly enabled: boolean;
     /** Opt in to a single read-only lookup. Both paths revalidate the target before dispatch. */
     readonly executionTargets?: boolean;
+    /** Opt in to personalBot queue routing (`bot/v1/personal` -> Bridge `personal/control`). Default off so standard Bridges use approval-gated `bot_dsh_dispatch`. */
+    readonly personalQueue?: boolean;
     readonly pendingDispatch?: boolean;
     readonly coordView?: boolean;
     readonly coordTopics?: boolean;

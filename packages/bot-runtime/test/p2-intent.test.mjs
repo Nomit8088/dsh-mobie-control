@@ -197,3 +197,45 @@ test("approved connectors still limit CLI commands and Google services by intent
     await assert.rejects(calendar.execute({ service: "gmail", action: "send", body: "no" }), { code: "permission/denied" });
   }
 });
+
+test("Direction A natural-language session creation and dispatch allow task-body constraints while preserving approval and refusals", () => {
+  const { project } = fixture(false);
+  const createCases = [
+    "请在 Mac mini 的 dsh-mobie-control 工作区新建一个 DSH 会话，用 Timeline 记录一个两步只读检查任务（例如检查 git status 和 node 版本）并执行",
+    "在 Mac mini 的 dsh-mobie-control 工作区帮我新建一个会话，执行 git status，不要修改任何文件",
+    "在dsh-mobie-control创建一个任务，看下当前项目里还有哪些未提交改动，是否都是同一个需求的，用timeline监控一下",
+  ];
+  for (const text of createCases) {
+    const res = project(text);
+    assert.equal(res.intent, "create", text);
+    assert.equal(res.tools.bot_dsh_dispatch?.requireApproval, true, text);
+    assert.equal("cwd" in (res.tools.bot_dsh_dispatch.inputSchema.shape ?? {}), false, text);
+    assert.ok(res.tools.bot_dsh_read, text);
+  }
+  const dispatchCases = [
+    "在 Mac mini 上帮我跑一下单元测试，不要修改代码",
+    "给 Mac mini 派发任务：分析最近报错日志并检查 node 版本，只读检查即可",
+  ];
+  for (const text of dispatchCases) {
+    const res = project(text);
+    assert.equal(res.intent, "dispatch", text);
+    assert.equal(res.tools.bot_dsh_dispatch?.requireApproval, true, text);
+    assert.equal(res.tools.bot_dsh_dispatch.inputSchema.safeParse({
+      action: "create_and_send", hostId, workspaceId: "ws", instruction: "run tests",
+    }).success, true, text);
+    assert.equal(res.tools.bot_dsh_dispatch.inputSchema.safeParse({
+      action: "send_to_session", hostId, sessionId: "s1", instruction: "run tests",
+    }).success, true, text);
+  }
+  for (const refused of ["查 DSH 主机，不要派发", "不要改代码，给点建议", "帮我修复首页代码，先征得我的同意", "Mac mini 在线吗？"]) {
+    assert.equal(project(refused).tools.bot_dsh_dispatch, undefined, refused);
+  }
+  // Ambiguous follow-up after enabling DSH keeps read-only bot_dsh_read (never write tools) in non-dynamic mode.
+  for (const followUp of ["现在再看一下", "现在再看看？我已经授权了"]) {
+    const res = project(followUp, scope, false);
+    assert.ok(res.tools.bot_dsh_read, followUp);
+    assert.equal(res.tools.bot_dsh_dispatch, undefined, followUp);
+    assert.equal(res.tools.bot_dsh_personal, undefined, followUp);
+    assert.equal(res.tools.bot_dsh_read.inputSchema.safeParse({ action: "list_workspaces", hostId }).success, true, followUp);
+  }
+});

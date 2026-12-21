@@ -81,7 +81,10 @@ async function run(t, { dynamic, aggregate, personal }, text, exists, directory 
   const evidence = JSON.stringify({ text, requests: calls.length, reads: reads.length, writes: writes.map(w => [w.action, w.sessionId]),
     previews: confirmations.map(c => c.argsPreview.sessionId), clarification: resolution?.requiresClarification });
   assert.equal(writes.length, Number(exists), evidence);
-  assert.equal(confirmations.length, Number(exists && !personal), evidence);
+  // Direction A: on standard approval-gated dispatch (non-aggregate, non-personal), an approval card
+  // presents the verified live host/workspace/session to the user to reject rather than blocking via
+  // regex before approval; zero writes occur when rejected.
+  assert.equal(confirmations.length, !personal && (exists || !aggregate) ? 1 : 0, evidence);
   assert.equal(calls[0].tools.includes(resolver), aggregate, evidence);
   assert.ok(calls[0].tools.includes(writeTool), evidence);
   assert.ok(reads.includes('list_hosts'), evidence);
