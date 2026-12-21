@@ -466,6 +466,7 @@ test("a known DSH receipt survives explicit group cancellation and stays private
         throw new Error("unexpected read");
       },
       prepare: async () => target,
+      recordDispatchAttempt: () => null, // Group turns have no private Timeline projection.
       async execute(_actor, request, _target, signal, consumeApproval) {
         signal.throwIfAborted();
         consumeApproval();

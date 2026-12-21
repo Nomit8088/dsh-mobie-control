@@ -142,11 +142,18 @@ export class ExecutionTargets {
   }
 
   async verifyLegacy(args: { hostId: string; workspaceId?: string; sessionId?: string }) {
-    if (!args.workspaceId && !args.sessionId) throw changed();
+    const option = await this.matchLegacy(args);
+    if (!option) throw changed();
+    return option;
+  }
+
+  async matchLegacy(args: { hostId: string; workspaceId?: string; sessionId?: string }) {
+    if (!args.workspaceId && !args.sessionId) return;
     if (!this.#pending) await this.resolve({ intent: '核对原目标' });
+    this.assertCurrent();
     const option = this.#options.find(o => o.targetRef === this.#preferred);
     if (!option || option.hostId !== args.hostId || option.sessionId !== args.sessionId ||
-      (args.workspaceId !== undefined && option.workspaceId !== args.workspaceId)) throw changed();
+      (args.workspaceId !== undefined && option.workspaceId !== args.workspaceId)) return;
     return this.verify(option.targetRef);
   }
 

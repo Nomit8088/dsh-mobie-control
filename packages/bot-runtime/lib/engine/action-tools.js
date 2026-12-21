@@ -120,7 +120,7 @@ function dshTools(tools, intent, text, target, allowedHosts, allowAmbiguousRead 
         case "continue":
         case "create":
         case "dispatch": {
-            const workspace = intent === "create" && /(?:工作区|worktree|工作树|workspace)/iu.test(text) && !/会话|任务|session|task/iu.test(text);
+            const workspace = intent === "create" && /(?:工作区|worktree|工作树|workspace|项目|\bproject\b)/iu.test(text) && !/会话|任务|session|task/iu.test(text);
             const ordinary = route === 'ordinary';
             if (!workspace && resolver) {
                 out.bot_resolve_execution_target = resolver;

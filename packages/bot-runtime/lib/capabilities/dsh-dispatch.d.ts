@@ -22,6 +22,7 @@ export declare function createDshDispatchTools(options: {
     signal: AbortSignal;
     hosts?: ReadonlySet<string>;
     targets?: ExecutionTargets;
+    superseded?: BotDshDispatchReceipt;
     aggregate?: boolean;
     checkTurn?: () => void;
     routeChoice?: BotSendTurnInput["routeChoice"];

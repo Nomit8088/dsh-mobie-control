@@ -448,12 +448,19 @@ describe("M2 isolated read-only browser policy, egress controls, isolation, quot
 
         // Also test raw context.route blocking `file:///etc/hosts`, Chromium blocking `chrome://version`,
         // and `framenavigated` neutralizing top-level `data:text/html,...` back to `about:blank`!
-        const probePage = await entry.context.newPage();
+        // A blocked file navigation can trigger an asynchronous about:blank reset.
+        // Isolate it so that reset cannot cancel the next scheme's rejection.
+        const filePage = await entry.context.newPage();
         try {
           await assert.rejects(
-            () => probePage.goto("file:///etc/hosts", { waitUntil: "domcontentloaded", timeout: 5_000 }),
+            () => filePage.goto("file:///etc/hosts", { waitUntil: "domcontentloaded", timeout: 5_000 }),
             /ERR_BLOCKED_BY_CLIENT/,
           );
+        } finally {
+          await filePage.close();
+        }
+        const probePage = await entry.context.newPage();
+        try {
           await assert.rejects(
             () => probePage.goto("chrome://version", { waitUntil: "domcontentloaded", timeout: 5_000 }),
             /ERR_INVALID_URL|ERR_BLOCKED_BY_CLIENT/,

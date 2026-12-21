@@ -2360,6 +2360,7 @@ export class MastraEngine implements BotEngine {
       const scopedMemory = spaceRoute || groupGlobalOnly ? { memory: this.#ledger.spaceMemory, accountId: scope.accountId } : undefined;
       let contextAccess = createContextAccess([], threadId, scopedMemory);
       let recent: BotDshDispatchReceipt | undefined;
+      let superseded: BotDshDispatchReceipt | undefined;
       let availableIds = new Set<string>();
       if (memory) {
         // L3 dynamic token rolling compression leaves raw history in mastra.sqlite.
@@ -2377,6 +2378,7 @@ export class MastraEngine implements BotEngine {
           for (const [index, m] of page.entries()) {
             const receipt = evidence.get(m.id);
             if (recent && m.role === "user" && m.id.startsWith("user:") && this.#ledger.coord.detached(m.id.slice(5))) {
+              superseded = recent;
               recent = undefined;
             }
             if (receipt?.dshDispatches?.length && i + index >= existingMessages.length - this.#memoryConfig.hotMaxMessages) {
@@ -2384,6 +2386,7 @@ export class MastraEngine implements BotEngine {
               const sameSpace = spaceRoute?.spaceId ? indexed?.spaceId === spaceRoute.spaceId && indexed.contextId === spaceRoute.contextId
                 : !indexed?.spaceId;
               recent = sameSpace && receipt.dshDispatches.length === 1 ? receipt.dshDispatches[0] : undefined;
+              superseded = undefined;
             }
             if (m.role !== "user" && (receipt?.dshDispatches?.length || receipt?.connectorHints?.length || receipt?.sources?.length)) {
               Object.assign(m, { role: "tool", content: {}, text: "" });
@@ -2522,6 +2525,7 @@ export class MastraEngine implements BotEngine {
       }) : undefined;
       const dsh = dshSession && dshService && initialGrant
         ? createDshDispatchTools({ service: dshService, session: dshSession, signal: turnController.signal, hosts,
+          superseded,
           trackDispatch: groupContext ? undefined : input.trackDispatch,
           targets, checkTurn, aggregate: !groupContext && (this.#options.executionTargets ?? this.#config.dshDispatch?.executionTargets),
           routeChoice: !groupContext && ["continue", "create", "dispatch"].includes(turnIntent(instruction)) ? input.routeChoice : undefined,

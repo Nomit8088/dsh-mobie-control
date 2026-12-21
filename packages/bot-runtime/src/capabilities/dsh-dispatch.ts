@@ -49,6 +49,7 @@ export function createDshDispatchTools(options: {
   service: BotDshDispatch; session: BotSessionActor; signal: AbortSignal;
   hosts?: ReadonlySet<string>;
   targets?: ExecutionTargets;
+  superseded?: BotDshDispatchReceipt;
   aggregate?: boolean;
   checkTurn?: () => void;
   routeChoice?: BotSendTurnInput["routeChoice"];
@@ -107,12 +108,15 @@ export function createDshDispatchTools(options: {
         request = args;
       }
       const target = await service.prepare(session, request, signal, options.hosts);
-      // In standard approval-gated `bot_dsh_dispatch` (non-aggregate), `service.prepare()` already
-      // verified live host authorization, workspace uniqueness, and `targetDigest`, and the user
-      // explicitly approves the preview card before execution. Keep `verifyLegacy` only for `stop`.
-      if (targets && request.action === "stop") {
-        bound = await targets.verifyLegacy({ hostId: request.hostId, workspaceId: target.workspaceId ?? undefined,
-          sessionId: target.sessionId ?? undefined });
+      // Ordinary dispatch can detach only with a verified catalog match. Without one,
+      // keep the live prepare + explicit in-turn approval path. Stop always requires a match.
+      if (targets && (!aggregate || request.action === "stop")) {
+        const ids = { hostId: request.hostId, workspaceId: target.workspaceId ?? undefined,
+          sessionId: target.sessionId ?? undefined };
+        bound = request.action === "stop" ? await targets.verifyLegacy(ids) : await targets.matchLegacy(ids);
+        // A newer detached dispatch invalidates the old receipt as implicit routing evidence.
+        if (!bound && request.action === "send_to_session" && options.superseded?.hostId === request.hostId
+          && options.superseded.sessionId === request.sessionId) throw new BotError("dsh/target-changed");
       }
       selected?.assertCurrent();
       const hostName = redactDshText(target.host.displayAlias ?? target.host.displayName, 160) || target.host.hostId;

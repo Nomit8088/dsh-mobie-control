@@ -79,6 +79,11 @@ export declare class ExecutionTargets {
         workspaceId?: string;
         sessionId?: string;
     }): Promise<ExecutionOption>;
+    matchLegacy(args: {
+        hostId: string;
+        workspaceId?: string;
+        sessionId?: string;
+    }): Promise<ExecutionOption | undefined>;
     dispatchCatalog(targetRef: string): DispatchCatalog | undefined;
     /** A live reference is scoped to a single turn. Reproduce the original scan and exact selection instead. */
     recheckDispatch(catalog: DispatchCatalog, selected: boolean): Promise<Destination>;
