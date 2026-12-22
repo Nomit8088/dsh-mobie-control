@@ -123,6 +123,10 @@ Bridge 声明 DSH `0.3.0-rc.4`（精确预发行版，Node `^24.22.3 || >=26.13.
 | 工作区、控制投影、排队、会话目标 | 按各方法的 capability 降级。旧目标投影只读，运行时自动继续状态需要实际 `goals` 服务与 activation。 |
 | 通知 | `notification/subscribe` 协商后才发送 `notification/event`；使用独立 `hostBootId + seq`，重启或游标越界静默建立新基线。`notification/pending` 只在宿主能区分实时事项及恢复时协商。Android 通知与后台能力由当前 App 运行时和系统权限决定。 |
 | 独立推送 | FCM 路径需 `push/v1`、FCM 配置、支持推送的 Bridge、Android Google Play 服务和逐台偏好；非 FCM 场景可通过 `X-Platform-Push-Version: 2` 协商 `webhook` 通知桥（飞书/企微/钉钉/Bark/Gotify/通用 Webhook），无需 GMS/FCM。不带版本头的旧客户端继续兼容原有 FCM 协商格式；其余组合仍可使用已协商的在线提醒。 |
+| 统一轻量事件流（`app-events/v1`） | 需新版 Gateway 提供 `GET /api/v1/app/events`（`X-Platform-Events-Version: 1` 协商能力）。遇旧 Gateway 返回 `404`/`405`/`501` 时 App 温和降级并停止反复重连，不影响既有实时会话与 FCM/Webhook；无事件流时 App 仍可使用在线提醒与独立推送。 |
+| 群聊推送与实时帧 `pushEventId` | 群聊推送（`bge_/bgd_/bgs_`）需要配套 Bot Runtime、Gateway 群推送端点与 App。实时帧新增可选 `pushEventId`；旧客户端/旧节点缺失该字段时继续正常接收事件，仅跨通道原子去重退化为现有会话级抑制。 |
+| Webhook Bot / 群聊扩展 | `platform_push_webhooks` 加性新增 4 个可空列（旧库打开时自动迁移，旧行保持 `NULL` 沿用原 `hostIds.length === 0` + `botKindToWebhookPushKind` 规则）并加性建表 `platform_bot_group_webhook_deliveries`。Gateway `toView` 仅在非 `NULL` 时输出新可选字段，完全兼容仅解析旧形状的客户端；App 编辑旧记录且未修改新字段时不发送新字段，面对旧 Gateway 返回 HTTP 400 时明确提示升级或关闭对应开关。 |
+| 纯 Bot / 无 GMS 轻量前台保活 | `CetusBackgroundService` 的 `mode = "events"` / `"both"` 与 `showEventNotification` 原生方法需要包含相应 Kotlin 改动的 Android APK。旧 APK 缺少原生方法时 App 保持仅前台事件流与 Webhook 兜底，不启动 Tailscale 也不报错。 |
 | NAS 共享目录 | 需要支持 NAS 的 Gateway、配置挂载的 `mobile/v3` Bridge，以及能识别 `nas/read/v1` 的 App。旧实例上报的资源不自动取得 NAS 权限。 |
 | 自助账号修改 | 新版 Gateway 提供 App 带设备证明的资料和改密接口。旧 Gateway 可继续登录，App 保留缓存资料，原生写入需要更新 Gateway。 |
 | 交付物扩展 | `file/resource` 需要文件服务，`file/preview` 另需 `officeToPdf.convert` 及转换代次。缺少扩展时保留支持的单文件读取。 |

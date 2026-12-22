@@ -2164,6 +2164,12 @@ Phase 4a 在现有已认证的 `/bot/v1` 上提供可选能力 `bot/v1/groups`�
 - 默认「仅 @」下没有点名时，`turn/send` 仍返回已保存消息和结算状态，同时向在线群连接发送 `bot/group/message/created {groupId,message}`。这条消息不启动模型链。点名、自动和全员模式的模型链沿用各阶段的群推帧。发送请求按群和触发账号独立去重，正文由同一时间线的持久 `seq` 排序，作者名由签名成员投影确定。
 - 退权后，节点拒绝群 RPC，并以 `bot/group/changed` 的 `change: "deleted"` 退役受影响的在线手机数据。临时失联或授权过期也会切断连接。App 重新通过 Gateway 核实仍有群访问权限后才可恢复历史。共用错误包括 `group/forbidden`、`group/not-found` 与 `turn/model-not-allowed`，邀请错误由 Gateway 返回。[群推帧](../../packages/mobile-protocol/src/bot-groups.ts) · [运行时扇出](../../packages/bot-runtime/src/transport.ts)
 
+### 群聊推送、统一事件流与 Webhook 扩展
+
+- **群聊推送与实时帧去重（CET-19）**：`BOT_GROUP_PUSH_KINDS` 定义 `bot/group-message`、`bot/group-mention` 与 `bot/group-confirm-request`；标识前缀固定为 `bge_`、`bgd_`、`bgs_`（与 DSH `pe_/pd_/ps_` 及普通 Bot `bpe_/bpd_/bps_` 三轨隔离）。`POST /api/v1/app/bot-push/resolve` 支持解析 `bgd_` 并返回群目标坐标（`targetKind: "group"`），单人/协作群的 `bot/group/confirm/request`、`bot/group/chain/terminal`、`bot/group/message/created` 以及个人 Bot / DSH 实时帧均可附带可选 `pushEventId` 用于 605 秒跨通道原子去重。[Bot 与群推送契约](../../packages/mobile-protocol/src/bot-push.ts) · [DSH 通知](../../packages/mobile-protocol/src/notifications.ts)
+- **统一轻量事件流（`app-events/v1`，CET-20）**：`GET /api/v1/app/events` 使用闭合协议 `cetus.app-events.v1`，URL 严格无 query 令牌。客户端首帧发送 `event/auth`（携带当前登录令牌、一次性 `app-proof`、可选 `afterSeq` 与 `clientState`），服务端返回 `event/ready` 与单调序号事件帧，仅承载不透明 `eventId`、`domain`（`dsh`/`bot`/`bot-group`）、`kind`、时间戳与脱敏目标坐标，绝不含正文、群标题或名称；心跳 30 秒，超时 75 秒，单账号保留最近 500 条 / 15 分钟。[事件流契约](../../packages/mobile-protocol/src/platform-events.ts)
+- **Webhook Bot 与群聊可选扩展**：`WebhookView` 与 `WebhookSaveRequest` 新增可选 `includeBots`、`botKinds`（`BOT_WEBHOOK_KINDS`：`bot/turn-ended`、`bot/confirm-request`、`bot/schedule-fired`）、`includeGroups`、`groupKinds`（`BOT_GROUP_WEBHOOK_KINDS`）。严格 `platformExact` 解析保持缺省兼容：新字段全部缺省或未开启时仍要求 `kinds.length >= 1`；开启 `includeBots` 或 `includeGroups` 时允许纯 Bot / 纯群聊订阅（`kinds: []`）。[Webhook 契约](../../packages/mobile-protocol/src/push-webhook.ts)
+
 ## Skill 资源契约
 
 [资源类型与校验](../../packages/mobile-protocol/src/skill-resources.ts)定义可选 `resources/v1`、按调用端区分的操作允许表、精确请求字段、操作回执和状态。仅有双方协商通过才能使用。当前开放上传、审核、签名分发以及复制、回退、移除、恢复和上游跟踪，节点无上传或维护入口。清单用有序相对路径数组，依赖按 `skillId` 解析。调用方须先按目标和授权选择活动版本，再检查执行端、平台、入口、连接器与资源。用户专用别名仅限 DSH 用户显式调用。

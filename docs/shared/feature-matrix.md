@@ -111,7 +111,7 @@ P4～P8 已合入，见[当前进度](../开发设计/Cetus多端智能调度与
 | Android 会话面板、压缩与回合 diff | 外观支持独立开关，关闭时入口移至右上角会话详情。顶部卡片显示时间线或原计划与待办，以及会话活动。`/compact` 使用独立长操作时限，回合文件变更使用 `workspace/changes` 和原生快照；协商 `workspace/git-diff` / `workspace/tree` 后在会话详情开放工作区累计 Git Diff（复用 `TurnDiffModal` 高亮、横屏与行引用）及只读文件树与代码预览（复用 `DeliverablePreviewModal`）。具备宿主能力时支持从已验证回合结束事件分叉。[App 使用](../app/usage.md#实例会话与文件托管首页) |
 | Android 手机横屏 | 支持隐藏顶部状态栏、电脑侧栏收起、紧凑聊天和右侧详情、Bots 顶部置顶区，以及设置首页的响应式入口布局。目标设备上的正反横屏、刘海和系统导航样式、软键盘与横屏可读高度待验。[手机横屏](../app/usage.md#手机横屏) |
 | Android 设置、账号与电脑管理 | 首页侧栏提供账号、NAS 文件、本机助手、电脑管理和设置。支持 App 内改显示名称与改密并安全退役会话；电脑别名与图标偏好保存在本机；设置涵盖通知与后台、手机能力与授权、外观与显示（会话头像可选与 Bot 共用的13 款 Q 版预设或相册图片，支持自定义名称）、关于与更新。[App 使用](../app/usage.md#侧栏账号与电脑管理) |
-| 通知 | 已接入逐台后台连接、在线提醒、系统权限和通道状态、本机试发与可选 FCM 推送。后台服务汇总当前连接数；独立推送及冷启动行为依赖部署中的 FCM/GCM 项目与手机系统后台策略。[安全模型](security.md#通知与后台操作边界) |
+| 通知 | 已接入逐台后台连接、纯 Bot / 无 GMS 免 Tailscale 轻量后台保活（`mode = "events"`）、统一轻量事件流（`app-events/v1`）、前台顶部横幅、隐私两档（2A）、本地未读红/灰点（4A）、全局免打扰与静默时段（4-DND-A）、对象静音（含协作群 `@我` 穿透）、三轨前缀隔离（DSH/Bot/群聊）、本机试发、可选 FCM 与零正文外部 Webhook（含 Bot 独立筛选与群聊）。后台服务汇总当前连接与事件流状态；真机验收状态见下文。[安全模型](security.md#通知与后台操作边界) |
 | 交付物和聊天导出 | 会话交付物可离线渲染 Markdown、HTML、代码、图片、表格和 PDF；Office 依赖可选宿主转换，本地脚本、样式和图片依赖可选 `file/resource`；大文件原样下载流式写入本地临时文件后经系统 SAF 导出。对话可先预览 Markdown 再保存。[App 使用](../app/usage.md) |
 | 独立 Bot 运行时与双形态 App（V1 代码基线） | Gateway 双轨控制面（v12 起，统一签名信任 v15，账号级 Bot 权限/模型池/UTC 用量治理 v16）、Bot 对象由统一 keyset 的 `bot` 域 leaf 钥签名，零正文 Bot 推送；`packages/bot-runtime` 独立运行时（`/bot/v1` 双向 Ed25519、`ledger.sqlite`、Mastra `1.86.0`、Magpie `/v1/models` 自动发现、`core + search + browser + schedules + connectors` 账号级策略执行、沙箱 FS 与双库备份）；Android App 两层准入门控（纯 Bot 用户免 Tailscale 入网）、原生 `PublicWssTransport`、双形态首页（顶部 Bots + 按权显隐工作台）、独立 `BotChatScreen`、11 元组 Keystore 隔离加密缓存与 `bpe_/bpd_/bps_` 推送识别。[Bot 架构](../bot/architecture.md) · [App 使用](../app/usage.md#bots-与独立-bot-会话) |
 | Android Bot 与群聊气泡 | 空正文的 Bot 记录只显示可用的附属卡片，历史和流式 Markdown 按可用消息列宽测量。已通过本地 Yoga 布局验证、App 类型检查、自动化测试和 Android JS 导出。原故障会话的真机滚动与渲染待验。[App 开发](../app/development.md#平台登录手机接入与托管连接) |
@@ -134,6 +134,20 @@ P4～P8 已合入，见[当前进度](../开发设计/Cetus多端智能调度与
 | 账号头像、群聊称呼与正文 `@` | Gateway schema 20 保存账号头像，只对本人和同一有效协作群成员可读。Bot Runtime 经 `bot/v1/group-sender-name` 在个人群用显示名称代替「群主」。App 提供头像编辑、带王冠的真人头像、成员浅蓝气泡和正文内 `@` 候选。当前是本地自动化验证基线（Gateway、Runtime、App 单测与 JS 导出），未做生产迁移、签名 APK 和真机验收。[账号头像](platform.md#账号头像) · [App 使用](../app/usage.md#bot-群聊) |
 | 本地助手、手机控制、诊断 | 本地助手接入模型、设备文件和视觉控制，按资源授权，屏幕敏感内容在出站前遮罩。托管 App 未接线远端 DSH 或远端 Bot 手机控制。白名单诊断包由系统选择器保存。[手机控制](../app/device-control.md) |
 | APK 更新与版本管理 | 托管 App 从平台 Gateway 获取当前发布，核对签名清单和 APK 字节，再交 Android 检查覆盖安装。Gateway 管理台提供版本库存、制品发布、撤回和原操作核验。可选 Bearer 密钥支持自动创建或复用 App 草稿并暂存 APK。[APK 协议](protocol.md#apk-更新分发) · [发布规范](../releases.md) |
+
+## 多端消息通知与实时送达（CET-19 / CET-20）
+
+Stage 1–4 代码与自动化门禁均已接入工作区（基于 `1af8523` 叠加 Stage 4）：涵盖 Bot 通知 `checkScheduleAccess` 修复与 `online` 透传、前台横幅与统一 6 类直达导航/5 级降级、隐私两档（2A）/全局 DND 与静默时段（4-DND-A）/本地未读红灰点（4A）、三轨前缀隔离（`pe_/pd_/ps_`、`bpe_/bpd_/bps_`、`bge_/bgd_/bgs_`）与 605s 原子去重、群聊推送（个人群与协作群扇出/撤权围栏）、统一轻量事件流（`app-events/v1`，含游标补拉与紧急聚合提醒）、`CetusBackgroundService` 免 Tailscale 轻量保活（`mode = "events"`/`"both"`）与事件流后台本机脱敏通知（`showEventNotification`），以及外部 Webhook 扩展（Bot 独立筛选与个人/协作群零正文 6 通道投递）。
+
+**待人工执行**：签名 Release APK 构建、对应 Gateway / Bot Runtime 部署，以及下表有 GMS 与无 GMS（国产 Android）手机的五场景真机验收（未完成前保留方案稿，不标记真机签收）。
+
+| 编号 | 运行环境场景 | 有 GMS（配置 FCM）预期 | 无 GMS（国产 Android）预期 | 必验防重复与安全项 |
+| --- | --- | --- | --- | --- |
+| **A1** | **App 前台（非当前会话/已离页）** | 统一事件流实时弹顶部横幅；状态栏不双弹；点击直达目标（6 类全覆盖）并清未读 | 与有 GMS 一致 | 同页同话题抑制；跨话题弹窗；隐私两档切换即时生效；协作群非 `@我` Bot 发言不打扰 |
+| **A2** | **App 后台 / 锁屏（进程存活）** | 开保活：事件流实时弹本机通知；未开保活：FCM data-only 唤醒弹通知 | 开统一保活（免 Tailscale）：事件流实时弹本机通知；未开保活：外部 Webhook 送达 | 锁屏严格零正文零来源名；解锁后按 2A 偏好显示来源；事件流与 FCM 同 `eventId` 零双弹 |
+| **A3** | **锁屏断网 → 恢复联网** | 联网自动重连并按游标补拉 | 同左 | 历史普通消息静默加未读、绝不逐条补弹；多条未过期紧急审批/确认合并弹 1 条聚合提醒 |
+| **A4** | **冷启动（进程被杀后）** | FCM 唤醒原生弹脱敏通知（不拉起 RN），点击冷启动 → 核权 → resolve → 直达目标 | 进程强杀后不依赖厂商 SDK，由外部 Webhook 提醒；用户手动打开后自动游标补拉未读 | 冷启动丢弃旧进程 `bootId` 遗留动作；登出/切号/撤权后迟到通知静默丢弃 |
+| **A5** | **免打扰与降级边界** | 全局 DND / 静默时段 / 单对象静音生效；紧急审批穿透可控 | 同左 | 已结算待办点击仍进原会话+Toast；离线进本机只读缓存（协作群提示节点离线）；撤权停首页提示 |
 
 ## Phase 4a 验收状态
 

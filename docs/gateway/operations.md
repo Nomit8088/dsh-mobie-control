@@ -166,9 +166,9 @@ Gateway 由 schema 18 升级至 19 时，仅添加多人群控制面表及索引
 
 `platform-start` 可从 `CETUS_FCM_SERVICE_ACCOUNT_FILE` 读取 FCM HTTP v1 服务账号。文件由目标运行账号读取并保存在服务端密钥目录。FCM 默认关闭，部署时先在测试环境核对对应 Firebase Android 应用、Bridge 的启用配置和 App 的通道登记。[FCM provider](../../packages/gateway/src/platform-push-provider.ts) · [Android 构建](../app/development.md#可选-fcm-构建)
 
-非 FCM 离线提醒通道（Webhook 通知桥）默认启用，可在无 GMS / 未配置 FCM 环境下独立工作，运维可通过 `CETUS_WEBHOOK_PUSH_DISABLED=1` 全局关闭。支持飞书、企业微信、钉钉、Bark、Gotify 和通用 Webhook 通道；普通用户与管理员可在个人中心 `/me/webhooks` 或 App「设置 → 通知与后台 → Webhook 离线提醒」按账号自助配置（单账号最多 8 个）、按电脑和事件类型筛选、开关「仅离线发送」及试发测试提醒。Webhook 强制公网 HTTPS、禁用 3xx 重定向并校验 DNS 解析后的公网 IP；响应、页面和审计仅显示脱敏 URL 与受控错误码。连续失败 5 次自动触发熔断（5–60 分钟退避），试发测试或保存修改后恢复。[Webhook 实现](../../packages/gateway/src/platform-webhook.ts) · [SSRF 传输层](../../packages/gateway/src/platform-webhook-net.ts)
+非 FCM 离线提醒通道（Webhook 通知桥）默认启用，可在无 GMS / 未配置 FCM 环境下独立工作，运维可通过 `CETUS_WEBHOOK_PUSH_DISABLED=1` 全局关闭。支持飞书、企业微信、钉钉、Bark、Gotify 和通用 Webhook 通道；普通用户与管理员可在个人中心 `/me/webhooks` 或 App「设置 → 通知与后台 → Webhook 离线提醒」按账号自助配置（单账号最多 8 个）、按电脑与事件类型筛选、独立开启 Bot 提醒（`includeBots`/`botKinds`）与群聊提醒（`includeGroups`/`groupKinds`）、开关「仅离线发送」及试发测试提醒。Webhook 强制公网 HTTPS、禁用 3xx 重定向并校验 DNS 解析后的公网 IP；响应、页面和审计仅显示脱敏 URL 与受控错误码。连续失败 5 次自动触发熔断（5–60 分钟退避），试发测试或保存修改后恢复。[Webhook 实现](../../packages/gateway/src/platform-webhook.ts) · [SSRF 传输层](../../packages/gateway/src/platform-webhook-net.ts)
 
-DSH 和 Bot 的账号级 Webhook 投递共用每通道每分钟 20 次的发送预算，以及重试和熔断状态。额度不足时投递留在队列中，保留剩余发送次数。两类事件在派发前分别复核当前授权，并在各自的 SQLite 账本中记录结果。宿主授权证据到期后等宿主刷新。FCM 遇到永久无效 token 时结束相应通道，待 App 轮换。保留同一 authority 数据目录以便重启对账。记录的 provider 受理表示远端接口接收请求，实际展示须单独验证。运维时用投递状态和受控测试账号排查，避免收集 token、Webhook 密钥或会话内容。[平台协议](../shared/platform.md#独立推送)
+DSH、个人 Bot 与 Bot 群聊（个人群及多人协作群）的账号级 Webhook 投递共用每通道每分钟 20 次的发送预算，以及重试和熔断状态。额度不足时投递留在队列中，保留剩余发送次数。三类事件在派发前分别复核当前授权（协作群额外核对 `active` 成员资格、`member_epoch` 与群未解散，且排除发送者），并在各自的 SQLite 账本（含加性建表的 `platform_bot_group_webhook_deliveries`）中记录结果。「仅离线发送」同时参考在线标记与统一轻量事件流 `appEvents.hasOnlineAppStream`。宿主授权证据到期后等宿主刷新。FCM 遇到永久无效 token 时结束相应通道，待 App 轮换。保留同一 authority 数据目录以便重启对账。记录的 provider 受理表示远端接口接收请求，实际展示须单独验证。运维时用投递状态和受控测试账号排查，避免收集 token、Webhook 密钥或会话内容。[平台协议](../shared/platform.md#独立推送)
 
 ## APK 分发与旧快照
 
