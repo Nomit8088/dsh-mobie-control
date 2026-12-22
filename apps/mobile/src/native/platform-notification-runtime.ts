@@ -404,6 +404,9 @@ export interface PlatformInboxRecord {
   accessRevision?: number;
   pendingId?: string;
   pushEventId?: string;
+  title?: string;
+  body?: string;
+  conceal?: boolean;
   actionIds: readonly string[];
   createdAt: number;
   expiresAt?: number;

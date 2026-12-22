@@ -1,6 +1,7 @@
 import {
   BOT_CAP_DSH_DISPATCH,
   BOT_CAP_TASK_PUSH,
+  BOT_PUSH_KINDS,
   isBotTaskPushKind,
   type BotContextV1,
   type BotTaskPushKind,
@@ -266,7 +267,7 @@ export class PlatformPush {
     return true;
   }
 
-  /** Legacy kinds use the existing active FCM channel. Task kinds require a negotiated connection. */
+  /** Legacy kinds preserve existing task kinds and persist intent before channel bind when needed. */
   async syncBotPreferences(
     nodeId: string,
     botId: string,
@@ -274,17 +275,49 @@ export class PlatformPush {
     signal?: AbortSignal,
   ): Promise<boolean> {
     const admission = this.options.admission();
-    if (!admission || kinds.some(isBotTaskPushKind) || !this.options.account.setBotPushPreferences
-      || !this.options.native.applyBotPreference || this.appliedScope !== admission.scope.scopeKey) {
+    if (
+      !admission
+      || !this.options.account.setBotPushPreferences
+      || !this.options.native.setBotPreferenceIntent
+      || !this.options.native.applyBotPreference
+      || this.appliedScope !== admission.scope.scopeKey
+      || kinds.some(kind => !(BOT_PUSH_KINDS as readonly string[]).includes(kind) || isBotTaskPushKind(kind))
+      || new Set(kinds).size !== kinds.length
+    ) {
       return false;
     }
     const { scopeKey } = admission.scope;
     const state = await this.options.native.getState();
-    if (signal?.aborted || state.scopeKey !== scopeKey || !state.activeChannelGeneration) return false;
+    if (
+      signal?.aborted
+      || state.scopeKey !== scopeKey
+      || this.appliedScope !== scopeKey
+      || this.options.admission()?.scope.scopeKey !== scopeKey
+    ) {
+      return false;
+    }
     const previous = state.botPreferences?.find(pref => pref.nodeId === nodeId && pref.botId === botId);
+    const preservedTaskKinds = Array.from(new Set(previous?.kinds.filter(isBotTaskPushKind) ?? []));
+    const mergedKinds: BotPushKind[] = [...kinds, ...preservedTaskKinds];
     const revision = Math.max((previous?.revision ?? 0) + 1, Date.now());
-    if (previous?.kinds.some(isBotTaskPushKind) || !this.options.native.setBotPreferenceIntent?.(scopeKey, nodeId, botId, revision, [...kinds])) return false;
-    return this.applyBot(admission.scope, state.activeChannelGeneration, { nodeId, botId, revision, kinds }, signal);
+    if (!this.options.native.setBotPreferenceIntent(scopeKey, nodeId, botId, revision, mergedKinds)) {
+      return false;
+    }
+    if (!state.activeChannelGeneration || (preservedTaskKinds.length > 0 && !this.taskContext(nodeId, botId, admission.scope))) {
+      this.publish(
+        { ...this.snapshot, status: "syncing" },
+        {
+          ...state,
+          botPreferences: [
+            ...(state.botPreferences ?? []).filter(pref => pref.nodeId !== nodeId || pref.botId !== botId),
+            { nodeId, botId, revision, kinds: mergedKinds, synced: false },
+          ],
+        },
+      );
+      this.schedule();
+      return true;
+    }
+    return this.applyBot(admission.scope, state.activeChannelGeneration, { nodeId, botId, revision, kinds: mergedKinds }, signal);
   }
 
   private async applyBot(scope: NativePushScope, channelGeneration: number,

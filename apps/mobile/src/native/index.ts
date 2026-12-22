@@ -866,8 +866,11 @@ export function createNativePlatformNotificationBridge(): PlatformNotificationNa
       const nativeScope = toNativePlatformScope(scope);
       const nativeFence = toNativePlatformFence(fence);
       if (alert && record.sessionId !== undefined) {
+        const title = record.title?.trim() || "Cetus";
+        const body = record.body?.trim() || "会话有更新，打开应用查看";
+        const conceal = record.conceal ?? true;
         const shown = await nativeModule.showNotification({
-          id: record.recordId, title: "Cetus", body: "会话有更新，打开应用查看", conceal: true,
+          id: record.recordId, title, body, conceal,
           kind: record.kind, hostId: scope.hostId, bindingId: scope.bindingId, sessionId: record.sessionId,
           ...(record.pendingId && { pendingId: record.pendingId }), ...(record.pushEventId && { pushEventId: record.pushEventId }),
           scope: nativeScope, fence: nativeFence, ...(record.expiresAt === undefined ? {} : { expiresAt: record.expiresAt }),

@@ -222,6 +222,8 @@ function makeStore(f, overrides = {}) {
   const store = new PlatformBusinessStore({
     account, platformId: PLATFORM, platformOrigin: ORIGIN, transport, notifications: overrides.notifications, recent: overrides.recent,
     onHostAccessChecked: overrides.onHostAccessChecked,
+    resolveNotificationPresentation: overrides.resolveNotificationPresentation,
+    onNotificationSignal: overrides.onNotificationSignal,
     crypto: {
       ensureIdentity: async () => ({ deviceId: f.deviceId, publicKeyB64url: f.devicePublicKey }),
       getIdentity: async () => ({ deviceId: f.deviceId, publicKeyB64url: f.devicePublicKey }),
@@ -1256,4 +1258,232 @@ test("recent session cache only reconciles when archivedFilter is hide", async (
   activeRows = [{ sessionId: "active-1" }, { sessionId: "active-2" }];
   await store.setArchivedFilter("hide");
   assert.deepEqual(cachedIds(), ["active-1", "active-2"]);
+});
+
+test("openFromNotificationWithOutcome and openResolvedPushWithOutcome downgrade settled pending while keeping scope and accessRevision checks", async (t) => {
+  const f = fixture({ shared: true });
+  const owner = id("acc_");
+  const scope = { schemaVersion: 1, accountId: f.accountId, hostId: HOST_ID, registrationId: f.registrationId, bindingId: f.bindingId };
+  let listedSessions = [{ sessionId: "S" }];
+  let revision = 2;
+  let pendingItems = [];
+  let reads = 0;
+  const stores = [];
+  const create = () => {
+    const instance = makeStore(f, {
+      accountOptions: { initialScope: scope },
+      rpc: ({ method, args }) => {
+        switch (method) {
+          case "host/info": return ok({ caps: ["session/list", "session/history", "session/access/v1", "pending/list"] });
+          case "session/list": return ok({ items: listedSessions });
+          case "session/access/get":
+            return ok({ sessionId: args.sessionId, ownerAccountId: owner, sharedWith: [f.accountId], accessRevision: revision, canManageSharing: false });
+          case "pending/list": return ok({ items: pendingItems });
+          case "session/history": reads++; return ok(HISTORY);
+        }
+      },
+    });
+    stores.push(instance);
+    return instance;
+  };
+  t.after(() => stores.forEach(({ store }) => store.disconnect()));
+
+  const notification = {
+    scope,
+    fence: { bootId: "prior-process", connectionGeneration: 1, taskGeneration: 0 },
+    sessionId: "S",
+    accessRevision: 2,
+    pending: { kind: "approval", pendingId: "p-settled" },
+    expiresAt: Date.now() + 60_000,
+  };
+  const resolvedPush = {
+    schemaVersion: 1,
+    hostId: HOST_ID,
+    sessionId: "S",
+    kind: "approval/request",
+    eventId: `pe_${"a".repeat(64)}`,
+    pendingId: "p-settled",
+    expiresAt: Date.now() + 60_000,
+  };
+
+  // Settled pending with valid session + matching shared accessRevision opens the original session with pendingSettled: true.
+  const settledFromNotif = create();
+  const notifOutcome = await settledFromNotif.store.openFromNotificationWithOutcome(notification, () => true);
+  assert.equal(notifOutcome.status, "opened");
+  assert.equal(notifOutcome.pendingSettled, true);
+  assert.equal(notifOutcome.active, settledFromNotif.store.getSnapshot().active);
+  assert.equal(settledFromNotif.store.getSnapshot().sessionId, "S");
+  assert.equal(settledFromNotif.store.getSnapshot().pendingFocus, null);
+
+  const settledFromPush = create();
+  const pushOutcome = await settledFromPush.store.openResolvedPushWithOutcome(resolvedPush, f.registrationId, () => true);
+  assert.equal(pushOutcome.status, "opened");
+  assert.equal(pushOutcome.pendingSettled, true);
+  assert.equal(pushOutcome.active, settledFromPush.store.getSnapshot().active);
+  assert.equal(settledFromPush.store.getSnapshot().sessionId, "S");
+  assert.equal(settledFromPush.store.getSnapshot().pendingFocus, null);
+
+  // Active answerable pending keeps focus and omits pendingSettled.
+  pendingItems = [{ sessionId: "S", pendingId: "p-settled", kind: "approval", answerable: true, toolName: "bash", agentId: "a1", createdAt: f.now }];
+  const livePending = create();
+  const liveOutcome = await livePending.store.openResolvedPushWithOutcome(resolvedPush, f.registrationId, () => true);
+  assert.equal(liveOutcome.status, "opened");
+  assert.equal(liveOutcome.pendingSettled, undefined);
+  assert.deepEqual(livePending.store.getSnapshot().pendingFocus, { kind: "approval", pendingId: "p-settled", sessionId: "S" });
+
+  // Shared mode accessRevision mismatch still denies even when pending is settled.
+  pendingItems = [];
+  revision = 3;
+  const mismatch = create();
+  assert.deepEqual(await mismatch.store.openFromNotificationWithOutcome(notification, () => true), { status: "denied" });
+  assert.equal(mismatch.store.getSnapshot().sessionId, null);
+
+  // Deleted session returns session-deleted with active identity, while legacy wrapper returns undefined.
+  revision = 2;
+  listedSessions = [{ sessionId: "OTHER" }];
+  const deletedNotif = create();
+  const deletedNotifOutcome = await deletedNotif.store.openFromNotificationWithOutcome(notification, () => true);
+  assert.equal(deletedNotifOutcome.status, "session-deleted");
+  assert.equal(deletedNotifOutcome.active, deletedNotif.store.getSnapshot().active);
+  assert.equal(await deletedNotif.store.openFromNotification({ ...notification, fence: deletedNotif.store.getSnapshot().active }, () => true), undefined);
+
+  const deletedPush = create();
+  const deletedPushOutcome = await deletedPush.store.openResolvedPushWithOutcome(resolvedPush, f.registrationId, () => true);
+  assert.equal(deletedPushOutcome.status, "session-deleted");
+  assert.equal(deletedPushOutcome.active, deletedPush.store.getSnapshot().active);
+  assert.equal(await deletedPush.store.openResolvedPush(resolvedPush, f.registrationId, () => true), undefined);
+
+  // Expired targets never dial.
+  const expired = create();
+  assert.deepEqual(await expired.store.openFromNotificationWithOutcome({ ...notification, expiresAt: Date.now() - 1 }, () => true), { status: "expired" });
+  assert.deepEqual(await expired.store.openResolvedPushWithOutcome({ ...resolvedPush, expiresAt: Date.now() - 1 }, f.registrationId, () => true), { status: "expired" });
+  assert.equal(expired.transport.sockets.length, 0);
+  assert.equal(reads, 3);
+});
+
+test("notification presentation suppresses system alert and emits live and revoke signals without leaking replay", async (t) => {
+  const f = fixture({ shared: true });
+  const owner = id("acc_");
+  const pushTurnId = `pe_${"b".repeat(64)}`;
+  const pushPendingId = `pe_${"c".repeat(64)}`;
+  const recorded = [];
+  const cancelled = [];
+  const signals = [];
+  const presentationInputs = [];
+  let accessRevision = 4;
+  let suppressAlert = true;
+  let throwPresentation = false;
+  let throwSignal = false;
+  const notifications = {
+    bindScope: async () => true,
+    unbindScope: async () => {},
+    retireSession: async () => {},
+    cancel: async (_scope, _fence, id) => { cancelled.push(id); return true; },
+    record: async (row, _scope, _fence, alert) => { recorded.push({ row, alert }); },
+  };
+  const { store, transport } = await connectShared(t, f, {
+    notifications,
+    resolveNotificationPresentation: (input) => {
+      presentationInputs.push(input);
+      if (throwPresentation) throw new Error("presentation failure");
+      return {
+        suppressSystemAlert: suppressAlert,
+        title: input.kind === "approval" ? "Mac mini · 待审批" : "Mac mini · 回复已完成",
+        body: "打开应用查看",
+        conceal: false,
+      };
+    },
+    onNotificationSignal: (event) => {
+      signals.push(event);
+      if (throwSignal) throw new Error("signal failure");
+    },
+    rpc: ({ method, args }) => {
+      switch (method) {
+        case "host/info": return ok({ caps: ["session/list", "notification/subscribe", "notification/pending", "pending/list", "session/access/v1"] });
+        case "session/list": return ok({ items: [{ sessionId: "S" }] });
+        case "session/access/get": return ok({ sessionId: args.sessionId, ownerAccountId: owner, sharedWith: [f.accountId], accessRevision, canManageSharing: false });
+        case "notification/subscribe":
+          return ok({
+            cursor: { hostBootId: "boot-1", seq: 1 },
+            events: [{ id: "evt-replay", pushEventId: `pe_${"0".repeat(64)}`, sessionId: "S", cursor: { hostBootId: "boot-1", seq: 1 },
+              kind: "session/turn-ended", turn: 1, seq: 1, at: f.now, outcome: "succeeded", reason: "done" }],
+            reset: true,
+          });
+        case "pending/list":
+          return ok({ items: [{ sessionId: "S", pendingId: "p-1", kind: "approval", answerable: true, toolName: "bash", agentId: "a1", createdAt: f.now }] });
+      }
+    },
+  });
+  await store.subscribeNotifications();
+  await Promise.resolve();
+  // Replay event does not consult presentation or emit live signal.
+  assert.equal(presentationInputs.length, 0);
+  assert.equal(signals.length, 0);
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0].alert, false);
+
+  const push = transport.sockets[0].push;
+  // Live turn-result with suppressSystemAlert: true emits signal and forwards alert=false + title/body/conceal.
+  push({
+    t: "notification/event",
+    event: { id: "evt-live", pushEventId: pushTurnId, sessionId: "S", cursor: { hostBootId: "boot-1", seq: 2 },
+      kind: "session/turn-ended", turn: 2, seq: 2, at: f.now + 1000, outcome: "succeeded", reason: "done" },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(recorded.length, 2);
+  assert.equal(recorded[1].alert, false);
+  assert.equal(recorded[1].row.title, "Mac mini · 回复已完成");
+  assert.equal(recorded[1].row.body, "打开应用查看");
+  assert.equal(recorded[1].row.conceal, false);
+  assert.equal(signals.length, 1);
+  assert.equal(signals[0].action, "signal");
+  assert.equal(signals[0].eventId, pushTurnId);
+  assert.equal(signals[0].kind, "turn-result");
+  assert.equal(signals[0].hostId, HOST_ID);
+  assert.equal(signals[0].sessionId, "S");
+
+  // Live pending opened with suppressSystemAlert: false sends alert=true and presentation metadata.
+  suppressAlert = false;
+  push({
+    t: "notification/pending",
+    event: { id: pushPendingId, kind: "approval", state: "opened", sessionId: "S", pendingId: "p-1", at: f.now + 2000, expiresAt: f.now + 60_000 },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(recorded.length, 3);
+  assert.equal(recorded[2].alert, true);
+  assert.equal(recorded[2].row.title, "Mac mini · 待审批");
+  assert.equal(recorded[2].row.conceal, false);
+  assert.equal(signals.length, 2);
+  assert.equal(signals[1].action, "signal");
+  assert.equal(signals[1].eventId, pushPendingId);
+  assert.equal(signals[1].kind, "approval");
+  assert.equal(signals[1].pendingId, "p-1");
+
+  // Throwing callbacks still allow pending close revocation and cancellation.
+  throwPresentation = true;
+  throwSignal = true;
+  push({
+    t: "notification/pending",
+    event: { id: pushPendingId, kind: "approval", state: "closed", sessionId: "S", pendingId: "p-1", at: f.now + 3000, expiresAt: f.now + 60_000 },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(signals.length, 3);
+  assert.equal(signals[2].action, "revoke");
+  assert.equal(signals[2].eventId, pushPendingId);
+  assert.deepEqual(cancelled, [pushPendingId]);
+
+  // Failing shared accessRevision blocks both signal and record.
+  throwPresentation = false;
+  throwSignal = false;
+  accessRevision = undefined;
+  const beforeCount = recorded.length;
+  const beforeSignals = signals.length;
+  push({
+    t: "notification/event",
+    event: { id: "evt-denied", sessionId: "S", cursor: { hostBootId: "boot-1", seq: 3 },
+      kind: "session/turn-ended", turn: 3, seq: 3, at: f.now + 4000, outcome: "succeeded", reason: "done" },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(recorded.length, beforeCount);
+  assert.equal(signals.length, beforeSignals);
 });

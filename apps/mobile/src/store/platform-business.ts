@@ -224,6 +224,47 @@ export type {
   VerifiedPlatformBinding,
 };
 
+export type PlatformNotificationKind = "approval" | "question" | "turn-result";
+
+export interface PlatformNotificationPresentationInput {
+  hostId: string;
+  sessionId: string;
+  kind: PlatformNotificationKind;
+  pendingId?: string;
+}
+
+export interface PlatformNotificationPresentation {
+  suppressSystemAlert?: boolean;
+  title?: string;
+  body?: string;
+  conceal?: boolean;
+}
+
+export interface PlatformNotificationSignalEvent {
+  action: "signal" | "revoke";
+  eventId: string;
+  hostId: string;
+  sessionId: string;
+  kind: PlatformNotificationKind;
+  pendingId?: string;
+  occurredAt: number;
+  expiresAt?: number;
+}
+
+export interface PlatformBusinessOptions extends Options {
+  resolveNotificationPresentation?: (
+    input: PlatformNotificationPresentationInput,
+  ) => PlatformNotificationPresentation | null;
+  onNotificationSignal?: (event: PlatformNotificationSignalEvent) => void;
+}
+
+export type PlatformNotificationOpenOutcome =
+  | { status: "opened"; active: PlatformBusinessState["active"]; pendingSettled?: boolean }
+  | { status: "session-deleted"; active: PlatformBusinessState["active"] }
+  | { status: "offline" }
+  | { status: "denied" }
+  | { status: "expired" };
+
 /** Platform view state belongs to one accepted authority and is discarded on retirement. */
 export class PlatformBusinessStore {
   private state = emptyState;
@@ -266,12 +307,12 @@ export class PlatformBusinessStore {
   private chatQueued: ChatViewState | null = null;
   private chatImmediate = false;
 
-  private readonly options: Options;
-  readonly defaultNetwork: Options["defaultNetwork"];
+  private readonly options: PlatformBusinessOptions;
+  readonly defaultNetwork: PlatformBusinessOptions["defaultNetwork"];
   private readonly newSessionDrafts: NewSessionDrafts;
   private readonly deniedDraftHosts = new Map<string, string>();
 
-  constructor(options: Options) {
+  constructor(options: PlatformBusinessOptions) {
     this.options = options;
     this.defaultNetwork = options.defaultNetwork;
     this.connections = new PlatformConnections<Exclude<PlatformBusinessConnectResult, { ok: true }>>({
@@ -1106,6 +1147,24 @@ export class PlatformBusinessStore {
     } catch { /* Ignore malformed notification events. */ }
   }
 
+  private safeResolveNotificationPresentation(
+    input: PlatformNotificationPresentationInput,
+  ): PlatformNotificationPresentation | null {
+    try {
+      return this.options.resolveNotificationPresentation?.(input) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  private safeEmitNotificationSignal(event: PlatformNotificationSignalEvent): void {
+    try {
+      this.options.onNotificationSignal?.(event);
+    } catch {
+      // Observer failures must never interrupt persistence or revocation.
+    }
+  }
+
   private async saveNotification(connection: PlatformConnection, state: ConnectionNotifications,
     event: ReturnType<typeof parseNotificationEventFrame>["event"], alert: boolean): Promise<void> {
     const { identity } = connection;
@@ -1119,10 +1178,40 @@ export class PlatformBusinessStore {
     }
     if (!isCurrent() || !allowed()) return;
     const now = Date.now();
-    await this.options.notifications?.record({ recordId: event.id, kind: event.kind, sessionId: event.sessionId, accessRevision,
+    const expiresAt = now + 15 * 60_000;
+    const presentation = alert
+      ? this.safeResolveNotificationPresentation({
+        hostId: identity.hostId,
+        sessionId: event.sessionId,
+        kind: "turn-result",
+      })
+      : null;
+    if (alert) {
+      this.safeEmitNotificationSignal({
+        action: "signal",
+        eventId: event.pushEventId ?? event.id,
+        hostId: identity.hostId,
+        sessionId: event.sessionId,
+        kind: "turn-result",
+        occurredAt: event.at,
+        expiresAt,
+      });
+    }
+    const effectiveAlert = alert && presentation?.suppressSystemAlert !== true;
+    await this.options.notifications?.record({
+      recordId: event.id,
+      kind: event.kind,
+      sessionId: event.sessionId,
+      accessRevision,
       pushEventId: event.pushEventId,
-      scopeKey: platformScopeKey(identity), actionIds: [], createdAt: now, expiresAt: now + 15 * 60_000,
-    }, identity, identity, alert);
+      scopeKey: platformScopeKey(identity),
+      actionIds: [],
+      createdAt: now,
+      expiresAt,
+      ...(presentation?.title !== undefined ? { title: presentation.title } : {}),
+      ...(presentation?.body !== undefined ? { body: presentation.body } : {}),
+      ...(presentation?.conceal !== undefined ? { conceal: presentation.conceal } : {}),
+    }, identity, identity, effectiveAlert);
   }
 
   private async notificationAccessRevision(connection: PlatformConnection, state: ConnectionNotifications,
@@ -1135,12 +1224,22 @@ export class PlatformBusinessStore {
   private recordPendingNotification(connection: PlatformConnection, state: ConnectionNotifications, event: PendingNotificationEvent): void {
     const { identity } = connection;
     const notifications = this.options.notifications;
-    if (!notifications) return;
     if (event.state === "closed") {
       state.pending.delete(event.id);
-      void notifications.cancel(identity, identity, event.id).catch(() => {});
+      this.safeEmitNotificationSignal({
+        action: "revoke",
+        eventId: event.id,
+        hostId: identity.hostId,
+        sessionId: event.sessionId,
+        kind: event.kind,
+        pendingId: event.pendingId,
+        occurredAt: event.at,
+        expiresAt: event.expiresAt,
+      });
+      if (notifications) void notifications.cancel(identity, identity, event.id).catch(() => {});
       return;
     }
+    if (!notifications) return;
     const allowed = () => this.options.allowsReminder?.(identity.hostId, event.kind) ?? true;
     const time = this.options.account.sampleTrustedTime();
     if (!allowed() || !checkPlatformTime(time).ok || event.expiresAt <= time.now || state.pending.has(event.id)) return;
@@ -1160,11 +1259,55 @@ export class PlatformBusinessStore {
       const accessRevision = connection.context.mode === "shared" ? await this.notificationAccessRevision(connection, state, event.sessionId, isCurrent) : undefined;
       if (!isCurrent() || !allowed() || (connection.context.mode === "shared" && accessRevision === undefined)) return;
       if (this.options.shouldNotifyPending?.(identity.hostId, match, state.caps?.includes(CAP_PENDING_INTERACTION_KEY) === true) === false) return;
-      await notifications.record({ recordId: event.id, pushEventId: event.id, kind: event.kind, sessionId: event.sessionId,
-        pendingId: event.pendingId, accessRevision, scopeKey: platformScopeKey(identity), actionIds: [], createdAt: Date.now(),
-        expiresAt: Date.now() + Math.min(15 * 60_000, event.expiresAt - this.options.account.sampleTrustedTime().now),
-      }, identity, identity, true);
-      if (!isCurrent() || !allowed()) await notifications.cancel(identity, identity, event.id);
+      const trustedNow = this.options.account.sampleTrustedTime().now;
+      if (event.expiresAt <= trustedNow) return;
+      const now = Date.now();
+      const expiresAt = now + Math.min(15 * 60_000, event.expiresAt - trustedNow);
+      const presentation = this.safeResolveNotificationPresentation({
+        hostId: identity.hostId,
+        sessionId: event.sessionId,
+        kind: event.kind,
+        pendingId: event.pendingId,
+      });
+      this.safeEmitNotificationSignal({
+        action: "signal",
+        eventId: event.id,
+        hostId: identity.hostId,
+        sessionId: event.sessionId,
+        kind: event.kind,
+        pendingId: event.pendingId,
+        occurredAt: event.at,
+        expiresAt,
+      });
+      const alert = presentation?.suppressSystemAlert !== true;
+      await notifications.record({
+        recordId: event.id,
+        pushEventId: event.id,
+        kind: event.kind,
+        sessionId: event.sessionId,
+        pendingId: event.pendingId,
+        accessRevision,
+        scopeKey: platformScopeKey(identity),
+        actionIds: [],
+        createdAt: now,
+        expiresAt,
+        ...(presentation?.title !== undefined ? { title: presentation.title } : {}),
+        ...(presentation?.body !== undefined ? { body: presentation.body } : {}),
+        ...(presentation?.conceal !== undefined ? { conceal: presentation.conceal } : {}),
+      }, identity, identity, alert);
+      if (!isCurrent() || !allowed()) {
+        this.safeEmitNotificationSignal({
+          action: "revoke",
+          eventId: event.id,
+          hostId: identity.hostId,
+          sessionId: event.sessionId,
+          kind: event.kind,
+          pendingId: event.pendingId,
+          occurredAt: this.options.account.sampleTrustedTime().now,
+          expiresAt: event.expiresAt,
+        });
+        await notifications.cancel(identity, identity, event.id);
+      }
     })().catch(() => {});
   }
 
@@ -1548,7 +1691,10 @@ export class PlatformBusinessStore {
     return access;
   }
 
-  async openFromNotification(target: PlatformNotificationDestination, isCurrent: () => boolean): Promise<PlatformBusinessState["active"] | undefined> {
+  async openFromNotificationWithOutcome(
+    target: PlatformNotificationDestination,
+    isCurrent: () => boolean,
+  ): Promise<PlatformNotificationOpenOutcome> {
     const { account } = this.options;
     const session = account.getAuthorizedSession();
     const expected = { ...target.scope, ...target.fence };
@@ -1558,21 +1704,35 @@ export class PlatformBusinessStore {
       const remembered = account.getScope();
       return remembered !== null && platformScopeMatches(remembered, target.scope);
     };
-    const stillCurrent = () => isCurrent() && Date.now() < target.expiresAt && session?.accountId === target.scope.accountId
+    const isExpired = () => Date.now() >= target.expiresAt;
+    const stillCurrent = () => isCurrent() && !isExpired() && session?.accountId === target.scope.accountId
       && account.getAuthorizedSession()?.loginSessionId === session.loginSessionId && ready();
     try {
-      if (!stillCurrent() || this.attempt !== null) return;
+      if (isExpired()) return { status: "expired" };
+      if (!stillCurrent()) return { status: "denied" };
+      if (this.attempt !== null) return { status: "offline" };
       // Only a live, exact source fence can select the host in this process.
-      if (!sameProcess && this.active) return;
+      if (!sameProcess && this.active) return { status: "denied" };
       if (!this.active || (sameProcess && !platformFenceMatches(this.active.identity, expected))) {
         const connection = await this.connect({ hostId: target.scope.hostId, registrationId: target.scope.registrationId },
           { scope: target.scope, isCurrent: stillCurrent });
-        if (!connection.ok || !stillCurrent()) return;
+        if (isExpired()) return { status: "expired" };
+        if (!stillCurrent()) return { status: "denied" };
+        if (!connection.ok) return classifyConnectFailure(connection);
       }
       const active = this.requireSessionRead();
-      if (!platformScopeMatches(active.identity, target.scope)) return;
-      return this.openReminderSession(active, target.sessionId, stillCurrent, target.pending, { revision: target.accessRevision });
-    } catch { /* Denied or unreachable targets cannot open a session. */ }
+      if (!platformScopeMatches(active.identity, target.scope)) return { status: "denied" };
+      return this.openReminderSession(active, target.sessionId, stillCurrent, target.pending, { revision: target.accessRevision }, isExpired);
+    } catch (error) {
+      if (isExpired()) return { status: "expired" };
+      if (error instanceof PlatformBusinessRpcError && error.code === "permission/denied") return { status: "denied" };
+      return { status: "offline" };
+    }
+  }
+
+  async openFromNotification(target: PlatformNotificationDestination, isCurrent: () => boolean): Promise<PlatformBusinessState["active"] | undefined> {
+    const outcome = await this.openFromNotificationWithOutcome(target, isCurrent);
+    return outcome.status === "opened" ? outcome.active : undefined;
   }
 
   async openHostSession(
@@ -1664,59 +1824,108 @@ export class PlatformBusinessStore {
     }
   }
 
-  async openResolvedPush(target: PushResolveResponse, registrationId: string, isCurrent: () => boolean): Promise<PlatformBusinessState["active"] | undefined> {
-    const stillCurrent = () => isCurrent() && Date.now() < target.expiresAt;
-    if (!stillCurrent() || this.attempt !== null) return;
+  async openResolvedPushWithOutcome(
+    target: PushResolveResponse,
+    registrationId: string,
+    isCurrent: () => boolean,
+  ): Promise<PlatformNotificationOpenOutcome> {
+    const isExpired = () => Date.now() >= target.expiresAt;
+    const stillCurrent = () => isCurrent() && !isExpired();
+    if (isExpired()) return { status: "expired" };
+    if (!isCurrent()) return { status: "denied" };
+    if (this.attempt !== null) return { status: "offline" };
     try {
       if (this.active?.identity.hostId !== target.hostId || this.active.identity.registrationId !== registrationId || !this.active.isCurrent()) {
         const result = await this.connect({ hostId: target.hostId, registrationId }, { isCurrent: stillCurrent });
-        if (!result.ok || !stillCurrent()) return;
+        if (isExpired()) return { status: "expired" };
+        if (!isCurrent()) return { status: "denied" };
+        if (!result.ok) return classifyConnectFailure(result);
       }
       const active = this.requireSessionRead();
-      if (active.identity.hostId !== target.hostId || active.identity.registrationId !== registrationId) return;
+      if (active.identity.hostId !== target.hostId || active.identity.registrationId !== registrationId) return { status: "denied" };
       const pending = target.kind === "session/turn-ended" ? undefined : {
         kind: target.kind === "approval/request" ? "approval" as const : "question" as const,
         pendingId: target.pendingId,
       };
-      return this.openReminderSession(active, target.sessionId, stillCurrent, pending);
-    } catch { /* Denied or unreachable targets cannot open a session. */ }
+      return this.openReminderSession(active, target.sessionId, stillCurrent, pending, undefined, isExpired);
+    } catch (error) {
+      if (isExpired()) return { status: "expired" };
+      if (error instanceof PlatformBusinessRpcError && error.code === "permission/denied") return { status: "denied" };
+      return { status: "offline" };
+    }
   }
 
-  private async openReminderSession(active: Active, sessionId: string, isCurrent: () => boolean,
-    pending: PlatformNotificationDestination["pending"], exactAccess?: { revision?: number }): Promise<PlatformBusinessState["active"] | undefined> {
+  async openResolvedPush(target: PushResolveResponse, registrationId: string, isCurrent: () => boolean): Promise<PlatformBusinessState["active"] | undefined> {
+    const outcome = await this.openResolvedPushWithOutcome(target, registrationId, isCurrent);
+    return outcome.status === "opened" ? outcome.active : undefined;
+  }
+
+  private async openReminderSession(
+    active: Active,
+    sessionId: string,
+    isCurrent: () => boolean,
+    pending: PlatformNotificationDestination["pending"],
+    exactAccess?: { revision?: number },
+    isExpired: () => boolean = () => false,
+  ): Promise<PlatformNotificationOpenOutcome> {
     let selectionAttempt: number | undefined;
     const startingSelection = this.historyGeneration;
     const current = () => this.active === active && active.isCurrent() && isCurrent();
     const selected = () => current() && this.historyGeneration === startingSelection;
+    const failNotCurrent = (): PlatformNotificationOpenOutcome => (isExpired() ? { status: "expired" } : { status: "denied" });
     try {
-      if (!selected() || active.retiredSessions.has(sessionId)) return;
+      if (!selected()) return failNotCurrent();
+      if (active.retiredSessions.has(sessionId)) return { status: "denied" };
       if (this.state.caps.length === 0) await this.loadCapabilities();
-      if (!selected()) return;
+      if (!selected()) return failNotCurrent();
       // Read current host authorization even if a previous list was cached in the foreground.
       await this.listSessions();
-      if (!selected() || !this.hasSession(active, sessionId)) return;
+      if (!selected()) return failNotCurrent();
+      if (active.retiredSessions.has(sessionId)) return { status: "denied" };
+      if (this.state.sessions === null) return { status: "denied" };
+      if (!this.hasSession(active, sessionId)) {
+        return { status: "session-deleted", active: active.identity };
+      }
       if (active.context.mode === "shared") {
-        if (exactAccess && exactAccess.revision === undefined) return;
+        if (exactAccess && exactAccess.revision === undefined) return { status: "denied" };
         const guard = this.selection(active, sessionId, false);
         const response = await guard.settle(active.rpc.request("session/access/get", { sessionId }, guard.request), true);
         guard.check();
         const access = this.accessView(active, sessionId, response);
-        if (!selected() || (exactAccess && access.accessRevision !== exactAccess.revision)) return;
+        if (!selected()) return failNotCurrent();
+        if (exactAccess && access.accessRevision !== exactAccess.revision) return { status: "denied" };
       }
+      let focus: PlatformBusinessState["pendingFocus"] = null;
+      let pendingSettled = false;
       if (pending) {
         await this.refreshPending();
-        if (!selected() || !this.state.pending.some(item => item.sessionId === sessionId && item.kind === pending.kind
+        if (!selected()) return failNotCurrent();
+        const now = this.options.account.sampleTrustedTime().now;
+        const found = this.state.pending.some(item => item.sessionId === sessionId && item.kind === pending.kind
           && item.pendingId === pending.pendingId && item.answerable
-          && (item.expiresAt === undefined || item.expiresAt > this.options.account.sampleTrustedTime().now))) return;
+          && (item.expiresAt === undefined || item.expiresAt > now));
+        if (found) focus = { ...pending, sessionId };
+        else pendingSettled = true;
       }
       selectionAttempt = this.historyGeneration + 1;
-      await this.openSelection(sessionId, current, pending ? { ...pending, sessionId } : null);
+      await this.openSelection(sessionId, current, focus);
       if (current() && this.hasSession(active, sessionId) && this.historyGeneration === selectionAttempt && this.state.sessionId === sessionId) {
         selectionAttempt = undefined;
-        return active.identity;
+        return { status: "opened", active: active.identity, ...(pendingSettled ? { pendingSettled: true } : {}) };
       }
-    } catch {
-      // A late response or lost grant must leave the conversation closed.
+      return failNotCurrent();
+    } catch (error) {
+      if (isExpired()) return { status: "expired" };
+      if (error instanceof PlatformBusinessRpcError) {
+        if (error.code === "permission/denied") return { status: "denied" };
+        if (error.code === "resource/not-found") {
+          return active.retiredSessions.has(sessionId)
+            ? { status: "denied" }
+            : { status: "session-deleted", active: active.identity };
+        }
+        if (error.code === "authority/unavailable") return { status: "offline" };
+      }
+      return { status: "offline" };
     } finally {
       if (selectionAttempt !== undefined && this.active === active && this.historyGeneration === selectionAttempt) this.closeSelection();
     }
@@ -3577,6 +3786,15 @@ export class PlatformBusinessStore {
 }
 
 const MAX_PENDING_SETTLEMENTS = 128;
+
+function classifyConnectFailure(
+  failure: Exclude<PlatformBusinessConnectResult, { ok: true }>,
+): { status: "denied" | "offline" } {
+  if (failure.error === "not-logged-in" || failure.error === "unauthorized" || hostAccessDenied(failure)) {
+    return { status: "denied" };
+  }
+  return { status: "offline" };
+}
 
 function isInFlightSettlement(status: PendingSettlementStatus): boolean {
   return status === "submitting" || status === "submitted" || status === "queued";
