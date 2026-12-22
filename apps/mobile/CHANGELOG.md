@@ -4,6 +4,12 @@
 
 ## Unreleased
 
+- 多端消息通知与实时送达（CET-19 / CET-20）：
+  - 统一前台横幅、隐私显示两档（锁屏硬性零泄露 `VISIBILITY_PRIVATE` + 固定脱敏 `PublicVersion`）、全局免打扰与静默时段、对象静音（含协作群 `@我` 穿透）、本地未读红/灰点及 6 类目标直达导航（含已结算待办回原会话并 Toast、离线进缓存）。
+  - 接入 `app-events/v1` 统一轻量事件流（首帧 `event/auth`、断网恢复按 `afterSeq` 补拉、普通消息静默累加未读、多条未过期紧急待办合并弹 1 条聚合提醒；旧 Gateway 无此能力时温和降级）与群聊推送（`bge_/bgd_/bgs_`）跨通道 605 秒去重。
+  - 解耦 `CetusBackgroundService` 支持纯 Bot / 无 GMS 免 Tailscale 轻量后台保活（`mode = "events"` / `"both"`，仅凭已验证 `loginKey` 运行，登出/切号/登记失效立即停服清通知）及事件流后台本机脱敏通知（`showEventNotification`）；「设置 → 通知与后台」新增「统一后台实时送达」独立开关与 Webhook 离线兜底指引。
+  - 「Webhook 离线提醒」新增 Bot 独立筛选（`includeBots` / `botKinds`）与群聊提醒（`includeGroups` / `groupKinds`），编辑旧记录未触碰新字段时保持旧 Gateway 兼容，遇旧 Gateway 返回 400 显式提示升级或关闭对应开关。签名 Release APK 与有 GMS / 无 GMS 五场景真机验收待执行。
+
 - 修复 Agent Team 切换报错无法定位与回读状态不一致问题（CET-14）：`PlatformBusinessRpcError` 保留服务端错误 `details`，`failureLabel` / `teamFailureLabel` 区分独占/所有者/权限限制、未协商（提示重连）、服务不可用、宿主拒绝与「状态已变更但持久化失败」，并附当前宿主回读状态与安全上游错误码；保存 `host/info` 的 `host.dshVersion`；失败后回读成功时清除旧读取错误，并提示回读值与请求值不一致的情况；读取重试补充 loading 状态。
 - 新增新建会话草稿的 Agent Team 首发前预设（CET-15）：独占实例且同时协商 `session/team/get`、`session/team/update` 时，可在工作区下方选择「跟随电脑默认 / 开启 / 关闭」（三态持久化并随切换工作区保留）；首条消息发出前按「创建会话 → 应用并回读 Team → 发送首条消息」执行，不支持或宿主拒绝/回读不一致时严格阻断并保留已创建会话与草稿，不重复发送首条消息。真实 DSH 宿主与 Android 真机联调待验收。
 

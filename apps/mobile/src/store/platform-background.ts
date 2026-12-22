@@ -20,7 +20,17 @@ export interface PlatformBackgroundServiceState {
 export interface PlatformBackgroundService {
   read(): Promise<PlatformBackgroundServiceState>;
   subscribe?(listener: (state: PlatformBackgroundServiceState) => void): () => void;
-  sync(input: { configuredCount: number; connectedCount: number; anchor: Fence | null; enabled: boolean; userInitiated: boolean; appForeground: boolean }): Promise<PlatformBackgroundServiceState>;
+  sync(input: {
+    configuredCount: number;
+    connectedCount: number;
+    anchor: Fence | null;
+    enabled: boolean;
+    userInitiated: boolean;
+    appForeground: boolean;
+    mode?: "dsh" | "events" | "both";
+    eventsEnabled?: boolean;
+    eventsConnected?: boolean;
+  }): Promise<PlatformBackgroundServiceState>;
 }
 
 interface BackgroundCandidate {
@@ -36,6 +46,8 @@ interface Admission {
   readonly registrationEpoch: number;
   readonly overlayReady: boolean;
   readonly networkOffline?: boolean;
+  readonly eventsEnabled?: boolean;
+  readonly eventsConnected?: boolean;
   readonly hosts: readonly BackgroundCandidate[];
 }
 
@@ -51,6 +63,8 @@ export interface PlatformBackgroundSnapshot {
   readonly hosts: ReadonlyMap<string, PlatformBackgroundHost>;
   readonly enabledCount: number;
   readonly connectedCount: number;
+  readonly eventsEnabled: boolean;
+  readonly eventsConnected: boolean;
   readonly service: PlatformBackgroundServiceState | null;
   /** True after an explicit resume until the native service reports back. */
   readonly resuming: boolean;
@@ -92,7 +106,16 @@ const maxRetryMs = 60_000;
 const retryBaseMs = 2_000;
 const noHosts = new Map<string, PlatformBackgroundHost>();
 export const emptyPlatformBackground = (): PlatformBackgroundSnapshot => empty;
-const empty: PlatformBackgroundSnapshot = { identity: null, hosts: noHosts, enabledCount: 0, connectedCount: 0, service: null, resuming: false };
+const empty: PlatformBackgroundSnapshot = {
+  identity: null,
+  hosts: noHosts,
+  enabledCount: 0,
+  connectedCount: 0,
+  eventsEnabled: false,
+  eventsConnected: false,
+  service: null,
+  resuming: false,
+};
 
 function sameIdentity(a: PreferenceIdentity, b: PreferenceIdentity): boolean {
   return a.platformId === b.platformId && a.platformOrigin === b.platformOrigin && a.accountId === b.accountId
@@ -151,7 +174,7 @@ export class PlatformBackground {
     for (const host of this.hosts.values()) this.release(host);
     this.hosts.clear();
     this.publish();
-    this.syncService(0, 0, null);
+    this.syncService(0, 0, null, false, false);
   }
 
   schedule(): void {
@@ -193,13 +216,23 @@ export class PlatformBackground {
   }
 
   async resume(): Promise<boolean> {
-    if (!this.foreground || !this.admission || this.snapshot.enabledCount === 0 || !this.options.service) return false;
+    if (!this.foreground || !this.admission || (this.snapshot.enabledCount === 0 && !this.snapshot.eventsEnabled) || !this.options.service) return false;
     this.resumePending = true;
     this.resuming = true;
     this.lastServiceIntent = "";
     this.publish();
     this.schedule();
     return true;
+  }
+
+  /** Called when the user explicitly toggles unified background event delivery in foreground. */
+  requestEventsIntent(enabled: boolean): void {
+    if (enabled && this.foreground && this.service?.userStopped) {
+      this.resumePending = true;
+      this.resuming = true;
+    }
+    this.lastServiceIntent = "";
+    this.schedule();
   }
 
   private canEdit(host: HostEntry): boolean {
@@ -276,7 +309,9 @@ export class PlatformBackground {
       this.start(host);
     }
     if (next !== Infinity) this.retry = setTimeout(() => this.schedule(), Math.max(0, next - now));
-    this.syncService(enabled, connected, anchor);
+    const eventsEnabled = admission?.eventsEnabled === true;
+    const eventsConnected = eventsEnabled && admission?.eventsConnected === true;
+    this.syncService(enabled, connected, anchor, eventsEnabled, eventsConnected);
     this.publish();
   }
 
@@ -331,23 +366,42 @@ export class PlatformBackground {
     controller?.abort();
   }
 
-  private syncService(configuredCount: number, connectedCount: number, anchor: Fence | null): void {
+  private syncService(
+    configuredCount: number,
+    connectedCount: number,
+    anchor: Fence | null,
+    eventsEnabled: boolean,
+    eventsConnected: boolean,
+  ): void {
     const service = this.options.service;
     if (!service) return;
     // Once running, the service can maintain retries with zero sockets. An explicit resume still
     // reaches native before a background socket exists, so the user-stop latch can drop immediately.
+    const hasWork = configuredCount > 0 || eventsEnabled;
+    const mode: "dsh" | "events" | "both" =
+      eventsEnabled && configuredCount > 0 ? "both" : eventsEnabled ? "events" : "dsh";
     const userInitiated = this.resumePending && this.foreground;
-    const enabled = configuredCount > 0 && (this.service?.running === true || (this.foreground && (anchor !== null || userInitiated)));
-    if (!enabled && !userInitiated && configuredCount !== 0) return;
+    const enabled = hasWork && (this.service?.running === true || (this.foreground && (anchor !== null || eventsEnabled || userInitiated)));
+    if (!enabled && !userInitiated && hasWork) return;
     if (!enabled && !userInitiated && this.service?.enabled !== true && !this.service?.running && !this.lastServiceIntent.startsWith("true")) return;
-    const intent = JSON.stringify([configuredCount, connectedCount, anchor?.bindingId, anchor?.connectionGeneration, userInitiated]);
+    const intent = JSON.stringify([configuredCount, connectedCount, mode, eventsEnabled, eventsConnected, anchor?.bindingId, anchor?.connectionGeneration, userInitiated]);
     const key = `${enabled}:${intent}`;
     if (this.lastServiceIntent === key) return;
     this.lastServiceIntent = key;
     this.serviceRequest = this.serviceRequest.then(async () => {
       if (this.lastServiceIntent !== key) return;
       const revision = ++this.serviceRevision;
-      const state = await service.sync({ configuredCount, connectedCount, anchor, enabled, userInitiated, appForeground: this.foreground });
+      const state = await service.sync({
+        configuredCount,
+        connectedCount,
+        anchor,
+        enabled,
+        userInitiated,
+        appForeground: this.foreground,
+        mode,
+        eventsEnabled,
+        eventsConnected,
+      });
       if (revision === this.serviceRevision) this.observeService(state);
     }).catch(() => { this.resuming = false; this.schedule(); });
   }
@@ -368,7 +422,18 @@ export class PlatformBackground {
       hosts.set(hostId, { status, preferences: host.preferences, legacyTurnResults: this.options.legacyTurnResults(host.admission.identity),
         ...(host.capabilities && { reminderCapabilities: host.capabilities }) });
     }
-    this.snapshot = { identity: this.admission?.identity ?? null, hosts, enabledCount, connectedCount, service: this.service, resuming: this.resuming };
+    const eventsEnabled = this.admission?.eventsEnabled === true;
+    const eventsConnected = eventsEnabled && this.admission?.eventsConnected === true;
+    this.snapshot = {
+      identity: this.admission?.identity ?? null,
+      hosts,
+      enabledCount,
+      connectedCount,
+      eventsEnabled,
+      eventsConnected,
+      service: this.service,
+      resuming: this.resuming,
+    };
     for (const listener of this.listeners) listener();
   }
 }

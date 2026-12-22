@@ -1,11 +1,17 @@
 import { AppState } from "react-native";
 import type { DshMobileNativeModule } from "../../modules/dsh-mobile-native/index.ts";
 import type { PlatformNotificationDestination } from "../contracts/notifications.ts";
+import { parseEventNotificationDestination, type NotificationDestination } from "../store/notification-navigation.ts";
 import { envelopeFromAction } from "./platform-notification-runtime.ts";
+
+export { parseEventNotificationDestination };
 
 /** Native returns only live, locally created, user-tapped notification actions. */
 export function createPlatformNotificationTaps(native: DshMobileNativeModule) {
-  return (open: (target: PlatformNotificationDestination) => void): (() => void) => {
+  return (
+    open: (target: PlatformNotificationDestination) => void,
+    onEventTap?: (destination: NotificationDestination, expiresAt: number) => void,
+  ): (() => void) => {
     let disposed = false;
     let draining = false;
     let dirty = false;
@@ -18,11 +24,20 @@ export function createPlatformNotificationTaps(native: DshMobileNativeModule) {
           dirty = false;
           const actions = await native.drainNotificationActions();
           if (disposed || AppState.currentState !== "active") return;
-          const handled = actions.filter(action => action.actionId === "open" && action.scope && action.fence);
+          const handled = actions.filter(
+            action => action.actionId === "open" && ((action.scope && action.fence) || action.eventDestination),
+          );
           if (handled.length) await native.ackNotificationActions(handled.map(action => action.eventId));
           if (disposed || AppState.currentState !== "active") return;
           const action = handled.at(-1);
           if (!action) continue;
+          if (action.eventDestination) {
+            if (!onEventTap || action.expiresAt === undefined || action.expiresAt <= Date.now()) continue;
+            const destination = parseEventNotificationDestination(action.eventDestination);
+            if (!destination) continue;
+            onEventTap(destination, action.expiresAt);
+            continue;
+          }
           const parsed = envelopeFromAction(action);
           if (!parsed.ok) continue;
           const { scope, fence, sessionId, expiresAt } = parsed.envelope;

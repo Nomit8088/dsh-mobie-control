@@ -396,3 +396,63 @@ export async function executeNotificationNavigation(
       return handleDenied(destination, adapters);
   }
 }
+
+function isNonEmptyBoundedCoord(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 256 && !/[\u0000-\u001f\u007f]/u.test(value);
+}
+
+/** Validates an event-stream native notification tap destination before JS navigation. */
+export function parseEventNotificationDestination(raw: unknown): NotificationDestination | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  switch (obj.kind) {
+    case "dsh-session":
+      if (!isNonEmptyBoundedCoord(obj.hostId) || !isNonEmptyBoundedCoord(obj.sessionId)) return null;
+      return { kind: "dsh-session", hostId: obj.hostId, sessionId: obj.sessionId };
+    case "dsh-pending":
+      if (
+        !isNonEmptyBoundedCoord(obj.hostId) ||
+        !isNonEmptyBoundedCoord(obj.sessionId) ||
+        !isNonEmptyBoundedCoord(obj.pendingId) ||
+        (obj.pendingKind !== "approval" && obj.pendingKind !== "question")
+      ) return null;
+      return {
+        kind: "dsh-pending",
+        hostId: obj.hostId,
+        sessionId: obj.sessionId,
+        pendingId: obj.pendingId,
+        pendingKind: obj.pendingKind,
+      };
+    case "bot-chat":
+      if (!isNonEmptyBoundedCoord(obj.nodeId) || !isNonEmptyBoundedCoord(obj.botId)) return null;
+      if (obj.threadId !== undefined && !isNonEmptyBoundedCoord(obj.threadId)) return null;
+      return {
+        kind: "bot-chat",
+        nodeId: obj.nodeId,
+        botId: obj.botId,
+        ...(obj.threadId !== undefined ? { threadId: obj.threadId } : {}),
+      };
+    case "bot-confirm":
+      if (!isNonEmptyBoundedCoord(obj.nodeId) || !isNonEmptyBoundedCoord(obj.botId) || !isNonEmptyBoundedCoord(obj.confirmId)) return null;
+      if (obj.threadId !== undefined && !isNonEmptyBoundedCoord(obj.threadId)) return null;
+      return {
+        kind: "bot-confirm",
+        nodeId: obj.nodeId,
+        botId: obj.botId,
+        confirmId: obj.confirmId,
+        ...(obj.threadId !== undefined ? { threadId: obj.threadId } : {}),
+      };
+    case "bot-group":
+      if (!isNonEmptyBoundedCoord(obj.nodeId) || !isNonEmptyBoundedCoord(obj.groupId) || typeof obj.shared !== "boolean") return null;
+      if (obj.confirmId !== undefined && (obj.shared || !isNonEmptyBoundedCoord(obj.confirmId))) return null;
+      return {
+        kind: "bot-group",
+        nodeId: obj.nodeId,
+        groupId: obj.groupId,
+        shared: obj.shared,
+        ...(obj.confirmId !== undefined ? { confirmId: obj.confirmId } : {}),
+      };
+    default:
+      return null;
+  }
+}

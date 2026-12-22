@@ -497,8 +497,10 @@ export function AppNavigator() {
     surfaceThreadId,
   ]);
 
+  const openNotificationDestinationRef = useRef<(destination: NotificationDestination) => void>(() => {});
+
   useEffect(() => {
-    if (!business) return;
+    if (!business && !observePlatformNotificationTaps) return;
     let revision = 0;
     const openDshTarget = (
       destination: Extract<NotificationDestination, { kind: "dsh-session" | "dsh-pending" }>,
@@ -535,6 +537,7 @@ export function AppNavigator() {
       );
     };
     const stopOnline = observePlatformNotificationTaps?.((target) => {
+      if (!business) return;
       const destination: NotificationDestination = target.pending
         ? {
             kind: "dsh-pending",
@@ -550,8 +553,10 @@ export function AppNavigator() {
             sessionId: target.sessionId,
           };
       openDshTarget(destination, (current) => business.openFromNotificationWithOutcome(target, current));
+    }, (destination) => {
+      openNotificationDestinationRef.current(destination);
     });
-    const stopPush = platformPush?.observeOpens((target, authorized) => {
+    const stopPush = business ? platformPush?.observeOpens((target, authorized) => {
       const registration = platformComputers?.getRegistration();
       if (!registration) return;
       const destination: NotificationDestination = target.kind === "session/turn-ended"
@@ -572,7 +577,7 @@ export function AppNavigator() {
       if (AppState.currentState === "active") {
         store.getState().showToast("提醒已过期，或当前无法访问该会话", "warn");
       }
-    });
+    }) : undefined;
     return () => { revision++; stopOnline?.(); stopPush?.(); };
   }, [
     buildNotificationAdapters,
@@ -797,9 +802,8 @@ export function AppNavigator() {
     return () => { stopped = true; clearTimeout(timer); unsubscribe(); };
   }, [openingBot, routes, botStore, platformPush, buildNotificationAdapters, store, back]);
 
-  const handleBannerPress = useCallback((banner: NotificationBannerItem) => {
+  const openNotificationDestination = useCallback((destination: NotificationDestination) => {
     if (draftBusy.current || AppState.currentState !== "active") return;
-    const destination = banner.destination;
     const loginAtStart = platformAccount?.getAuthorizedSession()?.loginSessionId;
     const baseCurrent = () =>
       AppState.currentState === "active"
@@ -900,6 +904,11 @@ export function AppNavigator() {
 
     void executeNotificationNavigation(destination, buildNotificationAdapters(baseCurrent));
   }, [botStore, buildNotificationAdapters, groupController, groupScope, platformAccount, store]);
+  openNotificationDestinationRef.current = openNotificationDestination;
+
+  const handleBannerPress = useCallback((banner: NotificationBannerItem) => {
+    openNotificationDestination(banner.destination);
+  }, [openNotificationDestination]);
 
   useEffect(() => {
     if (route.name !== "bot_chat" || !platformPush || !botStore || openingBot) return;

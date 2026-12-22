@@ -10,6 +10,7 @@ import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { emptyPlatformBackground, type PlatformBackgroundServiceState } from "../store/platform-background.ts";
 import { noComputersSubscription } from "../store/platform-computers.ts";
 import { DEFAULT_NOTIFICATION_PREFS, type NotificationPrivacyMode } from "../store/notification-prefs.ts";
+import type { AppEventStreamSnapshot } from "../transport/app-event-stream.ts";
 import {
   AVATAR_PRESETS,
   DEFAULT_ASSISTANT_NAME,
@@ -61,6 +62,23 @@ export const PRIVACY_MODE_OPTIONS = [
 
 const MINUTES_PER_DAY = 24 * 60;
 const emptyNotificationPrefs = () => DEFAULT_NOTIFICATION_PREFS;
+const emptyEventStream: AppEventStreamSnapshot = {
+  status: "idle",
+  lastSeq: 0,
+  accountId: null,
+  registrationId: null,
+  truncated: false,
+};
+const getEmptyEventStream = () => emptyEventStream;
+
+const EVENT_STREAM_STATUS_LABELS: Record<AppEventStreamSnapshot["status"], string> = {
+  idle: "待连接",
+  probing: "检测中…",
+  connecting: "正在连接…",
+  connected: "实时消息已连接",
+  unsupported: "当前 Gateway 暂不支持",
+  stopped: "已停止",
+};
 
 export function formatMinuteOfDay(minute: number): string {
   const safe = Number.isFinite(minute) ? Math.trunc(minute) : 0;
@@ -186,13 +204,15 @@ export function SettingsNotificationsScreen() {
   const navigate = useAppStore((state) => state.navigate);
   const showToast = useAppStore((state) => state.showToast);
   const { notificationSettings: api, platformAccount: account, platformBackground: background, platformPush: push,
-    notificationPrefs } = useAppStore(state => state.deps);
+    notificationPrefs, appEventStream } = useAppStore(state => state.deps);
   const { snapshot, refresh } = useNotificationSettings(api);
   const runtime = useSyncExternalStore(background?.subscribe ?? noComputersSubscription,
     background?.getSnapshot ?? emptyPlatformBackground);
   const pushState = useSyncExternalStore(push?.subscribe ?? noComputersSubscription, push?.getSnapshot ?? unsupportedPlatformPush);
   const prefs = useSyncExternalStore(notificationPrefs?.subscribe ?? noComputersSubscription,
     notificationPrefs?.getSnapshot ?? emptyNotificationPrefs);
+  const eventStream = useSyncExternalStore(appEventStream?.subscribe ?? noComputersSubscription,
+    appEventStream?.getSnapshot ?? getEmptyEventStream);
   const prefsEditable = Boolean(notificationPrefs && prefs.scope !== null);
   const [busy, setBusy] = useState(false);
   const [webhookStatus, setWebhookStatus] = useState<
@@ -258,7 +278,9 @@ export function SettingsNotificationsScreen() {
     : service?.backgroundRestricted ?? snapshot?.backgroundRestricted;
   const countUnknown = background ? "等待手机登记与电脑授权" : "不可用";
   const needsRestart = service?.userStopped || service?.reason === "startFailed" || service?.reason === "startDenied";
-  const canResume = identity && !runtime.resuming && needsRestart && [...hosts.values()].some(host => host.preferences.backgroundEnabled && host.status !== "notAuthorized");
+  const canResume = identity && !runtime.resuming && needsRestart && (
+    prefs.backgroundEventsEnabled || [...hosts.values()].some(host => host.preferences.backgroundEnabled && host.status !== "notAuthorized")
+  );
 
   const testNotification = () => {
     if (!showTestNotification || testBlocked) return;
@@ -371,7 +393,26 @@ export function SettingsNotificationsScreen() {
         })()}
         <ManagementRow label="管理各电脑的提醒" leading={<LaptopIcon size={18} />} onPress={() => navigate({ name: "computers" })} />
       </ManagementGroup>
-      <ManagementGroup title="后台连接">
+      <ManagementGroup title="后台连接" hint="开启「统一后台实时送达」后，无需 Tailscale、纯 Bot 或无 GMS 手机也可保持单条实时事件流；进程被系统强杀后可由上方 Webhook 离线提醒兜底。">
+        <ManagementRow
+          label="统一后台实时送达"
+          subtitle={
+            appEventStream
+              ? `${EVENT_STREAM_STATUS_LABELS[eventStream.status]} · 免 Tailscale，纯 Bot 与无 GMS 手机可用`
+              : "免 Tailscale，纯 Bot 与无 GMS 手机可用"
+          }
+          value={(
+            <CodexSwitch
+              accessibilityLabel="统一后台实时送达"
+              value={prefs.backgroundEventsEnabled}
+              disabled={!prefsEditable || !background || eventStream.status === "unsupported"}
+              onValueChange={(enabled) => {
+                notificationPrefs?.setBackgroundEventsEnabled(enabled);
+                background?.requestEventsIntent(enabled);
+              }}
+            />
+          )}
+        />
         <ManagementRow label="本机前台服务" value={service ? SERVICE_LABELS[service.status] : showState(snapshot?.backgroundRunning, "运行中", "未运行")}
           subtitle={runtime.resuming ? "正在启动后台服务" : service?.reason ? SERVICE_REASONS[service.reason] : undefined} />
         <ManagementRow label="Android 后台限制" value={showState(backgroundRestricted, "受限", "未限制")} />

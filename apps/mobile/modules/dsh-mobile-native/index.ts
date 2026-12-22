@@ -197,10 +197,31 @@ export interface NativeNotification {
   fence?: NativePlatformFenceRecord;
   conceal?: boolean;
 }
+export interface NativeEventNotification {
+  id: string;
+  loginKey: string;
+  domain: "dsh" | "bot" | "bot-group" | "aggregate";
+  kind: string;
+  title: string;
+  body: string;
+  conceal?: boolean;
+  targetKey?: string;
+  eventId?: string;
+  skipDedup?: boolean;
+  expiresAt?: number;
+  destination:
+    | { kind: "dsh-session"; hostId: string; sessionId: string }
+    | { kind: "dsh-pending"; hostId: string; sessionId: string; pendingId: string; pendingKind: "approval" | "question" }
+    | { kind: "bot-chat"; nodeId: string; botId: string; threadId?: string }
+    | { kind: "bot-confirm"; nodeId: string; botId: string; confirmId: string; threadId?: string }
+    | { kind: "bot-group"; nodeId: string; groupId: string; shared: boolean; confirmId?: string };
+}
 export interface NativeNotificationAction {
   eventId: string; id: string; hostId: string; bindingId: string; sessionId?: string;
   kind: string; pendingId?: string; actionId: string; createdAt: number; revision?: string;
   taskId?: string; sourceId?: string;
+  domain?: string;
+  eventDestination?: NativeEventNotification["destination"];
   scope?: NativePlatformScopeRecord & { schemaVersion: 1 };
   fence?: NativePlatformFenceRecord;
   bootSignature?: string;
@@ -290,6 +311,7 @@ export interface NativeBackgroundState {
 export interface DshMobileNativeApi {
   /** Only the current, explicitly enabled runtime; does not restart after process reclamation. */
   syncBackgroundState(state: { enabled: boolean; hostNames?: string[]; configuredCount?: number; connectedCount?: number;
+    mode?: "dsh" | "events" | "both"; eventsEnabled?: boolean; eventsConnected?: boolean;
     userInitiated?: boolean; appForeground?: boolean; loginKey?: string; platformScopeJson?: string; platformFenceJson?: string }): Promise<NativeBackgroundState>;
   getBackgroundState?(): Promise<NativeBackgroundState>;
   showTestNotification?(): Promise<"posted" | "blocked" | "notForeground" | "failed">;
@@ -317,6 +339,7 @@ export interface DshMobileNativeApi {
   diagnosticsGetSystemFacts?(): Promise<unknown>;
   diagnosticsExport?(json: string): Promise<unknown>;
   showNotification(notification: NativeNotification): Promise<void>;
+  showEventNotification?(notification: NativeEventNotification): Promise<"posted" | "deduped" | "blocked" | "refused">;
   cancelNotification(id: string): Promise<void>;
   /** Returns unacknowledged actions without deleting them; event delivery is a wakeup hint. */
   drainNotificationActions(): Promise<NativeNotificationAction[]>;

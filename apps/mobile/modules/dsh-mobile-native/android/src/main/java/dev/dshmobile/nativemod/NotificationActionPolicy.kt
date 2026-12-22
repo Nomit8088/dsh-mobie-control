@@ -24,6 +24,7 @@ internal object NotificationActionPolicy {
     "bot/confirm-request",
     "bot/group-confirm-request",
     "bot/task-attention",
+    "aggregate",
   )
 
   private val CONNECTION_KINDS = setOf("connection", "offline")

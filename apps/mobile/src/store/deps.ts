@@ -35,6 +35,7 @@ import type { PlatformBackground } from "./platform-background.ts";
 import type { NotificationSettings } from "../native/notification-settings.ts";
 import type { NotificationPrefsStore } from "./notification-prefs.ts";
 import type { NotificationCenter } from "./notification-center.ts";
+import type { NotificationDestination } from "./notification-navigation.ts";
 import type { AppEventStream } from "../transport/app-event-stream.ts";
 
 export interface OfflineAssistantTurn {
@@ -76,7 +77,10 @@ export interface AppDependencies {
   botStore?: BotStore;
   /** Per-node L1 account memory and Skills, reached over a borrowed personal Bot `/bot/v1` connection. */
   botAccountLibrary?: BotAccountLibraryStore;
-  observePlatformNotificationTaps?: (open: (target: PlatformNotificationDestination) => void) => () => void;
+  observePlatformNotificationTaps?: (
+    open: (target: PlatformNotificationDestination) => void,
+    onEventTap?: (destination: NotificationDestination, expiresAt: number) => void,
+  ) => () => void;
   notificationSettings?: NotificationSettings;
   /**
    * Phone-owned v2 administration (settings, permissions, tasks, audit). The UI

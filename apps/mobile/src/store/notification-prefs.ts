@@ -65,6 +65,7 @@ export interface NotificationPrefsState {
   readonly scope: NotificationPrefsScope | null;
   readonly loaded: boolean;
   readonly privacyMode: NotificationPrivacyMode;
+  readonly backgroundEventsEnabled: boolean;
   readonly dnd: NotificationDndSettings;
   readonly mutedTargets: Readonly<Record<string, MutedTargetRule>>;
   readonly unread: Readonly<Record<string, UnreadEntry>>;
@@ -100,6 +101,7 @@ export interface NotificationPrefsStore {
   setScope(scope: NotificationPrefsScope | null): Promise<NotificationPrefsState>;
   clearScope(): void;
   setPrivacyMode(mode: NotificationPrivacyMode): void;
+  setBackgroundEventsEnabled(enabled: boolean): void;
   updateDnd(patch: Partial<NotificationDndSettings>): void;
   setTargetMuted(targetKey: string, rule: MutedTargetRule | null): void;
   recordUnread(targetKey: string, options?: RecordUnreadOptions): void;
@@ -111,6 +113,7 @@ export interface NotificationPrefsStore {
 
 interface PrefsPayload {
   readonly privacyMode: NotificationPrivacyMode;
+  readonly backgroundEventsEnabled: boolean;
   readonly dnd: NotificationDndSettings;
   readonly mutedTargets: Readonly<Record<string, MutedTargetRule>>;
   readonly unread: Readonly<Record<string, UnreadEntry>>;
@@ -129,6 +132,7 @@ const EMPTY_UNREAD: Readonly<Record<string, UnreadEntry>> = Object.freeze({});
 
 const DEFAULT_PAYLOAD: PrefsPayload = Object.freeze({
   privacyMode: "source",
+  backgroundEventsEnabled: false,
   dnd: DEFAULT_NOTIFICATION_DND,
   mutedTargets: EMPTY_MUTED_TARGETS,
   unread: EMPTY_UNREAD,
@@ -138,6 +142,7 @@ export const DEFAULT_NOTIFICATION_PREFS: NotificationPrefsState = Object.freeze(
   scope: null,
   loaded: false,
   privacyMode: "source",
+  backgroundEventsEnabled: false,
   dnd: DEFAULT_NOTIFICATION_DND,
   mutedTargets: EMPTY_MUTED_TARGETS,
   unread: EMPTY_UNREAD,
@@ -390,8 +395,10 @@ export function parseNotificationPrefs(raw: string | null): Omit<NotificationPre
       return DEFAULT_PAYLOAD;
     }
     const privacyMode: NotificationPrivacyMode = parsed.privacyMode === "hidden" ? "hidden" : "source";
+    const backgroundEventsEnabled = parsed.backgroundEventsEnabled === true;
     return {
       privacyMode,
+      backgroundEventsEnabled,
       dnd: parseDnd(parsed.dnd),
       mutedTargets: parseMutedTargets(parsed.mutedTargets),
       unread: parseUnread(parsed.unread),
@@ -405,6 +412,7 @@ function serializePayload(payload: PrefsPayload): string {
   return JSON.stringify({
     version: NOTIFICATION_PREFS_VERSION,
     privacyMode: payload.privacyMode,
+    backgroundEventsEnabled: payload.backgroundEventsEnabled,
     dnd: payload.dnd,
     mutedTargets: payload.mutedTargets,
     unread: payload.unread,
@@ -414,6 +422,7 @@ function serializePayload(payload: PrefsPayload): string {
 function extractPayload(state: NotificationPrefsState): PrefsPayload {
   return {
     privacyMode: state.privacyMode,
+    backgroundEventsEnabled: state.backgroundEventsEnabled,
     dnd: state.dnd,
     mutedTargets: state.mutedTargets,
     unread: state.unread,
@@ -424,6 +433,11 @@ function applyPrivacyMode(current: PrefsPayload, mode: NotificationPrivacyMode):
   if (mode !== "hidden" && mode !== "source") return current;
   if (current.privacyMode === mode) return current;
   return { ...current, privacyMode: mode };
+}
+
+function applyBackgroundEventsEnabled(current: PrefsPayload, enabled: boolean): PrefsPayload {
+  if (current.backgroundEventsEnabled === enabled) return current;
+  return { ...current, backgroundEventsEnabled: enabled };
 }
 
 function applyDndPatch(current: PrefsPayload, patch: Partial<NotificationDndSettings>): PrefsPayload {
@@ -740,6 +754,10 @@ export function createNotificationPrefsStore(
     setPrivacyMode(mode) {
       if (mode !== "hidden" && mode !== "source") return;
       applyMutation((current) => applyPrivacyMode(current, mode));
+    },
+    setBackgroundEventsEnabled(enabled) {
+      if (typeof enabled !== "boolean") return;
+      applyMutation((current) => applyBackgroundEventsEnabled(current, enabled));
     },
     updateDnd(patch) {
       applyMutation((current) => applyDndPatch(current, patch));

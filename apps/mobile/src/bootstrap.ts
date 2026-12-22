@@ -188,6 +188,25 @@ export async function createAppDependencies(): Promise<AppDependencies> {
           const nativeTargetKey = targetKey.startsWith("host:") ? targetKey.slice(5) : targetKey;
           return platformPush.claimOnlineEvent(nativeTargetKey, eventId);
         },
+        onBackgroundAlert: (presentation, signal, meta) => {
+          if (signal.source !== "app-events") return;
+          if (!nativeLoginKey || typeof nativeModule.showEventNotification !== "function") return;
+          const isAggregate = meta?.aggregated === true;
+          void nativeModule.showEventNotification({
+            id: isAggregate ? `agg:${signal.eventId}` : signal.eventId,
+            loginKey: nativeLoginKey,
+            domain: isAggregate ? "aggregate" : signal.domain,
+            kind: isAggregate ? "aggregate" : signal.kind,
+            title: presentation.title,
+            body: presentation.body,
+            conceal: presentation.conceal,
+            targetKey: signal.targetKey,
+            eventId: signal.eventId,
+            skipDedup: isAggregate || Boolean(platformPush),
+            ...(signal.expiresAt !== undefined ? { expiresAt: signal.expiresAt } : {}),
+            destination: signal.destination,
+          }).catch(() => undefined);
+        },
       });
       notificationPrefs = localNotificationPrefs;
       notificationCenter = localNotificationCenter;
@@ -318,6 +337,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
             sourceLabel: resolveBotTitle(event.nodeId, event.botId),
             urgent: event.urgent,
             occurredAt: event.occurredAt,
+            source: "bot-ws",
             ...(event.expiresAt !== undefined ? { expiresAt: event.expiresAt } : {}),
             destination,
           });
@@ -338,6 +358,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
             urgent: event.urgent,
             ...(event.mentioned ? { mentioned: true } : {}),
             occurredAt: event.occurredAt,
+            source: "bot-ws",
             ...(event.expiresAt !== undefined ? { expiresAt: event.expiresAt } : {}),
             destination: {
               kind: "bot-group",
@@ -545,6 +566,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
             sourceLabel: resolveHostTitle(event.hostId),
             urgent: event.kind === "approval" || event.kind === "question",
             occurredAt: event.occurredAt,
+            source: "dsh-ws",
             ...(event.expiresAt !== undefined ? { expiresAt: event.expiresAt } : {}),
             destination,
           });
@@ -595,6 +617,8 @@ export async function createAppDependencies(): Promise<AppDependencies> {
           return { identity: { platformId, platformOrigin, accountId, registrationId }, loginSessionId, registrationEpoch: epoch,
             overlayReady: overlay.getReadyRegistrationId() === registrationId,
             networkOffline: defaultNetwork.getSnapshot() === "offline",
+            eventsEnabled: localNotificationPrefs.getSnapshot().backgroundEventsEnabled,
+            eventsConnected: appEventStream?.getSnapshot().status === "connected",
             hosts: (directory.rows ?? []).map(row => ({ hostId: row.hostId, canConnect: allowsCachedHost(row, accountId),
               denied: directory.denied.has(row.hostId), offline: computerPresence(directory, row.hostId) === "offline" })) };
         },
@@ -609,9 +633,11 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       computers.subscribe(() => background.schedule());
       overlay.subscribe(() => background.schedule());
       background.subscribe(() => {
-        const running = background.getSnapshot().service?.running === true;
-        overlay.setBackgroundRetention(running);
-        computers.setBackgroundRetention(running);
+        const snap = background.getSnapshot();
+        const retainOverlay = snap.service?.running === true && snap.enabledCount > 0;
+        overlay.setBackgroundRetention(retainOverlay);
+        computers.setBackgroundRetention(retainOverlay);
+        appEventStream?.syncKeepAlive();
       });
       const nativePush = getNativePlatformPush();
       if (nativePush) {
@@ -695,6 +721,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
               urgent: kind === "approval" || kind === "question",
               occurredAt: nowMs,
               expiresAt: evt.expiresAt,
+              source: "fcm",
               alreadyClaimedByNative: true,
               destination: { kind: "dsh-session", hostId: evt.targetId, sessionId: "" },
             });
@@ -719,6 +746,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
               urgent: kind === "bot/confirm-request" || kind === "bot/task-attention",
               occurredAt: nowMs,
               expiresAt: evt.expiresAt,
+              source: "fcm",
               alreadyClaimedByNative: true,
               destination: { kind: "bot-chat", nodeId, botId },
             });
@@ -743,6 +771,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
               ...(kind === "bot/group-mention" ? { mentioned: true } : {}),
               occurredAt: nowMs,
               expiresAt: evt.expiresAt,
+              source: "fcm",
               alreadyClaimedByNative: true,
               destination: { kind: "bot-group", nodeId, groupId, shared },
             });
@@ -769,6 +798,9 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         transport: publicWssTransport,
         notificationCenter: localNotificationCenter,
         getRegistrationId: () => computers.getRegistration()?.registrationId ?? null,
+        keepAliveInBackground: () =>
+          localNotificationPrefs.getSnapshot().backgroundEventsEnabled &&
+          background.getSnapshot().service?.running === true,
         resolveSourceLabel: {
           host: resolveHostTitle,
           bot: resolveBotTitle,
@@ -777,6 +809,23 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         initialForeground: localNotificationCenter.getSnapshot().appForeground,
         initialNetworkState: defaultNetwork.getSnapshot(),
         storage: platformStorage,
+      });
+      let prevEventsEnabled = localNotificationPrefs.getSnapshot().backgroundEventsEnabled;
+      localNotificationPrefs.subscribe(() => {
+        const nextEventsEnabled = localNotificationPrefs.getSnapshot().backgroundEventsEnabled;
+        if (nextEventsEnabled !== prevEventsEnabled) {
+          prevEventsEnabled = nextEventsEnabled;
+          background.schedule();
+          localAppEventStream.syncKeepAlive();
+        }
+      });
+      let prevEventsConnected = localAppEventStream.getSnapshot().status === "connected";
+      localAppEventStream.subscribe(() => {
+        const nextConnected = localAppEventStream.getSnapshot().status === "connected";
+        if (nextConnected !== prevEventsConnected) {
+          prevEventsConnected = nextConnected;
+          background.schedule();
+        }
       });
       defaultNetwork.subscribe(() => localAppEventStream.setNetworkState(defaultNetwork.getSnapshot()));
       localAppEventStream.start();
@@ -882,7 +931,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     ...(botCache ? { botCache } : {}),
     ...(botStore ? { botStore } : {}),
     ...(botAccountLibrary ? { botAccountLibrary } : {}),
-    ...(platformBusiness ? { observePlatformNotificationTaps: createPlatformNotificationTaps(nativeModule) } : {}),
+    ...(platformAccount ? { observePlatformNotificationTaps: createPlatformNotificationTaps(nativeModule) } : {}),
     notificationSettings: createNotificationSettings(nativeModule),
     diagnostics: createAppDiagnostics({
       appVersion,

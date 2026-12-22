@@ -55,6 +55,7 @@ object NotificationActionPolicyTest {
         "bot/confirm-request",
         "bot/group-confirm-request",
         "bot/task-attention",
+        "aggregate",
       ).all { NotificationActionPolicy.resolveChannelId(it) == "cetus-interactions" }
     }
     test("connection and offline kinds route to connection channel") {

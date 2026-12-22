@@ -64,6 +64,8 @@ export type ActiveSurface =
   | { readonly kind: "bot-group"; readonly nodeId: string; readonly groupId: string; readonly shared: boolean }
   | { readonly kind: "other" };
 
+export type NotificationSignalSource = "app-events" | "bot-ws" | "dsh-ws" | "fcm";
+
 export interface NotificationSignal {
   readonly eventId: string;
   readonly domain: NotificationDomain;
@@ -76,6 +78,7 @@ export interface NotificationSignal {
   readonly replay?: boolean;
   readonly mentioned?: boolean;
   readonly seq?: number;
+  readonly source?: NotificationSignalSource;
   /** True when native Kotlin already claimed `eventId` in its 605s ledger before emitting foreground FCM. */
   readonly alreadyClaimedByNative?: true;
   readonly destination: NotificationDestination;
@@ -129,6 +132,11 @@ export interface ReplayBatchResult {
   readonly banner: NotificationBannerItem | null;
 }
 
+export interface BackgroundAlertMeta {
+  readonly aggregated?: boolean;
+  readonly aggregatedCount?: number;
+}
+
 export interface NotificationCenterOptions {
   readonly prefs: NotificationPrefsStore;
   readonly now?: () => number;
@@ -141,6 +149,7 @@ export interface NotificationCenterOptions {
   readonly onBackgroundAlert?: (
     presentation: DesensitizedNotificationPresentation,
     signal: NotificationSignal,
+    meta?: BackgroundAlertMeta,
   ) => void;
   readonly initialAppForeground?: boolean;
   readonly initialActiveSurface?: ActiveSurface;
@@ -472,10 +481,11 @@ export function createNotificationCenter(options: NotificationCenterOptions): No
   const notifyBackgroundAlert = (
     presentation: DesensitizedNotificationPresentation,
     signal: NotificationSignal,
+    meta?: BackgroundAlertMeta,
   ): void => {
     if (!onBackgroundAlert) return;
     try {
-      onBackgroundAlert(presentation, signal);
+      onBackgroundAlert(presentation, signal, meta);
     } catch {
       // Keep notification center state isolated from alert sink errors.
     }
@@ -601,7 +611,10 @@ export function createNotificationCenter(options: NotificationCenterOptions): No
       if (appForeground) {
         banner = pushAggregatedBanner(urgentCandidates, presentation);
       } else {
-        notifyBackgroundAlert(presentation, urgentCandidates[0]!);
+        notifyBackgroundAlert(presentation, urgentCandidates[0]!, {
+          aggregated: true,
+          aggregatedCount: urgentCandidates.length,
+        });
       }
     }
 

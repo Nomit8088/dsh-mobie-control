@@ -90,6 +90,8 @@ internal class PlatformNotificationBindings {
     }
 
     fun matchesLogin(key: String?): Boolean = key != null && key == loginKey
+    // Active login fence for lightweight events-only mode (no DSH computer binding required).
+    fun hasActiveLogin(key: String): Boolean = loginManaged && matchesLogin(key)
     // A running service can keep retrying for this verified registration with no live scope.
     fun hasVerifiedLogin(key: String): Boolean = matchesLogin(key) && owner != null
     fun get(scope: Scope?): Binding? = active[scope]
@@ -195,6 +197,7 @@ internal class PlatformNotificationInbox private constructor(private val context
     private val bindings = PlatformNotificationBindings()
     private val retiredSessions = HashMap<Scope, MutableSet<String>>()
     private var bindingBoot: String? = null
+    private var loginBoot: String? = null
     private var halted = false
     private var marker = ProfileMarker.UNCONFIGURED
     private val state = load()
@@ -285,12 +288,17 @@ internal class PlatformNotificationInbox private constructor(private val context
         !halted && marker == ProfileMarker.CONFIGURED && bindingBoot == currentBootSignature() && bindings.hasVerifiedLogin(key)
     }
 
+    fun isVerifiedEventsLogin(key: String): Boolean = synchronized(lock) {
+        !halted && marker == ProfileMarker.CONFIGURED && loginBoot == currentBootSignature() && bindings.hasActiveLogin(key)
+    }
+
     fun setLogin(key: String?): Boolean = synchronized(lock) {
         val accepted = bindings.setLogin(key)
         Log.i(INBOX_TAG, "inbox.setLogin: keySet=${key != null} accepted=$accepted halted=$halted")
         if (!accepted) return false
         retiredSessions.clear()
         bindingBoot = null
+        loginBoot = if (key != null) currentBootSignature() else null
         state.remove("records")
         true
     }
@@ -299,6 +307,7 @@ internal class PlatformNotificationInbox private constructor(private val context
         bindings.clear()
         retiredSessions.clear()
         bindingBoot = null
+        loginBoot = null
         state.remove("records")
     }
 

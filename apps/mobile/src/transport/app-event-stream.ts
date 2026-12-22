@@ -325,6 +325,7 @@ export class AppEventStream {
         occurredAt: frame.occurredAt,
         expiresAt: frame.expiresAt,
         seq: frame.seq,
+        source: "app-events",
         ...(frame.replay === true ? { replay: true } : {}),
         destination,
       };
@@ -357,6 +358,7 @@ export class AppEventStream {
         occurredAt: frame.occurredAt,
         expiresAt: frame.expiresAt,
         seq: frame.seq,
+        source: "app-events",
         ...(frame.replay === true ? { replay: true } : {}),
         destination,
       };
@@ -373,6 +375,7 @@ export class AppEventStream {
       occurredAt: frame.occurredAt,
       expiresAt: frame.expiresAt,
       seq: frame.seq,
+      source: "app-events",
       ...(target.mentioned === true || frame.kind === "bot/group-mention" ? { mentioned: true } : {}),
       ...(frame.replay === true ? { replay: true } : {}),
       destination: {
@@ -706,6 +709,25 @@ export class AppEventStream {
     }
     if (foreground && this.canConnect()) {
       this.clearReconnect();
+      this.failures = 0;
+      void this.connect();
+    }
+  }
+
+  /** Re-evaluate background keepalive after background service or user toggle changes. */
+  syncKeepAlive(): void {
+    if (this.foreground) return;
+    if (!this.keepAliveInBackground()) {
+      this.clearReconnect();
+      this.abortInFlight();
+      if (this.socket) {
+        this.closeSocket(1000, "background");
+        this.status = "idle";
+        this.emit();
+      }
+      return;
+    }
+    if (this.canConnect() && !this.socket && !this.inFlightAbort && this.reconnectTimer === null) {
       this.failures = 0;
       void this.connect();
     }
