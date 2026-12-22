@@ -1,7 +1,15 @@
+import { BOT_GROUP_PUSH_KINDS, isBotGroupPushKind } from "./bot-push.js";
 import { platformParseData } from "./platform-data.js";
 import { isPlatformBase64url, platformExact, platformInteger } from "./platform.js";
 import { PUSH_KINDS } from "./push.js";
 export const WEBHOOK_CHANNELS = ['feishu', 'wecom', 'dingtalk', 'bark', 'gotify', 'generic'];
+export const BOT_WEBHOOK_KINDS = [
+    'bot/turn-ended',
+    'bot/confirm-request',
+    'bot/schedule-fired',
+];
+export const isBotWebhookKind = (v) => BOT_WEBHOOK_KINDS.includes(v);
+export const BOT_GROUP_WEBHOOK_KINDS = BOT_GROUP_PUSH_KINDS;
 export const WEBHOOK_ERROR_CODES = [
     'ssrf_blocked',
     'redirect_blocked',
@@ -53,27 +61,48 @@ const webhookSecretText = safeText(WEBHOOK_MAX_SECRET_LENGTH);
 const urlMaskText = safeText(WEBHOOK_MAX_URL_LENGTH);
 const cooldownValue = (v) => platformInteger(v) && v <= WEBHOOK_MAX_COOLDOWN_SECONDS;
 const httpStatusValue = (v) => platformInteger(v) && v >= 100 && v <= 599;
-const nonEmptyKinds = (v) => unique(PUSH_KINDS.length, pushKind)(v) && v.length >= 1;
+const kindsListValue = unique(PUSH_KINDS.length, pushKind);
+const botKindsValue = unique(BOT_WEBHOOK_KINDS.length, isBotWebhookKind);
+const groupKindsValue = unique(BOT_GROUP_PUSH_KINDS.length, isBotGroupPushKind);
 const hostIdsValue = unique(WEBHOOK_MAX_HOST_IDS, hostId);
-const webhookViewCheck = (v) => platformExact(v, {
-    webhookId: isWebhookId,
-    name: isWebhookName,
-    channel: isWebhookChannel,
-    urlMask: urlMaskText,
-    hasSecret: boolean,
-    enabled: boolean,
-    hostIds: hostIdsValue,
-    kinds: nonEmptyKinds,
-    whenOfflineOnly: boolean,
-    cooldownSeconds: cooldownValue,
-    createdAt: positive,
-    updatedAt: positive,
-    consecutiveFailures: nonNegInt,
-    circuitOpenUntil: nullable(positive),
-    lastDeliveredAt: nullable(positive),
-    lastFailedAt: nullable(positive),
-    lastErrorCode: nullable(isWebhookErrorCode),
-});
+const optionalBotGroupFields = (v) => {
+    if (!v || typeof v !== 'object' || Array.isArray(v))
+        return {};
+    const obj = v;
+    return {
+        ...(Object.hasOwn(obj, 'includeBots') ? { includeBots: boolean } : {}),
+        ...(Object.hasOwn(obj, 'botKinds') ? { botKinds: botKindsValue } : {}),
+        ...(Object.hasOwn(obj, 'includeGroups') ? { includeGroups: boolean } : {}),
+        ...(Object.hasOwn(obj, 'groupKinds') ? { groupKinds: groupKindsValue } : {}),
+    };
+};
+const webhookViewCheck = (v) => {
+    if (!platformExact(v, {
+        webhookId: isWebhookId,
+        name: isWebhookName,
+        channel: isWebhookChannel,
+        urlMask: urlMaskText,
+        hasSecret: boolean,
+        enabled: boolean,
+        hostIds: hostIdsValue,
+        kinds: kindsListValue,
+        ...optionalBotGroupFields(v),
+        whenOfflineOnly: boolean,
+        cooldownSeconds: cooldownValue,
+        createdAt: positive,
+        updatedAt: positive,
+        consecutiveFailures: nonNegInt,
+        circuitOpenUntil: nullable(positive),
+        lastDeliveredAt: nullable(positive),
+        lastFailedAt: nullable(positive),
+        lastErrorCode: nullable(isWebhookErrorCode),
+    }))
+        return false;
+    const view = v;
+    if (view.includeBots !== true && view.includeGroups !== true && view.kinds.length === 0)
+        return false;
+    return true;
+};
 export function parseWebhookView(value) {
     return platformParseData(value, webhookViewCheck);
 }
@@ -97,7 +126,8 @@ export function parseWebhookSaveRequest(value) {
             clearSecret: boolean,
             enabled: boolean,
             hostIds: hostIdsValue,
-            kinds: nonEmptyKinds,
+            kinds: kindsListValue,
+            ...optionalBotGroupFields(v),
             whenOfflineOnly: boolean,
             cooldownSeconds: cooldownValue,
         }))
@@ -106,6 +136,14 @@ export function parseWebhookSaveRequest(value) {
         if (req.webhookId === null && req.url === null)
             return false;
         if (req.clearSecret && req.secret !== null)
+            return false;
+        const botsOn = req.includeBots === true;
+        const groupsOn = req.includeGroups === true;
+        if (botsOn && req.botKinds !== undefined && req.botKinds.length === 0)
+            return false;
+        if (groupsOn && req.groupKinds !== undefined && req.groupKinds.length === 0)
+            return false;
+        if (!botsOn && !groupsOn && req.kinds.length === 0)
             return false;
         return true;
     });

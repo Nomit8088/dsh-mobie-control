@@ -1,6 +1,12 @@
+import { type BotGroupPushKind } from './bot-push.ts';
 import { type PushKind } from './push.ts';
 export declare const WEBHOOK_CHANNELS: readonly ["feishu", "wecom", "dingtalk", "bark", "gotify", "generic"];
 export type WebhookChannel = typeof WEBHOOK_CHANNELS[number];
+export declare const BOT_WEBHOOK_KINDS: readonly ["bot/turn-ended", "bot/confirm-request", "bot/schedule-fired"];
+export type BotWebhookKind = typeof BOT_WEBHOOK_KINDS[number];
+export declare const isBotWebhookKind: (v: unknown) => v is BotWebhookKind;
+export declare const BOT_GROUP_WEBHOOK_KINDS: readonly ["bot/group-message", "bot/group-mention", "bot/group-confirm-request"];
+export type BotGroupWebhookKind = BotGroupPushKind;
 export declare const WEBHOOK_ERROR_CODES: readonly ["ssrf_blocked", "redirect_blocked", "tls_error", "timeout", "network_error", "http_4xx", "http_5xx", "provider_rejected", "circuit_open", "invalid_config"];
 export type WebhookErrorCode = typeof WEBHOOK_ERROR_CODES[number];
 export declare const WEBHOOK_MAX_PER_ACCOUNT: 8;
@@ -23,6 +29,10 @@ export interface WebhookView {
     enabled: boolean;
     hostIds: string[];
     kinds: PushKind[];
+    includeBots?: boolean;
+    botKinds?: BotWebhookKind[];
+    includeGroups?: boolean;
+    groupKinds?: BotGroupPushKind[];
     whenOfflineOnly: boolean;
     cooldownSeconds: number;
     createdAt: number;
@@ -50,6 +60,10 @@ export interface WebhookSaveRequest {
     enabled: boolean;
     hostIds: string[];
     kinds: PushKind[];
+    includeBots?: boolean;
+    botKinds?: BotWebhookKind[];
+    includeGroups?: boolean;
+    groupKinds?: BotGroupPushKind[];
     whenOfflineOnly: boolean;
     cooldownSeconds: number;
 }
