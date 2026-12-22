@@ -48,6 +48,7 @@ internal class CetusNotifications private constructor(private val context: Conte
     listOf(
       Triple(CHANNEL_TASKS, "会话结果", NotificationManager.IMPORTANCE_DEFAULT),
       Triple(CHANNEL_INTERACTIONS, "审批、提问与手机授权", NotificationManager.IMPORTANCE_HIGH),
+      Triple(CHANNEL_BOT_MESSAGES, "Bot 与群聊消息", NotificationManager.IMPORTANCE_DEFAULT),
       Triple(CHANNEL_CONNECTION, "后台连接状态", NotificationManager.IMPORTANCE_LOW),
       Triple(CHANNEL_CONTROL, "手机查看与操作", NotificationManager.IMPORTANCE_LOW),
     ).forEach { (id, name, importance) ->
@@ -61,7 +62,7 @@ internal class CetusNotifications private constructor(private val context: Conte
   fun permission(canAskAgain: Boolean = false): Map<String, Any?> {
     createChannels()
     val enabled = NotificationManagerCompat.from(context).areNotificationsEnabled()
-    val channels = listOf(CHANNEL_TASKS, CHANNEL_INTERACTIONS, CHANNEL_CONNECTION, CHANNEL_CONTROL).associateWith { channelEnabled(it) }
+    val channels = listOf(CHANNEL_TASKS, CHANNEL_INTERACTIONS, CHANNEL_BOT_MESSAGES, CHANNEL_CONNECTION, CHANNEL_CONTROL).associateWith { channelEnabled(it) }
     val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager
     val restricted = Build.VERSION.SDK_INT >= 28 && (context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).isBackgroundRestricted
     return mapOf("granted" to enabled, "notificationsEnabled" to enabled, "canAskAgain" to canAskAgain, "backgroundRunning" to CetusBackgroundService.running,
@@ -104,8 +105,7 @@ internal class CetusNotifications private constructor(private val context: Conte
     createChannels()
     val id = text(raw, "id", 256)
     val kind = text(raw, "kind", 64)
-    val channel = if (kind in setOf("approval", "question", "authorization", "device-authorization", "control-authorization", "control")) CHANNEL_INTERACTIONS
-      else if (kind in setOf("connection", "offline")) CHANNEL_CONNECTION else CHANNEL_TASKS
+    val channel = NotificationActionPolicy.resolveChannelId(kind)
     if (!channelEnabled(channel)) throw IllegalStateException("Notifications or this notification channel are disabled")
     // Only the producer's own accepted binding can publish a notification.
     val scope = PlatformNotificationInbox.scopeFromJson(mapToJson(raw["scope"]))
@@ -140,14 +140,21 @@ internal class CetusNotifications private constructor(private val context: Conte
     require(expiresAt > System.currentTimeMillis()) { "Notification is already expired" }
     val staged = LinkedHashMap<String, JSONObject>()
     val conceal = raw["conceal"] == true
-    val title = if (conceal) "Cetus" else text(raw, "title", 512)
-    val body = if (conceal) "有一条新通知，打开应用查看" else text(raw, "body", 2048, true)
+    val rawTitle = if (conceal) null else text(raw, "title", 512, true)
+    val rawBody = if (conceal) null else text(raw, "body", 2048, true)
+    val (title, body) = NotificationActionPolicy.resolveDisplayContent(conceal, rawTitle, rawBody)
     val builder = NotificationCompat.Builder(context, channel)
       .setSmallIcon(android.R.drawable.ic_dialog_info)
       .setContentTitle(title).setContentText(body)
       .setStyle(NotificationCompat.BigTextStyle().bigText(body))
       .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-      .setPublicVersion(NotificationCompat.Builder(context, channel).setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle("Cetus").setContentText("有一条新通知").build())
+      .setPublicVersion(
+        NotificationCompat.Builder(context, channel)
+          .setSmallIcon(android.R.drawable.ic_dialog_info)
+          .setContentTitle(NotificationActionPolicy.LOCKSCREEN_PUBLIC_TITLE)
+          .setContentText(NotificationActionPolicy.LOCKSCREEN_PUBLIC_BODY)
+          .build(),
+      )
       .setAutoCancel(true).setOnlyAlertOnce(true)
       .setContentIntent(pending(payload, "open", expiresAt, activity = true, staged = staged))
     if (Build.VERSION.SDK_INT >= 26) builder.setTimeoutAfter(expiresAt - System.currentTimeMillis())
@@ -546,9 +553,10 @@ internal class CetusNotifications private constructor(private val context: Conte
   companion object {
     private const val MAX_TOKENS = 1024
     private const val MAX_QUEUED_ACTIONS = 1024
-    const val CHANNEL_TASKS = "cetus-session-results"
-    const val CHANNEL_INTERACTIONS = "cetus-interactions"
-    const val CHANNEL_CONNECTION = "cetus-background-connection"
+    const val CHANNEL_TASKS = NotificationActionPolicy.CHANNEL_TASKS
+    const val CHANNEL_INTERACTIONS = NotificationActionPolicy.CHANNEL_INTERACTIONS
+    const val CHANNEL_CONNECTION = NotificationActionPolicy.CHANNEL_CONNECTION
+    const val CHANNEL_BOT_MESSAGES = NotificationActionPolicy.CHANNEL_BOT_MESSAGES
     const val CHANNEL_CONTROL = "cetus-phone-control"
     @Volatile private var instance: CetusNotifications? = null
     fun get(context: Context): CetusNotifications = instance ?: synchronized(this) {
