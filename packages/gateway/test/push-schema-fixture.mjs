@@ -24,6 +24,7 @@ export function removePersonalBotSchema(db) {
 export function removeBotSchema(db) {
   removePersonalBotSchema(db);
   db.exec(`
+    DROP TABLE IF EXISTS platform_bot_group_webhook_deliveries;
     DROP TABLE IF EXISTS platform_bot_group_push_deliveries;
     DROP TABLE IF EXISTS platform_bot_group_push_events;
     DROP TABLE IF EXISTS platform_bot_group_push_subscriptions;

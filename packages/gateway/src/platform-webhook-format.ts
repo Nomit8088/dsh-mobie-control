@@ -1,5 +1,5 @@
 import { createHmac } from 'node:crypto';
-import type { BotPushKind, BotTaskPushKind, PushKind, WebhookChannel, WebhookErrorCode } from '@dsh-mobile/protocol';
+import type { BotGroupPushKind, BotPushKind, BotTaskPushKind, PushKind, WebhookChannel, WebhookErrorCode } from '@dsh-mobile/protocol';
 import type { WebhookHttpRequest, WebhookHttpResult } from './platform-webhook-net.ts';
 
 export type WebhookEventKind = PushKind | 'webhook/test' | 'system/trust';
@@ -20,6 +20,17 @@ export interface BotWebhookNotificationContext {
   nodeId: string;
   botId: string;
   botDisplayName: string;
+  occurredAt: number;
+  expiresAt: number;
+  deliveryId: string;
+}
+
+export interface BotGroupWebhookNotificationContext {
+  kind: BotGroupPushKind;
+  nodeId: string;
+  groupId: string;
+  shared: boolean;
+  groupDisplayName: string;
   occurredAt: number;
   expiresAt: number;
   deliveryId: string;
@@ -303,6 +314,128 @@ export function buildBotWebhookRequest(
         targetKind: 'bot',
         event: context.kind,
         bot: { nodeId: context.nodeId, botId: context.botId, displayName: botName },
+        occurredAt: context.occurredAt,
+        expiresAt: context.expiresAt,
+        title,
+        summary: copy.summary,
+      });
+      const timestamp = String(Math.floor(now / 1000));
+      const headers: Record<string, string> = {
+        'content-type': 'application/json; charset=utf-8',
+        'x-cetus-event': context.kind,
+        'x-cetus-delivery': context.deliveryId,
+        'x-cetus-timestamp': timestamp,
+      };
+      if (secret) {
+        const sig = createHmac('sha256', secret).update(`${timestamp}.${payload}`).digest('hex');
+        headers['x-cetus-signature-256'] = `sha256=${sig}`;
+      }
+      return { url: rawUrl, headers, body: payload };
+    }
+  }
+}
+
+const BOT_GROUP_EVENT_COPY: Record<BotGroupPushKind, { title: (shared: boolean) => string; summary: string; urgent: boolean }> = {
+  'bot/group-message': {
+    title: shared => shared ? '[Cetus 协作群] 新消息' : '[Cetus 群聊] 新消息',
+    summary: '群聊有新消息，请打开 Cetus App 查看详情。',
+    urgent: false,
+  },
+  'bot/group-mention': {
+    title: () => '[Cetus 协作群] 有人 @ 了你',
+    summary: '有人在协作群中 @ 了你，请打开 Cetus App 查看详情。',
+    urgent: true,
+  },
+  'bot/group-confirm-request': {
+    title: () => '[Cetus 群聊] 待确认操作',
+    summary: '群聊有待确认操作等待处理，请打开 Cetus App 查看详情。',
+    urgent: true,
+  },
+};
+
+/**
+ * Formats strictly desensitized Bot group notification payloads.
+ * Zero chat body, prompts, commands, or member PII ever leave Gateway.
+ */
+export function buildBotGroupWebhookRequest(
+  channel: WebhookChannel,
+  rawUrl: string,
+  secret: string | null,
+  context: BotGroupWebhookNotificationContext,
+  now: number,
+): WebhookHttpRequest {
+  const copy = BOT_GROUP_EVENT_COPY[context.kind];
+  const fallbackName = context.shared ? '协作群' : '个人群聊';
+  const groupName = sanitizeDisplayName(context.groupDisplayName, fallbackName);
+  const groupCategory = context.shared ? '协作群' : '个人群聊';
+  const when = formatUtcTime(context.occurredAt);
+  const title = copy.title(context.shared);
+  const displayLine = context.shared ? `群聊：${groupCategory}（${groupName}）` : `群聊：${groupCategory}`;
+  const body = `${displayLine}\n时间：${when}\n${copy.summary}`;
+  const urgent = copy.urgent;
+  const textContent = `${title}\n${body}`;
+
+  switch (channel) {
+    case 'feishu': {
+      const payload: Record<string, unknown> = { msg_type: 'text', content: { text: textContent } };
+      if (secret) {
+        const timestamp = String(Math.floor(now / 1000));
+        payload.timestamp = timestamp;
+        payload.sign = createHmac('sha256', `${timestamp}\n${secret}`).digest('base64');
+      }
+      return { url: rawUrl, headers: { 'content-type': 'application/json; charset=utf-8' }, body: JSON.stringify(payload) };
+    }
+    case 'wecom':
+      return {
+        url: rawUrl,
+        headers: { 'content-type': 'application/json; charset=utf-8' },
+        body: JSON.stringify({ msgtype: 'text', text: { content: textContent } }),
+      };
+    case 'dingtalk': {
+      let targetUrl = rawUrl;
+      if (secret) {
+        const timestamp = String(now);
+        const sign = createHmac('sha256', secret).update(`${timestamp}\n${secret}`).digest('base64');
+        const parsed = new URL(rawUrl);
+        parsed.searchParams.set('timestamp', timestamp);
+        parsed.searchParams.set('sign', sign);
+        targetUrl = parsed.toString();
+      }
+      return {
+        url: targetUrl,
+        headers: { 'content-type': 'application/json; charset=utf-8' },
+        body: JSON.stringify({ msgtype: 'text', text: { content: textContent } }),
+      };
+    }
+    case 'bark': {
+      const headers: Record<string, string> = { 'content-type': 'application/json; charset=utf-8' };
+      if (secret) headers.authorization = `Bearer ${secret}`;
+      return {
+        url: rawUrl,
+        headers,
+        body: JSON.stringify({ title, body, group: 'Cetus Bot Group', level: urgent ? 'timeSensitive' : 'active' }),
+      };
+    }
+    case 'gotify': {
+      const headers: Record<string, string> = { 'content-type': 'application/json; charset=utf-8' };
+      if (secret) headers['x-gotify-key'] = secret;
+      return {
+        url: rawUrl,
+        headers,
+        body: JSON.stringify({ title, message: body, priority: urgent ? 8 : 5 }),
+      };
+    }
+    case 'generic': {
+      const payload = JSON.stringify({
+        schemaVersion: 1,
+        targetKind: 'group',
+        event: context.kind,
+        group: {
+          nodeId: context.nodeId,
+          groupId: context.groupId,
+          shared: context.shared,
+          displayName: context.shared ? groupName : groupCategory,
+        },
         occurredAt: context.occurredAt,
         expiresAt: context.expiresAt,
         title,

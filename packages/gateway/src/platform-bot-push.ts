@@ -42,7 +42,7 @@ import type { PushAppIdentity } from './platform-push.ts';
 import type { PushProvider, PushProviderMessage, PushProviderResult } from './platform-push-provider.ts';
 import type { PlatformStore } from './platform-store.ts';
 import { MAX_WEBHOOK_ATTEMPTS, type PlatformWebhook } from './platform-webhook.ts';
-import { buildBotWebhookRequest } from './platform-webhook-format.ts';
+import { buildBotGroupWebhookRequest, buildBotWebhookRequest } from './platform-webhook-format.ts';
 
 const MAX_PREFERENCES = 16_384;
 const MAX_EVENTS = 8_192;
@@ -131,6 +131,10 @@ type WebhookRow = {
   enabled_at: number;
   circuit_open_until: number | null;
   last_delivered_at: number | null;
+  include_bots: number | null;
+  bot_kinds: string | null;
+  include_groups: number | null;
+  group_kinds: string | null;
 };
 
 type BotWebhookDeliveryRow = {
@@ -201,6 +205,27 @@ type BotGroupDeliveryRow = {
   accepted_at: number | null;
 };
 
+type BotGroupWebhookDeliveryRow = {
+  delivery_id: string;
+  node_id: string;
+  event_id: string;
+  group_id: string;
+  shared: number;
+  webhook_id: string;
+  account_id: string;
+  account_epoch: number;
+  node_epoch: number;
+  member_epoch: number | null;
+  state: 'queued' | 'sending' | 'accepted' | 'failed' | 'invalidated';
+  next_at: number;
+  claim_until: number | null;
+  attempt_id: string | null;
+  attempts: number;
+  dispatched_at: number | null;
+  accepted_at: number | null;
+  error_code: WebhookErrorCode | null;
+};
+
 type GroupEligibility = {
   authEpoch: { account: number; node: number; registration: number; member?: number };
   policyRevision: number;
@@ -210,7 +235,7 @@ type GroupEligibility = {
 
 type Claim = { deliveryId: string; attemptId: string; attempts: number };
 
-const opaqueId = (prefix: 'bps_' | 'bpd_' | 'bpa_' | 'bgs_' | 'bgd_' | 'bga_' | 'bwd_' | 'bwa_') =>
+const opaqueId = (prefix: 'bps_' | 'bpd_' | 'bpa_' | 'bgs_' | 'bgd_' | 'bga_' | 'bwd_' | 'bwa_' | 'gwd_' | 'gwa_') =>
   prefix + randomBytes(24).toString('base64url');
 const digest = (value: unknown) => sha256(botCanonicalJson(value));
 
@@ -229,11 +254,23 @@ function botKindToWebhookPushKind(kind: BotPushKind): PushKind {
 
 function webhookMatchesBotEvent(hook: WebhookRow, kind: BotPushKind): boolean {
   if (isBotTaskPushKind(kind)) return false;
+  if (hook.include_bots !== null) {
+    if (hook.include_bots !== 1) return false;
+    const botKinds = hook.bot_kinds !== null ? parseJsonStringArray<string>(hook.bot_kinds) : null;
+    return botKinds !== null ? botKinds.includes(kind) : true;
+  }
   const hostIds = parseJsonStringArray<string>(hook.host_ids);
-  // Webhooks pinned to specific DSH hosts do not match Bot events; global webhooks (hostIds = []) match Bots.
+  // Legacy rows without explicit include_bots match Bots only when global (hostIds = []).
   if (hostIds.length > 0) return false;
   const kinds = parseJsonStringArray<PushKind>(hook.kinds);
   return kinds.includes(botKindToWebhookPushKind(kind));
+}
+
+function webhookMatchesGroupEvent(hook: WebhookRow, kind: BotGroupPushKind, shared: boolean): boolean {
+  if (shared && kind === 'bot/group-confirm-request') return false;
+  if (hook.include_groups !== 1) return false;
+  const groupKinds = hook.group_kinds !== null ? parseJsonStringArray<string>(hook.group_kinds) : null;
+  return groupKinds !== null ? groupKinds.includes(kind) : true;
 }
 
 function tryAuthorized<T>(read: () => T): T | null {
@@ -853,6 +890,85 @@ export class PlatformBotPush {
     };
   }
 
+  private groupWebhookAccountEligibility(
+    nodeId: string,
+    groupId: string,
+    shared: boolean,
+    accountId: string,
+    now: number,
+  ): {
+    accountEpoch: number;
+    nodeEpoch: number;
+    memberEpoch: number | null;
+    policyRevision: number;
+    policyExpiresAt: number;
+  } | null {
+    const account = this.get<{ status: string; account_epoch: number }>(
+      'SELECT status,account_epoch FROM platform_users WHERE account_id=?',
+      accountId,
+    );
+    if (account?.status !== 'active') return null;
+    const node = this.get<{ approval: string; status: string; node_epoch: number }>(
+      'SELECT approval,status,node_epoch FROM platform_bot_nodes WHERE node_id=?',
+      nodeId,
+    );
+    if (!node || node.approval !== 'approved' || node.status !== 'enabled') return null;
+    const accountPolicy = this.get<{ node_id: string; status: string; multi: number | null }>(
+      `SELECT node_id,status,json_extract(permissions_json,'$.multiUserGroups') AS multi
+       FROM platform_bot_account_policies WHERE account_id=?`,
+      accountId,
+    );
+    if (!accountPolicy || accountPolicy.status !== 'enabled' || accountPolicy.node_id !== nodeId) return null;
+    const policy = tryAuthorized(() => this.bots.botPushPolicy(nodeId, now));
+    if (!policy || policy.nodeStatus !== 'enabled' || policy.nodeApproval !== 'approved'
+      || policy.nodeEpoch !== node.node_epoch) return null;
+    const appliedAccount = policy.accountPolicies.find(a => a.accountId === accountId);
+    if (appliedAccount?.status !== 'enabled') return null;
+
+    if (shared) {
+      if (accountPolicy.multi !== 1 || appliedAccount.permissions.multiUserGroups !== true) return null;
+      const group = this.get<{ node_id: string; owner_account_id: string; status: string; group_epoch: number }>(
+        'SELECT node_id,owner_account_id,status,group_epoch FROM platform_bot_groups WHERE group_id=?',
+        groupId,
+      );
+      if (!group || group.status !== 'active' || group.node_id !== nodeId) return null;
+      const ownerActive = this.get<{ ok: number }>(
+        `SELECT 1 AS ok FROM platform_users u
+         JOIN platform_bot_account_policies p ON p.account_id=u.account_id
+         WHERE u.account_id=? AND u.status='active' AND p.node_id=? AND p.status='enabled'
+           AND json_extract(p.permissions_json,'$.multiUserGroups')=1`,
+        group.owner_account_id, nodeId,
+      );
+      if (!ownerActive) return null;
+      const member = this.get<{ status: string; member_epoch: number }>(
+        'SELECT status,member_epoch FROM platform_bot_group_members WHERE group_id=? AND account_id=?',
+        groupId, accountId,
+      );
+      if (!member || member.status !== 'active') return null;
+      const appliedGroup = policy.sharedGroups?.find(g => g.groupId === groupId && g.groupEpoch === group.group_epoch);
+      const appliedMember = appliedGroup?.members.find(m => m.accountId === accountId);
+      if (!appliedGroup || !appliedMember
+        || appliedMember.memberEpoch !== member.member_epoch
+        || appliedMember.accountEpoch !== account.account_epoch) return null;
+      return {
+        accountEpoch: account.account_epoch,
+        nodeEpoch: node.node_epoch,
+        memberEpoch: member.member_epoch,
+        policyRevision: policy.policyRevision,
+        policyExpiresAt: policy.expiresAt,
+      };
+    }
+
+    if (this.get("SELECT 1 FROM platform_bot_groups WHERE group_id=? AND status='active'", groupId)) return null;
+    return {
+      accountEpoch: account.account_epoch,
+      nodeEpoch: node.node_epoch,
+      memberEpoch: null,
+      policyRevision: policy.policyRevision,
+      policyExpiresAt: policy.expiresAt,
+    };
+  }
+
   private eligibleGroupChannel(
     channel: ChannelRow | undefined,
     nodeId: string,
@@ -1040,6 +1156,11 @@ export class PlatformBotPush {
              WHERE node_id=? AND event_id=? AND state<>'invalidated'`,
             nodeId, input.eventId,
           );
+          this.run(
+            `UPDATE platform_bot_group_webhook_deliveries SET state='invalidated',claim_until=NULL,attempt_id=NULL
+             WHERE node_id=? AND event_id=? AND state IN ('queued','sending')`,
+            nodeId, input.eventId,
+          );
         }
         if (this.appEvents && previous?.group_id && previous.group_kind) {
           const prefix = previous.group_kind === 'shared' ? 'shared' : 'group';
@@ -1058,7 +1179,7 @@ export class PlatformBotPush {
     previous: BotGroupEventRow | undefined,
     now: number,
   ): BotGroupPushEventResponse {
-    requirePlatform(this.hasDeviceProvider() || this.appEvents !== undefined, 'authority/unavailable');
+    requirePlatform(this.hasAnyProvider() || this.appEvents !== undefined, 'authority/unavailable');
     const policy = this.bots.botPushPolicy(nodeId, now);
     requirePlatform(input.occurredAt <= now + PLATFORM_CLOCK_TOLERANCE_MS && input.expiresAt > now, 'auth/expired');
     requirePlatform(input.policyRevision === policy.policyRevision, 'revision/conflict');
@@ -1157,6 +1278,54 @@ export class PlatformBotPush {
       }
     }
 
+    if (this.webhooks.enabled && recipientAccounts.length > 0) {
+      const onlineSet = new Set(input.onlineAccountIds ?? []);
+      const hookAdditions: {
+        hook: WebhookRow;
+        accountId: string;
+        accountEpoch: number;
+        nodeEpoch: number;
+        memberEpoch: number | null;
+      }[] = [];
+      for (const accountId of recipientAccounts) {
+        const elig = this.groupWebhookAccountEligibility(nodeId, input.groupId, isShared, accountId, now);
+        if (!elig || elig.policyRevision !== input.policyRevision) continue;
+        const hooks = this.all<WebhookRow>(
+          'SELECT * FROM platform_push_webhooks WHERE account_id=? AND enabled=1 AND include_groups=1',
+          accountId,
+        );
+        for (const hook of hooks) {
+          if (hook.enabled_at > input.occurredAt + PLATFORM_CLOCK_TOLERANCE_MS) continue;
+          if (!webhookMatchesGroupEvent(hook, input.kind, isShared)) continue;
+          if (hook.when_offline_only === 1 && (onlineSet.has(accountId) || this.appEvents?.hasOnlineAppStream(accountId) === true)) continue;
+          if (hook.circuit_open_until !== null && hook.circuit_open_until > now) continue;
+          if (hook.cooldown_seconds > 0 && hook.last_delivered_at !== null
+            && now - hook.last_delivered_at < hook.cooldown_seconds * 1000) continue;
+          hookAdditions.push({
+            hook,
+            accountId,
+            accountEpoch: elig.accountEpoch,
+            nodeEpoch: elig.nodeEpoch,
+            memberEpoch: elig.memberEpoch,
+          });
+        }
+      }
+      if (hookAdditions.length > 0) {
+        const count = this.get<{ count: number }>('SELECT count(*) AS count FROM platform_bot_group_webhook_deliveries');
+        requirePlatform(count && count.count + hookAdditions.length <= MAX_DELIVERIES, 'rate/limited');
+      }
+      for (const item of hookAdditions) {
+        this.run(
+          `INSERT OR IGNORE INTO platform_bot_group_webhook_deliveries(
+             delivery_id,node_id,event_id,group_id,shared,webhook_id,account_id,
+             account_epoch,node_epoch,member_epoch,state,next_at
+           ) VALUES(?,?,?,?,?,?,?,?,?,?,'queued',?)`,
+          opaqueId('gwd_'), nodeId, input.eventId, input.groupId, sharedFlag, item.hook.webhook_id,
+          item.accountId, item.accountEpoch, item.nodeEpoch, item.memberEpoch, now,
+        );
+      }
+    }
+
     if (this.appEvents && recipientAccounts.length > 0) {
       const target = input.kind === 'bot/group-confirm-request' && input.confirmId
         ? { nodeId, groupId: input.groupId, shared: false as const, confirmId: input.confirmId }
@@ -1190,13 +1359,20 @@ export class PlatformBotPush {
        FROM platform_bot_group_push_deliveries WHERE node_id=? AND event_id=?`,
       nodeId, eventId,
     )!;
+    const hook = this.get<{ queued: number; accepted: number; invalidated: number }>(
+      `SELECT count(CASE WHEN state IN ('queued','sending') THEN 1 END) AS queued,
+              count(accepted_at) AS accepted,
+              count(CASE WHEN state IN ('invalidated','failed') THEN 1 END) AS invalidated
+       FROM platform_bot_group_webhook_deliveries WHERE node_id=? AND event_id=?`,
+      nodeId, eventId,
+    )!;
     return {
       schemaVersion: 1,
       eventId,
       state: 'recorded',
-      queued: fcm.queued,
-      accepted: fcm.accepted,
-      invalidated: fcm.invalidated,
+      queued: fcm.queued + hook.queued,
+      accepted: fcm.accepted + hook.accepted,
+      invalidated: fcm.invalidated + hook.invalidated,
     };
   }
 
@@ -1282,6 +1458,10 @@ export class PlatformBotPush {
     this.run(`UPDATE platform_bot_webhook_deliveries SET state='invalidated',claim_until=NULL,attempt_id=NULL WHERE delivery_id=?`, deliveryId);
   }
 
+  private invalidateGroupWebhookDelivery(deliveryId: string): void {
+    this.run(`UPDATE platform_bot_group_webhook_deliveries SET state='invalidated',claim_until=NULL,attempt_id=NULL WHERE delivery_id=?`, deliveryId);
+  }
+
   private reap(now: number): void {
     this.run('DELETE FROM platform_bot_push_events WHERE retain_until<=?', now);
     this.run(
@@ -1314,7 +1494,7 @@ export class PlatformBotPush {
       `UPDATE platform_bot_webhook_deliveries SET state='invalidated',claim_until=NULL,attempt_id=NULL
        WHERE state IN ('queued','sending') AND EXISTS (
          SELECT 1 FROM platform_push_webhooks w
-         WHERE w.webhook_id=platform_bot_webhook_deliveries.webhook_id AND w.enabled=0
+         WHERE w.webhook_id=platform_bot_webhook_deliveries.webhook_id AND (w.enabled=0 OR w.include_bots=0)
        )`,
     );
     this.run('DELETE FROM platform_bot_group_push_events WHERE retain_until<=?', now);
@@ -1332,6 +1512,43 @@ export class PlatformBotPush {
        WHERE shared=1 AND state IN ('queued','sending') AND (
          NOT EXISTS (SELECT 1 FROM platform_bot_groups g WHERE g.group_id=platform_bot_group_push_deliveries.group_id AND g.status='active')
          OR NOT EXISTS (SELECT 1 FROM platform_bot_group_members m WHERE m.group_id=platform_bot_group_push_deliveries.group_id AND m.account_id=platform_bot_group_push_deliveries.account_id AND m.status='active')
+       )`,
+    );
+    this.run(
+      `UPDATE platform_bot_group_webhook_deliveries SET state='invalidated',claim_until=NULL,attempt_id=NULL
+       WHERE state IN ('queued','sending') AND EXISTS (
+         SELECT 1 FROM platform_bot_group_push_events e
+         WHERE e.node_id=platform_bot_group_webhook_deliveries.node_id AND e.event_id=platform_bot_group_webhook_deliveries.event_id
+           AND (e.expires_at<=? OR e.revoked=1)
+       )`,
+      now,
+    );
+    this.run(
+      `UPDATE platform_bot_group_webhook_deliveries SET state='invalidated',claim_until=NULL,attempt_id=NULL
+       WHERE state IN ('queued','sending') AND EXISTS (
+         SELECT 1 FROM platform_users u
+         WHERE u.account_id=platform_bot_group_webhook_deliveries.account_id
+           AND (u.status<>'active' OR u.account_epoch<>platform_bot_group_webhook_deliveries.account_epoch)
+       )`,
+    );
+    this.run(
+      `UPDATE platform_bot_group_webhook_deliveries SET state='invalidated',claim_until=NULL,attempt_id=NULL
+       WHERE state IN ('queued','sending') AND EXISTS (
+         SELECT 1 FROM platform_push_webhooks w
+         WHERE w.webhook_id=platform_bot_group_webhook_deliveries.webhook_id AND (w.enabled=0 OR coalesce(w.include_groups,0)<>1)
+       )`,
+    );
+    this.run(
+      `UPDATE platform_bot_group_webhook_deliveries SET state='invalidated',claim_until=NULL,attempt_id=NULL
+       WHERE shared=1 AND state IN ('queued','sending') AND (
+         NOT EXISTS (SELECT 1 FROM platform_bot_groups g WHERE g.group_id=platform_bot_group_webhook_deliveries.group_id AND g.status='active')
+         OR NOT EXISTS (
+           SELECT 1 FROM platform_bot_group_members m
+           WHERE m.group_id=platform_bot_group_webhook_deliveries.group_id
+             AND m.account_id=platform_bot_group_webhook_deliveries.account_id
+             AND m.status='active'
+             AND m.member_epoch=platform_bot_group_webhook_deliveries.member_epoch
+         )
        )`,
     );
     this.run(
@@ -1619,6 +1836,100 @@ export class PlatformBotPush {
     if (result && !this.stopping.signal.aborted) this.finishFcm(claim, result);
   }
 
+  private authorizeGroupWebhookDelivery(row: BotGroupWebhookDeliveryRow, now: number) {
+    if (!this.webhooks.enabled || row.state === 'invalidated' || row.state === 'accepted' || row.state === 'failed') return null;
+    const event = this.get<BotGroupEventRow>(
+      'SELECT * FROM platform_bot_group_push_events WHERE node_id=? AND event_id=?',
+      row.node_id, row.event_id,
+    );
+    if (!event?.kind || !event.group_id || !event.group_kind
+      || event.revoked || event.expires_at <= now || event.policy_revision === null) return null;
+    const isShared = row.shared === 1;
+    if ((event.group_kind === 'shared') !== isShared) return null;
+    if (isShared && event.kind === 'bot/group-confirm-request') return null;
+    if (isShared && event.sender_account_id && event.sender_account_id === row.account_id) return null;
+    const hook = this.get<WebhookRow>('SELECT * FROM platform_push_webhooks WHERE webhook_id=?', row.webhook_id);
+    if (!hook || hook.enabled !== 1 || hook.account_id !== row.account_id) return null;
+    if (!webhookMatchesGroupEvent(hook, event.kind, isShared)) return null;
+    if (hook.circuit_open_until !== null && hook.circuit_open_until > now) return null;
+    const elig = this.groupWebhookAccountEligibility(row.node_id, event.group_id, isShared, row.account_id, now);
+    if (
+      !elig ||
+      elig.policyRevision !== event.policy_revision ||
+      elig.accountEpoch !== row.account_epoch ||
+      elig.nodeEpoch !== row.node_epoch ||
+      elig.memberEpoch !== row.member_epoch
+    ) {
+      return null;
+    }
+    return {
+      event,
+      hook,
+      isShared,
+      expiresAt: Math.min(event.expires_at, elig.policyExpiresAt, now + PUSH_AUTHORIZATION_LIFETIME_MS),
+    };
+  }
+
+  private claimGroupWebhook(): Claim | null {
+    if (!this.webhooks.enabled) return null;
+    const now = this.store.trustedNow();
+    const due = `SELECT d.* FROM platform_bot_group_webhook_deliveries d JOIN platform_bot_group_push_events e USING(node_id,event_id)
+      WHERE ((d.state='queued' AND d.next_at<=?) OR (d.state='sending' AND d.claim_until<=?))
+      AND e.expires_at>? AND e.revoked=0 ORDER BY d.next_at,d.delivery_id LIMIT 1`;
+    if (!this.get(due, now, now, now)) return null;
+    return this.store.transaction(time => {
+      const row = this.get<BotGroupWebhookDeliveryRow>(due, time, time, time);
+      if (!row) return null;
+      if (row.attempts >= MAX_WEBHOOK_ATTEMPTS || !this.authorizeGroupWebhookDelivery(row, time)) {
+        this.invalidateGroupWebhookDelivery(row.delivery_id);
+        return null;
+      }
+      const attemptId = opaqueId('gwa_');
+      this.run(
+        `UPDATE platform_bot_group_webhook_deliveries SET state='sending',claim_until=?,attempt_id=?,attempts=attempts+1 WHERE delivery_id=?`,
+        time + CLAIM_MS, attemptId, row.delivery_id,
+      );
+      return { deliveryId: row.delivery_id, attemptId, attempts: row.attempts + 1 };
+    });
+  }
+
+  private prepareGroupWebhookDispatch(claim: Claim) {
+    return this.store.transaction(now => {
+      const row = this.get<BotGroupWebhookDeliveryRow>('SELECT * FROM platform_bot_group_webhook_deliveries WHERE delivery_id=?', claim.deliveryId);
+      if (row?.state !== 'sending' || row.attempt_id !== claim.attemptId) return null;
+      const live = this.authorizeGroupWebhookDelivery(row, now);
+      if (!live || live.expiresAt <= now || !live.event.kind) {
+        this.invalidateGroupWebhookDelivery(row.delivery_id);
+        return null;
+      }
+      if (!this.webhooks.reserveDelivery('botGroup', claim, live.hook.webhook_id, now)) return null;
+      this.run('UPDATE platform_bot_group_webhook_deliveries SET dispatched_at=coalesce(dispatched_at,?) WHERE delivery_id=?', now, row.delivery_id);
+      const groupDisplayName = live.isShared
+        ? (this.get<{ title: string }>('SELECT title FROM platform_bot_groups WHERE group_id=?', row.group_id)?.title ?? '协作群')
+        : '个人群聊';
+      const request = buildBotGroupWebhookRequest(live.hook.channel, live.hook.url, live.hook.secret, {
+        kind: live.event.kind,
+        nodeId: row.node_id,
+        groupId: row.group_id,
+        shared: live.isShared,
+        groupDisplayName,
+        occurredAt: live.event.occurred_at ?? now,
+        expiresAt: live.expiresAt,
+        deliveryId: row.delivery_id,
+      }, now);
+      return { channel: live.hook.channel, request };
+    });
+  }
+
+  private async drainOneGroupWebhook(): Promise<boolean> {
+    if (!this.webhooks.enabled || this.stopping.signal.aborted) return false;
+    const claim = this.claimGroupWebhook();
+    if (!claim) return false;
+    const prepared = this.prepareGroupWebhookDispatch(claim);
+    if (prepared) await this.webhooks.deliverClaim('botGroup', claim, prepared, this.stopping.signal);
+    return true;
+  }
+
   private async drainOneWebhook(): Promise<boolean> {
     if (!this.webhooks.enabled || this.stopping.signal.aborted) return false;
     const claim = this.claimWebhook();
@@ -1658,6 +1969,9 @@ export class PlatformBotPush {
     if (this.webhooks.enabled) {
       for (let i = 0; i < MAX_BATCH && !this.stopping.signal.aborted; i++) {
         if (!await this.drainOneWebhook()) break;
+      }
+      for (let i = 0; i < MAX_BATCH && !this.stopping.signal.aborted; i++) {
+        if (!await this.drainOneGroupWebhook()) break;
       }
     }
   }

@@ -15,6 +15,11 @@ declare const DELIVERY_LEDGERS: {
         readonly events: "platform_bot_push_events";
         readonly eventKey: "node_id,event_id";
     };
+    readonly botGroup: {
+        readonly deliveries: "platform_bot_group_webhook_deliveries";
+        readonly events: "platform_bot_group_push_events";
+        readonly eventKey: "node_id,event_id";
+    };
 };
 type Claim = {
     deliveryId: string;

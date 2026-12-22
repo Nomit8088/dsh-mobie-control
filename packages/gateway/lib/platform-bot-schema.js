@@ -529,3 +529,34 @@ export const BOT_GROUP_PUSH_SCHEMA = `
   CREATE INDEX IF NOT EXISTS platform_bot_group_push_delivery_subscription
     ON platform_bot_group_push_deliveries(subscription_id);
 `;
+/** Additive webhook delivery ledger for personal and shared Bot groups (CET-20 Stage 4). */
+export const BOT_GROUP_WEBHOOK_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS platform_bot_group_webhook_deliveries (
+    delivery_id TEXT PRIMARY KEY,
+    node_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    shared INTEGER NOT NULL CHECK (shared IN (0, 1)),
+    webhook_id TEXT NOT NULL REFERENCES platform_push_webhooks(webhook_id) ON DELETE CASCADE,
+    account_id TEXT NOT NULL,
+    account_epoch INTEGER NOT NULL,
+    node_epoch INTEGER NOT NULL,
+    member_epoch INTEGER,
+    state TEXT NOT NULL CHECK (state IN ('queued', 'sending', 'accepted', 'failed', 'invalidated')),
+    next_at INTEGER NOT NULL,
+    claim_until INTEGER,
+    attempt_id TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    dispatched_at INTEGER,
+    accepted_at INTEGER,
+    error_code TEXT,
+    UNIQUE (node_id, event_id, webhook_id),
+    FOREIGN KEY (node_id, event_id) REFERENCES platform_bot_group_push_events(node_id, event_id) ON DELETE CASCADE
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS platform_bot_group_webhook_due
+    ON platform_bot_group_webhook_deliveries(state, next_at);
+  CREATE INDEX IF NOT EXISTS platform_bot_group_webhook_claims
+    ON platform_bot_group_webhook_deliveries(state, claim_until);
+  CREATE INDEX IF NOT EXISTS platform_bot_group_webhook_group_account
+    ON platform_bot_group_webhook_deliveries(group_id, account_id, state);
+`;

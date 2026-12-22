@@ -13,12 +13,13 @@ import { PLATFORM_VERSION_SCHEMA } from './platform-version-schema.ts';
 import { inspectSqlite } from './sqlite-inspect.ts';
 
 import { OVERLAY_SCHEMA } from './platform-overlay.ts';
-import { APP_EVENTS_SCHEMA, PUSH_SCHEMA, WEBHOOK_SCHEMA } from './platform-push-schema.ts';
+import { APP_EVENTS_SCHEMA, PUSH_SCHEMA, WEBHOOK_BOT_GROUP_COLUMNS, WEBHOOK_SCHEMA } from './platform-push-schema.ts';
 import { NAS_SCHEMA } from './platform-nas.ts';
 import {
   BOT_DSH_SCHEMA,
   BOT_DSH_TABLES, BOT_TASK_VERSION,
   BOT_GROUP_PUSH_SCHEMA,
+  BOT_GROUP_WEBHOOK_SCHEMA,
   BOT_SHARED_GROUP_SCHEMA,
   BOT_SHARED_GROUP_TABLES,
   BOT_MANAGEMENT_TABLES,
@@ -286,6 +287,12 @@ export class PlatformStore {
       db.exec(BOT_GROUP_PUSH_SCHEMA);
       // CET-20 Stage 3 unified app event stream tables are additive on v24 and v25 alike.
       db.exec(APP_EVENTS_SCHEMA);
+      // CET-20 Stage 4 Bot & group webhook extensions are additive on v24 and v25 alike; old DBs open seamlessly.
+      const webhookColumns = new Set(db.prepare('PRAGMA table_info(platform_push_webhooks)').all().map(row => row.name));
+      for (const [name, type] of WEBHOOK_BOT_GROUP_COLUMNS) {
+        if (!webhookColumns.has(name)) db.exec(`ALTER TABLE platform_push_webhooks ADD COLUMN ${name} ${type}`);
+      }
+      db.exec(BOT_GROUP_WEBHOOK_SCHEMA);
       if (version < VERSION) db.exec(`PRAGMA user_version=${VERSION};`);
       this.issuer = meta.issuer;
       this.sample(meta.trusted_now);

@@ -38,6 +38,7 @@ export declare class PlatformBotPush {
     private authorizeFcmDelivery;
     resolve(identity: PushAppIdentity, deliveryId: string, now: number): BotPushResolveResponse;
     private groupEligibility;
+    private groupWebhookAccountEligibility;
     private eligibleGroupChannel;
     groupStatus(identity: PushAppIdentity, nodeId: string, groupId: string, shared: boolean, now: number): BotGroupPushStatusResponse;
     writeGroupPreferences(identity: PushAppIdentity, input: BotGroupPushPreferencesRequest, now: number): BotGroupPushPreferencesResponse;
@@ -50,6 +51,7 @@ export declare class PlatformBotPush {
     private invalidateGroupFcmDelivery;
     private invalidateFcmDelivery;
     private invalidateWebhookDelivery;
+    private invalidateGroupWebhookDelivery;
     private reap;
     private claimFcm;
     private dispatchFcmMessage;
@@ -62,6 +64,10 @@ export declare class PlatformBotPush {
     private finishGroupFcm;
     private deliverGroupFcm;
     private deliverFcm;
+    private authorizeGroupWebhookDelivery;
+    private claimGroupWebhook;
+    private prepareGroupWebhookDispatch;
+    private drainOneGroupWebhook;
     private drainOneWebhook;
     drain(): Promise<void>;
     start(): void;
