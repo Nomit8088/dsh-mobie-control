@@ -20,6 +20,7 @@ import type { BotAvatarAccessory } from "../theme/bot-appearance.ts";
 import { BotIdentityFields } from "../ui/codex/BotAppearancePicker.tsx";
 import { BotAvatar } from "../ui/codex/BotAvatar.tsx";
 import { BotTaskPushSettings } from "../ui/codex/BotTaskPushSettings.tsx";
+import { BotPushSettings } from "../ui/codex/BotPushSettings.tsx";
 import {
   BOT_COMPUTER_EXEC_POLICY_OPTIONS,
   formatBotComputerExecPolicyLabel,
@@ -504,6 +505,7 @@ export function PersonalBotSettings({
               {devices ? <SettingsRow icon={ConnectorsIcon} title="应用与设备" onPress={() => choose("devices")} /> : null}
             </SettingsGroup>
           ) : null}
+          {ready && <BotPushSettings nodeId={item.nodeId} botId={item.botId} />}
           {ready && <BotTaskPushSettings nodeId={item.nodeId} botId={item.botId} />}
           <SettingsGroup title="通用">
             {workbenchToggle ? <SettingsRow icon={LaptopIcon} title="在工作台显示" toggle={workbenchToggle} onPress={workbenchToggle.onToggle} /> : null}

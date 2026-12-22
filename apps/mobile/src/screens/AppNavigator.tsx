@@ -7,6 +7,21 @@ import { newSessionDraftKey, type NewSessionDraftTarget } from "../chat/new-sess
 import { NewSessionScreen } from "./NewSessionScreen.tsx";
 import { PageTransition } from "../ui/codex/PageTransition.tsx";
 import { useCodexColors } from "../ui/codex/tokens.ts";
+import { NotificationBannerHost } from "../ui/components/NotificationBannerHost.tsx";
+import { ToastHost } from "../ui/components/ToastHost.tsx";
+import { useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
+import type { ActiveSurface, NotificationBannerItem } from "../store/notification-center.ts";
+import {
+  executeNotificationNavigation,
+  targetKeyForDestination,
+  type BotGroupNavigationOutcome,
+  type BotNavigationOutcome,
+  type DshNavigationOutcome,
+  type NotificationDestination,
+  type NotificationNavigationAdapters,
+} from "../store/notification-navigation.ts";
+import type { PlatformNotificationOpenOutcome } from "../store/platform-business.ts";
+import type { BotPushThreadOpenOutcome } from "../store/bot-store.ts";
 import { PlatformChatScreen } from "./PlatformChatScreen.tsx";
 import { PlatformCachedChatScreen, type SessionRecoveryStatus } from "./PlatformCachedChatScreen.tsx";
 import { PlatformHomeScreen } from "./PlatformHomeScreen.tsx";
@@ -35,14 +50,68 @@ const noBusinessSubscription = () => () => {};
 const noBusinessState = () => null;
 const noRecent = () => null;
 
+type OpeningBotState = {
+  readonly nodeId: string;
+  readonly botId: string;
+  readonly threadId: string;
+  readonly confirmId?: string;
+  readonly pushTarget?: BotPushResolveResponse;
+  readonly authorized: () => boolean;
+  readonly routes: ReturnType<typeof useAppStoreApi> extends { getState(): { routes: infer R } } ? R : never;
+  readonly expiresAt: number;
+};
+
+function mapDshOutcome(outcome: PlatformNotificationOpenOutcome): DshNavigationOutcome {
+  switch (outcome.status) {
+    case "opened":
+      return outcome.pendingSettled ? "pending-settled" : "opened";
+    case "session-deleted":
+      return "session-missing";
+    case "offline":
+      return "offline-unavailable";
+    case "denied":
+      return "denied";
+    case "expired":
+      return "dropped";
+  }
+}
+
+function mapBotOutcome(
+  outcome: BotPushThreadOpenOutcome,
+  confirmId: string | undefined,
+  hasPendingConfirm: (id: string) => boolean,
+): BotNavigationOutcome {
+  switch (outcome) {
+    case "opened":
+      if (confirmId && !hasPendingConfirm(confirmId)) return "confirm-settled";
+      return "opened";
+    case "thread-deleted-fallback-main":
+      return "thread-missing";
+    case "offline-cache":
+      return "offline-cache";
+    case "offline-unavailable":
+      return "offline-unavailable";
+    case "revoked":
+      return "denied";
+    case "dropped":
+      return "dropped";
+  }
+}
+
 
 export function AppNavigator() {
   const colors = useCodexColors();
+  const insets = useScreenInsets();
   const store = useAppStoreApi();
   const routes = useAppStore((state) => state.routes);
   const route = routes[routes.length - 1] ?? { name: "home" as const };
   const { platformBusiness: business, platformAccount, platformOverlay, platformComputers, platformRecent: recent,
-    platformPush, pluginClipboard, observePlatformNotificationTaps, botStore, botAccountLibrary } = useAppStore(state => state.deps);
+    platformPush, pluginClipboard, observePlatformNotificationTaps, botStore, botCache, botAccountLibrary,
+    notificationPrefs, notificationCenter } = useAppStore(state => state.deps);
+  const activeBotThreadId = useSyncExternalStore(botStore?.subscribe ?? noBotStoreSubscription, () => {
+    const currentBot = botStore?.getSnapshot().active;
+    return currentBot?.activeThreadId ?? currentBot?.context?.threadId ?? null;
+  });
   const botScope = useSyncExternalStore(botStore?.subscribe ?? noBotStoreSubscription,
     () => (botStore?.getSnapshot() ?? getEmptyBotStoreSnapshot()).personal.scope);
   const routeScope = route.name === "bot_create" || route.name === "bot_chat" || route.name === "bot_account_library"
@@ -185,30 +254,300 @@ export function AppNavigator() {
     return () => subscription.remove();
   }, [business, closeChat, newSession, store]);
 
+  const buildNotificationAdapters = useCallback((
+    isScopeCurrent: () => boolean,
+    overrides?: Partial<Pick<NotificationNavigationAdapters, "openDshSession" | "openDshPending" | "openBotChat" | "openBotConfirm" | "openBotGroup">>,
+  ): NotificationNavigationAdapters => {
+    const openOfflineCache: NonNullable<NotificationNavigationAdapters["openOfflineCache"]> = async (destination) => {
+      if (destination.kind === "dsh-session" || destination.kind === "dsh-pending") {
+        const currentLogin = platformAccount?.getAuthorizedSession();
+        const scope = recent?.getCachedScope(destination.hostId);
+        if (!currentLogin || !scope || scope.accountId !== currentLogin.accountId
+          || !recent?.isCacheTarget(destination.hostId, destination.sessionId, scope.bindingId)) {
+          return false;
+        }
+        setNewSession(null);
+        replaceRecovery({
+          hostId: destination.hostId,
+          sessionId: destination.sessionId,
+          bindingId: scope.bindingId,
+          loginSessionId: currentLogin.loginSessionId,
+        });
+        store.setState({ routes: [{ name: "home" }] });
+        return true;
+      }
+      if (destination.kind === "bot-chat" || destination.kind === "bot-confirm") {
+        if (!botStore) return false;
+        const dirEntry = botStore.getSnapshot().bots.find(b => b.nodeId === destination.nodeId && b.bot.botId === destination.botId);
+        const hasCachedHistory = Boolean(
+          botCache?.getActiveHistory(destination.nodeId, destination.botId, dirEntry?.grantEpoch)?.messages.length,
+        );
+        const cachedInSummary = botStore.getSnapshot().cachedBots.some(
+          b => b.nodeId === destination.nodeId && b.botId === destination.botId,
+        );
+        if (!hasCachedHistory && !cachedInSummary) return false;
+        const personalScope = botStore.findPersonalBot(destination.nodeId, destination.botId)
+          ? botStore.getSnapshot().personal.scope ?? undefined
+          : undefined;
+        setNewSession(null);
+        store.setState({
+          routes: [{ name: "home" }, { name: "bot_chat", nodeId: destination.nodeId, botId: destination.botId, personalScope }],
+        });
+        return true;
+      }
+      // Personal group offline cache is wired in Stage 2; shared groups are forbidden by executeNotificationNavigation.
+      return false;
+    };
+
+    const openDshBanner = async (
+      destination: Extract<NotificationDestination, { kind: "dsh-session" | "dsh-pending" }>,
+    ): Promise<DshNavigationOutcome> => {
+      const registrationId = platformComputers?.getRegistration()?.registrationId ?? platformOverlay?.getReadyRegistrationId();
+      if (!business || !registrationId) {
+        return platformComputers?.getSnapshot().denied.has(destination.hostId) ? "denied" : "offline-unavailable";
+      }
+      const res = await business.openHostSession({
+        hostId: destination.hostId,
+        registrationId,
+        sessionId: destination.sessionId,
+        ...(destination.kind === "dsh-pending"
+          ? { pending: { kind: destination.pendingKind, pendingId: destination.pendingId } }
+          : {}),
+      }, isScopeCurrent);
+      if (!isScopeCurrent()) return "dropped";
+      if (res.ok) {
+        setNewSession(null);
+        replaceRecovery(null);
+        store.setState({ routes: [{ name: "home" }] });
+        return res.pendingSettled ? "pending-settled" : "opened";
+      }
+      const snap = business.getSnapshot();
+      if (platformComputers?.getSnapshot().denied.has(destination.hostId)) return "denied";
+      if (snap.active?.hostId === destination.hostId && snap.sessions !== null
+        && !snap.sessions.some(row => row.sessionId === destination.sessionId)) {
+        return "session-missing";
+      }
+      return "offline-unavailable";
+    };
+
+    return {
+      isScopeCurrent,
+      openDshSession: overrides?.openDshSession ?? openDshBanner,
+      openDshPending: overrides?.openDshPending ?? openDshBanner,
+      openBotChat: overrides?.openBotChat ?? (async () => "offline-unavailable"),
+      openBotConfirm: overrides?.openBotConfirm ?? (async () => "offline-unavailable"),
+      openBotGroup: overrides?.openBotGroup ?? (async (destination): Promise<BotGroupNavigationOutcome> => {
+        if (!groupController || groupScope === null) return "offline-unavailable";
+        setNewSession(null);
+        store.setState({
+          routes: [
+            { name: "home" },
+            {
+              name: "bot_group_chat",
+              nodeId: destination.nodeId,
+              groupId: destination.groupId,
+              groupScope,
+              ...(destination.shared ? { shared: true } : {}),
+            },
+          ],
+        });
+        return "opened";
+      }),
+      openDshHostHome: () => {
+        setNewSession(null);
+        replaceRecovery(null);
+        business?.closeSelection();
+        store.setState({ routes: [{ name: "home" }] });
+      },
+      openBotMainThread: () => {
+        // `openPushThreadWithOutcome` already switches to the main topic before reporting fallback.
+      },
+      openOfflineCache,
+      goHome: () => {
+        setNewSession(null);
+        replaceRecovery(null);
+        business?.closeSelection();
+        store.setState({ routes: [{ name: "home" }] });
+      },
+      showToast: (toast) => {
+        store.getState().showToast(toast.text, toast.tone);
+      },
+      onOpened: (destination) => {
+        const key = targetKeyForDestination(destination);
+        notificationCenter?.dismissTargetBanners(key);
+        notificationPrefs?.markRead(key);
+      },
+    };
+  }, [
+    botCache,
+    botStore,
+    business,
+    groupController,
+    groupScope,
+    notificationCenter,
+    notificationPrefs,
+    platformAccount,
+    platformComputers,
+    platformOverlay,
+    recent,
+    replaceRecovery,
+    store,
+  ]);
+
+  useEffect(() => {
+    if (!notificationCenter) return;
+    notificationCenter.setAppForeground(AppState.currentState === "active");
+    const sub = AppState.addEventListener("change", (next) => {
+      notificationCenter.setAppForeground(next === "active");
+    });
+    return () => sub.remove();
+  }, [notificationCenter]);
+
+  const surfaceKind: ActiveSurface["kind"] = homeVisible
+    ? "home"
+    : route.name === "home" && liveChat && active && selected !== null
+      ? "dsh"
+      : route.name === "home" && cachedChat
+        ? "dsh"
+        : route.name === "bot_chat" && (routeScope === undefined || routeScope === botScope)
+          ? "bot"
+          : route.name === "bot_group_chat" && activeGroupRoute
+            ? "bot-group"
+            : "other";
+  const surfaceHostId = surfaceKind === "dsh" ? (liveChat && active ? active.hostId : cachedChat?.hostId ?? "") : "";
+  const surfaceSessionId = surfaceKind === "dsh" ? (liveChat && selected !== null ? selected : cachedChat?.sessionId ?? "") : "";
+  const surfaceNodeId = surfaceKind === "bot" && route.name === "bot_chat"
+    ? route.nodeId
+    : surfaceKind === "bot-group" && activeGroupRoute
+      ? activeGroupRoute.nodeId
+      : "";
+  const surfaceBotId = surfaceKind === "bot" && route.name === "bot_chat" ? route.botId : "";
+  const surfaceGroupId = surfaceKind === "bot-group" && activeGroupRoute ? activeGroupRoute.groupId : "";
+  const surfaceShared = surfaceKind === "bot-group" && activeGroupRoute?.shared === true;
+  const surfaceThreadId = surfaceKind === "bot" ? (activeBotThreadId ?? undefined) : undefined;
+
+  useEffect(() => {
+    if (!notificationCenter) return;
+    if (surfaceKind === "dsh" && surfaceHostId && surfaceSessionId) {
+      notificationCenter.setActiveSurface({ kind: "dsh", hostId: surfaceHostId, sessionId: surfaceSessionId });
+    } else if (surfaceKind === "bot" && surfaceNodeId && surfaceBotId) {
+      notificationCenter.setActiveSurface({
+        kind: "bot",
+        nodeId: surfaceNodeId,
+        botId: surfaceBotId,
+        ...(surfaceThreadId ? { threadId: surfaceThreadId } : {}),
+      });
+    } else if (surfaceKind === "bot-group" && surfaceNodeId && surfaceGroupId) {
+      notificationCenter.setActiveSurface({
+        kind: "bot-group",
+        nodeId: surfaceNodeId,
+        groupId: surfaceGroupId,
+        shared: surfaceShared,
+      });
+    } else if (surfaceKind === "home") {
+      notificationCenter.setActiveSurface({ kind: "home" });
+    } else {
+      notificationCenter.setActiveSurface({ kind: "other" });
+    }
+  }, [
+    notificationCenter,
+    surfaceBotId,
+    surfaceGroupId,
+    surfaceHostId,
+    surfaceKind,
+    surfaceNodeId,
+    surfaceSessionId,
+    surfaceShared,
+    surfaceThreadId,
+  ]);
+
   useEffect(() => {
     if (!business) return;
     let revision = 0;
-    const open = (run: (current: () => boolean) => Promise<ReturnType<NonNullable<typeof business>["getSnapshot"]>["active"] | undefined>, authorized = () => true) => {
+    const openDshTarget = (
+      destination: Extract<NotificationDestination, { kind: "dsh-session" | "dsh-pending" }>,
+      run: (current: () => boolean) => Promise<PlatformNotificationOpenOutcome>,
+      authorized = () => true,
+    ) => {
       if (draftBusy.current) return;
       const attempt = ++revision;
       const routesBefore = store.getState().routes;
-      const current = () => revision === attempt && store.getState().routes === routesBefore && AppState.currentState === "active" && authorized();
-      void run(current).then(active => {
-        if (!current()) return;
-        if (!active) Alert.alert("无法打开提醒", "提醒已过期，或当前无法访问该会话。");
-        else {
+      const loginAtStart = platformAccount?.getAuthorizedSession()?.loginSessionId;
+      const current = () =>
+        revision === attempt
+        && store.getState().routes === routesBefore
+        && AppState.currentState === "active"
+        && loginAtStart !== undefined
+        && platformAccount?.getAuthorizedSession()?.loginSessionId === loginAtStart
+        && authorized();
+      const execute = async (): Promise<DshNavigationOutcome> => {
+        const outcome = await run(current);
+        if (!current()) return "dropped";
+        if (outcome.status === "opened") {
           setNewSession(null);
+          replaceRecovery(null);
           store.setState({ routes: [{ name: "home" }] });
         }
-      });
+        return mapDshOutcome(outcome);
+      };
+      void executeNotificationNavigation(
+        destination,
+        buildNotificationAdapters(current, {
+          openDshSession: execute,
+          openDshPending: execute,
+        }),
+      );
     };
-    const stopOnline = observePlatformNotificationTaps?.(target => open(current => business.openFromNotification(target, current)));
+    const stopOnline = observePlatformNotificationTaps?.((target) => {
+      const destination: NotificationDestination = target.pending
+        ? {
+            kind: "dsh-pending",
+            hostId: target.scope.hostId,
+            sessionId: target.sessionId,
+            pendingId: target.pending.pendingId,
+            pendingKind: target.pending.kind,
+            ...(target.accessRevision !== undefined ? { accessRevision: target.accessRevision } : {}),
+          }
+        : {
+            kind: "dsh-session",
+            hostId: target.scope.hostId,
+            sessionId: target.sessionId,
+          };
+      openDshTarget(destination, (current) => business.openFromNotificationWithOutcome(target, current));
+    });
     const stopPush = platformPush?.observeOpens((target, authorized) => {
       const registration = platformComputers?.getRegistration();
-      if (registration) open(current => business.openResolvedPush(target, registration.registrationId, current), authorized);
-    }, () => Alert.alert("无法打开提醒", "提醒已过期，或当前无法访问该会话。"));
+      if (!registration) return;
+      const destination: NotificationDestination = target.kind === "session/turn-ended"
+        ? { kind: "dsh-session", hostId: target.hostId, sessionId: target.sessionId }
+        : {
+            kind: "dsh-pending",
+            hostId: target.hostId,
+            sessionId: target.sessionId,
+            pendingId: target.pendingId,
+            pendingKind: target.kind === "approval/request" ? "approval" : "question",
+          };
+      openDshTarget(
+        destination,
+        (current) => business.openResolvedPushWithOutcome(target, registration.registrationId, current),
+        authorized,
+      );
+    }, () => {
+      if (AppState.currentState === "active") {
+        store.getState().showToast("提醒已过期，或当前无法访问该会话", "warn");
+      }
+    });
     return () => { revision++; stopOnline?.(); stopPush?.(); };
-  }, [business, observePlatformNotificationTaps, platformComputers, platformPush, store]);
+  }, [
+    buildNotificationAdapters,
+    business,
+    observePlatformNotificationTaps,
+    platformAccount,
+    platformComputers,
+    platformPush,
+    replaceRecovery,
+    store,
+  ]);
 
   useLayoutEffect(() => {
     if (routeScope !== undefined && routeScope !== botScope && store.getState().routes.at(-1) === route) back();
@@ -230,52 +569,174 @@ export function AppNavigator() {
     return () => groupController.close(target);
   }, [groupController, groupId, groupNodeId, groupScope, groupShared]);
 
-  const [openingBot, setOpeningBot] = useState<{ target: BotPushResolveResponse; authorized: () => boolean; routes: typeof routes } | null>(null);
+  const [openingBot, setOpeningBot] = useState<OpeningBotState | null>(null);
   useEffect(() => {
     if (!platformPush || !botStore) return;
     return platformPush.observeBotOpens((target, authorized) => {
       if (draftBusy.current || AppState.currentState !== "active" || !authorized()) return;
       setNewSession(null);
-      const next: typeof routes = [{ name: "home" }, { name: "bot_chat", nodeId: target.nodeId, botId: target.botId }];
-      setOpeningBot({ target, authorized, routes: next });
+      const personalScope = botStore.findPersonalBot(target.nodeId, target.botId)
+        ? botStore.getSnapshot().personal.scope ?? undefined
+        : undefined;
+      const next: typeof routes = [{ name: "home" }, { name: "bot_chat", nodeId: target.nodeId, botId: target.botId, personalScope }];
+      setOpeningBot({
+        nodeId: target.nodeId,
+        botId: target.botId,
+        threadId: target.threadId,
+        ...(target.confirmId ? { confirmId: target.confirmId } : {}),
+        pushTarget: target,
+        authorized,
+        routes: next,
+        expiresAt: target.expiresAt,
+      });
       store.setState({ routes: next });
-    }, () => Alert.alert("无法打开提醒", "该 Bot 提醒已过期，或当前无法访问该 Bot。"),
+    }, () => {
+      if (AppState.currentState === "active") {
+        store.getState().showToast("该 Bot 提醒已过期，或当前无法访问该 Bot", "warn");
+      }
+    },
     () => !draftBusy.current && AppState.currentState === "active");
   }, [platformPush, botStore, store]);
 
   useEffect(() => {
     if (!openingBot || !botStore) return;
     if (openingBot.routes !== routes) { setOpeningBot(null); return; }
-    const { target, authorized } = openingBot;
+    const { nodeId, botId, threadId, confirmId, pushTarget, authorized, expiresAt } = openingBot;
+    const destination: NotificationDestination = confirmId
+      ? { kind: "bot-confirm", nodeId, botId, confirmId, threadId }
+      : { kind: "bot-chat", nodeId, botId, threadId };
     let stopped = false;
     let reading = false;
     const current = () => !stopped && store.getState().routes === routes && authorized() && AppState.currentState === "active";
-    const finish = (ok: boolean) => {
+    const settleWith = (outcome: BotNavigationOutcome) => {
       if (stopped || store.getState().routes !== routes) return;
-      if (!ok || !current()) {
-        back();
-        if (AppState.currentState === "active") Alert.alert("无法打开提醒", "提醒已过期，或无法核实原话题。请重新连接后查看。");
-      }
       stopped = true;
-      setOpeningBot(null);
+      void executeNotificationNavigation(
+        destination,
+        buildNotificationAdapters(current, {
+          openBotChat: async () => outcome,
+          openBotConfirm: async () => outcome,
+        }),
+      ).finally(() => {
+        if (store.getState().routes === routes && (outcome === "dropped")) back();
+        setOpeningBot(null);
+      });
     };
     const check = () => {
-      if (!current()) return finish(false);
-      const active = botStore.getSnapshot().active;
-      if (!active || active.nodeId !== target.nodeId || active.botId !== target.botId || reading) return;
-      if (active.revokedReason) return finish(false);
-      if (active.connectionState !== "connected" || !active.context || active.offlineReadOnly) return;
-      const ctx = active.context;
-      if (!platformPush?.canReadBotOpen(target, ctx)) return finish(false);
+      if (!current()) {
+        stopped = true;
+        setOpeningBot(null);
+        return;
+      }
+      const activeBot = botStore.getSnapshot().active;
+      if (!activeBot || activeBot.nodeId !== nodeId || activeBot.botId !== botId || reading) return;
+      if (activeBot.revokedReason || activeBot.connectionState === "revoked") {
+        settleWith("denied");
+        return;
+      }
+      if (activeBot.connectionState === "offline" || activeBot.connectionState === "error") {
+        reading = true;
+        settleWith(activeBot.offlineReadOnly && activeBot.messages.length > 0 ? "offline-cache" : "offline-unavailable");
+        return;
+      }
+      if (activeBot.connectionState !== "connected" || !activeBot.context || activeBot.offlineReadOnly) return;
+      const ctx = activeBot.context;
+      if (pushTarget && !platformPush?.canReadBotOpen(pushTarget, ctx)) {
+        settleWith("denied");
+        return;
+      }
       reading = true;
-      const sameConnection = () => current() && platformPush.canReadBotOpen(target, ctx);
-      void botStore.refreshPushThread(target.threadId, sameConnection).then(ok => finish(ok && sameConnection()), () => finish(false));
+      const sameConnection = () => current() && (!pushTarget || platformPush?.canReadBotOpen(pushTarget, ctx) === true);
+      void botStore.openPushThreadWithOutcome(threadId, sameConnection).then(
+        (outcome) => {
+          const mapped = mapBotOutcome(
+            outcome,
+            confirmId,
+            (id) => botStore.getSnapshot().active?.pendingConfirmations.some(c => c.confirmation.confirmId === id) === true,
+          );
+          settleWith(mapped);
+        },
+        () => settleWith("offline-unavailable"),
+      );
     };
     const unsubscribe = botStore.subscribe(check);
-    const timer = setTimeout(() => finish(false), Math.max(0, target.expiresAt - Date.now()));
+    const timer = setTimeout(() => settleWith("offline-unavailable"), Math.max(0, expiresAt - Date.now()));
     check();
     return () => { stopped = true; clearTimeout(timer); unsubscribe(); };
-  }, [openingBot, routes, botStore, platformPush, store, back]);
+  }, [openingBot, routes, botStore, platformPush, buildNotificationAdapters, store, back]);
+
+  const handleBannerPress = useCallback((banner: NotificationBannerItem) => {
+    if (draftBusy.current || AppState.currentState !== "active") return;
+    const destination = banner.destination;
+    const loginAtStart = platformAccount?.getAuthorizedSession()?.loginSessionId;
+    const baseCurrent = () =>
+      AppState.currentState === "active"
+      && loginAtStart !== undefined
+      && platformAccount?.getAuthorizedSession()?.loginSessionId === loginAtStart;
+    if (!baseCurrent()) return;
+
+    if (destination.kind === "bot-chat" || destination.kind === "bot-confirm") {
+      if (!botStore) return;
+      const activeBot = botStore.getSnapshot().active;
+      const confirmId = destination.kind === "bot-confirm" ? destination.confirmId : undefined;
+      const targetThreadId = destination.threadId ?? activeBot?.context?.threadId ?? "";
+      if (
+        activeBot
+        && activeBot.nodeId === destination.nodeId
+        && activeBot.botId === destination.botId
+        && activeBot.connectionState === "connected"
+        && activeBot.context
+        && !activeBot.offlineReadOnly
+      ) {
+        const personalScope = botStore.findPersonalBot(destination.nodeId, destination.botId)
+          ? botStore.getSnapshot().personal.scope ?? undefined
+          : undefined;
+        setNewSession(null);
+        const nextRoutes: typeof routes = [
+          { name: "home" },
+          { name: "bot_chat", nodeId: destination.nodeId, botId: destination.botId, personalScope },
+        ];
+        store.setState({ routes: nextRoutes });
+        void executeNotificationNavigation(
+          destination,
+          buildNotificationAdapters(baseCurrent, {
+            openBotChat: async () => mapBotOutcome(
+              await botStore.openPushThreadWithOutcome(targetThreadId, baseCurrent),
+              undefined,
+              () => false,
+            ),
+            openBotConfirm: async () => mapBotOutcome(
+              await botStore.openPushThreadWithOutcome(targetThreadId, baseCurrent),
+              confirmId,
+              (id) => botStore.getSnapshot().active?.pendingConfirmations.some(c => c.confirmation.confirmId === id) === true,
+            ),
+          }),
+        );
+        return;
+      }
+      const personalScope = botStore.findPersonalBot(destination.nodeId, destination.botId)
+        ? botStore.getSnapshot().personal.scope ?? undefined
+        : undefined;
+      setNewSession(null);
+      const next: typeof routes = [
+        { name: "home" },
+        { name: "bot_chat", nodeId: destination.nodeId, botId: destination.botId, personalScope },
+      ];
+      setOpeningBot({
+        nodeId: destination.nodeId,
+        botId: destination.botId,
+        threadId: targetThreadId,
+        ...(confirmId ? { confirmId } : {}),
+        authorized: baseCurrent,
+        routes: next,
+        expiresAt: Date.now() + 30_000,
+      });
+      store.setState({ routes: next });
+      return;
+    }
+
+    void executeNotificationNavigation(destination, buildNotificationAdapters(baseCurrent));
+  }, [botStore, buildNotificationAdapters, platformAccount, store]);
 
   useEffect(() => {
     if (route.name !== "bot_chat" || !platformPush || !botStore || openingBot) return;
@@ -416,6 +877,7 @@ export function AppNavigator() {
       </View>}
     {openingBot?.routes === routes && <View style={{ flex: 1, justifyContent: "center", alignItems: "center" }}>
       <Text accessibilityLiveRegion="polite" style={{ color: colors.text }}>等待连接并核对原话题…</Text>
+      <ToastHost bottomOffset={insets.bottom + 24} />
     </View>}
     {(route.name === "bot_group_create" || route.name === "bot_group_join") && groupController && route.groupScope === groupScope && (() => {
       const enter = (target: BotGroupTarget) => {
@@ -451,5 +913,6 @@ export function AppNavigator() {
     {route.name === "bot_group_invites" && groupController && route.groupScope === groupScope && !sharedGroupRetired &&
       <BotSharedGroupInvitesScreen groupController={groupController} onClose={back} />}
     </PageTransition>
+    <NotificationBannerHost onPress={handleBannerPress} />
   </View>;
 }

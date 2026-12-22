@@ -191,6 +191,7 @@ const stubs = {
   "../ui/codex/BotAppearancePicker.tsx": "export const BotIdentityFields = 'BotIdentityFields';",
   "../ui/codex/BotAvatar.tsx": "export const BotAvatar = 'BotAvatar';",
   "../ui/codex/bot-ui-helpers.ts": "export const BOT_COMPUTER_EXEC_POLICY_OPTIONS = [], formatBotComputerExecPolicyLabel = String;",
+  "../ui/codex/BotPushSettings.tsx": "export const BotPushSettings = 'BotPushSettings';",
   "../ui/codex/Controls.tsx": "export const CodexSwitch = 'CodexSwitch';",
   "../ui/codex/Sheet.tsx": "export const SheetRow = 'SheetRow';",
   "../ui/codex/icons.tsx": `export const ChevronRightIcon = '', ConnectorsIcon = '', FolderIcon = '', GearIcon = '', LaptopIcon = '',

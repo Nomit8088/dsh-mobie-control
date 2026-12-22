@@ -12,6 +12,7 @@ import { COMPUTER_NAME_LIMIT, computerIcons, computerPresence, computerPresentat
   type ComputerIconKey, type PlatformComputersSnapshot } from "../store/platform-computers.ts";
 import { DEFAULT_PLATFORM_HOST_REMINDER_KINDS, resolvePlatformHostReminders, type PlatformHostPreferencePatch,
   type PlatformReminderKind } from "../store/platform-host-preferences.ts";
+import { DEFAULT_NOTIFICATION_PREFS, hostTargetKey } from "../store/notification-prefs.ts";
 import { ComputerIcon } from "../ui/codex/ComputerIcon.tsx";
 import { RefreshIcon } from "../ui/codex/icons.tsx";
 import { ManagementGroup, ManagementHero, ManagementIconButton, ManagementPage, ManagementRow, ManagementTile } from "../ui/codex/ManagementPage.tsx";
@@ -118,7 +119,11 @@ export function PlatformComputerDetailScreen({ hostId }: { hostId: string }) {
   const navigate = useAppStore(state => state.navigate);
   const showToast = useAppStore(state => state.showToast);
   const { platformAccount: account, platformBusiness: business, platformOverlay: overlay, platformBackground: background, platformPush: push,
-    notificationSettings } = useAppStore(state => state.deps);
+    notificationSettings, notificationPrefs } = useAppStore(state => state.deps);
+  const notifPrefs = useSyncExternalStore(
+    notificationPrefs?.subscribe ?? noComputersSubscription,
+    notificationPrefs?.getSnapshot ?? (() => DEFAULT_NOTIFICATION_PREFS),
+  );
   const backgroundSnapshot = useSyncExternalStore(background?.subscribe ?? noComputersSubscription,
     background?.getSnapshot ?? emptyPlatformBackground);
   const pushStatus = useSyncExternalStore(push?.subscribe ?? noComputersSubscription, push?.getSnapshot ?? unsupportedPlatformPush);
@@ -283,6 +288,10 @@ export function PlatformComputerDetailScreen({ hostId }: { hostId: string }) {
     setEditor(null);
   };
 
+  const hostMuteKey = hostTargetKey(hostId);
+  const hostMuted = notifPrefs.mutedTargets[hostMuteKey]?.muted === true;
+  const hostMuteDisabled = !notificationPrefs || notifPrefs.scope === null;
+
   return <ManagementPage title="电脑设置" onBack={back}>
     <ManagementHero title={title} subtitle={`${row.osVersion} · ${status}`}
       leading={<ManagementTile size={52}><ComputerIcon iconKey={iconKey} size={24} /></ManagementTile>} />
@@ -308,6 +317,11 @@ export function PlatformComputerDetailScreen({ hostId }: { hostId: string }) {
         onPress={() => void openBackgroundSettings()} /> : null}
     </ManagementGroup>
     <ManagementGroup title="通知">
+      <ManagementRow label="本机静音" subtitle="静音期间仍累加未读灰点，不弹窗不响铃" value={
+        <CodexSwitch value={hostMuted} disabled={hostMuteDisabled}
+          accessibilityLabel="电脑本机静音"
+          onValueChange={muted => notificationPrefs?.setTargetMuted(hostMuteKey, muted ? { muted: true } : null)} />
+      } />
       <ManagementRow label="提醒" subtitle={hasReminders && backgroundHost?.preferences.reminders === null
         ? `沿用旧版回合提醒 · ${reminderStatus}` : reminderStatus} value={
         <CodexSwitch value={hasReminders} disabled={savingConnection || !!preferenceBlock}

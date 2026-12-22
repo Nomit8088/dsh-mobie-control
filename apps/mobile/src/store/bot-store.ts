@@ -117,6 +117,7 @@ import {
   isBotMemoryChangeEvents,
   isBotThreadSuggestion,
   isBotTurnSources,
+  makeBotPushEventId,
   type AppBotDirectoryItem,
   type BotAccessRevokedReason,
   type BotAttachmentRef,
@@ -576,6 +577,38 @@ export interface BotStoreSnapshot {
   readonly active: ActiveBotSessionSnapshot | null;
 }
 
+export type BotNotificationSignalEvent =
+  | {
+      readonly action: "signal";
+      readonly eventId: string;
+      readonly nodeId: string;
+      readonly botId: string;
+      readonly threadId: string;
+      readonly kind: "bot/turn-ended" | "bot/confirm-request";
+      readonly confirmId?: string;
+      readonly urgent: boolean;
+      readonly occurredAt: number;
+      readonly expiresAt?: number;
+    }
+  | {
+      readonly action: "revoke";
+      readonly eventId: string;
+      readonly nodeId: string;
+      readonly botId: string;
+      readonly threadId: string;
+      readonly kind: "bot/confirm-request";
+      readonly confirmId: string;
+      readonly occurredAt: number;
+    };
+
+export type BotPushThreadOpenOutcome =
+  | "opened"
+  | "thread-deleted-fallback-main"
+  | "offline-cache"
+  | "offline-unavailable"
+  | "revoked"
+  | "dropped";
+
 export interface BotStoreOptions {
   readonly account: Pick<
     PlatformAccountClient,
@@ -602,6 +635,8 @@ export interface BotStoreOptions {
   readonly heartbeatIntervalMs?: number;
   readonly onBotRevoked?: (event: { nodeId: string; botId: string; reason: BotAccessRevokedReason }) => void;
   readonly onConfirmClosed?: (event: { nodeId: string; botId: string; confirmId: string }) => void;
+  /** Lightweight zero-body real-time signals for foreground banners and unread counters (CET-19). */
+  readonly onNotificationSignal?: (event: BotNotificationSignalEvent) => void;
   /** Stops all native Mac computer stream loopback proxies on teardown, switch, logout, or revocation. */
   readonly stopComputerStreams?: () => void;
   /** Waits before each controlled re-negotiation after a space policy save (at most this many attempts). */
@@ -2892,6 +2927,9 @@ export class BotStore {
           replay.approvals.set(frame.confirmation.confirmId, { seq: frame.seq, confirmation: frame.confirmation });
           return;
         }
+        const alreadyPending = active.pendingConfirmations.some(
+          c => c.confirmation.confirmId === frame.confirmation.confirmId,
+        );
         this.updateActive(a => {
           if (a.pendingConfirmations.some(c => c.confirmation.confirmId === frame.confirmation.confirmId)) {
             return a;
@@ -2905,6 +2943,26 @@ export class BotStore {
             ],
           };
         });
+        if (!alreadyPending) {
+          this.safeEmitNotificationSignal({
+            action: "signal",
+            eventId: this.buildBotNotificationEventId(
+              nodeId,
+              botId,
+              "bot/confirm-request",
+              frame.threadId,
+              frame.confirmation.confirmId,
+            ),
+            nodeId,
+            botId,
+            threadId: frame.threadId,
+            kind: "bot/confirm-request",
+            confirmId: frame.confirmation.confirmId,
+            urgent: true,
+            occurredAt: frame.confirmation.createdAt,
+            expiresAt: frame.confirmation.expiresAt,
+          });
+        }
         return;
       }
 
@@ -2913,6 +2971,22 @@ export class BotStore {
           ...a,
           pendingConfirmations: a.pendingConfirmations.filter(c => c.confirmation.turnId !== frame.turnId || c.confirmation.confirmId !== frame.confirmId),
         }));
+        this.safeEmitNotificationSignal({
+          action: "revoke",
+          eventId: this.buildBotNotificationEventId(
+            nodeId,
+            botId,
+            "bot/confirm-request",
+            frame.threadId,
+            frame.confirmId,
+          ),
+          nodeId,
+          botId,
+          threadId: frame.threadId,
+          kind: "bot/confirm-request",
+          confirmId: frame.confirmId,
+          occurredAt: frame.at,
+        });
         try {
           this.options.onConfirmClosed?.({ nodeId, botId, confirmId: frame.confirmId });
         } catch { /* observer */ }
@@ -2922,6 +2996,30 @@ export class BotStore {
       case "bot/turn/terminal": {
         const currentThreadId = active.activeThreadId ?? active.context?.threadId;
         const isCurrentThread = !currentThreadId || frame.threadId === currentThreadId;
+        const replayForTurn = this.turnReplay?.turnId === frame.turnId ? this.turnReplay : null;
+        const isReplayTerminal =
+          replayForTurn !== null && (replayForTurn.throughSeq === null || frame.seq <= replayForTurn.throughSeq);
+        if (
+          !isReplayTerminal &&
+          (frame.status === "completed" || frame.status === "failed" || frame.status === "incomplete")
+        ) {
+          this.safeEmitNotificationSignal({
+            action: "signal",
+            eventId: this.buildBotNotificationEventId(
+              nodeId,
+              botId,
+              "bot/turn-ended",
+              frame.threadId,
+              frame.turnId,
+            ),
+            nodeId,
+            botId,
+            threadId: frame.threadId,
+            kind: "bot/turn-ended",
+            urgent: false,
+            occurredAt: frame.finishedAt,
+          });
+        }
         let completedTurnId = active.completedTurnId;
         const progress = this.progressFor(frame.turnId);
         if (this.turnReplay?.turnId === frame.turnId) this.turnReplay.approvals.clear();
@@ -6287,6 +6385,109 @@ export class BotStore {
       }));
       return [];
     }
+  }
+
+  private safeEmitNotificationSignal(event: BotNotificationSignalEvent): void {
+    try {
+      this.options.onNotificationSignal?.(event);
+    } catch {
+      // Observer failures must never interrupt Bot state transitions.
+    }
+  }
+
+  private buildBotNotificationEventId(
+    nodeId: string,
+    botId: string,
+    kind: "bot/turn-ended" | "bot/confirm-request",
+    threadId: string,
+    refId: string,
+  ): string {
+    const accountId = this.owner?.accountId ?? "";
+    const stableKey = accountId ? `${botId}:${accountId}:${refId}` : `${botId}:${refId}`;
+    try {
+      return makeBotPushEventId(nodeId, botId, kind, threadId, stableKey, this.sha256Hex);
+    } catch {
+      return `bot-ws:${nodeId}:${botId}:${kind}:${threadId}:${stableKey}`;
+    }
+  }
+
+  private hasOfflineCacheForActive(active: ActiveBotSessionSnapshot | null): boolean {
+    if (!active || active.revokedReason || active.connectionState === "revoked") return false;
+    if (active.offlineReadOnly && active.messages.length > 0) return true;
+    const dirEntry = this.snapshot.bots.find(b => b.nodeId === active.nodeId && b.bot.botId === active.botId);
+    const cached = this.options.cache.getActiveHistory(active.nodeId, active.botId, dirEntry?.grantEpoch);
+    return Boolean(cached && cached.messages.length > 0);
+  }
+
+  /**
+   * Opens a push-targeted Bot topic and reports exact D3 fallback outcomes:
+   *  - `"opened"`: target topic exists and loaded online;
+   *  - `"thread-deleted-fallback-main"`: target topic no longer exists, fell back to main topic;
+   *  - `"offline-cache"`: node unreachable, encrypted read-only cache available;
+   *  - `"offline-unavailable"`: node unreachable and no cache available;
+   *  - `"revoked"`: Bot access revoked;
+   *  - `"dropped"`: caller no longer current/foreground.
+   */
+  async openPushThreadWithOutcome(threadId: string, isCurrent: () => boolean): Promise<BotPushThreadOpenOutcome> {
+    if (!this.foreground || !isCurrent()) return "dropped";
+    const active = this.snapshot.active;
+    if (!active) return "dropped";
+    if (active.revokedReason || active.connectionState === "revoked") return "revoked";
+    if (isBotCoordTopicId(threadId)) return "dropped";
+
+    const conn = this.connection;
+    if (!conn || active.offlineReadOnly || active.connectionState === "offline" || active.connectionState === "error") {
+      return this.hasOfflineCacheForActive(active) ? "offline-cache" : "offline-unavailable";
+    }
+
+    if (!conn.context.negotiatedCaps.includes(BOT_CAP_THREADS)) {
+      const ok = await this.refreshRecoveryHistory(conn);
+      if (!this.foreground || !isCurrent()) {
+        return this.snapshot.active?.revokedReason || this.snapshot.active?.connectionState === "revoked"
+          ? "revoked"
+          : "dropped";
+      }
+      if (this.snapshot.active?.revokedReason || this.snapshot.active?.connectionState === "revoked") return "revoked";
+      if (!ok || !this.isCurrentAuthorizedConnection(conn)) {
+        return this.hasOfflineCacheForActive(this.snapshot.active) ? "offline-cache" : "offline-unavailable";
+      }
+      return threadId === conn.context.threadId ? "opened" : "thread-deleted-fallback-main";
+    }
+
+    const current = () => this.foreground && isCurrent() && this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn);
+    const before = this.currentThreadId(conn);
+    const threads = await this.refreshThreads();
+    if (!current() || before !== this.currentThreadId(conn)) {
+      if (this.snapshot.active?.revokedReason || this.snapshot.active?.connectionState === "revoked") return "revoked";
+      if (!this.foreground || !isCurrent()) return "dropped";
+      return this.hasOfflineCacheForActive(this.snapshot.active) ? "offline-cache" : "offline-unavailable";
+    }
+    if (this.snapshot.active?.threadsError) {
+      return this.hasOfflineCacheForActive(this.snapshot.active) ? "offline-cache" : "offline-unavailable";
+    }
+
+    const targetExists = threads.some(t => t.threadId === threadId);
+    const resolvedThreadId = targetExists
+      ? threadId
+      : (threads.find(t => t.isMain)?.threadId ?? conn.context.threadId);
+    const switched = await (before === resolvedThreadId
+      ? this.refreshRecoveryHistory(conn)
+      : this.selectThread(resolvedThreadId));
+    if (!current() || this.currentThreadId(conn) !== resolvedThreadId) {
+      if (this.snapshot.active?.revokedReason || this.snapshot.active?.connectionState === "revoked") return "revoked";
+      if (!this.foreground || !isCurrent()) return "dropped";
+      return this.hasOfflineCacheForActive(this.snapshot.active) ? "offline-cache" : "offline-unavailable";
+    }
+    if (!switched) {
+      return this.hasOfflineCacheForActive(this.snapshot.active) ? "offline-cache" : "offline-unavailable";
+    }
+    await this.coord.refresh();
+    if (!current() || this.currentThreadId(conn) !== resolvedThreadId) {
+      return this.snapshot.active?.revokedReason || this.snapshot.active?.connectionState === "revoked"
+        ? "revoked"
+        : "dropped";
+    }
+    return targetExists ? "opened" : "thread-deleted-fallback-main";
   }
 
   async refreshPushThread(threadId: string, isCurrent: () => boolean): Promise<boolean> {

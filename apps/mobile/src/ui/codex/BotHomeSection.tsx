@@ -2,6 +2,7 @@ import { Fragment, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { BOT_PERSONAL_DEFAULT_AVATAR, type AppBotDirectoryItem, type BotCapabilityPack, type BotPersonalItem } from "@dsh-mobile/protocol";
 import { botAppearancePreference, botPrefKey, DEFAULT_BOT_HOME_PREFS, type BotHomePrefsState, type BotHomePrefsStore } from "../../store/bot-home-prefs.ts";
+import { botTargetKey, type MutedTargetRule, type UnreadEntry } from "../../store/notification-prefs.ts";
 import { folderNameErrorLabel, projectBotFolders } from "../../store/bot-folders.ts";
 import { resolveBotAppearance, type BotAppearance } from "../../theme/bot-appearance.ts";
 import { canCreatePersonalBot, type BotMessagePreview, type BotStore, type BotStoreSnapshot } from "../../store/bot-store.ts";
@@ -244,6 +245,8 @@ export interface BotHomeSectionProps {
   compact?: boolean;
   /** Group chats for the 「群聊」 section and pinned group tiles; omitted when groups are unavailable. */
   groups?: BotGroupsSnapshot;
+  unread?: Readonly<Record<string, UnreadEntry>> | undefined;
+  mutedTargets?: Readonly<Record<string, MutedTargetRule>> | undefined;
   onOpenGroup?: (target: BotGroupTarget) => void;
 }
 
@@ -272,6 +275,8 @@ export function BotHomeSection({
   searchQuery = "",
   compact = false,
   groups,
+  unread,
+  mutedTargets,
   onOpenGroup,
 }: BotHomeSectionProps) {
   const colors = useCodexColors();
@@ -396,6 +401,11 @@ export function BotHomeSection({
     const timeText = formatCompactTime(row.lastMessageAt);
     const subtitle = botRowPreviewSubtitle(row);
     const isMuted = row.status === "offline" || row.personalState === "deleting";
+    const targetKey = botTargetKey(row.nodeId, row.botId);
+    const unreadCount = unread?.[targetKey]?.count ?? 0;
+    const isNotificationMuted = mutedTargets?.[targetKey]?.muted === true;
+    const unreadLabel = unreadCount > 99 ? "99+" : String(unreadCount);
+    const unreadA11y = unreadCount > 0 ? `，${unreadCount} 条未读${isNotificationMuted ? "（已静音）" : ""}` : "";
     const statusBadge =
       row.personalState && row.personalState !== "ready"
         ? {
@@ -412,7 +422,7 @@ export function BotHomeSection({
       <Pressable
         key={row.key}
         accessibilityRole="button"
-        accessibilityLabel={`${row.displayName}，${subtitle}`}
+        accessibilityLabel={`${row.displayName}，${subtitle}${unreadA11y}`}
         accessibilityHint="点按打开对话，长按打开 Bot 操作菜单"
         accessibilityActions={[{ name: "longpress", label: "打开 Bot 操作菜单" }]}
         onAccessibilityAction={event => {
@@ -439,6 +449,15 @@ export function BotHomeSection({
             </Text>
             {statusBadge ? <Badge label={statusBadge.label} tone={statusBadge.tone} /> : null}
             {timeText ? <Text style={text(fonts.tiny, { color: colors.textTertiary })}>{timeText}</Text> : null}
+            {unreadCount > 0 ? (
+              <View style={[styles.unreadBadge, isNotificationMuted
+                ? { backgroundColor: colors.bgPill, borderWidth: 1, borderColor: colors.borderStrong }
+                : { backgroundColor: colors.danger }]}>
+                <Text style={text(fonts.micro, { color: isNotificationMuted ? colors.textTertiary : colors.invert, weight: "700" })}>
+                  {unreadLabel}
+                </Text>
+              </View>
+            ) : null}
           </View>
           <Text numberOfLines={1} ellipsizeMode="tail" style={text(fonts.small, { color: colors.textSecondary })}>
             {subtitle}
@@ -453,11 +472,16 @@ export function BotHomeSection({
       return <BotGroupPinnedTile key={item.key} entry={item.entry} compact={compact} onOpen={openGroup} onMenu={setGroupMenu} />;
     }
     const row = item.row;
+    const targetKey = botTargetKey(row.nodeId, row.botId);
+    const unreadCount = unread?.[targetKey]?.count ?? 0;
+    const isNotificationMuted = mutedTargets?.[targetKey]?.muted === true;
+    const unreadLabel = unreadCount > 99 ? "99+" : String(unreadCount);
+    const unreadA11y = unreadCount > 0 ? `，${unreadCount} 条未读${isNotificationMuted ? "（已静音）" : ""}` : "";
     return (
       <Pressable
         key={row.key}
         accessibilityRole="button"
-        accessibilityLabel={`置顶 Bot ${row.displayName}`}
+        accessibilityLabel={`置顶 Bot ${row.displayName}${unreadA11y}`}
         accessibilityHint="点按打开对话，长按打开 Bot 操作菜单"
         accessibilityActions={[{ name: "longpress", label: "打开 Bot 操作菜单" }]}
         onAccessibilityAction={event => {
@@ -474,8 +498,19 @@ export function BotHomeSection({
           },
         ]}
       >
-        <BotAvatar avatar={row.avatar} accessory={row.accessory} name={row.displayName} size={compact ? 36 : 74} pinBadge
-          motion={row.key === livelyRowKey ? { idle: true } : undefined} />
+        <View style={{ position: "relative" }}>
+          <BotAvatar avatar={row.avatar} accessory={row.accessory} name={row.displayName} size={compact ? 36 : 74} pinBadge
+            motion={row.key === livelyRowKey ? { idle: true } : undefined} />
+          {unreadCount > 0 ? (
+            <View style={[styles.unreadBadge, styles.pinnedUnread, isNotificationMuted
+              ? { backgroundColor: colors.bgPill, borderWidth: 1, borderColor: colors.borderStrong }
+              : { backgroundColor: colors.danger }]}>
+              <Text style={text(fonts.micro, { color: isNotificationMuted ? colors.textTertiary : colors.invert, weight: "700" })}>
+                {unreadLabel}
+              </Text>
+            </View>
+          ) : null}
+        </View>
         <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600", maxWidth: compact ? 120 : 92,
           textAlign: compact ? "left" : "center" })}>
           {row.displayName}
@@ -800,6 +835,20 @@ const styles = StyleSheet.create({
     gap: metrics.space.sm,
     paddingVertical: metrics.space.xs,
     borderRadius: metrics.radius.card,
+  },
+  unreadBadge: {
+    minWidth: 18,
+    height: 18,
+    borderRadius: 9,
+    paddingHorizontal: 5,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
+  pinnedUnread: {
+    position: "absolute",
+    top: -2,
+    right: -4,
   },
   noticePad: {
     paddingHorizontal: metrics.space.lg,

@@ -33,6 +33,8 @@ import type { PlatformComputers } from "./platform-computers.ts";
 import type { WorkbenchAvailability } from "./workbench-availability.ts";
 import type { PlatformBackground } from "./platform-background.ts";
 import type { NotificationSettings } from "../native/notification-settings.ts";
+import type { NotificationPrefsStore } from "./notification-prefs.ts";
+import type { NotificationCenter } from "./notification-center.ts";
 
 export interface OfflineAssistantTurn {
   entryId: string;
@@ -61,6 +63,10 @@ export interface AppDependencies {
   platformPush?: PlatformPush;
   /** Shared zero-content notification deduplicator across workbench and Bot task channels. */
   pendingNotificationDedup?: PendingNotificationDeduplicator;
+  /** Account-isolated notification privacy, DND, mute, and local unread ledger (CET-19). */
+  notificationPrefs?: NotificationPrefsStore;
+  /** Unified foreground banner, dedup, suppression, and unread coordinator (CET-19). */
+  notificationCenter?: NotificationCenter;
   /** Keystore-encrypted isolated offline text cache for remote Bots (`/bot/v1`). */
   botCache?: BotCache;
   /** Independent remote Bot directory & `/bot/v1` conversation store. */

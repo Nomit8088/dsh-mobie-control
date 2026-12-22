@@ -68,9 +68,21 @@ import { PlatformRecentSessions } from "./store/platform-recent.ts";
 import { stopAllNativeDevPreviews } from "./dev-preview/native.ts";
 import { stopAllNativeBotComputerStreams } from "./computer/native.ts";
 import { PlatformOfflineOutbox } from "./store/platform-outbox.ts";
-import { allowsCachedHost, computerPresence, PlatformComputers } from "./store/platform-computers.ts";
+import { allowsCachedHost, computerPresence, computerPresentation, PlatformComputers } from "./store/platform-computers.ts";
 import { PlatformBackground } from "./store/platform-background.ts";
 import { PlatformPush } from "./store/platform-push.ts";
+import {
+  botTargetKey,
+  createNotificationPrefsStore,
+  evaluateDndDecision,
+  hostTargetKey,
+  type NotificationPrefsStore,
+} from "./store/notification-prefs.ts";
+import {
+  createNotificationCenter,
+  formatDesensitizedNotification,
+  type NotificationCenter,
+} from "./store/notification-center.ts";
 import { BotCache } from "./store/bot-cache.ts";
 import { BotTaskSnapshotCache } from "./store/bot-task-cache.ts";
 import { TaskFileByteCache } from "./store/bot-task-files.ts";
@@ -146,6 +158,8 @@ export async function createAppDependencies(): Promise<AppDependencies> {
   let workbenchAvailability: WorkbenchAvailability | undefined;
   let platformBackground: PlatformBackground | undefined;
   let platformPush: PlatformPush | undefined;
+  let notificationPrefs: NotificationPrefsStore | undefined;
+  let notificationCenter: NotificationCenter | undefined;
   let botCache: BotCache | undefined;
   let botStore: BotStore | undefined;
   let botAccountLibrary: BotAccountLibraryStore | undefined;
@@ -162,6 +176,10 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       const platformTransport = await createNativePlatformTransport({ origin: platformOrigin, bootId: platformBootId });
       update = createNativeUpdateBridge(platformOrigin);
       const platformStorage = createNativePlatformStore();
+      const localNotificationPrefs = createNotificationPrefsStore(platformStorage);
+      const localNotificationCenter = createNotificationCenter({ prefs: localNotificationPrefs });
+      notificationPrefs = localNotificationPrefs;
+      notificationCenter = localNotificationCenter;
       const recent = new PlatformRecentSessions(platformStorage);
       const outbox = new PlatformOfflineOutbox(platformStorage);
       const localBotCache = new BotCache(platformStorage);
@@ -182,6 +200,8 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         onInvalidated: event => {
           if (!event.bindingOnly) {
             pendingNotificationDedup.clearAll();
+            localNotificationPrefs.clearScope();
+            localNotificationCenter.clearAll();
             notifications.setLogin(null);
             nativeLoginKey = null;
             platformPush?.invalidate();
@@ -199,6 +219,8 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         },
         onLoginRetired: async () => {
           pendingNotificationDedup.clearAll();
+          localNotificationPrefs.clearScope();
+          localNotificationCenter.clearAll();
           if (platformPush?.invalidate() === false) throw new Error("Local push retirement failed");
           await recent.retireLogin();
           await outbox.retireLogin();
@@ -222,6 +244,25 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       await outbox.init(platformClient.getAuthorizedSession());
       await localBotCache.init(platformClient.getAuthorizedSession());
       await localBotTaskCache.init(platformClient.getAuthorizedSession());
+      const syncNotificationScope = () => {
+        const session = platformClient.getAuthorizedSession();
+        if (!session) {
+          localNotificationPrefs.clearScope();
+          localNotificationCenter.clearAll();
+          return;
+        }
+        const existing = localNotificationPrefs.getSnapshot().scope;
+        if (existing && (existing.platformOrigin !== session.platformOrigin || existing.accountId !== session.accountId)) {
+          localNotificationCenter.clearAll();
+        }
+        void localNotificationPrefs.setScope({
+          platformOrigin: session.platformOrigin,
+          accountId: session.accountId,
+        });
+      };
+      syncNotificationScope();
+      let resolveHostTitle = (_hostId: string) => "电脑";
+      let resolveBotTitle = (_nodeId: string, _botId: string) => "Bot";
       platformOutbox = outbox;
       botCache = localBotCache;
       const localBotStore = new BotStore({
@@ -235,7 +276,46 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         personalStorage: platformStorage,
         appearanceStorage: settingsStore,
         stopComputerStreams: () => { void stopAllNativeBotComputerStreams(); },
+        onNotificationSignal: (event) => {
+          const targetKey = botTargetKey(event.nodeId, event.botId);
+          if (event.action === "revoke") {
+            localNotificationCenter.revoke(event.eventId, targetKey);
+            return;
+          }
+          const destination = event.kind === "bot/confirm-request" && event.confirmId
+            ? {
+                kind: "bot-confirm" as const,
+                nodeId: event.nodeId,
+                botId: event.botId,
+                confirmId: event.confirmId,
+                threadId: event.threadId,
+              }
+            : {
+                kind: "bot-chat" as const,
+                nodeId: event.nodeId,
+                botId: event.botId,
+                threadId: event.threadId,
+              };
+          localNotificationCenter.ingest({
+            eventId: event.eventId,
+            domain: "bot",
+            kind: event.kind,
+            targetKey,
+            sourceLabel: resolveBotTitle(event.nodeId, event.botId),
+            urgent: event.urgent,
+            occurredAt: event.occurredAt,
+            ...(event.expiresAt !== undefined ? { expiresAt: event.expiresAt } : {}),
+            destination,
+          });
+        },
       });
+      resolveBotTitle = (nodeId, botId) => {
+        const snap = localBotStore.getSnapshot();
+        const personal = snap.personal.directory?.bots.find(b => b.nodeId === nodeId && b.botId === botId);
+        const live = snap.bots.find(b => b.nodeId === nodeId && b.bot.botId === botId);
+        const cached = snap.cachedBots.find(b => b.nodeId === nodeId && b.botId === botId);
+        return personal?.displayName ?? live?.bot.displayName ?? cached?.displayName ?? "Bot";
+      };
       localBotStore.syncSession();
       botStore = localBotStore;
       const accountLibrary = new BotAccountLibraryStore({
@@ -249,6 +329,58 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       const computers = new PlatformComputers({ account: platformClient, storage: platformStorage,
         onListVerified: allowed => platformBusiness?.reconcileHosts(allowed) });
       computers.syncSession();
+      resolveHostTitle = (hostId) => {
+        const title = computerPresentation(computers.getSnapshot(), hostId).title;
+        return title === hostId && hostId.startsWith("h_") ? "电脑" : title;
+      };
+      const pruneRevokedNotificationTargets = () => {
+        const session = platformClient.getAuthorizedSession();
+        const prefsSnap = localNotificationPrefs.getSnapshot();
+        if (!session || !prefsSnap.loaded) return;
+        const compSnap = computers.getSnapshot();
+        const botSnap = localBotStore.getSnapshot();
+        const hostListVerified = compSnap.rows !== null && !compSnap.failure;
+        const botListVerified = botSnap.directoryStatus === "ready" && !botSnap.directoryError;
+        if (!hostListVerified && !botListVerified) return;
+        const allowedHosts = new Set<string>();
+        if (hostListVerified && compSnap.rows) {
+          for (const row of compSnap.rows) {
+            if (allowsCachedHost(row, session.accountId) && !compSnap.denied.has(row.hostId)) {
+              allowedHosts.add(hostTargetKey(row.hostId));
+            }
+          }
+        }
+        const allowedBots = new Set<string>();
+        if (botListVerified) {
+          for (const item of botSnap.bots) {
+            allowedBots.add(botTargetKey(item.nodeId, item.bot.botId));
+          }
+          for (const item of botSnap.personal.directory?.bots ?? []) {
+            if (item.state !== "deleted") allowedBots.add(botTargetKey(item.nodeId, item.botId));
+          }
+        }
+        const allKeys = new Set<string>([
+          ...Object.keys(prefsSnap.mutedTargets),
+          ...Object.keys(prefsSnap.unread),
+        ]);
+        const kept: string[] = [];
+        for (const key of allKeys) {
+          if (key.startsWith("host:")) {
+            if (!hostListVerified || allowedHosts.has(key)) kept.push(key);
+          } else if (key.startsWith("bot:")) {
+            if (!botListVerified || allowedBots.has(key)) kept.push(key);
+          } else {
+            // Group directory pruning lands in Stage 2.
+            kept.push(key);
+          }
+        }
+        if (kept.length !== allKeys.size) {
+          localNotificationPrefs.pruneTargets(kept);
+        }
+      };
+      computers.subscribe(pruneRevokedNotificationTargets);
+      localBotStore.subscribe(pruneRevokedNotificationTargets);
+      localNotificationPrefs.subscribe(pruneRevokedNotificationTargets);
       const loadRecentDisplay = () => computers.loadPreferences(recent.getSnapshot().hosts.map(row => row.hostId));
       loadRecentDisplay();
       recent.subscribe(loadRecentDisplay);
@@ -278,6 +410,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         localBotStore.syncSession();
         recent.setSession(platformClient.getAuthorizedSession());
         outbox.setSession(platformClient.getAuthorizedSession());
+        syncNotificationScope();
         syncNativeLogin();
         platformBackground?.schedule();
       });
@@ -302,6 +435,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         }).notify,
         onPendingReminderClosed: (hostId, reminderId, meta) => {
           if (isPushEventId(reminderId)) platformPush?.retireEvent(hostId, reminderId);
+          localNotificationCenter.revoke(reminderId, hostTargetKey(hostId));
           if (meta?.sessionId && meta?.interactionKey) {
             pendingNotificationDedup.markClosed({
               hostId,
@@ -309,6 +443,63 @@ export async function createAppDependencies(): Promise<AppDependencies> {
               interactionKey: meta.interactionKey,
             });
           }
+        },
+        resolveNotificationPresentation: (input) => {
+          const centerSnap = localNotificationCenter.getSnapshot();
+          const prefsSnap = localNotificationPrefs.getSnapshot();
+          const targetKey = hostTargetKey(input.hostId);
+          const urgent = input.kind === "approval" || input.kind === "question";
+          const sameSurface =
+            centerSnap.appForeground
+            && centerSnap.activeSurface.kind === "dsh"
+            && centerSnap.activeSurface.hostId === input.hostId
+            && centerSnap.activeSurface.sessionId === input.sessionId;
+          const dnd = evaluateDndDecision(prefsSnap, targetKey, { urgent });
+          if (centerSnap.appForeground || dnd.muted || sameSurface) {
+            return { suppressSystemAlert: true };
+          }
+          const formatted = formatDesensitizedNotification(
+            prefsSnap.privacyMode,
+            resolveHostTitle(input.hostId),
+            input.kind,
+          );
+          return {
+            suppressSystemAlert: false,
+            title: formatted.title,
+            body: formatted.body,
+            conceal: formatted.conceal,
+          };
+        },
+        onNotificationSignal: (event) => {
+          const targetKey = hostTargetKey(event.hostId);
+          if (event.action === "revoke") {
+            localNotificationCenter.revoke(event.eventId, targetKey);
+            return;
+          }
+          const destination = (event.kind === "approval" || event.kind === "question") && event.pendingId
+            ? {
+                kind: "dsh-pending" as const,
+                hostId: event.hostId,
+                sessionId: event.sessionId,
+                pendingId: event.pendingId,
+                pendingKind: event.kind,
+              }
+            : {
+                kind: "dsh-session" as const,
+                hostId: event.hostId,
+                sessionId: event.sessionId,
+              };
+          localNotificationCenter.ingest({
+            eventId: event.eventId,
+            domain: "dsh",
+            kind: event.kind,
+            targetKey,
+            sourceLabel: resolveHostTitle(event.hostId),
+            urgent: event.kind === "approval" || event.kind === "question",
+            occurredAt: event.occurredAt,
+            ...(event.expiresAt !== undefined ? { expiresAt: event.expiresAt } : {}),
+            destination,
+          });
         },
         onHostAccessChecked: result => computers.noteHostAccess(result),
         createDownloadSink: createTempDownloadSink,
@@ -432,6 +623,8 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       platformAccount = undefined;
       platformBusiness = undefined;
       platformOverlay = undefined;
+      notificationPrefs = undefined;
+      notificationCenter = undefined;
       botCache = undefined;
       botStore = undefined;
       botAccountLibrary = undefined;
@@ -514,6 +707,8 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     ...(platformBackground ? { platformBackground } : {}),
     ...(platformPush ? { platformPush } : {}),
     pendingNotificationDedup,
+    ...(notificationPrefs ? { notificationPrefs } : {}),
+    ...(notificationCenter ? { notificationCenter } : {}),
     ...(botCache ? { botCache } : {}),
     ...(botStore ? { botStore } : {}),
     ...(botAccountLibrary ? { botAccountLibrary } : {}),

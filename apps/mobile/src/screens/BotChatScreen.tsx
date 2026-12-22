@@ -102,6 +102,7 @@ import { BotConfirmationCard } from "../ui/codex/BotConfirmationCard.tsx";
 import { BotCoordCard } from "../ui/codex/BotCoordCard.tsx";
 import { BotCoordTopics } from "../ui/codex/BotCoordTopics.tsx";
 import { BotTaskPushSettings } from "../ui/codex/BotTaskPushSettings.tsx";
+import { BotPushSettings } from "../ui/codex/BotPushSettings.tsx";
 import { BotMemoryCapsule } from "../ui/codex/BotMemoryCapsule.tsx";
 import { BotReplySources } from "../ui/codex/BotReplySources.tsx";
 import { BotSchedulesSheet } from "../ui/codex/BotSchedulesSheet.tsx";
@@ -2904,6 +2905,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
                   {hasDeviceSettings ? <SettingsRow icon={ConnectorsIcon} title="应用与设备" onPress={() => setFallbackDetailsPage("devices")} /> : null}
                 </SettingsGroup>
               ) : null}
+              <BotPushSettings nodeId={nodeId} botId={botId} />
               <BotTaskPushSettings />
               <SettingsGroup title="通用">
                 {workbenchToggle ? <SettingsRow icon={LaptopIcon} title="在工作台显示" toggle={workbenchToggle} onPress={workbenchToggle.onToggle} /> : null}
