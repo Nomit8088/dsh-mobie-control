@@ -9,7 +9,13 @@
  *  - TLS peer SPKI pin mismatch aborts before any frame/identity byte is written;
  *  - the Ed25519 private key never crosses into JS; only signatures/public keys do.
  */
-import { assertBotPublicWssRoute, assertBotTailnetRoute, assertBusinessRoute, assertTailnetRequestUrl } from "./business-route.ts";
+import {
+  assertAppEventsWssRoute,
+  assertBotPublicWssRoute,
+  assertBotTailnetRoute,
+  assertBusinessRoute,
+  assertTailnetRequestUrl,
+} from "./business-route.ts";
 import { PermissionsAndroid, Platform } from "react-native";
 import type { DeviceCrypto, DeviceIdentity } from "../contracts/crypto.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
@@ -385,7 +391,9 @@ export function createNativePublicWssTransport(): PublicWssTransport {
       options: PublicWssOpenOptions,
       handlers: PublicWssSocketHandlers,
     ): PublicWssSocket {
-      const canonicalUrl = assertBotPublicWssRoute(url);
+      const canonicalUrl = options.platformOrigin !== undefined
+        ? assertAppEventsWssRoute(url, options.platformOrigin)
+        : assertBotPublicWssRoute(url);
       if (
         typeof nativeModule.publicWssOpen !== "function" ||
         typeof nativeModule.publicWssSend !== "function" ||

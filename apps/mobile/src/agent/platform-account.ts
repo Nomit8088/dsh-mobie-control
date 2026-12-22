@@ -81,6 +81,12 @@ import {
   utf8,
   verifyPlatformSigned,
   verifyPlatformTimeResponse,
+  APP_EVENTS_CAPABILITY,
+  APP_EVENTS_CAPABILITY_HEADER,
+  APP_EVENT_STREAM_HELLO,
+  APP_EVENT_STREAM_PATH,
+  type AppEventAuthFrame,
+  type AppEventClientState,
   PLATFORM_APP_PUSH_CHANNEL_PATH,
   PLATFORM_APP_PUSH_PREFERENCES_PATH,
   PLATFORM_APP_PUSH_RESOLVE_PATH,
@@ -1626,6 +1632,117 @@ export class PlatformAccountClient {
     if (response.value.status !== 200) return statusFailure(response.value.status, response.value.body);
     const value = parsePushCapabilities(safeJson(response.value.body));
     return value ? ok(value) : fail("invalid-response", false);
+  }
+
+  /**
+   * Probe whether the configured Gateway supports the unified `app-events/v1` stream.
+   * Legacy Gateways ignore the header or reply 404/405/501 and downgrade silently to `ok(false)`.
+   */
+  async getAppEventsCapabilities(signal?: AbortSignal): Promise<PlatformAccountResult<boolean>> {
+    const response = await this.send({
+      path: PLATFORM_PUSH_CAPABILITIES_PATH,
+      method: "GET",
+      headers: { [APP_EVENTS_CAPABILITY_HEADER]: APP_EVENTS_CAPABILITY },
+      generation: this.generation,
+      signal,
+    });
+    if (!response.ok) return response;
+    if (response.value.status === 404 || response.value.status === 405 || response.value.status === 501) {
+      return ok(false);
+    }
+    if (response.value.status !== 200) return statusFailure(response.value.status, response.value.body);
+    const value = parsePushCapabilities(safeJson(response.value.body));
+    return ok(value?.appEvents?.includes(APP_EVENTS_CAPABILITY) === true);
+  }
+
+  /**
+   * Build and Ed25519-sign a first-frame `event/auth` payload bound to a single-use
+   * platform challenge for `/api/v1/app/events` (no URL query tokens).
+   */
+  async createAppEventAuthFrame(input: {
+    registrationId: string;
+    afterSeq?: number;
+    clientState?: AppEventClientState;
+    signal?: AbortSignal;
+  }): Promise<PlatformAccountResult<{ generation: PlatformTransportGeneration; frame: AppEventAuthFrame }>> {
+    const generation = this.generation;
+    const access = await this.ensureAccess();
+    if (!access.ok) return access;
+    const session = access.value;
+    if (
+      input.signal?.aborted ||
+      !platformGenerationMatches(generation, this.generation) ||
+      this.getAuthorizedSession()?.loginSessionId !== session.loginSessionId
+    ) {
+      return fail("stale-generation", true);
+    }
+    const bodyDigest = toHex(await this.digest(utf8(platformCanonicalJson(APP_EVENT_STREAM_HELLO))));
+    const challengeRes = await this.send({
+      path: PLATFORM_CHALLENGE_PATH,
+      method: "POST",
+      body: platformCanonicalJson({
+        path: APP_EVENT_STREAM_PATH,
+        bodyDigest,
+        deviceId: session.deviceId,
+        publicKey: null,
+        hostId: null,
+        registrationId: input.registrationId,
+      }),
+      credential: { scheme: "bearer", token: session.accessToken },
+      generation,
+      signal: input.signal,
+    });
+    if (!challengeRes.ok) return challengeRes;
+    if (challengeRes.value.status < 200 || challengeRes.value.status >= 300) {
+      return statusFailure(challengeRes.value.status, challengeRes.value.body);
+    }
+    const challenge = parsePlatformChallenge(safeJson(challengeRes.value.body));
+    if (
+      challenge === null ||
+      challenge.loginSessionId !== session.loginSessionId ||
+      challenge.purpose !== "app-register" ||
+      challenge.origin !== this.origin ||
+      challenge.issuer !== session.deviceId ||
+      challenge.path !== APP_EVENT_STREAM_PATH ||
+      challenge.method !== "GET" ||
+      challenge.bodyDigest !== bodyDigest ||
+      (this.expectedPlatformId !== null && (challenge.audience.kind !== "platform" || challenge.audience.platformId !== this.expectedPlatformId))
+    ) {
+      return fail("invalid-response", false);
+    }
+    const fingerprint = this.fingerprint ?? session.deviceKeyFingerprint;
+    const unsigned = {
+      schemaVersion: 1 as const,
+      purpose: "app-proof" as const,
+      issuer: session.deviceId,
+      audience: challenge.audience,
+      kid: fingerprint,
+      payload: { schemaVersion: 1 as const, challenge, keyFingerprint: fingerprint },
+    };
+    let signature: string;
+    try {
+      signature = await this.crypto.signText(fromUtf8(platformSigningBytes(unsigned)));
+    } catch {
+      return fail("storage", true);
+    }
+    if (
+      input.signal?.aborted ||
+      !platformGenerationMatches(generation, this.generation) ||
+      this.getAuthorizedSession()?.loginSessionId !== session.loginSessionId
+    ) {
+      return fail("stale-generation", true);
+    }
+    const frame: AppEventAuthFrame = {
+      t: "event/auth",
+      schemaVersion: 1,
+      deviceId: session.deviceId,
+      registrationId: input.registrationId,
+      loginToken: session.accessToken,
+      proof: { ...unsigned, signature },
+      ...(input.afterSeq !== undefined ? { afterSeq: input.afterSeq } : {}),
+      ...(input.clientState !== undefined ? { clientState: input.clientState } : {}),
+    };
+    return ok({ generation, frame });
   }
 
   async listPushWebhooks(signal?: AbortSignal): Promise<PlatformAccountResult<WebhookListResponse>> {

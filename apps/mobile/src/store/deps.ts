@@ -35,6 +35,7 @@ import type { PlatformBackground } from "./platform-background.ts";
 import type { NotificationSettings } from "../native/notification-settings.ts";
 import type { NotificationPrefsStore } from "./notification-prefs.ts";
 import type { NotificationCenter } from "./notification-center.ts";
+import type { AppEventStream } from "../transport/app-event-stream.ts";
 
 export interface OfflineAssistantTurn {
   entryId: string;
@@ -67,6 +68,8 @@ export interface AppDependencies {
   notificationPrefs?: NotificationPrefsStore;
   /** Unified foreground banner, dedup, suppression, and unread coordinator (CET-19). */
   notificationCenter?: NotificationCenter;
+  /** Unified Gateway lightweight event stream (`app-events/v1`, CET-20). */
+  appEventStream?: AppEventStream;
   /** Keystore-encrypted isolated offline text cache for remote Bots (`/bot/v1`). */
   botCache?: BotCache;
   /** Independent remote Bot directory & `/bot/v1` conversation store. */

@@ -97,6 +97,7 @@ import { createPlatformNotificationTaps } from "./native/platform-notification-t
 import { createPlatformBackgroundService } from "./native/platform-background-service.ts";
 import { observeDefaultNetwork } from "./native/default-network.ts";
 import { createNotificationSettings } from "./native/notification-settings.ts";
+import { AppEventStream } from "./transport/app-event-stream.ts";
 import { resolveAppVersion } from "./version.ts";
 
 export const APP_PLATFORM = "android";
@@ -161,6 +162,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
   let platformPush: PlatformPush | undefined;
   let notificationPrefs: NotificationPrefsStore | undefined;
   let notificationCenter: NotificationCenter | undefined;
+  let appEventStream: AppEventStream | undefined;
   let botCache: BotCache | undefined;
   let botStore: BotStore | undefined;
   let botAccountLibrary: BotAccountLibraryStore | undefined;
@@ -180,8 +182,12 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       const localNotificationPrefs = createNotificationPrefsStore(platformStorage);
       const localNotificationCenter = createNotificationCenter({
         prefs: localNotificationPrefs,
-        claimEventId: (eventId, targetKey) =>
-          targetKey && platformPush ? platformPush.claimOnlineEvent(targetKey, eventId) : true,
+        claimEventId: (eventId, targetKey) => {
+          if (!targetKey || !platformPush) return true;
+          // Native CetusPushPolicy validates DSH host targets as bare `h_<hex>`, not `host:h_<hex>`.
+          const nativeTargetKey = targetKey.startsWith("host:") ? targetKey.slice(5) : targetKey;
+          return platformPush.claimOnlineEvent(nativeTargetKey, eventId);
+        },
       });
       notificationPrefs = localNotificationPrefs;
       notificationCenter = localNotificationCenter;
@@ -207,6 +213,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
             pendingNotificationDedup.clearAll();
             localNotificationPrefs.clearScope();
             localNotificationCenter.clearAll();
+            appEventStream?.invalidate();
             notifications.setLogin(null);
             nativeLoginKey = null;
             platformPush?.invalidate();
@@ -226,6 +233,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
           pendingNotificationDedup.clearAll();
           localNotificationPrefs.clearScope();
           localNotificationCenter.clearAll();
+          appEventStream?.invalidate();
           if (platformPush?.invalidate() === false) throw new Error("Local push retirement failed");
           await recent.retireLogin();
           await outbox.retireLogin();
@@ -452,6 +460,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         syncNotificationScope();
         syncNativeLogin();
         platformBackground?.schedule();
+        appEventStream?.syncSession();
       });
       const defaultNetwork = observeDefaultNetwork(nativeModule);
       platformBusiness = new PlatformBusinessStore({
@@ -551,6 +560,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         overlayRequired: workbench.getSnapshot(),
         onRegistrationChecked: registration => {
           if (!registration) {
+            appEventStream?.invalidate();
             platformPush?.invalidate();
             pendingNotificationDedup.clearAll();
           }
@@ -559,6 +569,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
           localBotStore.confirmRegistration(registration);
           accountLibrary.confirmRegistration(registration);
           if (previous && (registration?.registrationId !== previous.registrationId || registration.epoch !== previous.epoch)) {
+            appEventStream?.invalidate();
             platformBackground?.invalidate();
             business.invalidateConnections();
             pendingNotificationDedup.clearAll();
@@ -567,6 +578,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
           recent.confirmRegistration(registration);
           outbox.confirmRegistration(registration);
           platformBackground?.schedule();
+          appEventStream?.syncSession();
         },
       });
       const overlay = platformOverlay;
@@ -678,7 +690,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
               eventId: evt.eventId,
               domain: "dsh",
               kind,
-              targetKey: evt.targetId,
+              targetKey: hostTargetKey(evt.targetId),
               sourceLabel: resolveHostTitle(evt.targetId),
               urgent: kind === "approval" || kind === "question",
               occurredAt: nowMs,
@@ -752,6 +764,22 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         overlay.subscribe(() => push.schedule());
       }
       syncNativeLogin();
+      const localAppEventStream = appEventStream = new AppEventStream({
+        account: platformClient,
+        transport: publicWssTransport,
+        notificationCenter: localNotificationCenter,
+        getRegistrationId: () => computers.getRegistration()?.registrationId ?? null,
+        resolveSourceLabel: {
+          host: resolveHostTitle,
+          bot: resolveBotTitle,
+          group: resolveGroupTitle,
+        },
+        initialForeground: localNotificationCenter.getSnapshot().appForeground,
+        initialNetworkState: defaultNetwork.getSnapshot(),
+        storage: platformStorage,
+      });
+      defaultNetwork.subscribe(() => localAppEventStream.setNetworkState(defaultNetwork.getSnapshot()));
+      localAppEventStream.start();
       platformRecent = recent;
       platformComputers = computers;
       workbenchAvailability = workbench;
@@ -764,6 +792,8 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       platformOverlay = undefined;
       notificationPrefs = undefined;
       notificationCenter = undefined;
+      appEventStream?.invalidate();
+      appEventStream = undefined;
       botCache = undefined;
       botStore = undefined;
       botAccountLibrary = undefined;
@@ -848,6 +878,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     pendingNotificationDedup,
     ...(notificationPrefs ? { notificationPrefs } : {}),
     ...(notificationCenter ? { notificationCenter } : {}),
+    ...(appEventStream ? { appEventStream } : {}),
     ...(botCache ? { botCache } : {}),
     ...(botStore ? { botStore } : {}),
     ...(botAccountLibrary ? { botAccountLibrary } : {}),

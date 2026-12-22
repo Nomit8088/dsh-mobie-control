@@ -8,6 +8,7 @@ import {
   platformGenerationMatches,
   type PlatformTransportGeneration,
 } from "../contracts/platform-transport.ts";
+import { assertAppEventsWssRoute } from "../native/business-route.ts";
 import {
   TransportError,
   type PublicWssOpenOptions,
@@ -27,6 +28,7 @@ export interface NodePublicWssTransportOptions {
 }
 
 const LOOPBACK_BOT_URL_RE = /^ws:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}\/bot\/v1$/;
+const LOOPBACK_APP_EVENTS_URL_RE = /^ws:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}\/api\/v1\/app\/events$/;
 
 function decodeRawText(raw: RawData): string {
   if (typeof raw === "string") return raw;
@@ -59,9 +61,25 @@ export function createNodePublicWssTransport(
       if (!isGenerationCurrent(openOptions.generation)) {
         throw new TransportError("generation-stale", false);
       }
-      const canonical = parseBotSocketUrl(url, "public-wss");
-      const loopbackOk = options.allowLoopback === true && LOOPBACK_BOT_URL_RE.test(url);
-      if (canonical === null && !loopbackOk) {
+      let routeValid = false;
+      if (openOptions.platformOrigin !== undefined) {
+        const loopbackEventsOk = options.allowLoopback === true && LOOPBACK_APP_EVENTS_URL_RE.test(url);
+        if (loopbackEventsOk) {
+          routeValid = true;
+        } else {
+          try {
+            assertAppEventsWssRoute(url, openOptions.platformOrigin);
+            routeValid = true;
+          } catch {
+            routeValid = false;
+          }
+        }
+      } else {
+        const canonical = parseBotSocketUrl(url, "public-wss");
+        const loopbackOk = options.allowLoopback === true && LOOPBACK_BOT_URL_RE.test(url);
+        routeValid = canonical !== null || loopbackOk;
+      }
+      if (!routeValid) {
         throw new TransportError("invalid-url", false);
       }
       const dialUrl = options.resolveTestUrl ? options.resolveTestUrl(url) : url;

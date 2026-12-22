@@ -118,7 +118,7 @@ export function AppNavigator() {
   const route = routes[routes.length - 1] ?? { name: "home" as const };
   const { platformBusiness: business, platformAccount, platformOverlay, platformComputers, platformRecent: recent,
     platformPush, pluginClipboard, observePlatformNotificationTaps, botStore, botCache, botAccountLibrary,
-    notificationPrefs, notificationCenter } = useAppStore(state => state.deps);
+    notificationPrefs, notificationCenter, appEventStream } = useAppStore(state => state.deps);
   const activeBotThreadId = useSyncExternalStore(botStore?.subscribe ?? noBotStoreSubscription, () => {
     const currentBot = botStore?.getSnapshot().active;
     return currentBot?.activeThreadId ?? currentBot?.context?.threadId ?? null;
@@ -427,13 +427,17 @@ export function AppNavigator() {
   ]);
 
   useEffect(() => {
-    if (!notificationCenter) return;
-    notificationCenter.setAppForeground(AppState.currentState === "active");
+    if (!notificationCenter && !appEventStream) return;
+    const isActive = AppState.currentState === "active";
+    notificationCenter?.setAppForeground(isActive);
+    appEventStream?.setForeground(isActive);
     const sub = AppState.addEventListener("change", (next) => {
-      notificationCenter.setAppForeground(next === "active");
+      const nextActive = next === "active";
+      notificationCenter?.setAppForeground(nextActive);
+      appEventStream?.setForeground(nextActive);
     });
     return () => sub.remove();
-  }, [notificationCenter]);
+  }, [appEventStream, notificationCenter]);
 
   const surfaceKind: ActiveSurface["kind"] = homeVisible
     ? "home"
