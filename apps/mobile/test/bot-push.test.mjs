@@ -113,6 +113,7 @@ function createPushFixture(t, options = {}) {
       if (options.resolveBotFailure) return options.resolveBotFailure;
       return ok({
         schemaVersion: 1,
+        targetKind: "bot",
         deliveryId,
         eventId: "bpe_01",
         nodeId: "node_alpha",

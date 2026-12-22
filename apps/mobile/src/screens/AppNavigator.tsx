@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Alert, AppState, BackHandler, Text, View } from "react-native";
-import type { BotDshDispatchReceipt, BotPushResolveResponse } from "@dsh-mobile/protocol";
+import type { BotDshDispatchReceipt, BotPushBotResolveResponse, BotPushGroupResolveResponse } from "@dsh-mobile/protocol";
 
 import { useAppStore, useAppStoreApi } from "../store/AppStoreProvider.tsx";
 import { newSessionDraftKey, type NewSessionDraftTarget } from "../chat/new-session-draft.ts";
@@ -55,7 +55,18 @@ type OpeningBotState = {
   readonly botId: string;
   readonly threadId: string;
   readonly confirmId?: string;
-  readonly pushTarget?: BotPushResolveResponse;
+  readonly pushTarget?: BotPushBotResolveResponse;
+  readonly authorized: () => boolean;
+  readonly routes: ReturnType<typeof useAppStoreApi> extends { getState(): { routes: infer R } } ? R : never;
+  readonly expiresAt: number;
+};
+
+type OpeningGroupState = {
+  readonly nodeId: string;
+  readonly groupId: string;
+  readonly shared: boolean;
+  readonly confirmId?: string;
+  readonly pushTarget?: BotPushGroupResolveResponse;
   readonly authorized: () => boolean;
   readonly routes: ReturnType<typeof useAppStoreApi> extends { getState(): { routes: infer R } } ? R : never;
   readonly expiresAt: number;
@@ -295,7 +306,28 @@ export function AppNavigator() {
         });
         return true;
       }
-      // Personal group offline cache is wired in Stage 2; shared groups are forbidden by executeNotificationNavigation.
+      if (destination.kind === "bot-group" && !destination.shared) {
+        if (!groupController || groupScope === null) return false;
+        const activeGroup = groupController.getSnapshot().active;
+        if (
+          activeGroup
+          && !activeGroup.shared
+          && activeGroup.nodeId === destination.nodeId
+          && activeGroup.groupId === destination.groupId
+          && activeGroup.messages.length > 0
+        ) {
+          setNewSession(null);
+          store.setState({
+            routes: [
+              { name: "home" },
+              { name: "bot_group_chat", nodeId: destination.nodeId, groupId: destination.groupId, groupScope },
+            ],
+          });
+          return true;
+        }
+        return false;
+      }
+      // Shared collaboration groups are forbidden from offline cache by D3 and executeNotificationNavigation.
       return false;
     };
 
@@ -570,6 +602,102 @@ export function AppNavigator() {
   }, [groupController, groupId, groupNodeId, groupScope, groupShared]);
 
   const [openingBot, setOpeningBot] = useState<OpeningBotState | null>(null);
+  const [openingGroup, setOpeningGroup] = useState<OpeningGroupState | null>(null);
+  useEffect(() => {
+    if (!platformPush || !groupController || groupScope === null) return;
+    return platformPush.observeGroupOpens((target, authorized) => {
+      if (draftBusy.current || AppState.currentState !== "active" || !authorized()) return;
+      setNewSession(null);
+      const next: typeof routes = [
+        { name: "home" },
+        {
+          name: "bot_group_chat",
+          nodeId: target.nodeId,
+          groupId: target.groupId,
+          groupScope,
+          ...(target.shared ? { shared: true } : {}),
+        },
+      ];
+      setOpeningGroup({
+        nodeId: target.nodeId,
+        groupId: target.groupId,
+        shared: target.shared,
+        ...(target.confirmId ? { confirmId: target.confirmId } : {}),
+        pushTarget: target,
+        authorized,
+        routes: next,
+        expiresAt: target.expiresAt,
+      });
+      store.setState({ routes: next });
+    }, () => {
+      if (AppState.currentState === "active") {
+        store.getState().showToast("该群提醒已过期，或当前已无权访问该群", "warn");
+      }
+    },
+    () => !draftBusy.current && AppState.currentState === "active");
+  }, [platformPush, groupController, groupScope, store]);
+
+  useEffect(() => {
+    if (!openingGroup || !groupController) return;
+    if (openingGroup.routes !== routes) { setOpeningGroup(null); return; }
+    const { nodeId, groupId, shared, confirmId, authorized, expiresAt } = openingGroup;
+    const destination: NotificationDestination = shared
+      ? { kind: "bot-group", nodeId, groupId, shared: true }
+      : { kind: "bot-group", nodeId, groupId, shared: false, ...(confirmId ? { confirmId } : {}) };
+    let stopped = false;
+    const current = () => !stopped && store.getState().routes === routes && authorized() && AppState.currentState === "active";
+    const settleWith = (outcome: BotGroupNavigationOutcome) => {
+      if (stopped || store.getState().routes !== routes) return;
+      stopped = true;
+      void executeNotificationNavigation(
+        destination,
+        buildNotificationAdapters(current, {
+          openBotGroup: async () => outcome,
+        }),
+      ).finally(() => {
+        if (store.getState().routes === routes && (outcome === "dropped" || (shared && outcome === "offline-unavailable"))) back();
+        setOpeningGroup(null);
+      });
+    };
+    const check = () => {
+      if (!current()) {
+        stopped = true;
+        setOpeningGroup(null);
+        return;
+      }
+      const activeGroup = groupController.getSnapshot().active;
+      if (!activeGroup || activeGroup.nodeId !== nodeId || activeGroup.groupId !== groupId) return;
+      if (activeGroup.retired) {
+        settleWith("denied");
+        return;
+      }
+      if (activeGroup.state === "unavailable") {
+        settleWith("offline-unavailable");
+        return;
+      }
+      if (activeGroup.state === "offline") {
+        if (shared) {
+          settleWith("offline-unavailable");
+        } else {
+          settleWith(activeGroup.messages.length > 0 ? "offline-cache" : "offline-unavailable");
+        }
+        return;
+      }
+      if (activeGroup.state === "online") {
+        if (!shared && confirmId) {
+          const hasConfirm = activeGroup.chain?.activeTurn?.confirmations.some(c => c.confirmId === confirmId) === true;
+          settleWith(hasConfirm ? "opened" : "confirm-settled");
+        } else {
+          settleWith("opened");
+        }
+      }
+    };
+    const unsubscribe = groupController.subscribe(check);
+    const timer = setTimeout(() => settleWith("offline-unavailable"), Math.max(0, expiresAt - Date.now()));
+    check();
+    return () => { stopped = true; clearTimeout(timer); unsubscribe(); };
+  }, [openingGroup, routes, groupController, buildNotificationAdapters, store, back]);
+
   useEffect(() => {
     if (!platformPush || !botStore) return;
     return platformPush.observeBotOpens((target, authorized) => {
@@ -735,8 +863,39 @@ export function AppNavigator() {
       return;
     }
 
+    if (destination.kind === "bot-group") {
+      if (!groupController || groupScope === null) {
+        void executeNotificationNavigation(destination, buildNotificationAdapters(baseCurrent, {
+          openBotGroup: async () => "offline-unavailable",
+        }));
+        return;
+      }
+      setNewSession(null);
+      const next: typeof routes = [
+        { name: "home" },
+        {
+          name: "bot_group_chat",
+          nodeId: destination.nodeId,
+          groupId: destination.groupId,
+          groupScope,
+          ...(destination.shared ? { shared: true } : {}),
+        },
+      ];
+      setOpeningGroup({
+        nodeId: destination.nodeId,
+        groupId: destination.groupId,
+        shared: destination.shared,
+        ...(destination.confirmId ? { confirmId: destination.confirmId } : {}),
+        authorized: baseCurrent,
+        routes: next,
+        expiresAt: Date.now() + 30_000,
+      });
+      store.setState({ routes: next });
+      return;
+    }
+
     void executeNotificationNavigation(destination, buildNotificationAdapters(baseCurrent));
-  }, [botStore, buildNotificationAdapters, platformAccount, store]);
+  }, [botStore, buildNotificationAdapters, groupController, groupScope, platformAccount, store]);
 
   useEffect(() => {
     if (route.name !== "bot_chat" || !platformPush || !botStore || openingBot) return;

@@ -9,6 +9,7 @@ import type { SharedBotGroupInviteAction } from "../agent/platform-account.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { groupErrorMessage, type ActiveBotGroup, type BotGroupStore, type BotGroupTarget, type GroupReplySettings } from "../store/bot-group-store.ts";
 import { BotAvatar } from "../ui/codex/BotAvatar.tsx";
+import { BotGroupPushSettings } from "../ui/codex/BotGroupPushSettings.tsx";
 import { formatLocalDateTime } from "../ui/codex/bot-ui-helpers.ts";
 import { ManagementGroup, ManagementPage, ManagementRow } from "../ui/codex/ManagementPage.tsx";
 import { ActionButton, Hint, text } from "../ui/codex/Primitives.tsx";
@@ -272,6 +273,7 @@ function SharedSettingsForm({ groupController, active, view, scope, choices, onC
           : <ActionButton label="保存回复设置" disabled={!editable || !online || !routing} onPress={saveRouting} />)}
       </> : <Hint>连接后可读取回复设置。</Hint>}
       {!online ? <ActionButton label="重新连接" size="sm" onPress={() => groupController.reconnect()} /> : null}
+      <BotGroupPushSettings nodeId={view.nodeId} groupId={view.groupId} shared />
       {error && !confirmation ? <GroupNotice message={error} error /> : null}
       <ManagementGroup>
         {owner ? <ManagementRow label="管理邀请" onPress={onOpenInvites} disabled={busy} /> : null}

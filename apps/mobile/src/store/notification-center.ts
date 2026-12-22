@@ -76,6 +76,8 @@ export interface NotificationSignal {
   readonly replay?: boolean;
   readonly mentioned?: boolean;
   readonly seq?: number;
+  /** True when native Kotlin already claimed `eventId` in its 605s ledger before emitting foreground FCM. */
+  readonly alreadyClaimedByNative?: true;
   readonly destination: NotificationDestination;
 }
 
@@ -134,7 +136,7 @@ export interface NotificationCenterOptions {
   readonly maxDedupEntries?: number;
   readonly maxBanners?: number;
   /** Optional native atomic deduplication hook (e.g. `CetusPushNotifications.claimOnlineEvent`). */
-  readonly claimEventId?: (eventId: string) => boolean;
+  readonly claimEventId?: (eventId: string, targetKey?: string) => boolean;
   /** Optional background alert sink invoked with desensitized presentation only. */
   readonly onBackgroundAlert?: (
     presentation: DesensitizedNotificationPresentation,
@@ -329,14 +331,14 @@ export function createNotificationCenter(options: NotificationCenterOptions): No
     }
   };
 
-  const tryClaimEventId = (eventId: string, nowMs: number): boolean => {
+  const tryClaimEventId = (eventId: string, nowMs: number, targetKey?: string, skipNativeClaim?: boolean): boolean => {
     if (typeof eventId !== "string" || eventId.trim().length === 0) return false;
     pruneSeenEvents(nowMs);
     if (seenEvents.has(eventId)) return false;
-    if (claimEventId) {
+    if (claimEventId && !skipNativeClaim) {
       let allowed = true;
       try {
-        allowed = claimEventId(eventId);
+        allowed = claimEventId(eventId, targetKey);
       } catch {
         allowed = true;
       }
@@ -489,7 +491,7 @@ export function createNotificationCenter(options: NotificationCenterOptions): No
     if (typeof signal.eventId !== "string" || signal.eventId.trim().length === 0) {
       return { passed: false, result: { action: "dropped", reason: "invalid" } };
     }
-    if (!tryClaimEventId(signal.eventId, nowMs)) {
+    if (!tryClaimEventId(signal.eventId, nowMs, signal.targetKey, signal.alreadyClaimedByNative)) {
       return { passed: false, result: { action: "dropped", reason: "duplicate" } };
     }
 

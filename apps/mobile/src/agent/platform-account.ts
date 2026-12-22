@@ -145,6 +145,15 @@ import {
   PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH,
   PLATFORM_APP_BOT_PUSH_RESOLVE_PATH,
   PLATFORM_APP_BOT_PUSH_STATUS_PATH,
+  PLATFORM_APP_BOT_GROUP_PUSH_PREFERENCES_PATH,
+  PLATFORM_APP_BOT_GROUP_PUSH_STATUS_PATH,
+  parseBotGroupPushPreferencesRequest,
+  parseBotGroupPushPreferencesResponse,
+  parseBotGroupPushStatusRequest,
+  parseBotGroupPushStatusResponse,
+  type BotGroupPushPreferencesRequest,
+  type BotGroupPushPreferencesResponse,
+  type BotGroupPushStatusResponse,
   PLATFORM_BOT_CONNECT_PATH,
   PLATFORM_APP_BOT_GROUPS_PATH,
   PLATFORM_BOT_GROUP_CONNECT_PATH,
@@ -1741,6 +1750,35 @@ export class PlatformAccountClient {
     );
   }
 
+  getBotGroupPushStatus(
+    registrationId: string,
+    nodeId: string,
+    groupId: string,
+    shared: boolean,
+    signal?: AbortSignal,
+  ): Promise<PlatformAccountResult<BotGroupPushStatusResponse>> {
+    return this.pushRequest(
+      PLATFORM_APP_BOT_GROUP_PUSH_STATUS_PATH,
+      { registrationId, nodeId, groupId, shared },
+      parseBotGroupPushStatusRequest,
+      parseBotGroupPushStatusResponse,
+      signal,
+    );
+  }
+
+  setBotGroupPushPreferences(
+    input: Omit<BotGroupPushPreferencesRequest, "schemaVersion" | "requestId">,
+    signal?: AbortSignal,
+  ): Promise<PlatformAccountResult<BotGroupPushPreferencesResponse>> {
+    return this.pushRequest(
+      PLATFORM_APP_BOT_GROUP_PUSH_PREFERENCES_PATH,
+      input,
+      parseBotGroupPushPreferencesRequest,
+      parseBotGroupPushPreferencesResponse,
+      signal,
+    );
+  }
+
   private async pushRequest<T, I extends { registrationId: string }>(path: string, input: I,
     parseRequest: (value: unknown) => object | null, parseResponse: (value: unknown) => T | null,
     signal?: AbortSignal): Promise<PlatformAccountResult<T>> {
@@ -1752,7 +1790,8 @@ export class PlatformAccountClient {
       path === PLATFORM_APP_PUSH_RESOLVE_PATH ||
       path === PLATFORM_APP_PUSH_STATUS_PATH ||
       path === PLATFORM_APP_BOT_PUSH_RESOLVE_PATH ||
-      path === PLATFORM_APP_BOT_PUSH_STATUS_PATH;
+      path === PLATFORM_APP_BOT_PUSH_STATUS_PATH ||
+      path === PLATFORM_APP_BOT_GROUP_PUSH_STATUS_PATH;
     const body = parseRequest({ ...input, schemaVersion: 1,
       ...(omitRequestId ? {} : { requestId: await this.makeRequestId() }) });
     if (!body) return fail("invalid-response", false);

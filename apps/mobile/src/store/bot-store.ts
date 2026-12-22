@@ -577,6 +577,29 @@ export interface BotStoreSnapshot {
   readonly active: ActiveBotSessionSnapshot | null;
 }
 
+export type BotGroupNotificationSignalEvent =
+  | {
+      readonly action: "signal";
+      readonly eventId: string;
+      readonly nodeId: string;
+      readonly groupId: string;
+      readonly shared: boolean;
+      readonly kind: "bot/group-message" | "bot/group-mention" | "bot/group-confirm-request";
+      readonly confirmId?: string;
+      readonly mentioned?: boolean;
+      readonly urgent: boolean;
+      readonly occurredAt: number;
+      readonly expiresAt?: number;
+    }
+  | {
+      readonly action: "revoke";
+      readonly eventId: string;
+      readonly nodeId: string;
+      readonly groupId: string;
+      readonly shared: boolean;
+      readonly confirmId: string;
+    };
+
 export type BotNotificationSignalEvent =
   | {
       readonly action: "signal";
@@ -637,6 +660,8 @@ export interface BotStoreOptions {
   readonly onConfirmClosed?: (event: { nodeId: string; botId: string; confirmId: string }) => void;
   /** Lightweight zero-body real-time signals for foreground banners and unread counters (CET-19). */
   readonly onNotificationSignal?: (event: BotNotificationSignalEvent) => void;
+  /** Lightweight zero-body real-time group signals for foreground banners and unread counters (CET-19 Stage 2). */
+  readonly onGroupNotificationSignal?: (event: BotGroupNotificationSignalEvent) => void;
   /** Stops all native Mac computer stream loopback proxies on teardown, switch, logout, or revocation. */
   readonly stopComputerStreams?: () => void;
   /** Waits before each controlled re-negotiation after a space policy save (at most this many attempts). */

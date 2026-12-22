@@ -16,6 +16,7 @@ import {
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { groupErrorMessage, type ActiveBotGroup, type BotGroupStore, type BotGroupTarget } from "../store/bot-group-store.ts";
 import { BotAvatar } from "../ui/codex/BotAvatar.tsx";
+import { BotGroupPushSettings } from "../ui/codex/BotGroupPushSettings.tsx";
 import { CheckIcon } from "../ui/codex/icons.tsx";
 import { ManagementGroup, ManagementPage, ManagementRow } from "../ui/codex/ManagementPage.tsx";
 import { ActionButton, Hint, Pill, text } from "../ui/codex/Primitives.tsx";
@@ -456,6 +457,7 @@ function GroupSettingsForm({ groupController, scope, active, latest, members, on
         {invalidReplies ? <GroupNotice message={`此节点最多允许 ${maxReplies} 次发言。`} error /> : null}
         {error && !confirmation ? <GroupNotice message={error} error /> : null}
         <ActionButton label={busy && !confirmation ? "正在保存…" : "保存设置"} variant="primary" disabled={!canSave} onPress={() => void save()} />
+        <BotGroupPushSettings nodeId={active.nodeId} groupId={active.groupId} shared={false} />
         <ManagementGroup>
           <ManagementRow label="群聊记忆" disabled={busy || !online} onPress={() => { Keyboard.dismiss(); onOpenMemory(); }} />
           <ManagementRow label="清空聊天记录" tone="danger" disabled={busy || !online} onPress={() => {

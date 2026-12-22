@@ -75,6 +75,7 @@ import {
   botTargetKey,
   createNotificationPrefsStore,
   evaluateDndDecision,
+  groupTargetKey,
   hostTargetKey,
   type NotificationPrefsStore,
 } from "./store/notification-prefs.ts";
@@ -177,7 +178,11 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       update = createNativeUpdateBridge(platformOrigin);
       const platformStorage = createNativePlatformStore();
       const localNotificationPrefs = createNotificationPrefsStore(platformStorage);
-      const localNotificationCenter = createNotificationCenter({ prefs: localNotificationPrefs });
+      const localNotificationCenter = createNotificationCenter({
+        prefs: localNotificationPrefs,
+        claimEventId: (eventId, targetKey) =>
+          targetKey && platformPush ? platformPush.claimOnlineEvent(targetKey, eventId) : true,
+      });
       notificationPrefs = localNotificationPrefs;
       notificationCenter = localNotificationCenter;
       const recent = new PlatformRecentSessions(platformStorage);
@@ -263,6 +268,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       syncNotificationScope();
       let resolveHostTitle = (_hostId: string) => "电脑";
       let resolveBotTitle = (_nodeId: string, _botId: string) => "Bot";
+      let resolveGroupTitle = (_nodeId: string, _groupId: string, _shared: boolean) => "群聊";
       platformOutbox = outbox;
       botCache = localBotCache;
       const localBotStore = new BotStore({
@@ -308,6 +314,32 @@ export async function createAppDependencies(): Promise<AppDependencies> {
             destination,
           });
         },
+        onGroupNotificationSignal: (event) => {
+          const targetKey = groupTargetKey(event.nodeId, event.groupId, event.shared);
+          if (event.action === "revoke") {
+            platformPush?.retireGroupEvent(event.nodeId, event.groupId, event.shared, event.eventId);
+            localNotificationCenter.revoke(event.eventId, targetKey);
+            return;
+          }
+          localNotificationCenter.ingest({
+            eventId: event.eventId,
+            domain: "bot-group",
+            kind: event.kind,
+            targetKey,
+            sourceLabel: resolveGroupTitle(event.nodeId, event.groupId, event.shared),
+            urgent: event.urgent,
+            ...(event.mentioned ? { mentioned: true } : {}),
+            occurredAt: event.occurredAt,
+            ...(event.expiresAt !== undefined ? { expiresAt: event.expiresAt } : {}),
+            destination: {
+              kind: "bot-group",
+              nodeId: event.nodeId,
+              groupId: event.groupId,
+              shared: event.shared,
+              ...(event.confirmId ? { confirmId: event.confirmId } : {}),
+            },
+          });
+        },
       });
       resolveBotTitle = (nodeId, botId) => {
         const snap = localBotStore.getSnapshot();
@@ -315,6 +347,13 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         const live = snap.bots.find(b => b.nodeId === nodeId && b.bot.botId === botId);
         const cached = snap.cachedBots.find(b => b.nodeId === nodeId && b.botId === botId);
         return personal?.displayName ?? live?.bot.displayName ?? cached?.displayName ?? "Bot";
+      };
+      resolveGroupTitle = (nodeId, groupId, shared) => {
+        const snap = localBotStore.groups.getSnapshot();
+        if (shared) {
+          return snap.sharedGroups.find(g => g.nodeId === nodeId && g.groupId === groupId)?.title ?? "协作群";
+        }
+        return snap.groups.find(g => g.group.nodeId === nodeId && g.group.groupId === groupId)?.group.title ?? "群聊";
       };
       localBotStore.syncSession();
       botStore = localBotStore;
@@ -602,6 +641,106 @@ export async function createAppDependencies(): Promise<AppDependencies> {
           push.schedule();
         });
         let previous = "";
+        const syncNativeDisplay = () => {
+          const session = platformClient.getAuthorizedSession();
+          if (!session) return;
+          const prefsSnap = localNotificationPrefs.getSnapshot();
+          const compSnap = computers.getSnapshot();
+          const botSnap = localBotStore.getSnapshot();
+          const grpSnap = localBotStore.groups.getSnapshot();
+          const labels: Record<string, string> = {};
+          for (const row of compSnap.rows ?? []) {
+            if (allowsCachedHost(row, session.accountId) && !compSnap.denied.has(row.hostId)) {
+              const title = computerPresentation(compSnap, row.hostId).title;
+              if (title && title !== row.hostId) labels[hostTargetKey(row.hostId)] = title;
+            }
+          }
+          for (const item of botSnap.bots) {
+            if (item.bot.displayName) labels[botTargetKey(item.nodeId, item.bot.botId)] = item.bot.displayName;
+          }
+          for (const item of botSnap.personal.directory?.bots ?? []) {
+            if (item.state !== "deleted" && item.displayName) labels[botTargetKey(item.nodeId, item.botId)] = item.displayName;
+          }
+          for (const g of grpSnap.groups) {
+            if (g.group.title) labels[groupTargetKey(g.group.nodeId, g.group.groupId, false)] = g.group.title;
+          }
+          for (const g of grpSnap.sharedGroups) {
+            if (g.title) labels[groupTargetKey(g.nodeId, g.groupId, true)] = g.title;
+          }
+          push.syncDisplayPreferences(prefsSnap.privacyMode, labels);
+        };
+        push.observeForegroundEvents((evt) => {
+          const nowMs = Date.now();
+          if (evt.targetKind === "host") {
+            const kind = evt.kind === "approval/request" ? "approval"
+              : evt.kind === "question/request" ? "question" : "turn-result";
+            localNotificationCenter.ingest({
+              eventId: evt.eventId,
+              domain: "dsh",
+              kind,
+              targetKey: evt.targetId,
+              sourceLabel: resolveHostTitle(evt.targetId),
+              urgent: kind === "approval" || kind === "question",
+              occurredAt: nowMs,
+              expiresAt: evt.expiresAt,
+              alreadyClaimedByNative: true,
+              destination: { kind: "dsh-session", hostId: evt.targetId, sessionId: "" },
+            });
+            return;
+          }
+          if (evt.targetKind === "bot") {
+            const parts = evt.targetId.split(":");
+            if (parts.length !== 3 || parts[0] !== "bot") return;
+            const nodeId = parts[1]!;
+            const botId = parts[2]!;
+            const kind = evt.kind === "bot/confirm-request" ? "bot/confirm-request"
+              : evt.kind === "bot/schedule-fired" ? "bot/schedule-fired"
+                : evt.kind === "bot/task-milestone" ? "bot/task-milestone"
+                  : evt.kind === "bot/task-attention" ? "bot/task-attention"
+                    : evt.kind === "bot/task-result" ? "bot/task-result" : "bot/turn-ended";
+            localNotificationCenter.ingest({
+              eventId: evt.eventId,
+              domain: "bot",
+              kind,
+              targetKey: evt.targetId,
+              sourceLabel: resolveBotTitle(nodeId, botId),
+              urgent: kind === "bot/confirm-request" || kind === "bot/task-attention",
+              occurredAt: nowMs,
+              expiresAt: evt.expiresAt,
+              alreadyClaimedByNative: true,
+              destination: { kind: "bot-chat", nodeId, botId },
+            });
+            return;
+          }
+          if (evt.targetKind === "group") {
+            const parts = evt.targetId.split(":");
+            if (parts.length !== 3 || (parts[0] !== "group" && parts[0] !== "shared")) return;
+            const shared = parts[0] === "shared";
+            const nodeId = parts[1]!;
+            const groupId = parts[2]!;
+            const kind = evt.kind === "bot/group-mention" ? "bot/group-mention"
+              : evt.kind === "bot/group-confirm-request" && !shared ? "bot/group-confirm-request"
+                : "bot/group-message";
+            localNotificationCenter.ingest({
+              eventId: evt.eventId,
+              domain: "bot-group",
+              kind,
+              targetKey: evt.targetId,
+              sourceLabel: resolveGroupTitle(nodeId, groupId, shared),
+              urgent: kind === "bot/group-mention" || kind === "bot/group-confirm-request",
+              ...(kind === "bot/group-mention" ? { mentioned: true } : {}),
+              occurredAt: nowMs,
+              expiresAt: evt.expiresAt,
+              alreadyClaimedByNative: true,
+              destination: { kind: "bot-group", nodeId, groupId, shared },
+            });
+          }
+        });
+        localNotificationPrefs.subscribe(syncNativeDisplay);
+        computers.subscribe(syncNativeDisplay);
+        localBotStore.subscribe(syncNativeDisplay);
+        localBotStore.groups.subscribe(syncNativeDisplay);
+        push.subscribe(syncNativeDisplay);
         background.subscribe(() => {
           const snapshot = background.getSnapshot();
           const current = JSON.stringify([snapshot.identity, [...snapshot.hosts].map(([hostId, host]) =>

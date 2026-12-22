@@ -469,7 +469,7 @@ export function BotHomeSection({
 
   const pinnedTiles = pinnedItems.map(item => {
     if (item.kind === "group") {
-      return <BotGroupPinnedTile key={item.key} entry={item.entry} compact={compact} onOpen={openGroup} onMenu={setGroupMenu} />;
+      return <BotGroupPinnedTile key={item.key} entry={item.entry} compact={compact} unread={unread} mutedTargets={mutedTargets} onOpen={openGroup} onMenu={setGroupMenu} />;
     }
     const row = item.row;
     const targetKey = botTargetKey(row.nodeId, row.botId);
@@ -594,6 +594,8 @@ export function BotHomeSection({
                 directoryError={groups?.directoryError ?? null}
                 sharedError={groups?.sharedError ?? null}
                 compact={compact}
+                unread={unread}
+                mutedTargets={mutedTargets}
                 onToggle={() => {
                   fold();
                   if (searching) setCollapsedSearch(value => value === needle ? null : needle);

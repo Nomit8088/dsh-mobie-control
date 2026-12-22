@@ -3,7 +3,7 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import {
   BOT_CAP_ATTACHMENTS, BOT_CAP_CHAT_FEATURES, BOT_CAP_DSH_DISPATCH, BOT_CAP_GROUPS, BOT_CAP_MEMORY, BOT_DEFAULT_LIMITS,
   BOT_ERROR_CODES, BOT_GROUP_MAX_ATTACHMENTS, BOT_GROUP_MAX_CHAIN_REPLIES, BotError, b64urlEncode, checkBotGroupAttachmentRef, isBotGroupId,
-  isBotSharedGroupBotIds, isBotSharedGroupInviteToken, isBotSharedGroupTitle, sameBotSharedGroupScope, BOT_SHARED_GROUP_ANCHOR,
+  isBotSharedGroupBotIds, isBotSharedGroupInviteToken, isBotSharedGroupTitle, makeBotGroupPushEventId, sameBotSharedGroupScope, BOT_SHARED_GROUP_ANCHOR,
   type BotSharedGroupInvitesResponse, type BotSharedGroupScope, type BotSharedGroupView,
   parseBotDshConnectionView, parseBotGroupRpcArgs, parseBotGroupRpcResult, parseBotMemoryDeleteResponse, parseBotMemoryUpsertResponse,
   type AppBotDirectoryItem, type BotAccessRevokedReason, type BotAttachmentRef, type BotConfirmDecision, type BotDshDispatchReceipt,
@@ -21,7 +21,7 @@ import { applyGroupFrame, mergeGroupMessages, type GroupChainFrame, type GroupTr
 export type { GroupActiveChain, GroupActiveTurn, GroupToolActivity } from "./bot-group-transcript.ts";
 import type { SharedBotGroupInviteAction, SharedBotGroupWrite } from "../agent/platform-account.ts";
 import type { PlatformAccountFailure } from "../agent/platform-account-wire.ts";
-import type { BotStoreOptions } from "./bot-store.ts";
+import type { BotGroupNotificationSignalEvent, BotStoreOptions } from "./bot-store.ts";
 
 const GROUP_HISTORY_LIMIT = 30;
 const RECONNECT_DELAYS = [1_000, 3_000, 10_000, 30_000] as const;
@@ -1155,6 +1155,85 @@ export class BotGroupStore {
       this.refreshDshSpeakers();
     }
     if (persist && (next.messages !== active.messages || frame.t === "bot/group/chain/terminal")) this.rememberTranscript();
+    if (persist) this.emitGroupNotificationSignal(active, frame);
+  }
+
+  private emitGroupNotificationSignal(active: ActiveBotGroup, frame: GroupChainFrame): void {
+    const sink = this.options.onGroupNotificationSignal;
+    if (!sink) return;
+    const shaHex = (bytes: Uint8Array) => (this.options.sha256Hex ?? ((d: Uint8Array) => bytesToHex(sha256(d))))(bytes);
+    const shared = active.shared === true;
+    const emit = (event: BotGroupNotificationSignalEvent) => {
+      try { sink(event); } catch { /* observer failure must not break group state */ }
+    };
+    if (!shared) {
+      if (
+        frame.t === "bot/group/chain/terminal"
+        && (frame.status === "completed" || frame.status === "failed" || frame.status === "partial")
+      ) {
+        const eventId = frame.pushEventId
+          ?? makeBotGroupPushEventId(active.nodeId, active.groupId, "bot/group-message", `chain:${frame.chainId}`, shaHex);
+        emit({
+          action: "signal",
+          eventId,
+          nodeId: active.nodeId,
+          groupId: active.groupId,
+          shared: false,
+          kind: "bot/group-message",
+          urgent: false,
+          occurredAt: frame.finishedAt,
+        });
+      } else if (frame.t === "bot/group/confirm/request") {
+        const eventId = frame.pushEventId
+          ?? makeBotGroupPushEventId(active.nodeId, active.groupId, "bot/group-confirm-request", `confirm:${frame.confirmation.confirmId}`, shaHex);
+        emit({
+          action: "signal",
+          eventId,
+          nodeId: active.nodeId,
+          groupId: active.groupId,
+          shared: false,
+          kind: "bot/group-confirm-request",
+          confirmId: frame.confirmation.confirmId,
+          urgent: true,
+          occurredAt: frame.confirmation.createdAt,
+          expiresAt: frame.confirmation.expiresAt,
+        });
+      } else if (frame.t === "bot/group/confirm/closed") {
+        emit({
+          action: "revoke",
+          eventId: makeBotGroupPushEventId(active.nodeId, active.groupId, "bot/group-confirm-request", `confirm:${frame.confirmId}`, shaHex),
+          nodeId: active.nodeId,
+          groupId: active.groupId,
+          shared: false,
+          confirmId: frame.confirmId,
+        });
+      }
+      return;
+    }
+    // D1: in shared collaboration groups, ONLY human messages or @me notify; Bot replies NEVER notify.
+    if (
+      (frame.t === "bot/group/message/created" || frame.t === "bot/group/chain/started")
+      && frame.message.senderKind === "account"
+      && active.accountId
+      && frame.message.senderId !== active.accountId
+    ) {
+      const mentioned = Boolean(frame.message.mentions?.includes(active.accountId));
+      const kind = mentioned ? "bot/group-mention" : "bot/group-message";
+      const eventId = (frame.t === "bot/group/message/created" && frame.pushEventId)
+        ? frame.pushEventId
+        : makeBotGroupPushEventId(active.nodeId, active.groupId, kind, `msg:${frame.message.messageId}`, shaHex);
+      emit({
+        action: "signal",
+        eventId,
+        nodeId: active.nodeId,
+        groupId: active.groupId,
+        shared: true,
+        kind,
+        mentioned,
+        urgent: mentioned,
+        occurredAt: frame.message.createdAt,
+      });
+    }
   }
 
   private activeConnection(target: BotGroupTarget): { route: GroupRoute; conn: BotConnectionHandle; active: ActiveBotGroup } {
