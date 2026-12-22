@@ -566,6 +566,58 @@ export class BotAdmissionController {
     checkScheduleAccess(botId, accountId) {
         return this.checkAccountBotAccess(botId, accountId, "schedules");
     }
+    /**
+     * Group-level push authorization check (personal owner vs. signed shared-group membership).
+     * Fails closed on expired/untrusted policy, disabled node/account, or dissolved/stale group.
+     */
+    checkGroupPushAccess(groupId, groupKind, ownerAccountId) {
+        const fresh = this.loadFreshPolicy();
+        if (!fresh.ok) {
+            return { allowed: false, reason: fresh.reason };
+        }
+        const policy = fresh.policy;
+        if (policy.nodeStatus !== "enabled" || policy.nodeApproval !== "approved") {
+            return { allowed: false, reason: "node_disabled" };
+        }
+        const localGroup = this.#ledger.groups.getGroup(groupId);
+        if (localGroup && localGroup.status !== "active") {
+            return { allowed: false, reason: "group_inactive" };
+        }
+        if (groupKind === "shared") {
+            if (localGroup && localGroup.visibilityMode !== "multi_account") {
+                return { allowed: false, reason: "group_kind_mismatch" };
+            }
+            const shared = policy.sharedGroups?.find(g => g.groupId === groupId);
+            if (!shared || shared.members.length === 0) {
+                return { allowed: false, reason: "shared_group_missing" };
+            }
+            const localEpoch = this.#ledger.groups.getSharedGroupEpoch(groupId);
+            if (localEpoch !== null && localEpoch !== shared.groupEpoch) {
+                return { allowed: false, reason: "shared_group_epoch_mismatch" };
+            }
+            const ownerPolicy = this.getAccountPolicy(policy, shared.ownerAccountId);
+            if (!ownerPolicy || ownerPolicy.status !== "enabled") {
+                return { allowed: false, reason: "owner_policy_disabled" };
+            }
+            return { allowed: true, policy, ownerAccountId: shared.ownerAccountId };
+        }
+        if (localGroup && localGroup.visibilityMode !== "single_account") {
+            return { allowed: false, reason: "group_kind_mismatch" };
+        }
+        const resolvedOwner = ownerAccountId ?? localGroup?.ownerAccountId;
+        if (!resolvedOwner || (localGroup && localGroup.ownerAccountId !== resolvedOwner)) {
+            return { allowed: false, reason: "group_owner_mismatch" };
+        }
+        const ownerPolicy = this.getAccountPolicy(policy, resolvedOwner);
+        if (!ownerPolicy || ownerPolicy.status !== "enabled") {
+            return { allowed: false, reason: "account_policy_disabled" };
+        }
+        const accountDisabled = policy.subjectEpochs.some(se => se.accountId === resolvedOwner && se.accountStatus !== "active");
+        if (accountDisabled) {
+            return { allowed: false, reason: "account_disabled" };
+        }
+        return { allowed: true, policy, ownerAccountId: resolvedOwner };
+    }
     // Only a sealed observe/send can outlive the phone connection. Keep the original login deadline,
     // device, policy, owner, definition and revocation checks, without issuing or modifying a lease.
     checkPersonalQueueAccess(session) {

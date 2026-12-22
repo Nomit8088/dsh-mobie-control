@@ -42,11 +42,15 @@ import {
   BOT_CAP_THREAD_SUGGEST,
   BOT_CLI_CONNECTORS,
   BOT_DEFAULT_LIMITS,
+  BOT_GROUP_PUSH_MAX_ACCOUNTS,
   BOT_CAP_GROUPS,
   BOT_SHARED_GROUP_ANCHOR,
+  isAccountId,
   isBotGroupRpcMethod,
   isBotKnowledgeRpcMethod,
   isBotSpaceRpcMethod,
+  makeBotGroupPushEventId,
+  makeBotPushEventId,
   type BotKnowledgeRpcMethod,
   type BotSpaceRpcMethod,
   type BotTurnSpaceRoute,
@@ -214,6 +218,37 @@ export interface BotWssServerOptions {
     readonly accountId: string;
     readonly threadId: string;
     readonly turnId: string;
+    readonly confirmId: string;
+    readonly at: number;
+  }) => void;
+  readonly onGroupMessageCreated?: (event: {
+    readonly groupId: string;
+    readonly groupKind: "personal" | "shared";
+    readonly messageId: string;
+    readonly senderAccountId: string;
+    readonly mentionedAccountIds: readonly string[];
+    readonly at: number;
+    readonly onlineAccountIds: readonly string[];
+  }) => void;
+  readonly onGroupChainTerminal?: (event: {
+    readonly groupId: string;
+    readonly groupKind: "personal" | "shared";
+    readonly ownerAccountId: string;
+    readonly chainId: string;
+    readonly status: "completed" | "cancelled" | "partial" | "failed";
+    readonly at: number;
+    readonly onlineAccountIds: readonly string[];
+  }) => void;
+  readonly onGroupConfirmRequest?: (event: {
+    readonly groupId: string;
+    readonly ownerAccountId: string;
+    readonly confirmId: string;
+    readonly expiresAt: number;
+    readonly at: number;
+    readonly onlineAccountIds: readonly string[];
+  }) => void;
+  readonly onGroupConfirmClosed?: (event: {
+    readonly groupId: string;
     readonly confirmId: string;
     readonly at: number;
   }) => void;
@@ -464,6 +499,26 @@ export class BotWssServer {
       }
     }
     return false;
+  }
+
+  getActiveGroupAccountIds(groupId: string): string[] {
+    const accounts: string[] = [];
+    for (const conn of this.#connections) {
+      if (
+        !conn.closed &&
+        conn.authenticated &&
+        conn.session &&
+        conn.ws.readyState === WebSocket.OPEN &&
+        (conn.groupWatches.has(groupId) || conn.session.groupScope?.groupId === groupId)
+      ) {
+        const accountId = conn.session.accountId;
+        if (isAccountId(accountId) && !accounts.includes(accountId)) {
+          accounts.push(accountId);
+          if (accounts.length >= BOT_GROUP_PUSH_MAX_ACCOUNTS) break;
+        }
+      }
+    }
+    return accounts;
   }
 
   getActiveTurnSnapshot(botId: string, accountId: string): BotActiveTurnSnapshot | null {
@@ -1495,27 +1550,120 @@ export class BotWssServer {
 
   /** Filter by current group scope at the point of emission. Multi-account fanout can supply a live member ACL here. */
   private broadcastGroupFrame(group: BotGroupRecord, frame: BotGroupPushFrame): void {
+    const groupKind = group.visibilityMode === "multi_account" ? "shared" : "personal";
+    let outgoing: BotGroupPushFrame = frame;
+    let notifyHumanMessage: { readonly messageId: string; readonly senderAccountId: string; readonly mentionedAccountIds: readonly string[]; readonly at: number } | null = null;
+    if (frame.t === "bot/group/message/created" && groupKind === "shared" && frame.message.senderKind === "account") {
+      const mentionedAccountIds = (frame.message.mentions ?? []).filter(isAccountId).slice(0, BOT_GROUP_PUSH_MAX_ACCOUNTS);
+      const kind = mentionedAccountIds.length > 0 ? "bot/group-mention" : "bot/group-message";
+      const pushEventId = makeBotGroupPushEventId(
+        this.#admission.nodeId,
+        group.groupId,
+        kind,
+        `msg:${frame.message.messageId}`,
+        nodeSha256Hex,
+      );
+      outgoing = { ...frame, pushEventId };
+      notifyHumanMessage = {
+        messageId: frame.message.messageId,
+        senderAccountId: frame.message.senderId,
+        mentionedAccountIds,
+        at: frame.message.createdAt,
+      };
+    } else if (frame.t === "bot/group/chain/started" && groupKind === "shared" && frame.message.senderKind === "account") {
+      const mentionedAccountIds = (frame.message.mentions ?? []).filter(isAccountId).slice(0, BOT_GROUP_PUSH_MAX_ACCOUNTS);
+      notifyHumanMessage = {
+        messageId: frame.message.messageId,
+        senderAccountId: frame.message.senderId,
+        mentionedAccountIds,
+        at: frame.message.createdAt,
+      };
+    } else if (
+      frame.t === "bot/group/chain/terminal" &&
+      groupKind === "personal" &&
+      (frame.status === "completed" || frame.status === "failed" || frame.status === "partial")
+    ) {
+      const pushEventId = makeBotGroupPushEventId(
+        this.#admission.nodeId,
+        group.groupId,
+        "bot/group-message",
+        `chain:${frame.chainId}`,
+        nodeSha256Hex,
+      );
+      outgoing = { ...frame, pushEventId };
+    } else if (frame.t === "bot/group/confirm/request" && groupKind === "personal") {
+      const pushEventId = makeBotGroupPushEventId(
+        this.#admission.nodeId,
+        group.groupId,
+        "bot/group-confirm-request",
+        `confirm:${frame.confirmation.confirmId}`,
+        nodeSha256Hex,
+      );
+      outgoing = { ...frame, pushEventId };
+    }
+
     for (const conn of this.#connections) {
       const session = conn.session;
       if (conn.closed || !session?.context.groups?.enabled || !this.isGroupViewer(session, group)
         || (!session.groupScope && !this.#admission.checkRuntimeAccess(session).allowed)) continue;
-      if (frame.t === "bot/group/changed") {
-        if (frame.change === "deleted") conn.groupWatches.delete(group.groupId);
+      if (outgoing.t === "bot/group/changed") {
+        if (outgoing.change === "deleted") conn.groupWatches.delete(group.groupId);
         else if (conn.groupWatches.has(group.groupId)) conn.groupWatches.set(group.groupId, group.revision);
-        this.sendFrame(conn, frame);
+        this.sendFrame(conn, outgoing);
         continue;
       }
       if (group.visibilityMode === "single_account" && !conn.groupWatches.has(group.groupId)) continue;
-      if (group.visibilityMode === "multi_account" && (frame.t === "bot/group/confirm/request" || frame.t === "bot/group/confirm/closed")) continue;
-      if (frame.t === "bot/group/confirm/request" && isDshWriteTool(frame.confirmation.toolName)
-        && !this.canSeeDshHost(this.#admission.resolveGroupSpeaker(session, frame.speakerBotId), frame.confirmation.argsPreview.hostId)) continue;
-      if (frame.t === "bot/group/turn/terminal" && frame.message) {
-        const message = this.groupMessageForViewer(session, frame.message);
+      if (group.visibilityMode === "multi_account" && (outgoing.t === "bot/group/confirm/request" || outgoing.t === "bot/group/confirm/closed")) continue;
+      if (outgoing.t === "bot/group/confirm/request" && isDshWriteTool(outgoing.confirmation.toolName)
+        && !this.canSeeDshHost(this.#admission.resolveGroupSpeaker(session, outgoing.speakerBotId), outgoing.confirmation.argsPreview.hostId)) continue;
+      if (outgoing.t === "bot/group/turn/terminal" && outgoing.message) {
+        const message = this.groupMessageForViewer(session, outgoing.message);
         const { metadata: _metadata, ...plain } = message;
-        this.sendFrame(conn, { ...frame, message }, () => ({ ...frame, message: plain }));
+        const turnFrame = outgoing;
+        this.sendFrame(conn, { ...turnFrame, message }, () => ({ ...turnFrame, message: plain }));
       } else {
-        this.sendFrame(conn, frame);
+        this.sendFrame(conn, outgoing);
       }
+    }
+
+    const onlineAccountIds = this.getActiveGroupAccountIds(group.groupId);
+    if (notifyHumanMessage && isAccountId(notifyHumanMessage.senderAccountId)) {
+      this.#options.onGroupMessageCreated?.({
+        groupId: group.groupId,
+        groupKind: "shared",
+        messageId: notifyHumanMessage.messageId,
+        senderAccountId: notifyHumanMessage.senderAccountId,
+        mentionedAccountIds: notifyHumanMessage.mentionedAccountIds,
+        at: notifyHumanMessage.at,
+        onlineAccountIds,
+      });
+    } else if (outgoing.t === "bot/group/chain/terminal" && groupKind === "personal") {
+      if (outgoing.status === "completed" || outgoing.status === "failed" || outgoing.status === "partial") {
+        this.#options.onGroupChainTerminal?.({
+          groupId: group.groupId,
+          groupKind: "personal",
+          ownerAccountId: group.ownerAccountId,
+          chainId: outgoing.chainId,
+          status: outgoing.status,
+          at: outgoing.finishedAt,
+          onlineAccountIds,
+        });
+      }
+    } else if (outgoing.t === "bot/group/confirm/request" && groupKind === "personal") {
+      this.#options.onGroupConfirmRequest?.({
+        groupId: group.groupId,
+        ownerAccountId: group.ownerAccountId,
+        confirmId: outgoing.confirmation.confirmId,
+        expiresAt: outgoing.confirmation.expiresAt,
+        at: outgoing.confirmation.createdAt,
+        onlineAccountIds,
+      });
+    } else if (outgoing.t === "bot/group/confirm/closed" && groupKind === "personal") {
+      this.#options.onGroupConfirmClosed?.({
+        groupId: group.groupId,
+        confirmId: outgoing.confirmId,
+        at: this.#now(),
+      });
     }
   }
 
@@ -3198,6 +3346,14 @@ export class BotWssServer {
           threadId: event.threadId,
           seq,
           confirmation: event.confirmation,
+          pushEventId: makeBotPushEventId(
+            this.#admission.nodeId,
+            buf.botId,
+            "bot/confirm-request",
+            buf.threadId,
+            `${buf.botId}:${buf.accountId}:${event.confirmation.confirmId}`,
+            nodeSha256Hex,
+          ),
         };
         break;
       case "confirm_closed":
@@ -3233,6 +3389,18 @@ export class BotWssServer {
           ...(event.deliverables !== undefined ? { deliverables: event.deliverables } : {}),
           ...(event.error !== undefined ? { error: event.error } : {}),
           finishedAt: event.finishedAt,
+          ...(event.status === "completed" || event.status === "failed" || event.status === "incomplete"
+            ? {
+                pushEventId: makeBotPushEventId(
+                  this.#admission.nodeId,
+                  buf.botId,
+                  "bot/turn-ended",
+                  buf.threadId,
+                  `${buf.botId}:${buf.accountId}:${event.turnId}`,
+                  nodeSha256Hex,
+                ),
+              }
+            : {}),
         };
         break;
     }

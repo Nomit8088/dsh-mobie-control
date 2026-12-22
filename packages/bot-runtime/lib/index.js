@@ -566,6 +566,64 @@ export function createBotRuntimeServer(options) {
                 at: evt.at,
             });
         },
+        onGroupMessageCreated: evt => {
+            // D1: in shared collaboration groups, human messages notify members (mentions get bot/group-mention,
+            // and bot/group-message carries mentionedAccountIds so Gateway avoids double-delivering).
+            if (evt.groupKind !== "shared")
+                return;
+            if (evt.mentionedAccountIds.length > 0) {
+                notificationsRef?.notifyGroupMention({
+                    groupId: evt.groupId,
+                    groupKind: "shared",
+                    stableKey: `msg:${evt.messageId}`,
+                    senderAccountId: evt.senderAccountId,
+                    mentionedAccountIds: evt.mentionedAccountIds,
+                    onlineAccountIds: evt.onlineAccountIds,
+                    at: evt.at,
+                });
+            }
+            notificationsRef?.notifyGroupMessage({
+                groupId: evt.groupId,
+                groupKind: "shared",
+                stableKey: `msg:${evt.messageId}`,
+                senderAccountId: evt.senderAccountId,
+                mentionedAccountIds: evt.mentionedAccountIds,
+                onlineAccountIds: evt.onlineAccountIds,
+                at: evt.at,
+            });
+        },
+        onGroupChainTerminal: evt => {
+            // D1: only personal groups notify on Bot chain terminal; shared group Bot replies stay quiet.
+            if (evt.groupKind !== "personal")
+                return;
+            if (evt.status === "completed" || evt.status === "failed" || evt.status === "partial") {
+                notificationsRef?.notifyGroupMessage({
+                    groupId: evt.groupId,
+                    groupKind: "personal",
+                    stableKey: `chain:${evt.chainId}`,
+                    ownerAccountId: evt.ownerAccountId,
+                    onlineAccountIds: evt.onlineAccountIds,
+                    at: evt.at,
+                });
+            }
+        },
+        onGroupConfirmRequest: evt => {
+            notificationsRef?.notifyGroupConfirmRequest({
+                groupId: evt.groupId,
+                ownerAccountId: evt.ownerAccountId,
+                confirmId: evt.confirmId,
+                expiresAt: evt.expiresAt,
+                onlineAccountIds: evt.onlineAccountIds,
+                at: evt.at,
+            });
+        },
+        onGroupConfirmClosed: evt => {
+            notificationsRef?.revokeGroupConfirmNotification({
+                groupId: evt.groupId,
+                confirmId: evt.confirmId,
+                at: evt.at,
+            });
+        },
     });
     serverRef = server;
     const unsubscribeComputerBridgeEngine = computerBridge
@@ -685,6 +743,7 @@ export function createBotRuntimeServer(options) {
             nodeId: config.nodeId,
             admission,
             publishEvent: (req, signal) => platformSync.publishPushEvent(req, signal),
+            publishGroupEvent: (req, signal) => platformSync.publishGroupPushEvent(req, signal),
             taskPushCapabilities: (req, signal) => platformSync.taskPushCapabilities(req, signal),
             now: () => getTime().now,
             retryDelayMs: syncOpts.notificationRetryDelayMs,

@@ -7,7 +7,7 @@ import { createServer as createHttpServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { WebSocket, WebSocketServer } from "ws";
-import { BOT_CAP_COMPUTER, BOT_CAP_MODEL_OPTIONS, BOT_CAP_MANAGED_SKILLS, BOT_CAP_MANAGED_SKILLS_DISPATCH, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_REASONING, BOT_CAP_SCHEDULES, BOT_CAP_THREAD_SUGGEST, BOT_CLI_CONNECTORS, BOT_DEFAULT_LIMITS, BOT_CAP_GROUPS, BOT_SHARED_GROUP_ANCHOR, isBotGroupRpcMethod, isBotKnowledgeRpcMethod, isBotSpaceRpcMethod, isBotPersonalAvatar, BOT_GOOGLE_CALLBACK_PATH, BOT_GOOGLE_SERVICES, BOT_MAIL_PROVIDERS, BOT_MCP_CLIENT_METADATA_PATH, BOT_MCP_OAUTH_CALLBACK_PATH, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, botMainThreadId, botValueCanonicalJson, checkBotPersonalLegacyInstructions, encodeBotFrame, parseBotClientFrame, toBotWireError, } from "@dsh-mobile/protocol";
+import { BOT_CAP_COMPUTER, BOT_CAP_MODEL_OPTIONS, BOT_CAP_MANAGED_SKILLS, BOT_CAP_MANAGED_SKILLS_DISPATCH, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_REASONING, BOT_CAP_SCHEDULES, BOT_CAP_THREAD_SUGGEST, BOT_CLI_CONNECTORS, BOT_DEFAULT_LIMITS, BOT_GROUP_PUSH_MAX_ACCOUNTS, BOT_CAP_GROUPS, BOT_SHARED_GROUP_ANCHOR, isAccountId, isBotGroupRpcMethod, isBotKnowledgeRpcMethod, isBotSpaceRpcMethod, makeBotGroupPushEventId, makeBotPushEventId, isBotPersonalAvatar, BOT_GOOGLE_CALLBACK_PATH, BOT_GOOGLE_SERVICES, BOT_MAIL_PROVIDERS, BOT_MCP_CLIENT_METADATA_PATH, BOT_MCP_OAUTH_CALLBACK_PATH, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, botMainThreadId, botValueCanonicalJson, checkBotPersonalLegacyInstructions, encodeBotFrame, parseBotClientFrame, toBotWireError, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex, } from "./admission.js";
 import { appConnectorAccessForSession } from "./app-connector-access.js";
 import { isDshWriteTool } from "./capabilities/dsh-dispatch.js";
@@ -211,6 +211,24 @@ export class BotWssServer {
             }
         }
         return false;
+    }
+    getActiveGroupAccountIds(groupId) {
+        const accounts = [];
+        for (const conn of this.#connections) {
+            if (!conn.closed &&
+                conn.authenticated &&
+                conn.session &&
+                conn.ws.readyState === WebSocket.OPEN &&
+                (conn.groupWatches.has(groupId) || conn.session.groupScope?.groupId === groupId)) {
+                const accountId = conn.session.accountId;
+                if (isAccountId(accountId) && !accounts.includes(accountId)) {
+                    accounts.push(accountId);
+                    if (accounts.length >= BOT_GROUP_PUSH_MAX_ACCOUNTS)
+                        break;
+                }
+            }
+        }
+        return accounts;
     }
     getActiveTurnSnapshot(botId, accountId) {
         const userKey = this.userKey(botId, accountId);
@@ -1184,34 +1202,111 @@ export class BotWssServer {
     }
     /** Filter by current group scope at the point of emission. Multi-account fanout can supply a live member ACL here. */
     broadcastGroupFrame(group, frame) {
+        const groupKind = group.visibilityMode === "multi_account" ? "shared" : "personal";
+        let outgoing = frame;
+        let notifyHumanMessage = null;
+        if (frame.t === "bot/group/message/created" && groupKind === "shared" && frame.message.senderKind === "account") {
+            const mentionedAccountIds = (frame.message.mentions ?? []).filter(isAccountId).slice(0, BOT_GROUP_PUSH_MAX_ACCOUNTS);
+            const kind = mentionedAccountIds.length > 0 ? "bot/group-mention" : "bot/group-message";
+            const pushEventId = makeBotGroupPushEventId(this.#admission.nodeId, group.groupId, kind, `msg:${frame.message.messageId}`, nodeSha256Hex);
+            outgoing = { ...frame, pushEventId };
+            notifyHumanMessage = {
+                messageId: frame.message.messageId,
+                senderAccountId: frame.message.senderId,
+                mentionedAccountIds,
+                at: frame.message.createdAt,
+            };
+        }
+        else if (frame.t === "bot/group/chain/started" && groupKind === "shared" && frame.message.senderKind === "account") {
+            const mentionedAccountIds = (frame.message.mentions ?? []).filter(isAccountId).slice(0, BOT_GROUP_PUSH_MAX_ACCOUNTS);
+            notifyHumanMessage = {
+                messageId: frame.message.messageId,
+                senderAccountId: frame.message.senderId,
+                mentionedAccountIds,
+                at: frame.message.createdAt,
+            };
+        }
+        else if (frame.t === "bot/group/chain/terminal" &&
+            groupKind === "personal" &&
+            (frame.status === "completed" || frame.status === "failed" || frame.status === "partial")) {
+            const pushEventId = makeBotGroupPushEventId(this.#admission.nodeId, group.groupId, "bot/group-message", `chain:${frame.chainId}`, nodeSha256Hex);
+            outgoing = { ...frame, pushEventId };
+        }
+        else if (frame.t === "bot/group/confirm/request" && groupKind === "personal") {
+            const pushEventId = makeBotGroupPushEventId(this.#admission.nodeId, group.groupId, "bot/group-confirm-request", `confirm:${frame.confirmation.confirmId}`, nodeSha256Hex);
+            outgoing = { ...frame, pushEventId };
+        }
         for (const conn of this.#connections) {
             const session = conn.session;
             if (conn.closed || !session?.context.groups?.enabled || !this.isGroupViewer(session, group)
                 || (!session.groupScope && !this.#admission.checkRuntimeAccess(session).allowed))
                 continue;
-            if (frame.t === "bot/group/changed") {
-                if (frame.change === "deleted")
+            if (outgoing.t === "bot/group/changed") {
+                if (outgoing.change === "deleted")
                     conn.groupWatches.delete(group.groupId);
                 else if (conn.groupWatches.has(group.groupId))
                     conn.groupWatches.set(group.groupId, group.revision);
-                this.sendFrame(conn, frame);
+                this.sendFrame(conn, outgoing);
                 continue;
             }
             if (group.visibilityMode === "single_account" && !conn.groupWatches.has(group.groupId))
                 continue;
-            if (group.visibilityMode === "multi_account" && (frame.t === "bot/group/confirm/request" || frame.t === "bot/group/confirm/closed"))
+            if (group.visibilityMode === "multi_account" && (outgoing.t === "bot/group/confirm/request" || outgoing.t === "bot/group/confirm/closed"))
                 continue;
-            if (frame.t === "bot/group/confirm/request" && isDshWriteTool(frame.confirmation.toolName)
-                && !this.canSeeDshHost(this.#admission.resolveGroupSpeaker(session, frame.speakerBotId), frame.confirmation.argsPreview.hostId))
+            if (outgoing.t === "bot/group/confirm/request" && isDshWriteTool(outgoing.confirmation.toolName)
+                && !this.canSeeDshHost(this.#admission.resolveGroupSpeaker(session, outgoing.speakerBotId), outgoing.confirmation.argsPreview.hostId))
                 continue;
-            if (frame.t === "bot/group/turn/terminal" && frame.message) {
-                const message = this.groupMessageForViewer(session, frame.message);
+            if (outgoing.t === "bot/group/turn/terminal" && outgoing.message) {
+                const message = this.groupMessageForViewer(session, outgoing.message);
                 const { metadata: _metadata, ...plain } = message;
-                this.sendFrame(conn, { ...frame, message }, () => ({ ...frame, message: plain }));
+                const turnFrame = outgoing;
+                this.sendFrame(conn, { ...turnFrame, message }, () => ({ ...turnFrame, message: plain }));
             }
             else {
-                this.sendFrame(conn, frame);
+                this.sendFrame(conn, outgoing);
             }
+        }
+        const onlineAccountIds = this.getActiveGroupAccountIds(group.groupId);
+        if (notifyHumanMessage && isAccountId(notifyHumanMessage.senderAccountId)) {
+            this.#options.onGroupMessageCreated?.({
+                groupId: group.groupId,
+                groupKind: "shared",
+                messageId: notifyHumanMessage.messageId,
+                senderAccountId: notifyHumanMessage.senderAccountId,
+                mentionedAccountIds: notifyHumanMessage.mentionedAccountIds,
+                at: notifyHumanMessage.at,
+                onlineAccountIds,
+            });
+        }
+        else if (outgoing.t === "bot/group/chain/terminal" && groupKind === "personal") {
+            if (outgoing.status === "completed" || outgoing.status === "failed" || outgoing.status === "partial") {
+                this.#options.onGroupChainTerminal?.({
+                    groupId: group.groupId,
+                    groupKind: "personal",
+                    ownerAccountId: group.ownerAccountId,
+                    chainId: outgoing.chainId,
+                    status: outgoing.status,
+                    at: outgoing.finishedAt,
+                    onlineAccountIds,
+                });
+            }
+        }
+        else if (outgoing.t === "bot/group/confirm/request" && groupKind === "personal") {
+            this.#options.onGroupConfirmRequest?.({
+                groupId: group.groupId,
+                ownerAccountId: group.ownerAccountId,
+                confirmId: outgoing.confirmation.confirmId,
+                expiresAt: outgoing.confirmation.expiresAt,
+                at: outgoing.confirmation.createdAt,
+                onlineAccountIds,
+            });
+        }
+        else if (outgoing.t === "bot/group/confirm/closed" && groupKind === "personal") {
+            this.#options.onGroupConfirmClosed?.({
+                groupId: group.groupId,
+                confirmId: outgoing.confirmId,
+                at: this.#now(),
+            });
         }
     }
     refreshGroupWatches() {
@@ -2853,6 +2948,7 @@ export class BotWssServer {
                     threadId: event.threadId,
                     seq,
                     confirmation: event.confirmation,
+                    pushEventId: makeBotPushEventId(this.#admission.nodeId, buf.botId, "bot/confirm-request", buf.threadId, `${buf.botId}:${buf.accountId}:${event.confirmation.confirmId}`, nodeSha256Hex),
                 };
                 break;
             case "confirm_closed":
@@ -2888,6 +2984,11 @@ export class BotWssServer {
                     ...(event.deliverables !== undefined ? { deliverables: event.deliverables } : {}),
                     ...(event.error !== undefined ? { error: event.error } : {}),
                     finishedAt: event.finishedAt,
+                    ...(event.status === "completed" || event.status === "failed" || event.status === "incomplete"
+                        ? {
+                            pushEventId: makeBotPushEventId(this.#admission.nodeId, buf.botId, "bot/turn-ended", buf.threadId, `${buf.botId}:${buf.accountId}:${event.turnId}`, nodeSha256Hex),
+                        }
+                        : {}),
                 };
                 break;
         }

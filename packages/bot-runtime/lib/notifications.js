@@ -1,6 +1,25 @@
 import { randomBytes } from "node:crypto";
-import { BOT_PUSH_EVENT_LIFETIME_MS, b64urlEncode, makeBotPushEventId, isBotTaskPushKind, parseBotPushEventRequest, } from "@dsh-mobile/protocol";
+import { BOT_GROUP_PUSH_MAX_ACCOUNTS, BOT_PUSH_EVENT_LIFETIME_MS, b64urlEncode, isAccountId, makeBotGroupPushEventId, makeBotPushEventId, isBotTaskPushKind, parseBotPushEventRequest, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex } from "./admission.js";
+function isUnsupportedHttpStatus(error) {
+    if (!error || typeof error !== "object")
+        return false;
+    const status = error.status;
+    return status === 404 || status === 405 || status === 501;
+}
+function normalizeBoundedAccountIds(ids) {
+    if (!ids || ids.length === 0)
+        return undefined;
+    const unique = [];
+    for (const id of ids) {
+        if (isAccountId(id) && !unique.includes(id)) {
+            unique.push(id);
+            if (unique.length >= BOT_GROUP_PUSH_MAX_ACCOUNTS)
+                break;
+        }
+    }
+    return unique.length > 0 ? unique : undefined;
+}
 function makeRequestId() {
     return `req_${b64urlEncode(randomBytes(16))}`;
 }
@@ -22,6 +41,7 @@ export class BotNotificationPublisher {
     #admission;
     #taskPushCapabilities;
     #publishEvent;
+    #publishGroupEvent;
     #now;
     #maxQueueSize;
     #maxRetries;
@@ -32,11 +52,13 @@ export class BotNotificationPublisher {
     #abortController = new AbortController();
     #draining = false;
     #stopped = false;
+    #groupPushUnsupported = false;
     constructor(options) {
         this.#nodeId = options.nodeId;
         this.#admission = options.admission;
         this.#taskPushCapabilities = options.taskPushCapabilities;
         this.#publishEvent = options.publishEvent;
+        this.#publishGroupEvent = options.publishGroupEvent;
         this.#now = options.now ?? (() => Date.now());
         this.#maxQueueSize = options.maxQueueSize ?? 256;
         this.#maxRetries = options.maxRetries ?? 5;
@@ -141,6 +163,7 @@ export class BotNotificationPublisher {
         if (!request)
             return false;
         return this.enqueue({
+            channel: "bot",
             request,
             botId: input.botId,
             accountId: input.accountId,
@@ -162,6 +185,7 @@ export class BotNotificationPublisher {
         if (!request)
             return false;
         return this.enqueue({
+            channel: "bot",
             request,
             botId: input.botId,
             accountId: input.accountId,
@@ -182,6 +206,7 @@ export class BotNotificationPublisher {
         if (!request)
             return false;
         return this.enqueue({
+            channel: "bot",
             request,
             botId: input.botId,
             accountId: input.accountId,
@@ -201,9 +226,141 @@ export class BotNotificationPublisher {
             expiresAt: occurredAt + BOT_PUSH_EVENT_LIFETIME_MS,
         };
         return this.enqueue({
+            channel: "bot",
             request,
             botId: input.botId,
             accountId: input.accountId,
+            attempts: 0,
+        });
+    }
+    buildGroupPublish(input) {
+        if (this.#stopped || !this.#publishGroupEvent || this.#groupPushUnsupported)
+            return null;
+        if (input.groupKind === "shared" && input.kind === "bot/group-confirm-request")
+            return null;
+        const access = this.#admission.checkGroupPushAccess(input.groupId, input.groupKind, input.ownerAccountId);
+        if (!access.allowed)
+            return null;
+        const occurredAt = input.occurredAt ?? this.#now();
+        const maxExpiresAt = occurredAt + BOT_PUSH_EVENT_LIFETIME_MS;
+        const rawExpiresAt = input.expiresAt ?? maxExpiresAt;
+        const expiresAt = Math.min(Math.max(occurredAt + 1_000, rawExpiresAt), maxExpiresAt);
+        const eventId = makeBotGroupPushEventId(this.#nodeId, input.groupId, input.kind, input.stableKey, nodeSha256Hex);
+        const mentionedAccountIds = normalizeBoundedAccountIds(input.mentionedAccountIds);
+        const onlineAccountIds = normalizeBoundedAccountIds(input.onlineAccountIds);
+        const resolvedSenderAccountId = input.senderAccountId && isAccountId(input.senderAccountId)
+            ? input.senderAccountId
+            : input.groupKind === "personal" && isAccountId(access.ownerAccountId)
+                ? access.ownerAccountId
+                : undefined;
+        return {
+            schemaVersion: 1,
+            action: "publish",
+            requestId: makeRequestId(),
+            eventId,
+            groupId: input.groupId,
+            groupKind: input.groupKind,
+            kind: input.kind,
+            ...(resolvedSenderAccountId ? { senderAccountId: resolvedSenderAccountId } : {}),
+            ...(mentionedAccountIds ? { mentionedAccountIds } : {}),
+            ...(input.kind === "bot/group-confirm-request" && input.confirmId ? { confirmId: input.confirmId } : {}),
+            policyRevision: access.policy.policyRevision,
+            occurredAt,
+            expiresAt,
+            ...(onlineAccountIds ? { onlineAccountIds } : {}),
+        };
+    }
+    notifyGroupMessage(input) {
+        const request = this.buildGroupPublish({
+            groupId: input.groupId,
+            groupKind: input.groupKind,
+            kind: "bot/group-message",
+            stableKey: input.stableKey,
+            ownerAccountId: input.ownerAccountId,
+            senderAccountId: input.senderAccountId,
+            mentionedAccountIds: input.mentionedAccountIds,
+            onlineAccountIds: input.onlineAccountIds,
+            occurredAt: input.at,
+            expiresAt: input.expiresAt,
+        });
+        if (!request)
+            return false;
+        return this.enqueue({
+            channel: "group",
+            request,
+            groupId: input.groupId,
+            groupKind: input.groupKind,
+            ...(input.ownerAccountId ? { ownerAccountId: input.ownerAccountId } : {}),
+            attempts: 0,
+        });
+    }
+    notifyGroupMention(input) {
+        const mentioned = normalizeBoundedAccountIds(input.mentionedAccountIds);
+        if (!mentioned?.length)
+            return false;
+        const request = this.buildGroupPublish({
+            groupId: input.groupId,
+            groupKind: input.groupKind,
+            kind: "bot/group-mention",
+            stableKey: input.stableKey,
+            ownerAccountId: input.ownerAccountId,
+            senderAccountId: input.senderAccountId,
+            mentionedAccountIds: mentioned,
+            onlineAccountIds: input.onlineAccountIds,
+            occurredAt: input.at,
+            expiresAt: input.expiresAt,
+        });
+        if (!request)
+            return false;
+        return this.enqueue({
+            channel: "group",
+            request,
+            groupId: input.groupId,
+            groupKind: input.groupKind,
+            ...(input.ownerAccountId ? { ownerAccountId: input.ownerAccountId } : {}),
+            attempts: 0,
+        });
+    }
+    notifyGroupConfirmRequest(input) {
+        const request = this.buildGroupPublish({
+            groupId: input.groupId,
+            groupKind: "personal",
+            kind: "bot/group-confirm-request",
+            stableKey: `confirm:${input.confirmId}`,
+            ownerAccountId: input.ownerAccountId,
+            confirmId: input.confirmId,
+            onlineAccountIds: input.onlineAccountIds,
+            occurredAt: input.at,
+            expiresAt: input.expiresAt,
+        });
+        if (!request)
+            return false;
+        return this.enqueue({
+            channel: "group",
+            request,
+            groupId: input.groupId,
+            groupKind: "personal",
+            ...(input.ownerAccountId ? { ownerAccountId: input.ownerAccountId } : {}),
+            attempts: 0,
+        });
+    }
+    revokeGroupConfirmNotification(input) {
+        if (this.#stopped || !this.#publishGroupEvent || this.#groupPushUnsupported)
+            return false;
+        const occurredAt = input.at ?? this.#now();
+        const eventId = makeBotGroupPushEventId(this.#nodeId, input.groupId, "bot/group-confirm-request", `confirm:${input.confirmId}`, nodeSha256Hex);
+        const request = {
+            schemaVersion: 1,
+            action: "revoke",
+            requestId: makeRequestId(),
+            eventId,
+            expiresAt: occurredAt + BOT_PUSH_EVENT_LIFETIME_MS,
+        };
+        return this.enqueue({
+            channel: "group",
+            request,
+            groupId: input.groupId,
+            groupKind: "personal",
             attempts: 0,
         });
     }
@@ -251,6 +408,45 @@ export class BotNotificationPublisher {
         try {
             while (!this.#stopped && this.#queue.length > 0) {
                 const item = this.#queue.shift();
+                if (item.channel === "group") {
+                    if (!this.#publishGroupEvent || this.#groupPushUnsupported)
+                        continue;
+                    if (item.request.action === "publish") {
+                        const access = this.#admission.checkGroupPushAccess(item.groupId, item.groupKind, item.ownerAccountId);
+                        if (!access.allowed)
+                            continue;
+                        if (item.request.policyRevision !== access.policy.policyRevision) {
+                            item.request = {
+                                ...item.request,
+                                requestId: makeRequestId(),
+                                policyRevision: access.policy.policyRevision,
+                            };
+                        }
+                    }
+                    try {
+                        const response = await this.#publishGroupEvent(item.request, this.#abortController.signal);
+                        if (response === null) {
+                            this.#groupPushUnsupported = true;
+                        }
+                    }
+                    catch (error) {
+                        if (this.#stopped || this.#abortController.signal.aborted)
+                            break;
+                        if (isUnsupportedHttpStatus(error)) {
+                            this.#groupPushUnsupported = true;
+                            continue;
+                        }
+                        item.attempts += 1;
+                        this.#onError?.(error, item.request);
+                        if (item.attempts < this.#maxRetries) {
+                            await this.sleep(this.#retryDelayMs * item.attempts);
+                            if (!this.#stopped && !this.#groupPushUnsupported) {
+                                this.#queue.unshift(item);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 // Live revocation fence before sending (for publish requests)
                 if (item.request.action === "publish") {
                     const access = this.checkPublishAccess(item.request.kind, item.botId, item.accountId);

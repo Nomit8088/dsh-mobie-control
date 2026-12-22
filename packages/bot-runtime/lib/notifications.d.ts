@@ -1,15 +1,16 @@
-import { type BotTaskPushKind, type BotTaskPushCapabilitiesRequest, type BotTaskPushCapabilitiesResponse, type BotPushEventRequest, type BotPushEventResponse } from "@dsh-mobile/protocol";
+import { type BotGroupPushEventRequest, type BotGroupPushEventResponse, type BotTaskPushKind, type BotTaskPushCapabilitiesRequest, type BotTaskPushCapabilitiesResponse, type BotPushEventRequest, type BotPushEventResponse } from "@dsh-mobile/protocol";
 import { type BotAdmissionController } from "./admission.ts";
 export interface BotNotificationPublisherOptions {
     readonly nodeId: string;
     readonly admission: BotAdmissionController;
     readonly taskPushCapabilities?: (request: BotTaskPushCapabilitiesRequest, signal?: AbortSignal) => Promise<BotTaskPushCapabilitiesResponse>;
     readonly publishEvent: (request: BotPushEventRequest, signal?: AbortSignal) => Promise<BotPushEventResponse>;
+    readonly publishGroupEvent?: (request: BotGroupPushEventRequest, signal?: AbortSignal) => Promise<BotGroupPushEventResponse | null>;
     readonly now?: () => number;
     readonly maxQueueSize?: number;
     readonly maxRetries?: number;
     readonly retryDelayMs?: number;
-    readonly onError?: (error: unknown, request: BotPushEventRequest) => void;
+    readonly onError?: (error: unknown, request: BotPushEventRequest | BotGroupPushEventRequest) => void;
 }
 /**
  * Desensitized Bot notification publisher (`bot/turn-ended`, `bot/confirm-request`,
@@ -76,6 +77,42 @@ export declare class BotNotificationPublisher {
         readonly botId: string;
         readonly accountId: string;
         readonly threadId: string;
+        readonly confirmId: string;
+        readonly at?: number;
+    }): boolean;
+    private buildGroupPublish;
+    notifyGroupMessage(input: {
+        readonly groupId: string;
+        readonly groupKind: "personal" | "shared";
+        readonly stableKey: string;
+        readonly ownerAccountId?: string;
+        readonly senderAccountId?: string;
+        readonly mentionedAccountIds?: readonly string[];
+        readonly onlineAccountIds?: readonly string[];
+        readonly at?: number;
+        readonly expiresAt?: number;
+    }): boolean;
+    notifyGroupMention(input: {
+        readonly groupId: string;
+        readonly groupKind: "personal" | "shared";
+        readonly stableKey: string;
+        readonly ownerAccountId?: string;
+        readonly senderAccountId?: string;
+        readonly mentionedAccountIds: readonly string[];
+        readonly onlineAccountIds?: readonly string[];
+        readonly at?: number;
+        readonly expiresAt?: number;
+    }): boolean;
+    notifyGroupConfirmRequest(input: {
+        readonly groupId: string;
+        readonly ownerAccountId?: string;
+        readonly confirmId: string;
+        readonly expiresAt: number;
+        readonly onlineAccountIds?: readonly string[];
+        readonly at?: number;
+    }): boolean;
+    revokeGroupConfirmNotification(input: {
+        readonly groupId: string;
         readonly confirmId: string;
         readonly at?: number;
     }): boolean;

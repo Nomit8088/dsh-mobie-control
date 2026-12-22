@@ -1,4 +1,4 @@
-import { type BotTaskDirectoryRequest, type BotTaskLeaseRequest, type BotTaskPushCapabilitiesRequest, type BotTaskPushCapabilitiesResponse, type BotDshLeaseRequest, type BotDescriptor, type BotNodeCapabilitiesReport, type BotNodeControlPollResponse, type BotNodeRegisterResponse, type BotNodeReportResponse, type BotNodeUsageReportResponse, type BotPushEventRequest, type BotPushEventResponse, type PlatformTime, type TrustKeyset } from "@dsh-mobile/protocol";
+import { type BotTaskDirectoryRequest, type BotTaskLeaseRequest, type BotGroupPushEventRequest, type BotGroupPushEventResponse, type BotTaskPushCapabilitiesRequest, type BotTaskPushCapabilitiesResponse, type BotDshLeaseRequest, type BotDescriptor, type BotNodeCapabilitiesReport, type BotNodeControlPollResponse, type BotNodeRegisterResponse, type BotNodeReportResponse, type BotNodeUsageReportResponse, type BotPushEventRequest, type BotPushEventResponse, type PlatformTime, type TrustKeyset } from "@dsh-mobile/protocol";
 import { type BotAdmissionController, type BotSessionActor, type Ed25519KeyPair, type PolicyApplyDiff } from "./admission.ts";
 import type { BotRuntimeConfig } from "./config.ts";
 import { type BotLedger, type PersonalBotDefinition } from "./ledger.ts";
@@ -118,6 +118,7 @@ export declare class BotPlatformSync {
     private exchangePersonal;
     taskPushCapabilities(request: BotTaskPushCapabilitiesRequest, signal?: AbortSignal): Promise<BotTaskPushCapabilitiesResponse>;
     publishPushEvent(request: BotPushEventRequest, signal?: AbortSignal): Promise<BotPushEventResponse>;
+    publishGroupPushEvent(request: BotGroupPushEventRequest, signal?: AbortSignal): Promise<BotGroupPushEventResponse | null>;
     private sleep;
     start(): void;
     stop(): Promise<void>;

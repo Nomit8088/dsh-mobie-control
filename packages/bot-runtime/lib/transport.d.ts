@@ -115,6 +115,37 @@ export interface BotWssServerOptions {
         readonly confirmId: string;
         readonly at: number;
     }) => void;
+    readonly onGroupMessageCreated?: (event: {
+        readonly groupId: string;
+        readonly groupKind: "personal" | "shared";
+        readonly messageId: string;
+        readonly senderAccountId: string;
+        readonly mentionedAccountIds: readonly string[];
+        readonly at: number;
+        readonly onlineAccountIds: readonly string[];
+    }) => void;
+    readonly onGroupChainTerminal?: (event: {
+        readonly groupId: string;
+        readonly groupKind: "personal" | "shared";
+        readonly ownerAccountId: string;
+        readonly chainId: string;
+        readonly status: "completed" | "cancelled" | "partial" | "failed";
+        readonly at: number;
+        readonly onlineAccountIds: readonly string[];
+    }) => void;
+    readonly onGroupConfirmRequest?: (event: {
+        readonly groupId: string;
+        readonly ownerAccountId: string;
+        readonly confirmId: string;
+        readonly expiresAt: number;
+        readonly at: number;
+        readonly onlineAccountIds: readonly string[];
+    }) => void;
+    readonly onGroupConfirmClosed?: (event: {
+        readonly groupId: string;
+        readonly confirmId: string;
+        readonly at: number;
+    }) => void;
 }
 /**
  * `/bot/v1` WebSocket transport server (designed to sit behind a TLS reverse proxy
@@ -133,6 +164,7 @@ export declare class BotWssServer {
     get url(): string;
     get activeConnectionCount(): number;
     hasActiveUserConnection(botId: string, accountId: string): boolean;
+    getActiveGroupAccountIds(groupId: string): string[];
     getActiveTurnSnapshot(botId: string, accountId: string): BotActiveTurnSnapshot | null;
     listen(): Promise<{
         host: string;

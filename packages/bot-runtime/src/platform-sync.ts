@@ -29,6 +29,7 @@ import {
   verifyBotTaskDirectory, verifyBotTaskLease, type BotTaskDirectoryRequest, type BotTaskLeaseRequest,
   PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH,
   PLATFORM_BOT_NODE_PUSH_EVENTS_PATH,
+  PLATFORM_BOT_NODE_GROUP_PUSH_EVENTS_PATH,
   PLATFORM_BOT_NODE_REGISTER_PATH,
   PLATFORM_BOT_NODE_REPORT_PATH,
   PLATFORM_BOT_NODE_USAGE_PATH,
@@ -48,8 +49,11 @@ import {
   parseBotNodeReportResponse,
   parseBotNodeUsageReportResponse,
   parseBotPersonalNodeSyncResponse,
+  parseBotGroupPushEventResponse,
   parseBotPushEventResponse,
   parseBotTaskPushCapabilitiesResponse,
+  type BotGroupPushEventRequest,
+  type BotGroupPushEventResponse,
   type BotTaskPushCapabilitiesRequest,
   type BotTaskPushCapabilitiesResponse,
   parseBotSigned,
@@ -207,6 +211,7 @@ export class BotPlatformSync {
   #usageTimer: NodeJS.Timeout | null = null;
   #nodeApproved = false;
   #personalSyncUnsupported = false;
+  #groupPushUnsupported = false;
   #personalSyncInFlight: Promise<void> | null = null;
   readonly #skillConsumer?: SkillConsumer;
   readonly #skillInventory?: BotSkillInventoryCache;
@@ -552,6 +557,10 @@ export class BotPlatformSync {
       if (opts.path === PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH && error instanceof PlatformSyncHttpError &&
           error.status === 400 && error.code === "request/invalid") {
         throw new PlatformSyncHttpError(404, "personal/sync-unsupported");
+      }
+      if (opts.path === PLATFORM_BOT_NODE_GROUP_PUSH_EVENTS_PATH && error instanceof PlatformSyncHttpError &&
+          error.status === 400 && error.code === "request/invalid") {
+        throw new PlatformSyncHttpError(404, "group-push/unsupported");
       }
       throw error;
     });
@@ -1185,6 +1194,34 @@ export class BotPlatformSync {
     const parsed = parseBotPushEventResponse(res.body);
     if (!parsed) {
       throw new BotError("authority/unavailable", "invalid bot-push event response");
+    }
+    return parsed;
+  }
+
+  async publishGroupPushEvent(
+    request: BotGroupPushEventRequest,
+    signal?: AbortSignal,
+  ): Promise<BotGroupPushEventResponse | null> {
+    if (this.#groupPushUnsupported) return null;
+    let res: { status: number; body: unknown };
+    try {
+      res = await this.authenticatedNodeRequest({
+        path: PLATFORM_BOT_NODE_GROUP_PUSH_EVENTS_PATH,
+        method: "POST",
+        purpose: "bot-node-push",
+        body: request,
+        signal,
+      });
+    } catch (error) {
+      if (error instanceof PlatformSyncHttpError && [404, 405, 501].includes(error.status)) {
+        this.#groupPushUnsupported = true;
+        return null;
+      }
+      throw error;
+    }
+    const parsed = parseBotGroupPushEventResponse(res.body);
+    if (!parsed) {
+      throw new BotError("authority/unavailable", "invalid bot-group-push event response");
     }
     return parsed;
   }

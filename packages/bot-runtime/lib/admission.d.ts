@@ -233,6 +233,18 @@ export declare class BotAdmissionController {
         readonly allowed: false;
         readonly reason: string;
     };
+    /**
+     * Group-level push authorization check (personal owner vs. signed shared-group membership).
+     * Fails closed on expired/untrusted policy, disabled node/account, or dissolved/stale group.
+     */
+    checkGroupPushAccess(groupId: string, groupKind: "personal" | "shared", ownerAccountId?: string): {
+        readonly allowed: true;
+        readonly policy: BotNodePolicySnapshot;
+        readonly ownerAccountId: string;
+    } | {
+        readonly allowed: false;
+        readonly reason: string;
+    };
     checkPersonalQueueAccess(session: BotSessionActor): BotRuntimeFenceResult;
     /**
      * Synchronous runtime access fence invoked on every streaming chunk, tool step,
