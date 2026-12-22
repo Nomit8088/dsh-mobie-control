@@ -61,6 +61,9 @@ export declare class PlatformBotGroups {
     private update;
     private join;
     private bumpMembership;
+    private invalidateGroupPushMember;
+    private invalidateGroupPush;
+    private invalidateNodeGroupPush;
     private removeMember;
     private leave;
     private remove;

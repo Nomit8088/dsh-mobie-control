@@ -272,12 +272,31 @@ export class PlatformBotGroups {
         this.run('UPDATE platform_bot_groups SET revision=?,membership_revision=?,updated_at=? WHERE group_id=?', increment(group.revision), revision, now, group.group_id);
         return revision;
     }
+    invalidateGroupPushMember(groupId, accountId) {
+        this.run(`UPDATE platform_bot_group_push_deliveries SET state='invalidated',claim_until=NULL,attempt_id=NULL
+       WHERE group_id=? AND shared=1 AND account_id=? AND state<>'invalidated'`, groupId, accountId);
+        this.run(`DELETE FROM platform_bot_group_push_preferences
+       WHERE group_id=? AND shared=1 AND registration_id IN (
+         SELECT registration_id FROM platform_push_channels WHERE account_id=?
+       )`, groupId, accountId);
+    }
+    invalidateGroupPush(groupId) {
+        this.run(`UPDATE platform_bot_group_push_deliveries SET state='invalidated',claim_until=NULL,attempt_id=NULL
+       WHERE group_id=? AND shared=1 AND state<>'invalidated'`, groupId);
+        this.run('DELETE FROM platform_bot_group_push_preferences WHERE group_id=? AND shared=1', groupId);
+    }
+    invalidateNodeGroupPush(nodeId) {
+        this.run(`UPDATE platform_bot_group_push_deliveries SET state='invalidated',claim_until=NULL,attempt_id=NULL
+       WHERE node_id=? AND state<>'invalidated'`, nodeId);
+        this.run('DELETE FROM platform_bot_group_push_preferences WHERE node_id=?', nodeId);
+    }
     removeMember(group, memberId, actorId, event, now, status = 'removed') {
         requirePlatform(memberId !== group.owner_account_id, 'group/owner-must-dissolve');
         const removedRevision = status === 'removed' ? increment(group.revision) : null;
         const result = this.run(`UPDATE platform_bot_group_members SET status=?,updated_at=?,removed_revision=coalesce(?,removed_revision)
       WHERE group_id=? AND account_id=? AND status='active'`, status, now, removedRevision, group.group_id, memberId);
         requirePlatform(result.changes === 1, 'permission/denied');
+        this.invalidateGroupPushMember(group.group_id, memberId);
         this.bumpMembership(group, now);
         this.store.audit(now, event, actorId, group.group_id, memberId);
     }
@@ -303,6 +322,7 @@ export class PlatformBotGroups {
         this.run("UPDATE platform_bot_group_members SET status='removed',updated_at=? WHERE group_id=? AND status='active'", now, group.group_id);
         this.run("UPDATE platform_bot_group_bots SET status='removed' WHERE group_id=? AND status='active'", group.group_id);
         this.run("UPDATE platform_bot_group_invites SET status='revoked' WHERE group_id=? AND status='active'", group.group_id);
+        this.invalidateGroupPush(group.group_id);
         this.store.audit(now, event, actorId, group.group_id, detail);
     }
     dissolve(accountId, input, now) {
@@ -386,6 +406,7 @@ export class PlatformBotGroups {
     retireNode(nodeId, now) {
         for (const group of this.nodeGroups(nodeId))
             this.retire(group, 'local:bot-group-authority', 'bot.group.node-revoked', now, nodeId);
+        this.invalidateNodeGroupPush(nodeId);
     }
     removeBot(nodeId, botId, now) {
         let changed = false;

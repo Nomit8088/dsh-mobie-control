@@ -1,4 +1,4 @@
-import { type BotTaskPushCapabilitiesRequest, type BotTaskPushCapabilitiesResponse, type BotPushEventRequest, type BotPushEventResponse, type BotPushPreferencesRequest, type BotPushPreferencesResponse, type BotPushResolveResponse, type BotPushStatusResponse } from '@dsh-mobile/protocol';
+import { type BotGroupPushEventRequest, type BotGroupPushEventResponse, type BotGroupPushPreferencesRequest, type BotGroupPushPreferencesResponse, type BotGroupPushStatusResponse, type BotTaskPushCapabilitiesRequest, type BotTaskPushCapabilitiesResponse, type BotPushEventRequest, type BotPushEventResponse, type BotPushPreferencesRequest, type BotPushPreferencesResponse, type BotPushResolveResponse, type BotPushStatusResponse } from '@dsh-mobile/protocol';
 import type { PlatformBots } from './platform-bots.ts';
 import type { PlatformControl } from './platform-control.ts';
 import type { PushAppIdentity } from './platform-push.ts';
@@ -35,6 +35,17 @@ export declare class PlatformBotPush {
     private eventStats;
     private authorizeFcmDelivery;
     resolve(identity: PushAppIdentity, deliveryId: string, now: number): BotPushResolveResponse;
+    private groupEligibility;
+    private eligibleGroupChannel;
+    groupStatus(identity: PushAppIdentity, nodeId: string, groupId: string, shared: boolean, now: number): BotGroupPushStatusResponse;
+    writeGroupPreferences(identity: PushAppIdentity, input: BotGroupPushPreferencesRequest, now: number): BotGroupPushPreferencesResponse;
+    private checkNewGroupEvent;
+    writeGroupEvent(nodeId: string, input: BotGroupPushEventRequest, now: number): BotGroupPushEventResponse;
+    private publishGroup;
+    private groupEventStats;
+    private authorizeGroupFcmDelivery;
+    private resolveGroup;
+    private invalidateGroupFcmDelivery;
     private invalidateFcmDelivery;
     private invalidateWebhookDelivery;
     private reap;
@@ -44,6 +55,10 @@ export declare class PlatformBotPush {
     private authorizeWebhookDelivery;
     private claimWebhook;
     private prepareWebhookDispatch;
+    private claimGroupFcm;
+    private dispatchGroupFcmMessage;
+    private finishGroupFcm;
+    private deliverGroupFcm;
     private deliverFcm;
     private drainOneWebhook;
     drain(): Promise<void>;

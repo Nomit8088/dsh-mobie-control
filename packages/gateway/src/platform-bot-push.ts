@@ -1,10 +1,21 @@
 import { randomBytes } from 'node:crypto';
 import type { SQLInputValue } from 'node:sqlite';
 import {
+  BOT_GROUP_PUSH_KINDS,
+  BOT_GROUP_PUSH_MAX_ACCOUNTS,
   BOT_PUSH_EVENT_LIFETIME_MS,
   BOT_PUSH_KINDS,
   BOT_TASK_PUSH_KINDS,
+  isBotGroupPushDeliveryId,
+  isBotPushDeliveryId,
   isBotTaskPushKind,
+  type BotGroupPushEventRequest,
+  type BotGroupPushEventResponse,
+  type BotGroupPushKind,
+  type BotGroupPushPreferencesRequest,
+  type BotGroupPushPreferencesResponse,
+  type BotGroupPushPublishRequest,
+  type BotGroupPushStatusResponse,
   type BotTaskPushCapabilitiesRequest,
   type BotTaskPushCapabilitiesResponse,
   PLATFORM_CLOCK_TOLERANCE_MS,
@@ -141,9 +152,64 @@ type BotWebhookDeliveryRow = {
   error_code: WebhookErrorCode | null;
 };
 
+type BotGroupSubRow = {
+  subscription_id: string;
+  registration_id: string;
+  node_id: string;
+  group_id: string;
+  shared: number;
+  kind: BotGroupPushKind;
+  enabled_at: number;
+};
+
+type BotGroupEventRow = {
+  node_id: string;
+  event_id: string;
+  group_id: string | null;
+  group_kind: 'personal' | 'shared' | null;
+  kind: BotGroupPushKind | null;
+  sender_account_id: string | null;
+  mentioned_json: string | null;
+  confirm_id: string | null;
+  target_digest: string | null;
+  policy_revision: number | null;
+  occurred_at: number | null;
+  expires_at: number;
+  retain_until: number;
+  revoked: number;
+};
+
+type BotGroupDeliveryRow = {
+  delivery_id: string;
+  node_id: string;
+  event_id: string;
+  group_id: string;
+  shared: number;
+  account_id: string;
+  subscription_id: string;
+  registration_id: string;
+  login_id: string;
+  generation: number;
+  epochs: string;
+  state: 'queued' | 'sending' | 'accepted' | 'invalidated';
+  next_at: number;
+  claim_until: number | null;
+  attempt_id: string | null;
+  attempts: number;
+  dispatched_at: number | null;
+  accepted_at: number | null;
+};
+
+type GroupEligibility = {
+  authEpoch: { account: number; node: number; registration: number; member?: number };
+  policyRevision: number;
+  policyExpiresAt: number;
+  loginAbsoluteExpiresAt: number;
+};
+
 type Claim = { deliveryId: string; attemptId: string; attempts: number };
 
-const opaqueId = (prefix: 'bps_' | 'bpd_' | 'bpa_' | 'bwd_' | 'bwa_') =>
+const opaqueId = (prefix: 'bps_' | 'bpd_' | 'bpa_' | 'bgs_' | 'bgd_' | 'bga_' | 'bwd_' | 'bwa_') =>
   prefix + randomBytes(24).toString('base64url');
 const digest = (value: unknown) => sha256(botCanonicalJson(value));
 
@@ -611,6 +677,10 @@ export class PlatformBotPush {
 
   resolve(identity: PushAppIdentity, deliveryId: string, now: number): BotPushResolveResponse {
     this.assertPhone(identity);
+    if (isBotGroupPushDeliveryId(deliveryId)) {
+      return this.resolveGroup(identity, deliveryId, now);
+    }
+    requirePlatform(isBotPushDeliveryId(deliveryId), 'resource/not-found');
     const row = this.get<BotDeliveryRow>('SELECT * FROM platform_bot_push_deliveries WHERE delivery_id=?', deliveryId);
     requirePlatform(
       row && row.registration_id === identity.registrationId && row.login_id === identity.loginId && row.dispatched_at !== null,
@@ -646,6 +716,499 @@ export class PlatformBotPush {
       eventId: row.event_id,
       expiresAt: live.expiresAt,
     };
+  }
+
+  private groupEligibility(
+    input: {
+      accountId: string;
+      loginId: string;
+      deviceId: string;
+      keyFingerprint: string;
+      registrationId: string;
+      nodeId: string;
+      groupId: string;
+      shared: boolean;
+    },
+    now: number,
+  ): GroupEligibility | null {
+    const account = this.get<{ status: string; account_epoch: number }>(
+      'SELECT status,account_epoch FROM platform_users WHERE account_id=?',
+      input.accountId,
+    );
+    if (account?.status !== 'active') return null;
+    const node = this.get<{ approval: string; status: string; node_epoch: number }>(
+      'SELECT approval,status,node_epoch FROM platform_bot_nodes WHERE node_id=?',
+      input.nodeId,
+    );
+    if (!node || node.approval !== 'approved' || node.status !== 'enabled') return null;
+    const phone = this.control.overlayPhone(input.accountId, input.registrationId);
+    if (!phone || phone.deviceId !== input.deviceId || phone.deviceKeyFingerprint !== input.keyFingerprint
+      || phone.status !== 'enabled' || phone.approval !== 'approved') return null;
+    const login = this.get<{ account_id: string; device_key_fingerprint: string; absolute_expires_at: number; revoked_at: number | null }>(
+      'SELECT account_id,device_key_fingerprint,absolute_expires_at,revoked_at FROM platform_login_sessions WHERE login_session_id=?',
+      input.loginId,
+    );
+    if (!login || login.account_id !== input.accountId || login.device_key_fingerprint !== input.keyFingerprint
+      || login.revoked_at !== null || login.absolute_expires_at <= now) return null;
+    const accountPolicy = this.get<{ node_id: string; status: string; multi: number | null }>(
+      `SELECT node_id,status,json_extract(permissions_json,'$.multiUserGroups') AS multi
+       FROM platform_bot_account_policies WHERE account_id=?`,
+      input.accountId,
+    );
+    if (!accountPolicy || accountPolicy.status !== 'enabled' || accountPolicy.node_id !== input.nodeId) return null;
+
+    const policy = tryAuthorized(() => this.bots.botPushPolicy(input.nodeId, now));
+    if (!policy || policy.nodeStatus !== 'enabled' || policy.nodeApproval !== 'approved'
+      || policy.nodeEpoch !== node.node_epoch) return null;
+    if (policy.revokedLoginSessions.some(r => r.loginSessionId === input.loginId)) return null;
+    const appliedAccount = policy.accountPolicies.find(a => a.accountId === input.accountId);
+    if (appliedAccount?.status !== 'enabled') return null;
+
+    if (input.shared) {
+      if (accountPolicy.multi !== 1 || appliedAccount.permissions.multiUserGroups !== true) return null;
+      const group = this.get<{ node_id: string; owner_account_id: string; status: string; group_epoch: number }>(
+        'SELECT node_id,owner_account_id,status,group_epoch FROM platform_bot_groups WHERE group_id=?',
+        input.groupId,
+      );
+      if (!group || group.status !== 'active' || group.node_id !== input.nodeId) return null;
+      const ownerActive = this.get<{ ok: number }>(
+        `SELECT 1 AS ok FROM platform_users u
+         JOIN platform_bot_account_policies p ON p.account_id=u.account_id
+         WHERE u.account_id=? AND u.status='active' AND p.node_id=? AND p.status='enabled'
+           AND json_extract(p.permissions_json,'$.multiUserGroups')=1`,
+        group.owner_account_id, input.nodeId,
+      );
+      if (!ownerActive) return null;
+      const member = this.get<{ status: string; member_epoch: number }>(
+        'SELECT status,member_epoch FROM platform_bot_group_members WHERE group_id=? AND account_id=?',
+        input.groupId, input.accountId,
+      );
+      if (!member || member.status !== 'active') return null;
+      const appliedGroup = policy.sharedGroups?.find(g => g.groupId === input.groupId && g.groupEpoch === group.group_epoch);
+      const appliedMember = appliedGroup?.members.find(m => m.accountId === input.accountId);
+      if (!appliedGroup || !appliedMember
+        || appliedMember.memberEpoch !== member.member_epoch
+        || appliedMember.accountEpoch !== account.account_epoch) return null;
+      return {
+        authEpoch: {
+          account: account.account_epoch,
+          node: node.node_epoch,
+          registration: phone.registrationEpoch,
+          member: member.member_epoch,
+        },
+        policyRevision: policy.policyRevision,
+        policyExpiresAt: policy.expiresAt,
+        loginAbsoluteExpiresAt: login.absolute_expires_at,
+      };
+    }
+
+    // Personal group must not collide with any active shared group ID.
+    if (this.get("SELECT 1 FROM platform_bot_groups WHERE group_id=? AND status='active'", input.groupId)) return null;
+    return {
+      authEpoch: {
+        account: account.account_epoch,
+        node: node.node_epoch,
+        registration: phone.registrationEpoch,
+      },
+      policyRevision: policy.policyRevision,
+      policyExpiresAt: policy.expiresAt,
+      loginAbsoluteExpiresAt: login.absolute_expires_at,
+    };
+  }
+
+  private eligibleGroupChannel(
+    channel: ChannelRow | undefined,
+    nodeId: string,
+    groupId: string,
+    shared: boolean,
+    policyRevision: number,
+    now: number,
+  ): GroupEligibility | null {
+    if (!channel?.token || !this.providers.has(channel.provider)
+      || this.latestLogin(channel.device_id, channel.key_fingerprint) !== channel.login_id) return null;
+    const phone = this.control.overlayPhone(channel.account_id, channel.registration_id);
+    if (phone?.deviceId !== channel.device_id || phone.deviceKeyFingerprint !== channel.key_fingerprint
+      || phone.registrationEpoch !== channel.registration_epoch) return null;
+    const elig = this.groupEligibility({
+      accountId: channel.account_id,
+      loginId: channel.login_id,
+      deviceId: channel.device_id,
+      keyFingerprint: channel.key_fingerprint,
+      registrationId: channel.registration_id,
+      nodeId,
+      groupId,
+      shared,
+    }, now);
+    if (!elig || elig.policyRevision !== policyRevision) return null;
+    return elig;
+  }
+
+  groupStatus(
+    identity: PushAppIdentity,
+    nodeId: string,
+    groupId: string,
+    shared: boolean,
+    now: number,
+  ): BotGroupPushStatusResponse {
+    const phone = this.assertPhone(identity);
+    const elig = this.groupEligibility({
+      accountId: identity.accountId,
+      loginId: identity.loginId,
+      deviceId: identity.deviceId,
+      keyFingerprint: identity.keyFingerprint,
+      registrationId: identity.registrationId,
+      nodeId,
+      groupId,
+      shared,
+    }, now);
+    requirePlatform(elig, 'permission/denied');
+    const presence = this.bots.nodePresence(nodeId, now);
+    const nodeAvailable = this.hasDeviceProvider() && presence.state === 'online';
+    const base = { schemaVersion: 1 as const, nodeAvailable };
+    const channel = this.channel(identity.registrationId);
+    if (channel?.login_id !== identity.loginId) {
+      return { ...base, channelGeneration: null, channelActive: false, channelState: 'missing' };
+    }
+    if (channel.token && channel.registration_epoch === phone.registrationEpoch) {
+      return { ...base, channelGeneration: channel.generation, channelActive: true, channelState: 'active' };
+    }
+    return {
+      ...base,
+      channelGeneration: channel.generation,
+      channelActive: false,
+      channelState: channel.invalid_token_digest ? 'invalid-token' : 'retired',
+    };
+  }
+
+  writeGroupPreferences(
+    identity: PushAppIdentity,
+    input: BotGroupPushPreferencesRequest,
+    now: number,
+  ): BotGroupPushPreferencesResponse {
+    const phone = this.assertPhone(identity);
+    const channel = this.channel(identity.registrationId);
+    requirePlatform(
+      channel?.login_id === identity.loginId &&
+      channel.generation === input.channelGeneration &&
+      channel.registration_epoch === phone.registrationEpoch,
+      'revision/conflict',
+    );
+    const sharedFlag = input.shared ? 1 : 0;
+    requirePlatform(!(input.shared && input.kinds.includes('bot/group-confirm-request')), 'permission/denied');
+    const kinds = BOT_GROUP_PUSH_KINDS.filter(kind => input.kinds.includes(kind));
+    const serialized = botCanonicalJson(kinds);
+    if (kinds.length > 0) {
+      requirePlatform(this.providers.has(channel.provider) && channel.token, 'authority/unavailable');
+      requirePlatform(
+        this.groupEligibility({
+          accountId: identity.accountId,
+          loginId: identity.loginId,
+          deviceId: identity.deviceId,
+          keyFingerprint: identity.keyFingerprint,
+          registrationId: identity.registrationId,
+          nodeId: input.nodeId,
+          groupId: input.groupId,
+          shared: input.shared,
+        }, now),
+        'permission/denied',
+      );
+    }
+    const current = this.get<{ revision: number; kinds: string }>(
+      `SELECT revision,kinds FROM platform_bot_group_push_preferences
+       WHERE registration_id=? AND node_id=? AND group_id=? AND shared=?`,
+      identity.registrationId, input.nodeId, input.groupId, sharedFlag,
+    );
+    requirePlatform(!current || input.revision >= current.revision, 'revision/conflict');
+    requirePlatform(current?.revision !== input.revision || current.kinds === serialized, 'revision/conflict');
+    if (!current && kinds.length === 0) {
+      requirePlatform(
+        this.groupEligibility({
+          accountId: identity.accountId,
+          loginId: identity.loginId,
+          deviceId: identity.deviceId,
+          keyFingerprint: identity.keyFingerprint,
+          registrationId: identity.registrationId,
+          nodeId: input.nodeId,
+          groupId: input.groupId,
+          shared: input.shared,
+        }, now),
+        'permission/denied',
+      );
+    }
+
+    return this.request<BotGroupPushPreferencesResponse>(now, identity.loginId, 'bot-group-preferences', input, () => {
+      if (!current) {
+        const count = this.get<{ count: number }>('SELECT count(*) AS count FROM platform_bot_group_push_preferences');
+        requirePlatform(count && count.count < MAX_PREFERENCES, 'rate/limited');
+      }
+      const existingRows = this.all<BotGroupSubRow>(
+        `SELECT * FROM platform_bot_group_push_subscriptions
+         WHERE registration_id=? AND node_id=? AND group_id=? AND shared=?`,
+        identity.registrationId, input.nodeId, input.groupId, sharedFlag,
+      );
+      const existingByKind = new Map(existingRows.map(r => [r.kind, r]));
+      this.run(
+        `INSERT INTO platform_bot_group_push_preferences VALUES(?,?,?,?,?,?)
+         ON CONFLICT(registration_id,node_id,group_id,shared) DO UPDATE SET revision=excluded.revision,kinds=excluded.kinds`,
+        identity.registrationId, input.nodeId, input.groupId, sharedFlag, input.revision, serialized,
+      );
+      for (const row of existingRows) {
+        if (kinds.includes(row.kind)) continue;
+        this.run(
+          `UPDATE platform_bot_group_push_deliveries SET state='invalidated',claim_until=NULL,attempt_id=NULL
+           WHERE subscription_id=? AND state<>'invalidated'`,
+          row.subscription_id,
+        );
+        this.run('DELETE FROM platform_bot_group_push_subscriptions WHERE subscription_id=?', row.subscription_id);
+      }
+      const subscriptions = kinds.map(kind => {
+        const prior = existingByKind.get(kind);
+        if (prior) return { kind, subscriptionId: prior.subscription_id };
+        const subscriptionId = opaqueId('bgs_');
+        this.run(
+          'INSERT INTO platform_bot_group_push_subscriptions VALUES(?,?,?,?,?,?,?)',
+          subscriptionId, identity.registrationId, input.nodeId, input.groupId, sharedFlag, kind, now,
+        );
+        return { kind, subscriptionId };
+      });
+      return { schemaVersion: 1, revision: input.revision, subscriptions };
+    });
+  }
+
+  private checkNewGroupEvent(nodeId: string): void {
+    const total = this.get<{ count: number }>('SELECT count(*) AS count FROM platform_bot_group_push_events');
+    requirePlatform(total && total.count < MAX_EVENTS, 'rate/limited');
+    const perNode = this.get<{ count: number }>('SELECT count(*) AS count FROM platform_bot_group_push_events WHERE node_id=?', nodeId);
+    requirePlatform(perNode && perNode.count < MAX_NODE_EVENTS, 'rate/limited');
+  }
+
+  writeGroupEvent(nodeId: string, input: BotGroupPushEventRequest, now: number): BotGroupPushEventResponse {
+    return this.request<BotGroupPushEventResponse>(now, nodeId, 'bot-group-event', input, () => {
+      requirePlatform(input.expiresAt <= now + BOT_PUSH_EVENT_LIFETIME_MS + PLATFORM_CLOCK_TOLERANCE_MS);
+      const previous = this.get<BotGroupEventRow>(
+        'SELECT * FROM platform_bot_group_push_events WHERE node_id=? AND event_id=?',
+        nodeId, input.eventId,
+      );
+      if (input.action === 'revoke') {
+        if (!previous) {
+          this.checkNewGroupEvent(nodeId);
+          this.run(
+            `INSERT INTO platform_bot_group_push_events(node_id,event_id,expires_at,retain_until,revoked) VALUES(?,?,?,?,1)`,
+            nodeId, input.eventId, input.expiresAt, now + BOT_PUSH_EVENT_LIFETIME_MS + PLATFORM_CLOCK_TOLERANCE_MS,
+          );
+        } else {
+          this.run('UPDATE platform_bot_group_push_events SET revoked=1 WHERE node_id=? AND event_id=?', nodeId, input.eventId);
+          this.run(
+            `UPDATE platform_bot_group_push_deliveries SET state='invalidated',claim_until=NULL,attempt_id=NULL
+             WHERE node_id=? AND event_id=? AND state<>'invalidated'`,
+            nodeId, input.eventId,
+          );
+        }
+        return { schemaVersion: 1, eventId: input.eventId, state: 'revoked' };
+      }
+      if (previous?.revoked) return { schemaVersion: 1, eventId: input.eventId, state: 'revoked' };
+      return this.publishGroup(nodeId, input, previous, now);
+    });
+  }
+
+  private publishGroup(
+    nodeId: string,
+    input: BotGroupPushPublishRequest,
+    previous: BotGroupEventRow | undefined,
+    now: number,
+  ): BotGroupPushEventResponse {
+    requirePlatform(this.hasDeviceProvider(), 'authority/unavailable');
+    const policy = this.bots.botPushPolicy(nodeId, now);
+    requirePlatform(input.occurredAt <= now + PLATFORM_CLOCK_TOLERANCE_MS && input.expiresAt > now, 'auth/expired');
+    requirePlatform(input.policyRevision === policy.policyRevision, 'revision/conflict');
+    const isShared = input.groupKind === 'shared';
+    const sharedFlag = isShared ? 1 : 0;
+    requirePlatform(!(isShared && input.kind === 'bot/group-confirm-request'), 'permission/denied');
+
+    const mentioned = input.mentionedAccountIds ? [...new Set(input.mentionedAccountIds)].slice(0, BOT_GROUP_PUSH_MAX_ACCOUNTS) : [];
+    const targetDigest = digest([
+      input.groupId, input.groupKind, input.kind, input.senderAccountId ?? null, mentioned,
+      input.confirmId ?? null, input.occurredAt, input.expiresAt,
+    ]);
+    requirePlatform(!previous || previous.target_digest === targetDigest, 'operation/conflict');
+    if (previous) return this.groupEventStats(nodeId, input.eventId);
+
+    let recipientAccounts: string[] = [];
+    if (isShared) {
+      const group = this.get<{ node_id: string; owner_account_id: string; status: string }>(
+        'SELECT node_id,owner_account_id,status FROM platform_bot_groups WHERE group_id=?',
+        input.groupId,
+      );
+      requirePlatform(group && group.status === 'active' && group.node_id === nodeId, 'permission/denied');
+      const activeMembers = this.all<{ account_id: string }>(
+        `SELECT m.account_id FROM platform_bot_group_members m
+         JOIN platform_users u ON u.account_id=m.account_id
+         JOIN platform_bot_account_policies p ON p.account_id=m.account_id AND p.node_id=?
+         WHERE m.group_id=? AND m.status='active' AND u.status='active' AND p.status='enabled'
+           AND json_extract(p.permissions_json,'$.multiUserGroups')=1
+         ORDER BY m.account_id`,
+        nodeId, input.groupId,
+      ).map(r => r.account_id);
+      const mentionedSet = new Set(mentioned);
+      recipientAccounts = activeMembers.filter(accountId => {
+        if (input.senderAccountId && accountId === input.senderAccountId) return false;
+        if (input.kind === 'bot/group-mention') return mentionedSet.has(accountId);
+        // Mentioned users receive bot/group-mention instead of a duplicate bot/group-message.
+        return !mentionedSet.has(accountId);
+      }).slice(0, BOT_GROUP_PUSH_MAX_ACCOUNTS);
+    } else {
+      // Personal group events must specify the single owner account and must not collide with shared groups.
+      requirePlatform(!this.get("SELECT 1 FROM platform_bot_groups WHERE group_id=? AND status='active'", input.groupId), 'permission/denied');
+      requirePlatform(input.senderAccountId, 'permission/denied');
+      const ownerEligible = this.get<{ ok: number }>(
+        `SELECT 1 AS ok FROM platform_users u
+         JOIN platform_bot_account_policies p ON p.account_id=u.account_id
+         WHERE u.account_id=? AND u.status='active' AND p.node_id=? AND p.status='enabled'`,
+        input.senderAccountId, nodeId,
+      );
+      requirePlatform(ownerEligible, 'permission/denied');
+      recipientAccounts = [input.senderAccountId];
+    }
+
+    this.checkNewGroupEvent(nodeId);
+    this.run(
+      `INSERT INTO platform_bot_group_push_events(
+         node_id,event_id,group_id,group_kind,kind,sender_account_id,mentioned_json,confirm_id,
+         target_digest,policy_revision,occurred_at,expires_at,retain_until,revoked
+       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0)`,
+      nodeId, input.eventId, input.groupId, input.groupKind, input.kind,
+      input.senderAccountId ?? null, mentioned.length > 0 ? botCanonicalJson(mentioned) : null,
+      input.confirmId ?? null, targetDigest, input.policyRevision, input.occurredAt, input.expiresAt,
+      input.expiresAt + BOT_PUSH_EVENT_LIFETIME_MS,
+    );
+
+    if (recipientAccounts.length > 0) {
+      const additions: { sub: BotGroupSubRow; channel: ChannelRow; accountId: string; epochs: string }[] = [];
+      for (const accountId of recipientAccounts) {
+        const subs = this.all<BotGroupSubRow>(
+          `SELECT s.* FROM platform_bot_group_push_subscriptions s
+           JOIN platform_push_channels c ON c.registration_id=s.registration_id
+           WHERE s.node_id=? AND s.group_id=? AND s.shared=? AND s.kind=? AND c.account_id=? AND c.token IS NOT NULL
+           ORDER BY s.registration_id`,
+          nodeId, input.groupId, sharedFlag, input.kind, accountId,
+        );
+        for (const sub of subs) {
+          if (sub.enabled_at > input.occurredAt + PLATFORM_CLOCK_TOLERANCE_MS) continue;
+          const channel = this.channel(sub.registration_id);
+          if (!channel || channel.bound_at > input.occurredAt + PLATFORM_CLOCK_TOLERANCE_MS) continue;
+          const elig = this.eligibleGroupChannel(channel, nodeId, input.groupId, isShared, input.policyRevision, now);
+          if (!elig) continue;
+          additions.push({ sub, channel, accountId, epochs: botCanonicalJson(elig.authEpoch) });
+        }
+      }
+      if (additions.length > 0) {
+        const count = this.get<{ count: number }>('SELECT count(*) AS count FROM platform_bot_group_push_deliveries');
+        requirePlatform(count && count.count + additions.length <= MAX_DELIVERIES, 'rate/limited');
+      }
+      for (const { sub, channel, accountId, epochs } of additions) {
+        this.run(
+          `INSERT OR IGNORE INTO platform_bot_group_push_deliveries(
+             delivery_id,node_id,event_id,group_id,shared,account_id,subscription_id,registration_id,login_id,generation,epochs,state,next_at
+           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,'queued',?)`,
+          opaqueId('bgd_'), nodeId, input.eventId, input.groupId, sharedFlag, accountId,
+          sub.subscription_id, channel.registration_id, channel.login_id, channel.generation, epochs, now,
+        );
+      }
+    }
+
+    return this.groupEventStats(nodeId, input.eventId);
+  }
+
+  private groupEventStats(nodeId: string, eventId: string): BotGroupPushEventResponse {
+    const fcm = this.get<{ queued: number; accepted: number; invalidated: number }>(
+      `SELECT count(CASE WHEN state IN ('queued','sending') THEN 1 END) AS queued,
+              count(accepted_at) AS accepted,
+              count(CASE WHEN state='invalidated' THEN 1 END) AS invalidated
+       FROM platform_bot_group_push_deliveries WHERE node_id=? AND event_id=?`,
+      nodeId, eventId,
+    )!;
+    return {
+      schemaVersion: 1,
+      eventId,
+      state: 'recorded',
+      queued: fcm.queued,
+      accepted: fcm.accepted,
+      invalidated: fcm.invalidated,
+    };
+  }
+
+  private authorizeGroupFcmDelivery(row: BotGroupDeliveryRow, now: number) {
+    if (row.state === 'invalidated') return null;
+    const event = this.get<BotGroupEventRow>(
+      'SELECT * FROM platform_bot_group_push_events WHERE node_id=? AND event_id=?',
+      row.node_id, row.event_id,
+    );
+    if (!event?.kind || !event.group_id || !event.group_kind
+      || event.revoked || event.expires_at <= now || event.policy_revision === null) return null;
+    const isShared = row.shared === 1;
+    if ((event.group_kind === 'shared') !== isShared) return null;
+    if (isShared && event.kind === 'bot/group-confirm-request') return null;
+    if (isShared && event.sender_account_id && event.sender_account_id === row.account_id) return null;
+    const sub = this.get<BotGroupSubRow>(
+      'SELECT * FROM platform_bot_group_push_subscriptions WHERE subscription_id=?',
+      row.subscription_id,
+    );
+    if (!sub || sub.registration_id !== row.registration_id || sub.node_id !== row.node_id
+      || sub.group_id !== event.group_id || sub.shared !== row.shared || sub.kind !== event.kind) return null;
+    const channel = this.channel(row.registration_id);
+    if (!channel?.token || channel.login_id !== row.login_id || channel.generation !== row.generation
+      || channel.account_id !== row.account_id) return null;
+    const elig = this.eligibleGroupChannel(channel, row.node_id, event.group_id, isShared, event.policy_revision, now);
+    if (!elig || botCanonicalJson(elig.authEpoch) !== row.epochs) return null;
+    return {
+      event,
+      channel,
+      token: channel.token,
+      expiresAt: Math.min(event.expires_at, elig.policyExpiresAt, elig.loginAbsoluteExpiresAt, now + PUSH_AUTHORIZATION_LIFETIME_MS),
+    };
+  }
+
+  private resolveGroup(identity: PushAppIdentity, deliveryId: string, now: number): BotPushResolveResponse {
+    const row = this.get<BotGroupDeliveryRow>('SELECT * FROM platform_bot_group_push_deliveries WHERE delivery_id=?', deliveryId);
+    requirePlatform(
+      row && row.registration_id === identity.registrationId && row.login_id === identity.loginId
+      && row.account_id === identity.accountId && row.dispatched_at !== null,
+      'resource/not-found',
+    );
+    const live = this.authorizeGroupFcmDelivery(row, now);
+    requirePlatform(
+      live && live.channel.device_id === identity.deviceId && live.channel.key_fingerprint === identity.keyFingerprint
+      && live.channel.account_id === identity.accountId && live.event.group_id && live.event.kind,
+      'resource/not-found',
+    );
+    if (live.event.kind === 'bot/group-confirm-request') {
+      requirePlatform(live.event.confirm_id, 'resource/not-found');
+      return {
+        schemaVersion: 1,
+        targetKind: 'group',
+        nodeId: row.node_id,
+        groupId: live.event.group_id,
+        shared: row.shared === 1,
+        kind: live.event.kind,
+        confirmId: live.event.confirm_id,
+        eventId: row.event_id,
+        expiresAt: live.expiresAt,
+      };
+    }
+    return {
+      schemaVersion: 1,
+      targetKind: 'group',
+      nodeId: row.node_id,
+      groupId: live.event.group_id,
+      shared: row.shared === 1,
+      kind: live.event.kind,
+      eventId: row.event_id,
+      expiresAt: live.expiresAt,
+    };
+  }
+
+  private invalidateGroupFcmDelivery(deliveryId: string): void {
+    this.run(`UPDATE platform_bot_group_push_deliveries SET state='invalidated',claim_until=NULL,attempt_id=NULL WHERE delivery_id=?`, deliveryId);
   }
 
   private invalidateFcmDelivery(deliveryId: string): void {
@@ -689,6 +1252,33 @@ export class PlatformBotPush {
        WHERE state IN ('queued','sending') AND EXISTS (
          SELECT 1 FROM platform_push_webhooks w
          WHERE w.webhook_id=platform_bot_webhook_deliveries.webhook_id AND w.enabled=0
+       )`,
+    );
+    this.run('DELETE FROM platform_bot_group_push_events WHERE retain_until<=?', now);
+    this.run(
+      `UPDATE platform_bot_group_push_deliveries SET state='invalidated',claim_until=NULL,attempt_id=NULL
+       WHERE state IN ('queued','sending') AND EXISTS (
+         SELECT 1 FROM platform_bot_group_push_events e
+         WHERE e.node_id=platform_bot_group_push_deliveries.node_id AND e.event_id=platform_bot_group_push_deliveries.event_id
+           AND (e.expires_at<=? OR e.revoked=1)
+       )`,
+      now,
+    );
+    this.run(
+      `UPDATE platform_bot_group_push_deliveries SET state='invalidated',claim_until=NULL,attempt_id=NULL
+       WHERE shared=1 AND state IN ('queued','sending') AND (
+         NOT EXISTS (SELECT 1 FROM platform_bot_groups g WHERE g.group_id=platform_bot_group_push_deliveries.group_id AND g.status='active')
+         OR NOT EXISTS (SELECT 1 FROM platform_bot_group_members m WHERE m.group_id=platform_bot_group_push_deliveries.group_id AND m.account_id=platform_bot_group_push_deliveries.account_id AND m.status='active')
+       )`,
+    );
+    this.run(
+      `UPDATE platform_bot_group_push_deliveries SET state='invalidated',claim_until=NULL,attempt_id=NULL
+       WHERE state IN ('queued','sending') AND NOT EXISTS (
+         SELECT 1 FROM platform_push_channels c
+         WHERE c.registration_id=platform_bot_group_push_deliveries.registration_id
+           AND c.login_id=platform_bot_group_push_deliveries.login_id
+           AND c.generation=platform_bot_group_push_deliveries.generation
+           AND c.token IS NOT NULL
        )`,
     );
   }
@@ -854,6 +1444,105 @@ export class PlatformBotPush {
     });
   }
 
+  private claimGroupFcm(): (Claim & { provider: PushDeviceProviderName }) | null {
+    const now = this.store.trustedNow();
+    const due = `SELECT d.* FROM platform_bot_group_push_deliveries d JOIN platform_bot_group_push_events e USING(node_id,event_id)
+      WHERE ((d.state='queued' AND d.next_at<=?) OR (d.state='sending' AND d.claim_until<=?))
+      AND e.expires_at>? AND e.revoked=0 ORDER BY d.next_at,d.delivery_id LIMIT 1`;
+    if (!this.get(due, now, now, now)) return null;
+    return this.store.transaction(time => {
+      const row = this.get<BotGroupDeliveryRow>(due, time, time, time);
+      if (!row) return null;
+      const live = row.attempts < MAX_FCM_ATTEMPTS ? this.authorizeGroupFcmDelivery(row, time) : null;
+      if (!live) {
+        this.invalidateGroupFcmDelivery(row.delivery_id);
+        return null;
+      }
+      const attemptId = opaqueId('bga_');
+      this.run(
+        `UPDATE platform_bot_group_push_deliveries SET state='sending',claim_until=?,attempt_id=?,attempts=attempts+1 WHERE delivery_id=?`,
+        time + CLAIM_MS, attemptId, row.delivery_id,
+      );
+      return { deliveryId: row.delivery_id, attemptId, attempts: row.attempts + 1, provider: live.channel.provider };
+    });
+  }
+
+  private dispatchGroupFcmMessage(claim: Claim): PushProviderMessage | null {
+    return this.store.transaction(now => {
+      const row = this.get<BotGroupDeliveryRow>('SELECT * FROM platform_bot_group_push_deliveries WHERE delivery_id=?', claim.deliveryId);
+      if (row?.state !== 'sending' || row.attempt_id !== claim.attemptId) return null;
+      const live = this.authorizeGroupFcmDelivery(row, now);
+      if (!live || live.expiresAt <= now) {
+        this.invalidateGroupFcmDelivery(row.delivery_id);
+        return null;
+      }
+      this.run('UPDATE platform_bot_group_push_deliveries SET dispatched_at=coalesce(dispatched_at,?) WHERE delivery_id=?', now, row.delivery_id);
+      return {
+        token: live.token,
+        ttlMs: live.expiresAt - now,
+        data: {
+          v: '1',
+          deliveryId: row.delivery_id,
+          subscriptionId: row.subscription_id,
+          eventId: row.event_id,
+          channelGeneration: String(row.generation),
+          expiresAt: String(live.expiresAt),
+        },
+      };
+    });
+  }
+
+  private finishGroupFcm(claim: Claim, result: PushProviderResult): void {
+    this.store.transaction(now => {
+      const row = this.get<BotGroupDeliveryRow>('SELECT * FROM platform_bot_group_push_deliveries WHERE delivery_id=?', claim.deliveryId);
+      if (row?.state !== 'sending' || row.attempt_id !== claim.attemptId) return;
+      if (result.status === 'accepted') {
+        this.run(
+          `UPDATE platform_bot_group_push_deliveries SET state='accepted',accepted_at=?,claim_until=NULL,attempt_id=NULL WHERE delivery_id=?`,
+          now, row.delivery_id,
+        );
+        return;
+      }
+      if (result.status === 'invalid-token') {
+        const channel = this.channel(row.registration_id);
+        if (channel?.login_id === row.login_id && channel.generation === row.generation && channel.token) {
+          this.run(
+            `UPDATE platform_push_channels SET token=NULL,invalid_token_digest=? WHERE registration_id=? AND login_id=? AND generation=?`,
+            sha256(channel.token), channel.registration_id, channel.login_id, channel.generation,
+          );
+        }
+      }
+      if (result.status === 'retry' && claim.attempts < MAX_FCM_ATTEMPTS) {
+        const providerDelay = Number.isSafeInteger(result.retryAfterMs) ? Math.max(0, result.retryAfterMs!) : 0;
+        const wait = Math.max(providerDelay, 1_000 * 2 ** (claim.attempts - 1));
+        const expiresAt = this.get<{ expires_at: number }>(
+          'SELECT expires_at FROM platform_bot_group_push_events WHERE node_id=? AND event_id=?', row.node_id, row.event_id,
+        )?.expires_at ?? 0;
+        if (wait < expiresAt - now) {
+          this.run(
+            `UPDATE platform_bot_group_push_deliveries SET state='queued',claim_until=NULL,attempt_id=NULL,next_at=? WHERE delivery_id=?`,
+            now + wait, row.delivery_id,
+          );
+          return;
+        }
+      }
+      this.invalidateGroupFcmDelivery(row.delivery_id);
+    });
+  }
+
+  private async deliverGroupFcm(provider: PushProvider, claim: Claim): Promise<void> {
+    const signal = AbortSignal.any([this.stopping.signal, AbortSignal.timeout(PROVIDER_TIMEOUT_MS)]);
+    let result: PushProviderResult | null;
+    try {
+      const sender = await untilAborted(signal, () => provider.prepare(signal));
+      const message = this.dispatchGroupFcmMessage(claim);
+      result = message && await untilAborted(signal, () => sender.send(message, signal));
+    } catch {
+      result = { status: 'retry' };
+    }
+    if (result && !this.stopping.signal.aborted) this.finishGroupFcm(claim, result);
+  }
+
   private async deliverFcm(provider: PushProvider, claim: Claim): Promise<void> {
     const signal = AbortSignal.any([this.stopping.signal, AbortSignal.timeout(PROVIDER_TIMEOUT_MS)]);
     let result: PushProviderResult | null;
@@ -891,6 +1580,16 @@ export class PlatformBotPush {
           continue;
         }
         await this.deliverFcm(provider, claim);
+      }
+      for (let i = 0; i < MAX_BATCH && !this.stopping.signal.aborted; i++) {
+        const claim = this.claimGroupFcm();
+        if (!claim) break;
+        const provider = this.providers.get(claim.provider);
+        if (!provider) {
+          this.store.transaction(() => this.invalidateGroupFcmDelivery(claim.deliveryId));
+          continue;
+        }
+        await this.deliverGroupFcm(provider, claim);
       }
     }
     if (this.webhooks.enabled) {

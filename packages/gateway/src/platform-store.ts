@@ -18,6 +18,7 @@ import { NAS_SCHEMA } from './platform-nas.ts';
 import {
   BOT_DSH_SCHEMA,
   BOT_DSH_TABLES, BOT_TASK_VERSION,
+  BOT_GROUP_PUSH_SCHEMA,
   BOT_SHARED_GROUP_SCHEMA,
   BOT_SHARED_GROUP_TABLES,
   BOT_MANAGEMENT_TABLES,
@@ -281,6 +282,8 @@ export class PlatformStore {
       for (const [name, type] of ENVIRONMENT_SETUP_COLUMNS) if (!setupColumns.has(name)) db.exec(`ALTER TABLE platform_environment_setup_runs ADD COLUMN ${name} ${type}`);
       // P7 space policy tables are additive on v24 and v25 alike; the final schema number is assigned at integration.
       db.exec(BOT_SPACE_SCHEMA);
+      // CET-19 Stage 2 group push tables are additive on v24 and v25 alike; old DBs open seamlessly.
+      db.exec(BOT_GROUP_PUSH_SCHEMA);
       if (version < VERSION) db.exec(`PRAGMA user_version=${VERSION};`);
       this.issuer = meta.issuer;
       this.sample(meta.trusted_now);
