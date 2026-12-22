@@ -72,6 +72,34 @@ internal object PublicWssPolicyTest {
       }
     }
 
+    test("accepts /api/v1/app/events allow-listed path and rejects query or unknown paths") {
+      val events = PublicWssPolicy.parseUrl("wss://platform.example.com/api/v1/app/events")
+      check(events.host == "platform.example.com" && events.port == 443 && events.path == "/api/v1/app/events")
+      val eventsPort = PublicWssPolicy.parseUrl("wss://platform.example.com:8443/api/v1/app/events")
+      check(eventsPort.port == 8443 && eventsPort.path == "/api/v1/app/events")
+      val eventsLoop = PublicWssPolicy.parseUrl("ws://127.0.0.1:9100/api/v1/app/events", allowLoopback = true)
+      check(eventsLoop.host == "127.0.0.1" && eventsLoop.port == 9100 && eventsLoop.path == "/api/v1/app/events")
+      expectCode(PublicWssException.INSECURE_TRANSPORT) {
+        PublicWssPolicy.parseUrl("ws://127.0.0.1:9100/api/v1/app/events", allowLoopback = false)
+      }
+      expectCode(PublicWssException.INSECURE_TRANSPORT) {
+        PublicWssPolicy.parseUrl("ws://platform.example.com/api/v1/app/events")
+      }
+      for (bad in listOf(
+        "wss://platform.example.com/api/v1/app/events?token=1",
+        "wss://platform.example.com/api/v1/app/events/",
+        "wss://platform.example.com/api/v1/app/events#frag",
+        "wss://platform.example.com/api/v1/other",
+        "wss://platform.example.com:443/api/v1/app/events",
+        "wss://user@platform.example.com/api/v1/app/events",
+      )) {
+        expectCode(PublicWssException.INVALID_URL) { PublicWssPolicy.parseUrl(bad) }
+      }
+      expectCode(PublicWssException.INSECURE_TRANSPORT) {
+        PublicWssPolicy.parseUrl("ws://127.0.0.1:9100/api/v1/other", allowLoopback = true)
+      }
+    }
+
     test("rejects restricted headers and control characters") {
       for (name in listOf(
         "Authorization",
