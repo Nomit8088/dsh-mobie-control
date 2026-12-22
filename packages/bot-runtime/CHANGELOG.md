@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- 修复 Mac 基础控件点击无效的运行时链路问题并明确区分点击结果（CET-16）：`turnIntent` 不再把带显式桌面词（屏幕/桌面/副屏/窗口/弹窗/对话框/截图）的非 DSH「电脑」指令误判为 `hosts`；`ActionTools` 对直接 UI 点击指令（如「点击确定」「点击“确定”」）、已适配原生应用名及同作用域 GUI 跟进回合保留 `bot_computer_*` GUI 工具（继续严格排除 DSH 查询、否定、咨询和引用数据）；`MastraEngine` 在挂载任意 `bot_computer_*` 工具时均注入 `COMPUTER_VISION_GUIDANCE`（不再仅限 `bot_computer_exec` 在场）；`bot_computer_mouse` 回执明确区分 `delivery_failed`、`delivered_no_change` 与 `delivered_changed` 并透出 `deliveryMethod`、`stateChanged`、`frameChanged`、`hitEnabled` 及 `postActionCaptureError`。
 - 个人群默认与私聊双向严格隔离（CET-17）：`resolveGroupExecutionPrivacy` 将 `single_account` 与 `multi_account` 的 `personalMemory`、`personalInstructions` 统一默认置为 `false`，并在 `MastraEngine` 中双重阻断 `memoryEnabled`、`inheritAccountMemory`、个人自由文本指令、个人人格预设（回退 `default`）、全局空间偏好记忆及 `bot_memory_*`/`bot_history_search` 工具挂载，确保不读个人历史、不自动提炼或写回私聊记忆；协作群隔离限制与个人群既有工具授权门禁保持不变。
 - 修复多步工具调用回合读回历史丢字及重连订阅回放乱序丢帧问题（CET-18）：`extractMessageText` 优先拼接 Mastra format-2 消息 `parts` 中的全部 `text` 片段（而非只取可能仅含末步的 `content`），避免多步工具调用后刷新历史丢失前段正文；`rpcTurnSubscribe` 在存在待回放帧时先按 `seq` 严格顺序刷完回放与期间新产生的事件，再加入实时扇出，避免实时帧先于 `setImmediate` 回放到达导致中间增量被客户端按旧序号丢弃。审批恢复回合在 Mastra 存储中按 `responseBoundary` 拆分为多条助手行，拼接后与流式及终帧正文一致。
 - 修复个人群 Bot 删除或退权后 `groupSummary` 成员显示名回退为内部 `botId` 的问题（CET-13）：移除成员时保留最后已知显示名到 `display_alias`（或回退至该群最新消息的 `sender_name`），`groupSummary` 缺失时兜底显示「已删除 Bot」，重新显式加入时清理旧别名；历史消息署名保持可读，新建同名/异名 Bot 不会继承旧成员身份或权限。

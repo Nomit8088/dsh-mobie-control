@@ -223,6 +223,7 @@ function createComputerHarness(modelHandler, {
   adminComputerPerm = true,
   otherComputerPerm = true, // deliberately test runtime ownerAccountId hard-refusal even if policy has computer:true
   authToken = STRONG_SECRET,
+  p2 = undefined,
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "cetus-m2-computer-"));
   const baseNow = Date.now();
@@ -272,6 +273,7 @@ function createComputerHarness(modelHandler, {
     listenHost: "127.0.0.1",
     listenPort: 0,
     models,
+    ...(p2 ? { p2 } : {}),
     ...(computerEnabled
       ? {
           computer: {
@@ -2322,5 +2324,157 @@ describe("M2 Mac mini computer control (config, bridge, isolation, vision loop, 
       false,
       `disabled Bot MUST NOT mount bot_computer_* tools, got ${JSON.stringify(lastTurnToolNames)}`,
     );
+  });
+
+  test("CET-16: distinguishes delivery_failed, delivered_no_change, delivered_changed, and surfaces capture errors", async t => {
+    const scenarios = [
+      { name: "blocked", mode: "throw", code: "computer/blocked-app" },
+      { name: "no-change-disabled", mode: "ok", res: { ok: true, deliveryMethod: "post_to_pid", stateChanged: false, frameChanged: false, hitRole: "AXButton", hitTitle: "确定", hitEnabled: false } },
+      { name: "no-change-frame-only", mode: "ok", res: { ok: true, deliveryMethod: "post_to_pid", frameChanged: false } },
+      { name: "changed", mode: "ok", res: { ok: true, deliveryMethod: "ax_press", stateChanged: true, frameChanged: true, hitRole: "AXButton", hitTitle: "确定", hitEnabled: true } },
+      { name: "capture-error", mode: "ok", res: { ok: true, deliveryMethod: "ax_press", stateChanged: true, postActionCaptureError: "computer/screen-locked" } },
+      { name: "frame-changed-only", mode: "ok", res: { ok: true, deliveryMethod: "post_to_pid", stateChanged: false, frameChanged: true, hitRole: "AXButton", hitTitle: "1", hitEnabled: true } },
+    ];
+    let current = scenarios[0];
+    const harness = createComputerHarness((controller) => {
+      emitTextTurn(controller, "ok");
+    });
+    t.after(() => harness.cleanup());
+    await harness.runtime.start();
+    const daemon = await connectMockDaemon(harness.runtime.computerBridge.url, STRONG_SECRET, async (method) => {
+      if (method === "computer/mouse") {
+        if (current.mode === "throw") {
+          const err = new Error("blocked");
+          err.code = current.code;
+          throw err;
+        }
+        return current.res;
+      }
+      return { ok: true };
+    });
+    t.after(() => daemon.close());
+
+    const mounted = mountAdminComputerTools({
+      scope: {
+        nodeId: harness.runtime.config.nodeId,
+        botId: harness.adminBotId,
+        accountId: ADMIN_ACCOUNT_ID,
+        threadId: botMainThreadId(harness.adminBotId, ADMIN_ACCOUNT_ID),
+        botGrantEpoch: 1,
+        personalDefinitionRevision: 1,
+        allowedModels: ["openai/gpt-4.1-vision"],
+        defaultModel: "openai/gpt-4.1-vision",
+        permissions: { search: true, browser: false, schedules: true, connectors: false, computer: true },
+        capabilityPacks: ["core"],
+        quotas: DEFAULT_BOT_ACCOUNT_QUOTAS,
+      },
+      computerConfig: {
+        enabled: true,
+        ownerAccountId: ADMIN_ACCOUNT_ID,
+        internalListenHost: "127.0.0.1",
+        internalListenPort: 0,
+        authToken: STRONG_SECRET,
+        maxSteps: 30,
+        maxImageHistorySteps: 3,
+        execEnabled: true,
+      },
+      bridge: harness.runtime.computerBridge,
+      ledger: harness.runtime.ledger,
+      supportsImages: true,
+      unattended: false,
+      signal: new AbortController().signal,
+      now: () => Date.now(),
+      onFrame: () => {},
+      waitForTakeoverRelease: async () => ({ waited: false, observe: null }),
+    });
+
+    const mouseTool = mounted.tools.bot_computer_mouse;
+    assert.ok(mouseTool);
+
+    current = scenarios[0];
+    const rBlocked = await mouseTool.execute({ action: "click", x: 100, y: 100 });
+    assert.equal(rBlocked.error, true);
+    assert.equal(rBlocked.delivered, false);
+    assert.equal(rBlocked.outcome, "delivery_failed");
+    assert.equal(rBlocked.code, "computer/blocked-app");
+
+    current = scenarios[1];
+    const rNoChange = await mouseTool.execute({ action: "click", x: 100, y: 100 });
+    assert.equal(rNoChange.ok, true);
+    assert.equal(rNoChange.delivered, true);
+    assert.equal(rNoChange.outcome, "delivered_no_change");
+    assert.equal(rNoChange.stateChanged, false);
+    assert.equal(rNoChange.hitEnabled, false);
+    assert.match(rNoChange.summary, /no control or screen change/i);
+    assert.match(rNoChange.summary, /disabled/i);
+
+    current = scenarios[2];
+    const rFrameOnly = await mouseTool.execute({ action: "click", x: 100, y: 100 });
+    assert.equal(rFrameOnly.outcome, "delivered_no_change");
+    assert.equal(rFrameOnly.frameChanged, false);
+
+    current = scenarios[3];
+    const rChanged = await mouseTool.execute({ action: "click", x: 100, y: 100 });
+    assert.equal(rChanged.ok, true);
+    assert.equal(rChanged.delivered, true);
+    assert.equal(rChanged.outcome, "delivered_changed");
+    assert.equal(rChanged.deliveryMethod, "ax_press");
+    assert.equal(rChanged.stateChanged, true);
+
+    current = scenarios[4];
+    const rCapErr = await mouseTool.execute({ action: "click", x: 100, y: 100 });
+    assert.equal(rCapErr.ok, true);
+    assert.equal(rCapErr.postActionCaptureError, "computer/screen-locked");
+    assert.match(rCapErr.summary, /screenshot failed/i);
+
+    current = scenarios[5];
+    const rFrameChanged = await mouseTool.execute({ action: "click", x: 100, y: 100 });
+    assert.equal(rFrameChanged.ok, true);
+    assert.equal(rFrameChanged.delivered, true);
+    assert.equal(rFrameChanged.outcome, "delivered_changed");
+    assert.equal(rFrameChanged.stateChanged, false);
+    assert.equal(rFrameChanged.frameChanged, true);
+  });
+
+  test("CET-16: GUI-only turn without bot_computer_exec still injects COMPUTER_VISION_GUIDANCE", async t => {
+    const observedToolsByCall = [];
+    const observedSystemByCall = [];
+    const harness = createComputerHarness((controller, options) => {
+      const toolNames = (Array.isArray(options.tools)
+        ? options.tools.map(t => t.name)
+        : Object.keys(options.tools ?? {})).sort();
+      observedToolsByCall.push(toolNames);
+      const sysText = (options.prompt ?? [])
+        .filter(m => m.role === "system")
+        .map(m => (typeof m.content === "string" ? m.content : JSON.stringify(m.content)))
+        .join("\n");
+      observedSystemByCall.push(sysText);
+      emitTextTurn(controller, "done");
+    }, { execEnabled: false, p2: { dynamic: true } });
+    t.after(() => harness.cleanup());
+
+    const { url } = await harness.runtime.start();
+    const daemon = await connectMockDaemon(harness.runtime.computerBridge.url, STRONG_SECRET, async () => ({ ok: true }));
+    t.after(() => daemon.close());
+
+    const adminClient = createWsTestClient(url);
+    await adminClient.waitOpen();
+    t.after(() => adminClient.close());
+    const adminAccepted = await adminClient.handshake(harness.createAppClient("admin").appClient);
+    assert.equal(adminAccepted.t, "bot/accepted");
+
+    const turn = await adminClient.rpc("bot/turn/send", {
+      requestId: "req_cet16_gui_only",
+      text: "点击确定",
+      modelOverride: "openai/gpt-4.1-vision",
+    });
+    assert.equal(turn.ok, true);
+    await adminClient.waitForFrame(f => f.t === "bot/turn/terminal" && f.turnId === turn.value.turnId);
+    const tools = observedToolsByCall.pop();
+    const sys = observedSystemByCall.pop();
+    assert.equal(tools.includes("bot_computer_mouse"), true);
+    assert.equal(tools.includes("bot_computer_observe"), true);
+    assert.equal(tools.includes("bot_computer_exec"), false);
+    assert.match(sys, /inspect the latest injected screenshot before clicking/i);
   });
 });

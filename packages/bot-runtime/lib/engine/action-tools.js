@@ -1,6 +1,6 @@
 import { BotError } from "@dsh-mobile/protocol";
 import { z } from "zod";
-import { connectorOf, historyRequest, instructionOf, negated, readRequest, requestedRoute, turnIntent } from "./turn-intent.js";
+import { advice, connectorOf, historyRequest, instructionOf, negated, readRequest, requestedRoute, turnIntent } from "./turn-intent.js";
 /** Keep the original Mastra prototype, approval hooks, scope guards and access fences. */
 function guarded(tool, inputSchema, description) {
     const validate = (raw) => {
@@ -309,28 +309,41 @@ function externalTools(tools, text, discovery) {
     }
     return Object.fromEntries(Object.entries(tools).filter(([id]) => names.has(id)));
 }
-function computerTools(tools, text, intent) {
+const COMPUTER_DESKTOP_CONTEXT_RE = /(?:屏幕|桌面|副屏|鼠标|键盘|窗口|弹窗|对话框|screen|desktop|mouse|keyboard|window|dialog|popup|(?:电脑|主机).{0,8}(?:屏幕|桌面|副屏|鼠标|键盘|窗口|应用|浏览器)|mac(?:\s*(?:mini|book|os))?|chrome|safari|finder|xcode|专属浏览器|计算器|calculator|文本编辑|textedit|预览|preview|词典|dictionary|grapher|quicktime)/iu;
+const COMPUTER_DIRECT_UI_ACTION_RE = /^(?:请|麻烦|帮我|替我|现在|直接|再)?\s*(?:(?:点击|点一下|点按|点开|双击|右键|按下|按一下)|(?:click|double[- ]?click|right[- ]?click|press)\b)/iu;
+const COMPUTER_FOLLOWUP_UI_ACTION_RE = /(?:点击|点一下|点一次|再点|点按|点开|点按钮|双击|右键|拖拽|拖动|滚动|按下|按一下|确定|取消|关闭|回车|输入|click|double[- ]?click|right[- ]?click|drag|scroll|press|ok|cancel|close|enter|return)/iu;
+const COMPUTER_GUI_ACTION_RE = /屏幕|桌面|副屏|鼠标|键盘|窗口|弹窗|对话框|按钮|点击|点一下|点按|点开|双击|右键|拖拽|拖动|滚动|输入|按键|按下|按一下|回车|确定|取消|截图|截屏|观察|screen|desktop|mouse|keyboard|window|dialog|popup|button|click|double[- ]?click|right[- ]?click|drag|scroll|type|press|hotkey|screenshot|observe|frontmost|app/iu;
+const COMPUTER_GUI_TOOL_IDS = ["bot_computer_observe", "bot_computer_mouse", "bot_computer_keyboard", "bot_computer_app"];
+function computerTools(tools, text, intent, hasComputerHint = false) {
     if (COMPUTER_DSH_EXCLUSION_INTENTS.has(intent) || COMPUTER_DSH_EXCLUSION_RE.test(text))
         return {};
-    // A bare "电脑" can refer to a DSH host. Require a desktop-specific noun or
-    // a named Mac application before exposing the local Computer tool family.
-    if (!/(?:屏幕|桌面|鼠标|键盘|窗口|screen|desktop|mouse|keyboard|window|(?:电脑|主机).{0,8}(?:屏幕|桌面|鼠标|键盘|窗口|应用|浏览器)|mac(?:\s*(?:mini|book|os))?|chrome|safari|finder|xcode|专属浏览器)/iu.test(text)) {
+    const trimmed = text.trim();
+    const isQuestionOrAdvice = advice.test(trimmed) || /怎么|如何|怎样|为什么|能否|可否|是否|\b(?:how|why|whether)\b/iu.test(trimmed);
+    if (negated.test(trimmed) || isQuestionOrAdvice)
+        return {};
+    const hasDesktopContext = COMPUTER_DESKTOP_CONTEXT_RE.test(trimmed);
+    const isDirectUiAction = COMPUTER_DIRECT_UI_ACTION_RE.test(trimmed)
+        || (hasComputerHint && COMPUTER_FOLLOWUP_UI_ACTION_RE.test(trimmed));
+    // A bare "电脑" can refer to a DSH host. Require a desktop-specific noun,
+    // a named Mac application, or an explicit direct UI control action (e.g. "点击确定")
+    // before exposing the local Computer tool family.
+    if (!hasDesktopContext && !isDirectUiAction) {
         return {};
     }
     const names = new Set();
     if (tools.bot_computer_profile)
         names.add("bot_computer_profile");
-    const gui = /屏幕|桌面|鼠标|键盘|窗口|点击|输入|截图|观察|screen|desktop|mouse|keyboard|window|click|type|screenshot|observe|frontmost|app/iu.test(text);
+    const gui = isDirectUiAction || COMPUTER_GUI_ACTION_RE.test(trimmed);
     if (gui) {
-        for (const id of ["bot_computer_observe", "bot_computer_mouse", "bot_computer_keyboard", "bot_computer_app"]) {
+        for (const id of COMPUTER_GUI_TOOL_IDS) {
             if (tools[id])
                 names.add(id);
         }
     }
-    if (/(?:命令|终端|执行|运行|脚本|shell|exec|git|pnpm|command)/iu.test(text) && tools.bot_computer_exec) {
+    if (/(?:命令|终端|执行|运行|脚本|shell|exec|git|pnpm|command)/iu.test(trimmed) && tools.bot_computer_exec) {
         names.add("bot_computer_exec");
     }
-    if (/(?:浏览器|browser|chrome|网页)/iu.test(text)) {
+    if (/(?:浏览器|browser|chrome|网页)/iu.test(trimmed)) {
         for (const id of ["bot_computer_browser", "bot_computer_browser_confirm"]) {
             if (tools[id])
                 names.add(id);
@@ -338,10 +351,33 @@ function computerTools(tools, text, intent) {
     }
     return Object.fromEntries(Object.entries(tools).filter(([id]) => names.has(id)));
 }
+function hasSelectedGuiTool(selected) {
+    return COMPUTER_GUI_TOOL_IDS.some(id => Boolean(selected[id]));
+}
 export class ActionTools {
     hints = new Map();
+    computerHints = new Map();
     clear(nodeId, accountId, botId) {
-        this.hints.delete(JSON.stringify([nodeId, accountId, botId]));
+        const key = JSON.stringify([nodeId, accountId, botId]);
+        this.hints.delete(key);
+        this.computerHints.delete(key);
+    }
+    takeComputerHint(owner, scope, now) {
+        const prev = this.computerHints.get(owner);
+        if (!prev)
+            return false;
+        if (prev.scope !== scope || prev.expires <= now || prev.remaining <= 0) {
+            this.computerHints.delete(owner);
+            return false;
+        }
+        return true;
+    }
+    recordComputerHint(owner, scope, now, selected) {
+        if (!hasSelectedGuiTool(selected))
+            return;
+        if (this.computerHints.size >= 1024)
+            this.computerHints.delete(this.computerHints.keys().next().value);
+        this.computerHints.set(owner, { scope, expires: now + 300_000, remaining: 2 });
     }
     project(tools, text, scope, dynamic, discoveryQuery, allowedHosts) {
         const discovery = discoveryQuery !== undefined;
@@ -361,6 +397,7 @@ export class ActionTools {
             // directly from authorization facts rather than regex-gating natural language, while keeping
             // unapproved external write connectors read-only unless explicitly requested.
             this.hints.delete(owner);
+            this.computerHints.delete(owner);
             const selected = intent === "connector" ? connectorTools(tools, query, false) : {};
             Object.assign(selected, ordinaryDshTools(tools, instruction, target, allowedHosts));
             Object.assign(selected, computerTools(tools, instruction, intent));
@@ -391,8 +428,10 @@ export class ActionTools {
         }
         const now = Date.now();
         const previous = this.hints.get(owner);
+        const hasComputerHint = !discovery && this.takeComputerHint(owner, scope, now);
         if (!discovery) {
             this.hints.delete(owner);
+            this.computerHints.delete(owner);
             if (intent === "clarify" && tools.bot_dsh_read && previous?.scope === scope && previous.expires > now && previous.remaining > 0) {
                 intent = previous.intent;
                 target = previous.target;
@@ -410,7 +449,18 @@ export class ActionTools {
                 : intent === "external" ? externalTools(tools, query, discovery) : dshTools(tools, intent, query, target, allowedHosts);
         // Discovery text is model-generated and must not promote a local Computer
         // capability that the user's instruction did not request.
-        Object.assign(selected, computerTools(tools, instruction, intent));
+        const selectedComputer = computerTools(tools, instruction, intent, hasComputerHint);
+        Object.assign(selected, selectedComputer);
+        if (!discovery) {
+            if (hasSelectedGuiTool(selectedComputer)) {
+                this.recordComputerHint(owner, scope, now, selectedComputer);
+            }
+            else if (hasComputerHint) {
+                const prevComputer = this.computerHints.get(owner);
+                if (prevComputer && --prevComputer.remaining <= 0)
+                    this.computerHints.delete(owner);
+            }
+        }
         const narrow = ["hosts", "workspaces", "sessions", "progress", "environment", "clarify", "deferred", "connector", "external"].includes(intent)
             || text !== instruction || /不要(?:执行|派发|发送)|别(?:发|派)/iu.test(text);
         if (!dynamic && !discovery && !narrow) {

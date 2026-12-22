@@ -7,7 +7,7 @@
  * and pushes real-time state transitions.
  */
 import { parseMacBrowserAction } from "@dsh-mobile/protocol";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { hostname } from "node:os";
 import { WebSocket } from "ws";
 import { validateLoopbackWsUrl, validateSharedSecret } from "./config.js";
@@ -15,6 +15,7 @@ import { toContextControlMode } from "./control-state.js";
 import { collectMacHostProfile } from "./host-profile.js";
 import { ComputerError, } from "./types.js";
 export class ReverseBridgeClient {
+    static MOUSE_CAPTURE_QUALITY = 0.62;
     browser;
     browserCalls = new Map();
     url;
@@ -623,6 +624,17 @@ export class ReverseBridgeClient {
             })),
         };
     }
+    async captureFrameHashQuietly(quality = ReverseBridgeClient.MOUSE_CAPTURE_QUALITY) {
+        try {
+            const frame = await this.helper.captureFrame(quality);
+            if (!frame.jpegBase64)
+                return undefined;
+            return createHash("sha256").update(frame.jpegBase64, "base64").digest("hex");
+        }
+        catch {
+            return undefined;
+        }
+    }
     async performBotMouse(params, owner) {
         const lease = await this.controlState.beginBotAction(async () => {
             const st = await this.helper.getStatus();
@@ -639,6 +651,9 @@ export class ReverseBridgeClient {
             const st = await this.helper.getStatus();
             this.lastHelperStatus = st;
             this.sensitiveAppPolicy.assertStatusAllowed(st);
+            const beforeHash = params.captureAfter && st.tcc.screenCapture
+                ? await this.captureFrameHashQuietly(ReverseBridgeClient.MOUSE_CAPTURE_QUALITY)
+                : undefined;
             const res = await this.helper.mouse({
                 ...params,
                 restoreCursor: params.restoreCursor ?? true,
@@ -646,11 +661,23 @@ export class ReverseBridgeClient {
             if (params.captureAfter) {
                 await delay(this.postActionCaptureDelayMs);
                 try {
-                    const observe = await this.performBotObserve(0.62);
-                    return { ...res, observe };
+                    const observe = await this.performBotObserve(ReverseBridgeClient.MOUSE_CAPTURE_QUALITY);
+                    const afterHash = typeof observe.jpegBase64 === "string" && observe.jpegBase64.length > 0
+                        ? createHash("sha256").update(observe.jpegBase64, "base64").digest("hex")
+                        : undefined;
+                    const frameChanged = beforeHash && afterHash ? afterHash !== beforeHash : undefined;
+                    return {
+                        ...res,
+                        ...(frameChanged !== undefined ? { frameChanged } : {}),
+                        observe,
+                    };
                 }
-                catch {
-                    return res;
+                catch (err) {
+                    const code = err instanceof ComputerError ? err.code : "computer/unavailable";
+                    return {
+                        ...res,
+                        postActionCaptureError: code,
+                    };
                 }
             }
             return res;

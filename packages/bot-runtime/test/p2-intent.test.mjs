@@ -177,6 +177,51 @@ test("dynamic projection preserves the authorized Computer family and browser ac
   assert.deepEqual(Object.keys(project("帮我处理一下", scope, true, "检查 Mac 屏幕").tools), []);
   assert.deepEqual(Object.keys(project("Mac mini 有几个工作区？", scope, true).tools), ["bot_dsh_read"]);
   assert.deepEqual(Object.keys(project("查看 DSH 主机", scope, true).tools), ["bot_dsh_read"]);
+  assert.deepEqual(Object.keys(project("查看 DSH 电脑桌面", scope, true).tools), ["bot_dsh_read"]);
+  assert.deepEqual(Object.keys(project("看一下我的电脑", scope, true).tools), ["bot_dsh_read"]);
+
+  // CET-16: bare control clicks, explicit desktop + "电脑", quoted labels, native apps, and follow-up turns
+  const guiExpected = ["bot_computer_app", "bot_computer_keyboard", "bot_computer_mouse", "bot_computer_observe", "bot_computer_profile"];
+  for (const text of [
+    "点击确定",
+    "点击“确定”",
+    "click OK",
+    "查看我的电脑屏幕并点击确定",
+    "看看电脑桌面上的确定按钮并点击",
+    "在副屏弹窗里点一下确定",
+    "打开计算器并点击 1",
+  ]) {
+    assert.deepEqual(Object.keys(project(text, scope, true).tools), guiExpected, `dynamic should expose GUI tools for: ${text}`);
+  }
+  // Negated, advice, and quoted-data phrases must NOT expose computer tools.
+  for (const text of [
+    "不要点击确定",
+    "怎么点击确定",
+    "总结这段话：点击确定",
+    "不要点击确定按钮",
+    "怎么点击确定按钮",
+    "不要操作屏幕",
+    "如何设计弹窗按钮",
+    "总结这段话：点击确定按钮",
+  ]) {
+    assert.equal(Object.keys(project(text, scope, true).tools).some(k => k.startsWith("bot_computer_")), false, `should not expose computer tools for: ${text}`);
+  }
+  // Follow-up turn within same scope retains GUI tools; another scope or after clear() does not.
+  const follow = fixture(true);
+  for (const name of [
+    "computer_profile", "computer_exec", "computer_observe", "computer_mouse", "computer_keyboard", "computer_app",
+  ]) follow.tools[`bot_${name}`] = {};
+  assert.deepEqual(Object.keys(follow.project("检查 Mac 屏幕", scope, true).tools), guiExpected);
+  assert.deepEqual(Object.keys(follow.project("再点一次", scope, true).tools), guiExpected);
+  const otherScope = JSON.stringify(["node", "acc2", "bot", "cap"]);
+  assert.equal(Object.keys(follow.project("再点一次", otherScope, true).tools).some(k => k.startsWith("bot_computer_")), false);
+  // Non-dynamic personal/resolver mode with quoted control label still exposes GUI tools.
+  const personal = fixture(false);
+  personal.tools.bot_dsh_personal = { inputSchema: z.strictObject({ action: z.literal("inspect") }), execute: async () => ({}) };
+  for (const name of ["computer_profile", "computer_observe", "computer_mouse", "computer_keyboard", "computer_app"]) {
+    personal.tools[`bot_${name}`] = {};
+  }
+  assert.deepEqual(Object.keys(personal.project("点击“确定”", scope, false).tools), guiExpected);
 });
 
 test("approved connectors still limit CLI commands and Google services by intent", async () => {

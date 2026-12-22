@@ -1496,23 +1496,59 @@ export function mountAdminComputerTools(options: MountAdminComputerToolsOptions)
           if (observe) {
             onFrame(observe, "mouse");
           }
-          recordAudit("bot_computer_mouse", "ok");
+          const stateChanged = typeof raw.stateChanged === "boolean" ? raw.stateChanged : undefined;
+          const frameChanged = typeof raw.frameChanged === "boolean" ? raw.frameChanged : undefined;
+          const anyChanged = stateChanged === true || frameChanged === true;
+          const noChange = !anyChanged && (stateChanged === false || frameChanged === false);
+          const outcome = anyChanged
+            ? ("delivered_changed" as const)
+            : noChange
+              ? ("delivered_no_change" as const)
+              : ("delivered" as const);
+          const postActionCaptureError =
+            typeof raw.postActionCaptureError === "string" && raw.postActionCaptureError.length > 0
+              ? raw.postActionCaptureError
+              : undefined;
+          const hitEnabled = typeof raw.hitEnabled === "boolean" ? raw.hitEnabled : undefined;
+          const deliveryMethod = typeof raw.deliveryMethod === "string" ? raw.deliveryMethod : undefined;
+          const hitRole = typeof raw.hitRole === "string" && raw.hitRole.length > 0 ? raw.hitRole : undefined;
+          const hitTitle = typeof raw.hitTitle === "string" && raw.hitTitle.length > 0 ? raw.hitTitle : undefined;
+          const windowId = typeof raw.windowId === "number" && Number.isFinite(raw.windowId) ? raw.windowId : undefined;
+          const displayScale = typeof raw.displayScale === "number" && Number.isFinite(raw.displayScale) ? raw.displayScale : undefined;
+          recordAudit("bot_computer_mouse", noChange ? "ok:no-change" : "ok");
           const meta = observe ? extractComputerFrameMetadata(observe) : undefined;
+          const basePrefix = noChange
+            ? `Mouse ${inputData.action} at (${inputData.x}, ${inputData.y}) was delivered, but no control or screen change was detected${hitEnabled === false ? " (target control is disabled)" : ""}`
+            : `Mouse ${inputData.action} at (${inputData.x}, ${inputData.y}) succeeded`;
+          const captureNote = meta
+            ? `; captured frame #${meta.frameSeq} (${meta.width}x${meta.height}), frontmost: ${meta.frontmostApp ?? "none"}`
+            : postActionCaptureError
+              ? `; post-action screenshot failed (${postActionCaptureError})`
+              : "";
           return {
             ok: true as const,
+            delivered: true as const,
+            outcome,
             action: inputData.action,
             x: inputData.x,
             y: inputData.y,
+            ...(deliveryMethod ? { deliveryMethod } : {}),
+            ...(stateChanged !== undefined ? { stateChanged } : {}),
+            ...(frameChanged !== undefined ? { frameChanged } : {}),
+            ...(hitRole ? { hitRole } : {}),
+            ...(hitTitle ? { hitTitle } : {}),
+            ...(hitEnabled !== undefined ? { hitEnabled } : {}),
+            ...(windowId !== undefined ? { windowId } : {}),
+            ...(displayScale !== undefined ? { displayScale } : {}),
+            ...(postActionCaptureError ? { postActionCaptureError } : {}),
             ...(typeof raw.cursorRestored === "boolean" ? { cursorRestored: raw.cursorRestored } : {}),
             ...(meta ?? {}),
-            summary: meta
-              ? `Mouse ${inputData.action} at (${inputData.x}, ${inputData.y}) succeeded; captured frame #${meta.frameSeq} (${meta.width}x${meta.height}), frontmost: ${meta.frontmostApp ?? "none"}`
-              : `Mouse ${inputData.action} at (${inputData.x}, ${inputData.y}) succeeded`,
+            summary: `${basePrefix}${captureNote}`,
           };
         } catch (error) {
           const out = toToolErrorResultOrRethrow(error);
           recordAudit("bot_computer_mouse", `error:${out.code}`);
-          return out;
+          return { ...out, delivered: false as const, outcome: "delivery_failed" as const };
         }
       },
     });

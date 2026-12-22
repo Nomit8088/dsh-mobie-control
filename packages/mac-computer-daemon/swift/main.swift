@@ -148,6 +148,10 @@ final class DisplayManager {
         if vendor == kCetusVendorID {
             return true
         }
+        let bounds = CGDisplayBounds(displayID)
+        if NativeDisplayGeometry.isDegenerateDisplay(width: Double(bounds.width), height: Double(bounds.height)) {
+            return true
+        }
         return false
     }
 
@@ -329,32 +333,38 @@ final class DisplayManager {
         return CGDisplayBounds(primaryDisplayID)
     }
 
-    /// Strict coordinate mapping: accepts only logical coordinates inside 0..botWidth x 0..botHeight.
-    /// Rejects any out-of-bounds value and asserts mapped global point stays strictly inside botBounds.
-    func mapBotPoint(x: Double, y: Double) throws -> CGPoint {
+    func botScale() -> Double {
+        guard botDisplayID != 0, let mode = CGDisplayCopyDisplayMode(botDisplayID), mode.width > 0 else {
+            return 1.0
+        }
+        let ratio = Double(mode.pixelWidth) / Double(mode.width)
+        return (ratio.isFinite && ratio >= 1.0) ? ratio : 1.0
+    }
+
+    /// Strict coordinate mapping: accepts logical (or screenshot-scaled) coordinates inside
+    /// 0..inputWidth x 0..inputHeight, maps proportionally onto Bot display bounds, and rejects
+    /// any out-of-bounds value so input can never leak onto the user's primary display.
+    func mapBotPoint(x: Double, y: Double, inputWidth: Double? = nil, inputHeight: Double? = nil) throws -> CGPoint {
         guard virtualReady, botDisplayID != 0 else {
             throw HelperError("computer/unavailable", "Bot virtual display is not ready")
-        }
-        guard x.isFinite, y.isFinite else {
-            throw HelperError("computer/invalid-argument", "Coordinates must be finite numbers")
-        }
-        let maxW = Double(config.botWidth)
-        let maxH = Double(config.botHeight)
-        guard x >= 0.0, x <= maxW, y >= 0.0, y <= maxH else {
-            throw HelperError(
-                "computer/invalid-argument",
-                "Coordinate (\(x), \(y)) out of Bot display bounds 0..\(config.botWidth) x 0..\(config.botHeight)"
-            )
         }
         let bounds = CGDisplayBounds(botDisplayID)
         guard bounds.width > 0, bounds.height > 0 else {
             throw HelperError("computer/unavailable", "Bot display bounds unavailable")
         }
-        let clampedX = min(x, bounds.width - 1.0)
-        let clampedY = min(y, bounds.height - 1.0)
-        let globalPoint = CGPoint(x: bounds.origin.x + clampedX, y: bounds.origin.y + clampedY)
-        guard bounds.contains(globalPoint) else {
-            throw HelperError("computer/invalid-argument", "Mapped global point fell outside Bot display bounds")
+        let expectedW = inputWidth ?? Double(bounds.width)
+        let expectedH = inputHeight ?? Double(bounds.height)
+        guard let globalPoint = NativeDisplayGeometry.mapRelativePoint(
+            x: x,
+            y: y,
+            inputWidth: expectedW,
+            inputHeight: expectedH,
+            displayBounds: bounds
+        ) else {
+            throw HelperError(
+                "computer/invalid-argument",
+                "Coordinate (\(x), \(y)) out of Bot display bounds 0..\(Int(round(expectedW))) x 0..\(Int(round(expectedH)))"
+            )
         }
         return globalPoint
     }
@@ -375,7 +385,7 @@ final class DisplayManager {
             "originY": Int(round(bBounds.origin.y)),
             "width": virtualReady ? Int(round(bBounds.size.width)) : config.botWidth,
             "height": virtualReady ? Int(round(bBounds.size.height)) : config.botHeight,
-            "scale": 1,
+            "scale": botScale(),
         ]
     }
 }
@@ -584,8 +594,9 @@ final class WindowManager {
         guard windows.count == 1, let row = windows.first,
               let number = row[kCGWindowNumber as String] as? CGWindowID,
               let rect = row[kCGWindowBounds as String] as? NSDictionary,
-              CGRect(dictionaryRepresentation: rect) == frame else { return nil }
-        return Window(app: app, element: win, id: NativeWindowID(pid: pid, launch: launch, number: number), frame: frame)
+              let cgFrame = CGRect(dictionaryRepresentation: rect),
+              NativeDisplayGeometry.framesMatch(cgFrame, frame, tolerance: 1.0) else { return nil }
+        return Window(app: app, element: win, id: NativeWindowID(pid: pid, launch: launch, number: number), frame: cgFrame)
     }
 
     private func verified(_ window: Window, at point: CGPoint? = nil) throws -> Window {
@@ -661,47 +672,135 @@ final class WindowManager {
         throw denied
     }
 
-    private func hitWindow(_ point: CGPoint) throws -> CFTypeRef {
+    struct VerifiedMouseTarget {
+        let windowId: CGWindowID
+        let pid: pid_t
+        let frame: CGRect
+        let hitElement: AXUIElement
+        let hitState: NativeElementState
+        let send: (CGEvent, CGPoint) throws -> Void
+        let pressAX: () throws -> AXError
+        let readState: () -> NativeElementState?
+    }
+
+    private func hitPair(_ point: CGPoint) throws -> (element: AXUIElement, window: CFTypeRef) {
         var hit: AXUIElement?
         guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit) == .success,
               let hit else { throw denied }
-        if attribute(hit, kAXRoleAttribute) as? String == kAXWindowRole { return hit }
+        if attribute(hit, kAXRoleAttribute) as? String == kAXWindowRole {
+            return (hit, hit)
+        }
         guard let parent = attribute(hit, kAXWindowAttribute) else { throw denied }
-        return parent
+        return (hit, parent)
     }
 
-    // Pin the entire operation to one instance and recheck every event.
-    func sender(at point: CGPoint? = nil, end: CGPoint? = nil, select: Bool = false) throws -> (CGEvent) throws -> Void {
-        let window: Window
-        var selection: String?
-        if let point {
-            if select { selected = nil }
-            let hit = try hitWindow(point)
-            guard let (bundle, candidate) = owned.first(where: { CFEqual(hit, $0.value.element) }) else { throw denied }
-            window = try verified(candidate, at: point)
-            if let end {
-                guard window.frame.contains(end), CFEqual(try hitWindow(end), window.element) else { throw denied }
-            }
-            if select { selection = bundle }
-        } else {
-            guard let key = selected, let candidate = owned[key] else { throw denied }
-            window = try verified(candidate)
+    private func hitWindow(_ point: CGPoint) throws -> CFTypeRef {
+        try hitPair(point).window
+    }
+
+    private func readElementState(element: AXUIElement, pid: pid_t, windowElement: AXUIElement) -> NativeElementState {
+        let role = attribute(element, kAXRoleAttribute) as? String
+        let title = (attribute(element, kAXTitleAttribute) as? String)
+            ?? (attribute(element, kAXDescriptionAttribute) as? String)
+        let rawVal = attribute(element, kAXValueAttribute)
+        let value = rawVal.map { String(describing: $0).prefix(120) }.map(String.init)
+        let enabled = (attribute(element, kAXEnabledAttribute) as? NSNumber)?.boolValue
+        let focused = (attribute(element, kAXFocusedAttribute) as? NSNumber)?.boolValue
+        let windowTitle = attribute(windowElement, kAXTitleAttribute) as? String
+        let windowCount = (attribute(AXUIElementCreateApplication(pid), kAXWindowsAttribute) as? [AXUIElement])?.count ?? 0
+        return NativeElementState(
+            role: role,
+            title: title,
+            value: value,
+            enabled: enabled,
+            focused: focused,
+            windowTitle: windowTitle,
+            windowCount: windowCount
+        )
+    }
+
+    private func attachWindowFields(_ event: CGEvent, windowId: CGWindowID) {
+        let winNum = Int64(windowId)
+        // Field 51 is kCGWindowNumber / NSEvent.windowNumber; fields 91/92 identify the target
+        // window under pointer for WindowServer/AppKit hit-testing.
+        if let windowNumberField = CGEventField(rawValue: 51) {
+            event.setIntegerValueField(windowNumberField, value: winNum)
         }
+        event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: winNum)
+        event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: winNum)
+    }
+
+    // Pin the entire mouse operation to one verified owned instance and recheck every event.
+    func mouseTarget(at point: CGPoint, end: CGPoint? = nil, select: Bool = false) throws -> VerifiedMouseTarget {
+        if select { selected = nil }
+        let pair = try hitPair(point)
+        guard let (bundle, candidate) = owned.first(where: { CFEqual(pair.window, $0.value.element) }) else { throw denied }
+        let window = try verified(candidate, at: point)
+        if let end {
+            guard window.frame.contains(end), CFEqual(try hitWindow(end), window.element) else { throw denied }
+        }
+        let selection = select ? bundle : nil
         let ticket = currentTicket
-        return { [self] event in
-            let location = point == nil ? nil : event.location
-            let target = try verified(window, at: location)
-            if let location {
-                guard CFEqual(try hitWindow(location), target.element) else { throw denied }
-                event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(target.id.number))
-                event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(target.id.number))
-            } else {
-                guard let focused = attribute(AXUIElementCreateApplication(target.id.pid), kAXFocusedWindowAttribute),
-                      CFEqual(focused, target.element) else { throw denied }
+        let beforeState = readElementState(element: pair.element, pid: window.id.pid, windowElement: window.element)
+        return VerifiedMouseTarget(
+            windowId: window.id.number,
+            pid: window.id.pid,
+            frame: window.frame,
+            hitElement: pair.element,
+            hitState: beforeState,
+            send: { [self] event, globalPoint in
+                let target = try verified(window, at: globalPoint)
+                guard CFEqual(try hitWindow(globalPoint), target.element) else { throw denied }
+                attachWindowFields(event, windowId: target.id.number)
+                try cancellation.perform(ticket) {
+                    event.postToPid(target.id.pid)
+                    if let selection { selected = selection }
+                }
+            },
+            pressAX: { [self] in
+                let target = try verified(window, at: point)
+                let livePair = try hitPair(point)
+                guard CFEqual(livePair.window, target.element) else { throw denied }
+                AXUIElementSetMessagingTimeout(livePair.element, 2.0)
+                var pressError: AXError = .failure
+                try cancellation.perform(ticket) {
+                    pressError = AXUIElementPerformAction(livePair.element, kAXPressAction as CFString)
+                    if pressError == .success, let selection {
+                        selected = selection
+                    }
+                }
+                return pressError
+            },
+            readState: { [self] in
+                guard let live = inspect(window.app),
+                      window.id.accepts(current: live.id, sameElement: CFEqual(window.element, live.element),
+                                        frame: live.frame, display: displays.botBounds(), point: point),
+                      let livePair = try? hitPair(point),
+                      CFEqual(livePair.window, live.element) else {
+                    return nil
+                }
+                return readElementState(element: livePair.element, pid: live.id.pid, windowElement: live.element)
             }
+        )
+    }
+
+    // Pin the entire keyboard operation to one verified focused owned instance.
+    func sender(at point: CGPoint? = nil, end: CGPoint? = nil, select: Bool = false) throws -> (CGEvent, CGPoint?) throws -> Void {
+        if let point {
+            let target = try mouseTarget(at: point, end: end, select: select)
+            return { event, explicitPoint in
+                try target.send(event, explicitPoint ?? point)
+            }
+        }
+        guard let key = selected, let candidate = owned[key] else { throw denied }
+        let window = try verified(candidate)
+        let ticket = currentTicket
+        return { [self] event, _ in
+            let target = try verified(window)
+            guard let focused = attribute(AXUIElementCreateApplication(target.id.pid), kAXFocusedWindowAttribute),
+                  CFEqual(focused, target.element) else { throw denied }
             try cancellation.perform(ticket) {
                 event.postToPid(target.id.pid)
-                if let selection { selected = selection }
             }
         }
     }
@@ -741,60 +840,173 @@ final class InputManager {
         return HidIdleSnapshot(rawIdleSeconds: rawMin, humanIdleSeconds: rawMin, humanActive: rawMin < thresholdSeconds)
     }
 
+    private static func nsMouseEventType(for cgType: CGEventType) -> NSEvent.EventType? {
+        switch cgType {
+        case .leftMouseDown: return .leftMouseDown
+        case .leftMouseUp: return .leftMouseUp
+        case .leftMouseDragged: return .leftMouseDragged
+        case .rightMouseDown: return .rightMouseDown
+        case .rightMouseUp: return .rightMouseUp
+        case .otherMouseDown: return .otherMouseDown
+        case .otherMouseUp: return .otherMouseUp
+        case .mouseMoved: return .mouseMoved
+        default: return nil
+        }
+    }
+
+    private func buildWindowMouseEvent(
+        source: CGEventSource,
+        type: CGEventType,
+        globalPoint: CGPoint,
+        windowFrame: CGRect,
+        windowId: CGWindowID,
+        button: CGMouseButton,
+        clickCount: Int64
+    ) -> CGEvent? {
+        // Construct via NSEvent.mouseEvent so AppKit populates BOTH windowNumber (field 51)
+        // and the internal window-relative locationInWindow; CGEvent(mouseEventSource:...)
+        // leaves windowNumber=0 / local=(0, windowHeight), causing clicks to miss controls.
+        if let nsType = Self.nsMouseEventType(for: type),
+           let localPoint = NativeDisplayGeometry.globalToWindowLocalAppKit(globalPoint: globalPoint, windowFrame: windowFrame) {
+            let pressure: Float = (type == .leftMouseDown || type == .leftMouseDragged || type == .rightMouseDown || type == .otherMouseDown) ? 1.0 : 0.0
+            if let nsEv = NSEvent.mouseEvent(
+                with: nsType,
+                location: localPoint,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: Int(windowId),
+                context: nil,
+                eventNumber: 0,
+                clickCount: Int(max(0, clickCount)),
+                pressure: pressure
+            ), let cgEv = nsEv.cgEvent {
+                cgEv.flags = []
+                cgEv.setIntegerValueField(.mouseEventClickState, value: clickCount)
+                if type == .otherMouseDown || type == .otherMouseUp {
+                    cgEv.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button.rawValue))
+                }
+                return cgEv
+            }
+        }
+        guard let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: globalPoint, mouseButton: button) else {
+            return nil
+        }
+        event.flags = []
+        event.setIntegerValueField(.mouseEventClickState, value: clickCount)
+        return event
+    }
+
     func performMouse(action: String, x: Double, y: Double, toX: Double?, toY: Double?, button: String?,
-                      deltaX: Double?, deltaY: Double?) throws -> [String: Any] {
+                      deltaX: Double?, deltaY: Double?, inputWidth: Double? = nil, inputHeight: Double? = nil) throws -> [String: Any] {
         guard CGPreflightPostEventAccess(), let source = CGEventSource(stateID: .privateState) else {
             throw HelperError("computer/permission-missing", "PostEvent access unavailable")
         }
-        let point = try displays.mapBotPoint(x: x, y: y)
+        let point = try displays.mapBotPoint(x: x, y: y, inputWidth: inputWidth, inputHeight: inputHeight)
         let dragEnd: CGPoint?
-        if action == "drag", let toX, let toY { dragEnd = try displays.mapBotPoint(x: toX, y: toY) }
-        else { dragEnd = nil }
-        let send = try windows.sender(at: point, end: dragEnd, select: ["click", "double_click", "drag", "right_click"].contains(action))
-        let invalid = HelperError("computer/invalid-argument", "Invalid mouse operation")
-        func emit(_ type: CGEventType, _ position: CGPoint, _ btn: CGMouseButton = .left, _ count: Int64 = 1) throws {
-            guard let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: position, mouseButton: btn) else { throw invalid }
-            event.flags = []
-            event.setIntegerValueField(.mouseEventClickState, value: count)
-            try send(event)
+        if action == "drag", let toX, let toY {
+            dragEnd = try displays.mapBotPoint(x: toX, y: toY, inputWidth: inputWidth, inputHeight: inputHeight)
+        } else {
+            dragEnd = nil
         }
-        switch action {
-        case "move": try emit(.mouseMoved, point, .left, 0)
-        case "click", "right_click", "double_click":
-            let btn = action == "right_click" ? "right" : (button ?? "left").lowercased()
-            switch btn {
-            case "right":
-                try emit(.rightMouseDown, point, .right)
-                try emit(.rightMouseUp, point, .right)
-            case "middle", "center":
-                try emit(.otherMouseDown, point, .center)
-                try emit(.otherMouseUp, point, .center)
-            case "left":
-                try emit(.leftMouseDown, point)
-                try emit(.leftMouseUp, point)
-                if action == "double_click" {
-                    try emit(.leftMouseDown, point, .left, 2)
-                    try emit(.leftMouseUp, point, .left, 2)
+        let select = ["click", "double_click", "drag", "right_click"].contains(action)
+        let target = try windows.mouseTarget(at: point, end: dragEnd, select: select)
+        let invalid = HelperError("computer/invalid-argument", "Invalid mouse operation")
+        let before = target.hitState
+        let localPt = NativeDisplayGeometry.globalToWindowLocalAppKit(globalPoint: point, windowFrame: target.frame) ?? .zero
+        func emit(_ type: CGEventType, _ position: CGPoint, _ btn: CGMouseButton = .left, _ count: Int64 = 1) throws {
+            guard let event = buildWindowMouseEvent(
+                source: source,
+                type: type,
+                globalPoint: position,
+                windowFrame: target.frame,
+                windowId: target.windowId,
+                button: btn,
+                clickCount: count
+            ) else { throw invalid }
+            try target.send(event, position)
+        }
+
+        var deliveryMethod = "post_to_pid"
+        let resolvedButton = action == "right_click" ? "right" : (button ?? "left").lowercased()
+        var deliveredViaAX = false
+        if action == "click", resolvedButton == "left",
+           NativeClickDecision.isPressableRole(before.role),
+           before.enabled != false {
+            let axRes = try target.pressAX()
+            if axRes == .success {
+                deliveryMethod = "ax_press"
+                deliveredViaAX = true
+            } else if !NativeClickDecision.shouldFallbackToPostToPid(axErrorRaw: axRes.rawValue) {
+                throw HelperError("computer/unavailable", "AXPress failed (AXError \(axRes.rawValue))")
+            }
+        }
+
+        if !deliveredViaAX {
+            switch action {
+            case "move": try emit(.mouseMoved, point, .left, 0)
+            case "click", "right_click", "double_click":
+                switch resolvedButton {
+                case "right":
+                    try emit(.rightMouseDown, point, .right)
+                    try emit(.rightMouseUp, point, .right)
+                case "middle", "center":
+                    try emit(.otherMouseDown, point, .center)
+                    try emit(.otherMouseUp, point, .center)
+                case "left":
+                    try emit(.leftMouseDown, point)
+                    try emit(.leftMouseUp, point)
+                    if action == "double_click" {
+                        try emit(.leftMouseDown, point, .left, 2)
+                        try emit(.leftMouseUp, point, .left, 2)
+                    }
+                default: throw invalid
                 }
+            case "drag":
+                guard let end = dragEnd else { throw invalid }
+                try emit(.leftMouseDown, point)
+                for step in 1...12 {
+                    let t = Double(step) / 12
+                    try emit(.leftMouseDragged, CGPoint(x: point.x + (end.x - point.x) * t, y: point.y + (end.y - point.y) * t))
+                }
+                try emit(.leftMouseUp, end)
+            case "scroll":
+                guard let dy = Int32(exactly: (deltaY ?? 0).rounded()), let dx = Int32(exactly: (deltaX ?? 0).rounded()),
+                      let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else { throw invalid }
+                event.location = point
+                event.flags = []
+                try target.send(event, point)
             default: throw invalid
             }
-        case "drag":
-            guard let end = dragEnd else { throw invalid }
-            try emit(.leftMouseDown, point)
-            for step in 1...12 {
-                let t = Double(step) / 12
-                try emit(.leftMouseDragged, CGPoint(x: point.x + (end.x - point.x) * t, y: point.y + (end.y - point.y) * t))
-            }
-            try emit(.leftMouseUp, end)
-        case "scroll":
-            guard let dy = Int32(exactly: (deltaY ?? 0).rounded()), let dx = Int32(exactly: (deltaX ?? 0).rounded()),
-                  let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else { throw invalid }
-            event.location = point
-            event.flags = []
-            try send(event)
-        default: throw invalid
         }
-        return ["ok": true, "action": action, "x": x, "y": y, "cursorRestored": false]
+
+        // Brief settle to compare before/after AX control state without falsely reporting silent drops as success.
+        usleep(80_000)
+        let after = target.readState()
+        let stateChanged = NativeClickDecision.didControlStateChange(before: before, after: after)
+
+        var response: [String: Any] = [
+            "ok": true,
+            "delivered": true,
+            "deliveryMethod": deliveryMethod,
+            "stateChanged": stateChanged,
+            "action": action,
+            "x": x,
+            "y": y,
+            "globalX": point.x,
+            "globalY": point.y,
+            "localX": localPt.x,
+            "localY": localPt.y,
+            "windowId": target.windowId,
+            "pid": target.pid,
+            "displayScale": displays.botScale(),
+            "controlBefore": before.toDictionary(),
+            "cursorRestored": false,
+        ]
+        if let after { response["controlAfter"] = after.toDictionary() }
+        if let role = before.role { response["hitRole"] = role }
+        if let title = before.title { response["hitTitle"] = title }
+        if let enabled = before.enabled { response["hitEnabled"] = enabled }
+        return response
     }
 
     func performKeyboard(action: String, text: String?, key: String?, modifiers: [String]) throws -> [String: Any] {
@@ -807,7 +1019,7 @@ final class InputManager {
             guard let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else { throw invalid }
             event.flags = flags
             if !units.isEmpty { event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units) }
-            try send(event)
+            try send(event, nil)
         }
         switch action {
         case "type":
@@ -1557,6 +1769,8 @@ final class HelperApp {
             let button = params["button"] as? String
             let deltaX = (params["deltaX"] as? NSNumber)?.doubleValue
             let deltaY = (params["deltaY"] as? NSNumber)?.doubleValue
+            let inputWidth = (params["inputWidth"] as? NSNumber)?.doubleValue
+            let inputHeight = (params["inputHeight"] as? NSNumber)?.doubleValue
             return try input.performMouse(
                 action: action,
                 x: x,
@@ -1565,7 +1779,9 @@ final class HelperApp {
                 toY: toY,
                 button: button,
                 deltaX: deltaX,
-                deltaY: deltaY
+                deltaY: deltaY,
+                inputWidth: inputWidth,
+                inputHeight: inputHeight
             )
 
         case "keyboard":

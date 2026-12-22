@@ -25,7 +25,8 @@ export function asksTaskStatus(text) {
     return !!match && /^(?:(?:进度|进展|状态|执行情况|执行结果|结果)(?:如何|怎么样了?|怎样了?|是什么|呢|到哪(?:里|儿)?了)?|怎么样了?|怎样了?|完成了吗|结束了吗|做完了吗|做得怎么样了?|进行到哪(?:里|儿)?了|到哪(?:里|儿)?了)$/u.test(match[1]);
 }
 export const negated = /勿|切莫|暂缓|暂且|禁止|无需|不(?:要|用|许|想|允许|执行|派发|改|动|做|修|更新|调用|提交|停止|创建|发送)|别(?:再|动|查|改|发|用|执行|派|调|让|修|创建|停止)|只(?:想|问|读|聊|讨论|咨询|给|看|查)|do not|don['’]t|without|read.only/iu;
-const advice = /你觉得|怎么(?:改|做|写|设计|修|用|实现)|如何|有什么建议|给.{0,5}(?:建议|方案|思路)|是否应该|什么是|how (?:to|would|should)|what (?:is|do you think)/iu;
+export const advice = /你觉得|怎么(?:改|做|写|设计|修|用|实现)|如何|有什么建议|给.{0,5}(?:建议|方案|思路)|是否应该|什么是|how (?:to|would|should)|what (?:is|do you think)/iu;
+export const desktopSurface = /屏幕|桌面|副屏|鼠标|键盘|窗口|弹窗|对话框|截图|截屏|screen|desktop|mouse|keyboard|window|dialog|popup|screenshot/iu;
 const request = /帮我|请|替我|给我|安排|让|交给|委托|^(?:修复|修改|改好|改代码|实现|运行|执行|新建|创建|注册|停止|继续|派发)|\b(?:please|fix|implement|update|run|dispatch|stop|create|continue)\b/iu;
 const development = /首页|代码|项目|仓库|测试|程序|页面|列表页|结果页|详情页|缺陷|功能|组件|表格|工作区|会话|电脑|接口|模块|按钮|输入框|搜索框|控件|面板|dsh|bug|code|project|tests?|repo|homepage|session|workspace|feature|component/iu;
 // A prerequisite in any clause applies to the whole handoff, including a
@@ -156,7 +157,8 @@ export function turnIntent(text, discovery = false) {
             return "sessions";
         if (/工作区|项目|workspace|project/iu.test(text))
             return "workspaces";
-        if (/主机|电脑|hosts?|machines?|\bdsh\b/iu.test(text))
+        if (/主机|电脑|hosts?|machines?|\bdsh\b/iu.test(text)
+            && (/\bdsh\b/iu.test(text) || !desktopSurface.test(text)))
             return "hosts";
     }
     return !negated.test(text) && (read || /工具|连接器|mcp|可用能力|帮我处理|帮我找|能做什么|tools?|capabilities|\bcheck\b/iu.test(text)) ? "ambiguous" : "chat";

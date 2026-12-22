@@ -7,6 +7,8 @@ export declare const historyRequest: RegExp;
 /** Match the entire message so a quoted example, named target or second instruction still takes the normal path. */
 export declare function asksTaskStatus(text: string): boolean;
 export declare const negated: RegExp;
+export declare const advice: RegExp;
+export declare const desktopSurface: RegExp;
 export declare function permitsDelegation(text: string): boolean;
 export declare function requestedRoute(text: string): "personal" | "default" | "manual" | "ordinary";
 /** Only the user's current instruction can select a side effect. */

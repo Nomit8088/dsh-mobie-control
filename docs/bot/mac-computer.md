@@ -121,6 +121,7 @@
    - `MastraEngine` 校验账号为已授权 `admin`、所选模型支持 `image`、且宿主机 daemon 在线后，在系统提示词注入精简的 `MacHostProfile` 摘要，并挂载 `bot_computer_*` 工具。
    - **Layer 1 命令**：若需执行本机 Shell，工具通过 `requireApproval: true` 下发强绑定 `confirmId + argsDigest` 确认卡片；用户点「批准」后在宿主机无 shell `execFile`/受控白名单或显式审查参数下执行并返回脱敏输出。
    - **Layer 2 视觉操控**：模型调用 `bot_computer_observe` 获取副屏最新帧与窗口列表 → 结合视觉坐标调用 `bot_computer_mouse` / `bot_computer_keyboard` / `bot_computer_app` → 每次动作自动触发防冲突 HID 空闲检查并补拍一帧供下一步推理。
+     - **基础控件点击与结果区分（CET-16）**：`ActionTools` 对直接 UI 点击指令（如「点击确定」）、带引号控件标签以及带显式桌面词（屏幕/桌面/副屏/窗口/弹窗等）的「电脑」指令保留 `bot_computer_*` GUI 工具（继续严格排除 DSH 查询、否定、咨询及引用数据），同作用域内保留短期跟进提示；`MastraEngine` 在挂载任意 `bot_computer_*` 工具时均注入 `COMPUTER_VISION_GUIDANCE`（不再依赖 `bot_computer_exec` 是否挂载）。Helper 对已校验副屏归属窗口中的 `1x1` 占位无头帧缓冲做退化识别、按 `CGDisplayCopyDisplayMode` 上报真实 `scale` 并支持按比例映射；鼠标事件通过 `NSEvent.mouseEvent` 构造以同时填齐 `windowNumber`（field 51）与窗口内相对坐标（避免 `CGEvent(mouseEventSource:...)` 丢弃窗口号或落到左上角），单次左键命中启用的标准可按压 AX 控件时优先走单次 `AXPress`（仅在 `actionUnsupported`/`attributeUnsupported`/`illegalArgument` 时回退 `post_to_pid`，超时或 `cannotComplete` 不重试防双击）。`reverse-bridge` 对比操作前后 JPEG 帧哈希，工具回执明确区分 `delivery_failed`（投递失败）、`delivered_no_change`（投递成功但控件/画面无变化）与 `delivered_changed`（投递成功且检测到变化），并显式透出 `postActionCaptureError` 而非静默吞错。
 2. **手机实时观看（Watch-only，默认）**：
    - Admin 点击聊天页顶栏「电脑屏幕」状态胶囊 → App 经 `/bot/v1` 调用 `bot/computer/stream/open`。
    - `bot-runtime` 核验当前连接仍满足 admin 授权与策略有效，通知宿主机 daemon 签发 30 秒单次票据（绑定 `accountId / deviceId / registrationId / authEpoch / sessionId`），连同宿主机 Tailnet 地址与 `tlsSpkiSha256B64` 返回 App。

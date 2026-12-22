@@ -361,3 +361,82 @@ test('dedicated browser respects cancellation, takeover, screen lock, bot identi
     }
   }
 });
+
+test('CET-16: reverse-bridge mouse compares pre/post frame hashes and surfaces post-action capture errors', async t => {
+  const sm = new ControlStateMachine();
+  t.after(() => sm.dispose());
+  const frameA = Buffer.from([0xff, 0xd8, 0x01, 0x01, 0xff, 0xd9]).toString('base64');
+  const frameB = Buffer.from([0xff, 0xd8, 0x02, 0x02, 0xff, 0xd9]).toString('base64');
+  let frames = [frameA, frameA];
+  const capturedQualities = [];
+  const helper = {
+    isConnected: true,
+    async getStatus() {
+      return {
+        pid: 1,
+        bundleId: 'dev.cetus.computer-helper',
+        screenLocked: false,
+        tcc: { screenCapture: true, accessibility: true, postEvent: true },
+        hidIdleSeconds: 20,
+        humanIdleSeconds: 20,
+        humanActive: false,
+        display: {
+          virtualReady: true, physicalDisplayCount: 0,
+          primaryDisplayId: 1, primaryOriginX: 0, primaryOriginY: 0, primaryWidth: 1920, primaryHeight: 1080,
+          botDisplayId: 2, originX: 1920, originY: 0, width: 1280, height: 800, scale: 1, screenLocked: false,
+        },
+        frontmostApp: { bundleId: 'com.apple.TextEdit', name: 'TextEdit', pid: 42 },
+        botDisplayWindows: [],
+      };
+    },
+    async captureFrame(quality) {
+      capturedQualities.push(quality);
+      const jpegBase64 = frames.shift() ?? frameA;
+      return { frameSeq: 1, timestampMs: Date.now(), width: 1280, height: 800, mimeType: 'image/jpeg', byteLength: 6, jpegBase64 };
+    },
+    async mouse() {
+      return { ok: true, delivered: true, deliveryMethod: 'post_to_pid', stateChanged: false };
+    },
+  };
+  const bridge = new ReverseBridgeClient({
+    url: 'ws://127.0.0.1:8789/internal/computer/v1',
+    authToken: randomBytes(32).toString('hex'),
+    controlState: sm,
+    helper,
+    sensitiveAppPolicy: new SensitiveAppPolicy(),
+    execRunner: new ExecRunner(),
+    streamServer: { activeClientCount: 0, tailnetUrl: 'wss://100.102.47.126:18790/computer/v1/stream' },
+    tls: { spkiFingerprint: 'x', tlsSpkiSha256B64: 'x' },
+    postActionCaptureDelayMs: 0,
+  });
+
+  // 1. Identical pre/post frames (captured at the exact same JPEG quality) -> frameChanged: false
+  frames = [frameA, frameA];
+  capturedQualities.length = 0;
+  const rSame = await bridge.dispatchRpc('computer/mouse', { action: 'click', x: 100, y: 100, captureAfter: true });
+  assert.equal(capturedQualities.length, 2);
+  assert.equal(capturedQualities[0], capturedQualities[1], 'pre and post capture must use identical JPEG quality');
+  assert.equal(rSame.frameChanged, false);
+  assert.equal(rSame.stateChanged, false);
+
+  // 2. Changed post frame -> frameChanged: true
+  frames = [frameA, frameB];
+  const rDiff = await bridge.dispatchRpc('computer/mouse', { action: 'click', x: 100, y: 100, captureAfter: true });
+  assert.equal(rDiff.frameChanged, true);
+
+  // 3. Post-action capture failure is surfaced instead of swallowed
+  frames = [frameA];
+  const origCapture = helper.captureFrame;
+  let calls = 0;
+  helper.captureFrame = async () => {
+    calls += 1;
+    if (calls === 2) {
+      const err = new Error('capture failed');
+      err.code = 'computer/permission-missing';
+      throw err;
+    }
+    return origCapture();
+  };
+  const rErr = await bridge.dispatchRpc('computer/mouse', { action: 'click', x: 100, y: 100, captureAfter: true });
+  assert.equal(rErr.postActionCaptureError, 'computer/unavailable');
+});
