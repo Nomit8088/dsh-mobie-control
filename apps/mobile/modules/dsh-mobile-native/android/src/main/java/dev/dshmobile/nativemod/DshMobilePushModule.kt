@@ -8,11 +8,13 @@ import org.json.JSONObject
 
 class DshMobilePushModule : Module() {
   private fun push() = CetusPushNotifications.get(appContext.applicationContext)
-  private val listener: (String) -> Unit = { event -> sendEvent(event) }
+  private val listener: (String, Map<String, Any?>?) -> Unit = { event, payload ->
+    if (payload != null) sendEvent(event, payload) else sendEvent(event)
+  }
 
   override fun definition() = ModuleDefinition {
     Name("DshMobilePush")
-    Events(CetusPushNotifications.STATE_CHANGED, CetusPushNotifications.OPENED)
+    Events(CetusPushNotifications.STATE_CHANGED, CetusPushNotifications.OPENED, CetusPushNotifications.FOREGROUND_EVENT)
     OnCreate { push().addListener(listener) }
     OnDestroy { push().removeListener(listener) }
     OnNewIntent { intent -> push().captureActivityIntent(intent) }
@@ -73,6 +75,35 @@ class DshMobilePushModule : Module() {
     AsyncFunction("ackOpen") { id: String -> push().ackOpen(id) }
     Function("matchesBotOpen") { scopeKey: String, deliveryId: String, nodeId: String, botId: String, kind: String, eventId: String ->
       push().matchesBotOpen(scopeKey, deliveryId, nodeId, botId, kind, eventId)
+    }
+    Function("setAppForeground") { foreground: Boolean ->
+      push().setAppForeground(foreground)
+    }
+    Function("setDisplayPreferences") { scopeKey: String, privacyMode: String, targetLabels: Map<String, String> ->
+      push().setDisplayPreferences(scopeKey, privacyMode, targetLabels)
+    }
+    Function("setGroupPreferenceIntent") { scopeKey: String, nodeId: String, groupId: String, shared: Boolean, revision: Double, kinds: List<String> ->
+      val target = CetusPushPolicy.groupTargetKey(nodeId, groupId, shared)
+      require(kinds.toSet().size == kinds.size && CetusPushPolicy.allowedKindsForTarget(target).containsAll(kinds))
+      push().setGroupPreferenceIntent(scopeKey, nodeId, groupId, shared, positive(revision), kinds.toSet())
+    }
+    Function("applyGroupPreference") { scopeKey: String, generation: Double, nodeId: String, groupId: String, shared: Boolean, revision: Double, subscriptions: List<Map<String, String>> ->
+      require(CetusPushPolicy.botNodeId.matches(nodeId) && CetusPushPolicy.groupId.matches(groupId) &&
+        subscriptions.size <= CetusPushPolicy.groupKinds.size)
+      val byKind = subscriptions.associate { it.getValue("kind") to it.getValue("subscriptionId") }
+      require(byKind.size == subscriptions.size)
+      push().applyGroupPreference(scopeKey, positive(generation), nodeId, groupId, shared, positive(revision), byKind)
+    }
+    Function("retireGroupEvent") { scopeKey: String, nodeId: String, groupId: String, shared: Boolean, eventId: String ->
+      require(CetusPushPolicy.botNodeId.matches(nodeId) && CetusPushPolicy.groupId.matches(groupId) &&
+        CetusPushPolicy.groupEventId.matches(eventId))
+      push().retireGroupEvent(scopeKey, nodeId, groupId, shared, eventId)
+    }
+    Function("matchesGroupOpen") { scopeKey: String, deliveryId: String, nodeId: String, groupId: String, shared: Boolean, kind: String, eventId: String ->
+      push().matchesGroupOpen(scopeKey, deliveryId, nodeId, groupId, shared, kind, eventId)
+    }
+    Function("claimOnlineEvent") { scopeKey: String, targetKey: String, eventId: String ->
+      push().claimOnlineEvent(scopeKey, targetKey, eventId)
     }
   }
 

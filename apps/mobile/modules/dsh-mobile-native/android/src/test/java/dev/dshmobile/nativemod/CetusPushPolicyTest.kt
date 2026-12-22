@@ -107,5 +107,81 @@ object CetusPushPolicyTest {
       check(CetusPushPolicy.eligibleTarget(task, now, now + 30_000, 3, mapOf(botTarget to requested)) == null)
     }
     println("PASS unique registered task subscription maps only milestones to silent delivery")
+
+    // CET-19 Stage 2: 3-track group prefix isolation (bge_/bgd_/bgs_), shared vs personal kinds, and 2-tier privacy.
+    val personalGroupId = "grp_personal.01"
+    val sharedGroupId = "grp_shared_02"
+    val personalTarget = CetusPushPolicy.groupTargetKey(nodeId, personalGroupId, shared = false)
+    val sharedTarget = CetusPushPolicy.groupTargetKey(nodeId, sharedGroupId, shared = true)
+    check(CetusPushPolicy.isGroupTarget(personalTarget) && CetusPushPolicy.isGroupTarget(sharedTarget))
+    check(CetusPushPolicy.parseGroupTargetKey(personalTarget) == Triple(nodeId, personalGroupId, false))
+    check(CetusPushPolicy.parseGroupTargetKey(sharedTarget) == Triple(nodeId, sharedGroupId, true))
+    check("bot/group-confirm-request" in CetusPushPolicy.allowedKindsForTarget(personalTarget))
+    check("bot/group-confirm-request" !in CetusPushPolicy.allowedKindsForTarget(sharedTarget))
+
+    val groupSub = "bgs_" + "g".repeat(32)
+    val groupMentionSub = "bgs_" + "m".repeat(32)
+    val groupWire = mapOf(
+      "v" to "1",
+      "eventId" to "bge_" + "12".repeat(32),
+      "deliveryId" to "bgd_" + "k".repeat(32),
+      "subscriptionId" to groupSub,
+      "channelGeneration" to "4",
+      "expiresAt" to (now + 30_000).toString(),
+    )
+    val groupMessage = checkNotNull(CetusPushPolicy.envelope(groupWire))
+    check(groupMessage.targetKind == "group")
+    check(CetusPushPolicy.isGroupDelivery(groupMessage.deliveryId))
+    check(CetusPushPolicy.isValidEventIdForTarget(personalTarget, groupMessage.eventId))
+    check(!CetusPushPolicy.isValidEventIdForTarget(botTarget, groupMessage.eventId))
+    check(!CetusPushPolicy.isValidEventIdForTarget(host, groupMessage.eventId))
+    check(!CetusPushPolicy.isValidEventIdForTarget(sharedTarget, botMessage.eventId))
+    check(!CetusPushPolicy.isValidEventIdForTarget(sharedTarget, message.eventId))
+
+    // Reject EVERY cross-track prefix mix across DSH (pe_/pd_/ps_), Bot (bpe_/bpd_/bps_), and Group (bge_/bgd_/bgs_).
+    for (mixed in listOf(
+      groupWire + ("deliveryId" to "pd_" + "d".repeat(32)),
+      groupWire + ("deliveryId" to "bpd_" + "c".repeat(32)),
+      groupWire + ("subscriptionId" to subscription),
+      groupWire + ("subscriptionId" to botSub),
+      groupWire + ("eventId" to "pe_" + "ab".repeat(32)),
+      groupWire + ("eventId" to "bpe_" + "ef".repeat(32)),
+      wire + ("deliveryId" to "bgd_" + "k".repeat(32)),
+      botWire + ("subscriptionId" to groupSub),
+      botWire + ("eventId" to "bge_" + "12".repeat(32)),
+    )) {
+      check(CetusPushPolicy.envelope(mixed) == null)
+    }
+
+    val groupPref = CetusPushPolicy.Preference(1, setOf("bot/group-message", "bot/group-mention"))
+    check(groupPref.apply(1, mapOf("bot/group-message" to botSub, "bot/group-mention" to groupMentionSub), isGroup = true) == null)
+    val groupEnabled = checkNotNull(groupPref.apply(1, mapOf("bot/group-message" to groupSub, "bot/group-mention" to groupMentionSub), isGroup = true))
+    val allPrefs = mapOf(host to enabled, botTarget to botEnabled, sharedTarget to groupEnabled)
+    check(CetusPushPolicy.eligibleTarget(groupMessage, now, now + 30_000, 4, allPrefs) == sharedTarget)
+    check(CetusPushPolicy.eligibleTarget(groupMessage, now, now + 30_000, 3, allPrefs) == null)
+    check(CetusPushPolicy.eligibleTarget(groupMessage, now, now + 30_000, 4, mapOf(host to enabled, botTarget to botEnabled)) == null)
+    check(CetusPushPolicy.eligibleTarget(botMessage, now, now + 30_000, 3, mapOf(sharedTarget to groupEnabled)) == null)
+    val groupDedupKey = CetusPushPolicy.dedupKey(scope, sharedTarget, groupMessage.eventId)
+    val groupSeen = checkNotNull(CetusPushPolicy.claim(botSeen, groupDedupKey, now))
+    check(CetusPushPolicy.claim(groupSeen, groupDedupKey, now + 600_000) == null)
+    check(CetusPushPolicy.claim(groupSeen, groupDedupKey, now + 605_000) != null)
+    println("PASS 3-track group prefix isolation (bge_/bgd_/bgs_), shared kind gate, and 605s dedup")
+
+    // Unlocked 2-tier privacy and label sanitization; lockscreen text stays permanently fixed.
+    check(CetusPushPolicy.LOCKSCREEN_TEXT == "Cetus 有新提醒")
+    check(CetusPushPolicy.resolveUnlockedNotificationContent("hidden", "秘密群名", "bot/group-mention") == ("Cetus 有新提醒" to null))
+    check(CetusPushPolicy.resolveUnlockedNotificationContent("source", null, "bot/group-mention") == ("Cetus 有新提醒" to null))
+    check(CetusPushPolicy.resolveUnlockedNotificationContent("source", "bad\nline", "bot/group-mention") == ("Cetus 有新提醒" to null))
+    check(CetusPushPolicy.resolveUnlockedNotificationContent("source", "研发协作群", "bot/group-mention") == ("研发协作群 · 有人 @ 你" to null))
+    check(CetusPushPolicy.resolveUnlockedNotificationContent("source", "助手", "bot/confirm-request") == ("助手 · 等待确认" to null))
+    val overlong = "名".repeat(100)
+    val sanitized = CetusPushPolicy.sanitizeTargetLabels(mapOf(
+      sharedTarget to overlong,
+      "invalid:key" to "drop",
+      botTarget to "ctrl\u0007name",
+    ))
+    check(sanitized.keys == setOf(sharedTarget))
+    check(sanitized.getValue(sharedTarget).length == CetusPushPolicy.MAX_TARGET_LABEL_LENGTH)
+    println("PASS 2-tier unlocked privacy content, label sanitization, and fixed lockscreen text")
   }
 }
