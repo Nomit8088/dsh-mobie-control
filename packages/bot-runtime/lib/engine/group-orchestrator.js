@@ -3,13 +3,17 @@ import { setTimeout as delay } from "node:timers/promises";
 import { BOT_ERROR_CODES, BOT_GROUP_MAX_CHAIN_REPLIES, BOT_GROUP_MAX_TEXT, BotError, botValueCanonicalJson, isBotPersonaPreset, toBotWireError, } from "@dsh-mobile/protocol";
 import { estimateTextTokens } from "../memory-guard.js";
 import { buildDeterministicStageSummary } from "./thread-compactor.js";
-/** Shared groups always charge the triggering account and use only the public tool and memory scope. */
+/**
+ * Both single-account and multi-account groups default to strict bidirectional context isolation
+ * from private chats: personal memory and personal instructions/persona are disabled by default.
+ * Shared groups always charge the triggering account and use only the public tool and memory scope.
+ */
 export function resolveGroupExecutionPrivacy(group, triggerAccountId, speakerBotId) {
     if (!triggerAccountId || !speakerBotId)
         throw new BotError("group/member-invalid");
     const personal = group.visibilityMode === "single_account" && group.ownerAccountId === triggerAccountId;
     return {
-        personalMemory: personal, personalInstructions: personal, privateConnectors: personal,
+        personalMemory: false, personalInstructions: false, privateConnectors: personal,
         dshDispatch: personal, computer: personal, browser: personal, privateSkills: personal,
         quotaAccountId: triggerAccountId,
     };

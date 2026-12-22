@@ -184,9 +184,8 @@ function extractMessageText(message) {
         return unwrapUserTurnMarkup(content);
     if (content && typeof content === "object") {
         const rec = content;
-        if (typeof rec.content === "string" && rec.content.length > 0) {
-            return unwrapUserTurnMarkup(rec.content);
-        }
+        // Mastra format-2 messages store all text segments across multi-step tool calls in `parts`,
+        // whereas `content` may hold only the last step's text. Prefer `parts` to match live streaming.
         if (Array.isArray(rec.parts)) {
             const texts = [];
             for (const part of rec.parts) {
@@ -198,6 +197,9 @@ function extractMessageText(message) {
             }
             if (texts.length > 0)
                 return unwrapUserTurnMarkup(texts.join(""));
+        }
+        if (typeof rec.content === "string" && rec.content.length > 0) {
+            return unwrapUserTurnMarkup(rec.content);
         }
     }
     return "";
@@ -2001,8 +2003,9 @@ export class MastraEngine {
             }
             const profile = !groupPrivacy || groupPrivacy.personalInstructions || groupPrivacy.personalMemory || groupPrivacy.privateSkills
                 ? this.#ledger.getPersonalSettingsProfile(scope.botId, scope.accountId) : undefined;
-            const memoryEnabled = profile?.memoryEnabled ?? false;
-            const inheritAccountMemory = profile?.inheritAccountMemory ?? false;
+            const allowPersonalMemory = !groupPrivacy || groupPrivacy.personalMemory;
+            const memoryEnabled = allowPersonalMemory ? (profile?.memoryEnabled ?? false) : false;
+            const inheritAccountMemory = allowPersonalMemory ? (profile?.inheritAccountMemory ?? false) : false;
             const profileDisabledSkillIds = !groupPrivacy || groupPrivacy.privateSkills ? profile?.disabledSkillIds ?? [] : [];
             const defaultSkillContext = {
                 accountId: scope.accountId,
@@ -2249,7 +2252,7 @@ export class MastraEngine {
             const assembled = await this.assembleTurnTools(bot, scope, turnController.signal, assertAccess, allowConnectors ? input.google : undefined, allowConnectors ? input.cli : undefined, loadMcp, allowConnectors ? input.mail : undefined, false, computerTurnState ? { supportsImages: effectiveModelSupportsImages, state: computerTurnState } : undefined, {
                 threadId,
                 memoryEnabled: !groupContext && memoryEnabled,
-                inheritAccountMemory,
+                inheritAccountMemory: readMemory && inheritAccountMemory,
                 disabledSkillIds,
                 contextAccess, skillPermissionContext: skillPermCtx,
                 memoryEventCollector,
@@ -2364,8 +2367,8 @@ export class MastraEngine {
                 nowMs: this.#now(),
                 // Current limit: free-text Bot instructions stay out of turns routed to a space (persona preset kept).
                 userInstructions: personalInstructions && !spaceRoute?.spaceId ? profile?.instructions : undefined,
-                memoryEnabled,
-                inheritAccountMemory,
+                memoryEnabled: readMemory && memoryEnabled,
+                inheritAccountMemory: readMemory && inheritAccountMemory,
                 accountPinnedMemories: memories("accountPinned"),
                 accountRecalledMemories: memories("accountRecalled"),
                 botPinnedMemories: memories("botPinned"),

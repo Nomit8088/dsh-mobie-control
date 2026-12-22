@@ -3056,32 +3056,34 @@ export class BotWssServer {
         }
         const afterSeq = args.afterSeq ?? 0;
         const gap = target.events.length > 0 && afterSeq < target.firstRetainedSeq - 1;
-        let replayed = 0;
-        if (!gap) {
-            // Queue replay frames right after RPC response flushes (or immediately)
-            const toReplay = target.events.filter(e => e.seq > afterSeq);
-            replayed = toReplay.length;
-            if (toReplay.length > 0) {
-                const lastSeq = toReplay[toReplay.length - 1].seq;
-                conn.lastSentSeqByTurn.set(target.turnId, lastSeq);
-                const original = target;
-                setImmediate(() => {
-                    if (this.#turnsById.get(original.turnId) !== original || conn.session !== session)
+        const toReplay = gap ? [] : target.events.filter(e => e.seq > afterSeq);
+        const replayed = toReplay.length;
+        if (!gap && toReplay.length > 0) {
+            // Queue replay frames right after RPC response flushes, and defer joining live fanout
+            // until replay + any events emitted before the callback have been sent strictly in seq order.
+            // Otherwise a live frame emitted before setImmediate advances client seq and causes replay drops.
+            const original = target;
+            setImmediate(() => {
+                if (this.#turnsById.get(original.turnId) !== original || conn.session !== session || conn.closed)
+                    return;
+                const ordered = original.events.filter(e => e.seq > afterSeq);
+                for (const item of ordered) {
+                    if (conn.closed)
                         return;
-                    for (const item of toReplay) {
-                        if (conn.closed)
-                            break;
-                        const check = this.#admission.checkRuntimeAccess(session);
-                        if (!check.allowed) {
-                            this.revokeConnection(conn, check.revokeReason, check.currentEpoch);
-                            break;
-                        }
-                        this.sendFrame(conn, item.frame);
+                    const check = this.#admission.checkRuntimeAccess(session);
+                    if (!check.allowed) {
+                        this.revokeConnection(conn, check.revokeReason, check.currentEpoch);
+                        return;
                     }
-                });
-            }
+                    this.sendFrame(conn, item.frame);
+                    conn.lastSentSeqByTurn.set(original.turnId, Math.max(conn.lastSentSeqByTurn.get(original.turnId) ?? 0, item.seq));
+                }
+                if (!original.done && !conn.closed) {
+                    original.subscribers.add(conn);
+                }
+            });
         }
-        if (!target.done) {
+        else if (!target.done) {
             target.subscribers.add(conn);
         }
         return {

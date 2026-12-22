@@ -512,7 +512,7 @@ test("M4: a node without space routing refuses bound topics for turns, restore a
   assert.equal(model.calls.length, 0);
 });
 
-test("M5: with space routing on, a group turn with personal memory never reads legacy L1/L2", { timeout: 30_000 }, async t => {
+test("M5: with space routing on, a personal group turn stays isolated from legacy, space and global memory", { timeout: 30_000 }, async t => {
   const { f, turn } = await setup(t);
   f.ledger.memories.upsert({ scope: "account", accountId: IDS.accountId, content: `旧账号记忆 ${MARK.legacyMemory}`, pinned: true, actor: "user" });
   f.ledger.spaceMemory.saveSpace(f.view(IDS.dev), { content: `研发记忆 ${MARK.devMemory}`, pinned: true, actor: "user" });
@@ -530,8 +530,7 @@ test("M5: with space routing on, a group turn with personal memory never reads l
   assert.equal(result.terminal.status, "completed", JSON.stringify(result.terminal.error));
   for (const call of result.calls) {
     const text = visible(call.prompt);
-    assertNone(text, [MARK.legacyMemory, MARK.devMemory], "group request");
-    assert.ok(text.includes(GLOBAL_MARK), "group request lacks the evidenced global preference");
+    assertNone(text, [MARK.legacyMemory, MARK.devMemory, GLOBAL_MARK], "group request");
     assert.equal(call.tools.some(name => name.startsWith("bot_memory_")), false);
   }
 });

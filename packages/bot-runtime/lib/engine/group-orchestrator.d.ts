@@ -12,7 +12,11 @@ export interface GroupExecutionPrivacy {
     readonly privateSkills: boolean;
     readonly quotaAccountId: string;
 }
-/** Shared groups always charge the triggering account and use only the public tool and memory scope. */
+/**
+ * Both single-account and multi-account groups default to strict bidirectional context isolation
+ * from private chats: personal memory and personal instructions/persona are disabled by default.
+ * Shared groups always charge the triggering account and use only the public tool and memory scope.
+ */
 export declare function resolveGroupExecutionPrivacy(group: Pick<BotGroupRecord, "visibilityMode" | "quotaMode" | "ownerAccountId">, triggerAccountId: string, speakerBotId: string): GroupExecutionPrivacy;
 export interface GroupRouteBot {
     readonly botId: string;
