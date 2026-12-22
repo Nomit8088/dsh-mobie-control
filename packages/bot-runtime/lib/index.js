@@ -541,6 +541,7 @@ export function createBotRuntimeServer(options) {
                     threadId: evt.threadId,
                     turnId: evt.turnId,
                     at: evt.at,
+                    online: evt.hasActiveConnection,
                 });
             }
         },
@@ -553,6 +554,7 @@ export function createBotRuntimeServer(options) {
                 confirmId: evt.confirmId,
                 expiresAt: evt.expiresAt,
                 at: evt.at,
+                online: evt.hasActiveConnection,
             });
         },
         onConfirmClosed: evt => {

@@ -13,8 +13,9 @@ function makeRequestId() {
  *   optional `confirmId`, `kind`, `policyRevision`, timestamps).
  * - Never includes message content, system prompts, tool arguments, webpage text,
  *   or local paths.
- * - Re-checks `BotAdmissionController.checkScheduleAccess` before publishing and
- *   before every retry so revoked/expired accounts stop immediately.
+ * - Re-checks `BotAdmissionController.checkScheduleAccess` for `bot/schedule-fired`
+ *   and `checkAccountBotAccess` for `bot/turn-ended` / `bot/confirm-request` before
+ *   publishing and before every retry so revoked/expired accounts stop immediately.
  */
 export class BotNotificationPublisher {
     #nodeId;
@@ -52,10 +53,15 @@ export class BotNotificationPublisher {
         void this.drain();
         return true;
     }
+    checkPublishAccess(kind, botId, accountId) {
+        return kind === "bot/schedule-fired"
+            ? this.#admission.checkScheduleAccess(botId, accountId)
+            : this.#admission.checkAccountBotAccess(botId, accountId);
+    }
     buildPublish(input) {
         if (this.#stopped)
             return null;
-        const access = this.#admission.checkScheduleAccess(input.botId, input.accountId);
+        const access = this.checkPublishAccess(input.kind, input.botId, input.accountId);
         if (!access.allowed)
             return null;
         const occurredAt = input.occurredAt ?? this.#now();
@@ -76,6 +82,7 @@ export class BotNotificationPublisher {
             policyRevision: access.policy.policyRevision,
             occurredAt,
             expiresAt,
+            ...(input.online !== undefined ? { online: input.online } : {}),
         };
     }
     /** The durable outbox owns retries. Do not rebase an old task onto a new policy. */
@@ -129,6 +136,7 @@ export class BotNotificationPublisher {
             stableKey: `${input.botId}:${input.accountId}:${input.turnId}`,
             confirmId: null,
             occurredAt: input.at,
+            online: input.online,
         });
         if (!request)
             return false;
@@ -149,6 +157,7 @@ export class BotNotificationPublisher {
             confirmId: input.confirmId,
             occurredAt: input.at,
             expiresAt: input.expiresAt,
+            online: input.online,
         });
         if (!request)
             return false;
@@ -244,7 +253,7 @@ export class BotNotificationPublisher {
                 const item = this.#queue.shift();
                 // Live revocation fence before sending (for publish requests)
                 if (item.request.action === "publish") {
-                    const access = this.#admission.checkScheduleAccess(item.botId, item.accountId);
+                    const access = this.checkPublishAccess(item.request.kind, item.botId, item.accountId);
                     if (!access.allowed)
                         continue;
                     // Refresh policyRevision if a newer snapshot was applied while queued or retrying

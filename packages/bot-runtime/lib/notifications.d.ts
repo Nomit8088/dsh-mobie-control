@@ -20,13 +20,15 @@ export interface BotNotificationPublisherOptions {
  *   optional `confirmId`, `kind`, `policyRevision`, timestamps).
  * - Never includes message content, system prompts, tool arguments, webpage text,
  *   or local paths.
- * - Re-checks `BotAdmissionController.checkScheduleAccess` before publishing and
- *   before every retry so revoked/expired accounts stop immediately.
+ * - Re-checks `BotAdmissionController.checkScheduleAccess` for `bot/schedule-fired`
+ *   and `checkAccountBotAccess` for `bot/turn-ended` / `bot/confirm-request` before
+ *   publishing and before every retry so revoked/expired accounts stop immediately.
  */
 export declare class BotNotificationPublisher {
     #private;
     constructor(options: BotNotificationPublisherOptions);
     private enqueue;
+    private checkPublishAccess;
     private buildPublish;
     /** The durable outbox owns retries. Do not rebase an old task onto a new policy. */
     publishTaskOnce(input: {
@@ -50,6 +52,7 @@ export declare class BotNotificationPublisher {
         readonly threadId: string;
         readonly turnId: string;
         readonly at?: number;
+        readonly online?: boolean;
     }): boolean;
     notifyConfirmRequest(input: {
         readonly botId: string;
@@ -59,6 +62,7 @@ export declare class BotNotificationPublisher {
         readonly confirmId: string;
         readonly expiresAt: number;
         readonly at?: number;
+        readonly online?: boolean;
     }): boolean;
     notifyScheduleFired(input: {
         readonly botId: string;
