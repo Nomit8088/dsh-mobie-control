@@ -1,4 +1,5 @@
 import { type BotGroupPushEventRequest, type BotGroupPushEventResponse, type BotGroupPushPreferencesRequest, type BotGroupPushPreferencesResponse, type BotGroupPushStatusResponse, type BotTaskPushCapabilitiesRequest, type BotTaskPushCapabilitiesResponse, type BotPushEventRequest, type BotPushEventResponse, type BotPushPreferencesRequest, type BotPushPreferencesResponse, type BotPushResolveResponse, type BotPushStatusResponse } from '@dsh-mobile/protocol';
+import type { PlatformAppEvents } from './platform-app-events.ts';
 import type { PlatformBots } from './platform-bots.ts';
 import type { PlatformControl } from './platform-control.ts';
 import type { PushAppIdentity } from './platform-push.ts';
@@ -15,7 +16,8 @@ export declare class PlatformBotPush {
     private readonly bots;
     private readonly providers;
     private readonly webhooks;
-    constructor(store: PlatformStore, control: PlatformControl, bots: PlatformBots, provider: PushProvider | readonly PushProvider[] | null | undefined, webhooks: PlatformWebhook);
+    private readonly appEvents?;
+    constructor(store: PlatformStore, control: PlatformControl, bots: PlatformBots, provider: PushProvider | readonly PushProvider[] | null | undefined, webhooks: PlatformWebhook, appEvents?: PlatformAppEvents);
     private hasDeviceProvider;
     private hasAnyProvider;
     private get;

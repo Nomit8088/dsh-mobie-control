@@ -2,6 +2,7 @@ import { type PushCapabilities, type PushChannelRequest, type PushChannelRespons
 import type { PlatformControl } from './platform-control.ts';
 import type { PushProvider } from './platform-push-provider.ts';
 import type { PlatformStore } from './platform-store.ts';
+import type { PlatformAppEvents } from './platform-app-events.ts';
 import { PlatformWebhook } from './platform-webhook.ts';
 export type PushAppIdentity = {
     accountId: string;
@@ -19,7 +20,8 @@ export declare class PlatformPush {
     private readonly control;
     private readonly providers;
     readonly webhooks: PlatformWebhook;
-    constructor(store: PlatformStore, control: PlatformControl, provider?: PushProvider | readonly PushProvider[] | null, webhooks?: PlatformWebhook);
+    private readonly appEvents?;
+    constructor(store: PlatformStore, control: PlatformControl, provider?: PushProvider | readonly PushProvider[] | null, webhooks?: PlatformWebhook, appEvents?: PlatformAppEvents);
     private hasDeviceProvider;
     private hasAnyProvider;
     capabilities(v2?: boolean): PushCapabilities;

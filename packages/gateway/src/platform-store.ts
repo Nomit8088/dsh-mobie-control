@@ -13,7 +13,7 @@ import { PLATFORM_VERSION_SCHEMA } from './platform-version-schema.ts';
 import { inspectSqlite } from './sqlite-inspect.ts';
 
 import { OVERLAY_SCHEMA } from './platform-overlay.ts';
-import { PUSH_SCHEMA, WEBHOOK_SCHEMA } from './platform-push-schema.ts';
+import { APP_EVENTS_SCHEMA, PUSH_SCHEMA, WEBHOOK_SCHEMA } from './platform-push-schema.ts';
 import { NAS_SCHEMA } from './platform-nas.ts';
 import {
   BOT_DSH_SCHEMA,
@@ -284,6 +284,8 @@ export class PlatformStore {
       db.exec(BOT_SPACE_SCHEMA);
       // CET-19 Stage 2 group push tables are additive on v24 and v25 alike; old DBs open seamlessly.
       db.exec(BOT_GROUP_PUSH_SCHEMA);
+      // CET-20 Stage 3 unified app event stream tables are additive on v24 and v25 alike.
+      db.exec(APP_EVENTS_SCHEMA);
       if (version < VERSION) db.exec(`PRAGMA user_version=${VERSION};`);
       this.issuer = meta.issuer;
       this.sample(meta.trusted_now);

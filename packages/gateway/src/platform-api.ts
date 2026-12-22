@@ -7,6 +7,9 @@ import { randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
+  APP_EVENTS_CAPABILITY,
+  APP_EVENTS_CAPABILITY_HEADER,
+  APP_EVENT_STREAM_PATH,
   BOT_CONTROL_MAX_WAIT_MS, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER,
   PLATFORM_APP_BOTS_PATH, PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH, PLATFORM_APP_BOT_PUSH_RESOLVE_PATH, PLATFORM_APP_BOT_PUSH_STATUS_PATH,
   PLATFORM_APP_BOT_GROUP_PUSH_PREFERENCES_PATH, PLATFORM_APP_BOT_GROUP_PUSH_STATUS_PATH,
@@ -64,6 +67,7 @@ import { PlatformVersionInventory } from './platform-version.ts';
 
 import { PlatformResources } from './platform-resources.ts';
 import { PlatformNas } from './platform-nas.ts';
+import type { PlatformAppEvents } from './platform-app-events.ts';
 import { PlatformPush, type PushAppIdentity } from './platform-push.ts';
 
 const resourceReport = '/api/v1/bridge/resources/report';
@@ -183,6 +187,7 @@ const proofRoutes = {
   [PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH]: ['app-register', 'POST', false],
   [PLATFORM_APP_PUSH_WEBHOOK_DELETE_PATH]: ['app-register', 'POST', false],
   [PLATFORM_APP_PUSH_WEBHOOK_TEST_PATH]: ['app-register', 'POST', false],
+  [APP_EVENT_STREAM_PATH]: ['app-register', 'GET', false],
   '/api/v1/business-leases': ['lease-request', 'POST', false],
   [PLATFORM_BUSINESS_BINDINGS_PATH]: ['lease-request', 'POST', false],
   [PLATFORM_BUSINESS_CONNECT_PATH]: ['lease-request', 'POST', false],
@@ -267,6 +272,7 @@ export class PlatformApi {
   private readonly push: PlatformPush;
   private readonly bots: PlatformBots;
   private readonly botPush: PlatformBotPush;
+  private readonly appEvents?: PlatformAppEvents;
   private readonly environments: PlatformEnvironments;
   // A rejected transaction rolls back its own audit. Record only authenticated principals and fixed error codes.
   private auditSetupDenial<T>(action: 'attest' | 'evidence', perform: (identify: (actor: string) => void) => T): T {
@@ -288,10 +294,11 @@ export class PlatformApi {
   constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, signing: PlatformSigning,
     releases?: PlatformReleaseCatalog, overlay = new PlatformOverlay(store), push = new PlatformPush(store, control),
     bots = new PlatformBots(store, control, signing), botPush = new PlatformBotPush(store, control, bots, null, push.webhooks),
-    options: { skillLibrary?: boolean } = {}) {
+    options: { skillLibrary?: boolean; appEvents?: PlatformAppEvents } = {}) {
     this.environments = new PlatformEnvironments(store, signing, control);
     this.setup = new PlatformEnvironmentSetup(store, signing, control, this.environments);
     this.library = options.skillLibrary === true;
+    this.appEvents = options.appEvents;
     this.push = push;
     this.bots = bots;
     this.botPush = botPush;
@@ -360,7 +367,7 @@ export class PlatformApi {
         requirePlatform(registration?.deviceId === deviceId && registration.keyFingerprint === row.key_fingerprint, 'device/not-approved');
         subject = { accountId: principal.account.accountId, deviceId, hostId, registrationId };
       }
-    } else if (skillMethodForPath('app', path) || isAppPushPath(path) || isAppBotPushPath(path) || isAppPersonalBotPath(path) || isAppBotDshPath(path) || isAppBotGroupPath(path)) {
+    } else if (skillMethodForPath('app', path) || isAppPushPath(path) || isAppBotPushPath(path) || isAppPersonalBotPath(path) || isAppBotDshPath(path) || isAppBotGroupPath(path) || path === APP_EVENT_STREAM_PATH) {
       requirePlatform(hostId === null && registrationId && header(req, 'cookie') === undefined, 'auth/invalid');
       const phone = this.control.overlayPhone(principal.account.accountId, registrationId);
       requirePlatform(phone?.deviceId === deviceId && phone.deviceKeyFingerprint === row.key_fingerprint
@@ -372,7 +379,7 @@ export class PlatformApi {
       requirePlatform(hostId === null);
     } else requirePlatform(hostId === null && registrationId === null);
     return { issuer: deviceId, publicKey: row.public_key, keyFingerprint: row.key_fingerprint, loginSessionId: principal.loginSessionId, subject,
-      ...((skillMethodForPath('app', path) || isAppPersonalBotPath(path) || isAppBotDshPath(path) || isAppBotGroupPath(path) || path === PLATFORM_BOT_GROUP_CONNECT_PATH)
+      ...((skillMethodForPath('app', path) || isAppPersonalBotPath(path) || isAppBotDshPath(path) || isAppBotGroupPath(path) || path === PLATFORM_BOT_GROUP_CONNECT_PATH || path === APP_EVENT_STREAM_PATH)
          && registrationId ? { registrationId } : {}) };
   }
 
@@ -481,7 +488,7 @@ export class PlatformApi {
   }
 
   async handle(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
-    if (path === CONTROL_STREAM_PATH) throw new PlatformHttpError('resource/not-found');
+    if (path === CONTROL_STREAM_PATH || path === APP_EVENT_STREAM_PATH) throw new PlatformHttpError('resource/not-found');
     const method = req.method;
     if (method === 'GET' && path === '/api/v1/admin/control-health') {
       emptyBody(req);
@@ -499,7 +506,15 @@ export class PlatformApi {
       emptyBody(req);
       this.store.rate('trust:push', 600, 60_000);
       const v2 = header(req, PLATFORM_PUSH_CAPABILITIES_VERSION_HEADER) === PLATFORM_PUSH_CAPABILITIES_VERSION;
-      jsonResponse(res, 200, this.push.capabilities(v2)); return;
+      const wantsAppEvents = header(req, APP_EVENTS_CAPABILITY_HEADER) === APP_EVENTS_CAPABILITY;
+      const capabilities = this.push.capabilities(v2);
+      if (wantsAppEvents && this.appEvents) {
+        res.setHeader(APP_EVENTS_CAPABILITY_HEADER, APP_EVENTS_CAPABILITY);
+        jsonResponse(res, 200, { ...capabilities, appEvents: [APP_EVENTS_CAPABILITY] });
+      } else {
+        jsonResponse(res, 200, capabilities);
+      }
+      return;
     }
     if (method === 'GET' && path === PLATFORM_TRUST_KEYS_PATH) {
       emptyBody(req);

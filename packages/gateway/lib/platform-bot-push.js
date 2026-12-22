@@ -72,13 +72,15 @@ export class PlatformBotPush {
     bots;
     providers;
     webhooks;
-    constructor(store, control, bots, provider, webhooks) {
+    appEvents;
+    constructor(store, control, bots, provider, webhooks, appEvents) {
         this.store = store;
         this.control = control;
         this.bots = bots;
         const list = provider == null ? [] : Array.isArray(provider) ? provider : [provider];
         this.providers = new Map(list.map(item => [item.name, item]));
         this.webhooks = webhooks;
+        this.appEvents = appEvents;
     }
     hasDeviceProvider() { return this.providers.size > 0; }
     hasAnyProvider() { return this.providers.size > 0 || this.webhooks.enabled; }
@@ -259,6 +261,9 @@ export class PlatformBotPush {
                     this.run(`UPDATE platform_bot_webhook_deliveries SET state='invalidated',claim_until=NULL,attempt_id=NULL
              WHERE node_id=? AND event_id=? AND state IN ('queued','sending')`, nodeId, input.eventId);
                 }
+                if (this.appEvents && previous?.bot_id) {
+                    this.appEvents.recordRevokedByEventId('bot', input.eventId, `bot:${nodeId}:${previous.bot_id}`, now, input.expiresAt, previous.account_id);
+                }
                 return { schemaVersion: 1, eventId: input.eventId, state: 'revoked' };
             }
             if (previous?.revoked)
@@ -273,7 +278,7 @@ export class PlatformBotPush {
         requirePlatform(perNode && perNode.count < MAX_NODE_EVENTS, 'rate/limited');
     }
     publish(nodeId, input, previous, now) {
-        requirePlatform(this.hasAnyProvider(), 'authority/unavailable');
+        requirePlatform(this.hasAnyProvider() || this.appEvents !== undefined, 'authority/unavailable');
         const policy = this.bots.botPushPolicy(nodeId, now);
         requirePlatform(input.occurredAt <= now + PLATFORM_CLOCK_TOLERANCE_MS && input.expiresAt > now, 'auth/expired');
         requirePlatform(input.policyRevision === policy.policyRevision, 'revision/conflict');
@@ -285,6 +290,20 @@ export class PlatformBotPush {
         ]);
         requirePlatform(!previous || previous.target_digest === targetDigest, 'operation/conflict');
         if (previous) {
+            if (this.appEvents) {
+                const target = input.kind === 'bot/confirm-request' && input.confirmId
+                    ? { nodeId, botId: input.botId, threadId: input.threadId, confirmId: input.confirmId }
+                    : { nodeId, botId: input.botId, threadId: input.threadId };
+                this.appEvents.recordSignal({
+                    accountId: input.accountId,
+                    eventId: input.eventId,
+                    domain: 'bot',
+                    kind: input.kind,
+                    target,
+                    occurredAt: input.occurredAt,
+                    expiresAt: input.expiresAt,
+                }, now);
+            }
             return this.eventStats(nodeId, input.eventId);
         }
         this.checkNewEvent(nodeId);
@@ -329,7 +348,7 @@ export class PlatformBotPush {
                     continue;
                 if (!webhookMatchesBotEvent(hook, input.kind))
                     continue;
-                if (hook.when_offline_only === 1 && input.online === true)
+                if (hook.when_offline_only === 1 && (input.online === true || this.appEvents?.hasOnlineAppStream(input.accountId) === true))
                     continue;
                 if (hook.circuit_open_until !== null && hook.circuit_open_until > now)
                     continue;
@@ -347,6 +366,20 @@ export class PlatformBotPush {
              delivery_id,node_id,event_id,bot_id,webhook_id,account_id,account_epoch,node_epoch,grant_epoch,state,next_at
            ) VALUES(?,?,?,?,?,?,?,?,?,'queued',?)`, opaqueId('bwd_'), nodeId, input.eventId, input.botId, hook.webhook_id, input.accountId, acctElig.accountEpoch, acctElig.nodeEpoch, acctElig.grantEpoch, now);
             }
+        }
+        if (this.appEvents) {
+            const target = input.kind === 'bot/confirm-request' && input.confirmId
+                ? { nodeId, botId: input.botId, threadId: input.threadId, confirmId: input.confirmId }
+                : { nodeId, botId: input.botId, threadId: input.threadId };
+            this.appEvents.recordSignal({
+                accountId: input.accountId,
+                eventId: input.eventId,
+                domain: 'bot',
+                kind: input.kind,
+                target,
+                occurredAt: input.occurredAt,
+                expiresAt: input.expiresAt,
+            }, now);
         }
         return this.eventStats(nodeId, input.eventId);
     }
@@ -645,6 +678,10 @@ export class PlatformBotPush {
                     this.run(`UPDATE platform_bot_group_push_deliveries SET state='invalidated',claim_until=NULL,attempt_id=NULL
              WHERE node_id=? AND event_id=? AND state<>'invalidated'`, nodeId, input.eventId);
                 }
+                if (this.appEvents && previous?.group_id && previous.group_kind) {
+                    const prefix = previous.group_kind === 'shared' ? 'shared' : 'group';
+                    this.appEvents.recordRevokedByEventId('bot-group', input.eventId, `${prefix}:${nodeId}:${previous.group_id}`, now, input.expiresAt);
+                }
                 return { schemaVersion: 1, eventId: input.eventId, state: 'revoked' };
             }
             if (previous?.revoked)
@@ -653,7 +690,7 @@ export class PlatformBotPush {
         });
     }
     publishGroup(nodeId, input, previous, now) {
-        requirePlatform(this.hasDeviceProvider(), 'authority/unavailable');
+        requirePlatform(this.hasDeviceProvider() || this.appEvents !== undefined, 'authority/unavailable');
         const policy = this.bots.botPushPolicy(nodeId, now);
         requirePlatform(input.occurredAt <= now + PLATFORM_CLOCK_TOLERANCE_MS && input.expiresAt > now, 'auth/expired');
         requirePlatform(input.policyRevision === policy.policyRevision, 'revision/conflict');
@@ -703,7 +740,7 @@ export class PlatformBotPush {
          node_id,event_id,group_id,group_kind,kind,sender_account_id,mentioned_json,confirm_id,
          target_digest,policy_revision,occurred_at,expires_at,retain_until,revoked
        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0)`, nodeId, input.eventId, input.groupId, input.groupKind, input.kind, input.senderAccountId ?? null, mentioned.length > 0 ? botCanonicalJson(mentioned) : null, input.confirmId ?? null, targetDigest, input.policyRevision, input.occurredAt, input.expiresAt, input.expiresAt + BOT_PUSH_EVENT_LIFETIME_MS);
-        if (recipientAccounts.length > 0) {
+        if (recipientAccounts.length > 0 && this.hasDeviceProvider()) {
             const additions = [];
             for (const accountId of recipientAccounts) {
                 const subs = this.all(`SELECT s.* FROM platform_bot_group_push_subscriptions s
@@ -730,6 +767,27 @@ export class PlatformBotPush {
                 this.run(`INSERT OR IGNORE INTO platform_bot_group_push_deliveries(
              delivery_id,node_id,event_id,group_id,shared,account_id,subscription_id,registration_id,login_id,generation,epochs,state,next_at
            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,'queued',?)`, opaqueId('bgd_'), nodeId, input.eventId, input.groupId, sharedFlag, accountId, sub.subscription_id, channel.registration_id, channel.login_id, channel.generation, epochs, now);
+            }
+        }
+        if (this.appEvents && recipientAccounts.length > 0) {
+            const target = input.kind === 'bot/group-confirm-request' && input.confirmId
+                ? { nodeId, groupId: input.groupId, shared: false, confirmId: input.confirmId }
+                : {
+                    nodeId,
+                    groupId: input.groupId,
+                    shared: isShared,
+                    ...(input.kind === 'bot/group-mention' ? { mentioned: true } : {}),
+                };
+            for (const accountId of recipientAccounts) {
+                this.appEvents.recordSignal({
+                    accountId,
+                    eventId: input.eventId,
+                    domain: 'bot-group',
+                    kind: input.kind,
+                    target,
+                    occurredAt: input.occurredAt,
+                    expiresAt: input.expiresAt,
+                }, now);
             }
         }
         return this.groupEventStats(nodeId, input.eventId);

@@ -133,6 +133,7 @@ function circuitBackoffMs(consecutiveFailures: number): number {
 export interface PlatformWebhookOptions {
   enabled?: boolean;
   transport?: WebhookTransport;
+  hasOnlineAppStream?: (accountId: string) => boolean;
 }
 
 export function webhookPushEnabledFromEnv(env = process.env): boolean {
@@ -145,12 +146,14 @@ export class PlatformWebhook {
   private readonly transport: WebhookTransport;
   private readonly store: PlatformStore;
   private readonly control: PlatformControl;
+  private readonly hasOnlineAppStream?: (accountId: string) => boolean;
 
   constructor(store: PlatformStore, control: PlatformControl, options: PlatformWebhookOptions = {}) {
     this.store = store;
     this.control = control;
     this.enabled = options.enabled ?? true;
     this.transport = options.transport ?? createSecureWebhookTransport();
+    this.hasOnlineAppStream = options.hasOnlineAppStream;
   }
 
   private get<T>(sql: string, ...args: SQLInputValue[]): T | undefined {
@@ -397,7 +400,7 @@ export class PlatformWebhook {
         for (const hook of hooks) {
           if (hook.enabled_at > input.occurredAt + PLATFORM_CLOCK_TOLERANCE_MS) continue;
           if (!webhookMatchesHost(hook, hostId) || !webhookMatchesKind(hook, input.kind)) continue;
-          if (hook.when_offline_only === 1 && online) continue;
+          if (hook.when_offline_only === 1 && (online || this.hasOnlineAppStream?.(accountId) === true)) continue;
           if (hook.circuit_open_until !== null && hook.circuit_open_until > now) continue;
           const prior = existingByHook.get(hook.webhook_id);
           if (!prior) {

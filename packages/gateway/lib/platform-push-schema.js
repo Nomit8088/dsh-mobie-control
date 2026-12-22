@@ -110,3 +110,28 @@ export const WEBHOOK_SCHEMA = `
   CREATE INDEX platform_webhook_claims ON platform_webhook_deliveries(state,claim_until);
   CREATE INDEX platform_webhook_by_hook ON platform_webhook_deliveries(webhook_id);
 `;
+/** Additive per-account lightweight event stream ledger (CET-20 D5/D6, zero content). */
+export const APP_EVENTS_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS platform_app_event_seq (
+    account_id TEXT PRIMARY KEY,
+    last_seq INTEGER NOT NULL CHECK(last_seq >= 0)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS platform_app_events (
+    account_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    event_id TEXT NOT NULL,
+    domain TEXT NOT NULL CHECK(domain IN ('dsh','bot','bot-group')),
+    kind TEXT NOT NULL,
+    urgent INTEGER NOT NULL CHECK(urgent IN (0,1)),
+    target_json TEXT NOT NULL,
+    occurred_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0,1)),
+    revoked_at INTEGER,
+    retain_until INTEGER NOT NULL,
+    PRIMARY KEY(account_id, seq),
+    UNIQUE(account_id, event_id)
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS platform_app_events_retain ON platform_app_events(account_id, retain_until);
+  CREATE INDEX IF NOT EXISTS platform_app_events_event_id ON platform_app_events(event_id, domain);
+`;

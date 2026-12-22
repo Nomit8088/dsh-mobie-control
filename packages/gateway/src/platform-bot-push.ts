@@ -35,6 +35,7 @@ import {
   type WebhookErrorCode,
 } from '@dsh-mobile/protocol';
 import { PlatformHttpError, requirePlatform, sha256 } from './platform-common.ts';
+import type { PlatformAppEvents } from './platform-app-events.ts';
 import type { PlatformBots } from './platform-bots.ts';
 import type { PlatformControl } from './platform-control.ts';
 import type { PushAppIdentity } from './platform-push.ts';
@@ -264,6 +265,7 @@ export class PlatformBotPush {
   private readonly bots: PlatformBots;
   private readonly providers: ReadonlyMap<PushDeviceProviderName, PushProvider>;
   private readonly webhooks: PlatformWebhook;
+  private readonly appEvents?: PlatformAppEvents;
 
   constructor(
     store: PlatformStore,
@@ -271,6 +273,7 @@ export class PlatformBotPush {
     bots: PlatformBots,
     provider: PushProvider | readonly PushProvider[] | null | undefined,
     webhooks: PlatformWebhook,
+    appEvents?: PlatformAppEvents,
   ) {
     this.store = store;
     this.control = control;
@@ -278,6 +281,7 @@ export class PlatformBotPush {
     const list = provider == null ? [] : Array.isArray(provider) ? provider : [provider];
     this.providers = new Map(list.map(item => [item.name, item]));
     this.webhooks = webhooks;
+    this.appEvents = appEvents;
   }
 
   private hasDeviceProvider(): boolean { return this.providers.size > 0; }
@@ -510,6 +514,9 @@ export class PlatformBotPush {
             nodeId, input.eventId,
           );
         }
+        if (this.appEvents && previous?.bot_id) {
+          this.appEvents.recordRevokedByEventId('bot', input.eventId, `bot:${nodeId}:${previous.bot_id}`, now, input.expiresAt, previous.account_id);
+        }
         return { schemaVersion: 1, eventId: input.eventId, state: 'revoked' };
       }
       if (previous?.revoked) return { schemaVersion: 1, eventId: input.eventId, state: 'revoked' };
@@ -530,7 +537,7 @@ export class PlatformBotPush {
     previous: BotEventRow | undefined,
     now: number,
   ): BotPushEventResponse {
-    requirePlatform(this.hasAnyProvider(), 'authority/unavailable');
+    requirePlatform(this.hasAnyProvider() || this.appEvents !== undefined, 'authority/unavailable');
     const policy = this.bots.botPushPolicy(nodeId, now);
     requirePlatform(input.occurredAt <= now + PLATFORM_CLOCK_TOLERANCE_MS && input.expiresAt > now, 'auth/expired');
     requirePlatform(input.policyRevision === policy.policyRevision, 'revision/conflict');
@@ -544,7 +551,22 @@ export class PlatformBotPush {
     ]);
     requirePlatform(!previous || previous.target_digest === targetDigest, 'operation/conflict');
     if (previous) {
-      return this.eventStats(nodeId, input.eventId);
+      if (this.appEvents) {
+      const target = input.kind === 'bot/confirm-request' && input.confirmId
+        ? { nodeId, botId: input.botId, threadId: input.threadId, confirmId: input.confirmId }
+        : { nodeId, botId: input.botId, threadId: input.threadId };
+      this.appEvents.recordSignal({
+        accountId: input.accountId,
+        eventId: input.eventId,
+        domain: 'bot',
+        kind: input.kind,
+        target,
+        occurredAt: input.occurredAt,
+        expiresAt: input.expiresAt,
+      }, now);
+    }
+
+    return this.eventStats(nodeId, input.eventId);
     }
 
     this.checkNewEvent(nodeId);
@@ -601,7 +623,7 @@ export class PlatformBotPush {
       for (const hook of hooks) {
         if (hook.enabled_at > input.occurredAt + PLATFORM_CLOCK_TOLERANCE_MS) continue;
         if (!webhookMatchesBotEvent(hook, input.kind)) continue;
-        if (hook.when_offline_only === 1 && input.online === true) continue;
+        if (hook.when_offline_only === 1 && (input.online === true || this.appEvents?.hasOnlineAppStream(input.accountId) === true)) continue;
         if (hook.circuit_open_until !== null && hook.circuit_open_until > now) continue;
         if (hook.cooldown_seconds > 0 && hook.last_delivered_at !== null
           && now - hook.last_delivered_at < hook.cooldown_seconds * 1000) continue;
@@ -620,6 +642,21 @@ export class PlatformBotPush {
           acctElig.accountEpoch, acctElig.nodeEpoch, acctElig.grantEpoch, now,
         );
       }
+    }
+
+    if (this.appEvents) {
+      const target = input.kind === 'bot/confirm-request' && input.confirmId
+        ? { nodeId, botId: input.botId, threadId: input.threadId, confirmId: input.confirmId }
+        : { nodeId, botId: input.botId, threadId: input.threadId };
+      this.appEvents.recordSignal({
+        accountId: input.accountId,
+        eventId: input.eventId,
+        domain: 'bot',
+        kind: input.kind,
+        target,
+        occurredAt: input.occurredAt,
+        expiresAt: input.expiresAt,
+      }, now);
     }
 
     return this.eventStats(nodeId, input.eventId);
@@ -1004,6 +1041,10 @@ export class PlatformBotPush {
             nodeId, input.eventId,
           );
         }
+        if (this.appEvents && previous?.group_id && previous.group_kind) {
+          const prefix = previous.group_kind === 'shared' ? 'shared' : 'group';
+          this.appEvents.recordRevokedByEventId('bot-group', input.eventId, `${prefix}:${nodeId}:${previous.group_id}`, now, input.expiresAt);
+        }
         return { schemaVersion: 1, eventId: input.eventId, state: 'revoked' };
       }
       if (previous?.revoked) return { schemaVersion: 1, eventId: input.eventId, state: 'revoked' };
@@ -1017,7 +1058,7 @@ export class PlatformBotPush {
     previous: BotGroupEventRow | undefined,
     now: number,
   ): BotGroupPushEventResponse {
-    requirePlatform(this.hasDeviceProvider(), 'authority/unavailable');
+    requirePlatform(this.hasDeviceProvider() || this.appEvents !== undefined, 'authority/unavailable');
     const policy = this.bots.botPushPolicy(nodeId, now);
     requirePlatform(input.occurredAt <= now + PLATFORM_CLOCK_TOLERANCE_MS && input.expiresAt > now, 'auth/expired');
     requirePlatform(input.policyRevision === policy.policyRevision, 'revision/conflict');
@@ -1082,7 +1123,7 @@ export class PlatformBotPush {
       input.expiresAt + BOT_PUSH_EVENT_LIFETIME_MS,
     );
 
-    if (recipientAccounts.length > 0) {
+    if (recipientAccounts.length > 0 && this.hasDeviceProvider()) {
       const additions: { sub: BotGroupSubRow; channel: ChannelRow; accountId: string; epochs: string }[] = [];
       for (const accountId of recipientAccounts) {
         const subs = this.all<BotGroupSubRow>(
@@ -1113,6 +1154,28 @@ export class PlatformBotPush {
           opaqueId('bgd_'), nodeId, input.eventId, input.groupId, sharedFlag, accountId,
           sub.subscription_id, channel.registration_id, channel.login_id, channel.generation, epochs, now,
         );
+      }
+    }
+
+    if (this.appEvents && recipientAccounts.length > 0) {
+      const target = input.kind === 'bot/group-confirm-request' && input.confirmId
+        ? { nodeId, groupId: input.groupId, shared: false as const, confirmId: input.confirmId }
+        : {
+            nodeId,
+            groupId: input.groupId,
+            shared: isShared,
+            ...(input.kind === 'bot/group-mention' ? { mentioned: true } : {}),
+          };
+      for (const accountId of recipientAccounts) {
+        this.appEvents.recordSignal({
+          accountId,
+          eventId: input.eventId,
+          domain: 'bot-group',
+          kind: input.kind,
+          target,
+          occurredAt: input.occurredAt,
+          expiresAt: input.expiresAt,
+        }, now);
       }
     }
 

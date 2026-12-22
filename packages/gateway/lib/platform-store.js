@@ -12,7 +12,7 @@ import { PlatformHttpError, platformId, requirePlatform } from "./platform-commo
 import { PLATFORM_VERSION_SCHEMA } from "./platform-version-schema.js";
 import { inspectSqlite } from "./sqlite-inspect.js";
 import { OVERLAY_SCHEMA } from "./platform-overlay.js";
-import { PUSH_SCHEMA, WEBHOOK_SCHEMA } from "./platform-push-schema.js";
+import { APP_EVENTS_SCHEMA, PUSH_SCHEMA, WEBHOOK_SCHEMA } from "./platform-push-schema.js";
 import { NAS_SCHEMA } from "./platform-nas.js";
 import { BOT_DSH_SCHEMA, BOT_DSH_TABLES, BOT_TASK_VERSION, BOT_GROUP_PUSH_SCHEMA, BOT_SHARED_GROUP_SCHEMA, BOT_SHARED_GROUP_TABLES, BOT_MANAGEMENT_TABLES, BOT_SCHEMA, BOT_TABLES, BOT_V16_MIGRATION, CHALLENGE_REGISTRATION_COLUMN_MIGRATION, PERSONAL_BOT_SCHEMA, PERSONAL_BOT_TABLES, } from "./platform-bot-schema.js";
 import { TRUST_SCHEMA, TRUST_TABLES } from "./trust-authority.js";
@@ -288,6 +288,8 @@ export class PlatformStore {
             db.exec(BOT_SPACE_SCHEMA);
             // CET-19 Stage 2 group push tables are additive on v24 and v25 alike; old DBs open seamlessly.
             db.exec(BOT_GROUP_PUSH_SCHEMA);
+            // CET-20 Stage 3 unified app event stream tables are additive on v24 and v25 alike.
+            db.exec(APP_EVENTS_SCHEMA);
             if (version < VERSION)
                 db.exec(`PRAGMA user_version=${VERSION};`);
             this.issuer = meta.issuer;

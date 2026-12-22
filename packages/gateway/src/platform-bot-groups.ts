@@ -54,6 +54,7 @@ const maxInviteRecords = 100;
 export class PlatformBotGroups {
   private readonly store: PlatformStore;
   private readonly project: (now: number, nodeId: string, restrictive: boolean) => void;
+  onMembershipRevoked?: (groupId: string, accountIds: readonly string[], now: number) => void;
 
   constructor(store: PlatformStore, project: (now: number, nodeId: string, restrictive: boolean) => void) {
     this.store = store;
@@ -378,6 +379,7 @@ export class PlatformBotGroups {
       WHERE group_id=? AND account_id=? AND status='active'`, status, now, removedRevision, group.group_id, memberId);
     requirePlatform(result.changes === 1, 'permission/denied');
     this.invalidateGroupPushMember(group.group_id, memberId);
+    this.onMembershipRevoked?.(group.group_id, [memberId], now);
     this.bumpMembership(group, now);
     this.store.audit(now, event, actorId, group.group_id, memberId);
   }
@@ -402,12 +404,17 @@ export class PlatformBotGroups {
   }
 
   private retire(group: GroupRow, actorId: string, event: string, now: number, detail?: string): void {
+    const activeMembers = this.all<{ account_id: string }>(
+      "SELECT account_id FROM platform_bot_group_members WHERE group_id=? AND status='active'",
+      group.group_id,
+    ).map(row => row.account_id);
     this.run(`UPDATE platform_bot_groups SET status='dissolved',revision=?,membership_revision=?,updated_at=? WHERE group_id=?`,
       increment(group.revision), increment(group.membership_revision), now, group.group_id);
     this.run("UPDATE platform_bot_group_members SET status='removed',updated_at=? WHERE group_id=? AND status='active'", now, group.group_id);
     this.run("UPDATE platform_bot_group_bots SET status='removed' WHERE group_id=? AND status='active'", group.group_id);
     this.run("UPDATE platform_bot_group_invites SET status='revoked' WHERE group_id=? AND status='active'", group.group_id);
     this.invalidateGroupPush(group.group_id);
+    if (activeMembers.length > 0) this.onMembershipRevoked?.(group.group_id, activeMembers, now);
     this.store.audit(now, event, actorId, group.group_id, detail);
   }
 

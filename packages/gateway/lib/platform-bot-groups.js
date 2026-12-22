@@ -26,6 +26,7 @@ const maxInviteRecords = 100;
 export class PlatformBotGroups {
     store;
     project;
+    onMembershipRevoked;
     constructor(store, project) {
         this.store = store;
         this.project = project;
@@ -297,6 +298,7 @@ export class PlatformBotGroups {
       WHERE group_id=? AND account_id=? AND status='active'`, status, now, removedRevision, group.group_id, memberId);
         requirePlatform(result.changes === 1, 'permission/denied');
         this.invalidateGroupPushMember(group.group_id, memberId);
+        this.onMembershipRevoked?.(group.group_id, [memberId], now);
         this.bumpMembership(group, now);
         this.store.audit(now, event, actorId, group.group_id, memberId);
     }
@@ -318,11 +320,14 @@ export class PlatformBotGroups {
         return this.result(group.group_id);
     }
     retire(group, actorId, event, now, detail) {
+        const activeMembers = this.all("SELECT account_id FROM platform_bot_group_members WHERE group_id=? AND status='active'", group.group_id).map(row => row.account_id);
         this.run(`UPDATE platform_bot_groups SET status='dissolved',revision=?,membership_revision=?,updated_at=? WHERE group_id=?`, increment(group.revision), increment(group.membership_revision), now, group.group_id);
         this.run("UPDATE platform_bot_group_members SET status='removed',updated_at=? WHERE group_id=? AND status='active'", now, group.group_id);
         this.run("UPDATE platform_bot_group_bots SET status='removed' WHERE group_id=? AND status='active'", group.group_id);
         this.run("UPDATE platform_bot_group_invites SET status='revoked' WHERE group_id=? AND status='active'", group.group_id);
         this.invalidateGroupPush(group.group_id);
+        if (activeMembers.length > 0)
+            this.onMembershipRevoked?.(group.group_id, activeMembers, now);
         this.store.audit(now, event, actorId, group.group_id, detail);
     }
     dissolve(accountId, input, now) {

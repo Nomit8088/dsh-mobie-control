@@ -29,6 +29,7 @@ type PreparedDelivery = {
 export interface PlatformWebhookOptions {
     enabled?: boolean;
     transport?: WebhookTransport;
+    hasOnlineAppStream?: (accountId: string) => boolean;
 }
 export declare function webhookPushEnabledFromEnv(env?: NodeJS.ProcessEnv): boolean;
 export declare class PlatformWebhook {
@@ -36,6 +37,7 @@ export declare class PlatformWebhook {
     private readonly transport;
     private readonly store;
     private readonly control;
+    private readonly hasOnlineAppStream?;
     constructor(store: PlatformStore, control: PlatformControl, options?: PlatformWebhookOptions);
     private get;
     private all;

@@ -49,12 +49,14 @@ export class PlatformPush {
     control;
     providers;
     webhooks;
-    constructor(store, control, provider, webhooks = new PlatformWebhook(store, control)) {
+    appEvents;
+    constructor(store, control, provider, webhooks = new PlatformWebhook(store, control), appEvents) {
         this.store = store;
         this.control = control;
         const list = provider == null ? [] : Array.isArray(provider) ? provider : [provider];
         this.providers = new Map(list.map(item => [item.name, item]));
         this.webhooks = webhooks;
+        this.appEvents = appEvents;
     }
     hasDeviceProvider() {
         return this.providers.size > 0;
@@ -300,6 +302,7 @@ export class PlatformPush {
             WHERE host_id=? AND event_id=? AND state<>'invalidated'`, hostId, input.eventId);
                     this.webhooks.revokeEvent(hostId, input.eventId);
                 }
+                this.appEvents?.recordRevokedByEventId('dsh', input.eventId, `host:${hostId}`, now, input.expiresAt);
                 return { schemaVersion: 1, eventId: input.eventId, state: 'revoked' };
             }
             if (previous?.revoked)
@@ -320,7 +323,7 @@ export class PlatformPush {
         }
     }
     publish(hostId, input, previous, now) {
-        requirePlatform(this.hasAnyProvider(), 'authority/unavailable');
+        requirePlatform(this.hasAnyProvider() || this.appEvents !== undefined, 'authority/unavailable');
         const policy = this.control.pushPolicy(hostId, now);
         const authorization = input.authorization;
         requirePlatform(input.occurredAt <= now + PLATFORM_CLOCK_TOLERANCE_MS && input.expiresAt > now
@@ -351,6 +354,7 @@ export class PlatformPush {
       ON CONFLICT(host_id,event_id) DO UPDATE SET revision=excluded.revision,policy_revision=excluded.policy_revision,
       acl_revision=excluded.acl_revision,authorized_until=excluded.authorized_until,authorization_digest=excluded.authorization_digest`, hostId, input.eventId, input.kind, input.sessionId, input.pendingId ?? null, targetDigest, input.expiresAt, input.expiresAt + PUSH_EVENT_LIFETIME_MS, 0, authorization.revision, authorization.policyRevision, authorization.aclRevision, authorization.expiresAt, authDigest);
         const allowed = new Set();
+        const streamAccounts = new Set();
         const additions = [];
         const deliveries = this.all('SELECT * FROM platform_push_deliveries WHERE host_id=? AND event_id=?', hostId, input.eventId);
         const existing = new Map(deliveries.map(row => [`${row.registration_id}:${row.login_id}`, row]));
@@ -364,6 +368,7 @@ export class PlatformPush {
             const claims = this.eligibleChannel(channel, hostId, policy.policyRevision, now);
             if (!claims)
                 continue;
+            streamAccounts.add(claims.accountId);
             const epochs = platformCanonicalJson(claims.authEpoch);
             const prior = existing.get(`${channel.registration_id}:${channel.login_id}`);
             if (!prior)
@@ -383,6 +388,33 @@ export class PlatformPush {
         VALUES(?,?,?,?,?,?,?,?,'queued',?)`, opaqueId('pd_'), hostId, input.eventId, subscription.subscription_id, channel.registration_id, channel.login_id, channel.generation, epochs, now);
         }
         this.webhooks.enqueueForEvent(hostId, input, now);
+        if (this.appEvents) {
+            for (const item of accountAuthorizations ?? []) {
+                const elig = this.control.webhookAccountEligibility(hostId, item.accountId, now);
+                if (elig && elig.policyRevision === authorization.policyRevision)
+                    streamAccounts.add(item.accountId);
+            }
+            if (policy.mode === 'exclusive' && policy.exclusiveOwnerAccountId) {
+                const ownerElig = this.control.webhookAccountEligibility(hostId, policy.exclusiveOwnerAccountId, now);
+                if (ownerElig && ownerElig.policyRevision === authorization.policyRevision) {
+                    streamAccounts.add(policy.exclusiveOwnerAccountId);
+                }
+            }
+            const target = input.kind === 'session/turn-ended'
+                ? { hostId, sessionId: input.sessionId }
+                : { hostId, sessionId: input.sessionId, pendingId: input.pendingId };
+            for (const accountId of streamAccounts) {
+                this.appEvents.recordSignal({
+                    accountId,
+                    eventId: input.eventId,
+                    domain: 'dsh',
+                    kind: input.kind,
+                    target,
+                    occurredAt: input.occurredAt,
+                    expiresAt: input.expiresAt,
+                }, now);
+            }
+        }
         return this.eventStats(hostId, input.eventId, authorization.revision);
     }
     eventStats(hostId, eventId, authorizationRevision) {
