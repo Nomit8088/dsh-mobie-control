@@ -176,6 +176,7 @@ import {
   BOT_CAP_GROUPS, BOT_CAP_GROUP_SENDER_NAME, BOT_GROUP_RPC_METHODS, checkBotGroupPushFrame, isBotGroupRpcMethod, isBotGroupsContext,
   parseBotGroupRpcArgs, type BotGroupPushFrame, type BotGroupRpcArgsMap,
 } from "./bot-groups.ts";
+import { isBotPushEventId } from "./bot-push.ts";
 import { platformParseData } from "./platform-data.ts";
 import { type PlatformTime, checkPlatformWindow } from "./platform-sign.ts";
 import { isPlatformBase64url, platformExact, platformInteger } from "./platform.ts";
@@ -551,6 +552,7 @@ export interface BotConfirmRequestFrame {
   readonly threadId: string;
   readonly seq: number;
   readonly confirmation: BotPendingConfirmation;
+  readonly pushEventId?: string;
 }
 
 export type BotConfirmClosedReason =
@@ -590,6 +592,7 @@ export interface BotTurnTerminalFrame {
   readonly deliverables?: readonly BotDeliverableSummary[];
   readonly error?: BotWireError;
   readonly finishedAt: number;
+  readonly pushEventId?: string;
 }
 
 export type BotAccessRevokedReason =
@@ -2014,6 +2017,7 @@ export function parseBotServerFrame(
           threadId: x => isNonEmptyString(x, 256),
           seq: positiveInt,
           confirmation: checkBotPendingConfirmation,
+          ...(Object.hasOwn(snap, "pushEventId") ? { pushEventId: isBotPushEventId } : {}),
         })
       ) {
         throw new BotError("protocol/bad-frame", "invalid bot/confirm/request frame");
@@ -2056,6 +2060,7 @@ export function parseBotServerFrame(
           "deliverables",
           "error",
           "finishedAt",
+          "pushEventId",
         ]) ||
         typeof snap.turnId !== "string" ||
         !ID_TOKEN_RE.test(snap.turnId) ||
@@ -2078,6 +2083,7 @@ export function parseBotServerFrame(
             snap.deliverables,
           )) ||
         (snap.error !== undefined && !checkBotWireError(snap.error)) ||
+        (snap.pushEventId !== undefined && !isBotPushEventId(snap.pushEventId)) ||
         !platformInteger(snap.finishedAt)
       ) {
         throw new BotError("protocol/bad-frame", "invalid bot/turn/terminal frame");

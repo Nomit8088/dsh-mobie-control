@@ -287,6 +287,7 @@ export interface BotConfirmRequestFrame {
     readonly threadId: string;
     readonly seq: number;
     readonly confirmation: BotPendingConfirmation;
+    readonly pushEventId?: string;
 }
 export type BotConfirmClosedReason = "approved" | "declined" | "expired" | "cancelled" | "revoked" | "turn_ended";
 export interface BotConfirmClosedFrame {
@@ -317,6 +318,7 @@ export interface BotTurnTerminalFrame {
     readonly deliverables?: readonly BotDeliverableSummary[];
     readonly error?: BotWireError;
     readonly finishedAt: number;
+    readonly pushEventId?: string;
 }
 export type BotAccessRevokedReason = "grant_revoked" | "grant_disabled" | "account_disabled" | "registration_revoked" | "login_revoked" | "node_revoked" | "epoch_mismatch" | "lease_expired" | "policy_expired" | "time_untrusted";
 export interface BotAccessRevokedFrame {

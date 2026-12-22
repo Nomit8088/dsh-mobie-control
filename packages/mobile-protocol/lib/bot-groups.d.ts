@@ -259,6 +259,7 @@ export type BotGroupPushFrame = (ChainFrame & {
 }) | (SpeakerFrame & {
     readonly t: "bot/group/confirm/request";
     readonly confirmation: BotPendingConfirmation;
+    readonly pushEventId?: string;
 }) | (SpeakerFrame & {
     readonly t: "bot/group/confirm/closed";
     readonly confirmId: string;
@@ -275,10 +276,12 @@ export type BotGroupPushFrame = (ChainFrame & {
     readonly finishedAt: number;
     readonly reason?: "mention_required";
     readonly error?: BotWireError;
+    readonly pushEventId?: string;
 }) | {
     readonly t: "bot/group/message/created";
     readonly groupId: string;
     readonly message: BotGroupMessage;
+    readonly pushEventId?: string;
 } | {
     readonly t: "bot/group/changed";
     readonly groupId: string;

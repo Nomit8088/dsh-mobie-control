@@ -14,6 +14,7 @@ import {
   type BotMemoryItem, type BotMemoryListArgs, type BotMemorySearchArgs, type BotMemoryUpsertArgs,
 } from "./bot-memory.ts";
 import { isBotConnectorHints, isBotTurnSources, type BotConnectorHint, type BotTurnSource } from "./bot-turn-sources.ts";
+import { isBotGroupPushEventId } from "./bot-push.ts";
 import { platformParseData } from "./platform-data.ts";
 import { platformExact, platformInteger } from "./platform.ts";
 
@@ -239,11 +240,11 @@ export type BotGroupPushFrame =
   | (SpeakerFrame & { readonly t: "bot/group/turn/started"; readonly model: string; readonly queuedBotIds: readonly string[]; readonly startedAt: number })
   | (SpeakerFrame & { readonly t: "bot/group/turn/delta"; readonly delta: string; readonly at: number })
   | (SpeakerFrame & { readonly t: "bot/group/tool/progress"; readonly toolCallId: string; readonly toolName: string; readonly phase: "started" | "progress" | "completed" | "failed" | "awaiting_confirmation"; readonly summary?: string; readonly at: number })
-  | (SpeakerFrame & { readonly t: "bot/group/confirm/request"; readonly confirmation: BotPendingConfirmation })
+  | (SpeakerFrame & { readonly t: "bot/group/confirm/request"; readonly confirmation: BotPendingConfirmation; readonly pushEventId?: string })
   | (SpeakerFrame & { readonly t: "bot/group/confirm/closed"; readonly confirmId: string })
   | (SpeakerFrame & { readonly t: "bot/group/turn/terminal"; readonly status: BotTurnTerminalStatus; readonly queuedBotIds?: readonly string[]; readonly message?: BotGroupMessage; readonly error?: BotWireError; readonly finishedAt: number })
-  | (ChainFrame & { readonly t: "bot/group/chain/terminal"; readonly status: BotGroupChainStatus; readonly finishedAt: number; readonly reason?: "mention_required"; readonly error?: BotWireError })
-  | { readonly t: "bot/group/message/created"; readonly groupId: string; readonly message: BotGroupMessage }
+  | (ChainFrame & { readonly t: "bot/group/chain/terminal"; readonly status: BotGroupChainStatus; readonly finishedAt: number; readonly reason?: "mention_required"; readonly error?: BotWireError; readonly pushEventId?: string })
+  | { readonly t: "bot/group/message/created"; readonly groupId: string; readonly message: BotGroupMessage; readonly pushEventId?: string }
   | { readonly t: "bot/group/changed"; readonly groupId: string; readonly change: "configuration" | "cleared" | "deleted" };
 
 const token = (v: unknown): v is string => typeof v === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(v);
@@ -442,13 +443,13 @@ const pushFields = {
   "bot/group/tool/progress": v => record(v, { ...speakerFrame, toolCallId: token, toolName: singleLine(128),
     phase: oneOf(["started", "progress", "completed", "failed", "awaiting_confirmation"]), at: platformInteger,
   }, { ...speakerOption, summary: stringUpTo(2048) }),
-  "bot/group/confirm/request": v => record(v, { ...speakerFrame, confirmation: checkBotGroupConfirmation }, speakerOption),
+  "bot/group/confirm/request": v => record(v, { ...speakerFrame, confirmation: checkBotGroupConfirmation }, { ...speakerOption, pushEventId: isBotGroupPushEventId }),
   "bot/group/confirm/closed": v => record(v, { ...speakerFrame, confirmId: token }, speakerOption),
   "bot/group/turn/terminal": v => record(v, { ...speakerFrame, status: turnStatus, finishedAt: platformInteger }, {
     ...speakerOption, queuedBotIds: botIds, message: isBotGroupMessage, error: wireError,
   }),
-  "bot/group/chain/terminal": v => record(v, { ...chain, status: chainStatus, finishedAt: platformInteger }, { reason: oneOf(["mention_required"]), error: wireError }),
-  "bot/group/message/created": v => record(v, { ...groupIdField, message: isBotGroupMessage }),
+  "bot/group/chain/terminal": v => record(v, { ...chain, status: chainStatus, finishedAt: platformInteger }, { reason: oneOf(["mention_required"]), error: wireError, pushEventId: isBotGroupPushEventId }),
+  "bot/group/message/created": v => record(v, { ...groupIdField, message: isBotGroupMessage }, { pushEventId: isBotGroupPushEventId }),
   "bot/group/changed": v => record(v, { ...groupIdField, change: oneOf(["configuration", "cleared", "deleted"]) }),
 } satisfies Record<BotGroupPushFrame["t"], (v: unknown) => boolean>;
 

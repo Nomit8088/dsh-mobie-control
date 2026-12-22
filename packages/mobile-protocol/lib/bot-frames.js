@@ -16,6 +16,7 @@ import { BOT_CAP_PERSONAL, parsePersonalRequest } from "./personal.js";
 import { BOT_CAP_COMPUTER, checkBotComputerStateFrame, isBotComputerContext, parseBotComputerControlArgs, parseBotComputerSettingsSetArgs, parseBotComputerStreamCloseArgs, } from "./bot-computer.js";
 import { BOT_CAP_TURN_SOURCES, isBotConnectorHints, isBotTurnSources, } from "./bot-turn-sources.js";
 import { BOT_CAP_GROUPS, BOT_CAP_GROUP_SENDER_NAME, BOT_GROUP_RPC_METHODS, checkBotGroupPushFrame, isBotGroupRpcMethod, isBotGroupsContext, parseBotGroupRpcArgs, } from "./bot-groups.js";
+import { isBotPushEventId } from "./bot-push.js";
 import { platformParseData } from "./platform-data.js";
 import { checkPlatformWindow } from "./platform-sign.js";
 import { isPlatformBase64url, platformExact, platformInteger } from "./platform.js";
@@ -1344,6 +1345,7 @@ export function parseBotServerFrame(rawText, maxBytes = BOT_DEFAULT_LIMITS.maxFr
                 threadId: x => isNonEmptyString(x, 256),
                 seq: positiveInt,
                 confirmation: checkBotPendingConfirmation,
+                ...(Object.hasOwn(snap, "pushEventId") ? { pushEventId: isBotPushEventId } : {}),
             })) {
                 throw new BotError("protocol/bad-frame", "invalid bot/confirm/request frame");
             }
@@ -1382,6 +1384,7 @@ export function parseBotServerFrame(rawText, maxBytes = BOT_DEFAULT_LIMITS.maxFr
                 "deliverables",
                 "error",
                 "finishedAt",
+                "pushEventId",
             ]) ||
                 typeof snap.turnId !== "string" ||
                 !ID_TOKEN_RE.test(snap.turnId) ||
@@ -1402,6 +1405,7 @@ export function parseBotServerFrame(rawText, maxBytes = BOT_DEFAULT_LIMITS.maxFr
                 (snap.deliverables !== undefined &&
                     !checkArray(checkBotDeliverableSummary, d => d.deliverableId, 64)(snap.deliverables)) ||
                 (snap.error !== undefined && !checkBotWireError(snap.error)) ||
+                (snap.pushEventId !== undefined && !isBotPushEventId(snap.pushEventId)) ||
                 !platformInteger(snap.finishedAt)) {
                 throw new BotError("protocol/bad-frame", "invalid bot/turn/terminal frame");
             }
