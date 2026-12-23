@@ -24,6 +24,10 @@ import {
   BOT_CAP_CLI_CONNECTORS,
   BOT_CAP_COMPUTER,
   BOT_CAP_COORD_TOPICS,
+  parseBotClientFrame,
+  parseBotPrivateRpcArgs, type BotPrivateCard, type BotPrivateOperation, type BotPrivateStep, type BotPrivateTopic,
+  type BotPrivateCardResult, type BotPrivateLookupResult,
+  type BotPrivateDecideResult, type BotPrivateRetryReadResult,
   BOT_CAP_COORD_VIEW,
   BOT_COORD_TOPICS_CHANGED,
   BOT_COORD_TOPICS_RESET,
@@ -212,6 +216,7 @@ import {
   supportsBotKnowledge,
   supportsBotModelOptions,
   supportsBotRouteOptions,
+  supportsBotPrivateApproval, supportsBotPrivateRecords,
   supportsBotSpaces,
   supportsBotTaskFiles,
   supportsBotTaskQueue,
@@ -237,6 +242,8 @@ import {
 import { isBotAvatarAccessory, type BotAvatarAccessory } from "../theme/bot-appearance.ts";
 import {
   BotCache,
+  botCacheOwnerKey,
+  botCacheScopeKey,
   extractBotPreviewText,
   type BotCacheRegistration,
   type BotCacheScopeTuple,
@@ -245,11 +252,16 @@ import {
 import { BotGroupStore } from "./bot-group-store.ts";
 import { SkillResourcesStore } from "./skill-resources.ts";
 import { BotSpacesStore, SPACES_DENIED_TEXT, type BotSpaceScopeInfo } from "./bot-spaces.ts";
+import { PRIVATE_CHAT_V2 } from "../chat/private-chat-variant.ts";
+import { approvalOptions, sameApproval } from "../chat/private-approval.ts";
+import { PrivateStepStore } from "./private-steps.ts";
+import { newer, privateTopic, readPrivateRecords } from "./private-records.ts";
 import { requestedConnector, type ConnectorRequest } from "./bot-connector-guide.ts";
 import { BotKnowledgeStore } from "./bot-knowledge.ts";
 import { BotSpacePolicyStore } from "./bot-space-policy.ts";
 import { botPrefKey, getBotHomePrefsStore } from "./bot-home-prefs.ts";
 import { botDshApprovalTarget, isBotDshWriteTool, isBotRouteApproval, scopedDshTasks } from "./bot-dsh-view.ts";
+import { usesLiveConfirmation } from "../chat/private-approval.ts";
 import {
   BOT_TASK_CACHE_LIMITS,
   BotTaskSnapshotCache,
@@ -316,6 +328,7 @@ export interface BotToolActivity {
 }
 
 export interface BotChatMessage {
+  readonly attachments?: readonly BotAttachmentRef[];
   readonly messageId: string;
   readonly role: "user" | "assistant";
   readonly text: string;
@@ -349,6 +362,8 @@ export interface BotStreamingTurn {
 }
 
 export interface BotInFlightTurnRequest {
+  readonly threadId?: string;
+  readonly draftScope?: string;
   readonly requestId: string;
   readonly createdAt: number;
   readonly text?: string;
@@ -407,6 +422,11 @@ export interface BotComputerTurnRecord {
 }
 
 export interface ActiveBotSessionSnapshot {
+  readonly privateCards?: readonly BotPrivateCard[];
+  readonly privateOperations?: readonly BotPrivateOperation[];
+  readonly privateServerOffset?: number;
+  readonly privateChecking?: readonly string[];
+  readonly cancellingTurnId?: string;
   readonly nodeId: string;
   readonly botId: string;
   readonly displayName: string;
@@ -609,6 +629,7 @@ export type BotNotificationSignalEvent =
       readonly threadId: string;
       readonly kind: "bot/turn-ended" | "bot/confirm-request";
       readonly confirmId?: string;
+      readonly privateApproval?: true;
       readonly urgent: boolean;
       readonly occurredAt: number;
       readonly expiresAt?: number;
@@ -1108,6 +1129,14 @@ export class BotStore {
     return () => { this.listeners.delete(listener); };
   };
 
+  private privateEpoch = 0;
+  readonly privateSteps = new PrivateStepStore();
+  private recordsEpoch = 0;
+  private accessGeneration = 0;
+  private preparingTurn = false;
+  private readonly deciding = new Set<string>();
+  private readonly details = new WeakMap<BotPrivateCard, BotPrivateCardResult>();
+  private readonly ownerKeys = new WeakMap<BotContextV1, { scope: string; login: string }>();
   private readonly bindConflicts = new Set<string>();
   private publish(next: BotStoreSnapshot): void {
     const current = next.active;
@@ -1158,6 +1187,24 @@ export class BotStore {
         routeChoice: { ...choice, canReselect, ...(canReselect && { error: undefined }) } } };
     }
     const old = this.snapshot.active;
+    if (next.active?.activeThreadId !== old?.activeThreadId || next.active?.context !== old?.context
+      || next.active?.connectionState !== old?.connectionState) {
+      ++this.privateEpoch;
+      const scope = PRIVATE_CHAT_V2 && next.active && next.active.connectionState !== "revoked" && this.activeCacheScope(next.active);
+      this.privateSteps.reset(scope ? botCacheScopeKey(scope) : null);
+      if (next.active) {
+        const pending = next.active.inFlightRequest;
+        const switched = PRIVATE_CHAT_V2 && pending && pending.threadId !== (next.active.activeThreadId ?? next.active.context?.threadId);
+        next = { ...next, active: { ...next.active, cancellingTurnId: undefined, turnRecovery: null,
+          inFlightRequest: switched ? { requestId: pending.requestId, createdAt: pending.createdAt, threadId: pending.threadId,
+            turnId: pending.turnId, outcome: pending.outcome } : pending,
+          privateCards: undefined, privateChecking: undefined, privateOperations: undefined, privateServerOffset: undefined } };
+      }
+      if (next.active?.connectionState === "connected" && supportsBotPrivateRecords(next.active.context)) {
+        const epoch = this.privateEpoch;
+        queueMicrotask(() => { if (epoch === this.privateEpoch) void this.refreshPrivateRecords(); });
+      }
+    }
     if (old?.context?.coordTopics && (next.active?.context !== old.context || next.active.activeThreadId !== old.activeThreadId
       || next.active.connectionState !== "connected" || next.active.offlineReadOnly || !this.foreground
       || (old.dshAccess && old.dshAccess !== next.active.dshAccess && [...old.dshAccess.hosts].some(id => !next.active?.dshAccess?.hosts.has(id))))) {
@@ -1231,7 +1278,7 @@ export class BotStore {
         return threadId.startsWith("main:") || threadId === active?.context?.threadId
           || active?.threads.some(thread => thread.threadId === threadId && thread.isMain) === true;
       },
-      onItems: items => this.reconcileCachedThreadSpaces(items),
+      onItems: (items, previous) => this.reconcileCachedThreadSpaces(items, previous),
       threadEmpty: threadId => {
         const active = this.snapshot.active;
         if (!active) return false;
@@ -1257,14 +1304,21 @@ export class BotStore {
   }
 
   /** P7: a live space list retires cached topics whose space disappeared or changed its policy revision. */
-  private reconcileCachedThreadSpaces(items: readonly { readonly spaceId: string; readonly revision: number }[]): void {
+  private reconcileCachedThreadSpaces(items: readonly { readonly spaceId: string; readonly revision: number }[], previous: typeof items): void {
     const active = this.snapshot.active;
     if (!active || !this.activeCacheScope()) return;
-    for (const threadId of this.options.cache.reconcileThreadSpaces(active.nodeId, active.botId, items)) this.threadStates.delete(threadId);
+    const retired = this.options.cache.reconcileThreadSpaces(active.nodeId, active.botId, items);
+    for (const threadId of retired) this.threadStates.delete(threadId);
+    if (supportsBotPrivateRecords(active.context)) {
+      const revisions = new Map(items.map(item => [item.spaceId, item.revision]));
+      if (retired.length || previous.some(item => revisions.get(item.spaceId) !== item.revision)) this.dropPrivateRecords();
+      void this.refreshPrivateRecords();
+    }
   }
 
   /** P7: a scope-level denial retires the offline cache of the current topic and of every space-scoped topic. */
   private retireCachedSpaceThreads(): void {
+    this.dropPrivateRecords();
     const active = this.snapshot.active;
     const conn = this.connection;
     if (!active) return;
@@ -1307,6 +1361,8 @@ export class BotStore {
   setForeground(foreground: boolean): void {
     if (this.foreground === foreground) return;
     this.foreground = foreground;
+    ++this.privateEpoch;
+    if (foreground) void this.refreshPrivateRecords();
     if (!foreground) this.coordCenter.close();
     this.coord.bind(this.snapshot.active, this.connection);
     if (!foreground && this.taskDispatch.state) this.taskDispatch.cancel();
@@ -2354,11 +2410,27 @@ export class BotStore {
       this.taskQueue.markStale();
 
       const scope = this.activeCacheScope();
-      const pending = scope ? this.options.cache.getPendingTurn(scope) : null;
+      const key = this.privateDraftOwner();
+      const rows = key ? await this.options.cache.requests.list(key).catch(() => null) : null;
+      if (!isStillTarget() || this.connection !== conn) return;
+      if (!rows) this.updateActive(a => ({ ...a, lastError: "无法读取待核实记录，请检查本机存储" }));
+      const pending = rows?.find(row => row.namespace === "turn" && !row.continued) ?? (scope ? this.options.cache.getPendingTurn(scope) : null);
+      if (hasTurnStatus(ctx)) {
+        for (const row of rows ?? []) {
+          if (row.namespace !== "turn" || !row.continued) continue;
+          const { threadId, requestId } = row;
+          void conn.rpc("bot/turn/status", { threadId, requestId }).then(raw => {
+            if (!this.isCurrentAuthorizedConnection(conn)) return;
+            const result = parseBotTurnStatusResponse(raw);
+            if (result?.requestId === requestId && result.status !== "unknown" && result.status !== "running") this.clearPendingTurn(requestId);
+          }).catch(() => {});
+        }
+      }
       if (pending) {
         this.updateActive(a => a.inFlightRequest ? a : {
           ...a,
-          inFlightRequest: { ...pending, outcome: "unknown" },
+          inFlightRequest: { requestId: pending.requestId, createdAt: pending.createdAt,
+            ...("threadId" in pending && typeof pending.threadId === "string" && { threadId: pending.threadId }), outcome: "unknown" },
         });
       }
 
@@ -2514,7 +2586,8 @@ export class BotStore {
   ): Promise<void> {
     const ctx = conn.context;
     const progress = this.turnProgress.get(turnIdToSub);
-    const targetThreadId = progress?.threadId ?? this.currentThreadId(conn);
+    const pendingRequest = this.snapshot.active?.inFlightRequest;
+    const targetThreadId = progress?.threadId ?? (pendingRequest?.turnId === turnIdToSub ? pendingRequest.threadId : undefined) ?? this.currentThreadId(conn);
     const afterSeq = progress?.seq ?? 0;
     const before = this.snapshot.active?.pendingConfirmations ?? [];
     const replay: BotTurnReplay = { turnId: turnIdToSub, throughSeq: null, pendingCompletion: null, pendingBodySeqs: [], approvals: new Map() };
@@ -2746,6 +2819,10 @@ export class BotStore {
     this.trackedByThread.set(threadId, turnId);
   }
 
+  isApprovalInThread(turnId: string, threadId: string): boolean {
+    return this.turnProgress.get(turnId)?.threadId === threadId;
+  }
+
   private retireApproval(turnId: string, confirmId: string): void {
     const progress = this.progressFor(turnId);
     (progress.closed ??= new Set()).add(confirmId);
@@ -2799,11 +2876,27 @@ export class BotStore {
       return;
     }
     if ("threadId" in frame && isBotCoordTopicId(frame.threadId)) return;
+    if (frame.t === "bot/private/changed") {
+      if (!supportsBotPrivateRecords(active.context) || !this.connection || !this.isCurrentAuthorizedConnection(this.connection)) return;
+      if (frame.kind === "card" && supportsBotPrivateApproval(active.context) && frame.pushEventId
+        && frame.pushEventId === this.buildBotNotificationEventId(nodeId, botId, "bot/confirm-request", frame.threadId, frame.id)) {
+        const common = { eventId: frame.pushEventId, nodeId, botId, threadId: frame.threadId, kind: "bot/confirm-request" as const,
+          confirmId: frame.id, occurredAt: this.now() };
+        if (frame.expiresAt) this.safeEmitNotificationSignal({ ...common, action: "signal", privateApproval: true, urgent: true, expiresAt: frame.expiresAt });
+        else this.safeEmitNotificationSignal({ ...common, action: "revoke" });
+      }
+      if (frame.threadId === this.currentThreadId(this.connection) && (frame.kind === "card" || active.streaming === null)) {
+        void this.refreshPrivateRecords();
+      }
+      return;
+    }
     if (frame.t === "bot/turn/terminal" && frame.threadId === (active.activeThreadId ?? active.context?.threadId)) void this.coord.refresh();
     // A definitive terminal seals its turn. An unknown outcome can still be reconciled by newer events.
     if (frame.t === "bot/turn/started" || frame.t === "bot/turn/delta" || frame.t === "bot/tool/progress" ||
       frame.t === "bot/turn/terminal" || frame.t === "bot/confirm/request" || frame.t === "bot/confirm/closed") {
       const { turnId, threadId, seq } = frame;
+      if ("requestId" in frame && active.inFlightRequest?.requestId === frame.requestId && active.inFlightRequest.threadId
+        && active.inFlightRequest.threadId !== threadId) return;
       if (frame.t === "bot/confirm/request" && frame.confirmation.turnId !== turnId) return;
       const progress = this.progressFor(turnId);
       if (progress.threadId && progress.threadId !== threadId) return;
@@ -2838,7 +2931,7 @@ export class BotStore {
           if (currentThread && frame.threadId !== currentThread) {
             return {
               ...a,
-              inFlightRequest: a.inFlightRequest?.requestId === frame.requestId
+              inFlightRequest: a.inFlightRequest?.threadId === frame.threadId && a.inFlightRequest.requestId === frame.requestId
                 ? { ...a.inFlightRequest, outcome: "dispatched", turnId: frame.turnId }
                 : a.inFlightRequest,
             };
@@ -2857,10 +2950,10 @@ export class BotStore {
               reasoning: sameTurn ? a.streaming!.reasoning : "",
               tools: sameTurn ? a.streaming!.tools : [],
             },
-            turnRecovery: a.inFlightRequest?.requestId === frame.requestId && a.inFlightRequest.outcome === "unknown"
+            turnRecovery: a.inFlightRequest?.threadId === frame.threadId && a.inFlightRequest.requestId === frame.requestId && a.inFlightRequest.outcome === "unknown"
               ? { request: { ...a.inFlightRequest, turnId: frame.turnId }, status: "running" }
               : a.turnRecovery,
-            inFlightRequest: a.inFlightRequest?.requestId === frame.requestId
+            inFlightRequest: a.inFlightRequest?.threadId === frame.threadId && a.inFlightRequest.requestId === frame.requestId
               ? { ...a.inFlightRequest, outcome: "dispatched", turnId: frame.turnId }
               : a.inFlightRequest,
           };
@@ -2903,6 +2996,14 @@ export class BotStore {
       }
 
       case "bot/tool/progress": {
+        if (PRIVATE_CHAT_V2 && frame.threadId === (active.activeThreadId ?? active.context?.threadId)) {
+          this.privateSteps.progress(frame, active.privateCards);
+          // The computer preview and the execution-target picker also consume these legacy signals.
+          if (active.streaming?.turnId === frame.turnId) {
+            if (!frame.toolName.startsWith("bot_computer_") && frame.toolName !== "bot_resolve_execution_target") return;
+            if (active.streaming.tools.some(t => t.toolCallId === frame.toolCallId && t.phase === frame.phase)) return;
+          }
+        }
         this.updateActive(a => {
           const currentThread = a.activeThreadId ?? a.context?.threadId;
           if (currentThread && frame.threadId !== currentThread) return a;
@@ -2923,7 +3024,8 @@ export class BotStore {
                 };
           const idx = base.tools.findIndex(t => t.toolCallId === frame.toolCallId);
           const existing = idx >= 0 ? base.tools[idx] : undefined;
-          const resolvedSummary = frame.summary !== undefined ? frame.summary : existing?.summary;
+          const resolvedSummary = !PRIVATE_CHAT_V2 || frame.toolName.startsWith("bot_computer_")
+            ? frame.summary ?? existing?.summary : undefined;
           const resolvedDeliverableIds = frame.deliverableIds !== undefined ? frame.deliverableIds : existing?.deliverableIds;
           const activity: BotToolActivity = {
             toolCallId: frame.toolCallId,
@@ -3051,6 +3153,8 @@ export class BotStore {
         const wasUnknown = progress.terminal === "unknown";
         progress.terminal = frame.status === "unknown" ? "unknown" : "final";
         if (isCurrentThread) {
+          this.privateSteps.finish(frame.turnId, frame.status === "cancelled");
+          void this.refreshPrivateRecords();
           if (frame.status === "completed") {
             const replay = this.turnReplay;
             if (replay?.turnId !== frame.turnId || (replay.throughSeq !== null && frame.seq > replay.throughSeq)) {
@@ -3061,8 +3165,9 @@ export class BotStore {
             }
           }
         }
-        const pending = active.inFlightRequest?.requestId === frame.requestId ? active.inFlightRequest : null;
-        if (pending && frame.status !== "unknown") this.clearPendingTurn(frame.requestId);
+        const pending = active.inFlightRequest?.requestId === frame.requestId && active.inFlightRequest.threadId === frame.threadId
+          ? active.inFlightRequest : null;
+        if (frame.status !== "unknown" && (pending || PRIVATE_CHAT_V2)) this.clearPendingTurn(frame.requestId, frame.threadId);
         if (!isCurrentThread) {
           this.threadStates.delete(frame.threadId);
           this.updateActive(a => ({
@@ -3180,6 +3285,7 @@ export class BotStore {
             connectorRequest: request && assistantMsgId && a.context
               ? { ...request, messageId: assistantMsgId, threadId: frame.threadId, context: a.context } : null,
             streaming: a.streaming?.turnId === frame.turnId ? null : a.streaming,
+            cancellingTurnId: a.cancellingTurnId === frame.turnId ? undefined : a.cancellingTurnId,
             completedTurnId,
             ...(liveBody && { replyBodyRevision: (a.replyBodyRevision ?? 0) + 1 }),
             inFlightRequest: nextInFlight,
@@ -3247,11 +3353,47 @@ export class BotStore {
     }
   }
 
+  private requestOwner() {
+    const scope = this.activeCacheScope();
+    const conn = this.connection;
+    if (!scope || !conn || !this.isCurrentAuthorizedConnection(conn)
+      || Math.min(conn.context.leaseExpiresAt, conn.context.policyExpiresAt) <= this.now()) return null;
+    const { nodeId, botId, registrationEpoch, registrationId, botGrantEpoch: grant } = scope;
+    const key = this.ownerKeys.get(conn.context) ?? { scope: botCacheScopeKey(scope), login: botCacheOwnerKey(scope) };
+    this.ownerKeys.set(conn.context, key);
+    return { ...key, nodeId, botId, registrationEpoch, registrationId, grant };
+  }
+
+  privateDraftOwner(): string | null {
+    return this.requestOwner()?.scope ?? null;
+  }
+
+  privateDraftScope(): string | null {
+    const owner = this.privateDraftOwner();
+    const conn = this.connection;
+    if (!owner || !conn) return null;
+    const threadId = this.currentThreadId(conn);
+    const { threadRoutes, items } = this.spaces.getSnapshot();
+    const route = threadRoutes[threadId];
+    const target = this.spaces.sendTarget(threadId);
+    const revision = items.find(i => i.spaceId === (target ?? route?.spaceId))?.revision;
+    if (PRIVATE_CHAT_V2 && ((target || route) && revision === undefined || this.spaces.getSnapshot().error === SPACES_DENIED_TEXT)) return null;
+    return JSON.stringify([owner, conn.context.authEpoch.account, conn.context.authEpoch.node, threadId,
+      route?.spaceId, route?.contextId, target, revision]);
+  }
+
   /** Send a turn message. Never auto-replays a previous `unknown` turn. */
   async sendMessage(
     text: string,
-    options: { attachments?: readonly BotAttachmentRef[]; modelOverride?: string } = {},
+    options: { attachments?: readonly BotAttachmentRef[]; modelOverride?: string; expectedScope?: string; expectedConnectionSerial?: number } = {},
   ): Promise<{ ok: true; turnId?: string; status: string } | { ok: false; code: string; message: string }> {
+    if (this.preparingTurn) return { ok: false, code: "turn/busy", message: "当前已有回合正在执行" };
+    this.preparingTurn = true;
+    try { return await this.sendFrozenMessage(text, options); }
+    finally { this.preparingTurn = false; }
+  }
+
+  private async sendFrozenMessage(text: string, options: NonNullable<Parameters<BotStore["sendMessage"]>[1]>): ReturnType<BotStore["sendMessage"]> {
     const active = this.snapshot.active;
     const conn = this.connection;
     if (!active || !conn || !conn.isOpen() || isBotCoordTopicId(this.currentThreadId(conn))) {
@@ -3268,8 +3410,10 @@ export class BotStore {
       return { ok: false, code: "turn/busy", message: "当前已有回合正在执行" };
     }
     const trimmed = text.trim();
-    const original = conn.context.tasks && conn.context.negotiatedCaps.includes(BOT_CAP_TASKS) ? text : trimmed;
-    const attachments = options.attachments ?? [];
+    const preserveText = (PRIVATE_CHAT_V2 && supportsBotPrivateRecords(conn.context))
+      || (conn.context.tasks && conn.context.negotiatedCaps.includes(BOT_CAP_TASKS));
+    const original = preserveText ? text : trimmed;
+    const attachments = options.attachments?.map(item => ({ ...item })) ?? [];
     if (!trimmed && attachments.length === 0) {
       return { ok: false, code: "protocol/args-invalid", message: "请输入内容或添加附件" };
     }
@@ -3285,9 +3429,30 @@ export class BotStore {
       }
     }
 
-    const requestId = `req_${b64urlEncode(await this.options.crypto.randomBytes(12))}`;
-    if (this.connection !== conn || !conn.isOpen()) {
-      return { ok: false, code: "transport/internal", message: "连接已变更" };
+    const epoch = this.privateEpoch;
+    const owner = this.requestOwner();
+    const draftScope = this.privateDraftScope();
+    const targetThreadId = this.currentThreadId(conn);
+    const spaceTarget = supportsBotSpaces(conn.context) ? this.spaces.sendTarget(targetThreadId) : undefined;
+    const modelOverride = options.modelOverride;
+    const current = () => this.privateEpoch === epoch && this.isCurrentAuthorizedConnection(conn)
+      && draftScope === this.privateDraftScope() && active.selectedModel === this.snapshot.active?.selectedModel
+      && active.selectedReasoningEffort === this.snapshot.active?.selectedReasoningEffort;
+    if (!owner || !draftScope || (PRIVATE_CHAT_V2 && !this.foreground) || (options.expectedScope !== undefined && draftScope !== options.expectedScope)
+      || (options.expectedConnectionSerial !== undefined && active.connectionSerial !== options.expectedConnectionSerial)) {
+      return { ok: false, code: "permission/denied", message: "会话授权或话题已变更" };
+    }
+    let requestId: string;
+    try { requestId = `req_${b64urlEncode(await this.options.crypto.randomBytes(12))}`; }
+    catch { return { ok: false, code: "transport/internal", message: "无法生成请求号，消息未发送" }; }
+    if (!current()) return { ok: false, code: "transport/internal", message: "连接或话题已变更" };
+    const args = { requestId, text: original, threadId: targetThreadId,
+      ...(attachments.length && { attachments }), ...(modelOverride && { modelOverride }),
+      ...(spaceTarget !== undefined ? { spaceTarget } : {}) };
+    try {
+      parseBotClientFrame(JSON.stringify({ t: "req", id: "r_9007199254740991", method: "bot/turn/send", args }), conn.context.limits.maxFrameBytes);
+    } catch {
+      return { ok: false, code: "protocol/args-invalid", message: "消息过长或附件无效，请调整后重试" };
     }
     if (this.snapshot.active?.inFlightRequest || this.snapshot.active?.streaming) {
       return { ok: false, code: "turn/busy", message: "当前已有回合正在执行" };
@@ -3296,10 +3461,19 @@ export class BotStore {
       messageId: `local:${requestId}`,
       role: "user",
       text: original || `[附件 ${attachments.map(a => a.fileName).join("、")}]`,
+      ...(attachments.length > 0 && { attachments }),
       createdAt: this.now(),
     };
 
-    const pending: BotInFlightTurnRequest = { requestId, createdAt: userMessage.createdAt, text, attachments, outcome: "sending" };
+    const pending: BotInFlightTurnRequest = { requestId, threadId: targetThreadId, draftScope, createdAt: userMessage.createdAt, text, attachments, outcome: "sending" };
+    const route = this.spaces.getSnapshot().threadRoutes[targetThreadId];
+    const saved = await this.options.cache.requests.reserve(owner, { namespace: "turn", requestId,
+      threadId: targetThreadId, spaceId: spaceTarget ?? route?.spaceId, contextId: route?.contextId, createdAt: pending.createdAt });
+    if (!saved) return { ok: false, code: "storage/unavailable", message: "待核实记录未能保存，请先核实上次请求或检查本机存储" };
+    if (!current() || this.snapshot.active?.inFlightRequest || this.snapshot.active?.streaming) {
+      void this.options.cache.requests.retire(row => row.scope === owner.scope && row.requestId === requestId).catch(() => {});
+      return { ok: false, code: "turn/cancelled", message: "会话状态已变更，消息未发送" };
+    }
     this.computerActiveTurnId = null;
     this.updateActive(a => ({
       ...a,
@@ -3312,43 +3486,17 @@ export class BotStore {
       // so it scrolls up as a locked, grayed-out, non-clickable 16:10 box.
       computerTurnRecords: a.computerTurnRecords.map(r => (r.live ? { ...r, live: false } : r)),
     }));
-    const scope = this.activeCacheScope();
-    if (scope) {
-      this.options.cache.recordPendingTurn(scope, { requestId, createdAt: pending.createdAt });
-      await this.options.cache.flush();
-    }
-    if (this.connection !== conn || !conn.isOpen()) {
-      if (scope) this.options.cache.clearPendingTurn(scope, requestId);
-      this.updateActive(a => a.inFlightRequest?.requestId !== requestId ? a : {
-        ...a,
-        inFlightRequest: null,
-        turnRecovery: null,
-        messages: a.messages.filter(message => message.messageId !== userMessage.messageId),
-      });
-      return { ok: false, code: "transport/internal", message: "发送前网络已断开，请重新发送" };
-    }
-
-    let spaceTarget: string | undefined;
     try {
-      const targetThreadId = this.currentThreadId(conn);
-      // P7: only the user's explicit App choice, only on nodes that negotiated spaces.
-      spaceTarget = supportsBotSpaces(conn.context) ? this.spaces.sendTarget(targetThreadId) : undefined;
-      const res = (await conn.rpc("bot/turn/send", {
-        requestId,
-        text: original,
-        threadId: targetThreadId,
-        ...(attachments.length > 0 ? { attachments } : {}),
-        ...(options.modelOverride ? { modelOverride: options.modelOverride } : {}),
-        ...(spaceTarget !== undefined ? { spaceTarget } : {}),
-      })) as { turnId?: string; status?: string };
+      if (!current()) throw new BotError("turn/cancelled", "话题已变更，未发送");
+      const res = (await conn.rpc("bot/turn/send", args)) as { turnId?: string; status?: string };
 
       if (this.connection !== conn) return unknownSendResult();
       const status = res?.status ?? "started";
-      if (status !== "unknown") this.spaces.onSendAccepted(targetThreadId, spaceTarget);
+      if (status !== "unknown" && epoch === this.privateEpoch) this.spaces.onSendAccepted(targetThreadId, spaceTarget);
       if (status === "unknown") {
         this.updateActive(a => a.inFlightRequest?.requestId !== requestId ? a : {
           ...a,
-          inFlightRequest: { ...pending, outcome: "unknown", ...(res?.turnId ? { turnId: res.turnId } : {}) },
+          inFlightRequest: { ...a.inFlightRequest, outcome: "unknown", ...(res?.turnId ? { turnId: res.turnId } : {}) },
         });
         return unknownSendResult();
       }
@@ -3361,14 +3509,16 @@ export class BotStore {
           ? { ...a.inFlightRequest, outcome: "dispatched", ...(res?.turnId ? { turnId: res.turnId } : {}) }
           : null,
       });
-      this.syncRecentPreview(active.nodeId, active.botId, this.snapshot.active?.messages ?? [userMessage]);
+      if (epoch === this.privateEpoch) this.syncRecentPreview(active.nodeId, active.botId, this.snapshot.active?.messages ?? [userMessage]);
       return { ok: true, ...(res?.turnId ? { turnId: res.turnId } : {}), status };
     } catch (error) {
       if (this.connection !== conn) return unknownSendResult();
       const botErr = error instanceof BotError ? error : new BotError("turn/failed", error instanceof Error ? error.message : String(error));
       // A refused explicit space target means the space grant changed: drop every space cache of this connection.
-      if (spaceTarget !== undefined && botErr.code === "permission/denied") this.spaces.markScopeDenied();
-      const isUnknown = botErr.code === "turn/result-unknown" || botErr.code === "transport/idle-timeout" || botErr.code === "transport/internal";
+      if (epoch === this.privateEpoch) {
+        if (spaceTarget !== undefined && botErr.code === "permission/denied") this.spaces.markScopeDenied();
+      }
+      const isUnknown = !(error instanceof BotError) || botErr.code === "turn/result-unknown" || botErr.code.startsWith("transport/");
       if (!isUnknown) this.clearPendingTurn(requestId);
       this.updateActive(a => a.inFlightRequest?.requestId !== requestId ? a : {
         ...a,
@@ -3399,14 +3549,19 @@ export class BotStore {
 
   private async checkTurnStatus(conn: BotConnectionHandle, pending: BotInFlightTurnRequest): Promise<void> {
     const { requestId } = pending;
-    const threadId = this.currentThreadId(conn);
-    const isCurrent = () => this.connection === conn && this.snapshot.active?.inFlightRequest?.requestId === requestId;
+    const epoch = this.privateEpoch;
+    const threadId = pending.threadId;
+    if (PRIVATE_CHAT_V2 && (threadId !== this.currentThreadId(conn) || pending.draftScope && pending.draftScope !== this.privateDraftScope())) {
+      pending = { requestId, threadId, turnId: pending.turnId, createdAt: pending.createdAt, outcome: pending.outcome };
+    }
+    const isCurrent = () => epoch === this.privateEpoch && this.isCurrentAuthorizedConnection(conn)
+      && this.snapshot.active?.inFlightRequest?.requestId === requestId;
     if (!isCurrent() || this.snapshot.active?.turnRecovery?.status === "checking") return;
     const checking: BotTurnRecovery = { request: pending, status: "checking" };
     const stillChecking = () => isCurrent() && this.snapshot.active?.turnRecovery === checking;
     this.updateActive(a => ({ ...a, turnRecovery: checking }));
-    if (!hasTurnStatus(conn.context)) {
-      const refreshed = await this.refreshRecoveryHistory(conn);
+    if (!threadId || !hasTurnStatus(conn.context)) {
+      const refreshed = !threadId || (this.currentThreadId(conn) === threadId && await this.refreshRecoveryHistory(conn));
       if (stillChecking()) this.updateActive(a => ({
         ...a,
         turnRecovery: { request: pending, status: refreshed ? "legacy" : "unavailable" },
@@ -3426,9 +3581,10 @@ export class BotStore {
         ...a,
         inFlightRequest: settled ? null : request,
         streaming: settled && result.turnId && a.streaming?.turnId === result.turnId ? null : a.streaming,
-        turnRecovery: { request, status: result.status },
+        turnRecovery: { request: this.currentThreadId(conn) === threadId ? request : { requestId, threadId, createdAt: request.createdAt, outcome: request.outcome }, status: result.status },
         lastError: null,
       }));
+      if (threadId !== this.currentThreadId(conn)) return;
       if (settled && result.status !== "not_dispatched") {
         await this.refreshRecoveryHistory(conn);
       } else if (result.status === "running" && result.turnId && this.snapshot.active?.streaming?.turnId !== result.turnId) {
@@ -3436,8 +3592,11 @@ export class BotStore {
         const dirEntry = this.snapshot.bots.find(b => b.nodeId === active?.nodeId && b.bot.botId === active?.botId);
         await this.resumeTurn(conn, result.turnId, dirEntry, isCurrent);
       }
-    } catch {
-      if (stillChecking()) this.updateActive(a => ({ ...a, turnRecovery: { request: pending, status: "unavailable" } }));
+    } catch (error) {
+      if (stillChecking() && error instanceof BotError && error.code === "permission/denied") {
+        this.clearPendingTurn(requestId, threadId);
+        this.updateActive(a => ({ ...a, inFlightRequest: null, turnRecovery: null, lastError: "原话题已无权查看" }));
+      } else if (stillChecking()) this.updateActive(a => ({ ...a, turnRecovery: { request: pending, status: "unavailable" } }));
     }
   }
 
@@ -3465,12 +3624,18 @@ export class BotStore {
     const recovery = active?.turnRecovery;
     if (!recovery || (recovery.status !== "unknown" && recovery.status !== "legacy" && recovery.status !== "unavailable") ||
         active?.inFlightRequest?.requestId !== recovery.request.requestId) return;
-    this.clearPendingTurn(recovery.request.requestId);
+    const scope = this.privateDraftOwner();
+    if (scope && recovery.request.threadId && active.context && hasTurnStatus(active.context)) {
+      void this.options.cache.requests.continueChat(scope, recovery.request.requestId).catch(() => {
+        if (this.privateDraftOwner() === scope) this.updateActive(a => ({ ...a, lastError: "未能保存继续聊天状态，请重新连接核实" }));
+      });
+    } else this.clearPendingTurn(recovery.request.requestId);
     this.updateActive(a => ({ ...a, inFlightRequest: null }));
   }
 
   takeUnsentDraft(): BotInFlightTurnRequest | null {
     const recovery = this.snapshot.active?.turnRecovery;
+    if (recovery?.request.draftScope && recovery.request.draftScope !== this.privateDraftScope()) return null;
     if (recovery?.status !== "not_dispatched" || recovery.request.text === undefined) return null;
     this.updateActive(a => ({
       ...a,
@@ -3480,23 +3645,232 @@ export class BotStore {
     return recovery.request;
   }
 
-  async cancelActiveTurn(reason?: string): Promise<boolean> {
+  async cancelActiveTurn(reason?: string, expected?: { threadId: string; turnId: string; connectionSerial?: number }): Promise<boolean> {
     const active = this.snapshot.active;
     const conn = this.connection;
     const turnId = active?.streaming?.turnId ?? active?.inFlightRequest?.turnId;
-    if (!active || !conn || !conn.isOpen() || !turnId) return false;
+    const threadId = active?.streaming?.threadId ?? active?.inFlightRequest?.threadId;
+    if (!active || !conn || !this.foreground || !this.requestOwner() || !turnId || !threadId || active.cancellingTurnId
+      || this.currentThreadId(conn) !== threadId || this.turnProgress.get(turnId)?.terminal
+      || (expected && (expected.turnId !== turnId || expected.threadId !== threadId
+        || (expected.connectionSerial !== undefined && active.connectionSerial !== expected.connectionSerial)))) return false;
+    const epoch = this.privateEpoch;
+    this.updateActive(a => ({ ...a, cancellingTurnId: turnId }));
     try {
+      if (epoch !== this.privateEpoch || !this.requestOwner() || this.snapshot.active?.cancellingTurnId !== turnId) return false;
       await conn.rpc("bot/turn/cancel", {
         turnId,
-        threadId: active.streaming?.threadId ?? this.currentThreadId(conn),
+        threadId,
         ...(reason ? { reason } : {}),
       });
-      return true;
+      return epoch === this.privateEpoch;
     } catch (error) {
+      if (epoch !== this.privateEpoch || this.snapshot.active?.cancellingTurnId !== turnId) return false;
       this.updateActive(a => ({
         ...a,
-        lastError: error instanceof Error ? error.message : "取消回合失败",
+        cancellingTurnId: undefined,
+        lastError: "未能确认停止结果，请核实原回合",
       }));
+      if (hasTurnStatus(conn.context) && active.inFlightRequest?.threadId === threadId) {
+        await this.checkTurnStatus(conn, active.inFlightRequest);
+      } else if (error instanceof BotError && error.code === "turn/not-found") {
+        await this.refreshRecoveryHistory(conn);
+      }
+      return false;
+    }
+  }
+
+  private dropPrivateRecords(): void {
+    ++this.accessGeneration;
+    this.privateSteps.reset();
+    this.updateActive(a => !a.privateCards && !a.privateOperations ? a : {
+      ...a, privateCards: undefined, privateOperations: undefined, privateChecking: undefined, privateServerOffset: undefined,
+    });
+  }
+
+  private privateSession(approval: boolean) {
+    const conn = this.connection;
+    const owner = this.requestOwner();
+    if (!owner || !conn || !this.foreground || !(approval ? supportsBotPrivateApproval : supportsBotPrivateRecords)(conn.context)) return null;
+    const threadId = this.currentThreadId(conn);
+    if (threadId.startsWith("group:") || isBotCoordTopicId(threadId) || this.spaces.getSnapshot().error === SPACES_DENIED_TEXT) return null;
+    const epoch = this.privateEpoch;
+    const access = this.accessGeneration;
+    const current = () => epoch === this.privateEpoch && access === this.accessGeneration && this.connection === conn
+      && this.foreground && this.privateDraftOwner() === owner.scope;
+    const visible = (source: BotPrivateTopic) => source.threadId === threadId && (!source.spaceId ||
+      (supportsBotSpaces(conn.context) && this.spaces.getSnapshot().items.some(item => item.spaceId === source.spaceId)));
+    return { conn, owner, threadId, current, visible };
+  }
+
+  async refreshPrivateRecords(): Promise<void> {
+    const session = this.privateSession(false);
+    if (!session) return;
+    const { conn, owner, threadId, visible } = session;
+    const ticket = ++this.recordsEpoch;
+    const current = () => session.current() && this.recordsEpoch === ticket;
+    const approval = supportsBotPrivateApproval(conn.context);
+    try {
+      const pending = approval ? (await this.options.cache.requests.list(owner.scope)).filter(row => row.namespace === "decide" && visible(row)) : [];
+      const depth = Math.max(50, (this.snapshot.active?.messages.length ?? 0) * 2);
+      const page = await readPrivateRecords(conn, threadId, approval, depth, current);
+      if (!page || !current()) return;
+      const active = this.snapshot.active!;
+      const previous = new Map(active.privateCards?.map(card => [card.confirmId, card]));
+      const privateCards = page.cards.filter(card => visible(card.source)).map(card => newer(previous.get(card.confirmId), card));
+      const previousOps = new Map(active.privateOperations?.map(op => [op.operationId, op]));
+      const privateOperations = page.operations.filter(op => visible(op.source)).map(op => {
+        const prior = previousOps.get(op.operationId);
+        // A short-lived read handle can expire without a new durable revision.
+        if (prior?.revision === op.revision && op.steps.some((s, i) => s.retryable !== prior.steps[i]?.retryable)) return op;
+        return newer(prior, op);
+      });
+      for (const op of privateOperations) this.privateSteps.restore(op, privateCards);
+      const privateChecking = pending.flatMap(row => row.namespace === "decide" ? [row.confirmId] : []);
+      const same = <T>(before: readonly T[] | undefined, after: readonly T[]) => before?.length === after.length && after.every((v, i) => before[i] === v);
+      const privateServerOffset = page.serverTime - this.now();
+      if (!same(active.privateCards, privateCards) || !same(active.privateOperations, privateOperations)
+        || !same(active.privateChecking, privateChecking) || Math.abs(privateServerOffset - (active.privateServerOffset ?? 0)) > 1000) {
+        this.updateActive(a => ({ ...a, privateCards, privateOperations, privateChecking, privateServerOffset }));
+      }
+      for (const row of pending) {
+        if (row.namespace !== "decide" || !current() || this.deciding.has(row.confirmId)) continue;
+        const lookup = await conn.rpc("bot/private/lookup", { schemaVersion: 1, ...privateTopic(row), namespace: "decide",
+          operationId: row.requestId }) as BotPrivateLookupResult;
+        if (!current() || (lookup.state === "recorded" && lookup.ref.confirmId !== row.confirmId)) continue;
+        const detail = await this.loadPrivateCard(row.confirmId);
+        if (current() && detail && detail.card.decision !== "pending") {
+          await this.options.cache.requests.retire(r => r.scope === owner.scope && r.namespace === "decide" && r.requestId === row.requestId);
+          if (current()) this.updateActive(a => ({ ...a, privateChecking: a.privateChecking?.filter(id => id !== row.confirmId) }));
+        }
+      }
+    } catch (error) {
+      if (!current()) return;
+      if (error instanceof BotError && error.code === "permission/denied") this.dropPrivateRecords();
+      else this.updateActive(a => ({ ...a, lastError: "未能更新操作记录，请刷新核实" }));
+    }
+  }
+
+  private mergePrivateCard(incoming: BotPrivateCard): BotPrivateCard {
+    const cards = this.snapshot.active?.privateCards ?? [];
+    const prior = cards.find(c => c.confirmId === incoming.confirmId);
+    const card = newer(prior, incoming);
+    if (card !== prior) {
+      const operation = this.privateSteps.get(card.turnId)?.operation;
+      if (operation && card.execution === "running") this.privateSteps.restore(operation, [card]);
+      this.updateActive(a => ({ ...a, privateCards: prior ? cards.map(c => c === prior ? card : c) : [...cards, card] }));
+    }
+    return card;
+  }
+
+  async loadPrivateCard(confirmId: string): Promise<BotPrivateCardResult | null> {
+    const session = this.privateSession(true);
+    if (!session) return null;
+    const { conn, current, visible, threadId } = session;
+    try {
+      const detail = await conn.rpc("bot/private/card", { schemaVersion: 1, threadId, confirmId }) as BotPrivateCardResult;
+      if (!current() || !visible(detail.card.source)) return null;
+      const card = this.mergePrivateCard(detail.card);
+      if (!sameApproval(card, detail.card)) return null;
+      const result = { ...detail, card };
+      this.details.set(card, result);
+      return result;
+    } catch (error) {
+      if (current() && error instanceof BotError && error.code === "permission/denied") this.dropPrivateRecords();
+      return null;
+    }
+  }
+
+  async decidePrivateCard(card: BotPrivateCard, decision: BotConfirmDecision): Promise<boolean> {
+    const session = this.privateSession(true);
+    if (!session || this.deciding.has(card.confirmId)) return false;
+    const { owner, conn, current, visible } = session;
+    const { confirmId, turnId, toolCallId, argsDigest, revision: expectedRevision } = card;
+    const choice = decision.approved ? { approved: true, grantScope: decision.grantScope ?? "once" } : { ...decision };
+    const valid = () => {
+      const active = this.snapshot.active;
+      if (!active || !current() || !visible(card.source) || !active.privateCards?.includes(card) || active.privateChecking?.includes(confirmId)) return false;
+      const detail = this.details.get(card);
+      const options = approvalOptions(active, detail ?? { card, details: [], complete: false }, this.now());
+      if (!options.canReject || card.mode === "dispatch") return false;
+      if (card.mode === "live") {
+        const grant = active.pendingConfirmations.find(c => c.confirmation.confirmId === confirmId)?.confirmation;
+        if (!grant || grant.turnId !== turnId || grant.toolCallId !== toolCallId || grant.argsDigest !== argsDigest
+          || isBotDshWriteTool(grant.toolName) || isBotRouteApproval(grant.toolName)
+          || (grant.toolName.startsWith("bot_computer_") && !this.isCurrentComputerConnection(conn))) return false;
+      }
+      return !choice.approved || (options.canApprove && (choice.grantScope !== "turn" || options.canGrantTurn));
+    };
+    if (!valid()) return false;
+    this.deciding.add(confirmId);
+    let dispatched = false;
+    try {
+      const operationId = `op_${b64urlEncode(await this.options.crypto.randomBytes(16))}`;
+      const topic = privateTopic(card.source);
+      const args = parseBotPrivateRpcArgs("bot/private/decide", { schemaVersion: 1, ...topic, confirmId, turnId, toolCallId,
+        argsDigest, expectedRevision, operationId, decision: choice });
+      if (!valid() || !args) return false;
+      const saved = await this.options.cache.requests.reserve(owner, { ...topic, namespace: "decide", confirmId,
+        requestId: operationId, createdAt: this.now() });
+      if (!saved) {
+        if (current()) this.updateActive(a => ({ ...a, lastError: "决定未发送，请核实原卡或检查本机存储" }));
+        return false;
+      }
+      const retire = () => this.options.cache.requests.retire(r => r.scope === owner.scope && r.namespace === "decide" && r.requestId === operationId);
+      if (!valid()) { await retire(); return false; }
+      dispatched = true;
+      const result = await conn.rpc("bot/private/decide", args) as BotPrivateDecideResult;
+      if (!current() || !visible(result.card.source)) return false;
+      this.mergePrivateCard(result.card);
+      await retire();
+      return current();
+    } catch (error) {
+      if (current()) {
+        if (error instanceof BotError && error.code === "permission/denied") this.dropPrivateRecords();
+        else this.updateActive(a => ({ ...a, privateChecking: dispatched ? [...(a.privateChecking ?? []), confirmId] : a.privateChecking,
+          lastError: dispatched ? "决定待核实，请刷新原记录" : "未发送决定，请检查本机存储" }));
+      }
+      return false;
+    } finally {
+      this.deciding.delete(confirmId);
+      if (dispatched && current()) void this.refreshPrivateRecords();
+    }
+  }
+
+  async retryPrivateRead(turnId: string, step: BotPrivateStep): Promise<boolean> {
+    const session = this.privateSession(false);
+    const op = this.privateSteps.get(turnId)?.operation;
+    if (!op || !session || !step.retryable || (step.state !== "failed" && step.state !== "stopped")) return false;
+    const { conn, owner, current, visible, threadId } = session;
+    const valid = () => current() && visible(op.source) && !this.snapshot.active?.streaming && !this.snapshot.active?.inFlightRequest
+      && this.snapshot.active?.privateOperations?.includes(op) && this.privateSteps.get(turnId)?.steps.includes(step);
+    if (!valid()) return false;
+    const requestId = `req_${b64urlEncode(await this.options.crypto.randomBytes(12))}`;
+    const createdAt = this.now();
+    const topic = privateTopic(op.source);
+    if (!valid()) return false;
+    if (!await this.options.cache.requests.reserve(owner, { ...topic, namespace: "turn", createdAt, requestId })) {
+      if (current()) this.updateActive(a => ({ ...a, lastError: "查询未发送，请检查待核实记录" }));
+      return false;
+    }
+    if (!valid()) {
+      void this.options.cache.requests.retire(row => row.scope === owner.scope && row.requestId === requestId).catch(() => {});
+      return false;
+    }
+    this.updateActive(a => ({ ...a, turnRecovery: null, inFlightRequest: { requestId, threadId, createdAt, outcome: "sending" } }));
+    try {
+      if (!current()) throw new BotError("turn/cancelled", "话题已变更");
+      const result = await conn.rpc("bot/private/retryRead", { schemaVersion: 1, ...topic, operationId: op.operationId,
+        toolCallId: step.toolCallId, expectedRevision: step.revision, requestId }) as BotPrivateRetryReadResult;
+      this.updateActive(a => a.inFlightRequest?.requestId !== requestId ? a : { ...a,
+        inFlightRequest: { ...a.inFlightRequest, turnId: result.turnId, outcome: "dispatched" } });
+      return true;
+    } catch (error) {
+      const refused = error instanceof BotError && ["permission/denied", "turn/cancelled", "turn/busy", "capability/unavailable", "private/stale", "revision/conflict"].includes(error.code);
+      if (refused && this.connection === conn) this.clearPendingTurn(requestId);
+      this.updateActive(a => a.inFlightRequest?.requestId !== requestId ? a : { ...a,
+        inFlightRequest: refused ? null : { ...a.inFlightRequest, outcome: "unknown" },
+        lastError: refused ? "无法重新查询，请刷新原记录" : "查询结果待核实" });
       return false;
     }
   }
@@ -3507,6 +3881,10 @@ export class BotStore {
     const conn = this.connection;
     if (!active || !conn || !conn.isOpen()) return false;
     const entry = active.pendingConfirmations.find(c => c.confirmation.confirmId === confirmId);
+    if (PRIVATE_CHAT_V2 && entry && (!this.isCurrentAuthorizedConnection(conn) || active.revokedReason || active.offlineReadOnly
+      || !this.isApprovalInThread(entry.confirmation.turnId, this.currentThreadId(conn)))) return false;
+    if (entry && !usesLiveConfirmation(conn.context, entry.confirmation)) return false;
+    if (this.deciding.has(confirmId) || active.privateChecking?.includes(confirmId) || active.privateCards?.some(c => c.confirmId === confirmId)) return false;
     if (!entry || entry.submitting || (entry.routeChanged && decision.approved)) return false;
     if (decision.approved && isBotRouteApproval(entry.confirmation.toolName)) {
       const turnId = entry.confirmation.turnId;
@@ -3672,6 +4050,7 @@ export class BotStore {
           loadingHistory: false,
         };
       });
+      void this.refreshPrivateRecords();
     } catch (error) {
       if (this.connection !== conn) return;
       if (error instanceof BotError && error.code === "permission/denied") {
@@ -3696,6 +4075,7 @@ export class BotStore {
     this.threadStates.delete(threadId);
     this.options.cache.retireThreads(active.nodeId, active.botId, [threadId]);
     if (threadId === (active.activeThreadId ?? conn.context.threadId)) {
+      this.dropPrivateRecords();
       this.deliverableCache.clear();
       const nextPreviews = { ...(this.snapshot.recentPreviews ?? {}) };
       if (threadId === conn.context.threadId && delete nextPreviews[botPrefKey(active.nodeId, active.botId)]) {
@@ -3709,6 +4089,8 @@ export class BotStore {
         historyLoaded: true,
         loadingHistory: false,
         streaming: a.streaming?.threadId === threadId ? null : a.streaming,
+        inFlightRequest: a.inFlightRequest?.threadId === threadId ? null : a.inFlightRequest,
+        turnRecovery: a.turnRecovery?.request.threadId === threadId ? null : a.turnRecovery,
         deliverables: [],
         computerTurnRecords: [],
         lastError: BOT_SPACE_UNAVAILABLE_TEXT,
@@ -6620,13 +7002,14 @@ export class BotStore {
 
   async createThread(title?: string, signal?: AbortSignal): Promise<BotThreadSummary> {
     const conn = this.connection;
+    const epoch = this.privateEpoch;
     if (!conn || !this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn)) {
       throw new BotError("capability/unavailable", "当前 Bot 节点未启用多话题能力");
     }
     try {
       const trimmed = title?.trim();
       const raw = await conn.rpc("bot/thread/create", trimmed ? { title: trimmed } : {}, { signal });
-      if (signal?.aborted || !this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn)) {
+      if (epoch !== this.privateEpoch || signal?.aborted || !this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn)) {
         throw new BotError("turn/cancelled", "Bot 连接已变更");
       }
       const parsed = parseBotThreadCreateResponse(raw);
@@ -6748,6 +7131,7 @@ export class BotStore {
       const isTargetCurrentlyActive = (this.snapshot.active?.activeThreadId ?? conn.context.threadId) === targetId;
       if (isTargetCurrentlyActive) {
         // Revoke the old binding before updateActive rebinds this same thread and socket.
+        this.dropPrivateRecords();
         this.coord.clear();
         this.bumpAllTaskEpochs();
       }
@@ -6801,6 +7185,7 @@ export class BotStore {
       }
       const parsed = parseBotThreadDeleteResponse(raw);
       if (!parsed || parsed.threadId !== threadId) throw new BotError("protocol/args-invalid", "删除话题响应无效");
+      this.options.cache.retireThreads(conn.context.nodeId, conn.context.botId, [threadId]);
       if (topic) {
         this.topicEpoch++;
         this.topicListRequest++;
@@ -7641,8 +8026,7 @@ export class BotStore {
     return loaded;
   }
 
-  private activeCacheScope(): BotCacheScopeTuple | null {
-    const active = this.snapshot.active;
+  private activeCacheScope(active = this.snapshot.active): BotCacheScopeTuple | null {
     const owner = this.owner;
     const reg = this.registration;
     if (!active?.context || !owner || owner.platformId === null || !reg ||
@@ -7662,9 +8046,13 @@ export class BotStore {
     };
   }
 
-  private clearPendingTurn(requestId: string): void {
+  private clearPendingTurn(requestId: string, threadId?: string): void {
     const scope = this.activeCacheScope();
-    if (scope) this.options.cache.clearPendingTurn(scope, requestId);
+    if (!scope) return;
+    const key = botCacheScopeKey(scope);
+    void this.options.cache.requests.retire(row => row.scope === key && row.namespace === "turn" && row.requestId === requestId
+      && (!threadId || threadId === row.threadId)).catch(() => {});
+    this.options.cache.clearPendingTurn(scope, requestId);
   }
 
   private syncRecentPreview(nodeId: string, botId: string, messages: readonly BotChatMessage[]): void {

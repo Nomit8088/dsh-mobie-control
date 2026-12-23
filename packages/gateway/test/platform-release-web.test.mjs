@@ -192,6 +192,9 @@ test('the independent App release key can stage, upload, validate, publish and q
   const updateKey = generateKeyPairSync('ed25519');
   const updatePublicKey = updateKey.publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64url');
   const appReleaseKey = randomBytes(32).toString('base64url');
+  const authority = new PlatformStore({ ...options, initialize: true });
+  try { new PlatformSigning(authority, signingKey).initialize(); }
+  finally { authority.close(); }
   live = await startPlatform({ ...options, signingKey, port: 0, distribution: {
     root: join(root, 'catalog'), updatePublicKey, apkSignature, appReleaseKey,
   } });
@@ -210,13 +213,13 @@ test('the independent App release key can stage, upload, validate, publish and q
     headers: { ...headers, 'Content-Type': 'application/octet-stream' } });
   assert.equal(upload.status, 200, upload.text);
   const publish = await request(live.port, '/api/v1/releases/app/publish', { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ releaseId: receipt.releaseId, operationId }) });
+    body: JSON.stringify({ operationId, releaseId: receipt.releaseId }) });
   assert.equal(publish.status, 200, publish.text);
   const operation = JSON.parse(publish.text);
   assert.deepEqual({ operationId: operation.operationId, releaseId: operation.releaseId, phase: operation.phase },
     { operationId, releaseId: receipt.releaseId, phase: 'reconciled' });
   const repeated = await request(live.port, '/api/v1/releases/app/publish', { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ releaseId: receipt.releaseId, operationId }) });
+    body: JSON.stringify({ operationId, releaseId: receipt.releaseId }) });
   assert.equal(repeated.status, 200, repeated.text);
   assert.equal(JSON.parse(repeated.text).phase, 'reconciled');
   const status = await request(live.port, `/api/v1/releases/app/operations/${operationId}`, { headers });

@@ -360,6 +360,13 @@ export interface McpActionPolicy {
 }
 
 export interface BotRuntimeConfig {
+  /** Opt in individual accounts on this node. No flag grants access to a connector. */
+  readonly privateChat?: {
+    readonly accountIds: readonly string[];
+    readonly records: boolean;
+    readonly approval?: boolean;
+    readonly detachedGitlab?: boolean;
+  };
   /** Local rollouts only. No setting disables the authorization fence. */
   readonly p2?: {
     readonly dynamic?: boolean;
@@ -874,6 +881,15 @@ export function normalizeStaticModelEntries(models: readonly BotModelConfigEntry
 export function validateBotRuntimeConfig(config: BotRuntimeConfig): BotRuntimeConfig {
   if (!config || typeof config !== "object") {
     throw new BotError("protocol/args-invalid", "BotRuntimeConfig must be an object");
+  }
+  const chat = config.privateChat;
+  if (chat !== undefined && (!chat || !platformExact(chat, {
+    records: value => typeof value === "boolean",
+    accountIds: ids => Array.isArray(ids) && ids.every(isPlatformAccountId) && new Set(ids).size === ids.length,
+    ...(chat.approval !== undefined ? { approval: value => typeof value === "boolean" } : {}),
+    ...(chat.detachedGitlab !== undefined ? { detachedGitlab: value => typeof value === "boolean" } : {}),
+  }) || (chat.approval && !chat.records) || (chat.detachedGitlab && !chat.approval))) {
+    throw new BotError("protocol/args-invalid", "invalid privateChat rollout or missing prerequisite");
   }
   const rollout = config.p2;
   if (rollout?.mcp !== undefined) {

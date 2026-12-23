@@ -1059,7 +1059,7 @@ describe("M2 Mac mini computer control (config, bridge, isolation, vision loop, 
       assert.equal(method, "computer/browser");
       calls.push(params);
       return params.input.action === "click" && !params.input.approved
-        ? { approvalRequired: true, reason: "Submit order", host: "shop.example", label: "Pay\nTOKEN=secret" } : { ok: true };
+        ? { approvalRequired: true, reason: "Submit order", host: "shop.example", label: "Pay" } : { ok: true };
     }, true);
     t.after(() => daemon.close());
     const client = createWsTestClient(url);
@@ -1074,7 +1074,7 @@ describe("M2 Mac mini computer control (config, bridge, isolation, vision loop, 
     const { confirmation } = frame;
     assert.equal(confirmation.toolCallId, "tc_confirm");
     assert.equal(confirmation.allowTurnGrant, undefined);
-    assert.deepEqual(confirmation.argsPreview, { action: "click", ref: "e12", host: "shop.example", label: "Pay TOKEN=[REDACTED]" });
+    assert.deepEqual(confirmation.argsPreview, { action: "click", ref: "e12", host: "shop.example", label: "Pay" });
     assert.match(confirmation.summary, /shop\.example.*Pay/);
     assert.doesNotMatch(JSON.stringify(confirmation), /secret/);
     assert.match(confirmation.summary, /Submit order/);

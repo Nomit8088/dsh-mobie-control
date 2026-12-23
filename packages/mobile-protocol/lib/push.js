@@ -5,6 +5,7 @@ import { sha256, toHex, utf8 } from "./util.js";
 export const PUSH_CAPABILITY = 'push/v1';
 export const APP_EVENTS_CAPABILITY = 'app-events/v1';
 export const APP_EVENTS_CAPABILITY_HEADER = 'x-cetus-app-events';
+export const PRIVATE_APPROVAL_HEADER = 'x-cetus-private-approval';
 export const PLATFORM_PUSH_CAPABILITIES_VERSION_HEADER = 'x-platform-push-version';
 export const PLATFORM_PUSH_CAPABILITIES_VERSION = '2';
 export const PLATFORM_PUSH_CAPABILITIES_PATH = '/api/v1/trust/push';
@@ -75,7 +76,8 @@ export function parsePushCapabilities(value) {
             capabilities: unique(1, literal(PUSH_CAPABILITY)),
             providers: unique(PUSH_PROVIDERS.length, anyProvider) };
         const hasAppEvents = (a) => Array.isArray(a) && a.length === 1 && a[0] === APP_EVENTS_CAPABILITY;
-        if (!(platformExact(v, base) || platformExact(v, { ...base, appEvents: hasAppEvents })))
+        if (!(platformExact(v, base) || platformExact(v, { ...base, appEvents: hasAppEvents })
+            || platformExact(v, { ...base, appEvents: hasAppEvents, privateApproval: x => x === true })))
             return false;
         const cap = v;
         return cap.capabilities.length === 0 ? cap.providers.length === 0 : cap.providers.length >= 1;

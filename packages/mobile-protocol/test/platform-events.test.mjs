@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   APP_EVENTS_CAPABILITY,
   APP_EVENTS_CAPABILITY_HEADER,
+  PRIVATE_APPROVAL_HEADER,
   APP_EVENT_STREAM_PATH,
   APP_EVENT_STREAM_PROTOCOL,
   appEventTargetKey,
@@ -67,6 +68,12 @@ test('app-events constants and backward-compatible capability parsing', () => {
   assert.equal(APP_EVENT_STREAM_PROTOCOL, 'cetus.app-events.v1');
   assert.equal(APP_EVENTS_CAPABILITY, 'app-events/v1');
   assert.equal(APP_EVENTS_CAPABILITY_HEADER, 'x-cetus-app-events');
+  assert.equal(PRIVATE_APPROVAL_HEADER, 'x-cetus-private-approval');
+  const privateCaps = { schemaVersion: 1, capabilities: [], providers: [], privateApproval: true };
+  assert.equal(parsePushCapabilities(privateCaps), null);
+  const accepted = { ...privateCaps, appEvents: ['app-events/v1'] };
+  assert.deepEqual(parsePushCapabilities(accepted), accepted);
+  assert.equal(parsePushCapabilities({ ...accepted, privateApproval: false }), null);
 
   // Legacy shapes stay 100% valid
   assert.deepEqual(parsePushCapabilities({ schemaVersion: 1, capabilities: [], providers: [] }), {
@@ -107,6 +114,9 @@ test('app-events client frames strictly validate auth/state/pong and reject extr
     clientState: 'foreground',
   };
   assert.deepEqual(parseAppEventClientFrame(auth), auth);
+  assert.deepEqual(parseAppEventClientFrame({ ...auth, privateApproval: true }), { ...auth, privateApproval: true });
+  assert.equal(parseAppEventClientFrame({ ...auth, privateApproval: 1 }), null);
+  assert.equal(parseAppEventClientFrame({ t: 'event/state', clientState: 'background', privateApproval: true }), null);
   assert.equal(parseAppEventClientFrame({ ...auth, extra: 'leak' }), null);
   assert.equal(parseAppEventClientFrame({ ...auth, afterSeq: -1 }), null);
   assert.equal(parseAppEventClientFrame({ ...auth, loginToken: 'short' }), null);

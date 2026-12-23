@@ -93,7 +93,19 @@ export declare class CoordLedger {
     onChange?: (row: CoordRow, lastSeq: number) => void;
     constructor(db: DatabaseSync);
     atomic<T>(write: () => T): T;
-    beginErase(bot: string, account: string, thread: string): void;
+    beginErase(bot: string, account: string, thread: string, intent?: {
+        mode: 'clear' | 'delete';
+        store: string;
+        beforeHash: string;
+    }): void;
+    pendingErasures(): Array<{
+        botId: string;
+        accountId: string;
+        threadId: string;
+        mode: "clear" | "delete" | null;
+        store: string | null;
+        beforeHash: string | null;
+    }>;
     cancelErase(bot: string, account: string, thread: string): void;
     erasing(bot: string, account: string, thread: string): boolean;
     purge(bot: string | null, account: string, thread?: string): void;

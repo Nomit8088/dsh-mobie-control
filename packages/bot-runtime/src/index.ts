@@ -65,6 +65,7 @@ import { BotWssServer } from "./transport.ts";
 import { BotSpaceRuntime, type SpaceKnowledgePort } from "./space-runtime.ts";
 import { BotKnowledgeService, validateKnowledgeConfig, type BotKnowledgeServiceOptions } from "./knowledge-service.ts";
 import { BotAppConnections } from "./app-connections.ts";
+import { PrivateGitlab } from "./private-gitlab.ts";
 import { appConnectorAccessForSession } from "./app-connector-access.ts";
 import type { BotAppConnector } from "./app-connection-store.ts";
 import type { ConnectorNetworkOptions } from "./connector-http.ts";
@@ -325,6 +326,9 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     ? new BotAppConnections(config, ledger.appConnections, ledger.skills, skillsConfig.maxPrivatePerAccount,
       options.connectorEncryptionKey, options.connectorNetwork)
     : undefined;
+  const privateGitlab = config.privateChat?.detachedGitlab && appConnections?.configured("gitlab") && options.connectorEncryptionKey
+    ? new PrivateGitlab(appConnections, new Uint8Array(hkdfSync("sha256", options.connectorEncryptionKey,
+      "cetus-private-approval", "gitlab-comment/v1", 32))) : undefined;
   const appKinds = ["gitlab", "cteam", "obsidian"] as const;
   const configuredAppConnectors = new Set<string>(appKinds.filter(kind => appConnections?.configured(kind)));
   const isAppConnector = (id: string): id is BotAppConnector => appKinds.some(kind => kind === id);
@@ -540,6 +544,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     computerBridge: computerBridge ?? undefined,
     skillManager: skills,
     appConnections,
+    privateGitlab,
     dshDispatch,
     listEnvironments: (session, filter, signal) => {
       if (!platformSyncRef) throw new BotError("capability/unavailable");
@@ -598,6 +603,8 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
   }
 
   const server = new BotWssServer({
+    privateGitlab,
+    privateChat: config.privateChat,
     admission,
     google,
     cli,

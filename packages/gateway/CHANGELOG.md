@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- CET-054、CET-056 为独立待办增加[事件流能力协商](../../docs/shared/platform.md#独立审批事件)。鉴权、在线推送、重放及撤销按订阅端能力隔离，不向旧推送通道发送此类待办。
+
 - 多端消息通知与实时送达（CET-19 / CET-20）：
   - 新增 `GET /api/v1/app/events` 统一轻量事件流（`app-events/v1`，禁 URL query 令牌、首帧 `event/auth`、`afterSeq` 游标补拉、500 条 / 15 分钟窗口、撤权即时 `4403` 断流）与 Bot 群聊推送端点（`/api/v1/bot-nodes/group-push/events`、`/api/v1/app/bot-group-push/{preferences,status}`、`bge_/bgd_/bgs_` 及群 `resolve` 坐标）。
   - 扩展账号级 Webhook 通知桥支持 Bot 独立筛选（`includeBots` / `botKinds`）与个人群/多人协作群（`includeGroups` / `groupKinds`）：`platform_push_webhooks` 加性新增 4 个可空列（旧库 `NULL` 沿用兼容规则，`toView` 省略未显式设置字段），加性建表 `platform_bot_group_webhook_deliveries`；全部 6 通道严守零正文脱敏（个人群固定「个人群聊」、协作群排除发送者并逐一复核 `active` 成员资格、退群/解散/撤销即时作废）；共用每通道 20 次/分钟预算，`whenOfflineOnly` 叠加 `appEvents.hasOnlineAppStream`。

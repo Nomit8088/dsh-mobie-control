@@ -29,6 +29,7 @@ import { BotWssServer } from "./transport.js";
 import { BotSpaceRuntime } from "./space-runtime.js";
 import { BotKnowledgeService, validateKnowledgeConfig } from "./knowledge-service.js";
 import { BotAppConnections } from "./app-connections.js";
+import { PrivateGitlab } from "./private-gitlab.js";
 import { appConnectorAccessForSession } from "./app-connector-access.js";
 export * from "./types.js";
 export * from "./ee-guard.js";
@@ -166,6 +167,8 @@ export function createBotRuntimeServer(options) {
     const appConnections = options.connectorEncryptionKey
         ? new BotAppConnections(config, ledger.appConnections, ledger.skills, skillsConfig.maxPrivatePerAccount, options.connectorEncryptionKey, options.connectorNetwork)
         : undefined;
+    const privateGitlab = config.privateChat?.detachedGitlab && appConnections?.configured("gitlab") && options.connectorEncryptionKey
+        ? new PrivateGitlab(appConnections, new Uint8Array(hkdfSync("sha256", options.connectorEncryptionKey, "cetus-private-approval", "gitlab-comment/v1", 32))) : undefined;
     const appKinds = ["gitlab", "cteam", "obsidian"];
     const configuredAppConnectors = new Set(appKinds.filter(kind => appConnections?.configured(kind)));
     const isAppConnector = (id) => appKinds.some(kind => kind === id);
@@ -369,6 +372,7 @@ export function createBotRuntimeServer(options) {
         computerBridge: computerBridge ?? undefined,
         skillManager: skills,
         appConnections,
+        privateGitlab,
         dshDispatch,
         listEnvironments: (session, filter, signal) => {
             if (!platformSyncRef)
@@ -428,6 +432,8 @@ export function createBotRuntimeServer(options) {
         connectorStatusRegistry.registerProvider(provider);
     }
     const server = new BotWssServer({
+        privateGitlab,
+        privateChat: config.privateChat,
         admission,
         google,
         cli,

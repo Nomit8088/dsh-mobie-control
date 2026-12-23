@@ -114,7 +114,7 @@ test("T09/T31 聊天发送回调只截获纯文本追问，加载授权时保留
 });
 
 test("T09/T13 只有已协商且无空间路由的新连接首次加载主机授权，切换话题或重新授权后旧回调失效", () => {
-  const body = screen.slice(screen.indexOf("const canManageDsh ="), screen.indexOf("const visibleConfirmations ="));
+  const body = screen.slice(screen.indexOf("const canManageDsh ="), screen.indexOf("const eligibleConfirmations ="));
   const context = { threadId: "origin" }, requests = [];
   const active = { context, connectionState: "connected", tasks: createEmptyBotTasksState(), messages: [], pendingConfirmations: [] };
   const spacesSnapshot = { items: [], turnRoutes: {}, threadRoutes: {} };
@@ -123,7 +123,7 @@ test("T09/T13 只有已协商且无空间路由的新连接首次加载主机授
     botStore: { getSnapshot: () => ({ active }), spaces: { sendTarget: noop }, coordCenter: { getSnapshot: () => null },
       isCurrentDshConnection: () => true, supportsCoordTopics: () => !!active.dshAccess?.hosts.size,
       dshConnection: async (_, request) => requests.push(request) },
-    appForeground: true, active, spacesSnapshot, detailsOpen: false, taskCenterRequested: false, revoked: false,
+    appForeground: true, active, spacesSnapshot, detailsOpen: false, taskCenterRequested: false, revoked: false, PRIVATE_CHAT_V2: false,
     noSubscription: noop, nodeId: "n", botId: "b", platformAccount: null, setTaskCenterOpen: noop,
   });
   assert.equal(gate().coordTopics, false);

@@ -27,6 +27,7 @@ import {
   BOT_CAP_OBSIDIAN_CONNECTION,
   BOT_CAP_ROUTE_OPTIONS,
   BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH,
+  BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE,
   BOT_CAP_MODEL_OPTIONS,
   BOT_CAP_REASONING,
   BOT_CAP_RECENT_HISTORY,
@@ -370,6 +371,12 @@ export class BotAdmissionController {
 
   routeOptionsEnabled(): boolean {
     return this.#config.dshDispatch?.enabled === true && this.#config.dshDispatch.executionTargets === true;
+  }
+
+  privateChatEnabled(accountId: string, cap: typeof BOT_CAP_PRIVATE_RECORDS | typeof BOT_CAP_PRIVATE_APPROVAL): boolean {
+    const chat = this.#config.privateChat;
+    return chat?.records === true && chat.accountIds.includes(accountId)
+      && (cap === BOT_CAP_PRIVATE_RECORDS || chat.approval === true);
   }
 
   /** True only when node config explicitly opts into `dshDispatch.personalQueue` (for Bridges with `personalBot` enabled). */
@@ -1243,12 +1250,15 @@ export class BotAdmissionController {
     if (!checked.ok || checked.kind !== "personal") return null;
     const scope = this.buildActorScope(identity, checked.localBot, checked.botPolicy, checked.accountPolicy);
     if (!scope.allowedModels.length) return null;
+    // The personal socket can also host a group speaker. Its private approvals never travel with that speaker.
+    const { privateRecords, privateApproval, ...groupContext } = anchor.context;
     return {
       nodeId: anchor.nodeId, botId, accountId: anchor.accountId, registrationId: anchor.registrationId, deviceId: anchor.deviceId,
       loginSessionId: anchor.loginSessionId, deviceKeyFingerprint: anchor.deviceKeyFingerprint, leaseId: anchor.leaseId,
       bindingId: anchor.bindingId, authEpoch: subject.authEpoch, leaseExpiresAt: anchor.leaseExpiresAt,
       loginAbsoluteExpiresAt: anchor.loginAbsoluteExpiresAt, scope,
-      context: { ...anchor.context, botId, threadId: scope.threadId, authEpoch: subject.authEpoch,
+      context: { ...groupContext, botId, threadId: scope.threadId, authEpoch: subject.authEpoch,
+        negotiatedCaps: groupContext.negotiatedCaps.filter(cap => cap !== BOT_CAP_PRIVATE_RECORDS && cap !== BOT_CAP_PRIVATE_APPROVAL && cap !== BOT_CAP_PRIVATE_LEGACY_LIVE),
         capabilityPacks: scope.capabilityPacks, modelCatalog: scope.allowedModels, selectedModel: scope.defaultModel ?? null,
         activeTurn: null, pendingConfirmations: [] },
     };
@@ -1707,6 +1717,12 @@ export class BotNodeHandshakeSession {
       && admission.accountPolicy.spaces !== undefined;
     const negotiatedCaps = this.#offeredCaps.filter(cap => {
       if (admission.kind === "shared") return cap === BOT_CAP_CORE || cap === BOT_CAP_GROUPS || cap === BOT_CAP_MULTI_USER_GROUPS;
+      if (cap === BOT_CAP_PRIVATE_RECORDS || cap === BOT_CAP_PRIVATE_APPROVAL || cap === BOT_CAP_PRIVATE_LEGACY_LIVE) {
+        return !lease.groupScope && lease.botId !== BOT_SHARED_GROUP_ANCHOR && !scope.threadId.startsWith("group:")
+          && this.#offeredCaps.includes(BOT_CAP_THREADS) && this.#offeredCaps.includes(BOT_CAP_PRIVATE_RECORDS)
+          && (cap !== BOT_CAP_PRIVATE_LEGACY_LIVE || this.#offeredCaps.includes(BOT_CAP_PRIVATE_APPROVAL))
+          && this.#controller.privateChatEnabled(lease.accountId, cap === BOT_CAP_PRIVATE_LEGACY_LIVE ? BOT_CAP_PRIVATE_APPROVAL : cap);
+      }
       if (cap === BOT_CAP_SPACES) return spacesOffered;
       if (cap === BOT_CAP_KNOWLEDGE) return spacesOffered && this.#controller.knowledgeEnabled() && scope.permissions.connectors;
       if (cap === BOT_CAP_MULTI_USER_GROUPS) return false;
@@ -1832,6 +1848,8 @@ export class BotNodeHandshakeSession {
       ...(negotiatedCaps.includes(BOT_CAP_SPACES) && negotiatedCaps.includes(BOT_CAP_KNOWLEDGE) ? { knowledge: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_COMPUTER) && computerContext ? { computer: computerContext } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_TURN_STATUS) ? { turnStatus: true as const } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_PRIVATE_RECORDS) ? { privateRecords: true as const } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_PRIVATE_APPROVAL) ? { privateApproval: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_RECENT_HISTORY) ? { recentHistory: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_TURN_SOURCES) ? { turnSources: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_MEMORY)

@@ -1,0 +1,182 @@
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import { BotError } from "@dsh-mobile/protocol";
+import { gitlabWriteToolInputSchema } from "./gitlab-api.js";
+import { digestApproval } from "./pending-action.js";
+function subject(actor) {
+    const { account, node, botGrant } = actor.authEpoch;
+    // Registration is checked by the deciding session. A second authorized device can claim the same card.
+    return Buffer.from(JSON.stringify(["cetus-gitlab-comment-v1", actor.nodeId, actor.accountId, actor.botId, account, node, botGrant]));
+}
+function summary({ instanceId, target }) {
+    const visibility = { private: "私有", internal: "内部", public: "公开" }[target.visibility];
+    const access = target.confidential ? "保密议题" : target.issues === "private" ? "仅项目成员可见的议题" : "普通议题";
+    return {
+        target: `GitLab ${instanceId.slice(0, 8)} · ${target.path} #${target.iid}`,
+        impact: `以用户 #${target.authorId} 的身份向${visibility}项目的${access}添加一条评论`,
+        risk: "评论对可查看该议题的人可见，可能触发邮件、提及或订阅通知。",
+    };
+}
+export class PrivateGitlab {
+    connections;
+    #key;
+    constructor(connections, key) {
+        this.connections = connections;
+        if (key?.byteLength !== 32)
+            throw new Error("GitLab approvals require a 32-byte encryption key");
+        this.#key = Buffer.from(key);
+    }
+    #seal(actor, data) {
+        const iv = randomBytes(12);
+        const cipher = createCipheriv("aes-256-gcm", this.#key, iv);
+        cipher.setAAD(subject(actor));
+        const encrypted = Buffer.concat([cipher.update(JSON.stringify(data), "utf8"), cipher.final()]);
+        return Buffer.concat([iv, cipher.getAuthTag(), encrypted]).toString("base64url");
+    }
+    #open(actor, sealed, binding) {
+        try {
+            if (!actor.negotiated?.includes("gitlab") || !sealed || sealed.length > 64 * 1024)
+                throw new Error();
+            const bytes = Buffer.from(sealed, "base64url");
+            if (bytes.length <= 28 || bytes.toString("base64url") !== sealed)
+                throw new Error();
+            const decipher = createDecipheriv("aes-256-gcm", this.#key, bytes.subarray(0, 12));
+            decipher.setAAD(subject(actor));
+            decipher.setAuthTag(bytes.subarray(12, 28));
+            const plaintext = Buffer.concat([decipher.update(bytes.subarray(28)), decipher.final()]);
+            try {
+                const item = JSON.parse(plaintext.toString("utf8"));
+                if (binding && (item.threadId !== binding.threadId || item.confirmId !== binding.confirmId))
+                    throw new Error();
+                if (!this.canSeeInstance(actor, item.instanceId, item.revision))
+                    throw new Error();
+                return item;
+            }
+            finally {
+                plaintext.fill(0);
+            }
+        }
+        catch {
+            throw new BotError("permission/denied");
+        }
+    }
+    canSeeInstance(actor, instanceId, revision) {
+        if (!actor.negotiated?.includes("gitlab"))
+            return false;
+        try {
+            const current = this.connections.listGitlabForTools(actor);
+            return revision === current.revision && current.instances.some(entry => entry.instanceId === instanceId);
+        }
+        catch {
+            return false;
+        }
+    }
+    canSee(actor, sealed, binding) {
+        try {
+            this.#open(actor, sealed, binding);
+            return true;
+        }
+        catch {
+            return false;
+        }
+    }
+    #authorized(ctx, sealed) {
+        ctx.signal.throwIfAborted();
+        ctx.assertAccess();
+        const item = this.#open(ctx.actor, sealed, ctx);
+        if (item.turnId !== ctx.turnId || item.argsDigest !== ctx.argsDigest ||
+            (item.kind === "preview" && digestApproval({ request: item.action }) !== item.argsDigest))
+            throw new BotError("confirm/mismatch");
+        return item;
+    }
+    async prepare(ctx, args) {
+        try {
+            const parsed = gitlabWriteToolInputSchema.safeParse(args);
+            if (!ctx.actor.negotiated?.includes("gitlab") || !parsed.success || parsed.data.request.action !== "comment_issue" ||
+                digestApproval(parsed.data) !== ctx.argsDigest)
+                return;
+            const action = parsed.data.request;
+            // GitLab removes CR and trailing whitespace. Never detach an input we cannot read back verbatim.
+            if (action.body.includes("\r") || action.body.trimEnd() !== action.body)
+                return;
+            const { actor, threadId, turnId, confirmId, argsDigest, signal, assertAccess } = ctx;
+            assertAccess();
+            const { instances, revision } = this.connections.listGitlabForTools(actor);
+            const instanceId = action.instanceId ?? (instances.length === 1 ? instances[0].instanceId : undefined);
+            if (!instanceId)
+                return;
+            const target = await this.connections.gitlabComments(actor, instanceId, revision, signal, assertAccess).snapshot(action);
+            const frozen = { threadId, turnId, confirmId, argsDigest, instanceId, revision, target };
+            const sealed = this.#seal(actor, { ...frozen, kind: "preview", action });
+            return { sealed, instanceId, connectorRevision: revision, ...summary(frozen) };
+        }
+        catch {
+            // Only before retirement may an unsupported or unverifiable call stay on the serial path.
+            return;
+        }
+    }
+    details(ctx, sealed) {
+        const item = this.#authorized(ctx, sealed);
+        const { target, impact, risk } = summary(item);
+        return [
+            { label: "对象", value: target }, { label: "影响", value: impact }, { label: "风险", value: risk },
+            item.kind === "preview" ? { label: "评论全文", value: item.action.body } : { label: "评论编号", value: String(item.noteId) },
+        ];
+    }
+    async executeOnce(ctx, sealed, onStart, onEvidence) {
+        let started = false;
+        let responded = false;
+        try {
+            const item = this.#authorized(ctx, sealed);
+            if (item.kind !== "preview")
+                return "not_executed";
+            const { action, kind: _kind, ...frozen } = item;
+            const { actor, signal, assertAccess } = ctx;
+            // Only the response of this single POST can outlive the card. Snapshot, dial and
+            // the separate inspect() request all need the original card and message.
+            const assertReceiptAccess = ctx.assertReceiptAccess ?? assertAccess;
+            const api = this.connections.gitlabComments(actor, item.instanceId, item.revision, signal, () => started ? assertReceiptAccess() : assertAccess());
+            const current = await api.snapshot(action);
+            if (digestApproval(current) !== digestApproval(item.target))
+                return "not_executed";
+            const noteId = await api.post(current, action.body, () => {
+                signal.throwIfAborted();
+                assertAccess();
+                if (started)
+                    throw new BotError("confirm/already-consumed");
+                // Synchronous SQLite CAS. Never accept a pending Promise or negative result as a permit.
+                const permit = onStart();
+                if (permit !== undefined && permit !== true)
+                    throw new BotError("confirm/already-consumed");
+                started = true;
+            });
+            responded = true;
+            if (!started || typeof noteId !== "number" || !Number.isSafeInteger(noteId) || noteId <= 0)
+                return "unknown";
+            signal.throwIfAborted();
+            assertReceiptAccess();
+            if (!this.canSeeInstance(actor, item.instanceId, item.revision))
+                return "unknown";
+            const bodyDigest = createHash("sha256").update(action.body).digest("hex");
+            const receipt = this.#seal(actor, { ...frozen, kind: "receipt", noteId, bodyDigest });
+            onEvidence(receipt);
+            return this.inspect(ctx, receipt);
+        }
+        catch (error) {
+            if (!started)
+                return "not_executed";
+            return !responded && error instanceof BotError && error.code === "connector/auth-failed" ? "failed" : "unknown";
+        }
+    }
+    async inspect(ctx, receipt) {
+        try {
+            const item = this.#authorized(ctx, receipt);
+            if (item.kind !== "receipt")
+                return "unknown";
+            const api = this.connections.gitlabComments(ctx.actor, item.instanceId, item.revision, ctx.signal, ctx.assertAccess);
+            return await api.inspect(item.target, item.noteId, item.bodyDigest) ? "succeeded" : "unknown";
+        }
+        catch {
+            return "unknown";
+        }
+    }
+}

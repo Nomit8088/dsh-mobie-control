@@ -623,6 +623,7 @@ test("Gateway <-> App loopback: off-page delivery, 605s dedup, D6 replay aggrega
   prefs.markRead(botTargetKey(nodeId, botId), { at: now });
   stream.setNetworkState("offline");
   await waitFor(() => stream.getSnapshot().status === "idle", "disconnected offline");
+  aliceAccount.bumpConnection();
 
   // 2 ordinary messages
   for (const seq of [11, 12]) {
@@ -684,6 +685,25 @@ test("Gateway <-> App loopback: off-page delivery, 605s dedup, D6 replay aggrega
   assert.equal(prefs.getSnapshot().unread[botTargetKey(nodeId, botId)]?.count, 2);
   assert.equal(prefs.getSnapshot().unread[hostTargetKey(hostId)]?.count, 1);
   assert.equal(prefs.getSnapshot().unread[groupTargetKey(nodeId, "grp_personal_r", false)]?.count, 1);
+
+  // A15. Reconnect under a new transport generation, then deliver a detached card before a normal sentinel.
+  center.clearAll();
+  const id = makeBotPushEventId(nodeId, botId, "bot/confirm-request", "main:1", "cfm_private", sha256Hex);
+  const sentinel = makeBotPushEventId(nodeId, botId, "bot/turn-ended", "main:1", 13, sha256Hex);
+  for (const event of [
+    { eventId: id, kind: "bot/confirm-request", confirmId: "cfm_private", privateApproval: true, online: false },
+    { eventId: sentinel, kind: "bot/turn-ended" },
+  ]) {
+    assert.equal((await botNodeRequest(server.port, "POST", PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, {
+      nodeId, nodeKey, body: { schemaVersion: 1, action: "publish", requestId: `req_${randomBytes(8).toString("hex")}`,
+        botId, accountId: aliceAccountId, threadId: "main:1", ...event, policyRevision: botPolicyRev, occurredAt: now, expiresAt: now + 120_000 },
+    })).status, 200);
+  }
+  const privateEnabled = process.env.EXPO_PUBLIC_CETUS_PRIVATE_CHAT_V2 === "1";
+  await waitFor(() => prefs.getSnapshot().unread[botTargetKey(nodeId, botId)]?.count === (privateEnabled ? 4 : 3), "post-reconnect delivery");
+  const privateBanner = center.getSnapshot().banners.find(b => b.destination.confirmId === "cfm_private");
+  assert.equal(!!privateBanner, privateEnabled);
+  if (privateEnabled) assert.deepEqual(privateBanner.destination, { kind: "bot-confirm", nodeId, botId, threadId: "main:1", confirmId: "cfm_private" });
 
   // Scenario 4: Server-initiated revocation disconnect on logout stops stream and clears cursor
   assert.equal((await aliceAccount.logout()).ok, true);

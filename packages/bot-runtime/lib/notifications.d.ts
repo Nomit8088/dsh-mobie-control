@@ -47,6 +47,15 @@ export declare class BotNotificationPublisher {
         readonly eventId: string;
         readonly expiresAt: number;
     }, signal?: AbortSignal): Promise<void>;
+    /** Only acknowledge the SQLite outbox after the Gateway acknowledged this exact event. */
+    publishPrivateApprovalOnce(input: {
+        readonly botId: string;
+        readonly accountId: string;
+        readonly threadId: string;
+        readonly confirmId: string;
+        readonly occurredAt: number;
+        readonly expiresAt: number;
+    }, signal: AbortSignal): Promise<void>;
     notifyTurnEnded(input: {
         readonly botId: string;
         readonly accountId: string;

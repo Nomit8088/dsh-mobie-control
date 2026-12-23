@@ -568,3 +568,24 @@ export declare function probeGitLabConnection(params: {
     token: string;
     signal: AbortSignal;
 }): Promise<void>;
+export type GitLabIssueComment = Extract<BotGitLabWriteAction, {
+    action: "comment_issue";
+}>;
+export type GitLabSession = {
+    request: BotConnectorApiRequest;
+    token: string;
+    signal: AbortSignal;
+};
+export declare function gitlabIssueSnapshot(session: GitLabSession, action: GitLabIssueComment): Promise<{
+    projectId: number;
+    path: string;
+    visibility: string;
+    issues: string;
+    issueId: number;
+    iid: number;
+    confidential: boolean;
+    updatedAt: string;
+    authorId: number;
+}>;
+export type GitLabIssueTarget = Awaited<ReturnType<typeof gitlabIssueSnapshot>>;
+export declare function inspectGitlabIssueNote(session: GitLabSession, target: GitLabIssueTarget, noteId: number, bodyDigest: string): Promise<boolean>;

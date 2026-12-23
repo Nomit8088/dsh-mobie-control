@@ -161,6 +161,8 @@ export async function requestConnectorJson(options: {
   readonly network: ConnectorNetworkOptions;
   readonly input: ConnectorHttpInput;
   readonly signal: AbortSignal;
+  /** Consume a durable, single-use write permit only after DNS and the final access check. */
+  readonly beforeDial?: () => void;
 }): Promise<unknown> {
   const { baseUrl, kind, access, network, input } = options;
   const signal = AbortSignal.any([options.signal, AbortSignal.timeout(12_000)]);
@@ -184,6 +186,7 @@ export async function requestConnectorJson(options: {
     }
     if (!access().intranetAllowed && target.intranet) throw blocked();
     signal.throwIfAborted();
+    options.beforeDial?.();
     const dial = network.dial ?? (url.protocol === "https:" ? httpsRequest : httpRequest);
     response = await new Promise<IncomingMessage>((resolve, reject) => {
       const req = dial(url, {

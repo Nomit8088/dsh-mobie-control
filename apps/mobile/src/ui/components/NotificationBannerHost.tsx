@@ -212,7 +212,8 @@ export function NotificationBannerHost({
 
   const handlePress = () => {
     onPress?.(activeBanner);
-    dismissCurrent(activeBanner.id);
+    // A private approval is acknowledged by the destination's visibility callback.
+    if (activeBanner.kind !== "bot/confirm-request") dismissCurrent(activeBanner.id);
   };
 
   const handleDismiss = () => {

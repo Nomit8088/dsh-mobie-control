@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync } from "node:fs";
-import { createServer as createHttpServer } from "node:http";
+import { createServer as createHttpServer, request as httpRequest } from "node:http";
 import { connect as netConnect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,6 +16,11 @@ import {
   BOT_CAP_CHAT_FEATURES,
   BOT_CAP_CLI_CONNECTORS,
   BOT_CAP_CORE,
+  BOT_CAP_GITLAB_CONNECTION,
+  BOT_CAP_PRIVATE_APPROVAL,
+  BOT_CAP_PRIVATE_RECORDS,
+  BOT_CAP_PRIVATE_LEGACY_LIVE,
+  BOT_CAP_THREADS,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_GROUPS,
   BOT_CAP_GROUP_SENDER_NAME,
@@ -53,6 +58,7 @@ import {
   projectUserBotDescriptor,
   resolveEffectiveQuotas,
   signBotEnvelope,
+  validateBotRuntimeConfig,
 } from "../lib/index.js";
 import { botKid, botTrustState } from "./trust-helper.mjs";
 
@@ -196,7 +202,7 @@ function createSlowOrScriptedModel(handler) {
 
 function createE2eHarness(modelHandler, {
   personal = false, ownerAccountId, defaultQuotas, accountPermissions, botPatch, providers, realModels = false, platformSync, google, cli, mcp, defaultSearch, searchByBot,
-  moreBots = [], memory, browserToolsProvider, managedSpaceId, p2,
+  moreBots = [], memory, browserToolsProvider, managedSpaceId, p2, privateChat, connectorNetwork,
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "cetus-m1-e2e-"));
   const baseNow = Date.now();
@@ -389,6 +395,8 @@ function createE2eHarness(modelHandler, {
   const runtime = createBotRuntimeServer({
     config: {
       ...(p2 ? { p2 } : {}),
+      ...(privateChat ? { privateChat: { accountIds: [accountId], ...privateChat } } : {}),
+      ...(connectorNetwork ? { gitlab: { enabled: true } } : {}),
       nodeId,
       platformId,
       platformOrigin,
@@ -405,6 +413,7 @@ function createE2eHarness(modelHandler, {
     nodeKeyPair: nodeKey,
     getTime,
     platformSync,
+    ...(connectorNetwork ? { connectorEncryptionKey: randomBytes(32), connectorNetwork } : {}),
     google,
     cli,
     mcp,
@@ -463,6 +472,317 @@ function createE2eHarness(modelHandler, {
     },
   };
 }
+
+const privateCaps = [BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL];
+async function privateClient(t, url, fx, caps = privateCaps) {
+  const client = createWsTestClient(url);
+  t.after(() => client.close());
+  await client.waitOpen();
+  const accepted = await client.handshake(fx.makeAppClient(), caps);
+  assert.equal(accepted.t, "bot/accepted", JSON.stringify(accepted));
+  return Object.assign(client, { context: accepted.context });
+}
+
+function privateModel(handler) {
+  let calls = 0;
+  return (controller, options) => {
+    const call = handler(++calls, options);
+    controller.enqueue({ type: "stream-start", warnings: [] });
+    if (call) {
+      controller.enqueue({ type: "tool-call", toolCallId: `private_${calls}`, toolName: call.name,
+        input: JSON.stringify(call.args), providerExecuted: false });
+    } else {
+      controller.enqueue({ type: "text-start", id: "reply" });
+      controller.enqueue({ type: "text-delta", id: "reply", delta: "fixture answer" });
+      controller.enqueue({ type: "text-end", id: "reply" });
+    }
+    controller.enqueue({ type: "finish", finishReason: call ? "tool-calls" : "stop",
+      usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } });
+  };
+}
+
+function privateDecision(card, decision) {
+  const { confirmId, turnId, toolCallId, argsDigest, revision, source } = card;
+  return { schemaVersion: 1, threadId: source.threadId, confirmId, turnId, toolCallId, argsDigest,
+    expectedRevision: revision, operationId: `op_${b64urlEncode(randomBytes(16))}`, decision };
+}
+
+test("private rollout is fail-closed for unlisted accounts, malformed options and partial negotiation", async t => {
+  const fx = createE2eHarness(privateModel(() => {}), { privateChat: { accountIds: [], records: true, approval: true } });
+  t.after(() => fx.cleanup());
+  const { url } = await fx.runtime.start();
+  const denied = await privateClient(t, url, fx);
+  assert.equal(denied.context.privateRecords, undefined);
+  assert.equal(denied.context.privateApproval, undefined);
+  assert.equal((await denied.rpc("bot/private/records", { schemaVersion: 1, threadId: botMainThreadId(fx.botId, fx.accountId),
+    filter: "all" })).error.code, "capability/unavailable");
+  for (const patch of [{ records: false, approval: true }, { detachedGitlab: true }, { accountIds: ["invalid"] },
+    { accountIds: [fx.accountId, fx.accountId] }, { unknown: true }]) {
+    assert.throws(() => validateBotRuntimeConfig({ ...fx.runtime.config,
+      privateChat: { records: true, accountIds: [fx.accountId], ...patch } }), { code: "protocol/args-invalid" });
+  }
+});
+
+for (const origin of ["old", "records", "approval"]) test(`R6 ${origin} turn keeps its original confirmation route across clients`, async t => {
+  const fx = createE2eHarness(privateModel(call => call === 1 && { name: "bot_schedule_create",
+    args: { name: "daily", cron: "0 8 * * *", prompt: "Daily digest" } }), { privateChat: { records: true, approval: true } });
+  t.after(() => fx.cleanup());
+  const { url } = await fx.runtime.start();
+  const modern = origin === "approval";
+  const sender = await privateClient(t, url, fx, [...privateCaps.slice(0, modern ? 4 : origin === "records" ? 3 : 2), BOT_CAP_SCHEDULES]);
+  const threadId = botMainThreadId(fx.botId, fx.accountId);
+  assert.ok((await sender.rpc("bot/turn/send", { requestId: "mixed_turn", text: "Create a daily schedule" })).ok);
+  const { confirmation } = await sender.waitForFrame(f => f.t === "bot/confirm/request");
+  assert.equal(Object.hasOwn(confirmation, "legacyLive"), false);
+  const listener = await privateClient(t, url, fx, modern ? [BOT_CAP_CORE, BOT_CAP_THREADS] : [...privateCaps, BOT_CAP_PRIVATE_LEGACY_LIVE]);
+  const { turnId, confirmId, argsDigest, toolCallId } = confirmation;
+  const previous = await privateClient(t, url, fx, privateCaps);
+  assert.deepEqual(previous.context.pendingConfirmations, [confirmation]);
+  assert.deepEqual((await previous.rpc("bot/turn/subscribe", { threadId, turnId })).value.pendingConfirmations, [confirmation]);
+  const sub = await listener.rpc("bot/turn/subscribe", { threadId, turnId, afterSeq: 0 });
+  const replay = await listener.waitForFrame(f => f.t === "bot/confirm/request");
+  for (const item of [sub.value.pendingConfirmations[0], replay.confirmation, listener.context.pendingConfirmations[0]]) {
+    assert.deepEqual(item, modern ? confirmation : { ...confirmation, legacyLive: true });
+  }
+  const full = modern ? sender : listener;
+  const { cards } = (await full.rpc("bot/private/records", { schemaVersion: 1, threadId, filter: "pending" })).value;
+  assert.equal(cards.length, modern ? 1 : 0);
+  if (modern) {
+    const missing = t.mock.method(fx.runtime.ledger.privateRecords, "card", () => undefined);
+    const approve = await listener.rpc("bot/confirm/respond", { turnId, confirmId, argsDigest, toolCallId, decision: { approved: true } });
+    assert.equal(approve.error?.code, "confirm/not-found");
+    assert.equal((await sender.rpc("bot/private/decide", privateDecision(cards[0], { approved: true, grantScope: "once" }))).ok, false);
+    missing.mock.restore();
+  }
+  const reject = listener.rpc("bot/confirm/respond", { turnId, confirmId, argsDigest, toolCallId, decision: { approved: false } });
+  if (modern) {
+    const results = await Promise.all([reject, sender.rpc("bot/private/decide", privateDecision(cards[0], { approved: true, grantScope: "once" }))]);
+    // A losing private request can return the existing decision for reconciliation.
+    assert.equal(Number(results[0].ok) + Number(results[1].value?.card.decision === "approved"), 1);
+  } else assert.ok((await reject).ok);
+  const closed = await sender.waitForFrame(f => f.t === "bot/confirm/closed");
+  await sender.waitForFrame(f => f.t === "bot/turn/terminal");
+  if (!modern) assert.equal(closed.reason, "declined");
+  assert.equal((await sender.rpc("bot/schedule/list", {})).value.schedules.length, closed.reason === "approved" ? 1 : 0);
+});
+
+test("private records and live approvals respect negotiation, topic, card revision and the original waiter", async t => {
+  const fx = createE2eHarness(privateModel(call => call === 1 && { name: "bot_schedule_create",
+    args: { name: "daily", cron: "0 8 * * *", prompt: "Daily digest" } }),
+  { privateChat: { records: true, approval: true } });
+  t.after(() => fx.cleanup());
+  const { url } = await fx.runtime.start();
+  const full = await privateClient(t, url, fx, [...privateCaps, BOT_CAP_SCHEDULES]);
+  const old = await privateClient(t, url, fx, [BOT_CAP_CORE, BOT_CAP_THREADS]);
+  const reader = await privateClient(t, url, fx, [BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_PRIVATE_RECORDS]);
+  const topic = { schemaVersion: 1, threadId: botMainThreadId(fx.botId, fx.accountId) };
+  const pending = { ...topic, filter: "pending" };
+  assert.equal(full.context.privateApproval, true);
+  assert.equal(reader.context.privateApproval, undefined);
+  assert.equal((await old.rpc("bot/private/records", { ...topic, filter: "all" })).error.code, "capability/unavailable");
+  assert.equal((await reader.rpc("bot/private/records", pending)).error.code, "capability/unavailable");
+  const other = (await full.rpc("bot/thread/create", { title: "another" })).value.thread.threadId;
+  const turn = await full.rpc("bot/turn/send", { requestId: "live_schedule", text: "Create a daily schedule" });
+  assert.ok(turn.ok, JSON.stringify(turn));
+  const original = await full.waitForFrame(f => f.t === "bot/confirm/request");
+  const list = await full.rpc("bot/private/records", pending);
+  assert.equal(list.value?.cards.length, 1, JSON.stringify(list));
+  const [card] = list.value.cards;
+  assert.equal(card.mode, "live");
+  assert.equal(card.confirmId, original.confirmation.confirmId);
+  const key = { ...topic, confirmId: card.confirmId };
+  assert.equal((await full.rpc("bot/private/card", { ...key, threadId: other })).ok, false);
+  const readOnly = (await reader.rpc("bot/private/records", { ...topic, filter: "all" })).value;
+  assert.deepEqual(readOnly.cards, []);
+  assert.equal(readOnly.operations[0]?.steps[0]?.toolCallId, card.toolCallId);
+  assert.ok(!JSON.stringify(readOnly).includes(card.confirmId));
+  assert.equal((await reader.rpc("bot/private/card", key)).error.code, "capability/unavailable");
+  assert.equal((await full.rpc("bot/turn/cancel", { threadId: other, turnId: card.turnId })).ok, false);
+  assert.equal((await full.rpc("bot/turn/cancel", { turnId: card.turnId })).ok, false);
+  const args = privateDecision(card, { approved: false });
+  assert.equal((await full.rpc("bot/private/decide", { ...args, expectedRevision: card.revision + 1 })).error.code, "private/stale");
+  const answer = await full.rpc("bot/private/decide", args);
+  assert.equal(answer.value?.card.decision, "declined", JSON.stringify(answer));
+  await full.waitForFrame(f => f.t === "bot/turn/terminal" && f.turnId === card.turnId);
+  assert.equal((await full.rpc("bot/turn/cancel", { threadId: topic.threadId, turnId: card.turnId })).ok, false);
+  assert.deepEqual((await full.rpc("bot/private/records", pending)).value.cards, []);
+  assert.equal((await full.rpc("bot/schedule/list", {})).value.schedules.length, 0);
+  assert.ok(!old.drainQueued().some(f => f.t === "bot/private/changed"));
+  assert.ok(!reader.drainQueued().some(f => f.t === "bot/private/changed" && f.kind === "card"));
+});
+
+test("private retryRead consumes one failed public search, never replays the prompt or invokes the model", async t => {
+  let modelCalls = 0;
+  const queries = [];
+  const fx = createE2eHarness(privateModel(call => {
+    modelCalls++;
+    if (call === 1) return { name: "bot_web_search", args: { query: "Quartz report" } };
+  }), { privateChat: { records: true }, defaultSearch: { backend: async ({ query }) => {
+    queries.push(query);
+    if (queries.length === 1) throw new Error("unavailable");
+    return [{ title: "Quartz", url: "https://example.com/report", snippet: "Recovered" }];
+  } } });
+  t.after(() => fx.cleanup());
+  const { url } = await fx.runtime.start();
+  const client = await privateClient(t, url, fx, [...privateCaps, BOT_CAP_SEARCH]);
+  assert.equal(client.context.privateApproval, undefined);
+  await runTurn(client, "first_read");
+  const topic = { schemaVersion: 1, threadId: botMainThreadId(fx.botId, fx.accountId) };
+  const list = await client.rpc("bot/private/records", { ...topic, filter: "all" });
+  assert.equal(list.value?.operations.length, 1, JSON.stringify(list));
+  const [op] = list.value.operations;
+  const [step] = op.steps;
+  assert.equal(step.retryable, true, JSON.stringify(op));
+  const retry = { ...topic, requestId: "second_read", expectedRevision: step.revision, operationId: op.operationId,
+    toolCallId: step.toolCallId };
+  assert.equal((await client.rpc("bot/private/retryRead", { ...retry, expectedRevision: step.revision + 1 })).error.code, "private/stale");
+  const result = await client.rpc("bot/private/retryRead", retry);
+  assert.ok(result.ok, JSON.stringify(result));
+  const completed = await client.waitForFrame(f => f.t === "bot/turn/terminal" && f.turnId === result.value.turnId);
+  assert.equal(completed.status, "completed", JSON.stringify(completed));
+  assert.match(completed.text, /Recovered/);
+  assert.deepEqual((await client.rpc("bot/private/retryRead", retry)).value, result.value);
+  assert.equal((await client.rpc("bot/private/retryRead", { ...retry, requestId: "third_read" })).error.code, "private/stale");
+  assert.equal(modelCalls, 2);
+  assert.deepEqual(queries, ["Quartz report", "Quartz report"]);
+});
+
+test("private detached GitLab approvals release the turn, converge across devices and never repeat a write", async t => {
+  const posts = [];
+  const pushes = [];
+  let readBack = false;
+  const body = "This exact comment belongs only in the details.";
+  const server = await startTestHttpServer((req, res) => {
+    const respond = data => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify(data)); };
+    if (req.url === "/api/v4/user") return respond({ id: 2, username: "fixture", state: "active" });
+    if (req.url === "/api/v4/projects/9") return respond({ id: 9, path_with_namespace: "fixture/project", archived: false,
+      visibility: "private", issues_access_level: "enabled" });
+    if (req.url === "/api/v4/projects/9/issues/4") return respond({ id: 42, project_id: 9, iid: 4,
+      confidential: false, updated_at: "2026-12-01T09:00:00Z" });
+    if (req.url === "/api/v4/projects/9/issues/4/notes" && req.method === "POST") {
+      const chunks = [];
+      req.on("data", bytes => chunks.push(bytes));
+      req.on("end", () => { posts.push(JSON.parse(Buffer.concat(chunks).toString())); respond({ id: 88 }); });
+      return;
+    }
+    if (readBack && req.url === "/api/v4/projects/9/issues/4/notes/88") return respond({ id: 88, project_id: 9,
+      noteable_type: "Issue", noteable_id: 42, noteable_iid: 4, system: false, internal: false, author: { id: 2 }, body });
+    res.writeHead(503); res.end();
+  });
+  t.after(() => server.close());
+  const fx = createE2eHarness(privateModel(call => (call <= 3 || call === 7) && { name: "bot_gitlab_write",
+    args: { request: { action: "comment_issue", projectId: 9, iid: 4, body } } }), {
+    privateChat: { records: true, approval: true, detachedGitlab: true },
+    platformSync: { enabled: true, autoStart: false },
+    connectorNetwork: {
+      resolve: async () => [{ address: "93.184.216.34", family: 4 }],
+      dial: (url, opts, cb) => httpRequest({ hostname: "127.0.0.1", port: server.port, path: url.pathname,
+        method: opts.method, headers: opts.headers, signal: opts.signal }, cb),
+    },
+  });
+  t.after(() => fx.cleanup());
+  t.mock.method(fx.runtime.platformSync, "publishPushEvent", async req => {
+    pushes.push(req);
+    if (pushes.length === 1) throw new Error("simulated missing acknowledgement");
+    return { schemaVersion: 1, eventId: req.eventId, state: req.action === "publish" ? "recorded" : "revoked" };
+  });
+  const { url } = await fx.runtime.start();
+  const caps = [...privateCaps, BOT_CAP_GITLAB_CONNECTION];
+  const first = await privateClient(t, url, fx, caps);
+  const connected = await first.rpc("bot/gitlab/connection", { action: "connect",
+    baseUrl: "https://gitlab.example.com", accessToken: "local-fixture-token" });
+  assert.ok(connected.ok, JSON.stringify(connected));
+  const second = await privateClient(t, url, fx, caps);
+  const topic = { schemaVersion: 1, threadId: botMainThreadId(fx.botId, fx.accountId) };
+  const pending = { ...topic, filter: "pending" };
+  for (const requestId of ["first_comment", "another_comment"]) {
+    const sent = await first.rpc("bot/turn/send", { requestId, text: "Post the issue comment" });
+    assert.ok(sent.ok, JSON.stringify(sent));
+    const frame = await first.waitForFrame(f => f.turnId === sent.value.turnId && ["bot/turn/terminal", "bot/confirm/request"].includes(f.t));
+    assert.equal(frame.status, "completed", JSON.stringify(frame));
+    assert.equal(frame.pushEventId, undefined);
+    const notice = await second.waitForFrame(f => f.t === "bot/private/changed" && f.pushEventId);
+    assert.equal(pushes.at(-1)?.privateApproval, true);
+    assert.equal(pushes.at(-1)?.eventId, notice.pushEventId);
+    assert.equal(pushes.at(-1)?.confirmId, notice.id);
+  }
+  assert.equal(posts.length, 0);
+  assert.equal(pushes.length, 2);
+  assert.equal(fx.runtime.ledger.privateRecords.outbox().filter(row => row.kind === "request").length, 1);
+  fx.advanceNow(5001);
+  for (let i = 0; i < 30 && pushes.length < 3; i++) await sleep(20);
+  assert.equal(pushes[2]?.eventId, pushes[0].eventId);
+  assert.equal(pushes[2]?.occurredAt, pushes[0].occurredAt);
+  assert.equal(fx.runtime.ledger.privateRecords.outbox().filter(row => row.kind === "request").length, 0);
+  assert.equal(posts.length, 0);
+  const other = (await first.rpc("bot/thread/create", { title: "Separate issue" })).value.thread.threadId;
+  const third = await first.rpc("bot/turn/send", { threadId: other, requestId: "third_comment", text: "Post another comment" });
+  assert.ok(third.ok, JSON.stringify(third));
+  await first.waitForFrame(f => f.t === "bot/turn/terminal" && f.turnId === third.value.turnId && f.status === "completed");
+  const thirdPage = await first.rpc("bot/private/records", { ...pending, threadId: other });
+  assert.equal(thirdPage.value?.cards.length, 1, JSON.stringify(thirdPage));
+  const [thirdCard] = thirdPage.value.cards;
+  const reject = privateDecision(thirdCard, { approved: false });
+  assert.equal((await first.rpc("bot/private/decide", { ...reject, threadId: topic.threadId })).ok, false);
+  for (const id of ["follow_up", "follow_up_again", "last_follow_up"]) await runTurn(first, id);
+  const declined = await second.rpc("bot/private/decide", reject);
+  assert.equal(declined.value?.card.decision, "declined", JSON.stringify(declined));
+  const tooLate = await first.rpc("bot/private/decide", privateDecision(thirdCard, { approved: true, grantScope: "once" }));
+  assert.equal(tooLate.value?.card.decision, "declined", JSON.stringify(tooLate));
+  assert.equal(posts.length, 0);
+  const old = await privateClient(t, url, fx, [BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_GITLAB_CONNECTION]);
+  assert.equal(old.context.pendingConfirmations?.length ?? 0, 0);
+  const page = await first.rpc("bot/private/records", { ...pending, limit: 1 });
+  assert.ok(page.value?.nextCursor, JSON.stringify(page));
+  const { nextCursor: cursor, cards: [card] } = page.value;
+  assert.equal(card.mode, "detached");
+  assert.equal((await second.rpc("bot/private/records", { ...pending, cursor })).error.code, "private/stale");
+  const another = (await first.rpc("bot/private/records", { ...pending, cursor })).value.cards[0];
+  assert.notEqual(card.confirmId, another.confirmId);
+  assert.ok(!JSON.stringify([page, pushes]).includes(body));
+  const key = { ...topic, confirmId: card.confirmId };
+  const details = await second.rpc("bot/private/card", key);
+  assert.equal(details.value?.complete, true, JSON.stringify(details));
+  assert.ok(details.value.details.some(item => item.value === body));
+  const decide = privateDecision(card, { approved: true, grantScope: "once" });
+  const { turnId, toolCallId, argsDigest, confirmId } = decide;
+  assert.equal((await old.rpc("bot/confirm/respond", { turnId, toolCallId, argsDigest, confirmId, decision: { approved: true } })).ok, false);
+  const lookup = { ...topic, namespace: "decide", operationId: decide.operationId };
+  assert.equal((await second.rpc("bot/private/lookup", lookup)).value.state, "unknown");
+  const responses = await Promise.all([first.rpc("bot/private/decide", decide), second.rpc("bot/private/decide", decide)]);
+  assert.ok(responses.every(r => r.value?.card.decision === "approved"), JSON.stringify(responses));
+  assert.ok(responses.some(r => r.value.card.execution === "unknown"), JSON.stringify(responses));
+  assert.deepEqual(posts, [{ body }]);
+  assert.deepEqual((await second.rpc("bot/private/lookup", lookup)).value,
+    { schemaVersion: 1, state: "recorded", ref: { kind: "card", confirmId } });
+  assert.equal((await second.rpc("bot/private/decide", { ...decide, decision: { approved: false } })).error.code, "private/conflict");
+  readBack = true;
+  const inspected = await second.rpc("bot/private/card", key);
+  assert.equal(inspected.value?.card.execution, "succeeded", JSON.stringify(inspected));
+  assert.equal((await first.rpc("bot/private/decide", decide)).value.card.execution, "succeeded");
+  assert.deepEqual(posts, [{ body }]);
+  const eventId = pushes.find(p => p.confirmId === confirmId).eventId;
+  assert.ok(pushes.some(req => req.action === "revoke" && req.eventId === eventId));
+  await second.waitForFrame(f => f.t === "bot/private/changed" && f.id === confirmId && f.pushEventId === eventId && f.expiresAt === undefined);
+  assert.equal((await first.rpc("bot/private/records", { ...pending, cursor })).error.code, "private/stale");
+  assert.equal((await first.rpc("bot/private/records", pending)).value.cards.length, 1);
+  fx.advanceNow(BOT_DEFAULT_LIMITS.confirmationTtlMs + 1000);
+  assert.equal((await second.rpc("bot/private/records", pending)).value.cards.length, 0);
+  assert.equal((await second.rpc("bot/private/card", { ...topic, confirmId: another.confirmId })).value.card.decision, "expired");
+  await runTurn(first, "before_disconnect");
+  const [revoked] = (await second.rpc("bot/private/records", pending)).value.cards;
+  const { revision, instanceId } = connected.value.connection;
+  const disconnect = await first.rpc("bot/gitlab/connection", { action: "disconnect", instanceId, revision });
+  assert.ok(disconnect.ok, JSON.stringify(disconnect));
+  assert.equal((await second.rpc("bot/private/card", { ...topic, confirmId: revoked.confirmId })).ok, false);
+  assert.equal((await second.rpc("bot/private/decide", privateDecision(revoked, { approved: true, grantScope: "once" }))).ok, false);
+  fx.advanceNow(1001);
+  const revokedId = pushes.find(p => p.confirmId === revoked.confirmId).eventId;
+  for (let i = 0; i < 30 && !pushes.some(p => p.action === "revoke" && p.eventId === revokedId); i++) await sleep(20);
+  assert.ok(pushes.some(p => p.action === "revoke" && p.eventId === revokedId));
+  assert.equal(posts.length, 1);
+  assert.ok(!old.drainQueued().some(f => f.t === "bot/private/changed"));
+});
 
 test("MCP clients are disconnected once on completion, failed discovery, and shutdown during discovery", async t => {
   const clients = [];
@@ -1532,6 +1852,9 @@ describe("M1 /bot/v1 WebSocket E2E closed loop", () => {
         assert.equal(cancelSend.ok, true);
         const cancelTurnId = cancelSend.value.turnId;
         await c1.waitForFrame(f => f.t === "bot/turn/delta" && f.turnId === cancelTurnId);
+        const crossTopic = await c1.rpc("bot/turn/cancel", { turnId: cancelTurnId, threadId: "thread_other" });
+        assert.equal(crossTopic.ok, false);
+        assert.equal(fx.runtime.ledger.getTurnById(cancelTurnId).status, "dispatched");
         const cancelRes = await c1.rpc("bot/turn/cancel", { turnId: cancelTurnId });
         assert.equal(cancelRes.ok, true);
         const cancelTerm = await c1.waitForFrame(

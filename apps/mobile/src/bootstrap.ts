@@ -160,6 +160,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
   let workbenchAvailability: WorkbenchAvailability | undefined;
   let platformBackground: PlatformBackground | undefined;
   let platformPush: PlatformPush | undefined;
+  let nativeLoginKey: string | null = null;
   let notificationPrefs: NotificationPrefsStore | undefined;
   let notificationCenter: NotificationCenter | undefined;
   let appEventStream: AppEventStream | undefined;
@@ -173,13 +174,17 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       const platformBootId = ExpoCrypto.randomUUID();
       // Platform-scoped native notifications. The durable retirement hook runs on
       // logout/switch BEFORE the account client deletes local scope state (fail closed).
-      let nativeLoginKey: string | null = null;
       const notifications = createPlatformNotificationRuntime({ bridge: createNativePlatformNotificationBridge() });
       await notifications.init();
       const platformTransport = await createNativePlatformTransport({ origin: platformOrigin, bootId: platformBootId });
       update = createNativeUpdateBridge(platformOrigin);
       const platformStorage = createNativePlatformStore();
       const localNotificationPrefs = createNotificationPrefsStore(platformStorage);
+      const canAlertInBackground = () => {
+        const prefs = localNotificationPrefs.getSnapshot();
+        return prefs.loaded && prefs.backgroundEventsEnabled && platformBackground?.getSnapshot().service?.running === true;
+      };
+      const posting = new Map<string, Promise<unknown>>();
       const localNotificationCenter = createNotificationCenter({
         prefs: localNotificationPrefs,
         claimEventId: (eventId, targetKey) => {
@@ -188,11 +193,23 @@ export async function createAppDependencies(): Promise<AppDependencies> {
           const nativeTargetKey = targetKey.startsWith("host:") ? targetKey.slice(5) : targetKey;
           return platformPush.claimOnlineEvent(nativeTargetKey, eventId);
         },
+        cancelBackgroundAlert: async (eventId, targetKey) => {
+          const loginKey = nativeLoginKey;
+          if (!loginKey || !nativeModule.cancelEventNotification) return false;
+          // A close may race an outstanding bridge call for the same card.
+          const pending = posting.get(`${loginKey}:${eventId}`);
+          if (pending) await pending;
+          const cancelled = await nativeModule.cancelEventNotification({ loginKey, eventId, targetKey });
+          return cancelled && loginKey === nativeLoginKey;
+        },
         onBackgroundAlert: (presentation, signal, meta) => {
-          if (signal.source !== "app-events") return;
+          if (!canAlertInBackground()) return;
+          if (signal.source !== "app-events" && !(signal.source === "bot-ws" && signal.privateApproval
+            && signal.kind === "bot/confirm-request" && signal.destination.kind === "bot-confirm")) return;
           if (!nativeLoginKey || typeof nativeModule.showEventNotification !== "function") return;
           const isAggregate = meta?.aggregated === true;
-          void nativeModule.showEventNotification({
+          const key = `${nativeLoginKey}:${signal.eventId}`;
+          const pending = nativeModule.showEventNotification({
             id: isAggregate ? `agg:${signal.eventId}` : signal.eventId,
             loginKey: nativeLoginKey,
             domain: isAggregate ? "aggregate" : signal.domain,
@@ -203,9 +220,11 @@ export async function createAppDependencies(): Promise<AppDependencies> {
             targetKey: signal.targetKey,
             eventId: signal.eventId,
             skipDedup: isAggregate || Boolean(platformPush),
+            ...(meta?.silent ? { silent: true } : {}),
             ...(signal.expiresAt !== undefined ? { expiresAt: signal.expiresAt } : {}),
             destination: signal.destination,
-          }).catch(() => undefined);
+          }).catch(() => undefined).finally(() => posting.delete(key));
+          posting.set(key, pending);
         },
       });
       notificationPrefs = localNotificationPrefs;
@@ -338,6 +357,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
             urgent: event.urgent,
             occurredAt: event.occurredAt,
             source: "bot-ws",
+            ...(event.privateApproval ? { privateApproval: true } : {}),
             ...(event.expiresAt !== undefined ? { expiresAt: event.expiresAt } : {}),
             destination,
           });
@@ -798,9 +818,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         transport: publicWssTransport,
         notificationCenter: localNotificationCenter,
         getRegistrationId: () => computers.getRegistration()?.registrationId ?? null,
-        keepAliveInBackground: () =>
-          localNotificationPrefs.getSnapshot().backgroundEventsEnabled &&
-          background.getSnapshot().service?.running === true,
+        keepAliveInBackground: canAlertInBackground,
         resolveSourceLabel: {
           host: resolveHostTitle,
           bot: resolveBotTitle,
@@ -931,7 +949,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     ...(botCache ? { botCache } : {}),
     ...(botStore ? { botStore } : {}),
     ...(botAccountLibrary ? { botAccountLibrary } : {}),
-    ...(platformAccount ? { observePlatformNotificationTaps: createPlatformNotificationTaps(nativeModule) } : {}),
+    ...(platformAccount ? { observePlatformNotificationTaps: createPlatformNotificationTaps(nativeModule, () => nativeLoginKey) } : {}),
     notificationSettings: createNotificationSettings(nativeModule),
     diagnostics: createAppDiagnostics({
       appVersion,

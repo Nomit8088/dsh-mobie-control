@@ -1,6 +1,7 @@
 export declare const PUSH_CAPABILITY: "push/v1";
 export declare const APP_EVENTS_CAPABILITY: "app-events/v1";
 export declare const APP_EVENTS_CAPABILITY_HEADER: "x-cetus-app-events";
+export declare const PRIVATE_APPROVAL_HEADER: "x-cetus-private-approval";
 export declare const PLATFORM_PUSH_CAPABILITIES_VERSION_HEADER: "x-platform-push-version";
 export declare const PLATFORM_PUSH_CAPABILITIES_VERSION: "2";
 export declare const PLATFORM_PUSH_CAPABILITIES_PATH: "/api/v1/trust/push";
@@ -25,6 +26,7 @@ export interface PushCapabilities {
     capabilities: [] | [typeof PUSH_CAPABILITY];
     providers: PushProviderName[];
     appEvents?: [typeof APP_EVENTS_CAPABILITY];
+    privateApproval?: true;
 }
 type PushChannelScope = {
     schemaVersion: 1;

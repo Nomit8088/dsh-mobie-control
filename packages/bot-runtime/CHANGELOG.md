@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- 修复清题或删题期间通知巡检误撤销审批的问题。删除前失败且原数据完整时，仍有效的审批可继续处理。失权和到期检查照常执行。
+
+- 修复清题和删题中断后仍能检索原文的问题。已派发的 GitLab 评论可在授权仍有效时补存一次可信迟到收据。原连接在其他端清理话题后可收到同号撤销。
+
+- 修复浏览器审批缺少具体选项、接管后跳过被记为成功、已发未结的凭据随清题丢失，以及 GitLab 评论读回未复核可见范围的问题。新旧客户端混用时，节点按发起回合向支持端标记旧现场确认。
+
+- CET-054、CET-056 增加按账号启用的[私聊操作记录和人工审批](../../docs/bot/architecture.md#私聊记录与人工审批)。保存逐项决定和执行状态，支持受限的只读重查。独立待办首批仅支持符合条件的 GitLab 议题评论，旧工作流停止后才可认领。外部写入仅经回环替身验证。
+
 - 修复 Mac 基础控件点击无效的运行时链路问题并明确区分点击结果（CET-16）：`turnIntent` 不再把带显式桌面词（屏幕/桌面/副屏/窗口/弹窗/对话框/截图）的非 DSH「电脑」指令误判为 `hosts`；`ActionTools` 对直接 UI 点击指令（如「点击确定」「点击“确定”」）、已适配原生应用名及同作用域 GUI 跟进回合保留 `bot_computer_*` GUI 工具（继续严格排除 DSH 查询、否定、咨询和引用数据）；`MastraEngine` 在挂载任意 `bot_computer_*` 工具时均注入 `COMPUTER_VISION_GUIDANCE`（不再仅限 `bot_computer_exec` 在场）；`bot_computer_mouse` 回执明确区分 `delivery_failed`、`delivered_no_change` 与 `delivered_changed` 并透出 `deliveryMethod`、`stateChanged`、`frameChanged`、`hitEnabled` 及 `postActionCaptureError`。
 - 个人群默认与私聊双向严格隔离（CET-17）：`resolveGroupExecutionPrivacy` 将 `single_account` 与 `multi_account` 的 `personalMemory`、`personalInstructions` 统一默认置为 `false`，并在 `MastraEngine` 中双重阻断 `memoryEnabled`、`inheritAccountMemory`、个人自由文本指令、个人人格预设（回退 `default`）、全局空间偏好记忆及 `bot_memory_*`/`bot_history_search` 工具挂载，确保不读个人历史、不自动提炼或写回私聊记忆；协作群隔离限制与个人群既有工具授权门禁保持不变。
 - 修复多步工具调用回合读回历史丢字及重连订阅回放乱序丢帧问题（CET-18）：`extractMessageText` 优先拼接 Mastra format-2 消息 `parts` 中的全部 `text` 片段（而非只取可能仅含末步的 `content`），避免多步工具调用后刷新历史丢失前段正文；`rpcTurnSubscribe` 在存在待回放帧时先按 `seq` 严格顺序刷完回放与期间新产生的事件，再加入实时扇出，避免实时帧先于 `setImmediate` 回放到达导致中间增量被客户端按旧序号丢弃。审批恢复回合在 Mastra 存储中按 `responseBoundary` 拆分为多条助手行，拼接后与流式及终帧正文一致。

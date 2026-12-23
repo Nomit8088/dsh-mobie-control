@@ -1,4 +1,4 @@
-import type { BotAttachmentRef, BotCliConnector, BotConnectorHint, BotConfirmClosedReason, BotConfirmDecision, BotDeliverableSummary, BotDshDispatchReceipt, BotGoogleService, BotGroupMemoryItem, BotGroupMessage, BotGroupQuotaMode, BotGroupVisibilityMode, BotMailProvider, BotMemoryChangeEvent, BotHistoryArgs, BotHistoryPage, BotPendingConfirmation, BotPersonaPreset, BotSchedule, BotScheduleCreateArgs, BotScheduleUpdateArgs, BotThreadSuggestion, BotThreadSummary, BotTurnSource, BotTurnTerminalStatus, BotTurnSpaceRoute, BotTurnUsage, BotWireError } from "@dsh-mobile/protocol";
+import type { BotAttachmentRef, BotCliConnector, BotConnectorHint, BotConfirmClosedReason, BotConfirmDecision, BotDeliverableSummary, BotDshDispatchReceipt, BotGoogleService, BotGroupMemoryItem, BotGroupMessage, BotGroupQuotaMode, BotGroupVisibilityMode, BotMailProvider, BotMemoryChangeEvent, BotHistoryArgs, BotHistoryPage, BotPendingConfirmation, BotPrivateCardArgs, BotPrivateCardResult, BotPrivateDecideArgs, BotPrivateDecideResult, BotPrivateRetryReadArgs, BotPersonaPreset, BotSchedule, BotScheduleCreateArgs, BotScheduleUpdateArgs, BotThreadSuggestion, BotThreadSummary, BotTurnSource, BotTurnTerminalStatus, BotTurnSpaceRoute, BotTurnUsage, BotWireError } from "@dsh-mobile/protocol";
 import type { AppConnectorAccess } from "../app-connector-access.ts";
 import type { BotSessionActor } from "../admission.ts";
 import type { PendingAction } from "../pending-action.ts";
@@ -107,6 +107,9 @@ export interface RouteChoice {
     newest?(): RouteChoice | undefined;
 }
 export interface BotSendTurnInput {
+    readonly privateRecords?: boolean;
+    readonly privateApproval?: boolean;
+    readonly retryRead?: BotPrivateRetryReadArgs;
     readonly scope: BotActorScope;
     readonly turnId: string;
     readonly requestId: string;
@@ -216,6 +219,14 @@ export interface BotRespondConfirmationInput {
     readonly argsDigest: string;
     readonly decision: BotConfirmDecision;
 }
+export interface PrivateContext {
+    readonly scope: BotActorScope;
+    readonly actor?: AppConnectorAccess;
+    readonly assertAccess: (require?: BotAccessRequirement) => void;
+    /** For receiving a dispatched write's response after its card was erased. */
+    readonly assertSubjectAccess?: (require?: BotAccessRequirement) => void;
+    readonly signal: AbortSignal;
+}
 export interface BotEngine {
     enforceSpaceGrants?(): void;
     readTaskText?(scope: BotActorScope, messageId: string): string | null;
@@ -223,6 +234,8 @@ export interface BotEngine {
     stop(): Promise<void>;
     sendTurnStream(input: BotSendTurnInput): AsyncIterable<BotStreamEvent>;
     cancelTurn(scope: BotActorScope, turnId: string, reason?: string): Promise<void>;
+    privateDetails?(ctx: PrivateContext, args: BotPrivateCardArgs): Promise<BotPrivateCardResult>;
+    decidePrivate?(ctx: PrivateContext, args: BotPrivateDecideArgs): Promise<BotPrivateDecideResult>;
     respondConfirmation(input: BotRespondConfirmationInput): Promise<void>;
     /** `options.spaceActor` (P7): live actor of a spaces-negotiated session; required to restore a bound topic. */
     listHistory(scope: BotActorScope, cursor?: string, limit?: number, order?: BotHistoryArgs["order"], options?: {

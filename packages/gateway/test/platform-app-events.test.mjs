@@ -394,6 +394,10 @@ test('app-events/v1: upgrade coexistence, capability negotiation, zero-content 3
     schemaVersion: 1, capabilities: [], providers: [], appEvents: [APP_EVENTS_CAPABILITY],
   });
   assert.equal(capEvents.headers[APP_EVENTS_CAPABILITY_HEADER], APP_EVENTS_CAPABILITY);
+  const privateCap = await sendHttp(server.port, 'GET', PLATFORM_PUSH_CAPABILITIES_PATH, undefined, {
+    [APP_EVENTS_CAPABILITY_HEADER]: APP_EVENTS_CAPABILITY, 'x-cetus-private-approval': '1',
+  });
+  assert.deepEqual(privateCap.json, { ...capEvents.json, privateApproval: true });
 
   // 2. Reject query-token upgrades, unknown paths, wrong Host, and plain HTTP GET
   assert.equal((await sendHttp(server.port, 'GET', APP_EVENT_STREAM_PATH)).status, 404);
@@ -738,6 +742,61 @@ test('app-events/v1: upgrade coexistence, capability negotiation, zero-content 3
     assert.equal(dbRows.includes(forbidden), false, `db leaked ${forbidden}`);
   }
 
+  // The same login + registration replaces its previous stream on reconnect.
+  const approvalStream = openEventStream(server.port);
+  await approvalStream.openPromise;
+  approvalStream.ws.send(JSON.stringify({ ...await buildEventAuthFrame(server.port, alice), privateApproval: true }));
+  await approvalStream.waitForFrame(f => f.t === 'event/ready');
+  const privateId = makeBotPushEventId(nodeId, botId, 'bot/confirm-request', 'main:1', 'cfm_private', sha256Hex);
+  const privatePub = await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, {
+    nodeId, nodeKey, body: {
+      schemaVersion: 1, action: 'publish', requestId: `req_${randomBytes(8).toString('hex')}`,
+      eventId: privateId, botId, accountId: alice.accountId, threadId: 'main:1', confirmId: 'cfm_private',
+      kind: 'bot/confirm-request', policyRevision: botPolicyRev, occurredAt: now, expiresAt: now + 120_000,
+      privateApproval: true, online: false,
+    },
+  });
+  assert.equal(privatePub.status, 200, privatePub.text);
+  assert.equal(privatePub.json.queued, 0);
+  const signal = await approvalStream.waitForFrame(f => f.t === 'event/signal' && f.eventId === privateId);
+  assert.deepEqual(signal.target, { nodeId, botId, threadId: 'main:1', confirmId: 'cfm_private' });
+  // Another phone clears the topic while the original publish is still in flight.
+  const delayedId = makeBotPushEventId(nodeId, botId, 'bot/confirm-request', 'main:1', `${botId}:${alice.accountId}:cfm_late`, sha256Hex);
+  for (const action of ['revoke', 'publish']) {
+    const late = await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, {
+      nodeId, nodeKey, body: {
+        schemaVersion: 1, action, requestId: `req_${randomBytes(8).toString('hex')}`, eventId: delayedId, expiresAt: now + 120_000,
+        ...(action === 'publish' && { botId, accountId: alice.accountId, threadId: 'main:1', confirmId: 'cfm_late',
+          kind: 'bot/confirm-request', policyRevision: botPolicyRev, occurredAt: now, privateApproval: true, online: false }),
+      },
+    });
+    assert.equal(late.status, 200, late.text);
+    assert.equal(late.json.state, 'revoked');
+  }
+  assert.ok(!approvalStream.frames.some(f => f.eventId === delayedId));
+  approvalStream.ws.close();
+  for (const supported of [false, true]) {
+    const stream = openEventStream(server.port);
+    await stream.openPromise;
+    stream.ws.send(JSON.stringify({ ...await buildEventAuthFrame(server.port, alice, { afterSeq: 0 }), ...(supported && { privateApproval: true }) }));
+    await stream.waitForFrame(f => f.t === 'event/replay-end');
+    assert.equal(stream.frames.some(f => f.eventId === privateId), supported);
+    assert.ok(!stream.frames.some(f => f.eventId === delayedId));
+    stream.ws.close();
+  }
+  const reconnected = openEventStream(server.port);
+  await reconnected.openPromise;
+  reconnected.ws.send(JSON.stringify(await buildEventAuthFrame(server.port, alice)));
+  await reconnected.waitForFrame(f => f.t === 'event/ready');
+  const secondId = makeBotPushEventId(nodeId, botId, 'bot/confirm-request', 'main:1', 'cfm_new', sha256Hex);
+  assert.equal((await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, {
+    nodeId, nodeKey, body: {
+      schemaVersion: 1, action: 'publish', requestId: `req_${randomBytes(8).toString('hex')}`,
+      eventId: secondId, botId, accountId: alice.accountId, threadId: 'main:1', confirmId: 'cfm_new',
+      kind: 'bot/confirm-request', policyRevision: botPolicyRev, occurredAt: now, expiresAt: now + 120_000,
+      privateApproval: true, online: false,
+    },
+  })).status, 200);
   // 6. Revoke DSH event -> emits event/revoked live
   assert.equal((await hostRequest(server.port, 'POST', PLATFORM_BRIDGE_PUSH_EVENTS_PATH, {
     hostId, hostKey,
@@ -746,7 +805,8 @@ test('app-events/v1: upgrade coexistence, capability negotiation, zero-content 3
       eventId: dshEventId, expiresAt: now + 120_000,
     },
   })).status, 200);
-  await aliceStream.waitForFrame(f => f.t === 'event/revoked' && f.eventId === dshEventId);
+  await reconnected.waitForFrame(f => f.t === 'event/revoked' && f.eventId === dshEventId);
+  assert.equal(reconnected.frames.some(f => f.eventId === secondId), false);
 
   // 7. Bob leaves shared group -> emits event/revoked and filters replay!
   bobStream.ws.close(1000, 'bye');
@@ -774,7 +834,7 @@ test('app-events/v1: upgrade coexistence, capability negotiation, zero-content 3
     accessToken: alice.accessToken, deviceId: alice.deviceId, deviceKey: alice.deviceKey,
     body: { clientType: 'app' },
   })).status, 200);
-  assert.equal((await aliceStream.closedPromise).code, APP_EVENT_STREAM_CLOSE_CODES.REVOKED);
+  assert.equal((await reconnected.closedPromise).code, APP_EVENT_STREAM_CLOSE_CODES.REVOKED);
 
   // Re-login Bob -> open stream -> admin disables Bob's phone -> immediate disconnect!
   const bobLive = openEventStream(server.port);

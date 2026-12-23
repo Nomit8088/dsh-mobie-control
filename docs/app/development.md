@@ -1,5 +1,17 @@
 # App 开发、构建与交付
 
+## 新版私聊开关
+
+Expo 构建时仅 `EXPO_PUBLIC_CETUS_PRIVATE_CHAT_V2=1` 开启[新版私聊](usage.md#新版私聊)。未设置或设为 `0` 后重建回到原屏。节点另按[账号配置](../bot/architecture.md#私聊记录与人工审批)启用。验证开关关闭、新端对旧节点、只读记录及完整协商四种组合。离线时不得保留可操作详情。页内草稿由 [PrivateDraft](../../apps/mobile/src/chat/private-draft.ts) 管理，步骤用[按回合订阅](../../apps/mobile/src/store/private-steps.ts)，查证表与普通历史分开。
+
+在仓库根运行 `pnpm typecheck:app`、`node --test apps/mobile/test/private-*.test.mjs apps/mobile/test/bot-reply-*.test.mjs` 和 `EXPO_PUBLIC_CETUS_PRIVATE_CHAT_V2=1 pnpm --filter @dsh-mobile/mobile export:android`。组件夹具模拟视口、测量与原生输入。Android 还要以实机检查中文输入法、长按选区、键盘和底部手势、旋转、深色与大字、TalkBack 焦点、冷暖唤起、弱网恢复及帧耗时。原型与 JS 导出均不能替代此项。
+
+重连时清除可见步骤，重新获权后读回当前回合。用工具调用号合并进度，推送序号和账本修订各自比较。对同题、同空间与上下文、同回合的同一调用，已批准的卡和操作均证实执行中时，运行状态优先于迟到的等待帧。仅收到批准不能推断已执行，其他仍需确认的卡继续提示等待。同一登录、设备登记、节点与 Bot 授权范围内，按话题和回合保留手动展开状态。失权清空。历史重查在当前回合忙碌时禁用。电脑预览和目标选择器继续接收阶段变化。
+
+[交互回归](../../apps/mobile/test/private-step-review.test.mjs)默认运行重连、按钮及业务控件测试。额外的渲染计数要求 Node 能解析匹配的 React 与 `react-test-renderer`。原生点击还需在已有 Android 工程和 SDK 的环境从仓库根执行 `apps/mobile/android/gradlew -p apps/mobile/android --offline :dsh-mobile-native:testDebugUnitTest`，并核对[后台通知和冷启动](../shared/platform.md#独立审批事件)。
+
+## 原话题与跨话题跟进
+
 [跨话题跟进](../../apps/mobile/src/store/bot-coord-topics.ts)限显式协商后的当前授权连接。以原目标和事件序号读取时间线，单独保留内存视图。切换连接、话题和权限时丢弃迟到结果。任务行打开只读面板，后台摘要不得调用手动创建、切题、订阅或消息恢复。明确的进度问句走只读 RPC，结果不写聊天缓存。运行 `node --test apps/mobile/test/p5-*.test.mjs` 核对签名回环和组件操作，真机另测输入法、滚动锚点、流式增长及 TalkBack。
 
 本机清空成功或收到[同话题失效通知](../shared/protocol.md#原话题异步跟进)时立即更换跟进绑定，丢弃旧预览、决定和迟到读取。首次认领响应只证明决定已被接收，补读后以原事项和事件为准。多卡不能按标题、会话或返回顺序配对。用 `node --test apps/mobile/test/p4-*.test.mjs` 覆盖签名回环、实际卡片、断线和多端交错。

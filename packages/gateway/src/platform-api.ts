@@ -9,6 +9,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   APP_EVENTS_CAPABILITY,
   APP_EVENTS_CAPABILITY_HEADER,
+  PRIVATE_APPROVAL_HEADER,
   APP_EVENT_STREAM_PATH,
   BOT_CONTROL_MAX_WAIT_MS, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER,
   PLATFORM_APP_BOTS_PATH, PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH, PLATFORM_APP_BOT_PUSH_RESOLVE_PATH, PLATFORM_APP_BOT_PUSH_STATUS_PATH,
@@ -510,7 +511,8 @@ export class PlatformApi {
       const capabilities = this.push.capabilities(v2);
       if (wantsAppEvents && this.appEvents) {
         res.setHeader(APP_EVENTS_CAPABILITY_HEADER, APP_EVENTS_CAPABILITY);
-        jsonResponse(res, 200, { ...capabilities, appEvents: [APP_EVENTS_CAPABILITY] });
+        jsonResponse(res, 200, { ...capabilities, appEvents: [APP_EVENTS_CAPABILITY],
+          ...(header(req, PRIVATE_APPROVAL_HEADER) === '1' && { privateApproval: true }) });
       } else {
         jsonResponse(res, 200, capabilities);
       }

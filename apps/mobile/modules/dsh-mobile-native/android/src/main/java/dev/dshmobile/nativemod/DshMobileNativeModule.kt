@@ -334,6 +334,9 @@ class DshMobileNativeModule : Module() {
       try { promise.resolve(notifications().showEventNotification(value)) }
       catch (error: Throwable) { promise.reject("ERR_NOTIFICATION_SHOW", error.message, error) }
     }.runOnQueue(Queues.MAIN)
+    AsyncFunction("cancelEventNotification") { value: Map<String, Any?> ->
+      notifications().cancelEventNotification(value)
+    }.runOnQueue(Queues.MAIN)
     AsyncFunction("cancelNotification") { id: String -> notifications().cancel(id) }
     AsyncFunction("drainNotificationActions") {
       notifications().captureActivityIntent(appContext.currentActivity?.intent)

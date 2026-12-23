@@ -79,7 +79,7 @@ export interface AppDependencies {
   botAccountLibrary?: BotAccountLibraryStore;
   observePlatformNotificationTaps?: (
     open: (target: PlatformNotificationDestination) => void,
-    onEventTap?: (destination: NotificationDestination, expiresAt: number) => void,
+    onEventTap?: (destination: NotificationDestination, expiresAt: number, current: () => boolean, eventId: string, hint: boolean) => void,
   ) => () => void;
   notificationSettings?: NotificationSettings;
   /**

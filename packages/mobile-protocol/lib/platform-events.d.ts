@@ -50,6 +50,7 @@ export interface AppEventAuthFrame {
     readonly registrationId: string;
     readonly loginToken: string;
     readonly proof: PlatformSigned<"app-proof">;
+    readonly privateApproval?: true;
     readonly afterSeq?: number;
     readonly clientState?: AppEventClientState;
 }

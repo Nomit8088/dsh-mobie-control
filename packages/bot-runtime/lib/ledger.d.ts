@@ -6,6 +6,7 @@ import { BotSpaceTransferStore } from "./space-transfer.ts";
 import { TaskService, type TaskScope } from "./task-service.ts";
 import { PersonalQueue } from "./personal-queue.ts";
 import { CoordLedger } from "./coord-ledger.ts";
+import { PrivateLedger } from "./private-ledger.ts";
 import { PersonalOpen } from "./personal-open.ts";
 import { TaskFileStore, type TaskFileStoreOptions } from "./task-files.ts";
 import { TaskCommands } from "./task-command.ts";
@@ -249,6 +250,7 @@ export declare class BotLedger {
     } | null;
     createTimelineObserver(reader: TimelineSummaryReader, now?: () => number): TimelineObserver;
     readonly skills: BotSkillStore;
+    readonly privateRecords: PrivateLedger;
     /** P7 cross-space transfer previews and single-use approvals (tables created on first use). */
     get spaceTransfers(): BotSpaceTransferStore;
     /** P7 owner aliases for policy spaces; labels never widen policy (tables created on first use). */
@@ -481,6 +483,7 @@ export declare class BotLedger {
         toolCallId: string;
         argsDigest: string;
         approved: boolean;
+        grantScope?: "once" | "turn";
         now?: number;
     }): BotConfirmationRow;
     retireConfirmationsForTurn(turnId: string, reason: "cancelled" | "revoked" | "expired", now?: number): BotConfirmationRow[];

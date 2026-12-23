@@ -7,6 +7,13 @@ const MAX_CONNECTIONS = 128;
 const MAX_CONNECTIONS_PER_ACCOUNT = 8;
 const MAINTENANCE_INTERVAL_MS = 60_000;
 const HELLO_BODY_DIGEST = sha256(platformCanonicalJson(APP_EVENT_STREAM_HELLO));
+// Keep the capability fence on disk through replay/revocation. Older readers reject
+// this envelope as an invalid target on rollback. Never send it over the wire.
+function storedTarget(row) {
+    const value = JSON.parse(row.target_json);
+    return row.domain === 'bot' && row.kind === 'bot/confirm-request' && value?.privateApproval === true
+        ? { privateApproval: true, target: value.target } : { privateApproval: false, target: value };
+}
 /**
  * Gateway unified lightweight App event stream (`GET /api/v1/app/events`).
  *
@@ -204,7 +211,7 @@ export class PlatformAppEvents {
     buildSignalFrame(row, replay) {
         let parsedJson;
         try {
-            parsedJson = JSON.parse(row.target_json);
+            parsedJson = storedTarget(row).target;
         }
         catch {
             return null;
@@ -230,7 +237,7 @@ export class PlatformAppEvents {
     buildRevokedFrame(row) {
         let parsedJson;
         try {
-            parsedJson = JSON.parse(row.target_json);
+            parsedJson = storedTarget(row).target;
         }
         catch {
             return null;
@@ -273,7 +280,14 @@ export class PlatformAppEvents {
             }
             if (!row)
                 return;
-            const targets = [...this.connections].filter(conn => conn.accountId === accountId);
+            let stored;
+            try {
+                stored = storedTarget(row);
+            }
+            catch {
+                return;
+            }
+            const targets = [...this.connections].filter(conn => conn.accountId === accountId && (!stored.privateApproval || conn.privateApproval));
             if (targets.length === 0)
                 return;
             let frame = null;
@@ -283,14 +297,7 @@ export class PlatformAppEvents {
             else {
                 if (row.expires_at <= now)
                     return;
-                const parsedTarget = (() => {
-                    try {
-                        return parseAppEventTarget(row.domain, row.kind, JSON.parse(row.target_json));
-                    }
-                    catch {
-                        return null;
-                    }
-                })();
+                const parsedTarget = parseAppEventTarget(row.domain, row.kind, stored.target);
                 if (!parsedTarget)
                     return;
                 if (!this.isSignalAuthorized(accountId, row.domain, row.kind, row.event_id, parsedTarget, now))
@@ -333,7 +340,7 @@ export class PlatformAppEvents {
         const retainUntil = Math.max(input.expiresAt, now) + this.retentionMs;
         this.run(`INSERT INTO platform_app_events(
          account_id, seq, event_id, domain, kind, urgent, target_json, occurred_at, expires_at, revoked, revoked_at, retain_until
-       ) VALUES(?,?,?,?,?,?,?,?,?,0,NULL,?)`, input.accountId, seq, input.eventId, input.domain, input.kind, urgent, platformCanonicalJson(target), input.occurredAt, input.expiresAt, retainUntil);
+       ) VALUES(?,?,?,?,?,?,?,?,?,0,NULL,?)`, input.accountId, seq, input.eventId, input.domain, input.kind, urgent, platformCanonicalJson(input.privateApproval ? { privateApproval: true, target } : target), input.occurredAt, input.expiresAt, retainUntil);
         this.pruneAccount(input.accountId, now);
         this.scheduleBroadcast(input.accountId, seq);
     }
@@ -631,6 +638,7 @@ export class PlatformAppEvents {
                             this.pendingSockets.delete(ws);
                             activeConn = {
                                 ws,
+                                privateApproval: frame.privateApproval === true,
                                 accountId: principal.account.accountId,
                                 loginSessionId: principal.loginSessionId,
                                 registrationId: frame.registrationId,
@@ -652,6 +660,15 @@ export class PlatformAppEvents {
                             if (frame.afterSeq !== undefined) {
                                 let replayedCount = 0;
                                 for (const row of replayInfo.rows) {
+                                    let stored;
+                                    try {
+                                        stored = storedTarget(row);
+                                    }
+                                    catch {
+                                        continue;
+                                    }
+                                    if (stored.privateApproval && !activeConn.privateApproval)
+                                        continue;
                                     if (row.revoked === 1) {
                                         if (row.retain_until > replayInfo.now) {
                                             const revokedFrame = this.buildRevokedFrame(row);
@@ -662,13 +679,7 @@ export class PlatformAppEvents {
                                     }
                                     if (row.expires_at <= replayInfo.now)
                                         continue;
-                                    let parsedTarget = null;
-                                    try {
-                                        parsedTarget = parseAppEventTarget(row.domain, row.kind, JSON.parse(row.target_json));
-                                    }
-                                    catch {
-                                        parsedTarget = null;
-                                    }
+                                    const parsedTarget = parseAppEventTarget(row.domain, row.kind, stored.target);
                                     if (!parsedTarget)
                                         continue;
                                     if (!this.isSignalAuthorized(principal.account.accountId, row.domain, row.kind, row.event_id, parsedTarget, replayInfo.now)) {

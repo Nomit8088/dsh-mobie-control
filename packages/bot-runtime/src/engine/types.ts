@@ -16,6 +16,11 @@ import type {
   BotHistoryArgs,
   BotHistoryPage,
   BotPendingConfirmation,
+  BotPrivateCardArgs,
+  BotPrivateCardResult,
+  BotPrivateDecideArgs,
+  BotPrivateDecideResult,
+  BotPrivateRetryReadArgs,
   BotPersonaPreset,
   BotSchedule,
   BotScheduleCreateArgs,
@@ -141,6 +146,9 @@ export interface RouteChoice {
 }
 
 export interface BotSendTurnInput {
+  readonly privateRecords?: boolean;
+  readonly privateApproval?: boolean;
+  readonly retryRead?: BotPrivateRetryReadArgs;
   readonly scope: BotActorScope;
   readonly turnId: string;
   readonly requestId: string;
@@ -253,6 +261,15 @@ export interface BotRespondConfirmationInput {
   readonly decision: BotConfirmDecision;
 }
 
+export interface PrivateContext {
+  readonly scope: BotActorScope;
+  readonly actor?: AppConnectorAccess;
+  readonly assertAccess: (require?: BotAccessRequirement) => void;
+  /** For receiving a dispatched write's response after its card was erased. */
+  readonly assertSubjectAccess?: (require?: BotAccessRequirement) => void;
+  readonly signal: AbortSignal;
+}
+
 export interface BotEngine {
   enforceSpaceGrants?(): void;
   readTaskText?(scope: BotActorScope, messageId: string): string | null;
@@ -261,6 +278,8 @@ export interface BotEngine {
 
   sendTurnStream(input: BotSendTurnInput): AsyncIterable<BotStreamEvent>;
   cancelTurn(scope: BotActorScope, turnId: string, reason?: string): Promise<void>;
+  privateDetails?(ctx: PrivateContext, args: BotPrivateCardArgs): Promise<BotPrivateCardResult>;
+  decidePrivate?(ctx: PrivateContext, args: BotPrivateDecideArgs): Promise<BotPrivateDecideResult>;
   respondConfirmation(input: BotRespondConfirmationInput): Promise<void>;
 
   /** `options.spaceActor` (P7): live actor of a spaces-negotiated session; required to restore a bound topic. */

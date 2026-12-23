@@ -45,6 +45,38 @@ export interface BotConfirmDestination {
   readonly taskId?: string;
 }
 
+/** Absence of a topic is the legacy list-only path. The screen must not pick a card. */
+export interface ApprovalNavigation {
+  readonly threadId?: string;
+  readonly confirmId: string;
+  readonly sequence: number;
+  readonly isCurrent: () => boolean;
+  readonly finish: (result: "visible" | "unavailable" | "cancelled") => void;
+}
+
+/** Keep the event subscription lifetime separate from the visible-card acknowledgement. */
+export function approvalNavigation(
+  destination: BotConfirmDestination,
+  sequence: number,
+  isCurrent: () => boolean,
+  settle: (result: Parameters<ApprovalNavigation["finish"]>[0]) => void,
+): ApprovalNavigation {
+  let finished = false;
+  return {
+    threadId: destination.threadId,
+    confirmId: destination.confirmId,
+    sequence,
+    isCurrent: () => !finished && isCurrent(),
+    finish(result) {
+      if (finished) return;
+      finished = true;
+      if (!isCurrent() || (result === "visible" && (!destination.threadId || !destination.confirmId))) {
+        settle("cancelled");
+      } else settle(result);
+    },
+  };
+}
+
 export interface PersonalGroupDestination {
   readonly kind: "bot-group";
   readonly nodeId: string;
@@ -93,6 +125,7 @@ export type DshNavigationOutcome =
 
 export type BotNavigationOutcome =
   | "opened"
+  | "confirm-visible"
   | "confirm-settled"
   | "thread-missing"
   | "offline-cache"
@@ -167,15 +200,13 @@ function finalize(
   destination: NotificationDestination,
   result: NotificationNavigationResult,
   adapters: NotificationNavigationAdapters,
+  confirmVisible = false,
 ): NotificationNavigationResult {
   if (result.status === "dropped" || !adapters.isScopeCurrent()) {
     return DROPPED;
   }
-  if (
-    result.status === "opened"
-    || result.status === "opened-cache"
-    || result.status === "fallback-entity"
-  ) {
+  const opened = result.status === "opened" || result.status === "opened-cache" || result.status === "fallback-entity";
+  if (opened && (destination.kind !== "bot-confirm" || confirmVisible)) {
     try {
       adapters.onOpened?.(destination, result);
     } catch {
@@ -302,6 +333,10 @@ export async function executeNotificationNavigation(
   }
 
   switch (outcome) {
+    case "confirm-visible":
+      if (destination.kind !== "bot-confirm" || !destination.confirmId || !destination.threadId) return DROPPED;
+      return finalize(destination, { status: "opened" }, adapters, true);
+
     case "opened":
       return finalize(destination, { status: "opened" }, adapters);
 

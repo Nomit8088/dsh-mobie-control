@@ -38,6 +38,8 @@ export interface BotPushPublishRequest {
     readonly threadId: string;
     readonly kind: BotPushKind;
     readonly confirmId?: string;
+    /** Do not deliver a detached approval to a client that cannot locate it. */
+    readonly privateApproval?: true;
     readonly policyRevision: number;
     readonly occurredAt: number;
     readonly expiresAt: number;

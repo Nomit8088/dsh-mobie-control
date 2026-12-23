@@ -377,13 +377,15 @@ export interface BotDeliverableReadArgs {
 }
 
 import { BOT_CAP_ROUTE_OPTIONS, BOT_ROUTE_RPC_METHODS, isBotRouteRpcMethod, parseBotRouteRpcArgs, type BotRouteRpcArgsMap } from "./bot-route.ts";
+import { BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_PRIVATE_RPC_METHODS, isBotPrivateChanged,
+  isBotPrivateMethod, parseBotPrivateRpcArgs, type BotPrivateChanged, type BotPrivateRpcArgsMap } from "./bot-private.ts";
 import { BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH, BOT_COORD_RPC_METHODS, isBotCoordChanged,
   isBotCoordMethod, parseBotCoordRpcArgs, type BotCoordChanged, type BotCoordRpcArgsMap } from "./bot-coord.ts";
 import { BOT_CAP_SPACES, BOT_SPACE_RPC_METHODS, isBotSpaceId, isBotSpaceRpcMethod, isBotTurnSpaceRoute, parseBotSpaceRpcArgs, type BotSpaceRpcArgsMap, type BotTurnSpaceRoute } from "./bot-spaces.ts";
 import { BOT_CAP_KNOWLEDGE, BOT_KNOWLEDGE_RPC_METHODS, isBotKnowledgeRpcMethod, parseBotKnowledgeRpcArgs, type BotKnowledgeRpcArgsMap } from "./bot-knowledge.ts";
 import { BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_FILES, BOT_CAP_TASK_FILE_REFS, BOT_CAP_TASK_QUEUE, BOT_CAP_TASKS_EXECUTE, BOT_CAP_TASK_ANCHORS, BOT_CAP_TASK_COMMAND_READ, TASK_RPC_METHODS, isTaskRpcMethod, checkTaskArgs, type TaskRpcArgsMap } from "./bot-tasks.ts";
 
-export interface BotRpcArgsMap extends BotGroupRpcArgsMap, TaskRpcArgsMap, BotRouteRpcArgsMap, BotCoordRpcArgsMap, BotSpaceRpcArgsMap, BotKnowledgeRpcArgsMap {
+export interface BotRpcArgsMap extends BotGroupRpcArgsMap, TaskRpcArgsMap, BotRouteRpcArgsMap, BotCoordRpcArgsMap, BotSpaceRpcArgsMap, BotKnowledgeRpcArgsMap, BotPrivateRpcArgsMap {
   "bot/turn/send": BotTurnSendArgs;
   "bot/turn/cancel": BotTurnCancelArgs;
   "bot/turn/subscribe": BotTurnSubscribeArgs;
@@ -443,6 +445,7 @@ export const BOT_RPC_METHODS: readonly BotRpcMethod[] = [
   ...TASK_RPC_METHODS,
   ...BOT_ROUTE_RPC_METHODS,
   ...BOT_COORD_RPC_METHODS,
+  ...BOT_PRIVATE_RPC_METHODS,
   "bot/turn/send",
   "bot/turn/cancel",
   "bot/turn/subscribe",
@@ -619,6 +622,7 @@ export interface BotAccessRevokedFrame {
 
 export type BotPushFrame =
   | BotCoordChanged
+  | BotPrivateChanged
   | BotTurnStartedFrame
   | BotTurnDeltaFrame
   | BotToolProgressFrame
@@ -894,6 +898,7 @@ const checkBotActiveTurnSnapshot: Check = v =>
 const checkBotPendingConfirmation: Check = v =>
   isPlainRecord(v) &&
   platformExact(v, {
+    ...(Object.hasOwn(v, "legacyLive") ? { legacyLive: (x: unknown) => x === true } : {}),
     confirmId: x => isNonEmptyString(x, 128),
     turnId: x => isNonEmptyString(x, 128),
     toolCallId: x => isNonEmptyString(x, 128),
@@ -981,6 +986,7 @@ const checkBotContextV1: Check = v => {
     turnSources,
     memory,
     threadsSummary,
+    privateRecords, privateApproval,
     agentProfile,
     skills,
     managedSkillSpaceId,
@@ -1030,6 +1036,12 @@ const checkBotContextV1: Check = v => {
   if (Object.hasOwn(v, "turnSources") && (turnSources !== true || !context.negotiatedCaps.includes(BOT_CAP_TURN_SOURCES))) return false;
   if (Object.hasOwn(v, "memory") && (!context.negotiatedCaps.includes(BOT_CAP_MEMORY) || !isBotMemoryContext(memory))) return false;
   if (Object.hasOwn(v, "threadsSummary") && (!context.negotiatedCaps.includes(BOT_CAP_THREADS) || !isBotThreadsContext(threadsSummary))) return false;
+  if (Object.hasOwn(v, "privateRecords") && (privateRecords !== true || !threadsSummary || context.botId === BOT_SHARED_GROUP_ANCHOR
+    || context.threadId.startsWith("group:") || !context.negotiatedCaps.includes(BOT_CAP_PRIVATE_RECORDS))) return false;
+  if (Object.hasOwn(v, "privateApproval") && (privateApproval !== true || privateRecords !== true
+    || !context.negotiatedCaps.includes(BOT_CAP_PRIVATE_APPROVAL))) return false;
+  if (context.negotiatedCaps.includes(BOT_CAP_PRIVATE_LEGACY_LIVE) ? privateApproval !== true
+    : context.pendingConfirmations.some(item => item.legacyLive)) return false;
   if (Object.hasOwn(v, "agentProfile") && (agentProfile !== true || !context.negotiatedCaps.includes(BOT_CAP_AGENT_PROFILE))) return false;
   if (Object.hasOwn(v, "managedSkillSpaceId") && (!context.negotiatedCaps.includes(BOT_CAP_MANAGED_SKILLS)
     || !isSkillResourceId(managedSkillSpaceId, "space") || context.botId === BOT_SHARED_GROUP_ANCHOR)) return false;
@@ -1219,6 +1231,11 @@ export function parseBotRpcArgs(method: BotRpcMethod, rawArgs: unknown): unknown
   if (isTaskRpcMethod(method)) {
     if (!checkTaskArgs(method, args)) throw new BotError("protocol/args-invalid");
     return args;
+  }
+  if (isBotPrivateMethod(method)) {
+    const parsed = parseBotPrivateRpcArgs(method, args);
+    if (!parsed) throw new BotError("protocol/args-invalid", `invalid ${method} args`);
+    return parsed;
   }
   if (isBotCoordMethod(method)) {
     const parsed = parseBotCoordRpcArgs(method, args);
@@ -1896,6 +1913,9 @@ export function parseBotServerFrame(
   }
 
   switch (snap.t) {
+    case "bot/private/changed":
+      if (!isBotPrivateChanged(snap)) throw new BotError("protocol/bad-frame");
+      return snap;
     case "bot/coord/changed":
       if (!isBotCoordChanged(snap)) throw new BotError("protocol/bad-frame");
       return snap;

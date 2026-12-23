@@ -1,11 +1,12 @@
 import { Mastra } from "@mastra/core";
 import { Memory } from "@mastra/memory";
-import { type BotActiveTurnSnapshot, type BotHistoryArgs, type BotHistoryPage, type BotSchedule, type BotThreadSummary } from "@dsh-mobile/protocol";
+import { type BotActiveTurnSnapshot, type BotHistoryArgs, type BotHistoryPage, type BotPrivateCardArgs, type BotPrivateDecideArgs, type BotSchedule, type BotThreadSummary } from "@dsh-mobile/protocol";
 import { type BotAdmissionController } from "../admission.ts";
 import type { BotBrowserManager } from "../capabilities/browser.ts";
 import { type BotBrowserToolsProvider, type BotToolMap } from "../capabilities/registry.ts";
 import type { BotSandboxFs } from "../capabilities/sandbox-fs.ts";
 import type { BotAppConnections } from "../app-connections.ts";
+import type { PrivateGitlab } from "../private-gitlab.ts";
 import type { BotDshDispatch } from "../dsh-dispatch.ts";
 import type { BotPlatformSync } from "../platform-sync.ts";
 import type { BotGoogleConnections } from "../google-connections.ts";
@@ -19,7 +20,7 @@ import type { BotSkillManager } from "../skills.ts";
 import { type SpaceActor } from "../space-scope.ts";
 import type { BotActorScope } from "../types.ts";
 import { type ThreadCompactorOptions } from "./thread-compactor.ts";
-import type { BotEngine, BotEngineSpaceOptions, BotRespondConfirmationInput, BotScheduleInput, BotSchedulePatch, BotSendTurnInput, BotStreamEvent } from "./types.ts";
+import type { BotEngine, BotEngineSpaceOptions, BotRespondConfirmationInput, BotScheduleInput, BotSchedulePatch, BotSendTurnInput, BotStreamEvent, PrivateContext } from "./types.ts";
 export type BotModelResolver = (modelId: string, context: {
     readonly botId: string;
     readonly accountId?: string;
@@ -40,6 +41,7 @@ export interface MastraEngineOptions {
     readonly computerBridge?: ComputerBridgeServer;
     readonly skillManager?: BotSkillManager;
     readonly appConnections?: BotAppConnections;
+    readonly privateGitlab?: PrivateGitlab;
     readonly dshDispatch?: BotDshDispatch;
     readonly executionTargets?: boolean;
     readonly listEnvironments?: BotPlatformSync["listEnvironments"];
@@ -166,6 +168,10 @@ export declare class MastraEngine implements BotEngine {
     private waitForConfirmation;
     cancelTurn(scope: BotActorScope, turnId: string, reason?: string): Promise<void>;
     respondConfirmation(input: BotRespondConfirmationInput): Promise<void>;
+    privateDetails(ctx: PrivateContext, args: BotPrivateCardArgs): Promise<import("@dsh-mobile/protocol").BotPrivateCardResult>;
+    decidePrivate(ctx: PrivateContext, args: BotPrivateDecideArgs): Promise<import("@dsh-mobile/protocol").BotPrivateDecideResult>;
+    private consumeLive;
+    private wakeLive;
     listHistory(scope: BotActorScope, cursor?: string, limit?: number, order?: BotHistoryArgs["order"], options?: {
         readonly spaceActor?: SpaceActor;
     }): Promise<BotHistoryPage>;
@@ -179,7 +185,7 @@ export declare class MastraEngine implements BotEngine {
      * does not route spaces refuses bound topics instead of exposing them as ordinary history.
      */
     private assertTopicReadable;
-    readTaskText(scope: BotActorScope, messageId: string): string | null;
+    readTaskText(scope: Pick<BotActorScope, "botId" | "accountId" | "threadId">, messageId: string): string | null;
     private annotateHistory;
     private listRecentHistory;
     listThreads(scope: BotActorScope, options?: {
@@ -192,6 +198,8 @@ export declare class MastraEngine implements BotEngine {
         readonly pinned?: boolean;
         readonly archived?: boolean;
     }): Promise<BotThreadSummary>;
+    private eraseEvidence;
+    private finishErase;
     private eraseThreadMessages;
     clearThread(scope: BotActorScope, threadId: string): Promise<{
         readonly thread: BotThreadSummary;

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { createTool } from "@mastra/core/tools";
 import { BotError, parseMacBrowserAction } from "@dsh-mobile/protocol";
 import { z } from "zod";
+import { detectMemorySecret } from "../memory-guard.js";
 export const MAC_BROWSER = "bot_computer_browser";
 export const MAC_BROWSER_CONFIRM = "bot_computer_browser_confirm";
 // Closed model schema. Neither scripts, management actions nor approval flags are model inputs.
@@ -49,7 +50,8 @@ export function mountMacBrowser(tools, options, bridge, audit, sanitize) {
     const { scope, signal, supportsImages, consumeApproval } = options;
     let pending;
     // Labels and reasons may contain page-controlled text. Exclude URL queries, controls and common secrets.
-    const display = (value, limit) => typeof value === "string"
+    const display = (value, limit, inputText) => typeof value === "string"
+        && !(inputText && value.includes(inputText)) && !detectMemorySecret(value).rejected
         ? sanitize(value.replace(/[\p{Cc}\p{Cf}]/gu, " ").replace(/https?:\/\/\S+/giu, "[URL]"), limit)
         : "";
     const check = () => {
@@ -80,9 +82,9 @@ export function mountMacBrowser(tools, options, bridge, audit, sanitize) {
                     return { error: true, message: "Approval expired or unavailable. Refresh the snapshot." };
                 pending = {
                     requestId: randomUUID(), input,
-                    reason: display(result.reason, 140) || "需要确认网页操作",
+                    reason: display(result.reason, 140, input.text) || "需要确认网页操作",
                     host: typeof result.host === "string" && /^[a-z0-9.-]{1,253}$/i.test(result.host) ? result.host : undefined,
-                    label: display(result.label, 80),
+                    label: display(result.label, 80, input.text),
                 };
                 return { approvalRequired: true, reason: pending.reason, requestId: pending.requestId,
                     next: `Call ${MAC_BROWSER_CONFIRM} with this requestId to request explicit user approval.` };
@@ -142,13 +144,18 @@ export function mountMacBrowser(tools, options, bridge, audit, sanitize) {
         const { text, url, fileName, ...target } = pending.input;
         const { label, reason } = pending;
         const host = pending.host ?? (url ? new URL(url).hostname : undefined);
+        // This preview is also persisted and sent to legacy clients. Never copy free-form input.
+        const option = target.action === "select" && text && label && label !== "select"
+            && /^[\p{L}][\p{L} _-]{0,31}$/u.test(text) && display(text, 32) === text
+            && !/password|passwd|secret|token|credential|cookie|api[_ -]?key|验证码|口令|密码|密钥|令牌/i.test(`${label} ${text}`)
+            ? text : undefined;
         return {
             title: "确认 Mac 专属浏览器操作",
-            summary: [target.action, host, label && `「${label}」`, reason].filter(Boolean).join(" · "),
+            summary: [target.action, host, label && `「${label}」`, option && `选择「${option}」`, reason].filter(Boolean).join(" · "),
             preview: {
                 ...target, ...(host ? { host } : {}), ...(label ? { label } : {}),
                 ...(fileName ? { fileName: display(fileName, 255) } : {}),
-                ...(text !== undefined ? { textLength: text.length } : {}),
+                ...(option ? { option } : text !== undefined ? { textLength: text.length } : {}),
             },
             binding: { ...pending.input },
         };

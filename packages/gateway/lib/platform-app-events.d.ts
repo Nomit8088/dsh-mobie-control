@@ -6,6 +6,7 @@ import type { PlatformBots } from './platform-bots.ts';
 import type { PlatformControl } from './platform-control.ts';
 import type { PlatformStore } from './platform-store.ts';
 export interface RecordAppEventSignalInput {
+    readonly privateApproval?: true;
     readonly accountId: string;
     readonly eventId: string;
     readonly domain: AppEventDomain;

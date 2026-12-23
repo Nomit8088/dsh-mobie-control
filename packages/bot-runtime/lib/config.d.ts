@@ -245,6 +245,13 @@ export interface McpActionPolicy {
     })[];
 }
 export interface BotRuntimeConfig {
+    /** Opt in individual accounts on this node. No flag grants access to a connector. */
+    readonly privateChat?: {
+        readonly accountIds: readonly string[];
+        readonly records: boolean;
+        readonly approval?: boolean;
+        readonly detachedGitlab?: boolean;
+    };
     /** Local rollouts only. No setting disables the authorization fence. */
     readonly p2?: {
         readonly dynamic?: boolean;

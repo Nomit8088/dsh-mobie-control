@@ -378,6 +378,18 @@ export declare const BOT_ERROR_DEFINITIONS: {
         readonly retryable: false;
         readonly message: "confirmation card is closed";
     };
+    readonly "private/stale": {
+        readonly retryable: false;
+        readonly message: "private record has changed";
+    };
+    readonly "private/conflict": {
+        readonly retryable: false;
+        readonly message: "operationId already bound to a different decision";
+    };
+    readonly "private/result-unknown": {
+        readonly retryable: false;
+        readonly message: "check the original private operation before continuing";
+    };
     readonly "schedule/not-found": {
         readonly retryable: false;
         readonly message: "schedule not found";
@@ -882,6 +894,8 @@ export interface BotDeliverableChunk {
     readonly eof: boolean;
 }
 export interface BotPendingConfirmation {
+    /** Server attestation for a live turn started without private approvals. */
+    readonly legacyLive?: true;
     readonly confirmId: string;
     readonly turnId: string;
     readonly toolCallId: string;
@@ -1039,6 +1053,9 @@ export interface BotContextV1 {
     readonly memory?: BotMemoryContext;
     /** Explicit node support. Requires {@link BOT_CAP_THREADS}. */
     readonly threadsSummary?: BotThreadsContext;
+    /** Both private extensions require explicit acceptance. Legacy nodes echo unrecognized caps. */
+    readonly privateRecords?: true;
+    readonly privateApproval?: true;
     /** Explicit node support. Requires {@link BOT_CAP_AGENT_PROFILE}. */
     readonly agentProfile?: true;
     /** Explicit node support. Requires {@link BOT_CAP_SKILLS}. */

@@ -104,10 +104,13 @@ function MentionText({ content, mentions, self }: { content: string; mentions: r
 }
 
 export function ChatBubbleRow({ role, content, time, truncated, avatar, name, runEdges = SOLO, linksEnabled = true, onCopyText, plain = false, lead,
-  tone, selfAvatar, mentions, onAvatarLongPress, avatarLongPressLabel, privateChat, onQuote }: {
+  tone, selfAvatar, mentions, onAvatarLongPress, avatarLongPressLabel, privateChat, onQuote, privateWidth, files, onSelectionChange }: {
   role: "user" | "assistant";
   privateChat?: boolean;
-  onQuote?: ((value: string) => void) | undefined;
+  onQuote?: ((value: string, start?: number) => void) | undefined;
+  privateWidth?: "87%" | "82%" | undefined;
+  files?: ReactNode;
+  onSelectionChange?: ((open: boolean) => void) | undefined;
   onAvatarLongPress?: (() => void) | undefined;
   avatarLongPressLabel?: string | undefined;
   tone?: "bot" | "member";
@@ -161,13 +164,16 @@ export function ChatBubbleRow({ role, content, time, truncated, avatar, name, ru
     paddingHorizontal: metrics.space.md + 2, paddingVertical: metrics.space.sm + 2, gap: metrics.space.xs }}>
     {lead ? <Text style={text(fonts.small, { color: colors.bubbleSelfInk, weight: "600", opacity: 0.72 })}>{lead}</Text> : null}
     {sent?.quotes.length ? <QuoteCards quotes={sent.quotes} /> : null}
-    {sent ? (sent.text ? <ParagraphActions plain text={sent.text} onCopy={onCopyText} onQuote={onQuote}>
+    {sent ? (sent.text ? <ParagraphActions plain sourceOffsets={!!privateWidth} text={sent.text} onCopy={onCopyText} onQuote={onQuote}
+      onSelectionChange={onSelectionChange}>
       <MentionText content={sent.text} mentions={mentions} self />
     </ParagraphActions> : null) : hasText ? <MentionText content={content} mentions={mentions} self /> : null}
+    {files}
     {truncated ? <Text style={text(fonts.tiny, { color: colors.bubbleSelfInk, opacity: 0.72 })}>内容过长 · 已截断</Text> : null}
   </View>;
-  const column = <View style={{ alignSelf: "flex-end", alignItems: "flex-end", maxWidth: selfAvatar ? "100%" : "80%", flexShrink: 1,
-    ...(sent?.quotes.length && { width: "80%" as const }),
+  const width = privateWidth ?? "80%";
+  const column = <View style={{ alignSelf: "flex-end", alignItems: "flex-end", maxWidth: selfAvatar ? "100%" : width, flexShrink: 1,
+    ...(sent?.quotes.length && { width }),
     gap: metrics.space.xs, marginTop: runEdges.first || selfAvatar ? 0 : -metrics.space.sm }}>
     {toggle ? <Pressable onLongPress={toggle} delayLongPress={320} accessibilityHint={label}
       accessibilityActions={[{ name: "longpress", label }]}

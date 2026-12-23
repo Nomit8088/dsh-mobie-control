@@ -1,5 +1,5 @@
-import { randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { mkdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
@@ -22,6 +22,7 @@ import {
   botValueCanonicalJson,
   isBotGroupId,
   isBotId,
+  isCompleteBrowserPreview,
   parseBotCoordResult,
   toBotWireError,
   type BotActiveTurnSnapshot,
@@ -32,6 +33,8 @@ import {
   type BotHistoryItem,
   type BotHistoryPage,
   type BotPendingConfirmation,
+  type BotPrivateCardArgs,
+  type BotPrivateDecideArgs,
   type BotReasoningEffort,
   type BotSchedule,
   type BotThreadSummary,
@@ -69,6 +72,9 @@ import { asksTaskStatus, instructionOf, permitsDelegation, requestedRoute, turnI
 import { selectContextHistory, selectContextMemories, contextCacheKey } from "./context-budget.ts";
 import { appConnectorAccessForSchedule, type AppConnectorAccess } from "../app-connector-access.ts";
 import type { BotAppConnections } from "../app-connections.ts";
+import type { PrivateGitlab } from "../private-gitlab.ts";
+import { PrivateApprovals, liveRecord, verifyLivePreview } from "./private-approvals.ts";
+import { detectMemorySecret } from "../memory-guard.ts";
 import { createDshDispatchTools, isDshWriteTool } from "../capabilities/dsh-dispatch.ts";
 import type { BotDshDispatch } from "../dsh-dispatch.ts";
 import { ExecutionTargets } from "../execution-target.ts";
@@ -141,6 +147,7 @@ import type {
   BotSendTurnInput,
   BotStreamEvent,
   GroupExecutionContext,
+  PrivateContext,
 } from "./types.ts";
 
 export type BotModelResolver = (
@@ -164,6 +171,7 @@ export interface MastraEngineOptions {
   readonly computerBridge?: ComputerBridgeServer;
   readonly skillManager?: BotSkillManager;
   readonly appConnections?: BotAppConnections;
+  readonly privateGitlab?: PrivateGitlab;
   readonly dshDispatch?: BotDshDispatch;
   readonly executionTargets?: boolean;
   readonly listEnvironments?: BotPlatformSync["listEnvironments"];
@@ -213,6 +221,7 @@ interface PendingApprovalWaiter {
 
 interface ActiveTurnHandle {
   readonly turnId: string;
+  readonly grantEpoch: number;
   readonly requestId: string;
   readonly botId: string;
   readonly accountId: string;
@@ -457,6 +466,15 @@ function toRecordPreview(value: unknown): Record<string, unknown> {
   return value === undefined ? {} : { value };
 }
 
+function liveToolOutcome(tool: string, result: unknown) {
+  const record = toRecordPreview(result);
+  if (record.actionSkipped === true) return "not_executed";
+  if (record.unknown || /unknown|timeout|disconnected/.test(String(record.code ?? ""))) return "unknown";
+  if (record.error || record.ok === false || record.status === "failed") return "failed";
+  if (tool === MAC_BROWSER_CONFIRM && record.ok !== true && !(typeof record.tabId === "string" && record.tabId.trim())) return "unknown";
+  return "succeeded";
+}
+
 function describeToolApproval(toolName: string, args: Record<string, unknown>): { title: string; summary: string } {
   switch (toolName) {
     case "bot_gitlab_write": {
@@ -669,6 +687,7 @@ export class MastraEngine implements BotEngine {
   readonly #now: () => number;
 
   readonly #activeTurns = new Map<string, ActiveTurnHandle>();
+  readonly #activeErasures = new Set<string>();
   readonly #historyWindowTurns = new Map<string, {
     readonly keptIds?: ReadonlySet<string>;
     readonly coveredMessageIds: ReadonlySet<string>;
@@ -683,6 +702,7 @@ export class MastraEngine implements BotEngine {
   readonly #computerTurns = new Map<string, ComputerTurnState>();
   #computerTakeoverActive = false;
   readonly #approvalWaiters = new Map<string, PendingApprovalWaiter>();
+  readonly #privateApprovals: PrivateApprovals;
   readonly #mcpCleanups = new Set<() => Promise<void>>();
   /** Per-schedule FIFO of tool cleanups for in-flight unattended wakes. */
   readonly #scheduleRunCleanups = new Map<string, Array<() => Promise<void>>>();
@@ -718,6 +738,9 @@ export class MastraEngine implements BotEngine {
       id: `bot-runtime-libsql-${options.config.nodeId}`,
       url: `file:${this.#mastraDbPath}`,
     });
+    this.#privateApprovals = new PrivateApprovals({ ledger: this.#ledger, storage: this.#storage,
+      now: this.#now, gitlab: options.privateGitlab,
+      original: (botId, accountId, threadId, messageId) => this.readTaskText({ botId, accountId, threadId }, messageId) });
     this.#memory = new Memory({
       storage: this.#storage,
       options: {
@@ -1107,6 +1130,15 @@ export class MastraEngine implements BotEngine {
       if (definition.ready && !definition.deleted) this.loadPersonalBot(definition);
     }
 
+    for (const pending of this.#ledger.coord.pendingErasures()) {
+      const { botId, accountId, threadId, mode, store, beforeHash } = pending;
+      if (!mode || !this.#ledger.threads.getThread(botId, accountId, threadId)) continue;
+      const current = await this.eraseEvidence(botId, accountId, threadId).catch(() => null);
+      if (!current || current.store !== store) continue;
+      if (current.empty) this.finishErase(botId, accountId, threadId, mode);
+      else if (current.beforeHash === beforeHash) this.#ledger.coord.cancelErase(botId, accountId, threadId);
+    }
+    await this.#privateApprovals.recover();
     const now = this.#now();
     // 1. Reconcile any crashed in-flight turns -> dispatched becomes `unknown` (never replayed)
     const crashed = this.#ledger.reconcileCrashedTurns(now);
@@ -1786,6 +1818,7 @@ export class MastraEngine implements BotEngine {
     dshTools?: BotToolMap,
     groupContext?: GroupExecutionContext,
     loadPublicMcp = true,
+    privateTurnId?: string,
   ): Promise<{
     tools: BotToolMap;
     cleanup: () => Promise<void>;
@@ -1972,7 +2005,7 @@ export class MastraEngine implements BotEngine {
       // Wrap tool execution with synchronous access re-check before invoking tool body.
       const fencedTools: BotToolMap = {};
       for (const [key, tool] of Object.entries(assembled)) {
-        if (!assertAccess || !tool.execute) {
+        if ((!assertAccess && !privateTurnId) || !tool.execute) {
           fencedTools[key] = tool;
           continue;
         }
@@ -1996,13 +2029,35 @@ export class MastraEngine implements BotEngine {
         const wrapped = Object.create(Object.getPrototypeOf(tool)) as typeof tool;
         Object.assign(wrapped, tool, {
           execute: async (inputData: unknown, ctx: unknown) => {
-            assertAccess(permission);
-            const result = await origExecute(inputData as any, ctx as any);
-            if (permission || groupContext) {
-              signal.throwIfAborted();
-              assertAccess(permission);
+            assertAccess?.(permission);
+            const callId = (ctx as { agent?: { toolCallId?: string } } | undefined)?.agent?.toolCallId;
+            const records = privateTurnId && callId ? this.#ledger.privateRecords : undefined;
+            const gated = records?.liveExecution(privateTurnId!, callId!, "running", this.#now());
+            if (records && !gated) {
+              const args = key === "bot_web_search" && searchCfg?.backend && !extraTools[key] && tool.inputSchema instanceof z.ZodType
+                ? tool.inputSchema.safeParse(inputData) : undefined;
+              const { query, maxResults } = toRecordPreview(args?.success ? args.data : undefined);
+              const binding = typeof query === "string" && !detectMemorySecret(query).rejected
+                ? { query, ...(typeof maxResults === "number" ? { maxResults } : {}) } : undefined;
+              records.step(privateTurnId!, callId!, key, "running", this.#now(), binding);
             }
-            return result;
+            try {
+              const result = await origExecute(inputData as any, ctx as any);
+              if (permission || groupContext) {
+                signal.throwIfAborted();
+                assertAccess?.(permission);
+              }
+              if (gated) {
+                records!.liveExecution(privateTurnId!, callId!, liveToolOutcome(key, result), this.#now());
+              }
+              return result;
+            } catch (error) {
+              if (gated) {
+                const failed = error instanceof BotError && ["connector/auth-failed", "schedule/not-found", "protocol/args-invalid"].includes(error.code);
+                records!.liveExecution(privateTurnId!, callId!, failed ? "failed" : "unknown", this.#now());
+              }
+              throw error;
+            }
           },
         });
         fencedTools[key] = wrapped;
@@ -2103,6 +2158,7 @@ export class MastraEngine implements BotEngine {
           threadId,
           attachments: (attachments ?? []).map(a => ({ id: a.attachmentId, sha256: a.sha256 })),
           modelOverride: requestedModel ?? null,
+          ...(input.retryRead ? { retryRead: input.retryRead } : {}),
           ...(groupContext && attachments?.length ? { attachmentBotId: attachmentScope.botId } : {}),
         }),
         "utf8",
@@ -2111,6 +2167,15 @@ export class MastraEngine implements BotEngine {
 
     // Settled requests can be replayed even if their attachment files or model configuration have changed.
     const previous = this.#ledger.getTurnByRequestId(intentBotId, scope.accountId, requestId);
+    const records = this.#ledger.privateRecords;
+    if (input.retryRead && !previous) {
+      if (!input.privateRecords || groupContext || input.spaceTarget || attachments?.length || !assertAccess
+        || requestId !== input.retryRead.requestId || text !== "重新查询" || this.#ledger.spaces.threadScope(scope.botId, scope.accountId, threadId)) {
+        throw new BotError("permission/denied");
+      }
+      assertAccess("search");
+      records.retry(scope, input.retryRead, this.#now(), false);
+    }
     const effectiveModel = previous
       ? previous.model ?? scope.defaultModel ?? scope.allowedModels[0] ?? "unknown"
       : this.resolveTurnModel(scope, requestedModel);
@@ -2186,6 +2251,7 @@ export class MastraEngine implements BotEngine {
     const done = new Promise<void>(resolve => { finishHandle = resolve; });
     const handle: ActiveTurnHandle = {
       turnId,
+      grantEpoch: scope.botGrantEpoch,
       requestId,
       botId: intentBotId,
       accountId: scope.accountId,
@@ -2271,6 +2337,58 @@ export class MastraEngine implements BotEngine {
       }
 
       const userMessageId = `user:${turnId}`;
+      const operation = input.privateRecords && !groupContext ? records.begin(scope, turnId, requestId, now,
+        spaceRoute?.spaceId && (spaceRoute.mode === "primary" || spaceRoute.mode === "temporary")
+          ? { mode: spaceRoute.mode, spaceId: spaceRoute.spaceId, contextId: spaceRoute.contextId } : undefined,
+        input.retryRead?.operationId) : undefined;
+      if (input.retryRead) {
+        const check = () => { turnController.signal.throwIfAborted(); checkSpace(); assertAccess!("search"); };
+        if (!operation || !memory || spaceRoute?.spaceId) throw new BotError("permission/denied");
+        handle.spaceCheck = check;
+        check();
+        const search = resolveBotSearchOptions(scope.botId, this.#options.searchByBot, this.#options.defaultSearch);
+        const tool = assembleBotTools({ scope, ledger: this.#ledger, signal: turnController.signal,
+          search: search && { ...search, now: this.#now } }).bot_web_search;
+        if (!tool?.execute || tool.requireApproval) throw new BotError("capability/unavailable");
+        const args = this.#ledger.coord.atomic(() => {
+          const binding = records.retry(scope, input.retryRead!, this.#now(), true);
+          this.#ledger.markTurnDispatched(turnId, this.#now());
+          return binding;
+        });
+        yield { type: "started", turnId, requestId, threadId, model: effectiveModel, startedAt: now };
+        const toolCallId = randomUUID();
+        const toolName = "bot_web_search";
+        records.step(turnId, toolCallId, toolName, "running", this.#now(), args);
+        yield { type: "tool_progress", turnId, threadId, toolCallId, toolName, phase: "started", at: this.#now() };
+        check();
+        const result = await tool.execute(args, {}) as { results?: { title: string; url: string; snippet: string }[]; code?: string };
+        check();
+        const failed = !Array.isArray(result.results);
+        records.step(turnId, toolCallId, toolName, failed ? "failed" : "succeeded", this.#now());
+        yield { type: "tool_progress", turnId, threadId, toolCallId, toolName, phase: failed ? "failed" : "completed", at: this.#now() };
+        if (failed) throw new BotError(result.code === "search/quota-exceeded" || result.code === "search/timeout" ? result.code : "search/failed");
+        const collector = createBotTurnSourceCollector();
+        collector.addToolResult(toolName, result);
+        const { sources } = collector.snapshot();
+        const excerpts = result.results!.map(item => [item.title, item.snippet].map(s => s.replace(/[\p{Cc}\p{Cf}]/gu, " ").slice(0, 1600))
+          .filter(s => s && !detectMemorySecret(s).rejected).map(s => `    ${s}`).join("\n")).filter(Boolean);
+        const reply = excerpts.join("\n\n") || "未找到相关结果。";
+        const store = await this.#storage.getStore("memory");
+        if (!store) throw new BotError("turn/failed");
+        check();
+        const assistantMessageId = `search:${turnId}`;
+        const finishedAt = this.#now();
+        await store.saveMessages({ messages: [{ id: assistantMessageId, threadId, resourceId: memory.resource, role: "assistant",
+          createdAt: new Date(finishedAt), content: { format: 2, parts: [{ type: "text", text: reply }] } }] });
+        try { check(); } catch (error) { await this.#memory.deleteMessages([assistantMessageId]); throw error; }
+        records.bindAssistant(turnId, assistantMessageId, finishedAt);
+        if (sources.length) this.#ledger.recordTurnEvidence(turnId, assistantMessageId, { sources });
+        this.#ledger.settleTurn(turnId, "completed", { usage: totalUsage, estimatedTokens: 0 }, finishedAt);
+        settled = true;
+        yield { type: "terminal", turnId, requestId, threadId, status: "completed", text: reply, assistantMessageId,
+          ...(sources.length ? { sources } : {}), usage: totalUsage, finishedAt };
+        return;
+      }
       const author = groupContext
         ? { id: "group-participant", name: "Current group participant", role: "user" }
         : { id: scope.accountId, name: scope.accountId, role: "user" };
@@ -2388,7 +2506,7 @@ export class MastraEngine implements BotEngine {
                 : !indexed?.spaceId;
               recent = sameSpace && receipt.dshDispatches.length === 1 ? receipt.dshDispatches[0] : undefined;
             }
-            if (m.role !== "user" && (receipt?.dshDispatches?.length || receipt?.connectorHints?.length || receipt?.sources?.length)) {
+            if (m.role !== "user" && (m.id.startsWith("search:") || receipt?.dshDispatches?.length || receipt?.connectorHints?.length || receipt?.sources?.length)) {
               Object.assign(m, { role: "tool", content: {}, text: "" });
             }
           }
@@ -2585,6 +2703,7 @@ export class MastraEngine implements BotEngine {
         dsh?.tools,
         groupContext,
         !dynamic || publicSearch,
+        operation ? turnId : undefined,
       );
       if (!assembled.computerMounted && computerTurnState) {
         this.#computerTurns.delete(turnId);
@@ -2850,6 +2969,7 @@ export class MastraEngine implements BotEngine {
 
       const toolCallsById = new Map<string, { readonly toolName: string; readonly args: Record<string, unknown> }>();
       let detached: PendingAction | undefined;
+      let detachedComment: string | undefined;
       let continueLoop = true;
       while (continueLoop) {
         continueLoop = false;
@@ -2900,6 +3020,7 @@ export class MastraEngine implements BotEngine {
               toolCallsById.set(toolCallId, { toolName, args: callArgs });
             }
             const summary = formatComputerToolProgressSummary(toolName, "started", callArgs);
+            if (operation) records.step(turnId, toolCallId, toolName, "preparing", this.#now());
             yield {
               type: "tool_progress",
               turnId,
@@ -2924,9 +3045,16 @@ export class MastraEngine implements BotEngine {
                 typeof rawResult === "object" &&
                 (rawResult as { ok?: unknown }).ok === false,
             );
-            const isErr = Boolean(payload?.isError) || isStructuredError || isExecFailure;
+            const browserOutcome = toolName === MAC_BROWSER_CONFIRM ? liveToolOutcome(toolName, rawResult) : undefined;
+            // The progress wire has no skipped/unknown terminal. Let the card supply the final state.
+            const unconfirmed = browserOutcome === "not_executed" || browserOutcome === "unknown";
+            const isErr = Boolean(payload?.isError) || isStructuredError || isExecFailure || browserOutcome === "failed";
+            if (operation && !records.liveExecution(turnId, toolCallId, isErr ? "failed" : "unknown", this.#now())) {
+              records.step(turnId, toolCallId, toolName, isErr || toRecordPreview(rawResult).error ? "failed" : "succeeded", this.#now());
+            }
             if (!isErr) sourceCollector.addToolResult(toolName, rawResult);
-            const summary = shared ? undefined : isErr
+            const summary = shared ? undefined : unconfirmed
+              ? (browserOutcome === "not_executed" ? "已跳过，未执行" : "执行结果待核实") : isErr
               ? (formatComputerToolProgressSummary(toolName, "failed", cachedCall?.args, rawResult) ??
                   publicWebFailureSummary(toolName, rawResult))
               : formatComputerToolProgressSummary(toolName, "completed", cachedCall?.args, rawResult);
@@ -2948,7 +3076,7 @@ export class MastraEngine implements BotEngine {
               threadId,
               toolCallId,
               toolName,
-              phase: isErr ? "failed" : "completed",
+              phase: unconfirmed ? "progress" : isErr ? "failed" : "completed",
               ...(summary ? { summary } : {}),
               ...(deliverableIds.length > 0 ? { deliverableIds } : {}),
               at: this.#now(),
@@ -2956,6 +3084,7 @@ export class MastraEngine implements BotEngine {
           } else if (cType === "tool-error") {
             const toolCallId = String(payload?.toolCallId ?? "");
             const toolName = String(payload?.toolName ?? "");
+            if (operation && !records.liveExecution(turnId, toolCallId, "unknown", this.#now())) records.step(turnId, toolCallId, toolName, "failed", this.#now());
             const cachedCall = toolCallId ? toolCallsById.get(toolCallId) : undefined;
             const summary = shared ? undefined :
               formatComputerToolProgressSummary(toolName, "failed", cachedCall?.args, payload?.error) ??
@@ -3112,6 +3241,21 @@ export class MastraEngine implements BotEngine {
           const summary = !approvalDetails && spaceRoute?.spaceId && pendingApproval.toolName.startsWith("bot_schedule_")
             ? `${described.summary} · space ${spaceRoute.spaceId}` : described.summary;
           const ttlMs = this.#options.confirmationTtlMs ?? BOT_DEFAULT_LIMITS.confirmationTtlMs;
+          if (operation && input.privateApproval && this.#options.privateGitlab && input.appConnectorActor && assertAccess
+            && approvalCount === 1 && pendingApproval.toolName === "bot_gitlab_write" && memory && !groupContext && !attachments?.length
+            && (toolCallsById.size === 0 || (toolCallsById.size === 1 && toolCallsById.has(pendingApproval.toolCallId)))
+            && !input.spaceTarget && !spaceRoute?.spaceId && !dshDispatches.length) {
+            const actor = input.appConnectorActor;
+            checkTurn();
+            if (actor.accountId !== scope.accountId || actor.nodeId !== scope.nodeId || actor.botId !== scope.botId
+              || actor.authEpoch.botGrant !== scope.botGrantEpoch) throw new BotError("permission/denied");
+            const retired = await this.#privateApprovals.prepare({ actor, threadId, turnId, confirmId, argsDigest, signal: turnController.signal,
+              assertAccess: () => { checkTurn(); assertAccess("connectors"); } }, operation.source, text, pendingApproval.runId,
+              pendingApproval.toolCallId, pendingApproval.args, ttlMs,
+              { ...(hasUsage ? { usage: totalUsage } : {}), estimatedTokens: estimateFallbackTokens() });
+            checkTurn();
+            if (retired) { detachedComment = confirmId; break; }
+          }
           if (input.detachDispatch && approvalCount === 1 && pendingApproval.toolName === "bot_dsh_dispatch"
             && dshDetails && dshSession && dshService && dsh && memory && !groupContext && !attachments?.length
             && !input.spaceTarget && !spaceRoute?.spaceId && !dshDispatches.length) {
@@ -3133,7 +3277,7 @@ export class MastraEngine implements BotEngine {
               break;
             }
           }
-          const created = this.#ledger.createConfirmation({
+          const live = {
             confirmId,
             nodeId: scope.nodeId,
             botId: scope.botId,
@@ -3148,6 +3292,12 @@ export class MastraEngine implements BotEngine {
             allowTurnGrant,
             ttlMs,
             now: this.#now(),
+          };
+          const created = this.#ledger.coord.atomic(() => {
+            const row = this.#ledger.createConfirmation(live);
+            if (operation && input.privateApproval && !isDshWriteTool(row.toolName)) records.register(liveRecord(row, operation.source));
+            else if (operation) records.step(turnId, row.toolCallId, row.toolName, "waiting", row.createdAt);
+            return row;
           });
 
           const confirmation: BotPendingConfirmation = {
@@ -3197,6 +3347,10 @@ export class MastraEngine implements BotEngine {
 
           const decisionOutcome = await approvalPromise;
           handle.status = "running";
+          if (operation && (!input.privateApproval || isDshWriteTool(created.toolName))
+            && (decisionOutcome.kind !== "decision" || !decisionOutcome.approved)) {
+            records.step(turnId, created.toolCallId, created.toolName, "stopped", this.#now());
+          }
 
           if (decisionOutcome.kind === "aborted") {
             const retired = this.#ledger.retireConfirmationsForTurn(
@@ -3451,7 +3605,14 @@ export class MastraEngine implements BotEngine {
         });
       }
 
-      if (detached) {
+      if (operation && assistantMessageId) records.bindAssistant(turnId, assistantMessageId, this.#now());
+      if (detachedComment) {
+        if (toolsCleanup) await toolsCleanup();
+        toolsCleanup = null;
+        checkTurn();
+        this.#privateApprovals.activate(detachedComment);
+        this.#activeTurns.delete(turnId);
+      } else if (detached) {
         if (toolsCleanup) await toolsCleanup();
         toolsCleanup = null;
         checkTurn();
@@ -3651,27 +3812,63 @@ export class MastraEngine implements BotEngine {
   }
 
   async cancelTurn(scope: BotActorScope, turnId: string, reason?: string): Promise<void> {
+    const { threadId } = scope;
     const handle = this.#activeTurns.get(turnId);
     if (!handle) {
       const stored = this.#ledger.getTurnById(turnId);
-      if (!stored || stored.botId !== scope.botId || stored.accountId !== scope.accountId) {
+      if (!stored || stored.botId !== scope.botId || stored.accountId !== scope.accountId || stored.threadId !== threadId
+        || stored.status !== "cancelled" || scope.nodeId !== this.#config.nodeId) {
         throw new BotError("turn/not-found");
       }
       return;
     }
-    if (handle.botId !== scope.botId || handle.accountId !== scope.accountId) {
+    if (handle.botId !== scope.botId || handle.accountId !== scope.accountId || handle.threadId !== threadId || scope.nodeId !== this.#config.nodeId
+      || handle.grantEpoch !== scope.botGrantEpoch) {
       throw new BotError("permission/denied", "cannot cancel another user's turn");
     }
+    if (handle.abortReason || handle.controller.signal.aborted || this.#ledger.getActiveTurn(handle.botId, handle.accountId)?.turnId !== turnId) {
+      throw new BotError("turn/not-found");
+    }
+    handle.spaceCheck?.();
     handle.abortReason = "cancelled";
     handle.controller.abort(new BotError("turn/cancelled", reason ?? "cancelled by user"));
   }
 
   async respondConfirmation(input: BotRespondConfirmationInput): Promise<void> {
+    this.consumeLive(input);
+    this.wakeLive(input);
+  }
+
+  privateDetails(ctx: PrivateContext, args: BotPrivateCardArgs) { return this.#privateApprovals.details(ctx, args); }
+
+  decidePrivate(ctx: PrivateContext, args: BotPrivateDecideArgs) {
+    const input = { ...args, scope: ctx.scope };
+    return this.#privateApprovals.decide(ctx, args, () => this.consumeLive(input), () => this.wakeLive(input));
+  }
+
+  private consumeLive(input: BotRespondConfirmationInput) {
     const { scope, confirmId, turnId, toolCallId, argsDigest, decision } = input;
     const now = this.#now();
 
     this.enforceSpaceGrants();
-    if (this.#activeTurns.get(turnId)?.abortReason === "revoked") throw new BotError("confirm/not-found");
+    const active = this.#activeTurns.get(turnId);
+    if (active?.abortReason || active?.controller.signal.aborted) throw new BotError("confirm/not-found");
+    if (active && (active.botId !== scope.botId || active.accountId !== scope.accountId || scope.nodeId !== this.#config.nodeId
+      || active.grantEpoch !== scope.botGrantEpoch)) {
+      throw new BotError("confirm/mismatch");
+    }
+    const pending = this.#ledger.getConfirmation(confirmId);
+    if (pending?.status === "pending" && pending.turnId === turnId) {
+      if (!active || !this.#approvalWaiters.has(confirmId)) throw new BotError("confirm/not-found");
+      active.spaceCheck?.();
+      const card = this.#ledger.privateRecords.card({ ...scope, threadId: active.threadId }, confirmId);
+      if (card && decision.approved) {
+        if (decision.grantScope === "turn" && !pending.allowTurnGrant) throw new BotError("confirm/mismatch");
+        verifyLivePreview(card, pending);
+      } else if (decision.approved && pending.toolName === MAC_BROWSER_CONFIRM && !isCompleteBrowserPreview(pending.argsPreview)) {
+        throw new BotError("private/stale");
+      }
+    }
     // Atomic verification & single-use consumption in ledger.sqlite BEFORE waking tool execution
     this.#ledger.consumeConfirmation({
       confirmId,
@@ -3682,6 +3879,7 @@ export class MastraEngine implements BotEngine {
       toolCallId,
       argsDigest,
       approved: decision.approved,
+      ...(decision.approved && { grantScope: decision.grantScope ?? "once" }),
       now,
     });
 
@@ -3698,7 +3896,9 @@ export class MastraEngine implements BotEngine {
           : "approved"
         : "declined",
     });
+  }
 
+  private wakeLive({ confirmId, decision }: BotRespondConfirmationInput) {
     const waiter = this.#approvalWaiters.get(confirmId);
     if (waiter) {
       waiter.resolve({
@@ -3796,6 +3996,7 @@ export class MastraEngine implements BotEngine {
    * does not route spaces refuses bound topics instead of exposing them as ordinary history.
    */
   private assertTopicReadable(scope: BotActorScope, threadId: string, spaceActor?: SpaceActor): void {
+    if (this.#ledger.coord.erasing(scope.botId, scope.accountId, threadId)) throw new BotError("turn/busy");
     if (!this.#ledger.spaces.threadScope(scope.botId, scope.accountId, threadId)) return;
     const spaces = this.#options.spaces;
     if (!spaces) throw scopeDenied();
@@ -3811,7 +4012,8 @@ export class MastraEngine implements BotEngine {
     route.grant.check();
   }
 
-  readTaskText(scope: BotActorScope, messageId: string): string | null {
+  readTaskText(scope: Pick<BotActorScope, "botId" | "accountId" | "threadId">, messageId: string): string | null {
+    if (this.#ledger.coord.erasing(scope.botId, scope.accountId, scope.threadId)) return null;
     const db = this.#historyDb ??= new DatabaseSync(this.#mastraDbPath, { readOnly: true });
     const row = db.prepare(`SELECT content FROM ${TABLE_MESSAGES}
       WHERE thread_id = ? AND "resourceId" = ? AND id = ? AND role = 'user'`)
@@ -3890,20 +4092,64 @@ export class MastraEngine implements BotEngine {
     return this.#ledger.threads.updateThread(scope.botId, scope.accountId, threadId, patch, this.#now());
   }
 
-  private async eraseThreadMessages(scope: BotActorScope, threadId: string) {
+  private async eraseEvidence(botId: string, accountId: string, threadId: string) {
+    const thread = await this.#memory.getThreadById({ threadId });
+    const resource = botResourceId(botId, accountId);
+    if (thread && thread.resourceId !== resource) throw new BotError("permission/denied");
+    // A newly initialized, empty database is not evidence that the original messages were deleted.
+    const { dev, ino, birthtimeNs } = statSync(this.#mastraDbPath, { bigint: true });
+    const store = `${dev}:${ino}:${birthtimeNs}`;
+    const db = this.#historyDb ??= new DatabaseSync(this.#mastraDbPath, { readOnly: true });
+    const hash = createHash("sha256").update(JSON.stringify(thread ?? null));
+    let count = 0;
+    for (const row of db.prepare(`SELECT * FROM ${TABLE_MESSAGES} WHERE thread_id=? ORDER BY id`).iterate(threadId)) {
+      if (row.resourceId !== resource) throw new BotError("permission/denied");
+      hash.update(JSON.stringify(row));
+      count++;
+    }
+    return { store, beforeHash: hash.digest("hex"), empty: !thread && !count, count };
+  }
+
+  private finishErase(botId: string, accountId: string, threadId: string, mode: "clear" | "delete") {
+    this.#actions.clear(this.#config.nodeId, accountId, botId);
+    return this.#ledger.coord.atomic(() => {
+      this.#ledger.forgetSpaceThread(botId, accountId, threadId, { keepBinding: mode === "clear" });
+      if (mode === "delete") this.#ledger.threads.deleteThreadRecord(botId, accountId, threadId, this.#now());
+      else return this.#ledger.threads.clearThreadData(botId, accountId, threadId, this.#now());
+    });
+  }
+
+  private async eraseThreadMessages(scope: BotActorScope, threadId: string, mode: "clear" | "delete") {
     const { botId, accountId } = scope;
-    const existing = await this.#memory.getThreadById({ threadId });
+    const before = await this.eraseEvidence(botId, accountId, threadId);
     for (const handle of this.#activeTurns.values()) {
       if (handle.botId === botId && handle.accountId === accountId && handle.threadId === threadId) throw new BotError('turn/busy');
     }
-    this.#ledger.coord.beginErase(botId,accountId,threadId);
+    if (this.#activeErasures.has(threadId)) throw new BotError("turn/busy");
+    const coord = this.#ledger.coord;
+    const pending = coord.pendingErasures().find(r => r.botId === botId && r.accountId === accountId && r.threadId === threadId);
+    if (pending && pending.mode && (pending.mode !== mode || pending.store !== before.store)) throw new BotError("turn/busy");
+    if (!pending) coord.beginErase(botId, accountId, threadId, { mode, ...before });
+    this.#activeErasures.add(threadId);
     try {
-      if (existing) await this.#memory.deleteThread(threadId);
-    } catch (error) {
-      // Only a confirmed intact store can restore the old pending cards.
-      if (await this.#memory.getThreadById({threadId}).catch(()=>null)) this.#ledger.coord.cancelErase(botId,accountId,threadId);
-      else this.#ledger.coord.purge(botId,accountId,threadId);
-      throw error;
+      if (!before.empty) {
+        try {
+          await this.#memory.deleteThread(threadId);
+        } catch (error) {
+          const current = await this.eraseEvidence(botId, accountId, threadId).catch(() => null);
+          if (current && current.store === before.store) {
+            if (current.empty) this.finishErase(botId, accountId, threadId, mode);
+            else if (current.beforeHash === (pending ? pending.beforeHash : before.beforeHash)) coord.cancelErase(botId, accountId, threadId);
+          }
+          throw error;
+        }
+        const after = await this.eraseEvidence(botId, accountId, threadId);
+        if (!after.empty || after.store !== before.store) throw new BotError("turn/busy");
+      }
+      const cleared = this.finishErase(botId, accountId, threadId, mode);
+      return { cleared, count: before.count };
+    } finally {
+      this.#activeErasures.delete(threadId);
     }
   }
 
@@ -3918,19 +4164,11 @@ export class MastraEngine implements BotEngine {
         throw new BotError("turn/busy", "cannot clear thread while a turn is active on it");
       }
     }
-    const resourceId = botResourceId(scope.botId, scope.accountId);
-    const existingMessages = await this.loadChronologicalThreadMessages(threadId, resourceId);
-    await this.eraseThreadMessages(scope,threadId);
-
-    // Clear ONLY L3 summary and thread history index (L1/L2 memories remain untouched)
-    this.#actions.clear(scope.nodeId, scope.accountId, scope.botId);
-    const cleared = this.#ledger.threads.clearThreadData(scope.botId, scope.accountId, threadId, now);
-    // P7: the topic keeps its primary space; its temporary contexts and their history go with the messages.
-    this.#ledger.forgetSpaceThread(scope.botId, scope.accountId, threadId, { keepBinding: true });
+    const { cleared, count } = await this.eraseThreadMessages(scope, threadId, "clear");
     await this.ensureThread(scope.botId, scope.accountId, threadId, current.title);
     return {
-      thread: cleared.thread,
-      clearedMessages: Math.max(existingMessages.length, cleared.clearedIndexCount),
+      thread: cleared!.thread,
+      clearedMessages: Math.max(count, cleared!.clearedIndexCount),
     };
   }
 
@@ -3948,10 +4186,7 @@ export class MastraEngine implements BotEngine {
     if (this.#ledger.countActiveSchedulesForThread(scope.botId, scope.accountId, threadId) > 0) {
       throw new BotError("thread/has-active-schedules", "thread has active schedules; pause or delete them first");
     }
-    await this.eraseThreadMessages(scope,threadId);
-    this.#ledger.threads.deleteThreadRecord(scope.botId, scope.accountId, threadId, now);
-    this.#actions.clear(scope.nodeId, scope.accountId, scope.botId);
-    this.#ledger.forgetSpaceThread(scope.botId, scope.accountId, threadId, { keepBinding: false });
+    await this.eraseThreadMessages(scope, threadId, "delete");
   }
 
   // -------------------------------------------------------------------------
@@ -4236,6 +4471,7 @@ export class MastraEngine implements BotEngine {
 
     // 2. Retire all pending confirmation cards & unblock any waiters
     const retired = this.#ledger.retireConfirmationsForUser(botId, accountId, "revoked", now);
+    this.#ledger.privateRecords.purge(botId, accountId, undefined, now);
     for (const c of retired) {
       const waiter = this.#approvalWaiters.get(c.confirmId);
       if (waiter) {

@@ -585,25 +585,17 @@ export class PlatformBotPush {
 
     const targetDigest = digest([
       input.botId, input.accountId, input.threadId, input.kind, input.confirmId ?? null, input.occurredAt, input.expiresAt,
+      ...(input.privateApproval ? ['privateApproval'] : []),
     ]);
     requirePlatform(!previous || previous.target_digest === targetDigest, 'operation/conflict');
+    const recordSignal = () => this.appEvents?.recordSignal({
+      accountId: input.accountId, eventId: input.eventId, domain: 'bot', kind: input.kind,
+      target: { nodeId, botId: input.botId, threadId: input.threadId, ...(input.confirmId && { confirmId: input.confirmId }) },
+      occurredAt: input.occurredAt, expiresAt: input.expiresAt, privateApproval: input.privateApproval,
+    }, now);
     if (previous) {
-      if (this.appEvents) {
-      const target = input.kind === 'bot/confirm-request' && input.confirmId
-        ? { nodeId, botId: input.botId, threadId: input.threadId, confirmId: input.confirmId }
-        : { nodeId, botId: input.botId, threadId: input.threadId };
-      this.appEvents.recordSignal({
-        accountId: input.accountId,
-        eventId: input.eventId,
-        domain: 'bot',
-        kind: input.kind,
-        target,
-        occurredAt: input.occurredAt,
-        expiresAt: input.expiresAt,
-      }, now);
-    }
-
-    return this.eventStats(nodeId, input.eventId);
+      if (!previous.revoked) recordSignal();
+      return this.eventStats(nodeId, input.eventId);
     }
 
     this.checkNewEvent(nodeId);
@@ -617,6 +609,9 @@ export class PlatformBotPush {
       input.expiresAt + BOT_PUSH_EVENT_LIFETIME_MS,
     );
 
+    // Neither legacy FCM subscriptions nor external hooks negotiate independent cards.
+    recordSignal();
+    if (input.privateApproval) return this.eventStats(nodeId, input.eventId);
     // 1. Enqueue FCM deliveries for eligible subscribed phones of this account
     if (this.hasDeviceProvider()) {
       const subs = this.all<BotSubRow & { account_id: string }>(
@@ -679,21 +674,6 @@ export class PlatformBotPush {
           acctElig.accountEpoch, acctElig.nodeEpoch, acctElig.grantEpoch, now,
         );
       }
-    }
-
-    if (this.appEvents) {
-      const target = input.kind === 'bot/confirm-request' && input.confirmId
-        ? { nodeId, botId: input.botId, threadId: input.threadId, confirmId: input.confirmId }
-        : { nodeId, botId: input.botId, threadId: input.threadId };
-      this.appEvents.recordSignal({
-        accountId: input.accountId,
-        eventId: input.eventId,
-        domain: 'bot',
-        kind: input.kind,
-        target,
-        occurredAt: input.occurredAt,
-        expiresAt: input.expiresAt,
-      }, now);
     }
 
     return this.eventStats(nodeId, input.eventId);

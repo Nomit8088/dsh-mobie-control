@@ -9,10 +9,13 @@ import type { BotCoordEvent } from "@dsh-mobile/protocol";
  */
 export interface BotTranscriptRow {
   readonly key: string;
-  readonly kind: "message" | "streaming" | "reconnecting" | "recovery" | "history" | "confirmation" | "report";
+  readonly kind: "message" | "streaming" | "reconnecting" | "recovery" | "history" | "confirmation" | "report" | "operation" | "date";
+  readonly turnId?: string;
+  readonly date?: string;
   readonly report?: BotCoordEvent;
   readonly messageId?: string;
   readonly confirmId?: string;
+  readonly pending?: boolean;
   readonly groupKey?: string;
   readonly start?: number;
   readonly section?: { first: boolean; last: boolean; parts: ReplyPart[] };
@@ -84,7 +87,7 @@ export function botScrubTranscript(
         };
       }
     }
-    if (row.kind === "confirmation") return { kind: "date", key: row.key, label: "", awaitingConfirmation: true };
+    if (row.kind === "confirmation") return { kind: "date", key: row.key, label: "", awaitingConfirmation: row.pending ?? true };
     if (row.kind === "streaming") return { key: row.key, kind: "streaming", text: streamingText };
     return { kind: "date", key: row.key, label: "" };
   });

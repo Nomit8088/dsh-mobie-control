@@ -30,7 +30,6 @@ import {
   View,
 } from "react-native";
 import {
-  BOT_ALLOWED_ATTACHMENT_MIME_TYPES,
   BOT_CAP_AGENT_PROFILE,
   BOT_CAP_ATTACHMENTS,
   BOT_CAP_CHAT_FEATURES,
@@ -74,6 +73,17 @@ import { replyTurnId, type BotLoadedDeliverable, type BotStoreSnapshot } from ".
 import { canManageConnector, connectorGuide } from "../store/bot-connector-guide.ts";
 import { planReply, type ReplyPlan } from "../chat/bot-reply-plan.ts";
 import { replyPaintStore, replyRows } from "../chat/bot-reply-view.ts";
+import { privateRecordRows } from "../chat/bot-reply-records.ts";
+import type { ReadingPosition } from "../chat/bot-reading.ts";
+import { PRIVATE_CHAT_V2 } from "../chat/private-chat-variant.ts";
+import { attachmentLabels, inferAttachmentMimeType } from "../chat/private-attachments.ts";
+import { PrivateChatHeader } from "../ui/codex/PrivateChatHeader.tsx";
+import { PrivateReplyMenu } from "../ui/codex/PrivateReplyMenu.tsx";
+import { usePrivateApprovalLocation } from "../ui/codex/PrivateApprovalLocation.tsx";
+import { PrivateComposer, usePrivateDrafts } from "../ui/codex/PrivateComposer.tsx";
+import { PrivateSteps } from "../ui/codex/PrivateSteps.tsx";
+import { PrivateApprovalCard, PrivateApprovalDetails, PrivateApprovalList, usePendingApprovalIds } from "../ui/codex/PrivateApproval.tsx";
+import type { ApprovalNavigation } from "../store/notification-navigation.ts";
 import { BotLatestButton, useBotReading } from "../ui/codex/BotReading.tsx";
 import { ChatZoom } from "../ui/codex/ChatZoom.tsx";
 import { ParagraphActions } from "../ui/codex/ParagraphActions.tsx";
@@ -81,11 +91,13 @@ import { QuoteCards } from "../ui/codex/QuoteCards.tsx";
 import { decodeQuotes, encodeQuotes, hasQuote, type ChatQuote } from "../chat/quote-cards.ts";
 import { createEmptyBotTasksState } from "../store/bot-tasks.ts";
 import { botDshApprovalTarget, isBotDshTool, isBotRouteApproval, scopedDshHosts, scopedDshTasks } from "../store/bot-dsh-view.ts";
+import { usesLiveConfirmation } from "../chat/private-approval.ts";
 import type { PlatformBusinessState } from "../store/platform-business.ts";
 import { resolveBotAppearance } from "../theme/bot-appearance.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
 import {
   supportsBotModelOptions,
+  supportsBotPrivateApproval,
   supportsBotRouteOptions,
   supportsBotTaskFiles,
   supportsBotTaskInteractions,
@@ -184,6 +196,7 @@ import { TopBarBackButton } from "../ui/codex/TopBar.tsx";
 export interface BotChatScreenProps {
   nodeId: string;
   botId: string;
+  approvalNavigation?: ApprovalNavigation | undefined;
   personalScope?: number;
   onOpenDshReceipt: (receipt: BotDshDispatchReceipt, options?: { interactionKey?: string }) => void;
 }
@@ -219,34 +232,6 @@ interface BotAttachmentDraft {
   readonly draft: DraftAttachment;
   readonly ref?: BotAttachmentRef;
   readonly upload?: AttachmentUploadState;
-}
-
-const attachmentLabels: Readonly<Record<string, string>> = {
-  "image/png": "PNG",
-  "image/jpeg": "JPEG",
-  "image/webp": "WebP",
-  "text/plain": "文本",
-  "text/markdown": "Markdown",
-  "text/csv": "CSV",
-  "application/json": "JSON",
-  "application/pdf": "含文字的 PDF",
-};
-
-function inferAttachmentMimeType(name: string, explicitMime?: string): string | null {
-  if (explicitMime && (BOT_ALLOWED_ATTACHMENT_MIME_TYPES as readonly string[]).includes(explicitMime)) {
-    return explicitMime;
-  }
-  const lower = name.toLowerCase();
-  if (lower.endsWith(".png")) return "image/png";
-  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
-  if (lower.endsWith(".webp")) return "image/webp";
-  if (lower.endsWith(".gif")) return "image/gif";
-  if (lower.endsWith(".pdf")) return "application/pdf";
-  if (lower.endsWith(".md") || lower.endsWith(".markdown")) return "text/markdown";
-  if (lower.endsWith(".csv")) return "text/csv";
-  if (lower.endsWith(".json")) return "application/json";
-  if (lower.endsWith(".txt") || lower.endsWith(".log")) return "text/plain";
-  return null;
 }
 
 function resolveDeliverablePreview(loaded: BotLoadedDeliverable): {
@@ -318,10 +303,9 @@ function deriveBotStatus(input: {
   return { label: "未连接", tone: "muted" };
 }
 
-const PRIVATE_REPLY_GROUPS = typeof __DEV__ !== "undefined" && __DEV__;
 const MAX_BOT_TURN_TEXT = 64_000; // bot/turn/send counts the encoded text, including quotes.
 
-export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }: BotChatScreenProps) {
+export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, approvalNavigation }: BotChatScreenProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const { settings, reduceMotion } = useTheme();
@@ -339,7 +323,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     workbenchAvailability,
     settingsStore,
   } = useAppStore(state => state.deps);
-  const paint = useMemo(() => PRIVATE_REPLY_GROUPS && botStore ? replyPaintStore(botStore) : null, [botStore, nodeId, botId]);
+  const paint = useMemo(() => PRIVATE_CHAT_V2 && botStore ? replyPaintStore(botStore) : null, [botStore, nodeId, botId]);
   const snapshot = useSyncExternalStore(paint?.subscribe ?? botStore?.subscribe ?? noSubscription,
     paint?.getSnapshot ?? botStore?.getSnapshot ?? noSnapshot);
   const businessSnapshot = useSyncExternalStore(
@@ -385,6 +369,8 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const attachments = useMemo(() => attachmentDrafts.flatMap(item => item.ref ? [item.ref] : []), [attachmentDrafts]);
   const hasFailedAttachment = attachmentDrafts.some(item => item.upload?.status === "failed");
   const [attachmentSheetOpen, setAttachmentSheetOpen] = useState(false);
+  const [approvalSheetOpen, setApprovalSheetOpen] = useState(false);
+  const [selectionOpen, setSelectionOpen] = useState(false);
   const [modelPickerContext, setModelPickerContext] = useState<BotContextV1 | null>(null);
   const [schedulesOpen, setSchedulesOpen] = useState(false);
   const [queueContext, setQueueContext] = useState<BotContextV1 | null>(null);
@@ -401,6 +387,9 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const [transferSheetOpen, setTransferSheetOpen] = useState(false);
   const spacesSnapshot = useSyncExternalStore(botStore?.spaces.subscribe ?? noSubscription, botStore?.spaces.getSnapshot ?? noSpacesSnapshot);
   const draftOwner = JSON.stringify([session?.platformOrigin, session?.accountId, platformAccount?.currentGeneration(), nodeId, botId]);
+  const privateDrafts = usePrivateDrafts(PRIVATE_CHAT_V2 ? botStore : undefined, draftOwner);
+  const privateScope = PRIVATE_CHAT_V2 ? botStore?.privateDraftScope() ?? null : null;
+  const privateBusy = useSyncExternalStore(privateDrafts.subscribe, privateDrafts.hasContent);
   const draftKey = useCallback((thread: string | null) => {
     const route = thread ? botStore?.spaces.getSnapshot().threadRoutes[thread] : undefined;
     return JSON.stringify([draftOwner, thread, route?.spaceId, route?.contextId]);
@@ -472,7 +461,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
 
   // Native speech-to-draft session, strictly scoped to this Bot conversation.
   const speechSession = useMemo(() => {
-    const input = createNativeSpeechInput(getNativeModule());
+    const input = createNativeSpeechInput(PRIVATE_CHAT_V2 ? {} : getNativeModule());
     return input.createSession({
       readDraft: () => ({
         scope: draftScope,
@@ -488,11 +477,11 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const voiceBusy = speechState.phase === "listening" || speechState.phase === "starting" || speechState.phase === "transcribing";
 
   useEffect(() => {
-    void speechSession.refresh();
+    if (!PRIVATE_CHAT_V2) void speechSession.refresh();
     const sub = AppState.addEventListener("change", next => {
       const fg = next === "active";
       setAppForeground(fg);
-      speechSession.setForeground(fg);
+      if (!PRIVATE_CHAT_V2) speechSession.setForeground(fg);
     });
     return () => {
       sub.remove();
@@ -529,7 +518,11 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const dshThread = active?.activeThreadId ?? dshContext?.threadId ?? "";
   const hasPersonalAccess = dshContext?.personal === true && dshContext.negotiatedCaps.includes(BOT_CAP_PERSONAL);
   const canConfirmPersonal = hasPersonalAccess && supportsBotRouteOptions(dshContext);
-  const dshApproval = active?.pendingConfirmations.find(c => isBotDshTool(c.confirmation.toolName)
+  const approvalThreadId = active?.activeThreadId ?? active?.context?.threadId;
+  const threadConfirmations = useMemo(() => (active?.pendingConfirmations ?? []).filter(entry => !PRIVATE_CHAT_V2
+    || (approvalThreadId && botStore?.isApprovalInThread(entry.confirmation.turnId, approvalThreadId))),
+    [active?.pendingConfirmations, active?.streaming?.turnId, approvalThreadId, botStore]);
+  const dshApproval = threadConfirmations.find(c => isBotDshTool(c.confirmation.toolName)
     && (c.confirmation.toolName !== "bot_dsh_personal" || canConfirmPersonal))?.confirmation;
   const dshTurn = dshApproval?.turnId ?? active?.streaming?.turnId;
   const dshSpace = (dshTurn && spacesSnapshot.turnRoutes[dshTurn]?.spaceId) || botStore?.spaces.sendTarget(dshThread)
@@ -543,9 +536,10 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     && (dshSpace ? dshAuthorized : botHosts?.size !== 0) ? active.routeChoice : null;
   const hasDshReceipt = useMemo(() => active?.messages.some(message => message.dshDispatches?.length
     && (dshSpace || !botStore?.spaces.messageRoute(message.messageId))), [active?.messages, botStore, dshSpace, spacesSnapshot.turnRoutes]);
-  const needsDsh = detailsOpen || taskCenterRequested || !!active?.tasks.items.length || !!active?.tasks.summaryItems.length
+  const needsDsh = detailsOpen || taskCenterRequested || (PRIVATE_CHAT_V2 && dshContext?.dshDispatch === true && !dshSpace && !botHosts)
+    || !!active?.tasks.items.length || !!active?.tasks.summaryItems.length
     || !!dshApproval || !!(dshSpace && active?.routeChoice)
-    || active?.streaming?.tools.some(tool => tool.toolName !== "bot_resolve_execution_target" && isBotDshTool(tool.toolName)
+    || !PRIVATE_CHAT_V2 && active?.streaming?.tools.some(tool => tool.toolName !== "bot_resolve_execution_target" && isBotDshTool(tool.toolName)
       && (tool.toolName !== "bot_dsh_personal" || hasPersonalAccess)) || hasDshReceipt;
   const coordSnapshot = useSyncExternalStore(botStore?.coord?.subscribe ?? noSubscription, botStore?.coord?.getSnapshot ?? (() => null));
   const coord = appForeground && !revoked && active && !dshSpace && coordSnapshot?.nodeId === nodeId && coordSnapshot.botId === botId
@@ -583,11 +577,18 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
       && (current?.activeThreadId ?? current?.context?.threadId) === dshThread && botStore?.supportsCoordTopics() === true;
   };
   useEffect(() => { if (!dshAuthorized) setTaskCenterOpen(false); }, [dshAuthorized]);
-  const visibleConfirmations = useMemo(() => (active?.pendingConfirmations ?? []).filter(entry =>
+  const eligibleConfirmations = useMemo(() => threadConfirmations.filter(entry =>
     !isBotDshTool(entry.confirmation.toolName) || ((entry.confirmation.toolName !== "bot_dsh_personal" || canConfirmPersonal)
       && dshHosts?.has(botDshApprovalTarget(entry.confirmation)?.hostId ?? "")
       && (spacesSnapshot.turnRoutes[entry.confirmation.turnId]?.spaceId ?? spacesSnapshot.threadRoutes[dshThread]?.spaceId) === dshSpace)),
-    [active?.pendingConfirmations, canConfirmPersonal, dshHosts, dshSpace, dshThread, spacesSnapshot.turnRoutes, spacesSnapshot.threadRoutes]);
+    [threadConfirmations, canConfirmPersonal, dshHosts, dshSpace, dshThread, spacesSnapshot.turnRoutes, spacesSnapshot.threadRoutes]);
+  const allowLookup = PRIVATE_CHAT_V2 && isConnected && !offlineReadOnly && !!active?.context && supportsBotPrivateApproval(active.context);
+  const privateCards = allowLookup ? active?.privateCards : undefined;
+  const visibleConfirmations = useMemo(() => !PRIVATE_CHAT_V2 ? eligibleConfirmations : eligibleConfirmations.filter(entry =>
+    isConnected && !offlineReadOnly && active?.context && usesLiveConfirmation(active.context, entry.confirmation)
+    && !privateCards?.some(card => card.confirmId === entry.confirmation.confirmId)),
+    [eligibleConfirmations, privateCards, active?.context, isConnected, offlineReadOnly]);
+  const pending = usePendingApprovalIds(PRIVATE_CHAT_V2 && active ? botStore ?? undefined : undefined, visibleConfirmations);
   const canManageComputerSettings = canManageBotComputerSettings(active?.context, active?.computer, revoked);
   const canShowComputerEntry = shouldShowBotComputerEntry(active?.context, active?.computer, revoked);
   const computerCapsule = canShowComputerEntry
@@ -778,8 +779,10 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const hasUnknownTurn = active?.inFlightRequest?.outcome === "unknown";
   const recovery = active?.turnRecovery;
   const recoveryRequest = recovery?.request ?? (hasUnknownTurn ? active?.inFlightRequest : null);
+  const sameRecoveryTopic = !PRIVATE_CHAT_V2 || (!!recoveryRequest?.threadId && recoveryRequest.threadId ===
+    (active?.activeThreadId ?? active?.context?.threadId) && (!recoveryRequest.draftScope || recoveryRequest.draftScope === privateScope));
   const recoveryMessageId = recoveryRequest ? `local:${recoveryRequest.requestId}` : null;
-  const recoveryInline = Boolean(recoveryMessageId && active?.messages.some(message => message.messageId === recoveryMessageId));
+  const recoveryInline = Boolean(sameRecoveryTopic && recoveryMessageId && active?.messages.some(message => message.messageId === recoveryMessageId));
   const isSending = active?.inFlightRequest?.outcome === "sending";
   const isAwaitingReply = active?.inFlightRequest?.outcome === "dispatched";
   const isStreaming = active?.streaming !== null && active?.streaming !== undefined;
@@ -801,7 +804,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const threadRoute = spaceThreadId ? spacesSnapshot.threadRoutes[spaceThreadId] : undefined;
   const threadSpaceKey = JSON.stringify([threadRoute?.spaceId, threadRoute?.contextId]);
   // 同话题重连也按上下文对象失效，不把授权对象交给计划。
-  const replyScope = useMemo(() => PRIVATE_REPLY_GROUPS ? {
+  const replyScope = useMemo(() => PRIVATE_CHAT_V2 ? {
     key: JSON.stringify([session?.platformOrigin, session?.accountId, accountGeneration, nodeId, botId,
       active?.context?.accountId, active?.connectionState, active?.connectionSerial, offlineReadOnly, spaceThreadId, threadSpaceKey]),
   } : null, [session?.platformOrigin, session?.accountId, accountGeneration, nodeId, botId,
@@ -890,12 +893,14 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     Keyboard.dismiss();
     dismissThreadSuggestion(target.messageId);
     try {
-      await botStore.createThread(target.title);
+      const created = await botStore.createThread(target.title);
       // Prefill only an empty composer so a draft in progress is never replaced; the user sends it.
       const next = botStore.getSnapshot().active;
+      if (!mounted.current || next?.activeThreadId !== created.threadId || next.context !== active?.context) return;
       const scope = draftKey(next?.activeThreadId ?? next?.context?.threadId ?? null);
-      const prefilled = Boolean(target.triggerText) && !drafts.get(scope)?.trim();
-      if (prefilled) updateDraft(target.triggerText, scope);
+      const prefilled = Boolean(target.triggerText) && (PRIVATE_CHAT_V2
+        ? privateDrafts.fillEmpty(botStore.privateDraftScope(), target.triggerText) : !drafts.get(scope)?.trim());
+      if (prefilled && !PRIVATE_CHAT_V2) updateDraft(target.triggerText, scope);
       showToast(`已切换到新话题「${target.title}」${prefilled ? "，原问题已填入输入框" : ""}`, "success");
     } catch (err) {
       setPageDismissedSuggestions(previous => {
@@ -906,7 +911,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
       void prefsStore?.restoreThreadSuggestion(botThreadSuggestionKey(currentBotKey, target.messageId)).catch(() => {});
       showToast(err instanceof Error ? err.message : "创建话题失败", "error");
     }
-  }, [botStore, currentBotKey, dismissThreadSuggestion, draftKey, drafts, prefsStore, showToast, updateDraft]);
+  }, [active?.context, botStore, currentBotKey, dismissThreadSuggestion, draftKey, drafts, prefsStore, privateDrafts, showToast, updateDraft]);
 
   // First-chat persona quick picks: read the stored preset once per connection while the
   // owner's personal transcript is empty; the row renders only after the read says `default`.
@@ -982,7 +987,24 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     !isConnected || offlineReadOnly || revoked || noAssignedModels || hasUnknownTurn || isStreaming || isSending || isAwaitingReply || uploadingAttachment;
   const tooLong = draft.length > MAX_BOT_TURN_TEXT;
   const canSend = !composerDisabled && !hasFailedAttachment && !tooLong && (draft.trim().length > 0 || attachments.length > 0);
-  const quoteText = isConnected && !offlineReadOnly && !revoked ? (kind: ChatQuote["kind"], text: string, truncated?: boolean) => {
+  const quoteText = isConnected && !offlineReadOnly && !revoked ? (kind: ChatQuote["kind"], text: string, truncated?: boolean,
+    messageId?: string, start = 0) => {
+    if (PRIVATE_CHAT_V2) {
+      const current = botStore?.getSnapshot().active;
+      if (!messageId || !mounted.current || !current || current.context !== active?.context || currentScope.current !== replyScope) return;
+      const origin = current.messages.find(message => message.messageId === messageId && message.role === kind);
+      const source = origin?.text ?? (kind === "assistant" && current.streaming && messageId === `turn:${current.streaming.turnId}`
+        ? current.streaming.text : undefined);
+      if (source && kind === "user") {
+        const body = decodeQuotes(source).text;
+        if (source.endsWith(body)) start += source.length - body.length;
+      }
+      if (source?.slice(start, start + text.length) !== text) return showToast("原文已变化，请重新选择", "warn");
+      const result = privateDrafts.quote(privateScope, { kind, text, messageId, start, end: start + text.length, ...(truncated && { truncated }) });
+      if (result === "duplicate") showToast("这段已引用", "warn");
+      if (result === "invalid") showToast("暂时无法引用，请检查话题和选区长度", "warn");
+      return;
+    }
     if (!text.trim() || draftRef.current.scope !== draftScope || sendingDraft.current ||
       botStore?.getSnapshot().active?.connectionState !== "connected") return;
     const quote = { kind, text, ...(truncated && { truncated: true }) };
@@ -1007,11 +1029,14 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
 
   const hasHistoryPage = Boolean(active?.hasMoreHistory && active.historyCursor && isConnected);
   // History includes tool-only assistant records. Keep rows that carry reply cards or a preview.
+  const stepMessages = useMemo(() => new Set(PRIVATE_CHAT_V2 ? active?.privateOperations?.filter(op =>
+    op.source.threadId === spaceThreadId && op.steps.length).map(op => op.source.sourceMessageId) : []), [active?.privateOperations, spaceThreadId]);
   const transcriptMessages = useMemo(() => (active?.messages ?? []).filter(message =>
-    message.role === "user" || message.text.trim() || message.truncated || message.deliverables?.length ||
+    (sameRecoveryTopic || message.messageId !== recoveryMessageId) && (
+    message.role === "user" || message.text.trim() || message.truncated || message.deliverables?.length || stepMessages.has(message.messageId) ||
     message.dshDispatches?.some(receipt => dshHosts?.has(receipt.hostId)) || message.sources?.length ||
-    message.memoryEvents?.length || message.threadSuggestion || computerRecordByMessageId.has(message.messageId)
-  ), [active?.messages, computerRecordByMessageId, dshHosts]);
+    message.memoryEvents?.length || message.threadSuggestion || computerRecordByMessageId.has(message.messageId))
+  ), [active?.messages, computerRecordByMessageId, dshHosts, stepMessages, sameRecoveryTopic, recoveryMessageId]);
   const haptic = useHaptics();
   const [turnFocus, setTurnFocus] = useState({ key: "", pulse: 0 });
   const [focusPulse, setFocusPulse] = useState(0);
@@ -1026,7 +1051,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     } else reading.scrollToLatest(true);
   };
   const locatedMessages = useMemo(() => new Map(transcriptMessages.map(message => [message.messageId, message] as const)), [transcriptMessages]);
-  const baseRows = useMemo(() => buildBotTranscriptRows({
+  const coreRows = useMemo(() => buildBotTranscriptRows({
     ...(coord && { reports: coord.goals.flatMap(g => g.events), messageTimes: new Map(transcriptMessages.map(m => [m.messageId,m.createdAt])) }),
     messageIds: transcriptMessages.map(message => message.messageId),
     confirmationIds: visibleConfirmations.map(entry => entry.confirmation.confirmId),
@@ -1036,6 +1061,9 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     showTailHistory: !recentHistory && hasHistoryPage,
   }), [coord?.goals, transcriptMessages, isStreaming, hasHistoryPage, isReconnecting, recentHistory, recoveryInline, recoveryRequest, revoked, visibleConfirmations]);
   const stream = active?.streaming;
+  const baseRows = useMemo(() => !replyScope ? coreRows : privateRecordRows(coreRows, locatedMessages, spaceThreadId,
+    stream?.turnId, active?.privateOperations, privateCards, replyTurnId),
+    [coreRows, replyScope, locatedMessages, spaceThreadId, stream?.turnId, active?.privateOperations, privateCards]);
   const previousPlan = useRef<ReplyPlan | undefined>(undefined);
   const livePlan = useMemo(() => stream && replyScope ? planReply({ scope: JSON.stringify([replyScope.key, threadSpaceKey]),
     turnId: stream.turnId, text: stream.text, sourceRevision: stream.lastSeq }, previousPlan.current, "append") : undefined,
@@ -1046,12 +1074,12 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const historyRows = useMemo(() => !replyScope ? baseRows : baseRows.flatMap(row => {
     const message = row.messageId ? locatedMessages.get(row.messageId) : undefined;
     if (!message || message.role !== "assistant") return [row];
-    const turnId = replyTurnId(message);
+    const turnId = replyTurnId(message) ?? row.turnId;
     if (!turnId && message.text.length < 2048) return [row];
     const route = botStore?.spaces.messageRoute(message.messageId);
     const spaceKey = route?.threadId === spaceThreadId ? JSON.stringify([route.spaceId, route.contextId]) : threadSpaceKey;
     const cached = historyCache.get(message);
-    if (cached?.spaceKey === spaceKey) return cached.rows;
+    if (cached?.spaceKey === spaceKey && cached.rows[0]?.turnId === row.turnId) return cached.rows;
     const source = { scope: JSON.stringify([replyScope.key, spaceKey]), messageId: message.messageId,
       text: message.text, sourceRevision: message.text };
     const rows = replyRows(row, turnId ? planReply({ ...source, turnId }, previousPlan.current, "final") : planReply(source));
@@ -1078,8 +1106,12 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     return roles;
   }, [historyRows, locatedMessages, streamIndex, extraChapters]);
   const readingScope = replyScope?.key ?? draftScope;
+  const positions = useMemo(() => new Map<string, ReadingPosition>(), [draftOwner, active?.connectionSerial, revoked]);
+  const [menu, setMenu] = useState<{ scope: string; messageId: string; position: ReadingPosition } | null>(null);
+  useLayoutEffect(() => { setMenu(null); }, [readingScope]);
+  const menuMessage = menu?.scope === readingScope && !revoked ? locatedMessages.get(menu.messageId) : null;
   const reading = useBotReading({ scope: readingScope, rows: transcriptRows, listRef: transcriptRef,
-    bodyRevision: active?.replyBodyRevision ?? 0, reduceMotion, enabled: true });
+    bodyRevision: active?.replyBodyRevision ?? 0, reduceMotion, enabled: true, positions: replyScope ? positions : undefined });
   const edge = useLiveEdge({ scope: readingScope,
     latest: latestId, streaming: !!active?.streaming, ready: isConnected && !active?.loadingHistory },
     reading.showLatest, `${latestId}:${active?.streaming?.lastSeq ?? 0}`);
@@ -1103,7 +1135,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   turnAnchorsRef.current = turnAnchors;
   const transcriptRowsRef = useRef(transcriptRows);
   transcriptRowsRef.current = transcriptRows;
-  const viewabilityConfig = useRef(PRIVATE_REPLY_GROUPS ? { viewAreaCoveragePercentThreshold: 20 } : { itemVisiblePercentThreshold: 20 });
+  const viewabilityConfig = useRef(PRIVATE_CHAT_V2 ? { viewAreaCoveragePercentThreshold: 20 } : { itemVisiblePercentThreshold: 20 });
   const currentScope = useRef(replyScope);
   useLayoutEffect(() => { currentScope.current = replyScope; }, [replyScope]);
   const onViewableItemsChanged = useCallback(({ viewableItems }: { viewableItems: Array<{ index?: number | null }> }) => {
@@ -1456,6 +1488,29 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     return () => controller.abort();
   }, [request, botStore, appForeground, chatConnector, detailsOpen]);
   useEffect(() => { setChatConnector(null); }, [request]);
+  const location = usePrivateApprovalLocation({ store: botStore, scope: readingScope, navigation: approvalNavigation,
+    threadId: spaceThreadId, rows: transcriptRows, reading, foreground: appForeground, allowLookup,
+    blocked: taskCenterOpen || detailsOpen || quickOpen || !!menuMessage || threadsOpen || attachmentSheetOpen || approvalSheetOpen || selectionOpen
+      || previewState.visible || taskFilePreview.visible || deliverablesSheetOpen || memoryScreen.visible || !!chatConnector
+      || skillsOpen || spacesScreenOpen || spacePickerOpen || transferSheetOpen || computerModalOpen || schedulesOpen
+      || (!!modelPickerContext && modelPickerContext === active?.context) || !!queueContext || (!!coordCenter && (coordTopics || !!topicAccessNotice)),
+    unavailable: () => showToast(allowLookup ? "未能定位原审批，请在审批记录中核对" : "当前话题中未找到这项审批", "warn") });
+  const stopId = stream?.turnId ?? (isAwaitingReply && active?.inFlightRequest?.threadId === spaceThreadId
+    ? active?.inFlightRequest?.turnId : undefined);
+  const stopPrivate = useCallback(() => {
+    if (!mounted.current || !botStore || !stopId || !spaceThreadId || !privateScope || currentScope.current !== replyScope
+      || botStore.privateDraftScope() !== privateScope || (stream && stream.threadId !== spaceThreadId)) return;
+    void botStore.cancelActiveTurn("user_cancelled", { turnId: stopId, threadId: spaceThreadId, connectionSerial: active?.connectionSerial });
+  }, [active?.connectionSerial, botStore, privateScope, replyScope, stopId, stream?.threadId, spaceThreadId]);
+  // Live tool phases and route choices update the preview/picker, not existing message rows.
+  const messageViews = useMemo(() => new WeakMap<BotTranscriptRow, React.ReactElement>(), [
+    replyScope, privateScope, privateDrafts, botStore, spacesSnapshot, botRunRoles, locatedMessages, turnFocus, edge.fresh,
+    title, avatar, accessory, colors, fonts, windowWidth, showToast, pluginClipboard, handleCopyText, handleOpenDeliverable,
+    active?.computer, active?.computerStateMode, computerRecordByMessageId, liveThumb, overlayState, openComputerModal,
+    dshHosts, dshSpace, onOpenDshReceipt, active?.undoneMemoryEventIds, supportsMemory, threadSuggestion, request, guide,
+    appForeground, recoveryMessageId, active?.privateOperations, reading.capture, handleThreadSuggestion, platformOverlay,
+    isConnected, offlineReadOnly, revoked, canShowComputerEntry,
+  ]);
   if (!botStore) {
     return (
       <View style={[styles.screen, { backgroundColor: colors.bg, justifyContent: "center", padding: metrics.space.xl, ...screenEdges(insets) }]}>
@@ -1512,7 +1567,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
   const botStatus = deriveBotStatus({
     connectionState: active?.connectionState,
     offlineReadOnly,
-    hasPendingConfirm: visibleConfirmations.length > 0,
+    hasPendingConfirm: PRIVATE_CHAT_V2 ? pending.length > 0 : visibleConfirmations.length > 0,
     hasUnknownTurn,
     streaming: active?.streaming,
   });
@@ -1531,6 +1586,13 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
 
   const statusLabel = canConnect ? botStatus.label : lifecycle === "unverified" ? "正在核对 Bot" : personalBotStateLabel[lifecycle];
   const summaryParts = [statusLabel, currentModelLabel].filter(Boolean).join(" · ");
+  function openModel() {
+    const context = active?.context;
+    if (!context || !botStore || botStore.getSnapshot().active?.context !== context) return;
+    Keyboard.dismiss();
+    void botStore.refreshModelOptions();
+    setModelPickerContext(context);
+  }
   const canOpenMemory = canConnect && isConnected && (supportsMemory ||
     (canManagePersonal && supportsAgentProfile && caps.includes(BOT_CAP_PERSONAL_SETTINGS)));
   function openSettings(memory: boolean) {
@@ -1549,6 +1611,20 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         </View>
       </View>
       {canOpenMemory ? <SheetRow icon={<ThinkIcon size={19} color={colors.textSecondary} />} title="管理记忆" onPress={() => openSettings(true)} /> : null}
+      {PRIVATE_CHAT_V2 && canConnect && !revoked && <>
+        {supportsThreads && <SheetRow title="切换话题" note={threadCapsule.label}
+          onPress={() => { setQuickOpen(false); openThreadsSheet(); }} />}
+        {canOpenModelPicker && <SheetRow title="对话设置" note={currentModelLabel}
+          onPress={() => { setQuickOpen(false); openModel(); }} />}
+        {supportsSchedules && <SheetRow icon={<ClockIcon size={19} color={colors.textSecondary} />} title="定时例程"
+          note={`${activeScheduleCount} 条启用中`} onPress={() => {
+            setQuickOpen(false); setSchedulesOpen(true); if (isConnected) void botStore.refreshSchedules();
+          }} />}
+        {canShowComputerEntry && <SheetRow icon={<LaptopIcon size={19} color={colors.textSecondary} />} title="电脑控制"
+          onPress={() => { setQuickOpen(false); openComputerModal(); }} />}
+        {(allowLookup || pending.length > 0) && <SheetRow title={allowLookup ? "审批记录" : "待确认事项"} note={`${pending.length} 项待确认`}
+          onPress={() => { setQuickOpen(false); location.setList(allowLookup ? "history" : "pending"); }} />}
+      </>}
       <SheetRow icon={<GearIcon size={19} color={colors.textSecondary} />} title="Bot 设置" onPress={() => openSettings(false)} />
     </CodexSheet>
   );
@@ -1675,7 +1751,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         {recoveryLabels[recoveryStatus]}
         {!recoveryInline ? ` · ${new Date(recoveryRequest.createdAt).toLocaleString()}` : ""}
       </Hint>
-      {!recoveryInline && recoveryRequest.text && (hasUnknownTurn || recoveryStatus === "not_dispatched") ? (
+      {sameRecoveryTopic && !recoveryInline && recoveryRequest.text && (hasUnknownTurn || recoveryStatus === "not_dispatched") ? (
         <Text numberOfLines={2} style={text(fonts.small, { color: colors.textSecondary })}>{recoveryRequest.text}</Text>
       ) : null}
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.xs }}>
@@ -1685,12 +1761,18 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
             onPress={() => void botStore.reconcileUnknownTurn()} />
         ) : null}
         {hasUnknownTurn && (recoveryStatus === "legacy" || recoveryStatus === "unknown" || recoveryStatus === "unavailable") ? (
-          <ActionButton label="保留状态，继续聊天" size="sm" onPress={() => botStore.acknowledgeUnconfirmedTurn()} />
+          <ActionButton label="保留状态，继续聊天" size="sm" onPress={() => {
+            if (botStore.getSnapshot().active?.turnRecovery?.request.requestId === recoveryRequest.requestId) botStore.acknowledgeUnconfirmedTurn();
+          }} />
         ) : null}
-        {recoveryStatus === "not_dispatched" && recoveryRequest.text !== undefined ? (
+        {sameRecoveryTopic && recoveryStatus === "not_dispatched" && recoveryRequest.text !== undefined ? (
           <ActionButton label="恢复到输入框" size="sm"
-            disabled={Boolean(draft.trim()) || attachmentDrafts.length > 0 || uploadingAttachment}
+            disabled={privateBusy || Boolean(draft.trim()) || attachmentDrafts.length > 0 || uploadingAttachment}
             onPress={() => {
+              if (PRIVATE_CHAT_V2) {
+                if (!privateDrafts.restore(privateScope)) showToast("当前话题的草稿已变化，未恢复", "warn");
+                return;
+              }
               const unsent = botStore.takeUnsentDraft();
               if (unsent?.text === undefined) return;
               updateDraft(unsent.text);
@@ -1704,7 +1786,8 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
     </View>
   ) : null;
 
-  const showEmptyTranscript = transcriptMessages.length === 0 && active?.streaming == null;
+  const showEmptyTranscript = transcriptMessages.length === 0 && active?.streaming == null
+    && !(PRIVATE_CHAT_V2 && transcriptRows.some(row => row.kind === "confirmation" || row.kind === "operation"));
   const transcriptFooter = (recentHistory && hasHistoryPage) || showEmptyTranscript ? (
     <View style={{ gap: metrics.space.md }}>
       {recentHistory && hasHistoryPage ? <View>{historyControl}</View> : null}
@@ -1729,11 +1812,11 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
               {showPersonaOnboarding ? (
                 <PersonaOnboardingRow saving={personaSaving} onSelect={preset => void choosePersonaPreset(preset)} />
               ) : null}
-              {isConnected && active?.historyLoaded && !hasUnknownTurn && !draft.trim() && attachmentDrafts.length === 0 ? (
+              {isConnected && active?.historyLoaded && !hasUnknownTurn && !privateBusy && !draft.trim() && attachmentDrafts.length === 0 ? (
                 <View style={{ flexDirection: "row", justifyContent: "center", flexWrap: "wrap", gap: metrics.space.sm }}>
                   {botFirstMessageExamples(chatFeatures).map(example => (
                     <ActionButton key={example.label} label={example.label} size="sm"
-                      onPress={() => updateDraft(example.text)} />
+                      onPress={() => PRIVATE_CHAT_V2 ? privateDrafts.fillEmpty(privateScope, example.text) : updateDraft(example.text)} />
                   ))}
                 </View>
               ) : !isConnected ? (
@@ -1745,7 +1828,18 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
       ) : null}
     </View>
   ) : undefined;
+  const renderVisibleItem = (row: { item: BotTranscriptRow; index: number }) => {
+    const { item } = row;
+    if (!replyScope || item.kind !== "message" || item.messageId === recoveryMessageId) return renderTranscriptItem(row);
+    const cached = messageViews.get(item);
+    if (cached) return cached;
+    const view = renderTranscriptItem(row);
+    messageViews.set(item, view);
+    return view;
+  };
   const renderTranscriptItem = ({ item, index }: { item: BotTranscriptRow; index: number }) => {
+    if (item.kind === "date") return <Text style={text(fonts.tiny, { textAlign: "center", color: colors.textSecondary })}>{item.date}</Text>;
+    if (item.kind === "operation" && item.turnId) return <PrivateSteps store={botStore} turnId={item.turnId} />;
     if (item.kind === "report" && item.report) return <View style={[styles.resumeNotice, { backgroundColor: colors.bgElevated, borderColor: colors.borderStrong }]}>
       <Text style={text(fonts.small, { color: colors.text, flex: 1 })}>
         {item.report.kind === "milestone" ? "阶段成果" : item.report.kind === "failure" ? "任务异常" : "任务结果"}
@@ -1765,11 +1859,20 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
       );
     }
     if (item.kind === "confirmation") {
-      const entry = visibleConfirmations.find(candidate => candidate.confirmation.confirmId === item.confirmId);
+      const id = item.confirmId!;
+      const pulse = location.focus.id === id ? location.focus.pulse : 0;
+      if (privateCards?.some(card => card.confirmId === id && card.source.threadId === spaceThreadId)) {
+        return <View collapsable={false} ref={view => location.bind(id, view)}>
+          <PrivateApprovalCard store={botStore} confirmId={id} focusPulse={pulse} onDetailChange={setApprovalSheetOpen} />
+        </View>;
+      }
+      const entry = visibleConfirmations.find(candidate => candidate.confirmation.confirmId === id);
       if (!entry) return <View />;
       return (
+        <View collapsable={false} ref={view => location.bind(id, view)}>
         <BotConfirmationCard
-          focusPulse={index === 0 ? focusPulse : 0}
+          privateChat={PRIVATE_CHAT_V2}
+          focusPulse={pulse || (!replyScope && index === 0 ? focusPulse : 0)}
           confirmation={entry.confirmation}
           routeChanged={entry.routeChanged}
           answerable={isConnected && !offlineReadOnly && !revoked}
@@ -1781,12 +1884,14 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
             });
           }}
         />
+        </View>
       );
     }
     if (item.kind === "streaming" && active?.streaming) {
       const tools = <>
-            <BotToolCallGroup turnId={active.streaming.turnId}
-              tools={active.streaming.tools.filter(tool => dshAuthorized || !isBotDshTool(tool.toolName))} />
+            {replyScope ? <PrivateSteps store={botStore} turnId={active.streaming.turnId} />
+              : <BotToolCallGroup turnId={active.streaming.turnId}
+                tools={active.streaming.tools.filter(tool => dshAuthorized || !isBotDshTool(tool.toolName))} />}
             {streamingHasComputerActivity && active.computer ? (() => {
               const lastComputerTool = streamingComputerTools.length > 0
                 ? streamingComputerTools[streamingComputerTools.length - 1]
@@ -1814,13 +1919,15 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
               );
             })() : null}
           </>;
-      if (replyScope && item.section && active.streaming.text.trim()) {
+      if (replyScope && item.section) {
+        const turnId = active.streaming.turnId;
         return <BotReplyGroup scope={replyScope} spaceKey={threadSpaceKey} section={item.section} streaming
-          onQuote={quoteText && (value => quoteText("assistant", value))}
+          steps={tools} onSelectionChange={setSelectionOpen}
+          onQuote={quoteText && ((value, start) => quoteText("assistant", value, false, `turn:${turnId}`, start))}
           messageId={active.streaming.turnId} content={active.streaming.text} time={active.streaming.startedAt} truncated={undefined}
           name={title} renderAvatar={size => <BotAvatar avatar={avatar} accessory={accessory} name={title} size={size} />}
           enter={false} linksEnabled={isConnected && !offlineReadOnly} clipboard={pluginClipboard} notify={showToast}>
-          {tools}
+          {null}
         </BotReplyGroup>;
       }
       return (
@@ -1980,7 +2087,10 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
       const threadSpace = spaceThreadId ? spacesSnapshot.threadRoutes[spaceThreadId] : undefined;
       const space = route?.threadId === spaceThreadId ? route : threadSpace;
       return <BotReplyGroup scope={grouped} spaceKey={JSON.stringify([space?.spaceId, space?.contextId])}
-        onQuote={quoteText && (value => quoteText("assistant", value, msg.truncated))}
+        steps={<PrivateSteps store={botStore} messageId={msg.messageId} turnId={item.turnId ?? replyTurnId(msg)} />}
+        onSelectionChange={setSelectionOpen}
+        onMore={() => { Keyboard.dismiss(); setMenu({ scope: readingScope, messageId: msg.messageId, position: reading.capture() }); }}
+        onQuote={quoteText && ((value, start) => quoteText("assistant", value, msg.truncated, msg.messageId, start))}
         section={item.section} messageId={msg.messageId} content={msg.text} time={msg.createdAt} truncated={msg.truncated}
         name={title} renderAvatar={size => <BotAvatar avatar={avatar} accessory={accessory} name={title} size={size} />}
         enter={edge.fresh === msg.messageId} linksEnabled={isConnected && !offlineReadOnly}
@@ -1990,7 +2100,11 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
       <View style={{ gap: metrics.space.xs }}>
         <ChatReveal enter={edge.fresh === msg.messageId}>
           <ChatBubbleRow privateChat role={msg.role} content={msg.text} time={msg.createdAt} truncated={msg.truncated}
-            onQuote={quoteText && (value => quoteText(msg.role, value, msg.truncated))}
+            privateWidth={replyScope ? (windowWidth <= 370 ? "87%" : "82%") : undefined}
+            onSelectionChange={replyScope ? setSelectionOpen : undefined}
+            files={replyScope && msg.attachments?.map(file => <Text key={file.attachmentId}
+              style={text(fonts.small, { color: colors.bubbleSelfInk, weight: "600" })}>{file.fileName} · {formatByteSize(file.bytes)}</Text>)}
+            onQuote={quoteText && ((value, start) => quoteText(msg.role, value, msg.truncated, msg.messageId, start))}
             avatar={bubbleAvatar} runEdges={messageRunEdges(botRunRoles, index, true)}
             linksEnabled={isConnected && !offlineReadOnly} onCopyText={handleCopyText} />
         </ChatReveal>
@@ -2044,12 +2158,26 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
       (previewState.loaded &&
         (previewState.loaded.mimeType.startsWith("text/") || previewState.loaded.mimeType === "application/json")),
   );
+  const transcriptContent = PRIVATE_CHAT_V2 ? [styles.transcriptContent,
+    { paddingHorizontal: windowWidth <= 370 ? 12 : 16, maxWidth: 692, width: "100%" as const, alignSelf: "center" as const }] : styles.transcriptContent;
 
   return (
     <View style={[styles.screen, { backgroundColor: colors.bg, ...screenEdges(insets) }]}>
       <View style={{ flex: 1, display: taskCenterOpen ? "none" : "flex" }}
         accessibilityElementsHidden={taskCenterOpen}
         importantForAccessibility={taskCenterOpen ? "no-hide-descendants" : "auto"}>
+      {PRIVATE_CHAT_V2 ? <PrivateChatHeader name={title} avatar={avatar} accessory={accessory}
+        online={isConnected && !offlineReadOnly && appForeground} pending={pending.length} busy={isStreaming || isAwaitingReply}
+        steps={botStore.privateSteps} turnId={active?.cancellingTurnId ? undefined : stream?.turnId}
+        status={!appForeground ? "已暂停" : active?.cancellingTurnId ? "正在停止…" : isAwaitingReply ? "正在等待回复…" : statusLabel}
+        signals={{ composing, idle: isConnected && !active?.inFlightRequest, thinking: botStatus.thinking, completedTurnId: active?.completedTurnId }}
+        uncertain={hasUnknownTurn || !!privateCards?.some(card => card.execution === "unknown")}
+        tasks={canShowTasksMenu && isConnected && taskSummaryBar.visible ? taskSummaryBar.label : undefined}
+        onTasks={canShowTasksMenu && isConnected && !revoked ? openTaskCenter : undefined}
+        onThreads={supportsThreads && !revoked ? openThreadsSheet : undefined}
+        onPending={() => { Keyboard.dismiss(); if (pending.length === 1) location.locate(pending[0]!); else location.setList("pending"); }}
+        onBack={() => { privateDrafts.cancel(); Keyboard.dismiss(); back(); }}
+        onMore={() => { Keyboard.dismiss(); setQuickOpen(true); }} /> :
       <View style={[styles.header, { backgroundColor: colors.bg, borderBottomColor: colors.border }]}>
         <TopBarBackButton label="返回首页" onPress={() => { speechSession.cancel(); Keyboard.dismiss(); back(); }} />
 
@@ -2206,7 +2334,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         >
           <Text style={text(fonts.large, { color: colors.textSecondary, weight: "600" })}>⋯</Text>
         </Pressable>
-      </View>
+      </View>}
 
       {edgeBanner}
 
@@ -2269,7 +2397,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
           && entry.confirmation.expiresAt > Date.now())} />}
       {personalContext && queueTargets.length > 0 && <ActionButton label={`接续会话 · ${queueTargets.length}`}
         size="sm" style={{ marginHorizontal: metrics.space.lg, marginVertical: metrics.space.xs }} onPress={() => { Keyboard.dismiss(); setQueueContext(personalContext); }} />}
-      {canShowTasksMenu && taskSummaryBar.visible ? (
+      {!PRIVATE_CHAT_V2 && canShowTasksMenu && taskSummaryBar.visible ? (
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={taskSummaryBar.accessibilityLabel}
@@ -2308,10 +2436,10 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
 
       <KeyboardViewport>
         <MessageColumn>
-        <View style={styles.transcriptArea}>
+        <View ref={location.viewport} collapsable={false} style={styles.transcriptArea}>
         <ChatZoom>
         {transcriptRows.length === 0 ? (
-          <ScrollView style={styles.transcript} contentContainerStyle={styles.transcriptContent} keyboardShouldPersistTaps="handled">
+          <ScrollView style={styles.transcript} contentContainerStyle={transcriptContent} keyboardShouldPersistTaps="handled">
             {transcriptFooter}
           </ScrollView>
         ) : (
@@ -2321,10 +2449,10 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
           inverted
           data={transcriptRows}
           keyExtractor={item => item.key}
-          renderItem={renderTranscriptItem}
-          extraData={`${focusPulse}:${active?.activeThreadId ?? ""}:${active?.undoneMemoryEventIds.length ?? 0}:${active?.streaming?.lastSeq ?? ""}:${active?.streaming?.text.length ?? 0}:${active?.streaming?.reasoning.length ?? 0}:${active?.streaming?.tools.length ?? 0}:${recoveryStatus}:${offlineReadOnly}:${active?.loadingHistory === true}:${active?.computerStateMode ?? ""}:${active?.computerTurnRecords.length ?? 0}:${latestLiveComputerRecord?.messageId ?? ""}:${liveThumb?.dataUri.length ?? 0}:${thumbSyncing}:${threadSuggestion?.messageId ?? ""}`}
+          renderItem={renderVisibleItem}
+          extraData={location.focus}
           style={styles.transcript}
-          contentContainerStyle={styles.transcriptContent}
+          contentContainerStyle={transcriptContent}
           keyboardShouldPersistTaps="handled"
           onViewableItemsChanged={onViewableItemsChanged}
           viewabilityConfig={viewabilityConfig.current}
@@ -2357,7 +2485,18 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         {replyScope && reading.showLatest && !attachmentSheetOpen && !previewState.visible && !taskFilePreview.visible && (
           <BotLatestButton hasNewBody={reading.hasNewBody} onPress={() => reading.scrollToLatest(true)} />
         )}
+        {location.goBack && <View style={{ position: "absolute", bottom: 9, left: 12 }}>
+          <ActionButton size="sm" label="返回阅读位置" onPress={location.goBack} />
+        </View>}
         </View>
+        {PRIVATE_CHAT_V2 ? <PrivateComposer drafts={privateDrafts} store={botStore} title={title}
+          canEdit={isConnected && !offlineReadOnly && !revoked && !noAssignedModels}
+          canSend={!hasUnknownTurn && !isSending && !isAwaitingReply && !isStreaming}
+          onStop={stopId && isConnected && privateScope && (!stream || stream.threadId === spaceThreadId) ? stopPrivate : undefined}
+          stopDisabled={!!active?.cancellingTurnId} onFocusChange={setComposing} bottomInset={Math.max(insets.bottom, metrics.space.sm)}
+          onModel={canOpenModelPicker ? openModel : undefined}
+          onSpace={supportsSpaces ? () => { Keyboard.dismiss(); setSpacePickerOpen(true); } : undefined}
+          onTransfer={() => setTransferSheetOpen(true)} onSheetChange={setAttachmentSheetOpen} showToast={showToast} /> :
         <CodexComposer onFocusChange={setComposing}
           value={composer.text}
           onChange={editText}
@@ -2387,13 +2526,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
               ? {
                   label: currentModelLabel || "默认模型",
                   ...(selectedModelHasEfforts ? { effort: modelEffortLabel(active?.selectedReasoningEffort ?? undefined) } : {}),
-                  onPress: () => {
-                    const context = active?.context;
-                    if (!context || botStore.getSnapshot().active?.context !== context) return;
-                    Keyboard.dismiss();
-                    void botStore.refreshModelOptions();
-                    setModelPickerContext(context);
-                  },
+                  onPress: openModel,
                 }
               : undefined
           }
@@ -2455,10 +2588,18 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
               </View>
             ) : undefined
           }
-        />
+        />}
         </MessageColumn>
       </KeyboardViewport>
       </View>
+
+      {location.list && <PrivateApprovalList store={botStore} visible history={location.list === "history"}
+        legacy={visibleConfirmations} onClose={() => location.setList(null)} onSelect={id => location.locate(id)} />}
+      {allowLookup && location.detail && <PrivateApprovalDetails key={location.detail.confirmId} store={botStore} {...location.detail} />}
+      {menuMessage && menu && <PrivateReplyMenu message={menuMessage} scope={readingScope}
+        onQuote={quoteText && ((value, start) => quoteText("assistant", value, menuMessage.truncated, menuMessage.messageId, start))}
+        onClose={() => { setMenu(null); reading.restore(menu.position); }} clipboard={pluginClipboard}
+        notify={showToast} linksEnabled={isConnected && !offlineReadOnly} />}
 
       {botStore && queueContext && personalContext === queueContext && queueTargets.length > 0 &&
         <PersonalSessionSheet store={botStore} context={queueContext} targets={queueTargets}
@@ -2542,7 +2683,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
 
       {/* Attachment source sheet */}
       <CodexSheet
-        visible={attachmentSheetOpen}
+        visible={!PRIVATE_CHAT_V2 && attachmentSheetOpen}
         title="添加附件"
         bottomInset={insets.bottom}
         onClose={() => setAttachmentSheetOpen(false)}
@@ -3039,10 +3180,12 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt }
         }}
         onClear={async threadId => {
           await botStore.clearThread(threadId);
+          if (PRIVATE_CHAT_V2) privateDrafts.dropThread(threadId);
         }}
         onDelete={async threadId => {
           if (isBotCoordTopicId(threadId) && !currentTopics()) throw new Error("连接已变更，请重新查看话题");
           await botStore.deleteThread(threadId);
+          if (PRIVATE_CHAT_V2) privateDrafts.dropThread(threadId);
         }}
         onToast={showToast}
       />

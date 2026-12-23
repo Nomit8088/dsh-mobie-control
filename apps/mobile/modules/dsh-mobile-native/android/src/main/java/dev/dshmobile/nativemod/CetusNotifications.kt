@@ -37,6 +37,17 @@ internal class CetusNotifications private constructor(private val context: Conte
   fun removeListener(listener: (Map<String, Any?>) -> Unit) { listeners.remove(listener) }
 
   private var allPlatformCleanupPending = true
+  private val approvalTaps = ApprovalTapInbox(platformInbox.processEpoch)
+
+  init {
+    // A startup sweep can precede Activity intent capture. Keep only validated open coordinates in memory.
+    val saved = records()
+    for (token in saved.keys()) {
+      val record = saved.optJSONObject(token) ?: continue
+      if (record.has("eventDestination") && NotificationActionPolicy.valid(record.optString("token"), token,
+          record.optLong("expiresAt"), System.currentTimeMillis())) approvalTaps.restore(record.toMap())
+    }
+  }
 
   @Synchronized fun createChannels() {
     runCatching { recoverPlatformCleanup() }
@@ -220,7 +231,7 @@ internal class CetusNotifications private constructor(private val context: Conte
         }
       }
     }
-    val tag = "cetus:event:${CetusPushPolicy.digest(loginKey).take(16)}:$id"
+    val tag = eventTag(loginKey, id)
     val payload = JSONObject()
       .put("id", id)
       .put("hostId", "")
@@ -229,6 +240,7 @@ internal class CetusNotifications private constructor(private val context: Conte
       .put("domain", domain)
       .put("loginKey", loginKey)
       .put("eventDestination", destination)
+      .put("eventTargetKey", raw["targetKey"] as? String)
       .put("bootSignature", platformInbox.currentBootSignature())
       .put("processEpoch", platformInbox.processEpoch)
       .put("platformTag", tag)
@@ -251,6 +263,7 @@ internal class CetusNotifications private constructor(private val context: Conte
       )
       .setAutoCancel(true).setOnlyAlertOnce(true)
       .setContentIntent(pending(payload, "open", expiresAt, activity = true, staged = staged))
+    if (domain == "aggregate" && raw["silent"] == true) builder.setSilent(true)
     if (Build.VERSION.SDK_INT >= 26) builder.setTimeoutAfter(expiresAt - now)
     pruneExpiredRecords()
     val retainedCount = records().keys().asSequence().count { records().optJSONObject(it)?.optString("platformTag") != tag }
@@ -292,6 +305,29 @@ internal class CetusNotifications private constructor(private val context: Conte
       }
       else -> null
     }
+  }
+
+  @Synchronized fun cancelEventNotification(raw: Map<String, Any?>): Boolean {
+    val login = text(raw, "loginKey", 256)
+    val event = text(raw, "eventId", 256)
+    val target = text(raw, "targetKey", 256)
+    if (allPlatformCleanupPending || !platformInbox.isVerifiedEventsLogin(login)) return false
+    val tags = eventTags(login, event)
+    val matched = mutableSetOf<String>()
+    fun matches(record: JSONObject): Boolean {
+      val tag = record.optString("platformTag")
+      if (tag !in tags || record.optString("loginKey") != login || !record.has("eventDestination")) return false
+      if (record.optString("eventTargetKey") != target) return false
+      matched.add(tag)
+      return true
+    }
+    removeTokens(::matches)
+    purgeQueued(::matches)
+    approvalTaps.cancel(login, target, event)
+    persist()
+    val visible = manager.activeNotifications.any { it.id == 1 && it.tag in matched }
+    matched.forEach { manager.cancel(it, 1) }
+    return visible
   }
 
   @Synchronized fun cancel(id: String) {
@@ -348,6 +384,11 @@ internal class CetusNotifications private constructor(private val context: Conte
   }
 
   @Synchronized fun receive(token: String, content: Boolean = false) {
+    if (content && approvalTaps.capture(token, identity.getIdentity()?.deviceId.orEmpty(),
+        platformInbox.currentBootSignature(), System.currentTimeMillis())) {
+      pendingApprovalHint()?.let(::emit)
+      return
+    }
     val record = records().optJSONObject(token) ?: return
     if (!NotificationActionPolicy.valid(record.optString("token"), token, record.optLong("expiresAt"), System.currentTimeMillis())) return
     val actionId = record.optString("actionId")
@@ -370,12 +411,16 @@ internal class CetusNotifications private constructor(private val context: Conte
     emit(action.toPublicAction())
   }
 
+  private fun pendingApprovalHint(): Map<String, Any>? = if (allPlatformCleanupPending || !approvalTaps.hasPending()) null else
+    approvalTaps.drain(identity.getIdentity()?.deviceId.orEmpty(), platformInbox.currentBootSignature(),
+      System.currentTimeMillis(), platformInbox::isVerifiedEventsLogin)
+
   @Synchronized fun drain(): List<Map<String, Any?>> {
     val now = System.currentTimeMillis()
     val count = inbox().length()
     purgeQueued { !isLifecycle(it) && !canDeliverAction(it, now) }
     if (inbox().length() != count) persist()
-    return (0 until inbox().length()).mapNotNull { inbox().optJSONObject(it)?.toPublicAction() }
+    return listOfNotNull(pendingApprovalHint()) + (0 until inbox().length()).mapNotNull { inbox().optJSONObject(it)?.toPublicAction() }
   }
 
   private fun canDeliverAction(action: JSONObject, now: Long): Boolean =
@@ -411,6 +456,7 @@ internal class CetusNotifications private constructor(private val context: Conte
   }
 
   @Synchronized fun ack(ids: List<String>) {
+    approvalTaps.ack(ids)
     val accepted = ids.toSet()
     val next = JSONArray()
     for (i in 0 until inbox().length()) inbox().optJSONObject(i)?.let { if (it.optString("eventId") !in accepted) next.put(it) }
@@ -504,10 +550,12 @@ internal class CetusNotifications private constructor(private val context: Conte
     require(loginKey == null || loginKey.isNotBlank() && loginKey.length <= 256) { "Invalid platform notification login key" }
     return runCatching {
       if (platformInbox.setLogin(loginKey)) {
+        approvalTaps.login(loginKey)
         allPlatformCleanupPending = true
         onChanged()
       }
       recoverPlatformCleanup()
+      pendingApprovalHint()?.let(::emit)
     }.isSuccess
   }
 
@@ -525,6 +573,7 @@ internal class CetusNotifications private constructor(private val context: Conte
   }
 
   @Synchronized fun clearPlatformScope(): Boolean {
+    approvalTaps.login(null)
     platformInbox.clearActiveScopes()
     allPlatformCleanupPending = true
     return runCatching { recoverPlatformCleanup() }.isSuccess

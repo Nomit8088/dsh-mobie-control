@@ -319,6 +319,9 @@ export const BOT_ERROR_DEFINITIONS = {
   "confirm/already-consumed": { retryable: false, message: "confirmation card was already settled" },
   "confirm/mismatch": { retryable: false, message: "confirmation subject, turn, tool call, or argsDigest mismatch" },
   "confirm/closed": { retryable: false, message: "confirmation card is closed" },
+  "private/stale": { retryable: false, message: "private record has changed" },
+  "private/conflict": { retryable: false, message: "operationId already bound to a different decision" },
+  "private/result-unknown": { retryable: false, message: "check the original private operation before continuing" },
   "schedule/not-found": { retryable: false, message: "schedule not found" },
   "schedule/invalid-params": { retryable: false, message: "invalid schedule timing or parameters" },
   "schedule/quota-exceeded": { retryable: false, message: "maximum active schedules reached for this bot" },
@@ -700,6 +703,8 @@ export interface BotDeliverableChunk {
 }
 
 export interface BotPendingConfirmation {
+  /** Server attestation for a live turn started without private approvals. */
+  readonly legacyLive?: true;
   readonly confirmId: string;
   readonly turnId: string;
   readonly toolCallId: string;
@@ -864,6 +869,9 @@ export interface BotContextV1 {
   readonly memory?: BotMemoryContext;
   /** Explicit node support. Requires {@link BOT_CAP_THREADS}. */
   readonly threadsSummary?: BotThreadsContext;
+  /** Both private extensions require explicit acceptance. Legacy nodes echo unrecognized caps. */
+  readonly privateRecords?: true;
+  readonly privateApproval?: true;
   /** Explicit node support. Requires {@link BOT_CAP_AGENT_PROFILE}. */
   readonly agentProfile?: true;
   /** Explicit node support. Requires {@link BOT_CAP_SKILLS}. */

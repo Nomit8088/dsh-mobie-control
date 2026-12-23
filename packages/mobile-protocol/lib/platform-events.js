@@ -151,6 +151,7 @@ export function parseAppEventClientFrame(value) {
                 registrationId: isRegistrationId,
                 loginToken: isLoginToken,
                 proof: x => parsePlatformSigned(x)?.purpose === "app-proof",
+                ...(Object.hasOwn(v, "privateApproval") ? { privateApproval: (x) => x === true } : {}),
                 ...(Object.hasOwn(v, "afterSeq") ? { afterSeq: isNonNegInt } : {}),
                 ...(Object.hasOwn(v, "clientState") ? { clientState: isClientState } : {}),
             };

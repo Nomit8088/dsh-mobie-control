@@ -1,5 +1,7 @@
 # DSH Mobile Gateway
 
+新版 Bot 私聊的[独立审批事件](../../docs/shared/platform.md#独立审批事件)需订阅方显式声明支持。排查时分别核对原卡权限、能力回显和事件流订阅。
+
 Gateway 是独立的 Node.js + SQLite 服务。`platform-start` 运行账号、审核、手机 overlay 登记、实例控制及发布管理，通过同机 TLS 反代提供单 origin 的公网控制面。已批准的手机使用 Tailnet 直连 Bridge。`start` 运行旧 APK 快照的只读分发及本机管理查询。[模块文档](../../docs/gateway/README.md)
 
 首次有效受管端点登记的 v25 兼容限制见[运维说明](../../docs/gateway/operations.md)。

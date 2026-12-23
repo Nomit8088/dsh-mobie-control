@@ -5,7 +5,7 @@ import { type BotRuntimeConfig } from "./config.ts";
 import { type ConnectorNetworkOptions } from "./connector-http.ts";
 import type { BotConnectorStatusItem } from "./connector-status.ts";
 import { type BotCTeamAction } from "./cteam-api.ts";
-import { type BotGitLabAction } from "./gitlab-api.ts";
+import { type BotGitLabAction, type GitLabIssueComment, type GitLabIssueTarget } from "./gitlab-api.ts";
 import { ObsidianVault } from "./obsidian-vault.ts";
 import type { BotSkillStore } from "./skill-store.ts";
 interface StoredConnection {
@@ -64,6 +64,22 @@ export declare class BotAppConnections {
             alias: string | null;
             host: string;
         }[];
+    };
+    /** Scope every approval read and write to one authorized instance. No credential or raw response escapes. */
+    gitlabComments(actor: AppConnectorAccess, instanceId: string, revision: number, signal: AbortSignal, assertAccess: () => void): {
+        snapshot: (action: GitLabIssueComment) => Promise<{
+            projectId: number;
+            path: string;
+            visibility: string;
+            issues: string;
+            issueId: number;
+            iid: number;
+            confidential: boolean;
+            updatedAt: string;
+            authorId: number;
+        }>;
+        post: (target: GitLabIssueTarget, body: string, consume: () => void) => Promise<string | number | undefined>;
+        inspect: (target: GitLabIssueTarget, noteId: number, digest: string) => Promise<boolean>;
     };
     useGitlab(actor: AppConnectorAccess, action: BotGitLabAction, signal: AbortSignal, approval?: {
         revision: number;

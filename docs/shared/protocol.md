@@ -1,5 +1,22 @@
 # Bridge 业务与 APK 更新协议
 
+## 私聊记录与审批
+
+`/bot/v1` 保持现有协议版本。[契约与边界校验](../../packages/mobile-protocol/src/bot-private.ts)要求 `schemaVersion: 1`。`bot/v1/private-records` 依赖线程协商、`threadsSummary` 和 `privateRecords: true`。`bot/v1/private-approval` 还需要前者与 `privateApproval: true`。按当前连接实际发出的 offer、accepted、节点试用名单和权限交集判断。群聊、共享群锚点、任务话题及未协商端不使用这些方法。
+
+| 方法或帧 | 行为 |
+| --- | --- |
+| `bot/private/records` | 原话题分页。`all` 返回可见步骤和已授权卡片，`pending` 单独读取待处理卡，需审批能力。默认 20、上限 50 项，页预算 224 KiB。游标绑定连接、范围、过滤和修订。过时后丢弃已拼页，从头有限重读。 |
+| `bot/private/card` | 读取原卡和必要详情，`complete` 为假时不能同意。 |
+| `bot/private/decide` | 提交唯一操作号、原话题与卡号、回合、工具调用、参数摘要、预期修订和人工决定。批准不代表执行成功。已允许的现场卡以 `grantScope` 区分一次与本回合，后者仅限原本支持本回合授权的命令。 |
+| `bot/private/lookup` | `decide` 命名空间按原操作号查引用。未知不能推定未执行。 |
+| `bot/private/retryRead` | 仅允许服务端仍持有句柄的只读查询。新请求绑定原操作、步骤及修订，不接受任意工具参数。 |
+| `bot/private/changed` | 只通知哪条记录变化。接收端重新授权读取。独立待办的事件号与[平台事件流](platform.md#独立审批事件)一致，请求带有效期，撤销不带。 |
+
+`bot/v1/private-legacy-live` 依赖 `bot/v1/private-approval`。只有协商此能力的接收端才可收到 `legacyLive: true`。由节点根据发起回合是否采用旧现场确认标注，适用于握手、续订和实时确认。启用逐卡审批的 App 仅凭此证据识别旧现场项。新卡缺页、查证失败、无权读取或标记缺失均不可转用旧响应。未协商的接收端保持原帧结构。
+
+发送和只读重查继续使用 `bot/turn/status` 核对原话题和请求号，停止按原回合及话题校验。旧端沿用原现场协议，独立审批不可由旧决定方法代办。浏览器预览的可核验条件见[共用校验](../../packages/mobile-protocol/src/bot-private.ts)。
+
 ## Bot DSH Timeline 只读能力（P1）
 
 共享协议已定义可选 capability `bot/v1/dsh-timeline-read` 和 Bot Bridge 只读方法 `session/timeline/summary`。请求必须同时携带稳定的 `taskId`、独立的 `attemptId`、`sourceRef` 和完整 DSH binding。Bridge 只在当前连接完成该 capability 的 offer/accepted 协商、scope digest 与 lease/auth epoch/policy 一致、workspace registry 能确认 session owner，并且 Runtime/Bridge 提供可信 projection 登记时放行。缺少任一权威来源都 fail-closed。

@@ -1,5 +1,7 @@
 # Android App / Cetus
 
+构建时设置 `EXPO_PUBLIC_CETUS_PRIVATE_CHAT_V2=1` 可试用[新版私聊](../../docs/app/usage.md#新版私聊)。[验证与回退](../../docs/app/development.md#新版私聊开关)按界面、节点与通知三项分别核对。
+
 普通派发确认和电脑任务进度可在[原话题](../../docs/app/usage.md#在原话题跟进电脑任务)查看。通知只负责导航，工作台审批保留原入口。
 
 启用[长期任务话题](../../docs/app/usage.md#长期任务话题)后，可从关联卡、话题列表或任务中心查看同一份进度。归档只收起任务话题。

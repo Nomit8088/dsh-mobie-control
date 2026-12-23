@@ -159,6 +159,8 @@ export interface BotPushPublishRequest {
   readonly threadId: string;
   readonly kind: BotPushKind;
   readonly confirmId?: string;
+  /** Do not deliver a detached approval to a client that cannot locate it. */
+  readonly privateApproval?: true;
   readonly policyRevision: number;
   readonly occurredAt: number;
   readonly expiresAt: number;
@@ -430,6 +432,7 @@ export function parseBotPushEventRequest(value: unknown): BotPushEventRequest | 
       occurredAt: positiveInt,
       expiresAt: positiveInt,
       ...(isConfirm ? { confirmId: isBotPushRef } : {}),
+      ...(isConfirm && Object.hasOwn(v, "privateApproval") ? { privateApproval: (x: unknown) => x === true } : {}),
       ...(Object.hasOwn(v, "online") ? { online: checkBool } : {}),
     };
     if (!platformExact(v, fields)) return false;

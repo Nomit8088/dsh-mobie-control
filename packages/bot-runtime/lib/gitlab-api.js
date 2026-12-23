@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { BotConnectorApiError, connectorApiToken, connectorRedactor, connectorText, jsonObject, requestConnectorJson, } from "./rest-api-common.js";
 export { BotConnectorApiError } from "./rest-api-common.js";
@@ -336,4 +337,59 @@ export async function probeGitLabConnection(params) {
     if (!natural(result.id) || typeof result.username !== "string" || !result.username.trim()) {
         throw new BotConnectorApiError("invalid-response");
     }
+}
+async function approvalRead({ request, token, signal }, ...path) {
+    if (!connectorApiToken(token))
+        throw new BotConnectorApiError("invalid-input");
+    return jsonObject(await requestConnectorJson(request, {
+        segments: [...API, ...path], headers: { "PRIVATE-TOKEN": token },
+    }, signal));
+}
+export async function gitlabIssueSnapshot(session, action) {
+    if (action.action !== "comment_issue" || !gitlabWriteActionSchema.safeParse(action).success ||
+        connectorRedactor(session.token)(action.body) !== action.body)
+        throw new BotConnectorApiError("invalid-input");
+    return readIssueTarget(session, action);
+}
+async function readIssueTarget(session, action) {
+    const redact = connectorRedactor(session.token);
+    const author = await approvalRead(session, "user");
+    const project = await approvalRead(session, "projects", String(action.projectId));
+    const authorId = natural(author.id);
+    const projectId = natural(project.id);
+    const path = project.path_with_namespace;
+    const visibility = project.visibility;
+    const issues = project.issues_access_level;
+    if (!authorId || author.state !== "active" || !projectId || project.archived !== false ||
+        typeof path !== "string" || !projectPath.safeParse(path).success || redact(path) !== path ||
+        (String(action.projectId) !== String(projectId) && action.projectId !== path) ||
+        (visibility !== "private" && visibility !== "internal" && visibility !== "public") ||
+        (issues !== "private" && issues !== "enabled"))
+        throw new BotConnectorApiError("invalid-response");
+    // Resolve paths to stable numeric IDs. A later namespace transfer cannot redirect the write.
+    const issue = await approvalRead(session, "projects", String(projectId), "issues", String(action.iid));
+    const issueId = natural(issue.id);
+    const updatedAt = issue.updated_at;
+    const confidential = issue.confidential;
+    if (!issueId || issue.project_id !== projectId || issue.iid !== action.iid ||
+        typeof confidential !== "boolean" || typeof updatedAt !== "string" || updatedAt.length > 64 ||
+        !Number.isFinite(Date.parse(updatedAt)) || issue.moved_to_id != null)
+        throw new BotConnectorApiError("invalid-response");
+    return { projectId, path, visibility, issues, issueId, iid: action.iid, confidential, updatedAt, authorId };
+}
+export async function inspectGitlabIssueNote(session, target, noteId, bodyDigest) {
+    if (![target.projectId, target.iid, target.issueId, target.authorId, noteId].every(natural))
+        return false;
+    const current = await readIssueTarget(session, target);
+    // A new comment can change updated_at. The approved identity and audience must still match.
+    if (current.authorId !== target.authorId || current.projectId !== target.projectId || current.path !== target.path ||
+        current.visibility !== target.visibility || current.issues !== target.issues || current.issueId !== target.issueId ||
+        current.confidential !== target.confidential)
+        return false;
+    const note = await approvalRead(session, "projects", String(target.projectId), "issues", String(target.iid), "notes", String(noteId));
+    return note.id === noteId && note.project_id === target.projectId && note.noteable_type === "Issue" &&
+        note.noteable_id === target.issueId && note.noteable_iid === target.iid && note.system === false &&
+        note.internal === false && (note.confidential === undefined || note.confidential === false) &&
+        jsonObject(note.author).id === target.authorId && typeof note.body === "string" && !/\p{Cs}/u.test(note.body) &&
+        createHash("sha256").update(note.body).digest("hex") === bodyDigest;
 }

@@ -114,6 +114,7 @@ export function parseBotPushEventRequest(value) {
             occurredAt: positiveInt,
             expiresAt: positiveInt,
             ...(isConfirm ? { confirmId: isBotPushRef } : {}),
+            ...(isConfirm && Object.hasOwn(v, "privateApproval") ? { privateApproval: (x) => x === true } : {}),
             ...(Object.hasOwn(v, "online") ? { online: checkBool } : {}),
         };
         if (!platformExact(v, fields))

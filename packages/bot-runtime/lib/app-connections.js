@@ -5,7 +5,7 @@ import { BOT_SKILL_MAX_CONTENT_BYTES, BotError, isPlatformAccountId, } from "@ds
 import { DEFAULT_OBSIDIAN_MAX_FILE_BYTES, DEFAULT_OBSIDIAN_MAX_VAULT_BYTES, DEFAULT_OBSIDIAN_SYNC_INTERVAL_SEC, } from "./config.js";
 import { parseConnectorBaseUrl, requestConnectorJson, resolveConnectorDestination, usesIntranetConnectorRoute, } from "./connector-http.js";
 import { executeCTeamAction, probeCTeamConnection } from "./cteam-api.js";
-import { executeGitLabAction, isGitLabWriteAction, probeGitLabConnection } from "./gitlab-api.js";
+import { executeGitLabAction, gitlabIssueSnapshot, inspectGitlabIssueNote, isGitLabWriteAction, probeGitLabConnection, } from "./gitlab-api.js";
 import { ObsidianVault, ObsidianVaultError } from "./obsidian-vault.js";
 import { parseSkillMarkdown } from "./skills.js";
 import { BotConnectorApiError, connectorRedactor } from "./rest-api-common.js";
@@ -185,13 +185,13 @@ export class BotAppConnections {
             }
         })();
     }
-    request(actor, kind, baseUrl, intranet, isCurrent) {
+    request(actor, kind, baseUrl, intranet, isCurrent, beforeDial) {
         const access = () => {
             if (isCurrent && !isCurrent())
                 throw conflict();
             return this.check(actor, kind, intranet);
         };
-        return (input, signal) => requestConnectorJson({ baseUrl, kind, network: this.#network, input, signal, access });
+        return (input, signal) => requestConnectorJson({ baseUrl, kind, network: this.#network, input, signal, access, beforeDial });
     }
     requireRevision(kind, actor, revision) {
         if (this.load(kind, actor).revision !== revision)
@@ -293,6 +293,39 @@ export class BotAppConnections {
         return { revision, instances: (value ?? []).filter(item => this.available("gitlab", item, actor, revision, intranetAllowed)).map(item => ({
                 instanceId: item.instanceId, alias: item.alias, host: parseConnectorBaseUrl(item.baseUrl, "gitlab").hostname,
             })) };
+    }
+    /** Scope every approval read and write to one authorized instance. No credential or raw response escapes. */
+    gitlabComments(actor, instanceId, revision, signal, assertAccess) {
+        if (!actor.negotiated?.includes("gitlab"))
+            throw unavailable();
+        const { intranetAllowed } = this.check(actor, "gitlab");
+        const data = this.load("gitlab", actor);
+        const entry = data.value?.find(item => item.instanceId === instanceId);
+        if (!entry || data.revision !== revision || !this.available("gitlab", entry, actor, revision, intranetAllowed))
+            throw conflict();
+        const intranet = this.isIntranet("gitlab", entry);
+        const current = () => {
+            assertAccess();
+            this.requireRevision("gitlab", actor, revision);
+            return true;
+        };
+        const run = (work, beforeDial) => this.run(actor, "gitlab", intranet, signal, async (operationSignal) => {
+            const request = this.request(actor, "gitlab", entry.baseUrl, intranet, current, beforeDial);
+            const result = await work({ request, token: entry.token, signal: operationSignal });
+            current();
+            return result;
+        });
+        return {
+            snapshot: (action) => run(session => gitlabIssueSnapshot(session, action)),
+            post: (target, body, consume) => run(async (session) => {
+                if (typeof consume !== "function")
+                    throw new BotError("permission/denied");
+                const result = await executeGitLabAction({ ...session, approved: true,
+                    action: { action: "comment_issue", instanceId, projectId: target.projectId, iid: target.iid, body } });
+                return result.items[0]?.id;
+            }, consume),
+            inspect: (target, noteId, digest) => run(session => inspectGitlabIssueNote(session, target, noteId, digest)),
+        };
     }
     async useGitlab(actor, action, signal, approval) {
         const snapshot = this.listGitlabForTools(actor);

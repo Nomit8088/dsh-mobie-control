@@ -8,6 +8,10 @@
 
 ## App 聊天阅读
 
+2026-12-22 在 `6388b40` 加 CET-054、CET-056 第三轮修订增量上，`node --test` 专项从第二轮 285 项增至 301 项，全部通过。新增 16 项覆盖清题和删题期间的通知巡检，核对回滚后原审批仍可处理、成功后同号撤销及失权或过期后不恢复。保留[清理中断与恢复](../../packages/bot-runtime/test/private-reconciliation.test.mjs)、[真实连接器模拟拨号](../../packages/bot-runtime/test/private-late-receipt.test.mjs)、[原连接撤销](../../packages/bot-runtime/test/private-notice-revoke.test.mjs)和审批执行状态合并。Android 原生模块离线 `testDebugUnitTest` 通过 6 项，含 [5 项审批点击测试](../../apps/mobile/modules/dsh-mobile-native/android/src/test/java/dev/dshmobile/nativemod/ApprovalTapInboxTest.kt)。[步骤交互](../../apps/mobile/test/private-step-review.test.mjs)中电脑与目标选择器共六次阶段更新，历史回复和用户行没有重绘。Android 控件使用替身，仍需真机核实系统回收进程后的点击、通知栏撤销、实际双机竞争、输入与读屏焦点。真实 GitLab 权限和可见性变化待验。新版默认关闭。
+
+2026-12-22 在 `1af8523` 加工作树增量上验证 CET-054、CET-056 的[新版私聊](../app/development.md#新版私聊开关)。默认关闭。`pnpm typecheck:app`、`pnpm test:app`、`pnpm test:gateway` 和开启新版后的 `pnpm --filter @dsh-mobile/mobile export:android` 通过。签名回环覆盖待查、逐卡审批、撤权和通知重放。GitLab 评论只用隔离夹具，未写外部实例。`node apps/mobile/test/fixtures/bot-reply-pressure.mjs --real` 的历史、纯文本、代码和表格各跑 60 秒、1,800 次更新。它只计 Node 生成阅读计划的用时。原型与模拟布局不能验证原生表现，仍需真机测帧耗时、内存、选区、键盘、语音、读屏、系统通知及前后台恢复。未构建、签名或安装新 APK。
+
 2026-12-19 在 `6137ea2` 加工作树增量上验证[聊天阅读与引用](../app/development.md#聊天阅读与引用)。App 类型检查、自动化测试、Android JS 导出及 Chromium 离线预览通过。真实会话样本目录为空，对应回放跳过。Android 真机仍需核对双指缩放、选区柄与系统菜单、长块边缘拖动、倒序列表在流式增长时的阅读位置。未构建或安装 APK。
 
 ## 异步跟进验证范围

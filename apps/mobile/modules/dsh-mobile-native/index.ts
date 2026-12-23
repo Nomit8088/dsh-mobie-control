@@ -208,6 +208,7 @@ export interface NativeEventNotification {
   targetKey?: string;
   eventId?: string;
   skipDedup?: boolean;
+  silent?: boolean;
   expiresAt?: number;
   destination:
     | { kind: "dsh-session"; hostId: string; sessionId: string }
@@ -215,6 +216,13 @@ export interface NativeEventNotification {
     | { kind: "bot-chat"; nodeId: string; botId: string; threadId?: string }
     | { kind: "bot-confirm"; nodeId: string; botId: string; confirmId: string; threadId?: string }
     | { kind: "bot-group"; nodeId: string; groupId: string; shared: boolean; confirmId?: string };
+}
+export interface NativeApprovalHint {
+  actionId: "open-hint";
+  id: string;
+  eventId: string;
+  expiresAt: number;
+  eventDestination: Extract<NativeEventNotification["destination"], { kind: "bot-confirm" }> & { threadId: string };
 }
 export interface NativeNotificationAction {
   eventId: string; id: string; hostId: string; bindingId: string; sessionId?: string;
@@ -340,9 +348,10 @@ export interface DshMobileNativeApi {
   diagnosticsExport?(json: string): Promise<unknown>;
   showNotification(notification: NativeNotification): Promise<void>;
   showEventNotification?(notification: NativeEventNotification): Promise<"posted" | "deduped" | "blocked" | "refused">;
+  cancelEventNotification?(request: { loginKey: string; eventId: string; targetKey: string }): Promise<boolean>;
   cancelNotification(id: string): Promise<void>;
   /** Returns unacknowledged actions without deleting them; event delivery is a wakeup hint. */
-  drainNotificationActions(): Promise<NativeNotificationAction[]>;
+  drainNotificationActions(): Promise<(NativeNotificationAction | NativeApprovalHint)[]>;
   ackNotificationActions(eventIds: string[]): Promise<void>;
   /** Trusted transport passes its real native socket handle after protocol authentication. */
   deviceControlBindConnection(socketId: number, connectionId: string, sourceId: string): Promise<void>;
@@ -600,7 +609,7 @@ export interface DshMobileNativeApi {
 export type DshMobileNativeEvents = {
   onDefaultNetworkChanged: () => void;
   onSpeechEvent: (event: SpeechNativeEvent) => void;
-  onNotificationAction: (action: NativeNotificationAction) => void;
+  onNotificationAction: (action: NativeNotificationAction | NativeApprovalHint) => void;
   onBackgroundState: (snapshot: NativeBackgroundState) => void;
   onSocketEvent: (event: NativeSocketEvent) => void;
   onPublicWssEvent: (event: NativePublicWssEvent) => void;

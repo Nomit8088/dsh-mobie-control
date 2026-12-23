@@ -1,13 +1,14 @@
 import { detectMemorySecret } from "./memory-guard.js";
 import { RouteOptions } from "./route-options.js";
 import { CoordService } from "./coord-service.js";
-import { BOT_CAP_ROUTE_OPTIONS, isBotRouteRpcMethod, parseBotRouteRpcArgs, BOT_CAP_COORD_PLAN, BOT_COORD_TOPICS_CHANGED, BOT_COORD_TOPICS_RESET, BOT_THREAD_MAX_PER_BOT, isBotCoordMethod, isBotCoordTopicId, parseBotCoordRpcArgs, BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_FILES, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASK_BIND_REFUSAL, BOT_CAP_TASK_ANCHORS, BOT_CAP_TASK_COMMAND_READ, BOT_CAP_TASKS_EXECUTE, isTaskExecuteRpcMethod, isTaskFileRpcMethod, isTaskQueueRpcMethod, isTaskRpcMethod, isTaskViewRpcMethod, parseBotTaskPendingResponse, } from "@dsh-mobile/protocol";
+import { PrivateService, privateApprovalEnabled, privateRecordsEnabled } from "./private-service.js";
+import { BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_CAP_ROUTE_OPTIONS, isBotRouteRpcMethod, parseBotRouteRpcArgs, BOT_CAP_COORD_PLAN, BOT_COORD_TOPICS_CHANGED, BOT_COORD_TOPICS_RESET, BOT_THREAD_MAX_PER_BOT, isBotCoordMethod, isBotCoordTopicId, parseBotCoordRpcArgs, BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_FILES, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASK_BIND_REFUSAL, BOT_CAP_TASK_ANCHORS, BOT_CAP_TASK_COMMAND_READ, BOT_CAP_TASKS_EXECUTE, isTaskExecuteRpcMethod, isTaskFileRpcMethod, isTaskQueueRpcMethod, isTaskRpcMethod, isTaskViewRpcMethod, parseBotTaskPendingResponse, } from "@dsh-mobile/protocol";
 import { randomBytes } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { WebSocket, WebSocketServer } from "ws";
-import { BOT_CAP_COMPUTER, BOT_CAP_MODEL_OPTIONS, BOT_CAP_MANAGED_SKILLS, BOT_CAP_MANAGED_SKILLS_DISPATCH, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_REASONING, BOT_CAP_SCHEDULES, BOT_CAP_THREAD_SUGGEST, BOT_CLI_CONNECTORS, BOT_DEFAULT_LIMITS, BOT_GROUP_PUSH_MAX_ACCOUNTS, BOT_CAP_GROUPS, BOT_SHARED_GROUP_ANCHOR, isAccountId, isBotGroupRpcMethod, isBotKnowledgeRpcMethod, isBotSpaceRpcMethod, makeBotGroupPushEventId, makeBotPushEventId, isBotPersonalAvatar, BOT_GOOGLE_CALLBACK_PATH, BOT_GOOGLE_SERVICES, BOT_MAIL_PROVIDERS, BOT_MCP_CLIENT_METADATA_PATH, BOT_MCP_OAUTH_CALLBACK_PATH, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, botMainThreadId, botValueCanonicalJson, checkBotPersonalLegacyInstructions, encodeBotFrame, parseBotClientFrame, toBotWireError, } from "@dsh-mobile/protocol";
+import { BOT_CAP_COMPUTER, BOT_CAP_MODEL_OPTIONS, BOT_CAP_MANAGED_SKILLS, BOT_CAP_MANAGED_SKILLS_DISPATCH, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_REASONING, BOT_CAP_SCHEDULES, BOT_CAP_THREAD_SUGGEST, BOT_CLI_CONNECTORS, BOT_DEFAULT_LIMITS, BOT_GROUP_PUSH_MAX_ACCOUNTS, BOT_CAP_GROUPS, BOT_SHARED_GROUP_ANCHOR, isAccountId, isBotGroupRpcMethod, isBotKnowledgeRpcMethod, isBotPrivateMethod, isBotSpaceRpcMethod, makeBotGroupPushEventId, makeBotPushEventId, isBotPersonalAvatar, BOT_GOOGLE_CALLBACK_PATH, BOT_GOOGLE_SERVICES, BOT_MAIL_PROVIDERS, BOT_MCP_CLIENT_METADATA_PATH, BOT_MCP_OAUTH_CALLBACK_PATH, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, botMainThreadId, botValueCanonicalJson, checkBotPersonalLegacyInstructions, encodeBotFrame, parseBotClientFrame, toBotWireError, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex, } from "./admission.js";
 import { appConnectorAccessForSession } from "./app-connector-access.js";
 import { isDshWriteTool } from "./capabilities/dsh-dispatch.js";
@@ -87,6 +88,7 @@ export class BotWssServer {
     #engine;
     #ledger;
     #coord;
+    #privateService;
     #sandbox;
     #groups;
     #maxFrameBytes;
@@ -104,6 +106,7 @@ export class BotWssServer {
     #turnsByReqKey = new Map();
     #pendingTurnSends = new Map();
     #personalRpcs = new Map();
+    #privateRpcs = new Set();
     #unsubscribeComputerState = null;
     #sweepTimer = null;
     #listening = false;
@@ -122,6 +125,11 @@ export class BotWssServer {
         this.#maxBufferedEvents = options.maxBufferedEventsPerTurn ?? 2048;
         this.#maxRetainedTurnsPerUser = options.maxRetainedTurnsPerUser ?? 20;
         this.#now = options.now ?? (() => Date.now());
+        this.#privateService = new PrivateService(options, {
+            peers: this.#connections,
+            send: (peer, frame) => this.sendFrame(peer, frame),
+            visible: (session, owner, turnId) => this.turnVisible(session, { ...owner, turnId }),
+        });
         if (options.dshDispatch && typeof this.#admission.coordEnabled === "function" && this.#ledger.coord) {
             this.#coord = new CoordService(this.#ledger, this.#admission, options.dshDispatch, this.#now, (s, threadId, id) => this.#engine.readTaskText?.({ ...s.scope, threadId }, id) ?? null, options.coordPublisher ?? (() => undefined));
             this.#coord.onArchived = (owner, id) => {
@@ -271,14 +279,17 @@ export class BotWssServer {
         this.#host = host;
         this.#port = addr.port;
         this.#listening = true;
+        this.#privateService.tick();
         this.#sweepTimer = setInterval(() => {
             void this.sweepConnections();
             this.#coord?.tick(this.#connections);
+            this.#privateService.tick();
         }, this.#accessCheckIntervalMs);
         this.#sweepTimer.unref?.();
         return { host: this.#host, port: this.#port, url: this.url };
     }
     async close() {
+        await this.#privateService.close();
         await this.#coord?.close();
         this.#unsubscribeComputerState?.();
         const groupsClosed = this.#groups.close();
@@ -297,6 +308,8 @@ export class BotWssServer {
             this.closeConnection(conn, 1001, "server shutting down");
         }
         this.#connections.clear();
+        // Let interrupted writes record their last proven state before closing SQLite.
+        await Promise.allSettled(this.#privateRpcs);
         await new Promise(resolve => {
             this.#wss.close(() => resolve());
         });
@@ -454,6 +467,9 @@ export class BotWssServer {
                     || (frame.phase === "progress" && frame.toolCallId !== conn.route?.intentId))) {
                 effectiveFrame = { ...frame, toolName: "tool", toolCallId: "tool" };
             }
+            if (frame.t === "bot/confirm/request" && conn.session) {
+                effectiveFrame = { ...frame, confirmation: this.confirmationFor(conn.session, frame.confirmation) };
+            }
             if (frame.t === "bot/confirm/request" && isDshWriteTool(frame.confirmation.toolName)
                 && (!this.canSeeConfirmation(conn, frame.turnId) || !this.canSeeDshHost(conn.session, frame.confirmation.argsPreview.hostId))) {
                 effectiveFrame = { t: "bot/tool/progress", turnId: frame.turnId, threadId: frame.threadId,
@@ -476,7 +492,7 @@ export class BotWssServer {
                         ...plainTerminal,
                         ...(supportsSources && sources !== undefined ? { sources } : {}),
                         ...(supportsSources && connectorHints !== undefined ? { connectorHints } : {}),
-                        ...(supportsSources && assistantMessageId !== undefined ? { assistantMessageId } : {}),
+                        ...((supportsSources || (conn.session && privateRecordsEnabled(conn.session))) && assistantMessageId !== undefined ? { assistantMessageId } : {}),
                         ...(supportsMemory && memoryEvents !== undefined ? { memoryEvents } : {}),
                         ...(visibleDispatches?.length ? { dshDispatches: visibleDispatches } : {}),
                         ...(supportsThreadSuggest && threadSuggestion !== undefined ? { threadSuggestion } : {}),
@@ -895,9 +911,11 @@ export class BotWssServer {
             if (step.state === "accepted") {
                 // Hydrate live activeTurn snapshot from transport coordinator if any
                 const liveActive = this.getActiveTurnSnapshot(step.session.botId, step.session.accountId);
-                const accepted = liveActive
-                    ? { ...step.frame.context, activeTurn: liveActive }
-                    : step.frame.context;
+                const activeBuffer = liveActive && this.#turnsById.get(liveActive.turnId);
+                const accepted = {
+                    ...step.frame.context,
+                    activeTurn: activeBuffer && this.turnVisible(step.session, activeBuffer) ? liveActive : null,
+                };
                 // P7: confirmations of turns this session may not replay stay out of the accepted context.
                 const context = accepted.pendingConfirmations
                     ? { ...accepted, pendingConfirmations: this.visibleConfirmations(step.session, accepted.pendingConfirmations.filter(item => this.canSeeConfirmation(conn, item.turnId) && (!isDshWriteTool(item.toolName) || this.canSeeDshHost(step.session, item.argsPreview.hostId)))) }
@@ -939,7 +957,9 @@ export class BotWssServer {
         }
         const session = conn.session;
         const request = this.handleRpc(conn, session, frame, fence.policy);
-        if (session.scope.personalDefinitionRevision === undefined) {
+        if (isBotPrivateMethod(frame.method))
+            this.#privateRpcs.add(request);
+        else if (session.scope.personalDefinitionRevision === undefined) {
             await request;
             return;
         }
@@ -951,6 +971,7 @@ export class BotWssServer {
             await request;
         }
         finally {
+            this.#privateRpcs.delete(request);
             pending.delete(request);
             if (pending.size === 0)
                 this.#personalRpcs.delete(key);
@@ -1481,6 +1502,10 @@ export class BotWssServer {
      * spaces session whose live route to that topic still reaches the same space; others are unchanged.
      */
     turnVisible(session, buf) {
+        if (session.groupScope || session.botId !== buf.botId || session.accountId !== buf.accountId
+            || buf.threadId.startsWith("group:") || isBotCoordTopicId(buf.threadId)
+            || (!session.context.threadsSummary && buf.threadId !== botMainThreadId(session.botId, session.accountId)))
+            return false;
         const bound = this.#ledger.spaces.threadScope(buf.botId, buf.accountId, buf.threadId);
         if (!bound && !buf.space)
             return true;
@@ -1492,15 +1517,25 @@ export class BotWssServer {
         if (!live)
             return false;
         try {
-            if (buf.space?.mode === "temporary")
-                return spaces.router.allowedSpace(live, buf.space.spaceId) !== undefined;
+            if (buf.space?.mode === "temporary") {
+                const context = this.#ledger.spaces.context(buf.botId, buf.accountId, buf.space.contextId);
+                return context?.spaceId === buf.space.spaceId && context.displayThreadId === buf.threadId && context.messageId === `user:${buf.turnId}`
+                    && spaces.router.allowedSpace(live, buf.space.spaceId) !== undefined;
+            }
             const route = spaces.router.route(actor);
             route.grant.check();
-            return route.mode === "primary" && route.spaceId !== null && (!buf.space || route.spaceId === buf.space.spaceId);
+            return route.mode === "primary" && route.spaceId !== null
+                && (!buf.space || (route.spaceId === buf.space.spaceId && route.contextId === buf.space.contextId));
         }
         catch {
             return false;
         }
+    }
+    confirmationFor(session, item) {
+        // Only a retained originating turn proves the legacy route. Missing records prove nothing.
+        return session.context.negotiatedCaps.includes(BOT_CAP_PRIVATE_LEGACY_LIVE) && privateApprovalEnabled(session)
+            && this.#turnsById.get(item.turnId)?.privateApproval === false && !isDshWriteTool(item.toolName)
+            ? { ...item, legacyLive: true } : item;
     }
     /** Pending confirmations a session may see: same rules as turn replay. */
     visibleConfirmations(session, items) {
@@ -1508,9 +1543,9 @@ export class BotWssServer {
             const buf = this.#turnsById.get(item.turnId);
             if (buf)
                 return this.turnVisible(session, buf);
-            const threadId = this.#ledger.getTurnById(item.turnId)?.threadId;
-            return threadId === undefined || this.topicVisible(session, threadId);
-        });
+            const turn = this.#ledger.getTurnById(item.turnId);
+            return !!turn && this.turnVisible(session, turn);
+        }).map(item => this.confirmationFor(session, item));
     }
     taskScope(session, threadId) {
         const { nodeId, botId, accountId, context, deviceId, authEpoch } = session;
@@ -1717,6 +1752,26 @@ export class BotWssServer {
                 for (const peer of readers)
                     this.resetTopics(peer);
                 this.sendFrame(conn, { t: "res", id: frame.id, ok: true, value });
+                return;
+            }
+            if (isBotPrivateMethod(frame.method)) {
+                if (!privateRecordsEnabled(session))
+                    throw new BotError("capability/unavailable");
+                if (!("threadId" in frame.args))
+                    throw new BotError("protocol/args-invalid");
+                const threadId = this.resolveSessionThreadId(session, frame.args.threadId);
+                if (threadId !== frame.args.threadId || !this.turnVisible(session, { ...session.scope, threadId }))
+                    throw scopeDenied();
+                const value = await this.#privateService.rpc(conn, session, frame.method, frame.args, async (retry) => {
+                    const sent = await this.rpcTurnSend(conn, session, { requestId: retry.requestId, threadId, text: "重新查询" }, livePerms, retry);
+                    return sent.turnId;
+                });
+                if (conn.closed || !this.#admission.checkRuntimeAccess(session).allowed)
+                    return;
+                const response = { t: "res", id: frame.id, ok: true, value };
+                if (Buffer.byteLength(encodeBotFrame(response)) > this.#maxFrameBytes)
+                    throw new BotError("transport/frame-too-large");
+                this.sendFrame(conn, response);
                 return;
             }
             if (isBotCoordMethod(frame.method)) {
@@ -2305,8 +2360,7 @@ export class BotWssServer {
                     value = await this.rpcTurnSend(conn, session, frame.args, livePerms);
                     break;
                 case "bot/turn/cancel":
-                    await this.rpcTurnCancel(session, frame.args);
-                    value = { cancelled: true, turnId: frame.args.turnId };
+                    value = await this.rpcTurnCancel(session, frame.args);
                     break;
                 case "bot/turn/subscribe":
                     value = this.rpcTurnSubscribe(conn, session, frame.args);
@@ -2356,10 +2410,18 @@ export class BotWssServer {
                     return;
                 }
                 case "bot/confirm/respond": {
-                    if (this.isGroupTurn(frame.args.turnId))
+                    if (this.isGroupTurn(frame.args.turnId) || this.#ledger.privateRecords?.detached(frame.args.turnId)) {
                         throw new BotError("confirm/not-found");
+                    }
                     const pending = this.#ledger.listPendingConfirmations(session.botId, session.accountId, this.#now())
                         .find(item => item.confirmId === frame.args.confirmId);
+                    if (pending && !this.visibleConfirmations(session, [pending]).length)
+                        throw scopeDenied();
+                    if (pending && !isDshWriteTool(pending.toolName) && frame.args.decision.approved) {
+                        const origin = this.#turnsById.get(pending.turnId);
+                        if (!origin || (origin.privateApproval && !this.#ledger.privateRecords.card({ ...session.scope, threadId: origin.threadId }, pending.confirmId)))
+                            throw new BotError("confirm/not-found");
+                    }
                     if (pending && isDshWriteTool(pending.toolName) && (!this.canSeeConfirmation(conn, pending.turnId)
                         || !this.canSeeDshHost(session, pending.argsPreview.hostId))) {
                         throw new BotError("permission/denied");
@@ -2671,7 +2733,7 @@ export class BotWssServer {
             } : {}),
         };
     }
-    async rpcTurnSend(conn, session, args, livePerms) {
+    async rpcTurnSend(conn, session, args, livePerms, retryRead) {
         const threadId = this.resolveSessionThreadId(session, args.threadId);
         // P7: only sessions that negotiated spaces may target a space or use a topic bound to one.
         const spaces = this.#options.spaces?.negotiated(session) ? this.#options.spaces : undefined;
@@ -2684,6 +2746,7 @@ export class BotWssServer {
             threadId,
             attachments: (args.attachments ?? []).map(a => ({ id: a.attachmentId, sha256: a.sha256 })),
             modelOverride: args.modelOverride ?? null,
+            ...(retryRead ? { retryRead } : {}),
             ...(args.spaceTarget !== undefined ? { spaceTarget: args.spaceTarget } : {}),
         }), "utf8"));
         // Dedup / attach if same requestId is already buffered in memory
@@ -2692,6 +2755,8 @@ export class BotWssServer {
         if (existingTurnId) {
             const existingBuf = this.#turnsById.get(existingTurnId);
             if (existingBuf) {
+                if (!this.turnVisible(session, existingBuf))
+                    throw scopeDenied();
                 if (existingBuf.argsDigest !== argsDigest) {
                     throw new BotError("turn/request-id-conflict");
                 }
@@ -2711,6 +2776,7 @@ export class BotWssServer {
         const turnId = `turn_${randomBytes(10).toString("base64url")}`;
         const controller = new AbortController();
         const buf = {
+            privateApproval: !retryRead && privateApprovalEnabled(session),
             turnId,
             requestId: args.requestId,
             botId: session.botId,
@@ -2782,8 +2848,8 @@ export class BotWssServer {
             if (!spaceTarget && this.#ledger.spaces.threadScope(session.botId, session.accountId, threadId))
                 spaces.router.route(spaceActor);
         }
-        const tools = await this.resolveTurnTools(session, assertAccess, livePerms);
-        if (session.context.tasks && !args.attachments?.length && this.#options.dshDispatch?.usable(session)
+        const tools = retryRead ? {} : await this.resolveTurnTools(session, assertAccess, livePerms);
+        if (!retryRead && session.context.tasks && !args.attachments?.length && this.#options.dshDispatch?.usable(session)
             && !spaceTarget && this.#ledger.spaces.threadScope(session.botId, session.accountId, threadId) === null) {
             this.#ledger.rememberTaskInput(this.taskScope(session, threadId), `user:${turnId}`, args.text);
         }
@@ -2808,12 +2874,15 @@ export class BotWssServer {
         if (conn.coordThread !== threadId)
             delete conn.coordWatch;
         conn.coordThread = threadId;
-        const personalText = !spaceTarget && !args.attachments?.length && !this.#ledger.spaces.threadScope(session.botId, session.accountId, threadId)
+        const personalText = !retryRead && !spaceTarget && !args.attachments?.length && !this.#ledger.spaces.threadScope(session.botId, session.accountId, threadId)
             ? args.text : undefined;
         const iterable = this.#engine.sendTurnStream({
             ...(personalText !== undefined ? this.#coord?.hooks(conn, session, threadId, turnId, assertAccess, personalText) : {}),
             scope: threadId === session.scope.threadId ? session.scope : { ...session.scope, threadId },
-            ...(session.context.routeOptions && !args.attachments?.length ? { routeChoice } : {}),
+            ...(!retryRead && session.context.routeOptions && !args.attachments?.length ? { routeChoice } : {}),
+            ...(privateRecordsEnabled(session) ? { privateRecords: true } : {}),
+            ...(buf.privateApproval ? { privateApproval: true } : {}),
+            ...(retryRead ? { retryRead } : {}),
             turnId,
             requestId: args.requestId,
             threadId,
@@ -2821,7 +2890,7 @@ export class BotWssServer {
             attachments: args.attachments,
             modelOverride: args.modelOverride,
             signal: controller.signal,
-            ...(session.context.negotiatedCaps.includes(BOT_CAP_THREAD_SUGGEST) ? { threadSuggest: true } : {}),
+            ...(!retryRead && session.context.negotiatedCaps.includes(BOT_CAP_THREAD_SUGGEST) ? { threadSuggest: true } : {}),
             ...tools,
             ...(spaceActor ? { spaceActor } : {}),
             ...(spaceTarget ? { spaceTarget } : {}),
@@ -2830,17 +2899,18 @@ export class BotWssServer {
         const iterator = iterable[Symbol.asyncIterator]();
         // Wait for the first event before replying so preflight errors surface directly on the RPC response.
         // Status queries can see the pending send before preflight writes an intent or registers a live buffer.
-        this.#pendingTurnSends.set(rk, (this.#pendingTurnSends.get(rk) ?? 0) + 1);
+        const pendingKey = JSON.stringify([rk, threadId]);
+        this.#pendingTurnSends.set(pendingKey, (this.#pendingTurnSends.get(pendingKey) ?? 0) + 1);
         let firstStep;
         try {
             firstStep = await (this.#coord ? this.#coord.withSource(conn, session, () => iterator.next(), turnId, personalText) : iterator.next());
         }
         finally {
-            const remaining = this.#pendingTurnSends.get(rk) - 1;
+            const remaining = this.#pendingTurnSends.get(pendingKey) - 1;
             if (remaining > 0)
-                this.#pendingTurnSends.set(rk, remaining);
+                this.#pendingTurnSends.set(pendingKey, remaining);
             else
-                this.#pendingTurnSends.delete(rk);
+                this.#pendingTurnSends.delete(pendingKey);
         }
         if (firstStep.done) {
             throw new BotError("turn/failed", "turn stream ended without events");
@@ -2984,7 +3054,7 @@ export class BotWssServer {
                     ...(event.deliverables !== undefined ? { deliverables: event.deliverables } : {}),
                     ...(event.error !== undefined ? { error: event.error } : {}),
                     finishedAt: event.finishedAt,
-                    ...(event.status === "completed" || event.status === "failed" || event.status === "incomplete"
+                    ...(!this.#ledger.privateRecords?.detached(buf.turnId) && (event.status === "completed" || event.status === "failed" || event.status === "incomplete")
                         ? {
                             pushEventId: makeBotPushEventId(this.#admission.nodeId, buf.botId, "bot/turn-ended", buf.threadId, `${buf.botId}:${buf.accountId}:${event.turnId}`, nodeSha256Hex),
                         }
@@ -3008,6 +3078,13 @@ export class BotWssServer {
                 buf.subscribers.delete(sub);
                 continue;
             }
+            if (buf.space && !this.turnVisible(sub.session, buf)) {
+                // End an existing subscription without leaking a late delta, result, tool arguments or evidence.
+                this.sendFrame(sub, { t: "bot/turn/terminal", turnId: buf.turnId, requestId: buf.requestId,
+                    threadId: buf.threadId, seq, status: "failed", finishedAt: this.#now(), error: new BotError("permission/denied").toWire() });
+                buf.subscribers.delete(sub);
+                continue;
+            }
             const lastSent = sub.lastSentSeqByTurn.get(buf.turnId) ?? 0;
             if (seq > lastSent) {
                 this.sendFrame(sub, frame);
@@ -3015,7 +3092,8 @@ export class BotWssServer {
             }
         }
         if (event.type === "terminal") {
-            if (!this.#ledger.coord.detached(buf.turnId))
+            this.#privateService.tick();
+            if (!this.#ledger.coord.detached(buf.turnId) && !this.#ledger.privateRecords?.detached(buf.turnId))
                 this.#options.onTurnTerminal?.({
                     botId: buf.botId,
                     accountId: buf.accountId,
@@ -3087,8 +3165,10 @@ export class BotWssServer {
         const threadId = this.resolveSessionThreadId(session, args.threadId);
         const record = this.#ledger.getTurnByRequestId(session.botId, session.accountId, requestId);
         if (record) {
-            if (record.threadId !== threadId)
+            const owner = this.#turnsById.get(record.turnId) ?? this.#ledger.privateRecords?.visibility(record.turnId);
+            if (record.threadId !== threadId || !this.turnVisible(session, owner ? { ...owner, turnId: record.turnId } : record)) {
                 return { requestId, status: "unknown" };
+            }
             const { turnId, status, errorCode } = record;
             if (status === "intent" || status === "dispatched")
                 return { requestId, turnId, status: "running" };
@@ -3100,22 +3180,33 @@ export class BotWssServer {
         const key = this.reqKey(session.botId, session.accountId, requestId);
         const liveTurnId = this.#turnsByReqKey.get(key);
         const liveTurn = liveTurnId ? this.#turnsById.get(liveTurnId) : undefined;
-        if (liveTurn?.threadId === threadId && !liveTurn.done) {
+        if (liveTurn?.threadId === threadId && !liveTurn.done && this.turnVisible(session, liveTurn)) {
             return { requestId, turnId: liveTurn.turnId, status: "running" };
         }
-        return { requestId, status: this.#pendingTurnSends.has(key) ? "running" : "unknown" };
+        return { requestId, status: this.#pendingTurnSends.has(JSON.stringify([key, threadId])) ? "running" : "unknown" };
     }
     async rpcTurnCancel(session, args) {
-        if (this.isGroupTurn(args.turnId))
+        const stored = this.#ledger.getTurnById(args.turnId);
+        if (!stored || stored.threadId.startsWith("group:") || stored.botId !== session.botId || stored.accountId !== session.accountId) {
             throw new BotError("turn/not-found");
-        const buf = this.#turnsById.get(args.turnId);
-        if (buf) {
-            if (buf.botId !== session.botId || buf.accountId !== session.accountId) {
-                throw new BotError("permission/denied", "cannot cancel another user's turn");
-            }
-            buf.controller.abort(new BotError("turn/cancelled", args.reason ?? "cancelled by user"));
         }
-        await this.#engine.cancelTurn(session.scope, args.turnId, args.reason);
+        const buf = this.#turnsById.get(args.turnId);
+        if (privateRecordsEnabled(session) && !args.threadId)
+            throw new BotError("protocol/args-invalid");
+        const threadId = this.resolveSessionThreadId(session, args.threadId ?? stored.threadId);
+        if (stored.threadId !== threadId || (buf && (buf.threadId !== threadId || buf.requestId !== stored.requestId))
+            || !this.turnVisible(session, buf ?? stored))
+            throw scopeDenied();
+        if (stored.status !== "dispatched" && stored.status !== "intent") {
+            if (stored.status !== "cancelled")
+                throw new BotError("turn/not-found");
+            return { cancelled: true, turnId: args.turnId };
+        }
+        // A missing or retired transport handle cannot be replaced by the account's current turn.
+        if (!buf || buf.done || buf.controller.signal.aborted)
+            throw new BotError("turn/not-found");
+        await this.#engine.cancelTurn({ ...session.scope, threadId }, args.turnId, args.reason);
+        return { cancelled: true, turnId: args.turnId };
     }
     rpcTurnSubscribe(conn, session, args) {
         const threadId = args.threadId ? this.resolveSessionThreadId(session, args.threadId) : undefined;
@@ -3141,7 +3232,8 @@ export class BotWssServer {
                     target = candidate;
             }
         }
-        const pendingConfirmations = this.visibleConfirmations(session, this.#ledger.listPendingConfirmations(session.botId, session.accountId, this.#now()).filter(item => !this.isGroupTurn(item.turnId) && this.canSeeConfirmation(conn, item.turnId)
+        const pendingConfirmations = this.visibleConfirmations(session, this.#ledger.listPendingConfirmations(session.botId, session.accountId, this.#now()).filter(item => (!threadId || this.#ledger.getTurnById(item.turnId)?.threadId === threadId)
+            && !this.isGroupTurn(item.turnId) && this.canSeeConfirmation(conn, item.turnId)
             && (!isDshWriteTool(item.toolName) || this.canSeeDshHost(session, item.argsPreview.hostId))));
         if (!target) {
             return {
@@ -3165,7 +3257,8 @@ export class BotWssServer {
             // Otherwise a live frame emitted before setImmediate advances client seq and causes replay drops.
             const original = target;
             setImmediate(() => {
-                if (this.#turnsById.get(original.turnId) !== original || conn.session !== session || conn.closed)
+                if (this.#turnsById.get(original.turnId) !== original || conn.session !== session || conn.closed
+                    || !this.turnVisible(session, original))
                     return;
                 const ordered = original.events.filter(e => e.seq > afterSeq);
                 for (const item of ordered) {
@@ -3194,7 +3287,7 @@ export class BotWssServer {
             replayed,
             gap,
             lastSeq: target.seq,
-            activeTurn: this.getActiveTurnSnapshot(session.botId, session.accountId),
+            activeTurn: target.done ? null : this.getActiveTurnSnapshot(session.botId, session.accountId),
             pendingConfirmations,
         };
     }

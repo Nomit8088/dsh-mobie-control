@@ -93,6 +93,7 @@ export interface AppEventAuthFrame {
   readonly registrationId: string;
   readonly loginToken: string;
   readonly proof: PlatformSigned<"app-proof">;
+  readonly privateApproval?: true;
   readonly afterSeq?: number;
   readonly clientState?: AppEventClientState;
 }
@@ -305,6 +306,7 @@ export function parseAppEventClientFrame(value: unknown): AppEventClientFrame | 
         registrationId: isRegistrationId,
         loginToken: isLoginToken,
         proof: x => parsePlatformSigned(x)?.purpose === "app-proof",
+        ...(Object.hasOwn(v, "privateApproval") ? { privateApproval: (x: unknown) => x === true } : {}),
         ...(Object.hasOwn(v, "afterSeq") ? { afterSeq: isNonNegInt } : {}),
         ...(Object.hasOwn(v, "clientState") ? { clientState: isClientState } : {}),
       };

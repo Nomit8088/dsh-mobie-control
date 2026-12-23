@@ -83,6 +83,7 @@ import {
   verifyPlatformTimeResponse,
   APP_EVENTS_CAPABILITY,
   APP_EVENTS_CAPABILITY_HEADER,
+  PRIVATE_APPROVAL_HEADER,
   APP_EVENT_STREAM_HELLO,
   APP_EVENT_STREAM_PATH,
   type AppEventAuthFrame,
@@ -228,6 +229,7 @@ import {
 const APP_TRUST_REFRESH_MS = 6 * 3_600_000;
 import { platformExceptionCode, safePlatformCode, type PlatformConnectionDiagnostic, type PlatformRequestDiagnostic } from "../contracts/platform-diagnostics.ts";
 import { platformEd25519Verify } from "./platform-verify.ts";
+import { PRIVATE_CHAT_V2 } from "../chat/private-chat-variant.ts";
 import type { DeviceCrypto, DeviceIdentity } from "../contracts/crypto.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
 import {
@@ -356,6 +358,7 @@ export type SharedBotGroupInviteAction =
 type BotConnectionRequest = { registrationId: string; signal?: AbortSignal; timeoutMs?: number };
 
 export class PlatformAccountClient {
+  private privateApprovalGeneration?: PlatformTransportGeneration;
   private timeline: readonly PlatformRequestDiagnostic[] = [];
   private readonly timelineListeners = new Set<() => void>();
   readonly getRequestTimeline = () => this.timeline;
@@ -1639,10 +1642,12 @@ export class PlatformAccountClient {
    * Legacy Gateways ignore the header or reply 404/405/501 and downgrade silently to `ok(false)`.
    */
   async getAppEventsCapabilities(signal?: AbortSignal): Promise<PlatformAccountResult<boolean>> {
+    this.privateApprovalGeneration = undefined;
+    const generation = this.generation;
     const response = await this.send({
       path: PLATFORM_PUSH_CAPABILITIES_PATH,
       method: "GET",
-      headers: { [APP_EVENTS_CAPABILITY_HEADER]: APP_EVENTS_CAPABILITY },
+      headers: { [APP_EVENTS_CAPABILITY_HEADER]: APP_EVENTS_CAPABILITY, ...(PRIVATE_CHAT_V2 && { [PRIVATE_APPROVAL_HEADER]: "1" }) },
       generation: this.generation,
       signal,
     });
@@ -1652,6 +1657,7 @@ export class PlatformAccountClient {
     }
     if (response.value.status !== 200) return statusFailure(response.value.status, response.value.body);
     const value = parsePushCapabilities(safeJson(response.value.body));
+    if (PRIVATE_CHAT_V2 && value?.privateApproval && !signal?.aborted) this.privateApprovalGeneration = generation;
     return ok(value?.appEvents?.includes(APP_EVENTS_CAPABILITY) === true);
   }
 
@@ -1734,6 +1740,7 @@ export class PlatformAccountClient {
     }
     const frame: AppEventAuthFrame = {
       t: "event/auth",
+      ...(this.privateApprovalGeneration && platformGenerationMatches(this.privateApprovalGeneration, generation) && { privateApproval: true }),
       schemaVersion: 1,
       deviceId: session.deviceId,
       registrationId: input.registrationId,

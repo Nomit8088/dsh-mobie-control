@@ -30,6 +30,7 @@ import {
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
+import { PRIVATE_CHAT_V2 } from "../chat/private-chat-variant.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
 import type { PublicWssSocket, PublicWssTransport } from "../contracts/transport.ts";
 import type { DefaultNetworkState } from "../native/default-network.ts";
@@ -434,7 +435,8 @@ export class AppEventStream {
     const loginKey = `${origin}\0${session.loginSessionId}`;
 
     try {
-      if (this.probedLoginKey !== loginKey) {
+      // Private approval negotiation is bound to the transport generation, not just the login.
+      if (PRIVATE_CHAT_V2 || this.probedLoginKey !== loginKey) {
         this.status = "probing";
         this.emit();
         const cap = await this.options.account.getAppEventsCapabilities(abort.signal);

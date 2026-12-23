@@ -79,6 +79,8 @@ export interface NotificationSignal {
   readonly mentioned?: boolean;
   readonly seq?: number;
   readonly source?: NotificationSignalSource;
+  /** Only set by the authenticated, negotiated private card WS path. */
+  readonly privateApproval?: true;
   /** True when native Kotlin already claimed `eventId` in its 605s ledger before emitting foreground FCM. */
   readonly alreadyClaimedByNative?: true;
   readonly destination: NotificationDestination;
@@ -96,6 +98,7 @@ export interface NotificationBannerItem {
   readonly kindLabel: string;
   readonly count: number;
   readonly occurredAt: number;
+  readonly expiresAt?: number;
   readonly destination: NotificationDestination;
   readonly aggregated?: boolean;
 }
@@ -135,6 +138,7 @@ export interface ReplayBatchResult {
 export interface BackgroundAlertMeta {
   readonly aggregated?: boolean;
   readonly aggregatedCount?: number;
+  readonly silent?: boolean;
 }
 
 export interface NotificationCenterOptions {
@@ -145,6 +149,7 @@ export interface NotificationCenterOptions {
   readonly maxBanners?: number;
   /** Optional native atomic deduplication hook (e.g. `CetusPushNotifications.claimOnlineEvent`). */
   readonly claimEventId?: (eventId: string, targetKey?: string) => boolean;
+  readonly cancelBackgroundAlert?: (eventId: string, targetKey: string) => Promise<boolean>;
   /** Optional background alert sink invoked with desensitized presentation only. */
   readonly onBackgroundAlert?: (
     presentation: DesensitizedNotificationPresentation,
@@ -158,11 +163,14 @@ export interface NotificationCenterOptions {
 export interface NotificationCenter {
   subscribe(listener: () => void): () => void;
   getSnapshot(): NotificationCenterSnapshot;
+  /** Called before routing. Failed locations stay unread until the user leaves the Bot. */
+  deferApprovalRead(targetKey: string): void;
   setActiveSurface(surface: ActiveSurface): void;
   setAppForeground(foreground: boolean): void;
   ingest(signal: NotificationSignal): IngestResult;
   ingestReplayBatch(signals: readonly NotificationSignal[]): ReplayBatchResult;
   revoke(eventId: string, targetKey?: string): boolean;
+  isRevoked(eventId: string, targetKey: string): boolean;
   dismissBanner(id: string): void;
   dismissTargetBanners(targetKey: string): void;
   clearAll(): void;
@@ -296,8 +304,15 @@ export function createNotificationCenter(options: NotificationCenterOptions): No
 
   const listeners = new Set<() => void>();
   const seenEvents = new Map<string, number>();
+  // A close can arrive before either delivery path, or while a replay batch is buffered.
+  const revoked = new Set<string>();
+  const revokeKey = (eventId: string, targetKey = "") => `${targetKey}\0${eventId}`;
+  const isRevoked = (eventId: string, targetKey: string) => revoked.has(revokeKey(eventId, targetKey))
+    || revoked.has(revokeKey(eventId));
+  const backgroundBatches = new Set<NotificationSignal[]>();
   const activeUrgentEvents = new Map<string, string>();
   let trackedBanners: TrackedBanner[] = [];
+  let deferredKey: string | undefined;
   let activeSurface: ActiveSurface = options.initialActiveSurface ?? { kind: "other" };
   let appForeground = options.initialAppForeground ?? true;
 
@@ -377,10 +392,12 @@ export function createNotificationCenter(options: NotificationCenterOptions): No
     return trackedBanners.length !== before;
   };
 
-  const clearMatchingSurfaceOnForeground = (nowMs: number): void => {
+  const clearMatchingSurfaceOnForeground = (nowMs: number, resuming = false): void => {
     if (!appForeground) return;
     const targetKey = surfaceTargetKey(activeSurface);
-    if (!targetKey) return;
+    if (!targetKey || targetKey === deferredKey) return;
+    // Native tap resolution can finish after AppState's foreground callback.
+    if (resuming && activeSurface.kind === "bot" && (prefs.getSnapshot().unread[targetKey]?.urgentCount ?? 0) > 0) return;
     clearTargetBannersInternal(targetKey);
     prefs.markRead(targetKey, { at: nowMs });
   };
@@ -421,6 +438,7 @@ export function createNotificationCenter(options: NotificationCenterOptions): No
         kindLabel: keepUrgentMeta ? existing.item.kindLabel : presentation.kindLabel,
         count: existing.item.count + 1,
         occurredAt: Math.max(existing.item.occurredAt, signal.occurredAt),
+        expiresAt: keepUrgentMeta ? existing.item.expiresAt : signal.expiresAt,
         destination: keepUrgentMeta ? existing.item.destination : signal.destination,
       };
       trackedBanners.splice(existingIdx, 1);
@@ -442,6 +460,7 @@ export function createNotificationCenter(options: NotificationCenterOptions): No
       kindLabel: presentation.kindLabel,
       count: 1,
       occurredAt: signal.occurredAt,
+      expiresAt: signal.expiresAt,
       destination: signal.destination,
     };
     trackedBanners.unshift({ item, signals: [signal] });
@@ -469,6 +488,7 @@ export function createNotificationCenter(options: NotificationCenterOptions): No
       kindLabel: presentation.kindLabel,
       count: candidates.length,
       occurredAt: latestOccurredAt,
+      expiresAt: first.expiresAt,
       destination: first.destination,
       aggregated: true,
     };
@@ -501,7 +521,22 @@ export function createNotificationCenter(options: NotificationCenterOptions): No
     if (typeof signal.eventId !== "string" || signal.eventId.trim().length === 0) {
       return { passed: false, result: { action: "dropped", reason: "invalid" } };
     }
+    if (isRevoked(signal.eventId, signal.targetKey)) {
+      return { passed: false, result: { action: "dropped", reason: "duplicate" } };
+    }
     if (!tryClaimEventId(signal.eventId, nowMs, signal.targetKey, signal.alreadyClaimedByNative)) {
+      // Foreground FCM carries only the Bot key. Enrich its existing banner when the
+      // authenticated WS event arrives second, without a second alert or unread bump.
+      if (signal.destination.kind === "bot-confirm" && signal.destination.threadId) {
+        const existing = trackedBanners.find(entry => entry.item.eventId === signal.eventId
+          && entry.item.targetKey === signal.targetKey && entry.item.kind === "bot/confirm-request"
+          && entry.item.destination.kind === "bot-chat");
+        if (existing) {
+          existing.item = { ...existing.item, destination: signal.destination, expiresAt: signal.expiresAt ?? existing.item.expiresAt };
+          existing.signals = existing.signals.map(item => item.eventId === signal.eventId ? signal : item);
+          emit();
+        }
+      }
       return { passed: false, result: { action: "dropped", reason: "duplicate" } };
     }
 
@@ -611,6 +646,10 @@ export function createNotificationCenter(options: NotificationCenterOptions): No
       if (appForeground) {
         banner = pushAggregatedBanner(urgentCandidates, presentation);
       } else {
+        if (options.cancelBackgroundAlert && urgentCandidates.length > 1) {
+          backgroundBatches.add(urgentCandidates);
+          if (backgroundBatches.size > maxBanners) backgroundBatches.delete(backgroundBatches.values().next().value!);
+        }
         notifyBackgroundAlert(presentation, urgentCandidates[0]!, {
           aggregated: true,
           aggregatedCount: urgentCandidates.length,
@@ -629,11 +668,36 @@ export function createNotificationCenter(options: NotificationCenterOptions): No
     };
   };
 
+  const cancelAlert = async (eventId: string, targetKey: string): Promise<void> => {
+    if (!options.cancelBackgroundAlert) return;
+    const batch = [...backgroundBatches].find(items => items.some(s => s.eventId === eventId && s.targetKey === targetKey));
+    // A replay has one system entry. Replace it silently only if it was still on screen.
+    const previous = batch?.[0];
+    if (batch) backgroundBatches.delete(batch);
+    const scope = prefs.getSnapshot().scope;
+    const cancelled = await options.cancelBackgroundAlert(previous?.eventId ?? eventId, previous?.targetKey ?? targetKey);
+    if (!batch || !cancelled || scope !== prefs.getSnapshot().scope || appForeground) return;
+    const current = prefs.getSnapshot();
+    const nowMs = now();
+    const remaining = batch.filter(s => !isRevoked(s.eventId, s.targetKey) && (s.expiresAt ?? Infinity) > nowMs
+      && !evaluateDndDecision(current, s.targetKey, { urgent: true, mentioned: s.mentioned, now: nowMs }).muted);
+    if (!remaining.length) return;
+    if (remaining.length > 1) backgroundBatches.add(remaining);
+    notifyBackgroundAlert(formatAggregatedPresentation(current.privacyMode, remaining.length), remaining[0]!, {
+      aggregated: true, aggregatedCount: remaining.length, silent: true,
+    });
+  };
+
   const revoke = (eventId: string, targetKey?: string): boolean => {
     if (typeof eventId !== "string" || eventId.length === 0) return false;
-    let changed = false;
-
     const trackedUrgentTarget = activeUrgentEvents.get(eventId);
+    if (targetKey && trackedUrgentTarget && trackedUrgentTarget !== targetKey) return false;
+    const target = targetKey ?? trackedUrgentTarget;
+    if (isRevoked(eventId, target ?? "")) return false;
+    revoked.add(revokeKey(eventId, target));
+    if (revoked.size > maxDedupEntries) revoked.delete(revoked.keys().next().value!);
+    if (target) void cancelAlert(eventId, target).catch(() => undefined);
+    let changed = false;
     if (trackedUrgentTarget !== undefined) {
       activeUrgentEvents.delete(eventId);
       prefs.decrementUrgent(targetKey ?? trackedUrgentTarget);
@@ -642,7 +706,7 @@ export function createNotificationCenter(options: NotificationCenterOptions): No
 
     const nextBanners: TrackedBanner[] = [];
     for (const entry of trackedBanners) {
-      const matchIndex = entry.signals.findIndex((signal) => signal.eventId === eventId);
+      const matchIndex = entry.signals.findIndex(signal => signal.eventId === eventId && (!target || signal.targetKey === target));
       if (matchIndex < 0) {
         nextBanners.push(entry);
         continue;
@@ -670,6 +734,7 @@ export function createNotificationCenter(options: NotificationCenterOptions): No
             kindLabel: presentation.kindLabel,
             count: remaining.length,
             occurredAt: latestOccurredAt,
+            expiresAt: first.expiresAt,
             destination: first.destination,
             aggregated: true,
           },
@@ -697,16 +762,15 @@ export function createNotificationCenter(options: NotificationCenterOptions): No
             kindLabel: presentation.kindLabel,
             count: remaining.length,
             occurredAt: remaining.reduce((max, item) => Math.max(max, item.occurredAt), remaining[0]!.occurredAt),
+            expiresAt: representative.expiresAt,
             destination: representative.destination,
           },
         });
       }
     }
 
-    if (nextBanners.length !== trackedBanners.length || changed) {
-      trackedBanners = nextBanners;
-      emit();
-    }
+    trackedBanners = nextBanners;
+    emit();
     return changed;
   };
 
@@ -720,7 +784,13 @@ export function createNotificationCenter(options: NotificationCenterOptions): No
     getSnapshot() {
       return snapshot;
     },
+    deferApprovalRead(targetKey) {
+      deferredKey = targetKey;
+    },
     setActiveSurface(surface) {
+      if (deferredKey && surfaceTargetKey(activeSurface) === deferredKey && surfaceTargetKey(surface) !== deferredKey) {
+        deferredKey = undefined;
+      }
       activeSurface = surface;
       clearMatchingSurfaceOnForeground(now());
       emit();
@@ -728,13 +798,14 @@ export function createNotificationCenter(options: NotificationCenterOptions): No
     setAppForeground(foreground) {
       appForeground = foreground;
       if (foreground) {
-        clearMatchingSurfaceOnForeground(now());
+        clearMatchingSurfaceOnForeground(now(), true);
       }
       emit();
     },
     ingest,
     ingestReplayBatch,
     revoke,
+    isRevoked,
     dismissBanner(id) {
       const next = trackedBanners.filter((entry) => entry.item.id !== id);
       if (next.length !== trackedBanners.length) {
@@ -743,12 +814,16 @@ export function createNotificationCenter(options: NotificationCenterOptions): No
       }
     },
     dismissTargetBanners(targetKey) {
+      if (deferredKey === targetKey) deferredKey = undefined;
       if (clearTargetBannersInternal(targetKey)) {
         emit();
       }
     },
     clearAll() {
+      deferredKey = undefined;
       seenEvents.clear();
+      revoked.clear();
+      backgroundBatches.clear();
       activeUrgentEvents.clear();
       trackedBanners = [];
       emit();

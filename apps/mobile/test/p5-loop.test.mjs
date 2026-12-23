@@ -11,8 +11,8 @@ import { createMemoryStore, sampleTrustedTime, waitFor } from './support/bot-tas
 import { setup, coord } from '../../../packages/bot-runtime/test/p4-fixture.mjs';
 import { mount } from './p5-loop-ui.mjs';
 
-async function fixture(t) {
-  const f = await setup(t);
+async function fixture(t, options) {
+  const f = await setup(t, options);
   Object.assign(f.config.dshDispatch, { coordTopics: true, autoCreateTopics: true, autoArchiveTopics: true });
   f.host.create = true;
   return f;
@@ -295,13 +295,16 @@ test('T09 关闭话题能力保留原卡和本人确认，查看和补读不调�
   assert.deepEqual([p.topics().length, f.creates.length, f.sends.length, f.reads.length, f.model.calls.length], [0, 1, 1, 1, 1]);
 });
 
-test('T09 单有长期跟进措辞而无派发委托，不登记也不建话题', async t => {
-  const f = await fixture(t);
+for (const dynamic of [false, true]) test(`T09 单有长期跟进措辞而无派发委托，不登记也不建话题（${dynamic ? '动态' : '静态'}）`, async t => {
+  const f = await fixture(t, dynamic ? { p2: { dynamic: true } } : undefined);
   const p = await phone(t, f);
   mount(p).send('请长期跟进表格适配，分阶段汇报');
   await waitFor(() => f.model.calls.length === 1 && !p.active().streaming && !p.active().inFlightRequest);
   await p.store.coord.refresh();
-  assert.equal(f.model.calls[0].tools.includes('bot_dsh_dispatch'), false);
+  // Match the Runtime P5 contract. Static tools are offered by grant, dynamic tools by intent.
+  assert.equal(f.model.calls[0].tools.includes('bot_dsh_dispatch'), !dynamic);
+  assert.deepEqual(p.active().pendingConfirmations, []);
+  assert.equal(p.calls.filter(c => c.method === 'bot/confirm/respond').length, 0);
   assert.deepEqual(p.snapshot().goals, []);
   assert.deepEqual(p.snapshot().pending, []);
   assert.deepEqual((await p.store.refreshThreads()).map(t => t.threadId), [f.threadId]);

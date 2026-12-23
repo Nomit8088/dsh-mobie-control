@@ -46,6 +46,9 @@ export class CoordLedger {
         CREATE INDEX IF NOT EXISTS coord_due ON report_outbox(status,nextAt);
         CREATE TABLE IF NOT EXISTS coord_erasing(botId TEXT NOT NULL,accountId TEXT NOT NULL,threadId TEXT NOT NULL,
           PRIMARY KEY(botId,accountId,threadId)) STRICT;
+        CREATE TABLE IF NOT EXISTS thread_erase_intent(botId TEXT NOT NULL,accountId TEXT NOT NULL,threadId TEXT NOT NULL,
+          mode TEXT NOT NULL,store TEXT NOT NULL,beforeHash TEXT NOT NULL,PRIMARY KEY(botId,accountId,threadId),
+          FOREIGN KEY(botId,accountId,threadId) REFERENCES coord_erasing ON DELETE CASCADE) STRICT;
         CREATE TABLE IF NOT EXISTS coord_erased(botId TEXT NOT NULL,accountId TEXT NOT NULL,sourceHash TEXT NOT NULL,
           PRIMARY KEY(botId,accountId,sourceHash)) STRICT;
         CREATE TABLE IF NOT EXISTS coord_probe(itemId TEXT PRIMARY KEY,scope TEXT NOT NULL,source TEXT NOT NULL,
@@ -93,9 +96,17 @@ export class CoordLedger {
         }
     }
     // Mastra and the turn journal are separate databases. Fence writes before deleting messages.
-    beginErase(bot, account, thread) {
-        if (!this.db.prepare('INSERT OR IGNORE INTO coord_erasing VALUES(?,?,?)').run(bot, account, thread).changes)
-            throw new BotError('turn/busy');
+    beginErase(bot, account, thread, intent) {
+        this.atomic(() => {
+            if (!this.db.prepare('INSERT OR IGNORE INTO coord_erasing VALUES(?,?,?)').run(bot, account, thread).changes)
+                throw new BotError('turn/busy');
+            if (intent)
+                this.db.prepare('INSERT INTO thread_erase_intent VALUES(?,?,?,?,?,?)')
+                    .run(bot, account, thread, intent.mode, intent.store, intent.beforeHash);
+        });
+    }
+    pendingErasures() {
+        return this.db.prepare(`SELECT * FROM coord_erasing LEFT JOIN thread_erase_intent USING(botId,accountId,threadId)`).all();
     }
     cancelErase(bot, account, thread) {
         this.db.prepare('DELETE FROM coord_erasing WHERE botId=? AND accountId=? AND threadId=?').run(bot, account, thread);
@@ -133,7 +144,8 @@ export class CoordLedger {
           AND (? IS NULL OR json_extract(scope,'$[2]')=?)`).run(account, bot, bot);
             }
             this.db.prepare(`DELETE FROM coord_goal WHERE goalId IN (${goals})`).run(...args);
-            this.db.prepare(`DELETE FROM coord_erasing WHERE accountId=? AND (? IS NULL OR botId=?) AND (? IS NULL OR threadId=?)`).run(...args);
+            if (bot && thread)
+                this.cancelErase(bot, account, thread);
         });
     }
     row(itemId) {
@@ -600,8 +612,6 @@ export class CoordLedger {
             if (restart) {
                 // Claims are process-local safety fences. A restart never assumes a resource is still held.
                 this.db.prepare("DELETE FROM coord_resource_claim").run();
-                for (const r of this.db.prepare('SELECT * FROM coord_erasing').all())
-                    this.purge(String(r.botId), String(r.accountId), String(r.threadId));
             }
             this.db.prepare('DELETE FROM coord_probe WHERE expiresAt<=?').run(now);
             this.db.prepare('DELETE FROM coord_operation WHERE expiresAt<=?').run(now);

@@ -22,6 +22,7 @@ import { checkPlatformWindow } from "./platform-sign.js";
 import { isPlatformBase64url, platformExact, platformInteger } from "./platform.js";
 import { b64urlDecode, base64Decode, utf8 } from "./util.js";
 import { BOT_CAP_ROUTE_OPTIONS, BOT_ROUTE_RPC_METHODS, isBotRouteRpcMethod, parseBotRouteRpcArgs } from "./bot-route.js";
+import { BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_PRIVATE_RPC_METHODS, isBotPrivateChanged, isBotPrivateMethod, parseBotPrivateRpcArgs } from "./bot-private.js";
 import { BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH, BOT_COORD_RPC_METHODS, isBotCoordChanged, isBotCoordMethod, parseBotCoordRpcArgs } from "./bot-coord.js";
 import { BOT_CAP_SPACES, BOT_SPACE_RPC_METHODS, isBotSpaceId, isBotSpaceRpcMethod, isBotTurnSpaceRoute, parseBotSpaceRpcArgs } from "./bot-spaces.js";
 import { BOT_CAP_KNOWLEDGE, BOT_KNOWLEDGE_RPC_METHODS, isBotKnowledgeRpcMethod, parseBotKnowledgeRpcArgs } from "./bot-knowledge.js";
@@ -30,6 +31,7 @@ export const BOT_RPC_METHODS = [
     ...TASK_RPC_METHODS,
     ...BOT_ROUTE_RPC_METHODS,
     ...BOT_COORD_RPC_METHODS,
+    ...BOT_PRIVATE_RPC_METHODS,
     "bot/turn/send",
     "bot/turn/cancel",
     "bot/turn/subscribe",
@@ -281,6 +283,7 @@ const checkBotActiveTurnSnapshot = v => platformExact(v, {
 });
 const checkBotPendingConfirmation = v => isPlainRecord(v) &&
     platformExact(v, {
+        ...(Object.hasOwn(v, "legacyLive") ? { legacyLive: (x) => x === true } : {}),
         confirmId: x => isNonEmptyString(x, 128),
         turnId: x => isNonEmptyString(x, 128),
         toolCallId: x => isNonEmptyString(x, 128),
@@ -346,7 +349,7 @@ const checkBotChatFeatures = v => platformExact(v, {
 const checkBotContextV1 = v => {
     if (!isPlainRecord(v))
         return false;
-    const { modelEfforts, selectedReasoningEffort, modelOptions, googleConnection, cliConnectors, mcpConnections, mailConnection, gitlabConnection, cteamConnection, obsidianConnection, pendingDispatch, coordView, coordTopics, coordPlan, taskPush, dshDispatch, routeOptions, personal, tasks, tasksView, taskInteractions, taskFiles, taskFileRefs, taskQueue, tasksExecute, taskAnchors, taskCommandRead, spaces, knowledge, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, agentProfile, skills, managedSkillSpaceId, groups, groupSenderName, multiUserGroups, ...rest } = v;
+    const { modelEfforts, selectedReasoningEffort, modelOptions, googleConnection, cliConnectors, mcpConnections, mailConnection, gitlabConnection, cteamConnection, obsidianConnection, pendingDispatch, coordView, coordTopics, coordPlan, taskPush, dshDispatch, routeOptions, personal, tasks, tasksView, taskInteractions, taskFiles, taskFileRefs, taskQueue, tasksExecute, taskAnchors, taskCommandRead, spaces, knowledge, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, privateRecords, privateApproval, agentProfile, skills, managedSkillSpaceId, groups, groupSenderName, multiUserGroups, ...rest } = v;
     if (!checkBotContextBase(rest))
         return false;
     const context = rest;
@@ -419,6 +422,15 @@ const checkBotContextV1 = v => {
     if (Object.hasOwn(v, "memory") && (!context.negotiatedCaps.includes(BOT_CAP_MEMORY) || !isBotMemoryContext(memory)))
         return false;
     if (Object.hasOwn(v, "threadsSummary") && (!context.negotiatedCaps.includes(BOT_CAP_THREADS) || !isBotThreadsContext(threadsSummary)))
+        return false;
+    if (Object.hasOwn(v, "privateRecords") && (privateRecords !== true || !threadsSummary || context.botId === BOT_SHARED_GROUP_ANCHOR
+        || context.threadId.startsWith("group:") || !context.negotiatedCaps.includes(BOT_CAP_PRIVATE_RECORDS)))
+        return false;
+    if (Object.hasOwn(v, "privateApproval") && (privateApproval !== true || privateRecords !== true
+        || !context.negotiatedCaps.includes(BOT_CAP_PRIVATE_APPROVAL)))
+        return false;
+    if (context.negotiatedCaps.includes(BOT_CAP_PRIVATE_LEGACY_LIVE) ? privateApproval !== true
+        : context.pendingConfirmations.some(item => item.legacyLive))
         return false;
     if (Object.hasOwn(v, "agentProfile") && (agentProfile !== true || !context.negotiatedCaps.includes(BOT_CAP_AGENT_PROFILE)))
         return false;
@@ -600,6 +612,12 @@ export function parseBotRpcArgs(method, rawArgs) {
         if (!checkTaskArgs(method, args))
             throw new BotError("protocol/args-invalid");
         return args;
+    }
+    if (isBotPrivateMethod(method)) {
+        const parsed = parseBotPrivateRpcArgs(method, args);
+        if (!parsed)
+            throw new BotError("protocol/args-invalid", `invalid ${method} args`);
+        return parsed;
     }
     if (isBotCoordMethod(method)) {
         const parsed = parseBotCoordRpcArgs(method, args);
@@ -1232,6 +1250,10 @@ export function parseBotServerFrame(rawText, maxBytes = BOT_DEFAULT_LIMITS.maxFr
         throw new BotError("protocol/bad-frame", "frame must be an object with string field t");
     }
     switch (snap.t) {
+        case "bot/private/changed":
+            if (!isBotPrivateChanged(snap))
+                throw new BotError("protocol/bad-frame");
+            return snap;
         case "bot/coord/changed":
             if (!isBotCoordChanged(snap))
                 throw new BotError("protocol/bad-frame");

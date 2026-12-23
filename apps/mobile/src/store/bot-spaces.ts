@@ -263,7 +263,7 @@ export interface BotSpacesHost<Token> {
   /** The Bot's main topic never binds a space (only temporary choices); defaults to `false`. */
   isMainThread?(threadId: string): boolean;
   /** Every successfully read space list (the host reconciles its offline cache). */
-  onItems?(items: readonly BotSpaceItem[]): void;
+  onItems?(items: readonly BotSpaceItem[], previous: readonly BotSpaceItem[]): void;
   /** A scope-level denial: the host also wipes sibling caches (knowledge). */
   onScopeDenied?(): void;
 }
@@ -432,6 +432,7 @@ export class BotSpacesStore<Token> {
       if (!run.live()) return failure("turn/cancelled", "视图已变化");
       const parsed = parseBotSpaceListResponse(raw);
       if (!parsed) throw new BotError("protocol/bad-frame", "空间列表响应无效");
+      const previous = this.snapshot.items;
       this.patch(state => {
         const revisions = new Map(parsed.items.map(item => [item.spaceId, item.revision]));
         // Drop memory lists read under a space revision that changed or disappeared.
@@ -451,7 +452,7 @@ export class BotSpacesStore<Token> {
           memory: { ...state.memory, lists, preview: previewOk ? preview : null },
         };
       });
-      try { this.host.onItems?.(parsed.items); } catch { /* observer */ }
+      try { this.host.onItems?.(parsed.items, previous); } catch { /* observer */ }
       return { ok: true, value: parsed.items };
     } catch (error) {
       if (!run.live()) return failure("turn/cancelled", "视图已变化");

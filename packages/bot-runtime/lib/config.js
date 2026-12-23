@@ -480,6 +480,15 @@ export function validateBotRuntimeConfig(config) {
     if (!config || typeof config !== "object") {
         throw new BotError("protocol/args-invalid", "BotRuntimeConfig must be an object");
     }
+    const chat = config.privateChat;
+    if (chat !== undefined && (!chat || !platformExact(chat, {
+        records: value => typeof value === "boolean",
+        accountIds: ids => Array.isArray(ids) && ids.every(isPlatformAccountId) && new Set(ids).size === ids.length,
+        ...(chat.approval !== undefined ? { approval: value => typeof value === "boolean" } : {}),
+        ...(chat.detachedGitlab !== undefined ? { detachedGitlab: value => typeof value === "boolean" } : {}),
+    }) || (chat.approval && !chat.records) || (chat.detachedGitlab && !chat.approval))) {
+        throw new BotError("protocol/args-invalid", "invalid privateChat rollout or missing prerequisite");
+    }
     const rollout = config.p2;
     if (rollout?.mcp !== undefined) {
         const rules = rollout.mcp;

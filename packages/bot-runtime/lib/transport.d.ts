@@ -38,6 +38,8 @@ export interface BotWssServerOptions {
     readonly mcp?: BotMcpConnections;
     readonly mail?: BotMailConnections;
     readonly appConnections?: BotAppConnections;
+    readonly privateGitlab?: import("./private-gitlab.ts").PrivateGitlab;
+    readonly privateChat?: import("./config.ts").BotRuntimeConfig["privateChat"];
     readonly dshDispatch?: BotDshDispatch;
     readonly coordPublisher?: () => import("./notifications.ts").BotNotificationPublisher | undefined;
     /** Node-config-only write switch (`dshTaskWritesEnabled(config)`). Default false. */
@@ -234,6 +236,7 @@ export declare class BotWssServer {
      * spaces session whose live route to that topic still reaches the same space; others are unchanged.
      */
     private turnVisible;
+    private confirmationFor;
     /** Pending confirmations a session may see: same rules as turn replay. */
     private visibleConfirmations;
     private taskScope;

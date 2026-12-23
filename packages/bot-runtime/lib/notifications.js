@@ -149,6 +149,22 @@ export class BotNotificationPublisher {
         if (result.eventId !== input.eventId || result.state !== "revoked")
             throw new Error("invalid bot push revocation");
     }
+    /** Only acknowledge the SQLite outbox after the Gateway acknowledged this exact event. */
+    async publishPrivateApprovalOnce(input, signal) {
+        const request = this.buildPublish({
+            ...input, kind: "bot/confirm-request", stableKey: `${input.botId}:${input.accountId}:${input.confirmId}`,
+        });
+        const message = request && parseBotPushEventRequest({ ...request, privateApproval: true,
+            expiresAt: Math.min(request.expiresAt, input.expiresAt) });
+        if (!message || message.action !== "publish" || message.expiresAt <= this.#now())
+            throw new Error("private approval unavailable");
+        const abort = AbortSignal.any([signal, this.#abortController.signal]);
+        abort.throwIfAborted();
+        const response = await this.#publishEvent(message, abort);
+        if (response.eventId !== message.eventId || (response.state !== "recorded" && response.state !== "revoked")) {
+            throw new Error("invalid private approval acknowledgement");
+        }
+    }
     notifyTurnEnded(input) {
         const request = this.buildPublish({
             botId: input.botId,
