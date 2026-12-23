@@ -191,6 +191,19 @@ export declare class MastraEngine implements BotEngine {
      */
     private assertTopicReadable;
     readTaskText(scope: Pick<BotActorScope, "botId" | "accountId" | "threadId">, messageId: string): string | null;
+    /**
+     * Authoritatively verify a persisted user message bound to `turnId` for CET-055 dispatch
+     * origin creation and personal queue dequeue re-verification.
+     * Rejects turn/message mismatches, erased threads, non-user roles, reply-action synthetic turns,
+     * attachments, and quote envelopes while preserving verbatim leading/trailing whitespace and newlines.
+     */
+    readDispatchOriginMessage(scope: Pick<BotActorScope, "botId" | "accountId" | "threadId">, turnId: string, userMessageId: string): {
+        readonly text: string;
+        readonly hasAttachments: boolean;
+        readonly isQuoteEnvelope: boolean;
+        readonly sourceKind: "user" | "action" | "assistant" | "system";
+        readonly revision: number;
+    } | null;
     readReplyText(scope: Pick<BotActorScope, "botId" | "accountId" | "threadId">, messageId: string): string | null;
     private originalText;
     private annotateHistory;

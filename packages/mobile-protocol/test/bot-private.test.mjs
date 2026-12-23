@@ -41,7 +41,7 @@ test("R6 legacy evidence is true-only, server-only and optional on live requests
 });
 
 test("A08 exact private RPC registration, envelope routing and versioned results", () => {
-  assert.deepEqual(p.BOT_RPC_METHODS.filter(m => m.startsWith("bot/private/")), Object.keys(args).map(k => `bot/private/${k}`));
+  assert.deepEqual(p.BOT_RPC_METHODS.filter(m => m.startsWith("bot/private/")), [...Object.keys(args).map(k => `bot/private/${k}`), "bot/private/resolve"]);
   for (const [name, value] of Object.entries(args)) {
     const method = `bot/private/${name}`;
     const req = { t: "req", id: "rpc1", method, args: value };

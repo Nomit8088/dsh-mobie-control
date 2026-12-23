@@ -6,13 +6,14 @@ import { isIP, type Socket } from "node:net";
 import { connect as connectTls, type ConnectionOptions, type TLSSocket } from "node:tls";
 import { WebSocket, WebSocketServer } from "ws";
 import {
-  BOT_CAP_DSH_TIMELINE_READ, BOT_DSH_PATH, BOT_DSH_OBSERVE, BOT_DSH_OBSERVE_HEADER, BOT_DSH_TIMELINE_HEADER, BOT_TASK_PATH, parseBotTaskEndpoint, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES,
+  BOT_CAP_DSH_TIMELINE_READ, BOT_DSH_CONFIG, BOT_DSH_CONFIG_HEADER, BOT_DSH_PATH, BOT_DSH_OBSERVE, BOT_DSH_OBSERVE_HEADER, BOT_DSH_TIMELINE_HEADER, BOT_TASK_PATH, parseBotTaskEndpoint, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES,
   isPlatformBase64url, isTailnetHost, parseBotDshEndpoint,
 } from "@dsh-mobile/protocol";
 
 export interface DshSocket {
   readonly observeAdvertised?: boolean;
   readonly timelineAdvertised?: boolean;
+  readonly configAdvertised?: boolean;
   send(text: string): void;
   /** Read the next text message. Only one read may be pending. An aborted read closes the socket. */
   next(signal: AbortSignal): Promise<string>;
@@ -162,6 +163,7 @@ function verifyPeerPin(socket: TLSSocket, expectedPin: string): void {
 class TextWebSocket implements DshSocket {
   observeAdvertised = false;
   timelineAdvertised = false;
+  configAdvertised = false;
   readonly #ws: WebSocket;
   readonly #closed = new AbortController();
   readonly #queue: { text: string; bytes: number }[] = [];
@@ -305,6 +307,7 @@ export async function openDirectDshSocket(
     ws.once('upgrade', response => {
       direct.observeAdvertised = !target.taskVersion && response.headers[BOT_DSH_OBSERVE_HEADER] === BOT_DSH_OBSERVE;
       direct.timelineAdvertised = !target.taskVersion && response.headers[BOT_DSH_TIMELINE_HEADER] === BOT_CAP_DSH_TIMELINE_READ;
+      direct.configAdvertised = !target.taskVersion && response.headers[BOT_DSH_CONFIG_HEADER] === BOT_DSH_CONFIG;
     });
     channel.own(signal);
     await waitForConnection(ws, "open", deadline.signal);

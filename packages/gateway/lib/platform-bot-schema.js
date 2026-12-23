@@ -560,3 +560,16 @@ export const BOT_GROUP_WEBHOOK_SCHEMA = `
   CREATE INDEX IF NOT EXISTS platform_bot_group_webhook_group_account
     ON platform_bot_group_webhook_deliveries(group_id, account_id, state);
 `;
+/** Additive per-(account, node, host) mandatory dispatch-config enforcement ledger (CET-055). */
+export const BOT_DSH_CONFIG_POLICY_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS platform_bot_dsh_config_policies (
+    account_id TEXT NOT NULL REFERENCES platform_users(account_id),
+    node_id TEXT NOT NULL REFERENCES platform_bot_nodes(node_id),
+    host_id TEXT NOT NULL REFERENCES platform_control_hosts(host_id),
+    mandatory INTEGER NOT NULL CHECK (mandatory IN (0, 1)),
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    actor_id TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (account_id, node_id, host_id)
+  ) STRICT;
+`;

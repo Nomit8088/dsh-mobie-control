@@ -44,6 +44,9 @@ export function personalTool(service:BotDshDispatch, actor:BotSessionActor, sign
   const schema = gate ? z.union([...inputSchema.options.slice(0,3),
     z.strictObject({action:z.literal('route'),targetRef:id})]) : inputSchema;
   async function enqueue(hostId:string, workspaceId:string, title:string, epoch:string, sessionId?:string, hostName=hostId) {
+    if (actor.context?.dispatchConfig === true) {
+      throw new BotError('dispatch/config-mismatch', 'personal queue enqueue requires the dispatch-config confirmation sheet');
+    }
     if (!parsePersonalRequest({action:'enqueue',hostId,sessionId:'check',id:intent,text})) throw new BotError('protocol/args-invalid');
     checkTurn?.();
     if (epoch !== service.personalEpoch(actor,hostId)) throw deny();

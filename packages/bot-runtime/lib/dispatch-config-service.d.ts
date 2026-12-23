@@ -1,0 +1,104 @@
+/**
+ * CET-055 Runtime orchestration service for model & reasoning-effort selection
+ * prior to Bot → DSH dispatch (both ordinary and personal queue routes).
+ *
+ * Strictly separates:
+ *   select target -> read-only catalog preview -> revise -> atomic confirm -> phased execution -> read-only inspect/calls/resolve.
+ */
+import { randomBytes } from "node:crypto";
+import { type BotDispatchConfigMethod, type BotDispatchLookupArgs, type BotDispatchLookupResult, type BotPrivateSource, type BotPrivateTopic, type DispatchTarget, type DispatchWireTask } from "@dsh-mobile/protocol";
+import { type BotAuthenticatedSession } from "./admission.ts";
+import type { BotDshDispatch } from "./dsh-dispatch.ts";
+import { type StoredIntent } from "./dispatch-config-ledger.ts";
+import type { BotLedger } from "./ledger.ts";
+export declare function dispatchConfigEnabled(session: BotAuthenticatedSession): boolean;
+export interface PersistedUserMessage {
+    readonly text: string;
+    readonly hasAttachments: boolean;
+    readonly isQuoteEnvelope: boolean;
+    readonly sourceKind: "user" | "action" | "assistant" | "system";
+    readonly revision: number;
+}
+export interface PendingCoordDispatchInfo {
+    readonly confirmId: string;
+    readonly source: BotPrivateSource;
+    readonly target: DispatchTarget;
+    readonly hostName: string;
+    readonly workspaceName: string;
+    readonly sessionName?: string;
+    readonly instruction: string;
+    readonly expiresAt: number;
+    readonly planGoalId?: string;
+    readonly planItemId?: string;
+}
+export interface DispatchConfigServiceDeps {
+    readonly ledger: BotLedger;
+    readonly dsh: BotDshDispatch;
+    readonly admission: {
+        checkRuntimeAccess(session: BotAuthenticatedSession): {
+            allowed: true;
+            policy: {
+                policyRevision: number;
+                expiresAt: number;
+            };
+        } | {
+            allowed: false;
+            code: string;
+        };
+        getBotConfig?(botId: string): {
+            ownerAccountId: string;
+        } | undefined;
+    };
+    readonly now?: () => number;
+    /** Re-read authentic persisted user message text from Mastra store (never trust model text). */
+    readonly readUserMessage?: (scope: {
+        botId: string;
+        accountId: string;
+        threadId: string;
+    }, turnId: string, userMessageId: string) => PersistedUserMessage | null;
+    /** Read an existing pending coord dispatch for `origin(kind:"pending")` without altering it. */
+    readonly readPendingDispatch?: (session: BotAuthenticatedSession, threadId: string, confirmId: string) => PendingCoordDispatchInfo | null;
+    /** Claim/invalidate a legacy coord pending dispatch inside the confirm/dismiss flow. */
+    readonly settlePendingDispatch?: (confirmId: string, outcome: "claimed" | "denied" | "settled" | "unknown", now: number) => void;
+    /** Optional check for whether account has CET-055 enforced even on sockets without the cap. */
+    readonly accountDispatchConfigEnabled?: (accountId: string) => boolean;
+    /** Push `bot/private/changed(kind:"task")` after committed intent updates. */
+    readonly onTaskChanged?: (intent: StoredIntent) => void;
+}
+export declare class DispatchConfigService {
+    #private;
+    private readonly deps;
+    constructor(deps: DispatchConfigServiceDeps);
+    private createPersonalConsumer;
+    private assertAccess;
+    /** Lookup helper for `bot/private/lookup` dispatch namespaces. */
+    lookup(session: BotAuthenticatedSession, args: BotDispatchLookupArgs): BotDispatchLookupResult;
+    /** Tasks projection embedded in `bot/private/records` when `dispatchConfig` is negotiated. */
+    tasksForRecords(session: BotAuthenticatedSession, topic: BotPrivateTopic, limit?: number): DispatchWireTask[];
+    rpc(session: BotAuthenticatedSession, method: BotDispatchConfigMethod, raw: unknown, signal: AbortSignal): Promise<unknown>;
+    /** Public helper used by `reply-action-service.ts` to issue a real `kind: "dispatch"` origin. */
+    createDispatchOriginFromMessage(session: BotAuthenticatedSession, topic: BotPrivateTopic, operationId: string, turnId: string, userMessageId: string): {
+        originRef: string;
+        originRevision: number;
+        expiresAt: number;
+        previewId?: string;
+    };
+    /** Check whether a persisted user message is eligible for a `kind: "dispatch"` reply action. */
+    canDispatchMessage(session: BotAuthenticatedSession, topic: BotPrivateTopic, turnId: string, userMessageId: string): boolean;
+    private handleOrigin;
+    private handleOptions;
+    private resolveTargetRef;
+    private handlePrepare;
+    private handlePreview;
+    private handleModels;
+    private handleRevise;
+    private handleConfirm;
+    private executeConfirmedOrdinary;
+    private executeConfirmedPersonal;
+    private handleDismiss;
+    private handleInspect;
+    private handleCalls;
+    private handlePersonalInspect;
+    private handleResolve;
+}
+export { randomBytes };

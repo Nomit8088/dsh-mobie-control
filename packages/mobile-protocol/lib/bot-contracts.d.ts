@@ -270,6 +270,14 @@ export declare const BOT_ERROR_DEFINITIONS: {
         readonly retryable: false;
         readonly message: "DSH did not confirm the result; check the original host and session before retrying";
     };
+    readonly "dispatch/config-mismatch": {
+        readonly retryable: false;
+        readonly message: "dispatch model configuration does not match target or binding";
+    };
+    readonly "dispatch/config-unavailable": {
+        readonly retryable: true;
+        readonly message: "dispatch model configuration capability is unavailable";
+    };
     readonly "timeline/not-found": {
         readonly retryable: false;
         readonly message: "requested DSH Timeline tree was not found";
@@ -1057,6 +1065,7 @@ export interface BotContextV1 {
     readonly privateRecords?: true;
     readonly privateApproval?: true;
     readonly replyActions?: true;
+    readonly dispatchConfig?: true;
     /** Explicit node support. Requires {@link BOT_CAP_AGENT_PROFILE}. */
     readonly agentProfile?: true;
     /** Explicit node support. Requires {@link BOT_CAP_SKILLS}. */

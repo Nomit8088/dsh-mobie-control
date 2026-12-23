@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- CET-055 新增默认关闭的 `dispatch/config-v1` 能力（`dispatchConfigEnabled` / `dispatchConfigMandatory`）：经 `x-cetus-dispatch-config` 协商并核验配对 `bot-dsh-config-lease`（完整 offer digest、路由匹配与强制策略防绕过）；新增 `dispatch-config.sqlite`（`synchronous=FULL`）与 `dispatch/{catalog,open,send,inspect}` 实现非激活只读预览、局部 `agent.model.select` 改选（不改全局默认/他会话）、单次 `prompt(mode: "queue")`、连续 `request/header → step/start → assistant/attempt|message` 证据校验与 `deliverables/presented` 精确坐标；`dispatch/inspect` 透传 `turnOutcome`（`completed`/`failed`/`cancelled`/`interrupted`/`unknown`）区分轮次终态与参数核实。第三轮在 `PersonalHost.observe()` 与 `Bridge` 接入按 `personalConfigOwnerKey` 严格隔离的 `lookupPersonalIntent` 只读兜底（保留旧 `personal_intents` 兼容），使个人队列以 `sendRequestId` 核实配置派发的真实完成/失败/取消事件。第四轮修复 `eventSelectionMarker()` 将未改配的同值 `request/header` 误计为漂移的问题，继续对真实变更、`A → B → A`（含 `model/selection` 与外部 `request/header`）及畸形头保持失败关闭。真实宿主 `0.3.0-rc.4` 与双机 Tailnet 实联待阶段四验收。
+
 - 细化协作与 Agent Team 切换错误处理及能力协商一致性（CET-14）：权限/独占/所有者不符与缺少 `session.create` 改返回 `permission/denied`（附 `details.reason`），握手未协商与运行中服务不可用分别标出 `not-negotiated` / `service-unavailable`；`host/info` 对协作能力改为「握手已协商 ∩ 当前仍可用」避免暴露不可调用开关；`session/team/update` 异常时安全透传稳定上游错误码、尝试回读 `isEnabled` 并区分「状态已变更但持久化失败」（`state-applied-with-error`）与宿主拒绝，写入脱敏诊断日志；非布尔回读返回 `invalid-readback`。真实 DSH 宿主联调待验收。
 
 - 收紧 `session/timeline/summary`。未协商 `bot/v1/dsh-timeline-read`、scope digest、lease `policyRevision`、workspace owner 或可信 binding verifier 时均拒绝。Timeline capability 继续独立于 observe，旧客户端保持原只读降级。

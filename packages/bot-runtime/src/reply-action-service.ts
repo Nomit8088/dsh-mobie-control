@@ -4,6 +4,8 @@ import { BOT_REPLY_ACTION_MAX_ITEMS, BotError, type BotActionInvokeArgs, type Bo
 import { nodeSha256Hex, type BotAuthenticatedSession } from "./admission.ts";
 import type { AppConnectorAccess } from "./app-connector-access.ts";
 import type { CoordService } from "./coord-service.ts";
+import type { DispatchConfigService } from "./dispatch-config-service.ts";
+import { dispatchConfigEnabled } from "./dispatch-config-service.ts";
 import type { BotAccessRequirement, PrivateContext } from "./engine/types.ts";
 import type { ReplyCandidate, ReplyMaterial } from "./reply-action-ledger.ts";
 import { replyIssueAvailable, type ReplyRead } from "./reply-action-read.ts";
@@ -18,6 +20,7 @@ type Context = PrivateContext & {
   subject: string;
   approval: boolean;
   coord?: CoordService;
+  dispatchConfig?: DispatchConfigService;
   visible: (turnId: string, confirmId?: string) => boolean;
   startRead: StartActionRead;
   consumed: () => void;
@@ -25,7 +28,7 @@ type Context = PrivateContext & {
   now: () => number;
 };
 type Offer = ReplyCandidate & { ref: string };
-const priority = ["locateApproval", "refreshTask", "query", "brief", "plan", "save", "locateTask"] as const;
+const priority = ["locateApproval", "refreshTask", "query", "brief", "plan", "save", "dispatch", "locateTask"] as const;
 
 /** Only the server's supported handlers can issue an action. A task has one destination even when stale. */
 export function rankOffers(offers: Offer[]) {
@@ -97,6 +100,9 @@ Promise<BotActionListResult | BotActionResult | BotPrivateLookupResult> {
       ctx.assertAccess("dshDispatch");
       if (!ctx.coord || !session.context.coordTopics) throw new BotError("permission/denied");
       ledger.coord.items(ctx.coord.view(session, threadId), result.ref);
+    } else if (result.kind === "dispatch") {
+      ctx.assertAccess("dshDispatch");
+      if (!ctx.dispatchConfig || !dispatchConfigEnabled(session)) throw new BotError("permission/denied");
     } else if (result.kind === "read") {
       ctx.assertAccess("connectors");
       if (!session.context.gitlabConnection || bound()) throw new BotError("permission/denied");
@@ -169,6 +175,12 @@ Promise<BotActionListResult | BotActionResult | BotPrivateLookupResult> {
       if (material.kind === "result") offers.push({ kind: "brief", ref, revision }, { kind: "plan", ref, revision });
       if (preview) offers.push({ kind: "save", ref, revision: JSON.stringify([revision, preview.targetRevision]) });
     }
+    if (ctx.dispatchConfig && dispatchConfigEnabled(session) && !args.spaceId && !args.contextId && !bound()) {
+      const userMsgId = `user:${material.source.turnId}`;
+      if (ctx.dispatchConfig.canDispatchMessage(session, { threadId }, material.source.turnId, userMsgId)) {
+        offers.push({ kind: "dispatch", ref: userMsgId, revision: `${material.source.turnId}:${material.source.sourceRevision}` });
+      }
+    }
   }
   const policy = current();
   const until = Math.min(policy.expiresAt, session.leaseExpiresAt, session.loginAbsoluteExpiresAt);
@@ -190,6 +202,17 @@ Promise<BotActionListResult | BotActionResult | BotPrivateLookupResult> {
       return { ...common, kind: "navigate", target: kind === "locateApproval" ? "approval" : "task", ref: target.ref };
     }
     if (kind === "save" && preview) return { ...common, kind: "approval", confirmId: preview.register().confirmId };
+    if (kind === "dispatch" && ctx.dispatchConfig && dispatchConfigEnabled(session)) {
+      const userMsgId = `user:${material.source.turnId}`;
+      const orig = ctx.dispatchConfig.createDispatchOriginFromMessage(session, { threadId }, operationId, material.source.turnId, userMsgId);
+      return {
+        ...common,
+        kind: "dispatch",
+        originRef: orig.originRef,
+        originRevision: orig.originRevision,
+        ...(orig.previewId ? { previewId: orig.previewId } : {}),
+      };
+    }
     if ((kind === "query" || kind === "brief" || kind === "plan") && material.issue) {
       if (ledger.getTurnByRequestId(botId, accountId, requestId)) throw new BotError("private/conflict");
       read = { kind, issue: material.issue, operationId, originRef: material.originRef };

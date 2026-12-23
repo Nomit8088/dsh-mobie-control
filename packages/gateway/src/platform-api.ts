@@ -19,6 +19,7 @@ import {
   PLATFORM_APP_PERSONAL_BOTS_PATH, PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH,
   PLATFORM_APP_BOT_GROUPS_PATH, PLATFORM_BOT_GROUP_CONNECT_PATH, parseBotSharedGroupConnectRequest,
   PLATFORM_APP_BOT_DSH_HOSTS_PATH, PLATFORM_APP_BOT_DSH_GRANTS_PATH, PLATFORM_BOT_NODE_DSH_LEASES_PATH,
+  PLATFORM_BOT_NODE_DSH_CONFIG_LEASES_PATH, parseBotDshConfigLeaseRequest,
   PLATFORM_APP_BOT_SPACES_LIST_PATH, PLATFORM_APP_BOT_SPACES_POLICY_PATH, PLATFORM_SPACES_POLICY_PATH,
   parsePlatformBotSpaceListRequest, parsePlatformBotSpacePolicyRequest,
   PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH, PLATFORM_BOT_NODE_TASK_LEASES_PATH,
@@ -215,6 +216,7 @@ const botNodeRoutes: Record<string, readonly [BotNodeProofPurpose, 'POST' | 'GET
   [PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH]: ['bot-node-control', 'POST'],
   [PLATFORM_BOT_NODE_TASK_LEASES_PATH]: ['bot-node-control', 'POST'],
   [PLATFORM_BOT_NODE_DSH_LEASES_PATH]: ['bot-node-control', 'POST'],
+  [PLATFORM_BOT_NODE_DSH_CONFIG_LEASES_PATH]: ['bot-node-control', 'POST'],
   [PLATFORM_BOT_NODE_USAGE_PATH]: ['bot-node-control', 'POST'],
   [PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH]: ['bot-node-control', 'POST'],
   [PLATFORM_BOT_NODE_CONTROL_PATH]: ['bot-node-control', 'GET'],
@@ -1257,6 +1259,7 @@ export class PlatformApi {
     const pinned = (path === PLATFORM_BOT_NODE_REPORT_PATH || path === PLATFORM_BOT_NODE_USAGE_PATH
       || path === PLATFORM_BOT_NODE_PUSH_EVENTS_PATH || path === PLATFORM_BOT_NODE_GROUP_PUSH_EVENTS_PATH
       || path === PLATFORM_BOT_NODE_DSH_LEASES_PATH
+      || path === PLATFORM_BOT_NODE_DSH_CONFIG_LEASES_PATH
       || path === PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH || path === PLATFORM_BOT_NODE_TASK_LEASES_PATH
       || path === envPaths.nodeList || path === PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH || skillMethodForPath('node', path))
       ? this.bots.approvedNodeKey(nodeId)
@@ -1396,6 +1399,26 @@ export class PlatformApi {
             { kind: 'host', hostId: payload.hostId });
         });
         jsonResponse(res, 200, lease); return;
+      }
+      case PLATFORM_BOT_NODE_DSH_CONFIG_LEASES_PATH: {
+        const input = parseBotDshConfigLeaseRequest(body);
+        requirePlatform(input);
+        const pair = consume(now => {
+          const node = identity();
+          const prepared = this.control.botDsh.issueConfigLeasePair(node.nodeId, node.keyFingerprint, input, now);
+          const lease = this.signing.issue<'bot-dsh-lease'>(
+            { schemaVersion: 1, purpose: 'bot-dsh-lease', payload: prepared.ordinary },
+            { kind: 'host', hostId: prepared.ordinary.hostId },
+          );
+          const pairedLeaseDigest = sha256(platformCanonicalJson(lease));
+          const configPayload = prepared.configFor(pairedLeaseDigest);
+          const configLease = this.signing.issue<'bot-dsh-config-lease'>(
+            { schemaVersion: 1, purpose: 'bot-dsh-config-lease', payload: configPayload },
+            { kind: 'host', hostId: configPayload.hostId },
+          );
+          return { schemaVersion: 1 as const, lease, configLease };
+        });
+        jsonResponse(res, 200, pair); return;
       }
       case PLATFORM_BOT_NODE_USAGE_PATH: {
         const { nodeId, now, result } = consume(now => {

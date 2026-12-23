@@ -1,4 +1,4 @@
-import { BOT_PRIVATE_MAX_LIMIT, BotError, type BotPrivateCard, type BotPrivateOperation, type BotPrivateRecordsResult, type BotPrivateTopic } from "@dsh-mobile/protocol";
+import { BOT_PRIVATE_MAX_LIMIT, BotError, type BotPrivateCard, type BotPrivateOperation, type BotPrivateRecordsResult, type BotPrivateTopic, type DispatchWireTask } from "@dsh-mobile/protocol";
 import type { BotConnectionHandle } from "../transport/bot-connection.ts";
 
 export function privateTopic({ threadId, spaceId, contextId }: BotPrivateTopic): BotPrivateTopic {
@@ -24,6 +24,7 @@ async function readSnapshot(conn: BotConnectionHandle, threadId: string, include
   depth: number, current: () => boolean) {
   const cards = new Map<string, BotPrivateCard>();
   const operations = new Map<string, BotPrivateOperation>();
+  const tasks = new Map<string, DispatchWireTask>();
   let revision: number | undefined;
   let serverTime = 0;
   const filters: ("pending" | "all")[] = includeCards ? ["pending", "all"] : ["all"];
@@ -40,6 +41,9 @@ async function readSnapshot(conn: BotConnectionHandle, threadId: string, include
       serverTime = page.serverTime;
       for (const card of page.cards) cards.set(card.confirmId, newer(cards.get(card.confirmId), card));
       for (const op of page.operations) operations.set(op.operationId, newer(operations.get(op.operationId), op));
+      if (Array.isArray(page.tasks)) {
+        for (const task of page.tasks as readonly DispatchWireTask[]) tasks.set(task.attemptId, newer(tasks.get(task.attemptId), task));
+      }
       cursor = page.nextCursor;
       if (cursor) {
         if (seen.has(cursor) || seen.size >= 64) throw new Error("记录游标无效");
@@ -47,5 +51,5 @@ async function readSnapshot(conn: BotConnectionHandle, threadId: string, include
       }
     } while (cursor && (filter === "pending" || operations.size < depth));
   }
-  return { cards: [...cards.values()], operations: [...operations.values()], serverTime };
+  return { cards: [...cards.values()], operations: [...operations.values()], tasks: [...tasks.values()], serverTime };
 }

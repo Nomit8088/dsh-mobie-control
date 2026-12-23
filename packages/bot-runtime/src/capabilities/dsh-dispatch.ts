@@ -92,6 +92,15 @@ export function createDshDispatchTools(options: {
 
   async function before(tool: string, args: WriteInput) {
     try {
+      if (session.context?.dispatchConfig === true && tool === "bot_dsh_dispatch") {
+        return {
+          proceed: false as const,
+          output: {
+            code: "dispatch/config-mismatch",
+            error: "Dispatch requires the model & reasoning-effort confirmation sheet (bot/dispatch/origin -> bot/dispatch/prepare -> bot/dispatch/confirm).",
+          },
+        };
+      }
       if (pending) throw new BotError("dsh/target-changed");
       pending = true;
       let request: DshWriteRequest;

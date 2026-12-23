@@ -215,7 +215,7 @@ function fixture(dev = true, scale = 1, scheme = "light") {
     "./ChatEffects.tsx": { ChatReveal: "Reveal" }, "../../chat/group-mentions.ts": mentions,
     "./markdown.ts": { ...markdown, parseMarkdown(value) { parsed.push(value); return markdown.parseMarkdown(value); } },
     "../../chat/bot-reply-plan.ts": { planReply(input) { plans.push(input); return planReply(input); } } };
-  const env = { __DEV__: false, PRIVATE_CHAT_V2: dev, require: id => modules[id], setTimeout: () => 1, ...native, text, metrics, useMemo,
+  const env = { __DEV__: false, PRIVATE_CHAT_V2: dev, DISPATCH_CONFIG: false, dispatchConfigEnabled: false, privateDispatchSnap: null, require: id => modules[id], setTimeout: () => 1, ...native, text, metrics, useMemo,
     PrivateSteps: "Steps", privateCards: [], location: { focus: {}, bind() {} }, windowWidth: 390, replyTurnId: () => undefined,
     setSelectionOpen() {}, setApprovalSheetOpen() {},
     active: { context: { accountId: "A", threadId: "T" }, connectionState: "connected", activeThreadId: "T" },

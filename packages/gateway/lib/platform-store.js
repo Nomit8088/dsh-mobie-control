@@ -14,7 +14,7 @@ import { inspectSqlite } from "./sqlite-inspect.js";
 import { OVERLAY_SCHEMA } from "./platform-overlay.js";
 import { APP_EVENTS_SCHEMA, PUSH_SCHEMA, WEBHOOK_BOT_GROUP_COLUMNS, WEBHOOK_SCHEMA } from "./platform-push-schema.js";
 import { NAS_SCHEMA } from "./platform-nas.js";
-import { BOT_DSH_SCHEMA, BOT_DSH_TABLES, BOT_TASK_VERSION, BOT_GROUP_PUSH_SCHEMA, BOT_GROUP_WEBHOOK_SCHEMA, BOT_SHARED_GROUP_SCHEMA, BOT_SHARED_GROUP_TABLES, BOT_MANAGEMENT_TABLES, BOT_SCHEMA, BOT_TABLES, BOT_V16_MIGRATION, CHALLENGE_REGISTRATION_COLUMN_MIGRATION, PERSONAL_BOT_SCHEMA, PERSONAL_BOT_TABLES, } from "./platform-bot-schema.js";
+import { BOT_DSH_SCHEMA, BOT_DSH_CONFIG_POLICY_SCHEMA, BOT_DSH_TABLES, BOT_TASK_VERSION, BOT_GROUP_PUSH_SCHEMA, BOT_GROUP_WEBHOOK_SCHEMA, BOT_SHARED_GROUP_SCHEMA, BOT_SHARED_GROUP_TABLES, BOT_MANAGEMENT_TABLES, BOT_SCHEMA, BOT_TABLES, BOT_V16_MIGRATION, CHALLENGE_REGISTRATION_COLUMN_MIGRATION, PERSONAL_BOT_SCHEMA, PERSONAL_BOT_TABLES, } from "./platform-bot-schema.js";
 import { TRUST_SCHEMA, TRUST_TABLES } from "./trust-authority.js";
 import { SKILL_CHUNK_SCHEMA, SKILL_INSTALL_REBUILD, SKILL_REMOVAL_COLUMNS, SKILL_REMOVAL_SCHEMA, SKILL_REMOVAL_TABLES, SKILL_SCHEMA, SKILL_TABLES } from "./platform-skill-schema.js";
 const VERSION = 24;
@@ -297,6 +297,8 @@ export class PlatformStore {
                     db.exec(`ALTER TABLE platform_push_webhooks ADD COLUMN ${name} ${type}`);
             }
             db.exec(BOT_GROUP_WEBHOOK_SCHEMA);
+            // CET-055 dispatch-config mandatory policy table is additive on v24 and v25 alike.
+            db.exec(BOT_DSH_CONFIG_POLICY_SCHEMA);
             if (version < VERSION)
                 db.exec(`PRAGMA user_version=${VERSION};`);
             this.issuer = meta.issuer;

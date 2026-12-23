@@ -67,9 +67,10 @@ export function renderCoordTimeline({ items, syncedAt, events, truncated }: BotC
   </>;
 }
 
-export function BotCoordCard({ store, snapshot, pending, bottomInset, onOpen, hosts, onOpenTopic }: {
+export function BotCoordCard({ store, snapshot, pending, bottomInset, onOpen, hosts, onOpenTopic, onReviewPending }: {
   onOpen?: (receipt: BotDshDispatchReceipt) => void; hosts?: ReadonlySet<string> | null;
   onOpenTopic?: (goalId: string) => void;
+  onReviewPending?: (confirmId: string) => void;
   store: BotCoordStore; snapshot: BotCoordSnapshot; pending: BotDispatchPending[]; bottomInset: number;
 }) {
   const [open, setOpen] = useState(false);
@@ -142,7 +143,15 @@ export function BotCoordCard({ store, snapshot, pending, bottomInset, onOpen, ho
             <Hint>拟发指令预览可能已脱敏或截短。批准后仅执行原请求，继续聊天或停止回复不会改变这项待办。</Hint>
             <Text selectable style={body}>{p.instruction}</Text>
             <Hint>{expired ? "已过期" : `有效期至 ${time(row.expiresAt)}`}</Hint>
-            <ActionButton label={armed === row ? "再次点击 · 确认派发" : "允许本次派发"} variant="primary" disabled={disabled || expired} onPress={() => submit(true)} />
+            <ActionButton label={onReviewPending ? "选择模型并核对派发" : armed === row ? "再次点击 · 确认派发" : "允许本次派发"} variant="primary" disabled={disabled || expired} onPress={() => {
+              if (onReviewPending) {
+                setArmed(null);
+                setOpen(false);
+                onReviewPending(row.confirmId);
+                return;
+              }
+              submit(true);
+            }} />
             <ActionButton label="拒绝派发" variant="danger" disabled={disabled || expired} onPress={() => submit(false)} />
           </Card>;
         })}

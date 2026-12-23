@@ -25,7 +25,7 @@
  * time, halted trust, or a throwing authority store all deny — never default to
  * "admit".
  */
-import { BOT_DSH_LEASE_MAX_MS, isPlatformBase64url, platformEpochsEqual } from "@dsh-mobile/protocol";
+import { BOT_DSH_LEASE_MAX_MS, checkConfigLeaseMatchesOrdinary, isPlatformBase64url, platformEpochsEqual } from "@dsh-mobile/protocol";
 import { ed25519Fingerprint } from "./platform-http.js";
 export const BUSINESS_ENTRY_INVENTORY = [
     "session.list", "session.search", "session.page", "session.total", "session.cursor",
@@ -330,7 +330,39 @@ export class PlatformAdmissionGate {
                 || grant.authEpoch.membership !== lease.authEpoch.membership || grant.authEpoch.node !== lease.authEpoch.node) {
                 return { admit: false, code: "permission/denied" };
             }
-            return { admit: true, expiresInMs: Math.min(lease.expiresAt, policy.expiresAt) - time.now, grant };
+            const configMandatory = Boolean(this.botDsh.configMandatory || grant.configPolicy?.mandatory);
+            return { admit: true, expiresInMs: Math.min(lease.expiresAt, policy.expiresAt) - time.now, grant, configMandatory };
+        }
+        catch {
+            return { admit: false, code: "authority/unavailable" };
+        }
+    }
+    /** Re-authorize paired ordinary + config leases against applied policy and signing trust (CET-055). */
+    recheckBotDshConfig(ordinary, configLease, ordinaryDigestHex) {
+        const base = this.recheckBotDsh(ordinary);
+        if (!base.admit)
+            return base;
+        try {
+            if (!this.botDsh?.configLeaseError)
+                return { admit: false, code: "permission/denied" };
+            const time = this.time?.();
+            if (!time?.trusted)
+                return { admit: false, code: "auth/time-untrusted" };
+            const err = this.botDsh.configLeaseError(configLease, time);
+            if (err)
+                return { admit: false, code: err };
+            if (!checkConfigLeaseMatchesOrdinary(ordinary, configLease, ordinaryDigestHex)) {
+                return { admit: false, code: "permission/denied" };
+            }
+            if (configLease.payload.hostId !== this.hostId || configLease.payload.hostPublicKey !== this.botDsh.hostPublicKey) {
+                return { admit: false, code: "auth/invalid" };
+            }
+            if (time.now < configLease.payload.issuedAt || time.now >= configLease.payload.expiresAt) {
+                return { admit: false, code: "auth/expired" };
+            }
+            // If policy mandates dispatch-config, the paired lease must match mandatory mode or wait for refresh.
+            const expiresInMs = Math.min(base.expiresInMs, configLease.payload.expiresAt - time.now);
+            return { admit: true, expiresInMs, grant: base.grant, configMandatory: Boolean(base.configMandatory || configLease.payload.enforcementMode === "mandatory") };
         }
         catch {
             return { admit: false, code: "authority/unavailable" };

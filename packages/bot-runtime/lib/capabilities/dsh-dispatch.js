@@ -62,6 +62,15 @@ export function createDshDispatchTools(options) {
     const key = (tool, args) => botValueCanonicalJson([tool, args]);
     async function before(tool, args) {
         try {
+            if (session.context?.dispatchConfig === true && tool === "bot_dsh_dispatch") {
+                return {
+                    proceed: false,
+                    output: {
+                        code: "dispatch/config-mismatch",
+                        error: "Dispatch requires the model & reasoning-effort confirmation sheet (bot/dispatch/origin -> bot/dispatch/prepare -> bot/dispatch/confirm).",
+                    },
+                };
+            }
             if (pending)
                 throw new BotError("dsh/target-changed");
             pending = true;

@@ -174,6 +174,8 @@ export declare class CoordLedger {
         revision: number;
         updatedAt: number;
     };
+    /** Optional CET-055 persistent dispatch occupancy check wired by BotLedger. */
+    hasDispatchOccupancy?: (planItemId: string) => boolean;
     /** Cancel only work that has not been accepted. Accepted work remains auditable and is checked on the original host. */
     cancelPlanItem(view: CoordView, goalId: string, itemId: string, operationId: string, expectedRevision: number, now: number): any;
     holdPlan(view: CoordView, goalId: string, operationId: string, expectedRevision: number, held: boolean, now: number): any;
@@ -215,18 +217,59 @@ export declare class CoordLedger {
         };
     };
     finish(confirmId: string, state: "unknown" | "settled" | "invalidated", now: number, itemId?: string): void;
+    /**
+     * Read an active pending coord dispatch (ordinary or plan item) for CET-055 preview creation.
+     * Strictly checks scope ownership, checksum integrity, pending state, and expiry.
+     */
+    getPendingDispatchForConfig(scope: {
+        nodeId: string;
+        botId: string;
+        accountId: string;
+        threadId: string;
+    }, confirmId: string, now: number): {
+        confirmId: string;
+        source: {
+            threadId: string;
+            requestId: string;
+            turnId: string;
+            sourceMessageId: string;
+            sourceKind: "user";
+            sourceRevision: number;
+        };
+        target: {
+            hostId: string;
+            workspaceId: string;
+            route: "ordinary";
+            mode: "create";
+        } | {
+            hostId: string;
+            workspaceId: string;
+            route: "ordinary";
+            mode: "continue";
+            sessionId: string;
+        };
+        hostName: string;
+        workspaceName: string;
+        sessionName?: string;
+        instruction: string;
+        expiresAt: number;
+        planGoalId?: string;
+        planItemId?: string;
+    } | null;
+    /** Settle a pending coord dispatch claimed/denied/completed via the shared CET-055 atomic flow. */
+    settlePendingDispatchForConfig(confirmId: string, outcome: "claimed" | "denied" | "settled" | "unknown", now: number): void;
     items(view: CoordView, goalId: string): CoordRow[];
     private goal;
     get(view: CoordView, goalId: string, now: number): {
         goal: BotCoordGoal;
         items: {
-            freshness: "offline" | "stale" | "current";
+            freshness: "offline" | "current" | "stale";
             revision: number;
             updatedAt: number;
             receipt?: import("@dsh-mobile/protocol").BotDshDispatchReceipt | undefined;
             itemId: string;
-            route: "personal" | "managed" | "ordinary";
-            delivery: "sending" | "accepted" | "unknown" | "failed" | "queued" | "denied" | "prepared";
+            route: "personal" | "ordinary" | "managed";
+            delivery: "accepted" | "unknown" | "sending" | "failed" | "queued" | "denied" | "prepared";
             execution: "unknown" | "running" | "interrupted" | "failed" | "cancelled" | "succeeded";
             pending: "none" | "question" | "approval";
         }[];

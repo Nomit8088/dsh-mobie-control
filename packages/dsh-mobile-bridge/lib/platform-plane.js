@@ -624,6 +624,7 @@ export class PlatformPlane {
                                     || (this.taskExportsActive && taskExportMethods.some(m => m === payload.requestedCaps[0]))
                                     || (this.taskWrites && taskCommandMethods.some(m => m === payload.requestedCaps[0]))));
                 },
+                configMandatory: options.dispatchConfigMandatory === true,
                 leaseError: (lease, time) => {
                     if (this.taskDiscovery || this.taskWrites || this.taskInteractions || this.taskExports)
                         return "permission/denied";
@@ -631,6 +632,20 @@ export class PlatformPlane {
                     if (!keyset)
                         return "authority/unavailable";
                     const checked = verifyPlatformSigned(lease, { purpose: "bot-dsh-lease", issuer: this.platformId,
+                        audience: { kind: "host", hostId: this.hostId }, keyset, time, verify: this.verify });
+                    if (checked.ok)
+                        return undefined;
+                    if (checked.error === "auth/unknown-kid")
+                        this.refreshKeysetSoon();
+                    return checked.error;
+                },
+                configLeaseError: (lease, time) => {
+                    if (this.taskDiscovery || this.taskWrites || this.taskInteractions || this.taskExports)
+                        return "permission/denied";
+                    const keyset = this.trust.keyset;
+                    if (!keyset)
+                        return "authority/unavailable";
+                    const checked = verifyPlatformSigned(lease, { purpose: "bot-dsh-config-lease", issuer: this.platformId,
                         audience: { kind: "host", hostId: this.hostId }, keyset, time, verify: this.verify });
                     if (checked.ok)
                         return undefined;
@@ -1032,8 +1047,8 @@ export class PlatformPlane {
             ? this.bindings.get(bindingId) : undefined;
     }
     /** A fresh proof transcript on the independent Bot socket. Bind refusal is offered only to task writers that can decide. */
-    createBotDshHandshake(tasks = false, bindRefusal = false) {
-        return new BotDshHandshake(this.admission, this.hostSigner, tasks, this.taskWrites, bindRefusal && this.taskWrites);
+    createBotDshHandshake(tasks = false, bindRefusal = false, expectedRoute) {
+        return new BotDshHandshake(this.admission, this.hostSigner, tasks, this.taskWrites, bindRefusal && this.taskWrites, expectedRoute);
     }
     /** A fresh handshake session for one mobile/v3 connection. */
     createHandshakeSession() {

@@ -5,6 +5,30 @@ import type { KeyValueStore } from "../contracts/storage.ts";
 export const PRIVATE_REQUESTS_KEY = "dsh-mobile.bot.requests.v1";
 // Older builds reject the whole turn/decision journal if they encounter a new namespace.
 export const ACTION_REQUESTS_KEY = "dsh-mobile.bot.action-requests.v1";
+// CET-055 dispatch-config operations live in their own AtomicFile key so older builds stay unaffected.
+export const DISPATCH_REQUESTS_KEY = "dsh-mobile.bot.dispatch-requests.v1";
+export type DispatchRequestNamespace = "origin" | "prepare" | "revise" | "confirm" | "dismiss";
+export interface DispatchJournalEntry {
+  readonly scope: string;
+  readonly login: string;
+  readonly threadId: string;
+  readonly spaceId?: string;
+  readonly contextId?: string;
+  readonly namespace: DispatchRequestNamespace;
+  readonly operationId: string;
+  readonly previewId?: string;
+  readonly originRef?: string;
+  readonly createdAt: number;
+}
+function validDispatchEntry(row: DispatchJournalEntry): boolean {
+  return !!row && /^[a-f0-9]{64}$/.test(row.scope) && /^[a-f0-9]{64}$/.test(row.login)
+    && Number.isSafeInteger(row.createdAt) && row.createdAt > 0
+    && ["origin", "prepare", "revise", "confirm", "dismiss"].includes(row.namespace)
+    && typeof row.threadId === "string" && row.threadId.length > 0 && row.threadId.length <= 512
+    && typeof row.operationId === "string" && row.operationId.length > 0 && row.operationId.length <= 512
+    && (row.previewId === undefined || (typeof row.previewId === "string" && row.previewId.length > 0 && row.previewId.length <= 128))
+    && (row.originRef === undefined || (typeof row.originRef === "string" && row.originRef.length > 0 && row.originRef.length <= 128));
+}
 export interface RequestOwner {
   readonly login: string;
   readonly scope: string;
@@ -118,6 +142,55 @@ export class PrivateRequests {
   }
 
   clear(): Promise<void> {
-    return this.serial(async () => { await Promise.all([this.storage.delete(PRIVATE_REQUESTS_KEY), this.storage.delete(ACTION_REQUESTS_KEY)]); });
+    return this.serial(async () => {
+      await Promise.all([
+        this.storage.delete(PRIVATE_REQUESTS_KEY),
+        this.storage.delete(ACTION_REQUESTS_KEY),
+        this.storage.delete(DISPATCH_REQUESTS_KEY),
+      ]);
+    });
+  }
+
+  private async dispatchRows(): Promise<DispatchJournalEntry[]> {
+    const raw = await this.storage.get(DISPATCH_REQUESTS_KEY);
+    if (raw === null) return [];
+    const rows = JSON.parse(raw);
+    if (!Array.isArray(rows) || !rows.every(validDispatchEntry)) throw new Error("派发待核实记录损坏");
+    return rows;
+  }
+
+  /** Persist & read-back BEFORE issuing any mutating CET-055 RPC (fail-closed if storage write fails). */
+  reserveDispatch(entry: DispatchJournalEntry): Promise<boolean> {
+    return this.serial(async () => {
+      if (!validDispatchEntry(entry)) return false;
+      const rows = await this.dispatchRows();
+      if (rows.some(r => r.scope === entry.scope && r.namespace === entry.namespace && r.operationId === entry.operationId)) {
+        return false;
+      }
+      // Never silently evict unresolved `confirm` records. Prune oldest non-confirm rows first; fail closed if still full.
+      const next = [...rows, entry];
+      while (next.length > 128 || utf8(JSON.stringify(next)).length > 64 * 1024) {
+        const dropIndex = next.findIndex((r, idx) => idx < next.length - 1 && r.namespace !== "confirm");
+        if (dropIndex === -1) return false;
+        next.splice(dropIndex, 1);
+      }
+      const raw = JSON.stringify(next);
+      await this.storage.set(DISPATCH_REQUESTS_KEY, raw);
+      return (await this.storage.get(DISPATCH_REQUESTS_KEY)) === raw;
+    }).catch(() => false);
+  }
+
+  listDispatch(scope: string): Promise<DispatchJournalEntry[]> {
+    return this.serial(async () => (await this.dispatchRows()).filter(r => r.scope === scope));
+  }
+
+  retireDispatch(matches: (row: DispatchJournalEntry) => boolean): Promise<void> {
+    return this.serial(async () => {
+      const rows = await this.dispatchRows();
+      const keep = rows.filter(r => !matches(r));
+      if (keep.length === rows.length) return;
+      if (keep.length) await this.storage.set(DISPATCH_REQUESTS_KEY, JSON.stringify(keep));
+      else await this.storage.delete(DISPATCH_REQUESTS_KEY);
+    });
   }
 }

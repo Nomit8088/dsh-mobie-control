@@ -5,6 +5,7 @@ import { BotSpaceLabels } from "./space-service.ts";
 import { BotSpaceTransferStore } from "./space-transfer.ts";
 import { TaskService, type TaskScope } from "./task-service.ts";
 import { PersonalQueue } from "./personal-queue.ts";
+import { DispatchConfigLedger } from "./dispatch-config-ledger.ts";
 import { CoordLedger } from "./coord-ledger.ts";
 import { PrivateLedger } from "./private-ledger.ts";
 import { ReplyActionLedger } from "./reply-action-ledger.ts";
@@ -419,6 +420,7 @@ function sanitizeAuditField(value: string | null | undefined, maxLen: number): s
 export class BotLedger {
   readonly #db: DatabaseSync;
   readonly personal: PersonalQueue;
+  readonly dispatchConfig: DispatchConfigLedger;
   readonly coord: CoordLedger;
   readonly personalOpen: PersonalOpen;
   readonly google: BotGoogleStore;
@@ -481,26 +483,65 @@ export class BotLedger {
       input.binding.treeId, input.binding.grantEpoch, input.binding.policyRevision, input.binding.bindingRevision);
   }
 
-  recordDshDispatchAttempt(input: Omit<BotDshDispatchAttemptRecord, "taskId" | "attemptId" | "bindingRevision" | "createdAt"> & { createdAt?: number }): BotDshDispatchAttemptRecord {
+  recordDshDispatchAttemptInTx(
+    input: Omit<BotDshDispatchAttemptRecord, "taskId" | "attemptId" | "bindingRevision" | "createdAt"> & {
+      attemptId?: string;
+      taskId?: string;
+      createdAt?: number;
+    },
+  ): BotDshDispatchAttemptRecord {
     const createdAt = input.createdAt ?? Date.now();
-    const attemptId = `att_${randomBytes(16).toString("hex")}`;
+    const attemptId = input.attemptId ?? `att_${randomBytes(16).toString("hex")}`;
+    if (input.attemptId) {
+      const prior = this.#db.prepare(`SELECT attempt_id,task_id,request_id,account_id,node_id,bot_id,space_id,thread_id,host_id,workspace_id,session_id,grant_epoch,switch_revision,binding_revision,created_at
+        FROM bot_dsh_dispatch_attempts WHERE attempt_id=?`).get(input.attemptId) as Record<string, unknown> | undefined;
+      if (prior) {
+        if (String(prior.account_id) !== input.accountId || String(prior.node_id) !== input.nodeId
+          || String(prior.bot_id) !== input.botId || String(prior.session_id) !== input.sessionId
+          || String(prior.request_id) !== input.requestId || String(prior.host_id) !== input.hostId) {
+          throw new BotError("private/conflict");
+        }
+        return {
+          taskId: String(prior.task_id),
+          attemptId: String(prior.attempt_id),
+          requestId: String(prior.request_id),
+          accountId: String(prior.account_id),
+          nodeId: String(prior.node_id),
+          botId: String(prior.bot_id),
+          spaceId: String(prior.space_id),
+          threadId: String(prior.thread_id),
+          hostId: String(prior.host_id),
+          workspaceId: String(prior.workspace_id),
+          sessionId: String(prior.session_id),
+          grantEpoch: Number(prior.grant_epoch),
+          switchRevision: Number(prior.switch_revision),
+          bindingRevision: Number(prior.binding_revision),
+          createdAt: Number(prior.created_at),
+        };
+      }
+    }
+    const existing = this.#db.prepare(`SELECT task_id, MAX(binding_revision) AS max_rev FROM bot_dsh_dispatch_attempts
+      WHERE account_id=? AND node_id=? AND bot_id=? AND space_id=? AND thread_id=? AND host_id=? AND session_id=?
+      GROUP BY task_id ORDER BY MAX(created_at) DESC LIMIT 1`).get(
+      input.accountId, input.nodeId, input.botId, input.spaceId, input.threadId, input.hostId, input.sessionId,
+    ) as { task_id: string; max_rev: number } | undefined;
+    const taskId = input.taskId ?? existing?.task_id ?? `task_${randomBytes(16).toString("hex")}`;
+    const bindingRevision = (existing?.max_rev ?? 0) + 1;
+    this.#db.prepare(`INSERT INTO bot_dsh_dispatch_attempts(
+      attempt_id,task_id,request_id,account_id,node_id,bot_id,space_id,thread_id,host_id,workspace_id,session_id,grant_epoch,switch_revision,binding_revision,created_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+      attemptId, taskId, input.requestId, input.accountId, input.nodeId, input.botId, input.spaceId, input.threadId,
+      input.hostId, input.workspaceId, input.sessionId, input.grantEpoch, input.switchRevision, bindingRevision, createdAt,
+    );
+    return { ...input, taskId, attemptId, bindingRevision, createdAt };
+  }
+
+  recordDshDispatchAttempt(input: Omit<BotDshDispatchAttemptRecord, "taskId" | "attemptId" | "bindingRevision" | "createdAt"> & { createdAt?: number }): BotDshDispatchAttemptRecord {
     this.#db.exec("BEGIN IMMEDIATE");
     try {
-      const existing = this.#db.prepare(`SELECT task_id, MAX(binding_revision) AS max_rev FROM bot_dsh_dispatch_attempts
-        WHERE account_id=? AND node_id=? AND bot_id=? AND space_id=? AND thread_id=? AND host_id=? AND session_id=?
-        GROUP BY task_id ORDER BY MAX(created_at) DESC LIMIT 1`).get(
-        input.accountId, input.nodeId, input.botId, input.spaceId, input.threadId, input.hostId, input.sessionId,
-      ) as { task_id: string; max_rev: number } | undefined;
-      const taskId = existing?.task_id ?? `task_${randomBytes(16).toString("hex")}`;
-      const bindingRevision = (existing?.max_rev ?? 0) + 1;
-      this.#db.prepare(`INSERT INTO bot_dsh_dispatch_attempts(
-        attempt_id,task_id,request_id,account_id,node_id,bot_id,space_id,thread_id,host_id,workspace_id,session_id,grant_epoch,switch_revision,binding_revision,created_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
-        attemptId, taskId, input.requestId, input.accountId, input.nodeId, input.botId, input.spaceId, input.threadId,
-        input.hostId, input.workspaceId, input.sessionId, input.grantEpoch, input.switchRevision, bindingRevision, createdAt,
-      );
+      const record = this.recordDshDispatchAttemptInTx(input);
       this.#db.exec("COMMIT");
-      return { ...input, taskId, attemptId, bindingRevision, createdAt };
+      return record;
     } catch (error) {
       this.#db.exec("ROLLBACK");
       throw error;
@@ -624,7 +665,9 @@ export class BotLedger {
     this.#db.exec("PRAGMA journal_mode = WAL;");
     this.#db.exec("PRAGMA foreign_keys = ON;");
     this.coord = new CoordLedger(this.#db);
-    this.personal = new PersonalQueue(this.#db);
+    this.personal = new PersonalQueue(this.#db, this.#taskNow);
+    this.dispatchConfig = new DispatchConfigLedger(this.#db, fn => this.runTransaction(fn));
+    this.coord.hasDispatchOccupancy = planItemId => this.dispatchConfig.isOccupiedForPlan(planItemId);
     this.personalOpen = new PersonalOpen(this.#db);
     this.google = new BotGoogleStore(this.#db);
     this.cli = new BotCliStore(this.#db);
@@ -637,6 +680,7 @@ export class BotLedger {
       this.coord.purge(botId, accountId, threadId);
       this.replyActions.purge(botId, accountId, threadId);
       this.privateRecords.purge(botId, accountId, threadId);
+      this.dispatchConfig.purge(botId, accountId, undefined, threadId);
     }, (bot, account) => {
       const hidden = this.#db.prepare('SELECT threadId FROM coord_erasing WHERE botId=? AND accountId=?').all(bot, account)
         .map(row => String(row.threadId));
@@ -1694,8 +1738,10 @@ export class BotLedger {
         this.privateRecords.purge(botId, accountId, threadId, now);
         this.replyActions.purge(botId, accountId, threadId);
         this.coord.purge(botId, accountId, threadId);
+        this.dispatchConfig.purge(botId, accountId, undefined, threadId);
       }
       this.coord.sweep(now, true);
+      this.dispatchConfig.recoverInTx(now);
       this.privateRecords.recover(now);
       this.replyActions.recover();
       this.#db.prepare(`UPDATE confirmations SET status='expired',settled_at=? WHERE status='pending'
@@ -3024,6 +3070,7 @@ export class BotLedger {
       this.personal.purge(botId, accountId);
       this.coord.purge(botId, accountId);
       this.privateRecords.purge(botId, accountId);
+      this.dispatchConfig.purge(botId, accountId);
       this.personalOpen.purge(botId, accountId);
       this.removeUserGroupMemberships(botId, accountId, now);
       this.#db.prepare("DELETE FROM user_model_prefs WHERE bot_id = ? AND account_id = ?").run(botId, accountId);
@@ -3058,6 +3105,7 @@ export class BotLedger {
     this.personal.purge(null, accountId);
     this.coord.purge(null, accountId);
     this.privateRecords.purge(null, accountId);
+    this.dispatchConfig.purge(null, accountId);
     this.personalOpen.purge(null, accountId);
     void this.#taskFiles?.purgeAccount(accountId).catch(() => {});
     this.memories.purgeAccountMemories(accountId);

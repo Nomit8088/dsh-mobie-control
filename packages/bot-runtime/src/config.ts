@@ -367,6 +367,8 @@ export interface BotRuntimeConfig {
     readonly replyActions?: boolean;
     readonly approval?: boolean;
     readonly detachedGitlab?: boolean;
+    /** CET-055 pre-dispatch model & reasoning-effort confirmation flow. Default off. */
+    readonly dispatchConfig?: boolean;
   };
   /** Local rollouts only. No setting disables the authorization fence. */
   readonly p2?: {
@@ -890,7 +892,9 @@ export function validateBotRuntimeConfig(config: BotRuntimeConfig): BotRuntimeCo
     ...(chat.approval !== undefined ? { approval: value => typeof value === "boolean" } : {}),
     ...(chat.replyActions !== undefined ? { replyActions: value => typeof value === "boolean" } : {}),
     ...(chat.detachedGitlab !== undefined ? { detachedGitlab: value => typeof value === "boolean" } : {}),
-  }) || ((chat.approval || chat.replyActions) && !chat.records) || (chat.detachedGitlab && !chat.approval))) {
+    ...(chat.dispatchConfig !== undefined ? { dispatchConfig: value => typeof value === "boolean" } : {}),
+  }) || ((chat.approval || chat.replyActions) && !chat.records) || (chat.detachedGitlab && !chat.approval)
+    || (chat.dispatchConfig && (!chat.records || !chat.approval || config.dshDispatch?.enabled !== true)))) {
     throw new BotError("protocol/args-invalid", "invalid privateChat rollout or missing prerequisite");
   }
   const rollout = config.p2;

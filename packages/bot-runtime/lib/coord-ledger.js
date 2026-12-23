@@ -381,6 +381,8 @@ export class CoordLedger {
             return { ...row, ready: true };
         });
     }
+    /** Optional CET-055 persistent dispatch occupancy check wired by BotLedger. */
+    hasDispatchOccupancy;
     /** Cancel only work that has not been accepted. Accepted work remains auditable and is checked on the original host. */
     cancelPlanItem(view, goalId, itemId, operationId, expectedRevision, now) {
         return this.atomic(() => {
@@ -395,6 +397,11 @@ export class CoordLedger {
             const [row] = this.items(view, goalId).filter(item => item.itemId === itemId);
             if (!row || row.revision !== expectedRevision)
                 throw conflict();
+            if (row.delivery === "sending" || this.hasDispatchOccupancy?.(itemId)) {
+                const result = { goalId, itemId, revision: row.revision, state: "unknown" };
+                this.db.prepare("INSERT INTO coord_operation VALUES(?,?,?,?,?)").run(owner(view), operationId, requestDigest, JSON.stringify(result), now + 24 * 60 * 60 * 1000);
+                return result;
+            }
             if (row.execution === "succeeded" || row.ended || row.delivery === "accepted" || row.delivery === "unknown") {
                 const result = { goalId, itemId, revision: row.revision, state: row.delivery === "unknown" ? "unknown" : "already-finished" };
                 this.db.prepare("INSERT INTO coord_operation VALUES(?,?,?,?,?)").run(owner(view), operationId, requestDigest, JSON.stringify(result), now + 24 * 60 * 60 * 1000);
@@ -693,6 +700,62 @@ export class CoordLedger {
                 if (state === 'settled')
                     this.db.prepare(`UPDATE coord_probe SET record=json_set(record,'$.delivery','accepted') WHERE itemId=?`).run(itemId);
             }
+        });
+    }
+    /**
+     * Read an active pending coord dispatch (ordinary or plan item) for CET-055 preview creation.
+     * Strictly checks scope ownership, checksum integrity, pending state, and expiry.
+     */
+    getPendingDispatchForConfig(scope, confirmId, now) {
+        const p = this.pending(confirmId);
+        if (!p || p.state !== "pending" || p.expiresAt <= now || !p.body || sha(p.body) !== p.checksum)
+            return null;
+        const row = this.row(p.itemId);
+        if (!row || row.nodeId !== scope.nodeId || row.botId !== scope.botId || row.accountId !== scope.accountId || row.threadId !== scope.threadId)
+            return null;
+        if (this.erasing(scope.botId, scope.accountId, scope.threadId))
+            return null;
+        const action = JSON.parse(p.body);
+        const target = action.preview.sessionId
+            ? { hostId: action.preview.hostId, workspaceId: action.target.workspaceId ?? action.preview.workspaceName, route: "ordinary", mode: "continue", sessionId: action.preview.sessionId }
+            : { hostId: action.preview.hostId, workspaceId: action.target.workspaceId ?? action.preview.workspaceName, route: "ordinary", mode: "create" };
+        if (!target.workspaceId)
+            return null;
+        const plan = this.planMeta(row.itemId);
+        return {
+            confirmId: p.confirmId,
+            source: {
+                threadId: row.threadId,
+                requestId: row.requestId,
+                turnId: action.turnId,
+                sourceMessageId: row.sourceMessageId,
+                sourceKind: "user",
+                sourceRevision: Math.max(1, row.sourceRevision + 1),
+            },
+            target,
+            hostName: action.preview.hostName,
+            workspaceName: action.preview.workspaceName,
+            ...(action.preview.sessionName ? { sessionName: action.preview.sessionName } : {}),
+            instruction: action.request.instruction,
+            expiresAt: p.expiresAt,
+            ...(plan ? { planGoalId: row.goalId, planItemId: row.itemId } : {}),
+        };
+    }
+    /** Settle a pending coord dispatch claimed/denied/completed via the shared CET-055 atomic flow. */
+    settlePendingDispatchForConfig(confirmId, outcome, now) {
+        this.atomic(() => {
+            const p = this.pending(confirmId);
+            if (!p)
+                return;
+            if (outcome === "claimed") {
+                if (p.state !== "pending")
+                    throw new BotError("confirm/already-consumed");
+                this.change(p, "claimed", now);
+            }
+            else if (outcome === "denied" && p.state === "pending")
+                this.change(p, "denied", now);
+            else if ((outcome === "settled" || outcome === "unknown") && p.state === "claimed")
+                this.change(p, outcome, now);
         });
     }
     items(view, goalId) {

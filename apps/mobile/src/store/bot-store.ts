@@ -257,6 +257,8 @@ import { approvalOptions, sameApproval } from "../chat/private-approval.ts";
 import { PrivateStepStore } from "./private-steps.ts";
 import { ReplyActions } from "./reply-actions.ts";
 import { newer, privateTopic, readPrivateRecords } from "./private-records.ts";
+import { PrivateDispatchController } from "./private-dispatch.ts";
+import { supportsBotDispatchConfig } from "../transport/bot-connection.ts";
 import { requestedConnector, type ConnectorRequest } from "./bot-connector-guide.ts";
 import { BotKnowledgeStore } from "./bot-knowledge.ts";
 import { BotSpacePolicyStore } from "./bot-space-policy.ts";
@@ -1091,6 +1093,19 @@ export class BotStore {
       denied: error => this.handleTaskPermissionDenied(null, error),
       refresh: taskId => { if (taskId) void this.openTaskDetail(taskId); else void this.refreshTasks(); },
     });
+    this.privateDispatch = new PrivateDispatchController({
+      requests: this.options.cache.requests,
+      getConnection: () => this.connection,
+      getOwnerKeys: () => this.requestOwner(),
+      getTopic: () => {
+        const conn = this.connection;
+        if (!conn) return null;
+        return this.replyTopic(this.currentThreadId(conn));
+      },
+      now: () => this.now(),
+      onOpenFile: coord => this.privateDispatchHandlers.onOpenFile?.(coord),
+      onOpenWorkbench: coord => this.privateDispatchHandlers.onOpenWorkbench?.(coord),
+    });
     this.groups = new BotGroupStore(options);
     this.skillResources = new SkillResourcesStore({ account: options.account, crypto: options.crypto, now: options.now });
     this.spaces = this.createSpacesStore();
@@ -1140,6 +1155,17 @@ export class BotStore {
   private privateEpoch = 0;
   readonly privateSteps = new PrivateStepStore();
   readonly replyActions = new ReplyActions();
+  readonly privateDispatch: PrivateDispatchController;
+  private privateDispatchHandlers: {
+    onOpenFile?: (coord: { hostId: string; sessionId: string; seq: number; index: number; name: string }) => void;
+    onOpenWorkbench?: (coord: { hostId: string; hostName: string; sessionId: string; workspaceName: string }) => void;
+  } = {};
+  setPrivateDispatchHandlers(handlers: {
+    onOpenFile?: (coord: { hostId: string; sessionId: string; seq: number; index: number; name: string }) => void;
+    onOpenWorkbench?: (coord: { hostId: string; hostName: string; sessionId: string; workspaceName: string }) => void;
+  }): void {
+    this.privateDispatchHandlers = handlers;
+  }
   private actionScope: string | null = null;
   private actionEpoch = 0;
   private invokingAction?: { scope: string; threadId: string; requestId?: string };
@@ -2915,10 +2941,20 @@ export class BotStore {
         if (frame.expiresAt) this.safeEmitNotificationSignal({ ...common, action: "signal", privateApproval: true, urgent: true, expiresAt: frame.expiresAt });
         else this.safeEmitNotificationSignal({ ...common, action: "revoke" });
       }
-      if (frame.threadId === this.currentThreadId(this.connection) && (frame.kind === "card" || active.streaming === null)) {
+      if (frame.threadId === this.currentThreadId(this.connection) && (frame.kind === "card" || frame.kind === "task" || active.streaming === null)) {
         if (frame.kind === "action") {
           if (!this.replyActions.get().some(item => item.setRevision === frame.revision)) return;
           this.replyActions.clear();
+        }
+        if (frame.kind === "task") {
+          const prev = this.privateDispatch.getSnapshot().tasks;
+          const match = Object.values(prev).find(t => t.attemptId === frame.id);
+          // Only re-inspect when the pushed revision is strictly newer (breaks changed -> inspect loops).
+          if (!match || frame.revision > match.revision) {
+            if (match) void this.privateDispatch.inspectTask(match.dispatchId, match.attemptId);
+            else void this.refreshPrivateRecords();
+          }
+          return;
         }
         void this.refreshPrivateRecords();
       }
@@ -3722,6 +3758,7 @@ export class BotStore {
     ++this.accessGeneration;
     this.replyActions.clear(true);
     this.privateSteps.reset();
+    this.privateDispatch.reset();
     this.updateActive(a => !a.privateCards && !a.privateOperations && !a.actionUncertain ? a : {
       ...a, privateCards: undefined, privateOperations: undefined, privateChecking: undefined, privateServerOffset: undefined, actionUncertain: undefined,
     });
@@ -3781,6 +3818,7 @@ export class BotStore {
       && (!last || op.at >= last.createdAt || replyTurnId(last) === source.turnId || last.messageId === op.source.sourceMessageId))) return false;
     switch (kind) {
       case "save": case "locateApproval": return supportsBotPrivateApproval(active.context);
+      case "dispatch": return supportsBotDispatchConfig(active.context);
       case "locateTask": case "refreshTask": return this.supportsCoordTopics();
       case "query": case "brief": case "plan": case "retryRead": return true;
       default: return false;
@@ -3883,6 +3921,14 @@ export class BotStore {
       if (!current() || !visible(source)) return null;
       if (result.kind === "read" && this.turnProgress.get(result.turnId)?.terminal !== "final") return result;
       if (result.kind === "approval" && !await this.loadPrivateCard(result.confirmId)) return null;
+      if (result.kind === "dispatch" && supportsBotDispatchConfig(conn.context)) {
+        const activeMsg = this.snapshot.active?.messages.at(-1);
+        void this.privateDispatch.openFromActionResult({
+          originRef: result.originRef,
+          originRevision: result.originRevision,
+          ...(result.previewId ? { previewId: result.previewId } : {}),
+        }, activeMsg ? { messageId: activeMsg.messageId } : undefined);
+      }
       if (!current()) return null;
       await this.retireAction(owner.scope, requestId);
       return current() ? result : null;
@@ -3924,6 +3970,9 @@ export class BotStore {
         return newer(prior, op);
       });
       for (const op of privateOperations) this.privateSteps.restore(op, privateCards);
+      if (page.tasks.length && supportsBotDispatchConfig(conn.context)) {
+        this.privateDispatch.ingestTasks(page.tasks);
+      }
       const privateChecking = pending.flatMap(row => row.namespace === "decide" ? [row.confirmId] : []);
       const same = <T>(before: readonly T[] | undefined, after: readonly T[]) => before?.length === after.length && after.every((v, i) => before[i] === v);
       const privateServerOffset = page.serverTime - this.now();
@@ -3942,6 +3991,7 @@ export class BotStore {
           if (current()) this.updateActive(a => ({ ...a, privateChecking: a.privateChecking?.filter(id => id !== row.confirmId) }));
         }
       }
+      if (current() && supportsBotDispatchConfig(conn.context)) void this.privateDispatch.reconcilePending();
       if (current() && supportsBotReplyActions(conn.context)) void this.refreshReplyActions();
     } catch (error) {
       if (!current()) return;

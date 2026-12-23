@@ -3,7 +3,8 @@ import { RouteOptions } from "./route-options.js";
 import { replyReadLabels } from "./reply-action-read.js";
 import { CoordService } from "./coord-service.js";
 import { PrivateService, privateApprovalEnabled, privateRecordsEnabled, replyActionsEnabled } from "./private-service.js";
-import { BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_CAP_ROUTE_OPTIONS, isBotRouteRpcMethod, parseBotRouteRpcArgs, BOT_CAP_COORD_PLAN, BOT_COORD_TOPICS_CHANGED, BOT_COORD_TOPICS_RESET, BOT_THREAD_MAX_PER_BOT, isBotCoordMethod, isBotCoordTopicId, parseBotCoordRpcArgs, BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_FILES, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASK_BIND_REFUSAL, BOT_CAP_TASK_ANCHORS, BOT_CAP_TASK_COMMAND_READ, BOT_CAP_TASKS_EXECUTE, isTaskExecuteRpcMethod, isTaskFileRpcMethod, isTaskQueueRpcMethod, isTaskRpcMethod, isTaskViewRpcMethod, parseBotTaskPendingResponse, } from "@dsh-mobile/protocol";
+import { DispatchConfigService, dispatchConfigEnabled } from "./dispatch-config-service.js";
+import { BOT_CAP_DISPATCH_CONFIG, BOT_DISPATCH_LOOKUP_NAMESPACES, isBotDispatchConfigMethod, parseBotDispatchLookupArgs, parseDispatchRecordsTasks, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_CAP_ROUTE_OPTIONS, isBotRouteRpcMethod, parseBotRouteRpcArgs, BOT_CAP_COORD_PLAN, BOT_COORD_TOPICS_CHANGED, BOT_COORD_TOPICS_RESET, BOT_THREAD_MAX_PER_BOT, isBotCoordMethod, isBotCoordTopicId, parseBotCoordRpcArgs, BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_FILES, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASK_BIND_REFUSAL, BOT_CAP_TASK_ANCHORS, BOT_CAP_TASK_COMMAND_READ, BOT_CAP_TASKS_EXECUTE, isTaskExecuteRpcMethod, isTaskFileRpcMethod, isTaskQueueRpcMethod, isTaskRpcMethod, isTaskViewRpcMethod, parseBotTaskPendingResponse, } from "@dsh-mobile/protocol";
 import { randomBytes } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
@@ -89,6 +90,7 @@ export class BotWssServer {
     #engine;
     #ledger;
     #coord;
+    #dispatchConfig;
     #privateService;
     #sandbox;
     #groups;
@@ -126,11 +128,13 @@ export class BotWssServer {
         this.#maxBufferedEvents = options.maxBufferedEventsPerTurn ?? 2048;
         this.#maxRetainedTurnsPerUser = options.maxRetainedTurnsPerUser ?? 20;
         this.#now = options.now ?? (() => Date.now());
+        this.#dispatchConfig = options.dispatchConfig;
         this.#privateService = new PrivateService(options, {
             peers: this.#connections,
             send: (peer, frame) => this.sendFrame(peer, frame),
             visible: (session, owner, turnId) => this.turnVisible(session, { ...owner, turnId }),
             coord: () => this.#coord,
+            dispatchConfig: () => this.#dispatchConfig,
         });
         if (options.dshDispatch && typeof this.#admission.coordEnabled === "function" && this.#ledger.coord) {
             this.#coord = new CoordService(this.#ledger, this.#admission, options.dshDispatch, this.#now, (s, threadId, id) => this.#engine.readTaskText?.({ ...s.scope, threadId }, id) ?? null, options.coordPublisher ?? (() => undefined));
@@ -451,6 +455,26 @@ export class BotWssServer {
     }
     canSeeDshHost(session, hostId) {
         return !!session && this.#options.dshDispatch?.canSee(session, hostId) === true;
+    }
+    /** Broadcast CET-055 task state change strictly to sockets owning the same (node, account, bot). */
+    broadcastDispatchTaskChanged(intent) {
+        for (const conn of this.#connections) {
+            const s = conn.session;
+            if (conn.closed || !s || !dispatchConfigEnabled(s))
+                continue;
+            if (!this.#admission.checkRuntimeAccess(s).allowed)
+                continue;
+            if (nodeSha256Hex(Buffer.from(JSON.stringify([s.nodeId, s.accountId, s.botId]))) !== intent.owner)
+                continue;
+            this.sendFrame(conn, {
+                t: "bot/private/changed",
+                schemaVersion: 1,
+                threadId: intent.topic.threadId,
+                kind: "task",
+                id: intent.attemptId,
+                revision: intent.revision,
+            });
+        }
     }
     canSeeConfirmation(conn, turnId) {
         const owner = this.#turnsById.get(turnId)?.routeConnectionId;
@@ -1759,6 +1783,39 @@ export class BotWssServer {
                 this.sendFrame(conn, { t: "res", id: frame.id, ok: true, value });
                 return;
             }
+            if (isBotDispatchConfigMethod(frame.method)) {
+                if (!this.#dispatchConfig || !dispatchConfigEnabled(session))
+                    throw new BotError("capability/unavailable");
+                if (!("threadId" in frame.args))
+                    throw new BotError("protocol/args-invalid");
+                const threadId = this.resolveSessionThreadId(session, String(frame.args.threadId));
+                if (threadId !== frame.args.threadId || !this.turnVisible(session, { ...session.scope, threadId }))
+                    throw scopeDenied();
+                const value = await this.#dispatchConfig.rpc(session, frame.method, frame.args, conn.closedSignal.signal);
+                if (conn.closed || !this.#admission.checkRuntimeAccess(session).allowed)
+                    return;
+                const response = { t: "res", id: frame.id, ok: true, value };
+                if (Buffer.byteLength(encodeBotFrame(response)) > this.#maxFrameBytes)
+                    throw new BotError("transport/frame-too-large");
+                this.sendFrame(conn, response);
+                return;
+            }
+            if (frame.method === "bot/private/lookup" && "namespace" in frame.args
+                && BOT_DISPATCH_LOOKUP_NAMESPACES.includes(String(frame.args.namespace))) {
+                if (!this.#dispatchConfig || !dispatchConfigEnabled(session))
+                    throw new BotError("capability/unavailable");
+                const args = parseBotDispatchLookupArgs(frame.args);
+                if (!args)
+                    throw new BotError("protocol/args-invalid");
+                const threadId = this.resolveSessionThreadId(session, args.threadId);
+                if (threadId !== args.threadId || !this.turnVisible(session, { ...session.scope, threadId }))
+                    throw scopeDenied();
+                const value = this.#dispatchConfig.lookup(session, args);
+                if (conn.closed || !this.#admission.checkRuntimeAccess(session).allowed)
+                    return;
+                this.sendFrame(conn, { t: "res", id: frame.id, ok: true, value });
+                return;
+            }
             if (isBotPrivateMethod(frame.method)) {
                 if (!privateRecordsEnabled(session))
                     throw new BotError("capability/unavailable");
@@ -1767,7 +1824,7 @@ export class BotWssServer {
                 const threadId = this.resolveSessionThreadId(session, frame.args.threadId);
                 if (threadId !== frame.args.threadId || !this.turnVisible(session, { ...session.scope, threadId }))
                     throw scopeDenied();
-                const value = await this.#privateService.rpc(conn, session, frame.method, frame.args, async (retry) => {
+                const rawValue = await this.#privateService.rpc(conn, session, frame.method, frame.args, async (retry) => {
                     const sent = await this.rpcTurnSend(conn, session, { requestId: retry.requestId, threadId, text: "重新查询" }, livePerms, retry);
                     return sent.turnId;
                 }, async (requestId, turnId, action) => {
@@ -1776,6 +1833,17 @@ export class BotWssServer {
                     if (sent.turnId !== turnId)
                         throw new BotError("private/conflict");
                 });
+                let value = rawValue;
+                if (frame.method === "bot/private/records" && this.#dispatchConfig && dispatchConfigEnabled(session) && rawValue && typeof rawValue === "object") {
+                    const spaceId = "spaceId" in frame.args && typeof frame.args.spaceId === "string" ? frame.args.spaceId : undefined;
+                    const contextId = "contextId" in frame.args && typeof frame.args.contextId === "string" ? frame.args.contextId : undefined;
+                    const tasks = parseDispatchRecordsTasks(this.#dispatchConfig.tasksForRecords(session, {
+                        threadId, ...(spaceId ? { spaceId } : {}), ...(contextId ? { contextId } : {}),
+                    }));
+                    if (!tasks)
+                        throw new BotError("internal/error");
+                    value = { ...rawValue, tasks };
+                }
                 if (conn.closed || !this.#admission.checkRuntimeAccess(session).allowed)
                     return;
                 const response = { t: "res", id: frame.id, ok: true, value };
@@ -1790,6 +1858,11 @@ export class BotWssServer {
                 const args = parseBotCoordRpcArgs(frame.method, frame.args);
                 if (!args || !livePerms?.dshDispatch || this.resolveSessionThreadId(session, args.threadId) !== args.threadId)
                     throw new BotError("permission/denied");
+                if (frame.method === "bot/dispatch/decide" && "confirmId" in args
+                    && (this.#ledger.dispatchConfig.hasPreviewForConfirm(args.confirmId) || dispatchConfigEnabled(session)
+                        || this.#options.accountDispatchConfigEnabled?.(session.accountId) === true)) {
+                    throw new BotError("dispatch/config-mismatch", "use bot/dispatch/confirm with model selection preview");
+                }
                 if ((frame.method === "bot/coord/plan" || frame.method === "bot/coord/hold" || frame.method === "bot/coord/cancel")
                     && (session.context.coordPlan !== true || !session.context.negotiatedCaps.includes(BOT_CAP_COORD_PLAN))) {
                     throw new BotError("capability/unavailable");
@@ -2357,6 +2430,17 @@ export class BotWssServer {
                     if (!this.#options.dshDispatch || !session.context.personal || !livePerms?.dshDispatch
                         || this.#admission.getBotConfig(session.botId)?.ownerAccountId !== session.accountId) {
                         throw new BotError("permission/denied");
+                    }
+                    if (dispatchConfigEnabled(session) || this.#options.accountDispatchConfigEnabled?.(session.accountId) === true) {
+                        const pAction = frame.args && typeof frame.args === "object" ? frame.args.action : undefined;
+                        if (pAction === "enqueue" || pAction === "edit") {
+                            throw new BotError("dispatch/config-mismatch", "personal queue writes require dispatch-config preview confirmation");
+                        }
+                        if (pAction === "list") {
+                            const pArgs = frame.args;
+                            value = this.#ledger.personal.inspect(session, pArgs.hostId, pArgs.sessionId);
+                            break;
+                        }
                     }
                     value = await this.#ledger.personal.request(session, frame.args, conn.closedSignal.signal);
                     if (conn.closed || !this.#admission.checkRuntimeAccess(session).allowed)

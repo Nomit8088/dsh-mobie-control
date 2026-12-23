@@ -23,6 +23,7 @@ import { isPlatformBase64url, platformExact, platformInteger } from "./platform.
 import { b64urlDecode, base64Decode, utf8 } from "./util.js";
 import { BOT_CAP_ROUTE_OPTIONS, BOT_ROUTE_RPC_METHODS, isBotRouteRpcMethod, parseBotRouteRpcArgs } from "./bot-route.js";
 import { BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_PRIVATE_RPC_METHODS, isBotPrivateChanged, BOT_CAP_REPLY_ACTIONS, isBotPrivateMethod, parseBotPrivateRpcArgs } from "./bot-private.js";
+import { BOT_CAP_DISPATCH_CONFIG, BOT_DISPATCH_CONFIG_RPC_METHODS, isBotDispatchConfigMethod, isBotDispatchLookupArgs, isBotDispatchTaskChanged, parseBotDispatchConfigRpcArgs, parseBotDispatchLookupArgs, } from "./bot-dispatch-config.js";
 import { BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH, BOT_COORD_RPC_METHODS, isBotCoordChanged, isBotCoordMethod, parseBotCoordRpcArgs } from "./bot-coord.js";
 import { BOT_CAP_SPACES, BOT_SPACE_RPC_METHODS, isBotSpaceId, isBotSpaceRpcMethod, isBotTurnSpaceRoute, parseBotSpaceRpcArgs } from "./bot-spaces.js";
 import { BOT_CAP_KNOWLEDGE, BOT_KNOWLEDGE_RPC_METHODS, isBotKnowledgeRpcMethod, parseBotKnowledgeRpcArgs } from "./bot-knowledge.js";
@@ -32,6 +33,7 @@ export const BOT_RPC_METHODS = [
     ...BOT_ROUTE_RPC_METHODS,
     ...BOT_COORD_RPC_METHODS,
     ...BOT_PRIVATE_RPC_METHODS,
+    ...BOT_DISPATCH_CONFIG_RPC_METHODS,
     "bot/turn/send",
     "bot/turn/cancel",
     "bot/turn/subscribe",
@@ -349,7 +351,7 @@ const checkBotChatFeatures = v => platformExact(v, {
 const checkBotContextV1 = v => {
     if (!isPlainRecord(v))
         return false;
-    const { modelEfforts, selectedReasoningEffort, modelOptions, googleConnection, cliConnectors, mcpConnections, mailConnection, gitlabConnection, cteamConnection, obsidianConnection, pendingDispatch, coordView, coordTopics, coordPlan, taskPush, dshDispatch, routeOptions, personal, tasks, tasksView, taskInteractions, taskFiles, taskFileRefs, taskQueue, tasksExecute, taskAnchors, taskCommandRead, spaces, knowledge, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, privateRecords, privateApproval, replyActions, agentProfile, skills, managedSkillSpaceId, groups, groupSenderName, multiUserGroups, ...rest } = v;
+    const { modelEfforts, selectedReasoningEffort, modelOptions, googleConnection, cliConnectors, mcpConnections, mailConnection, gitlabConnection, cteamConnection, obsidianConnection, pendingDispatch, coordView, coordTopics, coordPlan, taskPush, dshDispatch, routeOptions, personal, tasks, tasksView, taskInteractions, taskFiles, taskFileRefs, taskQueue, tasksExecute, taskAnchors, taskCommandRead, spaces, knowledge, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, privateRecords, privateApproval, replyActions, dispatchConfig, agentProfile, skills, managedSkillSpaceId, groups, groupSenderName, multiUserGroups, ...rest } = v;
     if (!checkBotContextBase(rest))
         return false;
     const context = rest;
@@ -431,6 +433,10 @@ const checkBotContextV1 = v => {
         return false;
     if (Object.hasOwn(v, "replyActions") && (replyActions !== true || privateRecords !== true
         || isBotCoordTopicId(context.threadId) || !context.negotiatedCaps.includes(BOT_CAP_REPLY_ACTIONS)))
+        return false;
+    if (Object.hasOwn(v, "dispatchConfig") && (dispatchConfig !== true || privateApproval !== true || privateRecords !== true
+        || dshDispatch !== true || context.botId === BOT_SHARED_GROUP_ANCHOR || context.threadId.startsWith("group:")
+        || isBotCoordTopicId(context.threadId) || !context.negotiatedCaps.includes(BOT_CAP_DISPATCH_CONFIG)))
         return false;
     if (context.negotiatedCaps.includes(BOT_CAP_PRIVATE_LEGACY_LIVE) ? privateApproval !== true
         : context.pendingConfirmations.some(item => item.legacyLive))
@@ -615,6 +621,19 @@ export function parseBotRpcArgs(method, rawArgs) {
         if (!checkTaskArgs(method, args))
             throw new BotError("protocol/args-invalid");
         return args;
+    }
+    // Exact dispatch for CET-055 methods BEFORE legacy private or coord prefix handlers.
+    if (isBotDispatchConfigMethod(method)) {
+        const parsed = parseBotDispatchConfigRpcArgs(method, args);
+        if (!parsed)
+            throw new BotError("protocol/args-invalid", `invalid ${method} args`);
+        return parsed;
+    }
+    if (method === "bot/private/lookup" && isBotDispatchLookupArgs(args)) {
+        const parsed = parseBotDispatchLookupArgs(args);
+        if (!parsed)
+            throw new BotError("protocol/args-invalid", `invalid ${method} args`);
+        return parsed;
     }
     if (isBotPrivateMethod(method)) {
         const parsed = parseBotPrivateRpcArgs(method, args);
@@ -1254,7 +1273,7 @@ export function parseBotServerFrame(rawText, maxBytes = BOT_DEFAULT_LIMITS.maxFr
     }
     switch (snap.t) {
         case "bot/private/changed":
-            if (!isBotPrivateChanged(snap))
+            if (!isBotPrivateChanged(snap) && !isBotDispatchTaskChanged(snap))
                 throw new BotError("protocol/bad-frame");
             return snap;
         case "bot/coord/changed":

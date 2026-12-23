@@ -69,6 +69,10 @@ export class PrivateLedger {
       CREATE INDEX IF NOT EXISTS private_notices_turn ON private_notices(turn_id);
       CREATE TABLE IF NOT EXISTS private_topic_revision(bot_id TEXT NOT NULL, account_id TEXT NOT NULL, thread_id TEXT NOT NULL,
         revision INTEGER NOT NULL, PRIMARY KEY(bot_id,account_id,thread_id)) STRICT;
+      CREATE TABLE IF NOT EXISTS private_synthetic_turns(
+        turn_id TEXT PRIMARY KEY REFERENCES turn_intents(turn_id) ON DELETE CASCADE,
+        origin_ref TEXT, source_kind TEXT NOT NULL, label TEXT NOT NULL, revision INTEGER NOT NULL
+      ) STRICT;
     `);
     }
     notice(turnId, event) {
@@ -136,7 +140,20 @@ export class PrivateLedger {
         const result = this.#db.prepare(`INSERT INTO private_operations SELECT turn_id,?,bot_id,account_id,thread_id,?,?,? FROM turn_intents
       WHERE turn_id=? AND bot_id=? AND account_id=? AND thread_id=? AND request_id=? AND status IN ('intent','dispatched')`)
             .run(operationId, at, JSON.stringify(owner), JSON.stringify(op), turnId, botId, accountId, threadId, requestId);
+        if (result.changes && (originRef || action || source.sourceKind !== "user")) {
+            this.#db.prepare(`INSERT OR REPLACE INTO private_synthetic_turns(turn_id,origin_ref,source_kind,label,revision) VALUES(?,?,?,?,?)`)
+                .run(turnId, originRef ?? null, source.sourceKind, op.label, op.revision);
+        }
         return result.changes ? op : undefined;
+    }
+    operationMeta(turnId) {
+        const op = this.operation(turnId);
+        if (op)
+            return { ...(op.originRef ? { originRef: op.originRef } : {}), sourceKind: op.source.sourceKind, label: op.label, revision: op.revision };
+        const row = this.#db.prepare(`SELECT origin_ref, source_kind, label, revision FROM private_synthetic_turns WHERE turn_id=?`).get(turnId);
+        if (!row)
+            return undefined;
+        return { ...(row.origin_ref ? { originRef: row.origin_ref } : {}), sourceKind: row.source_kind, label: row.label, revision: row.revision };
     }
     bindAssistant(turnId, messageId, now) {
         if (!validId(messageId))

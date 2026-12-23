@@ -206,3 +206,12 @@ Bridge 声明 DSH `0.3.0-rc.4`（精确预发行版，Node `^24.22.3 || >=26.13.
 本机回执锁改为 `<runId>.lock` / `<runId>.lock.<n>` 代次文件，旧版只认 `.lock`，新旧版本不得同时对同一 run 执行（旧版本来也不执行初始化）；`SetupOccupancy` 适配器只在测试注入，生产仍是 `unknownOccupancy`。
 
 R2 为初始化表加可空 `evidence` 并更新唯一索引，增加 `abandoned` 终态。旧 Gateway 不识别封存，旧 Bridge 会拒绝含 `journalRequired` 的投递。不得混用版本执行同一 run。旧日志缺核实事实时保持阻断。回退前停派发，保留原机日志、所有代次锁和隔离目录，核对未结清实例及平台库与见证的同批备份。禁止在旧版本恢复封存的执行。未注入本机认证、进程树证明或安全登录代理时对应动作不可用。
+
+## CET-055 派发前模型配置兼容性
+
+| 端 | 开关 / 能力 | 默认 | 降级与混版行为 |
+| --- | --- | --- | --- |
+| Gateway | `platform_bot_dsh_config_policies` + `/api/v1/bot-nodes/dsh-config-leases` | 关闭（无策略行） | 无策略行时兼容旧 `bot-dsh-lease`；策略回滚 `true → false` 在 Bridge ACK 前仍拒发裸租约 |
+| Bridge | `dispatchConfigEnabled` / `dispatchConfigMandatory`、`dispatch/config-v1` | 关闭 | 中继连接不转发升级头，按不支持处理；旧只读链路不受影响 |
+| Bot Runtime | `privateChat.dispatchConfig`、`bot/v1/dispatch-config` | 关闭 | 需同时开启 `records`、`approval`、`dshDispatch.enabled`；未协商时 `bot/private/records` 保持 `tasks: []` |
+| Android App | `EXPO_PUBLIC_CETUS_DISPATCH_CONFIG=1`（依赖 `PRIVATE_CHAT_V2` 与 `REPLY_ACTIONS`） | 关闭 | 独立存储键 `DISPATCH_REQUESTS_KEY`；关闭时旧版私聊与任务派发流程不变 |

@@ -26,6 +26,16 @@ import {
   BOT_CAP_ROUTE_OPTIONS,
   BOT_CAP_PENDING_DISPATCH, BOT_CAP_COORD_VIEW, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_PLAN, BOT_CAP_TASK_PUSH, isBotCoordMethod, parseBotCoordRpcArgs,
   BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_CAP_REPLY_ACTIONS,
+  BOT_CAP_DISPATCH_CONFIG,
+  BOT_DISPATCH_LOOKUP_NAMESPACES,
+  isBotDispatchConfigMethod,
+  parseBotDispatchConfigRpcArgs,
+  parseBotDispatchConfigResult,
+  parseBotDispatchLookupArgs,
+  parseBotDispatchLookupResult,
+  parseDispatchRecordsTasks,
+  type BotDispatchConfigMethod,
+  type BotDispatchConfigRpcArgsMap,
   isBotPrivateMethod, parseBotPrivateRpcArgs, parseBotPrivateResult,
   type BotPrivateMethod, type BotPrivateRpcArgsMap, type BotPrivateSource,
   isBotRouteRpcMethod,
@@ -112,7 +122,7 @@ import {
   type PlatformTime,
 } from "@dsh-mobile/protocol";
 import { platformEd25519Verify } from "../agent/platform-verify.ts";
-import { PRIVATE_CHAT_V2, REPLY_ACTIONS } from "../chat/private-chat-variant.ts";
+import { PRIVATE_CHAT_V2, REPLY_ACTIONS, DISPATCH_CONFIG } from "../chat/private-chat-variant.ts";
 import type { DeviceCrypto } from "../contracts/crypto.ts";
 import type { PlatformTransportGeneration } from "../contracts/platform-transport.ts";
 import type {
@@ -163,6 +173,7 @@ export const BOT_CLIENT_CAPS = [
   BOT_CAP_THREAD_SUGGEST,
   ...(PRIVATE_CHAT_V2 ? [BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE] : []),
   ...(REPLY_ACTIONS ? [BOT_CAP_REPLY_ACTIONS] : []),
+  ...(DISPATCH_CONFIG ? [BOT_CAP_DISPATCH_CONFIG] : []),
   BOT_CAP_AGENT_PROFILE,
   BOT_CAP_SKILLS,
   BOT_CAP_MANAGED_SKILLS,
@@ -195,8 +206,22 @@ export function supportsBotReplyActions(context: BotContextV1 | null | undefined
     && context.negotiatedCaps.includes(BOT_CAP_REPLY_ACTIONS);
 }
 
-function privateResponse(method: BotPrivateMethod, args: BotPrivateRpcArgsMap[BotPrivateMethod], value: unknown, acceptsCards: boolean) {
-  const result = parseBotPrivateResult(method, value);
+export function supportsBotDispatchConfig(context: BotContextV1 | null | undefined): boolean {
+  return DISPATCH_CONFIG && supportsBotPrivateApproval(context) && context?.dispatchConfig === true
+    && context.dshDispatch === true && context.negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH)
+    && context.negotiatedCaps.includes(BOT_CAP_DISPATCH_CONFIG);
+}
+
+function privateResponse(method: BotPrivateMethod, args: BotPrivateRpcArgsMap[BotPrivateMethod], value: unknown, acceptsCards: boolean, acceptsDispatchConfig = false) {
+  let effectiveValue = value;
+  let dispatchTasks: unknown[] | undefined;
+  if (method === "bot/private/records" && acceptsDispatchConfig && value && typeof value === "object" && !Array.isArray(value) && "tasks" in value) {
+    const parsedTasks = parseDispatchRecordsTasks((value as { tasks?: unknown }).tasks);
+    if (!parsedTasks) return null;
+    dispatchTasks = parsedTasks;
+    effectiveValue = { ...(value as Record<string, unknown>), tasks: [] };
+  }
+  const result = parseBotPrivateResult(method, effectiveValue);
   if (!result) return null;
   const matches = (source: BotPrivateSource) => source.threadId === args.threadId
     && (args.spaceId === undefined || args.spaceId === source.spaceId)
@@ -212,10 +237,13 @@ function privateResponse(method: BotPrivateMethod, args: BotPrivateRpcArgsMap[Bo
     && (!args.sourceMessageId || args.sourceMessageId === source.sourceMessageId)))) return null;
   if ("state" in result && result.state === "recorded" && (!("namespace" in args) || (result.ref.kind === "action"
     ? args.namespace !== "action" || args.requestId !== result.ref.value.requestId : args.namespace !== "decide"))) return null;
-  if ("kind" in result && (result.kind === "dispatch" || (result.kind === "approval" && !acceptsCards))) return null;
+  if ("kind" in result && ((result.kind === "dispatch" && !acceptsDispatchConfig) || (result.kind === "approval" && !acceptsCards))) return null;
   if ("operationId" in result && "card" in result && (!("decision" in args) || args.operationId !== result.operationId
     || args.toolCallId !== result.card.toolCallId || args.argsDigest !== result.card.argsDigest || args.turnId !== result.card.turnId)) return null;
   if ("requestId" in result && (!("requestId" in args) || args.requestId !== result.requestId)) return null;
+  if (dispatchTasks !== undefined && "operations" in result) {
+    return { ...result, tasks: dispatchTasks };
+  }
   return result;
 }
 
@@ -428,6 +456,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
     let acceptsPrivateRecords = false;
     let acceptsPrivateApproval = false;
     let acceptsActions = false;
+    let acceptsDispatchConfig = false;
 
     const failAllPending = (error: unknown) => {
       for (const [id, entry] of pendingRpcs.entries()) {
@@ -654,6 +683,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
         acceptsPrivateRecords = !shared && offer.caps.includes(BOT_CAP_PRIVATE_RECORDS) && supportsBotPrivateRecords(ctx);
         acceptsPrivateApproval = acceptsPrivateRecords && offer.caps.includes(BOT_CAP_PRIVATE_APPROVAL) && supportsBotPrivateApproval(ctx);
         acceptsActions = acceptsPrivateRecords && offer.caps.includes(BOT_CAP_REPLY_ACTIONS) && supportsBotReplyActions(ctx);
+        acceptsDispatchConfig = acceptsPrivateApproval && offer.caps.includes(BOT_CAP_DISPATCH_CONFIG) && supportsBotDispatchConfig(ctx);
         if (shared && (!acceptsGroupPushes || ctx.multiUserGroups !== true || !ctx.negotiatedCaps.includes(BOT_CAP_MULTI_USER_GROUPS))) {
           stop({ code: 1008, reason: "groups-unsupported", error: new BotError("capability/unavailable") });
           return;
@@ -684,7 +714,19 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
             return Promise.reject(new BotError("turn/cancelled", "rpc aborted"));
           }
           let privateRequest: { method: BotPrivateMethod; args: BotPrivateRpcArgsMap[BotPrivateMethod] } | undefined;
-          if (isBotPrivateMethod(method)) {
+          let dispatchConfigRequest: { method: BotDispatchConfigMethod; args: BotDispatchConfigRpcArgsMap[BotDispatchConfigMethod] } | undefined;
+          let dispatchLookupRequest = false;
+          if (isBotDispatchConfigMethod(method)) {
+            if (!acceptsDispatchConfig || shared) return Promise.reject(new BotError("capability/unavailable"));
+            const parsed = parseBotDispatchConfigRpcArgs(method, args);
+            if (!parsed) return Promise.reject(new BotError("protocol/args-invalid"));
+            dispatchConfigRequest = { method, args: parsed };
+          } else if (method === "bot/private/lookup" && args && typeof args === "object" && "namespace" in args
+            && (BOT_DISPATCH_LOOKUP_NAMESPACES as readonly string[]).includes(String(args.namespace))) {
+            if (!acceptsDispatchConfig || shared) return Promise.reject(new BotError("capability/unavailable"));
+            if (!parseBotDispatchLookupArgs(args)) return Promise.reject(new BotError("protocol/args-invalid"));
+            dispatchLookupRequest = true;
+          } else if (isBotPrivateMethod(method)) {
             const read = method === "bot/private/records" || method === "bot/private/retryRead";
             const action = method === "bot/action/list" || method === "bot/action/invoke"
               || (method === "bot/private/lookup" && "namespace" in args && args.namespace === "action");
@@ -696,7 +738,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
             }
             privateRequest = { method, args: parsed };
           }
-          if (isBotCoordMethod(method)) {
+          if (!dispatchConfigRequest && isBotCoordMethod(method)) {
             const supported = method.startsWith("bot/dispatch/") ? ctx.pendingDispatch && ctx.negotiatedCaps.includes(BOT_CAP_PENDING_DISPATCH)
               : (method === "bot/coord/plan" || method === "bot/coord/hold" || method === "bot/coord/cancel")
                 ? ctx.coordPlan === true && ctx.negotiatedCaps.includes(BOT_CAP_COORD_PLAN) && acceptsCoordChanges
@@ -718,7 +760,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
             return Promise.reject(new BotError("permission/denied"));
           }
           const id = `r_${++reqCounter}`;
-          const reqFrame: BotReqFrame<M> = { t: "req", id, method, args: privateRequest?.args ?? args } as BotReqFrame<M>;
+          const reqFrame: BotReqFrame<M> = { t: "req", id, method, args: dispatchConfigRequest?.args ?? privateRequest?.args ?? args } as BotReqFrame<M>;
           const encoded = encodeBotFrame(reqFrame);
           if (privateRequest && utf8(encoded).length > maxFrameBytes) return Promise.reject(new BotError("transport/frame-too-large"));
           return new Promise((resRpc, rejRpc) => {
@@ -739,8 +781,16 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
             }, timeoutMs);
             rpcOptions?.signal?.addEventListener("abort", onRpcAbort, { once: true });
             pendingRpcs.set(id, {
-              resolve: privateRequest ? value => {
-                const result = privateResponse(privateRequest.method, privateRequest.args, value, acceptsPrivateApproval);
+              resolve: dispatchConfigRequest ? value => {
+                const result = parseBotDispatchConfigResult(dispatchConfigRequest.method, value);
+                if (result) resRpc(result);
+                else rejRpc(new BotError("protocol/bad-frame", "invalid dispatch config response"));
+              } : dispatchLookupRequest ? value => {
+                const result = parseBotDispatchLookupResult(value);
+                if (result) resRpc(result);
+                else rejRpc(new BotError("protocol/bad-frame", "invalid dispatch lookup response"));
+              } : privateRequest ? value => {
+                const result = privateResponse(privateRequest.method, privateRequest.args, value, acceptsPrivateApproval, acceptsDispatchConfig);
                 if (result) resRpc(result);
                 else rejRpc(new BotError("protocol/bad-frame", "invalid private response"));
               } : resRpc,
@@ -898,7 +948,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
           if (acceptsCoordChanges) options.onPush(frame);
           return;
         case "bot/private/changed":
-          if (frame.kind === "action" ? acceptsActions : frame.kind === "operation" ? acceptsPrivateRecords : acceptsPrivateApproval) options.onPush(frame);
+          if (frame.kind === "task" ? acceptsDispatchConfig : frame.kind === "action" ? acceptsActions : frame.kind === "operation" ? acceptsPrivateRecords : acceptsPrivateApproval) options.onPush(frame);
           return;
         case "bot/turn/started":
         case "bot/turn/delta":

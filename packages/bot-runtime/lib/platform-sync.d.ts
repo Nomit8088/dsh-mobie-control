@@ -1,4 +1,4 @@
-import { type BotTaskDirectoryRequest, type BotTaskLeaseRequest, type BotGroupPushEventRequest, type BotGroupPushEventResponse, type BotTaskPushCapabilitiesRequest, type BotTaskPushCapabilitiesResponse, type BotDshLeaseRequest, type BotDescriptor, type BotNodeCapabilitiesReport, type BotNodeControlPollResponse, type BotNodeRegisterResponse, type BotNodeReportResponse, type BotNodeUsageReportResponse, type BotPushEventRequest, type BotPushEventResponse, type PlatformTime, type TrustKeyset } from "@dsh-mobile/protocol";
+import { type BotDshConfigLeasePair, type BotDshConfigLeaseRequest, type BotTaskDirectoryRequest, type BotTaskLeaseRequest, type BotGroupPushEventRequest, type BotGroupPushEventResponse, type BotTaskPushCapabilitiesRequest, type BotTaskPushCapabilitiesResponse, type BotDshLeaseRequest, type BotDescriptor, type BotNodeCapabilitiesReport, type BotNodeControlPollResponse, type BotNodeRegisterResponse, type BotNodeReportResponse, type BotNodeUsageReportResponse, type BotPushEventRequest, type BotPushEventResponse, type PlatformTime, type TrustKeyset } from "@dsh-mobile/protocol";
 import { type BotAdmissionController, type BotSessionActor, type Ed25519KeyPair, type PolicyApplyDiff } from "./admission.ts";
 import type { BotRuntimeConfig } from "./config.ts";
 import { type BotLedger, type PersonalBotDefinition } from "./ledger.ts";
@@ -97,6 +97,11 @@ export declare class BotPlatformSync {
         payload: import("@dsh-mobile/protocol").BotDshLease;
         signature: string;
     }>;
+    /**
+     * Request a paired ordinary + config lease in one Gateway authorization snapshot.
+     * Both signatures and cross-lease digest bindings are verified before returning.
+     */
+    issueDshConfigLeasePair(body: BotDshConfigLeaseRequest, signal: AbortSignal): Promise<BotDshConfigLeasePair>;
     registerNode(signal?: AbortSignal): Promise<BotNodeRegisterResponse>;
     reportCatalog(signal?: AbortSignal, force?: boolean): Promise<BotNodeReportResponse | null>;
     private reportCatalogOnce;

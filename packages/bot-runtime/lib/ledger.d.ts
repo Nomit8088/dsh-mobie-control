@@ -5,6 +5,7 @@ import { BotSpaceLabels } from "./space-service.ts";
 import { BotSpaceTransferStore } from "./space-transfer.ts";
 import { TaskService, type TaskScope } from "./task-service.ts";
 import { PersonalQueue } from "./personal-queue.ts";
+import { DispatchConfigLedger } from "./dispatch-config-ledger.ts";
 import { CoordLedger } from "./coord-ledger.ts";
 import { PrivateLedger } from "./private-ledger.ts";
 import { ReplyActionLedger } from "./reply-action-ledger.ts";
@@ -183,6 +184,7 @@ export declare function utcDayKey(timestampMs?: number): string;
 export declare class BotLedger {
     #private;
     readonly personal: PersonalQueue;
+    readonly dispatchConfig: DispatchConfigLedger;
     readonly coord: CoordLedger;
     readonly personalOpen: PersonalOpen;
     readonly google: BotGoogleStore;
@@ -221,6 +223,11 @@ export declare class BotLedger {
         sourceRef: string;
         binding: DshTimelineBinding;
     }): boolean;
+    recordDshDispatchAttemptInTx(input: Omit<BotDshDispatchAttemptRecord, "taskId" | "attemptId" | "bindingRevision" | "createdAt"> & {
+        attemptId?: string;
+        taskId?: string;
+        createdAt?: number;
+    }): BotDshDispatchAttemptRecord;
     recordDshDispatchAttempt(input: Omit<BotDshDispatchAttemptRecord, "taskId" | "attemptId" | "bindingRevision" | "createdAt"> & {
         createdAt?: number;
     }): BotDshDispatchAttemptRecord;

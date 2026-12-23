@@ -38,6 +38,10 @@ export interface PlatformPlaneOptions {
     taskInteractions?: boolean;
     /** P4-D read-only deliverable export (`task/export/list`, `task/export/chunk`); default off. */
     taskExports?: boolean;
+    /** CET-055 mandatory paired dispatch-config enforcement; default off. */
+    dispatchConfigMandatory?: boolean;
+    /** Optional strict route pin matching Bridge personalBot configuration. */
+    dispatchConfigRoute?: "ordinary" | "personal";
     hostId: string;
     hostName: string;
     hostIdentity: {
@@ -260,7 +264,7 @@ export declare class PlatformPlane {
      */
     protected resolvePlatformBinding(bindingId: string): LocalBinding | undefined;
     /** A fresh proof transcript on the independent Bot socket. Bind refusal is offered only to task writers that can decide. */
-    createBotDshHandshake(tasks?: boolean, bindRefusal?: boolean): BotDshHandshake;
+    createBotDshHandshake(tasks?: boolean, bindRefusal?: boolean, expectedRoute?: "ordinary" | "personal"): BotDshHandshake;
     /** A fresh handshake session for one mobile/v3 connection. */
     createHandshakeSession(): PlatformHandshakeSession;
     /** One poll → reconcile outstanding ACKs → apply/commit/ACK deliveries. */

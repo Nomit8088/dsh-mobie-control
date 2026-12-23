@@ -169,6 +169,7 @@ export {
 } from "./bot-contracts.ts";
 export * from "./bot-frames.ts";
 export * from "./bot-private.ts";
+export * from "./bot-dispatch-config.ts";
 export * from "./bot-groups.ts";
 export * from "./bot-shared-groups.ts";
 export * from "./bot-computer.ts";

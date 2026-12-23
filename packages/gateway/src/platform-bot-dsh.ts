@@ -1,7 +1,8 @@
 import type { SQLInputValue } from 'node:sqlite';
 import {
   BOT_DSH_LEASE_MAX_MS, BOT_DSH_MAX_HOSTS, parseBotDshEndpoint, parseHostPolicySnapshot, platformCanonicalJson,
-  type BotDshAuthEpoch, type BotDshGrantRequest, type BotDshHostGrant, type BotDshHostGrantView,
+  type BotDshAuthEpoch, type BotDshConfigLease, type BotDshConfigLeaseRequest, type BotDshConfigPolicy,
+  type BotDshGrantRequest, type BotDshHostGrant, type BotDshHostGrantView,
   type BotDshHostSummary, type BotDshHostsDirectory, type BotDshLeaseRequest, type HostPolicySnapshot,
   isBotTaskCapabilities, parseBotTaskEndpoint, trustKeyFingerprint, type BotTaskDirectory, type BotTaskLease, type BotTaskLeaseRequest,
   type PlatformSigned,
@@ -269,8 +270,57 @@ export class PlatformBotDsh {
     if (!node || !host) return [];
     const row = this.grant(accountId, node.node_id, hostId);
     if (row?.status !== 'enabled' || !matchesEpochs(row, host, node)) return [];
+    const cfg = this.getConfigPolicy(accountId, node.node_id, hostId);
     return [{ accountId, nodeId: node.node_id, nodePublicKey: node.public_key, nodeKeyFingerprint: node.key_fingerprint,
-      grantEpoch: row.grant_epoch, authEpoch: epochs(host, node) }];
+      grantEpoch: row.grant_epoch, authEpoch: epochs(host, node), ...(cfg ? { configPolicy: cfg } : {}) }];
+  }
+
+  getConfigPolicy(accountId: string, nodeId: string, hostId: string): BotDshConfigPolicy | undefined {
+    const row = this.get<{ mandatory: number; revision: number }>(
+      'SELECT mandatory, revision FROM platform_bot_dsh_config_policies WHERE account_id=? AND node_id=? AND host_id=?',
+      accountId, nodeId, hostId,
+    );
+    if (!row) return undefined;
+    return { mandatory: row.mandatory === 1, revision: row.revision };
+  }
+
+  setConfigPolicy(actorId: string, input: {
+    accountId: string; nodeId: string; hostId: string; mandatory: boolean; expectedRevision: number;
+  }): BotDshConfigPolicy {
+    return this.store.transaction(now => {
+      const isAdmin = !!this.get("SELECT 1 FROM platform_users WHERE account_id=? AND role='admin' AND status='active'", actorId);
+      const isOwner = this.hostOwner(input.hostId) === actorId && actorId === input.accountId;
+      requirePlatform(isAdmin || isOwner, 'permission/denied');
+      const existing = this.getConfigPolicy(input.accountId, input.nodeId, input.hostId);
+      requirePlatform((existing?.revision ?? 0) === input.expectedRevision, 'revision/conflict');
+      const nextRevision = increment(input.expectedRevision);
+      this.store.db.prepare(`INSERT INTO platform_bot_dsh_config_policies (account_id, node_id, host_id, mandatory, revision, actor_id, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(account_id, node_id, host_id) DO UPDATE SET mandatory=excluded.mandatory, revision=excluded.revision,
+          actor_id=excluded.actor_id, updated_at=excluded.updated_at`)
+        .run(input.accountId, input.nodeId, input.hostId, input.mandatory ? 1 : 0, nextRevision, actorId, now);
+      this.store.audit(now, 'bot.dsh.config-policy.set', actorId, input.hostId, `${input.accountId}:${input.nodeId}:${input.mandatory ? 'mandatory' : 'optional'}`);
+      // Tightening to mandatory immediately projects a restrictive update so bare leases stop until ACKed.
+      this.projectHost(now, input.hostId, input.mandatory);
+      return { mandatory: input.mandatory, revision: nextRevision };
+    });
+  }
+
+  private botAuthorizedForAccount(nodeId: string, botId: string, accountId: string): boolean {
+    const personal = this.get<{ owner_account_id: string; state: string }>(
+      'SELECT owner_account_id, state FROM platform_bot_personal_items WHERE node_id=? AND bot_id=?',
+      nodeId, botId,
+    );
+    if (!personal || personal.owner_account_id !== accountId || personal.state !== 'ready') return false;
+    const reg = this.get<{ status: string }>(
+      'SELECT status FROM platform_bot_registrations WHERE node_id=? AND bot_id=?',
+      nodeId, botId,
+    );
+    const grant = this.get<{ status: string }>(
+      'SELECT status FROM platform_bot_grants WHERE node_id=? AND bot_id=? AND account_id=?',
+      nodeId, botId, accountId,
+    );
+    return reg?.status === 'enabled' && grant?.status === 'enabled';
   }
 
   /** Null means the node has no DSH dispatch permission; an empty list carries no host metadata. */
@@ -327,9 +377,70 @@ export class PlatformBotDsh {
 
   lease(nodeId: string, nodeKeyFingerprint: string, input: BotDshLeaseRequest, now: number): PlatformSigned<'bot-dsh-lease'>['payload'] {
     requirePlatform(!this.hasTaskSchema() || !this.get('SELECT 1 FROM platform_bot_task_hosts WHERE host_id=?', input.hostId), 'permission/denied');
+    // Mandatory dispatch-config scope strictly forbids bare lease issuance.
+    const cfg = this.getConfigPolicy(input.accountId, nodeId, input.hostId);
+    requirePlatform(!cfg?.mandatory, 'permission/denied');
     const { host, policy, authEpoch, row } = this.checkAppliedGrant(nodeId, nodeKeyFingerprint, input, now);
+    const appliedGrant = policy.botHostGrants?.find(g => g.accountId === input.accountId && g.nodeId === nodeId);
+    requirePlatform(!appliedGrant?.configPolicy?.mandatory, 'permission/denied');
     return { schemaVersion: 1, leaseId: platformId('lease_'), accountId: input.accountId, nodeId, nodeKeyFingerprint,
       hostId: input.hostId, hostPublicKey: host.public_key, authEpoch, botHostGrantEpoch: row.grant_epoch, policyRevision: policy.policyRevision,
       issuedAt: now, expiresAt: Math.min(now + BOT_DSH_LEASE_MAX_MS, policy.expiresAt) };
+  }
+
+  /** Issue paired ordinary + config leases from a single authorization snapshot (CET-055). */
+  issueConfigLeasePair(
+    nodeId: string,
+    nodeKeyFingerprint: string,
+    input: BotDshConfigLeaseRequest,
+    now: number,
+  ): {
+    ordinary: PlatformSigned<'bot-dsh-lease'>['payload'];
+    configFor: (pairedLeaseDigest: string) => BotDshConfigLease;
+  } {
+    requirePlatform(!this.hasTaskSchema() || !this.get('SELECT 1 FROM platform_bot_task_hosts WHERE host_id=?', input.hostId), 'permission/denied');
+    requirePlatform(this.botAuthorizedForAccount(nodeId, input.botId, input.accountId), 'permission/denied');
+    const { host, policy, authEpoch, row } = this.checkAppliedGrant(nodeId, nodeKeyFingerprint, input, now);
+    const cfg = this.getConfigPolicy(input.accountId, nodeId, input.hostId);
+    const appliedGrant = policy.botHostGrants?.find(g => g.accountId === input.accountId && g.nodeId === nodeId);
+    if (cfg) {
+      // Wait for Bridge ACK of the current config policy before minting paired leases.
+      requirePlatform(
+        appliedGrant?.configPolicy?.mandatory === cfg.mandatory
+        && appliedGrant.configPolicy.revision === cfg.revision,
+        'permission/denied',
+      );
+    }
+    const expiresAt = Math.min(now + BOT_DSH_LEASE_MAX_MS, policy.expiresAt);
+    const ordinaryLeaseId = platformId('lease_');
+    const ordinary: PlatformSigned<'bot-dsh-lease'>['payload'] = {
+      schemaVersion: 1, leaseId: ordinaryLeaseId, accountId: input.accountId, nodeId, nodeKeyFingerprint,
+      hostId: input.hostId, hostPublicKey: host.public_key, authEpoch, botHostGrantEpoch: row.grant_epoch,
+      policyRevision: policy.policyRevision, issuedAt: now, expiresAt,
+    };
+    const enforcementMode: 'mandatory' | 'optional' = (cfg?.mandatory || appliedGrant?.configPolicy?.mandatory) ? 'mandatory' : 'optional';
+    return {
+      ordinary,
+      configFor: (pairedLeaseDigest: string): BotDshConfigLease => ({
+        schemaVersion: 1,
+        leaseId: platformId('lease_'),
+        pairedLeaseId: ordinaryLeaseId,
+        pairedLeaseDigest,
+        accountId: input.accountId,
+        nodeId,
+        nodeKeyFingerprint,
+        botId: input.botId,
+        hostId: input.hostId,
+        hostPublicKey: host.public_key,
+        route: input.route,
+        authEpoch,
+        botHostGrantEpoch: row.grant_epoch,
+        policyRevision: policy.policyRevision,
+        allowedMethods: [...input.requestedCaps],
+        enforcementMode,
+        issuedAt: now,
+        expiresAt,
+      }),
+    };
   }
 }

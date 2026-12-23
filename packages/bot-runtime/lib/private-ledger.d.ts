@@ -61,6 +61,12 @@ export declare class PrivateLedger {
     private operation;
     private save;
     begin(scope: BotActorScope, turnId: string, requestId: string, at: number, space?: BotTurnSpaceRoute, originRef?: string, action?: ReplyRead): BotPrivateOperation | undefined;
+    operationMeta(turnId: string): {
+        originRef?: string;
+        sourceKind: string;
+        label: string;
+        revision: number;
+    } | undefined;
     bindAssistant(turnId: string, messageId: string, now: number): void;
     step(turnId: string, call: string, tool: string, state: StepState, now: number, read?: {
         query: string;

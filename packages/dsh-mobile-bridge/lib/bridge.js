@@ -9,8 +9,9 @@ import { mkdir } from "node:fs/promises";
 import { parsePublicPlatformOrigin, BRIDGE_CAPABILITIES, CAP_ATTACHMENT, CAP_DEVICE, CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE, CAP_PENDING_INTERACTION_KEY, CAP_SESSION_QUEUE, DEFAULT_LIMITS, DEFAULT_SNAPSHOT_MAX_BYTES } from "@dsh-mobile/protocol";
 import { BridgeError, parsePersonalHostRequest, toWireError } from "@dsh-mobile/protocol";
 import { PersonalHost } from "./personal-host.js";
+import { DispatchConfigService, personalConfigOwnerKey } from "./dispatch-config.js";
 import { DispatchObservation, dispatchRpcId } from "./dispatch-observation.js";
-import { BOT_TASK_EXPORT_CHUNK_BYTES, isBotTaskReadMethod } from "@dsh-mobile/protocol";
+import { BOT_TASK_EXPORT_CHUNK_BYTES, isBotDshConfigAllowedForRoute, isBotDshConfigMethod, isBotTaskReadMethod } from "@dsh-mobile/protocol";
 import { BOT_DSH_METHODS, botDshTimelineConnectionScopeDigest, botDshTimelineScopeDigest, isTailnetHost, makeResError, makeResOk, parseDshTimelineLocateRequest, parseDshTimelineSummaryRequest, platformCanonicalJson } from "@dsh-mobile/protocol";
 import { CAP_NAS, NAS_LIMITS, parseNasTarget, parseNasReadRequest } from "@dsh-mobile/protocol";
 import { b64urlEncode, deriveHostId, newHostBootId, nowMs } from "@dsh-mobile/protocol";
@@ -770,12 +771,15 @@ export class Bridge {
         const botEndpointConfigured = botDns === undefined || (botDns.endsWith(".ts.net") && isTailnetHost(botDns));
         if (!botEndpointConfigured)
             this.log("warn", "botDshTailnetHost must be a .ts.net DNS name");
+        const dispatchConfigEnabled = this.config.dispatchConfigEnabled === true && !this.taskModeActive;
+        const expectedConfigRoute = this.config.personalBot ? "personal" : "ordinary";
         const botDshTransport = platformPlane && botEndpointConfigured ? new BotDshTransport({
             allowObserve: !this.config.personalBot && !this.taskModeActive && !!this.optionalService('agents')?.get
                 && !!this.optionalService('sessions')?.flush,
+            allowConfig: dispatchConfigEnabled,
             admission: platformPlane.admission,
             available: () => !this.stopped && platformPlane.businessAvailable,
-            createHandshake: () => platformPlane.createBotDshHandshake(),
+            createHandshake: () => platformPlane.createBotDshHandshake(false, false, dispatchConfigEnabled ? expectedConfigRoute : undefined),
             maxFrameBytes: this.config.outboundMaxBytes ?? DEFAULT_LIMITS.maxFrameBytes,
             onRequest: (scope, frame) => this.handleBotDshRequest(scope, frame),
             onClose: (connectionId) => this.sessions?.closeConnection(connectionId),
@@ -1057,6 +1061,8 @@ export class Bridge {
             taskWrites: Boolean(this.taskCommands) && this.platformTest?.taskWrites === true,
             taskInteractions: this.taskModeActive && this.pending !== undefined,
             taskExports: this.taskModeActive && this.config.platformTaskExportsEnabled === true && this.files !== undefined,
+            dispatchConfigMandatory: this.config.dispatchConfigMandatory === true,
+            dispatchConfigRoute: this.config.personalBot ? "personal" : "ordinary",
             onRecipientRetired: (sessionId, accountId) => this.retireSessionRecipient(accountId, sessionId),
         });
         try {
@@ -1477,6 +1483,7 @@ export class Bridge {
         }
     }
     personalHost;
+    dispatchConfig;
     observations;
     observationHost(sessions) {
         return {
@@ -1537,20 +1544,98 @@ export class Bridge {
             return false;
         }
     }
+    dispatchConfigDeps(sessions, authorize) {
+        return {
+            ctx: this.ctx,
+            sessions,
+            controller: this.ctx.sessionController,
+            workspaces: this.requireWorkspaces(),
+            agent: id => this.optionalService("agents")?.get(id),
+            pending: id => this.requirePending().botSnapshot().items.some(item => item.sessionId === id),
+            jobs: id => this.optionalService("jobs")?.list(id),
+            flush: session => this.optionalService("sessions")?.flush?.(session),
+            approval: session => {
+                const presets = this.optionalService("permissionPresets");
+                const mode = presets?.current(session);
+                if (!presets || (mode !== "read-only" && mode !== "workspace-write"))
+                    return false;
+                const spec = presets.resolve(mode);
+                return spec.sandbox === mode && spec.approval === "ask"
+                    && typeof this.optionalService("approval")?.request === "function";
+            },
+            authorize,
+        };
+    }
     async handleBotDshRequest(scope, frame) {
         if (this.taskModeActive || scope.taskLease)
             throw new BridgeError("permission/denied");
         scope.authorize();
+        const sessions = this.requireSessions();
+        const mandatory = Boolean(this.config.dispatchConfigMandatory || scope.configMandatory);
+        // CET-055 `dispatch/config-v1` exact route-separated dispatch before legacy method table.
+        if (isBotDshConfigMethod(frame.method)) {
+            if (this.config.dispatchConfigEnabled !== true || !scope.configScope || !scope.configLease) {
+                throw new BridgeError("capability/unavailable");
+            }
+            const expectedRoute = this.config.personalBot ? "personal" : "ordinary";
+            if (scope.configLease.payload.route !== expectedRoute || !isBotDshConfigAllowedForRoute(expectedRoute, frame.method)) {
+                throw new BridgeError("permission/denied");
+            }
+            if (expectedRoute === "personal") {
+                const grant = this.config.personalBot;
+                const identity = JSON.stringify([scope.accountId, scope.nodeId, scope.hostId, scope.grantEpoch]);
+                if (!grant || !this.personalAuthorized(identity, scope.configLease.payload.botId)) {
+                    throw new BridgeError("permission/denied");
+                }
+            }
+            const service = this.dispatchConfig ??= new DispatchConfigService(this.dataDir);
+            const deps = this.dispatchConfigDeps(sessions, () => {
+                scope.authorize();
+                if (expectedRoute === "personal") {
+                    const identity = JSON.stringify([scope.accountId, scope.nodeId, scope.hostId, scope.grantEpoch]);
+                    if (!this.personalAuthorized(identity, scope.configLease.payload.botId))
+                        throw new BridgeError("permission/denied");
+                }
+            });
+            if (expectedRoute === "personal" && frame.method === "dispatch/send") {
+                deps.readPersonalCursor = async (_s, sessionId) => {
+                    const grant = this.config.personalBot;
+                    const identity = JSON.stringify([scope.accountId, scope.nodeId, scope.hostId, scope.grantEpoch]);
+                    const host = this.personalHost ??= new PersonalHost(this.dataDir);
+                    const reply = await host.control(identity, grant, { botId: grant.botId, action: "observe", sessionId }, {
+                        sessions, controller: this.ctx.sessionController, workspaces: this.requireWorkspaces(),
+                        authorize: deps.authorize, agent: deps.agent,
+                        agents: () => this.optionalService("agents")?.list?.() ?? [],
+                        jobs: id => this.optionalService("jobs")?.list(id),
+                        pending: deps.pending, flush: deps.flush, approval: deps.approval,
+                    });
+                    return "observation" in reply ? reply.observation.cursor : undefined;
+                };
+            }
+            let cfgValue;
+            if (frame.method === "dispatch/catalog")
+                cfgValue = await service.catalog(scope, frame.args, deps);
+            else if (frame.method === "dispatch/open")
+                cfgValue = await service.open(scope, frame.args, deps);
+            else if (frame.method === "dispatch/send")
+                cfgValue = await service.send(scope, frame.args, deps);
+            else
+                cfgValue = await service.inspect(scope, frame.args, deps);
+            scope.authorize();
+            return makeResOk(frame.id, cfgValue);
+        }
         if (!BOT_DSH_METHOD_SET.has(frame.method))
             throw new BridgeError("protocol/unknown-method");
         const method = frame.method;
         const args = frame.args;
-        const sessions = this.requireSessions();
         const listScope = { key: scope.connectionId, connectionId: scope.connectionId, authorizationRevision: 0,
             canRead: () => true, authorize: scope.authorize };
         let value;
         if (this.config.personalBot && ['session/create', 'session/send', 'session/stop'].includes(method)) {
             throw new BridgeError('permission/denied');
+        }
+        if (mandatory && (method === "session/create" || method === "session/send")) {
+            throw new BridgeError("permission/denied");
         }
         switch (method) {
             case "session/timeline/summary": {
@@ -1610,6 +1695,10 @@ export class Bridge {
                 const grant = this.config.personalBot;
                 if (!request || !grant)
                     throw new BridgeError('permission/denied');
+                // Under mandatory dispatch-config policy, legacy personal writes cannot bypass dispatch/open or dispatch/send.
+                if (mandatory && (request.action === 'open' || request.action === 'send' || request.action === 'workspace')) {
+                    throw new BridgeError('permission/denied');
+                }
                 const identity = JSON.stringify([scope.accountId, scope.nodeId, scope.hostId, scope.grantEpoch]);
                 const authorize = () => {
                     scope.authorize();
@@ -1632,6 +1721,14 @@ export class Bridge {
                         jobs: id => this.optionalService('jobs')?.list(id),
                         pending: id => this.requirePending().botSnapshot().items.some(item => item.sessionId === id),
                         flush: session => this.optionalService('sessions')?.flush?.(session),
+                        lookupConfigIntent: this.config.dispatchConfigEnabled === true
+                            ? (sendRequestId, targetSessionId) => {
+                                if (typeof scope.hostId !== "string" || typeof scope.grantEpoch !== "number")
+                                    return undefined;
+                                const svc = this.dispatchConfig ??= new DispatchConfigService(this.dataDir);
+                                return svc.lookupPersonalIntent(personalConfigOwnerKey(scope.accountId, scope.nodeId, grant.botId, scope.hostId, scope.grantEpoch), targetSessionId, sendRequestId);
+                            }
+                            : undefined,
                         approval: session => {
                             const presets = this.optionalService('permissionPresets');
                             const mode = presets?.current(session);
@@ -3005,6 +3102,7 @@ export class Bridge {
             return;
         this.stopped = true;
         this.personalHost?.close();
+        this.dispatchConfig?.close();
         this.observations?.close();
         // C-03 lifecycle: (1) stop admission FIRST — from this instant no new
         // platform business may start and every publication fence denies, so a

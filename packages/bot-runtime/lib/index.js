@@ -10,6 +10,7 @@ import { resolveBotSearchOptions } from "./capabilities/search.js";
 import { projectUserBotDescriptor, resolveBotBrowserConfig, resolveBotComputerConfig, resolveBotMemoryConfig, resolveBotSkillsConfig, dshTaskActions, dshTaskQueueEnabled, dshTaskWritesEnabled, dshTaskFilesEnabled, dshTaskFileLimits, resolveDshRelayConfig, spacesEnabled, validateBotRuntimeConfig, } from "./config.js";
 import { ComputerBridgeServer } from "./computer-bridge.js";
 import { BotDshDispatch } from "./dsh-dispatch.js";
+import { DispatchConfigService } from "./dispatch-config-service.js";
 import { createDshTaskCall, createDshTaskExportReader, createDshTaskLookup, createDshTaskPendingReader } from "./dsh-task-call.js";
 import { createTaskFileAuthorityCheck } from "./task-files.js";
 import { DshTailnetRelayServer, openDirectDshSocket } from "./dsh-transport.js";
@@ -339,10 +340,41 @@ export function createBotRuntimeServer(options) {
                 throw new BotError("dsh/unavailable");
             return platformSyncRef.issueDshLease(body, signal);
         },
+        issueConfigLeasePair: (body, signal) => {
+            if (!platformSyncRef)
+                throw new BotError("dsh/unavailable");
+            return platformSyncRef.issueDshConfigLeasePair(body, signal);
+        },
     }) : undefined;
     if (dshDispatch)
         ledger.personal.attach(dshDispatch);
     let engineRef = null;
+    const accountDispatchConfigEnabled = (accountId) => config.privateChat?.dispatchConfig === true
+        && config.privateChat.records === true
+        && config.privateChat.approval === true
+        && config.privateChat.accountIds.includes(accountId);
+    const dispatchConfig = dshDispatch && config.privateChat?.dispatchConfig === true
+        ? new DispatchConfigService({
+            ledger,
+            dsh: dshDispatch,
+            admission,
+            now: () => getTime().now,
+            accountDispatchConfigEnabled,
+            readUserMessage: (scope, turnId, userMessageId) => engineRef?.readDispatchOriginMessage(scope, turnId, userMessageId) ?? null,
+            readPendingDispatch: (session, threadId, confirmId) => ledger.coord.getPendingDispatchForConfig({
+                nodeId: session.nodeId,
+                botId: session.botId,
+                accountId: session.accountId,
+                threadId,
+            }, confirmId, getTime().now),
+            settlePendingDispatch: (confirmId, outcome, now) => {
+                ledger.coord.settlePendingDispatchForConfig(confirmId, outcome, now);
+            },
+            onTaskChanged: intent => {
+                serverRef?.broadcastDispatchTaskChanged(intent);
+            },
+        })
+        : undefined;
     const spaceRuntime = spacesOn ? new BotSpaceRuntime({
         admission,
         ledger,
@@ -441,6 +473,7 @@ export function createBotRuntimeServer(options) {
         mail,
         appConnections,
         dshDispatch,
+        ...(dispatchConfig ? { dispatchConfig, accountDispatchConfigEnabled } : {}),
         dshTaskWrites: dshTaskWrites && Boolean(dshDispatch),
         dshTaskQueue: dshEnabled && dshTaskQueueEnabled(config) && Boolean(dshDispatch),
         // Default to the cached `list_hosts` probe (never dials; undefined while unknown).

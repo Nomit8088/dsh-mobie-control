@@ -2,6 +2,7 @@ import { type BotActionInvokeArgs, type BotActionListArgs, type BotActionResult,
 import { type BotAuthenticatedSession } from "./admission.ts";
 import type { AppConnectorAccess } from "./app-connector-access.ts";
 import type { CoordService } from "./coord-service.ts";
+import type { DispatchConfigService } from "./dispatch-config-service.ts";
 import type { BotAccessRequirement, PrivateContext } from "./engine/types.ts";
 import type { ReplyCandidate } from "./reply-action-ledger.ts";
 import { type ReplyRead } from "./reply-action-read.ts";
@@ -17,6 +18,7 @@ type Context = PrivateContext & {
     subject: string;
     approval: boolean;
     coord?: CoordService;
+    dispatchConfig?: DispatchConfigService;
     visible: (turnId: string, confirmId?: string) => boolean;
     startRead: StartActionRead;
     consumed: () => void;

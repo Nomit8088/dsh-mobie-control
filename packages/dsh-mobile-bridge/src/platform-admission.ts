@@ -25,7 +25,7 @@
  * time, halted trust, or a throwing authority store all deny — never default to
  * "admit".
  */
-import { BOT_DSH_LEASE_MAX_MS, isPlatformBase64url, platformEpochsEqual } from "@dsh-mobile/protocol";
+import { BOT_DSH_LEASE_MAX_MS, checkConfigLeaseMatchesOrdinary, isPlatformBase64url, platformEpochsEqual } from "@dsh-mobile/protocol";
 import type { BotDshHostGrant, HostPolicySnapshot, PlatformAuthEpoch, PlatformErrorCode, PlatformMode, PlatformSigned, PlatformTime, Principal } from "@dsh-mobile/protocol";
 import type { AuthorityStore } from "./platform-authority.ts";
 import { ed25519Fingerprint } from "./platform-http.ts";
@@ -101,7 +101,7 @@ export interface AdmissionInput {
 export type AdmissionDecision = { admit: true } | { admit: false; code: AdmissionFailureCode };
 
 export type BotDshAdmissionDecision =
-  | { admit: true; expiresInMs: number; grant: BotDshHostGrant }
+  | { admit: true; expiresInMs: number; grant: BotDshHostGrant; configMandatory?: boolean }
   | { admit: false; code: PlatformErrorCode };
 
 /**
@@ -185,8 +185,10 @@ export class PlatformAdmissionGate {
   private readonly leaseCurrent: ((lease: PlatformSigned<"business-lease">) => boolean) | undefined;
   private readonly botDsh: {
     hostPublicKey: string;
+    configMandatory?: boolean;
     taskLeaseValid?(lease: import("@dsh-mobile/protocol").BotTaskSignedLease, time: PlatformTime): boolean;
     leaseError(lease: PlatformSigned<"bot-dsh-lease">, time: PlatformTime): PlatformErrorCode | undefined;
+    configLeaseError?(lease: PlatformSigned<"bot-dsh-config-lease">, time: PlatformTime): PlatformErrorCode | undefined;
   } | undefined;
   /** Set by `stopAdmission()`; once stopping, every fresh admit/recheck denies. */
   private stopped = false;
@@ -405,7 +407,39 @@ export class PlatformAdmissionGate {
         || grant.authEpoch.membership !== lease.authEpoch.membership || grant.authEpoch.node !== lease.authEpoch.node) {
         return { admit: false, code: "permission/denied" };
       }
-      return { admit: true, expiresInMs: Math.min(lease.expiresAt, policy.expiresAt) - time.now, grant };
+      const configMandatory = Boolean(this.botDsh.configMandatory || grant.configPolicy?.mandatory);
+      return { admit: true, expiresInMs: Math.min(lease.expiresAt, policy.expiresAt) - time.now, grant, configMandatory };
+    } catch {
+      return { admit: false, code: "authority/unavailable" };
+    }
+  }
+
+  /** Re-authorize paired ordinary + config leases against applied policy and signing trust (CET-055). */
+  recheckBotDshConfig(
+    ordinary: PlatformSigned<"bot-dsh-lease">,
+    configLease: PlatformSigned<"bot-dsh-config-lease">,
+    ordinaryDigestHex: string,
+  ): BotDshAdmissionDecision {
+    const base = this.recheckBotDsh(ordinary);
+    if (!base.admit) return base;
+    try {
+      if (!this.botDsh?.configLeaseError) return { admit: false, code: "permission/denied" };
+      const time = this.time?.();
+      if (!time?.trusted) return { admit: false, code: "auth/time-untrusted" };
+      const err = this.botDsh.configLeaseError(configLease, time);
+      if (err) return { admit: false, code: err };
+      if (!checkConfigLeaseMatchesOrdinary(ordinary, configLease, ordinaryDigestHex)) {
+        return { admit: false, code: "permission/denied" };
+      }
+      if (configLease.payload.hostId !== this.hostId || configLease.payload.hostPublicKey !== this.botDsh.hostPublicKey) {
+        return { admit: false, code: "auth/invalid" };
+      }
+      if (time.now < configLease.payload.issuedAt || time.now >= configLease.payload.expiresAt) {
+        return { admit: false, code: "auth/expired" };
+      }
+      // If policy mandates dispatch-config, the paired lease must match mandatory mode or wait for refresh.
+      const expiresInMs = Math.min(base.expiresInMs, configLease.payload.expiresAt - time.now);
+      return { admit: true, expiresInMs, grant: base.grant, configMandatory: Boolean(base.configMandatory || configLease.payload.enforcementMode === "mandatory") };
     } catch {
       return { admit: false, code: "authority/unavailable" };
     }

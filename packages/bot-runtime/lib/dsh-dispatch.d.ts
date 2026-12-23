@@ -1,4 +1,4 @@
-import { type DshObserveRecord, type PersonalHostRequest, type PersonalHostReply, type BotDshConnectionRequest, type BotDshConnectionView, type BotDshDispatchReceipt, type BotDshHostSummary, type BotDshLeaseRequest, type BotTaskMethod, type PlatformSigned, type DshTimelineBinding, type DshTimelineObservation } from "@dsh-mobile/protocol";
+import { type BotDispatchRoute, type BotDshConfigLeasePair, type BotDshConfigLeaseRequest, type DshConfigCatalogArgs, type DshConfigInspectArgs, type DshConfigInspectReply, type DshConfigOpenArgs, type DshConfigOpenReply, type DshConfigSendArgs, type DshConfigSendReply, type DshObserveRecord, type PersonalHostRequest, type PersonalHostReply, type BotDshConnectionRequest, type BotDshConnectionView, type BotDshDispatchReceipt, type BotDshHostSummary, type BotDshLeaseRequest, type BotTaskMethod, type PlatformSigned, type DshTimelineBinding, type DshTimelineObservation, type DispatchCatalog } from "@dsh-mobile/protocol";
 import { type BotAdmissionController, type BotSessionActor, type Ed25519KeyPair } from "./admission.ts";
 import type { DshDialer } from "./dsh-transport.ts";
 import type { BotDshDispatchAttemptRecord, BotLedger } from "./ledger.ts";
@@ -60,6 +60,7 @@ export interface DshPreparedTarget {
     readonly sessionName: string | null;
 }
 type LeaseIssuer = (input: BotDshLeaseRequest, signal: AbortSignal) => Promise<PlatformSigned<"bot-dsh-lease">>;
+type ConfigLeasePairIssuer = (input: BotDshConfigLeaseRequest, signal: AbortSignal) => Promise<BotDshConfigLeasePair>;
 /** Every method a task write needs, including chunked context upload. Discovery alone never confers execution authority. */
 export declare const DSH_TASK_WRITE_METHODS: readonly BotTaskMethod[];
 /** Keep host-reported actions only with the node switch on and a signed directory advertising every write method.
@@ -74,6 +75,7 @@ export declare class BotDshDispatch {
         nodeKeyPair: Ed25519KeyPair;
         issueLease: LeaseIssuer;
         dial: DshDialer;
+        issueConfigLeasePair?: ConfigLeasePairIssuer;
         taskSync?: () => BotPlatformSync | null | undefined;
         /** Node configuration only. Never derived from a peer, a phone request or a host report. */
         taskWrites?: boolean;
@@ -153,6 +155,27 @@ export declare class BotDshDispatch {
     };
     connection(session: BotSessionActor, request: BotDshConnectionRequest, signal: AbortSignal): Promise<BotDshConnectionView>;
     private listHosts;
+    get supportsDispatchConfig(): boolean;
+    /** Synchronously return authorized hosts for CET-055 option enumeration (never dials). */
+    authorizedHosts(session: BotSessionActor): readonly BotDshHostSummary[];
+    /** Current switch revision for CET-055 preview binding (never dials). */
+    switchRevision(session: BotSessionActor): {
+        enabled: boolean;
+        revision: number;
+    };
+    /** Read-only catalog call over `dispatch/config-v1` (never wakes cold sessions). */
+    configCatalog(session: BotSessionActor, args: DshConfigCatalogArgs, signal: AbortSignal, expectedGrantEpoch?: number, expectedSwitchRevision?: number): Promise<{
+        catalog: DispatchCatalog;
+        policyRevision: number;
+        grantEpoch: number;
+        switchRevision: number;
+    }>;
+    /** Durable session creation over `dispatch/config-v1` (caller MUST persist reservation before calling). */
+    configOpen(session: BotSessionActor, args: DshConfigOpenArgs, signal: AbortSignal, expectedGrantEpoch?: number, expectedSwitchRevision?: number): Promise<DshConfigOpenReply>;
+    /** Configure + single `prompt(mode:'queue')` over `dispatch/config-v1`. */
+    configSend(session: BotSessionActor, args: DshConfigSendArgs, signal: AbortSignal, expectedGrantEpoch?: number, expectedSwitchRevision?: number, queue?: boolean): Promise<DshConfigSendReply>;
+    /** Pure read-only inspection & evidence pagination over `dispatch/config-v1`. */
+    configInspect(session: BotSessionActor, hostId: string, route: BotDispatchRoute, args: DshConfigInspectArgs, signal: AbortSignal, queue?: boolean): Promise<DshConfigInspectReply>;
     private withHost;
     observe(session: BotSessionActor, target: {
         hostId: string;

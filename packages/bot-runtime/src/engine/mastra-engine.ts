@@ -4107,6 +4107,107 @@ export class MastraEngine implements BotEngine {
     return this.originalText(scope, messageId, "user");
   }
 
+  /**
+   * Authoritatively verify a persisted user message bound to `turnId` for CET-055 dispatch
+   * origin creation and personal queue dequeue re-verification.
+   * Rejects turn/message mismatches, erased threads, non-user roles, reply-action synthetic turns,
+   * attachments, and quote envelopes while preserving verbatim leading/trailing whitespace and newlines.
+   */
+  readDispatchOriginMessage(
+    scope: Pick<BotActorScope, "botId" | "accountId" | "threadId">,
+    turnId: string,
+    userMessageId: string,
+  ): {
+    readonly text: string;
+    readonly hasAttachments: boolean;
+    readonly isQuoteEnvelope: boolean;
+    readonly sourceKind: "user" | "action" | "assistant" | "system";
+    readonly revision: number;
+  } | null {
+    if (this.#ledger.coord.erasing(scope.botId, scope.accountId, scope.threadId)) return null;
+    if (!turnId || !userMessageId || userMessageId !== `user:${turnId}`) return null;
+    const turn = this.#ledger.getTurnById(turnId);
+    if (!turn || turn.botId !== scope.botId || turn.accountId !== scope.accountId || turn.threadId !== scope.threadId) {
+      return null;
+    }
+    if (turn.status === "cancelled" || turn.status === "unknown") return null;
+
+    const op = this.#ledger.privateRecords?.operationMeta(turnId);
+    if (op && (op.originRef || op.sourceKind !== "user" || op.label.startsWith("已选择") || op.label === "重新查询")) {
+      return { text: "", hasAttachments: false, isQuoteEnvelope: false, sourceKind: "action", revision: Math.max(1, op.revision) };
+    }
+
+    const db = this.#historyDb ??= new DatabaseSync(this.#mastraDbPath, { readOnly: true });
+    const row = db.prepare(`SELECT role, content, "createdAt" FROM ${TABLE_MESSAGES}
+      WHERE thread_id = ? AND "resourceId" = ? AND id = ?`)
+      .get(scope.threadId, botResourceId(scope.botId, scope.accountId), userMessageId) as
+      | { role?: unknown; content?: unknown; createdAt?: unknown } | undefined;
+    if (!row || typeof row.content !== "string") return null;
+    if (row.role !== "user") {
+      return {
+        text: "",
+        hasAttachments: false,
+        isQuoteEnvelope: false,
+        sourceKind: row.role === "assistant" ? "assistant" : "system",
+        revision: 1,
+      };
+    }
+
+    let parsed: unknown;
+    try { parsed = JSON.parse(row.content); } catch { return null; }
+
+    let hasAttachments = false;
+    let isQuoteEnvelope = false;
+    let text = "";
+    if (typeof parsed === "string") {
+      text = unwrapUserTurnMarkup(parsed);
+    } else if (parsed && typeof parsed === "object") {
+      const rec = parsed as Record<string, unknown>;
+      const meta = rec.metadata && typeof rec.metadata === "object" && !Array.isArray(rec.metadata)
+        ? rec.metadata as Record<string, unknown> : undefined;
+      if ((Array.isArray(rec.attachments) && rec.attachments.length > 0)
+        || (Array.isArray(rec.experimental_attachments) && rec.experimental_attachments.length > 0)
+        || (Array.isArray(meta?.attachments) && meta.attachments.length > 0)) {
+        hasAttachments = true;
+      }
+      if (meta?.quote || meta?.quotedMessageId || (Array.isArray(meta?.quotes) && meta.quotes.length > 0)) {
+        isQuoteEnvelope = true;
+      }
+      if (Array.isArray(rec.parts)) {
+        const texts: string[] = [];
+        for (const part of rec.parts) {
+          if (!part || typeof part !== "object") continue;
+          const p = part as Record<string, unknown>;
+          if (p.type === "text" && typeof p.text === "string") texts.push(p.text);
+          else if (p.type === "quote") isQuoteEnvelope = true;
+          else if (p.type !== "step-start") hasAttachments = true;
+        }
+        text = unwrapUserTurnMarkup(texts.join(""));
+      } else if (typeof rec.content === "string") {
+        text = unwrapUserTurnMarkup(rec.content);
+      } else if (Array.isArray(rec.content)) {
+        const texts: string[] = [];
+        for (const part of rec.content) {
+          if (!part || typeof part !== "object") continue;
+          const p = part as Record<string, unknown>;
+          if (p.type === "text" && typeof p.text === "string") texts.push(p.text);
+          else if (p.type === "quote") isQuoteEnvelope = true;
+          else hasAttachments = true;
+        }
+        text = unwrapUserTurnMarkup(texts.join(""));
+      }
+    }
+
+    if (/^(?:\[引用|\[(?:reply|quoted)\b|<cetus-quote\b|转发自[:：\s]|【引用)/iu.test(text.trimStart())) {
+      isQuoteEnvelope = true;
+    }
+    const createdMs = typeof row.createdAt === "number" ? row.createdAt
+      : typeof row.createdAt === "string" ? Date.parse(row.createdAt) : 0;
+    const revBase = Math.max(turn.updatedAt ?? 0, Number.isFinite(createdMs) ? createdMs : 0);
+    const revision = Math.max(1, Math.trunc(revBase || 1));
+    return { text, hasAttachments, isQuoteEnvelope, sourceKind: "user", revision };
+  }
+
   readReplyText(scope: Pick<BotActorScope, "botId" | "accountId" | "threadId">, messageId: string): string | null {
     return this.originalText(scope, messageId, "assistant");
   }

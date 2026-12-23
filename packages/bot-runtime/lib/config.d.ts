@@ -252,6 +252,8 @@ export interface BotRuntimeConfig {
         readonly replyActions?: boolean;
         readonly approval?: boolean;
         readonly detachedGitlab?: boolean;
+        /** CET-055 pre-dispatch model & reasoning-effort confirmation flow. Default off. */
+        readonly dispatchConfig?: boolean;
     };
     /** Local rollouts only. No setting disables the authorization fence. */
     readonly p2?: {

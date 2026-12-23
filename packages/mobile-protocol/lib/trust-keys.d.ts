@@ -14,7 +14,7 @@ export declare const PLATFORM_KEY_VERIFY_GRACE_MS: number;
 export declare const TRUST_MAX_KEYS = 64;
 export declare const TRUST_MAX_REVOKED_KEYS = 1024;
 export declare const TRUST_DOMAIN_PURPOSES: {
-    readonly dsh: readonly ["business-lease", "host-policy", "login-revocation", "platform-time", "session-share-receipt", "bot-dsh-lease", "skill-release", "host-skill-delivery", "host-environment-config", "host-environment-setup", "bot-task-directory", "bot-task-lease"];
+    readonly dsh: readonly ["business-lease", "host-policy", "login-revocation", "platform-time", "session-share-receipt", "bot-dsh-lease", "bot-dsh-config-lease", "skill-release", "host-skill-delivery", "host-environment-config", "host-environment-setup", "bot-task-directory", "bot-task-lease"];
     readonly bot: readonly ["bot-lease", "bot-policy", "bot-login-revocation", "bot-personal-command", "bot-skill-delivery"];
 };
 export type TrustDomain = keyof typeof TRUST_DOMAIN_PURPOSES;

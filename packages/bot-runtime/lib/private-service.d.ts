@@ -3,6 +3,7 @@ import { type BotAuthenticatedSession } from "./admission.ts";
 import type { PrivateVisibility } from "./private-ledger.ts";
 import type { BotWssServerOptions } from "./transport.ts";
 import type { CoordService } from "./coord-service.ts";
+import type { DispatchConfigService } from "./dispatch-config-service.ts";
 import { type StartActionRead } from "./reply-action-service.ts";
 type Session = BotAuthenticatedSession;
 interface Peer {
@@ -13,6 +14,7 @@ interface Peer {
 }
 interface Hooks<P extends Peer> {
     coord?: () => CoordService | undefined;
+    dispatchConfig?: () => DispatchConfigService | undefined;
     peers: Iterable<P>;
     send: (peer: P, frame: BotPrivateChanged) => boolean | void;
     visible: (session: Session, owner: PrivateVisibility, turnId: string) => boolean;

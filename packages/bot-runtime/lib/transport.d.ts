@@ -1,3 +1,4 @@
+import { DispatchConfigService } from "./dispatch-config-service.ts";
 import { type BotTaskPendingHintView } from "@dsh-mobile/protocol";
 import type { TaskCall, TaskLookup } from "./task-command.ts";
 import type { TaskExportReader, TaskFileStore } from "./task-files.ts";
@@ -41,6 +42,8 @@ export interface BotWssServerOptions {
     readonly privateGitlab?: import("./private-gitlab.ts").PrivateGitlab;
     readonly privateChat?: import("./config.ts").BotRuntimeConfig["privateChat"];
     readonly dshDispatch?: BotDshDispatch;
+    readonly dispatchConfig?: DispatchConfigService;
+    readonly accountDispatchConfigEnabled?: (accountId: string) => boolean;
     readonly coordPublisher?: () => import("./notifications.ts").BotNotificationPublisher | undefined;
     /** Node-config-only write switch (`dshTaskWritesEnabled(config)`). Default false. */
     readonly dshTaskWrites?: boolean;
@@ -183,6 +186,16 @@ export declare class BotWssServer {
     private handleNotionCallback;
     private handleUpgrade;
     private canSeeDshHost;
+    /** Broadcast CET-055 task state change strictly to sockets owning the same (node, account, bot). */
+    broadcastDispatchTaskChanged(intent: {
+        dispatchId: string;
+        attemptId: string;
+        revision: number;
+        topic: {
+            threadId: string;
+        };
+        owner: string;
+    }): void;
     private canSeeConfirmation;
     private sendFrame;
     private closeConnection;

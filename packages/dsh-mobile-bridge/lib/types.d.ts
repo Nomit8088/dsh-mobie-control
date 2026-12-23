@@ -70,6 +70,10 @@ export interface BridgeConfig {
         worktreeRoot: string;
         hostApprovalRequired: boolean;
     };
+    /** Opt in to CET-055 `dispatch/config-v1` model/effort negotiation on `/mobile/bot-v1` (default false). */
+    dispatchConfigEnabled?: boolean;
+    /** When true, require paired `bot-dsh-config-lease` and block bare leases / legacy writes locally (default false). */
+    dispatchConfigMandatory?: boolean;
     /** Run the platform control poll loop even before a mobile/v3 connection. */
     platformControlEnabled?: boolean;
     /** Opt in to sending independently delivered live alerts to this same platform. */

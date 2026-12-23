@@ -13,8 +13,12 @@ export declare class BotDshHandshake {
     private transcript?;
     observeScope?: string;
     timelineScope?: string;
+    configScope?: string;
+    configLease?: PlatformSigned<"bot-dsh-config-lease">;
+    configMandatory: boolean;
     private readonly admission;
     private readonly signer;
+    private readonly expectedRoute?;
     readonly tasks: boolean;
     readonly taskWrites: boolean;
     /** Host side of the optional bind refusal capability. Off unless the task writer itself can decide. */
@@ -23,10 +27,13 @@ export declare class BotDshHandshake {
     version: 2 | 3;
     /** Present only after a complete v3 hello; never derived from a request or reply body. */
     channel: BindChannel | undefined;
-    constructor(admission: PlatformAdmissionGate, signer: Ed25519Signer, tasks?: boolean, taskWrites?: boolean, bindRefusal?: boolean);
-    offer(raw: unknown, allowObserve?: boolean): BotDshBridgeReply | BotTaskChallenge | BindRefusalChallenge;
+    constructor(admission: PlatformAdmissionGate, signer: Ed25519Signer, tasks?: boolean, taskWrites?: boolean, bindRefusal?: boolean, expectedRoute?: "ordinary" | "personal");
+    private checkOfferAdmission;
+    offer(raw: unknown, allowObserve?: boolean, allowConfig?: boolean): BotDshBridgeReply | BotTaskChallenge | BindRefusalChallenge;
     hello(raw: unknown): {
         lease: BotLease;
+        configLease?: PlatformSigned<"bot-dsh-config-lease">;
+        ordinaryDigest?: string;
     } | {
         code: BotDshRejectCode;
     };
@@ -36,6 +43,9 @@ export declare class BotDshHandshake {
 export interface BotDshRequestScope {
     readonly observeScope?: string;
     readonly timelineScope?: string;
+    readonly configScope?: string;
+    readonly configLease?: PlatformSigned<"bot-dsh-config-lease">;
+    readonly configMandatory?: boolean;
     readonly taskWrites: boolean;
     readonly taskLease?: BotTaskSignedLease;
     /** Negotiated on this exact connection; only task writers with a pre-create decision receive one. */
@@ -56,6 +66,7 @@ export interface BotDshRequestScope {
 }
 export interface BotDshTransportOptions {
     readonly allowObserve?: boolean;
+    readonly allowConfig?: boolean;
     available(): boolean;
     createHandshake(): BotDshHandshake;
     admission: PlatformAdmissionGate;
@@ -83,6 +94,8 @@ declare class BotDshConnection {
     readonly id: string;
     private readonly handshake;
     private lease?;
+    private configLease?;
+    private ordinaryDigest?;
     private bindChannel?;
     private closing;
     private offered;

@@ -1,0 +1,1439 @@
+/**
+ * CET-055 Runtime orchestration service for model & reasoning-effort selection
+ * prior to Bot → DSH dispatch (both ordinary and personal queue routes).
+ *
+ * Strictly separates:
+ *   select target -> read-only catalog preview -> revise -> atomic confirm -> phased execution -> read-only inspect/calls/resolve.
+ */
+import { createHash, randomBytes } from "node:crypto";
+import {
+  BOT_CAP_DISPATCH_CONFIG,
+  BOT_DISPATCH_ACTUAL_MAX_INLINE,
+  BOT_DISPATCH_CATALOG_MAX_PAGE,
+  BotError,
+  computeDispatchBindingDigest,
+  isBotDispatchConfigMethod,
+  parseBotDispatchConfigResult,
+  parseBotDispatchConfigRpcArgs,
+  platformCanonicalJson,
+  type BotDispatchConfigMethod,
+  type BotDispatchLookupArgs,
+  type BotDispatchLookupResult,
+  type BotDispatchRoute,
+  type BotPrivateSource,
+  type BotPrivateTopic,
+  type DispatchCatalog,
+  type DispatchModelChoice,
+  type DispatchModelOption,
+  type DispatchOptionPage,
+  type DispatchPreview,
+  type DispatchTarget,
+  type DispatchTargetOption,
+  type DispatchWireTask,
+} from "@dsh-mobile/protocol";
+import { nodeSha256Hex, type BotAuthenticatedSession, type BotSessionActor } from "./admission.ts";
+import type { BotDshDispatch } from "./dsh-dispatch.ts";
+import {
+  dispatchOwnerKey,
+  dispatchTopicKey,
+  newDispatchOpaqueId,
+  type DispatchOwner,
+  type StoredFileCoord,
+  type StoredIntent,
+  type StoredOrigin,
+  type StoredPreview,
+} from "./dispatch-config-ledger.ts";
+import type { BotLedger } from "./ledger.ts";
+import { verifyPersonalHumanSource, type PersonalConfigConsumerHooks, type PersonalDispatchBinding } from "./personal-queue.ts";
+
+const sha256 = (value: string) => nodeSha256Hex(Buffer.from(value));
+const PREVIEW_TTL_MS = 10 * 60_000;
+const PERSONAL_EXECUTE_TTL_MS = 30 * 60_000;
+const OPTION_TTL_MS = 10 * 60_000;
+
+export function dispatchConfigEnabled(session: BotAuthenticatedSession): boolean {
+  return !session.groupScope && session.context.dispatchConfig === true
+    && session.context.negotiatedCaps.includes(BOT_CAP_DISPATCH_CONFIG);
+}
+
+export interface PersistedUserMessage {
+  readonly text: string;
+  readonly hasAttachments: boolean;
+  readonly isQuoteEnvelope: boolean;
+  readonly sourceKind: "user" | "action" | "assistant" | "system";
+  readonly revision: number;
+}
+
+export interface PendingCoordDispatchInfo {
+  readonly confirmId: string;
+  readonly source: BotPrivateSource;
+  readonly target: DispatchTarget;
+  readonly hostName: string;
+  readonly workspaceName: string;
+  readonly sessionName?: string;
+  readonly instruction: string;
+  readonly expiresAt: number;
+  readonly planGoalId?: string;
+  readonly planItemId?: string;
+}
+
+export interface DispatchConfigServiceDeps {
+  readonly ledger: BotLedger;
+  readonly dsh: BotDshDispatch;
+  readonly admission: {
+    checkRuntimeAccess(session: BotAuthenticatedSession): { allowed: true; policy: { policyRevision: number; expiresAt: number } } | { allowed: false; code: string };
+    getBotConfig?(botId: string): { ownerAccountId: string } | undefined;
+  };
+  readonly now?: () => number;
+  /** Re-read authentic persisted user message text from Mastra store (never trust model text). */
+  readonly readUserMessage?: (scope: { botId: string; accountId: string; threadId: string }, turnId: string, userMessageId: string) => PersistedUserMessage | null;
+  /** Read an existing pending coord dispatch for `origin(kind:"pending")` without altering it. */
+  readonly readPendingDispatch?: (session: BotAuthenticatedSession, threadId: string, confirmId: string) => PendingCoordDispatchInfo | null;
+  /** Claim/invalidate a legacy coord pending dispatch inside the confirm/dismiss flow. */
+  readonly settlePendingDispatch?: (confirmId: string, outcome: "claimed" | "denied" | "settled" | "unknown", now: number) => void;
+  /** Optional check for whether account has CET-055 enforced even on sockets without the cap. */
+  readonly accountDispatchConfigEnabled?: (accountId: string) => boolean;
+  /** Push `bot/private/changed(kind:"task")` after committed intent updates. */
+  readonly onTaskChanged?: (intent: StoredIntent) => void;
+}
+
+type StoredTargetChoice = {
+  target: DispatchTarget;
+  hostName: string;
+  workspaceName: string;
+  sessionName?: string;
+};
+
+function makeTopic(args: BotPrivateTopic): BotPrivateTopic {
+  return {
+    threadId: args.threadId,
+    ...(args.spaceId ? { spaceId: args.spaceId } : {}),
+    ...(args.contextId ? { contextId: args.contextId } : {}),
+  };
+}
+
+function ownerOf(session: BotSessionActor): DispatchOwner {
+  return { nodeId: session.nodeId, accountId: session.accountId, botId: session.botId };
+}
+
+function isPersonalOwner(admission: DispatchConfigServiceDeps["admission"], session: BotSessionActor): boolean {
+  const cfg = admission.getBotConfig?.(session.botId);
+  return !session.groupScope && session.context.personal === true && (!cfg || cfg.ownerAccountId === session.accountId);
+}
+
+function defaultChoiceFromCatalog(catalog: DispatchCatalog): { pick?: { provider: string; model: string }; choice?: DispatchModelChoice; ready: boolean; reasonCode?: string } {
+  if (catalog.selected) {
+    const entry = catalog.models.find(m => m.provider === catalog.selected!.provider && m.model === catalog.selected!.model);
+    if (!entry) {
+      return { ready: false, reasonCode: "model_unavailable" };
+    }
+    const pick = { provider: entry.provider, model: entry.model };
+    if (catalog.selected.effortMode === "explicit") {
+      if (entry.effortSupport === "selectable" && entry.efforts.includes(catalog.selected.reasoningEffort)) {
+        return { pick, choice: catalog.selected, ready: true };
+      }
+      return { pick, ready: false, reasonCode: "effort_invalid" };
+    }
+    if (catalog.selected.effortMode === "unsupported") {
+      return entry.effortSupport === "unsupported"
+        ? { pick, choice: catalog.selected, ready: true }
+        : { pick, ready: false, reasonCode: "effort_invalid" };
+    }
+    // effortMode === "default"
+    if (entry.effortSupport === "unsupported") {
+      return { pick, choice: { provider: entry.provider, model: entry.model, effortMode: "unsupported" }, ready: true };
+    }
+    if (entry.defaultEffort) {
+      return { pick, choice: { provider: entry.provider, model: entry.model, effortMode: "default", effectiveDefault: entry.defaultEffort }, ready: true };
+    }
+    return { pick, ready: false, reasonCode: "effort_invalid" };
+  }
+  return { ready: false, reasonCode: catalog.partial ? "catalog_partial" : "model_required" };
+}
+
+function validateModelPick(
+  catalog: DispatchCatalog,
+  pick: { provider: string; model: string; choice?: DispatchModelChoice },
+): { pick: { provider: string; model: string }; choice?: DispatchModelChoice; ready: boolean; reasonCode?: string } {
+  const entry: DispatchModelOption | undefined = catalog.models.find(m => m.provider === pick.provider && m.model === pick.model);
+  if (!entry) throw new BotError("dsh/target-changed", "model not found in catalog");
+  const basePick = { provider: entry.provider, model: entry.model };
+  if (!pick.choice) {
+    if (entry.effortSupport === "unsupported") {
+      return { pick: basePick, choice: { ...basePick, effortMode: "unsupported" }, ready: true };
+    }
+    if (entry.defaultEffort) {
+      return { pick: basePick, choice: { ...basePick, effortMode: "default", effectiveDefault: entry.defaultEffort }, ready: true };
+    }
+    return { pick: basePick, ready: false, reasonCode: "effort_invalid" };
+  }
+  if (pick.choice.provider !== entry.provider || pick.choice.model !== entry.model) {
+    throw new BotError("protocol/args-invalid", "choice model mismatch");
+  }
+  if (pick.choice.effortMode === "explicit") {
+    if (entry.effortSupport !== "selectable" || !entry.efforts.includes(pick.choice.reasoningEffort)) {
+      return { pick: basePick, ready: false, reasonCode: "effort_invalid" };
+    }
+    return { pick: basePick, choice: pick.choice, ready: true };
+  }
+  if (pick.choice.effortMode === "unsupported") {
+    if (entry.effortSupport !== "unsupported") {
+      return { pick: basePick, ready: false, reasonCode: "effort_invalid" };
+    }
+    return { pick: basePick, choice: pick.choice, ready: true };
+  }
+  // default mode
+  if (entry.effortSupport === "unsupported" || !entry.defaultEffort || pick.choice.effectiveDefault !== entry.defaultEffort) {
+    return { pick: basePick, ready: false, reasonCode: "effort_invalid" };
+  }
+  return { pick: basePick, choice: pick.choice, ready: true };
+}
+
+function summarizeTitle(text: string): string {
+  const line = text.replace(/[\r\n\t]+/g, " ").trim();
+  return line.slice(0, 64) || "电脑任务";
+}
+
+function makeFileRef(attemptId: string, seq: number, index: number): string {
+  return `f_${sha256(`${attemptId}:${seq}:${index}`).slice(0, 20)}`;
+}
+
+function computeBinding(
+  preview: Pick<DispatchPreview, "previewId" | "originRef" | "confirmId" | "target" | "instructionDigest" | "catalog" | "choice" | "executeBy" | "humanSource">,
+  owner: DispatchOwner,
+  threadId: string,
+  meta: { policyRevision: number; grantEpoch: number; switchRevision: number },
+): string {
+  if (!preview.choice) return sha256(platformCanonicalJson(["incomplete", preview.previewId, preview.catalog.configRevision, preview.catalog.catalogRevision]));
+  return computeDispatchBindingDigest({
+    previewId: preview.previewId,
+    originRef: preview.originRef,
+    confirmId: preview.confirmId,
+    accountId: owner.accountId,
+    nodeId: owner.nodeId,
+    botId: owner.botId,
+    threadId,
+    target: preview.target,
+    instructionDigest: preview.instructionDigest,
+    catalogRevision: preview.catalog.catalogRevision,
+    configRevision: preview.catalog.configRevision,
+    choice: preview.choice,
+    scope: "session",
+    ...(preview.executeBy !== undefined ? { executeBy: preview.executeBy } : {}),
+    ...(preview.humanSource ? { humanSourceDigest: sha256(platformCanonicalJson(preview.humanSource)) } : {}),
+    policyRevision: meta.policyRevision,
+    grantEpoch: meta.grantEpoch,
+    switchRevision: meta.switchRevision,
+  }, sha256);
+}
+
+export class DispatchConfigService {
+  readonly #now: () => number;
+  readonly #targetMeta = new Map<string, StoredTargetChoice>();
+
+  constructor(private readonly deps: DispatchConfigServiceDeps) {
+    this.#now = deps.now ?? Date.now;
+    this.deps.ledger.dispatchConfig.onTaskChanged = intent => {
+      this.deps.onTaskChanged?.(intent);
+    };
+    this.deps.ledger.personal.configConsumer = this.createPersonalConsumer();
+  }
+
+  private createPersonalConsumer(): PersonalConfigConsumerHooks {
+    return {
+      active: actor => actor.context.dispatchConfig === true || this.deps.accountDispatchConfigEnabled?.(actor.accountId) === true,
+      isSessionOccupied: (hostId, sessionId, nextDispatchId) =>
+        this.deps.ledger.dispatchConfig.isSessionOccupiedByOther(hostId, sessionId, nextDispatchId),
+      onPhase: (binding, phase, reasonCode, actor) => {
+        const rows = this.deps.ledger.dispatchConfig;
+        const found = actor ? ownerOf(actor) : this.#findOwnerByDispatch(binding.dispatchId);
+        if (!found) return;
+        const patch =
+          phase === "sending" ? { delivery: "sending" as const, result: "pending" as const }
+          : phase === "accepted" ? { delivery: "accepted" as const, result: "running" as const, freshness: "current" as const, reasonCode: undefined }
+          : phase === "paused" ? { delivery: "queued" as const, result: "paused" as const, reasonCode }
+          : { delivery: "unknown" as const, result: "unknown" as const, freshness: "stale" as const, reasonCode };
+        try {
+          rows.updateIntentPhase(found, binding.dispatchId, patch, this.#now());
+        } catch (error) {
+          if (phase === "sending" && error instanceof BotError && error.code === "turn/busy") return;
+          throw error;
+        }
+      },
+      onRemoved: (binding, actor) => {
+        const found = actor ? ownerOf(actor) : this.#findOwnerByDispatch(binding.dispatchId);
+        if (!found) return;
+        this.deps.ledger.dispatchConfig.updateIntentPhase(found, binding.dispatchId, {
+          delivery: "denied",
+          result: "cancelled",
+          reasonCode: "queue_removed",
+        }, this.#now());
+      },
+      onEnded: async (actor, binding) => {
+        const owner = ownerOf(actor);
+        this.#rememberOwner(owner);
+        try {
+          const res = await this.handleInspect(
+            actor as BotAuthenticatedSession,
+            owner,
+            { threadId: binding.humanSource.threadId, dispatchId: binding.dispatchId, attemptId: binding.attemptId },
+            this.#now(),
+            AbortSignal.timeout(15_000),
+          );
+          const task = res.task;
+          if (task.freshness === "offline" || task.result === "running" || task.result === "pending") {
+            return "retry";
+          }
+          if (task.delivery === "unknown" || task.result === "unknown") {
+            return "retry";
+          }
+          return "settled";
+        } catch (error) {
+          if (error instanceof BotError && error.code === "confirm/not-found") return "settled";
+          return "retry";
+        }
+      },
+      verifyAndSend: async ({ actor, hostId, sessionId, text, cursor, binding, now }) => {
+        const owner = ownerOf(actor);
+        const intent = this.deps.ledger.dispatchConfig.getIntentByIds(owner, binding.dispatchId, binding.attemptId);
+        if (!intent) return { outcome: "paused", reasonCode: "missing_intent" };
+        if (binding.executeBy <= now) {
+          this.deps.ledger.dispatchConfig.updateIntentPhase(owner, binding.dispatchId, {
+            delivery: "queued", result: "paused", reasonCode: "config_expired",
+          }, now);
+          return { outcome: "paused", reasonCode: "config_expired" };
+        }
+        const human = verifyPersonalHumanSource(text);
+        if (!human.ok || human.textDigest !== binding.humanSource.textDigest) {
+          this.deps.ledger.dispatchConfig.updateIntentPhase(owner, binding.dispatchId, {
+            delivery: "queued", result: "paused", reasonCode: "source_invalid",
+          }, now);
+          return { outcome: "paused", reasonCode: "source_invalid" };
+        }
+        // Issue 5 + Round 3 Issue 2: re-verify authentic persisted user message & revision right before dequeue/send.
+        if (!this.#verifyLiveUserSource(actor, binding.humanSource)) {
+          this.deps.ledger.dispatchConfig.updateIntentPhase(owner, binding.dispatchId, {
+            delivery: "queued", result: "paused", reasonCode: "source_invalid",
+          }, now);
+          return { outcome: "paused", reasonCode: "source_invalid" };
+        }
+        if (!this.deps.dsh.supportsDispatchConfig) {
+          return { outcome: "paused", reasonCode: "config_unavailable" };
+        }
+        const signal = AbortSignal.timeout(15_000);
+        try {
+          const { catalog } = await this.deps.dsh.configCatalog(actor, {
+            schemaVersion: 1,
+            target: { hostId, workspaceId: intent.target.workspaceId, route: "personal", mode: "continue", sessionId },
+          }, signal);
+          if (catalog.busy) {
+            return { outcome: "paused", reasonCode: "session_busy" };
+          }
+          // Issue 3: created personal sessions bind their post-create `boundConfigRevision`
+          // as the baseline for subsequent dequeue verification, NOT the pre-create host default.
+          const expectedConfigRevision = intent.target.mode === "create" && binding.boundConfigRevision
+            ? binding.boundConfigRevision
+            : binding.configRevision;
+          if (catalog.catalogRevision !== binding.catalogRevision || catalog.configRevision !== expectedConfigRevision) {
+            this.deps.ledger.dispatchConfig.updateIntentPhase(owner, binding.dispatchId, {
+              delivery: "queued", result: "paused", reasonCode: "config_drifted",
+            }, now);
+            return { outcome: "paused", reasonCode: "config_drifted" };
+          }
+          const acquired = this.deps.ledger.dispatchConfig.acquireExecutionOccupancy(
+            owner, intent.dispatchId, intent.attemptId, hostId, intent.target.workspaceId, sessionId, "sending", now,
+          );
+          if (!acquired) return { outcome: "paused", reasonCode: "resource_busy" };
+          this.deps.ledger.dispatchConfig.updateIntentPhase(owner, intent.dispatchId, {
+            delivery: "sending", result: "pending",
+          }, now);
+          const sent = await this.deps.dsh.configSend(actor, {
+            schemaVersion: 1,
+            bound: {
+              dispatchId: intent.dispatchId,
+              attemptId: intent.attemptId,
+              sendRequestId: intent.sendRequestId,
+              target: intent.target,
+              choice: binding.requestedChoice,
+              catalogRevision: binding.catalogRevision,
+              configRevision: binding.configRevision,
+              instructionDigest: intent.instructionDigest,
+              bindingDigest: binding.bindingDigest,
+              executeBy: binding.executeBy,
+              originRevision: binding.originRevision,
+              sourceRevision: binding.sourceRevision,
+            },
+            sessionId,
+            text,
+            cursor,
+            ...(binding.boundConfigRevision ? { boundConfigRevision: binding.boundConfigRevision } : {}),
+          }, signal, undefined, undefined, true);
+          this.deps.ledger.dispatchConfig.updateIntentPhase(owner, intent.dispatchId, {
+            delivery: "accepted",
+            result: "running",
+            applied: sent.applied,
+            freshness: "current",
+            reasonCode: undefined,
+          }, this.#now());
+          this.#recordTimelineAttempt(actor, intent, sessionId);
+          return { outcome: "accepted" };
+        } catch (error) {
+          const code = error instanceof BotError ? error.code : "dsh/result-unknown";
+          if (code === "dsh/target-changed" || code === "permission/denied") {
+            this.deps.ledger.dispatchConfig.releaseExecutionOccupancy(intent.dispatchId, hostId, sessionId);
+            this.deps.ledger.dispatchConfig.updateIntentPhase(owner, intent.dispatchId, {
+              delivery: "queued", result: "paused", reasonCode: "config_conflict",
+            }, this.#now());
+            return { outcome: "paused", reasonCode: "config_conflict" };
+          }
+          // Unknown outcome: keep persistent occupancy locked until reconciled via inspect!
+          this.deps.ledger.dispatchConfig.updateIntentPhase(owner, intent.dispatchId, {
+            delivery: "unknown", result: "unknown", freshness: "stale", reasonCode: "send_unknown",
+          }, this.#now());
+          return { outcome: "unknown", reasonCode: "send_unknown" };
+        }
+      },
+    };
+  }
+
+  #verifyLiveUserSource(
+    session: Pick<BotSessionActor, "botId" | "accountId">,
+    humanSource: StoredOrigin["humanSource"] | undefined,
+  ): boolean {
+    if (!humanSource || humanSource.origin !== "user_message") return true;
+    if (!this.deps.readUserMessage) return false;
+    const liveMsg = this.deps.readUserMessage(
+      { botId: session.botId, accountId: session.accountId, threadId: humanSource.threadId },
+      humanSource.turnId,
+      humanSource.userMessageId,
+    );
+    if (!liveMsg || liveMsg.sourceKind !== "user" || liveMsg.hasAttachments || liveMsg.isQuoteEnvelope) return false;
+    if (liveMsg.revision !== humanSource.revision) return false;
+    const liveHuman = verifyPersonalHumanSource(liveMsg.text);
+    return liveHuman.ok && liveHuman.textDigest === humanSource.textDigest;
+  }
+
+  #findOwnerByDispatch(dispatchId: string): DispatchOwner | null {
+    // Only invoked by internal personal consumer hooks holding a trusted binding created on this node.
+    for (const key of this.#ownerCache.values()) {
+      if (this.deps.ledger.dispatchConfig.getIntentByDispatch(key, dispatchId)) return key;
+    }
+    return null;
+  }
+
+  readonly #ownerCache = new Map<string, DispatchOwner>();
+  #rememberOwner(owner: DispatchOwner): void {
+    this.#ownerCache.set(dispatchOwnerKey(owner), owner);
+  }
+
+  #recordTimelineAttempt(session: BotSessionActor, intent: StoredIntent, sessionId: string): void {
+    try {
+      const spaceId = this.deps.dsh.resolveTimelineSpaceId?.(session);
+      if (!spaceId || !intent.topic.threadId) return;
+      this.deps.ledger.recordDshDispatchAttemptInTx({
+        attemptId: intent.attemptId,
+        requestId: intent.sendRequestId,
+        accountId: session.accountId,
+        nodeId: session.nodeId,
+        botId: session.botId,
+        spaceId,
+        threadId: intent.topic.threadId,
+        hostId: intent.target.hostId,
+        workspaceId: intent.target.workspaceId,
+        sessionId,
+        grantEpoch: this.deps.dsh.authorizedHosts(session).find(h => h.hostId === intent.target.hostId)?.grantEpoch ?? 1,
+        switchRevision: this.deps.dsh.switchRevision(session).revision,
+        createdAt: intent.createdAt,
+      });
+    } catch { /* Attempt row already exists or scope unavailable; never block accepted delivery. */ }
+  }
+
+  private assertAccess(session: BotAuthenticatedSession) {
+    if (!dispatchConfigEnabled(session)) throw new BotError("capability/unavailable");
+    const access = this.deps.admission.checkRuntimeAccess(session);
+    if (!access.allowed) throw new BotError(access.code as ConstructorParameters<typeof BotError>[0]);
+    if (session.context.dshDispatch !== true || session.scope.permissions.dshDispatch !== true) {
+      throw new BotError("permission/denied");
+    }
+    return access.policy;
+  }
+
+  /** Lookup helper for `bot/private/lookup` dispatch namespaces. */
+  lookup(session: BotAuthenticatedSession, args: BotDispatchLookupArgs): BotDispatchLookupResult {
+    this.assertAccess(session);
+    const owner = ownerOf(session);
+    this.#rememberOwner(owner);
+    const ref = this.deps.ledger.dispatchConfig.lookup(owner, makeTopic(args), args.namespace, args.operationId);
+    if (!ref) return { schemaVersion: 1, state: "unknown" };
+    return { schemaVersion: 1, state: "recorded", ref };
+  }
+
+  /** Tasks projection embedded in `bot/private/records` when `dispatchConfig` is negotiated. */
+  tasksForRecords(session: BotAuthenticatedSession, topic: BotPrivateTopic, limit = 50): DispatchWireTask[] {
+    if (!dispatchConfigEnabled(session)) return [];
+    const owner = ownerOf(session);
+    this.#rememberOwner(owner);
+    const canOpenWorkbench = session.context.dshDispatch === true && this.deps.dsh.usable(session);
+    return this.deps.ledger.dispatchConfig
+      .listTasksForTopic(owner, makeTopic(topic), Math.min(50, Math.max(1, limit)))
+      .map(intent => this.deps.ledger.dispatchConfig.toWireTask(intent, canOpenWorkbench));
+  }
+
+  async rpc(session: BotAuthenticatedSession, method: BotDispatchConfigMethod, raw: unknown, signal: AbortSignal): Promise<unknown> {
+    if (!isBotDispatchConfigMethod(method)) throw new BotError("protocol/unknown-method");
+    const policy = this.assertAccess(session);
+    const args = parseBotDispatchConfigRpcArgs(method, raw);
+    if (!args) throw new BotError("protocol/args-invalid");
+    const owner = ownerOf(session);
+    this.#rememberOwner(owner);
+    const now = this.#now();
+
+    let result: unknown;
+    switch (method) {
+      case "bot/dispatch/origin":
+        result = this.handleOrigin(session, owner, args as never, policy.expiresAt, now);
+        break;
+      case "bot/dispatch/options":
+        result = await this.handleOptions(session, owner, args as never, policy.policyRevision, policy.expiresAt, now, signal);
+        break;
+      case "bot/dispatch/prepare":
+        result = await this.handlePrepare(session, owner, args as never, policy.policyRevision, policy.expiresAt, now, signal);
+        break;
+      case "bot/dispatch/preview":
+        result = this.handlePreview(owner, args as never, now);
+        break;
+      case "bot/dispatch/models":
+        result = await this.handleModels(session, owner, args as never, now, signal);
+        break;
+      case "bot/dispatch/revise":
+        result = await this.handleRevise(session, owner, args as never, policy.policyRevision, now, signal);
+        break;
+      case "bot/dispatch/confirm":
+        result = await this.handleConfirm(session, owner, args as never, policy.policyRevision, now, signal);
+        break;
+      case "bot/dispatch/dismiss":
+        result = this.handleDismiss(owner, args as never, now);
+        break;
+      case "bot/dispatch/inspect":
+        result = await this.handleInspect(session, owner, args as never, now, signal);
+        break;
+      case "bot/dispatch/calls":
+        result = await this.handleCalls(session, owner, args as never, signal);
+        break;
+      case "bot/dispatch/personal/inspect":
+        result = this.handlePersonalInspect(session, args as never);
+        break;
+      case "bot/private/resolve":
+        result = this.handleResolve(session, owner, args as never);
+        break;
+    }
+
+    const validated = parseBotDispatchConfigResult(method, result);
+    if (!validated) throw new BotError("internal/error", `invalid result for ${method}`);
+    return validated;
+  }
+
+  /** Public helper used by `reply-action-service.ts` to issue a real `kind: "dispatch"` origin. */
+  createDispatchOriginFromMessage(
+    session: BotAuthenticatedSession,
+    topic: BotPrivateTopic,
+    operationId: string,
+    turnId: string,
+    userMessageId: string,
+  ): { originRef: string; originRevision: number; expiresAt: number; previewId?: string } {
+    const policy = this.assertAccess(session);
+    const owner = ownerOf(session);
+    this.#rememberOwner(owner);
+    return this.handleOrigin(session, owner, {
+      schemaVersion: 1,
+      ...topic,
+      operationId,
+      kind: "message",
+      turnId,
+      userMessageId,
+    } as never, policy.expiresAt, this.#now());
+  }
+
+  /** Check whether a persisted user message is eligible for a `kind: "dispatch"` reply action. */
+  canDispatchMessage(session: BotAuthenticatedSession, topic: BotPrivateTopic, turnId: string, userMessageId: string): boolean {
+    if (!dispatchConfigEnabled(session) || topic.spaceId || topic.contextId) return false;
+    if (this.deps.ledger.spaces.threadScope(session.botId, session.accountId, topic.threadId)) return false;
+    const record = this.deps.readUserMessage?.({ botId: session.botId, accountId: session.accountId, threadId: topic.threadId }, turnId, userMessageId);
+    if (!record || record.sourceKind !== "user" || record.hasAttachments || record.isQuoteEnvelope) return false;
+    return verifyPersonalHumanSource(record.text).ok;
+  }
+
+  private handleOrigin(
+    session: BotAuthenticatedSession,
+    owner: DispatchOwner,
+    args: Extract<NonNullable<ReturnType<typeof parseBotDispatchConfigRpcArgs>>, { operationId: string }>,
+    policyExpiresAt: number,
+    now: number,
+  ) {
+    const topic = makeTopic(args);
+    const argsDigest = sha256(platformCanonicalJson(args));
+    const ok = dispatchOwnerKey(owner);
+    const originRef = newDispatchOpaqueId("orig");
+    const expiresAt = Math.min(now + PREVIEW_TTL_MS, session.leaseExpiresAt, policyExpiresAt);
+
+    let origin: StoredOrigin;
+    const kind = (args as { kind: "message" | "pending" | "direct" | "recheck" }).kind;
+    if (kind === "message") {
+      const m = args as { kind: "message"; turnId: string; userMessageId: string };
+      if (topic.spaceId || topic.contextId || this.deps.ledger.spaces.threadScope(session.botId, session.accountId, topic.threadId)) {
+        throw new BotError("permission/denied", "space-bound messages cannot dispatch via private chat");
+      }
+      const record = this.deps.readUserMessage?.({ botId: session.botId, accountId: session.accountId, threadId: topic.threadId }, m.turnId, m.userMessageId);
+      if (!record || record.sourceKind !== "user" || record.hasAttachments || record.isQuoteEnvelope) {
+        throw new BotError("private/stale", "origin message cannot be verified as plain user text");
+      }
+      const human = verifyPersonalHumanSource(record.text);
+      if (!human.ok) throw new BotError("private/stale", `origin invalid: ${human.reason}`);
+      origin = {
+        originRef, owner: ok, topic, kind: "message",
+        source: { threadId: topic.threadId, turnId: m.turnId, requestId: `req_${originRef}`, sourceKind: "user", sourceMessageId: m.userMessageId, sourceRevision: record.revision },
+        humanSource: { ...topic, turnId: m.turnId, userMessageId: m.userMessageId, textDigest: human.textDigest, origin: "user_message", revision: record.revision },
+        instruction: record.text,
+        instructionDigest: human.textDigest,
+        revision: 1,
+        expiresAt,
+        executeBy: now + PERSONAL_EXECUTE_TTL_MS,
+        state: "active",
+        needsSecondCheck: false,
+      };
+    } else if (kind === "direct") {
+      const d = args as { kind: "direct"; text: string; replace?: { itemId: string; queueRevision: number } };
+      const human = verifyPersonalHumanSource(d.text);
+      if (!human.ok) throw new BotError("protocol/args-invalid", `direct text invalid: ${human.reason}`);
+      const turnId = `direct_${originRef}`;
+      const userMessageId = `dir_${originRef}`;
+      origin = {
+        originRef, owner: ok, topic, kind: "direct",
+        source: { ...topic, turnId, requestId: `req_${originRef}`, sourceKind: "user", sourceMessageId: userMessageId, sourceRevision: 1 },
+        humanSource: { ...topic, turnId, userMessageId, textDigest: human.textDigest, origin: "direct_entry", revision: 1 },
+        instruction: d.text,
+        instructionDigest: human.textDigest,
+        ...(d.replace ? { replaceItemId: d.replace.itemId, replaceQueueRevision: d.replace.queueRevision } : {}),
+        revision: 1,
+        expiresAt,
+        executeBy: now + PERSONAL_EXECUTE_TTL_MS,
+        state: "active",
+        needsSecondCheck: true,
+      };
+    } else if (kind === "pending") {
+      const p = args as { kind: "pending"; confirmId: string };
+      const info = this.deps.readPendingDispatch?.(session, topic.threadId, p.confirmId);
+      if (!info || info.expiresAt <= now) throw new BotError("confirm/expired");
+      origin = {
+        originRef, owner: ok, topic, kind: "pending",
+        source: info.source,
+        instruction: info.instruction,
+        instructionDigest: sha256(info.instruction),
+        pendingConfirmId: info.confirmId,
+        ...(info.planGoalId ? { planGoalId: info.planGoalId } : {}),
+        ...(info.planItemId ? { planItemId: info.planItemId } : {}),
+        revision: 1,
+        expiresAt: Math.min(expiresAt, info.expiresAt),
+        state: "active",
+        needsSecondCheck: false,
+      };
+    } else {
+      const r = args as { kind: "recheck"; dispatchId: string; attemptId: string; queueRevision?: number };
+      const prior = this.deps.ledger.dispatchConfig.getIntentByIds(owner, r.dispatchId, r.attemptId);
+      if (!prior || dispatchTopicKey(prior.topic) !== dispatchTopicKey(topic)) throw new BotError("confirm/not-found");
+      if (prior.delivery === "accepted" || prior.delivery === "sending" || prior.delivery === "unknown") {
+        throw new BotError("dsh/target-changed", "cannot recheck an already sent or unknown dispatch");
+      }
+      if (!prior.boundSessionId || !prior.queueItemId) throw new BotError("dsh/target-changed");
+      // Verify verbatim instruction directly from persisted personal queue (never synthesize).
+      const inspected = this.deps.ledger.personal.inspect(session, prior.target.hostId, prior.boundSessionId);
+      const qItem = inspected.items.find(i => i.itemId === prior.queueItemId);
+      if (!qItem || qItem.textDigest !== prior.instructionDigest) throw new BotError("dsh/target-changed");
+      if (r.queueRevision !== undefined && inspected.queueRevision !== r.queueRevision) throw new BotError("private/stale");
+      origin = {
+        originRef, owner: ok, topic, kind: "recheck",
+        source: prior.source,
+        ...(prior.humanSource ? { humanSource: prior.humanSource } : {}),
+        instruction: qItem.text,
+        instructionDigest: qItem.textDigest,
+        replaceItemId: prior.queueItemId,
+        replaceQueueRevision: inspected.queueRevision,
+        recheckDispatchId: prior.dispatchId,
+        recheckAttemptId: prior.attemptId,
+        recheckQueueRevision: inspected.queueRevision,
+        revision: 1,
+        expiresAt,
+        executeBy: Math.max(now + 1, Math.min(prior.executeBy, now + PERSONAL_EXECUTE_TTL_MS)),
+        state: "active",
+        needsSecondCheck: prior.route === "personal",
+      };
+    }
+
+    const saved = this.deps.ledger.dispatchConfig.saveOrigin(owner, args.operationId, argsDigest, origin, now);
+    return {
+      schemaVersion: 1,
+      originRef: saved.originRef,
+      originRevision: saved.revision,
+      expiresAt: saved.expiresAt,
+      ...(saved.previewId ? { previewId: saved.previewId } : {}),
+    };
+  }
+
+  private async handleOptions(
+    session: BotAuthenticatedSession,
+    owner: DispatchOwner,
+    args: { threadId: string; spaceId?: string; contextId?: string; originRef?: string; previewId?: string; parentOptionId?: string; expectedRevision?: number; cursor?: string; limit?: number },
+    policyRevision: number,
+    policyExpiresAt: number,
+    now: number,
+    signal: AbortSignal,
+  ) {
+    const refKey = args.previewId ? `preview:${args.previewId}` : args.originRef ? `origin:${args.originRef}` : "root";
+    const expiresAt = Math.min(now + OPTION_TTL_MS, session.leaseExpiresAt, policyExpiresAt);
+    const limit = Math.min(BOT_DISPATCH_CATALOG_MAX_PAGE, Math.max(1, args.limit ?? 20));
+    let offset = 0;
+    if (args.cursor !== undefined) {
+      const m = /^opt_(\d+)$/u.exec(args.cursor);
+      if (!m) throw new BotError("protocol/args-invalid", "invalid options cursor");
+      offset = Number.parseInt(m[1]!, 10);
+      if (!Number.isSafeInteger(offset) || offset < 0) throw new BotError("protocol/args-invalid");
+    }
+    const revision = (args.expectedRevision ?? 0) + Math.floor(offset / limit) + 1;
+    const allItems: DispatchTargetOption[] = [];
+    const personalAllowed = isPersonalOwner(this.deps.admission, session);
+    const originForOptions = args.previewId
+      ? (() => {
+        const pv = this.deps.ledger.dispatchConfig.getPreview(owner, args.previewId);
+        return pv ? this.deps.ledger.dispatchConfig.getOrigin(owner, pv.preview.originRef) : null;
+      })()
+      : args.originRef
+        ? this.deps.ledger.dispatchConfig.getOrigin(owner, args.originRef)
+        : null;
+    const allowPersonalRoute = personalAllowed && (!(args.previewId || args.originRef) || Boolean(originForOptions?.humanSource));
+
+    if (!args.parentOptionId) {
+      for (const host of this.deps.dsh.authorizedHosts(session)) {
+        allItems.push({ kind: "host", optionId: host.hostId, label: host.displayAlias ?? host.displayName, revision, expiresAt });
+      }
+    } else if (!args.parentOptionId.includes("::")) {
+      const hostId = args.parentOptionId;
+      const host = this.deps.dsh.authorizedHosts(session).find(h => h.hostId === hostId);
+      if (!host) throw new BotError("permission/denied");
+      const res = await this.deps.dsh.read(session, { action: "list_workspaces", hostId }, signal) as { workspaces: { workspaceId: string; title: string }[] };
+      for (const ws of res.workspaces) {
+        allItems.push({ kind: "workspace", optionId: `${hostId}::${ws.workspaceId}`, label: ws.title, revision, expiresAt });
+      }
+    } else {
+      const [hostId, workspaceId] = args.parentOptionId.split("::");
+      if (!hostId || !workspaceId) throw new BotError("protocol/args-invalid");
+      const host = this.deps.dsh.authorizedHosts(session).find(h => h.hostId === hostId);
+      if (!host) throw new BotError("permission/denied");
+      const wsRes = await this.deps.dsh.read(session, { action: "list_workspaces", hostId }, signal) as { workspaces: { workspaceId: string; title: string }[] };
+      const ws = wsRes.workspaces.find(w => w.workspaceId === workspaceId);
+      if (!ws) throw new BotError("dsh/target-changed");
+      const sessRes = await this.deps.dsh.read(session, { action: "list_sessions", hostId, workspaceId }, signal) as { sessions: { sessionId: string; title: string }[] };
+      const hostName = host.displayAlias ?? host.displayName;
+      const pushTarget = (route: BotDispatchRoute, mode: "create" | "continue", sessionId?: string, sessionName?: string) => {
+        const ref = `t_${sha256(`${hostId}:${workspaceId}:${route}:${mode}:${sessionId ?? ""}`).slice(0, 20)}`;
+        const target: DispatchTarget = mode === "continue"
+          ? { hostId, workspaceId, route, mode: "continue", sessionId: sessionId! }
+          : { hostId, workspaceId, route, mode: "create" };
+        this.#targetMeta.set(ref, { target, hostName, workspaceName: ws.title, ...(sessionName ? { sessionName } : {}) });
+        allItems.push({
+          kind: "target",
+          targetRef: ref,
+          mode,
+          route,
+          ...(sessionId ? { sessionId } : {}),
+          label: mode === "create"
+            ? `${ws.title} · 新建${route === "personal" ? "（个人队列）" : ""}`
+            : `${sessionName ?? sessionId} · 续发${route === "personal" ? "（个人队列）" : ""}`,
+          revision,
+          expiresAt,
+        });
+      };
+      pushTarget("ordinary", "create");
+      if (allowPersonalRoute) pushTarget("personal", "create");
+      for (const s of sessRes.sessions) {
+        pushTarget("ordinary", "continue", s.sessionId, s.title);
+        if (allowPersonalRoute) pushTarget("personal", "continue", s.sessionId, s.title);
+      }
+    }
+
+    const slice = allItems.slice(offset, offset + limit);
+    const nextCursor = offset + slice.length < allItems.length ? `opt_${offset + slice.length}` : undefined;
+    const page: DispatchOptionPage = { items: slice, revision, ...(nextCursor ? { nextCursor } : {}) };
+    this.deps.ledger.dispatchConfig.saveOptionPage(owner, `${refKey}:${args.parentOptionId ?? ""}`, revision, policyRevision, page, expiresAt);
+    return { schemaVersion: 1, ...page };
+  }
+
+  private resolveTargetRef(owner: DispatchOwner, refKey: string, optionsRevision: number, policyRevision: number, targetRef: string, now: number): StoredTargetChoice {
+    const meta = this.#targetMeta.get(targetRef);
+    if (!meta) throw new BotError("dsh/target-changed", "unknown targetRef");
+    // Validate against persisted option page bound to current policyRevision & expiry.
+    const parentKey = `${refKey}:${meta.target.hostId}::${meta.target.workspaceId}`;
+    const found = this.deps.ledger.dispatchConfig.findOptionRef(owner, parentKey, optionsRevision, policyRevision, targetRef, now);
+    if (!found) throw new BotError("dsh/target-changed", "target option expired or policy changed");
+    return meta;
+  }
+
+  private async handlePrepare(
+    session: BotAuthenticatedSession,
+    owner: DispatchOwner,
+    args: BotPrivateTopic & { operationId: string; originRef: string; originRevision: number; targetRef?: string; optionsRevision?: number },
+    policyRevision: number,
+    policyExpiresAt: number,
+    now: number,
+    signal: AbortSignal,
+  ) {
+    const topic = makeTopic(args);
+    const origin = this.deps.ledger.dispatchConfig.getOrigin(owner, args.originRef);
+    if (!origin || dispatchTopicKey(origin.topic) !== dispatchTopicKey(topic)) throw new BotError("confirm/not-found");
+    if (origin.expiresAt <= now) throw new BotError("confirm/expired");
+    if (origin.previewId) {
+      const existing = this.deps.ledger.dispatchConfig.getPreview(owner, origin.previewId);
+      if (existing) return { schemaVersion: 1, kind: "preview" as const, preview: existing.preview };
+    }
+    if (origin.revision !== args.originRevision) throw new BotError("private/stale");
+
+    let resolved: StoredTargetChoice | undefined;
+    if (args.targetRef) {
+      if (!args.optionsRevision) throw new BotError("protocol/args-invalid");
+      resolved = this.resolveTargetRef(owner, `origin:${origin.originRef}`, args.optionsRevision, policyRevision, args.targetRef, now);
+    } else if (origin.kind === "pending" && origin.pendingConfirmId) {
+      const info = this.deps.readPendingDispatch?.(session, topic.threadId, origin.pendingConfirmId);
+      if (!info) throw new BotError("confirm/expired");
+      resolved = { target: info.target, hostName: info.hostName, workspaceName: info.workspaceName, ...(info.sessionName ? { sessionName: info.sessionName } : {}) };
+    } else if (origin.kind === "recheck" && origin.recheckDispatchId && origin.recheckAttemptId) {
+      const prior = this.deps.ledger.dispatchConfig.getIntentByIds(owner, origin.recheckDispatchId, origin.recheckAttemptId);
+      if (!prior || !prior.boundSessionId) throw new BotError("dsh/target-changed");
+      resolved = {
+        target: { hostId: prior.target.hostId, workspaceId: prior.target.workspaceId, route: prior.route, mode: "continue", sessionId: prior.boundSessionId },
+        hostName: prior.hostName,
+        workspaceName: prior.workspaceName,
+        ...(prior.sessionName ? { sessionName: prior.sessionName } : {}),
+      };
+    }
+
+    if (!resolved) {
+      const page = await this.handleOptions(session, owner, { ...topic, originRef: origin.originRef }, policyRevision, policyExpiresAt, now, signal);
+      return { schemaVersion: 1, kind: "select" as const, originRef: origin.originRef, originRevision: origin.revision, page: { items: page.items, revision: page.revision, ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}) } };
+    }
+
+    if (resolved.target.route === "personal") {
+      if (!origin.humanSource) throw new BotError("permission/denied", "personal queue requires verified human source");
+      if (!isPersonalOwner(this.deps.admission, session)) throw new BotError("permission/denied");
+    }
+
+    const { catalog, policyRevision: catPolicyRev, grantEpoch, switchRevision } = await this.deps.dsh.configCatalog(session, {
+      schemaVersion: 1,
+      target: resolved.target,
+    }, signal);
+    const defaults = defaultChoiceFromCatalog(catalog);
+    const previewId = newDispatchOpaqueId("pv");
+    const confirmId = newDispatchOpaqueId("cfm");
+    const expiresAt = Math.min(origin.expiresAt, catalog.expiresAt, session.leaseExpiresAt, policyExpiresAt);
+    const executeBy = resolved.target.route === "personal" ? (origin.executeBy ?? now + PERSONAL_EXECUTE_TTL_MS) : undefined;
+    const partialPreview: DispatchPreview = {
+      previewId,
+      originRef: origin.originRef,
+      source: origin.source,
+      confirmId,
+      target: resolved.target,
+      hostName: resolved.hostName,
+      workspaceName: resolved.workspaceName,
+      ...(resolved.sessionName ? { sessionName: resolved.sessionName } : {}),
+      instruction: origin.instruction,
+      instructionDigest: origin.instructionDigest,
+      catalog,
+      ...(defaults.pick ? { pick: defaults.pick } : {}),
+      ...(defaults.choice ? { choice: defaults.choice } : {}),
+      scope: "session",
+      revision: 1,
+      bindingDigest: "",
+      expiresAt,
+      ready: defaults.ready && !catalog.busy,
+      ...(resolved.target.route === "personal" && origin.humanSource ? { humanSource: origin.humanSource } : {}),
+      ...(executeBy !== undefined ? { executeBy } : {}),
+      ...(defaults.reasonCode ? { reasonCode: defaults.reasonCode } : catalog.busy ? { reasonCode: "session_busy" } : {}),
+      ...(origin.needsSecondCheck || resolved.target.route === "personal" ? { needsSecondCheck: true } : {}),
+    };
+    const bindingDigest = computeBinding(partialPreview, owner, topic.threadId, {
+      policyRevision: catPolicyRev, grantEpoch, switchRevision,
+    });
+    const entry: StoredPreview = {
+      preview: { ...partialPreview, bindingDigest },
+      owner: dispatchOwnerKey(owner),
+      topic,
+      grantEpoch,
+      policyRevision: catPolicyRev,
+      switchRevision,
+      state: "pending",
+      createdAt: now,
+      updatedAt: now,
+    };
+    const saved = this.deps.ledger.dispatchConfig.savePreview(owner, args.operationId, sha256(platformCanonicalJson(args)), entry, now);
+    return { schemaVersion: 1, kind: "preview" as const, preview: saved.preview };
+  }
+
+  private handlePreview(owner: DispatchOwner, args: BotPrivateTopic & { previewId: string }, now: number) {
+    const entry = this.deps.ledger.dispatchConfig.getPreview(owner, args.previewId);
+    if (!entry || dispatchTopicKey(entry.topic) !== dispatchTopicKey(makeTopic(args))) throw new BotError("confirm/not-found");
+    const expired = entry.state === "expired" || entry.preview.expiresAt <= now;
+    return { schemaVersion: 1, preview: entry.preview, ...(expired ? { expired: true as const } : {}) };
+  }
+
+  private async handleModels(
+    session: BotAuthenticatedSession,
+    owner: DispatchOwner,
+    args: BotPrivateTopic & { previewId: string; expectedRevision: number; catalogRevision: string; cursor?: string; limit?: number },
+    now: number,
+    signal: AbortSignal,
+  ) {
+    const entry = this.deps.ledger.dispatchConfig.getPreview(owner, args.previewId);
+    if (!entry || dispatchTopicKey(entry.topic) !== dispatchTopicKey(makeTopic(args))) throw new BotError("confirm/not-found");
+    if (entry.preview.expiresAt <= now) throw new BotError("confirm/expired");
+    if (entry.preview.revision !== args.expectedRevision || entry.preview.catalog.catalogRevision !== args.catalogRevision) {
+      throw new BotError("private/stale");
+    }
+    const { catalog } = await this.deps.dsh.configCatalog(session, {
+      schemaVersion: 1,
+      target: entry.preview.target,
+      ...(args.cursor ? { cursor: args.cursor } : {}),
+      ...(args.limit ? { limit: args.limit } : {}),
+    }, signal, entry.grantEpoch, entry.switchRevision);
+    return { schemaVersion: 1, catalog };
+  }
+
+  private async handleRevise(
+    session: BotAuthenticatedSession,
+    owner: DispatchOwner,
+    args: BotPrivateTopic & { previewId: string; operationId: string; expectedRevision: number; targetRef?: string; optionsRevision?: number; pick?: { provider: string; model: string; choice?: DispatchModelChoice } },
+    policyRevision: number,
+    now: number,
+    signal: AbortSignal,
+  ) {
+    const topic = makeTopic(args);
+    const current = this.deps.ledger.dispatchConfig.getPreview(owner, args.previewId);
+    if (!current || dispatchTopicKey(current.topic) !== dispatchTopicKey(topic)) throw new BotError("confirm/not-found");
+    if (current.preview.expiresAt <= now) throw new BotError("confirm/expired");
+    if (current.preview.revision !== args.expectedRevision) throw new BotError("private/stale");
+
+    if (args.targetRef) {
+      if (!args.optionsRevision) throw new BotError("protocol/args-invalid");
+      const resolved = this.resolveTargetRef(owner, `preview:${args.previewId}`, args.optionsRevision, policyRevision, args.targetRef, now);
+      const origin = this.deps.ledger.dispatchConfig.getOrigin(owner, current.preview.originRef);
+      let nextExecuteBy: number | undefined;
+      if (resolved.target.route === "personal") {
+        if (!isPersonalOwner(this.deps.admission, session)) throw new BotError("permission/denied");
+        if (!origin?.humanSource) throw new BotError("permission/denied", "personal queue requires verified human source");
+        if (!this.#verifyLiveUserSource(session, origin.humanSource)) {
+          throw new BotError("private/stale", "origin message withdrawn or changed");
+        }
+        const computed = Math.min(current.preview.executeBy ?? Infinity, origin.executeBy ?? Infinity, now + PERSONAL_EXECUTE_TTL_MS);
+        if (!Number.isFinite(computed) || computed <= now) throw new BotError("confirm/expired");
+        nextExecuteBy = computed;
+      }
+      const { catalog, policyRevision: catPolicyRev, grantEpoch, switchRevision } = await this.deps.dsh.configCatalog(session, {
+        schemaVersion: 1,
+        target: resolved.target,
+      }, signal);
+      const defaults = defaultChoiceFromCatalog(catalog);
+      const saved = this.deps.ledger.dispatchConfig.revisePreview(owner, topic, args.previewId, args.operationId, sha256(platformCanonicalJson(args)), args.expectedRevision, now, entry => {
+        const {
+          sessionName: _prevSessionName,
+          pick: _prevPick,
+          choice: _prevChoice,
+          reasonCode: _prevReason,
+          humanSource: _prevHuman,
+          executeBy: _prevExecBy,
+          needsSecondCheck: _prevSecond,
+          ...basePreview
+        } = entry.preview;
+        const resolvedReason = defaults.reasonCode ?? (catalog.busy ? "session_busy" : undefined);
+        const routeFields = resolved.target.route === "personal"
+          ? {
+            humanSource: origin!.humanSource!,
+            executeBy: Math.min(entry.preview.executeBy ?? Infinity, origin?.executeBy ?? Infinity, nextExecuteBy ?? Infinity),
+            needsSecondCheck: true,
+          }
+          : origin?.needsSecondCheck
+            ? { needsSecondCheck: true }
+            : {};
+        const nextPreview: DispatchPreview = {
+          ...basePreview,
+          target: resolved.target,
+          hostName: resolved.hostName,
+          workspaceName: resolved.workspaceName,
+          ...(resolved.sessionName ? { sessionName: resolved.sessionName } : {}),
+          catalog,
+          ...(defaults.pick ? { pick: defaults.pick } : {}),
+          ...(defaults.choice ? { choice: defaults.choice } : {}),
+          ready: defaults.ready && !catalog.busy,
+          ...(resolvedReason ? { reasonCode: resolvedReason } : {}),
+          // NEVER extend expiresAt or executeBy!
+          expiresAt: Math.min(entry.preview.expiresAt, catalog.expiresAt),
+          ...routeFields,
+        };
+        const bindingDigest = computeBinding(nextPreview, owner, topic.threadId, { policyRevision: catPolicyRev, grantEpoch, switchRevision });
+        const candidate: DispatchPreview = { ...nextPreview, bindingDigest };
+        if (!parseBotDispatchConfigResult("bot/dispatch/revise", { schemaVersion: 1, preview: candidate })) {
+          throw new BotError("internal/error", "invalid revised preview");
+        }
+        return { ...entry, preview: candidate, grantEpoch, policyRevision: catPolicyRev, switchRevision };
+      });
+      return { schemaVersion: 1, preview: saved.preview };
+    }
+
+    if (!args.pick) throw new BotError("protocol/args-invalid");
+    let catalogForPick = current.preview.catalog;
+    const alreadyLoaded = catalogForPick.models.some(m => m.provider === args.pick!.provider && m.model === args.pick!.model);
+    if (!alreadyLoaded && catalogForPick.nextCursor) {
+      const merged = [...catalogForPick.models];
+      const seen = new Set(merged.map(m => `${m.provider}\0${m.model}`));
+      let cursor: string | undefined = catalogForPick.nextCursor;
+      for (let pageNo = 0; cursor && pageNo < 20; pageNo++) {
+        const { catalog: nextPage } = await this.deps.dsh.configCatalog(session, {
+          schemaVersion: 1,
+          target: current.preview.target,
+          cursor,
+        }, signal, current.grantEpoch, current.switchRevision);
+        if (nextPage.catalogRevision !== current.preview.catalog.catalogRevision) {
+          throw new BotError("dsh/target-changed", "model catalog changed");
+        }
+        for (const m of nextPage.models) {
+          const k = `${m.provider}\0${m.model}`;
+          if (!seen.has(k)) { seen.add(k); merged.push(m); }
+        }
+        if (seen.has(`${args.pick.provider}\0${args.pick.model}`)) break;
+        cursor = nextPage.nextCursor;
+      }
+      catalogForPick = { ...catalogForPick, models: merged };
+    }
+    const picked = validateModelPick(catalogForPick, args.pick);
+    const saved = this.deps.ledger.dispatchConfig.revisePreview(owner, topic, args.previewId, args.operationId, sha256(platformCanonicalJson(args)), args.expectedRevision, now, entry => {
+      const nextPreview: DispatchPreview = {
+        ...entry.preview,
+        pick: picked.pick,
+        choice: picked.choice,
+        ready: picked.ready && !entry.preview.catalog.busy,
+        reasonCode: picked.reasonCode ?? (entry.preview.catalog.busy ? "session_busy" : undefined),
+      };
+      if (!nextPreview.choice) delete (nextPreview as { choice?: unknown }).choice;
+      if (!nextPreview.reasonCode) delete (nextPreview as { reasonCode?: string }).reasonCode;
+      const bindingDigest = computeBinding(nextPreview, owner, topic.threadId, {
+        policyRevision: entry.policyRevision, grantEpoch: entry.grantEpoch, switchRevision: entry.switchRevision,
+      });
+      return { ...entry, preview: { ...nextPreview, bindingDigest } };
+    });
+    return { schemaVersion: 1, preview: saved.preview };
+  }
+
+  private async handleConfirm(
+    session: BotAuthenticatedSession,
+    owner: DispatchOwner,
+    args: BotPrivateTopic & { previewId: string; confirmId: string; operationId: string; expectedRevision: number; bindingDigest: string; choice: DispatchModelChoice; scope: "session"; secondCheckConfirmed?: true },
+    policyRevision: number,
+    now: number,
+    signal: AbortSignal,
+  ) {
+    const topic = makeTopic(args);
+    const entry = this.deps.ledger.dispatchConfig.getPreview(owner, args.previewId);
+    if (!entry) throw new BotError("confirm/not-found");
+    if (entry.policyRevision !== policyRevision) throw new BotError("dsh/target-changed", "policy changed since preview");
+    const host = this.deps.dsh.authorizedHosts(session).find(h => h.hostId === entry.preview.target.hostId);
+    if (!host || host.grantEpoch !== entry.grantEpoch) throw new BotError("permission/denied");
+    if (this.deps.dsh.switchRevision(session).revision !== entry.switchRevision) throw new BotError("dsh/target-changed");
+    const preOrigin = this.deps.ledger.dispatchConfig.getOrigin(owner, entry.preview.originRef);
+    const liveHumanSource = entry.preview.humanSource ?? preOrigin?.humanSource;
+    if (!this.#verifyLiveUserSource(session, liveHumanSource)) {
+      throw new BotError("private/stale", "origin message withdrawn or changed");
+    }
+
+    const { intent, origin, replayed } = this.deps.ledger.dispatchConfig.confirmAtomic({
+      owner,
+      topic,
+      previewId: args.previewId,
+      confirmId: args.confirmId,
+      operationId: args.operationId,
+      argsDigest: sha256(platformCanonicalJson(args)),
+      expectedRevision: args.expectedRevision,
+      bindingDigest: args.bindingDigest,
+      choice: args.choice,
+      secondCheckConfirmed: args.secondCheckConfirmed,
+      now,
+      title: summarizeTitle(entry.preview.instruction),
+      extraCheck: orig => {
+        if (entry.preview.target.route === "personal" && !isPersonalOwner(this.deps.admission, session)) {
+          throw new BotError("permission/denied");
+        }
+        if (entry.preview.target.route === "ordinary" && entry.preview.target.mode === "continue"
+          && this.deps.ledger.personal.hasQueuedOrActive(session, entry.preview.target.hostId, entry.preview.target.sessionId)) {
+          throw new BotError("turn/busy", "personal queue holds pending work for this session");
+        }
+        if (orig.kind === "pending" && orig.pendingConfirmId) {
+          if (this.deps.readPendingDispatch && !this.deps.readPendingDispatch(session, topic.threadId, orig.pendingConfirmId)) {
+            throw new BotError("confirm/already-consumed");
+          }
+          this.deps.settlePendingDispatch?.(orig.pendingConfirmId, "claimed", now);
+        }
+      },
+    });
+
+    const canOpenWorkbench = session.context.dshDispatch === true && this.deps.dsh.usable(session);
+    if (replayed) {
+      return {
+        schemaVersion: 1,
+        operationId: args.operationId,
+        dispatchId: intent.dispatchId,
+        attemptId: intent.attemptId,
+        task: this.deps.ledger.dispatchConfig.toWireTask(intent, canOpenWorkbench),
+      };
+    }
+
+    const bound = {
+      dispatchId: intent.dispatchId,
+      attemptId: intent.attemptId,
+      sendRequestId: intent.sendRequestId,
+      target: intent.target,
+      choice: intent.requested,
+      catalogRevision: intent.catalogRevision,
+      configRevision: intent.configRevision,
+      instructionDigest: intent.instructionDigest,
+      bindingDigest: intent.bindingDigest,
+      executeBy: intent.executeBy,
+      originRevision: intent.originRevision,
+      sourceRevision: intent.sourceRevision,
+    };
+
+    if (intent.target.route === "personal") {
+      await this.executeConfirmedPersonal(session, owner, intent, origin, entry.preview.instruction, bound, signal);
+    } else {
+      await this.executeConfirmedOrdinary(session, owner, intent, origin, entry.preview.instruction, bound, signal);
+    }
+
+    const latest = this.deps.ledger.dispatchConfig.getIntentByDispatch(owner, intent.dispatchId) ?? intent;
+    return {
+      schemaVersion: 1,
+      operationId: args.operationId,
+      dispatchId: latest.dispatchId,
+      attemptId: latest.attemptId,
+      task: this.deps.ledger.dispatchConfig.toWireTask(latest, canOpenWorkbench),
+    };
+  }
+
+  private async executeConfirmedOrdinary(
+    session: BotAuthenticatedSession,
+    owner: DispatchOwner,
+    intent: StoredIntent,
+    origin: StoredOrigin,
+    text: string,
+    bound: { dispatchId: string; attemptId: string; sendRequestId: string; target: DispatchTarget; choice: DispatchModelChoice; catalogRevision: string; configRevision: string; instructionDigest: string; bindingDigest: string; executeBy: number; originRevision: number; sourceRevision: number },
+    signal: AbortSignal,
+  ): Promise<void> {
+    let sessionId = intent.boundSessionId;
+    let boundConfigRevision = intent.boundConfigRevision;
+    try {
+      if (intent.target.mode === "create" && !sessionId) {
+        this.deps.ledger.dispatchConfig.updateIntentPhase(owner, intent.dispatchId, { delivery: "creating", result: "pending" }, this.#now());
+        const opened = await this.deps.dsh.configOpen(session, { schemaVersion: 1, bound }, signal);
+        sessionId = opened.sessionId;
+        boundConfigRevision = opened.boundConfigRevision;
+        this.deps.ledger.dispatchConfig.bindSessionAtomic(owner, intent.dispatchId, sessionId, boundConfigRevision, this.#now());
+      }
+      if (!sessionId) throw new BotError("dsh/result-unknown");
+      this.deps.ledger.dispatchConfig.updateIntentPhase(owner, intent.dispatchId, { delivery: "configuring", result: "pending" }, this.#now());
+      const sent = await this.deps.dsh.configSend(session, {
+        schemaVersion: 1,
+        bound,
+        sessionId,
+        text,
+        ...(boundConfigRevision ? { boundConfigRevision } : {}),
+      }, signal);
+      this.deps.ledger.dispatchConfig.updateIntentPhase(owner, intent.dispatchId, {
+        delivery: "accepted",
+        result: "running",
+        applied: sent.applied,
+        freshness: "current",
+      }, this.#now());
+      this.#recordTimelineAttempt(session, this.deps.ledger.dispatchConfig.getIntentByDispatch(owner, intent.dispatchId) ?? intent, sessionId);
+      if (origin.pendingConfirmId) this.deps.settlePendingDispatch?.(origin.pendingConfirmId, "settled", this.#now());
+    } catch (error) {
+      const code = error instanceof BotError ? error.code : "dsh/result-unknown";
+      const explicitPreSendFail = code === "dsh/target-changed" || code === "permission/denied" || code === "dispatch/config-mismatch";
+      if (explicitPreSendFail && !sessionId) {
+        this.deps.ledger.dispatchConfig.updateIntentPhase(owner, intent.dispatchId, {
+          delivery: "denied", result: "not_sent", reasonCode: code.replace("/", "_"),
+        }, this.#now());
+      } else if (explicitPreSendFail && sessionId) {
+        this.deps.ledger.dispatchConfig.updateIntentPhase(owner, intent.dispatchId, {
+          delivery: "configured", result: "not_sent", reasonCode: code.replace("/", "_"),
+        }, this.#now());
+      } else {
+        // Keep persistent occupancy locked; NEVER auto-resend or open another session.
+        this.deps.ledger.dispatchConfig.updateIntentPhase(owner, intent.dispatchId, {
+          delivery: "unknown", result: "unknown", freshness: "stale", reasonCode: "result_unknown",
+        }, this.#now());
+      }
+      if (origin.pendingConfirmId) this.deps.settlePendingDispatch?.(origin.pendingConfirmId, "unknown", this.#now());
+    }
+  }
+
+  private async executeConfirmedPersonal(
+    session: BotAuthenticatedSession,
+    owner: DispatchOwner,
+    intent: StoredIntent,
+    origin: StoredOrigin,
+    text: string,
+    bound: { dispatchId: string; attemptId: string; sendRequestId: string; target: DispatchTarget; choice: DispatchModelChoice; catalogRevision: string; configRevision: string; instructionDigest: string; bindingDigest: string; executeBy: number; originRevision: number; sourceRevision: number },
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (!intent.humanSource) throw new BotError("permission/denied");
+    const binding: PersonalDispatchBinding = {
+      dispatchId: intent.dispatchId,
+      attemptId: intent.attemptId,
+      sendRequestId: intent.sendRequestId,
+      humanSource: intent.humanSource,
+      requestedChoice: intent.requested,
+      catalogRevision: intent.catalogRevision,
+      configRevision: intent.configRevision,
+      ...(intent.boundConfigRevision ? { boundConfigRevision: intent.boundConfigRevision } : {}),
+      bindingDigest: intent.bindingDigest,
+      executeBy: intent.executeBy,
+      originRevision: intent.originRevision,
+      sourceRevision: intent.sourceRevision,
+    };
+
+    try {
+      if (!this.#verifyLiveUserSource(session, intent.humanSource)) {
+        this.deps.ledger.dispatchConfig.updateIntentPhase(owner, intent.dispatchId, {
+          delivery: "denied", result: "not_sent", reasonCode: "source_invalid",
+        }, this.#now());
+        return;
+      }
+      if (origin.kind === "recheck" && origin.replaceItemId && intent.boundSessionId) {
+        // Recheck rebinds the exact existing waiting/paused item without opening a session or duplicate enqueue.
+        const rebound = this.deps.ledger.personal.rebindItem(
+          session, intent.target.hostId, intent.boundSessionId, origin.replaceItemId, origin.recheckQueueRevision, binding, this.#now(),
+        );
+        this.deps.ledger.dispatchConfig.updateIntentPhase(owner, intent.dispatchId, {
+          delivery: "queued", result: "pending", queueItemId: rebound.itemId, queueRevision: rebound.queueRevision,
+        }, this.#now());
+        return;
+      }
+      if (origin.replaceItemId && origin.replaceQueueRevision !== undefined && intent.boundSessionId) {
+        const replaced = this.deps.ledger.personal.replaceBoundItem(
+          session, intent.target.hostId, intent.boundSessionId, origin.replaceItemId, origin.replaceQueueRevision, text, binding, this.#now(),
+        );
+        this.deps.ledger.dispatchConfig.updateIntentPhase(owner, intent.dispatchId, {
+          delivery: "queued", result: "pending", queueItemId: replaced.itemId, queueRevision: replaced.queueRevision,
+        }, this.#now());
+        return;
+      }
+
+      let sessionId = intent.boundSessionId;
+      if (intent.target.mode === "create" && !sessionId) {
+        const dest = sha256(platformCanonicalJson([intent.target.hostId, intent.target.workspaceId, intent.dispatchId]));
+        this.deps.ledger.personalOpen.reserve(session.accountId, session.botId, intent.originRef, dest);
+        this.deps.ledger.dispatchConfig.updateIntentPhase(owner, intent.dispatchId, { delivery: "creating", result: "pending" }, this.#now());
+        const opened = await this.deps.dsh.configOpen(session, { schemaVersion: 1, bound }, signal);
+        sessionId = opened.sessionId;
+        binding.boundConfigRevision = opened.boundConfigRevision;
+        this.deps.ledger.dispatchConfig.bindSessionAtomic(owner, intent.dispatchId, sessionId, opened.boundConfigRevision, this.#now());
+        this.deps.ledger.personalOpen.bind(session.accountId, session.botId, intent.originRef, dest, sessionId);
+      }
+      if (!sessionId) throw new BotError("dsh/result-unknown");
+      // Round 3 Issue 2: re-check authentic user source after async session creation, immediately before enqueue.
+      if (!this.#verifyLiveUserSource(session, intent.humanSource)) {
+        this.deps.ledger.dispatchConfig.updateIntentPhase(owner, intent.dispatchId, {
+          delivery: "denied", result: "not_sent", reasonCode: "source_invalid",
+        }, this.#now());
+        return;
+      }
+      const itemId = `pq_${sha256(intent.dispatchId).slice(0, 20)}`;
+      const enqueued = this.deps.ledger.personal.enqueueBound(session, intent.target.hostId, sessionId, itemId, text, binding, this.#now());
+      this.deps.ledger.dispatchConfig.updateIntentPhase(owner, intent.dispatchId, {
+        delivery: "queued", result: "pending", queueItemId: enqueued.itemId, queueRevision: enqueued.queueRevision,
+      }, this.#now());
+    } catch (error) {
+      const code = error instanceof BotError ? error.code : "dsh/result-unknown";
+      if (code === "dsh/target-changed" || code === "confirm/expired" || code === "permission/denied") {
+        this.deps.ledger.dispatchConfig.updateIntentPhase(owner, intent.dispatchId, {
+          delivery: "denied", result: "not_sent", reasonCode: code.replace("/", "_"),
+        }, this.#now());
+      } else {
+        this.deps.ledger.dispatchConfig.updateIntentPhase(owner, intent.dispatchId, {
+          delivery: "unknown", result: "unknown", freshness: "stale", reasonCode: "enqueue_unknown",
+        }, this.#now());
+      }
+    }
+  }
+
+  private handleDismiss(
+    owner: DispatchOwner,
+    args: BotPrivateTopic & { operationId: string; expectedRevision: number; previewId?: string; originRef?: string },
+    now: number,
+  ) {
+    const out = this.deps.ledger.dispatchConfig.dismissAtomic({
+      owner,
+      topic: makeTopic(args),
+      operationId: args.operationId,
+      argsDigest: sha256(platformCanonicalJson(args)),
+      expectedRevision: args.expectedRevision,
+      previewId: args.previewId,
+      originRef: args.originRef,
+      now,
+      onCancelled: origin => {
+        if (origin.pendingConfirmId) this.deps.settlePendingDispatch?.(origin.pendingConfirmId, "denied", now);
+      },
+    });
+    return { schemaVersion: 1, ...out };
+  }
+
+  private async handleInspect(
+    session: BotAuthenticatedSession,
+    owner: DispatchOwner,
+    args: BotPrivateTopic & { dispatchId: string; attemptId: string },
+    now: number,
+    signal: AbortSignal,
+  ) {
+    const intent = this.deps.ledger.dispatchConfig.getIntentByIds(owner, args.dispatchId, args.attemptId);
+    if (!intent || dispatchTopicKey(intent.topic) !== dispatchTopicKey(makeTopic(args))) {
+      throw new BotError("confirm/not-found");
+    }
+    const canOpenWorkbench = session.context.dshDispatch === true && this.deps.dsh.usable(session);
+    if (!this.deps.dsh.supportsDispatchConfig) {
+      return { schemaVersion: 1, task: this.deps.ledger.dispatchConfig.toWireTask(intent, canOpenWorkbench) };
+    }
+    try {
+      const reply = await this.deps.dsh.configInspect(session, intent.target.hostId, intent.route, {
+        schemaVersion: 1,
+        dispatchId: intent.dispatchId,
+        attemptId: intent.attemptId,
+        sendRequestId: intent.sendRequestId,
+        ...(intent.boundSessionId ? { sessionId: intent.boundSessionId } : {}),
+      }, signal, intent.route === "personal");
+
+      const files: StoredFileCoord[] = (reply.files ?? []).map(f => ({
+        ref: makeFileRef(intent.attemptId, f.seq, f.index),
+        name: f.name,
+        hostId: intent.target.hostId,
+        sessionId: reply.sessionId ?? intent.boundSessionId ?? "",
+        seq: f.seq,
+        index: f.index,
+      })).filter(f => f.sessionId.length > 0);
+
+      const evidenceRef = reply.runId && reply.verification === "matched" && reply.actual?.length
+        ? `ev_${sha256(`${intent.attemptId}:${reply.runId}:${reply.actual[0]!.headerSeq}`).slice(0, 16)}`
+        : intent.evidenceRef;
+
+      const nextResult = reply.executionEnded
+        ? (reply.turnOutcome === "failed" ? "failed"
+          : reply.turnOutcome === "cancelled" ? "cancelled"
+          : reply.turnOutcome === "interrupted" ? "interrupted"
+          : reply.turnOutcome === "completed" && reply.delivery === "accepted" && reply.verification === "matched" && reply.runId && evidenceRef ? "succeeded"
+          : "turn_end")
+        : reply.delivery === "accepted" ? (reply.sessionBusy ? "running" : intent.result)
+        : reply.delivery === "unknown" ? "unknown"
+        : intent.result;
+
+      const reasonCode = reply.reasonCode
+        ?? (nextResult === "failed" ? "turn_failed"
+          : nextResult === "cancelled" ? "turn_cancelled"
+          : nextResult === "interrupted" ? "turn_interrupted"
+          : undefined);
+
+      const updated = this.deps.ledger.dispatchConfig.updateIntentPhase(owner, intent.dispatchId, {
+        delivery: reply.delivery,
+        result: nextResult,
+        ...(reply.sessionId && !intent.boundSessionId ? { boundSessionId: reply.sessionId } : {}),
+        ...(reply.boundConfigRevision && !intent.boundConfigRevision ? { boundConfigRevision: reply.boundConfigRevision } : {}),
+        ...(reply.applied ? { applied: reply.applied } : {}),
+        ...(reply.actual ? { actual: reply.actual.slice(0, BOT_DISPATCH_ACTUAL_MAX_INLINE) } : {}),
+        ...(reply.actualTruncated !== undefined ? { actualTruncated: reply.actualTruncated } : {}),
+        verification: reply.verification,
+        ...(reply.runId ? { runId: reply.runId } : {}),
+        ...(evidenceRef ? { evidenceRef } : {}),
+        ...(reasonCode ? { reasonCode } : {}),
+        freshness: "current",
+        verifiedAt: Math.max(now, reply.observedAt),
+        ...(files.length ? { files } : {}),
+      }, now);
+      return { schemaVersion: 1, task: this.deps.ledger.dispatchConfig.toWireTask(updated, canOpenWorkbench) };
+    } catch {
+      const updated = this.deps.ledger.dispatchConfig.updateIntentPhase(owner, intent.dispatchId, {
+        freshness: "offline",
+      }, now);
+      return { schemaVersion: 1, task: this.deps.ledger.dispatchConfig.toWireTask(updated, canOpenWorkbench) };
+    }
+  }
+
+  private async handleCalls(
+    session: BotAuthenticatedSession,
+    owner: DispatchOwner,
+    args: BotPrivateTopic & { dispatchId: string; attemptId: string; expectedRevision: number; cursor?: string; limit?: number },
+    signal: AbortSignal,
+  ) {
+    const intent = this.deps.ledger.dispatchConfig.getIntentByIds(owner, args.dispatchId, args.attemptId);
+    if (!intent || dispatchTopicKey(intent.topic) !== dispatchTopicKey(makeTopic(args))) {
+      throw new BotError("confirm/not-found");
+    }
+    if (intent.revision !== args.expectedRevision) throw new BotError("private/stale");
+    const reply = await this.deps.dsh.configInspect(session, intent.target.hostId, intent.route, {
+      schemaVersion: 1,
+      dispatchId: intent.dispatchId,
+      attemptId: intent.attemptId,
+      sendRequestId: intent.sendRequestId,
+      ...(intent.boundSessionId ? { sessionId: intent.boundSessionId } : {}),
+      ...(args.cursor ? { cursor: args.cursor } : {}),
+      ...(args.limit ? { limit: args.limit } : {}),
+    }, signal, intent.route === "personal");
+    return {
+      schemaVersion: 1,
+      items: reply.actual ?? [],
+      ...(reply.nextCursor ? { nextCursor: reply.nextCursor } : {}),
+    };
+  }
+
+  private handlePersonalInspect(session: BotAuthenticatedSession, args: BotPrivateTopic & { hostId: string; sessionId: string }) {
+    if (!isPersonalOwner(this.deps.admission, session)) throw new BotError("permission/denied");
+    // Pure read-only: NEVER calls poll(), observe(), ack(), creates rows, or sends!
+    return this.deps.ledger.personal.inspect(session, args.hostId, args.sessionId);
+  }
+
+  private handleResolve(
+    session: BotAuthenticatedSession,
+    owner: DispatchOwner,
+    args: BotPrivateTopic & { ref: string; kind: "navigate" | "file" | "workbench"; dispatchId?: string; attemptId?: string },
+  ) {
+    const topic = makeTopic(args);
+    if (args.kind === "file") {
+      if (!args.dispatchId || !args.attemptId) throw new BotError("protocol/args-invalid");
+      const intent = this.deps.ledger.dispatchConfig.getIntentByIds(owner, args.dispatchId, args.attemptId);
+      if (!intent || dispatchTopicKey(intent.topic) !== dispatchTopicKey(topic)) throw new BotError("confirm/not-found");
+      if (!this.deps.dsh.canSee(session, intent.target.hostId)) throw new BotError("permission/denied");
+      const file = intent.files.find(f => f.ref === args.ref);
+      if (!file) throw new BotError("confirm/not-found");
+      return { schemaVersion: 1, kind: "file" as const, hostId: file.hostId, sessionId: file.sessionId, seq: file.seq, index: file.index, name: file.name };
+    }
+    if (args.kind === "workbench") {
+      const attemptId = args.ref.startsWith("wb_") ? args.ref.slice(3) : args.attemptId;
+      const tasks = this.deps.ledger.dispatchConfig.listTasksForTopic(owner, topic, 200);
+      const intent = tasks.find(t => t.attemptId === attemptId);
+      if (!intent || !intent.boundSessionId) throw new BotError("confirm/not-found");
+      if (!this.deps.dsh.canSee(session, intent.target.hostId)) throw new BotError("permission/denied");
+      return {
+        schemaVersion: 1, kind: "workbench" as const,
+        hostId: intent.target.hostId, hostName: intent.hostName, sessionId: intent.boundSessionId, workspaceName: intent.workspaceName,
+      };
+    }
+    // navigate
+    const tasks = this.deps.ledger.dispatchConfig.listTasksForTopic(owner, topic, 200);
+    if (tasks.some(t => t.dispatchId === args.ref || t.attemptId === args.ref)) {
+      return { schemaVersion: 1, kind: "navigate" as const, target: "task" as const, id: args.ref };
+    }
+    throw new BotError("confirm/not-found");
+  }
+}
+
+export { randomBytes };

@@ -10,6 +10,7 @@ import type { BotAccessRequirement } from "./engine/types.ts";
 import type { PrivateNotice, PrivateVisibility } from "./private-ledger.ts";
 import type { BotWssServerOptions } from "./transport.ts";
 import type { CoordService } from "./coord-service.ts";
+import type { DispatchConfigService } from "./dispatch-config-service.ts";
 import { actionRpc, type StartActionRead } from "./reply-action-service.ts";
 
 type Session = BotAuthenticatedSession;
@@ -21,6 +22,7 @@ interface Peer {
 }
 interface Hooks<P extends Peer> {
   coord?: () => CoordService | undefined;
+  dispatchConfig?: () => DispatchConfigService | undefined;
   peers: Iterable<P>;
   send: (peer: P, frame: BotPrivateChanged) => boolean | void;
   visible: (session: Session, owner: PrivateVisibility, turnId: string) => boolean;
@@ -149,7 +151,7 @@ export class PrivateService<P extends Peer> {
         scope, assertAccess, actor: appConnectorAccessForSession(admission, session),
         signal: AbortSignal.any([peer.closedSignal.signal, this.#stopping.signal]),
         approval: privateApprovalEnabled(session), connectionId: peer.id, subject: recipientKey(session),
-        coord: this.hooks.coord?.(), visible, startRead, now: this.#now, consumed: () => this.invalidate(scope),
+        coord: this.hooks.coord?.(), dispatchConfig: this.hooks.dispatchConfig?.(), visible, startRead, now: this.#now, consumed: () => this.invalidate(scope),
         withdrawn: revisions => this.invalidate(scope, false, revisions),
       });
       assertAccess();

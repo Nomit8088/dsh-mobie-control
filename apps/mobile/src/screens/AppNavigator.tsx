@@ -30,6 +30,7 @@ import { PlatformChatScreen } from "./PlatformChatScreen.tsx";
 import { PlatformCachedChatScreen, type SessionRecoveryStatus } from "./PlatformCachedChatScreen.tsx";
 import { PlatformHomeScreen } from "./PlatformHomeScreen.tsx";
 import { PlatformNasScreen } from "./PlatformNasScreen.tsx";
+import { DeliverablePreviewModal } from "../ui/codex/DeliverablePreview.tsx";
 import { BotChatScreen } from "./BotChatScreen.tsx";
 import { BotGroupChatScreen } from "./BotGroupChatScreen.tsx";
 import { BotGroupCreateScreen, BotGroupSettingsScreen } from "./BotGroupSettingsScreen.tsx";
@@ -974,6 +975,91 @@ export function AppNavigator() {
     }).finally(() => { if (receiptOpen.current === attempt) receiptOpen.current = null; });
   };
 
+  // CET-055: read a real deliverable by exact (hostId, sessionId, seq, index) over the existing
+  // `file/stat` + `file/read` flow while staying on the original BotChatScreen card.
+  const [dispatchFileModal, setDispatchFileModal] = useState<{
+    coord: { hostId: string; sessionId: string; seq: number; index: number; name: string };
+    loading: boolean;
+    error: string | null;
+    isCurrent: () => boolean;
+    isCallerCurrent: () => boolean;
+  } | null>(null);
+  const dispatchFileAttempt = useRef<object | null>(null);
+  const openDshFile = (
+    coord: { hostId: string; sessionId: string; seq: number; index: number; name: string },
+    isCallerCurrent: () => boolean,
+  ) => {
+    if (!platformAccount || !botStore || AppState.currentState !== "active" || route.name !== "bot_chat") return;
+    const activeBot = botStore.getSnapshot().active;
+    if (!activeBot?.context || activeBot.nodeId !== route.nodeId || activeBot.botId !== route.botId) return;
+    const { context, activeThreadId } = activeBot;
+    const registered = platformOverlay?.getApprovedRegistration();
+    const registrationId = platformOverlay?.getReadyRegistrationId();
+    const routesBefore = store.getState().routes;
+    const generation = platformAccount.currentGeneration();
+    const currentBot = () => store.getState().routes === routesBefore && routesBefore.at(-1) === route
+      && AppState.currentState === "active" && platformGenerationMatches(generation, platformAccount.currentGeneration())
+      && botStore.isCurrentDshConnection(context)
+      && botStore.getSnapshot().active?.activeThreadId === activeThreadId
+      && isCallerCurrent();
+    if (!currentBot()) return;
+    if (!business || !registrationId || registered?.registrationId !== registrationId) {
+      platformOverlay?.refresh({ recover: true });
+      Alert.alert("暂时无法读取文件", "请在账号页确认手机已获准接入，再重试打开交付文件。", [
+        { text: "关闭", style: "cancel" },
+        { text: "查看账号", onPress: () => { if (currentBot()) store.getState().navigate({ name: "platform_account" }); } },
+      ]);
+      return;
+    }
+    const attempt = {};
+    dispatchFileAttempt.current = attempt;
+    const isCurrent = () => dispatchFileAttempt.current === attempt && currentBot()
+      && platformOverlay?.getApprovedRegistration() === registered && platformOverlay.getReadyRegistrationId() === registrationId;
+    setDispatchFileModal({ coord, loading: true, error: null, isCurrent, isCallerCurrent });
+    void (async () => {
+      try {
+        const opened = await openBotDshReceipt(business, {
+          hostId: coord.hostId,
+          hostName: coord.hostId,
+          sessionId: coord.sessionId,
+          workspaceName: coord.name,
+        }, registrationId, isCurrent);
+        if (!isCurrent()) {
+          business.closeFile();
+          return;
+        }
+        if (opened !== "opened") {
+          setDispatchFileModal(prev => prev && dispatchFileAttempt.current === attempt
+            ? { ...prev, loading: false, error: opened === "stale" ? "会话状态已变化，请返回原卡重试" : "无法连接该电脑或访问会话" }
+            : prev);
+          return;
+        }
+        await business.readFile({ seq: coord.seq, index: coord.index }, "preview");
+        if (!isCurrent()) {
+          business.closeFile();
+          setDispatchFileModal(prev => dispatchFileAttempt.current === attempt ? null : prev);
+          return;
+        }
+        setDispatchFileModal(prev => prev && dispatchFileAttempt.current === attempt
+          ? { ...prev, loading: false, error: null }
+          : prev);
+      } catch (err) {
+        if (isCurrent()) {
+          setDispatchFileModal(prev => prev && dispatchFileAttempt.current === attempt
+            ? { ...prev, loading: false, error: err instanceof Error ? err.message : "读取交付文件失败" }
+            : prev);
+        }
+      }
+    })();
+  };
+  useEffect(() => {
+    if (dispatchFileModal && (route.name !== "bot_chat" || !dispatchFileModal.isCurrent())) {
+      dispatchFileAttempt.current = null;
+      business?.closeFile();
+      setDispatchFileModal(null);
+    }
+  }, [route.name, dispatchFileModal, business]);
+
   const page = route.name !== "home" ? route.name : homeVisible ? "home" : newSession ? "draft" : "session";
   const depth = route.name === "home" ? Number(!homeVisible) : routes.length - 1;
   return <View style={{ flex: 1, backgroundColor: colors.bg }}>
@@ -1045,7 +1131,35 @@ export function AppNavigator() {
       <View style={{ flex: 1, display: openingBot?.routes === routes && !locating ? "none" : "flex" }}>
         <BotChatScreen key={`${route.nodeId}:${route.botId}`} nodeId={route.nodeId} botId={route.botId} personalScope={route.personalScope}
           approvalNavigation={openingBot?.routes === routes && openingBot.sequence === locating?.sequence ? locating : undefined}
-          onOpenDshReceipt={openDshReceipt} />
+          onOpenDshReceipt={openDshReceipt}
+          onOpenDshFile={openDshFile} />
+        {dispatchFileModal && business && businessState && (() => {
+          const matchedSession = businessState.active?.hostId === dispatchFileModal.coord.hostId
+            && businessState.sessionId === dispatchFileModal.coord.sessionId;
+          const fileBytes = matchedSession ? businessState.fileBytes : null;
+          const textPreview = matchedSession ? businessState.preview : null;
+          return (
+            <DeliverablePreviewModal
+              visible
+              title={fileBytes?.name ?? textPreview?.name ?? dispatchFileModal.coord.name}
+              subtitle={fileBytes ? `${fileBytes.mode.toUpperCase()} · ${fileBytes.byteLength ?? fileBytes.bytes.byteLength} B` : "交付文件"}
+              file={fileBytes}
+              textPreview={textPreview}
+              loading={dispatchFileModal.loading && !dispatchFileModal.error}
+              error={dispatchFileModal.error ? { message: dispatchFileModal.error, retry: true } : null}
+              loadResources={matchedSession && businessState.caps.includes("file/resource") ? paths => business.readPreviewResources(paths) : undefined}
+              onRetry={() => {
+                const { coord, isCallerCurrent } = dispatchFileModal;
+                openDshFile(coord, isCallerCurrent);
+              }}
+              onClose={() => {
+                dispatchFileAttempt.current = null;
+                business.closeFile();
+                setDispatchFileModal(null);
+              }}
+            />
+          );
+        })()}
       </View>}
     {openingBot?.routes === routes && !locating && <View style={{ flex: 1, justifyContent: "center", alignItems: "center" }}>
       <Text accessibilityLiveRegion="polite" style={{ color: colors.text }}>等待连接并核对原话题…</Text>

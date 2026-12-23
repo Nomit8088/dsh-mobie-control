@@ -10,6 +10,6 @@ export declare const negated: RegExp;
 export declare const advice: RegExp;
 export declare const desktopSurface: RegExp;
 export declare function permitsDelegation(text: string): boolean;
-export declare function requestedRoute(text: string): "personal" | "default" | "manual" | "ordinary";
+export declare function requestedRoute(text: string): "personal" | "default" | "ordinary" | "manual";
 /** Only the user's current instruction can select a side effect. */
 export declare function turnIntent(text: string, discovery?: boolean): TurnIntent;

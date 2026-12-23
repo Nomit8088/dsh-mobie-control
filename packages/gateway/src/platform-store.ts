@@ -17,6 +17,7 @@ import { APP_EVENTS_SCHEMA, PUSH_SCHEMA, WEBHOOK_BOT_GROUP_COLUMNS, WEBHOOK_SCHE
 import { NAS_SCHEMA } from './platform-nas.ts';
 import {
   BOT_DSH_SCHEMA,
+  BOT_DSH_CONFIG_POLICY_SCHEMA,
   BOT_DSH_TABLES, BOT_TASK_VERSION,
   BOT_GROUP_PUSH_SCHEMA,
   BOT_GROUP_WEBHOOK_SCHEMA,
@@ -293,6 +294,8 @@ export class PlatformStore {
         if (!webhookColumns.has(name)) db.exec(`ALTER TABLE platform_push_webhooks ADD COLUMN ${name} ${type}`);
       }
       db.exec(BOT_GROUP_WEBHOOK_SCHEMA);
+      // CET-055 dispatch-config mandatory policy table is additive on v24 and v25 alike.
+      db.exec(BOT_DSH_CONFIG_POLICY_SCHEMA);
       if (version < VERSION) db.exec(`PRAGMA user_version=${VERSION};`);
       this.issuer = meta.issuer;
       this.sample(meta.trusted_now);

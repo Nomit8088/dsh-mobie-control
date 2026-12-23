@@ -169,10 +169,12 @@ export declare class Bridge {
     private putTaskContext;
     private takeTaskContext;
     private personalHost?;
+    private dispatchConfig?;
     private observations?;
     private observationHost;
     personalAuthorized(scope: string, botId: string): boolean;
     private timelineBindingAllowed;
+    private dispatchConfigDeps;
     private handleBotDshRequest;
     private handleRequest;
     private handleNasRequest;

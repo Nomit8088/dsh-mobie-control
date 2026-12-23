@@ -238,6 +238,14 @@ export interface BotEngine {
     }>;
     enforceSpaceGrants?(): void;
     readTaskText?(scope: BotActorScope, messageId: string): string | null;
+    /** Verify authentic persisted user message & turn metadata for CET-055 dispatch origin & dequeue recheck. */
+    readDispatchOriginMessage?(scope: Pick<BotActorScope, "botId" | "accountId" | "threadId">, turnId: string, userMessageId: string): {
+        readonly text: string;
+        readonly hasAttachments: boolean;
+        readonly isQuoteEnvelope: boolean;
+        readonly sourceKind: "user" | "action" | "assistant" | "system";
+        readonly revision: number;
+    } | null;
     start(): Promise<void>;
     stop(): Promise<void>;
     sendTurnStream(input: BotSendTurnInput): AsyncIterable<BotStreamEvent>;

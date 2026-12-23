@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
-import { BOT_CAP_DSH_TIMELINE_READ, BOT_DSH_OBSERVE, BOT_DSH_OBSERVE_HEADER, BOT_DSH_TIMELINE_HEADER, botDshTimelineConnectionScopeDigest, BOT_DSH_PATH, botTaskProofSigningBytes, parseBotTaskOffer, parseBotTaskHello, BridgeError, CLOSE_CODES, DEFAULT_LIMITS, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES, botDshProofSigningBytes, isTailnetHost, makeResError, parseBotDshEndpoint, parseBotDshHello, parseBotDshOffer, parsePlatformCanonicalWire, platformCanonicalJson, platformExact, } from "@dsh-mobile/protocol";
+import { BOT_CAP_DSH_TIMELINE_READ, BOT_DSH_CONFIG, BOT_DSH_CONFIG_HEADER, BOT_DSH_OBSERVE, BOT_DSH_OBSERVE_HEADER, BOT_DSH_TIMELINE_HEADER, botDshConfigConnectionScopeDigest, botDshConfigScopeDigest, botDshTimelineConnectionScopeDigest, BOT_DSH_PATH, botTaskProofSigningBytes, parseBotTaskOffer, parseBotTaskHello, BridgeError, CLOSE_CODES, DEFAULT_LIMITS, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES, botDshProofSigningBytes, isTailnetHost, makeResError, parseBotDshEndpoint, parseBotDshHello, parseBotDshOffer, parsePlatformCanonicalWire, platformCanonicalJson, platformExact, } from "@dsh-mobile/protocol";
 import { sha256Hex, verifyEd25519 } from "./platform-http.js";
 import { agreeBindRefusal, bindRefusalProofSigningBytes, parseBindRefusalHello, parseBindRefusalOffer, BIND_REFUSAL_VERSION, } from "@dsh-mobile/protocol/task-journal";
 const require = createRequire(import.meta.url);
@@ -24,8 +24,12 @@ export class BotDshHandshake {
     transcript;
     observeScope;
     timelineScope;
+    configScope;
+    configLease;
+    configMandatory = false;
     admission;
     signer;
+    expectedRoute;
     tasks;
     taskWrites;
     /** Host side of the optional bind refusal capability. Off unless the task writer itself can decide. */
@@ -34,33 +38,76 @@ export class BotDshHandshake {
     version = 2;
     /** Present only after a complete v3 hello; never derived from a request or reply body. */
     channel;
-    constructor(admission, signer, tasks = false, taskWrites = false, bindRefusal = false) {
+    constructor(admission, signer, tasks = false, taskWrites = false, bindRefusal = false, expectedRoute) {
         this.taskWrites = taskWrites;
         this.tasks = tasks;
         this.bindRefusal = tasks && bindRefusal;
         this.admission = admission;
         this.signer = signer;
+        this.expectedRoute = expectedRoute;
     }
-    offer(raw, allowObserve = false) {
+    checkOfferAdmission(lease, configLease, ordinaryDigest) {
+        if (configLease && lease.purpose === "bot-dsh-lease" && ordinaryDigest) {
+            return this.admission.recheckBotDshConfig(lease, configLease, ordinaryDigest);
+        }
+        return this.admission.recheckBotDsh(lease);
+    }
+    offer(raw, allowObserve = false, allowConfig = false) {
         const v3 = this.tasks && this.bindRefusal ? parseBindRefusalOffer(raw) : null;
         const offer = v3 ?? (this.tasks ? parseBotTaskOffer(raw) : parseBotDshOffer(raw));
         if (!offer || this.transcript)
             return this.rejected("protocol/bad-frame");
         const observe = 'observe' in offer ? offer.observe : undefined;
         const timeline = 'timeline' in offer ? offer.timeline : undefined;
+        const config = 'config' in offer ? offer.config : undefined;
         if ((observe && (!allowObserve || this.tasks)) || (timeline && (!allowObserve || this.tasks || offer.lease.payload.policyRevision === undefined))) {
             return this.rejected('protocol/bad-frame');
         }
-        const decision = this.admission.recheckBotDsh(offer.lease);
+        if (config && (!allowConfig || this.tasks || offer.lease.purpose !== "bot-dsh-lease" || offer.lease.payload.policyRevision === undefined)) {
+            return this.rejected('protocol/bad-frame');
+        }
+        let ordinaryDigest;
+        let configScope;
+        if (config && offer.lease.purpose === "bot-dsh-lease") {
+            ordinaryDigest = sha256Hex(platformCanonicalJson(offer.lease));
+            if (this.expectedRoute && config.configLease.payload.route !== this.expectedRoute) {
+                return this.rejected("permission/denied");
+            }
+            const expectedScope = botDshConfigScopeDigest({
+                leaseId: config.configLease.payload.leaseId,
+                pairedLeaseDigest: ordinaryDigest,
+                accountId: config.configLease.payload.accountId,
+                nodeId: config.configLease.payload.nodeId,
+                botId: config.configLease.payload.botId,
+                hostId: config.configLease.payload.hostId,
+                route: config.configLease.payload.route,
+                grantEpoch: config.configLease.payload.botHostGrantEpoch,
+                policyRevision: config.configLease.payload.policyRevision,
+                authEpoch: config.configLease.payload.authEpoch,
+                allowedMethods: config.configLease.payload.allowedMethods,
+                enforcementMode: config.configLease.payload.enforcementMode,
+            }, sha256Hex);
+            if (config.scopeDigest !== expectedScope)
+                return this.rejected("permission/denied");
+            configScope = botDshConfigConnectionScopeDigest(offer.lease.payload.authEpoch, config.scopeDigest, sha256Hex);
+        }
+        const decision = this.checkOfferAdmission(offer.lease, config?.configLease, ordinaryDigest);
         if (!decision.admit)
             return this.rejected(decision.code);
+        // Reject bare leases whenever mandatory dispatch-config policy applies.
+        if (!this.tasks && decision.configMandatory && !config)
+            return this.rejected("permission/denied");
         const digest = sha256Hex(platformCanonicalJson(offer));
         const nonce = randomBytes(32).toString("base64url");
         const bytes = v3 ? bindRefusalProofSigningBytes : this.tasks ? botTaskProofSigningBytes : botDshProofSigningBytes;
         const hostProof = this.signer.sign(bytes("host-proof", digest, nonce));
-        this.transcript = { lease: offer.lease, digest, nonce, v3: Boolean(v3),
+        this.transcript = {
+            lease: offer.lease, digest, nonce, v3: Boolean(v3),
             ...(observe ? { observeScope: sha256Hex(platformCanonicalJson([offer.lease.payload.authEpoch, observe.scopeDigest])) } : {}),
-            ...(timeline ? { timelineScope: botDshTimelineConnectionScopeDigest(offer.lease.payload.authEpoch, timeline.scopeDigest, sha256Hex) } : {}) };
+            ...(timeline ? { timelineScope: botDshTimelineConnectionScopeDigest(offer.lease.payload.authEpoch, timeline.scopeDigest, sha256Hex) } : {}),
+            ...(config && configScope && ordinaryDigest ? { configLease: config.configLease, configScope, ordinaryDigest } : {}),
+        };
+        this.configMandatory = Boolean(decision.configMandatory);
         this.version = v3 ? 3 : 2;
         if (v3) {
             return { t: "platform/task-challenge", schemaVersion: 3, nonce, hostProof: Buffer.from(hostProof).toString("base64url"),
@@ -77,9 +124,11 @@ export class BotDshHandshake {
         const hello = v3 ? parseBindRefusalHello(raw) : this.tasks ? parseBotTaskHello(raw) : parseBotDshHello(raw);
         if (!transcript || !hello)
             return { code: "protocol/bad-frame" };
-        const decision = this.admission.recheckBotDsh(transcript.lease);
+        const decision = this.checkOfferAdmission(transcript.lease, transcript.configLease, transcript.ordinaryDigest);
         if (!decision.admit)
             return { code: decision.code };
+        if (!this.tasks && decision.configMandatory && !transcript.configLease)
+            return { code: "permission/denied" };
         const bytes = v3 ? bindRefusalProofSigningBytes : this.tasks ? botTaskProofSigningBytes : botDshProofSigningBytes;
         const message = bytes("bot-node-proof", transcript.digest, transcript.nonce);
         if (!verifyEd25519(Buffer.from(decision.grant.nodePublicKey, "base64url"), message, Buffer.from(hello.botNodeProof, "base64url"))) {
@@ -95,10 +144,19 @@ export class BotDshHandshake {
             this.observeScope = transcript.observeScope;
         if (transcript.timelineScope)
             this.timelineScope = transcript.timelineScope;
-        return { lease: transcript.lease };
+        if (transcript.configScope && transcript.configLease) {
+            this.configScope = transcript.configScope;
+            this.configLease = transcript.configLease;
+        }
+        this.configMandatory = Boolean(decision.configMandatory);
+        return {
+            lease: transcript.lease,
+            ...(transcript.configLease ? { configLease: transcript.configLease } : {}),
+            ...(transcript.ordinaryDigest ? { ordinaryDigest: transcript.ordinaryDigest } : {}),
+        };
     }
     recheckOffer() {
-        return this.transcript && this.admission.recheckBotDsh(this.transcript.lease);
+        return this.transcript && this.checkOfferAdmission(this.transcript.lease, this.transcript.configLease, this.transcript.ordinaryDigest);
     }
     rejected(code) {
         return { t: "platform/bot-rejected", schemaVersion: 1, code };
@@ -113,8 +171,17 @@ export class BotDshTransport {
     options;
     constructor(options) {
         this.options = options;
-        if (options.allowObserve)
-            this.wss.on('headers', headers => { headers.push(`${BOT_DSH_OBSERVE_HEADER}: ${BOT_DSH_OBSERVE}`); headers.push(`${BOT_DSH_TIMELINE_HEADER}: ${BOT_CAP_DSH_TIMELINE_READ}`); });
+        if (options.allowObserve || options.allowConfig) {
+            this.wss.on('headers', headers => {
+                if (options.allowObserve) {
+                    headers.push(`${BOT_DSH_OBSERVE_HEADER}: ${BOT_DSH_OBSERVE}`);
+                    headers.push(`${BOT_DSH_TIMELINE_HEADER}: ${BOT_CAP_DSH_TIMELINE_READ}`);
+                }
+                if (options.allowConfig) {
+                    headers.push(`${BOT_DSH_CONFIG_HEADER}: ${BOT_DSH_CONFIG}`);
+                }
+            });
+        }
     }
     handleUpgrade(request, socket, head) {
         const pending = [...this.connections].filter(connection => !connection.accepted).length;
@@ -168,6 +235,8 @@ class BotDshConnection {
     id = "bot-dsh-" + randomBytes(16).toString("hex");
     handshake;
     lease;
+    configLease;
+    ordinaryDigest;
     bindChannel;
     closing = false;
     offered = false;
@@ -232,7 +301,11 @@ class BotDshConnection {
                 this.reject("authority/unavailable");
             return false;
         }
-        const decision = this.lease ? this.transport.options.admission.recheckBotDsh(this.lease) : this.handshake.recheckOffer();
+        const decision = this.lease
+            ? (this.configLease && this.lease.purpose === "bot-dsh-lease" && this.ordinaryDigest
+                ? this.transport.options.admission.recheckBotDshConfig(this.lease, this.configLease, this.ordinaryDigest)
+                : this.transport.options.admission.recheckBotDsh(this.lease))
+            : this.handshake.recheckOffer();
         if (!decision)
             return true;
         if (!decision.admit) {
@@ -240,6 +313,10 @@ class BotDshConnection {
                 this.close(CLOSE_CODES.revoked, decision.code);
             else
                 this.reject(decision.code);
+            return false;
+        }
+        if (this.lease && !this.handshake.tasks && decision.configMandatory && !this.configLease) {
+            this.close(CLOSE_CODES.revoked, "permission/denied");
             return false;
         }
         // Retain the next deadline even when a request rechecks between timer ticks.
@@ -283,7 +360,7 @@ class BotDshConnection {
     }
     handleHandshake(raw) {
         if (!this.offered) {
-            const reply = this.handshake.offer(raw, this.transport.options.allowObserve);
+            const reply = this.handshake.offer(raw, this.transport.options.allowObserve, this.transport.options.allowConfig);
             this.send(platformCanonicalJson(reply));
             if (reply.t === "platform/bot-rejected")
                 this.close(CLOSE_CODES.authFailed, reply.code);
@@ -301,6 +378,8 @@ class BotDshConnection {
             return;
         }
         this.lease = hello.lease;
+        this.configLease = hello.configLease;
+        this.ordinaryDigest = hello.ordinaryDigest;
         this.bindChannel = this.handshake.channel;
         clearTimeout(this.handshakeTimer);
         if (this.recheck())
@@ -308,7 +387,13 @@ class BotDshConnection {
                 ? (this.handshake.version === 3
                     ? { t: "platform/task-accepted", schemaVersion: 3, bindRefusal: BIND_REFUSAL_VERSION }
                     : { t: "platform/task-accepted", schemaVersion: 2 })
-                : { t: "platform/bot-accepted", schemaVersion: 1, ...(this.handshake.observeScope ? { observe: BOT_DSH_OBSERVE } : {}), ...(this.handshake.timelineScope ? { timeline: BOT_CAP_DSH_TIMELINE_READ } : {}) }));
+                : {
+                    t: "platform/bot-accepted",
+                    schemaVersion: 1,
+                    ...(this.handshake.observeScope ? { observe: BOT_DSH_OBSERVE } : {}),
+                    ...(this.handshake.timelineScope ? { timeline: BOT_CAP_DSH_TIMELINE_READ } : {}),
+                    ...(this.handshake.configScope ? { config: BOT_DSH_CONFIG } : {}),
+                }));
     }
     async dispatch(lease, frame) {
         if (this.inFlight.size >= DEFAULT_LIMITS.maxInFlight || !this.transport.acquireRequest()) {
@@ -320,6 +405,11 @@ class BotDshConnection {
             taskWrites: this.handshake.taskWrites,
             ...(this.handshake.observeScope ? { observeScope: this.handshake.observeScope } : {}),
             ...(this.handshake.timelineScope ? { timelineScope: this.handshake.timelineScope } : {}),
+            ...(this.handshake.configScope && this.handshake.configLease ? {
+                configScope: this.handshake.configScope,
+                configLease: this.handshake.configLease,
+                configMandatory: this.handshake.configMandatory,
+            } : {}),
             ...(this.handshake.timelineScope ? { timelineLeaseId: lease.payload.leaseId, timelineAuthEpoch: lease.payload.authEpoch,
                 timelinePolicyRevision: lease.payload.policyRevision } : {}),
             ...(lease.purpose === "bot-task-lease" ? { taskLease: lease } : {}),
