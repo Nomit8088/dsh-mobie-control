@@ -11,6 +11,8 @@ import {
   BOT_CAP_GROUPS,
   BOT_CAP_PRIVATE_APPROVAL,
   BOT_CAP_PRIVATE_RECORDS,
+  BOT_CAP_REPLY_ACTIONS,
+  BOT_CAP_THREAD_SUGGEST,
   BOT_CAP_THREADS,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_REASONING,
@@ -747,6 +749,37 @@ describe("reasoning effort config and handshake context", () => {
     assert.ok(speaker);
     expect(speaker.context, false, false);
     expect(anchor.context, true, true);
+  });
+  test("B01 signed reply-action negotiation requires both switches, records and the account, independently of thread suggestions", t => {
+    const setup = privateChat => {
+      const fx = createAdmissionFixture({ privateChat });
+      t.after(fx.cleanup);
+      return fx;
+    };
+    const caps = [BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_REPLY_ACTIONS, BOT_CAP_THREAD_SUGGEST];
+    const check = (ctx, enabled, suggest) => {
+      assert.equal(Object.hasOwn(ctx, "replyActions"), enabled);
+      assert.equal(ctx.replyActions === true, enabled);
+      assert.equal(ctx.negotiatedCaps.includes(BOT_CAP_REPLY_ACTIONS), enabled);
+      assert.equal(ctx.negotiatedCaps.includes(BOT_CAP_THREAD_SUGGEST), suggest);
+    };
+    check(handshake(setup(), caps), false, true);
+    for (const patch of [{}, { replyActions: false }, { accountIds: [], replyActions: true }]) {
+      check(handshake(setup(id => ({ records: true, accountIds: [id], ...patch })), caps), false, true);
+    }
+    const fx = setup(id => ({ records: true, accountIds: [id], replyActions: true }));
+    for (const patch of [{ records: false }, { replyActions: "true" }, { replyActions: 1 }]) {
+      assert.throws(() => validateBotRuntimeConfig({ ...fx.config, privateChat: { ...fx.config.privateChat, ...patch } }),
+        { code: "protocol/args-invalid" });
+    }
+    for (const cap of [BOT_CAP_THREADS, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_REPLY_ACTIONS, BOT_CAP_THREAD_SUGGEST]) {
+      check(handshake(fx, caps.filter(c => c !== cap)), cap === BOT_CAP_THREAD_SUGGEST, cap !== BOT_CAP_THREADS && cap !== BOT_CAP_THREAD_SUGGEST);
+    }
+    const anchor = signedSession(fx, [...caps, BOT_CAP_GROUPS]);
+    check(anchor.context, true, true);
+    assert.equal(anchor.context.privateApproval, undefined);
+    check(fx.controller.resolveGroupSpeaker(anchor, fx.botId).context, false, true);
+    check(anchor.context, true, true);
   });
   test("chat features describe actual public web wiring and supported attachments only for an offering client", () => {
     const vision = "openai/gpt-4.1-mini";

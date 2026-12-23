@@ -7,6 +7,7 @@ import { TaskService, type TaskScope } from "./task-service.ts";
 import { PersonalQueue } from "./personal-queue.ts";
 import { CoordLedger } from "./coord-ledger.ts";
 import { PrivateLedger } from "./private-ledger.ts";
+import { ReplyActionLedger } from "./reply-action-ledger.ts";
 import { PersonalOpen } from "./personal-open.ts";
 import { TaskFileStore, type TaskFileStoreOptions } from "./task-files.ts";
 import { TaskCommands } from "./task-command.ts";
@@ -251,6 +252,7 @@ export declare class BotLedger {
     createTimelineObserver(reader: TimelineSummaryReader, now?: () => number): TimelineObserver;
     readonly skills: BotSkillStore;
     readonly privateRecords: PrivateLedger;
+    readonly replyActions: ReplyActionLedger;
     /** P7 cross-space transfer previews and single-use approvals (tables created on first use). */
     get spaceTransfers(): BotSpaceTransferStore;
     /** P7 owner aliases for policy spaces; labels never widen policy (tables created on first use). */
@@ -351,7 +353,7 @@ export declare class BotLedger {
         incompleteTurnIds: string[];
     };
     recordTurnEvidence(turnId: string, messageId: string, evidence: Pick<BotHistoryItem, "sources" | "connectorHints" | "memoryEvents" | "dshDispatches" | "threadSuggestion">): void;
-    readTurnEvidence(botId: string, accountId: string, threadId: string, messageIds: readonly string[]): Map<string, Pick<BotHistoryItem, "sources" | "connectorHints" | "memoryEvents" | "dshDispatches" | "threadSuggestion">>;
+    readTurnEvidence(botId: string, accountId: string, threadId: string, messageIds: readonly string[]): Map<string, Pick<BotHistoryItem, "dshDispatches" | "sources" | "connectorHints" | "memoryEvents" | "threadSuggestion">>;
     getTurnById(turnId: string): BotTurnIntentRecord | null;
     getTurnByRequestId(botId: string, accountId: string, requestId: string): BotTurnIntentRecord | null;
     getActiveTurn(botId: string, accountId: string): BotTurnIntentRecord | null;

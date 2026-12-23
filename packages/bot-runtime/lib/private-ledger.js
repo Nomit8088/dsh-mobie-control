@@ -1,6 +1,7 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { BOT_PRIVATE_DEFAULT_LIMIT, BOT_PRIVATE_MAX_STEPS, BOT_PRIVATE_PAGE_BYTES, BotError, parseBotPrivateResult, } from "@dsh-mobile/protocol";
 import { digestApproval } from "./pending-action.js";
+import { replyReadLabels } from "./reply-action-read.js";
 const id = () => randomBytes(16).toString("base64url");
 const validId = (s) => /^[A-Za-z0-9._:-]{1,128}$/.test(s);
 export const sameTopic = (a, b) => a.threadId === b.threadId && a.spaceId === b.spaceId && a.contextId === b.contextId;
@@ -8,6 +9,8 @@ const owns = (s, v) => s.accountId === v.accountId && s.nodeId === v.nodeId && s
     && s.botGrantEpoch === v.grantEpoch && s.threadId === v.threadId;
 const retryKey = (operationId, call) => `${operationId}/${call}`;
 function stepLabel(tool) {
+    if (tool === "bot_reply_issue_check")
+        return "核对查询条件";
     if (tool === "bot_web_search")
         return "搜索公开网页";
     if (tool === "bot_read_public_url")
@@ -101,6 +104,15 @@ export class PrivateLedger {
         return { ...owner, toolName: record.toolName, encrypted: record.sealed ?? record.receipt,
             instanceId: record.instanceId, connectorRevision: record.connectorRevision };
     }
+    matchesAssistant(source) {
+        if (source.sourceKind !== "assistant")
+            return false;
+        const row = this.#db.prepare(`SELECT o.body FROM private_operations o JOIN turn_intents t USING(turn_id)
+      JOIN thread_history_index h ON h.bot_id=t.bot_id AND h.account_id=t.account_id AND h.thread_id=t.thread_id
+      WHERE t.turn_id=? AND t.status='completed' AND h.role='assistant' AND h.message_id=?
+        AND h.space_id IS NULL AND h.context_id IS NULL`).get(source.turnId, source.sourceMessageId);
+        return !!row && digestApproval(JSON.parse(String(row.body)).source) === digestApproval(source);
+    }
     operation(turnId) {
         const row = this.#db.prepare("SELECT body FROM private_operations WHERE turn_id=?").get(turnId);
         return row && JSON.parse(String(row.body));
@@ -110,15 +122,15 @@ export class PrivateLedger {
         this.#db.prepare("UPDATE private_operations SET body=? WHERE turn_id=?").run(JSON.stringify(op), op.source.turnId);
         this.notice(op.source.turnId, { kind: "operation", at, revision: op.revision, operationId: op.operationId });
     }
-    begin(scope, turnId, requestId, at, space, originRef) {
+    begin(scope, turnId, requestId, at, space, originRef, action) {
         const { nodeId, botId, accountId, threadId, botGrantEpoch: grantEpoch } = scope;
         const owner = { nodeId, botId, accountId, threadId, grantEpoch, space };
-        const operationId = `op_${id()}`;
+        const operationId = action?.operationId ?? `op_${id()}`;
         const source = { threadId, turnId, requestId, sourceKind: originRef ? "operation" : "user",
             sourceMessageId: originRef ? operationId : `user:${turnId}`, sourceRevision: 1,
             ...(space ? { spaceId: space.spaceId, contextId: space.contextId } : {}) };
         const op = { operationId, source, at, revision: 0, steps: [], total: 0, truncated: false,
-            label: originRef ? "重新查询" : "工具步骤", ...(originRef ? { originRef } : {}) };
+            label: action ? `已选择 · ${replyReadLabels[action.kind]}` : originRef ? "重新查询" : "工具步骤", ...(originRef ? { originRef } : {}) };
         if (!parseBotPrivateResult("bot/private/records", { schemaVersion: 1, operations: [op], cards: [], tasks: [], snapshotRevision: 1, serverTime: at }))
             return;
         const result = this.#db.prepare(`INSERT INTO private_operations SELECT turn_id,?,bot_id,account_id,thread_id,?,?,? FROM turn_intents

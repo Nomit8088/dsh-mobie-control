@@ -2,7 +2,7 @@
 import { BOT_SHARED_GROUP_ANCHOR, BOT_CAP_MULTI_USER_GROUPS, BOT_ALLOWED_ATTACHMENT_MIME_TYPES, BOT_CAPABILITY_PACKS, BOT_CAP_AGENT_PROFILE, BOT_CAP_CHAT_FEATURES, BOT_CAP_MODEL_OPTIONS, BOT_CAP_RECENT_HISTORY, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_ERROR_DEFINITIONS, BOT_HANDSHAKE_REJECT_CODES, BOT_MAX_MODELS_PER_NODE, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BOT_REASONING_EFFORTS, BotError, botCanonicalJson, botSigningBytes, checkArray, checkBotAuthEpoch, checkBotBinding, checkBotCapabilityPack, checkBotSigned, isAccountId, isBotBindingId, isBotId, isBotNodeId, isCapName, isDeviceId, isLeaseId, isModelId, isPlainRecord, isRegistrationId, isSha256Hex, literal, nullable, oneOf, parseBotBinding, parseBotHandshakeChallenge, parseBotSigned, positiveInt, sameBotAudience, } from "./bot-contracts.js";
 import { parseBotPersonalSettingsSetArgs, } from "./bot-personal.js";
 import { BOT_CAP_MEMORY, isBotMemoryChangeEvents, isBotMemoryContext, parseBotMemoryClearArgs, parseBotMemoryDeleteArgs, parseBotMemoryListArgs, parseBotMemorySearchArgs, parseBotMemoryUpsertArgs, } from "./bot-memory.js";
-import { BOT_CAP_THREADS, isBotThreadSuggestion, isBotThreadsContext, parseBotThreadClearArgs, parseBotThreadCreateArgs, parseBotThreadDeleteArgs, parseBotThreadListArgs, parseBotThreadUpdateArgs, } from "./bot-threads.js";
+import { BOT_CAP_THREADS, isBotCoordTopicId, isBotThreadSuggestion, isBotThreadsContext, parseBotThreadClearArgs, parseBotThreadCreateArgs, parseBotThreadDeleteArgs, parseBotThreadListArgs, parseBotThreadUpdateArgs, } from "./bot-threads.js";
 import { BOT_CAP_SKILLS, isBotSkillsContext, parseBotSkillDeleteArgs, parseBotSkillGetArgs, parseBotSkillListArgs, parseBotSkillUpsertArgs, } from "./bot-skills.js";
 import { BOT_CAP_MANAGED_SKILLS, parseBotManagedSkillListArgs, parseBotManagedSkillSetArgs, } from "./bot-managed-skills.js";
 import { isSkillResourceId } from "./skill-resources.js";
@@ -22,7 +22,7 @@ import { checkPlatformWindow } from "./platform-sign.js";
 import { isPlatformBase64url, platformExact, platformInteger } from "./platform.js";
 import { b64urlDecode, base64Decode, utf8 } from "./util.js";
 import { BOT_CAP_ROUTE_OPTIONS, BOT_ROUTE_RPC_METHODS, isBotRouteRpcMethod, parseBotRouteRpcArgs } from "./bot-route.js";
-import { BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_PRIVATE_RPC_METHODS, isBotPrivateChanged, isBotPrivateMethod, parseBotPrivateRpcArgs } from "./bot-private.js";
+import { BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_PRIVATE_RPC_METHODS, isBotPrivateChanged, BOT_CAP_REPLY_ACTIONS, isBotPrivateMethod, parseBotPrivateRpcArgs } from "./bot-private.js";
 import { BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH, BOT_COORD_RPC_METHODS, isBotCoordChanged, isBotCoordMethod, parseBotCoordRpcArgs } from "./bot-coord.js";
 import { BOT_CAP_SPACES, BOT_SPACE_RPC_METHODS, isBotSpaceId, isBotSpaceRpcMethod, isBotTurnSpaceRoute, parseBotSpaceRpcArgs } from "./bot-spaces.js";
 import { BOT_CAP_KNOWLEDGE, BOT_KNOWLEDGE_RPC_METHODS, isBotKnowledgeRpcMethod, parseBotKnowledgeRpcArgs } from "./bot-knowledge.js";
@@ -349,7 +349,7 @@ const checkBotChatFeatures = v => platformExact(v, {
 const checkBotContextV1 = v => {
     if (!isPlainRecord(v))
         return false;
-    const { modelEfforts, selectedReasoningEffort, modelOptions, googleConnection, cliConnectors, mcpConnections, mailConnection, gitlabConnection, cteamConnection, obsidianConnection, pendingDispatch, coordView, coordTopics, coordPlan, taskPush, dshDispatch, routeOptions, personal, tasks, tasksView, taskInteractions, taskFiles, taskFileRefs, taskQueue, tasksExecute, taskAnchors, taskCommandRead, spaces, knowledge, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, privateRecords, privateApproval, agentProfile, skills, managedSkillSpaceId, groups, groupSenderName, multiUserGroups, ...rest } = v;
+    const { modelEfforts, selectedReasoningEffort, modelOptions, googleConnection, cliConnectors, mcpConnections, mailConnection, gitlabConnection, cteamConnection, obsidianConnection, pendingDispatch, coordView, coordTopics, coordPlan, taskPush, dshDispatch, routeOptions, personal, tasks, tasksView, taskInteractions, taskFiles, taskFileRefs, taskQueue, tasksExecute, taskAnchors, taskCommandRead, spaces, knowledge, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, privateRecords, privateApproval, replyActions, agentProfile, skills, managedSkillSpaceId, groups, groupSenderName, multiUserGroups, ...rest } = v;
     if (!checkBotContextBase(rest))
         return false;
     const context = rest;
@@ -428,6 +428,9 @@ const checkBotContextV1 = v => {
         return false;
     if (Object.hasOwn(v, "privateApproval") && (privateApproval !== true || privateRecords !== true
         || !context.negotiatedCaps.includes(BOT_CAP_PRIVATE_APPROVAL)))
+        return false;
+    if (Object.hasOwn(v, "replyActions") && (replyActions !== true || privateRecords !== true
+        || isBotCoordTopicId(context.threadId) || !context.negotiatedCaps.includes(BOT_CAP_REPLY_ACTIONS)))
         return false;
     if (context.negotiatedCaps.includes(BOT_CAP_PRIVATE_LEGACY_LIVE) ? privateApproval !== true
         : context.pendingConfirmations.some(item => item.legacyLive))

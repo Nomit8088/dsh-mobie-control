@@ -1,5 +1,7 @@
 import { BotError } from "@dsh-mobile/protocol";
 import { z } from "zod";
+import { issueRequest } from "../reply-action-read.js";
+import { gitlabReadToolInputSchema } from "../gitlab-api.js";
 import { advice, connectorOf, historyRequest, instructionOf, negated, readRequest, requestedRoute, turnIntent } from "./turn-intent.js";
 /** Keep the original Mastra prototype, approval hooks, scope guards and access fences. */
 function guarded(tool, inputSchema, description) {
@@ -355,6 +357,24 @@ function hasSelectedGuiTool(selected) {
     return COMPUTER_GUI_TOOL_IDS.some(id => Boolean(selected[id]));
 }
 export class ActionTools {
+    /** Observe only a real projected connector call for the exact target bound from the original request. */
+    observeIssue(tools, target, verify) {
+        const tool = tools.bot_gitlab_read;
+        if (!tool?.execute || tool.requireApproval || !tool.inputSchema.safeParse({ request: issueRequest(target) }).success)
+            return false;
+        const execute = tool.execute.bind(tool);
+        tool.execute = async (args, ctx) => {
+            const parsed = gitlabReadToolInputSchema.safeParse(args);
+            const request = parsed.success ? parsed.data.request : undefined;
+            const result = await execute(args, ctx);
+            if (request?.action === "get_issue" && (request.instanceId ?? target.instanceId) === target.instanceId
+                && String(request.projectId) === String(target.projectId) && request.iid === target.iid) {
+                await verify(result);
+            }
+            return result;
+        };
+        return true;
+    }
     hints = new Map();
     computerHints = new Map();
     clear(nodeId, accountId, botId) {

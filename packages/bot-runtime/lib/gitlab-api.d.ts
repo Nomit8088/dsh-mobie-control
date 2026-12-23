@@ -518,7 +518,6 @@ export declare const gitlabResultSchema: z.ZodObject<{
         kind: z.ZodEnum<{
             project: "project";
             file: "file";
-            blob: "blob";
             branch: "branch";
             issue: "issue";
             tree_entry: "tree_entry";
@@ -527,6 +526,7 @@ export declare const gitlabResultSchema: z.ZodObject<{
             pipeline: "pipeline";
             job: "job";
             note: "note";
+            blob: "blob";
         }>;
         id: z.ZodOptional<z.ZodUnion<readonly [z.ZodNumber, z.ZodString]>>;
         iid: z.ZodOptional<z.ZodNumber>;
@@ -576,7 +576,8 @@ export type GitLabSession = {
     token: string;
     signal: AbortSignal;
 };
-export declare function gitlabIssueSnapshot(session: GitLabSession, action: GitLabIssueComment): Promise<{
+export declare function gitlabProjectMatches(session: GitLabSession, id: number, path: string): Promise<boolean>;
+export declare function gitlabIssueSnapshot(session: GitLabSession, action: GitLabIssueComment, requireCommentAccess?: boolean): Promise<{
     projectId: number;
     path: string;
     visibility: string;

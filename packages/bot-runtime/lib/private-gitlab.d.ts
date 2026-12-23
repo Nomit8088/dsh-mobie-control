@@ -1,5 +1,6 @@
 import type { AppConnectorAccess } from "./app-connector-access.ts";
 import type { BotAppConnections } from "./app-connections.ts";
+import type { ReplyIssue } from "./reply-action-read.ts";
 interface Binding {
     readonly threadId: string;
     readonly turnId: string;
@@ -18,13 +19,14 @@ export declare class PrivateGitlab {
     constructor(connections: BotAppConnections, key: Uint8Array);
     canSeeInstance(actor: AppConnectorAccess, instanceId: string, revision: number): boolean;
     canSee(actor: AppConnectorAccess, sealed: string, binding?: Pick<Binding, "threadId" | "confirmId">): boolean;
-    prepare(ctx: GitLabApprovalContext, args: Record<string, unknown>): Promise<{
+    prepare(ctx: GitLabApprovalContext, args: Record<string, unknown>, expected?: ReplyIssue): Promise<{
         target: string;
         impact: string;
         risk: string;
         sealed: string;
         instanceId: string;
         connectorRevision: number;
+        targetRevision: string;
     } | undefined>;
     details(ctx: GitLabApprovalContext, sealed: string): {
         label: string;

@@ -18,6 +18,7 @@ import {
   BOT_CAP_CORE,
   BOT_CAP_GITLAB_CONNECTION,
   BOT_CAP_PRIVATE_APPROVAL,
+  BOT_CAP_REPLY_ACTIONS,
   BOT_CAP_PRIVATE_RECORDS,
   BOT_CAP_PRIVATE_LEGACY_LIVE,
   BOT_CAP_THREADS,
@@ -647,6 +648,329 @@ test("private retryRead consumes one failed public search, never replays the pro
   assert.deepEqual(queries, ["Quartz report", "Quartz report"]);
 });
 
+test("reply actions: signed sessions consume a single group, recover a read and preview without writing", async t => {
+  let writes = 0, reads = 0, modelCalls = 0, canWrite = false;
+  const server = await startTestHttpServer((req, res) => {
+    const respond = data => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify(data)); };
+    if (req.method !== "GET") writes++;
+    if (req.url === "/api/v4/user") return respond({ id: 2, username: "fixture", state: "active" });
+    if (req.url === "/api/v4/personal_access_tokens/self") return respond({ active: true, revoked: false, user_id: 2, scopes: ["api"] });
+    if (req.url.startsWith("/api/graphql")) return respond({ data: { project: { issue: {
+      id: "gid://gitlab/Issue/42", userPermissions: { createNote: canWrite } } } } });
+    if (req.url === "/api/v4/projects/9") return respond({ id: 9, path_with_namespace: "fixture/project", archived: false,
+      visibility: "private", issues_access_level: "enabled" });
+    if (req.url === "/api/v4/projects/9/issues/4") {
+      reads++;
+      return respond({ id: 42, project_id: 9, iid: 4, title: "Mobile reader", state: "opened", description: "Keep the cursor",
+        confidential: false, updated_at: "2026-12-01T09:00:00Z" });
+    }
+    res.writeHead(404); res.end();
+  });
+  t.after(() => server.close());
+  const fx = createE2eHarness(privateModel(() => { modelCalls++; }), {
+    privateChat: { records: true, approval: true, detachedGitlab: true, replyActions: true },
+    connectorNetwork: {
+      resolve: async () => [{ address: "93.184.216.34", family: 4 }],
+      dial: (url, opts, cb) => httpRequest({ hostname: "127.0.0.1", port: server.port, path: url.pathname + url.search,
+        method: opts.method, headers: opts.headers, signal: opts.signal }, cb),
+    },
+  });
+  t.after(() => fx.cleanup());
+  const { url } = await fx.runtime.start();
+  const caps = [...privateCaps, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_REPLY_ACTIONS];
+  const first = await privateClient(t, url, fx, caps);
+  assert.equal(first.context.replyActions, true);
+  const topic = { schemaVersion: 1, threadId: botMainThreadId(fx.botId, fx.accountId) };
+  let generation = 0;
+  const list = async (client = first, extra = {}) => {
+    const page = await client.rpc("bot/action/list", { ...topic, displayGeneration: ++generation, ...extra });
+    assert.ok(page.ok, JSON.stringify(page));
+    return page.value.items;
+  };
+  const invoke = (client, item, requestId, extra = {}) => client.rpc("bot/action/invoke", { ...topic, requestId,
+    actionId: item.actionId, setRevision: item.setRevision, sourceMessageId: item.source.sourceMessageId, ...extra });
+  const terminal = async (client, response) => {
+    assert.ok(response.ok, JSON.stringify(response));
+    const frame = await client.waitForFrame(f => f.t === "bot/turn/terminal" && f.turnId === response.value.turnId);
+    assert.equal(frame.status, "completed", JSON.stringify(frame));
+    return frame.assistantMessageId;
+  };
+  const old = await privateClient(t, url, fx, privateCaps);
+  assert.equal((await old.rpc("bot/action/list", { ...topic, displayGeneration: 1 })).error.code, "capability/unavailable");
+  const connected = await first.rpc("bot/gitlab/connection", { action: "connect",
+    baseUrl: "https://gitlab.example.com", accessToken: "local-fixture-token" });
+  assert.ok(connected.ok, JSON.stringify(connected));
+  const second = await privateClient(t, url, fx, caps.filter(c => c !== BOT_CAP_PRIVATE_APPROVAL));
+  await runTurn(first, "ordinary_chat");
+  assert.deepEqual(await list(), []);
+  fx.advanceNow(1000);
+  const sourceMessageId = await terminal(first, await first.rpc("bot/turn/send", { requestId: "ask_issue", text: "查询 GitLab 9#4" }));
+  const [expired] = await list();
+  assert.equal(expired?.kind, "query");
+  assert.equal(expired.source.sourceMessageId, sourceMessageId);
+  assert.deepEqual(await list(first, { sourceMessageId: "retire" }), []);
+  assert.equal((await invoke(first, expired, "old_generation")).ok, false);
+  const [query] = await list();
+  const [other] = await list(second);
+  assert.equal((await invoke(second, query, "wrong_connection")).ok, false);
+  assert.equal((await invoke(first, query, "wrong_message", { sourceMessageId: "msg_other" })).ok, false);
+  const result = await invoke(first, query, "read_issue");
+  const message = await terminal(first, result);
+  assert.equal((await invoke(second, other, "second_claim")).ok, false);
+  assert.deepEqual((await invoke(first, query, "read_issue")).value, result.value);
+  assert.equal((await invoke(first, other, "read_issue")).error.code, "private/conflict");
+  const reconnected = await privateClient(t, url, fx, caps);
+  const lookup = await reconnected.rpc("bot/private/lookup", { ...topic, namespace: "action", requestId: "read_issue" });
+  assert.deepEqual(lookup.value?.ref?.value, result.value);
+  assert.equal(reads, 1);
+  const choices = await list();
+  assert.deepEqual(choices.map(a => a.kind), ["brief", "plan"]);
+  assert.equal(choices[0].source.sourceMessageId, message);
+  assert.deepEqual((await invoke(first, query, "read_issue")).value, result.value);
+  await terminal(first, await invoke(first, choices[0], "brief_issue"));
+  assert.equal((await invoke(first, choices[1], "same_group")).ok, false);
+  assert.deepEqual(await list(), []);
+  canWrite = true;
+  assert.deepEqual(await list(second), []);
+  const [save] = await list();
+  assert.equal(save?.kind, "save");
+  const [preview, racing] = await Promise.all([invoke(first, save, "preview_issue"), invoke(first, save, "preview_issue")]);
+  assert.deepEqual(racing.value, preview.value);
+  assert.equal(preview.value?.kind, "approval", JSON.stringify(preview));
+  assert.deepEqual((await invoke(first, save, "preview_issue")).value, preview.value);
+  const page = await first.rpc("bot/private/card", { ...topic, confirmId: preview.value.confirmId });
+  assert.equal(page.value?.card.needsSecondCheck, true);
+  assert.ok(page.value.details.some(row => row.value.includes("Keep the cursor")));
+  assert.equal(writes, 0);
+  assert.equal(modelCalls, 2);
+  const history = (await first.rpc("bot/history", { limit: 20 })).value.items;
+  assert.equal(history.filter(row => row.role === "user").length, 2);
+  fx.advanceNow(2000);
+  await runTurn(first, "follow_up_card");
+  const [locate] = await list();
+  assert.equal(locate?.kind, "locateApproval");
+  assert.equal((await invoke(first, locate, "locate_card")).value?.ref, preview.value.confirmId);
+  const declined = await first.rpc("bot/private/decide", privateDecision(page.value.card, { approved: false }));
+  assert.equal(declined.value?.card.decision, "declined");
+  assert.equal(writes, 0);
+});
+
+async function replyRevisionFixture(t, maxDailyTurns = 100) {
+  const state = { path: "fixture/project", visibility: "private", access: "enabled", confidential: false,
+    author: 2, createNote: true, scopes: ["api"], reads: 0, writes: 0 };
+  const server = await startTestHttpServer((req, res) => {
+    const send = value => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(value));
+    if (req.method !== "GET") { state.writes++; return res.writeHead(403).end(); }
+    if (req.url === "/api/v4/user") return send({ id: state.author, username: "fixture", state: "active" });
+    if (req.url === "/api/v4/personal_access_tokens/self") return send({ active: true, revoked: false, user_id: state.author, scopes: state.scopes });
+    if (req.url.startsWith("/api/graphql")) {
+      const snapshot = { data: { project: { issue: {
+        id: "gid://gitlab/Issue/42", userPermissions: { createNote: state.createNote } } } } };
+      if (state.holdPermission) return state.holdPermission(() => send(snapshot));
+      return send(snapshot);
+    }
+    if (req.url === "/api/v4/projects/9") return send({ id: 9, path_with_namespace: state.path, visibility: state.visibility,
+      archived: false, issues_access_level: state.access });
+    if (req.url === "/api/v4/projects/9/issues/4") {
+      state.reads++;
+      return send({ id: 42, project_id: 9, iid: 4, title: "Reader", state: "opened", confidential: state.confidential,
+        updated_at: "2026-12-01T09:00:00Z" });
+    }
+    res.writeHead(404).end();
+  });
+  t.after(() => server.close());
+  const fx = createE2eHarness(privateModel(() => {}), { defaultQuotas: { maxDailyTurns },
+    privateChat: { records: true, approval: true, detachedGitlab: true, replyActions: true },
+    connectorNetwork: { resolve: async () => [{ address: "93.184.216.34", family: 4 }],
+      dial: (url, opts, cb) => httpRequest({ hostname: "127.0.0.1", port: server.port, path: url.pathname + url.search,
+        method: opts.method, headers: opts.headers, signal: opts.signal }, cb) } });
+  t.after(() => fx.cleanup());
+  const { url } = await fx.runtime.start();
+  const connect = () => privateClient(t, url, fx, [...privateCaps, BOT_CAP_TURN_STATUS, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_REPLY_ACTIONS]);
+  const client = await connect();
+  assert.ok((await client.rpc("bot/gitlab/connection", { action: "connect", baseUrl: "https://gitlab.example.com", accessToken: "fixture-only" })).ok);
+  const topic = { schemaVersion: 1, threadId: botMainThreadId(fx.botId, fx.accountId) };
+  let generation = 0;
+  const pick = async kind => {
+    const page = await client.rpc("bot/action/list", { ...topic, displayGeneration: ++generation });
+    assert.ok(page.ok, JSON.stringify(page));
+    return page.value.items.find(row => row.kind === kind);
+  };
+  const invoke = (item, requestId, peer = client) => peer.rpc("bot/action/invoke", { ...topic, requestId,
+    actionId: item.actionId, setRevision: item.setRevision, sourceMessageId: item.source.sourceMessageId });
+  const finish = async response => {
+    assert.ok(response.ok, JSON.stringify(response));
+    const end = await client.waitForFrame(f => f.t === "bot/turn/terminal" && f.turnId === response.value.turnId);
+    assert.equal(end.status, "completed", JSON.stringify(end));
+  };
+  await finish(await client.rpc("bot/turn/send", { requestId: "question", text: "查询 GitLab 9#4" }));
+  return { client, connect, topic, pick, invoke, finish, state };
+}
+
+test("reply actions: quota exhausted after issue, lost refusal and concurrent replay never acknowledge a missing turn", async t => {
+  const { client, connect, topic, pick, invoke, state } = await replyRevisionFixture(t, 2);
+  const query = await pick("query");
+  const other = (await client.rpc("bot/thread/create", { title: "Other" })).value.thread.threadId;
+  const sent = await client.rpc("bot/turn/send", { threadId: other, requestId: "last", text: "hello" });
+  await client.waitForFrame(f => f.t === "bot/turn/terminal" && f.turnId === sent.value.turnId);
+  const requestId = "quota";
+  const replies = await Promise.all([invoke(query, requestId), invoke(query, requestId)]);
+  assert.ok(replies.some(r => r.error?.code === "turn/quota-exceeded"), JSON.stringify(replies));
+  assert.ok(replies.every(r => !r.ok));
+  const peer = await connect();
+  const lookup = await peer.rpc("bot/private/lookup", { ...topic, namespace: "action", requestId });
+  assert.equal(lookup.error?.code, "turn/quota-exceeded");
+  assert.equal((await invoke(query, requestId, peer)).error?.code, "turn/quota-exceeded");
+  assert.equal((await peer.rpc("bot/turn/status", { threadId: topic.threadId, requestId })).value.turnId, undefined);
+  assert.equal(state.reads, 0);
+  assert.equal(state.writes, 0);
+});
+
+for (const mode of ["changed", "restored", "sameSlow", "sameFast", "oldDenial", "ordered"]) {
+  test(`reply actions: overlapping first save checks without previous IDs · ${mode}`, { timeout: 10000 }, async t => {
+    const { client, connect, topic, pick, invoke, finish, state } = await replyRevisionFixture(t);
+    await finish(await invoke(await pick("query"), "first_read"));
+    await finish(await invoke(await pick("plan"), "first_plan"));
+    const a = await connect(), b = await connect();
+    const list = (peer, displayGeneration = 1) => peer.rpc("bot/action/list", { ...topic, displayGeneration });
+    const save = response => response.value?.items.find(item => item.kind === "save");
+    const hold = () => {
+      const gate = Promise.withResolvers();
+      state.holdPermission = send => { delete state.holdPermission; gate.resolve(send); };
+      return gate.promise;
+    };
+    const same = mode === "sameSlow" || mode === "sameFast";
+    state.createNote = mode !== "oldDenial";
+    const heldA = hold();
+    const first = list(a);
+    const releaseA = await heldA;
+    state.createNote = true;
+    if (!same && mode !== "oldDenial") state.visibility = "public";
+    const heldB = mode === "ordered" ? hold() : undefined;
+    const second = list(b);
+    if (heldB) {
+      const releaseB = await heldB;
+      releaseA();
+      assert.ok(save(await first));
+      releaseB();
+    } else {
+      await second;
+      releaseA();
+    }
+    const earlier = await first, fresh = save(await second);
+    assert.ok(fresh);
+    if (same) {
+      assert.ok(save(earlier));
+      assert.notEqual(save(earlier).actionId, fresh.actionId);
+    } else if (!heldB) {
+      assert.equal(earlier.error?.code, "private/stale");
+      assert.equal(save(earlier), undefined);
+    }
+    const cards = async () => (await client.rpc("bot/private/records", { ...topic, filter: "pending" })).value.cards;
+    let selected = mode === "sameSlow" ? save(earlier) : fresh;
+    if (mode === "restored") {
+      state.visibility = "private";
+      assert.equal((await invoke(fresh, "changed_again", b)).error?.code, "private/stale");
+      selected = save(await list(b, 2));
+      assert.notEqual(selected.actionId, fresh.actionId);
+    }
+    assert.deepEqual(await cards(), []);
+    const click = () => invoke(selected, "preview_once", mode === "sameSlow" ? a : b);
+    const result = await click();
+    assert.equal(result.value?.kind, "approval");
+    assert.deepEqual((await click()).value, result.value);
+    assert.deepEqual((await cards()).map(card => [card.confirmId, card.decision]), [[result.value.confirmId, "pending"]]);
+    assert.equal(state.writes, 0);
+  });
+}
+
+for (const [field, changed] of [["createNote", false], ["visibility", "public"]]) {
+  test(`reply actions: ${field} change retires peer IDs, notifies peers and fences an older list`, async t => {
+    const { client, connect, topic, pick, invoke, finish, state } = await replyRevisionFixture(t);
+    await finish(await invoke(await pick("query"), "query_peer"));
+    await finish(await invoke(await pick("plan"), "plan_peer"));
+    const a = await pick("save");
+    const peer = await connect();
+    const list = (c, displayGeneration) => c.rpc("bot/action/list", { ...topic, displayGeneration });
+    const b = (await list(peer, 1)).value.items.find(i => i.kind === "save");
+    assert.notEqual(a.actionId, b.actionId);
+    const slow = await connect();
+    const held = Promise.withResolvers();
+    state.holdPermission = send => { delete state.holdPermission; held.resolve(send); };
+    const late = list(slow, 1);
+    const release = await held.promise;
+    const original = state[field];
+    state[field] = changed;
+    const refused = await invoke(a, "invalid_a");
+    state[field] = original;
+    release();
+    assert.equal(refused.error?.code, "private/stale");
+    assert.equal((await late).error?.code, "private/stale");
+    const notice = await peer.waitForFrame(f => f.t === "bot/private/changed" && f.kind === "action" && f.revision === b.setRevision);
+    assert.equal(notice.threadId, topic.threadId);
+    assert.equal(notice.id, "retire");
+    assert.equal((await invoke(b, "invalid_b", peer)).error?.code, "private/stale");
+    const lookup = async (c, requestId) => (await c.rpc("bot/private/lookup", { ...topic, namespace: "action", requestId })).value;
+    assert.equal((await lookup(client, "invalid_a")).state, "unknown");
+    assert.equal((await lookup(peer, "invalid_b")).state, "unknown");
+    const cards = async () => (await client.rpc("bot/private/records", { ...topic, filter: "pending" })).value.cards;
+    assert.deepEqual(await cards(), []);
+    const fresh = (await list(peer, 2)).value.items.find(i => i.kind === "save");
+    assert.notEqual(fresh.actionId, b.actionId);
+    assert.equal((await invoke(a, "again_a")).error?.code, "private/stale");
+    const accepted = await invoke(fresh, "restored", peer);
+    assert.equal(accepted.value.kind, "approval");
+    assert.deepEqual((await lookup(peer, "restored")).ref.value, accepted.value);
+    assert.deepEqual((await invoke(fresh, "restored", peer)).value, accepted.value);
+    assert.equal((await cards()).length, 1);
+    assert.equal(state.writes, 0);
+  });
+}
+
+test("reply actions: a new visibility snapshot survives delayed clicks from the previous display", async t => {
+  const { connect, topic, pick, invoke, finish, state } = await replyRevisionFixture(t);
+  await finish(await invoke(await pick("query"), "query_old"));
+  await finish(await invoke(await pick("brief"), "brief_old"));
+  const old = await pick("save");
+  const peer = await connect();
+  const held = Promise.withResolvers();
+  state.holdPermission = send => { delete state.holdPermission; held.resolve(send); };
+  const late = invoke(old, "old_click");
+  const release = await held.promise;
+  state.visibility = "public";
+  const next = await peer.rpc("bot/action/list", { ...topic, displayGeneration: 1 });
+  release();
+  assert.equal((await late).error?.code, "private/stale");
+  const fresh = next.value.items.find(i => i.kind === "save");
+  assert.equal((await invoke(fresh, "new_click", peer)).value.kind, "approval");
+  assert.equal(state.writes, 0);
+});
+
+test("reply actions: every verified save target field and comment permission is bound before preview", async t => {
+  const { client, topic, pick, invoke, finish, state } = await replyRevisionFixture(t);
+  await finish(await invoke(await pick("query"), "read"));
+  await finish(await invoke(await pick("brief"), "brief"));
+  for (const [key, value] of Object.entries({ path: "moved/project", visibility: "public", access: "private",
+    confidential: true, author: 7, createNote: false, scopes: ["read_api"] })) {
+    const old = await pick("save");
+    const previous = state[key];
+    state[key] = value;
+    const refused = await invoke(old, `stale_${key}`);
+    assert.equal(refused.error?.code, "private/stale", `${key} ${JSON.stringify(refused)}`);
+    assert.deepEqual((await client.rpc("bot/private/records", { ...topic, filter: "pending" })).value.cards, []);
+    assert.equal(state.writes, 0);
+    state[key] = previous;
+    assert.equal((await invoke(old, `restored_${key}`)).error?.code, "private/stale");
+    state[key] = value;
+    const fresh = await pick("save");
+    if (key === "createNote" || key === "scopes") assert.equal(fresh, undefined);
+    else assert.notEqual(fresh.actionId, old.actionId);
+    state[key] = previous;
+  }
+  assert.equal((await invoke(await pick("save"), "fresh")).value.kind, "approval");
+  assert.equal(state.writes, 0);
+});
+
 test("private detached GitLab approvals release the turn, converge across devices and never repeat a write", async t => {
   const posts = [];
   const pushes = [];
@@ -766,7 +1090,17 @@ test("private detached GitLab approvals release the turn, converge across device
   await second.waitForFrame(f => f.t === "bot/private/changed" && f.id === confirmId && f.pushEventId === eventId && f.expiresAt === undefined);
   assert.equal((await first.rpc("bot/private/records", { ...pending, cursor })).error.code, "private/stale");
   assert.equal((await first.rpc("bot/private/records", pending)).value.cards.length, 1);
-  fx.advanceNow(BOT_DEFAULT_LIMITS.confirmationTtlMs + 1000);
+  // Exercise card expiry on live sockets. One jump past the idle deadline races the server tick.
+  let remaining = BOT_DEFAULT_LIMITS.confirmationTtlMs + 1000;
+  while (remaining > 0) {
+    const step = Math.min(remaining, BOT_DEFAULT_LIMITS.idleTimeoutMs / 2);
+    fx.advanceNow(step);
+    remaining -= step;
+    await Promise.all([first, second, old].map(async client => {
+      client.send({ t: "ping", at: Date.now() });
+      await client.waitForFrame(f => f.t === "pong");
+    }));
+  }
   assert.equal((await second.rpc("bot/private/records", pending)).value.cards.length, 0);
   assert.equal((await second.rpc("bot/private/card", { ...topic, confirmId: another.confirmId })).value.card.decision, "expired");
   await runTurn(first, "before_disconnect");

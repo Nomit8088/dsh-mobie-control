@@ -1,7 +1,8 @@
 import { detectMemorySecret } from "./memory-guard.ts";
 import { RouteOptions } from "./route-options.ts";
+import { replyReadLabels } from "./reply-action-read.ts";
 import { CoordService } from "./coord-service.ts";
-import { PrivateService, privateApprovalEnabled, privateRecordsEnabled } from "./private-service.ts";
+import { PrivateService, privateApprovalEnabled, privateRecordsEnabled, replyActionsEnabled } from "./private-service.ts";
 import {
   BOT_CAP_PRIVATE_LEGACY_LIVE, type BotPendingConfirmation,
   BOT_CAP_ROUTE_OPTIONS, isBotRouteRpcMethod, parseBotRouteRpcArgs,
@@ -419,6 +420,7 @@ export class BotWssServer {
       peers: this.#connections,
       send: (peer, frame) => this.sendFrame(peer, frame),
       visible: (session, owner, turnId) => this.turnVisible(session, { ...owner, turnId }),
+      coord: () => this.#coord,
     });
     if (options.dshDispatch && typeof this.#admission.coordEnabled === "function" && this.#ledger.coord) {
       this.#coord = new CoordService(this.#ledger,this.#admission,options.dshDispatch,this.#now,
@@ -427,6 +429,7 @@ export class BotWssServer {
         for (const peer of this.topicReaders(undefined, owner, id)) this.resetTopics(peer);
       };
       this.#ledger.coord.onChange = (row,lastSeq) => {
+        this.#privateService.invalidate(row, true);
         for (const conn of this.#connections) {
           const s = conn.session;
           if (!s?.context.coordView || conn.closed || !conn.coordWatch || s.accountId !== row.accountId || s.botId !== row.botId) continue;
@@ -874,6 +877,7 @@ export class BotWssServer {
       closedSignal: new AbortController(),
     };
     this.#connections.add(conn);
+    conn.closedSignal.signal.addEventListener("abort", () => this.#ledger.replyActions?.disconnect(conn.id), { once: true });
 
     ws.on("message", (data: RawData) => {
       void this.onClientMessage(conn, data);
@@ -2055,6 +2059,7 @@ export class BotWssServer {
   }
 
   private notifyThreadReset(sender: ConnectionContext, owner: BotAuthenticatedSession, threadId: string): void {
+    this.#privateService.invalidate({ ...owner, threadId });
     // Keep durable request digests, but never replay the erased transcript through turn/subscribe.
     const key = this.userKey(owner.botId, owner.accountId);
     const retained = this.#turnsByUser.get(key);
@@ -2113,6 +2118,10 @@ export class BotWssServer {
         const value = await this.#privateService.rpc(conn, session, frame.method, frame.args, async retry => {
           const sent = await this.rpcTurnSend(conn, session, { requestId: retry.requestId, threadId, text: "重新查询" }, livePerms, retry);
           return sent.turnId;
+        }, async (requestId, turnId, action) => {
+          const text = replyReadLabels[action.kind];
+          const sent = await this.rpcTurnSend(conn, session, { requestId, threadId, text }, livePerms, undefined, { turnId, action });
+          if (sent.turnId !== turnId) throw new BotError("private/conflict");
         });
         if (conn.closed || !this.#admission.checkRuntimeAccess(session).allowed) return;
         const response = { t: "res", id: frame.id, ok: true, value } as const;
@@ -2683,6 +2692,7 @@ export class BotWssServer {
           const actor = appConnectorAccessForSession(this.#admission, session);
           if (frame.method === "bot/gitlab/connection" && session.context.gitlabConnection === true) {
             value = await connectors.gitlab(actor, frame.args, conn.closedSignal.signal);
+            if (!["view", "list", "test"].includes(frame.args.action)) this.#privateService.invalidate({ accountId: session.accountId });
           } else if (frame.method === "bot/cteam/connection" && session.context.cteamConnection === true && livePerms.enterpriseConnectors === true) {
             value = await connectors.cteam(actor, frame.args, conn.closedSignal.signal);
           } else if (frame.method === "bot/obsidian/connection" && session.context.obsidianConnection === true) {
@@ -3121,7 +3131,9 @@ export class BotWssServer {
     args: Extract<BotReqFrame, { method: "bot/turn/send" }>["args"],
     livePerms?: BotAccountPermissions,
     retryRead?: BotPrivateRetryReadArgs,
+    read?: { turnId: string; action: NonNullable<BotSendTurnInput["replyAction"]> },
   ): Promise<Record<string, unknown>> {
+    const dedicated = !!(retryRead || read);
     const threadId = this.resolveSessionThreadId(session, args.threadId);
     // P7: only sessions that negotiated spaces may target a space or use a topic bound to one.
     const spaces = this.#options.spaces?.negotiated(session) ? this.#options.spaces : undefined;
@@ -3136,6 +3148,7 @@ export class BotWssServer {
           attachments: (args.attachments ?? []).map(a => ({ id: a.attachmentId, sha256: a.sha256 })),
           modelOverride: args.modelOverride ?? null,
           ...(retryRead ? { retryRead } : {}),
+          ...(read ? { replyAction: read.action } : {}),
           ...(args.spaceTarget !== undefined ? { spaceTarget: args.spaceTarget } : {}),
         }),
         "utf8",
@@ -3166,10 +3179,10 @@ export class BotWssServer {
       }
     }
 
-    const turnId = `turn_${randomBytes(10).toString("base64url")}`;
+    const turnId = read?.turnId ?? `turn_${randomBytes(10).toString("base64url")}`;
     const controller = new AbortController();
     const buf: TurnBuffer = {
-      privateApproval: !retryRead && privateApprovalEnabled(session),
+      privateApproval: !dedicated && privateApprovalEnabled(session),
       turnId,
       requestId: args.requestId,
       botId: session.botId,
@@ -3242,8 +3255,8 @@ export class BotWssServer {
       // Fail fast on a bound topic the session may no longer use (the engine re-checks every step).
       if (!spaceTarget && this.#ledger.spaces.threadScope(session.botId, session.accountId, threadId)) spaces.router.route(spaceActor);
     }
-    const tools = retryRead ? {} : await this.resolveTurnTools(session, assertAccess, livePerms);
-    if (!retryRead && session.context.tasks && !args.attachments?.length && this.#options.dshDispatch?.usable(session)
+    const tools = dedicated ? {} : await this.resolveTurnTools(session, assertAccess, livePerms);
+    if (!dedicated && session.context.tasks && !args.attachments?.length && this.#options.dshDispatch?.usable(session)
       && !spaceTarget && this.#ledger.spaces.threadScope(session.botId, session.accountId, threadId) === null) {
       this.#ledger.rememberTaskInput(this.taskScope(session,threadId),`user:${turnId}`,args.text);
     }
@@ -3267,13 +3280,15 @@ export class BotWssServer {
     };
     if (conn.coordThread !== threadId) delete conn.coordWatch;
     conn.coordThread = threadId;
-    const personalText = !retryRead && !spaceTarget && !args.attachments?.length && !this.#ledger.spaces.threadScope(session.botId,session.accountId,threadId)
+    const personalText = !dedicated && !spaceTarget && !args.attachments?.length && !this.#ledger.spaces.threadScope(session.botId,session.accountId,threadId)
       ? args.text : undefined;
     const iterable = this.#engine.sendTurnStream({
       ...(personalText !== undefined ? this.#coord?.hooks(conn,session,threadId,turnId,assertAccess,personalText) : {}),
       scope: threadId === session.scope.threadId ? session.scope : { ...session.scope, threadId },
-      ...(!retryRead && session.context.routeOptions && !args.attachments?.length ? { routeChoice } : {}),
+      ...(!dedicated && session.context.routeOptions && !args.attachments?.length ? { routeChoice } : {}),
       ...(privateRecordsEnabled(session) ? { privateRecords: true } : {}),
+      ...(replyActionsEnabled(session) ? { replyActions: true } : {}),
+      ...(read ? { replyAction: read.action, appConnectorActor: appConnectorAccessForSession(this.#admission, session) } : {}),
       ...(buf.privateApproval ? { privateApproval: true } : {}),
       ...(retryRead ? { retryRead } : {}),
       turnId,
@@ -3283,7 +3298,7 @@ export class BotWssServer {
       attachments: args.attachments,
       modelOverride: args.modelOverride,
       signal: controller.signal,
-      ...(!retryRead && session.context.negotiatedCaps.includes(BOT_CAP_THREAD_SUGGEST) ? { threadSuggest: true } : {}),
+      ...(!dedicated && session.context.negotiatedCaps.includes(BOT_CAP_THREAD_SUGGEST) ? { threadSuggest: true } : {}),
       ...tools,
       ...(spaceActor ? { spaceActor } : {}),
       ...(spaceTarget ? { spaceTarget } : {}),
@@ -3347,6 +3362,7 @@ export class BotWssServer {
   }
 
   private registerTurnBuffer(buf: TurnBuffer): void {
+    this.#privateService.invalidate(buf);
     this.#turnsById.set(buf.turnId, buf);
     const rk = this.reqKey(buf.botId, buf.accountId, buf.requestId);
     this.#turnsByReqKey.set(rk, buf.turnId);

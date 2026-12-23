@@ -1,11 +1,12 @@
 import { Mastra } from "@mastra/core";
 import { Memory } from "@mastra/memory";
-import { type BotActiveTurnSnapshot, type BotHistoryArgs, type BotHistoryPage, type BotPrivateCardArgs, type BotPrivateDecideArgs, type BotSchedule, type BotThreadSummary } from "@dsh-mobile/protocol";
+import { type BotActiveTurnSnapshot, type BotHistoryArgs, type BotHistoryPage, type BotPrivateCardArgs, type BotPrivateSource, type BotPrivateDecideArgs, type BotSchedule, type BotThreadSummary } from "@dsh-mobile/protocol";
 import { type BotAdmissionController } from "../admission.ts";
 import type { BotBrowserManager } from "../capabilities/browser.ts";
 import { type BotBrowserToolsProvider, type BotToolMap } from "../capabilities/registry.ts";
 import type { BotSandboxFs } from "../capabilities/sandbox-fs.ts";
 import type { BotAppConnections } from "../app-connections.ts";
+import { type ReplyIssue } from "../reply-action-read.ts";
 import type { PrivateGitlab } from "../private-gitlab.ts";
 import type { BotDshDispatch } from "../dsh-dispatch.ts";
 import type { BotPlatformSync } from "../platform-sync.ts";
@@ -169,6 +170,10 @@ export declare class MastraEngine implements BotEngine {
     cancelTurn(scope: BotActorScope, turnId: string, reason?: string): Promise<void>;
     respondConfirmation(input: BotRespondConfirmationInput): Promise<void>;
     privateDetails(ctx: PrivateContext, args: BotPrivateCardArgs): Promise<import("@dsh-mobile/protocol").BotPrivateCardResult>;
+    prepareSave(ctx: PrivateContext, source: BotPrivateSource, target: ReplyIssue): Promise<{
+        register: () => import("@dsh-mobile/protocol").BotPrivateCard;
+        targetRevision: string;
+    }>;
     decidePrivate(ctx: PrivateContext, args: BotPrivateDecideArgs): Promise<import("@dsh-mobile/protocol").BotPrivateDecideResult>;
     private consumeLive;
     private wakeLive;
@@ -186,6 +191,8 @@ export declare class MastraEngine implements BotEngine {
      */
     private assertTopicReadable;
     readTaskText(scope: Pick<BotActorScope, "botId" | "accountId" | "threadId">, messageId: string): string | null;
+    readReplyText(scope: Pick<BotActorScope, "botId" | "accountId" | "threadId">, messageId: string): string | null;
+    private originalText;
     private annotateHistory;
     private listRecentHistory;
     listThreads(scope: BotActorScope, options?: {

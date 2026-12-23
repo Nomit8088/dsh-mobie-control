@@ -1,13 +1,18 @@
-import { BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_RECORDS, BOT_PUSH_EVENT_LIFETIME_MS, BotError, isBotPrivateChanged, makeBotPushEventId, parseBotPrivateResult, parseBotPrivateRpcArgs, } from "@dsh-mobile/protocol";
+import { BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_REPLY_ACTIONS, BOT_PUSH_EVENT_LIFETIME_MS, BotError, isBotPrivateChanged, makeBotPushEventId, parseBotPrivateResult, parseBotPrivateRpcArgs, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex } from "./admission.js";
 import { appConnectorAccessForSession } from "./app-connector-access.js";
 import { isDshWriteTool } from "./capabilities/dsh-dispatch.js";
+import { actionRpc } from "./reply-action-service.js";
 export function privateRecordsEnabled({ context, groupScope }) {
     return !groupScope && context.privateRecords === true && context.negotiatedCaps.includes(BOT_CAP_PRIVATE_RECORDS);
 }
 export function privateApprovalEnabled(session) {
     return privateRecordsEnabled(session) && session.context.privateApproval === true
         && session.context.negotiatedCaps.includes(BOT_CAP_PRIVATE_APPROVAL);
+}
+export function replyActionsEnabled(session) {
+    return privateRecordsEnabled(session) && session.context.replyActions === true
+        && session.context.negotiatedCaps.includes(BOT_CAP_REPLY_ACTIONS);
 }
 function recipientKey(s) {
     return nodeSha256Hex(Buffer.from(JSON.stringify([s.nodeId, s.botId, s.accountId, s.registrationId, s.deviceId,
@@ -21,6 +26,7 @@ export class PrivateService {
     #reports = new Set();
     #retryAfter = new Map();
     #deliveries = new WeakMap();
+    #displays = new WeakMap();
     #now;
     #nextCheck = 0;
     constructor(options, hooks) {
@@ -67,14 +73,36 @@ export class PrivateService {
             return false;
         }
     }
-    async rpc(peer, session, method, raw, retry) {
+    invalidate(owner, taskOnly = false, withdrawn) {
+        for (const peer of this.hooks.peers) {
+            const display = this.#displays.get(peer);
+            const s = peer.session;
+            if (!display || !s || s.accountId !== owner.accountId || (owner.botId && s.botId !== owner.botId)
+                || (owner.threadId && display.threadId !== owner.threadId) || (taskOnly && !display.task))
+                continue;
+            if (withdrawn && withdrawn.get(peer.id) !== display.revision)
+                continue;
+            this.#displays.delete(peer);
+            if (!withdrawn)
+                this.options.ledger.replyActions.withdraw(peer.id, display.revision);
+            if (!peer.closed && replyActionsEnabled(s) && this.options.admission.checkRuntimeAccess(s).allowed) {
+                // Only withdraw a set delivered to this socket. Never forward another device's action ID.
+                this.hooks.send(peer, { t: "bot/private/changed", schemaVersion: 1, threadId: display.threadId,
+                    kind: "action", id: "retire", revision: display.revision });
+            }
+        }
+    }
+    async rpc(peer, session, method, raw, retry, startRead) {
         const { admission, ledger, engine } = this.options;
-        if (!privateRecordsEnabled(session) || (method !== "bot/private/records" && method !== "bot/private/retryRead"
-            && !privateApprovalEnabled(session)))
+        if (!privateRecordsEnabled(session))
             throw new BotError("capability/unavailable");
         const args = parseBotPrivateRpcArgs(method, raw);
         if (!args)
             throw new BotError("protocol/args-invalid");
+        const action = "displayGeneration" in args || "actionId" in args || ("namespace" in args && args.namespace === "action");
+        if (action ? !replyActionsEnabled(session) : method !== "bot/private/records" && method !== "bot/private/retryRead"
+            && !privateApprovalEnabled(session))
+            throw new BotError("capability/unavailable");
         const scope = { ...session.scope, threadId: args.threadId };
         const visible = (turnId, confirmId) => this.visible(session, scope.threadId, turnId, confirmId);
         const assertSubjectAccess = (require) => {
@@ -101,13 +129,34 @@ export class PrivateService {
         };
         const revision = assertAccess();
         let result;
-        if ("filter" in args) {
+        if (action) {
+            const response = await actionRpc(this.options, session, args, {
+                scope, assertAccess, actor: appConnectorAccessForSession(admission, session),
+                signal: AbortSignal.any([peer.closedSignal.signal, this.#stopping.signal]),
+                approval: privateApprovalEnabled(session), connectionId: peer.id, subject: recipientKey(session),
+                coord: this.hooks.coord?.(), visible, startRead, now: this.#now, consumed: () => this.invalidate(scope),
+                withdrawn: revisions => this.invalidate(scope, false, revisions),
+            });
+            assertAccess();
+            result = response;
+            if ("items" in response && "displayGeneration" in args && ledger.replyActions.currentDisplay(peer.id, args.displayGeneration)) {
+                if (response.items.length)
+                    this.#displays.set(peer, { threadId: scope.threadId, revision: response.setRevision, policy: revision,
+                        task: response.items.some(item => item.kind === "locateTask" || item.kind === "refreshTask") });
+                else
+                    this.#displays.delete(peer);
+            }
+            this.tick();
+        }
+        else if ("filter" in args) {
             if (args.filter === "pending" && !privateApprovalEnabled(session))
                 throw new BotError("capability/unavailable");
             const canSearch = scope.permissions.search && admission.checkAccountBotAccess(scope.botId, scope.accountId, "search").allowed;
             result = ledger.privateRecords.records({ ...scope, permissions: { ...scope.permissions, search: canSearch } }, args, visible, `${peer.id}:${revision}`, this.#now(), privateApprovalEnabled(session));
         }
         else if ("namespace" in args) {
+            if (args.namespace !== "decide")
+                throw new BotError("protocol/args-invalid");
             result = ledger.privateRecords.lookup(scope, args, visible);
         }
         else if ("requestId" in args) {
@@ -215,7 +264,19 @@ export class PrivateService {
         const now = this.#now();
         if (now >= this.#nextCheck) {
             this.#nextCheck = now + 1000;
+            if (this.options.privateChat?.replyActions)
+                this.options.ledger.replyActions.sweep(now);
             for (const peer of this.hooks.peers) {
+                const display = this.#displays.get(peer);
+                if (display && peer.session) {
+                    const access = admission.checkRuntimeAccess(peer.session);
+                    if (!access.allowed) {
+                        this.options.ledger.replyActions.withdraw(peer.id, display.revision);
+                        this.#displays.delete(peer);
+                    }
+                    else if (access.policy.policyRevision !== display.policy)
+                        this.invalidate({ ...peer.session, threadId: display.threadId });
+                }
                 const sent = this.#deliveries.get(peer);
                 if (!sent)
                     continue;

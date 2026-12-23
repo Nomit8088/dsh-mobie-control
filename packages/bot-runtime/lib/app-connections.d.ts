@@ -65,9 +65,17 @@ export declare class BotAppConnections {
             host: string;
         }[];
     };
-    /** Scope every approval read and write to one authorized instance. No credential or raw response escapes. */
+    /** Resolve a pasted issue link locally against a unique authorized base, including its port and subpath. */
+    resolveGitlabIssueLink(actor: AppConnectorAccess, projectUrl: string): {
+        instanceId: string;
+        revision: number;
+        projectId: string;
+    } | undefined;
+    /** Scope evidence reads and writes to one authorized instance. No credential or raw response escapes. */
+    private gitlabSession;
+    verifyGitlabProject(actor: AppConnectorAccess, instanceId: string, revision: number, signal: AbortSignal, assertAccess: () => void, id: number, path: string): Promise<boolean>;
     gitlabComments(actor: AppConnectorAccess, instanceId: string, revision: number, signal: AbortSignal, assertAccess: () => void): {
-        snapshot: (action: GitLabIssueComment) => Promise<{
+        snapshot: (action: GitLabIssueComment, requireCommentAccess?: boolean) => Promise<{
             projectId: number;
             path: string;
             visibility: string;
@@ -86,7 +94,7 @@ export declare class BotAppConnections {
     }): Promise<{
         action: string;
         items: {
-            kind: "project" | "file" | "blob" | "branch" | "issue" | "tree_entry" | "commit" | "merge_request" | "pipeline" | "job" | "note";
+            kind: "project" | "file" | "branch" | "issue" | "tree_entry" | "commit" | "merge_request" | "pipeline" | "job" | "note" | "blob";
             id?: string | number | undefined;
             iid?: number | undefined;
             projectId?: number | undefined;

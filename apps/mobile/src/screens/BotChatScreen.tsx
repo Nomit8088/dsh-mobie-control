@@ -44,6 +44,7 @@ import {
   isBotChatImageMimeType,
   isBotCoordTopicId,
   type BotAttachmentRef,
+  BOT_REPLY_ACTION_MAX_ITEMS, type BotWireAction,
   type BotComputerExecPolicy,
   type BotContextV1,
   type BotDshDispatchReceipt,
@@ -69,7 +70,8 @@ import type { ViewerMode } from "../preview/viewer/model.ts";
 import { createNativeSpeechInput } from "../speech/native.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { botAppearancePreference, botPrefKey, botThreadSuggestionKey } from "../store/bot-home-prefs.ts";
-import { replyTurnId, type BotLoadedDeliverable, type BotStoreSnapshot } from "../store/bot-store.ts";
+import { replyTurnId, type BotLoadedDeliverable, type BotStoreSnapshot, type BotStore } from "../store/bot-store.ts";
+import { ReplyActionStrip } from "../ui/codex/ReplyActionStrip.tsx";
 import { canManageConnector, connectorGuide } from "../store/bot-connector-guide.ts";
 import { planReply, type ReplyPlan } from "../chat/bot-reply-plan.ts";
 import { replyPaintStore, replyRows } from "../chat/bot-reply-view.ts";
@@ -98,6 +100,7 @@ import { useTheme } from "../theme/ThemeProvider.tsx";
 import {
   supportsBotModelOptions,
   supportsBotPrivateApproval,
+  supportsBotReplyActions,
   supportsBotRouteOptions,
   supportsBotTaskFiles,
   supportsBotTaskInteractions,
@@ -304,6 +307,18 @@ function deriveBotStatus(input: {
 }
 
 const MAX_BOT_TURN_TEXT = 64_000; // bot/turn/send counts the encoded text, including quotes.
+
+function ReplySuggestions({ store, messageId, operationTurn, onInvoke, thread }: {
+  store: BotStore; messageId?: string; operationTurn?: string;
+  onInvoke: (action: BotWireAction) => void;
+  thread?: { label: string; onPress: () => void; onDismiss: () => void };
+}) {
+  const items = useSyncExternalStore(store.replyActions.subscribe, store.replyActions.get);
+  const source = items[0]?.source;
+  const matches = source?.sourceKind === "operation" ? source.turnId === operationTurn : source?.sourceMessageId === messageId;
+  return <ReplyActionStrip items={matches ? items : []} onInvoke={onInvoke}
+    thread={matches || items.length < BOT_REPLY_ACTION_MAX_ITEMS ? thread : undefined} />;
+}
 
 export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, approvalNavigation }: BotChatScreenProps) {
   const colors = useCodexColors();
@@ -1837,9 +1852,28 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
     messageViews.set(item, view);
     return view;
   };
+  const actionsEnabled = supportsBotReplyActions(active?.context) && isConnected && !offlineReadOnly && !revoked;
+  const invokeAction = async (action: BotWireAction) => {
+    const result = await botStore.invokeReplyAction(action);
+    if (!mounted.current || !result || currentScope.current !== replyScope) return;
+    if (result.kind === "approval") location.locate(result.confirmId);
+    if (result.kind !== "navigate") return;
+    if (result.target === "approval") location.locate(result.ref);
+    if (result.target === "task" && botStore.supportsCoordTopics()) void botStore.openCoordTopic(action.source.threadId, result.ref);
+    if (result.target === "message") {
+      const rows = transcriptRowsRef.current;
+      const index = rows.findLastIndex(row => row.messageId === result.ref);
+      if (index < 0) return showToast("原消息未加载，请在本话题历史中查看", "warn");
+      setTurnFocus(previous => ({ key: rows[index]!.key, pulse: previous.pulse + 1 }));
+      reading.scrollToIndex(index, 0.75);
+    }
+  };
   const renderTranscriptItem = ({ item, index }: { item: BotTranscriptRow; index: number }) => {
     if (item.kind === "date") return <Text style={text(fonts.tiny, { textAlign: "center", color: colors.textSecondary })}>{item.date}</Text>;
-    if (item.kind === "operation" && item.turnId) return <PrivateSteps store={botStore} turnId={item.turnId} />;
+    if (item.kind === "operation" && item.turnId) return <>
+      <PrivateSteps store={botStore} turnId={item.turnId} />
+      {actionsEnabled && <ReplySuggestions store={botStore} operationTurn={item.turnId} onInvoke={invokeAction} />}
+    </>;
     if (item.kind === "report" && item.report) return <View style={[styles.resumeNotice, { backgroundColor: colors.bgElevated, borderColor: colors.borderStrong }]}>
       <Text style={text(fonts.small, { color: colors.text, flex: 1 })}>
         {item.report.kind === "milestone" ? "阶段成果" : item.report.kind === "failure" ? "任务异常" : "任务结果"}
@@ -2018,7 +2052,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
             }}
           />
         ) : null}
-        {threadSuggestion?.messageId === msg.messageId ? (
+        {!actionsEnabled && threadSuggestion?.messageId === msg.messageId ? (
           <View style={styles.threadSuggestRow}>
             <Pressable
               accessibilityRole="button"
@@ -2087,6 +2121,12 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
       const threadSpace = spaceThreadId ? spacesSnapshot.threadRoutes[spaceThreadId] : undefined;
       const space = route?.threadId === spaceThreadId ? route : threadSpace;
       return <BotReplyGroup scope={grouped} spaceKey={JSON.stringify([space?.spaceId, space?.contextId])}
+        actions={actionsEnabled && msg.messageId === latestId && <ReplySuggestions store={botStore} messageId={msg.messageId}
+          operationTurn={item.turnId ?? replyTurnId(msg)}
+          onInvoke={invokeAction} thread={threadSuggestion?.messageId === msg.messageId ? {
+            label: threadSuggestion.label, onPress: () => void handleThreadSuggestion(threadSuggestion),
+            onDismiss: () => dismissThreadSuggestion(msg.messageId),
+          } : undefined} />}
         steps={<PrivateSteps store={botStore} messageId={msg.messageId} turnId={item.turnId ?? replyTurnId(msg)} />}
         onSelectionChange={setSelectionOpen}
         onMore={() => { Keyboard.dismiss(); setMenu({ scope: readingScope, messageId: msg.messageId, position: reading.capture() }); }}
@@ -2144,6 +2184,11 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
         管理员尚未为当前账号分配可用模型，请联系管理员在 Gateway 中配置。
       </Text>
       <ActionButton label="刷新" size="sm" onPress={() => void botStore.reconnectActive()} />
+    </View>
+  ) : active?.actionUncertain && actionsEnabled ? (
+    <View style={[styles.banner, { backgroundColor: colors.bgElevated, borderBottomColor: colors.border }]}>
+      <Text style={text(fonts.tiny, { color: colors.warn, flex: 1 })}>快捷操作待核实</Text>
+      <ActionButton label="重新核实" size="sm" onPress={() => void botStore.refreshPrivateRecords()} />
     </View>
   ) : active?.lastError ? (
     <View style={[styles.banner, { backgroundColor: colors.dangerSoft, borderBottomColor: colors.border }]}>

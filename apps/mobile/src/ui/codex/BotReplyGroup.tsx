@@ -30,11 +30,12 @@ interface Props {
   onMore?: (() => void) | undefined;
   onSelectionChange?: ((open: boolean) => void) | undefined;
   steps?: ReactNode;
+  actions?: ReactNode;
   children: ReactNode;
 }
 
 export function BotReplyGroup({ scope, spaceKey, messageId, content, time, truncated, name, renderAvatar,
-  section, streaming, enter, linksEnabled, clipboard: adapter, notify, onQuote, onMore, onSelectionChange, steps, children }: Props) {
+  section, streaming, enter, linksEnabled, clipboard: adapter, notify, onQuote, onMore, onSelectionChange, steps, actions, children }: Props) {
   const clipboard = adapter?.available === false ? null : adapter;
   const colors = useCodexColors();
   const fonts = useCodexFonts();
@@ -96,8 +97,10 @@ export function BotReplyGroup({ scope, spaceKey, messageId, content, time, trunc
       </View>
     </ChatReveal>
     {tail && children}
+    {!parts.length && tail && !streaming && actions}
     {parts.length > 0 && <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center",
       paddingLeft: parts.at(-1)?.layout === "bubble" ? avatarSize + gutter : 0 }}>
+      {tail && !streaming && actions}
       {clipboard && tail && !streaming && <BubbleAction kind="copy" accessibilityLabel="复制本轮完整回答" onPress={() => copy()} />}
       {onQuote && tail && !streaming && <BubbleAction kind="quote" accessibilityLabel="引用本轮回答" onPress={() => onQuote(content, 0)} />}
       {onMore && tail && !streaming && <Pressable accessibilityRole="button" accessibilityLabel="回复更多操作" onPress={onMore}

@@ -116,7 +116,7 @@ test("A08 invalidation is a content-free signal, only card notifications carry a
   const frame = { t: "bot/private/changed", schemaVersion: 1, threadId, kind: "card", id: card.confirmId, revision: 4 };
   const pushed = { ...frame, pushEventId: `bpe_${"b".repeat(64)}`, expiresAt: 900 };
   for (const v of [frame, pushed, { ...frame, kind: "operation", id: operationId }]) assert.deepEqual(p.parseBotServerFrame(JSON.stringify(v)), v);
-  for (const v of [{ ...frame, expiresAt: 20 }, { ...frame, title: "secret" }, { ...frame, kind: "action" },
+  for (const v of [{ ...frame, expiresAt: 20 }, { ...frame, title: "secret" }, { ...pushed, kind: "action" },
     { ...pushed, kind: "operation", id: operationId }, { ...pushed, pushEventId: "forged" }]) {
     assert.throws(() => p.parseBotServerFrame(JSON.stringify(v)), { code: "protocol/bad-frame" });
   }

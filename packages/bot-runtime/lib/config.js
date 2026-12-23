@@ -485,8 +485,9 @@ export function validateBotRuntimeConfig(config) {
         records: value => typeof value === "boolean",
         accountIds: ids => Array.isArray(ids) && ids.every(isPlatformAccountId) && new Set(ids).size === ids.length,
         ...(chat.approval !== undefined ? { approval: value => typeof value === "boolean" } : {}),
+        ...(chat.replyActions !== undefined ? { replyActions: value => typeof value === "boolean" } : {}),
         ...(chat.detachedGitlab !== undefined ? { detachedGitlab: value => typeof value === "boolean" } : {}),
-    }) || (chat.approval && !chat.records) || (chat.detachedGitlab && !chat.approval))) {
+    }) || ((chat.approval || chat.replyActions) && !chat.records) || (chat.detachedGitlab && !chat.approval))) {
         throw new BotError("protocol/args-invalid", "invalid privateChat rollout or missing prerequisite");
     }
     const rollout = config.p2;

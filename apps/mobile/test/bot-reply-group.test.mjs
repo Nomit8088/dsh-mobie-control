@@ -40,7 +40,7 @@ function all(node, type) {
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
 test("私聊草稿保留引文和正文，拒绝重复、超长、换话题和撤权后的引用", () => {
-  const source = compile(`${section("const MAX_BOT_TURN_TEXT", "export function BotChatScreen")}
+  const source = compile(`${section("const MAX_BOT_TURN_TEXT", "function ReplySuggestions")}
     ${section("const updateDraft =", "// Native speech-to-draft")}
     ${section("const quoteText =", "const activeScheduleCount =")}
     exports.add = quoteText; exports.edit = editText;`);
@@ -223,7 +223,7 @@ function fixture(dev = true, scale = 1, scheme = "light") {
     botStore: { spaces: { messageRoute: () => null } }, spacesSnapshot: { threadRoutes: {} },
     avatar: "cat", accessory: "cap", title: "小鲸", bubbleAvatar: "avatar", ChatReveal: "Reveal", BotAvatar: "Avatar",
     messageRunEdges: () => ({ first: true, last: true }), botRunRoles: [], edge: {}, turnFocus: {}, recoveryMessageId: null,
-    threadSuggestion: null, computerRecordByMessageId: new Map(), dshAuthorized: false, dshHosts: new Set(), offlineReadOnly: false, isConnected: true,
+    actionsEnabled: false, threadSuggestion: null, computerRecordByMessageId: new Map(), dshAuthorized: false, dshHosts: new Set(), offlineReadOnly: false, isConnected: true,
     request: null, connectionGuide: undefined, quoteText: undefined, ParagraphActions: "ParagraphActions",
     BotReplySources: "Sources", BotMemoryCapsule: "Memory", supportsMemory: true, revoked: false, handleCopyText() {},
     pluginClipboard: { copy: async value => { copied.push(value); } }, showToast: (...args) => notices.push(args),

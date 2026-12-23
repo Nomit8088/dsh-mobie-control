@@ -1,4 +1,6 @@
-import { BotError, botResourceId, isCompleteBrowserPreview, parseBotPrivateResult, } from "@dsh-mobile/protocol";
+import { randomUUID } from "node:crypto";
+import { BOT_DEFAULT_LIMITS, BotError, botResourceId, isCompleteBrowserPreview, parseBotPrivateResult, } from "@dsh-mobile/protocol";
+import { nodeSha256Hex } from "../admission.js";
 import { MAC_BROWSER_CONFIRM } from "../capabilities/mac-browser.js";
 import { detectMemorySecret } from "../memory-guard.js";
 import { digestApproval } from "../pending-action.js";
@@ -70,19 +72,61 @@ export class PrivateApprovals {
     #options;
     constructor(options) { this.#options = options; }
     checkOriginal(card, digest) {
-        const { ledger, original } = this.#options;
+        const { ledger, original, originalAssistant } = this.#options;
         const owner = ledger.privateRecords.visibility(card.turnId);
-        if (!owner || owner.space || owner.threadId !== card.source.threadId || card.source.sourceMessageId !== `user:${card.turnId}`
+        const assistant = card.source.sourceKind === "assistant";
+        if (!owner || owner.space || owner.threadId !== card.source.threadId || card.turnId !== card.source.turnId
+            || (assistant ? !ledger.privateRecords.matchesAssistant(card.source) : card.source.sourceMessageId !== `user:${card.turnId}`)
             || ledger.coord.erasing(owner.botId, owner.accountId, owner.threadId)
             || ledger.spaces.threadScope(owner.botId, owner.accountId, owner.threadId))
             throw new BotError("confirm/mismatch");
         const grant = ledger.getGrantStatus(owner.botId, owner.accountId);
         if (!grant || grant.status !== "enabled" || grant.grantEpoch !== owner.grantEpoch)
             throw new BotError("permission/denied");
-        const text = original(owner.botId, owner.accountId, owner.threadId, card.source.sourceMessageId);
+        const text = (assistant ? originalAssistant : original)(owner.botId, owner.accountId, owner.threadId, card.source.sourceMessageId);
         if (text == null || digestApproval({ text }) !== digest)
             throw new BotError("confirm/mismatch");
         return owner;
+    }
+    /** Reads only. The returned synchronous registration runs inside the action consumption transaction. */
+    async prepareSave(ctx, source, issue) {
+        const { ledger, originalAssistant, gitlab, now, confirmationTtlMs } = this.#options;
+        const { scope } = ctx;
+        const { threadId, turnId, sourceMessageId } = source;
+        ctx.assertAccess("connectors");
+        const owner = ledger.privateRecords.visibility(turnId);
+        if (!gitlab || !owner || owner.accountId !== scope.accountId || owner.botId !== scope.botId || owner.nodeId !== scope.nodeId
+            || owner.grantEpoch !== scope.botGrantEpoch || scope.threadId !== threadId || !ledger.privateRecords.matchesAssistant(source)
+            || typeof issue.projectId !== "number" || !issue.issueId || !issue.updatedAt)
+            throw new BotError("private/stale");
+        const text = originalAssistant(scope.botId, scope.accountId, threadId, sourceMessageId);
+        if (!text || protectedText(text) || issue.messageDigest !== nodeSha256Hex(Buffer.from(text.trim()))) {
+            throw new BotError("private/stale");
+        }
+        const args = { request: { action: "comment_issue", instanceId: issue.instanceId, projectId: issue.projectId, iid: issue.iid, body: text } };
+        const textDigest = digestApproval({ text });
+        const binding = { source, turnId, confirmId: randomUUID(), argsDigest: digestApproval(args) };
+        const access = this.context(ctx, binding, textDigest);
+        const frozen = await gitlab.prepare(access, args, issue);
+        if (!frozen)
+            throw new BotError("private/stale");
+        const { sealed, instanceId, connectorRevision, target, impact, risk } = frozen;
+        const at = now();
+        const card = { ...binding, toolCallId: `save:${turnId}`, mode: "detached", title: "添加 GitLab 议题评论",
+            target, impact, risk, revision: 1, decision: "pending", execution: "not_started", needsSecondCheck: true, allowTurnGrant: false,
+            updatedAt: at, expiresAt: at + (confirmationTtlMs ?? BOT_DEFAULT_LIMITS.confirmationTtlMs) };
+        const details = gitlab.details(access, sealed);
+        if (details.some(item => protectedText(item.value)) || !parseBotPrivateResult("bot/private/card", { schemaVersion: 1, card, details, complete: true })) {
+            throw new BotError("private/stale");
+        }
+        const register = () => {
+            gitlab.details(access, sealed);
+            if (card.expiresAt <= now())
+                throw new BotError("confirm/expired");
+            ledger.privateRecords.register({ card, toolName: "bot_gitlab_write", textDigest, sealed, instanceId, connectorRevision });
+            return ledger.privateRecords.material(scope, card.confirmId).card;
+        };
+        return { register, targetRevision: frozen.targetRevision };
     }
     async prepare(ctx, source, text, runId, toolCallId, args, ttl, settlement) {
         const { ledger, storage, gitlab, now } = this.#options;

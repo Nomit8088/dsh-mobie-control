@@ -92,6 +92,7 @@ import {
   type BotThreadListArgs,
   type BotThreadSuggestion,
   type BotThreadUpdateArgs,
+  isBotCoordTopicId,
   isBotThreadSuggestion,
   isBotThreadsContext,
   parseBotThreadClearArgs,
@@ -378,7 +379,7 @@ export interface BotDeliverableReadArgs {
 
 import { BOT_CAP_ROUTE_OPTIONS, BOT_ROUTE_RPC_METHODS, isBotRouteRpcMethod, parseBotRouteRpcArgs, type BotRouteRpcArgsMap } from "./bot-route.ts";
 import { BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_PRIVATE_RPC_METHODS, isBotPrivateChanged,
-  isBotPrivateMethod, parseBotPrivateRpcArgs, type BotPrivateChanged, type BotPrivateRpcArgsMap } from "./bot-private.ts";
+  BOT_CAP_REPLY_ACTIONS, isBotPrivateMethod, parseBotPrivateRpcArgs, type BotPrivateChanged, type BotPrivateRpcArgsMap } from "./bot-private.ts";
 import { BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH, BOT_COORD_RPC_METHODS, isBotCoordChanged,
   isBotCoordMethod, parseBotCoordRpcArgs, type BotCoordChanged, type BotCoordRpcArgsMap } from "./bot-coord.ts";
 import { BOT_CAP_SPACES, BOT_SPACE_RPC_METHODS, isBotSpaceId, isBotSpaceRpcMethod, isBotTurnSpaceRoute, parseBotSpaceRpcArgs, type BotSpaceRpcArgsMap, type BotTurnSpaceRoute } from "./bot-spaces.ts";
@@ -986,7 +987,7 @@ const checkBotContextV1: Check = v => {
     turnSources,
     memory,
     threadsSummary,
-    privateRecords, privateApproval,
+    privateRecords, privateApproval, replyActions,
     agentProfile,
     skills,
     managedSkillSpaceId,
@@ -1040,6 +1041,8 @@ const checkBotContextV1: Check = v => {
     || context.threadId.startsWith("group:") || !context.negotiatedCaps.includes(BOT_CAP_PRIVATE_RECORDS))) return false;
   if (Object.hasOwn(v, "privateApproval") && (privateApproval !== true || privateRecords !== true
     || !context.negotiatedCaps.includes(BOT_CAP_PRIVATE_APPROVAL))) return false;
+  if (Object.hasOwn(v, "replyActions") && (replyActions !== true || privateRecords !== true
+    || isBotCoordTopicId(context.threadId) || !context.negotiatedCaps.includes(BOT_CAP_REPLY_ACTIONS))) return false;
   if (context.negotiatedCaps.includes(BOT_CAP_PRIVATE_LEGACY_LIVE) ? privateApproval !== true
     : context.pendingConfirmations.some(item => item.legacyLive)) return false;
   if (Object.hasOwn(v, "agentProfile") && (agentProfile !== true || !context.negotiatedCaps.includes(BOT_CAP_AGENT_PROFILE))) return false;

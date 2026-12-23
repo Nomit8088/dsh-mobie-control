@@ -10,6 +10,7 @@ import {
 import { digestApproval } from "./pending-action.ts";
 import type { Retirement } from "./engine/approval-retirement.ts";
 import type { BotActorScope } from "./types.ts";
+import { replyReadLabels, type ReplyRead } from "./reply-action-read.ts";
 
 export interface PrivateVisibility {
   accountId: string; botId: string; nodeId: string; threadId: string; grantEpoch: number;
@@ -35,6 +36,7 @@ const owns = (s: BotActorScope, v: PrivateVisibility) => s.accountId === v.accou
   && s.botGrantEpoch === v.grantEpoch && s.threadId === v.threadId;
 const retryKey = (operationId: string, call: string) => `${operationId}/${call}`;
 function stepLabel(tool: string) {
+  if (tool === "bot_reply_issue_check") return "核对查询条件";
   if (tool === "bot_web_search") return "搜索公开网页";
   if (tool === "bot_read_public_url") return "读取公开网页";
   if (tool.startsWith("bot_gitlab_")) return tool.endsWith("_write") ? "更新 GitLab" : "查询 GitLab";
@@ -117,6 +119,14 @@ export class PrivateLedger {
     return { ...owner, toolName: record.toolName, encrypted: record.sealed ?? record.receipt,
       instanceId: record.instanceId, connectorRevision: record.connectorRevision };
   }
+  matchesAssistant(source: BotPrivateSource) {
+    if (source.sourceKind !== "assistant") return false;
+    const row = this.#db.prepare(`SELECT o.body FROM private_operations o JOIN turn_intents t USING(turn_id)
+      JOIN thread_history_index h ON h.bot_id=t.bot_id AND h.account_id=t.account_id AND h.thread_id=t.thread_id
+      WHERE t.turn_id=? AND t.status='completed' AND h.role='assistant' AND h.message_id=?
+        AND h.space_id IS NULL AND h.context_id IS NULL`).get(source.turnId, source.sourceMessageId);
+    return !!row && digestApproval(JSON.parse(String(row.body)).source) === digestApproval(source);
+  }
   private operation(turnId: string): BotPrivateOperation | undefined {
     const row = this.#db.prepare("SELECT body FROM private_operations WHERE turn_id=?").get(turnId);
     return row && JSON.parse(String(row.body));
@@ -126,15 +136,15 @@ export class PrivateLedger {
     this.#db.prepare("UPDATE private_operations SET body=? WHERE turn_id=?").run(JSON.stringify(op), op.source.turnId);
     this.notice(op.source.turnId, { kind: "operation", at, revision: op.revision, operationId: op.operationId });
   }
-  begin(scope: BotActorScope, turnId: string, requestId: string, at: number, space?: BotTurnSpaceRoute, originRef?: string) {
+  begin(scope: BotActorScope, turnId: string, requestId: string, at: number, space?: BotTurnSpaceRoute, originRef?: string, action?: ReplyRead) {
     const { nodeId, botId, accountId, threadId, botGrantEpoch: grantEpoch } = scope;
     const owner: PrivateVisibility = { nodeId, botId, accountId, threadId, grantEpoch, space };
-    const operationId = `op_${id()}`;
+    const operationId = action?.operationId ?? `op_${id()}`;
     const source: BotPrivateSource = { threadId, turnId, requestId, sourceKind: originRef ? "operation" : "user",
       sourceMessageId: originRef ? operationId : `user:${turnId}`, sourceRevision: 1,
       ...(space ? { spaceId: space.spaceId, contextId: space.contextId } : {}) };
     const op: BotPrivateOperation = { operationId, source, at, revision: 0, steps: [], total: 0, truncated: false,
-      label: originRef ? "重新查询" : "工具步骤", ...(originRef ? { originRef } : {}) };
+      label: action ? `已选择 · ${replyReadLabels[action.kind]}` : originRef ? "重新查询" : "工具步骤", ...(originRef ? { originRef } : {}) };
     if (!parseBotPrivateResult("bot/private/records", { schemaVersion: 1, operations: [op], cards: [], tasks: [], snapshotRevision: 1, serverTime: at })) return;
     const result = this.#db.prepare(`INSERT INTO private_operations SELECT turn_id,?,bot_id,account_id,thread_id,?,?,? FROM turn_intents
       WHERE turn_id=? AND bot_id=? AND account_id=? AND thread_id=? AND request_id=? AND status IN ('intent','dispatched')`)
@@ -415,7 +425,7 @@ export class PrivateLedger {
         AND (? IS NULL OR thread_id=?)`).run(accountId, botId, botId, threadId ?? null, threadId ?? null);
     });
   }
-  lookup(scope: BotActorScope, args: BotPrivateLookupArgs, visible: Visible): BotPrivateLookupResult {
+  lookup(scope: BotActorScope, args: Extract<BotPrivateLookupArgs, { namespace: "decide" }>, visible: Visible): BotPrivateLookupResult {
     const row = this.#db.prepare("SELECT confirm_id FROM private_decisions WHERE bot_id=? AND account_id=? AND op=?").get(scope.botId, scope.accountId, args.operationId);
     const card = row && this.card(scope, String(row.confirm_id));
     return args.namespace === "decide" && card && sameTopic(card.source, args) && visible(card.turnId, card.confirmId)

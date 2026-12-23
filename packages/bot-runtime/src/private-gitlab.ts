@@ -4,6 +4,7 @@ import type { AppConnectorAccess } from "./app-connector-access.ts";
 import type { BotAppConnections } from "./app-connections.ts";
 import { gitlabWriteToolInputSchema, type GitLabIssueComment, type GitLabIssueTarget } from "./gitlab-api.ts";
 import { digestApproval } from "./pending-action.ts";
+import type { ReplyIssue } from "./reply-action-read.ts";
 
 interface Binding {
   readonly threadId: string;
@@ -20,6 +21,7 @@ export interface GitLabApprovalContext extends Binding {
 }
 
 interface Frozen extends Binding {
+  readonly replySave?: true;
   readonly instanceId: string;
   readonly revision: number;
   readonly target: GitLabIssueTarget;
@@ -111,7 +113,7 @@ export class PrivateGitlab {
     return item;
   }
 
-  async prepare(ctx: GitLabApprovalContext, args: Record<string, unknown>) {
+  async prepare(ctx: GitLabApprovalContext, args: Record<string, unknown>, expected?: ReplyIssue) {
     try {
       const parsed = gitlabWriteToolInputSchema.safeParse(args);
       if (!ctx.actor.negotiated?.includes("gitlab") || !parsed.success || parsed.data.request.action !== "comment_issue" ||
@@ -123,11 +125,14 @@ export class PrivateGitlab {
       assertAccess();
       const { instances, revision } = this.connections.listGitlabForTools(actor);
       const instanceId = action.instanceId ?? (instances.length === 1 ? instances[0]!.instanceId : undefined);
-      if (!instanceId) return;
-      const target = await this.connections.gitlabComments(actor, instanceId, revision, signal, assertAccess).snapshot(action);
-      const frozen = { threadId, turnId, confirmId, argsDigest, instanceId, revision, target };
+      if (!instanceId || (expected && (expected.instanceId !== instanceId || expected.revision !== revision))) return;
+      const target = await this.connections.gitlabComments(actor, instanceId, revision, signal, assertAccess).snapshot(action, !!expected);
+      if (expected && (expected.projectId !== target.projectId || expected.iid !== target.iid ||
+          (expected.projectPath !== undefined && expected.projectPath !== target.path) ||
+          expected.issueId !== target.issueId || expected.updatedAt !== target.updatedAt)) return;
+      const frozen = { threadId, turnId, confirmId, argsDigest, instanceId, revision, target, ...(expected && { replySave: true as const }) };
       const sealed = this.#seal(actor, { ...frozen, kind: "preview", action });
-      return { sealed, instanceId, connectorRevision: revision, ...summary(frozen) };
+      return { sealed, instanceId, connectorRevision: revision, targetRevision: digestApproval(target), ...summary(frozen) };
     } catch {
       // Only before retirement may an unsupported or unverifiable call stay on the serial path.
       return;
@@ -157,7 +162,7 @@ export class PrivateGitlab {
       const assertReceiptAccess = ctx.assertReceiptAccess ?? assertAccess;
       const api = this.connections.gitlabComments(actor, item.instanceId, item.revision, signal,
         () => started ? assertReceiptAccess() : assertAccess());
-      const current = await api.snapshot(action);
+      const current = await api.snapshot(action, item.replySave);
       if (digestApproval(current) !== digestApproval(item.target)) return "not_executed";
       const noteId = await api.post(current, action.body, () => {
         signal.throwIfAborted();

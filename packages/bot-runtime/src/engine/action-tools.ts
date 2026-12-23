@@ -1,5 +1,7 @@
 import { BotError } from "@dsh-mobile/protocol";
 import { z } from "zod";
+import { issueRequest, type ReplyIssue } from "../reply-action-read.ts";
+import { gitlabReadToolInputSchema } from "../gitlab-api.ts";
 import { advice, connectorOf, historyRequest, instructionOf, negated, readRequest, requestedRoute, turnIntent, type TurnIntent } from "./turn-intent.ts";
 
 type Tools = Record<string, any>;
@@ -364,6 +366,24 @@ function hasSelectedGuiTool(selected: Tools): boolean {
 }
 
 export class ActionTools {
+  /** Observe only a real projected connector call for the exact target bound from the original request. */
+  observeIssue(tools: Tools, target: ReplyIssue, verify: (result: unknown) => Promise<void>): boolean {
+    const tool = tools.bot_gitlab_read;
+    if (!tool?.execute || tool.requireApproval || !tool.inputSchema.safeParse({ request: issueRequest(target) }).success) return false;
+    const execute = tool.execute.bind(tool);
+    tool.execute = async (args: unknown, ctx: unknown) => {
+      const parsed = gitlabReadToolInputSchema.safeParse(args);
+      const request = parsed.success ? parsed.data.request : undefined;
+      const result = await execute(args, ctx);
+      if (request?.action === "get_issue" && (request.instanceId ?? target.instanceId) === target.instanceId
+        && String(request.projectId) === String(target.projectId) && request.iid === target.iid) {
+        await verify(result);
+      }
+      return result;
+    };
+    return true;
+  }
+
   private readonly hints = new Map<string, Hint>();
   private readonly computerHints = new Map<string, ComputerHint>();
 

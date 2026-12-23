@@ -9,6 +9,24 @@
 3. **单写者约束**：`ledger.sqlite` 与 `mastra.sqlite` 均使用本地 SQLite WAL，同一数据卷严禁多副本并发写入（`replicas: 1`）。
 4. **零敏感信息外泄**：Bot 系统提示词（`systemPrompt`）与模型供应商 API Key 仅存放于 Bot 节点本地 `/etc/cetus-bot/` 与本地环境变量中，绝不上传至 Gateway。
 
+## 私聊快捷操作
+
+`bots.json` 顶层的 `privateChat.replyActions` 默认关闭，依赖 `records`。在已有配置中合并以下字段，并把试用账号的平台 ID 加入 `accountIds`。空名单不会放行任何账号。保留原有审批配置和未结记录。
+
+```json
+{
+  "privateChat": {
+    "accountIds": [],
+    "records": true,
+    "replyActions": true
+  }
+}
+```
+
+1. 使用[已开启两项功能的 App](../../docs/app/development.md#新版私聊开关)重新连接，核对 `threadsSummary`、`privateRecords` 和 `replyActions`。用[已授权的 GitLab 实例](#gitlabcteam-与-obsidian)验证原题查询。普通闲聊应无建议。
+2. 若试用保存评论，另需 `privateChat.approval` 和 `privateChat.detachedGitlab` 都为 `true`。确认节点可用原连接器密钥，实例允许核对令牌范围和当前议题评论权限。不能证明时隐藏保存，保留已授权的读取。先用拒绝路径核对无外写。
+3. 出现重复消费、归属异常或执行结果不明时，按[升级与回退](../../docs/shared/compatibility.md#私聊快捷操作的升级与回退)停止新增操作并保留查证环境。降级到不认识该字段的旧节点前，从配置中移除 `replyActions`，显式设为 `false` 仍是旧版校验器的未知字段。
+
 ## DSH 任务派发的前置条件与排障
 
 可选[长期任务话题](../../docs/shared/compatibility.md#任务话题升级与回退)沿用当前个人 Bot 和主机授权。`dshDispatch.coordTopics`、`autoCreateTopics`、`autoArchiveTopics` 均默认关闭。升级前验证同一份有数据账本可由前后两个版本重开，先启用读取，再分别验证自动创建与归档。缺可信整体终态时不得用主机离线时间代替完成证明。

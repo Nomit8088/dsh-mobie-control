@@ -10,6 +10,7 @@ import {
   BOT_CAP_THREADS,
   BOT_CAP_PRIVATE_RECORDS,
   BOT_CAP_PRIVATE_APPROVAL,
+  BOT_CAP_REPLY_ACTIONS,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_MAIL_CONNECTION,
   BOT_CAP_MODEL_OPTIONS,
@@ -1263,6 +1264,22 @@ describe("optional bot context fields", () => {
   test("constants exist", () => {
     assert.equal(BOT_CAP_REASONING, "bot/v1/reasoning");
     assert.ok(BOT_REASONING_EFFORTS.includes("high"));
+  });
+  test("B01 reply actions require an explicit personal context, even if a legacy node echoes every cap", () => {
+    const echo = { ...base(), negotiatedCaps: [BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_REPLY_ACTIONS] };
+    assert.deepEqual(parseBotContextV1(echo), echo);
+    assert.equal(parseBotContextV1({ ...echo, replyActions: true }), null);
+    const records = { ...echo, threadsSummary: { activeThreadId: echo.threadId, totalCount: 1 }, privateRecords: true };
+    assert.equal(parseBotContextV1(records).replyActions, undefined);
+    const accepted = { ...records, replyActions: true };
+    assert.deepEqual(parseBotContextV1(accepted), accepted);
+    for (const cap of [BOT_CAP_THREADS, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_REPLY_ACTIONS]) {
+      assert.equal(parseBotContextV1({ ...accepted, negotiatedCaps: accepted.negotiatedCaps.filter(x => x !== cap) }), null);
+    }
+    for (const replyActions of [false, 1, "true", null]) assert.equal(parseBotContextV1({ ...accepted, replyActions }), null);
+    assert.equal(parseBotContextV1({ ...accepted, threadId: `t:bot:user:ct_${"1".repeat(32)}` }), null);
+    const { privateRecords, ...missing } = accepted;
+    assert.equal(parseBotContextV1(missing), null);
   });
   test("private markers require negotiated records and topics on personal connections, never a cap echo alone", () => {
     const echoed = { ...base(), negotiatedCaps: [BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL] };

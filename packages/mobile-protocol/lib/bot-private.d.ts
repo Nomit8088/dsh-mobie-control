@@ -1,11 +1,15 @@
 export declare const BOT_CAP_PRIVATE_RECORDS = "bot/v1/private-records";
+export declare const BOT_CAP_REPLY_ACTIONS = "bot/v1/reply-actions";
+export declare const BOT_REPLY_ACTION_MAX_ITEMS = 3;
+export declare const BOT_REPLY_ACTION_TTL_MS = 300000;
+export declare const BOT_ACTION_KINDS: readonly ["query", "brief", "plan", "save", "dispatch", "locateApproval", "locateTask", "refreshTask", "retryRead", "viewFile", "openWorkbench"];
 export declare const BOT_CAP_PRIVATE_APPROVAL = "bot/v1/private-approval";
 export declare const BOT_CAP_PRIVATE_LEGACY_LIVE = "bot/v1/private-legacy-live";
 export declare const BOT_PRIVATE_DEFAULT_LIMIT = 20;
 export declare const BOT_PRIVATE_MAX_LIMIT = 50;
 export declare const BOT_PRIVATE_PAGE_BYTES: number;
 export declare const BOT_PRIVATE_MAX_STEPS = 32;
-export declare const BOT_PRIVATE_RPC_METHODS: readonly ["bot/private/records", "bot/private/card", "bot/private/decide", "bot/private/lookup", "bot/private/retryRead"];
+export declare const BOT_PRIVATE_RPC_METHODS: readonly ["bot/private/records", "bot/private/card", "bot/private/decide", "bot/private/lookup", "bot/private/retryRead", "bot/action/list", "bot/action/invoke"];
 export type BotPrivateMethod = typeof BOT_PRIVATE_RPC_METHODS[number];
 export declare function isBotPrivateMethod(method: unknown): method is BotPrivateMethod;
 interface Version {
@@ -111,10 +115,60 @@ export interface BotPrivateDecideResult extends Version {
     operationId: string;
     card: BotPrivateCard;
 }
-export interface BotPrivateLookupArgs extends Version, BotPrivateTopic {
+export type BotActionKind = typeof BOT_ACTION_KINDS[number];
+export type BotActionSource = BotPrivateSource & {
+    sourceKind: "assistant" | "operation";
+};
+export interface BotWireAction {
+    actionId: string;
+    kind: BotActionKind;
+    source: BotActionSource;
+    setRevision: number;
+    labelKey: BotActionKind;
+    iconKey: BotActionKind;
+    expiresAt: number;
+}
+export interface BotActionListArgs extends Version, BotPrivateTopic {
+    sourceMessageId?: string;
+    displayGeneration: number;
+}
+export interface BotActionListResult extends Version {
+    setRevision: number;
+    serverTime: number;
+    items: BotWireAction[];
+}
+export interface BotActionInvokeArgs extends Version, BotPrivateTopic {
+    requestId: string;
+    actionId: string;
+    sourceMessageId: string;
+    setRevision: number;
+}
+export type BotActionResult = Version & {
+    requestId: string;
+    operationId: string;
+} & ({
+    kind: "read";
+    turnId: string;
+} | {
+    kind: "approval";
+    confirmId: string;
+} | {
+    kind: "dispatch";
+    originRef: string;
+    originRevision: number;
+    previewId?: string;
+} | {
+    kind: "navigate";
+    target: "message" | "approval" | "task" | "file" | "workbench";
+    ref: string;
+});
+export type BotPrivateLookupArgs = Version & BotPrivateTopic & ({
     namespace: "decide";
     operationId: string;
-}
+} | {
+    namespace: "action";
+    requestId: string;
+});
 export type BotPrivateLookupResult = Version & ({
     state: "pending" | "unknown";
 } | {
@@ -122,6 +176,9 @@ export type BotPrivateLookupResult = Version & ({
     ref: {
         kind: "card";
         confirmId: string;
+    } | {
+        kind: "action";
+        value: BotActionResult;
     };
 });
 export interface BotPrivateRetryReadArgs extends Version, BotPrivateTopic {
@@ -137,13 +194,15 @@ export interface BotPrivateRetryReadResult extends Version {
 export interface BotPrivateChanged extends Version {
     t: "bot/private/changed";
     threadId: string;
-    kind: "operation" | "card";
+    kind: "operation" | "card" | "action";
     id: string;
     revision: number;
     pushEventId?: string;
     expiresAt?: number;
 }
 export interface BotPrivateRpcArgsMap {
+    "bot/action/list": BotActionListArgs;
+    "bot/action/invoke": BotActionInvokeArgs;
     "bot/private/records": BotPrivateRecordsArgs;
     "bot/private/card": BotPrivateCardArgs;
     "bot/private/decide": BotPrivateDecideArgs;
@@ -151,6 +210,8 @@ export interface BotPrivateRpcArgsMap {
     "bot/private/retryRead": BotPrivateRetryReadArgs;
 }
 export interface BotPrivateResults {
+    "bot/action/list": BotActionListResult;
+    "bot/action/invoke": BotActionResult;
     "bot/private/records": BotPrivateRecordsResult;
     "bot/private/card": BotPrivateCardResult;
     "bot/private/decide": BotPrivateDecideResult;

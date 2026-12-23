@@ -5,7 +5,7 @@ import { BOT_SKILL_MAX_CONTENT_BYTES, BotError, isPlatformAccountId, } from "@ds
 import { DEFAULT_OBSIDIAN_MAX_FILE_BYTES, DEFAULT_OBSIDIAN_MAX_VAULT_BYTES, DEFAULT_OBSIDIAN_SYNC_INTERVAL_SEC, } from "./config.js";
 import { parseConnectorBaseUrl, requestConnectorJson, resolveConnectorDestination, usesIntranetConnectorRoute, } from "./connector-http.js";
 import { executeCTeamAction, probeCTeamConnection } from "./cteam-api.js";
-import { executeGitLabAction, gitlabIssueSnapshot, inspectGitlabIssueNote, isGitLabWriteAction, probeGitLabConnection, } from "./gitlab-api.js";
+import { executeGitLabAction, gitlabIssueSnapshot, gitlabProjectMatches, inspectGitlabIssueNote, isGitLabWriteAction, probeGitLabConnection, } from "./gitlab-api.js";
 import { ObsidianVault, ObsidianVaultError } from "./obsidian-vault.js";
 import { parseSkillMarkdown } from "./skills.js";
 import { BotConnectorApiError, connectorRedactor } from "./rest-api-common.js";
@@ -294,8 +294,21 @@ export class BotAppConnections {
                 instanceId: item.instanceId, alias: item.alias, host: parseConnectorBaseUrl(item.baseUrl, "gitlab").hostname,
             })) };
     }
-    /** Scope every approval read and write to one authorized instance. No credential or raw response escapes. */
-    gitlabComments(actor, instanceId, revision, signal, assertAccess) {
+    /** Resolve a pasted issue link locally against a unique authorized base, including its port and subpath. */
+    resolveGitlabIssueLink(actor, projectUrl) {
+        if (!actor.negotiated?.includes("gitlab"))
+            return;
+        const { intranetAllowed } = this.check(actor, "gitlab");
+        const { revision, value } = this.load("gitlab", actor);
+        const matches = (value ?? []).filter(item => projectUrl.startsWith(`${item.baseUrl}/`)
+            && this.available("gitlab", item, actor, revision, intranetAllowed));
+        if (matches.length !== 1)
+            return;
+        const { instanceId, baseUrl } = matches[0];
+        return { instanceId, revision, projectId: projectUrl.slice(baseUrl.length + 1) };
+    }
+    /** Scope evidence reads and writes to one authorized instance. No credential or raw response escapes. */
+    gitlabSession(actor, instanceId, revision, signal, assertAccess) {
         if (!actor.negotiated?.includes("gitlab"))
             throw unavailable();
         const { intranetAllowed } = this.check(actor, "gitlab");
@@ -315,8 +328,16 @@ export class BotAppConnections {
             current();
             return result;
         });
+        return run;
+    }
+    verifyGitlabProject(actor, instanceId, revision, signal, assertAccess, id, path) {
+        const run = this.gitlabSession(actor, instanceId, revision, signal, assertAccess);
+        return run(session => gitlabProjectMatches(session, id, path));
+    }
+    gitlabComments(actor, instanceId, revision, signal, assertAccess) {
+        const run = this.gitlabSession(actor, instanceId, revision, signal, assertAccess);
         return {
-            snapshot: (action) => run(session => gitlabIssueSnapshot(session, action)),
+            snapshot: (action, requireCommentAccess = false) => run(session => gitlabIssueSnapshot(session, action, requireCommentAccess)),
             post: (target, body, consume) => run(async (session) => {
                 if (typeof consume !== "function")
                     throw new BotError("permission/denied");

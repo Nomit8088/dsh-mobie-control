@@ -711,6 +711,26 @@ export function CheckIcon({ size = 16, color, style }: IconProps) {
   );
 }
 
+export function ChecklistIcon({ size = 16, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  return <View style={[{ width: size, height: size, justifyContent: "space-around" }, style]}>
+    {[0, 1].map(i => <View key={i} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+      <CheckIcon size={size / 2} color={ink} />
+      <View style={{ width: size * 0.44, height: size * 0.09, borderRadius: 1, backgroundColor: ink }} />
+    </View>)}
+  </View>;
+}
+
+export function SaveIcon({ size = 16, color, style }: IconProps) {
+  const ink = useIconColor(color, "secondary");
+  const line = { borderColor: ink, borderWidth: size * 0.09 };
+  return <View style={[{ width: size, height: size, ...line, borderRadius: size * 0.16,
+    alignItems: "center", justifyContent: "space-between" }, style]}>
+    <View style={{ ...line, width: "52%", height: "35%", borderTopWidth: 0 }} />
+    <View style={{ ...line, width: "70%", height: "45%", borderBottomWidth: 0 }} />
+  </View>;
+}
+
 /** Pin: a slanted needle over a rounded head. */
 export function PinIcon({ size = 16, color, style }: IconProps) {
   const ink = useIconColor(color, "secondary");

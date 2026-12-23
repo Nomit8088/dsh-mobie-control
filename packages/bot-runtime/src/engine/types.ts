@@ -16,6 +16,8 @@ import type {
   BotHistoryArgs,
   BotHistoryPage,
   BotPendingConfirmation,
+  BotPrivateCard,
+  BotPrivateSource,
   BotPrivateCardArgs,
   BotPrivateCardResult,
   BotPrivateDecideArgs,
@@ -34,6 +36,7 @@ import type {
   BotWireError,
 } from "@dsh-mobile/protocol";
 import type { AppConnectorAccess } from "../app-connector-access.ts";
+import type { ReplyIssue, ReplyRead } from "../reply-action-read.ts";
 import type { BotSessionActor } from "../admission.ts";
 import type { PendingAction } from "../pending-action.ts";
 import type { DshPreparedTarget } from "../dsh-dispatch.ts";
@@ -146,6 +149,8 @@ export interface RouteChoice {
 }
 
 export interface BotSendTurnInput {
+  readonly replyActions?: boolean;
+  readonly replyAction?: ReplyRead;
   readonly privateRecords?: boolean;
   readonly privateApproval?: boolean;
   readonly retryRead?: BotPrivateRetryReadArgs;
@@ -271,6 +276,8 @@ export interface PrivateContext {
 }
 
 export interface BotEngine {
+  readReplyText?(scope: BotActorScope, messageId: string): string | null;
+  prepareSave?(ctx: PrivateContext, source: BotPrivateSource, target: ReplyIssue): Promise<{ register: () => BotPrivateCard; targetRevision: string }>;
   enforceSpaceGrants?(): void;
   readTaskText?(scope: BotActorScope, messageId: string): string | null;
   start(): Promise<void>;

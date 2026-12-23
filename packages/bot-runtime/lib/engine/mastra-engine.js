@@ -26,6 +26,7 @@ import { dependencyMounted, discovery, guardTools, projectMcp, readSources, sele
 import { asksTaskStatus, instructionOf, permitsDelegation, requestedRoute, turnIntent } from "./turn-intent.js";
 import { selectContextHistory, selectContextMemories, contextCacheKey } from "./context-budget.js";
 import { appConnectorAccessForSchedule } from "../app-connector-access.js";
+import { readReplyIssue, replyIssueAvailable, replyIssueRequest, replyReadLabels, verifiedIssue } from "../reply-action-read.js";
 import { PrivateApprovals, liveRecord, verifyLivePreview } from "./private-approvals.js";
 import { detectMemorySecret } from "../memory-guard.js";
 import { createDshDispatchTools, isDshWriteTool } from "../capabilities/dsh-dispatch.js";
@@ -505,7 +506,8 @@ export class MastraEngine {
             url: `file:${this.#mastraDbPath}`,
         });
         this.#privateApprovals = new PrivateApprovals({ ledger: this.#ledger, storage: this.#storage,
-            now: this.#now, gitlab: options.privateGitlab,
+            now: this.#now, gitlab: options.privateGitlab, confirmationTtlMs: options.confirmationTtlMs,
+            originalAssistant: (botId, accountId, threadId, messageId) => this.readReplyText({ botId, accountId, threadId }, messageId),
             original: (botId, accountId, threadId, messageId) => this.readTaskText({ botId, accountId, threadId }, messageId) });
         this.#memory = new Memory({
             storage: this.#storage,
@@ -1844,11 +1846,21 @@ export class MastraEngine {
             attachments: (attachments ?? []).map(a => ({ id: a.attachmentId, sha256: a.sha256 })),
             modelOverride: requestedModel ?? null,
             ...(input.retryRead ? { retryRead: input.retryRead } : {}),
+            ...(input.replyAction ? { replyAction: input.replyAction } : {}),
             ...(groupContext && attachments?.length ? { attachmentBotId: attachmentScope.botId } : {}),
         }), "utf8"));
         // Settled requests can be replayed even if their attachment files or model configuration have changed.
         const previous = this.#ledger.getTurnByRequestId(intentBotId, scope.accountId, requestId);
         const records = this.#ledger.privateRecords;
+        const action = input.replyAction;
+        const actor = !groupContext && input.replyActions && input.privateRecords ? input.appConnectorActor : undefined;
+        const connections = actor ? this.#options.appConnections : undefined;
+        if (action && (!input.replyActions || !input.privateRecords || input.retryRead || groupContext || attachments?.length
+            || input.spaceTarget || modelOverride || !assertAccess || !scope.permissions.connectors || !actor || !connections
+            || actor.nodeId !== scope.nodeId || actor.accountId !== scope.accountId || actor.botId !== scope.botId
+            || actor.authEpoch.botGrant !== scope.botGrantEpoch || !action.originRef || text !== replyReadLabels[action.kind]
+            || this.#ledger.spaces.threadScope(scope.botId, scope.accountId, threadId)))
+            throw new BotError("permission/denied");
         if (input.retryRead && !previous) {
             if (!input.privateRecords || groupContext || input.spaceTarget || attachments?.length || !assertAccess
                 || requestId !== input.retryRead.requestId || text !== "重新查询" || this.#ledger.spaces.threadScope(scope.botId, scope.accountId, threadId)) {
@@ -1981,7 +1993,8 @@ export class MastraEngine {
             await this.discardTurnMessages(threadId, memory.resource, priorMessageIds, currentStreamRef);
         };
         let currentStreamRef = {};
-        const estimateFallbackTokens = () => estimateTurnTokens(receivedInput, fullText, attachmentContent?.inputTokenBudget ?? 0);
+        const estimateFallbackTokens = () => action ? 0 :
+            estimateTurnTokens(receivedInput, fullText, attachmentContent?.inputTokenBudget ?? 0);
         try {
             if (resolvedThread)
                 await this.ensureThread(scope.botId, scope.accountId, threadId, resolvedThread.title);
@@ -2019,7 +2032,60 @@ export class MastraEngine {
             }
             const userMessageId = `user:${turnId}`;
             const operation = input.privateRecords && !groupContext ? records.begin(scope, turnId, requestId, now, spaceRoute?.spaceId && (spaceRoute.mode === "primary" || spaceRoute.mode === "temporary")
-                ? { mode: spaceRoute.mode, spaceId: spaceRoute.spaceId, contextId: spaceRoute.contextId } : undefined, input.retryRead?.operationId) : undefined;
+                ? { mode: spaceRoute.mode, spaceId: spaceRoute.spaceId, contextId: spaceRoute.contextId } : undefined, input.retryRead?.operationId ?? action?.originRef, action) : undefined;
+            if (input.replyActions && operation)
+                this.#ledger.replyActions.track(scope, operation);
+            if (action) {
+                if (!operation || !memory || spaceGate || !connections || !actor || !assertAccess)
+                    throw new BotError("permission/denied");
+                const check = () => {
+                    turnController.signal.throwIfAborted();
+                    checkSpace();
+                    assertAccess("connectors");
+                    if (this.#ledger.spaces.threadScope(scope.botId, scope.accountId, threadId))
+                        throw scopeDenied();
+                    if (!replyIssueAvailable(action.issue, connections, actor))
+                        throw new BotError("connector/conflict");
+                };
+                handle.spaceCheck = check;
+                check();
+                this.#ledger.markTurnDispatched(turnId, this.#now());
+                yield { type: "started", turnId, requestId, threadId, model: effectiveModel, startedAt: now };
+                const toolCallId = randomUUID();
+                const toolName = "bot_gitlab_read";
+                records.step(turnId, toolCallId, toolName, "running", this.#now());
+                yield { type: "tool_progress", turnId, threadId, toolCallId, toolName, phase: "started", at: this.#now() };
+                const { issue, text: reply } = await readReplyIssue(action.kind, action.issue, connections, actor, turnController.signal, check);
+                check();
+                records.step(turnId, toolCallId, toolName, "succeeded", this.#now());
+                yield { type: "tool_progress", turnId, threadId, toolCallId, toolName, phase: "completed", at: this.#now() };
+                const store = await this.#storage.getStore("memory");
+                if (!store)
+                    throw new BotError("turn/failed");
+                check();
+                const assistantMessageId = `action:${turnId}`;
+                const finishedAt = Math.max(this.#now(), (this.listRecentHistory(threadId, memory.resource, 1).items[0]?.createdAt ?? 0) + 1);
+                await store.saveMessages({ messages: [{ id: assistantMessageId, threadId, resourceId: memory.resource, role: "assistant",
+                            createdAt: new Date(finishedAt), content: { format: 2, parts: [{ type: "text", text: reply }],
+                                metadata: { origin: "action", operationId: operation.operationId, originRef: action.originRef } } }] });
+                try {
+                    check();
+                    this.#ledger.coord.atomic(() => {
+                        this.#ledger.threads.indexHistoryMessages(scope.botId, scope.accountId, threadId, [{ messageId: assistantMessageId, role: "assistant", content: reply, createdAt: finishedAt }], finishedAt);
+                        records.bindAssistant(turnId, assistantMessageId, finishedAt);
+                        this.#ledger.replyActions.bind(scope, turnId, assistantMessageId);
+                        this.#ledger.replyActions.record(turnId, { ...issue, messageDigest: nodeSha256Hex(Buffer.from(reply.trim())) }, action.kind === "query" ? "result" : action.kind);
+                        this.#ledger.settleTurn(turnId, "completed", { usage: totalUsage, estimatedTokens: 0 }, finishedAt);
+                    });
+                }
+                catch (error) {
+                    await this.#memory.deleteMessages([assistantMessageId]);
+                    throw error;
+                }
+                settled = true;
+                yield { type: "terminal", turnId, requestId, threadId, status: "completed", text: reply, assistantMessageId, usage: totalUsage, finishedAt };
+                return;
+            }
             if (input.retryRead) {
                 const check = () => { turnController.signal.throwIfAborted(); checkSpace(); assertAccess("search"); };
                 if (!operation || !memory || spaceRoute?.spaceId)
@@ -2399,7 +2465,9 @@ export class MastraEngine {
                 permissionVersion: JSON.stringify([initialVersion, servers.map(s => [s.serverId, s.revision])]),
                 model: effectiveModel, tools: Object.keys(assembled.tools) });
             const scopeKey = JSON.stringify([scope.nodeId, scope.accountId, scope.botId, capabilityKey]);
-            const projection = this.#actions.project(assembled.tools, text, scopeKey, dynamic, undefined, hosts);
+            const requestedIssue = input.replyActions && operation && memory && !spaceGate && !attachments?.length && actor && connections
+                && assembled.tools.bot_gitlab_read ? replyIssueRequest(text, connections, actor) : undefined;
+            const projection = this.#actions.project(assembled.tools, requestedIssue ? "查询 GitLab" : text, scopeKey, dynamic, undefined, hosts);
             for (const id of userMcpNames) {
                 if (assembled.tools[id] && !assembled.publicMcpNames.has(id))
                     projection.tools[id] = assembled.tools[id];
@@ -2430,7 +2498,22 @@ export class MastraEngine {
                 ? discovery(this.#actions, assembled.tools, input, scopeKey, servers, checkTurn, hosts) : undefined;
             if (discover)
                 projection.tools.bot_discover_capabilities = discover.tool;
-            mounted = guardTools(stableTools(projection.tools), checkTurn);
+            let replyIssue;
+            const mount = (tools) => {
+                checkTurn();
+                const guarded = guardTools(stableTools(tools), checkTurn);
+                replyIssue = undefined;
+                if (requestedIssue && connections && actor && replyIssueAvailable(requestedIssue, connections, actor)
+                    && this.#actions.observeIssue(guarded, requestedIssue, async (result) => {
+                        const verified = await verifiedIssue(requestedIssue, result, connections, actor, turnController.signal, checkTurn);
+                        if (mounted === guarded)
+                            replyIssue = verified?.issue ?? requestedIssue;
+                    })) {
+                    replyIssue = requestedIssue;
+                }
+                return guarded;
+            };
+            mounted = mount(projection.tools);
             const scene = projection.intent === "chat" ? "chat" : /完整|报告|分析|复杂/u.test(text) ? "complex" : "work";
             assertAccess?.();
             turnController.signal.throwIfAborted();
@@ -2612,7 +2695,7 @@ export class MastraEngine {
                             if (name.startsWith("mcp_"))
                                 next.tools[name] = tool;
                     }
-                    mounted = guardTools(stableTools(next.tools), checkTurn);
+                    mounted = mount(next.tools);
                     builtSystemPrompt = prompt();
                 }
                 const update = {
@@ -3245,8 +3328,21 @@ export class MastraEngine {
                     });
                 });
             }
-            if (operation && assistantMessageId)
+            if (operation && assistantMessageId) {
+                const issue = replyIssue && connections && actor && replyIssueAvailable(replyIssue, connections, actor) ? replyIssue : undefined;
+                if (issue && !issue.issueId)
+                    records.step(turnId, randomUUID(), "bot_reply_issue_check", "succeeded", this.#now());
                 records.bindAssistant(turnId, assistantMessageId, this.#now());
+                if (input.replyActions && memory) {
+                    this.#ledger.replyActions.bind(scope, turnId, assistantMessageId, operation.source.spaceId && operation.source.contextId
+                        ? { mode: "primary", spaceId: operation.source.spaceId, contextId: operation.source.contextId } : undefined);
+                    if (issue) {
+                        const original = this.readReplyText(scope, assistantMessageId)?.trim();
+                        if (original)
+                            this.#ledger.replyActions.record(turnId, { ...issue, messageDigest: nodeSha256Hex(Buffer.from(original)) }, issue.issueId ? "result" : "query");
+                    }
+                }
+            }
             if (detachedComment) {
                 if (toolsCleanup)
                     await toolsCleanup();
@@ -3457,6 +3553,9 @@ export class MastraEngine {
         this.wakeLive(input);
     }
     privateDetails(ctx, args) { return this.#privateApprovals.details(ctx, args); }
+    prepareSave(ctx, source, target) {
+        return this.#privateApprovals.prepareSave(ctx, source, target);
+    }
     decidePrivate(ctx, args) {
         const input = { ...args, scope: ctx.scope };
         return this.#privateApprovals.decide(ctx, args, () => this.consumeLive(input), () => this.wakeLive(input));
@@ -3615,12 +3714,18 @@ export class MastraEngine {
         route.grant.check();
     }
     readTaskText(scope, messageId) {
+        return this.originalText(scope, messageId, "user");
+    }
+    readReplyText(scope, messageId) {
+        return this.originalText(scope, messageId, "assistant");
+    }
+    originalText(scope, messageId, role) {
         if (this.#ledger.coord.erasing(scope.botId, scope.accountId, scope.threadId))
             return null;
         const db = this.#historyDb ??= new DatabaseSync(this.#mastraDbPath, { readOnly: true });
         const row = db.prepare(`SELECT content FROM ${TABLE_MESSAGES}
-      WHERE thread_id = ? AND "resourceId" = ? AND id = ? AND role = 'user'`)
-            .get(scope.threadId, botResourceId(scope.botId, scope.accountId), messageId);
+      WHERE thread_id = ? AND "resourceId" = ? AND id = ? AND role = ?`)
+            .get(scope.threadId, botResourceId(scope.botId, scope.accountId), messageId, role);
         if (typeof row?.content !== "string")
             return null;
         try {

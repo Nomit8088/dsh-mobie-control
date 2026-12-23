@@ -1,5 +1,13 @@
 # 功能现状与环境依赖
 
+## 私聊快捷操作
+
+2026-12-23 在 `5b570d6` 加 CET-060 工作区增量上，从仓库根运行 `node --test packages/mobile-protocol/test/{bot-private,bot,reply-actions-protocol}.test.mjs`，35 项通过，0 跳过。覆盖旧节点仅回显能力、私聊上下文与[动作协议边界](../../packages/mobile-protocol/test/reply-actions-protocol.test.mjs)，包括异域参数、未知动作、过期集合、调用与查证返回值。App 与节点[默认关闭](compatibility.md#私聊快捷操作的升级与回退)。
+
+同一工作区运行 `node --test apps/mobile/test/reply-action-ui.test.mjs`，默认环境通过 2 项，跳过需要 React 渲染器的 2 项。用 `NODE_PATH` 指向含匹配 React 和 `react-test-renderer` 19.3.0 的 `node_modules`，补齐字体缩放测试替身后复测，[4 项均通过](../../apps/mobile/test/reply-action-ui.test.mjs)。覆盖换题与动作合计最多三项、窄屏大字换行、复制引用顺序、失效后移除交互及减少动效。签名回环中双击只调用一次，草稿保留，输入框未重挂载。原生控件由测试替身提供。
+
+真机仍需携带草稿、引用和附件走[议题查询、简报或计划、保存预览](../app/usage.md#回复下的快捷操作)，核对拒绝零写入、重复点按和双端竞争、切题重连及阅读位置。浅深色、窄屏、大字号、TalkBack、减少动效、输入法焦点和 Release 性能待实测。真实 GitLab 令牌范围、议题权限变更、评论写入与回执待授权环境验收。Notion 追加与快捷派发未开放。
+
 ## 长期任务话题
 
 基于 `f99cda1` 的工作区运行 `node --test packages/{mobile-protocol,bot-runtime}/test/p5-*.test.mjs apps/mobile/test/p5-*.test.mjs`。[签名回环](../../apps/mobile/test/p5-loop.test.mjs)使用两个本机连接、真实节点和模拟电脑，覆盖原卡、中心、追问、撤权和归档恢复。[账本测试](../../packages/bot-runtime/test/p5-ledger.test.mjs)用隔离 SQLite 和合成整体终态验证预演与并发写入。设置 `CETUS_P5_BASE` 指向带依赖和原构建产物的独立旧版根目录可复测有数据升级与回退。

@@ -5,6 +5,11 @@ import { isBotSpaceId } from "./bot-spaces.js";
 import { isBotCoordTopicId, isBotThreadId } from "./bot-threads.js";
 import { utf8 } from "./util.js";
 export const BOT_CAP_PRIVATE_RECORDS = "bot/v1/private-records";
+export const BOT_CAP_REPLY_ACTIONS = "bot/v1/reply-actions";
+export const BOT_REPLY_ACTION_MAX_ITEMS = 3;
+export const BOT_REPLY_ACTION_TTL_MS = 300_000;
+export const BOT_ACTION_KINDS = ["query", "brief", "plan", "save", "dispatch", "locateApproval", "locateTask",
+    "refreshTask", "retryRead", "viewFile", "openWorkbench"];
 export const BOT_CAP_PRIVATE_APPROVAL = "bot/v1/private-approval";
 export const BOT_CAP_PRIVATE_LEGACY_LIVE = "bot/v1/private-legacy-live";
 export const BOT_PRIVATE_DEFAULT_LIMIT = 20;
@@ -13,6 +18,7 @@ export const BOT_PRIVATE_PAGE_BYTES = 224 * 1024;
 export const BOT_PRIVATE_MAX_STEPS = 32;
 export const BOT_PRIVATE_RPC_METHODS = [
     "bot/private/records", "bot/private/card", "bot/private/decide", "bot/private/lookup", "bot/private/retryRead",
+    "bot/action/list", "bot/action/invoke",
 ];
 export function isBotPrivateMethod(method) {
     return typeof method === "string" && BOT_PRIVATE_RPC_METHODS.includes(method);
@@ -21,6 +27,7 @@ const record = (x) => !!x && typeof x === "object" && !Array.isArray(x);
 const optional = (x, name, check) => Object.hasOwn(x, name) ? { [name]: check } : {};
 const choice = (...values) => (x) => typeof x === "string" && values.includes(x);
 const id = (x) => typeof x === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(x);
+const actionMessageId = (x) => id(x) && !/^(turn|user):/.test(x);
 const threadId = (x) => isBotThreadId(x) && x.trim() === x && !x.startsWith("group:") && !isBotCoordTopicId(x);
 const bool = (x) => typeof x === "boolean";
 const positive = (x) => typeof x === "number" && platformInteger(x) && x > 0;
@@ -48,7 +55,15 @@ export function parseBotPrivateRpcArgs(method, raw) {
             });
             case "bot/private/card": return platformExact(x, { ...fields, confirmId: id });
             case "bot/private/decide": return platformExact(x, { ...fields, ...cardKey, operationId, expectedRevision: platformInteger, decision });
-            case "bot/private/lookup": return platformExact(x, { ...fields, namespace: choice("decide"), operationId });
+            case "bot/private/lookup": return x.namespace === "action"
+                ? platformExact(x, { ...fields, namespace: choice("action"), requestId: id })
+                : platformExact(x, { ...fields, namespace: choice("decide"), operationId });
+            case "bot/action/list": return platformExact(x, {
+                ...fields, displayGeneration: positive, ...optional(x, "sourceMessageId", actionMessageId),
+            });
+            case "bot/action/invoke": return platformExact(x, {
+                ...fields, requestId: id, actionId: id, sourceMessageId: actionMessageId, setRevision: platformInteger,
+            });
             case "bot/private/retryRead": return platformExact(x, { ...fields, operationId, toolCallId: id, expectedRevision: platformInteger, requestId: id });
             default: return false;
         }
@@ -85,6 +100,48 @@ function card(x) {
         ...optional(x, "evidenceRef", id), ...optional(x, "previewId", id), ...optional(x, "reasonCode", id),
     });
 }
+function actionResult(x) {
+    if (!record(x))
+        return false;
+    const base = { ...version, requestId: id, operationId };
+    switch (x.kind) {
+        case "read": return platformExact(x, { ...base, kind: choice("read"), turnId: id });
+        case "approval": return platformExact(x, { ...base, kind: choice("approval"), confirmId: id });
+        case "dispatch": return platformExact(x, { ...base, kind: choice("dispatch"), originRef: id,
+            originRevision: platformInteger, ...optional(x, "previewId", id) });
+        case "navigate": return platformExact(x, { ...base, kind: choice("navigate"),
+            target: choice("message", "approval", "task", "file", "workbench"), ref: id });
+        default: return false;
+    }
+}
+function actionList(x) {
+    let first;
+    const sameSource = (v) => {
+        if (!source(v) || v.sourceKind === "user" || !actionMessageId(v.sourceMessageId))
+            return false;
+        first ??= v;
+        return v.threadId === first.threadId && v.spaceId === first.spaceId && v.contextId === first.contextId
+            && v.requestId === first.requestId && v.turnId === first.turnId && v.sourceMessageId === first.sourceMessageId
+            && v.sourceKind === first.sourceKind && v.sourceRevision === first.sourceRevision;
+    };
+    const knownKind = choice(...BOT_ACTION_KINDS);
+    const item = (v) => {
+        if (!record(v))
+            return false;
+        const key = knownKind(v.kind) ? (k) => k === v.kind : id;
+        return platformExact(v, {
+            actionId: id, kind: id, source: sameSource, setRevision: n => n === x.setRevision,
+            labelKey: key, iconKey: key,
+            expiresAt: n => positive(n) && n > Number(x.serverTime) && n - Number(x.serverTime) <= BOT_REPLY_ACTION_TTL_MS,
+        });
+    };
+    if (!platformExact(x, { ...version, setRevision: platformInteger, serverTime: platformInteger,
+        items: rows("actionId", item, BOT_REPLY_ACTION_MAX_ITEMS) }) || !Array.isArray(x.items))
+        return false;
+    // Drop future kinds only after validating the entire set on the fresh data snapshot.
+    x.items = x.items.filter(row => knownKind(row.kind));
+    return true;
+}
 export function parseBotPrivateResult(method, raw) {
     return platformParseData(raw, x => {
         if (!record(x) || utf8(JSON.stringify(x)).length > BOT_PRIVATE_PAGE_BYTES)
@@ -101,8 +158,11 @@ export function parseBotPrivateResult(method, raw) {
             });
             case "bot/private/decide": return platformExact(x, { ...version, operationId, card: v => card(v) && v.decision !== "pending" });
             case "bot/private/lookup": return x.state === "recorded"
-                ? platformExact(x, { ...version, state: choice("recorded"), ref: v => platformExact(v, { kind: choice("card"), confirmId: id }) })
+                ? platformExact(x, { ...version, state: choice("recorded"), ref: v => platformExact(v, { kind: choice("card"), confirmId: id })
+                        || platformExact(v, { kind: choice("action"), value: actionResult }) })
                 : platformExact(x, { ...version, state: choice("pending", "unknown") });
+            case "bot/action/list": return actionList(x);
+            case "bot/action/invoke": return actionResult(x);
             case "bot/private/retryRead": return platformExact(x, { ...version, requestId: id, turnId: id });
             default: return false;
         }
@@ -112,6 +172,8 @@ export function isBotPrivateChanged(value) {
     if (!record(value))
         return false;
     const base = { ...version, t: choice("bot/private/changed"), threadId, revision: platformInteger };
+    if (value.kind === "action")
+        return platformExact(value, { ...base, kind: choice("action"), id });
     return platformExact(value, { ...base, kind: choice("operation"), id: operationId }) || platformExact(value, {
         ...base, kind: choice("card"), id,
         ...(Object.hasOwn(value, "pushEventId") ? { pushEventId: isBotPushEventId, ...optional(value, "expiresAt", positive) } : {}),

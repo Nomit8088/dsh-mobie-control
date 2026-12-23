@@ -2,6 +2,7 @@ import type { LibSQLStore } from "@mastra/libsql";
 import { type BotPrivateCard, type BotPrivateCardArgs, type BotPrivateCardResult, type BotPrivateDecideArgs, type BotPrivateDecideResult, type BotPrivateSource } from "@dsh-mobile/protocol";
 import type { BotConfirmationRow, BotLedger } from "../ledger.ts";
 import type { PrivateGitlab, GitLabApprovalContext } from "../private-gitlab.ts";
+import type { ReplyIssue } from "../reply-action-read.ts";
 import { type ApprovalTransfer } from "../private-ledger.ts";
 import type { PrivateContext } from "./types.ts";
 export declare function liveRecord(row: BotConfirmationRow, source: BotPrivateSource): {
@@ -16,11 +17,18 @@ type Options = {
     gitlab?: PrivateGitlab;
     now: () => number;
     original: (botId: string, accountId: string, threadId: string, messageId: string) => string | null;
+    originalAssistant: (botId: string, accountId: string, threadId: string, messageId: string) => string | null;
+    confirmationTtlMs?: number;
 };
 export declare class PrivateApprovals {
     #private;
     constructor(options: Options);
     private checkOriginal;
+    /** Reads only. The returned synchronous registration runs inside the action consumption transaction. */
+    prepareSave(ctx: PrivateContext, source: BotPrivateSource, issue: ReplyIssue): Promise<{
+        register: () => BotPrivateCard;
+        targetRevision: string;
+    }>;
     prepare(ctx: GitLabApprovalContext, source: BotPrivateSource, text: string, runId: string, toolCallId: string, args: Record<string, unknown>, ttl: number, settlement: ApprovalTransfer["settlement"]): Promise<boolean>;
     activate(confirmId: string): void;
     recover(): Promise<void>;

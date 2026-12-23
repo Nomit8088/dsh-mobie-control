@@ -4,6 +4,16 @@
 
 Expo 构建时仅 `EXPO_PUBLIC_CETUS_PRIVATE_CHAT_V2=1` 开启[新版私聊](usage.md#新版私聊)。未设置或设为 `0` 后重建回到原屏。节点另按[账号配置](../bot/architecture.md#私聊记录与人工审批)启用。验证开关关闭、新端对旧节点、只读记录及完整协商四种组合。离线时不得保留可操作详情。页内草稿由 [PrivateDraft](../../apps/mobile/src/chat/private-draft.ts) 管理，步骤用[按回合订阅](../../apps/mobile/src/store/private-steps.ts)，查证表与普通历史分开。
 
+[回复下的快捷操作](usage.md#回复下的快捷操作)另有[独立构建开关](../../apps/mobile/src/chat/private-chat-variant.ts)。两个开关均为 `1` 时才向节点提议该能力。仅开启新版私聊仍可单独验证记录、审批和原换题建议。用以下命令从仓库根目录导出同时开启两项的 Android JS（POSIX shell）。
+
+```bash
+EXPO_PUBLIC_CETUS_PRIVATE_CHAT_V2=1 EXPO_PUBLIC_CETUS_REPLY_ACTIONS=1 pnpm --filter @dsh-mobile/mobile export:android
+```
+
+测试时分别省略快捷操作变量、设为 `0` 和设为 `1`，另验只开快捷操作、对端仅回显能力、缺记录或缺审批的[兼容组合](../shared/compatibility.md#私聊快捷操作的升级与回退)。在有引用、附件和半段草稿时点按，核对原题记录和输入状态。切题返回、断线重连或重启后只查原请求，不能用缓存按钮重发。
+
+[按钮状态](../../apps/mobile/src/store/reply-actions.ts)仅驻留当前连接，展示时从剩余有效时间扣除请求往返，并取租约、策略与动作到期时间的最早值。发出前先保存原题和点击请求号。出现「快捷操作未发送」时检查本机存储，出现「快捷操作待核实」时只刷新原记录。
+
 在仓库根运行 `pnpm typecheck:app`、`node --test apps/mobile/test/private-*.test.mjs apps/mobile/test/bot-reply-*.test.mjs` 和 `EXPO_PUBLIC_CETUS_PRIVATE_CHAT_V2=1 pnpm --filter @dsh-mobile/mobile export:android`。组件夹具模拟视口、测量与原生输入。Android 还要以实机检查中文输入法、长按选区、键盘和底部手势、旋转、深色与大字、TalkBack 焦点、冷暖唤起、弱网恢复及帧耗时。原型与 JS 导出均不能替代此项。
 
 重连时清除可见步骤，重新获权后读回当前回合。用工具调用号合并进度，推送序号和账本修订各自比较。对同题、同空间与上下文、同回合的同一调用，已批准的卡和操作均证实执行中时，运行状态优先于迟到的等待帧。仅收到批准不能推断已执行，其他仍需确认的卡继续提示等待。同一登录、设备登记、节点与 Bot 授权范围内，按话题和回合保留手动展开状态。失权清空。历史重查在当前回合忙碌时禁用。电脑预览和目标选择器继续接收阶段变化。

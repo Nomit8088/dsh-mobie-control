@@ -88,7 +88,7 @@ export class PrivateGitlab {
             throw new BotError("confirm/mismatch");
         return item;
     }
-    async prepare(ctx, args) {
+    async prepare(ctx, args, expected) {
         try {
             const parsed = gitlabWriteToolInputSchema.safeParse(args);
             if (!ctx.actor.negotiated?.includes("gitlab") || !parsed.success || parsed.data.request.action !== "comment_issue" ||
@@ -102,12 +102,16 @@ export class PrivateGitlab {
             assertAccess();
             const { instances, revision } = this.connections.listGitlabForTools(actor);
             const instanceId = action.instanceId ?? (instances.length === 1 ? instances[0].instanceId : undefined);
-            if (!instanceId)
+            if (!instanceId || (expected && (expected.instanceId !== instanceId || expected.revision !== revision)))
                 return;
-            const target = await this.connections.gitlabComments(actor, instanceId, revision, signal, assertAccess).snapshot(action);
-            const frozen = { threadId, turnId, confirmId, argsDigest, instanceId, revision, target };
+            const target = await this.connections.gitlabComments(actor, instanceId, revision, signal, assertAccess).snapshot(action, !!expected);
+            if (expected && (expected.projectId !== target.projectId || expected.iid !== target.iid ||
+                (expected.projectPath !== undefined && expected.projectPath !== target.path) ||
+                expected.issueId !== target.issueId || expected.updatedAt !== target.updatedAt))
+                return;
+            const frozen = { threadId, turnId, confirmId, argsDigest, instanceId, revision, target, ...(expected && { replySave: true }) };
             const sealed = this.#seal(actor, { ...frozen, kind: "preview", action });
-            return { sealed, instanceId, connectorRevision: revision, ...summary(frozen) };
+            return { sealed, instanceId, connectorRevision: revision, targetRevision: digestApproval(target), ...summary(frozen) };
         }
         catch {
             // Only before retirement may an unsupported or unverifiable call stay on the serial path.
@@ -135,7 +139,7 @@ export class PrivateGitlab {
             // the separate inspect() request all need the original card and message.
             const assertReceiptAccess = ctx.assertReceiptAccess ?? assertAccess;
             const api = this.connections.gitlabComments(actor, item.instanceId, item.revision, signal, () => started ? assertReceiptAccess() : assertAccess());
-            const current = await api.snapshot(action);
+            const current = await api.snapshot(action, item.replySave);
             if (digestApproval(current) !== digestApproval(item.target))
                 return "not_executed";
             const noteId = await api.post(current, action.body, () => {

@@ -1053,9 +1053,10 @@ export interface BotContextV1 {
     readonly memory?: BotMemoryContext;
     /** Explicit node support. Requires {@link BOT_CAP_THREADS}. */
     readonly threadsSummary?: BotThreadsContext;
-    /** Both private extensions require explicit acceptance. Legacy nodes echo unrecognized caps. */
+    /** Private extensions require explicit acceptance. Legacy nodes echo unrecognized caps. */
     readonly privateRecords?: true;
     readonly privateApproval?: true;
+    readonly replyActions?: true;
     /** Explicit node support. Requires {@link BOT_CAP_AGENT_PROFILE}. */
     readonly agentProfile?: true;
     /** Explicit node support. Requires {@link BOT_CAP_SKILLS}. */

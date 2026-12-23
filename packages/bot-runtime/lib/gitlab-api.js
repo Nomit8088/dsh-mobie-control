@@ -345,11 +345,33 @@ async function approvalRead({ request, token, signal }, ...path) {
         segments: [...API, ...path], headers: { "PRIVATE-TOKEN": token },
     }, signal));
 }
-export async function gitlabIssueSnapshot(session, action) {
+export async function gitlabProjectMatches(session, id, path) {
+    if (!natural(id) || !projectPath.safeParse(path).success || connectorRedactor(session.token)(path) !== path)
+        return false;
+    const project = await approvalRead(session, "projects", String(id));
+    return project.id === id && project.path_with_namespace === path;
+}
+export async function gitlabIssueSnapshot(session, action, requireCommentAccess = false) {
     if (action.action !== "comment_issue" || !gitlabWriteActionSchema.safeParse(action).success ||
         connectorRedactor(session.token)(action.body) !== action.body)
         throw new BotConnectorApiError("invalid-input");
-    return readIssueTarget(session, action);
+    const target = await readIssueTarget(session, action);
+    if (requireCommentAccess) {
+        // Project visibility alone proves neither the token scope nor the user's permission on this issue.
+        const pat = await approvalRead(session, "personal_access_tokens", "self");
+        if (pat.active !== true || pat.revoked !== false || pat.user_id !== target.authorId ||
+            !Array.isArray(pat.scopes) || !pat.scopes.includes("api"))
+            throw new BotConnectorApiError("unavailable");
+        const query = `{project(fullPath:${JSON.stringify(target.path)}){issue(iid:"${target.iid}"){id userPermissions{createNote}}}}`;
+        const result = jsonObject(await requestConnectorJson(session.request, {
+            segments: ["api", "graphql"], query: { query }, headers: { "PRIVATE-TOKEN": session.token },
+        }, session.signal));
+        const issue = jsonObject(jsonObject(jsonObject(result.data).project).issue);
+        if (result.errors || issue.id !== `gid://gitlab/Issue/${target.issueId}` ||
+            jsonObject(issue.userPermissions).createNote !== true)
+            throw new BotConnectorApiError("unavailable");
+    }
+    return target;
 }
 async function readIssueTarget(session, action) {
     const redact = connectorRedactor(session.token);

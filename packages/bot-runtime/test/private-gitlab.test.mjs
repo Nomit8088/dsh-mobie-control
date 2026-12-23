@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { mkdirSync } from "node:fs";
 import { createServer, request } from "node:http";
@@ -50,14 +50,20 @@ async function fixture(t) {
       state.writes++;
       assert.equal(req.url, notes);
       assert.ok(state.hasPermit ? state.hasPermit() : state.starts > 0);
-      assert.deepEqual(JSON.parse(Buffer.concat(chunks)), { body });
+      assert.deepEqual(JSON.parse(Buffer.concat(chunks)), { body: state.expectedBody ?? body });
       state.afterPost?.();
       if (state.lost) return res.destroy();
       return res.writeHead(state.status ?? 201).end(JSON.stringify(state.post));
     }
     assert.equal(req.method, "GET");
     if (req.url === state.denied) return res.writeHead(403).end();
+    if (req.url.startsWith("/forge/api/graphql?")) {
+      const query = new URL(req.url, "https://example.test").searchParams.get("query");
+      assert.equal(query, '{project(fullPath:"group/repo"){issue(iid:"7"){id userPermissions{createNote}}}}');
+      return res.end(JSON.stringify({ data: { project: { issue: { id: "gid://gitlab/Issue/42", userPermissions: { createNote: state.createNote } } } } }));
+    }
     const response = new Map([
+      [`${api}/personal_access_tokens/self`, { active: true, revoked: false, user_id: 9, scopes: state.scopes }],
       [`${api}/user`, state.user], [`${api}/projects/group%2Frepo`, state.project], [`${api}/projects/23`, state.project],
       [issuePath, state.issue], [`${notes}/52`, state.note],
     ]).get(req.url);
@@ -93,6 +99,79 @@ async function fixture(t) {
     return adapter.executeOnce(context, sealed, consume, receipt => state.receipts.push(receipt));
   }
   return { service, connect, connection, ctx, actor, adapter, state, execute, consume };
+}
+
+for (const outcome of ["declined", "cancelled", "expired", "revoked", "changed", "deleted", "approved"]) {
+  test(`reply save uses the verified GitLab issue and a single detached approval · ${outcome}`, async t => {
+    const { actor, adapter, service, state, connection } = await fixture(t);
+    Object.assign(state.issue, { title: "需求一", state: "opened", description: "整理测试路径" });
+    const issue = { instanceId: connection.instanceId, revision: connection.revision, projectId: 23, iid: 7,
+      issueId: 42, updatedAt: state.issue.updated_at };
+    const replyAction = { kind: "brief", issue, operationId: `op_${randomBytes(16).toString("base64url")}`, originRef: "origin" };
+    const { f, engine, turn, scope, threadId } = await gitlabEngine(t, actor, service, adapter, { replyActions: true, replyAction });
+    const controller = new AbortController();
+    const ctx = { actor, scope: scope(threadId), signal: controller.signal, assertAccess() {} };
+    const { terminal } = await turn(threadId, "查看简报");
+    assert.equal(terminal.status, "completed");
+    state.expectedBody = state.note.body = terminal.text;
+    issue.messageDigest = createHash("sha256").update(terminal.text).digest("hex");
+    const records = f.ledger.privateRecords;
+    const list = () => records.records(ctx.scope, { schemaVersion: 1, threadId, filter: "all" }, () => true, "peer1", Date.now());
+    const { source } = list().operations[0];
+    assert.equal(source.sourceMessageId, terminal.assistantMessageId);
+    const prepare = () => engine.prepareSave(ctx, source, issue);
+    if (outcome === "approved") {
+      state.scopes = ["read_api"];
+      await assert.rejects(prepare, { code: "private/stale" });
+      state.scopes = ["api"];
+      state.createNote = false;
+      await assert.rejects(prepare, { code: "private/stale" });
+      await assert.rejects(engine.prepareSave(ctx, { ...source, sourceRevision: 99 }, issue));
+      state.createNote = true;
+      for (const change of [{ issueId: 99 }, { revision: 99 }, { updatedAt: "other" }, { messageDigest: "other" }]) {
+        await assert.rejects(engine.prepareSave(ctx, source, { ...issue, ...change }));
+      }
+    }
+    state.scopes = ["api"];
+    state.createNote = true;
+    const { register } = await prepare();
+    assert.deepEqual(list().cards, []);
+    if (outcome === "cancelled") {
+      controller.abort();
+      assert.throws(register);
+      assert.deepEqual(list().cards, []);
+      assert.equal(state.writes, 0);
+      return;
+    }
+    assert.throws(() => f.ledger.coord.atomic(() => { register(); throw new Error("rollback"); }), /rollback/);
+    assert.deepEqual(list().cards, []);
+    const card = f.ledger.coord.atomic(register);
+    const { confirmId, turnId, toolCallId, argsDigest, revision } = card;
+    const lookup = { schemaVersion: 1, threadId, confirmId };
+    assert.equal(card.needsSecondCheck, true);
+    assert.equal(card.allowTurnGrant, false);
+    assert.equal((await engine.privateDetails(ctx, lookup)).details.at(-1).value, terminal.text);
+    assert.equal(state.writes, 0);
+    state.hasPermit = () => records.card(ctx.scope, confirmId).execution === "running";
+    if (outcome === "expired") records.sweep(card.expiresAt);
+    if (outcome === "revoked") state.createNote = false;
+    if (outcome === "changed") state.issue.updated_at = "2026-12-21T10:00:00Z";
+    const decision = { ...lookup, turnId, toolCallId, argsDigest, expectedRevision: revision,
+      operationId: `op_${randomBytes(16).toString("base64url")}`,
+      decision: outcome === "declined" ? { approved: false } : { approved: true, grantScope: "once" } };
+    if (outcome === "deleted") {
+      const db = new DatabaseSync(join(f.dir, "ledger.sqlite"));
+      try { assert.equal(db.prepare("DELETE FROM thread_history_index WHERE message_id=?").run(source.sourceMessageId).changes, 1); }
+      finally { db.close(); }
+      await assert.rejects(engine.decidePrivate(ctx, decision), { code: "confirm/mismatch" });
+      assert.equal(state.writes, 0);
+      return;
+    }
+    const result = await engine.decidePrivate(ctx, decision);
+    assert.equal(result.card.execution, outcome === "approved" ? "succeeded" : "not_executed");
+    assert.deepEqual(await engine.decidePrivate(ctx, decision), result);
+    assert.equal(state.writes, outcome === "approved" ? 1 : 0);
+  });
 }
 
 test("GitLab approval freezes an authorized comment, consumes one permit and verifies the original full note", async t => {
@@ -147,15 +226,11 @@ for (const [field, change] of [
   });
 }
 
-test("GitLab restarted engine only upgrades a receipt with the approved visibility and identity", async t => {
-  const { actor, service, adapter, state } = await fixture(t);
-  state.project.issues_access_level = "private";
-  state.issue.confidential = true;
-  state.afterPost = () => { state.denied = `${notes}/52`; };
+async function gitlabEngine(t, actor, service, adapter, options = {}) {
   const { f, engine, turn, scope, model } = await setup(t, { spaces: false,
     engineOptions: { appConnections: service, privateGitlab: adapter },
     scopeOptions: { botId: actor.botId, accountId: actor.accountId, permissions: { connectors: true } },
-    turnOptions: { privateRecords: true, privateApproval: true, appConnectorActor: actor, assertAccess() {} } });
+    turnOptions: { privateRecords: true, privateApproval: true, appConnectorActor: actor, assertAccess() {}, ...options } });
   const registration = { botId: actor.botId, operationId: "op_gitlab", revision: 1 };
   f.ledger.beginPersonalOperation({ ...registration, schemaVersion: 1, platformId: IDS.platformId, nodeId: actor.nodeId,
     ownerAccountId: actor.accountId, issuedAt: Date.now(), expiresAt: Date.now() + 60_000,
@@ -166,6 +241,15 @@ test("GitLab restarted engine only upgrades a receipt with the approved visibili
   f.ledger.setGrantStatus(actor.botId, actor.accountId, "enabled", 1);
   engine.loadPersonalBot(f.ledger.listPersonalBotDefinitions().find(bot => bot.botId === actor.botId));
   const threadId = f.ledger.threads.createThread(actor.botId, actor.accountId, "test").threadId;
+  return { f, engine, turn, scope, model, threadId };
+}
+
+test("GitLab restarted engine only upgrades a receipt with the approved visibility and identity", async t => {
+  const { actor, service, adapter, state } = await fixture(t);
+  state.project.issues_access_level = "private";
+  state.issue.confidential = true;
+  state.afterPost = () => { state.denied = `${notes}/52`; };
+  const { f, engine, turn, scope, model, threadId } = await gitlabEngine(t, actor, service, adapter);
   const ctx = { actor, scope: scope(threadId), signal: new AbortController().signal, assertAccess() {} };
   await turn(threadId, "添加评论", { plan: [["bot_gitlab_write", args]], onApproval: () => assert.fail("expected detached approval") });
   const { confirmId, turnId, toolCallId, argsDigest, revision } = f.ledger.privateRecords.records(ctx.scope,

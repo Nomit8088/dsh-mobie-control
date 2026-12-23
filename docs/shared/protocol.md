@@ -9,13 +9,35 @@
 | `bot/private/records` | 原话题分页。`all` 返回可见步骤和已授权卡片，`pending` 单独读取待处理卡，需审批能力。默认 20、上限 50 项，页预算 224 KiB。游标绑定连接、范围、过滤和修订。过时后丢弃已拼页，从头有限重读。 |
 | `bot/private/card` | 读取原卡和必要详情，`complete` 为假时不能同意。 |
 | `bot/private/decide` | 提交唯一操作号、原话题与卡号、回合、工具调用、参数摘要、预期修订和人工决定。批准不代表执行成功。已允许的现场卡以 `grantScope` 区分一次与本回合，后者仅限原本支持本回合授权的命令。 |
-| `bot/private/lookup` | `decide` 命名空间按原操作号查引用。未知不能推定未执行。 |
+| `bot/private/lookup` | `decide` 命名空间按原操作号查引用。[快捷操作](#私聊快捷操作)用 `action` 和原点击请求号。未知不能推定未执行。 |
 | `bot/private/retryRead` | 仅允许服务端仍持有句柄的只读查询。新请求绑定原操作、步骤及修订，不接受任意工具参数。 |
 | `bot/private/changed` | 只通知哪条记录变化。接收端重新授权读取。独立待办的事件号与[平台事件流](platform.md#独立审批事件)一致，请求带有效期，撤销不带。 |
 
 `bot/v1/private-legacy-live` 依赖 `bot/v1/private-approval`。只有协商此能力的接收端才可收到 `legacyLive: true`。由节点根据发起回合是否采用旧现场确认标注，适用于握手、续订和实时确认。启用逐卡审批的 App 仅凭此证据识别旧现场项。新卡缺页、查证失败、无权读取或标记缺失均不可转用旧响应。未协商的接收端保持原帧结构。
 
 发送和只读重查继续使用 `bot/turn/status` 核对原话题和请求号，停止按原回合及话题校验。旧端沿用原现场协议，独立审批不可由旧决定方法代办。浏览器预览的可核验条件见[共用校验](../../packages/mobile-protocol/src/bot-private.ts)。
+
+## 私聊快捷操作
+
+`bot/v1/reply-actions` 依赖[私聊记录](#私聊记录与审批)。连接双方须协商 `bot/v1/threads`、`bot/v1/private-records` 和 `bot/v1/reply-actions`，接受上下文须有 `threadsSummary`、`privateRecords: true` 和 `replyActions: true`。保存与审批定位另验 `bot/v1/private-approval`。`bot/v1/thread-suggest` 独立协商。动作不写入历史或终帧。
+
+请求 `args` 和成功响应 `value` 均带 `schemaVersion: 1`。下表省略共同请求字段 `threadId` 及按原题传递的 `spaceId`、`contextId`。原始请求号、点击请求号、操作号和 RPC 帧号分别使用。
+
+| 方法 | 其余请求字段 | 成功结果 |
+| --- | --- | --- |
+| `bot/action/list` | 连接内递增的 `displayGeneration`，可选 `sourceMessageId` | `setRevision`、`serverTime`、`items`。没有匹配时返回空列表。 |
+| `bot/action/invoke` | `requestId`、`actionId`、`sourceMessageId`、`setRevision` | `requestId`、`operationId` 和按 `kind` 区分的结果。`read` 返回 `turnId`，`approval` 返回 `confirmId`，`navigate` 返回 `target` 与 `ref`。`dispatch` 保留给受控测试。 |
+| `bot/private/lookup` | `namespace: "action"`、原 `requestId` | `state` 为 `pending`、`unknown` 或 `recorded`。有记录时 `ref.kind` 为 `action`，`ref.value` 为含版本号的原调用结果。只查证，不重新执行。 |
+
+读取仅在原请求、话题与回合号均匹配实际回合时返回 `recorded`。已预留但尚未核实准入时，查证返回 `pending`，同号重放返回 `private/result-unknown`。已确认未启动的 `turn/quota-exceeded`、`turn/busy` 和 `turn/request-id-conflict` 会在原号查证和同参重放时返回原错误码。清题确认成功后，App 按原主体和话题清除先前的动作待查记录。
+
+`recorded/read` 证明已登记读取。恢复时，只有当前主体在原话题查到请求号与回合号均匹配的 `bot/turn/status`，且状态为 `not_dispatched`，App 才按未派发结束该条待查并提示未执行。缺少回合号、引用不符、查证权限异常、`pending` 或 `unknown` 均继续保留，禁止重发。`bot/private/changed` 的 `action` 撤下通知按当前话题和 `setRevision` 匹配，过期通知不能撤下新集合。
+
+[严格解析器](../../packages/mobile-protocol/src/bot-private.ts)要求 `displayGeneration` 为正整数。每项含唯一 `actionId`、`kind`、`source`、`setRevision`、`expiresAt` 及与 `kind` 一致的 `labelKey`、`iconKey`。单组最多三项，修订与集合相同，截止时间晚于 `serverTime` 且最多相差 300,000 毫秒。各项来源须一致，含原题、`requestId`、`turnId`、`sourceMessageId`、`sourceKind` 和 `sourceRevision`。仅接受 `assistant` 或 `operation`，禁止用 `turn:`、`user:` 临时标识代替来源。
+
+当前[节点](../bot/architecture.md#私聊快捷操作)对 `query`、`brief`、`plan` 返回 `read`，对 `save` 返回 `approval`，对 `locateApproval`、`locateTask`、`refreshTask` 返回 `navigate`。协议保留的其他种类不代表节点具备执行能力。原 `bot/private/retryRead` 仍需自身的只读重试绑定。
+
+先校验整组结构，再剔除未知动作种类。陌生字段、图标键不匹配、混用来源或未知调用结果均拒绝。`bot/private/changed` 的 `kind: "action"` 只提示重读，不能交付执行参数。任何一项认领后整组失效。同号同参只查回原结果。`private/stale` 要求重取，`private/conflict` 表示同号异参，`private/result-unknown` 只允许查证原请求。
 
 ## Bot DSH Timeline 只读能力（P1）
 

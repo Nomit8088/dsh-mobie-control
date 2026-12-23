@@ -1,7 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
-import { type BotPrivateCard, type BotPrivateDecideArgs, type BotPrivateDecision, type BotPrivateExecution, type BotPrivateLookupArgs, type BotPrivateLookupResult, type BotPrivateOperation, type BotPrivateRecordsArgs, type BotPrivateRecordsResult, type BotPrivateRetryReadArgs, type BotPrivateStep, type BotPrivateTopic, type BotTurnSpaceRoute, type BotTurnTerminalStatus, type BotTurnUsage } from "@dsh-mobile/protocol";
+import { type BotPrivateCard, type BotPrivateDecideArgs, type BotPrivateDecision, type BotPrivateExecution, type BotPrivateLookupArgs, type BotPrivateLookupResult, type BotPrivateOperation, type BotPrivateRecordsArgs, type BotPrivateRecordsResult, type BotPrivateRetryReadArgs, type BotPrivateSource, type BotPrivateStep, type BotPrivateTopic, type BotTurnSpaceRoute, type BotTurnTerminalStatus, type BotTurnUsage } from "@dsh-mobile/protocol";
 import type { Retirement } from "./engine/approval-retirement.ts";
 import type { BotActorScope } from "./types.ts";
+import { type ReplyRead } from "./reply-action-read.ts";
 export interface PrivateVisibility {
     accountId: string;
     botId: string;
@@ -56,9 +57,10 @@ export declare class PrivateLedger {
     hasNotice(eventId: string): boolean;
     ack(eventId: string): void;
     visibility(turnId: string, confirmId?: string): PrivateVisibility | undefined;
+    matchesAssistant(source: BotPrivateSource): boolean;
     private operation;
     private save;
-    begin(scope: BotActorScope, turnId: string, requestId: string, at: number, space?: BotTurnSpaceRoute, originRef?: string): BotPrivateOperation | undefined;
+    begin(scope: BotActorScope, turnId: string, requestId: string, at: number, space?: BotTurnSpaceRoute, originRef?: string, action?: ReplyRead): BotPrivateOperation | undefined;
     bindAssistant(turnId: string, messageId: string, now: number): void;
     step(turnId: string, call: string, tool: string, state: StepState, now: number, read?: {
         query: string;
@@ -100,7 +102,9 @@ export declare class PrivateLedger {
     finish(turnId: string, status: BotTurnTerminalStatus, now: number): void;
     recover(now: number): void;
     purge(botId: string | null, accountId: string, threadId?: string, now?: number): void;
-    lookup(scope: BotActorScope, args: BotPrivateLookupArgs, visible: Visible): BotPrivateLookupResult;
+    lookup(scope: BotActorScope, args: Extract<BotPrivateLookupArgs, {
+        namespace: "decide";
+    }>, visible: Visible): BotPrivateLookupResult;
     records(scope: BotActorScope, args: BotPrivateRecordsArgs, visible: Visible, nonce: string, now?: number, withCards?: boolean): BotPrivateRecordsResult;
 }
 export {};

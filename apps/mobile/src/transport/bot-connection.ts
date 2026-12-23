@@ -25,7 +25,8 @@ import {
   BOT_CAP_DSH_DISPATCH,
   BOT_CAP_ROUTE_OPTIONS,
   BOT_CAP_PENDING_DISPATCH, BOT_CAP_COORD_VIEW, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_PLAN, BOT_CAP_TASK_PUSH, isBotCoordMethod, parseBotCoordRpcArgs,
-  BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE, isBotPrivateMethod, parseBotPrivateRpcArgs, parseBotPrivateResult,
+  BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_CAP_REPLY_ACTIONS,
+  isBotPrivateMethod, parseBotPrivateRpcArgs, parseBotPrivateResult,
   type BotPrivateMethod, type BotPrivateRpcArgsMap, type BotPrivateSource,
   isBotRouteRpcMethod,
   parseBotRouteRpcArgs,
@@ -111,7 +112,7 @@ import {
   type PlatformTime,
 } from "@dsh-mobile/protocol";
 import { platformEd25519Verify } from "../agent/platform-verify.ts";
-import { PRIVATE_CHAT_V2 } from "../chat/private-chat-variant.ts";
+import { PRIVATE_CHAT_V2, REPLY_ACTIONS } from "../chat/private-chat-variant.ts";
 import type { DeviceCrypto } from "../contracts/crypto.ts";
 import type { PlatformTransportGeneration } from "../contracts/platform-transport.ts";
 import type {
@@ -161,6 +162,7 @@ export const BOT_CLIENT_CAPS = [
   BOT_CAP_THREADS,
   BOT_CAP_THREAD_SUGGEST,
   ...(PRIVATE_CHAT_V2 ? [BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE] : []),
+  ...(REPLY_ACTIONS ? [BOT_CAP_REPLY_ACTIONS] : []),
   BOT_CAP_AGENT_PROFILE,
   BOT_CAP_SKILLS,
   BOT_CAP_MANAGED_SKILLS,
@@ -188,6 +190,11 @@ export function supportsBotPrivateApproval(context: BotContextV1 | null | undefi
   return supportsBotPrivateRecords(context) && context?.privateApproval === true && context.negotiatedCaps.includes(BOT_CAP_PRIVATE_APPROVAL);
 }
 
+export function supportsBotReplyActions(context: BotContextV1 | null | undefined): boolean {
+  return REPLY_ACTIONS && supportsBotPrivateRecords(context) && context?.replyActions === true
+    && context.negotiatedCaps.includes(BOT_CAP_REPLY_ACTIONS);
+}
+
 function privateResponse(method: BotPrivateMethod, args: BotPrivateRpcArgsMap[BotPrivateMethod], value: unknown, acceptsCards: boolean) {
   const result = parseBotPrivateResult(method, value);
   if (!result) return null;
@@ -201,7 +208,12 @@ function privateResponse(method: BotPrivateMethod, args: BotPrivateRpcArgsMap[Bo
       || !result.cards.every(row => matches(row.source) && (!pending || row.decision === "pending"))) return null;
   }
   if ("card" in result && (!("confirmId" in args) || args.confirmId !== result.card.confirmId || !matches(result.card.source))) return null;
-  if ("operationId" in result && (!("decision" in args) || args.operationId !== result.operationId
+  if ("items" in result && (!("displayGeneration" in args) || !result.items.every(({ source }) => matches(source)
+    && (!args.sourceMessageId || args.sourceMessageId === source.sourceMessageId)))) return null;
+  if ("state" in result && result.state === "recorded" && (!("namespace" in args) || (result.ref.kind === "action"
+    ? args.namespace !== "action" || args.requestId !== result.ref.value.requestId : args.namespace !== "decide"))) return null;
+  if ("kind" in result && (result.kind === "dispatch" || (result.kind === "approval" && !acceptsCards))) return null;
+  if ("operationId" in result && "card" in result && (!("decision" in args) || args.operationId !== result.operationId
     || args.toolCallId !== result.card.toolCallId || args.argsDigest !== result.card.argsDigest || args.turnId !== result.card.turnId)) return null;
   if ("requestId" in result && (!("requestId" in args) || args.requestId !== result.requestId)) return null;
   return result;
@@ -415,6 +427,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
     let acceptsCoordChanges = false;
     let acceptsPrivateRecords = false;
     let acceptsPrivateApproval = false;
+    let acceptsActions = false;
 
     const failAllPending = (error: unknown) => {
       for (const [id, entry] of pendingRpcs.entries()) {
@@ -640,6 +653,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
         acceptsCoordChanges = !shared && ctx.coordView === true && ctx.negotiatedCaps.includes(BOT_CAP_COORD_VIEW);
         acceptsPrivateRecords = !shared && offer.caps.includes(BOT_CAP_PRIVATE_RECORDS) && supportsBotPrivateRecords(ctx);
         acceptsPrivateApproval = acceptsPrivateRecords && offer.caps.includes(BOT_CAP_PRIVATE_APPROVAL) && supportsBotPrivateApproval(ctx);
+        acceptsActions = acceptsPrivateRecords && offer.caps.includes(BOT_CAP_REPLY_ACTIONS) && supportsBotReplyActions(ctx);
         if (shared && (!acceptsGroupPushes || ctx.multiUserGroups !== true || !ctx.negotiatedCaps.includes(BOT_CAP_MULTI_USER_GROUPS))) {
           stop({ code: 1008, reason: "groups-unsupported", error: new BotError("capability/unavailable") });
           return;
@@ -672,7 +686,9 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
           let privateRequest: { method: BotPrivateMethod; args: BotPrivateRpcArgsMap[BotPrivateMethod] } | undefined;
           if (isBotPrivateMethod(method)) {
             const read = method === "bot/private/records" || method === "bot/private/retryRead";
-            if (!(read ? acceptsPrivateRecords : acceptsPrivateApproval)) return Promise.reject(new BotError("capability/unavailable"));
+            const action = method === "bot/action/list" || method === "bot/action/invoke"
+              || (method === "bot/private/lookup" && "namespace" in args && args.namespace === "action");
+            if (!(action ? acceptsActions : read ? acceptsPrivateRecords : acceptsPrivateApproval)) return Promise.reject(new BotError("capability/unavailable"));
             const parsed = parseBotPrivateRpcArgs(method, args);
             if (!parsed) return Promise.reject(new BotError("protocol/args-invalid"));
             if ("filter" in parsed && parsed.filter === "pending" && !acceptsPrivateApproval) {
@@ -882,7 +898,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
           if (acceptsCoordChanges) options.onPush(frame);
           return;
         case "bot/private/changed":
-          if (frame.kind === "operation" ? acceptsPrivateRecords : acceptsPrivateApproval) options.onPush(frame);
+          if (frame.kind === "action" ? acceptsActions : frame.kind === "operation" ? acceptsPrivateRecords : acceptsPrivateApproval) options.onPush(frame);
           return;
         case "bot/turn/started":
         case "bot/turn/delta":

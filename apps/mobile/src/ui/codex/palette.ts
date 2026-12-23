@@ -74,6 +74,8 @@ export interface CodexColors {
   accent: string;
   accentInk: string;
   accentSoft: string;
+  replyActionInk: string;
+  replyActionTint: string;
   online: string;
   onlineSoft: string;
   warn: string;
@@ -115,6 +117,8 @@ export const CODEX_COLORS: Record<"dark" | "light", CodexColors> = {
     accent: "#FFFFFF",
     accentInk: "#000000",
     accentSoft: "#27272A",
+    replyActionInk: "#B9C0FF",
+    replyActionTint: "#313553",
     online: "#4ADE80",
     onlineSoft: "#052E16",
     warn: "#FBBF24",
@@ -150,6 +154,8 @@ export const CODEX_COLORS: Record<"dark" | "light", CodexColors> = {
     accent: "#0D0D0D",
     accentInk: "#FFFFFF",
     accentSoft: "#EDEDEE",
+    replyActionInk: "#4856BE",
+    replyActionTint: "#EEF0FF",
     online: "#15803D",
     onlineSoft: "#DCFCE7",
     warn: "#92400E",

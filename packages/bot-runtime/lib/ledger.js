@@ -7,6 +7,7 @@ import { TaskService } from "./task-service.js";
 import { PersonalQueue } from "./personal-queue.js";
 import { CoordLedger } from "./coord-ledger.js";
 import { PrivateLedger } from "./private-ledger.js";
+import { ReplyActionLedger } from "./reply-action-ledger.js";
 import { PersonalOpen } from "./personal-open.js";
 import { TaskFileStore } from "./task-files.js";
 import { TaskCommands } from "./task-command.js";
@@ -348,6 +349,7 @@ export class BotLedger {
     }
     skills;
     privateRecords;
+    replyActions;
     #spaces;
     #spaceMemory;
     #spaceTransfers;
@@ -407,6 +409,7 @@ export class BotLedger {
         this.memories = new BotMemoryStore(this.#db);
         this.threads = new BotThreadStore(this.#db, (botId, accountId, threadId) => {
             this.coord.purge(botId, accountId, threadId);
+            this.replyActions.purge(botId, accountId, threadId);
             this.privateRecords.purge(botId, accountId, threadId);
         }, (bot, account) => {
             const hidden = this.#db.prepare('SELECT threadId FROM coord_erasing WHERE botId=? AND accountId=?').all(bot, account)
@@ -711,6 +714,7 @@ export class BotLedger {
         }
         // Ensure singleton row exists
         this.privateRecords = new PrivateLedger(this.#db, fn => this.runTransaction(fn));
+        this.replyActions = new ReplyActionLedger(this.#db, fn => this.runTransaction(fn));
         this.#db
             .prepare(`
         INSERT OR IGNORE INTO node_trust_state (id, last_trusted_now, updated_at)
@@ -1084,6 +1088,7 @@ export class BotLedger {
                 const prev = this.getGrantStatus(grant.botId, grant.accountId);
                 if (prev && (grant.status !== "enabled" || grant.grantEpoch !== prev.grantEpoch)) {
                     this.privateRecords.purge(grant.botId, grant.accountId, undefined, now);
+                    this.replyActions.purge(grant.botId, grant.accountId);
                 }
                 upsertGrant.run(grant.botId, grant.accountId, grant.status, grant.grantEpoch, now);
             }
@@ -1094,6 +1099,7 @@ export class BotLedger {
             for (const row of existingGrants) {
                 if (!seenKeys.has(`${row.bot_id}\0${row.account_id}`) && row.status !== "revoked") {
                     this.privateRecords.purge(row.bot_id, row.account_id, undefined, now);
+                    this.replyActions.purge(row.bot_id, row.account_id);
                     upsertGrant.run(row.bot_id, row.account_id, "revoked", row.grant_epoch + 1, now);
                 }
             }
@@ -1328,10 +1334,12 @@ export class BotLedger {
                 if (mode || this.threads.getThread(botId, accountId, threadId))
                     continue;
                 this.privateRecords.purge(botId, accountId, threadId, now);
+                this.replyActions.purge(botId, accountId, threadId);
                 this.coord.purge(botId, accountId, threadId);
             }
             this.coord.sweep(now, true);
             this.privateRecords.recover(now);
+            this.replyActions.recover();
             this.#db.prepare(`UPDATE confirmations SET status='expired',settled_at=? WHERE status='pending'
         AND turn_id IN (SELECT turn_id FROM turn_intents WHERE status IN ('intent','dispatched'))`).run(now);
             const dispatched = this.#db
@@ -1690,8 +1698,10 @@ export class BotLedger {
     }
     writeGrantStatus(botId, accountId, status, grantEpoch, now) {
         const prev = this.getGrantStatus(botId, accountId);
-        if (prev && (status !== "enabled" || grantEpoch !== prev.grantEpoch))
+        if (prev && (status !== "enabled" || grantEpoch !== prev.grantEpoch)) {
             this.privateRecords.purge(botId, accountId, undefined, now);
+            this.replyActions.purge(botId, accountId);
+        }
         this.#db
             .prepare(`
         INSERT INTO bot_grants (bot_id, account_id, status, grant_epoch, updated_at)

@@ -249,6 +249,7 @@ export interface BotRuntimeConfig {
     readonly privateChat?: {
         readonly accountIds: readonly string[];
         readonly records: boolean;
+        readonly replyActions?: boolean;
         readonly approval?: boolean;
         readonly detachedGitlab?: boolean;
     };
