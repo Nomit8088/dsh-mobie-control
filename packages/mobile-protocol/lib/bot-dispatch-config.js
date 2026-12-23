@@ -14,6 +14,8 @@ import { utf8 } from "./util.js";
 export const BOT_CAP_DISPATCH_CONFIG = "bot/v1/dispatch-config";
 export const BOT_DSH_CONFIG = "dispatch/config-v1";
 export const BOT_DSH_CONFIG_HEADER = "x-cetus-dispatch-config";
+/** Discovery hint only. The signed lease and Bridge independently enforce the route. */
+export const BOT_DSH_CONFIG_ROUTE_HEADER = "x-cetus-dispatch-route";
 export const PLATFORM_BOT_NODE_DSH_CONFIG_LEASES_PATH = "/api/v1/bot-nodes/dsh-config-leases";
 export const BOT_DSH_CONFIG_ORDINARY_METHODS = [
     "dispatch/catalog",

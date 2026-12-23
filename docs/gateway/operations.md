@@ -132,6 +132,16 @@ Gateway schema 17 已彻底移除平台侧 GitHub App 连接器与相关路由/�
 
 Gateway schema 18 新增 Bot 调度 DSH 主机所需的 `platform_bot_dsh_endpoints` 与 `platform_bot_host_grants` 两张表，从 17 升级时不改动既有数据，升级前照常备份 SQLite 与见证文件。账号详情「Bot 权限」可开启 `dshDispatch`（仅在节点上报该能力时生效），并列出该账号已开启的逐机授权。管理员只能撤销授权，开启须由主机固定 owner 本人在 App 中操作。每条授权记录最后操作者 `actor_id`：owner 本人、执行撤销的管理员，或权限、所有权、节点变化引发的自动撤销 `local:bot-dsh-authority`。[授权规则](../shared/platform.md#bot--dsh-逐机调度授权)
 
+### 派发前配置与旧版兼容
+
+管理员打开「账号详情 → Bot 权限 → DSH 工作台授权」，在已授权电脑行查看派发策略。网关默认支持新版配对租约，同时兼容旧派发。一般试用保留「兼容旧派发」即可。强制策略独立于电脑授权，不能替用户授权电脑或开启 Bot 派发权限。受管任务主机不适用此策略。
+
+1. 核对所属节点和电脑 ID，确认 Bot 节点与电脑 Bridge 均支持配对租约，已开启派发配置，并用测试账号完成一次新版派发。
+2. 需要阻止旧派发时，点「强制派发前配置」。网关立即停止签发旧租约。刷新页面，等「已提交，待主机确认」变为「主机已确认生效」后再验证新版配对租约。若长时间未确认，检查电脑连接及控制通道回执。
+3. 回退时点「恢复兼容旧派发」。主机确认回退策略前仍拒绝旧租约。若 Bridge 本地另有强制限制，还需单独核对电脑配置。网关显示的生效状态仅代表主机确认了对应授权与策略版本。
+
+同源管理员 API 为 `GET/POST /api/v1/admin/bot-accounts/<accountId>/dsh-config-policies`。GET 返回 `grants`，每行含 `nodeId`、`hostId`、`name`、授权 `revision` 和 `configPolicy`。后者为 `null` 时不可调整，否则含 `mandatory`、策略 `revision` 和 `acknowledged`。默认策略版本为 0。POST 使用管理员 Web 会话、同源 `Origin` 与 `X-CSRF-Token`，JSON 传 `nodeId`、`hostId`、布尔值 `mandatory`、策略版本 `expectedRevision` 和授权版本 `expectedGrantRevision`。成功返回目标策略及版本，重新 GET 核实主机确认状态。遇到 HTTP 409 时刷新并核对两项版本，避免沿用撤销前的表单。变更审计事件为 `bot.dsh.config-policy.set`。
+
 ## 管理实例与扩展接入
 
 从「DSH 电脑」（`/console/instances`）打开目标实例，同名时按 `hostId` 和公钥指纹核对。首次接入自动展示「DSH 电脑接入向导」4 步进度条：① 一键批准电脑接入；② 选择归属账号并勾选整域知情同意确认固定所有者；③ 前端自动轮询等待 Bridge 回执，确认后自动衔接启用归属账号成员资格；④ 就地勾选放行名下手机（待审核手机可就地一键批准）。页面顶部同步展示「连通性自检」清单，直观标出账号、电脑在线、归属模式、策略同步与手机入网/授权各项状态；未开放共享夹具的生产实例自动隐藏共享模式与会话首次分配区块。在 App 用该账号登录，等手机 overlay 就绪后点「刷新实例」，再点「连接实例」。

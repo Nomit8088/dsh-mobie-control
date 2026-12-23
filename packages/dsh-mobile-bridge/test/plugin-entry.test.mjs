@@ -75,6 +75,8 @@ const EDITABLE = [
   "outboundMaxBytes",
   "defaultWorkspacePath",
   "ensureDefaultWorkspace",
+  "dispatchConfigEnabled",
+  "dispatchConfigMandatory",
 ];
 
 /** Fields deliberately left config-file-only (infrastructure). */
@@ -131,9 +133,31 @@ test("Config carries the documented defaults", async () => {
   assert.equal(Config.dict.adminPort.meta.default, 3781);
   assert.equal(Config.dict.maxMessages.meta.default, 50);
   assert.equal(Config.dict.ensureDefaultWorkspace.meta.default, false);
+  assert.equal(Config.dict.dispatchConfigEnabled.meta.default, true);
+  assert.equal(Config.dict.dispatchConfigMandatory.meta.default, false);
   // The snapshot/history byte budget defaults to the protocol's 1 MiB frame
   // limit; a missing default would leave the budget undefined at runtime.
   assert.equal(Config.dict.outboundMaxBytes.meta.default, 1024 * 1024);
+});
+
+test("bundled and direct loads preserve each dispatch switch without granting personal authority", async t => {
+  const { Config, apply } = await import('../lib/index.js');
+  const { Bridge } = await import('../lib/bridge.js');
+  const started = [];
+  t.mock.method(Bridge.prototype, 'start', async function () { started.push(this.config); });
+  t.mock.method(Bridge.prototype, 'stop', async () => {});
+  const ctx = { sessionController: {}, get: profile(t) };
+  for (const values of [{}, { dispatchConfigEnabled: false }, { dispatchConfigMandatory: true },
+    { dispatchConfigEnabled: false, dispatchConfigMandatory: true }]) {
+    for (const options of [values, Config({ ...values })]) {
+      const dispose = await apply(ctx, options);
+      const config = started.pop();
+      assert.equal(config.dispatchConfigEnabled, values.dispatchConfigEnabled ?? true);
+      assert.equal(config.dispatchConfigMandatory, values.dispatchConfigMandatory ?? false);
+      assert.equal(config.personalBot, undefined);
+      await dispose();
+    }
+  }
 });
 
 test("volatile config accessors are unwrapped before the bridge reads them", async () => {

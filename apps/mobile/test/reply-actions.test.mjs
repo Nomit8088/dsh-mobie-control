@@ -42,8 +42,8 @@ async function fixture(t, { approval, echo, legacy, onCall, kinds = ['query'], t
   return { ...h, active, calls, actions: h.store.replyActions.get, socket: [...h.activeSockets][0] };
 }
 
-test('build-time gates require both explicit flags and preserve thread suggestions', () => {
-  for (const [chat, flag, expected] of [['1', undefined, false], ['1', '0', false], ['0', '1', false], ['1', '1', true]]) {
+test('build-time gates default on, respect opt-outs and preserve thread suggestions', () => {
+  for (const [chat, flag, expected] of [['1', undefined, true], ['1', '0', false], ['0', '1', false], ['1', '1', true]]) {
     const env = { ...process.env, EXPO_PUBLIC_CETUS_PRIVATE_CHAT_V2: chat, EXPO_PUBLIC_CETUS_REPLY_ACTIONS: flag };
     const source = `import { createTaskHarness } from '${new URL('./support/bot-task-harness.mjs', import.meta.url)}';
       const callbacks=[]; const h=await createTaskHarness({after:f=>callbacks.push(f)}, {caps:['${BOT_CAP_CORE}']});

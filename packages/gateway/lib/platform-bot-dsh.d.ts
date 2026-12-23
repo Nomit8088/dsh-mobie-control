@@ -60,23 +60,36 @@ export declare class PlatformBotDsh {
     setGrant(accountId: string, input: BotDshGrantRequest, now: number, requireHostSettled: () => void): BotDshHostGrantView;
     private revoke;
     adminRevoke(actorId: string, accountId: string, nodeId: string, hostId: string, expectedRevision: number): void;
-    activeForConsole(accountId: string): {
+    activeForConsole(accountId: string, now: number): ({
+        configPolicy: null;
         nodeId: string;
         hostId: string;
         name: string;
         revision: number;
-    }[];
+    } | {
+        configPolicy: {
+            acknowledged: boolean;
+            mandatory: boolean;
+            revision: number;
+        };
+        nodeId: string;
+        hostId: string;
+        name: string;
+        revision: number;
+    })[];
     /** Revoke changed authority in the mutation transaction; a later re-enable requires fresh owner consent. */
     reconcile(now: number, scope: GrantScope, projectHosts: boolean, endpointChanged?: boolean): void;
     refreshNodeForHost(hostId: string, now: number, restrictive: boolean, endpointWithdrawn?: boolean): void;
     hostGrants(hostId: string): BotDshHostGrant[];
     getConfigPolicy(accountId: string, nodeId: string, hostId: string): BotDshConfigPolicy | undefined;
+    private configTarget;
     setConfigPolicy(actorId: string, input: {
         accountId: string;
         nodeId: string;
         hostId: string;
         mandatory: boolean;
         expectedRevision: number;
+        expectedGrantRevision: number;
     }): BotDshConfigPolicy;
     private botAuthorizedForAccount;
     /** Null means the node has no DSH dispatch permission; an empty list carries no host metadata. */

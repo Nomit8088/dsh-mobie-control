@@ -111,6 +111,7 @@ import {
   dshTaskQueueEnabled,
   dshTaskWritesEnabled,
   getEffectiveBotDefinition,
+  privateChatAccountEnabled,
   resolveBotMemoryConfig,
   resolveBotThreadsConfig,
   resolveEffectiveQuotas,
@@ -377,14 +378,14 @@ export class BotAdmissionController {
 
   privateChatEnabled(accountId: string, cap: typeof BOT_CAP_PRIVATE_RECORDS | typeof BOT_CAP_PRIVATE_APPROVAL | typeof BOT_CAP_REPLY_ACTIONS | typeof BOT_CAP_DISPATCH_CONFIG): boolean {
     const chat = this.#config.privateChat;
-    return chat?.records === true && chat.accountIds.includes(accountId)
+    return chat?.records === true && privateChatAccountEnabled(chat, accountId)
       && (cap === BOT_CAP_PRIVATE_RECORDS
         || (cap === BOT_CAP_REPLY_ACTIONS ? chat.replyActions === true
           : cap === BOT_CAP_DISPATCH_CONFIG ? chat.dispatchConfig === true && chat.approval === true && this.#config.dshDispatch?.enabled === true
           : chat.approval === true));
   }
 
-  /** True only when node config explicitly opts into `dshDispatch.personalQueue` (for Bridges with `personalBot` enabled). */
+  /** Requires DSH dispatch and an enabled personal queue. Host authorization is checked separately. */
   personalQueueEnabled(): boolean {
     return this.#config.dshDispatch?.enabled === true && this.#config.dshDispatch.personalQueue === true;
   }
@@ -946,10 +947,10 @@ export class BotAdmissionController {
     return { allowed: true, policy, ownerAccountId: resolvedOwner };
   }
 
-  // Only a sealed observe/send can outlive the phone connection. Keep the original login deadline,
+  // Only sealed queue operations can outlive the phone connection. Keep the original login deadline,
   // device, policy, owner, definition and revocation checks, without issuing or modifying a lease.
   checkPersonalQueueAccess(session: BotSessionActor): BotRuntimeFenceResult {
-    if (!isPersonalQueueActor(session) || session.groupScope || !session.context.personal
+    if (!this.personalQueueEnabled() || !isPersonalQueueActor(session) || session.groupScope || !session.context.personal
       || !session.context.negotiatedCaps.includes(BOT_CAP_PERSONAL)
       || this.getBotConfig(session.botId)?.ownerAccountId !== session.accountId
       || !Number.isSafeInteger(session.loginAbsoluteExpiresAt)) {

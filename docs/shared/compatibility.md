@@ -2,7 +2,7 @@
 
 ## 新版私聊的升级与回退
 
-先更新共享协议及网关，再更新节点和 App。节点按测试账号依次开启记录、人工审批和 GitLab 独立移交，App 需[单独构建开关](../app/development.md#新版私聊开关)。两端只协商记录时不显示新卡或提交决定。旧节点、旧 App 和缺标志连接沿用原现场流程，群聊和 DSH 原审批不迁移。网关未确认能力时使用已授权的 Bot 连接补读。
+先更新共享协议及网关，再更新节点和 App。节点 `privateChat` 相关能力及 App[本机设置](../app/development.md#新版私聊开关)默认开启，可用显式 `accountIds` 名单、`false` 或构建变量关闭。两端只协商记录时不显示新卡或提交决定。旧节点、旧 App 和缺标志连接沿用原现场流程，群聊和 DSH 原审批不迁移。网关未确认能力时使用已授权的 Bot 连接补读。
 
 新旧客户端同时在线时按发起回合分流。旧端或仅记录端发起的现场确认，在已协商[旧现场标记](protocol.md#私聊记录与审批)的新端可按原题处理。旧节点没有标记能力时，不以新卡列表为空推断存在旧卡。新端发起的现场审批仍受节点完整性检查，旧响应不能绕过。
 
@@ -12,7 +12,7 @@
 
 ## 私聊快捷操作的升级与回退
 
-在已支持私聊记录的节点上，按[节点试用配置](../../deploy/bot-runtime/README.md#私聊快捷操作)和 [App 构建开关](../app/development.md#新版私聊开关)独立启用。沿用 `/bot/v1`。原 `thread-suggest` 仍按自身能力处理，历史和终帧不承载可执行按钮。
+在已支持私聊记录的节点上，快捷操作与[节点配置](../../deploy/bot-runtime/README.md#私聊快捷操作)及 App「设置 → Bot 私聊」均默认开启，可分别关闭。沿用 `/bot/v1`。原 `thread-suggest` 仍按自身能力处理，历史和终帧不承载可执行按钮。
 
 | 连接组合 | 可用范围 |
 | --- | --- |
@@ -212,6 +212,6 @@ R2 为初始化表加可空 `evidence` 并更新唯一索引，增加 `abandoned
 | 端 | 开关 / 能力 | 默认 | 降级与混版行为 |
 | --- | --- | --- | --- |
 | Gateway | `platform_bot_dsh_config_policies` + `/api/v1/bot-nodes/dsh-config-leases` | 关闭（无策略行） | 无策略行时兼容旧 `bot-dsh-lease`；策略回滚 `true → false` 在 Bridge ACK 前仍拒发裸租约 |
-| Bridge | `dispatchConfigEnabled` / `dispatchConfigMandatory`、`dispatch/config-v1` | 关闭 | 中继连接不转发升级头，按不支持处理；旧只读链路不受影响 |
-| Bot Runtime | `privateChat.dispatchConfig`、`bot/v1/dispatch-config` | 关闭 | 需同时开启 `records`、`approval`、`dshDispatch.enabled`；未协商时 `bot/private/records` 保持 `tasks: []` |
-| Android App | `EXPO_PUBLIC_CETUS_DISPATCH_CONFIG=1`（依赖 `PRIVATE_CHAT_V2` 与 `REPLY_ACTIONS`） | 关闭 | 独立存储键 `DISPATCH_REQUESTS_KEY`；关闭时旧版私聊与任务派发流程不变 |
+| Bridge | `dispatchConfigEnabled` / `dispatchConfigMandatory`、`dispatch/config-v1` | `dispatchConfigEnabled` 开启，强制策略默认关闭 | 中继连接不转发升级头，按不支持处理；旧只读链路不受影响 |
+| Bot Runtime | `privateChat.dispatchConfig`、`bot/v1/dispatch-config` | 开启（同时依赖 `records`、`approval`、`dshDispatch.enabled`） | 未协商时 `bot/private/records` 保持 `tasks: []`，各开关可显式关闭 |
+| Android App | 「设置 → Bot 私聊」派发前配置 / `EXPO_PUBLIC_CETUS_DISPATCH_CONFIG`（依赖前两项） | 开启（构建变量设为 `0` 可禁用） | 独立存储键 `DISPATCH_REQUESTS_KEY`；关闭时旧版私聊与任务派发流程不变 |

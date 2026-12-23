@@ -1,5 +1,7 @@
 # 功能现状与环境依赖
 
+2026-12-24 起，新版私聊、人工审批、回复快捷操作和派发前配置在 App「设置 → Bot 私聊」及节点默认开启，可按账号名单、本机设置或显式 `false` 关闭；开关见[兼容指南](compatibility.md#新版私聊的升级与回退)。以下验证条目记录当时的基线与默认值。
+
 ## 私聊快捷操作
 
 2026-12-23 在 `5b570d6` 加 CET-060 工作区增量上，从仓库根运行 `node --test packages/mobile-protocol/test/{bot-private,bot,reply-actions-protocol}.test.mjs`，35 项通过，0 跳过。覆盖旧节点仅回显能力、私聊上下文与[动作协议边界](../../packages/mobile-protocol/test/reply-actions-protocol.test.mjs)，包括异域参数、未知动作、过期集合、调用与查证返回值。App 与节点[默认关闭](compatibility.md#私聊快捷操作的升级与回退)。

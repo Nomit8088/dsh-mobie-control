@@ -2,12 +2,12 @@
 
 ## 新版私聊开关
 
-Expo 构建时仅 `EXPO_PUBLIC_CETUS_PRIVATE_CHAT_V2=1` 开启[新版私聊](usage.md#新版私聊)。未设置或设为 `0` 后重建回到原屏。节点另按[账号配置](../bot/architecture.md#私聊记录与人工审批)启用。验证开关关闭、新端对旧节点、只读记录及完整协商四种组合。离线时不得保留可操作详情。页内草稿由 [PrivateDraft](../../apps/mobile/src/chat/private-draft.ts) 管理，步骤用[按回合订阅](../../apps/mobile/src/store/private-steps.ts)，查证表与普通历史分开。
+Expo 构建变量 `EXPO_PUBLIC_CETUS_PRIVATE_CHAT_V2`、`EXPO_PUBLIC_CETUS_REPLY_ACTIONS`、`EXPO_PUBLIC_CETUS_DISPATCH_CONFIG` 依次控制[新版私聊](usage.md#新版私聊)、[回复快捷操作](usage.md#回复下的快捷操作)和派发前配置。未设置或设为 `1` 时默认开启，设为 `0` 或其他无效值后重建会禁用对应功能及其下游。本机开关不能覆盖构建限制。关闭新版私聊可回到原屏。
 
-[回复下的快捷操作](usage.md#回复下的快捷操作)另有[独立构建开关](../../apps/mobile/src/chat/private-chat-variant.ts)。两个开关均为 `1` 时才向节点提议该能力。仅开启新版私聊仍可单独验证记录、审批和原换题建议。用以下命令从仓库根目录导出同时开启两项的 Android JS（POSIX shell）。
+[启动流程](../../apps/mobile/src/bootstrap.ts)在创建连接前从安全存储载入[本机偏好](../../apps/mobile/src/chat/private-chat-variant.ts)，读取异常时本次关闭三项。保存后重新启动 App，界面、通知和能力协商共同使用新值。功能仍需节点[账号配置](../bot/architecture.md#私聊记录与人工审批)和实际权限。验证开关关闭、新端对旧节点、只读记录及完整协商。离线时不得保留可操作详情。页内草稿由 [PrivateDraft](../../apps/mobile/src/chat/private-draft.ts) 管理，步骤用[按回合订阅](../../apps/mobile/src/store/private-steps.ts)，查证表与普通历史分开。以下命令从仓库根目录导出只启用前两项的 Android JS（POSIX shell）。
 
 ```bash
-EXPO_PUBLIC_CETUS_PRIVATE_CHAT_V2=1 EXPO_PUBLIC_CETUS_REPLY_ACTIONS=1 pnpm --filter @dsh-mobile/mobile export:android
+EXPO_PUBLIC_CETUS_DISPATCH_CONFIG=0 pnpm --filter @dsh-mobile/mobile export:android
 ```
 
 测试时分别省略快捷操作变量、设为 `0` 和设为 `1`，另验只开快捷操作、对端仅回显能力、缺记录或缺审批的[兼容组合](../shared/compatibility.md#私聊快捷操作的升级与回退)。在有引用、附件和半段草稿时点按，核对原题记录和输入状态。切题返回、断线重连或重启后只查原请求，不能用缓存按钮重发。
@@ -228,7 +228,7 @@ App 版本源为包版本、Expo 版本及 `APP_VERSION_FALLBACK`。每次发布
 
 ## 私聊回复与阅读定位
 
-- **私聊回复计划**已接入[聊天屏](../../apps/mobile/src/screens/BotChatScreen.tsx)的 `PRIVATE_REPLY_GROUPS` 开关。开发态默认开启，正式构建默认关闭。设为 `false` 后重新加载，直接回到 `ChatBubbleRow` 和 `source`，不构造计划。私聊历史助手和公开流式正文使用[回复组](../../apps/mobile/src/ui/codex/BotReplyGroup.tsx)，包括可读离线历史。用户、群聊、工作台与本机助手沿用原入口。
+- **私聊回复计划**沿用[新版私聊开关](#新版私聊开关)。[聊天屏](../../apps/mobile/src/screens/BotChatScreen.tsx)在新版私聊中对历史助手和公开流式正文使用[回复组](../../apps/mobile/src/ui/codex/BotReplyGroup.tsx)，包括可读离线历史。用户、群聊、工作台与本机助手沿用原入口。
   - [解析器](../../apps/mobile/src/ui/codex/markdown.ts)的 `parseMarkdownWithPositions(text)` 在顶层节点外记录原文 UTF-16 半开区间，旧 `parseMarkdown(content, depth)` 和渲染器的 `source` 入口保持原行为。[planReply](../../apps/mobile/src/chat/bot-reply-plan.ts) 支持 `turnId`，由 [BotStore](../../apps/mobile/src/store/bot-store.ts) 通过终帧和消息对象的弱引用关联运行，缺少可信关联的历史只按 `messageId` 一条一组。仅传公开正文 `text`、原消息 ID、隔离键 `scope` 和修订 `sourceRevision`。流中修订用序号，历史用正文，等长替换也会更新。按平台、账号及其代次、节点、Bot、话题、消息或话题空间与连接状态隔离。连接代次和话题变化时失效，别名、行窗和锚点不写入缓存。
   - [MarkdownBlock](../../apps/mobile/src/ui/codex/MarkdownBlock.tsx) 直接渲染 `parts[].nodes`，按 `bubble`、`wide`、`outer` 分别排头像旁气泡、宽块和外侧短泡。计划在位置解析时启用 `{ literalMath: true }`，在原容器内逐字保留公式，单个美元符不跨块配对。连续标题与正文合排，标题后的表格和代码各自独立，标题与这些结构均用宽布局。空正文无片段，附件、来源、审批和工具仍走原事件。
   - 整组复制取原文，段复制取 `text.slice(start, end)`，代码按钮优先取代码节点的 `rawContent`，保留代码内的换行和空白。截断时注明仅复制已加载部分。离线禁外链。[剪贴板适配器](../../apps/mobile/src/plugins/clipboard.ts)通过 `available` 检查 `setPluginCopyOwner` 和 `copyPluginText` 是否均存在，不试写。旧实现可省略标记。无适配器或任一原生方法缺失时，新组隐藏整组和分段复制及对应读屏动作，仅在用户点「分享代码」时将代码正文交给系统分享。取消或分享失败不报告复制成功。具备复制能力时等待原生写入完成，保留原点击的 3 秒期限及所有者校验。拒绝、过期、撤权或所有者失效均不重试、不续期、不转分享。

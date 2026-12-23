@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
-import { BOT_CAP_DSH_TIMELINE_READ, BOT_DSH_CONFIG, BOT_DSH_CONFIG_HEADER, BOT_DSH_OBSERVE, BOT_DSH_OBSERVE_HEADER, BOT_DSH_TIMELINE_HEADER, botDshConfigConnectionScopeDigest, botDshConfigScopeDigest, botDshTimelineConnectionScopeDigest, BOT_DSH_PATH, botTaskProofSigningBytes, parseBotTaskOffer, parseBotTaskHello, BridgeError, CLOSE_CODES, DEFAULT_LIMITS, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES, botDshProofSigningBytes, isTailnetHost, makeResError, parseBotDshEndpoint, parseBotDshHello, parseBotDshOffer, parsePlatformCanonicalWire, platformCanonicalJson, platformExact, } from "@dsh-mobile/protocol";
+import { BOT_CAP_DSH_TIMELINE_READ, BOT_DSH_CONFIG, BOT_DSH_CONFIG_HEADER, BOT_DSH_CONFIG_ROUTE_HEADER, BOT_DSH_OBSERVE, BOT_DSH_OBSERVE_HEADER, BOT_DSH_TIMELINE_HEADER, botDshConfigConnectionScopeDigest, botDshConfigScopeDigest, botDshTimelineConnectionScopeDigest, BOT_DSH_PATH, botTaskProofSigningBytes, parseBotTaskOffer, parseBotTaskHello, BridgeError, CLOSE_CODES, DEFAULT_LIMITS, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES, botDshProofSigningBytes, isTailnetHost, makeResError, parseBotDshEndpoint, parseBotDshHello, parseBotDshOffer, parsePlatformCanonicalWire, platformCanonicalJson, platformExact, } from "@dsh-mobile/protocol";
 import { sha256Hex, verifyEd25519 } from "./platform-http.js";
 import { agreeBindRefusal, bindRefusalProofSigningBytes, parseBindRefusalHello, parseBindRefusalOffer, BIND_REFUSAL_VERSION, } from "@dsh-mobile/protocol/task-journal";
 const require = createRequire(import.meta.url);
@@ -179,6 +179,8 @@ export class BotDshTransport {
                 }
                 if (options.allowConfig) {
                     headers.push(`${BOT_DSH_CONFIG_HEADER}: ${BOT_DSH_CONFIG}`);
+                    if (options.configRoute)
+                        headers.push(`${BOT_DSH_CONFIG_ROUTE_HEADER}: ${options.configRoute}`);
                 }
             });
         }

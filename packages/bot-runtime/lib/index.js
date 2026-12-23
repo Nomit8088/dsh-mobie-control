@@ -2,7 +2,7 @@ import { hkdfSync } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
-import { BOT_CAP_CTEAM_CONNECTION, BOT_CAP_DSH_DISPATCH, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_OBSIDIAN_CONNECTION, BotError, } from "@dsh-mobile/protocol";
+import { BOT_CAP_CTEAM_CONNECTION, BOT_CAP_DISPATCH_CONFIG, BOT_CAP_DSH_DISPATCH, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_OBSIDIAN_CONNECTION, BotError, } from "@dsh-mobile/protocol";
 import { BotAdmissionController, } from "./admission.js";
 import { BotBrowserManager, } from "./capabilities/browser.js";
 import { BotSandboxFs } from "./capabilities/sandbox-fs.js";
@@ -349,10 +349,7 @@ export function createBotRuntimeServer(options) {
     if (dshDispatch)
         ledger.personal.attach(dshDispatch);
     let engineRef = null;
-    const accountDispatchConfigEnabled = (accountId) => config.privateChat?.dispatchConfig === true
-        && config.privateChat.records === true
-        && config.privateChat.approval === true
-        && config.privateChat.accountIds.includes(accountId);
+    const accountDispatchConfigEnabled = (accountId) => admission.privateChatEnabled(accountId, BOT_CAP_DISPATCH_CONFIG);
     const dispatchConfig = dshDispatch && config.privateChat?.dispatchConfig === true
         ? new DispatchConfigService({
             ledger,

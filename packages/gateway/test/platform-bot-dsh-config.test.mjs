@@ -180,7 +180,7 @@ test('C03: Gateway paired config leases bind snapshot, bot, route, policy ACK, a
 
   // Enable mandatory config policy -> pending ACK blocks BOTH bare lease AND paired lease until ACK!
   const policySet = services.control.botDsh.setConfigPolicy(adminAccountId, {
-    accountId: ownerId, nodeId, hostId, mandatory: true, expectedRevision: 0,
+    accountId: ownerId, nodeId, hostId, mandatory: true, expectedRevision: 0, expectedGrantRevision: 1,
   });
   assert.deepEqual(policySet, { mandatory: true, revision: 1 });
   assert.throws(() => services.control.botDsh.lease(nodeId, nodeFp, { accountId: ownerId, hostId, grantEpoch: 1 }, now), e => e.code === 'permission/denied');

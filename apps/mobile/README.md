@@ -1,6 +1,6 @@
 # Android App / Cetus
 
-构建时设置 `EXPO_PUBLIC_CETUS_PRIVATE_CHAT_V2=1` 可试用[新版私聊](../../docs/app/usage.md#新版私聊)。[验证与回退](../../docs/app/development.md#新版私聊开关)按界面、节点与通知三项分别核对。
+「设置 → Bot 私聊」可管理默认开启的[新版私聊](../../docs/app/usage.md#新版私聊)、回复快捷操作和派发前配置，修改后重启 App 生效。[验证与回退](../../docs/app/development.md#新版私聊开关)按界面、节点与通知三项分别核对。
 
 普通派发确认和电脑任务进度可在[原话题](../../docs/app/usage.md#在原话题跟进电脑任务)查看。通知只负责导航，工作台审批保留原入口。
 

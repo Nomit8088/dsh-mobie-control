@@ -232,16 +232,35 @@ function setup(nowBox) {
   return { getLedger: () => ledger, dsh, service, policy, reopen, cleanup, session: makeSession() };
 }
 
-test("config validation keeps privateChat.dispatchConfig off by default and enforces prerequisites", () => {
+test("config defaults to authorized private chat, honors explicit opt-outs and enforces prerequisites", () => {
   const base = {
     nodeId: NODE_A,
     platformId: "plat_1",
     platformOrigin: "https://example.test",
     dataDir: "/tmp/cetus-cfg-test",
   };
-  assert.doesNotThrow(() => validateBotRuntimeConfig(base));
+  const defaults = validateBotRuntimeConfig(base);
+  assert.deepEqual(defaults.privateChat, { records: true, approval: true, replyActions: true, detachedGitlab: true, dispatchConfig: true });
+  assert.deepEqual(defaults.dshDispatch, { enabled: true, personalQueue: true });
+  assert.deepEqual(validateBotRuntimeConfig(defaults), defaults);
+  assert.equal(base.privateChat, undefined);
+  const off = validateBotRuntimeConfig({ ...base, privateChat: { records: false } });
+  assert.deepEqual(off.privateChat, { records: false, approval: false, replyActions: false, detachedGitlab: false, dispatchConfig: false });
+  const restricted = validateBotRuntimeConfig({ ...base, privateChat: { accountIds: [], approval: false } });
+  assert.deepEqual(restricted.privateChat, { accountIds: [], records: true, approval: false, replyActions: true, detachedGitlab: false, dispatchConfig: false });
+  const noDispatch = validateBotRuntimeConfig({ ...base, dshDispatch: { enabled: false } });
+  assert.equal(noDispatch.privateChat.dispatchConfig, false);
+  assert.equal(noDispatch.dshDispatch.personalQueue, false);
+  const limited = validateBotRuntimeConfig({ ...base, dshDispatch: { personalQueue: false }, privateChat: { dispatchConfig: false, detachedGitlab: false } });
+  assert.deepEqual(limited.dshDispatch, { enabled: true, personalQueue: false });
+  assert.equal(limited.privateChat.dispatchConfig, false);
+  assert.equal(limited.privateChat.detachedGitlab, false);
+  for (const patch of [{ accountIds: null }, { records: null }, { dispatchConfig: 1 }, { approval: "true" }]) {
+    assert.throws(() => validateBotRuntimeConfig({ ...base, privateChat: patch }), { code: 'protocol/args-invalid' });
+  }
   assert.throws(() => validateBotRuntimeConfig({
     ...base,
+    dshDispatch: { enabled: false },
     privateChat: { accountIds: [ACC_A], records: true, approval: true, dispatchConfig: true },
   }));
   assert.throws(() => validateBotRuntimeConfig({

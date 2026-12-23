@@ -25,12 +25,12 @@ const render = (name, react, native, modules = {}) => {
   return exports[name];
 };
 
-test('开关只接受明确的 1，正式构建可回到原屏，输入、话题与更多的入口均能挂载', async t => {
+test('开关默认开启，明确的 0 或无效参数回到原屏，输入、话题与更多的入口均能挂载', async t => {
   const flag = compileFunction(compile('chat/private-chat-variant.ts'), ['process', 'exports']);
   for (const value of ['1', '0', undefined, 'true', '']) {
     const exports = {};
     flag({ env: { EXPO_PUBLIC_CETUS_PRIVATE_CHAT_V2: value } }, exports);
-    assert.equal(exports.PRIVATE_CHAT_V2, value === '1');
+    assert.equal(exports.PRIVATE_CHAT_V2, value === undefined || value === '1');
   }
   const h = await createTaskHarness(t, { caps: [BOT_CAP_CORE, BOT_CAP_THREADS],
     markers: { threadsSummary: { activeThreadId: 'thr_main', totalCount: 1 } } });

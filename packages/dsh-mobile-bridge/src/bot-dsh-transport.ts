@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import type { Duplex } from "node:stream";
 import type { WebSocket, WebSocketServer } from "ws";
 import {
-  BOT_CAP_DSH_TIMELINE_READ, BOT_DSH_CONFIG, BOT_DSH_CONFIG_HEADER, BOT_DSH_OBSERVE, BOT_DSH_OBSERVE_HEADER, BOT_DSH_TIMELINE_HEADER,
+  BOT_CAP_DSH_TIMELINE_READ, BOT_DSH_CONFIG, BOT_DSH_CONFIG_HEADER, BOT_DSH_CONFIG_ROUTE_HEADER, BOT_DSH_OBSERVE, BOT_DSH_OBSERVE_HEADER, BOT_DSH_TIMELINE_HEADER,
   botDshConfigConnectionScopeDigest, botDshConfigScopeDigest, botDshTimelineConnectionScopeDigest,
   BOT_DSH_PATH, botTaskProofSigningBytes, parseBotTaskOffer, parseBotTaskHello, type BotTaskSignedLease, type BotTaskChallenge, BridgeError, CLOSE_CODES, DEFAULT_LIMITS, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES,
   botDshProofSigningBytes, isTailnetHost, makeResError, parseBotDshEndpoint, parseBotDshHello, parseBotDshOffer,
@@ -220,6 +220,8 @@ export interface BotDshRequestScope {
 export interface BotDshTransportOptions {
   readonly allowObserve?: boolean;
   readonly allowConfig?: boolean;
+  /** Upgrade hint only. The signed paired offer must still match the handshake's expected route. */
+  readonly configRoute?: "ordinary" | "personal";
   available(): boolean;
   createHandshake(): BotDshHandshake;
   admission: PlatformAdmissionGate;
@@ -246,6 +248,7 @@ export class BotDshTransport {
         }
         if (options.allowConfig) {
           headers.push(`${BOT_DSH_CONFIG_HEADER}: ${BOT_DSH_CONFIG}`);
+          if (options.configRoute) headers.push(`${BOT_DSH_CONFIG_ROUTE_HEADER}: ${options.configRoute}`);
         }
       });
     }

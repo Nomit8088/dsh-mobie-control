@@ -17,6 +17,7 @@ import {
 import { nodeSha256Hex } from "../lib/admission.js";
 import { DispatchConfigService } from "../lib/dispatch-config-service.js";
 import { BotLedger } from "../lib/ledger.js";
+import { isPersonalQueueActor } from "../lib/personal-queue.js";
 import {
   DispatchConfigService as BridgeDispatchConfig,
   personalConfigOwnerKey,
@@ -299,6 +300,55 @@ async function setupMultiSessionFixture(t, sessionIds = ["sess_a"]) {
     setInspectOverride: (sessionId, fn) => { if (fn) inspectOverrides.set(sessionId, fn); else inspectOverrides.delete(sessionId); },
   };
 }
+
+test("bound send and cold-start inspection seal only the callback actor on its own host", async t => {
+  const fx = await setupMultiSessionFixture(t);
+  const calls = [];
+  const wrap = method => {
+    const dsh = fx.service.deps.dsh;
+    const original = dsh[method];
+    dsh[method] = async (actor, ...args) => {
+      calls.push({ method, actor, sealed: isPersonalQueueActor(actor, HOST_1),
+        otherHost: isPersonalQueueActor(actor, 'other'), legacy: isPersonalQueueActor(actor, HOST_1, {action:'observe'}),
+        live: isPersonalQueueActor(fx.session), cloned: isPersonalQueueActor(structuredClone(actor)) });
+      return original(actor, ...args);
+    };
+  };
+  const first = await fx.enqueueDirect('seal', 'Callback scope');
+  wrap('configCatalog'); wrap('configSend'); wrap('configInspect');
+  await fx.tick();
+  fx.setInspectFail('sess_a', true);
+  fx.finishTurn('sess_a', 1, 'completed');
+  await fx.tick();
+  assert.equal(fx.snapshot(first.dispatchId).pending, 1);
+  fx.restart();
+  fx.setInspectFail('sess_a', false);
+  wrap('configInspect');
+  fx.nowBox.now += 6000;
+  await fx.tick();
+  assert.equal(fx.snapshot(first.dispatchId).pending, 0);
+  await fx.rpc('inspect', { dispatchId: first.dispatchId, attemptId: first.attemptId });
+  assert.deepEqual(calls.map(c => [c.method, c.sealed]), [
+    ['configCatalog',true], ['configSend',true], ['configInspect',true], ['configInspect',true], ['configInspect',false],
+  ]);
+  for (const c of calls) {
+    assert.equal(c.otherHost || c.legacy || c.live || c.cloned || isPersonalQueueActor(c.actor), false);
+  }
+});
+
+test("a disabled dispatch rollout never falls back to legacy send for previously bound items", async t => {
+  for (const disabled of ['account', 'node']) {
+    const fx = await setupMultiSessionFixture(t);
+    await fx.enqueueDirect('paused', 'Do not send');
+    if (disabled === 'account') fx.service.deps.accountDispatchConfigEnabled = () => false;
+    else fx.ledger.personal.configConsumer = undefined;
+    await fx.tick(); await fx.tick();
+    const view = fx.ledger.personal.inspect(fx.session, HOST_1, 'sess_a');
+    assert.equal(view.paused, true);
+    assert.equal(view.items.length, 1);
+    assert.equal(fx.promptCalls.length, 0);
+  }
+});
 
 for (const mode of ["healthy", "offline", "restart", "unknown"]) {
   test(`Round 5 P0: two pre-queued items with first inspect ${mode} never preempt occupancy and auto-advance once after recovery`, async t => {

@@ -57,11 +57,12 @@ function makeContext(enabled = true) {
   };
 }
 
-test("C14: build flags stay off by default and disclosure matches exact copy", () => {
-  assert.equal(PRIVATE_CHAT_V2, false);
-  assert.equal(REPLY_ACTIONS, false);
-  assert.equal(DISPATCH_CONFIG, false);
-  assert.equal(supportsBotDispatchConfig(makeContext(true)), false);
+test("C14: build flags default on, respect dependencies and disclosure matches exact copy", () => {
+  const enabled = value => value === undefined || value === "1";
+  assert.equal(PRIVATE_CHAT_V2, enabled(process.env.EXPO_PUBLIC_CETUS_PRIVATE_CHAT_V2));
+  assert.equal(REPLY_ACTIONS, PRIVATE_CHAT_V2 && enabled(process.env.EXPO_PUBLIC_CETUS_REPLY_ACTIONS));
+  assert.equal(DISPATCH_CONFIG, REPLY_ACTIONS && enabled(process.env.EXPO_PUBLIC_CETUS_DISPATCH_CONFIG));
+  assert.equal(supportsBotDispatchConfig(makeContext(true)), DISPATCH_CONFIG);
   assert.equal(BOT_DISPATCH_DISCLOSURE, "该电脑会话后续也沿用此配置，不改变电脑默认值和小鲸的对话模型");
 });
 
@@ -180,7 +181,7 @@ test("C14-C16: PrivateDispatchController clears stale lower selections, preserve
   assert.equal(sReset.personalQueue, null);
 
   // Round 2 regression (Issue 4): loadMoreOptions consumes nextCursor and appends items without dropping page 1;
-  // when DISPATCH_CONFIG is off (default build), openFromOrigin fails closed with zero RPC calls.
+  // When DISPATCH_CONFIG is off, openFromOrigin fails closed with zero RPC calls.
   let pageRpcCalls = 0;
   const pageConn = {
     context: makeContext(true),

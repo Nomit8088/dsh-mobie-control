@@ -6,6 +6,10 @@ import { Image, Pressable, StyleSheet, Text, TextInput, View, useWindowDimension
 
 import whaleMark from "../../assets/brand/whale-maid.png";
 import { useNotificationSettings } from "../native/notification-settings.ts";
+import {
+  PRIVATE_CHAT_V2, REPLY_ACTIONS, DISPATCH_CONFIG, effectivePrivateChat, getPrivateChatSettings,
+  privateChatBuild, savePrivateChatSetting, subscribePrivateChatSettings,
+} from "../chat/private-chat-variant.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { emptyPlatformBackground, type PlatformBackgroundServiceState } from "../store/platform-background.ts";
 import { noComputersSubscription } from "../store/platform-computers.ts";
@@ -175,7 +179,32 @@ export function SettingsScreen() {
         </ManagementGroup>
         <ManagementGroup title="应用">{about}</ManagementGroup>
       </>}
+      <PrivateChatSettings />
     </ManagementPage>
+  );
+}
+
+function PrivateChatSettings() {
+  const { saved, busy, error } = useSyncExternalStore(subscribePrivateChatSettings, getPrivateChatSettings);
+  const next = effectivePrivateChat(saved);
+  const pending = next.chat !== PRIVATE_CHAT_V2 || next.actions !== REPLY_ACTIONS || next.dispatch !== DISPATCH_CONFIG;
+  const rows = [
+    ["chat", "新版私聊", "查看话题记录、执行步骤和待确认操作", ""],
+    ["actions", "回复快捷操作", "在支持的回复下显示可用操作", !next.chat && "请先开启新版私聊"],
+    ["dispatch", "派发前配置", "核对目标电脑、会话、模型和思考强度", !next.actions && "请先开启回复快捷操作"],
+  ] as const;
+  const hint = pending ? "已保存，完全退出并重新启动 App 后生效。" : "修改后需重启 App。本机所有账号共用，实际功能取决于节点支持和账号权限。";
+  return (
+    <ManagementGroup title="Bot 私聊" hint={error || (busy ? "正在保存…" : hint)}>
+      {rows.map(([name, label, description, dependency]) => {
+        const reason = !privateChatBuild[name] ? "此安装包已禁用该功能" : dependency;
+        const subtitle = reason || description;
+        return <ManagementRow key={name} label={label} subtitle={subtitle} value={(
+          <CodexSwitch accessibilityLabel={label} accessibilityHint={subtitle} value={next[name]}
+            disabled={busy || !!reason} onValueChange={value => void savePrivateChatSetting(name, value)} />
+        )} />;
+      })}
+    </ManagementGroup>
   );
 }
 

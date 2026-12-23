@@ -1,6 +1,7 @@
 import { BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_REPLY_ACTIONS, BOT_PUSH_EVENT_LIFETIME_MS, BotError, isBotPrivateChanged, makeBotPushEventId, parseBotPrivateResult, parseBotPrivateRpcArgs, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex } from "./admission.js";
 import { appConnectorAccessForSession } from "./app-connector-access.js";
+import { privateChatAccountEnabled } from "./config.js";
 import { isDshWriteTool } from "./capabilities/dsh-dispatch.js";
 import { actionRpc } from "./reply-action-service.js";
 export function privateRecordsEnabled({ context, groupScope }) {
@@ -183,7 +184,7 @@ export class PrivateService {
         if (!admission.loadFreshPolicy().ok)
             return;
         const v = ledger.privateRecords.visibility(turnId, confirmId);
-        if (!v?.encrypted || !privateGitlab || v.space || v.nodeId !== admission.nodeId || !privateChat?.accountIds.includes(v.accountId))
+        if (!v?.encrypted || !privateGitlab || v.space || v.nodeId !== admission.nodeId || !privateChatAccountEnabled(privateChat, v.accountId))
             return false;
         const { accountId, botId, nodeId } = v;
         if (ledger.spaces.threadScope(botId, accountId, v.threadId))
@@ -212,7 +213,7 @@ export class PrivateService {
             return false;
         const { admission, privateGitlab, privateChat, ledger } = this.options;
         const { accountId, botId, threadId, turnId } = row;
-        if (!privateChat?.accountIds.includes(accountId) || !s.scope.permissions.connectors || s.nodeId !== admission.nodeId
+        if (!privateChatAccountEnabled(privateChat, accountId) || !s.scope.permissions.connectors || s.nodeId !== admission.nodeId
             || ledger.spaces.threadScope(botId, accountId, threadId))
             return false;
         const auth = admission.checkAccountBotAccess(botId, accountId, "connectors");

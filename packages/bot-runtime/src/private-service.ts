@@ -5,6 +5,7 @@ import {
 } from "@dsh-mobile/protocol";
 import { nodeSha256Hex, type BotAuthenticatedSession } from "./admission.ts";
 import { appConnectorAccessForSession } from "./app-connector-access.ts";
+import { privateChatAccountEnabled } from "./config.ts";
 import { isDshWriteTool } from "./capabilities/dsh-dispatch.ts";
 import type { BotAccessRequirement } from "./engine/types.ts";
 import type { PrivateNotice, PrivateVisibility } from "./private-ledger.ts";
@@ -191,7 +192,7 @@ export class PrivateService<P extends Peer> {
     const { admission, ledger, privateGitlab, privateChat } = this.options;
     if (!admission.loadFreshPolicy().ok) return;
     const v = ledger.privateRecords.visibility(turnId, confirmId);
-    if (!v?.encrypted || !privateGitlab || v.space || v.nodeId !== admission.nodeId || !privateChat?.accountIds.includes(v.accountId)) return false;
+    if (!v?.encrypted || !privateGitlab || v.space || v.nodeId !== admission.nodeId || !privateChatAccountEnabled(privateChat, v.accountId)) return false;
     const { accountId, botId, nodeId } = v;
     if (ledger.spaces.threadScope(botId, accountId, v.threadId)) return false;
     const auth = admission.checkAccountBotAccess(botId, accountId, "connectors");
@@ -214,7 +215,7 @@ export class PrivateService<P extends Peer> {
       || delivery.expiresAt <= this.#now()) return false;
     const { admission, privateGitlab, privateChat, ledger } = this.options;
     const { accountId, botId, threadId, turnId } = row;
-    if (!privateChat?.accountIds.includes(accountId) || !s.scope.permissions.connectors || s.nodeId !== admission.nodeId
+    if (!privateChatAccountEnabled(privateChat, accountId) || !s.scope.permissions.connectors || s.nodeId !== admission.nodeId
       || ledger.spaces.threadScope(botId, accountId, threadId)) return false;
     const auth = admission.checkAccountBotAccess(botId, accountId, "connectors");
     const grantEpoch = s.authEpoch.botGrant;

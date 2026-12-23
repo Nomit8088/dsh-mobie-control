@@ -7,7 +7,7 @@
  * so this file is the built artifact as well as the source — keep it plain
  * ES2020 with no syntax the served browser would need transpiling.
  *
- * Contract notes (verified against DSH 0.2.1-rc.2 sources):
+   * Contract notes (verified against DSH 0.3.0-rc.4 sources):
  *   - `require` resolves only the shell's frozen platform table (react,
  *     react/jsx-runtime, @deepseek-ai/cordis, dsh-client-ui-slots, ...). The
  *     settings/config-services are reached as *services* (`ctx.configForms`),
@@ -69,6 +69,10 @@ window.__ModuleLoader__.load({
       "h:defaultWorkspacePath": "手机新建会话默认加入的目录；留空则不分组。",
       "f:ensureDefaultWorkspace": "目录不存在时自动创建",
       "h:ensureDefaultWorkspace": "关闭时目录不存在会报错，而不是静默降级。",
+      "f:dispatchConfigEnabled": "派发前核对模型与思考强度",
+      "h:dispatchConfigEnabled": "默认开启。仅供已授权的 Bot 使用，保存后重启 DSH 生效。",
+      "f:dispatchConfigMandatory": "强制使用新版派发",
+      "h:dispatchConfigMandatory": "默认关闭。开启后拒绝旧版派发，若同时关闭模型核对，Bot 将无法连接。关闭此项仍须遵守平台策略。",
     };
 
     var en = {
@@ -104,6 +108,10 @@ window.__ModuleLoader__.load({
       "h:defaultWorkspacePath": "New phone sessions join this workspace; empty leaves them ungrouped.",
       "f:ensureDefaultWorkspace": "Create that workspace when missing",
       "h:ensureDefaultWorkspace": "Off reports an error instead of silently degrading.",
+      "f:dispatchConfigEnabled": "Review model and reasoning effort before dispatch",
+      "h:dispatchConfigEnabled": "On by default for authorized bots. Restart DSH after saving.",
+      "f:dispatchConfigMandatory": "Require the new dispatch flow",
+      "h:dispatchConfigMandatory": "Off by default. Blocks legacy dispatch. If model review is also off, bots cannot connect. Platform restrictions still apply when unchecked.",
     };
 
     /** Editable fields, in display order. `restarted` marks values read at start-up. */
@@ -115,6 +123,8 @@ window.__ModuleLoader__.load({
       { key: "outboundMaxBytes", kind: "number", restarted: false },
       { key: "defaultWorkspacePath", kind: "string", restarted: false },
       { key: "ensureDefaultWorkspace", kind: "boolean", restarted: false },
+      { key: "dispatchConfigEnabled", kind: "boolean", restarted: true, defaultValue: true },
+      { key: "dispatchConfigMandatory", kind: "boolean", restarted: true, defaultValue: false },
     ];
 
     var S = {
@@ -352,7 +362,7 @@ window.__ModuleLoader__.load({
           var control;
           if (field.kind === "boolean") {
             control = h("label", { style: S.check },
-              h("input", { type: "checkbox", checked: Boolean(ui.draft[field.key]), disabled: !editable, onChange: function (event) { setField(field.key, event.target.checked); } }),
+              h("input", { type: "checkbox", "aria-label": t("f:" + field.key), checked: Boolean(ui.draft[field.key] ?? value[field.key] ?? field.defaultValue), disabled: !editable || ui.busy, onChange: function (event) { setField(field.key, event.target.checked); } }),
               h("span", null, field_hint),
             );
             return h("div", { style: S.row, key: field.key }, line, control);

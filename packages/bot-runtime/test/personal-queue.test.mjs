@@ -484,13 +484,15 @@ test('personal: negotiated owner websocket path is independent from task v2', as
   }
 });
 
-test('personal: BOT_CAP_PERSONAL stays off by default when personalQueue is not enabled', async t => {
-  const f = await createTaskServerFixture(t);
-  const ws = connectWs(f.url);
-  t.after(() => ws.close());
-  await ws.waitOpen();
-  const accepted = await ws.handshake(appClientFor(f), [BOT_CAP_CORE, BOT_CAP_DSH_DISPATCH, BOT_CAP_PERSONAL]);
-  assert.equal(accepted.t, 'bot/accepted', JSON.stringify(accepted));
-  assert.equal(accepted.context.personal, undefined);
-  assert.equal(accepted.context.dshDispatch, true);
+test('personal: authorized owner negotiates personal queue by default and explicit false disables it', async t => {
+  for (const personalQueue of [undefined, false]) {
+    const f = await createTaskServerFixture(t, {personalQueue});
+    const ws = connectWs(f.url);
+    t.after(() => ws.close());
+    await ws.waitOpen();
+    const accepted = await ws.handshake(appClientFor(f), [BOT_CAP_CORE, BOT_CAP_DSH_DISPATCH, BOT_CAP_PERSONAL]);
+    assert.equal(accepted.t, 'bot/accepted', JSON.stringify(accepted));
+    assert.equal(accepted.context.personal, personalQueue === false ? undefined : true);
+    assert.equal(accepted.context.dshDispatch, true);
+  }
 });

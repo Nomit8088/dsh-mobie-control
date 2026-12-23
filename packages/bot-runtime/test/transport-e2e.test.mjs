@@ -517,7 +517,7 @@ test("private rollout is fail-closed for unlisted accounts, malformed options an
   assert.equal(denied.context.privateApproval, undefined);
   assert.equal((await denied.rpc("bot/private/records", { schemaVersion: 1, threadId: botMainThreadId(fx.botId, fx.accountId),
     filter: "all" })).error.code, "capability/unavailable");
-  for (const patch of [{ records: false, approval: true }, { detachedGitlab: true }, { accountIds: ["invalid"] },
+  for (const patch of [{ records: false, approval: true }, { approval: false, detachedGitlab: true }, { accountIds: ["invalid"] },
     { accountIds: [fx.accountId, fx.accountId] }, { unknown: true }]) {
     assert.throws(() => validateBotRuntimeConfig({ ...fx.runtime.config,
       privateChat: { records: true, accountIds: [fx.accountId], ...patch } }), { code: "protocol/args-invalid" });
@@ -618,7 +618,7 @@ test("private retryRead consumes one failed public search, never replays the pro
   const fx = createE2eHarness(privateModel(call => {
     modelCalls++;
     if (call === 1) return { name: "bot_web_search", args: { query: "Quartz report" } };
-  }), { privateChat: { records: true }, defaultSearch: { backend: async ({ query }) => {
+  }), { privateChat: { records: true, approval: false }, defaultSearch: { backend: async ({ query }) => {
     queries.push(query);
     if (queries.length === 1) throw new Error("unavailable");
     return [{ title: "Quartz", url: "https://example.com/report", snippet: "Recovered" }];

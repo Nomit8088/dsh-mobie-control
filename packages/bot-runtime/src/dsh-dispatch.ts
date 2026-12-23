@@ -107,6 +107,7 @@ export interface DshPreparedTarget {
 }
 
 interface DshClient {
+  readonly configRoute?: BotDispatchRoute;
   readonly observe: boolean;
   readonly timeline: boolean;
   readonly config: boolean;
@@ -388,7 +389,8 @@ export class BotDshDispatch {
         default: if ("accepted" in reply) return reply;
       }
       throw new BotError("dsh/result-unknown");
-    }, queue);
+    }, queue, undefined, false, false, session.context.dispatchConfig && (args.action === 'observe' || args.action === 'discover')
+      ? { route: 'personal', requestedCaps: ['dispatch/inspect'] } : undefined);
   }
 
   enforcePolicy(): void {
@@ -481,13 +483,14 @@ export class BotDshDispatch {
     const parsed = parseDshConfigCatalogArgs(args);
     if (!parsed) throw new BotError("protocol/args-invalid");
     const rev = expectedSwitchRevision ?? this.settings(session).revision;
-    const host = this.target(session, parsed.target.hostId, rev);
+    const queue = parsed.target.route === 'personal' && isPersonalQueueActor(session, parsed.target.hostId);
+    const host = this.target(session, parsed.target.hostId, rev, queue);
     if (expectedGrantEpoch !== undefined && host.grantEpoch !== expectedGrantEpoch) throw new BotError("dsh/target-changed");
     return this.withHost(session, host, rev, signal, async client => {
       if (!client.config || client.configPolicyRevision === undefined) throw new BotError("capability/unavailable");
       const catalog = await client.request("dispatch/catalog", { ...parsed }) as DispatchCatalog;
       return { catalog, policyRevision: client.configPolicyRevision, grantEpoch: host.grantEpoch, switchRevision: rev };
-    }, false, undefined, false, false, { route: parsed.target.route, requestedCaps: ["dispatch/catalog"] });
+    }, queue, undefined, false, false, { route: parsed.target.route, requestedCaps: ["dispatch/catalog"] });
   }
 
   /** Durable session creation over `dispatch/config-v1` (caller MUST persist reservation before calling). */
@@ -524,6 +527,9 @@ export class BotDshDispatch {
   ): Promise<DshConfigSendReply> {
     const parsed = parseDshConfigSendArgs(args);
     if (!parsed) throw new BotError("protocol/args-invalid");
+    if (queue && (parsed.bound.target.route !== 'personal' || !isPersonalQueueActor(session, parsed.bound.target.hostId))) {
+      throw new BotError('permission/denied');
+    }
     const rev = expectedSwitchRevision ?? this.settings(session).revision;
     const host = this.target(session, parsed.bound.target.hostId, rev, queue);
     if (expectedGrantEpoch !== undefined && host.grantEpoch !== expectedGrantEpoch) throw new BotError("dsh/target-changed");
@@ -549,6 +555,8 @@ export class BotDshDispatch {
   ): Promise<DshConfigInspectReply> {
     const parsed = parseDshConfigInspectArgs(args);
     if (!parsed) throw new BotError("protocol/args-invalid");
+    // A foreground receipt read uses the live phone lease, even for personal tasks.
+    queue = queue && route === 'personal' && isPersonalQueueActor(session, hostId);
     const rev = this.settings(session).revision;
     const host = this.target(session, hostId, rev, queue);
     return this.withHost(session, host, rev, signal, async client => {
@@ -561,7 +569,7 @@ export class BotDshDispatch {
 
   private async withHost<T>(session: BotSessionActor, host: BotDshHostSummary, revision: number | undefined,
     parent: AbortSignal, run: (client: DshClient) => Promise<T>, queue = false, allowed?: ReadonlySet<string>, wantObserve = false, wantTimeline = false,
-    wantConfig?: { route: BotDispatchRoute; requestedCaps: readonly BotDshConfigMethod[] }): Promise<T> {
+    wantConfig?: { route: BotDispatchRoute | 'discover'; requestedCaps: readonly BotDshConfigMethod[] }): Promise<T> {
     const authorize = () => {
       if (allowed && !allowed.has(host.hostId)) throw new BotError("permission/denied");
       const current = this.target(session, host.hostId, revision, queue);
@@ -585,24 +593,22 @@ export class BotDshDispatch {
     let configPolicyRevision: number | undefined;
     try {
       const setup = AbortSignal.any([signal, AbortSignal.timeout(SETUP_MS)]);
-      let lease: PlatformSigned<"bot-dsh-lease">;
-      let configLease: PlatformSigned<"bot-dsh-config-lease"> | undefined;
-      if (wantConfig) {
+      const issuePair = async (route: BotDispatchRoute) => {
+        if (!wantConfig) throw new BotError('capability/unavailable');
         if (!this.options.issueConfigLeasePair) throw new BotError("capability/unavailable");
-        const pair = await this.options.issueConfigLeasePair({
+        return this.options.issueConfigLeasePair({
           schemaVersion: 1,
           accountId: session.accountId,
           botId: session.botId,
           hostId: host.hostId,
           grantEpoch: host.grantEpoch,
-          route: wantConfig.route,
+          route,
           requestedCaps: wantConfig.requestedCaps,
         }, setup);
-        lease = pair.lease;
-        configLease = pair.configLease;
-      } else {
-        lease = await this.options.issueLease({ accountId: session.accountId, hostId: host.hostId, grantEpoch: host.grantEpoch }, setup);
-      }
+      };
+      // Discovery needs the pinned host's route before requesting its read-only lease.
+      let pair = wantConfig && wantConfig.route !== 'discover' ? await issuePair(wantConfig.route) : undefined;
+      let lease = wantConfig ? pair?.lease : await this.options.issueLease({ accountId: session.accountId, hostId: host.hostId, grantEpoch: host.grantEpoch }, setup);
       authorize();
       setup.throwIfAborted();
       try {
@@ -622,6 +628,16 @@ export class BotDshDispatch {
         } finally { setup.removeEventListener("abort", cancelDial); }
         setup.throwIfAborted();
         authorize();
+        if (wantConfig?.route === 'discover') {
+          if (!ws.configAdvertised || !ws.configRoute) throw new BotError('capability/unavailable');
+          if (ws.configRoute === 'personal' && !session.context.personal) throw new BotError('permission/denied');
+          pair = await issuePair(ws.configRoute);
+          lease = pair.lease;
+          setup.throwIfAborted();
+          authorize();
+        }
+        if (!lease) throw new BotError('capability/unavailable');
+        const configLease = pair?.configLease;
         if (wantConfig) {
           if (ws.configAdvertised !== true || !configLease) throw new BotError("capability/unavailable");
           configNegotiated = true;
@@ -706,6 +722,7 @@ export class BotDshDispatch {
       const socket = ws;
       const timelinePolicyRevision = timeline && typeof lease.payload.policyRevision === "number" ? lease.payload.policyRevision : undefined;
       return await run({ observe, timeline, config: configNegotiated,
+        ...(pair ? { configRoute: pair.configLease.payload.route } : {}),
         ...(timelinePolicyRevision !== undefined ? { timelinePolicyRevision } : {}),
         ...(configPolicyRevision !== undefined ? { configPolicyRevision } : {}),
         request: async (method, args) => {
@@ -951,7 +968,7 @@ export class BotDshDispatch {
     }
   }
 
-  async read(session: BotSessionActor, request: DshReadRequest, signal: AbortSignal, allowed?: ReadonlySet<string>, internal = false): Promise<unknown> {
+  async read(session: BotSessionActor, request: DshReadRequest, signal: AbortSignal, allowed?: ReadonlySet<string>, internal = false, dispatchOptions = false): Promise<unknown> {
     const settings = this.settings(session);
     if (!settings.enabled) throw new BotError("permission/denied");
     if (request.action === "list_hosts") return { hosts: await this.listHosts(session, signal, settings.revision, allowed) };
@@ -971,7 +988,7 @@ export class BotDshDispatch {
       if (request.action === "list_sessions") {
         const { items, hasMore, truncated } = await this.sessions(client, request.workspaceId ? { workspaceId: request.workspaceId } : {});
         const pending = await this.pending(client);
-        return { hostId: host.hostId, sessions: items.map(item => this.sessionSummary(item, pending)), hasMore,
+        return { hostId: host.hostId, ...(dispatchOptions ? { configRoute: client.configRoute } : {}), sessions: items.map(item => this.sessionSummary(item, pending)), hasMore,
           ...(truncated ? { truncated } : {}) };
       }
       const item = await this.session(client, request.sessionId);
@@ -992,7 +1009,7 @@ export class BotDshDispatch {
         return text ? [{ role: event.type === "user/message" ? "user" : "assistant", text }] : [];
       }).slice(-8);
       return { hostId: host.hostId, session: this.sessionSummary(item, pending), excerpts, ...(truncated ? { truncated } : {}) };
-    }, false, allowed);
+    }, false, allowed, false, false, dispatchOptions ? { route: 'discover', requestedCaps: ['dispatch/catalog'] } : undefined);
   }
 
   private async workspaces(client: DshClient) {

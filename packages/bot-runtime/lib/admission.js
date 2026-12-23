@@ -1,7 +1,7 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign as cryptoSign, verify as cryptoVerify, } from "node:crypto";
 import { isPersonalQueueActor } from "./personal-queue.js";
 import { BOT_CAP_AGENT_PROFILE, BOT_CAP_BROWSER, BOT_CAP_CHAT_FEATURES, BOT_CAP_CORE, BOT_CAP_COMPUTER, BOT_CAP_MEMORY, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_PERSONAL, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_CLI_CONNECTORS, BOT_CAP_MCP_CONNECTIONS, BOT_CAP_MAIL_CONNECTION, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_CTEAM_CONNECTION, BOT_CAP_DSH_DISPATCH, BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_FILES, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASK_BIND_REFUSAL, BOT_CAP_TASK_ANCHORS, BOT_CAP_TASK_COMMAND_READ, BOT_CAP_TASKS_EXECUTE, BOT_CAP_OBSIDIAN_CONNECTION, BOT_CAP_ROUTE_OPTIONS, BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_CAP_REPLY_ACTIONS, BOT_CAP_DISPATCH_CONFIG, BOT_CAP_MODEL_OPTIONS, BOT_CAP_REASONING, BOT_CAP_RECENT_HISTORY, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_CAP_SKILLS, BOT_CAP_MANAGED_SKILLS, BOT_CAP_MANAGED_SKILLS_DISPATCH, BOT_CAP_THREADS, BOT_CAP_THREAD_SUGGEST, isBotCoordTopicId, BOT_CAP_TURN_SOURCES, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_CAP_GROUPS, BOT_CAP_GROUP_SENDER_NAME, BOT_CAP_KNOWLEDGE, BOT_CAP_SPACES, BOT_CAP_MULTI_USER_GROUPS, BOT_SHARED_GROUP_ANCHOR, BOT_SHARED_GROUP_MAX_PER_ACCOUNT, BOT_GROUP_MAX_BOTS, BOT_GROUP_MAX_CHAIN_REPLIES, BOT_GROUP_MAX_GROUPS_PER_ACCOUNT, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, PLATFORM_CHALLENGE_LIFETIME_MS, b64urlDecode, b64urlEncode, botAuthEpochsEqual, botMainThreadId, botSigningBytes, checkPlatformTime, computeBotBindingId, sameBotSharedGroupScope, computeBotOfferDigest, isBotChatImageMimeType, parseBotHandshakeFrame, verifyBotAppProof, verifyBotNodeProof, verifyBotSigned, } from "@dsh-mobile/protocol";
-import { dshTaskQueueEnabled, dshTaskWritesEnabled, getEffectiveBotDefinition, resolveBotMemoryConfig, resolveBotThreadsConfig, resolveEffectiveQuotas, } from "./config.js";
+import { dshTaskQueueEnabled, dshTaskWritesEnabled, getEffectiveBotDefinition, privateChatAccountEnabled, resolveBotMemoryConfig, resolveBotThreadsConfig, resolveEffectiveQuotas, } from "./config.js";
 import { BotModelCatalogManager } from "./model-catalog.js";
 // ---------------------------------------------------------------------------
 // Node.js Ed25519 / SHA-256 adapters for @dsh-mobile/protocol callbacks
@@ -129,13 +129,13 @@ export class BotAdmissionController {
     }
     privateChatEnabled(accountId, cap) {
         const chat = this.#config.privateChat;
-        return chat?.records === true && chat.accountIds.includes(accountId)
+        return chat?.records === true && privateChatAccountEnabled(chat, accountId)
             && (cap === BOT_CAP_PRIVATE_RECORDS
                 || (cap === BOT_CAP_REPLY_ACTIONS ? chat.replyActions === true
                     : cap === BOT_CAP_DISPATCH_CONFIG ? chat.dispatchConfig === true && chat.approval === true && this.#config.dshDispatch?.enabled === true
                         : chat.approval === true));
     }
-    /** True only when node config explicitly opts into `dshDispatch.personalQueue` (for Bridges with `personalBot` enabled). */
+    /** Requires DSH dispatch and an enabled personal queue. Host authorization is checked separately. */
     personalQueueEnabled() {
         return this.#config.dshDispatch?.enabled === true && this.#config.dshDispatch.personalQueue === true;
     }
@@ -626,10 +626,10 @@ export class BotAdmissionController {
         }
         return { allowed: true, policy, ownerAccountId: resolvedOwner };
     }
-    // Only a sealed observe/send can outlive the phone connection. Keep the original login deadline,
+    // Only sealed queue operations can outlive the phone connection. Keep the original login deadline,
     // device, policy, owner, definition and revocation checks, without issuing or modifying a lease.
     checkPersonalQueueAccess(session) {
-        if (!isPersonalQueueActor(session) || session.groupScope || !session.context.personal
+        if (!this.personalQueueEnabled() || !isPersonalQueueActor(session) || session.groupScope || !session.context.personal
             || !session.context.negotiatedCaps.includes(BOT_CAP_PERSONAL)
             || this.getBotConfig(session.botId)?.ownerAccountId !== session.accountId
             || !Number.isSafeInteger(session.loginAbsoluteExpiresAt)) {

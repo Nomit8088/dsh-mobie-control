@@ -720,7 +720,7 @@ describe("reasoning effort config and handshake context", () => {
     return step2.session;
   };
   const handshake = (fx, caps) => signedSession(fx, caps).context;
-  test("A08 signed private offers require node opt-in, an allowed account and all prerequisites", t => {
+  test("A08 signed private offers default on for authorized accounts and still require peer prerequisites", t => {
     const caps = [BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL];
     const setup = privateChat => {
       const fx = createAdmissionFixture({ privateChat });
@@ -734,9 +734,10 @@ describe("reasoning effort config and handshake context", () => {
         assert.equal(ctx.negotiatedCaps.includes(cap), enabled);
       }
     };
-    expect(handshake(setup(), caps), false, false);
+    expect(handshake(setup(), caps), true, true);
+    expect(handshake(setup(() => ({ records: false })), caps), false, false);
     expect(handshake(setup(() => ({ accountIds: [], records: true, approval: true })), caps), false, false);
-    expect(handshake(setup(id => ({ accountIds: [id], records: true })), caps), true, false);
+    expect(handshake(setup(id => ({ accountIds: [id], records: true, approval: false })), caps), true, false);
     const full = setup(id => ({ accountIds: [id], records: true, approval: true }));
     expect(handshake(full, [BOT_CAP_CORE, BOT_CAP_THREADS]), false, false);
     expect(handshake(full, caps.filter(c => c !== BOT_CAP_THREADS)), false, false);
@@ -763,8 +764,9 @@ describe("reasoning effort config and handshake context", () => {
       assert.equal(ctx.negotiatedCaps.includes(BOT_CAP_REPLY_ACTIONS), enabled);
       assert.equal(ctx.negotiatedCaps.includes(BOT_CAP_THREAD_SUGGEST), suggest);
     };
-    check(handshake(setup(), caps), false, true);
-    for (const patch of [{}, { replyActions: false }, { accountIds: [], replyActions: true }]) {
+    check(handshake(setup(), caps), true, true);
+    check(handshake(setup(id => ({ accountIds: [id] })), caps), true, true);
+    for (const patch of [{ replyActions: false }, { accountIds: [], replyActions: true }]) {
       check(handshake(setup(id => ({ records: true, accountIds: [id], ...patch })), caps), false, true);
     }
     const fx = setup(id => ({ records: true, accountIds: [id], replyActions: true }));

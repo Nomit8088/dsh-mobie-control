@@ -241,7 +241,9 @@ export class DispatchConfigService {
 
   private createPersonalConsumer(): PersonalConfigConsumerHooks {
     return {
-      active: actor => actor.context.dispatchConfig === true || this.deps.accountDispatchConfigEnabled?.(actor.accountId) === true,
+      active: actor => this.deps.accountDispatchConfigEnabled?.(actor.accountId) ?? (actor.context.dispatchConfig === true),
+      inspectHost: (actor, binding) => this.deps.ledger.dispatchConfig
+        .getIntentByIds(ownerOf(actor), binding.dispatchId, binding.attemptId)?.target.hostId,
       isSessionOccupied: (hostId, sessionId, nextDispatchId) =>
         this.deps.ledger.dispatchConfig.isSessionOccupiedByOther(hostId, sessionId, nextDispatchId),
       onPhase: (binding, phase, reasonCode, actor) => {
@@ -719,7 +721,7 @@ export class DispatchConfigService {
       const hostId = args.parentOptionId;
       const host = this.deps.dsh.authorizedHosts(session).find(h => h.hostId === hostId);
       if (!host) throw new BotError("permission/denied");
-      const res = await this.deps.dsh.read(session, { action: "list_workspaces", hostId }, signal) as { workspaces: { workspaceId: string; title: string }[] };
+      const res = await this.deps.dsh.read(session, { action: "list_workspaces", hostId }, signal, undefined, false, true) as { workspaces: { workspaceId: string; title: string }[] };
       for (const ws of res.workspaces) {
         allItems.push({ kind: "workspace", optionId: `${hostId}::${ws.workspaceId}`, label: ws.title, revision, expiresAt });
       }
@@ -728,10 +730,10 @@ export class DispatchConfigService {
       if (!hostId || !workspaceId) throw new BotError("protocol/args-invalid");
       const host = this.deps.dsh.authorizedHosts(session).find(h => h.hostId === hostId);
       if (!host) throw new BotError("permission/denied");
-      const wsRes = await this.deps.dsh.read(session, { action: "list_workspaces", hostId }, signal) as { workspaces: { workspaceId: string; title: string }[] };
+      const wsRes = await this.deps.dsh.read(session, { action: "list_workspaces", hostId }, signal, undefined, false, true) as { workspaces: { workspaceId: string; title: string }[] };
       const ws = wsRes.workspaces.find(w => w.workspaceId === workspaceId);
       if (!ws) throw new BotError("dsh/target-changed");
-      const sessRes = await this.deps.dsh.read(session, { action: "list_sessions", hostId, workspaceId }, signal) as { sessions: { sessionId: string; title: string }[] };
+      const sessRes = await this.deps.dsh.read(session, { action: "list_sessions", hostId, workspaceId }, signal, undefined, false, true) as { configRoute?: BotDispatchRoute; sessions: { sessionId: string; title: string }[] };
       const hostName = host.displayAlias ?? host.displayName;
       const pushTarget = (route: BotDispatchRoute, mode: "create" | "continue", sessionId?: string, sessionName?: string) => {
         const ref = `t_${sha256(`${hostId}:${workspaceId}:${route}:${mode}:${sessionId ?? ""}`).slice(0, 20)}`;
@@ -752,11 +754,13 @@ export class DispatchConfigService {
           expiresAt,
         });
       };
-      pushTarget("ordinary", "create");
-      if (allowPersonalRoute) pushTarget("personal", "create");
+      const ordinary = sessRes.configRoute !== 'personal';
+      const personal = allowPersonalRoute && sessRes.configRoute !== 'ordinary';
+      if (ordinary) pushTarget("ordinary", "create");
+      if (personal) pushTarget("personal", "create");
       for (const s of sessRes.sessions) {
-        pushTarget("ordinary", "continue", s.sessionId, s.title);
-        if (allowPersonalRoute) pushTarget("personal", "continue", s.sessionId, s.title);
+        if (ordinary) pushTarget("ordinary", "continue", s.sessionId, s.title);
+        if (personal) pushTarget("personal", "continue", s.sessionId, s.title);
       }
     }
 

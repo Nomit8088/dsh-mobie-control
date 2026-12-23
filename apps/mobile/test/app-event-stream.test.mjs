@@ -699,7 +699,7 @@ test("Gateway <-> App loopback: off-page delivery, 605s dedup, D6 replay aggrega
         botId, accountId: aliceAccountId, threadId: "main:1", ...event, policyRevision: botPolicyRev, occurredAt: now, expiresAt: now + 120_000 },
     })).status, 200);
   }
-  const privateEnabled = process.env.EXPO_PUBLIC_CETUS_PRIVATE_CHAT_V2 === "1";
+  const { PRIVATE_CHAT_V2: privateEnabled } = await import("../src/chat/private-chat-variant.ts");
   await waitFor(() => prefs.getSnapshot().unread[botTargetKey(nodeId, botId)]?.count === (privateEnabled ? 4 : 3), "post-reconnect delivery");
   const privateBanner = center.getSnapshot().banners.find(b => b.destination.confirmId === "cfm_private");
   assert.equal(!!privateBanner, privateEnabled);

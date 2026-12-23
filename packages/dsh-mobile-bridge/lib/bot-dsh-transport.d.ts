@@ -67,6 +67,8 @@ export interface BotDshRequestScope {
 export interface BotDshTransportOptions {
     readonly allowObserve?: boolean;
     readonly allowConfig?: boolean;
+    /** Upgrade hint only. The signed paired offer must still match the handshake's expected route. */
+    readonly configRoute?: "ordinary" | "personal";
     available(): boolean;
     createHandshake(): BotDshHandshake;
     admission: PlatformAdmissionGate;

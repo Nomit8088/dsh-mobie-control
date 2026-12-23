@@ -16,7 +16,7 @@
 
 ## 私聊记录与人工审批
 
-在节点配置中以 `privateChat` 控制试用范围。`accountIds` 指定已授权的平台账号，`records` 打开记录，`approval` 依赖记录，`detachedGitlab` 依赖审批。默认全关。可先使用 `"privateChat": {"records": true, "accountIds": []}` 验证配置，再仅为测试账号启用。开关不授予连接器、电脑或空间权限。App 和节点须[双向协商](../shared/protocol.md#私聊记录与审批)。
+在节点配置中以 `privateChat` 控制范围。`records`、`approval`、`replyActions`、`detachedGitlab` 与 `dispatchConfig` 默认开启；`approval`、`replyActions` 依赖 `records`，`detachedGitlab` 依赖 `approval`，`dispatchConfig` 还依赖 DSH 调度。`accountIds` 省略时面向已有授权的账号，显式 `[]` 不放行任何账号。将 `records` 设为 `false` 会连同依赖项停用记录、审批、快捷操作及派发前配置，也可逐项关闭；`dshDispatch.enabled` 与 `personalQueue` 同样默认开启。开关不授予连接器、电脑或空间权限。App 和节点须[双向协商](../shared/protocol.md#私聊记录与审批)。
 
 [记录账本](../../packages/bot-runtime/src/private-ledger.ts)按原话题保存工具序列、卡、决定、执行和待发布事件。现场审批保留原等待者。断开后按原卡查证。运行时重启会将失效的未决定现场项过期，已进入执行而缺证据的项保留待核实。可重新查询的失败或已停止网页搜索仅保留进程内参数，五分钟内最多 256 项，退出或失去权限后不可用。
 

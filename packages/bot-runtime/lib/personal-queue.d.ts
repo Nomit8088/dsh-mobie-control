@@ -18,6 +18,7 @@ export interface PersonalDispatchBinding {
 }
 export interface PersonalConfigConsumerHooks {
     active(actor: BotSessionActor): boolean;
+    inspectHost?(actor: BotSessionActor, binding: PersonalDispatchBinding): string | undefined;
     verifyAndSend(params: {
         actor: BotSessionActor;
         hostId: string;

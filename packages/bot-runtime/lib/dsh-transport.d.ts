@@ -1,8 +1,10 @@
 import { type ConnectionOptions, type TLSSocket } from "node:tls";
+import { type BotDispatchRoute } from "@dsh-mobile/protocol";
 export interface DshSocket {
     readonly observeAdvertised?: boolean;
     readonly timelineAdvertised?: boolean;
     readonly configAdvertised?: boolean;
+    readonly configRoute?: BotDispatchRoute;
     send(text: string): void;
     /** Read the next text message. Only one read may be pending. An aborted read closes the socket. */
     next(signal: AbortSignal): Promise<string>;

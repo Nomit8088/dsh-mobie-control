@@ -254,6 +254,11 @@ export function consoleAccountBots(context, accountId, view, options = {}) {
     const dshRows = (options.dshGrants ?? []).map(grant => [
         `<strong class="entity">${escape(grant.name)}</strong><small class="identifier">${code(grant.hostId)}</small>`,
         code(grant.nodeId),
+        grant.configPolicy ? `<strong>${grant.configPolicy.mandatory ? '强制派发前配置' : '兼容旧派发'}</strong>`
+            + `<small>策略版本 ${grant.configPolicy.revision} · ${grant.configPolicy.acknowledged ? '主机已确认生效' : '已提交，待主机确认'}</small>`
+            + form(action, context.csrf, hidden('type', 'dsh-config') + hidden('nodeId', grant.nodeId)
+                + hidden('hostId', grant.hostId) + hidden('expectedGrantRevision', grant.revision)
+                + hidden('expectedRevision', grant.configPolicy.revision) + hidden('mandatory', grant.configPolicy.mandatory ? 'no' : 'yes'), grant.configPolicy.mandatory ? '恢复兼容旧派发' : '强制派发前配置') : '当前授权不适用',
         form(action, context.csrf, hidden('type', 'dsh-revoke') + hidden('nodeId', grant.nodeId)
             + hidden('hostId', grant.hostId) + hidden('expectedRevision', grant.revision), '撤销授权', { buttonClass: 'button-danger-solid' }),
     ]);
@@ -269,7 +274,8 @@ export function consoleAccountBots(context, accountId, view, options = {}) {
     <p class="muted">所有远程 Bot 均由用户在 App 内自行创建、配置名称/提示词与删除；本页配置的权限、可用模型与每日配额对该账号名下全部 Bot 统一生效。</p>
     ${usageSection}
     ${policyForm}
-    ${dshRows.length ? consoleTable('DSH 工作台授权', ['电脑', '所属节点', '操作'], dshRows, '') : ''}
+    ${dshRows.length ? `<p class="muted">默认允许新版配置和旧派发。开启强制策略前，请确认节点和电脑 Bridge 支持配对租约且已启用派发配置。开启后立即停止签发旧租约，恢复兼容需等待主机确认。请刷新查看生效状态。</p>`
+        + consoleTable('DSH 工作台授权', ['电脑', '所属节点', '派发策略', '授权操作'], dshRows, '') : ''}
     ${consoleTable('该账号已创建的 Bot', ['Bot', '所属节点', '创建时间', '状态', '最近操作 ID', '操作'], botRecords, '该账号尚未创建任何 Bot。')}
   </section>`;
 }

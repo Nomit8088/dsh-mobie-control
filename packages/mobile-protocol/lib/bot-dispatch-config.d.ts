@@ -3,6 +3,8 @@ import { type BotPrivateSource, type BotPrivateTopic } from "./bot-private.ts";
 export declare const BOT_CAP_DISPATCH_CONFIG: "bot/v1/dispatch-config";
 export declare const BOT_DSH_CONFIG: "dispatch/config-v1";
 export declare const BOT_DSH_CONFIG_HEADER: "x-cetus-dispatch-config";
+/** Discovery hint only. The signed lease and Bridge independently enforce the route. */
+export declare const BOT_DSH_CONFIG_ROUTE_HEADER: "x-cetus-dispatch-route";
 export declare const PLATFORM_BOT_NODE_DSH_CONFIG_LEASES_PATH: "/api/v1/bot-nodes/dsh-config-leases";
 export declare const BOT_DSH_CONFIG_ORDINARY_METHODS: readonly ["dispatch/catalog", "dispatch/open", "dispatch/send", "dispatch/inspect"];
 export declare const BOT_DSH_CONFIG_PERSONAL_METHODS: readonly ["dispatch/catalog", "dispatch/open", "dispatch/send", "dispatch/inspect"];

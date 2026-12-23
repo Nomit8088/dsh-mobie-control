@@ -11,20 +11,19 @@
 
 ## 私聊快捷操作
 
-`bots.json` 顶层的 `privateChat.replyActions` 默认关闭，依赖 `records`。在已有配置中合并以下字段，并把试用账号的平台 ID 加入 `accountIds`。空名单不会放行任何账号。保留原有审批配置和未结记录。
+`bots.json` 顶层的 `privateChat` 能力默认开启：`records`、`approval`、`replyActions`、`detachedGitlab`，以及有 DSH 调度时的 `dispatchConfig`。`accountIds` 省略时面向已有授权的账号，显式空名单不会放行任何账号。`records: false` 连同依赖项停用本条记录、审批和快捷操作，各能力可分别设 `false` 关闭。以下给出显式回退示例，保留原有审批配置和未结记录。
 
 ```json
 {
   "privateChat": {
     "accountIds": [],
-    "records": true,
-    "replyActions": true
+    "replyActions": false
   }
 }
 ```
 
-1. 使用[已开启两项功能的 App](../../docs/app/development.md#新版私聊开关)重新连接，核对 `threadsSummary`、`privateRecords` 和 `replyActions`。用[已授权的 GitLab 实例](#gitlabcteam-与-obsidian)验证原题查询。普通闲聊应无建议。
-2. 若试用保存评论，另需 `privateChat.approval` 和 `privateChat.detachedGitlab` 都为 `true`。确认节点可用原连接器密钥，实例允许核对令牌范围和当前议题评论权限。不能证明时隐藏保存，保留已授权的读取。先用拒绝路径核对无外写。
+1. 使用[新版 App 的「设置 → Bot 私聊」](../../docs/app/development.md#新版私聊开关)重新连接，核对 `threadsSummary`、`privateRecords` 和 `replyActions`。用[已授权的 GitLab 实例](#gitlabcteam-与-obsidian)验证原题查询。普通闲聊应无建议。
+2. 保存评论依赖 `privateChat.approval` 与 `privateChat.detachedGitlab`。确认节点可用原连接器密钥，实例允许核对令牌范围和当前议题评论权限。不能证明时隐藏保存，保留已授权的读取。先用拒绝路径核对无外写。
 3. 出现重复消费、归属异常或执行结果不明时，按[升级与回退](../../docs/shared/compatibility.md#私聊快捷操作的升级与回退)停止新增操作并保留查证环境。降级到不认识该字段的旧节点前，从配置中移除 `replyActions`，显式设为 `false` 仍是旧版校验器的未知字段。
 
 ## DSH 任务派发的前置条件与排障
@@ -291,7 +290,7 @@ Bot 节点负责连接器和远程 MCP 的凭据与执行。Gateway 通过账号
 
 开启后，获授权账号的 Bot 可以查看已显式授权的 DSH 主机、工作区和会话，并在用户逐次确认后，把任务派发给对应主机的 DSH 执行。节点只连接 Gateway 签名策略里列出的主机，并且逐次申请最长 25 秒的 `bot-dsh-lease`。节点不保存主机地址、SPKI 或手机私钥。账号授权、所有者授权与撤销见[平台协议](../../docs/shared/platform.md#bot--dsh-逐机调度授权)。
 
-在 `bots.json` 顶层配置 `dshDispatch`。节点必须同时启用平台同步，才会上报 `capabilities.dshDispatch`：
+`bots.json` 顶层 `dshDispatch.enabled` 与 `personalQueue` 默认开启，节点仍须同时启用平台同步，才会上报 `capabilities.dshDispatch`。同时保留平台账号「DSH 调度」权限、逐机授权与单 Bot 开关。需要回退时显式设为 `false`（同时停用派发前配置）；仍沿用其余回调地址和模式配置：
 
 ```json
 { "dshDispatch": { "enabled": true, "mode": "direct" } }

@@ -1291,6 +1291,7 @@ test("Gateway, Bot and Bridge enforce fixed-owner grants, exact fallback approva
   });
   const runtime = createBotRuntimeServer({ config: { nodeId, platformId: platformIdForTest, platformOrigin: ORIGIN,
     dataDir: join(root, "runtime"), publicEndpoint: "wss://bots.dispatch.example.com/bot/v1", models: [{ id: modelId }],
+    privateChat: { records: false },
     dshDispatch: { enabled: true, mode: "direct", personalQueue: true }, systemPrompt: "Coordinate approved development tasks." }, nodeKeyPair,
     modelResolver: () => model, dshDialer: dialer, schedulerTickIntervalMs: 100,
     platformSync: { enabled: true, gatewayLoopbackUrl: `http://127.0.0.1:${port}`, pollWaitMs: 250, initialRetryMs: 50, maxRetryMs: 200 },

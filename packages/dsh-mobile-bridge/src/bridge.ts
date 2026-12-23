@@ -361,7 +361,7 @@ export class Bridge {
     this.schedules = new ScheduleService(ctx);
     // Volatile schema fields arrive as `{ get() }` accessors; snapshot them so
     // every read below is a plain value. See plainBridgeConfig().
-    this.config = plainBridgeConfig(config);
+    this.config = { dispatchConfigEnabled: true, dispatchConfigMandatory: false, ...plainBridgeConfig(config) };
     this.nas = new PlatformNasFiles(this.config.platformNasRoots);
     this.sessionAttachments = new SessionAttachmentService(ctx.sessionController, this.config.outboundMaxBytes ?? DEFAULT_LIMITS.maxFrameBytes);
     this.activity = new ActivityService(ctx.sessionController, {
@@ -883,6 +883,7 @@ export class Bridge {
       allowObserve: !this.config.personalBot && !this.taskModeActive && !!this.optionalService<TaskAgentRegistryLike>('agents')?.get
         && !!this.optionalService<TaskSessionStoreLike>('sessions')?.flush,
       allowConfig: dispatchConfigEnabled,
+      configRoute: expectedConfigRoute,
       admission: platformPlane.admission,
       available: () => !this.stopped && platformPlane.businessAvailable,
       createHandshake: () => platformPlane.createBotDshHandshake(false, false, dispatchConfigEnabled ? expectedConfigRoute : undefined),
@@ -1645,6 +1646,9 @@ export class Bridge {
     scope.authorize();
     const sessions = this.requireSessions();
     const mandatory = Boolean(this.config.dispatchConfigMandatory || scope.configMandatory);
+    if (mandatory && (!this.config.dispatchConfigEnabled || !scope.configScope || !scope.configLease)) {
+      throw new BridgeError("permission/denied");
+    }
     // CET-055 `dispatch/config-v1` exact route-separated dispatch before legacy method table.
     if (isBotDshConfigMethod(frame.method)) {
       if (this.config.dispatchConfigEnabled !== true || !scope.configScope || !scope.configLease) {
@@ -1757,6 +1761,9 @@ export class Bridge {
         const request = parsePersonalHostRequest(args);
         const grant = this.config.personalBot;
         if (!request || !grant) throw new BridgeError('permission/denied');
+        if (scope.configLease && (scope.configLease.payload.route !== 'personal' || scope.configLease.payload.botId !== request.botId)) {
+          throw new BridgeError('permission/denied');
+        }
         // Under mandatory dispatch-config policy, legacy personal writes cannot bypass dispatch/open or dispatch/send.
         if (mandatory && (request.action === 'open' || request.action === 'send' || request.action === 'workspace')) {
           throw new BridgeError('permission/denied');

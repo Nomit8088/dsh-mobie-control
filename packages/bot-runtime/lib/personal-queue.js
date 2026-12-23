@@ -33,6 +33,17 @@ const pause = (v, reason) => { v.paused = true; v.reason = reason; };
 const pending = (v) => v.items[0]?.state === 'waiting' ? undefined : v.items[0];
 // Only the consumer creates an identity for a single sealed request. It cannot survive serialization.
 const authorized = new WeakMap();
+// Config callbacks receive a fresh, host-scoped identity, never an authorization for legacy send/observe.
+async function withConfigActor(actor, hostId, run) {
+    const sealed = queueActor(actor);
+    authorized.set(sealed, { hostId });
+    try {
+        return await run(sealed);
+    }
+    finally {
+        authorized.delete(sealed);
+    }
+}
 export function isPersonalQueueActor(actor, hostId, request, epoch) {
     const entry = authorized.get(actor);
     return !!entry && (hostId === undefined || hostId === entry.hostId)
@@ -605,6 +616,9 @@ export class PersonalQueue {
                     if (pendingInspect || sessionOccupied) {
                         blockedByPrior = true;
                     }
+                    else if (binding && !cfgActive) {
+                        pause(v, 'config_required');
+                    }
                     else if (cfgActive && (!binding || binding.legacyUnbound || binding.pausedReason)) {
                         pause(v, binding?.pausedReason ?? 'config_required');
                     }
@@ -642,8 +656,9 @@ export class PersonalQueue {
             const item = claimed.view.items[0];
             const binding = this.getBinding(id, item.id);
             if (binding && this.configConsumer) {
-                const outcome = await this.configConsumer.verifyAndSend({
-                    actor: claimed.actor,
+                const consumer = this.configConsumer;
+                const outcome = await withConfigActor(claimed.actor, claimed.view.hostId, actor => consumer.verifyAndSend({
+                    actor,
                     hostId: claimed.view.hostId,
                     sessionId,
                     itemId: item.id,
@@ -651,7 +666,7 @@ export class PersonalQueue {
                     cursor: reply.observation.cursor,
                     binding,
                     now: this.now(),
-                });
+                }));
                 const phaseAfter = [];
                 this.transaction(() => {
                     const current = this.read(id);
@@ -749,7 +764,10 @@ export class PersonalQueue {
                     const actor = JSON.parse(row.actor);
                     const binding = JSON.parse(row.binding);
                     const outcome = row.outcome === 'completed' ? 'completed' : 'ended';
-                    const status = await hook(actor, binding, outcome);
+                    const hostId = this.configConsumer?.inspectHost?.(actor, binding);
+                    const status = hostId
+                        ? await withConfigActor(actor, hostId, sealed => hook(sealed, binding, outcome))
+                        : await hook(actor, binding, outcome);
                     if (status === 'retry') {
                         this.db.prepare('UPDATE personal_inspect_outbox SET wake=? WHERE dispatch_id=?').run(this.now() + 5000, row.dispatch_id);
                     }

@@ -188,7 +188,7 @@ test('R4 signed WS close retires only the cleared card before any Gateway revoke
   });
   await h.store.openBot(h.nodeId, h.botId);
   await waitFor(() => h.store.getSnapshot().active?.connectionState === 'connected');
-  if (process.env.EXPO_PUBLIC_CETUS_PRIVATE_CHAT_V2 !== '1') {
+  if (!(await import('../src/chat/private-chat-variant.ts')).PRIVATE_CHAT_V2) {
     assert.ok(!h.observedOffers[0].caps.includes(BOT_CAP_PRIVATE_APPROVAL));
     assert.equal(h.store.getSnapshot().active.privateCards, undefined);
     assert.deepEqual([app.posts.length, app.cancels.length], [0, 0]);

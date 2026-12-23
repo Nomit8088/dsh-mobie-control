@@ -10,10 +10,19 @@ import { createNodePublicWssTransport } from '../src/transport/public-wss-node.t
 import { createMemoryStore, sampleTrustedTime, waitFor } from './support/bot-task-harness.mjs';
 import { setup, coord } from '../../../packages/bot-runtime/test/p4-fixture.mjs';
 import { mount } from './p5-loop-ui.mjs';
+import { initPrivateChatSettings } from '../src/chat/private-chat-variant.ts';
+
+// These cases exercise the legacy chat screen; opt it out explicitly now that
+// the production default is the new private chat.
+await initPrivateChatSettings({
+  get: async () => JSON.stringify({ chat: false, actions: false, dispatch: false }),
+  set: async () => {},
+});
 
 async function fixture(t, options) {
   const f = await setup(t, options);
   Object.assign(f.config.dshDispatch, { coordTopics: true, autoCreateTopics: true, autoArchiveTopics: true });
+  f.config.dshDispatch.personalQueue = false;
   f.host.create = true;
   return f;
 }

@@ -339,7 +339,7 @@ ROM 向导只提供导航和实际系统读数，不推断无法查询的厂商�
 
 ## CET-055 派发前配置安全与隔离边界
 
-- **配对授权与防绕过**：Gateway 在 `platform_bot_dsh_config_policies`（加性建表、不升库版本）维护强制策略；数据库记录或主机已应用授权任一为 `mandatory: true` 时，拒绝签发裸 `bot-dsh-lease`。Bridge 握手和实时复核同样拒绝裸租约，并阻止旧 `session/create`、`session/send`、`personal/control` 写入口绕过。Runtime 开启 `privateChat.dispatchConfig` 后，阻止 `bot/dispatch/decide`、`bot/personal(enqueue|edit)` 及直连 `bot_dsh_dispatch`/`bot_dsh_personal` 工具绕过确认面板。
+- **配对授权与防绕过**：Gateway 在 `platform_bot_dsh_config_policies`（加性建表、不升库版本）维护强制策略；数据库记录或主机已应用授权任一为 `mandatory: true` 时，拒绝签发裸 `bot-dsh-lease`。Bridge 握手和实时复核同样拒绝裸租约，并阻止旧 `session/create`、`session/send`、`personal/control` 写入口绕过。Runtime 的 `privateChat.dispatchConfig` 默认启用后，阻止 `bot/dispatch/decide`、`bot/personal(enqueue|edit)` 及直连 `bot_dsh_dispatch`/`bot_dsh_personal` 工具绕过确认面板；关闭该开关也不撤销平台强制策略和各授权。
 - **本人原文与个人队列**：个人队列仅接受经核验的纯文本本人来源（经 `MastraEngine.readDispatchOriginMessage` 核对真实 `TABLE_MESSAGES`、`turn_intents` 与 `private_operations`/`private_synthetic_turns`，在认领前、异步 `configOpen` 入队前与队首出队前三重复核并校验 `revision`），保留前导/尾随空白与换行；拒绝附件、引用封套、模型改写、快捷动作合成轮次、撤回轮次及空间绑定消息。旧未绑定队项在开启后自动暂停为 `config_required`，不自动补许可。`bot/dispatch/personal/inspect` 纯只读，零 `poll`/`observe`/`ack`/写入/发送。
 - **持久占用与单次投递**：Runtime `dispatch_occupancy` 与 Bridge `dispatch-config.sqlite`（`PRAGMA synchronous=FULL`）在创建、改选、发送前持久预留；重启恢复将进行中操作转为 `unknown` 并保持资源锁定，杜绝自动重发或换机重试。App 端将 CET-055 操作独立写入 `DISPATCH_REQUESTS_KEY`（写失败即 fail-closed；容量满时仅淘汰非 `confirm` 记录，绝不静默丢弃未核清 `confirm` 记录；仅在 `inspect` 成功确认原单后才清除恢复记录）。
 - **只读权限与文件坐标**：`bot/private/resolve` 复核实时主机授权与 `(dispatchId, attemptId)` 归属；交付物仅透传 `{ seq, index, name }`，App 端 `onOpenDshFile` 复用既有 `file/stat` + `file/read` 按精确 `{ seq, index }` 在原位预览（与工作台跳转分离），撤权或切换会话/话题/连接后立即拒绝并关闭。

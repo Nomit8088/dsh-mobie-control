@@ -4,7 +4,7 @@ import { once } from "node:events";
 import test from "node:test";
 import { WebSocket } from "ws";
 import {
-  BOT_DSH_PATH, BOT_DSH_LEASE_MAX_MS, CLOSE_CODES, botDshProofSigningBytes, parseBotDshChallenge,
+  BOT_DSH_PATH, BOT_DSH_LEASE_MAX_MS, BOT_DSH_CONFIG, BOT_DSH_CONFIG_HEADER, BOT_DSH_CONFIG_ROUTE_HEADER, CLOSE_CODES, botDshProofSigningBytes, parseBotDshChallenge,
   platformCanonicalJson, platformSigningBytes, botTaskSigningBytes, botTaskProofSigningBytes,
 } from "@dsh-mobile/protocol";
 import { botDshEndpointFor } from "../src/bot-dsh-transport.ts";
@@ -175,6 +175,31 @@ function bridgeFixture(f, t) {
   t.after(() => { bridge.pending.dispose(); bridge.sessions.dispose(); });
   return { bridge, calls, createStarted, createComplete, delayCreate: () => { delayCreate = true; } };
 }
+
+test('paired mandatory connections keep Bot reads and refuse legacy writes, bare leases and missing grants', async t => {
+  const { bridge, calls } = bridgeFixture({ now: 1 }, t);
+  const scope = { connectionId: 'read', authorize() {}, configScope: 'paired', configLease: { payload: { route: 'ordinary' } } };
+  const rpc = (method, args = {}, context = scope) => bridge.handleBotDshRequest(context, { id: 'r1', method, args });
+  await assert.rejects(rpc('dispatch/catalog', {}, { authorize() {} }), { code: 'capability/unavailable' });
+  for (const local of [true, false]) {
+    bridge.config.dispatchConfigMandatory = local;
+    scope.configMandatory = !local;
+    for (const method of ['workspace/list', 'session/list', 'session/list/page', 'pending/snapshot']) {
+      assert.equal((await rpc(method)).ok, true);
+      await assert.rejects(rpc(method, {}, { ...scope, configLease: undefined }), { code: 'permission/denied' });
+    }
+    await assert.rejects(rpc('pending/list'), { code: 'protocol/unknown-method' });
+    await assert.rejects(rpc('session/send', { sessionId: 's1', requestId: 'bot-original-id', content: [{type:'text', text:'test'}] }), { code: 'permission/denied' });
+    await assert.rejects(rpc('session/create', { workspaceId: 'w1' }), { code: 'permission/denied' });
+    await assert.rejects(rpc('personal/control', { action: 'discover', botId: 'bot' }), { code: 'permission/denied' });
+  }
+  bridge.config.dispatchConfigEnabled = false;
+  await assert.rejects(rpc('workspace/list'), { code: 'permission/denied' });
+  scope.configMandatory = false;
+  await assert.rejects(rpc('dispatch/catalog'), { code: 'capability/unavailable' });
+  assert.equal((await rpc('workspace/list', {}, { authorize() {} })).ok, true);
+  assert.equal(calls.length, 0);
+});
 
 test("TLS Bot route has separate slots, a hard dispatcher whitelist, and fenced async host completion", { timeout: 10_000 }, async t => {
   const f = await fixture(t);
@@ -374,10 +399,23 @@ test('task-only Bridge requires a v2 proof and rechecks the exact discovery targ
   assert.equal(f.plane.admission.recheckBotDsh(offer.lease).admit,false);
 });
 
+test('Bot v1 TLS upgrade advertises the configured route only with dispatch negotiation', async t => {
+  const f = await fixture(t);
+  for (const configRoute of ['ordinary', 'personal']) {
+    for (const allowConfig of [true, false]) {
+      const { open } = await listener(t, f, { allowConfig, configRoute, allowObserve: true, onRequest: assert.fail });
+      const socket = await open();
+      assert.equal(socket.upgradeHeaders[BOT_DSH_CONFIG_HEADER], allowConfig ? BOT_DSH_CONFIG : undefined);
+      assert.equal(socket.upgradeHeaders[BOT_DSH_CONFIG_ROUTE_HEADER], allowConfig ? configRoute : undefined);
+      socket.close();
+    }
+  }
+});
+
 test('default Bridge and plane retain ordinary Bot v1 session listing', {timeout:10000}, async t => {
   const f = await fixture(t);
   const {bridge} = bridgeFixture(f,t);
-  const {open} = await listener(t,f,{onRequest:(scope,frame) => {
+  const {open} = await listener(t,f,{allowConfig:true,configRoute:'ordinary',onRequest:(scope,frame) => {
     assert.equal(scope.taskWrites,false);
     assert.equal(scope.taskLease,undefined);
     return bridge.handleBotDshRequest(scope,frame);

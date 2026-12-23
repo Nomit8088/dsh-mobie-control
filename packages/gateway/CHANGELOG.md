@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- 管理员可在账号「Bot 权限」查看和修改每台已授权电脑的[派发策略](../../docs/gateway/operations.md#派发前配置与旧版兼容)，查看主机确认状态。默认支持新版派发配置并兼容旧派发。管理 API 和表单校验授权及策略版本，变更写入审计。
+
 - CET-055 新增 `platform_bot_dsh_config_policies` 加性表（不升库版本）与 `POST /api/v1/bot-nodes/dsh-config-leases` 配对签发接口：同一授权快照签发绑定 `pairedLeaseId`/`pairedLeaseDigest`/`route`/`botId`/`policyRevision` 的 `bot-dsh-lease` 与 `bot-dsh-config-lease`；在 DB 记录或已应用授权任一为 `mandatory: true` 时拒绝裸租约，防止策略回滚 ACK 前绕过。
 
 - CET-054、CET-056 为独立待办增加[事件流能力协商](../../docs/shared/platform.md#独立审批事件)。鉴权、在线推送、重放及撤销按订阅端能力隔离，不向旧推送通道发送此类待办。

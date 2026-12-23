@@ -3,7 +3,7 @@ import { mkdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import {
-  BOT_CAP_CTEAM_CONNECTION, BOT_CAP_DSH_DISPATCH, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_OBSIDIAN_CONNECTION,
+  BOT_CAP_CTEAM_CONNECTION, BOT_CAP_DISPATCH_CONFIG, BOT_CAP_DSH_DISPATCH, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_OBSIDIAN_CONNECTION,
   BotError,
   type BotNodeCapabilitiesReport,
   type BotSigned,
@@ -519,11 +519,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
 
   if (dshDispatch) ledger.personal.attach(dshDispatch);
   let engineRef: MastraEngine | null = null;
-  const accountDispatchConfigEnabled = (accountId: string) =>
-    config.privateChat?.dispatchConfig === true
-    && config.privateChat.records === true
-    && config.privateChat.approval === true
-    && config.privateChat.accountIds.includes(accountId);
+  const accountDispatchConfigEnabled = (accountId: string) => admission.privateChatEnabled(accountId, BOT_CAP_DISPATCH_CONFIG);
   const dispatchConfig = dshDispatch && config.privateChat?.dispatchConfig === true
     ? new DispatchConfigService({
         ledger,

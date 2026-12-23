@@ -4,19 +4,21 @@
 
 ## Unreleased
 
-- CET-055 新增默认关闭的 `EXPO_PUBLIC_CETUS_DISPATCH_CONFIG=1` 开关（依赖 `PRIVATE_CHAT_V2` 与 `REPLY_ACTIONS`）：独立 `DISPATCH_REQUESTS_KEY` 写前持久化、`PrivateDispatchController` 快照引用缓存（修复三开聊天屏更新循环）、`reset()` 账号/话题隔离、`loadMoreOptions()` 游标分页、级联清理/过时响应隔离/单飞确认/锚点恢复，以及 `DispatchSheet` 核对面板（固定提示文案、思考强度失效禁确认、完整指令折叠保留、`加载更多`）与聊天流原位挂载 `TaskReceipt` 回执卡（区分成功/失败/取消/中断/待核实、交付文件与工作台权限解析）；接通菜单直输、消息派发按钮（排除附件/引用/空间绑定）、待办卡片与快捷操作 `kind: "dispatch"`，重连按原账号话题执行 `reconcilePending()`。第三轮补齐 `#scopeGen` + 连接/登录/话题全异步作用域校验（防 A→B→A 与同话题重连迟到回包污染）、`inspect` 失败保留恢复日志且容量淘汰绝不静默丢弃未核清 `confirm` 记录、`onOpenDshFile` 经既有 `business.readFile({ seq, index }, "preview")` 在原位 `DeliverablePreviewModal` 读取交付文件（与工作台跳转分离），以及 `DispatchSheet` 目标改选、`bot/dispatch/models` 跨页加载和 `TaskReceipt` 调用证据翻页与游标失效提示。第四轮修复 `loadMoreOptions()` 后选首页目标误用末页修订号的问题（改为逐项提交 `option.revision` 并在去重时保留原修订），并在 `reviseModel()` 于目标与 `catalogRevision` 未变时合并保留已加载模型页与最远 `nextCursor`（消除选中第二页模型后列表丢失导致无法调整思考强度）；另补齐 UI 测试的 React `act` 环境与 JSX 子节点处理以消除控制台告警。未构建 APK 或完成真机/TalkBack/Release 性能验收。
+- 「设置 → Bot 私聊」新增三项本机开关。新版私聊、回复快捷操作和派发前配置默认开启，偏好自动保存并在完全重启后生效。安装包可用对应构建变量 `0` 禁用功能，节点和账号授权仍独立校验。
+
+- CET-055 新增派发前配置，依赖 `PRIVATE_CHAT_V2` 与 `REPLY_ACTIONS`。独立 `DISPATCH_REQUESTS_KEY` 写前持久化、`PrivateDispatchController` 快照引用缓存（修复三开聊天屏更新循环）、`reset()` 账号/话题隔离、`loadMoreOptions()` 游标分页、级联清理/过时响应隔离/单飞确认/锚点恢复，以及 `DispatchSheet` 核对面板（固定提示文案、思考强度失效禁确认、完整指令折叠保留、`加载更多`）与聊天流原位挂载 `TaskReceipt` 回执卡（区分成功/失败/取消/中断/待核实、交付文件与工作台权限解析）；接通菜单直输、消息派发按钮（排除附件/引用/空间绑定）、待办卡片与快捷操作 `kind: "dispatch"`，重连按原账号话题执行 `reconcilePending()`。第三轮补齐 `#scopeGen` + 连接/登录/话题全异步作用域校验（防 A→B→A 与同话题重连迟到回包污染）、`inspect` 失败保留恢复日志且容量淘汰绝不静默丢弃未核清 `confirm` 记录、`onOpenDshFile` 经既有 `business.readFile({ seq, index }, "preview")` 在原位 `DeliverablePreviewModal` 读取交付文件（与工作台跳转分离），以及 `DispatchSheet` 目标改选、`bot/dispatch/models` 跨页加载和 `TaskReceipt` 调用证据翻页与游标失效提示。第四轮修复 `loadMoreOptions()` 后选首页目标误用末页修订号的问题（改为逐项提交 `option.revision` 并在去重时保留原修订），并在 `reviseModel()` 于目标与 `catalogRevision` 未变时合并保留已加载模型页与最远 `nextCursor`（消除选中第二页模型后列表丢失导致无法调整思考强度）；另补齐 UI 测试的 React `act` 环境与 JSX 子节点处理以消除控制台告警。未构建 APK 或完成真机/TalkBack/Release 性能验收。
 
 - 重开私聊后，节点确认原快捷操作未派发时提示未执行并恢复新建议。迟到的撤下通知只影响原展示版本。
 
 - 快捷操作明确未受理时可继续查看新回复的建议。成功清空话题后，只清除该主体在原题的旧动作待查记录，迟到回包不能恢复已清内容。
 
-- 新版 Bot 私聊可按[独立开关](../../docs/app/development.md#新版私聊开关)试用[回复快捷操作](../../docs/app/usage.md#回复下的快捷操作)，默认关闭。查询 GitLab 议题、查看简报或制定计划时保留草稿、引用和附件。保存到原议题须另行人工确认。旧节点继续使用原聊天与换题建议。
+- 新版 Bot 私聊支持[回复快捷操作](../../docs/app/usage.md#回复下的快捷操作)。查询 GitLab 议题、查看简报或制定计划时保留草稿、引用和附件。保存到原议题须另行人工确认。旧节点继续使用原聊天与换题建议。
 
 - 修复现场审批通过且工具已开始执行后，步骤和汇总仍提示等待确认的问题。迟到的等待帧不会覆盖已核实的运行状态。
 
 - 修复新版私聊的跨端现场确认、步骤重连和独立审批通知。浏览器预览缺少可核对的目标或变更时禁止同意。通知先撤销后到达不再提醒，系统回收进程后的点击须重新核权。
 
-- CET-054、CET-056 增加默认关闭的[新版 Bot 私聊](../../docs/app/usage.md#新版私聊)。支持连续阅读、按话题编辑、原回合停止、步骤回看和逐项人工确认。出站前持久化查证坐标，断线后只读查证。独立待办需配套节点和通知协商，未经验机。
+- CET-054、CET-056 增加[新版 Bot 私聊](../../docs/app/usage.md#新版私聊)。支持连续阅读、按话题编辑、原回合停止、步骤回看和逐项人工确认。出站前持久化查证坐标，断线后只读查证。独立待办需配套节点和通知协商，未经验机。
 
 - 多端消息通知与实时送达（CET-19 / CET-20）：
   - 统一前台横幅、隐私显示两档（锁屏硬性零泄露 `VISIBILITY_PRIVATE` + 固定脱敏 `PublicVersion`）、全局免打扰与静默时段、对象静音（含协作群 `@我` 穿透）、本地未读红/灰点及 6 类目标直达导航（含已结算待办回原会话并 Toast、离线进缓存）。

@@ -8,6 +8,15 @@
 
 Bot 进度回答必须优先使用[时间线进度规范](../shared/timeline-progress.md)。当前 `session/timeline/get` 返回树、任务、讨论和报告，但没有宿主 ETA、Timeline revision、`timeline_pull` 结果或事件游标。Bridge 不得根据工作台 UI 的粗略剩余时间公式向 Bot 伪造 ETA。
 
+## 派发前核对模型与思考强度
+
+在 DSH Web 的「插件」中打开 `@dsh-mobile/bridge` 配置页。保存后重启当前 DSH 实例，Bridge 在启动时读取这两个开关。已安装的旧版插件需要先更新到带有这些字段的构建。
+
+- 「派发前核对模型与思考强度」默认开启。只有已授权的节点才能使用。仍需平台账号权限、电脑授权、单 Bot 调度开关和配对租约。个人队列还需要单独配置 `personalBot` 并通过本人身份检查。
+- 「强制使用新版派发」默认关闭，允许旧节点按已有权限连接。本机或平台任一方强制时，拒绝未配对的连接和旧版派发写入。已配对的节点可以读取工作区、会话、待审批快照，个人通道可以观察本人队列。若同时关闭模型核对，强制策略会阻止 Bot 连接。回退前先核对平台策略和电脑已确认的授权状态。
+
+允许协商时，`/mobile/bot-v1` 的升级响应同时带有 `x-cetus-dispatch-config` 和 `x-cetus-dispatch-route`。未配置 `personalBot` 时路由为 `ordinary`，配置后为 `personal`。节点可据此申请对应租约。Bridge 仍独立验证配对租约、路由及当前授权。受管任务通道不宣告这组能力。
+
 ## 普通派发只读观察
 
 [观察适配器](../../packages/dsh-mobile-bridge/src/dispatch-observation.ts)在发送前将原 RPC、授权范围摘要、会话、内容摘要和起始位置登记到 `dispatch-observation.sqlite`。查证需稳定事件快照，核对原消息与轮次，结束时确认保存成功。无法证明时退回静态回执。用 `node --test packages/dsh-mobile-bridge/test/p4-observe.test.mjs` 验证跨主体和迟到请求。
@@ -93,6 +102,8 @@ Web 配置页展示 `.volatile()` 字段。基础设施和平台身份用 DSH pr
 | `outboundMaxBytes` / `snapshotMaxBytes` | 单帧 1 MiB / 首屏 192 KiB，按最终 JSON 字节计算。 |
 | `defaultWorkspacePath` / `ensureDefaultWorkspace` | 新会话默认工作区。缺失目录默认报错，开启后才创建。 |
 | `deviceWriteEnabled` | 默认 `false`，控制 `device_fs_write` 的注册。 |
+| `dispatchConfigEnabled` | 默认 `true`，允许已授权的节点协商 `dispatch/config-v1`。 |
+| `dispatchConfigMandatory` | 默认 `false`，开启后本机要求配对租约并禁止旧版派发写入。 |
 | `platformOrigin` / `platformId` | 平台公网 HTTPS 域名 origin 与平台身份。两项均须配置。`/mobile/v3` 在实例具备当前平台准入后接受连接。 |
 | `platformControlEnabled` | 默认 `true`，启动平台控制轮询和信任刷新。 |
 | `platformSkillRoot` | 默认留空，关闭[受管技能同步](#受管技能同步)。启用时指定已存在的独立受控目录绝对路径，Bridge 不会创建该目录。 |

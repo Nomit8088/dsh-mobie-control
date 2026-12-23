@@ -136,7 +136,7 @@ export declare class BotAdmissionController {
     taskWritesEnabled(): boolean;
     routeOptionsEnabled(): boolean;
     privateChatEnabled(accountId: string, cap: typeof BOT_CAP_PRIVATE_RECORDS | typeof BOT_CAP_PRIVATE_APPROVAL | typeof BOT_CAP_REPLY_ACTIONS | typeof BOT_CAP_DISPATCH_CONFIG): boolean;
-    /** True only when node config explicitly opts into `dshDispatch.personalQueue` (for Bridges with `personalBot` enabled). */
+    /** Requires DSH dispatch and an enabled personal queue. Host authorization is checked separately. */
     personalQueueEnabled(): boolean;
     coordEnabled(cap: string): boolean;
     coordTopicOptions(): {

@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { isIP } from "node:net";
 import { connect as connectTls } from "node:tls";
 import { WebSocket, WebSocketServer } from "ws";
-import { BOT_CAP_DSH_TIMELINE_READ, BOT_DSH_CONFIG, BOT_DSH_CONFIG_HEADER, BOT_DSH_PATH, BOT_DSH_OBSERVE, BOT_DSH_OBSERVE_HEADER, BOT_DSH_TIMELINE_HEADER, BOT_TASK_PATH, parseBotTaskEndpoint, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES, isPlatformBase64url, isTailnetHost, parseBotDshEndpoint, } from "@dsh-mobile/protocol";
+import { BOT_CAP_DSH_TIMELINE_READ, BOT_DSH_CONFIG, BOT_DSH_CONFIG_HEADER, BOT_DSH_PATH, BOT_DSH_OBSERVE, BOT_DSH_OBSERVE_HEADER, BOT_DSH_TIMELINE_HEADER, BOT_TASK_PATH, parseBotTaskEndpoint, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES, BOT_DSH_CONFIG_ROUTE_HEADER, isPlatformBase64url, isTailnetHost, parseBotDshEndpoint, } from "@dsh-mobile/protocol";
 export const DSH_TAILNET_RELAY_PATH = "/internal/dsh-relay/v1";
 export const DSH_TAILNET_RELAY_SLOTS = 8;
 export const DSH_TAILNET_RELAY_READY = "ready";
@@ -129,6 +129,7 @@ class TextWebSocket {
     observeAdvertised = false;
     timelineAdvertised = false;
     configAdvertised = false;
+    configRoute;
     #ws;
     #closed = new AbortController();
     #queue = [];
@@ -269,6 +270,9 @@ export async function openDirectDshSocket(target, signal, dependencies = {}) {
             direct.observeAdvertised = !target.taskVersion && response.headers[BOT_DSH_OBSERVE_HEADER] === BOT_DSH_OBSERVE;
             direct.timelineAdvertised = !target.taskVersion && response.headers[BOT_DSH_TIMELINE_HEADER] === BOT_CAP_DSH_TIMELINE_READ;
             direct.configAdvertised = !target.taskVersion && response.headers[BOT_DSH_CONFIG_HEADER] === BOT_DSH_CONFIG;
+            const route = response.headers[BOT_DSH_CONFIG_ROUTE_HEADER];
+            if (direct.configAdvertised && (route === 'personal' || route === 'ordinary'))
+                direct.configRoute = route;
         });
         channel.own(signal);
         await waitForConnection(ws, "open", deadline.signal);

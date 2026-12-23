@@ -41,6 +41,7 @@ import { createCompatibleModel, createModelSettings, modelCapabilities, supports
 import { createDeepSeekAccount } from "./agent/account.ts";
 import { createNativeSkillContext } from "./agent/context.ts";
 import { createSecureStore } from "./storage/secure-store.ts";
+import { initPrivateChatSettings } from "./chat/private-chat-variant.ts";
 import { createPluginClipboard } from "./plugins/clipboard.ts";
 import { createTempDownloadSink, deleteTempFile } from "./preview/save-to-phone.ts";
 import {
@@ -139,6 +140,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
   const appVersion = resolveAppVersion(installedBuild?.versionName);
 
   const settingsStore: KeyValueStore = createSecureStore("dsh-mobile/settings/v1/");
+  await initPrivateChatSettings(createSecureStore("dsh-mobile/private-chat/v1/", { strict: true }));
   const nativeModule = getNativeModule();
   const controlStorage = createSecureStore("dsh-mobile/control-authority/v2/");
   const logger = (line: string): void => {

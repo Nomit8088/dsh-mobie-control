@@ -132,7 +132,7 @@ import type {
   PublicWssTransport,
 } from "../contracts/transport.ts";
 
-export const BOT_CLIENT_CAPS = [
+const botClientCaps = () => [
   BOT_CAP_CORE,
   BOT_CAP_SEARCH,
   BOT_CAP_BROWSER,
@@ -181,6 +181,9 @@ export const BOT_CLIENT_CAPS = [
   BOT_CAP_SPACES,
   BOT_CAP_KNOWLEDGE,
 ] as const;
+
+/** Build defaults for capability inventory. Offers use the preferences loaded during bootstrap. */
+export const BOT_CLIENT_CAPS = botClientCaps();
 
 /** Older nodes echo unknown capability names, so the handshake marker is checked as well. */
 export function supportsGroupSenderName(context: BotContextV1 | null | undefined): boolean {
@@ -436,7 +439,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
     t: "bot/offer",
     schemaVersion: 1,
     caps: shared ? [BOT_CAP_CORE, BOT_CAP_GROUPS, BOT_CAP_MULTI_USER_GROUPS]
-      : options.groups ? [...BOT_CLIENT_CAPS, BOT_CAP_GROUPS, BOT_CAP_GROUP_SENDER_NAME] : [...BOT_CLIENT_CAPS],
+      : options.groups ? [...botClientCaps(), BOT_CAP_GROUPS, BOT_CAP_GROUP_SENDER_NAME] : [...botClientCaps()],
     binding,
     connectionNonce,
     lease,

@@ -192,11 +192,22 @@ export class PlatformBotDsh {
             this.projectNode?.(now, nodeId, true);
         });
     }
-    activeForConsole(accountId) {
+    activeForConsole(accountId, now) {
         return this.all(`SELECT g.node_id AS nodeId,g.host_id AS hostId,
         coalesce(h.display_alias,json_extract(h.entity,'$.displayName')) AS name,g.revision
       FROM platform_bot_host_grants g JOIN platform_control_hosts h USING(host_id)
-      WHERE g.account_id=? AND g.status='enabled' ORDER BY g.host_id`, accountId);
+      WHERE g.account_id=? AND g.status='enabled' ORDER BY g.host_id`, accountId).map(grant => {
+            const target = this.configTarget(accountId, grant.nodeId, grant.hostId);
+            if (!target)
+                return { ...grant, configPolicy: null };
+            const desired = this.getConfigPolicy(accountId, grant.nodeId, grant.hostId) ?? { mandatory: false, revision: 0 };
+            const applied = this.appliedHost(accountId, target.host, now)?.botHostGrants?.find(g => g.accountId === accountId && g.nodeId === grant.nodeId && g.grantEpoch === target.row.grant_epoch
+                && g.nodePublicKey === target.node.public_key && g.nodeKeyFingerprint === target.node.key_fingerprint
+                && platformCanonicalJson(g.authEpoch) === platformCanonicalJson(epochs(target.host, target.node)));
+            const acknowledged = !!applied && (applied.configPolicy?.revision ?? 0) === desired.revision
+                && (applied.configPolicy?.mandatory ?? false) === desired.mandatory;
+            return { ...grant, configPolicy: { ...desired, acknowledged } };
+        });
     }
     /** Revoke changed authority in the mutation transaction; a later re-enable requires fresh owner consent. */
     reconcile(now, scope, projectHosts, endpointChanged = false) {
@@ -245,13 +256,28 @@ export class PlatformBotDsh {
             return undefined;
         return { mandatory: row.mandatory === 1, revision: row.revision };
     }
+    configTarget(accountId, nodeId, hostId) {
+        if (this.hasTaskSchema() && this.get('SELECT 1 FROM platform_bot_task_hosts WHERE host_id=?', hostId))
+            return;
+        const node = this.node(accountId);
+        const [host] = this.hosts(accountId, hostId);
+        const row = this.grant(accountId, nodeId, hostId);
+        if (node?.node_id === nodeId && host && row?.status === 'enabled' && matchesEpochs(row, host, node)) {
+            return { node, host, row };
+        }
+    }
     setConfigPolicy(actorId, input) {
         return this.store.transaction(now => {
             const isAdmin = !!this.get("SELECT 1 FROM platform_users WHERE account_id=? AND role='admin' AND status='active'", actorId);
             const isOwner = this.hostOwner(input.hostId) === actorId && actorId === input.accountId;
             requirePlatform(isAdmin || isOwner, 'permission/denied');
+            const target = this.configTarget(input.accountId, input.nodeId, input.hostId);
+            requirePlatform(target, 'permission/denied');
+            requirePlatform(target.row.revision === input.expectedGrantRevision, 'revision/conflict');
             const existing = this.getConfigPolicy(input.accountId, input.nodeId, input.hostId);
             requirePlatform((existing?.revision ?? 0) === input.expectedRevision, 'revision/conflict');
+            if ((existing?.mandatory ?? false) === input.mandatory)
+                return existing ?? { mandatory: false, revision: 0 };
             const nextRevision = increment(input.expectedRevision);
             this.store.db.prepare(`INSERT INTO platform_bot_dsh_config_policies (account_id, node_id, host_id, mandatory, revision, actor_id, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?)
