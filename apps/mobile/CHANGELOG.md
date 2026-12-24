@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## 0.7.12 (Android 38)
+
 - 修复 CET-061 本机缓存长消息截断与提示混用：`PlatformRecentSessions` 将总容量从 `96KB` 扩至 `512KB`、每段历史从 `40` 条 / `24KB` 扩至 `60` 条 / `128KB`、单条上限从 `8,192` 字符 / `12KB` 扩至 `32,768` 字符 / `48KB`（最多 `8` 段历史），新增 `truncatedBy` 区分 `"cache"` 与 `"source"`（兼容仅含 `truncated: true` 的旧记录）；缓存阅读页分别提示缓存容量裁剪与源消息截断，并指引连接后查看全文。
 - 修复 CET-062 新建会话页草稿技能目录被拦截：移除 `NewSessionScreen` 与 `platform-business` 对共享模式草稿 `skill/list` 的前端拦截，支持传入可选 `preset` 并在切换预设或工作区后重置/重拉技能候选；命令目录因宿主强依赖会话实例，保持「创建会话后可读取命令目录（宿主命令依赖会话实例）」与快捷创建入口。
 - 修复 CET-063 失败回合重进丢失展示：在 `BotChatMessage` 与 `mergeHistoryItems` 中保留可选 `turnError`（含 `bot/turn/terminal` `status === "failed"` 原地标注及重连拉取节点 `failed_turn_messages` 历史），并在 `BotChatScreen` 用户气泡下方显示具体失败原因。
