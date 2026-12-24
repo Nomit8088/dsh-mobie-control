@@ -139,7 +139,7 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
   const permissionHighRisk = Boolean(draft.permission && isHighRiskPermissionPreset(draft.permission));
   const canUseSkills = online.includes("skill/list");
   const canUseCommands = online.includes("command/list");
-  const requiresSessionForSkill = state.mode === "shared" && draft.sessionId === undefined;
+  const skillPreset = draft.sessionId === undefined ? draft.preset : undefined;
   const muted = text(fonts.small, { color: colors.textSecondary });
 
   useEffect(() => {
@@ -221,6 +221,10 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
     }
   }, [connected, canReadModels]);
 
+  useEffect(() => {
+    setSkills({});
+  }, [draft.sessionId, draft.preset, target.workspaceId]);
+
   const loadCatalog = (kind: SessionCommandTab, sessionId = latest.current.sessionId) => {
     if (kind === "commands") {
       if (!canUseCommands || sessionId === undefined) return;
@@ -229,10 +233,19 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
         .catch(error => { if (mounted.current) setCommands({ error: failureLabel(error, "暂时无法读取命令目录") }); });
       return;
     }
-    if (!canUseSkills || (state.mode === "shared" && sessionId === undefined)) return;
+    if (!canUseSkills) return;
+    const requestedPreset = sessionId === undefined ? latest.current.preset : undefined;
     setSkills({ loading: true });
-    void business.listNewSessionSkills(target, sessionId).then(items => { if (mounted.current) setSkills({ items }); })
-      .catch(error => { if (mounted.current) setSkills({ error: failureLabel(error, "暂时无法读取技能目录") }); });
+    void business.listNewSessionSkills(target, sessionId, requestedPreset).then(items => {
+      if (!mounted.current) return;
+      if ((latest.current.sessionId === undefined ? latest.current.preset : undefined) !== requestedPreset) return;
+      setSkills({ items });
+    })
+      .catch(error => {
+        if (!mounted.current) return;
+        if ((latest.current.sessionId === undefined ? latest.current.preset : undefined) !== requestedPreset) return;
+        setSkills({ error: failureLabel(error, "暂时无法读取技能目录") });
+      });
   };
 
   const openCatalogCommand = (command: HostCommandSummary, at: InputTrigger) => {
@@ -323,13 +336,13 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
   const prompt = composerPrompt(draft.text, draft.skill);
   const editingDisabled = busy || !ready || Boolean(draft.pending) || sent;
   const composerTrigger = useComposerTrigger(draft.text, allowed && !editingDisabled && sheet === null,
-    canUseSkills && (!canUseCommands || draft.sessionId === undefined && !requiresSessionForSkill) ? "skills" : "commands");
+    canUseSkills && (!canUseCommands || draft.sessionId === undefined) ? "skills" : "commands");
   const trigger = composerTrigger.trigger;
   const catalogSource = trigger?.mark === "/" ? composerTrigger.source : undefined;
   useEffect(() => {
     if (catalogSource === "commands" && !commands.items && !commands.loading) loadCatalog("commands");
     if (catalogSource === "skills" && !skills.items && !skills.loading) loadCatalog("skills");
-  }, [catalogSource, draft.sessionId, owner, canUseCommands, canUseSkills]);
+  }, [catalogSource, draft.sessionId, skillPreset, owner, canUseCommands, canUseSkills]);
   const references = useComposerReferences(trigger, JSON.stringify([owner?.connectionGeneration, draft.sessionId]),
     draft.sessionId !== undefined && online.includes(CAP_SESSION_REFERENCES),
     (query, quoted, signal) => business.listNewSessionReferences(target, draft.sessionId, query, quoted, signal));
@@ -354,7 +367,7 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
     const showCommands = composerTrigger.source === "commands";
     const reading = showCommands ? commands : skills;
     const available = showCommands ? canUseCommands : canUseSkills;
-    const requiresSession = showCommands ? needsSession : requiresSessionForSkill;
+    const requiresSession = showCommands && needsSession;
     const label = showCommands ? "命令" : "技能";
     const items: ComposerSuggestion[] = showCommands ? rankInputCandidates((commands.items ?? []).filter(item => trigger.leading || item.hint === undefined), trigger.query)
       .map(item => ({ key: item.name, name: `/${item.name}`, description: item.description,
@@ -363,7 +376,7 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
         disabled: item.commandConflict, onPick: () => insertSkill(item, trigger) }));
     return <ComposerSuggestions source={composerTrigger.source} onSource={composerTrigger.setSource} onClose={composerTrigger.dismiss}
       items={available && !requiresSession ? items : []} loading={available && !requiresSession && reading.loading}
-      message={!available ? `此电脑未提供${label}目录` : requiresSession ? `创建会话后可读取${label}目录` : reading.error ??
+      message={!available ? `此电脑未提供${label}目录` : requiresSession ? "创建会话后可读取命令目录（宿主命令依赖会话实例）" : reading.error ??
         (reading.items && items.length === 0 ? `没有匹配的${label}` : undefined)}
       action={available && requiresSession ? prepareAction : reading.error ? { label: "重试", onPress: () => loadCatalog(composerTrigger.source) } : undefined} />;
   })();
@@ -602,11 +615,11 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
       {...(commands.loading && { commandsLoading: true })} {...(skills.loading && { skillsLoading: true })}
       {...(commands.error && { commandsError: commands.error })} {...(skills.error && { skillsError: skills.error })}
       {...((!canUseCommands || draft.sessionId === undefined) && { commandsUnavailableReason: !connected ? "连接电脑后可查看命令。" : canUseCommands ? "创建会话后可查看和执行宿主命令，当前草稿会保留。" : "此电脑未开放命令目录。" })}
-      {...((!canUseSkills || requiresSessionForSkill) && { skillsUnavailableReason: !connected ? "连接电脑后可查看技能。" : canUseSkills ? "此电脑要求先创建会话才能查看技能，当前草稿会保留。" : "此电脑未开放技能目录。" })}
+      {...(!canUseSkills && { skillsUnavailableReason: !connected ? "连接电脑后可查看技能。" : "此电脑未开放技能目录。" })}
       {...((busy || draft.pending || !online.includes("command/execute")) && { commandExecutionUnavailableReason: "当前暂时无法执行命令。" })}
       {...((busy || draft.pending) && { skillInsertionUnavailableReason: "请等待当前操作完成。" })}
       {...(canCreate && !busy && !draft.pending && draft.sessionId === undefined && { prepareCatalog: {
-        label: "创建会话并加载目录", onPress: prepare, commands: canUseCommands, skills: canUseSkills && requiresSessionForSkill,
+        label: "创建会话并加载目录", onPress: prepare, commands: canUseCommands, skills: false,
       } })}
       executing={busy} {...(commandError && { executionError: commandError })} {...(notice && { notice })}
       onRetryCommands={() => loadCatalog("commands")} onRetrySkills={() => loadCatalog("skills")} onInsertSkill={insertSkill}

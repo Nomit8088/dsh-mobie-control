@@ -10,23 +10,23 @@ import { parsePlatformScope, platformScopeMatches, type PlatformScope } from "./
 // Keep the established encrypted key so a v1 snapshot can migrate in one atomic write.
 export const PLATFORM_RECENT_STORAGE_KEY = "dsh-mobile.platform.recent-sessions.v1";
 // The native platform KV rewrites one AtomicFile. Cap plaintext before AES-GCM and base64.
-const MAX_RECORD_BYTES = 96 * 1024;
+const MAX_RECORD_BYTES = 512 * 1024;
 const MAX_HOSTS = 6;
 const MAX_RECENT_SESSIONS = 12;
 const MAX_SESSION_ROWS = 80;
 const MAX_WORKSPACES = 32;
-const MAX_HISTORIES = 6;
-const MAX_MESSAGES = 40;
+const MAX_HISTORIES = 8;
+const MAX_MESSAGES = 60;
 const MAX_TITLE = 160;
 const MAX_ID = 512;
-const MAX_MESSAGE_TEXT = 8192;
-const MAX_MESSAGE_BYTES = 12 * 1024;
+const MAX_MESSAGE_TEXT = 32 * 1024;
+const MAX_MESSAGE_BYTES = 48 * 1024;
 
 // JSON UTF-8 budgets, before the native store encrypts and base64 encodes the record.
-const RECENT_BYTES = 2560;
-const DIRECTORY_BYTES = 6 * 1024;
-const WORKSPACE_BYTES = 3 * 1024;
-const HISTORY_BYTES = 24 * 1024;
+const RECENT_BYTES = 8 * 1024;
+const DIRECTORY_BYTES = 16 * 1024;
+const WORKSPACE_BYTES = 8 * 1024;
+const HISTORY_BYTES = 128 * 1024;
 
 type SessionOwner = Pick<PlatformSessionRecord, "platformId" | "platformOrigin" | "accountId" | "deviceId" | "deviceKeyFingerprint" | "loginSessionId">;
 type Registration = { registrationId: string; epoch: number };
@@ -49,11 +49,14 @@ export interface OfflinePlatformWorkspace {
   readonly sessionCount: number;
 }
 
+export type OfflinePlatformTruncationReason = "cache" | "source";
+
 export interface OfflinePlatformMessage {
   readonly role: "user" | "assistant";
   readonly text: string;
   readonly time?: number;
   readonly truncated?: true;
+  readonly truncatedBy?: OfflinePlatformTruncationReason;
 }
 
 export interface OfflinePlatformHistory {
@@ -190,11 +193,20 @@ function projectHistory(value: unknown): StoredHistory | null {
     const message = record(entry);
     if (!message || (message.role !== "user" && message.role !== "assistant") || typeof message.text !== "string" || !message.text.trim()) return null;
     const text = clipMessage(message.text);
-    const truncated = message.truncated === true || text !== message.text;
+    const cacheClipped = text !== message.text;
+    const explicitCache = message.truncatedBy === "cache";
+    const explicitSource = message.truncatedBy === "source";
+    const truncated = message.truncated === true || cacheClipped;
+    const truncatedBy: OfflinePlatformTruncationReason | undefined = cacheClipped || explicitCache
+      ? "cache"
+      : explicitSource
+        ? "source"
+        : undefined;
     partial ||= truncated;
     if (!text.trim()) continue;
     messages.push({ role: message.role, text, ...(timestamp(message.time) && message.time > 0 ? { time: message.time } : {}),
-      ...(truncated ? { truncated: true } : {}) });
+      ...(truncated ? { truncated: true } : {}),
+      ...(truncated && truncatedBy ? { truncatedBy } : {}) });
   }
   const tail = boundedPrefix(messages, MAX_MESSAGES, HISTORY_BYTES);
   return { sessionId: row.sessionId, savedAt: row.savedAt, partial: partial || messages.length > tail.length, messages: tail.reverse() };
@@ -451,7 +463,9 @@ export class PlatformRecentSessions {
         if (item.kind !== "user" && item.kind !== "assistant") return [];
         const message = messageText(item);
         if (!message || (message.kind === "user" && !human.has(item.seq))) return [];
-        return [{ role: message.kind, text: message.text, time: item.time, truncated: message.truncated || clipped.has(item.seq) }];
+        const sourceTruncated = message.truncated || clipped.has(item.seq);
+        return [{ role: message.kind, text: message.text, time: item.time, truncated: sourceTruncated,
+          ...(sourceTruncated ? { truncatedBy: "source" as const } : {}) }];
       });
       const history = projectHistory({ sessionId, savedAt: this.now(), messages, partial: page.hasMore });
       const existing = host.histories.find(row => row.sessionId === sessionId);

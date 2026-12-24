@@ -150,11 +150,13 @@ test("a new-session command is confirmed explicitly and preserves unsent text", 
   const calls = [];
   const result = await opened(t, { rpc: ({ method, args }) => {
     calls.push({ method, args });
+    if (method === "skill/list") return ok({ skills: [{ name: "cetus-project", description: "Manage project" }] });
     if (method === "command/list") return ok({ commands: [{ name: "context", description: "Show context" }] });
     if (method === "command/execute") return ok({ kind: "success", text: "Command result" });
   } });
   const draft = { ...empty, text: "正文还没发" };
-  await assert.rejects(result.store.listNewSessionSkills(result.target), { code: "permission/denied" });
+  assert.deepEqual(await result.store.listNewSessionSkills(result.target), [{ name: "cetus-project", description: "Manage project" }]);
+  assert.deepEqual(calls.at(-1), { method: "skill/list", args: { draft: true, workspaceId: "w" } });
   const prepared = await result.store.prepareNewSession(result.target, draft, result.save);
   assert.deepEqual(await result.store.listNewSessionCommands(result.target, prepared.sessionId), [{ name: "context", description: "Show context" }]);
   assert.equal(calls.some(x => x.method === "command/execute"), false);
@@ -338,4 +340,21 @@ test("Team readback mismatch after update blocks first send and retains the crea
   );
   assert.equal((await result.read()).sessionId, "new");
   assert.equal(calls.filter(x => x.method === "session/send").length, 0);
+});
+
+test("shared mode lists draft skills with workspaceId and optional preset before creating a session", async (t) => {
+  const calls = [];
+  const result = await opened(t, {
+    shared: true,
+    rpc: ({ method, args }) => {
+      calls.push({ method, args });
+      if (method === "skill/list") return ok({ skills: [{ name: "cetus-project", description: "Manage project", modelInvocable: true }] });
+    },
+  });
+  const skillsDefault = await result.store.listNewSessionSkills(result.target);
+  assert.deepEqual(skillsDefault.map(s => s.name), ["cetus-project"]);
+  assert.deepEqual(calls.at(-1), { method: "skill/list", args: { draft: true, workspaceId: "w" } });
+  await result.store.listNewSessionSkills(result.target, undefined, "custom");
+  assert.deepEqual(calls.at(-1), { method: "skill/list", args: { draft: true, workspaceId: "w", preset: "custom" } });
+  assert.equal(calls.some(x => x.method === "session/create"), false);
 });

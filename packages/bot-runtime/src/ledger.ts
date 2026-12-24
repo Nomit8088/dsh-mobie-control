@@ -774,6 +774,17 @@ export class BotLedger {
 
       CREATE INDEX IF NOT EXISTS idx_turn_evidence_message ON turn_evidence (message_id);
 
+      CREATE TABLE IF NOT EXISTS failed_turn_messages (
+        turn_id TEXT PRIMARY KEY REFERENCES turn_intents(turn_id) ON DELETE CASCADE,
+        message_id TEXT NOT NULL,
+        text TEXT NOT NULL,
+        error_code TEXT NOT NULL,
+        error_message TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_failed_turn_messages_message ON failed_turn_messages (message_id);
+
       CREATE TABLE IF NOT EXISTS user_model_prefs (
         bot_id TEXT NOT NULL,
         account_id TEXT NOT NULL,
@@ -1820,6 +1831,69 @@ export class BotLedger {
       });
     }
     return evidence;
+  }
+
+  recordFailedTurnMessage(input: {
+    readonly turnId: string;
+    readonly messageId: string;
+    readonly text: string;
+    readonly errorCode: string;
+    readonly errorMessage: string;
+    readonly createdAt: number;
+  }): void {
+    const boundedText = input.text.slice(0, 64_000);
+    if (!boundedText.trim()) return;
+    this.#db.prepare(`
+      INSERT INTO failed_turn_messages (turn_id, message_id, text, error_code, error_message, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(turn_id) DO UPDATE SET
+        message_id = excluded.message_id,
+        text = excluded.text,
+        error_code = excluded.error_code,
+        error_message = excluded.error_message,
+        created_at = excluded.created_at
+    `).run(
+      input.turnId,
+      input.messageId,
+      boundedText,
+      input.errorCode.slice(0, 64),
+      input.errorMessage.slice(0, 300),
+      input.createdAt,
+    );
+  }
+
+  readFailedTurnMessages(botId: string, accountId: string, threadId: string, limit = 200): BotHistoryItem[] {
+    const boundedLimit = Math.min(Math.max(1, limit), 200);
+    const rows = this.#db.prepare(`
+      SELECT f.message_id, f.text, f.error_code, f.error_message, f.created_at
+      FROM failed_turn_messages f
+      JOIN turn_intents t ON t.turn_id = f.turn_id
+      WHERE t.bot_id = ? AND t.account_id = ? AND t.thread_id = ?
+      ORDER BY f.created_at DESC, f.message_id DESC
+      LIMIT ?
+    `).all(botId, accountId, threadId, boundedLimit) as Array<{
+      message_id: string;
+      text: string;
+      error_code: string;
+      error_message: string;
+      created_at: number;
+    }>;
+    return rows.reverse().map(row => ({
+      messageId: row.message_id,
+      role: "user" as const,
+      text: row.text,
+      createdAt: row.created_at,
+      turnError: { code: row.error_code, message: row.error_message },
+    }));
+  }
+
+  clearFailedTurnMessages(botId: string, accountId: string, threadId: string): void {
+    this.#db.prepare(`
+      DELETE FROM failed_turn_messages
+      WHERE turn_id IN (
+        SELECT turn_id FROM turn_intents WHERE bot_id = ? AND account_id = ? AND thread_id = ?
+      )
+    `).run(botId, accountId, threadId);
   }
 
   getTurnById(turnId: string): BotTurnIntentRecord | null {

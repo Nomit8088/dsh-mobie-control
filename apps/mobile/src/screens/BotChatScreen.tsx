@@ -283,11 +283,12 @@ function resolveDeliverablePreview(loaded: BotLoadedDeliverable): {
 function deriveBotStatus(input: {
   connectionState: NonNullable<BotStoreSnapshot["active"]>["connectionState"] | undefined;
   offlineReadOnly: boolean;
+  gatewayPresence?: "online" | "offline" | "unknown" | undefined;
   hasPendingConfirm: boolean;
   hasUnknownTurn: boolean;
   streaming: NonNullable<BotStoreSnapshot["active"]>["streaming"] | undefined;
 }): { label: string; tone: "online" | "warn" | "danger" | "muted"; thinking?: true } {
-  const { connectionState, offlineReadOnly, hasPendingConfirm, hasUnknownTurn, streaming } = input;
+  const { connectionState, offlineReadOnly, gatewayPresence, hasPendingConfirm, hasUnknownTurn, streaming } = input;
   if (connectionState === "revoked") return { label: "权限已收回", tone: "danger" };
   if (connectionState === "error") return { label: "连接异常", tone: "danger" };
   if (connectionState === "connecting") return { label: "正在连接…", tone: "muted" };
@@ -307,7 +308,10 @@ function deriveBotStatus(input: {
     }
     return { label: "正在回复…", tone: "muted" };
   }
-  if (connectionState === "connected") return { label: "在线", tone: "online" };
+  if (connectionState === "connected") {
+    if (gatewayPresence === "offline") return { label: "直连在线 · 网关未上报", tone: "warn" };
+    return { label: "在线", tone: "online" };
+  }
   return { label: "未连接", tone: "muted" };
 }
 
@@ -1622,9 +1626,11 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
     },
   } : undefined;
 
+  const gatewayPresence = snapshot?.bots.find(item => item.nodeId === nodeId && item.bot.botId === botId)?.presence;
   const botStatus = deriveBotStatus({
     connectionState: active?.connectionState,
     offlineReadOnly,
+    gatewayPresence,
     hasPendingConfirm: PRIVATE_CHAT_V2 ? pending.length > 0 : visibleConfirmations.length > 0,
     hasUnknownTurn,
     streaming: active?.streaming,
@@ -2086,6 +2092,14 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
           <BotReplySources sources={msg.sources} guide={request?.messageId === msg.messageId ? connectionGuide : undefined}
             linksEnabled={isConnected && !offlineReadOnly}
             onLinkError={() => showToast("无法打开来源链接", "warn")} />
+        ) : null}
+        {msg.role === "user" && msg.turnError ? (
+          <Text
+            accessibilityRole="text"
+            style={text(fonts.tiny, { color: colors.danger, textAlign: "right", paddingHorizontal: metrics.space.xs })}
+          >
+            {`执行失败：${msg.turnError.message}`}
+          </Text>
         ) : null}
         {dispatchConfigEnabled && msg.role === "user" && !msg.attachments?.length && !botStore.spaces.messageRoute(msg.messageId)
           && msg.messageId.startsWith("user:") && decodeQuotes(msg.text).quotes.length === 0 ? (

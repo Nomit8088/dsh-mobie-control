@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+- 修复 CET-061 本机缓存长消息截断与提示混用：`PlatformRecentSessions` 将总容量从 `96KB` 扩至 `512KB`、每段历史从 `40` 条 / `24KB` 扩至 `60` 条 / `128KB`、单条上限从 `8,192` 字符 / `12KB` 扩至 `32,768` 字符 / `48KB`（最多 `8` 段历史），新增 `truncatedBy` 区分 `"cache"` 与 `"source"`（兼容仅含 `truncated: true` 的旧记录）；缓存阅读页分别提示缓存容量裁剪与源消息截断，并指引连接后查看全文。
+- 修复 CET-062 新建会话页草稿技能目录被拦截：移除 `NewSessionScreen` 与 `platform-business` 对共享模式草稿 `skill/list` 的前端拦截，支持传入可选 `preset` 并在切换预设或工作区后重置/重拉技能候选；命令目录因宿主强依赖会话实例，保持「创建会话后可读取命令目录（宿主命令依赖会话实例）」与快捷创建入口。
+- 修复 CET-063 失败回合重进丢失展示：在 `BotChatMessage` 与 `mergeHistoryItems` 中保留可选 `turnError`（含 `bot/turn/terminal` `status === "failed"` 原地标注及重连拉取节点 `failed_turn_messages` 历史），并在 `BotChatScreen` 用户气泡下方显示具体失败原因。
+- 修复 CET-064 会话页与列表在线状态矛盾：`BotChatScreen` 结合 Gateway `presence` 在「直连 WSS 已连但网关未上报」时标注「直连在线 · 网关未上报」；`WorkbenchBotsSection` 与 `BotHomeSection` 对当前直连已连接的 Bot 不再误归为离线缓存占位。
+
 - 「设置 → Bot 私聊」新增三项本机开关。新版私聊、回复快捷操作和派发前配置默认开启，偏好自动保存并在完全重启后生效。安装包可用对应构建变量 `0` 禁用功能，节点和账号授权仍独立校验。
 
 - CET-055 新增派发前配置，依赖 `PRIVATE_CHAT_V2` 与 `REPLY_ACTIONS`。独立 `DISPATCH_REQUESTS_KEY` 写前持久化、`PrivateDispatchController` 快照引用缓存（修复三开聊天屏更新循环）、`reset()` 账号/话题隔离、`loadMoreOptions()` 游标分页、级联清理/过时响应隔离/单飞确认/锚点恢复，以及 `DispatchSheet` 核对面板（固定提示文案、思考强度失效禁确认、完整指令折叠保留、`加载更多`）与聊天流原位挂载 `TaskReceipt` 回执卡（区分成功/失败/取消/中断/待核实、交付文件与工作台权限解析）；接通菜单直输、消息派发按钮（排除附件/引用/空间绑定）、待办卡片与快捷操作 `kind: "dispatch"`，重连按原账号话题执行 `reconcilePending()`。第三轮补齐 `#scopeGen` + 连接/登录/话题全异步作用域校验（防 A→B→A 与同话题重连迟到回包污染）、`inspect` 失败保留恢复日志且容量淘汰绝不静默丢弃未核清 `confirm` 记录、`onOpenDshFile` 经既有 `business.readFile({ seq, index }, "preview")` 在原位 `DeliverablePreviewModal` 读取交付文件（与工作台跳转分离），以及 `DispatchSheet` 目标改选、`bot/dispatch/models` 跨页加载和 `TaskReceipt` 调用证据翻页与游标失效提示。第四轮修复 `loadMoreOptions()` 后选首页目标误用末页修订号的问题（改为逐项提交 `option.revision` 并在去重时保留原修订），并在 `reviseModel()` 于目标与 `catalogRevision` 未变时合并保留已加载模型页与最远 `nextCursor`（消除选中第二页模型后列表丢失导致无法调整思考强度）；另补齐 UI 测试的 React `act` 环境与 JSX 子节点处理以消除控制台告警。未构建 APK 或完成真机/TalkBack/Release 性能验收。

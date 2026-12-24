@@ -743,6 +743,11 @@ export interface BotTurnUsage {
   readonly totalTokens: number;
 }
 
+export interface BotHistoryItemError {
+  readonly code: string;
+  readonly message: string;
+}
+
 export interface BotHistoryItem {
   readonly messageId: string;
   readonly role: "user" | "assistant" | "system" | "tool";
@@ -754,6 +759,8 @@ export interface BotHistoryItem {
   readonly dshDispatches?: readonly BotDshDispatchReceipt[];
   /** Only with `bot/v1/thread-suggest`, on assistant items. */
   readonly threadSuggestion?: BotThreadSuggestion;
+  /** Persisted failure metadata for user turns that never committed to Mastra memory. */
+  readonly turnError?: BotHistoryItemError;
 }
 
 export interface BotHistoryPage {

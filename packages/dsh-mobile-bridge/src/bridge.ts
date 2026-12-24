@@ -1976,7 +1976,10 @@ export class Bridge {
       };
       const listScope = shared && PLATFORM_COLLECTION_METHODS.has(frame.method) ? this.platformListScope(connection) : undefined;
       if (listScope) this.responseFences.set(frame, listScope.authorize);
-      if (shared && PLATFORM_SESSION_METHODS.has(frame.method)) captureSession(requireString(args, "sessionId"));
+      if (shared && PLATFORM_SESSION_METHODS.has(frame.method)
+        && !(frame.method === "skill/list" && args.sessionId === undefined && args.draft === true)) {
+        captureSession(requireString(args, "sessionId"));
+      }
       if (shared && frame.method === "session/reorder" && args.beforeSessionId !== undefined) {
         captureSession(requireString(args, "beforeSessionId"));
       }
@@ -2961,20 +2964,26 @@ export class Bridge {
   }
 
   /** A live session and a not-yet-created draft are different skill scopes. */
-  private async skillListRequest(args: Record<string, unknown>): Promise<{ sessionId?: string; cwd?: string }> {
+  private async skillListRequest(args: Record<string, unknown>): Promise<{ sessionId?: string; cwd?: string; preset?: string }> {
     const sessionId = optionalString(args, "sessionId");
     const workspaceId = optionalString(args, "workspaceId");
+    const preset = optionalString(args, "preset");
     const draft = args.draft === true;
-    if ((sessionId !== undefined && (draft || workspaceId !== undefined)) || (workspaceId !== undefined && !draft) || args.draft !== undefined && args.draft !== true) {
+    if ((sessionId !== undefined && (draft || workspaceId !== undefined || preset !== undefined))
+      || ((workspaceId !== undefined || preset !== undefined) && !draft)
+      || (args.draft !== undefined && args.draft !== true)) {
       throw new BridgeError("protocol/args-invalid", "skill/list accepts either sessionId or a draft");
     }
     if (sessionId !== undefined) return { sessionId };
     if (!draft) throw new BridgeError("protocol/args-invalid", "sessionId is required");
-    if (workspaceId === undefined) return {};
+    if (preset !== undefined && (preset.length === 0 || preset.length > 128 || preset.trim() !== preset || /[\u0000-\u001f\u007f]/.test(preset))) {
+      throw new BridgeError("protocol/args-invalid", "invalid preset");
+    }
+    if (workspaceId === undefined) return preset === undefined ? {} : { preset };
     if (this.workspaces?.available !== true) throw new BridgeError("workspace/unavailable");
     const cwd = this.workspaces.pathFor(workspaceId);
     if (cwd === undefined) throw new BridgeError("workspace/not-found");
-    return { cwd };
+    return preset === undefined ? { cwd } : { cwd, preset };
   }
 
   private requireControls(): ControlSettingsService {

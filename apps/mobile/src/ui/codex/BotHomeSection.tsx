@@ -400,7 +400,13 @@ export function BotHomeSection({
     const presence = botPresenceKind(row);
     const timeText = formatCompactTime(row.lastMessageAt);
     const subtitle = botRowPreviewSubtitle(row);
-    const isMuted = row.status === "offline" || row.personalState === "deleting";
+    const directGatewayOffline =
+      row.status === "offline" &&
+      snapshot?.active?.connectionState === "connected" &&
+      !snapshot.active.offlineReadOnly &&
+      snapshot.active.nodeId === row.nodeId &&
+      snapshot.active.botId === row.botId;
+    const isMuted = (row.status === "offline" && !directGatewayOffline) || row.personalState === "deleting";
     const targetKey = botTargetKey(row.nodeId, row.botId);
     const unreadCount = unread?.[targetKey]?.count ?? 0;
     const isNotificationMuted = mutedTargets?.[targetKey]?.muted === true;
@@ -412,11 +418,13 @@ export function BotHomeSection({
             label: personalBotStateLabel[row.personalState],
             tone: row.personalState === "failed" ? ("warn" as const) : ("muted" as const),
           }
-        : row.status === "offline"
-          ? { label: row.hasCache ? "缓存" : "离线", tone: "warn" as const }
-          : row.status === "cached"
-            ? { label: "只读", tone: "muted" as const }
-            : null;
+        : directGatewayOffline
+          ? { label: "直连 · 网关未上报", tone: "warn" as const }
+          : row.status === "offline"
+            ? { label: row.hasCache ? "缓存" : "离线", tone: "warn" as const }
+            : row.status === "cached"
+              ? { label: "只读", tone: "muted" as const }
+              : null;
 
     return (
       <Pressable

@@ -449,7 +449,7 @@ App 随 `platform/offer` 提交业务租约。随后双方核对 `platform/chall
 | `dev-preview/open` | `{sessionId,port,path?}` | `DevPreviewOpenValue`。签发短生命周期、单端口绑定的预览会话与令牌（`previewId` + `token`），经现有 Tailnet HTTPS/WSS 端点代理（§5.20） |
 | `dev-preview/renew` | `{previewId}` | `DevPreviewRenewValue`。同一连接与代次续期活跃预览会话（§5.20） |
 | `dev-preview/close` | `{previewId}` | `{closed}`。销毁预览会话并断开所有转发 HTTP/WS 套接字（§5.20） |
-| `skill/list` | `{sessionId}` 或 `{draft:true,workspaceId?}` | `{skills,truncated?}`；新草稿无 Agent，不提供命令冲突判断 |
+| `skill/list` | `{sessionId}` 或 `{draft:true,workspaceId?,preset?}` | `{skills,truncated?}`；草稿路径按默认或指定预设借用作用域发现文件系统技能（独占与共享模式均开放），无 Agent 时不提供命令冲突判断 |
 
 `ModelSelection = {provider,model,reasoningEffort?}`。模型、预设或含它们的混合补丁要求空闲，仅 permission 的更新可在运行中经宿主官方 `/permission` 修改并读回。当前支持的 DSH `0.3.0-rc.4` 的 `selectModel` 另在后台保存新会话的宿主默认模型与思考强度，Bridge 依据会话投影读回当前会话的选择值。托管共享会话仅允许当前会话所有者更改设置及执行已列出的宿主命令，写入记录原 `operationId` 并接受结算核验。独享沿用固定 owner 授权。完整类型见[方法映射](../../packages/mobile-protocol/src/methods.ts)和[配置类型](../../packages/mobile-protocol/src/controls.ts)。
 

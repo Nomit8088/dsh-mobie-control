@@ -266,7 +266,7 @@ Bridge 在支持 `ctx.provide` 的宿主上提供 `mobileInteractions` v1 服务
 
 Handler 接收 actionId、校验后的 values 与 `{sessionId, deviceId, signal}`，须落实业务权限和幂等并响应取消信号。Bridge 在租约签发及调用前后核对绑定、操作权限、连接代次、本地授权和可见会话。租约有效 60 秒，handler 限时 3 秒，结果未知时由调用者核对原请求，超时取消无法回滚已发生的操作。[演示 provider](../../packages/dsh-mobile-bridge/src/plugin-interaction-demo.ts)可显式加载。
 
-`skill/list` 按 `sessionId` 返回当前会话的手动调用技能。无 Agent 的新会话草稿传 `{draft:true, workspaceId?}`，按选中的工作区目录查询技能，未分组时省略目录。旧 Bridge 仍要求 `sessionId`，命令列表和命令执行使用各自能力。
+`skill/list` 按 `sessionId` 返回当前会话的手动调用技能。无 Agent 的新会话草稿传 `{draft:true, workspaceId?, preset?}`（独占与共享模式均支持），按默认或指定预设向 `agentPresets.acquireScope` 借用作用域并按工作区目录查询文件系统技能，读取结束后释放租约；未分组时省略目录。旧 Bridge 仍要求 `sessionId`，命令列表和命令执行仍依赖会话实例。
 
 ## 环境检测
 

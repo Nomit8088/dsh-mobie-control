@@ -343,6 +343,8 @@ export interface BotChatMessage {
   readonly memoryEvents?: readonly BotMemoryChangeEvent[];
   /** `bot/v1/thread-suggest`: the Bot suggests continuing the triggering request in a new thread. */
   readonly threadSuggestion?: BotThreadSuggestion;
+  /** Failure summary attached to user turns that failed without committing to Mastra memory. */
+  readonly turnError?: { readonly code: string; readonly message: string };
 }
 
 // Only a terminal frame establishes this link. Never infer it from text or an ID prefix.
@@ -851,6 +853,10 @@ function mergeHistoryItems(
   for (const item of incoming) {
     if (item.role !== "user" && item.role !== "assistant") continue;
     const dshDispatches = parseBotDshDispatches(item.dshDispatches);
+    const turnError = item.role === "user" && item.turnError && typeof item.turnError.code === "string"
+      && typeof item.turnError.message === "string" && item.turnError.message.trim().length > 0
+      ? { code: item.turnError.code.slice(0, 64), message: item.turnError.message.slice(0, 300) }
+      : undefined;
     mapped.push({
       messageId: item.messageId,
       role: item.role,
@@ -860,6 +866,7 @@ function mergeHistoryItems(
       ...(isBotTurnSources(item.sources) ? { sources: item.sources } : {}),
       ...(isBotMemoryChangeEvents(item.memoryEvents) ? { memoryEvents: item.memoryEvents } : {}),
       ...(item.role === "assistant" && isBotThreadSuggestion(item.threadSuggestion) ? { threadSuggestion: item.threadSuggestion } : {}),
+      ...(turnError ? { turnError } : {}),
     });
   }
   if (mode === "replace") {
@@ -3278,6 +3285,16 @@ export class BotStore {
           }
           let assistantMsgId: string | null = null;
           let liveBody = false;
+          if (frame.status === "failed") {
+            const turnError = {
+              code: (frame.error?.code ?? "turn/failed").slice(0, 64),
+              message: (frame.error?.message ?? "回合执行失败").slice(0, 300),
+            };
+            const targetIdx = messages.findIndex(m => m.role === "user" && (m.messageId === `local:${frame.requestId}` || m.messageId === `user:${frame.turnId}`));
+            if (targetIdx >= 0) {
+              messages[targetIdx] = { ...messages[targetIdx]!, turnError };
+            }
+          }
           if (
             finalText.trim() ||
             cards.deliverables?.length ||

@@ -333,10 +333,10 @@ export interface MethodArgsMap extends DeviceControlMethodArgsMap, ScheduleMetho
   "command/execute": { sessionId: string; requestId: string; name: string; args?: string; operationId?: string };
   /**
    * Existing sessions pass `sessionId`. A new draft passes `draft: true` and,
-   * when a workspace is selected, its `workspaceId`. The two forms are mutually
-   * exclusive; a draft has no agent, so command-name conflicts are not known yet.
+   * when selected, its `workspaceId` and/or Agent `preset`. The two forms are
+   * mutually exclusive; a draft has no agent, so command-name conflicts are not known yet.
    */
-  "skill/list": { sessionId: string } | { draft: true; workspaceId?: string };
+  "skill/list": { sessionId: string } | { draft: true; workspaceId?: string; preset?: string };
   "session/references/list": { sessionId: string; query: string; quoted: boolean };
   "session/settings/get": { sessionId: string };
   /** Shared mobile/v3 requires an operationId for durable settings settlement. */

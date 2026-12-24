@@ -53,6 +53,59 @@ const RC_MODEL = "botModel";
  * Provider options carrying the reasoning effort. Mastra's native OpenAI model reads `openai`, the bundled
  * OpenAI-compatible chat model reads `openai-compatible` and the provider-id key, and sends `reasoning_effort`.
  */
+function classifyModelStreamFailure(cType, error, hasAttachment) {
+    if (cType === "tripwire") {
+        return { category: "tripwire", message: "模型输出触发安全拦截，请调整问题或切换模型" };
+    }
+    const { category } = describeGroupModelFailure(error);
+    if (category.startsWith("http:")) {
+        const code = Number.parseInt(category.slice(5), 10);
+        if (code === 400 || code === 422) {
+            return { category, message: `模型拒绝了当前请求参数（HTTP ${code}），请检查思考强度或切换模型` };
+        }
+        if (code === 401 || code === 403) {
+            return { category, message: `模型服务鉴权失败（HTTP ${code}），请联系管理员核对配置` };
+        }
+        if (code === 404) {
+            return { category, message: "所选模型暂不可用或已下线（HTTP 404），请切换模型" };
+        }
+        if (code === 408) {
+            return { category, message: "模型响应超时（HTTP 408），请稍后重试" };
+        }
+        if (code === 429) {
+            return { category, message: "模型调用触发限流（HTTP 429），请稍后重试或切换模型" };
+        }
+        if (code >= 500 && code <= 599) {
+            return { category, message: `模型服务返回异常（HTTP ${code}），请稍后重试` };
+        }
+    }
+    if (category === "timeout")
+        return { category, message: "模型响应超时，请稍后重试" };
+    if (category.startsWith("network:"))
+        return { category, message: "无法连接模型服务，请稍后重试" };
+    return {
+        category,
+        message: hasAttachment ? "Model failed to process the attachment turn" : "Bot model run failed",
+    };
+}
+function mergeFailedTurnsIntoHistory(baseItems, failedItems) {
+    if (failedItems.length === 0)
+        return [...baseItems];
+    const byId = new Map();
+    for (const item of baseItems)
+        byId.set(item.messageId, item);
+    for (const failed of failedItems) {
+        const existing = byId.get(failed.messageId);
+        if (existing) {
+            if (failed.turnError && !existing.turnError) {
+                byId.set(failed.messageId, { ...existing, turnError: failed.turnError });
+            }
+            continue;
+        }
+        byId.set(failed.messageId, failed);
+    }
+    return [...byId.values()].sort((a, b) => a.createdAt - b.createdAt || a.messageId.localeCompare(b.messageId));
+}
 function reasoningProviderOptions(modelId, effort) {
     const slashIdx = modelId.indexOf("/");
     const options = { reasoningEffort: effort };
@@ -2879,10 +2932,21 @@ export class MastraEngine {
                         };
                     }
                     else if (cType === "error" || cType === "tripwire") {
+                        const classified = classifyModelStreamFailure(cType, payload?.error, Boolean(attachmentContent));
                         if (groupContext) {
-                            groupModelFailure ??= cType === "tripwire" ? "tripwire" : `stream:${describeGroupModelFailure(payload?.error).category}`;
+                            groupModelFailure ??= cType === "tripwire" ? "tripwire" : `stream:${classified.category}`;
                         }
-                        throw new BotError("turn/failed", attachmentContent ? "Model failed to process the attachment turn" : "Bot model run failed");
+                        // Structured, privacy-safe warning only (never log prompts, headers, keys, or raw response bodies).
+                        console.warn(JSON.stringify({
+                            component: "bot-model-run",
+                            botId: scope.botId,
+                            threadId,
+                            model: effectiveModel,
+                            reasoningEffort: reasoningEffort ?? null,
+                            category: classified.category,
+                            outcome: "error",
+                        }));
+                        throw new BotError("turn/failed", classified.message);
                     }
                     else if (cType === "finish") {
                         const rawUsage = payload?.output?.usage ?? payload?.usage;
@@ -3430,6 +3494,19 @@ export class MastraEngine {
                 }, finishedAt);
                 settled = true;
             }
+            if (status === "failed" && !groupContext && resolvedThread && wireErr && text.trim()) {
+                try {
+                    this.#ledger.recordFailedTurnMessage({
+                        turnId,
+                        messageId: `user:${turnId}`,
+                        text,
+                        errorCode: wireErr.code,
+                        errorMessage: wireErr.message,
+                        createdAt: now,
+                    });
+                }
+                catch { /* Never mask the original turn failure when persisting its audit copy. */ }
+            }
             this.#ledger.appendAudit({
                 at: finishedAt,
                 event: "turn.finished",
@@ -3635,16 +3712,60 @@ export class MastraEngine {
             return { threadId, items: [], nextCursor: null, hasMore: false };
         }
         const thread = await memoryStore.getThreadById({ threadId });
+        const failedItems = this.#ledger.readFailedTurnMessages(scope.botId, scope.accountId, threadId, 200);
         if (!thread) {
-            return { threadId, items: [], nextCursor: null, hasMore: false };
+            if (failedItems.length === 0)
+                return { threadId, items: [], nextCursor: null, hasMore: false };
+            const pageSize = Math.min(Math.max(1, limit), 200);
+            if (order === "recent") {
+                const before = anchorId === undefined ? failedItems : (() => {
+                    const anchor = failedItems.find(item => item.messageId === anchorId);
+                    if (!anchor)
+                        throw new BotError("protocol/args-invalid", "invalid history cursor");
+                    return failedItems.filter(item => item.createdAt < anchor.createdAt || (item.createdAt === anchor.createdAt && item.messageId < anchor.messageId));
+                })();
+                const slice = before.slice(-pageSize);
+                const hasMore = before.length > slice.length;
+                return {
+                    threadId,
+                    items: slice,
+                    nextCursor: hasMore && slice.length > 0 ? `before:${Buffer.from(slice[0].messageId, "utf8").toString("base64url")}` : null,
+                    hasMore,
+                };
+            }
+            const offset = cursor !== undefined ? Number.parseInt(cursor, 10) : 0;
+            if (!Number.isSafeInteger(offset) || offset < 0)
+                throw new BotError("protocol/args-invalid", "invalid history cursor");
+            const slice = failedItems.slice(offset, offset + pageSize);
+            const hasMore = offset + slice.length < failedItems.length;
+            return { threadId, items: slice, nextCursor: hasMore ? String(offset + slice.length) : null, hasMore };
         }
         if (thread.resourceId !== resourceId) {
             throw new BotError("permission/denied", "thread resourceId mismatch");
         }
         const pageSize = Math.min(Math.max(1, limit), 200);
         if (order === "recent") {
-            const page = this.listRecentHistory(threadId, resourceId, pageSize, anchorId);
-            return { ...page, items: this.annotateHistory(scope.botId, scope.accountId, threadId, page.items) };
+            const failedAnchor = anchorId !== undefined ? failedItems.find(item => item.messageId === anchorId) : undefined;
+            const page = this.listRecentHistory(threadId, resourceId, pageSize, anchorId, failedAnchor);
+            const filteredFailed = anchorId === undefined
+                ? failedItems
+                : (() => {
+                    const anchorPoint = failedAnchor
+                        ? { createdAt: failedAnchor.createdAt, id: failedAnchor.messageId }
+                        : page.anchorPoint;
+                    if (!anchorPoint)
+                        return [];
+                    return failedItems.filter(item => item.createdAt < anchorPoint.createdAt || (item.createdAt === anchorPoint.createdAt && item.messageId < anchorPoint.id));
+                })();
+            const merged = mergeFailedTurnsIntoHistory(this.annotateHistory(scope.botId, scope.accountId, threadId, page.items), filteredFailed);
+            const slice = merged.slice(-pageSize);
+            const hasMore = page.hasMore || merged.length > slice.length;
+            return {
+                threadId,
+                items: slice,
+                nextCursor: hasMore && slice.length > 0 ? `before:${Buffer.from(slice[0].messageId, "utf8").toString("base64url")}` : null,
+                hasMore,
+            };
         }
         const offset = cursor !== undefined ? Number.parseInt(cursor, 10) : 0;
         if (!Number.isSafeInteger(offset) || offset < 0) {
@@ -3655,12 +3776,12 @@ export class MastraEngine {
             resourceId,
             perPage: false,
         });
-        const sorted = [...all.messages].sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
-        const slice = sorted.slice(offset, offset + pageSize);
-        const hasMore = offset + slice.length < sorted.length;
+        const merged = mergeFailedTurnsIntoHistory(this.annotateHistory(scope.botId, scope.accountId, threadId, all.messages.map(toBotHistoryItem)), failedItems);
+        const slice = merged.slice(offset, offset + pageSize);
+        const hasMore = offset + slice.length < merged.length;
         return {
             threadId,
-            items: this.annotateHistory(scope.botId, scope.accountId, threadId, slice.map(toBotHistoryItem)),
+            items: slice,
             nextCursor: hasMore ? String(offset + slice.length) : null,
             hasMore,
         };
@@ -3846,21 +3967,24 @@ export class MastraEngine {
             return metadata ? { ...item, ...metadata } : item;
         });
     }
-    listRecentHistory(threadId, resourceId, pageSize, anchorId) {
+    listRecentHistory(threadId, resourceId, pageSize, anchorId, failedAnchor) {
         // The pinned Mastra API sorts on createdAt alone. A read-only query adds the ID tie-breaker to a bounded page.
         const db = this.#historyDb ??= new DatabaseSync(this.#mastraDbPath, { readOnly: true });
         const anchor = anchorId === undefined ? undefined : db.prepare(`
       SELECT "createdAt", id FROM ${TABLE_MESSAGES}
       WHERE id = ? AND thread_id = ? AND "resourceId" = ?
     `).get(anchorId, threadId, resourceId);
-        if (anchorId !== undefined && !anchor)
+        if (anchorId !== undefined && !anchor && !failedAnchor)
             throw new BotError("protocol/args-invalid", "invalid history cursor");
+        const effectiveAnchor = anchor ?? (failedAnchor
+            ? { createdAt: new Date(failedAnchor.createdAt).toISOString(), id: failedAnchor.messageId }
+            : undefined);
         const rows = db.prepare(`
       SELECT id, role, content, "createdAt" FROM ${TABLE_MESSAGES}
       WHERE thread_id = ? AND "resourceId" = ?
-        ${anchor ? 'AND ("createdAt", id) < (?, ?)' : ""}
+        ${effectiveAnchor ? 'AND ("createdAt", id) < (?, ?)' : ""}
       ORDER BY "createdAt" DESC, id DESC LIMIT ?
-    `).all(threadId, resourceId, ...(anchor ? [anchor.createdAt, anchor.id] : []), pageSize + 1);
+    `).all(threadId, resourceId, ...(effectiveAnchor ? [effectiveAnchor.createdAt, effectiveAnchor.id] : []), pageSize + 1);
         const hasMore = rows.length > pageSize;
         const items = rows.slice(0, pageSize).reverse().map(row => {
             let content = row.content;
@@ -3871,7 +3995,10 @@ export class MastraEngine {
             return toBotHistoryItem({ ...row, content });
         });
         const nextCursor = hasMore ? `before:${Buffer.from(items[0].messageId, "utf8").toString("base64url")}` : null;
-        return { threadId, items, nextCursor, hasMore };
+        const anchorPoint = effectiveAnchor
+            ? { createdAt: new Date(effectiveAnchor.createdAt).getTime(), id: effectiveAnchor.id }
+            : undefined;
+        return { threadId, items, nextCursor, hasMore, ...(anchorPoint ? { anchorPoint } : {}) };
     }
     // -------------------------------------------------------------------------
     // Multi-thread management (strictly isolated by (botId, accountId))
@@ -3913,6 +4040,7 @@ export class MastraEngine {
         this.#actions.clear(this.#config.nodeId, accountId, botId);
         return this.#ledger.coord.atomic(() => {
             this.#ledger.forgetSpaceThread(botId, accountId, threadId, { keepBinding: mode === "clear" });
+            this.#ledger.clearFailedTurnMessages(botId, accountId, threadId);
             if (mode === "delete")
                 this.#ledger.threads.deleteThreadRecord(botId, accountId, threadId, this.#now());
             else

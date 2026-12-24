@@ -62,12 +62,13 @@ export function BubbleAction({ kind, accessibilityLabel, onPress }: {
   </Pressable>;
 }
 
-function UserBubble({ item, onCopyText, onQuoteMessage, onQuoteText, onOpenImageAttachment }: {
+function UserBubble({ item, onCopyText, onQuoteMessage, onQuoteText, onOpenImageAttachment, truncationLabel }: {
   item: Extract<Message, { kind: "user" }>;
   onQuoteText?: QuoteText | undefined;
   onCopyText?: ((value: string) => void) | undefined;
   onQuoteMessage?: ((item: ChatItem) => void) | undefined;
   onOpenImageAttachment?: ((attachment: ChatAttachmentView) => void) | undefined;
+  truncationLabel?: string | undefined;
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
@@ -139,7 +140,7 @@ function UserBubble({ item, onCopyText, onQuoteMessage, onQuoteText, onOpenImage
         <Text selectable={!onCopyText && !onQuoteText} style={text(fonts.body, {
         color: colors.text, lineHeight: Math.round(fonts.body * 1.45),
       })}>{body}</Text></ParagraphActions> : null}
-      {item.truncated && <Text style={text(fonts.tiny, { color: colors.warn })}>内容过长 · 已截断</Text>}
+      {item.truncated && <Text style={text(fonts.tiny, { color: colors.warn })}>{truncationLabel ?? "内容过长 · 已截断"}</Text>}
     </View> : null}
     <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.xs }}>
       {canQuote && <BubbleAction kind="quote" accessibilityLabel="引用此消息" onPress={() => onQuoteMessage?.({ ...item, text: body })} />}
@@ -149,7 +150,7 @@ function UserBubble({ item, onCopyText, onQuoteMessage, onQuoteText, onOpenImage
   </View>;
 }
 
-function AssistantBubble({ content, reasoning, time, truncated, streaming = false, linksEnabled = true, onOpenReasoning, onCopyText, onQuote, onFork,
+function AssistantBubble({ content, reasoning, time, truncated, truncationLabel, streaming = false, linksEnabled = true, onOpenReasoning, onCopyText, onQuote, onFork,
   assistantIdentity, runEdges = SOLO_RUN, onQuoteText, fullAnswer }: {
   content: string;
   onQuoteText?: QuoteText | undefined;
@@ -157,6 +158,7 @@ function AssistantBubble({ content, reasoning, time, truncated, streaming = fals
   reasoning?: string | undefined;
   time?: number;
   truncated?: boolean | undefined;
+  truncationLabel?: string | undefined;
   streaming?: boolean;
   linksEnabled?: boolean;
   onOpenReasoning?: (reasoning: string) => void;
@@ -200,7 +202,7 @@ function AssistantBubble({ content, reasoning, time, truncated, streaming = fals
         <Text importantForAccessibility="no" style={text(fonts.small, { color: colors.warn })}>▍</Text>
       </PulseView>
     )}
-    {truncated && <Text style={text(fonts.tiny, { color: colors.warn })}>内容过长 · 已截断</Text>}
+    {truncated && <Text style={text(fonts.tiny, { color: colors.warn })}>{truncationLabel ?? "内容过长 · 已截断"}</Text>}
   </View>;
   return <View style={{ alignSelf: "flex-start", width: "100%", gap: metrics.space.xs, marginTop: runEdges.first ? 0 : -metrics.space.xs }}>
     {runEdges.first && <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
@@ -221,7 +223,7 @@ function AssistantBubble({ content, reasoning, time, truncated, streaming = fals
 
 const SOLO_RUN: MessageRunEdges = { first: true, last: true };
 
-export function ChatMessageRow({ item, linksEnabled = true, onCopyText, onQuoteMessage, onQuoteText, fullAnswer, onOpenImageAttachment, onFork, assistantIdentity, runEdges }: {
+export function ChatMessageRow({ item, linksEnabled = true, onCopyText, onQuoteMessage, onQuoteText, fullAnswer, onOpenImageAttachment, onFork, assistantIdentity, runEdges, truncationLabel }: {
   item: Message;
   onQuoteText?: QuoteText | undefined;
   fullAnswer?: string | undefined;
@@ -233,10 +235,11 @@ export function ChatMessageRow({ item, linksEnabled = true, onCopyText, onQuoteM
   assistantIdentity?: { name: string; avatar: ReactNode } | undefined;
   /** Position inside a run of assistant replies; omitted rows render standalone. */
   runEdges?: MessageRunEdges | undefined;
+  truncationLabel?: string | undefined;
 }) {
   return item.kind === "user"
-    ? <UserBubble item={item} onCopyText={onCopyText} onQuoteMessage={onQuoteMessage} onQuoteText={onQuoteText} onOpenImageAttachment={onOpenImageAttachment} />
-    : <AssistantBubble content={item.text} time={item.time} truncated={item.truncated} linksEnabled={linksEnabled}
+    ? <UserBubble item={item} onCopyText={onCopyText} onQuoteMessage={onQuoteMessage} onQuoteText={onQuoteText} onOpenImageAttachment={onOpenImageAttachment} truncationLabel={truncationLabel} />
+    : <AssistantBubble content={item.text} time={item.time} truncated={item.truncated} truncationLabel={truncationLabel} linksEnabled={linksEnabled}
         onCopyText={onCopyText} onFork={onFork} assistantIdentity={assistantIdentity} runEdges={runEdges}
         onQuoteText={onQuoteText} fullAnswer={fullAnswer} onQuote={onQuoteMessage ? () => onQuoteMessage(item) : undefined} />;
 }

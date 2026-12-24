@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- 修复 CET-062 新建会话草稿 `skill/list` 缺失文件系统技能与共享模式误拦：`CommandCatalogService.listSkills` 在草稿模式参照宿主 `SessionSkillCatalog` 通过 `agentPresets.acquireScope(preset)` 借用默认或指定预设作用域（并在 `finally` 释放租约），使随预设挂载的 `dsh-skill-filesystem` 技能（如 `~/.dsh/skills`）在创建会话前即可发现；`skillListRequest` 支持可选 `preset`（与 `sessionId` 互斥，校验边界），共享模式对 `{ draft: true }` 豁免 `sessionId` 会话栅栏。已重建 `lib/`；真实 DSH 宿主与 Android 真机待验收。
+
 - CET-055 在插件配置页增加派发前模型核对与强制新版派发两个独立开关。`dispatchConfigEnabled` 默认开启，`dispatchConfigMandatory` 默认关闭，保留已有授权与平台强制策略。升级响应在宣告 `dispatch/config-v1` 时附带路由提示，供节点申请匹配的租约。保存后重启 DSH 生效。
 - 经 `x-cetus-dispatch-config` 协商并核验配对 `bot-dsh-config-lease`（完整 offer digest、路由匹配与强制策略防绕过）；新增 `dispatch-config.sqlite`（`synchronous=FULL`）与 `dispatch/{catalog,open,send,inspect}` 实现非激活只读预览、局部 `agent.model.select` 改选（不改全局默认/他会话）、单次 `prompt(mode: "queue")`、连续 `request/header → step/start → assistant/attempt|message` 证据校验与 `deliverables/presented` 精确坐标；`dispatch/inspect` 透传 `turnOutcome`（`completed`/`failed`/`cancelled`/`interrupted`/`unknown`）区分轮次终态与参数核实。第三轮在 `PersonalHost.observe()` 与 `Bridge` 接入按 `personalConfigOwnerKey` 严格隔离的 `lookupPersonalIntent` 只读兜底（保留旧 `personal_intents` 兼容），使个人队列以 `sendRequestId` 核实配置派发的真实完成/失败/取消事件。第四轮修复 `eventSelectionMarker()` 将未改配的同值 `request/header` 误计为漂移的问题，继续对真实变更、`A → B → A`（含 `model/selection` 与外部 `request/header`）及畸形头保持失败关闭。真实宿主 `0.3.0-rc.4` 与双机 Tailnet 实联待阶段四验收。
 

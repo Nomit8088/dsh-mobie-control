@@ -2016,12 +2016,14 @@ export class PlatformBusinessStore {
     return parseControlCatalog(catalog);
   }
 
-  async listNewSessionSkills(target: NewSessionDraftTarget, sessionId?: string): Promise<readonly HostSkillSummary[]> {
+  async listNewSessionSkills(target: NewSessionDraftTarget, sessionId?: string, preset?: string): Promise<readonly HostSkillSummary[]> {
     const active = this.requireSessionRead();
     const guard = this.newSessionGuard(target, active, sessionId);
-    if (!this.state.caps.includes("skill/list") || (sessionId === undefined && active.context.mode === "shared")) throw denied();
+    if (!this.state.caps.includes("skill/list")) throw denied();
     const result = await active.rpc.request("skill/list", sessionId ? { sessionId } : {
-      draft: true, ...(target.workspaceId === null ? {} : { workspaceId: target.workspaceId }),
+      draft: true,
+      ...(target.workspaceId === null ? {} : { workspaceId: target.workspaceId }),
+      ...(preset === undefined ? {} : { preset }),
     }, guard);
     guard.check();
     return parseNamedRows(result, "skills");

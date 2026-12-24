@@ -357,14 +357,15 @@ export interface MethodArgsMap extends DeviceControlMethodArgsMap, ScheduleMetho
     };
     /**
      * Existing sessions pass `sessionId`. A new draft passes `draft: true` and,
-     * when a workspace is selected, its `workspaceId`. The two forms are mutually
-     * exclusive; a draft has no agent, so command-name conflicts are not known yet.
+     * when selected, its `workspaceId` and/or Agent `preset`. The two forms are
+     * mutually exclusive; a draft has no agent, so command-name conflicts are not known yet.
      */
     "skill/list": {
         sessionId: string;
     } | {
         draft: true;
         workspaceId?: string;
+        preset?: string;
     };
     "session/references/list": {
         sessionId: string;
