@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- 修复 `dispatch/inspect`（`verifyChoiceMatchesHeader` / `headerToChoice`）与 `catalogRevision` 对含 `/` 自定义/聚合模型 ID（如 `magpie-responses` + `codex/gpt-6.3-astra`）沿用 `idToken` 导致 `actual` 为空、`reasonCode: "header_without_attempt"` 与 `verification: "unknown"` 的缺陷，统一改用 `modelIdToken` 并补充回归测试；重建 `lib/` 后需重启 DSH 生效。
+
+- Bot DSH 租约不再因无关的策略修订被整段拒绝。授权代次、所有者和节点指纹仍必须一致；拒绝时记录不含密钥的原因。
+
 - 修复 CET-062 新建会话草稿 `skill/list` 缺失文件系统技能与共享模式误拦：`CommandCatalogService.listSkills` 在草稿模式参照宿主 `SessionSkillCatalog` 通过 `agentPresets.acquireScope(preset)` 借用默认或指定预设作用域（并在 `finally` 释放租约），使随预设挂载的 `dsh-skill-filesystem` 技能（如 `~/.dsh/skills`）在创建会话前即可发现；`skillListRequest` 支持可选 `preset`（与 `sessionId` 互斥，校验边界），共享模式对 `{ draft: true }` 豁免 `sessionId` 会话栅栏。已重建 `lib/`；真实 DSH 宿主与 Android 真机待验收。
 
 - CET-055 在插件配置页增加派发前模型核对与强制新版派发两个独立开关。`dispatchConfigEnabled` 默认开启，`dispatchConfigMandatory` 默认关闭，保留已有授权与平台强制策略。升级响应在宣告 `dispatch/config-v1` 时附带路由提示，供节点申请匹配的租约。保存后重启 DSH 生效。

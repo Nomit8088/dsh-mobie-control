@@ -196,6 +196,13 @@ export declare class BotWssServer {
         };
         owner: string;
     }): void;
+    broadcastDispatchPreview(notice: {
+        ownerKey: string;
+        threadId: string;
+        originRef: string;
+        originRevision: number;
+        previewId: string;
+    }): void;
     private canSeeConfirmation;
     private sendFrame;
     private closeConnection;

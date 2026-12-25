@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
-import { isPlatformBase64url } from '../../packages/mobile-protocol/src/platform.ts';
+import { isPlatformBase64url, platformCanonicalJson } from '../../packages/mobile-protocol/src/index.ts';
 import { main as prepareManifest } from './publish.mjs';
 
 const MAX_RESPONSE_BYTES = 64 * 1024;
@@ -162,7 +162,7 @@ function parseResponse(result) {
 }
 
 async function postJson(url, key, body) {
-  return parseResponse(await postBytes(url, key, Buffer.from(JSON.stringify(body)), 'application/json'));
+  return parseResponse(await postBytes(url, key, Buffer.from(platformCanonicalJson(body), 'utf8'), 'application/json'));
 }
 
 async function getOperation(url, key) {

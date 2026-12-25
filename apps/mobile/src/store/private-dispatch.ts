@@ -38,6 +38,7 @@ export interface DispatchAnchorState {
 }
 
 export type DispatchOptionStep = "host" | "workspace" | "target";
+export type DispatchInlinePicker = "host" | "workspace" | "session" | "model";
 
 export interface DispatchSheetState {
   readonly open: boolean;
@@ -51,12 +52,18 @@ export interface DispatchSheetState {
   readonly optionsNextCursor?: string;
   readonly selectedHostId?: string;
   readonly selectedWorkspaceOptionId?: string;
+  readonly activePicker?: DispatchInlinePicker | null;
+  readonly fieldBusy?: DispatchInlinePicker | null;
+  readonly hostOptions?: readonly DispatchTargetOption[];
+  readonly workspaceOptions?: readonly DispatchTargetOption[];
+  readonly sessionOptions?: readonly DispatchTargetOption[];
   readonly busy: boolean;
   readonly confirming: boolean;
   readonly reselectingTarget: boolean;
   readonly modelsBusy: boolean;
   readonly modelsError?: string;
   readonly error?: string;
+  readonly needsRefresh?: boolean;
   readonly warningCode?: string;
   readonly needsEffortScroll: boolean;
   readonly secondCheckConfirmed: boolean;
@@ -75,6 +82,8 @@ export interface DispatchControllerState {
   readonly callsDone: Readonly<Record<string, boolean>>;
   readonly callsBusy: Readonly<Record<string, boolean>>;
   readonly callsError: Readonly<Record<string, string | undefined>>;
+  readonly inspectingTaskIds?: readonly string[];
+  readonly resolvingWorkbenchId?: string | null;
   readonly personalQueue: DispatchPersonalInspectResult | null;
 }
 
@@ -132,6 +141,7 @@ export interface PrivateDispatchOptions {
   readonly now?: () => number;
   readonly onOpenFile?: (coord: Extract<DispatchResolveResult, { kind: "file" }>) => void;
   readonly onOpenWorkbench?: (coord: Extract<DispatchResolveResult, { kind: "workbench" }>) => void;
+  readonly onError?: (message: string) => void;
 }
 
 export class PrivateDispatchController {
@@ -143,6 +153,9 @@ export class PrivateDispatchController {
   #callsDone = new Map<string, boolean>();
   #callsBusy = new Map<string, boolean>();
   #callsError = new Map<string, string | undefined>();
+  #inspectingIds = new Set<string>();
+  #resolvingWorkbenchId: string | null = null;
+  #minimizedPreviewId: string | null = null;
   #personalQueue: DispatchPersonalInspectResult | null = null;
   #loadGen = 0;
   #scopeGen = 0;
@@ -173,6 +186,8 @@ export class PrivateDispatchController {
       callsDone: Object.fromEntries(this.#callsDone.entries()),
       callsBusy: Object.fromEntries(this.#callsBusy.entries()),
       callsError: Object.fromEntries(this.#callsError.entries()),
+      inspectingTaskIds: [...this.#inspectingIds],
+      resolvingWorkbenchId: this.#resolvingWorkbenchId,
       personalQueue: this.#personalQueue,
     };
   }
@@ -220,6 +235,7 @@ export class PrivateDispatchController {
     ++this.#loadGen;
     this.#confirmInFlight = false;
     this.#sheet = { ...INITIAL_SHEET };
+    this.#minimizedPreviewId = null;
     this.#tasks.clear();
     this.#expanded.clear();
     this.#extraCalls.clear();
@@ -227,6 +243,8 @@ export class PrivateDispatchController {
     this.#callsDone.clear();
     this.#callsBusy.clear();
     this.#callsError.clear();
+    this.#inspectingIds.clear();
+    this.#resolvingWorkbenchId = null;
     this.#personalQueue = null;
     this.#emit();
   }
@@ -359,22 +377,200 @@ export class PrivateDispatchController {
     }
   }
 
+  /** Humanize wire error codes so users never see raw English protocol errors like `policy changed since preview`. */
+  #formatDispatchError(error: unknown, fallback: string): { message: string; needsRefresh: boolean; expired?: boolean } {
+    if (error instanceof BotError) {
+      if (error.code === "confirm/expired") {
+        return { message: "派发预览已过期，请点击「重新核对」刷新配置后再确认。", needsRefresh: true, expired: true };
+      }
+      if (error.code === "dsh/target-changed") {
+        return { message: "目标配置或权限快照已更新，请点击「重新核对」刷新后再确认。", needsRefresh: true };
+      }
+      if (error.code === "private/stale" || error.code === "confirm/not-found") {
+        return { message: "当前预览已失效，请点击「重新核对」生成最新配置。", needsRefresh: true };
+      }
+      if (error.code === "permission/denied") {
+        return { message: "当前电脑或账号授权状态已变更，请重新核对授权。", needsRefresh: true };
+      }
+      if (error.code === "dsh/host-offline" || error.code === "dsh/unavailable") {
+        return { message: "目标电脑暂时离线或 Bridge 未就绪，请稍后重试。", needsRefresh: false };
+      }
+      if (error.code === "capability/unavailable") {
+        return { message: "目标电脑尚未支持派发前配置协议，请先更新该电脑上的 DSH Bridge 插件。", needsRefresh: false };
+      }
+    }
+    const raw = error instanceof Error ? error.message : "";
+    if (/policy changed|target.*changed|expired|stale/iu.test(raw)) {
+      return { message: "配置预览已过期或目标有更新，请点击「重新核对」刷新后再确认。", needsRefresh: true };
+    }
+    return { message: raw || fallback, needsRefresh: false };
+  }
+
+  /** Collapse the modal sheet to an inline compact card in the chat stream without cancelling the preview. */
+  minimize(): void {
+    const preview = this.#sheet.preview;
+    if (!preview) {
+      void this.dismiss();
+      return;
+    }
+    this.#minimizedPreviewId = preview.previewId;
+    const anchor = this.#sheet.anchor;
+    this.#patchSheet({ open: false, activePicker: null, fieldBusy: null });
+    anchor?.onRestore?.();
+  }
+
+  /** Re-open the minimized inline pending dispatch card; automatically refreshes if expired or stale. */
+  async reopen(): Promise<void> {
+    this.#minimizedPreviewId = null;
+    const preview = this.#sheet.preview;
+    if (!preview) return;
+    const isExpired = this.#sheet.expired || preview.expiresAt <= this.#now();
+    this.#patchSheet({ open: true, expired: isExpired });
+    if (isExpired || this.#sheet.needsRefresh) {
+      await this.refreshPreview();
+    }
+  }
+
+  /** Re-prepare a fresh preview for the current task & target when expired or policy/config changed. */
+  async refreshPreview(): Promise<void> {
+    const prev = this.#sheet.preview;
+    if (!prev) return;
+    const scope = this.#captureScope();
+    const gen = ++this.#loadGen;
+    this.#minimizedPreviewId = null;
+    this.#patchSheet({
+      open: true,
+      busy: true,
+      error: undefined,
+      modelsError: undefined,
+      needsRefresh: false,
+      activePicker: null,
+      fieldBusy: null,
+    });
+    try {
+      const conn = this.#activeConn();
+      const topic = this.#topic();
+      const owner = this.#opts.getOwnerKeys();
+      const originOp = makeOperationId();
+      if (owner) {
+        const ok = await this.#opts.requests.reserveDispatch({
+          scope: owner.scope, login: owner.login, ...topic, namespace: "origin", operationId: originOp, createdAt: this.#now(),
+        });
+        if (!ok) throw new BotError("internal/error", "无法持久记录派发操作");
+      }
+      if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+      const orig = await conn.rpc("bot/dispatch/origin", {
+        schemaVersion: 1, ...topic, operationId: originOp, kind: "direct", text: prev.instruction,
+      }) as { originRef: string; originRevision: number; expiresAt: number; previewId?: string };
+      if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+
+      const hostPage = await conn.rpc("bot/dispatch/options", {
+        schemaVersion: 1, ...topic, originRef: orig.originRef,
+      }) as DispatchOptionPage;
+      if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+      const hostOpt = hostPage.items.find(
+        (o): o is Extract<DispatchTargetOption, { kind: "host" | "workspace" }> => o.kind === "host" && o.optionId === prev.target.hostId,
+      );
+      if (!hostOpt) {
+        this.#patchSheet({
+          busy: false,
+          originRef: orig.originRef,
+          originRevision: orig.originRevision,
+          optionStep: "host",
+          options: hostPage.items,
+          optionsRevision: hostPage.revision,
+          optionsNextCursor: hostPage.nextCursor,
+          reselectingTarget: true,
+          error: "原目标电脑暂不可用，请重新选择目标电脑。",
+        });
+        return;
+      }
+      const wsPage = await conn.rpc("bot/dispatch/options", {
+        schemaVersion: 1, ...topic, originRef: orig.originRef, parentOptionId: hostOpt.optionId,
+      }) as DispatchOptionPage;
+      if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+      const wsOpt = wsPage.items.find(
+        (o): o is Extract<DispatchTargetOption, { kind: "host" | "workspace" }> =>
+          o.kind === "workspace" && (o.optionId === `${prev.target.hostId}::${prev.target.workspaceId}` || o.optionId === prev.target.workspaceId),
+      );
+      if (!wsOpt) {
+        this.#patchSheet({
+          busy: false,
+          originRef: orig.originRef,
+          originRevision: orig.originRevision,
+          optionStep: "workspace",
+          options: wsPage.items,
+          optionsRevision: wsPage.revision,
+          optionsNextCursor: wsPage.nextCursor,
+          reselectingTarget: true,
+          error: "原工作区不可用，请重新选择工作区。",
+        });
+        return;
+      }
+      const targetPage = await conn.rpc("bot/dispatch/options", {
+        schemaVersion: 1, ...topic, originRef: orig.originRef, parentOptionId: wsOpt.optionId,
+      }) as DispatchOptionPage;
+      if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+      const targets = targetPage.items.filter((o): o is Extract<DispatchTargetOption, { kind: "target" }> => o.kind === "target");
+      const matchedTarget = targets.find(t =>
+        t.mode === prev.target.mode
+        && t.route === prev.target.route
+        && (prev.target.mode === "create" || t.sessionId === prev.target.sessionId),
+      ) ?? targets.find(t => t.mode === prev.target.mode && (prev.target.mode === "create" || t.sessionId === prev.target.sessionId))
+        ?? targets.find(t => t.mode === "create")
+        ?? targets[0];
+      if (!matchedTarget) {
+        this.#patchSheet({ busy: false, error: "当前工作区无可派发目标，请检查电脑端 DSH 状态。" });
+        return;
+      }
+      const prepOp = makeOperationId();
+      if (owner) {
+        const ok = await this.#opts.requests.reserveDispatch({
+          scope: owner.scope, login: owner.login, ...topic, namespace: "prepare", operationId: prepOp, originRef: orig.originRef, createdAt: this.#now(),
+        });
+        if (!ok) throw new BotError("internal/error", "无法持久记录预览操作");
+      }
+      if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+      const prep = await conn.rpc("bot/dispatch/prepare", {
+        schemaVersion: 1, ...topic, operationId: prepOp, originRef: orig.originRef, originRevision: orig.originRevision,
+        targetRef: matchedTarget.targetRef, optionsRevision: matchedTarget.revision,
+      }) as { kind: "preview"; preview: DispatchPreview };
+      if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+      if (prep.kind === "preview") {
+        this.#applyPreview(prep.preview, orig.originRef, orig.originRevision);
+        const wanted = prev.choice;
+        const matchModel = wanted ? prep.preview.catalog.models.find(m => m.provider === wanted.provider && m.model === wanted.model) : undefined;
+        if (wanted && matchModel && (!prep.preview.choice || prep.preview.choice.provider !== wanted.provider || prep.preview.choice.model !== wanted.model)) {
+          await this.reviseModel(matchModel, wanted);
+        }
+      }
+    } catch (error) {
+      if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+      const formatted = this.#formatDispatchError(error, "重新核对配置失败");
+      this.#patchSheet({ busy: false, error: formatted.message, needsRefresh: formatted.needsRefresh, ...(formatted.expired ? { expired: true } : {}) });
+    }
+  }
+
   /** Open an already-created origin/preview returned by a `kind: "dispatch"` reply action. */
   async openFromActionResult(
     action: { readonly originRef: string; readonly originRevision: number; readonly previewId?: string },
     anchor?: DispatchAnchorState,
+    opts?: { readonly autoOpen?: boolean },
   ): Promise<void> {
     const scope = this.#captureScope();
     const gen = ++this.#loadGen;
+    const stayMinimized = Boolean(action.previewId && this.#minimizedPreviewId === action.previewId) || opts?.autoOpen === false;
+    const shouldOpen = !stayMinimized;
+    if (shouldOpen) this.#minimizedPreviewId = null;
     this.#patchSheet({
-      ...INITIAL_SHEET,
-      open: true,
+      ...(this.#sheet.preview?.previewId === action.previewId ? this.#sheet : INITIAL_SHEET),
+      open: shouldOpen,
       busy: true,
       originRef: action.originRef,
       originRevision: action.originRevision,
       instructionExpanded: this.#sheet.instructionExpanded,
       instructionScrollY: this.#sheet.instructionScrollY,
-      anchor,
+      anchor: anchor ?? this.#sheet.anchor,
     });
     try {
       const conn = this.#activeConn();
@@ -385,7 +581,7 @@ export class PrivateDispatchController {
         }) as { preview: DispatchPreview; expired?: true };
         if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
         this.#applyPreview(res.preview, action.originRef, action.originRevision);
-        if (res.expired) this.#patchSheet({ expired: true });
+        if (res.expired) this.#patchSheet({ expired: true, needsRefresh: true });
         return;
       }
       const owner = this.#opts.getOwnerKeys();
@@ -407,7 +603,8 @@ export class PrivateDispatchController {
       else this.#patchSheet({ busy: false, reselectingTarget: false, originRef: prep.originRef, originRevision: prep.originRevision, optionStep: "host", options: prep.page.items, optionsRevision: prep.page.revision, optionsNextCursor: prep.page.nextCursor });
     } catch (error) {
       if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
-      this.#patchSheet({ busy: false, error: error instanceof Error ? error.message : "打开派发核对失败" });
+      const formatted = this.#formatDispatchError(error, "打开派发核对失败");
+      this.#patchSheet({ busy: false, error: formatted.message, needsRefresh: formatted.needsRefresh, ...(formatted.expired ? { expired: true } : {}) });
     }
   }
 
@@ -441,7 +638,217 @@ export class PrivateDispatchController {
 
   cancelTargetReselect(): void {
     ++this.#loadGen;
-    this.#patchSheet({ busy: false, reselectingTarget: false, error: undefined });
+    this.#patchSheet({ busy: false, reselectingTarget: false, activePicker: null, fieldBusy: null, error: undefined });
+  }
+
+  closeFieldPicker(): void {
+    this.#patchSheet({ activePicker: null, fieldBusy: null });
+  }
+
+  /** Toggle an inline single-field selector inside the unified V2 DispatchSheet without resetting other fields. */
+  async openFieldPicker(field: DispatchInlinePicker): Promise<void> {
+    const preview = this.#sheet.preview;
+    if (!preview) return;
+    if (this.#sheet.activePicker === field) {
+      this.#patchSheet({ activePicker: null, fieldBusy: null });
+      return;
+    }
+    if (field === "model") {
+      this.#patchSheet({ activePicker: "model", fieldBusy: null, error: undefined });
+      return;
+    }
+    const scope = this.#captureScope();
+    const gen = ++this.#loadGen;
+    this.#patchSheet({ activePicker: field, fieldBusy: field, error: undefined });
+    try {
+      const conn = this.#activeConn();
+      const topic = this.#topic();
+      const parentOptionId =
+        field === "host" ? undefined
+        : field === "workspace" ? preview.target.hostId
+        : `${preview.target.hostId}::${preview.target.workspaceId}`;
+      const page = await conn.rpc("bot/dispatch/options", {
+        schemaVersion: 1,
+        ...topic,
+        previewId: preview.previewId,
+        ...(parentOptionId ? { parentOptionId } : {}),
+      }) as DispatchOptionPage;
+      if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+      if (field === "host") {
+        this.#patchSheet({ fieldBusy: null, hostOptions: page.items });
+      } else if (field === "workspace") {
+        this.#patchSheet({ fieldBusy: null, workspaceOptions: page.items });
+      } else {
+        this.#patchSheet({ fieldBusy: null, sessionOptions: page.items });
+      }
+    } catch (error) {
+      if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+      this.#patchSheet({
+        fieldBusy: null,
+        error: error instanceof Error ? error.message : "加载候选项失败",
+      });
+    }
+  }
+
+  async #reviseToTargetOption(
+    targetOption: Extract<DispatchTargetOption, { kind: "target" }>,
+    scope: ScopeToken,
+    gen: number,
+  ): Promise<void> {
+    const preview = this.#sheet.preview;
+    if (!preview) return;
+    const conn = this.#activeConn();
+    const topic = this.#topic();
+    const owner = this.#opts.getOwnerKeys();
+    const opId = makeOperationId();
+    if (owner) {
+      const ok = await this.#opts.requests.reserveDispatch({
+        scope: owner.scope, login: owner.login, ...topic, namespace: "revise", operationId: opId, previewId: preview.previewId, createdAt: this.#now(),
+      });
+      if (!ok) throw new BotError("internal/error", "无法持久记录目标变更");
+    }
+    if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+    const res = await conn.rpc("bot/dispatch/revise", {
+      schemaVersion: 1, ...topic, previewId: preview.previewId, operationId: opId,
+      expectedRevision: preview.revision, targetRef: targetOption.targetRef, optionsRevision: targetOption.revision,
+    }) as { preview: DispatchPreview };
+    if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+    this.#applyPreview(res.preview, this.#sheet.originRef, this.#sheet.originRevision);
+  }
+
+  /** Switch host in place, automatically matching the same-named workspace on the new host when present (T06). */
+  async switchHost(hostId: string): Promise<void> {
+    const preview = this.#sheet.preview;
+    if (!preview) return;
+    if (preview.target.hostId === hostId) {
+      this.#patchSheet({ activePicker: null, fieldBusy: null });
+      return;
+    }
+    const scope = this.#captureScope();
+    const gen = ++this.#loadGen;
+    this.#patchSheet({ busy: true, activePicker: null, fieldBusy: null, error: undefined, modelsError: undefined, secondCheckConfirmed: false });
+    try {
+      const conn = this.#activeConn();
+      const topic = this.#topic();
+      const wsPage = await conn.rpc("bot/dispatch/options", {
+        schemaVersion: 1, ...topic, previewId: preview.previewId, parentOptionId: hostId,
+      }) as DispatchOptionPage;
+      if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+      const workspaces = wsPage.items.filter((i): i is Extract<DispatchTargetOption, { kind: "host" | "workspace" }> => i.kind === "workspace");
+      const matched = workspaces.find(w => w.label.trim().toLowerCase() === preview.workspaceName.trim().toLowerCase())
+        ?? (workspaces.length === 1 ? workspaces[0] : undefined);
+      if (!matched) {
+        this.#patchSheet({
+          busy: false,
+          activePicker: "workspace",
+          workspaceOptions: workspaces,
+          error: workspaces.length ? "目标电脑没有同名工作区，请选择工作区" : "目标电脑暂无可用工作区",
+        });
+        return;
+      }
+      const targetPage = await conn.rpc("bot/dispatch/options", {
+        schemaVersion: 1, ...topic, previewId: preview.previewId, parentOptionId: matched.optionId,
+      }) as DispatchOptionPage;
+      if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+      const targets = targetPage.items.filter((i): i is Extract<DispatchTargetOption, { kind: "target" }> => i.kind === "target");
+      const preferred = targets.find(t => t.route === preview.target.route && t.mode === "create")
+        ?? targets.find(t => t.mode === "create")
+        ?? targets[0];
+      if (!preferred) throw new BotError("dsh/target-changed", "目标工作区暂无可用派发目标");
+      this.#patchSheet({ workspaceOptions: workspaces, sessionOptions: targets });
+      await this.#reviseToTargetOption(preferred, scope, gen);
+    } catch (error) {
+      if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+      this.#patchSheet({ busy: false, error: error instanceof Error ? error.message : "切换电脑失败" });
+    }
+  }
+
+  /** Switch workspace in place, cascading sessions and model catalog automatically (T07). */
+  async switchWorkspace(workspaceOptionId: string): Promise<void> {
+    const preview = this.#sheet.preview;
+    if (!preview) return;
+    if (workspaceOptionId === `${preview.target.hostId}::${preview.target.workspaceId}`) {
+      this.#patchSheet({ activePicker: null, fieldBusy: null });
+      return;
+    }
+    const scope = this.#captureScope();
+    const gen = ++this.#loadGen;
+    this.#patchSheet({ busy: true, activePicker: null, fieldBusy: null, error: undefined, modelsError: undefined, secondCheckConfirmed: false });
+    try {
+      const conn = this.#activeConn();
+      const topic = this.#topic();
+      const targetPage = await conn.rpc("bot/dispatch/options", {
+        schemaVersion: 1, ...topic, previewId: preview.previewId, parentOptionId: workspaceOptionId,
+      }) as DispatchOptionPage;
+      if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+      const targets = targetPage.items.filter((i): i is Extract<DispatchTargetOption, { kind: "target" }> => i.kind === "target");
+      const preferred = targets.find(t => t.route === preview.target.route && t.mode === "create")
+        ?? targets.find(t => t.mode === "create")
+        ?? targets[0];
+      if (!preferred) throw new BotError("dsh/target-changed", "该工作区暂无可用派发目标");
+      this.#patchSheet({ sessionOptions: targets });
+      await this.#reviseToTargetOption(preferred, scope, gen);
+    } catch (error) {
+      if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+      this.#patchSheet({ busy: false, error: error instanceof Error ? error.message : "切换工作区失败" });
+    }
+  }
+
+  /** Toggle between 新建会话 and 已有会话 in place (T08). */
+  async switchSessionMode(mode: "create" | "continue"): Promise<void> {
+    const preview = this.#sheet.preview;
+    if (!preview) return;
+    if (mode === "create" && preview.target.mode === "create") {
+      this.#patchSheet({ activePicker: null });
+      return;
+    }
+    const scope = this.#captureScope();
+    const gen = ++this.#loadGen;
+    this.#patchSheet({ busy: mode === "create", fieldBusy: mode === "continue" ? "session" : null, activePicker: mode === "continue" ? "session" : null, error: undefined });
+    try {
+      const conn = this.#activeConn();
+      const topic = this.#topic();
+      const targetPage = await conn.rpc("bot/dispatch/options", {
+        schemaVersion: 1, ...topic, previewId: preview.previewId,
+        parentOptionId: `${preview.target.hostId}::${preview.target.workspaceId}`,
+      }) as DispatchOptionPage;
+      if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+      const targets = targetPage.items.filter((i): i is Extract<DispatchTargetOption, { kind: "target" }> => i.kind === "target");
+      if (mode === "create") {
+        const createTarget = targets.find(t => t.route === preview.target.route && t.mode === "create")
+          ?? targets.find(t => t.mode === "create");
+        if (!createTarget) throw new BotError("dsh/target-changed", "当前工作区不支持新建会话");
+        this.#patchSheet({ sessionOptions: targets });
+        await this.#reviseToTargetOption(createTarget, scope, gen);
+      } else {
+        const existing = targets.filter(t => t.route === preview.target.route && t.mode === "continue");
+        const fallbackExisting = existing.length ? existing : targets.filter(t => t.mode === "continue");
+        this.#patchSheet({
+          busy: false,
+          fieldBusy: null,
+          activePicker: "session",
+          sessionOptions: fallbackExisting,
+          error: fallbackExisting.length ? undefined : "当前工作区暂无可续发的已有会话",
+        });
+      }
+    } catch (error) {
+      if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+      this.#patchSheet({ busy: false, fieldBusy: null, error: error instanceof Error ? error.message : "读取会话选项失败" });
+    }
+  }
+
+  /** Select a specific existing session option in place (T08). */
+  async switchSession(option: Extract<DispatchTargetOption, { kind: "target" }>): Promise<void> {
+    if (!this.#sheet.preview) return;
+    const scope = this.#captureScope();
+    const gen = ++this.#loadGen;
+    this.#patchSheet({ busy: true, activePicker: null, fieldBusy: null, error: undefined, modelsError: undefined, secondCheckConfirmed: false });
+    try {
+      await this.#reviseToTargetOption(option, scope, gen);
+    } catch (error) {
+      if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+      this.#patchSheet({ busy: false, error: error instanceof Error ? error.message : "切换会话失败" });
+    }
   }
 
   /** Step host -> workspace -> target while clearing downstream stale selections immediately. */
@@ -694,21 +1101,30 @@ export class PrivateDispatchController {
         if (nextCursor === undefined) delete (mergedCatalog as { nextCursor?: string }).nextCursor;
         nextPreview = { ...res.preview, catalog: mergedCatalog };
       }
-      this.#applyPreview(nextPreview, this.#sheet.originRef, this.#sheet.originRevision);
+      this.#applyPreview(nextPreview, this.#sheet.originRef, this.#sheet.originRevision, { keepModelPicker: true });
     } catch (error) {
       if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
       this.#patchSheet({ busy: false, error: error instanceof Error ? error.message : "更新模型配置失败" });
     }
   }
 
-  #applyPreview(preview: DispatchPreview, originRef?: string, originRevision?: number): void {
+  #applyPreview(
+    preview: DispatchPreview,
+    originRef?: string,
+    originRevision?: number,
+    opts?: { readonly keepModelPicker?: boolean },
+  ): void {
     const expired = preview.expiresAt <= this.#now();
     const effortInvalid = preview.reasonCode === "effort_invalid";
     this.#patchSheet({
       busy: false,
       reselectingTarget: false,
+      activePicker: opts?.keepModelPicker && this.#sheet.activePicker === "model" ? "model" : null,
+      fieldBusy: null,
       modelsBusy: false,
       modelsError: undefined,
+      error: undefined,
+      needsRefresh: expired,
       preview,
       originRef: originRef ?? preview.originRef,
       originRevision,
@@ -754,7 +1170,6 @@ export class PrivateDispatchController {
       }) as { task: DispatchWireTask };
       if (!this.#sameScope(scope) || gen !== this.#loadGen) return null;
       this.#tasks.set(res.task.attemptId, res.task);
-      this.#expanded.add(res.task.attemptId);
       const anchor = this.#sheet.anchor;
       this.#sheet = { ...INITIAL_SHEET };
       this.#emit();
@@ -762,9 +1177,12 @@ export class PrivateDispatchController {
       return res.task;
     } catch (error) {
       if (!this.#sameScope(scope) || gen !== this.#loadGen) return null;
+      const formatted = this.#formatDispatchError(error, "派发确认失败，请查证原单后再操作");
       this.#patchSheet({
         confirming: false,
-        error: error instanceof Error ? error.message : "派发确认失败，请查证原单后再操作",
+        error: formatted.message,
+        needsRefresh: formatted.needsRefresh,
+        ...(formatted.expired ? { expired: true } : {}),
       });
       return null;
     } finally {
@@ -772,11 +1190,12 @@ export class PrivateDispatchController {
     }
   }
 
-  /** Cancel/back/swipe/backdrop dismissal: cancels un-claimed preview and restores original anchor & draft. */
+  /** Explicit cancel: cancels un-claimed preview on server and removes the inline pending card. */
   async dismiss(): Promise<void> {
     const scope = this.#captureScope();
     const { preview, originRef, originRevision, anchor } = this.#sheet;
     ++this.#loadGen;
+    this.#minimizedPreviewId = null;
     this.#sheet = { ...INITIAL_SHEET, instructionExpanded: this.#sheet.instructionExpanded, instructionScrollY: this.#sheet.instructionScrollY };
     this.#emit();
     anchor?.onRestore?.();
@@ -805,8 +1224,11 @@ export class PrivateDispatchController {
     } catch { /* Server expiry/already_claimed settles safely without re-opening or losing anchor. */ }
   }
 
-  async inspectTask(dispatchId: string, attemptId: string): Promise<DispatchWireTask | null> {
+  async inspectTask(dispatchId: string, attemptId: string, options?: { silent?: boolean }): Promise<DispatchWireTask | null> {
+    if (this.#inspectingIds.has(attemptId)) return this.#tasks.get(attemptId) ?? null;
     const scope = this.#captureScope();
+    this.#inspectingIds.add(attemptId);
+    if (!options?.silent) this.#emit();
     try {
       const conn = this.#activeConn();
       const topic = this.#topic();
@@ -816,14 +1238,18 @@ export class PrivateDispatchController {
       if (!prev || res.task.revision > prev.revision) {
         if (prev && res.task.revision > prev.revision) this.#clearAttemptCalls(attemptId);
         this.#tasks.set(attemptId, res.task);
-        this.#emit();
       } else if (res.task.revision === prev.revision) {
         this.#tasks.set(attemptId, res.task);
-        this.#emit();
       }
       return res.task;
-    } catch {
+    } catch (error) {
+      if (!options?.silent && this.#sameScope(scope)) {
+        this.#opts.onError?.(this.#formatDispatchError(error, "刷新任务状态失败，请稍后重试").message);
+      }
       return null;
+    } finally {
+      this.#inspectingIds.delete(attemptId);
+      if (this.#sameScope(scope)) this.#emit();
     }
   }
 
@@ -889,24 +1315,50 @@ export class PrivateDispatchController {
 
   async resolveFile(dispatchId: string, attemptId: string, fileRef: string): Promise<void> {
     const scope = this.#captureScope();
-    const conn = this.#activeConn();
-    const topic = this.#topic();
-    const res = await conn.rpc("bot/private/resolve", {
-      schemaVersion: 1, ...topic, kind: "file", ref: fileRef, dispatchId, attemptId,
-    }) as DispatchResolveResult;
-    if (!this.#sameScope(scope)) return;
-    if (res.kind === "file") this.#opts.onOpenFile?.(res);
+    try {
+      const conn = this.#activeConn();
+      const topic = this.#topic();
+      const res = await conn.rpc("bot/private/resolve", {
+        schemaVersion: 1, ...topic, kind: "file", ref: fileRef, dispatchId, attemptId,
+      }) as DispatchResolveResult;
+      if (!this.#sameScope(scope)) return;
+      if (res.kind === "file") {
+        if (!this.#opts.onOpenFile) this.#opts.onError?.("当前入口不支持读取交付文件");
+        else this.#opts.onOpenFile(res);
+      }
+    } catch (error) {
+      if (!this.#sameScope(scope)) return;
+      this.#opts.onError?.(this.#formatDispatchError(error, "无法读取交付文件，请稍后重试").message);
+    }
   }
 
   async resolveWorkbench(attemptId: string, workbenchRef: string): Promise<void> {
+    if (this.#resolvingWorkbenchId === attemptId) return;
     const scope = this.#captureScope();
-    const conn = this.#activeConn();
-    const topic = this.#topic();
-    const res = await conn.rpc("bot/private/resolve", {
-      schemaVersion: 1, ...topic, kind: "workbench", ref: workbenchRef, attemptId,
-    }) as DispatchResolveResult;
-    if (!this.#sameScope(scope)) return;
-    if (res.kind === "workbench") this.#opts.onOpenWorkbench?.(res);
+    this.#resolvingWorkbenchId = attemptId;
+    this.#emit();
+    try {
+      const conn = this.#activeConn();
+      const topic = this.#topic();
+      const res = await conn.rpc("bot/private/resolve", {
+        schemaVersion: 1, ...topic, kind: "workbench", ref: workbenchRef, attemptId,
+      }) as DispatchResolveResult;
+      if (!this.#sameScope(scope)) return;
+      if (res.kind === "workbench") {
+        if (!this.#opts.onOpenWorkbench) this.#opts.onError?.("当前入口不支持打开工作台会话");
+        else this.#opts.onOpenWorkbench(res);
+      } else {
+        this.#opts.onError?.("未找到可打开的工作台会话");
+      }
+    } catch (error) {
+      if (!this.#sameScope(scope)) return;
+      this.#opts.onError?.(this.#formatDispatchError(error, "无法打开工作台会话，请检查电脑连接和授权").message);
+    } finally {
+      if (this.#resolvingWorkbenchId === attemptId) {
+        this.#resolvingWorkbenchId = null;
+        if (this.#sameScope(scope)) this.#emit();
+      }
+    }
   }
 
   async reconcilePending(): Promise<void> {
@@ -936,6 +1388,20 @@ export class PrivateDispatchController {
           }
         }
       } catch { /* Keep journal entry until authoritatively resolved. */ }
+    }
+    // T13: If a preview exists (open OR minimized to inline card) across disconnect/reconnect,
+    // re-fetch its live server state without auto-confirming or losing the user's expanded instruction.
+    if (this.#sheet.preview) {
+      const trackedPreviewId = this.#sheet.preview.previewId;
+      try {
+        const refreshed = await conn.rpc("bot/dispatch/preview", {
+          schemaVersion: 1, ...topic, previewId: trackedPreviewId,
+        }) as { preview: DispatchPreview; expired?: true };
+        if (this.#sameScope(scope) && this.#sheet.preview?.previewId === trackedPreviewId) {
+          this.#applyPreview(refreshed.preview, this.#sheet.originRef, this.#sheet.originRevision);
+          if (refreshed.expired) this.#patchSheet({ expired: true, needsRefresh: true });
+        }
+      } catch { /* Keep current sheet state; user can cancel or refresh safely. */ }
     }
   }
 

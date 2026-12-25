@@ -433,6 +433,16 @@ export interface BotDispatchTaskChanged {
   readonly revision: number;
 }
 
+export interface BotDispatchPreviewChanged {
+  readonly schemaVersion: 1;
+  readonly t: "bot/private/changed";
+  readonly threadId: string;
+  readonly kind: "preview";
+  readonly id: string;
+  readonly revision: number;
+  readonly originRef: string;
+}
+
 // ---------------------------------------------------------------------------
 // Gateway / Bridge paired lease & RPC contracts (`dispatch/config-v1`)
 // ---------------------------------------------------------------------------
@@ -559,6 +569,8 @@ const hostId = (x: unknown): x is string => typeof x === "string" && /^h_[a-f0-9
 const accountId = (x: unknown): x is string => typeof x === "string" && x.startsWith("acc_") && isPlatformBase64url(x.slice(4), 16);
 const sendReqId = (x: unknown): x is string => typeof x === "string" && /^bot_[a-f0-9]{32}$/u.test(x);
 const idToken = (x: unknown): x is string => typeof x === "string" && /^[A-Za-z0-9._:@+-]{1,256}$/u.test(x);
+const modelIdToken = (x: unknown): x is string =>
+  typeof x === "string" && /^[A-Za-z0-9._:@+/-]{1,256}$/u.test(x) && !x.includes("..");
 const shortId = (x: unknown): x is string => typeof x === "string" && /^[A-Za-z0-9._:-]{1,128}$/u.test(x);
 const actionMessageId = (x: unknown) => shortId(x) && !/^(turn|user):/.test(x);
 const threadId = (x: unknown) => isBotThreadId(x) && x.trim() === x && !x.startsWith("group:") && !isBotCoordTopicId(x);
@@ -578,7 +590,7 @@ const version = { schemaVersion: (x: unknown) => x === 1 };
 
 export function checkDispatchModelChoice(x: unknown): x is DispatchModelChoice {
   if (!rec(x)) return false;
-  const base = { provider: idToken, model: idToken };
+  const base = { provider: modelIdToken, model: modelIdToken };
   switch (x.effortMode) {
     case "explicit":
       return platformExact(x, { ...base, effortMode: oneOf("explicit"), reasoningEffort: idToken });
@@ -631,8 +643,8 @@ const humanSourceCheck: Check = x => rec(x) && platformExact(x, {
 });
 
 const modelOptionCheck: Check = x => rec(x) && platformExact(x, {
-  provider: idToken,
-  model: idToken,
+  provider: modelIdToken,
+  model: modelIdToken,
   name: noControl(128),
   efforts: v => Array.isArray(v) && v.length <= 32 && v.every(idToken) && new Set(v).size === v.length,
   ...opt(x, "defaultEffort", idToken),
@@ -660,8 +672,8 @@ const catalogCheck: Check = x => rec(x) && platformExact(x, {
 });
 
 const modelPickCheck: Check = x => rec(x) && platformExact(x, {
-  provider: idToken,
-  model: idToken,
+  provider: modelIdToken,
+  model: modelIdToken,
   ...opt(x, "choice", c => checkDispatchModelChoice(c) && c.provider === x.provider && c.model === x.model),
 });
 
@@ -679,7 +691,7 @@ const previewCheck: Check = x => {
     instruction: instructionText,
     instructionDigest: digest,
     catalog: catalogCheck,
-    ...opt(x, "pick", p => platformExact(p, { provider: idToken, model: idToken })),
+    ...opt(x, "pick", p => platformExact(p, { provider: modelIdToken, model: modelIdToken })),
     ...opt(x, "choice", checkDispatchModelChoice),
     scope: oneOf("session"),
     revision: positive,
@@ -860,6 +872,18 @@ export function isBotDispatchTaskChanged(value: unknown): value is BotDispatchTa
     kind: oneOf("task"),
     id: shortId,
     revision: positive,
+  });
+}
+
+export function isBotDispatchPreviewChanged(value: unknown): value is BotDispatchPreviewChanged {
+  return rec(value) && platformExact(value, {
+    ...version,
+    t: oneOf("bot/private/changed"),
+    threadId,
+    kind: oneOf("preview"),
+    id: shortId,
+    revision: positive,
+    originRef: shortId,
   });
 }
 

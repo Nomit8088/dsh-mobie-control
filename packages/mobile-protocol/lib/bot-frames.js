@@ -23,7 +23,7 @@ import { isPlatformBase64url, platformExact, platformInteger } from "./platform.
 import { b64urlDecode, base64Decode, utf8 } from "./util.js";
 import { BOT_CAP_ROUTE_OPTIONS, BOT_ROUTE_RPC_METHODS, isBotRouteRpcMethod, parseBotRouteRpcArgs } from "./bot-route.js";
 import { BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_PRIVATE_RPC_METHODS, isBotPrivateChanged, BOT_CAP_REPLY_ACTIONS, isBotPrivateMethod, parseBotPrivateRpcArgs } from "./bot-private.js";
-import { BOT_CAP_DISPATCH_CONFIG, BOT_DISPATCH_CONFIG_RPC_METHODS, isBotDispatchConfigMethod, isBotDispatchLookupArgs, isBotDispatchTaskChanged, parseBotDispatchConfigRpcArgs, parseBotDispatchLookupArgs, } from "./bot-dispatch-config.js";
+import { BOT_CAP_DISPATCH_CONFIG, BOT_DISPATCH_CONFIG_RPC_METHODS, isBotDispatchConfigMethod, isBotDispatchLookupArgs, isBotDispatchPreviewChanged, isBotDispatchTaskChanged, parseBotDispatchConfigRpcArgs, parseBotDispatchLookupArgs, } from "./bot-dispatch-config.js";
 import { BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH, BOT_COORD_RPC_METHODS, isBotCoordChanged, isBotCoordMethod, parseBotCoordRpcArgs } from "./bot-coord.js";
 import { BOT_CAP_SPACES, BOT_SPACE_RPC_METHODS, isBotSpaceId, isBotSpaceRpcMethod, isBotTurnSpaceRoute, parseBotSpaceRpcArgs } from "./bot-spaces.js";
 import { BOT_CAP_KNOWLEDGE, BOT_KNOWLEDGE_RPC_METHODS, isBotKnowledgeRpcMethod, parseBotKnowledgeRpcArgs } from "./bot-knowledge.js";
@@ -1273,7 +1273,7 @@ export function parseBotServerFrame(rawText, maxBytes = BOT_DEFAULT_LIMITS.maxFr
     }
     switch (snap.t) {
         case "bot/private/changed":
-            if (!isBotPrivateChanged(snap) && !isBotDispatchTaskChanged(snap))
+            if (!isBotPrivateChanged(snap) && !isBotDispatchTaskChanged(snap) && !isBotDispatchPreviewChanged(snap))
                 throw new BotError("protocol/bad-frame");
             return snap;
         case "bot/coord/changed":

@@ -109,7 +109,9 @@ test('release:app publishes the prepared APK with the independent key', async t 
       return;
     }
     if (req.url === '/api/v1/releases/app/publish') {
-      const input = JSON.parse(body.toString('utf8'));
+      const raw = body.toString('utf8');
+      const input = JSON.parse(raw);
+      assert.equal(raw, JSON.stringify({ operationId: input.operationId, releaseId: input.releaseId }));
       assert.equal(input.releaseId, 'release_fixture');
       assert.match(input.operationId, /^op_[A-Za-z0-9_-]{22}$/);
       json(res, { operationId: input.operationId, releaseId: input.releaseId, action: 'publish', phase: 'reconciled' });

@@ -951,7 +951,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
           if (acceptsCoordChanges) options.onPush(frame);
           return;
         case "bot/private/changed":
-          if (frame.kind === "task" ? acceptsDispatchConfig : frame.kind === "action" ? acceptsActions : frame.kind === "operation" ? acceptsPrivateRecords : acceptsPrivateApproval) options.onPush(frame);
+          if (frame.kind === "task" || frame.kind === "preview" ? acceptsDispatchConfig : frame.kind === "action" ? acceptsActions : frame.kind === "operation" ? acceptsPrivateRecords : acceptsPrivateApproval) options.onPush(frame);
           return;
         case "bot/turn/started":
         case "bot/turn/delta":

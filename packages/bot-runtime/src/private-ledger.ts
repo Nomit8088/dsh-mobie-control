@@ -41,6 +41,10 @@ function stepLabel(tool: string) {
   if (tool === "bot_read_public_url") return "读取公开网页";
   if (tool.startsWith("bot_gitlab_")) return tool.endsWith("_write") ? "更新 GitLab" : "查询 GitLab";
   if (tool.startsWith("bot_schedule_")) return "处理定时任务";
+  if (tool === "bot_dsh_read") return "查询电脑与工作区";
+  if (tool === "bot_dsh_dispatch") return "准备电脑任务配置";
+  if (tool === "bot_dsh_stop") return "停止电脑任务";
+  if (tool === "bot_dsh_personal") return "查询个人队列";
   if (tool.startsWith("bot_dsh_")) return "处理电脑任务";
   if (tool.startsWith("bot_computer_")) return "操作电脑";
   if (tool.startsWith("bot_obsidian_")) return "处理笔记";

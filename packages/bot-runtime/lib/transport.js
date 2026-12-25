@@ -4,6 +4,7 @@ import { replyReadLabels } from "./reply-action-read.js";
 import { CoordService } from "./coord-service.js";
 import { PrivateService, privateApprovalEnabled, privateRecordsEnabled, replyActionsEnabled } from "./private-service.js";
 import { DispatchConfigService, dispatchConfigEnabled } from "./dispatch-config-service.js";
+import { dispatchOwnerKey } from "./dispatch-config-ledger.js";
 import { BOT_CAP_DISPATCH_CONFIG, BOT_DISPATCH_LOOKUP_NAMESPACES, isBotDispatchConfigMethod, parseBotDispatchLookupArgs, parseDispatchRecordsTasks, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_CAP_ROUTE_OPTIONS, isBotRouteRpcMethod, parseBotRouteRpcArgs, BOT_CAP_COORD_PLAN, BOT_COORD_TOPICS_CHANGED, BOT_COORD_TOPICS_RESET, BOT_THREAD_MAX_PER_BOT, isBotCoordMethod, isBotCoordTopicId, parseBotCoordRpcArgs, BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_FILES, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASK_BIND_REFUSAL, BOT_CAP_TASK_ANCHORS, BOT_CAP_TASK_COMMAND_READ, BOT_CAP_TASKS_EXECUTE, isTaskExecuteRpcMethod, isTaskFileRpcMethod, isTaskQueueRpcMethod, isTaskRpcMethod, isTaskViewRpcMethod, parseBotTaskPendingResponse, } from "@dsh-mobile/protocol";
 import { randomBytes } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
@@ -92,6 +93,7 @@ export class BotWssServer {
     #coord;
     #dispatchConfig;
     #privateService;
+    #restoredPreviews = new WeakMap();
     #sandbox;
     #groups;
     #maxFrameBytes;
@@ -473,6 +475,26 @@ export class BotWssServer {
                 kind: "task",
                 id: intent.attemptId,
                 revision: intent.revision,
+            });
+        }
+    }
+    broadcastDispatchPreview(notice) {
+        for (const conn of this.#connections) {
+            const s = conn.session;
+            if (conn.closed || !s || !dispatchConfigEnabled(s))
+                continue;
+            if (!this.#admission.checkRuntimeAccess(s).allowed)
+                continue;
+            if (dispatchOwnerKey({ nodeId: s.nodeId, accountId: s.accountId, botId: s.botId }) !== notice.ownerKey)
+                continue;
+            this.sendFrame(conn, {
+                t: "bot/private/changed",
+                schemaVersion: 1,
+                threadId: notice.threadId,
+                kind: "preview",
+                id: notice.previewId,
+                revision: notice.originRevision,
+                originRef: notice.originRef,
             });
         }
     }
@@ -1850,6 +1872,32 @@ export class BotWssServer {
                 if (Buffer.byteLength(encodeBotFrame(response)) > this.#maxFrameBytes)
                     throw new BotError("transport/frame-too-large");
                 this.sendFrame(conn, response);
+                if (frame.method === "bot/private/records" && this.#dispatchConfig && dispatchConfigEnabled(session) && !conn.closed) {
+                    const spaceId = "spaceId" in frame.args && typeof frame.args.spaceId === "string" ? frame.args.spaceId : undefined;
+                    const contextId = "contextId" in frame.args && typeof frame.args.contextId === "string" ? frame.args.contextId : undefined;
+                    const pending = this.#dispatchConfig.latestPendingPreview(session, {
+                        threadId, ...(spaceId ? { spaceId } : {}), ...(contextId ? { contextId } : {}),
+                    });
+                    if (pending) {
+                        let sent = this.#restoredPreviews.get(conn);
+                        if (!sent) {
+                            sent = new Set();
+                            this.#restoredPreviews.set(conn, sent);
+                        }
+                        if (!sent.has(pending.previewId)) {
+                            sent.add(pending.previewId);
+                            this.sendFrame(conn, {
+                                t: "bot/private/changed",
+                                schemaVersion: 1,
+                                threadId,
+                                kind: "preview",
+                                id: pending.previewId,
+                                originRef: pending.originRef,
+                                revision: pending.originRevision,
+                            });
+                        }
+                    }
+                }
                 return;
             }
             if (isBotCoordMethod(frame.method)) {
@@ -2978,6 +3026,10 @@ export class BotWssServer {
             ...(personalText !== undefined ? this.#coord?.hooks(conn, session, threadId, turnId, assertAccess, personalText) : {}),
             scope: threadId === session.scope.threadId ? session.scope : { ...session.scope, threadId },
             ...(!dedicated && session.context.routeOptions && !args.attachments?.length ? { routeChoice } : {}),
+            ...(this.#dispatchConfig && dispatchConfigEnabled(session) ? {
+                presentDispatchSheet: async (choice) => this.#dispatchConfig.presentVerified(session, { threadId }, turnId, `user:${turnId}`, choice, controller.signal),
+                pendingDispatchContext: this.#dispatchConfig.pendingContextSummary(session, { threadId }),
+            } : {}),
             ...(privateRecordsEnabled(session) ? { privateRecords: true } : {}),
             ...(replyActionsEnabled(session) ? { replyActions: true } : {}),
             ...(read ? { replyAction: read.action, appConnectorActor: appConnectorAccessForSession(this.#admission, session) } : {}),

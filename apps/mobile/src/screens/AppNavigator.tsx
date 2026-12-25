@@ -960,13 +960,14 @@ export function AppNavigator() {
     const attempt = { routes: routesBefore };
     receiptOpen.current = attempt;
     const isCurrent = () => receiptOpen.current === attempt && currentBot()
-      && platformOverlay?.getApprovedRegistration() === registered && platformOverlay.getReadyRegistrationId() === registrationId;
+      && platformOverlay?.getApprovedRegistration()?.registrationId === registered?.registrationId
+      && platformOverlay?.getReadyRegistrationId() === registrationId;
     void openBotDshReceipt(business, receipt, registrationId, isCurrent, options).then(result => {
       if (result === "opened" && isCurrent()) {
         setNewSession(null);
         replaceRecovery(null);
         store.setState({ routes: [{ name: "home" }] });
-      } else if (result === "unavailable" && isCurrent()) {
+      } else if ((result === "unavailable" || result === "stale") && currentBot()) {
         Alert.alert("无法打开工作台会话", "请在电脑管理中检查该电脑的连接和会话访问权限。", [
           { text: "关闭", style: "cancel" },
           { text: "电脑管理", onPress: () => { if (currentBot()) store.getState().navigate({ name: "computers" }); } },

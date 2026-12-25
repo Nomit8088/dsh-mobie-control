@@ -437,6 +437,15 @@ export interface BotDispatchTaskChanged {
     readonly id: string;
     readonly revision: number;
 }
+export interface BotDispatchPreviewChanged {
+    readonly schemaVersion: 1;
+    readonly t: "bot/private/changed";
+    readonly threadId: string;
+    readonly kind: "preview";
+    readonly id: string;
+    readonly revision: number;
+    readonly originRef: string;
+}
 export interface BotDshConfigLeaseRequest {
     readonly schemaVersion: 1;
     readonly accountId: string;
@@ -545,6 +554,7 @@ export declare function isBotDispatchLookupArgs(raw: unknown): boolean;
 export declare function parseBotDispatchLookupArgs(raw: unknown): BotDispatchLookupArgs | null;
 export declare function parseBotDispatchLookupResult(raw: unknown): BotDispatchLookupResult | null;
 export declare function isBotDispatchTaskChanged(value: unknown): value is BotDispatchTaskChanged;
+export declare function isBotDispatchPreviewChanged(value: unknown): value is BotDispatchPreviewChanged;
 export declare function parseBotDispatchConfigRpcArgs<M extends BotDispatchConfigMethod>(method: M, raw: unknown): BotDispatchConfigRpcArgsMap[M] | null;
 export declare function parseBotDispatchConfigResult<M extends BotDispatchConfigMethod>(method: M, raw: unknown): BotDispatchConfigResults[M] | null;
 /** Validate `bot/private/records` when `dispatchConfig` is negotiated (permits non-empty `tasks`). */

@@ -62,3 +62,52 @@ export function restoredAttachment(ref: BotAttachmentRef): PrivateAttachment {
 export function failedAttachment({ draft }: PrivateAttachment): PrivateAttachment {
   return { draft: { ...draft, attachmentId: undefined }, upload: { localId: draft.localId, status: "failed", progress: 0 } };
 }
+
+export interface ParsedInlineAttachment {
+  readonly attachmentId: string;
+  readonly fileName: string;
+  readonly mimeType: string;
+  readonly bytes: number;
+  readonly isImage: boolean;
+}
+
+const INLINE_ATTACHMENT_LINE_RE = /^\[Attachment:\s*(.+?)\s+\(([^,()]+),\s*(\d+)\s+bytes,\s*id=([^)\s]+)\)\]$/u;
+
+/**
+ * Strip internal `[Attachment: name (mime, N bytes, id=att_...)]` lines appended
+ * for model context in persisted history, returning clean prose plus structured metadata
+ * so chat bubbles render proper attachment pills instead of raw protocol tags (T19).
+ */
+export function extractInlineAttachmentMarkers(text: string): {
+  readonly cleanText: string;
+  readonly inlineAttachments: readonly ParsedInlineAttachment[];
+} {
+  if (!text.includes("[Attachment:")) {
+    return { cleanText: text, inlineAttachments: [] };
+  }
+  const kept: string[] = [];
+  const inlineAttachments: ParsedInlineAttachment[] = [];
+  for (const line of text.split("\n")) {
+    const match = INLINE_ATTACHMENT_LINE_RE.exec(line.trim());
+    if (match) {
+      const fileName = match[1]!.trim();
+      const mimeType = match[2]!.trim();
+      const bytes = Number.parseInt(match[3]!, 10);
+      const attachmentId = match[4]!.trim();
+      inlineAttachments.push({
+        attachmentId,
+        fileName,
+        mimeType,
+        bytes: Number.isFinite(bytes) ? bytes : 0,
+        isImage: isBotChatImageMimeType(mimeType),
+      });
+    } else {
+      kept.push(line);
+    }
+  }
+  if (!inlineAttachments.length) {
+    return { cleanText: text, inlineAttachments: [] };
+  }
+  const cleanText = kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  return { cleanText, inlineAttachments };
+}

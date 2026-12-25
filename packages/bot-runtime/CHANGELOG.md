@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- 修复 Cetus Bot 专属会话 V2 自然语言派发 DSH 任务体验偏差（CET-055 / CET-054 / CET-056 / CET-060）：
+  - **路由与工具装配**：开启 `dispatchConfig` 时不再向模型挂载遗留 `bot_dsh_personal` 写/查工具，避免普通 DSH 派发被误路由到个人队列并将单能力失败夸大为整机失权；`turn-intent` 与 `action-tools` 支持多句追问及省略主语的自然语言派发意图识别（如「在 Mac 上派发」「那你再派发一个」），同时在「先讨论一下，不要执行 / 暂不派发」等明确拒绝场景继续阻断写工具。
+  - **禁止绕过派发确认**：`bot_computer_exec` 增加 L0 阻断规则 `dsh-cli-bypass`，硬性禁止通过 `dsh` CLI / `dsh headless` 绕过正式 DSH Bridge 派发审批，同时保留普通 Mac 终端命令控制能力；`action-tools` 静态回退循环严格隔离 DSH 派发回合与 `bot_computer_*`。
+  - **真实模型目录与智能推荐**：`bot_dsh_read` 新增只读 `get_model_catalog` 动作直读目标宿主 `dispatch/config-v1` 模型与思考强度目录（不唤醒冷会话、不虚构认证保证）；`DispatchConfigService` 支持按任务推荐模型与强度、默认模型不可用时降级推荐可用候选（`default_fallback`）、强度不兼容时保持 `ready: false`（`effort_invalid`）、保存多轮待确认上下文（`pendingDispatchContext`），并在同目标已有在途/未知结果任务时返回 `existing_task` 避免盲目重复派发。
+  - **自动弹卡与步骤反馈**：`bot_dsh_dispatch` 同时兼容 `hostId` 与 `targetRef` 及含附件回合，成功生成预览后返回干净的非错误结构并推送 `bot/private/changed(kind:"preview")`；步骤文案改为可读中文（「查询电脑与工作区」「准备电脑任务配置」等）。新增自然语言端到端回归测试 `packages/bot-runtime/test/nl-dispatch-e2e.test.mjs`。已重建 `lib/`；未覆盖或重启运行中的 `cetus-bot-runtime` 容器。
+
+- 握手被 Bridge 以 `permission/denied` 等明确错误拒绝时，不再改写成 `DSH dispatch is unavailable`。派发前配置开启时，模型请求新建或续发会打开已填好电脑、工作区和会话的确认卡，确认前不建会话。
+
 - 修复 CET-063 模型流式错误被吞没与失败回合退出重进丢失：`mastra-engine` 遇到 `error`/`tripwire` 流事件时复用 `describeGroupModelFailure` 做脱敏分类（`tripwire`、`http:400/401/403/404/408/422/429/5xx`、`timeout`、`network:*`），写入不包含提示词/密钥/响应体的 `bot-model-run` 结构化警告并返回可定位中文错误；`ledger` 新增 `failed_turn_messages`（外键级联随 `turn_intents` 清理，清题/删题同步删除），在不污染 `mastra_messages` 上下文的前提下将其并入 `listHistory`（覆盖新建空白会话的首轮失败、游标分页及旧 offset 分页）。已重建 `lib/`；待重建/部署容器镜像并完成真机验收。
 
 - 私聊记录、人工审批、回复快捷操作、独立 GitLab 保存及派发前配置默认开启；`privateChat.accountIds` 省略时面向已有授权账号，显式空名单或对应 `false` 可关闭。`dshDispatch.enabled`、`personalQueue` 同样默认开启，账号、电脑和单 Bot 授权仍单独生效。强制派发策略下列工作区、会话、待审批及只读观察改用配对租约；关闭配置时不得回退旧版写入口。新增节点对配对读取与后台队列身份边界的回归。

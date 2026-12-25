@@ -58,6 +58,7 @@ function loadComponent(relPath, extraModules = {}) {
   const rn = {
     View: props => React.createElement("View", props, props.children),
     Text: props => React.createElement("Text", props, props.children),
+    useWindowDimensions: () => ({ width: 390, height: 844, scale: 2, fontScale: 1 }),
     ScrollView: React.forwardRef((props, _ref) => React.createElement("ScrollView", props, props.children)),
     Pressable: props => React.createElement("Pressable", props, props.children),
   };
@@ -66,8 +67,24 @@ function loadComponent(relPath, extraModules = {}) {
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: React.Fragment },
     "react-native": rn,
     "./tokens.ts": {
-      useCodexColors: () => ({ text: "#111", textSecondary: "#666", border: "#ddd", accent: "#06c", danger: "#c00", warn: "#c60" }),
+      useCodexColors: () => ({
+        text: "#111", textSecondary: "#666", border: "#ddd", borderStrong: "#ccc", accent: "#06c", danger: "#c00", warn: "#c60",
+        bgSheet: "#fff", bgRow: "#f4f5fa", bgElevated: "#f7f7f8", accentSoft: "#eef0ff", accentInk: "#fff",
+        replyActionInk: "#4856be", v2Soft: "#f4f5fa", v2Tint: "#eef0ff", v2Sand: "#fff3de", v2Action: "#505ec6", v2ActionInk: "#fff", v2Green: "#127960", v2Amber: "#9a540b",
+      }),
       useCodexFonts: () => ({ body: 15, small: 13, tiny: 11 }),
+    },
+    "./icons.tsx": {
+      AlertCircleIcon: props => React.createElement("Icon", { name: "alert", ...props }),
+      CheckIcon: props => React.createElement("Icon", { name: "check", ...props }),
+      ChevronDownIcon: props => React.createElement("Icon", { name: "chevron-down", ...props }),
+      ChevronRightIcon: props => React.createElement("Icon", { name: "chevron-right", ...props }),
+      ClockIcon: props => React.createElement("Icon", { name: "clock", ...props }),
+      FileIcon: props => React.createElement("Icon", { name: "file", ...props }),
+      FolderIcon: props => React.createElement("Icon", { name: "folder", ...props }),
+      LaptopIcon: props => React.createElement("Icon", { name: "laptop", ...props }),
+      SparkIcon: props => React.createElement("Icon", { name: "spark", ...props }),
+      ThinkIcon: props => React.createElement("Icon", { name: "think", ...props }),
     },
     "./Primitives.tsx": {
       ActionButton: props => React.createElement("Button", { label: props.label, disabled: props.disabled, onPress: props.onPress }),
@@ -259,11 +276,13 @@ test("Round 3 Issue 6: mounted DispatchSheet & TaskReceipt drive target reselect
   await renderer.act(async () => { findBtn("加载更多模型").props.onPress(); });
   renderSheet();
   assert.equal(ctrl.getSnapshot().sheet.preview.catalog.models.length, 2);
-  // Click change target -> Linux 2 appears -> back to current preview
-  await renderer.act(async () => { findBtn("更换目标").props.onPress(); });
+  // Click inline host selector -> Linux 2 appears inline without multi-step wizard reset
+  const hostBtn = tree.root.findAllByType("Pressable").find(p => String(p.props.accessibilityLabel ?? "").startsWith("目标电脑"));
+  assert.ok(hostBtn);
+  await renderer.act(async () => { hostBtn.props.onPress(); });
   renderSheet();
-  assert.ok(tree.root.findAllByType("SheetRow").some(r => r.props.title === "Linux 2"));
-  renderer.act(() => { findBtn("返回当前预览").props.onPress(); });
+  assert.ok(tree.root.findAllByType("Text").some(x => String(x.props.children) === "Linux 2"));
+  renderer.act(() => { ctrl.closeFieldPicker(); });
   renderSheet();
 
   // Mount TaskReceipt -> paginate calls -> click file and workbench separately
@@ -389,6 +408,10 @@ test("Round 4 Issue 5: selecting page-2 model in mounted DispatchSheet keeps Mod
   const findBtn = label => tree.root.findAllByType("Button").find(b => b.props.label === label);
   await renderer.act(async () => { findBtn("加载更多模型").props.onPress(); });
   renderSheet();
+  const modelPickerBtn = tree.root.findAllByType("Pressable").find(p => String(p.props.accessibilityLabel ?? "").startsWith("执行模型"));
+  assert.ok(modelPickerBtn);
+  await renderer.act(async () => { modelPickerBtn.props.onPress(); });
+  renderSheet();
   const m2Pressable = tree.root.findAllByType("Pressable").find(p => {
     const txt = p.findAllByType("Text").map(x => (Array.isArray(x.props.children) ? x.props.children.join("") : String(x.props.children))).join("");
     return txt.includes("Model 2");
@@ -396,9 +419,14 @@ test("Round 4 Issue 5: selecting page-2 model in mounted DispatchSheet keeps Mod
   assert.ok(m2Pressable);
   await renderer.act(async () => { m2Pressable.props.onPress(); });
   renderSheet();
-  // Model 2 stays visible AND its effort button "high" is clickable right away
+  // Model 2 stays visible AND its effort segmented option "高" (high) is clickable right away
   assert.ok(tree.root.findAllByType("Text").some(x => String(Array.isArray(x.props.children) ? x.props.children.join("") : x.props.children).includes("Model 2")));
-  await renderer.act(async () => { findBtn("high").props.onPress(); });
+  const highBtn = tree.root.findAllByType("Pressable").find(p => {
+    const txt = p.findAllByType("Text").map(x => (Array.isArray(x.props.children) ? x.props.children.join("") : String(x.props.children))).join("");
+    return txt === "高";
+  });
+  assert.ok(highBtn);
+  await renderer.act(async () => { highBtn.props.onPress(); });
   renderSheet();
   assert.equal(ctrl.getSnapshot().sheet.preview.choice.model, "m2");
   assert.equal(ctrl.getSnapshot().sheet.preview.choice.reasoningEffort, "high");

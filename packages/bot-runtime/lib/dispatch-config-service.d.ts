@@ -6,7 +6,7 @@
  *   select target -> read-only catalog preview -> revise -> atomic confirm -> phased execution -> read-only inspect/calls/resolve.
  */
 import { randomBytes } from "node:crypto";
-import { type BotDispatchConfigMethod, type BotDispatchLookupArgs, type BotDispatchLookupResult, type BotPrivateSource, type BotPrivateTopic, type DispatchTarget, type DispatchWireTask } from "@dsh-mobile/protocol";
+import { type BotDispatchConfigMethod, type BotDispatchLookupArgs, type BotDispatchLookupResult, type BotPrivateSource, type BotPrivateTopic, type DispatchModelChoice, type DispatchTarget, type DispatchWireTask } from "@dsh-mobile/protocol";
 import { type BotAuthenticatedSession } from "./admission.ts";
 import type { BotDshDispatch } from "./dsh-dispatch.ts";
 import { type StoredIntent } from "./dispatch-config-ledger.ts";
@@ -64,7 +64,21 @@ export interface DispatchConfigServiceDeps {
     readonly accountDispatchConfigEnabled?: (accountId: string) => boolean;
     /** Push `bot/private/changed(kind:"task")` after committed intent updates. */
     readonly onTaskChanged?: (intent: StoredIntent) => void;
+    /** Push `bot/private/changed(kind:"preview")` when a natural-language dispatch opens the sheet. */
+    readonly onDispatchPreview?: (notice: {
+        ownerKey: string;
+        threadId: string;
+        originRef: string;
+        originRevision: number;
+        previewId: string;
+    }) => void;
 }
+type StoredTargetChoice = {
+    target: DispatchTarget;
+    hostName: string;
+    workspaceName: string;
+    sessionName?: string;
+};
 export declare class DispatchConfigService {
     #private;
     private readonly deps;
@@ -83,12 +97,48 @@ export declare class DispatchConfigService {
         expiresAt: number;
         previewId?: string;
     };
+    /** Read-only summary of any active unconfirmed preview in this topic for multi-turn continuity. */
+    pendingContextSummary(session: BotAuthenticatedSession, topic: BotPrivateTopic): string | undefined;
+    /** Return the newest active non-expired pending preview for reconnect recovery, if any. */
+    latestPendingPreview(session: BotAuthenticatedSession, topic: BotPrivateTopic): {
+        originRef: string;
+        originRevision: number;
+        previewId: string;
+    } | null;
+    /** Open the adjustable confirmation sheet for a target the turn already verified. Does not create a session. */
+    presentVerified(session: BotAuthenticatedSession, topic: BotPrivateTopic, turnId: string, userMessageId: string, choice: StoredTargetChoice & {
+        instruction?: string;
+        title?: string;
+        recommendedPick?: {
+            provider?: string;
+            model: string;
+            reasoningEffort?: string;
+        };
+    }, signal: AbortSignal): Promise<{
+        status: "opened";
+        originRef: string;
+        originRevision: number;
+        previewId: string;
+        confirmId: string;
+        ready: boolean;
+        choice?: DispatchModelChoice;
+        reasonCode?: string;
+    } | {
+        status: "existing_task";
+        dispatchId: string;
+        attemptId: string;
+        delivery: string;
+        result: string;
+        hostName: string;
+        workspaceName: string;
+    }>;
     /** Check whether a persisted user message is eligible for a `kind: "dispatch"` reply action. */
     canDispatchMessage(session: BotAuthenticatedSession, topic: BotPrivateTopic, turnId: string, userMessageId: string): boolean;
     private handleOrigin;
     private handleOptions;
     private resolveTargetRef;
     private handlePrepare;
+    private materializePreview;
     private handlePreview;
     private handleModels;
     private handleRevise;

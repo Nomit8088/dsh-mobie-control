@@ -2,7 +2,7 @@ import { BotError } from "@dsh-mobile/protocol";
 import { z } from "zod";
 import { issueRequest } from "../reply-action-read.js";
 import { gitlabReadToolInputSchema } from "../gitlab-api.js";
-import { advice, connectorOf, historyRequest, instructionOf, negated, readRequest, requestedRoute, turnIntent } from "./turn-intent.js";
+import { advice, connectorOf, explicitDispatchNegated, historyRequest, instructionOf, negated, readRequest, requestedRoute, turnIntent } from "./turn-intent.js";
 /** Keep the original Mastra prototype, approval hooks, scope guards and access fences. */
 function guarded(tool, inputSchema, description) {
     const validate = (raw) => {
@@ -31,8 +31,8 @@ const UNAPPROVED_WRITE_CONNECTORS = new Set([
     "bot_wecom_cli",
     "bot_github_cli",
 ]);
-const COMPUTER_DSH_EXCLUSION_INTENTS = new Set(["hosts", "workspaces", "sessions", "progress", "environment"]);
-const COMPUTER_DSH_EXCLUSION_RE = /\bDSH\b|工作区|会话|任务进度|workspace|session|task status/iu;
+const COMPUTER_DSH_EXCLUSION_INTENTS = new Set(["hosts", "workspaces", "sessions", "progress", "environment", "dispatch", "create", "continue", "stop"]);
+const COMPUTER_DSH_EXCLUSION_RE = /\bDSH\b|工作区|会话|任务进度|派发|workspace|session|task status/iu;
 function dshHostSchema(target, allowedHosts) {
     return target.hostId ? z.literal(target.hostId) : allowedHosts ? z.enum([...allowedHosts].sort()) : undefined;
 }
@@ -98,9 +98,12 @@ function ordinaryDshTools(tools, instruction, target, allowedHosts) {
     if (route === "manual" || route === "personal")
         return out;
     const host = dshHostSchema(target, allowedHosts);
-    addDshTool(tools, out, "bot_dsh_read", ["list_hosts", "list_workspaces", "list_sessions", "get_session_summary", "get_timeline_summary"], "Read granted DSH hosts, workspaces, sessions, recent summaries, and verified Timeline progress. Use this Bridge read-only tool first for DSH queries; do not probe hosts during unrelated small talk and do not use Computer tools as a substitute.", target, host);
-    addDshTool(tools, out, "bot_dsh_dispatch", ["create_and_send", "send_to_session"], "Request explicit user confirmation to create a DSH session or send a task to an authorized host/workspace/session. Call only when the user clearly asks to run or dispatch work on DSH—never during casual chat, advice/risk discussions, or when the user asks not to execute yet. Never retry unknown results.", target, host);
-    addDshTool(tools, out, "bot_dsh_stop", ["stop"], "Request explicit user confirmation to stop a running DSH turn in the exact selected session. Call only when the user clearly asks to stop or cancel a DSH task/session.", target, host);
+    addDshTool(tools, out, "bot_dsh_read", ["list_hosts", "list_workspaces", "list_sessions", "get_session_summary", "get_timeline_summary", "get_model_catalog"], "Read granted DSH hosts, workspaces, sessions, real target model catalogs, recent summaries, and verified Timeline progress. Use this Bridge read-only tool first for DSH queries and model discovery; do not probe hosts during unrelated small talk and do not use Computer tools as a substitute.", target, host);
+    const dispatchSuppressed = /(?:先(?:讨论|聊(?:一下|聊)?|商量|沟通)|暂不(?:执行|派发)|只(?:讨论|聊聊|咨询)|(?:先)?(?:不要|别)(?:执行|派发))/iu.test(instruction);
+    if (!dispatchSuppressed) {
+        addDshTool(tools, out, "bot_dsh_dispatch", ["create_and_send", "send_to_session"], "Prepare and present the interactive model & reasoning-effort dispatch confirmation card for an authorized host, workspace, and session. Always inspect hosts/workspaces/sessions/model catalog with bot_dsh_read first, then call this tool with a complete self-contained task instruction so the user can review, edit, and confirm before anything is created or sent. Never call during casual chat, advice/risk discussions, or when the user asks not to execute yet. Never use Computer/shell tools as a fallback.", target, host);
+        addDshTool(tools, out, "bot_dsh_stop", ["stop"], "Request explicit user confirmation to stop a running DSH turn in the exact selected session. Call only when the user clearly asks to stop or cancel a DSH task/session.", target, host);
+    }
     if (tools.bot_dsh_environments) {
         const tool = tools.bot_dsh_environments;
         out.bot_dsh_environments = host ? guarded(tool, tool.inputSchema.extend({ hostId: host }), tool.description) : tool;
@@ -177,10 +180,10 @@ function dshTools(tools, intent, text, target, allowedHosts, allowAmbiguousRead 
                 add("bot_dsh_personal", workspace ? ["inspect", "workspace"] : ["inspect", "sessions", "route"], workspace ? "Inspect first. Only prepare the requested workspace." : "Inspect first, then check sessions. Ask if ambiguous. Route the original message once. Queued is not delivered. Never retry unknown outcomes.");
             }
             else if (!workspace) {
-                read("list_workspaces", "list_sessions");
+                read("list_workspaces", "list_sessions", "get_model_catalog");
                 const actions = intent === "dispatch" ? ["create_and_send", "send_to_session"]
                     : [intent === "create" ? "create_and_send" : "send_to_session"];
-                add("bot_dsh_dispatch", actions, "Request confirmation for the selected DSH target. Ask if ambiguous or offline.");
+                add("bot_dsh_dispatch", actions, "Prepare and present the dispatch confirmation card for the selected DSH target. Ask if ambiguous or offline.");
             }
             break;
         }
@@ -484,10 +487,15 @@ export class ActionTools {
         const narrow = ["hosts", "workspaces", "sessions", "progress", "environment", "clarify", "deferred", "connector", "external"].includes(intent)
             || text !== instruction || /不要(?:执行|派发|发送)|别(?:发|派)/iu.test(text);
         if (!dynamic && !discovery && !narrow) {
-            // Preserve legacy tools and approval flows. Never expose personal routing as a fallback.
+            // Preserve legacy tools and approval flows. Never expose personal routing as a fallback,
+            // and never leak computer/shell tools into a DSH or dispatch turn.
+            const allowFallbackComputer = !COMPUTER_DSH_EXCLUSION_INTENTS.has(intent) && !COMPUTER_DSH_EXCLUSION_RE.test(instruction);
             for (const [id, tool] of Object.entries(tools)) {
-                if (!id.startsWith("bot_dsh_") && id !== "bot_resolve_execution_target" && !id.startsWith("mcp_"))
-                    selected[id] ??= tool;
+                if (id.startsWith("bot_dsh_") || id === "bot_resolve_execution_target" || id.startsWith("mcp_"))
+                    continue;
+                if (id.startsWith("bot_computer_") && !allowFallbackComputer)
+                    continue;
+                selected[id] ??= tool;
             }
             // On ambiguous follow-ups (e.g. "现在再看一下", "我已经授权了") when DSH is already authorized
             // for this Bot, keep read-only `bot_dsh_read` available within `allowedHosts` without adding any write tools.

@@ -4,6 +4,32 @@
 
 ## Unreleased
 
+## 0.7.16 (Android 42)
+
+- 修复真机实测发现的派发状态核实、工作台跳转与 V2 任务卡交互偏差：
+  - **自动刷新与核实**：`BotChatScreen` 在前台连接状态下对执行中的电脑任务按 3 秒间隔只读轮询 `bot/dispatch/inspect`，完成后自动切为已完成态；修复 `messageViews` 缓存缺少 `privateDispatchSnap` 依赖导致点击刷新/展开/轮询后卡片不重绘的问题。
+  - **修复「打开工作台」无响应**：`PrivateDispatchController.resolveWorkbench` / `resolveFile` 增加异常捕获与 toast 提示；`BotChatScreen` 在 `dshHosts` 尚未就绪时先自动刷新一次主机权限；`AppNavigator` 将 `registered` 对象引用比较改为 `registrationId` 值比较并在异常时反馈；`PlatformBusinessStore.openHostSession` 支持等待并发连接收口并重置 `archivedFilter === "only"`。
+  - **按 `Cetus-Chat-V2.html` 重构 `TaskReceipt` 与落位**：任务卡默认折叠为 V2 简洁执行卡片（图标块 + 标题/主机·工作区 + 单行模型/思考规格 + 会话模式/进度条 + 底部可展开状态行），不再默认铺开 `请求配置 / 已写回读 / 证据不足，待核实` 等调试字段；将任务卡锚定在对应回合 Bot 回复下方（不再夹在用户气泡与 Bot 回复之间）；移除 `renderMessage` 内重复渲染的 `PendingDispatchCard`；已完成验证任务自动收起为绿勾紧凑回执条与「查看文件 / 打开工作台」快捷胶囊。
+
+## 0.7.15 (Android 41)
+
+- 修复真机实测发现的四项派发体验问题：
+  - 支持含 `/`、`@` 的 DSH 自定义/聚合模型 ID（如 Magpie `auto/gpt-6.2-sol`、`grok/grok-4.7@500k`），不再丢失宿主自接模型；
+  - 关闭确认面板（`×` / 下滑 / 点遮罩）改为收起至会话流内的缩略待派发卡片（`PendingDispatchCard`），不再直接作废预览，并在会话流与顶栏「电脑任务」均保留重进入口；
+  - 预览过期或目标/策略变更时展示中文提示并在卡片与面板底部提供一键「重新核对」刷新恢复；
+  - 精简确认面板：将「执行模型」与「思考强度」合并为单一「模型与思考」展开项、任务摘要卡片支持点击原地展开完整派发指令，并将 `off` 强度规范展示为「关闭」。
+
+## 0.7.14 (Android 40)
+
+- 修复 Cetus Bot 专属会话 V2 实际体验偏差及 DSH 自然语言派发交互整改（CET-054 / CET-055 / CET-056 / CET-060）：
+  - **修复流式预览丢帧**：`BotStore` 在流式输出期间放行 `bot/private/changed(kind:"preview")` 实时推送，解决 Bot 准备派发预览后手机端未自动弹出确认卡的问题。
+  - **统一可编辑 V2 派发配置面板**：重构 `DispatchSheet` 与 `PrivateDispatchController`，在同一底部面板内直接修改目标电脑（跨机自动匹配同名工作区）、工作区（联动刷新会话与模型目录）、目标会话（`新建会话` / `已有会话` 分段切换与会话列表）、执行模型（展示 `default_fallback` 提示）及思考强度分段条（强度失效时提示重选并禁用确认），保留折叠式完整派发指令与底部固定摘要及「取消 / 确认派发」栏（适配 360×640 短屏与深浅色对比度）；断线重连时自动刷新待确认预览新鲜度。
+  - **私聊页面对照 V2 原型整改**：移除普通用户消息下方的全宽「派发到电脑」按钮；修复图片/文件附件在用户气泡中泄漏 `[Attachment: ...]` 内部描述的问题，改为干净的附件芯片展示；恢复顶栏右上角「电脑任务」入口（含执行状态点与话题任务面板）；`PrivateSteps` 改用线性图标与可读摘要；`TaskReceipt` 区分 9 种任务状态（含已验证完成的紧凑绿勾折叠回执与失败后的恢复配置重试入口）。新增回归测试 `apps/mobile/test/v2-private-chat-remediation.test.mjs`。
+
+## 0.7.13 (Android 39)
+
+- 收到 Bot 预先填好的派发预览时，直接打开确认卡，可改电脑、工作区、会话和模型后再确认。
+
 ## 0.7.12 (Android 38)
 
 - 修复 CET-061 本机缓存长消息截断与提示混用：`PlatformRecentSessions` 将总容量从 `96KB` 扩至 `512KB`、每段历史从 `40` 条 / `24KB` 扩至 `60` 条 / `128KB`、单条上限从 `8,192` 字符 / `12KB` 扩至 `32,768` 字符 / `48KB`（最多 `8` 段历史），新增 `truncatedBy` 区分 `"cache"` 与 `"source"`（兼容仅含 `truncated: true` 的旧记录）；缓存阅读页分别提示缓存容量裁剪与源消息截断，并指引连接后查看全文。

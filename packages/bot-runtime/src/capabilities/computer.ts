@@ -110,6 +110,11 @@ const SENSITIVE_EXEC_PATTERNS: readonly { readonly rule: string; readonly re: Re
     re: /\bbase64\b[^\n|]*\|\s*(?:\/bin\/)?(?:sh|bash|zsh|python3?|node)\b|\$\{?IFS\}?/iu,
     reason: "Obfuscated shell execution is forbidden",
   },
+  {
+    rule: "dsh-cli-bypass",
+    re: /(?:^|[\s;&|(`])(?:(?:\/[\w.@+-]+)*\/)?dsh(?:\s+(?:--profile\b|headless\b|web\b|run\b|session\b|plugin\b|-[a-zA-Z])|\s*$)/u,
+    reason: "Invoking the DSH CLI via computer shell is forbidden. Use bot_dsh_read and bot_dsh_dispatch so the user can review and confirm the dispatch configuration card.",
+  },
 ];
 
 function expandHomeTokens(value: string, home: string): string {
@@ -196,6 +201,13 @@ export function evaluateComputerExecPrecheck(
         allowed: false,
         rule: "keychain-access",
         reason: `Executable "security" is strictly forbidden`,
+      };
+    }
+    if (binName === "dsh") {
+      return {
+        allowed: false,
+        rule: "dsh-cli-bypass",
+        reason: "Invoking the DSH CLI via computer shell is forbidden. Use bot_dsh_read and bot_dsh_dispatch so the user can review and confirm the dispatch configuration card.",
       };
     }
   }

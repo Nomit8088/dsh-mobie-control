@@ -32,10 +32,73 @@ function isPersonalOwner(admission, session) {
     const cfg = admission.getBotConfig?.(session.botId);
     return !session.groupScope && session.context.personal === true && (!cfg || cfg.ownerAccountId === session.accountId);
 }
-function defaultChoiceFromCatalog(catalog) {
+function findRecommendedEntry(catalog, recommended) {
+    const targetModel = recommended.model.trim().toLowerCase();
+    const targetProvider = recommended.provider?.trim().toLowerCase();
+    if (targetProvider) {
+        const exact = catalog.models.find(m => m.provider.toLowerCase() === targetProvider && m.model.toLowerCase() === targetModel);
+        if (exact)
+            return exact;
+    }
+    const byId = catalog.models.find(m => m.model.toLowerCase() === targetModel);
+    if (byId)
+        return byId;
+    const byCombined = catalog.models.find(m => `${m.provider}/${m.model}`.toLowerCase() === targetModel);
+    if (byCombined)
+        return byCombined;
+    return catalog.models.find(m => m.name.toLowerCase() === targetModel);
+}
+function pickLegalFallbackModel(catalog) {
+    const preferred = catalog.models.find(m => m.effortSupport === "selectable" && Boolean(m.defaultEffort))
+        ?? catalog.models.find(m => m.effortSupport === "selectable" && m.efforts.length > 0)
+        ?? catalog.models.find(m => m.effortSupport === "unsupported");
+    if (!preferred)
+        return undefined;
+    const pick = { provider: preferred.provider, model: preferred.model };
+    if (preferred.effortSupport === "unsupported") {
+        return { pick, choice: { ...pick, effortMode: "unsupported" } };
+    }
+    if (preferred.defaultEffort) {
+        return { pick, choice: { ...pick, effortMode: "default", effectiveDefault: preferred.defaultEffort } };
+    }
+    const fallbackEffort = preferred.efforts.includes("medium") ? "medium" : preferred.efforts[0];
+    return { pick, choice: { ...pick, effortMode: "explicit", reasoningEffort: fallbackEffort } };
+}
+function defaultChoiceFromCatalog(catalog, recommended) {
+    if (recommended?.model?.trim()) {
+        const entry = findRecommendedEntry(catalog, recommended);
+        if (entry) {
+            const pick = { provider: entry.provider, model: entry.model };
+            const reqEffort = recommended.reasoningEffort?.trim().toLowerCase();
+            if (reqEffort) {
+                const matchedEffort = entry.effortSupport === "selectable"
+                    ? entry.efforts.find(e => e.toLowerCase() === reqEffort)
+                    : undefined;
+                if (matchedEffort) {
+                    return { pick, choice: { ...pick, effortMode: "explicit", reasoningEffort: matchedEffort }, ready: true };
+                }
+                return { pick, ready: false, reasonCode: "effort_invalid" };
+            }
+            if (entry.effortSupport === "unsupported") {
+                return { pick, choice: { ...pick, effortMode: "unsupported" }, ready: true };
+            }
+            if (entry.defaultEffort) {
+                return { pick, choice: { ...pick, effortMode: "default", effectiveDefault: entry.defaultEffort }, ready: true };
+            }
+            if (entry.effortSupport === "selectable" && entry.efforts.length > 0) {
+                const effort = entry.efforts.includes("medium") ? "medium" : entry.efforts[0];
+                return { pick, choice: { ...pick, effortMode: "explicit", reasoningEffort: effort }, ready: true };
+            }
+            return { pick, ready: false, reasonCode: "effort_invalid" };
+        }
+    }
     if (catalog.selected) {
         const entry = catalog.models.find(m => m.provider === catalog.selected.provider && m.model === catalog.selected.model);
         if (!entry) {
+            const fallback = pickLegalFallbackModel(catalog);
+            if (fallback) {
+                return { ...fallback, ready: true, reasonCode: "default_fallback" };
+            }
             return { ready: false, reasonCode: "model_unavailable" };
         }
         const pick = { provider: entry.provider, model: entry.model };
@@ -58,6 +121,12 @@ function defaultChoiceFromCatalog(catalog) {
             return { pick, choice: { provider: entry.provider, model: entry.model, effortMode: "default", effectiveDefault: entry.defaultEffort }, ready: true };
         }
         return { pick, ready: false, reasonCode: "effort_invalid" };
+    }
+    if (!catalog.partial) {
+        const fallback = pickLegalFallbackModel(catalog);
+        if (fallback) {
+            return { ...fallback, ready: true, reasonCode: "default_fallback" };
+        }
     }
     return { ready: false, reasonCode: catalog.partial ? "catalog_partial" : "model_required" };
 }
@@ -444,6 +513,127 @@ export class DispatchConfigService {
             userMessageId,
         }, policy.expiresAt, this.#now());
     }
+    /** Read-only summary of any active unconfirmed preview in this topic for multi-turn continuity. */
+    pendingContextSummary(session, topic) {
+        if (!dispatchConfigEnabled(session))
+            return undefined;
+        const owner = ownerOf(session);
+        const pending = this.deps.ledger.dispatchConfig.getLatestPendingPreview(owner, makeTopic(topic), this.#now());
+        if (!pending)
+            return undefined;
+        const p = pending.preview;
+        const mode = p.target.mode === "continue" ? `continue session ${p.sessionName ?? p.target.sessionId}` : "create new session";
+        const model = p.choice ? `${p.choice.provider}/${p.choice.model}` : "unset";
+        return `Active pending DSH dispatch preview in this thread (not yet confirmed by user): host="${p.hostName}" (${p.target.hostId}), workspace="${p.workspaceName}" (${p.target.workspaceId}), mode=${mode}, model=${model}, instruction="${p.instruction.slice(0, 400)}". If the user asks to adjust host, workspace, session, model, or effort, call bot_dsh_dispatch with the updated parameters and full task instruction to refresh the confirmation card. If the user asks to cancel, acknowledge cancellation without dispatching.`;
+    }
+    /** Return the newest active non-expired pending preview for reconnect recovery, if any. */
+    latestPendingPreview(session, topic) {
+        if (!dispatchConfigEnabled(session))
+            return null;
+        const owner = ownerOf(session);
+        const pending = this.deps.ledger.dispatchConfig.getLatestPendingPreview(owner, makeTopic(topic), this.#now());
+        if (!pending)
+            return null;
+        const origin = this.deps.ledger.dispatchConfig.getOrigin(owner, pending.preview.originRef);
+        return {
+            originRef: pending.preview.originRef,
+            originRevision: origin?.revision ?? 1,
+            previewId: pending.preview.previewId,
+        };
+    }
+    /** Open the adjustable confirmation sheet for a target the turn already verified. Does not create a session. */
+    async presentVerified(session, topic, turnId, userMessageId, choice, signal) {
+        const policy = this.assertAccess(session);
+        const owner = ownerOf(session);
+        const normTopic = makeTopic(topic);
+        const now = this.#now();
+        this.#rememberOwner(owner);
+        // T22: If an earlier dispatch on this exact host/workspace/session is in-flight or unknown,
+        // surface it for verification instead of creating a duplicate dispatch.
+        const existingTasks = this.deps.ledger.dispatchConfig.listTasksForTopic(owner, normTopic, 50);
+        const unknownOrInFlight = existingTasks.find(t => (t.delivery === "unknown" || t.result === "unknown" || t.delivery === "sending" || t.delivery === "creating" || t.delivery === "configuring")
+            && t.target.hostId === choice.target.hostId
+            && t.target.workspaceId === choice.target.workspaceId
+            && (choice.target.mode === "create" || t.boundSessionId === choice.target.sessionId));
+        if (unknownOrInFlight) {
+            return {
+                status: "existing_task",
+                dispatchId: unknownOrInFlight.dispatchId,
+                attemptId: unknownOrInFlight.attemptId,
+                delivery: unknownOrInFlight.delivery,
+                result: unknownOrInFlight.result,
+                hostName: unknownOrInFlight.hostName,
+                workspaceName: unknownOrInFlight.workspaceName,
+            };
+        }
+        const compiled = (choice.instruction ?? "").trim().slice(0, 16_000);
+        if (!compiled)
+            throw new BotError("protocol/args-invalid", "dispatch instruction cannot be empty");
+        // Supersede any stale unconfirmed preview in the same topic so edits update the active configuration cleanly.
+        this.deps.ledger.dispatchConfig.cancelPendingPreviewsForTopic(owner, normTopic, now);
+        const originRef = newDispatchOpaqueId("orig");
+        const expiresAt = Math.min(now + PREVIEW_TTL_MS, session.leaseExpiresAt, policy.expiresAt);
+        const record = !normTopic.spaceId && !normTopic.contextId
+            && !this.deps.ledger.spaces.threadScope(session.botId, session.accountId, normTopic.threadId)
+            ? this.deps.readUserMessage?.({ botId: session.botId, accountId: session.accountId, threadId: normTopic.threadId }, turnId, userMessageId)
+            : null;
+        const verifiedHuman = record && record.sourceKind === "user" && !record.hasAttachments && !record.isQuoteEnvelope && record.text.trim() === compiled
+            ? verifyPersonalHumanSource(record.text)
+            : null;
+        const finalInstruction = verifiedHuman?.ok && record ? record.text : compiled;
+        const originEntry = {
+            originRef,
+            owner: dispatchOwnerKey(owner),
+            topic: normTopic,
+            kind: verifiedHuman?.ok ? "message" : "direct",
+            source: {
+                ...normTopic,
+                turnId,
+                requestId: `req_${originRef}`,
+                sourceKind: "user",
+                sourceMessageId: userMessageId,
+                sourceRevision: record?.revision ?? 1,
+            },
+            ...(verifiedHuman?.ok && record ? {
+                humanSource: {
+                    ...normTopic,
+                    turnId,
+                    userMessageId,
+                    textDigest: verifiedHuman.textDigest,
+                    origin: "user_message",
+                    revision: record.revision,
+                },
+            } : {}),
+            instruction: finalInstruction,
+            instructionDigest: sha256(finalInstruction),
+            revision: 1,
+            expiresAt,
+            executeBy: now + PERSONAL_EXECUTE_TTL_MS,
+            state: "active",
+            needsSecondCheck: false,
+        };
+        const opId = `op_${randomBytes(16).toString("base64url")}`;
+        const origin = this.deps.ledger.dispatchConfig.saveOrigin(owner, opId, sha256(opId), originEntry, now);
+        const preview = await this.materializePreview(session, owner, normTopic, origin, choice, policy.policyRevision, policy.expiresAt, now, signal, `op_${randomBytes(16).toString("base64url")}`, choice.recommendedPick);
+        const refreshedOrigin = this.deps.ledger.dispatchConfig.getOrigin(owner, origin.originRef) ?? origin;
+        this.deps.onDispatchPreview?.({
+            ownerKey: dispatchOwnerKey(owner),
+            threadId: normTopic.threadId,
+            originRef: refreshedOrigin.originRef,
+            originRevision: refreshedOrigin.revision,
+            previewId: preview.previewId,
+        });
+        return {
+            status: "opened",
+            originRef: refreshedOrigin.originRef,
+            originRevision: refreshedOrigin.revision,
+            previewId: preview.previewId,
+            confirmId: preview.confirmId,
+            ready: preview.ready,
+            ...(preview.choice ? { choice: preview.choice } : {}),
+            ...(preview.reasonCode ? { reasonCode: preview.reasonCode } : {}),
+        };
+    }
     /** Check whether a persisted user message is eligible for a `kind: "dispatch"` reply action. */
     canDispatchMessage(session, topic, turnId, userMessageId) {
         if (!dispatchConfigEnabled(session) || topic.spaceId || topic.contextId)
@@ -715,20 +905,27 @@ export class DispatchConfigService {
             const page = await this.handleOptions(session, owner, { ...topic, originRef: origin.originRef }, policyRevision, policyExpiresAt, now, signal);
             return { schemaVersion: 1, kind: "select", originRef: origin.originRef, originRevision: origin.revision, page: { items: page.items, revision: page.revision, ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}) } };
         }
+        const preview = await this.materializePreview(session, owner, topic, origin, resolved, policyRevision, policyExpiresAt, now, signal, args.operationId);
+        return { schemaVersion: 1, kind: "preview", preview };
+    }
+    async materializePreview(session, owner, topic, origin, resolved, policyRevision, policyExpiresAt, now, signal, operationId, recommendedPick) {
         if (resolved.target.route === "personal") {
             if (!origin.humanSource)
                 throw new BotError("permission/denied", "personal queue requires verified human source");
             if (!isPersonalOwner(this.deps.admission, session))
                 throw new BotError("permission/denied");
         }
-        const { catalog, policyRevision: catPolicyRev, grantEpoch, switchRevision } = await this.deps.dsh.configCatalog(session, {
+        const { catalog, grantEpoch, switchRevision } = await this.deps.dsh.configCatalog(session, {
             schemaVersion: 1,
             target: resolved.target,
         }, signal);
-        const defaults = defaultChoiceFromCatalog(catalog);
+        const defaults = defaultChoiceFromCatalog(catalog, recommendedPick);
         const previewId = newDispatchOpaqueId("pv");
         const confirmId = newDispatchOpaqueId("cfm");
-        const expiresAt = Math.min(origin.expiresAt, catalog.expiresAt, session.leaseExpiresAt, policyExpiresAt);
+        // Preview lifetime follows the user confirmation window (clamped by origin, session lease, and policy)
+        // rather than an ephemeral ~25s Bridge read-lease; confirm always re-acquires a live config lease and
+        // re-checks catalogRevision/configRevision on the target host.
+        const expiresAt = Math.min(origin.expiresAt, session.leaseExpiresAt, policyExpiresAt, now + PREVIEW_TTL_MS);
         const executeBy = resolved.target.route === "personal" ? (origin.executeBy ?? now + PERSONAL_EXECUTE_TTL_MS) : undefined;
         const partialPreview = {
             previewId,
@@ -755,21 +952,20 @@ export class DispatchConfigService {
             ...(origin.needsSecondCheck || resolved.target.route === "personal" ? { needsSecondCheck: true } : {}),
         };
         const bindingDigest = computeBinding(partialPreview, owner, topic.threadId, {
-            policyRevision: catPolicyRev, grantEpoch, switchRevision,
+            policyRevision, grantEpoch, switchRevision,
         });
         const entry = {
             preview: { ...partialPreview, bindingDigest },
             owner: dispatchOwnerKey(owner),
             topic,
             grantEpoch,
-            policyRevision: catPolicyRev,
+            policyRevision,
             switchRevision,
             state: "pending",
             createdAt: now,
             updatedAt: now,
         };
-        const saved = this.deps.ledger.dispatchConfig.savePreview(owner, args.operationId, sha256(platformCanonicalJson(args)), entry, now);
-        return { schemaVersion: 1, kind: "preview", preview: saved.preview };
+        return this.deps.ledger.dispatchConfig.savePreview(owner, operationId, sha256(operationId), entry, now).preview;
     }
     handlePreview(owner, args, now) {
         const entry = this.deps.ledger.dispatchConfig.getPreview(owner, args.previewId);
@@ -823,7 +1019,7 @@ export class DispatchConfigService {
                     throw new BotError("confirm/expired");
                 nextExecuteBy = computed;
             }
-            const { catalog, policyRevision: catPolicyRev, grantEpoch, switchRevision } = await this.deps.dsh.configCatalog(session, {
+            const { catalog, grantEpoch, switchRevision } = await this.deps.dsh.configCatalog(session, {
                 schemaVersion: 1,
                 target: resolved.target,
             }, signal);
@@ -851,16 +1047,16 @@ export class DispatchConfigService {
                     ...(defaults.choice ? { choice: defaults.choice } : {}),
                     ready: defaults.ready && !catalog.busy,
                     ...(resolvedReason ? { reasonCode: resolvedReason } : {}),
-                    // NEVER extend expiresAt or executeBy!
-                    expiresAt: Math.min(entry.preview.expiresAt, catalog.expiresAt),
+                    // NEVER extend expiresAt or executeBy, and don't truncate to a short read-lease TTL.
+                    expiresAt: entry.preview.expiresAt,
                     ...routeFields,
                 };
-                const bindingDigest = computeBinding(nextPreview, owner, topic.threadId, { policyRevision: catPolicyRev, grantEpoch, switchRevision });
+                const bindingDigest = computeBinding(nextPreview, owner, topic.threadId, { policyRevision, grantEpoch, switchRevision });
                 const candidate = { ...nextPreview, bindingDigest };
                 if (!parseBotDispatchConfigResult("bot/dispatch/revise", { schemaVersion: 1, preview: candidate })) {
                     throw new BotError("internal/error", "invalid revised preview");
                 }
-                return { ...entry, preview: candidate, grantEpoch, policyRevision: catPolicyRev, switchRevision };
+                return { ...entry, preview: candidate, grantEpoch, policyRevision, switchRevision };
             });
             return { schemaVersion: 1, preview: saved.preview };
         }

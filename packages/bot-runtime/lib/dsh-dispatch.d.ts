@@ -23,6 +23,11 @@ export type DshReadRequest = {
     action: "get_timeline_summary";
     hostId: string;
     sessionId: string;
+} | {
+    action: "get_model_catalog";
+    hostId: string;
+    workspaceId: string;
+    sessionId?: string;
 };
 export type DshWriteRequest = {
     action: "create_and_send";

@@ -16,7 +16,7 @@
  * platform — no native module, or a PackageManager refusal. A test pins it to
  * `app.json`'s `expo.version` so it cannot silently drift again.
  */
-export const APP_VERSION_FALLBACK = "0.7.12";
+export const APP_VERSION_FALLBACK = "0.7.16";
 export const APP_BUILD_LABEL = process.env.EXPO_PUBLIC_CETUS_BUILD;
 
 /**

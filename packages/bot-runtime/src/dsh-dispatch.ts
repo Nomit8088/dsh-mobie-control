@@ -10,6 +10,7 @@ import {
   type DshConfigOpenArgs, type DshConfigOpenReply, type DshConfigSendArgs, type DshConfigSendReply, type DshObserveRecord,
   BOT_CAP_PERSONAL, parsePersonalHostRequest, parsePersonalHostReply, type PersonalHostRequest, type PersonalHostReply,
   BotError, botDshProofSigningBytes, parseBotDshChallenge, platformCanonicalJson, b64urlDecode,
+  type BotErrorCode,
   type BotDshConnectionRequest, type BotDshConnectionView, type BotDshDispatchReceipt, type BotDshHostSummary,
   type BotDshLeaseRequest, type BotDshMethod, type BotDshOffer, type BotTaskMethod, type PlatformSigned,
   type DshTimelineBinding, type DshTimelineLocateBinding, type DshTimelineObservation,
@@ -65,6 +66,16 @@ function safeProtocolCode(value: unknown): string | null {
   return typeof value === "string" && /^[a-z0-9-]{1,32}\/[a-z0-9-]{1,48}$/u.test(value) ? value : null;
 }
 
+const HANDSHAKE_PASSTHROUGH = new Set<BotErrorCode>([
+  "permission/denied", "auth/expired", "auth/invalid", "auth/time-untrusted", "authority/unavailable", "capability/unavailable",
+]);
+
+function handshakeFailure(frame: Row): BotError {
+  const code = frame.t === "platform/bot-rejected" ? safeProtocolCode(frame.code) : null;
+  if (code && HANDSHAKE_PASSTHROUGH.has(code as BotErrorCode)) return new BotError(code as BotErrorCode);
+  return new BotError("dsh/unavailable");
+}
+
 type Row = Record<string, unknown>;
 const row = (value: unknown): Row => value && typeof value === "object" && !Array.isArray(value) ? value as Row : {};
 const rows = (value: unknown): Row[] => Array.isArray(value) ? value.map(row) : [];
@@ -86,7 +97,8 @@ export type DshReadRequest = { action: "list_hosts" }
   | { action: "list_workspaces"; hostId: string }
   | { action: "list_sessions"; hostId: string; workspaceId?: string }
   | { action: "get_session_summary"; hostId: string; sessionId: string }
-  | { action: "get_timeline_summary"; hostId: string; sessionId: string };
+  | { action: "get_timeline_summary"; hostId: string; sessionId: string }
+  | { action: "get_model_catalog"; hostId: string; workspaceId: string; sessionId?: string };
 export type DshWriteRequest = { action: "create_and_send"; hostId: string; workspaceId?: string; cwd?: string; instruction: string; title?: string }
   | { action: "send_to_session"; hostId: string; sessionId: string; instruction: string }
   | { action: "stop"; hostId: string; sessionId: string };
@@ -685,7 +697,7 @@ export class BotDshDispatch {
             replyType: safeHandshakeReplyType(challengeFrame),
             rejectCode: challengeFrame.t === "platform/bot-rejected" ? safeProtocolCode(challengeFrame.code) : null,
           }));
-          throw new BotError("dsh/unavailable");
+          throw handshakeFailure(challengeFrame);
         }
         const offerDigest = nodeSha256Hex(Buffer.from(text));
         if (!nodeVerifyEd25519(b64urlDecode(lease.payload.hostPublicKey), botDshProofSigningBytes("host-proof", offerDigest, challenge.nonce), b64urlDecode(challenge.hostProof))) {
@@ -712,7 +724,7 @@ export class BotDshDispatch {
             replyType: safeHandshakeReplyType(accepted),
             rejectCode: accepted.t === "platform/bot-rejected" ? safeProtocolCode(accepted.code) : null,
           }));
-          throw new BotError("dsh/unavailable");
+          throw handshakeFailure(accepted);
         }
       } catch (error) {
         signal.throwIfAborted();
@@ -974,6 +986,24 @@ export class BotDshDispatch {
     if (request.action === "list_hosts") return { hosts: await this.listHosts(session, signal, settings.revision, allowed) };
     if (request.action === "get_timeline_summary") {
       return this.observeSessionTimeline(session, request.hostId, request.sessionId, signal, allowed);
+    }
+    if (request.action === "get_model_catalog") {
+      if (allowed && !allowed.has(request.hostId)) throw new BotError("permission/denied");
+      const target = request.sessionId
+        ? { hostId: request.hostId, workspaceId: request.workspaceId, route: "ordinary" as const, mode: "continue" as const, sessionId: request.sessionId }
+        : { hostId: request.hostId, workspaceId: request.workspaceId, route: "ordinary" as const, mode: "create" as const };
+      const { catalog } = await this.configCatalog(session, { schemaVersion: 1, target }, signal);
+      return {
+        hostId: request.hostId,
+        workspaceId: request.workspaceId,
+        ...(request.sessionId ? { sessionId: request.sessionId } : {}),
+        origin: catalog.origin,
+        partial: catalog.partial,
+        busy: catalog.busy,
+        ...(catalog.selected ? { selected: catalog.selected } : {}),
+        models: catalog.models,
+        authNote: "Model availability reflects host configuration; provider credentials are verified on the host during execution.",
+      };
     }
     if (allowed && !allowed.has(request.hostId)) throw new BotError("permission/denied");
     const host = this.target(session, request.hostId, settings.revision);

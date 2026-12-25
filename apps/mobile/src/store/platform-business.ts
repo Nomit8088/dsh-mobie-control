@@ -1753,7 +1753,11 @@ export class PlatformBusinessStore {
       session !== null &&
       subject !== null &&
       this.currentSubject(subject);
-    if (!stillCurrent() || this.attempt !== null) return { ok: false };
+    if (!stillCurrent()) return { ok: false };
+    if (this.attempt !== null) {
+      try { await this.attempt; } catch { /* Previous connect settled; proceed below if still current. */ }
+      if (!stillCurrent() || this.attempt !== null) return { ok: false };
+    }
     try {
       if (
         this.active?.identity.hostId !== input.hostId ||
@@ -1773,6 +1777,9 @@ export class PlatformBusinessStore {
       if (active.retiredSessions.has(input.sessionId)) return { ok: false };
       if (this.state.caps.length === 0) await this.loadCapabilities();
       if (!stillCurrent() || this.active !== active) return { ok: false };
+      if (this.state.archivedFilter === "only") {
+        this.publish({ ...this.state, archivedFilter: "hide" });
+      }
       await this.listSessions();
       if (!stillCurrent() || this.active !== active || !this.hasSession(active, input.sessionId)) return { ok: false };
       let focus: Pick<PendingItem, "sessionId" | "kind" | "pendingId"> | null = null;

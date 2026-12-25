@@ -478,3 +478,32 @@ test('C06/C07: open dedups create and lost prompt reply never resends across res
   // Avoid unused import warning
   assert.equal(typeof createHash, 'function');
 });
+
+test('slash-delimited custom provider/model IDs (e.g. magpie-responses + codex/gpt-6.3-astra) verify as matched', () => {
+  const rpcId = 'bot_dsh_' + 'a'.repeat(64);
+  const text = '盘点项目待开发需求';
+  const choice = {
+    provider: 'magpie-responses',
+    model: 'codex/gpt-6.3-astra',
+    effortMode: 'explicit',
+    reasoningEffort: 'medium',
+  };
+  const events = [
+    { seq: 0, type: 'session/init', time: 1, data: {} },
+    { seq: 1, type: 'model/selection', time: 2, data: { provider: 'magpie-responses', model: 'codex/gpt-6.3-astra', reasoningEffort: 'medium' } },
+    { seq: 2, type: 'agent/inbox/spliced', time: 3, data: { target: 'next-turn', start: 0, inserted: [{ id: 'm1', role: 'user', source: { kind: 'user', rpcId }, content: [{ type: 'text', text }] }] } },
+    { seq: 3, type: 'turn/start', time: 4, data: { turn: 1 } },
+    { seq: 4, type: 'agent/inbox/spliced', time: 5, data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } },
+    { seq: 5, type: 'user/message', time: 6, data: { id: 'm1', role: 'user', source: { kind: 'user', rpcId }, content: [{ type: 'text', text }] } },
+    { seq: 6, type: 'step/start', time: 7, data: { turn: 1, step: 1 } },
+    { seq: 7, type: 'request/header', time: 8, data: { header: { config: { provider: 'magpie-responses', model: 'codex/gpt-6.3-astra', reasoningEffort: 'medium', maxTokens: 128000 }, adapterDefaults: { maxTokens: true } } } },
+    { seq: 8, type: 'assistant/message', time: 9, data: { turn: 1, step: 1 } },
+    { seq: 9, type: 'turn/end', time: 10, data: { turn: 1, reason: { kind: 'completed' } } },
+  ];
+  const proof = collectActualCallsEvidence(events, rpcId, sha256Hex(text), 0, 2, choice, 'ordinary');
+  assert.equal(proof.verification, 'matched');
+  assert.equal(proof.executionEnded, true);
+  assert.equal(proof.turnOutcome, 'completed');
+  assert.equal(proof.actual.length, 1);
+  assert.deepEqual(proof.actual[0].choice, choice);
+});

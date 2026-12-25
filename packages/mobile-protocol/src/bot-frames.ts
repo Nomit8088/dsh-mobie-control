@@ -382,8 +382,8 @@ import { BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGA
   BOT_CAP_REPLY_ACTIONS, isBotPrivateMethod, parseBotPrivateRpcArgs, type BotPrivateChanged, type BotPrivateLookupArgs, type BotPrivateRpcArgsMap } from "./bot-private.ts";
 import {
   BOT_CAP_DISPATCH_CONFIG, BOT_DISPATCH_CONFIG_RPC_METHODS, isBotDispatchConfigMethod, isBotDispatchLookupArgs,
-  isBotDispatchTaskChanged, parseBotDispatchConfigRpcArgs, parseBotDispatchLookupArgs,
-  type BotDispatchConfigRpcArgsMap, type BotDispatchLookupArgs, type BotDispatchTaskChanged,
+  isBotDispatchPreviewChanged, isBotDispatchTaskChanged, parseBotDispatchConfigRpcArgs, parseBotDispatchLookupArgs,
+  type BotDispatchConfigRpcArgsMap, type BotDispatchLookupArgs, type BotDispatchPreviewChanged, type BotDispatchTaskChanged,
 } from "./bot-dispatch-config.ts";
 import { BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH, BOT_COORD_RPC_METHODS, isBotCoordChanged,
   isBotCoordMethod, parseBotCoordRpcArgs, type BotCoordChanged, type BotCoordRpcArgsMap } from "./bot-coord.ts";
@@ -632,6 +632,7 @@ export type BotPushFrame =
   | BotCoordChanged
   | BotPrivateChanged
   | BotDispatchTaskChanged
+  | BotDispatchPreviewChanged
   | BotTurnStartedFrame
   | BotTurnDeltaFrame
   | BotToolProgressFrame
@@ -1939,7 +1940,7 @@ export function parseBotServerFrame(
 
   switch (snap.t) {
     case "bot/private/changed":
-      if (!isBotPrivateChanged(snap) && !isBotDispatchTaskChanged(snap)) throw new BotError("protocol/bad-frame");
+      if (!isBotPrivateChanged(snap) && !isBotDispatchTaskChanged(snap) && !isBotDispatchPreviewChanged(snap)) throw new BotError("protocol/bad-frame");
       return snap;
     case "bot/coord/changed":
       if (!isBotCoordChanged(snap)) throw new BotError("protocol/bad-frame");

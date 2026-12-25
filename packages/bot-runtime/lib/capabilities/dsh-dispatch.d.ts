@@ -6,7 +6,7 @@ import type { BotToolMap } from "./registry.ts";
 import { type ExecutionTargets } from "../execution-target.ts";
 import type { BotSendTurnInput } from "../engine/types.ts";
 import type { PendingAction } from "../pending-action.ts";
-export declare const isDshWriteTool: (tool: string) => tool is "bot_dsh_personal" | "bot_dsh_dispatch" | "bot_dsh_stop";
+export declare const isDshWriteTool: (tool: string) => tool is "bot_dsh_dispatch" | "bot_dsh_stop" | "bot_dsh_personal";
 export interface DshApprovalDetails {
     readonly changed?: AbortSignal;
     readonly assertCurrent?: () => void;
@@ -26,6 +26,7 @@ export declare function createDshDispatchTools(options: {
     detachable?: boolean;
     checkTurn?: () => void;
     routeChoice?: BotSendTurnInput["routeChoice"];
+    presentDispatchSheet?: BotSendTurnInput["presentDispatchSheet"];
     trackDispatch?: BotSendTurnInput["trackDispatch"];
     consumeApproval: (tool: string, callId: string | undefined, args: unknown, binding: Record<string, unknown>) => void;
     original?: {

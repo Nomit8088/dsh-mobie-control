@@ -356,6 +356,39 @@ export class DispatchConfigLedger {
             .get(confirmId, dispatchOwnerKey(owner));
         return row ? JSON.parse(row.data) : null;
     }
+    getLatestPendingPreview(owner, topic, now) {
+        const row = this.db.prepare(`SELECT data FROM dispatch_preview
+      WHERE owner=? AND topic_key=? AND state='pending' AND expires_at > ?
+      ORDER BY rowid DESC LIMIT 1`)
+            .get(dispatchOwnerKey(owner), dispatchTopicKey(topic), now);
+        return row ? JSON.parse(row.data) : null;
+    }
+    cancelPendingPreviewsForTopic(owner, topic, now) {
+        this.assertReady();
+        const ok = dispatchOwnerKey(owner);
+        const tk = dispatchTopicKey(topic);
+        return this.atomic(() => {
+            const rows = this.db.prepare(`SELECT preview_id, origin_ref, data FROM dispatch_preview
+        WHERE owner=? AND topic_key=? AND state='pending'`)
+                .all(ok, tk);
+            let count = 0;
+            for (const row of rows) {
+                const entry = JSON.parse(row.data);
+                entry.state = "cancelled";
+                entry.updatedAt = now;
+                this.db.prepare("UPDATE dispatch_preview SET state='cancelled', data=? WHERE preview_id=? AND owner=?")
+                    .run(JSON.stringify(entry), row.preview_id, ok);
+                const origin = this.getOrigin(owner, row.origin_ref);
+                if (origin && origin.state === "active") {
+                    origin.state = "cancelled";
+                    origin.revision++;
+                    this.updateOrigin(origin);
+                }
+                count++;
+            }
+            return count;
+        });
+    }
     revisePreview(owner, topic, previewId, operationId, argsDigest, expectedRevision, now, updater) {
         this.assertReady();
         const ok = dispatchOwnerKey(owner);

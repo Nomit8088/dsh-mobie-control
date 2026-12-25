@@ -136,6 +136,7 @@ export declare class PlatformAdmissionGate {
     recheckConnection(authz: PlatformConnectionAuthorization): AdmissionDecision;
     /** Re-authorize the node against the applied exclusive policy and current signing trust. */
     recheckBotDsh(signed: PlatformSigned<"bot-dsh-lease"> | import("@dsh-mobile/protocol").BotTaskSignedLease): BotDshAdmissionDecision;
+    private denyBotDsh;
     /** Re-authorize paired ordinary + config leases against applied policy and signing trust (CET-055). */
     recheckBotDshConfig(ordinary: PlatformSigned<"bot-dsh-lease">, configLease: PlatformSigned<"bot-dsh-config-lease">, ordinaryDigestHex: string): BotDshAdmissionDecision;
     /** Capture a fence bound to a principal + entry for later re-checks. */

@@ -14,6 +14,9 @@ import { MarkdownBlock } from "./MarkdownBlock.tsx";
 import { ParagraphActions } from "./ParagraphActions.tsx";
 import { QuoteCards } from "./QuoteCards.tsx";
 import { decodeQuotes } from "../../chat/quote-cards.ts";
+import { extractInlineAttachmentMarkers } from "../../chat/private-attachments.ts";
+import { FileIcon, GalleryIcon } from "./icons.tsx";
+import { formatByteSize } from "./session-progress.ts";
 import { text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
@@ -158,17 +161,30 @@ export function ChatBubbleRow({ role, content, time, truncated, avatar, name, ru
     </PeerBubbleFrame>;
   }
   const sent = privateChat ? decodeQuotes(content) : undefined;
+  const parsedAttachments = privateChat && sent ? extractInlineAttachmentMarkers(sent.text) : undefined;
+  const cleanUserText = parsedAttachments ? parsedAttachments.cleanText : sent?.text ?? content;
+  const inlineAttachmentNodes = parsedAttachments && parsedAttachments.inlineAttachments.length > 0 && !files
+    ? parsedAttachments.inlineAttachments.map(att => (
+      <View key={att.attachmentId} style={{ flexDirection: "row", alignItems: "center", gap: 6, opacity: 0.92 }}>
+        {att.isImage ? <GalleryIcon size={14} color={colors.bubbleSelfInk} /> : <FileIcon size={14} color={colors.bubbleSelfInk} />}
+        <Text numberOfLines={1} style={text(fonts.small, { color: colors.bubbleSelfInk, weight: "600", flexShrink: 1 })}>
+          {att.isImage ? `图片 · ${att.fileName}` : att.fileName}{att.bytes > 0 ? ` · ${formatByteSize(att.bytes)}` : ""}
+        </Text>
+      </View>
+    ))
+    : null;
   const bubble = <View style={{ backgroundColor: colors.bubbleSelf, borderRadius: RADIUS,
     ...(sent?.quotes.length && { alignSelf: "stretch" as const }),
     borderTopRightRadius: runEdges.first ? TAIL_RADIUS : RADIUS,
     paddingHorizontal: metrics.space.md + 2, paddingVertical: metrics.space.sm + 2, gap: metrics.space.xs }}>
     {lead ? <Text style={text(fonts.small, { color: colors.bubbleSelfInk, weight: "600", opacity: 0.72 })}>{lead}</Text> : null}
     {sent?.quotes.length ? <QuoteCards quotes={sent.quotes} /> : null}
-    {sent ? (sent.text ? <ParagraphActions plain sourceOffsets={!!privateWidth} text={sent.text} onCopy={onCopyText} onQuote={onQuote}
-      onSelectionChange={onSelectionChange}>
-      <MentionText content={sent.text} mentions={mentions} self />
-    </ParagraphActions> : null) : hasText ? <MentionText content={content} mentions={mentions} self /> : null}
     {files}
+    {inlineAttachmentNodes}
+    {sent ? (cleanUserText ? <ParagraphActions plain sourceOffsets={!!privateWidth} text={cleanUserText} onCopy={onCopyText} onQuote={onQuote}
+      onSelectionChange={onSelectionChange}>
+      <MentionText content={cleanUserText} mentions={mentions} self />
+    </ParagraphActions> : null) : hasText ? <MentionText content={content} mentions={mentions} self /> : null}
     {truncated ? <Text style={text(fonts.tiny, { color: colors.bubbleSelfInk, opacity: 0.72 })}>内容过长 · 已截断</Text> : null}
   </View>;
   const width = privateWidth ?? "80%";

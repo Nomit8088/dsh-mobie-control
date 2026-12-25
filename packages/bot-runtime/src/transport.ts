@@ -4,6 +4,7 @@ import { replyReadLabels } from "./reply-action-read.ts";
 import { CoordService } from "./coord-service.ts";
 import { PrivateService, privateApprovalEnabled, privateRecordsEnabled, replyActionsEnabled } from "./private-service.ts";
 import { DispatchConfigService, dispatchConfigEnabled } from "./dispatch-config-service.ts";
+import { dispatchOwnerKey } from "./dispatch-config-ledger.ts";
 import {
   BOT_CAP_DISPATCH_CONFIG,
   BOT_DISPATCH_LOOKUP_NAMESPACES,
@@ -387,6 +388,7 @@ export class BotWssServer {
   readonly #coord?: CoordService;
   readonly #dispatchConfig?: DispatchConfigService;
   readonly #privateService: PrivateService<ConnectionContext>;
+  readonly #restoredPreviews = new WeakMap<ConnectionContext, Set<string>>();
   readonly #sandbox: BotSandboxFs;
   readonly #groups: GroupOrchestrator;
   readonly #maxFrameBytes: number;
@@ -790,6 +792,24 @@ export class BotWssServer {
         kind: "task",
         id: intent.attemptId,
         revision: intent.revision,
+      });
+    }
+  }
+
+  broadcastDispatchPreview(notice: { ownerKey: string; threadId: string; originRef: string; originRevision: number; previewId: string }): void {
+    for (const conn of this.#connections) {
+      const s = conn.session;
+      if (conn.closed || !s || !dispatchConfigEnabled(s)) continue;
+      if (!this.#admission.checkRuntimeAccess(s).allowed) continue;
+      if (dispatchOwnerKey({ nodeId: s.nodeId, accountId: s.accountId, botId: s.botId }) !== notice.ownerKey) continue;
+      this.sendFrame(conn, {
+        t: "bot/private/changed",
+        schemaVersion: 1,
+        threadId: notice.threadId,
+        kind: "preview",
+        id: notice.previewId,
+        revision: notice.originRevision,
+        originRef: notice.originRef,
       });
     }
   }
@@ -2190,6 +2210,29 @@ export class BotWssServer {
         const response = { t: "res", id: frame.id, ok: true, value } as const;
         if (Buffer.byteLength(encodeBotFrame(response)) > this.#maxFrameBytes) throw new BotError("transport/frame-too-large");
         this.sendFrame(conn, response);
+        if (frame.method === "bot/private/records" && this.#dispatchConfig && dispatchConfigEnabled(session) && !conn.closed) {
+          const spaceId = "spaceId" in frame.args && typeof frame.args.spaceId === "string" ? frame.args.spaceId : undefined;
+          const contextId = "contextId" in frame.args && typeof frame.args.contextId === "string" ? frame.args.contextId : undefined;
+          const pending = this.#dispatchConfig.latestPendingPreview(session, {
+            threadId, ...(spaceId ? { spaceId } : {}), ...(contextId ? { contextId } : {}),
+          });
+          if (pending) {
+            let sent = this.#restoredPreviews.get(conn);
+            if (!sent) { sent = new Set(); this.#restoredPreviews.set(conn, sent); }
+            if (!sent.has(pending.previewId)) {
+              sent.add(pending.previewId);
+              this.sendFrame(conn, {
+                t: "bot/private/changed",
+                schemaVersion: 1,
+                threadId,
+                kind: "preview",
+                id: pending.previewId,
+                originRef: pending.originRef,
+                revision: pending.originRevision,
+              });
+            }
+          }
+        }
         return;
       }
       if (isBotCoordMethod(frame.method)) {
@@ -3365,6 +3408,11 @@ export class BotWssServer {
       ...(personalText !== undefined ? this.#coord?.hooks(conn,session,threadId,turnId,assertAccess,personalText) : {}),
       scope: threadId === session.scope.threadId ? session.scope : { ...session.scope, threadId },
       ...(!dedicated && session.context.routeOptions && !args.attachments?.length ? { routeChoice } : {}),
+      ...(this.#dispatchConfig && dispatchConfigEnabled(session) ? {
+        presentDispatchSheet: async choice =>
+          this.#dispatchConfig!.presentVerified(session, { threadId }, turnId, `user:${turnId}`, choice, controller.signal),
+        pendingDispatchContext: this.#dispatchConfig.pendingContextSummary(session, { threadId }),
+      } : {}),
       ...(privateRecordsEnabled(session) ? { privateRecords: true } : {}),
       ...(replyActionsEnabled(session) ? { replyActions: true } : {}),
       ...(read ? { replyAction: read.action, appConnectorActor: appConnectorAccessForSession(this.#admission, session) } : {}),

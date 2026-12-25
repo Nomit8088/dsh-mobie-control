@@ -194,6 +194,42 @@ export interface BotSendTurnInput {
   /** Interactive target selection, scoped to this turn. Selection is never a write approval. */
   readonly routeChoice?: (targets: import("../execution-target.ts").ExecutionTargets, signal: AbortSignal,
     checkTurn: () => void) => Promise<RouteChoice | undefined>;
+  /** CET-055: open the prefilled confirmation sheet instead of creating a session from the model tool. */
+  readonly presentDispatchSheet?: (choice: {
+    target: import("@dsh-mobile/protocol").DispatchTarget;
+    hostName: string;
+    workspaceName: string;
+    sessionName?: string;
+    instruction: string;
+    title?: string;
+    recommendedPick?: {
+      provider?: string;
+      model: string;
+      reasoningEffort?: string;
+    };
+  }) => Promise<
+    | {
+        readonly status: "opened";
+        readonly originRef: string;
+        readonly originRevision: number;
+        readonly previewId: string;
+        readonly confirmId: string;
+        readonly ready: boolean;
+        readonly choice?: import("@dsh-mobile/protocol").DispatchModelChoice;
+        readonly reasonCode?: string;
+      }
+    | {
+        readonly status: "existing_task";
+        readonly dispatchId: string;
+        readonly attemptId: string;
+        readonly delivery: string;
+        readonly result: string;
+        readonly hostName: string;
+        readonly workspaceName: string;
+      }
+  >;
+  /** Read-only summary of any active unconfirmed dispatch preview in this topic for multi-turn continuity. */
+  readonly pendingDispatchContext?: string;
   /** Google Workspace access bound to the originating account's authenticated Bot session. */
   readonly google?: {
     readonly services: readonly BotGoogleService[];

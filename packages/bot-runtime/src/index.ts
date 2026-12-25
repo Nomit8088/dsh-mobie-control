@@ -542,6 +542,9 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
         onTaskChanged: intent => {
           serverRef?.broadcastDispatchTaskChanged(intent);
         },
+        onDispatchPreview: notice => {
+          serverRef?.broadcastDispatchPreview(notice);
+        },
       })
     : undefined;
   const spaceRuntime = spacesOn ? new BotSpaceRuntime({

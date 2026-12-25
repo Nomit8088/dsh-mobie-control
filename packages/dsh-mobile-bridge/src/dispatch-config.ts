@@ -51,6 +51,9 @@ const asArr = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
 const nonEmpty = (v: unknown): v is string => typeof v === "string" && v.length > 0;
 const idToken = (v: unknown, max = 256): v is string =>
   typeof v === "string" && v.length > 0 && v.length <= max && /^[A-Za-z0-9._:@+-]+$/u.test(v);
+const modelIdToken = (v: unknown, max = 256): v is string =>
+  typeof v === "string" && v.length > 0 && v.length <= max && /^[A-Za-z0-9._:@+/-]+$/u.test(v) && !v.includes("..");
+const CATALOG_FRESHNESS_TTL_MS = 10 * 60_000;
 const display = (v: unknown, max: number, fallback: string): string =>
   (nonEmpty(v) ? v : fallback).replace(/[\u0000-\u001f\u007f-\u009f]/gu, " ").trim().slice(0, max) || fallback.slice(0, max);
 
@@ -133,7 +136,7 @@ function sameHostSelection(
 
 function parseRawSelection(raw: unknown): { provider: string; model: string; reasoningEffort?: string } | undefined {
   const r = asRow(raw);
-  if (!idToken(r.provider) || !idToken(r.model)) return undefined;
+  if (!modelIdToken(r.provider) || !modelIdToken(r.model)) return undefined;
   const effort = r.reasoningEffort;
   if (effort !== undefined && !idToken(effort)) return undefined;
   return { provider: r.provider, model: r.model, ...(effort !== undefined ? { reasoningEffort: effort } : {}) };
@@ -241,7 +244,7 @@ function verifyChoiceMatchesHeader(
 ): "matched" | "mismatch" | "unknown" {
   const cfg = asRow(header.config);
   const defaults = asRow(header.adapterDefaults);
-  if (!idToken(cfg.provider) || !idToken(cfg.model)) return "unknown";
+  if (!modelIdToken(cfg.provider) || !modelIdToken(cfg.model)) return "unknown";
   if (cfg.provider !== requested.provider || cfg.model !== requested.model) return "mismatch";
   const actualEffort = cfg.reasoningEffort === undefined ? undefined : idToken(cfg.reasoningEffort) ? cfg.reasoningEffort : null;
   if (actualEffort === null) return "unknown";
@@ -265,7 +268,7 @@ function verifyChoiceMatchesHeader(
 function headerToChoice(header: Row, requestedFallback: DispatchModelChoice): DispatchModelChoice | null {
   const cfg = asRow(header.config);
   const defaults = asRow(header.adapterDefaults);
-  if (!idToken(cfg.provider) || !idToken(cfg.model)) return null;
+  if (!modelIdToken(cfg.provider) || !modelIdToken(cfg.model)) return null;
   if (cfg.reasoningEffort === undefined) {
     return { provider: cfg.provider, model: cfg.model, effortMode: "unsupported" };
   }
@@ -532,14 +535,14 @@ export class DispatchConfigService {
     const byKey = new Map<string, DispatchModelOption>();
     for (const rawGroup of asArr(obj.groups)) {
       const group = asRow(rawGroup);
-      if (!idToken(group.id)) {
+      if (!modelIdToken(group.id)) {
         partial = true;
         continue;
       }
       const providerId = group.id;
       for (const rawModel of asArr(group.models)) {
         const m = asRow(rawModel);
-        if (!idToken(m.id)) {
+        if (!modelIdToken(m.id)) {
           partial = true;
           continue;
         }
@@ -593,7 +596,7 @@ export class DispatchConfigService {
       defaultSelection ? [defaultSelection.provider, defaultSelection.model, defaultSelection.reasoningEffort ?? null] : null,
       partial,
       models.map(m => [m.provider, m.model, m.effortSupport, m.efforts, m.defaultEffort ?? null]),
-      failures.map(f => idToken(asRow(f).id) ? asRow(f).id : "unknown").sort(),
+      failures.map(f => modelIdToken(asRow(f).id) ? asRow(f).id : "unknown").sort(),
     ]));
     return { catalogRevision, defaultSelection, models, byKey, partial };
   }
@@ -686,7 +689,6 @@ export class DispatchConfigService {
     const page = snap.models.slice(start, start + limit);
     const nextCursor = start + page.length < snap.models.length ? `p_${start + page.length}` : undefined;
     const now = deps.now?.() ?? scope.trustedNow?.() ?? this.nowFn();
-    const remain = scope.leaseRemainingMs?.() ?? 20_000;
     return {
       catalogRevision: snap.catalogRevision,
       configRevision,
@@ -695,7 +697,7 @@ export class DispatchConfigService {
       origin,
       partial: snap.partial,
       busy,
-      expiresAt: now + Math.max(1_000, remain),
+      expiresAt: now + CATALOG_FRESHNESS_TTL_MS,
       ...(nextCursor ? { nextCursor } : {}),
     };
   }

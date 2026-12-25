@@ -75,6 +75,23 @@ export PATH="$JAVA_HOME/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-t
 
 Release APK 继续使用 [build-android.sh](../../tools/android-env/build-android.sh)；该脚本默认读取 `CETUS_TOOLCHAIN=/Volumes/EXT-1TB/android-toolchain`，不要和通用工具链的 `TOOLCHAIN_ROOT` 混用。`sdkmanager` 单独运行前必须先设置 `JAVA_HOME`。
 
+### 会话自动发布 App 密钥（本机内盘）
+
+- 密钥文件：本机内盘 APFS `~/.cetus-release/app-release.key`（目录 `0700`、文件 `0600`，43 字符 base64url 32 字节独立发布密钥），与 `tx_server:/etc/cetus/keys/app-release.key`（`/etc/cetus/platform.env` 中 `CETUS_APP_RELEASE_KEY_FILE=/etc/cetus/keys/app-release.key`）一一对应；独立于 `CETUS_APK_UPLOAD_KEY_FILE`，且不存放在外置 `noowners` 盘上。
+- 环境变量：`~/.zshrc` 与 `/Volumes/EXT-1TB/toolchain/env.sh` 已导出 `CETUS_PLATFORM_ORIGIN="https://www.timonstack.cloud"` 和 `CETUS_APP_RELEASE_KEY_FILE="$HOME/.cetus-release/app-release.key"`（仅记录路径与公网 origin，不包含密钥正文）。
+- 发布命令：构建并核对签名 APK 后，直接运行：
+
+```bash
+pnpm release:app \
+  --origin "$CETUS_PLATFORM_ORIGIN" \
+  --apk /Volumes/EXT-1TB/android-toolchain/out/cetus-<ver>-vc<code>-release.apk \
+  --secrets /Volumes/EXT-1TB/android-toolchain/keys/official \
+  --aapt /Volumes/EXT-1TB/android-toolchain/android-sdk/build-tools/37.0.0/aapt2 \
+  --notes "<更新说明>"
+```
+
+规则与门禁见[会话自动发布 App](../gateway/operations.md#会话自动发布-app)。
+
 ## AI 运行环境（可选）
 
 `/Volumes/EXT-1TB/ai` 下有本机 AI 服务环境：Python 3.12.16/uv 0.13.9（`openwebui/venv/`）和约 22 GB 的 Ollama 模型（`qwen3:8b`、`qwen3:14b`、`huihui_ai/qwen3-abliterated:14b`）。这些不是仓库构建依赖；模型文件不要复制进项目目录。

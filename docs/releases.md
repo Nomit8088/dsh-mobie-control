@@ -7,7 +7,7 @@
 | 产品 | 包 | 当前源码版本 | Tag |
 | --- | --- | --- | --- |
 | DSH 插件 | `@dsh-mobile/bridge` | 0.2.0 | `bridge/v0.2.0` |
-| Android App | `@dsh-mobile/mobile` | 0.7.12 / versionCode 38 | `app/v0.7.12` |
+| Android App | `@dsh-mobile/mobile` | 0.7.16 / versionCode 42 | `app/v0.7.16` |
 | Gateway | `@dsh-mobile/gateway` | 0.2.0 | `gateway/v0.2.0` |
 
 上表记录当前源码版本及对应 tag 命名，不表示已经创建 tag 或完成发布。实际创建 tag 要指向包含版本、构建产物与变更记录的已验证 commit；提交、Git 推送、tag、APK 上传和服务部署分别记录授权与结果。

@@ -156,6 +156,8 @@ export declare class DispatchConfigLedger {
     savePreview(owner: DispatchOwner, operationId: string | undefined, argsDigest: string | undefined, entry: StoredPreview, now: number): StoredPreview;
     getPreview(owner: DispatchOwner, previewId: string): StoredPreview | null;
     getPreviewByConfirmId(owner: DispatchOwner, confirmId: string): StoredPreview | null;
+    getLatestPendingPreview(owner: DispatchOwner, topic: BotPrivateTopic, now: number): StoredPreview | null;
+    cancelPendingPreviewsForTopic(owner: DispatchOwner, topic: BotPrivateTopic, now: number): number;
     revisePreview(owner: DispatchOwner, topic: BotPrivateTopic, previewId: string, operationId: string, argsDigest: string, expectedRevision: number, now: number, updater: (current: StoredPreview) => StoredPreview): StoredPreview;
     /**
      * Single atomic claim transaction shared across ordinary, plan, detached, and personal entries.

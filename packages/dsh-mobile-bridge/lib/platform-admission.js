@@ -299,43 +299,53 @@ export class PlatformAdmissionGate {
                 ? this.botDsh.taskLeaseValid?.(signed, time) ? undefined : "permission/denied"
                 : this.botDsh.leaseError(signed, time);
             if (leaseError)
-                return { admit: false, code: leaseError };
+                return this.denyBotDsh(signed.purpose, leaseError === "permission/denied" ? "lease" : leaseError, leaseError);
             const lease = signed.payload;
             if (lease.hostId !== this.hostId || lease.hostPublicKey !== this.botDsh.hostPublicKey) {
-                return { admit: false, code: "auth/invalid" };
+                return this.denyBotDsh(signed.purpose, "host-key", "auth/invalid");
             }
             if (time.now < lease.issuedAt || time.now >= lease.expiresAt || lease.expiresAt - lease.issuedAt > BOT_DSH_LEASE_MAX_MS) {
-                return { admit: false, code: "auth/expired" };
+                return this.denyBotDsh(signed.purpose, "lease-window", "auth/expired");
             }
             const policy = this.authority.effectivePolicy();
             if (!policy || policy.mode !== "exclusive" || time.now < policy.issuedAt || time.now >= policy.expiresAt) {
-                return { admit: false, code: "instance/mode-blocked" };
+                return this.denyBotDsh(signed.purpose, "mode", "instance/mode-blocked");
             }
             if (this.verified?.() !== true)
-                return { admit: false, code: "authority/unavailable" };
-            if (signed.purpose !== "bot-task-lease" && lease.policyRevision !== undefined && lease.policyRevision !== policy.policyRevision) {
-                return { admit: false, code: "permission/denied" };
-            }
+                return this.denyBotDsh(signed.purpose, "unverified", "authority/unavailable");
+            // A bot-dsh lease is only 25 seconds. Policy revision also moves for unrelated
+            // control updates, so a matching host grant stays valid until that grant changes.
             const member = policy.members.find(({ accountId }) => accountId === lease.accountId);
             const grant = policy.botHostGrants?.find(({ accountId, nodeId }) => accountId === lease.accountId && nodeId === lease.nodeId);
             if (signed.purpose === "bot-task-lease" && signed.payload.policyRevision !== policy.policyRevision) {
-                return { admit: false, code: "permission/denied" };
+                return this.denyBotDsh(signed.purpose, "policy-revision", "permission/denied");
             }
-            if (policy.hostId !== lease.hostId || policy.hostStatus !== "enabled" || policy.hostApproval !== "approved"
-                || policy.exclusiveOwnerAccountId !== lease.accountId || policy.hostEpoch !== lease.authEpoch.host
-                || member?.status !== "enabled" || member.membershipEpoch !== lease.authEpoch.membership
-                || !grant || grant.grantEpoch !== lease.botHostGrantEpoch || grant.nodeKeyFingerprint !== lease.nodeKeyFingerprint
-                || !isPlatformBase64url(grant.nodePublicKey, 32) || ed25519Fingerprint(grant.nodePublicKey) !== lease.nodeKeyFingerprint
-                || grant.authEpoch.account !== lease.authEpoch.account || grant.authEpoch.host !== lease.authEpoch.host
-                || grant.authEpoch.membership !== lease.authEpoch.membership || grant.authEpoch.node !== lease.authEpoch.node) {
-                return { admit: false, code: "permission/denied" };
-            }
+            const grantReason = policy.hostId !== lease.hostId ? "host-id"
+                : policy.hostStatus !== "enabled" ? "host-status"
+                    : policy.hostApproval !== "approved" ? "host-approval"
+                        : policy.exclusiveOwnerAccountId !== lease.accountId ? "owner"
+                            : policy.hostEpoch !== lease.authEpoch.host ? "host-epoch"
+                                : member?.status !== "enabled" ? "member"
+                                    : !member || member.membershipEpoch !== lease.authEpoch.membership ? "membership-epoch"
+                                        : !grant ? "grant-missing"
+                                            : grant.grantEpoch !== lease.botHostGrantEpoch ? "grant-epoch"
+                                                : grant.nodeKeyFingerprint !== lease.nodeKeyFingerprint ? "node-fingerprint"
+                                                    : !isPlatformBase64url(grant.nodePublicKey, 32) || ed25519Fingerprint(grant.nodePublicKey) !== lease.nodeKeyFingerprint ? "node-key"
+                                                        : grant.authEpoch.account !== lease.authEpoch.account || grant.authEpoch.host !== lease.authEpoch.host
+                                                            || grant.authEpoch.membership !== lease.authEpoch.membership || grant.authEpoch.node !== lease.authEpoch.node ? "auth-epoch"
+                                                            : null;
+            if (grantReason || !grant)
+                return this.denyBotDsh(signed.purpose, grantReason ?? "grant-missing", "permission/denied");
             const configMandatory = Boolean(this.botDsh.configMandatory || grant.configPolicy?.mandatory);
             return { admit: true, expiresInMs: Math.min(lease.expiresAt, policy.expiresAt) - time.now, grant, configMandatory };
         }
         catch {
-            return { admit: false, code: "authority/unavailable" };
+            return this.denyBotDsh(signed.purpose, "exception", "authority/unavailable");
         }
+    }
+    denyBotDsh(purpose, reason, code) {
+        console.warn(JSON.stringify({ component: "bot-dsh-admission", purpose, reason, hostId: this.hostId }));
+        return { admit: false, code };
     }
     /** Re-authorize paired ordinary + config leases against applied policy and signing trust (CET-055). */
     recheckBotDshConfig(ordinary, configLease, ordinaryDigestHex) {

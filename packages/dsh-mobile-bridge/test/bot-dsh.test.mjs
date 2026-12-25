@@ -94,6 +94,8 @@ test("Bot leases require live persisted exclusive membership, exact grant epochs
   f.setTime(f.now);
   assert.equal(handshakes().offer({ ...offer, lease: { ...signed, payload: { ...signed.payload, expiresAt: f.now + BOT_DSH_LEASE_MAX_MS + 1 } } }).code,
     "protocol/bad-frame");
+  f.install();
+  assert.equal(handshakes().offer(f.offer(f.lease({ policyRevision: 1 }))).t, "platform/bot-challenge");
 });
 
 test("Timeline read is negotiated independently from the legacy observe capability", async t => {

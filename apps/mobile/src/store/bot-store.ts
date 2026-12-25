@@ -1112,6 +1112,7 @@ export class BotStore {
       now: () => this.now(),
       onOpenFile: coord => this.privateDispatchHandlers.onOpenFile?.(coord),
       onOpenWorkbench: coord => this.privateDispatchHandlers.onOpenWorkbench?.(coord),
+      onError: message => this.privateDispatchHandlers.onError?.(message),
     });
     this.groups = new BotGroupStore(options);
     this.skillResources = new SkillResourcesStore({ account: options.account, crypto: options.crypto, now: options.now });
@@ -1166,10 +1167,12 @@ export class BotStore {
   private privateDispatchHandlers: {
     onOpenFile?: (coord: { hostId: string; sessionId: string; seq: number; index: number; name: string }) => void;
     onOpenWorkbench?: (coord: { hostId: string; hostName: string; sessionId: string; workspaceName: string }) => void;
+    onError?: (message: string) => void;
   } = {};
   setPrivateDispatchHandlers(handlers: {
     onOpenFile?: (coord: { hostId: string; sessionId: string; seq: number; index: number; name: string }) => void;
     onOpenWorkbench?: (coord: { hostId: string; hostName: string; sessionId: string; workspaceName: string }) => void;
+    onError?: (message: string) => void;
   }): void {
     this.privateDispatchHandlers = handlers;
   }
@@ -2948,10 +2951,18 @@ export class BotStore {
         if (frame.expiresAt) this.safeEmitNotificationSignal({ ...common, action: "signal", privateApproval: true, urgent: true, expiresAt: frame.expiresAt });
         else this.safeEmitNotificationSignal({ ...common, action: "revoke" });
       }
-      if (frame.threadId === this.currentThreadId(this.connection) && (frame.kind === "card" || frame.kind === "task" || active.streaming === null)) {
+      if (frame.threadId === this.currentThreadId(this.connection) && (frame.kind === "card" || frame.kind === "task" || frame.kind === "preview" || active.streaming === null)) {
         if (frame.kind === "action") {
           if (!this.replyActions.get().some(item => item.setRevision === frame.revision)) return;
           this.replyActions.clear();
+        }
+        if (frame.kind === "preview") {
+          void this.privateDispatch.openFromActionResult({
+            originRef: frame.originRef,
+            originRevision: frame.revision,
+            previewId: frame.id,
+          });
+          return;
         }
         if (frame.kind === "task") {
           const prev = this.privateDispatch.getSnapshot().tasks;
