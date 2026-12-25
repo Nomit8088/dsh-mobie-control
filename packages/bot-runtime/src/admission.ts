@@ -29,6 +29,7 @@ import {
   BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH,
   BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_CAP_REPLY_ACTIONS,
   BOT_CAP_DISPATCH_CONFIG,
+  BOT_CAP_DISPATCH_RECEIPTS,
   BOT_CAP_MODEL_OPTIONS,
   BOT_CAP_REASONING,
   BOT_CAP_RECENT_HISTORY,
@@ -1265,7 +1266,8 @@ export class BotAdmissionController {
       loginAbsoluteExpiresAt: anchor.loginAbsoluteExpiresAt, scope,
       context: { ...groupContext, botId, threadId: scope.threadId, authEpoch: subject.authEpoch,
         negotiatedCaps: groupContext.negotiatedCaps.filter(cap => cap !== BOT_CAP_PRIVATE_RECORDS && cap !== BOT_CAP_PRIVATE_APPROVAL
-          && cap !== BOT_CAP_PRIVATE_LEGACY_LIVE && cap !== BOT_CAP_REPLY_ACTIONS && cap !== BOT_CAP_DISPATCH_CONFIG),
+          && cap !== BOT_CAP_PRIVATE_LEGACY_LIVE && cap !== BOT_CAP_REPLY_ACTIONS && cap !== BOT_CAP_DISPATCH_CONFIG
+          && cap !== BOT_CAP_DISPATCH_RECEIPTS),
         capabilityPacks: scope.capabilityPacks, modelCatalog: scope.allowedModels, selectedModel: scope.defaultModel ?? null,
         activeTurn: null, pendingConfirmations: [] },
     };
@@ -1724,14 +1726,15 @@ export class BotNodeHandshakeSession {
       && admission.accountPolicy.spaces !== undefined;
     const negotiatedCaps = this.#offeredCaps.filter(cap => {
       if (admission.kind === "shared") return cap === BOT_CAP_CORE || cap === BOT_CAP_GROUPS || cap === BOT_CAP_MULTI_USER_GROUPS;
-      if (cap === BOT_CAP_PRIVATE_RECORDS || cap === BOT_CAP_PRIVATE_APPROVAL || cap === BOT_CAP_PRIVATE_LEGACY_LIVE || cap === BOT_CAP_REPLY_ACTIONS || cap === BOT_CAP_DISPATCH_CONFIG) {
+      if (cap === BOT_CAP_PRIVATE_RECORDS || cap === BOT_CAP_PRIVATE_APPROVAL || cap === BOT_CAP_PRIVATE_LEGACY_LIVE || cap === BOT_CAP_REPLY_ACTIONS || cap === BOT_CAP_DISPATCH_CONFIG || cap === BOT_CAP_DISPATCH_RECEIPTS) {
         return !lease.groupScope && lease.botId !== BOT_SHARED_GROUP_ANCHOR && !scope.threadId.startsWith("group:")
           && (cap !== BOT_CAP_REPLY_ACTIONS || !isBotCoordTopicId(scope.threadId))
-          && (cap !== BOT_CAP_DISPATCH_CONFIG || (!isBotCoordTopicId(scope.threadId) && scope.permissions.dshDispatch === true
+          && ((cap !== BOT_CAP_DISPATCH_CONFIG && cap !== BOT_CAP_DISPATCH_RECEIPTS) || (!isBotCoordTopicId(scope.threadId) && scope.permissions.dshDispatch === true
             && this.#offeredCaps.includes(BOT_CAP_PRIVATE_APPROVAL) && this.#offeredCaps.includes(BOT_CAP_DSH_DISPATCH)))
+          && (cap !== BOT_CAP_DISPATCH_RECEIPTS || this.#offeredCaps.includes(BOT_CAP_DISPATCH_CONFIG))
           && this.#offeredCaps.includes(BOT_CAP_THREADS) && this.#offeredCaps.includes(BOT_CAP_PRIVATE_RECORDS)
           && (cap !== BOT_CAP_PRIVATE_LEGACY_LIVE || this.#offeredCaps.includes(BOT_CAP_PRIVATE_APPROVAL))
-          && this.#controller.privateChatEnabled(lease.accountId, cap === BOT_CAP_PRIVATE_LEGACY_LIVE ? BOT_CAP_PRIVATE_APPROVAL : cap);
+          && this.#controller.privateChatEnabled(lease.accountId, cap === BOT_CAP_PRIVATE_LEGACY_LIVE ? BOT_CAP_PRIVATE_APPROVAL : cap === BOT_CAP_DISPATCH_RECEIPTS ? BOT_CAP_DISPATCH_CONFIG : cap);
       }
       if (cap === BOT_CAP_SPACES) return spacesOffered;
       if (cap === BOT_CAP_KNOWLEDGE) return spacesOffered && this.#controller.knowledgeEnabled() && scope.permissions.connectors;

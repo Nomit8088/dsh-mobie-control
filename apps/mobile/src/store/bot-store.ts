@@ -148,6 +148,8 @@ import {
   type BotContextV1,
   type BotDeliverableChunk,
   type BotDeliverableSummary,
+  type BotDispatchReceiptMeta,
+  type BotDispatchReceiptMilestone,
   type BotDshConnectionRequest,
   type BotDshConnectionView,
   type BotDshDispatchReceipt,
@@ -339,6 +341,8 @@ export interface BotChatMessage {
   readonly truncated?: true;
   readonly deliverables?: readonly BotDeliverableSummary[];
   readonly dshDispatches?: readonly BotDshDispatchReceipt[];
+  /** Controlled zero-LLM follow-up receipt metadata emitted on authoritative task milestones. */
+  readonly dispatchReceipt?: BotDispatchReceiptMeta;
   readonly sources?: readonly BotTurnSource[];
   readonly memoryEvents?: readonly BotMemoryChangeEvent[];
   /** `bot/v1/thread-suggest`: the Bot suggests continuing the triggering request in a new thread. */
@@ -844,6 +848,39 @@ function sameSession(a: PlatformSessionRecord | null, b: PlatformSessionRecord |
   );
 }
 
+const RECEIPT_MILESTONES: ReadonlySet<string> = new Set<BotDispatchReceiptMilestone>([
+  "needs_user",
+  "succeeded",
+  "turn_end",
+  "failed",
+  "interrupted",
+  "cancelled",
+]);
+
+function parseBotDispatchReceiptMeta(raw: unknown): BotDispatchReceiptMeta | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.dispatchId !== "string" || !r.dispatchId || typeof r.attemptId !== "string" || !r.attemptId) return undefined;
+  if (typeof r.milestone !== "string" || !RECEIPT_MILESTONES.has(r.milestone)) return undefined;
+  if (typeof r.hostId !== "string" || !r.hostId || typeof r.hostName !== "string" || typeof r.workspaceName !== "string") return undefined;
+  const files = Array.isArray(r.files)
+    ? r.files.filter((f): f is { ref: string; name: string } =>
+        Boolean(f && typeof f === "object" && typeof (f as { ref?: unknown }).ref === "string" && typeof (f as { name?: unknown }).name === "string"))
+        .map(f => ({ ref: f.ref, name: f.name }))
+    : undefined;
+  return {
+    dispatchId: r.dispatchId,
+    attemptId: r.attemptId,
+    milestone: r.milestone as BotDispatchReceiptMilestone,
+    hostId: r.hostId,
+    hostName: r.hostName,
+    workspaceName: r.workspaceName,
+    ...(typeof r.sessionId === "string" && r.sessionId ? { sessionId: r.sessionId } : {}),
+    ...(files?.length ? { files } : {}),
+    ...(typeof r.verifiedAt === "number" && Number.isFinite(r.verifiedAt) ? { verifiedAt: r.verifiedAt } : {}),
+  };
+}
+
 function mergeHistoryItems(
   existing: readonly BotChatMessage[],
   incoming: readonly BotHistoryItem[],
@@ -853,30 +890,36 @@ function mergeHistoryItems(
   for (const item of incoming) {
     if (item.role !== "user" && item.role !== "assistant") continue;
     const dshDispatches = parseBotDshDispatches(item.dshDispatches);
+    const dispatchReceipt = item.role === "assistant" ? parseBotDispatchReceiptMeta(item.dispatchReceipt) : undefined;
     const turnError = item.role === "user" && item.turnError && typeof item.turnError.code === "string"
       && typeof item.turnError.message === "string" && item.turnError.message.trim().length > 0
       ? { code: item.turnError.code.slice(0, 64), message: item.turnError.message.slice(0, 300) }
       : undefined;
-    mapped.push({
+    const msg: BotChatMessage = {
       messageId: item.messageId,
       role: item.role,
       text: item.text,
       createdAt: item.createdAt,
       ...(dshDispatches?.length ? { dshDispatches } : {}),
+      ...(dispatchReceipt ? { dispatchReceipt } : {}),
       ...(isBotTurnSources(item.sources) ? { sources: item.sources } : {}),
       ...(isBotMemoryChangeEvents(item.memoryEvents) ? { memoryEvents: item.memoryEvents } : {}),
       ...(item.role === "assistant" && isBotThreadSuggestion(item.threadSuggestion) ? { threadSuggestion: item.threadSuggestion } : {}),
       ...(turnError ? { turnError } : {}),
-    });
+    };
+    if (item.role === "assistant" && typeof item.turnId === "string" && item.turnId.length > 0) {
+      replyTurns.set(msg, item.turnId);
+    }
+    mapped.push(msg);
   }
   if (mode === "replace") {
     const previous = new Map(existing.map(message => [message.messageId, message] as const));
     return mapped.map(message => {
       const old = previous.get(message.messageId);
       if (!old) return message;
-      const { truncated: _cachedPreview, dshDispatches: _previousDshDispatches, ...metadata } = old;
+      const { truncated: _cachedPreview, dshDispatches: _previousDshDispatches, dispatchReceipt: _previousReceipt, ...metadata } = old;
       const merged = { ...metadata, ...message };
-      const turnId = replyTurnId(old);
+      const turnId = replyTurnId(message) ?? replyTurnId(old);
       if (turnId && merged.role === "assistant") replyTurns.set(merged, turnId);
       return merged;
     });
@@ -1113,6 +1156,26 @@ export class BotStore {
       onOpenFile: coord => this.privateDispatchHandlers.onOpenFile?.(coord),
       onOpenWorkbench: coord => this.privateDispatchHandlers.onOpenWorkbench?.(coord),
       onError: message => this.privateDispatchHandlers.onError?.(message),
+      onTaskUpdated: task => {
+        const conn = this.connection;
+        const active = this.snapshot.active;
+        const receiptId = task.receiptMessageId;
+        if (!conn || !active || !receiptId) return;
+        const currentThread = this.currentThreadId(conn);
+        if (task.source.threadId !== currentThread) return;
+        const key = `${active.nodeId}\0${active.botId}\0${currentThread}\0${receiptId}`;
+        if (active.messages.some(m => m.messageId === receiptId)) {
+          this.seenDispatchReceipts.add(key);
+          this.dispatchReceiptRetries.delete(key);
+          this.pendingDispatchReceipts.delete(key);
+          return;
+        }
+        if (this.seenDispatchReceipts.has(key)) return;
+        if (this.seenDispatchReceipts.size > 512) this.seenDispatchReceipts.clear();
+        if (this.dispatchReceiptRetries.size > 512) this.dispatchReceiptRetries.clear();
+        this.pendingDispatchReceipts.set(key, { conn, threadId: currentThread, receiptId });
+        this.drainDispatchReceiptRefreshes();
+      },
     });
     this.groups = new BotGroupStore(options);
     this.skillResources = new SkillResourcesStore({ account: options.account, crypto: options.crypto, now: options.now });
@@ -1186,6 +1249,78 @@ export class BotStore {
   private readonly details = new WeakMap<BotPrivateCard, BotPrivateCardResult>();
   private readonly ownerKeys = new WeakMap<BotContextV1, { scope: string; login: string }>();
   private readonly bindConflicts = new Set<string>();
+  private readonly seenDispatchReceipts = new Set<string>();
+  private readonly dispatchReceiptRetries = new Map<string, number>();
+  private readonly pendingDispatchReceipts = new Map<string, { conn: BotConnectionHandle; threadId: string; receiptId: string }>();
+  private dispatchReceiptRefreshInFlight: { conn: BotConnectionHandle; threadId: string } | null = null;
+  private dispatchReceiptRetryTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private drainDispatchReceiptRefreshes(): void {
+    if (this.dispatchReceiptRefreshInFlight || this.pendingDispatchReceipts.size === 0) return;
+    const conn = this.connection;
+    const active = this.snapshot.active;
+    if (!conn || !active) {
+      this.pendingDispatchReceipts.clear();
+      return;
+    }
+    const threadId = this.currentThreadId(conn);
+    const batchKeys: string[] = [];
+    for (const [key, entry] of this.pendingDispatchReceipts) {
+      if (entry.conn !== conn || entry.threadId !== threadId) {
+        this.pendingDispatchReceipts.delete(key);
+        continue;
+      }
+      if (active.messages.some(m => m.messageId === entry.receiptId)) {
+        this.seenDispatchReceipts.add(key);
+        this.dispatchReceiptRetries.delete(key);
+        this.pendingDispatchReceipts.delete(key);
+        continue;
+      }
+      batchKeys.push(key);
+    }
+    if (!batchKeys.length) return;
+    if (this.dispatchReceiptRetryTimer) {
+      clearTimeout(this.dispatchReceiptRetryTimer);
+      this.dispatchReceiptRetryTimer = null;
+    }
+    this.dispatchReceiptRefreshInFlight = { conn, threadId };
+    void this.refreshRecoveryHistory(conn).finally(() => {
+      if (this.dispatchReceiptRefreshInFlight?.conn === conn && this.dispatchReceiptRefreshInFlight.threadId === threadId) {
+        this.dispatchReceiptRefreshInFlight = null;
+      }
+      if (this.connection !== conn || this.currentThreadId(conn) !== threadId) return;
+      const latestMessages = this.snapshot.active?.messages ?? [];
+      let needsRetry = false;
+      for (const key of batchKeys) {
+        const entry = this.pendingDispatchReceipts.get(key);
+        if (!entry || entry.conn !== conn || entry.threadId !== threadId) continue;
+        if (latestMessages.some(m => m.messageId === entry.receiptId)) {
+          this.seenDispatchReceipts.add(key);
+          this.dispatchReceiptRetries.delete(key);
+          this.pendingDispatchReceipts.delete(key);
+          continue;
+        }
+        const attempts = (this.dispatchReceiptRetries.get(key) ?? 0) + 1;
+        if (attempts >= 3) {
+          this.seenDispatchReceipts.add(key);
+          this.dispatchReceiptRetries.delete(key);
+          this.pendingDispatchReceipts.delete(key);
+        } else {
+          this.dispatchReceiptRetries.set(key, attempts);
+          needsRetry = true;
+        }
+      }
+      if (needsRetry || this.pendingDispatchReceipts.size > 0) {
+        if (!this.dispatchReceiptRetryTimer) {
+          this.dispatchReceiptRetryTimer = setTimeout(() => {
+            this.dispatchReceiptRetryTimer = null;
+            this.drainDispatchReceiptRefreshes();
+          }, 250);
+          this.dispatchReceiptRetryTimer.unref?.();
+        }
+      }
+    });
+  }
   private publish(next: BotStoreSnapshot): void {
     const current = next.active;
     if (current?.tasks) {
@@ -2969,7 +3104,7 @@ export class BotStore {
           const match = Object.values(prev).find(t => t.attemptId === frame.id);
           // Only re-inspect when the pushed revision is strictly newer (breaks changed -> inspect loops).
           if (!match || frame.revision > match.revision) {
-            if (match) void this.privateDispatch.inspectTask(match.dispatchId, match.attemptId);
+            if (match) void this.privateDispatch.inspectTask(match.dispatchId, match.attemptId, { silent: true });
             else void this.refreshPrivateRecords();
           }
           return;
@@ -3709,12 +3844,13 @@ export class BotStore {
       const history = (await conn.rpc("bot/history", { threadId: targetThreadId, limit: 40, ...historyOrder(conn.context) })) as BotHistoryPage;
       if (!this.isCurrentAuthorizedConnection(conn) || (history.threadId !== undefined && history.threadId !== targetThreadId)) return false;
       const active = this.snapshot.active;
-      if (active && active.messages === latestMessages && (active.activeThreadId ?? conn.context.threadId) === targetThreadId) {
-        const next = applyLatestHistory(active, history, Boolean(historyOrder(conn.context)));
-        this.updateActive(a => ({ ...a, ...next }));
-        const dirEntry = this.snapshot.bots.find(b => b.nodeId === active.nodeId && b.bot.botId === active.botId);
-        this.persistActiveHistory(next.messages, next.hasMoreHistory, dirEntry);
+      if (!active || active.messages !== latestMessages || (active.activeThreadId ?? conn.context.threadId) !== targetThreadId) {
+        return false;
       }
+      const next = applyLatestHistory(active, history, Boolean(historyOrder(conn.context)));
+      this.updateActive(a => ({ ...a, ...next }));
+      const dirEntry = this.snapshot.bots.find(b => b.nodeId === active.nodeId && b.bot.botId === active.botId);
+      this.persistActiveHistory(next.messages, next.hasMoreHistory, dirEntry);
       return true;
     } catch {
       return false;
@@ -3787,6 +3923,14 @@ export class BotStore {
     this.replyActions.clear(true);
     this.privateSteps.reset();
     this.privateDispatch.reset();
+    this.seenDispatchReceipts.clear();
+    this.dispatchReceiptRetries.clear();
+    this.pendingDispatchReceipts.clear();
+    this.dispatchReceiptRefreshInFlight = null;
+    if (this.dispatchReceiptRetryTimer) {
+      clearTimeout(this.dispatchReceiptRetryTimer);
+      this.dispatchReceiptRetryTimer = null;
+    }
     this.updateActive(a => !a.privateCards && !a.privateOperations && !a.actionUncertain ? a : {
       ...a, privateCards: undefined, privateOperations: undefined, privateChecking: undefined, privateServerOffset: undefined, actionUncertain: undefined,
     });

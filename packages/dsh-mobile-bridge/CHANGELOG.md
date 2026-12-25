@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- CET-066 在 `/mobile/bot-v1`（复用 `dispatch/inspect` 租约与 `x-cetus-dispatch-watch: dispatch/watch-v1` 协商头，零 Gateway 租约变更）新增受限只读 `dispatch/watch` / `dispatch/unwatch` 与零正文 `dispatch/changed` 提示推送：复用既有 `ctx.on("session/event")`（`step/start`、`assistant/message`、`turn/end`，严格要求 `session.header.id === sessionId` 并过滤恢复种子/`forked`/子代理）与 `PendingManager.onSessionPendingChange`（`needs_user` / `pending_resolved`，后者仅在真实终结或存在剩余挂起时触发并经 `try/catch` 隔离）；`dispatch/inspect` 的可选 `pendingInteraction` 仅对协商 `dispatch/watch-v1` 的客户端输出，避免破坏旧节点严格解码，`socket.send` 异常返回 `false` 自动清理观察者。新增回归测试 `packages/dsh-mobile-bridge/test/dispatch-watch.test.mjs`。已重建 `lib/`；待重启 DSH 与真机验收。
+
 - 修复 `dispatch/inspect`（`verifyChoiceMatchesHeader` / `headerToChoice`）与 `catalogRevision` 对含 `/` 自定义/聚合模型 ID（如 `magpie-responses` + `codex/gpt-6.3-astra`）沿用 `idToken` 导致 `actual` 为空、`reasonCode: "header_without_attempt"` 与 `verification: "unknown"` 的缺陷，统一改用 `modelIdToken` 并补充回归测试；重建 `lib/` 后需重启 DSH 生效。
 
 - Bot DSH 租约不再因无关的策略修订被整段拒绝。授权代次、所有者和节点指纹仍必须一致；拒绝时记录不含密钥的原因。

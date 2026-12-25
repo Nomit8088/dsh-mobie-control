@@ -8,6 +8,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import {
   BOT_CAP_DISPATCH_CONFIG,
+  BOT_CAP_DISPATCH_RECEIPTS,
   BOT_DISPATCH_ACTUAL_MAX_INLINE,
   BOT_DISPATCH_CATALOG_MAX_PAGE,
   BotError,
@@ -19,6 +20,8 @@ import {
   type BotDispatchConfigMethod,
   type BotDispatchLookupArgs,
   type BotDispatchLookupResult,
+  type BotDispatchReceiptMeta,
+  type BotDispatchReceiptMilestone,
   type BotDispatchRoute,
   type BotPrivateSource,
   type BotPrivateTopic,
@@ -30,9 +33,10 @@ import {
   type DispatchTarget,
   type DispatchTargetOption,
   type DispatchWireTask,
+  type DshDispatchChangedEvent,
 } from "@dsh-mobile/protocol";
 import { nodeSha256Hex, type BotAuthenticatedSession, type BotSessionActor } from "./admission.ts";
-import type { BotDshDispatch } from "./dsh-dispatch.ts";
+import type { BotDshDispatch, DshDispatchWatchHandle } from "./dsh-dispatch.ts";
 import {
   dispatchOwnerKey,
   dispatchTopicKey,
@@ -54,6 +58,11 @@ const OPTION_TTL_MS = 10 * 60_000;
 export function dispatchConfigEnabled(session: BotAuthenticatedSession): boolean {
   return !session.groupScope && session.context.dispatchConfig === true
     && session.context.negotiatedCaps.includes(BOT_CAP_DISPATCH_CONFIG);
+}
+
+export function dispatchReceiptsEnabled(session: BotAuthenticatedSession): boolean {
+  return dispatchConfigEnabled(session)
+    && session.context.negotiatedCaps.includes(BOT_CAP_DISPATCH_RECEIPTS);
 }
 
 export interface PersistedUserMessage {
@@ -97,6 +106,24 @@ export interface DispatchConfigServiceDeps {
   readonly onTaskChanged?: (intent: StoredIntent) => void;
   /** Push `bot/private/changed(kind:"preview")` when a natural-language dispatch opens the sheet. */
   readonly onDispatchPreview?: (notice: { ownerKey: string; threadId: string; originRef: string; originRevision: number; previewId: string }) => void;
+  /** Persist a controlled zero-LLM follow-up receipt message once per `(attemptId, milestone)`. */
+  readonly onReceiptMilestone?: (info: {
+    readonly owner: DispatchOwner;
+    readonly session: BotAuthenticatedSession;
+    readonly intent: StoredIntent;
+    readonly milestone: BotDispatchReceiptMilestone;
+    readonly messageId: string;
+    readonly text: string;
+    readonly meta: BotDispatchReceiptMeta;
+    readonly at: number;
+  }) => Promise<boolean> | boolean | Promise<void> | void;
+  /** Emit a deduplicated, zero-content push notification once per `(attemptId, milestone)`. */
+  readonly onDispatchNotification?: (info: {
+    readonly session: BotAuthenticatedSession;
+    readonly intent: StoredIntent;
+    readonly milestone: BotDispatchReceiptMilestone;
+    readonly at: number;
+  }) => Promise<void> | void;
 }
 
 type StoredTargetChoice = {
@@ -302,9 +329,84 @@ function computeBinding(
   }, sha256);
 }
 
+const MILESTONE_RESULTS = new Set<BotDispatchReceiptMilestone>([
+  "needs_user",
+  "succeeded",
+  "turn_end",
+  "failed",
+  "interrupted",
+  "cancelled",
+]);
+
+function formatChoiceCompact(choice: DispatchModelChoice): string {
+  const effort = choice.effortMode === "explicit"
+    ? choice.reasoningEffort
+    : choice.effortMode === "default"
+      ? `default(${choice.effectiveDefault})`
+      : "unsupported";
+  return `${choice.provider}/${choice.model} (${effort})`;
+}
+
+function buildReceiptText(intent: StoredIntent, milestone: BotDispatchReceiptMilestone): string {
+  const shortSession = intent.boundSessionId ? intent.boundSessionId.slice(-8) : "未知";
+  const target = `${intent.hostName} · ${intent.workspaceName}（会话 ${shortSession}）`;
+  const filesNote = intent.files.length
+    ? `，已核实交付文件：${intent.files.slice(0, 5).map(f => f.name).join("、")}${intent.files.length > 5 ? ` 等 ${intent.files.length} 个` : ""}`
+    : "";
+  switch (milestone) {
+    case "needs_user":
+      return `电脑任务等待你的操作：${target}。请在工作台处理审批或提问。`;
+    case "succeeded":
+      return `电脑任务已完成（已核实执行证据）：${target}${filesNote}。可查看下方状态卡或前往工作台核对结果。`;
+    case "turn_end":
+      return `电脑任务本轮已结束，任务结果待核实：${target}${filesNote}。请查看原会话或刷新状态确认。`;
+    case "failed":
+      return `电脑任务执行失败：${target}。请前往工作台查看原会话错误详情。`;
+    case "interrupted":
+      return `电脑任务本轮已中断，任务结果待核实：${target}。请前往工作台确认进度。`;
+    case "cancelled":
+      return `电脑任务已取消：${target}。`;
+  }
+}
+
+interface WatchTargetEntry {
+  readonly dispatchId: string;
+  readonly attemptId: string;
+  readonly sendRequestId: string;
+  readonly sessionId: string;
+  readonly topic: BotPrivateTopic;
+}
+
+interface WatchPool {
+  readonly key: string;
+  readonly owner: DispatchOwner;
+  readonly hostId: string;
+  readonly route: BotDispatchRoute;
+  session: BotAuthenticatedSession;
+  readonly targets: Map<string, WatchTargetEntry>;
+  readonly watchedKeys: Set<string>;
+  handle: DshDispatchWatchHandle | null;
+  opening: Promise<void> | null;
+  abort: AbortController;
+  reconnectTimer?: ReturnType<typeof setTimeout>;
+  retryMs: number;
+  unsupportedUntil: number;
+  grantEpoch: number;
+  startedAt: number;
+  closed: boolean;
+}
+
+const WATCH_UNSUPPORTED_COOLDOWN_MS = 5 * 60_000;
+const WATCH_MAX_IDLE_MS = 10 * 60_000;
+
 export class DispatchConfigService {
   readonly #now: () => number;
   readonly #targetMeta = new Map<string, StoredTargetChoice>();
+  readonly #watchPools = new Map<string, WatchPool>();
+  readonly #inspectTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  readonly #inspectInFlight = new Map<string, Promise<void>>();
+  readonly #inspectPendingRerun = new Map<string, { pool: WatchPool; target: WatchTargetEntry }>();
+  readonly #closed = new AbortController();
 
   constructor(private readonly deps: DispatchConfigServiceDeps) {
     this.#now = deps.now ?? Date.now;
@@ -312,6 +414,322 @@ export class DispatchConfigService {
       this.deps.onTaskChanged?.(intent);
     };
     this.deps.ledger.personal.configConsumer = this.createPersonalConsumer();
+  }
+
+  close(): void {
+    this.#closed.abort();
+    for (const timer of this.#inspectTimers.values()) clearTimeout(timer);
+    this.#inspectTimers.clear();
+    for (const pool of this.#watchPools.values()) {
+      pool.closed = true;
+      if (pool.reconnectTimer) clearTimeout(pool.reconnectTimer);
+      pool.abort.abort();
+      pool.handle?.close();
+    }
+    this.#watchPools.clear();
+  }
+
+  #isWatchable(intent: StoredIntent): boolean {
+    return Boolean(
+      intent.boundSessionId
+      && intent.delivery === "accepted"
+      && (intent.result === "running" || intent.result === "pending" || intent.result === "needs_user"),
+    );
+  }
+
+  #poolKey(owner: DispatchOwner, hostId: string, route: BotDispatchRoute): string {
+    return `${dispatchOwnerKey(owner)}\0${hostId}\0${route}`;
+  }
+
+  #syncWatchForIntent(session: BotAuthenticatedSession, owner: DispatchOwner, intent: StoredIntent, detachedPersonal = false): void {
+    if (this.#closed.signal.aborted) return;
+    // Detached personal queue actors are revoked immediately when withConfigActor returns;
+    // rely on `personal_inspect_outbox` for detached personal runs rather than opening doomed watch sockets.
+    if (detachedPersonal) return;
+    if (!this.#isWatchable(intent)) {
+      this.#unwatchIntent(owner, intent);
+      return;
+    }
+    const now = this.#now();
+    const hostEpoch = this.deps.dsh.authorizedHosts(session).find(h => h.hostId === intent.target.hostId)?.grantEpoch ?? 0;
+    const sessionId = intent.boundSessionId!;
+    const poolKey = this.#poolKey(owner, intent.target.hostId, intent.route);
+    let pool = this.#watchPools.get(poolKey);
+    if (!pool) {
+      pool = {
+        key: poolKey,
+        owner,
+        hostId: intent.target.hostId,
+        route: intent.route,
+        session,
+        targets: new Map(),
+        watchedKeys: new Set(),
+        handle: null,
+        opening: null,
+        abort: new AbortController(),
+        retryMs: 1_000,
+        unsupportedUntil: 0,
+        grantEpoch: hostEpoch,
+        startedAt: now,
+        closed: false,
+      };
+      this.#watchPools.set(poolKey, pool);
+    } else {
+      pool.session = session;
+      if (hostEpoch !== pool.grantEpoch) {
+        pool.grantEpoch = hostEpoch;
+        pool.unsupportedUntil = 0;
+        pool.retryMs = 1_000;
+        pool.startedAt = now;
+      }
+    }
+    const targetKey = `${intent.dispatchId}\0${intent.attemptId}`;
+    const prev = pool.targets.get(targetKey);
+    const entry: WatchTargetEntry = {
+      dispatchId: intent.dispatchId,
+      attemptId: intent.attemptId,
+      sendRequestId: intent.sendRequestId,
+      sessionId,
+      topic: intent.topic,
+    };
+    pool.targets.set(targetKey, entry);
+    if (prev && prev.sessionId !== sessionId) pool.watchedKeys.delete(targetKey);
+    if (pool.handle && !pool.watchedKeys.has(targetKey)) {
+      const handle = pool.handle;
+      void handle.watch({
+        schemaVersion: 1,
+        dispatchId: entry.dispatchId,
+        attemptId: entry.attemptId,
+        sendRequestId: entry.sendRequestId,
+        sessionId: entry.sessionId,
+      }).then(() => {
+        if (!pool!.closed && pool!.handle === handle && pool!.targets.has(targetKey)) {
+          pool!.watchedKeys.add(targetKey);
+        }
+      }).catch(() => {
+        // Leave out of `watchedKeys` so subsequent syncs retry cleanly.
+        pool!.watchedKeys.delete(targetKey);
+      });
+      return;
+    }
+    if (!pool.handle && !pool.opening && now >= pool.unsupportedUntil && now - pool.startedAt < WATCH_MAX_IDLE_MS) {
+      this.#openPool(pool);
+    }
+  }
+
+  #unwatchIntent(owner: DispatchOwner, intent: StoredIntent): void {
+    const poolKey = this.#poolKey(owner, intent.target.hostId, intent.route);
+    const pool = this.#watchPools.get(poolKey);
+    if (!pool) return;
+    const targetKey = `${intent.dispatchId}\0${intent.attemptId}`;
+    if (!pool.targets.delete(targetKey)) return;
+    pool.watchedKeys.delete(targetKey);
+    this.#inspectPendingRerun.delete(targetKey);
+    const timer = this.#inspectTimers.get(targetKey);
+    if (timer) {
+      clearTimeout(timer);
+      this.#inspectTimers.delete(targetKey);
+    }
+    if (pool.handle) {
+      void pool.handle.unwatch({ schemaVersion: 1, dispatchId: intent.dispatchId, attemptId: intent.attemptId }).catch(() => {});
+    }
+    if (pool.targets.size === 0) {
+      pool.closed = true;
+      if (pool.reconnectTimer) clearTimeout(pool.reconnectTimer);
+      pool.abort.abort();
+      pool.handle?.close();
+      this.#watchPools.delete(poolKey);
+    }
+  }
+
+  #openPool(pool: WatchPool): void {
+    if (pool.closed || pool.opening || this.#closed.signal.aborted || !this.deps.dsh.openDispatchWatch) return;
+    if (!this.deps.admission.checkRuntimeAccess(pool.session).allowed) {
+      pool.closed = true;
+      pool.abort.abort();
+      this.#watchPools.delete(pool.key);
+      return;
+    }
+    const signal = AbortSignal.any([this.#closed.signal, pool.abort.signal]);
+    const onEvent = (ev: DshDispatchChangedEvent) => {
+      if (pool.closed) return;
+      const targetKey = `${ev.dispatchId}\0${ev.attemptId}`;
+      const target = pool.targets.get(targetKey);
+      if (!target || target.sessionId !== ev.sessionId) return;
+      const delayMs = ev.eventKind === "turn_end" || ev.eventKind === "needs_user" || ev.eventKind === "pending_resolved" ? 0 : 120;
+      const existingTimer = this.#inspectTimers.get(targetKey);
+      if (existingTimer) {
+        if (delayMs === 0) {
+          clearTimeout(existingTimer);
+          this.#inspectTimers.delete(targetKey);
+        } else {
+          return;
+        }
+      }
+      if (delayMs === 0) {
+        this.#inspectTargetSerialized(pool, target);
+      } else {
+        const timer = setTimeout(() => {
+          this.#inspectTimers.delete(targetKey);
+          if (!pool.closed) this.#inspectTargetSerialized(pool, target);
+        }, delayMs);
+        timer.unref?.();
+        this.#inspectTimers.set(targetKey, timer);
+      }
+    };
+    const openedAt = this.#now();
+    pool.opening = (async () => {
+      try {
+        const handle = await this.deps.dsh.openDispatchWatch!(pool.session, pool.hostId, pool.route, signal, onEvent);
+        if (pool.closed || signal.aborted) {
+          handle?.close();
+          return;
+        }
+        if (!handle) {
+          pool.unsupportedUntil = this.#now() + WATCH_UNSUPPORTED_COOLDOWN_MS;
+          return;
+        }
+        pool.handle = handle;
+        pool.watchedKeys.clear();
+        for (const entry of [...pool.targets.values()]) {
+          const targetKey = `${entry.dispatchId}\0${entry.attemptId}`;
+          try {
+            await handle.watch({
+              schemaVersion: 1,
+              dispatchId: entry.dispatchId,
+              attemptId: entry.attemptId,
+              sendRequestId: entry.sendRequestId,
+              sessionId: entry.sessionId,
+            });
+            if (!pool.closed && pool.handle === handle && pool.targets.has(targetKey)) {
+              pool.watchedKeys.add(targetKey);
+            }
+          } catch {
+            // Reconcile immediately below; target may already have ended or changed.
+          }
+          // Catch up any transitions that occurred while the watch socket was opening/reconnecting.
+          this.#inspectTargetSerialized(pool, entry);
+        }
+        await handle.closed;
+        // Only reset backoff when the socket stayed healthy long enough to prove stability.
+        if (this.#now() - openedAt >= 5_000) pool.retryMs = 1_000;
+      } catch {
+        // Retry with bounded backoff while active watch targets remain.
+      } finally {
+        pool.handle = null;
+        pool.watchedKeys.clear();
+        pool.opening = null;
+        const now = this.#now();
+        if (!pool.closed && now >= pool.unsupportedUntil && now - pool.startedAt < WATCH_MAX_IDLE_MS
+          && !signal.aborted && pool.targets.size > 0) {
+          if (!this.deps.admission.checkRuntimeAccess(pool.session).allowed) {
+            pool.closed = true;
+            this.#watchPools.delete(pool.key);
+          } else {
+            const base = pool.retryMs;
+            const jitter = Math.floor(Math.random() * Math.min(500, base / 2));
+            pool.retryMs = Math.min(30_000, pool.retryMs * 2);
+            pool.reconnectTimer = setTimeout(() => {
+              delete pool.reconnectTimer;
+              this.#openPool(pool);
+            }, base + jitter);
+            pool.reconnectTimer.unref?.();
+          }
+        }
+      }
+    })();
+  }
+
+  #inspectTargetSerialized(pool: WatchPool, target: WatchTargetEntry): void {
+    const targetKey = `${target.dispatchId}\0${target.attemptId}`;
+    if (this.#inspectInFlight.has(targetKey)) {
+      // Queue one follow-up inspect so late `turn_end` / `needs_user` hints are never dropped.
+      this.#inspectPendingRerun.set(targetKey, { pool, target });
+      return;
+    }
+    if (!this.deps.admission.checkRuntimeAccess(pool.session).allowed) {
+      pool.closed = true;
+      pool.abort.abort();
+      pool.handle?.close();
+      this.#watchPools.delete(pool.key);
+      return;
+    }
+    const task = this.handleInspect(
+      pool.session,
+      pool.owner,
+      { ...target.topic, dispatchId: target.dispatchId, attemptId: target.attemptId },
+      this.#now(),
+      AbortSignal.any([this.#closed.signal, AbortSignal.timeout(15_000)]),
+    ).then(() => undefined, () => undefined).finally(() => {
+      this.#inspectInFlight.delete(targetKey);
+      const rerun = this.#inspectPendingRerun.get(targetKey);
+      if (rerun && !rerun.pool.closed && !this.#closed.signal.aborted && rerun.pool.targets.has(targetKey)) {
+        this.#inspectPendingRerun.delete(targetKey);
+        this.#inspectTargetSerialized(rerun.pool, rerun.target);
+      } else {
+        this.#inspectPendingRerun.delete(targetKey);
+      }
+    });
+    this.#inspectInFlight.set(targetKey, task);
+  }
+
+  async #maybeEmitMilestone(session: BotAuthenticatedSession, owner: DispatchOwner, intent: StoredIntent, now: number): Promise<void> {
+    if (intent.delivery !== "accepted" || !intent.boundSessionId) return;
+    if (!MILESTONE_RESULTS.has(intent.result as BotDispatchReceiptMilestone)) return;
+    const milestone = intent.result as BotDispatchReceiptMilestone;
+    if (intent.notifiedMilestones?.includes(milestone)) return;
+    const messageId = `drec:${intent.attemptId}:${milestone}`;
+    if (messageId.length > 128) return;
+    const meta: BotDispatchReceiptMeta = {
+      dispatchId: intent.dispatchId,
+      attemptId: intent.attemptId,
+      milestone,
+      hostId: intent.target.hostId,
+      hostName: intent.hostName,
+      workspaceName: intent.workspaceName,
+      sessionId: intent.boundSessionId,
+      ...(intent.files.length ? { files: intent.files.map(f => ({ ref: f.ref, name: f.name })) } : {}),
+      ...(intent.verifiedAt ? { verifiedAt: intent.verifiedAt } : {}),
+    };
+    const text = buildReceiptText(intent, milestone);
+    // Persist the controlled receipt message FIRST so `receiptMessageId` never dangles and
+    // transient storage errors remain retryable on the next inspect.
+    if (this.deps.onReceiptMilestone) {
+      let persisted = true;
+      try {
+        const res = await Promise.resolve(this.deps.onReceiptMilestone({
+          owner,
+          session,
+          intent,
+          milestone,
+          messageId,
+          text,
+          meta,
+          at: now,
+        }));
+        if (res === false) persisted = false;
+      } catch {
+        persisted = false;
+      }
+      if (!persisted) return;
+    }
+    const claimed = this.deps.ledger.dispatchConfig.claimReceiptMilestoneAtomic(
+      owner,
+      intent.dispatchId,
+      milestone,
+      messageId,
+      meta,
+      now,
+    );
+    if (!claimed?.claimed) return;
+    if (this.deps.onDispatchNotification) {
+      void Promise.resolve(this.deps.onDispatchNotification({
+        session,
+        intent: claimed.intent,
+        milestone,
+        at: now,
+      })).catch(() => {});
+    }
   }
 
   private createPersonalConsumer(): PersonalConfigConsumerHooks {
@@ -358,7 +776,7 @@ export class DispatchConfigService {
             AbortSignal.timeout(15_000),
           );
           const task = res.task;
-          if (task.freshness === "offline" || task.result === "running" || task.result === "pending") {
+          if (task.freshness === "offline" || task.result === "running" || task.result === "pending" || task.result === "needs_user") {
             return "retry";
           }
           if (task.delivery === "unknown" || task.result === "unknown") {
@@ -453,6 +871,8 @@ export class DispatchConfigService {
             reasonCode: undefined,
           }, this.#now());
           this.#recordTimelineAttempt(actor, intent, sessionId);
+          // Detached personal queue actors are revoked immediately when verifyAndSend returns;
+          // `personal_inspect_outbox` tracks completion safely without a phone-leased watch socket.
           return { outcome: "accepted" };
         } catch (error) {
           const code = error instanceof BotError ? error.code : "dsh/result-unknown";
@@ -551,9 +971,10 @@ export class DispatchConfigService {
     const owner = ownerOf(session);
     this.#rememberOwner(owner);
     const canOpenWorkbench = session.context.dshDispatch === true && this.deps.dsh.usable(session);
+    const includeReceipt = dispatchReceiptsEnabled(session);
     return this.deps.ledger.dispatchConfig
       .listTasksForTopic(owner, makeTopic(topic), Math.min(50, Math.max(1, limit)))
-      .map(intent => this.deps.ledger.dispatchConfig.toWireTask(intent, canOpenWorkbench));
+      .map(intent => this.deps.ledger.dispatchConfig.toWireTask(intent, canOpenWorkbench, includeReceipt));
   }
 
   async rpc(session: BotAuthenticatedSession, method: BotDispatchConfigMethod, raw: unknown, signal: AbortSignal): Promise<unknown> {
@@ -641,6 +1062,32 @@ export class DispatchConfigService {
     const mode = p.target.mode === "continue" ? `continue session ${p.sessionName ?? p.target.sessionId}` : "create new session";
     const model = p.choice ? `${p.choice.provider}/${p.choice.model}` : "unset";
     return `Active pending DSH dispatch preview in this thread (not yet confirmed by user): host="${p.hostName}" (${p.target.hostId}), workspace="${p.workspaceName}" (${p.target.workspaceId}), mode=${mode}, model=${model}, instruction="${p.instruction.slice(0, 400)}". If the user asks to adjust host, workspace, session, model, or effort, call bot_dsh_dispatch with the updated parameters and full task instruction to refresh the confirmation card. If the user asks to cancel, acknowledge cancellation without dispatching.`;
+  }
+
+  /**
+   * Read-only summary of recent confirmed DSH dispatches in this topic so the Bot knows
+   * when a user confirmed dispatch, its target session, and its verified status/files.
+   */
+  dispatchContextSummary(session: BotAuthenticatedSession, topic: BotPrivateTopic): string | undefined {
+    if (!dispatchConfigEnabled(session)) return undefined;
+    const owner = ownerOf(session);
+    const sanitizePromptLabel = (raw: string) => JSON.stringify(raw.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/gu, " ").trim().slice(0, 128));
+    const tasks = this.deps.ledger.dispatchConfig
+      .listTasksForTopic(owner, makeTopic(topic), 5)
+      .filter(intent => intent.delivery !== "prepared" && this.deps.dsh.canSee(session, intent.target.hostId));
+    if (tasks.length === 0) return undefined;
+    const lines = tasks.map(intent => {
+      const files = intent.files.length ? `[${intent.files.slice(0, 5).map(f => sanitizePromptLabel(f.name)).join(", ")}]` : "[]";
+      const applied = intent.applied ? formatChoiceCompact(intent.applied) : "pending";
+      const req = formatChoiceCompact(intent.requested);
+      const sess = intent.boundSessionId ?? "unassigned";
+      return `- attemptId=${intent.attemptId} dispatchId=${intent.dispatchId} host=${sanitizePromptLabel(intent.hostName)} (${intent.target.hostId}) workspace=${sanitizePromptLabel(intent.workspaceName)} session=${sess} mode=${intent.target.mode} delivery=${intent.delivery} result=${intent.result} verification=${intent.verification} requested=${sanitizePromptLabel(req)} applied=${sanitizePromptLabel(applied)} evidenceRef=${intent.evidenceRef ?? "none"} files=${files} updatedAt=${new Date(intent.updatedAt).toISOString()}`;
+    });
+    return [
+      "Recent confirmed DSH dispatches in this thread (authoritative ledger facts, isolated to this Bot & topic):",
+      ...lines,
+      "Rules: When the user asks about a confirmed dispatch, progress, or outcome, answer directly from these facts (or call read-only `bot_dsh_read` to inspect live session details). NEVER claim a task is complete unless result=succeeded and verification=matched. NEVER call `bot_dsh_dispatch` again for an existing dispatch unless the user explicitly asks to start a new dispatch or retry after confirming.",
+    ].join("\n");
   }
 
   /** Return the newest active non-expired pending preview for reconnect recovery, if any. */
@@ -1329,13 +1776,14 @@ export class DispatchConfigService {
     });
 
     const canOpenWorkbench = session.context.dshDispatch === true && this.deps.dsh.usable(session);
+    const includeReceipt = dispatchReceiptsEnabled(session);
     if (replayed) {
       return {
         schemaVersion: 1,
         operationId: args.operationId,
         dispatchId: intent.dispatchId,
         attemptId: intent.attemptId,
-        task: this.deps.ledger.dispatchConfig.toWireTask(intent, canOpenWorkbench),
+        task: this.deps.ledger.dispatchConfig.toWireTask(intent, canOpenWorkbench, includeReceipt),
       };
     }
 
@@ -1366,7 +1814,7 @@ export class DispatchConfigService {
       operationId: args.operationId,
       dispatchId: latest.dispatchId,
       attemptId: latest.attemptId,
-      task: this.deps.ledger.dispatchConfig.toWireTask(latest, canOpenWorkbench),
+      task: this.deps.ledger.dispatchConfig.toWireTask(latest, canOpenWorkbench, includeReceipt),
     };
   }
 
@@ -1404,7 +1852,9 @@ export class DispatchConfigService {
         applied: sent.applied,
         freshness: "current",
       }, this.#now());
-      this.#recordTimelineAttempt(session, this.deps.ledger.dispatchConfig.getIntentByDispatch(owner, intent.dispatchId) ?? intent, sessionId);
+      const acceptedIntent = this.deps.ledger.dispatchConfig.getIntentByDispatch(owner, intent.dispatchId) ?? intent;
+      this.#recordTimelineAttempt(session, acceptedIntent, sessionId);
+      this.#syncWatchForIntent(session, owner, acceptedIntent);
       if (origin.pendingConfirmId) this.deps.settlePendingDispatch?.(origin.pendingConfirmId, "settled", this.#now());
     } catch (error) {
       const code = error instanceof BotError ? error.code : "dsh/result-unknown";
@@ -1550,8 +2000,9 @@ export class DispatchConfigService {
       throw new BotError("confirm/not-found");
     }
     const canOpenWorkbench = session.context.dshDispatch === true && this.deps.dsh.usable(session);
+    const includeReceipt = dispatchReceiptsEnabled(session);
     if (!this.deps.dsh.supportsDispatchConfig) {
-      return { schemaVersion: 1, task: this.deps.ledger.dispatchConfig.toWireTask(intent, canOpenWorkbench) };
+      return { schemaVersion: 1, task: this.deps.ledger.dispatchConfig.toWireTask(intent, canOpenWorkbench, includeReceipt) };
     }
     try {
       const reply = await this.deps.dsh.configInspect(session, intent.target.hostId, intent.route, {
@@ -1581,7 +2032,8 @@ export class DispatchConfigService {
           : reply.turnOutcome === "interrupted" ? "interrupted"
           : reply.turnOutcome === "completed" && reply.delivery === "accepted" && reply.verification === "matched" && reply.runId && evidenceRef ? "succeeded"
           : "turn_end")
-        : reply.delivery === "accepted" ? (reply.sessionBusy ? "running" : intent.result)
+        : reply.pendingInteraction === true ? "needs_user"
+        : reply.delivery === "accepted" ? ((reply.sessionBusy || (intent.result === "needs_user" && reply.pendingInteraction === false)) ? "running" : intent.result)
         : reply.delivery === "unknown" ? "unknown"
         : intent.result;
 
@@ -1589,6 +2041,7 @@ export class DispatchConfigService {
         ?? (nextResult === "failed" ? "turn_failed"
           : nextResult === "cancelled" ? "turn_cancelled"
           : nextResult === "interrupted" ? "turn_interrupted"
+          : nextResult === "needs_user" ? "pending_interaction"
           : undefined);
 
       const updated = this.deps.ledger.dispatchConfig.updateIntentPhase(owner, intent.dispatchId, {
@@ -1602,17 +2055,20 @@ export class DispatchConfigService {
         verification: reply.verification,
         ...(reply.runId ? { runId: reply.runId } : {}),
         ...(evidenceRef ? { evidenceRef } : {}),
-        ...(reasonCode ? { reasonCode } : {}),
+        reasonCode,
         freshness: "current",
         verifiedAt: Math.max(now, reply.observedAt),
         ...(files.length ? { files } : {}),
       }, now);
-      return { schemaVersion: 1, task: this.deps.ledger.dispatchConfig.toWireTask(updated, canOpenWorkbench) };
+      await this.#maybeEmitMilestone(session, owner, updated, now);
+      this.#syncWatchForIntent(session, owner, updated, intent.route === "personal" && !session.leaseExpiresAt);
+      const latest = this.deps.ledger.dispatchConfig.getIntentByDispatch(owner, intent.dispatchId) ?? updated;
+      return { schemaVersion: 1, task: this.deps.ledger.dispatchConfig.toWireTask(latest, canOpenWorkbench, includeReceipt) };
     } catch {
       const updated = this.deps.ledger.dispatchConfig.updateIntentPhase(owner, intent.dispatchId, {
         freshness: "offline",
       }, now);
-      return { schemaVersion: 1, task: this.deps.ledger.dispatchConfig.toWireTask(updated, canOpenWorkbench) };
+      return { schemaVersion: 1, task: this.deps.ledger.dispatchConfig.toWireTask(updated, canOpenWorkbench, includeReceipt) };
     }
   }
 

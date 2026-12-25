@@ -106,6 +106,8 @@ export interface PendingManagerDeps {
   watchSession?: (sessionId: string) => void;
   claimFreshRequest?: (frame: WaterfallFrame) => (() => boolean) | undefined;
   onReminder?: (record: PendingRecord, state: "opened" | "closed", expiresAt: number) => void;
+  /** Lightweight session-level pending-interaction transition hook (zero content). */
+  onSessionPendingChange?: (sessionId: string, state: "needs_user" | "pending_resolved") => void;
   now?: () => number;
   retentionMs?: number;
   /** Cancel-frame grace before closed-unconfirmed; test hook (default 3000ms). */
@@ -358,6 +360,7 @@ export class PendingManager {
       this.bumpRevision();
       this.broadcastRecord(record);
       this.openReminder(record, fresh);
+      this.deps.onSessionPendingChange?.(record.sessionId, "needs_user");
       return;
     }
     const questions = Array.isArray(request.questions) ? (request.questions as QuestionItem[]) : [];
@@ -389,6 +392,7 @@ export class PendingManager {
     this.bumpRevision();
     this.broadcastRecord(record);
     this.openReminder(record, fresh);
+    this.deps.onSessionPendingChange?.(record.sessionId, "needs_user");
   }
 
   onCancel(eventId: string): void {
@@ -1219,6 +1223,15 @@ export class PendingManager {
       at: closedAt,
     });
     this.deps.broadcast(frame, record.sessionId);
+    const hasMorePending = [...this.live.values()].some(item => item.sessionId === record.sessionId);
+    const settled = reason !== "revoked" && reason !== "host-restarted" && reason !== "closed-unconfirmed";
+    if (hasMorePending || settled) {
+      try {
+        this.deps.onSessionPendingChange?.(record.sessionId, hasMorePending ? "needs_user" : "pending_resolved");
+      } catch {
+        // Never allow an observer failure to break pending settlement.
+      }
+    }
     this.scheduleRetentionCleanup();
   }
 

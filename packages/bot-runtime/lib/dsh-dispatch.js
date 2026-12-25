@@ -1,5 +1,5 @@
 import { createHash, randomBytes, sign } from "node:crypto";
-import { BOT_CAP_DSH_TIMELINE_READ, BOT_DSH_CONFIG, BOT_DSH_CONFIG_METHODS, BOT_DSH_OBSERVE, BOT_DSH_TIMELINE_ERROR_CODES, BOT_DSH_TIMELINE_LOCATE_METHOD, BOT_DSH_TIMELINE_METHOD, botDshConfigScopeDigest, botDshTimelineScopeDigest, isBotDshAccepted, isBotDshConfigMethod, parseDshConfigCatalogArgs, parseDshConfigInspectArgs, parseDshConfigInspectReply, parseDshConfigOpenArgs, parseDshConfigOpenReply, parseDshConfigSendArgs, parseDshConfigSendReply, parseDshObserveRequest, parseDshObserveReply, parseDshTimelineLocateReply, parseDshTimelineSummary, BOT_CAP_PERSONAL, parsePersonalHostRequest, parsePersonalHostReply, BotError, botDshProofSigningBytes, parseBotDshChallenge, platformCanonicalJson, b64urlDecode, } from "@dsh-mobile/protocol";
+import { BOT_CAP_DSH_TIMELINE_READ, BOT_DSH_CONFIG, BOT_DSH_CONFIG_METHODS, BOT_DSH_OBSERVE, BOT_DSH_TIMELINE_ERROR_CODES, BOT_DSH_TIMELINE_LOCATE_METHOD, BOT_DSH_TIMELINE_METHOD, botDshConfigScopeDigest, botDshTimelineScopeDigest, isBotDshAccepted, isBotDshConfigMethod, parseDshConfigCatalogArgs, parseDshConfigInspectArgs, parseDshConfigInspectReply, parseDshConfigOpenArgs, parseDshConfigOpenReply, parseDshConfigSendArgs, parseDshConfigSendReply, parseDshDispatchChangedEvent, parseDshDispatchUnwatchReply, parseDshDispatchWatchReply, parseDshObserveRequest, parseDshObserveReply, parseDshTimelineLocateReply, parseDshTimelineSummary, BOT_CAP_PERSONAL, parsePersonalHostRequest, parsePersonalHostReply, BotError, botDshProofSigningBytes, parseBotDshChallenge, platformCanonicalJson, b64urlDecode, } from "@dsh-mobile/protocol";
 import { isPersonalQueueActor } from "./personal-queue.js";
 import { nodeSha256Hex, nodeVerifyEd25519 } from "./admission.js";
 import { requestDshTask } from "./dsh-task-client.js";
@@ -757,6 +757,198 @@ export class BotDshDispatch {
             clearInterval(fence);
             this.#active.delete(operation);
             ws?.close();
+        }
+    }
+    /**
+     * Open a bounded, lease-fenced watch socket for zero-content `dispatch/changed` hints.
+     * Returns `null` when the peer Bridge does not advertise `dispatch/watch-v1` (caller falls back to polling).
+     */
+    async openDispatchWatch(session, hostId, route, parentSignal, onEvent) {
+        if (!this.options.issueConfigLeasePair)
+            return null;
+        const rev = this.settings(session).revision;
+        const queue = route === "personal" && isPersonalQueueActor(session, hostId);
+        const host = this.target(session, hostId, rev, queue);
+        const authorize = () => {
+            const current = this.target(session, host.hostId, rev, queue);
+            if (current.grantEpoch !== host.grantEpoch || current.tailnetEndpoint !== host.tailnetEndpoint
+                || current.displayName !== host.displayName || current.displayAlias !== host.displayAlias
+                || current.tlsSpkiSha256B64 !== host.tlsSpkiSha256B64)
+                throw new BotError("dsh/target-changed");
+        };
+        authorize();
+        const controller = new AbortController();
+        const operation = { authorize, controller };
+        const signal = AbortSignal.any([parentSignal, controller.signal]);
+        this.#active.add(operation);
+        const fence = setInterval(() => {
+            try {
+                authorize();
+            }
+            catch (error) {
+                controller.abort(error);
+            }
+        }, 1_000).unref();
+        let ws;
+        try {
+            const setup = AbortSignal.any([signal, AbortSignal.timeout(SETUP_MS)]);
+            const pair = await this.options.issueConfigLeasePair({
+                schemaVersion: 1,
+                accountId: session.accountId,
+                botId: session.botId,
+                hostId: host.hostId,
+                grantEpoch: host.grantEpoch,
+                route,
+                requestedCaps: ["dispatch/inspect"],
+            }, setup);
+            authorize();
+            const cancelDial = () => controller.abort(setup.reason);
+            setup.addEventListener("abort", cancelDial, { once: true });
+            try {
+                ws = await this.options.dial(host, signal);
+            }
+            finally {
+                setup.removeEventListener("abort", cancelDial);
+            }
+            setup.throwIfAborted();
+            authorize();
+            if (ws.configAdvertised !== true || ws.dispatchWatchAdvertised !== true) {
+                clearInterval(fence);
+                this.#active.delete(operation);
+                ws.close();
+                return null;
+            }
+            const configLease = pair.configLease;
+            const configScopeDigest = botDshConfigScopeDigest({
+                leaseId: configLease.payload.leaseId,
+                pairedLeaseDigest: configLease.payload.pairedLeaseDigest,
+                accountId: configLease.payload.accountId,
+                nodeId: configLease.payload.nodeId,
+                botId: configLease.payload.botId,
+                hostId: configLease.payload.hostId,
+                route: configLease.payload.route,
+                grantEpoch: configLease.payload.botHostGrantEpoch,
+                policyRevision: configLease.payload.policyRevision,
+                authEpoch: configLease.payload.authEpoch,
+                allowedMethods: configLease.payload.allowedMethods,
+                enforcementMode: configLease.payload.enforcementMode,
+            }, sha256Hex);
+            const offer = {
+                t: "platform/bot-offer",
+                schemaVersion: 1,
+                lease: pair.lease,
+                connectionNonce: randomBytes(32).toString("base64url"),
+                config: { capability: BOT_DSH_CONFIG, configLease, scopeDigest: configScopeDigest },
+            };
+            const text = platformCanonicalJson(offer);
+            ws.send(text);
+            const challengeFrame = row(JSON.parse(await ws.next(setup)));
+            const challenge = parseBotDshChallenge(challengeFrame);
+            if (!challenge)
+                throw handshakeFailure(challengeFrame);
+            const offerDigest = nodeSha256Hex(Buffer.from(text));
+            if (!nodeVerifyEd25519(b64urlDecode(pair.lease.payload.hostPublicKey), botDshProofSigningBytes("host-proof", offerDigest, challenge.nonce), b64urlDecode(challenge.hostProof))) {
+                throw new BotError("auth/invalid");
+            }
+            authorize();
+            const proof = sign(null, botDshProofSigningBytes("bot-node-proof", offerDigest, challenge.nonce), this.options.nodeKeyPair.privateKey);
+            ws.send(platformCanonicalJson({ t: "platform/bot-hello", schemaVersion: 1, botNodeProof: proof.toString("base64url") }));
+            const accepted = row(JSON.parse(await ws.next(setup)));
+            if (!isBotDshAccepted(accepted, false, false, true))
+                throw handshakeFailure(accepted);
+            const socket = ws;
+            const pending = new Map();
+            const failPending = (err) => {
+                for (const entry of pending.values())
+                    entry.reject(err);
+                pending.clear();
+            };
+            const closed = (async () => {
+                try {
+                    while (!signal.aborted) {
+                        const rawText = await socket.next(signal);
+                        const parsed = row(JSON.parse(rawText));
+                        if (parsed.t === "res" && typeof parsed.id === "string") {
+                            const waiter = pending.get(parsed.id);
+                            if (!waiter)
+                                continue;
+                            pending.delete(parsed.id);
+                            if (parsed.ok === true)
+                                waiter.resolve(parsed.value);
+                            else
+                                waiter.reject(new BotError("dsh/unavailable"));
+                        }
+                        else if (parsed.t === "event" && parsed.event === "dispatch/changed") {
+                            const ev = parseDshDispatchChangedEvent(parsed);
+                            if (!ev)
+                                throw new Error("invalid dispatch/changed event");
+                            onEvent(ev);
+                        }
+                        else {
+                            throw new Error("unexpected watch frame");
+                        }
+                    }
+                }
+                catch (err) {
+                    failPending(err);
+                }
+                finally {
+                    failPending(new BotError("dsh/host-offline"));
+                    clearInterval(fence);
+                    this.#active.delete(operation);
+                    socket.close();
+                }
+            })();
+            const sendRpc = (method, args) => {
+                authorize();
+                signal.throwIfAborted();
+                const requestId = randomBytes(16).toString("hex");
+                return new Promise((resolve, reject) => {
+                    const timer = setTimeout(() => {
+                        pending.delete(requestId);
+                        reject(new BotError("dsh/host-offline"));
+                    }, RPC_MS);
+                    timer.unref?.();
+                    pending.set(requestId, {
+                        resolve: v => { clearTimeout(timer); resolve(v); },
+                        reject: e => { clearTimeout(timer); reject(e); },
+                    });
+                    try {
+                        socket.send(platformCanonicalJson({ t: "req", id: requestId, method, args }));
+                    }
+                    catch (err) {
+                        clearTimeout(timer);
+                        pending.delete(requestId);
+                        reject(err);
+                    }
+                });
+            };
+            return {
+                watch: async (args) => {
+                    const res = parseDshDispatchWatchReply(await sendRpc("dispatch/watch", { ...args }));
+                    if (!res || res.dispatchId !== args.dispatchId || res.attemptId !== args.attemptId || res.sessionId !== args.sessionId) {
+                        throw new BotError("dsh/result-unknown");
+                    }
+                },
+                unwatch: async (args) => {
+                    const res = parseDshDispatchUnwatchReply(await sendRpc("dispatch/unwatch", { ...args }));
+                    if (!res)
+                        throw new BotError("dsh/result-unknown");
+                },
+                close: () => {
+                    controller.abort();
+                    socket.close();
+                },
+                closed,
+            };
+        }
+        catch (error) {
+            clearInterval(fence);
+            this.#active.delete(operation);
+            ws?.close();
+            if (parentSignal.aborted)
+                return null;
+            throw error instanceof BotError ? error : new BotError("dsh/host-offline");
         }
     }
     async observe(session, target, signal, allowed) {

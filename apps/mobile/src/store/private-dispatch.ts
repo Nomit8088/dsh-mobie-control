@@ -142,6 +142,8 @@ export interface PrivateDispatchOptions {
   readonly onOpenFile?: (coord: Extract<DispatchResolveResult, { kind: "file" }>) => void;
   readonly onOpenWorkbench?: (coord: Extract<DispatchResolveResult, { kind: "workbench" }>) => void;
   readonly onError?: (message: string) => void;
+  /** Fired when a task with a new revision or receipt message id is ingested or inspected. */
+  readonly onTaskUpdated?: (task: DispatchWireTask) => void;
 }
 
 export class PrivateDispatchController {
@@ -294,15 +296,24 @@ export class PrivateDispatchController {
   /** Ingest task updates from `bot/private/records` monotonically without collapsing expanded cards. */
   ingestTasks(tasks: readonly DispatchWireTask[]): void {
     let changed = false;
+    const updated: DispatchWireTask[] = [];
     for (const next of tasks) {
       const prev = this.#tasks.get(next.attemptId);
       if (!prev || next.revision > prev.revision) {
         if (prev && next.revision > prev.revision) this.#clearAttemptCalls(next.attemptId);
         this.#tasks.set(next.attemptId, next);
+        updated.push(next);
+        changed = true;
+      } else if (next.receiptMessageId && next.receiptMessageId !== prev.receiptMessageId) {
+        this.#tasks.set(next.attemptId, next);
+        updated.push(next);
         changed = true;
       }
     }
-    if (changed) this.#emit();
+    if (changed) {
+      this.#emit();
+      for (const task of updated) this.#opts.onTaskUpdated?.(task);
+    }
   }
 
   /** Open the pre-dispatch sheet for a verified user message, direct input, pending coord card, or recheck. */
@@ -1229,6 +1240,7 @@ export class PrivateDispatchController {
     const scope = this.#captureScope();
     this.#inspectingIds.add(attemptId);
     if (!options?.silent) this.#emit();
+    let notifyTask: DispatchWireTask | null = null;
     try {
       const conn = this.#activeConn();
       const topic = this.#topic();
@@ -1238,8 +1250,12 @@ export class PrivateDispatchController {
       if (!prev || res.task.revision > prev.revision) {
         if (prev && res.task.revision > prev.revision) this.#clearAttemptCalls(attemptId);
         this.#tasks.set(attemptId, res.task);
+        notifyTask = res.task;
       } else if (res.task.revision === prev.revision) {
         this.#tasks.set(attemptId, res.task);
+        if (res.task.receiptMessageId && res.task.receiptMessageId !== prev.receiptMessageId) {
+          notifyTask = res.task;
+        }
       }
       return res.task;
     } catch (error) {
@@ -1249,7 +1265,10 @@ export class PrivateDispatchController {
       return null;
     } finally {
       this.#inspectingIds.delete(attemptId);
-      if (this.#sameScope(scope)) this.#emit();
+      if (this.#sameScope(scope)) {
+        this.#emit();
+        if (notifyTask) this.#opts.onTaskUpdated?.(notifyTask);
+      }
     }
   }
 

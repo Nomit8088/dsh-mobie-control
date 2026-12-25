@@ -12,10 +12,23 @@ import { isBotSpaceId } from "./bot-spaces.js";
 import { isBotCoordTopicId, isBotThreadId } from "./bot-threads.js";
 import { utf8 } from "./util.js";
 export const BOT_CAP_DISPATCH_CONFIG = "bot/v1/dispatch-config";
+/** Optional capability gating `DispatchWireTask.receiptMessageId` and `BotHistoryItem.{turnId,dispatchReceipt}`. */
+export const BOT_CAP_DISPATCH_RECEIPTS = "bot/v1/dispatch-receipts";
 export const BOT_DSH_CONFIG = "dispatch/config-v1";
 export const BOT_DSH_CONFIG_HEADER = "x-cetus-dispatch-config";
 /** Discovery hint only. The signed lease and Bridge independently enforce the route. */
 export const BOT_DSH_CONFIG_ROUTE_HEADER = "x-cetus-dispatch-route";
+/** Optional zero-content push channel on `/mobile/bot-v1` (authorized by existing `dispatch/inspect` lease). */
+export const BOT_DSH_DISPATCH_WATCH = "dispatch/watch-v1";
+export const BOT_DSH_DISPATCH_WATCH_HEADER = "x-cetus-dispatch-watch";
+export const BOT_DSH_DISPATCH_WATCH_METHODS = ["dispatch/watch", "dispatch/unwatch"];
+export const DSH_DISPATCH_WATCH_EVENT_KINDS = [
+    "step_start",
+    "assistant_message",
+    "turn_end",
+    "needs_user",
+    "pending_resolved",
+];
 export const PLATFORM_BOT_NODE_DSH_CONFIG_LEASES_PATH = "/api/v1/bot-nodes/dsh-config-leases";
 export const BOT_DSH_CONFIG_ORDINARY_METHODS = [
     "dispatch/catalog",
@@ -59,6 +72,9 @@ export function isBotDispatchConfigMethod(method) {
 }
 export function isBotDshConfigMethod(method) {
     return typeof method === "string" && BOT_DSH_CONFIG_METHODS.includes(method);
+}
+export function isBotDshDispatchWatchMethod(method) {
+    return typeof method === "string" && BOT_DSH_DISPATCH_WATCH_METHODS.includes(method);
 }
 export function isBotDshConfigAllowedForRoute(route, method) {
     const list = route === "personal" ? BOT_DSH_CONFIG_PERSONAL_METHODS : BOT_DSH_CONFIG_ORDINARY_METHODS;
@@ -275,6 +291,7 @@ const wireTaskCheck = x => {
             && new Set(f.map((item) => item.ref)).size === f.length,
         canOpenWorkbench: bool,
         ...opt(x, "reasonCode", shortId),
+        ...opt(x, "receiptMessageId", shortId),
     });
     if (!ok)
         return false;
@@ -763,9 +780,52 @@ export function parseDshConfigInspectReply(raw) {
         ...opt(x, "executionEnded", bool),
         ...opt(x, "turnOutcome", oneOf("completed", "failed", "cancelled", "interrupted", "unknown")),
         ...opt(x, "sessionBusy", bool),
+        ...opt(x, "pendingInteraction", bool),
         ...opt(x, "files", f => Array.isArray(f) && f.length <= BOT_DISPATCH_FILES_MAX
             && f.every(item => platformExact(item, { seq: nonNeg, index: nonNeg, name: noControl(256) }))),
         ...opt(x, "reasonCode", shortId),
+    }));
+}
+export function parseDshDispatchWatchArgs(raw) {
+    return platformParseData(raw, x => rec(x) && platformExact(x, {
+        ...version,
+        dispatchId: shortId,
+        attemptId: shortId,
+        sendRequestId: sendReqId,
+        sessionId: idToken,
+    }));
+}
+export function parseDshDispatchWatchReply(raw) {
+    return platformParseData(raw, x => rec(x) && platformExact(x, {
+        watching: v => v === true,
+        dispatchId: shortId,
+        attemptId: shortId,
+        sessionId: idToken,
+    }));
+}
+export function parseDshDispatchUnwatchArgs(raw) {
+    return platformParseData(raw, x => rec(x) && platformExact(x, {
+        ...version,
+        dispatchId: shortId,
+        attemptId: shortId,
+    }));
+}
+export function parseDshDispatchUnwatchReply(raw) {
+    return platformParseData(raw, x => rec(x) && platformExact(x, {
+        unwatched: v => v === true,
+    }));
+}
+export function parseDshDispatchChangedEvent(raw) {
+    return platformParseData(raw, x => rec(x) && platformExact(x, {
+        t: oneOf("event"),
+        event: oneOf("dispatch/changed"),
+        ...version,
+        dispatchId: shortId,
+        attemptId: shortId,
+        sessionId: idToken,
+        eventKind: oneOf(...DSH_DISPATCH_WATCH_EVENT_KINDS),
+        seq: nonNeg,
+        at: positive,
     }));
 }
 /** Canonical digest binding every security-relevant property of a preview / confirmed dispatch. */

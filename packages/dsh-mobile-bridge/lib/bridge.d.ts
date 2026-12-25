@@ -170,6 +170,7 @@ export declare class Bridge {
     private takeTaskContext;
     private personalHost?;
     private dispatchConfig?;
+    private dispatchWatch?;
     private observations?;
     private observationHost;
     personalAuthorized(scope: string, botId: string): boolean;

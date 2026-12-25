@@ -1,7 +1,7 @@
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import type { WebSocket } from "ws";
-import { type BotTaskSignedLease, type BotTaskChallenge, type BotDshAuthEpoch, type BotDshBridgeReply, type PlatformErrorCode, type PlatformSigned, type ReqFrame, type ResFrame } from "@dsh-mobile/protocol";
+import { type BotTaskSignedLease, type BotTaskChallenge, type BotDshAuthEpoch, type BotDshBridgeReply, type DshDispatchChangedEvent, type PlatformErrorCode, type PlatformSigned, type ReqFrame, type ResFrame } from "@dsh-mobile/protocol";
 import type { PlatformAdmissionGate } from "./platform-admission.ts";
 import { type Ed25519Signer } from "./platform-http.ts";
 import { type BindChannel, type BindRefusalChallenge } from "@dsh-mobile/protocol/task-journal";
@@ -46,6 +46,7 @@ export interface BotDshRequestScope {
     readonly configScope?: string;
     readonly configLease?: PlatformSigned<"bot-dsh-config-lease">;
     readonly configMandatory?: boolean;
+    readonly dispatchWatchClient?: boolean;
     readonly taskWrites: boolean;
     readonly taskLease?: BotTaskSignedLease;
     /** Negotiated on this exact connection; only task writers with a pre-create decision receive one. */
@@ -67,6 +68,10 @@ export interface BotDshRequestScope {
 export interface BotDshTransportOptions {
     readonly allowObserve?: boolean;
     readonly allowConfig?: boolean;
+    /** Advertise and allow zero-content `dispatch/watch` event hints on config sockets. */
+    readonly allowDispatchWatch?: boolean;
+    /** True only when the Bot Runtime advertised `x-cetus-dispatch-watch: dispatch/watch-v1` on upgrade. */
+    readonly dispatchWatchClient?: boolean;
     /** Upgrade hint only. The signed paired offer must still match the handshake's expected route. */
     readonly configRoute?: "ordinary" | "personal";
     available(): boolean;
@@ -88,6 +93,8 @@ export declare class BotDshTransport {
     hasReadyCapacity(): boolean;
     retire(connection: BotDshConnection): void;
     recheckConnections(): void;
+    /** Send a zero-content `dispatch/changed` event strictly to a live authorized config socket. */
+    sendDispatchEvent(connectionId: string, event: DshDispatchChangedEvent): boolean;
     acquireRequest(): boolean;
     releaseRequest(): void;
     stop(): void;
@@ -107,8 +114,10 @@ declare class BotDshConnection {
     private readonly inFlight;
     private readonly transport;
     private readonly socket;
-    constructor(transport: BotDshTransport, socket: WebSocket);
+    private readonly dispatchWatchClient;
+    constructor(transport: BotDshTransport, socket: WebSocket, dispatchWatchClient?: boolean);
     get accepted(): boolean;
+    sendDispatchEvent(event: DshDispatchChangedEvent): boolean;
     private clearTimers;
     private close;
     shutdown(): void;

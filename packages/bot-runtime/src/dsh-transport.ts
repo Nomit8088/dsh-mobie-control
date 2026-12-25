@@ -6,7 +6,9 @@ import { isIP, type Socket } from "node:net";
 import { connect as connectTls, type ConnectionOptions, type TLSSocket } from "node:tls";
 import { WebSocket, WebSocketServer } from "ws";
 import {
-  BOT_CAP_DSH_TIMELINE_READ, BOT_DSH_CONFIG, BOT_DSH_CONFIG_HEADER, BOT_DSH_PATH, BOT_DSH_OBSERVE, BOT_DSH_OBSERVE_HEADER, BOT_DSH_TIMELINE_HEADER, BOT_TASK_PATH, parseBotTaskEndpoint, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES,
+  BOT_CAP_DSH_TIMELINE_READ, BOT_DSH_CONFIG, BOT_DSH_CONFIG_HEADER,
+  BOT_DSH_DISPATCH_WATCH, BOT_DSH_DISPATCH_WATCH_HEADER,
+  BOT_DSH_PATH, BOT_DSH_OBSERVE, BOT_DSH_OBSERVE_HEADER, BOT_DSH_TIMELINE_HEADER, BOT_TASK_PATH, parseBotTaskEndpoint, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES,
   BOT_DSH_CONFIG_ROUTE_HEADER, type BotDispatchRoute, isPlatformBase64url, isTailnetHost, parseBotDshEndpoint,
 } from "@dsh-mobile/protocol";
 
@@ -14,6 +16,7 @@ export interface DshSocket {
   readonly observeAdvertised?: boolean;
   readonly timelineAdvertised?: boolean;
   readonly configAdvertised?: boolean;
+  readonly dispatchWatchAdvertised?: boolean;
   readonly configRoute?: BotDispatchRoute;
   send(text: string): void;
   /** Read the next text message. Only one read may be pending. An aborted read closes the socket. */
@@ -165,6 +168,7 @@ class TextWebSocket implements DshSocket {
   observeAdvertised = false;
   timelineAdvertised = false;
   configAdvertised = false;
+  dispatchWatchAdvertised = false;
   configRoute?: BotDispatchRoute;
   readonly #ws: WebSocket;
   readonly #closed = new AbortController();
@@ -303,13 +307,19 @@ export async function openDirectDshSocket(
     socket.disableRenegotiation();
     deadline.check();
     // Node uses this socket directly, without an HTTPS Agent or a second connection.
-    const ws = new WebSocket(url, { ...WS_LIMITS, createConnection: () => socket, followRedirects: false });
+    const ws = new WebSocket(url, {
+      ...WS_LIMITS,
+      createConnection: () => socket,
+      followRedirects: false,
+      ...(!target.taskVersion ? { headers: { [BOT_DSH_DISPATCH_WATCH_HEADER]: BOT_DSH_DISPATCH_WATCH } } : {}),
+    });
     channel = new TextWebSocket(ws);
     const direct = channel;
     ws.once('upgrade', response => {
       direct.observeAdvertised = !target.taskVersion && response.headers[BOT_DSH_OBSERVE_HEADER] === BOT_DSH_OBSERVE;
       direct.timelineAdvertised = !target.taskVersion && response.headers[BOT_DSH_TIMELINE_HEADER] === BOT_CAP_DSH_TIMELINE_READ;
       direct.configAdvertised = !target.taskVersion && response.headers[BOT_DSH_CONFIG_HEADER] === BOT_DSH_CONFIG;
+      direct.dispatchWatchAdvertised = direct.configAdvertised && response.headers[BOT_DSH_DISPATCH_WATCH_HEADER] === BOT_DSH_DISPATCH_WATCH;
       const route = response.headers[BOT_DSH_CONFIG_ROUTE_HEADER];
       if (direct.configAdvertised && (route === 'personal' || route === 'ordinary')) direct.configRoute = route;
     });

@@ -1,10 +1,19 @@
 import { isBotNodeId, type BotDshAuthEpoch, type BotDshConfigLease, type PlatformSigned } from "./platform.ts";
 import { type BotPrivateSource, type BotPrivateTopic } from "./bot-private.ts";
 export declare const BOT_CAP_DISPATCH_CONFIG: "bot/v1/dispatch-config";
+/** Optional capability gating `DispatchWireTask.receiptMessageId` and `BotHistoryItem.{turnId,dispatchReceipt}`. */
+export declare const BOT_CAP_DISPATCH_RECEIPTS: "bot/v1/dispatch-receipts";
 export declare const BOT_DSH_CONFIG: "dispatch/config-v1";
 export declare const BOT_DSH_CONFIG_HEADER: "x-cetus-dispatch-config";
 /** Discovery hint only. The signed lease and Bridge independently enforce the route. */
 export declare const BOT_DSH_CONFIG_ROUTE_HEADER: "x-cetus-dispatch-route";
+/** Optional zero-content push channel on `/mobile/bot-v1` (authorized by existing `dispatch/inspect` lease). */
+export declare const BOT_DSH_DISPATCH_WATCH: "dispatch/watch-v1";
+export declare const BOT_DSH_DISPATCH_WATCH_HEADER: "x-cetus-dispatch-watch";
+export declare const BOT_DSH_DISPATCH_WATCH_METHODS: readonly ["dispatch/watch", "dispatch/unwatch"];
+export type BotDshDispatchWatchMethod = (typeof BOT_DSH_DISPATCH_WATCH_METHODS)[number];
+export declare const DSH_DISPATCH_WATCH_EVENT_KINDS: readonly ["step_start", "assistant_message", "turn_end", "needs_user", "pending_resolved"];
+export type DshDispatchWatchEventKind = (typeof DSH_DISPATCH_WATCH_EVENT_KINDS)[number];
 export declare const PLATFORM_BOT_NODE_DSH_CONFIG_LEASES_PATH: "/api/v1/bot-nodes/dsh-config-leases";
 export declare const BOT_DSH_CONFIG_ORDINARY_METHODS: readonly ["dispatch/catalog", "dispatch/open", "dispatch/send", "dispatch/inspect"];
 export declare const BOT_DSH_CONFIG_PERSONAL_METHODS: readonly ["dispatch/catalog", "dispatch/open", "dispatch/send", "dispatch/inspect"];
@@ -20,6 +29,7 @@ export declare const BOT_DISPATCH_FILES_MAX = 32;
 export declare const BOT_DISPATCH_DISCLOSURE: "\u8BE5\u7535\u8111\u4F1A\u8BDD\u540E\u7EED\u4E5F\u6CBF\u7528\u6B64\u914D\u7F6E\uFF0C\u4E0D\u6539\u53D8\u7535\u8111\u9ED8\u8BA4\u503C\u548C\u5C0F\u9CB8\u7684\u5BF9\u8BDD\u6A21\u578B";
 export declare function isBotDispatchConfigMethod(method: unknown): method is BotDispatchConfigMethod;
 export declare function isBotDshConfigMethod(method: unknown): method is BotDshConfigMethod;
+export declare function isBotDshDispatchWatchMethod(method: unknown): method is BotDshDispatchWatchMethod;
 export declare function isBotDshConfigAllowedForRoute(route: BotDispatchRoute, method: string): boolean;
 export type DispatchModelChoice = {
     readonly provider: string;
@@ -205,6 +215,8 @@ export interface DispatchWireTask {
     }[];
     readonly canOpenWorkbench: boolean;
     readonly reasonCode?: string;
+    /** Controlled follow-up receipt message id emitted for the latest milestone (if any). */
+    readonly receiptMessageId?: string;
 }
 export interface DispatchPersonalInspectItem {
     readonly itemId: string;
@@ -538,8 +550,42 @@ export interface DshConfigInspectReply {
     readonly executionEnded?: boolean;
     readonly turnOutcome?: "completed" | "failed" | "cancelled" | "interrupted" | "unknown";
     readonly sessionBusy?: boolean;
+    readonly pendingInteraction?: boolean;
     readonly files?: readonly DshConfigInspectFile[];
     readonly reasonCode?: string;
+}
+export interface DshDispatchWatchArgs {
+    readonly schemaVersion: 1;
+    readonly dispatchId: string;
+    readonly attemptId: string;
+    readonly sendRequestId: string;
+    readonly sessionId: string;
+}
+export interface DshDispatchWatchReply {
+    readonly watching: true;
+    readonly dispatchId: string;
+    readonly attemptId: string;
+    readonly sessionId: string;
+}
+export interface DshDispatchUnwatchArgs {
+    readonly schemaVersion: 1;
+    readonly dispatchId: string;
+    readonly attemptId: string;
+}
+export interface DshDispatchUnwatchReply {
+    readonly unwatched: true;
+}
+/** Zero-content hint frame pushed by Bridge when a watched session advances. */
+export interface DshDispatchChangedEvent {
+    readonly t: "event";
+    readonly event: "dispatch/changed";
+    readonly schemaVersion: 1;
+    readonly dispatchId: string;
+    readonly attemptId: string;
+    readonly sessionId: string;
+    readonly eventKind: DshDispatchWatchEventKind;
+    readonly seq: number;
+    readonly at: number;
 }
 export declare function checkDispatchModelChoice(x: unknown): x is DispatchModelChoice;
 export declare function sameDispatchModelChoice(a: DispatchModelChoice | undefined, b: DispatchModelChoice | undefined): boolean;
@@ -586,6 +632,11 @@ export declare function parseDshConfigSendArgs(raw: unknown): DshConfigSendArgs 
 export declare function parseDshConfigSendReply(raw: unknown): DshConfigSendReply | null;
 export declare function parseDshConfigInspectArgs(raw: unknown): DshConfigInspectArgs | null;
 export declare function parseDshConfigInspectReply(raw: unknown): DshConfigInspectReply | null;
+export declare function parseDshDispatchWatchArgs(raw: unknown): DshDispatchWatchArgs | null;
+export declare function parseDshDispatchWatchReply(raw: unknown): DshDispatchWatchReply | null;
+export declare function parseDshDispatchUnwatchArgs(raw: unknown): DshDispatchUnwatchArgs | null;
+export declare function parseDshDispatchUnwatchReply(raw: unknown): DshDispatchUnwatchReply | null;
+export declare function parseDshDispatchChangedEvent(raw: unknown): DshDispatchChangedEvent | null;
 /** Canonical digest binding every security-relevant property of a preview / confirmed dispatch. */
 export declare function computeDispatchBindingDigest(input: {
     readonly previewId: string;

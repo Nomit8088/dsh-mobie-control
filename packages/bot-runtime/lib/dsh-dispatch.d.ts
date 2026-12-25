@@ -1,4 +1,4 @@
-import { type BotDispatchRoute, type BotDshConfigLeasePair, type BotDshConfigLeaseRequest, type DshConfigCatalogArgs, type DshConfigInspectArgs, type DshConfigInspectReply, type DshConfigOpenArgs, type DshConfigOpenReply, type DshConfigSendArgs, type DshConfigSendReply, type DshObserveRecord, type PersonalHostRequest, type PersonalHostReply, type BotDshConnectionRequest, type BotDshConnectionView, type BotDshDispatchReceipt, type BotDshHostSummary, type BotDshLeaseRequest, type BotTaskMethod, type PlatformSigned, type DshTimelineBinding, type DshTimelineObservation, type DispatchCatalog } from "@dsh-mobile/protocol";
+import { type BotDispatchRoute, type BotDshConfigLeasePair, type BotDshConfigLeaseRequest, type DshConfigCatalogArgs, type DshConfigInspectArgs, type DshConfigInspectReply, type DshConfigOpenArgs, type DshConfigOpenReply, type DshConfigSendArgs, type DshConfigSendReply, type DshDispatchChangedEvent, type DshDispatchUnwatchArgs, type DshDispatchWatchArgs, type DshObserveRecord, type PersonalHostRequest, type PersonalHostReply, type BotDshConnectionRequest, type BotDshConnectionView, type BotDshDispatchReceipt, type BotDshHostSummary, type BotDshLeaseRequest, type BotTaskMethod, type PlatformSigned, type DshTimelineBinding, type DshTimelineObservation, type DispatchCatalog } from "@dsh-mobile/protocol";
 import { type BotAdmissionController, type BotSessionActor, type Ed25519KeyPair } from "./admission.ts";
 import type { DshDialer } from "./dsh-transport.ts";
 import type { BotDshDispatchAttemptRecord, BotLedger } from "./ledger.ts";
@@ -63,6 +63,12 @@ export interface DshPreparedTarget {
     readonly workspaceName: string;
     readonly sessionId: string | null;
     readonly sessionName: string | null;
+}
+export interface DshDispatchWatchHandle {
+    watch(args: DshDispatchWatchArgs): Promise<void>;
+    unwatch(args: DshDispatchUnwatchArgs): Promise<void>;
+    close(): void;
+    readonly closed: Promise<void>;
 }
 type LeaseIssuer = (input: BotDshLeaseRequest, signal: AbortSignal) => Promise<PlatformSigned<"bot-dsh-lease">>;
 type ConfigLeasePairIssuer = (input: BotDshConfigLeaseRequest, signal: AbortSignal) => Promise<BotDshConfigLeasePair>;
@@ -182,6 +188,11 @@ export declare class BotDshDispatch {
     /** Pure read-only inspection & evidence pagination over `dispatch/config-v1`. */
     configInspect(session: BotSessionActor, hostId: string, route: BotDispatchRoute, args: DshConfigInspectArgs, signal: AbortSignal, queue?: boolean): Promise<DshConfigInspectReply>;
     private withHost;
+    /**
+     * Open a bounded, lease-fenced watch socket for zero-content `dispatch/changed` hints.
+     * Returns `null` when the peer Bridge does not advertise `dispatch/watch-v1` (caller falls back to polling).
+     */
+    openDispatchWatch(session: BotSessionActor, hostId: string, route: BotDispatchRoute, parentSignal: AbortSignal, onEvent: (event: DshDispatchChangedEvent) => void): Promise<DshDispatchWatchHandle | null>;
     observe(session: BotSessionActor, target: {
         hostId: string;
         grantEpoch: number;

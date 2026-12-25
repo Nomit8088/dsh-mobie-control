@@ -743,6 +743,26 @@ export interface BotTurnUsage {
   readonly totalTokens: number;
 }
 
+export type BotDispatchReceiptMilestone =
+  | "needs_user"
+  | "succeeded"
+  | "turn_end"
+  | "failed"
+  | "interrupted"
+  | "cancelled";
+
+export interface BotDispatchReceiptMeta {
+  readonly dispatchId: string;
+  readonly attemptId: string;
+  readonly milestone: BotDispatchReceiptMilestone;
+  readonly hostId: string;
+  readonly hostName: string;
+  readonly workspaceName: string;
+  readonly sessionId?: string;
+  readonly files?: readonly { readonly ref: string; readonly name: string }[];
+  readonly verifiedAt?: number;
+}
+
 export interface BotHistoryItemError {
   readonly code: string;
   readonly message: string;
@@ -753,10 +773,14 @@ export interface BotHistoryItem {
   readonly role: "user" | "assistant" | "system" | "tool";
   readonly text: string;
   readonly createdAt: number;
+  /** Durable server-bound turn identifier for assistant replies (never inferred on client). */
+  readonly turnId?: string;
   readonly sources?: readonly BotTurnSource[];
   readonly connectorHints?: readonly BotConnectorHint[];
   readonly memoryEvents?: readonly BotMemoryChangeEvent[];
   readonly dshDispatches?: readonly BotDshDispatchReceipt[];
+  /** Controlled follow-up receipt emitted on authoritative task milestones (no LLM turn). */
+  readonly dispatchReceipt?: BotDispatchReceiptMeta;
   /** Only with `bot/v1/thread-suggest`, on assistant items. */
   readonly threadSuggestion?: BotThreadSuggestion;
   /** Persisted failure metadata for user turns that never committed to Mastra memory. */

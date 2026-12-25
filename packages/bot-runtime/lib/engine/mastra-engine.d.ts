@@ -206,6 +206,17 @@ export declare class MastraEngine implements BotEngine {
     } | null;
     readReplyText(scope: Pick<BotActorScope, "botId" | "accountId" | "threadId">, messageId: string): string | null;
     private originalText;
+    /**
+     * Append a controlled, zero-LLM follow-up receipt message for an authoritative DSH dispatch milestone.
+     * Strictly idempotent per `(messageId)` and never alters thread auto-titles or invokes model quota.
+     */
+    appendDispatchReceiptMessage(scope: Pick<BotActorScope, "botId" | "accountId" | "threadId">, input: {
+        readonly messageId: string;
+        readonly text: string;
+        readonly createdAt: number;
+        readonly spaceId?: string;
+        readonly contextId?: string;
+    }): Promise<boolean>;
     private annotateHistory;
     private listRecentHistory;
     listThreads(scope: BotActorScope, options?: {

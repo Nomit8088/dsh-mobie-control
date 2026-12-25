@@ -9,9 +9,9 @@ import { mkdir } from "node:fs/promises";
 import { parsePublicPlatformOrigin, BRIDGE_CAPABILITIES, CAP_ATTACHMENT, CAP_DEVICE, CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE, CAP_PENDING_INTERACTION_KEY, CAP_SESSION_QUEUE, DEFAULT_LIMITS, DEFAULT_SNAPSHOT_MAX_BYTES } from "@dsh-mobile/protocol";
 import { BridgeError, parsePersonalHostRequest, toWireError } from "@dsh-mobile/protocol";
 import { PersonalHost } from "./personal-host.ts";
-import { DispatchConfigService, personalConfigOwnerKey, type DispatchConfigDeps } from "./dispatch-config.ts";
+import { DispatchConfigService, DispatchWatchRegistry, personalConfigOwnerKey, type DispatchConfigDeps } from "./dispatch-config.ts";
 import { DispatchObservation, dispatchRpcId } from './dispatch-observation.ts';
-import { BOT_TASK_EXPORT_CHUNK_BYTES, isBotDshConfigAllowedForRoute, isBotDshConfigMethod, isBotTaskReadMethod, type BotTaskReadMethod } from "@dsh-mobile/protocol";
+import { BOT_TASK_EXPORT_CHUNK_BYTES, isBotDshConfigAllowedForRoute, isBotDshConfigMethod, isBotDshDispatchWatchMethod, isBotTaskReadMethod, type BotTaskReadMethod } from "@dsh-mobile/protocol";
 import { BOT_DSH_METHODS, botDshTimelineConnectionScopeDigest, botDshTimelineScopeDigest, isTailnetHost, makeResError, makeResOk, parseDshTimelineLocateRequest, parseDshTimelineSummaryRequest, platformCanonicalJson, type BotDshMethod, type DshTimelineBinding, type DshTimelineLocateBinding, type HostPolicySnapshot, type ResFrame, type ReqFrame, type SessionRecord, type SessionSummary } from "@dsh-mobile/protocol";
 import { CAP_NAS, NAS_LIMITS, parseNasTarget, parseNasReadRequest } from "@dsh-mobile/protocol";
 import { b64urlEncode, deriveHostId, newHostBootId, nowMs } from "@dsh-mobile/protocol";
@@ -470,7 +470,10 @@ export class Bridge {
       this.notifications = notifications;
       // Public live append event, with its actual two-argument signature. No
       // history/follow scan and no dependency on the phone's selected session.
-      this.ctx.on("session/event", ((session: unknown, event: unknown) => notifications.onSessionEvent(session, event)) as (...args: never[]) => unknown);
+      this.ctx.on("session/event", ((session: unknown, event: unknown) => {
+        notifications.onSessionEvent(session, event);
+        this.dispatchWatch?.onSessionEvent(session, event);
+      }) as (...args: never[]) => unknown);
     }
     this.initializePluginInteractions();
     this.controls = new ControlSettingsService(this.ctx, this.ctx.sessionController);
@@ -737,6 +740,7 @@ export class Bridge {
         claimFreshRequest: (frame) => freshness.claim(frame),
         onReminder: (record, state, expiresAt) => this.publishPendingReminder(record, state, expiresAt),
       } : {}),
+      onSessionPendingChange: (sessionId, state) => this.dispatchWatch?.onPendingChange(sessionId, state),
       sendTo: (connection: MobileSink, frame) => {
         connection.send(frame);
       },
@@ -883,14 +887,21 @@ export class Bridge {
       allowObserve: !this.config.personalBot && !this.taskModeActive && !!this.optionalService<TaskAgentRegistryLike>('agents')?.get
         && !!this.optionalService<TaskSessionStoreLike>('sessions')?.flush,
       allowConfig: dispatchConfigEnabled,
+      allowDispatchWatch: dispatchConfigEnabled,
       configRoute: expectedConfigRoute,
       admission: platformPlane.admission,
       available: () => !this.stopped && platformPlane.businessAvailable,
       createHandshake: () => platformPlane.createBotDshHandshake(false, false, dispatchConfigEnabled ? expectedConfigRoute : undefined),
       maxFrameBytes: this.config.outboundMaxBytes ?? DEFAULT_LIMITS.maxFrameBytes,
       onRequest: (scope, frame) => this.handleBotDshRequest(scope, frame),
-      onClose: (connectionId) => this.sessions?.closeConnection(connectionId),
+      onClose: (connectionId) => {
+        this.dispatchWatch?.removeConnection(connectionId);
+        this.sessions?.closeConnection(connectionId);
+      },
     }) : undefined;
+    if (botDshTransport && dispatchConfigEnabled) {
+      this.dispatchWatch = new DispatchWatchRegistry((connectionId, event) => botDshTransport.sendDispatchEvent(connectionId, event));
+    }
     if (platformPlane && botDshTransport) {
       this.shutdownDisposers.push(platformPlane.authority.onPolicyChange(() => botDshTransport.recheckConnections()));
     }
@@ -1565,6 +1576,7 @@ export class Bridge {
 
   private personalHost?: PersonalHost;
   private dispatchConfig?: DispatchConfigService;
+  private dispatchWatch?: DispatchWatchRegistry;
   private observations?: DispatchObservation;
 
   private observationHost(sessions: SessionService) {
@@ -1695,6 +1707,36 @@ export class Bridge {
       else cfgValue = await service.inspect(scope, frame.args, deps);
       scope.authorize();
       return makeResOk(frame.id, cfgValue);
+    }
+    if (isBotDshDispatchWatchMethod(frame.method)) {
+      if (this.config.dispatchConfigEnabled !== true || !this.dispatchWatch || !scope.configScope || !scope.configLease) {
+        throw new BridgeError("capability/unavailable");
+      }
+      const expectedRoute: "ordinary" | "personal" = this.config.personalBot ? "personal" : "ordinary";
+      if (scope.configLease.payload.route !== expectedRoute || !scope.configLease.payload.allowedMethods.includes("dispatch/inspect")) {
+        throw new BridgeError("permission/denied");
+      }
+      const authorizeWatch = () => {
+        scope.authorize();
+        if (expectedRoute === "personal") {
+          const identity = JSON.stringify([scope.accountId, scope.nodeId, scope.hostId, scope.grantEpoch]);
+          if (!this.personalAuthorized(identity, scope.configLease!.payload.botId)) throw new BridgeError("permission/denied");
+        }
+      };
+      authorizeWatch();
+      if (frame.method === "dispatch/unwatch") {
+        return makeResOk(frame.id, this.dispatchWatch.unregister(scope, frame.args));
+      }
+      const service = this.dispatchConfig ??= new DispatchConfigService(this.dataDir);
+      const reply = this.dispatchWatch.register(
+        scope,
+        frame.args,
+        (owner, dispatchId, attemptId, sendRequestId, sessionId) =>
+          service.verifyWatchTarget(owner, dispatchId, attemptId, sendRequestId, sessionId),
+        authorizeWatch,
+      );
+      authorizeWatch();
+      return makeResOk(frame.id, reply);
     }
     if (!BOT_DSH_METHOD_SET.has(frame.method)) throw new BridgeError("protocol/unknown-method");
     const method = frame.method as BotDshMethod;
@@ -3099,6 +3141,7 @@ export class Bridge {
     if (this.stopped) return;
     this.stopped = true;
     this.personalHost?.close();
+    this.dispatchWatch?.clear();
     this.dispatchConfig?.close();
     this.observations?.close();
     // C-03 lifecycle: (1) stop admission FIRST — from this instant no new

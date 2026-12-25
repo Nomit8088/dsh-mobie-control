@@ -80,6 +80,8 @@ export {
   type BotDeliverableChunk,
   type BotDeliverableSummary,
   type BotDescriptor,
+  type BotDispatchReceiptMeta,
+  type BotDispatchReceiptMilestone,
   BotError,
   type BotErrorCode,
   type BotGrantEntry,

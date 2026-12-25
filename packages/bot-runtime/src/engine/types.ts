@@ -230,6 +230,8 @@ export interface BotSendTurnInput {
   >;
   /** Read-only summary of any active unconfirmed dispatch preview in this topic for multi-turn continuity. */
   readonly pendingDispatchContext?: string;
+  /** Read-only summary of recent confirmed DSH dispatches in this topic for status continuity. */
+  readonly dispatchContextSummary?: string;
   /** Google Workspace access bound to the originating account's authenticated Bot session. */
   readonly google?: {
     readonly services: readonly BotGoogleService[];

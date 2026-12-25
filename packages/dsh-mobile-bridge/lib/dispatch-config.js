@@ -12,7 +12,7 @@
  */
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
-import { BOT_DISPATCH_ACTUAL_MAX_INLINE, BOT_DISPATCH_CATALOG_MAX_PAGE, BridgeError, choiceToHostSelection, parseDshConfigCatalogArgs, parseDshConfigInspectArgs, parseDshConfigOpenArgs, parseDshConfigSendArgs, platformCanonicalJson, sameDispatchModelChoice, } from "@dsh-mobile/protocol";
+import { BOT_DISPATCH_ACTUAL_MAX_INLINE, BOT_DISPATCH_CATALOG_MAX_PAGE, BridgeError, choiceToHostSelection, parseDshConfigCatalogArgs, parseDshConfigInspectArgs, parseDshConfigOpenArgs, parseDshConfigSendArgs, parseDshDispatchUnwatchArgs, parseDshDispatchWatchArgs, platformCanonicalJson, sameDispatchModelChoice, } from "@dsh-mobile/protocol";
 import { basenameOf } from "./files.js";
 import { sha256Hex } from "./platform-http.js";
 import { snapshotTaskSession, traceTaskInput } from "./task-host-trace.js";
@@ -372,6 +372,11 @@ export class DispatchConfigService {
         if (!row || typeof row.rpc_id !== "string" || typeof row.text_digest !== "string")
             return undefined;
         return { rpcId: row.rpc_id, digest: row.text_digest };
+    }
+    /** Verify that an authenticated config scope owns the exact dispatch/session requested for watch. */
+    verifyWatchTarget(owner, dispatchId, attemptId, sendRequestId, sessionId) {
+        const row = this.getAnyIntent(owner, dispatchId, attemptId, sendRequestId);
+        return Boolean(row && row.session_id === sessionId);
     }
     optionalService(deps, name) {
         try {
@@ -914,7 +919,9 @@ export class DispatchConfigService {
             return { ...baseReply, verification: "unknown", reasonCode: "missing_text_digest" };
         }
         const proof = collectActualCallsEvidence(events, intent.rpc_id, intent.text_digest, live.session.inheritedEventCount ?? 0, intent.first_seq, requested, lease.payload.route);
-        const busy = live.status === "running" || deps.pending(sessionId) || live.inbox.nextStep.length > 0 || live.inbox.nextTurn.length > 0;
+        const pendingInteraction = deps.pending(sessionId);
+        const busy = live.status === "running" || pendingInteraction || live.inbox.nextStep.length > 0 || live.inbox.nextTurn.length > 0;
+        const includePending = scope.dispatchWatchClient === true;
         if (proof.trace.status === "missing") {
             return {
                 ...baseReply,
@@ -922,6 +929,7 @@ export class DispatchConfigService {
                 verification: intent.state === "accepted" ? "unknown" : "pending",
                 executionEnded: intent.state === "configured" || intent.state === "created",
                 sessionBusy: busy,
+                ...(includePending ? { pendingInteraction } : {}),
                 ...(intent.state === "configured" ? { reasonCode: "configured_not_sent" } : {}),
             };
         }
@@ -947,8 +955,196 @@ export class DispatchConfigService {
             executionEnded: proof.executionEnded,
             ...(proof.turnOutcome ? { turnOutcome: proof.turnOutcome } : {}),
             sessionBusy: busy,
+            ...(includePending ? { pendingInteraction } : {}),
             ...(proof.files.length ? { files: proof.files } : {}),
             ...(proof.reasonCode ? { reasonCode: proof.reasonCode } : {}),
         };
+    }
+}
+const MAX_DISPATCH_WATCHERS_PER_CONNECTION = 64;
+const MAX_DISPATCH_WATCHERS_TOTAL = 512;
+/**
+ * In-memory, lease-scoped watcher registry bridging live `session/event` and
+ * `PendingService` transitions into zero-content `dispatch/changed` hint frames.
+ * Never wakes cold sessions; Bot Runtime always follows a hint with authoritative `dispatch/inspect`.
+ */
+export class DispatchWatchRegistry {
+    watchers = new Map();
+    bySession = new Map();
+    byConnection = new Map();
+    sendEvent;
+    nowFn;
+    syntheticSeq = 0;
+    constructor(sendEvent, now = Date.now) {
+        this.sendEvent = sendEvent;
+        this.nowFn = now;
+    }
+    register(scope, rawArgs, verify, authorize) {
+        const args = parseDshDispatchWatchArgs(rawArgs);
+        if (!args)
+            throw new BridgeError("protocol/args-invalid");
+        scope.authorize();
+        const lease = scope.configLease;
+        if (!scope.configScope || !lease || !lease.payload.allowedMethods.includes("dispatch/inspect")) {
+            throw new BridgeError("permission/denied");
+        }
+        const owner = configOwnerKey(scope, lease);
+        if (!verify(owner, args.dispatchId, args.attemptId, args.sendRequestId, args.sessionId)) {
+            throw new BridgeError("dsh/target-changed");
+        }
+        const key = `${scope.connectionId}\0${args.dispatchId}\0${args.attemptId}`;
+        const existing = this.watchers.get(key);
+        if (!existing) {
+            const connSet = this.byConnection.get(scope.connectionId);
+            if ((connSet?.size ?? 0) >= MAX_DISPATCH_WATCHERS_PER_CONNECTION || this.watchers.size >= MAX_DISPATCH_WATCHERS_TOTAL) {
+                throw new BridgeError("transport/rate-limited");
+            }
+        }
+        if (existing && existing.sessionId !== args.sessionId) {
+            this.removeKey(key);
+        }
+        const watcher = {
+            key,
+            connectionId: scope.connectionId,
+            owner,
+            dispatchId: args.dispatchId,
+            attemptId: args.attemptId,
+            sendRequestId: args.sendRequestId,
+            sessionId: args.sessionId,
+            authorize,
+        };
+        this.watchers.set(key, watcher);
+        let sess = this.bySession.get(args.sessionId);
+        if (!sess) {
+            sess = new Set();
+            this.bySession.set(args.sessionId, sess);
+        }
+        sess.add(key);
+        let conn = this.byConnection.get(scope.connectionId);
+        if (!conn) {
+            conn = new Set();
+            this.byConnection.set(scope.connectionId, conn);
+        }
+        conn.add(key);
+        return {
+            watching: true,
+            dispatchId: args.dispatchId,
+            attemptId: args.attemptId,
+            sessionId: args.sessionId,
+        };
+    }
+    unregister(scope, rawArgs) {
+        const args = parseDshDispatchUnwatchArgs(rawArgs);
+        if (!args)
+            throw new BridgeError("protocol/args-invalid");
+        this.removeKey(`${scope.connectionId}\0${args.dispatchId}\0${args.attemptId}`);
+        return { unwatched: true };
+    }
+    removeConnection(connectionId) {
+        const keys = this.byConnection.get(connectionId);
+        if (!keys)
+            return;
+        for (const key of [...keys])
+            this.removeKey(key);
+    }
+    clear() {
+        this.watchers.clear();
+        this.bySession.clear();
+        this.byConnection.clear();
+    }
+    removeKey(key) {
+        const watcher = this.watchers.get(key);
+        if (!watcher)
+            return;
+        this.watchers.delete(key);
+        const sess = this.bySession.get(watcher.sessionId);
+        if (sess) {
+            sess.delete(key);
+            if (sess.size === 0)
+                this.bySession.delete(watcher.sessionId);
+        }
+        const conn = this.byConnection.get(watcher.connectionId);
+        if (conn) {
+            conn.delete(key);
+            if (conn.size === 0)
+                this.byConnection.delete(watcher.connectionId);
+        }
+    }
+    emit(sessionId, eventKind, seq, at) {
+        const keys = this.bySession.get(sessionId);
+        if (!keys || keys.size === 0)
+            return;
+        const safeSeq = Number.isSafeInteger(seq) && seq >= 0 ? seq : 0;
+        const safeAt = Number.isSafeInteger(at) && at > 0 ? at : this.nowFn();
+        for (const key of [...keys]) {
+            const watcher = this.watchers.get(key);
+            if (!watcher)
+                continue;
+            try {
+                watcher.authorize();
+            }
+            catch {
+                this.removeKey(key);
+                continue;
+            }
+            const ok = this.sendEvent(watcher.connectionId, {
+                t: "event",
+                event: "dispatch/changed",
+                schemaVersion: 1,
+                dispatchId: watcher.dispatchId,
+                attemptId: watcher.attemptId,
+                sessionId: watcher.sessionId,
+                eventKind,
+                seq: safeSeq,
+                at: safeAt,
+            });
+            if (!ok)
+                this.removeKey(key);
+        }
+    }
+    onSessionEvent(input, raw) {
+        if (this.bySession.size === 0)
+            return;
+        if (!input || typeof input !== "object" || Array.isArray(input))
+            return;
+        const session = input;
+        const rawHeader = session.header;
+        if (!rawHeader || typeof rawHeader !== "object" || Array.isArray(rawHeader))
+            return;
+        const header = rawHeader;
+        const event = asRow(raw);
+        const sessionId = typeof session.id === "string" ? session.id : "";
+        if (!sessionId || !this.bySession.has(sessionId))
+            return;
+        if (header.id !== sessionId)
+            return;
+        if (header.origin === "subagent" || (typeof header.delegationDepth === "number" && header.delegationDepth > 0))
+            return;
+        const seq = typeof event.seq === "number" && Number.isSafeInteger(event.seq) && event.seq >= 0 ? event.seq : -1;
+        if (seq < 0)
+            return;
+        if (typeof session.firstLiveSeq === "number" && Number.isSafeInteger(session.firstLiveSeq) && seq < session.firstLiveSeq)
+            return;
+        let eventKind;
+        if (event.type === "step/start")
+            eventKind = "step_start";
+        else if (event.type === "assistant/message")
+            eventKind = "assistant_message";
+        else if (event.type === "turn/end") {
+            const reason = asRow(asRow(event.data).reason);
+            if (reason.kind === "forked")
+                return;
+            eventKind = "turn_end";
+        }
+        else {
+            return;
+        }
+        const at = typeof event.time === "number" && Number.isSafeInteger(event.time) && event.time > 0 ? event.time : this.nowFn();
+        this.emit(sessionId, eventKind, seq, at);
+    }
+    onPendingChange(sessionId, state) {
+        if (!this.bySession.has(sessionId))
+            return;
+        this.emit(sessionId, state, ++this.syntheticSeq, this.nowFn());
     }
 }

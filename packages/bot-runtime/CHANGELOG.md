@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- 修复 CET-066（Bot 派发确认后无感知、状态同步偏慢与历史卡片落位）：
+  - **受控上下文感知与零 LLM 终态回执**：`DispatchConfigService` 新增按 `(nodeId, accountId, botId, topic)` 严格隔离的 `dispatchContextSummary` 并注入 `dshGuidance`（附带防幻觉、防重复派发约束）；首次达到权威里程碑（`needs_user`、`succeeded`、`turn_end`、`failed`、`interrupted`、`cancelled`）时经 `claimReceiptMilestoneAtomic` 原子去重落库一条零 LLM、零配额的受控跟进回执消息（`drec:<attemptId>:<milestone>`），并通过既有 `publishTaskOnce`（`bot/task-attention` / `bot/task-result`）发送独立确定性去重提醒，不触发 `bot/turn-ended`。
+  - **Bridge 实时 watch 协调器**：`BotDshDispatch.openDispatchWatch` 与 `DispatchConfigService` 在任务处于 `accepted` 活跃态时按 `(owner, host, route)` 维持受限只读 watch 连接，收到零正文 `dispatch/changed` 提示后立即节流并触发权威只读 `handleInspect` 落账，再经既有 `bot/private/changed(kind:"task")` 推给在线手机；终态或失权立即退订断连，旧 Bridge 自动降级轮询兜底。
+  - **历史 `turnId` 与回执元数据回填**：新增 `assistant_turn_bindings`、`dispatch_receipt_messages` 表并在 `annotateHistory` 中联合既有 `private_operations` / `turn_evidence` 回填权威 `turnId` 与受控 `dispatchReceipt`（经可选能力 `bot/v1/dispatch-receipts` 协商门控，兼容旧客户端严格解码；清题/删题及按节点清理时同步处理并保留活跃占用回执）。Review 加固覆盖 `onReceiptMilestone` 先落库后认领防悬空、上下文 `canSee` 与控制字符转义、watch 升级超时与不支持冷却、并发 `inspect` 补跑、个人 `onEnded` 对 `needs_user` 返回 `retry` 及 `needs_user` 解除回落 `running`。新增回归测试 `packages/bot-runtime/test/cet066-dispatch-followup.test.mjs`。已重建 `lib/`；待重启/部署运行中容器与真机验收。
+
 - 修复 Cetus Bot 专属会话 V2 自然语言派发 DSH 任务体验偏差（CET-055 / CET-054 / CET-056 / CET-060）：
   - **路由与工具装配**：开启 `dispatchConfig` 时不再向模型挂载遗留 `bot_dsh_personal` 写/查工具，避免普通 DSH 派发被误路由到个人队列并将单能力失败夸大为整机失权；`turn-intent` 与 `action-tools` 支持多句追问及省略主语的自然语言派发意图识别（如「在 Mac 上派发」「那你再派发一个」），同时在「先讨论一下，不要执行 / 暂不派发」等明确拒绝场景继续阻断写工具。
   - **禁止绕过派发确认**：`bot_computer_exec` 增加 L0 阻断规则 `dsh-cli-bypass`，硬性禁止通过 `dsh` CLI / `dsh headless` 绕过正式 DSH Bridge 派发审批，同时保留普通 Mac 终端命令控制能力；`action-tools` 静态回退循环严格隔离 DSH 派发回合与 `bot_computer_*`。

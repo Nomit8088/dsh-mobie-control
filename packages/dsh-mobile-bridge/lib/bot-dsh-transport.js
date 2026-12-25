@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
-import { BOT_CAP_DSH_TIMELINE_READ, BOT_DSH_CONFIG, BOT_DSH_CONFIG_HEADER, BOT_DSH_CONFIG_ROUTE_HEADER, BOT_DSH_OBSERVE, BOT_DSH_OBSERVE_HEADER, BOT_DSH_TIMELINE_HEADER, botDshConfigConnectionScopeDigest, botDshConfigScopeDigest, botDshTimelineConnectionScopeDigest, BOT_DSH_PATH, botTaskProofSigningBytes, parseBotTaskOffer, parseBotTaskHello, BridgeError, CLOSE_CODES, DEFAULT_LIMITS, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES, botDshProofSigningBytes, isTailnetHost, makeResError, parseBotDshEndpoint, parseBotDshHello, parseBotDshOffer, parsePlatformCanonicalWire, platformCanonicalJson, platformExact, } from "@dsh-mobile/protocol";
+import { BOT_CAP_DSH_TIMELINE_READ, BOT_DSH_CONFIG, BOT_DSH_CONFIG_HEADER, BOT_DSH_CONFIG_ROUTE_HEADER, BOT_DSH_DISPATCH_WATCH, BOT_DSH_DISPATCH_WATCH_HEADER, BOT_DSH_OBSERVE, BOT_DSH_OBSERVE_HEADER, BOT_DSH_TIMELINE_HEADER, botDshConfigConnectionScopeDigest, botDshConfigScopeDigest, botDshTimelineConnectionScopeDigest, BOT_DSH_PATH, botTaskProofSigningBytes, parseBotTaskOffer, parseBotTaskHello, BridgeError, CLOSE_CODES, DEFAULT_LIMITS, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES, botDshProofSigningBytes, isTailnetHost, makeResError, parseBotDshEndpoint, parseBotDshHello, parseBotDshOffer, parsePlatformCanonicalWire, platformCanonicalJson, platformExact, } from "@dsh-mobile/protocol";
 import { sha256Hex, verifyEd25519 } from "./platform-http.js";
 import { agreeBindRefusal, bindRefusalProofSigningBytes, parseBindRefusalHello, parseBindRefusalOffer, BIND_REFUSAL_VERSION, } from "@dsh-mobile/protocol/task-journal";
 const require = createRequire(import.meta.url);
@@ -181,6 +181,8 @@ export class BotDshTransport {
                     headers.push(`${BOT_DSH_CONFIG_HEADER}: ${BOT_DSH_CONFIG}`);
                     if (options.configRoute)
                         headers.push(`${BOT_DSH_CONFIG_ROUTE_HEADER}: ${options.configRoute}`);
+                    if (options.allowDispatchWatch)
+                        headers.push(`${BOT_DSH_DISPATCH_WATCH_HEADER}: ${BOT_DSH_DISPATCH_WATCH}`);
                 }
             });
         }
@@ -195,7 +197,10 @@ export class BotDshTransport {
             return;
         }
         this.wss.handleUpgrade(request, socket, head, (ws) => {
-            this.connections.add(new BotDshConnection(this, ws));
+            const dispatchWatchClient = this.options.allowConfig === true
+                && this.options.allowDispatchWatch === true
+                && request.headers[BOT_DSH_DISPATCH_WATCH_HEADER] === BOT_DSH_DISPATCH_WATCH;
+            this.connections.add(new BotDshConnection(this, ws, dispatchWatchClient));
         });
     }
     hasReadyCapacity() {
@@ -208,6 +213,15 @@ export class BotDshTransport {
     recheckConnections() {
         for (const connection of this.connections)
             connection.recheck();
+    }
+    /** Send a zero-content `dispatch/changed` event strictly to a live authorized config socket. */
+    sendDispatchEvent(connectionId, event) {
+        for (const connection of this.connections) {
+            if (connection.id !== connectionId)
+                continue;
+            return connection.sendDispatchEvent(event);
+        }
+        return false;
     }
     acquireRequest() {
         if (this.activeRequests >= MAX_ACTIVE_REQUESTS)
@@ -248,9 +262,11 @@ class BotDshConnection {
     inFlight = new Set();
     transport;
     socket;
-    constructor(transport, socket) {
+    dispatchWatchClient;
+    constructor(transport, socket, dispatchWatchClient = false) {
         this.transport = transport;
         this.socket = socket;
+        this.dispatchWatchClient = dispatchWatchClient;
         this.handshake = transport.options.createHandshake();
         socket.on("message", (data, binary) => void this.handleMessage(data, binary));
         socket.on("error", () => this.close(1002, "socket error"));
@@ -263,6 +279,26 @@ class BotDshConnection {
         this.handshakeTimer = setTimeout(() => this.reject("auth/expired"), HANDSHAKE_TIMEOUT_MS).unref();
     }
     get accepted() { return this.lease !== undefined; }
+    sendDispatchEvent(event) {
+        if (this.closing || this.socket.readyState !== this.socket.OPEN)
+            return false;
+        if (!this.lease || !this.configLease?.payload.allowedMethods.includes("dispatch/inspect"))
+            return false;
+        if (!this.recheck())
+            return false;
+        const text = platformCanonicalJson(event);
+        const bytes = Buffer.byteLength(text);
+        if (bytes > this.transport.options.maxFrameBytes || this.socket.bufferedAmount + bytes > OUTBOUND_BUFFER_MAX_BYTES) {
+            return false;
+        }
+        try {
+            this.socket.send(text);
+            return true;
+        }
+        catch {
+            return false;
+        }
+    }
     clearTimers() {
         clearTimeout(this.handshakeTimer);
         clearTimeout(this.fenceTimer);
@@ -412,6 +448,7 @@ class BotDshConnection {
                 configLease: this.handshake.configLease,
                 configMandatory: this.handshake.configMandatory,
             } : {}),
+            ...(this.dispatchWatchClient ? { dispatchWatchClient: true } : {}),
             ...(this.handshake.timelineScope ? { timelineLeaseId: lease.payload.leaseId, timelineAuthEpoch: lease.payload.authEpoch,
                 timelinePolicyRevision: lease.payload.policyRevision } : {}),
             ...(lease.purpose === "bot-task-lease" ? { taskLease: lease } : {}),

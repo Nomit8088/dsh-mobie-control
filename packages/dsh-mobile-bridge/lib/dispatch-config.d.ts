@@ -1,4 +1,4 @@
-import { type DispatchActualCall, type DispatchCatalog, type DispatchModelChoice, type DshConfigInspectFile, type DshConfigInspectReply, type DshConfigOpenReply, type DshConfigSendReply, type PlatformSigned } from "@dsh-mobile/protocol";
+import { type DispatchActualCall, type DispatchCatalog, type DispatchModelChoice, type DshConfigInspectFile, type DshConfigInspectReply, type DshConfigOpenReply, type DshConfigSendReply, type DshDispatchChangedEvent, type DshDispatchUnwatchReply, type DshDispatchWatchReply, type PlatformSigned } from "@dsh-mobile/protocol";
 import type { BotDshRequestScope } from "./bot-dsh-transport.ts";
 import type { SessionControllerLike, SessionService } from "./sessions.ts";
 import type { TaskAgentLike, TaskSessionLike, CordisSessionEventLike } from "./task-cordis-host.ts";
@@ -61,6 +61,8 @@ export declare class DispatchConfigService {
         rpcId: string;
         digest: string;
     } | undefined;
+    /** Verify that an authenticated config scope owns the exact dispatch/session requested for watch. */
+    verifyWatchTarget(owner: string, dispatchId: string, attemptId: string, sendRequestId: string, sessionId: string): boolean;
     private optionalService;
     private loadFullCatalog;
     private readColdOrLiveSelection;
@@ -70,4 +72,26 @@ export declare class DispatchConfigService {
     open(scope: BotDshRequestScope, rawArgs: unknown, deps: DispatchConfigDeps): Promise<DshConfigOpenReply>;
     send(scope: BotDshRequestScope, rawArgs: unknown, deps: DispatchConfigDeps): Promise<DshConfigSendReply>;
     inspect(scope: BotDshRequestScope, rawArgs: unknown, deps: DispatchConfigDeps): Promise<DshConfigInspectReply>;
+}
+/**
+ * In-memory, lease-scoped watcher registry bridging live `session/event` and
+ * `PendingService` transitions into zero-content `dispatch/changed` hint frames.
+ * Never wakes cold sessions; Bot Runtime always follows a hint with authoritative `dispatch/inspect`.
+ */
+export declare class DispatchWatchRegistry {
+    private readonly watchers;
+    private readonly bySession;
+    private readonly byConnection;
+    private readonly sendEvent;
+    private readonly nowFn;
+    private syntheticSeq;
+    constructor(sendEvent: (connectionId: string, event: DshDispatchChangedEvent) => boolean, now?: () => number);
+    register(scope: BotDshRequestScope, rawArgs: unknown, verify: (owner: string, dispatchId: string, attemptId: string, sendRequestId: string, sessionId: string) => boolean, authorize: () => void): DshDispatchWatchReply;
+    unregister(scope: BotDshRequestScope, rawArgs: unknown): DshDispatchUnwatchReply;
+    removeConnection(connectionId: string): void;
+    clear(): void;
+    private removeKey;
+    private emit;
+    onSessionEvent(input: unknown, raw: unknown): void;
+    onPendingChange(sessionId: string, state: "needs_user" | "pending_resolved"): void;
 }

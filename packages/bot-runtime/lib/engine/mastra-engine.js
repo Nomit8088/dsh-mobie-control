@@ -2654,6 +2654,7 @@ export class MastraEngine {
                             ? "For natural-language DSH development task delegation: first call `bot_dsh_read` (`list_hosts`, `list_workspaces`, `list_sessions`, and `get_model_catalog` on the matched host/workspace/session) to inspect real targets and real supported models/efforts. Then call `bot_dsh_dispatch` with a complete, self-contained task instruction (preserving original task requirements from earlier turns when the user specifies a host, session, or follow-up like '在 Mac 上派发' or '再派发一个') and optional `recommendedProvider`/`recommendedModel`/`recommendedEffort`. Calling `bot_dsh_dispatch` opens the interactive confirmation card without creating a session or sending anything until the user confirms. NEVER invoke `bot_computer_*`, shell commands, or `dsh` CLI to inspect DSH workspaces or dispatch DSH tasks."
                             : "Use `bot_dsh_read` to inspect hosts, workspaces, sessions, and progress (prefer `get_timeline_summary` or `get_session_summary` for dispatched task status), and invoke `bot_dsh_dispatch` or `bot_dsh_stop` only when the user clearly asks to create/dispatch/continue/stop DSH work.",
                         input.pendingDispatchContext,
+                        input.dispatchContextSummary,
                     ].filter(Boolean).join(" ")
                     : undefined,
                 unattended: false,
@@ -3405,6 +3406,9 @@ export class MastraEngine {
                     });
                 });
             }
+            if (assistantMessageId && !groupContext) {
+                this.#ledger.dispatchConfig.bindAssistantTurn(scope.botId, scope.accountId, threadId, turnId, assistantMessageId, finishedAt);
+            }
             if (operation && assistantMessageId) {
                 const issue = replyIssue && connections && actor && replyIssueAvailable(replyIssue, connections, actor) ? replyIssue : undefined;
                 if (issue && !issue.issueId)
@@ -3973,11 +3977,54 @@ export class MastraEngine {
             return null;
         }
     }
+    /**
+     * Append a controlled, zero-LLM follow-up receipt message for an authoritative DSH dispatch milestone.
+     * Strictly idempotent per `(messageId)` and never alters thread auto-titles or invokes model quota.
+     */
+    async appendDispatchReceiptMessage(scope, input) {
+        if (this.#ledger.coord.erasing(scope.botId, scope.accountId, scope.threadId))
+            return false;
+        const store = await this.#storage.getStore("memory");
+        if (!store)
+            return false;
+        const resourceId = botResourceId(scope.botId, scope.accountId);
+        const existing = await store.listMessagesById({ messageIds: [input.messageId] });
+        if (existing.messages.some(m => m.id === input.messageId))
+            return true;
+        await store.saveMessages({
+            messages: [{
+                    id: input.messageId,
+                    threadId: scope.threadId,
+                    resourceId,
+                    role: "assistant",
+                    createdAt: new Date(input.createdAt),
+                    content: { format: 2, parts: [{ type: "text", text: input.text }] },
+                }],
+        });
+        const spaceScope = input.spaceId
+            ? { spaceId: input.spaceId, contextId: input.contextId ?? scope.threadId }
+            : this.#ledger.spaces.threadScope(scope.botId, scope.accountId, scope.threadId);
+        this.#ledger.threads.indexHistoryMessages(scope.botId, scope.accountId, scope.threadId, [{ messageId: input.messageId, role: "assistant", content: input.text, createdAt: input.createdAt }], input.createdAt, spaceScope?.spaceId ? { spaceId: spaceScope.spaceId, contextId: scope.threadId } : undefined);
+        return true;
+    }
     annotateHistory(botId, accountId, threadId, items) {
-        const evidence = this.#ledger.readTurnEvidence(botId, accountId, threadId, items.map(item => item.messageId));
+        const messageIds = items.map(item => item.messageId);
+        const evidence = this.#ledger.readTurnEvidence(botId, accountId, threadId, messageIds);
+        const assistantIds = items.filter(item => item.role === "assistant").map(item => item.messageId);
+        const turnIds = this.#ledger.dispatchConfig.readAssistantTurnIds(botId, accountId, threadId, assistantIds);
+        const receipts = this.#ledger.dispatchConfig.readDispatchReceipts(botId, accountId, threadId, assistantIds);
         return items.map(item => {
             const metadata = evidence.get(item.messageId);
-            return metadata ? { ...item, ...metadata } : item;
+            const turnId = item.role === "assistant" ? turnIds.get(item.messageId) : undefined;
+            const dispatchReceipt = item.role === "assistant" ? receipts.get(item.messageId) : undefined;
+            if (!metadata && !turnId && !dispatchReceipt)
+                return item;
+            return {
+                ...item,
+                ...(metadata ?? {}),
+                ...(turnId ? { turnId } : {}),
+                ...(dispatchReceipt ? { dispatchReceipt } : {}),
+            };
         });
     }
     listRecentHistory(threadId, resourceId, pageSize, anchorId, failedAnchor) {

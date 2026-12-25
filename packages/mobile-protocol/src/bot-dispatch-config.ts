@@ -29,10 +29,25 @@ import { isBotCoordTopicId, isBotThreadId } from "./bot-threads.ts";
 import { utf8 } from "./util.ts";
 
 export const BOT_CAP_DISPATCH_CONFIG = "bot/v1/dispatch-config" as const;
+/** Optional capability gating `DispatchWireTask.receiptMessageId` and `BotHistoryItem.{turnId,dispatchReceipt}`. */
+export const BOT_CAP_DISPATCH_RECEIPTS = "bot/v1/dispatch-receipts" as const;
 export const BOT_DSH_CONFIG = "dispatch/config-v1" as const;
 export const BOT_DSH_CONFIG_HEADER = "x-cetus-dispatch-config" as const;
 /** Discovery hint only. The signed lease and Bridge independently enforce the route. */
 export const BOT_DSH_CONFIG_ROUTE_HEADER = "x-cetus-dispatch-route" as const;
+/** Optional zero-content push channel on `/mobile/bot-v1` (authorized by existing `dispatch/inspect` lease). */
+export const BOT_DSH_DISPATCH_WATCH = "dispatch/watch-v1" as const;
+export const BOT_DSH_DISPATCH_WATCH_HEADER = "x-cetus-dispatch-watch" as const;
+export const BOT_DSH_DISPATCH_WATCH_METHODS = ["dispatch/watch", "dispatch/unwatch"] as const;
+export type BotDshDispatchWatchMethod = (typeof BOT_DSH_DISPATCH_WATCH_METHODS)[number];
+export const DSH_DISPATCH_WATCH_EVENT_KINDS = [
+  "step_start",
+  "assistant_message",
+  "turn_end",
+  "needs_user",
+  "pending_resolved",
+] as const;
+export type DshDispatchWatchEventKind = (typeof DSH_DISPATCH_WATCH_EVENT_KINDS)[number];
 export const PLATFORM_BOT_NODE_DSH_CONFIG_LEASES_PATH = "/api/v1/bot-nodes/dsh-config-leases" as const;
 
 export const BOT_DSH_CONFIG_ORDINARY_METHODS = [
@@ -84,6 +99,10 @@ export function isBotDispatchConfigMethod(method: unknown): method is BotDispatc
 
 export function isBotDshConfigMethod(method: unknown): method is BotDshConfigMethod {
   return typeof method === "string" && (BOT_DSH_CONFIG_METHODS as readonly string[]).includes(method);
+}
+
+export function isBotDshDispatchWatchMethod(method: unknown): method is BotDshDispatchWatchMethod {
+  return typeof method === "string" && (BOT_DSH_DISPATCH_WATCH_METHODS as readonly string[]).includes(method);
 }
 
 export function isBotDshConfigAllowedForRoute(route: BotDispatchRoute, method: string): boolean {
@@ -271,6 +290,8 @@ export interface DispatchWireTask {
   readonly files: readonly { readonly ref: string; readonly name: string }[];
   readonly canOpenWorkbench: boolean;
   readonly reasonCode?: string;
+  /** Controlled follow-up receipt message id emitted for the latest milestone (if any). */
+  readonly receiptMessageId?: string;
 }
 
 export interface DispatchPersonalInspectItem {
@@ -549,8 +570,47 @@ export interface DshConfigInspectReply {
   readonly executionEnded?: boolean;
   readonly turnOutcome?: "completed" | "failed" | "cancelled" | "interrupted" | "unknown";
   readonly sessionBusy?: boolean;
+  readonly pendingInteraction?: boolean;
   readonly files?: readonly DshConfigInspectFile[];
   readonly reasonCode?: string;
+}
+
+export interface DshDispatchWatchArgs {
+  readonly schemaVersion: 1;
+  readonly dispatchId: string;
+  readonly attemptId: string;
+  readonly sendRequestId: string;
+  readonly sessionId: string;
+}
+
+export interface DshDispatchWatchReply {
+  readonly watching: true;
+  readonly dispatchId: string;
+  readonly attemptId: string;
+  readonly sessionId: string;
+}
+
+export interface DshDispatchUnwatchArgs {
+  readonly schemaVersion: 1;
+  readonly dispatchId: string;
+  readonly attemptId: string;
+}
+
+export interface DshDispatchUnwatchReply {
+  readonly unwatched: true;
+}
+
+/** Zero-content hint frame pushed by Bridge when a watched session advances. */
+export interface DshDispatchChangedEvent {
+  readonly t: "event";
+  readonly event: "dispatch/changed";
+  readonly schemaVersion: 1;
+  readonly dispatchId: string;
+  readonly attemptId: string;
+  readonly sessionId: string;
+  readonly eventKind: DshDispatchWatchEventKind;
+  readonly seq: number;
+  readonly at: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -774,6 +834,7 @@ const wireTaskCheck: Check = x => {
       && new Set(f.map((item: { ref: string }) => item.ref)).size === f.length,
     canOpenWorkbench: bool,
     ...opt(x, "reasonCode", shortId),
+    ...opt(x, "receiptMessageId", shortId),
   });
   if (!ok) return false;
   const target = x.target as DispatchTarget;
@@ -1293,9 +1354,57 @@ export function parseDshConfigInspectReply(raw: unknown): DshConfigInspectReply 
     ...opt(x, "executionEnded", bool),
     ...opt(x, "turnOutcome", oneOf("completed", "failed", "cancelled", "interrupted", "unknown")),
     ...opt(x, "sessionBusy", bool),
+    ...opt(x, "pendingInteraction", bool),
     ...opt(x, "files", f => Array.isArray(f) && f.length <= BOT_DISPATCH_FILES_MAX
       && f.every(item => platformExact(item, { seq: nonNeg, index: nonNeg, name: noControl(256) }))),
     ...opt(x, "reasonCode", shortId),
+  }));
+}
+
+export function parseDshDispatchWatchArgs(raw: unknown): DshDispatchWatchArgs | null {
+  return platformParseData(raw, x => rec(x) && platformExact(x, {
+    ...version,
+    dispatchId: shortId,
+    attemptId: shortId,
+    sendRequestId: sendReqId,
+    sessionId: idToken,
+  }));
+}
+
+export function parseDshDispatchWatchReply(raw: unknown): DshDispatchWatchReply | null {
+  return platformParseData(raw, x => rec(x) && platformExact(x, {
+    watching: v => v === true,
+    dispatchId: shortId,
+    attemptId: shortId,
+    sessionId: idToken,
+  }));
+}
+
+export function parseDshDispatchUnwatchArgs(raw: unknown): DshDispatchUnwatchArgs | null {
+  return platformParseData(raw, x => rec(x) && platformExact(x, {
+    ...version,
+    dispatchId: shortId,
+    attemptId: shortId,
+  }));
+}
+
+export function parseDshDispatchUnwatchReply(raw: unknown): DshDispatchUnwatchReply | null {
+  return platformParseData(raw, x => rec(x) && platformExact(x, {
+    unwatched: v => v === true,
+  }));
+}
+
+export function parseDshDispatchChangedEvent(raw: unknown): DshDispatchChangedEvent | null {
+  return platformParseData(raw, x => rec(x) && platformExact(x, {
+    t: oneOf("event"),
+    event: oneOf("dispatch/changed"),
+    ...version,
+    dispatchId: shortId,
+    attemptId: shortId,
+    sessionId: idToken,
+    eventKind: oneOf(...DSH_DISPATCH_WATCH_EVENT_KINDS),
+    seq: nonNeg,
+    at: positive,
   }));
 }
 

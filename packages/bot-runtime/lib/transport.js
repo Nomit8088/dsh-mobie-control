@@ -3,7 +3,7 @@ import { RouteOptions } from "./route-options.js";
 import { replyReadLabels } from "./reply-action-read.js";
 import { CoordService } from "./coord-service.js";
 import { PrivateService, privateApprovalEnabled, privateRecordsEnabled, replyActionsEnabled } from "./private-service.js";
-import { DispatchConfigService, dispatchConfigEnabled } from "./dispatch-config-service.js";
+import { DispatchConfigService, dispatchConfigEnabled, dispatchReceiptsEnabled } from "./dispatch-config-service.js";
 import { dispatchOwnerKey } from "./dispatch-config-ledger.js";
 import { BOT_CAP_DISPATCH_CONFIG, BOT_DISPATCH_LOOKUP_NAMESPACES, isBotDispatchConfigMethod, parseBotDispatchLookupArgs, parseDispatchRecordsTasks, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_CAP_ROUTE_OPTIONS, isBotRouteRpcMethod, parseBotRouteRpcArgs, BOT_CAP_COORD_PLAN, BOT_COORD_TOPICS_CHANGED, BOT_COORD_TOPICS_RESET, BOT_THREAD_MAX_PER_BOT, isBotCoordMethod, isBotCoordTopicId, parseBotCoordRpcArgs, BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_FILES, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASK_BIND_REFUSAL, BOT_CAP_TASK_ANCHORS, BOT_CAP_TASK_COMMAND_READ, BOT_CAP_TASKS_EXECUTE, isTaskExecuteRpcMethod, isTaskFileRpcMethod, isTaskQueueRpcMethod, isTaskRpcMethod, isTaskViewRpcMethod, parseBotTaskPendingResponse, } from "@dsh-mobile/protocol";
 import { randomBytes } from "node:crypto";
@@ -2528,12 +2528,16 @@ export class BotWssServer {
                     const supportsSources = session.context.turnSources === true;
                     const supportsMemory = session.context.memory?.enabled === true;
                     const supportsThreadSuggest = session.context.negotiatedCaps.includes(BOT_CAP_THREAD_SUGGEST);
+                    const supportsDispatchReceipts = dispatchReceiptsEnabled(session);
                     const filteredItems = page.items.map(item => {
-                        const { sources, connectorHints, memoryEvents, dshDispatches, threadSuggestion, ...plain } = item;
+                        const { turnId, dispatchReceipt, sources, connectorHints, memoryEvents, dshDispatches, threadSuggestion, ...plain } = item;
                         const visibleDispatches = dshDispatches?.filter(receipt => this.canSeeDshHost(session, receipt.hostId));
+                        const visibleReceipt = dispatchReceipt && this.canSeeDshHost(session, dispatchReceipt.hostId) ? dispatchReceipt : undefined;
                         return {
                             ...(visibleDispatches?.length ? { dshDispatches: visibleDispatches } : {}),
                             ...plain,
+                            ...(supportsDispatchReceipts && turnId !== undefined ? { turnId } : {}),
+                            ...(supportsDispatchReceipts && visibleReceipt !== undefined ? { dispatchReceipt: visibleReceipt } : {}),
                             ...(supportsSources && sources !== undefined ? { sources } : {}),
                             ...(supportsSources && connectorHints !== undefined ? { connectorHints } : {}),
                             ...(supportsMemory && memoryEvents !== undefined ? { memoryEvents } : {}),
@@ -2542,13 +2546,14 @@ export class BotWssServer {
                     });
                     const filteredPage = { ...page, items: filteredItems };
                     const response = { t: "res", id: frame.id, ok: true, value: filteredPage };
-                    const hasOptionalMeta = filteredItems.some(item => item.sources !== undefined || item.connectorHints !== undefined || item.memoryEvents !== undefined
+                    const hasOptionalMeta = filteredItems.some(item => item.turnId !== undefined || item.dispatchReceipt !== undefined
+                        || item.sources !== undefined || item.connectorHints !== undefined || item.memoryEvents !== undefined
                         || item.dshDispatches !== undefined || item.threadSuggestion !== undefined);
                     this.sendFrame(conn, response, hasOptionalMeta ? () => ({
                         ...response,
                         value: {
                             ...page,
-                            items: page.items.map(({ sources, connectorHints, memoryEvents, dshDispatches, threadSuggestion, ...item }) => item),
+                            items: page.items.map(({ turnId, dispatchReceipt, sources, connectorHints, memoryEvents, dshDispatches, threadSuggestion, ...item }) => item),
                         },
                     }) : undefined);
                     return;
@@ -3029,6 +3034,7 @@ export class BotWssServer {
             ...(this.#dispatchConfig && dispatchConfigEnabled(session) ? {
                 presentDispatchSheet: async (choice) => this.#dispatchConfig.presentVerified(session, { threadId }, turnId, `user:${turnId}`, choice, controller.signal),
                 pendingDispatchContext: this.#dispatchConfig.pendingContextSummary(session, { threadId }),
+                dispatchContextSummary: this.#dispatchConfig.dispatchContextSummary(session, { threadId }),
             } : {}),
             ...(privateRecordsEnabled(session) ? { privateRecords: true } : {}),
             ...(replyActionsEnabled(session) ? { replyActions: true } : {}),

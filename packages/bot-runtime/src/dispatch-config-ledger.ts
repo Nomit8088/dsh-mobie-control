@@ -13,6 +13,8 @@ import {
   BotError,
   platformCanonicalJson,
   sameDispatchModelChoice,
+  type BotDispatchReceiptMeta,
+  type BotDispatchReceiptMilestone,
   type BotPrivateSource,
   type BotPrivateTopic,
   type DispatchActualCall,
@@ -137,6 +139,8 @@ export interface StoredIntent {
   files: StoredFileCoord[];
   humanSource?: DispatchHumanSource;
   queueRevision?: number;
+  receiptMessageId?: string;
+  notifiedMilestones?: string[];
   createdAt: number;
   updatedAt: number;
 }
@@ -270,6 +274,31 @@ export class DispatchConfigLedger {
         PRIMARY KEY (owner, topic_key, namespace, client_key)
       ) STRICT;
       CREATE INDEX IF NOT EXISTS dispatch_op_account ON dispatch_operation_result(account_id, bot_id);
+
+      CREATE TABLE IF NOT EXISTS dispatch_receipt_messages (
+        message_id TEXT PRIMARY KEY,
+        owner TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        dispatch_id TEXT NOT NULL,
+        attempt_id TEXT NOT NULL,
+        milestone TEXT NOT NULL,
+        meta_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        UNIQUE (owner, attempt_id, milestone)
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS dispatch_receipt_topic ON dispatch_receipt_messages(bot_id, account_id, thread_id);
+
+      CREATE TABLE IF NOT EXISTS assistant_turn_bindings (
+        bot_id TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (bot_id, account_id, thread_id, message_id)
+      ) STRICT;
     `);
   }
 
@@ -1022,11 +1051,22 @@ export class DispatchConfigLedger {
       this.db.prepare("DELETE FROM dispatch_origin WHERE account_id=? AND bot_id=? AND thread_id=?").run(accountId, botId, threadId);
       this.db.prepare("DELETE FROM dispatch_preview WHERE account_id=? AND bot_id=? AND thread_id=?").run(accountId, botId, threadId);
       this.db.prepare("DELETE FROM dispatch_operation_result WHERE account_id=? AND bot_id=? AND thread_id=?").run(accountId, botId, threadId);
+      this.db.prepare("DELETE FROM assistant_turn_bindings WHERE account_id=? AND bot_id=? AND thread_id=?").run(accountId, botId, threadId);
       const rows = this.db.prepare("SELECT dispatch_id, data FROM dispatch_intent WHERE account_id=? AND bot_id=? AND thread_id=?").all(accountId, botId, threadId) as { dispatch_id: string; data: string }[];
+      const retained = new Set<string>();
       for (const row of rows) {
         if (!holdsExecutionOccupancy(JSON.parse(row.data) as StoredIntent)) {
           this.db.prepare("DELETE FROM dispatch_intent WHERE dispatch_id=?").run(row.dispatch_id);
+        } else {
+          retained.add(row.dispatch_id);
         }
+      }
+      if (retained.size === 0) {
+        this.db.prepare("DELETE FROM dispatch_receipt_messages WHERE account_id=? AND bot_id=? AND thread_id=?").run(accountId, botId, threadId);
+      } else {
+        const keep = [...retained];
+        const ph = keep.map(() => "?").join(",");
+        this.db.prepare(`DELETE FROM dispatch_receipt_messages WHERE account_id=? AND bot_id=? AND thread_id=? AND dispatch_id NOT IN (${ph})`).run(accountId, botId, threadId, ...keep);
       }
       return;
     }
@@ -1036,11 +1076,22 @@ export class DispatchConfigLedger {
       this.db.prepare("DELETE FROM dispatch_option_page WHERE owner=?").run(ok);
       this.db.prepare("DELETE FROM dispatch_preview WHERE owner=?").run(ok);
       this.db.prepare("DELETE FROM dispatch_operation_result WHERE owner=?").run(ok);
+      this.db.prepare("DELETE FROM assistant_turn_bindings WHERE account_id=? AND bot_id=?").run(accountId, botId);
       const rows = this.db.prepare("SELECT dispatch_id, data FROM dispatch_intent WHERE owner=?").all(ok) as { dispatch_id: string; data: string }[];
+      const retained = new Set<string>();
       for (const row of rows) {
         if (!holdsExecutionOccupancy(JSON.parse(row.data) as StoredIntent)) {
           this.db.prepare("DELETE FROM dispatch_intent WHERE dispatch_id=?").run(row.dispatch_id);
+        } else {
+          retained.add(row.dispatch_id);
         }
+      }
+      if (retained.size === 0) {
+        this.db.prepare("DELETE FROM dispatch_receipt_messages WHERE owner=?").run(ok);
+      } else {
+        const keep = [...retained];
+        const ph = keep.map(() => "?").join(",");
+        this.db.prepare(`DELETE FROM dispatch_receipt_messages WHERE owner=? AND dispatch_id NOT IN (${ph})`).run(ok, ...keep);
       }
       return;
     }
@@ -1050,15 +1101,118 @@ export class DispatchConfigLedger {
     this.db.prepare(`DELETE FROM dispatch_option_page WHERE ${where}`).run(...params);
     this.db.prepare(`DELETE FROM dispatch_preview WHERE ${where}`).run(...params);
     this.db.prepare(`DELETE FROM dispatch_operation_result WHERE ${where}`).run(...params);
+    this.db.prepare(`DELETE FROM assistant_turn_bindings WHERE ${where}`).run(...params);
     const rows = this.db.prepare(`SELECT dispatch_id, data FROM dispatch_intent WHERE ${where}`).all(...params) as { dispatch_id: string; data: string }[];
+    const retained = new Set<string>();
     for (const row of rows) {
       if (!holdsExecutionOccupancy(JSON.parse(row.data) as StoredIntent)) {
         this.db.prepare("DELETE FROM dispatch_intent WHERE dispatch_id=?").run(row.dispatch_id);
+      } else {
+        retained.add(row.dispatch_id);
       }
+    }
+    if (retained.size === 0) {
+      this.db.prepare(`DELETE FROM dispatch_receipt_messages WHERE ${where}`).run(...params);
+    } else {
+      const keep = [...retained];
+      const ph = keep.map(() => "?").join(",");
+      this.db.prepare(`DELETE FROM dispatch_receipt_messages WHERE ${where} AND dispatch_id NOT IN (${ph})`).run(...params, ...keep);
     }
   }
 
-  toWireTask(intent: StoredIntent, canOpenWorkbench: boolean): DispatchWireTask {
+  /** Atomically claim a follow-up receipt milestone so watch + poll + restart never duplicate messages/pushes. */
+  claimReceiptMilestoneAtomic(
+    owner: DispatchOwner,
+    dispatchId: string,
+    milestone: BotDispatchReceiptMilestone,
+    messageId: string,
+    meta: BotDispatchReceiptMeta,
+    now: number,
+  ): { claimed: boolean; intent: StoredIntent } | null {
+    return this.atomic(() => {
+      const intent = this.getIntentByDispatch(owner, dispatchId);
+      if (!intent) return null;
+      const seen = new Set(intent.notifiedMilestones ?? []);
+      if (seen.has(milestone)) return { claimed: false, intent };
+      const ok = dispatchOwnerKey(owner);
+      const inserted = this.db.prepare(`INSERT OR IGNORE INTO dispatch_receipt_messages(
+        message_id, owner, account_id, bot_id, thread_id, dispatch_id, attempt_id, milestone, meta_json, created_at
+      ) VALUES (?,?,?,?,?,?,?,?,?,?)`).run(
+        messageId, ok, owner.accountId, owner.botId, intent.topic.threadId,
+        intent.dispatchId, intent.attemptId, milestone, JSON.stringify(meta), now,
+      );
+      seen.add(milestone);
+      intent.notifiedMilestones = [...seen];
+      if (inserted.changes === 1) {
+        intent.receiptMessageId = messageId;
+        intent.revision++;
+        intent.updatedAt = Math.max(intent.updatedAt, now);
+        this.writeIntentRow(intent);
+        this.onTaskChanged?.(intent);
+        return { claimed: true, intent };
+      }
+      this.writeIntentRow(intent);
+      return { claimed: false, intent };
+    });
+  }
+
+  readDispatchReceipts(botId: string, accountId: string, threadId: string, messageIds: readonly string[]): Map<string, BotDispatchReceiptMeta> {
+    const out = new Map<string, BotDispatchReceiptMeta>();
+    if (messageIds.length === 0) return out;
+    const placeholders = messageIds.map(() => "?").join(", ");
+    const rows = this.db.prepare(`SELECT message_id, meta_json FROM dispatch_receipt_messages
+      WHERE bot_id=? AND account_id=? AND thread_id=? AND message_id IN (${placeholders})`)
+      .all(botId, accountId, threadId, ...messageIds) as { message_id: string; meta_json: string }[];
+    for (const row of rows) {
+      try { out.set(row.message_id, JSON.parse(row.meta_json) as BotDispatchReceiptMeta); } catch { /* ignore corrupted row */ }
+    }
+    return out;
+  }
+
+  bindAssistantTurn(botId: string, accountId: string, threadId: string, turnId: string, messageId: string, now: number): void {
+    if (!turnId || !messageId) return;
+    this.db.prepare(`INSERT OR IGNORE INTO assistant_turn_bindings(bot_id, account_id, thread_id, message_id, turn_id, created_at)
+      VALUES (?,?,?,?,?,?)`).run(botId, accountId, threadId, messageId, turnId, now);
+  }
+
+  /**
+   * Read authoritative `messageId -> turnId` bindings for assistant messages from
+   * `assistant_turn_bindings`, `private_operations`, and `turn_evidence` (never guessed).
+   */
+  readAssistantTurnIds(botId: string, accountId: string, threadId: string, messageIds: readonly string[]): Map<string, string> {
+    const out = new Map<string, string>();
+    if (messageIds.length === 0) return out;
+    const placeholders = messageIds.map(() => "?").join(", ");
+    const bound = this.db.prepare(`SELECT message_id, turn_id FROM assistant_turn_bindings
+      WHERE bot_id=? AND account_id=? AND thread_id=? AND message_id IN (${placeholders})`)
+      .all(botId, accountId, threadId, ...messageIds) as { message_id: string; turn_id: string }[];
+    for (const row of bound) out.set(row.message_id, row.turn_id);
+    if (out.size === messageIds.length) return out;
+    try {
+      const evRows = this.db.prepare(`SELECT e.message_id, e.turn_id FROM turn_evidence e
+        JOIN turn_intents t ON t.turn_id = e.turn_id
+        WHERE t.bot_id=? AND t.account_id=? AND t.thread_id=? AND e.message_id IN (${placeholders})`)
+        .all(botId, accountId, threadId, ...messageIds) as { message_id: string; turn_id: string }[];
+      for (const row of evRows) {
+        if (!out.has(row.message_id)) out.set(row.message_id, row.turn_id);
+      }
+    } catch { /* Optional table absent in isolated unit fixtures. */ }
+    if (out.size === messageIds.length) return out;
+    try {
+      const opRows = this.db.prepare(`SELECT turn_id, json_extract(body, '$.source.sourceMessageId') AS message_id
+        FROM private_operations
+        WHERE bot_id=? AND account_id=? AND thread_id=?
+          AND json_extract(body, '$.source.sourceKind')='assistant'
+          AND json_extract(body, '$.source.sourceMessageId') IN (${placeholders})`)
+        .all(botId, accountId, threadId, ...messageIds) as { turn_id: string; message_id: string | null }[];
+      for (const row of opRows) {
+        if (row.message_id && !out.has(row.message_id)) out.set(row.message_id, row.turn_id);
+      }
+    } catch { /* Optional table absent in isolated unit fixtures. */ }
+    return out;
+  }
+
+  toWireTask(intent: StoredIntent, canOpenWorkbench: boolean, includeReceipt = false): DispatchWireTask {
     const statusText = this.describeStatus(intent);
     return {
       dispatchId: intent.dispatchId,
@@ -1093,6 +1247,7 @@ export class DispatchConfigLedger {
       files: intent.files.map(f => ({ ref: f.ref, name: f.name })),
       canOpenWorkbench: Boolean(canOpenWorkbench && intent.boundSessionId),
       ...(intent.reasonCode ? { reasonCode: intent.reasonCode } : {}),
+      ...(includeReceipt && intent.receiptMessageId ? { receiptMessageId: intent.receiptMessageId } : {}),
     };
   }
 

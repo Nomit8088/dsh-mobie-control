@@ -4,7 +4,9 @@ import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import {
   BOT_CAP_CTEAM_CONNECTION, BOT_CAP_DISPATCH_CONFIG, BOT_CAP_DSH_DISPATCH, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_OBSIDIAN_CONNECTION,
+  BOT_PUSH_EVENT_LIFETIME_MS,
   BotError,
+  makeBotPushEventId,
   type BotNodeCapabilitiesReport,
   type BotSigned,
   type PlatformTime,
@@ -12,6 +14,7 @@ import {
 } from "@dsh-mobile/protocol";
 import {
   BotAdmissionController,
+  nodeSha256Hex,
   type Ed25519KeyPair,
 } from "./admission.ts";
 import {
@@ -545,6 +548,45 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
         onDispatchPreview: notice => {
           serverRef?.broadcastDispatchPreview(notice);
         },
+        onReceiptMilestone: async ({ session, intent, messageId, text, at }) => {
+          if (!admission.checkAccountBotAccess(session.botId, session.accountId).allowed) return false;
+          if (!engineRef) return false;
+          return engineRef.appendDispatchReceiptMessage(
+            { botId: session.botId, accountId: session.accountId, threadId: intent.topic.threadId },
+            {
+              messageId,
+              text,
+              createdAt: at,
+              ...(intent.topic.spaceId ? { spaceId: intent.topic.spaceId } : {}),
+              ...(intent.topic.contextId ? { contextId: intent.topic.contextId } : {}),
+            },
+          );
+        },
+        onDispatchNotification: async ({ session, intent, milestone, at }) => {
+          if (!notificationsRef) return;
+          const access = admission.checkAccountBotAccess(session.botId, session.accountId);
+          if (!access.allowed) return;
+          const kind = milestone === "needs_user" ? "bot/task-attention" : "bot/task-result";
+          const eventId = makeBotPushEventId(
+            config.nodeId,
+            session.botId,
+            kind,
+            intent.topic.threadId,
+            `dispatch:${intent.attemptId}:${milestone}`,
+            nodeSha256Hex,
+          );
+          await notificationsRef.publishTaskOnce({
+            botId: session.botId,
+            accountId: session.accountId,
+            threadId: intent.topic.threadId,
+            kind,
+            eventId,
+            occurredAt: at,
+            expiresAt: at + BOT_PUSH_EVENT_LIFETIME_MS,
+            policyRevision: access.policy.policyRevision,
+            reauthorize: () => admission.checkAccountBotAccess(session.botId, session.accountId).allowed,
+          });
+        },
       })
     : undefined;
   const spaceRuntime = spacesOn ? new BotSpaceRuntime({
@@ -990,6 +1032,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     },
     async stop() {
       unsubscribeComputerBridgeEngine?.();
+      dispatchConfig?.close();
       await ledger.personal.close();
       dshDispatch?.close();
       await dshRelay?.close();

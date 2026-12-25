@@ -78,6 +78,7 @@ import { canManageConnector, connectorGuide } from "../store/bot-connector-guide
 import { planReply, type ReplyPlan } from "../chat/bot-reply-plan.ts";
 import { replyPaintStore, replyRows } from "../chat/bot-reply-view.ts";
 import { privateRecordRows } from "../chat/bot-reply-records.ts";
+import { resolveTaskAnchors } from "../chat/bot-task-anchors.ts";
 import type { ReadingPosition } from "../chat/bot-reading.ts";
 import { PRIVATE_CHAT_V2, DISPATCH_CONFIG } from "../chat/private-chat-variant.ts";
 import { DispatchSheet, PendingDispatchCard } from "../ui/codex/DispatchSheet.tsx";
@@ -673,7 +674,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
     if (!DISPATCH_CONFIG || !privateDispatchSnap) return "";
     return Object.values(privateDispatchSnap.tasks)
       .filter(task =>
-        (task.delivery === "accepted" && (task.result === "running" || task.result === "pending"))
+        (task.delivery === "accepted" && (task.result === "running" || task.result === "pending" || task.result === "needs_user"))
         || (task.delivery === "queued" && task.result === "pending")
         || task.delivery === "creating" || task.delivery === "configuring" || task.delivery === "sending",
       )
@@ -1192,35 +1193,20 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
   };
   const locatedMessages = useMemo(() => new Map(transcriptMessages.map(message => [message.messageId, message] as const)), [transcriptMessages]);
   // Anchor each dispatched task below the Bot's reply for that turn (matching Cetus-Chat-V2.html),
-  // falling back to sourceMessageId only when no assistant reply exists for that turn yet.
+  // using both live/server turnId bindings and authenticated `privateOperations` links.
   const taskAnchors = useMemo(() => {
-    const byMessageId = new Map<string, DispatchWireTask[]>();
-    const unanchored: DispatchWireTask[] = [];
-    if (!DISPATCH_CONFIG || !privateDispatchSnap) return { byMessageId, unanchored };
-    const assistantByTurn = new Map<string, string>();
-    for (const m of transcriptMessages) {
-      if (m.role !== "assistant") continue;
-      const tId = replyTurnId(m);
-      if (tId) assistantByTurn.set(tId, m.messageId);
+    if (!DISPATCH_CONFIG || !privateDispatchSnap) {
+      return { byMessageId: new Map<string, DispatchWireTask[]>(), unanchored: [] as DispatchWireTask[] };
     }
-    const ordered = Object.values(privateDispatchSnap.tasks).sort((a, b) => a.updatedAt - b.updatedAt);
-    for (const task of ordered) {
-      const turnAssistant = task.source.turnId ? assistantByTurn.get(task.source.turnId) : undefined;
-      const anchorId = (turnAssistant && locatedMessages.has(turnAssistant))
-        ? turnAssistant
-        : locatedMessages.has(task.source.sourceMessageId)
-          ? task.source.sourceMessageId
-          : undefined;
-      if (anchorId) {
-        const list = byMessageId.get(anchorId);
-        if (list) list.push(task);
-        else byMessageId.set(anchorId, [task]);
-      } else {
-        unanchored.push(task);
-      }
-    }
-    return { byMessageId, unanchored };
-  }, [locatedMessages, privateDispatchSnap, transcriptMessages]);
+    return resolveTaskAnchors({
+      messages: transcriptMessages,
+      locatedMessages,
+      tasks: Object.values(privateDispatchSnap.tasks),
+      privateOperations: active?.privateOperations,
+      threadId: approvalThreadId ?? null,
+      turnIdFor: replyTurnId,
+    });
+  }, [active?.privateOperations, approvalThreadId, locatedMessages, privateDispatchSnap, transcriptMessages]);
   const coreRows = useMemo(() => buildBotTranscriptRows({
     ...(coord && { reports: coord.goals.flatMap(g => g.events), messageTimes: new Map(transcriptMessages.map(m => [m.messageId,m.createdAt])) }),
     messageIds: transcriptMessages.map(message => message.messageId),
@@ -2196,6 +2182,34 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
             <ChevronRightIcon size={11} color={colors.textTertiary} />
           </Pressable>
         )) : null}
+        {msg.dispatchReceipt?.sessionId && dshAuthorized && dshHosts?.has(msg.dispatchReceipt.hostId)
+          && (!botStore.spaces.messageRoute(msg.messageId) || botStore.spaces.messageRoute(msg.messageId)?.spaceId === dshSpace) ? (
+          <Pressable accessibilityRole="button"
+            accessibilityLabel={`在工作台打开派发任务会话，${msg.dispatchReceipt.hostName}，${msg.dispatchReceipt.workspaceName}，尾号 ${msg.dispatchReceipt.sessionId.slice(-8)}`}
+            onPress={() => {
+              Keyboard.dismiss();
+              onOpenDshReceipt({
+                hostId: msg.dispatchReceipt!.hostId,
+                hostName: msg.dispatchReceipt!.hostName,
+                workspaceName: msg.dispatchReceipt!.workspaceName,
+                sessionId: msg.dispatchReceipt!.sessionId!,
+              });
+            }}
+            style={({ pressed }) => [styles.receiptCard, { backgroundColor: colors.bgElevated,
+              borderColor: colors.border, opacity: pressed ? 0.75 : 1 }]}>
+            <LaptopIcon size={16} color={colors.textSecondary} />
+            <View style={{ flex: 1, gap: 2 }}>
+              <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>
+                {msg.dispatchReceipt.milestone === "needs_user" ? "等待处理审批或提问 · 在工作台打开" : "关联派发会话 · 在工作台打开"}
+              </Text>
+              <Hint>
+                {msg.dispatchReceipt.hostName} · {msg.dispatchReceipt.workspaceName}
+                {msg.dispatchReceipt.files?.length ? ` · ${msg.dispatchReceipt.files.length} 个文件` : ""}
+              </Hint>
+            </View>
+            <ChevronRightIcon size={11} color={colors.textTertiary} />
+          </Pressable>
+        ) : null}
         {msg.sources?.length || (connectionGuide && request?.messageId === msg.messageId) ? (
           <BotReplySources sources={msg.sources} guide={request?.messageId === msg.messageId ? connectionGuide : undefined}
             linksEnabled={isConnected && !offlineReadOnly}
@@ -2332,7 +2346,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
       const threadSpace = spaceThreadId ? spacesSnapshot.threadRoutes[spaceThreadId] : undefined;
       const space = route?.threadId === spaceThreadId ? route : threadSpace;
       return <BotReplyGroup scope={grouped} spaceKey={JSON.stringify([space?.spaceId, space?.contextId])}
-        actions={actionsEnabled && msg.messageId === latestId && <ReplySuggestions store={botStore} messageId={msg.messageId}
+        actions={actionsEnabled && !msg.dispatchReceipt && msg.messageId === latestId && <ReplySuggestions store={botStore} messageId={msg.messageId}
           operationTurn={item.turnId ?? replyTurnId(msg)}
           onInvoke={invokeAction} thread={threadSuggestion?.messageId === msg.messageId ? {
             label: threadSuggestion.label, onPress: () => void handleThreadSuggestion(threadSuggestion),

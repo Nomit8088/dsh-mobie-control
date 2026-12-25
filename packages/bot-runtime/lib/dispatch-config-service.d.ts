@@ -6,12 +6,13 @@
  *   select target -> read-only catalog preview -> revise -> atomic confirm -> phased execution -> read-only inspect/calls/resolve.
  */
 import { randomBytes } from "node:crypto";
-import { type BotDispatchConfigMethod, type BotDispatchLookupArgs, type BotDispatchLookupResult, type BotPrivateSource, type BotPrivateTopic, type DispatchModelChoice, type DispatchTarget, type DispatchWireTask } from "@dsh-mobile/protocol";
+import { type BotDispatchConfigMethod, type BotDispatchLookupArgs, type BotDispatchLookupResult, type BotDispatchReceiptMeta, type BotDispatchReceiptMilestone, type BotPrivateSource, type BotPrivateTopic, type DispatchModelChoice, type DispatchTarget, type DispatchWireTask } from "@dsh-mobile/protocol";
 import { type BotAuthenticatedSession } from "./admission.ts";
 import type { BotDshDispatch } from "./dsh-dispatch.ts";
-import { type StoredIntent } from "./dispatch-config-ledger.ts";
+import { type DispatchOwner, type StoredIntent } from "./dispatch-config-ledger.ts";
 import type { BotLedger } from "./ledger.ts";
 export declare function dispatchConfigEnabled(session: BotAuthenticatedSession): boolean;
+export declare function dispatchReceiptsEnabled(session: BotAuthenticatedSession): boolean;
 export interface PersistedUserMessage {
     readonly text: string;
     readonly hasAttachments: boolean;
@@ -72,6 +73,24 @@ export interface DispatchConfigServiceDeps {
         originRevision: number;
         previewId: string;
     }) => void;
+    /** Persist a controlled zero-LLM follow-up receipt message once per `(attemptId, milestone)`. */
+    readonly onReceiptMilestone?: (info: {
+        readonly owner: DispatchOwner;
+        readonly session: BotAuthenticatedSession;
+        readonly intent: StoredIntent;
+        readonly milestone: BotDispatchReceiptMilestone;
+        readonly messageId: string;
+        readonly text: string;
+        readonly meta: BotDispatchReceiptMeta;
+        readonly at: number;
+    }) => Promise<boolean> | boolean | Promise<void> | void;
+    /** Emit a deduplicated, zero-content push notification once per `(attemptId, milestone)`. */
+    readonly onDispatchNotification?: (info: {
+        readonly session: BotAuthenticatedSession;
+        readonly intent: StoredIntent;
+        readonly milestone: BotDispatchReceiptMilestone;
+        readonly at: number;
+    }) => Promise<void> | void;
 }
 type StoredTargetChoice = {
     target: DispatchTarget;
@@ -83,6 +102,7 @@ export declare class DispatchConfigService {
     #private;
     private readonly deps;
     constructor(deps: DispatchConfigServiceDeps);
+    close(): void;
     private createPersonalConsumer;
     private assertAccess;
     /** Lookup helper for `bot/private/lookup` dispatch namespaces. */
@@ -99,6 +119,11 @@ export declare class DispatchConfigService {
     };
     /** Read-only summary of any active unconfirmed preview in this topic for multi-turn continuity. */
     pendingContextSummary(session: BotAuthenticatedSession, topic: BotPrivateTopic): string | undefined;
+    /**
+     * Read-only summary of recent confirmed DSH dispatches in this topic so the Bot knows
+     * when a user confirmed dispatch, its target session, and its verified status/files.
+     */
+    dispatchContextSummary(session: BotAuthenticatedSession, topic: BotPrivateTopic): string | undefined;
     /** Return the newest active non-expired pending preview for reconnect recovery, if any. */
     latestPendingPreview(session: BotAuthenticatedSession, topic: BotPrivateTopic): {
         originRef: string;
