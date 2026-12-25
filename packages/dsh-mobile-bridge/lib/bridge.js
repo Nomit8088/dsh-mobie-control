@@ -70,7 +70,7 @@ import { startEnvironmentSetup } from "./platform-environment-setup.js";
 import { parseSetupMapping, previewSetup, statfsFreeBytes } from "./environment-setup-preview.js";
 import { unknownOccupancy } from "./environment-setup-host.js";
 import { startHostSkills } from "./platform-skills.js";
-import { resolveSkillLibraryConfig, startHostLibrary } from "./platform-skill-library.js";
+import { disabledSkillLibraryStatus, resolveSkillLibraryConfigDetailed, startHostLibrary, } from "./platform-skill-library.js";
 import { PlatformNasFiles } from "./platform-nas.js";
 import { PlatformSessionError, platformSessionHostRequestId } from "./platform-session-service.js";
 import { CAP_PLATFORM_SESSION_ACCESS, SESSION_ACCESS_REVOKED_EVENT, isPlatformBusinessOperationId, parseSessionAccessSetArgs } from "@dsh-mobile/protocol";
@@ -227,6 +227,7 @@ export class Bridge {
     stopEnvironmentSync;
     stopEnvironmentSetup;
     stopHostSkills;
+    skillLibraryResolution;
     nas;
     admin;
     /** Bearer token guarding every /admin/* route (docs/shared/security.md). */
@@ -666,12 +667,13 @@ export class Bridge {
             }
         }
         // Personal library mode replaces the provider and the edit copies. Off: the original path below, unchanged.
-        const skillLibrary = platformPlane && this.config.platformControlEnabled !== false
-            ? resolveSkillLibraryConfig(this.config, (level, message) => this.log(level, message)) : undefined;
-        if (platformPlane && skillLibrary) {
-            this.stopHostSkills = startHostLibrary(platformPlane, skillLibrary, {
+        const skillLibraryResolution = resolveSkillLibraryConfigDetailed({ ...this.config, platformPlaneAvailable: platformPlane !== undefined }, (level, message) => this.log(level, message));
+        this.skillLibraryResolution = skillLibraryResolution;
+        if (platformPlane && skillLibraryResolution.config) {
+            this.stopHostSkills = startHostLibrary(platformPlane, skillLibraryResolution.config, {
                 ...(toolsRuntime ? { tools: toolsRuntime } : {}),
                 ...(typeof this.ctx.on === "function" ? { on: (event, handler) => this.ctx.on(event, handler) } : {}),
+                platformControlEnabled: this.config.platformControlEnabled !== false,
                 log: (level, message) => this.log(level, message),
             });
         }
@@ -3089,6 +3091,17 @@ export class Bridge {
             throw new BridgeError("internal/bridge-error", "pending service not ready");
         return this.pending;
     }
+    /** Redacted personal skill library status for /debug and the owner Web panel (always present, never carries paths/tokens). */
+    skillLibraryStatus() {
+        if (this.stopHostSkills?.library)
+            return this.stopHostSkills.library();
+        const resolution = this.skillLibraryResolution;
+        return disabledSkillLibraryStatus({
+            configState: resolution?.configState === 'invalid' ? 'invalid' : 'disabled',
+            ...(resolution?.configIssue ? { configIssue: resolution.configIssue } : {}),
+            platformControlEnabled: resolution?.platformControlEnabled ?? this.config.platformControlEnabled !== false,
+        });
+    }
     adminDebug() {
         return {
             logs: [...this.recentLogs],
@@ -3098,8 +3111,8 @@ export class Bridge {
             platform: this.platformPlane?.businessAvailabilityDiagnostics() ?? null,
             // Redacted: slugs, IDs, states and reason categories only.
             managedSkillEdits: this.stopHostSkills?.edits?.() ?? null,
-            // Library mode only. Pause reason and per-slug states; no path or content.
-            ...(this.stopHostSkills?.library ? { managedSkillLibrary: this.stopHostSkills.library() } : {}),
+            // Always reported (including when disabled/invalid/missing platform plane or control disabled); no paths or contents.
+            managedSkillLibrary: this.skillLibraryStatus(),
         };
     }
     adminInfo() {

@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   CAP_SKILL_LIBRARY_V1, DEFAULT_BOT_ACCOUNT_PERMISSIONS, DEFAULT_BOT_ACCOUNT_QUOTAS, SKILL_LIBRARY_HEADER,
-  isSkillInventoryResponse, isSkillStatus, parseBotNodePolicySnapshot, platformCanonicalJson, platformSigningBytes,
+  isSkillInventoryResponse, isSkillLibraryHostHealth, isSkillListResponse, isSkillStatus, parseBotNodePolicySnapshot, platformCanonicalJson, platformSigningBytes,
 } from '@dsh-mobile/protocol';
 import { PlatformApi } from '../src/platform-api.ts';
 import { platformId, sha256 } from '../src/platform-common.ts';
@@ -502,7 +502,7 @@ test('inventory lists DSH-only skills this node may start, with the owner hosts 
   assert.deepEqual((await f.run(f.nodeActor, 'inventory', { targetId: nodeTarget.targetId })).items, []);
 });
 
-const libraryPaths = ['list', 'diff', 'preview', 'review', 'rollback', 'remove', 'restore', 'kind', 'status'].map(m => path('bridge', `library/${m}`));
+const libraryPaths = ['list', 'diff', 'preview', 'review', 'rollback', 'remove', 'restore', 'kind', 'status', 'health'].map(m => path('bridge', `library/${m}`));
 const challenge = (f, target) => f.post('/api/v1/auth/challenges', { path: target, bodyDigest: sha256('{}'), hostId: f.hostId, deviceId: null,
   registrationId: null, publicKey: null });
 
@@ -676,4 +676,140 @@ test('Chromium library console hides multi-user controls and changes kind, resol
   assert.equal(item.retiredRevision, undefined);
   assert.equal(item.currentVersion, '1.0.0');
   assert.deepEqual(errors, []);
+});
+
+const sampleHealth = (overrides = {}) => ({
+  enabled: true, configState: 'valid', platformControlEnabled: true, takenOver: true, gateway: 'supported',
+  revoked: false, toolRegistered: true, approvalHookRegistered: true, nextAction: 'none',
+  skillsCount: { managed: 2, conflict: 0, unmanaged: 1, excluded: 0 }, reportedAt: 12345, ...overrides,
+});
+
+test('library/health stores server-stamped health, rejects invalid/unauthorized requests, gates hostsHealth and filters revoked claims', async t => {
+  const off = fixture(t, false);
+  assert.throws(() => off.service.reportLibraryHealth(off.hostActor(off.hostA), sampleHealth()), { code: 'resource/not-found' });
+
+  const f = await https(t, true, { skillLibrary: true });
+  const before = Date.now();
+  assert.equal(Number(f.store.db.prepare('PRAGMA user_version').get().user_version), 24);
+  assert.ok(f.store.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='platform_skill_library_health'").get());
+
+  // Non-host challenge for library/health is rejected.
+  const badChallenge = await f.post('/api/v1/auth/challenges', {
+    path: path('bridge', 'library/health'), bodyDigest: sha256('{}'),
+    hostId: null, deviceId: `d_${'2'.repeat(32)}`, registrationId: f.registrationId, publicKey: null,
+  });
+  assert.equal(badChallenge.status, 400);
+
+  // Invalid payloads (extra path field, bad status code, bad nextAction) are rejected with 400.
+  for (const bad of [
+    sampleHealth({ localPath: '/Users/me/secret' }),
+    sampleHealth({ paused: 'BAD CODE!' }),
+    sampleHealth({ nextAction: '../etc/passwd' }),
+  ]) {
+    const res = await (await f.prepare('bridge', 'library/health', bad))();
+    assert.equal(res.status, 400, res.text);
+  }
+
+  // Valid heartbeat ignores skewed client reportedAt and stamps server time.
+  const [hostOne, hostTwo] = f.targets.map(target => target.targetId);
+  const posted = await (await f.prepare('bridge', 'library/health', sampleHealth({ reportedAt: 12345 }), hostOne))();
+  const receipt = ok(posted);
+  assert.equal(posted.headers[SKILL_LIBRARY_HEADER], CAP_SKILL_LIBRARY_V1);
+  assert.equal(receipt.ok, true);
+  assert.ok(receipt.reportedAt >= before && receipt.reportedAt <= Date.now());
+  assert.notEqual(receipt.reportedAt, 12345);
+
+  const second = ok(await (await f.prepare('bridge', 'library/health', sampleHealth({ paused: 'sync-paused', nextAction: 'resume-sync' }), hostTwo))());
+  assert.equal(second.ok, true);
+
+  // Without library header (admin/app) or on the library channel itself, hostsHealth is never returned.
+  const ownerWebToken = randomBytes(32).toString('base64url');
+  f.store.transaction(now => f.store.db.prepare('INSERT INTO platform_login_sessions VALUES (?,?,?,?,?,?,1,?,?,?,?,NULL)')
+    .run(platformId('ls_'), f.accountId, 'web', null, sha256(ownerWebToken), null, now, now, now + 600000, now + 700000));
+  const ownerAdmin = { cookie: `__Host-cetus-platform=${ownerWebToken}`, origin: f.store.origin,
+    'x-csrf-token': Buffer.from(sha256(`cetus-web-csrf-v1:${ownerWebToken}`), 'hex').toString('base64url') };
+  assert.equal(ok(await f.post(path('admin', 'list'), {}, ownerAdmin)).hostsHealth, undefined);
+  assert.equal(ok(await f.app('list', {})).hostsHealth, undefined);
+  assert.equal(ok(await (await f.prepare('bridge', 'library/list', {}))({ [SKILL_LIBRARY_HEADER]: CAP_SKILL_LIBRARY_V1 })).hostsHealth, undefined);
+  // Another account (even an admin) does not receive the owner's host health rows.
+  assert.equal(ok(await f.post(path('admin', 'list'), {}, { ...f.admin, [SKILL_LIBRARY_HEADER]: CAP_SKILL_LIBRARY_V1 })).hostsHealth, undefined);
+
+  // With library header on owner admin/app list, hostsHealth contains valid host records ordered by hostId.
+  const withHeader = ok(await f.post(path('admin', 'list'), {}, { ...ownerAdmin, [SKILL_LIBRARY_HEADER]: CAP_SKILL_LIBRARY_V1 }));
+  assert.ok(isSkillListResponse(withHeader));
+  assert.equal(withHeader.library, true);
+  assert.deepEqual(withHeader.hostsHealth.map(h => h.hostId), [hostOne, hostTwo].sort());
+  const oneEntry = withHeader.hostsHealth.find(h => h.hostId === hostOne);
+  assert.ok(isSkillLibraryHostHealth(oneEntry));
+  assert.equal(oneEntry.reportedAt, receipt.reportedAt);
+  const appWithHeader = ok(await (await f.prepare('app', 'list', {}))({ [SKILL_LIBRARY_HEADER]: CAP_SKILL_LIBRARY_V1 }));
+  assert.deepEqual(appWithHeader.hostsHealth, withHeader.hostsHealth);
+
+  // Reassigning a fixed claim to another owner or deleting it hides that host from hostsHealth.
+  const other = platformId('acc_');
+  f.store.db.prepare(`INSERT INTO platform_users VALUES (?,'other','Other','user','active',1,1,'fixture',1,1)`).run(other);
+  f.store.db.prepare('UPDATE platform_fixed_claims SET owner_id=? WHERE host_id=?').run(other, hostTwo);
+  const afterReassign = ok(await f.post(path('admin', 'list'), {}, { ...ownerAdmin, [SKILL_LIBRARY_HEADER]: CAP_SKILL_LIBRARY_V1 }));
+  assert.deepEqual(afterReassign.hostsHealth.map(h => h.hostId), [hostOne]);
+  f.store.db.prepare('DELETE FROM platform_fixed_claims WHERE host_id=?').run(hostOne);
+  const afterDelete = ok(await f.post(path('admin', 'list'), {}, { ...ownerAdmin, [SKILL_LIBRARY_HEADER]: CAP_SKILL_LIBRARY_V1 }));
+  assert.equal(afterDelete.hostsHealth, undefined);
+
+  // Shared-mode host and wrong key are rejected with permission/denied.
+  const svc = fixture(t);
+  assert.throws(() => svc.service.reportLibraryHealth(svc.hostActor(svc.hostS), sampleHealth()), denied);
+  assert.throws(() => svc.service.reportLibraryHealth({ ...svc.hostActor(svc.hostA), keyFingerprint: sha256('wrong') }, sampleHealth()), denied);
+
+  // Additive upgrade check: dropping only the new table and reopening recreates it without bumping user_version.
+  f.store.db.exec('DROP TABLE platform_skill_library_health');
+  f.reopen();
+  assert.equal(Number(f.store.db.prepare('PRAGMA user_version').get().user_version), 24);
+  assert.ok(f.store.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='platform_skill_library_health'").get());
+});
+
+test('queryLibraryHostsHealth projects revoked status for ineligible hosts without mutating stored rows', async t => {
+  const f = fixture(t), { alice, store } = f, db = store.db;
+  const hostId = f.hostA.targetId;
+  const report = f.service.reportLibraryHealth(f.hostActor(f.hostA), sampleHealth());
+  assert.equal(report.ok, true);
+
+  const rawRow = () => JSON.parse(db.prepare('SELECT report_json FROM platform_skill_library_health WHERE host_id=?').get(hostId).report_json);
+  const readHost = () => {
+    const entry = f.service.listLibraryHostsHealth(alice).find(h => h.hostId === hostId);
+    assert.ok(entry && isSkillLibraryHostHealth(entry));
+    return entry;
+  };
+  assert.equal(readHost().revoked, false);
+  assert.equal(readHost().nextAction, 'none');
+
+  const hostSql = () => JSON.parse(db.prepare('SELECT entity FROM platform_control_hosts WHERE host_id=?').get(hostId).entity);
+  const saveHost = value => db.prepare('UPDATE platform_control_hosts SET entity=? WHERE host_id=?').run(JSON.stringify(value), hostId);
+  const memberSql = () => db.prepare('SELECT entity FROM platform_control_members WHERE host_id=? AND account_id=?').get(hostId, alice.accountId).entity;
+  const saveMember = value => db.prepare('UPDATE platform_control_members SET entity=? WHERE host_id=? AND account_id=?').run(value, hostId, alice.accountId);
+  const origHost = hostSql();
+  const origMember = memberSql();
+
+  const cases = [
+    ['switched to shared', () => saveHost({ ...origHost, mode: 'shared', exclusiveOwnerAccountId: null })],
+    ['host disabled', () => saveHost({ ...origHost, status: 'disabled' })],
+    ['policy unapplied', () => saveHost({ ...origHost, desiredRevision: origHost.desiredRevision + 1 })],
+    ['policy expired', () => saveHost({ ...origHost, policyExpiresAt: f.now - 1 })],
+    ['member disabled', () => { saveHost(origHost); saveMember(JSON.stringify({ accountId: alice.accountId, status: 'disabled', membershipEpoch: 1 })); }],
+  ];
+  for (const [label, mutate] of cases) {
+    saveHost(origHost);
+    saveMember(origMember);
+    mutate();
+    const projected = readHost();
+    assert.equal(projected.revoked, true, label);
+    assert.equal(projected.nextAction, 'restore-authorization', label);
+    // Stored SQLite row must never be mutated by reads.
+    assert.equal(rawRow().revoked, false, `${label}: stored revoked`);
+    assert.equal(rawRow().nextAction, 'none', `${label}: stored nextAction`);
+  }
+
+  saveHost(origHost);
+  saveMember(origMember);
+  assert.equal(readHost().revoked, false);
+  assert.equal(readHost().nextAction, 'none');
 });

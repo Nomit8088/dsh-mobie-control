@@ -93,7 +93,12 @@ import { startEnvironmentSetup } from './platform-environment-setup.ts';
 import { parseSetupMapping, previewSetup, statfsFreeBytes } from './environment-setup-preview.ts';
 import { unknownOccupancy } from './environment-setup-host.ts';
 import { startHostSkills } from './platform-skills.ts';
-import { resolveSkillLibraryConfig, startHostLibrary } from './platform-skill-library.ts';
+import {
+  disabledSkillLibraryStatus,
+  resolveSkillLibraryConfigDetailed,
+  startHostLibrary,
+  type SkillLibraryConfigResolution,
+} from './platform-skill-library.ts';
 import { PlatformNasFiles } from "./platform-nas.ts";
 import { PlatformSessionError, platformSessionHostRequestId, type PlatformBusinessOperationResult, type PlatformSessionActor } from "./platform-session-service.ts";
 import { CAP_PLATFORM_SESSION_ACCESS, SESSION_ACCESS_REVOKED_EVENT, isPlatformBusinessOperationId, parseSessionAccessSetArgs } from "@dsh-mobile/protocol";
@@ -304,7 +309,8 @@ export class Bridge {
   private platformPlane: PlatformPlane | undefined;
   private stopEnvironmentSync?: () => Promise<void>;
   private stopEnvironmentSetup?: () => Promise<void>;
-  private stopHostSkills?: (() => Promise<void>) & { edits?(): unknown; library?(): unknown };
+  private stopHostSkills?: (() => Promise<void>) & { edits?(): unknown; library?(): unknown; healthReport?(): unknown };
+  private skillLibraryResolution?: SkillLibraryConfigResolution;
   private readonly nas: PlatformNasFiles;
   private admin: AdminServer | undefined;
   /** Bearer token guarding every /admin/* route (docs/shared/security.md). */
@@ -774,13 +780,17 @@ export class Bridge {
       }
     }
     // Personal library mode replaces the provider and the edit copies. Off: the original path below, unchanged.
-    const skillLibrary = platformPlane && this.config.platformControlEnabled !== false
-      ? resolveSkillLibraryConfig(this.config, (level, message) => this.log(level, message)) : undefined;
-    if (platformPlane && skillLibrary) {
-      this.stopHostSkills = startHostLibrary(platformPlane, skillLibrary, {
+    const skillLibraryResolution = resolveSkillLibraryConfigDetailed(
+      { ...this.config, platformPlaneAvailable: platformPlane !== undefined },
+      (level, message) => this.log(level, message),
+    );
+    this.skillLibraryResolution = skillLibraryResolution;
+    if (platformPlane && skillLibraryResolution.config) {
+      this.stopHostSkills = startHostLibrary(platformPlane, skillLibraryResolution.config, {
         ...(toolsRuntime ? { tools: toolsRuntime } : {}),
         ...(typeof this.ctx.on === "function" ? { on: (event: string, handler: (exec: unknown, next: () => unknown) => unknown) =>
           this.ctx.on(event, handler as (...args: never[]) => unknown) } : {}),
+        platformControlEnabled: this.config.platformControlEnabled !== false,
         log: (level, message) => this.log(level, message),
       });
     } else if (platformPlane && this.config.platformControlEnabled !== false && this.config.platformSkillRoot) {
@@ -3080,6 +3090,17 @@ export class Bridge {
     return this.pending;
   }
 
+  /** Redacted personal skill library status for /debug and the owner Web panel (always present, never carries paths/tokens). */
+  skillLibraryStatus(): unknown {
+    if (this.stopHostSkills?.library) return this.stopHostSkills.library();
+    const resolution = this.skillLibraryResolution;
+    return disabledSkillLibraryStatus({
+      configState: resolution?.configState === 'invalid' ? 'invalid' : 'disabled',
+      ...(resolution?.configIssue ? { configIssue: resolution.configIssue } : {}),
+      platformControlEnabled: resolution?.platformControlEnabled ?? this.config.platformControlEnabled !== false,
+    });
+  }
+
   adminDebug(): Record<string, unknown> {
     return {
       logs: [...this.recentLogs],
@@ -3089,8 +3110,8 @@ export class Bridge {
       platform: this.platformPlane?.businessAvailabilityDiagnostics() ?? null,
       // Redacted: slugs, IDs, states and reason categories only.
       managedSkillEdits: this.stopHostSkills?.edits?.() ?? null,
-      // Library mode only. Pause reason and per-slug states; no path or content.
-      ...(this.stopHostSkills?.library ? { managedSkillLibrary: this.stopHostSkills.library() } : {}),
+      // Always reported (including when disabled/invalid/missing platform plane or control disabled); no paths or contents.
+      managedSkillLibrary: this.skillLibraryStatus(),
     };
   }
 

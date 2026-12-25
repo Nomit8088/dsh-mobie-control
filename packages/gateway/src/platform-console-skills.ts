@@ -348,14 +348,14 @@ function consoleLibrary({ principal, csrf }: ConsoleContext, names: Record<strin
   return page('技能库', `<p class="muted">技能自动分发到符合条件的电脑。安装状态以电脑最近一次回报为准。修改种类可指定哪些 Bot 能使用技能。</p>
     <div id="skills" data-hosts="${escape(JSON.stringify(names))}" data-account="${escape(principal.account.accountId)}" data-csrf="${escape(csrf)}" data-session="${sha256(principal.loginSessionId)}">
       <div class="actions"><button id="reload">刷新</button><button id="reconcile" hidden>查询原操作</button></div>
-      <p id="feedback" role="status" class="notice">正在读取技能…</p><div id="preview"></div><div id="catalog"></div>
+      <p id="feedback" role="status" class="notice">正在读取技能…</p><div id="preview"></div><section id="hosts-health" class="panel" aria-label="各电脑同步健康度"><h2>各电脑同步健康度</h2><p class="muted">正在读取电脑健康状态…</p></section><div id="catalog"></div>
       <button id="next" hidden>下一页</button></div>`, { principal, csrf }, CONSOLE_ROUTES.skills, `<script>${LIBRARY_SCRIPT}</script>`);
 }
 
 export const LIBRARY_SCRIPT = `(() => {
   const byId = id => document.getElementById(id);
   const {account, csrf, session} = byId('skills').dataset;
-  const catalog = byId('catalog'), preview = byId('preview'), feedback = byId('feedback');
+  const catalog = byId('catalog'), preview = byId('preview'), feedback = byId('feedback'), hostsHealth = byId('hosts-health');
   const storage = 'skill-operation-' + session;
   let busy = false, cursor, pending = JSON.parse(sessionStorage.getItem(storage) || 'null');
   const actionLabel = {publish:'发布本机版', reject:'保留 Gateway 版', rollback:'回退', remove:'删除', restore:'恢复', kind:'修改种类'};
@@ -391,7 +391,7 @@ export const LIBRARY_SCRIPT = `(() => {
     byId('skills').setAttribute('aria-busy','true');
     try { await run(); }
     catch (error) {
-      if (error.code === 'auth/invalid') catalog.replaceChildren();
+      if (error.code === 'permission/denied' || error.code === 'auth/invalid') { catalog.replaceChildren(); renderHostsHealth([]); }
       preview.replaceChildren();
       note((errors[error.code] || '未能取得可靠结果。') + (pending ? ' 请查询原操作，勿重复提交。' + pending.operationId : ''));
       feedback.scrollIntoView({block:'nearest'});
@@ -452,6 +452,102 @@ export const LIBRARY_SCRIPT = `(() => {
   }
   const hosts = new Map(Object.entries(JSON.parse(byId('skills').dataset.hosts)));
   const targetName = t => t.targetKind === 'host' ? (hosts.get(t.targetId) || '电脑') + ' · ' + t.targetId : 'Bot ' + t.botId + ' · 节点 ' + t.targetId + ' · 空间 ' + t.spaceId;
+  const gatewayStateLabel = {unknown:'未知', supported:'支持', unsupported:'不支持', offline:'离线'};
+  const configIssueLabel = {
+    'private-root-missing':'缺少私有根目录',
+    'user-root-not-absolute':'用户目录不是绝对路径',
+    'root-overlap':'根目录重叠',
+    'platform-plane-missing':'平台控制面未就绪',
+    'control-disabled':'平台控制已关闭'
+  };
+  const nextActionLabel = {
+    none:'无需操作',
+    'enable-library':'启用个人技能库',
+    'set-private-root':'设置私有根目录绝对路径',
+    'set-user-root':'设置用户技能根目录绝对路径',
+    'separate-roots':'分离私有目录与用户技能目录',
+    'enable-platform-control':'开启平台控制',
+    'configure-platform':'配置平台控制面',
+    'fix-config':'检查本机技能库配置',
+    'restore-user-root':'恢复用户技能根目录',
+    'restore-private-root':'恢复私有根目录',
+    'recover-state':'恢复技能库状态文件',
+    'repair-state':'修复技能库状态文件',
+    'verify-user-root':'核验用户技能根目录',
+    'review-missing-skills':'核查缺失技能',
+    'resolve-pause':'解除同步暂停',
+    'restore-authorization':'恢复电脑授权',
+    'upgrade-gateway':'升级 Gateway 至支持个人技能库的版本',
+    'check-gateway':'检查 Gateway 连接',
+    'check-host-tools':'检查主机工具注册状态',
+    'enable-approval-hook':'启用审批钩子',
+    'takeover-required':'完成技能库接管',
+    'resolve-conflicts':'处理技能冲突',
+    'review-deletions':'核查待删除技能',
+    'review-failures':'核查同步失败技能',
+    'run-sync':'执行一次同步'
+  };
+  const HEARTBEAT_STALE_MS = 300000;
+  function isStaleHeartbeat(ts) {
+    return typeof ts === 'number' && Number.isFinite(ts) && Date.now() - ts > HEARTBEAT_STALE_MS;
+  }
+  function overallHealth(h) {
+    if (!h.enabled || h.configState === 'disabled') return ['未启用','pill'];
+    if (h.configState === 'invalid') return ['配置错误','pill off'];
+    if (h.paused || h.revoked) return ['已暂停','pill off'];
+    if (!h.platformControlEnabled || !h.takenOver || h.gateway !== 'supported' || !h.toolRegistered || !h.approvalHookRegistered) return ['部分降级','pill pending'];
+    if ((h.skillsCount?.conflict ?? 0) > 0) return ['有冲突','pill pending'];
+    if (isStaleHeartbeat(h.reportedAt)) return ['心跳超时','pill pending'];
+    return ['健康','pill active'];
+  }
+  function relativeAge(ts) {
+    if (typeof ts !== 'number' || !Number.isFinite(ts)) return '未知';
+    const diff = Math.max(0, Date.now() - ts);
+    if (diff < 60000) return Math.floor(diff / 1000) + ' 秒前';
+    if (diff < 3600000) return Math.floor(diff / 60000) + ' 分钟前';
+    if (diff < 86400000) return Math.floor(diff / 3600000) + ' 小时前';
+    return Math.floor(diff / 86400000) + ' 天前';
+  }
+  function renderHostsHealth(list) {
+    if (!hostsHealth) return;
+    hostsHealth.replaceChildren();
+    add(hostsHealth,'h2','各电脑同步健康度');
+    if (!Array.isArray(list) || !list.length) {
+      add(hostsHealth,'p','暂无电脑上报个人技能库健康状态。','muted');
+      return;
+    }
+    const grid = add(hostsHealth,'div','','cards');
+    for (const h of list) {
+      const card = add(grid,'div','','card');
+      const head = add(card,'div','','status-group');
+      const title = add(head,'strong',(hosts.get(h.hostId) || '未命名电脑') + ' · ' + h.hostId.slice(-6));
+      title.title = h.hostId;
+      const [statusText, statusClass] = overallHealth(h);
+      add(head,'span',statusText,statusClass);
+      const pills = add(card,'div','','status-group');
+      const libPill = h.configState === 'invalid' ? ['配置错误','pill off'] : h.enabled ? ['已启用','pill active'] : ['未启用','pill'];
+      add(pills,'span','库模式 · ' + libPill[0],libPill[1]);
+      add(pills,'span','接管 · ' + (h.takenOver ? '已接管' : '未接管'),h.takenOver ? 'pill active' : 'pill pending');
+      add(pills,'span','授权 · ' + (h.revoked ? '已吊销' : '正常'),h.revoked ? 'pill off' : 'pill active');
+      const hookText = h.toolRegistered && h.approvalHookRegistered ? '已注册'
+        : !h.toolRegistered && !h.approvalHookRegistered ? '未注册'
+        : !h.toolRegistered ? '工具缺失' : '审批钩子缺失';
+      add(pills,'span','工具/审批钩子 · ' + hookText,h.toolRegistered && h.approvalHookRegistered ? 'pill active' : 'pill pending');
+      add(pills,'span','Gateway · ' + (gatewayStateLabel[h.gateway] || h.gateway),h.gateway === 'supported' ? 'pill active' : h.gateway === 'unsupported' ? 'pill off' : 'pill pending');
+      if (h.configIssue) add(card,'p','配置问题 · ' + (configIssueLabel[h.configIssue] || h.configIssue),'confirm');
+      if (h.paused) add(card,'p','暂停原因 · ' + h.paused,'confirm');
+      if (h.toolIssue) add(card,'p','工具问题 · ' + h.toolIssue,'confirm');
+      if (h.skillsCount) {
+        const c = h.skillsCount;
+        add(card,'p','技能统计 · 托管 ' + c.managed + ' · 冲突 ' + c.conflict + ' · 未接管 ' + c.unmanaged + ' · 排除 ' + c.excluded,'muted');
+      }
+      add(card,'p','建议操作 · ' + (Object.hasOwn(nextActionLabel, h.nextAction) ? nextActionLabel[h.nextAction] : '未知建议（' + h.nextAction + '）'),'muted');
+      const ageRow = add(card,'div','','status-group');
+      const age = add(ageRow,'small','最近心跳 · ' + relativeAge(h.reportedAt),'muted');
+      if (typeof h.reportedAt === 'number' && Number.isFinite(h.reportedAt)) age.title = new Date(h.reportedAt).toLocaleString();
+      if (isStaleHeartbeat(h.reportedAt)) add(ageRow,'span','心跳超时','pill pending');
+    }
+  }
   const kindHelp = {
     computer:'在电脑上的 DSH 中使用。普通跨电脑同步选这一项即可，Bot 不能调用。',
     bot:'指定的 Bot 在自己的节点上直接运行，电脑也能使用。技能须允许模型调用且不含脚本。',
@@ -613,6 +709,7 @@ export const LIBRARY_SCRIPT = `(() => {
     catalog.replaceChildren();
     byId('next').hidden = true;
     const data = await request('list',{ownerKind:'personal',...(next ? {cursor:next} : {})});
+    renderHostsHealth(data.hostsHealth);
     const items = data.items.filter(item => item.ownerId === account);
     for (const item of items) await render(item);
     cursor = data.nextCursor;

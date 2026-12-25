@@ -233,6 +233,8 @@ export interface SkillRequestMap {
     inventory: {
         targetId: string;
     };
+    /** Library channel only. Redacted host skill-library diagnostic heartbeat (no paths, tokens, or file contents). */
+    health: SkillLibraryHealthReport;
     /** `inspectDeliveryId` re-authorizes one known delivery, including an applied one, without moving the cursor. */
     plan: {
         targetId: string;
@@ -253,7 +255,7 @@ export interface SkillRequestMap {
     };
 }
 export type SkillMethod = keyof SkillRequestMap;
-export type SkillWriteMethod = Exclude<SkillMethod, 'list' | 'diff' | 'plan' | 'download' | 'status' | 'inventory'>;
+export type SkillWriteMethod = Exclude<SkillMethod, 'list' | 'diff' | 'plan' | 'download' | 'status' | 'inventory' | 'health'>;
 /** `library` is the host identity in personal library mode, on its own path prefix. */
 export type SkillChannel = 'host' | 'node' | 'app' | 'admin' | 'library';
 export declare const SKILL_CHANNEL_METHODS: Record<SkillChannel, readonly SkillMethod[]>;
@@ -332,6 +334,37 @@ export interface SkillInstallStatus {
     observedDigest?: string;
     error?: string;
 }
+export type SkillLibraryConfigState = 'disabled' | 'invalid' | 'valid';
+export type SkillLibraryConfigIssue = 'private-root-missing' | 'user-root-not-absolute' | 'root-overlap' | 'platform-plane-missing' | 'control-disabled';
+export type SkillLibraryGatewayState = 'unknown' | 'supported' | 'unsupported' | 'offline';
+export interface SkillLibraryCounts {
+    managed: number;
+    conflict: number;
+    unmanaged: number;
+    excluded: number;
+}
+/** Redacted host personal-library health snapshot: status codes and counts only, never paths, tokens, or contents. */
+export interface SkillLibraryHealthReport {
+    enabled: boolean;
+    configState: SkillLibraryConfigState;
+    configIssue?: SkillLibraryConfigIssue;
+    platformControlEnabled: boolean;
+    takenOver: boolean;
+    gateway: SkillLibraryGatewayState;
+    revoked: boolean;
+    paused?: string;
+    toolRegistered: boolean;
+    toolIssue?: string;
+    approvalHookRegistered: boolean;
+    nextAction: string;
+    skillsCount?: SkillLibraryCounts;
+    reportedAt: number;
+}
+export interface SkillLibraryHostHealth extends SkillLibraryHealthReport {
+    hostId: string;
+}
+export declare function isSkillLibraryHealthReport(value: unknown): value is SkillLibraryHealthReport;
+export declare function isSkillLibraryHostHealth(value: unknown): value is SkillLibraryHostHealth;
 export declare function isSkillSummary(value: unknown): value is SkillSummary;
 /** One page of `list`: at most 50 exact summaries with distinct skill IDs. */
 export declare function isSkillListResponse(value: unknown): value is SkillResponseMap['list'];
@@ -370,11 +403,13 @@ export interface SkillResponseMap {
     /**
      * `library: true` only when personal library mode is on and the request carried the library header.
      * Clients that cannot read response headers (the Android transport) use this instead of the echo.
+     * `hostsHealth` carries redacted per-host personal-library diagnostics when available in library mode.
      */
     list: {
         items: SkillSummary[];
         nextCursor?: string;
         library?: true;
+        hostsHealth?: SkillLibraryHostHealth[];
     };
     diff: SkillDiff;
     begin: Revision & {
@@ -431,6 +466,10 @@ export interface SkillResponseMap {
     };
     inventory: {
         items: SkillInventoryItem[];
+    };
+    health: {
+        ok: true;
+        reportedAt: number;
     };
     plan: {
         signedChanges: Exclude<SkillSigned, {

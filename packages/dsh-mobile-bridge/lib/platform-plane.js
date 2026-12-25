@@ -808,6 +808,7 @@ export class PlatformPlane {
             // Local edits: the same host identity and checks, limited to the upload methods and their status.
             upload: (method, data) => send(method, data, ['begin', 'upload', 'candidate', 'status'], ['begin', 'upload', 'candidate']),
             library,
+            ...(libraryMode ? { health: (report) => library('health', report) } : {}),
             accountId: () => owner()?.accountId,
         };
     }

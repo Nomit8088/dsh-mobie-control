@@ -20,6 +20,7 @@ import {
   CAP_SKILL_LIBRARY_V1,
   parseSkillRequest,
   SKILL_LIBRARY_HEADER,
+  type SkillLibraryHealthReport,
   type SkillMethod,
   isPlatformBase64url,
   platformCanonicalJson,
@@ -767,7 +768,7 @@ export class PlatformPlane {
    * carries the library header, and the `library` methods are served only by a Gateway that echoes it.
    */
   skillChannel(options: { library?: boolean } = {}): Pick<SkillConsumerOptions, 'targetId' | 'kind' | 'trust' | 'request' | 'authority' | 'capabilities'>
-    & { upload: SkillUploadRequest; library: SkillLibraryRequest; accountId(): string | undefined } {
+    & { upload: SkillUploadRequest; library: SkillLibraryRequest; health?(report: SkillLibraryHealthReport): Promise<unknown>; accountId(): string | undefined } {
     const hostId = this.hostId;
     const libraryMode = options.library === true;
     const owner = () => {
@@ -853,6 +854,7 @@ export class PlatformPlane {
       // Local edits: the same host identity and checks, limited to the upload methods and their status.
       upload: (method, data) => send(method, data, ['begin', 'upload', 'candidate', 'status'], ['begin', 'upload', 'candidate']),
       library,
+      ...(libraryMode ? { health: (report: SkillLibraryHealthReport) => library('health', report) } : {}),
       accountId: () => owner()?.accountId,
     };
   }

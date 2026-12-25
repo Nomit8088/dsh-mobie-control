@@ -93,6 +93,7 @@ export declare class Bridge {
     private stopEnvironmentSync?;
     private stopEnvironmentSetup?;
     private stopHostSkills?;
+    private skillLibraryResolution?;
     private readonly nas;
     private admin;
     /** Bearer token guarding every /admin/* route (docs/shared/security.md). */
@@ -254,6 +255,8 @@ export declare class Bridge {
      */
     private resolveCreateWorkspace;
     private requirePending;
+    /** Redacted personal skill library status for /debug and the owner Web panel (always present, never carries paths/tokens). */
+    skillLibraryStatus(): unknown;
     adminDebug(): Record<string, unknown>;
     private adminInfo;
     private log;

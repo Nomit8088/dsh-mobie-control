@@ -20,7 +20,7 @@ test('library channel is a separate host path with an exact method set; existing
   assert.equal(p.CAP_SKILL_LIBRARY_V1, 'resources/library/v1');
   assert.equal(p.SKILL_LIBRARY_HEADER, 'x-cetus-skill-library');
   assert.deepEqual([...p.SKILL_CHANNEL_METHODS.library].sort(),
-    ['diff', 'kind', 'list', 'preview', 'remove', 'restore', 'review', 'rollback', 'status'].sort());
+    ['diff', 'health', 'kind', 'list', 'preview', 'remove', 'restore', 'review', 'rollback', 'status'].sort());
   assert.deepEqual([...p.SKILL_CHANNEL_METHODS.host], ['begin', 'upload', 'candidate', 'plan', 'download', 'report', 'status']);
   assert.deepEqual([...p.SKILL_CHANNEL_METHODS.node], ['plan', 'download', 'report', 'status', 'inventory']);
   for (const channel of ['app', 'admin']) assert.ok(p.SKILL_CHANNEL_METHODS[channel].includes('kind'));
@@ -90,6 +90,27 @@ test('list may mark library mode in the body for clients without response header
   assert.equal(p.isSkillListResponse({ items: [] }), true);
   assert.equal(p.isSkillListResponse({ items: [], library: true }), true);
   for (const library of [false, 'true', 1, null]) assert.equal(p.isSkillListResponse({ items: [], library }), false);
+  const report = {
+    enabled: true, configState: 'valid', platformControlEnabled: true, takenOver: true,
+    gateway: 'supported', revoked: false, toolRegistered: true, approvalHookRegistered: true,
+    nextAction: 'ready-use-dsh-command', skillsCount: { managed: 2, conflict: 1, unmanaged: 0, excluded: 1 },
+    reportedAt: 1700000000000,
+  };
+  assert.equal(p.isSkillRequest('library', 'health', report), true);
+  assert.equal(p.isSkillRequest('host', 'health', report), false);
+  assert.equal(p.isSkillRequest('app', 'health', report), false);
+  assert.equal(p.isSkillRequest('admin', 'health', report), false);
+  assert.equal(p.isSkillRequest('library', 'status', { method: 'health', operationId }), false);
+  assert.equal(p.isSkillRequest('library', 'health', { ...report, path: '/Users/secret' }), false);
+  assert.equal(p.isSkillRequest('library', 'health', { ...report, paused: 'bad/code' }), false);
+  assert.equal(p.isSkillRequest('library', 'health', { ...report, configIssue: 'not-a-known-issue' }), false);
+  assert.equal(p.isSkillLibraryHealthReport({ ...report, enabled: false, configState: 'invalid', configIssue: 'user-root-not-absolute', toolRegistered: false, approvalHookRegistered: false, paused: 'mass-missing' }), true);
+  const hostHealth = { hostId, ...report };
+  assert.equal(p.isSkillListResponse({ items: [], library: true, hostsHealth: [hostHealth] }), true);
+  assert.equal(p.isSkillListResponse({ items: [], library: true, hostsHealth: [hostHealth, hostHealth] }), false);
+  assert.equal(p.isSkillListResponse({ items: [], library: true, hostsHealth: [{ ...hostHealth, hostId: 'bad' }] }), false);
+  assert.equal(p.isSkillListResponse({ items: [], library: true, hostsHealth: [{ ...hostHealth, userRoot: '/Users/me' }] }), false);
+  assert.equal(p.skillMethodForPath('library', '/api/v1/bridge/resources/skills/library/health'), 'health');
 });
 
 test('inventory is a node-only read with exact, bounded items', () => {

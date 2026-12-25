@@ -17,6 +17,7 @@ import { readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { Bridge } from "./bridge.js";
 import { registerPanel } from "./personal-panel.js";
+import { registerSkillLibraryPanel } from "./skill-library-panel.js";
 import { supportedDsh } from "./host-version.js";
 export { Config } from "./config.js";
 export const name = "dsh-mobile-bridge";
@@ -37,17 +38,31 @@ export async function apply(ctx, config = {}) {
     }
     const bridge = new Bridge(ctx, { ...config, dshVersion: host.version });
     let closePanel;
+    let closeSkillLibraryPanel;
     try {
         await bridge.start();
-        const owner = config.personalBot;
-        const registry = owner && ctx.connection?.fetch;
-        if (owner && registry) {
-            const scope = JSON.stringify([owner.accountId, owner.nodeId, owner.hostId, owner.grantEpoch]);
-            closePanel = registerPanel(registry, scope, owner.botId, () => bridge.personalAuthorized(scope, owner.botId));
+        const fetchRegistry = ctx.connection?.fetch;
+        if (fetchRegistry) {
+            closeSkillLibraryPanel = registerSkillLibraryPanel(fetchRegistry, () => bridge.skillLibraryStatus());
+            const owner = config.personalBot;
+            if (owner) {
+                const scope = JSON.stringify([owner.accountId, owner.nodeId, owner.hostId, owner.grantEpoch]);
+                closePanel = registerPanel(fetchRegistry, scope, owner.botId, () => bridge.personalAuthorized(scope, owner.botId));
+            }
         }
     }
     catch (error) {
-        await bridge.stop();
+        try {
+            await closeSkillLibraryPanel?.();
+        }
+        finally {
+            try {
+                await closePanel?.();
+            }
+            finally {
+                await bridge.stop();
+            }
+        }
         throw error;
     }
     // Cordis collects the returned disposer and awaits it before clearing the
@@ -55,10 +70,15 @@ export async function apply(ctx, config = {}) {
     // event listener in current DSH, so it leaves sockets/timers alive on reload.
     return async () => {
         try {
-            await closePanel?.();
+            await closeSkillLibraryPanel?.();
         }
         finally {
-            await bridge.stop();
+            try {
+                await closePanel?.();
+            }
+            finally {
+                await bridge.stop();
+            }
         }
     };
 }

@@ -9,14 +9,19 @@ import {
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import {
-  CAP_RESOURCES_V1, CAP_SKILL_LIBRARY_V1, PLATFORM_KEYSET_FRESHNESS_MS, SKILL_LIBRARY_HEADER, skillSigningBytes,
+  CAP_RESOURCES_V1, CAP_SKILL_LIBRARY_V1, PLATFORM_KEYSET_FRESHNESS_MS, SKILL_LIBRARY_HEADER,
+  isSkillLibraryHealthReport, skillSigningBytes,
 } from '@dsh-mobile/protocol';
 import { packSkillFiles, readSkillDirectory, skillManifestText, unpackSkillBundle, verifySkillBundle } from '@dsh-mobile/protocol/skill-bundle';
 
 /** The library Gateway and hosts accept local paths in file contents. */
 const LIBRARY = { localPaths: true };
 import { testRoot, trustLeaf } from './trust-fixture.mjs';
-import { HostSkillLibrary, SkillSyncTool, resolveSkillLibraryConfig, SKILL_SYNC_TOOL } from '../src/platform-skill-library.ts';
+import {
+  HostSkillLibrary, SkillSyncTool, disabledSkillLibraryStatus, resolveSkillLibraryConfig,
+  resolveSkillLibraryConfigDetailed, startHostLibrary, SKILL_SYNC_TOOL,
+} from '../src/platform-skill-library.ts';
+import { registerSkillLibraryPanel } from '../src/skill-library-panel.ts';
 import { PlatformPlane } from '../src/platform-plane.ts';
 
 const hostId = `h_${'1'.repeat(32)}`;
@@ -206,7 +211,7 @@ function gateway() {
         ownerKind: 'personal', ownerId: accountId, skillId: skill.skillId, revision: skill.revision, publishMode: 'auto',
         ...(skill.current ? { currentReleaseId: skill.current.releaseId, currentVersion: skill.current.version } : {}),
         ...(skill.retired ? { retiredRevision: skill.retired } : {}),
-        candidates: skill.candidates.map(({ candidateId, state }) => ({ candidateId, state, version: '1.0.0' })) })) };
+        candidates: skill.candidates.filter(c => c.state === 'pending' || c.state === 'conflict').map(({ candidateId, state }) => ({ candidateId, state, version: '1.0.0' })) })) };
     }
     if (method === 'preview') {
       const confirmationId = `confirmation_${hex()}`;
@@ -545,6 +550,7 @@ test('new releases replace clean folders atomically and never overwrite local ed
   // Read-only locations of both sides for a merge, inside the private root.
   const diff = (await host.call({ action: 'diff', slug: 'alpha' })).value;
   assert.equal(diff.ok, true);
+  assert.equal(diff.mode, 'three-way');
   assert.deepEqual(diff.local.files, [{ path: 'SKILL.md', change: 'modified' }]);
   assert.deepEqual(diff.gateway.files, [{ path: 'SKILL.md', change: 'modified' }]);
   for (const dir of [diff.locations.local, diff.locations.gateway]) assert.ok(relative(s.privateRoot, dir) && !relative(s.privateRoot, dir).startsWith('..'));
@@ -771,7 +777,9 @@ test('the sync tool is registered only through the library and has the documente
   const definition = host.definitions.get(SKILL_SYNC_TOOL);
   assert.equal(SKILL_SYNC_TOOL, 'cetus_skill_sync');
   assert.deepEqual(definition.parameters.properties.action.enum,
-    ['status', 'scan', 'diff', 'sync', 'takeover', 'preview', 'confirm', 'restore-local']);
+    ['status', 'scan', 'diff', 'sync', 'retry', 'takeover', 'preview', 'confirm', 'restore-local', 'exclude', 'include', 'upload-conflict']);
+  assert.deepEqual(definition.parameters.properties.operation.enum,
+    ['retire', 'restore', 'rollback', 'kind', 'resolve', 'confirm-delete', 'import']);
 });
 
 // ---- platform channel -------------------------------------------------------------------------------------------
@@ -873,4 +881,871 @@ test('cetus-skill-sync skill packs as a user-only personal skill', async () => {
     name: 'cetus-skill-sync', description: 'Personal skill library sync', version: '1.0.0', executors: ['dsh'], requiredConnectors: [],
     requiresSkills: [], resources: [], platforms: ['darwin', 'windows', 'linux'], modelInvocable: false })) }]);
   assert.equal(verifySkillBundle(bytes).manifest.slug, 'cetus-skill-sync');
+});
+
+// ---- CET-058 diagnostics, health reporting, and Web panel -------------------------------------------------------
+
+test('resolveSkillLibraryConfigDetailed and disabledSkillLibraryStatus classify every config state without leaking paths', t => {
+  const logs = [];
+  const log = (_level, message) => logs.push(message);
+  const root = tmp(t);
+  const userRoot = join(root, 'skills');
+  const privateRoot = join(root, 'private');
+
+  assert.deepEqual(
+    resolveSkillLibraryConfigDetailed({ platformSkillRoot: privateRoot, platformSkillLibrary: { enabled: false, userRoot } }, log),
+    { configState: 'disabled', platformControlEnabled: true },
+  );
+  assert.equal(logs.length, 0);
+
+  const missingPrivate = resolveSkillLibraryConfigDetailed({ platformSkillLibrary: { enabled: true, userRoot } }, log);
+  assert.equal(missingPrivate.configState, 'invalid');
+  assert.equal(missingPrivate.configIssue, 'private-root-missing');
+
+  const relUser = resolveSkillLibraryConfigDetailed({ platformSkillRoot: privateRoot, platformSkillLibrary: { enabled: true, userRoot: 'rel/skills' } }, log);
+  assert.equal(relUser.configState, 'invalid');
+  assert.equal(relUser.configIssue, 'user-root-not-absolute');
+
+  const overlap = resolveSkillLibraryConfigDetailed({ platformSkillRoot: root, platformSkillLibrary: { enabled: true, userRoot } }, log);
+  assert.equal(overlap.configState, 'invalid');
+  assert.equal(overlap.configIssue, 'root-overlap');
+
+  const controlOff = resolveSkillLibraryConfigDetailed({
+    platformSkillRoot: privateRoot, platformControlEnabled: false, platformSkillLibrary: { enabled: true, userRoot },
+  }, log);
+  assert.equal(controlOff.configState, 'invalid');
+  assert.equal(controlOff.configIssue, 'control-disabled');
+  assert.equal(controlOff.platformControlEnabled, false);
+
+  const noPlane = resolveSkillLibraryConfigDetailed({
+    platformSkillRoot: privateRoot, platformPlaneAvailable: false, platformSkillLibrary: { enabled: true, userRoot },
+  }, log);
+  assert.equal(noPlane.configState, 'invalid');
+  assert.equal(noPlane.configIssue, 'platform-plane-missing');
+
+  const valid = resolveSkillLibraryConfigDetailed({
+    platformSkillRoot: privateRoot, platformPlaneAvailable: true, platformControlEnabled: true,
+    platformSkillLibrary: { enabled: true, userRoot },
+  }, log);
+  assert.equal(valid.configState, 'valid');
+  assert.deepEqual(valid.config, { privateRoot, userRoot, missingThreshold: { count: 3, ratio: 0.2 } });
+
+  const disabled = disabledSkillLibraryStatus({ configState: 'invalid', configIssue: 'platform-plane-missing', platformControlEnabled: true, now: 1234 });
+  assert.equal(disabled.enabled, false);
+  assert.equal(disabled.configState, 'invalid');
+  assert.equal(disabled.configIssue, 'platform-plane-missing');
+  assert.equal(disabled.nextAction, 'configure-platform');
+  assert.deepEqual(disabled.skillsCount, { managed: 0, conflict: 0, unmanaged: 0, excluded: 0 });
+  assert.deepEqual(disabled.excluded, []);
+  assert.deepEqual(disabled.skills, []);
+  assert.ok(logs.every(line => !line.includes(root)));
+});
+
+test('startHostLibrary tracks tool/hook diagnostics, validates healthReport, and ignores unsupported/offline health calls', async t => {
+  const s = setup(t);
+  writeSkill(s.real, 'alpha');
+  const sent = [];
+  let failMode = 'unsupported';
+  const channel = {
+    ...s.gw.channel,
+    async health(report) {
+      sent.push(report);
+      if (failMode === 'unsupported') throw Object.assign(new Error('unsupported'), { unsupported: true });
+      if (failMode === 'offline') throw new Error('network down');
+      return { ok: true, reportedAt: report.reportedAt };
+    },
+  };
+  const plane = { skillChannel: () => channel };
+
+  const stopNoTools = startHostLibrary(plane, { privateRoot: s.privateRoot, userRoot: s.userRoot, missingThreshold: { count: 3, ratio: 0.2 } },
+    { log() {}, scanMs: 60_000 });
+  t.after(() => stopNoTools());
+  await stopNoTools.sync();
+  const st1 = stopNoTools.library();
+  assert.equal(st1.toolRegistered, false);
+  assert.equal(st1.toolIssue, 'tools-service-unavailable');
+  assert.equal(st1.approvalHookRegistered, false);
+  assert.equal(st1.nextAction, 'check-host-tools');
+  const r1 = stopNoTools.healthReport();
+  assert.equal(isSkillLibraryHealthReport(r1), true);
+  assert.equal('skills' in r1, false);
+  assert.ok(!JSON.stringify(r1).includes(s.base));
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.ok(sent.length >= 1);
+  assert.equal(isSkillLibraryHealthReport(sent[0]), true);
+  await stopNoTools();
+
+  const stopBadTool = startHostLibrary(plane, { privateRoot: s.privateRoot, userRoot: s.userRoot, missingThreshold: { count: 3, ratio: 0.2 } },
+    { tools: { register() { throw new Error('boom'); } }, log() {}, scanMs: 60_000 });
+  t.after(() => stopBadTool());
+  assert.equal(stopBadTool.library().toolRegistered, false);
+  assert.equal(stopBadTool.library().toolIssue, 'tool-register-failed');
+  await stopBadTool();
+
+  failMode = 'offline';
+  const host = dsh();
+  const stopNoHook = startHostLibrary(plane, { privateRoot: s.privateRoot, userRoot: s.userRoot, missingThreshold: { count: 3, ratio: 0.2 } },
+    { tools: host.tools, log() {}, scanMs: 60_000 });
+  t.after(() => stopNoHook());
+  assert.equal(stopNoHook.library().toolRegistered, true);
+  assert.equal(stopNoHook.library().toolIssue, undefined);
+  assert.equal(stopNoHook.library().approvalHookRegistered, false);
+  assert.equal(stopNoHook.library().nextAction, 'enable-approval-hook');
+  await stopNoHook.sync();
+  assert.equal(stopNoHook.library().paused, undefined);
+  await stopNoHook();
+
+  failMode = 'ok';
+  const host2 = dsh();
+  const stopOk = startHostLibrary(plane, { privateRoot: s.privateRoot, userRoot: s.userRoot, missingThreshold: { count: 3, ratio: 0.2 } },
+    { tools: host2.tools, on: host2.on, log() {}, scanMs: 60_000 });
+  t.after(() => stopOk());
+  await stopOk.sync();
+  assert.equal(stopOk.library().toolRegistered, true);
+  assert.equal(stopOk.library().approvalHookRegistered, true);
+  assert.equal(stopOk.library().nextAction, 'takeover-required');
+  assert.equal(isSkillLibraryHealthReport(stopOk.healthReport()), true);
+  await stopOk();
+});
+
+test('library channel health method posts signed validated report to /library/health', async t => {
+  const { plane, state } = planeFixture(t);
+  assert.equal(typeof plane.skillChannel().health, 'undefined');
+  const channel = plane.skillChannel({ library: true });
+  const report = {
+    enabled: true, configState: 'valid', platformControlEnabled: true, takenOver: true, gateway: 'supported',
+    revoked: false, toolRegistered: true, approvalHookRegistered: true, nextAction: 'none',
+    skillsCount: { managed: 1, conflict: 0, unmanaged: 0, excluded: 0 }, reportedAt: Date.now(),
+  };
+  assert.equal(isSkillLibraryHealthReport(report), true);
+  await channel.health(report);
+  assert.deepEqual(state.seen.at(-1), { path: '/api/v1/bridge/resources/skills/library/health', header: CAP_SKILL_LIBRARY_V1 });
+  // Extra fields (e.g. a path) are rejected locally before sending.
+  await assert.rejects(channel.health({ ...report, userRoot: '/secret/path' }));
+  state.echo = undefined;
+  state.status = 404;
+  await assert.rejects(channel.health(report), error => error.unsupported === true);
+});
+
+test('registerSkillLibraryPanel enforces headers, returns redacted status with no-store, and closes cleanly', async () => {
+  let route, closed = false;
+  const dispose = registerSkillLibraryPanel(
+    { register(r) { route = r; return async () => { closed = true; }; } },
+    () => ({
+      ...disabledSkillLibraryStatus({ configState: 'invalid', configIssue: 'root-overlap', now: 100 }),
+      userRoot: '/Users/should-not-leak',
+      token: 'secret-token',
+    }),
+  );
+  const call = (headers = { 'content-type': 'application/json', 'x-cetus-panel': '1' }) =>
+    route.fetch(new Request('http://localhost' + route.path, { method: 'POST', headers, body: '{}' }));
+  assert.equal((await call({ 'content-type': 'application/json' })).status, 403);
+  assert.equal((await call({ 'content-type': 'text/plain', 'x-cetus-panel': '1' })).status, 403);
+  const res = await call();
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('cache-control'), 'no-store');
+  const payload = await res.json();
+  const text = JSON.stringify(payload);
+  assert.equal(payload.managedSkillLibrary.configIssue, 'root-overlap');
+  assert.equal(payload.managedSkillLibrary.nextAction, 'separate-roots');
+  assert.ok(!text.includes('/Users/should-not-leak') && !text.includes('secret-token'));
+  await dispose();
+  assert.equal(closed, true);
+  assert.equal((await call()).status, 403);
+});
+
+// ---- CET-059 sync outcome, retry, subset takeover, import, and conflict fixes -----------------------------------
+
+test('sync reports quietRemainingMs and partial outcome; retry clears refused state and re-uploads same tree', async t => {
+  const base = tmp(t);
+  const real = join(base, 'skills-real');
+  const privateRoot = join(base, 'private');
+  mkdirSync(real);
+  mkdirSync(privateRoot);
+  const gw = gateway();
+  let clock = 10_000;
+  const lib = new HostSkillLibrary({
+    privateRoot, userRoot: real, channel: gw.channel, quietMs: 2_000, now: () => clock, watch: noWatch, log() {},
+  });
+  t.after(() => lib.stop());
+  writeSkill(real, 'alpha');
+  const host = dsh();
+  new SkillSyncTool({ library: lib, tools: host.tools, on: host.on });
+  const prev = (await host.call({ action: 'takeover' })).value;
+  await host.call({ action: 'confirm', previewToken: prev.previewToken });
+  clock += 3_000;
+  await lib.sync();
+  assert.equal(statusOf(lib, 'alpha').status, 'synced');
+
+  // Edit triggers quietMs window -> partial with quietRemainingMs.
+  writeFileSync(join(real, 'alpha', 'SKILL.md'), '---\nname: alpha\ndescription: Synthetic library skill\n---\n\nEdited.\n');
+  const sync1 = (await host.call({ action: 'sync' })).value;
+  assert.equal(sync1.outcome, 'partial');
+  const alpha1 = sync1.items.find(item => item.slug === 'alpha');
+  assert.equal(alpha1.status, 'dirty');
+  assert.equal(alpha1.quietRemainingMs, 2_000);
+
+  clock += 500;
+  const sync2 = (await host.call({ action: 'sync' })).value;
+  assert.equal(sync2.items.find(item => item.slug === 'alpha').quietRemainingMs, 1_500);
+
+  // Gateway rejects upload with permission/denied (plan stays allowed) -> status becomes denied (refused).
+  clock += 2_000;
+  const origUpload = gw.upload;
+  let denyUpload = true;
+  gw.channel.upload = async (method, data) => {
+    if (denyUpload && method === 'begin') throw Object.assign(new Error('permission/denied'), { code: 'permission/denied' });
+    return origUpload(method, data);
+  };
+  await lib.sync();
+  assert.equal(statusOf(lib, 'alpha').status, 'denied');
+  // Restore Gateway and retry WITHOUT editing the file.
+  denyUpload = false;
+  const retried = (await host.call({ action: 'retry', slug: 'alpha' })).value;
+  assert.equal(retried.ok, true);
+  assert.deepEqual(retried.retried, ['alpha']);
+  assert.equal(statusOf(lib, 'alpha').status, 'published');
+  await lib.sync();
+  assert.equal(statusOf(lib, 'alpha').status, 'synced');
+  assert.equal(lib.status().lastSync.outcome, 'synced');
+});
+
+test('subset takeover persists excluded slugs, checks treeDigest staleness, and exclude/include keep files local-only', async t => {
+  const s = setup(t);
+  writeSkill(s.real, 'alpha');
+  writeSkill(s.real, 'beta');
+  writeSkill(s.real, 'gamma');
+  const host = dsh();
+  new SkillSyncTool({ library: s.lib, tools: host.tools, on: host.on });
+
+  // Stale preview detection when selected tree changes before confirm.
+  const stalePrev = (await host.call({ action: 'takeover', include: ['alpha'] })).value;
+  assert.equal(stalePrev.ok, true);
+  assert.deepEqual(stalePrev.summary.importable, ['alpha']);
+  assert.deepEqual(stalePrev.summary.excluded, ['beta', 'gamma']);
+  writeFileSync(join(s.real, 'alpha', 'SKILL.md'), '---\nname: alpha\ndescription: Synthetic library skill\n---\n\nChanged!\n');
+  const staleRes = (await host.call({ action: 'confirm', previewToken: stalePrev.previewToken })).value;
+  assert.equal(staleRes.ok, false);
+  assert.equal(staleRes.error, 'preview-stale');
+  assert.equal(existsSync(join(s.privateRoot, 'library', 'state.json')), false);
+
+  // Confirm subset takeover excluding beta & gamma.
+  const prev = (await host.call({ action: 'takeover', exclude: ['beta', 'gamma'] })).value;
+  assert.equal(prev.ok, true);
+  const done = (await host.call({ action: 'confirm', previewToken: prev.previewToken })).value;
+  assert.equal(done.ok, true);
+  assert.deepEqual(done.excluded, ['beta', 'gamma']);
+  for (let i = 0; i < 3; i++) await s.lib.sync();
+  assert.equal(statusOf(s.lib, 'alpha').status, 'synced');
+  assert.equal(statusOf(s.lib, 'beta').status, 'excluded');
+  assert.equal(statusOf(s.lib, 'gamma').status, 'excluded');
+  assert.deepEqual(s.gw.requests.filter(r => r.method === 'begin').map(r => r.data.newSkill.slug), ['alpha']);
+
+  // Post-takeover exclude on alpha keeps local and Gateway files untouched.
+  const exAlpha = (await host.call({ action: 'exclude', slug: 'alpha' })).value;
+  assert.equal(exAlpha.ok, true);
+  assert.equal(existsSync(join(s.real, 'alpha', 'SKILL.md')), true);
+  assert.equal(s.gw.requests.filter(r => r.method === 'library/remove').length, 0);
+  writeFileSync(join(s.real, 'alpha', 'SKILL.md'), '---\nname: alpha\ndescription: Synthetic library skill\n---\n\nLocal-only.\n');
+  const candidatesBefore = s.gw.requests.filter(r => r.method === 'candidate').length;
+  for (let i = 0; i < 2; i++) await s.lib.sync();
+  assert.equal(statusOf(s.lib, 'alpha').status, 'excluded');
+  assert.equal(s.gw.requests.filter(r => r.method === 'candidate').length, candidatesBefore);
+
+  // Re-include beta -> imported on next syncs.
+  const incBeta = (await host.call({ action: 'include', slug: 'beta' })).value;
+  assert.equal(incBeta.ok, true);
+  for (let i = 0; i < 3; i++) await s.lib.sync();
+  assert.equal(statusOf(s.lib, 'beta').status, 'synced');
+  assert.equal(s.lib.status().skillsCount.excluded, 2);
+});
+
+test('explicit external import works before and after takeover, guards preview-stale, backs up, and marks base conflicts', async t => {
+  const s = setup(t);
+  const external = join(s.base, 'external');
+  mkdirSync(external);
+  const srcDelta = writeSkill(external, 'delta', { body: 'Read /Users/someone/notes.\n' });
+  const host = dsh();
+  new SkillSyncTool({ library: s.lib, tools: host.tools, on: host.on });
+
+  // Before takeover: preview & confirm import works without creating library/ (no state-missing pause!).
+  const p1 = (await host.call({ action: 'preview', operation: 'import', sourcePath: srcDelta })).value;
+  assert.equal(p1.ok, true);
+  assert.equal(p1.summary.slug, 'delta');
+  assert.equal(p1.summary.existsInUserRoot, false);
+  assert.equal(p1.summary.notice, 'local-path');
+  assert.ok(!JSON.stringify(p1).includes(external));
+  assert.deepEqual(await host.call({ action: 'confirm', previewToken: p1.previewToken }, 'rejected'), { denied: 'rejected' });
+  assert.equal(existsSync(join(s.real, 'delta')), false);
+  const c1 = (await host.call({ action: 'confirm', previewToken: p1.previewToken })).value;
+  assert.equal(c1.ok, true);
+  assert.equal(c1.result, 'imported');
+  assert.equal(existsSync(join(s.real, 'delta', 'SKILL.md')), true);
+  assert.equal(existsSync(join(s.privateRoot, 'library')), false);
+  await s.lib.sync();
+  assert.equal(s.lib.status().paused, undefined);
+
+  // Preview becomes stale if source changes before confirm.
+  const pStale = (await host.call({ action: 'preview', operation: 'import', sourcePath: srcDelta })).value;
+  assert.equal(pStale.summary.existsInUserRoot, true);
+  writeFileSync(join(srcDelta, 'SKILL.md'), '---\nname: delta\ndescription: Synthetic library skill\n---\n\nMutated source.\n');
+  const cStale = (await host.call({ action: 'confirm', previewToken: pStale.previewToken })).value;
+  assert.equal(cStale.ok, false);
+  assert.equal(cStale.error, 'preview-stale');
+
+  // Takeover delta, then import a different version -> backs up old copy & marks conflict instead of silent overwrite.
+  await takeover(s, host);
+  await s.lib.sync();
+  assert.equal(statusOf(s.lib, 'delta').status, 'synced');
+  const p2 = (await host.call({ action: 'preview', operation: 'import', sourcePath: srcDelta })).value;
+  assert.equal(p2.ok, true);
+  assert.equal(p2.summary.existsInUserRoot, true);
+  const c2 = (await host.call({ action: 'confirm', previewToken: p2.previewToken })).value;
+  assert.equal(c2.ok, true);
+  assert.equal(c2.result, 'imported-conflict');
+  assert.equal(c2.backedUp, true);
+  assert.equal(statusOf(s.lib, 'delta').status, 'conflict');
+  assert.match(readFileSync(join(s.real, 'delta', 'SKILL.md'), 'utf8'), /Mutated source/);
+  const backups = readdirSync(join(s.privateRoot, 'library', 'backups'));
+  assert.ok(backups.some(stamp => existsSync(join(s.privateRoot, 'library', 'backups', stamp, 'delta', 'SKILL.md'))
+    && /Read \/Users\/someone\/notes/.test(readFileSync(join(s.privateRoot, 'library', 'backups', stamp, 'delta', 'SKILL.md'), 'utf8'))));
+});
+
+test('pairwise diff, upload-conflict, preview-stale resolve locks, and immediate gateway landing', async t => {
+  const s = setup(t);
+  const skillId = s.gw.addSkill('shared', 'Gateway version.\n');
+  writeSkill(s.real, 'shared', { body: 'Local version.\n', files: { 'references/local-only.md': 'Local.\n' } });
+  const skill = s.gw.skills.get(skillId);
+  s.gw.release(skillId, [
+    { path: 'SKILL.md', data: Buffer.from('---\nname: shared\ndescription: Synthetic library skill\n---\n\nGateway version.\n') },
+    { path: 'references/gw-only.md', data: Buffer.from('Gateway.\n') },
+  ], { ...stripFiles(skill.current.manifest), version: '2.0.0' });
+  const host = dsh();
+  await takeover(s, host);
+  s.gw.deliver(skillId);
+  await s.lib.sync();
+  assert.equal(statusOf(s.lib, 'shared').status, 'conflict');
+
+  // Pairwise diff (no base yet) reports local-only / gateway-only / modified instead of added.
+  const diff = (await host.call({ action: 'diff', slug: 'shared' })).value;
+  assert.equal(diff.ok, true);
+  assert.equal(diff.mode, 'pairwise');
+  assert.deepEqual(diff.files.map(({ path, change }) => ({ path, change })), [
+    { path: 'SKILL.md', change: 'modified' },
+    { path: 'references/gw-only.md', change: 'gateway-only' },
+    { path: 'references/local-only.md', change: 'local-only' },
+  ]);
+  assert.ok(diff.files.every(file => file.change !== 'added'));
+  assert.ok(diff.local && diff.gateway && diff.locations);
+
+  // resolve(merged) locks localTreeDigest -> preview-stale if file changed after preview.
+  const mergePrev = (await host.call({ action: 'preview', operation: 'resolve', slug: 'shared', choice: 'merged' })).value;
+  assert.equal(mergePrev.ok, true);
+  writeFileSync(join(s.real, 'shared', 'references/local-only.md'), 'Changed after preview.\n');
+  const mergeStale = (await host.call({ action: 'confirm', previewToken: mergePrev.previewToken })).value;
+  assert.equal(mergeStale.ok, false);
+  assert.equal(mergeStale.error, 'preview-stale');
+
+  // resolve(gateway) locks localTreeDigest -> preview-stale if changed, otherwise lands immediately from disk.
+  const gwStalePrev = (await host.call({ action: 'preview', operation: 'resolve', slug: 'shared', choice: 'gateway' })).value;
+  writeFileSync(join(s.real, 'shared', 'references/local-only.md'), 'Changed again.\n');
+  assert.equal((await host.call({ action: 'confirm', previewToken: gwStalePrev.previewToken })).value.error, 'preview-stale');
+
+  // Fresh resolve(gateway) lands immediately with candidate: 'none' (no local conflict candidate uploaded yet).
+  const gwPrev = (await host.call({ action: 'preview', operation: 'resolve', slug: 'shared', choice: 'gateway' })).value;
+  const gwDone = (await host.call({ action: 'confirm', previewToken: gwPrev.previewToken })).value;
+  assert.equal(gwDone.ok, true);
+  assert.equal(gwDone.result, 'landed');
+  assert.equal(gwDone.landed, true);
+  assert.equal(gwDone.candidate, 'none');
+  assert.match(readFileSync(join(s.real, 'shared', 'SKILL.md'), 'utf8'), /Gateway version/);
+  assert.equal(statusOf(s.lib, 'shared').status, 'synced');
+
+  // Verify immediate landing ALSO rejects a stale uploaded conflict candidate when one exists.
+  writeFileSync(join(s.real, 'shared', 'SKILL.md'), '---\nname: shared\ndescription: Synthetic library skill\n---\n\nLocal conflict.\n');
+  s.gw.remote(skillId, 'Gateway V3.\n');
+  for (let i = 0; i < 3; i++) await s.lib.sync();
+  assert.equal(statusOf(s.lib, 'shared').status, 'conflict');
+  const gwPrev2 = (await host.call({ action: 'preview', operation: 'resolve', slug: 'shared', choice: 'gateway' })).value;
+  const gwDone2 = (await host.call({ action: 'confirm', previewToken: gwPrev2.previewToken })).value;
+  assert.equal(gwDone2.ok, true);
+  assert.equal(gwDone2.result, 'landed');
+  assert.equal(gwDone2.landed, true);
+  assert.equal(gwDone2.candidate, 'rejected');
+  assert.match(readFileSync(join(s.real, 'shared', 'SKILL.md'), 'utf8'), /Gateway V3/);
+
+  // When the conflict release is unavailable on disk, resolve(gateway) schedules sync instead of landing immediately.
+  writeFileSync(join(s.real, 'shared', 'SKILL.md'), '---\nname: shared\ndescription: Synthetic library skill\n---\n\nLocal conflict 2.\n');
+  s.gw.remote(skillId, 'Gateway V4.\n');
+  for (let i = 0; i < 3; i++) await s.lib.sync();
+  rmSync(join(s.privateRoot, 'releases'), { recursive: true, force: true });
+  const gwPrev3 = (await host.call({ action: 'preview', operation: 'resolve', slug: 'shared', choice: 'gateway' })).value;
+  assert.equal(gwPrev3.ok, true, JSON.stringify(gwPrev3));
+  const gwDone3 = (await host.call({ action: 'confirm', previewToken: gwPrev3.previewToken })).value;
+  assert.equal(gwDone3.ok, true);
+  assert.equal(gwDone3.result, 'scheduled');
+  assert.equal(gwDone3.landed, false);
+  await s.lib.sync();
+
+  // Conflict with NO uploaded candidate yet -> resolve(local) guides to upload-conflict, then publishes.
+  const s2 = setup(t);
+  writeSkill(s2.real, 'beta', { body: 'V1.\n' });
+  const host2 = dsh();
+  await takeover(s2, host2);
+  await s2.lib.sync();
+  const betaId = statusOf(s2.lib, 'beta').skillId;
+  writeFileSync(join(s2.real, 'beta', 'SKILL.md'), '---\nname: beta\ndescription: Synthetic library skill\n---\n\nLocal edit.\n');
+  s2.gw.remote(betaId, 'Remote V2.\n');
+  s2.gw.mode = 'offline';
+  await s2.lib.sync();
+  s2.gw.mode = 'online';
+  // Trigger conflict record via land while keeping local edit un-uploaded by setting a new local tree.
+  s2.gw.deliver(betaId);
+  await s2.lib.sync();
+  writeFileSync(join(s2.real, 'beta', 'SKILL.md'), '---\nname: beta\ndescription: Synthetic library skill\n---\n\nFresh un-uploaded local edit.\n');
+  // Clear uploaded candidate on a fresh conflict: simulate resolve(local) with no candidate via imported-conflict.
+  const extBeta = join(s2.base, 'ext-beta');
+  mkdirSync(extBeta);
+  const srcBeta = writeSkill(extBeta, 'beta', { body: 'Imported conflict body.\n' });
+  const impPrev = (await host2.call({ action: 'preview', operation: 'import', sourcePath: srcBeta })).value;
+  assert.equal((await host2.call({ action: 'confirm', previewToken: impPrev.previewToken })).value.result, 'imported-conflict');
+  const noCand = (await host2.call({ action: 'preview', operation: 'resolve', slug: 'beta', choice: 'local' })).value;
+  assert.equal(noCand.ok, false);
+  assert.equal(noCand.error, 'no-conflict-candidate');
+  assert.equal(noCand.canUpload, true);
+  assert.equal(noCand.nextAction, 'upload-conflict-candidate');
+  const uploaded = (await host2.call({ action: 'upload-conflict', slug: 'beta' })).value;
+  assert.equal(uploaded.ok, true);
+  assert.equal(uploaded.result, 'uploaded');
+  assert.equal(uploaded.nextAction, 'preview-resolve-local');
+  const localPrev = (await host2.call({ action: 'preview', operation: 'resolve', slug: 'beta', choice: 'local' })).value;
+  assert.equal(localPrev.ok, true);
+  const localDone = (await host2.call({ action: 'confirm', previewToken: localPrev.previewToken })).value;
+  assert.equal(localDone.ok, true);
+  assert.equal(localDone.result, 'published');
+});
+
+// ---- Adversarial review regressions (C1-C4, M6-M8, M10, low polish) ---------------------------------------------
+
+test('[C1] import/replace/retire back up files & symlinks, reject symlink target and parent dirs, and roll back on backup error', async t => {
+  const s = setup(t);
+  const host = dsh();
+  new SkillSyncTool({ library: s.lib, tools: host.tools, on: host.on });
+  const ext = join(s.base, 'ext');
+  mkdirSync(ext);
+  const srcFile = writeSkill(ext, 'as-file', { body: 'Imported over regular file.\n' });
+  const srcLink = writeSkill(ext, 'as-link', { body: 'Imported over symlink.\n' });
+  const srcNested = writeSkill(ext, 'nested-link', { body: 'Imported over dir with nested link.\n' });
+
+  // Reject importing a parent directory containing userRoot or privateRoot.
+  const parentSkill = join(s.base, 'parent-wrap');
+  mkdirSync(parentSkill);
+  const parentOverlapUser = await host.call({ action: 'preview', operation: 'import', sourcePath: s.base });
+  assert.equal(parentOverlapUser.value.ok, false);
+  assert.equal(parentOverlapUser.value.error, 'source-overlaps-user-root');
+
+  // Reject symlink target in userRoot.
+  const outside = writeSkill(ext, 'outside-target', { body: 'Keep me.\n' });
+  symlinkSync(outside, join(s.real, 'as-link'), process.platform === 'win32' ? 'junction' : 'dir');
+  const linkPreview = (await host.call({ action: 'preview', operation: 'import', sourcePath: srcLink })).value;
+  assert.equal(linkPreview.ok, false);
+  assert.equal(linkPreview.error, 'target-is-link');
+  assert.equal(readFileSync(join(outside, 'SKILL.md'), 'utf8').includes('Keep me.'), true);
+
+  // Import over a regular file: backs up the file bytes with SHA-256 verification and replaces atomically.
+  writeFileSync(join(s.real, 'as-file'), 'original-regular-file-bytes\n');
+  const filePreview = (await host.call({ action: 'preview', operation: 'import', sourcePath: srcFile })).value;
+  assert.equal(filePreview.ok, true);
+  assert.equal(filePreview.summary.existsInUserRoot, true);
+  assert.ok(typeof filePreview.summary.targetTreeDigest === 'string' && filePreview.summary.targetTreeDigest.length > 0);
+  // Mutating the regular file between preview and confirm must trigger preview-stale (non-null fingerprint).
+  writeFileSync(join(s.real, 'as-file'), 'mutated-regular-file-bytes\n');
+  assert.equal((await host.call({ action: 'confirm', previewToken: filePreview.previewToken })).value.error, 'preview-stale');
+  const filePreview2 = (await host.call({ action: 'preview', operation: 'import', sourcePath: srcFile })).value;
+  const fileDone = (await host.call({ action: 'confirm', previewToken: filePreview2.previewToken })).value;
+  assert.equal(fileDone.ok, true);
+  assert.equal(fileDone.backedUp, true);
+  assert.match(readFileSync(join(s.real, 'as-file', 'SKILL.md'), 'utf8'), /Imported over regular file/);
+  const impBackups = readdirSync(join(s.privateRoot, 'import-backups'));
+  assert.ok(impBackups.some(stamp => existsSync(join(s.privateRoot, 'import-backups', stamp, 'as-file'))
+    && readFileSync(join(s.privateRoot, 'import-backups', stamp, 'as-file'), 'utf8') === 'mutated-regular-file-bytes\n'));
+
+  // Directory with a nested symlink: backup writes links.json instead of dropping the symlink.
+  writeSkill(s.real, 'nested-link', { body: 'Original dir.\n' });
+  symlinkSync(join(outside, 'SKILL.md'), join(s.real, 'nested-link', 'linked.md'));
+  const nestedPrev = (await host.call({ action: 'preview', operation: 'import', sourcePath: srcNested })).value;
+  assert.equal(nestedPrev.ok, true);
+  const nestedDone = (await host.call({ action: 'confirm', previewToken: nestedPrev.previewToken })).value;
+  assert.equal(nestedDone.ok, true);
+  const impBackups2 = readdirSync(join(s.privateRoot, 'import-backups'));
+  const linksEntry = impBackups2.find(stamp => existsSync(join(s.privateRoot, 'import-backups', stamp, 'links.json')));
+  assert.ok(linksEntry, 'expected links.json for nested symlink backup');
+  const recordedLinks = JSON.parse(readFileSync(join(s.privateRoot, 'import-backups', linksEntry, 'links.json'), 'utf8'));
+  assert.equal(recordedLinks.some(item => item.path === 'nested-link/linked.md'), true);
+
+  // Forced backup failure inside replace() and retire() rolls back original entry intact.
+  const s2 = setup(t);
+  writeSkill(s2.real, 'alpha', { body: 'Do not lose me.\n' });
+  await s2.lib.sync();
+  const { host: host2 } = await takeover(s2);
+  await s2.lib.sync();
+  // Symlink backup directly records links.json without calling readdir.
+  const linkSource = join(s2.base, 'raw-link');
+  symlinkSync(join(s2.real, 'alpha'), linkSource, process.platform === 'win32' ? 'junction' : 'dir');
+  await s2.lib.backupFolder(linkSource, 'raw-link', false);
+  const bks = readdirSync(join(s2.privateRoot, 'library', 'backups'));
+  const rawLinkBackup = bks.find(stamp => existsSync(join(s2.privateRoot, 'library', 'backups', stamp, 'links.json')));
+  assert.ok(rawLinkBackup);
+  assert.deepEqual(JSON.parse(readFileSync(join(s2.privateRoot, 'library', 'backups', rawLinkBackup, 'links.json'), 'utf8')),
+    [{ path: 'raw-link', target: join(s2.real, 'alpha') }]);
+
+  // Force backupFolder failure during replace(): original alpha must remain intact!
+  const origBackup = s2.lib.backupFolder.bind(s2.lib);
+  s2.lib.backupFolder = async () => { throw new Error('forced-backup-failure'); };
+  await assert.rejects(
+    s2.lib.replace('alpha', [{ path: 'SKILL.md', data: Buffer.from('replacement') }], undefined, true),
+    /forced-backup-failure/,
+  );
+  assert.match(readFileSync(join(s2.real, 'alpha', 'SKILL.md'), 'utf8'), /Do not lose me/);
+
+  // Force backupFolder failure during retire(): original modified alpha must remain intact!
+  writeFileSync(join(s2.real, 'alpha', 'SKILL.md'), '---\nname: alpha\ndescription: Synthetic library skill\n---\n\nModified before retire.\n');
+  const alphaId = statusOf(s2.lib, 'alpha').skillId;
+  await assert.rejects(
+    s2.lib.retire({
+      delivery: { skillId: alphaId, deliveryId: `delivery_${hex()}` },
+      manifest: { slug: 'alpha' },
+    }),
+    /forced-backup-failure/,
+  );
+  assert.match(readFileSync(join(s2.real, 'alpha', 'SKILL.md'), 'utf8'), /Modified before retire/);
+  s2.lib.backupFolder = origBackup;
+  // Also confirm pending-takeover outcome was reported before takeover (on s).
+  await s.lib.sync();
+  assert.equal(s.lib.status().lastSync.outcome, 'pending-takeover');
+});
+
+test('[C2] imported-conflict stays conflict across sync() and never auto-uploads or publishes', async t => {
+  const s = setup(t);
+  writeSkill(s.real, 'alpha', { body: 'Original synced body.\n' });
+  await s.lib.sync();
+  const { host } = await takeover(s);
+  await s.lib.sync();
+  assert.equal(statusOf(s.lib, 'alpha').status, 'synced');
+
+  const ext = join(s.base, 'ext');
+  mkdirSync(ext);
+  const src = writeSkill(ext, 'alpha', { body: 'Imported divergent body.\n' });
+  const prev = (await host.call({ action: 'preview', operation: 'import', sourcePath: src })).value;
+  assert.equal(prev.ok, true);
+  const done = (await host.call({ action: 'confirm', previewToken: prev.previewToken })).value;
+  assert.equal(done.ok, true);
+  assert.equal(done.result, 'imported-conflict');
+
+  const writesBefore = s.gw.writes().length;
+  for (let i = 0; i < 4; i++) await s.lib.sync();
+  assert.equal(statusOf(s.lib, 'alpha').status, 'conflict');
+  assert.equal(statusOf(s.lib, 'alpha').reason, 'imported-different-version');
+  assert.equal(s.gw.writes().length, writesBefore, 'imported-conflict must never auto-upload or publish');
+  assert.match(readFileSync(join(s.real, 'alpha', 'SKILL.md'), 'utf8'), /Imported divergent body/);
+
+  // Restart from persisted state.json -> holdTree remains enforced!
+  const reloaded = s.make();
+  await reloaded.sync();
+  assert.equal(statusOf(reloaded, 'alpha').status, 'conflict');
+  assert.equal(statusOf(reloaded, 'alpha').reason, 'imported-different-version');
+  assert.equal(s.gw.writes().length, writesBefore);
+
+  // Even a pre-holdTree state record (no holdTree field) with conflict + imported-different-version stays held.
+  const statePath = join(s.privateRoot, 'library', 'state.json');
+  const saved = JSON.parse(readFileSync(statePath, 'utf8'));
+  delete saved.skills.alpha.holdTree;
+  writeFileSync(statePath, JSON.stringify(saved));
+  const legacyReloaded = s.make();
+  for (let i = 0; i < 4; i++) await legacyReloaded.sync();
+  assert.equal(statusOf(legacyReloaded, 'alpha').status, 'conflict');
+  assert.equal(statusOf(legacyReloaded, 'alpha').reason, 'imported-different-version');
+  assert.equal(s.gw.writes().length, writesBefore);
+});
+
+test('[C3] upload-conflict omits baseReleaseId, never auto-publishes, rejects offline/excluded, and resumes rec.upload', async t => {
+  const s = setup(t);
+  writeSkill(s.real, 'alpha', { body: 'Base synced body.\n' });
+  await s.lib.sync();
+  const { host } = await takeover(s);
+  await s.lib.sync();
+  const ext = join(s.base, 'ext');
+  mkdirSync(ext);
+  const src = writeSkill(ext, 'alpha', { body: 'Imported conflict body.\n' });
+  const impPrev = (await host.call({ action: 'preview', operation: 'import', sourcePath: src })).value;
+  assert.equal((await host.call({ action: 'confirm', previewToken: impPrev.previewToken })).value.result, 'imported-conflict');
+
+  // Offline check: upload-conflict fails cleanly without uploading.
+  s.gw.mode = 'offline';
+  await s.lib.sync();
+  const offlineRes = (await host.call({ action: 'upload-conflict', slug: 'alpha' })).value;
+  assert.equal(offlineRes.ok, false);
+  assert.equal(offlineRes.error, 'gateway-offline');
+  s.gw.mode = 'online';
+  await s.lib.sync();
+
+  // Excluded check: upload-conflict fails cleanly.
+  assert.equal((await host.call({ action: 'exclude', slug: 'alpha' })).value.ok, true);
+  assert.equal((await host.call({ action: 'upload-conflict', slug: 'alpha' })).value.error, 'skill-excluded');
+  assert.equal((await host.call({ action: 'include', slug: 'alpha' })).value.ok, true);
+
+  // First attempt fails transiently at candidate step -> leaves rec.upload persisted; status stays conflict!
+  const origUpload = s.gw.upload;
+  let dropCandidate = true;
+  const seenBeginOps = [];
+  const seenCandidates = [];
+  s.gw.channel.upload = async (method, data) => {
+    if (method === 'begin') seenBeginOps.push(data.operationId);
+    if (method === 'candidate') {
+      seenCandidates.push(data);
+      if (dropCandidate) { dropCandidate = false; throw new Error('synthetic drop'); }
+    }
+    return origUpload(method, data);
+  };
+  const first = (await host.call({ action: 'upload-conflict', slug: 'alpha' })).value;
+  assert.equal(first.ok, false);
+  assert.equal(statusOf(s.lib, 'alpha').status, 'conflict');
+
+  // Resuming upload-conflict reuses existing rec.upload (same begin operationId / uploadId) and omits baseReleaseId!
+  const second = (await host.call({ action: 'upload-conflict', slug: 'alpha' })).value;
+  assert.equal(second.ok, true);
+  assert.equal(second.result, 'uploaded');
+  assert.equal(second.state, 'conflict');
+  assert.equal(seenBeginOps.length, 1, 'should resume existing rec.upload without starting a new begin');
+  assert.equal(Object.hasOwn(seenCandidates.at(-1), 'baseReleaseId'), false, 'upload-conflict must omit baseReleaseId');
+  assert.equal(statusOf(s.lib, 'alpha').status, 'conflict');
+});
+
+test('[C4] resolve(gateway) with no rec.conflict lands rec.base immediately', async t => {
+  const s = setup(t);
+  writeSkill(s.real, 'alpha', { body: 'Base V1 body.\n' });
+  await s.lib.sync();
+  const { host } = await takeover(s);
+  await s.lib.sync();
+
+  const ext = join(s.base, 'ext');
+  mkdirSync(ext);
+  const src = writeSkill(ext, 'alpha', { body: 'Imported divergent body.\n' });
+  const impPrev = (await host.call({ action: 'preview', operation: 'import', sourcePath: src })).value;
+  assert.equal((await host.call({ action: 'confirm', previewToken: impPrev.previewToken })).value.result, 'imported-conflict');
+  assert.equal(statusOf(s.lib, 'alpha').status, 'conflict');
+
+  const gwPrev = (await host.call({ action: 'preview', operation: 'resolve', slug: 'alpha', choice: 'gateway' })).value;
+  assert.equal(gwPrev.ok, true);
+  const gwDone = (await host.call({ action: 'confirm', previewToken: gwPrev.previewToken })).value;
+  assert.equal(gwDone.ok, true);
+  assert.equal(gwDone.result, 'landed');
+  assert.equal(gwDone.landed, true);
+  assert.equal(gwDone.candidate, 'none');
+  assert.match(readFileSync(join(s.real, 'alpha', 'SKILL.md'), 'utf8'), /Base V1 body/);
+  assert.equal(statusOf(s.lib, 'alpha').status, 'synced');
+  assert.equal(statusOf(s.lib, 'alpha').reason, undefined);
+});
+
+test('[M7] resolve(gateway) checks revocation, conflict lock, local replace order, and refreshes pre-CET-059 rec.base', async t => {
+  const s = setup(t);
+  writeSkill(s.real, 'alpha', { body: 'V1.\n' });
+  await s.lib.sync();
+  const { host } = await takeover(s);
+  await s.lib.sync();
+  const skillId = statusOf(s.lib, 'alpha').skillId;
+
+  // Create a conflict with an uploaded stale candidate.
+  writeFileSync(join(s.real, 'alpha', 'SKILL.md'), '---\nname: alpha\ndescription: Synthetic library skill\n---\n\nLocal edit.\n');
+  s.gw.remote(skillId, 'Remote V2.\n');
+  for (let i = 0; i < 3; i++) await s.lib.sync();
+  assert.equal(statusOf(s.lib, 'alpha').status, 'conflict');
+
+  // Preview, then deliver Remote V3 -> confirm must reject with preview-stale!
+  const stalePrev = (await host.call({ action: 'preview', operation: 'resolve', slug: 'alpha', choice: 'gateway' })).value;
+  assert.equal(stalePrev.ok, true);
+  s.gw.remote(skillId, 'Remote V3.\n');
+  await s.lib.sync();
+  const staleDone = (await host.call({ action: 'confirm', previewToken: stalePrev.previewToken })).value;
+  assert.equal(staleDone.ok, false);
+  assert.equal(staleDone.error, 'preview-stale');
+
+  // Local replace failure must NOT reject the remote conflict candidate on Gateway!
+  const failPrev = (await host.call({ action: 'preview', operation: 'resolve', slug: 'alpha', choice: 'gateway' })).value;
+  assert.equal(failPrev.ok, true);
+  const rejectsBefore = s.gw.requests.filter(r => r.method === 'library/review' && r.data.action === 'reject').length;
+  const origReplace = s.lib.replace.bind(s.lib);
+  s.lib.replace = async () => false;
+  const failDone = (await host.call({ action: 'confirm', previewToken: failPrev.previewToken })).value;
+  assert.equal(failDone.ok, false);
+  assert.equal(failDone.error, 'replace-failed');
+  assert.equal(s.gw.requests.filter(r => r.method === 'library/review' && r.data.action === 'reject').length, rejectsBefore);
+  s.lib.replace = origReplace;
+
+  // Revoked host rejects resolve(gateway) preview and confirm with host-unauthorized.
+  const revPrev = (await host.call({ action: 'preview', operation: 'resolve', slug: 'alpha', choice: 'gateway' })).value;
+  assert.equal(revPrev.ok, true);
+  s.gw.mode = 'denied';
+  await s.lib.sync();
+  assert.equal(s.lib.status().revoked, true);
+  assert.equal((await host.call({ action: 'preview', operation: 'resolve', slug: 'alpha', choice: 'gateway' })).value.error, 'host-unauthorized');
+  assert.equal((await host.call({ action: 'confirm', previewToken: revPrev.previewToken })).value.error, 'host-unauthorized');
+  s.gw.mode = 'online';
+  await s.lib.sync();
+  assert.equal(s.lib.status().revoked, false);
+
+  // Land Remote V3 cleanly, then downgrade state.json base to pre-CET-059 shape (desiredRevision: 0) and call land().
+  const okPrev = (await host.call({ action: 'preview', operation: 'resolve', slug: 'alpha', choice: 'gateway' })).value;
+  assert.equal((await host.call({ action: 'confirm', previewToken: okPrev.previewToken })).value.landed, true);
+  const rec = s.lib.state.skills.alpha;
+  const currentDelivery = s.gw.deliveries.filter(d => d.delivery.skillId === skillId).at(-1);
+  const savedRev = currentDelivery.delivery.desiredRevision;
+  const savedVer = currentDelivery.release.manifest.version;
+  rec.base = { ...rec.base, desiredRevision: 0, version: '0.0.0', fields: { ...rec.base.fields, executors: [] } };
+  const releaseDir = join(s.privateRoot, 'releases', currentDelivery.delivery.deliveryId);
+  const landedOk = await s.lib.land({ delivery: currentDelivery.delivery, manifest: currentDelivery.release.manifest, directory: releaseDir });
+  assert.equal(landedOk, true);
+  assert.equal(rec.base.desiredRevision, savedRev);
+  assert.equal(rec.base.version, savedVer);
+  assert.deepEqual(rec.base.fields.executors, ['dsh']);
+});
+
+test('[M8] startHostLibrary retries failed initial reportHealth() on the next call instead of throttling for 60s', async t => {
+  const s = setup(t);
+  writeSkill(s.real, 'alpha');
+  let calls = 0;
+  const channel = {
+    ...s.gw.channel,
+    async health(report) {
+      calls += 1;
+      if (calls === 1) throw new Error('owner not ready yet');
+      return { ok: true, reportedAt: report.reportedAt };
+    },
+  };
+  const plane = { skillChannel: () => channel };
+  const stop = startHostLibrary(plane, { privateRoot: s.privateRoot, userRoot: s.userRoot, missingThreshold: { count: 3, ratio: 0.2 } },
+    { log() {}, scanMs: 60_000, healthIntervalMs: 60_000 });
+  t.after(() => stop());
+  await stop.sync();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(calls, 1);
+  // Next call retries immediately because the first call failed.
+  await stop.sync();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(calls, 2);
+  // Third call with identical healthy state IS throttled because the second succeeded.
+  await stop.sync();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(calls, 2);
+  await stop();
+});
+
+test('[M10] registerSkillLibraryPanel drops invalid slugs failing isBotSkillSlug', async () => {
+  let route;
+  const dispose = registerSkillLibraryPanel(
+    { register(r) { route = r; return async () => {}; } },
+    () => ({
+      ...disabledSkillLibraryStatus({ configState: 'valid', now: 100 }),
+      excluded: ['good-skill', '../escape', 'BadCaps', 'has space'],
+      skills: [
+        { slug: 'good-skill', status: 'synced' },
+        { slug: '../escape', status: 'unmanaged', reason: 'path' },
+        { slug: 'UPPER', status: 'unmanaged' },
+      ],
+      lastSync: {
+        at: 100,
+        outcome: 'partial',
+        items: [
+          { slug: 'good-skill', status: 'synced' },
+          { slug: '../bad', status: 'unmanaged' },
+        ],
+      },
+    }),
+  );
+  const res = await route.fetch(new Request('http://localhost' + route.path, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-cetus-panel': '1' },
+    body: '{}',
+  }));
+  const payload = await res.json();
+  assert.deepEqual(payload.managedSkillLibrary.excluded, ['good-skill']);
+  assert.deepEqual(payload.managedSkillLibrary.skills.map(item => item.slug), ['good-skill']);
+  assert.deepEqual(payload.managedSkillLibrary.lastSync.items.map(item => item.slug), ['good-skill']);
+  await dispose();
+});
+
+test('[M6] client/index.js SkillLibraryHealthPanel parses cleanly and uses controller.signal.aborted', () => {
+  const source = readFileSync(join(import.meta.dirname, '..', 'client', 'index.js'), 'utf8');
+  assert.doesNotThrow(() => new Function(source));
+  const start = source.indexOf('function SkillLibraryHealthPanel()');
+  const end = source.indexOf('function PersonalQueue()');
+  assert.ok(start > 0 && end > start);
+  const panelSource = source.slice(start, end);
+  assert.match(panelSource, /React\.useRef\(null\)/);
+  assert.match(panelSource, /controller\.signal\.aborted/);
+  assert.doesNotMatch(panelSource, /(?<!controller\.)\bsignal\.aborted\b/);
+  assert.match(panelSource, /labelCode\("sl:p:", data\.paused\)/);
+  assert.match(panelSource, /labelCode\("sl:o:", data\.lastSync\.outcome\)/);
+});
+
+test('low-polish guards: takeover overlap, exclude/include validation, retry offline/revoked, and pairwise unreadable diff', async t => {
+  const s = setup(t);
+  writeSkill(s.real, 'alpha');
+  writeSkill(s.real, 'beta');
+  const host = dsh();
+  new SkillSyncTool({ library: s.lib, tools: host.tools, on: host.on });
+
+  // takeoverPreview rejects overlap between include and exclude.
+  const overlap = (await host.call({ action: 'takeover', include: ['alpha'], exclude: ['alpha'] })).value;
+  assert.equal(overlap.ok, false);
+  assert.equal(overlap.error, 'slug-overlap');
+
+  await takeover(s, host);
+  await s.lib.sync();
+
+  // exclude/include reject invalid and unknown slugs.
+  assert.equal((await host.call({ action: 'exclude', slug: '../bad' })).value.error, 'slug-invalid');
+  assert.equal((await host.call({ action: 'exclude', slug: 'does-not-exist' })).value.error, 'unknown-skill');
+  assert.equal((await host.call({ action: 'include', slug: 'does-not-exist' })).value.error, 'unknown-skill');
+
+  // Pending preview is invalidated when slug is excluded, and confirm/retry/restore-local return skill-excluded.
+  const retPrev = (await host.call({ action: 'preview', operation: 'retire', slug: 'alpha' })).value;
+  assert.equal(retPrev.ok, true);
+  assert.equal((await host.call({ action: 'exclude', slug: 'alpha' })).value.ok, true);
+  assert.equal((await host.call({ action: 'confirm', previewToken: retPrev.previewToken })).denied !== undefined, true);
+  assert.equal((await host.call({ action: 'retry', slug: 'alpha' })).value.error, 'skill-excluded');
+  assert.equal((await host.call({ action: 'restore-local', slug: 'alpha' })).value.error, 'skill-excluded');
+  assert.equal((await host.call({ action: 'include', slug: 'alpha' })).value.ok, true);
+
+  // retry returns error without clearing refused when offline or revoked.
+  s.lib.state.skills.beta.refused = { tree: 'abc', status: 'denied', reason: 'permission' };
+  s.lib.state.skills.beta.status = 'denied';
+  s.gw.mode = 'offline';
+  await s.lib.sync();
+  assert.equal((await host.call({ action: 'retry', slug: 'beta' })).value.error, 'gateway-offline');
+  assert.ok(s.lib.state.skills.beta.refused, 'refused must stay intact when retry fails offline');
+  s.gw.mode = 'denied';
+  await s.lib.sync();
+  assert.equal((await host.call({ action: 'retry', slug: 'beta' })).value.error, 'revoked');
+  assert.ok(s.lib.state.skills.beta.refused, 'refused must stay intact when retry fails revoked');
+  s.gw.mode = 'online';
+  await s.lib.sync();
+
+  // Pairwise diff reports localUnreadable and omits locations.local when local folder cannot be read.
+  const s2 = setup(t);
+  const sharedId = s2.gw.addSkill('shared', 'Gateway body.\n');
+  writeSkill(s2.real, 'shared', { body: 'Local body.\n' });
+  const h2 = dsh();
+  await takeover(s2, h2);
+  s2.gw.deliver(sharedId);
+  await s2.lib.sync();
+  assert.equal(statusOf(s2.lib, 'shared').status, 'conflict');
+  rmSync(join(s2.real, 'shared'), { recursive: true });
+  writeFileSync(join(s2.real, 'shared'), 'not-a-directory');
+  const diffRes = (await h2.call({ action: 'diff', slug: 'shared' })).value;
+  assert.equal(diffRes.ok, true);
+  assert.equal(diffRes.mode, 'pairwise');
+  assert.equal(diffRes.localUnreadable, true);
+  assert.equal(diffRes.locations.local, undefined);
+  assert.ok(diffRes.locations.gateway);
 });

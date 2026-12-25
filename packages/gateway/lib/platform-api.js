@@ -31,10 +31,10 @@ const resourcePoll = '/api/v1/bridge/resources/poll';
 const resourceAck = '/api/v1/bridge/resources/ack';
 const skillHeader = 'x-cetus-resources';
 const skillMethods = ['begin', 'upload', 'candidate', 'status', 'list', 'diff', 'preview', 'review', 'configure', 'plan', 'download', 'report',
-    'fork', 'rollback', 'remove', 'restore', 'track', 'kind', 'inventory'];
+    'fork', 'rollback', 'remove', 'restore', 'track', 'kind', 'inventory', 'health'];
 const libraryPath = (method) => `/api/v1/bridge/resources/skills/library/${method}`;
 /** Served only in personal library mode. Off, they are unknown paths, for challenges as well. */
-const libraryOnlyPaths = new Set([...['list', 'diff', 'preview', 'review', 'rollback', 'remove', 'restore', 'kind', 'status'].map(libraryPath),
+const libraryOnlyPaths = new Set([...['list', 'diff', 'preview', 'review', 'rollback', 'remove', 'restore', 'kind', 'status', 'health'].map(libraryPath),
     '/api/v1/app/resources/skills/kind', '/api/v1/admin/resources/skills/kind', '/api/v1/bot-nodes/resources/skills/inventory']);
 function skillHeaders(req, res, proof) {
     requirePlatform(header(req, skillHeader) === CAP_RESOURCES_V1 && header(req, BOT_NODE_POLL_HEADER) === undefined
@@ -102,6 +102,7 @@ const proofRoutes = {
     '/api/v1/bridge/resources/skills/library/restore': ['host-control', 'POST', true],
     '/api/v1/bridge/resources/skills/library/kind': ['host-control', 'POST', true],
     '/api/v1/bridge/resources/skills/library/status': ['host-control', 'POST', true],
+    '/api/v1/bridge/resources/skills/library/health': ['host-control', 'POST', true],
     [enrollPath]: ['app-register', 'POST', false],
     [nodePath]: ['app-register', 'POST', false],
     [resourceReport]: ['host-control', 'POST', true],
@@ -350,9 +351,12 @@ export class PlatformApi {
             res.setHeader(SKILL_LIBRARY_HEADER, CAP_SKILL_LIBRARY_V1);
     }
     /** Native Android transport cannot read response headers, so a requested list also says so in its body. */
-    libraryList(req, method, result) {
-        return method === 'list' && this.library && header(req, SKILL_LIBRARY_HEADER) === CAP_SKILL_LIBRARY_V1 && result && typeof result === 'object'
-            ? { ...result, library: true } : result;
+    libraryList(req, method, result, hostsHealthActor, reauthenticate) {
+        if (method !== 'list' || !this.library || header(req, SKILL_LIBRARY_HEADER) !== CAP_SKILL_LIBRARY_V1 || !result || typeof result !== 'object') {
+            return result;
+        }
+        const hostsHealth = hostsHealthActor ? this.skillUploads.listLibraryHostsHealth(hostsHealthActor, reauthenticate) : [];
+        return { ...result, library: true, ...(hostsHealth.length ? { hostsHealth } : {}) };
     }
     signPolicy(snapshot) {
         return snapshot === null ? null : this.signing.issue({ schemaVersion: 1, purpose: 'host-policy', payload: snapshot }, { kind: 'host', hostId: snapshot.hostId }, `${snapshot.hostId}:${snapshot.policyRevision}`);
@@ -622,7 +626,7 @@ export class PlatformApi {
                 requirePlatform(live && live.loginSessionId === actor.loginSessionId && live.account.accountId === actor.accountId, 'auth/invalid');
                 requirePlatform(live.account.role === 'admin', 'permission/denied');
             };
-            jsonResponse(res, 200, this.libraryList(req, adminSkill, await this.skillUploads.execute(actor, adminSkill, input, reauthenticate)));
+            jsonResponse(res, 200, this.libraryList(req, adminSkill, await this.skillUploads.execute(actor, adminSkill, input, reauthenticate), actor, reauthenticate));
             return;
         }
         if (method === 'POST' && path === '/api/v1/auth/challenges') {
@@ -750,6 +754,10 @@ export class PlatformApi {
             requirePlatform(input);
             const verified = consume(identity);
             const actor = { hostId: verified.issuer, keyFingerprint: verified.keyFingerprint, library: true };
+            if (libraryMethod === 'health') {
+                jsonResponse(res, 200, this.skillUploads.reportLibraryHealth(actor, input));
+                return;
+            }
             const reauthenticate = () => {
                 const live = identity();
                 requirePlatform(live.issuer === verified.issuer && live.publicKey === verified.publicKey && live.keyFingerprint === verified.keyFingerprint, 'auth/invalid');
@@ -781,7 +789,8 @@ export class PlatformApi {
                 requirePlatform(live.issuer === verified.issuer && live.publicKey === verified.publicKey && live.keyFingerprint === verified.keyFingerprint
                     && live.loginSessionId === verified.loginSessionId && live.registrationId === verified.registrationId, 'auth/invalid');
             };
-            jsonResponse(res, 200, this.libraryList(req, operation, await this.skillUploads.execute(actor, operation, input, reauthenticate)));
+            const hostsHealthActor = !host && operation === 'list' ? actor : undefined;
+            jsonResponse(res, 200, this.libraryList(req, operation, await this.skillUploads.execute(actor, operation, input, reauthenticate), hostsHealthActor, reauthenticate));
             return;
         }
         const pushIdentity = (registrationId) => {

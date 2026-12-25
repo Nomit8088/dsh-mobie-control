@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- CET-058 / CET-059 支持个人技能库模式主机健康心跳与管理台展示：新增增量表 `platform_skill_library_health`（不升 `user_version`）、`POST /api/v1/bridge/resources/skills/library/health`（服务端时间戳落库，关闭模式时与未知路径一致），在库模式开启且携带 `x-cetus-skill-library` 时于 `app`/`admin` `list` 按当前 `platform_fixed_claims` 返回脱敏 `hostsHealth` 并结合实时 `deliveryBinding` 投影失效主机的 `revoked: true` 状态；管理台 `/console/skills` 库模式精简视图顶部新增只读「各电脑同步健康度」面板（对齐全部 25 个 `nextAction` 文案、覆盖冲突/心跳超时状态及 `permission/denied` 清理，无内嵌文本合并器）。已重建 `lib/`；未部署。
+
 - 管理员可在账号「Bot 权限」查看和修改每台已授权电脑的[派发策略](../../docs/gateway/operations.md#派发前配置与旧版兼容)，查看主机确认状态。默认支持新版派发配置并兼容旧派发。管理 API 和表单校验授权及策略版本，变更写入审计。
 
 - CET-055 新增 `platform_bot_dsh_config_policies` 加性表（不升库版本）与 `POST /api/v1/bot-nodes/dsh-config-leases` 配对签发接口：同一授权快照签发绑定 `pairedLeaseId`/`pairedLeaseDigest`/`route`/`botId`/`policyRevision` 的 `bot-dsh-lease` 与 `bot-dsh-config-lease`；在 DB 记录或已应用授权任一为 `mandatory: true` 时拒绝裸租约，防止策略回滚 ACK 前绕过。

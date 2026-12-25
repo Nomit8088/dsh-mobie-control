@@ -32,7 +32,7 @@ import {
   PERSONAL_BOT_TABLES,
 } from './platform-bot-schema.ts';
 import { TRUST_SCHEMA, TRUST_TABLES } from './trust-authority.ts';
-import { SKILL_CHUNK_SCHEMA, SKILL_INSTALL_REBUILD, SKILL_REMOVAL_COLUMNS, SKILL_REMOVAL_SCHEMA, SKILL_REMOVAL_TABLES, SKILL_SCHEMA, SKILL_TABLES } from './platform-skill-schema.ts';
+import { SKILL_CHUNK_SCHEMA, SKILL_INSTALL_REBUILD, SKILL_LIBRARY_HEALTH_SCHEMA, SKILL_REMOVAL_COLUMNS, SKILL_REMOVAL_SCHEMA, SKILL_REMOVAL_TABLES, SKILL_SCHEMA, SKILL_TABLES } from './platform-skill-schema.ts';
 
 const VERSION = 24;
 const LEGACY_CONNECTION_DROP = `
@@ -296,6 +296,8 @@ export class PlatformStore {
       db.exec(BOT_GROUP_WEBHOOK_SCHEMA);
       // CET-055 dispatch-config mandatory policy table is additive on v24 and v25 alike.
       db.exec(BOT_DSH_CONFIG_POLICY_SCHEMA);
+      // CET-058 personal-library host health heartbeat table is additive on v24 and v25 alike.
+      db.exec(SKILL_LIBRARY_HEALTH_SCHEMA);
       if (version < VERSION) db.exec(`PRAGMA user_version=${VERSION};`);
       this.issuer = meta.issuer;
       this.sample(meta.trusted_now);

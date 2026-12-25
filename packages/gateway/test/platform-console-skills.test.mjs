@@ -11,6 +11,8 @@ import test from 'node:test';
 import { platformCanonicalJson } from '@dsh-mobile/protocol';
 import { PlatformApi } from '../src/platform-api.ts';
 import { platformId, sha256 } from '../src/platform-common.ts';
+import { consoleSkills, LIBRARY_SCRIPT } from '../src/platform-console-skills.ts';
+import { runInNewContext } from 'node:vm';
 import { safeHeaders } from '../src/platform-http-wire.ts';
 import { platformServices } from '../src/platform-server.ts';
 import { PlatformSigning } from '../src/platform-signing.ts';
@@ -377,4 +379,230 @@ test('Chromium console rolls back, uninstalls and restores a target, retires and
   assert.deepEqual(mine.targets,[]);
   await page.getByText('已跟踪最新上游').waitFor();
   assert.deepEqual(errors,[]);
+});
+
+test('Chromium library console renders host health states safely without XSS and keeps non-library console clean', async t => {
+  const temp = mkdtempDisposableSync(join(tmpdir(), 'cetus-console-health-'));
+  const root = temp.path, dbPath = join(root, 'data/platform.sqlite');
+  const store = new PlatformStore({ origin, dbPath, witnessPath: join(root, 'witness.sqlite'), initialize: true });
+  t.after(() => { store.close(); temp.remove(); });
+  const signing = new PlatformSigning(store, generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }));
+  signing.initialize();
+  const { auth, control } = platformServices(store, undefined, signing);
+  const api = new PlatformApi(store, auth, control, signing, undefined, undefined, undefined, undefined, undefined, { skillLibrary: true });
+  const { db } = store, now = Date.now(), expiresAt = now + 600000;
+  const accountId = platformId('acc_'), loginSessionId = platformId('ls_'), token = randomBytes(32).toString('base64url');
+  db.prepare(`INSERT INTO platform_users VALUES (?,'admin','Admin','admin','active',1,1,'fixture',?,?)`).run(accountId, now, now);
+  db.prepare(`INSERT INTO platform_login_sessions VALUES (?,?,'web',NULL,?,NULL,1,?,?,?,?,NULL)`).run(loginSessionId, accountId, sha256(token), now, now, expiresAt, expiresAt);
+  const addHost = (hex, alias) => {
+    const hostId = `h_${hex.repeat(32)}`, keyFingerprint = sha256(hostId);
+    const member = { accountId, status: 'enabled', membershipEpoch: 1 };
+    db.prepare('INSERT INTO platform_control_hosts(host_id,entity,display_alias) VALUES (?,?,?)').run(hostId, JSON.stringify({
+      approval: 'approved', status: 'enabled', hostKeyFingerprint: keyFingerprint, mode: 'exclusive', exclusiveOwnerAccountId: accountId,
+      pendingModeOperationId: null, hostEpoch: 1, desiredRevision: 1, appliedRevision: 1, policyExpiresAt: expiresAt,
+    }), alias);
+    db.prepare('INSERT INTO platform_fixed_claims VALUES (?,?,?,?,?,1)').run(keyFingerprint, hostId, accountId, hostId, accountId);
+    db.prepare('INSERT INTO platform_control_members VALUES (?,?,?)').run(hostId, accountId, JSON.stringify(member));
+    return { hostId, keyFingerprint };
+  };
+  const hHealthy = addHost('1', '主机 <img src=x onerror="window.__xss=1">');
+  const hConflict = addHost('2', '冲突电脑');
+  const hPaused = addHost('3', '暂停电脑');
+  const hInvalid = addHost('4', '配置电脑');
+  const hDegraded = addHost('5', '降级电脑');
+  const hDisabled = addHost('6', '未启用电脑');
+
+  const nonLibraryHtml = consoleSkills({ principal: { account: { accountId, displayName: 'Admin', role: 'admin', status: 'active' }, loginSessionId }, csrf: 'csrf' }, false);
+  assert.ok(!nonLibraryHtml.includes('id="hosts-health"'));
+
+  const { page, errors, click, feedback } = await browse(t, { root, api, admin: { token } });
+  await feedback('暂无技能。');
+  await page.locator('#hosts-health').getByText('暂无电脑上报个人技能库健康状态。').waitFor();
+
+  const report = (actor, fields) => api.skillUploads.reportLibraryHealth(actor, {
+    enabled: true, configState: 'valid', platformControlEnabled: true, takenOver: true, gateway: 'supported',
+    revoked: false, toolRegistered: true, approvalHookRegistered: true, nextAction: 'none', reportedAt: now, ...fields,
+  });
+  report(hHealthy, { skillsCount: { managed: 3, conflict: 0, unmanaged: 0, excluded: 2 } });
+  report(hConflict, { skillsCount: { managed: 3, conflict: 1, unmanaged: 0, excluded: 0 }, nextAction: 'resolve-conflicts' });
+  report(hPaused, { paused: 'root-unavailable', revoked: true, nextAction: 'restore-user-root' });
+  report(hInvalid, { configState: 'invalid', configIssue: 'root-overlap', nextAction: 'separate-roots' });
+  report(hDegraded, { takenOver: false, toolRegistered: false, approvalHookRegistered: true, gateway: 'offline', nextAction: 'check-host-tools' });
+  report(hDisabled, { enabled: false, configState: 'disabled', nextAction: 'enable-library' });
+
+  await click('刷新');
+  await page.locator('#hosts-health .card').nth(5).waitFor();
+  const healthText = await page.locator('#hosts-health').innerText();
+  for (const text of ['各电脑同步健康度', '健康', '有冲突', '已暂停', '配置错误', '部分降级', '未启用',
+    '库模式', '接管', '授权', '工具/审批钩子', '已吊销', '工具缺失', '暂停原因 · root-unavailable',
+    '根目录重叠', '处理技能冲突', '恢复用户技能根目录', '分离私有目录与用户技能目录', '检查主机工具注册状态', '启用个人技能库',
+    '托管 3 · 冲突 0 · 未接管 0 · 排除 2', '托管 3 · 冲突 1 · 未接管 0 · 排除 0', '最近心跳 ·', '秒前', '主机 <img src=x onerror="window.__xss=1">']) {
+    assert.ok(healthText.includes(text), text);
+  }
+  assert.equal(await page.locator('#hosts-health img').count(), 0);
+  assert.equal(await page.evaluate(() => window.__xss ?? null), null);
+  assert.deepEqual(errors, []);
+});
+
+test('consoleLibrary and LIBRARY_SCRIPT render hostsHealth panel safely without innerHTML or forbidden labels', async () => {
+  const accountId = platformId('acc_'), loginSessionId = platformId('ls_');
+  const hHealthy = `h_${'1'.repeat(32)}`, hConflict = `h_${'2'.repeat(32)}`, hPaused = `h_${'3'.repeat(32)}`;
+  const hInvalid = `h_${'4'.repeat(32)}`, hDegraded = `h_${'5'.repeat(32)}`, hDisabled = `h_${'6'.repeat(32)}`;
+  const hStale = `h_${'7'.repeat(32)}`;
+  const names = {
+    [hHealthy]: '主机 <img src=x onerror="window.__xss=1">', [hConflict]: '冲突电脑', [hPaused]: '暂停电脑',
+    [hInvalid]: '配置电脑', [hDegraded]: '降级电脑', [hDisabled]: '未启用电脑', [hStale]: '超时电脑',
+  };
+  const principal = { account: { accountId, displayName: 'Admin', role: 'admin', status: 'active' }, loginSessionId };
+  const html = consoleSkills({ principal, csrf: 'csrf' }, true, names);
+  const healthIndex = html.indexOf('id="hosts-health"');
+  const catalogIndex = html.indexOf('id="catalog"');
+  assert.ok(healthIndex > 0 && catalogIndex > healthIndex, 'hosts-health must appear above catalog');
+  assert.ok(html.includes('各电脑同步健康度'));
+  assert.ok(!LIBRARY_SCRIPT.includes('innerHTML') && !LIBRARY_SCRIPT.includes('outerHTML') && !LIBRARY_SCRIPT.includes('insertAdjacentHTML'));
+
+  // Minimal DOM stub to execute LIBRARY_SCRIPT without a browser binary.
+  const makeNode = (tag = 'div', id = '') => {
+    const node = {
+      tagName: tag.toUpperCase(), id, textContent: '', className: '', title: '', value: '', hidden: false,
+      children: [], dataset: {}, attrs: {},
+      append(...items) { this.children.push(...items); },
+      replaceChildren(...items) { this.children = [...items]; },
+      setAttribute(k, v) { this.attrs[k] = v; },
+      removeAttribute(k) { delete this.attrs[k]; },
+      scrollIntoView() {},
+    };
+    return node;
+  };
+  const collectText = node => [node.textContent || '', ...(node.children || []).map(collectText)].join(' ');
+  const hasClass = (node, cls) => node.className.split(/\s+/).includes(cls) || (node.children || []).some(child => hasClass(child, cls));
+  const elements = new Map([
+    ['skills', Object.assign(makeNode('div', 'skills'), { dataset: { account: accountId, csrf: 'csrf', session: 's', hosts: JSON.stringify(names) } })],
+    ['catalog', makeNode('div', 'catalog')], ['preview', makeNode('div', 'preview')],
+    ['feedback', makeNode('p', 'feedback')], ['hosts-health', makeNode('section', 'hosts-health')],
+    ['next', makeNode('button', 'next')], ['reload', makeNode('button', 'reload')], ['reconcile', makeNode('button', 'reconcile')],
+  ]);
+  const now = Date.now();
+  let fetchImpl = async () => ({
+    ok: true, status: 200,
+    headers: { get: k => k === 'x-cetus-resources' ? 'resources/v1' : null },
+    json: async () => response,
+  });
+  let response = { items: [], library: true };
+  const flush = async () => {
+    for (let i = 0; i < 4; i += 1) await new Promise(resolve => setImmediate(resolve));
+  };
+  const runScript = async () => {
+    runInNewContext(LIBRARY_SCRIPT, {
+      document: { getElementById: id => elements.get(id), createElement: tag => makeNode(tag) },
+      sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      AbortSignal: { timeout: () => undefined },
+      Date, Array, Object, Map, Set, JSON, Math, Number, Error,
+      fetch: (...args) => fetchImpl(...args),
+    });
+    await flush();
+  };
+
+  await runScript();
+  assert.ok(collectText(elements.get('hosts-health')).includes('暂无电脑上报个人技能库健康状态。'));
+
+  const base = {
+    enabled: true, configState: 'valid', platformControlEnabled: true, takenOver: true, gateway: 'supported',
+    revoked: false, toolRegistered: true, approvalHookRegistered: true, nextAction: 'none', reportedAt: now - 5_000,
+  };
+
+  // Every exact Bridge nextAction code must render a Chinese label (no raw kebab-case leak).
+  const expectedNextActions = {
+    'enable-library': '启用个人技能库',
+    'set-private-root': '设置私有根目录绝对路径',
+    'set-user-root': '设置用户技能根目录绝对路径',
+    'separate-roots': '分离私有目录与用户技能目录',
+    'enable-platform-control': '开启平台控制',
+    'configure-platform': '配置平台控制面',
+    'fix-config': '检查本机技能库配置',
+    'restore-user-root': '恢复用户技能根目录',
+    'restore-private-root': '恢复私有根目录',
+    'recover-state': '恢复技能库状态文件',
+    'repair-state': '修复技能库状态文件',
+    'verify-user-root': '核验用户技能根目录',
+    'review-missing-skills': '核查缺失技能',
+    'resolve-pause': '解除同步暂停',
+    'restore-authorization': '恢复电脑授权',
+    'upgrade-gateway': '升级 Gateway 至支持个人技能库的版本',
+    'check-gateway': '检查 Gateway 连接',
+    'check-host-tools': '检查主机工具注册状态',
+    'enable-approval-hook': '启用审批钩子',
+    'takeover-required': '完成技能库接管',
+    'resolve-conflicts': '处理技能冲突',
+    'review-deletions': '核查待删除技能',
+    'review-failures': '核查同步失败技能',
+    'run-sync': '执行一次同步',
+    none: '无需操作',
+  };
+  response = {
+    items: [], library: true,
+    hostsHealth: Object.keys(expectedNextActions).map((code, idx) => ({ ...base, hostId: `h_${String(idx).padStart(32, '0')}`, nextAction: code })),
+  };
+  await runScript();
+  const actionCards = elements.get('hosts-health').children[1].children;
+  Object.entries(expectedNextActions).forEach(([code, label], idx) => {
+    const cardText = collectText(actionCards[idx]);
+    assert.ok(cardText.includes('建议操作 · ' + label), `${code} -> ${label}`);
+    if (code !== 'none') assert.ok(!cardText.includes('建议操作 · ' + code), `${code} leaked raw code`);
+  });
+
+  // Unknown nextAction falls back gracefully without matching Object prototype keys.
+  response = {
+    items: [], library: true,
+    hostsHealth: [
+      { ...base, hostId: hHealthy, skillsCount: { managed: 3, conflict: 0, unmanaged: 0, excluded: 2 }, nextAction: 'future-action' },
+      { ...base, hostId: hConflict, skillsCount: { managed: 3, conflict: 1, unmanaged: 0, excluded: 0 }, nextAction: 'resolve-conflicts' },
+      { ...base, hostId: hPaused, paused: 'root-unavailable', revoked: true, nextAction: 'restore-authorization', reportedAt: now - 10 * 60_000 },
+      { ...base, hostId: hInvalid, configState: 'invalid', configIssue: 'root-overlap', nextAction: 'separate-roots' },
+      { ...base, hostId: hDegraded, takenOver: false, toolRegistered: false, approvalHookRegistered: true, gateway: 'offline', nextAction: 'check-host-tools' },
+      { ...base, hostId: hDisabled, enabled: false, configState: 'disabled', nextAction: 'enable-library' },
+      { ...base, hostId: hStale, reportedAt: now - 6 * 60_000, nextAction: 'toString' },
+    ],
+  };
+  await runScript();
+  const healthNode = elements.get('hosts-health');
+  const cards = healthNode.children[1].children;
+  const text = collectText(healthNode);
+  for (const shown of ['各电脑同步健康度', '健康', '有冲突', '已暂停', '配置错误', '部分降级', '未启用',
+    '库模式', '接管', '授权', '工具/审批钩子', '已吊销', '工具缺失', '暂停原因 · root-unavailable',
+    '根目录重叠', '处理技能冲突', '恢复电脑授权', '分离私有目录与用户技能目录', '检查主机工具注册状态', '启用个人技能库',
+    '未知建议（future-action）', '未知建议（toString）', '心跳超时', '6 分钟前',
+    '托管 3 · 冲突 0 · 未接管 0 · 排除 2', '托管 3 · 冲突 1 · 未接管 0 · 排除 0', '最近心跳 ·', '秒前', '主机 <img src=x onerror="window.__xss=1">']) {
+    assert.ok(text.includes(shown), shown);
+  }
+  assert.ok(collectText(cards[1]).includes('有冲突'));
+  assert.ok(!collectText(cards[1]).includes(' 健康 '));
+  assert.equal(cards[1].children[0].children[1].className, 'pill pending');
+  // Pause/revoked priority preserved even when heartbeat is stale.
+  assert.ok(collectText(cards[2]).includes('已暂停'));
+  assert.ok(collectText(cards[2]).includes('心跳超时'));
+  assert.equal(cards[2].children[0].children[1].className, 'pill off');
+  // Healthy host with stale heartbeat flags 心跳超时.
+  assert.ok(collectText(cards[6]).includes('心跳超时'));
+  assert.equal(cards[6].children[0].children[1].className, 'pill pending');
+  // Health cards must not use `.actions` (avoids `.card .actions` border-top artifact).
+  assert.equal(hasClass(healthNode, 'actions'), false);
+  for (const hidden of ['归属', '授权、目标与发布策略', '创建个人副本', '预览拒绝', '待审核', '发布模式', '预览本机卸载', '共享', '上游']) {
+    assert.ok(!text.includes(hidden), hidden);
+  }
+  // Ensure the XSS payload is stored only as textContent inside a <strong>, never as an <img> element.
+  const hasTag = (node, tag) => node.tagName === tag || (node.children || []).some(child => hasTag(child, tag));
+  assert.equal(hasTag(healthNode, 'IMG'), false);
+  assert.equal(hasTag(healthNode, 'A'), false);
+
+  // permission/denied must clear #hosts-health just like auth/invalid.
+  fetchImpl = async () => ({
+    ok: false, status: 403,
+    headers: { get: () => null },
+    json: async () => ({ error: 'permission/denied' }),
+  });
+  await elements.get('reload').onclick();
+  await flush();
+  assert.ok(collectText(elements.get('hosts-health')).includes('暂无电脑上报个人技能库健康状态。'));
+  assert.equal(elements.get('catalog').children.length, 0);
 });

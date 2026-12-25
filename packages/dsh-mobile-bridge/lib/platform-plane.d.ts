@@ -14,7 +14,7 @@
  * This object is deliberately side-effect light so it can be exercised in
  * isolation against a real in-process gateway control plane.
  */
-import { type HostPolicySnapshot, type PlatformTime, type PlatformVerify } from "@dsh-mobile/protocol";
+import { type SkillLibraryHealthReport, type HostPolicySnapshot, type PlatformTime, type PlatformVerify } from "@dsh-mobile/protocol";
 import type { SkillConsumerOptions } from '@dsh-mobile/protocol/skill-consumer';
 import type { SkillUploadRequest } from './platform-skill-sync.ts';
 import type { SkillLibraryRequest } from './platform-skill-library.ts';
@@ -215,6 +215,7 @@ export declare class PlatformPlane {
     }): Pick<SkillConsumerOptions, 'targetId' | 'kind' | 'trust' | 'request' | 'authority' | 'capabilities'> & {
         upload: SkillUploadRequest;
         library: SkillLibraryRequest;
+        health?(report: SkillLibraryHealthReport): Promise<unknown>;
         accountId(): string | undefined;
     };
     private authorizePush;

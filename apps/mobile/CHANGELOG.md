@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- CET-058 个人技能库模式新增轻量只读健康提醒：`SkillResourcesStore` 在 `library: true` 响应中保存可选 `hostsHealth`（按最新页替换，非库模式、缺失、错误态或切换登录/登记时清理），`BotManagedSkills` 顶部渲染「电脑同步健康提醒」只读卡片汇总正常/需关注电脑（含未启动控制/待接管/待核实/冲突数、中文暂停原因与统一末 6 位主机标识，引导前往电脑 DSH `/cetus-skill-sync` 或 Gateway 管理台，不提供开关与合并器）。另修复两处既有单测陈旧夹具（`bot-reply-group.test.mjs:105` 收窄至 `const gatewayPresence =`、`platform-business-store.test.mjs:513` 补齐 `truncatedBy: "source"`）。未构建 APK 或真机验收。
+
 - 优化 CET-065（会话附件图片缩略图与按类型图标卡片，App 单端收敛）：
   - 扩展 [file-icon-kind.ts](src/ui/codex/file-icon-kind.ts) 与 [FileTypeBadge.tsx](src/ui/codex/FileTypeBadge.tsx)：在既有 9 类图标基础上新增 `doc`（Word）、`ppt`（PPT）、`audio`（音频）、`video`（视频）四类，并新增 `classifyAttachmentIcon()` 支持扩展名 → MIME → `kind` 三级回退；草稿区 [AttachmentDock.tsx](src/ui/codex/AttachmentDock.tsx) 的非图片附件同步复用 `FileTypeBadge`。
   - 新增纯展示共享组件 [MessageAttachments.tsx](src/ui/codex/MessageAttachments.tsx) 与纯 TS 缓存/限流队列 [image-thumbnail-cache.ts](src/attachments/image-thumbnail-cache.ts)：统一在 DSH 工作台 [ChatRows.tsx](src/ui/codex/ChatRows.tsx) `UserBubble` 与 Bot 私聊 [ChatBubbles.tsx](src/ui/codex/ChatBubbles.tsx) `ChatBubbleRow`（含 V2 开关与 `[Attachment: ...]` 历史文本解析）的用户正文气泡**上方**右对齐渲染附件。支持单图自适应缩略图、多图 2 列圆角网格、加载中占位与失败回退到 `FileTypeBadge` 重试卡片，非图片附件显示专属图标卡片与清晰元信息层级，仅在真正可预览时显示“点击预览”。
