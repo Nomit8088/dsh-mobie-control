@@ -102,7 +102,7 @@ test("T19 actual chat action only navigates to settings and rechecks account and
   const env = { exports: {}, appForeground: true, ownerScope: 7, request, guide: { request, label: "为此 Bot 启用" },
     canManageConnector, botStore: { getSnapshot: () => snapshot, spaces: { threadSpace: () => null }, isCurrentCliConnection: () => true },
     Keyboard: { dismiss() {} }, setChatConnector: route => routes.push(route.initialConnectorId) };
-  runInNewContext(compile(`${section("const connectionGuide =", "const botStatus =")} exports.action = connectionGuide;`), env);
+  runInNewContext(compile(`${section("const connectionGuide =", "const gatewayPresence =")} exports.action = connectionGuide;`), env);
   const f = fixture();
   Object.assign(f.env, { connectionGuide: env.exports.action, request });
   const action = all(f.render("暂时无法读取"), "Sources")[0].props.guide;

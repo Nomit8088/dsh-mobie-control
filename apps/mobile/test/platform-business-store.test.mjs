@@ -510,7 +510,7 @@ test("subscribed cache follows accepted durable messages and excludes transient 
   push({ ...envelope, t: "event", seq: 2, event: answer, truncated: true });
   assert.deepEqual(history(), { savedAt: f.now, partial: true, messages: [
     { role: "user", text: "First prompt", time: f.now },
-    { role: "assistant", text: "Committed answer", time: f.now + 1, truncated: true },
+    { role: "assistant", text: "Committed answer", time: f.now + 1, truncated: true, truncatedBy: "source" },
   ] });
   push({ ...envelope, t: "event", seq: 99, event: { ...answer, seq: 99, data: { content: "Gap text" } } });
   assert.equal(history().messages.length, 2);
