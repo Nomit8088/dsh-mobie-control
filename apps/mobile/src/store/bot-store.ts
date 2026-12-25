@@ -207,6 +207,12 @@ import type {
   PlatformAccountFailure,
   PlatformAccountResult,
 } from "../agent/platform-account.ts";
+import {
+  IDLE_THUMBNAIL_STATE,
+  VolatileImageThumbnailCache,
+  type ImageThumbnailEntry,
+  type ThumbnailState,
+} from "../attachments/image-thumbnail-cache.ts";
 import { encodeBase64 } from "../preview/model.ts";
 import type { DeviceCrypto } from "../contracts/crypto.ts";
 import type { PlatformSessionRecord } from "../contracts/platform-session.ts";
@@ -1106,6 +1112,7 @@ export class BotStore {
   private readonly turnProgress = new Map<string, BotTurnProgress>();
   private readonly threadClears = new Map<string, { requests: Set<string> }>();
   private readonly deliverableCache = new Map<string, BotLoadedDeliverable>();
+  private readonly sentAttachmentThumbnails = new VolatileImageThumbnailCache({ maxEntries: 10, maxBytes: 8 * 1024 * 1024 });
   private readonly threadStates = new Map<
     string,
     {
@@ -1505,8 +1512,11 @@ export class BotStore {
     if (!active || !this.activeCacheScope()) return;
     const retired = this.options.cache.reconcileThreadSpaces(active.nodeId, active.botId, items);
     for (const threadId of retired) this.threadStates.delete(threadId);
+    const revisions = new Map(items.map(item => [item.spaceId, item.revision]));
+    if (retired.length || previous.some(item => revisions.get(item.spaceId) !== item.revision)) {
+      this.sentAttachmentThumbnails.clear();
+    }
     if (supportsBotPrivateRecords(active.context)) {
-      const revisions = new Map(items.map(item => [item.spaceId, item.revision]));
       if (retired.length || previous.some(item => revisions.get(item.spaceId) !== item.revision)) this.dropPrivateRecords();
       void this.refreshPrivateRecords();
     }
@@ -1515,6 +1525,7 @@ export class BotStore {
   /** P7: a scope-level denial retires the offline cache of the current topic and of every space-scoped topic. */
   private retireCachedSpaceThreads(): void {
     this.dropPrivateRecords();
+    this.sentAttachmentThumbnails.clear();
     const active = this.snapshot.active;
     const conn = this.connection;
     if (!active) return;
@@ -1805,6 +1816,8 @@ export class BotStore {
     this.resetPersonalAuthorization();
     this.teardownConnection("session-invalidated");
     this.threadStates.clear();
+    this.deliverableCache.clear();
+    this.sentAttachmentThumbnails.clear();
     this.options.publicTransport.closeAll?.();
     // Bootstrap has already loaded the cache for this login. Set the target owner directly.
     this.options.cache.setSession(session);
@@ -2239,6 +2252,7 @@ export class BotStore {
     this.cachedTaskScope = null;
     this.resetTurnProgress();
     this.deliverableCache.clear();
+    this.sentAttachmentThumbnails.clear();
     this.threadStates.clear();
 
     const cachedThreads = this.options.cache.getActiveThreads(nodeId, botId);
@@ -2322,6 +2336,7 @@ export class BotStore {
     this.teardownConnection("user-closed");
     this.cachedTaskScope = null;
     this.computerActiveTurnId = null;
+    this.sentAttachmentThumbnails.clear();
     this.threadStates.clear();
     if (this.snapshot.active !== null) {
       this.publish({ ...this.snapshot, active: null });
@@ -2947,6 +2962,7 @@ export class BotStore {
     this.spaces.reset();
     this.knowledge.reset();
     this.deliverableCache.clear();
+    this.sentAttachmentThumbnails.clear();
     this.threadStates.clear();
     this.resetTurnProgress();
     this.computerActiveTurnId = null;
@@ -4499,6 +4515,7 @@ export class BotStore {
     if (threadId === (active.activeThreadId ?? conn.context.threadId)) {
       this.dropPrivateRecords();
       this.deliverableCache.clear();
+      this.sentAttachmentThumbnails.clear();
       const nextPreviews = { ...(this.snapshot.recentPreviews ?? {}) };
       if (threadId === conn.context.threadId && delete nextPreviews[botPrefKey(active.nodeId, active.botId)]) {
         this.publish({ ...this.snapshot, recentPreviews: nextPreviews });
@@ -7567,6 +7584,7 @@ export class BotStore {
       if (isTargetCurrentlyActive) {
         // Revoke the old binding before updateActive rebinds this same thread and socket.
         this.dropPrivateRecords();
+        this.sentAttachmentThumbnails.clear();
         this.coord.clear();
         this.bumpAllTaskEpochs();
       }
@@ -7639,6 +7657,7 @@ export class BotStore {
       this.threadStates.delete(threadId);
       const wasActive = this.snapshot.active?.activeThreadId === threadId;
       if (wasActive) {
+        this.sentAttachmentThumbnails.clear();
         this.bumpAllTaskEpochs();
       }
       this.updateActive(a => ({
@@ -8168,10 +8187,59 @@ export class BotStore {
 
   // ----- Chunked Attachment Upload (`bot/attachment/*`) -------------------
 
+  private attachmentThumbnailScope(conn?: BotConnectionHandle | null): string | null {
+    const owner = this.owner;
+    const reg = this.registration;
+    const active = this.snapshot.active;
+    const ctx = conn?.context ?? active?.context;
+    if (!owner || !reg || !active || !ctx) return null;
+    const threadId = active.activeThreadId ?? ctx.threadId;
+    const route = this.spaces.getSnapshot().threadRoutes[threadId];
+    const spaceRevision = route
+      ? (this.spaces.getSnapshot().items.find(item => item.spaceId === route.spaceId)?.revision ?? 0)
+      : 0;
+    return JSON.stringify([
+      owner.platformId,
+      owner.platformOrigin,
+      owner.accountId,
+      owner.loginSessionId,
+      owner.deviceId,
+      owner.deviceKeyFingerprint,
+      reg.registrationId,
+      reg.epoch,
+      active.nodeId,
+      active.botId,
+      ctx.authEpoch.account,
+      ctx.authEpoch.node,
+      ctx.authEpoch.registration,
+      ctx.authEpoch.botGrant,
+      threadId,
+      route?.spaceId ?? null,
+      spaceRevision,
+    ]);
+  }
+
+  subscribeAttachmentThumbnails = (listener: () => void): (() => void) =>
+    this.sentAttachmentThumbnails.subscribe(listener);
+
+  readCachedAttachmentThumbnail(attachmentId: string): ImageThumbnailEntry | null {
+    if (!attachmentId) return null;
+    const scopeKey = this.attachmentThumbnailScope(this.connection);
+    if (!scopeKey) return null;
+    return this.sentAttachmentThumbnails.get(scopeKey, attachmentId);
+  }
+
+  getAttachmentThumbnailState(attachmentId: string): ThumbnailState {
+    const entry = this.readCachedAttachmentThumbnail(attachmentId);
+    return entry ? entry.readyState : IDLE_THUMBNAIL_STATE;
+  }
+
   async uploadAttachment(input: {
     readonly fileName: string;
     readonly mimeType: string;
     readonly bytes: Uint8Array;
+    readonly width?: number | undefined;
+    readonly height?: number | undefined;
     readonly signal?: AbortSignal;
     readonly onProgress?: (sentBytes: number, totalBytes: number) => void;
   }): Promise<BotAttachmentRef> {
@@ -8229,6 +8297,17 @@ export class BotStore {
         { uploadId, sha256: digest },
         { signal: input.signal },
       )) as { attachment: BotAttachmentRef };
+      if (conn === this.connection && isBotChatImageMimeType(committed.attachment.mimeType)) {
+        const scopeKey = this.attachmentThumbnailScope(conn);
+        if (scopeKey) {
+          this.sentAttachmentThumbnails.set(scopeKey, committed.attachment.attachmentId, {
+            mediaType: committed.attachment.mimeType,
+            bytes: input.bytes,
+            width: input.width,
+            height: input.height,
+          });
+        }
+      }
       return committed.attachment;
     } catch (error) {
       if (conn.isOpen()) {
@@ -8565,7 +8644,10 @@ export class BotStore {
     const conn = this.connection;
     this.connection = null;
     this.turnReplay = null;
-    if (reason !== "redial") this.resetTurnProgress();
+    if (reason !== "redial") {
+      this.resetTurnProgress();
+      this.sentAttachmentThumbnails.clear();
+    }
     this.deliverableCache.clear();
     if (conn) {
       try { conn.close(1000, reason); } catch { /* ignore */ }

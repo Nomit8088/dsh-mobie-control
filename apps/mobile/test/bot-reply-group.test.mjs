@@ -168,7 +168,7 @@ test("真实预览回调丢弃被替换、关闭及换话题后的结果，保�
       readDeliverable: (id, signal) => new Promise(resolve => requests.push({id, signal, resolve}))},
     resolveDeliverablePreview: file => ({textPreview: {name:file.fileName,text:file.fileName}}), AbortController,
     saveBytesToPhone: async (...args) => { saves.push(args); return false; }, Share: {share: async v => shared.push(v)},
-    previewState: {}, savingDeliverable:false, setSavingDeliverable() {}, setDeliverablesSheetOpen() {},
+    previewState: {}, savingDeliverable:false, setSavingDeliverable() {}, setDeliverablesSheetOpen() {}, setAttachmentPreview() {},
     setPreviewState: state => { env.previewState = state; }, setPreviewNotice: n => notices.push(n) };
   runInNewContext(compile(`${section("const closeDeliverable =", "// P4-D task deliverable snapshots")}
     exports.actions = [handleOpenDeliverable, closeDeliverable, handleSaveDeliverable, handleShareDeliverable];`), env);
@@ -212,6 +212,7 @@ function fixture(dev = true, scale = 1, scheme = "light") {
   const modules = { react, "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" }, "react-native": native,
     "./tokens.ts": tokens, "./Primitives.tsx": { text }, "./ChatRows.tsx": { MessageTime: "Time", BubbleAction: "Action" },
     "./ParagraphActions.tsx": { ParagraphActions: "ParagraphActions" },
+    "./MessageAttachments.tsx": { MessageAttachmentGroup: "MessageAttachmentGroup" },
     "./ChatEffects.tsx": { ChatReveal: "Reveal" }, "../../chat/group-mentions.ts": mentions,
     "./markdown.ts": { ...markdown, parseMarkdown(value) { parsed.push(value); return markdown.parseMarkdown(value); } },
     "../../chat/bot-reply-plan.ts": { planReply(input) { plans.push(input); return planReply(input); } } };
@@ -225,6 +226,7 @@ function fixture(dev = true, scale = 1, scheme = "light") {
     messageRunEdges: () => ({ first: true, last: true }), botRunRoles: [], edge: {}, turnFocus: {}, recoveryMessageId: null,
     actionsEnabled: false, threadSuggestion: null, computerRecordByMessageId: new Map(), dshAuthorized: false, dshHosts: new Set(), offlineReadOnly: false, isConnected: true,
     request: null, connectionGuide: undefined, quoteText: undefined, ParagraphActions: "ParagraphActions",
+    botAttachmentThumbnailReader: undefined, canPreviewSentAttachment: undefined, handleOpenSentAttachment: undefined,
     BotReplySources: "Sources", BotMemoryCapsule: "Memory", supportsMemory: true, revoked: false, handleCopyText() {},
     pluginClipboard: { copy: async value => { copied.push(value); } }, showToast: (...args) => notices.push(args),
     fonts: tokens.useCodexFonts(), colors: tokens.useCodexColors(), BotToolCallGroup: "Tools", streamingHasComputerActivity: false,

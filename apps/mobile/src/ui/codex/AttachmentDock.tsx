@@ -1,7 +1,8 @@
 import { Image, ScrollView, Text, View } from "react-native";
 import type { AttachmentUploadState, DraftAttachment } from "../../attachments/types.ts";
 import { ComposerIconButton } from "./Composer.tsx";
-import { CloseIcon, FileIcon, GalleryIcon, RefreshIcon } from "./icons.tsx";
+import { FileTypeBadge } from "./FileTypeBadge.tsx";
+import { CloseIcon, GalleryIcon, RefreshIcon } from "./icons.tsx";
 import { text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
@@ -26,7 +27,7 @@ export function AttachmentDock({ drafts, uploads, disabled, onRemove, onRetry }:
         paddingLeft: metrics.space.sm, borderRadius: metrics.radius.card, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.bgElevated }}>
         {draft.kind === "image" ? draft.uri ? <Image source={{ uri: draft.uri }} resizeMode="cover"
           style={{ width: 32, height: 32, borderRadius: 6, backgroundColor: colors.bgRow }} /> :
-          <GalleryIcon color={colors.textSecondary} /> : <FileIcon color={colors.textSecondary} />}
+          <GalleryIcon color={colors.textSecondary} /> : <FileTypeBadge name={draft.name} mimeType={draft.mediaType} size={32} />}
         <View style={{ maxWidth: 136, minWidth: 60 }}>
           <Text style={text(fonts.small, { color: colors.text })} numberOfLines={1}>{draft.name}</Text>
           <Text style={text(fonts.tiny, { color: failed ? colors.danger : colors.textSecondary })}>{label}</Text>

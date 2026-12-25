@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+- 优化 CET-065（会话附件图片缩略图与按类型图标卡片，App 单端收敛）：
+  - 扩展 [file-icon-kind.ts](src/ui/codex/file-icon-kind.ts) 与 [FileTypeBadge.tsx](src/ui/codex/FileTypeBadge.tsx)：在既有 9 类图标基础上新增 `doc`（Word）、`ppt`（PPT）、`audio`（音频）、`video`（视频）四类，并新增 `classifyAttachmentIcon()` 支持扩展名 → MIME → `kind` 三级回退；草稿区 [AttachmentDock.tsx](src/ui/codex/AttachmentDock.tsx) 的非图片附件同步复用 `FileTypeBadge`。
+  - 新增纯展示共享组件 [MessageAttachments.tsx](src/ui/codex/MessageAttachments.tsx) 与纯 TS 缓存/限流队列 [image-thumbnail-cache.ts](src/attachments/image-thumbnail-cache.ts)：统一在 DSH 工作台 [ChatRows.tsx](src/ui/codex/ChatRows.tsx) `UserBubble` 与 Bot 私聊 [ChatBubbles.tsx](src/ui/codex/ChatBubbles.tsx) `ChatBubbleRow`（含 V2 开关与 `[Attachment: ...]` 历史文本解析）的用户正文气泡**上方**右对齐渲染附件。支持单图自适应缩略图、多图 2 列圆角网格、加载中占位与失败回退到 `FileTypeBadge` 重试卡片，非图片附件显示专属图标卡片与清晰元信息层级，仅在真正可预览时显示“点击预览”。
+  - DSH 工作台实时会话通过 `ThumbnailLoadQueue`（并发上限 2，匹配 Bridge `session/attachment` 限制，驱逐时同步清理状态并支持 StrictMode 重挂载）懒加载缩略图并复用既有 `sessionAttachmentCache`；不支持缩略图的格式或超 8 MiB 图片直接回退为可点击预览的图标卡片。Bot 私聊在当次会话上传提交后将安全栅格图片字节存入有界易失内存缓存（上限 10 张 / 8 MiB 原字节，data URI 另占约 1.33× 字符串内存；按平台、账号、登录、设备密钥指纹、登记代次、Bot 授权代次与话题/空间修订隔离；关闭会话、换号、撤权、清/删话题、空间变更/退役及非 redial 断连即清理），当次会话内支持缩略图与点击预览/保存（保存校验原会话/条目归属并规范化扩展名）；缓存驱逐后诚实隐藏“点击预览”；Bot 重进历史与离线缓存、DSH 离线缓存不改后端协议与缓存策略，按实际能力降级为图标卡片。新增/更新回归测试 `apps/mobile/test/message-attachments.test.mjs`、`apps/mobile/test/bot-chat-bubbles.test.mjs`、`apps/mobile/test/ui.codex-visual-polish.test.mjs`。
+
 - 修复 CET-066（历史任务卡片落位、实时状态同步与受控终态回执联动）：
   - 新增纯逻辑锚定辅助 [bot-task-anchors.ts](src/chat/bot-task-anchors.ts)：`BotChatScreen` 联合 `replyTurnId`（实时终帧 + 历史 `BotHistoryItem.turnId`）与当前话题 `privateOperations`（`sourceKind === "assistant"`）将任务卡稳定锚定在该轮最后一条非回执助手回复之后，仅在尚无助手回复时回退 `user:<turnId>`，避免历史重进时卡片夹在用户气泡与 Bot 回复之间或随跟进回执消息跳动。
   - `BotStore` 在 `mergeHistoryItems` 中接收服务端权威 `turnId` 与 `dispatchReceipt` 并协商可选能力 `bot/v1/dispatch-receipts`；`PrivateDispatchController` 新增 `onTaskUpdated`（在状态 emit 后且仅当版本推进或 `receiptMessageId` 新增/变化时触发），`BotStore` 以合并队列与有界重试（最多 3 次）静默增量拉取历史（`refreshRecoveryHistory` 被并发改动跳过时诚实返回 `false`，不强回底、不抢焦点、不复活旧建议）；`BotChatScreen` 为 `dispatchReceipt` 卡片补充 Space 归属守卫，`resolveTaskAnchors` 在缺少 `threadId` 时失败关闭。前台兜底轮询同步覆盖 `needs_user`，`bot/private/changed(kind:"task")` 触发静默 `inspectTask`。新增回归测试 `apps/mobile/test/cet066-task-anchors.test.mjs`。

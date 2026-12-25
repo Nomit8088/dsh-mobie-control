@@ -59,6 +59,7 @@ import {
 import { getNativeModule } from "../../modules/dsh-mobile-native/index.ts";
 import type { PlatformOverlayState } from "../agent/platform-overlay.ts";
 import { pickFromFiles, pickFromLibrary, readAttachmentBytes } from "../attachments/picker.ts";
+import type { ImageThumbnailEntry, ThumbnailSourceReader } from "../attachments/image-thumbnail-cache.ts";
 import type { AttachmentLimits, AttachmentUploadState, DraftAttachment } from "../attachments/types.ts";
 import {
   getNativeBotComputerSupport,
@@ -151,6 +152,7 @@ import {
 } from "../ui/codex/bot-ui-helpers.ts";
 import { ChatTurnScrubber } from "../ui/codex/ChatTurnScrubber.tsx";
 import { BUBBLE_AVATAR_SIZE, BUBBLE_INDENT, ChatBubbleRow, PeerBubbleFrame } from "../ui/codex/ChatBubbles.tsx";
+import type { MessageAttachmentItem } from "../ui/codex/MessageAttachments.tsx";
 import { messageRunEdges, type MessageRunRole } from "../chat/message-runs.ts";
 import { CodexComposer } from "../ui/codex/Composer.tsx";
 import { CodexSwitch } from "../ui/codex/Controls.tsx";
@@ -180,6 +182,7 @@ import { botThreadCapsuleView, botThreadSuggestionTarget, type BotThreadSuggesti
 import { PersonaOnboardingRow } from "../ui/codex/PersonaOnboardingRow.tsx";
 import { ActionButton, Card, Hint, text } from "../ui/codex/Primitives.tsx";
 import { formatByteSize } from "../ui/codex/session-progress.ts";
+import { imageFilenameWithExt } from "../ui/codex/session-permissions.ts";
 import { botModelName, botModelOption, botModelSelection } from "../ui/codex/bot-model-name.ts";
 import { SessionModelPicker, modelEffortLabel } from "../ui/codex/SessionModelPicker.tsx";
 import { CodexSheet, SheetRow } from "../ui/codex/Sheet.tsx";
@@ -450,6 +453,13 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
   const previewRequest = useRef<AbortController | null>(null);
   const [savingDeliverable, setSavingDeliverable] = useState(false);
   const [previewNotice, setPreviewNotice] = useState<string | undefined>(undefined);
+  const [attachmentPreview, setAttachmentPreview] = useState<{
+    visible: boolean;
+    name: string;
+    entry: ImageThumbnailEntry | null;
+    notice?: string | undefined;
+    saving?: boolean;
+  }>({ visible: false, name: "", entry: null });
   const [previewState, setPreviewState] = useState<{
     request?: AbortController;
     visible: boolean;
@@ -1368,7 +1378,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
           if (!live()) break;
           if (current?.context !== initial.context || current.connectionState !== "connected") throw new Error("连接已变更，请重试");
           const ref = await botStore.uploadAttachment({
-            fileName: item.name, mimeType, bytes, signal: operation.signal,
+            fileName: item.name, mimeType, bytes, width: item.width, height: item.height, signal: operation.signal,
             onProgress: (sent, total) => setFile(localId, { upload: { localId, status: "uploading", progress: sent / total } }),
           });
           setFile(localId, { ref, draft: { ...item, attachmentId: ref.attachmentId }, upload: { localId, status: "uploaded", progress: 1 } });
@@ -1424,6 +1434,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
     setPreviewNotice(undefined);
     setSavingDeliverable(false);
     setPreviewState({ visible: false, summary: null, loading: false, loaded: null, file: null, textPreview: null, error: null });
+    setAttachmentPreview({ visible: false, name: "", entry: null });
   }, []);
   useLayoutEffect(() => {
     closeDeliverable();
@@ -1538,6 +1549,49 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
     fromLocalCopy: boolean;
   }>({ visible: false, snapshotId: null, loading: false, loaded: null, file: null, textPreview: null, error: null, notice: undefined, fromLocalCopy: false });
   const [savingTaskFile, setSavingTaskFile] = useState(false);
+
+  const botAttachmentThumbnailReader = useMemo<ThumbnailSourceReader | undefined>(() => {
+    if (!botStore) return undefined;
+    return {
+      canFetch: false,
+      get: (attachmentId: string) => botStore.getAttachmentThumbnailState(attachmentId),
+      subscribe: botStore.subscribeAttachmentThumbnails,
+      request: () => {},
+      retry: () => {},
+    };
+  }, [botStore]);
+  const handleOpenSentAttachment = useCallback((item: MessageAttachmentItem) => {
+    if (!botStore || !item.attachmentId) return;
+    const entry = botStore.readCachedAttachmentThumbnail(item.attachmentId);
+    if (!entry) return;
+    setAttachmentPreview({
+      visible: true,
+      name: imageFilenameWithExt(item.name || "image", entry.mediaType),
+      entry,
+    });
+  }, [botStore]);
+  const handleSaveSentAttachment = useCallback(() => {
+    const entry = attachmentPreview.entry;
+    if (!entry?.bytes || attachmentPreview.saving || !canReadFile()) return;
+    const fileName = imageFilenameWithExt(attachmentPreview.name || "image", entry.mediaType);
+    const guard = () => canReadFile() && botStore?.readCachedAttachmentThumbnail(entry.attachmentId) === entry;
+    setAttachmentPreview(prev => (prev.entry === entry ? { ...prev, saving: true, notice: undefined } : prev));
+    void saveBytesToPhone(fileName, entry.bytes, entry.mediaType, guard)
+      .then(
+        saved => {
+          if (guard() && saved) {
+            setAttachmentPreview(prev => (prev.entry === entry ? { ...prev, saving: false, notice: "已保存图片到选择的文件夹" } : prev));
+          } else if (mounted.current) {
+            setAttachmentPreview(prev => (prev.entry === entry ? { ...prev, saving: false } : prev));
+          }
+        },
+        () => {
+          if (mounted.current) {
+            setAttachmentPreview(prev => (prev.entry === entry ? { ...prev, saving: false, notice: "未保存图片，请重试" } : prev));
+          }
+        },
+      );
+  }, [attachmentPreview.entry, attachmentPreview.name, attachmentPreview.saving, botStore, canReadFile]);
 
   const loadTaskFile = useCallback(async (snapshotId: string): Promise<BotLoadedDeliverable | null> => {
     if (!botStore) return null;
@@ -2367,16 +2421,21 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
           <ChatBubbleRow privateChat role={msg.role} content={msg.text} time={msg.createdAt} truncated={msg.truncated}
             privateWidth={replyScope ? (windowWidth <= 370 ? "87%" : "82%") : undefined}
             onSelectionChange={replyScope ? setSelectionOpen : undefined}
-            files={replyScope && msg.attachments?.length ? msg.attachments.map(file => (
-              <View key={file.attachmentId} style={{ flexDirection: "row", alignItems: "center", gap: 6, opacity: 0.92 }}>
-                {isBotChatImageMimeType(file.mimeType)
-                  ? <GalleryIcon size={14} color={colors.bubbleSelfInk} />
-                  : <FileIcon size={14} color={colors.bubbleSelfInk} />}
-                <Text numberOfLines={1} style={text(fonts.small, { color: colors.bubbleSelfInk, weight: "600", flexShrink: 1 })}>
-                  {isBotChatImageMimeType(file.mimeType) ? `图片 · ${file.fileName}` : file.fileName} · {formatByteSize(file.bytes)}
-                </Text>
-              </View>
-            )) : undefined}
+            attachments={msg.attachments?.length ? msg.attachments.map(file => {
+              const isImage = isBotChatImageMimeType(file.mimeType);
+              return {
+                key: file.attachmentId,
+                kind: isImage ? "image" : "file",
+                name: file.fileName,
+                attachmentId: file.attachmentId,
+                mimeType: file.mimeType,
+                bytes: file.bytes,
+                // MessageAttachmentGroup checks the read-only RAM reader reactively and hides preview hint when evicted.
+                canPreview: isImage,
+              };
+            }) : undefined}
+            attachmentThumbnailReader={botAttachmentThumbnailReader}
+            onPressAttachment={handleOpenSentAttachment}
             onQuote={quoteText && ((value, start) => quoteText(msg.role, value, msg.truncated, msg.messageId, start))}
             avatar={bubbleAvatar} runEdges={messageRunEdges(botRunRoles, index, true)}
             linksEnabled={isConnected && !offlineReadOnly} onCopyText={handleCopyText} />
@@ -3538,6 +3597,33 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
           ))}
         </ScrollView>
       </CodexSheet>
+
+      {/* Volatile in-memory preview for images sent in the current Bot session */}
+      <DeliverablePreviewModal
+        visible={attachmentPreview.visible}
+        title={attachmentPreview.name || "图片预览"}
+        subtitle={attachmentPreview.entry
+          ? [
+              attachmentPreview.entry.width && attachmentPreview.entry.height
+                ? `${attachmentPreview.entry.width}×${attachmentPreview.entry.height}`
+                : "",
+              formatByteSize(attachmentPreview.entry.byteLength),
+            ].filter(Boolean).join(" · ")
+          : undefined}
+        file={attachmentPreview.entry?.bytes ? {
+          mode: "image",
+          name: imageFilenameWithExt(attachmentPreview.name || "image", attachmentPreview.entry.mediaType),
+          bytes: attachmentPreview.entry.bytes,
+          byteLength: attachmentPreview.entry.byteLength,
+        } : null}
+        busy={attachmentPreview.saving}
+        notice={attachmentPreview.notice}
+        onSave={attachmentPreview.entry?.bytes ? {
+          label: attachmentPreview.saving ? "正在保存…" : "保存到手机",
+          onPress: handleSaveSentAttachment,
+        } : undefined}
+        onClose={() => setAttachmentPreview({ visible: false, name: "", entry: null })}
+      />
 
       {/* Deliverable Preview Modal with Save & Share wired (D4) */}
       <DeliverablePreviewModal

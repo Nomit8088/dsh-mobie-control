@@ -350,7 +350,8 @@ export class PrivateDrafts {
           const bytes = await this.io.read(draft);
           if (controller.signal.aborted) continue;
           if (!live()) break;
-          const ref = await store.uploadAttachment({ fileName: draft.name, mimeType, bytes, signal: controller.signal,
+          const ref = await store.uploadAttachment({ fileName: draft.name, mimeType, bytes,
+            width: draft.width, height: draft.height, signal: controller.signal,
             onProgress: (sent, total) => { if (total > 0) progress(sent / total); } });
           update({ draft: { ...draft, attachmentId: ref.attachmentId }, ref, upload: { localId, status: "uploaded", progress: 1 } });
         } catch {

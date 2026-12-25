@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { Text, View, type StyleProp, type ViewStyle } from "react-native";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
-import { classifyFileIcon, classifyToolKind, type FileIconKind } from "./file-icon-kind.ts";
+import { classifyAttachmentIcon, classifyFileIcon, classifyToolKind, type FileIconKind } from "./file-icon-kind.ts";
 import {
   FileIcon,
   GalleryIcon,
@@ -82,45 +82,50 @@ const FILE_COLORS: Record<FileIconKind, { doc: string; ear: string; tone: CardIc
   html: { doc: "#2563EB", ear: "#93C5FD", tone: "blue" },
   code: { doc: "#3B82F6", ear: "#BFDBFE", tone: "blue" },
   sheet: { doc: "#16A34A", ear: "#86EFAC", tone: "green" },
+  doc: { doc: "#1D4ED8", ear: "#93C5FD", tone: "blue" },
+  ppt: { doc: "#EA580C", ear: "#FDBA74", tone: "amber" },
   pdf: { doc: "#DC2626", ear: "#FCA5A5", tone: "red" },
   image: { doc: "#0891B2", ear: "#A5F3FC", tone: "cyan" },
+  audio: { doc: "#7C3AED", ear: "#DDD6FE", tone: "purple" },
+  video: { doc: "#E11D48", ear: "#FDA4AF", tone: "red" },
   archive: { doc: "#D97706", ear: "#FDE68A", tone: "amber" },
-  log: { doc: "#9CA3AF", ear: "#D4D4D8", tone: "neutral" },
+  log: { doc: "#6B7280", ear: "#D4D4D8", tone: "neutral" },
   file: { doc: "#9CA3AF", ear: "#D4D4D8", tone: "neutral" },
+};
+
+const EXPLICIT_KIND_BADGES: Record<FileIconKind, string> = {
+  code: "</>",
+  markdown: "MD",
+  pdf: "PDF",
+  sheet: "XLS",
+  doc: "DOC",
+  ppt: "PPT",
+  image: "IMG",
+  audio: "AUD",
+  video: "VID",
+  html: "HTML",
+  archive: "ZIP",
+  log: "",
+  file: "",
 };
 
 export function FileTypeBadge({
   name,
   ext,
+  mimeType,
   kind: explicitKind,
   size = 38,
 }: {
   name: string;
   ext?: string | undefined;
+  mimeType?: string | undefined;
   kind?: FileIconKind | undefined;
   size?: number;
 }) {
   const { resolvedScheme } = useTheme();
-  const classified = classifyFileIcon(name, ext);
+  const classified = mimeType ? classifyAttachmentIcon({ name, ext, mimeType }) : classifyFileIcon(name, ext);
   const kind = explicitKind ?? classified.kind;
-  const badge =
-    explicitKind === "code"
-      ? "</>"
-      : explicitKind === "markdown"
-        ? "MD"
-        : explicitKind === "pdf"
-          ? "PDF"
-          : explicitKind === "sheet"
-            ? "XLS"
-            : explicitKind === "image"
-              ? "IMG"
-              : explicitKind === "html"
-                ? "HTML"
-                : explicitKind === "archive"
-                  ? "ZIP"
-                  : explicitKind === "log" || explicitKind === "file"
-                    ? ""
-                    : classified.badge;
+  const badge = explicitKind ? EXPLICIT_KIND_BADGES[explicitKind] : classified.badge;
 
   const palette = FILE_COLORS[kind];
   const docWidth = Math.round(size * 0.5);
@@ -160,6 +165,26 @@ export function FileTypeBadge({
           <GlobeIcon size={Math.max(10, Math.round(docWidth * 0.56))} color="#FFFFFF" />
         ) : kind === "image" ? (
           <GalleryIcon size={Math.max(10, Math.round(docWidth * 0.54))} color="#FFFFFF" />
+        ) : kind === "audio" ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 1.5 }}>
+            <View style={{ width: 2, height: Math.max(4, Math.round(docHeight * 0.24)), borderRadius: 1, backgroundColor: "#FFFFFF" }} />
+            <View style={{ width: 2, height: Math.max(7, Math.round(docHeight * 0.42)), borderRadius: 1, backgroundColor: "#FFFFFF" }} />
+            <View style={{ width: 2, height: Math.max(5, Math.round(docHeight * 0.3)), borderRadius: 1, backgroundColor: "#FFFFFF" }} />
+          </View>
+        ) : kind === "video" ? (
+          <View
+            style={{
+              width: 0,
+              height: 0,
+              marginLeft: 2,
+              borderTopWidth: Math.max(3.5, Math.round(docWidth * 0.2)),
+              borderBottomWidth: Math.max(3.5, Math.round(docWidth * 0.2)),
+              borderLeftWidth: Math.max(5.5, Math.round(docWidth * 0.32)),
+              borderTopColor: "transparent",
+              borderBottomColor: "transparent",
+              borderLeftColor: "#FFFFFF",
+            }}
+          />
         ) : kind === "sheet" ? (
           <View style={{ width: docWidth * 0.56, gap: 2 }}>
             <View style={{ flexDirection: "row", gap: 2 }}>

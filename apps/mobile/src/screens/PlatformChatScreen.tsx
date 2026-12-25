@@ -8,6 +8,7 @@ import { Alert, Animated, AppState, Easing, FlatList, Keyboard, Pressable, Share
 
 import { getNativeModule } from "../../modules/dsh-mobile-native/index.ts";
 import { DEFAULT_ATTACHMENT_LIMITS } from "../attachments/limits.ts";
+import { ThumbnailLoadQueue } from "../attachments/image-thumbnail-cache.ts";
 import { evaluateComposerTextChange } from "../attachments/long-text.ts";
 import { createScreenshotAttachment, createTextAttachment, pickFromCamera, pickFromFiles, pickFromLibrary, readAttachmentBytes } from "../attachments/picker.ts";
 import { buildSendContent, hasSendableContent, type AttachmentUploadState, type DraftAttachment } from "../attachments/types.ts";
@@ -928,6 +929,29 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     setImagePreview(null);
     setImagePreviewNotice("");
   };
+  const canReadSessionAttachment = state.caps.includes(CAP_SESSION_ATTACHMENT);
+  const imageThumbnailReader = useMemo(() => {
+    if (!owner || !canReadSessionAttachment) return undefined;
+    const scopeKey = JSON.stringify([owner.accountId, owner.hostId, owner.bindingId, owner.connectionGeneration, sessionId]);
+    return new ThumbnailLoadQueue({
+      scopeKey,
+      maxConcurrency: 2,
+      loader: async (attachmentId, signal) => {
+        const loaded = await business.readSessionAttachment(attachmentId, signal);
+        return {
+          mediaType: loaded.mediaType,
+          bytes: loaded.bytes,
+          width: loaded.width,
+          height: loaded.height,
+        };
+      },
+    });
+  }, [business, owner, sessionId, canReadSessionAttachment]);
+  useEffect(() => {
+    if (!imageThumbnailReader) return;
+    imageThumbnailReader.mount();
+    return () => imageThumbnailReader.dispose();
+  }, [imageThumbnailReader]);
   const openImageAttachment = (attachment: ChatAttachmentView) => {
     if (!current() || !state.caps.includes(CAP_SESSION_ATTACHMENT) || !attachment.attachmentId) return;
     imagePreviewAbort.current?.abort();
@@ -1975,7 +1999,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
             openSheet("fork");
           } : undefined}
           {...(state.caps.includes("file") ? { onOpenDeliverable: selectFile } : {})}
-          {...(state.caps.includes(CAP_SESSION_ATTACHMENT) ? { onOpenImageAttachment: openImageAttachment } : {})} /></ChatReveal>
+          {...(state.caps.includes(CAP_SESSION_ATTACHMENT) ? { onOpenImageAttachment: openImageAttachment, imageThumbnailReader } : {})} /></ChatReveal>
           {focus.key === `turn:${item.key}` && <CardFocus pulse={focus.pulse} />}</View>} />
       </ChatZoom>
         {settings.showSessionTurnScrubber && (
