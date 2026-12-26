@@ -70,6 +70,8 @@ flowchart LR
     Platform -->|回环 HTTP| Gateway["Gateway · Node.js / SQLite"]
     Bridge["DSH Bridge"] -->|登记与策略同步| Platform
     Bot["Bot Runtime · Mastra / SQLite"] -->|节点审核、模型池与账号策略| Platform
+    Agent["可选 · Bot 宿主机升级代理"] -->|拉取签名意图与回报阶段| Platform
+    Agent -->|宿主机回环排空与恢复| Bot
     App -->|"内嵌 Tailscale · /mobile/v3"| Bridge
     Bridge -->|会话与审批适配| DSH["DSH · sessionController"]
     App -->|公网 WSS · 独立域名| BotProxy["Bot 反代"]
@@ -162,6 +164,7 @@ pnpm release:check
 
 | 范围 | 已有验证与后续验收 |
 | --- | --- |
+| Bot 单节点升级 | 已实现[管理台审批与单节点升级](docs/gateway/operations.md#bot-单节点升级)。启用前要先将本地构建迁移到固定镜像并配置[宿主机代理](deploy/bot-runtime/README.md#宿主机升级代理)。真实测试节点升级和受控失败回滚[待验收](docs/shared/feature-matrix.md#升级中心-p2)。 |
 | 多端智能调度 P4～P8 | 任务中心、队列、知识库、空间和初始化已合入本地 `master`，通过隔离回归，未部署。下一步是手机与 Mac、Windows 双机验收。初始化仅可选只读预览。[实施与验收](docs/开发设计/Cetus多端智能调度与资源管理/10-实施计划与验收方案.md#当前进度) |
 | Personal Agent 基础能力（Phase 1） | 记忆、多话题、人格与 Skills 已通过本地自动化、类型检查和 Android JS 导出。该阶段的签名 APK、真机界面及生产联调待验收。 |
 | 连接器与无人值守简报（Phase 2） | 已通过本地连接器夹具、Git/Vault 同步、权限撤销、定时只读工具和 Android 状态验证。真实 GitLab 与 CTeam、目标 Obsidian Vault、Android 真机操作及真实定时投递仍待验收。 |

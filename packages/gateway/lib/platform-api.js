@@ -18,6 +18,8 @@ import { validEndpoint } from "./platform-fixed-domain.js";
 import { PlatformHttpError, platformId, requirePlatform, sha256 } from "./platform-common.js";
 import { ed25519Fingerprint, PlatformSigning } from "./platform-signing.js";
 import { PlatformProofs } from "./platform-proof.js";
+import { PlatformUpgradeLedger } from "./platform-upgrade-ledger.js";
+import { handleUpgradeAgent } from "./platform-upgrade-agent.js";
 import { accountCheck, checkCsrf, deviceIdCheck, emptyBody, encodedHeader, exact, exactWithOptional, fingerprintCheck, header, hostIdCheck, integerCheck, jsonBody, jsonResponse, literal, nullable, operationIdCheck, parseCanonical, positiveCheck, publicKeyCheck, readBytes, registrationCheck, roleCheck, textCheck, tokenCheck } from "./platform-http-wire.js";
 import { PlatformWeb, platformWebSession } from "./platform-web.js";
 import { PlatformSkillUploads } from "./platform-skill-uploads.js";
@@ -211,6 +213,7 @@ export class PlatformApi {
     skillUploads;
     nas;
     proofs;
+    upgrades;
     botProofs;
     web;
     versions;
@@ -265,7 +268,8 @@ export class PlatformApi {
         this.proofs = new PlatformProofs(store);
         this.botProofs = new PlatformBotProofs(store);
         this.versions = new PlatformVersionInventory(store, control);
-        this.web = new PlatformWeb(store, auth, control, this.versions, overlay, push.webhooks, bots, signing.trust, releases);
+        this.upgrades = new PlatformUpgradeLedger(store, this.versions, releases, signing);
+        this.web = new PlatformWeb(store, auth, control, this.versions, overlay, push.webhooks, bots, signing.trust, releases, this.upgrades);
         this.web.skillLibrary = this.library;
         this.releaseWeb = new PlatformReleaseWeb(store, auth, control, this.versions, releases);
     }
@@ -441,6 +445,8 @@ export class PlatformApi {
         }
     }
     async handle(req, res, path) {
+        if (path.startsWith('/api/v1/upgrade-agents/'))
+            return handleUpgradeAgent(this.store, this.upgrades, req, res, path);
         if (path === CONTROL_STREAM_PATH)
             throw new PlatformHttpError('resource/not-found');
         const method = req.method;

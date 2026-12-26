@@ -7,6 +7,7 @@ export * from "./util.ts";
 export * from "./sign.ts";
 export * from "./update.ts";
 export * from "./release-manifest.ts";
+export * from "./bot-upgrade.ts";
 export * from "./frames.ts";
 export * from "./goals.ts";
 export * from "./controls.ts";

@@ -189,6 +189,8 @@ export class BotCliConnections {
     this.#spawn = options.spawn ?? spawnCli;
   }
 
+  get hasActiveWork() { return [...this.#attempts.values()].some(attempt => attempt.child && !attempt.settled); }
+
   close(): void {
     for (const attempt of this.#attempts.values()) attempt.child?.kill();
     this.#attempts.clear();

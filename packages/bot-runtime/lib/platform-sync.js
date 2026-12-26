@@ -84,8 +84,16 @@ export class BotPlatformSync {
     #skillInventory;
     #skillSync;
     #running = false;
+    #registeredEpoch = null;
+    #reported = false;
+    #usageReports = new Set();
     #abortController = null;
     #loopPromise = null;
+    get registeredEpoch() { return this.#nodeApproved ? this.#registeredEpoch : null; }
+    get observationReported() { return this.#nodeApproved && this.#reported; }
+    get hasBackgroundWork() {
+        return !!(this.#personalSyncInFlight || this.#skillSync || this.#catalogReportInFlight || this.#usageReports.size);
+    }
     constructor(options) {
         this.#config = options.config;
         this.#nodeKeyPair = options.nodeKeyPair;
@@ -678,6 +686,8 @@ export class BotPlatformSync {
         if (!parsed)
             throw new BotError("authority/unavailable", "invalid bot-node register response");
         this.#nodeApproved = parsed.approval === "approved" && parsed.status === "enabled";
+        this.#registeredEpoch = parsed.nodeEpoch;
+        this.#reported = false;
         return parsed;
     }
     async observeRuntime(signal) {
@@ -694,6 +704,7 @@ export class BotPlatformSync {
                 if (!Number.isSafeInteger(result.body?.reportedAt)) {
                     throw new BotError("authority/unavailable", "invalid bot-node observation response");
                 }
+                this.#reported = body.health === "healthy" && !!body.actualReference;
             }
             catch (error) {
                 // Older Gateways may reject the new path before issuing a challenge.
@@ -833,11 +844,12 @@ export class BotPlatformSync {
             this.#usageTimer = null;
             if (!this.#running || !this.#nodeApproved)
                 return;
-            void this.reportUsage(this.#abortController?.signal).catch(err => {
+            const report = this.reportUsage(this.#abortController?.signal).catch(err => {
                 if (!this.#abortController?.signal.aborted) {
                     this.#onSyncError?.(err, "usage-report");
                 }
-            });
+            }).finally(() => { this.#usageReports.delete(report); });
+            this.#usageReports.add(report);
         }, USAGE_REPORT_DEBOUNCE_MS);
         this.#usageTimer.unref?.();
     }
@@ -1087,6 +1099,8 @@ export class BotPlatformSync {
         this.#abortController?.abort();
         await this.#observationLoop?.catch(() => { });
         await this.#skillSync?.catch(() => { });
+        await Promise.allSettled(this.#usageReports);
+        await this.#catalogReportInFlight?.catch(() => { });
         if (this.#loopPromise) {
             await this.#loopPromise.catch(() => { });
             this.#loopPromise = null;

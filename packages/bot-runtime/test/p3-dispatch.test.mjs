@@ -35,6 +35,7 @@ function fixture(overrides = {}, observation = {}, options = {}) {
   };
   let connections = 0;
   const service = new BotDshDispatch({
+    canDispatch: options.canDispatch,
     admission: { checkRuntimeAccess: () => ({ allowed: true, policy: {} }),
       getAccountPolicy: () => ({ status: 'enabled', permissions: actor.scope.permissions, dshHosts: [{ ...host }] }) },
     ledger: { getDshDispatchSettings: () => settings }, nodeKeyPair: generateBotEd25519KeyPair(),
@@ -72,6 +73,20 @@ function fixture(overrides = {}, observation = {}, options = {}) {
   return { service, calls, host, settings, connections: () => connections,
     read: (action = 'list_sessions', extra = {}) => service.read(actor, { hostId, action, ...extra }, signal) };
 }
+
+test('drain between session creation and send retains creation evidence and refuses the second write', async () => {
+  let serving = true;
+  const f = fixture({ 'session/create': () => { serving = false; return { sessionId: 'created', workspaceId: 'w' }; } },
+    {}, { canDispatch: () => serving });
+  const prepared = await f.service.prepare(actor, create, signal);
+  const receipts = [];
+  await assert.rejects(f.service.execute(actor, create, prepared, signal, () => {}, undefined, r => receipts.push(r)),
+    { code: 'dsh/result-unknown' });
+  assert.equal(receipts[0].sessionId, 'created');
+  assert.equal(f.calls.includes('session/send'), false);
+  assert.equal(f.service.hasActiveOperation, false);
+  await assert.rejects(f.service.prepare(actor, create, signal), { code: 'turn/busy' });
+});
 
 test('host probe allows the lease request to finish beyond the old 2.5s window', async () => {
   const f = fixture({}, {}, { leaseDelayMs: 3_000 });

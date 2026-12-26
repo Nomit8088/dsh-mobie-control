@@ -85,6 +85,27 @@ test("live busy reasons and health cover concurrent work, uncertain receipts and
   assert.equal(observe().busy, null);
 });
 
+test("upgrade capabilities require readable stores and background writes prevent idle", t => {
+  const { runtime, db } = fixture(t);
+  let background = true;
+  let missing;
+  runtime.engine.checkUpgradeSchema = () => { if (missing === "mastra") throw Error(); };
+  const observe = createUpgradeObserver(runtime, {}, { backgroundBusy: () => background,
+    checkKnowledgeSchema() { if (missing === "knowledge") throw Error(); } });
+  assert.deepEqual(observe().busyReasons, ["task"]);
+  background = false;
+  assert.equal(observe().busy, false);
+  assert.equal(observe().databaseVersion, 1);
+  for (missing of ["mastra", "knowledge", "ledger"]) {
+    if (missing === "ledger") db.exec("DROP TABLE bot_schedules");
+    const sample = observe();
+    assert.equal(sample.databaseVersion, null);
+    assert.equal(sample.busy, null);
+    assert.equal(sample.health, "degraded");
+    assert.deepEqual(sample.upgradeCapabilities, []);
+  }
+});
+
 test("approved node signs each fresh observation independently and backs off on legacy Gateway", async t => {
   const { runtime, observe } = fixture(t);
   const config = { nodeId: `bn_${"1".repeat(32)}`, platformId: "test-platform", platformOrigin: "https://example.test" };
@@ -97,6 +118,8 @@ test("approved node signs each fresh observation independently and backs off on 
   sync.authenticatedNodeRequest = async ({ body }) => ({ body: { ...body, keyFingerprint: key.fingerprint,
     approval: "approved", status: "enabled", nodeEpoch: 1, desiredRevision: 0, appliedRevision: 0, createdAt: 1, updatedAt: 1 } });
   await sync.registerNode();
+  assert.equal(sync.registeredEpoch, 1);
+  assert.equal(sync.observationReported, false);
   delete sync.authenticatedNodeRequest;
   let challenge;
   sync.requestJson = async ({ path, bodyText, headers }) => {
@@ -119,6 +142,7 @@ test("approved node signs each fresh observation independently and backs off on 
     return { body: { reportedAt: Date.now() } };
   };
   sync.sleep = async delay => {
+    assert.equal(sync.observationReported, true);
     delays.push(delay);
     runtime.server.hasActiveChat = true;
     if (delays.length === 3) controller.abort();

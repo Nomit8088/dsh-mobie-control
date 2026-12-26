@@ -463,7 +463,13 @@ export class MastraEngine {
     #started = false;
     #preparingSchedules = 0;
     get started() { return this.#started; }
-    get hasActiveTurn() { return this.#activeTurns.size > 0; }
+    checkUpgradeSchema() {
+        const db = this.#historyDb ??= new DatabaseSync(this.#mastraDbPath, { readOnly: true });
+        db.prepare(`SELECT id,thread_id,resourceId,content,role,createdAt FROM ${TABLE_MESSAGES} LIMIT 0`).get();
+        db.prepare("SELECT id,resourceId,metadata FROM mastra_threads LIMIT 0").get();
+        db.prepare("SELECT id,target,status,next_fire_at,run_at FROM mastra_schedules LIMIT 0").get();
+    }
+    get hasActiveTurn() { return this.#activeTurns.size > 0 || this.#backgroundTasks.size > 0; }
     get hasActiveSchedule() { return this.#preparingSchedules > 0 || this.#scheduleAborts.size > 0; }
     #stopped = false;
     constructor(options) {
@@ -516,22 +522,22 @@ export class MastraEngine {
             scheduler: { tickIntervalMs: options.schedulerTickIntervalMs ?? 500 },
             schedules: {
                 prepare: (async (ctx) => {
-                    const decision = await prepareHook(ctx);
-                    if (!decision)
+                    if (options.canStartWork?.() === false)
                         return null;
-                    // Mastra wakes a threaded schedule with sendSignal and no turn request context.
-                    // Without tools and the selected model, the run writes a tool call as plain text.
                     this.#preparingSchedules++;
-                    const requestContext = await this.bindScheduleRun(ctx.schedule.id).finally(() => { this.#preparingSchedules--; });
-                    if (!requestContext)
-                        return null;
-                    return {
-                        ...decision,
-                        ifIdle: {
-                            behavior: "wake",
-                            streamOptions: { requestContext },
-                        },
-                    };
+                    try {
+                        const decision = await prepareHook(ctx);
+                        if (!decision || options.canStartWork?.() === false)
+                            return null;
+                        // A threaded schedule needs its tools and model in the wake stream context.
+                        const requestContext = await this.bindScheduleRun(ctx.schedule.id);
+                        if (!requestContext)
+                            return null;
+                        return { ...decision, ifIdle: { behavior: "wake", streamOptions: { requestContext } } };
+                    }
+                    finally {
+                        this.#preparingSchedules--;
+                    }
                 }),
                 onFinish: evt => {
                     const owner = this.#ledger.getScheduleOwner(evt.schedule.id);
@@ -869,7 +875,7 @@ export class MastraEngine {
             createdAt: new Date(m.createdAt).getTime(),
         }));
     }
-    async start() {
+    async start(deferWorkers = false) {
         if (this.#started)
             return;
         await this.#storage.init();
@@ -912,16 +918,18 @@ export class MastraEngine {
                 }
             }
         }
-        // 4. Start managed browser egress proxy if enabled (no Chromium launched until tool use)
-        if (this.#browserManager && this.#browserManager.config.enabled) {
-            await this.#browserManager.start();
-        }
-        // 5. Explicitly start Mastra workers so schedules actually fire
-        await this.#mastra.startWorkers();
+        if (!deferWorkers)
+            await this.startWorkers();
         this.#started = true;
         this.#stopped = false;
     }
-    async stop() {
+    async startWorkers() {
+        if (this.#browserManager && this.#browserManager.config.enabled) {
+            await this.#browserManager.start();
+        }
+        await this.#mastra.startWorkers();
+    }
+    async stop(strict = false) {
         if (this.#stopped)
             return;
         this.#stopped = true;
@@ -954,10 +962,13 @@ export class MastraEngine {
         if (this.#backgroundTasks.size > 0) {
             await Promise.allSettled([...this.#backgroundTasks]);
         }
-        await this.#mastra.shutdown({ drainTimeout: 3_000 }).catch(() => { });
+        let shutdownError;
+        await this.#mastra.shutdown({ drainTimeout: 3_000 }).catch(error => { shutdownError = error; });
         this.#historyDb?.close();
         this.#historyDb = undefined;
-        await this.#storage.close().catch(() => { });
+        await this.#storage.close().catch(error => { shutdownError ??= error; });
+        if (strict && shutdownError)
+            throw shutdownError;
     }
     /**
      * P7: re-checks every in-flight space-guarded turn (route grant, or "topic still unbound" for an
@@ -1285,6 +1296,10 @@ export class MastraEngine {
                 [RC_BUILT_SYSTEM_PROMPT]: builtPrompt,
                 [RC_SCHEDULE_FENCE]: checkSchedule,
             };
+            if (this.#options.canStartWork?.() === false) {
+                await assembled.cleanup();
+                return null;
+            }
             const queue = this.#scheduleRunCleanups.get(scheduleId) ?? [];
             const cleanup = assembled.cleanup;
             this.#scheduleAborts.set(controller, { accountId: owner.accountId, connectors: Boolean(actor) });
@@ -1299,8 +1314,12 @@ export class MastraEngine {
             queue.push(async () => {
                 clearTimeout(timer);
                 this.#scheduleCleanupTimers.delete(timer);
-                this.#scheduleAborts.delete(controller);
-                await cleanup();
+                try {
+                    await cleanup();
+                }
+                finally {
+                    this.#scheduleAborts.delete(controller);
+                }
             });
             this.#scheduleRunCleanups.set(scheduleId, queue);
             return requestContext;
@@ -1748,6 +1767,8 @@ export class MastraEngine {
         return effectiveAllowed[0];
     }
     async *sendTurnStream(input) {
+        if (this.#options.canStartWork?.() === false)
+            throw new BotError("turn/busy");
         const { scope: rawScope, turnId, requestId, text, attachments, modelOverride, signal, assertAccess, groupContext } = input;
         const groupPrivacy = groupContext ? groupPrivacyForTurn(groupContext, rawScope) : undefined;
         const shared = groupContext?.visibilityMode === "multi_account" ? groupContext : undefined;

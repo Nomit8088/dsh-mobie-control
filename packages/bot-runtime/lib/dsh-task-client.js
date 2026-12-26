@@ -134,6 +134,8 @@ export async function openDshTaskSession(options) {
 }
 /** One lease, one authenticated channel, one RPC. A lost write response never triggers a resend. */
 export async function requestDshTask(options) {
+    if (options.canDispatch?.() === false)
+        throw new BotError("turn/busy");
     const { sync, nodeKeyPair, dial, authorize, method, bindRefusal } = options;
     const readOnly = isBotTaskReadMethod(method);
     const signal = AbortSignal.any([options.signal, AbortSignal.timeout(25_000)]);
@@ -232,6 +234,8 @@ export async function requestDshTask(options) {
         socket = opened.socket;
         channel = opened.channel;
         options.onBindChannel?.(channel);
+        if (options.canDispatch?.() === false)
+            throw new BotError("turn/busy");
         sent = true;
         socket.send(frame);
         const response = JSON.parse(await socket.next(signal));

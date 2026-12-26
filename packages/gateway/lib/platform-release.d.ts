@@ -39,6 +39,11 @@ export declare class PlatformReleaseCatalog {
         feeds: ReleaseFeed[];
     };
     getRelease(releaseId: string): PlatformRelease;
+    botUpgradeCandidate(releaseId: string, currentReference: string): {
+        manifest: import("@dsh-mobile/protocol").SignedReleaseManifest;
+        releaseRevision: number;
+        feedRevision: number;
+    } | null;
     apkObjectStatus(releaseId: string): 'available' | 'archived' | 'missing' | 'invalid';
     signatureStatus(release: PlatformRelease): 'verified' | 'missing' | 'expired' | 'invalid' | 'unconfigured';
     private checkSignatures;

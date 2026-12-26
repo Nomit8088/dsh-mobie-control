@@ -76,6 +76,7 @@ export declare class BotNotificationPublisher {
         readonly at?: number;
     }): boolean;
     private notifyWaiters;
+    get hasPending(): boolean;
     flush(): Promise<void>;
     stop(): Promise<void>;
     private sleep;

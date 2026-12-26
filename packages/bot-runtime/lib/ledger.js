@@ -230,6 +230,11 @@ export class BotLedger {
     #tasks;
     get tasks() { return this.#tasks ??= new TaskService({ db: this.#db, ...(this.#taskNow ? { now: this.#taskNow } : {}) }); }
     get commands() { return new TaskCommands(new TaskJournal(this.#db), this.tasks); }
+    checkUpgradeSchema() {
+        this.#db.prepare("SELECT turn_id,thread_id,args_digest,status FROM turn_intents LIMIT 0").get();
+        this.#db.prepare("SELECT schedule_id,resource_id,status FROM bot_schedules LIMIT 0").get();
+        this.#db.prepare("SELECT bot_id,revision,ready,settings_revision FROM personal_bot_definitions LIMIT 0").get();
+    }
     /** Read persisted work after a restart, without initializing optional task tables. */
     upgradeActivity() {
         const exists = (sql) => !!this.#db.prepare(sql).get();

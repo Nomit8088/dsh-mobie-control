@@ -401,9 +401,10 @@ export class PersonalQueue {
             this.db.prepare('UPDATE personal_queues SET wake=? WHERE id=? AND wake=?').run(Date.now() + 10000, row.id, row.wake);
         })));
     }
-    start() {
+    start(canRun = () => true) {
         if (!this.timer)
-            this.timer = setInterval(() => { void this.tick().catch(() => { }); }, 1000).unref();
+            this.timer = setInterval(() => { if (canRun())
+                void this.tick().catch(() => { }); }, 1000).unref();
     }
     async close() {
         clearInterval(this.timer);

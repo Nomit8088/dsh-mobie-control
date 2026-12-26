@@ -29,6 +29,7 @@ export class CoordService {
   private readonly executing = new Set<Promise<void>>();
   private readonly stop = new AbortController();
   private draining = false;
+  get hasActiveWork() { return this.draining || this.executing.size > 0; }
   private nextCheck = 0;
   constructor(private readonly ledger: BotLedger, private readonly admission: BotAdmissionController,
     private readonly dsh: BotDshDispatch, private readonly now: () => number,

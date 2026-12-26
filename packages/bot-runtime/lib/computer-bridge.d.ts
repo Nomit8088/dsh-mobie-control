@@ -87,6 +87,7 @@ export interface TrackedComputerStreamSession {
     readonly expiresAt: number;
 }
 export interface ComputerBridgeServerOptions {
+    readonly canStartWork?: () => boolean;
     readonly config: ResolvedBotComputerConfig;
     readonly ledger?: BotLedger;
     readonly nodeId?: string;

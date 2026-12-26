@@ -52,6 +52,9 @@ export declare class PlatformSyncHttpError extends Error {
  */
 export declare class BotPlatformSync {
     #private;
+    get registeredEpoch(): number | null;
+    get observationReported(): boolean;
+    get hasBackgroundWork(): boolean;
     constructor(options: BotPlatformSyncOptions);
     /** Skills this node's Bots may start on a computer. `unknown` until the Gateway answers, and after any failure. */
     skillInventory(): import("./managed-skills.ts").BotSkillInventory;

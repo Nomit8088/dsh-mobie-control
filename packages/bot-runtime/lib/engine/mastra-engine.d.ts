@@ -25,6 +25,7 @@ export type BotModelResolver = (modelId: string, context: {
     readonly accountId?: string;
 }) => unknown;
 export interface MastraEngineOptions {
+    readonly canStartWork?: () => boolean;
     readonly config: BotRuntimeConfig;
     readonly p2?: BotRuntimeConfig["p2"];
     readonly ledger: BotLedger;
@@ -90,6 +91,7 @@ export interface MastraEngineOptions {
 export declare class MastraEngine implements BotEngine {
     #private;
     get started(): boolean;
+    checkUpgradeSchema(): void;
     get hasActiveTurn(): boolean;
     get hasActiveSchedule(): boolean;
     constructor(options: MastraEngineOptions);
@@ -123,8 +125,9 @@ export declare class MastraEngine implements BotEngine {
     /** Mastra 1.86 parks both workflow layers under one run ID and mirrors the approval on the assistant message. */
     private retireDispatchRun;
     private loadChronologicalThreadMessages;
-    start(): Promise<void>;
-    stop(): Promise<void>;
+    start(deferWorkers?: boolean): Promise<void>;
+    startWorkers(): Promise<void>;
+    stop(strict?: boolean): Promise<void>;
     /**
      * P7: re-checks every in-flight space-guarded turn (route grant, or "topic still unbound" for an
      * unrouted turn) and aborts those that fail as revoked. Call after a signed policy is applied, a

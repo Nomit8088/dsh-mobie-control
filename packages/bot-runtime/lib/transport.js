@@ -106,6 +106,20 @@ export class BotWssServer {
     #personalRpcs = new Map();
     #unsubscribeComputerState = null;
     #sweepTimer = null;
+    #requests = 0;
+    #closing = false;
+    get hasActiveWork() {
+        return this.#requests > 0 || this.#coord?.hasActiveWork || this.#options.dshDispatch?.hasActiveOperation;
+    }
+    async track(work) {
+        this.#requests++;
+        try {
+            await work;
+        }
+        finally {
+            this.#requests--;
+        }
+    }
     #listening = false;
     #port = 0;
     #host = "127.0.0.1";
@@ -263,13 +277,17 @@ export class BotWssServer {
         this.#port = addr.port;
         this.#listening = true;
         this.#sweepTimer = setInterval(() => {
-            void this.sweepConnections();
-            this.#coord?.tick(this.#connections);
+            const accepting = this.#options.canStartWork?.() !== false;
+            if (!this.#closing && (accepting || this.#connections.size))
+                void this.track(this.sweepConnections());
+            if (accepting)
+                this.#coord?.tick(this.#connections);
         }, this.#accessCheckIntervalMs);
         this.#sweepTimer.unref?.();
         return { host: this.#host, port: this.#port, url: this.url };
     }
     async close() {
+        this.#closing = true;
         await this.#coord?.close();
         this.#unsubscribeComputerState?.();
         const groupsClosed = this.#groups.close();
@@ -308,14 +326,18 @@ export class BotWssServer {
     }
     handleHttpRequest(req, res) {
         const pathname = (req.url ?? "").split("?")[0];
+        if (pathname !== "/healthz" && this.#options.canStartWork?.() === false) {
+            res.writeHead(503).end();
+            return;
+        }
         if (req.method === "GET" && pathname === BOT_GOOGLE_CALLBACK_PATH && this.#options.google) {
             const query = req.url?.slice(BOT_GOOGLE_CALLBACK_PATH.length + 1) ?? "";
-            void this.handleGoogleCallback(query, res);
+            void this.track(this.handleGoogleCallback(query, res));
             return;
         }
         if (req.method === "GET" && pathname === BOT_MCP_OAUTH_CALLBACK_PATH && this.#options.mcp) {
             const query = req.url?.slice(BOT_MCP_OAUTH_CALLBACK_PATH.length + 1) ?? "";
-            void this.handleMcpCallback(query, res);
+            void this.track(this.handleMcpCallback(query, res));
             return;
         }
         if (req.method === "GET" && pathname === BOT_MCP_CLIENT_METADATA_PATH && this.#options.mcp) {
@@ -330,12 +352,12 @@ export class BotWssServer {
             }
         }
         if (req.method === "GET" && pathname === BOT_NOTION_OAUTH_START_PATH && this.#options.spaces?.knowledge?.handleOAuthStart) {
-            void this.handleNotionStart(req.url ?? "", res);
+            void this.track(this.handleNotionStart(req.url ?? "", res));
             return;
         }
         if (req.method === "GET" && pathname === BOT_NOTION_OAUTH_CALLBACK_PATH && this.#options.spaces?.knowledge?.handleOAuthCallback) {
             const cookie = req.headers.cookie;
-            void this.handleNotionCallback(req.url ?? "", typeof cookie === "string" ? cookie : undefined, res);
+            void this.track(this.handleNotionCallback(req.url ?? "", typeof cookie === "string" ? cookie : undefined, res));
             return;
         }
         if (req.method === "GET" && pathname === "/healthz") {
@@ -414,6 +436,10 @@ export class BotWssServer {
         res.end(typeof result.html === "string" ? result.html : "");
     }
     handleUpgrade(req, socket, head) {
+        if (this.#options.canStartWork?.() === false) {
+            socket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
+            return;
+        }
         const rawUrl = req.url ?? "";
         if (rawUrl !== BOT_PROTOCOL_PATH) {
             socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
@@ -527,7 +553,7 @@ export class BotWssServer {
         };
         this.#connections.add(conn);
         ws.on("message", (data) => {
-            void this.onClientMessage(conn, data);
+            void this.track(this.onClientMessage(conn, data));
         });
         ws.on("close", () => {
             conn.closed = true;
@@ -822,7 +848,7 @@ export class BotWssServer {
         await this.enforcePolicyNow();
     }
     async onClientMessage(conn, raw) {
-        if (conn.closed)
+        if (conn.closed || this.#closing)
             return;
         conn.lastActivityAt = this.#now();
         let text;
@@ -851,6 +877,18 @@ export class BotWssServer {
         if (frame.t === "bye") {
             this.closeConnection(conn, 1000, frame.reason ?? "client bye");
             return;
+        }
+        if (this.#options.canStartWork?.() === false) {
+            if (frame.t === "bot/offer" || frame.t === "bot/hello") {
+                this.closeConnection(conn, 1013, "draining");
+                return;
+            }
+            const stoppingComputer = frame.method === "bot/computer/stream/close"
+                || (frame.method === "bot/computer/control" && frame.args.action !== "takeover");
+            if (!stoppingComputer && !["bot/turn/cancel", "bot/confirm/respond", "bot/group/turn/cancel", "bot/group/confirm/respond"].includes(frame.method)) {
+                this.sendFrame(conn, { t: "res", id: frame.id, ok: false, error: new BotError("turn/busy", "draining").toWire() });
+                return;
+            }
         }
         if (frame.t === "bot/offer") {
             if (conn.authenticated) {
@@ -924,7 +962,7 @@ export class BotWssServer {
             });
             this.revokeConnection(conn, fence.revokeReason, fence.currentEpoch);
             if (!conn.session.groupScope && isAccountOrGrantRevoke(fence.revokeReason)) {
-                void this.#engine.suspendAllForUser(conn.session.botId, conn.session.accountId);
+                await this.#engine.suspendAllForUser(conn.session.botId, conn.session.accountId);
             }
             return;
         }
@@ -2374,7 +2412,7 @@ export class BotWssServer {
                     if (!fenceBeforeRead.allowed) {
                         this.revokeConnection(conn, fenceBeforeRead.revokeReason, fenceBeforeRead.currentEpoch);
                         if (isAccountOrGrantRevoke(fenceBeforeRead.revokeReason)) {
-                            void this.#engine.suspendAllForUser(session.botId, session.accountId);
+                            await this.#engine.suspendAllForUser(session.botId, session.accountId);
                         }
                         throw new BotError(fenceBeforeRead.code);
                     }

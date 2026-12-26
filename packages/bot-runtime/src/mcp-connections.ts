@@ -193,6 +193,8 @@ export class BotMcpConnections {
   readonly #fetch: typeof fetch;
   readonly #attempts = new Map<string, McpOAuthAttempt>();
   readonly #refreshes = new Map<string, Promise<void>>();
+  #probes = 0;
+  get hasActiveWork() { return this.#refreshes.size > 0 || this.#probes > 0; }
   readonly #shutdown = new AbortController();
 
   constructor(
@@ -340,7 +342,9 @@ export class BotMcpConnections {
       this.endAttempt(attempt, "connected");
 
       // Best-effort tool discovery so the App immediately sees discovered tools after OAuth.
-      void this.probeAndPersistTools(attempt.session, attempt.accountKey, updated.serverId).catch(() => {});
+      this.#probes++;
+      void this.probeAndPersistTools(attempt.session, attempt.accountKey, updated.serverId)
+        .catch(() => {}).finally(() => { this.#probes--; });
       return true;
     } catch {
       if (attempt.status === "pending") this.endAttempt(attempt, "failed");

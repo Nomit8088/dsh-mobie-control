@@ -20,6 +20,7 @@ import { type BotLedger } from "./ledger.ts";
 import type { BotSkillManager } from "./skills.ts";
 import type { BotSpaceRuntime } from "./space-runtime.ts";
 export interface BotWssServerOptions {
+    readonly canStartWork?: () => boolean;
     readonly admission: BotAdmissionController;
     readonly engine: BotEngine;
     readonly ledger: BotLedger;
@@ -127,6 +128,8 @@ export declare function projectTaskExecuteValue(method: string, value: unknown, 
 }): unknown;
 export declare class BotWssServer {
     #private;
+    get hasActiveWork(): boolean | undefined;
+    private track;
     constructor(options: BotWssServerOptions);
     get host(): string;
     get port(): number;

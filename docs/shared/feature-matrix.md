@@ -2,7 +2,17 @@
 
 ## 升级中心 P1
 
-在 `4bfe2a2` 基线上以隔离密钥、[生产形 v24/v25 发布目录](../../packages/gateway/test/platform-release.test.mjs)和[控制面副本](../../packages/gateway/test/platform-maintenance.test.mjs)验证迁移、历史回收、压缩与重开。管理员[聚合查询](../../packages/gateway/test/platform-upgrades.test.mjs)复用 App Feed 并只读核对节点和 Gateway。尚未验证生产库容量、生产签名公钥与仓库白名单、真实宿主和镜像部署。P2/P3 的排空、执行、回滚与宿主探针尚未实施。
+在 `4bfe2a2` 基线上以隔离密钥、[生产形 v24/v25 发布目录](../../packages/gateway/test/platform-release.test.mjs)和[控制面副本](../../packages/gateway/test/platform-maintenance.test.mjs)验证迁移、历史回收、压缩与重开。管理员[聚合查询](../../packages/gateway/test/platform-upgrades.test.mjs)复用 App Feed 并只读核对节点和 Gateway。生产库容量和实际回收量仍需现场核实。
+
+## 升级中心 P2
+
+基于 `4dbba59` 的工作区已实现 [Bot 单节点升级](../gateway/operations.md#bot-单节点升级)。App 只对账更新源，Bridge 仍只读观测，Gateway 自身不提供升级入口。
+
+| 层次 | 可复核的范围 |
+| --- | --- |
+| 源码与隔离回归入口 | [签名协议](../../packages/mobile-protocol/test/bot-upgrade.test.mjs)、[管理员和代理 HTTP](../../packages/gateway/test/platform-upgrade-http.test.mjs)、[互斥与重启恢复](../../packages/gateway/test/platform-upgrade-ledger.test.mjs)、[回环排空](../../packages/bot-runtime/test/upgrade-control.test.mjs)、[代理回执](../../deploy/bot-runtime/upgrade-agent.test.mjs)和[模拟 Docker 切换](../../deploy/bot-runtime/upgrade-switch.test.mjs)。从根目录运行 `pnpm verify`，单独复测部署夹具可运行 `pnpm test:deploy`。 |
+| 隔离测试节点已验证 | [演练程序](../../deploy/bot-runtime/upgrade-drill.mjs)在 WSL Ubuntu 22.04、Docker 29.3.1、Compose 5.1.0 和本地 Registry 3 上使用测试密钥和独立网络，实际完成固定摘要升级和受控首启失败回滚。核对两端在线证据、三库完整性、恢复日志和测试文件。测试镜像使用本地 Linux Node 26 及工作区构建产物，测试版本仅用于隔离镜像。 |
+| 目标环境待验 | 按[宿主机代理手册](../../deploy/bot-runtime/README.md#宿主机升级代理)核实私有 GHCR 权限、实际离线公钥分发、首次本地构建迁移、systemd 服务账号权限、生产形全量镜像和业务负载。断联锁定与人工结案已做隔离接口回归，未在生产触发。 |
 
 ## 长期任务话题
 

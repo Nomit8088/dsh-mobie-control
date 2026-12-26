@@ -50,7 +50,7 @@ export declare class PersonalQueue {
     private consume;
     private poll;
     tick(): Promise<void>;
-    start(): void;
+    start(canRun?: () => boolean): void;
     close(): Promise<void>;
 }
 export {};

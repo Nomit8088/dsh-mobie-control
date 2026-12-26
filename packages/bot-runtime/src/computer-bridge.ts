@@ -146,6 +146,7 @@ export interface TrackedComputerStreamSession {
 }
 
 export interface ComputerBridgeServerOptions {
+  readonly canStartWork?: () => boolean;
   readonly config: ResolvedBotComputerConfig;
   readonly ledger?: BotLedger;
   readonly nodeId?: string;
@@ -315,6 +316,10 @@ export class ComputerBridgeServer {
       maxPayload: MAX_BRIDGE_PAYLOAD_BYTES,
     });
     this.#httpServer.on("upgrade", (req, socket, head) => {
+      if (options.canStartWork?.() === false) {
+        socket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
+        return;
+      }
       this.handleUpgrade(req, socket, head);
     });
   }

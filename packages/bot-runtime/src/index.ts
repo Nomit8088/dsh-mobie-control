@@ -58,6 +58,8 @@ import { BotNotificationPublisher } from "./notifications.ts";
 import { BotManagedSkills } from "./managed-skills.ts";
 import { BotPlatformSync } from "./platform-sync.ts";
 import { createUpgradeObserver } from "./upgrade-observation.ts";
+import { UpgradeControl } from "./upgrade-control.ts";
+import { BOT_RUNTIME_VERSION } from "./types.ts";
 import {
   BotSkillManager,
   type BotSkillPlaceholderResolver,
@@ -152,6 +154,8 @@ export type BotRuntimeBrowserOptions = Omit<
 };
 
 export interface BotRuntimeServerOptions {
+  readonly upgradeGateFile?: string;
+  readonly onServing?: (catalog: BotModelCatalogManager) => () => void;
   readonly config: BotRuntimeConfig;
   readonly nodeKeyPair: Ed25519KeyPair;
   readonly getTime?: () => PlatformTime;
@@ -241,6 +245,8 @@ export interface RunningBotRuntime {
  * `BotNotificationPublisher` with coordinated startup and graceful shutdown.
  */
 export function createBotRuntimeServer(options: BotRuntimeServerOptions): RunningBotRuntime {
+  const control = options.upgradeGateFile === undefined ? undefined : new UpgradeControl(options.upgradeGateFile);
+  const canStartWork = () => control?.serving ?? true;
   const config = validateBotRuntimeConfig(options.config);
   const dshEnabled = config.dshDispatch?.enabled === true && options.platformSync?.enabled === true;
   // P7 spaces and P6 knowledge: off unless the node config opts in.
@@ -297,6 +303,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     options.computerBridge ??
     (resolvedComputerConfig
       ? new ComputerBridgeServer({
+          canStartWork,
           config: resolvedComputerConfig,
           ledger,
           nodeId: config.nodeId,
@@ -497,6 +504,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
   const dshDialer: DshDialer = options.dshDialer ?? (dshRelay ? dshRelay.dial.bind(dshRelay) : openDirectDshSocket);
   const dshTaskWrites = dshEnabled && dshTaskWritesEnabled(config);
   const dshDispatch = dshEnabled ? new BotDshDispatch({ admission, ledger, nodeKeyPair: options.nodeKeyPair,
+    canDispatch: canStartWork,
     dial: dshDialer,
     taskSync: () => platformSyncRef,
     taskWrites: dshTaskWrites,
@@ -522,6 +530,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
   }) : null;
 
   const engine = new MastraEngine({
+    canStartWork,
     config,
     ledger,
     ...(spaceRuntime ? {
@@ -599,6 +608,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
   }
 
   const server = new BotWssServer({
+    canStartWork,
     admission,
     google,
     cli,
@@ -648,6 +658,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
       createTaskCall: ({ session, scope, authorize, signal }: Parameters<NonNullable<import("./transport.ts").BotWssServerOptions["createTaskCall"]>>[0]) => {
         if (!platformSyncRef) throw new BotError("dsh/unavailable");
         return createDshTaskCall({
+          canDispatch: canStartWork,
           sync: platformSyncRef,
           nodeKeyPair: options.nodeKeyPair,
           dial: dshDialer,
@@ -744,6 +755,15 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
       })
     : null;
 
+  const observe = createUpgradeObserver({ engine, server, ledger, browser, computerBridge }, getNodeCapabilities(), control && {
+    backgroundBusy: () => !!(notificationsRef?.hasPending || platformSyncRef?.hasBackgroundWork || taskFiles?.hasActiveWork
+      || appConnections?.hasActiveWork || cli?.hasActiveWork || google?.hasActiveWork || mcp?.hasActiveWork),
+    checkKnowledgeSchema() {
+      knowledgeDb?.prepare("SELECT connection_id,revision,sealed FROM knowledge_connections LIMIT 0").get();
+      knowledgeDb?.prepare("SELECT flow_id,session_hash,binding_revision FROM knowledge_oauth_flows LIMIT 0").get();
+      knowledgeDb?.prepare("SELECT storage_key,binding_key,status FROM knowledge_replicas LIMIT 0").get();
+    },
+  });
   if (syncEnabled) {
     const syncOpts = options.platformSync!;
     const platformSync = new BotPlatformSync({
@@ -753,8 +773,8 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
       admission,
       modelCatalog,
       getNodeCapabilities,
-      getUpgradeObservation: createUpgradeObserver({ engine, server, ledger, browser, computerBridge }, getNodeCapabilities()),
-      runtimeVersion: syncOpts.runtimeVersion,
+      getUpgradeObservation: observe,
+      runtimeVersion: control ? BOT_RUNTIME_VERSION : syncOpts.runtimeVersion,
       pollWaitMs: syncOpts.pollWaitMs,
       initialRetryMs: syncOpts.initialRetryMs,
       maxRetryMs: syncOpts.maxRetryMs,
@@ -853,6 +873,50 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     });
   }
 
+  let stopPolling: (() => void) | undefined;
+  let shutdown: Promise<void> | undefined;
+  async function activate() {
+    await appConnections?.drainCleanups().catch(error => options.platformSync?.onSyncError?.(error, "connector-cleanup"));
+    await modelCatalog.start().catch(err => options.platformSync?.onSyncError?.(err, "model-discovery"));
+    if (control) await engine.startWorkers();
+    else await engine.start();
+    await computerBridge?.listen();
+    await dshRelay?.listen();
+    taskFiles?.enforce();
+    taskFiles?.prune();
+    await taskFiles?.cleanupBlobs().catch(() => {});
+    await spaceRuntime?.applyPolicy().catch(error => options.platformSync?.onSyncError?.(error, "space-policy"));
+    if (!control) await server.listen();
+    if (options.platformSync?.autoStart !== false) platformSyncRef?.start();
+    if (dshDispatch) ledger.personal.start(canStartWork);
+    stopPolling = options.onServing?.(modelCatalog);
+  }
+
+  async function stopBusiness() {
+    stopPolling?.();
+    unsubscribeComputerBridgeEngine?.();
+    if (control) await server.close();
+    await ledger.personal.close();
+    dshDispatch?.close();
+    await dshRelay?.close();
+    modelCatalog.stop();
+    await platformSyncRef?.stop();
+    await notificationsRef?.stop();
+    google?.close();
+    cli?.close();
+    mcp?.close();
+    if (!control) await server.close();
+    await spaceRuntime?.close();
+    knowledgeDb?.close();
+    await taskFiles?.close();
+    await appConnections?.close();
+    await computerBridge?.close().catch(error => { if (control) throw error; });
+    await engine.stop(!!control);
+    await browser?.closeAll().catch(error => { if (control) throw error; });
+    ledger.close();
+  }
+
+  const quiesce = () => shutdown ??= stopBusiness();
   return {
     config,
     ledger,
@@ -870,54 +934,23 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     notifications: notificationsRef,
     spaces: spaceRuntime,
     async start() {
-      await appConnections?.drainCleanups().catch(error => options.platformSync?.onSyncError?.(error, "connector-cleanup"));
-      await modelCatalog.start().catch(err => {
-        options.platformSync?.onSyncError?.(err, "model-discovery");
-      });
-      await engine.start();
-      if (computerBridge) {
-        await computerBridge.listen();
+      if (!control) {
+        await activate();
+        return { host: server.host, port: server.port, url: server.url };
       }
-      await dshRelay?.listen();
-      taskFiles?.enforce();
-      taskFiles?.prune();
-      await taskFiles?.cleanupBlobs().catch(() => {});
-      await spaceRuntime?.applyPolicy().catch(error => options.platformSync?.onSyncError?.(error, "space-policy"));
+      await engine.start(true);
       const listening = await server.listen();
-      if (platformSyncRef && options.platformSync?.autoStart !== false) {
-        platformSyncRef.start();
-      }
-      if (dshDispatch) ledger.personal.start();
+      await control.start({ activate, quiesce, sample() {
+        const policy = admission.loadFreshPolicy();
+        return { ...observe(), nodeId: config.nodeId, version: BOT_RUNTIME_VERSION,
+          authEpoch: policy.ok ? policy.policy.nodeEpoch : platformSyncRef?.registeredEpoch ?? null,
+          reported: platformSyncRef?.observationReported ?? false };
+      } });
       return listening;
     },
     async stop() {
-      unsubscribeComputerBridgeEngine?.();
-      await ledger.personal.close();
-      dshDispatch?.close();
-      await dshRelay?.close();
-      modelCatalog.stop();
-      if (platformSyncRef) {
-        await platformSyncRef.stop();
-      }
-      if (notificationsRef) {
-        await notificationsRef.stop();
-      }
-      google?.close();
-      cli?.close();
-      mcp?.close();
-      await server.close();
-      await spaceRuntime?.close();
-      knowledgeDb?.close();
-      await taskFiles?.close();
-      await appConnections?.close();
-      if (computerBridge) {
-        await computerBridge.close().catch(() => {});
-      }
-      await engine.stop();
-      if (browser) {
-        await browser.closeAll().catch(() => {});
-      }
-      ledger.close();
+      control?.close();
+      await quiesce();
     },
   };
 }

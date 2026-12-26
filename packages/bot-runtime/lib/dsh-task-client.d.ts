@@ -9,6 +9,7 @@ export interface DshTaskRequest {
     dial: DshDialer;
     /** Recheck the authenticated private actor, switch revision, command and resource grants. Throw on any change. */
     authorize: () => void;
+    canDispatch?: () => boolean;
     signal: AbortSignal;
     request: BotTaskDirectoryRequest & {
         scopeDigest: string;

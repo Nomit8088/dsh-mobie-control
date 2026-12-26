@@ -25,6 +25,7 @@ export declare class CoordService {
     private readonly executing;
     private readonly stop;
     private draining;
+    get hasActiveWork(): boolean;
     private nextCheck;
     constructor(ledger: BotLedger, admission: BotAdmissionController, dsh: BotDshDispatch, now: () => number, readText: (s: BotAuthenticatedSession, thread: string, id: string) => string | null, publisher: () => BotNotificationPublisher | undefined);
     withSource<T>(conn: Peer, session: BotAuthenticatedSession, run: () => T, turnId?: string, text?: string): T;

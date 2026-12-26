@@ -78,6 +78,8 @@ export class BotMcpConnections {
     #fetch;
     #attempts = new Map();
     #refreshes = new Map();
+    #probes = 0;
+    get hasActiveWork() { return this.#refreshes.size > 0 || this.#probes > 0; }
     #shutdown = new AbortController();
     constructor(options, store, platformId, platformOrigin, assertAccess, now) {
         this.options = options;
@@ -223,7 +225,9 @@ export class BotMcpConnections {
             this.saveServers(attempt.accountKey, loaded.row, loaded.servers.map(item => item.serverId === updated.serverId ? updated : item));
             this.endAttempt(attempt, "connected");
             // Best-effort tool discovery so the App immediately sees discovered tools after OAuth.
-            void this.probeAndPersistTools(attempt.session, attempt.accountKey, updated.serverId).catch(() => { });
+            this.#probes++;
+            void this.probeAndPersistTools(attempt.session, attempt.accountKey, updated.serverId)
+                .catch(() => { }).finally(() => { this.#probes--; });
             return true;
         }
         catch {

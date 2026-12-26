@@ -469,6 +469,8 @@ export class TaskFileStore {
     await this.#copies.get(snapshotId);
   }
 
+  get hasActiveWork() { return this.#copies.size > 0 || this.#cleanup !== null; }
+
   /** Abort every in-flight copy (shutdown). Their rows end `failed`/`revoked`; staging files are removed. */
   async close(): Promise<void> {
     for (const controller of this.#active.values()) controller.abort(new BotError("dsh/unavailable"));

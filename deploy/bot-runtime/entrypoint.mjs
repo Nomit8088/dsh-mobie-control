@@ -206,6 +206,15 @@ async function main() {
   const mcpOptions = readMcpOptions(publicOrigin, connectorKey);
   const mailOptions = readMailOptions(connectorKey);
   const runtime = createBotRuntimeServer({
+    upgradeGateFile: process.env.BOT_UPGRADE_GATE_FILE,
+    onServing: catalog => startBotModelConfigPolling(configPath, catalog, {
+      nodeId: config.nodeId,
+      platformId: config.platformId,
+      onError(stage) {
+        const message = stage === "read" ? "could not read the config file" : "invalid config identity, JSON or models list";
+        process.stderr.write(`[bot-runtime] model config reload skipped (${message})\n`);
+      },
+    }),
     config,
     nodeKeyPair,
     defaultSearch,
@@ -237,11 +246,9 @@ async function main() {
   }
 
   let shuttingDown = false;
-  let stopModelConfigPolling;
   const shutdown = async signal => {
     if (shuttingDown) return;
     shuttingDown = true;
-    stopModelConfigPolling?.();
     process.stderr.write(`[bot-runtime] received ${signal}, shutting down gracefully...\n`);
     try {
       await runtime.stop();
@@ -256,16 +263,6 @@ async function main() {
   process.once("SIGTERM", () => void shutdown("SIGTERM"));
 
   const listening = await runtime.start();
-  if (!shuttingDown) {
-    stopModelConfigPolling = startBotModelConfigPolling(configPath, runtime.modelCatalog, {
-      nodeId: config.nodeId,
-      platformId: config.platformId,
-      onError(stage) {
-        const message = stage === "read" ? "could not read the config file" : "invalid config identity, JSON or models list";
-        process.stderr.write(`[bot-runtime] model config reload skipped (${message})\n`);
-      },
-    });
-  }
   const enabledConnectors = [
     ...(cliOptions?.github ? ["github"] : []),
     ...(googleOptions ? ["google"] : []),

@@ -9,6 +9,7 @@ import { PlatformBotPush } from './platform-bot-push.ts';
 import { PlatformControl } from './platform-control.ts';
 import { PlatformSigning } from './platform-signing.ts';
 import { type ProofIdentity } from './platform-proof.ts';
+import { PlatformUpgradeLedger } from './platform-upgrade-ledger.ts';
 import type { PlatformStore } from './platform-store.ts';
 import type { PlatformReleaseCatalog } from './platform-release.ts';
 import { PlatformPush } from './platform-push.ts';
@@ -18,6 +19,7 @@ export declare class PlatformApi {
     private readonly skillUploads;
     private readonly nas;
     private readonly proofs;
+    readonly upgrades: PlatformUpgradeLedger;
     private readonly botProofs;
     private readonly web;
     private readonly versions;

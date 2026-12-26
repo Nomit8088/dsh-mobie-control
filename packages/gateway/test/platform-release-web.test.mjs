@@ -294,16 +294,16 @@ test('normal Web release forms, permission fences and pinned read-only HTTPS use
     assert.equal(response.status, 200, response.text);
     return JSON.parse(response.text);
   };
-  await t.test('upgrade center requires an admin Web session and has no execution routes', async () => {
+  await t.test('upgrade center requires an admin Web session and rejects untyped form submissions', async () => {
     assert.ok((await get('/console', admin)).text.includes(`href="${center}"`));
     assert.ok(!(await get('/me/versions', user)).text.includes(`href="${center}"`));
     assert.equal((await get(upgrades)).status, 401);
     for (const path of [upgrades, center]) {
       assert.equal((await get(path, user)).status, 403);
       assert.equal((await get(path, { headers: { ...admin.headers, ...uploadHeaders } })).status, 403);
-      assert.equal((await post(path, {}, admin)).status, 404);
+      assert.equal((await post(path, {}, admin)).status, path === center ? 404 : 403);
     }
-    assert.equal((await post(`${upgrades}/preflight`, {}, admin)).status, 404);
+    assert.equal((await post(`${upgrades}/preflight`, {}, admin)).status, 403);
     assert.equal((await download(upgrades)).status, 404);
     const health = JSON.parse((await get('/healthz/trust')).text);
     assert.deepEqual((await snapshot()).gateway.trust, health);

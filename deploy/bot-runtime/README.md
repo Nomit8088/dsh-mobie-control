@@ -69,9 +69,9 @@ P6 计划协调的 `dshDispatch.coordPlan` 默认关闭，`coordMaxConcurrent` �
    ```
    [Caddyfile.bot.example](./Caddyfile.bot.example) 假定 Caddy 与节点同机，回源到 `127.0.0.1:8788`。节点在另一台机器时，让反代主机和节点加入同一 tailnet：节点用 `tailscale serve --bg --tcp 8788 tcp://127.0.0.1:8788` 把回环端口暴露到 tailnet，Caddy 改为 `reverse_proxy <节点 tailnet IP>:8788`，反代主机以 `--shields-up` 入网，不接受入站连接。不要再维护 SSH 反向隧道。当前生产拓扑见[本机工具链](../../docs/shared/local-toolchain.md#本机外置盘-bot-运行时容器联调验收用)。
 
-   节点启动后会拉取 `/api/v1/trust/keys`（root 签名的统一信任文档）、校准签名时间并向 Gateway 发起 `pending` 节点注册。旧版节点保存的 Bot keyset 信任会被丢弃并重新引导。管理台的运行时版本默认取自 [Bot Runtime 包版本](../../packages/bot-runtime/package.json)，已有部署如设置了 `BOT_RUNTIME_VERSION`，仍优先上报该值。
+   节点启动后会拉取 `/api/v1/trust/keys`（root 签名的统一信任文档）、校准签名时间并向 Gateway 发起 `pending` 节点注册。旧版节点保存的 Bot keyset 信任会被丢弃并重新引导。默认上报 [Bot Runtime 包版本](../../packages/bot-runtime/package.json)。仅未启用升级门控的部署可用 `BOT_RUNTIME_VERSION` 覆盖版本；受管节点始终上报实际包版本。
 
-   已批准并启用的节点向 Gateway 发送[只读升级观测](../../docs/bot/architecture.md#节点升级观测)，每次请求完成后约 30 秒重新采样。旧 Gateway 拒绝新路径时等待 15 分钟再探测，原有业务继续运行。`actualReference` 在启动时按相对路径排序，对运行包 `lib` 下的 JavaScript 文件名、字节数和内容计算 SHA-256。无法读取构建时显示未知。该摘要只标识 Bot 构建，不能证明 OCI 镜像来源或与候选镜像一致。模型热更新不改变摘要。无需挂载 Docker socket 或新增端口。
+   已批准并启用的节点向 Gateway 发送[升级观测](../../docs/bot/architecture.md#节点升级观测)，每次请求完成后约 30 秒重新采样。旧 Gateway 不支持新路径时等待 15 分钟再探测。节点的 `actualReference` 在启动时按相对路径排序，对运行包 `lib` 下的 JavaScript 文件名、字节数和内容计算 SHA-256，无法读取时显示未知。模型热更新不改变摘要。普通部署保持只读观测，无需新增端口。启用[宿主机升级代理](#宿主机升级代理)后，只有运行构建可读且存储契约检查通过时才声明 `upgrade/v1/drain` 和 `upgrade/v1/bot-host-agent`。`databaseVersion=1` 表示共同可读的存储契约代次。代理另从 Docker 核实 OCI 引用，并用 `buildReference` 与节点 JS 摘要交叉核对。[观测实现](../../packages/bot-runtime/src/upgrade-observation.ts)
 
 4. **在 Gateway 管理台审核并配置账号策略**：
    - 登录 Gateway 管理台 → 「Bot 与节点」（`/console/bots`）或「运行概览」待办中心批准新注册的 Bot 节点。
@@ -332,3 +332,267 @@ node deploy/bot-runtime/backup-sqlite.mjs \
 2. `restore` 要求相同节点与 Runtime 版本，默认要求配置一致。核对实际构建和数据库兼容性，版本号相同也可能有不同代码。创建和运行入口持有共享恢复锁，恢复独占 `.restore-lock.sqlite`。创建另锁定各库，不能代替停写。遇忙、目录替换、旧锁或锁丢失时暂停排查，禁止删锁抢占。
 3. 中断时保留 `.restore-journal.json`、暂存目录和原恢复点，核实没有其他恢复进程后用同一恢复点继续。新容器入口阻止未完成恢复时启动，旧入口或直接启动不能假定有此保护。文件系统需支持可靠的 SQLite 锁、重命名和同步落盘。
 4. 保持写入关闭，核对 Gateway 当前授权、原主机回执及资源占用。不得联退 Bot 和宿主命令日志，不能从快照缺项推断从未发送。冲突或无法证明时保留未知，禁止重发。参见[兼容规则](../../docs/shared/compatibility.md)。
+
+## 宿主机升级代理
+
+适用于 Linux 单节点、单写者部署。先将节点人工迁移到可回退的固定镜像，再启动[代理](upgrade-agent.mjs)并审批。缺少可信基线、专用 Docker 或可靠本地持久盘时，保留只读观测。下列 Bash 示例使用 `/opt/cetus` 检出、Node.js 24、Docker Compose v2 和 systemd。按实际环境更换专用 Docker 地址、项目名和覆盖文件，先在隔离副本核验。任一步失败即停下查证。
+
+### 账号、目录与密钥
+
+1. 由部署管理员准备只读代码和依赖。在仓库根运行 `pnpm install --frozen-lockfile` 和 `pnpm --filter @dsh-mobile/protocol build`，核实 `/usr/bin/node`、`docker compose version`。创建无登录权限的系统用户和同名组 `cetus-upgrade-agent`，不给 sudo、共享宿主 Docker socket 或通用 `docker` 组权限。能控制 Docker 守护进程就能控制其容器与挂载，项目名无法隔离权限。仅授予该节点专用守护进程的本机 Unix socket 访问权，限制可挂载路径，禁止其他工作负载和并行部署。Docker 必须看见同一主机路径、项目和原数据卷。更换守护进程前先停写迁移并验证卷，切勿接入空卷。
+2. 以下以管理员身份一次性初始化，假定容器 `10001:10001` 在宿主同号映射；启用用户命名空间时按实际映射调整目录和 token 的数字属主、组。确认目录全新，已有部署禁止覆盖私钥、令牌、门控或状态库。
+
+```bash
+set -euo pipefail
+cd /opt/cetus
+agent=cetus-upgrade-agent
+cfg=/etc/cetus-upgrade-agent
+gate=/var/lib/cetus-upgrade-gate
+install -d -o root -g "$agent" -m 0750 "$cfg"
+install -d -o "$agent" -g "$agent" -m 0700 "$cfg/docker" /var/lib/cetus-upgrade-agent
+install -d -o "$agent" -g 10001 -m 0750 "$gate"
+install -d -o 10001 -g 10001 -m 0700 /var/lib/cetus-upgrade-restore
+install -o root -g "$agent" -m 0640 deploy/bot-runtime/upgrade-agent.config.example.json "$cfg/config.json"
+test ! -e "$cfg/agent-ed25519.pem" && test ! -e "$gate/token" && test ! -e "$gate/gate" || exit 1
+(umask 077; openssl genpkey -algorithm ED25519 -out "$cfg/agent-ed25519.pem")
+chown "$agent:$agent" "$cfg/agent-ed25519.pem"
+chmod 0600 "$cfg/agent-ed25519.pem"
+(umask 077; node -e 'console.log(require("node:crypto").randomBytes(32).toString("base64url"))' > "$gate/token")
+printf 'isolated\n' > "$gate/gate"
+chown "$agent:10001" "$gate/token" "$gate/gate"
+chmod 0640 "$gate/token" "$gate/gate"
+```
+
+3. 按[配置示例](upgrade-agent.config.example.json)填写 `config.json`。`platformOrigin` 为公网 HTTPS origin，`platformId` 与节点一致，`targetId` 填已审核并启用的 `nodeId`，`releaseTarget` 与镜像架构及离线清单 `target` 一致。`project` 取现有容器的 `com.docker.compose.project` 标签。`composeFiles` 依次填写基础编排、现有 DNS/端口/只读挂载等全部覆盖、[升级覆盖](docker-compose.upgrade.yml)的绝对路径。不得包含生成的镜像覆盖。`gateDir`、`restoreDir` 与固定 `stateDir=/var/lib/cetus-upgrade-agent` 不得相互嵌套，路径不含逗号。可选 `drainTimeoutMs`、`healthTimeoutMs` 默认为 60000、120000，均为 1 至 300000 的整数。对照[恢复点组件](restore-point.mjs)逐项盘点，仅对确认从未使用的组件设置如 `"allowAbsent":["knowledge.sqlite","knowledge-git"]`；`ledger.sqlite` 必须存在，禁止用缺省声明掩盖数据丢失。
+4. 发布者按[离线清单指南](../../docs/releases.md#bridge-与-bot-runtime-离线清单)经受控渠道分发独立 Ed25519 **公钥**，另经可信线下渠道交付原始 32 字节的 SHA-256 指纹。管理员安装到 `$cfg/release-public.key`（root 属主、代理组、0640，43 字符无填充 base64url，可有一个末尾换行）。配置、公钥和私钥均为单硬链接普通文件，不用符号链接。代理私钥、节点私钥、平台根和叶子密钥、离线发布密钥分别独立。离线私钥不得进入 Gateway、代理或容器。用以下命令独立核对完整指纹，Gateway 侧对 `CETUS_RELEASE_PUBLIC_KEY` 对应的原始字节同样复核。不得从待验清单或升级响应接受新公钥。
+
+**从指纹检查起，代理侧命令在 `/opt/cetus` 以代理用户执行**。管理员可通过 `sudo -u cetus-upgrade-agent -H /bin/bash` 进入受控维护会话，再 `cd /opt/cetus`。私钥必须归当前 UID 所有。不要输出整个配置对象。
+
+```bash
+node --input-type=module <<'NODE'
+import { loadAgentConfig } from './deploy/bot-runtime/upgrade-agent.mjs';
+import { createHash } from 'node:crypto';
+const { releaseKey, executorId, publicKey, targetId } = loadAgentConfig();
+const fingerprint = key => createHash('sha256').update(Buffer.from(key, 'base64url')).digest('hex');
+console.log('release', fingerprint(releaseKey));
+console.log('agent', targetId, executorId, fingerprint(publicKey));
+NODE
+```
+
+发布公钥人工轮换前暂停新预检，核清在途和未知操作。线下复核新指纹，同步更新 Gateway 和所有代理，重启加载，再以新钥签署并校验候选。两端各信任一把发布公钥，记录新旧指纹和切换时间，旧签名不自动继承。
+
+### 专用 Docker 与私有镜像
+
+代理固定允许 `ghcr.io/nomit8088/cetus-bot`，Gateway 对应配置 `CETUS_BOT_REPOSITORIES=ghcr.io/nomit8088/cetus-bot`。给专用机器账号该私有包的读取权限，使用仅含 `read:packages` 的 GitHub classic PAT，组织要求时完成 SSO 授权。避免写包、删包及额外仓库权限。令牌只经标准输入交给 Docker，优先用服务可访问的凭据助手；否则严格保护 `DOCKER_CONFIG`，其中凭据编码不提供加密。禁止将令牌传入 Bot、Gateway、仓库或日志。轮换时用新凭据拉取固定引用验证后再撤旧凭据。
+
+```bash
+set -euo pipefail
+export DOCKER_HOST=unix:///run/cetus-bot-docker/docker.sock
+export DOCKER_CONFIG=/etc/cetus-upgrade-agent/docker
+export BOT_CONFIG_DIR=/etc/cetus-bot BOT_ENV_FILE=/etc/cetus-bot/bot.env
+export BOT_UPGRADE_DIR=/var/lib/cetus-upgrade-gate
+unset DOCKER_CONTEXT
+state=/var/lib/cetus-upgrade-agent
+points=/var/lib/cetus-upgrade-restore
+override="$state/docker-compose.upgrade.override.yml"
+repo=ghcr.io/nomit8088/cetus-bot
+read -r -p 'GHCR 只读账号: ' gh_user
+read -rs -p 'GHCR 只读令牌: ' gh_token; printf '\n'
+printf '%s' "$gh_token" | docker login ghcr.io --username "$gh_user" --password-stdin
+unset gh_token
+```
+
+仅让代理读取 Compose 展开所需的文件，例如用文件 ACL 授予 `bot.env` 只读和父目录穿越权限，避免向代理开放节点签名私钥。不要将完整 `docker inspect`、`docker compose config` 或环境变量输出贴入工单。共享 token 为独立 256 位随机数，代理和容器从同一目录读取。容器只读挂载 `/run/cetus-upgrade`，只向宿主 `127.0.0.1:17991` 发布控制口。隔离容器网络，禁止 Caddy、Tailscale Serve、公网或其他容器访问；控制端拒绝转发头与 Origin。轮换 token 须在无在途操作时停止代理和节点，原子更新并保持权限后重启两端。[回环控制](../../packages/bot-runtime/src/upgrade-control.ts)
+
+### 首次从本地 build 迁移
+
+**先固定可恢复的旧版基线。** 本地构建的 image ID、浮动标签、重新打标或节点 JS 摘要均无法代替 `RepoDigests`。准备已签名、未过期、支持门控的旧版镜像清单，以下假定已通过受控渠道保存为 `/etc/cetus-upgrade-agent/baseline.json`。先验证它，再从同一份清单取 `reference`。核对清单版本、架构、兼容性和本地数据迁移路径。旧版和候选均须来自固定仓库，含 `io.cetus.upgrade-gate=v1`、用户 `10001:10001`、[标准入口](entrypoint.mjs)与可用的旧版恢复工具。保留原本地构建、编排、配置、主密钥和独立停写备份，不能依赖首次迁移自动回退。
+
+```bash
+baseline=/etc/cetus-upgrade-agent/baseline.json
+node tools/release/release-manifest.mjs verify --input "$baseline" \
+  --public-key-file /etc/cetus-upgrade-agent/release-public.key --bot-repository "$repo"
+old=$(node -p 'require(process.argv[1]).reference' "$baseline")
+docker pull "$old"
+docker image inspect --format '{{json .RepoDigests}} {{.Config.User}} {{json .Config.Entrypoint}} {{index .Config.Labels "io.cetus.upgrade-gate"}}' "$old"
+docker run --rm --pull never --network none --read-only --user 10001:10001 \
+  --cap-drop ALL --security-opt no-new-privileges:true --entrypoint node "$old" \
+  --input-type=module -e 'import * as r from "/opt/cetus-bot/deploy/bot-runtime/restore-point.mjs";
+    if (![r.createBotRestorePoint,r.verifyBotRestorePoint,r.restoreBotRestorePoint].every(f=>typeof f==="function")) process.exit(1)'
+```
+
+确认 `RepoDigests` 含完整 `$old`。以下沿用同一 Bash 会话，项目名和原有 `-f` 列表务必与实际部署一致，所有路径用绝对路径。若原来有隐式覆盖，也要显式列出。先记录唯一旧容器、项目标签、挂载卷名及配置来源，确认专用守护进程中无第二写者。冻结业务入口、计划和后台写入，核对全部在途任务与回执，等工作自然结束后停机。
+
+```bash
+base=(docker compose -p bot-runtime -f /opt/cetus/deploy/bot-runtime/docker-compose.yml)
+# 有额外覆盖时在这里按原顺序追加，例如 base+=(-f /etc/cetus-bot/deployment.yml)
+full=("${base[@]}" -f /opt/cetus/deploy/bot-runtime/docker-compose.upgrade.yml -f "$override")
+cid=$("${base[@]}" ps -q bot-runtime)
+docker container inspect --format '{{index .Config.Labels "com.docker.compose.project"}} {{index .Config.Labels "com.docker.compose.project.config_files"}} {{json .Mounts}}' "$cid"
+volume=$(docker container inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/cetus-bot"}}{{.Name}}{{end}}{{end}}' "$cid")
+test -n "$volume"
+```
+
+人工确认项目、卷和配置匹配并完成停写准备后，才执行以下停机命令。
+
+```bash
+docker stop --timeout -1 "$cid"
+test "$(docker container inspect --format '{{.State.Status}}' "$cid")" = exited
+test -z "$(docker ps -q --filter volume="$volume")"
+```
+
+按[节点停写恢复点](#节点停写恢复点)用原版本工具或经验证的独立卷备份完成首次迁移前保护。验证可恢复后再执行以下步骤。仅首次创建镜像覆盖，后续由代理原子替换。**以后手工运行 Compose 必须保持相同的 `-p` 和有序 `-f`，最后始终是 `-f "$state/docker-compose.upgrade.override.yml"`**。禁止 `up --build`、`down -v`、并发重建或清理回退镜像。
+
+```bash
+test "$(<"$BOT_UPGRADE_DIR/gate")" = isolated
+node -e 'require("node:fs").writeFileSync(process.argv[1],JSON.stringify({services:{"bot-runtime":{image:process.argv[2]}}})+"\n",{flag:"wx",mode:0o600,flush:true})' "$override" "$old"
+"${full[@]}" config --quiet
+"${full[@]}" up --no-start --force-recreate --no-build --no-deps --pull never bot-runtime
+cid=$("${full[@]}" ps -aq bot-runtime)
+test "$(docker container inspect --format '{{.Config.Image}}' "$cid")" = "$old"
+test "$(docker container inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/cetus-bot"}}{{.Name}}{{end}}{{end}}' "$cid")" = "$volume"
+docker container inspect --format '{{json .HostConfig.PortBindings}} {{json .Mounts}} {{.HostConfig.ReadonlyRootfs}} {{.Config.User}}' "$cid"
+```
+
+确认只有一个容器，原数据卷可写，配置和门控目录只读，保留 DNS、端口和原覆盖，无 Docker socket、额外权限或宿主网络，所有映射都限定 `127.0.0.1`。启动后使用以下只读探针，按实际业务映射修改 `8788`。探针从文件读取 Bearer，不把令牌放到命令行。
+
+```bash
+docker start "$cid"
+upgrade_status() {
+  node --input-type=module <<'NODE'
+import { readFileSync } from 'node:fs';
+const token = readFileSync(process.env.BOT_UPGRADE_DIR + '/token','utf8').trim();
+const res = await fetch('http://127.0.0.1:17991/internal/upgrade/status', {
+  redirect:'error', signal:AbortSignal.timeout(5000), headers:{authorization:'Bearer ' + token}
+});
+if (!res.ok) throw new Error(String(res.status));
+console.log(await res.json());
+NODE
+}
+upgrade_status
+curl --fail --silent --show-error http://127.0.0.1:8788/healthz
+```
+
+等到 `state=isolated`，核对节点、版本、JS 摘要、健康、数据库代次和升级能力。隔离探活通过仍不能代表已对外服务。**以下仅用于无升级操作的首次人工放量**。停掉隔离实例，确认没有其他写者后，持久化 `serving` 再启动同一容器。运行中仅修改文件不会调用 `resume`。
+
+```bash
+docker stop --timeout -1 "$cid"
+test -z "$(docker ps -q --filter volume="$volume")"
+node --input-type=module -e 'import {atomicWrite} from "./deploy/bot-runtime/upgrade-switch-docker.mjs"; process.umask(0o022); atomicWrite(process.env.BOT_UPGRADE_DIR+"/gate","serving\n")'
+docker start "$cid"
+upgrade_status
+```
+
+待节点完成注册与上报，核实 `state=serving`、`reported=true`、`health=healthy`、`authEpoch` 与授权相符。用代理相同环境执行现场核验，检查实际 OCI、容器 ID、编排文件顺序、单写者、业务健康和旧镜像恢复工具。该检查会启动无网络临时工具容器，以只读方式盘点卷组件并测试恢复目录可写。检查时不要并行操作。升级期间冻结 `bots.json`、密钥、环境及编排变更，避免配置摘要漂移中断切换。
+
+```bash
+node --input-type=module <<'NODE'
+import { loadAgentConfig } from './deploy/bot-runtime/upgrade-agent.mjs';
+import { inspectCurrent } from './deploy/bot-runtime/upgrade-switch.mjs';
+const { currentVersion, currentReference, buildReference, containerId } = await inspectCurrent(loadAgentConfig());
+console.log({ currentVersion, currentReference, buildReference, containerId });
+NODE
+```
+
+### 安装、审批和日常升级
+
+**受管数据卷只允许使用卷根目录。** `/var/lib/cetus-bot` 必须直接挂载具名卷根目录。代理同时检查有效 Compose 声明中的 `volume.subpath` 和容器 `HostConfig.Mounts` 中的 `VolumeOptions.Subpath`。任一侧非空都按 `upgrade/compose-drift` 拒绝，即使两侧指向同一子目录。卷名和 `Mounts.Source` 相同仍可能看到不同的业务数据。预检、快照和恢复工具都读取卷根目录，`allowAbsent` 不改变此限制。
+
+已有子目录部署须先人工迁移。暂停升级代理和业务写入，记录原卷名、子目录和实际运行实例，确认无其他写者。停机前先按下文保全可能存在的临时挂载数据。停写后分别备份卷根和实际业务子目录。若两处都有账本，应先核查操作历史和任务文件，确认权威数据并处理分叉。不要直接删除 `subpath` 后启动，也不要用旧根目录恢复点覆盖子目录。将确认一致的业务数据复制到独立新卷根目录，保留属主和权限，验证各库完整性、业务记录及任务文件。人工调整 Compose，隔离启动单实例并核对实际挂载和节点身份，经复核后按首次迁移流程重建可信基线并恢复服务。保留原卷和备份供核查。
+
+首次及后续检查都逐一比对实际挂载与编排声明的来源、目标、类型和读写状态，同时核对容器端口、协议、宿主 IP 及发布端口。运行中检查 `HostConfig.PortBindings` 和 `NetworkSettings.Ports`，未启动时只核对前者。未发布的 EXPOSE 不计为额外发布端口。实际多出只读挂载或回环端口也会阻断排空，不会把缺失配置写成首次基线。应先补齐原有覆盖文件及其顺序，再重新检查。
+
+**临时挂载与数据保全。** 在首次建立基线前、排空前以及候选创建后启动前，代理核对服务级 `tmpfs` 与 Docker `HostConfig.Tmpfs` 的目标及选项，保留选项顺序。长格式 `volumes` 中的 `type: tmpfs` 同时核对 `HostConfig.Mounts` 的大小、模式和只读标志以及 `Mounts` 的实际目标和读写状态。保留基础 `/tmp` 和 `/dev/shm`。不接受重复目标、非规范路径、无法解释的差异或遮挡保护路径的额外挂载。
+
+保护范围包括 `/var/lib/cetus-bot`、`/etc/cetus-bot`、`/run/cetus-upgrade`（含 `/var/run/cetus-upgrade`）、`/opt/cetus-bot` 和 `/usr/local/bin/node`，以及这些路径的父目录和子路径。禁止把 `task-files`、`knowledge-git`、`managed-skills` 或数据库放在临时挂载上，即使当前与新配置一致也会拒绝。`allowAbsent` 不能豁免。若现有容器已使用危险 tmpfs，**保持容器运行，不要先停机、重建或重启宿主机**。先暂停业务写入，从仍在运行的容器单独导出并校验临时数据，再核对底层卷中被遮挡的原数据，人工合并并验证备份后才能安排迁移。仅备份数据卷无法捕获 tmpfs 中的文件。
+
+首次现场核验会在代理状态目录持久化 `compose.sha256`，记录项目、有序编排文件和去除镜像字段后的有效服务配置。后续检测到漂移时停止。人工修改端口、DNS、环境或挂载前，冻结升级并核清所有未结操作，停代理，保全原配置与该摘要。人工核对变更后的配置、实际容器、旧镜像和唯一卷后，把旧摘要归档到状态目录外的受保护位置，再执行上面的 `inspectCurrent` 重新建立基线。仅变更模型目录无须重建编排基线。
+
+管理员安装[服务单元](upgrade-agent.service)。示例通过 drop-in 补齐专用 Docker 与 Compose 变量；其他影响编排展开结果的环境变量也必须与迁移时一致。`ProtectHome` 和 `PrivateTmp` 下不要依赖主目录或临时目录。确认门控、恢复目录和 socket 预先可用，服务启动时能读取配置和凭据。
+
+```bash
+cd /opt/cetus
+install -m 0644 deploy/bot-runtime/upgrade-agent.service /etc/systemd/system/upgrade-agent.service
+install -d -m 0755 /etc/systemd/system/upgrade-agent.service.d
+cat > /etc/systemd/system/upgrade-agent.service.d/node.conf <<'UNIT'
+[Service]
+Environment=DOCKER_HOST=unix:///run/cetus-bot-docker/docker.sock
+Environment=BOT_CONFIG_DIR=/etc/cetus-bot
+Environment=BOT_ENV_FILE=/etc/cetus-bot/bot.env
+UNIT
+systemctl daemon-reload
+systemctl enable --now upgrade-agent.service
+journalctl -u upgrade-agent.service -n 30 --no-pager
+```
+
+1. 代理用独立密钥向 Gateway 注册。核对宿主启动日志、线下记录和 `/console/upgrades` 中的 `uag_…`、`bn_…`、完整代理公钥指纹。管理员密码复核批准一对一绑定，确认授权代次、代理在线、版本及两端 JS 摘要一致。代理每轮结束约 15 秒后再查，空闲时不持续打印日志。绑定错误或密钥泄露时先隔离宿主，在管理台复核密码撤销；撤销无法停止已投递动作。换钥或授权代次变化时核清旧操作，停代理、撤销绑定、完整保全旧状态与身份，再以新密钥和独立新状态登记。禁止清空旧账本后复用身份。
+2. 按[Gateway 单节点升级](../../docs/gateway/operations.md#bot-单节点升级)发布唯一、版本更高且摘要不同的候选。检查可用空间足以同时保留两镜像、完整恢复点、恢复暂存和原数据。待聊天、计划、定时任务、Git、浏览器、电脑控制和受管任务全部空闲后预检。记下 `uop_…`，原管理员在 10 分钟内密码确认。代理核验平台签名时间、信任链、短期意图、离线清单、仓库、目标与现场证据。`queued` 未投递可取消；已投递须等 `cancel-requested` 获代理确认。`accepted` 起禁止取消。用原操作时间线查状态，不重复提交。
+3. [切换器](upgrade-switch.mjs)写 `draining` 并请求 `POST /internal/upgrade/drain`，等待自然排空。明确忙碌超时后恢复旧服务并报失败。确认 `drained` 后无限期等待容器正常停止，不强杀；命令超时须查实际状态。持久化 `isolated`，用**原镜像**在无网络临时容器中 `create`、`verify` 恢复点，记录 `rp_…`，然后拉取固定镜像，仅替换最后的 `image` 覆盖，先核查新建容器再启动。[Docker 操作和校验](upgrade-switch-docker.mjs)
+4. 仅在放量前、仍能证实隔离且具有已核验恢复点时，明确的拉取失败、启动失败或首启探活超时才触发自动回滚。代理先停止候选，再验证恢复点、原镜像，以原工具 `restore`，启动旧版并核对原版本、OCI、JS 和健康，最终以 Gateway 结算 `rolled-back` 为准。**一旦持久写入 `serving` 即视为可能已经接流**，即使随后 `POST /internal/upgrade/resume` 的回执丢失，也禁止自动回灌旧卷。代理继续核对探活、重新注册和上报；Gateway 与节点交叉核验后才记 `reconciled`。
+
+### 断电、失联与结果未知
+
+代理在每个写动作发出前等待在途心跳并重新确认阶段。收到拒绝、断联、回报不匹配后，本次切换停止，已发出的 Docker 命令仍须现场查证。重启只核对未结操作，不自动重演。遇到 `upgrade/evidence-mismatch` 时对照事件中的实际运行证据与未执行声明，禁止把冲突解释成成功取消。
+
+代理在候选启动前独占创建 `$BOT_UPGRADE_DIR/isolation.lock`，内容为本次操作号。锁存在时改写 `gate` 为 `serving` 也不能让支持该锁的 Bot 接流。隔离期间禁止手工替换两文件。代理持有原文件描述符，检查文件身份及变更时间，在实际回灌命令发出前再次核实锁、闸门及唯一写者。即使文件内容已改回 `isolated`，检测到替换也停止。正常放量前由代理解除隔离锁，中断可能留锁。**不要通过删锁重试升级**。按下列步骤排查，保留锁直到第 4 步获得人工放量批准。已停代理、停容器、核清写者和操作号、排除在途恢复命令并验证数据后，才可将匹配的隔离锁归档至受保护目录，再原子写入 `serving`。该锁与恢复工具的内部锁独立，禁止手工解除恢复工具锁。
+
+1. 先查 `systemctl status upgrade-agent.service`、`journalctl -u upgrade-agent.service`、原操作时间线与宿主状态。代理约每 30 秒续报阶段，执行或等待取消确认时失联可在 10 分钟后进入 `unknown`。重启会用固定 `agent.sqlite` 中的绑定、信任、时间、操作和单调序号核对未完成项，尝试报未知，不自动重演切换。不能仅因服务重新运行推断升级完成。禁止删库、降序号、改平台时间或重复启动代理。
+2. `unknown` 锁定目标。管理员停止代理 `systemctl stop upgrade-agent.service`，冻结入口、计划和其他编排写者；确认没有残留 Docker 作业、临时恢复容器或外部写者。保全状态目录、门控、最终覆盖、恢复点和现场卷。恢复专用 Docker、磁盘和网络后，用同一环境及有序编排执行 `"${full[@]}" ps -a`，用前述定向 inspect 和 `upgrade_status` 核对唯一容器、卷、真实镜像、版本、JS、授权、门控及健康。断电后 `draining` 启动会进入 `failed`，`isolated` 不自动接流。不要把改写门控当作完成排空的证明。
+3. 若 `serving` 已写入、门控历史无法证明或可能已有外部副作用，保留最新数据，先在副本核对命令、回执和数据兼容性，再经人工批准修复前进或制定数据保留型回退。**禁止直接恢复旧快照**。若能证明始终未放量、所有写者停止，且需要恢复，先用原镜像验证唯一匹配的停写恢复点。`restoreDir/point_…` 是随机目录名，按 `manifest.json` 的 `id` 匹配 `rp_…`，不能用操作 ID 拼目录。以下以代理用户在前述环境执行，`old` 必须重新核对为该次操作的原始 OCI 引用，`volume` 为原卷名，`point` 为核实的目录名，`version` 为原包版本。
+
+```bash
+tool=/opt/cetus-bot/deploy/bot-runtime/restore-point.mjs
+helper=(docker run --rm --pull never --network none --read-only --user 10001:10001
+  --cap-drop ALL --security-opt no-new-privileges:true --entrypoint node
+  --mount "type=bind,source=$points,target=/points,readonly")
+"${helper[@]}" "$old" "$tool" verify --restore-point "/points/${point:?}"
+```
+
+复核返回的 `id`、`manifestSha256`、`versions.runtime`、原节点、配置和主密钥，保全现有数据副本。仅在上述恢复条件全部满足并获批后执行下列写入。中断时保留 `.restore-journal.json` 和所有暂存目录，用相同工具与同一恢复点续做，禁止换点、强删锁或覆盖配置。
+
+```bash
+test "$(<"$BOT_UPGRADE_DIR/gate")" = isolated
+docker volume inspect --format '{{.Name}}' "${volume:?}"
+test -z "$(docker ps -q --filter volume="$volume")"
+"${helper[@]}" --mount "type=volume,source=$volume,target=/var/lib/cetus-bot" \
+  --mount "type=bind,source=$BOT_CONFIG_DIR/bots.json,target=/etc/cetus-bot/bots.json,readonly" \
+  "$old" "$tool" restore --restore-point "/points/${point:?}" --data-dir /var/lib/cetus-bot \
+  --config /etc/cetus-bot/bots.json --runtime-version "${version:?}"
+```
+
+4. 核实 `state=complete` 和 `restorePointId`。人工复核最后一份覆盖只指向已验证的原镜像，沿用首次迁移的 `full` 顺序重新创建单实例，复查卷和隔离探活。经独立批准恢复服务时先停隔离实例，确认无其他写者，原子写入 `serving` 后启动；此后再次适用放量边界。核实节点新上报晚于进入未知的时间。按[人工核查与结案](../../docs/gateway/operations.md#unknown-人工核查与结案)填写现场版本、节点 JS `sha256:…`、原因和脱敏证据文件的 64 位小写 SHA-256 摘要，密码复核后确认 `resolved`。结案只解除锁定。保留证据和原操作，确认身份、授权及单写者无误后 `systemctl start upgrade-agent.service`。缺少新观测、数据不一致或无法排除在途动作时，维持锁定并继续排查。
+
+## 隔离节点演练
+
+仅在可销毁的 Linux x86_64 虚拟机或独立挂载与网络命名空间运行。禁止使用共享 Docker、外部 Registry、现有数据卷和个人 Docker 配置。需要 Node 26、pnpm 11、OpenSSL、Docker、Compose 和原生 Registry 3。预先按锁文件安装依赖、构建协议和 Bot，准备与当前依赖一致的 P2 基础镜像。可在联网构建机用 `docker build -f deploy/bot-runtime/Dockerfile -t cetus-drill-base:isolated .` 构建，再将该测试镜像离线导入。演练只需 Node、Linux 原生依赖和编译产物，无需真实模型或连接器凭据。
+
+在**独立环境**内为临时 Docker 守护进程指定新建的 `--data-root`、`--exec-root`、`--pidfile` 和独立 Unix socket，传入 `--bip=172.31.91.1/24`。仅在此环境将 `upgrade.example.org` 解析到 `172.31.91.1`，开放该地址的 443 给测试 HTTPS 入口。原生 `registry serve` 使用独立存储，`http.addr` 设为 `127.0.0.1:5500`。检查 `docker ps -aq` 为空，项目不依赖宿主现有容器。以下从仓库根以临时机管理员运行，身份仅用于创建 10001 属主的测试目录、签发临时证书和监听 443。生产仍按前文使用受限独立账号。
+
+```bash
+set -euo pipefail
+unset DOCKER_CONTEXT NODE_TLS_REJECT_UNAUTHORIZED
+export DOCKER_HOST=unix:///run/cetus-drill/docker.sock
+evidence=$(mktemp -d)
+export DOCKER_CONFIG="$evidence/docker"
+mkdir -m 700 "$DOCKER_CONFIG"
+export NODE_EXTRA_CA_CERTS="$evidence/ca.pem" DRILL_TLS_KEY="$evidence/tls.key"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
+  -keyout "$DRILL_TLS_KEY" -out "$NODE_EXTRA_CA_CERTS" \
+  -subj /CN=upgrade.example.org -addext subjectAltName=DNS:upgrade.example.org
+base=$(docker image inspect -f '{{.Id}}' cetus-drill-base:isolated)
+DOCKER_BUILDKIT=0 bash deploy/bot-runtime/upgrade-drill-images.sh "$base" > "$evidence/refs"
+for mode in sub-new sub-old sub-both sub-different tmpfs-old tmpfs-new tmpfs-both; do
+  node deploy/bot-runtime/upgrade-drill.mjs "$evidence/refs" "$mode" | tee "$evidence/$mode.log"
+done
+node deploy/bot-runtime/upgrade-drill.mjs "$evidence/refs" | tee "$evidence/result.log"
+node deploy/bot-runtime/upgrade-drill.mjs "$evidence/refs" revoke | tee "$evidence/revoke.log"
+node deploy/bot-runtime/upgrade-drill.mjs "$evidence/refs" resume-lost | tee "$evidence/resume-lost.log"
+```
+
+四个 `sub-*` 场景分别覆盖仅新配置指定子目录、仅旧容器使用子目录、两侧使用同一子目录和两侧使用不同子目录。每组记录声明及实际卷挂载，核对拒绝前后的容器身份、健康、启动时间、门控、知识库记录和任务文件。只读挂载整卷复核根目录及两个测试子目录，仅原数据位置应有业务账本。
+
+[构建脚本](upgrade-drill-images.sh)只在临时上下文标记三个测试版本，向回环仓库推送并输出三条不可变引用。需要支持传统本地镜像 ID 构建的 Docker 引擎。[演练程序](upgrade-drill.mjs)建立临时 Gateway、不同身份的测试密钥、代理本地测试白名单与独立 Compose 项目。测试通过真实管理 API 登记并批准代理，发布签名清单，依次确认正常升级和故意启动失败的升级。失败镜像仅写测试标记，随后退出。期望第一笔 `reconciled`，第二笔 `rolled-back` 且原摘要重新在线。逐笔核对事件、恢复点 ID 与清单摘要、三库完整性及测试文件。回滚后另查恢复日志完成且隔离出的失败卷内有损坏标记。任一断言失败均应调查原操作。
+
+三个 `tmpfs-*` 场景分别只在旧容器、只在新配置、同时在两者的 `task-files` 上挂载 tmpfs。真实容器内写入哨兵，依次检查首次探测及直接调用切换器均拒绝，容器 ID 和启动时间不变、仍在服务、无基线及恢复点、哨兵仍可读，随后清理演练项目。其余演练先从同路径配置中分别移除只读挂载及回环端口，断言首次检查拒绝且没有写入基线，再恢复完整配置。`revoke` 在最终容器核验时撤销代理，要求 `unknown`、保持隔离且无 `resume`。`resume-lost` 在实际放量成功后插入测试 SQLite 记录并模拟回执丢失，要求 `unknown`、候选仍运行且新增记录保留。
+
+输出中的临时目录包含操作详情、恢复点及临时密钥。只导出脱敏的 `uop_*.json`、摘要、日志和工具版本，禁止归档整个目录。核实证据后销毁独立测试环境，脚本不清理其他 Docker 项目、镜像或卷。该演练不验证生产 GHCR、真实业务流量和 systemd 账号权限。

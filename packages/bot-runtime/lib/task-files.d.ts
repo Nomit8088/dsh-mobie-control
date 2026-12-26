@@ -107,6 +107,7 @@ export declare class TaskFileStore {
     snapshot(ctx: TaskFileCallContext, taskIdArg: string, exportId: string): Promise<BotTaskFileSnapshotResponse>;
     /** Await one in-flight copy (tests and shutdown). Resolves immediately when none is running. */
     waitForCopy(snapshotId: string): Promise<void>;
+    get hasActiveWork(): boolean;
     /** Abort every in-flight copy (shutdown). Their rows end `failed`/`revoked`; staging files are removed. */
     close(): Promise<void>;
     private runCopy;

@@ -675,6 +675,8 @@ export class BotAppConnections {
     });
   }
 
+  get hasActiveWork() { return this.#running.size > 0 || this.#queues.size > 0; }
+
   async close() {
     this.#closed = true;
     for (const item of this.#running) item.controller.abort(new BotError("turn/cancelled"));

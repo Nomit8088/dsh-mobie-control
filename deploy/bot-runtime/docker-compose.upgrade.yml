@@ -1,0 +1,16 @@
+# Opt in only after provisioning the host gate directory and a digest-pinned image.
+# Include this file after the existing deployment overrides, before the generated image override.
+services:
+  bot-runtime:
+    pull_policy: never
+    environment:
+      BOT_UPGRADE_GATE_FILE: /run/cetus-upgrade/gate
+    volumes:
+      - type: bind
+        source: ${BOT_UPGRADE_DIR:?set BOT_UPGRADE_DIR to the host gate directory}
+        target: /run/cetus-upgrade
+        read_only: true
+        bind:
+          create_host_path: false
+    ports:
+      - "127.0.0.1:17991:17991"

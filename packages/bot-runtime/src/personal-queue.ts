@@ -378,8 +378,8 @@ export class PersonalQueue {
     })));
   }
 
-  start() {
-    if (!this.timer) this.timer = setInterval(() => { void this.tick().catch(() => {}); }, 1000).unref();
+  start(canRun: () => boolean = () => true) {
+    if (!this.timer) this.timer = setInterval(() => { if (canRun()) void this.tick().catch(() => {}); }, 1000).unref();
   }
 
   async close() {

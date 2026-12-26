@@ -1,8 +1,13 @@
 # 模块兼容与依赖规则
 
-## 升级中心只读兼容性
+## 升级中心兼容性
 
 先部署支持四产品目录的 Gateway，再更新 Bridge 和 Bot Runtime。旧节点继续使用原有注册、轮询、ACK 和业务协议。独立观测可缺失，缺报、过期、未授权和离线都不能推断节点空闲或可执行升级。Bridge 当前只比较精确 DSH 版本。Bot 未提供统一数据库版本时保留未知。安装树或构建摘要不能直接等同于分发包或 OCI 摘要。App 的签名域和递增构建号保持原规则。[目录切换与恢复限制](../gateway/operations.md#升级中心和离线登记)
+
+- 升级控制面后核对 `bot` 域可用 leaf 的 `bot-upgrade-intent` 用途。[信任规划器](../../packages/gateway/src/trust-authority.ts)在旧钥缺少新增用途时发布新 `kid`，保留旧描述符。旧 Gateway 或未启用控制的 Bot 节点仅沿用原业务和可用观测。
+- 首次从本地 `build` 接入必须人工建立可回退基线。停写备份、验证恢复点并保留旧部署，在原项目与卷上切换到已验签、带 `io.cetus.upgrade-gate=v1` 且按 OCI digest 固定的镜像，按[宿主机代理指南](../../deploy/bot-runtime/README.md#宿主机升级代理)加入控制覆盖，保留已有覆盖顺序。先核对运行容器、配置、数据与健康，再审批代理。不能把本机镜像 ID 或 JS 摘要改写成 Registry 引用。旧镜像没有隔离与排空能力，无法通过远程升级完成这一步。
+- 预检要求代理与节点均在 60 秒新鲜期内、版本与 JS 摘要一致、节点健康且 `busy: false`，同时具备 `upgrade/v1/drain` 和 `upgrade/v1/bot-host-agent`。清单协议须一致，要求的业务能力均已提供，已确认的 `databaseVersion` 不低于 `minDatabaseVersion`。当前[存储基线](../bot/architecture.md#节点升级观测)为 `1`，未知或不足时阻断。只接受更高 `X.Y.Z` 和不同 digest，禁止通过同版重建或降版绕过预检。
+- 仅允许在放量前对明确的拉取失败、启动失败或隔离探活超时使用核验过的恢复点自动回退。放量后由运维核查新增写入、外部副作用和数据兼容性，再决定受控恢复方式。切换结果未知时先按原操作[人工结案](../gateway/operations.md#unknown-人工核查与结案)。
 
 ## 任务话题升级与回退
 

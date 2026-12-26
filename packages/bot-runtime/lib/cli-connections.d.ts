@@ -37,6 +37,7 @@ export declare class BotCliConnections {
     private readonly assertAccess;
     private readonly now;
     constructor(options: BotCliOptions, store: BotCliStore, sandbox: BotSandboxFs, platformId: string, platformOrigin: string, assertAccess: (session: BotSessionActor) => void, now: () => number);
+    get hasActiveWork(): boolean;
     close(): void;
     advertised(): BotCliConnectorsContext | undefined;
     isConfigured(connector: BotCliConnector): boolean;

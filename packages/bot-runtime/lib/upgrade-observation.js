@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
-import { BOT_CAP_BROWSER, BOT_CAP_COMPUTER, BOT_CAP_CORE, BOT_CAP_DSH_DISPATCH, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_MULTI_USER_GROUPS, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_CAP_SPACES, BOT_PROTOCOL_VERSION, CAP_UPGRADE_OBSERVATION, } from "@dsh-mobile/protocol";
+import { BOT_CAP_BROWSER, BOT_CAP_COMPUTER, BOT_CAP_CORE, BOT_CAP_DSH_DISPATCH, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_MULTI_USER_GROUPS, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_CAP_SPACES, BOT_PROTOCOL_VERSION, CAP_UPGRADE_OBSERVATION, UPGRADE_CAPABILITIES, } from "@dsh-mobile/protocol";
 import { hasObsidianGitWorker } from "./obsidian-git.js";
 /** Fingerprint the running JS build, never a configured image tag or a desired release digest. */
 export function buildReference(directory) {
@@ -27,7 +27,7 @@ export function buildReference(directory) {
         return null;
     }
 }
-export function createUpgradeObserver(runtime, caps) {
+export function createUpgradeObserver(runtime, caps, control) {
     const actualReference = import.meta.filename.endsWith(".js") ? buildReference(import.meta.dirname) : null;
     const capabilities = [BOT_CAP_CORE, ...(caps.schedules ? [BOT_CAP_SCHEDULES] : []),
         ...(caps.webSearch || caps.webRead ? [BOT_CAP_SEARCH] : []), ...(caps.browser ? [BOT_CAP_BROWSER] : []),
@@ -39,6 +39,7 @@ export function createUpgradeObserver(runtime, caps) {
         const busyReasons = [];
         let health = engine.started && server.listening ? "healthy" : "unhealthy";
         let uncertain = false;
+        let databaseVersion = null;
         try {
             if (engine.hasActiveTurn || server.hasActiveChat)
                 busyReasons.push("chat");
@@ -51,11 +52,18 @@ export function createUpgradeObserver(runtime, caps) {
             if (computerBridge?.hasComputerActivity)
                 busyReasons.push("computer");
             const work = ledger.upgradeActivity();
-            if (work.task)
+            if (work.task || server.hasActiveWork || control?.backgroundBusy())
                 busyReasons.push("task");
             if (work.plan)
                 busyReasons.push("plan");
             uncertain = work.uncertain;
+            if (control && health === "healthy") {
+                // Generation 1 is the common readable storage contract, not a per-file SQLite user_version.
+                ledger.checkUpgradeSchema();
+                engine.checkUpgradeSchema();
+                control.checkKnowledgeSchema();
+                databaseVersion = 1;
+            }
         }
         catch {
             uncertain = true;
@@ -63,7 +71,8 @@ export function createUpgradeObserver(runtime, caps) {
                 health = "degraded";
         }
         return { capability: CAP_UPGRADE_OBSERVATION, actualReference, health,
-            busy: busyReasons.length ? true : uncertain ? null : false, busyReasons, upgradeCapabilities: [],
-            protocol: BOT_PROTOCOL_VERSION, capabilities, databaseVersion: null };
+            busy: busyReasons.length ? true : uncertain ? null : false, busyReasons,
+            upgradeCapabilities: databaseVersion && actualReference ? UPGRADE_CAPABILITIES["bot-runtime"] : [],
+            protocol: BOT_PROTOCOL_VERSION, capabilities, databaseVersion };
     };
 }

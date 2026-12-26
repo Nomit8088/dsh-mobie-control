@@ -78,6 +78,7 @@ export declare class BotGoogleConnections {
     private readonly assertAccess;
     private readonly now;
     constructor(options: BotGoogleOptions, store: BotGoogleStore, platformId: string, platformOrigin: string, assertAccess: (session: BotSessionActor) => void, now: () => number);
+    get hasActiveWork(): boolean;
     close(): void;
     private accountKey;
     private owner;

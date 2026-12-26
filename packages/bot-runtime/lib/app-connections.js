@@ -671,6 +671,7 @@ export class BotAppConnections {
             this.store.clear("obsidian", accountId);
         });
     }
+    get hasActiveWork() { return this.#running.size > 0 || this.#queues.size > 0; }
     async close() {
         this.#closed = true;
         for (const item of this.#running)

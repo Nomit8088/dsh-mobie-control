@@ -193,6 +193,7 @@ export declare class BotLedger {
     readonly threads: BotThreadStore;
     get tasks(): TaskService;
     get commands(): TaskCommands;
+    checkUpgradeSchema(): void;
     /** Read persisted work after a restart, without initializing optional task tables. */
     upgradeActivity(): {
         task: boolean;

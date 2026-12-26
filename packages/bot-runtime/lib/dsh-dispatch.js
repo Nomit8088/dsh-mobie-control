@@ -84,6 +84,7 @@ export function enforceableTaskActions(enabled, capabilities, reported, allowed 
 export class BotDshDispatch {
     options;
     #active = new Set();
+    get hasActiveOperation() { return this.#active.size > 0; }
     #probes = new Map();
     constructor(options) {
         this.options = options;
@@ -434,6 +435,8 @@ export class BotDshDispatch {
             online: hosts.some(host => host.hostId === hostId && host.grantEpoch === grantEpoch) && online.get(hostId) === true }));
     }
     async withHost(session, host, revision, parent, run, queue = false, allowed, wantObserve = false, wantTimeline = false) {
+        if (this.options.canDispatch?.() === false)
+            throw new BotError("turn/busy");
         const authorize = () => {
             if (allowed && !allowed.has(host.hostId))
                 throw new BotError("permission/denied");
@@ -556,6 +559,8 @@ export class BotDshDispatch {
                     signal.throwIfAborted();
                     const requestId = randomBytes(16).toString("hex");
                     const frame = platformCanonicalJson({ t: "req", id: requestId, method, args });
+                    if (WRITE_METHODS.has(method) && this.options.canDispatch?.() === false)
+                        throw new BotError("turn/busy");
                     let response;
                     try {
                         socket.send(frame);
@@ -948,6 +953,8 @@ export class BotDshDispatch {
             if (live.targetDigest !== target.targetDigest || live.workspaceId !== target.workspaceId || live.workspaceName !== target.workspaceName
                 || live.sessionId !== target.sessionId || live.sessionName !== target.sessionName)
                 throw new BotError("dsh/target-changed");
+            if (this.options.canDispatch?.() === false)
+                throw new BotError("turn/busy");
             consumeApproval();
             if (request.action === "stop") {
                 const result = row(await client.request("session/stop", { sessionId: request.sessionId }));

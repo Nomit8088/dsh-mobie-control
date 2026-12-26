@@ -237,7 +237,7 @@
 
       <section class="content">
         <div class="page-heading">
-          <div><div class="eyebrow">版本管理</div><h1>升级中心</h1><p class="lead">查看 App 更新源、实例兼容性和 Gateway 信任健康。</p></div>
+          <div><div class="eyebrow">版本管理</div><h1>升级中心</h1><p class="lead">查看 App 更新源、Bot 节点升级、Bridge 兼容性和 Gateway 信任健康。</p></div>
           <div class="updated">示例数据 · 不连接实际服务</div>
         </div>
 
@@ -259,11 +259,11 @@
             <div class="panel-body">
               <div class="filters"><button class="filter active" data-filter="all">全部</button><button class="filter" data-filter="candidate">有新版本</button><button class="filter" data-filter="busy">忙碌</button></div>
               <div class="component-list" id="component-list">
-                <button class="component selected" data-id="gateway" data-status="readonly">
+                <button class="component" data-id="gateway" data-status="readonly">
                   <div><div class="component-top"><span class="component-name">Gateway 主服务</span><span class="pill pill-neutral">永久只读</span></div><div class="version-flow">0.2.0</div></div>
                   <div class="component-side"><span class="pill pill-ok">信任健康</span><code>/healthz/trust</code></div>
                 </button>
-                <button class="component" data-id="bot" data-status="candidate busy">
+                <button class="component selected" data-id="bot" data-status="candidate busy">
                   <div><div class="component-top"><span class="component-name">Bot Runtime · Mac mini</span><span class="pill pill-warn">忙碌</span></div><div class="component-meta"><code>bot_mac_mini</code></div><div class="version-flow"><span class="version-old">0.1.0</span><span class="arrow">→</span><span class="version-new">0.1.2</span></div></div>
                   <div class="component-side"><span class="pill pill-ok">在线</span><span class="executor">有活跃回合</span></div>
                 </button>
@@ -288,7 +288,7 @@
   <script>
     const facts = {
       gateway: [['当前版本', '0.2.0'], ['/healthz/trust', 'green'], ['管理范围', '永久只读']],
-      bot: [['健康', '健康'], ['忙闲', '忙碌 · 活跃回合'], ['运行摘要', 'sha256:03ad…'], ['候选摘要', 'sha256:ca81…'], ['离线签名', '已验证'], ['协议与能力', '匹配'], ['数据库版本', '3 · 要求至少 4'], ['元数据检查', '不兼容'], ['升级能力', '未声明']],
+      bot: [['健康', '健康'], ['忙闲', '忙碌 · 活跃回合'], ['节点 JS 构建摘要', 'sha256:03ad…'], ['代理 OCI 镜像', 'bot@sha256:837a…'], ['候选 OCI 镜像', 'bot@sha256:ca81…'], ['离线签名', '已验证'], ['协议与升级能力', '匹配'], ['数据库版本', '4 · 要求至少 4'], ['宿主机代理', '已批准 · 在线 · 授权代次 3'], ['单节点预检', '阻断 · 等待回合自然结束']],
       bridge: [['健康', '健康'], ['忙闲', '空闲'], ['运行摘要', 'sha256:7d2c…'], ['候选摘要', 'sha256:e5da…'], ['离线签名', '已验证'], ['DSH', '0.3.0-rc.4'], ['元数据检查', '通过'], ['升级能力', '未声明']],
       app: [['当前更新源', '0.7.10 · 36'], ['候选草稿', '0.7.11 · 37 · 未校验'], ['最新', '12 台'], ['落后', '3 台'], ['离线', '2 台'], ['未上报', '1 台'], ['发布与撤回', '沿用发布目录']]
     };
@@ -300,7 +300,11 @@
       }
       document.querySelector('#detail-panel').innerHTML = `
         <div class="detail-hero"><div class="detail-kicker">只读详情</div><div class="detail-title"><h2>${row.querySelector('.component-name').textContent}</h2></div></div>
-        <div class="detail-section"><div class="fact-list">${facts[row.dataset.id].map(([label, value]) => `<div class="fact"><span>${label}</span><strong>${value}</strong></div>`).join('')}</div></div>`;
+        <div class="detail-section"><div class="fact-list">${facts[row.dataset.id].map(([label, value]) => `<div class="fact"><span>${label}</span><strong>${value}</strong></div>`).join('')}</div></div>
+        ${row.dataset.id === 'bot' ? `<div class="detail-section"><h3>管理台操作说明</h3>
+          <details class="detail-desc" open><summary>代理审批与单节点预检</summary>核对节点与密钥指纹后批准绑定或撤销。预检通过后，在有效期内复核版本、镜像与管理员密码。</details>
+          <details class="detail-desc"><summary>事件时间线与取消</summary>刷新查看账本记录、失败原因与回滚恢复点。代理已拉取时，取消请求须等待代理确认。</details>
+          <details class="detail-desc"><summary>结果未知 · 锁定节点</summary>停止重试。上机核实实际版本和 JS 构建摘要，填写原因与证据摘要，经管理员密码复核后人工结案。</details></div>` : ''}`;
     };
     const filters = document.querySelectorAll('.filter');
     for (const button of filters) button.onclick = () => {
@@ -309,7 +313,7 @@
       for (const row of rows) row.hidden = filter !== 'all' && !row.dataset.status.includes(filter);
       if (document.querySelector('.component.selected').hidden) rows.find(row => !row.hidden).click();
     };
-    rows[0].click();
+    document.querySelector('.component.selected').click();
   </script>
 </body>
 </html>

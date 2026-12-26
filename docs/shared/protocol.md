@@ -2314,9 +2314,39 @@ Gateway 校验制品并决定对外发布的版本。App 和 Android 独立验�
 | `actualReference` | 实例自报的运行包或构建摘要，格式为 `sha256:` 后接 64 位小写十六进制，未知填 `null`。持钥证明仅确认上报来源和报文完整性，不能据此认定制品通过离线验签或镜像来源可信。 |
 | `health` | `healthy`、`degraded`、`unhealthy` 或 `unknown`。 |
 | `busy`、`busyReasons` | `true` 时必须提供非空且不重复的原因数组。已确认空闲填 `false`，无法判断填 `null`，两者均带空数组。Bridge 原因为 `mobile-v3`、`bot-v1`、`bot-v2`、`approval`、`question`、`agent`、`environment-lock`、`resource-claim`。Bot 原因为 `chat`、`schedule`、`obsidian-git`、`browser`、`computer`、`task`、`plan`。 |
-| `upgradeCapabilities` | 独立的去重能力数组，允许 `upgrade/v1/drain` 和对应产品的 `upgrade/v1/bridge-supervisor` 或 `upgrade/v1/bot-host-agent`。当前发送端填 `[]`，仅供观察，无升级授权。 |
+| `upgradeCapabilities` | 独立的去重能力数组。Bot 启用本地升级控制、核实存储兼容版本且取得运行构建摘要时上报 `upgrade/v1/drain` 和 `upgrade/v1/bot-host-agent`，否则为 `[]`。Bridge 仍填 `[]`。能力声明本身不授予执行权限。 |
 
 [版本库存](../../packages/gateway/src/platform-version.ts)按实例保留最新样本和授权代次。版本来自各自的注册请求，Bot 复用 `platform_bot_nodes.runtime_version`。版本登记、最后联系和观测时间分别记录，旧数据无法确认登记时间时留空。实例重新注册会清除旧样本，早于重新注册或最近一次观测的挑战不能写回旧状态。授权代次不匹配、未获批准、停用、离线、缺少上报或样本已满 60 秒时，动态观测返回 `null`。控制轮询只更新联系状态。旧 Gateway 不识别观测路径时，发送端继续注册、轮询、确认和处理业务。
+
+### Bot 节点升级协议
+
+[管理员接口](../../packages/gateway/src/platform-web.ts)以 `/api/v1/admin/upgrades` 为基址，限管理员 Web 会话。POST 发送规范 JSON、精确 `Origin` 和 `X-CSRF-Token`。下表列出全部请求字段，含 `password` 时复核当前管理员密码。`targetProduct` 固定为 `bot-runtime`。
+
+| 请求 | 字段或结果 |
+| --- | --- |
+| `GET` 基址、`GET /agents`、`GET /{operationId}` | 分别读取聚合状态、代理清单、操作及其 `events` 和当前 `node`。 |
+| `POST /agents/approve`、`POST /agents/revoke` | `agentId`、`nodeId`、`fingerprint`、`password`。指纹是代理原始公钥的 SHA-256 小写十六进制。 |
+| `POST /preflight` | `targetProduct`、`targetId`、`releaseId`。写入 10 分钟的待确认记录，返回 `operationId`、`confirmationDigest` 和检查结果。 |
+| `POST` 基址 | 原预检三字段及 `operationId`、`confirmationDigest`、`password`。限原发起人。摘要绑定账号、目标和当前运行事实、执行器及公钥指纹、授权代次、目标修订、预检期限、签名候选及目录修订。确认、投递和接受时重查。 |
+| `POST /{operationId}/cancel` | 空对象 `{}`。已投递且仍排队时等待代理回报 `cancelled` 和 `executionStarted: false`，已接受则拒绝。 |
+| `POST /{operationId}/resolve` | 仅 `unknown`。`observedVersion`、`observedReference` 须匹配转入未知之后收到的有效节点观测（`observedAt > updatedAt`），后者是 JS 摘要。另传 `note`、`evidenceDigest`、`password`，见[人工核查](../gateway/operations.md#unknown-人工核查与结案)。 |
+
+[代理接口](../../packages/gateway/src/platform-upgrade-agent.ts)以 `/api/v1/upgrade-agents` 为基址。每次先 `POST /challenges` 提交 `executorId`、`targetId`、`path`、`bodyDigest`、`publicKey`、`pull`。只有注册附 32 字节公钥，只有拉取附 `{currentVersion,currentReference,buildReference}`，其他情况对应字段填 `null`。正文摘要取规范 JSON 的 SHA-256 小写十六进制，GET 对空字节串计算。挑战另绑定 `schemaVersion: 1`、平台 ID、origin、方法、用途、挑战 ID、随机数与起止毫秒时间，最多 60 秒。代理核对挑战后签名，`X-Upgrade-Agent-Proof` 携带规范 `{challenge,signature}` 的无填充 base64url。公钥和签名也用无填充 base64url。挑战一次消费，不能混入 Cookie、Authorization 或节点证明。
+
+| 请求 | 证明用途与内容 |
+| --- | --- |
+| `POST /register` | `upgrade-agent-register`，正文为 `executorId`、`targetId`、`publicKey`。登记后待管理台审批。 |
+| `GET /intents` | `upgrade-agent-control`，无正文。返回 `{intent,manifest,cancel}`，只投递一次意图与清单，或仅返回取消对象，空闲时均为 `null`。 |
+| `POST /operations/{operationId}/accept` | `upgrade-agent-control`，提交 `operationId`、`executorId`、`targetId`、`releaseId`、`expectedAuthEpoch`、`targetVersion`、`targetReference`、`targetSha256`。收到 `accepted` 才可排空。 |
+| `POST /operations/{operationId}/report` | `upgrade-agent-report`，在接受字段上附阶段、递增 `seq`、`reportedAt`、执行标记、实际版本、OCI 引用、JS 摘要、健康、恢复点、回滚证据、结果摘要和错误码。具体必填与可空组合见[共享校验器](../../packages/mobile-protocol/src/bot-upgrade.ts)。 |
+
+Ed25519 签名输入均为 UTF-8 域名、一个 LF 和 `platformCanonicalJson` 正文。代理证明域 `DSHMOBILE-UPGRADE-AGENT-PROOF-V1` 签完整挑战。平台 `bot` 域 leaf 用 `DSHMOBILE-BOT-UPGRADE-INTENT-V1` 签 `{schemaVersion:1,purpose:"bot-upgrade-intent",issuer,kid,payload}` 后附 `signature`。载荷包含接受字段、拉取的三项运行事实、`targetProduct`、`issuedAt` 和 `expiresAt`。意图最长 15 分钟。代理先核对 root 签名的 keyset、可信时间、用途、绑定与运行事实，再独立验证[离线清单](../releases.md#bridge-与-bot-runtime-离线清单)、仓库、目标平台及兼容性。
+
+`currentReference`、`targetReference` 和代理回报 `actualReference` 是完整 OCI 引用，`buildReference` 对应节点观测 `actualReference`。成功和回滚的 `resultDigest` 取自身字段置 `null` 后整份规范回报的 SHA-256。重发须换挑战，最近相同序号且内容一致的回报可读取原回执。结算要求进入 `running` 后有新的节点注册、健康观测和匹配的版本与摘要，回滚还须 `rollbackEvidence: "verified"`。冲突与超时按[升级账本](../../packages/gateway/src/platform-upgrade-ledger.ts)处置。
+
+`draining`、`cancelled` 与 `failed` 都声明尚未执行切换。必须显式填写 `executionStarted: false`、`health: "unknown"`，且 `actualVersion`、`actualReference`、`buildReference`、`rollbackReference`、`rollbackEvidence`、`resultDigest` 全为 `null`。`failed` 只允许 `upgrade/busy` 或 `upgrade/busy-or-changed`，另外两种的 `errorCode` 必须为 `null`。已投递取消只有在 `cancel-requested` 收到代理签名的 `cancelled` 后才能结案，该签名声明代理已丢弃意图、不会再执行。排空期间因忙碌或现场变化而终止才能按未切换的 `failed` 结案，已进入 `running` 后再声称未执行会锁定目标。
+
+字段缺失、格式错误或无法归属原操作的请求被拒绝。对签名、操作绑定、阶段、序号及时间均有效的回报，若上述未执行声明与所附证据矛盾，即使只填了一项实际版本或健康状态，也会记录原回报摘要及冲突字段并转入 `unknown`（`upgrade/evidence-mismatch`）。换序号补报、重启或恢复在线都不会释放目标锁。管理员须上机核查、核对新观测、提交证据摘要并复核密码，完成 `resolved` 后才能重新预检。
 
 ### 4 平台发布管理
 

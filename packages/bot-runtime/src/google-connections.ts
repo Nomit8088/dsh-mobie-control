@@ -147,6 +147,8 @@ export class BotGoogleConnections {
       redirectUri: options.publicOrigin + BOT_GOOGLE_CALLBACK_PATH }, options.fetch);
   }
 
+  get hasActiveWork() { return this.#refreshes.size > 0; }
+
   close(): void {
     this.#shutdown.abort();
     for (const attempt of this.#attempts.values()) attempt.controller.abort();

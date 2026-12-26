@@ -32,7 +32,7 @@ export const TRUST_MAX_KEYS = 64;
 export const TRUST_MAX_REVOKED_KEYS = 1_024;
 export const TRUST_DOMAIN_PURPOSES = {
     dsh: ['business-lease', 'host-policy', 'login-revocation', 'platform-time', 'session-share-receipt', 'bot-dsh-lease', 'skill-release', 'host-skill-delivery', 'host-environment-config', 'host-environment-setup', 'bot-task-directory', 'bot-task-lease'],
-    bot: ['bot-lease', 'bot-policy', 'bot-login-revocation', 'bot-personal-command', 'bot-skill-delivery'],
+    bot: ['bot-lease', 'bot-policy', 'bot-login-revocation', 'bot-personal-command', 'bot-skill-delivery', 'bot-upgrade-intent'],
 };
 export const TRUST_DOMAINS = Object.keys(TRUST_DOMAIN_PURPOSES);
 /** Restrictions may reference a past revocation instant; they never extend authority. */

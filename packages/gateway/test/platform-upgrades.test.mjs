@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
 import { UPGRADE_CAPABILITIES } from '@dsh-mobile/protocol';
+import { UPGRADE_SCRIPT } from '../src/platform-console-upgrade-script.ts';
 import { consoleUpgrades, queryUpgrades } from '../src/platform-upgrades.ts';
 import { GATEWAY_VERSION } from '../src/types.ts';
 
 const now = 1_800_000_000_000;
-const context = { principal: { account: { displayName: 'Admin', role: 'admin' } } };
+const context = { csrf: 'token<&', principal: { account: { accountId: 'a1', displayName: 'Admin', role: 'admin' } } };
 const trust = { level: 'red', impactReason: 'keyset', impactAt: now - 1, now, issuer: 'private-issuer' };
 const render = snapshot => consoleUpgrades(context, snapshot);
 function fixture() {
@@ -92,9 +94,127 @@ test('App distribution counts registrations only and keeps offline and never rep
   assert.match(render(queryUpgrades(f.items, undefined, undefined, now)), /发布目录未启用/);
 });
 
+function botFixture() {
+  const { bot, catalog, items } = fixture();
+  bot.version = '1.9.0';
+  bot.observation.upgradeCapabilities = UPGRADE_CAPABILITIES['bot-runtime'];
+  const agent = { agentId: 'agentA', nodeId: bot.nodeId, fingerprint: 'a'.repeat(64), status: 'approved', lastSeenAt: now,
+    online: true, authorized: true, authEpoch: 3, currentVersion: bot.version, currentReference: `example/bot@sha256:${'3'.repeat(64)}`,
+    buildReference: bot.observation.actualReference };
+  const op = { operationId: 'uop_example', actor: 'a1', executorId: agent.agentId, targetId: bot.nodeId, targetProduct: 'bot-runtime',
+    releaseId: 'rel_bot-runtime', phase: 'awaiting-confirmation', confirmationDigest: '4'.repeat(64), preflightExpiresAt: now + 1,
+    createdAt: now, updatedAt: now, expectedTargetRevision: 2, expectedAuthEpoch: 3, currentVersion: bot.version,
+    currentReference: agent.currentReference, buildReference: agent.buildReference, targetVersion: '1.10.0', targetReference: 'example/bot@sha256:' + '1'.repeat(64),
+    lastReportAt: null, intentExpiresAt: null, signedIntent: 'never-render', events: [] };
+  const html = (...operations) => render(queryUpgrades(items, catalog, trust, now, { agents: [agent], operations }));
+  return { agent, bot, op, html };
+}
+
+test('only an eligible Bot gets a preflight form and only agents with an eligible status get binding controls', () => {
+  const { agent, bot, html } = botFixture();
+  const initial = html();
+  assert.match(initial, /data-request-token="token&lt;&amp;"/);
+  assert.equal(initial.match(/action="[^"]+\/preflight"/g).length, 1);
+  for (const text of ['name="targetProduct" value="bot-runtime"', 'name="targetId" value="nodeB"', 'name="releaseId" value="rel_bot-runtime"',
+    agent.currentReference, agent.buildReference, agent.fingerprint, '/agents/revoke']) assert.ok(initial.includes(text), text);
+  assert.doesNotMatch(initial, /\/agents\/approve/);
+  for (const [key, value] of [['online', false], ['authorized', false], ['buildReference', 'mismatch']]) {
+    const prev = agent[key];
+    agent[key] = value;
+    assert.doesNotMatch(html(), /\/preflight"/);
+    agent[key] = prev;
+  }
+  bot.observation.busy = true;
+  assert.doesNotMatch(html(), /\/preflight"/);
+  bot.observation.busy = false;
+  bot.observation.upgradeCapabilities = [];
+  assert.doesNotMatch(html(), /\/preflight"/);
+  agent.status = 'pending';
+  assert.match(html(), /\/agents\/approve/);
+  agent.status = 'revoked';
+  assert.doesNotMatch(html(), /<form\b/);
+});
+
+test('operation actions follow live phase, actor, deadline and lock through refresh, cancellation, rollback and manual resolution', () => {
+  const { op, html } = botFixture();
+  const confirm = html(op);
+  assert.match(confirm, /name="confirmationDigest" value="4{64}"/);
+  assert.match(confirm, /type="password" name="password" autocomplete="current-password" required/);
+  assert.doesNotMatch(confirm, /never-render|\/preflight"|\/resolve"/);
+  for (const change of [{ preflightExpiresAt: now }, { actor: 'another' }, { releaseId: 'stale' }]) {
+    assert.doesNotMatch(html({ ...op, ...change }), /name="confirmationDigest"/);
+  }
+  const queued = html({ ...op, phase: 'queued', intentDelivered: true });
+  assert.match(queued, /代理已拉取/);
+  assert.match(queued, /uop_example\/cancel/);
+  for (const phase of ['cancel-requested', 'accepted', 'draining', 'running', 'verifying']) {
+    const page = html({ ...op, phase });
+    assert.match(page, new RegExp(`data-operation="${phase}" open`));
+    assert.doesNotMatch(page, /\/cancel"|\/preflight"|已取消|\/resolve"/);
+  }
+  const unknown = html({ ...op, phase: 'unknown', errorCode: '<timeout>', rollbackReference: 'rp_1' });
+  for (const text of ['role="alert"', 'uop_example/resolve', 'observedVersion', 'observedReference', 'evidenceDigest', 'name="note"', '&lt;timeout&gt;', 'rp_1']) assert.ok(unknown.includes(text), text);
+  assert.doesNotMatch(unknown, /\/preflight"|\/cancel"|<timeout>/);
+  const resolved = html({ ...op, phase: 'resolved', resolutionNote: '<note>', observedVersion: '1.9.0' });
+  assert.match(resolved, /已人工结案/);
+  assert.match(resolved, /&lt;note&gt;/);
+  assert.doesNotMatch(resolved, /\/resolve"/);
+  assert.match(html({ ...op, phase: 'rolled-back', rollbackReference: 'rp_1' }), /已核验回滚[\s\S]*恢复点 <code>rp_1/);
+});
+
+test('client sends one canonical CSRF request, clears password and recovers only an operation ID, never retries ambiguous requests', async () => {
+  let submit, hash, reloads = 0, request;
+  const button = { disabled: true }, password = { value: 'secret' }, status = {};
+  const form = { action: '/api/v1/admin/upgrades', querySelector: name => name === 'button' ? button : name === '[role=status]' ? status : password,
+    addEventListener: (name, cb) => { assert.equal(name, 'submit'); submit = () => cb({ preventDefault() {} }); } };
+  const center = { dataset: { requestToken: 'token' }, querySelectorAll: name => name.startsWith('form') ? [form] : [] };
+  let response = { ok: false, json: () => ({ error: 'auth/invalid' }) };
+  runInNewContext(UPGRADE_SCRIPT, { document: { getElementById: () => center },
+    FormData: class { constructor() { return [['password', password.value], ['operationId', 'uop_1']]; } },
+    fetch: (path, options) => { request = { path, options }; return response; },
+    history: { replaceState: (_, __, url) => { hash = url; } }, location: { reload: () => { reloads++; } } });
+  await submit();
+  assert.equal(request.options.body, '{"operationId":"uop_1","password":"secret"}');
+  assert.equal(request.options.headers['X-CSRF-Token'], 'token');
+  assert.equal(request.path, form.action);
+  assert.equal(password.value, '');
+  assert.match(status.textContent, /auth\/invalid/);
+  assert.equal(reloads, 0);
+  response = { ok: true, json: () => ({ operationId: 'uop_1' }) };
+  await Promise.all([submit(), submit()]);
+  assert.equal(reloads, 1);
+  assert.equal(hash, '#uop_1');
+  button.disabled = false;
+  response = undefined;
+  await submit();
+  assert.equal(button.disabled, true);
+  assert.match(status.textContent, /无法确认/);
+  assert.equal(reloads, 1);
+});
+
+test('deep link opens the real event timeline and a phase change suppresses stale actions', async () => {
+  const status = {}, button = {}, children = [];
+  const timeline = { hasAttribute: () => false, setAttribute() {}, removeAttribute() {}, append: child => children.push(child) };
+  const panel = { id: 'uop_1', dataset: { operation: 'queued' }, open: false,
+    querySelector: key => key === 'ol' ? timeline : status, querySelectorAll: () => [button], addEventListener() {} };
+  const center = { querySelectorAll: name => name.startsWith('details') ? [panel] : [] };
+  const op = { operationId: panel.id, phase: 'cancel-requested', events: [{ seq: 10, at: now, actor: 'admin', phase: 'cancel-requested', detail: '<script>fixture</script>' }] };
+  let request;
+  runInNewContext(UPGRADE_SCRIPT, { document: { getElementById: () => center, createElement: () => ({}) }, location: { hash: '#uop_1' },
+    fetch: url => { request = url; return { ok: true, json: () => op }; } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(request, '/api/v1/admin/upgrades/uop_1');
+  assert.equal(panel.open, true);
+  assert.equal(children.length, 1);
+  assert.match(children[0].textContent, /#10.*cancel-requested.*<script>fixture/);
+  assert.equal(button.disabled, true);
+  assert.match(status.textContent, /状态已变更/);
+});
+
 test('prototype has no simulated operations, deployment buttons or execution status', () => {
   const html = readFileSync(new URL('../../../prototypes/gateway-upgrade.html', import.meta.url), 'utf8');
   assert.match(html, /永久只读/);
   assert.match(html, /\/healthz\/trust/);
+  for (const text of ['节点 JS 构建摘要', '代理 OCI 镜像', '事件时间线', '人工结案']) assert.ok(html.includes(text));
   assert.doesNotMatch(html, /startUpgrade|openModal|systemd|Compose|op_\w+|已发起|升级成功|发起升级|升级 Gateway|<form\b/);
 });

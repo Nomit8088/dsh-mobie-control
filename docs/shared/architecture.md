@@ -12,6 +12,14 @@ P6 在同一协调账本中追加独立事项图、依赖修订和资源认领�
 
 App 通过 HTTPS 获取绑定和业务租约，再由 Tailscale 直连 Bridge。Bridge 单独通过[持久控制连接](platform.md#bridge-持久控制连接)或 HTTPS 长轮询读取策略、撤权和授权检查点。手机到达电脑但电脑需要恢复授权时，Bridge 返回带重试提示的 503。平台服务进程存活、电脑最近联系和手机业务就绪是三个独立的诊断信号。
 
+## 升级中心与单节点执行
+
+App 的 `platform_release_operations` 记录全站更新源，安装仍由 Android 处理。Bridge 提供版本与忙闲观测，Gateway 仅展示自身版本与信任状态。Bot Runtime 的目录发布和实例切换各有独立记录。
+
+1. Gateway 保存清单与引用。[实例账本](../../packages/gateway/src/platform-upgrade-ledger-schema.ts)在 `platform_upgrade_agents` 维护代理绑定，`platform_upgrade_operations` 按产品和目标限制一个未结案操作，`platform_upgrade_events` 追加阶段与证据摘要。管理员确认后 Gateway 签发短期意图。
+2. [宿主机代理](../../deploy/bot-runtime/upgrade-agent.mjs)主动经 HTTPS 拉取，独立核验在线意图和离线清单。代理在容器外保存信任、时间和操作进度，重启后先处理未决操作，禁止重放切换。Gateway 不主动连接宿主机。
+3. [节点排空](../bot/architecture.md#排空与隔离启动)后由代理停掉旧容器，核验恢复点，从私有仓库拉取固定镜像，仅覆盖 Compose 的 `bot-runtime.image` 并重建单写者。隔离首启通过后才接流。Gateway 对照代理回报与节点独立注册和观测，证据不一致时保留目标锁，等待[人工核查](../gateway/operations.md#unknown-人工核查与结案)。
+
 ## 受管任务链路
 
 节点逐条核对同一所有者的上下文，按任务验证命令顺序摘要、索引与日志。本人可单独读取节点记录或核对当前命令的宿主状态。手机锁表不自动驱逐任何既有记录。锁表写入先标记进行中，再回读数据和摘要，失败时停止派发。展示缓存不作为解锁凭据。

@@ -5,7 +5,7 @@ import type { TaskCall, TaskLookup } from './task-command.ts';
 import type { TaskExportReader } from './task-files.ts';
 import type { TaskScope } from './task-service.ts';
 type TaskTrackOperation = <T>(authorize: () => void, parent: AbortSignal, run: (signal: AbortSignal) => Promise<T>) => Promise<T>;
-type TaskCallOptions = Pick<DshTaskRequest, 'sync' | 'nodeKeyPair' | 'dial' | 'authorize' | 'signal'> & {
+type TaskCallOptions = Pick<DshTaskRequest, 'sync' | 'nodeKeyPair' | 'dial' | 'authorize' | 'signal' | 'canDispatch'> & {
     scope: TaskScope;
     /** Legacy hint for epoch checks only. Never authenticates a socket. */
     bindChannel?: BindChannel;

@@ -200,11 +200,27 @@ node packages/gateway/lib/cli.js audit --limit 50 --data-dir $distribution
 
 ### 升级中心和离线登记
 
-管理员访问 `/console/upgrades` 或使用同一 Web 会话读取 `GET /api/v1/admin/upgrades`。App 统计按已登记手机的版本报告归类，Feed 对账只说明平台发布状态。Bridge 和 Bot Runtime 使用各自当前发布作为候选，核对节点报告与清单约束。核对通过也不派发任务。Gateway 仅显示当前版本与 `/healthz/trust` 同源的信任状态，原有 Gateway 发布记录只登记元数据。[查询实现](../../packages/gateway/src/platform-upgrades.ts)
+管理员访问 `/console/upgrades` 或使用同一 Web 会话读取 `GET /api/v1/admin/upgrades`。App 统计按已登记手机的版本报告归类，Feed 对账只说明平台发布状态。Bridge 和 Bot Runtime 使用各自当前发布作为候选。发布不会自动下发升级，只有 Bot Runtime 支持管理员另行发起单节点操作。Gateway 仅显示当前版本与 `/healthz/trust` 同源的信任状态，原有 Gateway 发布记录只登记元数据。[管理台实现](../../packages/gateway/src/platform-upgrades.ts)
 
-1. 在隔离发布机按[离线清单指南](../releases.md#bridge-与-bot-runtime-离线清单)签发并验签。只向 Gateway 提供 `CETUS_RELEASE_PUBLIC_KEY` 的原始公钥 base64url 文本。Bot 另设 `CETUS_BOT_REPOSITORIES`，例如 `ghcr.io/example/cetus-bot`。以逗号分隔完整仓库名，未配置时拒绝准入。环境值在进程创建发布目录时读取。
+1. 在隔离发布机按[离线清单指南](../releases.md#bridge-与-bot-runtime-离线清单)签发并验签。以 `CETUS_RELEASE_PUBLIC_KEY` 提供离线发布公钥的原始字节所编码的 base64url 文本。生产设置 `CETUS_BOT_REPOSITORIES=ghcr.io/nomit8088/cetus-bot`。目录支持逗号分隔的完整仓库名，未配置时拒绝准入。宿主机代理仅允许上述私有仓库。Gateway 启动创建发布目录时读取环境值，无需 Registry 凭据。
 2. 在 `/console/releases` 建立对应版本草稿，按原顺序填写协议和能力。Bridge 填精确 `engines.dsh`，本轮支持 `0.3.0-rc.4`。能力栏留空兼容省略 `capabilities` 或显式 `[]` 的 Bridge 清单，签署后不可互改。Bot 填最低数据库版本。每个目标在详情页粘贴完整签名 JSON，再校验、发布。Gateway 不获取包或镜像。签名过期的候选不可用，未发布的可废弃草稿后重新登记。旧无签名 Bridge 记录可查、可对账，不能作为已验签候选。
 3. 首次切换前停写并一致备份数据库、见证与发布根。新版在根锁下事务替换发布和 Feed 两张表的产品约束，制品表增加可空 `manifest`，不改变平台 v24/v25。旧程序不理解第四产品，不能直接混跑或换回。保持数据库路径、issuer 和根绑定，恢复前按[回退前检查](#回退前检查)核对高水位。演练命令为 `node --test packages/gateway/test/platform-release.test.mjs packages/gateway/test/platform-maintenance.test.mjs`，测试自行创建隔离数据库和测试密钥。
+
+### Bot 单节点升级
+
+1. 先按[宿主机升级代理](../../deploy/bot-runtime/README.md#宿主机升级代理)把本地 `build` 节点人工迁移到支持排空且固定 digest 的基线镜像，保留原项目、卷与部署覆盖。确认节点已审核并启用。宿主机代理用独立密钥主动登记。在「宿主机升级代理」对照可信宿主机启动输出，逐项核对节点 ID、代理 ID 和完整公钥指纹，输入管理员密码「批准绑定」。每节点只允许一个获批代理，绑定当前节点授权代次。代次变化或换钥后先核查原操作，再撤销旧绑定、用新身份重新登记审批。撤销也要密码，无法停止已送达宿主机的动作。
+2. 待代理在线、节点健康且明确空闲，核对两方版本和 JS 摘要、当前及目标 OCI 引用。当前发布须有唯一、验签有效、版本更高且 digest 不同的镜像，清单目标匹配代理 `releaseTarget`。在「单节点预检」检查阻断原因。成功将生成 `uop_…`，进入 `awaiting-confirmation` 并锁定节点。记下操作 ID，由原管理员在 10 分钟内核对目标、修订、授权代次和摘要后输入密码确认。证据变化时取消旧预检，排除原因后重新预检。
+3. 在「升级记录」展开事件时间线，刷新查看原操作。确认后 `queued` 等待代理拉取，意图最长有效 15 分钟，受清单到期时间限制。预检或未投递的排队操作可直接取消，已投递的排队操作先进入 `cancel-requested`，须代理证明没有开始执行才能记 `cancelled`。`accepted` 起禁止取消。响应丢失时查原 ID，切勿重复发起。
+4. 依次核对 `draining`、带恢复点的 `running`、`verifying` 和最终回执。`reconciled` 要求代理与切换后重新注册的健康节点证据一致。`rolled-back` 还要求恢复点和原版本、原镜像、原构建均已核验。`failed` 时先核实旧实例仍能服务，排除忙碌等原因后再操作。撤回目录不会还原容器或数据卷。[账本实现](../../packages/gateway/src/platform-upgrade-ledger.ts) · [接口与签名](../shared/protocol.md#bot-节点升级协议)
+
+### unknown 人工核查与结案
+
+已投递的意图过期、授权失效、执行或等待取消确认期间连续 10 分钟没有新回报、结算证据冲突等情况可转 `unknown`。Gateway 启动和周期检查都保留未知操作的目标锁。**停止重试，先核实旧操作已停止执行。**
+
+1. 打开「核查并人工结案」，记录操作 ID、节点、代理、最后阶段、错误码、恢复点及原始和目标引用。通过可信运维通道核对代理本地账本与进程、仍在运行的 Docker 命令、Compose 项目与覆盖文件。隔离后续调度，确认旧操作不会继续切换。网络断开或撤销绑定本身不能证明已经停止。
+2. 上机核查实际容器、镜像 ID 与 `RepoDigests`、卷的唯一写者、启动门状态、节点版本与 JS 摘要、`/healthz`、恢复点和业务写入。若已放量或不能排除新写入，保留现场及当前数据，禁止自动覆盖 SQLite。按[恢复点手册](../../deploy/bot-runtime/README.md#节点停写恢复点)人工处置，确认预期实例正常运行。现场仍不明时保持锁定。
+3. 保存脱敏核查记录，包含时间、现场证据、处理经过及最终结果。对归档文件的实际字节计算 SHA-256，取 64 位小写十六进制作为 `evidenceDigest`。刷新操作详情，等待已授权节点在转为 `unknown` 后重新上报有效观测。将现场核实的版本填入 `observedVersion`，节点 **JS 构建摘要** `sha256:<64 位小写十六进制>` 填入 `observedReference`，完整 OCI 引用保留在核查记录中。无新报告或两者不符时先排查，不能用期望值代填。
+4. 填写非空、最多 512 字符的单行 `note` 和证据摘要，勿填凭据。输入管理员密码提交「人工结案」。按原 ID 复查 `resolved`、结案人、观测值、摘要与审计事件后再考虑新的预检。结案只释放互斥锁并记录人工判断，不执行恢复、不补记升级成功。
 
 ### APK 保留与草稿清理
 

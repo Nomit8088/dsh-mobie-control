@@ -21,6 +21,7 @@ export class CoordService {
     executing = new Set();
     stop = new AbortController();
     draining = false;
+    get hasActiveWork() { return this.draining || this.executing.size > 0; }
     nextCheck = 0;
     constructor(ledger, admission, dsh, now, readText, publisher) {
         this.ledger = ledger;

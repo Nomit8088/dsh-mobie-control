@@ -304,6 +304,8 @@ export class BotNotificationPublisher {
     }
   }
 
+  get hasPending() { return this.#draining || this.#queue.length > 0; }
+
   flush(): Promise<void> {
     if (!this.#draining && this.#queue.length === 0) {
       return Promise.resolve();

@@ -1,0 +1,14 @@
+{
+  "platformOrigin": "https://platform.example.com",
+  "platformId": "replace-with-platform-id",
+  "targetId": "bn_00000000000000000000000000000000",
+  "releaseTarget": "linux-amd64",
+  "project": "bot-runtime",
+  "composeFiles": [
+    "/opt/cetus/deploy/bot-runtime/docker-compose.yml",
+    "/opt/cetus/deploy/bot-runtime/docker-compose.upgrade.yml"
+  ],
+  "gateDir": "/var/lib/cetus-upgrade-gate",
+  "restoreDir": "/var/lib/cetus-upgrade-restore",
+  "allowAbsent": []
+}

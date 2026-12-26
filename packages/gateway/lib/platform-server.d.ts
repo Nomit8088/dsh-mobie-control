@@ -19,6 +19,8 @@ export declare function platformServices(store: PlatformStore, fixture?: Platfor
 export interface PlatformDistributionOptions {
     root: string;
     updatePublicKey?: string;
+    releasePublicKey?: string;
+    botRepositories?: readonly string[];
     apkSignature?: ApkSignatureConfig;
     apkUploadKey?: string;
     appReleaseKey?: string;

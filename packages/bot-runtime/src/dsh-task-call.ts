@@ -20,7 +20,7 @@ type TaskTrackOperation = <T>(
   run: (signal: AbortSignal) => Promise<T>,
 ) => Promise<T>;
 
-type TaskCallOptions = Pick<DshTaskRequest, 'sync' | 'nodeKeyPair' | 'dial' | 'authorize' | 'signal'> & {
+type TaskCallOptions = Pick<DshTaskRequest, 'sync' | 'nodeKeyPair' | 'dial' | 'authorize' | 'signal' | 'canDispatch'> & {
   scope: TaskScope;
   /** Legacy hint for epoch checks only. Never authenticates a socket. */
   bindChannel?: BindChannel;

@@ -128,9 +128,11 @@ export function enforceableTaskActions(enabled: boolean, capabilities: readonly 
 
 export class BotDshDispatch {
   readonly #active = new Set<ActiveOperation>();
+  get hasActiveOperation() { return this.#active.size > 0; }
   readonly #probes = new Map<string, { expires: number; online: boolean }>();
 
   constructor(private readonly options: {
+    canDispatch?: () => boolean;
     admission: BotAdmissionController; ledger: BotLedger; nodeKeyPair: Ed25519KeyPair;
     issueLease: LeaseIssuer; dial: DshDialer;
     taskSync?: () => BotPlatformSync | null | undefined;
@@ -446,6 +448,7 @@ export class BotDshDispatch {
 
   private async withHost<T>(session: BotSessionActor, host: BotDshHostSummary, revision: number | undefined,
     parent: AbortSignal, run: (client: DshClient) => Promise<T>, queue = false, allowed?: ReadonlySet<string>, wantObserve = false, wantTimeline = false): Promise<T> {
+    if (this.options.canDispatch?.() === false) throw new BotError("turn/busy");
     const authorize = () => {
       if (allowed && !allowed.has(host.hostId)) throw new BotError("permission/denied");
       const current = this.target(session, host.hostId, revision, queue);
@@ -555,6 +558,7 @@ export class BotDshDispatch {
         signal.throwIfAborted();
         const requestId = randomBytes(16).toString("hex");
         const frame = platformCanonicalJson({ t: "req", id: requestId, method, args });
+        if (WRITE_METHODS.has(method) && this.options.canDispatch?.() === false) throw new BotError("turn/busy");
         let response: Row;
         try {
           socket.send(frame);
@@ -933,6 +937,7 @@ export class BotDshDispatch {
       const live = await this.resolveTarget(client, request, target.host, target.switchRevision);
       if (live.targetDigest !== target.targetDigest || live.workspaceId !== target.workspaceId || live.workspaceName !== target.workspaceName
         || live.sessionId !== target.sessionId || live.sessionName !== target.sessionName) throw new BotError("dsh/target-changed");
+      if (this.options.canDispatch?.() === false) throw new BotError("turn/busy");
       consumeApproval();
       if (request.action === "stop") {
         const result = row(await client.request("session/stop", { sessionId: request.sessionId }));

@@ -3,6 +3,7 @@ import { ENVIRONMENT_SETUP_PURPOSE, environmentSetupSigningBytes, type Environme
 import { createPublicKey, sign, verify } from 'node:crypto';
 import {
   BOT_PERSONAL_COMMAND_LIFETIME_MS, PLATFORM_CHALLENGE_LIFETIME_MS,
+  botUpgradeIntentSigningBytes, parseBotUpgradeIntent, type BotUpgradeIntent, type SignedBotUpgradeIntent,
   botTaskSigningBytes, type BotTaskDirectory, type BotTaskLease, type BotTaskUnsigned,
   authorizeTrustKey, botCanonicalJson, botPersonalCommandSigningBytes, botSignedLifetime, botSigningBytes,
   parseBotSigned, parsePlatformSigned, platformCanonicalJson, platformSignedLifetime, platformSigningBytes, trustDomainOf,
@@ -248,6 +249,18 @@ export class PlatformSigning {
       this.selfCheck(key.kid, 'bot-personal-command', payload, now);
       const signature = sign(null, botPersonalCommandSigningBytes(payload), key.privateKey).toString('base64url');
       return { payload, keyId: key.kid, signature };
+    });
+  }
+
+  signBotUpgradeIntent(input: BotUpgradeIntent): SignedBotUpgradeIntent {
+    return this.store.transaction(now => {
+      const payload = parseBotUpgradeIntent(input);
+      requirePlatform(payload && payload.issuedAt === now, 'request/invalid');
+      const purpose = 'bot-upgrade-intent';
+      const key = this.trust.signingKey('bot', now, payload, purpose);
+      this.selfCheck(key.kid, purpose, payload, now);
+      const unsigned = { schemaVersion: 1, issuer: this.store.issuer, kid: key.kid, purpose, payload } as const;
+      return { ...unsigned, signature: sign(null, botUpgradeIntentSigningBytes(unsigned), key.privateKey).toString('base64url') };
     });
   }
 

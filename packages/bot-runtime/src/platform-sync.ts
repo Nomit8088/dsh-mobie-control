@@ -218,8 +218,17 @@ export class BotPlatformSync {
   readonly #skillInventory?: BotSkillInventoryCache;
   #skillSync?: Promise<void>;
   #running = false;
+  #registeredEpoch: number | null = null;
+  #reported = false;
+  readonly #usageReports = new Set<Promise<unknown>>();
   #abortController: AbortController | null = null;
   #loopPromise: Promise<void> | null = null;
+
+  get registeredEpoch() { return this.#nodeApproved ? this.#registeredEpoch : null; }
+  get observationReported() { return this.#nodeApproved && this.#reported; }
+  get hasBackgroundWork() {
+    return !!(this.#personalSyncInFlight || this.#skillSync || this.#catalogReportInFlight || this.#usageReports.size);
+  }
 
   constructor(options: BotPlatformSyncOptions) {
     this.#config = options.config;
@@ -844,6 +853,8 @@ export class BotPlatformSync {
     const parsed = parseBotNodeRegisterResponse(res.body);
     if (!parsed) throw new BotError("authority/unavailable", "invalid bot-node register response");
     this.#nodeApproved = parsed.approval === "approved" && parsed.status === "enabled";
+    this.#registeredEpoch = parsed.nodeEpoch;
+    this.#reported = false;
     return parsed;
   }
 
@@ -860,6 +871,7 @@ export class BotPlatformSync {
         if (!Number.isSafeInteger((result.body as { reportedAt?: number } | null)?.reportedAt)) {
           throw new BotError("authority/unavailable", "invalid bot-node observation response");
         }
+        this.#reported = body.health === "healthy" && !!body.actualReference;
       } catch (error) {
         // Older Gateways may reject the new path before issuing a challenge.
         if (error instanceof PlatformSyncHttpError && ([404, 405, 501].includes(error.status)
@@ -995,11 +1007,12 @@ export class BotPlatformSync {
     this.#usageTimer = setTimeout(() => {
       this.#usageTimer = null;
       if (!this.#running || !this.#nodeApproved) return;
-      void this.reportUsage(this.#abortController?.signal).catch(err => {
+      const report = this.reportUsage(this.#abortController?.signal).catch(err => {
         if (!this.#abortController?.signal.aborted) {
           this.#onSyncError?.(err, "usage-report");
         }
-      });
+      }).finally(() => { this.#usageReports.delete(report); });
+      this.#usageReports.add(report);
     }, USAGE_REPORT_DEBOUNCE_MS);
     this.#usageTimer.unref?.();
   }
@@ -1254,6 +1267,8 @@ export class BotPlatformSync {
     this.#abortController?.abort();
     await this.#observationLoop?.catch(() => {});
     await this.#skillSync?.catch(() => {});
+    await Promise.allSettled(this.#usageReports);
+    await this.#catalogReportInFlight?.catch(() => {});
     if (this.#loopPromise) {
       await this.#loopPromise.catch(() => {});
       this.#loopPromise = null;

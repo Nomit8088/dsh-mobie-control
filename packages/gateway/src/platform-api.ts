@@ -53,6 +53,8 @@ import { validEndpoint, type BusinessEndpoint } from './platform-fixed-domain.ts
 import { PlatformHttpError, platformId, requirePlatform, sha256 } from './platform-common.ts';
 import { ed25519Fingerprint, PlatformSigning } from './platform-signing.ts';
 import { PlatformProofs, type ProofIdentity } from './platform-proof.ts';
+import { PlatformUpgradeLedger } from './platform-upgrade-ledger.ts';
+import { handleUpgradeAgent } from './platform-upgrade-agent.ts';
 import { accountCheck, checkCsrf, deviceIdCheck, emptyBody, encodedHeader, exact, exactWithOptional, fingerprintCheck, header, hostIdCheck, integerCheck, jsonBody, jsonResponse, literal, nullable, operationIdCheck, parseCanonical, positiveCheck, publicKeyCheck, readBytes, registrationCheck, roleCheck, textCheck, tokenCheck } from './platform-http-wire.ts';
 import { PlatformWeb, platformWebSession } from './platform-web.ts';
 import { PlatformSkillUploads } from './platform-skill-uploads.ts';
@@ -248,6 +250,7 @@ export class PlatformApi {
   private readonly skillUploads: PlatformSkillUploads;
   private readonly nas: PlatformNas;
   private readonly proofs: PlatformProofs;
+  readonly upgrades: PlatformUpgradeLedger;
   private readonly botProofs: PlatformBotProofs;
   private readonly web: PlatformWeb;
   private readonly versions: PlatformVersionInventory;
@@ -304,7 +307,8 @@ export class PlatformApi {
     this.proofs = new PlatformProofs(store);
     this.botProofs = new PlatformBotProofs(store);
     this.versions = new PlatformVersionInventory(store, control);
-    this.web = new PlatformWeb(store, auth, control, this.versions, overlay, push.webhooks, bots, signing.trust, releases);
+    this.upgrades = new PlatformUpgradeLedger(store, this.versions, releases, signing);
+    this.web = new PlatformWeb(store, auth, control, this.versions, overlay, push.webhooks, bots, signing.trust, releases, this.upgrades);
     this.web.skillLibrary = this.library;
     this.releaseWeb = new PlatformReleaseWeb(store, auth, control, this.versions, releases);
   }
@@ -478,6 +482,7 @@ export class PlatformApi {
   }
 
   async handle(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
+    if (path.startsWith('/api/v1/upgrade-agents/')) return handleUpgradeAgent(this.store, this.upgrades, req, res, path);
     if (path === CONTROL_STREAM_PATH) throw new PlatformHttpError('resource/not-found');
     const method = req.method;
     if (method === 'GET' && path === '/api/v1/admin/control-health') {

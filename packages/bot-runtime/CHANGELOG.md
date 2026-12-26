@@ -2,9 +2,16 @@
 
 ## Unreleased
 
+- 修复同名数据卷切换子目录可能放量到错误业务账本的问题。自动升级仅接受直接挂载卷根目录的部署，声明或现场任一侧使用子目录都会拒绝，已有子目录部署须先人工迁移。
+
+- 修复服务级 tmpfs 未被识别而使任务文件丢失或被遮挡的风险。首次检查、排空前和候选启动前分别核验 Docker 的服务级及长格式临时挂载。禁止遮挡数据、配置、升级门控和程序路径，保留合法的 `/tmp` 与 `/dev/shm`。
+
+- 宿主机代理在写操作前核实回报确认，失联或撤权后停止推进。隔离锁阻断恢复期间的启动接流，门控漂移禁止回灌。首次建基线与升级前双向核对实际挂载和端口，拒绝遗漏的只读挂载与回环映射。
+
 - 修复普通 DSH 派发无法生成独立确认卡的问题。只有实时目录与准备结果匹配时才能脱离原回合。新派发取代旧回执后，目标不明确时禁止沿用旧会话。创建项目的明确请求也可进入个人工作区核验流程。
 
-- 已审核节点独立签名上报运行构建摘要、协议能力、健康与忙闲分类。旧 Gateway 不支持时降低探测频率，策略同步与模型目录保持独立。仅支持[只读观测](../../docs/bot/architecture.md#节点升级观测)。
+- 已审核节点独立签名上报运行构建摘要、协议能力、健康与忙闲分类。旧 Gateway 不支持时降低探测频率，策略同步与模型目录保持独立。
+- 可选[本机排空与隔离启动](../../docs/bot/architecture.md#排空与隔离启动)，核对实际包版本、JS 摘要与存储兼容基线。独立宿主机代理校验平台意图、离线清单和私有仓库固定 digest，验证停写恢复点并切换单写者。放量前明确失败可受控回滚，容器无 Docker 权限。旧部署须先人工迁移，真实升级与回滚[待验收](../../docs/shared/feature-matrix.md#升级中心-p2)。
 
 - Timeline observer 与 DSH dialer 现在只接受已登记的 session/tree projection 坐标，严格核对 task、attempt、sourceRef、binding、summary session/tree，失败保持 `unknown` 或 `revoked`，不自动重发写请求。Timeline capability scope 绑定 lease、Bot/space/thread、host grant、auth epoch 和 Gateway policy revision。
 - 生产 Runtime 默认把 `BotLedger` 的 Timeline projection registry 接入 DSH dispatch。集成方在创建或恢复 task attempt 时调用 `registerTimelineProjection`，读取路径按完整 binding 坐标查询，仍可注入更严格的外部 verifier。

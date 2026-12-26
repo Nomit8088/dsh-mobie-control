@@ -5,6 +5,7 @@ import { type PlatformControl } from './platform-control.ts';
 import type { PlatformStore } from './platform-store.ts';
 import { PlatformVersionInventory } from './platform-version.ts';
 import type { PlatformReleaseCatalog } from './platform-release.ts';
+import type { PlatformUpgradeLedger } from './platform-upgrade-ledger.ts';
 import { PlatformWebhook } from './platform-webhook.ts';
 export declare function platformWebSession(req: IncomingMessage): {
     token: string;
@@ -24,9 +25,10 @@ export declare class PlatformWeb {
     private readonly bots;
     private readonly trust?;
     private readonly releases?;
+    private readonly upgrades?;
     /** Personal library mode shows the simplified skill console. Set by the API from the Gateway switch. */
     skillLibrary: boolean;
-    constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, versions?: PlatformVersionInventory, overlay?: PlatformOverlay, webhooks?: PlatformWebhook, bots?: PlatformBots, trust?: TrustAuthority, releases?: PlatformReleaseCatalog);
+    constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, versions?: PlatformVersionInventory, overlay?: PlatformOverlay, webhooks?: PlatformWebhook, bots?: PlatformBots, trust?: TrustAuthority, releases?: PlatformReleaseCatalog, upgrades?: PlatformUpgradeLedger);
     private renderWebhooksPage;
     private parseWebhookForm;
     private versionItems;

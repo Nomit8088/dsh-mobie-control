@@ -2,9 +2,22 @@
 
 ## 节点升级观测
 
-节点沿用注册请求上报版本。通过审核并启用后，[平台同步](../../packages/bot-runtime/src/platform-sync.ts)独立发送带节点签名的[只读观测](../../packages/bot-runtime/src/upgrade-observation.ts)。请求绑定平台、节点、路径和规范正文摘要，失败不阻塞策略长轮询。模型目录去重不影响观测。仅传协议、能力、构建摘要、健康与忙闲分类，不传会话、账号、任务标识、路径或正文。节点各数据库没有统一版本，`databaseVersion` 保持 `null`。
+节点沿用注册请求上报版本。通过审核并启用后，[平台同步](../../packages/bot-runtime/src/platform-sync.ts)独立发送带节点签名的[运行观测](../../packages/bot-runtime/src/upgrade-observation.ts)。请求绑定平台、节点、路径和规范正文摘要，失败不阻塞策略长轮询。模型目录去重不影响观测。仅传协议、能力、构建摘要、存储兼容版本、健康与忙闲分类，不传会话、账号、任务标识、路径或正文。
 
-健康检查覆盖引擎启动和业务监听。忙闲采样合并私聊、群链、无人值守定时任务、进程内 Obsidian Git worker、浏览器上下文、电脑控制与流会话、个人队列作业、受管命令回执与调用保护、队列认领、文件快照、协调计划资源认领。Mastra 的 `onFinish` 可能先于工具执行结束，因此定时任务从绑定开始保守计入工具清理窗口。未决命令无确定结论时保留未知。采样异常时健康降级，保留已知忙因，无已知忙因时忙闲未知。瞬时观测不能证明已停写，节点不声明排空或宿主升级能力。
+| 事实 | 来源与核对方法 |
+| --- | --- |
+| 运行版本 | 启用升级控制时，[启动入口](../../packages/bot-runtime/src/index.ts)使用镜像内[包版本](../../packages/bot-runtime/src/types.ts)，忽略 `BOT_RUNTIME_VERSION` 环境覆盖。 |
+| 节点 `actualReference` | 启动时对当前编译目录中的 `.js` 按相对路径排序，依次散列路径、NUL、字节长度、NUL 和原始内容。代理通过本机状态取得同一 `buildReference`。源码直接运行或无法读取时不宣告可升级。 |
+| 代理 `currentReference`、回执 `actualReference` | [宿主机检查](../../deploy/bot-runtime/upgrade-switch-docker.mjs)比对 Compose 生效配置、容器镜像引用、实际镜像 ID 和 `RepoDigests`，提供完整 OCI 引用。容器本身不读取 Docker 状态。 |
+| `databaseVersion` | 开启控制且健康时，校验账本、Mastra 与已启用知识库存储的表列兼容基线，通过后报 `1`。各 SQLite 文件可有独立迁移版本。未核实则报 `null`，升级能力为空。 |
+
+健康检查覆盖引擎启动和业务监听。忙闲采样合并私聊、群链、无人值守定时任务、进程内 Obsidian Git worker、浏览器上下文、电脑控制与流会话、个人队列作业、受管命令回执与调用保护、队列认领、文件快照、协调计划资源认领。Mastra 的 `onFinish` 可能先于工具执行结束，因此定时任务从绑定开始保守计入工具清理窗口。未决命令无确定结论时保留未知。采样异常时健康降级，保留已知忙因，无已知忙因时忙闲未知。
+
+### 排空与隔离启动
+
+`BOT_UPGRADE_GATE_FILE` 显式启用[本地控制](../../packages/bot-runtime/src/upgrade-control.ts)。宿主机以只读挂载向容器提供 `gate` 与 `token`，只将控制端口发布至 `127.0.0.1:17991`。代理用 `GET /internal/upgrade/status` 采样，写入 `draining` 后以 `POST /internal/upgrade/drain` 提交 `operationId` 和可选 `timeoutMs`。容器阻止新业务进入，等待在途自然结束。仍忙时超时返回 409，代理核实后恢复原服务。只有明确空闲、健康且构建可核实时才关闭后台任务、业务服务和存储，返回 `drained`。进程在 `draining` 中重启不能沿用停写证明。
+
+代理确认旧容器停止且卷无其他写者后创建并验证恢复点。新容器以 `isolated` 启动，先探测本机健康和版本，业务入口与工作线程尚未放行。代理改写 `serving` 后经 `POST /internal/upgrade/resume` 放行，再核对在线注册与新观测。从写入 `serving` 起，即使响应丢失也不能自动还原卷。模型热更新独立于此流程。[切换实现](../../deploy/bot-runtime/upgrade-switch.mjs) · [部署与演练](../../deploy/bot-runtime/README.md#宿主机升级代理)
 
 ## 任务话题
 

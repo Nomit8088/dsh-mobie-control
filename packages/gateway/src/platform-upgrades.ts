@@ -1,5 +1,6 @@
 import { UPGRADE_CAPABILITIES } from '@dsh-mobile/protocol';
-import { CONSOLE_ROUTES, code, consoleTable, escape, page, time, type ConsoleContext } from './platform-console.ts';
+import { CONSOLE_ROUTES, code, consoleTable, escape, hidden, page, rows, time, type ConsoleContext } from './platform-console.ts';
+import type { UpgradeOperation, UpgradeSnapshot } from './platform-upgrade-ledger.ts';
 import type { PlatformRelease, PlatformReleaseCatalog } from './platform-release.ts';
 import { compareVersion } from './platform-release-contract.ts';
 import type { PlatformVersionInventoryItem } from './platform-version.ts';
@@ -43,7 +44,8 @@ function instance(product: Product, item: PlatformVersionInventoryItem, dshVersi
     observation, missingUpgradeCapabilities, missingCapabilities, checks };
 }
 
-export function queryUpgrades(items: PlatformVersionInventoryItem[], catalog: PlatformReleaseCatalog | undefined, trust: TrustStatus | undefined, now: number) {
+export function queryUpgrades(items: PlatformVersionInventoryItem[], catalog: PlatformReleaseCatalog | undefined, trust: TrustStatus | undefined, now: number,
+  ledger?: UpgradeSnapshot) {
   const snapshot = catalog?.list();
   const feed = (product: string) => snapshot?.feeds.find(f => f.product === product);
   const current = (product: string) => {
@@ -72,7 +74,7 @@ export function queryUpgrades(items: PlatformVersionInventoryItem[], catalog: Pl
       instances: items.filter(item => item.product === product).map(item => instance(product, item,
         item.hostId ? dsh.get(item.hostId) ?? null : null, verified ? release : undefined)) };
   }
-  return { now, catalogAvailable: !!snapshot,
+  return { now, catalogAvailable: !!snapshot, agents: ledger?.agents ?? [], operations: ledger?.operations ?? [],
     app: { live: live ? summary(live) : null, frozen: appFrozen, distribution,
       drafts: snapshot?.releases.filter(r => r.product === 'app' && r.status === 'draft').map(summary) ?? [],
       operations: snapshot?.operations.filter(op => op.product === 'app').map(({ operationId, releaseId, action, phase, createdAt }) =>
@@ -103,11 +105,110 @@ function instancesView(group: Snapshot['bridge']) {
       `${code(item.hostId ?? item.nodeId ?? '未知')}<br>${escape(item.version ?? '未知')} · ${candidate ? versionLabels[item.versionStatus] : '无候选'}<br>${bridge ? `DSH ${escape(item.dshVersion ?? '未知')}` : `数据库 ${o?.databaseVersion ?? '未知'}`}`,
       `${contact} · ${item.authorized === null ? '授权未知' : item.authorized ? '已授权' : '未授权'}<br>联系 ${time(item.lastSeenAt, '未知', true)}<br>观测 ${time(item.observedAt, '未知', true)}`,
       `${healthLabels[o?.health ?? 'unknown']}<br>${busy}`,
-      `${o?.actualReference ? code(o.actualReference) : '缺少运行摘要'}<br>协议 ${escape(o?.protocol ?? '未知')} · 能力 ${list(o?.capabilities)}<br>升级能力 ${list(o?.upgradeCapabilities)}${item.missingUpgradeCapabilities?.length ? `<br>缺少升级能力 ${list(item.missingUpgradeCapabilities)}` : ''}`,
+      `${bridge ? '' : 'JS 构建摘要 '}${o?.actualReference ? code(o.actualReference) : '缺少运行摘要'}<br>协议 ${escape(o?.protocol ?? '未知')} · 能力 ${list(o?.capabilities)}<br>升级能力 ${list(o?.upgradeCapabilities)}${item.missingUpgradeCapabilities?.length ? `<br>缺少升级能力 ${list(item.missingUpgradeCapabilities)}` : ''}`,
       Object.entries(item.checks).map(([name, result]) => `${checkNames[name]} ${checkLabels[result]}`).join('<br>') + (item.missingCapabilities?.length ? `<br>缺少 ${list(item.missingCapabilities)}` : ''),
     ];
   }), '暂无实例。', `筛选 ${title} 实例`);
   return `<section><h2>${title}</h2>${frozen ? '<p class="notice">分发源已冻结，需核对当前摘要。</p>' : ''}${candidateView}${table}</section>`;
+}
+
+const phaseLabels = {
+  'awaiting-confirmation': '等待密码复核', queued: '已排队', accepted: '代理已接受', draining: '排空中', running: '切换中', verifying: '核验中',
+  'cancel-requested': '已请求取消，等待代理确认', reconciled: '已对账', failed: '失败', 'rolled-back': '已核验回滚', cancelled: '已取消',
+  expired: '已过期', unknown: '结果未知，节点已锁定', resolved: '已人工结案',
+};
+const active = (op: UpgradeOperation) => !['reconciled', 'failed', 'rolled-back', 'cancelled', 'expired', 'resolved'].includes(op.phase);
+const password = '<p><label>管理员密码<input type="password" name="password" autocomplete="current-password" required></label></p>';
+const target = (id: string, release: string) => hidden('targetProduct', 'bot-runtime') + hidden('targetId', id) + hidden('releaseId', release);
+
+function upgradeForm(path: string, fields: string, label: string, reauthenticate = false) {
+  return `<form method="post" action="/api/v1/admin/upgrades${path}" data-upgrade autocomplete="off">${fields}${reauthenticate ? password : ''}
+    <button type="submit" class="${reauthenticate ? 'button-danger-solid' : 'button-primary'}" disabled>${label}</button>
+    <span role="status"></span></form>`;
+}
+
+function blocker(snapshot: Snapshot, nodeId: string) {
+  const { candidate, frozen, instances } = snapshot.botRuntime;
+  const node = instances.find(n => n.nodeId === nodeId);
+  const o = node?.observation;
+  if (!node?.authorized) return '节点未授权';
+  if (node.hostContact !== 'online' || !o) return '节点离线或观测已过期';
+  if (node.missingUpgradeCapabilities?.length) return '缺少升级能力，仅可查看';
+  if (o.health !== 'healthy' || !o.actualReference) return '节点健康或 JS 构建摘要未确认';
+  if (o.busy !== false) return o.busy ? `忙碌 · ${list(o.busyReasons)}` : '忙闲未知';
+  if (!candidate || frozen || candidate.signature !== 'verified' || !candidate.digest || candidate.validatedAt == null
+    || (candidate.expiresAt !== null && candidate.expiresAt <= snapshot.now)) return '无有效的已签名候选版本';
+  if (node.versionStatus !== 'newer') return '未确认候选版本更高';
+  if (Object.values(node.checks).some(check => check !== 'passed')) return '兼容性检查未通过';
+  const agent = snapshot.agents.find(a => a.nodeId === nodeId && a.status === 'approved');
+  if (!agent?.authorized) return '缺少已授权的宿主机代理';
+  if (!agent.online) return '代理离线';
+  if (!agent.currentReference || agent.currentVersion !== node.version || agent.buildReference !== o.actualReference) return '代理与节点运行证据未对齐';
+  if (candidate.artifacts.length !== 1) return '候选镜像不唯一';
+  if (agent.currentReference.endsWith(`@sha256:${candidate.artifacts[0]!.sha256}`)) return '镜像摘要相同';
+  return null;
+}
+
+function operationActions(op: UpgradeOperation, snapshot: Snapshot, actor: string) {
+  const path = `/${encodeURIComponent(op.operationId)}`;
+  if (op.phase === 'unknown') return `<div class="confirm"><p role="alert"><strong>结果未知，禁止重试。</strong>请上机核实实际运行状态，确认代理停止执行。请与进入未知状态后的节点新上报核对，结案将解除节点锁定并写入审计。</p>
+    ${upgradeForm(`${path}/resolve`, `<p><label>核实的实际版本<input name="observedVersion" required></label></p>
+      <p><label>节点 JS 构建摘要<input name="observedReference" pattern="sha256:[0-9a-f]{64}" placeholder="sha256:…" required></label></p>
+      <p><label>核查原因和处理说明（请勿填写凭据）<input name="note" maxlength="512" required></label></p>
+      <p><label>证据摘要（SHA-256，64 位小写十六进制）<input name="evidenceDigest" pattern="[0-9a-f]{64}" required></label></p>`, '人工结案', true)}</div>`;
+  if (op.phase === 'queued') return `<p>${op.intentDelivered ? '代理已拉取，取消须等待代理证实尚未执行。' : '尚未拉取。若代理同时拉取，需等待取消回执。'}</p>${upgradeForm(`${path}/cancel`, '', '请求取消')}`;
+  if (op.phase !== 'awaiting-confirmation') return '';
+  const reason = actor !== op.actor ? '仅预检发起人可确认'
+    : op.preflightExpiresAt <= snapshot.now ? '预检已过期'
+    : op.releaseId !== snapshot.botRuntime.candidate?.releaseId ? '候选版本已变更'
+    : blocker(snapshot, op.targetId);
+  return `${reason ? `<p>禁止确认 · ${reason}</p>` : upgradeForm('', target(op.targetId, op.releaseId) + hidden('operationId', op.operationId)
+    + hidden('confirmationDigest', op.confirmationDigest), '确认升级', true)}${upgradeForm(`${path}/cancel`, '', '取消预检')}`;
+}
+
+function operationView(op: UpgradeOperation, snapshot: Snapshot, actor: string) {
+  const node = snapshot.botRuntime.instances.find(item => item.nodeId === op.targetId);
+  return `<details class="fold" id="${escape(op.operationId)}" data-operation="${escape(op.phase)}"${active(op) ? ' open' : ''}>
+    <summary><span>${phaseLabels[op.phase]} · ${code(op.targetId)} · ${escape(op.currentVersion)} → ${escape(op.targetVersion)} · ${time(op.updatedAt)}</span></summary>
+    ${rows([
+      ['操作与发起人', `${code(op.operationId)} · ${code(op.actor)} · ${time(op.createdAt)}`],
+      ['代理与授权', `${code(op.executorId)} · 授权代次 ${op.expectedAuthEpoch} · 修订 ${op.expectedTargetRevision}`],
+      ['预检时', `OCI ${code(op.currentReference)}<br>JS ${code(op.buildReference)}`],
+      ['目标', `${releaseLink(op.releaseId, op.releaseId)} · OCI ${code(op.targetReference)}`],
+      ['预检有效期至', time(op.preflightExpiresAt)],
+      ['意图有效期至', time(op.intentExpiresAt, '未签发')],
+      ['节点当前上报', `${time(node?.observedAt ?? null)} · ${escape(node?.version ?? '未知')} · JS ${code(node?.observation?.actualReference ?? '未知')}`],
+      ['代理最近回报', `${time(op.lastReportAt)} · ${escape(op.actualVersion ?? '未知')} · OCI ${code(op.actualReference ?? '未知')} · JS ${code(op.actualBuildReference ?? '未知')}`],
+    ])}
+    ${op.rollbackReference ? `<p>恢复点 ${code(op.rollbackReference)}</p>` : ''}${op.errorCode ? `<p>原因 ${code(op.errorCode)}</p>` : ''}
+    ${op.phase === 'resolved' ? `<p>结案人 ${code(op.resolvedBy ?? '未知')} · 核实版本 ${code(op.observedVersion ?? '未知')} · JS ${code(op.observedReference ?? '未知')}<br>${escape(op.resolutionNote ?? '')} · 证据摘要 ${code(op.evidenceDigest ?? '未知')}</p>` : ''}
+    <h3>事件时间线</h3><span role="status" data-timeline-status></span><ol></ol>${operationActions(op, snapshot, actor)}</details>`;
+}
+
+function botUpgrades(context: ConsoleContext, snapshot: Snapshot) {
+  if (context.principal.account.role !== 'admin') return '';
+  const { agents, operations, botRuntime: { instances, candidate } } = snapshot;
+  const controls = consoleTable('单节点预检', ['节点', '当前版本 → 候选版本', '操作或阻断原因'], instances.map(node => {
+    const id = node.nodeId;
+    const pending = operations.find(op => op.targetId === id && active(op));
+    const reason = id ? blocker(snapshot, id) : '缺少节点标识';
+    return [code(id ?? '未知'), `${escape(node.version ?? '未知')} → ${escape(candidate?.version ?? '未知')}`,
+      pending ? `<a href="#${escape(pending.operationId)}">${phaseLabels[pending.phase]}</a>` : reason ?? (candidate && id ? upgradeForm('/preflight', target(id, candidate.releaseId), '单节点预检') : '')];
+  }));
+  const bindings = consoleTable('宿主机升级代理', ['节点与代理', '公钥指纹', '状态与授权', '最近上报', '绑定管理'], agents.map(agent => {
+    const { agentId, nodeId, fingerprint, status } = agent;
+    const fields = hidden('agentId', agentId) + hidden('nodeId', nodeId) + hidden('fingerprint', fingerprint);
+    const bound = agents.some(other => other.nodeId === nodeId && other.status === 'approved');
+    return [`${code(nodeId)}<br>${code(agentId)}`, code(fingerprint),
+      `${{ pending: '待审批', approved: '已批准', revoked: '已撤销' }[status]} · ${agent.online ? '在线' : '离线'}<br>${agent.authorized ? '已授权' : '未授权'} · 代次 ${agent.authEpoch ?? '未知'}`,
+      `${time(agent.lastSeenAt)} · ${escape(agent.currentVersion ?? '未知')}<br>OCI ${code(agent.currentReference ?? '未知')}<br>JS ${code(agent.buildReference ?? '未知')}`,
+      status === 'revoked' ? '只读' : `<details class="danger-fold"><summary>${status === 'pending' ? '审批代理' : '撤销绑定'}</summary><p>请在宿主机核对节点与完整公钥指纹。</p>
+        ${status === 'pending' ? (bound ? '此节点已有绑定' : upgradeForm('/agents/approve', fields, '批准绑定', true)) : '<p>撤销会中断升级授权，已拉取的操作可能转为结果未知。</p>'}
+        ${upgradeForm('/agents/revoke', fields, '确认撤销', true)}</details>`];
+  }), '暂无代理登记。', '筛选代理');
+  return `<section id="bot-upgrades" data-request-token="${escape(context.csrf)}"><h2>Bot Runtime · 节点升级</h2>
+    <noscript>请启用 JavaScript 后读取时间线及提交操作。</noscript>${controls}<div id="bot-agents">${bindings}</div>
+    <h3>升级记录</h3>${operations.map(op => operationView(op, snapshot, context.principal.account.accountId)).join('') || '暂无升级记录。'}</section>`;
 }
 
 export function consoleUpgrades(context: ConsoleContext, snapshot: Snapshot) {
@@ -124,11 +225,12 @@ export function consoleUpgrades(context: ConsoleContext, snapshot: Snapshot) {
     `<a href="${CONSOLE_ROUTES.releases}/operations/${encodeURIComponent(op.operationId)}">${code(op.operationId)}</a>`, releaseLink(op.releaseId, op.releaseId),
     op.action === 'publish' ? '发布' : '撤回', op.phase === 'reconciled' ? `Gateway 更新源已${op.action === 'publish' ? '发布' : '撤回'}并对账` : escape(op.phase), time(op.createdAt, '未知', true),
   ]), '暂无发布与撤回记录。', '筛选 App 操作');
-  const content = `<p>截至 ${time(now)} · 兼容性预检只核对元数据，通过不代表可执行升级。离线或过期的观测按未知显示。</p>
+  const alerts = snapshot.operations.filter(op => op.phase === 'unknown').map(op => `<div class="confirm" role="alert"><p>节点 ${code(op.targetId)} 升级结果未知，已锁定。<a href="#${escape(op.operationId)}">核查并人工结案</a></p></div>`).join('');
+  const content = `${alerts}<p>截至 ${time(now)} · 兼容性预检只核对元数据，通过不代表可执行升级。离线或过期的观测按未知显示。</p>
     ${snapshot.catalogAvailable ? '' : '<p class="notice">发布目录未启用。</p>'}
     <section><h2>App 更新源</h2><p>当前 Feed ${app.frozen ? '已冻结，需核对 · ' : ''}${live}</p>
     <h3>已登记设备分布</h3><div class="stats">${stats}</div><p>按 versionCode 比较。更新源对账不代表设备已安装，设备自行检查更新。</p>
-    ${drafts}${operations}</section>${instancesView(snapshot.bridge)}${instancesView(snapshot.botRuntime)}
+    ${drafts}${operations}</section>${instancesView(snapshot.bridge)}${instancesView(snapshot.botRuntime)}${botUpgrades(context, snapshot)}
     <section><h2>Gateway · 永久只读</h2><p>当前版本 ${code(gateway.version)} · <a href="/healthz/trust">/healthz/trust</a> ${gateway.trust ? `${code(gateway.trust.status)} · ${escape(gateway.trust.reason)} · 距影响 ${gateway.trust.timeToImpactMs} ms` : '未知'}</p></section>`;
   return page('升级中心', content, context, CONSOLE_ROUTES.upgrades, '', `<a class="button" href="${CONSOLE_ROUTES.upgrades}">刷新状态</a>`);
 }

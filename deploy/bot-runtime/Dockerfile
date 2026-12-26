@@ -71,6 +71,9 @@ RUN chmod -R a+rX /opt/cetus-bot
 
 USER 10001:10001
 
+# Required on both sides of a managed switch, including the rollback image.
+LABEL io.cetus.upgrade-gate="v1"
+
 EXPOSE 8788
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \

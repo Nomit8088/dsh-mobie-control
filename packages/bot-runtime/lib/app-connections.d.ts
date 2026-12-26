@@ -147,6 +147,7 @@ export declare class BotAppConnections {
     private eraseVault;
     drainCleanups(): Promise<void>;
     revoke(accountId: string, target: ConnectorCleanupTarget): Promise<void>;
+    get hasActiveWork(): boolean;
     close(): Promise<void>;
 }
 export {};

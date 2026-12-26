@@ -7,7 +7,7 @@ import { createDshTaskCall, DSH_TASK_INLINE_BYTES, DSH_TASK_PART_RETRY_DELAYS_MS
 import { MAX_INBOUND_FRAME_BYTES, platformCanonicalJson } from '@dsh-mobile/protocol';
 import { fixture } from './dsh-task-fixture.mjs';
 
-function setup(kind='message',status=false,fault) {
+function setup(kind='message',status=false,fault,canDispatch) {
   const route = {method:status?'task/status':kind==='bind'?'task/bind':'task/submit'};
   const {args,metrics,options,hostId} = fixture(fault,route);
   args.payload.target = {grantEpoch:1};
@@ -18,13 +18,22 @@ function setup(kind='message',status=false,fault) {
   const {requestId} = journal.status(command);
   db.close();
   route.value = {requestId,phase:kind==='bind'?'bound':'accepted',sessionId:'s'};
-  const call = createDshTaskCall(options);
+  const call = createDshTaskCall({...options,canDispatch});
   return {route,metrics,args,run:()=>call(command,args.payload,status)};
 }
 for (const kind of ['bind','message']) for (const status of [false,true]) test(`${kind} statusOnly=${status} validates original receipt`,async()=>{
   const {run,route,metrics} = setup(kind,status);
   assert.deepEqual(await run(),route.value);
   assert.deepEqual(metrics,{http:2,dial:1,sent:1,closed:1});
+});
+
+test('drain during task handshake prevents the final dispatch without losing an issued request',async()=>{
+  let checks = 0;
+  const {run,metrics} = setup('message',false,undefined,()=>++checks===1);
+  await assert.rejects(run,{code:'turn/busy'});
+  assert.deepEqual(metrics,{http:2,dial:1,sent:0,closed:1});
+  await assert.rejects(run,{code:'turn/busy'});
+  assert.equal(metrics.http,2);
 });
 
 test('no receipt returns null and complete progress needs a turn and sequence',async()=>{

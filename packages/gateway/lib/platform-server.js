@@ -152,13 +152,15 @@ export async function startPlatform(options) {
         signing.initialize();
         const { control, auth, bots } = platformServices(store, options.fixture, signing);
         if (options.distribution) {
-            releases = new PlatformReleaseCatalog(store, options.distribution.root, options.distribution.updatePublicKey, { apkSignature: options.distribution.apkSignature });
+            releases = new PlatformReleaseCatalog(store, options.distribution.root, options.distribution.updatePublicKey, { apkSignature: options.distribution.apkSignature, releasePublicKey: options.distribution.releasePublicKey,
+                botRepositories: options.distribution.botRepositories });
             releases.recover();
         }
         const webhooks = new PlatformWebhook(store, control, options.webhookPush);
         const push = new PlatformPush(store, control, options.pushProvider, webhooks);
         const botPush = new PlatformBotPush(store, control, bots, options.pushProvider, webhooks);
         const api = new PlatformApi(store, auth, control, signing, releases, overlay, push, bots, botPush, { skillLibrary: options.skillLibrary === true });
+        api.upgrades.recover();
         const expectedHost = new URL(options.origin).host;
         const serverOptions = { maxHeaderSize: 16 * 1024, headersTimeout: timeouts.headersMs,
             requestTimeout: Math.max(timeouts.requestMs, timeouts.uploadMs) };
@@ -339,12 +341,20 @@ export async function startPlatform(options) {
             catch { /* recorded by the authority; the next round retries */ }
         };
         const maintenance = scheduleControlMaintenance(options);
+        const upgradeTimer = setInterval(() => {
+            try {
+                api.upgrades.recover();
+            }
+            catch { /* Retry when trusted storage and time are available. */ }
+        }, 30_000);
+        upgradeTimer.unref();
         const plannerTimer = plannerInterval > 0 ? setInterval(runPlanner, plannerInterval) : undefined;
         plannerTimer?.unref();
         let closing;
         return { port, distributionPort, timeouts, close() {
                 stopStreams?.();
                 clearInterval(maintenance);
+                clearInterval(upgradeTimer);
                 if (plannerTimer)
                     clearInterval(plannerTimer);
                 closing ??= Promise.all([...listeners.map(stop), push.close(), botPush.close(), overlay.close()]).then(() => {

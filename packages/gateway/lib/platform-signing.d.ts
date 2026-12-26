@@ -1,6 +1,6 @@
 import { type EnvironmentPlan, type EnvironmentSigned } from '@dsh-mobile/protocol';
 import { type EnvironmentSetupDelivery, type EnvironmentSetupSigned } from '@dsh-mobile/protocol';
-import { type BotTaskDirectory, type BotTaskLease, type SkillDelivery, type SkillSigned, type SkillUnsigned, type BotLease, type BotLoginRevocation, type BotNodePolicySnapshot, type BotPersonalCommand, type BotPersonalSignedCommand, type BotSigned, type PlatformAudience, type PlatformPurpose, type PlatformSigned, type PlatformTimeRequest, type PlatformVerify, type TrustBundle } from '@dsh-mobile/protocol';
+import { type BotUpgradeIntent, type SignedBotUpgradeIntent, type BotTaskDirectory, type BotTaskLease, type SkillDelivery, type SkillSigned, type SkillUnsigned, type BotLease, type BotLoginRevocation, type BotNodePolicySnapshot, type BotPersonalCommand, type BotPersonalSignedCommand, type BotSigned, type PlatformAudience, type PlatformPurpose, type PlatformSigned, type PlatformTimeRequest, type PlatformVerify, type TrustBundle } from '@dsh-mobile/protocol';
 import type { PlatformStore } from './platform-store.ts';
 import { TrustAuthority } from './trust-authority.ts';
 export declare const verifyEd25519: PlatformVerify;
@@ -69,6 +69,7 @@ export declare class PlatformSigning {
     cachedBotDelivery<T extends 'bot-policy' | 'bot-login-revocation'>(purpose: T, stableId: string): BotSigned<T> | null;
     private issueBot;
     signBotPersonalCommand(command: Omit<BotPersonalCommand, 'issuedAt' | 'expiresAt' | 'platformId'>, now: number): BotPersonalSignedCommand;
+    signBotUpgradeIntent(input: BotUpgradeIntent): SignedBotUpgradeIntent;
     signBotLease(lease: BotLease): BotSigned<'bot-lease'>;
     signBotPolicy(snapshot: BotNodePolicySnapshot, stableId?: string): BotSigned<'bot-policy'>;
     signBotLoginRevocation(revocation: BotLoginRevocation, stableId?: string): BotSigned<'bot-login-revocation'>;

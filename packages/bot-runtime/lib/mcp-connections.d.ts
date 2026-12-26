@@ -41,6 +41,7 @@ export declare class BotMcpConnections {
     private readonly platformOrigin;
     private readonly assertAccess;
     private readonly now;
+    get hasActiveWork(): boolean;
     constructor(options: BotMcpOptions, store: BotMcpStore, platformId: string, platformOrigin: string, assertAccess: (session: BotSessionActor) => void, now: () => number);
     close(): void;
     advertised(): BotMcpConnectionsContext;

@@ -1,0 +1,30 @@
+[Unit]
+Description=Cetus Bot host upgrade agent
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=cetus-upgrade-agent
+Group=cetus-upgrade-agent
+WorkingDirectory=/opt/cetus
+ExecStart=/usr/bin/node /opt/cetus/deploy/bot-runtime/upgrade-agent.mjs
+StateDirectory=cetus-upgrade-agent
+StateDirectoryMode=0700
+Environment=DOCKER_CONFIG=/etc/cetus-upgrade-agent/docker
+Environment=BOT_UPGRADE_DIR=/var/lib/cetus-upgrade-gate
+UMask=0022
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/cetus-upgrade-gate /var/lib/cetus-upgrade-restore
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

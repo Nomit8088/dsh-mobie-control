@@ -17,7 +17,7 @@
     "test:gateway": "pnpm --filter @dsh-mobile/gateway test",
     "test:bot": "pnpm --filter @dsh-mobile/bot-runtime test",
     "test:release": "node --test tools/release/*.test.mjs",
-    "test:deploy": "node --test deploy/platform.test.mjs deploy/bot-runtime/restore-point.test.mjs",
+    "test:deploy": "node --test deploy/platform.test.mjs deploy/bot-runtime/*.test.mjs",
     "test:unit": "pnpm test:bridge",
     "test:mobile": "pnpm test:app",
     "typecheck:mobile": "pnpm typecheck:app",

@@ -313,6 +313,17 @@ export class PlatformReleaseCatalog {
 
   getRelease(releaseId: string): PlatformRelease { return this.releaseView(this.release(releaseId)); }
 
+  botUpgradeCandidate(releaseId: string, currentReference: string) {
+    this.ensureOpen();
+    const feed = this.feed('bot-runtime');
+    if (feed.frozen || feed.releaseId !== releaseId || this.pending('bot-runtime') || !feed.digest
+      || this.files.actual('bot-runtime') !== feed.digest || !this.botRepositories.includes(currentReference.split('@')[0]!)) return null;
+    const release = this.getRelease(releaseId);
+    if (release.product !== 'bot-runtime' || release.status !== 'published' || release.validatedAt === null
+      || release.artifacts.length !== 1 || this.signatureStatus(release) !== 'verified') return null;
+    return { manifest: release.artifacts[0]!.manifest!, releaseRevision: release.revision, feedRevision: feed.revision };
+  }
+
   // Hash only the requested APK. Listing the catalog must not read every historical binary.
   apkObjectStatus(releaseId: string): 'available' | 'archived' | 'missing' | 'invalid' {
     const release = this.getRelease(releaseId);

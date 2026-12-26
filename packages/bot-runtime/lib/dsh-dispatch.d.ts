@@ -68,7 +68,9 @@ export declare function enforceableTaskActions(enabled: boolean, capabilities: r
 export declare class BotDshDispatch {
     #private;
     private readonly options;
+    get hasActiveOperation(): boolean;
     constructor(options: {
+        canDispatch?: () => boolean;
         admission: BotAdmissionController;
         ledger: BotLedger;
         nodeKeyPair: Ed25519KeyPair;

@@ -1,3 +1,5 @@
+import { UPGRADE_SCRIPT } from './platform-console-upgrade-script.ts';
+
 // Progressive enhancements for the Gateway Web console (strict CSP hash compliant, zero inline handlers).
 export const CONSOLE_UI_SCRIPT = String.raw`(() => {
   'use strict';
@@ -242,6 +244,8 @@ export const CONSOLE_UI_SCRIPT = String.raw`(() => {
       if (parentForm) parentForm.submit();
     });
   }
+
+  ${UPGRADE_SCRIPT}
 
   // Release draft product-aware form fields + structured artifact serializer
   for (const draftForm of document.querySelectorAll('[data-release-draft-form]')) {

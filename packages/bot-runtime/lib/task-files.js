@@ -351,6 +351,7 @@ export class TaskFileStore {
     async waitForCopy(snapshotId) {
         await this.#copies.get(snapshotId);
     }
+    get hasActiveWork() { return this.#copies.size > 0 || this.#cleanup !== null; }
     /** Abort every in-flight copy (shutdown). Their rows end `failed`/`revoked`; staging files are removed. */
     async close() {
         for (const controller of this.#active.values())

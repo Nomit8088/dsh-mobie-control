@@ -32,6 +32,7 @@ export class BotGoogleConnections {
         this.#api = new GoogleApi({ clientId: options.clientId, clientSecret: options.clientSecret,
             redirectUri: options.publicOrigin + BOT_GOOGLE_CALLBACK_PATH }, options.fetch);
     }
+    get hasActiveWork() { return this.#refreshes.size > 0; }
     close() {
         this.#shutdown.abort();
         for (const attempt of this.#attempts.values())

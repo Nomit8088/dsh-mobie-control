@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { BOT_MIN_APP_VERSION, isBotGroupId, isBotId, isBotNodeId, isNasDisplayName, isNasResourceId, isPlatformSessionId, isWebhookChannel, isWebhookId, parseBotAccountPermissions, parseBotAccountQuotas, parseWebhookSaveRequest, platformCanonicalJson, PLATFORM_DISPLAY_NAME_MAX_LENGTH, PLATFORM_WEB_PROFILE_PATH, PLATFORM_WEB_WEBHOOKS_PATH, } from '@dsh-mobile/protocol';
+import { BOT_MIN_APP_VERSION, isBotGroupId, isBotId, isBotNodeId, isUpgradeAgentId, isUpgradeOperationId, isNasDisplayName, isNasResourceId, isPlatformSessionId, isWebhookChannel, isWebhookId, parseBotAccountPermissions, parseBotAccountQuotas, parseWebhookSaveRequest, platformCanonicalJson, PLATFORM_DISPLAY_NAME_MAX_LENGTH, PLATFORM_WEB_PROFILE_PATH, PLATFORM_WEB_WEBHOOKS_PATH, } from '@dsh-mobile/protocol';
 import { consoleRelationships, relationshipControlPath, relationshipsPath } from "./platform-console-relationships.js";
 import { consoleAccountBots } from "./platform-console-personal-bots.js";
 import { consoleBots } from "./platform-console-bots.js";
@@ -21,6 +21,7 @@ import { wholeDomainConsent } from "./platform-fixed-domain.js";
 import { accountCheck, checkCsrf, cookie, emptyBody, exact, exactWithOptional, fingerprintCheck, formBody, header, hostIdCheck, htmlResponse, integerCheck, jsonBody, jsonResponse, literal, operationIdCheck, positiveCheck, publicKeyCheck, registrationCheck, roleCheck, textCheck } from "./platform-http-wire.js";
 import { PlatformVersionInventory } from "./platform-version.js";
 import { consoleUpgrades, queryUpgrades } from "./platform-upgrades.js";
+import { releaseIdIsValid } from "./platform-release-contract.js";
 import { PlatformWebhook } from "./platform-webhook.js";
 const sessionCookie = '__Host-cetus-platform';
 const preauthCookie = '__Host-cetus-csrf';
@@ -35,6 +36,7 @@ const review = (v) => v === 'yes' || v === 'no';
 const revision = (v) => typeof v === 'string' && Number.isSafeInteger(Number(v)) && Number(v) >= 0 && v === String(Number(v));
 const positiveRevision = (v) => revision(v) && v !== '0';
 const upgradesApi = '/api/v1/admin/upgrades';
+const upgradeRoute = /^\/api\/v1\/admin\/upgrades(?:\/(preflight|agents|uop_[A-Za-z0-9_-]{22})(?:\/(approve|revoke|cancel|resolve))?)?$/;
 const consolePages = new Set([CONSOLE_ROUTES.overview, CONSOLE_ROUTES.trust, CONSOLE_ROUTES.upgrades, CONSOLE_ROUTES.users, CONSOLE_ROUTES.devices,
     CONSOLE_ROUTES.instances, CONSOLE_ROUTES.bots, CONSOLE_ROUTES.skills, CONSOLE_ROUTES.nas, CONSOLE_ROUTES.operations, CONSOLE_ROUTES.audit]);
 const instanceDetail = /^\/console\/instances\/(h_[0-9a-f]{32})\/(?:(members|operations)|(resources)(?:\/(res_[A-Za-z0-9_-]{22}))?)$/;
@@ -92,9 +94,11 @@ export class PlatformWeb {
     bots;
     trust;
     releases;
+    upgrades;
     /** Personal library mode shows the simplified skill console. Set by the API from the Gateway switch. */
     skillLibrary = false;
-    constructor(store, auth, control, versions = new PlatformVersionInventory(store, control), overlay, webhooks = new PlatformWebhook(store, control), bots = new PlatformBots(store, control), trust, releases) {
+    constructor(store, auth, control, versions = new PlatformVersionInventory(store, control), overlay, webhooks = new PlatformWebhook(store, control), bots = new PlatformBots(store, control), trust, releases, upgrades) {
+        this.upgrades = upgrades;
         this.releases = releases;
         this.trust = trust;
         this.overlay = overlay;
@@ -758,12 +762,13 @@ export class PlatformWeb {
             || sectionReceiptDetail.test(path) || nasSavedPage.test(path) || botsRouteDetail.test(path)
             || relationshipDetail.test(path);
         const groupDissolve = path === adminBotGroupDissolvePath || path === consoleBotGroupDissolvePath;
-        const upgrades = path === CONSOLE_ROUTES.upgrades || path === upgradesApi;
-        if (upgrades && method !== 'GET')
+        const route = upgradeRoute.exec(path);
+        const upgrades = path === CONSOLE_ROUTES.upgrades || route !== null;
+        if (path === CONSOLE_ROUTES.upgrades && method !== 'GET')
             return false;
         if (upgrades)
             requirePlatform(header(req, 'authorization') === undefined, 'permission/denied');
-        const known = path === upgradesApi || path === environmentPage || adminPage || groupDissolve || webhookPage || webhookFormAction || path === PLATFORM_WEB_WEBHOOKS_PATH || webhookApi !== null
+        const known = upgrades || path === environmentPage || adminPage || groupDissolve || webhookPage || webhookFormAction || path === PLATFORM_WEB_WEBHOOKS_PATH || webhookApi !== null
             || path === CONSOLE_ROUTES.me || path === '/' || path === '/api/v1/me' || path === '/api/v1/me/instances' || path === '/api/v1/me/registrations'
             || path === CONSOLE_ROUTES.logout || path === '/api/v1/auth/logout' || path === CONSOLE_ROUTES.changePassword || path === '/api/v1/me/password'
             || path === CONSOLE_ROUTES.changeProfile || path === PLATFORM_WEB_PROFILE_PATH
@@ -797,6 +802,59 @@ export class PlatformWeb {
         const adminPath = adminPage || groupDissolve || /^\/(?:api\/v1\/)?admin\//.test(path);
         if (adminPath)
             requirePlatform(actor.account.role === 'admin', 'permission/denied');
+        if (route && (method === 'POST' || route[1])) {
+            const ledger = this.upgrades;
+            requirePlatform(ledger, 'resource/not-found');
+            const [, item, action] = route;
+            if (method === 'GET') {
+                requirePlatform(!action && (item === 'agents' || isUpgradeOperationId(item)), 'resource/not-found');
+                if (item === 'agents')
+                    jsonResponse(res, 200, ledger.snapshot().agents);
+                else {
+                    const operation = ledger.detail(item);
+                    const node = this.versions.list({ product: 'bot-runtime', nodeId: operation.targetId }).items[0] ?? null;
+                    jsonResponse(res, 200, { ...operation, node });
+                }
+                return true;
+            }
+            const body = await jsonBody(req);
+            const target = { targetProduct: literal('bot-runtime'), targetId: isBotNodeId, releaseId: releaseIdIsValid };
+            const execute = async () => {
+                if (!item) {
+                    const { password, ...input } = exact(body, { ...target, operationId: isUpgradeOperationId, confirmationDigest: fingerprintCheck, password: textCheck });
+                    await this.auth.confirmPassword(actor, password, source);
+                    return () => ledger.confirm(accountId, input);
+                }
+                if (item === 'preflight' && !action) {
+                    const input = exact(body, target);
+                    return () => ledger.preflight(accountId, input);
+                }
+                if (item === 'agents' && (action === 'approve' || action === 'revoke')) {
+                    const { password, ...input } = exact(body, { agentId: isUpgradeAgentId, nodeId: isBotNodeId, fingerprint: fingerprintCheck, password: textCheck });
+                    await this.auth.confirmPassword(actor, password, source);
+                    return () => ledger[action](accountId, input);
+                }
+                requirePlatform(isUpgradeOperationId(item), 'resource/not-found');
+                if (action === 'cancel') {
+                    exact(body, {});
+                    return () => ledger.cancel(accountId, { operationId: item });
+                }
+                requirePlatform(action === 'resolve', 'resource/not-found');
+                const { password, ...input } = exact(body, { observedVersion: textCheck, observedReference: textCheck,
+                    evidenceDigest: fingerprintCheck, note: textCheck, password: textCheck });
+                requirePlatform(input.note.trim().length > 0 && input.note.length <= 512 && /^sha256:[0-9a-f]{64}$/.test(input.observedReference));
+                await this.auth.confirmPassword(actor, password, source);
+                return () => ledger.resolve(accountId, { operationId: item, ...input });
+            };
+            const apply = await execute();
+            const result = this.store.transaction(() => {
+                const current = this.auth.webPrincipal(session, false);
+                requirePlatform(current?.account.accountId === accountId && current.account.role === 'admin', 'permission/denied');
+                return apply();
+            });
+            jsonResponse(res, 200, result);
+            return true;
+        }
         if (method === 'GET') {
             if (path === environmentPage)
                 renderEnvironmentPage(res, context);
@@ -809,7 +867,7 @@ export class PlatformWeb {
                 htmlResponse(res, 200, consoleSkills(context, this.skillLibrary, names));
             }
             else if (upgrades) {
-                const snapshot = queryUpgrades(this.versionItems(), this.releases, this.trust?.status(), this.store.trustedNow());
+                const snapshot = queryUpgrades(this.versionItems(), this.releases, this.trust?.status(), this.store.trustedNow(), this.upgrades?.snapshot());
                 if (path === upgradesApi)
                     jsonResponse(res, 200, snapshot);
                 else

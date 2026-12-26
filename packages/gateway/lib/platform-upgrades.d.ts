@@ -1,11 +1,14 @@
 import { type ConsoleContext } from './platform-console.ts';
+import type { UpgradeOperation, UpgradeSnapshot } from './platform-upgrade-ledger.ts';
 import type { PlatformReleaseCatalog } from './platform-release.ts';
 import type { PlatformVersionInventoryItem } from './platform-version.ts';
 import type { TrustStatus } from './trust-authority.ts';
 type Product = 'bridge' | 'bot-runtime';
-export declare function queryUpgrades(items: PlatformVersionInventoryItem[], catalog: PlatformReleaseCatalog | undefined, trust: TrustStatus | undefined, now: number): {
+export declare function queryUpgrades(items: PlatformVersionInventoryItem[], catalog: PlatformReleaseCatalog | undefined, trust: TrustStatus | undefined, now: number, ledger?: UpgradeSnapshot): {
     now: number;
     catalogAvailable: boolean;
+    agents: import("./platform-upgrade-ledger.ts").UpgradeAgent[];
+    operations: UpgradeOperation[];
     app: {
         live: {
             releaseId: string;
@@ -53,7 +56,7 @@ export declare function queryUpgrades(items: PlatformVersionInventoryItem[], cat
         product: Product;
         frozen: boolean;
         candidate: {
-            signature: "expired" | "missing" | "invalid" | "verified" | "unconfigured" | null;
+            signature: "expired" | "missing" | "verified" | "invalid" | "unconfigured" | null;
             digest: boolean;
             releaseId: string;
             version: string;
@@ -87,7 +90,7 @@ export declare function queryUpgrades(items: PlatformVersionInventoryItem[], cat
         product: Product;
         frozen: boolean;
         candidate: {
-            signature: "expired" | "missing" | "invalid" | "verified" | "unconfigured" | null;
+            signature: "expired" | "missing" | "verified" | "invalid" | "unconfigured" | null;
             digest: boolean;
             releaseId: string;
             version: string;
