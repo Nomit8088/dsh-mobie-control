@@ -2,7 +2,8 @@ import { detectMemorySecret } from "./memory-guard.ts";
 import { RouteOptions } from "./route-options.ts";
 import { replyReadLabels } from "./reply-action-read.ts";
 import { CoordService } from "./coord-service.ts";
-import { PrivateService, privateApprovalEnabled, privateRecordsEnabled, replyActionsEnabled } from "./private-service.ts";
+import { PrivateService, privateApprovalEnabled, privateRecordsEnabled, replyActionsEnabled, reviewRoutingEnabled } from "./private-service.ts";
+import type { LocalReviewAccess } from "./review-access.ts";
 import { DispatchConfigService, dispatchConfigEnabled, dispatchReceiptsEnabled } from "./dispatch-config-service.ts";
 import { dispatchOwnerKey } from "./dispatch-config-ledger.ts";
 import {
@@ -140,6 +141,7 @@ const BOT_NOTION_OAUTH_CALLBACK_PATH = "/oauth/notion/callback";
 const BOT_NOTION_OAUTH_START_PATH = "/oauth/notion/start";
 
 export interface BotWssServerOptions {
+  readonly localReview?: Pick<LocalReviewAccess, "state">;
   readonly canStartWork?: () => boolean;
   readonly admission: BotAdmissionController;
   readonly engine: BotEngine;
@@ -3001,6 +3003,7 @@ export class BotWssServer {
             this.#now(),
             reasoningEffort,
           );
+          this.#engine.onComputerSettingsChanged?.(session.botId, session.accountId);
           value = reasoningEffort === undefined ? { model } : { model, reasoningEffort };
           break;
         }
@@ -3112,11 +3115,16 @@ export class BotWssServer {
             && session.context.negotiatedCaps.includes(BOT_CAP_AUTO_REVIEW)
             && this.#admission.autoReviewStage(session.accountId) === session.context.autoReview;
           const authorized = this.#admission.getAccountPolicy(livePolicy, session.accountId)?.allowedModels;
-          const project = ({ autoReview, ...base }: BotComputerSettings): BotComputerSettings => {
-            if (!review || !autoReview) return base;
+          const routing = review && reviewRoutingEnabled(session);
+          const localState = () => this.#options.localReview?.state(session.accountId) ?? "unknown";
+          const project = ({ autoReview, localReviewState, ...base }: BotComputerSettings): BotComputerSettings => {
+            if (!review) return base;
+            const projected = routing ? { ...base, localReviewState: localState() } : base;
             // A temporarily unavailable model remains selected, so the user can see and disable it.
-            if (autoReview.reviewModelId && !authorized?.includes(autoReview.reviewModelId)) return base;
-            return { ...base, autoReview };
+            if (!autoReview || (autoReview.reviewModelId && !authorized?.includes(autoReview.reviewModelId))) return projected;
+            if (routing) return { ...projected, autoReview };
+            const { route, ...legacy } = autoReview;
+            return route === "node" ? base : { ...base, autoReview: legacy };
           };
           if (frame.method === "bot/computer/settings/get") {
             value = project(this.#ledger.getBotComputerSettings(session.botId, session.accountId));
@@ -3124,9 +3132,22 @@ export class BotWssServer {
           }
           if (frame.args.autoReview) {
             if (!review) throw new BotError("capability/unavailable");
-            const model = frame.args.autoReview.reviewModelId;
+            const { route, mode, reviewModelId: model } = frame.args.autoReview;
+            const current = this.#ledger.getBotComputerSettings(session.botId, session.accountId);
+            if (current.revision !== frame.args.expectedRevision) throw new BotError("personal/settings-conflict");
+            if (routing && mode === "smart" && !route) throw new BotError("protocol/args-invalid");
+            if ((!routing && route) || (mode === "smart" && !route && current.autoReview?.route === "node")) {
+              throw new BotError("capability/unavailable");
+            }
+            if (route === "node") {
+              const state = localState();
+              if (state === "unauthorized") throw new BotError("permission/denied");
+              if (state !== "ready") throw new BotError("capability/unavailable");
+            }
             if (model && (!authorized?.includes(model) || !session.scope.allowedModels.includes(model)
               || !this.#admission.modelCatalog.hasModel(model))) throw new BotError("turn/model-not-allowed");
+            if (route === "selected" && model === (this.#ledger.getUserModel(session.botId, session.accountId, session.scope.allowedModels)
+              ?? session.scope.defaultModel ?? session.scope.allowedModels[0])) throw new BotError("protocol/args-invalid", "请使用复用当前 Bot 模型");
           }
           const updated = this.#ledger.setBotComputerSettings(
             session.botId,
@@ -3490,7 +3511,8 @@ export class BotWssServer {
       ...(buf.privateApproval ? { privateApproval: true } : {}),
       ...(buf.privateApproval && personalText !== undefined && session.context.autoReview
         && session.context.negotiatedCaps.includes(BOT_CAP_AUTO_REVIEW)
-        ? { autoReview: { stage: session.context.autoReview, disconnected: conn.closedSignal.signal } } : {}),
+        ? { autoReview: { stage: session.context.autoReview, disconnected: conn.closedSignal.signal,
+          routing: reviewRoutingEnabled(session) } } : {}),
       ...(retryRead ? { retryRead } : {}),
       turnId,
       requestId: args.requestId,

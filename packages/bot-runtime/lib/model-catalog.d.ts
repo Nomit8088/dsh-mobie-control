@@ -16,6 +16,8 @@ export declare class BotModelCatalogManager {
     #private;
     constructor(options: BotModelCatalogOptions);
     listModels(): readonly BotModelMetadata[];
+    /** Include hidden entries and cached discovery results when checking reviewer independence. */
+    chatModelIds(): readonly string[];
     getModel(modelId: string): BotModelMetadata | undefined;
     hasModel(modelId: string): boolean;
     supportsImages(modelId: string): boolean;

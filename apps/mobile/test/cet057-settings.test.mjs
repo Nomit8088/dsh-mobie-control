@@ -97,12 +97,16 @@ test("仅建议模式在开启前说明将来的自动执行，审核模型可�
   assert.ok(!view().some(n => n.props.label === "信任本次任务"));
   ui.press(view(), /^智能审批$/);
   assert.match(ui.text(view()), /仅提供建议.*节点开放自动审批后/);
+  assert.match(ui.text(view()), /审核方式 · 复用当前 Bot 模型/);
+  assert.ok(!view().some(n => n.props.title?.includes("跟随节点默认")));
   assert.deepEqual(h.calls("bot/computer/settings/set"), []);
   ui.press(view(), /^确认开启智能审批$/);
   await waitFor(() => h.state()?.preference?.mode === "smart");
   for (const label of [/^review-only$/, /^复用当前 Bot 模型$/]) {
-    ui.press(view(), /^独立审核模型$/);
+    ui.press(view(), /^审核方式$/);
+    if (!h.state().preference.reviewModelId) ui.press(view(), /^指定已授权模型$/);
     ui.press(view(), label);
+    ui.press(view(), /^确认更改审核方式$/);
     await waitFor(() => h.state()?.phase === "ready");
   }
   ui.press(view(), /^每次确认$/);

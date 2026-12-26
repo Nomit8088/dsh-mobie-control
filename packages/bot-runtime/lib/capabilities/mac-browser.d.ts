@@ -14,6 +14,7 @@ interface PendingAction {
     readonly evidence?: MacBrowserEvidence;
     readonly generation: number;
     autoCheck?: () => boolean;
+    dispatched?: boolean;
 }
 export type BrowserApprovalDetails = (args: Record<string, unknown>) => {
     title: string;

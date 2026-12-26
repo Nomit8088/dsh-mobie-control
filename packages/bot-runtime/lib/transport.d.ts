@@ -1,3 +1,4 @@
+import type { LocalReviewAccess } from "./review-access.ts";
 import { DispatchConfigService } from "./dispatch-config-service.ts";
 import { type BotTaskPendingHintView } from "@dsh-mobile/protocol";
 import type { TaskCall, TaskLookup } from "./task-command.ts";
@@ -21,6 +22,7 @@ import { type BotLedger } from "./ledger.ts";
 import type { BotSkillManager } from "./skills.ts";
 import type { BotSpaceRuntime } from "./space-runtime.ts";
 export interface BotWssServerOptions {
+    readonly localReview?: Pick<LocalReviewAccess, "state">;
     readonly canStartWork?: () => boolean;
     readonly admission: BotAdmissionController;
     readonly engine: BotEngine;

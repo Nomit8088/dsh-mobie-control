@@ -152,6 +152,26 @@ test("BotCache persists and restores offline history only for exact matching tup
   assert.equal(cacheBob.getActiveHistory(NODE_ALPHA, "research"), null);
 });
 
+test("CET-075 恢复旧缓存目录时过滤专用审核标识，保留普通模型与原 Bot", async () => {
+  const store = createMemoryStore(), session = makeSession();
+  const original = new BotCache(store);
+  await original.init(session);
+  original.confirmRegistration({ registrationId: "reg_1", epoch: 4 });
+  const entry = makeBotItem(), key = `lr_${"a".repeat(32)}`;
+  entry.bot.allowedModels.push(key, `local-review/${key}`, `provider/${key}`);
+  original.reconcileDirectory([entry]);
+  await original.flush();
+  assert.deepEqual(original.getSnapshot().bots[0].allowedModels, ["deepseek-chat"]);
+  const saved = store.map.get(BOT_CACHE_STORAGE_KEY);
+  assert.doesNotMatch(saved, /lr_/);
+  store.map.set(BOT_CACHE_STORAGE_KEY, saved.replace('["deepseek-chat"]', JSON.stringify(entry.bot.allowedModels)));
+  assert.match(store.map.get(BOT_CACHE_STORAGE_KEY), /lr_/);
+  const restored = new BotCache(store);
+  await restored.init(session);
+  restored.confirmRegistration({ registrationId: "reg_1", epoch: 4 });
+  assert.deepEqual(restored.getSnapshot().bots[0].allowedModels, ["deepseek-chat"]);
+});
+
 test("BotCache retires entries precisely on revocation, directory removal, grantEpoch bump, registrationEpoch bump, and logout", async () => {
   const store = createMemoryStore();
   const session = makeSession();

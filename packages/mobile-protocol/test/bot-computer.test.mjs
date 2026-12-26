@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { describe, test } from "node:test";
 import {
   BOT_CAP_AUTO_REVIEW,
+  BOT_CAP_REVIEW_ROUTING,
   BOT_CAP_COMPUTER,
   BOT_CAP_CORE,
   BOT_CAP_PRIVATE_APPROVAL,
@@ -128,6 +129,12 @@ describe("bot-computer protocol contracts and backward compatibility", () => {
     const accepted = { ...legacy, computer: sampleComputerContext(), autoReview: "shadow", privateApproval: true,
       privateRecords: true, threadsSummary: { activeThreadId: legacy.threadId, totalCount: 1 } };
     assert.deepEqual(parse(accepted), accepted);
+    const routed = { ...accepted, negotiatedCaps: [...caps, BOT_CAP_REVIEW_ROUTING] };
+    assert.equal(parse(routed).reviewRouting, undefined);
+    assert.equal(parse({ ...routed, reviewRouting: true }).reviewRouting, true);
+    assert.throws(() => parse({ ...accepted, reviewRouting: true }));
+    assert.throws(() => parse({ ...routed, autoReview: undefined, reviewRouting: true }));
+    assert.throws(() => parse({ ...routed, reviewRouting: false }));
     assert.equal(parse({ ...accepted, autoReview: "enforce" }).autoReview, "enforce");
     for (const autoReview of [true, false, null, "smart", "off"]) assert.throws(() => parse({ ...accepted, autoReview }));
     for (const cap of caps.slice(1)) assert.throws(() => parse({ ...accepted, negotiatedCaps: caps.filter(c => c !== cap) }));

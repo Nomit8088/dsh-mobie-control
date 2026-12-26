@@ -88,6 +88,12 @@ function signBotEnvelope(unsigned, privateKey) {
   return { ...unsigned, signature: b64urlEncode(new Uint8Array(sig)) };
 }
 
+function sampleTrustedTime() {
+  // Two separate reads can cross a millisecond boundary and simulate a rollback.
+  const now = Date.now();
+  return { now, lastTrustedNow: now, trusted: true };
+}
+
 async function waitFor(predicate, timeoutMs = 4_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -231,11 +237,11 @@ async function createComputerBotHarness(t, options = {}) {
           devicePublicKey: identity.publicKeyB64url,
           deviceKeyFingerprint,
           isChallengeConsumed: () => false,
-          time: { now: Date.now(), lastTrustedNow: Date.now(), trusted: true },
+          time: sampleTrustedTime(),
           verify: platformEd25519Verify,
           sha256Hex,
         });
-        assert.equal(verified.ok, true);
+        assert.equal(verified.ok, true, verified.error ?? 'app proof rejected');
         phase = "ready";
         const caps = [BOT_CAP_CORE];
         if (advertiseCap && expectedOffer.caps.includes(BOT_CAP_COMPUTER)) {
@@ -449,8 +455,8 @@ async function createComputerBotHarness(t, options = {}) {
   const account = {
     getAuthorizedSession: () => activeSession,
     currentGeneration: () => generation,
-    ensureBusinessTime: async () => ({ ok: true, value: { now: Date.now(), lastTrustedNow: Date.now(), trusted: true } }),
-    sampleTrustedTime: () => ({ now: Date.now(), lastTrustedNow: Date.now(), trusted: true }),
+    ensureBusinessTime: async () => ({ ok: true, value: sampleTrustedTime() }),
+    sampleTrustedTime,
     listBots: async () => ({
       ok: true,
       value: {

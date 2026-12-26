@@ -21,6 +21,7 @@ interface Hooks<P extends Peer> {
 }
 export declare function privateRecordsEnabled({ context, groupScope }: Session): boolean;
 export declare function privateApprovalEnabled(session: Session): boolean;
+export declare function reviewRoutingEnabled({ context }: Session): boolean;
 export declare function replyActionsEnabled(session: Session): boolean;
 /** A connection authorizes reads and decisions. Detached notifications have no lease and never authorize execution. */
 export declare class PrivateService<P extends Peer> {

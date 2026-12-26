@@ -206,6 +206,7 @@ async function main() {
   const mcpOptions = readMcpOptions(publicOrigin, connectorKey);
   const mailOptions = readMailOptions(connectorKey);
   const runtime = createBotRuntimeServer({
+    reviewConfigPath: join(dirname(configPath), "review.json"),
     upgradeGateFile: process.env.BOT_UPGRADE_GATE_FILE,
     onServing: catalog => startBotModelConfigPolling(configPath, catalog, {
       nodeId: config.nodeId,

@@ -79,6 +79,7 @@ interface PendingAction {
   readonly evidence?: MacBrowserEvidence;
   readonly generation: number;
   autoCheck?: () => boolean;
+  dispatched?: boolean;
 }
 
 export type BrowserApprovalDetails = (args: Record<string, unknown>) => {
@@ -123,6 +124,8 @@ export function mountMacBrowser(
       return { actionSkipped: true, summary: "Approval no longer valid. Refresh the browser snapshot." };
     }
     try {
+      // The engine marks an interrupted confirmation as unknown only once it reached the bridge.
+      if (approval) approval.dispatched = true;
       const { result: raw, observe } = await bridge.browser({
         accountId: scope.accountId, botId: scope.botId, botName: options.botName, threadId: scope.threadId,
         input: approved ? { ...input, approved: true, ...(approval.evidence ? { approvalToken: approval.evidence.token } : {}) } : input,

@@ -18,6 +18,7 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import {
   BOT_CAPABILITY_PACKS,
   BOT_GROUP_MAX_GROUPS_PER_ACCOUNT,
+  isBotChatModelId,
   isBotId,
   isBotNodeId,
   utf8,
@@ -456,7 +457,7 @@ function parseStoredEntry(value: unknown, owner: BotCacheSessionOwner): StoredBo
     (p): p is BotCapabilityPack => typeof p === "string" && (BOT_CAPABILITY_PACKS as readonly string[]).includes(p),
   );
   const allowedModels = row.allowedModels
-    .filter((m): m is string => typeof m === "string" && m.length > 0 && m.length <= 160)
+    .filter((m): m is string => isBotChatModelId(m))
     .slice(0, 64);
 
   let history: CachedBotHistory | null = null;
@@ -799,7 +800,7 @@ export class BotCache {
         role: item.role,
         grantEpoch: item.grantEpoch,
         capabilityPacks: [...item.bot.capabilityPacks],
-        allowedModels: [...item.bot.allowedModels],
+        allowedModels: item.bot.allowedModels.filter(isBotChatModelId),
         updatedAt: now,
         history,
         ...(prev?.scopeKey === scopeKey && prev.historyThreadId && history ? { historyThreadId: prev.historyThreadId } : {}),
@@ -900,7 +901,7 @@ export class BotCache {
             role: summaryFallback?.role ?? existing?.role ?? "user",
             grantEpoch: scope.botGrantEpoch,
             capabilityPacks: summaryFallback?.capabilityPacks ? [...summaryFallback.capabilityPacks] : existing?.capabilityPacks ?? ["core"],
-            allowedModels: summaryFallback?.allowedModels ? [...summaryFallback.allowedModels] : existing?.allowedModels ?? [],
+            allowedModels: summaryFallback?.allowedModels?.filter(isBotChatModelId) ?? existing?.allowedModels ?? [],
             updatedAt: now,
             history,
             ...historyThread,

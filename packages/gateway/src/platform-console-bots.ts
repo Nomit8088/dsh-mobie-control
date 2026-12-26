@@ -5,6 +5,7 @@ import { platformId } from './platform-common.ts';
 import { consoleBotGroupDissolvePath, type PlatformBotGroups } from './platform-bot-groups.ts';
 import { code, consoleTable, CONSOLE_ROUTES as routes, escape, form, hidden, icon, notice, page, time, type ConsoleContext } from './platform-console.ts';
 import { unifiedDevicePill, userPath } from './platform-console-control.ts';
+import { BOT_REVIEW_SCRIPT, botReviewDrawer } from './platform-console-bot-review.ts';
 import { personalBotAdminPath } from './platform-console-personal-bots.ts';
 import { relationshipControlPath, relationshipsPath } from './platform-console-relationships.ts';
 
@@ -57,6 +58,7 @@ function renderNodeCapabilities(cap: BotNodeCapabilitiesReport | null): string {
   if (cap.schedules) tags.push('定时任务');
   if (cap.googleConnector) tags.push('Google');
   if (cap.computer) tags.push('电脑控制');
+  if (cap.localReview) tags.push('独立本地审核');
   if (cap.gitlabConnector) tags.push('GitLab');
   if (cap.cteamConnector) tags.push('CTeam');
   if (cap.obsidianConnector) tags.push('Obsidian');
@@ -152,7 +154,8 @@ export function consoleBots(
           '重新启用', { buttonClass: 'button-primary' })
       : '';
 
-    const actions = `<div class="actions">${approveAction}${toggleAction}<a class="button button-quiet" href="${relHref}">拓扑</a></div>`;
+    const reviewAction = `<button type="button" hidden aria-haspopup="dialog" aria-controls="bot-review" data-review-node="${escape(node.nodeId)}" data-name="${escape(node.displayName)}">本地审核</button>`;
+    const actions = `<div class="actions">${approveAction}${reviewAction}${toggleAction}<a class="button button-quiet" href="${relHref}">拓扑</a></div>`;
 
     return [
       `<strong class="entity">${escape(node.displayName)}</strong>${identifier(node.nodeId)}`,
@@ -290,14 +293,14 @@ export function consoleBots(
       <div data-tab-panel="bots">${scope || pages > 1 ? navigation : ''}${consoleTable(title, ['Bot', '所属账号', '所属节点', '状态', '创建时间', '操作'], userBotRecords, '此范围内暂无 Bot。', '查找本页 Bot')}</div>
       <div data-tab-panel="groups" id="shared-groups">${consoleTable('跨账号 Bot 群聊', ['群聊 ID', '托管节点', '成员数', 'Bot 数', '操作'], sharedGroupRecords, '暂无跨账号 Bot 群聊。', '查找群聊')}</div>
     </div>
-  </div>`;
+  </div>${botNodes.length ? botReviewDrawer(csrf) : ''}`;
 
   return page(
     'Bot 与节点',
     body,
     context,
     routes.bots,
-    '',
+    botNodes.length ? `<script>${BOT_REVIEW_SCRIPT}</script>` : '',
     `<a class="button button-quiet" href="${relationshipsPath}">拓扑视图</a>`,
   );
 }

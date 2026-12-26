@@ -274,3 +274,37 @@ test('CET-057 本地签名连接和真实聊天列表恢复 19+1，再折叠为 
   assert.equal(draw(props).find(n => n.type === PrivateApprovalDetails).props.confirmId, 'c13');
   assert.ok(!h.rpcCalls.some(c => c.method === 'bot/private/decide' || c.method === 'bot/confirm/respond'));
 });
+
+test('CET-075 审批详情和历史行按原始回执呈现方式与结果，保留归因但不显示专用模型标识', async () => {
+  const key = `local-review/lr_${'a'.repeat(32)}`;
+  for (const [patch, label] of [[{ route: 'node', reviewModelId: key }, /跟随节点默认（本地独立审核）/],
+    [{ route: 'selected' }, /指定已授权模型/], [{ route: 'current' }, /复用当前 Bot 模型/], [{}, /智能审批/]]) {
+    const { render, draw, PrivateApprovalDetails } = renderers();
+    const receipt = { ...card(1), execution: 'unknown', review: { ...card(1).review, ...patch } };
+    const { store, props } = fixture([receipt]);
+    store.loadPrivateCard = async () => ({ card: receipt, details: [], complete: true });
+    draw(props).find(n => n.props.accessibilityLabel?.startsWith('操作记录')).props.onPress();
+    const row = draw(props).find(n => n.type?.name === 'RecordRow');
+    const status = render(row.type, row.props).props.accessibilityLabel;
+    assert.match(status, label);
+    assert.match(status, /已自动批准.*执行结果待核实.*低风险/);
+    assert.doesNotMatch(status, /lr_|执行成功/);
+    if (!patch.route) assert.doesNotMatch(status, /跟随节点|指定已授权|复用当前/);
+    const detail = () => nodes(render(PrivateApprovalDetails, { store, confirmId: receipt.confirmId, onClose() {} }));
+    detail(); await Promise.resolve();
+    const fields = detail();
+    const summary = fields.find(n => n.type?.name === 'Summary');
+    const displayed = [...fields, ...nodes(render(summary.type, summary.props))].filter(n => n.type === 'Text')
+      .map(n => [n.props.children].flat().join('')).join('\n');
+    assert.match(displayed, label);
+    assert.doesNotMatch(displayed, /lr_|local-review/);
+    if (patch.route === 'node') assert.equal(receipt.review.reviewModelId, key);
+    else assert.match(displayed, /审核模型 · model-a/);
+  }
+  assert.match(reviewBasis({ review: { ...card(1, true).review, route: 'node', reviewModelId: key } }), /转人工确认.*本地独立审核.*审核超时/);
+  assert.match(reviewBasis({ review: { ...card(1, true).review, route: 'node', stage: 'shadow', reason: 'low_risk', suggestion: 'allow' } }), /建议允许，未自动放行/);
+  const projected = approvalProgress([{ ...card(1), review: undefined }], [], 1);
+  assert.equal(projected.completed, 1);
+  assert.equal(projected.auto, 0);
+  assert.equal(projected.human, 0);
+});

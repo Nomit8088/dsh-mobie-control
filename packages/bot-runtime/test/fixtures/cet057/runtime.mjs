@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { json } from 'node:stream/consumers';
 import { WebSocket } from 'ws';
 import {
-  BOT_CAP_AUTO_REVIEW, BOT_CAP_COMPUTER, BOT_CAP_CORE, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_THREADS,
+  BOT_CAP_AUTO_REVIEW, BOT_CAP_COMPUTER, BOT_CAP_CORE, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_THREADS, BOT_CAP_REVIEW_ROUTING,
   BOT_CAP_TURN_STATUS, DEFAULT_BOT_ACCOUNT_QUOTAS, botMainThreadId, computeBotBindingId, parseBotPrivateResult, parseMacBrowserAction,
 } from '@dsh-mobile/protocol';
 import {
@@ -102,7 +102,7 @@ async function connectMac(cleanup, bridge, authToken, state) {
   mac.send(JSON.stringify({ t: 'hello', protocolVersion: 1, daemonId: 'mcd_mock01', browserReady: true, controlMode: 'idle' }));
 }
 
-export async function setup(t, stage = 'enforce') {
+export async function setup(t, stage = 'enforce', review = undefined) {
   const cleanup = new AsyncDisposableStack();
   t.after(() => cleanup.disposeAsync());
   const dataDir = await mkdtemp(join(tmpdir(), 'cet057-'));
@@ -116,8 +116,13 @@ export async function setup(t, stage = 'enforce') {
   const identity = { nodeId, botId, accountId, registrationId: id('reg'), deviceId: 'd_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
     deviceKeyFingerprint: device.fingerprint };
   const authEpoch = { node: 1, account: 1, botGrant: 1, registration: 1 };
-  const now = Date.now(), expiresAt = now + 300_000;
-  const clock = () => { const now = Date.now(); return { now, lastTrustedNow: now, trusted: true }; };
+  // Both simulated peers share the issuer's clock. Wall-clock resync inside a VM
+  // must not revoke a test lease. Admission tests exercise actual rollback rejection.
+  const now = Date.now(), issued = performance.now(), expiresAt = now + 300_000;
+  const clock = () => {
+    const sample = now + Math.floor(performance.now() - issued);
+    return { now: sample, lastTrustedNow: sample, trusted: true };
+  };
   const sign = (purpose, payload) => signBotEnvelope({ schemaVersion: 1, purpose, issuer: platformId,
     audience: { kind: 'bot-node', nodeId }, kid: botKid(gateway.publicKeyB64Url),
     payload: { schemaVersion: 1, nodeId, issuedAt: now - 1000, expiresAt, ...payload } }, gateway.privateKey);
@@ -128,7 +133,7 @@ export async function setup(t, stage = 'enforce') {
     models: [...models, 'mockprov/unassigned'].map(id => ({ id, inputModalities: ['text'] })),
     providers: { mockprov: { providerId: 'mockprov', api: 'chat', apiKey: 'fake', baseUrl } },
     computer: { enabled: true, ownerAccountId: accountId, internalListenPort: 0, authToken },
-  } });
+  }, ...(review && { platformSync: { enabled: true, autoStart: false }, reviewConfigPath: review.path }) });
   cleanup.defer(() => runtime.stop());
   const { ledger } = runtime;
   ledger.advanceTrustedClock(now, now);
@@ -140,7 +145,8 @@ export async function setup(t, stage = 'enforce') {
   ledger.finishPersonalOperation({ operationId, botId, revision: 1, status: 'applied', error: null,
     descriptor: projectUserBotDescriptor(def, models, ['core']) });
   let policyRevision = 0;
-  const apply = (allowedModels = models) => runtime.admission.applySignedPolicy(sign('bot-policy', {
+  const apply = (allowedModels = models, localReview = review?.settings(accountId)) => runtime.admission.applySignedPolicy(sign('bot-policy', {
+    ...(localReview && { localReview }),
     policyRevision: ++policyRevision, nodeStatus: 'enabled', nodeApproval: 'approved', nodeEpoch: 1,
     bots: [{ botId, status: 'enabled', definitionRevision: 1, allowedModels: models, capabilityPacks: ['core'] }],
     accountPolicies: [{ accountId, policyRevision, status: 'enabled', allowedModels, defaultModel: models[0],
@@ -166,10 +172,12 @@ export async function setup(t, stage = 'enforce') {
       nodePublicKey: node.publicKeyB64Url, nodeKeyFingerprint: node.fingerprint, definitionRevision: 1, grantEpoch: 1 };
     const caps = [BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_TURN_STATUS, BOT_CAP_COMPUTER, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL];
     if (modern) caps.push(BOT_CAP_AUTO_REVIEW);
+    if (modern === 'routing') caps.push(BOT_CAP_REVIEW_ROUTING);
     const accepted = await client.handshake(new BotAppHandshakeClient({ binding, lease, deviceKeyPair: device, time: clock }), caps);
-    assert.equal(accepted.t, 'bot/accepted', JSON.stringify(accepted.error));
+    assert.equal(accepted.t, 'bot/accepted', accepted.code ?? JSON.stringify(accepted.error) ?? 'handshake rejected');
     assert.equal(accepted.context.privateApproval, true);
     assert.equal(accepted.context.autoReview, modern ? stage : undefined);
+    assert.equal(accepted.context.reviewRouting, modern === 'routing' ? true : undefined);
     return client;
   }
   async function send(client, ...inputs) {
@@ -184,7 +192,7 @@ export async function setup(t, stage = 'enforce') {
     assert.deepEqual(parseBotPrivateResult(method, result.value), result.value);
     return result.value;
   }
-  return { state, connect, send, rpc, threadId, ledger, owner: { accountId, botId, threadId }, dataDir,
+  return { state, connect, send, rpc, threadId, ledger, owner: { accountId, botId, threadId }, dataDir, runtime, apply,
     settings: () => ledger.getBotComputerSettings(botId, accountId),
     revokeReviewer: () => apply([models[0]]), restoreReviewer: () => apply() };
 }

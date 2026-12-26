@@ -156,7 +156,7 @@ export interface BotSendTurnInput {
   readonly privateRecords?: boolean;
   readonly privateApproval?: boolean;
   /** Only the originating live socket can enable automatic decisions for a turn. */
-  readonly autoReview?: { stage: "shadow" | "enforce"; disconnected: AbortSignal };
+  readonly autoReview?: { stage: "shadow" | "enforce"; disconnected: AbortSignal; routing?: boolean };
   readonly retryRead?: BotPrivateRetryReadArgs;
   readonly scope: BotActorScope;
   readonly turnId: string;

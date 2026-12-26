@@ -286,6 +286,7 @@ export function SheetRow({
   note,
   onPress,
   selected = false,
+  disabled = false,
   danger = false,
   trailing,
   accessibilityLabel,
@@ -295,6 +296,7 @@ export function SheetRow({
   note?: string;
   onPress: () => void;
   selected?: boolean;
+  disabled?: boolean;
   danger?: boolean;
   trailing?: ReactNode;
   /**
@@ -310,7 +312,8 @@ export function SheetRow({
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel ?? title}
-      accessibilityState={{ selected }}
+      accessibilityState={{ selected, disabled }}
+      disabled={disabled}
       onPress={onPress}
       style={({ pressed }) => [
         {
@@ -329,7 +332,7 @@ export function SheetRow({
     >
       {icon === undefined ? null : <View style={{ width: 26, alignItems: "center" }}>{icon}</View>}
       <View style={{ flex: 1, gap: 2 }}>
-        <Text style={text(fonts.body, { weight: selected ? "600" : "500", color: danger ? colors.danger : colors.text })}>{title}</Text>
+        <Text style={text(fonts.body, { weight: selected ? "600" : "500", color: disabled ? colors.textSecondary : danger ? colors.danger : colors.text })}>{title}</Text>
         {note === undefined ? null : <Text style={text(fonts.tiny, { color: colors.textTertiary })}>{note}</Text>}
       </View>
       {trailing}

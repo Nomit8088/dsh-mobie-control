@@ -1,7 +1,7 @@
 /** Shared cross-platform contracts and strict validators for Admin Mac Computer Control (`bot/v1/computer`). */
 import { isPlatformBase64url, platformExact, platformInteger } from "./platform.js";
 import { isTailnetHost } from "./tailnet.js";
-import { MAC_BROWSER_REVIEW_VALUES, isBotAutoReviewSettings, isMacBrowserRef, isMacBrowserUuid } from "./bot-auto-review.js";
+import { BOT_LOCAL_REVIEW_STATES, MAC_BROWSER_REVIEW_VALUES, isBotAutoReviewSettings, isMacBrowserRef, isMacBrowserUuid } from "./bot-auto-review.js";
 export const BOT_CAP_COMPUTER = "bot/v1/computer";
 export const BOT_COMPUTER_STREAM_PATH = "/computer/v1/stream";
 export const BOT_COMPUTER_CONTROL_MODES = ["idle", "bot_active", "human_takeover", "yielding"];
@@ -234,6 +234,7 @@ export function isBotComputerSettings(value) {
         enabled: isBool,
         execPolicy: isBotComputerExecPolicy,
         ...(Object.hasOwn(value, "autoReview") ? { autoReview: isBotAutoReviewSettings } : {}),
+        ...(Object.hasOwn(value, "localReviewState") ? { localReviewState: v => BOT_LOCAL_REVIEW_STATES.includes(v) } : {}),
         revision: v => isPosInt(v),
     });
 }

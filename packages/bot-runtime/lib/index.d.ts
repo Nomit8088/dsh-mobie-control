@@ -99,6 +99,7 @@ export type BotRuntimeBrowserOptions = Omit<BotBrowserManagerOptions, "nodeId" |
     readonly config?: Partial<BotBrowserConfig>;
 };
 export interface BotRuntimeServerOptions {
+    readonly reviewConfigPath?: string;
     readonly upgradeGateFile?: string;
     readonly onServing?: (catalog: BotModelCatalogManager) => () => void;
     readonly config: BotRuntimeConfig;

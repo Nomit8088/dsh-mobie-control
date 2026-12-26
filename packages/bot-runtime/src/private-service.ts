@@ -1,5 +1,5 @@
 import {
-  BOT_CAP_AUTO_REVIEW, BOT_CAP_COMPUTER,
+  BOT_CAP_AUTO_REVIEW, BOT_CAP_COMPUTER, BOT_CAP_REVIEW_ROUTING,
   BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_REPLY_ACTIONS, BOT_PUSH_EVENT_LIFETIME_MS,
   BotError, isBotPrivateChanged, makeBotPushEventId, parseBotPrivateResult, parseBotPrivateRpcArgs,
   type BotPrivateChanged, type BotPrivateMethod, type BotPrivateRetryReadArgs,
@@ -36,6 +36,9 @@ export function privateRecordsEnabled({ context, groupScope }: Session) {
 export function privateApprovalEnabled(session: Session) {
   return privateRecordsEnabled(session) && session.context.privateApproval === true
     && session.context.negotiatedCaps.includes(BOT_CAP_PRIVATE_APPROVAL);
+}
+export function reviewRoutingEnabled({ context }: Session) {
+  return context.reviewRouting === true && context.negotiatedCaps.includes(BOT_CAP_REVIEW_ROUTING);
 }
 export function replyActionsEnabled(session: Session) {
   return privateRecordsEnabled(session) && session.context.replyActions === true
@@ -197,9 +200,15 @@ export class PrivateService<P extends Peer> {
     const checked = parseBotPrivateResult(method, result);
     if (!checked) throw new BotError("internal/error");
     // Older clients reject unknown fields on otherwise valid private cards.
-    if (!review) {
-      if ("cards" in checked) for (const card of checked.cards) delete card.review;
-      if ("card" in checked) delete checked.card.review;
+    if (!review || !reviewRoutingEnabled(session)) {
+      const cards = "cards" in checked ? checked.cards : "card" in checked ? [checked.card] : [];
+      for (const card of cards) {
+        if (!review || card.review?.route === "node") delete card.review;
+        else if (card.review?.route) {
+          const { route, ...legacy } = card.review;
+          card.review = legacy;
+        }
+      }
     }
     return checked;
   }

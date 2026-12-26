@@ -446,6 +446,17 @@ describe("bot/v1 cross-platform wire protocol", () => {
     });
     assert.equal(policyRes.ok, true);
     assert.deepEqual(parseBotNodePolicySnapshot(fx.policyPayload), fx.policyPayload);
+    const [account] = fx.policyPayload.accountPolicies;
+    const localReview = { revision: 1, enabled: true, reviewerKey: `lr_${"a".repeat(32)}`, accountIds: [account.accountId] };
+    const extended = { ...fx.policyPayload, localReview };
+    assert.equal(parseBotNodePolicySnapshot(extended), null);
+    extended.accountPolicies = [{ ...account, permissions: { ...account.permissions, computer: true } }];
+    assert.deepEqual(parseBotNodePolicySnapshot(extended), extended);
+    assert.equal(parseBotNodePolicySnapshot({ ...extended, nodeStatus: "disabled" }), null);
+    for (const change of [{ revision: 0 }, { accountIds: [] }, { reviewerKey: null }, { endpoint: "external" },
+      { accountIds: [account.accountId, account.accountId] }]) {
+      assert.equal(parseBotNodePolicySnapshot({ ...extended, localReview: { ...localReview, ...change } }), null);
+    }
 
     // Tampered lease fails signature check
     const tamperedLease = {

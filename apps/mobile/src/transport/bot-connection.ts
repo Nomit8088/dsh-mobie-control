@@ -17,6 +17,7 @@ import {
   BOT_CAP_AGENT_PROFILE,
   BOT_CAP_ATTACHMENTS,
   BOT_CAP_AUTO_REVIEW,
+  BOT_CAP_REVIEW_ROUTING,
   BOT_CAP_BROWSER,
   BOT_CAP_CHAT_FEATURES,
   BOT_CAP_COMPUTER,
@@ -176,7 +177,7 @@ const botClientCaps = () => [
   BOT_CAP_MEMORY,
   BOT_CAP_THREADS,
   BOT_CAP_THREAD_SUGGEST,
-  ...(PRIVATE_CHAT_V2 ? [BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_CAP_AUTO_REVIEW] : []),
+  ...(PRIVATE_CHAT_V2 ? [BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_CAP_AUTO_REVIEW, BOT_CAP_REVIEW_ROUTING] : []),
   ...(REPLY_ACTIONS ? [BOT_CAP_REPLY_ACTIONS] : []),
   ...(DISPATCH_CONFIG ? [BOT_CAP_DISPATCH_CONFIG, BOT_CAP_DISPATCH_RECEIPTS] : []),
   BOT_CAP_AGENT_PROFILE,
@@ -215,6 +216,10 @@ export function supportsBotAutoReview(context: BotContextV1 | null | undefined):
     && context.negotiatedCaps.includes(BOT_CAP_COMPUTER) && context.negotiatedCaps.includes(BOT_CAP_AUTO_REVIEW);
 }
 
+export function supportsBotReviewRouting(context: BotContextV1 | null | undefined): boolean {
+  return supportsBotAutoReview(context) && context?.reviewRouting === true && context.negotiatedCaps.includes(BOT_CAP_REVIEW_ROUTING);
+}
+
 export function supportsBotReplyActions(context: BotContextV1 | null | undefined): boolean {
   return REPLY_ACTIONS && supportsBotPrivateRecords(context) && context?.replyActions === true
     && context.negotiatedCaps.includes(BOT_CAP_REPLY_ACTIONS);
@@ -226,7 +231,8 @@ export function supportsBotDispatchConfig(context: BotContextV1 | null | undefin
     && context.negotiatedCaps.includes(BOT_CAP_DISPATCH_CONFIG);
 }
 
-function privateResponse(method: BotPrivateMethod, args: BotPrivateRpcArgsMap[BotPrivateMethod], value: unknown, acceptsCards: boolean, acceptsDispatchConfig = false) {
+function privateResponse(method: BotPrivateMethod, args: BotPrivateRpcArgsMap[BotPrivateMethod], value: unknown,
+  acceptsCards: boolean, acceptsDispatchConfig: boolean, acceptsReviewRouting: boolean) {
   let effectiveValue = value;
   let dispatchTasks: unknown[] | undefined;
   if (method === "bot/private/records" && acceptsDispatchConfig && value && typeof value === "object" && !Array.isArray(value) && "tasks" in value) {
@@ -237,6 +243,8 @@ function privateResponse(method: BotPrivateMethod, args: BotPrivateRpcArgsMap[Bo
   }
   const result = parseBotPrivateResult(method, effectiveValue);
   if (!result) return null;
+  if (!acceptsReviewRouting && (("card" in result && result.card.review?.route)
+    || ("cards" in result && result.cards.some(card => card.review?.route)))) return null;
   if (method === "bot/private/trust") {
     if (!("turnId" in args) || !("turnId" in result) || args.turnId !== result.turnId) return null;
     if ("action" in args && args.action === "grant" && (!("trust" in result) || !result.trust?.active
@@ -756,6 +764,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
         acceptsPrivateRecords = !shared && offer.caps.includes(BOT_CAP_PRIVATE_RECORDS) && supportsBotPrivateRecords(ctx);
         acceptsPrivateApproval = acceptsPrivateRecords && offer.caps.includes(BOT_CAP_PRIVATE_APPROVAL) && supportsBotPrivateApproval(ctx);
         const acceptsAutoReview = acceptsPrivateApproval && offer.caps.includes(BOT_CAP_AUTO_REVIEW) && supportsBotAutoReview(ctx);
+        const acceptsReviewRouting = acceptsAutoReview && offer.caps.includes(BOT_CAP_REVIEW_ROUTING) && supportsBotReviewRouting(ctx);
         acceptsActions = acceptsPrivateRecords && offer.caps.includes(BOT_CAP_REPLY_ACTIONS) && supportsBotReplyActions(ctx);
         acceptsDispatchConfig = acceptsPrivateApproval && offer.caps.includes(BOT_CAP_DISPATCH_CONFIG) && supportsBotDispatchConfig(ctx);
         if (shared && (!acceptsGroupPushes || ctx.multiUserGroups !== true || !ctx.negotiatedCaps.includes(BOT_CAP_MULTI_USER_GROUPS))) {
@@ -786,9 +795,17 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
           let privateRequest: { method: BotPrivateMethod; args: BotPrivateRpcArgsMap[BotPrivateMethod] } | undefined;
           let dispatchConfigRequest: { method: BotDispatchConfigMethod; args: BotDispatchConfigRpcArgsMap[BotDispatchConfigMethod] } | undefined;
           let dispatchLookupRequest = false;
-          if (method === "bot/computer/settings/set" && "autoReview" in args) {
-            if (!acceptsAutoReview) return Promise.reject(new BotError("capability/unavailable"));
-            if (!parseBotComputerSettingsSetArgs(args)) return Promise.reject(new BotError("protocol/args-invalid"));
+          let settingsPatch: BotComputerSettingsSetArgs | null = null;
+          if (method === "bot/computer/settings/set") {
+            settingsPatch = parseBotComputerSettingsSetArgs(args);
+            if (!settingsPatch) return Promise.reject(new BotError("protocol/args-invalid"));
+            const { autoReview } = settingsPatch;
+            if (autoReview && (!acceptsAutoReview || (autoReview.route && !acceptsReviewRouting))) {
+              return Promise.reject(new BotError("capability/unavailable"));
+            }
+            if (acceptsReviewRouting && autoReview?.mode === "smart" && !autoReview.route) {
+              return Promise.reject(new BotError("protocol/args-invalid"));
+            }
           }
           if (isBotDispatchConfigMethod(method)) {
             if (!acceptsDispatchConfig || shared) return Promise.reject(new BotError("capability/unavailable"));
@@ -837,7 +854,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
             return Promise.reject(new BotError("permission/denied"));
           }
           const id = `r_${++reqCounter}`;
-          const reqFrame: BotReqFrame<M> = { t: "req", id, method, args: dispatchConfigRequest?.args ?? privateRequest?.args ?? args } as BotReqFrame<M>;
+          const reqFrame: BotReqFrame<M> = { t: "req", id, method, args: dispatchConfigRequest?.args ?? privateRequest?.args ?? settingsPatch ?? args } as BotReqFrame<M>;
           const encoded = encodeBotFrame(reqFrame);
           if (privateRequest && utf8(encoded).length > maxFrameBytes) return Promise.reject(new BotError("transport/frame-too-large"));
           return new Promise((resRpc, rejRpc) => {
@@ -858,7 +875,13 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
             }, timeoutMs);
             rpcOptions?.signal?.addEventListener("abort", onRpcAbort, { once: true });
             pendingRpcs.set(id, {
-              resolve: dispatchConfigRequest ? value => {
+              resolve: method === "bot/computer/settings/get" || method === "bot/computer/settings/set" ? value => {
+                const result = parseBotComputerSettings(value);
+                if (!result || (result.localReviewState !== undefined) !== acceptsReviewRouting
+                  || (result.autoReview?.route && !acceptsReviewRouting) || (result.autoReview && !acceptsAutoReview)) {
+                  rejRpc(new BotError("protocol/bad-frame", "invalid computer settings response"));
+                } else resRpc(result);
+              } : dispatchConfigRequest ? value => {
                 const result = parseBotDispatchConfigResult(dispatchConfigRequest.method, value);
                 if (result) resRpc(result);
                 else rejRpc(new BotError("protocol/bad-frame", "invalid dispatch config response"));
@@ -867,7 +890,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
                 if (result) resRpc(result);
                 else rejRpc(new BotError("protocol/bad-frame", "invalid dispatch lookup response"));
               } : privateRequest ? value => {
-                const result = privateResponse(privateRequest.method, privateRequest.args, value, acceptsPrivateApproval, acceptsDispatchConfig);
+                const result = privateResponse(privateRequest.method, privateRequest.args, value, acceptsPrivateApproval, acceptsDispatchConfig, acceptsReviewRouting);
                 if (result) resRpc(result);
                 else rejRpc(new BotError("protocol/bad-frame", "invalid private response"));
               } : resRpc,
@@ -941,22 +964,8 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
             if (!parsed) throw new BotError("protocol/bad-frame", "invalid bot/computer/control response");
             return parsed;
           },
-          async getComputerSettings(rpcOptions) {
-            const rawRes = await invokeRpc("bot/computer/settings/get", {}, rpcOptions);
-            const parsed = parseBotComputerSettings(rawRes);
-            if (!parsed) throw new BotError("protocol/bad-frame", "invalid bot/computer/settings/get response");
-            return parsed;
-          },
-          async setComputerSettings(patch, rpcOptions) {
-            const validated = parseBotComputerSettingsSetArgs(patch);
-            if (!validated) {
-              throw new BotError("protocol/args-invalid", "invalid computer settings patch");
-            }
-            const rawRes = await invokeRpc("bot/computer/settings/set", validated, rpcOptions);
-            const parsed = parseBotComputerSettings(rawRes);
-            if (!parsed) throw new BotError("protocol/bad-frame", "invalid bot/computer/settings/set response");
-            return parsed;
-          },
+          getComputerSettings: rpcOptions => invokeRpc("bot/computer/settings/get", {}, rpcOptions) as Promise<BotComputerSettings>,
+          setComputerSettings: (patch, rpcOptions) => invokeRpc("bot/computer/settings/set", patch, rpcOptions) as Promise<BotComputerSettings>,
           ping: sendPing,
           close(code = 1000, reason = "client-close") {
             stop({ code, reason });

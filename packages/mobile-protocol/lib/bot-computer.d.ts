@@ -1,4 +1,4 @@
-import { type BotAutoReviewSettings } from "./bot-auto-review.ts";
+import { type BotAutoReviewSettings, type BotLocalReviewState } from "./bot-auto-review.ts";
 export declare const BOT_CAP_COMPUTER: "bot/v1/computer";
 export declare const BOT_COMPUTER_STREAM_PATH: "/computer/v1/stream";
 export declare const BOT_COMPUTER_CONTROL_MODES: readonly ["idle", "bot_active", "human_takeover", "yielding"];
@@ -36,6 +36,7 @@ export interface BotComputerSettings {
     readonly enabled: boolean;
     readonly execPolicy: BotComputerExecPolicy;
     readonly autoReview?: BotAutoReviewSettings;
+    readonly localReviewState?: BotLocalReviewState;
     readonly revision: number;
 }
 export interface BotComputerSettingsSetArgs {

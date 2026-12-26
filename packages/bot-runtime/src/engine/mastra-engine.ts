@@ -20,6 +20,7 @@ import {
   botMainThreadId,
   botResourceId,
   botValueCanonicalJson,
+  isBotChatModelId,
   isBotGroupId,
   isBotId,
   isCompleteBrowserPreview,
@@ -76,6 +77,7 @@ import { appConnectorAccessForSchedule, type AppConnectorAccess } from "../app-c
 import type { BotAppConnections } from "../app-connections.ts";
 import { readReplyIssue, replyIssueAvailable, replyIssueRequest, replyReadLabels, verifiedIssue, type ReplyIssue } from "../reply-action-read.ts";
 import type { PrivateGitlab } from "../private-gitlab.ts";
+import type { LocalReviewAccess } from "../review-access.ts";
 import { PrivateApprovals, liveRecord, verifyLivePreview } from "./private-approvals.ts";
 import { BrowserReviewTurn } from "./browser-review.ts";
 import { detectMemorySecret } from "../memory-guard.ts";
@@ -175,6 +177,7 @@ export interface MastraEngineOptions {
   readonly browserManager?: BotBrowserManager;
   readonly browserToolsProvider?: BotBrowserToolsProvider;
   readonly computerBridge?: ComputerBridgeServer;
+  readonly localReview?: LocalReviewAccess;
   readonly skillManager?: BotSkillManager;
   readonly appConnections?: BotAppConnections;
   readonly privateGitlab?: PrivateGitlab;
@@ -1298,6 +1301,7 @@ export class MastraEngine implements BotEngine {
   }
 
   private resolveModelConfig(botId: string, modelId: string, accountId?: string): unknown {
+    if (!isBotChatModelId(modelId)) throw new BotError("turn/model-not-allowed");
     if (this.#options.modelResolver) {
       return this.#options.modelResolver(modelId, { botId, accountId });
     }
@@ -1928,9 +1932,9 @@ export class MastraEngine implements BotEngine {
     };
     const fresh = this.#admission?.loadFreshPolicy();
     const accountPolicy = fresh && fresh.ok ? this.#admission?.getAccountPolicy(fresh.policy, accountId) : undefined;
-    const rawAllowed = accountPolicy
+    const rawAllowed = (accountPolicy
       ? accountPolicy.allowedModels.filter(m => this.#modelCatalog.hasModel(m))
-      : this.#modelCatalog.listModels().map(m => m.id);
+      : this.#modelCatalog.listModels().map(m => m.id)).filter(isBotChatModelId);
     const defaultModel =
       accountPolicy?.defaultModel && rawAllowed.includes(accountPolicy.defaultModel)
         ? accountPolicy.defaultModel
@@ -2368,6 +2372,7 @@ export class MastraEngine implements BotEngine {
             const callId = (ctx as { agent?: { toolCallId?: string } } | undefined)?.agent?.toolCallId;
             const records = privateTurnId && callId ? this.#ledger.privateRecords : undefined;
             const gated = records?.liveExecution(privateTurnId!, callId!, "running", this.#now());
+            const browser = gated && key === MAC_BROWSER_CONFIRM ? browserApproval?.(toRecordPreview(inputData))?.pending : undefined;
             if (records && !gated) {
               const args = key === "bot_web_search" && searchCfg?.backend && !extraTools[key] && tool.inputSchema instanceof z.ZodType
                 ? tool.inputSchema.safeParse(inputData) : undefined;
@@ -2389,7 +2394,8 @@ export class MastraEngine implements BotEngine {
             } catch (error) {
               if (gated) {
                 const failed = error instanceof BotError && ["connector/auth-failed", "schedule/not-found", "protocol/args-invalid"].includes(error.code);
-                records!.liveExecution(privateTurnId!, callId!, failed ? "failed" : "unknown", this.#now());
+                const skipped = key === MAC_BROWSER_CONFIRM && !browser?.dispatched;
+                records!.liveExecution(privateTurnId!, callId!, skipped ? "not_executed" : failed ? "failed" : "unknown", this.#now());
               }
               throw error;
             }
@@ -2422,7 +2428,7 @@ export class MastraEngine implements BotEngine {
   }
 
   private resolveTurnModel(scope: BotActorScope, modelOverride?: string): string {
-    const effectiveAllowed = scope.allowedModels;
+    const effectiveAllowed = scope.allowedModels.filter(isBotChatModelId);
     if (effectiveAllowed.length === 0) {
       throw new BotError("turn/model-not-allowed", "暂无可用模型，请联系管理员分配");
     }
@@ -2998,14 +3004,16 @@ export class MastraEngine implements BotEngine {
           computerTurnState.review = new BrowserReviewTurn({ stage, settings: botComputerSettings!, scope, turnId,
             ledger: this.#ledger, bridge: this.#computerBridge!, now: this.#now, userIntent: text,
             signal: AbortSignal.any([turnController.signal, input.autoReview.disconnected]),
+            routing: input.autoReview.routing === true,
+            bindLocal: () => this.#options.localReview?.bind(scope.accountId, effectiveModel),
             effectiveModel, modelCatalog: this.#modelCatalog, normalizeUsage,
             resolveModel: id => this.resolveModelConfig(scope.botId, id, scope.accountId),
-            assertAccess: model => {
+            assertAccess: (model = effectiveModel) => {
               checkSpace();
               assertAccess("computer");
-              if (model && (!scope.allowedModels.includes(model) || !this.#modelCatalog.hasModel(model))) throw new BotError("turn/model-not-allowed");
+              if (!isBotChatModelId(model) || !scope.allowedModels.includes(model) || !this.#modelCatalog.hasModel(model)) throw new BotError("turn/model-not-allowed");
               const live = this.#admission?.checkAccountBotAccess(scope.botId, scope.accountId, "computer");
-              if (live && (!live.allowed || (model && !live.accountPolicy.allowedModels.includes(model)))) throw new BotError("permission/denied");
+              if (live && (!live.allowed || !live.accountPolicy.allowedModels.includes(model))) throw new BotError("permission/denied");
             },
           });
         }
@@ -3409,6 +3417,14 @@ export class MastraEngine implements BotEngine {
       assertAccess?.();
       turnController.signal.throwIfAborted();
       const remainingDailyTokens = Number.isFinite(intent.remainingDailyTokens) ? intent.remainingDailyTokens : undefined;
+      const hasReviewBudget = () => {
+        // The daily counter already includes this turn's reservation, alongside concurrent runs.
+        const limits = this.#admission?.getLiveAccountQuotas(quotaAccountId) ?? liveQuotas;
+        const daily = this.#ledger.getAccountDailyUsage(quotaAccountId, now);
+        const available = limits.maxDailyTokens - daily.tokensUsed + (intent.tokenReservation ?? 0);
+        const spent = hasUsage ? totalUsage.totalTokens : estimateFallbackTokens();
+        return daily.turnsCount <= limits.maxDailyTurns && Math.min(remainingDailyTokens ?? Infinity, available) - spent >= 1024;
+      };
       const prepareStep = async ({ steps, messages, systemMessages }: { steps: readonly any[]; messages: unknown; systemMessages: unknown }) => {
         checkTurn();
         let next = discover?.take();
@@ -3828,8 +3844,7 @@ export class MastraEngine implements BotEngine {
             }
           }
           const reviewed = browserDetails && computerTurnState?.review
-            ? await computerTurnState.review.evaluate(browserDetails, confirmId, approvalCount !== 1
-              || (remainingDailyTokens !== undefined && remainingDailyTokens - totalUsage.totalTokens < 1024))
+            ? await computerTurnState.review.evaluate(browserDetails, confirmId, approvalCount !== 1 || !hasReviewBudget())
             : undefined;
           if (reviewed?.usage) {
             reviewUsage = addUsage(reviewUsage, reviewed.usage);
@@ -3873,6 +3888,7 @@ export class MastraEngine implements BotEngine {
                   } catch (error) {
                     if (!(error instanceof BotError) || error.code !== "private/stale") throw error;
                     computerTurnState?.review?.invalidate();
+                    if (browserDetails) delete browserDetails.pending.autoCheck;
                     review = { ...review, source: "human", reason: "stale" };
                   }
                 }

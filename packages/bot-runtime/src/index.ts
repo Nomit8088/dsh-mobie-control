@@ -61,6 +61,8 @@ import { BotModelCatalogManager } from "./model-catalog.ts";
 import { BotNotificationPublisher } from "./notifications.ts";
 import { BotManagedSkills } from "./managed-skills.ts";
 import { BotPlatformSync } from "./platform-sync.ts";
+import { LocalReviewClient } from "./local-review/index.ts";
+import { LocalReviewAccess } from "./review-access.ts";
 import { createUpgradeObserver } from "./upgrade-observation.ts";
 import { UpgradeControl } from "./upgrade-control.ts";
 import { BOT_RUNTIME_VERSION } from "./types.ts";
@@ -159,6 +161,7 @@ export type BotRuntimeBrowserOptions = Omit<
 };
 
 export interface BotRuntimeServerOptions {
+  readonly reviewConfigPath?: string;
   readonly upgradeGateFile?: string;
   readonly onServing?: (catalog: BotModelCatalogManager) => () => void;
   readonly config: BotRuntimeConfig;
@@ -360,6 +363,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
       ...(dshEnabled ? { dshDispatch: true } : {}),
       ...(spacesOn ? { spaces: true } : {}),
       multiUserGroups: true,
+      ...(options.reviewConfigPath ? { localReview: true } : {}),
     };
   };
 
@@ -450,6 +454,12 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     getActiveTurnSnapshot: (botId, accountId) =>
       serverRef ? serverRef.getActiveTurnSnapshot(botId, accountId) : null,
   });
+
+  const reviewClient = options.reviewConfigPath ? new LocalReviewClient({
+    nodeId: config.nodeId, configPath: options.reviewConfigPath,
+    chatModelIds: () => modelCatalog.chatModelIds(), onChange: () => platformSyncRef?.triggerReviewReport(),
+  }) : undefined;
+  const localReview = new LocalReviewAccess(admission, policy => platformSyncRef?.reviewControlCurrent(policy) === true, reviewClient);
 
   const skills: BotSkillManager = new BotSkillManager({
     store: ledger.skills,
@@ -610,6 +620,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
   }) : null;
 
   const engine = new MastraEngine({
+    localReview,
     canStartWork,
     config,
     ledger,
@@ -689,6 +700,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
   }
 
   const server = new BotWssServer({
+    localReview,
     canStartWork,
     privateGitlab,
     privateChat: config.privateChat,
@@ -916,6 +928,10 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
       modelCatalog,
       getNodeCapabilities,
       getUpgradeObservation: observe,
+      getReviewStatus: reviewClient ? (nodeEpoch, sampledAt) => {
+        const stage = config.privateChat?.approval ? config.privateChat.autoReview ?? "shadow" : false;
+        return reviewClient.status(nodeEpoch, sampledAt, stage);
+      } : undefined,
       runtimeVersion: control ? BOT_RUNTIME_VERSION : syncOpts.runtimeVersion,
       pollWaitMs: syncOpts.pollWaitMs,
       initialRetryMs: syncOpts.initialRetryMs,
@@ -1030,12 +1046,14 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     await taskFiles?.cleanupBlobs().catch(() => {});
     await spaceRuntime?.applyPolicy().catch(error => options.platformSync?.onSyncError?.(error, "space-policy"));
     if (!control) await server.listen();
+    reviewClient?.start();
     if (options.platformSync?.autoStart !== false) platformSyncRef?.start();
     if (dshDispatch) ledger.personal.start(canStartWork);
     stopPolling = options.onServing?.(modelCatalog);
   }
 
   async function stopBusiness() {
+    reviewClient?.stop();
     stopPolling?.();
     unsubscribeComputerBridgeEngine?.();
     dispatchConfig?.close();

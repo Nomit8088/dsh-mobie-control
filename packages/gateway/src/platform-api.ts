@@ -13,7 +13,7 @@ import {
   APP_EVENT_STREAM_PATH,
   BOT_CONTROL_MAX_WAIT_MS, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER,
   BOT_TAILNET_HEADER, BOT_TAILNET_VERSION, type BotConnectResponse, type BotTailnetRoute,
-  PLATFORM_BOT_NODE_OBSERVATION_PATH, PLATFORM_BRIDGE_OBSERVATION_PATH,
+  PLATFORM_BOT_NODE_OBSERVATION_PATH, PLATFORM_BOT_NODE_REVIEW_STATUS_PATH, PLATFORM_BRIDGE_OBSERVATION_PATH,
   PLATFORM_APP_BOTS_PATH, PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH, PLATFORM_APP_BOT_PUSH_RESOLVE_PATH, PLATFORM_APP_BOT_PUSH_STATUS_PATH,
   PLATFORM_APP_BOT_GROUP_PUSH_PREFERENCES_PATH, PLATFORM_APP_BOT_GROUP_PUSH_STATUS_PATH,
   PLATFORM_BOT_CONNECT_PATH, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH,
@@ -220,6 +220,7 @@ const botNodeRoutes: Record<string, readonly [BotNodeProofPurpose, 'POST' | 'GET
   '/api/v1/bot-nodes/resources/skills/inventory': ['bot-node-control', 'POST'],
   [PLATFORM_BOT_NODE_REGISTER_PATH]: ['bot-node-register', 'POST'],
   [PLATFORM_BOT_NODE_REPORT_PATH]: ['bot-node-control', 'POST'],
+  [PLATFORM_BOT_NODE_REVIEW_STATUS_PATH]: ['bot-node-control', 'POST'],
   [PLATFORM_BOT_NODE_OBSERVATION_PATH]: ['bot-node-control', 'POST'],
   [PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH]: ['bot-node-control', 'POST'],
   [PLATFORM_BOT_NODE_TASK_LEASES_PATH]: ['bot-node-control', 'POST'],
@@ -1297,6 +1298,7 @@ export class PlatformApi {
   private botNodeIdentity(path: string, nodeId: string, publicKey: string | null): BotNodeProofIdentity {
     requirePlatform(isBotNodeId(nodeId));
     const pinned = (path === PLATFORM_BOT_NODE_REPORT_PATH || path === PLATFORM_BOT_NODE_USAGE_PATH || path === PLATFORM_BOT_NODE_OBSERVATION_PATH
+      || path === PLATFORM_BOT_NODE_REVIEW_STATUS_PATH
       || path === PLATFORM_BOT_NODE_PUSH_EVENTS_PATH || path === PLATFORM_BOT_NODE_GROUP_PUSH_EVENTS_PATH
       || path === PLATFORM_BOT_NODE_DSH_LEASES_PATH || path === PLATFORM_BOT_NODE_DSH_CONFIG_LEASES_PATH
       || path === PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH || path === PLATFORM_BOT_NODE_TASK_LEASES_PATH
@@ -1315,6 +1317,7 @@ export class PlatformApi {
     req: IncomingMessage,
     res: ServerResponse,
     nodeId: string,
+    keyFingerprint: string,
     afterCursor: number,
     reconcileOperationIds: readonly string[],
     waitMs: number,
@@ -1329,7 +1332,7 @@ export class PlatformApi {
     try {
       while (!res.destroyed && !req.socket.destroyed) {
         const { response, now } = this.store.transaction(now => {
-          requirePlatform(this.bots.nodeKey(nodeId), 'auth/invalid');
+          requirePlatform(this.bots.nodeKey(nodeId)?.keyFingerprint === keyFingerprint, 'auth/invalid');
           return { response: this.bots.poll(nodeId, afterCursor, reconcileOperationIds, now), now };
         });
         this.bots.noteNodeContact(nodeId, now);
@@ -1415,10 +1418,14 @@ export class PlatformApi {
         this.bots.noteNodeContact(nodeId, now);
         jsonResponse(res, 200, { reportedAt: now }); return;
       }
+      case PLATFORM_BOT_NODE_REVIEW_STATUS_PATH: {
+        const result = consume(now => this.bots.reportReviewStatus(identity().nodeId, body, now, proof.payload.challenge.issuedAt));
+        jsonResponse(res, 200, result); return;
+      }
       case PLATFORM_BOT_NODE_REPORT_PATH: {
         const { nodeId, now, result } = consume(now => {
           const nodeId = identity().nodeId;
-          return { nodeId, now, result: this.bots.reportCatalog(nodeId, body, now) };
+          return { nodeId, now, result: this.bots.reportCatalog(nodeId, body, now, proof.payload.challenge.issuedAt) };
         });
         this.bots.noteNodeContact(nodeId, now);
         jsonResponse(res, 200, result); return;
@@ -1486,9 +1493,9 @@ export class PlatformApi {
       case PLATFORM_BOT_NODE_CONTROL_PATH: {
         const pollInput = parseBotNodeControlPollRequest(body);
         requirePlatform(pollInput);
-        const { nodeId, now } = consume(now => ({ nodeId: identity().nodeId, now }));
+        const { nodeId, keyFingerprint, now } = consume(now => ({ ...identity(), now }));
         this.bots.noteNodeContact(nodeId, now);
-        const result = await this.pollBotNode(req, res, nodeId, pollInput.afterCursor, pollInput.reconcileOperationIds, pollInput.waitMs);
+        const result = await this.pollBotNode(req, res, nodeId, keyFingerprint, pollInput.afterCursor, pollInput.reconcileOperationIds, pollInput.waitMs);
         if (!res.destroyed) jsonResponse(res, 200, result); return;
       }
       case PLATFORM_BOT_NODE_CONTROL_ACKS_PATH: {

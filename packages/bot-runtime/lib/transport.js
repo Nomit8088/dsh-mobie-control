@@ -2,7 +2,7 @@ import { detectMemorySecret } from "./memory-guard.js";
 import { RouteOptions } from "./route-options.js";
 import { replyReadLabels } from "./reply-action-read.js";
 import { CoordService } from "./coord-service.js";
-import { PrivateService, privateApprovalEnabled, privateRecordsEnabled, replyActionsEnabled } from "./private-service.js";
+import { PrivateService, privateApprovalEnabled, privateRecordsEnabled, replyActionsEnabled, reviewRoutingEnabled } from "./private-service.js";
 import { DispatchConfigService, dispatchConfigEnabled, dispatchReceiptsEnabled } from "./dispatch-config-service.js";
 import { dispatchOwnerKey } from "./dispatch-config-ledger.js";
 import { BOT_CAP_DISPATCH_CONFIG, BOT_DISPATCH_LOOKUP_NAMESPACES, isBotDispatchConfigMethod, parseBotDispatchLookupArgs, parseDispatchRecordsTasks, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_CAP_ROUTE_OPTIONS, isBotRouteRpcMethod, parseBotRouteRpcArgs, BOT_CAP_COORD_PLAN, BOT_COORD_TOPICS_CHANGED, BOT_COORD_TOPICS_RESET, BOT_THREAD_MAX_PER_BOT, isBotCoordMethod, isBotCoordTopicId, parseBotCoordRpcArgs, BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_FILES, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASK_BIND_REFUSAL, BOT_CAP_TASK_ANCHORS, BOT_CAP_TASK_COMMAND_READ, BOT_CAP_TASKS_EXECUTE, isTaskExecuteRpcMethod, isTaskFileRpcMethod, isTaskQueueRpcMethod, isTaskRpcMethod, isTaskViewRpcMethod, parseBotTaskPendingResponse, } from "@dsh-mobile/protocol";
@@ -2659,6 +2659,7 @@ export class BotWssServer {
                         }
                     }
                     const model = this.#ledger.setUserModel(session.botId, session.accountId, frame.args.model, session.scope.allowedModels, this.#now(), reasoningEffort);
+                    this.#engine.onComputerSettingsChanged?.(session.botId, session.accountId);
                     value = reasoningEffort === undefined ? { model } : { model, reasoningEffort };
                     break;
                 }
@@ -2753,13 +2754,19 @@ export class BotWssServer {
                         && session.context.negotiatedCaps.includes(BOT_CAP_AUTO_REVIEW)
                         && this.#admission.autoReviewStage(session.accountId) === session.context.autoReview;
                     const authorized = this.#admission.getAccountPolicy(livePolicy, session.accountId)?.allowedModels;
-                    const project = ({ autoReview, ...base }) => {
-                        if (!review || !autoReview)
+                    const routing = review && reviewRoutingEnabled(session);
+                    const localState = () => this.#options.localReview?.state(session.accountId) ?? "unknown";
+                    const project = ({ autoReview, localReviewState, ...base }) => {
+                        if (!review)
                             return base;
+                        const projected = routing ? { ...base, localReviewState: localState() } : base;
                         // A temporarily unavailable model remains selected, so the user can see and disable it.
-                        if (autoReview.reviewModelId && !authorized?.includes(autoReview.reviewModelId))
-                            return base;
-                        return { ...base, autoReview };
+                        if (!autoReview || (autoReview.reviewModelId && !authorized?.includes(autoReview.reviewModelId)))
+                            return projected;
+                        if (routing)
+                            return { ...projected, autoReview };
+                        const { route, ...legacy } = autoReview;
+                        return route === "node" ? base : { ...base, autoReview: legacy };
                     };
                     if (frame.method === "bot/computer/settings/get") {
                         value = project(this.#ledger.getBotComputerSettings(session.botId, session.accountId));
@@ -2768,10 +2775,28 @@ export class BotWssServer {
                     if (frame.args.autoReview) {
                         if (!review)
                             throw new BotError("capability/unavailable");
-                        const model = frame.args.autoReview.reviewModelId;
+                        const { route, mode, reviewModelId: model } = frame.args.autoReview;
+                        const current = this.#ledger.getBotComputerSettings(session.botId, session.accountId);
+                        if (current.revision !== frame.args.expectedRevision)
+                            throw new BotError("personal/settings-conflict");
+                        if (routing && mode === "smart" && !route)
+                            throw new BotError("protocol/args-invalid");
+                        if ((!routing && route) || (mode === "smart" && !route && current.autoReview?.route === "node")) {
+                            throw new BotError("capability/unavailable");
+                        }
+                        if (route === "node") {
+                            const state = localState();
+                            if (state === "unauthorized")
+                                throw new BotError("permission/denied");
+                            if (state !== "ready")
+                                throw new BotError("capability/unavailable");
+                        }
                         if (model && (!authorized?.includes(model) || !session.scope.allowedModels.includes(model)
                             || !this.#admission.modelCatalog.hasModel(model)))
                             throw new BotError("turn/model-not-allowed");
+                        if (route === "selected" && model === (this.#ledger.getUserModel(session.botId, session.accountId, session.scope.allowedModels)
+                            ?? session.scope.defaultModel ?? session.scope.allowedModels[0]))
+                            throw new BotError("protocol/args-invalid", "请使用复用当前 Bot 模型");
                     }
                     const updated = this.#ledger.setBotComputerSettings(session.botId, session.accountId, frame.args, this.#now());
                     this.#engine.onComputerSettingsChanged?.(session.botId, session.accountId);
@@ -3114,7 +3139,8 @@ export class BotWssServer {
             ...(buf.privateApproval ? { privateApproval: true } : {}),
             ...(buf.privateApproval && personalText !== undefined && session.context.autoReview
                 && session.context.negotiatedCaps.includes(BOT_CAP_AUTO_REVIEW)
-                ? { autoReview: { stage: session.context.autoReview, disconnected: conn.closedSignal.signal } } : {}),
+                ? { autoReview: { stage: session.context.autoReview, disconnected: conn.closedSignal.signal,
+                        routing: reviewRoutingEnabled(session) } } : {}),
             ...(retryRead ? { retryRead } : {}),
             turnId,
             requestId: args.requestId,

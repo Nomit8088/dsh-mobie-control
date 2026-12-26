@@ -4,7 +4,7 @@ import type { BrowserApprovalDetails } from "../capabilities/mac-browser.ts";
 import type { ComputerBridgeServer } from "../computer-bridge.ts";
 import type { BotLedger } from "../ledger.ts";
 import type { BotActorScope } from "../types.ts";
-type Options = Pick<BrowserReviewOptions, "normalizeUsage" | "modelCatalog" | "effectiveModel" | "resolveModel" | "userIntent" | "signal"> & {
+type Options = Pick<BrowserReviewOptions, "normalizeUsage" | "modelCatalog" | "effectiveModel" | "resolveModel" | "userIntent" | "signal" | "routing" | "bindLocal"> & {
     stage: BotReviewStage;
     settings: BotComputerSettings;
     scope: BotActorScope;

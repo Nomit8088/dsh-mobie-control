@@ -8,6 +8,7 @@ import type { BotSandboxFs } from "../capabilities/sandbox-fs.ts";
 import type { BotAppConnections } from "../app-connections.ts";
 import { type ReplyIssue } from "../reply-action-read.ts";
 import type { PrivateGitlab } from "../private-gitlab.ts";
+import type { LocalReviewAccess } from "../review-access.ts";
 import type { BotDshDispatch, DshPreflightEvent } from "../dsh-dispatch.ts";
 import type { BotPlatformSync } from "../platform-sync.ts";
 import type { BotGoogleConnections } from "../google-connections.ts";
@@ -41,6 +42,7 @@ export interface MastraEngineOptions {
     readonly browserManager?: BotBrowserManager;
     readonly browserToolsProvider?: BotBrowserToolsProvider;
     readonly computerBridge?: ComputerBridgeServer;
+    readonly localReview?: LocalReviewAccess;
     readonly skillManager?: BotSkillManager;
     readonly appConnections?: BotAppConnections;
     readonly privateGitlab?: PrivateGitlab;

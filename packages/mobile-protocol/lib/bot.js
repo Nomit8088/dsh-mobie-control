@@ -3,6 +3,8 @@ export { BOT_ALLOWED_ATTACHMENT_MIME_TYPES, BOT_CAPABILITY_PACKS, BOT_CAP_AGENT_
 export * from "./bot-frames.js";
 export * from "./bot-private.js";
 export * from "./bot-auto-review.js";
+export * from "./bot-local-review.js";
+export { isBotReviewerKey, isBotReviewReference, isModelId as isBotChatModelId } from "./bot-fields.js";
 export * from "./bot-dispatch-config.js";
 export * from "./bot-groups.js";
 export * from "./bot-shared-groups.js";

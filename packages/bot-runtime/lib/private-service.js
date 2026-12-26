@@ -1,4 +1,4 @@
-import { BOT_CAP_AUTO_REVIEW, BOT_CAP_COMPUTER, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_REPLY_ACTIONS, BOT_PUSH_EVENT_LIFETIME_MS, BotError, isBotPrivateChanged, makeBotPushEventId, parseBotPrivateResult, parseBotPrivateRpcArgs, } from "@dsh-mobile/protocol";
+import { BOT_CAP_AUTO_REVIEW, BOT_CAP_COMPUTER, BOT_CAP_REVIEW_ROUTING, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_REPLY_ACTIONS, BOT_PUSH_EVENT_LIFETIME_MS, BotError, isBotPrivateChanged, makeBotPushEventId, parseBotPrivateResult, parseBotPrivateRpcArgs, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex } from "./admission.js";
 import { appConnectorAccessForSession } from "./app-connector-access.js";
 import { privateChatAccountEnabled } from "./config.js";
@@ -10,6 +10,9 @@ export function privateRecordsEnabled({ context, groupScope }) {
 export function privateApprovalEnabled(session) {
     return privateRecordsEnabled(session) && session.context.privateApproval === true
         && session.context.negotiatedCaps.includes(BOT_CAP_PRIVATE_APPROVAL);
+}
+export function reviewRoutingEnabled({ context }) {
+    return context.reviewRouting === true && context.negotiatedCaps.includes(BOT_CAP_REVIEW_ROUTING);
 }
 export function replyActionsEnabled(session) {
     return privateRecordsEnabled(session) && session.context.replyActions === true
@@ -191,12 +194,16 @@ export class PrivateService {
         if (!checked)
             throw new BotError("internal/error");
         // Older clients reject unknown fields on otherwise valid private cards.
-        if (!review) {
-            if ("cards" in checked)
-                for (const card of checked.cards)
+        if (!review || !reviewRoutingEnabled(session)) {
+            const cards = "cards" in checked ? checked.cards : "card" in checked ? [checked.card] : [];
+            for (const card of cards) {
+                if (!review || card.review?.route === "node")
                     delete card.review;
-            if ("card" in checked)
-                delete checked.card.review;
+                else if (card.review?.route) {
+                    const { route, ...legacy } = card.review;
+                    card.review = legacy;
+                }
+            }
         }
         return checked;
     }

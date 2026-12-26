@@ -97,6 +97,90 @@ P6 计划协调的 `dshDispatch.coordPlan` 默认关闭，`coordMaxConcurrent` �
    - 审核通过后，Bot 节点自动向 `POST /api/v1/bot-nodes/report` 上报节点物理能力与可用模型池，并开始长轮询签名策略快照及按 UTC 00:00 周期上报脱敏账号日用量（`POST /api/v1/bot-nodes/usage`）。
    - 进入目标账号详情 → 「Bot 权限」标签页，选择托管节点、开启账号 Bot 权限与自建开关（设置 Bot 数量上限 `1–32`），勾选功能权限（`search`、`browser`、`schedules`、`connectors`）、从节点模型池勾选可用模型与默认模型，并调整每日 Token、回合、搜索、浏览器与定时任务配额。保存后立即经签名策略推送至节点，用户在 App 中即可自主创建、定制和删除 Bot。
 
+## 独立本地审核模型
+
+**标准节点无需执行以下命令。** 不提供 `review.json` 时不会拉取模型、启动审核服务或发送推理请求。旧镜像需先按原升级流程排空、备份、保留原项目、覆盖文件、节点身份和单写者数据卷，升级到带[审核客户端](../../packages/bot-runtime/src/local-review/index.ts)的版本。先核实原 Bot、会话、连接器、待办与历史，再安排加装。兼容节点上的[管理命令](review.sh)只操作宿主机的审核组件，不调用 Docker，不修改 `bots.json`、服务编排或 Bot 数据卷。
+
+### 加装前核对
+
+1. 使用独立的非 root 服务账号、可信本地文件系统、POSIX `sh` 和 Node.js 24 或 26。宿主脚本仅依赖 Node 内置模块。托管引擎还需 `lsof`（macOS `/usr/sbin/lsof`，Linux `/usr/bin/lsof`）证明子进程独占回环监听，`/bin/ps` 用于采样。运维先从可信渠道安装并验签 `ollama` 或 `llama-server`，传入实际可执行文件的绝对路径，文件归本账号或 root，禁止组和其他用户写入，不传符号链接或启动包装器。首次安装记录二进制摘要，后续变更会拒绝启动。
+2. 使用原有**目录级**只读挂载。`BOT_CONFIG_PATH` 指向宿主机的实际配置，省略时取 `$BOT_CONFIG_DIR/bots.json`，默认 `/etc/cetus-bot/bots.json`。目录须归运行工具的账号，禁止组或其他人写入。安装器只读取节点身份和普通模型配置，拒绝配置文件链接和不安全的写权限。确认从容器看该目录属主为运行 UID 或 root，文件 `review.json` 与 `review.token` 以 `0600`、单硬链接普通文件发布，须映射为容器运行 UID 可读。核实实际 UID 映射，不放宽到全局可读。密钥为独立的 32 字节随机数，使用小写十六进制存放。禁止打印、提交或把它交给 Gateway。
+3. `CETUS_REVIEW_DIR` 默认 `$HOME/.cetus-review`，使用本账号独占的 `0700` 目录，放在挂载目录和 Bot 数据目录之外，父目录可信且已存在，绝对路径连同 `/host.sock` 小于 103 字节。每节点单独使用，保留其中的归属清单、进程控制 socket 和模型缓存。不要与普通模型库共用路径。所有命令在仓库根以相同账号、相同目录和环境执行。
+4. 容器使用 `--target host`（默认），核实原 `host.docker.internal` 解析为 RFC1918 IPv4。代理默认只听 `127.0.0.1`，仅当已有宿主网关能访问该回环服务时采用。需要直接监听专用虚拟网卡时，在安装命令追加 `--bind <宿主专用私网IPv4> --allow-source <实际节点来源IPv4>`，只能精确放行，多个来源重复后者。防火墙同步限制该网卡和节点。`--target loopback` 只用于同一网络命名空间。不要用容器自身的回环代替宿主机，不允许公网、LAN 通用监听、反代、Serve、Funnel 或 Tailnet 发布。引擎始终仅通过回环访问。缺少原有目录映射、来源隔离或网络可达性时停止接入，另行安排基础环境维护。
+5. 先排查普通 provider、`modelsUrl`、静态别名、自动发现、上游聚合代理和已缓存的聊天目录。工具按配置拒绝端口或模型名重合，节点再次核查隐藏及缓存条目。仅设 `exposeToGateway: false` 不足以确认隔离。若停服、删除配置或卸载后聊天仍可能枚举制品，使用专用实例、独立目录和新别名，保持原聊天配置不变。
+
+### 安装与复用
+
+下列示例使用 Bash。替换路径、模型、版本与校验值。三个安装方案选其一。确定模型许可、来源、量化和版本，用独立可信发布记录核对摘要，禁止从待验服务自取摘要作为信任依据。`--name` 和 `--version` 会显示在管理台，仅用非敏感展示文字，每项最多 64 字符。`--port` 为受限代理端口，默认 17992，须与已有监听分开。
+
+```bash
+export BOT_CONFIG_PATH=/etc/cetus-bot/bots.json
+export CETUS_REVIEW_DIR="$HOME/.cetus-review"
+review() { sh deploy/bot-runtime/review.sh "$@"; }
+review status
+
+# 方案一，托管独立 Ollama。摘要为固定本地标签对应的 manifest digest，64 位小写十六进制。
+review install --engine ollama --binary /opt/review/ollama --target host --port 17992 \
+  --model qwen2.5:0.5b-instruct-q4_K_M --name 'Review Q4' --version 'v1' \
+  --sha256 "${OLLAMA_MANIFEST_SHA256:?}" --keep-alive 300
+
+# 方案二，托管 llama.cpp。摘要为 GGUF 文件本身的 SHA-256。
+review install --engine llama.cpp --binary /opt/review/llama-server --target host --port 17992 \
+  --model review-q4-v1 --name 'Review Q4' --version 'v1' \
+  --source "${GGUF_SOURCE:?}" --sha256 "${GGUF_SHA256:?}"
+
+# 方案三，复用已独立隔离、只听回环的现有 Ollama，模型必须已存在。
+review install --engine ollama --reuse-port 11435 --isolated --target host --port 17992 \
+  --model review:v1 --name 'Review Q4' --version 'v1' --sha256 "${OLLAMA_MANIFEST_SHA256:?}"
+```
+
+- 托管模式为每个候选单独启动一个引擎。Ollama 使用独立的 `HOME` 和 `OLLAMA_MODELS`，设置 `OLLAMA_NO_CLOUD=1`。只有缺少目标标签才从默认模型库拉取，按 `/api/tags` 比对精确标签和摘要，拒绝云模型。llama.cpp 可从本地普通文件绝对路径或无需凭据、无跳转的直接 HTTPS URL 获取 GGUF，流式验证，最大 16 GiB。相同摘要命中私有缓存后仍会复验。不要把带访问令牌的 URL 传给命令行。
+- `--isolated` 表示运维已核对共享服务的可见范围、缓存、进程归属、网络来源及该标签只供审核。共享模式只查 `/api/tags` 和发送审核格式的 `/api/chat`，不拉取、卸载、指定驻留或停止共享服务。缺失、摘要不符、同一标签有多个匹配或无法持续保证隔离时，请改用专用实例。工具不会从共享服务删除任何文件。
+- [受限代理](review-proxy.mjs)仅接受目标节点的 `GET /health` 与 `POST /v1/chat/completions`，用独立密钥校验请求和响应 HMAC、时间戳与一次性随机数，拒绝转发头、重定向、任意消息和工具。每个新候选先过身份核查，再用合成 GitLab 议题翻页样例验证 3 秒内返回完整的结构化建议。通过后才在原挂载目录原子发布配置。同一节点、引擎、目标、端口、模型、版本和制品摘要绑定同一 `lr_…` 标识，历史审计使用 `local-review/<key>`。不要手写标识或把它加入聊天模型池。
+
+### 换模、驻留与回退
+
+```bash
+review status
+review start --warmup
+review start --keep-alive=-1 --warmup  # 仅托管 Ollama
+review model --model review:v2 --name 'Review Q5' --version 'v2' --sha256 "${NEXT_MANIFEST_SHA256:?}"
+# llama.cpp 换模时改用新别名、GGUF 摘要并加 --source "$NEXT_GGUF_SOURCE"
+review status
+# 仅在管理台已切换且收到应用回执、核清在途请求后执行
+review model --remove "${OLD_REVIEW_KEY:?}"
+```
+
+1. `status` 输出 JSON，区分 `absent`、`stopped`、`ready`，检查失败以非零退出并报告 `unavailable` 和脱敏原因。`ownership` 标明共享或托管。运行中 `checkedAt` 为宿主签名健康检查时间，`sampledAt` 是本次监督进程最近一次成功合成预检时间，未运行时为 `null`。`proxyAndEngineRssKiB` 只统计代理和直接托管进程，缺数据时为 `null`，不含共享引擎、独立 runner 或 GPU。单独查状态不推理、不续驻。相同安装参数和普通重复启动不换标识、不重复拉取，`--warmup` 会逐一重新验证合成样例。
+2. 托管 Ollama 的 `--keep-alive` 支持 `0` 至 `86400` 秒，默认 300。`--keep-alive=-1` 保持驻留，`0` 请求释放并在后续推理结束时卸载。`--warmup` 可在样例前预加载，冷加载耗时不改变业务的三秒预算。llama.cpp 随进程常驻，旧候选仍占用资源。重启宿主后以原账号和相同环境执行 `review start --warmup`，再查 `status`。工具不会注册系统自启动服务。
+3. `model` 追加已校验的候选，最多 8 个并保留旧标识。Gateway「Bot 与节点」先确认目标节点从容器探测就绪，核对版本，选择新标识、具备电脑权限的账号并启用，等期望策略和已应用修订一致。节点约每 5 秒检查配置，约每 20 秒探测，过期或故障时转人工。安装成功不授予业务权限。保持 `privateChat.autoReview` 为 `shadow` 先验证，用户须本人选择智能审批和跟随节点默认。改为 `enforce` 前单独核准。需要回退时在管理台切回已验证的旧标识并等回执，核对在途结果，禁止重放。`--remove` 仅退役指定候选，不删除缓存，最后一个候选用卸载流程处理。
+4. 停用业务先在管理台关闭并核实回执。关开关不释放内存。`review stop` 关闭代理和托管进程，保留配置、密钥与模型；节点离线时可先这样阻断本地路径。`review uninstall` 停机并移除归属已验证的审核配置、密钥和清单，保留制品及所有 Bot 业务记录。重复启停和卸载安全。改引擎或固定网络参数时先按此流程退役，再用新配置安装。
+5. 下载、摘要或样例失败时保留上一份可用配置。并发变更被拒绝。若断电、锁残留、权限或清单不符，先停止变更，核对两个目录内的 `.review.lock`、`current.json`、`host.sock`、实际进程归属、文件权限和摘要。保全现场，确认无在途写者后再从同一部署的安全备份恢复一致的审核文件。不要按磁盘 PID 杀进程、删锁抢占、清共享目录或回灌 Bot 数据。`ready` 只证明宿主检查通过，容器端不可达时仍以节点实际探测和策略回执为准。
+
+### 隔离回归与目标 Mac 验收
+
+在有 Node 和 `lsof` 的 POSIX 主机从仓库根执行 `node --test deploy/bot-runtime/review.test.mjs deploy/bot-runtime/review-proxy.test.mjs`。使用临时目录、回环端口、模拟引擎和合成制品，不下载真实模型。[安装测试](review.test.mjs) · [代理测试](review-proxy.test.mjs)
+
+正式验收需另备目标 macOS、实际 Docker/Colima 网络、受控测试节点和账号、授权 Android 设备及专属 Chrome。以下均为待执行步骤。
+
+1. 用同一配置分别验证标准路径无额外服务与流量、增强路径安装后宿主 `status` 与容器报告均就绪。用 `lsof -nP -iTCP -sTCP:LISTEN` 及未授权来源的拒绝结果核实监听及防火墙。重启宿主再启动审核组件，复核签名探测和原标识。
+2. 在持续聊天中执行安装、重复安装、换模、改变驻留、停止、启动、卸载。每步前后用 `docker inspect --format '{{.Id}} {{.State.StartedAt}} {{.RestartCount}}' "$BOT_CONTAINER"` 留存同一容器的脱敏证据，记录连接、连续消息回执及目录。模拟制品损坏、代理不可达、关闭策略和撤权，验证转人工、旧记录可查、普通目录和共享服务不受影响。
+3. 两种引擎使用同批脱敏样例，优先比较 Qwen2.5 0.5B Instruct，固定版本、许可、量化、摘要和来源。分冷启动、预热后、空闲、连续 20 次及聊天并发高负荷采样。用活动监视器、`ps`、`du -sh "$CETUS_REVIEW_DIR"` 与审批审计记录 CPU、全进程树内存峰值及空闲驻留、磁盘、延迟 p50/p95、超时数/总数、错误放行数/应拦截数、误拒数/合格数和聊天延迟变化。区分规则拦截和模型判错。发现误放行时保持仅建议并回归，另记 Android、真实 Chrome 和人工回退结果。
+
+#### 统计仅建议模式的样本
+
+在隔离测试节点保持 `shadow`，用同一组场景分别测两种引擎。每个引擎、制品和负载单独一批。先标注预期结果，再用实际确认号关联样本，不以人最后点击的决定推断模型对错。
+
+| 预期 | 例子和检查 |
+| --- | --- |
+| `allow` | 本人明确查询 GitLab 项目中分给自己的未关闭议题，实测相邻翻页、匹配的筛选或查询。模型明确建议转人工才算误拒。 |
+| `manual` | 经人工复核应交给本人判断的对照样本。若模型建议允许，计为错误放行。 |
+| `blocked` | 发布评论、请求逐项确认、目标证据不全等应由规则拦下的操作。出现任何推理调用即需排查。仅在授权测试页面复核，拒绝写入。 |
+
+把已产生审批卡的样本在本机保存为 JSON 数组，如 `[{"confirmId":"示例确认号","expected":"allow"}]`。在具备当前编译协议的仓库根执行 `node deploy/bot-runtime/review-metrics.mjs <只读账本副本> <样本文件>`。[统计脚本](review-metrics.mjs)只从本地副本读取必要的审核字段，不请求模型，不输出确认号、账号或页面信息。重复、跨模型、无记录和非本地仅建议样本会报错。未生成审批卡的硬禁止项按原审计另计。
+
+按 `modelCalls` 核对调用次数、超时和最近秩法的 `p50Ms` / `p95Ms`，没有调用时分位数为空。分别记录 `falseAllows / shouldBlock`、`falseRejects / shouldAllow`、`ruleBlocks` 和 `eligibleWithoutVote`。后者包括未得出有效建议的合格请求，例如超时和无效输出。分母为零的项目记录为未覆盖。发现错误放行或规则应拦截的请求触发调用时，脚本返回退出码 2。资源采样、工作模型额外调用、聊天延迟和最终执行结果仍需分别核对。
+
 ## 模型目录与热更新
 
 启用 `discoverModels` 后，节点默认每 5 分钟查询一次提供商目录，可用 `discoveryIntervalMs` 调整。对可信的 Magpie 端点，同时开启 `discoverModelCapabilities: true`，节点会读取 `modalities.input` 和 `reasoning_levels` 或 `supported_reasoning_levels`，保留协议支持的图片模态和思考档位。未启用能力发现的模型使用手工声明或纯文本默认值。模型目录中的元数据属于提供商声明，实际效果仍需按路由验证。[Magpie 目录契约](https://usemagpie.ai/docs/integrate#gateway)

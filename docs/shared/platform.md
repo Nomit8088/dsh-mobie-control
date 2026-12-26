@@ -4,6 +4,18 @@ Bot 的发布、状态、偏好和点击解析沿用现有端点。任务扩展�
 
 状态：当前维护。适用于 Gateway 控制面、托管 App 和配置平台的 Bridge。部署、管理和恢复操作见[网关运维](../gateway/operations.md)。共用业务方法和 APK 分发见[共享协议](protocol.md)。
 
+## 独立本地审核
+
+节点通过 `POST /api/v1/bot-nodes/report` 的 `capabilities.localReview: true` 声明支持。安装状态、健康和用量不进入普通目录。严格旧网关明确返回 `400 request/invalid` 时按扩展逐项回退，鉴权和网络故障不触发协议降级。[共享类型与校验](../../packages/mobile-protocol/src/bot-local-review.ts)
+
+| 接口 | 权限和行为 |
+| --- | --- |
+| `POST /api/v1/bot-nodes/review-status` | 经批准、启用且已报告能力的节点，用 `bot-node-control` 证明绑定请求。上报当前代次、采样时间、状态、引擎、审批级别、候选标识与展示信息、探测耗时和本进程计数。接收端保留最新快照，相同样本重传返回原接收时间，旧样本或同时间异内容报冲突。 |
+| `GET /api/v1/admin/bot-nodes/{nodeId}/review` | 管理员读取配置、可选账号、节点支持与联系状态、期望和应用修订、最近观测及剩余有效期。`appliedReviewRevision` 对应已应用快照内的审核修订。`policyCurrent` 另验节点代次、期限、限制性投递及最近控制同步。 |
+| 同路径 `POST` | 管理员同源会话及 `x-csrf-token`。提交 `expectedRevision`、`enabled`、`reviewerKey` 和 `accountIds`。写事务按审核修订核对权限与候选，保存、审计并入队，内容不变不重复投递。响应含 `settings`、`desiredRevision`、`appliedRevision`。 |
+
+`GET /api/v1/bot-nodes/control` 对兼容节点签发完整的 `bot-policy.localReview`，内含 `revision`、`enabled`、`reviewerKey` 和排序去重的 `accountIds`。关闭、撤权和换模走限制性投递。节点验签应用并使旧绑定失效后向 `POST /api/v1/bot-nodes/control-acks` 回执。重新注册后先核对新能力，待投递和对账都过滤不兼容的扩展。健康与控制同步分别按 60 秒检查，探测成功不能延长授权。参见[管理台操作](../gateway/operations.md#独立本地审核)。
+
 ## 独立审批事件
 
 App 在查询事件能力时发送 `x-cetus-private-approval: 1`，仅在同一连接代次明确回显后才在事件流鉴权帧声明支持。新节点沿用 `bot/confirm-request` 并附 `privateApproval: true`。网关将独立目标单独封装，实时、重放和撤销均筛选支持端。普通事件保持原格式。此类独立待办不转发到旧 FCM 或 Webhook。

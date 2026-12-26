@@ -178,6 +178,11 @@ export class BotModelCatalogManager {
     return this.#merged;
   }
 
+  /** Include hidden entries and cached discovery results when checking reviewer independence. */
+  chatModelIds(): readonly string[] {
+    return [...this.#staticById.keys(), ...[...this.#discoveredByProvider.values()].flatMap(models => models.map(m => m.id))];
+  }
+
   getModel(modelId: string): BotModelMetadata | undefined {
     return this.#byId.get(modelId);
   }

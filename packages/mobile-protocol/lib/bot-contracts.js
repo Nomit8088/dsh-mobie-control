@@ -1,6 +1,6 @@
 /** Shared Bot identities, signed envelopes, and business data types. */
 import {} from "./bot-cli-connectors.js";
-import { isModelId, isSha256Hex } from "./bot-fields.js";
+import { isBotReviewerKey, isModelId, isSha256Hex } from "./bot-fields.js";
 import { BOT_DSH_MAX_HOSTS, checkBotDshHostSummary } from "./bot-dsh.js";
 import {} from "./bot-mail.js";
 import {} from "./bot-mcp.js";
@@ -718,6 +718,7 @@ export const checkBotNodeCapabilitiesReport = v => isPlainRecord(v) && platformE
     ...(Object.hasOwn(v, "multiUserGroups") ? { multiUserGroups: isBool } : {}),
     ...(Object.hasOwn(v, "dshDispatch") ? { dshDispatch: isBool } : {}),
     ...(Object.hasOwn(v, "spaces") ? { spaces: isBool } : {}),
+    ...(Object.hasOwn(v, "localReview") ? { localReview: literal(true) } : {}),
 });
 export const checkBotAccountPermissions = v => isPlainRecord(v) && platformExact(v, {
     search: isBool,
@@ -801,6 +802,14 @@ export function checkBotSharedGroupPolicy(value) {
         && group.members.every(member => member.memberEpoch <= group.membershipRevision
             && (member.role === "owner") === (member.accountId === group.ownerAccountId));
 }
+export function checkBotLocalReviewSettings(v) {
+    if (!platformExact(v, { revision: platformInteger, enabled: isBool, reviewerKey: nullable(isBotReviewerKey),
+        accountIds: checkArray(isAccountId, id => id, BOT_MAX_ACCOUNT_POLICIES) }))
+        return false;
+    const s = v;
+    return (!s.enabled || (s.reviewerKey !== null && s.accountIds.length > 0))
+        && (s.revision > 0 || (s.reviewerKey === null && !s.accountIds.length));
+}
 const checkBotNodePolicySnapshot = v => {
     if (!platformExact(v, {
         schemaVersion: literal(1),
@@ -815,6 +824,7 @@ const checkBotNodePolicySnapshot = v => {
         grants: checkArray(checkBotGrantEntry, g => `${g.botId}:${g.accountId}`, BOT_MAX_GRANTS),
         accountPolicies: checkArray(checkBotAccountPolicyEntry, a => a.accountId, BOT_MAX_ACCOUNT_POLICIES),
         subjectEpochs: checkArray(checkBotSubjectEpochEntry, botSubjectKey, BOT_MAX_SUBJECT_EPOCHS),
+        ...(isPlainRecord(v) && Object.hasOwn(v, "localReview") ? { localReview: checkBotLocalReviewSettings } : {}),
         ...(isPlainRecord(v) && Object.hasOwn(v, "sharedGroups") ? {
             sharedGroups: checkArray(checkBotSharedGroupPolicy, g => g.groupId, BOT_SHARED_GROUP_MAX_PER_NODE),
             sharedGroupsExpiresAt: positiveInt,
@@ -824,6 +834,13 @@ const checkBotNodePolicySnapshot = v => {
         return false;
     }
     const p = v;
+    if (p.localReview?.accountIds.length) {
+        if (p.nodeStatus !== "enabled" || p.nodeApproval !== "approved")
+            return false;
+        const eligible = new Set(p.accountPolicies.filter(a => a.status === "enabled" && a.permissions.computer).map(a => a.accountId));
+        if (p.localReview.accountIds.some(id => !eligible.has(id)))
+            return false;
+    }
     if (p.sharedGroups !== undefined) {
         const expiry = p.sharedGroupsExpiresAt;
         if (expiry <= p.issuedAt || expiry > Math.min(p.expiresAt, p.issuedAt + BOT_SHARED_GROUP_POLICY_TTL_MS))

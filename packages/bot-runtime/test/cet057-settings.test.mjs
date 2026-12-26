@@ -54,7 +54,8 @@ test('upgrade a legacy ledger, preserve command preferences, fence stale writers
   assert.deepEqual(get(), { enabled: false, execPolicy: 'always_ask', revision: 10, autoReview: smart });
   const writer = new DatabaseSync(db);
   try {
-    for (const illegal of ['{', '{"mode":"trust"}', '{"mode":"smart","reviewModelId":null}']) {
+    for (const illegal of ['{', '{"mode":"trust"}', '{"mode":"smart","reviewModelId":null}',
+      '{"mode":"manual","mode":"smart"}', '{"mode":"smart","route":"node","route":"current"}']) {
       writer.prepare('UPDATE bot_computer_settings SET auto_review_json=?').run(illegal);
       assert.deepEqual(get(), { enabled: false, execPolicy: 'always_ask', revision: 10 });
     }

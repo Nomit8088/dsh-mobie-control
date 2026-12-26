@@ -752,6 +752,12 @@ export class PlatformWeb {
         const accountAction = /^\/(?:api\/v1\/)?admin\/users\/(acc_[A-Za-z0-9_-]{22})\/(reinvite|reset|invitations|password-resets)$/.exec(path);
         const personalBotAction = method === 'POST' ? /^\/admin\/users\/(acc_[A-Za-z0-9_-]{22})\/personal-bots$/.exec(path) : null;
         const botAccountApi = botAccountApiPath.exec(path);
+        const botReviewApi = /^\/api\/v1\/admin\/bot-nodes\/(bn_[0-9a-f]{32})\/review$/.exec(path);
+        if (botReviewApi) {
+            requirePlatform(header(req, 'authorization') === undefined, 'permission/denied');
+            if (header(req, 'origin') !== undefined)
+                this.origin(req);
+        }
         const dshConfigApi = dshConfigApiPath.exec(path);
         const operationPath = /^\/(?:api\/v1\/)?(?:admin\/)?operations\/(op_[A-Za-z0-9_-]{22})$/.exec(path);
         const sessionInventoryPath = /^\/api\/v1\/admin\/instances\/(h_[0-9a-f]{32})\/unassigned-sessions$/.exec(path);
@@ -775,7 +781,7 @@ export class PlatformWeb {
             || path === CONSOLE_ROUTES.logout || path === '/api/v1/auth/logout' || path === CONSOLE_ROUTES.changePassword || path === '/api/v1/me/password'
             || path === CONSOLE_ROUTES.changeProfile || path === PLATFORM_WEB_PROFILE_PATH
             || path === CONSOLE_ROUTES.createAccount || path === '/api/v1/admin/users' || accountAction || personalBotAction || botAccountApi || operationPath || sessionInventoryPath
-            || dshConfigApi || path === CONSOLE_ROUTES.trustAction
+            || dshConfigApi || botReviewApi || path === CONSOLE_ROUTES.trustAction
             || ['/api/v1/admin/instances', '/api/v1/admin/registrations', '/api/v1/admin/bot-nodes', '/api/v1/admin/bot-operations', '/api/v1/admin/audit', '/admin/control', '/api/v1/admin/control-operations', relationshipControlPath].includes(path);
         if (!known)
             return false;
@@ -804,6 +810,17 @@ export class PlatformWeb {
         const adminPath = adminPage || groupDissolve || /^\/(?:api\/v1\/)?admin\//.test(path);
         if (adminPath)
             requirePlatform(actor.account.role === 'admin', 'permission/denied');
+        if (botReviewApi) {
+            const nodeId = botReviewApi[1];
+            const input = method === 'POST' ? await jsonBody(req) : undefined;
+            const result = this.store.transaction(now => {
+                const current = this.auth.webPrincipal(session, false);
+                requirePlatform(current?.account.accountId === accountId && current.account.role === 'admin', 'permission/denied');
+                return method === 'POST' ? this.bots.setReview(accountId, nodeId, input) : this.bots.reviewDetails(accountId, nodeId, now);
+            });
+            jsonResponse(res, 200, result);
+            return true;
+        }
         if (route && (method === 'POST' || route[1])) {
             const ledger = this.upgrades;
             requirePlatform(ledger, 'resource/not-found');

@@ -114,6 +114,7 @@ export interface BotModelMetadata {
     readonly source: BotModelSource;
 }
 export interface BotNodeCapabilitiesReport {
+    readonly localReview?: true;
     readonly webSearch: boolean;
     readonly webRead: boolean;
     readonly browser: boolean;
@@ -813,7 +814,14 @@ export interface BotSharedGroupScope {
     readonly groupEpoch: number;
     readonly memberEpoch: number;
 }
+export interface BotLocalReviewSettings {
+    readonly revision: number;
+    readonly enabled: boolean;
+    readonly reviewerKey: string | null;
+    readonly accountIds: readonly string[];
+}
 export interface BotNodePolicySnapshot {
+    readonly localReview?: BotLocalReviewSettings;
     readonly schemaVersion: 1;
     readonly nodeId: string;
     readonly policyRevision: number;
@@ -1092,6 +1100,7 @@ export interface BotContextV1 {
     readonly privateRecords?: true;
     readonly privateApproval?: true;
     readonly autoReview?: BotReviewStage;
+    readonly reviewRouting?: true;
     readonly replyActions?: true;
     readonly dispatchConfig?: true;
     /** Explicit node support. Requires {@link BOT_CAP_AGENT_PROFILE}. */
@@ -1179,6 +1188,7 @@ export declare function sameBotSharedGroupScope(a: BotSharedGroupScope | undefin
 export declare function isBotSharedGroupTitle(value: unknown): value is string;
 export declare function isBotSharedGroupBotIds(value: unknown): value is readonly string[];
 export declare function checkBotSharedGroupPolicy(value: unknown): value is BotSharedGroupPolicy;
+export declare function checkBotLocalReviewSettings(v: unknown): v is BotLocalReviewSettings;
 export declare const checkBotSigned: Check;
 export declare const parseBotBinding: (v: unknown) => BotBinding | null;
 export declare const parseBotLease: (v: unknown) => BotLease | null;

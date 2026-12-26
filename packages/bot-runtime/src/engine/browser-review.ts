@@ -1,16 +1,18 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   BotError, isCompleteBrowserPreview, type BotComputerSettings, type BotPrivateReview,
   type BotPrivateTrustArgs, type BotPrivateTrustResult, type BotReviewStage, type BotReviewTrust, type BotTurnUsage,
   type MacBrowserAction, type MacBrowserEvidence,
 } from "@dsh-mobile/protocol";
-import { reviewBrowserAction, reviewCandidate, type BrowserReviewOptions } from "../auto-review/index.ts";
+import { reviewBrowserAction, reviewCandidate, type BrowserReviewOptions, type LocalReviewer } from "../auto-review/index.ts";
 import type { BrowserApprovalDetails } from "../capabilities/mac-browser.ts";
 import type { ComputerBridgeServer } from "../computer-bridge.ts";
 import type { BotLedger } from "../ledger.ts";
 import type { BotActorScope } from "../types.ts";
 
-type Options = Pick<BrowserReviewOptions, "normalizeUsage" | "modelCatalog" | "effectiveModel" | "resolveModel" | "userIntent" | "signal"> & {
+type Options = Pick<BrowserReviewOptions, "normalizeUsage" | "modelCatalog" | "effectiveModel" | "resolveModel" | "userIntent" | "signal"
+  | "routing" | "bindLocal"> & {
   stage: BotReviewStage; settings: BotComputerSettings; scope: BotActorScope; turnId: string;
   ledger: BotLedger; bridge: ComputerBridgeServer; now: () => number;
   assertAccess: (model?: string) => void;
@@ -49,17 +51,19 @@ export class BrowserReviewTurn {
       || ["open", "new_tab", "switch_tab", "close_tab", "back", "forward", "reload"].includes(input.action))) this.invalidate();
   }
 
-  private current(model?: string) {
+  private current(reviewer?: string | LocalReviewer) {
     const { ledger, scope, settings, bridge, signal, assertAccess } = this.options;
     const { botId, accountId } = scope;
     if (!this.#hostId || signal.aborted || this.#stop.signal.aborted || !bridge.browserReady
       || this.#hostId !== bridge.daemonId || this.#generation !== bridge.browserGeneration
       || (bridge.controlMode !== "idle" && bridge.controlMode !== "bot_active")) return false;
     try {
-      assertAccess(model);
+      if (typeof reviewer === "object" && (this.options.routing !== true || !reviewer.valid())) return false;
+      assertAccess(typeof reviewer === "string" ? reviewer : undefined);
       const grant = ledger.getGrantStatus(botId, accountId);
       const live = ledger.getBotComputerSettings(botId, accountId);
-      return live.enabled && settings.revision === live.revision && grant?.status === "enabled" && grant.grantEpoch === scope.botGrantEpoch;
+      return live.enabled && settings.revision === live.revision && isDeepStrictEqual(settings.autoReview, live.autoReview)
+        && grant?.status === "enabled" && grant.grantEpoch === scope.botGrantEpoch;
     } catch { return false; }
   }
 
@@ -93,12 +97,14 @@ export class BrowserReviewTurn {
   async evaluate(details: Details, confirmId: string, forceManual: boolean): Promise<{
     review: BotPrivateReview; usage?: BotTurnUsage;
   }> {
-    const { stage, settings, ledger, scope, userIntent, signal, now, modelCatalog, effectiveModel, resolveModel, normalizeUsage } = this.options;
+    const { stage, settings, ledger, scope, userIntent, signal, now, modelCatalog, effectiveModel, resolveModel, normalizeUsage,
+      routing, bindLocal } = this.options;
     const { pending, preview } = details;
     const { input: action, evidence } = pending;
     const preference = settings.autoReview;
     const hostId = this.#hostId;
     const base: BotPrivateReview = { stage, source: "human", reason: "manual", mode: preference?.mode ?? "manual",
+      ...(preference?.route && { route: preference.route }),
       ...(hostId && { hostId }), ...(evidence && { targetHash: evidence.targetHash }) };
     const manual = (reason: BotPrivateReview["reason"]) => {
       this.invalidate();
@@ -118,12 +124,15 @@ export class BrowserReviewTurn {
     const binding = { hostId, origin, project, projectHash, tabId, kind, targetHash };
     const prior = this.#offer;
     this.#lastConfirmation = confirmId;
+    const unchanged = () => this.#lastConfirmation === confirmId && expiresAt > now() && pending.generation === this.#generation
+      && `https://${pending.host}` === origin && isCompleteBrowserPreview(preview)
+      && isDeepStrictEqual(candidate, reviewCandidate(userIntent, pending.evidence, pending.input));
     if (prior?.trust.active) {
       // The daemon revalidates each exact targetHash. Only page numbers may vary inside a pagination grant.
       const { trust, field, value } = prior;
       if (prior.action !== evidence.action || field !== evidence.field || (field !== "page" && value !== evidence.value)
         || trust.kind !== kind || trust.expiresAt <= now()) return manual("out_of_scope");
-      pending.autoCheck = () => this.#offer === prior && this.#lastConfirmation === confirmId && trust.expiresAt > now() && this.current();
+      pending.autoCheck = () => this.#offer === prior && trust.expiresAt > now() && unchanged() && this.current();
       return { review: { ...binding, stage, mode: "trust", source: "trust", reason: "low_risk", scopeId: trust.scopeId } };
     }
     if (preference?.mode !== "smart") {
@@ -133,14 +142,33 @@ export class BrowserReviewTurn {
         trust: { ...binding, scopeId, target: target(evidence), active: false, expiresAt } };
       return { review: { ...base, ...binding, scopeId } };
     }
-    const result = await reviewBrowserAction({ action, evidence, preference, userIntent, modelCatalog, effectiveModel,
+    // Keep the original handle for dispatch. A replacement, even with the same key, cannot revive a decision.
+    let reviewer: string | LocalReviewer | undefined;
+    const result = await reviewBrowserAction({ action, evidence, preference, userIntent, modelCatalog, effectiveModel, routing, bindLocal,
       allowedModels: scope.allowedModels, shadow: stage !== "enforce", forceManual,
       normalizeUsage, resolveModel, signal: AbortSignal.any([signal, this.#stop.signal]),
-      assertAccess: id => { if (!this.current(id)) throw new BotError("permission/denied"); } });
+      assertAccess: target => {
+        reviewer = target;
+        if (!this.current(typeof target === "string" ? target : undefined)) throw new BotError("permission/denied");
+      } });
     const { reviewModelId, suggestion, elapsedMs, usage } = result;
-    const reason = !this.current(reviewModelId) ? "revoked" : expiresAt <= now() ? "stale" : result.reason;
+    // A timeout or service failure can itself take the model offline. Preserve that cause on the card.
+    const failed = result.reason === "timeout" || result.reason === "unavailable";
+    const reason = !this.current(failed ? undefined : reviewer) ? "revoked" : !unchanged() ? "stale" : result.reason;
     const allow = stage === "enforce" && reason === "low_risk" && !!reviewModelId && result.decision === "allow";
-    if (allow) pending.autoCheck = () => this.#lastConfirmation === confirmId && expiresAt > now() && this.current(reviewModelId);
+    if (allow) pending.autoCheck = () => unchanged() && this.current(reviewer);
+    // A turn may be cancelled before card creation. Record actual attempts separately from the atomic decision.
+    if (reviewModelId) {
+      const { nodeId, botId, accountId } = scope;
+      const audit = { nodeId, botId, accountId, subject: confirmId, at: now() };
+      const route = preference.route ?? (preference.reviewModelId ? "selected" : "current");
+      const local = typeof reviewer === "object" ? reviewer : undefined;
+      if (local) ledger.appendAudit({ ...audit, event: "capability.computer.browser_review_model",
+        outcome: `${reviewModelId}@${local.version}` });
+      const tokens = usage ? `${usage.inputTokens}+${usage.outputTokens}=${usage.totalTokens}` : "unknown";
+      ledger.appendAudit({ ...audit, event: "capability.computer.browser_review_usage",
+        outcome: `${route}:r${local?.revision ?? scope.accountPolicyRevision ?? "unknown"}:${reason}:${elapsedMs}ms:tokens=${tokens}` });
+    }
     return { review: { ...base, ...binding, reason, suggestion, elapsedMs, source: allow ? "ai" : "human",
       ...(reviewModelId && { reviewModelId }) }, usage };
   }

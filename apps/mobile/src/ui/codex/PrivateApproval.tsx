@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { AccessibilityInfo, AppState, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
-import type { BotConfirmDecision, BotConfirmGrantScope, BotPrivateCard } from "@dsh-mobile/protocol";
+import { isBotChatModelId, type BotConfirmDecision, type BotConfirmGrantScope, type BotPrivateCard } from "@dsh-mobile/protocol";
 import type { BotConfirmationEntry, BotStore } from "../../store/bot-store.ts";
 import { approvalOptions, approvalStatus, approvalThread, BOT_REJECTION_LIMIT, currentApproval, latestApprovals,
   pendingApprovalIds, reviewBasis, sameApproval } from "../../chat/private-approval.ts";
@@ -226,7 +226,7 @@ export function PrivateApprovalDetails(props: ApprovalProps & {
               {[card.review.hostId, card.review.origin, card.review.project].filter(Boolean).join(" · ")}
             </Text>}
             {card.review.tabId && <Text selectable style={text(fonts.tiny, { color: colors.textSecondary })}>专属 Chrome 标签页 · {card.review.tabId}</Text>}
-            {card.review.reviewModelId && <Text selectable style={text(fonts.small, { color: colors.textSecondary })}>
+            {card.review.route !== "node" && isBotChatModelId(card.review.reviewModelId) && <Text selectable style={text(fonts.small, { color: colors.textSecondary })}>
               审核模型 · {card.review.reviewModelId}
             </Text>}
           </>}

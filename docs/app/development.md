@@ -2,7 +2,13 @@
 
 ## 新版私聊开关
 
-[聊天投影](../../apps/mobile/src/chat/bot-reply-records.ts)按话题、空间、上下文、回合和请求聚合审批，按卡号保留最新修订，分开已知的不同电脑。卡片、流式记录和历史步骤共用一个入口。顶栏定位仍以真实卡号为准。[审批偏好](../../apps/mobile/src/store/bot-auto-review.ts)由节点提供，切换账号、连接或话题后丢弃迟到结果。用 `node --test apps/mobile/test/cet057-*.test.mjs` 检查 19 条完成加 1 条待办、完成后回看、多端与断线恢复。
+[聊天投影](../../apps/mobile/src/chat/bot-reply-records.ts)按话题、空间、上下文、回合和请求聚合审批，按卡号保留最新修订，分开已知的不同电脑。卡片、流式记录和历史步骤共用一个入口。顶栏定位仍以真实卡号为准。
+
+[电脑操作审批](usage.md#在私聊中处理连续审批)沿用[浏览器审批协商](../shared/protocol.md#浏览器审批与任务信任)。[连接层](../../apps/mobile/src/transport/bot-connection.ts)在原审批能力上同时核对 `bot/v1/review-routing` 和 `context.reviewRouting`。协商成功后，电脑设置回执必须含 `localReviewState`，新写入的智能偏好必须指定方式。仅回显能力时保持 CET-057 请求形状。修改电脑开关或命令策略时不带审核偏好。
+
+[设置面板](../../apps/mobile/src/ui/codex/AutoReviewSettings.tsx)只在确认后提交智能偏好，旧记录不自动迁移。[审批状态](../../apps/mobile/src/store/bot-auto-review.ts)单独读取普通模型授权与当前选择，不回写聊天状态。修订冲突或授权变化时，只重读一次并提示重新选择。回执缺失或方式不符时保留待核实提示。切换账号、连接、话题、回合或对话模型后丢弃迟到结果。[审批详情](../../apps/mobile/src/ui/codex/PrivateApproval.tsx)只对普通模型展示标识，历史方式取自原卡，缺少审核信息时不推断审批人。
+
+从仓库根运行 `node --test apps/mobile/test/cet057-*.test.mjs apps/mobile/test/cet075-*.test.mjs apps/mobile/test/bot-cache.test.mjs`，用本地连接和组件夹具检查 19 条完成加 1 条待办、历史回看、首次选择、授权变更、混合版本、旧缓存与断线恢复。Android 真机另验窄屏、大字、深色、TalkBack、长列表选模、取消及重连后的确认流程。
 
 Expo 构建变量 `EXPO_PUBLIC_CETUS_PRIVATE_CHAT_V2`、`EXPO_PUBLIC_CETUS_REPLY_ACTIONS`、`EXPO_PUBLIC_CETUS_DISPATCH_CONFIG` 依次控制[新版私聊](usage.md#新版私聊)、[回复快捷操作](usage.md#回复下的快捷操作)和派发前配置。未设置或设为 `1` 时默认开启，设为 `0` 或其他无效值后重建会禁用对应功能及其下游。本机开关不能覆盖构建限制。关闭新版私聊可回到原屏。
 

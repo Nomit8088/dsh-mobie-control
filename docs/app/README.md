@@ -6,6 +6,7 @@
 | --- | --- |
 | [使用说明](usage.md) | 平台登录、手机接入、实例与会话、[私聊快捷操作](usage.md#回复下的快捷操作)、文件、设置、诊断与更新 |
 | [开发与构建](development.md) | Expo/Android 开发、平台与网络接线、预览、APK 构建与发布 |
+| [CET-075 独立本地审核模型设计](../开发设计/CET-075%20【Bot】独立本地审核模型与增量部署.md) | [审核方式、旧偏好兼容和异常转人工](usage.md#在私聊中处理连续审批)，Android 真机待验 |
 | [手机控制](device-control.md) | 本地助手的资源授权、任务续接、Android 执行与数据边界 |
 | [视觉规范](ui-style.md) | 当前界面结构、主题、交互反馈与可访问性 |
 | [App CHANGELOG](../../apps/mobile/CHANGELOG.md) | 源码变更与已记录的发布结果 |

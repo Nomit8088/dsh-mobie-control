@@ -1,7 +1,9 @@
-import { isModelId, isSha256Hex } from "./bot-fields.js";
+import { isBotReviewReference, isModelId, isSha256Hex } from "./bot-fields.js";
 import { platformParseData } from "./platform-data.js";
 import { isPublicPlatformOrigin, platformExact, platformInteger } from "./platform.js";
 export const BOT_CAP_AUTO_REVIEW = "bot/v1/auto-review";
+export const BOT_CAP_REVIEW_ROUTING = "bot/v1/review-routing";
+export const BOT_LOCAL_REVIEW_STATES = ["ready", "disabled", "unauthorized", "unavailable", "unknown"];
 export const MAC_BROWSER_REVIEW_VALUES = {
     state: ["opened", "closed", "all"],
     sort: ["created_date", "created_asc", "updated_desc", "updated_asc"],
@@ -26,7 +28,14 @@ const scope = {
     expiresAt: (x) => platformInteger(x) && Number(x) > 0,
 };
 export function isBotAutoReviewSettings(x) {
-    return record(x) && platformExact(x, { mode: choice("manual", "smart"), ...optional(x, "reviewModelId", isModelId) });
+    if (!record(x))
+        return false;
+    if (!Object.hasOwn(x, "route"))
+        return platformExact(x, {
+            mode: choice("manual", "smart"), ...optional(x, "reviewModelId", isModelId),
+        });
+    return platformExact(x, { mode: choice("smart"), route: choice("node", "current", "selected"),
+        ...(x.route === "selected" ? { reviewModelId: isModelId } : {}) });
 }
 export function isMacBrowserReviewTarget(input) {
     if (!record(input))
@@ -59,9 +68,12 @@ export function isBotPrivateReview(x) {
         ...optional(x, "stage", choice("shadow", "enforce")), ...optional(x, "scopeId", id), ...optional(x, "hostId", id),
         ...optional(x, "kind", scope.kind), ...optional(x, "origin", scope.origin), ...optional(x, "project", scope.project),
         ...optional(x, "projectHash", isSha256Hex), ...optional(x, "tabId", isMacBrowserUuid), ...optional(x, "targetHash", isSha256Hex),
-        ...optional(x, "reviewModelId", isModelId), ...optional(x, "elapsedMs", platformInteger),
+        ...optional(x, "route", choice("node", "current", "selected")),
+        ...optional(x, "reviewModelId", x.route === "node" ? isBotReviewReference : isModelId), ...optional(x, "elapsedMs", platformInteger),
         ...optional(x, "suggestion", choice("allow", "manual")),
     }))
+        return false;
+    if (x.route && x.mode !== "smart")
         return false;
     if (x.source === "human")
         return true;

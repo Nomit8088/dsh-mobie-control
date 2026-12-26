@@ -117,6 +117,7 @@ import {
   base64Decode,
   b64urlEncode,
   isBotChatImageMimeType,
+  isBotChatModelId,
   isBotCoordTopicId,
   isOwnedBotThreadId,
   isBotMemoryChangeEvents,
@@ -242,7 +243,7 @@ import {
 import { BOT_RECONNECT_DELAYS_MS, BOT_STABLE_CONNECTION_MS, botCloseReason, botDialError,
   emitBotConnectionEvent, observeBotDial, type BotConnectionEvent } from "./bot-reconnect.ts";
 export type { BotConnectionEvent } from "./bot-reconnect.ts";
-import { readAutoReview, readReviewTrust, reviewTurn, sameReviewScope, writeAutoReview,
+import { readAutoReview, readReviewTrust, reviewRejection, reviewTurn, sameReviewScope, writeAutoReview,
   type AutoReviewChange, type AutoReviewState } from "./bot-auto-review.ts";
 import { BotTaskDispatch, knownTaskVersion } from "./bot-task-dispatch.ts";
 import {
@@ -1405,6 +1406,8 @@ export class BotStore {
     const old = this.snapshot.active;
     if (next.active?.autoReview && (!old || !this.foreground || next.active.offlineReadOnly || next.active.revokedReason
       || next.active.connectionState !== "connected" || next.active.context !== old.context || next.active.activeThreadId !== old.activeThreadId
+      || next.active.selectedModel !== old.selectedModel || (next.active.modelCatalog !== old.modelCatalog
+        && (next.active.modelCatalog.length !== old.modelCatalog.length || next.active.modelCatalog.some((model, i) => model !== old.modelCatalog[i])))
       || next.active.computer?.botEnabled === false || reviewTurn(next.active) !== reviewTurn(old))) {
       next = { ...next, active: { ...next.active, autoReview: undefined } };
     }
@@ -4507,7 +4510,7 @@ export class BotStore {
     const conn = this.connection;
     if (!active || !conn || !this.isCurrentAuthorizedConnection(conn)
       || active.loadingModelOptions || active.modelOptionsError !== null || active.savingModel) return false;
-    if (active.modelCatalog.length > 0 && !active.modelCatalog.includes(model)) {
+    if (!isBotChatModelId(model) || (active.modelCatalog.length > 0 && !active.modelCatalog.includes(model))) {
       this.updateActive(a => ({ ...a, lastError: "所选模型不在该 Bot 的允许白名单内" }));
       return false;
     }
@@ -4528,6 +4531,7 @@ export class BotStore {
       })) as { model?: string; reasoningEffort?: unknown };
       if (!this.isCurrentAuthorizedConnection(conn)) return false;
       const applied = typeof res?.model === "string" && res.model !== "" ? res.model : model;
+      if (!isBotChatModelId(applied)) throw new BotError("protocol/bad-frame", "无效的对话模型");
       this.updateActive(a => ({
         ...a,
         selectedModel: applied,
@@ -8069,9 +8073,22 @@ export class BotStore {
       // A change notification can precede the reply to our own read or grant.
       if (original !== this.reviewTrustRequest) void this.refreshReviewTrust();
       return true;
-    } catch {
-      if (valid()) this.updateActive(a => ({ ...a, autoReview: { phase: "error", message: edit
-        ? "更改结果待核实，请重新读取审批设置。" : "未能读取审批设置，请重试。" } }));
+    } catch (error) {
+      if (!valid()) return false;
+      const rejection = edit && reviewRejection(error, edit.change);
+      if (rejection) {
+        // Only an explicit rejection permits an automatic read. Never replay the user's write.
+        const fresh = await readAutoReview(conn, active, threadId, turnId).catch(() => undefined);
+        if (!valid()) return false;
+        if (fresh) {
+          this.updateActive(a => ({ ...a, autoReview: { ...fresh, notice: `${rejection}已重新读取，请核对后再选择。` } }));
+          if (original !== this.reviewTrustRequest) void this.refreshReviewTrust();
+          return false;
+        }
+      }
+      const message = rejection ? `${rejection}请重新读取审批设置。` : edit
+        ? "更改结果待核实，请重新读取审批设置。" : "未能读取审批设置，请重试。";
+      this.updateActive(a => ({ ...a, autoReview: { phase: "error", message } }));
       return false;
     }
   }

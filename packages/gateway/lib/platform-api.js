@@ -5,7 +5,7 @@ import { CAP_ENVIRONMENT_SETUP_V1, ENVIRONMENT_SETUP_HEADER, ENVIRONMENT_SETUP_P
 import { PlatformEnvironmentSetup } from "./platform-environment-setup.js";
 import { randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { APP_EVENTS_CAPABILITY, APP_EVENTS_CAPABILITY_HEADER, PRIVATE_APPROVAL_HEADER, APP_EVENT_STREAM_PATH, BOT_CONTROL_MAX_WAIT_MS, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER, BOT_TAILNET_HEADER, BOT_TAILNET_VERSION, PLATFORM_BOT_NODE_OBSERVATION_PATH, PLATFORM_BRIDGE_OBSERVATION_PATH, PLATFORM_APP_BOTS_PATH, PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH, PLATFORM_APP_BOT_PUSH_RESOLVE_PATH, PLATFORM_APP_BOT_PUSH_STATUS_PATH, PLATFORM_APP_BOT_GROUP_PUSH_PREFERENCES_PATH, PLATFORM_APP_BOT_GROUP_PUSH_STATUS_PATH, PLATFORM_BOT_CONNECT_PATH, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH, PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_GROUP_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_NODE_USAGE_PATH, PLATFORM_TRUST_KEYS_PATH, PLATFORM_APP_PERSONAL_BOTS_PATH, PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, PLATFORM_APP_BOT_GROUPS_PATH, PLATFORM_BOT_GROUP_CONNECT_PATH, parseBotSharedGroupConnectRequest, PLATFORM_APP_BOT_DSH_HOSTS_PATH, PLATFORM_APP_BOT_DSH_GRANTS_PATH, PLATFORM_BOT_NODE_DSH_LEASES_PATH, PLATFORM_BOT_NODE_DSH_CONFIG_LEASES_PATH, parseBotDshConfigLeaseRequest, PLATFORM_APP_BOT_SPACES_LIST_PATH, PLATFORM_APP_BOT_SPACES_POLICY_PATH, PLATFORM_SPACES_POLICY_PATH, parsePlatformBotSpaceListRequest, parsePlatformBotSpacePolicyRequest, PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH, PLATFORM_BOT_NODE_TASK_LEASES_PATH, isBotTaskCapabilities, parseBotTaskEndpoint, parseBotTaskDirectoryRequest, parseBotTaskLeaseRequest, parseBotDshEndpoint, parseBotDshGrantRequest, parseBotDshLeaseRequest, parseBotPersonalMutation, parseBotPersonalNodeSyncRequest, botCanonicalJson, isBotNodeId, isPlatformBase64url, parseBotConnectRequest, parseBotNodeChallengeRequest, parseBotNodeControlPollRequest, parseBotNodeHttpSignedProof, parseBotPushEventRequest, parseBotPushPreferencesRequest, parseBotPushResolveRequest, parseBotPushStatusRequest, parseBotGroupPushEventRequest, parseBotGroupPushPreferencesRequest, parseBotGroupPushStatusRequest, parseBotTaskPushCapabilitiesRequest, parsePlatformSessionInventoryReport, parsePlatformSigned, parsePlatformTimeRequest, parseOverlayEnrollRequest, parseOverlayNodeRequest, parsePlatformAppVersionReport, parseSessionShareAuthorizationRequest, platformCanonicalJson, platformShareTargetBytes, PLATFORM_OVERLAY_ENROLL_PATH as enrollPath, PLATFORM_OVERLAY_NODES_PATH as nodePath, PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_BRIDGE_SESSION_REPORTS_PATH, PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_BUSINESS_CONNECT_PATH, PLATFORM_INSTANCE_PRESENCE_HEADER, PLATFORM_INSTANCE_PRESENCE_VERSION, PLATFORM_APP_PROFILE_PATH, PLATFORM_APP_PROFILE_NAME_PATH, PLATFORM_APP_PROFILE_PASSWORD_PATH, PLATFORM_APP_PROFILE_AVATAR_PATH, PLATFORM_APP_ACCOUNT_AVATAR_PATH, PLATFORM_SHARE_AUTHORIZATIONS_PATH, PLATFORM_SHARE_RECEIPT_LIFETIME_MS, PLATFORM_NAS_REPORT_PATH, PLATFORM_NAS_AUTHORIZE_PATH, parseNasAuthorization, parseNasReport, PLATFORM_APP_PUSH_CHANNEL_PATH, PLATFORM_APP_PUSH_PREFERENCES_PATH, PLATFORM_APP_PUSH_RESOLVE_PATH, PLATFORM_APP_PUSH_STATUS_PATH, PLATFORM_APP_PUSH_WEBHOOKS_PATH, PLATFORM_APP_PUSH_WEBHOOK_DELETE_PATH, PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH, PLATFORM_APP_PUSH_WEBHOOK_TEST_PATH, PLATFORM_BRIDGE_PUSH_EVENTS_PATH, PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH, PLATFORM_PUSH_CAPABILITIES_PATH, PLATFORM_PUSH_CAPABILITIES_VERSION, PLATFORM_PUSH_CAPABILITIES_VERSION_HEADER, parsePushChannelRequest, parsePushPreferencesRequest, parsePushResolveRequest, parsePushStatusRequest, parsePushEventRequest, parsePushRecipientsRequest, parseWebhookDeleteRequest, parseWebhookSaveRequest, parseWebhookTestRequest, CAP_RESOURCES_V1, CAP_SKILL_LIBRARY_V1, SKILL_LIBRARY_HEADER, parseSkillRequest, skillMethodForPath, } from '@dsh-mobile/protocol';
+import { APP_EVENTS_CAPABILITY, APP_EVENTS_CAPABILITY_HEADER, PRIVATE_APPROVAL_HEADER, APP_EVENT_STREAM_PATH, BOT_CONTROL_MAX_WAIT_MS, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER, BOT_TAILNET_HEADER, BOT_TAILNET_VERSION, PLATFORM_BOT_NODE_OBSERVATION_PATH, PLATFORM_BOT_NODE_REVIEW_STATUS_PATH, PLATFORM_BRIDGE_OBSERVATION_PATH, PLATFORM_APP_BOTS_PATH, PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH, PLATFORM_APP_BOT_PUSH_RESOLVE_PATH, PLATFORM_APP_BOT_PUSH_STATUS_PATH, PLATFORM_APP_BOT_GROUP_PUSH_PREFERENCES_PATH, PLATFORM_APP_BOT_GROUP_PUSH_STATUS_PATH, PLATFORM_BOT_CONNECT_PATH, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH, PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_GROUP_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_NODE_USAGE_PATH, PLATFORM_TRUST_KEYS_PATH, PLATFORM_APP_PERSONAL_BOTS_PATH, PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, PLATFORM_APP_BOT_GROUPS_PATH, PLATFORM_BOT_GROUP_CONNECT_PATH, parseBotSharedGroupConnectRequest, PLATFORM_APP_BOT_DSH_HOSTS_PATH, PLATFORM_APP_BOT_DSH_GRANTS_PATH, PLATFORM_BOT_NODE_DSH_LEASES_PATH, PLATFORM_BOT_NODE_DSH_CONFIG_LEASES_PATH, parseBotDshConfigLeaseRequest, PLATFORM_APP_BOT_SPACES_LIST_PATH, PLATFORM_APP_BOT_SPACES_POLICY_PATH, PLATFORM_SPACES_POLICY_PATH, parsePlatformBotSpaceListRequest, parsePlatformBotSpacePolicyRequest, PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH, PLATFORM_BOT_NODE_TASK_LEASES_PATH, isBotTaskCapabilities, parseBotTaskEndpoint, parseBotTaskDirectoryRequest, parseBotTaskLeaseRequest, parseBotDshEndpoint, parseBotDshGrantRequest, parseBotDshLeaseRequest, parseBotPersonalMutation, parseBotPersonalNodeSyncRequest, botCanonicalJson, isBotNodeId, isPlatformBase64url, parseBotConnectRequest, parseBotNodeChallengeRequest, parseBotNodeControlPollRequest, parseBotNodeHttpSignedProof, parseBotPushEventRequest, parseBotPushPreferencesRequest, parseBotPushResolveRequest, parseBotPushStatusRequest, parseBotGroupPushEventRequest, parseBotGroupPushPreferencesRequest, parseBotGroupPushStatusRequest, parseBotTaskPushCapabilitiesRequest, parsePlatformSessionInventoryReport, parsePlatformSigned, parsePlatformTimeRequest, parseOverlayEnrollRequest, parseOverlayNodeRequest, parsePlatformAppVersionReport, parseSessionShareAuthorizationRequest, platformCanonicalJson, platformShareTargetBytes, PLATFORM_OVERLAY_ENROLL_PATH as enrollPath, PLATFORM_OVERLAY_NODES_PATH as nodePath, PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_BRIDGE_SESSION_REPORTS_PATH, PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_BUSINESS_CONNECT_PATH, PLATFORM_INSTANCE_PRESENCE_HEADER, PLATFORM_INSTANCE_PRESENCE_VERSION, PLATFORM_APP_PROFILE_PATH, PLATFORM_APP_PROFILE_NAME_PATH, PLATFORM_APP_PROFILE_PASSWORD_PATH, PLATFORM_APP_PROFILE_AVATAR_PATH, PLATFORM_APP_ACCOUNT_AVATAR_PATH, PLATFORM_SHARE_AUTHORIZATIONS_PATH, PLATFORM_SHARE_RECEIPT_LIFETIME_MS, PLATFORM_NAS_REPORT_PATH, PLATFORM_NAS_AUTHORIZE_PATH, parseNasAuthorization, parseNasReport, PLATFORM_APP_PUSH_CHANNEL_PATH, PLATFORM_APP_PUSH_PREFERENCES_PATH, PLATFORM_APP_PUSH_RESOLVE_PATH, PLATFORM_APP_PUSH_STATUS_PATH, PLATFORM_APP_PUSH_WEBHOOKS_PATH, PLATFORM_APP_PUSH_WEBHOOK_DELETE_PATH, PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH, PLATFORM_APP_PUSH_WEBHOOK_TEST_PATH, PLATFORM_BRIDGE_PUSH_EVENTS_PATH, PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH, PLATFORM_PUSH_CAPABILITIES_PATH, PLATFORM_PUSH_CAPABILITIES_VERSION, PLATFORM_PUSH_CAPABILITIES_VERSION_HEADER, parsePushChannelRequest, parsePushPreferencesRequest, parsePushResolveRequest, parsePushStatusRequest, parsePushEventRequest, parsePushRecipientsRequest, parseWebhookDeleteRequest, parseWebhookSaveRequest, parseWebhookTestRequest, CAP_RESOURCES_V1, CAP_SKILL_LIBRARY_V1, SKILL_LIBRARY_HEADER, parseSkillRequest, skillMethodForPath, } from '@dsh-mobile/protocol';
 /** Unauthenticated trust health for external monitors. */
 export const PLATFORM_TRUST_HEALTH_PATH = '/healthz/trust';
 import { PlatformOverlay, overlayView } from "./platform-overlay.js";
@@ -176,6 +176,7 @@ const botNodeRoutes = {
     '/api/v1/bot-nodes/resources/skills/inventory': ['bot-node-control', 'POST'],
     [PLATFORM_BOT_NODE_REGISTER_PATH]: ['bot-node-register', 'POST'],
     [PLATFORM_BOT_NODE_REPORT_PATH]: ['bot-node-control', 'POST'],
+    [PLATFORM_BOT_NODE_REVIEW_STATUS_PATH]: ['bot-node-control', 'POST'],
     [PLATFORM_BOT_NODE_OBSERVATION_PATH]: ['bot-node-control', 'POST'],
     [PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH]: ['bot-node-control', 'POST'],
     [PLATFORM_BOT_NODE_TASK_LEASES_PATH]: ['bot-node-control', 'POST'],
@@ -1345,6 +1346,7 @@ export class PlatformApi {
     botNodeIdentity(path, nodeId, publicKey) {
         requirePlatform(isBotNodeId(nodeId));
         const pinned = (path === PLATFORM_BOT_NODE_REPORT_PATH || path === PLATFORM_BOT_NODE_USAGE_PATH || path === PLATFORM_BOT_NODE_OBSERVATION_PATH
+            || path === PLATFORM_BOT_NODE_REVIEW_STATUS_PATH
             || path === PLATFORM_BOT_NODE_PUSH_EVENTS_PATH || path === PLATFORM_BOT_NODE_GROUP_PUSH_EVENTS_PATH
             || path === PLATFORM_BOT_NODE_DSH_LEASES_PATH || path === PLATFORM_BOT_NODE_DSH_CONFIG_LEASES_PATH
             || path === PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH || path === PLATFORM_BOT_NODE_TASK_LEASES_PATH
@@ -1358,7 +1360,7 @@ export class PlatformApi {
         requirePlatform(pinned && publicKey === null, 'auth/invalid');
         return { nodeId, ...pinned };
     }
-    async pollBotNode(req, res, nodeId, afterCursor, reconcileOperationIds, waitMs) {
+    async pollBotNode(req, res, nodeId, keyFingerprint, afterCursor, reconcileOperationIds, waitMs) {
         requirePlatform(this.botPolling.size < 128 && !this.botPolling.has(nodeId), 'rate/limited');
         this.botPolling.add(nodeId);
         const ac = new AbortController();
@@ -1369,7 +1371,7 @@ export class PlatformApi {
         try {
             while (!res.destroyed && !req.socket.destroyed) {
                 const { response, now } = this.store.transaction(now => {
-                    requirePlatform(this.bots.nodeKey(nodeId), 'auth/invalid');
+                    requirePlatform(this.bots.nodeKey(nodeId)?.keyFingerprint === keyFingerprint, 'auth/invalid');
                     return { response: this.bots.poll(nodeId, afterCursor, reconcileOperationIds, now), now };
                 });
                 this.bots.noteNodeContact(nodeId, now);
@@ -1460,10 +1462,15 @@ export class PlatformApi {
                 jsonResponse(res, 200, { reportedAt: now });
                 return;
             }
+            case PLATFORM_BOT_NODE_REVIEW_STATUS_PATH: {
+                const result = consume(now => this.bots.reportReviewStatus(identity().nodeId, body, now, proof.payload.challenge.issuedAt));
+                jsonResponse(res, 200, result);
+                return;
+            }
             case PLATFORM_BOT_NODE_REPORT_PATH: {
                 const { nodeId, now, result } = consume(now => {
                     const nodeId = identity().nodeId;
-                    return { nodeId, now, result: this.bots.reportCatalog(nodeId, body, now) };
+                    return { nodeId, now, result: this.bots.reportCatalog(nodeId, body, now, proof.payload.challenge.issuedAt) };
                 });
                 this.bots.noteNodeContact(nodeId, now);
                 jsonResponse(res, 200, result);
@@ -1530,9 +1537,9 @@ export class PlatformApi {
             case PLATFORM_BOT_NODE_CONTROL_PATH: {
                 const pollInput = parseBotNodeControlPollRequest(body);
                 requirePlatform(pollInput);
-                const { nodeId, now } = consume(now => ({ nodeId: identity().nodeId, now }));
+                const { nodeId, keyFingerprint, now } = consume(now => ({ ...identity(), now }));
                 this.bots.noteNodeContact(nodeId, now);
-                const result = await this.pollBotNode(req, res, nodeId, pollInput.afterCursor, pollInput.reconcileOperationIds, pollInput.waitMs);
+                const result = await this.pollBotNode(req, res, nodeId, keyFingerprint, pollInput.afterCursor, pollInput.reconcileOperationIds, pollInput.waitMs);
                 if (!res.destroyed)
                     jsonResponse(res, 200, result);
                 return;

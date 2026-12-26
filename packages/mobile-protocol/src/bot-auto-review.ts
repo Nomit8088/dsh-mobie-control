@@ -1,14 +1,19 @@
-import { isModelId, isSha256Hex } from "./bot-fields.ts";
+import { isBotReviewReference, isModelId, isSha256Hex } from "./bot-fields.ts";
 import { platformParseData } from "./platform-data.ts";
 import { isPublicPlatformOrigin, platformExact, platformInteger } from "./platform.ts";
 
 export const BOT_CAP_AUTO_REVIEW = "bot/v1/auto-review";
+export const BOT_CAP_REVIEW_ROUTING = "bot/v1/review-routing";
+export type BotReviewRoute = "node" | "current" | "selected";
+export const BOT_LOCAL_REVIEW_STATES = ["ready", "disabled", "unauthorized", "unavailable", "unknown"] as const;
+export type BotLocalReviewState = typeof BOT_LOCAL_REVIEW_STATES[number];
 export type BotReviewStage = "shadow" | "enforce";
 
 /** Only persistent preferences. Turn trust is granted against a live scope, never a default. */
 export interface BotAutoReviewSettings {
   readonly mode: "manual" | "smart";
-  /** Omitted follows the Bot's current authorized model. */
+  /** Legacy smart settings without a route use the specified model or the current one. */
+  readonly route?: BotReviewRoute;
   readonly reviewModelId?: string;
 }
 
@@ -56,6 +61,7 @@ export interface BotPrivateReview extends Partial<Omit<BotReviewTrust, "active" 
   readonly mode: BotAutoReviewSettings["mode"] | "trust";
   readonly stage?: BotReviewStage;
   readonly reason: BotReviewReason;
+  readonly route?: BotReviewRoute;
   readonly reviewModelId?: string;
   readonly elapsedMs?: number;
   readonly suggestion?: "allow" | "manual";
@@ -77,7 +83,12 @@ const scope = {
 };
 
 export function isBotAutoReviewSettings(x: unknown): x is BotAutoReviewSettings {
-  return record(x) && platformExact(x, { mode: choice("manual", "smart"), ...optional(x, "reviewModelId", isModelId) });
+  if (!record(x)) return false;
+  if (!Object.hasOwn(x, "route")) return platformExact(x, {
+    mode: choice("manual", "smart"), ...optional(x, "reviewModelId", isModelId),
+  });
+  return platformExact(x, { mode: choice("smart"), route: choice("node", "current", "selected"),
+    ...(x.route === "selected" ? { reviewModelId: isModelId } : {}) });
 }
 
 export function isMacBrowserReviewTarget(input: unknown): boolean {
@@ -110,9 +121,11 @@ export function isBotPrivateReview(x: unknown): x is BotPrivateReview {
     ...optional(x, "stage", choice("shadow", "enforce")), ...optional(x, "scopeId", id), ...optional(x, "hostId", id),
     ...optional(x, "kind", scope.kind), ...optional(x, "origin", scope.origin), ...optional(x, "project", scope.project),
     ...optional(x, "projectHash", isSha256Hex), ...optional(x, "tabId", isMacBrowserUuid), ...optional(x, "targetHash", isSha256Hex),
-    ...optional(x, "reviewModelId", isModelId), ...optional(x, "elapsedMs", platformInteger),
+    ...optional(x, "route", choice("node", "current", "selected")),
+    ...optional(x, "reviewModelId", x.route === "node" ? isBotReviewReference : isModelId), ...optional(x, "elapsedMs", platformInteger),
     ...optional(x, "suggestion", choice("allow", "manual")),
   })) return false;
+  if (x.route && x.mode !== "smart") return false;
   if (x.source === "human") return true;
   if (x.stage === "shadow" || x.reason !== "low_risk" || !x.kind || x.suggestion === "manual") return false;
   if (x.source === "trust") return x.mode === "trust" && !!x.scopeId;

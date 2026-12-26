@@ -27,6 +27,8 @@ import {
   isBotPersonaPreset,
   isBotTurnSources,
   isBotAutoReviewSettings,
+  isBotChatModelId,
+  botCanonicalJson,
   parseBotComputerSettings,
   parseBotComputerSettingsSetArgs,
   parseBotDshDispatches,
@@ -415,7 +417,9 @@ function storedReviewPreference(raw: unknown): BotComputerSettings["autoReview"]
   if (typeof raw !== "string") return;
   try {
     const value: unknown = JSON.parse(raw);
-    if (isBotAutoReviewSettings(value)) return value;
+    // The ledger writes JSON.stringify. Requiring a round trip prevents a duplicate
+    // mode or route from silently overriding manual confirmation or node routing.
+    if (isBotAutoReviewSettings(value) && JSON.stringify(value) === raw.replace(/[ \r\n\t]/g, "")) return value;
   } catch { /* Treat unreadable preferences as manual. */ }
 }
 
@@ -1431,6 +1435,13 @@ export class BotLedger {
       ) {
         throw new BotError("permission/denied", "policy revision rollback rejected");
       }
+      const prior = this.getSignedPolicy()?.payload;
+      const oldReview = prior?.localReview, newReview = payload.localReview;
+      if (prior?.nodeEpoch === payload.nodeEpoch && oldReview && newReview && !options.allowRevisionReset
+        && (newReview.revision < oldReview.revision || (newReview.revision === oldReview.revision
+          && botCanonicalJson(newReview) !== botCanonicalJson(oldReview)))) {
+        throw new BotError("permission/denied", "inconsistent local review revision");
+      }
 
       if (options.controlCursor !== undefined) {
         this.#db
@@ -1490,11 +1501,17 @@ export class BotLedger {
       const reviewers = this.#db.prepare(`SELECT bot_id, account_id, auto_review_json FROM bot_computer_settings
         WHERE auto_review_json IS NOT NULL`).all();
       const policies = new Map(payload.accountPolicies.map(policy => [policy.accountId, policy]));
+      // A missed revision can contain removal followed by re-grant while the node was offline.
+      const continuous = oldReview && newReview && prior?.nodeEpoch === payload.nodeEpoch
+        && newReview.revision <= oldReview.revision + 1;
+      const localAccounts = new Set(continuous ? newReview.accountIds : []);
       for (const { bot_id, account_id, auto_review_json } of reviewers) {
         const bot = String(bot_id), account = String(account_id);
         const policy = policies.get(account);
-        const reviewer = storedReviewPreference(auto_review_json)?.reviewModelId;
-        if (policy?.status !== "enabled" || !policy.permissions.computer || (reviewer && !policy.allowedModels.includes(reviewer))) {
+        const preference = storedReviewPreference(auto_review_json);
+        const reviewer = preference?.reviewModelId;
+        if (policy?.status !== "enabled" || !policy.permissions.computer || (reviewer && !policy.allowedModels.includes(reviewer))
+          || (preference?.route === "node" && !localAccounts.has(account))) {
           this.clearBrowserReview(bot, account, now);
         }
       }
@@ -1990,7 +2007,7 @@ export class BotLedger {
     now = Date.now(),
     reasoningEffort?: BotReasoningEffort,
   ): string {
-    if (!allowedModels.includes(model)) {
+    if (!isBotChatModelId(model) || !allowedModels.includes(model)) {
       throw new BotError("turn/model-not-allowed", `model "${model}" is not allowed for bot ${botId}`);
     }
     if (reasoningEffort !== undefined && !(BOT_REASONING_EFFORTS as readonly string[]).includes(reasoningEffort)) {
@@ -2019,7 +2036,7 @@ export class BotLedger {
     const row = this.#db
       .prepare("SELECT model, reasoning_effort AS reasoningEffort FROM user_model_prefs WHERE bot_id = ? AND account_id = ?")
       .get(botId, accountId) as { model: string; reasoningEffort: string | null } | undefined;
-    if (!row) return null;
+    if (!row || !isBotChatModelId(row.model)) return null;
     if (allowedModels && !allowedModels.includes(row.model)) return null;
     const effort = row.reasoningEffort !== null && (BOT_REASONING_EFFORTS as readonly string[]).includes(row.reasoningEffort)
       ? row.reasoningEffort as BotReasoningEffort : null;
@@ -2030,7 +2047,7 @@ export class BotLedger {
     const row = this.#db
       .prepare("SELECT model FROM user_model_prefs WHERE bot_id = ? AND account_id = ?")
       .get(botId, accountId) as { model: string } | undefined;
-    if (!row) return null;
+    if (!row || !isBotChatModelId(row.model)) return null;
     if (allowedModels && !allowedModels.includes(row.model)) return null;
     return row.model;
   }

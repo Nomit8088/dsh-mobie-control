@@ -15,7 +15,7 @@ import { TaskCommands } from "./task-command.js";
 import { TaskJournal, taskHash } from "@dsh-mobile/protocol/task-journal";
 import { randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { BOT_DEFAULT_LIMITS, BOT_REASONING_EFFORTS, BotError, DEFAULT_BOT_ACCOUNT_QUOTAS, checkBotPersonalLegacyInstructions, isBotConnectorHints, isBotMemoryChangeEvents, isBotThreadSuggestion, isBotPersonaPreset, isBotTurnSources, isBotAutoReviewSettings, parseBotComputerSettings, parseBotComputerSettingsSetArgs, parseBotDshDispatches, parseBotLoginRevocation, parseBotPersonalSettings, parseBotPersonalSettingsSetArgs, parseBotSigned, parseTrustState, trustEffectiveKeyset, } from "@dsh-mobile/protocol";
+import { BOT_DEFAULT_LIMITS, BOT_REASONING_EFFORTS, BotError, DEFAULT_BOT_ACCOUNT_QUOTAS, checkBotPersonalLegacyInstructions, isBotConnectorHints, isBotMemoryChangeEvents, isBotThreadSuggestion, isBotPersonaPreset, isBotTurnSources, isBotAutoReviewSettings, isBotChatModelId, botCanonicalJson, parseBotComputerSettings, parseBotComputerSettingsSetArgs, parseBotDshDispatches, parseBotLoginRevocation, parseBotPersonalSettings, parseBotPersonalSettingsSetArgs, parseBotSigned, parseTrustState, trustEffectiveKeyset, } from "@dsh-mobile/protocol";
 import { BotGoogleStore } from "./google-store.js";
 import { BotCliStore } from "./cli-store.js";
 import { BotMcpStore } from "./mcp-store.js";
@@ -214,7 +214,9 @@ function storedReviewPreference(raw) {
         return;
     try {
         const value = JSON.parse(raw);
-        if (isBotAutoReviewSettings(value))
+        // The ledger writes JSON.stringify. Requiring a round trip prevents a duplicate
+        // mode or route from silently overriding manual confirmation or node routing.
+        if (isBotAutoReviewSettings(value) && JSON.stringify(value) === raw.replace(/[ \r\n\t]/g, ""))
             return value;
     }
     catch { /* Treat unreadable preferences as manual. */ }
@@ -1140,6 +1142,13 @@ export class BotLedger {
                 payload.policyRevision < prev.policy_revision) {
                 throw new BotError("permission/denied", "policy revision rollback rejected");
             }
+            const prior = this.getSignedPolicy()?.payload;
+            const oldReview = prior?.localReview, newReview = payload.localReview;
+            if (prior?.nodeEpoch === payload.nodeEpoch && oldReview && newReview && !options.allowRevisionReset
+                && (newReview.revision < oldReview.revision || (newReview.revision === oldReview.revision
+                    && botCanonicalJson(newReview) !== botCanonicalJson(oldReview)))) {
+                throw new BotError("permission/denied", "inconsistent local review revision");
+            }
             if (options.controlCursor !== undefined) {
                 this.#db
                     .prepare(`
@@ -1196,11 +1205,17 @@ export class BotLedger {
             const reviewers = this.#db.prepare(`SELECT bot_id, account_id, auto_review_json FROM bot_computer_settings
         WHERE auto_review_json IS NOT NULL`).all();
             const policies = new Map(payload.accountPolicies.map(policy => [policy.accountId, policy]));
+            // A missed revision can contain removal followed by re-grant while the node was offline.
+            const continuous = oldReview && newReview && prior?.nodeEpoch === payload.nodeEpoch
+                && newReview.revision <= oldReview.revision + 1;
+            const localAccounts = new Set(continuous ? newReview.accountIds : []);
             for (const { bot_id, account_id, auto_review_json } of reviewers) {
                 const bot = String(bot_id), account = String(account_id);
                 const policy = policies.get(account);
-                const reviewer = storedReviewPreference(auto_review_json)?.reviewModelId;
-                if (policy?.status !== "enabled" || !policy.permissions.computer || (reviewer && !policy.allowedModels.includes(reviewer))) {
+                const preference = storedReviewPreference(auto_review_json);
+                const reviewer = preference?.reviewModelId;
+                if (policy?.status !== "enabled" || !policy.permissions.computer || (reviewer && !policy.allowedModels.includes(reviewer))
+                    || (preference?.route === "node" && !localAccounts.has(account))) {
                     this.clearBrowserReview(bot, account, now);
                 }
             }
@@ -1579,7 +1594,7 @@ export class BotLedger {
     // User model preferences (strict allowedModels whitelist)
     // -------------------------------------------------------------------------
     setUserModel(botId, accountId, model, allowedModels, now = Date.now(), reasoningEffort) {
-        if (!allowedModels.includes(model)) {
+        if (!isBotChatModelId(model) || !allowedModels.includes(model)) {
             throw new BotError("turn/model-not-allowed", `model "${model}" is not allowed for bot ${botId}`);
         }
         if (reasoningEffort !== undefined && !BOT_REASONING_EFFORTS.includes(reasoningEffort)) {
@@ -1603,7 +1618,7 @@ export class BotLedger {
         const row = this.#db
             .prepare("SELECT model, reasoning_effort AS reasoningEffort FROM user_model_prefs WHERE bot_id = ? AND account_id = ?")
             .get(botId, accountId);
-        if (!row)
+        if (!row || !isBotChatModelId(row.model))
             return null;
         if (allowedModels && !allowedModels.includes(row.model))
             return null;
@@ -1615,7 +1630,7 @@ export class BotLedger {
         const row = this.#db
             .prepare("SELECT model FROM user_model_prefs WHERE bot_id = ? AND account_id = ?")
             .get(botId, accountId);
-        if (!row)
+        if (!row || !isBotChatModelId(row.model))
             return null;
         if (allowedModels && !allowedModels.includes(row.model))
             return null;

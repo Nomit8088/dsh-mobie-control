@@ -22,6 +22,18 @@
 | 隔离测试节点已验证 | [演练程序](../../deploy/bot-runtime/upgrade-drill.mjs)在 WSL Ubuntu 22.04、Docker 29.3.1、Compose 5.1.0 和本地 Registry 3 上使用测试密钥和独立网络，实际完成固定摘要升级和受控首启失败回滚。核对两端在线证据、三库完整性、恢复日志和测试文件。测试镜像使用本地 Linux Node 26 及工作区构建产物，测试版本仅用于隔离镜像。 |
 | 目标环境待验 | 按[宿主机代理手册](../../deploy/bot-runtime/README.md#宿主机升级代理)核实私有 GHCR 权限、实际离线公钥分发、首次本地构建迁移、systemd 服务账号权限、生产形全量镜像和业务负载。断联锁定与人工结案已做隔离接口回归，未在生产触发。 |
 
+## 独立本地审核模型
+
+2026-12-26，基于 `36c1ac9e` 的 CET-075 工作树。已接入[节点授权](../gateway/operations.md#独立本地审核)、[三种审核方式](../app/usage.md#在私聊中处理连续审批)和[独立部署](../../deploy/bot-runtime/README.md#独立本地审核模型)。默认关闭本地审核，节点默认仅建议，个人默认每次确认。下列结果来自隔离环境，未发布或部署。
+
+| 验证层次 | 证据和边界 |
+| --- | --- |
+| 协议和权限 | `pnpm test:protocol` 在 Linux 通过。网关[控制面专项](../../packages/gateway/test/cet075-review.test.mjs)覆盖撤权、冲突、重启、兼容和备份。Windows 正式 Chrome 验证[管理台](../../packages/gateway/test/cet075-console.test.mjs)。 |
+| 节点和浏览器 | [真实 Gateway 与 Bot 回环](../../packages/bot-runtime/test/cet075-gateway.test.mjs)验证热加装、移除、签名策略、回执和普通目录不变。[双端专项](../../packages/bot-runtime/test/cet075-integration.test.mjs)验证历史裁剪、撤权和转人工。设置 `CETUS_TEST_REAL_CHROME=1` 后执行 `node --test packages/bot-runtime/test/cet057-chrome.test.mjs`，旧指定和新节点方式各通过 9 次翻页，发布均转人工。使用离线网页、模拟工作模型、模拟审核响应及 Mac 连接。 |
+| 客户端和宿主 | `pnpm typecheck:app`、[App 专项](../../apps/mobile/test/cet075-review.test.mjs)与 `pnpm --filter @dsh-mobile/mobile export:android` 通过。Linux 回环使用模拟引擎和合成制品演练[增量部署](../../deploy/bot-runtime/review.test.mjs)。[持续聊天联测](../../packages/bot-runtime/test/cet075-deployment.test.mjs)在同一签名连接上执行真实安装、换模、停服与卸载，验证服务中断转人工、普通模型目录和历史可用。 |
+| 升级与回退 | 用基线 `36c1ac9e` 的已编译协议和节点、当前网关及临时库，依次执行旧节点登记、升级、关闭并等回执、[导出副本](../../deploy/bot-runtime/review-downgrade.test.mjs)、旧版重新登记和再次升级。旧版获得不带扩展的签名策略，原节点代次和普通偏好保留，已清除的节点偏好未复活。另用旧账本和协议读取新节点真实生成的审批卡，决定、执行结果和审计可查。未替换实际容器。 |
+| 现场待验 | [目标 Mac 验收步骤](../../deploy/bot-runtime/README.md#隔离回归与目标-mac-验收)包括真实引擎、冷启动和预热、资源和风险指标、容器与持续聊天、重启、端口隔离、恢复和回退。另需 Android 真机与专属 Chrome 联验。未据模拟结果选择引擎、模型或驻留参数。 |
+
 ## 私聊浏览器审批与任务信任
 
 2026-12-26，基于 `1c2be6a7` 的 CET-057 工作树已接入[审批偏好与任务信任](protocol.md#浏览器审批与任务信任)。默认每次确认，节点默认只提供建议。测试使用 Node 26.15.1 和 pnpm 11.7.0。

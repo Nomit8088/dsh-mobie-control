@@ -34,6 +34,7 @@
 
 ## 设计规划
 
+- [CET-075 独立本地审核模型与增量部署](开发设计/CET-075%20【Bot】独立本地审核模型与增量部署.md)保留已确认方案与验收清单。当前实现见[宿主加装](../deploy/bot-runtime/README.md#独立本地审核模型)、[节点授权](gateway/operations.md#独立本地审核)、[手机设置](app/usage.md#在私聊中处理连续审批)与[验证范围](shared/feature-matrix.md#独立本地审核模型)。
 - Cetus Bot 专属会话体验升级（CET-054、056、060、055）见[私聊记录与审批](shared/protocol.md#私聊记录与审批)、[快捷操作](shared/protocol.md#私聊快捷操作)和[派发前配置](gateway/operations.md#派发前配置与旧版兼容)。
 - 多端消息通知与实时送达（CET-19 / CET-20）见[平台推送协议](shared/platform.md#独立推送)、[网关运维](gateway/operations.md#独立推送)和 [App 使用说明](app/usage.md)。
 - [Gateway 升级中心管理 App、Bridge 与 Bot Runtime](开发设计/Gateway升级中心管理App-Bridge-BotRuntime.md)记录升级编排、双因子离线签名信任、宿主机独立升级代理、状态机、Gateway 存储治理及 P1～P3 分期实施计划（Gateway 自身不纳入自动升级）。

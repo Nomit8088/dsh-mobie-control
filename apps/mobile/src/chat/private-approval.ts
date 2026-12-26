@@ -15,13 +15,18 @@ const reviewReasons = {
   sensitive: "涉及敏感操作", out_of_scope: "超出本次授权范围", insufficient_evidence: "缺少可核实的现场信息", revoked: "授权已撤销",
 };
 
+export const reviewRouteLabels = {
+  node: "跟随节点默认（本地独立审核）", current: "复用当前 Bot 模型", selected: "指定已授权模型",
+};
+
 export function reviewBasis(card: BotPrivateCard) {
   const review = card.review;
   if (!review) return undefined;
-  const source = { ai: "智能审批", trust: "任务授权", rule: "规则审批", human: "人工确认" }[review.source];
+  const source = { ai: "智能审批", trust: "任务授权", rule: "规则审批", human: review.route ? "转人工确认" : "人工确认" }[review.source];
   const shadow = review.stage === "shadow" ? `${review.suggestion === "allow" ? "建议允许" : review.suggestion === "manual" ? "建议人工确认" : "仅评估"}，未自动放行` : "";
   const action = review.kind && { paginate: "翻页", filter: "筛选", query: "查询" }[review.kind];
-  return [source, action, reviewReasons[review.reason], shadow].filter(Boolean).join(" · ");
+  // Legacy receipts contain the actual model, but cannot prove how it was chosen.
+  return [source, review.route && reviewRouteLabels[review.route], action, reviewReasons[review.reason], shadow].filter(Boolean).join(" · ");
 }
 
 export function automaticApproval(card: BotPrivateCard) {
@@ -68,7 +73,8 @@ export function approvalProgress(cards: readonly BotPrivateCard[], steps: readon
   const completed = calls.filter(({ step, cards }) => cards.length ? cards.every(card => card.execution === "succeeded")
     : step?.state === "succeeded").length;
   const auto = cards.filter(automaticApproval).length;
-  const human = cards.filter(card => (card.decision === "approved" && !automaticApproval(card)) || card.decision === "declined").length;
+  // A mixed-version projection can omit the reviewer entirely while retaining the decision.
+  const human = cards.filter(card => (card.decision === "approved" && card.review?.source === "human") || card.decision === "declined").length;
   const running = cards.find(c => c.decision === "approved" && ["running", "waiting", "not_started"].includes(c.execution));
   const uncertain = cards.find(c => c.execution === "unknown" || checking.includes(c.confirmId));
   const problem = uncertain ?? cards.find(c => c.execution === "failed") ?? cards.find(approvalWarning);
@@ -118,6 +124,9 @@ export function sameApproval(card: BotPrivateCard, other: BotPrivateCard | undef
   return !!other && card.confirmId === other.confirmId && card.revision === other.revision && card.turnId === other.turnId
     && card.toolCallId === other.toolCallId && card.argsDigest === other.argsDigest && card.source.threadId === other.source.threadId
     && card.source.spaceId === other.source.spaceId && card.source.contextId === other.source.contextId
+    && card.review?.route === other.review?.route && card.review?.reviewModelId === other.review?.reviewModelId
+    && card.review?.reason === other.review?.reason && card.review?.source === other.review?.source
+    && card.review?.stage === other.review?.stage && card.review?.suggestion === other.review?.suggestion
     && card.review?.hostId === other.review?.hostId && card.review?.tabId === other.review?.tabId
     && card.review?.scopeId === other.review?.scopeId && card.review?.targetHash === other.review?.targetHash
     && card.review?.projectHash === other.review?.projectHash && card.review?.origin === other.review?.origin

@@ -172,6 +172,9 @@ export {
 export * from "./bot-frames.ts";
 export * from "./bot-private.ts";
 export * from "./bot-auto-review.ts";
+export * from "./bot-local-review.ts";
+export { isBotReviewerKey, isBotReviewReference, isModelId as isBotChatModelId } from "./bot-fields.ts";
+export type { BotLocalReviewSettings } from "./bot-contracts.ts";
 export * from "./bot-dispatch-config.ts";
 export * from "./bot-groups.ts";
 export * from "./bot-shared-groups.ts";

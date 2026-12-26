@@ -139,6 +139,10 @@ export class BotModelCatalogManager {
     listModels() {
         return this.#merged;
     }
+    /** Include hidden entries and cached discovery results when checking reviewer independence. */
+    chatModelIds() {
+        return [...this.#staticById.keys(), ...[...this.#discoveredByProvider.values()].flatMap(models => models.map(m => m.id))];
+    }
     getModel(modelId) {
         return this.#byId.get(modelId);
     }

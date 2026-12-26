@@ -1,9 +1,14 @@
 export declare const BOT_CAP_AUTO_REVIEW = "bot/v1/auto-review";
+export declare const BOT_CAP_REVIEW_ROUTING = "bot/v1/review-routing";
+export type BotReviewRoute = "node" | "current" | "selected";
+export declare const BOT_LOCAL_REVIEW_STATES: readonly ["ready", "disabled", "unauthorized", "unavailable", "unknown"];
+export type BotLocalReviewState = typeof BOT_LOCAL_REVIEW_STATES[number];
 export type BotReviewStage = "shadow" | "enforce";
 /** Only persistent preferences. Turn trust is granted against a live scope, never a default. */
 export interface BotAutoReviewSettings {
     readonly mode: "manual" | "smart";
-    /** Omitted follows the Bot's current authorized model. */
+    /** Legacy smart settings without a route use the specified model or the current one. */
+    readonly route?: BotReviewRoute;
     readonly reviewModelId?: string;
 }
 interface BrowserScope {
@@ -42,6 +47,7 @@ export interface BotPrivateReview extends Partial<Omit<BotReviewTrust, "active" 
     readonly mode: BotAutoReviewSettings["mode"] | "trust";
     readonly stage?: BotReviewStage;
     readonly reason: BotReviewReason;
+    readonly route?: BotReviewRoute;
     readonly reviewModelId?: string;
     readonly elapsedMs?: number;
     readonly suggestion?: "allow" | "manual";

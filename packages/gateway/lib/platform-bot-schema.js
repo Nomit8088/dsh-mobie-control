@@ -573,3 +573,37 @@ export const BOT_DSH_CONFIG_POLICY_SCHEMA = `
     PRIMARY KEY (account_id, node_id, host_id)
   ) STRICT;
 `;
+export const BOT_REVIEW_TABLES = [
+    'platform_bot_review_settings', 'platform_bot_review_observations',
+    'platform_bot_review_keys', 'platform_bot_review_sessions',
+];
+export const BOT_REVIEW_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS platform_bot_review_settings (
+    node_id TEXT PRIMARY KEY REFERENCES platform_bot_nodes(node_id),
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    enabled INTEGER NOT NULL CHECK (enabled IN (0,1)),
+    reviewer_key TEXT REFERENCES platform_bot_review_keys(reviewer_key),
+    account_ids_json TEXT NOT NULL CHECK (json_type(account_ids_json)='array'),
+    updated_at INTEGER NOT NULL,
+    CHECK (enabled=0 OR (reviewer_key IS NOT NULL AND json_array_length(account_ids_json)>0))
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS platform_bot_review_observations (
+    node_id TEXT PRIMARY KEY REFERENCES platform_bot_nodes(node_id),
+    node_epoch INTEGER NOT NULL CHECK (node_epoch>0),
+    sampled_at INTEGER NOT NULL CHECK (sampled_at>0),
+    received_at INTEGER NOT NULL CHECK (received_at>0),
+    body_json TEXT NOT NULL CHECK (json_valid(body_json))
+  ) STRICT;
+  -- Keep key identity even across uninstall, without retaining historical samples.
+  CREATE TABLE IF NOT EXISTS platform_bot_review_keys (
+    reviewer_key TEXT PRIMARY KEY, node_id TEXT NOT NULL REFERENCES platform_bot_nodes(node_id),
+    engine TEXT NOT NULL, version TEXT NOT NULL
+  ) STRICT;
+  -- Registration alone never proves support. A health report never renews control.
+  CREATE TABLE IF NOT EXISTS platform_bot_review_sessions (
+    node_id TEXT PRIMARY KEY REFERENCES platform_bot_nodes(node_id),
+    registered_at INTEGER NOT NULL, minimum_revision INTEGER NOT NULL,
+    phase TEXT NOT NULL CHECK (phase IN ('unconfirmed','supported','sampled')),
+    last_control_at INTEGER
+  ) STRICT;
+`;

@@ -118,6 +118,17 @@ Gateway 从旧版本升级到 schema 16 时会在事务中创建账号级 Bot �
 - **单只 Bot 生命周期处置**：表格按 Bot 列出所属节点、创建时间、状态（「正在准备」「可使用」「创建失败」「已停用」「正在删除」「已删除」）、最近操作 ID 与处置入口。管理员可「停用此 Bot」立即收回访问权并挂起在途任务，也可对已停用 Bot 点「重新启用」恢复访问；「禁止新建」只阻止创建新 Bot，现有 Bot 继续可用。
 - 排查创建卡在「正在准备」时，先核对节点在线状态与账号策略是否启用，再查看 `platform_bot_personal_operations` 的 `status`、`ack_hash` 与审计事件 `bot.personal.*`、`bot.account.policy.set`。旧操作与新修订冲突时，节点 ACK 会记录 `revision-conflict`，不要手工改库。
 
+### 独立本地审核
+
+在「Bot 与节点」打开目标节点的「本地审核」。[组件安装](../../deploy/bot-runtime/README.md#独立本地审核模型)、这里的开关、节点执行级别和[用户选择](../app/usage.md#在私聊中处理连续审批)分别控制。默认关闭。执行级别只读，`shadow` 仍须本人确认。管理台没有宿主进程控制权限。
+
+1. 核对节点、引擎、版本与最近探测。点击「测试连通性」等待一次更新的节点报告，最多 30 秒。超时或样本过期显示未知。需升级、离线、未安装、准备中、配置错误、不可用时先处理对应原因。无需推理即可探测。
+2. 选择已就绪的模型和本节点有电脑权限的有效管理员，核对重新开启对现有智能偏好的影响再保存。对比审核修订、应用回执及控制同步，待同步期间不能据保存结果判断已经生效。用量为本进程累计，模型耗时和转人工原因可在[节点审计](../bot/architecture.md)按确认号核查。
+3. 关闭保留模型和名单，不释放宿主内存。撤权会清除相应的节点智能偏好，移除最后一个账号会同时关闭。离线时仍可关闭或缩减授权。节点代次变化重置名单及选择，丢失能力时关闭功能。故障恢复后只处理新请求。
+4. `409 revision/conflict` 或回执丢失先重读，`403 permission/denied` 检查角色和电脑权限，`400 request/invalid` 核对候选与请求，`503 bot/personal-unavailable` 等待新探测。详见[接口](../shared/platform.md#独立本地审核)和[升级与回退](../shared/compatibility.md#独立本地审核的升级与回退)。
+
+v24/v25 增量创建 `platform_bot_review_settings`、`platform_bot_review_observations`、`platform_bot_review_sessions` 和 `platform_bot_review_keys`。沿用整库备份与独立恢复见证，复开核对四表、外键、策略与待投递。变更审计为 `bot.node.review.set`。不要用旧样本判定恢复后的可用性。
+
 ### Bot 可选 Tailnet 入口
 
 默认沿用节点登记的单一地址。已使用工作台内嵌 Tailscale 的手机，可优先通过 Tailnet 连接同一台公网 Bot 节点。纯 Bot 账号只需公网入口。开启前先更新 Gateway 和 App，保留已审核节点的 `public-wss` 注册、原域名和原有授权。无需迁移数据库或修改 Bot Runtime 握手。

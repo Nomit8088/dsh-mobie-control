@@ -21,7 +21,10 @@
 
 `bot/v1/auto-review` 依赖私聊审批、电脑能力和已接受的 `context.autoReview`。`shadow` 仅建议，`enforce` 允许在用户授权范围内执行。未协商时，节点移除响应中的 `autoReview` 和卡片 `review`，拒绝写入新偏好或访问任务信任。Gateway 不代为审批。
 
-- `bot/computer/settings/get` 与 `set` 复用原设置修订。写入 `autoReview` 时必带 `expectedRevision`，`mode` 为 `manual` 或 `smart`。省略整个对象保留原值，提交新对象但省略 `reviewModelId` 表示跟随当前 Bot 模型。`execPolicy` 单独控制本机命令。
+- `bot/computer/settings/get` 与 `set` 复用原设置修订。写入 `autoReview` 时必带 `expectedRevision`，`mode` 为 `manual` 或 `smart`。省略整个对象保留原值，`execPolicy` 单独控制本机命令。收到 `personal/settings-conflict` 时重读原账号和 Bot 的设置，由用户决定是否重提。
+- `bot/v1/review-routing` 还须有 `context.reviewRouting: true` 和已协商的自动审批。仅双方支持时返回只读 `localReviewState`，值为 `ready`、`disabled`、`unauthorized`、`unavailable` 或 `unknown`。手机看不到审核服务、专用目录和授权名单。[节点授权与健康报告](platform.md#独立本地审核)
+- 新连接写智能偏好时明确给出 `route`。`node` 跟随节点默认，`current` 复用本轮工作模型，两者均不带 ID。`selected` 必须带已获授权的普通 `reviewModelId`，新选择与工作模型相同时拒绝，之后工作模型切到相同 ID 时转人工。存量无方式的 `smart` 保留原语义，有 ID 按指定模型，没有则跟随工作模型。审核失败不改选。
+- [混合版本](compatibility.md#独立本地审核的升级与回退)中，旧连接的 `current` 和 `selected` 按原形状返回。隐藏 `node` 偏好并对旧发起端转人工，拒绝旧智能写入覆盖该值，允许改为逐次确认。涉及 `node` 的卡片对旧端移除整个 `review`，保留决定和执行。其他卡片移除新增方式字段。
 - `bot/private/trust` 使用原话题、`schemaVersion: 1`、`turnId` 和 `action`。`get` 读取现场范围，`grant` 和 `revoke` 必带原 `scopeId`。返回的 `trust` 缺失时没有可用范围。授信不代答当前卡，不使用命令的 `grantScope`。失联后先读原回合，不能重发授权。
 - [审批契约](../../packages/mobile-protocol/src/bot-auto-review.ts)区分卡片 `review`、`decision` 与 `execution`。模型的 `suggestion` 仅为建议。`source` 记录决定归属，现场凭证和元素引用不进入审核模型。守护进程在待审结果附带 `evidence`，仅节点执行时可传回 `approvalToken`。旧守护进程没有证据时走原确认流程。
 

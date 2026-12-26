@@ -116,6 +116,7 @@ export interface BotSendTurnInput {
     readonly autoReview?: {
         stage: "shadow" | "enforce";
         disconnected: AbortSignal;
+        routing?: boolean;
     };
     readonly retryRead?: BotPrivateRetryReadArgs;
     readonly scope: BotActorScope;

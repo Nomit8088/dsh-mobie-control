@@ -18,6 +18,7 @@ import { NAS_SCHEMA } from './platform-nas.ts';
 import {
   BOT_DSH_SCHEMA,
   BOT_DSH_CONFIG_POLICY_SCHEMA,
+  BOT_REVIEW_SCHEMA, BOT_REVIEW_TABLES,
   BOT_DSH_TABLES, BOT_TASK_VERSION,
   BOT_GROUP_PUSH_SCHEMA,
   BOT_GROUP_WEBHOOK_SCHEMA,
@@ -144,7 +145,17 @@ function checkSchema(db: DatabaseSync, id: number): 'empty' | 'ready' {
 
 function preflight(path: string, id: number): 'missing' | 'empty' | 'ready' {
   if (!existsSync(path)) return 'missing';
-  return inspectSqlite(path, 'unsupported or foreign platform SQLite schema', db => checkSchema(db, id));
+  return inspectSqlite(path, 'unsupported or foreign platform SQLite schema', db => {
+    const state = checkSchema(db, id);
+    // A pre-review backup has none of these tables. Never silently reset a partial restore.
+    if (id === APPLICATION_ID && BOT_REVIEW_TABLES.some(name => hasTables(db, [name]))) {
+      if (!hasTables(db, BOT_REVIEW_TABLES)) throw new Error('incomplete Bot review schema');
+      for (const table of BOT_REVIEW_TABLES) {
+        if (db.prepare(`PRAGMA foreign_key_check(${table})`).get()) throw new Error('invalid Bot review reference');
+      }
+    }
+    return state;
+  });
 }
 
 export function canonicalPath(path: string): string {
@@ -336,6 +347,7 @@ export class PlatformStore {
       db.exec(BOT_GROUP_WEBHOOK_SCHEMA);
       // CET-055 dispatch-config mandatory policy table is additive on v24 and v25 alike.
       db.exec(BOT_DSH_CONFIG_POLICY_SCHEMA);
+      db.exec(BOT_REVIEW_SCHEMA);
       // CET-058 personal-library host health heartbeat table is additive on v24 and v25 alike.
       db.exec(SKILL_LIBRARY_HEALTH_SCHEMA);
       if (version < VERSION) db.exec(`PRAGMA user_version=${VERSION};`);

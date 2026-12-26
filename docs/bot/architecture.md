@@ -47,6 +47,10 @@
 
 现场浏览器审批按动作核验网站、可辨认的目标和元素引用。选择操作必须能显示具体选项，上传须有文件名，按键须有明确的键名。只有输入长度、脱敏占位符或缺少目标时均不能批准。用户接管后工具跳过原操作时，决定仍为已允许，执行记为未执行，步骤记为已停止。无可靠结果时保留待核实。
 
+[审核器](../../packages/bot-runtime/src/auto-review/index.ts)按[本人偏好](../shared/protocol.md#浏览器审批与任务信任)选定一次审核目标。容器入口把独立配置路径交给[本地客户端](../../packages/bot-runtime/src/local-review/index.ts)，约每 5 秒复查配置，约每 20 秒做认证探测。配置、凭据、模型身份或可用性变化会作废旧绑定。普通聊天继续使用原目录。[授权检查](../../packages/bot-runtime/src/review-access.ts)另验签名策略、代次、账号、同步与修订，提交决定和实际发送前再核实主体、现场和控制权。
+
+单次审核总预算 3 秒、最多输出 64 token，只接受完整的 `allow/low_risk` 或 `manual/uncertain`。超时、无效输出或过载时不重试，不切换模型。用量只并入原回合一次，缺失时记为未知。用 `confirmId` 关联 `capability.computer.browser_review_model`、`capability.computer.browser_review_usage` 和决定记录，版本和计量均按调用时的事实查证。见[部署与隔离](../../deploy/bot-runtime/README.md#独立本地审核模型)。
+
 用户决定和执行许可各消费一次。[GitLab 适配器](../../packages/bot-runtime/src/private-gitlab.ts)写前重读当前身份和目标，快照变化即停止。写后和重启后均按原实例、原连接修订和数字项目号[复核收据](../../packages/bot-runtime/src/gitlab-api.ts)。项目路径、可见性、议题访问等级、议题身份和保密标志均须与批准时相符，还要核对评论编号、作者、类型及全文摘要。评论本身可改变更新时间。证据不足时保留待核实，不搜索相似正文、不补写。
 
 清题或删题先阻断认领，记录清理方式、消息库文件身份及原题和消息的摘要。[引擎恢复](../../packages/bot-runtime/src/engine/mastra-engine.ts)在原库确认消息已删除后，按原清理方式一并处理摘要、历史检索、全文索引、计数、临时上下文和私聊记录。读取失败、仅删部分行或无法确认原库时维持限制，不能凭单独重开账本解封。

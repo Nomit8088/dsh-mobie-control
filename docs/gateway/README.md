@@ -4,6 +4,7 @@
 
 - [开发、日常运维与恢复](operations.md)
 - [Bot 单节点升级](operations.md#bot-单节点升级) · [未知结果核查与结案](operations.md#unknown-人工核查与结案)
+- [独立本地审核的节点授权与诊断](operations.md#独立本地审核) · [CET-075 已确认设计](../开发设计/CET-075%20【Bot】独立本地审核模型与增量部署.md)
 - [公网配置、systemd 与 Compose](../../deploy/README.md)
 - [平台控制协议](../shared/platform.md)、[APK 更新协议](../shared/protocol.md#apk-更新分发)、[安全与权限](../shared/security.md)
 - [Gateway 软件包与构建](../../packages/gateway/README.md)、[变更记录](../../packages/gateway/CHANGELOG.md)

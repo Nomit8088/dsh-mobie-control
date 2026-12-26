@@ -1,4 +1,4 @@
-import { DEFAULT_BOT_ACCOUNT_PERMISSIONS, DEFAULT_BOT_ACCOUNT_QUOTAS, type AppBotsResponse, type BotAccountPermissions, type BotAccountPolicyStatus, type BotAccountQuotas, type BotAccountUsageItem, type BotApprovalStatus, type BotAuthEpoch, type BotConnectResponse, type BotLoginRevocation, type BotModelMetadata, type BotNodeCapabilitiesReport, type BotNodeControlAckRequest, type BotNodeControlDelivery, type BotNodeControlPollResponse, type BotNodeHttpChallenge, type BotNodePolicySnapshot, type BotNodePresence, type BotNodeProofPurpose, type BotNodeRegisterResponse, type BotNodeReportResponse, type BotNodeStatus, type BotNodeUsageReportResponse, type BotPersonalAppDirectory, type BotPersonalAvatar, type BotPersonalItem, type BotPersonalMutation, type BotPersonalNodeSyncRequest, type BotPersonalNodeSyncResponse, type BotPersonalState, type BotTransportKind } from '@dsh-mobile/protocol';
+import { DEFAULT_BOT_ACCOUNT_PERMISSIONS, DEFAULT_BOT_ACCOUNT_QUOTAS, type AppBotsResponse, type BotAccountPermissions, type BotAccountPolicyStatus, type BotAccountQuotas, type BotAccountUsageItem, type BotApprovalStatus, type BotAuthEpoch, type BotConnectResponse, type BotLocalReviewDetails, type BotLocalReviewReceipt, type BotLocalReviewSaveResult, type BotLoginRevocation, type BotModelMetadata, type BotNodeCapabilitiesReport, type BotNodeControlAckRequest, type BotNodeControlDelivery, type BotNodeControlPollResponse, type BotNodeHttpChallenge, type BotNodePolicySnapshot, type BotNodePresence, type BotNodeProofPurpose, type BotNodeRegisterResponse, type BotNodeReportResponse, type BotNodeStatus, type BotNodeUsageReportResponse, type BotPersonalAppDirectory, type BotPersonalAvatar, type BotPersonalItem, type BotPersonalMutation, type BotPersonalNodeSyncRequest, type BotPersonalNodeSyncResponse, type BotPersonalState, type BotTransportKind } from '@dsh-mobile/protocol';
 import { PlatformBotGroups } from './platform-bot-groups.ts';
 import { PlatformBotSpaces } from './platform-bot-spaces.ts';
 import type { PlatformControl } from './platform-control.ts';
@@ -146,6 +146,7 @@ export declare class PlatformBotProofs {
 export declare class PlatformBots {
     readonly groups: PlatformBotGroups;
     readonly spaces: PlatformBotSpaces;
+    private readonly review;
     private readonly store;
     private readonly control;
     private readonly signing?;
@@ -204,7 +205,10 @@ export declare class PlatformBots {
         publicKey: string;
         expectedRevision: number;
     }): BotOperationRecord;
-    reportCatalog(nodeId: string, rawInput: unknown, now: number): BotNodeReportResponse;
+    reportReviewStatus(nodeId: string, rawInput: unknown, now: number, challengeAt?: number): BotLocalReviewReceipt;
+    reviewDetails(actorId: string, nodeId: string, now: number): BotLocalReviewDetails;
+    setReview(actorId: string, nodeId: string, rawInput: unknown): BotLocalReviewSaveResult;
+    reportCatalog(nodeId: string, rawInput: unknown, now: number, challengeAt?: number): BotNodeReportResponse;
     reportUsage(nodeId: string, rawInput: unknown, now: number): BotNodeUsageReportResponse;
     accountHasEnabledBotGrant(accountId: string): boolean;
     projectAccountPolicy(now: number, accountId: string, parentOperationId?: string): void;
@@ -213,7 +217,7 @@ export declare class PlatformBots {
     projectLoginRevocation(now: number, accountId: string, loginSessionId: string, revokedAt?: number, parentOperationId?: string): void;
     loginRevocations(loginSessionId: string): BotLoginRevocation[];
     private sharedGroupCompatible;
-    /** Shared groups and spaces: a node that stopped reporting either must not receive a queued snapshot with its keys. */
+    /** Never send an unsupported extension, even on redelivery or reconciliation. */
     private policyCompatible;
     private signOutboxDelivery;
     sharedGroupPollWait(nodeId: string, waitMs: number): number;

@@ -1,4 +1,4 @@
-import { type BotDshConfigLeasePair, type BotDshConfigLeaseRequest, type BotTaskDirectoryRequest, type BotTaskLeaseRequest, type BotGroupPushEventRequest, type BotGroupPushEventResponse, type BotTaskPushCapabilitiesRequest, type BotTaskPushCapabilitiesResponse, type BotDshLeaseRequest, type BotDescriptor, type BotNodeCapabilitiesReport, type UpgradeObservation, type BotNodeControlPollResponse, type BotNodeRegisterResponse, type BotNodeReportResponse, type BotNodeUsageReportResponse, type BotPushEventRequest, type BotPushEventResponse, type PlatformTime, type TrustKeyset } from "@dsh-mobile/protocol";
+import { type BotLocalReviewStatus, type BotNodePolicySnapshot, type BotDshConfigLeasePair, type BotDshConfigLeaseRequest, type BotTaskDirectoryRequest, type BotTaskLeaseRequest, type BotGroupPushEventRequest, type BotGroupPushEventResponse, type BotTaskPushCapabilitiesRequest, type BotTaskPushCapabilitiesResponse, type BotDshLeaseRequest, type BotDescriptor, type BotNodeCapabilitiesReport, type UpgradeObservation, type BotNodeControlPollResponse, type BotNodeRegisterResponse, type BotNodeReportResponse, type BotNodeUsageReportResponse, type BotPushEventRequest, type BotPushEventResponse, type PlatformTime, type TrustKeyset } from "@dsh-mobile/protocol";
 import { type BotAdmissionController, type BotSessionActor, type Ed25519KeyPair, type PolicyApplyDiff } from "./admission.ts";
 import type { BotRuntimeConfig } from "./config.ts";
 import { type BotLedger, type PersonalBotDefinition } from "./ledger.ts";
@@ -11,6 +11,7 @@ export interface BotPlatformSyncOptions {
     readonly modelCatalog?: BotModelCatalogManager;
     readonly getNodeCapabilities?: () => BotNodeCapabilitiesReport;
     readonly getUpgradeObservation?: () => UpgradeObservation;
+    readonly getReviewStatus?: (nodeEpoch: number, sampledAt: number) => BotLocalReviewStatus;
     readonly runtimeVersion?: string;
     readonly pollWaitMs?: number;
     readonly initialRetryMs?: number;
@@ -108,6 +109,9 @@ export declare class BotPlatformSync {
     issueDshConfigLeasePair(body: BotDshConfigLeaseRequest, signal: AbortSignal): Promise<BotDshConfigLeasePair>;
     registerNode(signal?: AbortSignal): Promise<BotNodeRegisterResponse>;
     private observeRuntime;
+    reviewControlCurrent(policy: BotNodePolicySnapshot): boolean;
+    triggerReviewReport(): void;
+    private reportReviewStatus;
     reportCatalog(signal?: AbortSignal, force?: boolean): Promise<BotNodeReportResponse | null>;
     private reportCatalogOnce;
     /**

@@ -3,8 +3,9 @@ import { test } from 'node:test';
 import { chromium } from 'playwright-core';
 import { BrowserManager } from '../../mac-computer-daemon/lib/browser-manager.js';
 import { decision, next, reviewer, setup } from './fixtures/cet057/runtime.mjs';
+import { local } from './fixtures/cet075/runtime.mjs';
 
-test('CET-057: real Chrome and signed runtime page nine times, then stop for human review', {
+for (const node of [false, true]) test(`${node ? 'CET-075' : 'CET-057'}: real Chrome and signed runtime page nine times, then stop for human review`, {
   skip: process.env.CETUS_TEST_REAL_CHROME !== '1', timeout: 60_000,
 }, async t => {
   const launch = chromium.launchPersistentContext.bind(chromium);
@@ -25,7 +26,8 @@ test('CET-057: real Chrome and signed runtime page nine times, then stop for hum
   });
   let manager;
   t.after(async () => manager?.close());
-  const { state, owner, dataDir, connect, send, rpc } = await setup(t);
+  const f = node ? await local(t) : await setup(t);
+  const { state, owner, dataDir, connect, send, rpc } = f;
   manager = new BrowserManager({ rootDir: dataDir, width: 1280, height: 800 });
   const url = 'https://gitlab.com/group/project/-/issues';
   await manager.run(owner, { action: 'open', url });
@@ -36,9 +38,11 @@ test('CET-057: real Chrome and signed runtime page nine times, then stop for hum
     if (input.approved) state.actions.push(await read(requests.length < 10 ? 0 : 1));
     return result;
   } };
-  const client = await connect();
-  const updated = await client.rpc('bot/computer/settings/set', { expectedRevision: 1, autoReview: { mode: 'smart', reviewModelId: reviewer } });
-  assert.ok(updated.ok);
+  const client = f.client ?? await connect();
+  if (!node) {
+    const updated = await client.rpc('bot/computer/settings/set', { expectedRevision: 1, autoReview: { mode: 'smart', reviewModelId: reviewer } });
+    assert.ok(updated.ok);
+  }
   const turnId = await send(client, await read(0));
   const { confirmation } = await next(client, turnId, 'bot/confirm/request');
   const { card } = await rpc(client, 'bot/private/card', { confirmId: confirmation.confirmId });
@@ -50,11 +54,16 @@ test('CET-057: real Chrome and signed runtime page nine times, then stop for hum
   assert.equal(cards.length, 10);
   assert.equal(cards.filter(c => c.review.source === 'ai' && c.execution === 'succeeded').length, 9);
   assert.equal(cards.find(c => c.confirmId === card.confirmId).decision, 'declined');
-  assert.equal(state.reviews.length, 9);
+  assert.equal(state.reviews.length, node ? 0 : 9);
+  if (node) {
+    assert.equal(f.calls().length, 9);
+    assert.equal(cards.filter(c => c.review.reviewModelId === `local-review/${f.service.a.key}`).length, 9);
+    assert.ok(!JSON.stringify(f.calls()).includes('group/project'));
+  }
   const tokens = state.targets.map(target => target.token);
   assert.equal(new Set(tokens).size, 9);
   assert.deepEqual(state.attempts.map(input => input.approvalToken), tokens);
-  const visible = JSON.stringify([cards, state.workerPrompts, state.reviews]);
+  const visible = JSON.stringify([cards, state.workerPrompts, state.reviews, f.calls?.()]);
   for (const token of tokens) assert.ok(!visible.includes(token));
   assert.deepEqual(requests, Array.from({ length: 10 }, (_, i) => ['GET', i ? `${url}?page=${i + 1}` : url]));
 });

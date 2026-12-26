@@ -6,6 +6,8 @@ import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import {
   BOT_CONTROL_MAX_WAIT_MS,
+  BOT_LOCAL_REVIEW_TTL_MS, PLATFORM_BOT_NODE_REVIEW_STATUS_PATH,
+  parseBotLocalReviewReceipt, parseBotLocalReviewStatus, type BotLocalReviewStatus, type BotNodePolicySnapshot,
   CAP_RESOURCES_V1,
   BOT_CAP_DSH_DISPATCH,
   BOT_CAP_MANAGED_SKILLS,
@@ -48,6 +50,7 @@ import {
   botPersonalCommandSigningBytes,
   checkPlatformWindow,
   parseBotNodeControlAckRequest,
+  parseBotNodeControlDelivery,
   parseBotNodeControlPollResponse,
   parseBotNodeHttpChallenge,
   parseBotNodeRegisterResponse,
@@ -133,6 +136,7 @@ export interface BotPlatformSyncOptions {
   readonly modelCatalog?: BotModelCatalogManager;
   readonly getNodeCapabilities?: () => BotNodeCapabilitiesReport;
   readonly getUpgradeObservation?: () => UpgradeObservation;
+  readonly getReviewStatus?: (nodeEpoch: number, sampledAt: number) => BotLocalReviewStatus;
   readonly runtimeVersion?: string;
   readonly pollWaitMs?: number;
   readonly initialRetryMs?: number;
@@ -196,6 +200,15 @@ export class BotPlatformSync {
   readonly #modelCatalog: BotModelCatalogManager;
   readonly #getNodeCapabilities: () => BotNodeCapabilitiesReport;
   readonly #getUpgradeObservation?: () => UpgradeObservation;
+  readonly #getReviewStatus?: BotPlatformSyncOptions["getReviewStatus"];
+  #reviewSupported = false;
+  #reviewReport?: Promise<void>;
+  #reviewPending = false;
+  #lastReviewSample = 0;
+  #reviewControlAt = -Infinity;
+  #reviewApplied = 0;
+  #reviewRestriction = 0;
+  #reviewRetryAt = Infinity;
   #observationLoop?: Promise<void>;
   readonly #runtimeVersion: string;
   readonly #pollWaitMs: number;
@@ -248,6 +261,7 @@ export class BotPlatformSync {
     this.#modelCatalog = options.modelCatalog ?? options.admission.modelCatalog;
     this.#getNodeCapabilities = options.getNodeCapabilities ?? (() => options.admission.getNodeCapabilities());
     this.#getUpgradeObservation = options.getUpgradeObservation;
+    this.#getReviewStatus = options.getReviewStatus;
     this.#runtimeVersion = options.runtimeVersion ?? BOT_RUNTIME_VERSION;
     this.#pollWaitMs = Math.max(0, Math.min(options.pollWaitMs ?? DEFAULT_POLL_WAIT_MS, BOT_CONTROL_MAX_WAIT_MS));
     this.#initialRetryMs = options.initialRetryMs ?? DEFAULT_INITIAL_RETRY_MS;
@@ -926,9 +940,16 @@ export class BotPlatformSync {
       signal,
     });
     const parsed = parseBotNodeRegisterResponse(res.body);
-    if (!parsed) throw new BotError("authority/unavailable", "invalid bot-node register response");
+    if (!parsed || parsed.nodeId !== body.nodeId || parsed.publicKey !== body.publicKey || parsed.keyFingerprint !== this.#nodeKeyPair.fingerprint) {
+      throw new BotError("authority/unavailable", "invalid bot-node register response");
+    }
     this.#nodeApproved = parsed.approval === "approved" && parsed.status === "enabled";
     this.#registeredEpoch = parsed.nodeEpoch;
+    this.#lastReportedCatalogDigest = null;
+    this.#reviewSupported = false;
+    this.#reviewControlAt = -Infinity;
+    this.#reviewRestriction = 0;
+    this.#reviewApplied = 0;
     this.#reported = false;
     return parsed;
   }
@@ -957,6 +978,43 @@ export class BotPlatformSync {
     }
   }
 
+  reviewControlCurrent(policy: BotNodePolicySnapshot): boolean {
+    const elapsed = this.#getMonotonicMs() - this.#reviewControlAt;
+    return this.#reviewSupported && policy.nodeId === this.#config.nodeId && policy.nodeEpoch === this.registeredEpoch
+      && elapsed >= 0 && elapsed < BOT_LOCAL_REVIEW_TTL_MS && policy.policyRevision >= this.#reviewRestriction
+      && policy.policyRevision === this.#reviewApplied;
+  }
+
+  triggerReviewReport(): void {
+    if (!this.#running || !this.#reviewSupported || !this.#getReviewStatus || !this.registeredEpoch) return;
+    if (this.#reviewReport) {
+      this.#reviewPending = true;
+      return;
+    }
+    const signal = this.#abortController?.signal;
+    this.#reviewReport = this.reportReviewStatus(signal).catch(error => {
+      if (!signal?.aborted) this.#onSyncError?.(error, "review-status");
+    }).finally(() => {
+      this.#reviewReport = undefined;
+      if (this.#reviewPending) {
+        this.#reviewPending = false;
+        this.triggerReviewReport();
+      }
+    });
+  }
+
+  private async reportReviewStatus(signal?: AbortSignal) {
+    const time = this.getTrustedTime(), epoch = this.registeredEpoch;
+    if (!time.trusted || !epoch || !this.#reviewSupported) return;
+    const sampledAt = Math.max(time.now, this.#lastReviewSample + 1);
+    const body = parseBotLocalReviewStatus(this.#getReviewStatus?.(epoch, sampledAt));
+    if (!body || body.nodeEpoch !== epoch || body.sampledAt !== sampledAt) throw new BotError("protocol/args-invalid");
+    this.#lastReviewSample = sampledAt;
+    const res = await this.authenticatedNodeRequest({ path: PLATFORM_BOT_NODE_REVIEW_STATUS_PATH, method: "POST",
+      purpose: "bot-node-control", body, signal, timeoutMs: 5_000 });
+    if (!parseBotLocalReviewReceipt(res.body)) throw new BotError("authority/unavailable", "invalid review receipt");
+  }
+
   async reportCatalog(signal?: AbortSignal, force = false): Promise<BotNodeReportResponse | null> {
     if (this.#catalogReportInFlight) {
       this.#catalogReportPending = true;
@@ -983,7 +1041,7 @@ export class BotPlatformSync {
     const capabilities = this.#getNodeCapabilities();
     const models = this.#modelCatalog.listModels();
     const catalogDigest = nodeSha256Hex(Buffer.from(botCanonicalJson({ capabilities, models }), "utf8"));
-    if (!force && this.#lastReportedCatalogDigest === catalogDigest) {
+    if (!force && this.#lastReportedCatalogDigest === catalogDigest && this.#getMonotonicMs() < this.#reviewRetryAt) {
       return null;
     }
 
@@ -1002,15 +1060,28 @@ export class BotPlatformSync {
       body: reportBody,
       signal,
     });
-    const res = await report(body).catch(error => {
-      if (capabilities.multiUserGroups === undefined || !(error instanceof PlatformSyncHttpError)
-        || error.status !== 400 || error.code !== "request/invalid") throw error;
-      // An older Gateway validates catalog reports as exact records.
-      const { multiUserGroups: _multiUserGroups, ...legacyCapabilities } = capabilities;
-      return report({ ...body, capabilities: legacyCapabilities });
-    });
+    // Older Gateways validate exact records. Remove one extension at a time only on schema rejection.
+    const offered = { ...capabilities };
+    let res;
+    for (;;) {
+      try {
+        res = await report({ ...body, capabilities: { ...offered } });
+        break;
+      } catch (error) {
+        if (!(error instanceof PlatformSyncHttpError) || error.status !== 400 || error.code !== "request/invalid") throw error;
+        if (offered.localReview) delete offered.localReview;
+        else if (offered.multiUserGroups !== undefined) delete offered.multiUserGroups;
+        else throw error;
+      }
+    }
     const parsed = parseBotNodeReportResponse(res.body);
-    if (!parsed) throw new BotError("authority/unavailable", "invalid bot-node report response");
+    if (!parsed || parsed.nodeId !== this.#config.nodeId || parsed.reportRevision !== nextRev || parsed.acceptedCount !== models.length) {
+      throw new BotError("authority/unavailable", "invalid bot-node report response");
+    }
+    const first = !this.#reviewSupported && offered.localReview;
+    this.#reviewSupported = offered.localReview === true;
+    this.#reviewRetryAt = capabilities.localReview && !offered.localReview ? this.#getMonotonicMs() + 15 * 60_000 : Infinity;
+    if (first) this.triggerReviewReport();
     this.#ledger.setLastReportRevision(parsed.reportRevision, Math.floor(this.#getWallClockMs()));
     this.#lastReportedCatalogDigest = catalogDigest;
     return parsed;
@@ -1092,7 +1163,7 @@ export class BotPlatformSync {
     this.#usageTimer.unref?.();
   }
 
-  private async processDelivery(delivery: BotNodeControlDelivery, signal?: AbortSignal): Promise<void> {
+  private async processDelivery(delivery: BotNodeControlDelivery, signal?: AbortSignal): Promise<boolean> {
     let ackStatus: BotNodeControlAckRequest["status"] = "applied";
     let ackError: string | null = null;
     let appliedPolicyDiff: PolicyApplyDiff | null = null;
@@ -1105,6 +1176,12 @@ export class BotPlatformSync {
         });
         const snap = delivery.snapshot.payload;
         this.#nodeApproved = snap.nodeApproval === "approved" && snap.nodeStatus === "enabled";
+        if (this.#registeredEpoch !== snap.nodeEpoch) {
+          this.#registeredEpoch = snap.nodeEpoch;
+          this.#lastReportedCatalogDigest = null;
+          this.#reviewSupported = false;
+          this.#reviewRestriction = 0;
+        }
         if (delivery.revocation) {
           // Persist revocation metadata too (snapshot already includes active revocations)
           this.#ledger.recordLoginRevocation(delivery.revocation.payload, this.getTrustedTime().now, delivery.cursor);
@@ -1154,13 +1231,25 @@ export class BotPlatformSync {
       throw new BotError("internal/error", "failed to construct canonical control ACK");
     }
 
-    await this.authenticatedNodeRequest({
+    const receipt = await this.authenticatedNodeRequest({
       path: PLATFORM_BOT_NODE_CONTROL_ACKS_PATH,
       method: "POST",
       purpose: "bot-node-control-ack",
       body: ackPayload,
       signal,
     });
+    if (delivery.snapshot?.payload.localReview && ackStatus === "applied") {
+      const value = receipt.body as { ack?: unknown; delivery?: unknown } | null;
+      const confirmed = parseBotNodeControlDelivery(value?.delivery);
+      const ack = parseBotNodeControlAckRequest(value?.ack);
+      if (!confirmed || !ack || botCanonicalJson(ack) !== botCanonicalJson(ackPayload)
+        || confirmed.cursor !== delivery.cursor || confirmed.operationId !== delivery.operationId
+        || confirmed.desiredRevision !== delivery.snapshot.payload.policyRevision
+        || confirmed.snapshot?.signature !== delivery.snapshot.signature) {
+        throw new BotError("authority/unavailable", "invalid local review policy receipt");
+      }
+    }
+    return ackStatus === "applied";
   }
 
   async pollOnce(waitMs = this.#pollWaitMs, signal?: AbortSignal): Promise<BotNodeControlPollResponse> {
@@ -1170,22 +1259,35 @@ export class BotPlatformSync {
       reconcileOperationIds: [],
       waitMs: effectiveWait,
     };
-    const res = await this.authenticatedNodeRequest({
+    const fetchControl = (afterCursor: number) => this.authenticatedNodeRequest({
       path: PLATFORM_BOT_NODE_CONTROL_PATH,
       method: "GET",
       purpose: "bot-node-control",
-      poll,
+      poll: { ...poll, afterCursor },
       signal,
       timeoutMs: Math.max(REQUEST_TIMEOUT_MS, effectiveWait + 7_000),
     });
+    const res = await fetchControl(poll.afterCursor).catch(error => {
+      if (!poll.afterCursor || !(error instanceof PlatformSyncHttpError) || error.status !== 409 || error.code !== "revision/conflict") throw error;
+      // The snapshot and cursor commit locally before ACK. On a lost ACK let the Gateway
+      // redeliver its first unconsumed operation. Neither side moves its cursor backwards.
+      this.#reviewControlAt = -Infinity;
+      return fetchControl(0);
+    });
     const parsed = parseBotNodeControlPollResponse(res.body);
-    if (!parsed) {
+    if (!parsed || parsed.nodeId !== this.#config.nodeId) {
       throw new BotError("authority/unavailable", "invalid bot-node control poll response");
     }
     this.#admission.observeSharedRestriction(parsed.restrictionPendingRevision);
+    this.#reviewRestriction = Math.max(this.#reviewRestriction, parsed.restrictionPendingRevision ?? 0);
+    let applied = parsed.appliedRevision;
+    if (parsed.deliveries.length) this.#reviewControlAt = -Infinity;
     for (const delivery of parsed.deliveries) {
-      await this.processDelivery(delivery, signal);
+      if (await this.processDelivery(delivery, signal) && delivery.snapshot) applied = delivery.snapshot.payload.policyRevision;
     }
+    // A cumulative policy can be withheld after downgrade. Never use its predecessor while draining old cursors.
+    this.#reviewApplied = applied === parsed.desiredRevision ? applied : 0;
+    this.#reviewControlAt = this.#getMonotonicMs();
     return parsed;
   }
 
@@ -1368,6 +1470,9 @@ export class BotPlatformSync {
       this.#usageTimer = null;
     }
     this.#abortController?.abort();
+    this.#reviewControlAt = -Infinity;
+    this.#reviewSupported = false;
+    await this.#reviewReport;
     await this.#observationLoop?.catch(() => {});
     await this.#skillSync?.catch(() => {});
     await Promise.allSettled(this.#usageReports);

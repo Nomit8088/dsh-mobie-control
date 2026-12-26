@@ -2,7 +2,7 @@
 import { type BotCliConnectorsContext } from "./bot-cli-connectors.ts";
 import type { BotComputerContext } from "./bot-computer.ts";
 import type { BotReviewStage } from "./bot-auto-review.ts";
-import { isModelId, isSha256Hex } from "./bot-fields.ts";
+import { isBotReviewerKey, isModelId, isSha256Hex } from "./bot-fields.ts";
 import { BOT_DSH_MAX_HOSTS, checkBotDshHostSummary, type BotDshDispatchReceipt, type BotDshHostSummary } from "./bot-dsh.ts";
 import { type BotMailConnectionContext } from "./bot-mail.ts";
 import { type BotMcpConnectionsContext } from "./bot-mcp.ts";
@@ -177,6 +177,7 @@ export interface BotModelMetadata {
 }
 
 export interface BotNodeCapabilitiesReport {
+  readonly localReview?: true;
   readonly webSearch: boolean;
   readonly webRead: boolean;
   readonly browser: boolean;
@@ -598,7 +599,15 @@ export interface BotSharedGroupScope {
   readonly memberEpoch: number;
 }
 
+export interface BotLocalReviewSettings {
+  readonly revision: number;
+  readonly enabled: boolean;
+  readonly reviewerKey: string | null;
+  readonly accountIds: readonly string[];
+}
+
 export interface BotNodePolicySnapshot {
+  readonly localReview?: BotLocalReviewSettings;
   readonly schemaVersion: 1;
   readonly nodeId: string;
   readonly policyRevision: number;
@@ -908,6 +917,7 @@ export interface BotContextV1 {
   readonly privateRecords?: true;
   readonly privateApproval?: true;
   readonly autoReview?: BotReviewStage;
+  readonly reviewRouting?: true;
   readonly replyActions?: true;
   readonly dispatchConfig?: true;
   /** Explicit node support. Requires {@link BOT_CAP_AGENT_PROFILE}. */
@@ -1362,6 +1372,7 @@ export const checkBotNodeCapabilitiesReport: Check = v =>
     ...(Object.hasOwn(v, "multiUserGroups") ? { multiUserGroups: isBool } : {}),
     ...(Object.hasOwn(v, "dshDispatch") ? { dshDispatch: isBool } : {}),
     ...(Object.hasOwn(v, "spaces") ? { spaces: isBool } : {}),
+    ...(Object.hasOwn(v, "localReview") ? { localReview: literal(true) } : {}),
   });
 
 export const checkBotAccountPermissions: Check = v =>
@@ -1466,6 +1477,14 @@ export function checkBotSharedGroupPolicy(value: unknown): value is BotSharedGro
       && (member.role === "owner") === (member.accountId === group.ownerAccountId));
 }
 
+export function checkBotLocalReviewSettings(v: unknown): v is BotLocalReviewSettings {
+  if (!platformExact(v, { revision: platformInteger, enabled: isBool, reviewerKey: nullable(isBotReviewerKey),
+    accountIds: checkArray<string>(isAccountId, id => id, BOT_MAX_ACCOUNT_POLICIES) })) return false;
+  const s = v as BotLocalReviewSettings;
+  return (!s.enabled || (s.reviewerKey !== null && s.accountIds.length > 0))
+    && (s.revision > 0 || (s.reviewerKey === null && !s.accountIds.length));
+}
+
 const checkBotNodePolicySnapshot: Check = v => {
   if (
     !platformExact(v, {
@@ -1497,6 +1516,7 @@ const checkBotNodePolicySnapshot: Check = v => {
         botSubjectKey,
         BOT_MAX_SUBJECT_EPOCHS,
       ),
+      ...(isPlainRecord(v) && Object.hasOwn(v, "localReview") ? { localReview: checkBotLocalReviewSettings } : {}),
       ...(isPlainRecord(v) && Object.hasOwn(v, "sharedGroups") ? {
         sharedGroups: checkArray<BotSharedGroupPolicy>(checkBotSharedGroupPolicy, g => g.groupId, BOT_SHARED_GROUP_MAX_PER_NODE),
         sharedGroupsExpiresAt: positiveInt,
@@ -1511,6 +1531,11 @@ const checkBotNodePolicySnapshot: Check = v => {
     return false;
   }
   const p = v as BotNodePolicySnapshot;
+  if (p.localReview?.accountIds.length) {
+    if (p.nodeStatus !== "enabled" || p.nodeApproval !== "approved") return false;
+    const eligible = new Set(p.accountPolicies.filter(a => a.status === "enabled" && a.permissions.computer).map(a => a.accountId));
+    if (p.localReview.accountIds.some(id => !eligible.has(id))) return false;
+  }
   if (p.sharedGroups !== undefined) {
     const expiry = p.sharedGroupsExpiresAt!;
     if (expiry <= p.issuedAt || expiry > Math.min(p.expiresAt, p.issuedAt + BOT_SHARED_GROUP_POLICY_TTL_MS)) return false;
