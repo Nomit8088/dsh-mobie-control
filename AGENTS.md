@@ -73,6 +73,7 @@ pnpm release:check
 - 产品实现或对外约定变化记录到对应模块 CHANGELOG 的 `Unreleased`；公共仓库治理不机械追加到所有产品。只有任务要求版本更新或发布时才调整产品版本；使用 `release:version` 预览，显式 `--write` 才写入版本源。App 另需递增 Android 构建号并 prebuild。
 - 版本变化时同步实际受影响的运行时常量、模块 README、根 README 和发布文档中的现状表；历史基线与旧验收报告保持原版本。
 - `release:prepare` 仅校验干净且匹配的 HEAD、版本和未占用 tag，输出人工执行计划。`checks: not-run` 不表示测试通过；实际产物、签名与设备/部署验收分别核实。
+- [Bridge 市场发行](docs/releases.md#bridge-原生市场发行)从源码独立编译，使用固定的 Git 发行提交和离线签名核对索引与包。验证插件管理器时使用隔离 profile 和一次性链接目标，不能指向开发工作区。
 - 未获当前任务明确指示时，不创建本仓库 commit/tag、推送、发布、上传或部署。发布工具测试可以在自动清理的临时 Git 夹具中验证 commit/tag 行为。
 
 ## 文档同步与交付

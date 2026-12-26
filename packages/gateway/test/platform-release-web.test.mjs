@@ -312,7 +312,7 @@ test('normal Web release forms, permission fences and pinned read-only HTTPS use
     const compatibility = { protocol: 'mobile/v3', dsh: '0.3.0-rc.4' };
     for (const [version, capabilities] of [['1.0.0', []], ['1.0.1', undefined], ['1.0.2', ['tasks', 'files']]]) {
       const draft = await post('/console/releases/draft', { product: 'bridge', version, ...compatibility,
-        capabilities: capabilities?.join(',') ?? '', instructions: 'Test upgrade instructions' }, admin);
+        capabilities: capabilities?.join(',') ?? '', instructions: 'Git 市场已验证 https://untrusted.invalid/' }, admin);
       assert.equal(draft.status, 303, draft.text);
       const item = draft.headers.location;
       const detail = await get(item, admin);
@@ -337,7 +337,17 @@ test('normal Web release forms, permission fences and pinned read-only HTTPS use
       const { candidate } = (await snapshot()).bridge;
       assert.equal(candidate.version, version);
       assert.equal(candidate.signature, 'verified');
+      const page = (await get(center, admin)).text;
+      assert.ok(page.includes(`@dsh-mobile/bridge@${version}`));
+      assert.match(page, /Git 来源和实际安装需在本机核对/);
+      assert.doesNotMatch(page, /Git 市场已验证|untrusted\.invalid|name="targetProduct" value="bridge"/);
     }
+    const { candidate } = (await snapshot()).bridge;
+    const refused = await request(live.port, `${upgrades}/preflight`, { method: 'POST',
+      headers: { ...admin.headers, Origin: origin, 'Content-Type': 'application/json', 'X-CSRF-Token': admin.csrf },
+      body: JSON.stringify({ targetProduct: 'bridge', targetId: `bn_${'1'.repeat(32)}`, releaseId: candidate.releaseId }) });
+    assert.equal(refused.status, 400, refused.text);
+    assert.deepEqual((await snapshot()).operations, []);
   });
   assert.equal((await download('/console/releases')).status, 404);
   assert.equal((await request(live.port, '/console/releases/draft', { method: 'POST', headers: { Authorization: 'Bearer legacy-token' } })).status, 401);

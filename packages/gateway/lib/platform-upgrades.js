@@ -5,6 +5,7 @@ import { GATEWAY_VERSION } from "./types.js";
 const signatureLabels = { verified: '离线签名已验证', missing: '缺少离线签名', invalid: '离线签名无效', expired: '离线签名已过期', unconfigured: '未配置信任公钥' };
 const checkLabels = { passed: '通过', incompatible: '不兼容', unknown: '未知' };
 const versionLabels = { newer: '有新版本', same: '版本相同', older: '候选版本较低', unknown: '版本未知' };
+const bridgeVersionLabels = { newer: '候选版本更高，待本机核对', same: '登记版本与候选一致', older: '登记版本更高，请勿降级', unknown: '版本待核对' };
 const distributionLabels = { latest: '最新', behind: '落后', offline: '离线', unreported: '未上报', unknown: '无法比较' };
 const healthLabels = { healthy: '健康', degraded: '降级', unhealthy: '异常', unknown: '未知' };
 function summary(release) {
@@ -33,7 +34,7 @@ function instance(product, item, dshVersion, candidate) {
     const versionStatus = comparison === null ? 'unknown' : comparison > 0 ? 'newer' : comparison < 0 ? 'older' : 'same';
     const missingUpgradeCapabilities = observation ? UPGRADE_CAPABILITIES[product].filter(cap => !observation.upgradeCapabilities.includes(cap)) : null;
     return { hostId, nodeId, version, dshVersion, versionStatus, hostContact, lastSeenAt, authorized, observedAt,
-        observation, missingUpgradeCapabilities, missingCapabilities, checks };
+        ...(product === 'bridge' ? { lastReportedAt: item.lastReportedAt } : {}), observation, missingUpgradeCapabilities, missingCapabilities, checks };
 }
 export function queryUpgrades(items, catalog, trust, now, ledger) {
     const snapshot = catalog?.list();
@@ -79,6 +80,13 @@ export function queryUpgrades(items, catalog, trust, now, ledger) {
 }
 const releaseLink = (id, text) => `<a href="${CONSOLE_ROUTES.releases}/items/${encodeURIComponent(id)}">${escape(text)}</a>`;
 const list = (items) => items ? escape(items.join('、') || '无') : '未知';
+const bridgeGuide = `<p>Gateway 不执行 Bridge 升级。离线签名仅覆盖发布清单，Git 来源和实际安装需在本机核对。</p>
+  <details class="fold"><summary>本机升级核对清单</summary><ol>
+    <li>记下主机 ID 和版本登记时间。候选须验签有效、版本更高且兼容。核实主机已授权、在线且健康，在本机确认任务已排空。分发源冻结或情况不明时暂停。</li>
+    <li>在目标主机的 DSH 插件市场，对照可信发布记录核对仓库 <code>github.com/Nomit8088/dsh-mobie-control</code>、完整 40 位发布提交、目录 <code>bridge</code>、包名 <code>@dsh-mobile/bridge</code>、目标版本和 DSH 兼容版本。旧本地链接先按迁移说明处理。</li>
+    <li>全部核对一致后，由用户在本机确认更新。未启用热重载（HMR）时需重启该 DSH 实例。</li>
+    <li>刷新状态，核对同一主机是否在操作后重新登记目标版本，再检查最新观测和手机连接。版本相同不能证明更新已完成。</li>
+  </ol></details>`;
 function instancesView(group) {
     const { product, frozen, candidate, instances } = group;
     const bridge = product === 'bridge';
@@ -87,20 +95,22 @@ function instancesView(group) {
     const candidateView = candidate && required ? `<p>候选发布 ${releaseLink(candidate.releaseId, candidate.version)} · ${candidate.signature ? signatureLabels[candidate.signature] : '签名未知'}${candidate.digest ? '' : ' · 缺少制品摘要'}${candidate.validatedAt === null ? ' · 未校验' : ''}</p>
     <p>要求 ${code(required.protocol)} · 能力 ${list(required.capabilities ?? [])} · ${bridge ? `DSH ${code(required.dsh ?? '未知')}` : `数据库版本 ≥ ${code(required.minDatabaseVersion ?? '未知')}`}</p>
     ${candidate.artifacts.map(a => `<p>${escape(a.target)} · ${code(a.reference)} · SHA-256 ${code(a.sha256)}</p>`).join('')}` : '<p>暂无候选发布</p>';
-    const table = consoleTable(`${title} 实例`, [bridge ? '主机与版本' : '节点与版本', '联系与观测时间', '健康与忙闲', '当前制品与能力', '兼容性预检'], instances.map(item => {
+    const table = consoleTable(`${title} 实例`, [bridge ? '主机与版本' : '节点与版本', bridge ? '登记、联系与观测时间' : '联系与观测时间', '健康与忙闲', '当前制品与能力', '兼容性预检'], instances.map(item => {
         const o = item.observation;
+        const comparison = candidate ? (bridge ? bridgeVersionLabels : versionLabels)[item.versionStatus] : '无候选';
+        const registration = bridge ? `<br>版本登记 ${time(item.lastReportedAt ?? null, '未知', true)}` : '';
         const contact = item.hostContact === 'online' ? '在线' : item.hostContact === 'offline' ? '离线' : '联系未知';
         const busy = o?.busy == null ? '忙闲未知' : o.busy ? `忙碌 · ${list(o.busyReasons)}` : '空闲';
         const checkNames = { dsh: 'DSH', protocol: '协议', capabilities: '能力', database: '数据库' };
         return [
-            `${code(item.hostId ?? item.nodeId ?? '未知')}<br>${escape(item.version ?? '未知')} · ${candidate ? versionLabels[item.versionStatus] : '无候选'}<br>${bridge ? `DSH ${escape(item.dshVersion ?? '未知')}` : `数据库 ${o?.databaseVersion ?? '未知'}`}`,
-            `${contact} · ${item.authorized === null ? '授权未知' : item.authorized ? '已授权' : '未授权'}<br>联系 ${time(item.lastSeenAt, '未知', true)}<br>观测 ${time(item.observedAt, '未知', true)}`,
+            `${code(item.hostId ?? item.nodeId ?? '未知')}<br>${escape(item.version ?? '未知')} · ${comparison}<br>${bridge ? `DSH ${escape(item.dshVersion ?? '未知')}` : `数据库 ${o?.databaseVersion ?? '未知'}`}`,
+            `${contact} · ${item.authorized === null ? '授权未知' : item.authorized ? '已授权' : '未授权'}${registration}<br>联系 ${time(item.lastSeenAt, '未知', true)}<br>观测 ${time(item.observedAt, '未知', true)}`,
             `${healthLabels[o?.health ?? 'unknown']}<br>${busy}`,
-            `${bridge ? '' : 'JS 构建摘要 '}${o?.actualReference ? code(o.actualReference) : '缺少运行摘要'}<br>协议 ${escape(o?.protocol ?? '未知')} · 能力 ${list(o?.capabilities)}<br>升级能力 ${list(o?.upgradeCapabilities)}${item.missingUpgradeCapabilities?.length ? `<br>缺少升级能力 ${list(item.missingUpgradeCapabilities)}` : ''}`,
+            `${bridge ? '安装树摘要 ' : 'JS 构建摘要 '}${o?.actualReference ? code(o.actualReference) : '缺少运行摘要'}<br>协议 ${escape(o?.protocol ?? '未知')} · 能力 ${list(o?.capabilities)}<br>${bridge ? '远程升级能力' : '升级能力'} ${list(o?.upgradeCapabilities)}${item.missingUpgradeCapabilities?.length ? `<br>缺少升级能力 ${list(item.missingUpgradeCapabilities)}` : ''}`,
             Object.entries(item.checks).map(([name, result]) => `${checkNames[name]} ${checkLabels[result]}`).join('<br>') + (item.missingCapabilities?.length ? `<br>缺少 ${list(item.missingCapabilities)}` : ''),
         ];
     }), '暂无实例。', `筛选 ${title} 实例`);
-    return `<section><h2>${title}</h2>${frozen ? '<p class="notice">分发源已冻结，需核对当前摘要。</p>' : ''}${candidateView}${table}</section>`;
+    return `<section><h2>${title}</h2>${frozen ? '<p class="notice">分发源已冻结，需核对当前摘要。</p>' : ''}${candidateView}${bridge ? bridgeGuide : ''}${table}</section>`;
 }
 const phaseLabels = {
     'awaiting-confirmation': '等待密码复核', queued: '已排队', accepted: '代理已接受', draining: '排空中', running: '切换中', verifying: '核验中',

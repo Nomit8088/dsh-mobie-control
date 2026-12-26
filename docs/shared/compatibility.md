@@ -2,6 +2,8 @@
 
 ## 升级中心兼容性
 
+[Bridge 本机确认更新](../bridge/development.md#原生市场安装与升级)保留 `mobile/v3`、发布清单 v1 和原授权域。DSH 原生 Git 更新要求旧来源和新目标使用同一仓库目录、完整提交及递增版本。首次从本地链接切换需单独处理。未启用热更新时须重启再核对实际版本。管理员查询的 Bridge 实例增加版本登记时间 `lastReportedAt`，旧响应缺失时按未知处理。
+
 先部署支持四产品目录的 Gateway，再更新 Bridge 和 Bot Runtime。旧节点继续使用原有注册、轮询、ACK 和业务协议。独立观测可缺失，缺报、过期、未授权和离线都不能推断节点空闲或可执行升级。Bridge 当前只比较精确 DSH 版本。Bot 未提供统一数据库版本时保留未知。安装树或构建摘要不能直接等同于分发包或 OCI 摘要。App 的签名域和递增构建号保持原规则。[目录切换与恢复限制](../gateway/operations.md#升级中心和离线登记)
 
 - 升级控制面后核对 `bot` 域可用 leaf 的 `bot-upgrade-intent` 用途。[信任规划器](../../packages/gateway/src/trust-authority.ts)在旧钥缺少新增用途时发布新 `kid`，保留旧描述符。旧 Gateway 或未启用控制的 Bot 节点仅沿用原业务和可用观测。

@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- 支持[原生市场发行与本机确认更新](../../docs/bridge/development.md#原生市场安装与升级)。独立发行目录内置私有协议，离线核对签名清单、固定 Git 提交、索引和包字节。开发环境仍可用工作区链接。Gateway 不获得执行权限。
+
 - 新增[升级中心只读观测](../../docs/bridge/development.md#升级中心只读观测)。Bridge 每 30 秒独立签名上报加载时安装树摘要、能力、健康与忙闲原因。旧 Gateway 可继续使用原登记和控制流程，缺少忙闲证据时保留未知，不声明排空或升级能力。
 
 - 收紧 `session/timeline/summary`。未协商 `bot/v1/dsh-timeline-read`、scope digest、lease `policyRevision`、workspace owner 或可信 binding verifier 时均拒绝。Timeline capability 继续独立于 observe，旧客户端保持原只读降级。

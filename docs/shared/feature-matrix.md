@@ -1,5 +1,11 @@
 # 功能现状与环境依赖
 
+## Bridge 原生市场 P3-A
+
+在 `28beca5` 加本轮工作区增量上验证。Windows 执行 `pnpm test:release`、Gateway 专项和正式构建。Linux / WSL2 的独立 DSH `0.3.0-rc.4` 运行[市场探针](../../tools/bridge-probe/README.md#p3-a-市场安装和升级)，覆盖 Git 子目录、市场兼容判断、临时签名与实装比对、激活异常恢复、重启以及链接迁移边界。[宿主事实](implementation-facts.md#p3-a-原生市场)记录确认与失败语义。
+
+本机用户仍须按[安装指南](../bridge/development.md#原生市场安装与升级)核对并确认。真实公网仓库与权限、图形界面点击、在用 profile、Windows 原生宿主切换、手机和真实 Tailnet 待验。未发布，未开放 Gateway 远程执行。
+
 ## 升级中心 P1
 
 在 `4bfe2a2` 基线上以隔离密钥、[生产形 v24/v25 发布目录](../../packages/gateway/test/platform-release.test.mjs)和[控制面副本](../../packages/gateway/test/platform-maintenance.test.mjs)验证迁移、历史回收、压缩与重开。管理员[聚合查询](../../packages/gateway/test/platform-upgrades.test.mjs)复用 App Feed 并只读核对节点和 Gateway。生产库容量和实际回收量仍需现场核实。

@@ -75,11 +75,39 @@ prepare 的 `checks: not-run` 表示仅做版本/Git 预检，不是测试通过
 
 ## 产品交付内容
 
-- **bridge**：当前 bundle 元数据、client 和 `lib`；保留 `workspace:*` 依赖构建/打包要求，实际分发前核对依赖与 DSH `engines`。安装与真实宿主验证见[插件指南](bridge/development.md)。
+- **bridge** 开发工作区保留 `workspace:*`。原生市场使用下述独立目录，安装与真实宿主验证见[插件指南](bridge/development.md#原生市场安装与升级)。
 - **App**：已签名 APK、版本和构建号、摘要、离线签名更新清单。使用 [release:app](../tools/release/app-release.mjs) 在本地产生并自验清单，通过独立 App 发布密钥自动完成 APK 暂存、清单上传、校验和发布。Gateway 验证更新清单签名、APK 实际 `android:versionCode`、Android 包签名和预期证书。按[网关运维](gateway/operations.md#会话自动发布-app)配置 `CETUS_APP_RELEASE_KEY_FILE`、`apksigner` 与公钥信任。校验后记录操作 ID 并提交发布，立即走匿名更新检查和下载，比对签名与实际字节。没有自动发布密钥时可回退到 `/console/releases` 手动流程。撤回使用管理员 Web 会话和新操作 ID。响应丢失按原 ID 对账。
 - **Gateway**：当前编译产物与 protocol 依赖、运行配置与部署资产。数据库迁移/备份、在线连接和凭据处理见[网关运维](gateway/operations.md)。
 
 相关文件：[发布工具](../tools/release/module-release.mjs)、[版本检查测试](../tools/release/module-release.test.mjs)、[兼容规则](shared/compatibility.md)。
+
+## Bridge 原生市场发行
+
+发布者从核过版本、构建、类型与测试的干净源码开始，按冻结锁文件安装依赖。准备独立的发行工作目录 `$repo`，其父级不能混入工作区配置。在同一 GitHub 仓库的独立发行分支保留固定的 `bridge/`，提交中只放发行文件，勿混入源码根、安装钩子、软链或密钥。源码 tag 规则不变，另记源码与发行提交的对应关系。下列命令从源码根运行，均不会提交或上传。
+
+```powershell
+node tools/release/bridge-stage.mjs --out-dir "$repo/bridge"
+if ($LASTEXITCODE) { throw 'Bridge build failed' }
+```
+
+[构建工具](../tools/release/bridge-stage.mjs)要求输出目录尚不存在。它用项目的 TypeScript 配置重新编译协议和 Bridge，包内 `#protocol` 指向 `lib/protocol`，保留 DSH 的补丁、浏览器入口、导出与兼容条件，去掉安装脚本并固定直接生产依赖。输出失败请重新创建干净目录。发布者审阅发行树并另行获准提交后，把完整 40 位小写提交号赋给 `$commit`。用全新目录 `$out` 和[离线密钥](#bridge-与-bot-runtime-离线清单)，`$expires` 指定将来的 Unix 毫秒值。
+
+```powershell
+$issued = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+$r = node tools/release/bridge-market.mjs prepare --repo $repo --commit $commit --issued-at $issued --expires-at $expires --out-dir $out | ConvertFrom-Json
+if ($LASTEXITCODE) { throw 'Prepare failed' }
+$tgz = Join-Path $out $r.filename
+node tools/release/release-manifest.mjs sign --input "$out/body.json" --public-key-file $publicKeyFile --private-key-file $privateKeyFile --bridge-package $tgz --out "$out/signed.json"
+if ($LASTEXITCODE) { throw 'Sign failed' }
+node tools/release/bridge-market.mjs verify --repo $repo --commit $commit --input "$out/signed.json" --public-key-file $publicKeyFile --bridge-package $tgz --index "$out/index.json"
+if ($LASTEXITCODE) { throw 'Verify failed' }
+```
+
+[市场工具](../tools/release/bridge-market.mjs)只读指定提交的 Git 对象。`prepare` 生成 `package/` 前缀的压缩包、单版本格式 1 的 `index.json` 和清单正文。v1 清单签名覆盖压缩包摘要和引用，引用的文件名为 `bridge-<发行提交>-<索引原始字节的 SHA-256>.tgz`。`verify` 用公钥检查有效期和签名，从提交重建索引，逐字节比较索引和解压后的完整归档。只认退出成功且 `verified: true` 的组合。严禁只凭文件名或索引信任新版本。
+
+发布时先保证插件提交可拉取并保留旧提交，再按签名引用提供压缩包、独立分发签名清单并在 Gateway 登记。最后才把**原样**的索引放入 `cetus-market` 分支根，避免换行转换。索引与发行提交分开，索引引用固定提交，下一版本沿用同仓同路径。撤回时同步处理 Gateway 目录和市场索引，核查本地缓存与已安装实例。任何一个渠道的撤回都不会自动卸载插件。
+
+本机确认前用独立可信公钥、可信本地 Git 对象和实际取得的三份材料重复 `verify`，不需要私钥。对照 `commit`、`version`、`reference` 和市场安装规格。安装后可附加 `--installed-dir $physicalDir`，显式传入静止的插件物理根，要求 `installedVerified: true`。拒绝路径软链、额外项、缺失或变化的文件。pnpm 普通硬链接按内容校验。`externalDependenciesVerified: false` 表示外部依赖仍须按宿主策略检查。此过程不自动接管 DSH 安装验签，不证明运行态或回退安全。
 
 ## Bridge 与 Bot Runtime 离线清单
 

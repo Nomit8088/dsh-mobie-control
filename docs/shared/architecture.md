@@ -16,6 +16,8 @@ App 通过 HTTPS 获取绑定和业务租约，再由 Tailscale 直连 Bridge。
 
 App 的 `platform_release_operations` 记录全站更新源，安装仍由 Android 处理。Bridge 提供版本与忙闲观测，Gateway 仅展示自身版本与信任状态。Bot Runtime 的目录发布和实例切换各有独立记录。
 
+[Bridge 市场发行](../releases.md#bridge-原生市场发行)由工作区编译独立插件，发布者离线核对 Git 提交、压缩包和市场索引。DSH 插件管理器在本机确认后安装。Gateway 只比较版本和观测时间，不托管插件、不下发安装指令。
+
 1. Gateway 保存清单与引用。[实例账本](../../packages/gateway/src/platform-upgrade-ledger-schema.ts)在 `platform_upgrade_agents` 维护代理绑定，`platform_upgrade_operations` 按产品和目标限制一个未结案操作，`platform_upgrade_events` 追加阶段与证据摘要。管理员确认后 Gateway 签发短期意图。
 2. [宿主机代理](../../deploy/bot-runtime/upgrade-agent.mjs)主动经 HTTPS 拉取，独立核验在线意图和离线清单。代理在容器外保存信任、时间和操作进度，重启后先处理未决操作，禁止重放切换。Gateway 不主动连接宿主机。
 3. [节点排空](../bot/architecture.md#排空与隔离启动)后由代理停掉旧容器，核验恢复点，从私有仓库拉取固定镜像，仅覆盖 Compose 的 `bot-runtime.image` 并重建单写者。隔离首启通过后才接流。Gateway 对照代理回报与节点独立注册和观测，证据不一致时保留目标锁，等待[人工核查](../gateway/operations.md#unknown-人工核查与结案)。

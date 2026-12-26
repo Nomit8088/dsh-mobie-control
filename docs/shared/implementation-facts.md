@@ -6,6 +6,42 @@
 
 在隔离目录设置 `DSH_PHASE_A_RUNTIME_ROOT`、`DSH_SKILL_RUNTIME_ROOT` 和 `DSH_SDK_ROOT` 指向 CLI 包根目录，再执行 `pnpm test:bridge`。原生工具使用 `ToolsService.setRoot(new NativeToolRegistry())`，按 Agent 作用域注册并经过宿主策略。验证历史目录时只使用独立 HOME 与测试会话，并单独以 Node 只读权限运行目录探针。
 
+## P3-A 原生市场
+
+在下述 Step 0 的基线上叠加本轮工作区改动，在全新独立环境中执行[原生市场探针](../../tools/bridge-probe/README.md#p3-a-市场安装和升级)。P3-A 的确认发生在本机，Gateway 仍只读。Step 0 的结论继续限制无人值守操作。
+
+| 核查项 | rc.4 实测 |
+| --- | --- |
+| 分发目录 | 源码子目录在 pnpm 安装阶段报 `ERR_PNPM_WORKSPACE_PKG_NOT_FOUND`。同名独立包可由真实市场发现并激活，协议由包内 `#protocol` 解析。所需 JSONL、平台和历史根仍由宿主配置。 |
+| 更新判定 | 市场支持 Git 分支索引与 HTTPS JSON。插件安装规格使用 `git+https`、固定提交和 `&path:/bridge`。同版本不再提示，错误目录和分支安装目标被管理器拒绝。较高但不兼容的条目仍可能有 `update: true`，实测 `compatible: false` 且没有默认候选，不能单看更新标志。 |
+| 失败恢复 | 启用热更新时，测试版 `0.2.3` 在 `apply` 抛错，管理器重装旧版 `0.2.0`。再换到 `0.2.1`，在切换及重启后核对身份和证书、平台审批、固定所有者、策略与水位、一次性测试会话、配置及 WSS 101。握手成功不代表完成手机认证。 |
+| 来源迁移 | `link:` 依赖不提供原生 Git 更新。直接覆盖会使链接目标的 `node_modules` 消失。未启用热更新时在线移除返回 `stop-profile`。停机后 CLI 移除了依赖声明，但保留了物理软链接，立即 `add` 也会清掉原目录依赖。见[残留链接处置](../bridge/development.md#原生市场安装与升级)。Git 更新返回 `restart-required` 时，磁盘可已为新版而旧进程仍报告旧版。 |
+| 停机迁移 | 在隔离 Linux profile 核实并单独移走残留软链接，再以 CLI 安装同版固定 Git 提交，原链接目标的依赖、清单和 182 份编译文件保持。经市场更新后，重启前登记仍为 `0.2.0`，重启后为 `0.2.1`。主机身份、配置和历史摘要保持。 |
+| 发行核对 | 使用测试密钥和现有 v1 离线签名。按原始 GitHub 规格通过 rc.4 解析，再将传输地址改到回环远端。两台实例停机后各自的插件目录都通过同一测试签名制品的逐文件复核，外部依赖除外。DSH 没有验证 Cetus 签名。Gateway 首次观测可能为降级、忙闲未知。热更新实例重启后等到新观测为健康，运行摘要与安装树相符。安装树与归档摘要用途不同。 |
+
+## P3 宿主切换与恢复
+
+2026-12-26 在 `28beca5f3b3630ce6a09d422d48ee6d70946600c` 上执行 [Step 0 探针](../../tools/bridge-probe/README.md#p3-宿主切换探针)。环境为 Ubuntu 22.04 / WSL2、Linux 本地文件系统、Node.js 24.22.3、pnpm 11.7.0、npm `@deepseek-ai/dsh@0.3.0-rc.4`、Cordis 4.2.1。三组 `runProfile` 实例分别使用临时 HOME、配置、端口、数据与历史根。平台使用仓库内 Gateway 实现、独立 HTTPS、临时 SQLite 和签名材料。网络为私有命名空间，未接入真实 Tailnet、手机或在用 DSH。测试版本仅在隔离包源生成。
+
+**Step 0 结论为 C，Gateway 对 Bridge 升级保持只读。** 当时方案 A 的正式更新入口存在可复现的崩溃缺口。方案 B 的外部进程能选择并重启指定版本，但还不能证明宿主停写和候选放量前的业务隔离。以下按 [宿主进程](../../tools/bridge-probe/p3-profile.mjs)与[外部探针](../../tools/bridge-probe/p3-host.mjs)采集的事件复核。
+
+| 核查项 | 实测结果与适用边界 |
+| --- | --- |
+| 1. 入口与作用域 | `profileContext.dir` 和 `installAnchor` 分别指向预期临时 profile 与独立 CLI。调用该进程的 `pluginManager.installBundle`、`removeBundle`、`updateBundle`，固定安装 `@dsh-mobile/bridge@0.2.0`。本次未发现同时覆盖安装、业务验证和崩溃恢复的事务入口。 |
+| 2. 热卸载与重装 | 关闭 stock JSONL，由 `platform-provider` 挂载同版后端。卸载后旧租约失效，两个插件行、provider 身份、`sessionPersistence` 和调度服务消失，TCP 监听数从 3 降至 1。相同进程重装后 provider 代次改变，原身份恢复，业务握手成功。此项在无活跃业务时运行，未证明在途写者全部退出。 |
+| 3. 热更新明确失败 | `0.2.4` 下载 404、`0.2.2` 导入抛错、`0.2.3` 的 `apply` 抛错。管理器能在进程存活时重装 `0.2.0` 并恢复握手。`0.2.1` 热更新成功，运行版本和健康响应的候选标记均变化。 |
+| 4. 热更新中断 | `removing` 后进入 `installing` 时，旧依赖、持久化服务与 provider 均已移除。此时仅对测试子进程注入 `SIGKILL`。重新启动同一 profile 时三者仍缺失，平台短时还能显示在线。 |
+| 5. 关闭热更新 | 管理器返回 `restart-required`，磁盘已是 `0.2.3`，旧进程仍运行 `0.2.0` 并接受握手。连续两次启动都加载失败版，provider 活跃，Bridge 失败。没有自动恢复旧版。 |
+| 6. 版本选择与运行证据 | 外部进程在同一文件系统用 `rename` 替换 `slots/current` 软链。活进程不跟随指针变化。冷启动后核对真实加载路径、模块字节、依赖入口、安装树、行为标记、平台版本与 provider 代次。未测断电持久性或 Windows Junction。 |
+| 7. 制品与身份 | 在临时清单中把内部 `workspace:*` 解析为具体版本。测试包 `0.2.1` 的 tar SHA-256 为 `01dbf37e6fb24710dbf188e0c812ecae23329f73553b583f15e8d57042c070f1`，安装树为 `sha256:dab757784e0b9dae13de34b95f5197fc43646f7d4ac58e6fd61b5712b5a1babe`。平台观测可对照后者。[树算法](../../packages/dsh-mobile-bridge/src/upgrade-observation.ts)不覆盖外部依赖。宿主身份、TLS 材料、历史物理域和数据目录在正常切换与回切中保持一致。 |
+| 8. 业务就绪 | 首次管理健康为真时，`/mobile/v3` 仍返回 503。经真实审批、固定所有者认领、策略与检查点同步后返回 101。测试拦截器能在外部 TCP 被拒时允许同进程内部握手，放开后由独立进程再次验证证书、公钥指纹和 101。未完成手机身份授权及业务回合。只读挂载数据目录时 provider 活跃但 Bridge 失败。关闭 `platformControlEnabled` 时拿不到新检查点，业务返回 503。 |
+| 9. 停写反例 | 关闭热更新、调度、目标轮次驱动和 MCP 管理器，并拦截外部 Web 与手机新连接后，独立进程仍能用同版 JSONL 向同根写入，宿主 Agent 数保持 0。另在宿主调用 `sessionController.create()` 后立即读取 `agents.list()` 仍为 0，随后 `ctx.sessions.flush` 确认写入。只读扫描验证两条 v4 空会话均落盘。两次均为刻意注入的写者，未发送提示词。[写者注册表](../../packages/dsh-mobile-bridge/src/platform-writer-registry.ts)只跟踪本代协作者。 |
+| 10. 恢复点与启动中断 | `apply` 开始即抛错时，停机前后 Bridge 数据、历史、域锚、配置及依赖摘要一致，回切后原版本树与 101 均恢复。另一轮在候选未开放期间消费真实平台成员策略，快照改名后、见证替换前终止。原包再启动有管理健康和 provider，却无有效业务准入，内部握手 503。未覆写数据或下调水位。 |
+
+[启动流程](../../packages/dsh-mobile-bridge/src/bridge.ts)先持久化启动次数，配置控制面时还会在对外业务就绪前同步策略。[权威提交](../../packages/dsh-mobile-bridge/src/platform-authority.ts)先推进[域内外水位](../../packages/dsh-mobile-bridge/src/platform-fixed-owner.ts)，再依次写快照和见证。中断样本水位由 3 变为 4，见证仍为 3，快照摘要不匹配。此时应保留现场，按结果未知处理。单独回切代码、回灌旧快照、降低水位或重新认领均无法证明安全恢复。
+
+重开决策前需要可实测的宿主写入准入与排空机制，覆盖控制器、其他生产者、已受理且尚未出现在 Agent 列表中的工作及持久化写者。还需在原物理域内证明候选能取得当前授权检查点而不产生未受保护的写入，或提供与固定所有者水位一致的受控提交和恢复机制。探针中的网络拦截和故障钩子仅用于观测，不应部署为监督器。
+
 ## 会话控制与事件
 
 - `ctx.sessions` 用于声明会话扩展。Bridge 的业务调用使用 `ctx.sessionController`。从 Cordis 服务取出方法时保留接收者；可选服务按运行时能力检查。

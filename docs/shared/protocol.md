@@ -2352,6 +2352,8 @@ Ed25519 签名输入均为 UTF-8 域名、一个 LF 和 `platformCanonicalJson` 
 
 Bridge 和 Bot Runtime 使用独立的 `dshmobile/release-manifest/v1`。签名输入由专属域、换行与规范 JSON 正文组成，严格字段、来源、签名和时间窗口见[共享校验器](../../packages/mobile-protocol/src/release-manifest.ts)和[离线工具](../releases.md#bridge-与-bot-runtime-离线清单)。管理台 `GET /api/v1/admin/upgrades` 只读聚合库存、兼容性、App Feed 与真实信任状态，不创建实例操作。发布与撤回仍只修改目录指针，Gateway 没有自身升级接口。
 
+`bridge.instances[].lastReportedAt` 为版本库存的登记时间（Unix 毫秒，可空），与联系时间 `lastSeenAt`、观测时间 `observedAt` 分列。旧响应中可缺失。它不表示用户点击时间、安装来源或升级结果。原生市场发行仍使用 `target: "npm"` 和受限的 GitHub Release 压缩包引用，Git 规格只出现在本机插件分发流程。
+
 `platform-start` 的 `/console/releases` 使用管理员 Web 会话、精确 Origin 与 CSRF。管理员上传 APK 和离线签名清单原文，服务验证格式、大小、摘要、有效期、签名及递增 `versionCode`。Bridge 和 Gateway 登记受控的版本化制品或镜像 digest；DSH 只做安装版本库存。旧 `/admin/updates` 和单件摘要支持已发布历史库存查询，旧 token 写操作返回 410；旧发布域的变更记录保留为历史证据。
 
 可选的 `POST /api/v1/releases/app/apk` 接收原始 APK 字节，使用 `Content-Type: application/vnd.android.package-archive`，并提交 `Content-Length`（1 至 256 MiB 对应字节数）、`X-Cetus-Version`（`X.Y.Z`）、`X-Cetus-Version-Code`（1 至 2100000000 的十进制整数）和 `X-Cetus-Apk-Sha256`（64 个小写十六进制字符）。Gateway 校验接收字节的 SHA-256 后，在同一账本事务中创建或复用该 App 版本的草稿并登记 APK。新建草稿的协议兼容字段使用当前 `mobile/v3`。成功返回 HTTP 200，JSON 包含 `stored: true`、`releaseId`、`version`、`versionCode`、`sha256` 和 `sizeBytes`。同一 APK 重试返回同一草稿；同版本的构建号或文件冲突，以及草稿已进入发布操作、发布或撤回，返回 409。旧的 `CETUS_APK_UPLOAD_KEY_FILE` 只允许该 APK 暂存端点。

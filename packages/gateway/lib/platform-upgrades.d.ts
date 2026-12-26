@@ -71,6 +71,11 @@ export declare function queryUpgrades(items: PlatformVersionInventoryItem[], cat
             }[];
         } | null;
         instances: {
+            observation: import("@dsh-mobile/protocol").UpgradeObservation | null;
+            missingUpgradeCapabilities: ("upgrade/v1/drain" | "upgrade/v1/bridge-supervisor" | "upgrade/v1/bot-host-agent")[] | null;
+            missingCapabilities: string[] | null;
+            checks: Record<string, "unknown" | "passed" | "incompatible">;
+            lastReportedAt?: number | null | undefined;
             hostId: string | null;
             nodeId: string | null;
             version: string | null;
@@ -80,10 +85,6 @@ export declare function queryUpgrades(items: PlatformVersionInventoryItem[], cat
             lastSeenAt: number | null;
             authorized: boolean | null;
             observedAt: number | null;
-            observation: import("@dsh-mobile/protocol").UpgradeObservation | null;
-            missingUpgradeCapabilities: ("upgrade/v1/drain" | "upgrade/v1/bridge-supervisor" | "upgrade/v1/bot-host-agent")[] | null;
-            missingCapabilities: string[] | null;
-            checks: Record<string, "unknown" | "passed" | "incompatible">;
         }[];
     };
     botRuntime: {
@@ -105,6 +106,11 @@ export declare function queryUpgrades(items: PlatformVersionInventoryItem[], cat
             }[];
         } | null;
         instances: {
+            observation: import("@dsh-mobile/protocol").UpgradeObservation | null;
+            missingUpgradeCapabilities: ("upgrade/v1/drain" | "upgrade/v1/bridge-supervisor" | "upgrade/v1/bot-host-agent")[] | null;
+            missingCapabilities: string[] | null;
+            checks: Record<string, "unknown" | "passed" | "incompatible">;
+            lastReportedAt?: number | null | undefined;
             hostId: string | null;
             nodeId: string | null;
             version: string | null;
@@ -114,10 +120,6 @@ export declare function queryUpgrades(items: PlatformVersionInventoryItem[], cat
             lastSeenAt: number | null;
             authorized: boolean | null;
             observedAt: number | null;
-            observation: import("@dsh-mobile/protocol").UpgradeObservation | null;
-            missingUpgradeCapabilities: ("upgrade/v1/drain" | "upgrade/v1/bridge-supervisor" | "upgrade/v1/bot-host-agent")[] | null;
-            missingCapabilities: string[] | null;
-            checks: Record<string, "unknown" | "passed" | "incompatible">;
         }[];
     };
     gateway: {

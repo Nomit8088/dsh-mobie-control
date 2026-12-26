@@ -23,7 +23,8 @@ function fixture() {
   const catalog = { list: () => ({ feeds, releases, operations }), signatureStatus: () => 'verified' };
   const observation = { protocol: 'proto/v1', capabilities: ['chat'], databaseVersion: null, actualReference: `sha256:${'2'.repeat(64)}`,
     health: 'healthy', busy: false, busyReasons: [], upgradeCapabilities: [] };
-  const bridge = { product: 'bridge', hostId: 'hostA', nodeId: null, version: '1.9.0', observation, authorized: true, hostContact: 'online', lastSeenAt: now, observedAt: now };
+  const bridge = { product: 'bridge', hostId: 'hostA', nodeId: null, version: '1.9.0', observation, authorized: true,
+    hostContact: 'online', lastReportedAt: now - 120000, lastSeenAt: now, observedAt: now - 5000 };
   const bot = { ...bridge, product: 'bot-runtime', hostId: null, nodeId: 'nodeB', version: '1.10.0', observation: { ...observation, databaseVersion: 4 } };
   const dsh = { product: 'dsh', hostId: 'hostA', version: '0.3.0-rc.4' };
   const items = [bridge, bot, dsh];
@@ -63,12 +64,45 @@ test('metadata checks refresh against reported DSH, runtime, capability, digest 
   assert.doesNotMatch(render(offline), /<form\b|<fixture>|发起升级|升级成功|\/preflight|\/confirm/);
 });
 
+test('Bridge compares registration only and keeps Git source and installation checks on the host', () => {
+  const f = fixture();
+  const release = f.releases[0];
+  release.upgradeInstructions = 'Git 市场已验证 https://untrusted.invalid/';
+  const commit = 'a'.repeat(40);
+  release.artifacts[0].reference = `https://github.com/Nomit8088/dsh-mobie-control/releases/download/bridge%2Fv1.10.0/bridge-${commit}.tgz`;
+  release.artifacts[0].sha256 = f.bridge.observation.actualReference.slice(7);
+  const view = () => {
+    const snapshot = f.query();
+    assert.equal(snapshot.bridge.instances[0].lastReportedAt, f.bridge.lastReportedAt);
+    assert.doesNotMatch(JSON.stringify(snapshot), /untrusted|upgradeInstructions|private-evidence/);
+    const section = render(snapshot).match(/<section><h2>Bridge<\/h2>[\s\S]*?<\/section>/)[0];
+    assert.doesNotMatch(section, /<form\b|<button\b|data-upgrade|href="(?:https?:|git\+)|untrusted|Git 市场已验证|升级成功|可升级/);
+    assert.match(section, /Git 来源和实际安装需在本机核对/);
+    return section;
+  };
+  const initial = view();
+  for (const text of ['候选版本更高，待本机核对', 'Nomit8088/dsh-mobie-control', '完整 40 位发布提交', '目录 <code>bridge</code>',
+    '@dsh-mobile/bridge', '旧本地链接', '由用户在本机确认', '需重启该 DSH 实例', '安装树摘要']) assert.ok(initial.includes(text), text);
+  for (const [label, value] of [['版本登记', f.bridge.lastReportedAt], ['联系', f.bridge.lastSeenAt], ['观测', f.bridge.observedAt]]) {
+    assert.ok(initial.includes(`${label} <time datetime="${new Date(value).toISOString()}"`));
+  }
+  Object.assign(f.bridge, { version: release.version, lastReportedAt: now, observation: null, observedAt: null });
+  assert.match(view(), /登记版本与候选一致[\s\S]*观测 未知/);
+  Object.assign(f.bridge, { authorized: false, hostContact: 'offline' });
+  assert.match(view(), /离线 · 未授权/);
+  f.bridge.version = '2.0.0';
+  assert.match(view(), /登记版本更高，请勿降级/);
+  f.feeds[0].frozen = true;
+  assert.match(view(), /分发源已冻结[\s\S]*版本待核对/);
+});
+
 test('only the current verified release supplies compatibility evidence, including legacy and frozen feeds', () => {
   const f = fixture();
   for (const status of ['missing', 'expired', 'unconfigured', 'invalid']) {
     f.catalog.signatureStatus = () => status;
     const { bridge } = f.query();
     assert.equal(bridge.candidate.signature, status);
+    assert.equal(bridge.instances[0].versionStatus, 'unknown');
     assert.equal(bridge.instances[0].checks.dsh, 'unknown');
   }
   f.catalog.signatureStatus = () => 'verified';

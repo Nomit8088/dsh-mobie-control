@@ -1,5 +1,34 @@
 # Bridge 验证工具
 
+## P3 宿主切换探针
+
+用于验证 [rc.4 的安装、切换与恢复边界](../../docs/shared/implementation-facts.md#p3-宿主切换与恢复)。只在一次性 Linux 副本中运行，不能指向在用 profile。不同于常规回归，本探针会在隔离进程中主动制造崩溃，未加入 `pnpm test`。通过表示复现了记录的成功及失败行为，不授予升级权限。
+
+准备一个干净的同基线副本，使用 Linux 本地文件系统。用 Node.js 24.22.3 和 pnpm 11.7.0，在独立目录安装官方 `@deepseek-ai/dsh@0.3.0-rc.4` 及生产依赖，禁用安装脚本。CLI 包根下要有 `lib/profile-boot.js`、同版 JSONL 和 Cordis 4.2.1。使用单独的 HOME，`node` 与 `pnpm` 在同一工具目录。系统需有 GNU tar、iproute2、util-linux、`/proc` 和非特权用户命名空间支持。缺少隔离能力时停止，不在本机网络降级运行。
+
+```bash
+# 在一次性副本根目录，LAB 指向含 home、node/bin 和 cli 的独立绝对路径
+env -i HOME="$LAB/home" PATH="$LAB/node/bin:/usr/bin:/bin" pnpm install --frozen-lockfile
+env -i HOME="$LAB/home" PATH="$LAB/node/bin:/usr/bin:/bin" bash tools/bridge-probe/p3-namespace.sh "$LAB/cli"
+```
+
+- [入口](p3-namespace.sh)新建用户、挂载、网络、PID 命名空间，私有挂载测试域名映射，只有回环和 `100.80.1.9` 虚拟网卡，无默认路由。子进程完全退出后命名空间销毁。该网卡只验证本地 TLS 与路由条件，未入网 Tailscale。
+- [包源](p3-registry.mjs)只在回环提供固定包。基线取仓库构建，内部协议的工作区引用在临时清单中改为具体版本。候选从临时 TS 源码编译，修改版本和健康响应标记。`0.2.2` 导入失败、`0.2.3` 激活失败、`0.2.4` 下载失败。临时包未发布，未使用正式发布签名。不能把这个夹具当成制品下载或解包接口。
+- [主探针](p3-host.mjs)启动[真实 HTTPS 测试平台](p3-gateway-fixture.mjs)和三套独立 HOME，分开验证带热更新、无热更新和版本目录。每个[子进程](p3-profile.mjs)用 rc.4 的 `runProfile` 启动。网络拦截、记录加载来源及改名后自终止都只用于测试进程。用 `0.2.5` 分别验证数据目录只读、收到新策略时的启动中断。空会话由探针直接调用控制器或独立的 JSONL 后端创建，不提交提示词，不调用模型。
+- 终端首行给出随机的 `.tmp/p3-host.*`。核查 `events.jsonl` 的序号、单调耗时、`complete` 和进程退出码，失败运行也保留已记录的步骤。只导出复核过的事件和摘要。**整个目录含临时身份、管理员令牌及数据库**，不要打包、上传或复用。实验结束后按临时数据处理。
+
+### P3-A 市场安装和升级
+
+在上述一次性副本和私有网络内另跑以下命令。还需 Git、`git http-backend`、rc.4 的插件市场及索引解析包。不要指定开发工作区、在用 CLI 或真实链接目标。
+
+```bash
+env -i HOME="$LAB/home" PATH="$LAB/node/bin:/usr/bin:/bin" bash tools/bridge-probe/p3-namespace.sh "$LAB/cli" market
+```
+
+[市场夹具](p3-market.mjs)调用[产品构建](../release/bridge-stage.mjs)生成三个测试版本，只在临时仓库创建提交。用临时密钥签名目标清单并离线复核，由 DSH 正式解析器核对原始 GitHub 安装规格。传输测试把仓库 URL 换成回环服务，保留提交、目录和版本，重新序列化的测试索引未签名。两个主机场景各用独立测试平台，测试 Git 分支索引、直接 HTTPS 索引、子目录安装、同源更新和热更新关闭后的重启。夹具另造不兼容、浮动分支、错误目录和激活异常，不修改用户配置或正式版本。宿主进程调用插件管理器模拟本机确认，未操作图形界面。
+
+核查 `git-ready` 中的身份、业务握手、配置和会话摘要，核对 `signed-install` 中两次静态目录比对，以及 `link-target` 的原目录依赖。停机 `remove` 后单独核验并移走残留软链接，`add` 显式指定测试依赖源。`market` 模式退出时从新建的实验目录移除临时 Git、密钥和测试 profile，只留事件记录。异常中断仍需检查残留。结果边界见[宿主事实](../../docs/shared/implementation-facts.md#p3-a-原生市场)。
+
 ## 隔离宿主与托管链路
 
 ```powershell
