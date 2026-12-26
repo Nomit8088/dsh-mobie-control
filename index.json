@@ -1,0 +1,1 @@
+{"format":1,"plugins":[{"name":"@dsh-mobile/bridge","title":"Cetus Bridge","versions":[{"engines":{"dsh":"0.3.0-rc.4"},"publishTimestamp":1798265297,"source":{"commit":"41e55011397c893d80ae6266f53c046edca7fa0d","path":"bridge","type":"git","url":"https://github.com/Nomit8088/dsh-mobie-control"},"version":"2.0.0"}]}],"title":"Cetus"}
