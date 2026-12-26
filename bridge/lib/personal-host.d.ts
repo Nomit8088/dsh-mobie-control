@@ -13,6 +13,11 @@ interface Dependencies {
     pending(id: string): boolean;
     approval(session: TaskSessionLike): boolean;
     flush(session: TaskSessionLike): Promise<boolean | void> | undefined;
+    /** Read-only fallback matching CET-055 personal dispatch `sendRequestId` to its exact `rpcId` & `textDigest`. */
+    lookupConfigIntent?(sendRequestId: string, sessionId: string): {
+        rpcId: string;
+        digest: string;
+    } | undefined;
     authorize(): void;
 }
 /** Durable intent precedes the host call. Losing the response never grants another create or send. */

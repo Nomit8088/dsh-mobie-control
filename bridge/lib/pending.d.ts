@@ -81,6 +81,8 @@ export interface PendingManagerDeps {
     watchSession?: (sessionId: string) => void;
     claimFreshRequest?: (frame: WaterfallFrame) => (() => boolean) | undefined;
     onReminder?: (record: PendingRecord, state: "opened" | "closed", expiresAt: number) => void;
+    /** Lightweight session-level pending-interaction transition hook (zero content). */
+    onSessionPendingChange?: (sessionId: string, state: "needs_user" | "pending_resolved") => void;
     now?: () => number;
     retentionMs?: number;
     /** Cancel-frame grace before closed-unconfirmed; test hook (default 3000ms). */

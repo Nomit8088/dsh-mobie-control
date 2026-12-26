@@ -104,6 +104,10 @@ export interface BotDshAuthEpoch {
     membership: number;
     node: number;
 }
+export interface BotDshConfigPolicy {
+    mandatory: boolean;
+    revision: number;
+}
 export interface BotDshHostGrant {
     accountId: string;
     nodeId: string;
@@ -111,6 +115,7 @@ export interface BotDshHostGrant {
     nodeKeyFingerprint: string;
     grantEpoch: number;
     authEpoch: BotDshAuthEpoch;
+    configPolicy?: BotDshConfigPolicy;
 }
 export interface BotDshLease {
     schemaVersion: 1;
@@ -123,6 +128,26 @@ export interface BotDshLease {
     authEpoch: BotDshAuthEpoch;
     botHostGrantEpoch: number;
     policyRevision?: number;
+    issuedAt: number;
+    expiresAt: number;
+}
+export interface BotDshConfigLease {
+    schemaVersion: 1;
+    leaseId: string;
+    pairedLeaseId: string;
+    pairedLeaseDigest: string;
+    accountId: string;
+    nodeId: string;
+    nodeKeyFingerprint: string;
+    botId: string;
+    hostId: string;
+    hostPublicKey: string;
+    route: 'ordinary' | 'personal';
+    authEpoch: BotDshAuthEpoch;
+    botHostGrantEpoch: number;
+    policyRevision: number;
+    allowedMethods: ('dispatch/catalog' | 'dispatch/open' | 'dispatch/send' | 'dispatch/inspect')[];
+    enforcementMode: 'mandatory' | 'optional';
     issuedAt: number;
     expiresAt: number;
 }
@@ -351,6 +376,7 @@ export interface PlatformPayloads {
     'platform-time': PlatformTimeResponse;
     'session-share-receipt': SessionShareReceipt;
     'bot-dsh-lease': BotDshLease;
+    'bot-dsh-config-lease': BotDshConfigLease;
 }
 export type PlatformPurpose = keyof PlatformPayloads;
 export type PlatformSigned<T extends PlatformPurpose = PlatformPurpose> = T extends PlatformPurpose ? {
@@ -468,6 +494,14 @@ export declare const parsePlatformSigned: (v: unknown) => {
     audience: PlatformAudience;
     kid: string;
     payload: BotDshLease;
+    signature: string;
+} | {
+    schemaVersion: 1;
+    purpose: "bot-dsh-config-lease";
+    issuer: string;
+    audience: PlatformAudience;
+    kid: string;
+    payload: BotDshConfigLease;
     signature: string;
 } | null;
 export declare const parsePlatformTimeRequest: (v: unknown) => PlatformTimeRequest | null;

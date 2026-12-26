@@ -14,8 +14,9 @@ export declare class CollaborationService {
     private readonly get;
     private readonly activity;
     private readonly budget;
+    private readonly log?;
     private readonly writes;
-    constructor(controller: SessionControllerLike, get: (name: string) => unknown, activity: ActivityService, maxBytes?: number);
+    constructor(controller: SessionControllerLike, get: (name: string) => unknown, activity: ActivityService, maxBytes?: number, log?: (level: "info" | "warn" | "error", message: string) => void);
     supports(method: string): boolean;
     readTimelineSummary(args: {
         sessionId: string;

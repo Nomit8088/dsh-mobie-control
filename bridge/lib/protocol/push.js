@@ -3,6 +3,9 @@ import { platformCanonicalJson } from "./platform-sign.js";
 import { isPlatformBase64url, platformExact, platformInteger } from "./platform.js";
 import { sha256, toHex, utf8 } from "./util.js";
 export const PUSH_CAPABILITY = 'push/v1';
+export const APP_EVENTS_CAPABILITY = 'app-events/v1';
+export const APP_EVENTS_CAPABILITY_HEADER = 'x-cetus-app-events';
+export const PRIVATE_APPROVAL_HEADER = 'x-cetus-private-approval';
 export const PLATFORM_PUSH_CAPABILITIES_VERSION_HEADER = 'x-platform-push-version';
 export const PLATFORM_PUSH_CAPABILITIES_VERSION = '2';
 export const PLATFORM_PUSH_CAPABILITIES_PATH = '/api/v1/trust/push';
@@ -69,9 +72,12 @@ const turnTarget = { kind: literal('session/turn-ended'), sessionId: reference }
 const pendingTarget = { kind: (v) => v === 'approval/request' || v === 'question/request', sessionId: reference, pendingId: reference };
 export function parsePushCapabilities(value) {
     return platformParseData(value, v => {
-        if (!platformExact(v, { ...schema,
+        const base = { ...schema,
             capabilities: unique(1, literal(PUSH_CAPABILITY)),
-            providers: unique(PUSH_PROVIDERS.length, anyProvider) }))
+            providers: unique(PUSH_PROVIDERS.length, anyProvider) };
+        const hasAppEvents = (a) => Array.isArray(a) && a.length === 1 && a[0] === APP_EVENTS_CAPABILITY;
+        if (!(platformExact(v, base) || platformExact(v, { ...base, appEvents: hasAppEvents })
+            || platformExact(v, { ...base, appEvents: hasAppEvents, privateApproval: x => x === true })))
             return false;
         const cap = v;
         return cap.capabilities.length === 0 ? cap.providers.length === 0 : cap.providers.length >= 1;

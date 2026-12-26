@@ -39,6 +39,7 @@ export * from "./platform-version.js";
 export * from "./platform-nas.js";
 export * from "./push.js";
 export * from "./push-webhook.js";
+export * from "./platform-events.js";
 export * from "./bot.js";
 export * from "./bot-google.js";
 export * from "./bot-cli-connectors.js";

@@ -93,6 +93,7 @@ export declare class Bridge {
     private stopEnvironmentSync?;
     private stopEnvironmentSetup?;
     private stopHostSkills?;
+    private skillLibraryResolution?;
     private readonly nas;
     private admin;
     /** Bearer token guarding every /admin/* route (docs/shared/security.md). */
@@ -169,10 +170,13 @@ export declare class Bridge {
     private putTaskContext;
     private takeTaskContext;
     private personalHost?;
+    private dispatchConfig?;
+    private dispatchWatch?;
     private observations?;
     private observationHost;
     personalAuthorized(scope: string, botId: string): boolean;
     private timelineBindingAllowed;
+    private dispatchConfigDeps;
     private handleBotDshRequest;
     private handleRequest;
     private handleNasRequest;
@@ -188,6 +192,7 @@ export declare class Bridge {
     private platformListScope;
     private retireSessionRecipient;
     private canListSessionReferences;
+    private collaborationRejection;
     private canCollaborate;
     private platformCapabilities;
     private handleSharedBusiness;
@@ -250,6 +255,8 @@ export declare class Bridge {
      */
     private resolveCreateWorkspace;
     private requirePending;
+    /** Redacted personal skill library status for /debug and the owner Web panel (always present, never carries paths/tokens). */
+    skillLibraryStatus(): unknown;
     adminDebug(): Record<string, unknown>;
     private adminInfo;
     private log;

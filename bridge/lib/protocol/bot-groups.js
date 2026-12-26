@@ -4,6 +4,7 @@ import { BOT_GROUP_MAX_BOTS, BOT_GROUP_MAX_TITLE, isBotGroupId } from "./bot-gro
 import { parseBotDshDispatches } from "./bot-dsh.js";
 import { isBotMemoryChangeEvents, isBotMemoryItem, parseBotMemoryClearArgs, parseBotMemoryDeleteArgs, parseBotMemoryListArgs, parseBotMemorySearchArgs, parseBotMemoryUpsertArgs, } from "./bot-memory.js";
 import { isBotConnectorHints, isBotTurnSources } from "./bot-turn-sources.js";
+import { isBotGroupPushEventId } from "./bot-push.js";
 import { platformParseData } from "./platform-data.js";
 import { platformExact, platformInteger } from "./platform.js";
 export { BOT_GROUP_MAX_BOTS, BOT_GROUP_MAX_TITLE, isBotGroupId } from "./bot-group-base.js";
@@ -206,13 +207,13 @@ const pushFields = {
     "bot/group/tool/progress": v => record(v, { ...speakerFrame, toolCallId: token, toolName: singleLine(128),
         phase: oneOf(["started", "progress", "completed", "failed", "awaiting_confirmation"]), at: platformInteger,
     }, { ...speakerOption, summary: stringUpTo(2048) }),
-    "bot/group/confirm/request": v => record(v, { ...speakerFrame, confirmation: checkBotGroupConfirmation }, speakerOption),
+    "bot/group/confirm/request": v => record(v, { ...speakerFrame, confirmation: checkBotGroupConfirmation }, { ...speakerOption, pushEventId: isBotGroupPushEventId }),
     "bot/group/confirm/closed": v => record(v, { ...speakerFrame, confirmId: token }, speakerOption),
     "bot/group/turn/terminal": v => record(v, { ...speakerFrame, status: turnStatus, finishedAt: platformInteger }, {
         ...speakerOption, queuedBotIds: botIds, message: isBotGroupMessage, error: wireError,
     }),
-    "bot/group/chain/terminal": v => record(v, { ...chain, status: chainStatus, finishedAt: platformInteger }, { reason: oneOf(["mention_required"]), error: wireError }),
-    "bot/group/message/created": v => record(v, { ...groupIdField, message: isBotGroupMessage }),
+    "bot/group/chain/terminal": v => record(v, { ...chain, status: chainStatus, finishedAt: platformInteger }, { reason: oneOf(["mention_required"]), error: wireError, pushEventId: isBotGroupPushEventId }),
+    "bot/group/message/created": v => record(v, { ...groupIdField, message: isBotGroupMessage }, { pushEventId: isBotGroupPushEventId }),
     "bot/group/changed": v => record(v, { ...groupIdField, change: oneOf(["configuration", "cleared", "deleted"]) }),
 };
 export function checkBotGroupPushFrame(value) {

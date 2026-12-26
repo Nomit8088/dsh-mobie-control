@@ -1,5 +1,6 @@
 import { type PlatformSigned } from "./platform.ts";
 import { BOT_CAP_DSH_TIMELINE_READ } from "./bot-dsh-timeline.ts";
+import { BOT_DSH_CONFIG } from "./bot-dispatch-config.ts";
 export declare const BOT_DSH_PATH: "/mobile/bot-v1";
 export declare const BOT_CAP_DSH_DISPATCH: "bot/v1/dsh-dispatch";
 export declare const PLATFORM_APP_BOT_DSH_HOSTS_PATH: "/api/v1/app/bot-dsh/hosts";
@@ -58,6 +59,11 @@ export interface BotDshOffer {
         capability: typeof BOT_CAP_DSH_TIMELINE_READ;
         scopeDigest: string;
     };
+    readonly config?: {
+        capability: typeof BOT_DSH_CONFIG;
+        configLease: PlatformSigned<"bot-dsh-config-lease">;
+        scopeDigest: string;
+    };
 }
 export interface BotDshChallenge {
     readonly t: "platform/bot-challenge";
@@ -75,6 +81,7 @@ export type BotDshBridgeReply = BotDshChallenge | {
     readonly schemaVersion: 1;
     readonly observe?: typeof BOT_DSH_OBSERVE;
     readonly timeline?: typeof BOT_CAP_DSH_TIMELINE_READ;
+    readonly config?: typeof BOT_DSH_CONFIG;
 } | {
     readonly t: "platform/bot-rejected";
     readonly schemaVersion: 1;
@@ -108,7 +115,7 @@ export declare const parseBotDshGrantRequest: (v: unknown) => BotDshGrantRequest
 export declare const parseBotDshLeaseRequest: (v: unknown) => BotDshLeaseRequest | null;
 export declare function parseBotDshSignedLease(v: unknown): PlatformSigned<"bot-dsh-lease"> | null;
 export declare const parseBotDshOffer: (v: unknown) => BotDshOffer | null;
-export declare function isBotDshAccepted(v: unknown, observe: boolean, timeline?: boolean): boolean;
+export declare function isBotDshAccepted(v: unknown, observe: boolean, timeline?: boolean, config?: boolean): boolean;
 /** One exact request has one current snapshot. No event history or continuation cursor is exposed. */
 export interface DshObserveRequest {
     sessionId: string;

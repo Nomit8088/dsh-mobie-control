@@ -270,6 +270,14 @@ export declare const BOT_ERROR_DEFINITIONS: {
         readonly retryable: false;
         readonly message: "DSH did not confirm the result; check the original host and session before retrying";
     };
+    readonly "dispatch/config-mismatch": {
+        readonly retryable: false;
+        readonly message: "dispatch model configuration does not match target or binding";
+    };
+    readonly "dispatch/config-unavailable": {
+        readonly retryable: true;
+        readonly message: "dispatch model configuration capability is unavailable";
+    };
     readonly "timeline/not-found": {
         readonly retryable: false;
         readonly message: "requested DSH Timeline tree was not found";
@@ -377,6 +385,18 @@ export declare const BOT_ERROR_DEFINITIONS: {
     readonly "confirm/closed": {
         readonly retryable: false;
         readonly message: "confirmation card is closed";
+    };
+    readonly "private/stale": {
+        readonly retryable: false;
+        readonly message: "private record has changed";
+    };
+    readonly "private/conflict": {
+        readonly retryable: false;
+        readonly message: "operationId already bound to a different decision";
+    };
+    readonly "private/result-unknown": {
+        readonly retryable: false;
+        readonly message: "check the original private operation before continuing";
     };
     readonly "schedule/not-found": {
         readonly retryable: false;
@@ -882,6 +902,8 @@ export interface BotDeliverableChunk {
     readonly eof: boolean;
 }
 export interface BotPendingConfirmation {
+    /** Server attestation for a live turn started without private approvals. */
+    readonly legacyLive?: true;
     readonly confirmId: string;
     readonly turnId: string;
     readonly toolCallId: string;
@@ -917,17 +939,42 @@ export interface BotTurnUsage {
     readonly outputTokens: number;
     readonly totalTokens: number;
 }
+export type BotDispatchReceiptMilestone = "needs_user" | "succeeded" | "turn_end" | "failed" | "interrupted" | "cancelled";
+export interface BotDispatchReceiptMeta {
+    readonly dispatchId: string;
+    readonly attemptId: string;
+    readonly milestone: BotDispatchReceiptMilestone;
+    readonly hostId: string;
+    readonly hostName: string;
+    readonly workspaceName: string;
+    readonly sessionId?: string;
+    readonly files?: readonly {
+        readonly ref: string;
+        readonly name: string;
+    }[];
+    readonly verifiedAt?: number;
+}
+export interface BotHistoryItemError {
+    readonly code: string;
+    readonly message: string;
+}
 export interface BotHistoryItem {
     readonly messageId: string;
     readonly role: "user" | "assistant" | "system" | "tool";
     readonly text: string;
     readonly createdAt: number;
+    /** Durable server-bound turn identifier for assistant replies (never inferred on client). */
+    readonly turnId?: string;
     readonly sources?: readonly BotTurnSource[];
     readonly connectorHints?: readonly BotConnectorHint[];
     readonly memoryEvents?: readonly BotMemoryChangeEvent[];
     readonly dshDispatches?: readonly BotDshDispatchReceipt[];
+    /** Controlled follow-up receipt emitted on authoritative task milestones (no LLM turn). */
+    readonly dispatchReceipt?: BotDispatchReceiptMeta;
     /** Only with `bot/v1/thread-suggest`, on assistant items. */
     readonly threadSuggestion?: BotThreadSuggestion;
+    /** Persisted failure metadata for user turns that never committed to Mastra memory. */
+    readonly turnError?: BotHistoryItemError;
 }
 export interface BotHistoryPage {
     readonly threadId: string;
@@ -1039,6 +1086,11 @@ export interface BotContextV1 {
     readonly memory?: BotMemoryContext;
     /** Explicit node support. Requires {@link BOT_CAP_THREADS}. */
     readonly threadsSummary?: BotThreadsContext;
+    /** Private extensions require explicit acceptance. Legacy nodes echo unrecognized caps. */
+    readonly privateRecords?: true;
+    readonly privateApproval?: true;
+    readonly replyActions?: true;
+    readonly dispatchConfig?: true;
     /** Explicit node support. Requires {@link BOT_CAP_AGENT_PROFILE}. */
     readonly agentProfile?: true;
     /** Explicit node support. Requires {@link BOT_CAP_SKILLS}. */

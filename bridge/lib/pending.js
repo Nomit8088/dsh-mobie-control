@@ -263,6 +263,7 @@ export class PendingManager {
             this.bumpRevision();
             this.broadcastRecord(record);
             this.openReminder(record, fresh);
+            this.deps.onSessionPendingChange?.(record.sessionId, "needs_user");
             return;
         }
         const questions = Array.isArray(request.questions) ? request.questions : [];
@@ -294,6 +295,7 @@ export class PendingManager {
         this.bumpRevision();
         this.broadcastRecord(record);
         this.openReminder(record, fresh);
+        this.deps.onSessionPendingChange?.(record.sessionId, "needs_user");
     }
     onCancel(eventId) {
         const pendingId = this.byEventId.get(eventId);
@@ -1154,6 +1156,16 @@ export class PendingManager {
             at: closedAt,
         });
         this.deps.broadcast(frame, record.sessionId);
+        const hasMorePending = [...this.live.values()].some(item => item.sessionId === record.sessionId);
+        const settled = reason !== "revoked" && reason !== "host-restarted" && reason !== "closed-unconfirmed";
+        if (hasMorePending || settled) {
+            try {
+                this.deps.onSessionPendingChange?.(record.sessionId, hasMorePending ? "needs_user" : "pending_resolved");
+            }
+            catch {
+                // Never allow an observer failure to break pending settlement.
+            }
+        }
         this.scheduleRetentionCleanup();
     }
     scheduleRetentionCleanup() {

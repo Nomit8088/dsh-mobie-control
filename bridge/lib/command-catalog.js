@@ -84,11 +84,26 @@ export class CommandCatalogService {
         const agent = sessionId === undefined ? undefined : await this.resolve(bounded(sessionId, "sessionId"));
         const signal = AbortSignal.timeout(15_000);
         const cwd = agent === undefined ? request.cwd : await this.cwd(agent, signal);
+        let presetLease;
+        if (agent === undefined) {
+            const presets = this.optional("agentPresets");
+            if (typeof presets?.acquireScope === "function") {
+                try {
+                    presetLease = await presets.acquireScope(request.preset);
+                }
+                catch {
+                    if (request.preset !== undefined)
+                        throw new BridgeError("agent-preset/not-found");
+                    presetLease = undefined;
+                }
+            }
+        }
+        const scope = agent ?? presetLease?.key;
         let listed;
         try {
             listed = await this.skills().list({
                 ...(cwd === undefined || cwd.length === 0 ? {} : { cwd }),
-                ...(agent === undefined ? {} : { scope: agent }),
+                ...(scope === undefined ? {} : { scope }),
                 signal,
             });
         }
@@ -96,6 +111,12 @@ export class CommandCatalogService {
             if (error instanceof BridgeError)
                 throw error;
             throw new BridgeError("skill/unavailable");
+        }
+        finally {
+            try {
+                await presetLease?.[Symbol.asyncDispose]?.();
+            }
+            catch { /* ignore dispose failure */ }
         }
         const commands = this.commands();
         const skills = (Array.isArray(listed) ? listed : []).flatMap((item) => {

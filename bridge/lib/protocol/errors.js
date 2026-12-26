@@ -163,6 +163,8 @@ export const ERROR_DEFINITIONS = {
     "dsh/target-changed": { retryable: false, message: "task target no longer exists or is no longer bound" },
     "dsh/host-offline": { retryable: true, message: "DSH host is offline" },
     "dsh/result-unknown": { retryable: false, message: "DSH result is unknown; reconcile the original request" },
+    "dispatch/config-mismatch": { retryable: false, message: "dispatch model configuration does not match target or binding" },
+    "dispatch/config-unavailable": { retryable: false, message: "dispatch model catalog or configuration is unavailable" },
     "timeline/truncated": { retryable: false, message: "Timeline snapshot was truncated" },
     "timeline/not-found": { retryable: false, message: "Timeline tree not found" },
     "dev-preview/unavailable": { retryable: false, message: "当前电脑未开放本地网页预览" },

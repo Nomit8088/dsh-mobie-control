@@ -28,6 +28,7 @@ export declare class CommandCatalogService {
     listSkills(request: {
         sessionId?: string;
         cwd?: string;
+        preset?: string;
     }): Promise<{
         skills: HostSkillSummary[];
         truncated?: boolean;
