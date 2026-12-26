@@ -6,7 +6,7 @@
 
 | 产品 | 包 | 当前源码版本 | Tag |
 | --- | --- | --- | --- |
-| DSH 插件 | `@dsh-mobile/bridge` | 0.2.0 | `bridge/v0.2.0` |
+| DSH 插件 | `@dsh-mobile/bridge` | 2.0.0 | `bridge/v2.0.0` |
 | Android App | `@dsh-mobile/mobile` | 0.7.16 / versionCode 42 | `app/v0.7.16` |
 | Gateway | `@dsh-mobile/gateway` | 0.2.0 | `gateway/v0.2.0` |
 
@@ -41,8 +41,8 @@ pnpm release:check app --json
 版本命令默认只预览，显式 `--write` 才修改版本源：
 
 ```powershell
-pnpm release:version bridge 0.2.1
-pnpm release:version bridge 0.2.1 --write
+pnpm release:version bridge 2.0.1
+pnpm release:version bridge 2.0.1 --write
 
 pnpm release:version app 0.6.6 --android-version-code 20
 pnpm release:version app 0.6.6 --android-version-code 20 --write
@@ -82,6 +82,8 @@ prepare 的 `checks: not-run` 表示仅做版本/Git 预检，不是测试通过
 相关文件：[发布工具](../tools/release/module-release.mjs)、[版本检查测试](../tools/release/module-release.test.mjs)、[兼容规则](shared/compatibility.md)。
 
 ## Bridge 原生市场发行
+
+`bridge/v2.0.0` 标记源码。`cetus-bridge` 分支保留独立编译的 Git 对象。先核对签名清单、制品和索引，完成分发及登记后才开放 `cetus-market`。使用本地链接的主机须按[迁移指南](bridge/development.md#原生市场安装与升级)先切到同版 Git 来源。`0.2.0` 迁移材料仅适用于对应基线，不能代替新版索引。
 
 发布者从核过版本、构建、类型与测试的干净源码开始，按冻结锁文件安装依赖。准备独立的发行工作目录 `$repo`，其父级不能混入工作区配置。在同一 GitHub 仓库的独立发行分支保留固定的 `bridge/`，提交中只放发行文件，勿混入源码根、安装钩子、软链或密钥。源码 tag 规则不变，另记源码与发行提交的对应关系。下列命令从源码根运行，均不会提交或上传。
 

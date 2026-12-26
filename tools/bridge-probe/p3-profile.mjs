@@ -8,6 +8,7 @@ import { join, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import WebSocket from 'ws';
+import { fixture } from './p3-versions.mjs';
 
 const { HOME: root, DSH_HOME: home, PROBE_CLI: cli, PROBE_REGISTRY: registry } = process.env;
 assert(process.send && process.platform === 'linux' && process.cwd() === root && home === join(root, '.dsh'));
@@ -152,11 +153,11 @@ process.on('message', async ({ action, version }) => {
         const change = await manager.updateBundle(name, target, { spec, registry, requestId: 'p3-market' });
         result = { step: change.step, target: summary(change.result), restore: summary(change.restore) };
       }
-    } else if (action === 'install') result = summary(await manager.installBundle(`${name}@0.2.0`, { registry, saveExact: true }));
+    } else if (action === 'install') result = summary(await manager.installBundle(`${name}@${fixture.base}`, { registry, saveExact: true }));
     else if (action === 'remove') result = summary(await manager.removeBundle(name));
     else if (action === 'update' || action === 'crash') {
       crash = action === 'crash';
-      assert.match(version, /^0\.2\.[1-4]$/);
+      assert([fixture.upgrade, fixture.importFailure, fixture.applyFailure, fixture.downloadFailure].includes(version));
       const change = await manager.updateBundle(name, version, { registry, requestId: 'p3-probe' });
       result = { step: change.step, target: summary(change.result), restore: summary(change.restore) };
     } else if (action === 'open-fixture' || action === 'close-fixture') {

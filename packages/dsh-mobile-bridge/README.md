@@ -4,7 +4,7 @@
 
 [主机资源互斥](../../docs/bridge/development.md)提供独立验证入口，生产执行路径未启用。
 
-状态：当前维护。`@dsh-mobile/bridge` 是加载到电脑 DSH 的 Cordis 插件。源码版本为 `0.2.0`，发布与 tag 规则见[独立发布](../../docs/releases.md)。仅面向 DSH `0.3.0-rc.4` 和 Node.js `^24.22.3 || >=26.13.1`，原历史域 provider 要求同版 JSONL 后端，宿主服务的可用范围以实际协商和[宿主实现事实](../../docs/shared/implementation-facts.md)为准。
+`@dsh-mobile/bridge` 是加载到电脑 DSH 的 Cordis 插件。源码版本为 `2.0.0`，发布与 tag 规则见[独立发布](../../docs/releases.md)。仅面向 DSH `0.3.0-rc.4` 和 Node.js `^24.22.3 || >=26.13.1`，原历史域 provider 要求同版 JSONL 后端，宿主服务的可用范围以实际协商和[宿主实现事实](../../docs/shared/implementation-facts.md)为准。
 
 [受管任务](../../docs/shared/protocol.md#受管任务协议)默认关闭。生产配置至多登记发现，不能开放受管写入或附件分片。旧写配置也可能触发宿主库恢复，升级前核对[兼容规则](../../docs/shared/compatibility.md)。
 

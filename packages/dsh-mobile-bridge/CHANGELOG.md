@@ -1,8 +1,12 @@
 # Bridge 变更记录
 
-本模块独立使用 `bridge/v<version>` 命名 tag。当前 [package.json](package.json) 与 [运行时版本常量](src/types.ts) 为 **0.2.0**；版本归档不表示已创建 tag、安装或发布，不追认历史发布。
+本模块独立使用 `bridge/v<version>` 命名 tag。当前 [package.json](package.json) 与 [运行时版本常量](src/types.ts) 为 **2.0.0**。源码归档、离线签发、市场开放及主机安装分别核实。
 
 ## Unreleased
+
+## 2.0.0 · 2026-12-26
+
+本版要求 DSH `0.3.0-rc.4`，沿用 `mobile/v3`。安装或更新须在本机确认，首次从开发链接迁移前请阅读[本机操作与恢复说明](../../docs/bridge/development.md#原生市场安装与升级)。
 
 - 支持[原生市场发行与本机确认更新](../../docs/bridge/development.md#原生市场安装与升级)。独立发行目录内置私有协议，离线核对签名清单、固定 Git 提交、索引和包字节。开发环境仍可用工作区链接。Gateway 不获得执行权限。
 

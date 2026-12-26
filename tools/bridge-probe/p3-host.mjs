@@ -11,6 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import WebSocket from 'ws';
 import { startProbeGateway } from './p3-gateway-fixture.mjs';
 import { probeRegistry } from './p3-registry.mjs';
+import { fixture } from './p3-versions.mjs';
 
 const scratch = realpathSync(process.env.HOME);
 assert.equal(process.platform, 'linux');
@@ -206,7 +207,7 @@ async function managerProbe() {
   assert(host.run);
   await host.run();
   const installed = await host.run('install');
-  assert.equal(installed.observation?.spec, '0.2.0');
+  assert.equal(installed.observation?.spec, fixture.base);
   assert(installed.observation.bound);
   const first = await check('manager', true);
   const modules = join(profile('manager'), 'node_modules');
@@ -223,20 +224,20 @@ async function managerProbe() {
   const reinstalled = await host.run('install');
   assert.notEqual(reinstalled.observation.bound?.providerGeneration, installed.observation.bound.providerGeneration);
   assert.equal((await check('manager')).identity, first.identity);
-  for (const version of ['0.2.4', '0.2.3', '0.2.2', '0.2.1']) {
+  for (const version of [fixture.downloadFailure, fixture.applyFailure, fixture.importFailure, fixture.upgrade]) {
     const update = await host.run('update', version);
     assert(update.observation);
     const status = await afterUpdate(version);
     record('after-update', { requested: version, status });
-    const success = version === '0.2.1';
+    const success = version === fixture.upgrade;
     assert.equal(update.result.target.application, success ? 'applied' : 'failed');
     if (!success) assert.equal(update.result.restore.application, 'applied');
-    assert.equal(status.version, success ? version : '0.2.0');
+    assert.equal(status.version, success ? version : fixture.base);
     assert.equal(status.mobile, 101);
     assert.equal(status.candidateCode, success);
     assert.equal(status.identity, first.identity);
   }
-  const crash = await host.run('crash', '0.2.3');
+  const crash = await host.run('crash', fixture.applyFailure);
   assert.equal(crash.exit?.signal, 'SIGKILL');
   const restarted = await launch('manager');
   const observed = (await restarted.run()).observation;
@@ -251,26 +252,26 @@ async function noHmrProbe() {
   setup(label);
   const empty = await launch(label);
   const installed = await empty.run('install');
-  assert(!installed.observation.hmr && installed.observation.packageVersion === '0.2.0');
+  assert(!installed.observation.hmr && installed.observation.packageVersion === fixture.base);
   await empty.stop();
   const sibling = await launch(label);
   const initial = (await sibling.run()).observation;
-  assert(!initial.hmr && initial.bound.bridgeVersion === '0.2.0');
+  assert(!initial.hmr && initial.bound.bridgeVersion === fixture.base);
   const healthy = await check(label, true);
-  const updated = await sibling.run('update', '0.2.3');
+  const updated = await sibling.run('update', fixture.applyFailure);
   const live = await readiness(label);
   record('no-hmr-disk-vs-running', { applied: updated.result.target.application, selected: updated.observation.packageVersion,
     running: live.version, admitted: live.mobile, identityPreserved: live.identity === healthy.identity });
   assert.equal(updated.result.target.application, 'restart-required');
-  assert.equal(updated.observation.packageVersion, '0.2.3');
-  assert.equal(live.version, '0.2.0');
+  assert.equal(updated.observation.packageVersion, fixture.applyFailure);
+  assert.equal(live.version, fixture.base);
   assert.equal(live.mobile, 101);
   await sibling.stop();
   for (let restart = 1; restart <= 2; restart++) {
     const failed = await launch(label);
     const info = (await failed.run()).observation;
     assert(info.rows.some(([id, phase]) => id === name && phase === 'failed'));
-    assert.equal(info.packageVersion, '0.2.3');
+    assert.equal(info.packageVersion, fixture.applyFailure);
     await assert.rejects(readiness(label), /fetch failed/);
     record('no-hmr-restart', { restart, autoRestored: false, provider: info.provider, rows: info.rows });
     await failed.stop();
@@ -310,7 +311,7 @@ async function coldProbe(template) {
   cpSync(template, join(root, 'node_modules'), { recursive: true, filter: path => path !== join(template, name) });
   mkdirSync(join(profile(label), 'node_modules/@dsh-mobile'), { recursive: true });
   symlinkSync(link, join(profile(label), 'node_modules', name));
-  for (const version of ['0.2.0', '0.2.1', '0.2.3', '0.2.5']) {
+  for (const version of [fixture.base, fixture.upgrade, fixture.applyFailure, fixture.interrupted]) {
     const artifact = registry.packages[version];
     assert.equal(digest(artifact.path), artifact.sha256);
     mkdirSync(slot(version), { recursive: true });
@@ -357,7 +358,7 @@ async function coldProbe(template) {
     }
     const internal = await host.run('internal-handshake');
     assert.equal(internal.result, 101);
-    assert.equal(ready.candidateCode, version === '0.2.1');
+    assert.equal(ready.candidateCode, version === fixture.upgrade);
     const facts = { identity: ready.identity, physicalDomain: observation.bound.physicalDomain, data: statSync(data).ino,
       config: digest(patch), dependencies: observation.dependencies, sessions: observation.bound.sessions };
     assert.equal(facts.config, configHash);
@@ -369,25 +370,25 @@ async function coldProbe(template) {
     record('fixture-open', { pid: host.pid, version, tree: observation.bound.tree, mobile: released.mobile, pinned: released.pinned, facts });
     return { ...host, tree: observation.bound.tree };
   }
-  select('0.2.0');
-  const first = await boot('0.2.0', true);
+  select(fixture.base);
+  const first = await boot(fixture.base, true);
   // A redirect while a process is live does not change its imports. Inspect it before any restart.
-  select('0.2.1');
+  select(fixture.upgrade);
   const stillOld = await readiness(label);
-  assert.equal(stillOld.version, '0.2.0');
+  assert.equal(stillOld.version, fixture.base);
   assert.equal(stillOld.candidateCode, false);
   record('stale-process', { pid: first.pid, selected: read(join(link, 'package.json')).version, running: stillOld.version });
-  select('0.2.0');
+  select(fixture.base);
   await first.run('close-fixture');
   assert.equal((await readiness(label)).mobile, 'reset');
   await first.stop();
-  select('0.2.1');
-  const second = await boot('0.2.1');
+  select(fixture.upgrade);
+  const second = await boot(fixture.upgrade);
   assert.notEqual(first.tree, second.tree);
   await second.run('close-fixture');
   await second.stop();
   const point = stopped();
-  select('0.2.3');
+  select(fixture.applyFailure);
   const failed = await launch(label);
   if (failed.run) {
     const info = (await failed.run()).observation;
@@ -400,7 +401,7 @@ async function coldProbe(template) {
   assert.deepEqual(untouched, point);
   // This mount only exists in this run's private mount namespace, and targets a new fixture directory.
   assert.equal(realpathSync(data), join(scratch, 'cold/data'));
-  select('0.2.5');
+  select(fixture.interrupted);
   execFileSync('mount', ['--bind', data, data]);
   try {
     execFileSync('mount', ['-o', 'remount,bind,ro', data]);
@@ -413,8 +414,8 @@ async function coldProbe(template) {
     await readOnly.stop();
   } finally { execFileSync('umount', ['--', data]); }
   assert.deepEqual(stopped(), point);
-  select('0.2.1');
-  const restored = await boot('0.2.1');
+  select(fixture.upgrade);
+  const restored = await boot(fixture.upgrade);
   assert.equal(restored.tree, second.tree);
   record('cold-restored', { tree: restored.tree, oldPid: second.pid, newPid: restored.pid });
   await restored.run('close-fixture');
@@ -464,7 +465,7 @@ async function coldProbe(template) {
     payload: { hostId, accountId: gateway.accountId, status: 'enabled' } });
   assert.equal(operation.status, 'pending_sync');
   record('control-queued', { before, gateway: gateway.snapshot(hostId) });
-  select('0.2.5');
+  select(fixture.interrupted);
   const interrupted = await launch(label, 'authority');
   const exit = await Promise.race([interrupted.exited, delay(25_000, {}, { ref: false })]);
   assert.equal(exit.signal, 'SIGKILL');
@@ -472,7 +473,7 @@ async function coldProbe(template) {
   record('control-crash-before-opening', { before, after, gateway: gateway.snapshot(hostId) });
   assert(after.floor > after.witness && after.floor === after.anchor && !after.matches);
   // Diagnostic only. No automatic data restoration. Confirm what the previous executable can actually admit.
-  select('0.2.1');
+  select(fixture.upgrade);
   const previous = await launch(label);
   const observation = (await previous.run()).observation;
   const old = await readiness(label, true);

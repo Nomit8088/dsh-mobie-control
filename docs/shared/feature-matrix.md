@@ -2,7 +2,7 @@
 
 ## Bridge 原生市场 P3-A
 
-在 `28beca5` 加本轮工作区增量上验证。Windows 执行 `pnpm test:release`、Gateway 专项和正式构建。Linux / WSL2 的独立 DSH `0.3.0-rc.4` 运行[市场探针](../../tools/bridge-probe/README.md#p3-a-市场安装和升级)，覆盖 Git 子目录、市场兼容判断、临时签名与实装比对、激活异常恢复、重启以及链接迁移边界。[宿主事实](implementation-facts.md#p3-a-原生市场)记录确认与失败语义。
+`06d19458` 对应 `0.2.0` 迁移基线。Windows 执行 `pnpm test:release`、Gateway 专项和正式构建。Linux / WSL2 的独立 DSH `0.3.0-rc.4` 运行[市场探针](../../tools/bridge-probe/README.md#p3-a-市场安装和升级)，覆盖 Git 子目录、市场兼容判断、临时签名与实装比对、激活异常恢复、重启以及链接迁移边界。[宿主事实](implementation-facts.md#p3-a-原生市场)记录确认与失败语义。
 
 本机用户仍须按[安装指南](../bridge/development.md#原生市场安装与升级)核对并确认。真实公网仓库与权限、图形界面点击、在用 profile、Windows 原生宿主切换、手机和真实 Tailnet 待验。未发布，未开放 Gateway 远程执行。
 
@@ -113,7 +113,7 @@ Android [Bot 私聊回复与阅读定位](../app/development.md#私聊回复与�
 
 [个人队列](protocol.md#个人工作台队列)、工作区调度和 DSH Web 面板处于隔离候选验证阶段。目标版本为 DSH `0.3.0-rc.4`。隔离 Web 与 Chromium 已验证加载及队列操作，授权和节点使用测试数据。真实 Android 设备、本人审批和实际网络下的多端联合验收仍待完成。
 
-状态：当前维护。源码基线为 App 0.7.11 / Android versionCode 37、Bridge 0.2.0、Gateway 0.2.0、Bot Runtime 0.1.0。环境结论以目标部署、实际宿主和设备记录为准。[发布规范](../releases.md)
+当前源码为 App 0.7.16 / Android versionCode 42、Bridge 2.0.0、Gateway 0.2.0、Bot Runtime 0.1.0。环境结论以目标部署、实际宿主和设备记录为准。[发布规范](../releases.md)
 
 ## 三端弱网恢复
 

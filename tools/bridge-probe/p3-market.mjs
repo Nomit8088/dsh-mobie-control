@@ -12,6 +12,7 @@ import { generate } from 'selfsigned';
 import { bridgeMarketIndex, runBridgeMarket } from '../release/bridge-market.mjs';
 import { runReleaseManifest } from '../release/release-manifest.mjs';
 import { generateEd25519Identity } from '../../packages/mobile-protocol/src/index.ts';
+import { fixture } from './p3-versions.mjs';
 
 const hostname = 'gateway.fixture.example.com';
 const folder = 'bridge';
@@ -65,7 +66,7 @@ async function signedRelease(scratch, repo, cli, commit) {
   const verify = installed => runBridgeMarket(['verify', ...pinned, ...materials, '--input', signed, '--index', index,
     ...installed ? ['--installed-dir', installed] : []]);
   const proof = await verify();
-  assert(proof.verified && proof.version === '0.2.1');
+  assert(proof.verified && proof.version === fixture.upgrade);
   const content = JSON.parse(readFileSync(index));
   const [entry] = parseMarketIndex(content, 'git+https://github.com/Nomit8088/dsh-mobie-control.git?ref=cetus-market').plugins;
   const { spec } = marketInstallTarget(entry.name, entry.versions[0]);
@@ -77,7 +78,7 @@ export async function serveMarket(scratch, registry, cli) {
   assert.equal(process.pid, 1);
   assert.equal(scratch, realpathSync(process.env.HOME));
   const { cwd, rawCommit, commits, setIndex } = createRepo(scratch, registry.packages);
-  const signed = await signedRelease(scratch, cwd, cli, commits['0.2.1']);
+  const signed = await signedRelease(scratch, cwd, cli, commits[fixture.upgrade]);
   const tls = await generate([{ name: 'commonName', value: 'Cetus Git fixture' }], {
     keySize: 2048, algorithm: 'sha256', notBeforeDate: new Date(Date.now() - 60_000),
     extensions: [{ name: 'subjectAltName', altNames: [{ type: 2, value: hostname }] }],
@@ -110,7 +111,7 @@ export async function serveMarket(scratch, registry, cli) {
   const url = base + '/cetus/release';
   const index = `git+${url}.git?ref=cetus-market`;
   function publish(version, incompatible = false) {
-    const content = version === '0.2.1' ? structuredClone(signed.content)
+    const content = version === fixture.upgrade ? structuredClone(signed.content)
       : bridgeMarketIndex({ version, dsh: '0.3.0-rc.4', commit: commits[version], issuedAt: 1000 });
     const entry = content.plugins[0].versions[0];
     entry.source.url = url; // Never resolve the public repository in the disposable namespace.
@@ -121,7 +122,7 @@ export async function serveMarket(scratch, registry, cli) {
   }
   async function probe({ setup, launch, check, readiness, afterUpdate, independentWriter, history, profile, snapshotFiles, digest, record, nextPlatform }) {
     const label = 'manager';
-    publish('0.2.0');
+    publish(fixture.base);
     record('git-fixture', { commits, rawCommit, signed: signed.proof, spec: signed.spec });
     setup(label);
     const host = await launch(label);
@@ -135,8 +136,8 @@ export async function serveMarket(scratch, registry, cli) {
       assert.equal(item.update, expected);
       return { spec: item.spec, target };
     };
-    const initial = await discover('0.2.0', false);
-    const raw = await host.run('git-install', { ...initial, spec: initial.spec.replace(commits['0.2.0'], rawCommit).replace('path:/bridge', 'path:/packages/dsh-mobile-bridge') });
+    const initial = await discover(fixture.base, false);
+    const raw = await host.run('git-install', { ...initial, spec: initial.spec.replace(commits[fixture.base], rawCommit).replace('path:/bridge', 'path:/packages/dsh-mobile-bridge') });
     assert.equal(raw.result.application, 'failed');
     assert.match(raw.result.diagnostic, /ERR_PNPM_WORKSPACE_PKG_NOT_FOUND/);
     assert(!raw.observation.spec);
@@ -147,15 +148,15 @@ export async function serveMarket(scratch, registry, cli) {
     const patch = join(profile(label), 'cordis.patch.yml');
     const config = digest(patch);
     const sessions = snapshotFiles(history(label));
-    publish('0.2.1', true);
+    publish(fixture.upgrade, true);
     const incompatible = (await host.run('market')).result;
     assert(!incompatible.selected && !incompatible.versions[0].compatible);
-    const candidate = await discover('0.2.1', true);
-    for (const spec of [candidate.spec.replace('/bridge', '/wrong'), candidate.spec.replace(commits['0.2.1'], 'cetus-market')]) {
+    const candidate = await discover(fixture.upgrade, true);
+    for (const spec of [candidate.spec.replace('/bridge', '/wrong'), candidate.spec.replace(commits[fixture.upgrade], 'cetus-market')]) {
       const refused = await host.run('git-update', { ...candidate, spec });
       assert.equal(refused.result.step, 'check');
       assert.equal(refused.result.target.error, 'invalid-spec');
-      assert.equal(refused.observation.packageVersion, '0.2.0');
+      assert.equal(refused.observation.packageVersion, fixture.base);
     }
     const verify = async (running, version, waitForHealth = false) => {
       let live = await afterUpdate(version);
@@ -174,7 +175,7 @@ export async function serveMarket(scratch, registry, cli) {
       assert.equal(live.gateway.bridgeVersion, version);
       assert.equal(live.mobile, 101);
       assert(live.pinned && live.owner && live.gateway.fixedOwner && live.conditions.floorMatch);
-      assert.equal(live.candidateCode, version === '0.2.1');
+      assert.equal(live.candidateCode, version === fixture.upgrade);
       assert.equal(observation.packageVersion, version);
       assert.equal(observation.bound.sessions, 1);
       assert.equal(observation.bound.physicalDomain, installed.observation.bound.physicalDomain);
@@ -182,20 +183,20 @@ export async function serveMarket(scratch, registry, cli) {
       assert.deepEqual(snapshotFiles(history(label)), sessions);
       record('git-ready', { version, sessions, config, installed: observation.bound.tree, live });
     };
-    const failed = await host.run('git-update', await discover('0.2.3', true));
+    const failed = await host.run('git-update', await discover(fixture.applyFailure, true));
     assert.equal(failed.result.target.application, 'failed');
     assert.equal(failed.result.target.stage, 'enable');
     assert.match(failed.result.target.diagnostic, /p3-fixture-apply/);
     assert.equal(failed.result.restore.application, 'applied');
-    await verify(host, '0.2.0');
-    const updated = await host.run('git-update', await discover('0.2.1', true));
+    await verify(host, fixture.base);
+    const updated = await host.run('git-update', await discover(fixture.upgrade, true));
     assert.equal(updated.result.target.application, 'applied');
-    await verify(host, '0.2.1');
-    await discover('0.2.1', false);
+    await verify(host, fixture.upgrade);
+    await discover(fixture.upgrade, false);
     await host.stop();
     const restarted = await launch(label);
     await check(label);
-    await verify(restarted, '0.2.1', true);
+    await verify(restarted, fixture.upgrade, true);
     await restarted.stop();
     const installedProof = async label => {
       const proof = await signed.verify(join(profile(label), 'node_modules/@dsh-mobile/bridge'));
@@ -269,13 +270,13 @@ export async function serveMarket(scratch, registry, cli) {
     assert(listing.versions[0].update && listing.versions[0].spec === candidate.spec);
     const change = await gitCopy.run('git-update', candidate);
     assert.equal(change.result.target.application, 'restart-required');
-    assert.equal(change.observation.packageVersion, '0.2.1');
+    assert.equal(change.observation.packageVersion, fixture.upgrade);
     const beforeRestart = await readiness('sibling');
-    assert.equal(beforeRestart.version, '0.2.0');
+    assert.equal(beforeRestart.version, fixture.base);
     await gitCopy.stop();
     const fresh = await launch('sibling');
     const now = await check('sibling');
-    assert.equal(now.version, '0.2.1');
+    assert.equal(now.version, fixture.upgrade);
     assert.equal(now.identity, old.identity);
     assert(now.candidateCode && now.pinned && now.mobile === 101);
     assert.deepEqual(snapshotFiles(history('sibling')), original);

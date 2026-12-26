@@ -7,6 +7,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync
 import { createServer } from 'node:http';
 import { findPackageJSON } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
+import { fixture } from './p3-versions.mjs';
 
 const bridge = '@dsh-mobile/bridge';
 const protocol = '@dsh-mobile/protocol';
@@ -19,7 +20,7 @@ function buildPackages(root, pack, market) {
   const candidate = join(root, 'packages/dsh-mobile-bridge');
   const shared = join(root, 'packages/mobile-protocol');
   const pkg = manifest(source);
-  assert.equal(pkg.version, '0.2.0');
+  assert.equal(pkg.version, fixture.base);
   assert.equal(pkg.dependencies[protocol], 'workspace:*');
   cpSync('tsconfig.base.json', join(root, 'tsconfig.base.json'));
   for (const file of ['src', 'tsconfig.build.json', 'package.json']) {
@@ -65,17 +66,20 @@ function buildPackages(root, pack, market) {
   const read = name => readFileSync(join(source, 'src', name), 'utf8');
   const write = (name, text) => writeFileSync(join(candidate, 'src', name), text);
   const types = read('types.ts'), entry = read('index.ts'), admin = read('admin.ts');
-  assert.match(types, /BRIDGE_VERSION = "0\.2\.0"/);
+  const declaration = `BRIDGE_VERSION = "${fixture.base}"`;
+  assert(types.includes(declaration));
   assert.match(entry, /export async function apply\(/);
   assert.match(admin, /\{ ok: true, now: Date\.now\(\) \}/);
   write('admin.ts', admin.replace('{ ok: true, now: Date.now() }', '{ ok: true, now: Date.now(), p3Fixture: true }'));
-  for (const version of market ? ['0.2.1', '0.2.3'] : ['0.2.1', '0.2.2', '0.2.3', '0.2.4', '0.2.5']) {
+  const versions = market ? [fixture.upgrade, fixture.applyFailure]
+    : [fixture.upgrade, fixture.importFailure, fixture.applyFailure, fixture.downloadFailure, fixture.interrupted];
+  for (const version of versions) {
     pkg.version = version;
     saveManifest();
-    write('types.ts', types.replace('BRIDGE_VERSION = "0.2.0"', `BRIDGE_VERSION = "${version}"`));
+    write('types.ts', types.replace(declaration, `BRIDGE_VERSION = "${version}"`));
     let code = entry;
-    if (version === '0.2.2') code += '\nthrow new Error("p3-fixture-import");\n';
-    if (version === '0.2.3') code = entry.replace('export async function apply(',
+    if (version === fixture.importFailure) code += '\nthrow new Error("p3-fixture-import");\n';
+    if (version === fixture.applyFailure) code = entry.replace('export async function apply(',
       'export async function apply() { throw new Error("p3-fixture-apply"); }\nasync function originalApply(');
     write('index.ts', code);
     if (!market) compile(candidate);
@@ -105,11 +109,11 @@ export async function probeRegistry(dir, market = false) {
     const doc = metadata.get(name) ?? { name, 'dist-tags': {}, versions: {}, time: {} };
     doc.versions[version] = pkg;
     doc.time[version] = '2020-01-01T00:00:00.000Z'; // Stable fixture dates for pnpm's minimum release age.
-    doc['dist-tags'].latest = name === bridge ? '0.2.1' : version;
+    doc['dist-tags'].latest = name === bridge ? fixture.upgrade : version;
     metadata.set(name, doc);
     if (name === bridge) packages[version] = { path, sha256: hash('sha256', 'hex'), sizeBytes: bytes.length };
     // Keep valid metadata and local bytes for independent inspection. Only the download fails.
-    if (name !== bridge || version !== '0.2.4') downloads.set(route, bytes);
+    if (name !== bridge || version !== fixture.downloadFailure) downloads.set(route, bytes);
   }, market);
 
   const server = createServer((req, res) => {
