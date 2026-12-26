@@ -1,10 +1,19 @@
 import { randomUUID } from "node:crypto";
 import { createTool } from "@mastra/core/tools";
-import { BotError, parseMacBrowserAction } from "@dsh-mobile/protocol";
+import { BotError, parseMacBrowserAction, parseMacBrowserEvidence } from "@dsh-mobile/protocol";
 import { z } from "zod";
 import { detectMemorySecret } from "../memory-guard.js";
 export const MAC_BROWSER = "bot_computer_browser";
 export const MAC_BROWSER_CONFIRM = "bot_computer_browser_confirm";
+export function browserOutcome(record) {
+    if (record.actionSkipped === true)
+        return "not_executed";
+    if (record.unknown || record.code === "computer/unavailable" || /unknown|timeout|disconnected/.test(String(record.code ?? "")))
+        return "unknown";
+    if (record.error || record.ok === false || record.status === "failed")
+        return "failed";
+    return record.ok === true || (typeof record.tabId === "string" && record.tabId.trim()) ? "succeeded" : "unknown";
+}
 // Closed model schema. Neither scripts, management actions nor approval flags are model inputs.
 // Keep strict regex/UUID validation in `browserStrictInput` for runtime checks while keeping
 // the model-facing JSON Schema compact (Zod v4 `uuid()` emits a ~200B regex per field).
@@ -76,7 +85,8 @@ export function mountMacBrowser(tools, options, bridge, audit, sanitize) {
         if (!bridge.browserReady)
             throw new BotError("computer/unavailable", "Dedicated Mac Chrome unavailable");
     };
-    const run = async (input, approved) => {
+    const run = async (input, approval) => {
+        const approved = !!approval;
         const tool = approved ? MAC_BROWSER_CONFIRM : MAC_BROWSER;
         pending = undefined;
         check();
@@ -86,18 +96,26 @@ export function mountMacBrowser(tools, options, bridge, audit, sanitize) {
             audit(tool, "skipped:takeover");
             return { actionSkipped: true, summary: "User released control. Take a fresh browser snapshot before acting." };
         }
+        const generation = bridge.browserGeneration;
+        if (approval && (approval.generation !== generation || (approval.evidence && approval.evidence.expiresAt <= options.now())
+            || (approval.autoCheck && !approval.autoCheck()))) {
+            audit(tool, "skipped:stale");
+            return { actionSkipped: true, summary: "Approval no longer valid. Refresh the browser snapshot." };
+        }
         try {
-            const { result, observe } = await bridge.browser({
+            const { result: raw, observe } = await bridge.browser({
                 accountId: scope.accountId, botId: scope.botId, botName: options.botName, threadId: scope.threadId,
-                input: approved ? { ...input, approved: true } : input,
+                input: approved ? { ...input, approved: true, ...(approval.evidence ? { approvalToken: approval.evidence.token } : {}) } : input,
             }, signal);
             check();
+            // Daemon proofs are never part of a model result, even on a malformed response.
+            const { evidence, approvalToken: _token, ...result } = raw;
             if (result.approvalRequired === true) {
                 audit(tool, "approval-required");
                 if (approved || !consumeApproval)
-                    return { error: true, message: "Approval expired or unavailable. Refresh the snapshot." };
+                    return { error: true, actionSkipped: true, message: "Approval expired or unavailable. Refresh the snapshot." };
                 pending = {
-                    requestId: randomUUID(), input,
+                    requestId: randomUUID(), input, generation, evidence: parseMacBrowserEvidence(evidence) ?? undefined,
                     reason: display(result.reason, 140, input.text) || "需要确认网页操作",
                     host: typeof result.host === "string" && /^[a-z0-9.-]{1,253}$/i.test(result.host) ? result.host : undefined,
                     label: display(result.label, 80, input.text),
@@ -107,10 +125,15 @@ export function mountMacBrowser(tools, options, bridge, audit, sanitize) {
             }
             if (observe && supportsImages)
                 options.onFrame(observe, "browser");
-            audit(tool, result.ok === false || result.error ? "failed" : `ok:${input.action}`);
+            const outcome = approved ? browserOutcome(result) : result.ok === false || result.error ? "failed" : "succeeded";
+            audit(tool, outcome === "succeeded" ? `ok:${input.action}` : outcome);
             return result;
         }
         catch (error) {
+            if (approved && error instanceof BotError && error.code === "protocol/args-invalid") {
+                audit(tool, "skipped:changed");
+                return { actionSkipped: true, summary: "Browser target changed. Refresh the snapshot." };
+            }
             if (!(error instanceof BotError) || !error.code.startsWith("computer/"))
                 throw error;
             audit(tool, `error:${error.code}`);
@@ -128,7 +151,8 @@ export function mountMacBrowser(tools, options, bridge, audit, sanitize) {
             const input = parsed.success && parseMacBrowserAction(parsed.data, "runtime");
             if (!input || !validAction(input, supportsImages))
                 return { error: true, code: "protocol/args-invalid" };
-            return run(input, false);
+            options.beforeBrowserAction?.(input);
+            return run(input);
         },
     });
     if (consumeApproval)
@@ -151,7 +175,7 @@ export function mountMacBrowser(tools, options, bridge, audit, sanitize) {
                 if (!uuidSchema.safeParse(args.requestId).success || !pending || args.requestId !== pending.requestId)
                     throw new BotError("permission/denied");
                 consumeApproval(MAC_BROWSER_CONFIRM, context?.agent?.toolCallId, args, { ...pending.input });
-                return run(pending.input, true);
+                return run(pending.input, pending);
             },
         });
     return args => {
@@ -174,6 +198,7 @@ export function mountMacBrowser(tools, options, bridge, audit, sanitize) {
                 ...(option ? { option } : text !== undefined ? { textLength: text.length } : {}),
             },
             binding: { ...pending.input },
+            pending,
         };
     };
 }

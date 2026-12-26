@@ -1,4 +1,5 @@
 import {
+  BOT_CAP_AUTO_REVIEW, BOT_CAP_COMPUTER,
   BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_REPLY_ACTIONS, BOT_PUSH_EVENT_LIFETIME_MS,
   BotError, isBotPrivateChanged, makeBotPushEventId, parseBotPrivateResult, parseBotPrivateRpcArgs,
   type BotPrivateChanged, type BotPrivateMethod, type BotPrivateRetryReadArgs,
@@ -146,8 +147,19 @@ export class PrivateService<P extends Peer> {
       return revision;
     };
     const revision = assertAccess();
+    const review = privateApprovalEnabled(session) && session.context.autoReview && session.context.computer
+      && session.context.negotiatedCaps.includes(BOT_CAP_AUTO_REVIEW) && session.context.negotiatedCaps.includes(BOT_CAP_COMPUTER);
     let result: unknown;
-    if (action) {
+    if ("action" in args) {
+      if (!review || !engine.browserTrust || session.context.autoReview !== admission.autoReviewStage(session.accountId)) {
+        throw new BotError("capability/unavailable");
+      }
+      assertAccess("computer");
+      if (args.spaceId || args.contextId || !visible(args.turnId) || ledger.spaces.threadScope(scope.botId, scope.accountId, scope.threadId)
+        || !ledger.getBotComputerSettings(scope.botId, scope.accountId).enabled) throw new BotError("permission/denied");
+      result = engine.browserTrust(scope, args);
+      if (args.action !== "get") this.tick();
+    } else if (action) {
       const response = await actionRpc(this.options, session, args, {
         scope, assertAccess, actor: appConnectorAccessForSession(admission, session),
         signal: AbortSignal.any([peer.closedSignal.signal, this.#stopping.signal]),
@@ -184,6 +196,11 @@ export class PrivateService<P extends Peer> {
     }
     const checked = parseBotPrivateResult(method, result);
     if (!checked) throw new BotError("internal/error");
+    // Older clients reject unknown fields on otherwise valid private cards.
+    if (!review) {
+      if ("cards" in checked) for (const card of checked.cards) delete card.review;
+      if ("card" in checked) delete checked.card.review;
+    }
     return checked;
   }
 

@@ -3,6 +3,7 @@ import { isPlatformBase64url, platformExact, platformInteger } from "./platform.
 import { isBotPushEventId } from "./bot-push.js";
 import { isBotSpaceId } from "./bot-spaces.js";
 import { isBotCoordTopicId, isBotThreadId } from "./bot-threads.js";
+import { isBotPrivateReview, isBotReviewTrust } from "./bot-auto-review.js";
 import { utf8 } from "./util.js";
 export const BOT_CAP_PRIVATE_RECORDS = "bot/v1/private-records";
 export const BOT_CAP_REPLY_ACTIONS = "bot/v1/reply-actions";
@@ -18,7 +19,7 @@ export const BOT_PRIVATE_PAGE_BYTES = 224 * 1024;
 export const BOT_PRIVATE_MAX_STEPS = 32;
 export const BOT_PRIVATE_RPC_METHODS = [
     "bot/private/records", "bot/private/card", "bot/private/decide", "bot/private/lookup", "bot/private/retryRead",
-    "bot/action/list", "bot/action/invoke",
+    "bot/private/trust", "bot/action/list", "bot/action/invoke",
 ];
 export function isBotPrivateMethod(method) {
     return typeof method === "string" && BOT_PRIVATE_RPC_METHODS.includes(method);
@@ -54,6 +55,9 @@ export function parseBotPrivateRpcArgs(method, raw) {
                 ...optional(x, "limit", v => positive(v) && Number(v) <= BOT_PRIVATE_MAX_LIMIT),
             });
             case "bot/private/card": return platformExact(x, { ...fields, confirmId: id });
+            case "bot/private/trust": return platformExact(x, {
+                ...fields, turnId: id, action: choice("get", "grant", "revoke"), ...(x.action === "get" ? {} : { scopeId: id }),
+            });
             case "bot/private/decide": return platformExact(x, { ...fields, ...cardKey, operationId, expectedRevision: platformInteger, decision });
             case "bot/private/lookup": return x.namespace === "action"
                 ? platformExact(x, { ...fields, namespace: choice("action"), requestId: id })
@@ -98,6 +102,8 @@ function card(x) {
         expiresAt: positive, updatedAt: platformInteger,
         decision: choice("pending", "approved", "declined", "expired", "cancelled", "revoked"), execution,
         ...optional(x, "evidenceRef", id), ...optional(x, "previewId", id), ...optional(x, "reasonCode", id),
+        ...optional(x, "review", v => x.mode === "live" && isBotPrivateReview(v) && (v.source === "human"
+            || (x.decision === "approved" && x.needsSecondCheck === false && x.allowTurnGrant === false))),
     });
 }
 function actionResult(x) {
@@ -157,6 +163,7 @@ export function parseBotPrivateResult(method, raw) {
                     && v.every(d => platformExact(d, { label: text(120), value: text(64_000) })),
             });
             case "bot/private/decide": return platformExact(x, { ...version, operationId, card: v => card(v) && v.decision !== "pending" });
+            case "bot/private/trust": return platformExact(x, { ...version, turnId: id, ...optional(x, "trust", isBotReviewTrust) });
             case "bot/private/lookup": return x.state === "recorded"
                 ? platformExact(x, { ...version, state: choice("recorded"), ref: v => platformExact(v, { kind: choice("card"), confirmId: id })
                         || platformExact(v, { kind: choice("action"), value: actionResult }) })

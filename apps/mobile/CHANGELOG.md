@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- CET-057 同一回合的审批合成一张卡，可定位待办、逐项查看执行结果和审核依据。在私聊中设置专属 Chrome 审批方式及独立审核模型，支持核对并撤销本次任务信任。
+
 - CET-058 个人技能库模式新增轻量只读健康提醒：`SkillResourcesStore` 在 `library: true` 响应中保存可选 `hostsHealth`（按最新页替换，非库模式、缺失、错误态或切换登录/登记时清理），`BotManagedSkills` 顶部渲染「电脑同步健康提醒」只读卡片汇总正常/需关注电脑（含未启动控制/待接管/待核实/冲突数、中文暂停原因与统一末 6 位主机标识，引导前往电脑 DSH `/cetus-skill-sync` 或 Gateway 管理台，不提供开关与合并器）。另修复两处既有单测陈旧夹具（`bot-reply-group.test.mjs:105` 收窄至 `const gatewayPresence =`、`platform-business-store.test.mjs:513` 补齐 `truncatedBy: "source"`）。未构建 APK 或真机验收。
 
 - 优化 CET-065（会话附件图片缩略图与按类型图标卡片，App 单端收敛）：

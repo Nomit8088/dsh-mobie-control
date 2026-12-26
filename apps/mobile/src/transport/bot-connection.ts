@@ -16,6 +16,7 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import {
   BOT_CAP_AGENT_PROFILE,
   BOT_CAP_ATTACHMENTS,
+  BOT_CAP_AUTO_REVIEW,
   BOT_CAP_BROWSER,
   BOT_CAP_CHAT_FEATURES,
   BOT_CAP_COMPUTER,
@@ -172,7 +173,7 @@ const botClientCaps = () => [
   BOT_CAP_MEMORY,
   BOT_CAP_THREADS,
   BOT_CAP_THREAD_SUGGEST,
-  ...(PRIVATE_CHAT_V2 ? [BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE] : []),
+  ...(PRIVATE_CHAT_V2 ? [BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_CAP_AUTO_REVIEW] : []),
   ...(REPLY_ACTIONS ? [BOT_CAP_REPLY_ACTIONS] : []),
   ...(DISPATCH_CONFIG ? [BOT_CAP_DISPATCH_CONFIG, BOT_CAP_DISPATCH_RECEIPTS] : []),
   BOT_CAP_AGENT_PROFILE,
@@ -205,6 +206,12 @@ export function supportsBotPrivateApproval(context: BotContextV1 | null | undefi
   return supportsBotPrivateRecords(context) && context?.privateApproval === true && context.negotiatedCaps.includes(BOT_CAP_PRIVATE_APPROVAL);
 }
 
+export function supportsBotAutoReview(context: BotContextV1 | null | undefined): boolean {
+  return supportsBotPrivateApproval(context) && (context?.autoReview === "shadow" || context?.autoReview === "enforce")
+    && context.computer?.enabled === true
+    && context.negotiatedCaps.includes(BOT_CAP_COMPUTER) && context.negotiatedCaps.includes(BOT_CAP_AUTO_REVIEW);
+}
+
 export function supportsBotReplyActions(context: BotContextV1 | null | undefined): boolean {
   return REPLY_ACTIONS && supportsBotPrivateRecords(context) && context?.replyActions === true
     && context.negotiatedCaps.includes(BOT_CAP_REPLY_ACTIONS);
@@ -227,6 +234,12 @@ function privateResponse(method: BotPrivateMethod, args: BotPrivateRpcArgsMap[Bo
   }
   const result = parseBotPrivateResult(method, effectiveValue);
   if (!result) return null;
+  if (method === "bot/private/trust") {
+    if (!("turnId" in args) || !("turnId" in result) || args.turnId !== result.turnId) return null;
+    if ("action" in args && args.action === "grant" && (!("trust" in result) || !result.trust?.active
+      || result.trust.scopeId !== args.scopeId)) return null;
+    if ("action" in args && args.action === "revoke" && "trust" in result && result.trust?.active) return null;
+  }
   const matches = (source: BotPrivateSource) => source.threadId === args.threadId
     && (args.spaceId === undefined || args.spaceId === source.spaceId)
     && (args.contextId === undefined || args.contextId === source.contextId);
@@ -686,6 +699,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
         acceptsCoordChanges = !shared && ctx.coordView === true && ctx.negotiatedCaps.includes(BOT_CAP_COORD_VIEW);
         acceptsPrivateRecords = !shared && offer.caps.includes(BOT_CAP_PRIVATE_RECORDS) && supportsBotPrivateRecords(ctx);
         acceptsPrivateApproval = acceptsPrivateRecords && offer.caps.includes(BOT_CAP_PRIVATE_APPROVAL) && supportsBotPrivateApproval(ctx);
+        const acceptsAutoReview = acceptsPrivateApproval && offer.caps.includes(BOT_CAP_AUTO_REVIEW) && supportsBotAutoReview(ctx);
         acceptsActions = acceptsPrivateRecords && offer.caps.includes(BOT_CAP_REPLY_ACTIONS) && supportsBotReplyActions(ctx);
         acceptsDispatchConfig = acceptsPrivateApproval && offer.caps.includes(BOT_CAP_DISPATCH_CONFIG) && supportsBotDispatchConfig(ctx);
         if (shared && (!acceptsGroupPushes || ctx.multiUserGroups !== true || !ctx.negotiatedCaps.includes(BOT_CAP_MULTI_USER_GROUPS))) {
@@ -720,6 +734,10 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
           let privateRequest: { method: BotPrivateMethod; args: BotPrivateRpcArgsMap[BotPrivateMethod] } | undefined;
           let dispatchConfigRequest: { method: BotDispatchConfigMethod; args: BotDispatchConfigRpcArgsMap[BotDispatchConfigMethod] } | undefined;
           let dispatchLookupRequest = false;
+          if (method === "bot/computer/settings/set" && "autoReview" in args) {
+            if (!acceptsAutoReview) return Promise.reject(new BotError("capability/unavailable"));
+            if (!parseBotComputerSettingsSetArgs(args)) return Promise.reject(new BotError("protocol/args-invalid"));
+          }
           if (isBotDispatchConfigMethod(method)) {
             if (!acceptsDispatchConfig || shared) return Promise.reject(new BotError("capability/unavailable"));
             const parsed = parseBotDispatchConfigRpcArgs(method, args);
@@ -731,6 +749,9 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
             if (!parseBotDispatchLookupArgs(args)) return Promise.reject(new BotError("protocol/args-invalid"));
             dispatchLookupRequest = true;
           } else if (isBotPrivateMethod(method)) {
+            if (method === "bot/private/trust" && (!acceptsAutoReview || ("action" in args && args.action === "grant" && ctx.autoReview !== "enforce"))) {
+              return Promise.reject(new BotError("capability/unavailable"));
+            }
             const read = method === "bot/private/records" || method === "bot/private/retryRead";
             const action = method === "bot/action/list" || method === "bot/action/invoke"
               || (method === "bot/private/lookup" && "namespace" in args && args.namespace === "action");

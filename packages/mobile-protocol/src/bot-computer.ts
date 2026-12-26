@@ -1,6 +1,7 @@
 /** Shared cross-platform contracts and strict validators for Admin Mac Computer Control (`bot/v1/computer`). */
 import { isPlatformBase64url, platformExact, platformInteger } from "./platform.ts";
 import { isTailnetHost } from "./tailnet.ts";
+import { MAC_BROWSER_REVIEW_VALUES, isBotAutoReviewSettings, isMacBrowserRef, isMacBrowserUuid, type BotAutoReviewSettings } from "./bot-auto-review.ts";
 
 export const BOT_CAP_COMPUTER = "bot/v1/computer" as const;
 export const BOT_COMPUTER_STREAM_PATH = "/computer/v1/stream" as const;
@@ -40,16 +41,28 @@ export interface MacBrowserAction {
   readonly waitMs?: number;
   readonly idleMinutes?: number;
   readonly autoDownload?: boolean;
-  /** Only the trusted runtime may set this after an explicit approval. */
+  /** Only the trusted runtime may set this after approval. */
   readonly approved?: boolean;
+  /** Single-use daemon proof. Never a model or phone argument. */
+  readonly approvalToken?: string;
 }
 
+const reviewOptions = new Set<string>(Object.values(MAC_BROWSER_REVIEW_VALUES).flat());
+
 export function parseMacBrowserAction(value: unknown, source: "runtime" | "phone"): MacBrowserAction | null {
+  if (source !== "runtime" && source !== "phone") return null;
   return parseSnapshot<MacBrowserAction>(value, v => {
     if (!isPlainObj(v) || typeof v.action !== "string") return false;
     const phone = source === "phone";
     const allowed: readonly string[] = phone ? MAC_BROWSER_PHONE_ACTIONS : MAC_BROWSER_ACTIONS;
     if (!allowed.includes(v.action) || (!phone && ["clear", "settings", "restart", "status"].includes(v.action))) return false;
+    if (Object.hasOwn(v, "approvalToken")) {
+      return !phone && (v.action === "click" || v.action === "select") && platformExact(v, {
+        action: x => x === v.action, ref: isMacBrowserRef, approvalToken: isMacBrowserUuid, approved: x => x === true,
+        ...(Object.hasOwn(v, "tabId") ? { tabId: isMacBrowserUuid } : {}),
+        ...(v.action === "select" ? { text: (x: unknown) => typeof x === "string" && reviewOptions.has(x) } : {}),
+      });
+    }
     const checks: Record<string, (field: unknown) => boolean> = {
       url: x => isSafeText(x, 4096), tabId: x => isSafeText(x, 128),
     };
@@ -74,12 +87,14 @@ export function parseMacBrowserAction(value: unknown, source: "runtime" | "phone
 export interface BotComputerSettings {
   readonly enabled: boolean;
   readonly execPolicy: BotComputerExecPolicy;
+  readonly autoReview?: BotAutoReviewSettings;
   readonly revision: number;
 }
 
 export interface BotComputerSettingsSetArgs {
   readonly enabled?: boolean;
   readonly execPolicy?: BotComputerExecPolicy;
+  readonly autoReview?: BotAutoReviewSettings;
   readonly expectedRevision?: number;
 }
 
@@ -371,9 +386,10 @@ export function parseBotComputerContext(value: unknown): BotComputerContext | nu
 }
 
 export function isBotComputerSettings(value: unknown): value is BotComputerSettings {
-  return platformExact(value, {
+  return isPlainObj(value) && platformExact(value, {
     enabled: isBool,
     execPolicy: isBotComputerExecPolicy,
+    ...(Object.hasOwn(value, "autoReview") ? { autoReview: isBotAutoReviewSettings } : {}),
     revision: v => isPosInt(v),
   });
 }
@@ -387,11 +403,13 @@ export function parseBotComputerSettingsSetArgs(value: unknown): BotComputerSett
     if (!isPlainObj(v)) return false;
     const hasEnabled = Object.hasOwn(v, "enabled");
     const hasPolicy = Object.hasOwn(v, "execPolicy");
-    if (!hasEnabled && !hasPolicy) return false;
+    const hasReview = Object.hasOwn(v, "autoReview");
+    if (!hasEnabled && !hasPolicy && !hasReview) return false;
     return platformExact(v, {
       ...(hasEnabled ? { enabled: isBool } : {}),
       ...(hasPolicy ? { execPolicy: isBotComputerExecPolicy } : {}),
-      ...(Object.hasOwn(v, "expectedRevision") ? { expectedRevision: x => isPosInt(x) } : {}),
+      ...(hasReview ? { autoReview: isBotAutoReviewSettings } : {}),
+      ...(hasReview || Object.hasOwn(v, "expectedRevision") ? { expectedRevision: x => isPosInt(x) } : {}),
     });
   });
 }

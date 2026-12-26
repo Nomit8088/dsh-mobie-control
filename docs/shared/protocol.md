@@ -17,6 +17,14 @@
 
 发送和只读重查继续使用 `bot/turn/status` 核对原话题和请求号，停止按原回合及话题校验。旧端沿用原现场协议，独立审批不可由旧决定方法代办。浏览器预览的可核验条件见[共用校验](../../packages/mobile-protocol/src/bot-private.ts)。
 
+### 浏览器审批与任务信任
+
+`bot/v1/auto-review` 依赖私聊审批、电脑能力和已接受的 `context.autoReview`。`shadow` 仅建议，`enforce` 允许在用户授权范围内执行。未协商时，节点移除响应中的 `autoReview` 和卡片 `review`，拒绝写入新偏好或访问任务信任。Gateway 不代为审批。
+
+- `bot/computer/settings/get` 与 `set` 复用原设置修订。写入 `autoReview` 时必带 `expectedRevision`，`mode` 为 `manual` 或 `smart`。省略整个对象保留原值，提交新对象但省略 `reviewModelId` 表示跟随当前 Bot 模型。`execPolicy` 单独控制本机命令。
+- `bot/private/trust` 使用原话题、`schemaVersion: 1`、`turnId` 和 `action`。`get` 读取现场范围，`grant` 和 `revoke` 必带原 `scopeId`。返回的 `trust` 缺失时没有可用范围。授信不代答当前卡，不使用命令的 `grantScope`。失联后先读原回合，不能重发授权。
+- [审批契约](../../packages/mobile-protocol/src/bot-auto-review.ts)区分卡片 `review`、`decision` 与 `execution`。模型的 `suggestion` 仅为建议。`source` 记录决定归属，现场凭证和元素引用不进入审核模型。守护进程在待审结果附带 `evidence`，仅节点执行时可传回 `approvalToken`。旧守护进程没有证据时走原确认流程。
+
 ## 私聊快捷操作
 
 `bot/v1/reply-actions` 依赖[私聊记录](#私聊记录与审批)。连接双方须协商 `bot/v1/threads`、`bot/v1/private-records` 和 `bot/v1/reply-actions`，接受上下文须有 `threadsSummary`、`privateRecords: true` 和 `replyActions: true`。保存与审批定位另验 `bot/v1/private-approval`。`bot/v1/thread-suggest` 独立协商。动作不写入历史或终帧。

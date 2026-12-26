@@ -1,3 +1,4 @@
+import { type MacBrowserAction } from "@dsh-mobile/protocol";
 import type { ComputerBridgeServer, ComputerExecParams, ComputerObservePayload } from "../computer-bridge.ts";
 import type { ResolvedBotComputerConfig } from "../config.ts";
 import type { BotAccessRequirement } from "../engine/types.ts";
@@ -55,6 +56,7 @@ export interface MountAdminComputerToolsOptions {
     readonly now: () => number;
     readonly assertAccess?: (require?: BotAccessRequirement) => void;
     readonly consumeApproval?: (tool: string, callId: string | undefined, args: unknown, binding?: Record<string, unknown>) => void;
+    readonly beforeBrowserAction?: (input: MacBrowserAction) => void;
     readonly onFrame: (observe: ComputerObservePayload, source: string) => void;
     readonly waitForTakeoverRelease: (signal: AbortSignal) => Promise<{
         readonly waited: boolean;

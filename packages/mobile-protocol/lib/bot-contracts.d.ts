@@ -1,6 +1,8 @@
 /** Shared Bot identities, signed envelopes, and business data types. */
 import { type BotCliConnectorsContext } from "./bot-cli-connectors.ts";
-import { type BotComputerContext } from "./bot-computer.ts";
+import type { BotComputerContext } from "./bot-computer.ts";
+import type { BotReviewStage } from "./bot-auto-review.ts";
+import { isModelId, isSha256Hex } from "./bot-fields.ts";
 import { type BotDshDispatchReceipt, type BotDshHostSummary } from "./bot-dsh.ts";
 import { type BotMailConnectionContext } from "./bot-mail.ts";
 import { type BotMcpConnectionsContext } from "./bot-mcp.ts";
@@ -1089,6 +1091,7 @@ export interface BotContextV1 {
     /** Private extensions require explicit acceptance. Legacy nodes echo unrecognized caps. */
     readonly privateRecords?: true;
     readonly privateApproval?: true;
+    readonly autoReview?: BotReviewStage;
     readonly replyActions?: true;
     readonly dispatchConfig?: true;
     /** Explicit node support. Requires {@link BOT_CAP_AGENT_PROFILE}. */
@@ -1150,10 +1153,9 @@ export declare const isLeaseId: Check;
 export declare const isOperationId: Check;
 export declare const isChallengeId: Check;
 export declare const isDeviceId: Check;
-export declare const isSha256Hex: Check;
+export { isModelId, isSha256Hex };
 export declare const isSpkiB64: Check;
 export declare const isCapName: Check;
-export declare const isModelId: Check;
 export declare const checkArray: <T = unknown>(check: Check, key?: (item: T) => string, max?: number) => Check;
 export declare const checkLifetime: (v: {
     issuedAt: number;

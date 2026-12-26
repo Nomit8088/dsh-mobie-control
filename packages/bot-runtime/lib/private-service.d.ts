@@ -34,7 +34,7 @@ export declare class PrivateService<P extends Peer> {
         accountId: string;
         threadId?: string;
     }, taskOnly?: boolean, withdrawn?: ReadonlyMap<string, number>): void;
-    rpc(peer: P, session: Session, method: BotPrivateMethod, raw: unknown, retry: (args: BotPrivateRetryReadArgs) => Promise<unknown>, startRead: StartActionRead): Promise<import("@dsh-mobile/protocol").BotPrivateCardResult | import("@dsh-mobile/protocol").BotPrivateDecideResult | import("@dsh-mobile/protocol").BotPrivateRecordsResult | import("@dsh-mobile/protocol").BotPrivateLookupResult | import("@dsh-mobile/protocol").BotActionListResult | import("@dsh-mobile/protocol").BotActionResult | import("@dsh-mobile/protocol").BotPrivateRetryReadResult>;
+    rpc(peer: P, session: Session, method: BotPrivateMethod, raw: unknown, retry: (args: BotPrivateRetryReadArgs) => Promise<unknown>, startRead: StartActionRead): Promise<import("@dsh-mobile/protocol").BotPrivateCardResult | import("@dsh-mobile/protocol").BotPrivateDecideResult | import("@dsh-mobile/protocol").BotPrivateTrustResult | import("@dsh-mobile/protocol").BotPrivateRecordsResult | import("@dsh-mobile/protocol").BotPrivateLookupResult | import("@dsh-mobile/protocol").BotActionListResult | import("@dsh-mobile/protocol").BotActionResult | import("@dsh-mobile/protocol").BotPrivateRetryReadResult>;
     /** Recheck the stored connector and grant without the originating phone. No network or write tool here. */
     private canNotify;
     private mayWithdraw;

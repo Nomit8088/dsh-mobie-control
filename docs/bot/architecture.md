@@ -35,6 +35,10 @@
 
 ## 私聊记录与人工审批
 
+`privateChat.autoReview` 随 `records` 和 `approval` 开启，默认 `shadow`。账号的浏览器偏好默认 `manual`。只有 `enforce` 允许单回合显式授信或对 `smart` 偏好执行自动决定。两者互斥，智能审核转人工后不能用授信绕过。签名策略撤销电脑权限或指定模型、授权代次改变时清除相应偏好并推进修订。临时不可用时不得换模型重试。
+
+[回合授权](../../packages/bot-runtime/src/engine/browser-review.ts)检查[守护进程证据](mac-computer.md#专属-chrome)，再由[审核器](../../packages/bot-runtime/src/auto-review/index.ts)发起一次独立无工具请求，最多输出 64 个 token，超时 3 秒。返回用量计入本轮。节点把归因、建议与执行状态分开保存，发出前重新检查现场权限。用户查证和历史回看只读取原卡。回归入口为 `node --test packages/bot-runtime/test/cet057-*.test.mjs`，先重建协议、守护进程与节点产物。
+
 在节点配置中以 `privateChat` 控制范围。`records`、`approval`、`replyActions`、`detachedGitlab` 与 `dispatchConfig` 默认开启；`approval`、`replyActions` 依赖 `records`，`detachedGitlab` 依赖 `approval`，`dispatchConfig` 还依赖 DSH 调度。`accountIds` 省略时面向已有授权的账号，显式 `[]` 不放行任何账号。将 `records` 设为 `false` 会连同依赖项停用记录、审批、快捷操作及派发前配置，也可逐项关闭；`dshDispatch.enabled` 与 `personalQueue` 同样默认开启。开关不授予连接器、电脑或空间权限。App 和节点须[双向协商](../shared/protocol.md#私聊记录与审批)。
 
 [记录账本](../../packages/bot-runtime/src/private-ledger.ts)按原话题保存工具序列、卡、决定、执行和待发布事件。现场审批保留原等待者。断开后按原卡查证。运行时重启会将失效的未决定现场项过期，已进入执行而缺证据的项保留待核实。可重新查询的失败或已停止网页搜索仅保留进程内参数，五分钟内最多 256 项，退出或失去权限后不可用。

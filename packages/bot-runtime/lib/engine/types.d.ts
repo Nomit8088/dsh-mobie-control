@@ -1,4 +1,4 @@
-import type { BotAttachmentRef, BotCliConnector, BotConnectorHint, BotConfirmClosedReason, BotConfirmDecision, BotDeliverableSummary, BotDshDispatchReceipt, BotGoogleService, BotGroupMemoryItem, BotGroupMessage, BotGroupQuotaMode, BotGroupVisibilityMode, BotMailProvider, BotMemoryChangeEvent, BotHistoryArgs, BotHistoryPage, BotPendingConfirmation, BotPrivateCard, BotPrivateSource, BotPrivateCardArgs, BotPrivateCardResult, BotPrivateDecideArgs, BotPrivateDecideResult, BotPrivateRetryReadArgs, BotPersonaPreset, BotSchedule, BotScheduleCreateArgs, BotScheduleUpdateArgs, BotThreadSuggestion, BotThreadSummary, BotTurnSource, BotTurnTerminalStatus, BotTurnSpaceRoute, BotTurnUsage, BotWireError } from "@dsh-mobile/protocol";
+import type { BotAttachmentRef, BotCliConnector, BotConnectorHint, BotConfirmClosedReason, BotConfirmDecision, BotDeliverableSummary, BotDshDispatchReceipt, BotGoogleService, BotGroupMemoryItem, BotGroupMessage, BotGroupQuotaMode, BotGroupVisibilityMode, BotMailProvider, BotMemoryChangeEvent, BotHistoryArgs, BotHistoryPage, BotPendingConfirmation, BotPrivateCard, BotPrivateSource, BotPrivateCardArgs, BotPrivateCardResult, BotPrivateDecideArgs, BotPrivateDecideResult, BotPrivateTrustArgs, BotPrivateTrustResult, BotPrivateRetryReadArgs, BotPersonaPreset, BotSchedule, BotScheduleCreateArgs, BotScheduleUpdateArgs, BotThreadSuggestion, BotThreadSummary, BotTurnSource, BotTurnTerminalStatus, BotTurnSpaceRoute, BotTurnUsage, BotWireError } from "@dsh-mobile/protocol";
 import type { AppConnectorAccess } from "../app-connector-access.ts";
 import type { ReplyIssue, ReplyRead } from "../reply-action-read.ts";
 import type { BotSessionActor } from "../admission.ts";
@@ -112,6 +112,11 @@ export interface BotSendTurnInput {
     readonly replyAction?: ReplyRead;
     readonly privateRecords?: boolean;
     readonly privateApproval?: boolean;
+    /** Only the originating live socket can enable automatic decisions for a turn. */
+    readonly autoReview?: {
+        stage: "shadow" | "enforce";
+        disconnected: AbortSignal;
+    };
     readonly retryRead?: BotPrivateRetryReadArgs;
     readonly scope: BotActorScope;
     readonly turnId: string;
@@ -287,6 +292,7 @@ export interface BotEngine {
     cancelTurn(scope: BotActorScope, turnId: string, reason?: string): Promise<void>;
     privateDetails?(ctx: PrivateContext, args: BotPrivateCardArgs): Promise<BotPrivateCardResult>;
     decidePrivate?(ctx: PrivateContext, args: BotPrivateDecideArgs): Promise<BotPrivateDecideResult>;
+    browserTrust?(scope: BotActorScope, args: BotPrivateTrustArgs): BotPrivateTrustResult;
     respondConfirmation(input: BotRespondConfirmationInput): Promise<void>;
     /** `options.spaceActor` (P7): live actor of a spaces-negotiated session; required to restore a bound topic. */
     listHistory(scope: BotActorScope, cursor?: string, limit?: number, order?: BotHistoryArgs["order"], options?: {
@@ -322,4 +328,5 @@ export interface BotEngine {
     onComputerRelease?(observe?: ComputerObservePayload | null, accountId?: string): void;
     onComputerEstop?(accountId?: string, reason?: string): void;
     onComputerBotDisabled?(botId: string, accountId: string): void;
+    onComputerSettingsChanged?(botId: string, accountId: string): void;
 }

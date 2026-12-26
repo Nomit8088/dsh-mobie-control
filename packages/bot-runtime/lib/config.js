@@ -479,6 +479,11 @@ export function normalizeStaticModelEntries(models) {
 export function privateChatAccountEnabled(chat, accountId) {
     return !!chat && (chat.accountIds === undefined || chat.accountIds.includes(accountId));
 }
+export function autoReviewRollout(chat, accountId) {
+    if (!chat?.records || !chat.approval || !privateChatAccountEnabled(chat, accountId))
+        return false;
+    return chat.autoReview ?? "shadow";
+}
 function resolvePrivateChat(config) {
     const chat = config.privateChat;
     const records = chat?.records ?? true;
@@ -491,6 +496,7 @@ function resolvePrivateChat(config) {
         ...(chat.records !== undefined ? { records: value => typeof value === "boolean" } : {}),
         ...(chat.accountIds !== undefined ? { accountIds: ids => Array.isArray(ids) && ids.every(isPlatformAccountId) && new Set(ids).size === ids.length } : {}),
         ...(chat.approval !== undefined ? { approval: value => typeof value === "boolean" } : {}),
+        ...(chat.autoReview !== undefined ? { autoReview: value => value === false || (approval && (value === "shadow" || value === "enforce")) } : {}),
         ...(chat.replyActions !== undefined ? { replyActions: value => typeof value === "boolean" } : {}),
         ...(chat.detachedGitlab !== undefined ? { detachedGitlab: value => typeof value === "boolean" } : {}),
         ...(chat.dispatchConfig !== undefined ? { dispatchConfig: value => typeof value === "boolean" } : {}),

@@ -90,7 +90,9 @@ import { PrivateReplyMenu } from "../ui/codex/PrivateReplyMenu.tsx";
 import { usePrivateApprovalLocation } from "../ui/codex/PrivateApprovalLocation.tsx";
 import { PrivateComposer, usePrivateDrafts } from "../ui/codex/PrivateComposer.tsx";
 import { PrivateSteps } from "../ui/codex/PrivateSteps.tsx";
-import { PrivateApprovalCard, PrivateApprovalDetails, PrivateApprovalList, usePendingApprovalIds } from "../ui/codex/PrivateApproval.tsx";
+import { PrivateApprovalDetails, PrivateApprovalList, usePendingApprovalIds } from "../ui/codex/PrivateApproval.tsx";
+import { PrivateApprovalHistory } from "../ui/codex/PrivateApprovalHistory.tsx";
+import { AutoReviewSettings } from "../ui/codex/AutoReviewSettings.tsx";
 import type { ApprovalNavigation } from "../store/notification-navigation.ts";
 import { BotLatestButton, useBotReading } from "../ui/codex/BotReading.tsx";
 import { ChatZoom } from "../ui/codex/ChatZoom.tsx";
@@ -1245,7 +1247,8 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
     const route = botStore?.spaces.messageRoute(message.messageId);
     const spaceKey = route?.threadId === spaceThreadId ? JSON.stringify([route.spaceId, route.contextId]) : threadSpaceKey;
     const cached = historyCache.get(message);
-    if (cached?.spaceKey === spaceKey && cached.rows[0]?.turnId === row.turnId) return cached.rows;
+    if (cached?.spaceKey === spaceKey && cached.rows[0]?.turnId === row.turnId
+      && cached.rows[0]?.groupedSteps === row.groupedSteps) return cached.rows;
     const source = { scope: JSON.stringify([replyScope.key, spaceKey]), messageId: message.messageId,
       text: message.text, sourceRevision: message.text };
     const rows = replyRows(row, turnId ? planReply({ ...source, turnId }, previousPlan.current, "final") : planReply(source));
@@ -1828,6 +1831,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
           onPress={() => { setQuickOpen(false); openThreadsSheet(); }} />}
         {canOpenModelPicker && <SheetRow title="对话设置" note={currentModelLabel}
           onPress={() => { setQuickOpen(false); openModel(); }} />}
+        {allowLookup && <AutoReviewSettings store={botStore} />}
         {supportsSchedules && <SheetRow icon={<ClockIcon size={19} color={colors.textSecondary} />} title="定时例程"
           note={`${activeScheduleCount} 条启用中`} onPress={() => {
             setQuickOpen(false); setSchedulesOpen(true); if (isConnected) void botStore.refreshSchedules();
@@ -2079,7 +2083,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
   const renderTranscriptItem = ({ item, index }: { item: BotTranscriptRow; index: number }) => {
     if (item.kind === "date") return <Text style={text(fonts.tiny, { textAlign: "center", color: colors.textSecondary })}>{item.date}</Text>;
     if (item.kind === "operation" && item.turnId) return <>
-      <PrivateSteps store={botStore} turnId={item.turnId} />
+      {!item.groupedSteps && <PrivateSteps store={botStore} turnId={item.turnId} />}
       {actionsEnabled && <ReplySuggestions store={botStore} operationTurn={item.turnId} onInvoke={invokeAction} />}
     </>;
     if (item.kind === "report" && item.report) return <View style={[styles.resumeNotice, { backgroundColor: colors.bgElevated, borderColor: colors.borderStrong }]}>
@@ -2100,12 +2104,30 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
         </View>
       );
     }
+    const livePreview = () => {
+      if (!streamingHasComputerActivity || !active?.computer) return null;
+      const lastTool = streamingComputerTools.at(-1);
+      const view = lastTool && humanizeBotTool(lastTool);
+      const summary = view ? (view.detail ? `${view.label} · ${view.detail}` : view.label)
+        : active.computerStateMode === "human_takeover" ? "人工接管中，Bot 已暂停键鼠操作" : "Bot 正在操作 Mac 虚拟副屏…";
+      return <BotComputerPreviewCard mode="live_operating" stateMode={active.computerStateMode}
+        display={active.computer.display} syncingLive={thumbSyncing} summary={summary}
+        thumbnailUri={!preferChrome && liveThumb?.turnId === active.streaming?.turnId ? liveThumb?.dataUri : null}
+        tailnetHint={preferChrome ? "点击查看 Mac 专属 Chrome，接管后可登录"
+          : platformOverlay && overlayState !== "ready" ? "点击按需接入 Tailnet 查看实时画面" : null}
+        onPress={openComputerModal} />;
+    };
     if (item.kind === "confirmation") {
       const id = item.confirmId!;
       const pulse = location.focus.id === id ? location.focus.pulse : 0;
-      if (privateCards?.some(card => card.confirmId === id && card.source.threadId === spaceThreadId)) {
+      if (item.approvals && item.turnId) {
+        const streaming = item.turnId === active?.streaming?.turnId;
+        const controls = !item.splitHosts && isConnected && !offlineReadOnly && canShowComputerEntry && (streaming
+          ? streamingHasComputerActivity : latestLiveComputerRecord?.turnId === item.turnId && !active?.streaming);
         return <View collapsable={false} ref={view => location.bind(id, view)}>
-          <PrivateApprovalCard store={botStore} confirmId={id} focusPulse={pulse} onDetailChange={setApprovalSheetOpen} />
+          <PrivateApprovalHistory key={readingScope} store={botStore} turnId={item.turnId} cards={item.approvals} pendingIds={pending}
+            streaming={streaming} splitHosts={item.splitHosts} focusPulse={pulse} onDetailChange={setApprovalSheetOpen}
+            preview={controls && streaming ? livePreview() : null} onOpenComputer={controls ? openComputerModal : undefined} />
         </View>;
       }
       const entry = visibleConfirmations.find(candidate => candidate.confirmation.confirmId === id);
@@ -2130,36 +2152,11 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
       );
     }
     if (item.kind === "streaming" && active?.streaming) {
-      const tools = <>
+      const tools = item.groupedSteps ? null : <>
             {replyScope ? <PrivateSteps store={botStore} turnId={active.streaming.turnId} />
               : <BotToolCallGroup turnId={active.streaming.turnId}
                 tools={active.streaming.tools.filter(tool => dshAuthorized || !isBotDshTool(tool.toolName))} />}
-            {streamingHasComputerActivity && active.computer ? (() => {
-              const lastComputerTool = streamingComputerTools.length > 0
-                ? streamingComputerTools[streamingComputerTools.length - 1]
-                : null;
-              const lastToolView = lastComputerTool ? humanizeBotTool(lastComputerTool) : null;
-              const previewSummary = lastToolView
-                ? (lastToolView.detail ? `${lastToolView.label} · ${lastToolView.detail}` : lastToolView.label)
-                : active.computerStateMode === "human_takeover"
-                  ? "人工接管中，Bot 已暂停键鼠操作"
-                  : "Bot 正在操作 Mac 虚拟副屏…";
-              const tailnetHint = platformOverlay && overlayState !== "ready"
-                ? "点击按需接入 Tailnet 查看实时画面"
-                : null;
-              return (
-                <BotComputerPreviewCard
-                  mode="live_operating"
-                  stateMode={active.computerStateMode}
-                  display={active.computer.display}
-                  thumbnailUri={!preferChrome && liveThumb?.turnId === active.streaming?.turnId ? liveThumb.dataUri : null}
-                  syncingLive={thumbSyncing}
-                  summary={previewSummary}
-                  tailnetHint={preferChrome ? "点击查看 Mac 专属 Chrome，接管后可登录" : tailnetHint}
-                  onPress={openComputerModal}
-                />
-              );
-            })() : null}
+            {livePreview()}
           </>;
       if (replyScope && item.section) {
         const turnId = active.streaming.turnId;
@@ -2200,7 +2197,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
         {msg.messageId === recoveryMessageId ? recoveryNotice : null}
         {(() => {
           const computerRecord = computerRecordByMessageId.get(msg.messageId);
-          if (!computerRecord || active?.computer?.botEnabled === false) return null;
+          if (!computerRecord || item.groupedSteps || active?.computer?.botEnabled === false) return null;
           const canOpenLive = computerRecord.live && canShowComputerEntry && isConnected && !offlineReadOnly;
           return (
             <View style={{ alignSelf: "flex-start", width: grouped ? "100%" : "94%" }}>
@@ -2406,7 +2403,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
             label: threadSuggestion.label, onPress: () => void handleThreadSuggestion(threadSuggestion),
             onDismiss: () => dismissThreadSuggestion(msg.messageId),
           } : undefined} />}
-        steps={<PrivateSteps store={botStore} messageId={msg.messageId} turnId={item.turnId ?? replyTurnId(msg)} />}
+        steps={!item.groupedSteps && <PrivateSteps store={botStore} messageId={msg.messageId} turnId={item.turnId ?? replyTurnId(msg)} />}
         onSelectionChange={setSelectionOpen}
         onMore={() => { Keyboard.dismiss(); setMenu({ scope: readingScope, messageId: msg.messageId, position: reading.capture() }); }}
         onQuote={quoteText && ((value, start) => quoteText("assistant", value, msg.truncated, msg.messageId, start))}

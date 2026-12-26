@@ -1,6 +1,6 @@
 /** Shared Bot identities, signed envelopes, and business data types. */
 import {} from "./bot-cli-connectors.js";
-import {} from "./bot-computer.js";
+import { isModelId, isSha256Hex } from "./bot-fields.js";
 import { BOT_DSH_MAX_HOSTS, checkBotDshHostSummary } from "./bot-dsh.js";
 import {} from "./bot-mail.js";
 import {} from "./bot-mcp.js";
@@ -546,10 +546,9 @@ export const isLeaseId = prefixedId("lease_");
 export const isOperationId = prefixedId("op_");
 export const isChallengeId = prefixedId("ch_");
 export const isDeviceId = v => typeof v === "string" && /^d_[0-9a-f]{32}$/.test(v);
-export const isSha256Hex = v => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
+export { isModelId, isSha256Hex };
 export const isSpkiB64 = v => typeof v === "string" && /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/.test(v);
 export const isCapName = v => typeof v === "string" && /^[a-z][a-z0-9/-]{0,127}$/.test(v);
-export const isModelId = v => typeof v === "string" && v.length > 0 && v.length <= 160 && !/[\p{Cc}\p{Cs}\s]/u.test(v);
 export const checkArray = (check, key, max = 10_000) => value => {
     if (!Array.isArray(value) ||
         Object.getPrototypeOf(value) !== Array.prototype ||

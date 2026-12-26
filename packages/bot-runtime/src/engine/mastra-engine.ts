@@ -34,6 +34,7 @@ import {
   type BotHistoryPage,
   type BotPendingConfirmation,
   type BotPrivateCardArgs,
+  type BotPrivateTrustArgs,
   type BotPrivateSource,
   type BotPrivateDecideArgs,
   type BotReasoningEffort,
@@ -51,7 +52,7 @@ import {
   formatComputerToolProgressSummary,
   mountAdminComputerTools,
 } from "../capabilities/computer.ts";
-import { MAC_BROWSER_CONFIRM, type BrowserApprovalDetails } from "../capabilities/mac-browser.ts";
+import { MAC_BROWSER_CONFIRM, browserOutcome, type BrowserApprovalDetails } from "../capabilities/mac-browser.ts";
 import {
   createPersonalAgentTools,
   createTurnMemoryEventCollector,
@@ -76,6 +77,7 @@ import type { BotAppConnections } from "../app-connections.ts";
 import { readReplyIssue, replyIssueAvailable, replyIssueRequest, replyReadLabels, verifiedIssue, type ReplyIssue } from "../reply-action-read.ts";
 import type { PrivateGitlab } from "../private-gitlab.ts";
 import { PrivateApprovals, liveRecord, verifyLivePreview } from "./private-approvals.ts";
+import { BrowserReviewTurn } from "./browser-review.ts";
 import { detectMemorySecret } from "../memory-guard.ts";
 import { createDshDispatchTools, isDshWriteTool } from "../capabilities/dsh-dispatch.ts";
 import type { BotDshDispatch, DshPreflightEvent } from "../dsh-dispatch.ts";
@@ -104,6 +106,7 @@ import {
   DEFAULT_BOT_SYSTEM_PROMPT,
   DEFAULT_COMPUTER_MAX_IMAGE_HISTORY_STEPS,
   DEFAULT_COMPUTER_MAX_STEPS,
+  autoReviewRollout,
   getEffectiveBotDefinition,
   resolveBotComputerConfig,
   resolveBotDefaultMaxSteps,
@@ -254,6 +257,7 @@ interface BufferedComputerFrame {
 }
 
 interface ComputerTurnState {
+  review?: BrowserReviewTurn;
   readonly turnId: string;
   readonly botId: string;
   readonly accountId: string;
@@ -532,10 +536,10 @@ function toRecordPreview(value: unknown): Record<string, unknown> {
 
 function liveToolOutcome(tool: string, result: unknown) {
   const record = toRecordPreview(result);
+  if (tool === MAC_BROWSER_CONFIRM) return browserOutcome(record);
   if (record.actionSkipped === true) return "not_executed";
   if (record.unknown || /unknown|timeout|disconnected/.test(String(record.code ?? ""))) return "unknown";
   if (record.error || record.ok === false || record.status === "failed") return "failed";
-  if (tool === MAC_BROWSER_CONFIRM && record.ok !== true && !(typeof record.tabId === "string" && record.tabId.trim())) return "unknown";
   return "succeeded";
 }
 
@@ -828,6 +832,11 @@ function toWireUsage(usage: BotTurnUsageDetails): BotTurnUsage {
     outputTokens: usage.outputTokens,
     totalTokens: usage.totalTokens,
   };
+}
+
+function addUsage(a: BotTurnUsage, b: BotTurnUsage): BotTurnUsage {
+  return { inputTokens: a.inputTokens + b.inputTokens, outputTokens: a.outputTokens + b.outputTokens,
+    totalTokens: a.totalTokens + b.totalTokens };
 }
 
 function mergeUsageDetails(
@@ -2037,6 +2046,7 @@ export class MastraEngine implements BotEngine {
     this.#computerTakeoverActive = true;
     for (const state of this.#computerTurns.values()) {
       if (accountId && state.accountId !== accountId) continue;
+      state.review?.invalidate();
       state.takeoverSuspended = true;
     }
   }
@@ -2064,6 +2074,7 @@ export class MastraEngine implements BotEngine {
     for (const state of this.#computerTurns.values()) {
       if (accountId && state.accountId !== accountId) continue;
       affectedTurnIds.add(state.turnId);
+      state.review?.invalidate();
       state.execTurnGrantActive = false;
       state.takeoverSuspended = false;
       if (state.takeoverWaiter) {
@@ -2084,9 +2095,28 @@ export class MastraEngine implements BotEngine {
   onComputerBotDisabled(botId: string, accountId: string): void {
     for (const state of this.#computerTurns.values()) {
       if (state.botId === botId && state.accountId === accountId) {
+        state.review?.invalidate();
         state.execTurnGrantActive = false;
       }
     }
+  }
+
+  onComputerSettingsChanged(botId: string, accountId: string) {
+    for (const state of this.#computerTurns.values()) {
+      if (state.botId === botId && state.accountId === accountId) state.review?.invalidate();
+    }
+  }
+
+  browserTrust(scope: BotActorScope, args: BotPrivateTrustArgs) {
+    const active = this.#activeTurns.get(args.turnId);
+    if (active && (active.botId !== scope.botId || active.accountId !== scope.accountId || scope.nodeId !== this.#config.nodeId
+      || active.threadId !== scope.threadId || args.threadId !== scope.threadId || active.grantEpoch !== scope.botGrantEpoch)) {
+      throw new BotError("permission/denied");
+    }
+    const review = active && !active.controller.signal.aborted && this.#computerTurns.get(args.turnId)?.review;
+    if (review) return review.trust(args);
+    if (args.action === "get") return { schemaVersion: 1 as const, turnId: args.turnId };
+    throw new BotError("private/stale");
   }
 
   private async assembleTurnTools(
@@ -2287,6 +2317,7 @@ export class MastraEngine implements BotEngine {
           now: this.#now,
           assertAccess,
           consumeApproval: consumeAppWriteApproval,
+          beforeBrowserAction: input => computerContext.state.review?.beforeAction(input),
           onFrame: (obs, source) => this.pushComputerFrame(computerContext.state, obs, source),
           waitForTakeoverRelease: sig => this.waitForComputerTakeoverRelease(computerContext.state, sig),
         });
@@ -2599,6 +2630,8 @@ export class MastraEngine implements BotEngine {
     const dshDispatches: BotDshDispatchReceipt[] = [];
     let fullText = "";
     let totalUsage: BotTurnUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+    // Mastra usage is cumulative on resume. Independent reviews must be added exactly once.
+    let reviewUsage = totalUsage;
     let totalUsageDetails: BotTurnUsageDetails | undefined;
     const stepUsageDetails: BotTurnUsageDetails[] = [];
     let hasUsage = false;
@@ -2624,7 +2657,7 @@ export class MastraEngine implements BotEngine {
     const preflight: DshPreflightEvent[] = [];
     let terminalReads = 0;
     const estimateFallbackTokens = () => action ? 0 :
-      estimateTurnTokens(receivedInput, fullText, attachmentContent?.inputTokenBudget ?? 0);
+      estimateTurnTokens(receivedInput, fullText, attachmentContent?.inputTokenBudget ?? 0) + reviewUsage.totalTokens;
 
     try {
       if (resolvedThread) await this.ensureThread(scope.botId, scope.accountId, threadId, resolvedThread.title);
@@ -2959,6 +2992,23 @@ export class MastraEngine implements BotEngine {
         : undefined;
       if (computerTurnState) {
         this.#computerTurns.set(turnId, computerTurnState);
+        const stage = autoReviewRollout(this.#config.privateChat, scope.accountId);
+        if (stage && stage === input.autoReview?.stage && input.privateApproval && operation && assertAccess
+          && !spaceGate && !attachments?.length && !input.retryRead && !groupContext && !computerTurnState.takeoverSuspended) {
+          computerTurnState.review = new BrowserReviewTurn({ stage, settings: botComputerSettings!, scope, turnId,
+            ledger: this.#ledger, bridge: this.#computerBridge!, now: this.#now, userIntent: text,
+            signal: AbortSignal.any([turnController.signal, input.autoReview.disconnected]),
+            effectiveModel, modelCatalog: this.#modelCatalog, normalizeUsage,
+            resolveModel: id => this.resolveModelConfig(scope.botId, id, scope.accountId),
+            assertAccess: model => {
+              checkSpace();
+              assertAccess("computer");
+              if (model && (!scope.allowedModels.includes(model) || !this.#modelCatalog.hasModel(model))) throw new BotError("turn/model-not-allowed");
+              const live = this.#admission?.checkAccountBotAccess(scope.botId, scope.accountId, "computer");
+              if (live && (!live.allowed || (model && !live.accountPolicy.allowedModels.includes(model)))) throw new BotError("permission/denied");
+            },
+          });
+        }
       }
 
       const approvedAppWrites = new Map<string, { tool: string; digest: string; scheduleRunAt?: number }>();
@@ -3387,7 +3437,7 @@ export class MastraEngine implements BotEngine {
           ...(dynamic ? { tools: mounted, systemMessages: [{ role: "system" as const, content: builtSystemPrompt }] } : {}),
         };
         if (remainingDailyTokens === undefined && !budget) return update;
-        let priorTokens = 0;
+        let priorTokens = reviewUsage.totalTokens;
         for (const step of steps) {
           const stepUsage = normalizeUsage(step.usage);
           if (stepUsage) priorTokens += stepUsage.totalTokens;
@@ -3602,10 +3652,10 @@ export class MastraEngine implements BotEngine {
             const rawUsage = payload?.output?.usage ?? payload?.usage;
             const segDetails = normalizeDetailedUsage(rawUsage);
             if (segDetails) {
-              hasUsage = true;
+              hasUsage = segDetails.totalTokens > 0 || reviewUsage.totalTokens === 0;
               // Mastra includes the suspended run's usage on resume, also with memory enabled.
               totalUsageDetails = segDetails;
-              totalUsage = toWireUsage(segDetails);
+              totalUsage = addUsage(toWireUsage(segDetails), reviewUsage);
             }
           }
         }
@@ -3614,9 +3664,9 @@ export class MastraEngine implements BotEngine {
         if (currentStream?.usage) {
           const fallbackDetails = normalizeDetailedUsage(await Promise.resolve(currentStream.usage).catch(() => null));
           if (fallbackDetails) {
-            hasUsage = true;
+            hasUsage = fallbackDetails.totalTokens > 0 || reviewUsage.totalTokens === 0;
             totalUsageDetails = mergeUsageDetails(totalUsageDetails, fallbackDetails);
-            totalUsage = toWireUsage(fallbackDetails);
+            totalUsage = addUsage(toWireUsage(fallbackDetails), reviewUsage);
           }
         }
 
@@ -3627,7 +3677,8 @@ export class MastraEngine implements BotEngine {
         if (pendingApproval) {
           const dshDetails = isDshWriteTool(pendingApproval.toolName) ? dsh?.approvalDetails(pendingApproval.toolName, pendingApproval.args) : undefined;
           const isBrowserConfirmation = pendingApproval.toolName === MAC_BROWSER_CONFIRM;
-          const approvalDetails = isBrowserConfirmation ? assembled.browserApproval?.(pendingApproval.args) : dshDetails;
+          const browserDetails = isBrowserConfirmation ? assembled.browserApproval?.(pendingApproval.args) : undefined;
+          const approvalDetails = browserDetails ?? dshDetails;
           if ((isBrowserConfirmation || isDshWriteTool(pendingApproval.toolName)) && !approvalDetails) {
             currentStream = await agent.declineToolCall({
               runId: pendingApproval.runId,
@@ -3776,6 +3827,18 @@ export class MastraEngine implements BotEngine {
               break;
             }
           }
+          const reviewed = browserDetails && computerTurnState?.review
+            ? await computerTurnState.review.evaluate(browserDetails, confirmId, approvalCount !== 1
+              || (remainingDailyTokens !== undefined && remainingDailyTokens - totalUsage.totalTokens < 1024))
+            : undefined;
+          if (reviewed?.usage) {
+            reviewUsage = addUsage(reviewUsage, reviewed.usage);
+            totalUsage = addUsage(totalUsage, reviewed.usage);
+            // A reviewer-only total must not replace the fallback charge for an unmetered chat model.
+            hasUsage = hasUsage && totalUsage.totalTokens > reviewUsage.totalTokens;
+          }
+          if (turnController.signal.aborted) break;
+          checkTurn();
           const live = {
             confirmId,
             nodeId: scope.nodeId,
@@ -3794,10 +3857,45 @@ export class MastraEngine implements BotEngine {
           };
           const created = this.#ledger.coord.atomic(() => {
             const row = this.#ledger.createConfirmation(live);
-            if (operation && input.privateApproval && !isDshWriteTool(row.toolName)) records.register(liveRecord(row, operation.source));
-            else if (operation) records.step(turnId, row.toolCallId, row.toolName, "waiting", row.createdAt);
+            if (operation && input.privateApproval && !isDshWriteTool(row.toolName)) {
+              const record = liveRecord(row, operation.source);
+              if (reviewed) {
+                const card = record.card;
+                let review = reviewed.review;
+                if (review.source !== "human") {
+                  try {
+                    if (!browserDetails?.pending.autoCheck?.()) throw new BotError("private/stale");
+                    verifyLivePreview(card, row);
+                    card.decision = "approved";
+                    card.execution = "waiting";
+                    card.grantScope = "once";
+                    card.needsSecondCheck = false;
+                  } catch (error) {
+                    if (!(error instanceof BotError) || error.code !== "private/stale") throw error;
+                    computerTurnState?.review?.invalidate();
+                    review = { ...review, source: "human", reason: "stale" };
+                  }
+                }
+                card.review = review;
+                this.#ledger.appendAudit({ event: "capability.computer.browser_review", at: row.createdAt,
+                  nodeId: scope.nodeId, botId: scope.botId, accountId: scope.accountId, subject: confirmId,
+                  outcome: `${card.review.stage}:${card.review.source}:${card.review.reason}` });
+              }
+              records.register(record);
+              if (record.card.decision === "approved") {
+                if (!records.card(scope, confirmId)) throw new BotError("private/stale");
+                return this.#ledger.consumeConfirmation({ ...live, approved: true, grantScope: "once" });
+              }
+            } else if (operation) records.step(turnId, row.toolCallId, row.toolName, "waiting", row.createdAt);
             return row;
           });
+
+          if (created.status === "approved") {
+            approvedAppWrites.set(created.toolCallId, { tool: created.toolName, digest: argsDigest });
+            currentStream = await agent.approveToolCall({ runId: pendingApproval.runId, toolCallId: created.toolCallId, ...streamOptions() });
+            continueLoop = true;
+            continue;
+          }
 
           const confirmation: BotPendingConfirmation = {
             confirmId: created.confirmId,
@@ -4274,6 +4372,7 @@ export class MastraEngine implements BotEngine {
       this.#attachmentTurns.delete(turnId);
       const computerState = this.#computerTurns.get(turnId);
       if (computerState) {
+        computerState.review?.invalidate();
         if (computerState.takeoverWaiter) {
           const w = computerState.takeoverWaiter;
           computerState.takeoverWaiter = null;
