@@ -1,0 +1,27 @@
+# DSH bundle layer for @dsh-mobile/bridge.
+#
+# Applied by `dsh --profile <name>` after the installation's own bundle layers
+# and before the profile's user patch layer. Loaded only when the package is in
+# `dsh.profile.bundles` (which `dsh plugin add` writes automatically for a
+# package declaring `dsh.bundle.patch`).
+#
+# `name` is the package itself, so Node resolves it through the profile's
+# node_modules rather than through a checkout-absolute path.
+- insert:
+    # Optional A-05 persistence provider. Disabled unless a profile enables it
+    # (which also disables the stock `session-persistence-jsonl` row so this row
+    # can own the `sessionPersistence` service over the same history root).
+    - id: mobile-platform-provider
+      name: '@dsh-mobile/bridge/platform-provider'
+      disabled: true
+      config:
+        runtimeRoot: ''
+        root: ''
+    - id: mobile-bridge
+      name: '@dsh-mobile/bridge'
+      config:
+        # Bind address defaults to the first non-internal IPv4 of this host;
+        # the admin listener stays loopback-only.
+        port: 3780
+        adminHost: '127.0.0.1'
+        adminPort: 3781

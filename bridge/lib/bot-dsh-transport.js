@@ -1,0 +1,372 @@
+import { randomBytes } from "node:crypto";
+import { createRequire } from "node:module";
+import { BOT_CAP_DSH_TIMELINE_READ, BOT_DSH_OBSERVE, BOT_DSH_OBSERVE_HEADER, BOT_DSH_TIMELINE_HEADER, botDshTimelineConnectionScopeDigest, BOT_DSH_PATH, botTaskProofSigningBytes, parseBotTaskOffer, parseBotTaskHello, BridgeError, CLOSE_CODES, DEFAULT_LIMITS, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES, botDshProofSigningBytes, isTailnetHost, makeResError, parseBotDshEndpoint, parseBotDshHello, parseBotDshOffer, parsePlatformCanonicalWire, platformCanonicalJson, platformExact, } from "#protocol";
+import { sha256Hex, verifyEd25519 } from "./platform-http.js";
+import { agreeBindRefusal, bindRefusalProofSigningBytes, parseBindRefusalHello, parseBindRefusalOffer, BIND_REFUSAL_VERSION, } from "#protocol/task-journal";
+const require = createRequire(import.meta.url);
+const BotWebSocketServer = require("ws").WebSocketServer;
+const MAX_PENDING = 8;
+const MAX_READY = 8;
+const MAX_ACTIVE_REQUESTS = 32;
+const HANDSHAKE_TIMEOUT_MS = 5_000;
+const FENCE_INTERVAL_MS = 1_000;
+const CLOSE_TIMEOUT_MS = 1_000;
+export function botDshEndpointFor(mobileEndpoint, dnsHost) {
+    if (dnsHost !== undefined && (!dnsHost.endsWith(".ts.net") || !isTailnetHost(dnsHost)))
+        return null;
+    const url = new URL(mobileEndpoint);
+    if (dnsHost !== undefined)
+        url.hostname = dnsHost;
+    return parseBotDshEndpoint(url.origin + BOT_DSH_PATH);
+}
+/** The node proves possession of the key in the current persisted grant. */
+export class BotDshHandshake {
+    transcript;
+    observeScope;
+    timelineScope;
+    admission;
+    signer;
+    tasks;
+    taskWrites;
+    /** Host side of the optional bind refusal capability. Off unless the task writer itself can decide. */
+    bindRefusal;
+    /** Wire version this connection negotiated; 3 only with an authenticated v3 offer and host support. */
+    version = 2;
+    /** Present only after a complete v3 hello; never derived from a request or reply body. */
+    channel;
+    constructor(admission, signer, tasks = false, taskWrites = false, bindRefusal = false) {
+        this.taskWrites = taskWrites;
+        this.tasks = tasks;
+        this.bindRefusal = tasks && bindRefusal;
+        this.admission = admission;
+        this.signer = signer;
+    }
+    offer(raw, allowObserve = false) {
+        const v3 = this.tasks && this.bindRefusal ? parseBindRefusalOffer(raw) : null;
+        const offer = v3 ?? (this.tasks ? parseBotTaskOffer(raw) : parseBotDshOffer(raw));
+        if (!offer || this.transcript)
+            return this.rejected("protocol/bad-frame");
+        const observe = 'observe' in offer ? offer.observe : undefined;
+        const timeline = 'timeline' in offer ? offer.timeline : undefined;
+        if ((observe && (!allowObserve || this.tasks)) || (timeline && (!allowObserve || this.tasks || offer.lease.payload.policyRevision === undefined))) {
+            return this.rejected('protocol/bad-frame');
+        }
+        const decision = this.admission.recheckBotDsh(offer.lease);
+        if (!decision.admit)
+            return this.rejected(decision.code);
+        const digest = sha256Hex(platformCanonicalJson(offer));
+        const nonce = randomBytes(32).toString("base64url");
+        const bytes = v3 ? bindRefusalProofSigningBytes : this.tasks ? botTaskProofSigningBytes : botDshProofSigningBytes;
+        const hostProof = this.signer.sign(bytes("host-proof", digest, nonce));
+        this.transcript = { lease: offer.lease, digest, nonce, v3: Boolean(v3),
+            ...(observe ? { observeScope: sha256Hex(platformCanonicalJson([offer.lease.payload.authEpoch, observe.scopeDigest])) } : {}),
+            ...(timeline ? { timelineScope: botDshTimelineConnectionScopeDigest(offer.lease.payload.authEpoch, timeline.scopeDigest, sha256Hex) } : {}) };
+        this.version = v3 ? 3 : 2;
+        if (v3) {
+            return { t: "platform/task-challenge", schemaVersion: 3, nonce, hostProof: Buffer.from(hostProof).toString("base64url"),
+                bindRefusal: BIND_REFUSAL_VERSION };
+        }
+        if (this.tasks)
+            return { t: "platform/task-challenge", schemaVersion: 2, nonce, hostProof: Buffer.from(hostProof).toString("base64url") };
+        return { t: "platform/bot-challenge", schemaVersion: 1, nonce, hostProof: Buffer.from(hostProof).toString("base64url") };
+    }
+    hello(raw) {
+        const transcript = this.transcript;
+        delete this.transcript;
+        const v3 = transcript?.v3 === true;
+        const hello = v3 ? parseBindRefusalHello(raw) : this.tasks ? parseBotTaskHello(raw) : parseBotDshHello(raw);
+        if (!transcript || !hello)
+            return { code: "protocol/bad-frame" };
+        const decision = this.admission.recheckBotDsh(transcript.lease);
+        if (!decision.admit)
+            return { code: decision.code };
+        const bytes = v3 ? bindRefusalProofSigningBytes : this.tasks ? botTaskProofSigningBytes : botDshProofSigningBytes;
+        const message = bytes("bot-node-proof", transcript.digest, transcript.nonce);
+        if (!verifyEd25519(Buffer.from(decision.grant.nodePublicKey, "base64url"), message, Buffer.from(hello.botNodeProof, "base64url"))) {
+            return { code: "auth/invalid" };
+        }
+        if (v3) {
+            const channel = agreeBindRefusal({ authenticated: true, version: BIND_REFUSAL_VERSION }, { authenticated: true, version: BIND_REFUSAL_VERSION });
+            if (!channel)
+                return { code: "protocol/bad-frame" };
+            this.channel = channel;
+        }
+        if (transcript.observeScope)
+            this.observeScope = transcript.observeScope;
+        if (transcript.timelineScope)
+            this.timelineScope = transcript.timelineScope;
+        return { lease: transcript.lease };
+    }
+    recheckOffer() {
+        return this.transcript && this.admission.recheckBotDsh(this.transcript.lease);
+    }
+    rejected(code) {
+        return { t: "platform/bot-rejected", schemaVersion: 1, code };
+    }
+}
+/** An independent WebSocket server on the Bridge TLS listener. */
+export class BotDshTransport {
+    wss = new BotWebSocketServer({ noServer: true, maxPayload: MAX_INBOUND_FRAME_BYTES });
+    connections = new Set();
+    activeRequests = 0;
+    stopped = false;
+    options;
+    constructor(options) {
+        this.options = options;
+        if (options.allowObserve)
+            this.wss.on('headers', headers => { headers.push(`${BOT_DSH_OBSERVE_HEADER}: ${BOT_DSH_OBSERVE}`); headers.push(`${BOT_DSH_TIMELINE_HEADER}: ${BOT_CAP_DSH_TIMELINE_READ}`); });
+    }
+    handleUpgrade(request, socket, head) {
+        const pending = [...this.connections].filter(connection => !connection.accepted).length;
+        const failure = this.stopped || !this.options.available() ? "503 Service Unavailable"
+            : pending >= MAX_PENDING ? "429 Too Many Requests" : undefined;
+        if (failure) {
+            socket.write(`HTTP/1.1 ${failure}\r\nConnection: close\r\n\r\n`);
+            socket.destroy();
+            return;
+        }
+        this.wss.handleUpgrade(request, socket, head, (ws) => {
+            this.connections.add(new BotDshConnection(this, ws));
+        });
+    }
+    hasReadyCapacity() {
+        return [...this.connections].filter(connection => connection.accepted).length < MAX_READY;
+    }
+    get busy() {
+        return this.activeRequests > 0 || [...this.connections].some(connection => connection.accepted);
+    }
+    retire(connection) {
+        this.connections.delete(connection);
+        this.options.onClose(connection.id);
+    }
+    recheckConnections() {
+        for (const connection of this.connections)
+            connection.recheck();
+    }
+    acquireRequest() {
+        if (this.activeRequests >= MAX_ACTIVE_REQUESTS)
+            return false;
+        this.activeRequests++;
+        return true;
+    }
+    releaseRequest() {
+        this.activeRequests--;
+    }
+    stop() {
+        this.stopped = true;
+        for (const connection of this.connections)
+            connection.shutdown();
+        this.wss.close();
+    }
+}
+function isRequest(value) {
+    return platformExact(value, {
+        t: t => t === "req",
+        id: id => typeof id === "string" && /^[A-Za-z0-9._-]{1,64}$/.test(id),
+        method: method => typeof method === "string" && method.length > 0 && method.length <= 128,
+        args: args => !!args && typeof args === "object" && !Array.isArray(args),
+    });
+}
+class BotDshConnection {
+    id = "bot-dsh-" + randomBytes(16).toString("hex");
+    handshake;
+    lease;
+    bindChannel;
+    closing = false;
+    offered = false;
+    handshakeTimer;
+    fenceTimer;
+    closeTimer;
+    inFlight = new Set();
+    transport;
+    socket;
+    constructor(transport, socket) {
+        this.transport = transport;
+        this.socket = socket;
+        this.handshake = transport.options.createHandshake();
+        socket.on("message", (data, binary) => void this.handleMessage(data, binary));
+        socket.on("error", () => this.close(1002, "socket error"));
+        socket.once("close", () => {
+            this.closing = true;
+            this.clearTimers();
+            clearTimeout(this.closeTimer);
+            this.transport.retire(this);
+        });
+        this.handshakeTimer = setTimeout(() => this.reject("auth/expired"), HANDSHAKE_TIMEOUT_MS).unref();
+    }
+    get accepted() { return this.lease !== undefined; }
+    clearTimers() {
+        clearTimeout(this.handshakeTimer);
+        clearTimeout(this.fenceTimer);
+    }
+    close(code, reason) {
+        if (this.closing)
+            return;
+        this.closing = true;
+        this.clearTimers();
+        this.socket.close(code, reason);
+        this.closeTimer = setTimeout(() => this.socket.terminate(), CLOSE_TIMEOUT_MS).unref();
+    }
+    shutdown() {
+        this.close(CLOSE_CODES.hostRestart, "host restart");
+        this.socket.terminate();
+    }
+    send(text) {
+        if (this.closing || this.socket.readyState !== this.socket.OPEN)
+            return;
+        const bytes = Buffer.byteLength(text);
+        if (bytes > this.transport.options.maxFrameBytes || this.socket.bufferedAmount + bytes > OUTBOUND_BUFFER_MAX_BYTES) {
+            this.close(CLOSE_CODES.backpressure, "response too large");
+            return;
+        }
+        this.socket.send(text);
+    }
+    reject(code) {
+        this.send(platformCanonicalJson({ t: "platform/bot-rejected", schemaVersion: 1, code }));
+        this.close(CLOSE_CODES.authFailed, code);
+    }
+    recheck() {
+        if (this.closing || this.socket.readyState !== this.socket.OPEN)
+            return false;
+        if (!this.transport.options.available()) {
+            if (this.lease)
+                this.close(CLOSE_CODES.revoked, "authority/unavailable");
+            else
+                this.reject("authority/unavailable");
+            return false;
+        }
+        const decision = this.lease ? this.transport.options.admission.recheckBotDsh(this.lease) : this.handshake.recheckOffer();
+        if (!decision)
+            return true;
+        if (!decision.admit) {
+            if (this.lease)
+                this.close(CLOSE_CODES.revoked, decision.code);
+            else
+                this.reject(decision.code);
+            return false;
+        }
+        // Retain the next deadline even when a request rechecks between timer ticks.
+        if (!this.fenceTimer) {
+            this.fenceTimer = setTimeout(() => {
+                delete this.fenceTimer;
+                this.recheck();
+            }, Math.min(decision.expiresInMs, FENCE_INTERVAL_MS)).unref();
+        }
+        return true;
+    }
+    async handleMessage(data, binary) {
+        if (this.closing)
+            return;
+        try {
+            const raw = !binary && parsePlatformCanonicalWire(Buffer.isBuffer(data) ? data : Buffer.from(data));
+            if (!raw || !raw.ok) {
+                if (this.lease)
+                    this.close(1002, "invalid frame");
+                else
+                    this.reject("protocol/bad-frame");
+                return;
+            }
+            if (!this.lease) {
+                if (!this.recheck())
+                    return;
+                await this.handleHandshake(raw.value);
+                return;
+            }
+            if (!this.recheck())
+                return;
+            if (!isRequest(raw.value) || this.inFlight.has(raw.value.id)) {
+                this.close(1002, "invalid request");
+                return;
+            }
+            await this.dispatch(this.lease, raw.value);
+        }
+        catch {
+            this.close(1002, "invalid frame or response");
+        }
+    }
+    handleHandshake(raw) {
+        if (!this.offered) {
+            const reply = this.handshake.offer(raw, this.transport.options.allowObserve);
+            this.send(platformCanonicalJson(reply));
+            if (reply.t === "platform/bot-rejected")
+                this.close(CLOSE_CODES.authFailed, reply.code);
+            else {
+                this.offered = true;
+                this.recheck();
+            }
+            return;
+        }
+        const hello = this.handshake.hello(raw);
+        if ("code" in hello)
+            return this.reject(hello.code);
+        if (!this.transport.hasReadyCapacity()) {
+            this.close(CLOSE_CODES.rateLimited, "too many authenticated connections");
+            return;
+        }
+        this.lease = hello.lease;
+        this.bindChannel = this.handshake.channel;
+        clearTimeout(this.handshakeTimer);
+        if (this.recheck())
+            this.send(platformCanonicalJson(this.handshake.tasks
+                ? (this.handshake.version === 3
+                    ? { t: "platform/task-accepted", schemaVersion: 3, bindRefusal: BIND_REFUSAL_VERSION }
+                    : { t: "platform/task-accepted", schemaVersion: 2 })
+                : { t: "platform/bot-accepted", schemaVersion: 1, ...(this.handshake.observeScope ? { observe: BOT_DSH_OBSERVE } : {}), ...(this.handshake.timelineScope ? { timeline: BOT_CAP_DSH_TIMELINE_READ } : {}) }));
+    }
+    async dispatch(lease, frame) {
+        if (this.inFlight.size >= DEFAULT_LIMITS.maxInFlight || !this.transport.acquireRequest()) {
+            this.send(JSON.stringify(makeResError(frame.id, new BridgeError("transport/rate-limited").toWire())));
+            return;
+        }
+        this.inFlight.add(frame.id);
+        const scope = {
+            taskWrites: this.handshake.taskWrites,
+            ...(this.handshake.observeScope ? { observeScope: this.handshake.observeScope } : {}),
+            ...(this.handshake.timelineScope ? { timelineScope: this.handshake.timelineScope } : {}),
+            ...(this.handshake.timelineScope ? { timelineLeaseId: lease.payload.leaseId, timelineAuthEpoch: lease.payload.authEpoch,
+                timelinePolicyRevision: lease.payload.policyRevision } : {}),
+            ...(lease.purpose === "bot-task-lease" ? { taskLease: lease } : {}),
+            ...(this.bindChannel ? { bindChannel: this.bindChannel } : {}),
+            connectionId: this.id,
+            accountId: lease.payload.accountId,
+            nodeId: lease.payload.nodeId,
+            hostId: lease.payload.hostId,
+            grantEpoch: lease.payload.botHostGrantEpoch,
+            authorize: () => {
+                if (!this.recheck())
+                    throw new BridgeError("permission/denied");
+            },
+            trustedNow: () => {
+                const now = this.transport.options.admission.trustedNow();
+                if (now === null)
+                    throw new BridgeError("permission/denied");
+                return now;
+            },
+            leaseRemainingMs: () => {
+                const decision = this.transport.options.admission.recheckBotDsh(lease);
+                if (!decision.admit || !(decision.expiresInMs > 0))
+                    throw new BridgeError("permission/denied");
+                return decision.expiresInMs;
+            },
+        };
+        try {
+            let response;
+            try {
+                response = await this.transport.options.onRequest(scope, frame);
+            }
+            catch (error) {
+                const code = error instanceof BridgeError ? error.code : "internal/bridge-error";
+                const sessionId = error instanceof BridgeError && code === "operation/unknown" ? error.details?.sessionId : undefined;
+                const details = typeof sessionId === "string" ? { sessionId } : undefined;
+                // Host exceptions can contain paths, content or operational details.
+                response = makeResError(frame.id, new BridgeError(code, undefined, details).toWire());
+            }
+            if (this.recheck())
+                this.send(JSON.stringify(response));
+        }
+        finally {
+            this.inFlight.delete(frame.id);
+            this.transport.releaseRequest();
+        }
+    }
+}

@@ -1,0 +1,29 @@
+import { type PersonalHostReply, type PersonalHostRequest } from "#protocol";
+import type { SessionControllerLike, SessionService } from './sessions.ts';
+import type { WorkspaceService } from './workspaces.ts';
+import type { TaskAgentLike, TaskSessionLike } from './task-cordis-host.ts';
+import { type PersonalGrant } from './personal-workspace.ts';
+interface Dependencies {
+    sessions: SessionService;
+    controller: SessionControllerLike;
+    workspaces: WorkspaceService;
+    agent(id: string): TaskAgentLike | undefined;
+    agents?(): readonly TaskAgentLike[];
+    jobs(id?: string): readonly Record<string, unknown>[] | undefined;
+    pending(id: string): boolean;
+    approval(session: TaskSessionLike): boolean;
+    flush(session: TaskSessionLike): Promise<boolean | void> | undefined;
+    authorize(): void;
+}
+/** Durable intent precedes the host call. Losing the response never grants another create or send. */
+export declare class PersonalHost {
+    private readonly db;
+    private readonly dispatching;
+    constructor(dataDir: string);
+    close(): void;
+    private reserve;
+    control(scope: string, grant: PersonalGrant, request: Exclude<PersonalHostRequest, {
+        action: 'discover';
+    }>, deps: Dependencies): Promise<PersonalHostReply>;
+}
+export {};

@@ -1,0 +1,59 @@
+{
+  "name": "@dsh-mobile/bridge",
+  "version": "0.2.0",
+  "type": "module",
+  "description": "DSH Host plugin: mobile/v3 bridge over Tailscale pinned TLS",
+  "main": "./lib/index.js",
+  "types": "./lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./client": "./client/index.js",
+    "./platform-provider": {
+      "types": "./lib/platform-provider.d.ts",
+      "default": "./lib/platform-provider.js"
+    },
+    "./plugin-interactions": {
+      "types": "./lib/plugin-interactions.d.ts",
+      "default": "./lib/plugin-interactions.js"
+    },
+    "./plugin-interaction-demo": {
+      "types": "./lib/plugin-interaction-demo.d.ts",
+      "default": "./lib/plugin-interaction-demo.js"
+    },
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/**",
+    "client/**",
+    "cordis.patch.yml"
+  ],
+  "engines": {
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": "0.3.0-rc.4"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": [
+        "./cordis.patch.yml"
+      ]
+    },
+    "client": {
+      "platform": "web"
+    }
+  },
+  "dependencies": {
+    "@deepseek-ai/cosmokit": "1.8.6",
+    "@deepseek-ai/schemastery": "3.18.5",
+    "selfsigned": "5.5.0",
+    "ws": "8.22.0"
+  },
+  "imports": {
+    "#protocol": "./lib/protocol/index.js",
+    "#protocol/*": "./lib/protocol/*.js"
+  }
+}
