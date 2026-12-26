@@ -9,6 +9,13 @@ export declare function redactDshText(value: unknown, max: number): string;
 export type DshReadRequest = {
     action: "list_hosts";
 } | {
+    action: "preflight_dispatch";
+    hostId?: string;
+    hostQuery?: string;
+    workspaceId?: string;
+    workspaceQuery?: string;
+    sessionId?: string;
+} | {
     action: "list_workspaces";
     hostId: string;
 } | {
@@ -223,6 +230,7 @@ export declare class BotDshDispatch {
      * authenticated scope. Never fabricates taskId, attemptId, treeId, or projection records.
      */
     observeSessionTimeline(session: BotSessionActor, hostId: string, sessionId: string, signal: AbortSignal, allowed?: ReadonlySet<string>): Promise<DshTimelineObservation>;
+    private preflight;
     read(session: BotSessionActor, request: DshReadRequest, signal: AbortSignal, allowed?: ReadonlySet<string>, internal?: boolean, dispatchOptions?: boolean): Promise<unknown>;
     private workspaces;
     private pending;

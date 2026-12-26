@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- CET-67 P2 默认启用稳定前缀，可用 `p2.stablePrefix: false` 回退。预算仍需显式开启，窗口按完整模型配置、容量后缀和热窗口依次确定。动态工具选择对已声明且未指定 API 的提供商按 `chat` 处理，未知适配器继续使用静态授权投影。
+- 普通 DSH 派发新增只读 `preflight_dispatch`，目标唯一后并发查询近期会话和模型目录，保留主机授权和人工确认。已核实终态的进度与交付清单追问引导模型按账本直答。离线基准增加四组配置及逐组串行读取对照。
+- `bot_schedule_create` 支持一次性相对秒数 `delaySeconds`（60–31,536,000 秒，与一次性 `runAt` 口径一致），与 `runAt`、`cron` 互斥，审批和入库共用节点换算的触发时间。`/bot/v1` 与数据库结构保持不变。
+
 - 推进 CET-21 P1（Tool Schema 瘦身、可缓存前缀重排、路由边界修复与双层基准套件）：
   - **高膨胀 Tool Schema 瘦身（零放松服务端校验）**：`bot_gitlab_read` 与 `bot_gitlab_write` 模型侧 `inputSchema` 改为精简扁平参数对象（双实例合计从 ~5,496 estTok / 19.2 KiB 降至 ~1,147 estTok / 4.0 KiB），`execute`、`beforeApproval` 与 `ActionTools.observeIssue` 仍使用原严格 `gitlabReadActionSchema` / `gitlabWriteActionSchema` + 实例白名单校验，非法参数返回可读错误且不触发审批卡；`bot_dsh_read` / `bot_dsh_dispatch` 引入 `flattenDshActionBranches` 保留每动作 `superRefine` 与 `ActionTools.addDshTool` 裁剪/宿主枚举锁定/`cwd` 剥离边界；同步精简 `bot_dsh_stop` 及 `bot_computer_*` 描述与 UUID 模型侧 schema（运行期保持严格校验）。
   - **`stablePrefix` 严格前缀重排与日期级 UTC 时钟**：系统提示时钟降为日期级 `Current UTC date: YYYY-MM-DD (Weekday)`（定时任务与过期校验继续使用服务端 `nowMs`）；开启 `p2.stablePrefix`（本阶段仍保持默认关闭）时重排为稳定前半段（L1 安全护栏 → L2 无时钟人格 → L3 固定指令 → L6 按 `slug` 排序技能目录 → L5 置顶记忆与稳定工具指引 → L7 静态场景指导）在前、动态后半段（召回记忆 → `threadSummary` → 拆出的动态 `pendingDispatchContext` / `dispatchContextSummary` → 日期级 UTC 时钟）在后，并在 `budget + stablePrefix` 下保持置顶记忆稳定。

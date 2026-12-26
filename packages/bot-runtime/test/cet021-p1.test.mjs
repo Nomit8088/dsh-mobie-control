@@ -342,7 +342,7 @@ test("CET-021 P1: stablePrefix puts strictly static prefix before dynamic tail w
     nodeId: NODE_ID, platformId: "plat_p1", platformOrigin: "https://platform.invalid", dataDir,
     providers: { mock: { providerId: "mock", api: "chat" } }, models: [{ id: "mock/prefix" }], memory: { autoExtract: false },
   });
-  // Verify default config keeps stablePrefix off
+  // The engine applies the default without mutating node configuration.
   assert.equal(config.p2?.stablePrefix, undefined);
 
   const engine = new MastraEngine({

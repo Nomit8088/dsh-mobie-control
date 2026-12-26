@@ -1144,12 +1144,86 @@ export class BotDshDispatch {
             observer.close();
         }
     }
+    async preflight(session, request, signal, revision, allowed) {
+        const matches = (query, ...labels) => !query || labels.some(label => typeof label === "string" && label.toLowerCase().includes(query.trim().toLowerCase()));
+        const candidates = this.hosts(session).filter(h => (!allowed || allowed.has(h.hostId))
+            && (!request.hostId || h.hostId === request.hostId));
+        if (request.hostId && !candidates.length)
+            throw new BotError("permission/denied");
+        const epochs = new Map(candidates.filter(h => matches(request.hostQuery, h.displayName, h.displayAlias))
+            .map(h => [h.hostId, h.grantEpoch]));
+        const hosts = await this.listHosts(session, signal, revision, new Set(epochs.keys()));
+        const choices = request.hostQuery ? hosts : hosts.filter(h => h.online);
+        const result = { hosts, ambiguousHost: choices.length > 1, ambiguousWorkspace: false };
+        const warnings = [];
+        const finish = () => ({ ...result, partial: warnings.length > 0, ...(warnings.length ? { warnings } : {}) });
+        if (!hosts.length)
+            warnings.push("host_not_found");
+        else if (hosts.some(h => !h.online))
+            warnings.push("host_offline");
+        if (choices.length !== 1 || !choices[0].online)
+            return finish();
+        const selectedHost = choices[0];
+        const { hostId } = selectedHost;
+        result.selectedHost = selectedHost;
+        const check = () => {
+            signal.throwIfAborted();
+            // The response includes offline candidates too. Recheck every disclosed host after child reads.
+            const current = new Map(this.hosts(session).map(h => [h.hostId, h.grantEpoch]));
+            const settings = this.settings(session);
+            if (!settings.enabled || settings.revision !== revision || hosts.some(h => (allowed && !allowed.has(h.hostId)) || !current.has(h.hostId) || current.get(h.hostId) !== epochs.get(h.hostId))) {
+                throw new BotError("dsh/target-changed");
+            }
+        };
+        check();
+        const listed = await this.read(session, { action: "list_workspaces", hostId }, signal, allowed).then(row, () => undefined);
+        check();
+        if (!Array.isArray(listed?.workspaces)) {
+            warnings.push("workspaces_unavailable");
+            return finish();
+        }
+        const workspaces = rows(listed.workspaces).filter(w => (!request.workspaceId || w.workspaceId === request.workspaceId)
+            && matches(request.workspaceQuery, w.title));
+        result.workspaces = workspaces;
+        result.ambiguousWorkspace = workspaces.length > 1;
+        if (listed.truncated)
+            warnings.push("workspaces_incomplete");
+        else if (!workspaces.length)
+            warnings.push("workspace_not_found");
+        const workspaceId = id(workspaces[0]?.workspaceId);
+        if (listed.truncated || workspaces.length !== 1 || !workspaceId)
+            return finish();
+        result.selectedWorkspace = workspaces[0];
+        const [recent, catalog] = await Promise.all([
+            this.read(session, { action: "list_sessions", hostId, workspaceId }, signal, allowed).then(row, () => undefined),
+            this.read(session, { action: "get_model_catalog", hostId, workspaceId,
+                ...(request.sessionId ? { sessionId: request.sessionId } : {}) }, signal, allowed).then(row, () => undefined),
+        ]);
+        check();
+        if (Array.isArray(recent?.sessions)) {
+            result.sessions = recent.sessions.slice(0, 8);
+            if (recent.hasMore || recent.truncated || recent.sessions.length > 8)
+                warnings.push("sessions_incomplete");
+        }
+        else
+            warnings.push("sessions_unavailable");
+        if (Array.isArray(catalog?.models) && catalog.models.length) {
+            result.modelCatalog = catalog;
+            if (catalog.partial)
+                warnings.push("catalog_incomplete");
+        }
+        else
+            warnings.push("catalog_unavailable");
+        return finish();
+    }
     async read(session, request, signal, allowed, internal = false, dispatchOptions = false) {
         const settings = this.settings(session);
         if (!settings.enabled)
             throw new BotError("permission/denied");
         if (request.action === "list_hosts")
             return { hosts: await this.listHosts(session, signal, settings.revision, allowed) };
+        if (request.action === "preflight_dispatch")
+            return this.preflight(session, request, signal, settings.revision, allowed);
         if (request.action === "get_timeline_summary") {
             return this.observeSessionTimeline(session, request.hostId, request.sessionId, signal, allowed);
         }

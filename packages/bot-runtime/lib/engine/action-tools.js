@@ -49,7 +49,7 @@ function addDshTool(tools, out, id, actions, guidance, target, host, options = {
             continue;
         const shape = { ...option.shape };
         if (host && shape.hostId)
-            shape.hostId = host;
+            shape.hostId = shape.hostId instanceof z.ZodOptional ? host.optional() : host;
         for (const [key, value] of Object.entries(target)) {
             if (value && shape[key])
                 shape[key] = z.literal(value);
@@ -99,7 +99,7 @@ function ordinaryDshTools(tools, instruction, target, allowedHosts) {
     if (route === "manual" || route === "personal")
         return out;
     const host = dshHostSchema(target, allowedHosts);
-    addDshTool(tools, out, "bot_dsh_read", ["list_hosts", "list_workspaces", "list_sessions", "get_session_summary", "get_timeline_summary", "get_model_catalog"], "Read granted DSH hosts, workspaces, sessions, model catalogs, summaries, and Timeline progress. Use this Bridge read-only tool first; skip during small talk and never substitute Computer tools.", target, host);
+    addDshTool(tools, out, "bot_dsh_read", ["list_hosts", "list_workspaces", "list_sessions", "get_session_summary", "get_timeline_summary", "get_model_catalog", "preflight_dispatch"], "Read granted DSH hosts, workspaces, sessions, model catalogs, summaries, and Timeline progress. Use this Bridge read-only tool first; skip during small talk and never substitute Computer tools.", target, host);
     const dispatchSuppressed = /(?:先(?:讨论|聊(?:一下|聊)?|商量|沟通)|暂不(?:执行|派发)|只(?:讨论|聊聊|咨询)|(?:先)?(?:不要|别)(?:执行|派发))/iu.test(instruction);
     if (!dispatchSuppressed) {
         addDshTool(tools, out, "bot_dsh_dispatch", ["create_and_send", "send_to_session"], "Open the DSH dispatch confirmation card after inspecting targets/model catalog via bot_dsh_read, passing a complete instruction. Skip during chat/advice or when asked not to execute; never fall back to Computer/shell.", target, host);
@@ -181,7 +181,7 @@ function dshTools(tools, intent, text, target, allowedHosts, allowAmbiguousRead 
                 add("bot_dsh_personal", workspace ? ["inspect", "workspace"] : ["inspect", "sessions", "route"], workspace ? "Inspect first. Only prepare the requested workspace." : "Inspect first, then check sessions. Ask if ambiguous. Route the original message once. Queued is not delivered. Never retry unknown outcomes.");
             }
             else if (!workspace) {
-                read("list_workspaces", "list_sessions", "get_model_catalog");
+                read("list_workspaces", "list_sessions", "get_model_catalog", "preflight_dispatch");
                 const actions = intent === "dispatch" ? ["create_and_send", "send_to_session"]
                     : [intent === "create" ? "create_and_send" : "send_to_session"];
                 add("bot_dsh_dispatch", actions, "Prepare and present the dispatch confirmation card for the selected DSH target. Ask if ambiguous or offline.");

@@ -11,6 +11,7 @@ import { nodeSha256Hex } from "./admission.js";
 import { dispatchOwnerKey, dispatchTopicKey, newDispatchOpaqueId, } from "./dispatch-config-ledger.js";
 import { verifyPersonalHumanSource } from "./personal-queue.js";
 const sha256 = (value) => nodeSha256Hex(Buffer.from(value));
+export const DISPATCH_CONTEXT_RULES = "Rules: For progress, status, results or deliverable lists of a verified terminal task (result=succeeded and verification=matched, or verified failed/cancelled/interrupted), answer directly from the ledger without calling `bot_dsh_read`. Read only for running or unverified tasks (e.g. pending), or explicit requests for live session details or logs. NEVER claim a task is complete unless result=succeeded and verification=matched. NEVER call `bot_dsh_dispatch` again for an existing dispatch unless the user explicitly asks to start a new dispatch or retry after confirming.";
 const PREVIEW_TTL_MS = 10 * 60_000;
 const PERSONAL_EXECUTE_TTL_MS = 30 * 60_000;
 const OPTION_TTL_MS = 10 * 60_000;
@@ -923,7 +924,7 @@ export class DispatchConfigService {
         return [
             "Recent confirmed DSH dispatches in this thread (authoritative ledger facts, isolated to this Bot & topic):",
             ...lines,
-            "Rules: When the user asks about a confirmed dispatch, progress, or outcome, answer directly from these facts (or call read-only `bot_dsh_read` to inspect live session details). NEVER claim a task is complete unless result=succeeded and verification=matched. NEVER call `bot_dsh_dispatch` again for an existing dispatch unless the user explicitly asks to start a new dispatch or retry after confirming.",
+            DISPATCH_CONTEXT_RULES,
         ].join("\n");
     }
     /** Return the newest active non-expired pending preview for reconnect recovery, if any. */

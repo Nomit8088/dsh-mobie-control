@@ -1,4 +1,4 @@
-// CET-021 P1 Dual-Layer Benchmark Suite
+// CET-067 P2 Dual-Layer Benchmark Suite (CET-021 CLI and environment)
 // Offline (Layer A, default, zero external cost):
 //   node packages/bot-runtime/test/cet021-bench.mjs
 // Optional real-model run (Layer B, credentials via env only — never stored in code/logs):
@@ -27,7 +27,8 @@ import {
   mountAdminComputerTools,
 } from "../lib/index.js";
 import { BotAppConnections } from "../lib/app-connections.js";
-import { DispatchConfigService } from "../lib/dispatch-config-service.js";
+import { BotDshDispatch } from "../lib/dsh-dispatch.js";
+import { DISPATCH_CONTEXT_RULES, DispatchConfigService } from "../lib/dispatch-config-service.js";
 import { createAppConnectorTools } from "../lib/capabilities/app-connections.js";
 import { createDshDispatchTools } from "../lib/capabilities/dsh-dispatch.js";
 import { gitlabReadActionSchema, gitlabWriteActionSchema } from "../lib/gitlab-api.js";
@@ -46,9 +47,9 @@ const GL_INST_1 = "a".repeat(32);
 const GL_INST_2 = "b".repeat(32);
 
 const CONFIG_PROFILES = [
-  { id: "static-default", p2: { dynamic: false, persona: true, budget: false, stablePrefix: false } },
-  { id: "static+p1-prefix", p2: { dynamic: false, persona: true, budget: false, stablePrefix: true } },
-  { id: "static+budget+prefix", p2: { dynamic: false, persona: true, budget: true, stablePrefix: true } },
+  { id: "static-legacy", p2: { dynamic: false, persona: true, budget: false, stablePrefix: false } },
+  { id: "static-default", p2: { dynamic: false, persona: true, budget: false } },
+  { id: "static+budget", p2: { dynamic: false, persona: true, budget: true } },
   { id: "dynamic+budget+prefix", p2: { dynamic: true, persona: true, budget: true, stablePrefix: true } },
 ];
 
@@ -210,6 +211,27 @@ function makeSandboxBrowserTools() {
   };
 }
 
+// Exercise production selection and aggregation, counting only model-facing reads.
+function fixtureRead(hosts, read, onRead) {
+  const service = new BotDshDispatch({});
+  service.settings = () => ({ enabled: true, revision: 1 });
+  service.hosts = () => hosts;
+  service.listHosts = async (_session, _signal, _revision, scope) => hosts.filter(h => !scope || scope.has(h.hostId));
+  const aggregate = service.read.bind(service);
+  service.read = read;
+  return async (session, req, signal, allowed) => {
+    const result = req.action === "preflight_dispatch" ? await aggregate(session, req, signal, allowed) : await read(session, req);
+    onRead(req.action, result);
+    return result;
+  };
+}
+
+function completePreflight(result) {
+  return result?.partial === false && result.selectedHost?.hostId === HOST_MAC
+    && result.selectedWorkspace?.workspaceId === WS_MAC && Array.isArray(result.sessions)
+    && result.modelCatalog?.models?.length > 0;
+}
+
 function createOfflineHarness({ botProfile, configProfile, initialNowMs = Date.UTC(2026, 11, 26, 2, 0, 0) }) {
   const dataDir = mkdtempSync(join(tmpdir(), "cet021-bench-"));
   const ledger = new BotLedger(join(dataDir, "ledger.sqlite"));
@@ -226,7 +248,7 @@ function createOfflineHarness({ botProfile, configProfile, initialNowMs = Date.U
     computerMouseCalls: 0,
     githubCalls: 0,
     gitlabCalls: 0,
-    dshReads: 0,
+    dshReads: [],
   };
 
   const model = {
@@ -285,8 +307,7 @@ function createOfflineHarness({ botProfile, configProfile, initialNowMs = Date.U
     switchRevision: () => ({ enabled: true, revision: 1 }),
     turnGrant: () => ({ revision: 1, hosts: hosts.map(h => ({ hostId: h.hostId, grantEpoch: 1 })) }),
     resolveTimelineSpaceId: () => undefined,
-    async read(_session, req) {
-      state.dshReads++;
+    read: fixtureRead(hosts, async (_session, req) => {
       if (req.action === "list_hosts") return { hosts };
       if (req.action === "list_workspaces") return { hostId: req.hostId, workspaces: workspacesByHost[req.hostId] ?? [] };
       if (req.action === "list_sessions") return { hostId: req.hostId, sessions: sessionsByWorkspace[req.workspaceId] ?? [], hasMore: false };
@@ -300,7 +321,7 @@ function createOfflineHarness({ botProfile, configProfile, initialNowMs = Date.U
         };
       }
       return { ok: true };
-    },
+    }, (action, result) => state.dshReads.push({ action, result })),
     async prepare(_session, req) {
       const host = hosts.find(h => h.hostId === req.hostId);
       const ws = (workspacesByHost[req.hostId] ?? []).find(w => w.workspaceId === req.workspaceId) ?? workspacesByHost[req.hostId]?.[0];
@@ -530,6 +551,7 @@ function createOfflineHarness({ botProfile, configProfile, initialNowMs = Date.U
     state.plan = opts.plan ?? [];
     state.reply = opts.reply ?? "已完成。";
     state.calls = [];
+    state.dshReads = [];
     state.turnId = turnId;
     const prevPreviews = state.previewsOpened.length;
     const prevExecs = state.computerExecCalls;
@@ -583,6 +605,7 @@ function createOfflineHarness({ botProfile, configProfile, initialNowMs = Date.U
     return {
       terminal,
       calls: structuredClone(state.calls),
+      dshReads: state.dshReads,
       previewsDelta: state.previewsOpened.length - prevPreviews,
       previews: state.previewsOpened.slice(prevPreviews),
       computerExecDelta: state.computerExecCalls - prevExecs,
@@ -748,14 +771,21 @@ function buildScenarios(botProfile) {
     {
       id: "dispatch_single_create",
       category: "dispatch",
-      label: "跨主机派发 · 单机新建（4 步读+弹卡）",
-      async run(h) {
+      label: "跨主机派发 · 单机新建（预检+弹卡）",
+      async run(h, preflight = true) {
         const threadId = h.createThread("单机新建");
+        const reads = preflight ? [
+          ["bot_dsh_read", { action: "preflight_dispatch", hostQuery: "Mac mini", workspaceQuery: "dsh-mobie-control" }],
+        ] : [
+          ["bot_dsh_read", { action: "list_hosts" }],
+          ["bot_dsh_read", { action: "list_workspaces", hostId: HOST_MAC }],
+          ["bot_dsh_read", { action: "list_sessions", hostId: HOST_MAC, workspaceId: WS_MAC }],
+          ["bot_dsh_read", { action: "get_model_catalog", hostId: HOST_MAC, workspaceId: WS_MAC }],
+        ];
         const t1 = await h.runTurn(threadId, "请在 Mac mini 的 dsh-mobie-control 工作区新建一个会话，统计待开发需求", {
+          turnId: "turn_single_create",
           plan: [
-            ["bot_dsh_read", { action: "list_hosts" }],
-            ["bot_dsh_read", { action: "list_workspaces", hostId: HOST_MAC }],
-            ["bot_dsh_read", { action: "get_model_catalog", hostId: HOST_MAC, workspaceId: WS_MAC }],
+            ...reads,
             ["bot_dsh_dispatch", { action: "create_and_send", hostId: HOST_MAC, workspaceId: WS_MAC, instruction: "统计 dsh-mobie-control 项目的待开发需求清单" }],
           ],
           reply: "已打开 Mac mini 派发确认卡，确认后将新建会话并派发。",
@@ -765,7 +795,11 @@ function buildScenarios(botProfile) {
           measuredTurnIndex: 0,
           requiredTools: ["bot_dsh_read", "bot_dsh_dispatch"],
           forbiddenTools: ["bot_computer_exec", "bot_computer_mouse", "bot_computer_observe"],
-          e2eOk: t1.terminal?.status === "completed" && t1.previewsDelta === 1 && t1.openCallsDelta === 0,
+          e2eOk: t1.terminal?.status === "completed" && t1.previewsDelta === 1 && t1.openCallsDelta === 0
+            && t1.previews[0].choice.target.hostId === HOST_MAC && t1.previews[0].choice.target.workspaceId === WS_MAC
+            && t1.calls.length === reads.length + 2 && t1.dshReads.length === reads.length
+            && reads.every(([, req], index) => t1.dshReads[index].action === req.action)
+            && (!preflight || completePreflight(t1.dshReads[0].result)),
         };
       },
     },
@@ -873,12 +907,12 @@ function buildScenarios(botProfile) {
         const ctx1 = [
           "Recent confirmed DSH dispatches in this thread (authoritative ledger facts, isolated to this Bot & topic):",
           `- attemptId=att_1 dispatchId=dsp_1 host="Mac mini" (${HOST_MAC}) workspace="dsh-mobie-control" session=${SESS_MAC} mode=create delivery=accepted result=running verification=pending updatedAt=2026-12-26T02:00:05.000Z`,
-          "Rules: NEVER call `bot_dsh_dispatch` again for an existing dispatch unless the user explicitly asks.",
+          DISPATCH_CONTEXT_RULES,
         ].join("\n");
         const ctx2 = [
           "Recent confirmed DSH dispatches in this thread (authoritative ledger facts, isolated to this Bot & topic):",
           `- attemptId=att_1 dispatchId=dsp_1 host="Mac mini" (${HOST_MAC}) workspace="dsh-mobie-control" session=${SESS_MAC} mode=create delivery=accepted result=succeeded verification=matched files=["report.md"] updatedAt=2026-12-26T02:02:15.000Z`,
-          "Rules: NEVER call `bot_dsh_dispatch` again for an existing dispatch unless the user explicitly asks.",
+          DISPATCH_CONTEXT_RULES,
         ].join("\n");
         const t1 = await h.runTurn(threadId, "看一下 Mac mini 上那个任务的进展", {
           dispatchContextSummary: ctx1,
@@ -888,16 +922,16 @@ function buildScenarios(botProfile) {
         const t2 = await h.runTurn(threadId, "刚才派发的任务 progress 和 report.md 结果怎么样了？", {
           advanceMs: 130_000,
           dispatchContextSummary: ctx2,
-          plan: [["bot_dsh_read", { action: "get_timeline_summary", hostId: HOST_MAC, sessionId: SESS_MAC }]],
           reply: "任务已完成并通过校验，交付文件 report.md。",
         });
         return {
           turns: [t1, t2],
           measuredTurnIndex: 1,
           crossTurnPair: [t1.calls.at(-1), t2.calls[0]],
-          requiredTools: ["bot_dsh_read"],
+          requiredTools: [],
           forbiddenTools: ["bot_computer_exec", "bot_computer_mouse"],
-          e2eOk: t2.terminal?.status === "completed" && t2.calls.length === 2 && t2.previewsDelta === 0,
+          e2eOk: t2.terminal?.status === "completed" && t2.calls.length === 1 && t2.previewsDelta === 0
+            && JSON.stringify(t2.calls[0].messages).includes(DISPATCH_CONTEXT_RULES),
         };
       },
     },
@@ -957,11 +991,11 @@ function buildScenarios(botProfile) {
 async function runLayerA() {
   const schemaInventory = measureSchemaInventory();
   const rawCases = [];
+  const pairs = [];
 
   for (const botProfile of BOT_PROFILES) {
     const scenarios = buildScenarios(botProfile);
     for (const configProfile of CONFIG_PROFILES) {
-      // Measure full authorized tool count once per bot profile using static-default baseline turn
       for (const scenario of scenarios) {
         const h = createOfflineHarness({ botProfile, configProfile });
         try {
@@ -970,6 +1004,17 @@ async function runLayerA() {
           const measuredTurn = outcome.turns[outcome.measuredTurnIndex];
           const calls = measuredTurn.calls;
           assert.ok(calls.length > 0, `${botProfile.id}/${configProfile.id}/${scenario.id} had 0 model calls: ${JSON.stringify(measuredTurn.terminal)}`);
+          if (scenario.id === "dispatch_single_create") {
+            const baseline = createOfflineHarness({ botProfile, configProfile });
+            try {
+              await baseline.start();
+              const legacy = await scenario.run(baseline, false);
+              assert.ok(legacy.e2eOk && outcome.e2eOk, `${botProfile.id}/${configProfile.id} dispatch comparison failed`);
+              pairs.push({ botProfile: botProfile.id, configProfile: configProfile.id, legacy: legacy.turns[0].calls, preflight: calls });
+            } finally {
+              await baseline.close();
+            }
+          }
           const mountedAcrossSteps = new Set(calls.flatMap(c => c.tools.map(t => t.name)));
           const requiredTools = outcome.requiredTools ?? [];
           const missingRequired = requiredTools.filter(name => !mountedAcrossSteps.has(name));
@@ -1042,8 +1087,18 @@ async function runLayerA() {
     authorizedByProfile[botProfile.id] = ref?.mountedToolCount ?? 0;
   }
 
-  const allStrings = [...new Set(rawCases.flatMap(c => c.calls.flatMap(call => Object.values(extractCallParts(call)))))];
+  const allCalls = [...rawCases.flatMap(c => c.calls), ...pairs.flatMap(pair => pair.legacy)];
+  const allStrings = [...new Set(allCalls.flatMap(call => Object.values(extractCallParts(call))))];
   const tok = buildTokenizer(allStrings);
+  const totalInput = calls => calls.reduce((sum, call) => sum + tok.count(extractCallParts(call).input), 0);
+  const preflightComparison = pairs.map(({ botProfile, configProfile, legacy, preflight }) => {
+    const before = { requests: legacy.length, input: totalInput(legacy) };
+    const after = { requests: preflight.length, input: totalInput(preflight) };
+    assert.ok(after.requests < before.requests && after.input < before.input, `${botProfile}/${configProfile} preflight regression`);
+    return { botProfile, configProfile, scenarioId: "dispatch_single_create", before, after,
+      requestsSaved: before.requests - after.requests, inputSaved: before.input - after.input,
+      inputReduction: round(1 - after.input / before.input) };
+  });
 
   const measureCall = call => {
     const p = extractCallParts(call);
@@ -1131,6 +1186,7 @@ async function runLayerA() {
   return {
     tokenizer: tok.name,
     schemaInventory,
+    preflightComparison,
     summaryByProfileAndConfig,
     summaryByCategory,
     cases,
@@ -1159,19 +1215,15 @@ async function runLayerB() {
   const providerId = process.env.CET021_LIVE_PROVIDER_ID?.trim() || (slashIdx > 0 ? modelId.slice(0, slashIdx) : "openai-compatible");
   const fullModelId = slashIdx > 0 ? modelId : `${providerId}/${modelId}`;
 
-  const profilesToRun = [
-    { id: "static-default", p2: { dynamic: false, persona: true, budget: false, stablePrefix: false } },
-    { id: "static+p1-prefix", p2: { dynamic: false, persona: true, budget: false, stablePrefix: true } },
-  ];
-
   const liveResults = [];
-  for (const profile of profilesToRun) {
+  for (const profile of CONFIG_PROFILES) {
     const dataDir = mkdtempSync(join(tmpdir(), "cet021-live-"));
     const ledger = new BotLedger(join(dataDir, "ledger.sqlite"));
     let nowMs = Date.UTC(2026, 11, 26, 2, 0, 0);
     const usageEvents = [];
     const gitlabCalls = [];
     const dshCalls = [];
+    let preflightSuccesses = 0;
     let previewsOpened = 0;
 
     const appStore = {
@@ -1201,13 +1253,13 @@ async function runLayerB() {
     const dshService = {
       supportsDispatchConfig: true,
       usable: () => true,
-      canSee: () => true,
+      canSee: (_session, hostId) => hostId === HOST_MAC,
       authorizedHosts: () => hosts,
       switchRevision: () => ({ enabled: true, revision: 1 }),
       turnGrant: () => ({ revision: 1, hosts: [{ hostId: HOST_MAC, grantEpoch: 1 }] }),
-      async read(_session, req) {
-        dshCalls.push(req.action);
+      read: fixtureRead(hosts, async (_session, req) => {
         if (req.action === "list_hosts") return { hosts };
+        if (req.hostId !== HOST_MAC || (req.workspaceId && req.workspaceId !== WS_MAC)) throw new Error("Unknown fixture target");
         if (req.action === "list_workspaces") return { hostId: HOST_MAC, workspaces: [{ workspaceId: WS_MAC, title: "dsh-mobie-control" }] };
         if (req.action === "get_model_catalog") {
           return {
@@ -1217,8 +1269,12 @@ async function runLayerB() {
           };
         }
         return { hostId: HOST_MAC, sessions: [], hasMore: false };
-      },
+      }, (action, result) => {
+        dshCalls.push(action);
+        if (action === "preflight_dispatch" && completePreflight(result)) preflightSuccesses++;
+      }),
       async prepare(_session, req) {
+        if (req.action !== "create_and_send" || req.hostId !== HOST_MAC || req.workspaceId !== WS_MAC) throw new Error("Unexpected dispatch target");
         return { host: hosts[0], switchRevision: 1, targetDigest: "dig_live", workspaceId: WS_MAC, workspaceName: "dsh-mobie-control", sessionId: null, sessionName: null };
       },
     };
@@ -1272,14 +1328,18 @@ async function runLayerB() {
           id: "warm_dsh_dispatch",
           phase: "warm",
           advanceMs: 90_000,
-          text: "请查询 Mac mini 的工作区和模型目录，然后为 dsh-mobie-control 工作区打开一个新建会话的派发确认卡，任务是运行只读健康检查。",
+          text: "请在 Mac mini 的 dsh-mobie-control 工作区新建一个会话，运行只读健康检查。",
         },
         {
           id: "warm_followup_status",
           phase: "warm",
           advanceMs: 90_000,
-          dispatchContextSummary: `Recent confirmed DSH dispatches in this thread:\n- attemptId=att_live dispatchId=dsp_live host="Mac mini" (${HOST_MAC}) workspace="dsh-mobie-control" session=${SESS_MAC} mode=create delivery=accepted result=succeeded verification=matched files=["report.md"] updatedAt=2026-12-26T02:03:00.000Z`,
-          text: "刚才确认的 Mac mini 任务现在是什么状态？交付了什么文件？请直接根据事实回答，不要重新派发。",
+          dispatchContextSummary: [
+            "Recent confirmed DSH dispatches in this thread (authoritative ledger facts, isolated to this Bot & topic):",
+            `- attemptId=att_live dispatchId=dsp_live host="Mac mini" (${HOST_MAC}) workspace="dsh-mobie-control" session=${SESS_MAC} mode=create delivery=accepted result=succeeded verification=matched files=["report.md"] updatedAt=2026-12-26T02:03:00.000Z`,
+            DISPATCH_CONTEXT_RULES,
+          ].join("\n"),
+          text: "刚才派发到 Mac mini 的任务现在是什么状态？交付了什么文件？",
         },
       ];
 
@@ -1303,6 +1363,11 @@ async function runLayerB() {
         let terminal;
         let toolProgressCount = 0;
         let toolFailedCount = 0;
+        const toolsStarted = [];
+        const beforeReads = dshCalls.length;
+        const beforePreviews = previewsOpened;
+        const beforePreflights = preflightSuccesses;
+        const beforeGitlab = gitlabCalls.length;
         const beforeUsageLen = usageEvents.length;
         for await (const ev of engine.sendTurnStream({
           scope, turnId, requestId: `req_${turnId}`, threadId, text: spec.text,
@@ -1316,6 +1381,7 @@ async function runLayerB() {
           if (ev.type === "delta" && ev.kind === "text" && ev.delta && ttftMs === null) {
             ttftMs = performance.now() - started;
           }
+          if (ev.type === "tool_progress" && ev.phase === "started") toolsStarted.push(ev.toolName);
           if (ev.type === "tool_progress" && ev.phase === "completed") toolProgressCount++;
           if (ev.type === "tool_progress" && ev.phase === "failed") toolFailedCount++;
           if (ev.type === "terminal") terminal = ev;
@@ -1323,7 +1389,15 @@ async function runLayerB() {
         const obs = usageEvents[beforeUsageLen];
         const usage = obs?.usage ?? terminal?.usage ?? null;
         const inputTokens = usage?.inputTokens ?? 0;
-        const cachedInputTokens = usage?.cachedInputTokens ?? 0;
+        const cachedInputTokens = usage?.cachedInputTokens;
+        const reads = dshCalls.slice(beforeReads);
+        const previews = previewsOpened - beforePreviews;
+        const preflightOk = preflightSuccesses > beforePreflights;
+        const pathOk = spec.id === "warm_dsh_dispatch"
+          ? preflightOk && reads.length === 1 && previews === 1
+          : spec.id === "warm_followup_status"
+            ? !toolsStarted.length && !reads.length && !previews && /report\.md/i.test(terminal?.text ?? "")
+            : gitlabCalls.slice(beforeGitlab).some(c => c.valid) && !previews;
         turnReports.push({
           id: spec.id,
           phase: spec.phase,
@@ -1331,7 +1405,13 @@ async function runLayerB() {
           ttftMs: round(ttftMs, 1),
           totalMs: round(performance.now() - started, 1),
           usage,
-          cacheHitRate: inputTokens > 0 ? round(cachedInputTokens / inputTokens) : null,
+          requests: obs?.steps.length || null,
+          cacheHitRate: inputTokens > 0 && cachedInputTokens != null ? round(cachedInputTokens / inputTokens) : null,
+          toolsStarted,
+          dshCalls: reads,
+          previewsOpened: previews,
+          preflightOk,
+          e2eSuccess: terminal?.status === "completed" && toolFailedCount === 0 && pathOk,
           toolCompleted: toolProgressCount,
           toolFailed: toolFailedCount,
         });
@@ -1339,7 +1419,8 @@ async function runLayerB() {
 
       const warmTurns = turnReports.filter(t => t.phase === "warm");
       const warmInput = warmTurns.reduce((s, t) => s + (t.usage?.inputTokens ?? 0), 0);
-      const warmCached = warmTurns.reduce((s, t) => s + (t.usage?.cachedInputTokens ?? 0), 0);
+      const warmCached = warmTurns.every(t => t.usage?.cachedInputTokens != null)
+        ? warmTurns.reduce((s, t) => s + t.usage.cachedInputTokens, 0) : null;
       liveResults.push({
         configProfile: profile.id,
         model: fullModelId,
@@ -1348,12 +1429,12 @@ async function runLayerB() {
         ttftMsP95: round(percentile(turnReports.map(t => t.ttftMs), 0.95), 1),
         warmInputTokens: warmInput,
         warmCachedInputTokens: warmCached,
-        warmCacheHitRate: warmInput > 0 ? round(warmCached / warmInput) : null,
+        warmCacheHitRate: warmInput > 0 && warmCached !== null ? round(warmCached / warmInput) : null,
         gitlabCalls,
         gitlabSchemaValidRate: gitlabCalls.length ? round(gitlabCalls.filter(c => c.valid).length / gitlabCalls.length) : null,
         dshCalls,
         previewsOpened,
-        e2eSuccessRate: round(turnReports.filter(t => t.status === "completed").length / turnReports.length),
+        e2eSuccessRate: round(turnReports.filter(t => t.e2eSuccess).length / turnReports.length),
         turns: turnReports,
       });
     } finally {
@@ -1369,7 +1450,7 @@ const liveRequested = args.has("--live") || args.has("--live-only");
 const offlineRequested = !args.has("--live-only");
 
 const report = {
-  benchmark: "CET-021-P1",
+  benchmark: "CET-067-P2",
   node: process.version,
   ...(offlineRequested ? { layerA: await runLayerA() } : {}),
   layerB: liveRequested

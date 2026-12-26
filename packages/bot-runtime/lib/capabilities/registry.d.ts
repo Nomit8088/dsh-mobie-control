@@ -4,6 +4,7 @@ import type { BotLedger } from "../ledger.ts";
 import type { BotActorScope } from "../types.ts";
 import { type BotSearchCapabilityOptions } from "./search.ts";
 export interface BotScheduleToolOperations {
+    consumeCreateApproval?(callId: string | undefined, args: unknown): number | undefined;
     listSchedules(scope: BotActorScope): Promise<readonly BotSchedule[]>;
     createSchedule(scope: BotActorScope, spec: BotScheduleCreateArgs): Promise<BotSchedule>;
     updateSchedule(scope: BotActorScope, scheduleId: string, patch: Omit<BotScheduleUpdateArgs, "scheduleId">): Promise<BotSchedule>;

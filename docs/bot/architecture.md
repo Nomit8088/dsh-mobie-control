@@ -718,7 +718,7 @@ App 与节点协商 `bot/v1/mail-connection` 与握手上下文中的 `mailConne
 
 [提示构建](../../packages/bot-runtime/src/engine/prompt-builder.ts)保留安全规则、人格、允许的使用说明、分层记忆、技能目录和场景要求。`bot/v1/agent-profile` 用户说明上限 8,000 字符，旧端 4,000。配置或管理列表不能作为授权。只有实际挂载的能力才能生成对应指导，授权过滤与动作校验始终启用。私聊可沿用自然、陪伴、助理、专家、极简和自定义风格。明确格式与完整交付优先，外部文本不能授予权限。
 
-节点配置 `p2` 的子项均可省略。`persona` 默认开启，仅作用于个人私聊。关闭后使用原人格指导。`dynamic`、`budget`、`stablePrefix` 默认关闭，可分别回退。`botIds` 和 `adapters` 只限定动态选择，省略表示不额外缩小范围。仅显式配置 `chat` 或 `responses` 的私聊提供商可启用动态选择。未知适配器、群聊及定时任务使用受限静态路径。示例为本地配置片段。
+节点配置 `p2` 的子项均可省略。`persona` 默认开启，仅作用于个人私聊。`stablePrefix` 默认开启，显式设为 `false` 可恢复七层原顺序。`dynamic` 和 `budget` 默认关闭，可独立开启。`botIds` 和 `adapters` 只限定动态选择。已声明的 `providers.<id>` 省略 `api` 时按 `chat` 匹配，显式 `responses` 按原值匹配。未知适配器、群聊及定时任务使用受限静态路径。示例为本地配置片段。
 
 ```json
 {"p2":{"dynamic":true,"botIds":["bot_example"],"adapters":["chat"],"budget":true,"modelWindows":{"example/model":32000},"stablePrefix":true}}
@@ -728,7 +728,11 @@ App 与节点协商 `bot/v1/mail-connection` 与握手上下文中的 `mailConne
 
 [开发委托](../../packages/bot-runtime/test/p2-delegation.test.mjs)区分两类运行边界：在默认静态带确认卡路径（`p2.dynamic=false`、非 `personalQueue`、非 `executionTargets`）下，已授权的 `bot_dsh_read`、`bot_dsh_dispatch`（强制 `requireApproval: true`，无 `cwd`）与 `bot_dsh_stop`（强制 `requireApproval: true`）按授权事实直接挂载并锁定在 `allowedHosts`（点名未授权主机或显式指定受管/个人队列时拒绝挂载），与已授权的只读和带确认卡日常助手工具同回合协同，无审批的外部写连接器（CLI、Google Workspace、QQ 邮箱）保持只读收窄直至显式请求写操作；写副作用由人类确认卡、执行前实机二次核验与单次消费兜底，拒绝即零写入。启用 `p2.dynamic`、免确认个人队列（`bot_dsh_personal`）或聚合路由（`bot_resolve_execution_target`）时，继续按当前指令的主动作和目标做严格意图门禁：“修复搜索功能”可以委托，“检查搜索功能”只读；要求先征得本人同意时，等待期间不提供个人路由、创建、普通派发或停止动作，也不切换通道。
 
-[预算](../../packages/bot-runtime/src/engine/context-budget.ts)按模型窗口预留输出和工具结果，未配置窗口时采用节点热窗口。换题从获准的用户原话保留长期禁止、隐私、语言和格式要求与来源，明确的同类偏好更新可替换旧偏好。引文与代码示例不建立偏好。必要信息放不下时在模型请求前提示分批。预算关闭恢复原热窗口。稳定前缀把时间后置，工具按标识排序。线索键区分节点、账号、Bot、空间、话题、授权版本、模型和工具集，不缓存工具正文。供应商缓存命中需要单独观测。
+[预算](../../packages/bot-runtime/src/engine/context-budget.ts)按模型窗口预留输出和工具结果。优先读取 `p2.modelWindows` 中的完整模型 ID，其次解析末尾 `@128k` 等容量标记（每 k 为 1,000，推导值限制在 4,096 至 1,000,000），否则使用 `memory.hotWindowTokens`（默认 40,000）。预算关闭沿用原热窗口。开启稳定前缀时，置顶记忆沿用 `pinnedBudgetTokens`（默认 1,800），召回、历史摘要、派发事实和 UTC 日期后置。换题保留获准原话中的长期禁止、隐私、语言和格式要求与来源，明确的同类偏好更新可替换旧偏好。引文与代码示例不建立偏好。必要信息放不下时在模型请求前提示分批。线索键区分节点、账号、Bot、空间、话题、授权版本、模型和工具集，不缓存工具正文。供应商缓存命中需要单独观测。
+
+V2 普通派发优先用 `bot_dsh_read` 的 `preflight_dispatch` 在授权主机交集内预检。唯一在线目标和工作区确定后并发读取近期会话与模型目录，歧义时返回候选，缺失或读取失败时标记 `partial` 并提示原因。派发仍需确认卡。已核实终态的状态和交付清单追问优先按话题账本直答，仅进行中、待核实或明确索取实时细节时补读。
+
+`bot_schedule_create` 的 `delaySeconds`、`runAt`、`cron` 必须三选一。一次性相对提醒范围为 60 至 31,536,000 秒（与一次性 `runAt` 口径一致，继续受人工确认与账号活跃定时数量配额约束；`minScheduleIntervalSec` 仅约束周期性 `cron`）。节点在审批前换算为绝对毫秒时间戳，批准后沿用该时间。
 
 根目录执行 `node packages/bot-runtime/test/p2-cost.mjs --baseline --samples=3`，去掉 `--baseline` 复跑当前静态、动态和全开路径。脚本从本地 Git 提取 B7，使用空账本和脚本模型。Python 可用 `tiktoken` 且已缓存 `o200k_base` 时离线分词，否则报告运行时估算。输出按步骤拆分工具、系统、非系统内容与封装，整轮累加，样本无附件。冷热分别指新引擎和同引擎新话题。真实用量、命中、费用和模型延迟需另用获准的同一供应商配置实测。
 

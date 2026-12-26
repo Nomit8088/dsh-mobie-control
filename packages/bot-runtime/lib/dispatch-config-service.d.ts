@@ -11,6 +11,7 @@ import { type BotAuthenticatedSession } from "./admission.ts";
 import type { BotDshDispatch } from "./dsh-dispatch.ts";
 import { type DispatchOwner, type StoredIntent } from "./dispatch-config-ledger.ts";
 import type { BotLedger } from "./ledger.ts";
+export declare const DISPATCH_CONTEXT_RULES = "Rules: For progress, status, results or deliverable lists of a verified terminal task (result=succeeded and verification=matched, or verified failed/cancelled/interrupted), answer directly from the ledger without calling `bot_dsh_read`. Read only for running or unverified tasks (e.g. pending), or explicit requests for live session details or logs. NEVER claim a task is complete unless result=succeeded and verification=matched. NEVER call `bot_dsh_dispatch` again for an existing dispatch unless the user explicitly asks to start a new dispatch or retry after confirming.";
 export declare function dispatchConfigEnabled(session: BotAuthenticatedSession): boolean;
 export declare function dispatchReceiptsEnabled(session: BotAuthenticatedSession): boolean;
 export interface PersistedUserMessage {

@@ -64,7 +64,7 @@ function addDshTool(
     const action = (option.shape?.action as { value?: string } | undefined)?.value;
     if (!action || !actions.includes(action)) continue;
     const shape: Record<string, any> = { ...option.shape };
-    if (host && shape.hostId) shape.hostId = host;
+    if (host && shape.hostId) shape.hostId = shape.hostId instanceof z.ZodOptional ? host.optional() : host;
     for (const [key, value] of Object.entries(target)) {
       if (value && shape[key]) shape[key] = z.literal(value);
     }
@@ -118,7 +118,7 @@ function ordinaryDshTools(
     tools,
     out,
     "bot_dsh_read",
-    ["list_hosts", "list_workspaces", "list_sessions", "get_session_summary", "get_timeline_summary", "get_model_catalog"],
+    ["list_hosts", "list_workspaces", "list_sessions", "get_session_summary", "get_timeline_summary", "get_model_catalog", "preflight_dispatch"],
     "Read granted DSH hosts, workspaces, sessions, model catalogs, summaries, and Timeline progress. Use this Bridge read-only tool first; skip during small talk and never substitute Computer tools.",
     target,
     host,
@@ -207,7 +207,7 @@ function dshTools(tools: Tools, intent: TurnIntent, text: string, target: Return
         add("bot_dsh_personal", workspace ? ["inspect", "workspace"] : ["inspect", "sessions", "route"],
           workspace ? "Inspect first. Only prepare the requested workspace." : "Inspect first, then check sessions. Ask if ambiguous. Route the original message once. Queued is not delivered. Never retry unknown outcomes.");
       } else if (!workspace) {
-        read("list_workspaces", "list_sessions", "get_model_catalog");
+        read("list_workspaces", "list_sessions", "get_model_catalog", "preflight_dispatch");
         const actions = intent === "dispatch" ? ["create_and_send", "send_to_session"]
           : [intent === "create" ? "create_and_send" : "send_to_session"];
         add("bot_dsh_dispatch", actions, "Prepare and present the dispatch confirmation card for the selected DSH target. Ask if ambiguous or offline.");

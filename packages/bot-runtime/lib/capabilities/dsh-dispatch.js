@@ -68,6 +68,7 @@ export function flattenDshActionBranches(branches, extraRefine) {
     ACTION_BRANCHES.set(flat, branches);
     return flat;
 }
+const query = z.string().trim().min(1).max(128).optional();
 const readBranches = [
     z.strictObject({ action: z.literal("list_hosts") }),
     z.strictObject({ action: z.literal("list_workspaces"), hostId }),
@@ -75,6 +76,8 @@ const readBranches = [
     z.strictObject({ action: z.literal("get_session_summary"), hostId, sessionId: id }),
     z.strictObject({ action: z.literal("get_timeline_summary"), hostId, sessionId: id }),
     z.strictObject({ action: z.literal("get_model_catalog"), hostId, workspaceId: id, sessionId: id.optional() }),
+    z.strictObject({ action: z.literal("preflight_dispatch"), hostId: hostId.optional(), hostQuery: query,
+        workspaceId: id.optional(), workspaceQuery: query, sessionId: id.optional() }),
 ];
 const readInput = flattenDshActionBranches(readBranches);
 const modelRecommendationFields = {
@@ -410,7 +413,7 @@ export function createDshDispatchTools(options) {
             ...(options.original && !session.groupScope && session.context.personal && session.context.dispatchConfig !== true && session.scope.personalDefinitionRevision !== undefined
                 ? { bot_dsh_personal: personalTool(service, session, signal, options.original, options.onReceipt, targets, aggregate ? personalGate : undefined, options.checkTurn) } : {}),
             bot_dsh_read: createTool({ id: "bot_dsh_read", requireApproval: false, inputSchema: readInput,
-                description: "Read granted DSH hosts, workspaces, sessions, model catalogs (get_model_catalog), summaries, and Timeline status. Call list_hosts first.",
+                description: "Read granted DSH hosts, workspaces, sessions, model catalogs (get_model_catalog), summaries, and Timeline status. Start dispatch with preflight_dispatch.",
                 execute: args => service.read(session, args, signal, options.hosts) }),
             bot_dsh_dispatch: createTool({ id: "bot_dsh_dispatch", requireApproval: true, inputSchema: aggregate ? referenceInput : dispatchInput,
                 description: "Open DSH dispatch confirmation card (host, workspace/session, model, effort, full instruction). Inspect via bot_dsh_read first. Never retry unknown results or fall back to Computer/shell.",

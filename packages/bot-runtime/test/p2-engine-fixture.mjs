@@ -45,14 +45,14 @@ export function toolOutputs(prompt) {
     .filter(part => part.type === "tool-result").map(part => part.output?.value ?? part.output);
 }
 
-export async function setup(t, { spaces = true, memory, p2, engineOptions, turnOptions, scopeOptions, adapter = "chat" } = {}) {
+export async function setup(t, { spaces = true, memory, p2, engineOptions, turnOptions, scopeOptions, adapter = "chat", modelId = MODEL } = {}) {
   const f = createTwoSpaceFixture();
   // Policy and actors on the engine's node so the default schedule actor matches too.
   f.policyState.value = createPolicy({ nodeId: NODE });
   const config = validateBotRuntimeConfig({
     nodeId: NODE, platformId: IDS.platformId, platformOrigin: "https://platform.example.com", dataDir: f.dir,
-    systemPrompt: "P7 test node", models: [{ id: MODEL }],
-    ...(adapter ? { providers: { mock: { providerId: "mock", api: adapter } } } : {}),
+    systemPrompt: "P7 test node", models: [{ id: modelId }],
+    ...(adapter === null ? {} : { providers: { mock: { providerId: "mock", ...(adapter && { api: adapter }) } } }),
     memory: { autoExtract: true, hotWindowTokens: 256, hotMaxMessages: 8, ...memory },
   });
   const { ledger } = f;
@@ -91,7 +91,7 @@ export async function setup(t, { spaces = true, memory, p2, engineOptions, turnO
   });
   const scope = threadId => ({
     nodeId: NODE, botId: IDS.botId, accountId: IDS.accountId, threadId, botGrantEpoch: 1, personalDefinitionRevision: 1,
-    allowedModels: [MODEL], defaultModel: MODEL, quotas: DEFAULT_BOT_ACCOUNT_QUOTAS, capabilityPacks: ["core"],
+    allowedModels: [modelId], defaultModel: modelId, quotas: DEFAULT_BOT_ACCOUNT_QUOTAS, capabilityPacks: ["core"],
     permissions: { search: false, browser: false, schedules: true, connectors: false }, ...scopeOptions,
   });
   let seq = 0;

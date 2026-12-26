@@ -100,6 +100,7 @@ export interface BotTurnUsageObservation {
  */
 export declare function normalizeDetailedUsage(raw: unknown): BotTurnUsageDetails | undefined;
 export declare function normalizeUsage(raw: unknown): BotTurnUsage | undefined;
+export declare function resolveModelContextWindow(modelId: string, modelWindows: Readonly<Record<string, number>> | undefined, fallbackTokens: number): number;
 /**
  * Mastra 1.86.0 implementation of `BotEngine` (Apache-2.0 non-EE subpaths only).
  *
