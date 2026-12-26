@@ -3,7 +3,7 @@ import { z } from "zod";
 import { flattenDshActionBranches, getDshActionBranches } from "../capabilities/dsh-dispatch.js";
 import { issueRequest } from "../reply-action-read.js";
 import { gitlabReadToolInputSchema } from "../gitlab-api.js";
-import { advice, connectorDomains, connectorOf, explicitDispatchNegated, historyRequest, instructionOf, negated, ordinaryCardRequest, pendingConsent, readRequest, requestedRoute, turnIntent } from "./turn-intent.js";
+import { advice, connectorDomains, connectorOf, explicitDispatchNegated, historyRequest, instructionOf, negated, ordinaryCardRequest, pendingConsent, progressQuestion, readRequest, requestedRoute, turnIntent } from "./turn-intent.js";
 function ownerOf(scope) {
     return scope.startsWith("[") ? JSON.stringify(JSON.parse(scope).slice(0, 3)) : scope;
 }
@@ -110,7 +110,8 @@ function ordinaryDshTools(tools, instruction, target, allowedHosts) {
         return out;
     const host = dshHostSchema(target, allowedHosts);
     addDshTool(tools, out, "bot_dsh_read", ["list_hosts", "list_workspaces", "list_sessions", "get_session_summary", "get_timeline_summary", "get_model_catalog", "preflight_dispatch"], "Read granted DSH hosts, workspaces, sessions, model catalogs, summaries, and Timeline progress. Use this Bridge read-only tool first; skip during small talk and never substitute Computer tools.", target, host);
-    const dispatchSuppressed = /(?:先(?:讨论|聊(?:一下|聊)?|商量|沟通)|暂不(?:执行|派发)|只(?:讨论|聊聊|咨询)|(?:先)?(?:不要|别)(?:执行|派发))/iu.test(instruction);
+    const dispatchSuppressed = progressQuestion.test(instruction)
+        || /(?:先(?:讨论|聊(?:一下|聊)?|商量|沟通)|暂不(?:执行|派发)|只(?:讨论|聊聊|咨询)|(?:先)?(?:不要|别)(?:执行|派发))/iu.test(instruction);
     if (!dispatchSuppressed) {
         addDshTool(tools, out, "bot_dsh_dispatch", ["create_and_send", "send_to_session"], "Open the DSH dispatch confirmation card after inspecting targets/model catalog via bot_dsh_read, passing a complete instruction. Skip during chat/advice or when asked not to execute; never fall back to Computer/shell.", target, host);
         addDshTool(tools, out, "bot_dsh_stop", ["stop"], "Confirm stopping a running DSH turn only when clearly asked.", target, host);

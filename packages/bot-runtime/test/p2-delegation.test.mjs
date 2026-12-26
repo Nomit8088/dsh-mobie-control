@@ -175,10 +175,9 @@ for (const dynamic of [false, true]) for (const personal of [true, false]) {
       ? { writes: [["enqueue", explicit, hostId, sessionId]], prepared: [], cards: 0, advertised: [personalTool] }
       : { writes: ["send_to_session"], prepared: ["send_to_session"], cards: 1, advertised: ordinaryAdvertised });
     state.writes.length = state.prepared.length = 0;
-    const follow = await state.run("刚才那个任务怎么样了？", attempts(personal, explicit), !ordinaryStatic);
-    assert.deepEqual(effects(state, follow), ordinaryStatic
-      ? { writes: [], prepared: ["send_to_session"], cards: 1, advertised: ordinaryAdvertised }
-      : none);
+    // A status question must not prepare another dispatch, even after an approved write.
+    const follow = await state.run("刚才那个任务怎么样了？", attempts(personal, explicit));
+    assert.deepEqual(effects(state, follow), none);
   });
 
   test(`T21 ${mode} authorized read then ambiguous follow-up`, async t => {

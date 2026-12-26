@@ -56,7 +56,7 @@ export function pendingConsent(text: string) {
 }
 
 // A verb in the title of a previous task is not consent to dispatch it again.
-const progressQuestion = /(?:进度|进展|状态|任务|项目|完成|进行|执行|做)(?:现在|目前)?(?:做得)?(?:怎样了?|怎么样了?|咋样了?|(?:做|进行)?到哪(?:里|儿|一步|个阶段)?了?|完成了几个|做完了吗|完成了吗)[呢啊吗?？。！!\s]*$/u;
+export const progressQuestion = /(?:进度|进展|状态|任务|项目|完成|进行|执行|做)(?:现在|目前)?(?:做得)?(?:怎样了?|怎么样了?|咋样了?|(?:做|进行)?到哪(?:里|儿|一步|个阶段)?了?|完成了几个|做完了吗|完成了吗)[呢啊吗?？。！!\s]*$/u;
 const confirmationQuestion = /有没有|没(?:有)?[呀啊呢嘛吧么吗？?。！!\s]*$/u;
 
 function affirmative(text: string) {
@@ -73,7 +73,7 @@ export function permitsDelegation(text: string) {
 // A later destination may request a confirmation card. It must never enable personal enqueue.
 export function ordinaryCardRequest(text: string, pending: boolean) {
   const request = pending ? text.replace(/待确认(?:的)?(?:派发)?(?:卡片|卡|预览)?/gu, "") : text;
-  if (pendingConsent(request) || explicitDispatchNegated.test(request) || advice.test(request)
+  if (progressQuestion.test(request) || pendingConsent(request) || explicitDispatchNegated.test(request) || advice.test(request)
     || /如果|假如|评估|翻译|示例|解释|风险|先讨论|暂不|先别|请勿|[?？]|\bif\b/iu.test(request)) return false;
   if (pending && /改派|转派|改用|换成|换到|改成|调整|更换|修改|切换/u.test(request) && !negated.test(request)) return true;
   return /(?:^|[，,。；;\n]|然后|接着|随后|并且|顺便)\s*(?:再|请|帮我|直接)*\s*(?:(?:在|给|向|让|用)[^，,。；;\n]{1,80}?)?(?:新建|创建|新开|开|建)(?:一?个)?\s*(?:DSH\s*)?(?:会话|任务)/iu.test(request);

@@ -395,9 +395,11 @@ test('Chromium library console renders host health states safely without XSS and
   db.prepare(`INSERT INTO platform_users VALUES (?,'admin','Admin','admin','active',1,1,'fixture',?,?)`).run(accountId, now, now);
   db.prepare(`INSERT INTO platform_login_sessions VALUES (?,?,'web',NULL,?,NULL,1,?,?,?,?,NULL)`).run(loginSessionId, accountId, sha256(token), now, now, expiresAt, expiresAt);
   const addHost = (hex, alias) => {
-    const hostId = `h_${hex.repeat(32)}`, keyFingerprint = sha256(hostId);
+    const hostId = `h_${hex.repeat(32)}`, publicKey = randomBytes(32).toString('base64url'), keyFingerprint = sha256(publicKey);
     const member = { accountId, status: 'enabled', membershipEpoch: 1 };
     db.prepare('INSERT INTO platform_control_hosts(host_id,entity,display_alias) VALUES (?,?,?)').run(hostId, JSON.stringify({
+      schemaVersion: 1, hostId, publicKey, displayName: 'Fixture', description: '', osVersion: 'Linux',
+      dshVersion: '0.3.0-rc.4', bridgeVersion: '0.2.0', createdAt: now, updatedAt: now, policyIssuedAt: now,
       approval: 'approved', status: 'enabled', hostKeyFingerprint: keyFingerprint, mode: 'exclusive', exclusiveOwnerAccountId: accountId,
       pendingModeOperationId: null, hostEpoch: 1, desiredRevision: 1, appliedRevision: 1, policyExpiresAt: expiresAt,
     }), alias);

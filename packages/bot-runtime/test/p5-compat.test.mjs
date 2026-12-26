@@ -60,7 +60,7 @@ test('T09 旧端与未命中的进度问句含动作动词也不能生成免确�
     dyn.model.plan = [['bot_dsh_dispatch', { action: 'send_to_session', sessionId: dyn.session.sessionId, hostId: dyn.hostId, instruction: '修复首页' }]];
     const turn = await dyn.send(dynClient, text);
     const end = await dynClient.waitForFrame(x => x.turnId === turn && ['bot/turn/terminal', 'bot/confirm/request'].includes(x.t));
-    assert.equal(end.t, 'bot/turn/terminal');
+    assert.equal(end.t, 'bot/turn/terminal', text);
     assert.equal((await dyn.pending(dynClient)).length, 0, text);
     assert.equal(dyn.creates.length + dyn.sends.length, 0);
   }
@@ -71,7 +71,7 @@ test('T09 旧端与未命中的进度问句含动作动词也不能生成免确�
     f.model.plan = [['bot_dsh_dispatch', { action: 'send_to_session', sessionId: f.session.sessionId, hostId: f.hostId, instruction: '修复首页' }]];
     const turn = await f.send(client, text);
     const end = await client.waitForFrame(x => x.turnId === turn && ['bot/turn/terminal', 'bot/confirm/request'].includes(x.t));
-    assert.equal(end.t, 'bot/turn/terminal');
+    assert.equal(end.t, 'bot/turn/terminal', text);
     assert.equal(f.creates.length + f.sends.length, 0, text);
   }
 });

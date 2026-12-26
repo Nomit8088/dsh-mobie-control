@@ -220,7 +220,8 @@ test("Round 2 Issue 5: MastraEngine.readDispatchOriginMessage verifies real SQLi
     mastraDbPath,
     modelResolver: () => ({ specificationVersion: "v2", provider: "mock", modelId: "m1", supportedUrls: {} }),
   });
-  t.after(() => {
+  t.after(async () => {
+    await engine.stop();
     try { mdb.close(); } catch {}
     try { ledger.close(); } catch {}
     rmSync(dir, { recursive: true, force: true });
@@ -399,6 +400,7 @@ test("Round 2 E2E: PrivateDispatchController -> DispatchConfigService across two
     const reqs = new PrivateRequests(makeMemStore());
     const openedFiles = [];
     const openedWorkbenches = [];
+    const errors = [];
     const conn = {
       context: { ...session.context, threadsSummary: { activeThreadId: THREAD, totalCount: 1 }, leaseExpiresAt: session.leaseExpiresAt, policyExpiresAt: policy.expiresAt },
       isOpen: () => true,
@@ -414,8 +416,9 @@ test("Round 2 E2E: PrivateDispatchController -> DispatchConfigService across two
       now: () => clock.now,
       onOpenFile: coord => openedFiles.push(coord),
       onOpenWorkbench: coord => openedWorkbenches.push(coord),
+      onError: message => errors.push(message),
     });
-    return { session, ctrl, openedFiles, openedWorkbenches };
+    return { session, ctrl, openedFiles, openedWorkbenches, errors };
   };
 
   const clientA = makeClient("dev_A", "login_A");
@@ -470,7 +473,14 @@ test("Round 2 E2E: PrivateDispatchController -> DispatchConfigService across two
     const afterLate = await clientA.ctrl.inspectTask(task1.dispatchId, task1.attemptId);
     assert.equal(afterLate.result, "succeeded");
     dsh.revokeHost(HOST_1);
-    await assert.rejects(clientA.ctrl.resolveFile(task1.dispatchId, task1.attemptId, inspected1.files[0].ref), { code: "permission/denied" });
+    const ref = inspected1.files[0].ref;
+    await assert.rejects(service.rpc(clientA.session, "bot/private/resolve", {
+      schemaVersion: 1, threadId: THREAD, kind: "file", ref, dispatchId: task1.dispatchId, attemptId: task1.attemptId,
+    }, new AbortController().signal), { code: "permission/denied" });
+    await clientA.ctrl.resolveFile(task1.dispatchId, task1.attemptId, ref);
+    assert.equal(clientA.openedFiles.length, 1);
+    assert.equal(clientA.errors.length, 1);
+    assert.match(clientA.errors[0], /授权/);
     dsh.restoreHost(HOST_1);
   } else {
     // Default-off client fails closed without calling server.

@@ -11,6 +11,7 @@ export declare const negated: RegExp;
 export declare const advice: RegExp;
 export declare const desktopSurface: RegExp;
 export declare function pendingConsent(text: string): boolean;
+export declare const progressQuestion: RegExp;
 export declare function permitsDelegation(text: string): boolean;
 export declare function ordinaryCardRequest(text: string, pending: boolean): boolean;
 export declare function requestedRoute(text: string): "personal" | "default" | "ordinary" | "manual";

@@ -3,7 +3,7 @@ import { z } from "zod";
 import { flattenDshActionBranches, getDshActionBranches } from "../capabilities/dsh-dispatch.ts";
 import { issueRequest, type ReplyIssue } from "../reply-action-read.ts";
 import { gitlabReadToolInputSchema } from "../gitlab-api.ts";
-import { advice, connectorDomains, connectorOf, explicitDispatchNegated, historyRequest, instructionOf, negated, ordinaryCardRequest, pendingConsent, readRequest, requestedRoute, turnIntent, type TurnIntent } from "./turn-intent.ts";
+import { advice, connectorDomains, connectorOf, explicitDispatchNegated, historyRequest, instructionOf, negated, ordinaryCardRequest, pendingConsent, progressQuestion, readRequest, requestedRoute, turnIntent, type TurnIntent } from "./turn-intent.ts";
 
 type Tools = Record<string, any>;
 type Hint = { scope: string; intent: TurnIntent; target: ReturnType<typeof targetOf>; expires: number; remaining: number };
@@ -138,7 +138,8 @@ function ordinaryDshTools(
     target,
     host,
   );
-  const dispatchSuppressed = /(?:先(?:讨论|聊(?:一下|聊)?|商量|沟通)|暂不(?:执行|派发)|只(?:讨论|聊聊|咨询)|(?:先)?(?:不要|别)(?:执行|派发))/iu.test(instruction);
+  const dispatchSuppressed = progressQuestion.test(instruction)
+    || /(?:先(?:讨论|聊(?:一下|聊)?|商量|沟通)|暂不(?:执行|派发)|只(?:讨论|聊聊|咨询)|(?:先)?(?:不要|别)(?:执行|派发))/iu.test(instruction);
   if (!dispatchSuppressed) {
     addDshTool(
       tools,

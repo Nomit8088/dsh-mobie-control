@@ -74,6 +74,18 @@ test("P3 GitLab, dispatch and terminal followup reuse the same definitions witho
   assert.equal(project("暂不创建提醒").tools.bot_schedule_create, undefined);
 });
 
+test("A progress question cannot reopen dispatch or stop a task through a pending card", () => {
+  const { router, tools, project } = fixture();
+  const question = "新建会话的任务做到哪里了";
+  assert.ok(project("请新建会话运行测试").tools.bot_dsh_dispatch);
+  for (const result of [project(question, { pendingDispatchContext: "pending" }),
+    router.project(tools, question, scope, false, undefined, new Set([hostId]))]) {
+    assert.ok(result.tools.bot_dsh_read);
+    assert.equal(result.tools.bot_dsh_dispatch, undefined);
+    assert.equal(result.tools.bot_dsh_stop, undefined);
+  }
+});
+
 test("P3 domain hints expire independently and cannot cross a topic, grant, owner or clear", t => {
   t.mock.timers.enable({ apis: ["Date"], now: 1 });
   const { router, project } = fixture();

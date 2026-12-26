@@ -59,13 +59,13 @@ export async function setup(t, { enabled = true, p2 } = {}) {
   if (p2?.dynamic) config.providers = { ...(config.providers ?? {}), mock: { api: 'chat' } };
   const engine = new MastraEngine({ config, ledger, dshDispatch, modelResolver: () => model, ...(p2 ? { p2 } : {}) });
   await engine.start();
-  t.after(() => engine.stop());
+  f.cleanup.defer(() => engine.stop());
   for (const method of ['sendTurnStream', 'respondConfirmation', 'createThread', 'clearThread', 'deleteThread', 'listHistory', 'readTaskText']) {
     f.engine[method] = engine[method].bind(engine);
   }
   async function connect(modern = true) {
     const client = connectWs(f.url);
-    t.after(() => client.close());
+    f.cleanup.defer(() => client.close());
     await client.waitOpen();
     const frames = [];
     client.ws.on('message', raw => frames.push(JSON.parse(raw.toString())));

@@ -88,8 +88,11 @@ export function connectWs(url) {
 }
 
 export async function createTaskServerFixture(t, { taskWrites = false, taskBindRefusalEnabled = false, taskQueue = false, personalQueue, callHandler, lookupHandler, discoveredItems, executionTargets = false } = {}) {
+  // Node runs after hooks in registration order. Release SQLite handles before removing their directory.
+  const cleanup = new AsyncDisposableStack();
+  t.after(() => cleanup.disposeAsync());
   const dir = mkdtempSync(join(tmpdir(), "bot-p456-rpc-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  cleanup.defer(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
   const now = Date.now();
   const gatewayKey = generateBotEd25519KeyPair();
   const nodeKey = generateBotEd25519KeyPair();
@@ -172,7 +175,7 @@ export async function createTaskServerFixture(t, { taskWrites = false, taskBindR
   });
 
   const ledger = new BotLedger(join(dir, "ledger.sqlite"));
-  t.after(() => ledger.close());
+  cleanup.defer(() => ledger.close());
   const seedCmd = {
     schemaVersion: 1, platformId, nodeId, botId, ownerAccountId: accountId,
     operationId: `op_${b64urlEncode(randomBytes(16))}`, revision: 1,
@@ -244,8 +247,9 @@ export async function createTaskServerFixture(t, { taskWrites = false, taskBindR
       },
     } : {}),
   });
+  cleanup.defer(() => dshDispatch.close());
+  cleanup.defer(() => server.close());
   const { url } = await server.listen();
-  t.after(async () => { dshDispatch.close(); await server.close(); });
   const scope = {
     platformId, nodeId, accountId, botId, threadId, spaceId, deviceId,
     deviceEpoch: 1, accountEpoch: 1, nodeEpoch: 1, botGrantEpoch: 1,
@@ -256,7 +260,7 @@ export async function createTaskServerFixture(t, { taskWrites = false, taskBindR
   };
   return {
     url, now, binding, signedLease, deviceKey, threadId, spaceId, scope, hostId, ledger, dshDispatch, server,
-    rememberMessage, engine, config,
+    rememberMessage, engine, config, cleanup,
     setCandidates(next) { candidates = next; },
     revokeDsh() {
       dshEnabled = false;
