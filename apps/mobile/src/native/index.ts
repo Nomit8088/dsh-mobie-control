@@ -9,7 +9,13 @@
  *  - TLS peer SPKI pin mismatch aborts before any frame/identity byte is written;
  *  - the Ed25519 private key never crosses into JS; only signatures/public keys do.
  */
-import { assertBotPublicWssRoute, assertBotTailnetRoute, assertBusinessRoute, assertTailnetRequestUrl } from "./business-route.ts";
+import {
+  assertAppEventsWssRoute,
+  assertBotPublicWssRoute,
+  assertBotTailnetRoute,
+  assertBusinessRoute,
+  assertTailnetRequestUrl,
+} from "./business-route.ts";
 import { PermissionsAndroid, Platform } from "react-native";
 import type { DeviceCrypto, DeviceIdentity } from "../contracts/crypto.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
@@ -385,7 +391,9 @@ export function createNativePublicWssTransport(): PublicWssTransport {
       options: PublicWssOpenOptions,
       handlers: PublicWssSocketHandlers,
     ): PublicWssSocket {
-      const canonicalUrl = assertBotPublicWssRoute(url);
+      const canonicalUrl = options.platformOrigin !== undefined
+        ? assertAppEventsWssRoute(url, options.platformOrigin)
+        : assertBotPublicWssRoute(url);
       if (
         typeof nativeModule.publicWssOpen !== "function" ||
         typeof nativeModule.publicWssSend !== "function" ||
@@ -866,8 +874,11 @@ export function createNativePlatformNotificationBridge(): PlatformNotificationNa
       const nativeScope = toNativePlatformScope(scope);
       const nativeFence = toNativePlatformFence(fence);
       if (alert && record.sessionId !== undefined) {
+        const title = record.title?.trim() || "Cetus";
+        const body = record.body?.trim() || "会话有更新，打开应用查看";
+        const conceal = record.conceal ?? true;
         const shown = await nativeModule.showNotification({
-          id: record.recordId, title: "Cetus", body: "会话有更新，打开应用查看", conceal: true,
+          id: record.recordId, title, body, conceal,
           kind: record.kind, hostId: scope.hostId, bindingId: scope.bindingId, sessionId: record.sessionId,
           ...(record.pendingId && { pendingId: record.pendingId }), ...(record.pushEventId && { pushEventId: record.pushEventId }),
           scope: nativeScope, fence: nativeFence, ...(record.expiresAt === undefined ? {} : { expiresAt: record.expiresAt }),

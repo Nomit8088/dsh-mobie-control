@@ -145,7 +145,7 @@ const management = ['list', 'diff', 'begin', 'upload', 'candidate', 'preview', '
 const pull = ['plan', 'download', 'report', 'status'];
 export const SKILL_CHANNEL_METHODS = {
     host: ['begin', 'upload', 'candidate', ...pull], node: [...pull, 'inventory'], app: management, admin: management,
-    library: ['list', 'diff', 'preview', 'review', 'rollback', 'remove', 'restore', 'kind', 'status'],
+    library: ['list', 'diff', 'preview', 'review', 'rollback', 'remove', 'restore', 'kind', 'status', 'health'],
 };
 const prefixes = { host: '/api/v1/bridge/resources/skills/', node: '/api/v1/bot-nodes/resources/skills/', app: '/api/v1/app/resources/skills/',
     admin: '/api/v1/admin/resources/skills/', library: '/api/v1/bridge/resources/skills/library/' };
@@ -181,7 +181,7 @@ export function isSkillReport(value) {
     }) !== null;
 }
 const isWrite = (m) => typeof m === 'string' && Object.hasOwn(checks, m)
-    && !['list', 'diff', 'plan', 'download', 'status', 'inventory'].includes(m);
+    && !['list', 'diff', 'plan', 'download', 'status', 'inventory', 'health'].includes(m);
 const nodeTarget = v => isSkillTarget(v) && v.targetKind === 'node';
 const kind = { skillId, executors: unique(oneOf('bot', 'dsh'), undefined, 1), bots: unique(nodeTarget, platformCanonicalJson) };
 /** The library channel only retires globally. Per-target uninstall belongs to the multi-user view. */
@@ -217,6 +217,7 @@ const checks = {
     track: v => platformExact(v, { ...edit, ...track, confirmationId }),
     kind: v => platformExact(v, { ...edit, ...kind, changeDigest: isSkillDigest, confirmationId }),
     inventory: v => platformExact(v, { targetId: isBotNodeId }),
+    health: isSkillLibraryHealthReport,
     plan: (v, channel) => platformExact(v, { targetId: channel === 'node' ? isBotNodeId : hostId, sinceRevision: platformInteger, ...optional(v, { limit: x => positive(x) && Number(x) <= 20, inspectDeliveryId: deliveryId }) }),
     download: v => platformExact(v, { deliveryId, releaseId, offset: platformInteger, length: x => positive(x) && Number(x) <= SKILL_MAX_CHUNK_BYTES }),
     report: isSkillReport,
@@ -261,8 +262,33 @@ const summary = v => !!v && typeof v === 'object' && platformExact(v, {
     ...metadata, ownerKind, ownerId: x => x === 'platform' || isPlatformAccountId(x),
     skillId, revision: platformInteger, publishMode: oneOf('confirm', 'auto'),
 });
+const libraryConfigState = oneOf('disabled', 'invalid', 'valid');
+const libraryConfigIssue = oneOf('private-root-missing', 'user-root-not-absolute', 'root-overlap', 'platform-plane-missing', 'control-disabled');
+const libraryGatewayState = oneOf('unknown', 'supported', 'unsupported', 'offline');
+const libraryCode = v => typeof v === 'string' && /^[a-z][a-z0-9-]{0,63}$/.test(v);
+const libraryCounts = v => platformExact(v, {
+    managed: platformInteger, conflict: platformInteger, unmanaged: platformInteger, excluded: platformInteger,
+});
+function libraryHealthFields(v) {
+    return {
+        ...optional(v, { configIssue: libraryConfigIssue, paused: libraryCode, toolIssue: libraryCode, skillsCount: libraryCounts }),
+        enabled: bool, configState: libraryConfigState, platformControlEnabled: bool, takenOver: bool,
+        gateway: libraryGatewayState, revoked: bool, toolRegistered: bool, approvalHookRegistered: bool,
+        nextAction: libraryCode, reportedAt: platformInteger,
+    };
+}
+export function isSkillLibraryHealthReport(value) {
+    return platformParseData(value, v => !!v && typeof v === 'object' && !Array.isArray(v)
+        && platformExact(v, libraryHealthFields(v))) !== null;
+}
+export function isSkillLibraryHostHealth(value) {
+    return platformParseData(value, v => !!v && typeof v === 'object' && !Array.isArray(v)
+        && platformExact(v, { ...libraryHealthFields(v), hostId })) !== null;
+}
 const listResponse = v => !!v && typeof v === 'object' && platformExact(v, {
-    ...optional(v, { nextCursor: cursor, library: x => x === true }), items: capped(unique(summary, x => x.skillId), 50),
+    ...optional(v, { nextCursor: cursor, library: x => x === true,
+        hostsHealth: capped(unique(isSkillLibraryHostHealth, x => x.hostId), 64) }),
+    items: capped(unique(summary, x => x.skillId), 50),
 });
 export function isSkillSummary(value) {
     return platformParseData(value, summary) !== null;

@@ -455,3 +455,137 @@ export const BOT_SCHEMA = `
   CREATE INDEX platform_bot_webhook_due ON platform_bot_webhook_deliveries(state, next_at);
   CREATE INDEX platform_bot_webhook_claims ON platform_bot_webhook_deliveries(state, claim_until);
 `;
+
+export const BOT_GROUP_PUSH_TABLES = [
+  'platform_bot_group_push_preferences',
+  'platform_bot_group_push_subscriptions',
+  'platform_bot_group_push_events',
+  'platform_bot_group_push_deliveries',
+] as const;
+
+/** Additive on v24 and v25 alike; keeps existing databases seamlessly upgradeable. */
+export const BOT_GROUP_PUSH_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS platform_bot_group_push_preferences (
+    registration_id TEXT NOT NULL REFERENCES platform_push_channels(registration_id) ON DELETE CASCADE,
+    node_id TEXT NOT NULL REFERENCES platform_bot_nodes(node_id),
+    group_id TEXT NOT NULL,
+    shared INTEGER NOT NULL CHECK (shared IN (0, 1)),
+    revision INTEGER NOT NULL,
+    kinds TEXT NOT NULL,
+    PRIMARY KEY (registration_id, node_id, group_id, shared)
+  ) STRICT;
+
+  CREATE TABLE IF NOT EXISTS platform_bot_group_push_subscriptions (
+    subscription_id TEXT PRIMARY KEY,
+    registration_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    shared INTEGER NOT NULL CHECK (shared IN (0, 1)),
+    kind TEXT NOT NULL,
+    enabled_at INTEGER NOT NULL,
+    UNIQUE (registration_id, node_id, group_id, shared, kind),
+    FOREIGN KEY (registration_id, node_id, group_id, shared)
+      REFERENCES platform_bot_group_push_preferences(registration_id, node_id, group_id, shared) ON DELETE CASCADE
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS platform_bot_group_push_sub_candidates
+    ON platform_bot_group_push_subscriptions(node_id, group_id, shared, kind, registration_id);
+
+  CREATE TABLE IF NOT EXISTS platform_bot_group_push_events (
+    node_id TEXT NOT NULL REFERENCES platform_bot_nodes(node_id),
+    event_id TEXT NOT NULL,
+    group_id TEXT,
+    group_kind TEXT CHECK (group_kind IN ('personal', 'shared')),
+    kind TEXT,
+    sender_account_id TEXT,
+    mentioned_json TEXT,
+    confirm_id TEXT,
+    target_digest TEXT,
+    policy_revision INTEGER,
+    occurred_at INTEGER,
+    expires_at INTEGER NOT NULL,
+    retain_until INTEGER NOT NULL,
+    revoked INTEGER NOT NULL CHECK (revoked IN (0, 1)),
+    PRIMARY KEY (node_id, event_id)
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS platform_bot_group_push_event_retention
+    ON platform_bot_group_push_events(retain_until);
+
+  CREATE TABLE IF NOT EXISTS platform_bot_group_push_deliveries (
+    delivery_id TEXT PRIMARY KEY,
+    node_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    shared INTEGER NOT NULL CHECK (shared IN (0, 1)),
+    account_id TEXT NOT NULL,
+    subscription_id TEXT NOT NULL,
+    registration_id TEXT NOT NULL,
+    login_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    epochs TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('queued', 'sending', 'accepted', 'invalidated')),
+    next_at INTEGER NOT NULL,
+    claim_until INTEGER,
+    attempt_id TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    dispatched_at INTEGER,
+    accepted_at INTEGER,
+    UNIQUE (node_id, event_id, registration_id, login_id),
+    FOREIGN KEY (node_id, event_id) REFERENCES platform_bot_group_push_events(node_id, event_id) ON DELETE CASCADE
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS platform_bot_group_push_due
+    ON platform_bot_group_push_deliveries(state, next_at);
+  CREATE INDEX IF NOT EXISTS platform_bot_group_push_claims
+    ON platform_bot_group_push_deliveries(state, claim_until);
+  CREATE INDEX IF NOT EXISTS platform_bot_group_push_delivery_group_account
+    ON platform_bot_group_push_deliveries(group_id, account_id, state);
+  CREATE INDEX IF NOT EXISTS platform_bot_group_push_delivery_channel
+    ON platform_bot_group_push_deliveries(registration_id, login_id, generation);
+  CREATE INDEX IF NOT EXISTS platform_bot_group_push_delivery_subscription
+    ON platform_bot_group_push_deliveries(subscription_id);
+`;
+
+/** Additive webhook delivery ledger for personal and shared Bot groups (CET-20 Stage 4). */
+export const BOT_GROUP_WEBHOOK_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS platform_bot_group_webhook_deliveries (
+    delivery_id TEXT PRIMARY KEY,
+    node_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    shared INTEGER NOT NULL CHECK (shared IN (0, 1)),
+    webhook_id TEXT NOT NULL REFERENCES platform_push_webhooks(webhook_id) ON DELETE CASCADE,
+    account_id TEXT NOT NULL,
+    account_epoch INTEGER NOT NULL,
+    node_epoch INTEGER NOT NULL,
+    member_epoch INTEGER,
+    state TEXT NOT NULL CHECK (state IN ('queued', 'sending', 'accepted', 'failed', 'invalidated')),
+    next_at INTEGER NOT NULL,
+    claim_until INTEGER,
+    attempt_id TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    dispatched_at INTEGER,
+    accepted_at INTEGER,
+    error_code TEXT,
+    UNIQUE (node_id, event_id, webhook_id),
+    FOREIGN KEY (node_id, event_id) REFERENCES platform_bot_group_push_events(node_id, event_id) ON DELETE CASCADE
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS platform_bot_group_webhook_due
+    ON platform_bot_group_webhook_deliveries(state, next_at);
+  CREATE INDEX IF NOT EXISTS platform_bot_group_webhook_claims
+    ON platform_bot_group_webhook_deliveries(state, claim_until);
+  CREATE INDEX IF NOT EXISTS platform_bot_group_webhook_group_account
+    ON platform_bot_group_webhook_deliveries(group_id, account_id, state);
+`;
+
+/** Additive per-(account, node, host) mandatory dispatch-config enforcement ledger (CET-055). */
+export const BOT_DSH_CONFIG_POLICY_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS platform_bot_dsh_config_policies (
+    account_id TEXT NOT NULL REFERENCES platform_users(account_id),
+    node_id TEXT NOT NULL REFERENCES platform_bot_nodes(node_id),
+    host_id TEXT NOT NULL REFERENCES platform_control_hosts(host_id),
+    mandatory INTEGER NOT NULL CHECK (mandatory IN (0, 1)),
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    actor_id TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (account_id, node_id, host_id)
+  ) STRICT;
+`;

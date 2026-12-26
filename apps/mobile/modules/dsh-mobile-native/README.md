@@ -21,6 +21,8 @@
 
 ## 后台连接、系统通知与控制提示
 
+- `cancelEventNotification({ loginKey, targetKey, eventId })` 只清当前已验证登录下的匹配事件，覆盖单项、聚合标签、点击凭据、待交付事件和内存线索。返回值表示被取消的系统通知是否仍在展示。
+- 旧进程通知不能授权操作。启动清理前，[审批点击收件箱](android/src/main/java/dev/dshmobile/nativemod/ApprovalTapInbox.kt)仅在内存保留受限定位坐标。点击匹配原凭据后再次核对设备、开机标识、期限和已验证登录，以新的一次性编号交付 `open-hint`。新版关闭时丢弃。启用时 App 用当前连接查原题和原卡，仍待处理、未撤销且实际可见后才清读。离线、跨设备重启、过期、权限变化或目标丢失时不恢复操作。
 - `syncBackgroundState({ enabled, hostNames })` 启停独立 `specialUse` 前台服务，返回实际 `enabled/running`。服务只维持用户启用的既有连接运行时，不复用更新下载的 `dataSync` 服务，不注册开机启动，也不承诺进程回收后恢复。启用时持有有期限并续期的 partial wake lock；关闭、服务销毁、模块销毁均释放。
 - React Native 暂停 Activity 后会暂停普通 JS timers。调用方必须在启动前注册 `AppRegistry.registerHeadlessTask("CetusBackgroundConnection", () => async () => new Promise(() => {}))`；原生按服务生命周期启动/结束同一 ReactContext 的 Headless task，仅维持现有心跳/重连定时器，不创建新的会话或扩大控制租约。
 - `notificationPermission()` / `requestNotificationPermission()` 返回系统通知许可、`canAskAgain`、各 Android 通道实际状态、`backgroundRunning/backgroundRestricted/batteryOptimizationIgnored`。通知或对应通道关闭时 `showNotification` 拒绝，不将未显示写成成功。`openNotificationSettings/openBackgroundSettings` 只打开设置，由调用方返回后重读实际状态。

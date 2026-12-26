@@ -16,6 +16,8 @@ import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 export interface SheetProps {
   visible: boolean;
   onClose: () => void;
+  /** Fires once when the native modal and its entrance transition are both ready. */
+  onShown?: () => void;
   onBack?: (() => void) | undefined;
   headerAction?: ReactNode | undefined;
   title?: string;
@@ -31,7 +33,7 @@ export interface SheetProps {
 const SHEET_SLIDE_OFFSET = 260;
 const DRAWER_SLIDE_OFFSET = -320;
 
-export function CodexSheet({ visible, onClose, onBack, headerAction, title, subtitle, children, bottomInset, scroll = true, avoidKeyboard = false, placement = "bottom" }: SheetProps) {
+export function CodexSheet({ visible, onClose, onShown, onBack, headerAction, title, subtitle, children, bottomInset, scroll = true, avoidKeyboard = false, placement = "bottom" }: SheetProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const { reduceMotion } = useTheme();
@@ -49,8 +51,19 @@ export function CodexSheet({ visible, onClose, onBack, headerAction, title, subt
   const horizontal = useRef(new Animated.Value(0)).current;
   const scrollY = useRef(0);
   const height = useRef(SHEET_SLIDE_OFFSET);
-  const callbacks = useRef({ onClose, haptic, visible });
-  callbacks.current = { onClose, haptic, visible };
+  const callbacks = useRef({ onClose, haptic, visible, onShown });
+  callbacks.current = { onClose, haptic, visible, onShown };
+  const shown = useRef({ native: false, entered: false, reported: false });
+  if (!rendered) shown.current.native = false;
+  if (!visible) shown.current.entered = shown.current.reported = false;
+  const ready = (stage: "native" | "entered") => {
+    const state = shown.current;
+    state[stage] = true;
+    if (state.native && state.entered && callbacks.current.visible && !state.reported) {
+      state.reported = true;
+      callbacks.current.onShown?.();
+    }
+  };
   const previousLevel = useRef(Boolean(onBack));
   const nested = Boolean(onBack);
   useLayoutEffect(() => {
@@ -105,6 +118,7 @@ export function CodexSheet({ visible, onClose, onBack, headerAction, title, subt
       setRendered(true);
       if (reduceMotion) {
         progress.setValue(1);
+        ready("entered");
         return;
       }
       progress.setValue(0);
@@ -114,7 +128,7 @@ export function CodexSheet({ visible, onClose, onBack, headerAction, title, subt
         easing: Easing.out(Easing.cubic),
         useNativeDriver: true,
         isInteraction: false,
-      }).start();
+      }).start(({ finished }) => { if (finished && animToken.current === token) ready("entered"); });
       return;
     }
     if (!renderedRef.current) return;
@@ -148,7 +162,8 @@ export function CodexSheet({ visible, onClose, onBack, headerAction, title, subt
   }));
 
   return (
-    <Modal visible={rendered} transparent animationType="none" statusBarTranslucent onRequestClose={onBack ?? onClose}>
+    <Modal visible={rendered} transparent animationType="none" statusBarTranslucent onRequestClose={onBack ?? onClose}
+      onShow={onShown ? () => ready("native") : undefined}>
       <Viewport>
       <View style={end ? { flex: 1, flexDirection: "row", justifyContent: "flex-end" } : { flex: 1, justifyContent: "flex-end" }}>
         <Animated.View style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, opacity: shade }}>

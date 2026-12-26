@@ -1,0 +1,333 @@
+import {
+  BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_REPLY_ACTIONS, BOT_PUSH_EVENT_LIFETIME_MS,
+  BotError, isBotPrivateChanged, makeBotPushEventId, parseBotPrivateResult, parseBotPrivateRpcArgs,
+  type BotPrivateChanged, type BotPrivateMethod, type BotPrivateRetryReadArgs,
+} from "@dsh-mobile/protocol";
+import { nodeSha256Hex, type BotAuthenticatedSession } from "./admission.ts";
+import { appConnectorAccessForSession } from "./app-connector-access.ts";
+import { privateChatAccountEnabled } from "./config.ts";
+import { isDshWriteTool } from "./capabilities/dsh-dispatch.ts";
+import type { BotAccessRequirement } from "./engine/types.ts";
+import type { PrivateNotice, PrivateVisibility } from "./private-ledger.ts";
+import type { BotWssServerOptions } from "./transport.ts";
+import type { CoordService } from "./coord-service.ts";
+import type { DispatchConfigService } from "./dispatch-config-service.ts";
+import { actionRpc, type StartActionRead } from "./reply-action-service.ts";
+
+type Session = BotAuthenticatedSession;
+interface Peer {
+  readonly id: string;
+  readonly session: Session | null;
+  readonly closedSignal: AbortController;
+  readonly closed: boolean;
+}
+interface Hooks<P extends Peer> {
+  coord?: () => CoordService | undefined;
+  dispatchConfig?: () => DispatchConfigService | undefined;
+  peers: Iterable<P>;
+  send: (peer: P, frame: BotPrivateChanged) => boolean | void;
+  visible: (session: Session, owner: PrivateVisibility, turnId: string) => boolean;
+}
+
+export function privateRecordsEnabled({ context, groupScope }: Session) {
+  return !groupScope && context.privateRecords === true && context.negotiatedCaps.includes(BOT_CAP_PRIVATE_RECORDS);
+}
+export function privateApprovalEnabled(session: Session) {
+  return privateRecordsEnabled(session) && session.context.privateApproval === true
+    && session.context.negotiatedCaps.includes(BOT_CAP_PRIVATE_APPROVAL);
+}
+export function replyActionsEnabled(session: Session) {
+  return privateRecordsEnabled(session) && session.context.replyActions === true
+    && session.context.negotiatedCaps.includes(BOT_CAP_REPLY_ACTIONS);
+}
+
+function recipientKey(s: Session) {
+  return nodeSha256Hex(Buffer.from(JSON.stringify([s.nodeId, s.botId, s.accountId, s.registrationId, s.deviceId,
+    s.loginSessionId, s.deviceKeyFingerprint, s.bindingId, s.leaseId, s.authEpoch])));
+}
+
+interface Delivery {
+  expiresAt: number;
+  instanceId: string;
+  revision: number;
+  session: WeakRef<Session>;
+  key: string;
+}
+
+/** A connection authorizes reads and decisions. Detached notifications have no lease and never authorize execution. */
+export class PrivateService<P extends Peer> {
+  readonly #stopping = new AbortController();
+  readonly #reports = new Set<Promise<void>>();
+  readonly #retryAfter = new Map<string, number>();
+  readonly #deliveries = new WeakMap<P, Map<string, Delivery>>();
+  readonly #displays = new WeakMap<P, { threadId: string; revision: number; policy: number; task: boolean }>();
+  readonly #now: () => number;
+  #nextCheck = 0;
+
+  constructor(private readonly options: BotWssServerOptions, private readonly hooks: Hooks<P>) {
+    this.#now = options.now ?? Date.now;
+  }
+
+  private visible(session: Session, threadId: string, turnId: string, confirmId?: string): boolean {
+    try {
+      const { ledger, privateGitlab, appConnections, admission } = this.options;
+      const owner = ledger.privateRecords.visibility(turnId, confirmId);
+      if (!owner || owner.nodeId !== session.nodeId || owner.threadId !== threadId || owner.grantEpoch !== session.authEpoch.botGrant
+        || !this.hooks.visible(session, owner, turnId)) return false;
+      if (!confirmId) return true;
+      if (!privateApprovalEnabled(session)) return false;
+      const name = owner.toolName;
+      if (!name || isDshWriteTool(name)) return false;
+      if (name === "bot_gitlab_write" || name === "bot_obsidian_write") {
+        const actor = appConnectorAccessForSession(admission, session);
+        if (owner.encrypted) return privateGitlab?.canSee(actor, owner.encrypted, { threadId, confirmId }) === true;
+        if (owner.instanceId || owner.connectorRevision !== undefined) {
+          const current = appConnections?.listGitlabForTools(actor);
+          return !!current && current.revision === owner.connectorRevision && current.instances.some(item => item.instanceId === owner.instanceId);
+        }
+        return appConnections?.status(actor, name === "bot_gitlab_write" ? "gitlab" : "obsidian")?.status === "connected";
+      }
+      if (name.startsWith("bot_computer_")) return !!session.context.computer && ledger.getBotComputerSettings(session.botId, session.accountId).enabled
+        && admission.checkAccountBotAccess(session.botId, session.accountId, "computer").allowed;
+      if (name.startsWith("bot_schedule_")) return session.scope.permissions.schedules
+        && admission.checkAccountBotAccess(session.botId, session.accountId, "schedules").allowed;
+      if (name.startsWith("bot_browser_")) return session.scope.permissions.browser
+        && admission.checkAccountBotAccess(session.botId, session.accountId, "browser").allowed;
+      return true;
+    } catch { return false; }
+  }
+
+  invalidate(owner: { botId?: string; accountId: string; threadId?: string }, taskOnly = false,
+    withdrawn?: ReadonlyMap<string, number>) {
+    for (const peer of this.hooks.peers) {
+      const display = this.#displays.get(peer);
+      const s = peer.session;
+      if (!display || !s || s.accountId !== owner.accountId || (owner.botId && s.botId !== owner.botId)
+        || (owner.threadId && display.threadId !== owner.threadId) || (taskOnly && !display.task)) continue;
+      if (withdrawn && withdrawn.get(peer.id) !== display.revision) continue;
+      this.#displays.delete(peer);
+      if (!withdrawn) this.options.ledger.replyActions.withdraw(peer.id, display.revision);
+      if (!peer.closed && replyActionsEnabled(s) && this.options.admission.checkRuntimeAccess(s).allowed) {
+        // Only withdraw a set delivered to this socket. Never forward another device's action ID.
+        this.hooks.send(peer, { t: "bot/private/changed", schemaVersion: 1, threadId: display.threadId,
+          kind: "action", id: "retire", revision: display.revision });
+      }
+    }
+  }
+
+  async rpc(peer: P, session: Session, method: BotPrivateMethod, raw: unknown,
+    retry: (args: BotPrivateRetryReadArgs) => Promise<unknown>, startRead: StartActionRead) {
+    const { admission, ledger, engine } = this.options;
+    if (!privateRecordsEnabled(session)) throw new BotError("capability/unavailable");
+    const args = parseBotPrivateRpcArgs(method, raw);
+    if (!args) throw new BotError("protocol/args-invalid");
+    const action = "displayGeneration" in args || "actionId" in args || ("namespace" in args && args.namespace === "action");
+    if (action ? !replyActionsEnabled(session) : method !== "bot/private/records" && method !== "bot/private/retryRead"
+      && !privateApprovalEnabled(session)) throw new BotError("capability/unavailable");
+    const scope = { ...session.scope, threadId: args.threadId };
+    const visible = (turnId: string, confirmId?: string) => this.visible(session, scope.threadId, turnId, confirmId);
+    const assertSubjectAccess = (require?: BotAccessRequirement) => {
+      if (peer.closed || peer.session !== session || this.#stopping.signal.aborted) throw new BotError("permission/denied");
+      const access = admission.checkRuntimeAccess(session);
+      if (!access.allowed) throw new BotError(access.code);
+      const perm = require === true ? "search" : require;
+      if (perm && (!scope.permissions[perm] || !admission.checkAccountBotAccess(scope.botId, scope.accountId, perm).allowed)) {
+        throw new BotError("permission/denied");
+      }
+      return access.policy.policyRevision;
+    };
+    const assertAccess = (require?: BotAccessRequirement) => {
+      const revision = assertSubjectAccess(require);
+      if ("confirmId" in args) {
+        const card = ledger.privateRecords.card(scope, args.confirmId);
+        if (!card || !visible(card.turnId, args.confirmId) || (args.spaceId !== undefined && args.spaceId !== card.source.spaceId)
+          || (args.contextId !== undefined && args.contextId !== card.source.contextId)) throw new BotError("confirm/not-found");
+      }
+      return revision;
+    };
+    const revision = assertAccess();
+    let result: unknown;
+    if (action) {
+      const response = await actionRpc(this.options, session, args, {
+        scope, assertAccess, actor: appConnectorAccessForSession(admission, session),
+        signal: AbortSignal.any([peer.closedSignal.signal, this.#stopping.signal]),
+        approval: privateApprovalEnabled(session), connectionId: peer.id, subject: recipientKey(session),
+        coord: this.hooks.coord?.(), dispatchConfig: this.hooks.dispatchConfig?.(), visible, startRead, now: this.#now, consumed: () => this.invalidate(scope),
+        withdrawn: revisions => this.invalidate(scope, false, revisions),
+      });
+      assertAccess();
+      result = response;
+      if ("items" in response && "displayGeneration" in args && ledger.replyActions.currentDisplay(peer.id, args.displayGeneration)) {
+        if (response.items.length) this.#displays.set(peer, { threadId: scope.threadId, revision: response.setRevision, policy: revision,
+          task: response.items.some(item => item.kind === "locateTask" || item.kind === "refreshTask") });
+        else this.#displays.delete(peer);
+      }
+      this.tick();
+    } else if ("filter" in args) {
+      if (args.filter === "pending" && !privateApprovalEnabled(session)) throw new BotError("capability/unavailable");
+      const canSearch = scope.permissions.search && admission.checkAccountBotAccess(scope.botId, scope.accountId, "search").allowed;
+      result = ledger.privateRecords.records({ ...scope, permissions: { ...scope.permissions, search: canSearch } },
+        args, visible, `${peer.id}:${revision}`, this.#now(), privateApprovalEnabled(session));
+    } else if ("namespace" in args) {
+      if (args.namespace !== "decide") throw new BotError("protocol/args-invalid");
+      result = ledger.privateRecords.lookup(scope, args, visible);
+    } else if ("requestId" in args) {
+      assertAccess("search");
+      if (args.spaceId || args.contextId || ledger.spaces.threadScope(scope.botId, scope.accountId, scope.threadId)) throw new BotError("private/stale");
+      result = { schemaVersion: 1, requestId: args.requestId, turnId: await retry(args) };
+    } else {
+      const ctx = { scope, assertAccess, assertSubjectAccess, actor: appConnectorAccessForSession(admission, session),
+        signal: AbortSignal.any([peer.closedSignal.signal, this.#stopping.signal]) };
+      result = "decision" in args ? await engine.decidePrivate?.(ctx, args) : await engine.privateDetails?.(ctx, args);
+      assertAccess();
+      this.tick();
+    }
+    const checked = parseBotPrivateResult(method, result);
+    if (!checked) throw new BotError("internal/error");
+    return checked;
+  }
+
+  /** Recheck the stored connector and grant without the originating phone. No network or write tool here. */
+  private canNotify({ turnId, confirmId }: { turnId: string; confirmId: string }): boolean | undefined {
+    const { admission, ledger, privateGitlab, privateChat } = this.options;
+    if (!admission.loadFreshPolicy().ok) return;
+    const v = ledger.privateRecords.visibility(turnId, confirmId);
+    if (!v?.encrypted || !privateGitlab || v.space || v.nodeId !== admission.nodeId || !privateChatAccountEnabled(privateChat, v.accountId)) return false;
+    const { accountId, botId, nodeId } = v;
+    if (ledger.spaces.threadScope(botId, accountId, v.threadId)) return false;
+    const auth = admission.checkAccountBotAccess(botId, accountId, "connectors");
+    if (!auth.allowed) return false;
+    const grant = auth.policy.grants.find(g => g.accountId === accountId && g.botId === botId);
+    if (grant?.grantEpoch !== v.grantEpoch) return false;
+    const epochs = new Set(auth.policy.subjectEpochs.filter(s => s.accountId === accountId
+      && s.accountStatus === "active").map(s => s.authEpoch.account));
+    if (epochs.size !== 1) return;
+    if (!privateGitlab.canSee({ nodeId, botId, accountId, negotiated: ["gitlab"], permissions: () => auth.accountPolicy.permissions,
+      authEpoch: { account: [...epochs][0]!, botGrant: v.grantEpoch, node: auth.policy.nodeEpoch },
+    }, v.encrypted, { threadId: v.threadId, confirmId })) return false;
+    // Only confirmed loss revokes a card. Defer delivery until the erase commits or rolls back.
+    return ledger.coord.erasing(botId, accountId, v.threadId) ? undefined : true;
+  }
+
+  // Only a delivered request can justify a content-free withdrawal after the owner was erased.
+  private mayWithdraw(s: Session, row: PrivateNotice, delivery: Delivery): boolean {
+    if (delivery.session.deref() !== s || delivery.key !== recipientKey(s) || !privateApprovalEnabled(s)
+      || delivery.expiresAt <= this.#now()) return false;
+    const { admission, privateGitlab, privateChat, ledger } = this.options;
+    const { accountId, botId, threadId, turnId } = row;
+    if (!privateChatAccountEnabled(privateChat, accountId) || !s.scope.permissions.connectors || s.nodeId !== admission.nodeId
+      || ledger.spaces.threadScope(botId, accountId, threadId)) return false;
+    const auth = admission.checkAccountBotAccess(botId, accountId, "connectors");
+    const grantEpoch = s.authEpoch.botGrant;
+    return auth.allowed && auth.policy.grants.some(g => g.botId === botId && g.accountId === accountId && g.grantEpoch === grantEpoch)
+      && this.hooks.visible(s, { accountId, botId, threadId, nodeId: s.nodeId, grantEpoch }, turnId)
+      && privateGitlab?.canSeeInstance(appConnectorAccessForSession(admission, s), delivery.instanceId, delivery.revision) === true;
+  }
+
+  private broadcast(row: PrivateNotice, pushEventId: string | undefined) {
+    const { admission, ledger } = this.options;
+    const { accountId, botId, threadId, confirmId, operationId, revision, turnId } = row;
+    const frame = { t: "bot/private/changed", schemaVersion: 1, threadId, kind: confirmId ? "card" : "operation",
+      id: confirmId ?? operationId, revision, ...(pushEventId ? { pushEventId } : {}),
+      ...(row.kind === "request" ? { expiresAt: row.expiresAt } : {}) };
+    if (!isBotPrivateChanged(frame)) return;
+    const owner = pushEventId ? ledger.privateRecords.visibility(turnId, confirmId) : undefined;
+    for (const peer of this.hooks.peers) {
+      const s = peer.session;
+      const entries = this.#deliveries.get(peer);
+      const delivery = row.kind === "closed" && pushEventId ? entries?.get(pushEventId) : undefined;
+      if (delivery && pushEventId) entries?.delete(pushEventId);
+      if (peer.closed || !s || s.botId !== botId || s.accountId !== accountId || !privateRecordsEnabled(s)
+        || !admission.checkRuntimeAccess(s).allowed) continue;
+      if (row.kind === "closed" && !owner) {
+        if (!delivery || !this.mayWithdraw(s, row, delivery)) continue;
+      } else if (!this.visible(s, threadId, turnId, confirmId)) continue;
+      if (this.hooks.send(peer, frame) === false) continue;
+      if (row.kind === "request" && pushEventId && row.expiresAt && owner?.instanceId && owner.connectorRevision !== undefined) {
+        const sent = entries ?? new Map<string, Delivery>();
+        sent.set(pushEventId, { expiresAt: row.expiresAt, instanceId: owner.instanceId, revision: owner.connectorRevision,
+          session: new WeakRef(s), key: recipientKey(s) });
+        if (sent.size > 2048) sent.delete(sent.keys().next().value!);
+        this.#deliveries.set(peer, sent);
+      }
+    }
+  }
+
+  get hasActiveWork() { return this.#reports.size > 0; }
+
+  tick() {
+    const { ledger: { privateRecords: db }, admission, coordPublisher } = this.options;
+    if (!db || this.#stopping.signal.aborted || this.options.canStartWork?.() === false) return;
+    const now = this.#now();
+    if (now >= this.#nextCheck) {
+      this.#nextCheck = now + 1000;
+      if (this.options.privateChat?.replyActions) this.options.ledger.replyActions.sweep(now);
+      for (const peer of this.hooks.peers) {
+        const display = this.#displays.get(peer);
+        if (display && peer.session) {
+          const access = admission.checkRuntimeAccess(peer.session);
+          if (!access.allowed) {
+            this.options.ledger.replyActions.withdraw(peer.id, display.revision);
+            this.#displays.delete(peer);
+          }
+          else if (access.policy.policyRevision !== display.policy) this.invalidate({ ...peer.session, threadId: display.threadId });
+        }
+        const sent = this.#deliveries.get(peer);
+        if (!sent) continue;
+        const s = peer.session;
+        if (peer.closed || !s || !privateApprovalEnabled(s) || !admission.checkRuntimeAccess(s).allowed) {
+          this.#deliveries.delete(peer);
+          continue;
+        }
+        const current = recipientKey(s);
+        for (const [key, delivery] of sent) {
+          if (delivery.expiresAt <= now || delivery.session.deref() !== s || delivery.key !== current) sent.delete(key);
+        }
+        if (!sent.size) this.#deliveries.delete(peer);
+      }
+      db.sweep(now);
+      for (const row of db.pendingDetached()) if (this.canNotify(row) === false) db.revoke(row.confirmId, now);
+    }
+    const publisher = coordPublisher?.();
+    const skip: string[] = [];
+    for (const [id, until] of this.#retryAfter) {
+      if (!db.hasNotice(id)) this.#retryAfter.delete(id);
+      else if (until > now) skip.push(id);
+    }
+    for (const row of db.outbox(skip)) {
+      const { id, kind, botId, accountId, threadId, confirmId, at } = row;
+      if (kind === "card" || kind === "operation") {
+        this.broadcast(row, undefined);
+        db.ack(id);
+        continue;
+      }
+      if (!confirmId) continue;
+      const expiresAt = Math.min(at + BOT_PUSH_EVENT_LIFETIME_MS, kind === "request" ? row.expiresAt ?? at : Infinity);
+      if (expiresAt <= now) { db.ack(id); continue; }
+      if (kind === "request" && !this.canNotify({ turnId: row.turnId, confirmId })) continue;
+      const eventId = makeBotPushEventId(admission.nodeId, botId, "bot/confirm-request", threadId,
+        `${botId}:${accountId}:${confirmId}`, nodeSha256Hex);
+      if (!this.#retryAfter.has(id)) this.broadcast(row, eventId);
+      // The phone can already refresh. A disabled or unavailable Gateway must not consume its pending delivery.
+      if (!publisher || this.#reports.size >= 8) {
+        this.#retryAfter.set(id, publisher ? now + 500 : expiresAt);
+        continue;
+      }
+      this.#retryAfter.set(id, Infinity);
+      const signal = this.#stopping.signal;
+      const report = (kind === "request"
+        ? publisher.publishPrivateApprovalOnce({ botId, accountId, threadId, confirmId, occurredAt: at, expiresAt }, signal)
+        : publisher.revokeTaskOnce({ eventId, expiresAt }, signal))
+        .then(() => { db.ack(id); this.#retryAfter.delete(id); })
+        .catch(() => { this.#retryAfter.set(id, this.#now() + 5000); })
+        .finally(() => this.#reports.delete(report));
+      this.#reports.add(report);
+    }
+  }
+
+  async close() {
+    this.#stopping.abort();
+    for (const peer of this.hooks.peers) this.#deliveries.delete(peer);
+    await Promise.allSettled(this.#reports);
+  }
+}

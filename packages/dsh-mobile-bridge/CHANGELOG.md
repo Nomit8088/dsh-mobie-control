@@ -8,6 +8,24 @@
 
 - 新增[升级中心只读观测](../../docs/bridge/development.md#升级中心只读观测)。Bridge 每 30 秒独立签名上报加载时安装树摘要、能力、健康与忙闲原因。旧 Gateway 可继续使用原登记和控制流程，缺少忙闲证据时保留未知，不声明排空或升级能力。
 
+- CET-058 / CET-059 增强个人技能库模式诊断与同步流程：
+  - 新增结构化配置诊断 `resolveSkillLibraryConfigDetailed` 与 `disabledSkillLibraryStatus`；`adminDebug().managedSkillLibrary` 在未启用、配置非法、缺少 `platformPlane` 或 `platformControlEnabled: false` 时仍输出脱敏状态（含 `configState`、`configIssue`、`toolRegistered`、`toolIssue`、`approvalHookRegistered`、`nextAction`、`skillsCount`、`excluded`、`lastSync`）。
+  - 新增只读路由 `POST /api/cetus/skill-library`（[skill-library-panel.ts](src/skill-library-panel.ts)）与 DSH Web 插件页「个人技能库健康状态」只读面板（[client/index.js](client/index.js)），提示 `cetus_skill_sync` 仅在 DSH 会话内可用；并经 `library/health` 定期上报脱敏心跳（旧 Gateway 不支持或离线时静默忽略）。
+  - `cetus_skill_sync`（及配套 [SKILL.md](skills/cetus-skill-sync/SKILL.md)）新增 `retry`、`exclude`、`include`、`upload-conflict` 与 `preview(operation: "import", sourcePath)`：`sync` 返回 `outcome` 与逐 slug `items`（含 `quietRemainingMs`，未接管前报 `pending-takeover`）；`takeover` 支持 `include`/`exclude` 子集与树摘要锁定；`import` 兼容接管前后（接管前备份写入 `<platformSkillRoot>/import-backups/`）并拒绝软链目标与父子目录重叠；`replace`/`retire` 备份失败自动回滚并支持单文件/软链记录，覆盖不同版本时以 `holdTree` 锁定 `imported-different-version`；`resolve(merged)` / `resolve(gateway)` / `import` / 子集 `takeover` 在 `confirm` 复核本地指纹与远端冲突版本防漂移（`preview-stale`）；`resolve(gateway)` 先完成本地备份替换（含无 `rec.conflict` 时直接回落 `rec.base`）再拒绝远端冲突候选并回显 `landed` 与 `candidate`；`resolve(local)` 缺候选时返回 `canUpload: true` 引导 `upload-conflict`（固定省略 `baseReleaseId` 以免自动发布，离线/排除拦截并续传同树在途上传）；`diff` 对无基线冲突补齐 `mode: "pairwise"` 两两对比（不可读标 `localUnreadable: true`）。已重建 `lib/`；真实 DSH 宿主与双机实联待验收。
+
+- CET-066 在 `/mobile/bot-v1`（复用 `dispatch/inspect` 租约与 `x-cetus-dispatch-watch: dispatch/watch-v1` 协商头，零 Gateway 租约变更）新增受限只读 `dispatch/watch` / `dispatch/unwatch` 与零正文 `dispatch/changed` 提示推送：复用既有 `ctx.on("session/event")`（`step/start`、`assistant/message`、`turn/end`，严格要求 `session.header.id === sessionId` 并过滤恢复种子/`forked`/子代理）与 `PendingManager.onSessionPendingChange`（`needs_user` / `pending_resolved`，后者仅在真实终结或存在剩余挂起时触发并经 `try/catch` 隔离）；`dispatch/inspect` 的可选 `pendingInteraction` 仅对协商 `dispatch/watch-v1` 的客户端输出，避免破坏旧节点严格解码，`socket.send` 异常返回 `false` 自动清理观察者。新增回归测试 `packages/dsh-mobile-bridge/test/dispatch-watch.test.mjs`。已重建 `lib/`；待重启 DSH 与真机验收。
+
+- 修复 `dispatch/inspect`（`verifyChoiceMatchesHeader` / `headerToChoice`）与 `catalogRevision` 对含 `/` 自定义/聚合模型 ID（如 `magpie-responses` + `codex/gpt-6.3-astra`）沿用 `idToken` 导致 `actual` 为空、`reasonCode: "header_without_attempt"` 与 `verification: "unknown"` 的缺陷，统一改用 `modelIdToken` 并补充回归测试；重建 `lib/` 后需重启 DSH 生效。
+
+- Bot DSH 租约不再因无关的策略修订被整段拒绝。授权代次、所有者和节点指纹仍必须一致；拒绝时记录不含密钥的原因。
+
+- 修复 CET-062 新建会话草稿 `skill/list` 缺失文件系统技能与共享模式误拦：`CommandCatalogService.listSkills` 在草稿模式参照宿主 `SessionSkillCatalog` 通过 `agentPresets.acquireScope(preset)` 借用默认或指定预设作用域（并在 `finally` 释放租约），使随预设挂载的 `dsh-skill-filesystem` 技能（如 `~/.dsh/skills`）在创建会话前即可发现；`skillListRequest` 支持可选 `preset`（与 `sessionId` 互斥，校验边界），共享模式对 `{ draft: true }` 豁免 `sessionId` 会话栅栏。已重建 `lib/`；真实 DSH 宿主与 Android 真机待验收。
+
+- CET-055 在插件配置页增加派发前模型核对与强制新版派发两个独立开关。`dispatchConfigEnabled` 默认开启，`dispatchConfigMandatory` 默认关闭，保留已有授权与平台强制策略。升级响应在宣告 `dispatch/config-v1` 时附带路由提示，供节点申请匹配的租约。保存后重启 DSH 生效。
+- 经 `x-cetus-dispatch-config` 协商并核验配对 `bot-dsh-config-lease`（完整 offer digest、路由匹配与强制策略防绕过）；新增 `dispatch-config.sqlite`（`synchronous=FULL`）与 `dispatch/{catalog,open,send,inspect}` 实现非激活只读预览、局部 `agent.model.select` 改选（不改全局默认/他会话）、单次 `prompt(mode: "queue")`、连续 `request/header → step/start → assistant/attempt|message` 证据校验与 `deliverables/presented` 精确坐标；`dispatch/inspect` 透传 `turnOutcome`（`completed`/`failed`/`cancelled`/`interrupted`/`unknown`）区分轮次终态与参数核实。第三轮在 `PersonalHost.observe()` 与 `Bridge` 接入按 `personalConfigOwnerKey` 严格隔离的 `lookupPersonalIntent` 只读兜底（保留旧 `personal_intents` 兼容），使个人队列以 `sendRequestId` 核实配置派发的真实完成/失败/取消事件。第四轮修复 `eventSelectionMarker()` 将未改配的同值 `request/header` 误计为漂移的问题，继续对真实变更、`A → B → A`（含 `model/selection` 与外部 `request/header`）及畸形头保持失败关闭。真实宿主 `0.3.0-rc.4` 与双机 Tailnet 实联待阶段四验收。
+
+- 细化协作与 Agent Team 切换错误处理及能力协商一致性（CET-14）：权限/独占/所有者不符与缺少 `session.create` 改返回 `permission/denied`（附 `details.reason`），握手未协商与运行中服务不可用分别标出 `not-negotiated` / `service-unavailable`；`host/info` 对协作能力改为「握手已协商 ∩ 当前仍可用」避免暴露不可调用开关；`session/team/update` 异常时安全透传稳定上游错误码、尝试回读 `isEnabled` 并区分「状态已变更但持久化失败」（`state-applied-with-error`）与宿主拒绝，写入脱敏诊断日志；非布尔回读返回 `invalid-readback`。真实 DSH 宿主联调待验收。
+
 - 收紧 `session/timeline/summary`。未协商 `bot/v1/dsh-timeline-read`、scope digest、lease `policyRevision`、workspace owner 或可信 binding verifier 时均拒绝。Timeline capability 继续独立于 observe，旧客户端保持原只读降级。
 - 生产 Bridge 装配现在直接复核当前 PlatformPlane 的有效 policy、Bot host grant、workspace owner 和可信时间。Bot、space、thread 由已认证 Timeline connection digest 绑定，测试 verifier 仍可覆盖生产判定。
 

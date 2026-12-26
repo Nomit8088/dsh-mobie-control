@@ -13,6 +13,59 @@
 - 已审核节点独立签名上报运行构建摘要、协议能力、健康与忙闲分类。旧 Gateway 不支持时降低探测频率，策略同步与模型目录保持独立。
 - 可选[本机排空与隔离启动](../../docs/bot/architecture.md#排空与隔离启动)，核对实际包版本、JS 摘要与存储兼容基线。独立宿主机代理校验平台意图、离线清单和私有仓库固定 digest，验证停写恢复点并切换单写者。放量前明确失败可受控回滚，容器无 Docker 权限。旧部署须先人工迁移，真实升级与回滚[待验收](../../docs/shared/feature-matrix.md#升级中心-p2)。
 
+- CET-68 P3 支持动态模式冷闲聊零工具、同话题多域接续与待确认派发调整。按当前授权重建工具，连接器写入和本机执行不随话题延续。`p2.dynamic`、`p2.budget` 默认仍关闭。
+- 稳定前缀模式将召回、摘要与派发事实移至当次模型请求的用户消息前段，避免改变系统前缀或写入历史。新增内部预检、预算和路由观测，双层基准区分离线字节复用与实际供应商缓存命中。线协议及数据库结构不变。
+
+- CET-67 P2 默认启用稳定前缀，可用 `p2.stablePrefix: false` 回退。预算仍需显式开启，窗口按完整模型配置、容量后缀和热窗口依次确定。动态工具选择对已声明且未指定 API 的提供商按 `chat` 处理，未知适配器继续使用静态授权投影。
+- 普通 DSH 派发新增只读 `preflight_dispatch`，目标唯一后并发查询近期会话和模型目录，保留主机授权和人工确认。已核实终态的进度与交付清单追问引导模型按账本直答。离线基准增加四组配置及逐组串行读取对照。
+- `bot_schedule_create` 支持一次性相对秒数 `delaySeconds`（60–31,536,000 秒，与一次性 `runAt` 口径一致），与 `runAt`、`cron` 互斥，审批和入库共用节点换算的触发时间。`/bot/v1` 与数据库结构保持不变。
+
+- 推进 CET-21 P1（Tool Schema 瘦身、可缓存前缀重排、路由边界修复与双层基准套件）：
+  - **高膨胀 Tool Schema 瘦身（零放松服务端校验）**：`bot_gitlab_read` 与 `bot_gitlab_write` 模型侧 `inputSchema` 改为精简扁平参数对象（双实例合计从 ~5,496 estTok / 19.2 KiB 降至 ~1,147 estTok / 4.0 KiB），`execute`、`beforeApproval` 与 `ActionTools.observeIssue` 仍使用原严格 `gitlabReadActionSchema` / `gitlabWriteActionSchema` + 实例白名单校验，非法参数返回可读错误且不触发审批卡；`bot_dsh_read` / `bot_dsh_dispatch` 引入 `flattenDshActionBranches` 保留每动作 `superRefine` 与 `ActionTools.addDshTool` 裁剪/宿主枚举锁定/`cwd` 剥离边界；同步精简 `bot_dsh_stop` 及 `bot_computer_*` 描述与 UUID 模型侧 schema（运行期保持严格校验）。
+  - **`stablePrefix` 严格前缀重排与日期级 UTC 时钟**：系统提示时钟降为日期级 `Current UTC date: YYYY-MM-DD (Weekday)`（定时任务与过期校验继续使用服务端 `nowMs`）；开启 `p2.stablePrefix`（本阶段仍保持默认关闭）时重排为稳定前半段（L1 安全护栏 → L2 无时钟人格 → L3 固定指令 → L6 按 `slug` 排序技能目录 → L5 置顶记忆与稳定工具指引 → L7 静态场景指导）在前、动态后半段（召回记忆 → `threadSummary` → 拆出的动态 `pendingDispatchContext` / `dispatchContextSummary` → 日期级 UTC 时钟）在后，并在 `budget + stablePrefix` 下保持置顶记忆稳定。
+  - **修复两处路由与安全边界缺陷**：`action-tools.ts` 中 `bot_computer_exec` 英文命令触发词补齐词边界，避免 `GitHub`/`GitLab` + `Mac` 误挂本机命令工具；修复 `computerHints` 先删后取导致 `remaining` 递减成死代码的问题，保持按 `(nodeId, accountId, botId)` + `scope` 隔离与 TTL/切题/`clear()` 失效。
+  - **内部缓存指标观测与双层基准**：`MastraEngine` 新增 `normalizeDetailedUsage` 与内部 `onTurnUsage` 回调（兼容 AI SDK v2/v3、OpenAI Chat/Responses、Anthropic、DeepSeek/Magpie 缓存字段，严格不破坏 `/bot/v1` 线协议 `BotTurnUsage`）；同步修正 `test/p2-cost.mjs` 中 `approval` 执行计数漂移（156/156 全绿）；新增 `test/cet021-bench.mjs`（离线确定性 Layer A + 环境变量可选真实模型 `--live` Layer B）与 `test/cet021-p1.test.mjs`。已重建 `lib/`；未重启/部署运行中容器，真实模型 `--live` 实测待配置凭据后按需运行。
+
+- 修复 CET-066（Bot 派发确认后无感知、状态同步偏慢与历史卡片落位）：
+  - **受控上下文感知与零 LLM 终态回执**：`DispatchConfigService` 新增按 `(nodeId, accountId, botId, topic)` 严格隔离的 `dispatchContextSummary` 并注入 `dshGuidance`（附带防幻觉、防重复派发约束）；首次达到权威里程碑（`needs_user`、`succeeded`、`turn_end`、`failed`、`interrupted`、`cancelled`）时经 `claimReceiptMilestoneAtomic` 原子去重落库一条零 LLM、零配额的受控跟进回执消息（`drec:<attemptId>:<milestone>`），并通过既有 `publishTaskOnce`（`bot/task-attention` / `bot/task-result`）发送独立确定性去重提醒，不触发 `bot/turn-ended`。
+  - **Bridge 实时 watch 协调器**：`BotDshDispatch.openDispatchWatch` 与 `DispatchConfigService` 在任务处于 `accepted` 活跃态时按 `(owner, host, route)` 维持受限只读 watch 连接，收到零正文 `dispatch/changed` 提示后立即节流并触发权威只读 `handleInspect` 落账，再经既有 `bot/private/changed(kind:"task")` 推给在线手机；终态或失权立即退订断连，旧 Bridge 自动降级轮询兜底。
+  - **历史 `turnId` 与回执元数据回填**：新增 `assistant_turn_bindings`、`dispatch_receipt_messages` 表并在 `annotateHistory` 中联合既有 `private_operations` / `turn_evidence` 回填权威 `turnId` 与受控 `dispatchReceipt`（经可选能力 `bot/v1/dispatch-receipts` 协商门控，兼容旧客户端严格解码；清题/删题及按节点清理时同步处理并保留活跃占用回执）。Review 加固覆盖 `onReceiptMilestone` 先落库后认领防悬空、上下文 `canSee` 与控制字符转义、watch 升级超时与不支持冷却、并发 `inspect` 补跑、个人 `onEnded` 对 `needs_user` 返回 `retry` 及 `needs_user` 解除回落 `running`。新增回归测试 `packages/bot-runtime/test/cet066-dispatch-followup.test.mjs`。已重建 `lib/`；待重启/部署运行中容器与真机验收。
+
+- 修复 Cetus Bot 专属会话 V2 自然语言派发 DSH 任务体验偏差（CET-055 / CET-054 / CET-056 / CET-060）：
+  - **路由与工具装配**：开启 `dispatchConfig` 时不再向模型挂载遗留 `bot_dsh_personal` 写/查工具，避免普通 DSH 派发被误路由到个人队列并将单能力失败夸大为整机失权；`turn-intent` 与 `action-tools` 支持多句追问及省略主语的自然语言派发意图识别（如「在 Mac 上派发」「那你再派发一个」），同时在「先讨论一下，不要执行 / 暂不派发」等明确拒绝场景继续阻断写工具。
+  - **禁止绕过派发确认**：`bot_computer_exec` 增加 L0 阻断规则 `dsh-cli-bypass`，硬性禁止通过 `dsh` CLI / `dsh headless` 绕过正式 DSH Bridge 派发审批，同时保留普通 Mac 终端命令控制能力；`action-tools` 静态回退循环严格隔离 DSH 派发回合与 `bot_computer_*`。
+  - **真实模型目录与智能推荐**：`bot_dsh_read` 新增只读 `get_model_catalog` 动作直读目标宿主 `dispatch/config-v1` 模型与思考强度目录（不唤醒冷会话、不虚构认证保证）；`DispatchConfigService` 支持按任务推荐模型与强度、默认模型不可用时降级推荐可用候选（`default_fallback`）、强度不兼容时保持 `ready: false`（`effort_invalid`）、保存多轮待确认上下文（`pendingDispatchContext`），并在同目标已有在途/未知结果任务时返回 `existing_task` 避免盲目重复派发。
+  - **自动弹卡与步骤反馈**：`bot_dsh_dispatch` 同时兼容 `hostId` 与 `targetRef` 及含附件回合，成功生成预览后返回干净的非错误结构并推送 `bot/private/changed(kind:"preview")`；步骤文案改为可读中文（「查询电脑与工作区」「准备电脑任务配置」等）。新增自然语言端到端回归测试 `packages/bot-runtime/test/nl-dispatch-e2e.test.mjs`。已重建 `lib/`；未覆盖或重启运行中的 `cetus-bot-runtime` 容器。
+
+- 握手被 Bridge 以 `permission/denied` 等明确错误拒绝时，不再改写成 `DSH dispatch is unavailable`。派发前配置开启时，模型请求新建或续发会打开已填好电脑、工作区和会话的确认卡，确认前不建会话。
+
+- 修复 CET-063 模型流式错误被吞没与失败回合退出重进丢失：`mastra-engine` 遇到 `error`/`tripwire` 流事件时复用 `describeGroupModelFailure` 做脱敏分类（`tripwire`、`http:400/401/403/404/408/422/429/5xx`、`timeout`、`network:*`），写入不包含提示词/密钥/响应体的 `bot-model-run` 结构化警告并返回可定位中文错误；`ledger` 新增 `failed_turn_messages`（外键级联随 `turn_intents` 清理，清题/删题同步删除），在不污染 `mastra_messages` 上下文的前提下将其并入 `listHistory`（覆盖新建空白会话的首轮失败、游标分页及旧 offset 分页）。已重建 `lib/`；待重建/部署容器镜像并完成真机验收。
+
+- 私聊记录、人工审批、回复快捷操作、独立 GitLab 保存及派发前配置默认开启；`privateChat.accountIds` 省略时面向已有授权账号，显式空名单或对应 `false` 可关闭。`dshDispatch.enabled`、`personalQueue` 同样默认开启，账号、电脑和单 Bot 授权仍单独生效。强制派发策略下列工作区、会话、待审批及只读观察改用配对租约；关闭配置时不得回退旧版写入口。新增节点对配对读取与后台队列身份边界的回归。
+
+- CET-055 新增默认关闭的 `privateChat.dispatchConfig`（`bot/v1/dispatch-config`）：精确分派 12 个 RPC、`bot/private/lookup` 派发命名空间与 `bot/private/records` `tasks[]` 投影；建立 `dispatch_occupancy` 跨重启持久占用、崩溃恢复、`origin/prepare/revise/confirm/dismiss` 原子认领与防绕过闸门；个人队列增加纯只读 `inspect`、本人原文校验、旧未绑定项自动暂停、统一注入时钟与不重复建会话/入队的 `recheck`。第二轮补齐 `turnOutcome` 严格终态与单调保护（防迟到回包覆写状态或 `verification`、消除相同查证 `changed → inspect` 回路）、个人新建会话以 `boundConfigRevision` 为基准、`options`/`prepare(select)` 游标分页、`CoordLedger` 待办读写与原子认领（各预览独立 `confirmId` 避免双端并发碰撞）、`MastraEngine.readDispatchOriginMessage` 持久记录核验（新增 `private_synthetic_turns` 保留零步骤合成轮次标识，入队与出队双复核）、快捷操作 `kind: "dispatch"` 及 `DispatchConfigLedger` 复用 `BotLedger` 可重入事务（修复嵌套事务异常）。第三轮将绑定队列查证请求号对齐 `binding.sendRequestId`（保留旧单 `hash(id, item.id)`）、在认领前与异步 `configOpen` 入队前及出队复核本人原文与 `revision`、在 `revise` 中按原 `catalogRevision` 跨页核验 `bot/dispatch/models` 第二页模型，并将 `#recordTimelineAttempt` 异常隔离在发送成功状态之外。第四轮新增持久化 `personal_inspect_outbox` 与 `onEnded` 钩子（`onPhase`/`onRemoved` 同步直传 `actor` 以支持冷重启），队首结束后在领取下一项前自动执行只读 `handleInspect` 结算原尝试并释放已完成占用（离线/未知结果继续锁定并退避重试，证据不全仅记 `turn_end`），同时在 `handleOptions` 隐藏无本人原文时的 `personal` 目标并在 `handleRevise` 中严格处理 `ordinary ↔ personal` 路由切换、deadline 收紧与事务内协议校验。第五轮补齐两项阻断保护：`personal_inspect_outbox` 增加 `queue_id`（含旧库迁移与 `NULL` 保守阻塞）并在认领下一项前原子核验同会话待查证记录与 `isSessionOccupiedByOther`，同时禁止 `updateIntentPhase`/`bindSessionAtomic` 覆盖他单占用并在查证结算后仅唤醒对应会话队列（保障不同会话独立推进）；`handleOrigin(kind:"message")`、`savePreview`、`revisePreview` 与 `confirmAtomic` 持久固定服务端 `origin.executeBy` 上限（普通响应仍不暴露个人字段），防止 `personal → ordinary → personal` 往返改选或重启续期。真实宿主与双机联调待阶段四验收。
+
+- 首次并发获取保存按钮时，较早发起的列表核验不能用迟到的旧快照撤下新按钮。目标快照一致时，多端仍可各自获取按钮。
+
+- 核对保存目标或评论权限时发现变化，会撤下同一来源在其他连接上的旧保存按钮。恢复后需重新获取按钮，失效前开始的列表检查不能重新签发旧快照。
+
+- 快捷读取按实际回合准入返回回执，明确拒绝后同号查证与重放返回原拒绝。GitLab 路径与项目号须一致，展示后项目路径、可见范围、评论身份或权限变化会使旧保存按钮失效。
+
+- 新增默认关闭的[私聊快捷操作](../../docs/bot/architecture.md#私聊快捷操作)。节点按原题和连接签发动作，同组仅消费一次，断线后可按请求号查证。支持授权 GitLab 议题查询、简报和计划，保存评论复用独立人工审批。未开放 Notion 追加或快捷派发。
+
+- 修复清题或删题期间通知巡检误撤销审批的问题。删除前失败且原数据完整时，仍有效的审批可继续处理。失权和到期检查照常执行。
+
+- 修复清题和删题中断后仍能检索原文的问题。已派发的 GitLab 评论可在授权仍有效时补存一次可信迟到收据。原连接在其他端清理话题后可收到同号撤销。
+
+- 修复浏览器审批缺少具体选项、接管后跳过被记为成功、已发未结的凭据随清题丢失，以及 GitLab 评论读回未复核可见范围的问题。新旧客户端混用时，节点按发起回合向支持端标记旧现场确认。
+
+- CET-054、CET-056 增加按账号启用的[私聊操作记录和人工审批](../../docs/bot/architecture.md#私聊记录与人工审批)。保存逐项决定和执行状态，支持受限的只读重查。独立待办首批仅支持符合条件的 GitLab 议题评论，旧工作流停止后才可认领。外部写入仅经回环替身验证。
+
+- 修复 Mac 基础控件点击无效的运行时链路问题并明确区分点击结果（CET-16）：`turnIntent` 不再把带显式桌面词（屏幕/桌面/副屏/窗口/弹窗/对话框/截图）的非 DSH「电脑」指令误判为 `hosts`；`ActionTools` 对直接 UI 点击指令（如「点击确定」「点击“确定”」）、已适配原生应用名及同作用域 GUI 跟进回合保留 `bot_computer_*` GUI 工具（继续严格排除 DSH 查询、否定、咨询和引用数据）；`MastraEngine` 在挂载任意 `bot_computer_*` 工具时均注入 `COMPUTER_VISION_GUIDANCE`（不再仅限 `bot_computer_exec` 在场）；`bot_computer_mouse` 回执明确区分 `delivery_failed`、`delivered_no_change` 与 `delivered_changed` 并透出 `deliveryMethod`、`stateChanged`、`frameChanged`、`hitEnabled` 及 `postActionCaptureError`。
+- 个人群默认与私聊双向严格隔离（CET-17）：`resolveGroupExecutionPrivacy` 将 `single_account` 与 `multi_account` 的 `personalMemory`、`personalInstructions` 统一默认置为 `false`，并在 `MastraEngine` 中双重阻断 `memoryEnabled`、`inheritAccountMemory`、个人自由文本指令、个人人格预设（回退 `default`）、全局空间偏好记忆及 `bot_memory_*`/`bot_history_search` 工具挂载，确保不读个人历史、不自动提炼或写回私聊记忆；协作群隔离限制与个人群既有工具授权门禁保持不变。
+- 修复多步工具调用回合读回历史丢字及重连订阅回放乱序丢帧问题（CET-18）：`extractMessageText` 优先拼接 Mastra format-2 消息 `parts` 中的全部 `text` 片段（而非只取可能仅含末步的 `content`），避免多步工具调用后刷新历史丢失前段正文；`rpcTurnSubscribe` 在存在待回放帧时先按 `seq` 严格顺序刷完回放与期间新产生的事件，再加入实时扇出，避免实时帧先于 `setImmediate` 回放到达导致中间增量被客户端按旧序号丢弃。审批恢复回合在 Mastra 存储中按 `responseBoundary` 拆分为多条助手行，拼接后与流式及终帧正文一致。
+- 修复个人群 Bot 删除或退权后 `groupSummary` 成员显示名回退为内部 `botId` 的问题（CET-13）：移除成员时保留最后已知显示名到 `display_alias`（或回退至该群最新消息的 `sender_name`），`groupSummary` 缺失时兜底显示「已删除 Bot」，重新显式加入时清理旧别名；历史消息署名保持可读，新建同名/异名 Bot 不会继承旧成员身份或权限。
+
 - Timeline observer 与 DSH dialer 现在只接受已登记的 session/tree projection 坐标，严格核对 task、attempt、sourceRef、binding、summary session/tree，失败保持 `unknown` 或 `revoked`，不自动重发写请求。Timeline capability scope 绑定 lease、Bot/space/thread、host grant、auth epoch 和 Gateway policy revision。
 - 生产 Runtime 默认把 `BotLedger` 的 Timeline projection registry 接入 DSH dispatch。集成方在创建或恢复 task attempt 时调用 `registerTimelineProjection`，读取路径按完整 binding 坐标查询，仍可注入更严格的外部 verifier。
 

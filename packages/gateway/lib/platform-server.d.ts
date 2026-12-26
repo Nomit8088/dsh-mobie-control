@@ -11,7 +11,12 @@ import { PlatformSigning } from './platform-signing.ts';
 import { PlatformStore, type PlatformStoreOptions } from './platform-store.ts';
 /** Planner cadence; each run is idempotent and cheap. */
 export declare const TRUST_PLANNER_INTERVAL_MS: number;
-export declare function platformServices(store: PlatformStore, fixture?: PlatformControlTestCapability, signing?: PlatformSigning): {
+export interface PlatformLifecycleHooks {
+    onLoginRevoked?: (loginSessionId: string) => void;
+    onAccountChanged?: (accountId: string) => void;
+    onPhoneRevoked?: (registrationId: string) => void;
+}
+export declare function platformServices(store: PlatformStore, fixture?: PlatformControlTestCapability, signing?: PlatformSigning, hooks?: PlatformLifecycleHooks): {
     control: PlatformControl;
     auth: PlatformAuth;
     bots: PlatformBots;

@@ -20,15 +20,17 @@ internal class CetusPushNotifications private constructor(private val context: C
   private val loginStore = PlatformSecureStore.get(context)
   private val identity = DeviceIdentityStore(context)
   private val manager = context.getSystemService(NotificationManager::class.java)
-  private val listeners = CopyOnWriteArrayList<(String) -> Unit>()
+  private val listeners = CopyOnWriteArrayList<(String, Map<String, Any?>?) -> Unit>()
   private var state = runCatching(store::read).getOrNull()
   private var scopeEpoch = 0L
   private var token: String? = null
   private var tokenRequestFailed = false
   private var tokenDeletionInFlight = false
+  @Volatile private var appForeground = false
 
-  fun addListener(listener: (String) -> Unit) { listeners.add(listener) }
-  fun removeListener(listener: (String) -> Unit) { listeners.remove(listener) }
+  fun addListener(listener: (String, Map<String, Any?>?) -> Unit) { listeners.add(listener) }
+  fun removeListener(listener: (String, Map<String, Any?>?) -> Unit) { listeners.remove(listener) }
+  fun setAppForeground(foreground: Boolean) { appForeground = foreground }
 
   @Synchronized fun snapshot(): Map<String, Any?> {
     val current = state
@@ -61,6 +63,12 @@ internal class CetusPushNotifications private constructor(private val context: C
         val pair = CetusPushPolicy.parseBotTargetKey(targetId) ?: return@mapNotNull null
         mapOf("nodeId" to pair.first, "botId" to pair.second, "revision" to preference.revision,
           "kinds" to preference.kinds.toList(), "synced" to (preference.subscriptions != null))
+      },
+      "groupPreferences" to if (scope == null) emptyList() else current.preferences.entries.mapNotNull { (targetId, preference) ->
+        val triple = CetusPushPolicy.parseGroupTargetKey(targetId) ?: return@mapNotNull null
+        mapOf("nodeId" to triple.first, "groupId" to triple.second, "shared" to triple.third,
+          "revision" to preference.revision, "kinds" to preference.kinds.toList(),
+          "synced" to (preference.subscriptions != null))
       })
   }
 
@@ -121,7 +129,7 @@ internal class CetusPushNotifications private constructor(private val context: C
   private fun tokenSnapshot(expectedEpoch: Long): Map<String, Any?> =
     if (scopeEpoch == expectedEpoch) snapshot() else snapshot() + mapOf("scopeKey" to null, "token" to null,
       "tokenVersion" to null, "preparedChannelGeneration" to null, "activeChannelGeneration" to null,
-      "preferences" to emptyList<Any>(), "botPreferences" to emptyList<Any>())
+      "preferences" to emptyList<Any>(), "botPreferences" to emptyList<Any>(), "groupPreferences" to emptyList<Any>())
 
   @Synchronized fun refreshToken(scopeKey: String, tokenVersion: String, complete: (Map<String, Any?>) -> Unit) {
     val current = state
@@ -216,10 +224,50 @@ internal class CetusPushNotifications private constructor(private val context: C
     val current = state ?: return false
     if (currentScope(current)?.scopeKey != scopeKey || current.activeGeneration != generation) return false
     val previous = current.preferences[hostId] ?: return false
-    val next = previous.apply(revision, subscriptions, isBot = CetusPushPolicy.isBotTarget(hostId)) ?: return false
+    val next = previous.apply(
+      revision,
+      subscriptions,
+      isBot = CetusPushPolicy.isBotTarget(hostId),
+      isGroup = CetusPushPolicy.isGroupTarget(hostId),
+    ) ?: return false
     if (next == previous) return true
     if (current.preferences.any { (host, pref) -> host != hostId && pref.subscriptions?.values?.any(subscriptions.values::contains) == true }) return false
     return commit(current.copy(preferences = current.preferences + (hostId to next)))
+  }
+
+  @Synchronized fun setDisplayPreferences(scopeKey: String, privacyMode: String, targetLabels: Map<String, String>): Boolean {
+    val current = state ?: return false
+    if (currentScope(current)?.scopeKey != scopeKey) return false
+    val cleanMode = if (privacyMode == "hidden" || privacyMode == "source") privacyMode else return false
+    val cleanLabels = CetusPushPolicy.sanitizeTargetLabels(targetLabels)
+    if (current.privacyMode == cleanMode && current.targetLabels == cleanLabels) return true
+    return commit(current.copy(privacyMode = cleanMode, targetLabels = cleanLabels), signal = false)
+  }
+
+  @Synchronized fun setGroupPreferenceIntent(scopeKey: String, nodeId: String, groupId: String, shared: Boolean, revision: Long, kinds: Set<String>): Boolean {
+    val targetId = CetusPushPolicy.groupTargetKey(nodeId, groupId, shared)
+    if (!CetusPushPolicy.allowedKindsForTarget(targetId).containsAll(kinds)) return false
+    return setPreferenceIntent(scopeKey, targetId, revision, kinds)
+  }
+
+  @Synchronized fun applyGroupPreference(scopeKey: String, generation: Long, nodeId: String, groupId: String, shared: Boolean, revision: Long, subscriptions: Map<String, String>): Boolean {
+    val targetId = CetusPushPolicy.groupTargetKey(nodeId, groupId, shared)
+    return applyPreference(scopeKey, generation, targetId, revision, subscriptions)
+  }
+
+  @Synchronized fun retireGroupEvent(scopeKey: String, nodeId: String, groupId: String, shared: Boolean, eventId: String): Boolean {
+    val targetId = CetusPushPolicy.groupTargetKey(nodeId, groupId, shared)
+    return retireEvent(scopeKey, targetId, eventId)
+  }
+
+  @Synchronized fun claimOnlineEvent(scopeKey: String, targetKey: String, eventId: String): Boolean {
+    val current = state ?: return false
+    val (scope, now) = checkedScope(current) ?: return false
+    if (scope.scopeKey != scopeKey) return false
+    if (!CetusPushPolicy.isValidTarget(targetKey) || !CetusPushPolicy.isValidEventIdForTarget(targetKey, eventId)) return false
+    val key = CetusPushPolicy.dedupKey(scopeKey, targetKey, eventId)
+    val seen = CetusPushPolicy.claim(current.seen, key, now) ?: return false
+    return commit(current.copy(seen = seen), signal = false)
   }
 
   @Synchronized fun setBotPreferenceIntent(scopeKey: String, nodeId: String, botId: String, revision: Long, kinds: Set<String>): Boolean {
@@ -245,27 +293,57 @@ internal class CetusPushNotifications private constructor(private val context: C
     val kind = current.preferences[hostId]?.kindFor(envelope.subscriptionId) ?: return
     val silent = kind == CetusPushPolicy.MILESTONE
     val channel = if (silent) MILESTONE_CHANNEL else CHANNEL_ID
-    if (CetusPushProvider.status(context) != "available" || notificationStatus(channel) != "enabled" ||
-      envelope.deliveryId in current.opens) return
+    if (CetusPushProvider.status(context) != "available" || envelope.deliveryId in current.opens) return
+    val expiresAt = minOf(envelope.expiresAt, scope.absoluteExpiresAt)
     val key = CetusPushPolicy.dedupKey(scope.scopeKey, hostId, envelope.eventId)
     val seen = CetusPushPolicy.claim(current.seen, key, now) ?: return
+    if (appForeground) {
+      if (!commit(current.copy(seen = seen), signal = false)) return
+      emit(
+        FOREGROUND_EVENT,
+        mapOf(
+          "deliveryId" to envelope.deliveryId,
+          "eventId" to envelope.eventId,
+          "targetId" to hostId,
+          "targetKind" to envelope.targetKind,
+          "kind" to kind,
+          "expiresAt" to expiresAt,
+        ),
+      )
+      return
+    }
+    if (notificationStatus(channel) != "enabled") return
     val opens = current.opens.filterValues { it.expiresAt > now }
     if (opens.size >= CetusPushStore.MAX_OPENS) return
-    val open = CetusPushOpen(UUID.randomUUID().toString(), hostId, envelope.subscriptionId, key, minOf(envelope.expiresAt, scope.absoluteExpiresAt))
+    val open = CetusPushOpen(UUID.randomUUID().toString(), hostId, envelope.subscriptionId, key, expiresAt)
     val click = context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return
     click.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
     click.data = Uri.Builder().scheme("dshmobile").authority(OPEN_AUTHORITY).appendPath(open.token).build()
     val intent = PendingIntent.getActivity(context, 0, click, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_ONE_SHOT)
-    val notification = NotificationCompat.Builder(context, channel)
+    val (unlockedTitle, unlockedText) = CetusPushPolicy.resolveUnlockedNotificationContent(
+      current.privacyMode,
+      current.targetLabels[hostId],
+      kind,
+    )
+    // Lockscreen public version is permanently redacted regardless of privacyMode.
+    val publicVersion = NotificationCompat.Builder(context, channel)
+      .setSilent(true)
+      .setSmallIcon(android.R.drawable.ic_dialog_info)
+      .setContentTitle(CetusPushPolicy.LOCKSCREEN_TEXT)
+      .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+      .build()
+    val notificationBuilder = NotificationCompat.Builder(context, channel)
       .setSilent(silent)
       .setSmallIcon(android.R.drawable.ic_dialog_info)
-      .setContentTitle("Cetus 有新提醒")
+      .setContentTitle(unlockedTitle)
       .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+      .setPublicVersion(publicVersion)
       .setAutoCancel(true)
       .setOnlyAlertOnce(true)
       .setTimeoutAfter(open.expiresAt - now)
       .setContentIntent(intent)
-      .build()
+    if (unlockedText != null) notificationBuilder.setContentText(unlockedText)
+    val notification = notificationBuilder.build()
     val next = current.copy(seen = seen, opens = opens + (envelope.deliveryId to open))
     if (!commit(next, signal = false)) { intent.cancel(); return }
     try { manager.notify(tag(envelope.deliveryId), NOTIFICATION_ID, notification) }
@@ -328,9 +406,32 @@ internal class CetusPushNotifications private constructor(private val context: C
         "deliveryId" to deliveryId,
         "scopeKey" to scope.scopeKey,
         "expiresAt" to open.expiresAt,
-        "targetKind" to if (CetusPushPolicy.isBotDelivery(deliveryId)) "bot" else "host",
+        "targetKind" to when {
+          CetusPushPolicy.isGroupDelivery(deliveryId) -> "group"
+          CetusPushPolicy.isBotDelivery(deliveryId) -> "bot"
+          else -> "host"
+        },
       )
     }
+  }
+
+  @Synchronized fun matchesGroupOpen(
+    scopeKey: String,
+    deliveryId: String,
+    nodeId: String,
+    groupId: String,
+    shared: Boolean,
+    kind: String,
+    eventId: String,
+  ): Boolean {
+    val current = state ?: return false
+    val (scope, now) = checkedScope(current) ?: return false
+    val open = current.opens[deliveryId] ?: return false
+    return scope.scopeKey == scopeKey && open.tapped && validOpen(current, open, now) &&
+      CetusPushPolicy.isGroupDelivery(deliveryId) && CetusPushPolicy.groupEventId.matches(eventId) &&
+      CetusPushPolicy.parseGroupTargetKey(open.hostId) == Triple(nodeId, groupId, shared) &&
+      current.preferences[open.hostId]?.kindFor(open.subscriptionId) == kind &&
+      open.eventKey == CetusPushPolicy.dedupKey(scopeKey, open.hostId, eventId)
   }
 
   @Synchronized fun matchesBotOpen(scopeKey: String, deliveryId: String, nodeId: String, botId: String, kind: String, eventId: String): Boolean {
@@ -396,11 +497,14 @@ internal class CetusPushNotifications private constructor(private val context: C
     return saved
   }
 
-  private fun emit(event: String) { listeners.forEach { runCatching { it(event) } } }
+  private fun emit(event: String, payload: Map<String, Any?>? = null) {
+    listeners.forEach { runCatching { it(event, payload) } }
+  }
 
   companion object {
     const val STATE_CHANGED = "onPushStateChanged"
     const val OPENED = "onPushOpen"
+    const val FOREGROUND_EVENT = "onPushForegroundEvent"
     private const val CHANNEL_ID = "cetus_push"
     private const val MILESTONE_CHANNEL = "cetus_bot_milestone"
     private const val OPEN_AUTHORITY = "push-open"

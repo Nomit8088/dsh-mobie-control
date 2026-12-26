@@ -4,6 +4,78 @@
 
 ## Unreleased
 
+- CET-058 个人技能库模式新增轻量只读健康提醒：`SkillResourcesStore` 在 `library: true` 响应中保存可选 `hostsHealth`（按最新页替换，非库模式、缺失、错误态或切换登录/登记时清理），`BotManagedSkills` 顶部渲染「电脑同步健康提醒」只读卡片汇总正常/需关注电脑（含未启动控制/待接管/待核实/冲突数、中文暂停原因与统一末 6 位主机标识，引导前往电脑 DSH `/cetus-skill-sync` 或 Gateway 管理台，不提供开关与合并器）。另修复两处既有单测陈旧夹具（`bot-reply-group.test.mjs:105` 收窄至 `const gatewayPresence =`、`platform-business-store.test.mjs:513` 补齐 `truncatedBy: "source"`）。未构建 APK 或真机验收。
+
+- 优化 CET-065（会话附件图片缩略图与按类型图标卡片，App 单端收敛）：
+  - 扩展 [file-icon-kind.ts](src/ui/codex/file-icon-kind.ts) 与 [FileTypeBadge.tsx](src/ui/codex/FileTypeBadge.tsx)：在既有 9 类图标基础上新增 `doc`（Word）、`ppt`（PPT）、`audio`（音频）、`video`（视频）四类，并新增 `classifyAttachmentIcon()` 支持扩展名 → MIME → `kind` 三级回退；草稿区 [AttachmentDock.tsx](src/ui/codex/AttachmentDock.tsx) 的非图片附件同步复用 `FileTypeBadge`。
+  - 新增纯展示共享组件 [MessageAttachments.tsx](src/ui/codex/MessageAttachments.tsx) 与纯 TS 缓存/限流队列 [image-thumbnail-cache.ts](src/attachments/image-thumbnail-cache.ts)：统一在 DSH 工作台 [ChatRows.tsx](src/ui/codex/ChatRows.tsx) `UserBubble` 与 Bot 私聊 [ChatBubbles.tsx](src/ui/codex/ChatBubbles.tsx) `ChatBubbleRow`（含 V2 开关与 `[Attachment: ...]` 历史文本解析）的用户正文气泡**上方**右对齐渲染附件。支持单图自适应缩略图、多图 2 列圆角网格、加载中占位与失败回退到 `FileTypeBadge` 重试卡片，非图片附件显示专属图标卡片与清晰元信息层级，仅在真正可预览时显示“点击预览”。
+  - DSH 工作台实时会话通过 `ThumbnailLoadQueue`（并发上限 2，匹配 Bridge `session/attachment` 限制，驱逐时同步清理状态并支持 StrictMode 重挂载）懒加载缩略图并复用既有 `sessionAttachmentCache`；不支持缩略图的格式或超 8 MiB 图片直接回退为可点击预览的图标卡片。Bot 私聊在当次会话上传提交后将安全栅格图片字节存入有界易失内存缓存（上限 10 张 / 8 MiB 原字节，data URI 另占约 1.33× 字符串内存；按平台、账号、登录、设备密钥指纹、登记代次、Bot 授权代次与话题/空间修订隔离；关闭会话、换号、撤权、清/删话题、空间变更/退役及非 redial 断连即清理），当次会话内支持缩略图与点击预览/保存（保存校验原会话/条目归属并规范化扩展名）；缓存驱逐后诚实隐藏“点击预览”；Bot 重进历史与离线缓存、DSH 离线缓存不改后端协议与缓存策略，按实际能力降级为图标卡片。新增/更新回归测试 `apps/mobile/test/message-attachments.test.mjs`、`apps/mobile/test/bot-chat-bubbles.test.mjs`、`apps/mobile/test/ui.codex-visual-polish.test.mjs`。
+
+- 修复 CET-066（历史任务卡片落位、实时状态同步与受控终态回执联动）：
+  - 新增纯逻辑锚定辅助 [bot-task-anchors.ts](src/chat/bot-task-anchors.ts)：`BotChatScreen` 联合 `replyTurnId`（实时终帧 + 历史 `BotHistoryItem.turnId`）与当前话题 `privateOperations`（`sourceKind === "assistant"`）将任务卡稳定锚定在该轮最后一条非回执助手回复之后，仅在尚无助手回复时回退 `user:<turnId>`，避免历史重进时卡片夹在用户气泡与 Bot 回复之间或随跟进回执消息跳动。
+  - `BotStore` 在 `mergeHistoryItems` 中接收服务端权威 `turnId` 与 `dispatchReceipt` 并协商可选能力 `bot/v1/dispatch-receipts`；`PrivateDispatchController` 新增 `onTaskUpdated`（在状态 emit 后且仅当版本推进或 `receiptMessageId` 新增/变化时触发），`BotStore` 以合并队列与有界重试（最多 3 次）静默增量拉取历史（`refreshRecoveryHistory` 被并发改动跳过时诚实返回 `false`，不强回底、不抢焦点、不复活旧建议）；`BotChatScreen` 为 `dispatchReceipt` 卡片补充 Space 归属守卫，`resolveTaskAnchors` 在缺少 `threadId` 时失败关闭。前台兜底轮询同步覆盖 `needs_user`，`bot/private/changed(kind:"task")` 触发静默 `inspectTask`。新增回归测试 `apps/mobile/test/cet066-task-anchors.test.mjs`。
+
+## 0.7.16 (Android 42)
+
+- 修复真机实测发现的派发状态核实、工作台跳转与 V2 任务卡交互偏差：
+  - **自动刷新与核实**：`BotChatScreen` 在前台连接状态下对执行中的电脑任务按 3 秒间隔只读轮询 `bot/dispatch/inspect`，完成后自动切为已完成态；修复 `messageViews` 缓存缺少 `privateDispatchSnap` 依赖导致点击刷新/展开/轮询后卡片不重绘的问题。
+  - **修复「打开工作台」无响应**：`PrivateDispatchController.resolveWorkbench` / `resolveFile` 增加异常捕获与 toast 提示；`BotChatScreen` 在 `dshHosts` 尚未就绪时先自动刷新一次主机权限；`AppNavigator` 将 `registered` 对象引用比较改为 `registrationId` 值比较并在异常时反馈；`PlatformBusinessStore.openHostSession` 支持等待并发连接收口并重置 `archivedFilter === "only"`。
+  - **按 `Cetus-Chat-V2.html` 重构 `TaskReceipt` 与落位**：任务卡默认折叠为 V2 简洁执行卡片（图标块 + 标题/主机·工作区 + 单行模型/思考规格 + 会话模式/进度条 + 底部可展开状态行），不再默认铺开 `请求配置 / 已写回读 / 证据不足，待核实` 等调试字段；将任务卡锚定在对应回合 Bot 回复下方（不再夹在用户气泡与 Bot 回复之间）；移除 `renderMessage` 内重复渲染的 `PendingDispatchCard`；已完成验证任务自动收起为绿勾紧凑回执条与「查看文件 / 打开工作台」快捷胶囊。
+
+## 0.7.15 (Android 41)
+
+- 修复真机实测发现的四项派发体验问题：
+  - 支持含 `/`、`@` 的 DSH 自定义/聚合模型 ID（如 Magpie `auto/gpt-6.2-sol`、`grok/grok-4.7@500k`），不再丢失宿主自接模型；
+  - 关闭确认面板（`×` / 下滑 / 点遮罩）改为收起至会话流内的缩略待派发卡片（`PendingDispatchCard`），不再直接作废预览，并在会话流与顶栏「电脑任务」均保留重进入口；
+  - 预览过期或目标/策略变更时展示中文提示并在卡片与面板底部提供一键「重新核对」刷新恢复；
+  - 精简确认面板：将「执行模型」与「思考强度」合并为单一「模型与思考」展开项、任务摘要卡片支持点击原地展开完整派发指令，并将 `off` 强度规范展示为「关闭」。
+
+## 0.7.14 (Android 40)
+
+- 修复 Cetus Bot 专属会话 V2 实际体验偏差及 DSH 自然语言派发交互整改（CET-054 / CET-055 / CET-056 / CET-060）：
+  - **修复流式预览丢帧**：`BotStore` 在流式输出期间放行 `bot/private/changed(kind:"preview")` 实时推送，解决 Bot 准备派发预览后手机端未自动弹出确认卡的问题。
+  - **统一可编辑 V2 派发配置面板**：重构 `DispatchSheet` 与 `PrivateDispatchController`，在同一底部面板内直接修改目标电脑（跨机自动匹配同名工作区）、工作区（联动刷新会话与模型目录）、目标会话（`新建会话` / `已有会话` 分段切换与会话列表）、执行模型（展示 `default_fallback` 提示）及思考强度分段条（强度失效时提示重选并禁用确认），保留折叠式完整派发指令与底部固定摘要及「取消 / 确认派发」栏（适配 360×640 短屏与深浅色对比度）；断线重连时自动刷新待确认预览新鲜度。
+  - **私聊页面对照 V2 原型整改**：移除普通用户消息下方的全宽「派发到电脑」按钮；修复图片/文件附件在用户气泡中泄漏 `[Attachment: ...]` 内部描述的问题，改为干净的附件芯片展示；恢复顶栏右上角「电脑任务」入口（含执行状态点与话题任务面板）；`PrivateSteps` 改用线性图标与可读摘要；`TaskReceipt` 区分 9 种任务状态（含已验证完成的紧凑绿勾折叠回执与失败后的恢复配置重试入口）。新增回归测试 `apps/mobile/test/v2-private-chat-remediation.test.mjs`。
+
+## 0.7.13 (Android 39)
+
+- 收到 Bot 预先填好的派发预览时，直接打开确认卡，可改电脑、工作区、会话和模型后再确认。
+
+## 0.7.12 (Android 38)
+
+- 修复 CET-061 本机缓存长消息截断与提示混用：`PlatformRecentSessions` 将总容量从 `96KB` 扩至 `512KB`、每段历史从 `40` 条 / `24KB` 扩至 `60` 条 / `128KB`、单条上限从 `8,192` 字符 / `12KB` 扩至 `32,768` 字符 / `48KB`（最多 `8` 段历史），新增 `truncatedBy` 区分 `"cache"` 与 `"source"`（兼容仅含 `truncated: true` 的旧记录）；缓存阅读页分别提示缓存容量裁剪与源消息截断，并指引连接后查看全文。
+- 修复 CET-062 新建会话页草稿技能目录被拦截：移除 `NewSessionScreen` 与 `platform-business` 对共享模式草稿 `skill/list` 的前端拦截，支持传入可选 `preset` 并在切换预设或工作区后重置/重拉技能候选；命令目录因宿主强依赖会话实例，保持「创建会话后可读取命令目录（宿主命令依赖会话实例）」与快捷创建入口。
+- 修复 CET-063 失败回合重进丢失展示：在 `BotChatMessage` 与 `mergeHistoryItems` 中保留可选 `turnError`（含 `bot/turn/terminal` `status === "failed"` 原地标注及重连拉取节点 `failed_turn_messages` 历史），并在 `BotChatScreen` 用户气泡下方显示具体失败原因。
+- 修复 CET-064 会话页与列表在线状态矛盾：`BotChatScreen` 结合 Gateway `presence` 在「直连 WSS 已连但网关未上报」时标注「直连在线 · 网关未上报」；`WorkbenchBotsSection` 与 `BotHomeSection` 对当前直连已连接的 Bot 不再误归为离线缓存占位。
+
+- 「设置 → Bot 私聊」新增三项本机开关。新版私聊、回复快捷操作和派发前配置默认开启，偏好自动保存并在完全重启后生效。安装包可用对应构建变量 `0` 禁用功能，节点和账号授权仍独立校验。
+
+- CET-055 新增派发前配置，依赖 `PRIVATE_CHAT_V2` 与 `REPLY_ACTIONS`。独立 `DISPATCH_REQUESTS_KEY` 写前持久化、`PrivateDispatchController` 快照引用缓存（修复三开聊天屏更新循环）、`reset()` 账号/话题隔离、`loadMoreOptions()` 游标分页、级联清理/过时响应隔离/单飞确认/锚点恢复，以及 `DispatchSheet` 核对面板（固定提示文案、思考强度失效禁确认、完整指令折叠保留、`加载更多`）与聊天流原位挂载 `TaskReceipt` 回执卡（区分成功/失败/取消/中断/待核实、交付文件与工作台权限解析）；接通菜单直输、消息派发按钮（排除附件/引用/空间绑定）、待办卡片与快捷操作 `kind: "dispatch"`，重连按原账号话题执行 `reconcilePending()`。第三轮补齐 `#scopeGen` + 连接/登录/话题全异步作用域校验（防 A→B→A 与同话题重连迟到回包污染）、`inspect` 失败保留恢复日志且容量淘汰绝不静默丢弃未核清 `confirm` 记录、`onOpenDshFile` 经既有 `business.readFile({ seq, index }, "preview")` 在原位 `DeliverablePreviewModal` 读取交付文件（与工作台跳转分离），以及 `DispatchSheet` 目标改选、`bot/dispatch/models` 跨页加载和 `TaskReceipt` 调用证据翻页与游标失效提示。第四轮修复 `loadMoreOptions()` 后选首页目标误用末页修订号的问题（改为逐项提交 `option.revision` 并在去重时保留原修订），并在 `reviseModel()` 于目标与 `catalogRevision` 未变时合并保留已加载模型页与最远 `nextCursor`（消除选中第二页模型后列表丢失导致无法调整思考强度）；另补齐 UI 测试的 React `act` 环境与 JSX 子节点处理以消除控制台告警。未构建 APK 或完成真机/TalkBack/Release 性能验收。
+
+- 重开私聊后，节点确认原快捷操作未派发时提示未执行并恢复新建议。迟到的撤下通知只影响原展示版本。
+
+- 快捷操作明确未受理时可继续查看新回复的建议。成功清空话题后，只清除该主体在原题的旧动作待查记录，迟到回包不能恢复已清内容。
+
+- 新版 Bot 私聊支持[回复快捷操作](../../docs/app/usage.md#回复下的快捷操作)。查询 GitLab 议题、查看简报或制定计划时保留草稿、引用和附件。保存到原议题须另行人工确认。旧节点继续使用原聊天与换题建议。
+
+- 修复现场审批通过且工具已开始执行后，步骤和汇总仍提示等待确认的问题。迟到的等待帧不会覆盖已核实的运行状态。
+
+- 修复新版私聊的跨端现场确认、步骤重连和独立审批通知。浏览器预览缺少可核对的目标或变更时禁止同意。通知先撤销后到达不再提醒，系统回收进程后的点击须重新核权。
+
+- CET-054、CET-056 增加[新版 Bot 私聊](../../docs/app/usage.md#新版私聊)。支持连续阅读、按话题编辑、原回合停止、步骤回看和逐项人工确认。出站前持久化查证坐标，断线后只读查证。独立待办需配套节点和通知协商，未经验机。
+
+- 多端消息通知与实时送达（CET-19 / CET-20）：
+  - 统一前台横幅、隐私显示两档（锁屏硬性零泄露 `VISIBILITY_PRIVATE` + 固定脱敏 `PublicVersion`）、全局免打扰与静默时段、对象静音（含协作群 `@我` 穿透）、本地未读红/灰点及 6 类目标直达导航（含已结算待办回原会话并 Toast、离线进缓存）。
+  - 接入 `app-events/v1` 统一轻量事件流（首帧 `event/auth`、断网恢复按 `afterSeq` 补拉、普通消息静默累加未读、多条未过期紧急待办合并弹 1 条聚合提醒；旧 Gateway 无此能力时温和降级）与群聊推送（`bge_/bgd_/bgs_`）跨通道 605 秒去重。
+  - 解耦 `CetusBackgroundService` 支持纯 Bot / 无 GMS 免 Tailscale 轻量后台保活（`mode = "events"` / `"both"`，仅凭已验证 `loginKey` 运行，登出/切号/登记失效立即停服清通知）及事件流后台本机脱敏通知（`showEventNotification`）；「设置 → 通知与后台」新增「统一后台实时送达」独立开关与 Webhook 离线兜底指引。
+  - 「Webhook 离线提醒」新增 Bot 独立筛选（`includeBots` / `botKinds`）与群聊提醒（`includeGroups` / `groupKinds`），编辑旧记录未触碰新字段时保持旧 Gateway 兼容，遇旧 Gateway 返回 400 显式提示升级或关闭对应开关。签名 Release APK 与有 GMS / 无 GMS 五场景真机验收待执行。
+
+- 修复 Agent Team 切换报错无法定位与回读状态不一致问题（CET-14）：`PlatformBusinessRpcError` 保留服务端错误 `details`，`failureLabel` / `teamFailureLabel` 区分独占/所有者/权限限制、未协商（提示重连）、服务不可用、宿主拒绝与「状态已变更但持久化失败」，并附当前宿主回读状态与安全上游错误码；保存 `host/info` 的 `host.dshVersion`；失败后回读成功时清除旧读取错误，并提示回读值与请求值不一致的情况；读取重试补充 loading 状态。
+- 新增新建会话草稿的 Agent Team 首发前预设（CET-15）：独占实例且同时协商 `session/team/get`、`session/team/update` 时，可在工作区下方选择「跟随电脑默认 / 开启 / 关闭」（三态持久化并随切换工作区保留）；首条消息发出前按「创建会话 → 应用并回读 Team → 发送首条消息」执行，不支持或宿主拒绝/回读不一致时严格阻断并保留已创建会话与草稿，不重复发送首条消息。真实 DSH 宿主与 Android 真机联调待验收。
+
+- 修复群聊 `@` 点名同名 Bot 时按显示名匹配导致错选收件人的问题（CET-12）：点选候选与长按头像均绑定稳定 `botId`，候选同名时补充尾号区分；成员换序、改名或编辑周边草稿后仍准确发给选定对象；已选成员被删除/不可用或手动输入同名 `@` 歧义时阻止发送并提示重新选择，不再静默替换为其他同名成员。
+- 修复个人群删除最后一只同节点 Bot 后群聊摘要从当前列表消失并误报无法访问的问题（CET-13）：保留内存群摘要并置为离线可读，明确提示新建 Bot 不会自动加入原群；新 Bot（无论是否同名）上线后重连原节点即可读取保留的群历史且需显式加入后才有权限。群设置与连接锚点兜底文案不再裸露内部 Bot ID。
+
 - Timeline 摘要继续按只读 projection 展示。缺少 Timeline capability、可信 task/attempt 登记或授权复核时保持 unknown/revoked，不将本机合成或旧在线样本显示为完整完成。
 
 - 在显式协商 `bot/v1/coord-plan` 的节点上增加 P6 独立事项计划卡，支持依赖、资源冲突、有限并发、暂停未发项、逐项取消和部分结果汇总。旧节点、未授权、目标离线或结果未知时保留 P5 只读跟进，后台读取不切换聊天草稿、附件或订阅。

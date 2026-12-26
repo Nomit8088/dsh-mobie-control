@@ -49,6 +49,28 @@ function fixture(t, path=':memory:') {
   return {host, db, queue, rpc};
 }
 
+test('drain waits for queued receipt inspection and does not start the next send', async t => {
+  const {host, db, queue, rpc} = fixture(t);
+  const held = Promise.withResolvers();
+  let serving = true;
+  await rpc(enqueue(1));
+  db.prepare(`INSERT INTO personal_inspect_outbox (dispatch_id,actor,binding,outcome,wake)
+    VALUES('ended',?,'{}','completed',0)`).run(JSON.stringify(actor));
+  queue.configConsumer = { active: () => false, onEnded: () => held.promise };
+  queue.start(() => serving);
+  const tick = queue.tick();
+  try {
+    assert.equal(queue.hasActiveJob, true);
+    serving = false;
+  } finally { held.resolve('settled'); }
+  await tick;
+  assert.equal(queue.hasActiveJob, false);
+  assert.equal(host.sends.length, 0);
+  serving = true;
+  await queue.tick();
+  assert.equal(host.sends.length, 1);
+});
+
 test('P4 personal records the original item across restart, not the later thread or desktop turn',async t=>{
   const dir = mkdtempSync(join(tmpdir(),'p4-queue-'));
   t.after(()=>rmSync(dir,{recursive:true,force:true}));
@@ -484,13 +506,15 @@ test('personal: negotiated owner websocket path is independent from task v2', as
   }
 });
 
-test('personal: BOT_CAP_PERSONAL stays off by default when personalQueue is not enabled', async t => {
-  const f = await createTaskServerFixture(t);
-  const ws = connectWs(f.url);
-  t.after(() => ws.close());
-  await ws.waitOpen();
-  const accepted = await ws.handshake(appClientFor(f), [BOT_CAP_CORE, BOT_CAP_DSH_DISPATCH, BOT_CAP_PERSONAL]);
-  assert.equal(accepted.t, 'bot/accepted', JSON.stringify(accepted));
-  assert.equal(accepted.context.personal, undefined);
-  assert.equal(accepted.context.dshDispatch, true);
+test('personal: authorized owner negotiates personal queue by default and explicit false disables it', async t => {
+  for (const personalQueue of [undefined, false]) {
+    const f = await createTaskServerFixture(t, {personalQueue});
+    const ws = connectWs(f.url);
+    t.after(() => ws.close());
+    await ws.waitOpen();
+    const accepted = await ws.handshake(appClientFor(f), [BOT_CAP_CORE, BOT_CAP_DSH_DISPATCH, BOT_CAP_PERSONAL]);
+    assert.equal(accepted.t, 'bot/accepted', JSON.stringify(accepted));
+    assert.equal(accepted.context.personal, personalQueue === false ? undefined : true);
+    assert.equal(accepted.context.dshDispatch, true);
+  }
 });

@@ -312,6 +312,12 @@ export function decideHeadlessStartFromTaskData(data: unknown): HeadlessStartDec
   if (marker === "UNREADABLE") return { proceed: false, reason: "marker-unreadable" };
   if (marker === "FUTURE") return { proceed: false, reason: "future-schema" };
   if (marker !== "CONFIGURED") return { proceed: false, reason: "unconfigured" };
+  if (d.mode === "events") {
+    const key = typeof d.eventsLoginKey === "string" ? d.eventsLoginKey : "";
+    if (!key || key.length > 256) return { proceed: false, reason: "untagged-when-configured" };
+    if (!flag(d.eventsLoginFresh)) return { proceed: false, reason: "stale-boot" };
+    return { proceed: true, reason: "current" };
+  }
   const scope = parseHeadlessScope(d.platformScopeJson ?? d.platformScope);
   const fence = parseHeadlessFence(d.platformFenceJson ?? d.platformFence);
   if (!scope || !fence) return { proceed: false, reason: "untagged-when-configured" };
@@ -404,6 +410,9 @@ export interface PlatformInboxRecord {
   accessRevision?: number;
   pendingId?: string;
   pushEventId?: string;
+  title?: string;
+  body?: string;
+  conceal?: boolean;
   actionIds: readonly string[];
   createdAt: number;
   expiresAt?: number;

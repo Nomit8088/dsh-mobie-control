@@ -5,8 +5,16 @@ import type { SpaceToolGate } from "../engine/space-tools.ts";
 import type { AppConnectorAccess } from "../app-connector-access.ts";
 import type { BotAppConnections } from "../app-connections.ts";
 import { cteamToolInputSchema } from "../cteam-api.ts";
-import { gitlabReadActionSchema, gitlabWriteActionSchema } from "../gitlab-api.ts";
+import {
+  createGitLabReadModelInputSchema,
+  createGitLabWriteModelInputSchema,
+  formatGitLabValidationError,
+  gitlabReadActionSchema,
+  gitlabWriteActionSchema,
+} from "../gitlab-api.ts";
 import type { BotToolMap } from "./registry.ts";
+
+const listInstancesSchema = z.strictObject({ action: z.literal("list_instances") });
 
 const path = z.string().refine(isBotVaultPath, "Use a vault-relative logical path.");
 const prefix = path.optional();
@@ -36,27 +44,54 @@ export function createAppConnectorTools(options: {
     ? connectors.listGitlabForTools(actor) : undefined;
   if (snapshot?.instances.length) {
     const version = connectors.turnVersion?.(actor, ["gitlab"]) ?? snapshot.revision;
-    const ids = snapshot.instances.map(item => item.instanceId);
-    const instanceId = ids.length === 1 ? z.enum(ids).optional() : z.enum(ids);
-    const gitlabReadSchema = z.strictObject({ request: z.union([
-      ...gitlabReadActionSchema.options.map(action => action.safeExtend({ instanceId })),
-      z.strictObject({ action: z.literal("list_instances") }),
-    ]) });
+    const ids = snapshot.instances.map(item => item.instanceId) as [string, ...string[]];
+    const gitlabReadSchema = createGitLabReadModelInputSchema(ids);
+    const gitlabWriteSchema = createGitLabWriteModelInputSchema(ids);
+    const hasAllowedInstance = (candidate: unknown) =>
+      candidate === undefined ? ids.length === 1 : typeof candidate === "string" && ids.includes(candidate);
     const currentGitlab = () => {
       const current = connectors.listGitlabForTools(actor);
       if ((connectors.turnVersion?.(actor, ["gitlab"]) ?? current.revision) !== version || current.instances.length !== ids.length ||
           current.instances.some(item => !ids.includes(item.instanceId))) throw new BotError("connector/conflict");
       return current;
     };
+    const instanceError = () => ({
+      error: true as const,
+      code: "protocol/args-invalid" as const,
+      message: ids.length > 1
+        ? "Invalid GitLab parameters: instanceId is required and must match a connected GitLab instance."
+        : "Invalid GitLab parameters: instanceId does not match the connected GitLab instance.",
+    });
     result.bot_gitlab_read = createTool({
       id: "bot_gitlab_read",
-      description: "Read the connected GitLab projects, repository files and commits, issues, merge requests, pipelines and jobs. Use list_instances to discover selectable GitLab instance IDs.",
+      description:
+        "Read GitLab instances, projects, files, branches, commits, issues, MRs, pipelines, jobs. " +
+        "Params by action: list_instances(); search(scope,query,projectId?); list_projects(query?); get_project(projectId); " +
+        "get_file(projectId,path,ref?); list_tree(projectId,path?,ref?); list_branches(projectId,query?); get_branch(projectId,branch); " +
+        "list_commits(projectId,ref?,path?); get_commit(projectId,ref); list_issues(projectId,query?,state?); get_issue(projectId,iid); " +
+        "list_merge_requests(projectId,query?,state?); get_merge_request(projectId,iid); list_pipelines(projectId,ref?); " +
+        "get_pipeline(projectId,pipelineId); list_jobs(projectId,pipelineId?); get_job(projectId,jobId). Pass instanceId when multiple instances exist.",
       inputSchema: gitlabReadSchema,
       requireApproval: false,
-      execute: async ({ request }) => {
+      execute: async args => {
         const current = currentGitlab();
-        if (request.action === "list_instances") return { instances: current.instances };
-        const result = await connectors.useGitlab(actor, request, signal);
+        const request = args?.request;
+        if (!request || typeof request !== "object") {
+          return { error: true as const, code: "protocol/args-invalid" as const, message: "Invalid GitLab parameters: request object is required." };
+        }
+        if (request.action === "list_instances") {
+          const parsedList = listInstancesSchema.safeParse(request);
+          if (!parsedList.success) {
+            return { error: true as const, code: "protocol/args-invalid" as const, message: formatGitLabValidationError(parsedList.error, "list_instances") };
+          }
+          return { instances: current.instances };
+        }
+        if (!hasAllowedInstance(request.instanceId)) return instanceError();
+        const parsed = gitlabReadActionSchema.safeParse(request);
+        if (!parsed.success) {
+          return { error: true as const, code: "protocol/args-invalid" as const, message: formatGitLabValidationError(parsed.error, request.action) };
+        }
+        const result = await connectors.useGitlab(actor, parsed.data, signal);
         currentGitlab();
         return result;
       },
@@ -64,13 +99,29 @@ export function createAppConnectorTools(options: {
     if (!unattended && (!gate || gate.write("gitlab")) && options.consumeApproval) {
       result.bot_gitlab_write = createTool({
         id: "bot_gitlab_write",
-        description: "Create, comment on, or update labels and status for GitLab issues and merge requests. Requires explicit confirmation. Provide instanceId if multiple instances are connected.",
-        inputSchema: z.strictObject({ request: z.union(gitlabWriteActionSchema.options.map(action => action.safeExtend({ instanceId }))) }),
+        description:
+          "Write to GitLab (requires user confirmation; slash quick actions forbidden). " +
+          "All actions require projectId (numeric ID or namespace/project) and instanceId if multiple instances exist: " +
+          "create_issue(title,description?); comment_issue(iid,body); update_issue(iid,labels?/state?); " +
+          "create_merge_request(title,sourceBranch,targetBranch,description?); comment_merge_request(iid,body); update_merge_request(iid,labels?/state?).",
+        inputSchema: gitlabWriteSchema,
         requireApproval: true,
-        beforeApproval: async ({ request }) => {
+        beforeApproval: async args => {
           try {
+            const request = args?.request;
+            if (!request || typeof request !== "object") {
+              return { proceed: false, output: { error: true, code: "protocol/args-invalid", message: "Invalid GitLab parameters: request object is required." } };
+            }
+            if (!hasAllowedInstance(request.instanceId)) return { proceed: false, output: instanceError() };
+            const parsed = gitlabWriteActionSchema.safeParse(request);
+            if (!parsed.success) {
+              return {
+                proceed: false,
+                output: { error: true, code: "protocol/args-invalid", message: formatGitLabValidationError(parsed.error, request.action) },
+              };
+            }
             const current = currentGitlab();
-            const target = request.instanceId ? current.instances.find(item => item.instanceId === request.instanceId)
+            const target = parsed.data.instanceId ? current.instances.find(item => item.instanceId === parsed.data.instanceId)
               : current.instances.length === 1 ? current.instances[0] : undefined;
             if (target) return;
           } catch { /* The connector is no longer available. */ }
@@ -78,8 +129,17 @@ export function createAppConnectorTools(options: {
         },
         execute: async (args, context) => {
           const current = currentGitlab();
+          const request = args?.request;
+          if (!request || typeof request !== "object") {
+            return { error: true as const, code: "protocol/args-invalid" as const, message: "Invalid GitLab parameters: request object is required." };
+          }
+          if (!hasAllowedInstance(request.instanceId)) return instanceError();
+          const parsed = gitlabWriteActionSchema.safeParse(request);
+          if (!parsed.success) {
+            return { error: true as const, code: "protocol/args-invalid" as const, message: formatGitLabValidationError(parsed.error, request.action) };
+          }
           options.consumeApproval!("bot_gitlab_write", context?.agent?.toolCallId, args);
-          const result = await connectors.useGitlab(actor, args.request, signal, { revision: current.revision });
+          const result = await connectors.useGitlab(actor, parsed.data, signal, { revision: current.revision });
           currentGitlab();
           return result;
         },

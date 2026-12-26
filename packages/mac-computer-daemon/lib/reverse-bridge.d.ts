@@ -28,6 +28,7 @@ export interface ReverseBridgeOptions {
     readonly postActionCaptureDelayMs?: number;
 }
 export declare class ReverseBridgeClient {
+    private static readonly MOUSE_CAPTURE_QUALITY;
     private readonly browser?;
     private readonly browserCalls;
     private readonly url;
@@ -80,6 +81,7 @@ export declare class ReverseBridgeClient {
     private safeReleaseModifiers;
     private performBotObserveLocked;
     private performBotObserve;
+    private captureFrameHashQuietly;
     private performBotMouse;
     private performBotKeyboard;
     private performBotApp;

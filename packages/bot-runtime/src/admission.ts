@@ -27,6 +27,9 @@ import {
   BOT_CAP_OBSIDIAN_CONNECTION,
   BOT_CAP_ROUTE_OPTIONS,
   BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH,
+  BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_CAP_REPLY_ACTIONS,
+  BOT_CAP_DISPATCH_CONFIG,
+  BOT_CAP_DISPATCH_RECEIPTS,
   BOT_CAP_MODEL_OPTIONS,
   BOT_CAP_REASONING,
   BOT_CAP_RECENT_HISTORY,
@@ -37,6 +40,7 @@ import {
   BOT_CAP_MANAGED_SKILLS_DISPATCH,
   BOT_CAP_THREADS,
   BOT_CAP_THREAD_SUGGEST,
+  isBotCoordTopicId,
   BOT_CAP_TURN_SOURCES,
   BOT_CAP_TURN_STATUS,
   BOT_CHAT_ATTACHMENT_MIME_TYPES,
@@ -108,6 +112,7 @@ import {
   dshTaskQueueEnabled,
   dshTaskWritesEnabled,
   getEffectiveBotDefinition,
+  privateChatAccountEnabled,
   resolveBotMemoryConfig,
   resolveBotThreadsConfig,
   resolveEffectiveQuotas,
@@ -372,7 +377,16 @@ export class BotAdmissionController {
     return this.#config.dshDispatch?.enabled === true && this.#config.dshDispatch.executionTargets === true;
   }
 
-  /** True only when node config explicitly opts into `dshDispatch.personalQueue` (for Bridges with `personalBot` enabled). */
+  privateChatEnabled(accountId: string, cap: typeof BOT_CAP_PRIVATE_RECORDS | typeof BOT_CAP_PRIVATE_APPROVAL | typeof BOT_CAP_REPLY_ACTIONS | typeof BOT_CAP_DISPATCH_CONFIG): boolean {
+    const chat = this.#config.privateChat;
+    return chat?.records === true && privateChatAccountEnabled(chat, accountId)
+      && (cap === BOT_CAP_PRIVATE_RECORDS
+        || (cap === BOT_CAP_REPLY_ACTIONS ? chat.replyActions === true
+          : cap === BOT_CAP_DISPATCH_CONFIG ? chat.dispatchConfig === true && chat.approval === true && this.#config.dshDispatch?.enabled === true
+          : chat.approval === true));
+  }
+
+  /** Requires DSH dispatch and an enabled personal queue. Host authorization is checked separately. */
   personalQueueEnabled(): boolean {
     return this.#config.dshDispatch?.enabled === true && this.#config.dshDispatch.personalQueue === true;
   }
@@ -873,10 +887,71 @@ export class BotAdmissionController {
     return this.checkAccountBotAccess(botId, accountId, "schedules");
   }
 
-  // Only a sealed observe/send can outlive the phone connection. Keep the original login deadline,
+  /**
+   * Group-level push authorization check (personal owner vs. signed shared-group membership).
+   * Fails closed on expired/untrusted policy, disabled node/account, or dissolved/stale group.
+   */
+  checkGroupPushAccess(
+    groupId: string,
+    groupKind: "personal" | "shared",
+    ownerAccountId?: string,
+  ):
+    | { readonly allowed: true; readonly policy: BotNodePolicySnapshot; readonly ownerAccountId: string }
+    | { readonly allowed: false; readonly reason: string } {
+    const fresh = this.loadFreshPolicy();
+    if (!fresh.ok) {
+      return { allowed: false, reason: fresh.reason };
+    }
+    const policy = fresh.policy;
+    if (policy.nodeStatus !== "enabled" || policy.nodeApproval !== "approved") {
+      return { allowed: false, reason: "node_disabled" };
+    }
+    const localGroup = this.#ledger.groups.getGroup(groupId);
+    if (localGroup && localGroup.status !== "active") {
+      return { allowed: false, reason: "group_inactive" };
+    }
+    if (groupKind === "shared") {
+      if (localGroup && localGroup.visibilityMode !== "multi_account") {
+        return { allowed: false, reason: "group_kind_mismatch" };
+      }
+      const shared = policy.sharedGroups?.find(g => g.groupId === groupId);
+      if (!shared || shared.members.length === 0) {
+        return { allowed: false, reason: "shared_group_missing" };
+      }
+      const localEpoch = this.#ledger.groups.getSharedGroupEpoch(groupId);
+      if (localEpoch !== null && localEpoch !== shared.groupEpoch) {
+        return { allowed: false, reason: "shared_group_epoch_mismatch" };
+      }
+      const ownerPolicy = this.getAccountPolicy(policy, shared.ownerAccountId);
+      if (!ownerPolicy || ownerPolicy.status !== "enabled") {
+        return { allowed: false, reason: "owner_policy_disabled" };
+      }
+      return { allowed: true, policy, ownerAccountId: shared.ownerAccountId };
+    }
+    if (localGroup && localGroup.visibilityMode !== "single_account") {
+      return { allowed: false, reason: "group_kind_mismatch" };
+    }
+    const resolvedOwner = ownerAccountId ?? localGroup?.ownerAccountId;
+    if (!resolvedOwner || (localGroup && localGroup.ownerAccountId !== resolvedOwner)) {
+      return { allowed: false, reason: "group_owner_mismatch" };
+    }
+    const ownerPolicy = this.getAccountPolicy(policy, resolvedOwner);
+    if (!ownerPolicy || ownerPolicy.status !== "enabled") {
+      return { allowed: false, reason: "account_policy_disabled" };
+    }
+    const accountDisabled = policy.subjectEpochs.some(
+      se => se.accountId === resolvedOwner && se.accountStatus !== "active",
+    );
+    if (accountDisabled) {
+      return { allowed: false, reason: "account_disabled" };
+    }
+    return { allowed: true, policy, ownerAccountId: resolvedOwner };
+  }
+
+  // Only sealed queue operations can outlive the phone connection. Keep the original login deadline,
   // device, policy, owner, definition and revocation checks, without issuing or modifying a lease.
   checkPersonalQueueAccess(session: BotSessionActor): BotRuntimeFenceResult {
-    if (!isPersonalQueueActor(session) || session.groupScope || !session.context.personal
+    if (!this.personalQueueEnabled() || !isPersonalQueueActor(session) || session.groupScope || !session.context.personal
       || !session.context.negotiatedCaps.includes(BOT_CAP_PERSONAL)
       || this.getBotConfig(session.botId)?.ownerAccountId !== session.accountId
       || !Number.isSafeInteger(session.loginAbsoluteExpiresAt)) {
@@ -1182,12 +1257,17 @@ export class BotAdmissionController {
     if (!checked.ok || checked.kind !== "personal") return null;
     const scope = this.buildActorScope(identity, checked.localBot, checked.botPolicy, checked.accountPolicy);
     if (!scope.allowedModels.length) return null;
+    // The personal socket can also host a group speaker. Its private approvals never travel with that speaker.
+    const { privateRecords, privateApproval, replyActions, dispatchConfig, ...groupContext } = anchor.context;
     return {
       nodeId: anchor.nodeId, botId, accountId: anchor.accountId, registrationId: anchor.registrationId, deviceId: anchor.deviceId,
       loginSessionId: anchor.loginSessionId, deviceKeyFingerprint: anchor.deviceKeyFingerprint, leaseId: anchor.leaseId,
       bindingId: anchor.bindingId, authEpoch: subject.authEpoch, leaseExpiresAt: anchor.leaseExpiresAt,
       loginAbsoluteExpiresAt: anchor.loginAbsoluteExpiresAt, scope,
-      context: { ...anchor.context, botId, threadId: scope.threadId, authEpoch: subject.authEpoch,
+      context: { ...groupContext, botId, threadId: scope.threadId, authEpoch: subject.authEpoch,
+        negotiatedCaps: groupContext.negotiatedCaps.filter(cap => cap !== BOT_CAP_PRIVATE_RECORDS && cap !== BOT_CAP_PRIVATE_APPROVAL
+          && cap !== BOT_CAP_PRIVATE_LEGACY_LIVE && cap !== BOT_CAP_REPLY_ACTIONS && cap !== BOT_CAP_DISPATCH_CONFIG
+          && cap !== BOT_CAP_DISPATCH_RECEIPTS),
         capabilityPacks: scope.capabilityPacks, modelCatalog: scope.allowedModels, selectedModel: scope.defaultModel ?? null,
         activeTurn: null, pendingConfirmations: [] },
     };
@@ -1646,6 +1726,16 @@ export class BotNodeHandshakeSession {
       && admission.accountPolicy.spaces !== undefined;
     const negotiatedCaps = this.#offeredCaps.filter(cap => {
       if (admission.kind === "shared") return cap === BOT_CAP_CORE || cap === BOT_CAP_GROUPS || cap === BOT_CAP_MULTI_USER_GROUPS;
+      if (cap === BOT_CAP_PRIVATE_RECORDS || cap === BOT_CAP_PRIVATE_APPROVAL || cap === BOT_CAP_PRIVATE_LEGACY_LIVE || cap === BOT_CAP_REPLY_ACTIONS || cap === BOT_CAP_DISPATCH_CONFIG || cap === BOT_CAP_DISPATCH_RECEIPTS) {
+        return !lease.groupScope && lease.botId !== BOT_SHARED_GROUP_ANCHOR && !scope.threadId.startsWith("group:")
+          && (cap !== BOT_CAP_REPLY_ACTIONS || !isBotCoordTopicId(scope.threadId))
+          && ((cap !== BOT_CAP_DISPATCH_CONFIG && cap !== BOT_CAP_DISPATCH_RECEIPTS) || (!isBotCoordTopicId(scope.threadId) && scope.permissions.dshDispatch === true
+            && this.#offeredCaps.includes(BOT_CAP_PRIVATE_APPROVAL) && this.#offeredCaps.includes(BOT_CAP_DSH_DISPATCH)))
+          && (cap !== BOT_CAP_DISPATCH_RECEIPTS || this.#offeredCaps.includes(BOT_CAP_DISPATCH_CONFIG))
+          && this.#offeredCaps.includes(BOT_CAP_THREADS) && this.#offeredCaps.includes(BOT_CAP_PRIVATE_RECORDS)
+          && (cap !== BOT_CAP_PRIVATE_LEGACY_LIVE || this.#offeredCaps.includes(BOT_CAP_PRIVATE_APPROVAL))
+          && this.#controller.privateChatEnabled(lease.accountId, cap === BOT_CAP_PRIVATE_LEGACY_LIVE ? BOT_CAP_PRIVATE_APPROVAL : cap === BOT_CAP_DISPATCH_RECEIPTS ? BOT_CAP_DISPATCH_CONFIG : cap);
+      }
       if (cap === BOT_CAP_SPACES) return spacesOffered;
       if (cap === BOT_CAP_KNOWLEDGE) return spacesOffered && this.#controller.knowledgeEnabled() && scope.permissions.connectors;
       if (cap === BOT_CAP_MULTI_USER_GROUPS) return false;
@@ -1771,6 +1861,10 @@ export class BotNodeHandshakeSession {
       ...(negotiatedCaps.includes(BOT_CAP_SPACES) && negotiatedCaps.includes(BOT_CAP_KNOWLEDGE) ? { knowledge: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_COMPUTER) && computerContext ? { computer: computerContext } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_TURN_STATUS) ? { turnStatus: true as const } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_PRIVATE_RECORDS) ? { privateRecords: true as const } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_PRIVATE_APPROVAL) ? { privateApproval: true as const } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_REPLY_ACTIONS) ? { replyActions: true as const } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_DISPATCH_CONFIG) ? { dispatchConfig: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_RECENT_HISTORY) ? { recentHistory: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_TURN_SOURCES) ? { turnSources: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_MEMORY)

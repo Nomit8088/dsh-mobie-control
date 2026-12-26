@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "reac
 import { FlatList, Share, StyleSheet, Text, View } from "react-native";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { OFFLINE_OUTBOX_LIMITS } from "../store/platform-outbox.ts";
-import type { OfflinePlatformHistory } from "../store/platform-recent.ts";
+import type { OfflinePlatformHistory, OfflinePlatformTruncationReason } from "../store/platform-recent.ts";
 import type { PlatformScope } from "../store/platform-scope.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
 import { SessionAvatar } from "../ui/brand/SessionAvatar.tsx";
@@ -27,6 +27,13 @@ export type SessionRecoveryStatus = "connecting" | "refreshing" | "offline" | "p
 const noOutboxSub = () => () => {};
 const EMPTY_OUTBOX_SNAPSHOT = { revision: 0, totalItems: 0 } as const;
 const emptyOutboxSnap = () => EMPTY_OUTBOX_SNAPSHOT;
+
+function offlineTruncationLabel(truncated?: boolean, truncatedBy?: OfflinePlatformTruncationReason): string | undefined {
+  if (!truncated) return undefined;
+  if (truncatedBy === "cache") return "本机缓存容量有限，已保存部分 · 连接后可查看完整正文";
+  if (truncatedBy === "source") return "源消息过长 · 已截断，请在电脑端查看全文";
+  return "内容已截断 · 连接后可核对完整正文";
+}
 
 export function PlatformCachedChatScreen({
   sessionId,
@@ -132,6 +139,7 @@ export function PlatformCachedChatScreen({
           text: message.text,
           time: message.time ?? 0,
           ...(message.truncated && { truncated: true }),
+          truncationLabel: offlineTruncationLabel(message.truncated, message.truncatedBy),
         }))
         .reverse(),
     [history],
@@ -198,9 +206,10 @@ export function PlatformCachedChatScreen({
               }}
               ListEmptyComponent={<Hint>本机没有可显示的消息</Hint>}
               ListFooterComponent={
-                history.partial ? <Hint style={{ textAlign: "center" }}>这里显示最近缓存的文字消息，连接后可读取完整历史</Hint> : undefined
+                history.partial ? <Hint style={{ textAlign: "center" }}>这里显示最近缓存的文字消息（最多 60 条，单条约 32KB），连接后可读取完整历史</Hint> : undefined
               }
               renderItem={({ item, index }) => <ChatMessageRow item={item} linksEnabled={false} onCopyText={copyText}
+                truncationLabel={item.truncationLabel}
                 runEdges={messageRunEdges(runRoles, index, true)} />}
             />
           ) : (

@@ -2,6 +2,7 @@ import { CAP_WORKSPACE_LIST, type PendingItem, type QuestionItem } from "@dsh-mo
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { ActivityIndicator, AppState, FlatList, Keyboard, Pressable, RefreshControl, StyleSheet, Text, TextInput, View } from "react-native";
 import { visiblePlatformSessions, type PlatformBusinessSession, type PlatformBusinessStore } from "../../store/platform-business.ts";
+import { hostTargetKey, type MutedTargetRule, type UnreadEntry } from "../../store/notification-prefs.ts";
 import { useAppStore } from "../../store/AppStoreProvider.tsx";
 import type { NewSessionDraftTarget } from "../../chat/new-session-draft.ts";
 import { useScreenInsets } from "../hooks/useScreenInsets.ts";
@@ -29,14 +30,16 @@ import {
 } from "./session-organization.ts";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
-export function PlatformBusinessPanel({ business, visible, computerTitle, renderHeader, renderTopSection, renderCachedSessions, readPreferredWorkspace,
-  onWorkspaceChange, onNewSession, onToast, searchBridge, onSearchAvailable }: {
+export function PlatformBusinessPanel({ business, visible, computerTitle, renderHeader, renderTopSection, renderCachedSessions,
+  unread, mutedTargets, readPreferredWorkspace, onWorkspaceChange, onNewSession, onToast, searchBridge, onSearchAvailable }: {
   business: PlatformBusinessStore;
   visible: boolean;
   computerTitle?: string | undefined;
   renderHeader: (onSearch?: () => void) => ReactNode;
   renderTopSection?: (() => ReactNode) | undefined;
   renderCachedSessions?: ((status: ReactNode) => ReactNode) | undefined;
+  unread?: Readonly<Record<string, UnreadEntry>> | undefined;
+  mutedTargets?: Readonly<Record<string, MutedTargetRule>> | undefined;
   readPreferredWorkspace: () => string | null;
   onWorkspaceChange: (id: string | null) => void;
   onNewSession: (target: NewSessionDraftTarget) => void;
@@ -349,6 +352,12 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
     const showWorkspace = options?.showWorkspaceBadge ?? (state.workspaceId === null || search);
     const workspaceLabel = showWorkspace && row.workspaceId ? workspaceById.get(row.workspaceId)?.title : undefined;
     const pendingLabels = pendingLabelsBySession.get(row.sessionId);
+    const pendingCount = state.pending.filter(item => item.sessionId === row.sessionId).length;
+    const hostKey = state.active ? hostTargetKey(state.active.hostId) : null;
+    const hostUnread = hostKey ? unread?.[hostKey] : undefined;
+    const hostMuted = hostKey ? mutedTargets?.[hostKey]?.muted === true : false;
+    const hasRecentUnread = state.recentTurns.some(t => t.sessionId === row.sessionId && t.at > (hostUnread?.lastReadAt ?? 0));
+    const showSessionUnread = Boolean(hostUnread && hostUnread.count > 0 && (pendingCount > 0 || hasRecentUnread));
     const recentLabel = recentLabels.get(row.sessionId);
     const recentTone = recentTones.get(row.sessionId) ?? "muted";
     const timeLabel = formatRelativeTime(row.updatedAt, recentClock);
@@ -366,6 +375,18 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
       disabled={busy || !canOpen || drag.activeId !== null} manageDisabled={busy || drag.activeId !== null} onManage={() => manage(row)}
       onPress={() => openSession(() => business.openHistory(row.sessionId), "暂时无法打开会话")}>
       {pendingLabels && [...pendingLabels].map(label => <Badge key={label} label={label} tone={label === "待审批" ? "warn" : "idle"} />)}
+      {showSessionUnread && (pendingCount > 0 ? (
+        <View style={{
+          minWidth: 18, height: 18, borderRadius: 9, paddingHorizontal: 5, alignItems: "center", justifyContent: "center",
+          ...(hostMuted ? { backgroundColor: colors.bgPill, borderWidth: 1, borderColor: colors.borderStrong } : { backgroundColor: colors.danger }),
+        }}>
+          <Text style={text(fonts.micro, { color: hostMuted ? colors.textTertiary : colors.invert, weight: "700" })}>
+            {pendingCount > 99 ? "99+" : String(pendingCount)}
+          </Text>
+        </View>
+      ) : (
+        <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: hostMuted ? colors.textTertiary : colors.danger }} />
+      ))}
       {row.running && <Badge label="运行中" tone="running" />}
       {recentLabel && <Badge label={recentLabel} tone={recentTone} />}
       {row.pinned && <HomePinnedBadge />}
@@ -481,7 +502,7 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
     {groupedMode ? (
       <FlatList<WorkspaceTreeItem<PlatformBusinessSession>>
         data={treeItems}
-        extraData={[pendingLabelsBySession, recentClock, recentLabels, state.archivedFilter, state.pending, busy, canOpen, groupOverrides]}
+        extraData={[pendingLabelsBySession, recentClock, recentLabels, state.archivedFilter, state.pending, busy, canOpen, groupOverrides, unread, mutedTargets]}
         keyExtractor={(item) => item.key}
         style={{ flex: 1 }}
         keyboardShouldPersistTaps="handled"
@@ -525,7 +546,7 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
         onLayout={event => drag.onViewport(event.nativeEvent.layout.height)}
         onScroll={event => drag.onScroll(event.nativeEvent.contentOffset.y)}
         scrollEventThrottle={16}
-        extraData={[pendingLabelsBySession, recentClock, recentLabels, state.archivedFilter, state.pending, busy, canReorder, canOpen]}
+        extraData={[pendingLabelsBySession, recentClock, recentLabels, state.archivedFilter, state.pending, busy, canReorder, canOpen, unread, mutedTargets]}
         keyExtractor={(row) => row.sessionId}
         style={{ flex: 1 }}
         keyboardShouldPersistTaps="handled"

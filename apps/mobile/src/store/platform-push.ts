@@ -1,15 +1,22 @@
 import {
   BOT_CAP_DSH_DISPATCH,
   BOT_CAP_TASK_PUSH,
+  BOT_GROUP_PUSH_KINDS,
+  BOT_PUSH_KINDS,
+  isBotGroupPushDeliveryId,
+  isBotPushBotResolveResponse,
+  isBotPushGroupResolveResponse,
   isBotTaskPushKind,
   type BotContextV1,
+  type BotGroupPushKind,
+  type BotPushBotResolveResponse,
+  type BotPushGroupResolveResponse,
   type BotTaskPushKind,
   type BotCoordEvent,
   makeBotPushEventId,
   PUSH_CAPABILITY,
   isBotPushDeliveryId,
   type BotPushKind,
-  type BotPushResolveResponse,
   type PushKind,
   type PushResolveResponse,
   type PushStatusResponse,
@@ -17,7 +24,12 @@ import {
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
-import type { NativePlatformPush, NativePushScope, NativePushState } from "../../modules/dsh-mobile-native/push.ts";
+import type {
+  NativePlatformPush,
+  NativePushForegroundEvent,
+  NativePushScope,
+  NativePushState,
+} from "../../modules/dsh-mobile-native/push.ts";
 import type { PlatformHostPreferences, PlatformReminderKind } from "./platform-host-preferences.ts";
 
 const providerKinds: Record<PlatformReminderKind, PushKind> = {
@@ -30,6 +42,7 @@ export interface PlatformPushSnapshot {
   readonly notifications?: NativePushState["notificationStatus"];
   readonly milestoneStatus?: NativePushState["notificationStatus"];
   readonly botPreferences?: NativePushState["botPreferences"];
+  readonly groupPreferences?: NativePushState["groupPreferences"];
   readonly taskPush?: boolean;
   readonly hosts: ReadonlyMap<string, "unsupported" | "syncing" | "active">;
 }
@@ -46,7 +59,10 @@ interface Options {
   readonly account: Pick<
     PlatformAccountClient,
     "getPushCapabilities" | "getHostPushStatus" | "updatePushChannel" | "updatePushPreferences" | "resolvePushDelivery"
-  > & Partial<Pick<PlatformAccountClient, "getBotPushStatus" | "setBotPushPreferences" | "resolveBotPush">>;
+  > & Partial<Pick<
+    PlatformAccountClient,
+    "getBotPushStatus" | "setBotPushPreferences" | "resolveBotPush" | "getBotGroupPushStatus" | "setBotGroupPushPreferences"
+  >>;
   admission(): Admission | null;
   botContext?(): BotContextV1 | null;
 }
@@ -102,12 +118,18 @@ export class PlatformPush {
   private synchronizedCursor = 0;
   private statusCursor = 0;
   private botStatusCursor = 0;
+  private groupStatusCursor = 0;
+  private lastDisplayDigest = "";
   private readonly hostStatus = new Map<string, { status: PushStatusResponse; expiresAt: number }>();
   private openFailure?: () => void;
   private openListener?: (target: PushResolveResponse, isCurrent: () => boolean) => void;
   private botOpenFailure?: () => void;
   private canOpenBot?: () => boolean;
-  private botOpenListener?: (target: BotPushResolveResponse, isCurrent: () => boolean) => void;
+  private botOpenListener?: (target: BotPushBotResolveResponse, isCurrent: () => boolean) => void;
+  private groupOpenFailure?: () => void;
+  private canOpenGroup?: () => boolean;
+  private groupOpenListener?: (target: BotPushGroupResolveResponse, isCurrent: () => boolean) => void;
+  private foregroundEventListener?: (event: NativePushForegroundEvent) => void;
   private readonly opened = new Set<string>();
   private readonly readEvents = new Set<string>();
 
@@ -115,6 +137,9 @@ export class PlatformPush {
     this.options = options;
     options.native.addListener("onPushStateChanged", () => this.schedule());
     options.native.addListener("onPushOpen", () => this.schedule());
+    options.native.addListener("onPushForegroundEvent", (event) => {
+      if (event) this.foregroundEventListener?.(event);
+    });
   }
 
   readonly getSnapshot = () => this.snapshot;
@@ -134,7 +159,7 @@ export class PlatformPush {
     };
   };
 
-  readonly observeBotOpens = (listener: (target: BotPushResolveResponse, isCurrent: () => boolean) => void, onFailure: () => void, canOpen?: () => boolean) => {
+  readonly observeBotOpens = (listener: (target: BotPushBotResolveResponse, isCurrent: () => boolean) => void, onFailure: () => void, canOpen?: () => boolean) => {
     this.botOpenListener = listener;
     this.canOpenBot = canOpen;
     this.botOpenFailure = onFailure;
@@ -147,9 +172,34 @@ export class PlatformPush {
     };
   };
 
+  readonly observeGroupOpens = (
+    listener: (target: BotPushGroupResolveResponse, isCurrent: () => boolean) => void,
+    onFailure: () => void,
+    canOpen?: () => boolean,
+  ) => {
+    this.groupOpenListener = listener;
+    this.canOpenGroup = canOpen;
+    this.groupOpenFailure = onFailure;
+    this.schedule();
+    return () => {
+      if (this.groupOpenListener !== listener) return;
+      this.groupOpenListener = undefined;
+      this.canOpenGroup = undefined;
+      this.groupOpenFailure = undefined;
+    };
+  };
+
+  readonly observeForegroundEvents = (listener: (event: NativePushForegroundEvent) => void) => {
+    this.foregroundEventListener = listener;
+    return () => {
+      if (this.foregroundEventListener === listener) this.foregroundEventListener = undefined;
+    };
+  };
+
   setForeground(foreground: boolean): void {
     if (this.foreground === foreground) return;
     this.foreground = foreground;
+    try { this.options.native.setAppForeground?.(foreground); } catch { /* legacy APK */ }
     if (!foreground) {
       this.work?.abort();
       clearTimeout(this.retry);
@@ -166,12 +216,29 @@ export class PlatformPush {
     this.appliedScope = null;
     this.features = null;
     this.retiredChannel = null;
+    this.lastDisplayDigest = "";
     this.hostStatus.clear();
     this.tokenRequestedAt = 0;
     this.opened.clear();
     this.readEvents.clear();
     this.publish({ status: "checking", hosts: emptyHosts });
     return cleared;
+  }
+
+  syncDisplayPreferences(privacyMode: "hidden" | "source", targetLabels: Record<string, string>): boolean {
+    const scopeKey = this.options.admission()?.scope.scopeKey;
+    if (!scopeKey || scopeKey !== this.appliedScope || !this.options.native.setDisplayPreferences) return false;
+    const digest = JSON.stringify([scopeKey, privacyMode, Object.entries(targetLabels).sort(([a], [b]) => a.localeCompare(b))]);
+    if (digest === this.lastDisplayDigest) return true;
+    const ok = this.options.native.setDisplayPreferences(scopeKey, privacyMode, targetLabels);
+    if (ok) this.lastDisplayDigest = digest;
+    return ok;
+  }
+
+  claimOnlineEvent(targetKey: string, eventId: string): boolean {
+    const scopeKey = this.options.admission()?.scope.scopeKey;
+    if (!scopeKey || scopeKey !== this.appliedScope || !this.options.native.claimOnlineEvent) return true;
+    return this.options.native.claimOnlineEvent(scopeKey, targetKey, eventId);
   }
 
   retireEvent(hostId: string, eventId: string): void {
@@ -228,11 +295,98 @@ export class PlatformPush {
     return supportsTaskPush(context) ? context : null;
   }
 
-  canReadBotOpen(target: BotPushResolveResponse, context: BotContextV1): boolean {
+  canReadBotOpen(target: BotPushBotResolveResponse, context: BotContextV1): boolean {
     const scope = this.options.admission()?.scope;
     return !!scope && this.appliedScope === scope.scopeKey && target.expiresAt > Date.now()
       && this.botContext(target.nodeId, target.botId, scope) === context
       && (!isBotTaskPushKind(target.kind) || supportsTaskPush(context));
+  }
+
+  retireGroupEvent(nodeId: string, groupId: string, shared: boolean, eventId: string): void {
+    const scopeKey = this.options.admission()?.scope.scopeKey;
+    if (scopeKey && scopeKey === this.appliedScope) {
+      this.options.native.retireGroupEvent?.(scopeKey, nodeId, groupId, shared, eventId);
+    }
+  }
+
+  async revokeGroup(nodeId: string, groupId: string, shared: boolean): Promise<void> {
+    const scopeKey = this.options.admission()?.scope.scopeKey;
+    if (!scopeKey || scopeKey !== this.appliedScope) return;
+    const state = await this.options.native.getState();
+    if (state.scopeKey !== scopeKey || this.appliedScope !== scopeKey || this.options.admission()?.scope.scopeKey !== scopeKey) return;
+    const old = state.groupPreferences?.find(p => p.nodeId === nodeId && p.groupId === groupId && p.shared === shared);
+    if (old?.kinds.length && this.options.native.setGroupPreferenceIntent?.(scopeKey, nodeId, groupId, shared, Math.max(old.revision + 1, Date.now()), [])) {
+      this.schedule();
+    }
+  }
+
+  async syncGroupPreferences(
+    nodeId: string,
+    groupId: string,
+    shared: boolean,
+    kinds: readonly BotGroupPushKind[],
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const admission = this.options.admission();
+    if (
+      !admission
+      || !this.options.account.setBotGroupPushPreferences
+      || !this.options.native.setGroupPreferenceIntent
+      || !this.options.native.applyGroupPreference
+      || this.appliedScope !== admission.scope.scopeKey
+      || kinds.some(kind => !(BOT_GROUP_PUSH_KINDS as readonly string[]).includes(kind))
+      || (shared && kinds.includes("bot/group-confirm-request"))
+      || new Set(kinds).size !== kinds.length
+    ) {
+      return false;
+    }
+    const { scopeKey } = admission.scope;
+    const state = await this.options.native.getState();
+    if (signal?.aborted || state.scopeKey !== scopeKey || this.appliedScope !== scopeKey
+      || this.options.admission()?.scope.scopeKey !== scopeKey) {
+      return false;
+    }
+    const previous = state.groupPreferences?.find(p => p.nodeId === nodeId && p.groupId === groupId && p.shared === shared);
+    const revision = Math.max((previous?.revision ?? 0) + 1, Date.now());
+    if (!this.options.native.setGroupPreferenceIntent(scopeKey, nodeId, groupId, shared, revision, [...kinds])) {
+      return false;
+    }
+    if (!state.activeChannelGeneration) {
+      this.publish(
+        { ...this.snapshot, status: "syncing" },
+        {
+          ...state,
+          groupPreferences: [
+            ...(state.groupPreferences ?? []).filter(p => p.nodeId !== nodeId || p.groupId !== groupId || p.shared !== shared),
+            { nodeId, groupId, shared, revision, kinds: [...kinds], synced: false },
+          ],
+        },
+      );
+      this.schedule();
+      return true;
+    }
+    return this.applyGroup(admission.scope, state.activeChannelGeneration, { nodeId, groupId, shared, revision, kinds: [...kinds] }, signal);
+  }
+
+  private async applyGroup(
+    scope: NativePushScope,
+    channelGeneration: number,
+    preference: { nodeId: string; groupId: string; shared: boolean; revision: number; kinds: readonly BotGroupPushKind[] },
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const { account, native } = this.options;
+    const { nodeId, groupId, shared, revision, kinds } = preference;
+    const { registrationId, scopeKey } = scope;
+    const current = () => !signal?.aborted && this.appliedScope === scopeKey && this.options.admission()?.scope.scopeKey === scopeKey;
+    if (!current() || !account.setBotGroupPushPreferences || !native.applyGroupPreference) return false;
+    const result = await account.setBotGroupPushPreferences(
+      { registrationId, channelGeneration, nodeId, groupId, shared, revision, kinds: [...kinds] },
+      signal,
+    );
+    if (!current() || !result.ok || result.value.revision !== revision
+      || !sameKinds(kinds, result.value.subscriptions.map(s => s.kind))
+      || new Set(result.value.subscriptions.map(s => s.subscriptionId)).size !== kinds.length) return false;
+    return native.applyGroupPreference(scopeKey, channelGeneration, nodeId, groupId, shared, revision, [...result.value.subscriptions]);
   }
 
   /** A full replacement must preserve the three pre-existing Bot preferences. */
@@ -266,7 +420,7 @@ export class PlatformPush {
     return true;
   }
 
-  /** Legacy kinds use the existing active FCM channel. Task kinds require a negotiated connection. */
+  /** Legacy kinds preserve existing task kinds and persist intent before channel bind when needed. */
   async syncBotPreferences(
     nodeId: string,
     botId: string,
@@ -274,17 +428,49 @@ export class PlatformPush {
     signal?: AbortSignal,
   ): Promise<boolean> {
     const admission = this.options.admission();
-    if (!admission || kinds.some(isBotTaskPushKind) || !this.options.account.setBotPushPreferences
-      || !this.options.native.applyBotPreference || this.appliedScope !== admission.scope.scopeKey) {
+    if (
+      !admission
+      || !this.options.account.setBotPushPreferences
+      || !this.options.native.setBotPreferenceIntent
+      || !this.options.native.applyBotPreference
+      || this.appliedScope !== admission.scope.scopeKey
+      || kinds.some(kind => !(BOT_PUSH_KINDS as readonly string[]).includes(kind) || isBotTaskPushKind(kind))
+      || new Set(kinds).size !== kinds.length
+    ) {
       return false;
     }
     const { scopeKey } = admission.scope;
     const state = await this.options.native.getState();
-    if (signal?.aborted || state.scopeKey !== scopeKey || !state.activeChannelGeneration) return false;
+    if (
+      signal?.aborted
+      || state.scopeKey !== scopeKey
+      || this.appliedScope !== scopeKey
+      || this.options.admission()?.scope.scopeKey !== scopeKey
+    ) {
+      return false;
+    }
     const previous = state.botPreferences?.find(pref => pref.nodeId === nodeId && pref.botId === botId);
+    const preservedTaskKinds = Array.from(new Set(previous?.kinds.filter(isBotTaskPushKind) ?? []));
+    const mergedKinds: BotPushKind[] = [...kinds, ...preservedTaskKinds];
     const revision = Math.max((previous?.revision ?? 0) + 1, Date.now());
-    if (previous?.kinds.some(isBotTaskPushKind) || !this.options.native.setBotPreferenceIntent?.(scopeKey, nodeId, botId, revision, [...kinds])) return false;
-    return this.applyBot(admission.scope, state.activeChannelGeneration, { nodeId, botId, revision, kinds }, signal);
+    if (!this.options.native.setBotPreferenceIntent(scopeKey, nodeId, botId, revision, mergedKinds)) {
+      return false;
+    }
+    if (!state.activeChannelGeneration || (preservedTaskKinds.length > 0 && !this.taskContext(nodeId, botId, admission.scope))) {
+      this.publish(
+        { ...this.snapshot, status: "syncing" },
+        {
+          ...state,
+          botPreferences: [
+            ...(state.botPreferences ?? []).filter(pref => pref.nodeId !== nodeId || pref.botId !== botId),
+            { nodeId, botId, revision, kinds: mergedKinds, synced: false },
+          ],
+        },
+      );
+      this.schedule();
+      return true;
+    }
+    return this.applyBot(admission.scope, state.activeChannelGeneration, { nodeId, botId, revision, kinds: mergedKinds }, signal);
   }
 
   private async applyBot(scope: NativePushScope, channelGeneration: number,
@@ -407,15 +593,20 @@ export class PlatformPush {
       return !this.features.enabled;
     }
     const botDemand = state.botPreferences?.filter(p => p.kinds.length > 0) ?? [];
+    const groupDemand = state.groupPreferences?.filter(p => p.kinds.length > 0) ?? [];
     const directory = this.options.admission()?.hosts;
     const hosts = directory ?? new Map<string, PlatformHostPreferences>();
     for (const hostId of this.hostStatus.keys()) if (!hosts.has(hostId)) this.hostStatus.delete(hostId);
     const desiredHosts = [...hosts].filter(([, preference]) => desiredKinds(preference).length > 0).map(([hostId]) => hostId);
-    if (!desiredHosts.length && !botDemand.length) {
+    if (!desiredHosts.length && !botDemand.length && !groupDemand.length) {
       if (!directory || [...hosts.values()].includes(undefined)) {
         if (state.activeChannelGeneration) {
           for (const preference of state.botPreferences ?? []) {
             if (!preference.synced) await this.applyBot(admission.scope, state.activeChannelGeneration, preference, signal);
+            if (!current()) return false;
+          }
+          for (const preference of state.groupPreferences ?? []) {
+            if (!preference.synced) await this.applyGroup(admission.scope, state.activeChannelGeneration, preference, signal);
             if (!current()) return false;
           }
         }
@@ -469,7 +660,7 @@ export class PlatformPush {
         }
       }
     }
-    if (!botDemand.length && checked.size === desiredHosts.length) {
+    if (!botDemand.length && !groupDemand.length && checked.size === desiredHosts.length) {
       this.publish({ status: "available", hosts: checked }, state);
       return true;
     }
@@ -479,6 +670,21 @@ export class PlatformPush {
       if (!current()) return false;
       if (!status.ok && status.status === 403) {
         await this.revokeBot(firstBot.nodeId, firstBot.botId);
+        return true;
+      }
+      if (status.ok && (status.value.channelGeneration === null || status.value.channelGeneration > state.activeChannelGeneration
+        || (status.value.channelGeneration === state.activeChannelGeneration && !status.value.channelActive))) {
+        if (status.value.channelState === "invalid-token" && status.value.channelGeneration === state.activeChannelGeneration && state.tokenVersion) await native.refreshToken(scopeKey, state.tokenVersion);
+        else native.retireChannel(scopeKey, state.activeChannelGeneration);
+        return true;
+      }
+    }
+    const firstGroup = groupDemand[this.groupStatusCursor++ % Math.max(1, groupDemand.length)];
+    if (firstGroup && state.activeChannelGeneration && account.getBotGroupPushStatus) {
+      const status = await account.getBotGroupPushStatus(registrationId, firstGroup.nodeId, firstGroup.groupId, firstGroup.shared, signal);
+      if (!current()) return false;
+      if (!status.ok && (status.status === 403 || status.status === 404)) {
+        await this.revokeGroup(firstGroup.nodeId, firstGroup.groupId, firstGroup.shared);
         return true;
       }
       if (status.ok && (status.value.channelGeneration === null || status.value.channelGeneration > state.activeChannelGeneration
@@ -511,7 +717,8 @@ export class PlatformPush {
         if (!result.ok && result.status === 409) {
           // Re-query before rotating, so an interrupted request can still recover its accepted generation.
           const remote = firstBot ? await account.getBotPushStatus?.(registrationId, firstBot.nodeId, firstBot.botId, signal)
-            : await account.getHostPushStatus(registrationId, desiredHosts[0]!, signal);
+            : firstGroup ? await account.getBotGroupPushStatus?.(registrationId, firstGroup.nodeId, firstGroup.groupId, firstGroup.shared, signal)
+              : await account.getHostPushStatus(registrationId, desiredHosts[0]!, signal);
           if (!current()) return false;
           if (remote?.ok && remote.value.channelState === "invalid-token") await native.refreshToken(scopeKey, tokenVersion);
           if (current()) native.retireChannel(scopeKey, channelGeneration);
@@ -528,6 +735,11 @@ export class PlatformPush {
       if (!current() || state.scopeKey !== scopeKey) return false;
       if (pref.synced || (pref.kinds.some(isBotTaskPushKind) && (!state.taskPush || !native.matchesBotOpen))) continue;
       await this.applyBot(admission.scope, channelGeneration, pref, signal);
+    }
+    for (const pref of state.groupPreferences ?? []) {
+      if (!current() || state.scopeKey !== scopeKey) return false;
+      if (pref.synced) continue;
+      await this.applyGroup(admission.scope, channelGeneration, pref, signal);
     }
     const candidates = state.preferences.filter(preference => !preference.synced && (preference.kinds.length === 0 || !checked.has(preference.hostId)));
     const offset = this.synchronizedCursor % Math.max(1, candidates.length);
@@ -557,15 +769,17 @@ export class PlatformPush {
       pending.set(hostId, synced ? "active" : "syncing");
     }
     const retry = [...pending.values()].includes("syncing") || state.preferences.some(preference => !preference.synced)
-      || state.botPreferences?.some(p => !p.synced) === true;
+      || state.botPreferences?.some(p => !p.synced) === true
+      || state.groupPreferences?.some(p => !p.synced) === true;
     this.publish({ status: retry ? "syncing" : "active", hosts: pending }, state);
-    return retry || retryOpen || pending.size > 0 || botDemand.length > 0;
+    return retry || retryOpen || pending.size > 0 || botDemand.length > 0 || groupDemand.length > 0;
   }
 
   private async consumeOpen(admission: Admission, current: () => boolean, authorized: () => boolean, signal: AbortSignal): Promise<boolean> {
     const hostOpen = this.openListener;
     const botOpen = this.botOpenListener;
-    if (!hostOpen && !botOpen) return false;
+    const groupOpen = this.groupOpenListener;
+    if (!hostOpen && !botOpen && !groupOpen) return false;
     const { native, account } = this.options;
     const opens = await native.drainOpens();
     if (!current()) return false;
@@ -577,6 +791,12 @@ export class PlatformPush {
         await native.ackOpen(candidate.deliveryId);
         if (!current()) return false;
         continue;
+      }
+      const candidateIsGroup = candidate.targetKind === "group" || isBotGroupPushDeliveryId(candidate.deliveryId);
+      if (candidateIsGroup) {
+        if (!groupOpen || !account.resolveBotPush) continue;
+        target = candidate;
+        break;
       }
       const candidateIsBot = candidate.targetKind === "bot" || isBotPushDeliveryId(candidate.deliveryId);
       if (candidateIsBot) {
@@ -590,6 +810,35 @@ export class PlatformPush {
     }
     if (!target) return false;
 
+    const isGroup = target.targetKind === "group" || isBotGroupPushDeliveryId(target.deliveryId);
+    if (isGroup) {
+      if (!groupOpen || !account.resolveBotPush) return false;
+      const resolved = await account.resolveBotPush(admission.scope.registrationId, target.deliveryId, signal);
+      if (!current() || this.groupOpenListener !== groupOpen) return false;
+      if (!resolved.ok && resolved.recoverable && resolved.status !== 404) return true;
+      if (this.canOpenGroup?.() === false) return true;
+      const value = resolved.ok && isBotPushGroupResolveResponse(resolved.value) ? resolved.value : null;
+      const matches = value && (native.matchesGroupOpen?.(
+        target.scopeKey,
+        target.deliveryId,
+        value.nodeId,
+        value.groupId,
+        value.shared,
+        value.kind,
+        value.eventId,
+      ) ?? false);
+      if (!await native.ackOpen(target.deliveryId) || !current() || this.groupOpenListener !== groupOpen) return false;
+      if (this.opened.size >= 64) this.opened.delete(this.opened.values().next().value!);
+      this.opened.add(target.deliveryId);
+      if (value && matches && Date.now() < Math.min(target.expiresAt, value.expiresAt)) {
+        const expiresAt = Math.min(target.expiresAt, value.expiresAt);
+        groupOpen({ ...value, expiresAt }, () => authorized() && this.foreground && this.groupOpenListener === groupOpen && Date.now() < expiresAt);
+      } else {
+        this.groupOpenFailure?.();
+      }
+      return false;
+    }
+
     const isBot = target.targetKind === "bot" || isBotPushDeliveryId(target.deliveryId);
     if (isBot) {
       // Bot pushes navigate to BotChatScreen over public WSS and NEVER wait for Tailscale (`routeReady`).
@@ -598,7 +847,7 @@ export class PlatformPush {
       if (!current() || this.botOpenListener !== botOpen) return false;
       if (!resolved.ok && resolved.recoverable && resolved.status !== 404) return true;
       if (this.canOpenBot?.() === false) return true;
-      const value = resolved.ok ? resolved.value : null;
+      const value = resolved.ok && isBotPushBotResolveResponse(resolved.value) ? resolved.value : null;
       const matches = value && (native.matchesBotOpen?.(target.scopeKey, target.deliveryId, value.nodeId, value.botId, value.kind, value.eventId)
         ?? !isBotTaskPushKind(value.kind));
       if (!await native.ackOpen(target.deliveryId) || !current() || this.botOpenListener !== botOpen) return false;
@@ -627,7 +876,8 @@ export class PlatformPush {
 
   private publish(snapshot: PlatformPushSnapshot, state?: NativePushState): void {
     this.snapshot = state ? { ...snapshot, nativeStatus: state.status, notifications: state.notificationStatus,
-      milestoneStatus: state.milestoneStatus, botPreferences: state.botPreferences, taskPush: state.taskPush } : snapshot;
+      milestoneStatus: state.milestoneStatus, botPreferences: state.botPreferences,
+      groupPreferences: state.groupPreferences, taskPush: state.taskPush } : snapshot;
     for (const listener of this.listeners) listener();
   }
 }

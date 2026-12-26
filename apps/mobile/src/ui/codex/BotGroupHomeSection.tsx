@@ -2,6 +2,7 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { BotGroupBotView } from "@dsh-mobile/protocol";
 import { extractBotPreviewText } from "../../store/bot-cache.ts";
 import type { BotGroupTarget } from "../../store/bot-group-store.ts";
+import { groupTargetKey, type MutedTargetRule, type UnreadEntry } from "../../store/notification-prefs.ts";
 import { BotAvatar, BotPinBadge } from "./BotAvatar.tsx";
 import type { HomeGroupEntry } from "./bot-home-view.ts";
 import { RotatingChevron } from "./Motion.tsx";
@@ -26,20 +27,23 @@ const MENU_ACTION = [{ name: "longpress", label: "打开群聊操作菜单" }] a
 function groupPreview(entry: HomeGroupEntry): string {
   if (entry.kind === "shared") return `${entry.shared.members.length} 位成员 · ${entry.members.length} 位 Bot`;
   const latest = entry.summary.latestMessage;
-  return latest ? `${latest.senderName} · ${extractBotPreviewText(latest.text) || "消息"}`
-    : `${entry.members.filter(member => member.status === "active").length} 位 Bot`;
+  if (latest) return `${latest.senderName} · ${extractBotPreviewText(latest.text) || "消息"}`;
+  const count = entry.members.filter(member => member.status === "active").length;
+  return count > 0 ? `${count} 位 Bot` : "暂无可用 Bot";
 }
 
 /**
  * The 「群聊」 section between the pin stage and the Bot sections. Same collapsible header as 「我的 Bot」;
  * creating and joining live behind the home "+".
  */
-export function BotGroupHomeSection({ rows, expanded, directoryError, sharedError, compact = false, onToggle, onOpen, onMenu }: {
+export function BotGroupHomeSection({ rows, expanded, directoryError, sharedError, compact = false, unread, mutedTargets, onToggle, onOpen, onMenu }: {
   rows: readonly HomeGroupEntry[];
   expanded: boolean;
   directoryError: string | null;
   sharedError: string | null;
   compact?: boolean;
+  unread?: Readonly<Record<string, UnreadEntry>>;
+  mutedTargets?: Readonly<Record<string, MutedTargetRule>>;
   onToggle: () => void;
   onOpen: (target: BotGroupTarget) => void;
   onMenu: (entry: HomeGroupEntry) => void;
@@ -62,8 +66,13 @@ export function BotGroupHomeSection({ rows, expanded, directoryError, sharedErro
       const running = entry.kind === "personal" && entry.summary.running;
       const kindLabel = entry.kind === "shared" ? "协作群" : "个人群";
       const preview = groupPreview(entry);
+      const targetKey = groupTargetKey(entry.target.nodeId, entry.target.groupId, entry.kind === "shared");
+      const unreadCount = unread?.[targetKey]?.count ?? 0;
+      const muted = mutedTargets?.[targetKey]?.muted === true;
+      const unreadLabel = unreadCount > 99 ? "99+" : String(unreadCount);
+      const unreadA11y = unreadCount > 0 ? `${unreadCount} 条未读${muted ? "（已静音）" : ""}` : null;
       return <Pressable key={entry.key} accessibilityRole="button"
-        accessibilityLabel={[entry.title, kindLabel, running ? "正在回复" : null, preview].filter(Boolean).join("，")}
+        accessibilityLabel={[entry.title, kindLabel, running ? "正在回复" : null, unreadA11y, preview].filter(Boolean).join("，")}
         accessibilityHint={MENU_HINT}
         accessibilityActions={MENU_ACTION}
         onAccessibilityAction={event => { if (event.nativeEvent.actionName === "longpress") onMenu(entry); }}
@@ -80,6 +89,15 @@ export function BotGroupHomeSection({ rows, expanded, directoryError, sharedErro
           </View>
           <Text numberOfLines={1} style={text(fonts.small, { color: colors.textSecondary })}>{preview}</Text>
         </View>
+        {unreadCount > 0 ? (
+          <View style={[styles.unreadBadge, muted
+            ? { backgroundColor: colors.bgPill, borderWidth: 1, borderColor: colors.borderStrong }
+            : { backgroundColor: colors.danger }]}>
+            <Text style={text(fonts.micro, { color: muted ? colors.textTertiary : colors.invert, weight: "700" })}>
+              {unreadLabel}
+            </Text>
+          </View>
+        ) : null}
       </Pressable>;
     }) : null}
     {directoryError ? <Hint accessibilityLiveRegion="polite" style={styles.hint}>{directoryError}</Hint> : null}
@@ -88,18 +106,25 @@ export function BotGroupHomeSection({ rows, expanded, directoryError, sharedErro
 }
 
 /** Pin-stage tile for a group: avatar stack, title and the same star badge as pinned Bots. */
-export function BotGroupPinnedTile({ entry, compact, onOpen, onMenu }: {
+export function BotGroupPinnedTile({ entry, compact, unread, mutedTargets, onOpen, onMenu }: {
   entry: HomeGroupEntry;
   compact: boolean;
+  unread?: Readonly<Record<string, UnreadEntry>>;
+  mutedTargets?: Readonly<Record<string, MutedTargetRule>>;
   onOpen: (target: BotGroupTarget) => void;
   onMenu: (entry: HomeGroupEntry) => void;
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const stage = compact ? 36 : 74;
+  const targetKey = groupTargetKey(entry.target.nodeId, entry.target.groupId, entry.kind === "shared");
+  const unreadCount = unread?.[targetKey]?.count ?? 0;
+  const muted = mutedTargets?.[targetKey]?.muted === true;
+  const unreadLabel = unreadCount > 99 ? "99+" : String(unreadCount);
+  const unreadA11y = unreadCount > 0 ? `，${unreadCount} 条未读${muted ? "（已静音）" : ""}` : "";
   return <Pressable
     accessibilityRole="button"
-    accessibilityLabel={`置顶${entry.kind === "shared" ? "协作群" : "个人群"} ${entry.title}`}
+    accessibilityLabel={`置顶${entry.kind === "shared" ? "协作群" : "个人群"} ${entry.title}${unreadA11y}`}
     accessibilityHint={MENU_HINT}
     accessibilityActions={MENU_ACTION}
     onAccessibilityAction={event => { if (event.nativeEvent.actionName === "longpress") onMenu(entry); }}
@@ -114,6 +139,15 @@ export function BotGroupPinnedTile({ entry, compact, onOpen, onMenu }: {
     <View style={[compact ? styles.pinnedStackCompact : styles.pinnedStack, !compact && { backgroundColor: colors.bgElevated, borderColor: colors.hairline }]}>
       <GroupAvatarStack members={entry.members} size={compact ? 22 : 28} />
       <BotPinBadge size={stage} />
+      {unreadCount > 0 ? (
+        <View style={[styles.unreadBadge, styles.pinnedUnread, muted
+          ? { backgroundColor: colors.bgPill, borderWidth: 1, borderColor: colors.borderStrong }
+          : { backgroundColor: colors.danger }]}>
+          <Text style={text(fonts.micro, { color: muted ? colors.textTertiary : colors.invert, weight: "700" })}>
+            {unreadLabel}
+          </Text>
+        </View>
+      ) : null}
     </View>
     <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600", maxWidth: compact ? 120 : 92,
       textAlign: compact ? "left" : "center" })}>
@@ -135,6 +169,8 @@ const styles = StyleSheet.create({
   pinnedTile: { width: 96, alignItems: "center", gap: metrics.space.sm, paddingVertical: metrics.space.xs, borderRadius: metrics.radius.card },
   pinnedChip: { minHeight: 48, flexDirection: "row", alignItems: "center", paddingHorizontal: metrics.space.sm, gap: metrics.space.sm,
     borderWidth: 1, borderRadius: metrics.radius.card },
-  pinnedStack: { width: 74, height: 74, borderRadius: 24, borderWidth: StyleSheet.hairlineWidth, alignItems: "center", justifyContent: "center" },
-  pinnedStackCompact: { height: 36, minWidth: 36, paddingRight: 6, justifyContent: "center" },
+  pinnedStack: { width: 74, height: 74, borderRadius: 24, borderWidth: StyleSheet.hairlineWidth, alignItems: "center", justifyContent: "center", position: "relative" },
+  pinnedStackCompact: { height: 36, minWidth: 36, paddingRight: 6, justifyContent: "center", position: "relative" },
+  unreadBadge: { minWidth: 20, height: 20, borderRadius: 10, paddingHorizontal: 6, alignItems: "center", justifyContent: "center", flexShrink: 0 },
+  pinnedUnread: { position: "absolute", top: -4, right: -4 },
 });

@@ -11,21 +11,27 @@ const jsx = (type, props, key) => ({ type, props, key });
 const nodes = n => Array.isArray(n) ? n.flatMap(nodes) : n?.props ? [n, ...nodes(n.props.children)] : [];
 
 // Render the production screen, card and overlays. Unmounted native components are named leaves.
-export function mount({ store, active, account }) {
+export function mount({ store, active, account, variant, renderer }) {
   let dismissals = 0;
+  const showToast = () => {};
+  const colors = {};
   const modules = {
+    'private-chat-variant.ts': { PRIVATE_CHAT_V2: variant === true },
     'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
     'react-native': { Text: 'Text', View: 'View', FlatList: 'FlatList', Pressable: 'Pressable',
       Keyboard: { dismiss() { dismissals++; } }, StyleSheet: { create: s => s },
       useWindowDimensions: () => ({ width: 360 }), AppState: { currentState: 'active' } },
-    'tokens.ts': { metrics, useCodexColors: () => ({}), useCodexFonts: () => metrics.font },
+    'tokens.ts': { metrics, useCodexColors: () => colors, useCodexFonts: () => metrics.font },
     'Primitives.tsx': { ActionButton: 'Button', Card: 'Card', Hint: 'Hint', text() {} },
     'useScreenInsets.ts': { useScreenInsets: () => ({ top: 0, bottom: 0 }), screenEdges: () => ({}) },
     'useBotHomePrefs.ts': { useBotHomePrefs: () => ({ prefs: DEFAULT_BOT_HOME_PREFS }) },
     'ThemeProvider.tsx': { useTheme: () => ({ settings: {} }) },
-    'AppStoreProvider.tsx': { useAppStore: select => select({ deps: { botStore: store, platformAccount: account } }) },
+    'AppStoreProvider.tsx': { useAppStore: select => select({ showToast, deps: { botStore: store, platformAccount: account } }) },
     'ChatEffects.tsx': { useLiveEdge: () => ({}) }, 'Motion.tsx': { useHaptics: () => () => {} },
     'BotReading.tsx': { useBotReading: () => ({}) },
+    'PrivateComposer.tsx': { PrivateComposer: 'PrivateComposer', usePrivateDrafts: () => ({ subscribe() {}, hasContent: () => false, cancel() {} }) },
+    'PrivateApproval.tsx': { usePendingApprovalIds: () => [] },
+    'PrivateApprovalLocation.tsx': { usePrivateApprovalLocation: () => ({ focus: {} }) },
     '../../modules/dsh-mobile-native/index.ts': { getNativeModule() {} },
     '../attachments/picker.ts': {}, '../preview/save-to-phone.ts': {},
     '../computer/native.ts': { getNativeBotComputerSupport: () => ({ supported: false }) },
@@ -33,6 +39,7 @@ export function mount({ store, active, account }) {
       getSnapshot: () => ({ availability: 'unavailable' }), cancel() {},
     }) }) },
   };
+  renderer?.configure(modules);
   function component(path, name) {
     const file = new URL(`../src/${path}.tsx`, import.meta.url);
     if (!compiled.has(path)) {
@@ -54,11 +61,13 @@ export function mount({ store, active, account }) {
         if (!before.deps || deps.some((d, i) => d !== before.deps[i])) { before.deps = deps; fn(); }
       } };
     const require = createRequire(file);
-    compiled.get(path)(id => id === 'react' ? react : modules[id] ?? modules[id.split('/').at(-1)] ??
+    compiled.get(path)(id => id === 'react' ? renderer?.react(path) ?? react : modules[id] ?? modules[id.split('/').at(-1)] ??
       (id.endsWith('.tsx') ? new Proxy({}, { get: (_, key) => key }) : require(id)), exports);
+    if (renderer) return exports;
     if (name === 'BotCoordCard') modules['./BotCoordCard.tsx'] = exports;
     return props => { index = 0; return nodes(exports[name](props)); };
   }
+  if (renderer) return renderer.load(component, modules);
   const screen = component('screens/BotChatScreen', 'BotChatScreen');
   const render = () => screen(active());
   const get = type => {
@@ -97,5 +106,5 @@ export function mount({ store, active, account }) {
     listKey: get('FlatList').key, thread: active().activeThreadId, dismissals });
   const text = rows => rows.filter(n => n.type === 'Text' || n.type === 'Hint')
     .map(n => [n.props.children].flat().join('')).join('\n');
-  return { composer, send, focus, card, panel, openCenter, text, press };
+  return { composer, send, focus, card, panel, openCenter, text, press, render, get, view };
 }

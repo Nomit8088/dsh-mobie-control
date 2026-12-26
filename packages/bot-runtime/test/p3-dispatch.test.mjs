@@ -116,6 +116,7 @@ test('host probe stays fail-closed and logs safe handshake diagnostics on bridge
     });
     const listed = await service.read(actor, { action: 'list_hosts' }, signal);
     assert.equal(listed.hosts[0].online, false);
+    await assert.rejects(() => service.read(actor, { action: 'list_workspaces', hostId }, signal), { code: 'permission/denied' });
     const joined = warnings.join('\n');
     assert.match(joined, /"component":"bot-dsh-handshake"/);
     assert.match(joined, /"stage":"offer-challenge"/);

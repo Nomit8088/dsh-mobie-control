@@ -6,9 +6,15 @@ import { Image, Pressable, StyleSheet, Text, TextInput, View, useWindowDimension
 
 import whaleMark from "../../assets/brand/whale-maid.png";
 import { useNotificationSettings } from "../native/notification-settings.ts";
+import {
+  PRIVATE_CHAT_V2, REPLY_ACTIONS, DISPATCH_CONFIG, effectivePrivateChat, getPrivateChatSettings,
+  privateChatBuild, savePrivateChatSetting, subscribePrivateChatSettings,
+} from "../chat/private-chat-variant.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { emptyPlatformBackground, type PlatformBackgroundServiceState } from "../store/platform-background.ts";
 import { noComputersSubscription } from "../store/platform-computers.ts";
+import { DEFAULT_NOTIFICATION_PREFS, type NotificationPrivacyMode } from "../store/notification-prefs.ts";
+import type { AppEventStreamSnapshot } from "../transport/app-event-stream.ts";
 import {
   AVATAR_PRESETS,
   DEFAULT_ASSISTANT_NAME,
@@ -48,9 +54,56 @@ const FONT_OPTIONS = [
 const CHANNELS = [
   ["cetus-session-results", "会话结果"],
   ["cetus-interactions", "审批、提问与手机授权"],
+  ["cetus-bot-messages", "Bot 与群聊消息"],
   ["cetus-background-connection", "后台连接状态"],
   ["cetus-phone-control", "手机查看与操作"],
 ] as const;
+
+export const PRIVACY_MODE_OPTIONS = [
+  { value: "source", label: "显示来源与事件类型" },
+  { value: "hidden", label: "隐藏来源" },
+] as const;
+
+const MINUTES_PER_DAY = 24 * 60;
+const emptyNotificationPrefs = () => DEFAULT_NOTIFICATION_PREFS;
+const emptyEventStream: AppEventStreamSnapshot = {
+  status: "idle",
+  lastSeq: 0,
+  accountId: null,
+  registrationId: null,
+  truncated: false,
+};
+const getEmptyEventStream = () => emptyEventStream;
+
+const EVENT_STREAM_STATUS_LABELS: Record<AppEventStreamSnapshot["status"], string> = {
+  idle: "待连接",
+  probing: "检测中…",
+  connecting: "正在连接…",
+  connected: "实时消息已连接",
+  unsupported: "当前 Gateway 暂不支持",
+  stopped: "已停止",
+};
+
+export function formatMinuteOfDay(minute: number): string {
+  const safe = Number.isFinite(minute) ? Math.trunc(minute) : 0;
+  const wrapped = ((safe % MINUTES_PER_DAY) + MINUTES_PER_DAY) % MINUTES_PER_DAY;
+  const hh = String(Math.floor(wrapped / 60)).padStart(2, "0");
+  const mm = String(wrapped % 60).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+export function shiftMinuteOfDay(minute: number, deltaMinutes: number): number {
+  const safe = Number.isFinite(minute) ? Math.trunc(minute) : 0;
+  const delta = Number.isFinite(deltaMinutes) ? Math.trunc(deltaMinutes) : 0;
+  return (((safe + delta) % MINUTES_PER_DAY) + MINUTES_PER_DAY) % MINUTES_PER_DAY;
+}
+
+export function formatQuietHoursRange(startMinute: number, endMinute: number): string {
+  const start = formatMinuteOfDay(startMinute);
+  const end = formatMinuteOfDay(endMinute);
+  if (start === end) return `${start} – ${end}（起止相同，暂未生效）`;
+  return startMinute > endMinute ? `${start} – ${end}（跨午夜）` : `${start} – ${end}`;
+}
 
 const SERVICE_LABELS: Record<PlatformBackgroundServiceState["status"], string> = {
   off: "未运行", starting: "正在启动…", running: "运行中", stopping: "正在停止…", stopped: "已停止", restricted: "受限",
@@ -126,7 +179,32 @@ export function SettingsScreen() {
         </ManagementGroup>
         <ManagementGroup title="应用">{about}</ManagementGroup>
       </>}
+      <PrivateChatSettings />
     </ManagementPage>
+  );
+}
+
+function PrivateChatSettings() {
+  const { saved, busy, error } = useSyncExternalStore(subscribePrivateChatSettings, getPrivateChatSettings);
+  const next = effectivePrivateChat(saved);
+  const pending = next.chat !== PRIVATE_CHAT_V2 || next.actions !== REPLY_ACTIONS || next.dispatch !== DISPATCH_CONFIG;
+  const rows = [
+    ["chat", "新版私聊", "查看话题记录、执行步骤和待确认操作", ""],
+    ["actions", "回复快捷操作", "在支持的回复下显示可用操作", !next.chat && "请先开启新版私聊"],
+    ["dispatch", "派发前配置", "核对目标电脑、会话、模型和思考强度", !next.actions && "请先开启回复快捷操作"],
+  ] as const;
+  const hint = pending ? "已保存，完全退出并重新启动 App 后生效。" : "修改后需重启 App。本机所有账号共用，实际功能取决于节点支持和账号权限。";
+  return (
+    <ManagementGroup title="Bot 私聊" hint={error || (busy ? "正在保存…" : hint)}>
+      {rows.map(([name, label, description, dependency]) => {
+        const reason = !privateChatBuild[name] ? "此安装包已禁用该功能" : dependency;
+        const subtitle = reason || description;
+        return <ManagementRow key={name} label={label} subtitle={subtitle} value={(
+          <CodexSwitch accessibilityLabel={label} accessibilityHint={subtitle} value={next[name]}
+            disabled={busy || !!reason} onValueChange={value => void savePrivateChatSetting(name, value)} />
+        )} />;
+      })}
+    </ManagementGroup>
   );
 }
 
@@ -154,11 +232,17 @@ export function SettingsNotificationsScreen() {
   const back = useAppStore((state) => state.back);
   const navigate = useAppStore((state) => state.navigate);
   const showToast = useAppStore((state) => state.showToast);
-  const { notificationSettings: api, platformAccount: account, platformBackground: background, platformPush: push } = useAppStore(state => state.deps);
+  const { notificationSettings: api, platformAccount: account, platformBackground: background, platformPush: push,
+    notificationPrefs, appEventStream } = useAppStore(state => state.deps);
   const { snapshot, refresh } = useNotificationSettings(api);
   const runtime = useSyncExternalStore(background?.subscribe ?? noComputersSubscription,
     background?.getSnapshot ?? emptyPlatformBackground);
   const pushState = useSyncExternalStore(push?.subscribe ?? noComputersSubscription, push?.getSnapshot ?? unsupportedPlatformPush);
+  const prefs = useSyncExternalStore(notificationPrefs?.subscribe ?? noComputersSubscription,
+    notificationPrefs?.getSnapshot ?? emptyNotificationPrefs);
+  const eventStream = useSyncExternalStore(appEventStream?.subscribe ?? noComputersSubscription,
+    appEventStream?.getSnapshot ?? getEmptyEventStream);
+  const prefsEditable = Boolean(notificationPrefs && prefs.scope !== null);
   const [busy, setBusy] = useState(false);
   const [webhookStatus, setWebhookStatus] = useState<
     | { status: "idle" }
@@ -223,7 +307,9 @@ export function SettingsNotificationsScreen() {
     : service?.backgroundRestricted ?? snapshot?.backgroundRestricted;
   const countUnknown = background ? "等待手机登记与电脑授权" : "不可用";
   const needsRestart = service?.userStopped || service?.reason === "startFailed" || service?.reason === "startDenied";
-  const canResume = identity && !runtime.resuming && needsRestart && [...hosts.values()].some(host => host.preferences.backgroundEnabled && host.status !== "notAuthorized");
+  const canResume = identity && !runtime.resuming && needsRestart && (
+    prefs.backgroundEventsEnabled || [...hosts.values()].some(host => host.preferences.backgroundEnabled && host.status !== "notAuthorized")
+  );
 
   const testNotification = () => {
     if (!showTestNotification || testBlocked) return;
@@ -257,6 +343,67 @@ export function SettingsNotificationsScreen() {
           <ManagementRow key={id} label={label} value={showState(snapshot?.channels?.[id], "可接收", "接收受阻")} />
         ))}
       </ManagementGroup>
+      <ManagementGroup title="隐私与免打扰" hint={prefsEditable ? "锁屏态始终隐藏来源与正文，仅解锁后按上述偏好展示。" : "登录后可配置本机通知隐私与免打扰规则。"}>
+        <AppearanceChoices<NotificationPrivacyMode>
+          label="通知隐私显示"
+          options={PRIVACY_MODE_OPTIONS}
+          value={prefs.privacyMode}
+          disabled={!prefsEditable}
+          onChange={(mode) => notificationPrefs?.setPrivacyMode(mode)}
+        />
+        <ManagementRow
+          label="全局免打扰"
+          subtitle="静音期间仍累加未读灰点，不弹窗不响铃"
+          value={(
+            <CodexSwitch
+              accessibilityLabel="全局免打扰"
+              value={prefs.dnd.enabled}
+              disabled={!prefsEditable}
+              onValueChange={(enabled) => notificationPrefs?.updateDnd({ enabled })}
+            />
+          )}
+        />
+        <ManagementRow
+          label="每日静默时段"
+          subtitle={formatQuietHoursRange(prefs.dnd.startMinute, prefs.dnd.endMinute)}
+          value={(
+            <CodexSwitch
+              accessibilityLabel="每日静默时段"
+              value={prefs.dnd.quietHoursEnabled}
+              disabled={!prefsEditable}
+              onValueChange={(quietHoursEnabled) => notificationPrefs?.updateDnd({ quietHoursEnabled })}
+            />
+          )}
+        />
+        {prefs.dnd.quietHoursEnabled ? (
+          <View style={quietHoursStyles.editor}>
+            <QuietTimeRow
+              label="开始时间"
+              minute={prefs.dnd.startMinute}
+              disabled={!prefsEditable}
+              onChange={(startMinute) => notificationPrefs?.updateDnd({ startMinute })}
+            />
+            <QuietTimeRow
+              label="结束时间"
+              minute={prefs.dnd.endMinute}
+              disabled={!prefsEditable}
+              onChange={(endMinute) => notificationPrefs?.updateDnd({ endMinute })}
+            />
+          </View>
+        ) : null}
+        <ManagementRow
+          label="紧急审批/确认穿透静音"
+          subtitle="全局免打扰或静默时段内仍提醒待审批、提问与确认请求"
+          value={(
+            <CodexSwitch
+              accessibilityLabel="紧急审批或确认穿透静音"
+              value={prefs.dnd.allowUrgentBypass}
+              disabled={!prefsEditable}
+              onValueChange={(allowUrgentBypass) => notificationPrefs?.updateDnd({ allowUrgentBypass })}
+            />
+          )}
+        />
+      </ManagementGroup>
       <ManagementGroup title="独立推送">
         <ManagementRow label="推送通道" value={platformPushStatusLabel(pushState)} />
         {(() => {
@@ -275,7 +422,26 @@ export function SettingsNotificationsScreen() {
         })()}
         <ManagementRow label="管理各电脑的提醒" leading={<LaptopIcon size={18} />} onPress={() => navigate({ name: "computers" })} />
       </ManagementGroup>
-      <ManagementGroup title="后台连接">
+      <ManagementGroup title="后台连接" hint="开启「统一后台实时送达」后，无需 Tailscale、纯 Bot 或无 GMS 手机也可保持单条实时事件流；进程被系统强杀后可由上方 Webhook 离线提醒兜底。">
+        <ManagementRow
+          label="统一后台实时送达"
+          subtitle={
+            appEventStream
+              ? `${EVENT_STREAM_STATUS_LABELS[eventStream.status]} · 免 Tailscale，纯 Bot 与无 GMS 手机可用`
+              : "免 Tailscale，纯 Bot 与无 GMS 手机可用"
+          }
+          value={(
+            <CodexSwitch
+              accessibilityLabel="统一后台实时送达"
+              value={prefs.backgroundEventsEnabled}
+              disabled={!prefsEditable || !background || eventStream.status === "unsupported"}
+              onValueChange={(enabled) => {
+                notificationPrefs?.setBackgroundEventsEnabled(enabled);
+                background?.requestEventsIntent(enabled);
+              }}
+            />
+          )}
+        />
         <ManagementRow label="本机前台服务" value={service ? SERVICE_LABELS[service.status] : showState(snapshot?.backgroundRunning, "运行中", "未运行")}
           subtitle={runtime.resuming ? "正在启动后台服务" : service?.reason ? SERVICE_REASONS[service.reason] : undefined} />
         <ManagementRow label="Android 后台限制" value={showState(backgroundRestricted, "受限", "未限制")} />
@@ -529,11 +695,70 @@ function AppearanceSwitch({ label, subtitle, value, onValueChange }: {
   );
 }
 
-function AppearanceChoices<T extends string>({ label, options, value, onChange }: {
+function QuietTimeRow({ label, minute, disabled, onChange }: {
+  label: string;
+  minute: number;
+  disabled: boolean;
+  onChange: (nextMinute: number) => void;
+}) {
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  return (
+    <View style={quietHoursStyles.row}>
+      <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600", flex: 1 })}>{label}</Text>
+      <View style={quietHoursStyles.controls}>
+        <ActionButton
+          label="-1小时"
+          size="sm"
+          disabled={disabled}
+          onPress={() => onChange(shiftMinuteOfDay(minute, -60))}
+        />
+        <Text style={text(fonts.body, { color: colors.text, weight: "600", minWidth: 52, textAlign: "center" })}>
+          {formatMinuteOfDay(minute)}
+        </Text>
+        <ActionButton
+          label="+1小时"
+          size="sm"
+          disabled={disabled}
+          onPress={() => onChange(shiftMinuteOfDay(minute, 60))}
+        />
+        <ActionButton
+          label="+30分"
+          size="sm"
+          disabled={disabled}
+          onPress={() => onChange(shiftMinuteOfDay(minute, 30))}
+        />
+      </View>
+    </View>
+  );
+}
+
+const quietHoursStyles = StyleSheet.create({
+  editor: {
+    paddingHorizontal: metrics.space.md,
+    paddingBottom: metrics.space.md,
+    gap: metrics.space.sm,
+  },
+  row: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: metrics.space.sm,
+    flexWrap: "wrap",
+  },
+  controls: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: metrics.space.xs,
+  },
+});
+
+function AppearanceChoices<T extends string>({ label, options, value, onChange, disabled = false }: {
   label: string;
   options: readonly { value: T; label: string }[];
   value: T;
   onChange: (value: T) => void;
+  disabled?: boolean;
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
@@ -541,15 +766,15 @@ function AppearanceChoices<T extends string>({ label, options, value, onChange }
   const window = useWindowDimensions();
   const vertical = (window.width - 2 * (metrics.space.lg + metrics.space.md)) / (scale * window.fontScale) < 215;
   return (
-    <View style={{ padding: metrics.space.md, gap: metrics.space.sm }}>
+    <View style={{ padding: metrics.space.md, gap: metrics.space.sm, opacity: disabled ? 0.55 : 1 }}>
       <Text style={text(fonts.body, { weight: "600", color: colors.text })}>{label}</Text>
       <View accessibilityRole="radiogroup" accessibilityLabel={label} style={{ flexDirection: vertical ? "column" : "row",
         padding: 3, gap: 3, borderWidth: 1, borderColor: colors.border, borderRadius: 12, backgroundColor: colors.bgRow }}>
         {options.map((option) => {
           const selected = option.value === value;
           return (
-            <Pressable key={option.value} accessibilityRole="radio" accessibilityState={{ checked: selected }}
-              onPress={() => onChange(option.value)} style={({ pressed }) => ({ flex: vertical ? undefined : 1, minHeight: 44,
+            <Pressable key={option.value} accessibilityRole="radio" accessibilityState={{ checked: selected, disabled }}
+              disabled={disabled} onPress={() => onChange(option.value)} style={({ pressed }) => ({ flex: vertical ? undefined : 1, minHeight: 44,
                 borderRadius: 9, alignItems: "center", justifyContent: "center", padding: 4,
                 backgroundColor: selected ? colors.bg : pressed ? colors.bgPill : "transparent" })}>
               <Text style={text(fonts.body, { color: selected ? colors.text : colors.textSecondary,

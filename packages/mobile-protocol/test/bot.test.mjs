@@ -7,6 +7,10 @@ import {
   PLATFORM_TRUST_KEYS_PATH,
   BOT_CAP_CHAT_FEATURES,
   BOT_CAP_CORE,
+  BOT_CAP_THREADS,
+  BOT_CAP_PRIVATE_RECORDS,
+  BOT_CAP_PRIVATE_APPROVAL,
+  BOT_CAP_REPLY_ACTIONS,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_MAIL_CONNECTION,
   BOT_CAP_MODEL_OPTIONS,
@@ -1105,11 +1109,15 @@ describe("bot/v1 cross-platform wire protocol", () => {
       online: false,
     };
     assert.deepEqual(parseBotPushEventRequest(pushPub), pushPub);
+    const detached = { ...pushPub, privateApproval: true };
+    assert.deepEqual(parseBotPushEventRequest(detached), detached);
+    assert.equal(parseBotPushEventRequest({ ...pushPub, privateApproval: false }), null);
     // Reject extra content field (zero content leakage)
     assert.equal(parseBotPushEventRequest({ ...pushPub, text: "secret chat message" }), null);
     // Confirm event without confirmId rejected
     const { confirmId: _c, ...missingConfirm } = pushPub;
     assert.equal(parseBotPushEventRequest(missingConfirm), null);
+    assert.equal(parseBotPushEventRequest({ ...missingConfirm, kind: "bot/turn-ended", privateApproval: true }), null);
 
     const pushRevoke = {
       schemaVersion: 1,
@@ -1256,6 +1264,40 @@ describe("optional bot context fields", () => {
   test("constants exist", () => {
     assert.equal(BOT_CAP_REASONING, "bot/v1/reasoning");
     assert.ok(BOT_REASONING_EFFORTS.includes("high"));
+  });
+  test("B01 reply actions require an explicit personal context, even if a legacy node echoes every cap", () => {
+    const echo = { ...base(), negotiatedCaps: [BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_REPLY_ACTIONS] };
+    assert.deepEqual(parseBotContextV1(echo), echo);
+    assert.equal(parseBotContextV1({ ...echo, replyActions: true }), null);
+    const records = { ...echo, threadsSummary: { activeThreadId: echo.threadId, totalCount: 1 }, privateRecords: true };
+    assert.equal(parseBotContextV1(records).replyActions, undefined);
+    const accepted = { ...records, replyActions: true };
+    assert.deepEqual(parseBotContextV1(accepted), accepted);
+    for (const cap of [BOT_CAP_THREADS, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_REPLY_ACTIONS]) {
+      assert.equal(parseBotContextV1({ ...accepted, negotiatedCaps: accepted.negotiatedCaps.filter(x => x !== cap) }), null);
+    }
+    for (const replyActions of [false, 1, "true", null]) assert.equal(parseBotContextV1({ ...accepted, replyActions }), null);
+    assert.equal(parseBotContextV1({ ...accepted, threadId: `t:bot:user:ct_${"1".repeat(32)}` }), null);
+    const { privateRecords, ...missing } = accepted;
+    assert.equal(parseBotContextV1(missing), null);
+  });
+  test("private markers require negotiated records and topics on personal connections, never a cap echo alone", () => {
+    const echoed = { ...base(), negotiatedCaps: [BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL] };
+    assert.deepEqual(parseBotContextV1(echoed), echoed);
+    const records = { ...echoed, threadsSummary: { activeThreadId: echoed.threadId, totalCount: 1 }, privateRecords: true };
+    assert.deepEqual(parseBotContextV1(records), records);
+    const accepted = { ...records, privateApproval: true };
+    assert.deepEqual(parseBotContextV1(accepted), accepted);
+    for (const cap of [BOT_CAP_THREADS, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL]) {
+      assert.equal(parseBotContextV1({ ...accepted, negotiatedCaps: accepted.negotiatedCaps.filter(x => x !== cap) }), null);
+    }
+    for (const patch of [{ privateRecords: false }, { privateApproval: false }, { threadId: "group:1" }]) {
+      assert.equal(parseBotContextV1({ ...accepted, ...patch }), null);
+    }
+    const { threadsSummary, ...noThreads } = accepted;
+    const { privateRecords, ...noRecords } = accepted;
+    assert.equal(parseBotContextV1(noThreads), null);
+    assert.equal(parseBotContextV1(noRecords), null);
   });
   test("optional keys are validated when present and the base stays exact", () => {
     const ok = (extra) => parseBotContextV1({ ...base(), ...extra }) !== null;

@@ -1,4 +1,11 @@
-import type { PushKind, WebhookChannel, WebhookErrorCode, WebhookView } from "@dsh-mobile/protocol";
+import type {
+  BotGroupPushKind,
+  BotWebhookKind,
+  PushKind,
+  WebhookChannel,
+  WebhookErrorCode,
+  WebhookView,
+} from "@dsh-mobile/protocol";
 
 export const WEBHOOK_CHANNEL_LABELS: Record<WebhookChannel, string> = {
   feishu: "飞书",
@@ -14,6 +21,52 @@ export const WEBHOOK_KIND_LABELS: Record<PushKind, string> = {
   "question/request": "待回答",
   "session/turn-ended": "回合完成",
 };
+
+export const WEBHOOK_BOT_KIND_LABELS: Record<BotWebhookKind, string> = {
+  "bot/turn-ended": "Bot 回合完成",
+  "bot/confirm-request": "Bot 待确认",
+  "bot/schedule-fired": "定时任务触发",
+};
+
+export const WEBHOOK_GROUP_KIND_LABELS: Record<BotGroupPushKind, string> = {
+  "bot/group-message": "群聊新消息",
+  "bot/group-mention": "协作群 @ 我",
+  "bot/group-confirm-request": "个人群待确认",
+};
+
+export function describeWebhookScopeAndEvents(
+  webhook: Pick<WebhookView, "hostIds" | "kinds" | "includeBots" | "botKinds" | "includeGroups" | "groupKinds">,
+  hostNameMap: ReadonlyMap<string, string>,
+): string {
+  const scopes: string[] = [];
+  if (webhook.kinds.length > 0) {
+    scopes.push(
+      webhook.hostIds.length === 0
+        ? "全部电脑"
+        : webhook.hostIds.map(id => hostNameMap.get(id) ?? id.slice(0, 10)).join("、"),
+    );
+  }
+  if (webhook.includeBots === true) {
+    scopes.push("Bot");
+  } else if (webhook.includeBots === undefined && webhook.hostIds.length === 0 && webhook.kinds.length > 0) {
+    scopes.push("Bot（兼容模式）");
+  }
+  if (webhook.includeGroups === true) {
+    scopes.push("群聊");
+  }
+
+  const events: string[] = [];
+  for (const kind of webhook.kinds) events.push(WEBHOOK_KIND_LABELS[kind]);
+  if (webhook.includeBots === true) {
+    const botKinds = webhook.botKinds ?? ["bot/turn-ended", "bot/confirm-request", "bot/schedule-fired"];
+    for (const kind of botKinds) events.push(WEBHOOK_BOT_KIND_LABELS[kind]);
+  }
+  if (webhook.includeGroups === true) {
+    const groupKinds = webhook.groupKinds ?? ["bot/group-message", "bot/group-mention", "bot/group-confirm-request"];
+    for (const kind of groupKinds) events.push(WEBHOOK_GROUP_KIND_LABELS[kind]);
+  }
+  return `范围：${scopes.join(" / ") || "未指定"} · 事件：${events.join(" / ") || "无"}`;
+}
 
 export const WEBHOOK_ERROR_LABELS: Record<WebhookErrorCode, string> = {
   ssrf_blocked: "目标地址被安全策略拦截（仅允许公网 HTTPS）",

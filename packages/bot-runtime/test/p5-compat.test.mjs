@@ -50,17 +50,29 @@ test('T09/T12 签名协商依赖视图、话题、授权及 Bot 开关，旧端�
   assert.equal((await open(t, f)).ctx.coordTopics, undefined);
 });
 
-test('T09 旧端与未命中的进度问句含动作动词也不能生成派发或审批', async t => {
+test('T09 旧端与未命中的进度问句含动作动词也不能生成免确认派发或静默写入', async t => {
+  const queries = ['修复首页任务进度到哪了', '修复首页的任务进展到哪了', '新建会话的任务做到哪里了', '执行测试任务做完了吗？',
+    '请用普通派发修复首页的任务做到哪一步了', '修复首页的任务进展怎样了'];
+  // Dynamic mode keeps regex intent gating so progress questions never expose bot_dsh_dispatch or emit pending cards.
+  const dyn = await setup(t, { p2: { dynamic: true } });
+  const dynClient = await dyn.connect();
+  for (const text of queries) {
+    dyn.model.plan = [['bot_dsh_dispatch', { action: 'send_to_session', sessionId: dyn.session.sessionId, hostId: dyn.hostId, instruction: '修复首页' }]];
+    const turn = await dyn.send(dynClient, text);
+    const end = await dynClient.waitForFrame(x => x.turnId === turn && ['bot/turn/terminal', 'bot/confirm/request'].includes(x.t));
+    assert.equal(end.t, 'bot/turn/terminal');
+    assert.equal((await dyn.pending(dynClient)).length, 0, text);
+    assert.equal(dyn.creates.length + dyn.sends.length, 0);
+  }
+  // Default static mode mounts approval-gated bot_dsh_dispatch by authorization facts; without explicit approval, zero writes occur.
   const f = await setup(t);
   const client = await f.connect();
-  for (const text of ['修复首页任务进度到哪了', '修复首页的任务进展到哪了', '新建会话的任务做到哪里了', '执行测试任务做完了吗？',
-    '请用普通派发修复首页的任务做到哪一步了', '修复首页的任务进展怎样了']) {
+  for (const text of queries) {
     f.model.plan = [['bot_dsh_dispatch', { action: 'send_to_session', sessionId: f.session.sessionId, hostId: f.hostId, instruction: '修复首页' }]];
     const turn = await f.send(client, text);
     const end = await client.waitForFrame(x => x.turnId === turn && ['bot/turn/terminal', 'bot/confirm/request'].includes(x.t));
     assert.equal(end.t, 'bot/turn/terminal');
-    assert.equal((await f.pending(client)).length, 0, text);
-    assert.equal(f.creates.length + f.sends.length, 0);
+    assert.equal(f.creates.length + f.sends.length, 0, text);
   }
 });
 

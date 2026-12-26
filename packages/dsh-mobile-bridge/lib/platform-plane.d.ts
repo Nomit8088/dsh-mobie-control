@@ -14,7 +14,7 @@
  * This object is deliberately side-effect light so it can be exercised in
  * isolation against a real in-process gateway control plane.
  */
-import { type UpgradeObservation, type HostPolicySnapshot, type PlatformTime, type PlatformVerify } from "@dsh-mobile/protocol";
+import { type UpgradeObservation, type SkillLibraryHealthReport, type HostPolicySnapshot, type PlatformTime, type PlatformVerify } from "@dsh-mobile/protocol";
 import type { SkillConsumerOptions } from '@dsh-mobile/protocol/skill-consumer';
 import type { SkillUploadRequest } from './platform-skill-sync.ts';
 import type { SkillLibraryRequest } from './platform-skill-library.ts';
@@ -38,6 +38,10 @@ export interface PlatformPlaneOptions {
     taskInteractions?: boolean;
     /** P4-D read-only deliverable export (`task/export/list`, `task/export/chunk`); default off. */
     taskExports?: boolean;
+    /** CET-055 mandatory paired dispatch-config enforcement; default off. */
+    dispatchConfigMandatory?: boolean;
+    /** Optional strict route pin matching Bridge personalBot configuration. */
+    dispatchConfigRoute?: "ordinary" | "personal";
     hostId: string;
     hostName: string;
     hostIdentity: {
@@ -213,6 +217,7 @@ export declare class PlatformPlane {
     }): Pick<SkillConsumerOptions, 'targetId' | 'kind' | 'trust' | 'request' | 'authority' | 'capabilities'> & {
         upload: SkillUploadRequest;
         library: SkillLibraryRequest;
+        health?(report: SkillLibraryHealthReport): Promise<unknown>;
         accountId(): string | undefined;
     };
     private authorizePush;
@@ -265,7 +270,7 @@ export declare class PlatformPlane {
      */
     protected resolvePlatformBinding(bindingId: string): LocalBinding | undefined;
     /** A fresh proof transcript on the independent Bot socket. Bind refusal is offered only to task writers that can decide. */
-    createBotDshHandshake(tasks?: boolean, bindRefusal?: boolean): BotDshHandshake;
+    createBotDshHandshake(tasks?: boolean, bindRefusal?: boolean, expectedRoute?: "ordinary" | "personal"): BotDshHandshake;
     /** A fresh handshake session for one mobile/v3 connection. */
     createHandshakeSession(): PlatformHandshakeSession;
     /** One poll → reconcile outstanding ACKs → apply/commit/ACK deliveries. */

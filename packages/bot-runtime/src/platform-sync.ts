@@ -24,11 +24,17 @@ import {
   PLATFORM_BOT_NODE_CONTROL_ACKS_PATH,
   PLATFORM_BOT_NODE_CONTROL_PATH,
   PLATFORM_BOT_NODE_DSH_LEASES_PATH,
+  PLATFORM_BOT_NODE_DSH_CONFIG_LEASES_PATH,
+  checkConfigLeaseMatchesOrdinary,
+  parseBotDshConfigLeasePair,
+  type BotDshConfigLeasePair,
+  type BotDshConfigLeaseRequest,
   PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH, PLATFORM_BOT_NODE_TASK_LEASES_PATH,
   parseBotTaskDirectoryRequest, parseBotTaskLeaseRequest, parseBotTaskSignedDirectory, parseBotTaskSignedLease,
   verifyBotTaskDirectory, verifyBotTaskLease, type BotTaskDirectoryRequest, type BotTaskLeaseRequest,
   PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH,
   PLATFORM_BOT_NODE_PUSH_EVENTS_PATH,
+  PLATFORM_BOT_NODE_GROUP_PUSH_EVENTS_PATH,
   PLATFORM_BOT_NODE_REGISTER_PATH,
   PLATFORM_BOT_NODE_REPORT_PATH,
   PLATFORM_BOT_NODE_USAGE_PATH,
@@ -48,8 +54,11 @@ import {
   parseBotNodeReportResponse,
   parseBotNodeUsageReportResponse,
   parseBotPersonalNodeSyncResponse,
+  parseBotGroupPushEventResponse,
   parseBotPushEventResponse,
   parseBotTaskPushCapabilitiesResponse,
+  type BotGroupPushEventRequest,
+  type BotGroupPushEventResponse,
   type BotTaskPushCapabilitiesRequest,
   type BotTaskPushCapabilitiesResponse,
   parseBotSigned,
@@ -213,6 +222,7 @@ export class BotPlatformSync {
   #usageTimer: NodeJS.Timeout | null = null;
   #nodeApproved = false;
   #personalSyncUnsupported = false;
+  #groupPushUnsupported = false;
   #personalSyncInFlight: Promise<void> | null = null;
   readonly #skillConsumer?: SkillConsumer;
   readonly #skillInventory?: BotSkillInventoryCache;
@@ -569,6 +579,10 @@ export class BotPlatformSync {
           error.status === 400 && error.code === "request/invalid") {
         throw new PlatformSyncHttpError(404, "personal/sync-unsupported");
       }
+      if (opts.path === PLATFORM_BOT_NODE_GROUP_PUSH_EVENTS_PATH && error instanceof PlatformSyncHttpError &&
+          error.status === 400 && error.code === "request/invalid") {
+        throw new PlatformSyncHttpError(404, "group-push/unsupported");
+      }
       throw error;
     });
     const challenge = parseBotNodeHttpChallenge(chRes.body);
@@ -827,6 +841,67 @@ export class BotPlatformSync {
       throw new BotError("auth/invalid");
     }
     return lease;
+  }
+
+  /**
+   * Request a paired ordinary + config lease in one Gateway authorization snapshot.
+   * Both signatures and cross-lease digest bindings are verified before returning.
+   */
+  async issueDshConfigLeasePair(body: BotDshConfigLeaseRequest, signal: AbortSignal): Promise<BotDshConfigLeasePair> {
+    const response = await this.authenticatedNodeRequest({
+      path: PLATFORM_BOT_NODE_DSH_CONFIG_LEASES_PATH,
+      method: "POST",
+      purpose: "bot-node-control",
+      body,
+      signal,
+      timeoutMs: 10_000,
+    }).catch(error => {
+      signal.throwIfAborted();
+      if (error instanceof PlatformSyncHttpError && (error.status === 403 || error.status === 409)) {
+        throw new BotError("dsh/target-changed");
+      }
+      throw new BotError("dsh/unavailable");
+    });
+    const pair = parseBotDshConfigLeasePair(response.body);
+    if (!pair) throw new BotError("auth/invalid");
+    const { lease, configLease } = pair;
+    const derivedHostId = `h_${nodeSha256Hex(b64urlDecode(lease.payload.hostPublicKey)).slice(0, 32)}`;
+    const ordinaryDigest = nodeSha256Hex(Buffer.from(platformCanonicalJson(lease)));
+    if (!checkConfigLeaseMatchesOrdinary(lease, configLease, ordinaryDigest)
+      || lease.payload.accountId !== body.accountId
+      || lease.payload.hostId !== body.hostId
+      || lease.payload.botHostGrantEpoch !== body.grantEpoch
+      || lease.payload.nodeId !== this.#config.nodeId
+      || lease.payload.nodeKeyFingerprint !== this.#nodeKeyPair.fingerprint
+      || derivedHostId !== body.hostId
+      || configLease.payload.botId !== body.botId
+      || configLease.payload.route !== body.route
+      || body.requestedCaps.some(cap => !configLease.payload.allowedMethods.includes(cap))) {
+      throw new BotError("auth/invalid");
+    }
+    let keyset = this.#ledger.getKeyset();
+    if (!keyset || !keyset.keys.some(k => k.kid === lease.kid) || !keyset.keys.some(k => k.kid === configLease.kid)) {
+      keyset = (await this.syncKeysets(signal)).keyset;
+    }
+    const trustedTime = this.getTrustedTime();
+    const ordOk = verifyPlatformSigned(lease, {
+      purpose: "bot-dsh-lease",
+      issuer: this.#config.platformId,
+      audience: { kind: "host", hostId: body.hostId },
+      keyset,
+      time: trustedTime,
+      verify: nodeVerifyEd25519,
+    });
+    const cfgOk = verifyPlatformSigned(configLease, {
+      purpose: "bot-dsh-config-lease",
+      issuer: this.#config.platformId,
+      audience: { kind: "host", hostId: body.hostId },
+      keyset,
+      time: trustedTime,
+      verify: nodeVerifyEd25519,
+    });
+    if (!ordOk.ok || !cfgOk.ok) throw new BotError("auth/invalid");
+    return pair;
   }
 
   async registerNode(signal?: AbortSignal): Promise<BotNodeRegisterResponse> {
@@ -1228,6 +1303,34 @@ export class BotPlatformSync {
     const parsed = parseBotPushEventResponse(res.body);
     if (!parsed) {
       throw new BotError("authority/unavailable", "invalid bot-push event response");
+    }
+    return parsed;
+  }
+
+  async publishGroupPushEvent(
+    request: BotGroupPushEventRequest,
+    signal?: AbortSignal,
+  ): Promise<BotGroupPushEventResponse | null> {
+    if (this.#groupPushUnsupported) return null;
+    let res: { status: number; body: unknown };
+    try {
+      res = await this.authenticatedNodeRequest({
+        path: PLATFORM_BOT_NODE_GROUP_PUSH_EVENTS_PATH,
+        method: "POST",
+        purpose: "bot-node-push",
+        body: request,
+        signal,
+      });
+    } catch (error) {
+      if (error instanceof PlatformSyncHttpError && [404, 405, 501].includes(error.status)) {
+        this.#groupPushUnsupported = true;
+        return null;
+      }
+      throw error;
+    }
+    const parsed = parseBotGroupPushEventResponse(res.body);
+    if (!parsed) {
+      throw new BotError("authority/unavailable", "invalid bot-group-push event response");
     }
     return parsed;
   }

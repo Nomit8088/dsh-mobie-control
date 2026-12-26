@@ -84,6 +84,9 @@ export class CoordLedger {
         CREATE INDEX IF NOT EXISTS coord_due ON report_outbox(status,nextAt);
         CREATE TABLE IF NOT EXISTS coord_erasing(botId TEXT NOT NULL,accountId TEXT NOT NULL,threadId TEXT NOT NULL,
           PRIMARY KEY(botId,accountId,threadId)) STRICT;
+        CREATE TABLE IF NOT EXISTS thread_erase_intent(botId TEXT NOT NULL,accountId TEXT NOT NULL,threadId TEXT NOT NULL,
+          mode TEXT NOT NULL,store TEXT NOT NULL,beforeHash TEXT NOT NULL,PRIMARY KEY(botId,accountId,threadId),
+          FOREIGN KEY(botId,accountId,threadId) REFERENCES coord_erasing ON DELETE CASCADE) STRICT;
         CREATE TABLE IF NOT EXISTS coord_erased(botId TEXT NOT NULL,accountId TEXT NOT NULL,sourceHash TEXT NOT NULL,
           PRIMARY KEY(botId,accountId,sourceHash)) STRICT;
         CREATE TABLE IF NOT EXISTS coord_probe(itemId TEXT PRIMARY KEY,scope TEXT NOT NULL,source TEXT NOT NULL,
@@ -126,8 +129,17 @@ export class CoordLedger {
     }
   }
   // Mastra and the turn journal are separate databases. Fence writes before deleting messages.
-  beginErase(bot: string, account: string, thread: string) {
-    if (!this.db.prepare('INSERT OR IGNORE INTO coord_erasing VALUES(?,?,?)').run(bot,account,thread).changes) throw new BotError('turn/busy');
+  beginErase(bot: string, account: string, thread: string, intent?: { mode: 'clear' | 'delete'; store: string; beforeHash: string }) {
+    this.atomic(() => {
+      if (!this.db.prepare('INSERT OR IGNORE INTO coord_erasing VALUES(?,?,?)').run(bot,account,thread).changes) throw new BotError('turn/busy');
+      if (intent) this.db.prepare('INSERT INTO thread_erase_intent VALUES(?,?,?,?,?,?)')
+        .run(bot,account,thread,intent.mode,intent.store,intent.beforeHash);
+    });
+  }
+  pendingErasures() {
+    return this.db.prepare(`SELECT * FROM coord_erasing LEFT JOIN thread_erase_intent USING(botId,accountId,threadId)`).all() as Array<{
+      botId: string; accountId: string; threadId: string; mode: 'clear' | 'delete' | null; store: string | null; beforeHash: string | null;
+    }>;
   }
   cancelErase(bot: string, account: string, thread: string) {
     this.db.prepare('DELETE FROM coord_erasing WHERE botId=? AND accountId=? AND threadId=?').run(bot,account,thread);
@@ -163,7 +175,7 @@ export class CoordLedger {
           AND (? IS NULL OR json_extract(scope,'$[2]')=?)`).run(account, bot, bot);
       }
       this.db.prepare(`DELETE FROM coord_goal WHERE goalId IN (${goals})`).run(...args);
-      this.db.prepare(`DELETE FROM coord_erasing WHERE accountId=? AND (? IS NULL OR botId=?) AND (? IS NULL OR threadId=?)`).run(...args);
+      if (bot && thread) this.cancelErase(bot, account, thread);
     });
   }
   row(itemId: string): CoordRow | undefined {
@@ -353,6 +365,9 @@ export class CoordLedger {
       return { ...row, ready:true };
     });
   }
+  /** Optional CET-055 persistent dispatch occupancy check wired by BotLedger. */
+  hasDispatchOccupancy?: (planItemId: string) => boolean;
+
   /** Cancel only work that has not been accepted. Accepted work remains auditable and is checked on the original host. */
   cancelPlanItem(view: CoordView, goalId: string, itemId: string, operationId: string, expectedRevision: number, now: number) {
     return this.atomic(() => {
@@ -365,6 +380,11 @@ export class CoordLedger {
       }
       const [row] = this.items(view,goalId).filter(item => item.itemId === itemId);
       if (!row || row.revision !== expectedRevision) throw conflict();
+      if (row.delivery === "sending" || this.hasDispatchOccupancy?.(itemId)) {
+        const result = { goalId, itemId, revision: row.revision, state: "unknown" as const };
+        this.db.prepare("INSERT INTO coord_operation VALUES(?,?,?,?,?)").run(owner(view),operationId,requestDigest,JSON.stringify(result),now+24*60*60*1000);
+        return result;
+      }
       if (row.execution === "succeeded" || row.ended || row.delivery === "accepted" || row.delivery === "unknown") {
         const result = { goalId, itemId, revision:row.revision, state: row.delivery === "unknown" ? "unknown" as const : "already-finished" as const };
         this.db.prepare("INSERT INTO coord_operation VALUES(?,?,?,?,?)").run(owner(view),operationId,requestDigest,JSON.stringify(result),now+24*60*60*1000);
@@ -551,7 +571,6 @@ export class CoordLedger {
       if (restart) {
         // Claims are process-local safety fences. A restart never assumes a resource is still held.
         this.db.prepare("DELETE FROM coord_resource_claim").run();
-        for (const r of this.db.prepare('SELECT * FROM coord_erasing').all()) this.purge(String(r.botId),String(r.accountId),String(r.threadId));
       }
       this.db.prepare('DELETE FROM coord_probe WHERE expiresAt<=?').run(now);
       this.db.prepare('DELETE FROM coord_operation WHERE expiresAt<=?').run(now);
@@ -615,6 +634,66 @@ export class CoordLedger {
         if (state === 'invalidated') this.db.prepare('DELETE FROM coord_probe WHERE itemId=?').run(itemId);
         if (state === 'settled') this.db.prepare(`UPDATE coord_probe SET record=json_set(record,'$.delivery','accepted') WHERE itemId=?`).run(itemId);
       }
+    });
+  }
+
+  /**
+   * Read an active pending coord dispatch (ordinary or plan item) for CET-055 preview creation.
+   * Strictly checks scope ownership, checksum integrity, pending state, and expiry.
+   */
+  getPendingDispatchForConfig(scope: { nodeId: string; botId: string; accountId: string; threadId: string }, confirmId: string, now: number): {
+    confirmId: string;
+    source: { threadId: string; requestId: string; turnId: string; sourceMessageId: string; sourceKind: "user"; sourceRevision: number };
+    target: { hostId: string; workspaceId: string; route: "ordinary"; mode: "create" } | { hostId: string; workspaceId: string; route: "ordinary"; mode: "continue"; sessionId: string };
+    hostName: string;
+    workspaceName: string;
+    sessionName?: string;
+    instruction: string;
+    expiresAt: number;
+    planGoalId?: string;
+    planItemId?: string;
+  } | null {
+    const p = this.pending(confirmId);
+    if (!p || p.state !== "pending" || p.expiresAt <= now || !p.body || sha(p.body) !== p.checksum) return null;
+    const row = this.row(p.itemId);
+    if (!row || row.nodeId !== scope.nodeId || row.botId !== scope.botId || row.accountId !== scope.accountId || row.threadId !== scope.threadId) return null;
+    if (this.erasing(scope.botId, scope.accountId, scope.threadId)) return null;
+    const action = JSON.parse(p.body) as PendingAction;
+    const target = action.preview.sessionId
+      ? { hostId: action.preview.hostId, workspaceId: action.target.workspaceId ?? action.preview.workspaceName, route: "ordinary" as const, mode: "continue" as const, sessionId: action.preview.sessionId }
+      : { hostId: action.preview.hostId, workspaceId: action.target.workspaceId ?? action.preview.workspaceName, route: "ordinary" as const, mode: "create" as const };
+    if (!target.workspaceId) return null;
+    const plan = this.planMeta(row.itemId);
+    return {
+      confirmId: p.confirmId,
+      source: {
+        threadId: row.threadId,
+        requestId: row.requestId,
+        turnId: action.turnId,
+        sourceMessageId: row.sourceMessageId,
+        sourceKind: "user",
+        sourceRevision: Math.max(1, row.sourceRevision + 1),
+      },
+      target,
+      hostName: action.preview.hostName,
+      workspaceName: action.preview.workspaceName,
+      ...(action.preview.sessionName ? { sessionName: action.preview.sessionName } : {}),
+      instruction: action.request.instruction,
+      expiresAt: p.expiresAt,
+      ...(plan ? { planGoalId: row.goalId, planItemId: row.itemId } : {}),
+    };
+  }
+
+  /** Settle a pending coord dispatch claimed/denied/completed via the shared CET-055 atomic flow. */
+  settlePendingDispatchForConfig(confirmId: string, outcome: "claimed" | "denied" | "settled" | "unknown", now: number): void {
+    this.atomic(() => {
+      const p = this.pending(confirmId);
+      if (!p) return;
+      if (outcome === "claimed") {
+        if (p.state !== "pending") throw new BotError("confirm/already-consumed");
+        this.change(p, "claimed", now);
+      } else if (outcome === "denied" && p.state === "pending") this.change(p, "denied", now);
+      else if ((outcome === "settled" || outcome === "unknown") && p.state === "claimed") this.change(p, outcome, now);
     });
   }
   items(view: CoordView, goalId: string): CoordRow[] {

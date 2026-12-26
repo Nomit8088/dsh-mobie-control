@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { CAP_ATTACHMENT } from "@dsh-mobile/protocol";
-import { connectShared, fixture, HISTORY, ok } from "./platform-business-harness.mjs";
+import { connectExclusive, connectShared, fixture, HISTORY, ok } from "./platform-business-harness.mjs";
 
 const caps = ["workspace/list", "session/create", "session/list", "session/history", "session/send", "skill/list",
   "control/catalog", "session/settings/get", "session/settings/update", "command/list", "command/execute", CAP_ATTACHMENT];
@@ -17,12 +17,12 @@ function dataStore() {
   return { get: async key => data.get(key) ?? null, set: async (key, value) => { data.set(key, value); }, delete: async key => { data.delete(key); } };
 }
 
-async function opened(t, { identity = fixture({ shared: true }), database = dataStore(), rpc, accountOptions } = {}) {
-  const result = await connectShared(t, identity, { settings: database, accountOptions, rpc: request => {
+async function opened(t, { shared = true, capabilities = caps, identity = fixture({ shared }), database = dataStore(), rpc, accountOptions } = {}) {
+  const result = await (shared ? connectShared : connectExclusive)(t, identity, { settings: database, accountOptions, rpc: request => {
     const custom = rpc?.(request);
     if (custom !== undefined) return custom;
     switch (request.method) {
-      case "host/info": return ok({ caps });
+      case "host/info": return ok({ caps: capabilities });
       case "workspace/list": return ok({ items: [{ workspaceId: "w", title: "Project", sessionCount: 0 }] });
       case "session/list": return ok({ items: [] });
       case "session/history": return ok(HISTORY);
@@ -150,11 +150,13 @@ test("a new-session command is confirmed explicitly and preserves unsent text", 
   const calls = [];
   const result = await opened(t, { rpc: ({ method, args }) => {
     calls.push({ method, args });
+    if (method === "skill/list") return ok({ skills: [{ name: "cetus-project", description: "Manage project" }] });
     if (method === "command/list") return ok({ commands: [{ name: "context", description: "Show context" }] });
     if (method === "command/execute") return ok({ kind: "success", text: "Command result" });
   } });
   const draft = { ...empty, text: "正文还没发" };
-  await assert.rejects(result.store.listNewSessionSkills(result.target), { code: "permission/denied" });
+  assert.deepEqual(await result.store.listNewSessionSkills(result.target), [{ name: "cetus-project", description: "Manage project" }]);
+  assert.deepEqual(calls.at(-1), { method: "skill/list", args: { draft: true, workspaceId: "w" } });
   const prepared = await result.store.prepareNewSession(result.target, draft, result.save);
   assert.deepEqual(await result.store.listNewSessionCommands(result.target, prepared.sessionId), [{ name: "context", description: "Show context" }]);
   assert.equal(calls.some(x => x.method === "command/execute"), false);
@@ -193,4 +195,166 @@ test("first send passes agentPreset on session/create and applies permission via
   const updateCall = calls.find(x => x.method === "session/settings/update");
   assert.deepEqual(updateCall.args.permission, "workspace-write");
   assert.equal("preset" in updateCall.args, false);
+});
+
+const teamCaps = [...caps, "session/team/get", "session/team/update"];
+
+test("exclusive first send applies and reads back Agent Team before sending the first prompt", async (t) => {
+  const calls = [];
+  let teamState = false;
+  const result = await opened(t, {
+    shared: false,
+    capabilities: teamCaps,
+    rpc: ({ method, args }) => {
+      calls.push({ method, args });
+      switch (method) {
+        case "session/list": return ok({ items: [] });
+        case "session/team/get": return ok({ sessionId: args.sessionId, enabled: teamState });
+        case "session/team/update": teamState = args.enabled; return ok({ sessionId: args.sessionId, enabled: teamState });
+        case "session/send": return ok({ accepted: true });
+      }
+    },
+  });
+  const draft = { text: "开启团队模式", attachments: [], teamEnabled: true };
+  await result.save(draft);
+  assert.equal(await result.store.sendNewSessionDraft(result.target, draft, result.options), "sent");
+  const start = calls.findIndex(x => x.method === "session/create");
+  assert.deepEqual(calls.slice(start, start + 5).map(x => x.method), [
+    "session/create",
+    "session/team/get",
+    "session/team/update",
+    "session/team/get",
+    "session/send",
+  ]);
+  assert.equal(calls[start + 2].args.enabled, true);
+  assert.match(calls[start + 2].args.operationId, /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/);
+  assert.equal(await result.read(), null);
+});
+
+test("first send skips redundant team update when host state already matches desired value", async (t) => {
+  const calls = [];
+  const result = await opened(t, {
+    shared: false,
+    capabilities: teamCaps,
+    rpc: ({ method, args }) => {
+      calls.push({ method, args });
+      if (method === "session/team/get") return ok({ sessionId: args.sessionId, enabled: false });
+      if (method === "session/send") return ok({ accepted: true });
+    },
+  });
+  const draft = { text: "保持关闭", attachments: [], teamEnabled: false };
+  await result.save(draft);
+  assert.equal(await result.store.sendNewSessionDraft(result.target, draft, result.options), "sent");
+  assert.equal(calls.some(x => x.method === "session/team/update"), false);
+  assert.equal(calls.filter(x => x.method === "session/send").length, 1);
+});
+
+test("unsupported hosts reject Team preset before creating a session or sending a prompt", async (t) => {
+  for (const options of [
+    { shared: true, capabilities: teamCaps, expectedReason: "not-exclusive" },
+    { shared: false, capabilities: caps, expectedReason: "service-unavailable" },
+    { shared: false, capabilities: [...caps, "session/team/get"], expectedReason: "service-unavailable" },
+  ]) {
+    const calls = [];
+    const result = await opened(t, {
+      shared: options.shared,
+      capabilities: options.capabilities,
+      rpc: ({ method }) => { calls.push(method); },
+    });
+    const draft = { text: "不应发出", attachments: [], teamEnabled: true };
+    await result.save(draft);
+    await assert.rejects(
+      result.store.sendNewSessionDraft(result.target, draft, result.options),
+      error => error.code === "protocol/unsupported-capability" && error.details?.reason === options.expectedReason,
+    );
+    assert.equal(calls.includes("session/create"), false);
+    assert.equal(calls.includes("session/send"), false);
+    assert.deepEqual(await result.read(), draft);
+  }
+});
+
+test("failed Team update blocks first send, enriches readback, and retry reuses the session without resending", async (t) => {
+  const calls = [];
+  let teamState = false;
+  let failUpdate = true;
+  const result = await opened(t, {
+    shared: false,
+    capabilities: teamCaps,
+    rpc: ({ method, args }) => {
+      calls.push({ method, args });
+      switch (method) {
+        case "session/team/get": return ok({ sessionId: args.sessionId, enabled: teamState });
+        case "session/team/update":
+          if (failUpdate) {
+            teamState = args.enabled;
+            return failure("operation/unknown");
+          }
+          teamState = args.enabled;
+          return ok({ sessionId: args.sessionId, enabled: teamState });
+        case "session/send": return ok({ accepted: true });
+      }
+    },
+  });
+  const draft = { text: "团队首发", attachments: [], teamEnabled: true };
+  await result.save(draft);
+  await assert.rejects(
+    result.store.sendNewSessionDraft(result.target, draft, result.options),
+    error => error.code === "operation/unknown"
+      && error.details?.reason === "state-applied-with-error"
+      && error.details?.observedEnabled === true,
+  );
+  const paused = await result.read();
+  assert.equal(paused.sessionId, "new");
+  assert.equal(paused.pending, undefined);
+  assert.equal(calls.filter(x => x.method === "session/send").length, 0);
+  // Retrying reuses the created session and sees teamState already matches, sending once.
+  failUpdate = false;
+  assert.equal(await result.store.sendNewSessionDraft(result.target, paused, result.options), "sent");
+  assert.equal(calls.filter(x => x.method === "session/create").length, 1);
+  assert.equal(calls.filter(x => x.method === "session/team/update").length, 1);
+  assert.equal(calls.filter(x => x.method === "session/send").length, 1);
+  assert.equal(await result.read(), null);
+});
+
+test("Team readback mismatch after update blocks first send and retains the created session", async (t) => {
+  const calls = [];
+  const result = await opened(t, {
+    shared: false,
+    capabilities: teamCaps,
+    rpc: ({ method, args }) => {
+      calls.push({ method, args });
+      switch (method) {
+        case "session/team/get": return ok({ sessionId: args.sessionId, enabled: false });
+        case "session/team/update": return ok({ sessionId: args.sessionId, enabled: true });
+        case "session/send": return ok({ accepted: true });
+      }
+    },
+  });
+  const draft = { text: "回读不一致", attachments: [], teamEnabled: true };
+  await result.save(draft);
+  await assert.rejects(
+    result.store.sendNewSessionDraft(result.target, draft, result.options),
+    error => error.code === "control/operation-failed"
+      && error.details?.reason === "readback-mismatch"
+      && error.details?.observedEnabled === false,
+  );
+  assert.equal((await result.read()).sessionId, "new");
+  assert.equal(calls.filter(x => x.method === "session/send").length, 0);
+});
+
+test("shared mode lists draft skills with workspaceId and optional preset before creating a session", async (t) => {
+  const calls = [];
+  const result = await opened(t, {
+    shared: true,
+    rpc: ({ method, args }) => {
+      calls.push({ method, args });
+      if (method === "skill/list") return ok({ skills: [{ name: "cetus-project", description: "Manage project", modelInvocable: true }] });
+    },
+  });
+  const skillsDefault = await result.store.listNewSessionSkills(result.target);
+  assert.deepEqual(skillsDefault.map(s => s.name), ["cetus-project"]);
+  assert.deepEqual(calls.at(-1), { method: "skill/list", args: { draft: true, workspaceId: "w" } });
+  await result.store.listNewSessionSkills(result.target, undefined, "custom");
+  assert.deepEqual(calls.at(-1), { method: "skill/list", args: { draft: true, workspaceId: "w", preset: "custom" } });
+  assert.equal(calls.some(x => x.method === "session/create"), false);
 });

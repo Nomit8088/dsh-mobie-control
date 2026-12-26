@@ -1,4 +1,10 @@
-import { isTailnetHost, parseBotSocketUrl, PLATFORM_BUSINESS_PATH } from "@dsh-mobile/protocol";
+import {
+  APP_EVENT_STREAM_PATH,
+  isTailnetHost,
+  parseBotSocketUrl,
+  parsePublicPlatformOrigin,
+  PLATFORM_BUSINESS_PATH,
+} from "@dsh-mobile/protocol";
 import { TransportError } from "../contracts/transport.ts";
 
 /** Business WebSocket frames always use the app's embedded tailnet `/mobile/v3` route.
@@ -44,4 +50,57 @@ export function assertBotTailnetRoute(value: string): string {
     throw new TransportError("Bot 节点 Tailnet 地址无效", false);
   }
   return parsed;
+}
+
+const APP_EVENTS_WSS_RE = /^wss:\/\/([a-z0-9.-]+)(?::([1-9][0-9]{0,4}))?\/api\/v1\/app\/events$/;
+
+/**
+ * Validate a public-DNS `/api/v1/app/events` WSS URL strictly locked to `platformOrigin`.
+ * Rejects plaintext, IP, `.ts.net`, reserved suffixes, `:443`, userinfo/query/fragment,
+ * any other path, and any host/port mismatch against `platformOrigin`.
+ */
+export function assertAppEventsWssRoute(value: string, platformOrigin: string): string {
+  const normalizedOrigin = parsePublicPlatformOrigin(platformOrigin);
+  if (normalizedOrigin === null || typeof value !== "string" || value.length === 0 || value.length > 512) {
+    throw new TransportError("平台事件流地址无效", false);
+  }
+  if (/[\s\u0000-\u001f\u007f@?#\\]/.test(value)) {
+    throw new TransportError("平台事件流地址不允许包含查询参数、用户信息或控制字符", false);
+  }
+  const match = APP_EVENTS_WSS_RE.exec(value);
+  if (!match) {
+    throw new TransportError("平台事件流仅允许规范的 wss://<平台域名>/api/v1/app/events", false);
+  }
+  const portRaw = match[2];
+  if (portRaw !== undefined) {
+    const port = Number(portRaw);
+    if (!Number.isInteger(port) || port < 1 || port > 65535 || port === 443) {
+      throw new TransportError("平台事件流端口无效", false);
+    }
+  }
+  // Reuse the protocol's public-DNS validator by probing `/bot/v1` with the same authority.
+  const authority = portRaw === undefined ? match[1]! : `${match[1]!}:${portRaw}`;
+  if (parseBotSocketUrl(`wss://${authority}/bot/v1`, "public-wss") === null) {
+    throw new TransportError("平台事件流仅允许公网 DNS 域名", false);
+  }
+  let targetUrl: URL;
+  let originUrl: URL;
+  try {
+    targetUrl = new URL(value);
+    originUrl = new URL(normalizedOrigin);
+  } catch {
+    throw new TransportError("平台事件流地址无效", false);
+  }
+  if (
+    targetUrl.protocol !== "wss:" ||
+    targetUrl.pathname !== APP_EVENT_STREAM_PATH ||
+    targetUrl.host !== originUrl.host ||
+    targetUrl.username ||
+    targetUrl.password ||
+    targetUrl.search ||
+    targetUrl.hash
+  ) {
+    throw new TransportError("平台事件流地址与已配置平台 origin 不匹配", false);
+  }
+  return value;
 }

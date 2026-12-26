@@ -27,7 +27,11 @@ test("multi-account projection removes every account-private surface with usage 
   const shared = resolveGroupExecutionPrivacy({ visibilityMode: "multi_account", ownerAccountId, quotaMode: "owner_account" }, trigger, "bot_a");
   assert.deepEqual(shared, { quotaAccountId: trigger, personalMemory: false, personalInstructions: false,
     privateConnectors: false, dshDispatch: false, computer: false, browser: false, privateSkills: false });
-  assert.equal(resolveGroupExecutionPrivacy({ visibilityMode: "single_account", ownerAccountId, quotaMode: "trigger_account" }, ownerAccountId, "bot_a").personalMemory, true);
+  const personal = resolveGroupExecutionPrivacy({ visibilityMode: "single_account", ownerAccountId, quotaMode: "trigger_account" }, ownerAccountId, "bot_a");
+  assert.equal(personal.personalMemory, false);
+  assert.equal(personal.personalInstructions, false);
+  assert.equal(personal.privateConnectors, true);
+  assert.equal(personal.privateSkills, true);
   assert.equal(resolveGroupExecutionPrivacy({ visibilityMode: "single_account", ownerAccountId, quotaMode: "trigger_account" }, trigger, "bot_a").privateConnectors, false);
 });
 

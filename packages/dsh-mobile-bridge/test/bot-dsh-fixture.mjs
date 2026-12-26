@@ -91,8 +91,10 @@ async function listener(t, f, callbacks) {
   const sockets = new Set();
   const botDshTransport = new BotDshTransport({
     allowObserve: callbacks.allowObserve,
+    allowConfig: callbacks.allowConfig,
+    configRoute: callbacks.configRoute,
     admission: f.plane.admission, available: () => f.plane.businessAvailable,
-    createHandshake: () => f.plane.createBotDshHandshake(callbacks.tasks), maxFrameBytes: 1024 * 1024,
+    createHandshake: () => f.plane.createBotDshHandshake(callbacks.tasks, undefined, callbacks.allowConfig ? callbacks.configRoute : undefined), maxFrameBytes: 1024 * 1024,
     onRequest: callbacks.onRequest, onClose: callbacks.onClose ?? (() => {}),
   });
   const unsubscribe = f.plane.authority.onPolicyChange(() => botDshTransport.recheckConnections());
@@ -120,7 +122,10 @@ async function listener(t, f, callbacks) {
       },
     });
     sockets.add(socket);
-    socket.once('upgrade', response => { socket.advertised = response.headers['x-cetus-observe']; });
+    socket.once('upgrade', response => {
+      socket.advertised = response.headers['x-cetus-observe'];
+      socket.upgradeHeaders = response.headers;
+    });
     socket.once("close", () => sockets.delete(socket));
     await once(socket, "open");
     return socket;

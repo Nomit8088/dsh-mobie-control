@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { BotConnectorApiError, connectorApiToken, connectorRedactor, connectorText, jsonObject, requestConnectorJson, } from "./rest-api-common.js";
 export { BotConnectorApiError } from "./rest-api-common.js";
@@ -67,6 +68,101 @@ export const gitlabReadToolInputSchema = z.strictObject({ request: gitlabReadAct
 export const gitlabWriteToolInputSchema = z.strictObject({ request: gitlabWriteActionSchema });
 export function isGitLabWriteAction(action) {
     return writeActions.some(schema => schema.shape.action.value === action.action);
+}
+export const GITLAB_READ_ACTION_NAMES = [
+    "list_instances",
+    "search",
+    "list_projects",
+    "get_project",
+    "get_file",
+    "list_tree",
+    "list_branches",
+    "get_branch",
+    "list_commits",
+    "get_commit",
+    "list_issues",
+    "get_issue",
+    "list_merge_requests",
+    "get_merge_request",
+    "list_pipelines",
+    "get_pipeline",
+    "list_jobs",
+    "get_job",
+];
+export const GITLAB_WRITE_ACTION_NAMES = [
+    "create_issue",
+    "comment_issue",
+    "update_issue",
+    "create_merge_request",
+    "comment_merge_request",
+    "update_merge_request",
+];
+const flatProjectId = z.union([z.number().int().positive(), z.string().min(1).max(255)]);
+/**
+ * Compact model-facing flat input schema for `bot_gitlab_read`.
+ * Runtime `execute` still enforces strict `gitlabReadActionSchema` + instance allowlist.
+ */
+export function createGitLabReadModelInputSchema(instanceIds) {
+    const instanceId = z.enum(instanceIds);
+    const requireInstance = instanceIds.length > 1;
+    const request = z.strictObject({
+        action: z.enum(GITLAB_READ_ACTION_NAMES),
+        instanceId: instanceId.optional(),
+        projectId: flatProjectId.optional().describe("Numeric ID or namespace/project path"),
+        scope: z.enum(["projects", "issues", "merge_requests", "commits", "blobs"]).optional(),
+        query: z.string().min(1).max(256).optional(),
+        path: z.string().min(1).max(512).optional(),
+        ref: z.string().min(1).max(255).optional(),
+        branch: z.string().min(1).max(255).optional(),
+        iid: z.number().int().positive().optional(),
+        state: z.enum(["opened", "closed", "merged"]).optional(),
+        pipelineId: z.number().int().positive().optional(),
+        jobId: z.number().int().positive().optional(),
+        page: z.number().int().min(1).max(1_000).optional(),
+        limit: z.number().int().min(1).max(MAX_RESULTS).optional(),
+    }).superRefine((value, ctx) => {
+        if (requireInstance && value.action !== "list_instances" && value.instanceId === undefined) {
+            ctx.addIssue({
+                code: "custom",
+                path: ["instanceId"],
+                message: "instanceId is required when multiple GitLab instances are connected",
+            });
+        }
+    });
+    return z.strictObject({ request });
+}
+/**
+ * Compact model-facing flat input schema for `bot_gitlab_write`.
+ * Runtime `beforeApproval` and `execute` still enforce strict `gitlabWriteActionSchema` + instance allowlist.
+ */
+export function createGitLabWriteModelInputSchema(instanceIds) {
+    const instanceId = instanceIds.length === 1 ? z.enum(instanceIds).optional() : z.enum(instanceIds);
+    const request = z.strictObject({
+        action: z.enum(GITLAB_WRITE_ACTION_NAMES),
+        instanceId,
+        projectId: flatProjectId.describe("Numeric ID or namespace/project path"),
+        iid: z.number().int().positive().optional(),
+        title: z.string().min(1).max(240).optional(),
+        description: z.string().max(8_000).optional(),
+        body: z.string().min(1).max(8_000).optional(),
+        labels: z.array(z.string().min(1).max(100)).max(20).optional(),
+        state: state.optional(),
+        sourceBranch: z.string().min(1).max(255).optional(),
+        targetBranch: z.string().min(1).max(255).optional(),
+    });
+    return z.strictObject({ request });
+}
+/** Formats a Zod validation error into a concise, secret-free message for the model. */
+export function formatGitLabValidationError(error, action) {
+    const label = typeof action === "string" && action.length <= 40 ? ` for action "${action}"` : "";
+    const parts = error.issues.slice(0, 4).map(issue => {
+        const field = issue.path.length > 0 ? `${issue.path.join(".")}: ` : "";
+        if (issue.code === "unrecognized_keys" && "keys" in issue && Array.isArray(issue.keys)) {
+            return `${field}unsupported field(s) ${issue.keys.slice(0, 6).join(", ")}`;
+        }
+        return `${field}${issue.message}`;
+    });
+    return `Invalid GitLab parameters${label}: ${parts.join("; ") || "check required fields and values"}`;
 }
 const itemKinds = ["project", "file", "tree_entry", "branch", "commit", "issue", "merge_request", "pipeline", "job", "note", "blob"];
 const gitlabItemSchema = z.strictObject({
@@ -336,4 +432,81 @@ export async function probeGitLabConnection(params) {
     if (!natural(result.id) || typeof result.username !== "string" || !result.username.trim()) {
         throw new BotConnectorApiError("invalid-response");
     }
+}
+async function approvalRead({ request, token, signal }, ...path) {
+    if (!connectorApiToken(token))
+        throw new BotConnectorApiError("invalid-input");
+    return jsonObject(await requestConnectorJson(request, {
+        segments: [...API, ...path], headers: { "PRIVATE-TOKEN": token },
+    }, signal));
+}
+export async function gitlabProjectMatches(session, id, path) {
+    if (!natural(id) || !projectPath.safeParse(path).success || connectorRedactor(session.token)(path) !== path)
+        return false;
+    const project = await approvalRead(session, "projects", String(id));
+    return project.id === id && project.path_with_namespace === path;
+}
+export async function gitlabIssueSnapshot(session, action, requireCommentAccess = false) {
+    if (action.action !== "comment_issue" || !gitlabWriteActionSchema.safeParse(action).success ||
+        connectorRedactor(session.token)(action.body) !== action.body)
+        throw new BotConnectorApiError("invalid-input");
+    const target = await readIssueTarget(session, action);
+    if (requireCommentAccess) {
+        // Project visibility alone proves neither the token scope nor the user's permission on this issue.
+        const pat = await approvalRead(session, "personal_access_tokens", "self");
+        if (pat.active !== true || pat.revoked !== false || pat.user_id !== target.authorId ||
+            !Array.isArray(pat.scopes) || !pat.scopes.includes("api"))
+            throw new BotConnectorApiError("unavailable");
+        const query = `{project(fullPath:${JSON.stringify(target.path)}){issue(iid:"${target.iid}"){id userPermissions{createNote}}}}`;
+        const result = jsonObject(await requestConnectorJson(session.request, {
+            segments: ["api", "graphql"], query: { query }, headers: { "PRIVATE-TOKEN": session.token },
+        }, session.signal));
+        const issue = jsonObject(jsonObject(jsonObject(result.data).project).issue);
+        if (result.errors || issue.id !== `gid://gitlab/Issue/${target.issueId}` ||
+            jsonObject(issue.userPermissions).createNote !== true)
+            throw new BotConnectorApiError("unavailable");
+    }
+    return target;
+}
+async function readIssueTarget(session, action) {
+    const redact = connectorRedactor(session.token);
+    const author = await approvalRead(session, "user");
+    const project = await approvalRead(session, "projects", String(action.projectId));
+    const authorId = natural(author.id);
+    const projectId = natural(project.id);
+    const path = project.path_with_namespace;
+    const visibility = project.visibility;
+    const issues = project.issues_access_level;
+    if (!authorId || author.state !== "active" || !projectId || project.archived !== false ||
+        typeof path !== "string" || !projectPath.safeParse(path).success || redact(path) !== path ||
+        (String(action.projectId) !== String(projectId) && action.projectId !== path) ||
+        (visibility !== "private" && visibility !== "internal" && visibility !== "public") ||
+        (issues !== "private" && issues !== "enabled"))
+        throw new BotConnectorApiError("invalid-response");
+    // Resolve paths to stable numeric IDs. A later namespace transfer cannot redirect the write.
+    const issue = await approvalRead(session, "projects", String(projectId), "issues", String(action.iid));
+    const issueId = natural(issue.id);
+    const updatedAt = issue.updated_at;
+    const confidential = issue.confidential;
+    if (!issueId || issue.project_id !== projectId || issue.iid !== action.iid ||
+        typeof confidential !== "boolean" || typeof updatedAt !== "string" || updatedAt.length > 64 ||
+        !Number.isFinite(Date.parse(updatedAt)) || issue.moved_to_id != null)
+        throw new BotConnectorApiError("invalid-response");
+    return { projectId, path, visibility, issues, issueId, iid: action.iid, confidential, updatedAt, authorId };
+}
+export async function inspectGitlabIssueNote(session, target, noteId, bodyDigest) {
+    if (![target.projectId, target.iid, target.issueId, target.authorId, noteId].every(natural))
+        return false;
+    const current = await readIssueTarget(session, target);
+    // A new comment can change updated_at. The approved identity and audience must still match.
+    if (current.authorId !== target.authorId || current.projectId !== target.projectId || current.path !== target.path ||
+        current.visibility !== target.visibility || current.issues !== target.issues || current.issueId !== target.issueId ||
+        current.confidential !== target.confidential)
+        return false;
+    const note = await approvalRead(session, "projects", String(target.projectId), "issues", String(target.iid), "notes", String(noteId));
+    return note.id === noteId && note.project_id === target.projectId && note.noteable_type === "Issue" &&
+        note.noteable_id === target.issueId && note.noteable_iid === target.iid && note.system === false &&
+        note.internal === false && (note.confidential === undefined || note.confidential === false) &&
+        jsonObject(note.author).id === target.authorId && typeof note.body === "string" && !/\p{Cs}/u.test(note.body) &&
+        createHash("sha256").update(note.body).digest("hex") === bodyDigest;
 }

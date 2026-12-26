@@ -50,10 +50,14 @@ async function fixture(t, { old = false, spaces = false, waitForAccess = true } 
   data.goals = [goal, { ...goal, goalId: "goal2", title: "首页回归", completedAt: 80 }];
   const topic = { ...main, isMain: false, title: goal.title, threadId: `t:${h.botId}:${h.accountId}:ct_${"a".repeat(32)}` };
   const active = () => store.getSnapshot().active;
+  // The initial grant also starts a topics-only refresh, which deliberately leaves threadsLoading false.
+  const initialThreads = t.mock.method(store, "refreshThreads");
   await store.openBot(h.nodeId, h.botId);
   assert.equal(active().connectionState, "connected");
   if (waitForAccess) await store.dshConnection(active().context, { action: "list" });
   await waitFor(() => store.coord.getSnapshot()?.busy === false && !active().threadsLoading);
+  await Promise.all(initialThreads.mock.calls.map(call => call.result));
+  initialThreads.mock.restore();
   const view = () => store.coordCenter.getSnapshot();
   const query = async text => {
     assert.equal(store.tryCoordQuery(text), true);

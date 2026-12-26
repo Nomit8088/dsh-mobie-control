@@ -60,12 +60,19 @@ function fixture({ mode = 'exclusive', owner = 'acc', actions = ['session.read',
 }
 
 test('collaboration capabilities require exclusive owner, actual services and negotiated permissions', async () => {
-  for (const options of [{ mode: 'shared' }, { owner: 'stranger' }, { actions: [] }]) {
+  for (const [options, expectedCode, expectedReason] of [
+    [{ mode: 'shared' }, 'protocol/unknown-method', undefined],
+    [{ owner: 'stranger' }, 'permission/denied', 'not-owner'],
+    [{ actions: [] }, 'permission/denied', 'missing-permission'],
+  ]) {
     const f = fixture(options);
     for (const method of collaborationMethods) {
       assert.ok(!f.caps().includes(method));
       f.connection.negotiatedCapabilities.push(method);
-      assert.equal((await f.rpc(method)).ok, false);
+      const res = await f.rpc(method);
+      assert.equal(res.ok, false);
+      assert.equal(res.error.code, expectedCode);
+      if (expectedReason) assert.equal(res.error.details?.reason, expectedReason);
     }
     assert.deepEqual(f.calls, []);
   }
@@ -79,8 +86,29 @@ test('collaboration capabilities require exclusive owner, actual services and ne
   f.services.subagents.prompt = undefined;
   assert.deepEqual(f.caps().filter(c => collaborationMethods.includes(c)), ['session/timeline/get', 'session/team/get']);
   f.connection.negotiatedCapabilities = [];
-  assert.equal((await f.rpc('session/team/get')).error.code, 'protocol/unsupported-capability');
+  const notNegotiated = await f.rpc('session/team/get');
+  assert.equal(notNegotiated.error.code, 'protocol/unsupported-capability');
+  assert.equal(notNegotiated.error.details?.reason, 'not-negotiated');
   assert.deepEqual(f.calls, []);
+});
+
+test('host/info intersects live collaboration availability with handshake negotiation', async () => {
+  const f = fixture();
+  // Start with no team write capability negotiated at handshake.
+  f.connection.negotiatedCapabilities = ['session/team/get'];
+  const info = await f.rpc('host/info');
+  assert.equal(info.value.caps.includes('session/team/get'), true);
+  assert.equal(info.value.caps.includes('session/team/update'), false);
+  const denied = await f.rpc('session/team/update', { operationId: randomUUID(), enabled: true });
+  assert.equal(denied.error.code, 'protocol/unsupported-capability');
+  assert.equal(denied.error.details?.reason, 'not-negotiated');
+  // Unloading agentTeams after handshake drops the cap from host/info and reports service-unavailable on call.
+  delete f.services.agentTeams;
+  const infoAfterUnload = await f.rpc('host/info');
+  assert.equal(infoAfterUnload.value.caps.includes('session/team/get'), false);
+  const unloaded = await f.rpc('session/team/get');
+  assert.equal(unloaded.error.code, 'protocol/unsupported-capability');
+  assert.equal(unloaded.error.details?.reason, 'service-unavailable');
 });
 
 test('session availability and live unload clear progress on already-negotiated reads', async () => {
@@ -227,12 +255,42 @@ test('a concurrent duplicate saves and notifies once; replay includes later repl
 test('team writes use the resolved root and recheck authority on either side of asynchronous work', async () => {
   const f = fixture();
   assert.deepEqual((await f.rpc('session/team/get')).value, { sessionId, enabled: false });
-  const update = () => f.rpc('session/team/update', { operationId: randomUUID(), enabled: true });
-  assert.deepEqual((await update()).value, { sessionId, enabled: true });
+  const update = (enabled = true) => f.rpc('session/team/update', { operationId: randomUUID(), enabled });
+  assert.deepEqual((await update(true)).value, { sessionId, enabled: true });
   f.services.agentTeams.setEnabled = async () => { throw new Error('path'); };
-  assert.equal((await update()).error.code, 'operation/unknown');
+  const unknown = await update(true);
+  assert.equal(unknown.error.code, 'operation/unknown');
+  assert.equal(unknown.error.details?.reason, 'state-applied-with-error');
+  assert.equal(unknown.error.details?.observedEnabled, true);
+  assert.equal(unknown.error.details?.requestedEnabled, true);
+  assert.doesNotMatch(JSON.stringify(unknown.error), /path/);
+  const busyErr = await update(false);
+  assert.equal(busyErr.error.code, 'operation/unknown');
+  assert.equal(busyErr.error.details?.reason, 'host-error');
+  assert.equal(busyErr.error.details?.observedEnabled, true);
+  f.services.agentTeams.setEnabled = async () => { throw Object.assign(new Error('busy'), { code: 'session/agent-busy' }); };
+  const hostRejected = await update(false);
+  assert.equal(hostRejected.error.code, 'session/agent-busy');
+  assert.equal(hostRejected.error.details?.reason, 'host-rejected');
+  assert.equal(hostRejected.error.details?.upstreamCode, 'session/agent-busy');
+  assert.equal(hostRejected.error.details?.observedEnabled, true);
+  f.services.agentTeams.setEnabled = async () => { throw Object.assign(new Error('db fail'), { code: 'SQLITE_READONLY' }); };
+  const storageRejected = await update(false);
+  assert.equal(storageRejected.error.code, 'control/operation-failed');
+  assert.equal(storageRejected.error.details?.reason, 'host-rejected');
+  assert.equal(storageRejected.error.details?.upstreamCode, 'SQLITE_READONLY');
+  // Silent no-op returns actual host state so the client reconciles.
+  f.services.agentTeams.setEnabled = async () => {};
+  assert.deepEqual((await update(false)).value, { sessionId, enabled: true });
+  // Non-boolean readback reports invalid-readback.
+  f.services.agentTeams.isEnabled = () => 'yes';
+  const badReadback = await f.rpc('session/team/get');
+  assert.equal(badReadback.error.code, 'control/operation-failed');
+  assert.equal(badReadback.error.details?.reason, 'invalid-readback');
   f.controller.resolveAgent = async () => { f.policy.exclusiveOwnerAccountId = 'other'; return { agent: f.agent }; };
-  assert.equal((await update()).error.code, 'protocol/unsupported-capability');
+  const ownerLost = await update(false);
+  assert.equal(ownerLost.error.code, 'permission/denied');
+  assert.equal(ownerLost.error.details?.reason, 'not-owner');
 });
 
 test('simultaneous child sends share a receipt; hidden, archived or mismatched targets cannot send', async () => {

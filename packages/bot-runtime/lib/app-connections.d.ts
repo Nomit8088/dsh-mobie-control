@@ -5,7 +5,7 @@ import { type BotRuntimeConfig } from "./config.ts";
 import { type ConnectorNetworkOptions } from "./connector-http.ts";
 import type { BotConnectorStatusItem } from "./connector-status.ts";
 import { type BotCTeamAction } from "./cteam-api.ts";
-import { type BotGitLabAction } from "./gitlab-api.ts";
+import { type BotGitLabAction, type GitLabIssueComment, type GitLabIssueTarget } from "./gitlab-api.ts";
 import { ObsidianVault } from "./obsidian-vault.ts";
 import type { BotSkillStore } from "./skill-store.ts";
 interface StoredConnection {
@@ -65,12 +65,36 @@ export declare class BotAppConnections {
             host: string;
         }[];
     };
+    /** Resolve a pasted issue link locally against a unique authorized base, including its port and subpath. */
+    resolveGitlabIssueLink(actor: AppConnectorAccess, projectUrl: string): {
+        instanceId: string;
+        revision: number;
+        projectId: string;
+    } | undefined;
+    /** Scope evidence reads and writes to one authorized instance. No credential or raw response escapes. */
+    private gitlabSession;
+    verifyGitlabProject(actor: AppConnectorAccess, instanceId: string, revision: number, signal: AbortSignal, assertAccess: () => void, id: number, path: string): Promise<boolean>;
+    gitlabComments(actor: AppConnectorAccess, instanceId: string, revision: number, signal: AbortSignal, assertAccess: () => void): {
+        snapshot: (action: GitLabIssueComment, requireCommentAccess?: boolean) => Promise<{
+            projectId: number;
+            path: string;
+            visibility: string;
+            issues: string;
+            issueId: number;
+            iid: number;
+            confidential: boolean;
+            updatedAt: string;
+            authorId: number;
+        }>;
+        post: (target: GitLabIssueTarget, body: string, consume: () => void) => Promise<string | number | undefined>;
+        inspect: (target: GitLabIssueTarget, noteId: number, digest: string) => Promise<boolean>;
+    };
     useGitlab(actor: AppConnectorAccess, action: BotGitLabAction, signal: AbortSignal, approval?: {
         revision: number;
     }): Promise<{
         action: string;
         items: {
-            kind: "project" | "file" | "blob" | "branch" | "issue" | "tree_entry" | "commit" | "merge_request" | "pipeline" | "job" | "note";
+            kind: "project" | "file" | "branch" | "issue" | "tree_entry" | "commit" | "merge_request" | "pipeline" | "job" | "note" | "blob";
             id?: string | number | undefined;
             iid?: number | undefined;
             projectId?: number | undefined;

@@ -1,7 +1,17 @@
 import { detectMemorySecret } from "./memory-guard.ts";
 import { RouteOptions } from "./route-options.ts";
+import { replyReadLabels } from "./reply-action-read.ts";
 import { CoordService } from "./coord-service.ts";
+import { PrivateService, privateApprovalEnabled, privateRecordsEnabled, replyActionsEnabled } from "./private-service.ts";
+import { DispatchConfigService, dispatchConfigEnabled, dispatchReceiptsEnabled } from "./dispatch-config-service.ts";
+import { dispatchOwnerKey } from "./dispatch-config-ledger.ts";
 import {
+  BOT_CAP_DISPATCH_CONFIG,
+  BOT_DISPATCH_LOOKUP_NAMESPACES,
+  isBotDispatchConfigMethod,
+  parseBotDispatchLookupArgs,
+  parseDispatchRecordsTasks,
+  BOT_CAP_PRIVATE_LEGACY_LIVE, type BotPendingConfirmation,
   BOT_CAP_ROUTE_OPTIONS, isBotRouteRpcMethod, parseBotRouteRpcArgs,
   BOT_CAP_COORD_PLAN, BOT_COORD_TOPICS_CHANGED, BOT_COORD_TOPICS_RESET, BOT_THREAD_MAX_PER_BOT, isBotCoordMethod, isBotCoordTopicId, parseBotCoordRpcArgs,
   BOT_CAP_TASKS,
@@ -42,11 +52,17 @@ import {
   BOT_CAP_THREAD_SUGGEST,
   BOT_CLI_CONNECTORS,
   BOT_DEFAULT_LIMITS,
+  BOT_GROUP_PUSH_MAX_ACCOUNTS,
   BOT_CAP_GROUPS,
   BOT_SHARED_GROUP_ANCHOR,
+  isAccountId,
   isBotGroupRpcMethod,
   isBotKnowledgeRpcMethod,
+  isBotPrivateMethod,
+  type BotPrivateRetryReadArgs,
   isBotSpaceRpcMethod,
+  makeBotGroupPushEventId,
+  makeBotPushEventId,
   type BotKnowledgeRpcMethod,
   type BotSpaceRpcMethod,
   type BotTurnSpaceRoute,
@@ -141,7 +157,11 @@ export interface BotWssServerOptions {
   readonly mcp?: BotMcpConnections;
   readonly mail?: BotMailConnections;
   readonly appConnections?: BotAppConnections;
+  readonly privateGitlab?: import("./private-gitlab.ts").PrivateGitlab;
+  readonly privateChat?: import("./config.ts").BotRuntimeConfig["privateChat"];
   readonly dshDispatch?: BotDshDispatch;
+  readonly dispatchConfig?: DispatchConfigService;
+  readonly accountDispatchConfigEnabled?: (accountId: string) => boolean;
   readonly coordPublisher?: () => import("./notifications.ts").BotNotificationPublisher | undefined;
   /** Node-config-only write switch (`dshTaskWritesEnabled(config)`). Default false. */
   readonly dshTaskWrites?: boolean;
@@ -218,9 +238,41 @@ export interface BotWssServerOptions {
     readonly confirmId: string;
     readonly at: number;
   }) => void;
+  readonly onGroupMessageCreated?: (event: {
+    readonly groupId: string;
+    readonly groupKind: "personal" | "shared";
+    readonly messageId: string;
+    readonly senderAccountId: string;
+    readonly mentionedAccountIds: readonly string[];
+    readonly at: number;
+    readonly onlineAccountIds: readonly string[];
+  }) => void;
+  readonly onGroupChainTerminal?: (event: {
+    readonly groupId: string;
+    readonly groupKind: "personal" | "shared";
+    readonly ownerAccountId: string;
+    readonly chainId: string;
+    readonly status: "completed" | "cancelled" | "partial" | "failed";
+    readonly at: number;
+    readonly onlineAccountIds: readonly string[];
+  }) => void;
+  readonly onGroupConfirmRequest?: (event: {
+    readonly groupId: string;
+    readonly ownerAccountId: string;
+    readonly confirmId: string;
+    readonly expiresAt: number;
+    readonly at: number;
+    readonly onlineAccountIds: readonly string[];
+  }) => void;
+  readonly onGroupConfirmClosed?: (event: {
+    readonly groupId: string;
+    readonly confirmId: string;
+    readonly at: number;
+  }) => void;
 }
 
 interface TurnBuffer {
+  readonly privateApproval: boolean;
   routeConnectionId?: string;
   readonly turnId: string;
   readonly requestId: string;
@@ -335,6 +387,9 @@ export class BotWssServer {
   readonly #engine: BotEngine;
   readonly #ledger: BotLedger;
   readonly #coord?: CoordService;
+  readonly #dispatchConfig?: DispatchConfigService;
+  readonly #privateService: PrivateService<ConnectionContext>;
+  readonly #restoredPreviews = new WeakMap<ConnectionContext, Set<string>>();
   readonly #sandbox: BotSandboxFs;
   readonly #groups: GroupOrchestrator;
   readonly #maxFrameBytes: number;
@@ -353,13 +408,15 @@ export class BotWssServer {
   readonly #turnsByReqKey = new Map<string, string>();
   readonly #pendingTurnSends = new Map<string, number>();
   readonly #personalRpcs = new Map<string, Set<Promise<void>>>();
+  readonly #privateRpcs = new Set<Promise<void>>();
   readonly #unsubscribeComputerState: (() => void) | null = null;
   #sweepTimer: NodeJS.Timeout | null = null;
   #requests = 0;
   #closing = false;
 
   get hasActiveWork() {
-    return this.#requests > 0 || this.#coord?.hasActiveWork || this.#options.dshDispatch?.hasActiveOperation;
+    return this.#requests > 0 || this.#privateService.hasActiveWork || this.#dispatchConfig?.hasActiveWork
+      || this.#coord?.hasActiveWork || this.#options.dshDispatch?.hasActiveOperation;
   }
 
   private async track(work: Promise<void>) {
@@ -383,6 +440,14 @@ export class BotWssServer {
     this.#maxBufferedEvents = options.maxBufferedEventsPerTurn ?? 2048;
     this.#maxRetainedTurnsPerUser = options.maxRetainedTurnsPerUser ?? 20;
     this.#now = options.now ?? (() => Date.now());
+    this.#dispatchConfig = options.dispatchConfig;
+    this.#privateService = new PrivateService(options, {
+      peers: this.#connections,
+      send: (peer, frame) => this.sendFrame(peer, frame),
+      visible: (session, owner, turnId) => this.turnVisible(session, { ...owner, turnId }),
+      coord: () => this.#coord,
+      dispatchConfig: () => this.#dispatchConfig,
+    });
     if (options.dshDispatch && typeof this.#admission.coordEnabled === "function" && this.#ledger.coord) {
       this.#coord = new CoordService(this.#ledger,this.#admission,options.dshDispatch,this.#now,
         (s,threadId,id) => this.#engine.readTaskText?.({...s.scope,threadId},id) ?? null,options.coordPublisher ?? (() => undefined));
@@ -390,6 +455,7 @@ export class BotWssServer {
         for (const peer of this.topicReaders(undefined, owner, id)) this.resetTopics(peer);
       };
       this.#ledger.coord.onChange = (row,lastSeq) => {
+        this.#privateService.invalidate(row, true);
         for (const conn of this.#connections) {
           const s = conn.session;
           if (!s?.context.coordView || conn.closed || !conn.coordWatch || s.accountId !== row.accountId || s.botId !== row.botId) continue;
@@ -486,6 +552,26 @@ export class BotWssServer {
     return false;
   }
 
+  getActiveGroupAccountIds(groupId: string): string[] {
+    const accounts: string[] = [];
+    for (const conn of this.#connections) {
+      if (
+        !conn.closed &&
+        conn.authenticated &&
+        conn.session &&
+        conn.ws.readyState === WebSocket.OPEN &&
+        (conn.groupWatches.has(groupId) || conn.session.groupScope?.groupId === groupId)
+      ) {
+        const accountId = conn.session.accountId;
+        if (isAccountId(accountId) && !accounts.includes(accountId)) {
+          accounts.push(accountId);
+          if (accounts.length >= BOT_GROUP_PUSH_MAX_ACCOUNTS) break;
+        }
+      }
+    }
+    return accounts;
+  }
+
   getActiveTurnSnapshot(botId: string, accountId: string): BotActiveTurnSnapshot | null {
     const userKey = this.userKey(botId, accountId);
     const ids = this.#turnsByUser.get(userKey);
@@ -530,10 +616,13 @@ export class BotWssServer {
     this.#port = addr.port;
     this.#listening = true;
 
+    this.#privateService.tick();
     this.#sweepTimer = setInterval(() => {
+      if (this.#closing) return;
       const accepting = this.#options.canStartWork?.() !== false;
-      if (!this.#closing && (accepting || this.#connections.size)) void this.track(this.sweepConnections());
+      if (accepting || this.#connections.size) void this.track(this.sweepConnections());
       if (accepting) this.#coord?.tick(this.#connections);
+      this.#privateService.tick();
     }, this.#accessCheckIntervalMs);
     this.#sweepTimer.unref?.();
 
@@ -542,6 +631,7 @@ export class BotWssServer {
 
   async close(): Promise<void> {
     this.#closing = true;
+    await this.#privateService.close();
     await this.#coord?.close();
     this.#unsubscribeComputerState?.();
     const groupsClosed = this.#groups.close();
@@ -562,6 +652,8 @@ export class BotWssServer {
       this.closeConnection(conn, 1001, "server shutting down");
     }
     this.#connections.clear();
+    // Let interrupted writes record their last proven state before closing SQLite.
+    await Promise.allSettled(this.#privateRpcs);
 
     await new Promise<void>(resolve => {
       this.#wss.close(() => resolve());
@@ -718,6 +810,42 @@ export class BotWssServer {
     return !!session && this.#options.dshDispatch?.canSee(session, hostId) === true;
   }
 
+  /** Broadcast CET-055 task state change strictly to sockets owning the same (node, account, bot). */
+  broadcastDispatchTaskChanged(intent: { dispatchId: string; attemptId: string; revision: number; topic: { threadId: string }; owner: string }): void {
+    for (const conn of this.#connections) {
+      const s = conn.session;
+      if (conn.closed || !s || !dispatchConfigEnabled(s)) continue;
+      if (!this.#admission.checkRuntimeAccess(s).allowed) continue;
+      if (nodeSha256Hex(Buffer.from(JSON.stringify([s.nodeId, s.accountId, s.botId]))) !== intent.owner) continue;
+      this.sendFrame(conn, {
+        t: "bot/private/changed",
+        schemaVersion: 1,
+        threadId: intent.topic.threadId,
+        kind: "task",
+        id: intent.attemptId,
+        revision: intent.revision,
+      });
+    }
+  }
+
+  broadcastDispatchPreview(notice: { ownerKey: string; threadId: string; originRef: string; originRevision: number; previewId: string }): void {
+    for (const conn of this.#connections) {
+      const s = conn.session;
+      if (conn.closed || !s || !dispatchConfigEnabled(s)) continue;
+      if (!this.#admission.checkRuntimeAccess(s).allowed) continue;
+      if (dispatchOwnerKey({ nodeId: s.nodeId, accountId: s.accountId, botId: s.botId }) !== notice.ownerKey) continue;
+      this.sendFrame(conn, {
+        t: "bot/private/changed",
+        schemaVersion: 1,
+        threadId: notice.threadId,
+        kind: "preview",
+        id: notice.previewId,
+        revision: notice.originRevision,
+        originRef: notice.originRef,
+      });
+    }
+  }
+
   private canSeeConfirmation(conn: ConnectionContext, turnId: string) {
     const owner = this.#turnsById.get(turnId)?.routeConnectionId;
     return !owner || (owner === conn.id && conn.route?.sourceMessageId === `user:${turnId}`);
@@ -738,6 +866,9 @@ export class BotWssServer {
         effectiveFrame = { ...frame, toolName: "tool", toolCallId: "tool" };
       }
 
+      if (frame.t === "bot/confirm/request" && conn.session) {
+        effectiveFrame = { ...frame, confirmation: this.confirmationFor(conn.session, frame.confirmation) };
+      }
       if (frame.t === "bot/confirm/request" && isDshWriteTool(frame.confirmation.toolName)
         && (!this.canSeeConfirmation(conn, frame.turnId) || !this.canSeeDshHost(conn.session, frame.confirmation.argsPreview.hostId))) {
         effectiveFrame = { t: "bot/tool/progress", turnId: frame.turnId, threadId: frame.threadId,
@@ -761,7 +892,7 @@ export class BotWssServer {
             ...plainTerminal,
             ...(supportsSources && sources !== undefined ? { sources } : {}),
             ...(supportsSources && connectorHints !== undefined ? { connectorHints } : {}),
-            ...(supportsSources && assistantMessageId !== undefined ? { assistantMessageId } : {}),
+            ...((supportsSources || (conn.session && privateRecordsEnabled(conn.session))) && assistantMessageId !== undefined ? { assistantMessageId } : {}),
             ...(supportsMemory && memoryEvents !== undefined ? { memoryEvents } : {}),
             ...(visibleDispatches?.length ? { dshDispatches: visibleDispatches } : {}),
             ...(supportsThreadSuggest && threadSuggestion !== undefined ? { threadSuggestion } : {}),
@@ -827,6 +958,7 @@ export class BotWssServer {
       closedSignal: new AbortController(),
     };
     this.#connections.add(conn);
+    conn.closedSignal.signal.addEventListener("abort", () => this.#ledger.replyActions?.disconnect(conn.id), { once: true });
 
     ws.on("message", (data: RawData) => {
       void this.track(this.onClientMessage(conn, data));
@@ -1239,9 +1371,11 @@ export class BotWssServer {
           step.session.botId,
           step.session.accountId,
         );
-        const accepted = liveActive
-          ? { ...step.frame.context, activeTurn: liveActive }
-          : step.frame.context;
+        const activeBuffer = liveActive && this.#turnsById.get(liveActive.turnId);
+        const accepted = {
+          ...step.frame.context,
+          activeTurn: activeBuffer && this.turnVisible(step.session, activeBuffer) ? liveActive : null,
+        };
         // P7: confirmations of turns this session may not replay stay out of the accepted context.
         const context = accepted.pendingConfirmations
           ? { ...accepted, pendingConfirmations: this.visibleConfirmations(step.session, accepted.pendingConfirmations.filter(item =>
@@ -1285,7 +1419,8 @@ export class BotWssServer {
 
     const session = conn.session;
     const request = this.handleRpc(conn, session, frame, fence.policy);
-    if (session.scope.personalDefinitionRevision === undefined) {
+    if (isBotPrivateMethod(frame.method)) this.#privateRpcs.add(request);
+    else if (session.scope.personalDefinitionRevision === undefined) {
       await request;
       return;
     }
@@ -1296,6 +1431,7 @@ export class BotWssServer {
     try {
       await request;
     } finally {
+      this.#privateRpcs.delete(request);
       pending.delete(request);
       if (pending.size === 0) this.#personalRpcs.delete(key);
     }
@@ -1469,7 +1605,11 @@ export class BotWssServer {
         const bot = this.#admission.getBotConfig(member.memberId);
         const owned = bot?.ownerAccountId === group.ownerAccountId ? bot : undefined;
         const avatar = owned?.avatar;
-        return { botId: member.memberId, displayName: member.displayAlias ?? owned?.displayName ?? member.memberId,
+        const historyName = owned?.displayName?.trim() || member.displayAlias?.trim()
+          ? undefined
+          : this.#ledger.groups.getLatestBotSenderName(group.groupId, member.memberId);
+        const displayName = owned?.displayName?.trim() || member.displayAlias?.trim() || historyName || "已删除 Bot";
+        return { botId: member.memberId, displayName,
           ...(isBotPersonalAvatar(avatar) ? { avatar } : {}), status: member.status,
           ready: member.status === "active" && (group.visibilityMode === "multi_account"
              ? owned !== undefined : !!this.#admission.resolveGroupSpeaker(session, member.memberId)) };
@@ -1534,27 +1674,120 @@ export class BotWssServer {
 
   /** Filter by current group scope at the point of emission. Multi-account fanout can supply a live member ACL here. */
   private broadcastGroupFrame(group: BotGroupRecord, frame: BotGroupPushFrame): void {
+    const groupKind = group.visibilityMode === "multi_account" ? "shared" : "personal";
+    let outgoing: BotGroupPushFrame = frame;
+    let notifyHumanMessage: { readonly messageId: string; readonly senderAccountId: string; readonly mentionedAccountIds: readonly string[]; readonly at: number } | null = null;
+    if (frame.t === "bot/group/message/created" && groupKind === "shared" && frame.message.senderKind === "account") {
+      const mentionedAccountIds = (frame.message.mentions ?? []).filter(isAccountId).slice(0, BOT_GROUP_PUSH_MAX_ACCOUNTS);
+      const kind = mentionedAccountIds.length > 0 ? "bot/group-mention" : "bot/group-message";
+      const pushEventId = makeBotGroupPushEventId(
+        this.#admission.nodeId,
+        group.groupId,
+        kind,
+        `msg:${frame.message.messageId}`,
+        nodeSha256Hex,
+      );
+      outgoing = { ...frame, pushEventId };
+      notifyHumanMessage = {
+        messageId: frame.message.messageId,
+        senderAccountId: frame.message.senderId,
+        mentionedAccountIds,
+        at: frame.message.createdAt,
+      };
+    } else if (frame.t === "bot/group/chain/started" && groupKind === "shared" && frame.message.senderKind === "account") {
+      const mentionedAccountIds = (frame.message.mentions ?? []).filter(isAccountId).slice(0, BOT_GROUP_PUSH_MAX_ACCOUNTS);
+      notifyHumanMessage = {
+        messageId: frame.message.messageId,
+        senderAccountId: frame.message.senderId,
+        mentionedAccountIds,
+        at: frame.message.createdAt,
+      };
+    } else if (
+      frame.t === "bot/group/chain/terminal" &&
+      groupKind === "personal" &&
+      (frame.status === "completed" || frame.status === "failed" || frame.status === "partial")
+    ) {
+      const pushEventId = makeBotGroupPushEventId(
+        this.#admission.nodeId,
+        group.groupId,
+        "bot/group-message",
+        `chain:${frame.chainId}`,
+        nodeSha256Hex,
+      );
+      outgoing = { ...frame, pushEventId };
+    } else if (frame.t === "bot/group/confirm/request" && groupKind === "personal") {
+      const pushEventId = makeBotGroupPushEventId(
+        this.#admission.nodeId,
+        group.groupId,
+        "bot/group-confirm-request",
+        `confirm:${frame.confirmation.confirmId}`,
+        nodeSha256Hex,
+      );
+      outgoing = { ...frame, pushEventId };
+    }
+
     for (const conn of this.#connections) {
       const session = conn.session;
       if (conn.closed || !session?.context.groups?.enabled || !this.isGroupViewer(session, group)
         || (!session.groupScope && !this.#admission.checkRuntimeAccess(session).allowed)) continue;
-      if (frame.t === "bot/group/changed") {
-        if (frame.change === "deleted") conn.groupWatches.delete(group.groupId);
+      if (outgoing.t === "bot/group/changed") {
+        if (outgoing.change === "deleted") conn.groupWatches.delete(group.groupId);
         else if (conn.groupWatches.has(group.groupId)) conn.groupWatches.set(group.groupId, group.revision);
-        this.sendFrame(conn, frame);
+        this.sendFrame(conn, outgoing);
         continue;
       }
       if (group.visibilityMode === "single_account" && !conn.groupWatches.has(group.groupId)) continue;
-      if (group.visibilityMode === "multi_account" && (frame.t === "bot/group/confirm/request" || frame.t === "bot/group/confirm/closed")) continue;
-      if (frame.t === "bot/group/confirm/request" && isDshWriteTool(frame.confirmation.toolName)
-        && !this.canSeeDshHost(this.#admission.resolveGroupSpeaker(session, frame.speakerBotId), frame.confirmation.argsPreview.hostId)) continue;
-      if (frame.t === "bot/group/turn/terminal" && frame.message) {
-        const message = this.groupMessageForViewer(session, frame.message);
+      if (group.visibilityMode === "multi_account" && (outgoing.t === "bot/group/confirm/request" || outgoing.t === "bot/group/confirm/closed")) continue;
+      if (outgoing.t === "bot/group/confirm/request" && isDshWriteTool(outgoing.confirmation.toolName)
+        && !this.canSeeDshHost(this.#admission.resolveGroupSpeaker(session, outgoing.speakerBotId), outgoing.confirmation.argsPreview.hostId)) continue;
+      if (outgoing.t === "bot/group/turn/terminal" && outgoing.message) {
+        const message = this.groupMessageForViewer(session, outgoing.message);
         const { metadata: _metadata, ...plain } = message;
-        this.sendFrame(conn, { ...frame, message }, () => ({ ...frame, message: plain }));
+        const turnFrame = outgoing;
+        this.sendFrame(conn, { ...turnFrame, message }, () => ({ ...turnFrame, message: plain }));
       } else {
-        this.sendFrame(conn, frame);
+        this.sendFrame(conn, outgoing);
       }
+    }
+
+    const onlineAccountIds = this.getActiveGroupAccountIds(group.groupId);
+    if (notifyHumanMessage && isAccountId(notifyHumanMessage.senderAccountId)) {
+      this.#options.onGroupMessageCreated?.({
+        groupId: group.groupId,
+        groupKind: "shared",
+        messageId: notifyHumanMessage.messageId,
+        senderAccountId: notifyHumanMessage.senderAccountId,
+        mentionedAccountIds: notifyHumanMessage.mentionedAccountIds,
+        at: notifyHumanMessage.at,
+        onlineAccountIds,
+      });
+    } else if (outgoing.t === "bot/group/chain/terminal" && groupKind === "personal") {
+      if (outgoing.status === "completed" || outgoing.status === "failed" || outgoing.status === "partial") {
+        this.#options.onGroupChainTerminal?.({
+          groupId: group.groupId,
+          groupKind: "personal",
+          ownerAccountId: group.ownerAccountId,
+          chainId: outgoing.chainId,
+          status: outgoing.status,
+          at: outgoing.finishedAt,
+          onlineAccountIds,
+        });
+      }
+    } else if (outgoing.t === "bot/group/confirm/request" && groupKind === "personal") {
+      this.#options.onGroupConfirmRequest?.({
+        groupId: group.groupId,
+        ownerAccountId: group.ownerAccountId,
+        confirmId: outgoing.confirmation.confirmId,
+        expiresAt: outgoing.confirmation.expiresAt,
+        at: outgoing.confirmation.createdAt,
+        onlineAccountIds,
+      });
+    } else if (outgoing.t === "bot/group/confirm/closed" && groupKind === "personal") {
+      this.#options.onGroupConfirmClosed?.({
+        groupId: group.groupId,
+        confirmId: outgoing.confirmId,
+        at: this.#now(),
+      });
     }
   }
 
@@ -1717,7 +1950,10 @@ export class BotWssServer {
    * P7 replay/subscribe gate. A turn of a bound topic or a turn that ran in a space is visible only to a
    * spaces session whose live route to that topic still reaches the same space; others are unchanged.
    */
-  private turnVisible(session: BotSessionActor, buf: Pick<TurnBuffer, "botId" | "accountId" | "threadId" | "space">): boolean {
+  private turnVisible(session: BotSessionActor, buf: Pick<TurnBuffer, "botId" | "accountId" | "threadId" | "space"> & { turnId?: string }): boolean {
+    if (session.groupScope || session.botId !== buf.botId || session.accountId !== buf.accountId
+      || buf.threadId.startsWith("group:") || isBotCoordTopicId(buf.threadId)
+      || (!session.context.threadsSummary && buf.threadId !== botMainThreadId(session.botId, session.accountId))) return false;
     const bound = this.#ledger.spaces.threadScope(buf.botId, buf.accountId, buf.threadId);
     if (!bound && !buf.space) return true;
     const spaces = this.#options.spaces;
@@ -1726,23 +1962,35 @@ export class BotWssServer {
     const live = actor();
     if (!live) return false;
     try {
-      if (buf.space?.mode === "temporary") return spaces.router.allowedSpace(live, buf.space.spaceId) !== undefined;
+      if (buf.space?.mode === "temporary") {
+        const context = this.#ledger.spaces.context(buf.botId, buf.accountId, buf.space.contextId);
+        return context?.spaceId === buf.space.spaceId && context.displayThreadId === buf.threadId && context.messageId === `user:${buf.turnId}`
+          && spaces.router.allowedSpace(live, buf.space.spaceId) !== undefined;
+      }
       const route = spaces.router.route(actor);
       route.grant.check();
-      return route.mode === "primary" && route.spaceId !== null && (!buf.space || route.spaceId === buf.space.spaceId);
+      return route.mode === "primary" && route.spaceId !== null
+        && (!buf.space || (route.spaceId === buf.space.spaceId && route.contextId === buf.space.contextId));
     } catch {
       return false;
     }
   }
 
+  private confirmationFor(session: BotAuthenticatedSession, item: BotPendingConfirmation): BotPendingConfirmation {
+    // Only a retained originating turn proves the legacy route. Missing records prove nothing.
+    return session.context.negotiatedCaps.includes(BOT_CAP_PRIVATE_LEGACY_LIVE) && privateApprovalEnabled(session)
+      && this.#turnsById.get(item.turnId)?.privateApproval === false && !isDshWriteTool(item.toolName)
+      ? { ...item, legacyLive: true } : item;
+  }
+
   /** Pending confirmations a session may see: same rules as turn replay. */
-  private visibleConfirmations<T extends { readonly turnId: string }>(session: BotSessionActor, items: readonly T[]): T[] {
+  private visibleConfirmations(session: BotAuthenticatedSession, items: readonly BotPendingConfirmation[]) {
     return items.filter(item => {
       const buf = this.#turnsById.get(item.turnId);
       if (buf) return this.turnVisible(session, buf);
-      const threadId = this.#ledger.getTurnById(item.turnId)?.threadId;
-      return threadId === undefined || this.topicVisible(session, threadId);
-    });
+      const turn = this.#ledger.getTurnById(item.turnId);
+      return !!turn && this.turnVisible(session, turn);
+    }).map(item => this.confirmationFor(session, item));
   }
 
   private taskScope(session: BotAuthenticatedSession, threadId: string) {
@@ -1905,6 +2153,7 @@ export class BotWssServer {
   }
 
   private notifyThreadReset(sender: ConnectionContext, owner: BotAuthenticatedSession, threadId: string): void {
+    this.#privateService.invalidate({ ...owner, threadId });
     // Keep durable request digests, but never replay the erased transcript through turn/subscribe.
     const key = this.userKey(owner.botId, owner.accountId);
     const retained = this.#turnsByUser.get(key);
@@ -1955,10 +2204,91 @@ export class BotWssServer {
         this.sendFrame(conn, { t: "res", id: frame.id, ok: true, value });
         return;
       }
+      if (isBotDispatchConfigMethod(frame.method)) {
+        if (!this.#dispatchConfig || !dispatchConfigEnabled(session)) throw new BotError("capability/unavailable");
+        if (!("threadId" in frame.args)) throw new BotError("protocol/args-invalid");
+        const threadId = this.resolveSessionThreadId(session, String(frame.args.threadId));
+        if (threadId !== frame.args.threadId || !this.turnVisible(session, { ...session.scope, threadId })) throw scopeDenied();
+        const value = await this.#dispatchConfig.rpc(session, frame.method, frame.args, conn.closedSignal.signal);
+        if (conn.closed || !this.#admission.checkRuntimeAccess(session).allowed) return;
+        const response = { t: "res", id: frame.id, ok: true, value } as const;
+        if (Buffer.byteLength(encodeBotFrame(response)) > this.#maxFrameBytes) throw new BotError("transport/frame-too-large");
+        this.sendFrame(conn, response);
+        return;
+      }
+      if (frame.method === "bot/private/lookup" && "namespace" in frame.args
+        && (BOT_DISPATCH_LOOKUP_NAMESPACES as readonly string[]).includes(String(frame.args.namespace))) {
+        if (!this.#dispatchConfig || !dispatchConfigEnabled(session)) throw new BotError("capability/unavailable");
+        const args = parseBotDispatchLookupArgs(frame.args);
+        if (!args) throw new BotError("protocol/args-invalid");
+        const threadId = this.resolveSessionThreadId(session, args.threadId);
+        if (threadId !== args.threadId || !this.turnVisible(session, { ...session.scope, threadId })) throw scopeDenied();
+        const value = this.#dispatchConfig.lookup(session, args);
+        if (conn.closed || !this.#admission.checkRuntimeAccess(session).allowed) return;
+        this.sendFrame(conn, { t: "res", id: frame.id, ok: true, value });
+        return;
+      }
+      if (isBotPrivateMethod(frame.method)) {
+        if (!privateRecordsEnabled(session)) throw new BotError("capability/unavailable");
+        if (!("threadId" in frame.args)) throw new BotError("protocol/args-invalid");
+        const threadId = this.resolveSessionThreadId(session, frame.args.threadId);
+        if (threadId !== frame.args.threadId || !this.turnVisible(session, { ...session.scope, threadId })) throw scopeDenied();
+        const rawValue = await this.#privateService.rpc(conn, session, frame.method, frame.args, async retry => {
+          const sent = await this.rpcTurnSend(conn, session, { requestId: retry.requestId, threadId, text: "重新查询" }, livePerms, retry);
+          return sent.turnId;
+        }, async (requestId, turnId, action) => {
+          const text = replyReadLabels[action.kind];
+          const sent = await this.rpcTurnSend(conn, session, { requestId, threadId, text }, livePerms, undefined, { turnId, action });
+          if (sent.turnId !== turnId) throw new BotError("private/conflict");
+        });
+        let value = rawValue;
+        if (frame.method === "bot/private/records" && this.#dispatchConfig && dispatchConfigEnabled(session) && rawValue && typeof rawValue === "object") {
+          const spaceId = "spaceId" in frame.args && typeof frame.args.spaceId === "string" ? frame.args.spaceId : undefined;
+          const contextId = "contextId" in frame.args && typeof frame.args.contextId === "string" ? frame.args.contextId : undefined;
+          const tasks = parseDispatchRecordsTasks(this.#dispatchConfig.tasksForRecords(session, {
+            threadId, ...(spaceId ? { spaceId } : {}), ...(contextId ? { contextId } : {}),
+          }));
+          if (!tasks) throw new BotError("internal/error");
+          value = { ...(rawValue as unknown as Record<string, unknown>), tasks } as typeof rawValue;
+        }
+        if (conn.closed || !this.#admission.checkRuntimeAccess(session).allowed) return;
+        const response = { t: "res", id: frame.id, ok: true, value } as const;
+        if (Buffer.byteLength(encodeBotFrame(response)) > this.#maxFrameBytes) throw new BotError("transport/frame-too-large");
+        this.sendFrame(conn, response);
+        if (frame.method === "bot/private/records" && this.#dispatchConfig && dispatchConfigEnabled(session) && !conn.closed) {
+          const spaceId = "spaceId" in frame.args && typeof frame.args.spaceId === "string" ? frame.args.spaceId : undefined;
+          const contextId = "contextId" in frame.args && typeof frame.args.contextId === "string" ? frame.args.contextId : undefined;
+          const pending = this.#dispatchConfig.latestPendingPreview(session, {
+            threadId, ...(spaceId ? { spaceId } : {}), ...(contextId ? { contextId } : {}),
+          });
+          if (pending) {
+            let sent = this.#restoredPreviews.get(conn);
+            if (!sent) { sent = new Set(); this.#restoredPreviews.set(conn, sent); }
+            if (!sent.has(pending.previewId)) {
+              sent.add(pending.previewId);
+              this.sendFrame(conn, {
+                t: "bot/private/changed",
+                schemaVersion: 1,
+                threadId,
+                kind: "preview",
+                id: pending.previewId,
+                originRef: pending.originRef,
+                revision: pending.originRevision,
+              });
+            }
+          }
+        }
+        return;
+      }
       if (isBotCoordMethod(frame.method)) {
         if (!this.#coord) throw new BotError("capability/unavailable");
         const args = parseBotCoordRpcArgs(frame.method,frame.args);
         if (!args || !livePerms?.dshDispatch || this.resolveSessionThreadId(session,args.threadId) !== args.threadId) throw new BotError("permission/denied");
+        if (frame.method === "bot/dispatch/decide" && "confirmId" in args
+          && (this.#ledger.dispatchConfig.hasPreviewForConfirm(args.confirmId) || dispatchConfigEnabled(session)
+            || this.#options.accountDispatchConfigEnabled?.(session.accountId) === true)) {
+          throw new BotError("dispatch/config-mismatch", "use bot/dispatch/confirm with model selection preview");
+        }
         if ((frame.method === "bot/coord/plan" || frame.method === "bot/coord/hold" || frame.method === "bot/coord/cancel")
           && (session.context.coordPlan !== true || !session.context.negotiatedCaps.includes(BOT_CAP_COORD_PLAN))) {
           throw new BotError("capability/unavailable");
@@ -2518,6 +2848,7 @@ export class BotWssServer {
           const actor = appConnectorAccessForSession(this.#admission, session);
           if (frame.method === "bot/gitlab/connection" && session.context.gitlabConnection === true) {
             value = await connectors.gitlab(actor, frame.args, conn.closedSignal.signal);
+            if (!["view", "list", "test"].includes(frame.args.action)) this.#privateService.invalidate({ accountId: session.accountId });
           } else if (frame.method === "bot/cteam/connection" && session.context.cteamConnection === true && livePerms.enterpriseConnectors === true) {
             value = await connectors.cteam(actor, frame.args, conn.closedSignal.signal);
           } else if (frame.method === "bot/obsidian/connection" && session.context.obsidianConnection === true) {
@@ -2532,6 +2863,17 @@ export class BotWssServer {
             || this.#admission.getBotConfig(session.botId)?.ownerAccountId !== session.accountId) {
             throw new BotError("permission/denied");
           }
+          if (dispatchConfigEnabled(session) || this.#options.accountDispatchConfigEnabled?.(session.accountId) === true) {
+            const pAction = frame.args && typeof frame.args === "object" ? (frame.args as { action?: unknown }).action : undefined;
+            if (pAction === "enqueue" || pAction === "edit") {
+              throw new BotError("dispatch/config-mismatch", "personal queue writes require dispatch-config preview confirmation");
+            }
+            if (pAction === "list") {
+              const pArgs = frame.args as { hostId: string; sessionId: string };
+              value = this.#ledger.personal.inspect(session, pArgs.hostId, pArgs.sessionId);
+              break;
+            }
+          }
           value = await this.#ledger.personal.request(session, frame.args, conn.closedSignal.signal);
           if (conn.closed || !this.#admission.checkRuntimeAccess(session).allowed) return;
           break;
@@ -2545,8 +2887,7 @@ export class BotWssServer {
           value = await this.rpcTurnSend(conn, session, frame.args, livePerms);
           break;
         case "bot/turn/cancel":
-          await this.rpcTurnCancel(session, frame.args);
-          value = { cancelled: true, turnId: frame.args.turnId };
+          value = await this.rpcTurnCancel(session, frame.args);
           break;
         case "bot/turn/subscribe":
           value = this.rpcTurnSubscribe(conn, session, frame.args);
@@ -2570,12 +2911,16 @@ export class BotWssServer {
           const supportsSources = session.context.turnSources === true;
           const supportsMemory = session.context.memory?.enabled === true;
           const supportsThreadSuggest = session.context.negotiatedCaps.includes(BOT_CAP_THREAD_SUGGEST);
+          const supportsDispatchReceipts = dispatchReceiptsEnabled(session);
           const filteredItems = page.items.map(item => {
-            const { sources, connectorHints, memoryEvents, dshDispatches, threadSuggestion, ...plain } = item;
+            const { turnId, dispatchReceipt, sources, connectorHints, memoryEvents, dshDispatches, threadSuggestion, ...plain } = item;
             const visibleDispatches = dshDispatches?.filter(receipt => this.canSeeDshHost(session, receipt.hostId));
+            const visibleReceipt = dispatchReceipt && this.canSeeDshHost(session, dispatchReceipt.hostId) ? dispatchReceipt : undefined;
             return {
               ...(visibleDispatches?.length ? { dshDispatches: visibleDispatches } : {}),
               ...plain,
+              ...(supportsDispatchReceipts && turnId !== undefined ? { turnId } : {}),
+              ...(supportsDispatchReceipts && visibleReceipt !== undefined ? { dispatchReceipt: visibleReceipt } : {}),
               ...(supportsSources && sources !== undefined ? { sources } : {}),
               ...(supportsSources && connectorHints !== undefined ? { connectorHints } : {}),
               ...(supportsMemory && memoryEvents !== undefined ? { memoryEvents } : {}),
@@ -2585,22 +2930,31 @@ export class BotWssServer {
           const filteredPage = { ...page, items: filteredItems };
           const response = { t: "res", id: frame.id, ok: true, value: filteredPage } as const;
           const hasOptionalMeta = filteredItems.some(
-            item => item.sources !== undefined || item.connectorHints !== undefined || item.memoryEvents !== undefined
+            item => item.turnId !== undefined || item.dispatchReceipt !== undefined
+              || item.sources !== undefined || item.connectorHints !== undefined || item.memoryEvents !== undefined
               || item.dshDispatches !== undefined || item.threadSuggestion !== undefined,
           );
           this.sendFrame(conn, response, hasOptionalMeta ? () => ({
             ...response,
             value: {
               ...page,
-              items: page.items.map(({ sources, connectorHints, memoryEvents, dshDispatches, threadSuggestion, ...item }) => item),
+              items: page.items.map(({ turnId, dispatchReceipt, sources, connectorHints, memoryEvents, dshDispatches, threadSuggestion, ...item }) => item),
             },
           }) : undefined);
           return;
         }
         case "bot/confirm/respond": {
-          if (this.isGroupTurn(frame.args.turnId)) throw new BotError("confirm/not-found");
+          if (this.isGroupTurn(frame.args.turnId) || this.#ledger.privateRecords?.detached(frame.args.turnId)) {
+            throw new BotError("confirm/not-found");
+          }
           const pending = this.#ledger.listPendingConfirmations(session.botId, session.accountId, this.#now())
             .find(item => item.confirmId === frame.args.confirmId);
+          if (pending && !this.visibleConfirmations(session, [pending]).length) throw scopeDenied();
+          if (pending && !isDshWriteTool(pending.toolName) && frame.args.decision.approved) {
+            const origin = this.#turnsById.get(pending.turnId);
+            if (!origin || (origin.privateApproval && !this.#ledger.privateRecords.card(
+              { ...session.scope, threadId: origin.threadId }, pending.confirmId))) throw new BotError("confirm/not-found");
+          }
           if (pending && isDshWriteTool(pending.toolName) && (!this.canSeeConfirmation(conn, pending.turnId)
             || !this.canSeeDshHost(session, pending.argsPreview.hostId))) {
             throw new BotError("permission/denied");
@@ -2948,7 +3302,10 @@ export class BotWssServer {
     session: BotAuthenticatedSession,
     args: Extract<BotReqFrame, { method: "bot/turn/send" }>["args"],
     livePerms?: BotAccountPermissions,
+    retryRead?: BotPrivateRetryReadArgs,
+    read?: { turnId: string; action: NonNullable<BotSendTurnInput["replyAction"]> },
   ): Promise<Record<string, unknown>> {
+    const dedicated = !!(retryRead || read);
     const threadId = this.resolveSessionThreadId(session, args.threadId);
     // P7: only sessions that negotiated spaces may target a space or use a topic bound to one.
     const spaces = this.#options.spaces?.negotiated(session) ? this.#options.spaces : undefined;
@@ -2962,6 +3319,8 @@ export class BotWssServer {
           threadId,
           attachments: (args.attachments ?? []).map(a => ({ id: a.attachmentId, sha256: a.sha256 })),
           modelOverride: args.modelOverride ?? null,
+          ...(retryRead ? { retryRead } : {}),
+          ...(read ? { replyAction: read.action } : {}),
           ...(args.spaceTarget !== undefined ? { spaceTarget: args.spaceTarget } : {}),
         }),
         "utf8",
@@ -2974,6 +3333,7 @@ export class BotWssServer {
     if (existingTurnId) {
       const existingBuf = this.#turnsById.get(existingTurnId);
       if (existingBuf) {
+        if (!this.turnVisible(session, existingBuf)) throw scopeDenied();
         if (existingBuf.argsDigest !== argsDigest) {
           throw new BotError("turn/request-id-conflict");
         }
@@ -2991,9 +3351,10 @@ export class BotWssServer {
       }
     }
 
-    const turnId = `turn_${randomBytes(10).toString("base64url")}`;
+    const turnId = read?.turnId ?? `turn_${randomBytes(10).toString("base64url")}`;
     const controller = new AbortController();
     const buf: TurnBuffer = {
+      privateApproval: !dedicated && privateApprovalEnabled(session),
       turnId,
       requestId: args.requestId,
       botId: session.botId,
@@ -3066,8 +3427,8 @@ export class BotWssServer {
       // Fail fast on a bound topic the session may no longer use (the engine re-checks every step).
       if (!spaceTarget && this.#ledger.spaces.threadScope(session.botId, session.accountId, threadId)) spaces.router.route(spaceActor);
     }
-    const tools = await this.resolveTurnTools(session, assertAccess, livePerms);
-    if (session.context.tasks && !args.attachments?.length && this.#options.dshDispatch?.usable(session)
+    const tools = dedicated ? {} : await this.resolveTurnTools(session, assertAccess, livePerms);
+    if (!dedicated && session.context.tasks && !args.attachments?.length && this.#options.dshDispatch?.usable(session)
       && !spaceTarget && this.#ledger.spaces.threadScope(session.botId, session.accountId, threadId) === null) {
       this.#ledger.rememberTaskInput(this.taskScope(session,threadId),`user:${turnId}`,args.text);
     }
@@ -3091,12 +3452,23 @@ export class BotWssServer {
     };
     if (conn.coordThread !== threadId) delete conn.coordWatch;
     conn.coordThread = threadId;
-    const personalText = !spaceTarget && !args.attachments?.length && !this.#ledger.spaces.threadScope(session.botId,session.accountId,threadId)
+    const personalText = !dedicated && !spaceTarget && !args.attachments?.length && !this.#ledger.spaces.threadScope(session.botId,session.accountId,threadId)
       ? args.text : undefined;
     const iterable = this.#engine.sendTurnStream({
       ...(personalText !== undefined ? this.#coord?.hooks(conn,session,threadId,turnId,assertAccess,personalText) : {}),
       scope: threadId === session.scope.threadId ? session.scope : { ...session.scope, threadId },
-      ...(session.context.routeOptions && !args.attachments?.length ? { routeChoice } : {}),
+      ...(!dedicated && session.context.routeOptions && !args.attachments?.length ? { routeChoice } : {}),
+      ...(this.#dispatchConfig && dispatchConfigEnabled(session) ? {
+        presentDispatchSheet: async choice =>
+          this.#dispatchConfig!.presentVerified(session, { threadId }, turnId, `user:${turnId}`, choice, controller.signal),
+        pendingDispatchContext: this.#dispatchConfig.pendingContextSummary(session, { threadId }),
+        dispatchContextSummary: this.#dispatchConfig.dispatchContextSummary(session, { threadId }),
+      } : {}),
+      ...(privateRecordsEnabled(session) ? { privateRecords: true } : {}),
+      ...(replyActionsEnabled(session) ? { replyActions: true } : {}),
+      ...(read ? { replyAction: read.action, appConnectorActor: appConnectorAccessForSession(this.#admission, session) } : {}),
+      ...(buf.privateApproval ? { privateApproval: true } : {}),
+      ...(retryRead ? { retryRead } : {}),
       turnId,
       requestId: args.requestId,
       threadId,
@@ -3104,7 +3476,7 @@ export class BotWssServer {
       attachments: args.attachments,
       modelOverride: args.modelOverride,
       signal: controller.signal,
-      ...(session.context.negotiatedCaps.includes(BOT_CAP_THREAD_SUGGEST) ? { threadSuggest: true } : {}),
+      ...(!dedicated && session.context.negotiatedCaps.includes(BOT_CAP_THREAD_SUGGEST) ? { threadSuggest: true } : {}),
       ...tools,
       ...(spaceActor ? { spaceActor } : {}),
       ...(spaceTarget ? { spaceTarget } : {}),
@@ -3114,14 +3486,15 @@ export class BotWssServer {
 
     // Wait for the first event before replying so preflight errors surface directly on the RPC response.
     // Status queries can see the pending send before preflight writes an intent or registers a live buffer.
-    this.#pendingTurnSends.set(rk, (this.#pendingTurnSends.get(rk) ?? 0) + 1);
+    const pendingKey = JSON.stringify([rk, threadId]);
+    this.#pendingTurnSends.set(pendingKey, (this.#pendingTurnSends.get(pendingKey) ?? 0) + 1);
     let firstStep: IteratorResult<BotStreamEvent>;
     try {
       firstStep = await (this.#coord ? this.#coord.withSource(conn, session, () => iterator.next(), turnId, personalText) : iterator.next());
     } finally {
-      const remaining = this.#pendingTurnSends.get(rk)! - 1;
-      if (remaining > 0) this.#pendingTurnSends.set(rk, remaining);
-      else this.#pendingTurnSends.delete(rk);
+      const remaining = this.#pendingTurnSends.get(pendingKey)! - 1;
+      if (remaining > 0) this.#pendingTurnSends.set(pendingKey, remaining);
+      else this.#pendingTurnSends.delete(pendingKey);
     }
     if (firstStep.done) {
       throw new BotError("turn/failed", "turn stream ended without events");
@@ -3167,6 +3540,7 @@ export class BotWssServer {
   }
 
   private registerTurnBuffer(buf: TurnBuffer): void {
+    this.#privateService.invalidate(buf);
     this.#turnsById.set(buf.turnId, buf);
     const rk = this.reqKey(buf.botId, buf.accountId, buf.requestId);
     this.#turnsByReqKey.set(rk, buf.turnId);
@@ -3237,6 +3611,14 @@ export class BotWssServer {
           threadId: event.threadId,
           seq,
           confirmation: event.confirmation,
+          pushEventId: makeBotPushEventId(
+            this.#admission.nodeId,
+            buf.botId,
+            "bot/confirm-request",
+            buf.threadId,
+            `${buf.botId}:${buf.accountId}:${event.confirmation.confirmId}`,
+            nodeSha256Hex,
+          ),
         };
         break;
       case "confirm_closed":
@@ -3272,6 +3654,18 @@ export class BotWssServer {
           ...(event.deliverables !== undefined ? { deliverables: event.deliverables } : {}),
           ...(event.error !== undefined ? { error: event.error } : {}),
           finishedAt: event.finishedAt,
+          ...(!this.#ledger.privateRecords?.detached(buf.turnId) && (event.status === "completed" || event.status === "failed" || event.status === "incomplete")
+            ? {
+                pushEventId: makeBotPushEventId(
+                  this.#admission.nodeId,
+                  buf.botId,
+                  "bot/turn-ended",
+                  buf.threadId,
+                  `${buf.botId}:${buf.accountId}:${event.turnId}`,
+                  nodeSha256Hex,
+                ),
+              }
+            : {}),
         };
         break;
     }
@@ -3293,6 +3687,13 @@ export class BotWssServer {
         buf.subscribers.delete(sub);
         continue;
       }
+      if (buf.space && !this.turnVisible(sub.session, buf)) {
+        // End an existing subscription without leaking a late delta, result, tool arguments or evidence.
+        this.sendFrame(sub, { t: "bot/turn/terminal", turnId: buf.turnId, requestId: buf.requestId,
+          threadId: buf.threadId, seq, status: "failed", finishedAt: this.#now(), error: new BotError("permission/denied").toWire() });
+        buf.subscribers.delete(sub);
+        continue;
+      }
       const lastSent = sub.lastSentSeqByTurn.get(buf.turnId) ?? 0;
       if (seq > lastSent) {
         this.sendFrame(sub, frame);
@@ -3301,7 +3702,8 @@ export class BotWssServer {
     }
 
     if (event.type === "terminal") {
-      if (!this.#ledger.coord.detached(buf.turnId)) this.#options.onTurnTerminal?.({
+      this.#privateService.tick();
+      if (!this.#ledger.coord.detached(buf.turnId) && !this.#ledger.privateRecords?.detached(buf.turnId)) this.#options.onTurnTerminal?.({
         botId: buf.botId,
         accountId: buf.accountId,
         threadId: buf.threadId,
@@ -3375,7 +3777,10 @@ export class BotWssServer {
 
     const record = this.#ledger.getTurnByRequestId(session.botId, session.accountId, requestId);
     if (record) {
-      if (record.threadId !== threadId) return { requestId, status: "unknown" };
+      const owner = this.#turnsById.get(record.turnId) ?? this.#ledger.privateRecords?.visibility(record.turnId);
+      if (record.threadId !== threadId || !this.turnVisible(session, owner ? { ...owner, turnId: record.turnId } : record)) {
+        return { requestId, status: "unknown" };
+      }
       const { turnId, status, errorCode } = record;
       if (status === "intent" || status === "dispatched") return { requestId, turnId, status: "running" };
       if (status === "incomplete" && errorCode === TURN_NOT_DISPATCHED_ERROR_CODE) {
@@ -3387,25 +3792,33 @@ export class BotWssServer {
     const key = this.reqKey(session.botId, session.accountId, requestId);
     const liveTurnId = this.#turnsByReqKey.get(key);
     const liveTurn = liveTurnId ? this.#turnsById.get(liveTurnId) : undefined;
-    if (liveTurn?.threadId === threadId && !liveTurn.done) {
+    if (liveTurn?.threadId === threadId && !liveTurn.done && this.turnVisible(session, liveTurn)) {
       return { requestId, turnId: liveTurn.turnId, status: "running" };
     }
-    return { requestId, status: this.#pendingTurnSends.has(key) ? "running" : "unknown" };
+    return { requestId, status: this.#pendingTurnSends.has(JSON.stringify([key, threadId])) ? "running" : "unknown" };
   }
 
   private async rpcTurnCancel(
     session: BotAuthenticatedSession,
     args: Extract<BotReqFrame, { method: "bot/turn/cancel" }>["args"],
-  ): Promise<void> {
-    if (this.isGroupTurn(args.turnId)) throw new BotError("turn/not-found");
-    const buf = this.#turnsById.get(args.turnId);
-    if (buf) {
-      if (buf.botId !== session.botId || buf.accountId !== session.accountId) {
-        throw new BotError("permission/denied", "cannot cancel another user's turn");
-      }
-      buf.controller.abort(new BotError("turn/cancelled", args.reason ?? "cancelled by user"));
+  ) {
+    const stored = this.#ledger.getTurnById(args.turnId);
+    if (!stored || stored.threadId.startsWith("group:") || stored.botId !== session.botId || stored.accountId !== session.accountId) {
+      throw new BotError("turn/not-found");
     }
-    await this.#engine.cancelTurn(session.scope, args.turnId, args.reason);
+    const buf = this.#turnsById.get(args.turnId);
+    if (privateRecordsEnabled(session) && !args.threadId) throw new BotError("protocol/args-invalid");
+    const threadId = this.resolveSessionThreadId(session, args.threadId ?? stored.threadId);
+    if (stored.threadId !== threadId || (buf && (buf.threadId !== threadId || buf.requestId !== stored.requestId))
+      || !this.turnVisible(session, buf ?? stored)) throw scopeDenied();
+    if (stored.status !== "dispatched" && stored.status !== "intent") {
+      if (stored.status !== "cancelled") throw new BotError("turn/not-found");
+      return { cancelled: true, turnId: args.turnId };
+    }
+    // A missing or retired transport handle cannot be replaced by the account's current turn.
+    if (!buf || buf.done || buf.controller.signal.aborted) throw new BotError("turn/not-found");
+    await this.#engine.cancelTurn({ ...session.scope, threadId }, args.turnId, args.reason);
+    return { cancelled: true, turnId: args.turnId };
   }
 
   private rpcTurnSubscribe(
@@ -3439,7 +3852,8 @@ export class BotWssServer {
       session.botId,
       session.accountId,
       this.#now(),
-    ).filter(item => !this.isGroupTurn(item.turnId) && this.canSeeConfirmation(conn, item.turnId)
+    ).filter(item => (!threadId || this.#ledger.getTurnById(item.turnId)?.threadId === threadId)
+      && !this.isGroupTurn(item.turnId) && this.canSeeConfirmation(conn, item.turnId)
       && (!isDshWriteTool(item.toolName) || this.canSeeDshHost(session, item.argsPreview.hostId))));
 
     if (!target) {
@@ -3457,32 +3871,33 @@ export class BotWssServer {
 
     const afterSeq = args.afterSeq ?? 0;
     const gap = target.events.length > 0 && afterSeq < target.firstRetainedSeq - 1;
-    let replayed = 0;
+    const toReplay = gap ? [] : target.events.filter(e => e.seq > afterSeq);
+    const replayed = toReplay.length;
 
-    if (!gap) {
-      // Queue replay frames right after RPC response flushes (or immediately)
-      const toReplay = target.events.filter(e => e.seq > afterSeq);
-      replayed = toReplay.length;
-      if (toReplay.length > 0) {
-        const lastSeq = toReplay[toReplay.length - 1]!.seq;
-        conn.lastSentSeqByTurn.set(target.turnId, lastSeq);
-        const original = target;
-        setImmediate(() => {
-          if (this.#turnsById.get(original.turnId) !== original || conn.session !== session) return;
-          for (const item of toReplay) {
-            if (conn.closed) break;
-            const check = this.#admission.checkRuntimeAccess(session);
-            if (!check.allowed) {
-              this.revokeConnection(conn, check.revokeReason, check.currentEpoch);
-              break;
-            }
-            this.sendFrame(conn, item.frame);
+    if (!gap && toReplay.length > 0) {
+      // Queue replay frames right after RPC response flushes, and defer joining live fanout
+      // until replay + any events emitted before the callback have been sent strictly in seq order.
+      // Otherwise a live frame emitted before setImmediate advances client seq and causes replay drops.
+      const original = target;
+      setImmediate(() => {
+        if (this.#turnsById.get(original.turnId) !== original || conn.session !== session || conn.closed
+          || !this.turnVisible(session, original)) return;
+        const ordered = original.events.filter(e => e.seq > afterSeq);
+        for (const item of ordered) {
+          if (conn.closed) return;
+          const check = this.#admission.checkRuntimeAccess(session);
+          if (!check.allowed) {
+            this.revokeConnection(conn, check.revokeReason, check.currentEpoch);
+            return;
           }
-        });
-      }
-    }
-
-    if (!target.done) {
+          this.sendFrame(conn, item.frame);
+          conn.lastSentSeqByTurn.set(original.turnId, Math.max(conn.lastSentSeqByTurn.get(original.turnId) ?? 0, item.seq));
+        }
+        if (!original.done && !conn.closed) {
+          original.subscribers.add(conn);
+        }
+      });
+    } else if (!target.done) {
       target.subscribers.add(conn);
     }
 
@@ -3493,7 +3908,7 @@ export class BotWssServer {
       replayed,
       gap,
       lastSeq: target.seq,
-      activeTurn: this.getActiveTurnSnapshot(session.botId, session.accountId),
+      activeTurn: target.done ? null : this.getActiveTurnSnapshot(session.botId, session.accountId),
       pendingConfirmations,
     };
   }

@@ -12,6 +12,18 @@
 - 从未发布的失败候选废弃后释放版本和 APK 文件名，回收无引用的已物化 APK，保留原操作凭证。Bridge 空能力清单支持省略字段或显式空数组，验签仍使用原文。
 - 新增控制面三表定期裁剪、只读预演和停服压缩，回收投递明细后保留原操作及审计。参见[维护指南](../../docs/gateway/operations.md#控制面历史维护)。
 
+- CET-058 / CET-059 支持个人技能库模式主机健康心跳与管理台展示：新增增量表 `platform_skill_library_health`（不升 `user_version`）、`POST /api/v1/bridge/resources/skills/library/health`（服务端时间戳落库，关闭模式时与未知路径一致），在库模式开启且携带 `x-cetus-skill-library` 时于 `app`/`admin` `list` 按当前 `platform_fixed_claims` 返回脱敏 `hostsHealth` 并结合实时 `deliveryBinding` 投影失效主机的 `revoked: true` 状态；管理台 `/console/skills` 库模式精简视图顶部新增只读「各电脑同步健康度」面板（对齐全部 25 个 `nextAction` 文案、覆盖冲突/心跳超时状态及 `permission/denied` 清理，无内嵌文本合并器）。已重建 `lib/`；未部署。
+
+- 管理员可在账号「Bot 权限」查看和修改每台已授权电脑的[派发策略](../../docs/gateway/operations.md#派发前配置与旧版兼容)，查看主机确认状态。默认支持新版派发配置并兼容旧派发。管理 API 和表单校验授权及策略版本，变更写入审计。
+
+- CET-055 新增 `platform_bot_dsh_config_policies` 加性表（不升库版本）与 `POST /api/v1/bot-nodes/dsh-config-leases` 配对签发接口：同一授权快照签发绑定 `pairedLeaseId`/`pairedLeaseDigest`/`route`/`botId`/`policyRevision` 的 `bot-dsh-lease` 与 `bot-dsh-config-lease`；在 DB 记录或已应用授权任一为 `mandatory: true` 时拒绝裸租约，防止策略回滚 ACK 前绕过。
+
+- CET-054、CET-056 为独立待办增加[事件流能力协商](../../docs/shared/platform.md#独立审批事件)。鉴权、在线推送、重放及撤销按订阅端能力隔离，不向旧推送通道发送此类待办。
+
+- 多端消息通知与实时送达（CET-19 / CET-20）：
+  - 新增 `GET /api/v1/app/events` 统一轻量事件流（`app-events/v1`，禁 URL query 令牌、首帧 `event/auth`、`afterSeq` 游标补拉、500 条 / 15 分钟窗口、撤权即时 `4403` 断流）与 Bot 群聊推送端点（`/api/v1/bot-nodes/group-push/events`、`/api/v1/app/bot-group-push/{preferences,status}`、`bge_/bgd_/bgs_` 及群 `resolve` 坐标）。
+  - 扩展账号级 Webhook 通知桥支持 Bot 独立筛选（`includeBots` / `botKinds`）与个人群/多人协作群（`includeGroups` / `groupKinds`）：`platform_push_webhooks` 加性新增 4 个可空列（旧库 `NULL` 沿用兼容规则，`toView` 省略未显式设置字段），加性建表 `platform_bot_group_webhook_deliveries`；全部 6 通道严守零正文脱敏（个人群固定「个人群聊」、协作群排除发送者并逐一复核 `active` 成员资格、退群/解散/撤销即时作废）；共用每通道 20 次/分钟预算，`whenOfflineOnly` 叠加 `appEvents.hasOnlineAppStream`。
+
 - Bot DSH lease 增加当前 Gateway `policyRevision`。Timeline scope digest 可据此在 Bridge 与 Runtime 重新核对策略修订，旧 lease 在策略修订变化后 fail-closed。
 
 - 新增独立 `CETUS_APP_RELEASE_KEY_FILE` 与 App 自动发布 API。会话可使用 `pnpm release:app` 完成 APK 暂存、清单上传、校验和发布，密钥不能操作撤回、Bridge、Gateway 或其他管理台功能。发布响应丢失时按同一 `operationId` 查询，只有 `reconciled` 才报告成功。

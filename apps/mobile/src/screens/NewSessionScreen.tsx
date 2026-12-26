@@ -35,8 +35,31 @@ const EMPTY_DRAFT: NewSessionDraft = { text: "", attachments: [] };
 type Catalog<T> = { items?: T; loading?: boolean; error?: string };
 
 function failureLabel(error: unknown, fallback: string): string {
-  switch (error instanceof PlatformBusinessRpcError ? error.code : undefined) {
-    case "permission/denied": return "这台电脑当前未授权此操作，草稿已保留。";
+  const rpcError = error instanceof PlatformBusinessRpcError ? error : undefined;
+  const details = rpcError?.details;
+  const reason = typeof details?.reason === "string" ? details.reason : undefined;
+  const observed = typeof details?.observedEnabled === "boolean"
+    ? `（宿主当前：${details.observedEnabled ? "已开启" : "已关闭"}）`
+    : "";
+  const upstreamCode = typeof details?.upstreamCode === "string" && details.upstreamCode.length <= 64 && details.upstreamCode !== rpcError?.code
+    ? ` [${details.upstreamCode}]`
+    : "";
+  switch (rpcError?.code) {
+    case "permission/denied":
+      if (reason === "not-exclusive") return "仅独占实例的所有者可执行此操作，草稿已保留。";
+      if (reason === "not-owner") return "当前账号不是此电脑的固定所有者，草稿已保留。";
+      if (reason === "missing-permission") return "当前账号缺少执行此操作所需的权限，草稿已保留。";
+      return "这台电脑当前未授权此操作，草稿已保留。";
+    case "protocol/unsupported-capability":
+      if (reason === "not-negotiated") return `连接能力已变化，请重新连接电脑后再试；草稿已保留，未发送首条消息。${observed}`;
+      if (reason === "not-exclusive") return "仅独占实例的所有者可预设 Agent Team，请改回默认后发送。";
+      return "这台电脑当前不支持 Agent Team 设置，请改回默认后发送。";
+    case "control/operation-failed":
+      if (reason === "readback-mismatch") return `宿主 Agent Team 回读状态与目标不一致，未发送首条消息，请重试或改回默认。${observed}`;
+      if (reason === "invalid-readback") return "宿主返回的 Agent Team 状态异常，未发送首条消息，请重试或核对宿主。";
+      if (reason === "host-rejected") return `宿主拒绝了 Agent Team 设置，未发送首条消息。${observed}${upstreamCode}`;
+      return `Agent Team 设置失败，未发送首条消息。${observed}${upstreamCode}`;
+    case "internal/upstream-error": return `电脑端服务异常，草稿已保留。${upstreamCode}`;
     case "session/not-found": case "resource/not-found": return "暂时无法访问这个会话，草稿已保留。";
     case "skill/unavailable": return "这项技能在新会话中不可用。可以更换或移除技能后发送。";
     case "control/model-unavailable": return "电脑未能确认所选模型。可以重试或改用电脑默认模型。";
@@ -45,7 +68,9 @@ function failureLabel(error: unknown, fallback: string): string {
     case "control/preset-unavailable":
     case "agent-preset/not-found": return "所选 Agent 预设不可用。可以更换或使用电脑默认预设。";
     case "agent-preset/locked": return "会话已开始，Agent 预设不可修改。";
-    case "operation/unknown": case "transport/request-timeout": return "电脑尚未确认操作结果，草稿已保留。";
+    case "operation/unknown": case "transport/request-timeout":
+      if (reason === "state-applied-with-error") return `宿主 Agent Team 状态已变更，但持久化或确认失败，未发送首条消息，请核对后重试。${observed}${upstreamCode}`;
+      return `电脑尚未确认操作结果，草稿已保留。${observed}${upstreamCode}`;
     default: return fallback;
   }
 }
@@ -71,7 +96,7 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const [sending, setSending] = useState(false);
-  const [sheet, setSheet] = useState<"attachments" | "model" | "permission" | "preset" | "catalog" | "workspace" | null>(null);
+  const [sheet, setSheet] = useState<"attachments" | "model" | "permission" | "preset" | "team" | "catalog" | "workspace" | null>(null);
   const [initialCommand, setInitialCommand] = useState<string>();
   const catalogTrigger = useRef<{ at: InputTrigger; value: string } | undefined>(undefined);
   const [models, setModels] = useState<Catalog<ControlCatalog>>({});
@@ -108,10 +133,13 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
   const permissionOptions = models.items?.permissions ?? [];
   const showPresetControl = Boolean((models.items?.canSelectPreset && presetOptions.length > 0) || draft.preset);
   const showPermissionControl = Boolean((models.items?.canSelectPermission && permissionOptions.length > 0) || draft.permission);
+  const canUseTeam = state.mode === "exclusive" && online.includes("session/team/get") && online.includes("session/team/update");
+  const showTeamControl = canUseTeam || draft.teamEnabled !== undefined;
+  const teamLabel = draft.teamEnabled === undefined ? "默认" : draft.teamEnabled ? "开启" : "关闭";
   const permissionHighRisk = Boolean(draft.permission && isHighRiskPermissionPreset(draft.permission));
   const canUseSkills = online.includes("skill/list");
   const canUseCommands = online.includes("command/list");
-  const requiresSessionForSkill = state.mode === "shared" && draft.sessionId === undefined;
+  const skillPreset = draft.sessionId === undefined ? draft.preset : undefined;
   const muted = text(fonts.small, { color: colors.textSecondary });
 
   useEffect(() => {
@@ -193,6 +221,10 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
     }
   }, [connected, canReadModels]);
 
+  useEffect(() => {
+    setSkills({});
+  }, [draft.sessionId, draft.preset, target.workspaceId]);
+
   const loadCatalog = (kind: SessionCommandTab, sessionId = latest.current.sessionId) => {
     if (kind === "commands") {
       if (!canUseCommands || sessionId === undefined) return;
@@ -201,10 +233,19 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
         .catch(error => { if (mounted.current) setCommands({ error: failureLabel(error, "暂时无法读取命令目录") }); });
       return;
     }
-    if (!canUseSkills || (state.mode === "shared" && sessionId === undefined)) return;
+    if (!canUseSkills) return;
+    const requestedPreset = sessionId === undefined ? latest.current.preset : undefined;
     setSkills({ loading: true });
-    void business.listNewSessionSkills(target, sessionId).then(items => { if (mounted.current) setSkills({ items }); })
-      .catch(error => { if (mounted.current) setSkills({ error: failureLabel(error, "暂时无法读取技能目录") }); });
+    void business.listNewSessionSkills(target, sessionId, requestedPreset).then(items => {
+      if (!mounted.current) return;
+      if ((latest.current.sessionId === undefined ? latest.current.preset : undefined) !== requestedPreset) return;
+      setSkills({ items });
+    })
+      .catch(error => {
+        if (!mounted.current) return;
+        if ((latest.current.sessionId === undefined ? latest.current.preset : undefined) !== requestedPreset) return;
+        setSkills({ error: failureLabel(error, "暂时无法读取技能目录") });
+      });
   };
 
   const openCatalogCommand = (command: HostCommandSummary, at: InputTrigger) => {
@@ -282,17 +323,26 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
   const removeModel = () => { const { model: _model, ...value } = latest.current; edit(value); setSheet(null); };
   const removePreset = () => { const { preset: _preset, ...value } = latest.current; edit(value); setSheet(null); };
   const removePermission = () => { const { permission: _permission, ...value } = latest.current; edit(value); setSheet(null); };
+  const setTeamPreset = (teamEnabled: boolean | undefined) => {
+    if (teamEnabled === undefined) {
+      const { teamEnabled: _team, ...value } = latest.current;
+      edit(value);
+    } else {
+      edit({ ...latest.current, teamEnabled });
+    }
+    setSheet(null);
+  };
   const removeSkill = () => { const { skill: _skill, ...value } = latest.current; edit(value); };
   const prompt = composerPrompt(draft.text, draft.skill);
   const editingDisabled = busy || !ready || Boolean(draft.pending) || sent;
   const composerTrigger = useComposerTrigger(draft.text, allowed && !editingDisabled && sheet === null,
-    canUseSkills && (!canUseCommands || draft.sessionId === undefined && !requiresSessionForSkill) ? "skills" : "commands");
+    canUseSkills && (!canUseCommands || draft.sessionId === undefined) ? "skills" : "commands");
   const trigger = composerTrigger.trigger;
   const catalogSource = trigger?.mark === "/" ? composerTrigger.source : undefined;
   useEffect(() => {
     if (catalogSource === "commands" && !commands.items && !commands.loading) loadCatalog("commands");
     if (catalogSource === "skills" && !skills.items && !skills.loading) loadCatalog("skills");
-  }, [catalogSource, draft.sessionId, owner, canUseCommands, canUseSkills]);
+  }, [catalogSource, draft.sessionId, skillPreset, owner, canUseCommands, canUseSkills]);
   const references = useComposerReferences(trigger, JSON.stringify([owner?.connectionGeneration, draft.sessionId]),
     draft.sessionId !== undefined && online.includes(CAP_SESSION_REFERENCES),
     (query, quoted, signal) => business.listNewSessionReferences(target, draft.sessionId, query, quoted, signal));
@@ -317,7 +367,7 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
     const showCommands = composerTrigger.source === "commands";
     const reading = showCommands ? commands : skills;
     const available = showCommands ? canUseCommands : canUseSkills;
-    const requiresSession = showCommands ? needsSession : requiresSessionForSkill;
+    const requiresSession = showCommands && needsSession;
     const label = showCommands ? "命令" : "技能";
     const items: ComposerSuggestion[] = showCommands ? rankInputCandidates((commands.items ?? []).filter(item => trigger.leading || item.hint === undefined), trigger.query)
       .map(item => ({ key: item.name, name: `/${item.name}`, description: item.description,
@@ -326,7 +376,7 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
         disabled: item.commandConflict, onPick: () => insertSkill(item, trigger) }));
     return <ComposerSuggestions source={composerTrigger.source} onSource={composerTrigger.setSource} onClose={composerTrigger.dismiss}
       items={available && !requiresSession ? items : []} loading={available && !requiresSession && reading.loading}
-      message={!available ? `此电脑未提供${label}目录` : requiresSession ? `创建会话后可读取${label}目录` : reading.error ??
+      message={!available ? `此电脑未提供${label}目录` : requiresSession ? "创建会话后可读取命令目录（宿主命令依赖会话实例）" : reading.error ??
         (reading.items && items.length === 0 ? `没有匹配的${label}` : undefined)}
       action={available && requiresSession ? prepareAction : reading.error ? { label: "重试", onPress: () => loadCatalog(composerTrigger.source) } : undefined} />;
   })();
@@ -335,7 +385,8 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
     && (!draft.attachments.length || online.includes(CAP_ATTACHMENT)) && (!draft.skill || canUseSkills)
     && (!draft.model || canUseModel)
     && (!draft.preset || canUsePreset)
-    && (!draft.permission || canUsePermission);
+    && (!draft.permission || canUsePermission)
+    && (draft.teamEnabled === undefined || canUseTeam);
 
   // A created session already belongs to a workspace; the draft cannot be retargeted after that.
   const workspaceLocked = busy || !ready || Boolean(draft.pending) || sent || draft.sessionId !== undefined;
@@ -348,7 +399,7 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
     onBusyChange(true);
     const carry = latest.current;
     const meaningful = carry.text.trim() !== "" || carry.attachments.length > 0
-      || carry.model !== undefined || carry.preset !== undefined || carry.permission !== undefined || carry.skill !== undefined;
+      || carry.model !== undefined || carry.preset !== undefined || carry.permission !== undefined || carry.teamEnabled !== undefined || carry.skill !== undefined;
     void (async () => {
       // Move what the user already typed into the chosen workspace's draft so switching
       // never wipes it. An empty editor keeps whatever draft that workspace already had.
@@ -390,7 +441,7 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
       </View>
       <ChevronRightIcon color={colors.textSecondary} />
     </Pressable>}
-    {(showPresetControl || showPermissionControl) && (
+    {(showPresetControl || showPermissionControl || showTeamControl) && (
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm, marginHorizontal: metrics.space.lg, marginBottom: metrics.space.sm }}>
         {showPresetControl && (
           <Pill
@@ -413,6 +464,18 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
             <PermissionPresetIcon id={draft.permission} size={15} color={permissionHighRisk ? colors.danger : colors.textSecondary} />
             <Text style={text(fonts.small, { color: permissionHighRisk ? colors.danger : colors.text, weight: draft.permission ? "600" : "400" })}>
               {`权限 · ${permissionOptionLabel(draft.permission, permissionOptions)}`}
+            </Text>
+          </Pill>
+        )}
+        {showTeamControl && (
+          <Pill
+            tone={draft.teamEnabled !== undefined ? "active" : "idle"}
+            accessibilityLabel={`Agent Team，${teamLabel}`}
+            onPress={editingDisabled ? undefined : () => selectSheet("team")}
+          >
+            <SparkIcon size={15} color={draft.teamEnabled === true ? colors.accent : colors.textSecondary} />
+            <Text style={text(fonts.small, { color: colors.text, weight: draft.teamEnabled !== undefined ? "600" : "400" })}>
+              {`Team · ${teamLabel}`}
             </Text>
           </Pill>
         )}
@@ -476,6 +539,7 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
           {draft.attachments.length > 0 && connected && !online.includes(CAP_ATTACHMENT) && <Hint>这台电脑当前未开放附件。移除附件后可发送。</Hint>}
           {draft.preset !== undefined && connected && !canUsePreset && <Hint>这台电脑当前未开放所选 Agent 预设，可改回电脑默认预设。</Hint>}
           {draft.permission !== undefined && connected && !canUsePermission && <Hint>这台电脑当前未开放所选权限预设，可改回电脑默认权限。</Hint>}
+          {draft.teamEnabled !== undefined && connected && !canUseTeam && <Hint>这台电脑当前未开放 Agent Team 设置（仅独占实例所有者且支持该能力的电脑可用），可改回默认后发送。</Hint>}
           {prompt.length > 4000 && <Hint>正文与技能名称合计最多 4000 字。</Hint>}
           {storageNotice && <Hint>{storageNotice}</Hint>}
           {!ready && storageNotice && <ActionButton label="重试读取草稿" onPress={loadDraft} />}
@@ -534,16 +598,28 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
         onSelect={preset => { edit({ ...latest.current, preset }); setSheet(null); }}
       />
     )}
+    {allowed && sheet === "team" && <CodexSheet visible title="Agent Team" subtitle="首条消息发出前会先应用并回读宿主状态" bottomInset={insets.bottom} onClose={closeSheet}>
+      {connected && !canUseTeam ? (
+        <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.sm }}>
+          <Hint>这台电脑当前未开放 Agent Team 设置（仅独占实例所有者且支持该能力的电脑可用）。</Hint>
+          {draft.teamEnabled !== undefined && <ActionButton label="改回跟随电脑默认" onPress={() => setTeamPreset(undefined)} />}
+        </View>
+      ) : <>
+        <SheetRow title="跟随电脑默认" note="沿用新建会话在宿主上的初始状态" selected={draft.teamEnabled === undefined} onPress={() => setTeamPreset(undefined)} />
+        <SheetRow title="开启 Agent Team" note="使用共享任务板协作；若应用或回读失败，首条消息不会发送" selected={draft.teamEnabled === true} onPress={() => setTeamPreset(true)} />
+        <SheetRow title="关闭 Agent Team" note="显式关闭团队模式；若应用或回读失败，首条消息不会发送" selected={draft.teamEnabled === false} onPress={() => setTeamPreset(false)} />
+      </>}
+    </CodexSheet>}
     {allowed && sheet === "catalog" && <SessionCommandPicker visible onClose={closeSheet} bottomInset={insets.bottom} initialCommand={initialCommand}
       {...(commands.items && { commands: commands.items })} {...(skills.items && { skills: skills.items })}
       {...(commands.loading && { commandsLoading: true })} {...(skills.loading && { skillsLoading: true })}
       {...(commands.error && { commandsError: commands.error })} {...(skills.error && { skillsError: skills.error })}
       {...((!canUseCommands || draft.sessionId === undefined) && { commandsUnavailableReason: !connected ? "连接电脑后可查看命令。" : canUseCommands ? "创建会话后可查看和执行宿主命令，当前草稿会保留。" : "此电脑未开放命令目录。" })}
-      {...((!canUseSkills || requiresSessionForSkill) && { skillsUnavailableReason: !connected ? "连接电脑后可查看技能。" : canUseSkills ? "此电脑要求先创建会话才能查看技能，当前草稿会保留。" : "此电脑未开放技能目录。" })}
+      {...(!canUseSkills && { skillsUnavailableReason: !connected ? "连接电脑后可查看技能。" : "此电脑未开放技能目录。" })}
       {...((busy || draft.pending || !online.includes("command/execute")) && { commandExecutionUnavailableReason: "当前暂时无法执行命令。" })}
       {...((busy || draft.pending) && { skillInsertionUnavailableReason: "请等待当前操作完成。" })}
       {...(canCreate && !busy && !draft.pending && draft.sessionId === undefined && { prepareCatalog: {
-        label: "创建会话并加载目录", onPress: prepare, commands: canUseCommands, skills: canUseSkills && requiresSessionForSkill,
+        label: "创建会话并加载目录", onPress: prepare, commands: canUseCommands, skills: false,
       } })}
       executing={busy} {...(commandError && { executionError: commandError })} {...(notice && { notice })}
       onRetryCommands={() => loadCatalog("commands")} onRetrySkills={() => loadCatalog("skills")} onInsertSkill={insertSkill}

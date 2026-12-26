@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync } from "node:fs";
-import { createServer as createHttpServer } from "node:http";
+import { createServer as createHttpServer, request as httpRequest } from "node:http";
 import { connect as netConnect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,6 +16,12 @@ import {
   BOT_CAP_CHAT_FEATURES,
   BOT_CAP_CLI_CONNECTORS,
   BOT_CAP_CORE,
+  BOT_CAP_GITLAB_CONNECTION,
+  BOT_CAP_PRIVATE_APPROVAL,
+  BOT_CAP_REPLY_ACTIONS,
+  BOT_CAP_PRIVATE_RECORDS,
+  BOT_CAP_PRIVATE_LEGACY_LIVE,
+  BOT_CAP_THREADS,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_GROUPS,
   BOT_CAP_GROUP_SENDER_NAME,
@@ -53,6 +59,7 @@ import {
   projectUserBotDescriptor,
   resolveEffectiveQuotas,
   signBotEnvelope,
+  validateBotRuntimeConfig,
 } from "../lib/index.js";
 import { botKid, botTrustState } from "./trust-helper.mjs";
 
@@ -196,7 +203,7 @@ function createSlowOrScriptedModel(handler) {
 
 function createE2eHarness(modelHandler, {
   personal = false, ownerAccountId, defaultQuotas, accountPermissions, botPatch, providers, realModels = false, platformSync, google, cli, mcp, defaultSearch, searchByBot,
-  moreBots = [], memory, browserToolsProvider, managedSpaceId, p2,
+  moreBots = [], memory, browserToolsProvider, managedSpaceId, p2, privateChat, connectorNetwork,
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "cetus-m1-e2e-"));
   const baseNow = Date.now();
@@ -389,6 +396,8 @@ function createE2eHarness(modelHandler, {
   const runtime = createBotRuntimeServer({
     config: {
       ...(p2 ? { p2 } : {}),
+      ...(privateChat ? { privateChat: { accountIds: [accountId], ...privateChat } } : {}),
+      ...(connectorNetwork ? { gitlab: { enabled: true } } : {}),
       nodeId,
       platformId,
       platformOrigin,
@@ -405,6 +414,7 @@ function createE2eHarness(modelHandler, {
     nodeKeyPair: nodeKey,
     getTime,
     platformSync,
+    ...(connectorNetwork ? { connectorEncryptionKey: randomBytes(32), connectorNetwork } : {}),
     google,
     cli,
     mcp,
@@ -463,6 +473,650 @@ function createE2eHarness(modelHandler, {
     },
   };
 }
+
+const privateCaps = [BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL];
+async function privateClient(t, url, fx, caps = privateCaps) {
+  const client = createWsTestClient(url);
+  t.after(() => client.close());
+  await client.waitOpen();
+  const accepted = await client.handshake(fx.makeAppClient(), caps);
+  assert.equal(accepted.t, "bot/accepted", JSON.stringify(accepted));
+  return Object.assign(client, { context: accepted.context });
+}
+
+function privateModel(handler) {
+  let calls = 0;
+  return (controller, options) => {
+    const call = handler(++calls, options);
+    controller.enqueue({ type: "stream-start", warnings: [] });
+    if (call) {
+      controller.enqueue({ type: "tool-call", toolCallId: `private_${calls}`, toolName: call.name,
+        input: JSON.stringify(call.args), providerExecuted: false });
+    } else {
+      controller.enqueue({ type: "text-start", id: "reply" });
+      controller.enqueue({ type: "text-delta", id: "reply", delta: "fixture answer" });
+      controller.enqueue({ type: "text-end", id: "reply" });
+    }
+    controller.enqueue({ type: "finish", finishReason: call ? "tool-calls" : "stop",
+      usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } });
+  };
+}
+
+function privateDecision(card, decision) {
+  const { confirmId, turnId, toolCallId, argsDigest, revision, source } = card;
+  return { schemaVersion: 1, threadId: source.threadId, confirmId, turnId, toolCallId, argsDigest,
+    expectedRevision: revision, operationId: `op_${b64urlEncode(randomBytes(16))}`, decision };
+}
+
+test("private rollout is fail-closed for unlisted accounts, malformed options and partial negotiation", async t => {
+  const fx = createE2eHarness(privateModel(() => {}), { privateChat: { accountIds: [], records: true, approval: true } });
+  t.after(() => fx.cleanup());
+  const { url } = await fx.runtime.start();
+  const denied = await privateClient(t, url, fx);
+  assert.equal(denied.context.privateRecords, undefined);
+  assert.equal(denied.context.privateApproval, undefined);
+  assert.equal((await denied.rpc("bot/private/records", { schemaVersion: 1, threadId: botMainThreadId(fx.botId, fx.accountId),
+    filter: "all" })).error.code, "capability/unavailable");
+  for (const patch of [{ records: false, approval: true }, { approval: false, detachedGitlab: true }, { accountIds: ["invalid"] },
+    { accountIds: [fx.accountId, fx.accountId] }, { unknown: true }]) {
+    assert.throws(() => validateBotRuntimeConfig({ ...fx.runtime.config,
+      privateChat: { records: true, accountIds: [fx.accountId], ...patch } }), { code: "protocol/args-invalid" });
+  }
+});
+
+for (const origin of ["old", "records", "approval"]) test(`R6 ${origin} turn keeps its original confirmation route across clients`, async t => {
+  const fx = createE2eHarness(privateModel(call => call === 1 && { name: "bot_schedule_create",
+    args: { name: "daily", cron: "0 8 * * *", prompt: "Daily digest" } }), { privateChat: { records: true, approval: true } });
+  t.after(() => fx.cleanup());
+  const { url } = await fx.runtime.start();
+  const modern = origin === "approval";
+  const sender = await privateClient(t, url, fx, [...privateCaps.slice(0, modern ? 4 : origin === "records" ? 3 : 2), BOT_CAP_SCHEDULES]);
+  const threadId = botMainThreadId(fx.botId, fx.accountId);
+  assert.ok((await sender.rpc("bot/turn/send", { requestId: "mixed_turn", text: "Create a daily schedule" })).ok);
+  const { confirmation } = await sender.waitForFrame(f => f.t === "bot/confirm/request");
+  assert.equal(Object.hasOwn(confirmation, "legacyLive"), false);
+  const listener = await privateClient(t, url, fx, modern ? [BOT_CAP_CORE, BOT_CAP_THREADS] : [...privateCaps, BOT_CAP_PRIVATE_LEGACY_LIVE]);
+  const { turnId, confirmId, argsDigest, toolCallId } = confirmation;
+  const previous = await privateClient(t, url, fx, privateCaps);
+  assert.deepEqual(previous.context.pendingConfirmations, [confirmation]);
+  assert.deepEqual((await previous.rpc("bot/turn/subscribe", { threadId, turnId })).value.pendingConfirmations, [confirmation]);
+  const sub = await listener.rpc("bot/turn/subscribe", { threadId, turnId, afterSeq: 0 });
+  const replay = await listener.waitForFrame(f => f.t === "bot/confirm/request");
+  for (const item of [sub.value.pendingConfirmations[0], replay.confirmation, listener.context.pendingConfirmations[0]]) {
+    assert.deepEqual(item, modern ? confirmation : { ...confirmation, legacyLive: true });
+  }
+  const full = modern ? sender : listener;
+  const { cards } = (await full.rpc("bot/private/records", { schemaVersion: 1, threadId, filter: "pending" })).value;
+  assert.equal(cards.length, modern ? 1 : 0);
+  if (modern) {
+    const missing = t.mock.method(fx.runtime.ledger.privateRecords, "card", () => undefined);
+    const approve = await listener.rpc("bot/confirm/respond", { turnId, confirmId, argsDigest, toolCallId, decision: { approved: true } });
+    assert.equal(approve.error?.code, "confirm/not-found");
+    assert.equal((await sender.rpc("bot/private/decide", privateDecision(cards[0], { approved: true, grantScope: "once" }))).ok, false);
+    missing.mock.restore();
+  }
+  const reject = listener.rpc("bot/confirm/respond", { turnId, confirmId, argsDigest, toolCallId, decision: { approved: false } });
+  if (modern) {
+    const results = await Promise.all([reject, sender.rpc("bot/private/decide", privateDecision(cards[0], { approved: true, grantScope: "once" }))]);
+    // A losing private request can return the existing decision for reconciliation.
+    assert.equal(Number(results[0].ok) + Number(results[1].value?.card.decision === "approved"), 1);
+  } else assert.ok((await reject).ok);
+  const closed = await sender.waitForFrame(f => f.t === "bot/confirm/closed");
+  await sender.waitForFrame(f => f.t === "bot/turn/terminal");
+  if (!modern) assert.equal(closed.reason, "declined");
+  assert.equal((await sender.rpc("bot/schedule/list", {})).value.schedules.length, closed.reason === "approved" ? 1 : 0);
+});
+
+test("private records and live approvals respect negotiation, topic, card revision and the original waiter", async t => {
+  const fx = createE2eHarness(privateModel(call => call === 1 && { name: "bot_schedule_create",
+    args: { name: "daily", cron: "0 8 * * *", prompt: "Daily digest" } }),
+  { privateChat: { records: true, approval: true } });
+  t.after(() => fx.cleanup());
+  const { url } = await fx.runtime.start();
+  const full = await privateClient(t, url, fx, [...privateCaps, BOT_CAP_SCHEDULES]);
+  const old = await privateClient(t, url, fx, [BOT_CAP_CORE, BOT_CAP_THREADS]);
+  const reader = await privateClient(t, url, fx, [BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_PRIVATE_RECORDS]);
+  const topic = { schemaVersion: 1, threadId: botMainThreadId(fx.botId, fx.accountId) };
+  const pending = { ...topic, filter: "pending" };
+  assert.equal(full.context.privateApproval, true);
+  assert.equal(reader.context.privateApproval, undefined);
+  assert.equal((await old.rpc("bot/private/records", { ...topic, filter: "all" })).error.code, "capability/unavailable");
+  assert.equal((await reader.rpc("bot/private/records", pending)).error.code, "capability/unavailable");
+  const other = (await full.rpc("bot/thread/create", { title: "another" })).value.thread.threadId;
+  const turn = await full.rpc("bot/turn/send", { requestId: "live_schedule", text: "Create a daily schedule" });
+  assert.ok(turn.ok, JSON.stringify(turn));
+  const original = await full.waitForFrame(f => f.t === "bot/confirm/request");
+  const list = await full.rpc("bot/private/records", pending);
+  assert.equal(list.value?.cards.length, 1, JSON.stringify(list));
+  const [card] = list.value.cards;
+  assert.equal(card.mode, "live");
+  assert.equal(card.confirmId, original.confirmation.confirmId);
+  const key = { ...topic, confirmId: card.confirmId };
+  assert.equal((await full.rpc("bot/private/card", { ...key, threadId: other })).ok, false);
+  const readOnly = (await reader.rpc("bot/private/records", { ...topic, filter: "all" })).value;
+  assert.deepEqual(readOnly.cards, []);
+  assert.equal(readOnly.operations[0]?.steps[0]?.toolCallId, card.toolCallId);
+  assert.ok(!JSON.stringify(readOnly).includes(card.confirmId));
+  assert.equal((await reader.rpc("bot/private/card", key)).error.code, "capability/unavailable");
+  assert.equal((await full.rpc("bot/turn/cancel", { threadId: other, turnId: card.turnId })).ok, false);
+  assert.equal((await full.rpc("bot/turn/cancel", { turnId: card.turnId })).ok, false);
+  const args = privateDecision(card, { approved: false });
+  assert.equal((await full.rpc("bot/private/decide", { ...args, expectedRevision: card.revision + 1 })).error.code, "private/stale");
+  const answer = await full.rpc("bot/private/decide", args);
+  assert.equal(answer.value?.card.decision, "declined", JSON.stringify(answer));
+  await full.waitForFrame(f => f.t === "bot/turn/terminal" && f.turnId === card.turnId);
+  assert.equal((await full.rpc("bot/turn/cancel", { threadId: topic.threadId, turnId: card.turnId })).ok, false);
+  assert.deepEqual((await full.rpc("bot/private/records", pending)).value.cards, []);
+  assert.equal((await full.rpc("bot/schedule/list", {})).value.schedules.length, 0);
+  assert.ok(!old.drainQueued().some(f => f.t === "bot/private/changed"));
+  assert.ok(!reader.drainQueued().some(f => f.t === "bot/private/changed" && f.kind === "card"));
+});
+
+test("private retryRead consumes one failed public search, never replays the prompt or invokes the model", async t => {
+  let modelCalls = 0;
+  const queries = [];
+  const fx = createE2eHarness(privateModel(call => {
+    modelCalls++;
+    if (call === 1) return { name: "bot_web_search", args: { query: "Quartz report" } };
+  }), { privateChat: { records: true, approval: false }, defaultSearch: { backend: async ({ query }) => {
+    queries.push(query);
+    if (queries.length === 1) throw new Error("unavailable");
+    return [{ title: "Quartz", url: "https://example.com/report", snippet: "Recovered" }];
+  } } });
+  t.after(() => fx.cleanup());
+  const { url } = await fx.runtime.start();
+  const client = await privateClient(t, url, fx, [...privateCaps, BOT_CAP_SEARCH]);
+  assert.equal(client.context.privateApproval, undefined);
+  await runTurn(client, "first_read");
+  const topic = { schemaVersion: 1, threadId: botMainThreadId(fx.botId, fx.accountId) };
+  const list = await client.rpc("bot/private/records", { ...topic, filter: "all" });
+  assert.equal(list.value?.operations.length, 1, JSON.stringify(list));
+  const [op] = list.value.operations;
+  const [step] = op.steps;
+  assert.equal(step.retryable, true, JSON.stringify(op));
+  const retry = { ...topic, requestId: "second_read", expectedRevision: step.revision, operationId: op.operationId,
+    toolCallId: step.toolCallId };
+  assert.equal((await client.rpc("bot/private/retryRead", { ...retry, expectedRevision: step.revision + 1 })).error.code, "private/stale");
+  const result = await client.rpc("bot/private/retryRead", retry);
+  assert.ok(result.ok, JSON.stringify(result));
+  const completed = await client.waitForFrame(f => f.t === "bot/turn/terminal" && f.turnId === result.value.turnId);
+  assert.equal(completed.status, "completed", JSON.stringify(completed));
+  assert.match(completed.text, /Recovered/);
+  assert.deepEqual((await client.rpc("bot/private/retryRead", retry)).value, result.value);
+  assert.equal((await client.rpc("bot/private/retryRead", { ...retry, requestId: "third_read" })).error.code, "private/stale");
+  assert.equal(modelCalls, 2);
+  assert.deepEqual(queries, ["Quartz report", "Quartz report"]);
+});
+
+test("reply actions: signed sessions consume a single group, recover a read and preview without writing", async t => {
+  let writes = 0, reads = 0, modelCalls = 0, canWrite = false;
+  const server = await startTestHttpServer((req, res) => {
+    const respond = data => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify(data)); };
+    if (req.method !== "GET") writes++;
+    if (req.url === "/api/v4/user") return respond({ id: 2, username: "fixture", state: "active" });
+    if (req.url === "/api/v4/personal_access_tokens/self") return respond({ active: true, revoked: false, user_id: 2, scopes: ["api"] });
+    if (req.url.startsWith("/api/graphql")) return respond({ data: { project: { issue: {
+      id: "gid://gitlab/Issue/42", userPermissions: { createNote: canWrite } } } } });
+    if (req.url === "/api/v4/projects/9") return respond({ id: 9, path_with_namespace: "fixture/project", archived: false,
+      visibility: "private", issues_access_level: "enabled" });
+    if (req.url === "/api/v4/projects/9/issues/4") {
+      reads++;
+      return respond({ id: 42, project_id: 9, iid: 4, title: "Mobile reader", state: "opened", description: "Keep the cursor",
+        confidential: false, updated_at: "2026-12-01T09:00:00Z" });
+    }
+    res.writeHead(404); res.end();
+  });
+  t.after(() => server.close());
+  const fx = createE2eHarness(privateModel(() => { modelCalls++; }), {
+    privateChat: { records: true, approval: true, detachedGitlab: true, replyActions: true },
+    connectorNetwork: {
+      resolve: async () => [{ address: "93.184.216.34", family: 4 }],
+      dial: (url, opts, cb) => httpRequest({ hostname: "127.0.0.1", port: server.port, path: url.pathname + url.search,
+        method: opts.method, headers: opts.headers, signal: opts.signal }, cb),
+    },
+  });
+  t.after(() => fx.cleanup());
+  const { url } = await fx.runtime.start();
+  const caps = [...privateCaps, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_REPLY_ACTIONS];
+  const first = await privateClient(t, url, fx, caps);
+  assert.equal(first.context.replyActions, true);
+  const topic = { schemaVersion: 1, threadId: botMainThreadId(fx.botId, fx.accountId) };
+  let generation = 0;
+  const list = async (client = first, extra = {}) => {
+    const page = await client.rpc("bot/action/list", { ...topic, displayGeneration: ++generation, ...extra });
+    assert.ok(page.ok, JSON.stringify(page));
+    return page.value.items;
+  };
+  const invoke = (client, item, requestId, extra = {}) => client.rpc("bot/action/invoke", { ...topic, requestId,
+    actionId: item.actionId, setRevision: item.setRevision, sourceMessageId: item.source.sourceMessageId, ...extra });
+  const terminal = async (client, response) => {
+    assert.ok(response.ok, JSON.stringify(response));
+    const frame = await client.waitForFrame(f => f.t === "bot/turn/terminal" && f.turnId === response.value.turnId);
+    assert.equal(frame.status, "completed", JSON.stringify(frame));
+    return frame.assistantMessageId;
+  };
+  const old = await privateClient(t, url, fx, privateCaps);
+  assert.equal((await old.rpc("bot/action/list", { ...topic, displayGeneration: 1 })).error.code, "capability/unavailable");
+  const connected = await first.rpc("bot/gitlab/connection", { action: "connect",
+    baseUrl: "https://gitlab.example.com", accessToken: "local-fixture-token" });
+  assert.ok(connected.ok, JSON.stringify(connected));
+  const second = await privateClient(t, url, fx, caps.filter(c => c !== BOT_CAP_PRIVATE_APPROVAL));
+  await runTurn(first, "ordinary_chat");
+  assert.deepEqual(await list(), []);
+  fx.advanceNow(1000);
+  const sourceMessageId = await terminal(first, await first.rpc("bot/turn/send", { requestId: "ask_issue", text: "查询 GitLab 9#4" }));
+  const [expired] = await list();
+  assert.equal(expired?.kind, "query");
+  assert.equal(expired.source.sourceMessageId, sourceMessageId);
+  assert.deepEqual(await list(first, { sourceMessageId: "retire" }), []);
+  assert.equal((await invoke(first, expired, "old_generation")).ok, false);
+  const [query] = await list();
+  const [other] = await list(second);
+  assert.equal((await invoke(second, query, "wrong_connection")).ok, false);
+  assert.equal((await invoke(first, query, "wrong_message", { sourceMessageId: "msg_other" })).ok, false);
+  const result = await invoke(first, query, "read_issue");
+  const message = await terminal(first, result);
+  assert.equal((await invoke(second, other, "second_claim")).ok, false);
+  assert.deepEqual((await invoke(first, query, "read_issue")).value, result.value);
+  assert.equal((await invoke(first, other, "read_issue")).error.code, "private/conflict");
+  const reconnected = await privateClient(t, url, fx, caps);
+  const lookup = await reconnected.rpc("bot/private/lookup", { ...topic, namespace: "action", requestId: "read_issue" });
+  assert.deepEqual(lookup.value?.ref?.value, result.value);
+  assert.equal(reads, 1);
+  const choices = await list();
+  assert.deepEqual(choices.map(a => a.kind), ["brief", "plan"]);
+  assert.equal(choices[0].source.sourceMessageId, message);
+  assert.deepEqual((await invoke(first, query, "read_issue")).value, result.value);
+  await terminal(first, await invoke(first, choices[0], "brief_issue"));
+  assert.equal((await invoke(first, choices[1], "same_group")).ok, false);
+  assert.deepEqual(await list(), []);
+  canWrite = true;
+  assert.deepEqual(await list(second), []);
+  const [save] = await list();
+  assert.equal(save?.kind, "save");
+  const [preview, racing] = await Promise.all([invoke(first, save, "preview_issue"), invoke(first, save, "preview_issue")]);
+  assert.deepEqual(racing.value, preview.value);
+  assert.equal(preview.value?.kind, "approval", JSON.stringify(preview));
+  assert.deepEqual((await invoke(first, save, "preview_issue")).value, preview.value);
+  const page = await first.rpc("bot/private/card", { ...topic, confirmId: preview.value.confirmId });
+  assert.equal(page.value?.card.needsSecondCheck, true);
+  assert.ok(page.value.details.some(row => row.value.includes("Keep the cursor")));
+  assert.equal(writes, 0);
+  assert.equal(modelCalls, 2);
+  const history = (await first.rpc("bot/history", { limit: 20 })).value.items;
+  assert.equal(history.filter(row => row.role === "user").length, 2);
+  fx.advanceNow(2000);
+  await runTurn(first, "follow_up_card");
+  const [locate] = await list();
+  assert.equal(locate?.kind, "locateApproval");
+  assert.equal((await invoke(first, locate, "locate_card")).value?.ref, preview.value.confirmId);
+  const declined = await first.rpc("bot/private/decide", privateDecision(page.value.card, { approved: false }));
+  assert.equal(declined.value?.card.decision, "declined");
+  assert.equal(writes, 0);
+});
+
+async function replyRevisionFixture(t, maxDailyTurns = 100) {
+  const state = { path: "fixture/project", visibility: "private", access: "enabled", confidential: false,
+    author: 2, createNote: true, scopes: ["api"], reads: 0, writes: 0 };
+  const server = await startTestHttpServer((req, res) => {
+    const send = value => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(value));
+    if (req.method !== "GET") { state.writes++; return res.writeHead(403).end(); }
+    if (req.url === "/api/v4/user") return send({ id: state.author, username: "fixture", state: "active" });
+    if (req.url === "/api/v4/personal_access_tokens/self") return send({ active: true, revoked: false, user_id: state.author, scopes: state.scopes });
+    if (req.url.startsWith("/api/graphql")) {
+      const snapshot = { data: { project: { issue: {
+        id: "gid://gitlab/Issue/42", userPermissions: { createNote: state.createNote } } } } };
+      if (state.holdPermission) return state.holdPermission(() => send(snapshot));
+      return send(snapshot);
+    }
+    if (req.url === "/api/v4/projects/9") return send({ id: 9, path_with_namespace: state.path, visibility: state.visibility,
+      archived: false, issues_access_level: state.access });
+    if (req.url === "/api/v4/projects/9/issues/4") {
+      state.reads++;
+      return send({ id: 42, project_id: 9, iid: 4, title: "Reader", state: "opened", confidential: state.confidential,
+        updated_at: "2026-12-01T09:00:00Z" });
+    }
+    res.writeHead(404).end();
+  });
+  t.after(() => server.close());
+  const fx = createE2eHarness(privateModel(() => {}), { defaultQuotas: { maxDailyTurns },
+    privateChat: { records: true, approval: true, detachedGitlab: true, replyActions: true },
+    connectorNetwork: { resolve: async () => [{ address: "93.184.216.34", family: 4 }],
+      dial: (url, opts, cb) => httpRequest({ hostname: "127.0.0.1", port: server.port, path: url.pathname + url.search,
+        method: opts.method, headers: opts.headers, signal: opts.signal }, cb) } });
+  t.after(() => fx.cleanup());
+  const { url } = await fx.runtime.start();
+  const connect = () => privateClient(t, url, fx, [...privateCaps, BOT_CAP_TURN_STATUS, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_REPLY_ACTIONS]);
+  const client = await connect();
+  assert.ok((await client.rpc("bot/gitlab/connection", { action: "connect", baseUrl: "https://gitlab.example.com", accessToken: "fixture-only" })).ok);
+  const topic = { schemaVersion: 1, threadId: botMainThreadId(fx.botId, fx.accountId) };
+  let generation = 0;
+  const pick = async kind => {
+    const page = await client.rpc("bot/action/list", { ...topic, displayGeneration: ++generation });
+    assert.ok(page.ok, JSON.stringify(page));
+    return page.value.items.find(row => row.kind === kind);
+  };
+  const invoke = (item, requestId, peer = client) => peer.rpc("bot/action/invoke", { ...topic, requestId,
+    actionId: item.actionId, setRevision: item.setRevision, sourceMessageId: item.source.sourceMessageId });
+  const finish = async response => {
+    assert.ok(response.ok, JSON.stringify(response));
+    const end = await client.waitForFrame(f => f.t === "bot/turn/terminal" && f.turnId === response.value.turnId);
+    assert.equal(end.status, "completed", JSON.stringify(end));
+  };
+  await finish(await client.rpc("bot/turn/send", { requestId: "question", text: "查询 GitLab 9#4" }));
+  return { client, connect, topic, pick, invoke, finish, state };
+}
+
+test("reply actions: quota exhausted after issue, lost refusal and concurrent replay never acknowledge a missing turn", async t => {
+  const { client, connect, topic, pick, invoke, state } = await replyRevisionFixture(t, 2);
+  const query = await pick("query");
+  const other = (await client.rpc("bot/thread/create", { title: "Other" })).value.thread.threadId;
+  const sent = await client.rpc("bot/turn/send", { threadId: other, requestId: "last", text: "hello" });
+  await client.waitForFrame(f => f.t === "bot/turn/terminal" && f.turnId === sent.value.turnId);
+  const requestId = "quota";
+  const replies = await Promise.all([invoke(query, requestId), invoke(query, requestId)]);
+  assert.ok(replies.some(r => r.error?.code === "turn/quota-exceeded"), JSON.stringify(replies));
+  assert.ok(replies.every(r => !r.ok));
+  const peer = await connect();
+  const lookup = await peer.rpc("bot/private/lookup", { ...topic, namespace: "action", requestId });
+  assert.equal(lookup.error?.code, "turn/quota-exceeded");
+  assert.equal((await invoke(query, requestId, peer)).error?.code, "turn/quota-exceeded");
+  assert.equal((await peer.rpc("bot/turn/status", { threadId: topic.threadId, requestId })).value.turnId, undefined);
+  assert.equal(state.reads, 0);
+  assert.equal(state.writes, 0);
+});
+
+for (const mode of ["changed", "restored", "sameSlow", "sameFast", "oldDenial", "ordered"]) {
+  test(`reply actions: overlapping first save checks without previous IDs · ${mode}`, { timeout: 10000 }, async t => {
+    const { client, connect, topic, pick, invoke, finish, state } = await replyRevisionFixture(t);
+    await finish(await invoke(await pick("query"), "first_read"));
+    await finish(await invoke(await pick("plan"), "first_plan"));
+    const a = await connect(), b = await connect();
+    const list = (peer, displayGeneration = 1) => peer.rpc("bot/action/list", { ...topic, displayGeneration });
+    const save = response => response.value?.items.find(item => item.kind === "save");
+    const hold = () => {
+      const gate = Promise.withResolvers();
+      state.holdPermission = send => { delete state.holdPermission; gate.resolve(send); };
+      return gate.promise;
+    };
+    const same = mode === "sameSlow" || mode === "sameFast";
+    state.createNote = mode !== "oldDenial";
+    const heldA = hold();
+    const first = list(a);
+    const releaseA = await heldA;
+    state.createNote = true;
+    if (!same && mode !== "oldDenial") state.visibility = "public";
+    const heldB = mode === "ordered" ? hold() : undefined;
+    const second = list(b);
+    if (heldB) {
+      const releaseB = await heldB;
+      releaseA();
+      assert.ok(save(await first));
+      releaseB();
+    } else {
+      await second;
+      releaseA();
+    }
+    const earlier = await first, fresh = save(await second);
+    assert.ok(fresh);
+    if (same) {
+      assert.ok(save(earlier));
+      assert.notEqual(save(earlier).actionId, fresh.actionId);
+    } else if (!heldB) {
+      assert.equal(earlier.error?.code, "private/stale");
+      assert.equal(save(earlier), undefined);
+    }
+    const cards = async () => (await client.rpc("bot/private/records", { ...topic, filter: "pending" })).value.cards;
+    let selected = mode === "sameSlow" ? save(earlier) : fresh;
+    if (mode === "restored") {
+      state.visibility = "private";
+      assert.equal((await invoke(fresh, "changed_again", b)).error?.code, "private/stale");
+      selected = save(await list(b, 2));
+      assert.notEqual(selected.actionId, fresh.actionId);
+    }
+    assert.deepEqual(await cards(), []);
+    const click = () => invoke(selected, "preview_once", mode === "sameSlow" ? a : b);
+    const result = await click();
+    assert.equal(result.value?.kind, "approval");
+    assert.deepEqual((await click()).value, result.value);
+    assert.deepEqual((await cards()).map(card => [card.confirmId, card.decision]), [[result.value.confirmId, "pending"]]);
+    assert.equal(state.writes, 0);
+  });
+}
+
+for (const [field, changed] of [["createNote", false], ["visibility", "public"]]) {
+  test(`reply actions: ${field} change retires peer IDs, notifies peers and fences an older list`, async t => {
+    const { client, connect, topic, pick, invoke, finish, state } = await replyRevisionFixture(t);
+    await finish(await invoke(await pick("query"), "query_peer"));
+    await finish(await invoke(await pick("plan"), "plan_peer"));
+    const a = await pick("save");
+    const peer = await connect();
+    const list = (c, displayGeneration) => c.rpc("bot/action/list", { ...topic, displayGeneration });
+    const b = (await list(peer, 1)).value.items.find(i => i.kind === "save");
+    assert.notEqual(a.actionId, b.actionId);
+    const slow = await connect();
+    const held = Promise.withResolvers();
+    state.holdPermission = send => { delete state.holdPermission; held.resolve(send); };
+    const late = list(slow, 1);
+    const release = await held.promise;
+    const original = state[field];
+    state[field] = changed;
+    const refused = await invoke(a, "invalid_a");
+    state[field] = original;
+    release();
+    assert.equal(refused.error?.code, "private/stale");
+    assert.equal((await late).error?.code, "private/stale");
+    const notice = await peer.waitForFrame(f => f.t === "bot/private/changed" && f.kind === "action" && f.revision === b.setRevision);
+    assert.equal(notice.threadId, topic.threadId);
+    assert.equal(notice.id, "retire");
+    assert.equal((await invoke(b, "invalid_b", peer)).error?.code, "private/stale");
+    const lookup = async (c, requestId) => (await c.rpc("bot/private/lookup", { ...topic, namespace: "action", requestId })).value;
+    assert.equal((await lookup(client, "invalid_a")).state, "unknown");
+    assert.equal((await lookup(peer, "invalid_b")).state, "unknown");
+    const cards = async () => (await client.rpc("bot/private/records", { ...topic, filter: "pending" })).value.cards;
+    assert.deepEqual(await cards(), []);
+    const fresh = (await list(peer, 2)).value.items.find(i => i.kind === "save");
+    assert.notEqual(fresh.actionId, b.actionId);
+    assert.equal((await invoke(a, "again_a")).error?.code, "private/stale");
+    const accepted = await invoke(fresh, "restored", peer);
+    assert.equal(accepted.value.kind, "approval");
+    assert.deepEqual((await lookup(peer, "restored")).ref.value, accepted.value);
+    assert.deepEqual((await invoke(fresh, "restored", peer)).value, accepted.value);
+    assert.equal((await cards()).length, 1);
+    assert.equal(state.writes, 0);
+  });
+}
+
+test("reply actions: a new visibility snapshot survives delayed clicks from the previous display", async t => {
+  const { connect, topic, pick, invoke, finish, state } = await replyRevisionFixture(t);
+  await finish(await invoke(await pick("query"), "query_old"));
+  await finish(await invoke(await pick("brief"), "brief_old"));
+  const old = await pick("save");
+  const peer = await connect();
+  const held = Promise.withResolvers();
+  state.holdPermission = send => { delete state.holdPermission; held.resolve(send); };
+  const late = invoke(old, "old_click");
+  const release = await held.promise;
+  state.visibility = "public";
+  const next = await peer.rpc("bot/action/list", { ...topic, displayGeneration: 1 });
+  release();
+  assert.equal((await late).error?.code, "private/stale");
+  const fresh = next.value.items.find(i => i.kind === "save");
+  assert.equal((await invoke(fresh, "new_click", peer)).value.kind, "approval");
+  assert.equal(state.writes, 0);
+});
+
+test("reply actions: every verified save target field and comment permission is bound before preview", async t => {
+  const { client, topic, pick, invoke, finish, state } = await replyRevisionFixture(t);
+  await finish(await invoke(await pick("query"), "read"));
+  await finish(await invoke(await pick("brief"), "brief"));
+  for (const [key, value] of Object.entries({ path: "moved/project", visibility: "public", access: "private",
+    confidential: true, author: 7, createNote: false, scopes: ["read_api"] })) {
+    const old = await pick("save");
+    const previous = state[key];
+    state[key] = value;
+    const refused = await invoke(old, `stale_${key}`);
+    assert.equal(refused.error?.code, "private/stale", `${key} ${JSON.stringify(refused)}`);
+    assert.deepEqual((await client.rpc("bot/private/records", { ...topic, filter: "pending" })).value.cards, []);
+    assert.equal(state.writes, 0);
+    state[key] = previous;
+    assert.equal((await invoke(old, `restored_${key}`)).error?.code, "private/stale");
+    state[key] = value;
+    const fresh = await pick("save");
+    if (key === "createNote" || key === "scopes") assert.equal(fresh, undefined);
+    else assert.notEqual(fresh.actionId, old.actionId);
+    state[key] = previous;
+  }
+  assert.equal((await invoke(await pick("save"), "fresh")).value.kind, "approval");
+  assert.equal(state.writes, 0);
+});
+
+test("private detached GitLab approvals release the turn, converge across devices and never repeat a write", async t => {
+  const posts = [];
+  const pushes = [];
+  let readBack = false;
+  const body = "This exact comment belongs only in the details.";
+  const server = await startTestHttpServer((req, res) => {
+    const respond = data => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify(data)); };
+    if (req.url === "/api/v4/user") return respond({ id: 2, username: "fixture", state: "active" });
+    if (req.url === "/api/v4/projects/9") return respond({ id: 9, path_with_namespace: "fixture/project", archived: false,
+      visibility: "private", issues_access_level: "enabled" });
+    if (req.url === "/api/v4/projects/9/issues/4") return respond({ id: 42, project_id: 9, iid: 4,
+      confidential: false, updated_at: "2026-12-01T09:00:00Z" });
+    if (req.url === "/api/v4/projects/9/issues/4/notes" && req.method === "POST") {
+      const chunks = [];
+      req.on("data", bytes => chunks.push(bytes));
+      req.on("end", () => { posts.push(JSON.parse(Buffer.concat(chunks).toString())); respond({ id: 88 }); });
+      return;
+    }
+    if (readBack && req.url === "/api/v4/projects/9/issues/4/notes/88") return respond({ id: 88, project_id: 9,
+      noteable_type: "Issue", noteable_id: 42, noteable_iid: 4, system: false, internal: false, author: { id: 2 }, body });
+    res.writeHead(503); res.end();
+  });
+  t.after(() => server.close());
+  const fx = createE2eHarness(privateModel(call => (call <= 3 || call === 7) && { name: "bot_gitlab_write",
+    args: { request: { action: "comment_issue", projectId: 9, iid: 4, body } } }), {
+    privateChat: { records: true, approval: true, detachedGitlab: true },
+    platformSync: { enabled: true, autoStart: false },
+    connectorNetwork: {
+      resolve: async () => [{ address: "93.184.216.34", family: 4 }],
+      dial: (url, opts, cb) => httpRequest({ hostname: "127.0.0.1", port: server.port, path: url.pathname,
+        method: opts.method, headers: opts.headers, signal: opts.signal }, cb),
+    },
+  });
+  t.after(() => fx.cleanup());
+  t.mock.method(fx.runtime.platformSync, "publishPushEvent", async req => {
+    pushes.push(req);
+    if (pushes.length === 1) throw new Error("simulated missing acknowledgement");
+    return { schemaVersion: 1, eventId: req.eventId, state: req.action === "publish" ? "recorded" : "revoked" };
+  });
+  const { url } = await fx.runtime.start();
+  const caps = [...privateCaps, BOT_CAP_GITLAB_CONNECTION];
+  const first = await privateClient(t, url, fx, caps);
+  const connected = await first.rpc("bot/gitlab/connection", { action: "connect",
+    baseUrl: "https://gitlab.example.com", accessToken: "local-fixture-token" });
+  assert.ok(connected.ok, JSON.stringify(connected));
+  const second = await privateClient(t, url, fx, caps);
+  const topic = { schemaVersion: 1, threadId: botMainThreadId(fx.botId, fx.accountId) };
+  const pending = { ...topic, filter: "pending" };
+  for (const requestId of ["first_comment", "another_comment"]) {
+    const sent = await first.rpc("bot/turn/send", { requestId, text: "Post the issue comment" });
+    assert.ok(sent.ok, JSON.stringify(sent));
+    const frame = await first.waitForFrame(f => f.turnId === sent.value.turnId && ["bot/turn/terminal", "bot/confirm/request"].includes(f.t));
+    assert.equal(frame.status, "completed", JSON.stringify(frame));
+    assert.equal(frame.pushEventId, undefined);
+    const notice = await second.waitForFrame(f => f.t === "bot/private/changed" && f.pushEventId);
+    assert.equal(pushes.at(-1)?.privateApproval, true);
+    assert.equal(pushes.at(-1)?.eventId, notice.pushEventId);
+    assert.equal(pushes.at(-1)?.confirmId, notice.id);
+  }
+  assert.equal(posts.length, 0);
+  assert.equal(pushes.length, 2);
+  assert.equal(fx.runtime.ledger.privateRecords.outbox().filter(row => row.kind === "request").length, 1);
+  fx.advanceNow(5001);
+  for (let i = 0; i < 30 && pushes.length < 3; i++) await sleep(20);
+  assert.equal(pushes[2]?.eventId, pushes[0].eventId);
+  assert.equal(pushes[2]?.occurredAt, pushes[0].occurredAt);
+  assert.equal(fx.runtime.ledger.privateRecords.outbox().filter(row => row.kind === "request").length, 0);
+  assert.equal(posts.length, 0);
+  const other = (await first.rpc("bot/thread/create", { title: "Separate issue" })).value.thread.threadId;
+  const third = await first.rpc("bot/turn/send", { threadId: other, requestId: "third_comment", text: "Post another comment" });
+  assert.ok(third.ok, JSON.stringify(third));
+  await first.waitForFrame(f => f.t === "bot/turn/terminal" && f.turnId === third.value.turnId && f.status === "completed");
+  const thirdPage = await first.rpc("bot/private/records", { ...pending, threadId: other });
+  assert.equal(thirdPage.value?.cards.length, 1, JSON.stringify(thirdPage));
+  const [thirdCard] = thirdPage.value.cards;
+  const reject = privateDecision(thirdCard, { approved: false });
+  assert.equal((await first.rpc("bot/private/decide", { ...reject, threadId: topic.threadId })).ok, false);
+  for (const id of ["follow_up", "follow_up_again", "last_follow_up"]) await runTurn(first, id);
+  const declined = await second.rpc("bot/private/decide", reject);
+  assert.equal(declined.value?.card.decision, "declined", JSON.stringify(declined));
+  const tooLate = await first.rpc("bot/private/decide", privateDecision(thirdCard, { approved: true, grantScope: "once" }));
+  assert.equal(tooLate.value?.card.decision, "declined", JSON.stringify(tooLate));
+  assert.equal(posts.length, 0);
+  const old = await privateClient(t, url, fx, [BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_GITLAB_CONNECTION]);
+  assert.equal(old.context.pendingConfirmations?.length ?? 0, 0);
+  const page = await first.rpc("bot/private/records", { ...pending, limit: 1 });
+  assert.ok(page.value?.nextCursor, JSON.stringify(page));
+  const { nextCursor: cursor, cards: [card] } = page.value;
+  assert.equal(card.mode, "detached");
+  assert.equal((await second.rpc("bot/private/records", { ...pending, cursor })).error.code, "private/stale");
+  const another = (await first.rpc("bot/private/records", { ...pending, cursor })).value.cards[0];
+  assert.notEqual(card.confirmId, another.confirmId);
+  assert.ok(!JSON.stringify([page, pushes]).includes(body));
+  const key = { ...topic, confirmId: card.confirmId };
+  const details = await second.rpc("bot/private/card", key);
+  assert.equal(details.value?.complete, true, JSON.stringify(details));
+  assert.ok(details.value.details.some(item => item.value === body));
+  const decide = privateDecision(card, { approved: true, grantScope: "once" });
+  const { turnId, toolCallId, argsDigest, confirmId } = decide;
+  assert.equal((await old.rpc("bot/confirm/respond", { turnId, toolCallId, argsDigest, confirmId, decision: { approved: true } })).ok, false);
+  const lookup = { ...topic, namespace: "decide", operationId: decide.operationId };
+  assert.equal((await second.rpc("bot/private/lookup", lookup)).value.state, "unknown");
+  const responses = await Promise.all([first.rpc("bot/private/decide", decide), second.rpc("bot/private/decide", decide)]);
+  assert.ok(responses.every(r => r.value?.card.decision === "approved"), JSON.stringify(responses));
+  assert.ok(responses.some(r => r.value.card.execution === "unknown"), JSON.stringify(responses));
+  assert.deepEqual(posts, [{ body }]);
+  assert.deepEqual((await second.rpc("bot/private/lookup", lookup)).value,
+    { schemaVersion: 1, state: "recorded", ref: { kind: "card", confirmId } });
+  assert.equal((await second.rpc("bot/private/decide", { ...decide, decision: { approved: false } })).error.code, "private/conflict");
+  readBack = true;
+  const inspected = await second.rpc("bot/private/card", key);
+  assert.equal(inspected.value?.card.execution, "succeeded", JSON.stringify(inspected));
+  assert.equal((await first.rpc("bot/private/decide", decide)).value.card.execution, "succeeded");
+  assert.deepEqual(posts, [{ body }]);
+  const eventId = pushes.find(p => p.confirmId === confirmId).eventId;
+  assert.ok(pushes.some(req => req.action === "revoke" && req.eventId === eventId));
+  await second.waitForFrame(f => f.t === "bot/private/changed" && f.id === confirmId && f.pushEventId === eventId && f.expiresAt === undefined);
+  assert.equal((await first.rpc("bot/private/records", { ...pending, cursor })).error.code, "private/stale");
+  assert.equal((await first.rpc("bot/private/records", pending)).value.cards.length, 1);
+  // Exercise card expiry on live sockets. One jump past the idle deadline races the server tick.
+  let remaining = BOT_DEFAULT_LIMITS.confirmationTtlMs + 1000;
+  while (remaining > 0) {
+    const step = Math.min(remaining, BOT_DEFAULT_LIMITS.idleTimeoutMs / 2);
+    fx.advanceNow(step);
+    remaining -= step;
+    await Promise.all([first, second, old].map(async client => {
+      client.send({ t: "ping", at: Date.now() });
+      await client.waitForFrame(f => f.t === "pong");
+    }));
+  }
+  assert.equal((await second.rpc("bot/private/records", pending)).value.cards.length, 0);
+  assert.equal((await second.rpc("bot/private/card", { ...topic, confirmId: another.confirmId })).value.card.decision, "expired");
+  await runTurn(first, "before_disconnect");
+  const [revoked] = (await second.rpc("bot/private/records", pending)).value.cards;
+  const { revision, instanceId } = connected.value.connection;
+  const disconnect = await first.rpc("bot/gitlab/connection", { action: "disconnect", instanceId, revision });
+  assert.ok(disconnect.ok, JSON.stringify(disconnect));
+  assert.equal((await second.rpc("bot/private/card", { ...topic, confirmId: revoked.confirmId })).ok, false);
+  assert.equal((await second.rpc("bot/private/decide", privateDecision(revoked, { approved: true, grantScope: "once" }))).ok, false);
+  fx.advanceNow(1001);
+  const revokedId = pushes.find(p => p.confirmId === revoked.confirmId).eventId;
+  for (let i = 0; i < 30 && !pushes.some(p => p.action === "revoke" && p.eventId === revokedId); i++) await sleep(20);
+  assert.ok(pushes.some(p => p.action === "revoke" && p.eventId === revokedId));
+  assert.equal(posts.length, 1);
+  assert.ok(!old.drainQueued().some(f => f.t === "bot/private/changed"));
+});
 
 test("MCP clients are disconnected once on completion, failed discovery, and shutdown during discovery", async t => {
   const clients = [];
@@ -1532,6 +2186,9 @@ describe("M1 /bot/v1 WebSocket E2E closed loop", () => {
         assert.equal(cancelSend.ok, true);
         const cancelTurnId = cancelSend.value.turnId;
         await c1.waitForFrame(f => f.t === "bot/turn/delta" && f.turnId === cancelTurnId);
+        const crossTopic = await c1.rpc("bot/turn/cancel", { turnId: cancelTurnId, threadId: "thread_other" });
+        assert.equal(crossTopic.ok, false);
+        assert.equal(fx.runtime.ledger.getTurnById(cancelTurnId).status, "dispatched");
         const cancelRes = await c1.rpc("bot/turn/cancel", { turnId: cancelTurnId });
         assert.equal(cancelRes.ok, true);
         const cancelTerm = await c1.waitForFrame(
@@ -3157,4 +3814,119 @@ test("group WSS routes approvals to the actual speaker and presents them only in
   await groupRpc(viewer, "bot/group/delete", { groupId });
   assert.equal(fx.runtime.ledger.getTurnById(turnId), null);
   assert.equal(fx.runtime.ledger.getConfirmation(confirmId), null);
+});
+
+test("CET-13: deleting personal Bots keeps history and readable names, and recreated Bots never inherit identity or permissions", async t => {
+  const bot1 = { botId: "personal_del_1", name: "小助手甲" };
+  const bot2 = { botId: "personal_del_2", name: "小助手乙" };
+  const bot3 = { botId: "personal_del_3", name: "小助手丙" };
+  const bot4 = { botId: "personal_keep_4", name: "观察员丁" };
+  const recreatedSame = { botId: "personal_re_same", name: "小助手甲" };
+  const recreatedDiff = { botId: "personal_re_diff", name: "全新助手戊" };
+  let replyCount = 0;
+  const fx = createE2eHarness(async controller => {
+    const id = `cet13-${++replyCount}`;
+    controller.enqueue({ type: "stream-start", warnings: [] });
+    controller.enqueue({ type: "text-start", id });
+    controller.enqueue({ type: "text-delta", id, delta: `第 ${replyCount} 条回复` });
+    finishGroupModel(controller, id);
+  }, { moreBots: [bot1, bot2, bot3, bot4, recreatedSame, recreatedDiff] });
+  t.after(() => fx.cleanup());
+  const { url } = await fx.runtime.start();
+
+  // `moreBots` are already seeded in `personal_bot_definitions` at revision 1 by the E2E harness.
+  const deletePersonal = (bot, revision) => {
+    const op = `op_cet13_${bot.botId}_r${revision}`;
+    const command = {
+      schemaVersion: 1, operationId: op, botId: bot.botId, platformId: fx.runtime.config.platformId, nodeId: fx.runtime.config.nodeId,
+      ownerAccountId: fx.accountId, revision, change: { type: "delete" },
+    };
+    return fx.runtime.ledger.beginPersonalOperation(command, createHash("sha256").update(JSON.stringify(command)).digest("hex"));
+  };
+
+  // Case 3 (control): group with bot1, bot2, bot3, bot4 — delete 1..3, keep bot4 active.
+  const c4 = await groupConnect(t, url, fx.makeAppClient(bot4));
+  const grpWithFourth = (await groupRpc(c4, "bot/group/create", { title: "保留第四只", botIds: [bot1.botId, bot2.botId, bot3.botId, bot4.botId] })).group.groupId;
+  const sentControl = await groupRpc(c4, "bot/group/turn/send", { groupId: grpWithFourth, requestId: "req_cet13_ctrl",
+    text: "请回复", mentions: [bot1.botId, bot4.botId] });
+  await c4.waitForFrame(groupChainTerminal(sentControl.chainId));
+
+  // Case 1 & 2: group with only bot1, bot2, bot3 — delete all three!
+  const c1 = await groupConnect(t, url, fx.makeAppClient(bot1));
+  const grpAllDeleted = (await groupRpc(c1, "bot/group/create", { title: "全删对照群", botIds: [bot1.botId, bot2.botId, bot3.botId] })).group.groupId;
+  const sentAll = await groupRpc(c1, "bot/group/turn/send", { groupId: grpAllDeleted, requestId: "req_cet13_all",
+    text: "删除前留痕", mentions: [bot1.botId, bot2.botId] });
+  await c1.waitForFrame(groupChainTerminal(sentAll.chainId));
+  c1.close();
+
+  // Delete bot1, bot2, bot3 (mimicking real personal Bot deletion clearing display_name & revoking grants).
+  for (const bot of [bot1, bot2, bot3]) {
+    const del = deletePersonal(bot, 2);
+    assert.ok(del);
+    fx.runtime.ledger.finishPersonalOperation({
+      operationId: del.operationId, botId: bot.botId, revision: 2, status: "applied", descriptor: null, error: null,
+    });
+  }
+  const current = fx.runtime.admission.loadFreshPolicy().policy;
+  const removedIds = new Set([bot1.botId, bot2.botId, bot3.botId]);
+  fx.runtime.admission.applySignedPolicy(fx.makePolicy({
+    grants: current.grants.map(grant => removedIds.has(grant.botId) ? { ...grant, status: "revoked", grantEpoch: 2 } : grant),
+  }));
+  await fx.runtime.server.enforcePolicyNow();
+
+  // Verify Case 3: keeping 4th Bot keeps group accessible, history intact, bot1..3 removed with readable names.
+  const ctrlDetail = await groupRpc(c4, "bot/group/get", { groupId: grpWithFourth });
+  assert.equal(ctrlDetail.group.groupId, grpWithFourth);
+  assert.equal(ctrlDetail.members.find(m => m.botId === bot4.botId)?.status, "active");
+  assert.equal(ctrlDetail.members.find(m => m.botId === bot4.botId)?.ready, true);
+  for (const bot of [bot1, bot2, bot3]) {
+    const view = ctrlDetail.members.find(m => m.botId === bot.botId);
+    assert.equal(view?.status, "removed");
+    assert.equal(view?.ready, false);
+    assert.equal(view?.displayName, bot.name, `deleted ${bot.botId} must not expose raw internal ID`);
+    assert.doesNotMatch(view?.displayName ?? "", /^personal_/);
+  }
+  const ctrlHistory = await groupRpc(c4, "bot/group/history", { groupId: grpWithFourth });
+  assert.deepEqual(ctrlHistory.items.filter(m => m.senderKind === "bot").map(m => m.senderName), [bot1.name, bot4.name]);
+
+  // Verify Case 1: reconnect with same-name recreated Bot (new botId) — same groupId & history, NO membership/permission!
+  const cSame = await groupConnect(t, url, fx.makeAppClient(recreatedSame));
+  const sameList = (await groupRpc(cSame, "bot/group/list")).items;
+  const sameSummary = sameList.find(item => item.group.groupId === grpAllDeleted);
+  assert.ok(sameSummary, "preserved personal group is visible once the node regains an anchor Bot");
+  assert.equal(sameSummary.members.some(m => m.botId === recreatedSame.botId), false, "same-name new Bot must NOT inherit membership");
+  for (const bot of [bot1, bot2, bot3]) {
+    const view = sameSummary.members.find(m => m.botId === bot.botId);
+    assert.equal(view?.status, "removed");
+    assert.equal(view?.ready, false);
+    assert.equal(view?.displayName, bot.name);
+    assert.doesNotMatch(view?.displayName ?? "", /^personal_/);
+  }
+  const sameHistory = await groupRpc(cSame, "bot/group/history", { groupId: grpAllDeleted });
+  assert.deepEqual(sameHistory.items.filter(m => m.senderKind === "bot").map(m => m.senderName), [bot1.name, bot2.name]);
+  // Mentioning the same-name new Bot does NOT let it speak before explicit addition.
+  const deniedMention = await groupRpc(cSame, "bot/group/turn/send", {
+    groupId: grpAllDeleted, requestId: "req_cet13_same_mention", text: "@小助手甲 回复我", mentions: [recreatedSame.botId],
+  });
+  const sameTerm = await cSame.waitForFrame(groupChainTerminal(deniedMention.chainId));
+  assert.equal(sameTerm.status, "failed");
+  assert.equal(sameTerm.error?.code, "group/member-invalid");
+
+  // Verify Case 2: reconnect with different-name recreated Bot — identical groupId & history, NO membership/permission!
+  const cDiff = await groupConnect(t, url, fx.makeAppClient(recreatedDiff));
+  const diffList = (await groupRpc(cDiff, "bot/group/list")).items;
+  const diffSummary = diffList.find(item => item.group.groupId === grpAllDeleted);
+  assert.ok(diffSummary);
+  assert.equal(diffSummary.members.some(m => m.botId === recreatedDiff.botId), false, "different-name new Bot must NOT inherit membership");
+  const diffHistory = await groupRpc(cDiff, "bot/group/history", { groupId: grpAllDeleted });
+  assert.deepEqual(diffHistory.items.filter(m => m.senderKind === "bot").map(m => m.senderName), [bot1.name, bot2.name]);
+  // Explicit join grants permission.
+  const joined = await groupRpc(cDiff, "bot/group/update", {
+    groupId: grpAllDeleted, expectedRevision: diffSummary.group.revision, botIds: [recreatedSame.botId, recreatedDiff.botId],
+  });
+  assert.deepEqual(joined.members.filter(m => m.status === "active").map(m => m.botId), [recreatedSame.botId, recreatedDiff.botId]);
+  const afterJoin = await groupRpc(cDiff, "bot/group/turn/send", {
+    groupId: grpAllDeleted, requestId: "req_cet13_after_join", text: "加入后回复", mentions: [recreatedDiff.botId],
+  });
+  assert.equal((await cDiff.waitForFrame(groupChainTerminal(afterJoin.chainId))).status, "completed");
 });

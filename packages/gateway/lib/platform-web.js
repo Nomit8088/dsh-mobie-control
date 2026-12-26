@@ -48,6 +48,7 @@ const sectionReceiptDetail = /^\/console(?:\/(devices))?\/receipt\/(op_[A-Za-z0-
 const nasSavedPage = /^\/console\/nas\/saved$/;
 const botsRouteDetail = /^\/console\/bots(?:\/(saved|saved-first)|\/list\/(all|acc_[A-Za-z0-9_-]{22}|bn_[a-f0-9]{32})\/([1-9]\d{0,7}))?$/;
 const botAccountApiPath = /^\/api\/v1\/admin\/bot-accounts\/(acc_[A-Za-z0-9_-]{22})$/;
+const dshConfigApiPath = /^\/api\/v1\/admin\/bot-accounts\/(acc_[A-Za-z0-9_-]{22})\/dsh-config-policies$/;
 const relationshipDetail = /^\/console\/relationships(?:\/(acc_[A-Za-z0-9_-]{22})(?:\/(saved|bot-saved|bot-saved-first|review-unchanged|op_[A-Za-z0-9_-]{22}))?)?$/;
 const webhookEditPage = /^\/me\/webhooks\/(wh_[A-Za-z0-9_-]{22})$/;
 const webhookApiItem = /^\/api\/v1\/me\/webhooks\/(wh_[A-Za-z0-9_-]{22})(?:\/(delete|test))?$/;
@@ -219,7 +220,7 @@ export class PlatformWeb {
             hostsHtml: accountHostsTab(context, account, instanceAccess, accountPhones),
             hostCount: relevantHosts.length,
             botsHtml: accountBotsTab(context, account, botNodes, consoleAccountBots(context, account.accountId, accountBotView, {
-                isAdmin: account.role === 'admin', dshGrants: this.control.botDsh.activeForConsole(account.accountId),
+                isAdmin: account.role === 'admin', dshGrants: this.control.botDsh.activeForConsole(account.accountId, now),
             })),
             botCount: accountBotView.used,
             resourcesHtml,
@@ -751,6 +752,7 @@ export class PlatformWeb {
         const accountAction = /^\/(?:api\/v1\/)?admin\/users\/(acc_[A-Za-z0-9_-]{22})\/(reinvite|reset|invitations|password-resets)$/.exec(path);
         const personalBotAction = method === 'POST' ? /^\/admin\/users\/(acc_[A-Za-z0-9_-]{22})\/personal-bots$/.exec(path) : null;
         const botAccountApi = botAccountApiPath.exec(path);
+        const dshConfigApi = dshConfigApiPath.exec(path);
         const operationPath = /^\/(?:api\/v1\/)?(?:admin\/)?operations\/(op_[A-Za-z0-9_-]{22})$/.exec(path);
         const sessionInventoryPath = /^\/api\/v1\/admin\/instances\/(h_[0-9a-f]{32})\/unassigned-sessions$/.exec(path);
         const webhookEdit = webhookEditPage.exec(path);
@@ -773,7 +775,7 @@ export class PlatformWeb {
             || path === CONSOLE_ROUTES.logout || path === '/api/v1/auth/logout' || path === CONSOLE_ROUTES.changePassword || path === '/api/v1/me/password'
             || path === CONSOLE_ROUTES.changeProfile || path === PLATFORM_WEB_PROFILE_PATH
             || path === CONSOLE_ROUTES.createAccount || path === '/api/v1/admin/users' || accountAction || personalBotAction || botAccountApi || operationPath || sessionInventoryPath
-            || path === CONSOLE_ROUTES.trustAction
+            || dshConfigApi || path === CONSOLE_ROUTES.trustAction
             || ['/api/v1/admin/instances', '/api/v1/admin/registrations', '/api/v1/admin/bot-nodes', '/api/v1/admin/bot-operations', '/api/v1/admin/audit', '/admin/control', '/api/v1/admin/control-operations', relationshipControlPath].includes(path);
         if (!known)
             return false;
@@ -891,6 +893,11 @@ export class PlatformWeb {
                 jsonResponse(res, 200, this.control.registrations(accountId, adminPath));
             else if (path === '/api/v1/admin/bot-nodes')
                 jsonResponse(res, 200, this.store.transaction(now => this.bots.consoleBotNodes(accountId, now)));
+            else if (dshConfigApi) {
+                const targetId = dshConfigApi[1];
+                requirePlatform(this.auth.listAccounts(actor).some(acc => acc.accountId === targetId), 'resource/not-found');
+                jsonResponse(res, 200, this.store.transaction(now => ({ grants: this.control.botDsh.activeForConsole(targetId, now) })));
+            }
             else if (botAccountApi) {
                 const targetId = botAccountApi[1];
                 requirePlatform(this.auth.listAccounts(actor).some(acc => acc.accountId === targetId), 'resource/not-found');
@@ -931,6 +938,12 @@ export class PlatformWeb {
                 jsonResponse(res, 200, this.bots.groups.adminDissolve(accountId, input));
             return true;
         }
+        if (dshConfigApi) {
+            const fields = exact(input, { nodeId: isBotNodeId, hostId: hostIdCheck, expectedRevision: integerCheck,
+                expectedGrantRevision: positiveCheck, mandatory: (v) => typeof v === 'boolean' });
+            jsonResponse(res, 200, this.control.botDsh.setConfigPolicy(accountId, { accountId: dshConfigApi[1], ...fields }));
+            return true;
+        }
         if (!html && botAccountApi) {
             const targetId = botAccountApi[1];
             requirePlatform(accountCheck(targetId));
@@ -956,6 +969,14 @@ export class PlatformWeb {
                             : `${returnTo.base}${returnTo.hash}`)
                         : `${userPath(targetId)}#tab-bots`;
                     this.redirect(res, dest);
+                }
+                else if (form.type === 'dsh-config') {
+                    const fields = exact(form, { csrf: textCheck, type: literal('dsh-config'), nodeId: isBotNodeId,
+                        hostId: hostIdCheck, expectedRevision: revision, expectedGrantRevision: positiveRevision, mandatory: review });
+                    this.control.botDsh.setConfigPolicy(accountId, { accountId: targetId, nodeId: fields.nodeId, hostId: fields.hostId,
+                        expectedRevision: Number(fields.expectedRevision), expectedGrantRevision: Number(fields.expectedGrantRevision),
+                        mandatory: fields.mandatory === 'yes' });
+                    this.redirect(res, `${userPath(targetId)}#tab-bots`);
                 }
                 else if (form.type === 'dsh-revoke') {
                     const fields = exact(form, { csrf: textCheck, type: literal('dsh-revoke'),
@@ -995,15 +1016,17 @@ export class PlatformWeb {
             catch (error) {
                 if (!(error instanceof PlatformHttpError) || (error.status >= 500 && error.code !== 'bot/personal-unavailable'))
                     throw error;
-                const detail = form.type === 'dsh-revoke'
-                    ? '撤销未完成。请刷新页面，核对工作台授权状态后重试。'
-                    : error.code === 'bot/personal-unavailable'
-                        ? '所选 Bot 节点尚未启用、尚未上报模型目录或暂不可用。'
-                        : error.code === 'permission/denied'
-                            ? '仅管理员账号可开启电脑控制权限。'
-                            : error.code === 'revision/conflict'
-                                ? '策略或 Bot 状态已更新，请刷新页面后重试（已有 Bot 的账号不可直接切换节点）。'
-                                : '请核对节点、权限、所选模型、默认模型与配额范围后重试。';
+                const detail = form.type === 'dsh-config'
+                    ? '派发策略未保存。请刷新页面，核对当前账号的电脑授权、所属节点和策略版本后重试。'
+                    : form.type === 'dsh-revoke'
+                        ? '撤销未完成。请刷新页面，核对工作台授权状态后重试。'
+                        : error.code === 'bot/personal-unavailable'
+                            ? '所选 Bot 节点尚未启用、尚未上报模型目录或暂不可用。'
+                            : error.code === 'permission/denied'
+                                ? '仅管理员账号可开启电脑控制权限。'
+                                : error.code === 'revision/conflict'
+                                    ? '策略或 Bot 状态已更新，请刷新页面后重试（已有 Bot 的账号不可直接切换节点）。'
+                                    : '请核对节点、权限、所选模型、默认模型与配额范围后重试。';
                 htmlResponse(res, error.status, page('账号 Bot 设置未保存', `<p role="alert">${detail}</p><p>${link(`${userPath(targetId)}#tab-bots`, '返回账号 Bot 权限')}</p>`, context, CONSOLE_ROUTES.users));
             }
             return true;

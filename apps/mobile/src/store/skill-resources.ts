@@ -9,7 +9,7 @@
  * - Results are dropped when the login, registration, Gateway origin, client generation or the
  *   attached view changed while the request was in flight.
  */
-import type { SkillDiff, SkillRemoval, SkillRequestMap, SkillResponseMap, SkillStatus, SkillSummary, SkillTrack } from "@dsh-mobile/protocol";
+import type { SkillDiff, SkillLibraryHostHealth, SkillRemoval, SkillRequestMap, SkillResponseMap, SkillStatus, SkillSummary, SkillTrack } from "@dsh-mobile/protocol";
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
 import type { PlatformAccountFailure, PlatformAccountResult } from "../agent/platform-account-wire.ts";
 import { skillListHasLifecycle, type AppSkillCommitMethod, type AppSkillMethod, type SkillResourceReply } from "../agent/skill-resources.ts";
@@ -57,6 +57,8 @@ export interface SkillResourcesSnapshot {
    * Items are then only personal skills, and the view hides copies, upstream, tracking, version switches and per-target actions.
    */
   readonly library?: true;
+  /** Redacted per-host personal-library health snapshots, kept only while `library` is true. */
+  readonly hostsHealth?: readonly SkillLibraryHostHealth[];
 }
 
 export const EMPTY_SKILL_RESOURCES: SkillResourcesSnapshot = {
@@ -170,6 +172,8 @@ export class SkillResourcesStore {
       this.view++;
       this.abort(true);
       this.viewKey = null;
+      const { hostsHealth: _previousHealth, ...rest } = this.snapshot;
+      this.snapshot = rest;
       this.publish({ items: [], status: "idle", confirmation: null, busy: false, message: null, notice: null });
     };
   }
@@ -234,13 +238,18 @@ export class SkillResourcesStore {
 
   private async load(clear: boolean): Promise<void> {
     if (!this.options.account.skillResource) {
-      if (this.snapshot.status !== "unsupported") this.publish({ status: "unsupported", items: [] });
+      if (this.snapshot.status !== "unsupported") {
+        const { hostsHealth: _previousHealth, ...rest } = this.snapshot;
+        this.snapshot = rest;
+        this.publish({ status: "unsupported", items: [] });
+      }
       return;
     }
     const run = this.begin(clear);
     if (!run) return;
     if (this.snapshot.status !== "ready") this.publish({ status: "loading" });
     const items: SkillSummary[] = [];
+    let latestHostsHealth: readonly SkillLibraryHostHealth[] | undefined;
     let cursor: string | undefined;
     let library = true;
     try {
@@ -249,24 +258,36 @@ export class SkillResourcesStore {
         if (!run.current()) return;
         if (!result.ok) {
           const denied = result.status === 403;
-          this.publish({ busy: false, status: denied || !this.snapshot.items.length ? "error" : "ready", ...(denied ? { items: [], confirmation: null } : {}),
+          const nextStatus = denied || !this.snapshot.items.length ? "error" : "ready";
+          if (nextStatus === "error") {
+            const { hostsHealth: _previousHealth, ...rest } = this.snapshot;
+            this.snapshot = rest;
+          }
+          this.publish({ busy: false, status: nextStatus, ...(denied ? { items: [], confirmation: null } : {}),
             message: denied ? "当前账号无权读取技能。" : "暂时无法读取技能，请稍后重试。" });
           return;
         }
         if (!result.value.supported) {
+          const { hostsHealth: _previousHealth, ...rest } = this.snapshot;
+          this.snapshot = rest;
           this.publish({ busy: false, status: "unsupported", items: [], confirmation: null });
           return;
         }
-        items.push(...result.value.value.items);
-        library &&= result.value.value.library === true;
-        cursor = result.value.value.nextCursor;
+        const body = result.value.value;
+        items.push(...body.items);
+        library &&= body.library === true;
+        if (body.library === true && Array.isArray(body.hostsHealth)) {
+          latestHostsHealth = [...body.hostsHealth];
+        }
+        cursor = body.nextCursor;
         if (!cursor) break;
       }
       const shown = library ? items.filter(item => item.ownerKind === "personal") : items;
-      const { library: _previous, ...rest } = this.snapshot;
+      const hostsHealth = library && latestHostsHealth?.length ? latestHostsHealth : undefined;
+      const { library: _previous, hostsHealth: _previousHealth, ...rest } = this.snapshot;
       this.snapshot = rest;
       this.publish({ busy: false, status: "ready", items: shown, lifecycle: !this.unsupportedWrites && skillListHasLifecycle(shown),
-        ...(library ? { library: true as const } : {}) });
+        ...(library ? { library: true as const } : {}), ...(hostsHealth ? { hostsHealth } : {}) });
     } finally {
       this.finish(run);
     }

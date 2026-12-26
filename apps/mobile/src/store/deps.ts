@@ -33,6 +33,10 @@ import type { PlatformComputers } from "./platform-computers.ts";
 import type { WorkbenchAvailability } from "./workbench-availability.ts";
 import type { PlatformBackground } from "./platform-background.ts";
 import type { NotificationSettings } from "../native/notification-settings.ts";
+import type { NotificationPrefsStore } from "./notification-prefs.ts";
+import type { NotificationCenter } from "./notification-center.ts";
+import type { NotificationDestination } from "./notification-navigation.ts";
+import type { AppEventStream } from "../transport/app-event-stream.ts";
 
 export interface OfflineAssistantTurn {
   entryId: string;
@@ -61,13 +65,22 @@ export interface AppDependencies {
   platformPush?: PlatformPush;
   /** Shared zero-content notification deduplicator across workbench and Bot task channels. */
   pendingNotificationDedup?: PendingNotificationDeduplicator;
+  /** Account-isolated notification privacy, DND, mute, and local unread ledger (CET-19). */
+  notificationPrefs?: NotificationPrefsStore;
+  /** Unified foreground banner, dedup, suppression, and unread coordinator (CET-19). */
+  notificationCenter?: NotificationCenter;
+  /** Unified Gateway lightweight event stream (`app-events/v1`, CET-20). */
+  appEventStream?: AppEventStream;
   /** Keystore-encrypted isolated offline text cache for remote Bots (`/bot/v1`). */
   botCache?: BotCache;
   /** Independent remote Bot directory & `/bot/v1` conversation store. */
   botStore?: BotStore;
   /** Per-node L1 account memory and Skills, reached over a borrowed personal Bot `/bot/v1` connection. */
   botAccountLibrary?: BotAccountLibraryStore;
-  observePlatformNotificationTaps?: (open: (target: PlatformNotificationDestination) => void) => () => void;
+  observePlatformNotificationTaps?: (
+    open: (target: PlatformNotificationDestination) => void,
+    onEventTap?: (destination: NotificationDestination, expiresAt: number, current: () => boolean, eventId: string, hint: boolean) => void,
+  ) => () => void;
   notificationSettings?: NotificationSettings;
   /**
    * Phone-owned v2 administration (settings, permissions, tasks, audit). The UI

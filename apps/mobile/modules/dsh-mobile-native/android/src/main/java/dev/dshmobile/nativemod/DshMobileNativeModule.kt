@@ -130,16 +130,30 @@ class DshMobileNativeModule : Module() {
       !activity.isFinishing && !activity.isDestroyed && activity.window.decorView.isShown && keyguard?.isKeyguardLocked == false
   }
 
-  private fun startBackgroundTimers(scopeJson: String, fenceJson: String) {
+  private fun startBackgroundTimers(scopeJson: String?, fenceJson: String?, eventsLoginKey: String?) {
     val context = appContext.reactContext as? ReactContext ?: throw IllegalStateException("React runtime is unavailable")
     check(context.hasActiveReactInstance()) { "React runtime is unavailable" }
-    backgroundTaskId = HeadlessJsTaskContext.getInstance(context).startTask(
-      HeadlessJsTaskConfig("CetusBackgroundConnection", Arguments.createMap().apply {
-        putString("platformMarker", "CONFIGURED")
+    val args = Arguments.createMap().apply {
+      putString("platformMarker", "CONFIGURED")
+      if (scopeJson != null && fenceJson != null) {
         putBoolean("platformBindingFresh", true)
         putString("platformScopeJson", scopeJson)
         putString("platformFenceJson", fenceJson)
-      }, 0, true))
+        if (eventsLoginKey != null) {
+          putString("mode", "both")
+          putBoolean("eventsLoginFresh", true)
+          putString("eventsLoginKey", eventsLoginKey)
+        }
+      } else if (eventsLoginKey != null) {
+        putString("mode", "events")
+        putBoolean("eventsLoginFresh", true)
+        putString("eventsLoginKey", eventsLoginKey)
+      } else {
+        throw IllegalStateException("Missing background authorization proof")
+      }
+    }
+    backgroundTaskId = HeadlessJsTaskContext.getInstance(context).startTask(
+      HeadlessJsTaskConfig("CetusBackgroundConnection", args, 0, true))
     backgroundTaskContext = context
   }
 
@@ -315,6 +329,13 @@ class DshMobileNativeModule : Module() {
     AsyncFunction("showNotification") { value: Map<String, Any?>, promise: Promise ->
       try { notifications().show(value); promise.resolve(null) }
       catch (error: Throwable) { promise.reject("ERR_NOTIFICATION_SHOW", error.message, error) }
+    }.runOnQueue(Queues.MAIN)
+    AsyncFunction("showEventNotification") { value: Map<String, Any?>, promise: Promise ->
+      try { promise.resolve(notifications().showEventNotification(value)) }
+      catch (error: Throwable) { promise.reject("ERR_NOTIFICATION_SHOW", error.message, error) }
+    }.runOnQueue(Queues.MAIN)
+    AsyncFunction("cancelEventNotification") { value: Map<String, Any?> ->
+      notifications().cancelEventNotification(value)
     }.runOnQueue(Queues.MAIN)
     AsyncFunction("cancelNotification") { id: String -> notifications().cancel(id) }
     AsyncFunction("drainNotificationActions") {

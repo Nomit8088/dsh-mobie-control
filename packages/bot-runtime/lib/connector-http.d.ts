@@ -41,4 +41,6 @@ export declare function requestConnectorJson(options: {
     readonly network: ConnectorNetworkOptions;
     readonly input: ConnectorHttpInput;
     readonly signal: AbortSignal;
+    /** Consume a durable, single-use write permit only after DNS and the final access check. */
+    readonly beforeDial?: () => void;
 }): Promise<unknown>;

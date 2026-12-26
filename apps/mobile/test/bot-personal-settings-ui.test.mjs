@@ -191,6 +191,7 @@ const stubs = {
   "../ui/codex/BotAppearancePicker.tsx": "export const BotIdentityFields = 'BotIdentityFields';",
   "../ui/codex/BotAvatar.tsx": "export const BotAvatar = 'BotAvatar';",
   "../ui/codex/bot-ui-helpers.ts": "export const BOT_COMPUTER_EXEC_POLICY_OPTIONS = [], formatBotComputerExecPolicyLabel = String;",
+  "../ui/codex/BotPushSettings.tsx": "export const BotPushSettings = 'BotPushSettings';",
   "../ui/codex/Controls.tsx": "export const CodexSwitch = 'CodexSwitch';",
   "../ui/codex/Sheet.tsx": "export const SheetRow = 'SheetRow';",
   "../ui/codex/icons.tsx": `export const ChevronRightIcon = '', ConnectorsIcon = '', FolderIcon = '', GearIcon = '', LaptopIcon = '',
@@ -340,13 +341,16 @@ test("task center suspends the settings modal and returns to more without leavin
   assert.equal(ui.closed(), 0);
 });
 
-test("chat shortcuts keep topic and schedule actions in their existing header slots", () => {
+test("only the private variant moves topic and schedule shortcuts into the quick menu", () => {
   const quick = chatSource.slice(chatSource.indexOf("const quickMenu ="), chatSource.indexOf("const webCapabilitySummary ="));
   assert.match(quick, /BotAvatar/);
   assert.match(quick, /statusLabel/);
   assert.match(quick, /canOpenMemory \? <SheetRow .*title="管理记忆" .*openSettings\(true\)/);
   assert.match(quick, /title="Bot 设置" .*openSettings\(false\)/);
-  assert.doesNotMatch(quick, /话题|定时/);
+  const variant = quick.match(/\{PRIVATE_CHAT_V2 && canConnect && !revoked && <>[\s\S]*?<\/>\}/)?.[0];
+  assert.match(variant, /supportsThreads && <SheetRow title="切换话题"/);
+  assert.match(variant, /supportsSchedules && <SheetRow .*title="定时例程"/);
+  assert.doesNotMatch(quick.replace(variant, ""), /话题|定时/);
   assert.match(chatSource, /initialPage=\{startInMemory \? "memory" : "menu"\}/);
   assert.match(chatSource, /const canOpenMemory = canConnect && isConnected &&/);
 });

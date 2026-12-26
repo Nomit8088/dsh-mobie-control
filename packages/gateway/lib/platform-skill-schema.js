@@ -121,3 +121,13 @@ export const SKILL_INSTALL_REBUILD = `
   DROP TABLE platform_skill_installs;
   ALTER TABLE platform_skill_installs_v23 RENAME TO platform_skill_installs;
 `;
+/**
+ * CET-058: redacted host personal-library health heartbeats. Additive and idempotent on v24/v25 without bumping user_version.
+ * Stores only protocol-validated status codes, counts and server-stamped timestamp — never paths, tokens or contents.
+ */
+export const SKILL_LIBRARY_HEALTH_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS platform_skill_library_health (
+    host_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, report_json TEXT NOT NULL, updated_at INTEGER NOT NULL
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS platform_skill_library_health_account ON platform_skill_library_health(account_id,host_id);
+`;

@@ -67,6 +67,21 @@ function setup(t) {
   return {scope,grant,bridge,policy,state,agent,events,calls,others,run,observe,send,turn,path,controller,workspaces,services,append};
 }
 
+test('mandatory personal dispatch keeps owner observation and rejects legacy sends and mismatched bot scope', async t => {
+  const {scope,bridge,calls,observe,send,run}=setup(t);
+  bridge.config.dispatchConfigMandatory=true;
+  await assert.rejects(observe(),{code:'permission/denied'});
+  scope.configScope='paired';
+  scope.configLease={payload:{botId:'bot',route:'personal'}};
+  assert.deepEqual(await run({action:'discover'}),{personal:true,defaultWorkspaceId:'w1'});
+  const observed=await observe();
+  assert.equal(observed.state,'idle');
+  await assert.rejects(send(observed.cursor),{code:'permission/denied'});
+  scope.configLease.payload.botId='other';
+  await assert.rejects(observe(),{code:'permission/denied'});
+  assert.deepEqual(calls,[]);
+});
+
 test('personal lease, current owner, grant and approval gates apply at dispatch',async t=>{
   const {scope,grant,bridge,policy,state,calls,observe,send,run,controller}=setup(t);
   const identity=JSON.stringify(['owner','node',hostId,1]);

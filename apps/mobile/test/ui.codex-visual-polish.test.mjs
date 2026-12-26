@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { BOT_PERSONAL_AVATAR_COLORS, BOT_PERSONAL_AVATAR_SHAPES } from "@dsh-mobile/protocol";
 
-import { classifyFileIcon, classifyToolKind } from "../src/ui/codex/file-icon-kind.ts";
+import { classifyAttachmentIcon, classifyFileIcon, classifyToolKind } from "../src/ui/codex/file-icon-kind.ts";
 import { botScrubTranscript, buildBotTranscriptRows } from "../src/ui/codex/bot-transcript.ts";
 import {
   activeTurnIndexFromVisibleRows,
@@ -40,6 +40,26 @@ test("classifyFileIcon classifies DSH deliverables and diff paths across POSIX a
   assert.deepEqual(classifyFileIcon("Makefile"), { kind: "file", badge: "" });
   assert.deepEqual(classifyFileIcon(".gitignore"), { kind: "file", badge: "" });
   assert.deepEqual(classifyFileIcon("README", "md"), { kind: "markdown", badge: "MD" });
+  assert.deepEqual(classifyFileIcon("spec.docx"), { kind: "doc", badge: "DOC" });
+  assert.deepEqual(classifyFileIcon("deck.pptx"), { kind: "ppt", badge: "PPT" });
+  assert.deepEqual(classifyFileIcon("voice.m4a"), { kind: "audio", badge: "AUD" });
+  assert.deepEqual(classifyFileIcon("demo.mp4"), { kind: "video", badge: "VID" });
+});
+
+test("classifyAttachmentIcon falls back from extension to MIME type and explicit kind", () => {
+  assert.deepEqual(classifyAttachmentIcon({ name: "report.pdf" }), { kind: "pdf", badge: "PDF", label: "PDF" });
+  assert.deepEqual(classifyAttachmentIcon({ name: "crashes.log" }), { kind: "log", badge: "LOG", label: "日志" });
+  assert.deepEqual(classifyAttachmentIcon({ name: "notes.txt" }), { kind: "log", badge: "TXT", label: "文本" });
+  assert.deepEqual(classifyAttachmentIcon({ name: "blob", mimeType: "image/webp" }), { kind: "image", badge: "IMG", label: "图片" });
+  assert.deepEqual(classifyAttachmentIcon({ name: "download", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" }), { kind: "doc", badge: "DOC", label: "Word" });
+  assert.deepEqual(classifyAttachmentIcon({ name: "slides", mimeType: "application/vnd.openxmlformats-officedocument.presentationml.presentation" }), { kind: "ppt", badge: "PPT", label: "PPT" });
+  assert.deepEqual(classifyAttachmentIcon({ name: "sheet", mimeType: "text/csv; charset=utf-8" }), { kind: "sheet", badge: "XLS", label: "表格" });
+  assert.deepEqual(classifyAttachmentIcon({ name: "payload", mimeType: "application/json" }), { kind: "code", badge: "</>", label: "代码" });
+  assert.deepEqual(classifyAttachmentIcon({ name: "clip", mimeType: "audio/mpeg" }), { kind: "audio", badge: "AUD", label: "音频" });
+  assert.deepEqual(classifyAttachmentIcon({ name: "screen", mimeType: "video/mp4" }), { kind: "video", badge: "VID", label: "视频" });
+  assert.deepEqual(classifyAttachmentIcon({ name: "bundle", mimeType: "application/zip" }), { kind: "archive", badge: "ZIP", label: "压缩包" });
+  assert.deepEqual(classifyAttachmentIcon({ name: "mystery", kind: "image" }), { kind: "image", badge: "IMG", label: "图片" });
+  assert.deepEqual(classifyAttachmentIcon({ name: "mystery", kind: "file" }), { kind: "file", badge: "", label: "文件" });
 });
 
 test("classifyToolKind groups tool names by semantic category", () => {

@@ -428,10 +428,10 @@ export class BotGroupStore {
       WHERE group_id = ? AND member_kind = 'bot' AND member_id = ? AND status = 'active'
     `);
         const insert = this.#db.prepare(`
-      INSERT INTO bot_group_members (group_id, member_kind, member_id, role, added_by_account_id, status, ordinal, joined_revision, joined_at)
-      VALUES (?, 'bot', ?, 'member', ?, 'active', ?, ?, ?)
+      INSERT INTO bot_group_members (group_id, member_kind, member_id, role, added_by_account_id, display_alias, status, ordinal, joined_revision, joined_at)
+      VALUES (?, 'bot', ?, 'member', ?, NULL, 'active', ?, ?, ?)
       ON CONFLICT (group_id, member_kind, member_id) DO UPDATE SET
-        status = 'active', ordinal = excluded.ordinal, joined_revision = excluded.joined_revision,
+        status = 'active', display_alias = NULL, ordinal = excluded.ordinal, joined_revision = excluded.joined_revision,
         joined_at = excluded.joined_at, removed_at = NULL, added_by_account_id = excluded.added_by_account_id
     `);
         for (const [index, botId] of botIds.entries()) {
@@ -442,35 +442,72 @@ export class BotGroupStore {
                 insert.run(group.groupId, botId, group.ownerAccountId, ordinal, group.revision, now);
         }
     }
+    /** Latest persisted sender label for a Bot in this group, used to keep deleted members readable. */
+    getLatestBotSenderName(groupId, botId) {
+        const row = this.#db.prepare(`
+      SELECT sender_name FROM bot_group_messages
+      WHERE group_id = ? AND sender_kind = 'bot' AND sender_id = ?
+      ORDER BY seq DESC LIMIT 1
+    `).get(groupId, botId);
+        const name = row?.sender_name?.trim();
+        return name || undefined;
+    }
     /** Account-scoped grant removal can run inside the ledger's operation transaction. */
-    removeBotMemberships(botId, accountId, now = Date.now(), nodeId) {
-        return this.removeMemberships(now, `member_id = ? AND group_id IN (
+    removeBotMemberships(botId, accountId, now = Date.now(), nodeId, displayAlias) {
+        return this.removeMemberships(now, displayAlias, `member_id = ? AND group_id IN (
       SELECT group_id FROM bot_groups WHERE owner_account_id = ? AND visibility_mode = 'single_account'
         AND (? IS NULL OR node_id = ?)
     )`, botId, accountId, nodeId ?? null, nodeId ?? null);
     }
-    removeDeletedBotMemberships(nodeId, botId, now = Date.now()) {
-        return this.removeMemberships(now, `member_id = ? AND group_id IN (
+    removeDeletedBotMemberships(nodeId, botId, now = Date.now(), displayAlias) {
+        return this.removeMemberships(now, displayAlias, `member_id = ? AND group_id IN (
       SELECT group_id FROM bot_groups WHERE node_id = ? AND visibility_mode = 'single_account'
     )`, botId, nodeId);
     }
     /** Call after syncing the complete authoritative grant mirror in the same ledger transaction. */
-    removeUnavailableBotMemberships(nodeId, enabledBotIds, now) {
-        return this.removeMemberships(now, `group_id IN (
+    removeUnavailableBotMemberships(nodeId, enabledBotIds, now, displayNames) {
+        const groupIds = this.removeMemberships(now, undefined, `group_id IN (
       SELECT g.group_id FROM bot_groups g WHERE g.node_id = ? AND g.visibility_mode = 'single_account'
         AND (member_id NOT IN (SELECT value FROM json_each(?)) OR NOT EXISTS (
           SELECT 1 FROM bot_grants grant_entry WHERE grant_entry.bot_id = bot_group_members.member_id
             AND grant_entry.account_id = g.owner_account_id AND grant_entry.status = 'enabled'
         ))
     )`, nodeId, JSON.stringify(enabledBotIds));
+        if (displayNames?.size && groupIds.length) {
+            const updateAlias = this.#db.prepare(`
+        UPDATE bot_group_members SET display_alias = ?
+        WHERE group_id = ? AND member_kind = 'bot' AND member_id = ? AND status = 'removed'
+          AND (display_alias IS NULL OR trim(display_alias) = '')
+      `);
+            for (const groupId of groupIds) {
+                for (const [botId, name] of displayNames) {
+                    const trimmed = name.trim();
+                    if (trimmed)
+                        updateAlias.run(trimmed, groupId, botId);
+                }
+            }
+        }
+        return groupIds;
     }
-    removeMemberships(now, predicate, ...parameters) {
+    removeMemberships(now, displayAlias, predicate, ...parameters) {
+        const alias = displayAlias?.trim() || null;
         this.#db.exec("SAVEPOINT group_membership_removal");
         try {
             const rows = this.#db.prepare(`
-        UPDATE bot_group_members SET status = 'removed', removed_at = ?
+        UPDATE bot_group_members SET
+          status = 'removed',
+          removed_at = ?,
+          display_alias = COALESCE(
+            NULLIF(trim(display_alias), ''),
+            ?,
+            (SELECT m.sender_name FROM bot_group_messages m
+             WHERE m.group_id = bot_group_members.group_id
+               AND m.sender_kind = 'bot'
+               AND m.sender_id = bot_group_members.member_id
+             ORDER BY m.seq DESC LIMIT 1)
+          )
         WHERE member_kind = 'bot' AND status = 'active' AND (${predicate}) RETURNING group_id
-      `).all(now, ...parameters);
+      `).all(now, alias, ...parameters);
             const groupIds = [...new Set(rows.map(row => row.group_id))];
             const bumpRevision = this.#db.prepare("UPDATE bot_groups SET revision = revision + 1, updated_at = ? WHERE group_id = ?");
             for (const groupId of groupIds)

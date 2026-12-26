@@ -153,10 +153,11 @@ export interface BotDshRelayConfig {
 }
 import { type TaskAction } from "./task-context.ts";
 export interface BotDshDispatchConfig {
-    readonly enabled: boolean;
+    /** Defaults on for platform-synced nodes. Account, Bot and host grants remain required. */
+    readonly enabled?: boolean;
     /** Opt in to a single read-only lookup. Both paths revalidate the target before dispatch. */
     readonly executionTargets?: boolean;
-    /** Opt in to personalBot queue routing (`bot/v1/personal` -> Bridge `personal/control`). Default off so standard Bridges use approval-gated `bot_dsh_dispatch`. */
+    /** Defaults on with DSH dispatch. Requires the Bot owner and a personalBot Bridge. */
     readonly personalQueue?: boolean;
     readonly pendingDispatch?: boolean;
     readonly coordView?: boolean;
@@ -245,6 +246,16 @@ export interface McpActionPolicy {
     })[];
 }
 export interface BotRuntimeConfig {
+    /** Omitted accountIds includes all authorized accounts. An explicit empty list includes none. */
+    readonly privateChat?: {
+        readonly accountIds?: readonly string[];
+        readonly records?: boolean;
+        readonly replyActions?: boolean;
+        readonly approval?: boolean;
+        readonly detachedGitlab?: boolean;
+        /** Defaults on when approval and DSH dispatch are enabled. */
+        readonly dispatchConfig?: boolean;
+    };
     /** Local rollouts only. No setting disables the authorization fence. */
     readonly p2?: {
         readonly dynamic?: boolean;
@@ -362,6 +373,7 @@ export declare function resolveBotBrowserConfig(config: BotRuntimeConfig): BotBr
  */
 export declare function resolveEffectiveQuotas(config: BotRuntimeConfig, accountQuotas?: Partial<BotAccountQuotas>): BotAccountQuotas;
 export declare function normalizeStaticModelEntries(models: readonly BotModelConfigEntry[] | undefined): BotModelMetadata[];
+export declare function privateChatAccountEnabled(chat: BotRuntimeConfig["privateChat"], accountId: string): boolean;
 export declare function validateBotRuntimeConfig(config: BotRuntimeConfig): BotRuntimeConfig;
 export declare function loadBotRuntimeConfig(filePath: string): BotRuntimeConfig;
 /**

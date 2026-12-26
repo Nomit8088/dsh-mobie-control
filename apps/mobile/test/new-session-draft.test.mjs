@@ -79,7 +79,7 @@ test("codec preserves local attachments, selected options, receipt, and all oper
   const expected = {
     text: "  找找附件里的内容\n", attachments: [image, file],
     model: { provider: "codex", model: "gpt-6", reasoningEffort: "high" },
-    preset: "coder", permission: "workspace-write", skill: "review-code", sessionId: "session-created-on-host",
+    preset: "coder", permission: "workspace-write", teamEnabled: true, skill: "review-code", sessionId: "session-created-on-host",
   };
   for (const kind of ["create", "send", "command"]) {
     const saved = { ...expected, pending: { kind, operationId } };
@@ -91,6 +91,7 @@ test("codec preserves local attachments, selected options, receipt, and all oper
     assert.doesNotMatch(encoded, /attachmentId|server-(image|file)-id|display only/);
     assert.deepEqual(decodeNewSessionDraft(encoded), saved);
   }
+  assert.deepEqual(decodeNewSessionDraft(encodeNewSessionDraft({ ...draft("off"), teamEnabled: false })), { ...draft("off"), teamEnabled: false });
   const beforeReceipt = { ...draft("starting"), pending: { kind: "create", operationId } };
   assert.deepEqual(decodeNewSessionDraft(encodeNewSessionDraft(beforeReceipt)), beforeReceipt);
 });
@@ -116,6 +117,9 @@ test("codec rejects malformed fields, duplicate uploads, and unsupported persist
     { ...draft("x"), preset: "coder\nline" },
     { ...draft("x"), permission: "custom" },
     { ...draft("x"), permission: "workspace write" },
+    { ...draft("x"), teamEnabled: "true" },
+    { ...draft("x"), teamEnabled: 1 },
+    { ...draft("x"), teamEnabled: null },
     { ...draft("x"), skill: "../../skill" },
     { ...draft("x"), sessionId: "" },
     { ...draft("x"), pending: { kind: "model", operationId } },

@@ -1,5 +1,5 @@
 import { createPrivateKey, type KeyObject } from "node:crypto";
-import { type BotAcceptedFrame, type BotAccessRevokedReason, type BotAccountPermissions, type BotAccountPolicyEntry, type BotAccountQuotas, type BotActiveTurnSnapshot, type BotAuthEpoch, type BotBinding, type BotChallengeFrame, type BotChatFeatures, type BotComputerContext, type BotContextV1, type BotDefinitionPolicyEntry, type BotErrorCode, type BotHandshakeRejectCode, type BotHelloFrame, type TrustKeyset, type BotLease, type BotModelOptions, type BotNodeCapabilitiesReport, type BotNodePolicySnapshot, type BotOfferFrame, type BotPurpose, type BotReasoningEffort, type BotRejectedFrame, type BotSha256Hex, type BotSigned, type BotSubjectEpochEntry, type BotSharedGroupPolicy, type BotSharedGroupScope, type BotUnsigned, type BotVerify, type PlatformTime } from "@dsh-mobile/protocol";
+import { BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_REPLY_ACTIONS, BOT_CAP_DISPATCH_CONFIG, type BotAcceptedFrame, type BotAccessRevokedReason, type BotAccountPermissions, type BotAccountPolicyEntry, type BotAccountQuotas, type BotActiveTurnSnapshot, type BotAuthEpoch, type BotBinding, type BotChallengeFrame, type BotChatFeatures, type BotComputerContext, type BotContextV1, type BotDefinitionPolicyEntry, type BotErrorCode, type BotHandshakeRejectCode, type BotHelloFrame, type TrustKeyset, type BotLease, type BotModelOptions, type BotNodeCapabilitiesReport, type BotNodePolicySnapshot, type BotOfferFrame, type BotPurpose, type BotReasoningEffort, type BotRejectedFrame, type BotSha256Hex, type BotSigned, type BotSubjectEpochEntry, type BotSharedGroupPolicy, type BotSharedGroupScope, type BotUnsigned, type BotVerify, type PlatformTime } from "@dsh-mobile/protocol";
 import { type BotRuntimeConfig, type EffectiveBotDefinition } from "./config.ts";
 import type { BotLedger } from "./ledger.ts";
 import { BotModelCatalogManager } from "./model-catalog.ts";
@@ -135,7 +135,8 @@ export declare class BotAdmissionController {
     /** True only when node config explicitly opts into `dshDispatch.enabled && dshDispatch.taskWrites`. */
     taskWritesEnabled(): boolean;
     routeOptionsEnabled(): boolean;
-    /** True only when node config explicitly opts into `dshDispatch.personalQueue` (for Bridges with `personalBot` enabled). */
+    privateChatEnabled(accountId: string, cap: typeof BOT_CAP_PRIVATE_RECORDS | typeof BOT_CAP_PRIVATE_APPROVAL | typeof BOT_CAP_REPLY_ACTIONS | typeof BOT_CAP_DISPATCH_CONFIG): boolean;
+    /** Requires DSH dispatch and an enabled personal queue. Host authorization is checked separately. */
     personalQueueEnabled(): boolean;
     coordEnabled(cap: string): boolean;
     coordTopicOptions(): {
@@ -229,6 +230,18 @@ export declare class BotAdmissionController {
         readonly allowed: true;
         readonly policy: BotNodePolicySnapshot;
         readonly accountPolicy: BotAccountPolicyEntry;
+    } | {
+        readonly allowed: false;
+        readonly reason: string;
+    };
+    /**
+     * Group-level push authorization check (personal owner vs. signed shared-group membership).
+     * Fails closed on expired/untrusted policy, disabled node/account, or dissolved/stale group.
+     */
+    checkGroupPushAccess(groupId: string, groupKind: "personal" | "shared", ownerAccountId?: string): {
+        readonly allowed: true;
+        readonly policy: BotNodePolicySnapshot;
+        readonly ownerAccountId: string;
     } | {
         readonly allowed: false;
         readonly reason: string;

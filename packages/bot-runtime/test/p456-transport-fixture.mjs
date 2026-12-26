@@ -87,7 +87,7 @@ export function connectWs(url) {
   };
 }
 
-export async function createTaskServerFixture(t, { taskWrites = false, taskBindRefusalEnabled = false, taskQueue = false, personalQueue = false, callHandler, lookupHandler, discoveredItems, executionTargets = false } = {}) {
+export async function createTaskServerFixture(t, { taskWrites = false, taskBindRefusalEnabled = false, taskQueue = false, personalQueue, callHandler, lookupHandler, discoveredItems, executionTargets = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "bot-p456-rpc-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const now = Date.now();
@@ -167,7 +167,7 @@ export async function createTaskServerFixture(t, { taskWrites = false, taskBindR
     nodeId, platformId, platformOrigin, dataDir: dir, listenPort: 0,
     models: [{ id: "mock/a", inputModalities: ["text"] }],
     bots: [{ botId, displayName: "U5 Bot", ownerAccountId: accountId }],
-    dshDispatch: { enabled: true, taskWrites, ...(personalQueue ? { personalQueue: true } : {}), ...(taskQueue ? { taskQueue: true } : {}), ...(executionTargets ? { executionTargets } : {}) },
+    dshDispatch: { enabled: true, taskWrites, ...(personalQueue !== undefined ? { personalQueue } : {}), ...(taskQueue ? { taskQueue: true } : {}), ...(executionTargets ? { executionTargets } : {}) },
     skills: { managedSpaces: [{ spaceId, accountId, botId, resources: [] }] },
   });
 

@@ -1,4 +1,5 @@
-import type { BotMemoryItem, BotPersonaPreset } from "@dsh-mobile/protocol";
+import { type BotMemoryItem, type BotPersonaPreset } from "@dsh-mobile/protocol";
+import type { ProcessLLMRequestArgs } from "@mastra/core/processors";
 import type { BotConnectorStatusItem } from "../connector-status.ts";
 import type { GroupExecutionContext } from "./types.ts";
 export interface PromptSkillCatalogEntry {
@@ -36,6 +37,9 @@ export interface AgentPromptInput {
     readonly attachmentGuidance?: string;
     readonly computerGuidance?: string;
     readonly dshGuidance?: string;
+    /** Dynamic per-turn DSH dispatch context (active unconfirmed preview / recent confirmed tasks). */
+    readonly pendingDispatchContext?: string;
+    readonly dispatchContextSummary?: string;
     /** Interactive single-Bot chats only, when `bot_thread_suggest_new` is mounted. */
     readonly threadSuggestGuidance?: string;
     readonly unattended?: boolean;
@@ -45,13 +49,29 @@ export interface AgentPromptInput {
 }
 export declare function formatGroupPromptContext(group: GroupExecutionContext): string;
 /**
- * Assembles the 7-layer System Prompt for `MastraEngine` in strict priority order:
- * 1. Node safety baseline + anti-prompt-injection & memory guardrails (highest priority)
- * 2. Persona preset & natural expression norms + current time context
+ * Assembles the System Prompt for `MastraEngine`.
+ *
+ * Default (`stablePrefix !== true`) preserves the classic 7-layer order:
+ * 1. Node safety baseline + anti-prompt-injection & memory guardrails
+ * 2. Persona preset & natural expression norms + date-level UTC context
  * 3. User custom instructions
  * 4. Real-time connector status summary (only authorized connectors)
- * 5. Layered memory snapshot (L1 account, L2 bot, L3 thread summary)
+ * 5. Layered memory snapshot (L1 account, L2 bot, L3 thread summary) + tool hints
  * 6. Lightweight read-only Skill catalog index (slug/name/description only)
- * 7. Per-turn scenario guardrails (Web / Attachment / Computer / Schedule Unattended)
+ * 7. Per-turn scenario guardrails (Web / Attachment / Computer / DSH / Group / Unattended)
+ *
+ * With `stablePrefix: true`, sections are partitioned strictly into:
+ * - Stable prefix (for KV/prompt cache reuse across steps and turns):
+ *   L1 -> L2 (no clock) -> L3 -> L6 (sorted by slug) -> L5 pinned memories (sorted by memoryId) + memory/history tool hints -> L7 static scenario guardrails
+ * - Dynamic tail (appended after the stable prefix):
+ *   recalled memories (sorted by memoryId) -> L3 thread summary -> dynamic DSH dispatch context -> date-level UTC clock
  */
 export declare function buildAgentSystemPrompt(input: AgentPromptInput): string;
+/** Interactive requests keep the UTC day in system and attach changing facts only at model dispatch. */
+export declare function buildAgentPromptParts(input: AgentPromptInput): {
+    systemPrompt: string;
+    turnContext: string;
+};
+type Prompt = ProcessLLMRequestArgs["prompt"];
+export declare function injectTurnContext(prompt: Prompt, turnContext: string): Prompt;
+export {};

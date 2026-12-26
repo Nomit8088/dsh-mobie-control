@@ -1,9 +1,13 @@
 import {
+  BOT_GROUP_WEBHOOK_KINDS,
+  BOT_WEBHOOK_KINDS,
   PUSH_KINDS,
   WEBHOOK_CHANNELS,
   WEBHOOK_MAX_COOLDOWN_SECONDS,
   WEBHOOK_MAX_NAME_LENGTH,
   WEBHOOK_MAX_PER_ACCOUNT,
+  type BotGroupPushKind,
+  type BotWebhookKind,
   type PushKind,
   type WebhookChannel,
   type WebhookView,
@@ -14,9 +18,12 @@ import { Alert, Pressable, RefreshControl, Text, TextInput, View } from "react-n
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { computerPresentation, emptyComputers, noComputersSubscription } from "../store/platform-computers.ts";
 import {
+  WEBHOOK_BOT_KIND_LABELS,
   WEBHOOK_CHANNEL_LABELS,
   WEBHOOK_ERROR_LABELS,
+  WEBHOOK_GROUP_KIND_LABELS,
   WEBHOOK_KIND_LABELS,
+  describeWebhookScopeAndEvents,
   filterWebhooksForHost,
   webhookIsCircuitOpen,
 } from "../store/platform-webhooks.ts";
@@ -36,6 +43,11 @@ interface DraftState {
   enabled: boolean;
   hostIds: string[];
   kinds: PushKind[];
+  includeBots: boolean;
+  botKinds: BotWebhookKind[];
+  includeGroups: boolean;
+  groupKinds: BotGroupPushKind[];
+  sendBotGroupFields: boolean;
   whenOfflineOnly: boolean;
   cooldownSeconds: string;
   hasExistingSecret: boolean;
@@ -53,6 +65,11 @@ function emptyDraft(defaultHostId?: string): DraftState {
     enabled: true,
     hostIds: defaultHostId ? [defaultHostId] : [],
     kinds: ["approval/request", "question/request"],
+    includeBots: false,
+    botKinds: ["bot/confirm-request", "bot/turn-ended"],
+    includeGroups: false,
+    groupKinds: ["bot/group-mention", "bot/group-message"],
+    sendBotGroupFields: false,
     whenOfflineOnly: true,
     cooldownSeconds: "0",
     hasExistingSecret: false,
@@ -61,6 +78,11 @@ function emptyDraft(defaultHostId?: string): DraftState {
 }
 
 function draftFromView(view: WebhookView): DraftState {
+  const hasExplicit =
+    view.includeBots !== undefined ||
+    view.botKinds !== undefined ||
+    view.includeGroups !== undefined ||
+    view.groupKinds !== undefined;
   return {
     webhookId: view.webhookId,
     name: view.name,
@@ -71,6 +93,11 @@ function draftFromView(view: WebhookView): DraftState {
     enabled: view.enabled,
     hostIds: [...view.hostIds],
     kinds: [...view.kinds],
+    includeBots: view.includeBots === true,
+    botKinds: view.botKinds ? [...view.botKinds] : ["bot/confirm-request", "bot/turn-ended"],
+    includeGroups: view.includeGroups === true,
+    groupKinds: view.groupKinds ? [...view.groupKinds] : ["bot/group-mention", "bot/group-message"],
+    sendBotGroupFields: hasExplicit,
     whenOfflineOnly: view.whenOfflineOnly,
     cooldownSeconds: String(view.cooldownSeconds),
     hasExistingSecret: view.hasSecret,
@@ -164,6 +191,10 @@ export function WebhookSettingsScreen({ initialHostId }: { initialHostId?: strin
       enabled: next,
       hostIds: item.hostIds,
       kinds: item.kinds,
+      ...(item.includeBots !== undefined ? { includeBots: item.includeBots } : {}),
+      ...(item.botKinds !== undefined ? { botKinds: item.botKinds } : {}),
+      ...(item.includeGroups !== undefined ? { includeGroups: item.includeGroups } : {}),
+      ...(item.groupKinds !== undefined ? { groupKinds: item.groupKinds } : {}),
       whenOfflineOnly: item.whenOfflineOnly,
       cooldownSeconds: item.cooldownSeconds,
     });
@@ -228,7 +259,18 @@ export function WebhookSettingsScreen({ initialHostId }: { initialHostId?: strin
     if (!name) { showToast("请填写通道名称", "error"); return; }
     if (draft.webhookId === null && !url) { showToast("请填写 HTTPS Webhook 地址", "error"); return; }
     if (url && !url.startsWith("https://")) { showToast("仅支持公网 HTTPS 地址", "error"); return; }
-    if (draft.kinds.length === 0) { showToast("请至少选择一种提醒事件", "error"); return; }
+    if (draft.kinds.length === 0 && !draft.includeBots && !draft.includeGroups) {
+      showToast("请至少选择一种电脑、Bot 或群聊提醒事件", "error");
+      return;
+    }
+    if (draft.includeBots && draft.botKinds.length === 0) {
+      showToast("开启 Bot 提醒后请至少选择一种 Bot 事件", "error");
+      return;
+    }
+    if (draft.includeGroups && draft.groupKinds.length === 0) {
+      showToast("开启群聊提醒后请至少选择一种群聊事件", "error");
+      return;
+    }
     if (draft.channel === "gotify" && !secret && (!draft.hasExistingSecret || draft.clearSecret)) {
       showToast("Gotify 通道必须填写 App Token", "error");
       return;
@@ -238,6 +280,7 @@ export function WebhookSettingsScreen({ initialHostId }: { initialHostId?: strin
       return;
     }
     setBusy(true);
+    const includeExtensions = draft.sendBotGroupFields || draft.includeBots || draft.includeGroups;
     const res = await account.savePushWebhook({
       webhookId: draft.webhookId,
       name,
@@ -248,13 +291,25 @@ export function WebhookSettingsScreen({ initialHostId }: { initialHostId?: strin
       enabled: draft.enabled,
       hostIds: draft.hostIds,
       kinds: draft.kinds,
+      ...(includeExtensions
+        ? {
+            includeBots: draft.includeBots,
+            botKinds: draft.includeBots ? draft.botKinds : [],
+            includeGroups: draft.includeGroups,
+            groupKinds: draft.includeGroups ? draft.groupKinds : [],
+          }
+        : {}),
       whenOfflineOnly: draft.whenOfflineOnly,
       cooldownSeconds: cooldown,
     });
     if (!mounted.current) return;
     setBusy(false);
     if (!res.ok) {
-      showToast(res.code === "rate/limited" ? `最多可配置 ${WEBHOOK_MAX_PER_ACCOUNT} 个通道` : "保存失败，请检查 HTTPS 地址和配置项", "error");
+      if (includeExtensions && res.status === 400) {
+        showToast("当前 Gateway 版本暂不支持 Bot/群聊 Webhook 筛选，请升级 Gateway 或关闭对应开关后重试", "error");
+      } else {
+        showToast(res.code === "rate/limited" ? `最多可配置 ${WEBHOOK_MAX_PER_ACCOUNT} 个通道` : "保存失败，请检查 HTTPS 地址和配置项", "error");
+      }
       return;
     }
     setWebhooks(prev => {
@@ -279,6 +334,20 @@ export function WebhookSettingsScreen({ initialHostId }: { initialHostId?: strin
     const has = draft.hostIds.includes(hostId);
     const next = has ? draft.hostIds.filter(id => id !== hostId) : [...draft.hostIds, hostId];
     setDraft({ ...draft, hostIds: next });
+  };
+
+  const toggleDraftBotKind = (kind: BotWebhookKind) => {
+    if (!draft) return;
+    const has = draft.botKinds.includes(kind);
+    const next = has ? draft.botKinds.filter(k => k !== kind) : [...draft.botKinds, kind];
+    setDraft({ ...draft, botKinds: next, sendBotGroupFields: true });
+  };
+
+  const toggleDraftGroupKind = (kind: BotGroupPushKind) => {
+    if (!draft) return;
+    const has = draft.groupKinds.includes(kind);
+    const next = has ? draft.groupKinds.filter(k => k !== kind) : [...draft.groupKinds, kind];
+    setDraft({ ...draft, groupKinds: next, sendBotGroupFields: true });
   };
 
   const inputStyle = {
@@ -313,7 +382,7 @@ export function WebhookSettingsScreen({ initialHostId }: { initialHostId?: strin
     >
       {draft ? (
         <>
-          <Hint>仅发送脱敏提醒（电脑名称、事件类型与时间），不传输任何会话正文、命令或代码 Diff。</Hint>
+          <Hint>仅发送脱敏提醒（来源名称、事件类型与时间），绝不传输聊天正文、提示词、命令、审批详情或成员私密资料；无 GMS 进程被杀时用于离线兜底。</Hint>
           <ManagementGroup title="基础配置">
             <View style={{ padding: metrics.space.md, gap: metrics.space.md }}>
               <View style={{ gap: metrics.space.xs }}>
@@ -447,6 +516,75 @@ export function WebhookSettingsScreen({ initialHostId }: { initialHostId?: strin
             </View>
           </ManagementGroup>
 
+          <ManagementGroup title="Bot 与群聊提醒" hint="零正文脱敏；无 GMS 手机进程被系统强杀时用于离线兜底。协作群不含确认卡且自动排除本人发言。">
+            <ManagementRow
+              label="接收 Bot 提醒"
+              subtitle="独立筛选 Bot 回合完成、待确认与定时任务事件"
+              value={(
+                <CodexSwitch
+                  accessibilityLabel="接收 Bot 提醒"
+                  value={draft.includeBots}
+                  onValueChange={v => setDraft({ ...draft, includeBots: v, sendBotGroupFields: true })}
+                />
+              )}
+            />
+            {draft.includeBots ? (
+              <View style={{ paddingHorizontal: metrics.space.md, paddingBottom: metrics.space.md, gap: metrics.space.xs }}>
+                <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>Bot 订阅事件</Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
+                  {BOT_WEBHOOK_KINDS.map(kind => {
+                    const selected = draft.botKinds.includes(kind);
+                    return (
+                      <Pill
+                        key={kind}
+                        tone={selected ? "active" : "idle"}
+                        accessibilityLabel={`Bot 事件 ${WEBHOOK_BOT_KIND_LABELS[kind]}`}
+                        onPress={() => toggleDraftBotKind(kind)}
+                      >
+                        <Text style={text(fonts.small, { color: selected ? colors.text : colors.textSecondary, weight: selected ? "600" : "400" })}>
+                          {WEBHOOK_BOT_KIND_LABELS[kind]}
+                        </Text>
+                      </Pill>
+                    );
+                  })}
+                </View>
+              </View>
+            ) : null}
+            <ManagementRow
+              label="接收群聊提醒"
+              subtitle="覆盖个人群与多人协作群（零正文脱敏）"
+              value={(
+                <CodexSwitch
+                  accessibilityLabel="接收群聊提醒"
+                  value={draft.includeGroups}
+                  onValueChange={v => setDraft({ ...draft, includeGroups: v, sendBotGroupFields: true })}
+                />
+              )}
+            />
+            {draft.includeGroups ? (
+              <View style={{ paddingHorizontal: metrics.space.md, paddingBottom: metrics.space.md, gap: metrics.space.xs }}>
+                <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>群聊订阅事件</Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
+                  {BOT_GROUP_WEBHOOK_KINDS.map(kind => {
+                    const selected = draft.groupKinds.includes(kind);
+                    return (
+                      <Pill
+                        key={kind}
+                        tone={selected ? "active" : "idle"}
+                        accessibilityLabel={`群聊事件 ${WEBHOOK_GROUP_KIND_LABELS[kind]}`}
+                        onPress={() => toggleDraftGroupKind(kind)}
+                      >
+                        <Text style={text(fonts.small, { color: selected ? colors.text : colors.textSecondary, weight: selected ? "600" : "400" })}>
+                          {WEBHOOK_GROUP_KIND_LABELS[kind]}
+                        </Text>
+                      </Pill>
+                    );
+                  })}
+                </View>
+              </View>
+            ) : null}
+          </ManagementGroup>
+
           <ManagementGroup title="触发策略">
             <ManagementRow
               label="仅在手机离线时发送"
@@ -491,7 +629,7 @@ export function WebhookSettingsScreen({ initialHostId }: { initialHostId?: strin
       ) : (
         <>
           <Hint>
-            在国内无 GMS / FCM 环境下，可通过飞书、企业微信、钉钉、Bark、Gotify 或通用 Webhook 接收离线待审批、待回答和回合完成提醒。Gateway 仅发送脱敏提示，绝不泄露会话正文、命令或 Diff。
+            在国内无 GMS / FCM 或进程被系统强杀的场景下，可通过飞书、企业微信、钉钉、Bark、Gotify 或通用 Webhook 接收电脑、Bot 与群聊离线兜底提醒。Gateway 仅发送零正文脱敏提示，绝不泄露聊天正文、提示词、命令或成员私密资料。
           </Hint>
 
           {initialHostId && focusedHostLabel ? (
@@ -574,10 +712,7 @@ export function WebhookSettingsScreen({ initialHostId }: { initialHostId?: strin
                 ) : (
                   visibleWebhooks.map(item => {
                     const circuitOpen = webhookIsCircuitOpen(item, now);
-                    const scope = item.hostIds.length === 0
-                      ? "全部电脑"
-                      : item.hostIds.map(id => hostNameMap.get(id) ?? id.slice(0, 10)).join("、");
-                    const events = item.kinds.map(k => WEBHOOK_KIND_LABELS[k]).join(" / ");
+                    const summaryLine = describeWebhookScopeAndEvents(item, hostNameMap);
                     const statusTone = !item.enabled ? "idle" : circuitOpen ? "danger" : "success";
                     const statusText = !item.enabled ? "已停用" : circuitOpen ? "已熔断" : "正常";
                     const statusColor = !item.enabled ? colors.textTertiary : circuitOpen ? colors.danger : colors.online;
@@ -608,7 +743,7 @@ export function WebhookSettingsScreen({ initialHostId }: { initialHostId?: strin
                           />
                         </View>
                         <Text style={text(fonts.small, { color: colors.textSecondary })}>
-                          范围：{scope} · 事件：{events} · {item.whenOfflineOnly ? "仅离线发送" : "始终发送"}
+                          {summaryLine} · {item.whenOfflineOnly ? "仅离线发送" : "始终发送"}
                         </Text>
                         {item.lastErrorCode ? (
                           <Text style={text(fonts.small, { color: colors.danger })}>

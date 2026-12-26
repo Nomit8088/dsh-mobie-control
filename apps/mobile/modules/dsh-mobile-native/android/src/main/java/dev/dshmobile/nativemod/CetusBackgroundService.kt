@@ -28,8 +28,24 @@ import java.util.concurrent.atomic.AtomicLong
 private const val CETUS_BG_TAG = "CetusBg"
 
 internal object CetusBackgroundPolicy {
-  data class Summary(val configured: Int, val connected: Int?) {
-    val text: String get() = connected?.let { "已连接 $it / $configured 台" } ?: "已启用 $configured 台"
+  private val validModes = setOf("dsh", "events", "both")
+
+  data class Summary(
+    val configured: Int,
+    val connected: Int?,
+    val eventsEnabled: Boolean = false,
+    val eventsConnected: Boolean = false,
+  ) {
+    val notificationTitle: String get() = if (eventsEnabled) "Cetus 实时消息" else "Cetus 后台连接"
+    val text: String get() = when {
+      eventsEnabled && configured > 0 -> {
+        val eventsText = if (eventsConnected) "实时消息" else "正在重连实时消息…"
+        val hostText = connected?.let { "已连接 $it / $configured 台电脑" } ?: "已启用 $configured 台电脑"
+        "$eventsText · $hostText"
+      }
+      eventsEnabled -> if (eventsConnected) "实时消息已连接" else "正在重连实时消息…"
+      else -> connected?.let { "已连接 $it / $configured 台" } ?: "已启用 $configured 台"
+    }
   }
 
   fun summary(state: Map<String, Any?>): Summary {
@@ -37,8 +53,30 @@ internal object CetusBackgroundPolicy {
     val configured = count(state, "configuredCount") ?: (state["hostNames"] as? List<*>)?.size ?: 0
     val connected = count(state, "connectedCount")
     require(connected == null || connected <= configured) { "connectedCount exceeds configuredCount" }
-    return Summary(configured, connected)
+    val mode = state["mode"]
+    if (mode != null) {
+      require(mode is String && mode in validModes) { "Invalid mode" }
+    }
+    val rawEventsEnabled = state["eventsEnabled"]
+    if (rawEventsEnabled != null && rawEventsEnabled !is Boolean) {
+      throw IllegalArgumentException("Invalid eventsEnabled")
+    }
+    val rawEventsConnected = state["eventsConnected"]
+    if (rawEventsConnected != null && rawEventsConnected !is Boolean) {
+      throw IllegalArgumentException("Invalid eventsConnected")
+    }
+    val eventsEnabled = rawEventsEnabled == true || mode == "events" || mode == "both"
+    val eventsConnected = eventsEnabled && rawEventsConnected == true
+    return Summary(configured, connected, eventsEnabled, eventsConnected)
   }
+
+  fun hasActiveWork(summary: Summary): Boolean = summary.configured > 0 || summary.eventsEnabled
+
+  fun canStartSession(dshValid: Boolean, eventsValid: Boolean, epochOk: Boolean): Boolean =
+    epochOk && (dshValid || eventsValid)
+
+  fun canKeepSessionRunning(dshValid: Boolean, eventsValid: Boolean, epochOk: Boolean): Boolean =
+    epochOk && (dshValid || eventsValid)
 
   private fun count(state: Map<String, Any?>, key: String): Int? {
     val value = state[key] ?: return null
@@ -63,8 +101,17 @@ internal object CetusBackgroundPolicy {
   fun clearUserStop(foreground: Boolean, userInitiated: Boolean, userStopped: Boolean, running: Boolean): Boolean =
     userStopped && foreground && userInitiated && !running
 
-  fun canRefreshSummary(bindingCurrent: Boolean, sameVerifiedLogin: Boolean, anchorSupplied: Boolean, summary: Summary): Boolean =
-    bindingCurrent || (sameVerifiedLogin && !anchorSupplied && summary.connected == 0)
+  fun canRefreshSummary(
+    bindingCurrent: Boolean,
+    sameVerifiedLogin: Boolean,
+    anchorSupplied: Boolean,
+    summary: Summary,
+    eventsVerified: Boolean = false,
+  ): Boolean =
+    bindingCurrent ||
+      (sameVerifiedLogin && !anchorSupplied && summary.connected == 0) ||
+      (summary.eventsEnabled && eventsVerified) ||
+      (eventsVerified && !anchorSupplied && summary.configured == 0)
 
   fun hasUserStopEvidence(startedAt: Long, exitedAt: Long, exitReason: Int): Boolean =
     startedAt > 0L && exitedAt >= startedAt && exitReason == ApplicationExitInfo.REASON_USER_REQUESTED
@@ -115,7 +162,7 @@ class CetusBackgroundService : Service() {
           acquire(10 * 60_000L)
         }
         session = next
-        next.client.activate(next.proof.scopeJson, next.proof.fenceJson)
+        next.client.activate(next.proof?.scopeJson, next.proof?.fenceJson, if (next.eventsEnabled) next.loginKey else null)
         check(writeMarkers(this, Process.myPid(), System.currentTimeMillis())) { "Could not record service start" }
         active = this
         activeLoginEpoch = next.loginEpoch
@@ -133,7 +180,7 @@ class CetusBackgroundService : Service() {
   private fun notification(summary: CetusBackgroundPolicy.Summary): Notification {
     val builder = NotificationCompat.Builder(this, CetusNotifications.CHANNEL_CONNECTION)
       .setSmallIcon(android.R.drawable.stat_notify_sync)
-      .setContentTitle("Cetus 后台连接")
+      .setContentTitle(summary.notificationTitle)
       .setContentText(summary.text)
       .setCategory(NotificationCompat.CATEGORY_SERVICE)
       .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
@@ -155,10 +202,10 @@ class CetusBackgroundService : Service() {
         getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, notification(next.summary))
       } catch (_: SecurityException) { }
     }
-    if (next.client !== previous.client || next.proof != previous.proof) {
+    if (next.client !== previous.client || next.proof != previous.proof || next.eventsEnabled != previous.eventsEnabled) {
       previous.client.deactivate()
       session = next
-      next.client.activate(next.proof.scopeJson, next.proof.fenceJson)
+      next.client.activate(next.proof?.scopeJson, next.proof?.fenceJson, if (next.eventsEnabled) next.loginKey else null)
     } else {
       session = next
     }
@@ -190,7 +237,7 @@ class CetusBackgroundService : Service() {
   override fun onBind(intent: Intent?): IBinder? = null
 
   internal class Client(
-    val activate: (String, String) -> Unit,
+    val activate: (String?, String?, String?) -> Unit,
     val deactivate: () -> Unit,
     private val changed: (Map<String, Any?>) -> Unit,
   ) {
@@ -206,7 +253,8 @@ class CetusBackgroundService : Service() {
   private data class Proof(val scopeJson: String, val fenceJson: String)
   private data class Session(
     val client: Client,
-    val proof: Proof,
+    val proof: Proof?,
+    val eventsEnabled: Boolean,
     val summary: CetusBackgroundPolicy.Summary,
     val loginKey: String?,
     val loginEpoch: Long,
@@ -274,7 +322,7 @@ class CetusBackgroundService : Service() {
       recoverMarkers(context)
       stopRetiredLogin(context)
       val requestEpoch = loginEpoch.get()
-      Log.i(CETUS_BG_TAG, "sync: requested=$requested configured=${summary.configured} userInitiated=$userInitiated foreground=$foreground loginKeySet=${loginKey != null} proof=${if (scopeJson != null && fenceJson != null) "present" else "absent"} epoch=$requestEpoch")
+      Log.i(CETUS_BG_TAG, "sync: requested=$requested configured=${summary.configured} events=${summary.eventsEnabled} userInitiated=$userInitiated foreground=$foreground loginKeySet=${loginKey != null} proof=${if (scopeJson != null && fenceJson != null) "present" else "absent"} epoch=$requestEpoch")
       if (CetusBackgroundPolicy.clearUserStop(foreground, userInitiated, userStopped, running)) {
         userStopped = false
         if (reason == "userStopped") reason = null
@@ -295,7 +343,7 @@ class CetusBackgroundService : Service() {
         complete(snapshot(context) + ("reason" to "notForeground"))
         return
       }
-      if (!requested || summary.configured == 0) {
+      if (!requested || !CetusBackgroundPolicy.hasActiveWork(summary)) {
         val session = active?.session ?: pending?.session
         if (session?.loginKey != null && session.loginKey != loginKey) {
           complete(snapshot(context))
@@ -312,15 +360,29 @@ class CetusBackgroundService : Service() {
       val proof = if (scopeJson == null || fenceJson == null) null else Proof(scopeJson, fenceJson)
       val currentProof = proof?.takeIf { passesPlatformFence(context, it) }
       val verifiedLogin = loginKey != null && isCurrentBackgroundLogin(context, loginKey)
+      val verifiedEventsLogin = loginKey != null && isVerifiedEventsLogin(context, loginKey)
+      val dshValid = currentProof != null && (loginKey == null || verifiedLogin)
+      val eventsValid = summary.eventsEnabled && verifiedEventsLogin
       val runningService = active
       val previous = runningService?.session
       if (runningService != null && previous != null) {
         if (!canKeepRunning(context, previous)) {
           stop(context, "platformFence")
         } else if (previous.loginKey == loginKey && requestEpoch == previous.loginEpoch &&
-          CetusBackgroundPolicy.canRefreshSummary(currentProof != null, verifiedLogin, scopeJson != null || fenceJson != null, summary)) {
+          CetusBackgroundPolicy.canRefreshSummary(
+            currentProof != null,
+            verifiedLogin,
+            scopeJson != null || fenceJson != null,
+            summary,
+            eventsVerified = verifiedEventsLogin,
+          )) {
           try {
-            runningService.update(Session(client, currentProof ?: previous.proof, summary, loginKey, requestEpoch))
+            val nextProof = when {
+              currentProof != null -> currentProof
+              summary.configured == 0 && summary.eventsEnabled -> null
+              else -> previous.proof
+            }
+            runningService.update(Session(client, nextProof, summary.eventsEnabled, summary, loginKey, requestEpoch))
           } catch (error: Exception) {
             stop(context, startError(error))
           }
@@ -328,13 +390,13 @@ class CetusBackgroundService : Service() {
         publish(context, client, complete)
         return
       }
-      if (currentProof == null || (loginKey != null && !verifiedLogin) || requestEpoch != loginEpoch.get()) {
-        Log.i(CETUS_BG_TAG, "sync: platformFence proofNull=${currentProof == null} verifiedLogin=$verifiedLogin epochOk=${requestEpoch == loginEpoch.get()} loginKeySet=${loginKey != null}")
+      if (!CetusBackgroundPolicy.canStartSession(dshValid, eventsValid, requestEpoch == loginEpoch.get())) {
+        Log.i(CETUS_BG_TAG, "sync: platformFence dshValid=$dshValid eventsValid=$eventsValid epochOk=${requestEpoch == loginEpoch.get()} loginKeySet=${loginKey != null}")
         if (pending == null) reason = "platformFence"
         publish(context, client, complete)
         return
       }
-      val next = Session(client, currentProof, summary, loginKey, requestEpoch)
+      val next = Session(client, if (dshValid) currentProof else null, summary.eventsEnabled, summary, loginKey, requestEpoch)
       pending?.let {
         if (it.session.loginEpoch == requestEpoch && it.session.loginKey == loginKey) it.session = next
         publish(context, client, complete)
@@ -435,11 +497,22 @@ class CetusBackgroundService : Service() {
     private fun isCurrentBackgroundLogin(context: Context, key: String): Boolean =
       inbox(context).isCurrentBackgroundLogin(key)
 
-    private fun canStart(context: Context, session: Session): Boolean =
-      canKeepRunning(context, session) && passesPlatformFence(context, session.proof)
+    private fun isVerifiedEventsLogin(context: Context, key: String): Boolean =
+      inbox(context).isVerifiedEventsLogin(key)
 
-    private fun canKeepRunning(context: Context, session: Session): Boolean = session.loginEpoch == loginEpoch.get() &&
-      (session.loginKey?.let { isCurrentBackgroundLogin(context, it) } ?: passesPlatformFence(context, session.proof))
+    private fun canStart(context: Context, session: Session): Boolean {
+      val dshOk = session.proof != null && passesPlatformFence(context, session.proof) &&
+        (session.loginKey == null || isCurrentBackgroundLogin(context, session.loginKey))
+      val eventsOk = session.eventsEnabled && session.loginKey != null && isVerifiedEventsLogin(context, session.loginKey)
+      return CetusBackgroundPolicy.canStartSession(dshOk, eventsOk, session.loginEpoch == loginEpoch.get())
+    }
+
+    private fun canKeepRunning(context: Context, session: Session): Boolean {
+      val dshOk = session.proof != null &&
+        (session.loginKey?.let { isCurrentBackgroundLogin(context, it) } ?: passesPlatformFence(context, session.proof))
+      val eventsOk = session.eventsEnabled && session.loginKey != null && isVerifiedEventsLogin(context, session.loginKey)
+      return CetusBackgroundPolicy.canKeepSessionRunning(dshOk, eventsOk, session.loginEpoch == loginEpoch.get())
+    }
 
     private fun passesPlatformFence(context: Context, proof: Proof): Boolean = runCatching {
       val scope = PlatformNotificationInbox.scopeFromJson(JSONObject(proof.scopeJson))

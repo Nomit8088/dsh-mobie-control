@@ -4,7 +4,7 @@ import { SkillConsumer } from "@dsh-mobile/protocol/skill-consumer";
 import { BotSkillInventoryCache, botManifestAllowed, botSkillAuthority, projectBotSkill } from "./managed-skills.js";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { BOT_CONTROL_MAX_WAIT_MS, CAP_RESOURCES_V1, BOT_CAP_DSH_DISPATCH, BOT_CAP_MANAGED_SKILLS, CAP_ENVIRONMENTS_V1, ENVIRONMENT_HEADER, ENVIRONMENT_NODE_LIST_PATH, isEnvironmentSummaryList, parseEnvironmentRequest, skillMethodForPath, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER, BOT_PERSONAL_SYNC_BATCH, BotError, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH, PLATFORM_BOT_NODE_DSH_LEASES_PATH, PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH, PLATFORM_BOT_NODE_TASK_LEASES_PATH, parseBotTaskDirectoryRequest, parseBotTaskLeaseRequest, parseBotTaskSignedDirectory, parseBotTaskSignedLease, verifyBotTaskDirectory, verifyBotTaskLease, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_NODE_USAGE_PATH, PLATFORM_TIME_PATH, advancePlatformTime, b64urlDecode, b64urlEncode, botCanonicalJson, botNodeControlAckDigestBytes, botNodeHttpProofSigningBytes, botPersonalCommandSigningBytes, checkPlatformWindow, parseBotNodeControlAckRequest, parseBotNodeControlPollResponse, parseBotNodeHttpChallenge, parseBotNodeRegisterResponse, parseBotNodeReportResponse, parseBotNodeUsageReportResponse, parseBotPersonalNodeSyncResponse, parseBotPushEventResponse, parseBotTaskPushCapabilitiesResponse, parseBotSigned, parseBotDshSignedLease, parsePlatformSigned, verifyPlatformSigned, platformCanonicalJson, verifyBotSigned, verifyPlatformTimeResponse, PLATFORM_BOT_NODE_OBSERVATION_PATH, parseUpgradeObservation, PLATFORM_TRUST_KEYS_PATH, applyTrustBundle, bootstrapTrust, trustEffectiveKeyset, verifyBotPersonalCommand, } from "@dsh-mobile/protocol";
+import { BOT_CONTROL_MAX_WAIT_MS, CAP_RESOURCES_V1, BOT_CAP_DSH_DISPATCH, BOT_CAP_MANAGED_SKILLS, CAP_ENVIRONMENTS_V1, ENVIRONMENT_HEADER, ENVIRONMENT_NODE_LIST_PATH, isEnvironmentSummaryList, parseEnvironmentRequest, skillMethodForPath, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER, BOT_PERSONAL_SYNC_BATCH, BotError, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH, PLATFORM_BOT_NODE_DSH_LEASES_PATH, PLATFORM_BOT_NODE_DSH_CONFIG_LEASES_PATH, checkConfigLeaseMatchesOrdinary, parseBotDshConfigLeasePair, PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH, PLATFORM_BOT_NODE_TASK_LEASES_PATH, parseBotTaskDirectoryRequest, parseBotTaskLeaseRequest, parseBotTaskSignedDirectory, parseBotTaskSignedLease, verifyBotTaskDirectory, verifyBotTaskLease, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_GROUP_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_NODE_USAGE_PATH, PLATFORM_TIME_PATH, advancePlatformTime, b64urlDecode, b64urlEncode, botCanonicalJson, botNodeControlAckDigestBytes, botNodeHttpProofSigningBytes, botPersonalCommandSigningBytes, checkPlatformWindow, parseBotNodeControlAckRequest, parseBotNodeControlPollResponse, parseBotNodeHttpChallenge, parseBotNodeRegisterResponse, parseBotNodeReportResponse, parseBotNodeUsageReportResponse, parseBotPersonalNodeSyncResponse, parseBotGroupPushEventResponse, parseBotPushEventResponse, parseBotTaskPushCapabilitiesResponse, parseBotSigned, parseBotDshSignedLease, parsePlatformSigned, verifyPlatformSigned, platformCanonicalJson, verifyBotSigned, verifyPlatformTimeResponse, PLATFORM_BOT_NODE_OBSERVATION_PATH, parseUpgradeObservation, PLATFORM_TRUST_KEYS_PATH, applyTrustBundle, bootstrapTrust, trustEffectiveKeyset, verifyBotPersonalCommand, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex, nodeVerifyEd25519, } from "./admission.js";
 import { utcDayKey } from "./ledger.js";
 import { BOT_RUNTIME_VERSION } from "./types.js";
@@ -79,6 +79,7 @@ export class BotPlatformSync {
     #usageTimer = null;
     #nodeApproved = false;
     #personalSyncUnsupported = false;
+    #groupPushUnsupported = false;
     #personalSyncInFlight = null;
     #skillConsumer;
     #skillInventory;
@@ -397,6 +398,10 @@ export class BotPlatformSync {
                 error.status === 400 && error.code === "request/invalid") {
                 throw new PlatformSyncHttpError(404, "personal/sync-unsupported");
             }
+            if (opts.path === PLATFORM_BOT_NODE_GROUP_PUSH_EVENTS_PATH && error instanceof PlatformSyncHttpError &&
+                error.status === 400 && error.code === "request/invalid") {
+                throw new PlatformSyncHttpError(404, "group-push/unsupported");
+            }
             throw error;
         });
         const challenge = parseBotNodeHttpChallenge(chRes.body);
@@ -660,6 +665,68 @@ export class BotPlatformSync {
             throw new BotError("auth/invalid");
         }
         return lease;
+    }
+    /**
+     * Request a paired ordinary + config lease in one Gateway authorization snapshot.
+     * Both signatures and cross-lease digest bindings are verified before returning.
+     */
+    async issueDshConfigLeasePair(body, signal) {
+        const response = await this.authenticatedNodeRequest({
+            path: PLATFORM_BOT_NODE_DSH_CONFIG_LEASES_PATH,
+            method: "POST",
+            purpose: "bot-node-control",
+            body,
+            signal,
+            timeoutMs: 10_000,
+        }).catch(error => {
+            signal.throwIfAborted();
+            if (error instanceof PlatformSyncHttpError && (error.status === 403 || error.status === 409)) {
+                throw new BotError("dsh/target-changed");
+            }
+            throw new BotError("dsh/unavailable");
+        });
+        const pair = parseBotDshConfigLeasePair(response.body);
+        if (!pair)
+            throw new BotError("auth/invalid");
+        const { lease, configLease } = pair;
+        const derivedHostId = `h_${nodeSha256Hex(b64urlDecode(lease.payload.hostPublicKey)).slice(0, 32)}`;
+        const ordinaryDigest = nodeSha256Hex(Buffer.from(platformCanonicalJson(lease)));
+        if (!checkConfigLeaseMatchesOrdinary(lease, configLease, ordinaryDigest)
+            || lease.payload.accountId !== body.accountId
+            || lease.payload.hostId !== body.hostId
+            || lease.payload.botHostGrantEpoch !== body.grantEpoch
+            || lease.payload.nodeId !== this.#config.nodeId
+            || lease.payload.nodeKeyFingerprint !== this.#nodeKeyPair.fingerprint
+            || derivedHostId !== body.hostId
+            || configLease.payload.botId !== body.botId
+            || configLease.payload.route !== body.route
+            || body.requestedCaps.some(cap => !configLease.payload.allowedMethods.includes(cap))) {
+            throw new BotError("auth/invalid");
+        }
+        let keyset = this.#ledger.getKeyset();
+        if (!keyset || !keyset.keys.some(k => k.kid === lease.kid) || !keyset.keys.some(k => k.kid === configLease.kid)) {
+            keyset = (await this.syncKeysets(signal)).keyset;
+        }
+        const trustedTime = this.getTrustedTime();
+        const ordOk = verifyPlatformSigned(lease, {
+            purpose: "bot-dsh-lease",
+            issuer: this.#config.platformId,
+            audience: { kind: "host", hostId: body.hostId },
+            keyset,
+            time: trustedTime,
+            verify: nodeVerifyEd25519,
+        });
+        const cfgOk = verifyPlatformSigned(configLease, {
+            purpose: "bot-dsh-config-lease",
+            issuer: this.#config.platformId,
+            audience: { kind: "host", hostId: body.hostId },
+            keyset,
+            time: trustedTime,
+            verify: nodeVerifyEd25519,
+        });
+        if (!ordOk.ok || !cfgOk.ok)
+            throw new BotError("auth/invalid");
+        return pair;
     }
     async registerNode(signal) {
         const transport = this.#config.transport ?? "public-wss";
@@ -1061,6 +1128,32 @@ export class BotPlatformSync {
         const parsed = parseBotPushEventResponse(res.body);
         if (!parsed) {
             throw new BotError("authority/unavailable", "invalid bot-push event response");
+        }
+        return parsed;
+    }
+    async publishGroupPushEvent(request, signal) {
+        if (this.#groupPushUnsupported)
+            return null;
+        let res;
+        try {
+            res = await this.authenticatedNodeRequest({
+                path: PLATFORM_BOT_NODE_GROUP_PUSH_EVENTS_PATH,
+                method: "POST",
+                purpose: "bot-node-push",
+                body: request,
+                signal,
+            });
+        }
+        catch (error) {
+            if (error instanceof PlatformSyncHttpError && [404, 405, 501].includes(error.status)) {
+                this.#groupPushUnsupported = true;
+                return null;
+            }
+            throw error;
+        }
+        const parsed = parseBotGroupPushEventResponse(res.body);
+        if (!parsed) {
+            throw new BotError("authority/unavailable", "invalid bot-group-push event response");
         }
         return parsed;
     }

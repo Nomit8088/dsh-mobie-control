@@ -4,6 +4,16 @@ Bot 的发布、状态、偏好和点击解析沿用现有端点。任务扩展�
 
 状态：当前维护。适用于 Gateway 控制面、托管 App 和配置平台的 Bridge。部署、管理和恢复操作见[网关运维](../gateway/operations.md)。共用业务方法和 APK 分发见[共享协议](protocol.md)。
 
+## 独立审批事件
+
+App 在查询事件能力时发送 `x-cetus-private-approval: 1`，仅在同一连接代次明确回显后才在事件流鉴权帧声明支持。新节点沿用 `bot/confirm-request` 并附 `privateApproval: true`。网关将独立目标单独封装，实时、重放和撤销均筛选支持端。普通事件保持原格式。此类独立待办不转发到旧 FCM 或 Webhook。
+
+事件号按节点、Bot、话题和本人原确认号稳定生成。Bot 连接与平台事件流共用去重依据。独立审批可由先到的一路展示，后台要求偏好加载完成、已开启后台事件并有运行中的保活服务。普通 Bot 连接消息不因此新增后台展示。前后台都遵守免打扰、目标静音与隐私设置。
+
+[运行端通知服务](../../packages/bot-runtime/src/private-service.ts)按原连接在内存保留最近 2,048 项有效申请的事件号、会话绑定和连接器坐标。清题或删题后原卡已消失时，仅向先前发送申请成功、会话未变且当前仍获授权的连接发送同号撤销。撤销不带审批正文。网关先收到撤销会阻止迟到发布，但此前没有原事件时无法代替节点通知原连接。
+
+通知中心在当前登录进程中保留最近 2,048 个撤销标识，先撤销再到达的同号提醒不计未读。已展示时按目标和事件移除横幅、紧急标记、原生通知与点击凭据。原聚合通知仍可见时可静默替换为其他有效卡。撤销不等于读完整个 Bot。系统回收进程后点击按[原生点击流程](../../apps/mobile/modules/dsh-mobile-native/README.md#后台连接系统通知与控制提示)重新核实。提醒不能替代原卡授权、有效期与当前修订检查。参见[私聊业务协议](protocol.md#私聊记录与审批)。
+
 ## 网络与信任
 
 - 浏览器、App 和 Bridge 使用同一个预配置的公网 HTTPS DNS origin。App 的平台请求走 Android 系统网络。客户端使用系统 CA 和主机名验证，禁止重定向。`parsePublicPlatformOrigin` 只接受公网 DNS 名称和默认 HTTPS 端口 443，规范化为不带端口的小写 origin。IP、`ts.net` 及其子域、用户信息、路径（含结尾 `/`）、查询和片段均不接受。Gateway 平台进程在 IPv4 loopback 接受同机反代请求，反代保留原 `Host`。
@@ -170,9 +180,13 @@ Gateway 复核宿主证明、签名租约、当前账号与登录、登记设备
 
 App 与 Bridge 从同一 HTTPS origin 的 `GET /api/v1/trust/push` 协商 `push/v1` 及可用 provider。携带 `X-Platform-Push-Version: 2` 时返回全部已启用 provider（`fcm`、`webhook`）；不带该头时保持向后兼容，仅在配置 FCM 时返回 `['fcm']`。`POST /api/v1/app/push/{channel,preferences,status,resolve}` 使用 App 设备持钥证明和当前 Bearer，正文和签名绑定当前手机登记。通道代次与逐电脑偏好修订递增。`status` 反映宿主近期签名联系和当前通道，包括永久 token 失效。`resolve` 只用投递 ID 核对当前主体后返回最少导航信息。
 
-账号级 Webhook 通知通道通过 Web 会话接口（`GET/POST /api/v1/me/webhooks`、`POST /api/v1/me/webhooks/<webhookId>{,/delete,/test}`，需 Origin 与 CSRF）及 App 持钥证明接口（`GET /api/v1/app/push/webhooks`、`POST /api/v1/app/push/webhooks/{save,delete,test}`，使用 `app-register` 证明）管理，支持 `feishu`、`wecom`、`dingtalk`、`bark`、`gotify` 和 `generic`。响应仅返回脱敏 `urlMask`、`hasSecret` 与健康/熔断状态，不回显原始 URL 或密钥。[Webhook 契约](../../packages/mobile-protocol/src/push-webhook.ts)
+账号级 Webhook 通知通道通过 Web 会话接口（`GET/POST /api/v1/me/webhooks`、`POST /api/v1/me/webhooks/<webhookId>{,/delete,/test}`，需 Origin 与 CSRF）及 App 持钥证明接口（`GET /api/v1/app/push/webhooks`、`POST /api/v1/app/push/webhooks/{save,delete,test}`，使用 `app-register` 证明）管理，支持 `feishu`、`wecom`、`dingtalk`、`bark`、`gotify` 和 `generic`。响应仅返回脱敏 `urlMask`、`hasSecret` 与健康/熔断状态，不回显原始 URL 或密钥。`platform_push_webhooks` 加性新增可空列 `include_bots`、`bot_kinds`、`include_groups`、`group_kinds`（旧行 `NULL` 回落原规则，`toView` 省略未显式设置字段），并加性建表 `platform_bot_group_webhook_deliveries` 承接个人群与多人协作群零正文 Webhook 投递。[Webhook 契约](../../packages/mobile-protocol/src/push-webhook.ts)
 
-`POST /api/v1/bridge/push/{recipients,events}` 使用登记宿主钥和 `host-control` 证明。v2 请求同时返回手机级 `recipients` 与账号级 `accountRecipients`。Bridge 核对会话可见性、实例策略和待处理状态，并按当前手机 ready 连接提交手机订阅及 `accountAuthorizations`（含账号在线标记）。Gateway 只在新鲜的授权证据和自身准入均有效时尝试投递。FCM payload 只带不透明投递元数据；Webhook 仅发送脱敏通用提醒（电脑名、事件类型与时间），不传输会话正文或详情。App 点击重新核对平台目标并走业务连接，处理仍在 Chat 内完成。[共享契约](../../packages/mobile-protocol/src/push.ts) · [网关运维](../gateway/operations.md#独立推送)
+`POST /api/v1/bridge/push/{recipients,events}` 使用登记宿主钥和 `host-control` 证明。v2 请求同时返回手机级 `recipients` 与账号级 `accountRecipients`。Bridge 核对会话可见性、实例策略和待处理状态，并按当前手机 ready 连接提交手机订阅及 `accountAuthorizations`（含账号在线标记）。Gateway 只在新鲜的授权证据和自身准入均有效时尝试投递。FCM payload 只带不透明投递元数据；Webhook 仅发送脱敏通用提醒（DSH 为电脑名、事件类型与时间；个人群固定为「个人群聊」；协作群仅带安全分类与过滤控制字符的 `groupName`），不传输会话正文或详情。App 点击重新核对平台目标并走业务连接，处理仍在 Chat 内完成。
+
+Bot 群聊推送复用现有节点与 App 推送认证边界，新增 `POST /api/v1/bot-nodes/group-push/events`（`bot-node-control`）、`POST /api/v1/app/bot-group-push/preferences` 与 `POST /api/v1/app/bot-group-push/status`（设备持钥证明），标识前缀固定为 `bge_/bgd_/bgs_`。协作群事件单批最多扇出 16 名 `active` 成员并排除 `senderAccountId`；退群、成员代次变化或群解散立即阻断 `resolve` 并作废未投递的 Webhook 账本行。Webhook 的「仅离线发送」判定同时参考在线标记与 `appEvents.hasOnlineAppStream`。
+
+`GET /api/v1/app/events` 提供统一轻量事件流（`app-events/v1`），仅经 HTTPS/WSS 升级且 URL 不接受 query 令牌。连接建立后 10 秒内须发送首帧 `event/auth`（含当前登录令牌、一次性 `app-proof`、可选 `afterSeq` 与 `clientState`）；服务端验证后回 `event/ready` 并推送单账号保留窗口（最近 500 条 / 15 分钟）内的零正文事件。账号登出、设备停用、登记变更或授权撤销时以关闭码 `4403` 即时断流，单连接最长 30 分钟后平滑轮转。[事件流契约](../../packages/mobile-protocol/src/platform-events.ts) · [共享契约](../../packages/mobile-protocol/src/push.ts) · [网关运维](../gateway/operations.md#独立推送)
 
 ## 独立 Bot 控制面与 `/bot/v1`
 

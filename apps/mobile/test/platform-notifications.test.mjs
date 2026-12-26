@@ -12,6 +12,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
 import {
   createPlatformNotificationRuntime,
   decideHeadlessStartFromTaskData,
@@ -24,6 +25,38 @@ import {
   ALLOW,
 } from "../src/native/platform-notification-runtime.ts";
 import { createPlatformScope, platformScopeKey } from "../src/store/platform-scope.ts";
+
+const nativeIndexSource = new URL("../src/native/index.ts", import.meta.url).href;
+const nativeStub = "platform-notification-native-test:module";
+const nativeHooks = registerHooks({
+  resolve(specifier, context, next) {
+    if (context.parentURL === nativeIndexSource && (specifier === "react-native" || specifier.endsWith("modules/dsh-mobile-native/index.ts"))) {
+      return { url: nativeStub, shortCircuit: true };
+    }
+    return next(specifier, context);
+  },
+  load(url, context, next) {
+    if (url === nativeStub) {
+      return {
+        format: "module",
+        shortCircuit: true,
+        source: `
+          export const Platform = { OS: "android", Version: 34 };
+          export const PermissionsAndroid = {};
+          export const getNativeModule = () => globalThis.__platformNotificationNative;
+          export const isNativeModuleLinked = () => true;
+        `,
+      };
+    }
+    return next(url, context);
+  },
+});
+let createNativePlatformNotificationBridge;
+try {
+  ({ createNativePlatformNotificationBridge } = await import(nativeIndexSource));
+} finally {
+  nativeHooks.deregister();
+}
 
 const NOW = 1_790_000_000_000;
 
@@ -309,5 +342,88 @@ test("JS headless task start: a tagged-but-stale-boot task never proceeds", () =
   assert.deepEqual(decideHeadlessStartFromTaskData(tagged), { proceed: false, reason: "stale-boot" });
   assert.deepEqual(decideHeadlessStartFromTaskData({ ...tagged, platformBindingFresh: true }),
     { proceed: true, reason: "current" });
+});
+
+test("native notification bridge forwards title/body/conceal and falls back safely when omitted or blank", async () => {
+  const shown = [];
+  const recorded = [];
+  let failShow = false;
+  globalThis.__platformNotificationNative = {
+    showNotification: async (payload) => {
+      if (failShow) throw new Error("channel disabled");
+      shown.push(payload);
+    },
+    platformNotificationsRecord: async (_scope, _fence, payload) => {
+      recorded.push(payload);
+      return true;
+    },
+  };
+  const bridge = createNativePlatformNotificationBridge();
+  const runtime = createPlatformNotificationRuntime({ bridge, now: () => NOW });
+  const base = {
+    recordId: "rec_source",
+    scopeKey: platformScopeKey(scopeA),
+    kind: "approval",
+    sessionId: "sess_1",
+    pendingId: "p_1",
+    actionIds: [],
+    createdAt: NOW,
+    expiresAt: NOW + 60_000,
+  };
+
+  await runtime.record(
+    { ...base, title: "Mac mini · 待审批", body: "打开应用处理", conceal: false },
+    scopeA,
+    fence(),
+    true,
+  );
+  await runtime.record(
+    { ...base, recordId: "rec_default" },
+    scopeA,
+    fence(),
+    true,
+  );
+  await runtime.record(
+    { ...base, recordId: "rec_blank", title: "   ", body: "", conceal: false },
+    scopeA,
+    fence(),
+    true,
+  );
+  assert.equal(shown.length, 3);
+  assert.equal(shown[0].title, "Mac mini · 待审批");
+  assert.equal(shown[0].body, "打开应用处理");
+  assert.equal(shown[0].conceal, false);
+  assert.equal(shown[1].title, "Cetus");
+  assert.equal(shown[1].body, "会话有更新，打开应用查看");
+  assert.equal(shown[1].conceal, true);
+  assert.equal(shown[2].title, "Cetus");
+  assert.equal(shown[2].body, "会话有更新，打开应用查看");
+  assert.equal(shown[2].conceal, false);
+  assert.equal(recorded.length, 0);
+
+  // Suppressed alert records shell-only metadata without calling showNotification.
+  await runtime.record(
+    { ...base, recordId: "rec_suppressed", title: "Mac mini · 回合已完成", body: "打开应用查看", conceal: false },
+    scopeA,
+    fence(),
+    false,
+  );
+  assert.equal(shown.length, 3);
+  assert.equal(recorded.length, 1);
+  assert.equal("title" in recorded[0], false);
+  assert.equal("body" in recorded[0], false);
+  assert.equal("conceal" in recorded[0], false);
+
+  // Fallback shell-only record when showNotification rejects.
+  failShow = true;
+  await runtime.record(
+    { ...base, recordId: "rec_fallback", title: "Mac mini · 待审批", body: "打开应用处理", conceal: false },
+    scopeA,
+    fence(),
+    true,
+  );
+  assert.equal(recorded.length, 2);
+  assert.equal(recorded[1].recordId, "rec_fallback");
+  assert.equal("title" in recorded[1], false);
 });
 

@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { isSkillDigest, isSkillManifest, isSkillNew, isSkillReport, isSkillRequest, isSkillResourceId, matchesSkillReport, resolveSkillDependencies, platformCanonicalJson as json, platformInteger, skillCanonicalDigest as digest, } from '@dsh-mobile/protocol';
+import { isSkillDigest, isSkillLibraryHealthReport, isSkillLibraryHostHealth, isSkillManifest, isSkillNew, isSkillReport, isSkillRequest, isSkillResourceId, matchesSkillReport, resolveSkillDependencies, platformCanonicalJson as json, platformInteger, skillCanonicalDigest as digest, } from '@dsh-mobile/protocol';
 import { SkillFiles } from "./platform-skill-files.js";
 import { PlatformHttpError, requirePlatform } from "./platform-common.js";
 import { increment, sqliteAll, sqliteGet } from "./platform-control-helpers.js";
@@ -159,6 +159,57 @@ export class PlatformSkills {
     contentKey(manifest) {
         const { version: _version, files, ...fields } = manifest;
         return digest({ fields, files: files.filter(file => file.path !== 'manifest.yaml') });
+    }
+    /** Record a redacted personal-library health heartbeat for an eligible exclusive host, stamping server time. */
+    reportLibraryHealth(actor, report) {
+        requirePlatform(this.library, 'resource/not-found');
+        requirePlatform(isSkillLibraryHealthReport(report));
+        return this.store.transaction(now => {
+            const who = this.librarySubject(actor, now);
+            const stamped = { ...report, reportedAt: now };
+            requirePlatform(isSkillLibraryHostHealth({ ...stamped, hostId: actor.hostId }));
+            this.store.db.prepare(`INSERT INTO platform_skill_library_health(host_id,account_id,report_json,updated_at) VALUES (?,?,?,?)
+        ON CONFLICT(host_id) DO UPDATE SET account_id=excluded.account_id, report_json=excluded.report_json, updated_at=excluded.updated_at`)
+                .run(actor.hostId, who.accountId, json(stamped), now);
+            return { ok: true, reportedAt: now };
+        });
+    }
+    /** Query redacted personal-library health snapshots for hosts still exclusively claimed by `accountId`. */
+    queryLibraryHostsHealth(accountId, now) {
+        if (!this.library)
+            return [];
+        const rows = sqliteAll(this.store, `SELECT h.host_id, h.report_json FROM platform_skill_library_health h
+       JOIN platform_fixed_claims c ON c.host_id = h.host_id AND c.owner_id = h.account_id
+       WHERE h.account_id = ? ORDER BY h.host_id LIMIT 64`, accountId);
+        const items = [];
+        for (const row of rows) {
+            try {
+                const parsed = JSON.parse(row.report_json);
+                if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+                    continue;
+                let entry = { ...parsed, hostId: row.host_id };
+                try {
+                    deliveryBinding(this.store, { targetKind: 'host', targetId: row.host_id, accountId }, now);
+                }
+                catch {
+                    entry = { ...entry, revoked: true, nextAction: 'restore-authorization' };
+                }
+                if (isSkillLibraryHostHealth(entry))
+                    items.push(entry);
+            }
+            catch { /* Skip unrecognized stored records so list stays available. */ }
+        }
+        return items;
+    }
+    /** Read redacted per-host personal-library health snapshots for an authenticated app or admin caller. */
+    listLibraryHostsHealth(actor, reauthenticate) {
+        if (!this.library)
+            return [];
+        return this.store.transaction(now => {
+            reauthenticate?.();
+            const who = skillSubject(this.store, actor, now);
+            return this.queryLibraryHostsHealth(who.accountId, now);
+        });
     }
     list(actor) {
         return this.store.transaction(now => {

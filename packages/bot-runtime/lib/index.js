@@ -2,14 +2,15 @@ import { hkdfSync } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
-import { BOT_CAP_CTEAM_CONNECTION, BOT_CAP_DSH_DISPATCH, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_OBSIDIAN_CONNECTION, BotError, } from "@dsh-mobile/protocol";
-import { BotAdmissionController, } from "./admission.js";
+import { BOT_CAP_CTEAM_CONNECTION, BOT_CAP_DISPATCH_CONFIG, BOT_CAP_DSH_DISPATCH, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_OBSIDIAN_CONNECTION, BOT_PUSH_EVENT_LIFETIME_MS, BotError, makeBotPushEventId, } from "@dsh-mobile/protocol";
+import { BotAdmissionController, nodeSha256Hex, } from "./admission.js";
 import { BotBrowserManager, } from "./capabilities/browser.js";
 import { BotSandboxFs } from "./capabilities/sandbox-fs.js";
 import { resolveBotSearchOptions } from "./capabilities/search.js";
 import { projectUserBotDescriptor, resolveBotBrowserConfig, resolveBotComputerConfig, resolveBotMemoryConfig, resolveBotSkillsConfig, dshTaskActions, dshTaskQueueEnabled, dshTaskWritesEnabled, dshTaskFilesEnabled, dshTaskFileLimits, resolveDshRelayConfig, spacesEnabled, validateBotRuntimeConfig, } from "./config.js";
 import { ComputerBridgeServer } from "./computer-bridge.js";
 import { BotDshDispatch } from "./dsh-dispatch.js";
+import { DispatchConfigService } from "./dispatch-config-service.js";
 import { createDshTaskCall, createDshTaskExportReader, createDshTaskLookup, createDshTaskPendingReader } from "./dsh-task-call.js";
 import { createTaskFileAuthorityCheck } from "./task-files.js";
 import { DshTailnetRelayServer, openDirectDshSocket } from "./dsh-transport.js";
@@ -32,6 +33,7 @@ import { BotWssServer } from "./transport.js";
 import { BotSpaceRuntime } from "./space-runtime.js";
 import { BotKnowledgeService, validateKnowledgeConfig } from "./knowledge-service.js";
 import { BotAppConnections } from "./app-connections.js";
+import { PrivateGitlab } from "./private-gitlab.js";
 import { appConnectorAccessForSession } from "./app-connector-access.js";
 export * from "./types.js";
 export * from "./ee-guard.js";
@@ -172,6 +174,8 @@ export function createBotRuntimeServer(options) {
     const appConnections = options.connectorEncryptionKey
         ? new BotAppConnections(config, ledger.appConnections, ledger.skills, skillsConfig.maxPrivatePerAccount, options.connectorEncryptionKey, options.connectorNetwork)
         : undefined;
+    const privateGitlab = config.privateChat?.detachedGitlab && appConnections?.configured("gitlab") && options.connectorEncryptionKey
+        ? new PrivateGitlab(appConnections, new Uint8Array(hkdfSync("sha256", options.connectorEncryptionKey, "cetus-private-approval", "gitlab-comment/v1", 32))) : undefined;
     const appKinds = ["gitlab", "cteam", "obsidian"];
     const configuredAppConnectors = new Set(appKinds.filter(kind => appConnections?.configured(kind)));
     const isAppConnector = (id) => appKinds.some(kind => kind === id);
@@ -343,10 +347,75 @@ export function createBotRuntimeServer(options) {
                 throw new BotError("dsh/unavailable");
             return platformSyncRef.issueDshLease(body, signal);
         },
+        issueConfigLeasePair: (body, signal) => {
+            if (!platformSyncRef)
+                throw new BotError("dsh/unavailable");
+            return platformSyncRef.issueDshConfigLeasePair(body, signal);
+        },
     }) : undefined;
     if (dshDispatch)
         ledger.personal.attach(dshDispatch);
     let engineRef = null;
+    const accountDispatchConfigEnabled = (accountId) => admission.privateChatEnabled(accountId, BOT_CAP_DISPATCH_CONFIG);
+    const dispatchConfig = dshDispatch && config.privateChat?.dispatchConfig === true
+        ? new DispatchConfigService({
+            ledger,
+            dsh: dshDispatch,
+            canStartWork,
+            admission,
+            now: () => getTime().now,
+            accountDispatchConfigEnabled,
+            readUserMessage: (scope, turnId, userMessageId) => engineRef?.readDispatchOriginMessage(scope, turnId, userMessageId) ?? null,
+            readPendingDispatch: (session, threadId, confirmId) => ledger.coord.getPendingDispatchForConfig({
+                nodeId: session.nodeId,
+                botId: session.botId,
+                accountId: session.accountId,
+                threadId,
+            }, confirmId, getTime().now),
+            settlePendingDispatch: (confirmId, outcome, now) => {
+                ledger.coord.settlePendingDispatchForConfig(confirmId, outcome, now);
+            },
+            onTaskChanged: intent => {
+                serverRef?.broadcastDispatchTaskChanged(intent);
+            },
+            onDispatchPreview: notice => {
+                serverRef?.broadcastDispatchPreview(notice);
+            },
+            onReceiptMilestone: async ({ session, intent, messageId, text, at }) => {
+                if (!admission.checkAccountBotAccess(session.botId, session.accountId).allowed)
+                    return false;
+                if (!engineRef)
+                    return false;
+                return engineRef.appendDispatchReceiptMessage({ botId: session.botId, accountId: session.accountId, threadId: intent.topic.threadId }, {
+                    messageId,
+                    text,
+                    createdAt: at,
+                    ...(intent.topic.spaceId ? { spaceId: intent.topic.spaceId } : {}),
+                    ...(intent.topic.contextId ? { contextId: intent.topic.contextId } : {}),
+                });
+            },
+            onDispatchNotification: async ({ session, intent, milestone, at }) => {
+                if (!notificationsRef)
+                    return;
+                const access = admission.checkAccountBotAccess(session.botId, session.accountId);
+                if (!access.allowed)
+                    return;
+                const kind = milestone === "needs_user" ? "bot/task-attention" : "bot/task-result";
+                const eventId = makeBotPushEventId(config.nodeId, session.botId, kind, intent.topic.threadId, `dispatch:${intent.attemptId}:${milestone}`, nodeSha256Hex);
+                await notificationsRef.publishTaskOnce({
+                    botId: session.botId,
+                    accountId: session.accountId,
+                    threadId: intent.topic.threadId,
+                    kind,
+                    eventId,
+                    occurredAt: at,
+                    expiresAt: at + BOT_PUSH_EVENT_LIFETIME_MS,
+                    policyRevision: access.policy.policyRevision,
+                    reauthorize: () => admission.checkAccountBotAccess(session.botId, session.accountId).allowed,
+                });
+            },
+        })
+        : undefined;
     const spaceRuntime = spacesOn ? new BotSpaceRuntime({
         admission,
         ledger,
@@ -377,6 +446,7 @@ export function createBotRuntimeServer(options) {
         computerBridge: computerBridge ?? undefined,
         skillManager: skills,
         appConnections,
+        privateGitlab,
         dshDispatch,
         listEnvironments: (session, filter, signal) => {
             if (!platformSyncRef)
@@ -437,6 +507,8 @@ export function createBotRuntimeServer(options) {
     }
     const server = new BotWssServer({
         canStartWork,
+        privateGitlab,
+        privateChat: config.privateChat,
         admission,
         google,
         cli,
@@ -444,6 +516,7 @@ export function createBotRuntimeServer(options) {
         mail,
         appConnections,
         dshDispatch,
+        ...(dispatchConfig ? { dispatchConfig, accountDispatchConfigEnabled } : {}),
         dshTaskWrites: dshTaskWrites && Boolean(dshDispatch),
         dshTaskQueue: dshEnabled && dshTaskQueueEnabled(config) && Boolean(dshDispatch),
         // Default to the cached `list_hosts` probe (never dials; undefined while unknown).
@@ -551,6 +624,7 @@ export function createBotRuntimeServer(options) {
                     threadId: evt.threadId,
                     turnId: evt.turnId,
                     at: evt.at,
+                    online: evt.hasActiveConnection,
                 });
             }
         },
@@ -563,6 +637,7 @@ export function createBotRuntimeServer(options) {
                 confirmId: evt.confirmId,
                 expiresAt: evt.expiresAt,
                 at: evt.at,
+                online: evt.hasActiveConnection,
             });
         },
         onConfirmClosed: evt => {
@@ -570,6 +645,64 @@ export function createBotRuntimeServer(options) {
                 botId: evt.botId,
                 accountId: evt.accountId,
                 threadId: evt.threadId,
+                confirmId: evt.confirmId,
+                at: evt.at,
+            });
+        },
+        onGroupMessageCreated: evt => {
+            // D1: in shared collaboration groups, human messages notify members (mentions get bot/group-mention,
+            // and bot/group-message carries mentionedAccountIds so Gateway avoids double-delivering).
+            if (evt.groupKind !== "shared")
+                return;
+            if (evt.mentionedAccountIds.length > 0) {
+                notificationsRef?.notifyGroupMention({
+                    groupId: evt.groupId,
+                    groupKind: "shared",
+                    stableKey: `msg:${evt.messageId}`,
+                    senderAccountId: evt.senderAccountId,
+                    mentionedAccountIds: evt.mentionedAccountIds,
+                    onlineAccountIds: evt.onlineAccountIds,
+                    at: evt.at,
+                });
+            }
+            notificationsRef?.notifyGroupMessage({
+                groupId: evt.groupId,
+                groupKind: "shared",
+                stableKey: `msg:${evt.messageId}`,
+                senderAccountId: evt.senderAccountId,
+                mentionedAccountIds: evt.mentionedAccountIds,
+                onlineAccountIds: evt.onlineAccountIds,
+                at: evt.at,
+            });
+        },
+        onGroupChainTerminal: evt => {
+            // D1: only personal groups notify on Bot chain terminal; shared group Bot replies stay quiet.
+            if (evt.groupKind !== "personal")
+                return;
+            if (evt.status === "completed" || evt.status === "failed" || evt.status === "partial") {
+                notificationsRef?.notifyGroupMessage({
+                    groupId: evt.groupId,
+                    groupKind: "personal",
+                    stableKey: `chain:${evt.chainId}`,
+                    ownerAccountId: evt.ownerAccountId,
+                    onlineAccountIds: evt.onlineAccountIds,
+                    at: evt.at,
+                });
+            }
+        },
+        onGroupConfirmRequest: evt => {
+            notificationsRef?.notifyGroupConfirmRequest({
+                groupId: evt.groupId,
+                ownerAccountId: evt.ownerAccountId,
+                confirmId: evt.confirmId,
+                expiresAt: evt.expiresAt,
+                onlineAccountIds: evt.onlineAccountIds,
+                at: evt.at,
+            });
+        },
+        onGroupConfirmClosed: evt => {
+            notificationsRef?.revokeGroupConfirmNotification({
+                groupId: evt.groupId,
                 confirmId: evt.confirmId,
                 at: evt.at,
             });
@@ -703,6 +836,7 @@ export function createBotRuntimeServer(options) {
             nodeId: config.nodeId,
             admission,
             publishEvent: (req, signal) => platformSync.publishPushEvent(req, signal),
+            publishGroupEvent: (req, signal) => platformSync.publishGroupPushEvent(req, signal),
             taskPushCapabilities: (req, signal) => platformSync.taskPushCapabilities(req, signal),
             now: () => getTime().now,
             retryDelayMs: syncOpts.notificationRetryDelayMs,
@@ -735,6 +869,7 @@ export function createBotRuntimeServer(options) {
     async function stopBusiness() {
         stopPolling?.();
         unsubscribeComputerBridgeEngine?.();
+        dispatchConfig?.close();
         if (control)
             await server.close();
         await ledger.personal.close();

@@ -5,7 +5,10 @@ import { BotSpaceLabels } from "./space-service.ts";
 import { BotSpaceTransferStore } from "./space-transfer.ts";
 import { TaskService, type TaskScope } from "./task-service.ts";
 import { PersonalQueue } from "./personal-queue.ts";
+import { DispatchConfigLedger } from "./dispatch-config-ledger.ts";
 import { CoordLedger } from "./coord-ledger.ts";
+import { PrivateLedger } from "./private-ledger.ts";
+import { ReplyActionLedger } from "./reply-action-ledger.ts";
 import { PersonalOpen } from "./personal-open.ts";
 import { TaskFileStore, type TaskFileStoreOptions } from "./task-files.ts";
 import { TaskCommands } from "./task-command.ts";
@@ -181,6 +184,7 @@ export declare function utcDayKey(timestampMs?: number): string;
 export declare class BotLedger {
     #private;
     readonly personal: PersonalQueue;
+    readonly dispatchConfig: DispatchConfigLedger;
     readonly coord: CoordLedger;
     readonly personalOpen: PersonalOpen;
     readonly google: BotGoogleStore;
@@ -226,6 +230,11 @@ export declare class BotLedger {
         sourceRef: string;
         binding: DshTimelineBinding;
     }): boolean;
+    recordDshDispatchAttemptInTx(input: Omit<BotDshDispatchAttemptRecord, "taskId" | "attemptId" | "bindingRevision" | "createdAt"> & {
+        attemptId?: string;
+        taskId?: string;
+        createdAt?: number;
+    }): BotDshDispatchAttemptRecord;
     recordDshDispatchAttempt(input: Omit<BotDshDispatchAttemptRecord, "taskId" | "attemptId" | "bindingRevision" | "createdAt"> & {
         createdAt?: number;
     }): BotDshDispatchAttemptRecord;
@@ -256,6 +265,8 @@ export declare class BotLedger {
     } | null;
     createTimelineObserver(reader: TimelineSummaryReader, now?: () => number): TimelineObserver;
     readonly skills: BotSkillStore;
+    readonly privateRecords: PrivateLedger;
+    readonly replyActions: ReplyActionLedger;
     /** P7 cross-space transfer previews and single-use approvals (tables created on first use). */
     get spaceTransfers(): BotSpaceTransferStore;
     /** P7 owner aliases for policy spaces; labels never widen policy (tables created on first use). */
@@ -356,7 +367,17 @@ export declare class BotLedger {
         incompleteTurnIds: string[];
     };
     recordTurnEvidence(turnId: string, messageId: string, evidence: Pick<BotHistoryItem, "sources" | "connectorHints" | "memoryEvents" | "dshDispatches" | "threadSuggestion">): void;
-    readTurnEvidence(botId: string, accountId: string, threadId: string, messageIds: readonly string[]): Map<string, Pick<BotHistoryItem, "sources" | "connectorHints" | "memoryEvents" | "dshDispatches" | "threadSuggestion">>;
+    readTurnEvidence(botId: string, accountId: string, threadId: string, messageIds: readonly string[]): Map<string, Pick<BotHistoryItem, "dshDispatches" | "sources" | "connectorHints" | "memoryEvents" | "threadSuggestion">>;
+    recordFailedTurnMessage(input: {
+        readonly turnId: string;
+        readonly messageId: string;
+        readonly text: string;
+        readonly errorCode: string;
+        readonly errorMessage: string;
+        readonly createdAt: number;
+    }): void;
+    readFailedTurnMessages(botId: string, accountId: string, threadId: string, limit?: number): BotHistoryItem[];
+    clearFailedTurnMessages(botId: string, accountId: string, threadId: string): void;
     getTurnById(turnId: string): BotTurnIntentRecord | null;
     getTurnByRequestId(botId: string, accountId: string, requestId: string): BotTurnIntentRecord | null;
     getActiveTurn(botId: string, accountId: string): BotTurnIntentRecord | null;
@@ -488,6 +509,7 @@ export declare class BotLedger {
         toolCallId: string;
         argsDigest: string;
         approved: boolean;
+        grantScope?: "once" | "turn";
         now?: number;
     }): BotConfirmationRow;
     retireConfirmationsForTurn(turnId: string, reason: "cancelled" | "revoked" | "expired", now?: number): BotConfirmationRow[];

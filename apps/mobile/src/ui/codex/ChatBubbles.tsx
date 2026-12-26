@@ -14,6 +14,9 @@ import { MarkdownBlock } from "./MarkdownBlock.tsx";
 import { ParagraphActions } from "./ParagraphActions.tsx";
 import { QuoteCards } from "./QuoteCards.tsx";
 import { decodeQuotes } from "../../chat/quote-cards.ts";
+import { extractInlineAttachmentMarkers } from "../../chat/private-attachments.ts";
+import { MessageAttachmentGroup, type MessageAttachmentItem } from "./MessageAttachments.tsx";
+import type { ThumbnailSourceReader } from "../../attachments/image-thumbnail-cache.ts";
 import { text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
@@ -104,10 +107,18 @@ function MentionText({ content, mentions, self }: { content: string; mentions: r
 }
 
 export function ChatBubbleRow({ role, content, time, truncated, avatar, name, runEdges = SOLO, linksEnabled = true, onCopyText, plain = false, lead,
-  tone, selfAvatar, mentions, onAvatarLongPress, avatarLongPressLabel, privateChat, onQuote }: {
+  tone, selfAvatar, mentions, onAvatarLongPress, avatarLongPressLabel, privateChat, onQuote, privateWidth, files,
+  attachments, attachmentThumbnailReader, onPressAttachment, canPreviewAttachment, onSelectionChange }: {
   role: "user" | "assistant";
   privateChat?: boolean;
-  onQuote?: ((value: string) => void) | undefined;
+  onQuote?: ((value: string, start?: number) => void) | undefined;
+  privateWidth?: "87%" | "82%" | undefined;
+  files?: ReactNode;
+  attachments?: readonly MessageAttachmentItem[] | undefined;
+  attachmentThumbnailReader?: ThumbnailSourceReader | undefined;
+  onPressAttachment?: ((item: MessageAttachmentItem) => void) | undefined;
+  canPreviewAttachment?: ((attachmentId: string) => boolean) | undefined;
+  onSelectionChange?: ((open: boolean) => void) | undefined;
   onAvatarLongPress?: (() => void) | undefined;
   avatarLongPressLabel?: string | undefined;
   tone?: "bot" | "member";
@@ -155,26 +166,54 @@ export function ChatBubbleRow({ role, content, time, truncated, avatar, name, ru
     </PeerBubbleFrame>;
   }
   const sent = privateChat ? decodeQuotes(content) : undefined;
-  const bubble = <View style={{ backgroundColor: colors.bubbleSelf, borderRadius: RADIUS,
+  const parsedAttachments = privateChat && sent ? extractInlineAttachmentMarkers(sent.text) : undefined;
+  const cleanUserText = parsedAttachments ? parsedAttachments.cleanText : sent?.text ?? content;
+  const resolvedAttachments: readonly MessageAttachmentItem[] = attachments?.length
+    ? attachments
+    : !files
+      ? parsedAttachments?.inlineAttachments.map(att => ({
+        key: att.attachmentId,
+        kind: att.isImage ? "image" : "file",
+        name: att.fileName,
+        attachmentId: att.attachmentId,
+        mimeType: att.mimeType,
+        bytes: att.bytes,
+        canPreview: att.isImage && Boolean(onPressAttachment && (canPreviewAttachment ? canPreviewAttachment(att.attachmentId) : Boolean(attachmentThumbnailReader))),
+      })) ?? []
+      : [];
+  const hasBodyText = sent ? cleanUserText.length > 0 : hasText;
+  const showTextBubble = Boolean(lead || sent?.quotes.length || hasBodyText || truncated || files);
+  const bubble = showTextBubble ? <View style={{ backgroundColor: colors.bubbleSelf, borderRadius: RADIUS,
     ...(sent?.quotes.length && { alignSelf: "stretch" as const }),
     borderTopRightRadius: runEdges.first ? TAIL_RADIUS : RADIUS,
     paddingHorizontal: metrics.space.md + 2, paddingVertical: metrics.space.sm + 2, gap: metrics.space.xs }}>
     {lead ? <Text style={text(fonts.small, { color: colors.bubbleSelfInk, weight: "600", opacity: 0.72 })}>{lead}</Text> : null}
     {sent?.quotes.length ? <QuoteCards quotes={sent.quotes} /> : null}
-    {sent ? (sent.text ? <ParagraphActions plain text={sent.text} onCopy={onCopyText} onQuote={onQuote}>
-      <MentionText content={sent.text} mentions={mentions} self />
+    {files}
+    {sent ? (cleanUserText ? <ParagraphActions plain sourceOffsets={!!privateWidth} text={cleanUserText} onCopy={onCopyText} onQuote={onQuote}
+      onSelectionChange={onSelectionChange}>
+      <MentionText content={cleanUserText} mentions={mentions} self />
     </ParagraphActions> : null) : hasText ? <MentionText content={content} mentions={mentions} self /> : null}
     {truncated ? <Text style={text(fonts.tiny, { color: colors.bubbleSelfInk, opacity: 0.72 })}>内容过长 · 已截断</Text> : null}
-  </View>;
-  const column = <View style={{ alignSelf: "flex-end", alignItems: "flex-end", maxWidth: selfAvatar ? "100%" : "80%", flexShrink: 1,
-    ...(sent?.quotes.length && { width: "80%" as const }),
+  </View> : null;
+  const width = privateWidth ?? "80%";
+  const column = <View style={{ alignSelf: "flex-end", alignItems: "flex-end", maxWidth: selfAvatar ? "100%" : width, flexShrink: 1,
+    ...(sent?.quotes.length && { width }),
     gap: metrics.space.xs, marginTop: runEdges.first || selfAvatar ? 0 : -metrics.space.sm }}>
-    {toggle ? <Pressable onLongPress={toggle} delayLongPress={320} accessibilityHint={label}
+    {resolvedAttachments.length > 0 ? (
+      <MessageAttachmentGroup
+        items={resolvedAttachments}
+        align="end"
+        thumbnailReader={attachmentThumbnailReader}
+        onPressItem={onPressAttachment}
+      />
+    ) : null}
+    {bubble ? (toggle ? <Pressable onLongPress={toggle} delayLongPress={320} accessibilityHint={label}
       accessibilityActions={[{ name: "longpress", label }]}
       onAccessibilityAction={(event) => { if (event.nativeEvent.actionName === "longpress") toggle(); }}
       style={({ pressed }) => ({ maxWidth: "100%", opacity: pressed ? 0.82 : 1 })}>
       {bubble}
-    </Pressable> : bubble}
+    </Pressable> : bubble) : null}
     {meta}
   </View>;
   if (!selfAvatar) return column;

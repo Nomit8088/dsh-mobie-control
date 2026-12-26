@@ -1,3 +1,4 @@
+import { DispatchConfigService } from "./dispatch-config-service.ts";
 import { type BotTaskPendingHintView } from "@dsh-mobile/protocol";
 import type { TaskCall, TaskLookup } from "./task-command.ts";
 import type { TaskExportReader, TaskFileStore } from "./task-files.ts";
@@ -39,7 +40,11 @@ export interface BotWssServerOptions {
     readonly mcp?: BotMcpConnections;
     readonly mail?: BotMailConnections;
     readonly appConnections?: BotAppConnections;
+    readonly privateGitlab?: import("./private-gitlab.ts").PrivateGitlab;
+    readonly privateChat?: import("./config.ts").BotRuntimeConfig["privateChat"];
     readonly dshDispatch?: BotDshDispatch;
+    readonly dispatchConfig?: DispatchConfigService;
+    readonly accountDispatchConfigEnabled?: (accountId: string) => boolean;
     readonly coordPublisher?: () => import("./notifications.ts").BotNotificationPublisher | undefined;
     /** Node-config-only write switch (`dshTaskWritesEnabled(config)`). Default false. */
     readonly dshTaskWrites?: boolean;
@@ -116,6 +121,37 @@ export interface BotWssServerOptions {
         readonly confirmId: string;
         readonly at: number;
     }) => void;
+    readonly onGroupMessageCreated?: (event: {
+        readonly groupId: string;
+        readonly groupKind: "personal" | "shared";
+        readonly messageId: string;
+        readonly senderAccountId: string;
+        readonly mentionedAccountIds: readonly string[];
+        readonly at: number;
+        readonly onlineAccountIds: readonly string[];
+    }) => void;
+    readonly onGroupChainTerminal?: (event: {
+        readonly groupId: string;
+        readonly groupKind: "personal" | "shared";
+        readonly ownerAccountId: string;
+        readonly chainId: string;
+        readonly status: "completed" | "cancelled" | "partial" | "failed";
+        readonly at: number;
+        readonly onlineAccountIds: readonly string[];
+    }) => void;
+    readonly onGroupConfirmRequest?: (event: {
+        readonly groupId: string;
+        readonly ownerAccountId: string;
+        readonly confirmId: string;
+        readonly expiresAt: number;
+        readonly at: number;
+        readonly onlineAccountIds: readonly string[];
+    }) => void;
+    readonly onGroupConfirmClosed?: (event: {
+        readonly groupId: string;
+        readonly confirmId: string;
+        readonly at: number;
+    }) => void;
 }
 /**
  * `/bot/v1` WebSocket transport server (designed to sit behind a TLS reverse proxy
@@ -138,6 +174,7 @@ export declare class BotWssServer {
     hasActiveUserConnection(botId: string, accountId: string): boolean;
     get listening(): boolean;
     get hasActiveChat(): boolean;
+    getActiveGroupAccountIds(groupId: string): string[];
     getActiveTurnSnapshot(botId: string, accountId: string): BotActiveTurnSnapshot | null;
     listen(): Promise<{
         host: string;
@@ -154,6 +191,23 @@ export declare class BotWssServer {
     private handleNotionCallback;
     private handleUpgrade;
     private canSeeDshHost;
+    /** Broadcast CET-055 task state change strictly to sockets owning the same (node, account, bot). */
+    broadcastDispatchTaskChanged(intent: {
+        dispatchId: string;
+        attemptId: string;
+        revision: number;
+        topic: {
+            threadId: string;
+        };
+        owner: string;
+    }): void;
+    broadcastDispatchPreview(notice: {
+        ownerKey: string;
+        threadId: string;
+        originRef: string;
+        originRevision: number;
+        previewId: string;
+    }): void;
     private canSeeConfirmation;
     private sendFrame;
     private closeConnection;
@@ -207,6 +261,7 @@ export declare class BotWssServer {
      * spaces session whose live route to that topic still reaches the same space; others are unchanged.
      */
     private turnVisible;
+    private confirmationFor;
     /** Pending confirmations a session may see: same rules as turn replay. */
     private visibleConfirmations;
     private taskScope;

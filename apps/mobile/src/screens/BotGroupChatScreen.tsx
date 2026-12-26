@@ -15,7 +15,9 @@ import {
 import { AttachmentDock } from "../ui/codex/AttachmentDock.tsx";
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
 import {
-  activeMentionQuery, filterMentionCandidates, insertMention, insertMentionAt, mentionedBotIds, type MentionCandidate,
+  activeMentionQuery, duplicateMentionNames, filterMentionCandidates, insertMentionAtWithBindings,
+  insertMentionWithBindings, mentionResolutionError, resolveMentionTargets, shiftMentionBindings,
+  type MentionBinding, type MentionCandidate,
 } from "../chat/group-mentions.ts";
 import { senderRunEdges, type MessageRunEdges } from "../chat/message-runs.ts";
 import { BUBBLE_AVATAR_SIZE, BUBBLE_INDENT, ChatBubbleRow, PeerBubbleFrame } from "../ui/codex/ChatBubbles.tsx";
@@ -64,6 +66,7 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
   const showToast = useAppStore(state => state.showToast);
   const platformAccount = useAppStore(state => state.deps.platformAccount);
   const [draft, setDraft] = useState("");
+  const [mentionBindings, setMentionBindings] = useState<readonly MentionBinding[]>([]);
   const [attachmentSheet, setAttachmentSheet] = useState(false);
   const [cursor, setCursor] = useState(0);
   const [pendingSelection, setPendingSelection] = useState<{ start: number; end: number } | undefined>(undefined);
@@ -81,9 +84,13 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
   const input = useRef<ComponentRef<typeof TextInput>>(null);
   const online = active?.state === "online";
   const members = active?.summary?.members ?? active?.sharedView?.bots ?? NO_MEMBERS;
-  const available = members.filter(member => member.status === "active" && member.ready);
-  // Mentions live in the text as `@Name`; the Bot IDs are whatever tokens remain when sending.
-  const selected = mentionedBotIds(draft, available);
+  const available = useMemo(() => members.filter(member => member.status === "active" && member.ready), [members]);
+  const duplicateNames = useMemo(() => duplicateMentionNames(available), [available]);
+  // Selections from the candidate picker or avatar long-press carry stable `botId` bindings alongside `@Name`.
+  const mentionResolution = useMemo(() => resolveMentionTargets(draft, mentionBindings, available, members),
+    [draft, mentionBindings, available, members]);
+  const selected = mentionResolution.botIds;
+  const mentionIssueError = mentionResolutionError(mentionResolution);
   const mentionQuery = online && available.length ? activeMentionQuery(draft, cursor) : null;
   const mentionMatches = mentionQuery ? filterMentionCandidates(available, mentionQuery.query) : [];
   const mentionNames: readonly MentionCandidate[] = useMemo(() => members.map(({ botId, displayName }) => ({ botId, displayName })), [members]);
@@ -131,30 +138,40 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
     return `${message.senderKind}:${message.senderId}`;
   }), turn ? `bot:${turn.speakerBotId}` : undefined];
 
+  const composerState = useRef({ draft, cursor, bindings: mentionBindings });
+  composerState.current = { draft, cursor, bindings: mentionBindings };
   const updateDraft = (value: string) => {
     ++draftRevision.current;
+    const nextBindings = shiftMentionBindings(composerState.current.draft, value, composerState.current.bindings);
+    composerState.current = { ...composerState.current, draft: value, bindings: nextBindings };
     setDraft(value);
+    setMentionBindings(nextBindings);
+    setLocalError(null);
   };
   const pickMention = (bot: BotGroupBotView) => {
     if (!mentionQuery) return;
     ++draftRevision.current;
-    const next = insertMention(draft, mentionQuery, cursor, bot.displayName);
+    const next = insertMentionWithBindings(composerState.current.draft, composerState.current.bindings, mentionQuery, composerState.current.cursor, bot);
+    composerState.current = { draft: next.draft, cursor: next.cursor, bindings: next.bindings };
     setDraft(next.draft);
     setCursor(next.cursor);
+    setMentionBindings(next.bindings);
+    setLocalError(null);
     setPendingSelection({ start: next.cursor, end: next.cursor });
   };
   // Long-press a Bot avatar to @ it, like a messenger. Only Bots that can reply now are offered.
   // FlatList keeps rendered rows until extraData changes, so the handler reads the draft from a ref.
-  const composerState = useRef({ draft, cursor });
-  composerState.current = { draft, cursor };
   const mentionBot = (botId: string) => {
     const bot = online ? available.find(member => member.botId === botId) : undefined;
     if (!bot) return undefined;
     return () => {
       ++draftRevision.current;
-      const next = insertMentionAt(composerState.current.draft, composerState.current.cursor, bot.displayName);
+      const next = insertMentionAtWithBindings(composerState.current.draft, composerState.current.bindings, composerState.current.cursor, bot);
+      composerState.current = { draft: next.draft, cursor: next.cursor, bindings: next.bindings };
       setDraft(next.draft);
       setCursor(next.cursor);
+      setMentionBindings(next.bindings);
+      setLocalError(null);
       setPendingSelection({ start: next.cursor, end: next.cursor });
       input.current?.focus();
     };
@@ -175,6 +192,10 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
   };
   const send = async () => {
     if (!canSend || sending.current) return;
+    if (mentionIssueError) {
+      setLocalError(mentionIssueError);
+      return;
+    }
     sending.current = true;
     haptic("light");
     const revision = draftRevision.current;
@@ -184,8 +205,10 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
       if (await groupController.send(target, draft.trim(), selected, refs)) {
         files.consume(refs);
         if (revision === draftRevision.current) {
+          composerState.current = { draft: "", cursor: 0, bindings: [] };
           setDraft("");
           setCursor(0);
+          setMentionBindings([]);
         }
         scrollLatest();
       }
@@ -198,7 +221,7 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
   const terminal = active?.state === "unavailable";
   const status = terminal ? "无法访问" : online ? active.chain ? "正在回复" : "已连接"
     : active?.state === "offline" ? "连接中断" : "连接中…";
-  const error = active?.error ?? localError;
+  const error = active?.error ?? localError ?? mentionIssueError;
 
   return <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
     <TopBar>
@@ -225,7 +248,7 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
       </View> : null}
       <FlatList ref={timeline} data={messages} keyExtractor={item => item.messageId}
         keyboardShouldPersistTaps="handled" contentContainerStyle={styles.timeline}
-        extraData={`${online}:${available.map(bot => bot.botId).join(",")}:${selfName}:${selfAvatarKey}:${mentionNames.length}:${active?.anchorBot?.botId ?? ""}:${active?.memoryEnabled === true}:${active?.undoneMemoryEventIds?.length ?? 0}`}
+        extraData={`${online}:${available.map(bot => `${bot.botId}:${bot.displayName}`).join(",")}:${selfName}:${selfAvatarKey}:${mentionNames.length}:${active?.anchorBot?.botId ?? ""}:${active?.memoryEnabled === true}:${active?.undoneMemoryEventIds?.length ?? 0}`}
         maintainVisibleContentPosition={{ minIndexForVisible: 1 }}
         onScroll={event => {
           const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
@@ -296,11 +319,15 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
       {terminal ? null : <View style={[styles.composer, { backgroundColor: colors.bg, borderTopColor: colors.hairline }]}>
         {mentionMatches.length ? <View accessibilityLabel="选择要 @ 的 Bot" style={[styles.picker, { borderColor: colors.border, backgroundColor: colors.bgElevated }]}>
           <ScrollView keyboardShouldPersistTaps="always" style={{ maxHeight: 236 }}>
-            {mentionMatches.map(bot => <Pressable key={bot.botId} accessibilityRole="button" accessibilityLabel={`@ ${bot.displayName}`}
+            {mentionMatches.map(bot => <Pressable key={bot.botId} accessibilityRole="button"
+              accessibilityLabel={duplicateNames.has(bot.displayName) ? `@ ${bot.displayName}，尾号 ${bot.botId.slice(-4)}` : `@ ${bot.displayName}`}
               onPress={() => pickMention(bot)}
               style={({ pressed }) => [styles.mentionRow, { backgroundColor: pressed ? colors.bgPill : "transparent" }]}>
               <BotAvatar name={bot.displayName} avatar={bot.avatar} size={32} />
-              <Text numberOfLines={1} style={text(fonts.body, { color: colors.text, flex: 1 })}>{bot.displayName}</Text>
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text numberOfLines={1} style={text(fonts.body, { color: colors.text })}>{bot.displayName}</Text>
+                {duplicateNames.has(bot.displayName) ? <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.textTertiary })}>同名成员 · {bot.botId.slice(-4)}</Text> : null}
+              </View>
               {selected.includes(bot.botId) ? <Text style={text(fonts.tiny, { color: colors.textTertiary })}>已 @</Text> : null}
             </Pressable>)}
           </ScrollView>

@@ -201,7 +201,13 @@ test("scope denial wipes space and knowledge caches; later sends carry no target
   assert.deepEqual(spacesOf(h).memory.lists, {});
   assert.equal(spacesOf(h).selection, null);
   assert.deepEqual(knowledgeOf(h).spaces, {});
+  const { PRIVATE_CHAT_V2 } = await import("../src/chat/private-chat-variant.ts");
+  if (PRIVATE_CHAT_V2) {
+    assert.equal((await h.store.sendMessage("不得降级成普通消息")).code, "permission/denied");
+    assert.equal(sends(h).length, 0);
+  }
   state.denied = false;
+  if (PRIVATE_CHAT_V2) assert.equal((await h.store.spaces.list()).ok, true);
   await send(h, "继续");
   assert.equal(Object.hasOwn(sends(h)[0].args, "spaceTarget"), false);
 });

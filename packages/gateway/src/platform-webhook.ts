@@ -1,10 +1,11 @@
 import { randomBytes } from 'node:crypto';
 import type { SQLInputValue } from 'node:sqlite';
 import {
+  BOT_GROUP_PUSH_KINDS, BOT_WEBHOOK_KINDS,
   PLATFORM_CLOCK_TOLERANCE_MS, PUSH_AUTHORIZATION_LIFETIME_MS, PUSH_KINDS, PUSH_MAX_RECIPIENTS,
   WEBHOOK_MAX_PER_ACCOUNT, isWebhookId, parseWebhookSaveRequest, platformCanonicalJson,
-  type PushAccountRecipient, type PushKind, type PushPublishRequest, type WebhookChannel,
-  type WebhookDeleteResponse, type WebhookErrorCode, type WebhookListResponse,
+  type BotGroupPushKind, type BotWebhookKind, type PushAccountRecipient, type PushKind, type PushPublishRequest,
+  type WebhookChannel, type WebhookDeleteResponse, type WebhookErrorCode, type WebhookListResponse,
   type WebhookSaveRequest, type WebhookSaveResponse, type WebhookTestResponse, type WebhookView,
 } from '@dsh-mobile/protocol';
 import { PlatformHttpError, platformId, requirePlatform } from './platform-common.ts';
@@ -23,6 +24,7 @@ const CIRCUIT_BACKOFF_MS = [5 * 60_000, 15 * 60_000, 60 * 60_000] as const;
 const DELIVERY_LEDGERS = {
   dsh: { deliveries: 'platform_webhook_deliveries', events: 'platform_push_events', eventKey: 'host_id,event_id' },
   bot: { deliveries: 'platform_bot_webhook_deliveries', events: 'platform_bot_push_events', eventKey: 'node_id,event_id' },
+  botGroup: { deliveries: 'platform_bot_group_webhook_deliveries', events: 'platform_bot_group_push_events', eventKey: 'node_id,event_id' },
 } as const;
 
 type WebhookRow = {
@@ -46,6 +48,10 @@ type WebhookRow = {
   last_delivered_at: number | null;
   last_failed_at: number | null;
   last_error_code: WebhookErrorCode | null;
+  include_bots: number | null;
+  bot_kinds: string | null;
+  include_groups: number | null;
+  group_kinds: string | null;
 };
 
 type WebhookDeliveryRow = {
@@ -104,6 +110,10 @@ function toView(row: WebhookRow): WebhookView {
     enabled: row.enabled === 1,
     hostIds: parseJsonStringArray<string>(row.host_ids),
     kinds: parseJsonStringArray<PushKind>(row.kinds),
+    ...(row.include_bots !== null ? { includeBots: row.include_bots === 1 } : {}),
+    ...(row.bot_kinds !== null ? { botKinds: parseJsonStringArray<BotWebhookKind>(row.bot_kinds) } : {}),
+    ...(row.include_groups !== null ? { includeGroups: row.include_groups === 1 } : {}),
+    ...(row.group_kinds !== null ? { groupKinds: parseJsonStringArray<BotGroupPushKind>(row.group_kinds) } : {}),
     whenOfflineOnly: row.when_offline_only === 1,
     cooldownSeconds: row.cooldown_seconds,
     createdAt: row.created_at,
@@ -133,6 +143,7 @@ function circuitBackoffMs(consecutiveFailures: number): number {
 export interface PlatformWebhookOptions {
   enabled?: boolean;
   transport?: WebhookTransport;
+  hasOnlineAppStream?: (accountId: string) => boolean;
 }
 
 export function webhookPushEnabledFromEnv(env = process.env): boolean {
@@ -145,12 +156,14 @@ export class PlatformWebhook {
   private readonly transport: WebhookTransport;
   private readonly store: PlatformStore;
   private readonly control: PlatformControl;
+  private readonly hasOnlineAppStream?: (accountId: string) => boolean;
 
   constructor(store: PlatformStore, control: PlatformControl, options: PlatformWebhookOptions = {}) {
     this.store = store;
     this.control = control;
     this.enabled = options.enabled ?? true;
     this.transport = options.transport ?? createSecureWebhookTransport();
+    this.hasOnlineAppStream = options.hasOnlineAppStream;
   }
 
   private get<T>(sql: string, ...args: SQLInputValue[]): T | undefined {
@@ -201,6 +214,28 @@ export class PlatformWebhook {
       for (const id of input.hostIds) requirePlatform(allowedHostIds.has(id), 'permission/denied');
       const sortedHostIds = [...input.hostIds].sort();
       const sortedKinds = PUSH_KINDS.filter(kind => input.kinds.includes(kind));
+      const nextIncludeBots = (value: number | null) =>
+        input.includeBots === undefined ? value : (input.includeBots ? 1 : 0);
+      const nextBotKinds = (value: string | null) => {
+        if (input.botKinds !== undefined) {
+          return platformCanonicalJson(BOT_WEBHOOK_KINDS.filter(kind => input.botKinds!.includes(kind)));
+        }
+        if (input.includeBots === true && value === null) {
+          return platformCanonicalJson([...BOT_WEBHOOK_KINDS]);
+        }
+        return value;
+      };
+      const nextIncludeGroups = (value: number | null) =>
+        input.includeGroups === undefined ? value : (input.includeGroups ? 1 : 0);
+      const nextGroupKinds = (value: string | null) => {
+        if (input.groupKinds !== undefined) {
+          return platformCanonicalJson(BOT_GROUP_PUSH_KINDS.filter(kind => input.groupKinds!.includes(kind)));
+        }
+        if (input.includeGroups === true && value === null) {
+          return platformCanonicalJson([...BOT_GROUP_PUSH_KINDS]);
+        }
+        return value;
+      };
 
       if (input.webhookId === null) {
         requirePlatform(input.url !== null);
@@ -219,11 +254,13 @@ export class PlatformWebhook {
         this.run(
           `INSERT INTO platform_push_webhooks(
             webhook_id,account_id,name,channel,url,url_mask,secret,enabled,host_ids,kinds,
-            when_offline_only,cooldown_seconds,created_at,updated_at,enabled_at,consecutive_failures
-          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)`,
+            when_offline_only,cooldown_seconds,created_at,updated_at,enabled_at,consecutive_failures,
+            include_bots,bot_kinds,include_groups,group_kinds
+          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?)`,
           webhookId, accountId, input.name, input.channel, canonicalUrl, urlMask, secret,
           input.enabled ? 1 : 0, platformCanonicalJson(sortedHostIds), platformCanonicalJson(sortedKinds),
           input.whenOfflineOnly ? 1 : 0, input.cooldownSeconds, now, now, now,
+          nextIncludeBots(null), nextBotKinds(null), nextIncludeGroups(null), nextGroupKinds(null),
         );
         this.store.audit(now, 'webhook.create', accountId, webhookId,
           platformCanonicalJson({ channel: input.channel, enabled: input.enabled }));
@@ -244,16 +281,22 @@ export class PlatformWebhook {
 
       const endpointChanged = nextUrl !== existing.url || input.channel !== existing.channel || (existing.enabled === 0 && input.enabled);
       const nextEnabledAt = endpointChanged ? now : existing.enabled_at;
+      const includeBots = nextIncludeBots(existing.include_bots);
+      const botKinds = nextBotKinds(existing.bot_kinds);
+      const includeGroups = nextIncludeGroups(existing.include_groups);
+      const groupKinds = nextGroupKinds(existing.group_kinds);
 
       this.run(
         `UPDATE platform_push_webhooks SET
           name=?,channel=?,url=?,url_mask=?,secret=?,enabled=?,host_ids=?,kinds=?,
           when_offline_only=?,cooldown_seconds=?,updated_at=?,enabled_at=?,
-          consecutive_failures=0,circuit_open_until=NULL,last_error_code=NULL
+          consecutive_failures=0,circuit_open_until=NULL,last_error_code=NULL,
+          include_bots=?,bot_kinds=?,include_groups=?,group_kinds=?
          WHERE webhook_id=? AND account_id=?`,
         input.name, input.channel, nextUrl, nextUrlMask, nextSecret, input.enabled ? 1 : 0,
         platformCanonicalJson(sortedHostIds), platformCanonicalJson(sortedKinds),
         input.whenOfflineOnly ? 1 : 0, input.cooldownSeconds, now, nextEnabledAt,
+        includeBots, botKinds, includeGroups, groupKinds,
         existing.webhook_id, accountId,
       );
       if (!input.enabled || endpointChanged) {
@@ -397,7 +440,7 @@ export class PlatformWebhook {
         for (const hook of hooks) {
           if (hook.enabled_at > input.occurredAt + PLATFORM_CLOCK_TOLERANCE_MS) continue;
           if (!webhookMatchesHost(hook, hostId) || !webhookMatchesKind(hook, input.kind)) continue;
-          if (hook.when_offline_only === 1 && online) continue;
+          if (hook.when_offline_only === 1 && (online || this.hasOnlineAppStream?.(accountId) === true)) continue;
           if (hook.circuit_open_until !== null && hook.circuit_open_until > now) continue;
           const prior = existingByHook.get(hook.webhook_id);
           if (!prior) {
@@ -476,6 +519,10 @@ export class PlatformWebhook {
 
   private invalidateWebhookDeliveries(webhookId: string): void {
     this.run(`UPDATE platform_webhook_deliveries SET state='invalidated',claim_until=NULL,attempt_id=NULL
+      WHERE webhook_id=? AND state IN ('queued','sending')`, webhookId);
+    this.run(`UPDATE platform_bot_webhook_deliveries SET state='invalidated',claim_until=NULL,attempt_id=NULL
+      WHERE webhook_id=? AND state IN ('queued','sending')`, webhookId);
+    this.run(`UPDATE platform_bot_group_webhook_deliveries SET state='invalidated',claim_until=NULL,attempt_id=NULL
       WHERE webhook_id=? AND state IN ('queued','sending')`, webhookId);
   }
 

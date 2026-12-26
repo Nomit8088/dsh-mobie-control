@@ -82,7 +82,11 @@ export const WEBHOOK_SCHEMA = `
     circuit_open_until INTEGER,
     last_delivered_at INTEGER,
     last_failed_at INTEGER,
-    last_error_code TEXT
+    last_error_code TEXT,
+    include_bots INTEGER CHECK(include_bots IS NULL OR include_bots IN (0,1)),
+    bot_kinds TEXT,
+    include_groups INTEGER CHECK(include_groups IS NULL OR include_groups IN (0,1)),
+    group_kinds TEXT
   ) STRICT;
   CREATE INDEX platform_push_webhooks_account ON platform_push_webhooks(account_id);
   CREATE INDEX platform_push_webhooks_enabled ON platform_push_webhooks(enabled,account_id);
@@ -109,4 +113,36 @@ export const WEBHOOK_SCHEMA = `
   CREATE INDEX platform_webhook_due ON platform_webhook_deliveries(state,next_at);
   CREATE INDEX platform_webhook_claims ON platform_webhook_deliveries(state,claim_until);
   CREATE INDEX platform_webhook_by_hook ON platform_webhook_deliveries(webhook_id);
+`;
+/** Additive columns on platform_push_webhooks for Bot & group filtering (CET-20 Stage 4). */
+export const WEBHOOK_BOT_GROUP_COLUMNS = [
+    ['include_bots', 'INTEGER CHECK(include_bots IS NULL OR include_bots IN (0,1))'],
+    ['bot_kinds', 'TEXT'],
+    ['include_groups', 'INTEGER CHECK(include_groups IS NULL OR include_groups IN (0,1))'],
+    ['group_kinds', 'TEXT'],
+];
+/** Additive per-account lightweight event stream ledger (CET-20 D5/D6, zero content). */
+export const APP_EVENTS_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS platform_app_event_seq (
+    account_id TEXT PRIMARY KEY,
+    last_seq INTEGER NOT NULL CHECK(last_seq >= 0)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS platform_app_events (
+    account_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    event_id TEXT NOT NULL,
+    domain TEXT NOT NULL CHECK(domain IN ('dsh','bot','bot-group')),
+    kind TEXT NOT NULL,
+    urgent INTEGER NOT NULL CHECK(urgent IN (0,1)),
+    target_json TEXT NOT NULL,
+    occurred_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0,1)),
+    revoked_at INTEGER,
+    retain_until INTEGER NOT NULL,
+    PRIMARY KEY(account_id, seq),
+    UNIQUE(account_id, event_id)
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS platform_app_events_retain ON platform_app_events(account_id, retain_until);
+  CREATE INDEX IF NOT EXISTS platform_app_events_event_id ON platform_app_events(event_id, domain);
 `;

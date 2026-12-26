@@ -1,6 +1,7 @@
 type Fragment = { key: string; groupKey?: string; start?: number };
 export type ReadingCell = { row: Fragment; y: number; height: number };
 export type ReadingAnchor = { row: Fragment; top: number };
+export type ReadingPosition = { following: boolean; anchors: ReadingAnchor[]; hasNewBody: boolean };
 
 /** In an inverted list the screen top of a cell is measured from its far edge. */
 export function readingAnchor(cells: Iterable<ReadingCell>, offset: number, viewport: number): ReadingAnchor | undefined {
@@ -28,4 +29,18 @@ export function readingIndex(rows: readonly Fragment[], target: Fragment) {
     }
   });
   return result;
+}
+
+export function visibleAnchors(cells: Iterable<ReadingCell>, offset: number, viewport: number) {
+  const visible: ReadingAnchor[] = [];
+  for (const { row, y, height } of cells) {
+    const top = offset + viewport - y - height;
+    if (height > 0 && top < viewport && top + height > 0) visible.push({ row, top });
+  }
+  return visible.sort((a, b) => a.top - b.top);
+}
+
+export function cardOffset(cell: ReadingCell, viewport: number) {
+  const top = cell.height > viewport ? 12 : (viewport - cell.height) / 2;
+  return Math.max(0, cell.y + cell.height + top - viewport);
 }

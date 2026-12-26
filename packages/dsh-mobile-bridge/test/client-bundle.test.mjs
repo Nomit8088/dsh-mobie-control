@@ -54,7 +54,7 @@ function fakeReact() {
 }
 
 /** Execute client/index.js the way the shell does and hand back the exports. */
-function materialize() {
+function materialize(react = fakeReact()) {
   const registrations = [];
   let loaded;
   globalThis.window = {
@@ -71,7 +71,7 @@ function materialize() {
   const exported = loaded.factory((specifier) => {
     requested.push(specifier);
     assert.ok(PLATFORM_MODULES.has(specifier), `unexpected require("${specifier}") outside the platform table`);
-    if (specifier === "react") return fakeReact();
+    if (specifier === "react") return react;
     throw new Error(`mock has no module for ${specifier}`);
   });
   return { loaded, exported, requested, registrations };
@@ -253,6 +253,49 @@ test("a non-integer number draft is refused, not coerced", () => {
   const result = diff(FIELDS, { port: 3780 }, { port: "abc" });
   assert.equal(result.invalid, true);
   assert.deepEqual(result.ops, []);
+});
+
+test("bundle page presents independent dispatch defaults and saves both explicit overrides", async () => {
+  const react = fakeReact();
+  let state;
+  react.useState = initial => [state ??= initial, change => { state = change(state); }];
+  const { exported } = materialize(react);
+  const snapshot = { status: 'ready', value: {}, revision: 3, writable: true };
+  const { ctx, slotRegistrations } = fakeCtx({ language: 'zh', snapshot });
+  const form = ctx.configForms.get('mobile-bridge');
+  let saved;
+  form.mutate = async (ops, revision) => { saved = { ops, revision }; return true; };
+  ctx.configForms.get = () => form;
+  exported.apply(ctx);
+  function controls() {
+    const page = slotRegistrations[0].component({ view: 'page' });
+    const nodes = [];
+    function visit(node) {
+      if (!node?.children) return;
+      nodes.push(node);
+      node.children.flat().forEach(visit);
+    }
+    visit(page);
+    const checkbox = label => nodes.find(n => n.props?.['aria-label'] === label).props;
+    return { enabled: checkbox('派发前核对模型与思考强度'), mandatory: checkbox('强制使用新版派发'),
+      save: nodes.find(n => n.type === 'button' && n.children.includes('保存')).props };
+  }
+  assert.equal(controls().enabled.checked, true);
+  assert.equal(controls().mandatory.checked, false);
+  controls().enabled.onChange({ target: { checked: false } });
+  controls().mandatory.onChange({ target: { checked: true } });
+  controls().save.onClick();
+  await Promise.resolve();
+  assert.deepEqual(saved, { ops: [
+    { op: 'set', path: ['dispatchConfigEnabled'], value: false },
+    { op: 'set', path: ['dispatchConfigMandatory'], value: true },
+  ], revision: 3 });
+  state = undefined;
+  snapshot.value = { dispatchConfigEnabled: false, dispatchConfigMandatory: true };
+  snapshot.writable = false;
+  assert.equal(controls().enabled.checked, false);
+  assert.equal(controls().mandatory.checked, true);
+  assert.ok(controls().enabled.disabled && controls().mandatory.disabled && controls().save.disabled);
 });
 
 test("settings page renders configuration without legacy local bindings or QR pairing links", () => {

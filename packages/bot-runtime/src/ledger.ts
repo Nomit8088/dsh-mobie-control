@@ -5,7 +5,10 @@ import { BotSpaceLabels } from "./space-service.ts";
 import { BotSpaceTransferStore } from "./space-transfer.ts";
 import { TaskService, type TaskScope } from "./task-service.ts";
 import { PersonalQueue } from "./personal-queue.ts";
+import { DispatchConfigLedger } from "./dispatch-config-ledger.ts";
 import { CoordLedger } from "./coord-ledger.ts";
+import { PrivateLedger } from "./private-ledger.ts";
+import { ReplyActionLedger } from "./reply-action-ledger.ts";
 import { PersonalOpen } from "./personal-open.ts";
 import { TaskFileStore, type TaskFileStoreOptions } from "./task-files.ts";
 import { TaskCommands } from "./task-command.ts";
@@ -417,6 +420,7 @@ function sanitizeAuditField(value: string | null | undefined, maxLen: number): s
 export class BotLedger {
   readonly #db: DatabaseSync;
   readonly personal: PersonalQueue;
+  readonly dispatchConfig: DispatchConfigLedger;
   readonly coord: CoordLedger;
   readonly personalOpen: PersonalOpen;
   readonly google: BotGoogleStore;
@@ -502,26 +506,65 @@ export class BotLedger {
       input.binding.treeId, input.binding.grantEpoch, input.binding.policyRevision, input.binding.bindingRevision);
   }
 
-  recordDshDispatchAttempt(input: Omit<BotDshDispatchAttemptRecord, "taskId" | "attemptId" | "bindingRevision" | "createdAt"> & { createdAt?: number }): BotDshDispatchAttemptRecord {
+  recordDshDispatchAttemptInTx(
+    input: Omit<BotDshDispatchAttemptRecord, "taskId" | "attemptId" | "bindingRevision" | "createdAt"> & {
+      attemptId?: string;
+      taskId?: string;
+      createdAt?: number;
+    },
+  ): BotDshDispatchAttemptRecord {
     const createdAt = input.createdAt ?? Date.now();
-    const attemptId = `att_${randomBytes(16).toString("hex")}`;
+    const attemptId = input.attemptId ?? `att_${randomBytes(16).toString("hex")}`;
+    if (input.attemptId) {
+      const prior = this.#db.prepare(`SELECT attempt_id,task_id,request_id,account_id,node_id,bot_id,space_id,thread_id,host_id,workspace_id,session_id,grant_epoch,switch_revision,binding_revision,created_at
+        FROM bot_dsh_dispatch_attempts WHERE attempt_id=?`).get(input.attemptId) as Record<string, unknown> | undefined;
+      if (prior) {
+        if (String(prior.account_id) !== input.accountId || String(prior.node_id) !== input.nodeId
+          || String(prior.bot_id) !== input.botId || String(prior.session_id) !== input.sessionId
+          || String(prior.request_id) !== input.requestId || String(prior.host_id) !== input.hostId) {
+          throw new BotError("private/conflict");
+        }
+        return {
+          taskId: String(prior.task_id),
+          attemptId: String(prior.attempt_id),
+          requestId: String(prior.request_id),
+          accountId: String(prior.account_id),
+          nodeId: String(prior.node_id),
+          botId: String(prior.bot_id),
+          spaceId: String(prior.space_id),
+          threadId: String(prior.thread_id),
+          hostId: String(prior.host_id),
+          workspaceId: String(prior.workspace_id),
+          sessionId: String(prior.session_id),
+          grantEpoch: Number(prior.grant_epoch),
+          switchRevision: Number(prior.switch_revision),
+          bindingRevision: Number(prior.binding_revision),
+          createdAt: Number(prior.created_at),
+        };
+      }
+    }
+    const existing = this.#db.prepare(`SELECT task_id, MAX(binding_revision) AS max_rev FROM bot_dsh_dispatch_attempts
+      WHERE account_id=? AND node_id=? AND bot_id=? AND space_id=? AND thread_id=? AND host_id=? AND session_id=?
+      GROUP BY task_id ORDER BY MAX(created_at) DESC LIMIT 1`).get(
+      input.accountId, input.nodeId, input.botId, input.spaceId, input.threadId, input.hostId, input.sessionId,
+    ) as { task_id: string; max_rev: number } | undefined;
+    const taskId = input.taskId ?? existing?.task_id ?? `task_${randomBytes(16).toString("hex")}`;
+    const bindingRevision = (existing?.max_rev ?? 0) + 1;
+    this.#db.prepare(`INSERT INTO bot_dsh_dispatch_attempts(
+      attempt_id,task_id,request_id,account_id,node_id,bot_id,space_id,thread_id,host_id,workspace_id,session_id,grant_epoch,switch_revision,binding_revision,created_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+      attemptId, taskId, input.requestId, input.accountId, input.nodeId, input.botId, input.spaceId, input.threadId,
+      input.hostId, input.workspaceId, input.sessionId, input.grantEpoch, input.switchRevision, bindingRevision, createdAt,
+    );
+    return { ...input, taskId, attemptId, bindingRevision, createdAt };
+  }
+
+  recordDshDispatchAttempt(input: Omit<BotDshDispatchAttemptRecord, "taskId" | "attemptId" | "bindingRevision" | "createdAt"> & { createdAt?: number }): BotDshDispatchAttemptRecord {
     this.#db.exec("BEGIN IMMEDIATE");
     try {
-      const existing = this.#db.prepare(`SELECT task_id, MAX(binding_revision) AS max_rev FROM bot_dsh_dispatch_attempts
-        WHERE account_id=? AND node_id=? AND bot_id=? AND space_id=? AND thread_id=? AND host_id=? AND session_id=?
-        GROUP BY task_id ORDER BY MAX(created_at) DESC LIMIT 1`).get(
-        input.accountId, input.nodeId, input.botId, input.spaceId, input.threadId, input.hostId, input.sessionId,
-      ) as { task_id: string; max_rev: number } | undefined;
-      const taskId = existing?.task_id ?? `task_${randomBytes(16).toString("hex")}`;
-      const bindingRevision = (existing?.max_rev ?? 0) + 1;
-      this.#db.prepare(`INSERT INTO bot_dsh_dispatch_attempts(
-        attempt_id,task_id,request_id,account_id,node_id,bot_id,space_id,thread_id,host_id,workspace_id,session_id,grant_epoch,switch_revision,binding_revision,created_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
-        attemptId, taskId, input.requestId, input.accountId, input.nodeId, input.botId, input.spaceId, input.threadId,
-        input.hostId, input.workspaceId, input.sessionId, input.grantEpoch, input.switchRevision, bindingRevision, createdAt,
-      );
+      const record = this.recordDshDispatchAttemptInTx(input);
       this.#db.exec("COMMIT");
-      return { ...input, taskId, attemptId, bindingRevision, createdAt };
+      return record;
     } catch (error) {
       this.#db.exec("ROLLBACK");
       throw error;
@@ -593,6 +636,8 @@ export class BotLedger {
     });
   }
   readonly skills: BotSkillStore;
+  readonly privateRecords: PrivateLedger;
+  readonly replyActions: ReplyActionLedger;
   #spaces?: BotSpaceStore;
   #spaceMemory?: BotSpaceMemory;
   #spaceTransfers?: BotSpaceTransferStore;
@@ -643,7 +688,9 @@ export class BotLedger {
     this.#db.exec("PRAGMA journal_mode = WAL;");
     this.#db.exec("PRAGMA foreign_keys = ON;");
     this.coord = new CoordLedger(this.#db);
-    this.personal = new PersonalQueue(this.#db);
+    this.personal = new PersonalQueue(this.#db, this.#taskNow);
+    this.dispatchConfig = new DispatchConfigLedger(this.#db, fn => this.runTransaction(fn));
+    this.coord.hasDispatchOccupancy = planItemId => this.dispatchConfig.isOccupiedForPlan(planItemId);
     this.personalOpen = new PersonalOpen(this.#db);
     this.google = new BotGoogleStore(this.#db);
     this.cli = new BotCliStore(this.#db);
@@ -652,7 +699,21 @@ export class BotLedger {
     this.appConnections = new BotAppConnectionStore(this.#db);
     this.groups = new BotGroupStore(this.#db);
     this.memories = new BotMemoryStore(this.#db);
-    this.threads = new BotThreadStore(this.#db, (botId, accountId, threadId) => this.coord.purge(botId, accountId, threadId));
+    this.threads = new BotThreadStore(this.#db, (botId, accountId, threadId) => {
+      this.coord.purge(botId, accountId, threadId);
+      this.replyActions.purge(botId, accountId, threadId);
+      this.privateRecords.purge(botId, accountId, threadId);
+      this.dispatchConfig.purge(botId, accountId, undefined, threadId);
+    }, (bot, account) => {
+      const hidden = this.#db.prepare('SELECT threadId FROM coord_erasing WHERE botId=? AND accountId=?').all(bot, account)
+        .map(row => String(row.threadId));
+      if (hidden.length && this.#db.prepare("SELECT 1 FROM sqlite_master WHERE name='space_contexts'").get()) {
+        for (const row of this.#db.prepare(`SELECT context_id FROM space_contexts c JOIN coord_erasing e
+          ON e.botId=c.bot_id AND e.accountId=c.account_id AND e.threadId=c.display_thread_id
+          WHERE c.bot_id=? AND c.account_id=?`).all(bot, account)) hidden.push(String(row.context_id));
+      }
+      return hidden;
+    });
     this.skills = new BotSkillStore(this.#db);
     this.#db.exec(`
       CREATE TABLE IF NOT EXISTS task_inputs (source_key TEXT PRIMARY KEY, digest TEXT NOT NULL) STRICT;
@@ -735,6 +796,17 @@ export class BotLedger {
       );
 
       CREATE INDEX IF NOT EXISTS idx_turn_evidence_message ON turn_evidence (message_id);
+
+      CREATE TABLE IF NOT EXISTS failed_turn_messages (
+        turn_id TEXT PRIMARY KEY REFERENCES turn_intents(turn_id) ON DELETE CASCADE,
+        message_id TEXT NOT NULL,
+        text TEXT NOT NULL,
+        error_code TEXT NOT NULL,
+        error_message TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_failed_turn_messages_message ON failed_turn_messages (message_id);
 
       CREATE TABLE IF NOT EXISTS user_model_prefs (
         bot_id TEXT NOT NULL,
@@ -948,6 +1020,8 @@ export class BotLedger {
     }
 
     // Ensure singleton row exists
+    this.privateRecords = new PrivateLedger(this.#db, fn => this.runTransaction(fn));
+    this.replyActions = new ReplyActionLedger(this.#db, fn => this.runTransaction(fn));
     this.#db
       .prepare(`
         INSERT OR IGNORE INTO node_trust_state (id, last_trusted_now, updated_at)
@@ -1036,7 +1110,7 @@ export class BotLedger {
           instructions = CASE WHEN excluded.deleted = 1 THEN '' ELSE personal_bot_definitions.instructions END
       `).run(botId, platformId, nodeId, ownerAccountId, operationId, revision,
         change.type === "upsert" ? change.displayName : "", change.type === "upsert" ? change.avatar : null, deleted ? 1 : 0);
-      if (deleted) this.groups.removeDeletedBotMemberships(nodeId, botId);
+      if (deleted) this.groups.removeDeletedBotMemberships(nodeId, botId, undefined, current?.displayName);
       return this.getPersonalBotDefinition(botId);
     });
   }
@@ -1371,6 +1445,11 @@ export class BotLedger {
       `);
       for (const grant of payload.grants) {
         seenKeys.add(`${grant.botId}\0${grant.accountId}`);
+        const prev = this.getGrantStatus(grant.botId, grant.accountId);
+        if (prev && (grant.status !== "enabled" || grant.grantEpoch !== prev.grantEpoch)) {
+          this.privateRecords.purge(grant.botId, grant.accountId, undefined, now);
+          this.replyActions.purge(grant.botId, grant.accountId);
+        }
         upsertGrant.run(grant.botId, grant.accountId, grant.status, grant.grantEpoch, now);
       }
 
@@ -1380,11 +1459,23 @@ export class BotLedger {
         .all() as Array<{ bot_id: string; account_id: string; status: BotGrantStatus; grant_epoch: number }>;
       for (const row of existingGrants) {
         if (!seenKeys.has(`${row.bot_id}\0${row.account_id}`) && row.status !== "revoked") {
+          this.privateRecords.purge(row.bot_id, row.account_id, undefined, now);
+          this.replyActions.purge(row.bot_id, row.account_id);
           upsertGrant.run(row.bot_id, row.account_id, "revoked", row.grant_epoch + 1, now);
         }
       }
 
-      this.groups.removeUnavailableBotMemberships(payload.nodeId, payload.bots.filter(bot => bot.status === "enabled").map(bot => bot.botId), now);
+      const knownNames = new Map<string, string>();
+      const personalRows = this.#db
+        .prepare("SELECT bot_id, display_name FROM personal_bot_definitions WHERE node_id = ? AND trim(display_name) <> ''")
+        .all(payload.nodeId) as Array<{ bot_id: string; display_name: string }>;
+      for (const row of personalRows) knownNames.set(row.bot_id, row.display_name);
+      this.groups.removeUnavailableBotMemberships(
+        payload.nodeId,
+        payload.bots.filter(bot => bot.status === "enabled").map(bot => bot.botId),
+        now,
+        knownNames,
+      );
       if (payload.sharedGroups !== undefined) this.groups.applySharedGroups(payload.nodeId, payload.sharedGroups, now);
 
       // Synchronize login revocations carried in snapshot and prune expired entries
@@ -1612,7 +1703,7 @@ export class BotLedger {
       SELECT account_id, day_key, tokens FROM account_token_reservations WHERE turn_id = ?
     `).get(turnId) as { account_id: string; day_key: string; tokens: number } | undefined;
     if (!reservation) {
-      this.writeTurnSettlement(turnId, status, details, now);
+      this.runTransaction(() => this.writeTurnSettlement(turnId, status, details, now));
       return;
     }
     this.runTransaction(() => {
@@ -1646,6 +1737,7 @@ export class BotLedger {
     details: { usage?: BotTurnUsage; errorCode?: string; errorMessage?: string },
     now: number,
   ): void {
+    this.privateRecords.finish(turnId, status, now);
     this.#db
       .prepare(`
         UPDATE turn_intents
@@ -1673,7 +1765,19 @@ export class BotLedger {
    */
   reconcileCrashedTurns(now = Date.now()): { unknownTurnIds: string[]; incompleteTurnIds: string[] } {
     return this.runTransaction(() => {
+      // A ledger alone cannot establish whether Mastra removed a topic. Only orphaned
+      // coordination entries without a thread or a deletion intent can be retired here.
+      for (const { botId, accountId, threadId, mode } of this.coord.pendingErasures()) {
+        if (mode || this.threads.getThread(botId, accountId, threadId)) continue;
+        this.privateRecords.purge(botId, accountId, threadId, now);
+        this.replyActions.purge(botId, accountId, threadId);
+        this.coord.purge(botId, accountId, threadId);
+        this.dispatchConfig.purge(botId, accountId, undefined, threadId);
+      }
       this.coord.sweep(now, true);
+      this.dispatchConfig.recoverInTx(now);
+      this.privateRecords.recover(now);
+      this.replyActions.recover();
       this.#db.prepare(`UPDATE confirmations SET status='expired',settled_at=? WHERE status='pending'
         AND turn_id IN (SELECT turn_id FROM turn_intents WHERE status IN ('intent','dispatched'))`).run(now);
       const dispatched = this.#db
@@ -1750,6 +1854,69 @@ export class BotLedger {
       });
     }
     return evidence;
+  }
+
+  recordFailedTurnMessage(input: {
+    readonly turnId: string;
+    readonly messageId: string;
+    readonly text: string;
+    readonly errorCode: string;
+    readonly errorMessage: string;
+    readonly createdAt: number;
+  }): void {
+    const boundedText = input.text.slice(0, 64_000);
+    if (!boundedText.trim()) return;
+    this.#db.prepare(`
+      INSERT INTO failed_turn_messages (turn_id, message_id, text, error_code, error_message, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(turn_id) DO UPDATE SET
+        message_id = excluded.message_id,
+        text = excluded.text,
+        error_code = excluded.error_code,
+        error_message = excluded.error_message,
+        created_at = excluded.created_at
+    `).run(
+      input.turnId,
+      input.messageId,
+      boundedText,
+      input.errorCode.slice(0, 64),
+      input.errorMessage.slice(0, 300),
+      input.createdAt,
+    );
+  }
+
+  readFailedTurnMessages(botId: string, accountId: string, threadId: string, limit = 200): BotHistoryItem[] {
+    const boundedLimit = Math.min(Math.max(1, limit), 200);
+    const rows = this.#db.prepare(`
+      SELECT f.message_id, f.text, f.error_code, f.error_message, f.created_at
+      FROM failed_turn_messages f
+      JOIN turn_intents t ON t.turn_id = f.turn_id
+      WHERE t.bot_id = ? AND t.account_id = ? AND t.thread_id = ?
+      ORDER BY f.created_at DESC, f.message_id DESC
+      LIMIT ?
+    `).all(botId, accountId, threadId, boundedLimit) as Array<{
+      message_id: string;
+      text: string;
+      error_code: string;
+      error_message: string;
+      created_at: number;
+    }>;
+    return rows.reverse().map(row => ({
+      messageId: row.message_id,
+      role: "user" as const,
+      text: row.text,
+      createdAt: row.created_at,
+      turnError: { code: row.error_code, message: row.error_message },
+    }));
+  }
+
+  clearFailedTurnMessages(botId: string, accountId: string, threadId: string): void {
+    this.#db.prepare(`
+      DELETE FROM failed_turn_messages
+      WHERE turn_id IN (
+        SELECT turn_id FROM turn_intents WHERE bot_id = ? AND account_id = ? AND thread_id = ?
+      )
+    `).run(botId, accountId, threadId);
   }
 
   getTurnById(turnId: string): BotTurnIntentRecord | null {
@@ -2118,6 +2285,11 @@ export class BotLedger {
   }
 
   private writeGrantStatus(botId: string, accountId: string, status: BotGrantStatus, grantEpoch: number, now: number): void {
+    const prev = this.getGrantStatus(botId, accountId);
+    if (prev && (status !== "enabled" || grantEpoch !== prev.grantEpoch)) {
+      this.privateRecords.purge(botId, accountId, undefined, now);
+      this.replyActions.purge(botId, accountId);
+    }
     this.#db
       .prepare(`
         INSERT INTO bot_grants (bot_id, account_id, status, grant_epoch, updated_at)
@@ -2132,8 +2304,9 @@ export class BotLedger {
   }
 
   private removeUserGroupMemberships(botId: string, accountId: string, now: number): void {
-    const nodeId = this.getPersonalBotDefinition(botId)?.nodeId ?? this.getSignedPolicy()?.payload.nodeId;
-    this.groups.removeBotMemberships(botId, accountId, now, nodeId);
+    const personal = this.getPersonalBotDefinition(botId);
+    const nodeId = personal?.nodeId ?? this.getSignedPolicy()?.payload.nodeId;
+    this.groups.removeBotMemberships(botId, accountId, now, nodeId, personal?.displayName);
   }
 
   getGrantStatus(botId: string, accountId: string): { status: BotGrantStatus; grantEpoch: number } | null {
@@ -2704,6 +2877,7 @@ export class BotLedger {
     toolCallId: string;
     argsDigest: string;
     approved: boolean;
+    grantScope?: "once" | "turn";
     now?: number;
   }): BotConfirmationRow {
     const now = input.now ?? Date.now();
@@ -2738,6 +2912,7 @@ export class BotLedger {
           this.#db
             .prepare("UPDATE confirmations SET status = 'expired', settled_at = ? WHERE confirm_id = ?")
             .run(now, input.confirmId);
+          this.privateRecords.liveDecision(input.confirmId, "expired", now);
           return { ok: false, code: "confirm/expired" };
         }
 
@@ -2745,6 +2920,7 @@ export class BotLedger {
         this.#db
           .prepare("UPDATE confirmations SET status = ?, settled_at = ? WHERE confirm_id = ? AND status = 'pending'")
           .run(nextStatus, now, input.confirmId);
+        this.privateRecords.liveDecision(input.confirmId, nextStatus, now, input.grantScope);
 
         return { ok: true, row: { ...existing, status: nextStatus, settledAt: now } };
       },
@@ -2769,6 +2945,7 @@ export class BotLedger {
         this.#db
           .prepare("UPDATE confirmations SET status = ?, settled_at = ? WHERE turn_id = ? AND status = 'pending'")
           .run(reason, now, turnId);
+        for (const row of rows) this.privateRecords.liveDecision(row.confirm_id, reason, now);
       }
       return rows.map(r => ({ ...this.mapConfirmationRow(r), status: reason, settledAt: now }));
     });
@@ -2792,6 +2969,7 @@ export class BotLedger {
             WHERE bot_id = ? AND account_id = ? AND status = 'pending'
           `)
           .run(reason, now, botId, accountId);
+        for (const row of rows) this.privateRecords.liveDecision(row.confirm_id, reason, now);
       }
       return rows.map(r => ({ ...this.mapConfirmationRow(r), status: reason, settledAt: now }));
     });
@@ -2806,6 +2984,7 @@ export class BotLedger {
         this.#db
           .prepare("UPDATE confirmations SET status = 'expired', settled_at = ? WHERE status = 'pending' AND expires_at <= ?")
           .run(now, now);
+        for (const row of rows) this.privateRecords.liveDecision(row.confirm_id, "expired", now);
       }
       return rows.map(r => ({ ...this.mapConfirmationRow(r), status: "expired", settledAt: now }));
     });
@@ -2987,6 +3166,8 @@ export class BotLedger {
     this.runTransaction(() => {
       this.personal.purge(botId, accountId);
       this.coord.purge(botId, accountId);
+      this.privateRecords.purge(botId, accountId);
+      this.dispatchConfig.purge(botId, accountId);
       this.personalOpen.purge(botId, accountId);
       this.removeUserGroupMemberships(botId, accountId, now);
       this.#db.prepare("DELETE FROM user_model_prefs WHERE bot_id = ? AND account_id = ?").run(botId, accountId);
@@ -3020,6 +3201,8 @@ export class BotLedger {
   purgeAccountRecords(accountId: string, now = Date.now()): void {
     this.personal.purge(null, accountId);
     this.coord.purge(null, accountId);
+    this.privateRecords.purge(null, accountId);
+    this.dispatchConfig.purge(null, accountId);
     this.personalOpen.purge(null, accountId);
     void this.#taskFiles?.purgeAccount(accountId).catch(() => {});
     this.memories.purgeAccountMemories(accountId);

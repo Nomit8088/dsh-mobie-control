@@ -20,6 +20,18 @@
 | 隔离测试节点已验证 | [演练程序](../../deploy/bot-runtime/upgrade-drill.mjs)在 WSL Ubuntu 22.04、Docker 29.3.1、Compose 5.1.0 和本地 Registry 3 上使用测试密钥和独立网络，实际完成固定摘要升级和受控首启失败回滚。核对两端在线证据、三库完整性、恢复日志和测试文件。测试镜像使用本地 Linux Node 26 及工作区构建产物，测试版本仅用于隔离镜像。 |
 | 目标环境待验 | 按[宿主机代理手册](../../deploy/bot-runtime/README.md#宿主机升级代理)核实私有 GHCR 权限、实际离线公钥分发、首次本地构建迁移、systemd 服务账号权限、生产形全量镜像和业务负载。断联锁定与人工结案已做隔离接口回归，未在生产触发。 |
 
+## 新版私聊的默认配置
+
+2026-12-24 起，新版私聊、人工审批、回复快捷操作和派发前配置在 App「设置 → Bot 私聊」及节点默认开启，可按账号名单、本机设置或显式 `false` 关闭；开关见[兼容指南](compatibility.md#新版私聊的升级与回退)。以下验证条目记录当时的基线与默认值。
+
+## 私聊快捷操作
+
+2026-12-23 在 `5b570d6` 加 CET-060 工作区增量上，从仓库根运行 `node --test packages/mobile-protocol/test/{bot-private,bot,reply-actions-protocol}.test.mjs`，35 项通过，0 跳过。覆盖旧节点仅回显能力、私聊上下文与[动作协议边界](../../packages/mobile-protocol/test/reply-actions-protocol.test.mjs)，包括异域参数、未知动作、过期集合、调用与查证返回值。App 与节点[默认关闭](compatibility.md#私聊快捷操作的升级与回退)。
+
+同一工作区运行 `node --test apps/mobile/test/reply-action-ui.test.mjs`，默认环境通过 2 项，跳过需要 React 渲染器的 2 项。用 `NODE_PATH` 指向含匹配 React 和 `react-test-renderer` 19.3.0 的 `node_modules`，补齐字体缩放测试替身后复测，[4 项均通过](../../apps/mobile/test/reply-action-ui.test.mjs)。覆盖换题与动作合计最多三项、窄屏大字换行、复制引用顺序、失效后移除交互及减少动效。签名回环中双击只调用一次，草稿保留，输入框未重挂载。原生控件由测试替身提供。
+
+真机仍需携带草稿、引用和附件走[议题查询、简报或计划、保存预览](../app/usage.md#回复下的快捷操作)，核对拒绝零写入、重复点按和双端竞争、切题重连及阅读位置。浅深色、窄屏、大字号、TalkBack、减少动效、输入法焦点和 Release 性能待实测。真实 GitLab 令牌范围、议题权限变更、评论写入与回执待授权环境验收。Notion 追加与快捷派发未开放。
+
 ## 长期任务话题
 
 基于 `f99cda1` 的工作区运行 `node --test packages/{mobile-protocol,bot-runtime}/test/p5-*.test.mjs apps/mobile/test/p5-*.test.mjs`。[签名回环](../../apps/mobile/test/p5-loop.test.mjs)使用两个本机连接、真实节点和模拟电脑，覆盖原卡、中心、追问、撤权和归档恢复。[账本测试](../../packages/bot-runtime/test/p5-ledger.test.mjs)用隔离 SQLite 和合成整体终态验证预演与并发写入。设置 `CETUS_P5_BASE` 指向带依赖和原构建产物的独立旧版根目录可复测有数据升级与回退。
@@ -27,6 +39,10 @@
 现有宿主没有通用整体完成证据，真实任务缺证据时保留活跃状态。接入可验证的原请求、运行及交付证据后再测生产适配器。真实多设备、系统推送、真机读屏和长列表滚动仍待验证。详见[开关和回退](compatibility.md#任务话题升级与回退)。
 
 ## App 聊天阅读
+
+2026-12-22 在 `6388b40` 加 CET-054、CET-056 第三轮修订增量上，`node --test` 专项从第二轮 285 项增至 301 项，全部通过。新增 16 项覆盖清题和删题期间的通知巡检，核对回滚后原审批仍可处理、成功后同号撤销及失权或过期后不恢复。保留[清理中断与恢复](../../packages/bot-runtime/test/private-reconciliation.test.mjs)、[真实连接器模拟拨号](../../packages/bot-runtime/test/private-late-receipt.test.mjs)、[原连接撤销](../../packages/bot-runtime/test/private-notice-revoke.test.mjs)和审批执行状态合并。Android 原生模块离线 `testDebugUnitTest` 通过 6 项，含 [5 项审批点击测试](../../apps/mobile/modules/dsh-mobile-native/android/src/test/java/dev/dshmobile/nativemod/ApprovalTapInboxTest.kt)。[步骤交互](../../apps/mobile/test/private-step-review.test.mjs)中电脑与目标选择器共六次阶段更新，历史回复和用户行没有重绘。Android 控件使用替身，仍需真机核实系统回收进程后的点击、通知栏撤销、实际双机竞争、输入与读屏焦点。真实 GitLab 权限和可见性变化待验。新版默认关闭。
+
+2026-12-22 在 `1af8523` 加工作树增量上验证 CET-054、CET-056 的[新版私聊](../app/development.md#新版私聊开关)。默认关闭。`pnpm typecheck:app`、`pnpm test:app`、`pnpm test:gateway` 和开启新版后的 `pnpm --filter @dsh-mobile/mobile export:android` 通过。签名回环覆盖待查、逐卡审批、撤权和通知重放。GitLab 评论只用隔离夹具，未写外部实例。`node apps/mobile/test/fixtures/bot-reply-pressure.mjs --real` 的历史、纯文本、代码和表格各跑 60 秒、1,800 次更新。它只计 Node 生成阅读计划的用时。原型与模拟布局不能验证原生表现，仍需真机测帧耗时、内存、选区、键盘、语音、读屏、系统通知及前后台恢复。未构建、签名或安装新 APK。
 
 2026-12-19 在 `6137ea2` 加工作树增量上验证[聊天阅读与引用](../app/development.md#聊天阅读与引用)。App 类型检查、自动化测试、Android JS 导出及 Chromium 离线预览通过。真实会话样本目录为空，对应回放跳过。Android 真机仍需核对双指缩放、选区柄与系统菜单、长块边缘拖动、倒序列表在流式增长时的阅读位置。未构建或安装 APK。
 
@@ -87,6 +103,8 @@
 
 私聊修复回归覆盖缩进围栏分片、同文终帧和重读历史的一致性，以及审批关闭后的旧事件重放。在 `24889f1` 加工作树增量上，运行 `node --test apps/mobile/test/bot-reply-{stream,table,identity}.test.mjs`，通过组件夹具检查显示、复制与分享参数，通过本地 WebSocket 检查卡片和实际重连订阅。未执行真实审批。
 
+CET-18 核查与修复已覆盖多步工具调用回合 `extractMessageText` 优先读取 `parts` 全段正文（修复仅取 `content` 导致历史丢失前段）以及 `bot/turn/subscribe` 回放与实时扇出的顺序竞态（修复中间增量因先收到高序号帧而被丢弃），并补充 [Bot Runtime 回归](../../packages/bot-runtime/test/stream-history-consistency-cet18.test.mjs)与 [App 流式一致性回归](../../apps/mobile/test/bot-stream-consistency-cet18.test.mjs)。审批恢复回合在 Mastra 存储中按 `responseBoundary` 拆分为两条助手记录，拼接正文与流式/终帧一致；真机 Markdown 重排、首泡扩宽及录屏对照仍待 Android 真机验收。
+
 Android [Bot 私聊回复与阅读定位](../app/development.md#私聊回复与阅读定位)在开发态默认开启，正式构建保留旧视图。2026-12-19 在 `24889f1` 加工作树增量上验证了[分片与终帧](../../apps/mobile/test/bot-reply-stream.test.mjs)、[测量与展开](../../apps/mobile/test/bot-reply-table.test.mjs)、[身份和重放](../../apps/mobile/test/bot-reply-identity.test.mjs)、[阅读锚点](../../apps/mobile/test/bot-reading.test.mjs)、[组件回退](../../apps/mobile/test/bot-reply-group.test.mjs)和 App 类型。隔离副本执行 `pnpm --filter @dsh-mobile/mobile export:android` 生成 Android Hermes 包。四种 Node 合成压力场景各跑十轮虚拟时钟及一轮 60 秒实时输入。表格字宽和滚动位置由夹具模拟。APK、真机尺寸和手势、TalkBack、系统分享与剪贴板、真实授权环境及 Release 新旧路径帧间隔、绘制延迟、内存和锚点误差仍待验证。
 
 当前 App 开发版的工作台悬浮菜单、Bot 快捷入口和全屏设置已完成组件测试、类型检查和 Android JS 导出。实际设备上的滚动位置、拖拽与下拉刷新互斥、系统返回、深浅色、大字号和 TalkBack 仍待验收。
@@ -119,17 +137,17 @@ P4～P8 已合入，见[当前进度](../开发设计/Cetus多端智能调度与
 | P7 空间与记忆隔离 | [空间路由](../bot/architecture.md#p7-空间路由与记忆隔离)已接入传输层、App（空间选择、记忆管理、知识库、转移确认）与 Gateway [空间策略](../gateway/operations.md#空间资源策略)，节点开关默认关闭。跨端演示 `tools/bridge-probe/p67-spaces-e2e.test.mjs` 覆盖 E08–E10 合成场景：两空间互不命中、伪造目标被拒、撤权中止在途回合、旧端降级与设备切换。同账号同 Bot 的两空间夹具覆盖话题主空间、临时上下文、历史 FTS 与短词、摘要、模型请求、自动提取、定时任务、存量分类与回退、跨空间转移预览及单次确认，未归类记忆不注入；构建节点后运行 `node --test packages/bot-runtime/test/p7-*.test.mjs`。未部署，M2 待现场验收。 |
 | 研发环境 | [个人管理台](platform.md#个人研发环境)、Bridge 只读观测与 Bot 授权摘要已在[隔离夹具](implementation-facts.md#环境检测验证边界)验证。未部署，个人库拔盘联验、安装版、Windows 实机与双机仍待验收。 |
 | 环境初始化（P8） | [协议](protocol.md#环境初始化)、本人管理台计划与审批、Bridge 只读预览已在[隔离夹具](implementation-facts.md#环境初始化验证边界)验证。执行器、恢复与回退只以假工具在临时目录运行，生产接线只预览、不执行。未部署，真实试验主机、Windows 实机、真实 git/uv/poetry 未验证；P5 `TaskResourceClaims` 占用只有同一临时账本的合成适配测试，生产接线未验证。 |
-| Skill 审核与签名分发 | [共享契约](protocol.md#审核与签名分发)和 [Gateway 授权](platform.md#skill-元数据)已用临时 HTTPS、独立库、合成目录、两台虚构主机及节点验证上传、审核、配置、发布、逐目标签名、分块下载、撤权和回报对账。未部署，未接管真实目录或验证宿主隔离。P1-E 已接入端侧：Bridge 默认关闭，在独占实例的独立受控目录安装并经 DSH 动态提供者发现，Bot 节点按配置空间做声明式投影，管理台展示差异与实装，App 两入口共享开关。以临时 HTTPS 联调两台虚构主机与节点，DSH 注册表为夹具。未验证在用 DSH、Windows 文件占用与 Junction、真机和部署。P1-F 已实现编辑区监听与扫描上传、同基线冲突三方确认、个人副本与上游跟踪、回退、本机卸载、全局下架和恢复，管理台与 App 提供对应入口。以临时 HTTPS 联调两台虚构主机与节点，并加载 P1-E 消费端验证混用。macOS 实际文件监听已测，Windows 与 Linux 监听差异、在用 DSH 热加载和真机未验证。P1-G 补齐验收证据：[隔离验收](../../tools/bridge-probe/p1g-acceptance.test.mjs)覆盖 P1-E、P1-F 的 Bridge、Bot 与 App 构建混用，离线补齐，安装失败与回退的区分，账号、成员、端点、授权代次和节点授权的撤销，原入口恢复，状态丢失后的补装，以及 v23 → v22 回退演练。[E01 安装版演练](../../tools/bridge-probe/e01-installed-drill.mjs)在 Mac 外置盘的独立目录中加载已安装 DSH `0.2.2-rc.4` 的 `SkillRegistry`，第二台主机为模拟端，Gateway 为临时库，未接入在用 profile 和 Gateway。实测发现：DSH 用户根中的同名条目会覆盖受管条目。Windows 真机、在用 Gateway 部署、多进程忙闲和 Android 响应头仍未验证。P1-H [个人技能库模式](protocol.md#个人技能库模式)已实现，Gateway 与 Bridge 默认关闭：用户根即受管目录，接管前备份，自动发布到本人所有电脑，冲突不覆盖，单目录删除待确认，批量缺失或拔盘暂停，离线和 403 不删本地文件；同步工具写操作须经 DSH 审批；Gateway 支持修改种类，Bot 只读显示「Bot 发起、电脑执行」的缺项。功能在临时目录、临时 SQLite、HTTPS 和 Chromium 中验证。2026-12-12 已部署到在用 Gateway 并开启库模式（`9658c16`，schema 23），尚未接入真实用户根、在用 profile、Windows 和真机。 |
+| Skill 审核与签名分发 | [共享契约](protocol.md#审核与签名分发)和 [Gateway 授权](platform.md#skill-元数据)已用临时 HTTPS、独立库、合成目录、两台虚构主机及节点验证上传、审核、配置、发布、逐目标签名、分块下载、撤权和回报对账。未部署，未接管真实目录或验证宿主隔离。P1-E 已接入端侧：Bridge 默认关闭，在独占实例的独立受控目录安装并经 DSH 动态提供者发现，Bot 节点按配置空间做声明式投影，管理台展示差异与实装，App 两入口共享开关。以临时 HTTPS 联调两台虚构主机与节点，DSH 注册表为夹具。未验证在用 DSH、Windows 文件占用与 Junction、真机和部署。P1-F 已实现编辑区监听与扫描上传、同基线冲突三方确认、个人副本与上游跟踪、回退、本机卸载、全局下架和恢复，管理台与 App 提供对应入口。以临时 HTTPS 联调两台虚构主机与节点，并加载 P1-E 消费端验证混用。macOS 实际文件监听已测，Windows 与 Linux 监听差异、在用 DSH 热加载和真机未验证。P1-G 补齐验收证据：[隔离验收](../../tools/bridge-probe/p1g-acceptance.test.mjs)覆盖 P1-E、P1-F 的 Bridge、Bot 与 App 构建混用，离线补齐，安装失败与回退的区分，账号、成员、端点、授权代次和节点授权的撤销，原入口恢复，状态丢失后的补装，以及 v23 → v22 回退演练。[E01 安装版演练](../../tools/bridge-probe/e01-installed-drill.mjs)在 Mac 外置盘的独立目录中加载已安装 DSH `0.2.2-rc.4` 的 `SkillRegistry`，第二台主机为模拟端，Gateway 为临时库，未接入在用 profile 和 Gateway。实测发现：DSH 用户根中的同名条目会覆盖受管条目。Windows 真机、在用 Gateway 部署、多进程忙闲和 Android 响应头仍未验证。P1-H [个人技能库模式](protocol.md#个人技能库模式)已实现，Gateway 与 Bridge 默认关闭：用户根即受管目录，接管前备份，自动发布到本人所有电脑，冲突不覆盖，单目录删除待确认，批量缺失或拔盘暂停，离线和 403 不删本地文件；同步工具写操作须经 DSH 审批；Gateway 支持修改种类，Bot 只读显示「Bot 发起、电脑执行」的缺项。功能在临时目录、临时 SQLite、HTTPS 和 Chromium 中验证。2026-12-12 已部署到在用 Gateway 并开启库模式（`9658c16`，schema 23），尚未接入真实用户根、在用 profile、Windows 和真机。CET-058 / CET-059 增强已合入本地工作区：新增脱敏 `library/health` 心跳与 `hostsHealth`（加性表，不升 `user_version`）、DSH Web / Gateway 管理台 / App 分层只读健康面板、逐 slug 同步回显、`retry`、子集接管与排除、显式外部导入、树摘要 `preview-stale` 拦截、即时 `resolve(gateway)` 落地、缺候选 `upload-conflict` 引导与无基线两两 `diff`，均已在隔离测试中验证，未部署或实机验收。 |
 | NAS 共享目录 | Gateway 核对账号、当前手机与指定读取实例的权限，Bridge 从本地只读挂载提供目录和流式分片文件读取，App 使用当前连接浏览并支持流式写入本地缓存后导出。[平台协议](platform.md#nas-共享目录) |
 | 托管实例与 `mobile/v3` | App 登录后优先经 `POST /api/v1/business-connect` 单次持钥请求获取绑定、短期租约与在线状态（遇旧版 Gateway 自动降级为并发 `/business-bindings` + `/business-leases`）并接入 `/mobile/v3`（已完全移除废弃的 `mobile/v2` 链路）。生产固定 owner 验证宿主 provider、物理历史域、认领和当前 checkpoint；共享及模式转换受完整协调门控约束。[平台协议](platform.md) |
 | Android 交互反馈 | 工作台待处理折叠和排序、聊天进度与摘要、转轮标记、面板拖动和文件预览转场已接入。已验证 Android JS 导出、原生模块调试单测与 ARM64 Debug 构建。键盘跟随、预测返回、触感、读屏与流畅度待真机验收。[界面规范](../app/ui-style.md) · [设备回归](../app/development.md#验证范围) |
 | Android 首页与会话窗口 | 曾连接电脑的有效登录可直接进入首页，连接恢复与前台探活异步/事件驱动执行。首页按工作区层级树查看在线及本机加密缓存会话、待处理事项和会话搜索，并提供跨电脑「全局收件箱」前台按需聚合待审批/待回答卡片与运行中会话一键直达。离线缓存会话支持向本机加密离线待发队列写入、编辑和删除消息，恢复实时连接后在输入区上方以确认条显式人工确认发送（严禁自动重放）。会话时间线提供富 Markdown、行内折叠工具、命令结果、实时思考、「记录转轮」与悬浮定位钮，顶栏使用带状态环的助手头像，输入区提供模型、思考强度、权限预设、拍照、相册、文件、`@` 引用、`/` 命令与技能，以及排队和介入。组件统一定型为 `ui/codex` 风格。[App 使用](../app/usage.md#实例会话与文件托管首页) |
-| [工作台会话协作](../app/usage.md#任务进度和会话活动) | 已接入加权任务进度、分层报告图与子报告、讨论及控制请求、会话详情中的 Agent Team、独立子代理会话和任务输出页。新接口限独占实例所有者。真实 DSH 与 Android 联调待验收，重点核对旧端降级、权限撤销、暂停生效、团队模式读回、子代理唤醒、回执丢失及窄屏图表。 |
+| [工作台会话协作](../app/usage.md#任务进度和会话活动) | 已接入加权任务进度、分层报告图与子报告、讨论及控制请求、会话详情中的 Agent Team（含错误分类与回读对账，CET-14）、新建会话草稿三态 Team 首发前预设（CET-15）、独立子代理会话和任务输出页。新接口限独占实例所有者，不改 `session/create` 线协议。隔离单测已覆盖错误细分、协商交集、应用回读顺序与失败重试不重发；真实 DSH 与 Android 联调待验收，重点核对旧端降级、权限撤销、暂停生效、团队模式读回与报错码、新建会话 Team 首发、子代理唤醒、回执丢失及窄屏图表。 |
 | Bot 任务进度事实来源 | 当前工作台 `session/timeline/get` 和独立 `session/timeline/summary` 可读 DSH Timeline 树、层级、状态、`done`、权重、讨论和报告。`bot/v1/coord-view` 只表示 Runtime 协调账本，当前没有通过 Bridge 暴露 Timeline revision、宿主 ETA、`timeline_pull`、watch 或事件游标。summary handler 已 fail-closed 要求 Timeline capability、lease/policy scope digest、workspace owner 和可信 projection verifier。缺少真实 verifier 时保持拒绝，整体保持 `review-required`。详见[时间线进度规范](timeline-progress.md)。 |
 | Android 会话面板、压缩与回合 diff | 外观支持独立开关，关闭时入口移至右上角会话详情。顶部卡片显示时间线或原计划与待办，以及会话活动。`/compact` 使用独立长操作时限，回合文件变更使用 `workspace/changes` 和原生快照；协商 `workspace/git-diff` / `workspace/tree` 后在会话详情开放工作区累计 Git Diff（复用 `TurnDiffModal` 高亮、横屏与行引用）及只读文件树与代码预览（复用 `DeliverablePreviewModal`）。具备宿主能力时支持从已验证回合结束事件分叉。[App 使用](../app/usage.md#实例会话与文件托管首页) |
 | Android 手机横屏 | 支持隐藏顶部状态栏、电脑侧栏收起、紧凑聊天和右侧详情、Bots 顶部置顶区，以及设置首页的响应式入口布局。目标设备上的正反横屏、刘海和系统导航样式、软键盘与横屏可读高度待验。[手机横屏](../app/usage.md#手机横屏) |
 | Android 设置、账号与电脑管理 | 首页侧栏提供账号、NAS 文件、本机助手、电脑管理和设置。支持 App 内改显示名称与改密并安全退役会话；电脑别名与图标偏好保存在本机；设置涵盖通知与后台、手机能力与授权、外观与显示（会话头像可选与 Bot 共用的13 款 Q 版预设或相册图片，支持自定义名称）、关于与更新。[App 使用](../app/usage.md#侧栏账号与电脑管理) |
-| 通知 | 已接入逐台后台连接、在线提醒、系统权限和通道状态、本机试发与可选 FCM 推送。后台服务汇总当前连接数；独立推送及冷启动行为依赖部署中的 FCM/GCM 项目与手机系统后台策略。[安全模型](security.md#通知与后台操作边界) |
+| 通知 | 已接入逐台后台连接、纯 Bot / 无 GMS 免 Tailscale 轻量后台保活（`mode = "events"`）、统一轻量事件流（`app-events/v1`）、前台顶部横幅、隐私两档（2A）、本地未读红/灰点（4A）、全局免打扰与静默时段（4-DND-A）、对象静音（含协作群 `@我` 穿透）、三轨前缀隔离（DSH/Bot/群聊）、本机试发、可选 FCM 与零正文外部 Webhook（含 Bot 独立筛选与群聊）。后台服务汇总当前连接与事件流状态；真机验收状态见下文。[安全模型](security.md#通知与后台操作边界) |
 | 交付物和聊天导出 | 会话交付物可离线渲染 Markdown、HTML、代码、图片、表格和 PDF；Office 依赖可选宿主转换，本地脚本、样式和图片依赖可选 `file/resource`；大文件原样下载流式写入本地临时文件后经系统 SAF 导出。对话可先预览 Markdown 再保存。[App 使用](../app/usage.md) |
 | 独立 Bot 运行时与双形态 App（V1 代码基线） | Gateway 双轨控制面（v12 起，统一签名信任 v15，账号级 Bot 权限/模型池/UTC 用量治理 v16）、Bot 对象由统一 keyset 的 `bot` 域 leaf 钥签名，零正文 Bot 推送；`packages/bot-runtime` 独立运行时（`/bot/v1` 双向 Ed25519、`ledger.sqlite`、Mastra `1.86.0`、Magpie `/v1/models` 自动发现、`core + search + browser + schedules + connectors` 账号级策略执行、沙箱 FS 与双库备份）；Android App 两层准入门控（纯 Bot 用户免 Tailscale 入网）、原生 `PublicWssTransport`、双形态首页（顶部 Bots + 按权显隐工作台）、独立 `BotChatScreen`、11 元组 Keystore 隔离加密缓存与 `bpe_/bpd_/bps_` 推送识别。[Bot 架构](../bot/architecture.md) · [App 使用](../app/usage.md#bots-与独立-bot-会话) |
 | Android Bot 与群聊气泡 | 空正文的 Bot 记录只显示可用的附属卡片，历史和流式 Markdown 按可用消息列宽测量。已通过本地 Yoga 布局验证、App 类型检查、自动化测试和 Android JS 导出。原故障会话的真机滚动与渲染待验。[App 开发](../app/development.md#平台登录手机接入与托管连接) |
@@ -152,6 +170,20 @@ P4～P8 已合入，见[当前进度](../开发设计/Cetus多端智能调度与
 | 账号头像、群聊称呼与正文 `@` | Gateway schema 20 保存账号头像，只对本人和同一有效协作群成员可读。Bot Runtime 经 `bot/v1/group-sender-name` 在个人群用显示名称代替「群主」。App 提供头像编辑、带王冠的真人头像、成员浅蓝气泡和正文内 `@` 候选。当前是本地自动化验证基线（Gateway、Runtime、App 单测与 JS 导出），未做生产迁移、签名 APK 和真机验收。[账号头像](platform.md#账号头像) · [App 使用](../app/usage.md#bot-群聊) |
 | 本地助手、手机控制、诊断 | 本地助手接入模型、设备文件和视觉控制，按资源授权，屏幕敏感内容在出站前遮罩。托管 App 未接线远端 DSH 或远端 Bot 手机控制。白名单诊断包由系统选择器保存。[手机控制](../app/device-control.md) |
 | APK 更新与版本管理 | 托管 App 从平台 Gateway 获取当前发布，核对签名清单和 APK 字节，再交 Android 检查覆盖安装。Gateway 管理台提供版本库存、制品发布、撤回和原操作核验。可选 Bearer 密钥支持自动创建或复用 App 草稿并暂存 APK。[APK 协议](protocol.md#apk-更新分发) · [发布规范](../releases.md) |
+
+## 多端消息通知与实时送达（CET-19 / CET-20）
+
+Stage 1–4 代码与自动化门禁均已接入工作区（基于 `1af8523` 叠加 Stage 4）：涵盖 Bot 通知 `checkScheduleAccess` 修复与 `online` 透传、前台横幅与统一 6 类直达导航/5 级降级、隐私两档（2A）/全局 DND 与静默时段（4-DND-A）/本地未读红灰点（4A）、三轨前缀隔离（`pe_/pd_/ps_`、`bpe_/bpd_/bps_`、`bge_/bgd_/bgs_`）与 605s 原子去重、群聊推送（个人群与协作群扇出/撤权围栏）、统一轻量事件流（`app-events/v1`，含游标补拉与紧急聚合提醒）、`CetusBackgroundService` 免 Tailscale 轻量保活（`mode = "events"`/`"both"`）与事件流后台本机脱敏通知（`showEventNotification`），以及外部 Webhook 扩展（Bot 独立筛选与个人/协作群零正文 6 通道投递）。
+
+**待人工执行**：签名 Release APK 构建、对应 Gateway / Bot Runtime 部署，以及下表有 GMS 与无 GMS（国产 Android）手机的五场景真机验收（未完成前保留方案稿，不标记真机签收）。
+
+| 编号 | 运行环境场景 | 有 GMS（配置 FCM）预期 | 无 GMS（国产 Android）预期 | 必验防重复与安全项 |
+| --- | --- | --- | --- | --- |
+| **A1** | **App 前台（非当前会话/已离页）** | 统一事件流实时弹顶部横幅；状态栏不双弹；点击直达目标（6 类全覆盖）并清未读 | 与有 GMS 一致 | 同页同话题抑制；跨话题弹窗；隐私两档切换即时生效；协作群非 `@我` Bot 发言不打扰 |
+| **A2** | **App 后台 / 锁屏（进程存活）** | 开保活：事件流实时弹本机通知；未开保活：FCM data-only 唤醒弹通知 | 开统一保活（免 Tailscale）：事件流实时弹本机通知；未开保活：外部 Webhook 送达 | 锁屏严格零正文零来源名；解锁后按 2A 偏好显示来源；事件流与 FCM 同 `eventId` 零双弹 |
+| **A3** | **锁屏断网 → 恢复联网** | 联网自动重连并按游标补拉 | 同左 | 历史普通消息静默加未读、绝不逐条补弹；多条未过期紧急审批/确认合并弹 1 条聚合提醒 |
+| **A4** | **冷启动（进程被杀后）** | FCM 唤醒原生弹脱敏通知（不拉起 RN），点击冷启动 → 核权 → resolve → 直达目标 | 进程强杀后不依赖厂商 SDK，由外部 Webhook 提醒；用户手动打开后自动游标补拉未读 | 冷启动丢弃旧进程 `bootId` 遗留动作；登出/切号/撤权后迟到通知静默丢弃 |
+| **A5** | **免打扰与降级边界** | 全局 DND / 静默时段 / 单对象静音生效；紧急审批穿透可控 | 同左 | 已结算待办点击仍进原会话+Toast；离线进本机只读缓存（协作群提示节点离线）；撤权停首页提示 |
 
 ## Phase 4a 验收状态
 

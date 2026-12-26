@@ -44,6 +44,20 @@ test("Chrome confirmation shows the intended target and omits raw fields", () =>
   assert.doesNotMatch(JSON.stringify(view), /secret/);
 });
 
+test("legacy Chrome cards require an identifiable field and the exact selection before allowing approval", () => {
+  const view = argsPreview => formatBotConfirmation({ toolName: "bot_computer_browser_confirm", argsPreview });
+  const target = { action: "select", host: "example.org", label: "权限", ref: "e2" };
+  const normal = view({ ...target, option: "admin" });
+  assert.ok(normal.rows.some(row => row.label === "目标" && row.value === "权限"));
+  assert.ok(normal.rows.some(row => row.label === "选项" && row.value === "admin"));
+  assert.ok(!normal.approvalDisabled);
+  for (const patch of [{ textLength: 5 }, { action: "fill", textLength: 12 }, { action: "type" },
+    { action: "click", label: "确认…" }, { action: "click", label: "Pay TOKEN=[REDACTED]" },
+    { action: "click", ref: undefined }, { option: "admin", label: "select" }]) {
+    assert.equal(view({ ...target, ...patch }).approvalDisabled, true, JSON.stringify(patch));
+  }
+});
+
 // Execute the actual offline script and inject the RN commands, including an out-of-order JPEG decode.
 function viewer(browserReady) {
   const html = buildBotComputerViewerHtml({ width: 1280, height: 800, initialControlMode: "idle" });

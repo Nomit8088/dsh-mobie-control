@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import type { BotConfirmDecision, BotConfirmGrantScope, BotPendingConfirmation } from "@dsh-mobile/protocol";
 import { MAX_REJECTION_REASON_CHARS } from "../../chat/approval-risk.ts";
+import { BOT_REJECTION_LIMIT } from "../../chat/private-approval.ts";
 import { formatBotConfirmation, formatRemainingTtl, getBotConfirmationActions } from "./bot-ui-helpers.ts";
 import { CardIconTile } from "./FileTypeBadge.tsx";
 import { AlertCircleIcon } from "./icons.tsx";
@@ -18,6 +19,7 @@ const BOT_REJECTION_PRESETS = [
 
 export interface BotConfirmationCardProps {
   confirmation: BotPendingConfirmation;
+  privateChat?: boolean;
   routeChanged?: boolean;
   focusPulse?: number;
   answerable: boolean;
@@ -36,6 +38,7 @@ export interface BotConfirmationCardProps {
  */
 export function BotConfirmationCard({
   confirmation,
+  privateChat = false,
   routeChanged,
   focusPulse = 0,
   answerable,
@@ -64,6 +67,8 @@ export function BotConfirmationCard({
 
   const view = useMemo(() => formatBotConfirmation(confirmation), [confirmation]);
   const actions = useMemo(() => getBotConfirmationActions(confirmation), [confirmation]);
+  const limit = privateChat ? BOT_REJECTION_LIMIT : MAX_REJECTION_REASON_CHARS;
+  const allowTurnGrant = actions.allowTurnGrant && (!privateChat || confirmation.toolName === "bot_computer_exec");
   const ttl = formatRemainingTtl(confirmation.expiresAt, now);
   const canAct = answerable && !ttl.expired && !busy;
 
@@ -116,7 +121,7 @@ export function BotConfirmationCard({
         </View>
       ) : null}
 
-      {view.rawJson ? (
+      {!privateChat && view.rawJson ? (
         <View style={{ gap: metrics.space.xs }}>
           <Pressable
             accessibilityRole="button"
@@ -170,7 +175,7 @@ export function BotConfirmationCard({
                     const scope = confirmScope;
                     setConfirmScope(null);
                     onRespond(
-                      scope === "turn" && actions.allowTurnGrant
+                      scope === "turn" && allowTurnGrant
                         ? { approved: true, grantScope: "turn" }
                         : { approved: true },
                     );
@@ -190,7 +195,7 @@ export function BotConfirmationCard({
                     setConfirmScope("once");
                   }}
                 />
-                {actions.allowTurnGrant && actions.turnGrantLabel ? (
+                {allowTurnGrant && actions.turnGrantLabel ? (
                   <ActionButton
                     label={actions.turnGrantLabel}
                     disabled={!canAct}
@@ -211,7 +216,7 @@ export function BotConfirmationCard({
                     onRespond({ approved: false });
                   }}
                 />
-                {!rejecting && !actions.allowTurnGrant ? (
+                {!rejecting && !allowTurnGrant ? (
                   <ActionButton
                     label="说明原因"
                     disabled={!canAct}
@@ -249,7 +254,7 @@ export function BotConfirmationCard({
                 onChangeText={setRejectReason}
                 editable={!busy}
                 multiline
-                maxLength={MAX_REJECTION_REASON_CHARS}
+                maxLength={limit}
                 style={text(fonts.small, {
                   color: colors.text,
                   backgroundColor: colors.bg,
@@ -268,9 +273,10 @@ export function BotConfirmationCard({
                   label="拒绝并发送"
                   size="sm"
                   variant="danger"
-                  disabled={!canAct || !rejectReason.trim()}
+                  disabled={!canAct || !rejectReason.trim() || rejectReason.length > limit}
                   onPress={() => {
                     const reason = rejectReason.trim();
+                    if (!reason || reason.length > limit) return;
                     setRejecting(false);
                     onRespond({ approved: false, reason });
                   }}

@@ -1,14 +1,15 @@
 import { timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type RequestListener, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer, type ServerOptions as HttpsOptions } from 'node:https';
-import { PLATFORM_BUSINESS_CONNECT_PATH } from '@dsh-mobile/protocol';
+import { APP_EVENT_STREAM_PATH, CONTROL_STREAM_PATH, PLATFORM_BUSINESS_CONNECT_PATH } from '@dsh-mobile/protocol';
 import { PlatformReleaseCatalog, PlatformReleaseError } from './platform-release.ts';
 import { releaseIdIsValid, requireRelease } from './platform-release-contract.ts';
 import { MAX_ARTIFACT_BYTES } from './updates.ts';
 import { PlatformOverlay } from './platform-overlay.ts';
 import type { OverlayCloud } from './platform-overlay-cloud.ts';
 import { PlatformApi } from './platform-api.ts';
-import { installControlStream } from './platform-control-stream.ts';
+import { PlatformAppEvents } from './platform-app-events.ts';
+import { createControlStreamHandler } from './platform-control-stream.ts';
 import { PlatformBots } from './platform-bots.ts';
 import { PlatformBotPush } from './platform-bot-push.ts';
 import { PlatformPush } from './platform-push.ts';
@@ -30,7 +31,18 @@ import { SigningUnavailableError } from './trust-authority.ts';
 /** Planner cadence; each run is idempotent and cheap. */
 export const TRUST_PLANNER_INTERVAL_MS = 10 * 60_000;
 
-export function platformServices(store: PlatformStore, fixture?: PlatformControlTestCapability, signing?: PlatformSigning) {
+export interface PlatformLifecycleHooks {
+  onLoginRevoked?: (loginSessionId: string) => void;
+  onAccountChanged?: (accountId: string) => void;
+  onPhoneRevoked?: (registrationId: string) => void;
+}
+
+export function platformServices(
+  store: PlatformStore,
+  fixture?: PlatformControlTestCapability,
+  signing?: PlatformSigning,
+  hooks?: PlatformLifecycleHooks,
+) {
   let bots: PlatformBots | undefined;
   const control = new PlatformControl(
     store,
@@ -38,6 +50,7 @@ export function platformServices(store: PlatformStore, fixture?: PlatformControl
     signing && (() => signing.hostPolicySigningDeadline()),
     (now, accountId, registrationId, restrictive, parentOperationId) => {
       bots?.projectPhoneChange(now, accountId, registrationId, restrictive, parentOperationId);
+      if (restrictive) hooks?.onPhoneRevoked?.(registrationId);
     },
   );
   bots = new PlatformBots(store, control, signing);
@@ -45,6 +58,7 @@ export function platformServices(store: PlatformStore, fixture?: PlatformControl
   const auth = new PlatformAuth(store, (loginId, accountId, now, parentOperationId) => {
     control.projectLoginRevocation(now, accountId, loginId, now, parentOperationId);
     activeBots.projectLoginRevocation(now, accountId, loginId, now, parentOperationId);
+    hooks?.onLoginRevoked?.(loginId);
     if (!signing) return;
     for (const revocation of control.loginRevocations(loginId)) {
       try {
@@ -67,6 +81,7 @@ export function platformServices(store: PlatformStore, fixture?: PlatformControl
   }, (accountId, now, parentOperationId) => {
     control.projectAccountPolicy(now, accountId, parentOperationId);
     activeBots.projectAccountPolicy(now, accountId, parentOperationId);
+    hooks?.onAccountChanged?.(accountId);
   }, (accountId, now) => activeBots.projectGroupDisplayName(accountId, now));
   return { control, auth, bots: activeBots };
 }
@@ -180,6 +195,7 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
   const overlay = new PlatformOverlay(store, options.overlayCloud);
   const listeners: Server[] = [];
   let stopStreams: (() => void) | undefined;
+  let appEvents: PlatformAppEvents | undefined;
   let releases: PlatformReleaseCatalog | undefined;
   let serviceLock: ReturnType<typeof platformServiceLock> | undefined;
   try {
@@ -187,19 +203,31 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
     const signing = new PlatformSigning(store, options.signingKey);
     // Fails closed only when the root itself is unusable; key generation and re-signing are automatic.
     signing.initialize();
-    const { control, auth, bots } = platformServices(store, options.fixture, signing);
+    const { control, auth, bots } = platformServices(store, options.fixture, signing, {
+      onLoginRevoked: loginSessionId => appEvents?.disconnectLogin(loginSessionId),
+      onAccountChanged: accountId => appEvents?.disconnectAccount(accountId),
+      onPhoneRevoked: registrationId => appEvents?.disconnectRegistration(registrationId),
+    });
     if (options.distribution) {
       releases = new PlatformReleaseCatalog(store, options.distribution.root, options.distribution.updatePublicKey,
         { apkSignature: options.distribution.apkSignature, releasePublicKey: options.distribution.releasePublicKey,
           botRepositories: options.distribution.botRepositories });
       releases.recover();
     }
-    const webhooks = new PlatformWebhook(store, control, options.webhookPush);
-    const push = new PlatformPush(store, control, options.pushProvider, webhooks);
-    const botPush = new PlatformBotPush(store, control, bots, options.pushProvider, webhooks);
-    const api = new PlatformApi(store, auth, control, signing, releases, overlay, push, bots, botPush, { skillLibrary: options.skillLibrary === true });
-    api.upgrades.recover();
     const expectedHost = new URL(options.origin).host;
+    const localAppEvents = appEvents = new PlatformAppEvents(store, auth, control, bots, { expectedHost });
+    bots.groups.onMembershipRevoked = (groupId, accountIds, now) => localAppEvents.revokeGroupMembers(groupId, accountIds, now);
+    const webhooks = new PlatformWebhook(store, control, {
+      ...options.webhookPush,
+      hasOnlineAppStream: accountId => localAppEvents.hasOnlineAppStream(accountId),
+    });
+    const push = new PlatformPush(store, control, options.pushProvider, webhooks, localAppEvents);
+    const botPush = new PlatformBotPush(store, control, bots, options.pushProvider, webhooks, localAppEvents);
+    const api = new PlatformApi(store, auth, control, signing, releases, overlay, push, bots, botPush, {
+      skillLibrary: options.skillLibrary === true,
+      appEvents: localAppEvents,
+    });
+    api.upgrades.recover();
     const serverOptions = { maxHeaderSize: 16 * 1024, headersTimeout: timeouts.headersMs,
       requestTimeout: Math.max(timeouts.requestMs, timeouts.uploadMs) };
     const listener = createServer(serverOptions, (req, res) => {
@@ -318,7 +346,21 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
       });
     });
     listener.maxConnections = 256;
-    stopStreams = installControlStream(listener, api, expectedHost);
+    const controlStream = createControlStreamHandler(api, expectedHost);
+    listener.on('upgrade', (req, socket, head) => {
+      if (req.url === CONTROL_STREAM_PATH) {
+        controlStream.handleUpgrade(req, socket, head);
+      } else if (req.url === APP_EVENT_STREAM_PATH) {
+        localAppEvents.handleUpgrade(req, socket, head);
+      } else {
+        socket.on('error', () => socket.destroy());
+        socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+      }
+    });
+    stopStreams = () => {
+      controlStream.close();
+      localAppEvents.close();
+    };
     listeners.push(listener);
     const port = await listen(listener, options.port, '127.0.0.1');
     let distributionPort: number | undefined;
@@ -347,6 +389,7 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
     overlay.start();
     push.start();
     botPush.start();
+    localAppEvents.start();
     const plannerInterval = options.trustPlannerIntervalMs ?? TRUST_PLANNER_INTERVAL_MS;
     const runPlanner = () => {
       try {

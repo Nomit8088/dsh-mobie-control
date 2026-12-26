@@ -10,19 +10,29 @@ internal object CetusPushPolicy {
   const val MAX_SEEN = 2048
   val kinds = setOf("session/turn-ended", "approval/request", "question/request")
   const val MILESTONE = "bot/task-milestone"
+  const val LOCKSCREEN_TEXT = "Cetus 有新提醒"
+  const val MAX_TARGET_LABELS = 256
+  const val MAX_TARGET_LABEL_LENGTH = 64
   val taskKinds = setOf(MILESTONE, "bot/task-attention", "bot/task-result")
   val botKinds = setOf("bot/turn-ended", "bot/confirm-request", "bot/schedule-fired") + taskKinds
+  val sharedGroupKinds = setOf("bot/group-message", "bot/group-mention")
+  val groupKinds = sharedGroupKinds + "bot/group-confirm-request"
   val hostId = Regex("h_[0-9a-f]{32}")
   val botNodeId = Regex("bn_[0-9a-f]{32}")
   val botId = Regex("[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
+  val groupId = Regex("[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}")
   val botTarget = Regex("bot:bn_[0-9a-f]{32}:[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
+  val groupTarget = Regex("(group|shared):bn_[0-9a-f]{32}:[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}")
   val deviceId = Regex("d_[0-9a-f]{32}")
   val eventId = Regex("pe_[0-9a-f]{64}")
   val botEventId = Regex("bpe_[0-9a-f]{64}")
+  val groupEventId = Regex("bge_[0-9a-f]{64}")
   val deliveryId = Regex("pd_[A-Za-z0-9_-]{32}")
   val botDeliveryId = Regex("bpd_[A-Za-z0-9_-]{32}")
+  val groupDeliveryId = Regex("bgd_[A-Za-z0-9_-]{32}")
   val subscriptionId = Regex("ps_[A-Za-z0-9_-]{32}")
   val botSubscriptionId = Regex("bps_[A-Za-z0-9_-]{32}")
+  val groupSubscriptionId = Regex("bgs_[A-Za-z0-9_-]{32}")
   val registrationId = Regex("reg_[A-Za-z0-9_-]{21}[AQgw]")
   val accountId = Regex("acc_[A-Za-z0-9_-]{21}[AQgw]")
   val fingerprint = Regex("[0-9a-f]{64}")
@@ -41,11 +51,80 @@ internal object CetusPushPolicy {
     return if (parts.size == 3) parts[1] to parts[2] else null
   }
 
+  fun groupTargetKey(nodeId: String, groupId: String, shared: Boolean): String {
+    require(botNodeId.matches(nodeId) && this.groupId.matches(groupId)) { "Invalid group push target identity" }
+    return "${if (shared) "shared" else "group"}:$nodeId:$groupId"
+  }
+
+  fun parseGroupTargetKey(targetId: String): Triple<String, String, Boolean>? {
+    if (!groupTarget.matches(targetId)) return null
+    val parts = targetId.split(':', limit = 3)
+    return if (parts.size == 3) Triple(parts[1], parts[2], parts[0] == "shared") else null
+  }
+
   fun isBotTarget(targetId: String): Boolean = botTarget.matches(targetId)
-  fun isValidTarget(targetId: String): Boolean = hostId.matches(targetId) || botTarget.matches(targetId)
+  fun isGroupTarget(targetId: String): Boolean = groupTarget.matches(targetId)
+  fun isValidTarget(targetId: String): Boolean =
+    hostId.matches(targetId) || botTarget.matches(targetId) || groupTarget.matches(targetId)
   fun isBotDelivery(id: String): Boolean = botDeliveryId.matches(id)
-  fun isValidDelivery(id: String): Boolean = deliveryId.matches(id) || botDeliveryId.matches(id)
-  fun allowedKindsForTarget(targetId: String): Set<String> = if (isBotTarget(targetId)) botKinds else kinds
+  fun isGroupDelivery(id: String): Boolean = groupDeliveryId.matches(id)
+  fun isValidDelivery(id: String): Boolean =
+    deliveryId.matches(id) || botDeliveryId.matches(id) || groupDeliveryId.matches(id)
+
+  fun isValidEventIdForTarget(targetId: String, rawEventId: String): Boolean = when {
+    hostId.matches(targetId) -> eventId.matches(rawEventId)
+    botTarget.matches(targetId) -> botEventId.matches(rawEventId)
+    groupTarget.matches(targetId) -> groupEventId.matches(rawEventId)
+    else -> false
+  }
+
+  fun allowedKindsForTarget(targetId: String): Set<String> = when {
+    isBotTarget(targetId) -> botKinds
+    isGroupTarget(targetId) -> if (targetId.startsWith("shared:")) sharedGroupKinds else groupKinds
+    else -> kinds
+  }
+
+  fun sanitizeTargetLabel(raw: String?): String? {
+    val trimmed = raw?.trim() ?: return null
+    if (trimmed.isEmpty() || trimmed.any(Char::isISOControl)) return null
+    val count = trimmed.codePointCount(0, trimmed.length)
+    return if (count <= MAX_TARGET_LABEL_LENGTH) trimmed
+    else trimmed.substring(0, trimmed.offsetByCodePoints(0, MAX_TARGET_LABEL_LENGTH))
+  }
+
+  fun sanitizeTargetLabels(raw: Map<String, String>): Map<String, String> {
+    val result = LinkedHashMap<String, String>()
+    for ((targetId, label) in raw) {
+      if (!isValidTarget(targetId)) continue
+      val clean = sanitizeTargetLabel(label) ?: continue
+      result[targetId] = clean
+      if (result.size >= MAX_TARGET_LABELS) break
+    }
+    return result
+  }
+
+  private fun kindDisplayLabel(kind: String): String = when (kind) {
+    "approval/request" -> "等待审批"
+    "question/request" -> "等待回答"
+    "session/turn-ended" -> "回合已结束"
+    "bot/turn-ended" -> "回合已结束"
+    "bot/confirm-request" -> "等待确认"
+    "bot/schedule-fired" -> "定时任务已触发"
+    "bot/task-milestone" -> "任务阶段进展"
+    "bot/task-attention" -> "任务需要关注"
+    "bot/task-result" -> "任务已完成"
+    "bot/group-message" -> "新消息"
+    "bot/group-mention" -> "有人 @ 你"
+    "bot/group-confirm-request" -> "等待确认"
+    else -> "有新提醒"
+  }
+
+  /** Unlocked notification text only. Lockscreen publicVersion MUST always stay fixed LOCKSCREEN_TEXT. */
+  fun resolveUnlockedNotificationContent(privacyMode: String, targetLabel: String?, kind: String): Pair<String, String?> {
+    if (privacyMode != "source") return LOCKSCREEN_TEXT to null
+    val safeLabel = sanitizeTargetLabel(targetLabel) ?: return LOCKSCREEN_TEXT to null
+    return "$safeLabel · ${kindDisplayLabel(kind)}" to null
+  }
 
   data class Envelope(
     val deliveryId: String,
@@ -59,8 +138,12 @@ internal object CetusPushPolicy {
   data class Preference(val revision: Long, val kinds: Set<String>, val subscriptions: Map<String, String>? = null) {
     fun kindFor(id: String): String? = subscriptions?.entries?.singleOrNull { it.value == id }?.key?.takeIf { it in kinds }
 
-    fun apply(revision: Long, subscriptions: Map<String, String>, isBot: Boolean = false): Preference? {
-      val subRegex = if (isBot) botSubscriptionId else subscriptionId
+    fun apply(revision: Long, subscriptions: Map<String, String>, isBot: Boolean = false, isGroup: Boolean = false): Preference? {
+      val subRegex = when {
+        isGroup -> groupSubscriptionId
+        isBot -> botSubscriptionId
+        else -> subscriptionId
+      }
       return copy(subscriptions = subscriptions).takeIf {
         revision == this.revision && subscriptions.keys == kinds &&
           subscriptions.values.all(subRegex::matches) && subscriptions.values.toSet().size == subscriptions.size &&
@@ -76,14 +159,20 @@ internal object CetusPushPolicy {
     val rawEvent = data.getValue("eventId")
     val isHost = deliveryId.matches(rawDelivery) && subscriptionId.matches(rawSubscription) && eventId.matches(rawEvent)
     val isBot = botDeliveryId.matches(rawDelivery) && botSubscriptionId.matches(rawSubscription) && botEventId.matches(rawEvent)
-    if (!isHost && !isBot) return null
+    val isGroup = groupDeliveryId.matches(rawDelivery) && groupSubscriptionId.matches(rawSubscription) && groupEventId.matches(rawEvent)
+    if (!isHost && !isBot && !isGroup) return null
+    val targetKind = when {
+      isGroup -> "group"
+      isBot -> "bot"
+      else -> "host"
+    }
     return Envelope(
       rawDelivery,
       rawSubscription,
       rawEvent,
       parseDecimal(data.getValue("channelGeneration")) ?: return null,
       parseDecimal(data.getValue("expiresAt")) ?: return null,
-      if (isBot) "bot" else "host",
+      targetKind,
     )
   }
 
@@ -93,9 +182,13 @@ internal object CetusPushPolicy {
   ): String? {
     val remaining = message.expiresAt - now
     if (now >= loginExpiresAt || message.channelGeneration != activeGeneration || remaining !in 1..MAX_WIRE_LIFETIME_MS) return null
-    val expectBot = message.targetKind == "bot"
     return preferences.entries.singleOrNull { (targetId, preference) ->
-      isBotTarget(targetId) == expectBot &&
+      val targetKind = when {
+        isGroupTarget(targetId) -> "group"
+        isBotTarget(targetId) -> "bot"
+        else -> "host"
+      }
+      targetKind == message.targetKind &&
         preference.kindFor(message.subscriptionId) in allowedKindsForTarget(targetId)
     }?.key
   }

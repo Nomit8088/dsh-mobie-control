@@ -182,7 +182,7 @@ test("T04/T12/T13 仅在前台有权且收到当前选择时显示，进度不�
     useSyncExternalStore: (_, read) => read(), noSubscription: noop,
     active, useState: () => [null], useMemo: fn => fn(), useEffect: noop, botStore: { isCurrentDshConnection: () => true, spaces: { sendTarget: noop } },
     spacesSnapshot, isBotDshTool: () => true, taskCenterRequested: false, supportsBotRouteOptions, BOT_CAP_PERSONAL,
-    detailsOpen: false, platformAccount: null, nodeId: "node", botId: "bot",
+    detailsOpen: false, platformAccount: null, nodeId: "node", botId: "bot", PRIVATE_CHAT_V2: false,
   });
   assert.ok(!run(true).routeChoice);
   active.routeChoice = choice;

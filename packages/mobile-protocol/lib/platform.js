@@ -132,13 +132,25 @@ const phoneGrant = v => platformExact(v, { ...subject, status, grantEpoch: posit
 const subjectEpoch = v => platformExact(v, { ...subject, authEpoch: epoch, accountStatus: userStatus, registrationStatus: status, registrationApproval: approval });
 const botDshEpoch = v => platformExact(v, { account: positive, host: positive, membership: positive, node: positive });
 const publicKey = v => isPlatformBase64url(v, 32);
+const botDshConfigPolicy = v => platformExact(v, { mandatory: oneOfBoolean, revision: positive });
 const botDshGrant = v => platformExact(v, { accountId: account, nodeId: isBotNodeId, nodePublicKey: publicKey,
-    nodeKeyFingerprint: fingerprint, grantEpoch: positive, authEpoch: botDshEpoch });
+    nodeKeyFingerprint: fingerprint, grantEpoch: positive, authEpoch: botDshEpoch,
+    ...(record(v) && Object.hasOwn(v, 'configPolicy') ? { configPolicy: botDshConfigPolicy } : {}) });
 const botDshLease = v => platformExact(v, { schemaVersion: literal(1), leaseId: lease, accountId: account, hostId: host,
     nodeId: isBotNodeId, nodeKeyFingerprint: fingerprint, hostPublicKey: publicKey, authEpoch: botDshEpoch,
     botHostGrantEpoch: positive,
     ...(record(v) && Object.hasOwn(v, 'policyRevision') ? { policyRevision: positive } : {}),
     issuedAt: platformInteger, expiresAt: platformInteger }) && lifetime(v, BOT_DSH_LEASE_MAX_MS);
+const botDshConfigMethod = oneOf(['dispatch/catalog', 'dispatch/open', 'dispatch/send', 'dispatch/inspect']);
+const botDshConfigLease = v => platformExact(v, { schemaVersion: literal(1), leaseId: lease, pairedLeaseId: lease,
+    pairedLeaseDigest: fingerprint, accountId: account, nodeId: isBotNodeId, nodeKeyFingerprint: fingerprint,
+    botId: idToken => typeof idToken === 'string' && /^[\w.:@+-]{1,256}$/.test(idToken),
+    hostId: host, hostPublicKey: publicKey, route: oneOf(['ordinary', 'personal']),
+    authEpoch: botDshEpoch, botHostGrantEpoch: positive, policyRevision: positive,
+    allowedMethods: array(botDshConfigMethod, m => m, 4),
+    enforcementMode: oneOf(['mandatory', 'optional']),
+    issuedAt: platformInteger, expiresAt: platformInteger })
+    && lifetime(v, BOT_DSH_LEASE_MAX_MS) && v.allowedMethods.length > 0;
 const policy = v => platformExact(v, { schemaVersion: literal(1), hostId: host, policyRevision: positive, mode,
     ...(record(v) && Object.hasOwn(v, 'fixedOwnerDomainId') ? { fixedOwnerDomainId: fingerprint } : {}),
     ...(record(v) && Object.hasOwn(v, 'botHostGrants') ? { botHostGrants: array(botDshGrant, g => g.nodeId, PLATFORM_MAX_GRANTS) } : {}),
@@ -245,7 +257,8 @@ const shareReceipt = v => platformExact(v, { schemaVersion: literal(1), operatio
     sessionId: text, ownerAccountId: account, sharedWithDigest: fingerprint, expectedAclRevision: positive,
     nonce: n => isPlatformBase64url(n, 32), issuedAt: platformInteger, expiresAt: platformInteger }) && lifetime(v, PLATFORM_SHARE_RECEIPT_LIFETIME_MS);
 const signedChecks = { 'business-lease': businessLease, 'host-policy': policy, 'login-revocation': revocation,
-    'app-proof': proof, 'host-proof': proof, 'platform-time': timeResponse, 'session-share-receipt': shareReceipt, 'bot-dsh-lease': botDshLease };
+    'app-proof': proof, 'host-proof': proof, 'platform-time': timeResponse, 'session-share-receipt': shareReceipt,
+    'bot-dsh-lease': botDshLease, 'bot-dsh-config-lease': botDshConfigLease };
 const signed = v => platformExact(v, { schemaVersion: literal(1), purpose: oneOf(Object.keys(signedChecks)), issuer: text,
     audience, kid: text, payload: p => record(v) && typeof v.purpose === 'string' && Object.hasOwn(signedChecks, v.purpose) && signedChecks[v.purpose](p),
     signature: s => isPlatformBase64url(s, 64) }) && signedScope(v);
@@ -256,6 +269,7 @@ function signedScope(v) {
         case 'login-revocation':
         case 'session-share-receipt':
         case 'bot-dsh-lease':
+        case 'bot-dsh-config-lease':
             return v.audience.kind === 'host' && v.audience.hostId === v.payload.hostId;
         case 'platform-time': return sameAudience(v.audience, v.payload.request.audience);
         case 'app-proof': return device(v.issuer) && sameAudience(v.audience, v.payload.challenge.audience)

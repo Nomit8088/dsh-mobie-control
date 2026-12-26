@@ -3,8 +3,11 @@
  * single in-flight operation, expiry, permission loss, stale results and lost-response reconciliation.
  */
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
-import { parseSkillRequest } from "@dsh-mobile/protocol";
+import { compileFunction } from "node:vm";
+import ts from "typescript";
+import { isSkillListResponse, parseSkillRequest } from "@dsh-mobile/protocol";
 import { SkillResourcesStore } from "../src/store/skill-resources.ts";
 import { skillActionAllowed, skillConfirmationSummary, skillResourceRow } from "../src/store/skill-resources-view.ts";
 import { parseSkillListResponse, parseSkillResult } from "../src/agent/skill-resources.ts";
@@ -453,4 +456,235 @@ test("without the library flag the snapshot and rows keep the multi-user shape",
   assert.equal(Object.hasOwn(h.snapshot(), "library"), false);
   assert.deepEqual(h.snapshot().items.map(item => item.skillId), [SKILL, FORK]);
   release();
+});
+
+const HOST_1 = `h_${hex("1")}`;
+const HOST_2 = `h_${hex("2")}`;
+
+function hostHealth(overrides = {}) {
+  return {
+    hostId: HOST_1,
+    enabled: true,
+    configState: "valid",
+    platformControlEnabled: true,
+    takenOver: true,
+    gateway: "supported",
+    revoked: false,
+    toolRegistered: true,
+    approvalHookRegistered: true,
+    nextAction: "none",
+    skillsCount: { managed: 2, conflict: 0, unmanaged: 0, excluded: 0 },
+    reportedAt: 1_000_000,
+    ...overrides,
+  };
+}
+
+test("hostsHealth is captured only in library mode, replaced by the latest page that provides it, and cleared on downgrade, error or reset", async () => {
+  const healthy = hostHealth({ hostId: HOST_1 });
+  const paused = hostHealth({ hostId: HOST_2, paused: "mass-missing", reportedAt: 1_000_500 });
+  const personal = skill({ skillId: FORK, ownerKind: "personal", ownerId: ACCOUNT });
+  const h = harness({ items: [personal] });
+  let pageCall = 0;
+  // Page 2 explicitly includes hostsHealth, replacing page 1's list so a reassigned host (HOST_1) does not linger.
+  h.handlers.list = () => {
+    pageCall++;
+    if (pageCall === 1) {
+      return { ok: true, value: { supported: true, value: { items: [personal], library: true, nextCursor: "page_2", hostsHealth: [healthy] } } };
+    }
+    return { ok: true, value: { supported: true, value: { items: [], library: true, hostsHealth: [paused] } } };
+  };
+  const release = h.store.attach({});
+  await settle();
+  assert.equal(h.snapshot().library, true);
+  assert.deepEqual(h.snapshot().hostsHealth, [paused]);
+
+  // Page 2 omitting hostsHealth keeps page 1's hostsHealth.
+  pageCall = 0;
+  h.handlers.list = () => {
+    pageCall++;
+    if (pageCall === 1) {
+      return { ok: true, value: { supported: true, value: { items: [personal], library: true, nextCursor: "page_2", hostsHealth: [healthy] } } };
+    }
+    return { ok: true, value: { supported: true, value: { items: [], library: true } } };
+  };
+  await h.store.refresh();
+  assert.deepEqual(h.snapshot().hostsHealth, [healthy]);
+
+  // Page 2 explicitly sending an empty hostsHealth array clears page 1's hostsHealth.
+  pageCall = 0;
+  h.handlers.list = () => {
+    pageCall++;
+    if (pageCall === 1) {
+      return { ok: true, value: { supported: true, value: { items: [personal], library: true, nextCursor: "page_2", hostsHealth: [healthy] } } };
+    }
+    return { ok: true, value: { supported: true, value: { items: [], library: true, hostsHealth: [] } } };
+  };
+  await h.store.refresh();
+  assert.equal(Object.hasOwn(h.snapshot(), "hostsHealth"), false);
+
+  // Old Gateway in library mode omitting hostsHealth clears previous health data.
+  h.handlers.list = () => ({ ok: true, value: { supported: true, value: { items: [personal], library: true, hostsHealth: [healthy] } } });
+  await h.store.refresh();
+  assert.deepEqual(h.snapshot().hostsHealth, [healthy]);
+  h.handlers.list = () => ({ ok: true, value: { supported: true, value: { items: [personal], library: true } } });
+  await h.store.refresh();
+  assert.equal(h.snapshot().library, true);
+  assert.equal(Object.hasOwn(h.snapshot(), "hostsHealth"), false);
+
+  // Restore health, then confirm multi-user reply without library flag omits/clears hostsHealth.
+  h.handlers.list = () => ({ ok: true, value: { supported: true, value: { items: [personal], library: true, hostsHealth: [paused] } } });
+  await h.store.refresh();
+  assert.deepEqual(h.snapshot().hostsHealth, [paused]);
+  h.handlers.list = () => ({ ok: true, value: { supported: true, value: { items: [personal], hostsHealth: [paused] } } });
+  await h.store.refresh();
+  assert.equal(Object.hasOwn(h.snapshot(), "library"), false);
+  assert.equal(Object.hasOwn(h.snapshot(), "hostsHealth"), false);
+
+  // Mixed pagination (page 1 library: true with hostsHealth, page 2 missing library) drops hostsHealth.
+  pageCall = 0;
+  h.handlers.list = () => {
+    pageCall++;
+    return pageCall === 1
+      ? { ok: true, value: { supported: true, value: { items: [personal], library: true, nextCursor: "page_2", hostsHealth: [paused] } } }
+      : { ok: true, value: { supported: true, value: { items: [] } } };
+  };
+  await h.store.refresh();
+  assert.equal(Object.hasOwn(h.snapshot(), "library"), false);
+  assert.equal(Object.hasOwn(h.snapshot(), "hostsHealth"), false);
+
+  // Non-403 failure when items are empty transitions to "error" and clears stale hostsHealth.
+  h.handlers.list = () => ({ ok: true, value: { supported: true, value: { items: [], library: true, hostsHealth: [paused] } } });
+  await h.store.refresh();
+  assert.equal(h.snapshot().status, "ready");
+  assert.deepEqual(h.snapshot().hostsHealth, [paused]);
+  h.handlers.list = () => ({ ok: false, error: "network", recoverable: true, status: 503 });
+  await h.store.refresh();
+  assert.equal(h.snapshot().status, "error");
+  assert.equal(Object.hasOwn(h.snapshot(), "hostsHealth"), false);
+
+  // Non-403 failure when items are already loaded keeps "ready" and existing hostsHealth.
+  h.handlers.list = () => ({ ok: true, value: { supported: true, value: { items: [personal], library: true, hostsHealth: [paused] } } });
+  await h.store.refresh();
+  assert.equal(h.snapshot().status, "ready");
+  assert.deepEqual(h.snapshot().hostsHealth, [paused]);
+  h.handlers.list = () => ({ ok: false, error: "network", recoverable: true, status: 503 });
+  await h.store.refresh();
+  assert.equal(h.snapshot().status, "ready");
+  assert.deepEqual(h.snapshot().hostsHealth, [paused]);
+
+  // Account switch / reset clears hostsHealth.
+  h.handlers.list = () => ({ ok: true, value: { supported: true, value: { items: [personal], library: true, hostsHealth: [paused] } } });
+  await h.store.refresh();
+  assert.deepEqual(h.snapshot().hostsHealth, [paused]);
+  h.setSession({ platformOrigin: "https://cetus.example", platformId: "platform", accountId: OTHER,
+    loginSessionId: "login-2", deviceId: "device", deviceKeyFingerprint: "key" });
+  h.handlers.list = () => ({ ok: true, value: { supported: true, value: { items: [], library: true } } });
+  h.store.reset({ registrationId: "reg_2", epoch: 1 });
+  assert.equal(Object.hasOwn(h.snapshot(), "hostsHealth"), false);
+  await settle();
+  assert.equal(h.snapshot().accountId, OTHER);
+  assert.equal(Object.hasOwn(h.snapshot(), "hostsHealth"), false);
+  release();
+  assert.equal(Object.hasOwn(h.snapshot(), "hostsHealth"), false);
+});
+
+test("host health helpers localize paused codes, flag all attention states, and display hostId suffix", async () => {
+  const source = readFileSync(new URL("../src/screens/BotManagedSkills.tsx", import.meta.url), "utf8");
+  const { outputText } = ts.transpileModule(source, { compilerOptions: {
+    jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
+  } });
+  const exports = {};
+  const jsx = (type, props, key) => ({ type, props, key });
+  const modules = {
+    react: { useEffect() {}, useSyncExternalStore: (_, getSnapshot) => getSnapshot() },
+    "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
+    "react-native": { Text: "Text", View: "View" },
+    "../store/skill-resources-view.ts": { skillConfirmationSummary, skillResourceRow },
+    "../ui/codex/Controls.tsx": { CodexSwitch: "CodexSwitch" },
+    "../ui/codex/Primitives.tsx": { ActionButton: "ActionButton", Badge: "Badge", Card: "Card", Hint: "Hint", text: (_, opts) => opts },
+    "../ui/codex/tokens.ts": { metrics: { space: { xs: 4, sm: 8 } }, useCodexColors: () => ({}), useCodexFonts: () => ({ body: 14, small: 12 }) },
+  };
+  compileFunction(outputText, ["require", "exports"])(name => modules[name], exports);
+  const { hostNeedsAttention, hostHealthStatus, GatewaySkillResources } = exports;
+
+  const healthy = hostHealth();
+  assert.equal(hostNeedsAttention(healthy), false);
+  assert.deepEqual(hostHealthStatus(healthy), { label: "正常", tone: "online" });
+
+  const pausedCases = [
+    ["mass-missing", "批量缺失"],
+    ["root-unavailable", "目录不可达"],
+    ["root-changed", "目录已变更"],
+    ["root-overlap", "目录重叠"],
+    ["state-missing", "状态缺失"],
+    ["state-unavailable", "状态不可达"],
+    ["state-unreadable", "状态损坏"],
+    ["custom-pause", "custom-pause"],
+  ];
+  for (const [code, label] of pausedCases) {
+    const entry = hostHealth({ paused: code });
+    assert.equal(hostNeedsAttention(entry), true);
+    assert.deepEqual(hostHealthStatus(entry), { label: `已暂停（${label}）`, tone: "warn" });
+  }
+
+  const attentionCases = [
+    [hostHealth({ platformControlEnabled: false }), { label: "控制未启动", tone: "warn" }],
+    [hostHealth({ takenOver: false }), { label: "待接管", tone: "warn" }],
+    [hostHealth({ gateway: "unknown" }), { label: "待核实", tone: "warn" }],
+    [hostHealth({ skillsCount: { managed: 2, conflict: 3, unmanaged: 0, excluded: 0 } }), { label: "有冲突 · 3 项", tone: "warn" }],
+    [hostHealth({ revoked: true }), { label: "授权失效", tone: "danger" }],
+    [hostHealth({ configState: "invalid" }), { label: "配置错误", tone: "danger" }],
+    [hostHealth({ enabled: false }), { label: "未启用", tone: "idle" }],
+    [hostHealth({ gateway: "unsupported" }), { label: "Gateway 不支持", tone: "danger" }],
+    [hostHealth({ gateway: "offline" }), { label: "离线", tone: "offline" }],
+    [hostHealth({ toolRegistered: false }), { label: "工具缺失", tone: "warn" }],
+    [hostHealth({ approvalHookRegistered: false }), { label: "审批钩子缺失", tone: "warn" }],
+  ];
+  for (const [entry, expected] of attentionCases) {
+    assert.equal(hostNeedsAttention(entry), true);
+    assert.deepEqual(hostHealthStatus(entry), expected);
+  }
+
+  const distinctHost = `h_${"a".repeat(26)}bcdef0`;
+  const h = harness({ items: [] });
+  h.handlers.list = () => ({ ok: true, value: { supported: true, value: {
+    items: [],
+    library: true,
+    hostsHealth: [healthy, hostHealth({ hostId: distinctHost, skillsCount: { managed: 1, conflict: 2, unmanaged: 0, excluded: 0 } })],
+  } } });
+  h.store.attach({});
+  await settle();
+  const flatten = node => {
+    if (!node) return [];
+    if (Array.isArray(node)) return node.flatMap(flatten);
+    if (typeof node === "object" && "type" in node) {
+      const resolved = typeof node.type === "function" ? node.type(node.props ?? {}) : node;
+      return [resolved, ...(resolved?.props ? flatten(resolved.props.children) : [])];
+    }
+    return [];
+  };
+  const nodes = flatten(GatewaySkillResources({ store: h.store, viewKey: {} }));
+  const labels = nodes.filter(n => n?.type === "Text").map(n => [n.props.children].flat().join(""));
+  assert.ok(labels.includes("电脑 bcdef0"));
+  assert.equal(labels.includes("电脑 aaaaaa"), false);
+  assert.ok(labels.indexOf("电脑 bcdef0") < labels.indexOf(`电脑 ${HOST_1.slice(-6)}`));
+  assert.ok(nodes.some(n => n?.type === "Badge" && n.props.label === "有冲突 · 2 项"));
+  assert.equal(nodes.some(n => n?.type === "CodexSwitch"), false);
+});
+
+test("list response parsers accept valid hostsHealth and reject paths, bad hostIds and malformed entries", () => {
+  const validPage = { items: [skill()], library: true, hostsHealth: [hostHealth({ paused: "mass-missing" })] };
+  assert.equal(isSkillListResponse(validPage), true);
+  assert.deepEqual(parseSkillListResponse(validPage), validPage);
+
+  const invalidCases = [
+    { items: [skill()], library: true, hostsHealth: [{ ...hostHealth(), userRoot: "/Users/alice/skills" }] },
+    { items: [skill()], library: true, hostsHealth: [hostHealth({ hostId: "host_bad" })] },
+    { items: [skill()], library: true, hostsHealth: [hostHealth({ paused: "/tmp/leak" })] },
+    { items: [skill()], library: true, hostsHealth: [hostHealth(), hostHealth()] },
+  ];
+  for (const invalid of invalidCases) {
+    assert.equal(isSkillListResponse(invalid), false);
+    assert.equal(parseSkillListResponse(invalid), null);
+  }
 });

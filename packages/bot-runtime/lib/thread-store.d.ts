@@ -37,7 +37,8 @@ export interface ThreadHistorySearchHit {
 export declare class BotThreadStore {
     #private;
     private readonly onClear?;
-    constructor(db: DatabaseSync, onClear?: ((botId: string, accountId: string, threadId: string) => void) | undefined);
+    private readonly erasing?;
+    constructor(db: DatabaseSync, onClear?: ((botId: string, accountId: string, threadId: string) => void) | undefined, erasing?: ((botId: string, accountId: string) => string[]) | undefined);
     /**
      * Additive, idempotent columns on `bot_threads`:
      * - `title_auto`: 1 while the title is the runtime default or derived by auto-titling, 0 once a user set it.
@@ -48,6 +49,7 @@ export declare class BotThreadStore {
     private runTransaction;
     ensureMainThread(botId: string, accountId: string, now?: number): BotThreadSummary;
     getThread(botId: string, accountId: string, threadId: string): BotThreadSummary | null;
+    private visibleThread;
     /**
      * Validates that `requestedThreadId` strictly belongs to `(botId, accountId)`.
      * When omitted or equal to main thread ID, ensures main thread exists and returns it.

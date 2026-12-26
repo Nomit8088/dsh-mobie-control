@@ -79,6 +79,8 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     platformId: z<string, string, "plain">;
     /** Optional MagicDNS name to advertise for the Bot DSH endpoint. */
     botDshTailnetHost: z<string, string, "plain">;
+    dispatchConfigEnabled: z<boolean, boolean, "volatile-defined">;
+    dispatchConfigMandatory: z<boolean, boolean, "volatile-defined">;
     personalBot: z<({
         accountId?: string | null | undefined;
         nodeId?: string | null | undefined;
@@ -211,6 +213,8 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     platformId: z<string, string, "plain">;
     /** Optional MagicDNS name to advertise for the Bot DSH endpoint. */
     botDshTailnetHost: z<string, string, "plain">;
+    dispatchConfigEnabled: z<boolean, boolean, "volatile-defined">;
+    dispatchConfigMandatory: z<boolean, boolean, "volatile-defined">;
     personalBot: z<({
         accountId?: string | null | undefined;
         nodeId?: string | null | undefined;

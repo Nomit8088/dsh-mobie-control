@@ -55,8 +55,13 @@ export function WorkbenchBotsSection({
   if (optedRows.length === 0) return null;
 
   const collapsed = prefs.workbenchBotsCollapsed;
-  const onlineRows = optedRows.filter(row => row.status !== "offline");
-  const offlineRows = optedRows.filter(row => row.status === "offline");
+  const isDirectConnected = (row: DisplayBotRow) =>
+    snapshot?.active?.connectionState === "connected" &&
+    !snapshot.active.offlineReadOnly &&
+    snapshot.active.nodeId === row.nodeId &&
+    snapshot.active.botId === row.botId;
+  const onlineRows = optedRows.filter(row => row.status !== "offline" || isDirectConnected(row));
+  const offlineRows = optedRows.filter(row => row.status === "offline" && !isDirectConnected(row));
   const pinnedSet = new Set(prefs.pinnedKeys);
   const personal = snapshot?.personal;
   const showCreate = Boolean(
@@ -108,15 +113,18 @@ export function WorkbenchBotsSection({
       {!collapsed ? (
         <View style={styles.list}>
           {onlineRows.map(row => {
+            const directGatewayOffline = row.status === "offline" && isDirectConnected(row);
             const stateBadge =
               row.personalState && row.personalState !== "ready"
-                ? personalBotStateLabel[row.personalState]
-                : null;
+                ? { label: personalBotStateLabel[row.personalState], tone: "muted" as const }
+                : directGatewayOffline
+                  ? { label: "直连在线 · 网关未上报", tone: "warn" as const }
+                  : null;
             return (
               <Pressable
                 key={row.key}
                 accessibilityRole="button"
-                accessibilityLabel={`${row.displayName}，打开 Bot 对话`}
+                accessibilityLabel={`${row.displayName}${directGatewayOffline ? "，直连在线但网关未上报" : ""}，打开 Bot 对话`}
                 accessibilityHint="点按打开对话，长按打开 Bot 操作菜单"
                 onPress={() => onOpenBot(row.nodeId, row.botId)}
                 onLongPress={() => openMenu(row)}
@@ -132,10 +140,10 @@ export function WorkbenchBotsSection({
                     <Text numberOfLines={1} style={text(fonts.body, { color: colors.text, weight: "600", flex: 1 })}>
                       {row.displayName}
                     </Text>
-                    {stateBadge ? <Badge label={stateBadge} tone="muted" /> : null}
+                    {stateBadge ? <Badge label={stateBadge.label} tone={stateBadge.tone} /> : null}
                   </View>
                   <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.textSecondary })}>
-                    {row.description.trim() || "我的 Bot · 主聊天"}
+                    {directGatewayOffline ? "直连会话在线，节点尚未向网关上报" : row.description.trim() || "我的 Bot · 主聊天"}
                   </Text>
                 </View>
               </Pressable>

@@ -1,5 +1,44 @@
 # Bridge 业务与 APK 更新协议
 
+## 私聊记录与审批
+
+`/bot/v1` 保持现有协议版本。[契约与边界校验](../../packages/mobile-protocol/src/bot-private.ts)要求 `schemaVersion: 1`。`bot/v1/private-records` 依赖线程协商、`threadsSummary` 和 `privateRecords: true`。`bot/v1/private-approval` 还需要前者与 `privateApproval: true`。按当前连接实际发出的 offer、accepted、节点试用名单和权限交集判断。群聊、共享群锚点、任务话题及未协商端不使用这些方法。
+
+| 方法或帧 | 行为 |
+| --- | --- |
+| `bot/private/records` | 原话题分页。`all` 返回可见步骤和已授权卡片，`pending` 单独读取待处理卡，需审批能力。默认 20、上限 50 项，页预算 224 KiB。游标绑定连接、范围、过滤和修订。过时后丢弃已拼页，从头有限重读。 |
+| `bot/private/card` | 读取原卡和必要详情，`complete` 为假时不能同意。 |
+| `bot/private/decide` | 提交唯一操作号、原话题与卡号、回合、工具调用、参数摘要、预期修订和人工决定。批准不代表执行成功。已允许的现场卡以 `grantScope` 区分一次与本回合，后者仅限原本支持本回合授权的命令。 |
+| `bot/private/lookup` | `decide` 命名空间按原操作号查引用。[快捷操作](#私聊快捷操作)用 `action` 和原点击请求号。未知不能推定未执行。 |
+| `bot/private/retryRead` | 仅允许服务端仍持有句柄的只读查询。新请求绑定原操作、步骤及修订，不接受任意工具参数。 |
+| `bot/private/changed` | 只通知哪条记录变化。接收端重新授权读取。独立待办的事件号与[平台事件流](platform.md#独立审批事件)一致，请求带有效期，撤销不带。 |
+
+`bot/v1/private-legacy-live` 依赖 `bot/v1/private-approval`。只有协商此能力的接收端才可收到 `legacyLive: true`。由节点根据发起回合是否采用旧现场确认标注，适用于握手、续订和实时确认。启用逐卡审批的 App 仅凭此证据识别旧现场项。新卡缺页、查证失败、无权读取或标记缺失均不可转用旧响应。未协商的接收端保持原帧结构。
+
+发送和只读重查继续使用 `bot/turn/status` 核对原话题和请求号，停止按原回合及话题校验。旧端沿用原现场协议，独立审批不可由旧决定方法代办。浏览器预览的可核验条件见[共用校验](../../packages/mobile-protocol/src/bot-private.ts)。
+
+## 私聊快捷操作
+
+`bot/v1/reply-actions` 依赖[私聊记录](#私聊记录与审批)。连接双方须协商 `bot/v1/threads`、`bot/v1/private-records` 和 `bot/v1/reply-actions`，接受上下文须有 `threadsSummary`、`privateRecords: true` 和 `replyActions: true`。保存与审批定位另验 `bot/v1/private-approval`。`bot/v1/thread-suggest` 独立协商。动作不写入历史或终帧。
+
+请求 `args` 和成功响应 `value` 均带 `schemaVersion: 1`。下表省略共同请求字段 `threadId` 及按原题传递的 `spaceId`、`contextId`。原始请求号、点击请求号、操作号和 RPC 帧号分别使用。
+
+| 方法 | 其余请求字段 | 成功结果 |
+| --- | --- | --- |
+| `bot/action/list` | 连接内递增的 `displayGeneration`，可选 `sourceMessageId` | `setRevision`、`serverTime`、`items`。没有匹配时返回空列表。 |
+| `bot/action/invoke` | `requestId`、`actionId`、`sourceMessageId`、`setRevision` | `requestId`、`operationId` 和按 `kind` 区分的结果。`read` 返回 `turnId`，`approval` 返回 `confirmId`，`navigate` 返回 `target` 与 `ref`。`dispatch` 保留给受控测试。 |
+| `bot/private/lookup` | `namespace: "action"`、原 `requestId` | `state` 为 `pending`、`unknown` 或 `recorded`。有记录时 `ref.kind` 为 `action`，`ref.value` 为含版本号的原调用结果。只查证，不重新执行。 |
+
+读取仅在原请求、话题与回合号均匹配实际回合时返回 `recorded`。已预留但尚未核实准入时，查证返回 `pending`，同号重放返回 `private/result-unknown`。已确认未启动的 `turn/quota-exceeded`、`turn/busy` 和 `turn/request-id-conflict` 会在原号查证和同参重放时返回原错误码。清题确认成功后，App 按原主体和话题清除先前的动作待查记录。
+
+`recorded/read` 证明已登记读取。恢复时，只有当前主体在原话题查到请求号与回合号均匹配的 `bot/turn/status`，且状态为 `not_dispatched`，App 才按未派发结束该条待查并提示未执行。缺少回合号、引用不符、查证权限异常、`pending` 或 `unknown` 均继续保留，禁止重发。`bot/private/changed` 的 `action` 撤下通知按当前话题和 `setRevision` 匹配，过期通知不能撤下新集合。
+
+[严格解析器](../../packages/mobile-protocol/src/bot-private.ts)要求 `displayGeneration` 为正整数。每项含唯一 `actionId`、`kind`、`source`、`setRevision`、`expiresAt` 及与 `kind` 一致的 `labelKey`、`iconKey`。单组最多三项，修订与集合相同，截止时间晚于 `serverTime` 且最多相差 300,000 毫秒。各项来源须一致，含原题、`requestId`、`turnId`、`sourceMessageId`、`sourceKind` 和 `sourceRevision`。仅接受 `assistant` 或 `operation`，禁止用 `turn:`、`user:` 临时标识代替来源。
+
+当前[节点](../bot/architecture.md#私聊快捷操作)对 `query`、`brief`、`plan` 返回 `read`，对 `save` 返回 `approval`，对 `locateApproval`、`locateTask`、`refreshTask` 返回 `navigate`。协议保留的其他种类不代表节点具备执行能力。原 `bot/private/retryRead` 仍需自身的只读重试绑定。
+
+先校验整组结构，再剔除未知动作种类。陌生字段、图标键不匹配、混用来源或未知调用结果均拒绝。`bot/private/changed` 的 `kind: "action"` 只提示重读，不能交付执行参数。任何一项认领后整组失效。同号同参只查回原结果。`private/stale` 要求重取，`private/conflict` 表示同号异参，`private/result-unknown` 只允许查证原请求。
+
 ## Bot DSH Timeline 只读能力（P1）
 
 共享协议已定义可选 capability `bot/v1/dsh-timeline-read` 和 Bot Bridge 只读方法 `session/timeline/summary`。请求必须同时携带稳定的 `taskId`、独立的 `attemptId`、`sourceRef` 和完整 DSH binding。Bridge 只在当前连接完成该 capability 的 offer/accepted 协商、scope digest 与 lease/auth epoch/policy 一致、workspace registry 能确认 session owner，并且 Runtime/Bridge 提供可信 projection 登记时放行。缺少任一权威来源都 fail-closed。
@@ -410,7 +449,7 @@ App 随 `platform/offer` 提交业务租约。随后双方核对 `platform/chall
 | `dev-preview/open` | `{sessionId,port,path?}` | `DevPreviewOpenValue`。签发短生命周期、单端口绑定的预览会话与令牌（`previewId` + `token`），经现有 Tailnet HTTPS/WSS 端点代理（§5.20） |
 | `dev-preview/renew` | `{previewId}` | `DevPreviewRenewValue`。同一连接与代次续期活跃预览会话（§5.20） |
 | `dev-preview/close` | `{previewId}` | `{closed}`。销毁预览会话并断开所有转发 HTTP/WS 套接字（§5.20） |
-| `skill/list` | `{sessionId}` 或 `{draft:true,workspaceId?}` | `{skills,truncated?}`；新草稿无 Agent，不提供命令冲突判断 |
+| `skill/list` | `{sessionId}` 或 `{draft:true,workspaceId?,preset?}` | `{skills,truncated?}`；草稿路径按默认或指定预设借用作用域发现文件系统技能（独占与共享模式均开放），无 Agent 时不提供命令冲突判断 |
 
 `ModelSelection = {provider,model,reasoningEffort?}`。模型、预设或含它们的混合补丁要求空闲，仅 permission 的更新可在运行中经宿主官方 `/permission` 修改并读回。当前支持的 DSH `0.3.0-rc.4` 的 `selectModel` 另在后台保存新会话的宿主默认模型与思考强度，Bridge 依据会话投影读回当前会话的选择值。托管共享会话仅允许当前会话所有者更改设置及执行已列出的宿主命令，写入记录原 `operationId` 并接受结算核验。独享沿用固定 owner 授权。完整类型见[方法映射](../../packages/mobile-protocol/src/methods.ts)和[配置类型](../../packages/mobile-protocol/src/controls.ts)。
 
@@ -2164,6 +2203,12 @@ Phase 4a 在现有已认证的 `/bot/v1` 上提供可选能力 `bot/v1/groups`�
 - 默认「仅 @」下没有点名时，`turn/send` 仍返回已保存消息和结算状态，同时向在线群连接发送 `bot/group/message/created {groupId,message}`。这条消息不启动模型链。点名、自动和全员模式的模型链沿用各阶段的群推帧。发送请求按群和触发账号独立去重，正文由同一时间线的持久 `seq` 排序，作者名由签名成员投影确定。
 - 退权后，节点拒绝群 RPC，并以 `bot/group/changed` 的 `change: "deleted"` 退役受影响的在线手机数据。临时失联或授权过期也会切断连接。App 重新通过 Gateway 核实仍有群访问权限后才可恢复历史。共用错误包括 `group/forbidden`、`group/not-found` 与 `turn/model-not-allowed`，邀请错误由 Gateway 返回。[群推帧](../../packages/mobile-protocol/src/bot-groups.ts) · [运行时扇出](../../packages/bot-runtime/src/transport.ts)
 
+### 群聊推送、统一事件流与 Webhook 扩展
+
+- **群聊推送与实时帧去重（CET-19）**：`BOT_GROUP_PUSH_KINDS` 定义 `bot/group-message`、`bot/group-mention` 与 `bot/group-confirm-request`；标识前缀固定为 `bge_`、`bgd_`、`bgs_`（与 DSH `pe_/pd_/ps_` 及普通 Bot `bpe_/bpd_/bps_` 三轨隔离）。`POST /api/v1/app/bot-push/resolve` 支持解析 `bgd_` 并返回群目标坐标（`targetKind: "group"`），单人/协作群的 `bot/group/confirm/request`、`bot/group/chain/terminal`、`bot/group/message/created` 以及个人 Bot / DSH 实时帧均可附带可选 `pushEventId` 用于 605 秒跨通道原子去重。[Bot 与群推送契约](../../packages/mobile-protocol/src/bot-push.ts) · [DSH 通知](../../packages/mobile-protocol/src/notifications.ts)
+- **统一轻量事件流（`app-events/v1`，CET-20）**：`GET /api/v1/app/events` 使用闭合协议 `cetus.app-events.v1`，URL 严格无 query 令牌。客户端首帧发送 `event/auth`（携带当前登录令牌、一次性 `app-proof`、可选 `afterSeq` 与 `clientState`），服务端返回 `event/ready` 与单调序号事件帧，仅承载不透明 `eventId`、`domain`（`dsh`/`bot`/`bot-group`）、`kind`、时间戳与脱敏目标坐标，绝不含正文、群标题或名称；心跳 30 秒，超时 75 秒，单账号保留最近 500 条 / 15 分钟。[事件流契约](../../packages/mobile-protocol/src/platform-events.ts)
+- **Webhook Bot 与群聊可选扩展**：`WebhookView` 与 `WebhookSaveRequest` 新增可选 `includeBots`、`botKinds`（`BOT_WEBHOOK_KINDS`：`bot/turn-ended`、`bot/confirm-request`、`bot/schedule-fired`）、`includeGroups`、`groupKinds`（`BOT_GROUP_WEBHOOK_KINDS`）。严格 `platformExact` 解析保持缺省兼容：新字段全部缺省或未开启时仍要求 `kinds.length >= 1`；开启 `includeBots` 或 `includeGroups` 时允许纯 Bot / 纯群聊订阅（`kinds: []`）。[Webhook 契约](../../packages/mobile-protocol/src/push-webhook.ts)
+
 ## Skill 资源契约
 
 [资源类型与校验](../../packages/mobile-protocol/src/skill-resources.ts)定义可选 `resources/v1`、按调用端区分的操作允许表、精确请求字段、操作回执和状态。仅有双方协商通过才能使用。当前开放上传、审核、签名分发以及复制、回退、移除、恢复和上游跟踪，节点无上传或维护入口。清单用有序相对路径数组，依赖按 `skillId` 解析。调用方须先按目标和授权选择活动版本，再检查执行端、平台、入口、连接器与资源。用户专用别名仅限 DSH 用户显式调用。
@@ -2234,7 +2279,7 @@ Phase 4a 在现有已认证的 `/bot/v1` 上提供可选能力 `bot/v1/groups`�
 只有一个人使用时，Gateway 与 Bridge 分别开启库模式（Gateway `CETUS_SKILL_LIBRARY=1`，Bridge [`platformSkillLibrary`](../bridge/development.md#个人技能库模式)），默认都关闭。关闭时下列路径、字段和行为都不存在，旧端收到的请求和响应与 P1-G 一致。[类型与校验](../../packages/mobile-protocol/src/skill-resources.ts) · [Gateway 测试](../../packages/gateway/test/platform-skill-library.test.mjs) · [Bridge 测试](../../packages/dsh-mobile-bridge/test/platform-skill-library.test.mjs)
 
 - **协商**：客户端在技能请求上带 `x-cetus-skill-library: resources/library/v1`。该头不在签名范围内，旧 Gateway 忽略它。Gateway 开启库模式时，`library` 通道总回显该头；`app`、`admin`、`bridge` 通道只在请求带头时回显。拿不到响应头的客户端（当前 Android 传输）看 `list` 响应正文的可选 `library: true`，该字段也只在请求带头且库模式开启时出现。
-- **`library` 通道**：路径 `POST /api/v1/bridge/resources/skills/library/{list|diff|preview|review|rollback|remove|restore|kind|status}`，认证与 `bridge` 通道相同（`host-control` 挑战绑定路径和正文摘要）。Gateway 把主机身份映射为该主机固定所有者，要求独占、所有者成员启用、策略已应用，只能操作所有者的个人技能。`preview` 只接受 `publish`、`reject`、`rollback`、`remove`、`restore`、`kind`，`remove`、`restore` 只接受 `mode: "retire"`。`configure`、`fork`、`track`、本机卸载和上传、拉取不在该通道。库模式关闭时这些路径及其挑战申请与未知路径的响应完全相同。
+- **`library` 通道**：路径 `POST /api/v1/bridge/resources/skills/library/{list|diff|preview|review|rollback|remove|restore|kind|status|health}`，认证与 `bridge` 通道相同（`host-control` 挑战绑定路径和正文摘要）。Gateway 把主机身份映射为该主机固定所有者，要求独占、所有者成员启用、策略已应用，只能操作所有者的个人技能。`preview` 只接受 `publish`、`reject`、`rollback`、`remove`、`restore`、`kind`，`remove`、`restore` 只接受 `mode: "retire"`。`health` 为脱敏诊断心跳（仅接收配置状态/原因枚举、平台控制开关、接管状态、`gateway` 状态、授权与暂停码、工具与审批钩子注册状态、`nextAction` 及 `skillsCount`，不含路径、令牌或正文），由 Gateway 以服务端可信时间写入 `reportedAt` 并增量落表 `platform_skill_library_health`（不升 `user_version`）；`app`/`admin` 的 `list` 在库模式开启且请求携带 `x-cetus-skill-library` 时按当前 `platform_fixed_claims` 归属返回可选 `hostsHealth`（`library` 通道不返回，撤权或转授的主机自动隐藏）。`configure`、`fork`、`track`、本机卸载和上传、拉取不在该通道。库模式关闭时这些路径及其挑战申请与未知路径的响应完全相同。
 - **自动发布与目标**：库模式下所有者的个人技能视为自动发布，主机上传与首次导入一样处理。基线等于当前版本或首次导入、且依赖可解析即发布。去掉 `version` 后清单与文件树都与当前版本相同的候选返回 `state: "published"` 和当前 `releaseId`，不新建版本，也不把其他候选转为冲突。目标是所有者名下所有满足主机授权条件的电脑，主机策略回执成功和 `plan` 时补齐新电脑，已下架和本机卸载过的除外。
 - **`kind`**（`app`、`admin`、`library`）：先 `preview(action: "kind", change: {skillId, executors, bots})`，再提交 `{operationId, expectedRevision, skillId, executors, bots, changeDigest, confirmationId}`，结果 `{revision, releaseId?}`。`bots` 是 node 型目标。库模式要求 `executors` 含 `dsh`。执行端变化时 Gateway 从当前制品解包，改写 `manifest.yaml` 的执行端和版本（`k.<UTC 时间>.<树摘要前 8 位>`），重新打包并签名发布；加 `bot` 要求没有 `scripts/` 且允许模型调用。只改 `bots` 不发新版本。只含 `dsh` 的技能的 node 目标只记录「允许 Bot 发起」，不生成分发。
 - **`inventory`**（`bot-nodes`）：`{targetId}` → `{items: [{skillId, accountId, slug, name, description, version, requiredConnectors, bots: [{botId, spaceId}], hosts: [{hostId, installed}]}]}`，最多 200 项。只含以本节点为目标、执行端只有 `dsh` 的个人技能，按节点目标当前授权过滤。`installed` 表示该电脑最新分发不是移除，且已回报成功或仍装有旧版。旧 Gateway 返回 404，节点记为未知。
@@ -2441,3 +2486,12 @@ P8 [共享类型、配方目录和严格校验](../../packages/mobile-protocol/s
 **回执与控制。** 执行回执为七步完整快照，`journalSeq` 单调。相同序号相同内容按原回执返回，不同内容为 `operation/conflict`，旧序号为 `revision/conflict`。`control=continue` 才能开始下一步，`cancel` 要求回退并结束，`stop` 表示授权变化、审批过期或配置变化，停在步骤边界不再写入。审批过期或主机重新绑定后仍可取消并下发 `cancel`，该阶段只回收本 run 创建的资源，签入当前代次而不要求与审批相同。执行下发可带 `resume` 计数，主机在等待登录或手动操作时不自行重试，只在计数增加后重做等待中的步骤。配置变化后不再下发执行，只能取消。`failed`、`rolled-back`、`succeeded`、`cancelled`、`revoked` 等为终态。
 
 **离线核实。** `status` 增加 `contact`、`lastContactAt`、`offlineMs`、`occupied`、`sealed`、`revision` 和可选 `evidence`。签名投递携带 `journalRequired: true` 时禁止缺日志重建。原主机重联后先重新对账。主机以 `host-control` 证明向 `/api/v1/bridge/resources/environments/setup/evidence` 提交 `operationId, runId, hostId, instanceId, revision, evidenceId, recipeDigest, approvalId, journalSeq, lockGeneration, sealedAt, conclusion`，只接受 `stopped-verified`。证据有效期 120 秒。旧投递、继续、取消及回执在封存后失效。本人以同源 Web 会话与 CSRF 向 `/api/v1/me/resources/environments/setup/attest` 提交新操作号、运行号、主机、实例、最新修订、证据号和 `confirmed: true`。核对成功转 `abandoned`，不清理本机资源。两个操作均绑定当前身份并按操作号幂等，重联、配置变化或过期后须重新核实。登录授权只在主机内存中，线协议仍仅通过 `resume` 表达本人继续。
+
+## CET-055 派发前模型与思考强度（`bot/v1/dispatch-config` & `dispatch/config-v1`）
+
+两段独立协商、默认启用并可分别关闭，契约见 [bot-dispatch-config.ts](../../packages/mobile-protocol/src/bot-dispatch-config.ts)：
+
+1. **App ↔ Runtime**：`BOT_CAP_DISPATCH_CONFIG = "bot/v1/dispatch-config"`。精确分派 `bot/dispatch/{origin,options,prepare,preview,models,revise,confirm,dismiss,inspect,calls,personal/inspect}` 与 `bot/private/resolve`（位于 `bot/private/*` 与 `bot/coord/*` 前缀匹配之前）；`bot/private/lookup` 扩展 `origin`、`prepare`、`revise`、`confirm`、`dismiss` 命名空间；`bot/private/records` 仅在协商后附带严格校验的 `tasks[]`；`bot/private/changed` 新增 `kind: "task"`。
+2. **Runtime ↔ Gateway ↔ Bridge**：`BOT_DSH_CONFIG = "dispatch/config-v1"`，握手响应头 `x-cetus-dispatch-config`，同时带 `x-cetus-dispatch-route`（`ordinary` 或 `personal`）作为路由提示，节点仍需按签名租约和 Bridge 校验申请对应路由的配对租约。中继连接不转发升级头，保持 fail-closed。Gateway 在同一授权快照下经 `POST /api/v1/bot-nodes/dsh-config-leases` 签发配对的 `bot-dsh-lease` 与 `bot-dsh-config-lease`（域 `dsh`，`pairedLeaseId`、`pairedLeaseDigest`、`route`、`botId`、`policyRevision` 强绑定）。Bridge 路由白名单分列 `ordinary` 与 `personal`，提供 `dispatch/{catalog,open,send,inspect}`。强制策略启用时，列工作区、会话、待审批及个人队列只读观察也走同路由配对租约；旧版写入口被拒绝。
+3. **错误码与披露文案**：新增 `dispatch/config-mismatch` 与 `dispatch/config-unavailable`；面板固定提示 `BOT_DISPATCH_DISCLOSURE = "该电脑会话后续也沿用此配置，不改变电脑默认值和小鲸的对话模型"`。
+4. **状态边界**：`ordinary` 预览不含 `humanSource`/`executeBy`；`personal` 必须同时携带 `humanSource` 与 `executeBy` 且 `origin(recheck)` 不重复建会话或入队；`bot/dispatch/personal/inspect` 纯只读且返回正整数 `queueRevision`。`dispatch/inspect` 可选携带 `turnOutcome: "completed" | "failed" | "cancelled" | "interrupted" | "unknown"`，避免将失败/取消/中断误判为成功；`succeeded` 严格要求 `turnOutcome === "completed" && delivery === "accepted" && verification === "matched" && runId && evidenceRef`。`bot/dispatch/options` 与 `bot/dispatch/prepare`（`kind: "select"`）通过 `cursor` / `nextCursor` 支持全量主机、工作区和会话分页；`bot/private/actions` 在启用时为已核验纯文本用户消息签发 `kind: "dispatch"`。

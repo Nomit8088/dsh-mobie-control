@@ -985,6 +985,8 @@ test("inline 16:10 computer preview card lifecycle: live during/after turn, lock
   assert.match(records[0]?.summary ?? "", /Safari/);
 
   // User sends Turn 2 -> previous turn's inline card must immediately expire (live: false)
+  h.store.setForeground(true);
+  t.after(() => h.store.setForeground(false));
   const sent = await h.store.sendMessage("继续整理一下桌面");
   assert.equal(sent.ok, true);
   records = h.store.getSnapshot().active?.computerTurnRecords ?? [];
@@ -1104,6 +1106,8 @@ test("M4.1: BotStore preserves tool summaries, updates recentPreviews immediatel
   assert.equal(store.getSnapshot().recentPreviews?.[key]?.text, "你好，我可以协助操作 Mac mini。");
 
   // 2) Sending a message updates recentPreviews immediately before terminal
+  store.setForeground(true);
+  t.after(() => store.setForeground(false));
   const sent = await store.sendMessage("帮我检查 **磁盘空间**");
   assert.equal(sent.ok, true);
   assert.equal(store.getSnapshot().recentPreviews?.[key]?.text, "帮我检查 磁盘空间");

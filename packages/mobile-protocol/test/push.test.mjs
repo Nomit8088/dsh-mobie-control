@@ -6,7 +6,9 @@ import {
   parsePushEventResponse, parsePushPreferencesRequest, parsePushPreferencesResponse, parsePushProviderData,
   parsePushRecipientsRequest, parsePushRecipientsResponse, parsePushResolveRequest, parsePushResolveResponse,
   parsePushStatusRequest, parsePushStatusResponse, parseWebhookDeleteRequest, parseWebhookListResponse,
-  parseWebhookSaveRequest, parseWebhookTestResponse, pushEventIdentityBytes, PUSH_AUTHORIZATION_LIFETIME_MS,
+  parseWebhookSaveRequest, parseWebhookTestResponse, parseWebhookView,
+  BOT_GROUP_WEBHOOK_KINDS, BOT_WEBHOOK_KINDS,
+  pushEventIdentityBytes, PUSH_AUTHORIZATION_LIFETIME_MS,
   PUSH_EVENT_LIFETIME_MS, PUSH_MAX_RECIPIENTS,
 } from '../src/index.ts';
 
@@ -154,4 +156,40 @@ test('multi-provider capabilities, account authorizations, and webhook contracts
   assert.deepEqual(parseWebhookDeleteRequest({ schemaVersion: 1, webhookId }), { schemaVersion: 1, webhookId });
   assert.deepEqual(parseWebhookTestResponse({ schemaVersion: 1, webhookId, ok: true, errorCode: null, httpStatus: 200, webhook: view }),
     { schemaVersion: 1, webhookId, ok: true, errorCode: null, httpStatus: 200, webhook: view });
+
+  // CET-20 Stage 4: optional Bot & group webhook extensions remain strictly backward compatible.
+  assert.deepEqual(BOT_WEBHOOK_KINDS, ['bot/turn-ended', 'bot/confirm-request', 'bot/schedule-fired']);
+  assert.deepEqual(BOT_GROUP_WEBHOOK_KINDS, ['bot/group-message', 'bot/group-mention', 'bot/group-confirm-request']);
+
+  const botAndGroupReq = {
+    ...saveReq,
+    hostIds: [],
+    kinds: [],
+    includeBots: true,
+    botKinds: ['bot/confirm-request', 'bot/turn-ended'],
+    includeGroups: true,
+    groupKinds: ['bot/group-mention', 'bot/group-message'],
+  };
+  assert.deepEqual(parseWebhookSaveRequest(botAndGroupReq), botAndGroupReq);
+  assert.equal(parseWebhookSaveRequest({ ...botAndGroupReq, botKinds: [] }), null);
+  assert.equal(parseWebhookSaveRequest({ ...botAndGroupReq, groupKinds: [] }), null);
+  assert.equal(parseWebhookSaveRequest({ ...botAndGroupReq, botKinds: ['bot/task-milestone'] }), null);
+  assert.equal(parseWebhookSaveRequest({ ...botAndGroupReq, groupKinds: ['bot/unknown'] }), null);
+  assert.equal(parseWebhookSaveRequest({ ...botAndGroupReq, includeBots: false, includeGroups: false }), null);
+  assert.deepEqual(
+    parseWebhookSaveRequest({ ...saveReq, includeBots: false, botKinds: [], includeGroups: false, groupKinds: [] }),
+    { ...saveReq, includeBots: false, botKinds: [], includeGroups: false, groupKinds: [] },
+  );
+  const botAndGroupView = {
+    ...view,
+    hostIds: [],
+    kinds: [],
+    includeBots: true,
+    botKinds: ['bot/confirm-request'],
+    includeGroups: true,
+    groupKinds: ['bot/group-mention'],
+  };
+  assert.deepEqual(parseWebhookView(botAndGroupView), botAndGroupView);
+  assert.equal(parseWebhookView({ ...view, kinds: [] }), null);
+  assert.equal(parseWebhookView({ ...view, extra: 1 }), null);
 });

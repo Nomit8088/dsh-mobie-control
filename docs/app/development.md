@@ -1,5 +1,27 @@
 # App 开发、构建与交付
 
+## 新版私聊开关
+
+Expo 构建变量 `EXPO_PUBLIC_CETUS_PRIVATE_CHAT_V2`、`EXPO_PUBLIC_CETUS_REPLY_ACTIONS`、`EXPO_PUBLIC_CETUS_DISPATCH_CONFIG` 依次控制[新版私聊](usage.md#新版私聊)、[回复快捷操作](usage.md#回复下的快捷操作)和派发前配置。未设置或设为 `1` 时默认开启，设为 `0` 或其他无效值后重建会禁用对应功能及其下游。本机开关不能覆盖构建限制。关闭新版私聊可回到原屏。
+
+[启动流程](../../apps/mobile/src/bootstrap.ts)在创建连接前从安全存储载入[本机偏好](../../apps/mobile/src/chat/private-chat-variant.ts)，读取异常时本次关闭三项。保存后重新启动 App，界面、通知和能力协商共同使用新值。功能仍需节点[账号配置](../bot/architecture.md#私聊记录与人工审批)和实际权限。验证开关关闭、新端对旧节点、只读记录及完整协商。离线时不得保留可操作详情。页内草稿由 [PrivateDraft](../../apps/mobile/src/chat/private-draft.ts) 管理，步骤用[按回合订阅](../../apps/mobile/src/store/private-steps.ts)，查证表与普通历史分开。以下命令从仓库根目录导出只启用前两项的 Android JS（POSIX shell）。
+
+```bash
+EXPO_PUBLIC_CETUS_DISPATCH_CONFIG=0 pnpm --filter @dsh-mobile/mobile export:android
+```
+
+测试时分别省略快捷操作变量、设为 `0` 和设为 `1`，另验只开快捷操作、对端仅回显能力、缺记录或缺审批的[兼容组合](../shared/compatibility.md#私聊快捷操作的升级与回退)。在有引用、附件和半段草稿时点按，核对原题记录和输入状态。切题返回、断线重连或重启后只查原请求，不能用缓存按钮重发。
+
+[按钮状态](../../apps/mobile/src/store/reply-actions.ts)仅驻留当前连接，展示时从剩余有效时间扣除请求往返，并取租约、策略与动作到期时间的最早值。发出前先保存原题和点击请求号。出现「快捷操作未发送」时检查本机存储，出现「快捷操作待核实」时只刷新原记录。
+
+在仓库根运行 `pnpm typecheck:app`、`node --test apps/mobile/test/private-*.test.mjs apps/mobile/test/bot-reply-*.test.mjs` 和 `EXPO_PUBLIC_CETUS_PRIVATE_CHAT_V2=1 pnpm --filter @dsh-mobile/mobile export:android`。组件夹具模拟视口、测量与原生输入。Android 还要以实机检查中文输入法、长按选区、键盘和底部手势、旋转、深色与大字、TalkBack 焦点、冷暖唤起、弱网恢复及帧耗时。原型与 JS 导出均不能替代此项。
+
+重连时清除可见步骤，重新获权后读回当前回合。用工具调用号合并进度，推送序号和账本修订各自比较。对同题、同空间与上下文、同回合的同一调用，已批准的卡和操作均证实执行中时，运行状态优先于迟到的等待帧。仅收到批准不能推断已执行，其他仍需确认的卡继续提示等待。同一登录、设备登记、节点与 Bot 授权范围内，按话题和回合保留手动展开状态。失权清空。历史重查在当前回合忙碌时禁用。电脑预览和目标选择器继续接收阶段变化。
+
+[交互回归](../../apps/mobile/test/private-step-review.test.mjs)默认运行重连、按钮及业务控件测试。额外的渲染计数要求 Node 能解析匹配的 React 与 `react-test-renderer`。原生点击还需在已有 Android 工程和 SDK 的环境从仓库根执行 `apps/mobile/android/gradlew -p apps/mobile/android --offline :dsh-mobile-native:testDebugUnitTest`，并核对[后台通知和冷启动](../shared/platform.md#独立审批事件)。
+
+## 原话题与跨话题跟进
+
 [跨话题跟进](../../apps/mobile/src/store/bot-coord-topics.ts)限显式协商后的当前授权连接。以原目标和事件序号读取时间线，单独保留内存视图。切换连接、话题和权限时丢弃迟到结果。任务行打开只读面板，后台摘要不得调用手动创建、切题、订阅或消息恢复。明确的进度问句走只读 RPC，结果不写聊天缓存。运行 `node --test apps/mobile/test/p5-*.test.mjs` 核对签名回环和组件操作，真机另测输入法、滚动锚点、流式增长及 TalkBack。
 
 本机清空成功或收到[同话题失效通知](../shared/protocol.md#原话题异步跟进)时立即更换跟进绑定，丢弃旧预览、决定和迟到读取。首次认领响应只证明决定已被接收，补读后以原事项和事件为准。多卡不能按标题、会话或返回顺序配对。用 `node --test apps/mobile/test/p4-*.test.mjs` 覆盖签名回环、实际卡片、断线和多端交错。
@@ -20,7 +42,7 @@
 
 ## 工作台会话协作
 
-工作台的[时间线页面](../../apps/mobile/src/ui/codex/TimelineModal.tsx)与[会话活动页面](../../apps/mobile/src/ui/codex/SessionActivityScreen.tsx)使用[业务状态](../../apps/mobile/src/store/platform-business.ts)和[协作协议](../shared/protocol.md#工作台会话协作)。`showSessionGoal` 控制时间线或原计划的顶部入口，Agent Team 读取当前主会话的宿主设置。回归时覆盖跨电脑与会话切换、连接代次变化、旧读取晚于更新返回、仅有读取能力和回执丢失。验证报告层级、变长周期、空档、缩放和未加载的子报告。子代理要分别测试空闲与运行中直发、单次只读、结果未知和返回主会话。真机与宿主验收状态见[现状表](../shared/feature-matrix.md)。
+工作台的[时间线页面](../../apps/mobile/src/ui/codex/TimelineModal.tsx)与[会话活动页面](../../apps/mobile/src/ui/codex/SessionActivityScreen.tsx)使用[业务状态](../../apps/mobile/src/store/platform-business.ts)和[协作协议](../shared/protocol.md#工作台会话协作)。`showSessionGoal` 控制时间线或原计划的顶部入口，Agent Team 读取当前主会话的宿主设置，新建会话草稿（`new-session-draft.ts`）另支持在首发前保存三态 Team 预设（`teamEnabled?: boolean`）并按「创建 → 应用并回读 → 发送」顺序执行。`PlatformBusinessRpcError` 保留 `details`，`loadCapabilities` 保存 `host.dshVersion` 供核查。回归时覆盖跨电脑与会话切换、连接代次变化、旧读取晚于更新返回、仅有读取能力、错误分类与回读一致、新建会话首发前 Team 预设应用与失败不重发、以及回执丢失。验证报告层级、变长周期、空档、缩放和未加载的子报告。子代理要分别测试空闲与运行中直发、单次只读、结果未知和返回主会话。真机与宿主验收状态见[现状表](../shared/feature-matrix.md)。
 
 ## 环境与入口
 
@@ -126,7 +148,8 @@ CETUS_GRADLE_MIRROR=https://mirrors.cloud.tencent.com/gradle \
 - [通知设置适配器](../../apps/mobile/src/native/notification-settings.ts)复用已安装原生模块读取 Android 应用通知总开关、通道、后台服务和系统限制，页面进入及 App 回到前台时刷新。旧包缺少读数时保留未知，打开通知设置失败时由 React Native 尝试打开应用详情。支持本机试发，以及逐台持久化的后台连接和提醒偏好。[现状表](../shared/feature-matrix.md#当前实现)
 
 - [连接协调器](../../apps/mobile/src/transport/platform-connections.ts)为当前登录、登记代次及电脑共用一个已通过 `mobile/v3` 握手的 socket。会话、概览和后台分别占用，最后一个占用释放后关闭。前台和已取得后台占用的连接使用同一份[应用层心跳](../../apps/mobile/src/protocol/platform-client.ts)，空闲时发 `ping`，回到前台时尽快探活。连续两次等不到匹配的 `pong`，期间也没有有效 RPC 响应，连接协调器只关闭该电脑的连接。
-- 后台连接由 [App 协调器](../../apps/mobile/src/store/platform-background.ts)与 [Android 服务](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/CetusBackgroundService.kt)共同管理，单服务最多同时拨号两台。[Android 原生模块](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/DshMobileNativeModule.kt)须将 `platformNotificationsSetLogin` 的布尔结果返回给 JS。登录校验成功且当前连接绑定原生通知作用域后，协调器才请求启动服务。暂时无法核实 overlay 时保留已有连接，待网络恢复后再拨号。服务运行期间仍定期核实登记和电脑状态，明确失权结束该电脑的连接和通知。
+- 后台连接由 [App 协调器](../../apps/mobile/src/store/platform-background.ts)与 [Android 服务](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/CetusBackgroundService.kt)共同管理，支持三种模式：`dsh`（既有电脑长连，单服务最多同时拨号两台）、`events`（纯 Bot / 无 GMS 轻量事件流保活，凭 `PlatformNotificationInbox.isVerifiedEventsLogin(loginKey)` 启动，**无需电脑 anchor 或内嵌 Tailscale**）与 `both`（合并常驻通知文案）。[Android 原生模块](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/DshMobileNativeModule.kt)须将 `platformNotificationsSetLogin` 的布尔结果返回给 JS，并暴露 `showEventNotification` 供 [事件流客户端](../../apps/mobile/src/transport/app-event-stream.ts) 经 [通知中心](../../apps/mobile/src/store/notification-center.ts) 发布后台脱敏系统通知（受 `processEpoch`、`bootSignature`、`expiresAt`、605s 原子去重及锁屏 `VISIBILITY_PRIVATE` + 固定 `PublicVersion` 约束）。通知偏好（含 `backgroundEventsEnabled`、隐私两档、免打扰与静默时段、对象静音与未读计数）由 [notification-prefs.ts](../../apps/mobile/src/store/notification-prefs.ts) 按 `(platformOrigin, accountId)` 隔离持久化；点击通知由 [AppNavigator](../../apps/mobile/src/screens/AppNavigator.tsx) 统一路由至 [notification-navigation.ts](../../apps/mobile/src/store/notification-navigation.ts)。
+- 专项回归入口：`node --test apps/mobile/test/{notification-prefs,notification-center,notification-navigation,notification-stage2,app-event-stream,background-events-stage4,platform-webhooks,ui.notification-banner}.test.mjs`；Kotlin 原生策略单测位于 `apps/mobile/modules/dsh-mobile-native/android/src/test/java/dev/dshmobile/nativemod/`（`CetusBackgroundPolicyTest`、`NotificationActionPolicyTest`、`CetusPushPolicyTest`、`PublicWssPolicyTest`）。
 - 在线提醒按绑定及连接代次记录。`notification/subscribe` 的补收结果静默应用，`notification/pending` 仅通知当前仍可处理的实时事项。点击后读回获授权会话及待处理项，审批和回答在 Chat 内结算。[共享协议](../shared/protocol.md#515-主会话回合结束通知)
 
 ### 可选 FCM 构建
@@ -205,7 +228,7 @@ App 版本源为包版本、Expo 版本及 `APP_VERSION_FALLBACK`。每次发布
 
 ## 私聊回复与阅读定位
 
-- **私聊回复计划**已接入[聊天屏](../../apps/mobile/src/screens/BotChatScreen.tsx)的 `PRIVATE_REPLY_GROUPS` 开关。开发态默认开启，正式构建默认关闭。设为 `false` 后重新加载，直接回到 `ChatBubbleRow` 和 `source`，不构造计划。私聊历史助手和公开流式正文使用[回复组](../../apps/mobile/src/ui/codex/BotReplyGroup.tsx)，包括可读离线历史。用户、群聊、工作台与本机助手沿用原入口。
+- **私聊回复计划**沿用[新版私聊开关](#新版私聊开关)。[聊天屏](../../apps/mobile/src/screens/BotChatScreen.tsx)在新版私聊中对历史助手和公开流式正文使用[回复组](../../apps/mobile/src/ui/codex/BotReplyGroup.tsx)，包括可读离线历史。用户、群聊、工作台与本机助手沿用原入口。
   - [解析器](../../apps/mobile/src/ui/codex/markdown.ts)的 `parseMarkdownWithPositions(text)` 在顶层节点外记录原文 UTF-16 半开区间，旧 `parseMarkdown(content, depth)` 和渲染器的 `source` 入口保持原行为。[planReply](../../apps/mobile/src/chat/bot-reply-plan.ts) 支持 `turnId`，由 [BotStore](../../apps/mobile/src/store/bot-store.ts) 通过终帧和消息对象的弱引用关联运行，缺少可信关联的历史只按 `messageId` 一条一组。仅传公开正文 `text`、原消息 ID、隔离键 `scope` 和修订 `sourceRevision`。流中修订用序号，历史用正文，等长替换也会更新。按平台、账号及其代次、节点、Bot、话题、消息或话题空间与连接状态隔离。连接代次和话题变化时失效，别名、行窗和锚点不写入缓存。
   - [MarkdownBlock](../../apps/mobile/src/ui/codex/MarkdownBlock.tsx) 直接渲染 `parts[].nodes`，按 `bubble`、`wide`、`outer` 分别排头像旁气泡、宽块和外侧短泡。计划在位置解析时启用 `{ literalMath: true }`，在原容器内逐字保留公式，单个美元符不跨块配对。连续标题与正文合排，标题后的表格和代码各自独立，标题与这些结构均用宽布局。空正文无片段，附件、来源、审批和工具仍走原事件。
   - 整组复制取原文，段复制取 `text.slice(start, end)`，代码按钮优先取代码节点的 `rawContent`，保留代码内的换行和空白。截断时注明仅复制已加载部分。离线禁外链。[剪贴板适配器](../../apps/mobile/src/plugins/clipboard.ts)通过 `available` 检查 `setPluginCopyOwner` 和 `copyPluginText` 是否均存在，不试写。旧实现可省略标记。无适配器或任一原生方法缺失时，新组隐藏整组和分段复制及对应读屏动作，仅在用户点「分享代码」时将代码正文交给系统分享。取消或分享失败不报告复制成功。具备复制能力时等待原生写入完成，保留原点击的 3 秒期限及所有者校验。拒绝、过期、撤权或所有者失效均不重试、不续期、不转分享。

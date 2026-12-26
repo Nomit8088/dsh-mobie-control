@@ -159,5 +159,5 @@ test('node configuration: taskWrites stays off unless dispatch is enabled and ta
   }
   // Unrelated invalid dispatch settings keep their original message.
   assert.throws(() => validateBotRuntimeConfig({ ...base, dshDispatch: { enabled: true, mode: 'other' } }),
-    /dshDispatch requires an enabled flag and a direct or relay mode/);
+    /dshDispatch requires a boolean enabled flag if supplied and a direct or relay mode/);
 });

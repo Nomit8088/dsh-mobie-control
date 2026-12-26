@@ -71,10 +71,12 @@ export type PlatformBusinessRpcView = Pick<PlatformBusinessRpc, "request" | "ret
 
 export class PlatformBusinessRpcError extends Error {
   readonly code: string;
-  constructor(code: string) {
+  readonly details?: Readonly<Record<string, unknown>>;
+  constructor(code: string, details?: Readonly<Record<string, unknown>>) {
     super(code);
     this.code = code;
     this.name = "PlatformBusinessRpcError";
+    if (details !== undefined) this.details = details;
   }
 }
 
@@ -249,8 +251,10 @@ export class PlatformBusinessRpc {
     if (pending.isCurrent?.() === false) pending.finish(new PlatformBusinessRpcError("resource/not-found"));
     else if (frame.ok === true) pending.finish(null, frame.value);
     else {
-      const code = frame.ok === false ? businessRecord(frame.error)?.code : undefined;
-      pending.finish(new PlatformBusinessRpcError(typeof code === "string" ? code : "protocol/bad-frame"));
+      const error = frame.ok === false ? businessRecord(frame.error) : undefined;
+      const code = error?.code;
+      const details = businessRecord(error?.details);
+      pending.finish(new PlatformBusinessRpcError(typeof code === "string" ? code : "protocol/bad-frame", details));
     }
   }
 

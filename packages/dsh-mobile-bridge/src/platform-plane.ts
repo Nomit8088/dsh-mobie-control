@@ -21,6 +21,7 @@ import {
   CAP_SKILL_LIBRARY_V1,
   parseSkillRequest,
   SKILL_LIBRARY_HEADER,
+  type SkillLibraryHealthReport,
   type SkillMethod,
   isPlatformBase64url,
   platformCanonicalJson,
@@ -174,6 +175,10 @@ export interface PlatformPlaneOptions {
   taskInteractions?: boolean;
   /** P4-D read-only deliverable export (`task/export/list`, `task/export/chunk`); default off. */
   taskExports?: boolean;
+  /** CET-055 mandatory paired dispatch-config enforcement; default off. */
+  dispatchConfigMandatory?: boolean;
+  /** Optional strict route pin matching Bridge personalBot configuration. */
+  dispatchConfigRoute?: "ordinary" | "personal";
   hostId: string;
   hostName: string;
   hostIdentity: { publicKey: Uint8Array; privateKey: Uint8Array };
@@ -687,11 +692,22 @@ export class PlatformPlane {
                   || (this.taskExportsActive && taskExportMethods.some(m => m === payload.requestedCaps[0]))
                   || (this.taskWrites && taskCommandMethods.some(m => m === payload.requestedCaps[0]))));
         },
+        configMandatory: options.dispatchConfigMandatory === true,
         leaseError: (lease, time) => {
           if (this.taskDiscovery || this.taskWrites || this.taskInteractions || this.taskExports) return "permission/denied";
           const keyset = this.trust.keyset;
           if (!keyset) return "authority/unavailable";
           const checked = verifyPlatformSigned(lease, { purpose: "bot-dsh-lease", issuer: this.platformId,
+            audience: { kind: "host", hostId: this.hostId }, keyset, time, verify: this.verify });
+          if (checked.ok) return undefined;
+          if (checked.error === "auth/unknown-kid") this.refreshKeysetSoon();
+          return checked.error;
+        },
+        configLeaseError: (lease, time) => {
+          if (this.taskDiscovery || this.taskWrites || this.taskInteractions || this.taskExports) return "permission/denied";
+          const keyset = this.trust.keyset;
+          if (!keyset) return "authority/unavailable";
+          const checked = verifyPlatformSigned(lease, { purpose: "bot-dsh-config-lease", issuer: this.platformId,
             audience: { kind: "host", hostId: this.hostId }, keyset, time, verify: this.verify });
           if (checked.ok) return undefined;
           if (checked.error === "auth/unknown-kid") this.refreshKeysetSoon();
@@ -755,7 +771,7 @@ export class PlatformPlane {
    * carries the library header, and the `library` methods are served only by a Gateway that echoes it.
    */
   skillChannel(options: { library?: boolean } = {}): Pick<SkillConsumerOptions, 'targetId' | 'kind' | 'trust' | 'request' | 'authority' | 'capabilities'>
-    & { upload: SkillUploadRequest; library: SkillLibraryRequest; accountId(): string | undefined } {
+    & { upload: SkillUploadRequest; library: SkillLibraryRequest; health?(report: SkillLibraryHealthReport): Promise<unknown>; accountId(): string | undefined } {
     const hostId = this.hostId;
     const libraryMode = options.library === true;
     const owner = () => {
@@ -841,6 +857,7 @@ export class PlatformPlane {
       // Local edits: the same host identity and checks, limited to the upload methods and their status.
       upload: (method, data) => send(method, data, ['begin', 'upload', 'candidate', 'status'], ['begin', 'upload', 'candidate']),
       library,
+      ...(libraryMode ? { health: (report: SkillLibraryHealthReport) => library('health', report) } : {}),
       accountId: () => owner()?.accountId,
     };
   }
@@ -1110,8 +1127,8 @@ export class PlatformPlane {
   }
 
   /** A fresh proof transcript on the independent Bot socket. Bind refusal is offered only to task writers that can decide. */
-  createBotDshHandshake(tasks = false, bindRefusal = false): BotDshHandshake {
-    return new BotDshHandshake(this.admission, this.hostSigner, tasks, this.taskWrites, bindRefusal && this.taskWrites);
+  createBotDshHandshake(tasks = false, bindRefusal = false, expectedRoute?: "ordinary" | "personal"): BotDshHandshake {
+    return new BotDshHandshake(this.admission, this.hostSigner, tasks, this.taskWrites, bindRefusal && this.taskWrites, expectedRoute);
   }
 
   /** A fresh handshake session for one mobile/v3 connection. */

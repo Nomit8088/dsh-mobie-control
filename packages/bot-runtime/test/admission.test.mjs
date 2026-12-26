@@ -8,6 +8,12 @@ import {
   BOT_CAP_BROWSER,
   BOT_CAP_CHAT_FEATURES,
   BOT_CAP_CORE,
+  BOT_CAP_GROUPS,
+  BOT_CAP_PRIVATE_APPROVAL,
+  BOT_CAP_PRIVATE_RECORDS,
+  BOT_CAP_REPLY_ACTIONS,
+  BOT_CAP_THREAD_SUGGEST,
+  BOT_CAP_THREADS,
   BOT_CAP_PERSONAL_SETTINGS,
   BOT_CAP_REASONING,
   BOT_CAP_SCHEDULES,
@@ -91,6 +97,7 @@ function createAdmissionFixture(overrides = {}) {
     platformId,
     platformOrigin,
     dataDir: dir,
+    ...(overrides.privateChat ? { privateChat: overrides.privateChat(accountId) } : {}),
     systemPrompt: "LOCAL_SECRET_SYSTEM_PROMPT_DO_NOT_LEAK",
     providers: {
       openai: { providerId: "openai", apiKey: "sk-secret-must-never-leak" },
@@ -703,15 +710,79 @@ describe("reasoning effort config and handshake context", () => {
     assert.equal(code([{ id: "openai/gpt-4.1-mini", reasoningEfforts: "low" }]), "protocol/args-invalid");
   });
 
-  const handshake = (fx, caps) => {
+  const signedSession = (fx, caps) => {
     const app = fx.createAppClient();
     const node = fx.controller.createHandshakeSession();
     const step1 = node.handleOffer(app.createOffer(caps));
     const appRes = app.respondToChallenge(step1.frame);
     const step2 = node.handleHello(appRes.hello);
     assert.equal(step2.ok, true, JSON.stringify(step2));
-    return step2.session.context;
+    return step2.session;
   };
+  const handshake = (fx, caps) => signedSession(fx, caps).context;
+  test("A08 signed private offers default on for authorized accounts and still require peer prerequisites", t => {
+    const caps = [BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL];
+    const setup = privateChat => {
+      const fx = createAdmissionFixture({ privateChat });
+      t.after(fx.cleanup);
+      return fx;
+    };
+    const expect = (ctx, records, approval) => {
+      for (const [enabled, marker, cap] of [[records, "privateRecords", BOT_CAP_PRIVATE_RECORDS], [approval, "privateApproval", BOT_CAP_PRIVATE_APPROVAL]]) {
+        assert.equal(Object.hasOwn(ctx, marker), enabled);
+        assert.equal(ctx[marker] === true, enabled);
+        assert.equal(ctx.negotiatedCaps.includes(cap), enabled);
+      }
+    };
+    expect(handshake(setup(), caps), true, true);
+    expect(handshake(setup(() => ({ records: false })), caps), false, false);
+    expect(handshake(setup(() => ({ accountIds: [], records: true, approval: true })), caps), false, false);
+    expect(handshake(setup(id => ({ accountIds: [id], records: true, approval: false })), caps), true, false);
+    const full = setup(id => ({ accountIds: [id], records: true, approval: true }));
+    expect(handshake(full, [BOT_CAP_CORE, BOT_CAP_THREADS]), false, false);
+    expect(handshake(full, caps.filter(c => c !== BOT_CAP_THREADS)), false, false);
+    expect(handshake(full, caps.filter(c => c !== BOT_CAP_PRIVATE_RECORDS)), false, false);
+    expect(handshake(full, caps.filter(c => c !== BOT_CAP_PRIVATE_APPROVAL)), true, false);
+    expect(handshake(full, caps), true, true);
+    const anchor = signedSession(full, [...caps, BOT_CAP_GROUPS]);
+    expect(anchor.context, true, true);
+    const speaker = full.controller.resolveGroupSpeaker(anchor, full.botId);
+    assert.ok(speaker);
+    expect(speaker.context, false, false);
+    expect(anchor.context, true, true);
+  });
+  test("B01 signed reply-action negotiation requires both switches, records and the account, independently of thread suggestions", t => {
+    const setup = privateChat => {
+      const fx = createAdmissionFixture({ privateChat });
+      t.after(fx.cleanup);
+      return fx;
+    };
+    const caps = [BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_REPLY_ACTIONS, BOT_CAP_THREAD_SUGGEST];
+    const check = (ctx, enabled, suggest) => {
+      assert.equal(Object.hasOwn(ctx, "replyActions"), enabled);
+      assert.equal(ctx.replyActions === true, enabled);
+      assert.equal(ctx.negotiatedCaps.includes(BOT_CAP_REPLY_ACTIONS), enabled);
+      assert.equal(ctx.negotiatedCaps.includes(BOT_CAP_THREAD_SUGGEST), suggest);
+    };
+    check(handshake(setup(), caps), true, true);
+    check(handshake(setup(id => ({ accountIds: [id] })), caps), true, true);
+    for (const patch of [{ replyActions: false }, { accountIds: [], replyActions: true }]) {
+      check(handshake(setup(id => ({ records: true, accountIds: [id], ...patch })), caps), false, true);
+    }
+    const fx = setup(id => ({ records: true, accountIds: [id], replyActions: true }));
+    for (const patch of [{ records: false }, { replyActions: "true" }, { replyActions: 1 }]) {
+      assert.throws(() => validateBotRuntimeConfig({ ...fx.config, privateChat: { ...fx.config.privateChat, ...patch } }),
+        { code: "protocol/args-invalid" });
+    }
+    for (const cap of [BOT_CAP_THREADS, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_REPLY_ACTIONS, BOT_CAP_THREAD_SUGGEST]) {
+      check(handshake(fx, caps.filter(c => c !== cap)), cap === BOT_CAP_THREAD_SUGGEST, cap !== BOT_CAP_THREADS && cap !== BOT_CAP_THREAD_SUGGEST);
+    }
+    const anchor = signedSession(fx, [...caps, BOT_CAP_GROUPS]);
+    check(anchor.context, true, true);
+    assert.equal(anchor.context.privateApproval, undefined);
+    check(fx.controller.resolveGroupSpeaker(anchor, fx.botId).context, false, true);
+    check(anchor.context, true, true);
+  });
   test("chat features describe actual public web wiring and supported attachments only for an offering client", () => {
     const vision = "openai/gpt-4.1-mini";
     const fx = createAdmissionFixture({

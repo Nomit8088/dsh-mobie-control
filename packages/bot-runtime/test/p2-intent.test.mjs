@@ -35,6 +35,8 @@ test("T20 consultation, delegation and chat only select tools, never start or ca
   assert.ok(fixture(false).project("帮我修复首页代码").tools.bot_dsh_dispatch.requireApproval);
   const ordinary = fixture(false).project("Please ask DSH to update the docs", scope, false);
   assert.equal(ordinary.tools.bot_dsh_dispatch.requireApproval, true);
+  assert.equal(ordinary.tools.bot_dsh_stop.requireApproval, true);
+  assert.ok(ordinary.tools.bot_dsh_read);
   const legacy = project("Check the selected DSH development host.", scope, false);
   assert.equal(legacy.tools.bot_dsh_dispatch, undefined);
   assert.equal(legacy.tools.bot_dsh_personal, undefined);
@@ -175,6 +177,51 @@ test("dynamic projection preserves the authorized Computer family and browser ac
   assert.deepEqual(Object.keys(project("帮我处理一下", scope, true, "检查 Mac 屏幕").tools), []);
   assert.deepEqual(Object.keys(project("Mac mini 有几个工作区？", scope, true).tools), ["bot_dsh_read"]);
   assert.deepEqual(Object.keys(project("查看 DSH 主机", scope, true).tools), ["bot_dsh_read"]);
+  assert.deepEqual(Object.keys(project("查看 DSH 电脑桌面", scope, true).tools), ["bot_dsh_read"]);
+  assert.deepEqual(Object.keys(project("看一下我的电脑", scope, true).tools), ["bot_dsh_read"]);
+
+  // CET-16: bare control clicks, explicit desktop + "电脑", quoted labels, native apps, and follow-up turns
+  const guiExpected = ["bot_computer_app", "bot_computer_keyboard", "bot_computer_mouse", "bot_computer_observe", "bot_computer_profile"];
+  for (const text of [
+    "点击确定",
+    "点击“确定”",
+    "click OK",
+    "查看我的电脑屏幕并点击确定",
+    "看看电脑桌面上的确定按钮并点击",
+    "在副屏弹窗里点一下确定",
+    "打开计算器并点击 1",
+  ]) {
+    assert.deepEqual(Object.keys(project(text, scope, true).tools), guiExpected, `dynamic should expose GUI tools for: ${text}`);
+  }
+  // Negated, advice, and quoted-data phrases must NOT expose computer tools.
+  for (const text of [
+    "不要点击确定",
+    "怎么点击确定",
+    "总结这段话：点击确定",
+    "不要点击确定按钮",
+    "怎么点击确定按钮",
+    "不要操作屏幕",
+    "如何设计弹窗按钮",
+    "总结这段话：点击确定按钮",
+  ]) {
+    assert.equal(Object.keys(project(text, scope, true).tools).some(k => k.startsWith("bot_computer_")), false, `should not expose computer tools for: ${text}`);
+  }
+  // Follow-up turn within same scope retains GUI tools; another scope or after clear() does not.
+  const follow = fixture(true);
+  for (const name of [
+    "computer_profile", "computer_exec", "computer_observe", "computer_mouse", "computer_keyboard", "computer_app",
+  ]) follow.tools[`bot_${name}`] = {};
+  assert.deepEqual(Object.keys(follow.project("检查 Mac 屏幕", scope, true).tools), guiExpected);
+  assert.deepEqual(Object.keys(follow.project("再点一次", scope, true).tools), guiExpected);
+  const otherScope = JSON.stringify(["node", "acc2", "bot", "cap"]);
+  assert.equal(Object.keys(follow.project("再点一次", otherScope, true).tools).some(k => k.startsWith("bot_computer_")), false);
+  // Non-dynamic personal/resolver mode with quoted control label still exposes GUI tools.
+  const personal = fixture(false);
+  personal.tools.bot_dsh_personal = { inputSchema: z.strictObject({ action: z.literal("inspect") }), execute: async () => ({}) };
+  for (const name of ["computer_profile", "computer_observe", "computer_mouse", "computer_keyboard", "computer_app"]) {
+    personal.tools[`bot_${name}`] = {};
+  }
+  assert.deepEqual(Object.keys(personal.project("点击“确定”", scope, false).tools), guiExpected);
 });
 
 test("approved connectors still limit CLI commands and Google services by intent", async () => {
@@ -230,12 +277,96 @@ test("Direction A natural-language session creation and dispatch allow task-body
   for (const refused of ["查 DSH 主机，不要派发", "不要改代码，给点建议", "帮我修复首页代码，先征得我的同意", "Mac mini 在线吗？"]) {
     assert.equal(project(refused).tools.bot_dsh_dispatch, undefined, refused);
   }
-  // Ambiguous follow-up after enabling DSH keeps read-only bot_dsh_read (never write tools) in non-dynamic mode.
-  for (const followUp of ["现在再看一下", "现在再看看？我已经授权了"]) {
-    const res = project(followUp, scope, false);
-    assert.ok(res.tools.bot_dsh_read, followUp);
-    assert.equal(res.tools.bot_dsh_dispatch, undefined, followUp);
-    assert.equal(res.tools.bot_dsh_personal, undefined, followUp);
-    assert.equal(res.tools.bot_dsh_read.inputSchema.safeParse({ action: "list_workspaces", hostId }).success, true, followUp);
+  // Default static approval-gated mode (dynamic=false, non-personal, non-aggregate):
+  // mount authorized DSH read/dispatch/stop tools directly from authorization facts
+  // (no Chinese regex gate), while keeping approval cards, host pinning, and explicit-route/host refusals.
+  for (const text of [
+    "现在再看一下",
+    "现在再看看？我已经授权了",
+    "今天好累",
+    "帮我在 `dsh-mobie-control` 跑个单测看看有没有挂",
+    "把刚才那个还在跑的任务停了吧",
+    "能不能帮我在 Mac mini 上新开个会话查下报错？",
+  ]) {
+    const res = project(text, scope, false);
+    assert.ok(res.tools.bot_dsh_read, text);
+    assert.equal(res.tools.bot_dsh_dispatch?.requireApproval, true, text);
+    assert.equal(res.tools.bot_dsh_stop?.requireApproval, true, text);
+    assert.equal(res.tools.bot_dsh_personal, undefined, text);
+    assert.equal(res.tools.bot_dsh_read.inputSchema.safeParse({ action: "list_workspaces", hostId }).success, true, text);
+    assert.equal(res.tools.bot_dsh_read.inputSchema.safeParse({ action: "get_timeline_summary", hostId, sessionId: "s1" }).success, true, text);
+    assert.equal(res.tools.bot_dsh_dispatch.inputSchema.safeParse({
+      action: "create_and_send", hostId, workspaceId: "ws", instruction: "run tests",
+    }).success, true, text);
+    assert.equal(res.tools.bot_dsh_dispatch.inputSchema.safeParse({
+      action: "create_and_send", hostId, workspaceId: "ws", cwd: "/", instruction: "run tests",
+    }).success, false, text);
+    assert.equal(res.tools.bot_dsh_dispatch.inputSchema.safeParse({
+      action: "send_to_session", hostId: `h_${"b".repeat(32)}`, sessionId: "s1", instruction: "run tests",
+    }).success, false, text);
   }
+  assert.deepEqual(project("帮我在 Mac mini 上建个任务", scope, false, undefined, new Set()).tools, {});
+  assert.deepEqual(project(`帮我在 h_${"b".repeat(32)} 修复首页代码`, scope, false).tools, {});
+  assert.deepEqual(project("帮我修复首页代码，走受管任务", scope, false).tools, {});
+  assert.deepEqual(project("帮我修复首页代码，用个人队列", scope, false).tools, {});
+});
+
+test("Option 1 static mode allows cross-tool A2A collaboration while keeping unapproved write connectors read-only", async () => {
+  const { tools, project } = fixture(false);
+  const execute = async input => input;
+  tools.bot_schedule_create = { requireApproval: true, execute };
+  tools.bot_memory_save = { requireApproval: false, execute };
+  tools.bot_web_search = { requireApproval: false, execute };
+  tools.bot_feishu_cli = { inputSchema: z.strictObject({ args: z.array(z.string()) }), execute };
+  tools.bot_github_cli = { inputSchema: z.strictObject({ args: z.array(z.string()) }), execute };
+  tools.bot_google_workspace = {
+    inputSchema: z.strictObject({
+      service: z.enum(["gmail", "calendar", "drive"]),
+      action: z.enum(["read", "search", "send", "create_event", "delete_event", "create_file"]),
+      body: z.string().optional(),
+      summary: z.string().optional(),
+    }),
+    execute,
+  };
+  tools.bot_mail = {
+    inputSchema: z.strictObject({
+      action: z.enum(["list_folders", "list", "search", "read", "send", "delete"]),
+      body: z.string().optional(),
+    }),
+    execute,
+  };
+
+  for (const text of [
+    "看下 Mac mini 的任务进度，顺便建个 10 分钟后的提醒再复查，并记住以后默认看 `dsh-mobie-control`",
+    "帮我查下 GitHub issue #12，然后给 Mac mini 建个任务修一下",
+    "查看飞书日程，顺便查下 Mac mini 上的工作区状态",
+    "查一下我邮箱里的最新需求，然后帮我查下 Mac mini 任务进度",
+  ]) {
+    const selected = project(text, scope, false).tools;
+    for (const expected of [
+      "bot_dsh_read", "bot_dsh_dispatch", "bot_dsh_stop",
+      "bot_schedule_create", "bot_memory_save", "bot_web_search",
+      "bot_feishu_cli", "bot_github_cli", "bot_google_workspace", "bot_mail",
+    ]) {
+      assert.ok(selected[expected], `${expected} should be mounted for: ${text}`);
+    }
+    assert.equal(selected.bot_dsh_dispatch.requireApproval, true);
+    assert.equal(selected.bot_dsh_stop.requireApproval, true);
+    // Unapproved external write connectors stay strictly read-only on cross-tool turns.
+    await selected.bot_feishu_cli.execute({ args: ["calendar", "+agenda"] });
+    await assert.rejects(selected.bot_feishu_cli.execute({ args: ["im", "+messages-send"] }), { code: "permission/denied" });
+    await selected.bot_github_cli.execute({ args: ["issue", "list"] });
+    await assert.rejects(selected.bot_github_cli.execute({ args: ["issue", "create"] }), { code: "permission/denied" });
+    await selected.bot_google_workspace.execute({ service: "calendar", action: "read" });
+    await assert.rejects(selected.bot_google_workspace.execute({ service: "gmail", action: "send", body: "x" }), { code: "permission/denied" });
+    await selected.bot_mail.execute({ action: "read" });
+    await assert.rejects(selected.bot_mail.execute({ action: "send", body: "x" }), { code: "permission/denied" });
+  }
+
+  // Explicit connector write request still unlocks only the requested service/action while keeping DSH available.
+  const calendarTurn = project("请创建 Google 日历事件", scope, false).tools;
+  assert.ok(calendarTurn.bot_dsh_read && calendarTurn.bot_dsh_dispatch);
+  await calendarTurn.bot_google_workspace.execute({ service: "calendar", action: "create_event", summary: "sync" });
+  await assert.rejects(calendarTurn.bot_google_workspace.execute({ service: "calendar", action: "delete_event" }), { code: "permission/denied" });
+  await assert.rejects(calendarTurn.bot_google_workspace.execute({ service: "gmail", action: "send", body: "no" }), { code: "permission/denied" });
 });

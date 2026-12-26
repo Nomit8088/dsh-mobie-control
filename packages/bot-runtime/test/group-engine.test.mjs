@@ -373,6 +373,7 @@ test("single-account group resumes an approved connector write with group contex
     ledger.memories.upsert({ scope: memoryScope, accountId, botId, category: "preference", content, pinned: true,
       source: "explicit", actor: "user", maxPerScope: 10 });
   }
+  ledger.memories.selectForPrompt = unexpected;
   ledger.memories.upsert = unexpected;
   const anchor = { botId: "anchor_bot", accountId };
   const group = groupContext({ attachmentScope: anchor });
@@ -400,20 +401,18 @@ test("single-account group resumes an approved connector write with group contex
   assert.deepEqual(writes, [{ target: actor, request: args.request, approval: { revision: 7 } }]);
   assert.deepEqual(attachmentReads, [{ ...anchor, id: ref.attachmentId }]);
   assert.equal(calls.length, 2);
-  assert.ok(calls[0].names.includes("bot_memory_search"));
   assert.ok(calls[0].names.includes("bot_gitlab_write"));
-  assert.ok(calls[0].names.every(name => !/bot_history_search|bot_memory_(save|update|delete)|bot_schedule_/.test(name)));
+  assert.ok(calls[0].names.every(name => !/bot_history_search|bot_memory_|bot_schedule_/.test(name)));
   for (const call of calls) {
     const serialized = JSON.stringify(call.prompt);
-    for (const context of ["Private profile text", "Personal account prefers UK spelling", "Personal Bot prefers Markdown",
-      "Shared group memory", "Prior group reply", "Prepared attachment for this group only"]) assert.ok(serialized.includes(context), context);
+    for (const context of ["Shared group memory", "Prior group reply", "Prepared attachment for this group only"]) assert.ok(serialized.includes(context), context);
+    assert.doesNotMatch(serialized, /Private profile text|Personal account prefers|Personal Bot prefers/);
   }
   assert.ok(ledger.getAccountDailyUsage(accountId).tokensUsed > 300);
 
   ledger.setPersonalSettingsProfile(botId, accountId, {
     expectedRevision: ledger.getPersonalSettingsProfile(botId, accountId).revision, memoryEnabled: false,
   });
-  ledger.memories.selectForPrompt = unexpected;
   Object.assign(providerUsage, { inputTokens: 11, outputTokens: 5, totalTokens: 16 });
   const usageBeforeDecline = ledger.getAccountDailyUsage(accountId).tokensUsed;
   const declinedTurnId = "declined_group";
@@ -425,7 +424,7 @@ test("single-account group resumes an approved connector write with group contex
   assert.equal(declined.at(-1).status, "completed");
   assert.equal(writes.length, 1);
   assert.ok(!calls.at(-1).names.includes("bot_memory_search"));
-  assert.doesNotMatch(JSON.stringify(calls.at(-1).prompt), /Personal account prefers|Personal Bot prefers/);
+  assert.doesNotMatch(JSON.stringify(calls.at(-1).prompt), /Private profile text|Personal account prefers|Personal Bot prefers/);
   assert.equal(ledger.getAccountDailyUsage(accountId).tokensUsed - usageBeforeDecline, 32);
 
   const abandonedTurnId = "abandoned_group";

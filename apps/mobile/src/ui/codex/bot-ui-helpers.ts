@@ -4,6 +4,7 @@
  */
 import {
   BOT_CAP_COMPUTER,
+  isCompleteBrowserPreview,
   isBotChatImageMimeType,
   type BotChatFeatures,
   type BotComputerContext,
@@ -864,8 +865,10 @@ export function formatBotConfirmation(confirmation: BotPendingConfirmation): For
   }
 
   if (tool === "bot_computer_browser_confirm") {
+    const complete = isCompleteBrowserPreview(args);
     for (const [key, label] of Object.entries({
       action: "操作", host: "网站", tabId: "标签页", ref: "页面元素", key: "按键", fileName: "文件名",
+      label: "目标", ...(complete && args.action === "select" ? { option: "选项" } : {}),
       textLength: "输入字符数", x: "横坐标", y: "纵坐标",
     })) {
       const value = args[key];
@@ -873,7 +876,7 @@ export function formatBotConfirmation(confirmation: BotPendingConfirmation): For
     }
     return {
       title: confirmation.title || "确认 Mac 专属 Chrome 操作",
-      ...(confirmation.summary ? { summary: confirmation.summary } : {}),
+      ...(complete ? { summary: confirmation.summary } : { approvalDisabled: true, summary: "无法核对操作对象或变更内容。请拒绝并要求重新生成预览。" }),
       approveLabel: "允许本次操作",
       confirmAgainLabel: "再次点击 · 确认操作",
       rows,

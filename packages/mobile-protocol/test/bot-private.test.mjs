@@ -1,0 +1,123 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import * as p from "../src/index.ts";
+
+const threadId = "main:research:acc_1";
+const topic = { schemaVersion: 1, threadId, spaceId: "space_1", contextId: "ctx_2" };
+const source = { threadId, spaceId: "space_1", contextId: "ctx_2", requestId: "r0", turnId: "t1",
+  sourceMessageId: "m1", sourceRevision: 1, sourceKind: "operation" };
+const operationId = "op_AAECAwQFBgcICQoLDA0ODw";
+const step = { toolCallId: "call_read", order: 7, revision: 3, state: "stopped", retryable: true, label: "读取议题" };
+const operation = { source, operationId, revision: 3, at: 100, label: "查询", steps: [step], total: 1, truncated: false };
+const key = { turnId: "t1", toolCallId: "call_write", confirmId: "cf1", argsDigest: "a".repeat(64) };
+const card = { ...key, source, mode: "detached", revision: 8, title: "评论", target: "项目 #7", impact: "新增一条评论",
+  risk: "可见范围为项目成员", needsSecondCheck: true, allowTurnGrant: false, expiresAt: 300, updatedAt: 20,
+  decision: "pending", execution: "not_started" };
+const args = {
+  records: { ...topic, filter: "all", cursor: "p1", limit: 50 },
+  card: { ...topic, confirmId: key.confirmId },
+  decide: { ...topic, ...key, expectedRevision: 8, operationId, decision: { approved: true, grantScope: "once" } },
+  lookup: { ...topic, namespace: "decide", operationId },
+  retryRead: { ...topic, operationId, toolCallId: step.toolCallId, expectedRevision: step.revision, requestId: "r1" },
+};
+const results = {
+  records: { schemaVersion: 1, operations: [operation], cards: [card], tasks: [], snapshotRevision: 3, serverTime: 100 },
+  card: { schemaVersion: 1, card, details: [{ label: "评论全文", value: "a".repeat(8000) }], complete: true },
+  decide: { schemaVersion: 1, operationId, card: { ...card, decision: "approved", execution: "waiting" } },
+  lookup: { schemaVersion: 1, state: "recorded", ref: { kind: "card", confirmId: key.confirmId } },
+  retryRead: { schemaVersion: 1, requestId: "r1", turnId: "t2" },
+};
+
+test("R6 legacy evidence is true-only, server-only and optional on live requests", () => {
+  const confirmation = { ...key, toolName: "bot_browser_download", title: "下载", summary: "下载文件",
+    argsPreview: {}, createdAt: 10, expiresAt: 20 };
+  const frame = { t: "bot/confirm/request", turnId: key.turnId, threadId, seq: 1, confirmation };
+  assert.deepEqual(p.parseBotServerFrame(JSON.stringify(frame)), frame);
+  const parse = legacyLive => p.parseBotServerFrame(JSON.stringify({ ...frame, confirmation: { ...confirmation, legacyLive } }));
+  assert.equal(parse(true).confirmation.legacyLive, true);
+  for (const value of [false, "true", 1, null]) assert.throws(() => parse(value), { code: "protocol/bad-frame" });
+  assert.throws(() => p.parseBotRpcArgs("bot/confirm/respond", { ...key, legacyLive: true, decision: { approved: true } }),
+    { code: "protocol/args-invalid" });
+});
+
+test("A08 exact private RPC registration, envelope routing and versioned results", () => {
+  assert.deepEqual(p.BOT_RPC_METHODS.filter(m => m.startsWith("bot/private/")), [...Object.keys(args).map(k => `bot/private/${k}`), "bot/private/resolve"]);
+  for (const [name, value] of Object.entries(args)) {
+    const method = `bot/private/${name}`;
+    const req = { t: "req", id: "rpc1", method, args: value };
+    assert.deepEqual(p.parseBotClientFrame(JSON.stringify(req)), req);
+    assert.deepEqual(p.parseBotPrivateResult(method, results[name]), results[name]);
+    for (const patch of [{ schemaVersion: 2 }, { rawArgs: "leak" }, { accountId: "spoof" }]) {
+      assert.throws(() => p.parseBotRpcArgs(method, { ...value, ...patch }), { code: "protocol/args-invalid" });
+      assert.equal(p.parseBotPrivateResult(method, { ...results[name], ...patch }), null);
+    }
+    for (const threadId of ["group:a", " ", "a".repeat(257), `t:bot:user:ct_${"1".repeat(32)}`]) {
+      assert.equal(p.parseBotPrivateRpcArgs(method, { ...value, threadId }), null);
+    }
+  }
+  assert.equal(p.isBotPrivateMethod("bot/private/execute"), false);
+  assert.throws(() => p.parseBotRpcArgs("bot/confirm/respond", args.decide), { code: "protocol/args-invalid" });
+  for (const code of ["private/stale", "private/conflict", "private/result-unknown"]) assert.equal(new p.BotError(code).retryable, false);
+});
+
+test("A08 rejects injected identities, command payloads, unsafe operation IDs and conflicting decision keys", () => {
+  const parse = patch => p.parseBotPrivateRpcArgs("bot/private/decide", { ...args.decide, ...patch });
+  assert.ok(parse({ decision: { approved: false, reason: "拒".repeat(512) } }));
+  assert.ok(parse({ decision: { approved: true, grantScope: "turn" } }));
+  for (const decision of [{ approved: true }, { approved: false, grantScope: "once" }, { approved: true, grantScope: "all" },
+    { approved: false, reason: "拒".repeat(513) }, { approved: true, grantScope: "once", reason: "no" }]) assert.equal(parse({ decision }), null);
+  for (const operationId of ["op_1", `op_${"a".repeat(22)}`, "rpc_123"]) assert.equal(parse({ operationId }), null);
+  for (const patch of [{ argsDigest: "a".repeat(63) }, { expectedRevision: Number.MAX_SAFE_INTEGER + 1 }, { expectedRevision: -1 },
+    { toolCallId: "not a token" }, { spaceId: "bad/path" }]) assert.equal(parse(patch), null);
+  assert.equal(p.parseBotPrivateRpcArgs("bot/private/retryRead", { ...args.retryRead, text: "replay" }), null);
+  assert.equal(p.parseBotPrivateRpcArgs("bot/private/lookup", { ...args.lookup, namespace: "action" }), null);
+  for (const limit of [0, 51, 1.25]) assert.equal(p.parseBotPrivateRpcArgs("bot/private/records", { ...args.records, limit }), null);
+  let accessed = false;
+  const hostile = { ...args.decide, get decision() { accessed = true; return args.decide.decision; } };
+  assert.equal(p.parseBotPrivateRpcArgs("bot/private/decide", hostile), null);
+  assert.equal(accessed, false);
+});
+
+test("A08 decision is independent of execution and bound to the source turn", () => {
+  const parse = patch => p.parseBotPrivateResult("bot/private/card", { ...results.card, card: { ...card, ...patch } });
+  const approved = { decision: "approved", execution: "waiting", grantScope: "turn" };
+  assert.equal(parse(approved), null);
+  assert.equal(parse({ grantScope: "once" }), null);
+  assert.ok(parse({ ...approved, mode: "live", needsSecondCheck: false, allowTurnGrant: true }));
+  for (const decision of ["declined", "expired", "revoked", "cancelled"]) {
+    assert.ok(parse({ decision, execution: "not_executed" }));
+    assert.equal(parse({ decision, execution: "succeeded" }), null);
+  }
+  for (const execution of ["waiting", "running", "succeeded", "failed", "not_executed", "unknown"]) {
+    assert.ok(parse({ decision: "approved", execution }));
+    assert.equal(parse({ execution }), null);
+  }
+  for (const patch of [{ source: { ...source, turnId: "wrong" } }, { source: { ...source, payload: 1 } }, { allowTurnGrant: true },
+    { risk: " " }, { target: "x".repeat(513) }, { argsPreview: {} }, { decision: "approved" }]) assert.equal(parse(patch), null);
+  assert.equal(p.parseBotPrivateResult("bot/private/decide", { ...results.decide, card }), null);
+  assert.equal(p.parseBotPrivateResult("bot/private/lookup", { ...results.lookup, state: "unknown" }), null);
+  assert.ok(p.parseBotPrivateResult("bot/private/lookup", { schemaVersion: 1, state: "unknown" }));
+});
+
+test("A08 snapshots bound steps, truncation, duplicate cards and UTF-8 page size", () => {
+  const parse = patch => p.parseBotPrivateResult("bot/private/records", { ...results.records, ...patch });
+  for (const steps of [[step, step], [{ ...step, state: "running" }], [{ ...step, text: "raw" }],
+    Array.from({ length: 33 }, (_, i) => ({ ...step, order: i, toolCallId: `call_${i}` }))]) {
+    assert.equal(parse({ operations: [{ ...operation, steps, total: steps.length }] }), null);
+  }
+  assert.ok(parse({ operations: [{ ...operation, total: 33, truncated: true }] }));
+  assert.equal(parse({ operations: [{ ...operation, total: 33 }] }), null);
+  assert.equal(parse({ cards: [card, card] }), null);
+  assert.equal(parse({ tasks: ["forged"] }), null);
+  assert.equal(p.parseBotPrivateResult("bot/private/card", { ...results.card, details: Array(2).fill({ label: "内容", value: "内".repeat(64_000) }) }), null);
+});
+
+test("A08 invalidation is a content-free signal, only card notifications carry a push identity", () => {
+  const frame = { t: "bot/private/changed", schemaVersion: 1, threadId, kind: "card", id: card.confirmId, revision: 4 };
+  const pushed = { ...frame, pushEventId: `bpe_${"b".repeat(64)}`, expiresAt: 900 };
+  for (const v of [frame, pushed, { ...frame, kind: "operation", id: operationId }]) assert.deepEqual(p.parseBotServerFrame(JSON.stringify(v)), v);
+  for (const v of [{ ...frame, expiresAt: 20 }, { ...frame, title: "secret" }, { ...pushed, kind: "action" },
+    { ...pushed, kind: "operation", id: operationId }, { ...pushed, pushEventId: "forged" }]) {
+    assert.throws(() => p.parseBotServerFrame(JSON.stringify(v)), { code: "protocol/bad-frame" });
+  }
+});

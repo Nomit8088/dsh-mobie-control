@@ -26,8 +26,7 @@ const compile = source => ts.transpileModule(source, { compilerOptions: {
 } }).outputText;
 const components = ["MarkdownScroll", "CodeBlock", "ReplyTable", "MarkdownBlock", "ChatBubbles", "BotReplyGroup"].map(name =>
   [name, compile(read(`ui/codex/${name}`))]);
-const row = compile(`${section("const PRIVATE_REPLY_GROUPS", "export function BotChatScreen")}
-  exports.render = (item) => {
+const row = compile(`exports.render = (item) => {
     ${section("const spaceThreadId =", "const threadSpaceLabel =")}
     ${section("const renderTranscriptItem =", "// Single-slot prioritized edge banner")}
     return renderTranscriptItem({item, index: 0});
@@ -41,7 +40,7 @@ function all(node, type) {
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
 test("私聊草稿保留引文和正文，拒绝重复、超长、换话题和撤权后的引用", () => {
-  const source = compile(`${section("const MAX_BOT_TURN_TEXT", "export function BotChatScreen")}
+  const source = compile(`${section("const MAX_BOT_TURN_TEXT", "function ReplySuggestions")}
     ${section("const updateDraft =", "// Native speech-to-draft")}
     ${section("const quoteText =", "const activeScheduleCount =")}
     exports.add = quoteText; exports.edit = editText;`);
@@ -49,7 +48,7 @@ test("私聊草稿保留引文和正文，拒绝重复、超长、换话题和�
   const draftRef = { current: { scope: 'A', composer: decodeQuotes('正文') } };
   const warnings = [];
   let drafts = new Map();
-  const env = { exports: {}, useCallback: f => f, encodeQuotes, hasQuote, draftRef, draftScope: 'A',
+  const env = { exports: {}, PRIVATE_CHAT_V2: false, useCallback: f => f, encodeQuotes, hasQuote, draftRef, draftScope: 'A',
     draftRevision: { current: 0 }, sendingDraft: { current: false }, botStore: { getSnapshot: () => ({ active }) },
     showToast: s => warnings.push(s), isConnected: true, offlineReadOnly: false, revoked: false,
     setDrafts: fn => { drafts = fn(drafts); draftRef.current.composer = decodeQuotes(drafts.get('A')); } };
@@ -72,7 +71,7 @@ test("T19 routed private chat never probes account hosts, including missing and 
   const context = { threadId: "t", registrationId: "r" };
   let state = null, lists = 0, reads = 0;
   const hosts = new Set(["host", "other"]);
-  const env = { exports: {}, AbortController, useMemo: f => f(), useState: () => [state, value => { state = value; }], useEffect: f => f(),
+  const env = { exports: {}, PRIVATE_CHAT_V2: true, AbortController, useMemo: f => f(), useState: () => [state, value => { state = value; }], useEffect: f => f(),
     noSubscription: () => {}, useSyncExternalStore: (_, read) => read(), revoked: false,
     appForeground: true, active: { context, tasks: { items: [], summaryItems: [] }, messages: [], pendingConfirmations: [], dshAccess: { context, hosts } },
     botStore: { isCurrentDshConnection: () => true, spaces: { sendTarget() {} }, dshConnection: async () => { lists++; } },
@@ -103,7 +102,7 @@ test("T19 actual chat action only navigates to settings and rechecks account and
   const env = { exports: {}, appForeground: true, ownerScope: 7, request, guide: { request, label: "为此 Bot 启用" },
     canManageConnector, botStore: { getSnapshot: () => snapshot, spaces: { threadSpace: () => null }, isCurrentCliConnection: () => true },
     Keyboard: { dismiss() {} }, setChatConnector: route => routes.push(route.initialConnectorId) };
-  runInNewContext(compile(`${section("const connectionGuide =", "const botStatus =")} exports.action = connectionGuide;`), env);
+  runInNewContext(compile(`${section("const connectionGuide =", "const gatewayPresence =")} exports.action = connectionGuide;`), env);
   const f = fixture();
   Object.assign(f.env, { connectionGuide: env.exports.action, request });
   const action = all(f.render("暂时无法读取"), "Sources")[0].props.guide;
@@ -169,7 +168,7 @@ test("真实预览回调丢弃被替换、关闭及换话题后的结果，保�
       readDeliverable: (id, signal) => new Promise(resolve => requests.push({id, signal, resolve}))},
     resolveDeliverablePreview: file => ({textPreview: {name:file.fileName,text:file.fileName}}), AbortController,
     saveBytesToPhone: async (...args) => { saves.push(args); return false; }, Share: {share: async v => shared.push(v)},
-    previewState: {}, savingDeliverable:false, setSavingDeliverable() {}, setDeliverablesSheetOpen() {},
+    previewState: {}, savingDeliverable:false, setSavingDeliverable() {}, setDeliverablesSheetOpen() {}, setAttachmentPreview() {},
     setPreviewState: state => { env.previewState = state; }, setPreviewNotice: n => notices.push(n) };
   runInNewContext(compile(`${section("const closeDeliverable =", "// P4-D task deliverable snapshots")}
     exports.actions = [handleOpenDeliverable, closeDeliverable, handleSaveDeliverable, handleShareDeliverable];`), env);
@@ -213,17 +212,21 @@ function fixture(dev = true, scale = 1, scheme = "light") {
   const modules = { react, "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" }, "react-native": native,
     "./tokens.ts": tokens, "./Primitives.tsx": { text }, "./ChatRows.tsx": { MessageTime: "Time", BubbleAction: "Action" },
     "./ParagraphActions.tsx": { ParagraphActions: "ParagraphActions" },
+    "./MessageAttachments.tsx": { MessageAttachmentGroup: "MessageAttachmentGroup" },
     "./ChatEffects.tsx": { ChatReveal: "Reveal" }, "../../chat/group-mentions.ts": mentions,
     "./markdown.ts": { ...markdown, parseMarkdown(value) { parsed.push(value); return markdown.parseMarkdown(value); } },
     "../../chat/bot-reply-plan.ts": { planReply(input) { plans.push(input); return planReply(input); } } };
-  const env = { __DEV__: dev, require: id => modules[id], setTimeout: () => 1, ...native, text, metrics, useMemo,
+  const env = { __DEV__: false, PRIVATE_CHAT_V2: dev, DISPATCH_CONFIG: false, dispatchConfigEnabled: false, privateDispatchSnap: null, require: id => modules[id], setTimeout: () => 1, ...native, text, metrics, useMemo,
+    PrivateSteps: "Steps", privateCards: [], location: { focus: {}, bind() {} }, windowWidth: 390, replyTurnId: () => undefined,
+    setSelectionOpen() {}, setApprovalSheetOpen() {},
     active: { context: { accountId: "A", threadId: "T" }, connectionState: "connected", activeThreadId: "T" },
     nodeId: "N", botId: "B", session: { accountId: "A" }, platformAccount: { currentGeneration: () => 1 },
     botStore: { spaces: { messageRoute: () => null } }, spacesSnapshot: { threadRoutes: {} },
     avatar: "cat", accessory: "cap", title: "小鲸", bubbleAvatar: "avatar", ChatReveal: "Reveal", BotAvatar: "Avatar",
     messageRunEdges: () => ({ first: true, last: true }), botRunRoles: [], edge: {}, turnFocus: {}, recoveryMessageId: null,
-    threadSuggestion: null, computerRecordByMessageId: new Map(), dshAuthorized: false, dshHosts: new Set(), offlineReadOnly: false, isConnected: true,
+    actionsEnabled: false, threadSuggestion: null, computerRecordByMessageId: new Map(), dshAuthorized: false, dshHosts: new Set(), offlineReadOnly: false, isConnected: true,
     request: null, connectionGuide: undefined, quoteText: undefined, ParagraphActions: "ParagraphActions",
+    botAttachmentThumbnailReader: undefined, canPreviewSentAttachment: undefined, handleOpenSentAttachment: undefined,
     BotReplySources: "Sources", BotMemoryCapsule: "Memory", supportsMemory: true, revoked: false, handleCopyText() {},
     pluginClipboard: { copy: async value => { copied.push(value); } }, showToast: (...args) => notices.push(args),
     fonts: tokens.useCodexFonts(), colors: tokens.useCodexColors(), BotToolCallGroup: "Tools", streamingHasComputerActivity: false,
@@ -247,7 +250,7 @@ function fixture(dev = true, scale = 1, scheme = "light") {
     blocks: tree => all(tree, env.MarkdownBlock).map(block => block.type(block.props)) };
 }
 
-test("正式构建走旧气泡及 source，开发态用户、流式和审批独立", () => {
+test("正式构建可独立回退旧气泡及 source，开启后用户、流式和审批独立", () => {
   const old = fixture(false);
   const bubble = all(old.render("旧消息"), old.env.ChatBubbleRow)[0];
   const frame = bubble.type(bubble.props);
@@ -261,7 +264,8 @@ test("正式构建走旧气泡及 source，开发态用户、流式和审批独�
   f.env.active.streaming = { text: "增量", tools: [], turnId: "t", reasoning: "不可公开" };
   const { parts } = planReply({scope:"S",turnId:"t",text:"增量",sourceRevision:1});
   const stream = f.render("", {}, "streaming", {parts,first:true,last:true});
-  assert.equal(all(stream,"Tools").length,1);
+  assert.equal(all(stream,"Steps").length,1);
+  assert.equal(all(stream,"Tools").length,0);
   assert.equal(all(stream,"Time").length,0);
   assert.doesNotMatch(JSON.stringify(stream),/不可公开/);
   f.blocks(stream);
@@ -272,7 +276,7 @@ test("正式构建走旧气泡及 source，开发态用户、流式和审批独�
   assert.doesNotMatch(JSON.stringify(legacy), /不可公开/);
   f.env.visibleConfirmations = [{ confirmation: { confirmId: "c" } }];
   f.env.isConnected = false;
-  assert.equal(f.render("", {}, "confirmation").props.answerable, false);
+  assert.equal(all(f.render("", {}, "confirmation"), "Confirmation")[0].props.answerable, false);
   assert.equal(f.plans.length, 0);
 });
 
@@ -285,7 +289,7 @@ test("短泡转宽、标题表格代码独立、外侧收口，节点无需再�
   assert.deepEqual(all(tree, "View").filter(v => v.key).map(v => v.key), planReply(f.plans[0]).parts.map(p => p.key));
   assert.deepEqual(parts.map(p => p.props.style.alignSelf), ["flex-start", "flex-start", "stretch", "stretch", "stretch", "flex-start"]);
   assert.deepEqual(parts.map(p => !!p.props.style.backgroundColor), [true, true, false, false, false, true]);
-  const rows = all(tree, "View").filter(v => v.props.style.gap === 8 && v.props.style.alignItems === "flex-start");
+  const rows = all(tree, "View").filter(v => v.props.style.gap === 9 && v.props.style.alignItems === "flex-start");
   assert.deepEqual(rows.map(r => !!r.props.children[0]), [true, true, false, false, false, false]);
   assert.deepEqual(all(tree, "Avatar").map(a => [a.props.size, a.props.accessory]), [[34, "cap"]]);
   assert.equal(all(tree, "Time").length, 1);
@@ -328,7 +332,7 @@ test("卡片单独保留、门禁不放宽、无正文仍有截断提示", () =>
   assert.equal(all(tree, f.env.MarkdownBlock).length, 0);
   assert.equal(all(tree, "Sources")[0].props.linksEnabled, false);
   assert.equal(all(tree, "Memory")[0].props.canMutate, false);
-  assert.match(all(f.render("", { truncated: true }), "Text")[0].props.children, /已截断.*仅复制已加载部分/);
+  assert.match(all(f.render("", { truncated: true }), "Text").at(-1).props.children, /已截断.*仅复制已加载部分/);
 });
 
 test("恢复、电脑预览、获准回执、来源、记忆和交付按原序，离线收窄操作", () => {
@@ -354,7 +358,7 @@ test("恢复、电脑预览、获准回执、来源、记忆和交付按原序�
   const tree = render("", cards);
   const stack = all(tree, "Recovery")[0];
   assert.equal(stack, env.recoveryNotice);
-  const container = all(tree, "View").find(v => v.props.style.paddingLeft === 0);
+  const container = all(tree, "View").find(v => v.props.style?.paddingLeft === 0);
   assert.deepEqual(Array.from(container.props.children.flat().filter(Boolean), c => c.type),
     ["Recovery", "View", "Pressable", "Sources", "Memory", "View"]);
   assert.equal(all(tree, "Computer")[0].props.onPress, env.openComputerModal);
@@ -372,7 +376,7 @@ test("长按和读屏按 UTF-16 复制，整组保留首尾空行，代码只取
   const paragraph = all(tree, "ParagraphActions")[1].props;
   paragraph.onCopy(paragraph.text);
   paragraph.onQuote("再看");
-  assert.deepEqual(quoted, [["assistant", "再看", true]]);
+  assert.deepEqual(quoted, [["assistant", "再看", true, "m", content.indexOf("再看")]]);
   const footer = all(tree, "Pressable").at(-1).props;
   for (const actionName of ["copy", "part-3"]) footer.onAccessibilityAction({ nativeEvent: { actionName } });
   const code = all(f.blocks(tree), f.env.CodeBlock)[0];
@@ -412,7 +416,7 @@ test("安全容器、横屏上限、浅深色和字号矩阵只断言组件布�
   for (const scheme of ["light", "dark"]) for (const scale of [1, 1.3, 2]) {
     const f = fixture(true, scale, scheme);
     const wide = f.render("一级\r\n===\r\n## 二级\n### 三级\n正文\n\n> - 列表\n>   - 嵌套");
-    assert.equal(all(wide, "Avatar")[0].props.size, 26);
+    assert.equal(all(wide, "Avatar")[0].props.size, 29);
     const labels = all(f.blocks(wide), "Text");
     assert.deepEqual(labels.slice(0, 4).map(t => t.props.style.fontSize), [20, 18, 16, 16].map(n => Math.round(n * scale * 2) / 2));
     assert.equal(labels[3].props.style.lineHeight, Math.round(25 * scale));
@@ -426,8 +430,8 @@ test("安全容器、横屏上限、浅深色和字号矩阵只断言组件布�
     const style = wide.props.style;
     assert.equal(style.width, "100%");
     assert.equal(style.marginTop + metrics.space.md, 16);
-    for (const [width, expected] of [[320, 288], [360, 328], [390, 358], [412, 380], [900, 720]]) {
-      const available = width - 2 * metrics.space.lg;
+    for (const [width, expected] of [[320, 296], [360, 336], [390, 358], [412, 380], [900, 660]]) {
+      const available = width - 2 * (width <= 370 ? 12 : metrics.space.lg);
       assert.equal(Math.min(available, style.maxWidth) - 2 * (style.paddingHorizontal ?? 0), expected);
     }
   }
@@ -463,8 +467,9 @@ for (const shape of ["全缺", "仅复制", "仅所有者", "null"]) {
     const actions = presses.flatMap(p => p.props.accessibilityActions ?? []).map(a => a.label);
     presses[0].props.onLongPress?.();
     const buttons = all(codeView(f).tree, "Pressable").filter(p => p.props.accessibilityRole === "button");
+    assert.deepEqual(buttons.map(button => button.props.accessibilityLabel), ["回复更多操作"]);
     assert.deepEqual({ label, caption, calls, shared: f.shared, notices: f.notices, actions,
-      longPress: presses.some(p => !!p.props.onLongPress), buttons: buttons.length },
+      longPress: presses.some(p => !!p.props.onLongPress), buttons: all(tree, "Action").length },
     { label: "分享代码", caption: "分享代码", calls: [], shared: ["foo()"], notices: [], actions: [], longPress: false, buttons: 0 });
   });
 }

@@ -20,6 +20,13 @@ import { canCreatePersonalBot, type BotStore, type BotStoreSnapshot } from "../s
 import { EMPTY_BOT_GROUPS, type BotGroupTarget } from "../store/bot-group-store.ts";
 import { showsAccountLibraryEntry, type BotAccountLibraryStore } from "../store/bot-account-library.ts";
 import { computerPresence, computerPresentation, emptyComputers, hostAccessDenied, noComputersSubscription, type ComputerIconKey, type PlatformComputers } from "../store/platform-computers.ts";
+import {
+  DEFAULT_NOTIFICATION_PREFS,
+  hostTargetKey,
+  type MutedTargetRule,
+  type NotificationPrefsStore,
+  type UnreadEntry,
+} from "../store/notification-prefs.ts";
 import type { SessionRecoveryStatus } from "./PlatformCachedChatScreen.tsx";
 import { requestAvatarMotion, type AvatarMotionRequest } from "../ui/brand/avatar-motion.ts";
 import { sessionAvatarRing } from "../ui/brand/session-avatar-status.ts";
@@ -60,7 +67,7 @@ interface HomeStateProps {
 
 export function PlatformHomeScreen(props: HomeStateProps) {
   const { platformAccount, platformBusiness, platformOverlay, platformRecent, platformComputers, workbenchAvailability, botStore,
-    botAccountLibrary, settingsStore } = useAppStore(state => state.deps);
+    botAccountLibrary, settingsStore, notificationPrefs } = useAppStore(state => state.deps);
   const session = platformAccount?.getAuthorizedSession();
   const hasWorkbench = useSyncExternalStore(workbenchAvailability?.subscribe ?? noSubscription, workbenchAvailability?.getSnapshot ?? (() => false));
   const colors = useCodexColors();
@@ -70,7 +77,20 @@ export function PlatformHomeScreen(props: HomeStateProps) {
   return <Home key={session.loginSessionId} {...props} client={platformAccount} accountId={session.accountId}
     platformOrigin={session.platformOrigin} settingsStore={settingsStore}
     loginSessionId={session.loginSessionId} business={platformBusiness} overlay={platformOverlay} recent={platformRecent}
-    directory={platformComputers} botStore={botStore} accountLibrary={botAccountLibrary} hasWorkbench={hasWorkbench} />;
+    directory={platformComputers} botStore={botStore} accountLibrary={botAccountLibrary}
+    notificationPrefs={notificationPrefs} hasWorkbench={hasWorkbench} />;
+}
+
+export function resolveUnreadBadge(
+  entry: Pick<UnreadEntry, "count"> | undefined,
+  muted: boolean,
+): { readonly count: number; readonly label: string; readonly muted: boolean } | null {
+  if (!entry || entry.count <= 0) return null;
+  return {
+    count: entry.count,
+    label: entry.count > 99 ? "99+" : String(entry.count),
+    muted,
+  };
 }
 
 type RecentSnapshot = ReturnType<PlatformRecentSessions["getSnapshot"]>;
@@ -83,11 +103,12 @@ const noBotSnapshot = (): BotStoreSnapshot | null => null;
 const noGroupSnapshot = () => EMPTY_BOT_GROUPS;
 const emptyRecent: RecentSnapshot = { preferredHostId: null, autoConnectSuppressed: false, hosts: [] };
 const noRecent = () => emptyRecent;
+const emptyNotificationPrefs = () => DEFAULT_NOTIFICATION_PREFS;
 
 
 function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onConnectionStatus, onOpenCachedSession,
   client, accountId, platformOrigin, settingsStore, loginSessionId, business, overlay, recent, directory, botStore, accountLibrary,
-  hasWorkbench, onNewSession }: HomeStateProps & {
+  notificationPrefs, hasWorkbench, onNewSession }: HomeStateProps & {
   client: PlatformAccountClient;
   accountId: string;
   platformOrigin: string;
@@ -99,6 +120,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   directory: PlatformComputers | undefined;
   botStore: BotStore | undefined;
   accountLibrary: BotAccountLibraryStore | undefined;
+  notificationPrefs: NotificationPrefsStore | undefined;
   hasWorkbench: boolean;
 }) {
   const colors = useCodexColors();
@@ -118,6 +140,14 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   const botState = useSyncExternalStore(botStore?.subscribe ?? noSubscription, botStore?.getSnapshot ?? noBotSnapshot);
   const groupController = botStore?.groups;
   const groups = useSyncExternalStore(groupController?.subscribe ?? noSubscription, groupController?.getSnapshot ?? noGroupSnapshot);
+  const notifPrefs = useSyncExternalStore(
+    notificationPrefs?.subscribe ?? noSubscription,
+    notificationPrefs?.getSnapshot ?? emptyNotificationPrefs,
+  );
+  const hostUnreadBadge = (hostId: string) => {
+    const key = hostTargetKey(hostId);
+    return resolveUnreadBadge(notifPrefs.unread[key], notifPrefs.mutedTargets[key]?.muted === true);
+  };
   const { store: botPrefsStore, prefs: botPrefs } = useBotHomePrefs(settingsStore, { platformOrigin, accountId });
   const connectedScope = useSyncExternalStore(business?.subscribe ?? noSubscription, () => business?.getSnapshot().active ?? null);
   const active = connectedScope?.accountId === accountId ? connectedScope : null;
@@ -551,6 +581,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     const pressable = active?.hostId !== computer.hostId && connectingId !== computer.hostId && canChoose(computer);
     return <ComputerChip key={computer.hostId} title={computer.title} iconKey={computer.iconKey} status={computerStatus(computer)}
       block={frame.landscape} dotColor={connectingId === computer.hostId ? colors.warn : active?.hostId === computer.hostId ? colors.online : colors.textTertiary}
+      unread={hostUnreadBadge(computer.hostId)}
       selected={selected} disabled={!pressable} onPress={pressable ? () => chooseComputer(computer.hostId) : undefined} />;
   });
   function workbenchChrome(onSearch?: () => void) {
@@ -640,6 +671,8 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     onSearchAvailable={frame.landscape ? onSearchAvailable : undefined}
     renderTopSection={workbenchBotsTopSection}
     renderCachedSessions={renderCachedSessions}
+    unread={notifPrefs.unread}
+    mutedTargets={notifPrefs.mutedTargets}
     readPreferredWorkspace={() => recent?.getSnapshot().hosts.find(host => host.hostId === active.hostId)?.preferredWorkspaceId ?? null}
     onWorkspaceChange={id => recent?.setPreferredWorkspace(active, id)} onNewSession={onNewSession} onToast={showToast} /> : null;
   const offlineWorkbench = <>
@@ -714,6 +747,8 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
             searchQuery={botQuery}
             compact={frame.landscape}
             groups={groups}
+            unread={notifPrefs.unread}
+            mutedTargets={notifPrefs.mutedTargets}
             onOpenGroup={openGroup}
           />
         </ScrollView>
@@ -756,7 +791,8 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
           chooseComputer(computer.hostId);
         } : undefined;
         return <ComputerPickerRow key={computer.hostId} title={computer.title} iconKey={computer.iconKey} mode={mode} status={computerStatus(computer)}
-          summary={overviewLabel(overview.get(computer.hostId))} selected={selectedId === computer.hostId} connected={connectedHere && connected}
+          summary={overviewLabel(overview.get(computer.hostId))} unread={hostUnreadBadge(computer.hostId)}
+          selected={selectedId === computer.hostId} connected={connectedHere && connected}
           onPress={onPress} />;
       })}
       {computers.size === 0 && <Hint style={styles.pickerHint}>{listing ? "正在查询电脑…" : "暂无可用电脑"}</Hint>}
@@ -877,11 +913,12 @@ function ComputerRail({ offset, vertical = false, children }: { offset: RefObjec
   </ScrollView>;
 }
 
-function ComputerChip({ title, iconKey, status, dotColor, selected, disabled, block = false, onPress }: {
+function ComputerChip({ title, iconKey, status, dotColor, unread, selected, disabled, block = false, onPress }: {
   title: string;
   iconKey: ComputerIconKey;
   status: string;
   dotColor: string;
+  unread?: { readonly count: number; readonly label: string; readonly muted: boolean } | null | undefined;
   selected: boolean;
   disabled: boolean;
   block?: boolean;
@@ -889,7 +926,8 @@ function ComputerChip({ title, iconKey, status, dotColor, selected, disabled, bl
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
-  return <Pressable accessible accessibilityRole={onPress ? "button" : "text"} accessibilityLabel={`${title}，${status}`}
+  const unreadLabel = unread ? `，${unread.count} 条未读${unread.muted ? "（已静音）" : ""}` : "";
+  return <Pressable accessible accessibilityRole={onPress ? "button" : "text"} accessibilityLabel={`${title}，${status}${unreadLabel}`}
     accessibilityState={{ selected, disabled }} disabled={disabled} onPress={onPress}
     style={({ pressed }) => [styles.computerChip, block && styles.computerChipBlock, {
       backgroundColor: selected ? colors.bgPill : colors.bgPillIdle,
@@ -900,6 +938,11 @@ function ComputerChip({ title, iconKey, status, dotColor, selected, disabled, bl
     <ComputerIcon iconKey={iconKey} size={15} color={colors.textSecondary} />
     <Text numberOfLines={1} style={text(fonts.body, { flexShrink: 1, color: disabled && !selected ? colors.textSecondary : colors.text,
       weight: selected ? "600" : "500" })}>{title}</Text>
+    {unread ? <View style={[styles.unreadBadge, unread.muted
+      ? { backgroundColor: colors.bgPill, borderWidth: 1, borderColor: colors.borderStrong }
+      : { backgroundColor: colors.danger }]}>
+      <Text style={text(fonts.micro, { color: unread.muted ? colors.textTertiary : colors.invert, weight: "700" })}>{unread.label}</Text>
+    </View> : null}
   </Pressable>;
 }
 
@@ -912,12 +955,13 @@ function overviewLabel(summary: PlatformHostOverview | "loading" | "unavailable"
     summary.pending === undefined ? "待处理状态未知" : `待处理 ${summary.pending}`, `${at} 查询`].join(" · ");
 }
 
-function ComputerPickerRow({ title, iconKey, mode, status, summary, selected, connected, onPress }: {
+function ComputerPickerRow({ title, iconKey, mode, status, summary, unread, selected, connected, onPress }: {
   title: string;
   iconKey: ComputerIconKey;
   mode?: string;
   status: string;
   summary?: string | undefined;
+  unread?: { readonly count: number; readonly label: string; readonly muted: boolean } | null | undefined;
   selected: boolean;
   connected: boolean;
   onPress: (() => void) | undefined;
@@ -925,7 +969,8 @@ function ComputerPickerRow({ title, iconKey, mode, status, summary, selected, co
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const detail = mode ? `${mode} · ${status}` : status;
-  return <ListRow onPress={onPress} accessibilityLabel={[title, detail, summary].filter(Boolean).join("，")}
+  const unreadLabel = unread ? `${unread.count} 条未读${unread.muted ? "（已静音）" : ""}` : undefined;
+  return <ListRow onPress={onPress} accessibilityLabel={[title, detail, summary, unreadLabel].filter(Boolean).join("，")}
     style={[styles.pickerRow, { backgroundColor: selected ? colors.bgRow : "transparent" }]}>
     <View style={styles.pickerIcon}><ComputerIcon iconKey={iconKey} color={connected ? colors.online : colors.textSecondary} /></View>
     <View style={{ flex: 1, gap: 2 }}>
@@ -933,6 +978,11 @@ function ComputerPickerRow({ title, iconKey, mode, status, summary, selected, co
       <Text style={text(fonts.tiny, { color: colors.textSecondary })}>{detail}</Text>
       {summary && <Text style={text(fonts.tiny, { color: colors.textSecondary })}>{summary}</Text>}
     </View>
+    {unread ? <View style={[styles.unreadBadge, unread.muted
+      ? { backgroundColor: colors.bgPill, borderWidth: 1, borderColor: colors.borderStrong }
+      : { backgroundColor: colors.danger }]}>
+      <Text style={text(fonts.micro, { color: unread.muted ? colors.textTertiary : colors.invert, weight: "700" })}>{unread.label}</Text>
+    </View> : null}
   </ListRow>;
 }
 
@@ -965,4 +1015,5 @@ const styles = StyleSheet.create({
   pickerHint: { paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.sm },
   pickerIcon: { width: 26, alignItems: "center" },
   pickerRow: { flexDirection: "row", alignItems: "center", gap: metrics.space.md, paddingVertical: metrics.space.md + 2 },
+  unreadBadge: { minWidth: 18, height: 18, borderRadius: 9, paddingHorizontal: 5, alignItems: "center", justifyContent: "center", flexShrink: 0 },
 });

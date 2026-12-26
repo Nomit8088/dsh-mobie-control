@@ -147,6 +147,7 @@ export async function requestConnectorJson(options) {
         if (!access().intranetAllowed && target.intranet)
             throw blocked();
         signal.throwIfAborted();
+        options.beforeDial?.();
         const dial = network.dial ?? (url.protocol === "https:" ? httpsRequest : httpRequest);
         response = await new Promise((resolve, reject) => {
             const req = dial(url, {

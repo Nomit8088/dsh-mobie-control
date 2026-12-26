@@ -6,6 +6,9 @@ const connectors = [
 export function connectorOf(text) {
     return connectors.find(([match]) => match.test(text))?.[1];
 }
+export function connectorDomains(text) {
+    return connectors.filter(([match]) => match.test(text)).map(([, service]) => service);
+}
 /** Quoted examples, pasted records and code are data, never independent instructions. */
 export function instructionOf(text) {
     return text.replace(/```[\s\S]*?(?:```|$)/gu, " ")
@@ -25,12 +28,13 @@ export function asksTaskStatus(text) {
     return !!match && /^(?:(?:进度|进展|状态|执行情况|执行结果|结果)(?:如何|怎么样了?|怎样了?|是什么|呢|到哪(?:里|儿)?了)?|怎么样了?|怎样了?|完成了吗|结束了吗|做完了吗|做得怎么样了?|进行到哪(?:里|儿)?了|到哪(?:里|儿)?了)$/u.test(match[1]);
 }
 export const negated = /勿|切莫|暂缓|暂且|禁止|无需|不(?:要|用|许|想|允许|执行|派发|改|动|做|修|更新|调用|提交|停止|创建|发送)|别(?:再|动|查|改|发|用|执行|派|调|让|修|创建|停止)|只(?:想|问|读|聊|讨论|咨询|给|看|查)|do not|don['’]t|without|read.only/iu;
-const advice = /你觉得|怎么(?:改|做|写|设计|修|用|实现)|如何|有什么建议|给.{0,5}(?:建议|方案|思路)|是否应该|什么是|how (?:to|would|should)|what (?:is|do you think)/iu;
+export const advice = /你觉得|怎么(?:改|做|写|设计|修|用|实现)|如何|有什么建议|给.{0,5}(?:建议|方案|思路)|是否应该|什么是|how (?:to|would|should)|what (?:is|do you think)/iu;
+export const desktopSurface = /屏幕|桌面|副屏|鼠标|键盘|窗口|弹窗|对话框|截图|截屏|screen|desktop|mouse|keyboard|window|dialog|popup|screenshot/iu;
 const request = /帮我|请|替我|给我|安排|让|交给|委托|^(?:修复|修改|改好|改代码|实现|运行|执行|新建|创建|注册|停止|继续|派发)|\b(?:please|fix|implement|update|run|dispatch|stop|create|continue)\b/iu;
 const development = /首页|代码|项目|仓库|测试|程序|页面|列表页|结果页|详情页|缺陷|功能|组件|表格|工作区|会话|电脑|接口|模块|按钮|输入框|搜索框|控件|面板|dsh|bug|code|project|tests?|repo|homepage|session|workspace|feature|component/iu;
 // A prerequisite in any clause applies to the whole handoff, including a
 // later instruction after a connector read. Text never resolves an approval.
-function pendingConsent(text) {
+export function pendingConsent(text) {
     const compact = text.replace(/\s+/gu, "");
     const withheld = /未经|尚未|没有我|没得到|不(?:准|可|得|能|许)|暂勿|暂缓|先别|先不要|前别|前请先/u;
     const prerequisite = /等(?:我|本人|到|候|通知|指令)|征(?:得|求|询)|先问|问过我|过问我|听我|待我|[须需]经|经我|由我|让我先|再决定|再说|才能|方可|才可|获准|获批|报批|请示|只有|除非/u;
@@ -55,6 +59,16 @@ function affirmative(text) {
 export function permitsDelegation(text) {
     return affirmative(text) && !pendingConsent(text);
 }
+// A later destination may request a confirmation card. It must never enable personal enqueue.
+export function ordinaryCardRequest(text, pending) {
+    const request = pending ? text.replace(/待确认(?:的)?(?:派发)?(?:卡片|卡|预览)?/gu, "") : text;
+    if (pendingConsent(request) || explicitDispatchNegated.test(request) || advice.test(request)
+        || /如果|假如|评估|翻译|示例|解释|风险|先讨论|暂不|先别|请勿|[?？]|\bif\b/iu.test(request))
+        return false;
+    if (pending && /改派|转派|改用|换成|换到|改成|调整|更换|修改|切换/u.test(request) && !negated.test(request))
+        return true;
+    return /(?:^|[，,。；;\n]|然后|接着|随后|并且|顺便)\s*(?:再|请|帮我|直接)*\s*(?:(?:在|给|向|让|用)[^，,。；;\n]{1,80}?)?(?:新建|创建|新开|开|建)(?:一?个)?\s*(?:DSH\s*)?(?:会话|任务)/iu.test(request);
+}
 export function requestedRoute(text) {
     const ordinary = /普通(?:通道|派发|调度|路径|队列)|ordinary dispatch/iu.test(text);
     const personal = /个人(?:通道|派发|调度|路径|队列)|personal queue/iu.test(text);
@@ -68,25 +82,47 @@ const changeVerb = /^(?:修复|修好|修正|修补|修改|改好|改代码|实�
 const objectFirst = /^(?:把|将).{1,80}?(?:改好|改成.+|修好|修复|修正|修一下|重构|实现|优化|部署|运行)(?:一下|好|掉|完成)?[吧啊！!\s]*$/u;
 // Explicit refusal aimed at the dispatch/creation action itself (not constraints inside a task body,
 // such as "create a session to run a read-only check without modifying files").
-const explicitDispatchNegated = /(?:勿|切莫|暂缓|暂且|禁止|无需|不(?:要|用|许|想|允许)|别(?:再)?)\s*(?:派发|执行|新建|创建|新开|发送|调用|提交|启动|运行)|\b(?:do not|don['’]t)\s+(?:dispatch|create|send|run|execute)\b/iu;
+export const explicitDispatchNegated = /(?:勿|切莫|暂缓|暂且|禁止|无需|不(?:要|用|许|想|允许)|别(?:再)?)\s*(?:派发|执行|新建|创建|新开|发送|调用|提交|启动|运行)|\b(?:do not|don['’]t)\s+(?:dispatch|create|send|run|execute)\b|先(?:讨论|聊(?:一下|聊)?|沟通|商量).{0,12}(?:不要|别|暂不|不)(?:执行|派发|动|改|做)/iu;
+const followupDispatchClause = /^(?:(?:那|那么|好|好的|行|可以)?(?:你|请|麻烦)?(?:帮我|替我|给我)?(?:再|继续|重新|直接)?\s*(?:派发|下发|发(?:一个|个)?任务)|(?:在|给|向|用|让)\s*[^，,。；;？?]{1,64}?\s*(?:上|里|中)?\s*(?:帮我|替我|给我)?\s*(?:再|直接)?\s*(?:派发|下发|发(?:一个|个)?任务))/iu;
+const followupContinueClause = /^(?:(?:请|麻烦)?(?:帮我|替我|给我)?\s*)?(?:在|用).{0,64}(?:会话|session).{0,16}(?:继续|续接|处理|跟进|开发|修改)/iu;
+const projectTaskDelegate = /^(?:请|麻烦)?\s*(?:帮我|替我|给我)?\s*(?:统计|梳理|盘点|汇总|排查)(?:一下|下)?\s*[^？?吗]{1,96}(?:项目|工作区|仓库|代码|待开发|需求|缺陷|任务)/u;
 function delegation(text) {
+    // Explicit local terminal/shell command requests without DSH context belong to computer control (T21).
+    if (/(?:终端|命令行|terminal|\bshell\b|\bbash\b|\bzsh\b)/iu.test(text) && !/\bdsh\b|工作区|会话|派发|workspace|session/iu.test(text))
+        return;
     // A reference to an already agreed plan can only continue a verified session.
     if (/^(?:请|帮我)?按刚才(?:确认的|的)?方案开发吧?[。！!]?$/u.test(text))
         return "continue";
+    if (pendingConsent(text))
+        return "deferred";
+    if (explicitDispatchNegated.test(text))
+        return;
+    // Multi-clause messages like "那为什么刚才不行？在mac上派发" or "那你再派发一个":
+    // scan explicit follow-up dispatch/continue directives when the message does not refuse dispatch.
+    const allClauses = text.split(/[，,。；;：？?\n]/u).map(s => s.trim()).filter(Boolean);
+    for (const clause of allClauses) {
+        if (explicitDispatchNegated.test(clause) || negated.test(clause))
+            continue;
+        if (followupContinueClause.test(clause))
+            return "continue";
+        if (followupDispatchClause.test(clause))
+            return "dispatch";
+    }
     // A leading destination can precede the operative clause. Keep consent and negation checks on the whole turn.
     const clauses = text.split(/[，,。；;：\n]/u);
     const qualifier = /^(?:请|麻烦|这回|这次)?\s*(?:(?:版本(?:号)?\s*(?:为|是|[:：=])?\s*(?:v?\d+\.\d+(?:\.\d+)?)?)|(?:改派|转派|交由|改由|交给|指派|换到|请|让)(?:给|到|至)?\s*[\w.+ -]{0,96}\s*(?:执行|处理|负责|来改|来做)?)\s*$/iu;
     const head = (clauses.length > 1 && qualifier.test(clauses[0]) ? clauses[1] : clauses[0]).trim();
-    if (!development.test(head) && !/worktree|工作树|派发|任务/iu.test(head))
+    if (!development.test(head) && !/worktree|工作树|派发|任务|需求/iu.test(head))
         return;
-    const command = head.replace(/^(?:再)?(?:请|麻烦)?\s*(?:帮我|替我|给我)?\s*(?:用(?:普通|个人)(?:派发|通道|调度|队列))?\s*(?:现在|立即|直接|马上)?\s*/u, "")
+    const command = head.replace(/^(?:那|那么)?(?:你)?(?:再)?(?:请|麻烦)?\s*(?:帮我|替我|给我)?\s*(?:用(?:普通|个人)(?:派发|通道|调度|队列))?\s*(?:现在|立即|直接|马上)?\s*/u, "")
         .replace(/^(?:please\s+)?(?:ask\s+dsh\s+to\s+)?/iu, "");
     if (/^(?:查|搜|看|读|检查|列出|了解|浏览|审查|\b(?:check|read|list|inspect|view)\b)/iu.test(command))
         return;
-    if (pendingConsent(text))
-        return "deferred";
     if (progressQuestion.test(text) || confirmationQuestion.test(text) || advice.test(text))
         return;
+    if (affirmative(text) && !/[?？]|吗/u.test(text) && projectTaskDelegate.test(head)) {
+        return "dispatch";
+    }
     // Direction A: when the leading clause itself is an unambiguous session creation or task dispatch
     // request (without asking a question or forbidding dispatch), allow task-body constraints like
     // "只读检查", "例如", "两步", "不要改文件" in later clauses because `bot_dsh_dispatch` is gated by
@@ -156,7 +192,8 @@ export function turnIntent(text, discovery = false) {
             return "sessions";
         if (/工作区|项目|workspace|project/iu.test(text))
             return "workspaces";
-        if (/主机|电脑|hosts?|machines?|\bdsh\b/iu.test(text))
+        if (/主机|电脑|hosts?|machines?|\bdsh\b/iu.test(text)
+            && (/\bdsh\b/iu.test(text) || !desktopSurface.test(text)))
             return "hosts";
     }
     return !negated.test(text) && (read || /工具|连接器|mcp|可用能力|帮我处理|帮我找|能做什么|tools?|capabilities|\bcheck\b/iu.test(text)) ? "ambiguous" : "chat";

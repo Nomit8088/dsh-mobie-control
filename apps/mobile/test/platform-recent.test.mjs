@@ -27,7 +27,7 @@ function memory(initial = null) {
     async get() { return raw; },
     async set(key, value) {
       assert.equal(key, PLATFORM_RECENT_STORAGE_KEY);
-      assert.ok(Buffer.byteLength(value, "utf8") <= 96 * 1024);
+      assert.ok(Buffer.byteLength(value, "utf8") <= 512 * 1024);
       raw = value;
     },
     async delete() { raw = null; },
@@ -167,35 +167,80 @@ test("bounds multibyte lists, recent windows and encrypted record size across co
   const cache = await openCache(storage);
   const rows = Array.from({ length: 120 }, (_, i) => ({ sessionId: `S${i}`, title: "测试".repeat(300) }));
   const registry = Array.from({ length: 120 }, (_, i) => ({ workspaceId: `W${i}`, title: "工作区".repeat(300), sessionCount: 1 }));
-  const page = { hasMore: false, records: Array.from({ length: 40 }, (_, i) => event(i, "assistant/message", { content: `${i}-${"🧩".repeat(4400)}` })) };
+  const page = { hasMore: false, records: Array.from({ length: 65 }, (_, i) => event(i, "assistant/message", { content: `${i}-${"🧩".repeat(14000)}` })) };
   for (let i = 1; i <= 7; i++) {
     const binding = scope(`h_${i.toString().repeat(32)}`);
     cache.recordConnection(binding, "Computer", true);
     cache.reconcileLists(binding, rows, registry);
-    for (const row of rows.slice(0, 5)) cache.recordHistory(binding, row.sessionId, page);
+    for (const row of rows.slice(0, 6)) cache.recordHistory(binding, row.sessionId, page);
   }
   await setImmediate();
   const raw = storage.snapshot();
-  assert.ok(Buffer.byteLength(raw, "utf8") <= 96 * 1024);
+  assert.ok(Buffer.byteLength(raw, "utf8") <= 512 * 1024);
   const latestHost = cache.getSnapshot().hosts[0];
   assert.equal(latestHost.hostId, `h_${"7".repeat(32)}`);
   assert.equal(cache.getSnapshot().hosts.length, 6);
   assert.equal(latestHost.listPartial, true);
   assert.ok(latestHost.sessionList.length < rows.length);
   assert.ok(latestHost.workspaces.length < registry.length);
-  const history = cache.getHistory(latestHost.hostId, "S4");
+  const history = cache.getHistory(latestHost.hostId, "S5");
   assert.ok(history.partial);
-  assert.ok(history.messages.length > 0 && history.messages.length <= 40);
+  assert.ok(history.messages.length > 0 && history.messages.length <= 60);
   const last = history.messages.at(-1);
-  assert.match(last.text, /^39-/);
-  assert.ok(last.text.length <= 8192);
+  assert.match(last.text, /^64-/);
+  assert.ok(last.text.length <= 32 * 1024);
   assert.equal(last.truncated, true);
-  assert.ok(Buffer.byteLength(JSON.stringify(last.text), "utf8") <= 12 * 1024);
+  assert.equal(last.truncatedBy, "cache");
+  assert.ok(Buffer.byteLength(JSON.stringify(last.text), "utf8") <= 48 * 1024);
   assert.doesNotMatch(last.text, /[\uD800-\uDBFF]$/);
 
   const restored = await openCache(storage);
   assert.deepEqual(restored.getSnapshot(), cache.getSnapshot());
-  assert.deepEqual(restored.getHistory(latestHost.hostId, "S4"), history);
+  assert.deepEqual(restored.getHistory(latestHost.hostId, "S5"), history);
+});
+
+test("retains long messages inside the expanded budget and distinguishes cache vs source truncation", async () => {
+  const storage = memory();
+  const cache = await openCache(storage);
+  const binding = scope();
+  const longOk = "长".repeat(10_000);
+  const sourceClipped = "源".repeat(500);
+  const cacheClippedZh = "缓".repeat(20_000);
+  const cacheClippedAscii = "a".repeat(40_000);
+  cache.recordConnection(binding, "Computer", true);
+  cache.reconcileLists(binding, [{ sessionId: "S" }], []);
+  cache.recordHistory(binding, "S", {
+    hasMore: false,
+    records: [
+      event(1, "assistant/message", { content: longOk }),
+      { ...event(2, "assistant/message", { content: sourceClipped }), truncated: true },
+      event(3, "assistant/message", { content: cacheClippedZh }),
+      event(4, "assistant/message", { content: cacheClippedAscii }),
+    ],
+  });
+  await setImmediate();
+  const history = cache.getHistory(binding.hostId, "S");
+  assert.equal(history.messages.length, 4);
+  assert.equal(history.messages[0].text.length, 10_000);
+  assert.equal(history.messages[0].truncated, undefined);
+  assert.equal(history.messages[0].truncatedBy, undefined);
+  assert.equal(history.messages[1].truncated, true);
+  assert.equal(history.messages[1].truncatedBy, "source");
+  assert.equal(history.messages[2].truncated, true);
+  assert.equal(history.messages[2].truncatedBy, "cache");
+  assert.ok(Buffer.byteLength(JSON.stringify(history.messages[2].text), "utf8") <= 48 * 1024);
+  assert.equal(history.messages[3].truncated, true);
+  assert.equal(history.messages[3].truncatedBy, "cache");
+  assert.equal(history.messages[3].text.length, 32 * 1024);
+
+  // Legacy v2 record carrying only truncated: true keeps truncatedBy unset.
+  const legacyRaw = JSON.parse(storage.snapshot());
+  legacyRaw.hosts[0].histories[0].messages = [{ role: "assistant", text: "旧记录", truncated: true }];
+  await storage.set(PLATFORM_RECENT_STORAGE_KEY, JSON.stringify(legacyRaw));
+  const restored = await openCache(storage);
+  assert.deepEqual(restored.getHistory(binding.hostId, "S").messages, [
+    { role: "assistant", text: "旧记录", truncated: true },
+  ]);
 });
 
 test("an in-flight initial read cannot republish a newly denied registration or changed login", async () => {

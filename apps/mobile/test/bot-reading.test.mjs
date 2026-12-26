@@ -16,7 +16,7 @@ const scroll = y => ({ nativeEvent: { contentOffset: { y } } });
 const layout = (y, height) => ({ nativeEvent: { layout: { y, height } } });
 
 // Render the real hook with deterministic layout, animation frame and timer delivery.
-function fixture() {
+function fixture(positions) {
   let cursor = 0, next = 0;
   const slots = [], calls = [], queue = new Map(), exports = {};
   const schedule = fn => { queue.set(++next, fn); return next; };
@@ -36,7 +36,7 @@ function fixture() {
   runInNewContext(js, { exports, require: id => modules[id], requestAnimationFrame: schedule, cancelAnimationFrame: cancel,
     setTimeout: schedule, clearTimeout: cancel });
   const record = opts => calls.push({ ...opts });
-  const input = { rows, scope: 'A', enabled: true, bodyRevision: 1, reduceMotion: true,
+  const input = { rows, scope: 'A', enabled: true, bodyRevision: 1, reduceMotion: true, positions,
     listRef: { current: { scrollToIndex: record, scrollToOffset: record } } };
   const render = changes => { cursor = 0; return exports.useBotReading(Object.assign(input, changes)); };
   const props = render().listProps;
@@ -183,4 +183,48 @@ test('回底按钮热区、图标和读屏文案独立于审批', () => {
     assert.equal(circle.children[0].props.size, 20);
     assert.equal(Boolean(circle.children[1]), hasNewBody);
   }
+});
+
+test('回题后等待真实章节重新布局，保留 IME 改变前的位置与未读圆点', () => {
+  const positions = new Map();
+  const { render, props, flush, calls } = fixture(positions);
+  props.onScrollBeginDrag(scroll(0));
+  props.onScrollEndDrag(scroll(100));
+  flush();
+  render({ bodyRevision: 2 });
+  const saved = render().capture();
+  assert.equal(saved.anchors[0].top, 40);
+  render({ scope: 'B', rows: [] });
+  assert.deepEqual(positions.get('A'), saved);
+  const back = render({ scope: 'A', rows: [approval] }).listProps;
+  back.onLayout(layout(0, 220));
+  assert.deepEqual(calls, []);
+  render({ rows });
+  assert.deepEqual(calls, [{ index: 2, animated: false, viewPosition: 0.5 }]);
+  back.onScroll(scroll(70));
+  back.CellRendererComponent({ item: rows[2], index: 2 }).props.onLayout(layout(310, 130));
+  flush();
+  assert.deepEqual(calls.at(-1), { offset: 260, animated: false });
+  assert.equal(render().hasNewBody, true);
+  assert.equal(render().capture().anchors[0].top, 40);
+});
+
+test('普通审批居中，超屏审批留顶部 12 dp，折叠删除后用相邻可见章恢复', () => {
+  assert.equal(model.cardOffset({ y: 400, height: 100 }, 300), 300);
+  assert.equal(model.cardOffset({ y: 400, height: 420 }, 300), 532);
+  const { props, render, calls, flush, cell } = fixture();
+  props.onScrollBeginDrag(scroll(0));
+  props.onScrollEndDrag(scroll(100));
+  flush();
+  const old = render().capture();
+  const replacement = { kind: 'message', key: 'new' };
+  cell(replacement, 100, 100);
+  const adjacent = { row: replacement, top: 200 };
+  render({ rows: [approval, replacement] }).restore({ ...old, anchors: [...old.anchors, adjacent] });
+  flush();
+  assert.equal(render().capture().following, false);
+  render().scrollToIndex(0);
+  cell(approval, 400, 420);
+  assert.equal(render().alignCard(approval.key), true);
+  assert.deepEqual(calls.at(-1), { offset: 532, animated: false });
 });

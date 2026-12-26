@@ -476,10 +476,34 @@ export function normalizeStaticModelEntries(models) {
     }
     return out;
 }
+export function privateChatAccountEnabled(chat, accountId) {
+    return !!chat && (chat.accountIds === undefined || chat.accountIds.includes(accountId));
+}
+function resolvePrivateChat(config) {
+    const chat = config.privateChat;
+    const records = chat?.records ?? true;
+    const approval = chat?.approval ?? records;
+    const replyActions = chat?.replyActions ?? records;
+    const detachedGitlab = chat?.detachedGitlab ?? approval;
+    const dispatchAvailable = approval && config.dshDispatch?.enabled !== false;
+    const dispatchConfig = chat?.dispatchConfig ?? dispatchAvailable;
+    if (chat !== undefined && (!chat || !platformExact(chat, {
+        ...(chat.records !== undefined ? { records: value => typeof value === "boolean" } : {}),
+        ...(chat.accountIds !== undefined ? { accountIds: ids => Array.isArray(ids) && ids.every(isPlatformAccountId) && new Set(ids).size === ids.length } : {}),
+        ...(chat.approval !== undefined ? { approval: value => typeof value === "boolean" } : {}),
+        ...(chat.replyActions !== undefined ? { replyActions: value => typeof value === "boolean" } : {}),
+        ...(chat.detachedGitlab !== undefined ? { detachedGitlab: value => typeof value === "boolean" } : {}),
+        ...(chat.dispatchConfig !== undefined ? { dispatchConfig: value => typeof value === "boolean" } : {}),
+    }) || ((approval || replyActions) && !records) || (detachedGitlab && !approval) || (dispatchConfig && !dispatchAvailable))) {
+        throw new BotError("protocol/args-invalid", "invalid privateChat rollout or missing prerequisite");
+    }
+    return { ...chat, records, approval, replyActions, detachedGitlab, dispatchConfig };
+}
 export function validateBotRuntimeConfig(config) {
     if (!config || typeof config !== "object") {
         throw new BotError("protocol/args-invalid", "BotRuntimeConfig must be an object");
     }
+    const privateChat = resolvePrivateChat(config);
     const rollout = config.p2;
     if (rollout?.mcp !== undefined) {
         const rules = rollout.mcp;
@@ -666,9 +690,9 @@ export function validateBotRuntimeConfig(config) {
         resolveBotComputerConfig(config);
     }
     const dsh = config.dshDispatch;
-    if (dsh !== undefined && (!dsh || typeof dsh !== "object" || Array.isArray(dsh) || typeof dsh.enabled !== "boolean"
+    if (dsh !== undefined && (!dsh || typeof dsh !== "object" || Array.isArray(dsh) || (dsh.enabled !== undefined && typeof dsh.enabled !== "boolean")
         || (dsh.mode !== undefined && dsh.mode !== "direct" && dsh.mode !== "relay"))) {
-        throw new BotError("protocol/args-invalid", "dshDispatch requires an enabled flag and a direct or relay mode");
+        throw new BotError("protocol/args-invalid", "dshDispatch requires a boolean enabled flag if supplied and a direct or relay mode");
     }
     for (const flag of ["personalQueue", "pendingDispatch", "coordView", "coordTopics", "coordPlan", "autoCreateTopics", "autoArchiveTopics", "taskPush"]) {
         if (dsh?.[flag] !== undefined && typeof dsh[flag] !== "boolean")
@@ -707,7 +731,9 @@ export function validateBotRuntimeConfig(config) {
             throw new BotError("protocol/args-invalid", "dshDispatch.taskActions must be a non-empty list of unique task actions");
         }
     }
-    resolveDshRelayConfig(config);
+    const enabled = dsh?.enabled ?? true;
+    const resolved = { ...config, privateChat, dshDispatch: { ...dsh, enabled, personalQueue: dsh?.personalQueue ?? enabled } };
+    resolveDshRelayConfig(resolved);
     validateConnectorConfig(config);
     const spaces = config.spaces;
     if (spaces !== undefined) {
@@ -726,7 +752,7 @@ export function validateBotRuntimeConfig(config) {
             throw new BotError("protocol/args-invalid", "spaces.knowledge requires spaces.enabled");
         }
     }
-    return config;
+    return resolved;
 }
 export function loadBotRuntimeConfig(filePath) {
     const raw = readFileSync(filePath, "utf8");

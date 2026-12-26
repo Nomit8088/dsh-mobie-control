@@ -14,11 +14,12 @@ import { SessionAvatar } from "../brand/SessionAvatar.tsx";
 import { resolveAssistantDisplayName } from "../../theme/appearance-identity.ts";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
 import { CardIconTile, FileTypeBadge } from "./FileTypeBadge.tsx";
-import { ChevronRightIcon, CopyIcon, FileIcon, ForkIcon, GalleryIcon, SlashIcon, ThinkIcon } from "./icons.tsx";
+import { MessageAttachmentGroup, type MessageAttachmentItem } from "./MessageAttachments.tsx";
+import type { ThumbnailSourceReader } from "../../attachments/image-thumbnail-cache.ts";
+import { ChevronRightIcon, CopyIcon, ForkIcon, SlashIcon, ThinkIcon } from "./icons.tsx";
 import { MarkdownBlock } from "./MarkdownBlock.tsx";
 import { PulseView, RotatingChevron } from "./Motion.tsx";
 import { text } from "./Primitives.tsx";
-import { formatByteSize } from "./session-progress.ts";
 import { ToolCallGroup } from "./ToolCallViews.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
@@ -62,75 +63,47 @@ export function BubbleAction({ kind, accessibilityLabel, onPress }: {
   </Pressable>;
 }
 
-function UserBubble({ item, onCopyText, onQuoteMessage, onQuoteText, onOpenImageAttachment }: {
+function UserBubble({ item, onCopyText, onQuoteMessage, onQuoteText, onOpenImageAttachment, imageThumbnailReader, truncationLabel }: {
   item: Extract<Message, { kind: "user" }>;
   onQuoteText?: QuoteText | undefined;
   onCopyText?: ((value: string) => void) | undefined;
   onQuoteMessage?: ((item: ChatItem) => void) | undefined;
   onOpenImageAttachment?: ((attachment: ChatAttachmentView) => void) | undefined;
+  imageThumbnailReader?: ThumbnailSourceReader | undefined;
+  truncationLabel?: string | undefined;
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const { text: body, quotes } = decodeQuotes(item.text);
   const canCopy = Boolean(body.trim() && onCopyText);
   const canQuote = Boolean(body.trim() && onQuoteMessage);
+  const attachmentItems: MessageAttachmentItem[] = item.attachments?.map((attachment, index) => ({
+    key: `${attachment.attachmentId ?? "att"}:${index}`,
+    kind: attachment.kind,
+    name: attachment.name,
+    attachmentId: attachment.attachmentId,
+    mimeType: attachment.mediaType,
+    bytes: attachment.bytes,
+    width: attachment.width,
+    height: attachment.height,
+    canPreview: attachment.kind === "image" && isDurableAttachmentId(attachment.attachmentId) && onOpenImageAttachment !== undefined,
+  })) ?? [];
+  const handlePressAttachment = onOpenImageAttachment
+    ? (selected: MessageAttachmentItem) => {
+      const idx = attachmentItems.findIndex(entry => entry.key === selected.key);
+      const original = idx >= 0 ? item.attachments?.[idx] : undefined;
+      if (original) onOpenImageAttachment(original);
+    }
+    : undefined;
   return <View style={{ alignSelf: "flex-end", alignItems: "flex-end", maxWidth: "86%", gap: metrics.space.xs }}>
-    {item.attachments?.map((attachment, index) => {
-      const canPreview = attachment.kind === "image" && isDurableAttachmentId(attachment.attachmentId) && onOpenImageAttachment !== undefined;
-      const meta = [
-        attachment.width && attachment.height ? `${attachment.width}×${attachment.height}` : "",
-        attachment.bytes ? formatByteSize(attachment.bytes) : "",
-      ].filter(Boolean).join(" · ");
-      if (canPreview) {
-        return <Pressable
-          key={`${attachment.attachmentId ?? "img"}:${index}`}
-          accessibilityRole="button"
-          accessibilityLabel={`预览图片 ${attachment.name}${meta ? `，${meta}` : ""}`}
-          onPressIn={measurePreviewSource} onPress={() => onOpenImageAttachment(attachment)}
-          style={({ pressed }) => ({
-            minHeight: 44,
-            maxWidth: "100%",
-            flexDirection: "row",
-            alignItems: "center",
-            gap: metrics.space.sm,
-            paddingHorizontal: metrics.space.md,
-            paddingVertical: metrics.space.sm,
-            borderRadius: metrics.radius.card,
-            borderWidth: 1,
-            borderColor: colors.border,
-            backgroundColor: pressed ? colors.bgPill : colors.bgRow,
-          })}
-        >
-          <GalleryIcon size={16} color={colors.text} />
-          <View style={{ flexShrink: 1, gap: 2 }}>
-            <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "500" })}>{attachment.name}</Text>
-            <Text style={text(fonts.micro, { color: colors.textSecondary })}>{meta ? `${meta} · 点击预览` : "点击预览"}</Text>
-          </View>
-          <ChevronRightIcon size={12} color={colors.textSecondary} />
-        </Pressable>;
-      }
-      return <View
-        key={`${attachment.attachmentId ?? "att"}:${index}`}
-        style={{
-          maxWidth: "100%",
-          flexDirection: "row",
-          alignItems: "center",
-          gap: metrics.space.sm,
-          paddingHorizontal: metrics.space.md,
-          paddingVertical: metrics.space.sm,
-          borderRadius: 10,
-          borderWidth: 1,
-          borderColor: colors.hairline,
-          backgroundColor: colors.bgRow,
-        }}
-      >
-        {attachment.kind === "image" ? <GalleryIcon size={15} color={colors.textSecondary} /> : <FileIcon size={15} color={colors.textSecondary} />}
-        <View style={{ flexShrink: 1, gap: 2 }}>
-          <Text numberOfLines={1} selectable style={text(fonts.small, { color: colors.textSecondary })}>{attachment.name}</Text>
-          {meta ? <Text style={text(fonts.micro, { color: colors.textTertiary })}>{meta}</Text> : null}
-        </View>
-      </View>;
-    })}
+    {attachmentItems.length > 0 && (
+      <MessageAttachmentGroup
+        items={attachmentItems}
+        align="end"
+        thumbnailReader={imageThumbnailReader}
+        onPressItem={handlePressAttachment}
+      />
+    )}
     {(body.trim() || quotes.length || item.truncated) ? <View style={{ maxWidth: "100%", paddingHorizontal: metrics.space.lg,
       paddingVertical: metrics.space.md, borderRadius: 22, borderBottomRightRadius: 6, backgroundColor: colors.accentSoft,
       gap: metrics.space.xs }}>
@@ -139,7 +112,7 @@ function UserBubble({ item, onCopyText, onQuoteMessage, onQuoteText, onOpenImage
         <Text selectable={!onCopyText && !onQuoteText} style={text(fonts.body, {
         color: colors.text, lineHeight: Math.round(fonts.body * 1.45),
       })}>{body}</Text></ParagraphActions> : null}
-      {item.truncated && <Text style={text(fonts.tiny, { color: colors.warn })}>内容过长 · 已截断</Text>}
+      {item.truncated && <Text style={text(fonts.tiny, { color: colors.warn })}>{truncationLabel ?? "内容过长 · 已截断"}</Text>}
     </View> : null}
     <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.xs }}>
       {canQuote && <BubbleAction kind="quote" accessibilityLabel="引用此消息" onPress={() => onQuoteMessage?.({ ...item, text: body })} />}
@@ -149,7 +122,7 @@ function UserBubble({ item, onCopyText, onQuoteMessage, onQuoteText, onOpenImage
   </View>;
 }
 
-function AssistantBubble({ content, reasoning, time, truncated, streaming = false, linksEnabled = true, onOpenReasoning, onCopyText, onQuote, onFork,
+function AssistantBubble({ content, reasoning, time, truncated, truncationLabel, streaming = false, linksEnabled = true, onOpenReasoning, onCopyText, onQuote, onFork,
   assistantIdentity, runEdges = SOLO_RUN, onQuoteText, fullAnswer }: {
   content: string;
   onQuoteText?: QuoteText | undefined;
@@ -157,6 +130,7 @@ function AssistantBubble({ content, reasoning, time, truncated, streaming = fals
   reasoning?: string | undefined;
   time?: number;
   truncated?: boolean | undefined;
+  truncationLabel?: string | undefined;
   streaming?: boolean;
   linksEnabled?: boolean;
   onOpenReasoning?: (reasoning: string) => void;
@@ -200,7 +174,7 @@ function AssistantBubble({ content, reasoning, time, truncated, streaming = fals
         <Text importantForAccessibility="no" style={text(fonts.small, { color: colors.warn })}>▍</Text>
       </PulseView>
     )}
-    {truncated && <Text style={text(fonts.tiny, { color: colors.warn })}>内容过长 · 已截断</Text>}
+    {truncated && <Text style={text(fonts.tiny, { color: colors.warn })}>{truncationLabel ?? "内容过长 · 已截断"}</Text>}
   </View>;
   return <View style={{ alignSelf: "flex-start", width: "100%", gap: metrics.space.xs, marginTop: runEdges.first ? 0 : -metrics.space.xs }}>
     {runEdges.first && <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
@@ -221,7 +195,7 @@ function AssistantBubble({ content, reasoning, time, truncated, streaming = fals
 
 const SOLO_RUN: MessageRunEdges = { first: true, last: true };
 
-export function ChatMessageRow({ item, linksEnabled = true, onCopyText, onQuoteMessage, onQuoteText, fullAnswer, onOpenImageAttachment, onFork, assistantIdentity, runEdges }: {
+export function ChatMessageRow({ item, linksEnabled = true, onCopyText, onQuoteMessage, onQuoteText, fullAnswer, onOpenImageAttachment, imageThumbnailReader, onFork, assistantIdentity, runEdges, truncationLabel }: {
   item: Message;
   onQuoteText?: QuoteText | undefined;
   fullAnswer?: string | undefined;
@@ -229,14 +203,16 @@ export function ChatMessageRow({ item, linksEnabled = true, onCopyText, onQuoteM
   onCopyText?: ((value: string) => void) | undefined;
   onQuoteMessage?: ((item: ChatItem) => void) | undefined;
   onOpenImageAttachment?: ((attachment: ChatAttachmentView) => void) | undefined;
+  imageThumbnailReader?: ThumbnailSourceReader | undefined;
   onFork?: (() => void) | undefined;
   assistantIdentity?: { name: string; avatar: ReactNode } | undefined;
   /** Position inside a run of assistant replies; omitted rows render standalone. */
   runEdges?: MessageRunEdges | undefined;
+  truncationLabel?: string | undefined;
 }) {
   return item.kind === "user"
-    ? <UserBubble item={item} onCopyText={onCopyText} onQuoteMessage={onQuoteMessage} onQuoteText={onQuoteText} onOpenImageAttachment={onOpenImageAttachment} />
-    : <AssistantBubble content={item.text} time={item.time} truncated={item.truncated} linksEnabled={linksEnabled}
+    ? <UserBubble item={item} onCopyText={onCopyText} onQuoteMessage={onQuoteMessage} onQuoteText={onQuoteText} onOpenImageAttachment={onOpenImageAttachment} imageThumbnailReader={imageThumbnailReader} truncationLabel={truncationLabel} />
+    : <AssistantBubble content={item.text} time={item.time} truncated={item.truncated} truncationLabel={truncationLabel} linksEnabled={linksEnabled}
         onCopyText={onCopyText} onFork={onFork} assistantIdentity={assistantIdentity} runEdges={runEdges}
         onQuoteText={onQuoteText} fullAnswer={fullAnswer} onQuote={onQuoteMessage ? () => onQuoteMessage(item) : undefined} />;
 }
@@ -337,7 +313,7 @@ function CompactionSummary({ item, onCopyText }: {
   </View>;
 }
 
-export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenReasoning, onOpenDeliverable, onOpenImageAttachment, onCopyText, onQuoteMessage, onQuoteText, fullAnswer, onForkTurn, compactionOutcomeUnknown, runEdges }: {
+export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenReasoning, onOpenDeliverable, onOpenImageAttachment, imageThumbnailReader, onCopyText, onQuoteMessage, onQuoteText, fullAnswer, onForkTurn, compactionOutcomeUnknown, runEdges }: {
   row: TranscriptRow;
   onQuoteText?: QuoteText | undefined;
   fullAnswer?: string | undefined;
@@ -348,6 +324,7 @@ export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenR
   onOpenReasoning: (reasoning: string) => void;
   onOpenDeliverable?: (seq: number, index: number) => void;
   onOpenImageAttachment?: ((attachment: ChatAttachmentView) => void) | undefined;
+  imageThumbnailReader?: ThumbnailSourceReader | undefined;
   onCopyText?: ((value: string) => void) | undefined;
   onQuoteMessage?: ((item: ChatItem) => void) | undefined;
   onForkTurn?: ((point: TurnForkPoint) => void) | undefined;
@@ -373,6 +350,7 @@ export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenR
   const { item, forkPoint } = row;
   if (item.kind === "user" || item.kind === "assistant") {
     return <ChatMessageRow item={item} onCopyText={onCopyText} onQuoteMessage={onQuoteMessage} onOpenImageAttachment={onOpenImageAttachment}
+      imageThumbnailReader={imageThumbnailReader}
       onQuoteText={onQuoteText} fullAnswer={fullAnswer}
       onFork={forkPoint && onForkTurn ? () => onForkTurn(forkPoint) : undefined} runEdges={runEdges} />;
   }

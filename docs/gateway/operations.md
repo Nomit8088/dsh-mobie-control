@@ -1,5 +1,7 @@
 # Gateway 开发与运维
 
+排查[独立审批提醒](../shared/platform.md#独立审批事件)时依次检查节点试用名单、原卡有效期和连接器权限、订阅端能力回显、当前登记及事件流鉴权。用同一事件号核对实时、重放、撤销及 Bot 连接。旧设备收不到独立待办属预期。勿向旧推送或 Webhook 手动补发，勿以通知回执推断业务已执行。测试可用 `pnpm test:gateway`，外部反代和 Android 后台服务另验。
+
 排查 Bot 任务提醒时依次核对节点协商、网关能力、当前登记代次、订阅修订、手机权限和通知渠道。阶段提醒走静默渠道，关注和结果遵从系统设置。队列接收仅证明网关受理。点击时重新核验登录、授权和有效期。缺失能力时仅查话题记录，勿重放业务请求。见[平台契约](../shared/platform.md)。
 
 本文维护当前 Gateway 源码对应的构建、运行与恢复流程。公网 HTTPS 反代、服务账号和容器配置见[部署手册](../../deploy/README.md)。
@@ -130,6 +132,16 @@ Gateway schema 17 已彻底移除平台侧 GitHub App 连接器与相关路由/�
 
 Gateway schema 18 新增 Bot 调度 DSH 主机所需的 `platform_bot_dsh_endpoints` 与 `platform_bot_host_grants` 两张表，从 17 升级时不改动既有数据，升级前照常备份 SQLite 与见证文件。账号详情「Bot 权限」可开启 `dshDispatch`（仅在节点上报该能力时生效），并列出该账号已开启的逐机授权。管理员只能撤销授权，开启须由主机固定 owner 本人在 App 中操作。每条授权记录最后操作者 `actor_id`：owner 本人、执行撤销的管理员，或权限、所有权、节点变化引发的自动撤销 `local:bot-dsh-authority`。[授权规则](../shared/platform.md#bot--dsh-逐机调度授权)
 
+### 派发前配置与旧版兼容
+
+管理员打开「账号详情 → Bot 权限 → DSH 工作台授权」，在已授权电脑行查看派发策略。网关默认支持新版配对租约，同时兼容旧派发。一般试用保留「兼容旧派发」即可。强制策略独立于电脑授权，不能替用户授权电脑或开启 Bot 派发权限。受管任务主机不适用此策略。
+
+1. 核对所属节点和电脑 ID，确认 Bot 节点与电脑 Bridge 均支持配对租约，已开启派发配置，并用测试账号完成一次新版派发。
+2. 需要阻止旧派发时，点「强制派发前配置」。网关立即停止签发旧租约。刷新页面，等「已提交，待主机确认」变为「主机已确认生效」后再验证新版配对租约。若长时间未确认，检查电脑连接及控制通道回执。
+3. 回退时点「恢复兼容旧派发」。主机确认回退策略前仍拒绝旧租约。若 Bridge 本地另有强制限制，还需单独核对电脑配置。网关显示的生效状态仅代表主机确认了对应授权与策略版本。
+
+同源管理员 API 为 `GET/POST /api/v1/admin/bot-accounts/<accountId>/dsh-config-policies`。GET 返回 `grants`，每行含 `nodeId`、`hostId`、`name`、授权 `revision` 和 `configPolicy`。后者为 `null` 时不可调整，否则含 `mandatory`、策略 `revision` 和 `acknowledged`。默认策略版本为 0。POST 使用管理员 Web 会话、同源 `Origin` 与 `X-CSRF-Token`，JSON 传 `nodeId`、`hostId`、布尔值 `mandatory`、策略版本 `expectedRevision` 和授权版本 `expectedGrantRevision`。成功返回目标策略及版本，重新 GET 核实主机确认状态。遇到 HTTP 409 时刷新并核对两项版本，避免沿用撤销前的表单。变更审计事件为 `bot.dsh.config-policy.set`。
+
 ## 管理实例与扩展接入
 
 从「DSH 电脑」（`/console/instances`）打开目标实例，同名时按 `hostId` 和公钥指纹核对。首次接入自动展示「DSH 电脑接入向导」4 步进度条：① 一键批准电脑接入；② 选择归属账号并勾选整域知情同意确认固定所有者；③ 前端自动轮询等待 Bridge 回执，确认后自动衔接启用归属账号成员资格；④ 就地勾选放行名下手机（待审核手机可就地一键批准）。页面顶部同步展示「连通性自检」清单，直观标出账号、电脑在线、归属模式、策略同步与手机入网/授权各项状态；未开放共享夹具的生产实例自动隐藏共享模式与会话首次分配区块。在 App 用该账号登录，等手机 overlay 就绪后点「刷新实例」，再点「连接实例」。
@@ -166,9 +178,9 @@ Gateway 由 schema 18 升级至 19 时，仅添加多人群控制面表及索引
 
 `platform-start` 可从 `CETUS_FCM_SERVICE_ACCOUNT_FILE` 读取 FCM HTTP v1 服务账号。文件由目标运行账号读取并保存在服务端密钥目录。FCM 默认关闭，部署时先在测试环境核对对应 Firebase Android 应用、Bridge 的启用配置和 App 的通道登记。[FCM provider](../../packages/gateway/src/platform-push-provider.ts) · [Android 构建](../app/development.md#可选-fcm-构建)
 
-非 FCM 离线提醒通道（Webhook 通知桥）默认启用，可在无 GMS / 未配置 FCM 环境下独立工作，运维可通过 `CETUS_WEBHOOK_PUSH_DISABLED=1` 全局关闭。支持飞书、企业微信、钉钉、Bark、Gotify 和通用 Webhook 通道；普通用户与管理员可在个人中心 `/me/webhooks` 或 App「设置 → 通知与后台 → Webhook 离线提醒」按账号自助配置（单账号最多 8 个）、按电脑和事件类型筛选、开关「仅离线发送」及试发测试提醒。Webhook 强制公网 HTTPS、禁用 3xx 重定向并校验 DNS 解析后的公网 IP；响应、页面和审计仅显示脱敏 URL 与受控错误码。连续失败 5 次自动触发熔断（5–60 分钟退避），试发测试或保存修改后恢复。[Webhook 实现](../../packages/gateway/src/platform-webhook.ts) · [SSRF 传输层](../../packages/gateway/src/platform-webhook-net.ts)
+非 FCM 离线提醒通道（Webhook 通知桥）默认启用，可在无 GMS / 未配置 FCM 环境下独立工作，运维可通过 `CETUS_WEBHOOK_PUSH_DISABLED=1` 全局关闭。支持飞书、企业微信、钉钉、Bark、Gotify 和通用 Webhook 通道；普通用户与管理员可在个人中心 `/me/webhooks` 或 App「设置 → 通知与后台 → Webhook 离线提醒」按账号自助配置（单账号最多 8 个）、按电脑与事件类型筛选、独立开启 Bot 提醒（`includeBots`/`botKinds`）与群聊提醒（`includeGroups`/`groupKinds`）、开关「仅离线发送」及试发测试提醒。Webhook 强制公网 HTTPS、禁用 3xx 重定向并校验 DNS 解析后的公网 IP；响应、页面和审计仅显示脱敏 URL 与受控错误码。连续失败 5 次自动触发熔断（5–60 分钟退避），试发测试或保存修改后恢复。[Webhook 实现](../../packages/gateway/src/platform-webhook.ts) · [SSRF 传输层](../../packages/gateway/src/platform-webhook-net.ts)
 
-DSH 和 Bot 的账号级 Webhook 投递共用每通道每分钟 20 次的发送预算，以及重试和熔断状态。额度不足时投递留在队列中，保留剩余发送次数。两类事件在派发前分别复核当前授权，并在各自的 SQLite 账本中记录结果。宿主授权证据到期后等宿主刷新。FCM 遇到永久无效 token 时结束相应通道，待 App 轮换。保留同一 authority 数据目录以便重启对账。记录的 provider 受理表示远端接口接收请求，实际展示须单独验证。运维时用投递状态和受控测试账号排查，避免收集 token、Webhook 密钥或会话内容。[平台协议](../shared/platform.md#独立推送)
+DSH、个人 Bot 与 Bot 群聊（个人群及多人协作群）的账号级 Webhook 投递共用每通道每分钟 20 次的发送预算，以及重试和熔断状态。额度不足时投递留在队列中，保留剩余发送次数。三类事件在派发前分别复核当前授权（协作群额外核对 `active` 成员资格、`member_epoch` 与群未解散，且排除发送者），并在各自的 SQLite 账本（含加性建表的 `platform_bot_group_webhook_deliveries`）中记录结果。「仅离线发送」同时参考在线标记与统一轻量事件流 `appEvents.hasOnlineAppStream`。宿主授权证据到期后等宿主刷新。FCM 遇到永久无效 token 时结束相应通道，待 App 轮换。保留同一 authority 数据目录以便重启对账。记录的 provider 受理表示远端接口接收请求，实际展示须单独验证。运维时用投递状态和受控测试账号排查，避免收集 token、Webhook 密钥或会话内容。[平台协议](../shared/platform.md#独立推送)
 
 ## APK 分发与旧快照
 
@@ -306,7 +318,7 @@ CI 从密钥库注入 `CETUS_APK_UPLOAD_KEY`。Windows 本机也可复用当前�
 7. 本账号可见且允许复制的他人技能显示「创建个人副本」，确认来源版本后生成独立 ID 的个人项，不自动安装。副本显示上游状态和是否有本地修改，上游有新版本时可比较、预览忽略本次更新或采用上游。上游撤权后只显示不可访问，不能继续比较。
 4. 写入超时或响应丢失后，在原登录会话、原标签页点击「查询原操作」。该标签页仅暂存方法、操作 ID 和参数摘要，刷新后仍可查询。核对成功后再继续，预览回执不代表已批准。未知时保留操作 ID 并核对审计与当前修订，避免再次提交。撤权后原回执也受当前权限检查。
 
-**个人技能库模式。** 只有一个人使用时，以环境变量 `CETUS_SKILL_LIBRARY=1`（也接受 `true`、`yes`）启动 Gateway，默认关闭。此开关不改 schema。关闭时路由、响应和审核规则不变，关闭后已发布的版本、目标和记录都保留。开启后，本人的个人技能自动发布到本人所有符合主机授权条件的电脑，新电脑在策略回执后补装。主机可经 `library` 通道代表所有者操作，约定见[共享协议](../shared/protocol.md#个人技能库模式)。管理台切换为精简视图：隐藏归属筛选、授权、逐台目标、发布模式、个人副本、上游跟踪和审核拒绝，显示种类（仅电脑、Bot 直接执行、Bot 发起电脑执行）、版本、各电脑实装、冲突、历史回退、下架和恢复。修改种类和冲突处理都先预览后确认，冲突可选「发布本机版」或「保留 Gateway 版」。Bot 和空间仍按 ID 填写。
+**个人技能库模式。** 只有一个人使用时，以环境变量 `CETUS_SKILL_LIBRARY=1`（也接受 `true`、`yes`）启动 Gateway，默认关闭。此开关不改 `user_version`（增量表 `platform_skill_library_health` 随开库加性创建）。关闭时路由、响应和审核规则不变，关闭后已发布的版本、目标和记录都保留。开启后，本人的个人技能自动发布到本人所有符合主机授权条件的电脑，新电脑在策略回执后补装。主机可经 `library` 通道代表所有者操作并上报脱敏 `library/health` 心跳，约定见[共享协议](../shared/protocol.md#个人技能库模式)。管理台切换为精简视图：顶部新增只读「各电脑同步健康度」面板（展示库模式、接管、授权、工具/审批钩子、暂停原因、`nextAction` 及心跳相对时间，不含本机路径、令牌或正文），隐藏归属筛选、授权、逐台目标、发布模式、个人副本、上游跟踪和审核拒绝，显示种类（仅电脑、Bot 直接执行、Bot 发起电脑执行）、版本、各电脑实装、冲突、历史回退、下架和恢复。修改种类和冲突处理都先预览后确认，冲突可选「发布本机版」或「保留 Gateway 版」（不内嵌在线文本合并器）。Bot 和空间仍按 ID 填写。
 
 技能卡片按当前账号关联的电脑展示，优先显示别名，重名时可用 ID 末六位区分。点击名称打开电脑详情，展开「技能与电脑 ID」可查看完整标识。只有电脑回报安装成功且发布 ID 与 Gateway 当前版一致，才显示「与当前版一致」。「无安装记录」表示该电脑没有对应记录，可检查电脑授权和策略回执。修改电脑别名或成员关系后重新加载页面。
 

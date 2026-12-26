@@ -117,7 +117,8 @@ const AUTO_TITLE_CANDIDATES = 5;
 export class BotThreadStore {
   readonly #db: DatabaseSync;
 
-  constructor(db: DatabaseSync, private readonly onClear?: (botId: string, accountId: string, threadId: string) => void) {
+  constructor(db: DatabaseSync, private readonly onClear?: (botId: string, accountId: string, threadId: string) => void,
+    private readonly erasing?: (botId: string, accountId: string) => string[]) {
     this.#db = db;
     this.#db.exec(`
       CREATE TABLE IF NOT EXISTS bot_threads (
@@ -219,6 +220,7 @@ export class BotThreadStore {
   }
 
   private runTransaction<T>(fn: () => T): T {
+    if (this.#db.isTransaction) return fn();
     this.#db.exec("BEGIN IMMEDIATE;");
     try {
       const result = fn();
@@ -251,7 +253,14 @@ export class BotThreadStore {
         WHERE t.thread_id = ? AND t.bot_id = ? AND t.account_id = ?
       `)
       .get(threadId, botId, accountId) as RawThreadRow | undefined;
-    return row ? mapThreadRow(row) : null;
+    return row ? this.visibleThread(row, this.erasing?.(botId, accountId)) : null;
+  }
+
+  private visibleThread(row: RawThreadRow, hidden?: string[]) {
+    if (hidden?.includes(row.thread_id)) {
+      return mapThreadRow({ ...row, summary_text: null, message_count: 0, last_message_at: null });
+    }
+    return mapThreadRow(row);
   }
 
   /**
@@ -298,7 +307,8 @@ export class BotThreadStore {
         LIMIT ?
       `)
       .all(botId, accountId, limit) as unknown as RawThreadRow[];
-    return rows.map(mapThreadRow);
+    const hidden = this.erasing?.(botId, accountId);
+    return rows.map(row => this.visibleThread(row, hidden));
   }
 
   countThreads(botId: string, accountId: string): number {
@@ -433,6 +443,7 @@ export class BotThreadStore {
    * (or, for `spaceId: null`, an unclassified legacy summary) is returned; without it, only a legacy one.
    */
   getSummary(botId: string, accountId: string, threadId: string, space?: ThreadSpaceFilter): ThreadSummaryRecord | null {
+    if (this.erasing?.(botId, accountId).includes(threadId)) return null;
     // Without a space filter only an unclassified legacy summary is returned, so a node that does not
     // route spaces never injects a space summary.
     const row = (space === undefined
@@ -622,6 +633,13 @@ export class BotThreadStore {
       });
     };
 
+    // Filter before LIMIT so a fenced hit cannot displace unrelated topics.
+    const hidden = this.erasing?.(params.botId, params.accountId);
+    const excludeHidden = (conds: string[], args: Array<string | number>) => {
+      if (!hidden?.length) return;
+      conds.push('h.thread_id NOT IN (SELECT value FROM json_each(?))');
+      args.push(JSON.stringify(hidden));
+    };
     const ftsQuery = buildFts5OrQuery(ftsTerms);
     if (ftsQuery) {
       const conds = ["h.bot_id = ?", "h.account_id = ?"];
@@ -631,6 +649,7 @@ export class BotThreadStore {
         args.push(params.threadId);
       }
       this.#spaceConditions("h.", space, conds, args);
+      excludeHidden(conds, args);
       const rows = this.#db
         .prepare(`
           SELECT h.message_id, h.thread_id, h.role, h.content, h.created_at
@@ -660,11 +679,12 @@ export class BotThreadStore {
         args.push(params.threadId);
       }
       this.#spaceConditions("", space, conds, args);
+      excludeHidden(conds, args);
       conds.push(`(${likeClauses.join(" OR ")})`);
       const rows = this.#db
         .prepare(`
           SELECT message_id, thread_id, role, content, created_at
-          FROM thread_history_index
+          FROM thread_history_index h
           WHERE ${conds.join(" AND ")}
           ORDER BY created_at DESC
           LIMIT ?
@@ -776,7 +796,7 @@ export class BotThreadStore {
         message_id: string; thread_id: string; role: string; content: string; created_at: number;
         space_id: string | null; context_id: string | null;
       } | undefined;
-    return row ? {
+    return row && !this.erasing?.(botId, accountId).includes(row.thread_id) ? {
       messageId: row.message_id, threadId: row.thread_id, role: row.role, content: row.content,
       createdAt: row.created_at, spaceId: row.space_id, contextId: row.context_id,
     } : null;

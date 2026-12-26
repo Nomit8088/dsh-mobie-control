@@ -381,3 +381,31 @@ test("a distinct quota account owns the reservation and settlement while request
   assert.equal(ledger.getAccountDailyUsage(otherAccountId, now).turnsCount, 1);
   assert.equal(ledger.getAccountDailyUsage(otherAccountId, now).tokensUsed, 12);
 });
+
+test("CET-13: removed Bot memberships preserve readable display alias and message sender history", t => {
+  const { ledger: { groups } } = withLedger(t);
+  const group = create(groups, { botIds: ["bot_a", "bot_b", "bot_c"] });
+  const id = group.groupId;
+  append(groups, id, { messageId: "m_a", senderId: "bot_a", senderName: "小助手甲", text: "甲的回复" });
+  append(groups, id, { messageId: "m_b", senderId: "bot_b", senderName: "小助手乙", text: "乙的回复" });
+  groups.removeDeletedBotMemberships(nodeId, "bot_a", now + 1);
+  groups.removeDeletedBotMemberships(nodeId, "bot_b", now + 2, "小助手乙改名");
+  groups.removeDeletedBotMemberships(nodeId, "bot_c", now + 3, "从未发言丙");
+  const removed = new Map(groups.listMembers(id, { includeRemoved: true })
+    .filter(member => member.memberKind === "bot")
+    .map(member => [member.memberId, member]));
+  assert.equal(removed.get("bot_a")?.status, "removed");
+  assert.equal(removed.get("bot_a")?.displayAlias, "小助手甲", "falls back to latest message senderName");
+  assert.equal(removed.get("bot_b")?.displayAlias, "小助手乙改名", "explicit last-known name takes precedence");
+  assert.equal(removed.get("bot_c")?.displayAlias, "从未发言丙", "silent bot keeps its last-known name");
+  assert.equal(groups.listMessages(id).items.length, 2, "messages stay intact after removing all bots");
+  assert.deepEqual(groups.listMessages(id).items.map(item => item.senderName), ["小助手甲", "小助手乙"]);
+  assert.equal(groups.getLatestBotSenderName(id, "bot_a"), "小助手甲");
+  assert.equal(groups.getLatestBotSenderName(id, "bot_c"), undefined);
+
+  // Explicit re-add clears stale alias so live display name takes over again.
+  groups.updateGroup(id, groups.getGroup(id).revision, { botIds: ["bot_a", "bot_b"], now: now + 4 });
+  const readded = groups.listMembers(id, { includeRemoved: true }).find(member => member.memberId === "bot_a");
+  assert.equal(readded?.status, "active");
+  assert.equal(readded?.displayAlias, undefined);
+});

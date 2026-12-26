@@ -159,6 +159,7 @@ export function canMessageAgent(state: PlatformBusinessState, sessionId: string,
 export interface PlatformBusinessState {
   readonly active: (PlatformScope & PlatformRuntimeFence) | null;
   readonly hostLabel: string | null;
+  readonly hostVersion: string | null;
   readonly onlineReminders: boolean;
   readonly workspaces: readonly PlatformWorkspace[] | null;
   readonly workspaceId: string | null;
@@ -268,7 +269,7 @@ export const emptySelection = {
 };
 
 export const emptyState: PlatformBusinessState = {
-  ...emptySelection, active: null, hostLabel: null, onlineReminders: false, workspaces: null, workspaceId: null, archivedFilter: "hide", sessions: null, mode: null, canCreate: false, canFork: false, caps: [], pending: [], pendingSettlements: {}, recentTurns: [],
+  ...emptySelection, active: null, hostLabel: null, hostVersion: null, onlineReminders: false, workspaces: null, workspaceId: null, archivedFilter: "hide", sessions: null, mode: null, canCreate: false, canFork: false, caps: [], pending: [], pendingSettlements: {}, recentTurns: [],
 };
 
 /** Coalesce live assistant chunks so a burst does not republish the whole tree per frame. */

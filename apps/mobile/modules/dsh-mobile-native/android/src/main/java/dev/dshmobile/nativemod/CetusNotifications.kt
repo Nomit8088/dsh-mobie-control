@@ -37,6 +37,17 @@ internal class CetusNotifications private constructor(private val context: Conte
   fun removeListener(listener: (Map<String, Any?>) -> Unit) { listeners.remove(listener) }
 
   private var allPlatformCleanupPending = true
+  private val approvalTaps = ApprovalTapInbox(platformInbox.processEpoch)
+
+  init {
+    // A startup sweep can precede Activity intent capture. Keep only validated open coordinates in memory.
+    val saved = records()
+    for (token in saved.keys()) {
+      val record = saved.optJSONObject(token) ?: continue
+      if (record.has("eventDestination") && NotificationActionPolicy.valid(record.optString("token"), token,
+          record.optLong("expiresAt"), System.currentTimeMillis())) approvalTaps.restore(record.toMap())
+    }
+  }
 
   @Synchronized fun createChannels() {
     runCatching { recoverPlatformCleanup() }
@@ -48,6 +59,7 @@ internal class CetusNotifications private constructor(private val context: Conte
     listOf(
       Triple(CHANNEL_TASKS, "会话结果", NotificationManager.IMPORTANCE_DEFAULT),
       Triple(CHANNEL_INTERACTIONS, "审批、提问与手机授权", NotificationManager.IMPORTANCE_HIGH),
+      Triple(CHANNEL_BOT_MESSAGES, "Bot 与群聊消息", NotificationManager.IMPORTANCE_DEFAULT),
       Triple(CHANNEL_CONNECTION, "后台连接状态", NotificationManager.IMPORTANCE_LOW),
       Triple(CHANNEL_CONTROL, "手机查看与操作", NotificationManager.IMPORTANCE_LOW),
     ).forEach { (id, name, importance) ->
@@ -61,7 +73,7 @@ internal class CetusNotifications private constructor(private val context: Conte
   fun permission(canAskAgain: Boolean = false): Map<String, Any?> {
     createChannels()
     val enabled = NotificationManagerCompat.from(context).areNotificationsEnabled()
-    val channels = listOf(CHANNEL_TASKS, CHANNEL_INTERACTIONS, CHANNEL_CONNECTION, CHANNEL_CONTROL).associateWith { channelEnabled(it) }
+    val channels = listOf(CHANNEL_TASKS, CHANNEL_INTERACTIONS, CHANNEL_BOT_MESSAGES, CHANNEL_CONNECTION, CHANNEL_CONTROL).associateWith { channelEnabled(it) }
     val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager
     val restricted = Build.VERSION.SDK_INT >= 28 && (context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).isBackgroundRestricted
     return mapOf("granted" to enabled, "notificationsEnabled" to enabled, "canAskAgain" to canAskAgain, "backgroundRunning" to CetusBackgroundService.running,
@@ -104,8 +116,7 @@ internal class CetusNotifications private constructor(private val context: Conte
     createChannels()
     val id = text(raw, "id", 256)
     val kind = text(raw, "kind", 64)
-    val channel = if (kind in setOf("approval", "question", "authorization", "device-authorization", "control-authorization", "control")) CHANNEL_INTERACTIONS
-      else if (kind in setOf("connection", "offline")) CHANNEL_CONNECTION else CHANNEL_TASKS
+    val channel = NotificationActionPolicy.resolveChannelId(kind)
     if (!channelEnabled(channel)) throw IllegalStateException("Notifications or this notification channel are disabled")
     // Only the producer's own accepted binding can publish a notification.
     val scope = PlatformNotificationInbox.scopeFromJson(mapToJson(raw["scope"]))
@@ -140,14 +151,21 @@ internal class CetusNotifications private constructor(private val context: Conte
     require(expiresAt > System.currentTimeMillis()) { "Notification is already expired" }
     val staged = LinkedHashMap<String, JSONObject>()
     val conceal = raw["conceal"] == true
-    val title = if (conceal) "Cetus" else text(raw, "title", 512)
-    val body = if (conceal) "有一条新通知，打开应用查看" else text(raw, "body", 2048, true)
+    val rawTitle = if (conceal) null else text(raw, "title", 512, true)
+    val rawBody = if (conceal) null else text(raw, "body", 2048, true)
+    val (title, body) = NotificationActionPolicy.resolveDisplayContent(conceal, rawTitle, rawBody)
     val builder = NotificationCompat.Builder(context, channel)
       .setSmallIcon(android.R.drawable.ic_dialog_info)
       .setContentTitle(title).setContentText(body)
       .setStyle(NotificationCompat.BigTextStyle().bigText(body))
       .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-      .setPublicVersion(NotificationCompat.Builder(context, channel).setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle("Cetus").setContentText("有一条新通知").build())
+      .setPublicVersion(
+        NotificationCompat.Builder(context, channel)
+          .setSmallIcon(android.R.drawable.ic_dialog_info)
+          .setContentTitle(NotificationActionPolicy.LOCKSCREEN_PUBLIC_TITLE)
+          .setContentText(NotificationActionPolicy.LOCKSCREEN_PUBLIC_BODY)
+          .build(),
+      )
       .setAutoCancel(true).setOnlyAlertOnce(true)
       .setContentIntent(pending(payload, "open", expiresAt, activity = true, staged = staged))
     if (Build.VERSION.SDK_INT >= 26) builder.setTimeoutAfter(expiresAt - System.currentTimeMillis())
@@ -178,6 +196,138 @@ internal class CetusNotifications private constructor(private val context: Conte
     }
     val pushEventId = raw["pushEventId"] as? String
     if (pushEventId == null) publish() else CetusPushNotifications.get(context).publishOnline(scope, pushEventId, publish)
+  }
+
+  /**
+   * Posts a desensitized system notification driven by the unified gateway event stream
+   * (`mode = "events"`). Does not require a DSH computer binding; gated strictly by the
+   * current verified loginKey, processEpoch, bootSignature, expiry, and 605s push dedup ledger.
+   */
+  @Synchronized fun showEventNotification(raw: Map<String, Any?>): String {
+    createChannels()
+    val id = text(raw, "id", 256)
+    val loginKey = text(raw, "loginKey", 256)
+    val domain = text(raw, "domain", 32)
+    require(domain in EVENT_DOMAINS) { "Invalid event notification domain" }
+    val kind = text(raw, "kind", 64)
+    val channel = NotificationActionPolicy.resolveChannelId(kind)
+    if (!channelEnabled(channel)) return "blocked"
+    if (allPlatformCleanupPending || !platformInbox.isVerifiedEventsLogin(loginKey)) return "refused"
+    val now = System.currentTimeMillis()
+    val expiresAt = ((raw["expiresAt"] as? Number)?.toLong() ?: (now + 86_400_000L)).coerceAtMost(now + 86_400_000L)
+    if (expiresAt <= now) return "refused"
+    val destination = sanitizeEventDestination(mapToJson(raw["destination"]))
+      ?: throw IllegalArgumentException("Invalid event notification destination")
+    val skipDedup = raw["skipDedup"] == true
+    if (!skipDedup && domain != "aggregate") {
+      val eventId = (raw["eventId"] as? String)?.takeIf { it.isNotBlank() && it.length <= 256 } ?: id
+      val rawTargetKey = (raw["targetKey"] as? String)?.takeIf { it.isNotBlank() && it.length <= 256 }
+      if (rawTargetKey != null) {
+        val nativeTarget = if (rawTargetKey.startsWith("host:")) rawTargetKey.removePrefix("host:") else rawTargetKey
+        if (CetusPushPolicy.isValidTarget(nativeTarget) && CetusPushPolicy.isValidEventIdForTarget(nativeTarget, eventId)) {
+          if (!CetusPushNotifications.get(context).claimOnlineEvent(loginKey, nativeTarget, eventId)) {
+            return "deduped"
+          }
+        }
+      }
+    }
+    val tag = eventTag(loginKey, id)
+    val payload = JSONObject()
+      .put("id", id)
+      .put("hostId", "")
+      .put("bindingId", "")
+      .put("kind", kind)
+      .put("domain", domain)
+      .put("loginKey", loginKey)
+      .put("eventDestination", destination)
+      .put("eventTargetKey", raw["targetKey"] as? String)
+      .put("bootSignature", platformInbox.currentBootSignature())
+      .put("processEpoch", platformInbox.processEpoch)
+      .put("platformTag", tag)
+    val conceal = raw["conceal"] == true
+    val rawTitle = if (conceal) null else text(raw, "title", 512, true)
+    val rawBody = if (conceal) null else text(raw, "body", 2048, true)
+    val (title, body) = NotificationActionPolicy.resolveDisplayContent(conceal, rawTitle, rawBody)
+    val staged = LinkedHashMap<String, JSONObject>()
+    val builder = NotificationCompat.Builder(context, channel)
+      .setSmallIcon(android.R.drawable.ic_dialog_info)
+      .setContentTitle(title).setContentText(body)
+      .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+      .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+      .setPublicVersion(
+        NotificationCompat.Builder(context, channel)
+          .setSmallIcon(android.R.drawable.ic_dialog_info)
+          .setContentTitle(NotificationActionPolicy.LOCKSCREEN_PUBLIC_TITLE)
+          .setContentText(NotificationActionPolicy.LOCKSCREEN_PUBLIC_BODY)
+          .build(),
+      )
+      .setAutoCancel(true).setOnlyAlertOnce(true)
+      .setContentIntent(pending(payload, "open", expiresAt, activity = true, staged = staged))
+    if (domain == "aggregate" && raw["silent"] == true) builder.setSilent(true)
+    if (Build.VERSION.SDK_INT >= 26) builder.setTimeoutAfter(expiresAt - now)
+    pruneExpiredRecords()
+    val retainedCount = records().keys().asSequence().count { records().optJSONObject(it)?.optString("platformTag") != tag }
+    check(retainedCount + staged.size <= MAX_TOKENS) { "Too many active notifications" }
+    check(!allPlatformCleanupPending && platformInbox.isVerifiedEventsLogin(loginKey)) { "Event notification refused: login unavailable" }
+    removeTokens { it.optString("platformTag") == tag }
+    staged.forEach { (token, record) -> records().put(token, record) }
+    persist()
+    manager.notify(tag, 1, builder.build())
+    return "posted"
+  }
+
+  private fun sanitizeEventDestination(raw: JSONObject?): JSONObject? {
+    if (raw == null) return null
+    val kind = raw.optString("kind").takeIf { it in EVENT_DEST_KINDS } ?: return null
+    val out = JSONObject().put("kind", kind)
+    fun copyId(key: String, required: Boolean): Boolean {
+      val value = raw.opt(key)
+      if (value == null || value === JSONObject.NULL) return !required
+      if (value !is String || value.isEmpty() || value.length > 256 || value.any(Char::isISOControl)) return false
+      out.put(key, value)
+      return true
+    }
+    return when (kind) {
+      "dsh-session" -> if (copyId("hostId", true) && copyId("sessionId", true)) out else null
+      "dsh-pending" -> {
+        val pendingKind = raw.optString("pendingKind")
+        if (pendingKind !in setOf("approval", "question")) return null
+        if (!copyId("hostId", true) || !copyId("sessionId", true) || !copyId("pendingId", true)) return null
+        out.put("pendingKind", pendingKind)
+      }
+      "bot-chat" -> if (copyId("nodeId", true) && copyId("botId", true) && copyId("threadId", false)) out else null
+      "bot-confirm" -> if (copyId("nodeId", true) && copyId("botId", true) && copyId("confirmId", true) && copyId("threadId", false)) out else null
+      "bot-group" -> {
+        val shared = raw.opt("shared") as? Boolean ?: return null
+        if (!copyId("nodeId", true) || !copyId("groupId", true) || !copyId("confirmId", false)) return null
+        if (shared && out.has("confirmId")) return null
+        out.put("shared", shared)
+      }
+      else -> null
+    }
+  }
+
+  @Synchronized fun cancelEventNotification(raw: Map<String, Any?>): Boolean {
+    val login = text(raw, "loginKey", 256)
+    val event = text(raw, "eventId", 256)
+    val target = text(raw, "targetKey", 256)
+    if (allPlatformCleanupPending || !platformInbox.isVerifiedEventsLogin(login)) return false
+    val tags = eventTags(login, event)
+    val matched = mutableSetOf<String>()
+    fun matches(record: JSONObject): Boolean {
+      val tag = record.optString("platformTag")
+      if (tag !in tags || record.optString("loginKey") != login || !record.has("eventDestination")) return false
+      if (record.optString("eventTargetKey") != target) return false
+      matched.add(tag)
+      return true
+    }
+    removeTokens(::matches)
+    purgeQueued(::matches)
+    approvalTaps.cancel(login, target, event)
+    persist()
+    val visible = manager.activeNotifications.any { it.id == 1 && it.tag in matched }
+    matched.forEach { manager.cancel(it, 1) }
+    return visible
   }
 
   @Synchronized fun cancel(id: String) {
@@ -234,10 +384,15 @@ internal class CetusNotifications private constructor(private val context: Conte
   }
 
   @Synchronized fun receive(token: String, content: Boolean = false) {
+    if (content && approvalTaps.capture(token, identity.getIdentity()?.deviceId.orEmpty(),
+        platformInbox.currentBootSignature(), System.currentTimeMillis())) {
+      pendingApprovalHint()?.let(::emit)
+      return
+    }
     val record = records().optJSONObject(token) ?: return
     if (!NotificationActionPolicy.valid(record.optString("token"), token, record.optLong("expiresAt"), System.currentTimeMillis())) return
     val actionId = record.optString("actionId")
-    if (content != (actionId == "open") || !canDeliverPlatformAction(record, System.currentTimeMillis())) return
+    if (content != (actionId == "open") || !canDeliverAction(record, System.currentTimeMillis())) return
     val deviceId = identity.getIdentity()?.deviceId ?: return
     if (record.optString("deviceId") != deviceId) return
     val locked = (context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked
@@ -256,12 +411,26 @@ internal class CetusNotifications private constructor(private val context: Conte
     emit(action.toPublicAction())
   }
 
+  private fun pendingApprovalHint(): Map<String, Any>? = if (allPlatformCleanupPending || !approvalTaps.hasPending()) null else
+    approvalTaps.drain(identity.getIdentity()?.deviceId.orEmpty(), platformInbox.currentBootSignature(),
+      System.currentTimeMillis(), platformInbox::isVerifiedEventsLogin)
+
   @Synchronized fun drain(): List<Map<String, Any?>> {
     val now = System.currentTimeMillis()
     val count = inbox().length()
-    purgeQueued { !isLifecycle(it) && !canDeliverPlatformAction(it, now) }
+    purgeQueued { !isLifecycle(it) && !canDeliverAction(it, now) }
     if (inbox().length() != count) persist()
-    return (0 until inbox().length()).mapNotNull { inbox().optJSONObject(it)?.toPublicAction() }
+    return listOfNotNull(pendingApprovalHint()) + (0 until inbox().length()).mapNotNull { inbox().optJSONObject(it)?.toPublicAction() }
+  }
+
+  private fun canDeliverAction(action: JSONObject, now: Long): Boolean =
+    if (action.has("eventDestination")) canDeliverEventAction(action, now) else canDeliverPlatformAction(action, now)
+
+  private fun canDeliverEventAction(action: JSONObject, now: Long): Boolean {
+    if (allPlatformCleanupPending || action.optString("processEpoch") != platformInbox.processEpoch ||
+      action.optString("bootSignature") != platformInbox.currentBootSignature() || action.optLong("expiresAt") <= now) return false
+    val loginKey = action.optString("loginKey").takeIf { it.isNotEmpty() } ?: return false
+    return platformInbox.isVerifiedEventsLogin(loginKey) && sanitizeEventDestination(action.optJSONObject("eventDestination")) != null
   }
 
   private fun canDeliverPlatformAction(action: JSONObject, now: Long): Boolean {
@@ -274,7 +443,7 @@ internal class CetusNotifications private constructor(private val context: Conte
       !platformInbox.isSessionRetired(scope, fence, action.optString("sessionId").takeIf { it.isNotEmpty() })
   }
 
-  private fun isLifecycle(action: JSONObject): Boolean = !action.has("scope") && !action.has("fence") &&
+  private fun isLifecycle(action: JSONObject): Boolean = !action.has("scope") && !action.has("fence") && !action.has("eventDestination") &&
     action.optString("kind") in setOf("background-stopped", "control-stopped")
 
   private fun appendAction(action: JSONObject) {
@@ -287,6 +456,7 @@ internal class CetusNotifications private constructor(private val context: Conte
   }
 
   @Synchronized fun ack(ids: List<String>) {
+    approvalTaps.ack(ids)
     val accepted = ids.toSet()
     val next = JSONArray()
     for (i in 0 until inbox().length()) inbox().optJSONObject(i)?.let { if (it.optString("eventId") !in accepted) next.put(it) }
@@ -365,7 +535,7 @@ internal class CetusNotifications private constructor(private val context: Conte
     else -> null
   }
   private fun JSONObject.removeSecrets(): JSONObject { remove("token"); remove("deviceId"); return this }
-  private fun JSONObject.toPublicAction(): Map<String, Any?> = toMap().filterKeys { it != "processEpoch" && it != "platformTag" }
+  private fun JSONObject.toPublicAction(): Map<String, Any?> = toMap().filterKeys { it != "processEpoch" && it != "platformTag" && it != "loginKey" }
   private fun JSONObject.toMap(): Map<String, Any?> = keys().asSequence().associateWith { key -> serializable(opt(key)) }
   private fun serializable(value: Any?): Any? = when (value) {
     null, JSONObject.NULL -> null
@@ -380,10 +550,12 @@ internal class CetusNotifications private constructor(private val context: Conte
     require(loginKey == null || loginKey.isNotBlank() && loginKey.length <= 256) { "Invalid platform notification login key" }
     return runCatching {
       if (platformInbox.setLogin(loginKey)) {
+        approvalTaps.login(loginKey)
         allPlatformCleanupPending = true
         onChanged()
       }
       recoverPlatformCleanup()
+      pendingApprovalHint()?.let(::emit)
     }.isSuccess
   }
 
@@ -401,6 +573,7 @@ internal class CetusNotifications private constructor(private val context: Conte
   }
 
   @Synchronized fun clearPlatformScope(): Boolean {
+    approvalTaps.login(null)
     platformInbox.clearActiveScopes()
     allPlatformCleanupPending = true
     return runCatching { recoverPlatformCleanup() }.isSuccess
@@ -546,9 +719,12 @@ internal class CetusNotifications private constructor(private val context: Conte
   companion object {
     private const val MAX_TOKENS = 1024
     private const val MAX_QUEUED_ACTIONS = 1024
-    const val CHANNEL_TASKS = "cetus-session-results"
-    const val CHANNEL_INTERACTIONS = "cetus-interactions"
-    const val CHANNEL_CONNECTION = "cetus-background-connection"
+    private val EVENT_DOMAINS = setOf("dsh", "bot", "bot-group", "aggregate")
+    private val EVENT_DEST_KINDS = setOf("dsh-session", "dsh-pending", "bot-chat", "bot-confirm", "bot-group")
+    const val CHANNEL_TASKS = NotificationActionPolicy.CHANNEL_TASKS
+    const val CHANNEL_INTERACTIONS = NotificationActionPolicy.CHANNEL_INTERACTIONS
+    const val CHANNEL_CONNECTION = NotificationActionPolicy.CHANNEL_CONNECTION
+    const val CHANNEL_BOT_MESSAGES = NotificationActionPolicy.CHANNEL_BOT_MESSAGES
     const val CHANNEL_CONTROL = "cetus-phone-control"
     @Volatile private var instance: CetusNotifications? = null
     fun get(context: Context): CetusNotifications = instance ?: synchronized(this) {

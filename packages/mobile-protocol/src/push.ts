@@ -4,6 +4,9 @@ import { isPlatformBase64url, platformExact, platformInteger } from './platform.
 import { sha256, toHex, utf8 } from './util.ts';
 
 export const PUSH_CAPABILITY = 'push/v1' as const;
+export const APP_EVENTS_CAPABILITY = 'app-events/v1' as const;
+export const APP_EVENTS_CAPABILITY_HEADER = 'x-cetus-app-events' as const;
+export const PRIVATE_APPROVAL_HEADER = 'x-cetus-private-approval' as const;
 export const PLATFORM_PUSH_CAPABILITIES_VERSION_HEADER = 'x-platform-push-version' as const;
 export const PLATFORM_PUSH_CAPABILITIES_VERSION = '2' as const;
 export const PLATFORM_PUSH_CAPABILITIES_PATH = '/api/v1/trust/push' as const;
@@ -28,6 +31,8 @@ export interface PushCapabilities {
   schemaVersion: 1;
   capabilities: [] | [typeof PUSH_CAPABILITY];
   providers: PushProviderName[];
+  appEvents?: [typeof APP_EVENTS_CAPABILITY];
+  privateApproval?: true;
 }
 
 type PushChannelScope = { schemaVersion: 1; requestId: string; registrationId: string; channelGeneration: number };
@@ -142,9 +147,12 @@ const pendingTarget = { kind: (v: unknown) => v === 'approval/request' || v === 
 
 export function parsePushCapabilities(value: unknown): PushCapabilities | null {
   return platformParseData<PushCapabilities>(value, v => {
-    if (!platformExact(v, { ...schema,
+    const base = { ...schema,
       capabilities: unique<typeof PUSH_CAPABILITY>(1, literal(PUSH_CAPABILITY)),
-      providers: unique<PushProviderName>(PUSH_PROVIDERS.length, anyProvider) })) return false;
+      providers: unique<PushProviderName>(PUSH_PROVIDERS.length, anyProvider) };
+    const hasAppEvents = (a: unknown) => Array.isArray(a) && a.length === 1 && a[0] === APP_EVENTS_CAPABILITY;
+    if (!(platformExact(v, base) || platformExact(v, { ...base, appEvents: hasAppEvents })
+      || platformExact(v, { ...base, appEvents: hasAppEvents, privateApproval: x => x === true }))) return false;
     const cap = v as PushCapabilities;
     return cap.capabilities.length === 0 ? cap.providers.length === 0 : cap.providers.length >= 1;
   });

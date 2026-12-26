@@ -97,3 +97,12 @@ P8 初次隔离验证基于 `cdc7214` 和当时的开发增量，macOS arm64，N
 **锁与占用适配验证（2026-12-15）。** [跨进程锁](../../packages/dsh-mobile-bridge/test/environment-setup-lock.test.mjs)用真实子进程验证：4 进程 16 轮每轮恰一个所有者（修复前同负载 40 轮 28 轮双持有）、SIGKILL 后立即接管、PID 复用和残缺 token fail-closed、迟到释放不删新代次；[占用适配](../../packages/dsh-mobile-bridge/test/environment-setup-occupancy.test.mjs)与 P5 `TaskResourceClaims` 共用同一临时 SQLite 账本，覆盖项目目录、Worktree、databaseFile、database、service、dependency、port、environment 的冲突、同 run 中断后收养与 peek；[平台差异](../../packages/dsh-mobile-bridge/test/environment-setup-platform.test.mjs)覆盖 Mac/Windows 解释器布局与工作区注册、不可读根 unknown、只读根 path-denied。跨进程锁只在 macOS 实测；Windows 硬链接语义、P5 生产接线与真实执行仍未验证。
 
 R2 在同一隔离范围增加[重启核实与封存联测](../../packages/gateway/test/platform-environment-setup-seal-e2e.test.mjs)、[本机核实](../../packages/dsh-mobile-bridge/test/environment-setup-verification.test.mjs)和[外部改动回退](../../packages/dsh-mobile-bridge/test/environment-setup-rollback-window.test.mjs)。登录仅以模拟提供方、固定假工具和本机回环验证。未验证真实私有源、SSH、系统凭据存储或真实进程树证明。
+
+## CET-055 派发前模型与思考强度核对（磁盘宿主核查）
+
+2026-12-23 在 macOS arm64、Node `26.13.1` 下只读检查 `/Volumes/EXT-1TB/cetus-p3-host-a1/r3/clean_modules/@deepseek-ai/` 实装产物，并与 [Bridge 包](../../packages/dsh-mobile-bridge/package.json) 对比：
+
+- **版本与目录位置差异**：磁盘 `clean_modules` 实际版本为 `0.2.2-rc.4`，而 `packages/dsh-mobile-bridge/package.json` 声明 `engines.dsh = "0.3.0-rc.4"`。模型目录实现 `buildModelCatalog` 位于 `dsh-api-session-controller/src/catalog.ts`（经 `@Remote('modelCatalog')` 暴露），而非开发设计文稿引用的 `dsh-api-settings-controller/src/models.ts`。
+- **预览禁唤醒冷会话**：`dsh-api-session-controller/src/agent.ts` 的 `resolveAgent` 会唤醒冷会话；预览仅使用非激活的 `projections()`（区分 `kind: "sequenced"` 与 `kind: "migration-required"`）及 `modelController.catalog()` / `controller.modelCatalog()`，禁止用可能恢复会话的 `control-settings.get` 做预览。
+- **局部改选避免污染默认**：`dsh-api-session-controller/src/commands.ts` 的 `selectModel` 会调用 `dsh-agent-default-model` 的 `saveSelection` 改写全局默认模型。CET-055 在确认后仅经已核实的 `agent.model.select` 对目标会话做局部改选（同值不写，回读一致后才允许 `prompt(mode: "queue")`），并由[隔离双会话夹具](../../packages/dsh-mobile-bridge/test/dispatch-config-host.test.mjs)验证另一会话、电脑默认及 Bot 模型未变。
+- **真实运行证据边界**：`dsh-agent-loop/src/agent.ts` 发出 `request/header`，仅凭请求头或配置回读不能证明实际调用完成；Bridge 只将连续的 `request/header` → `step/start` → `assistant/attempt|message` 链条记为 `matched`，其余一律记为 `unknown`。真机 APK、双机 Tailnet 实联与真实上游请求仍待阶段四验收。

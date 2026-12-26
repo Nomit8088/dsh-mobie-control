@@ -124,8 +124,7 @@ test("T14 offline is observable without dispatching or selecting a different hos
   assert.equal(result.confirmations.length, 0);
 });
 
-const verifyTarget = [["probe", hostId], ["list_workspaces", hostId], ["list_sessions", hostId]];
-const prepareTarget = [["prepare", hostId], ...verifyTarget, ...verifyTarget];
+const prepareTarget = [["prepare", hostId]];
 
 test("T14 revocation retires a pending approval, including after reconnection", { timeout: 10_000 }, async t => {
   const { engine, state, effects, turn, topic, scope } = await harness(t);
@@ -168,7 +167,7 @@ test("T14 a late result from a submitted task cannot publish a receipt or replay
   state.revision++;
   const fresh = await turn(thread, "查看主机状态", { plan: [list] });
   assert.equal(fresh.terminal.status, "completed");
-  assert.deepEqual(effects, [...prepareTarget, ...verifyTarget, ["execute", "send_to_session", hostId], ["probe", hostId]]);
+  assert.deepEqual(effects, [...prepareTarget, ["execute", "send_to_session", hostId], ["probe", hostId]]);
 });
 
 test("T20 consultation, approved project work without naming DSH, then chat without stopping it", async t => {
@@ -185,7 +184,7 @@ test("T20 consultation, approved project work without naming DSH, then chat with
   assert.deepEqual(chat.calls[0].tools, []);
   state.enabled = false;
   absent(await turn(thread, "那个任务进度怎么样了？"));
-  assert.deepEqual(effects, [...prepareTarget, ...verifyTarget, ["execute", "send_to_session", hostId]]);
+  assert.deepEqual(effects, [...prepareTarget, ["execute", "send_to_session", hostId]]);
 });
 
 test("T21 follow-ups reuse read intent within a thread, never after switching or clearing", async t => {

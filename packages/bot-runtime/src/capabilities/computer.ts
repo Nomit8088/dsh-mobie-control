@@ -110,6 +110,11 @@ const SENSITIVE_EXEC_PATTERNS: readonly { readonly rule: string; readonly re: Re
     re: /\bbase64\b[^\n|]*\|\s*(?:\/bin\/)?(?:sh|bash|zsh|python3?|node)\b|\$\{?IFS\}?/iu,
     reason: "Obfuscated shell execution is forbidden",
   },
+  {
+    rule: "dsh-cli-bypass",
+    re: /(?:^|[\s;&|(`])(?:(?:\/[\w.@+-]+)*\/)?dsh(?:\s+(?:--profile\b|headless\b|web\b|run\b|session\b|plugin\b|-[a-zA-Z])|\s*$)/u,
+    reason: "Invoking the DSH CLI via computer shell is forbidden. Use bot_dsh_read and bot_dsh_dispatch so the user can review and confirm the dispatch configuration card.",
+  },
 ];
 
 function expandHomeTokens(value: string, home: string): string {
@@ -196,6 +201,13 @@ export function evaluateComputerExecPrecheck(
         allowed: false,
         rule: "keychain-access",
         reason: `Executable "security" is strictly forbidden`,
+      };
+    }
+    if (binName === "dsh") {
+      return {
+        allowed: false,
+        rule: "dsh-cli-bypass",
+        reason: "Invoking the DSH CLI via computer shell is forbidden. Use bot_dsh_read and bot_dsh_dispatch so the user can review and confirm the dispatch configuration card.",
       };
     }
   }
@@ -1274,7 +1286,7 @@ export function mountAdminComputerTools(options: MountAdminComputerToolsOptions)
   tools.bot_computer_profile = createTool({
     id: "bot_computer_profile",
     description:
-      "Read sanitized Mac mini host hardware/software profile (macOS version, chip, memory, root and mounted external disks, virtual display status, TCC readiness, frontmost app, Bot display windows, installed apps, available CLIs).",
+      "Read sanitized Mac mini hardware/OS profile, virtual display status, TCC readiness, frontmost app, windows, and installed apps/CLIs.",
     inputSchema: z.strictObject({}),
     requireApproval: false,
     execute: async () => {
@@ -1299,7 +1311,7 @@ export function mountAdminComputerTools(options: MountAdminComputerToolsOptions)
     tools.bot_computer_exec = createTool({
       id: "bot_computer_exec",
       description:
-        "Execute a controlled command on the admin's Mac mini host. Provide EITHER `bin`+`args` OR `command` (NEVER both). Approval follows the Bot's admin policy (safe read-only commands may run automatically; write/high-risk commands require mobile confirmation). Privilege escalation, TCC/Keychain tampering, and SSH/signing/bot credential paths are hard-blocked (`computer/exec-denied`) — NEVER blindly retry a command rejected by security policy.",
+        "Run a controlled command on the admin Mac mini. Pass EITHER `bin`+`args` OR `command` (never both). Approval follows Bot policy; never retry `computer/exec-denied`.",
       inputSchema: z.strictObject({
         bin: z.string().min(1).max(256).optional(),
         args: z.array(z.string().max(4096)).max(64).optional(),
@@ -1438,7 +1450,7 @@ export function mountAdminComputerTools(options: MountAdminComputerToolsOptions)
     tools.bot_computer_observe = createTool({
       id: "bot_computer_observe",
       description:
-        "Capture the latest screenshot and window summary of the Mac mini Bot virtual display. The screenshot is injected into your next visual context automatically.",
+        "Capture Mac Bot display screenshot and window list (auto-injected into next visual step).",
       inputSchema: z.strictObject({
         quality: z.number().min(0.25).max(0.95).optional(),
       }),
@@ -1469,7 +1481,7 @@ export function mountAdminComputerTools(options: MountAdminComputerToolsOptions)
     tools.bot_computer_mouse = createTool({
       id: "bot_computer_mouse",
       description:
-        "Perform a mouse action on the Mac mini Bot virtual display using display-relative coordinates (0..width x 0..height). Automatically captures an updated screenshot after the action.",
+        "Mouse action on Mac Bot display (0..width x 0..height); auto-captures updated screenshot.",
       inputSchema: z.strictObject({
         action: z.enum(["click", "double_click", "right_click", "move", "drag", "scroll"]),
         x: z.number().min(0).max(3840),
@@ -1496,23 +1508,59 @@ export function mountAdminComputerTools(options: MountAdminComputerToolsOptions)
           if (observe) {
             onFrame(observe, "mouse");
           }
-          recordAudit("bot_computer_mouse", "ok");
+          const stateChanged = typeof raw.stateChanged === "boolean" ? raw.stateChanged : undefined;
+          const frameChanged = typeof raw.frameChanged === "boolean" ? raw.frameChanged : undefined;
+          const anyChanged = stateChanged === true || frameChanged === true;
+          const noChange = !anyChanged && (stateChanged === false || frameChanged === false);
+          const outcome = anyChanged
+            ? ("delivered_changed" as const)
+            : noChange
+              ? ("delivered_no_change" as const)
+              : ("delivered" as const);
+          const postActionCaptureError =
+            typeof raw.postActionCaptureError === "string" && raw.postActionCaptureError.length > 0
+              ? raw.postActionCaptureError
+              : undefined;
+          const hitEnabled = typeof raw.hitEnabled === "boolean" ? raw.hitEnabled : undefined;
+          const deliveryMethod = typeof raw.deliveryMethod === "string" ? raw.deliveryMethod : undefined;
+          const hitRole = typeof raw.hitRole === "string" && raw.hitRole.length > 0 ? raw.hitRole : undefined;
+          const hitTitle = typeof raw.hitTitle === "string" && raw.hitTitle.length > 0 ? raw.hitTitle : undefined;
+          const windowId = typeof raw.windowId === "number" && Number.isFinite(raw.windowId) ? raw.windowId : undefined;
+          const displayScale = typeof raw.displayScale === "number" && Number.isFinite(raw.displayScale) ? raw.displayScale : undefined;
+          recordAudit("bot_computer_mouse", noChange ? "ok:no-change" : "ok");
           const meta = observe ? extractComputerFrameMetadata(observe) : undefined;
+          const basePrefix = noChange
+            ? `Mouse ${inputData.action} at (${inputData.x}, ${inputData.y}) was delivered, but no control or screen change was detected${hitEnabled === false ? " (target control is disabled)" : ""}`
+            : `Mouse ${inputData.action} at (${inputData.x}, ${inputData.y}) succeeded`;
+          const captureNote = meta
+            ? `; captured frame #${meta.frameSeq} (${meta.width}x${meta.height}), frontmost: ${meta.frontmostApp ?? "none"}`
+            : postActionCaptureError
+              ? `; post-action screenshot failed (${postActionCaptureError})`
+              : "";
           return {
             ok: true as const,
+            delivered: true as const,
+            outcome,
             action: inputData.action,
             x: inputData.x,
             y: inputData.y,
+            ...(deliveryMethod ? { deliveryMethod } : {}),
+            ...(stateChanged !== undefined ? { stateChanged } : {}),
+            ...(frameChanged !== undefined ? { frameChanged } : {}),
+            ...(hitRole ? { hitRole } : {}),
+            ...(hitTitle ? { hitTitle } : {}),
+            ...(hitEnabled !== undefined ? { hitEnabled } : {}),
+            ...(windowId !== undefined ? { windowId } : {}),
+            ...(displayScale !== undefined ? { displayScale } : {}),
+            ...(postActionCaptureError ? { postActionCaptureError } : {}),
             ...(typeof raw.cursorRestored === "boolean" ? { cursorRestored: raw.cursorRestored } : {}),
             ...(meta ?? {}),
-            summary: meta
-              ? `Mouse ${inputData.action} at (${inputData.x}, ${inputData.y}) succeeded; captured frame #${meta.frameSeq} (${meta.width}x${meta.height}), frontmost: ${meta.frontmostApp ?? "none"}`
-              : `Mouse ${inputData.action} at (${inputData.x}, ${inputData.y}) succeeded`,
+            summary: `${basePrefix}${captureNote}`,
           };
         } catch (error) {
           const out = toToolErrorResultOrRethrow(error);
           recordAudit("bot_computer_mouse", `error:${out.code}`);
-          return out;
+          return { ...out, delivered: false as const, outcome: "delivery_failed" as const };
         }
       },
     });
@@ -1520,7 +1568,7 @@ export function mountAdminComputerTools(options: MountAdminComputerToolsOptions)
     tools.bot_computer_keyboard = createTool({
       id: "bot_computer_keyboard",
       description:
-        "Type text (Unicode or clipboard fallback for Chinese/multiline text) or send keyboard shortcuts on the Mac mini Bot virtual display. Automatically captures an updated screenshot after the action.",
+        "Type text or send keys/hotkeys on Mac Bot display; auto-captures updated screenshot.",
       inputSchema: z.strictObject({
         action: z.enum(["type", "hotkey", "key_press", "key_down", "key_up"]),
         text: z.string().max(4096).optional(),
@@ -1564,7 +1612,7 @@ export function mountAdminComputerTools(options: MountAdminComputerToolsOptions)
     tools.bot_computer_app = createTool({
       id: "bot_computer_app",
       description:
-        "Open or focus a non-browser application on the Mac mini Bot display or wait briefly. Never open URLs or user browser windows here. Automatically captures an updated screenshot after the action.",
+        "Open/focus a non-browser app on Mac Bot display, or wait (never open URLs/browsers); auto-captures screenshot.",
       inputSchema: z.strictObject({
         action: z.enum(["open", "focus", "wait"]),
         appName: z.string().min(1).max(160).optional(),

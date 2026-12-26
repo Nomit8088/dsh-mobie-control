@@ -13,11 +13,14 @@ import { PLATFORM_VERSION_SCHEMA } from './platform-version-schema.ts';
 import { inspectSqlite } from './sqlite-inspect.ts';
 
 import { OVERLAY_SCHEMA } from './platform-overlay.ts';
-import { PUSH_SCHEMA, WEBHOOK_SCHEMA } from './platform-push-schema.ts';
+import { APP_EVENTS_SCHEMA, PUSH_SCHEMA, WEBHOOK_BOT_GROUP_COLUMNS, WEBHOOK_SCHEMA } from './platform-push-schema.ts';
 import { NAS_SCHEMA } from './platform-nas.ts';
 import {
   BOT_DSH_SCHEMA,
+  BOT_DSH_CONFIG_POLICY_SCHEMA,
   BOT_DSH_TABLES, BOT_TASK_VERSION,
+  BOT_GROUP_PUSH_SCHEMA,
+  BOT_GROUP_WEBHOOK_SCHEMA,
   BOT_SHARED_GROUP_SCHEMA,
   BOT_SHARED_GROUP_TABLES,
   BOT_MANAGEMENT_TABLES,
@@ -29,7 +32,7 @@ import {
   PERSONAL_BOT_TABLES,
 } from './platform-bot-schema.ts';
 import { TRUST_SCHEMA, TRUST_TABLES } from './trust-authority.ts';
-import { SKILL_CHUNK_SCHEMA, SKILL_INSTALL_REBUILD, SKILL_REMOVAL_COLUMNS, SKILL_REMOVAL_SCHEMA, SKILL_REMOVAL_TABLES, SKILL_SCHEMA, SKILL_TABLES } from './platform-skill-schema.ts';
+import { SKILL_CHUNK_SCHEMA, SKILL_INSTALL_REBUILD, SKILL_LIBRARY_HEALTH_SCHEMA, SKILL_REMOVAL_COLUMNS, SKILL_REMOVAL_SCHEMA, SKILL_REMOVAL_TABLES, SKILL_SCHEMA, SKILL_TABLES } from './platform-skill-schema.ts';
 
 const VERSION = 24;
 const LEGACY_CONNECTION_DROP = `
@@ -321,6 +324,20 @@ export class PlatformStore {
       db.exec(BOT_SPACE_SCHEMA);
       db.exec(`CREATE INDEX IF NOT EXISTS platform_control_revision ON platform_control_outbox(host_id,revision);
         CREATE INDEX IF NOT EXISTS platform_control_recent_ack ON platform_control_outbox(host_id,ack_at DESC,cursor DESC) WHERE ack IS NOT NULL;`);
+      // CET-19 Stage 2 group push tables are additive on v24 and v25 alike; old DBs open seamlessly.
+      db.exec(BOT_GROUP_PUSH_SCHEMA);
+      // CET-20 Stage 3 unified app event stream tables are additive on v24 and v25 alike.
+      db.exec(APP_EVENTS_SCHEMA);
+      // CET-20 Stage 4 Bot & group webhook extensions are additive on v24 and v25 alike; old DBs open seamlessly.
+      const webhookColumns = new Set(db.prepare('PRAGMA table_info(platform_push_webhooks)').all().map(row => row.name));
+      for (const [name, type] of WEBHOOK_BOT_GROUP_COLUMNS) {
+        if (!webhookColumns.has(name)) db.exec(`ALTER TABLE platform_push_webhooks ADD COLUMN ${name} ${type}`);
+      }
+      db.exec(BOT_GROUP_WEBHOOK_SCHEMA);
+      // CET-055 dispatch-config mandatory policy table is additive on v24 and v25 alike.
+      db.exec(BOT_DSH_CONFIG_POLICY_SCHEMA);
+      // CET-058 personal-library host health heartbeat table is additive on v24 and v25 alike.
+      db.exec(SKILL_LIBRARY_HEALTH_SCHEMA);
       if (version < VERSION) db.exec(`PRAGMA user_version=${VERSION};`);
       this.issuer = meta.issuer;
       this.sample(meta.trusted_now);

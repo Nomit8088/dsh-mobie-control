@@ -12,6 +12,7 @@ import type { BotActorScope } from "../types.ts";
 import { createReadPublicUrlTool, createWebSearchTool, type BotSearchCapabilityOptions } from "./search.ts";
 
 export interface BotScheduleToolOperations {
+  consumeCreateApproval?(callId: string | undefined, args: unknown): number | undefined;
   listSchedules(scope: BotActorScope): Promise<readonly BotSchedule[]>;
   createSchedule(scope: BotActorScope, spec: BotScheduleCreateArgs): Promise<BotSchedule>;
   updateSchedule(scope: BotActorScope, scheduleId: string, patch: Omit<BotScheduleUpdateArgs, "scheduleId">): Promise<BotSchedule>;
@@ -120,18 +121,23 @@ export function createCoreScheduleTools(
     bot_schedule_create: createTool({
       id: "bot_schedule_create",
       description:
-        "Create a personal recurring (cron) or one-off (runAt) schedule bound to this user's main bot thread. Requires explicit user confirmation.",
+        "Create a personal schedule with confirmation. Use exactly one of delaySeconds (60–31536000 for one-off relative reminders), runAt (Unix ms), or cron (recurring).",
       inputSchema: z.object({
         name: z.string().min(1).max(128).optional(),
         prompt: z.string().min(1).max(8_000),
-        cron: z.string().min(1).max(128).optional(),
+        cron: z.string().regex(/\S/).max(128).optional(),
+        delaySeconds: z.number().int().min(60).max(31_536_000).optional(),
         runAt: z.number().int().positive().optional(),
         endAt: z.number().int().positive().optional(),
         timezone: z.string().min(1).max(100).optional(),
-      }),
+      }).refine(({ cron, runAt, delaySeconds }) => [cron, runAt, delaySeconds].filter(v => v !== undefined).length === 1,
+        "Supply exactly one of cron, runAt or delaySeconds"),
       requireApproval: true,
-      execute: async inputData => {
-        const created = await scheduleOps.createSchedule(scope, inputData);
+      execute: async (inputData, context) => {
+        const runAt = scheduleOps.consumeCreateApproval?.(context?.agent?.toolCallId, inputData);
+        const { delaySeconds, ...spec } = inputData;
+        if (delaySeconds !== undefined && runAt === undefined) throw new BotError("permission/denied");
+        const created = await scheduleOps.createSchedule(scope, runAt === undefined ? spec : { ...spec, runAt });
         return { schedule: created };
       },
     }),

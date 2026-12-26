@@ -11,6 +11,29 @@
 - 预检要求代理与节点均在 60 秒新鲜期内、版本与 JS 摘要一致、节点健康且 `busy: false`，同时具备 `upgrade/v1/drain` 和 `upgrade/v1/bot-host-agent`。清单协议须一致，要求的业务能力均已提供，已确认的 `databaseVersion` 不低于 `minDatabaseVersion`。当前[存储基线](../bot/architecture.md#节点升级观测)为 `1`，未知或不足时阻断。只接受更高 `X.Y.Z` 和不同 digest，禁止通过同版重建或降版绕过预检。
 - 仅允许在放量前对明确的拉取失败、启动失败或隔离探活超时使用核验过的恢复点自动回退。放量后由运维核查新增写入、外部副作用和数据兼容性，再决定受控恢复方式。切换结果未知时先按原操作[人工结案](../gateway/operations.md#unknown-人工核查与结案)。
 
+## 新版私聊的升级与回退
+
+先更新共享协议及网关，再更新节点和 App。节点 `privateChat` 相关能力及 App[本机设置](../app/development.md#新版私聊开关)默认开启，可用显式 `accountIds` 名单、`false` 或构建变量关闭。两端只协商记录时不显示新卡或提交决定。旧节点、旧 App 和缺标志连接沿用原现场流程，群聊和 DSH 原审批不迁移。网关未确认能力时使用已授权的 Bot 连接补读。
+
+新旧客户端同时在线时按发起回合分流。旧端或仅记录端发起的现场确认，在已协商[旧现场标记](protocol.md#私聊记录与审批)的新端可按原题处理。旧节点没有标记能力时，不以新卡列表为空推断存在旧卡。新端发起的现场审批仍受节点完整性检查，旧响应不能绕过。
+
+回退先停新增独立移交，保留能解密和查证的节点、密钥、原两库及支持审批的客户端。清点未决定、已领取与待核实项，经查证后再关闭审批和记录、切回原屏。降级前停写并成对备份，保留已发未结的受限对账表，避免单库回滚恢复旧执行权。旧客户端无法处理独立待办。不可删除账本或以旧审批重建待办。
+
+清理中断后先保留原消息库与账本。恢复需核实消息库文件身份，不能把替换或新建的空库当成删除成功。旧版只留下清理标志而缺少原始证据时，原题保持受限，可在核实原库后重新发起清理。不要手工删除限制标志。
+
+## 私聊快捷操作的升级与回退
+
+在已支持私聊记录的节点上，快捷操作与[节点配置](../../deploy/bot-runtime/README.md#私聊快捷操作)及 App「设置 → Bot 私聊」均默认开启，可分别关闭。沿用 `/bot/v1`。原 `thread-suggest` 仍按自身能力处理，历史和终帧不承载可执行按钮。
+
+| 连接组合 | 可用范围 |
+| --- | --- |
+| 旧 App 或任一 App 开关关闭，连接新节点 | 不提议动作能力，不调用动作接口，原记录与审批按各自协商结果工作。 |
+| 新 App 连接旧节点、仅回显能力名或缺少记录能力 | 保留原聊天和换题建议，不根据文字补出按钮。 |
+| 双端完成[动作协商](protocol.md#私聊快捷操作)，未协商审批 | 按实际数据源开放查询、简报和计划，隐藏保存。 |
+| 同时协商审批 | 仍须独立核实原议题允许评论及节点支持独立待办。电脑调度能力不会开启快捷派发。 |
+
+回退前先停止新增点击，按原请求号查清在途操作，核对已建立的审批卡和执行记录。再单独关闭 `privateChat.replyActions` 并重新连接，保留记录和审批能力。关闭按钮不会取消已有待办或撤回已发评论。未核清的项保留原账本和支持查证的版本，禁止回滚数据库后重发。
+
 ## 任务话题升级与回退
 
 P6 计划扩展 `bot/v1/coord-plan` 默认关闭。升级顺序为共享协议、Bot Runtime/Bridge、App，首次连接只核对能力位和 `context.coordPlan`。`dshDispatch.coordMaxConcurrent` 默认 2，限制为 1～8。旧节点、未授权账号、离线目标、能力回显不完整或计划解析失败时降级到 P5 原话题只读投影，不发送计划、领取或取消请求。开启前在停写副本验证环路拒绝、同资源串行、部分结果和重启后未知状态。
@@ -134,10 +157,14 @@ Bridge 声明 DSH `0.3.0-rc.4`（精确预发行版，Node `^24.22.3 || >=26.13.
 | 工作区、控制投影、排队、会话目标 | 按各方法的 capability 降级。旧目标投影只读，运行时自动继续状态需要实际 `goals` 服务与 activation。 |
 | 通知 | `notification/subscribe` 协商后才发送 `notification/event`；使用独立 `hostBootId + seq`，重启或游标越界静默建立新基线。`notification/pending` 只在宿主能区分实时事项及恢复时协商。Android 通知与后台能力由当前 App 运行时和系统权限决定。 |
 | 独立推送 | FCM 路径需 `push/v1`、FCM 配置、支持推送的 Bridge、Android Google Play 服务和逐台偏好；非 FCM 场景可通过 `X-Platform-Push-Version: 2` 协商 `webhook` 通知桥（飞书/企微/钉钉/Bark/Gotify/通用 Webhook），无需 GMS/FCM。不带版本头的旧客户端继续兼容原有 FCM 协商格式；其余组合仍可使用已协商的在线提醒。 |
+| 统一轻量事件流（`app-events/v1`） | 需新版 Gateway 提供 `GET /api/v1/app/events`（`X-Platform-Events-Version: 1` 协商能力）。遇旧 Gateway 返回 `404`/`405`/`501` 时 App 温和降级并停止反复重连，不影响既有实时会话与 FCM/Webhook；无事件流时 App 仍可使用在线提醒与独立推送。 |
+| 群聊推送与实时帧 `pushEventId` | 群聊推送（`bge_/bgd_/bgs_`）需要配套 Bot Runtime、Gateway 群推送端点与 App。实时帧新增可选 `pushEventId`；旧客户端/旧节点缺失该字段时继续正常接收事件，仅跨通道原子去重退化为现有会话级抑制。 |
+| Webhook Bot / 群聊扩展 | `platform_push_webhooks` 加性新增 4 个可空列（旧库打开时自动迁移，旧行保持 `NULL` 沿用原 `hostIds.length === 0` + `botKindToWebhookPushKind` 规则）并加性建表 `platform_bot_group_webhook_deliveries`。Gateway `toView` 仅在非 `NULL` 时输出新可选字段，完全兼容仅解析旧形状的客户端；App 编辑旧记录且未修改新字段时不发送新字段，面对旧 Gateway 返回 HTTP 400 时明确提示升级或关闭对应开关。 |
+| 纯 Bot / 无 GMS 轻量前台保活 | `CetusBackgroundService` 的 `mode = "events"` / `"both"` 与 `showEventNotification` 原生方法需要包含相应 Kotlin 改动的 Android APK。旧 APK 缺少原生方法时 App 保持仅前台事件流与 Webhook 兜底，不启动 Tailscale 也不报错。 |
 | NAS 共享目录 | 需要支持 NAS 的 Gateway、配置挂载的 `mobile/v3` Bridge，以及能识别 `nas/read/v1` 的 App。旧实例上报的资源不自动取得 NAS 权限。 |
 | 自助账号修改 | 新版 Gateway 提供 App 带设备证明的资料和改密接口。旧 Gateway 可继续登录，App 保留缓存资料，原生写入需要更新 Gateway。 |
 | 交付物扩展 | `file/resource` 需要文件服务，`file/preview` 另需 `officeToPdf.convert` 及转换代次。缺少扩展时保留支持的单文件读取。 |
-| [工作台会话协作](protocol.md#工作台会话协作) | 仅独占实例所有者按方法协商。旧 Bridge、未协商时间线读取或 DSH 未启用时间线时沿用计划和待办。时间线和 Team 分别协商读取与更新，只有读取时保留只读视图。没有 Team 读取能力时隐藏开关。缺少 `session/activity/send` 时子代理按原授权只读，后台任务输出与停止仍各自协商。旧 App 可继续使用原目标与活动接口。 |
+| [工作台会话协作](protocol.md#工作台会话协作) | 仅独占实例所有者按方法协商，`host/info` 仅返回「握手已协商 ∩ 当前仍可用」的协作能力。旧 Bridge、未协商时间线读取或 DSH 未启用时间线时沿用计划和待办。时间线和 Team 分别协商读取与更新，只有读取时保留只读视图。没有 Team 读取能力时隐藏开关；新建会话草稿的 Team 预设复用现有 `session/team/get` 与 `session/team/update`（不改 `session/create` 线协议），缺少读写能力或非独占模式时隐藏入口，已有离线预设则提示改回默认后发送。缺少 `session/activity/send` 时子代理按原授权只读，后台任务输出与停止仍各自协商。旧 App 可继续使用原目标与活动接口。 |
 | 会话输入控制 | 模型、命令和技能按宿主能力及当前会话权限开放。缺少配置写入能力时可显示已读到的模型，缺少命令执行时目录仅供查看。手机附件需 `attachment` 能力。输入引用、回合差异、工作区累计 Git Diff 与只读文件树分别协商 `session/references/list`、`session/turn-diff`、`workspace/git-diff` 和 `workspace/tree`（后两者限独占连接）。缺少能力时引用面板显示不可用，时间线省略 diff，会话详情自动隐藏工作区变更与文件树入口。压缩时限修复需同时升级 App 和 Bridge。 |
 | 历史消息图片 | `session/attachment` 只在宿主具备对应方法时协商。缺失时保留图片占位和文字。 |
 | 宿主机开发预览 | `dev-preview/v1` 仅在独占模式且 Bridge 启用预览时协商。旧 Bridge 未声明时 App 自动隐藏入口；新 Bridge 搭配缺少 `devPreviewStart` 原生方法的旧 APK 时显式提示更新安装包，不回退明文直连或外部浏览器；缺少原生截屏方法时提示使用系统截屏后从相册添加。 |
@@ -190,3 +217,12 @@ Bridge 声明 DSH `0.3.0-rc.4`（精确预发行版，Node `^24.22.3 || >=26.13.
 本机回执锁改为 `<runId>.lock` / `<runId>.lock.<n>` 代次文件，旧版只认 `.lock`，新旧版本不得同时对同一 run 执行（旧版本来也不执行初始化）；`SetupOccupancy` 适配器只在测试注入，生产仍是 `unknownOccupancy`。
 
 R2 为初始化表加可空 `evidence` 并更新唯一索引，增加 `abandoned` 终态。旧 Gateway 不识别封存，旧 Bridge 会拒绝含 `journalRequired` 的投递。不得混用版本执行同一 run。旧日志缺核实事实时保持阻断。回退前停派发，保留原机日志、所有代次锁和隔离目录，核对未结清实例及平台库与见证的同批备份。禁止在旧版本恢复封存的执行。未注入本机认证、进程树证明或安全登录代理时对应动作不可用。
+
+## CET-055 派发前模型配置兼容性
+
+| 端 | 开关 / 能力 | 默认 | 降级与混版行为 |
+| --- | --- | --- | --- |
+| Gateway | `platform_bot_dsh_config_policies` + `/api/v1/bot-nodes/dsh-config-leases` | 关闭（无策略行） | 无策略行时兼容旧 `bot-dsh-lease`；策略回滚 `true → false` 在 Bridge ACK 前仍拒发裸租约 |
+| Bridge | `dispatchConfigEnabled` / `dispatchConfigMandatory`、`dispatch/config-v1` | `dispatchConfigEnabled` 开启，强制策略默认关闭 | 中继连接不转发升级头，按不支持处理；旧只读链路不受影响 |
+| Bot Runtime | `privateChat.dispatchConfig`、`bot/v1/dispatch-config` | 开启（同时依赖 `records`、`approval`、`dshDispatch.enabled`） | 未协商时 `bot/private/records` 保持 `tasks: []`，各开关可显式关闭 |
+| Android App | 「设置 → Bot 私聊」派发前配置 / `EXPO_PUBLIC_CETUS_DISPATCH_CONFIG`（依赖前两项） | 开启（构建变量设为 `0` 可禁用） | 独立存储键 `DISPATCH_REQUESTS_KEY`；关闭时旧版私聊与任务派发流程不变 |

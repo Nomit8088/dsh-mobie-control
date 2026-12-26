@@ -21,13 +21,14 @@ function fixture(t, options = {}) {
   let opens = options.opens ?? [];
   const calls = [];
   const preferences = new Map(options.preferences ?? []);
+  const botPreferences = new Map(options.botPreferences ?? []);
   const native = {
     addListener() { return { remove() {} }; },
     setScope(value) { scopeKey = value?.scopeKey ?? null; calls.push(["scope", scopeKey]); return true; },
     async getState() {
       return { status: options.status ?? "ready", notificationStatus: "enabled", scopeKey,
         token: "fake-provider-token", tokenVersion, generationFloor, preparedChannelGeneration,
-        activeChannelGeneration, preferences: [...preferences.values()] };
+        activeChannelGeneration, preferences: [...preferences.values()], botPreferences: [...botPreferences.values()] };
     },
     prepareChannel(key, version, generation) {
       if (key !== scopeKey || version !== tokenVersion) return false;
@@ -61,6 +62,21 @@ function fixture(t, options = {}) {
       calls.push(["apply", hostId, subscriptions]);
       return true;
     },
+    setBotPreferenceIntent(key, nodeId, botId, revision, kinds) {
+      const id = `${nodeId}:${botId}`;
+      if (key !== scopeKey || revision <= (botPreferences.get(id)?.revision ?? 0)) return false;
+      botPreferences.set(id, { nodeId, botId, revision, kinds: [...kinds], synced: false });
+      calls.push(["bot-intent", id, [...kinds]]);
+      return true;
+    },
+    applyBotPreference(key, generation, nodeId, botId, revision, subscriptions) {
+      const id = `${nodeId}:${botId}`;
+      const preference = botPreferences.get(id);
+      if (key !== scopeKey || generation !== activeChannelGeneration || revision !== preference?.revision) return false;
+      botPreferences.set(id, { ...preference, synced: true });
+      calls.push(["bot-apply", id, subscriptions]);
+      return true;
+    },
     async refreshToken(key, version) {
       if (key === scopeKey && version === tokenVersion) {
         calls.push(["refresh", version]);
@@ -82,6 +98,10 @@ function fixture(t, options = {}) {
     updatePushPreferences: async input => {
       calls.push(["preferences", input.hostId, input.kinds]);
       return ok({ revision: input.revision, subscriptions: input.kinds.map(kind => ({ kind, subscriptionId: `sub:${kind}` })) });
+    },
+    setBotPushPreferences: async input => {
+      calls.push(["bot-preferences", input.nodeId, input.botId, input.kinds]);
+      return ok({ revision: input.revision, subscriptions: input.kinds.map(kind => ({ kind, subscriptionId: `bps:${kind}` })) });
     },
     ...options.account,
   };
@@ -143,4 +163,20 @@ test("an opaque click resolved after logout never opens a conversation", async t
   pending.resolve(ok({ hostId: host, kind: "session/turn-ended", sessionId: "S", expiresAt: Date.now() + 1000 }));
   await setImmediate();
   assert.deepEqual(opened, []);
+});
+
+test("bot-only syncBotPreferences binds a missing channel through reconcile and applies merged intent", async t => {
+  const { runtime, replace, calls } = fixture(t, { active: null });
+  replace({ scope, hosts: new Map(), routeReady: false });
+  runtime.setForeground(true);
+  await setImmediate();
+  await setImmediate();
+  assert.equal(await runtime.syncBotPreferences("node_1", "bot_1", ["bot/confirm-request"]), true);
+  assert.equal(runtime.getSnapshot().status, "syncing");
+  for (let i = 0; i < 6; i++) await setImmediate();
+  assert.ok(calls.some(([action]) => action === "prepare"));
+  assert.ok(calls.some(([action, kind]) => action === "channel" && kind === "bind"));
+  assert.ok(calls.some(([action, id, kinds]) => action === "bot-intent" && id === "node_1:bot_1" && kinds[0] === "bot/confirm-request"));
+  assert.ok(calls.some(([action, id]) => action === "bot-apply" && id === "node_1:bot_1"));
+  assert.equal(runtime.getSnapshot().status, "active");
 });

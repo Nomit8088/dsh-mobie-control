@@ -15,9 +15,10 @@ const stubs = {
   "./MarkdownBlock.tsx": "export const MarkdownBlock = 'MarkdownBlock';",
   "./ParagraphActions.tsx": "export const ParagraphActions = 'ParagraphActions';",
   "./QuoteCards.tsx": "export const QuoteCards = 'QuoteCards';",
+  "./MessageAttachments.tsx": "export const MessageAttachmentGroup = 'MessageAttachmentGroup';",
   "./Primitives.tsx": "export const text = (fontSize, style) => ({ fontSize, ...style });",
   "./tokens.ts": `export const metrics = { space: { xs: 4, sm: 8, md: 12, xl: 20 } };
-    export const useCodexColors = () => ({ bubblePeer: 'gray', bubbleMember: 'blue' });
+    export const useCodexColors = () => ({ bubblePeer: 'gray', bubbleMember: 'blue', bubbleSelf: '#282d43', bubbleSelfInk: '#fff' });
     export const useCodexFonts = () => ({ body: 15, small: 13, tiny: 12 });`,
 };
 const hooks = registerHooks({
@@ -42,13 +43,73 @@ test("private user messages separate quotes from plain body while group text sta
   const quotes = [{ kind: "assistant", text: "*引用*" }];
   const content = encodeQuotes("*提问*", quotes);
   const user = { role: "user", avatar: null, time: 1, content };
-  const [bubble] = ChatBubbleRow({ ...user, privateChat: true }).props.children;
-  const [, cards, actions] = bubble.props.children;
+  const bubble = ChatBubbleRow({ ...user, privateChat: true }).props.children.flat().find(c => c?.type === "View");
+  const children = bubble.props.children.flat().filter(Boolean);
+  const cards = children.find(c => c?.type === "QuoteCards");
+  const actions = children.find(c => c?.type === "ParagraphActions");
   assert.deepEqual(cards.props.quotes, quotes);
   assert.equal(actions.props.plain, true);
   assert.equal(actions.props.text, "*提问*");
-  const [group] = ChatBubbleRow(user).props.children;
-  assert.equal(group.props.children[2].props.content, content);
+  const group = ChatBubbleRow(user).props.children.flat().find(c => c?.type === "View");
+  const groupChildren = group.props.children.flat().filter(Boolean);
+  assert.equal(groupChildren[0].props.content, content);
+});
+
+test("T19 private user bubble strips internal [Attachment: ...] marker and renders unified MessageAttachmentGroup above bubble", () => {
+  const raw = "这不是批准了吗\n\n[Attachment: 1000038306.jpg (image/jpeg, 96422 bytes, id=att_AMwJFKF0uiMdrfF2)]";
+  const children = ChatBubbleRow({ role: "user", avatar: null, time: 1, content: raw, privateChat: true }).props.children.flat().filter(Boolean);
+  const groupIdx = children.findIndex(c => c?.type === "MessageAttachmentGroup");
+  const bubbleIdx = children.findIndex(c => c?.type === "View");
+  assert.ok(groupIdx >= 0, "expected MessageAttachmentGroup");
+  assert.ok(bubbleIdx > groupIdx, "expected attachments placed above the text bubble");
+  const group = children[groupIdx];
+  assert.equal(group.props.align, "end");
+  assert.deepEqual(group.props.items, [{
+    key: "att_AMwJFKF0uiMdrfF2",
+    kind: "image",
+    name: "1000038306.jpg",
+    attachmentId: "att_AMwJFKF0uiMdrfF2",
+    mimeType: "image/jpeg",
+    bytes: 96422,
+    canPreview: false,
+  }]);
+  const bubbleChildren = children[bubbleIdx].props.children.flat().filter(Boolean);
+  const actions = bubbleChildren.find(c => c?.type === "ParagraphActions");
+  assert.equal(actions.props.text, "这不是批准了吗");
+  assert.doesNotMatch(JSON.stringify(actions), /\[Attachment:/);
+});
+
+test("private user attachment-only message omits empty text bubble and honors preview callback", () => {
+  const raw = "[Attachment: shot.png (image/png, 4096 bytes, id=att_only123)]";
+  const onPressAttachment = () => {};
+  const children = ChatBubbleRow({
+    role: "user",
+    avatar: null,
+    time: 1,
+    content: raw,
+    privateChat: true,
+    onPressAttachment,
+    canPreviewAttachment: id => id === "att_only123",
+  }).props.children.flat().filter(Boolean);
+  const group = children.find(c => c?.type === "MessageAttachmentGroup");
+  assert.ok(group);
+  assert.equal(group.props.items[0].canPreview, true);
+  assert.equal(children.some(c => c?.type === "View"), false, "expected no empty dark text bubble");
+});
+
+test("private user keeps !files guard so legacy files never duplicate inline [Attachment: ...] cards", () => {
+  const raw = "看图\n\n[Attachment: dup.png (image/png, 1024 bytes, id=att_dup1)]";
+  const children = ChatBubbleRow({
+    role: "user",
+    avatar: null,
+    time: 1,
+    content: raw,
+    privateChat: true,
+    files: "legacy-file-node",
+  }).props.children.flat().filter(Boolean);
+  assert.equal(children.some(c => c?.type === "MessageAttachmentGroup"), false);
+  const bubble = children.find(c => c?.type === "View");
+  assert.ok(bubble.props.children.flat().includes("legacy-file-node"));
 });
 
 test("private assistant exposes separate selected text and whole-answer actions", () => {

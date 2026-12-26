@@ -31,6 +31,7 @@ import {
 } from "@dsh-mobile/protocol";
 import type { PlatformSessionRecord } from "../contracts/platform-session.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
+import { PrivateRequests } from "./private-requests.ts";
 import {
   groupHistoryForCache, groupMemberGrants, groupSummaryForCache, parseCachedGroup, sameGroupGrants,
   type CachedBotGroup, type StoredBotGroup,
@@ -614,6 +615,7 @@ function fitEntries(
 }
 
 export class BotCache {
+  readonly requests: PrivateRequests;
   private entries: readonly StoredBotEntry[] = EMPTY_STORED;
   private groups: readonly StoredBotGroup[] = EMPTY_GROUPS;
   private snapshot: BotCacheSnapshot = EMPTY_SNAPSHOT;
@@ -626,6 +628,7 @@ export class BotCache {
   private readonly now: () => number;
 
   constructor(storage: KeyValueStore, now = Date.now) {
+    this.requests = new PrivateRequests(storage);
     this.storage = storage;
     this.now = now;
   }
@@ -643,6 +646,9 @@ export class BotCache {
 
   async init(session: BotCacheSessionOwner | null): Promise<void> {
     this.owner = session;
+    const login = session && botCacheOwnerKey(session);
+    if (!login) void this.requests.clear().catch(() => {});
+    else void this.requests.retire(row => row.login !== login).catch(() => {});
     this.registration = undefined;
     const rev = ++this.revision;
     if (this.entries.length > 0 || this.groups.length > 0) this.publish(EMPTY_STORED, EMPTY_GROUPS);
@@ -711,6 +717,7 @@ export class BotCache {
     ) {
       return;
     }
+    if (this.owner || !session) void this.requests.clear().catch(() => {});
     this.owner = session;
     this.registration = undefined;
     this.commit(EMPTY_STORED, EMPTY_GROUPS);
@@ -724,7 +731,7 @@ export class BotCache {
     const job = this.pending.then(() => this.storage.delete(BOT_CACHE_STORAGE_KEY));
     this.pending = job.catch(() => {});
     if (this.entries.length > 0 || this.groups.length > 0) this.publish(EMPTY_STORED, EMPTY_GROUPS);
-    await job;
+    await Promise.all([job, this.requests.clear()]);
   }
 
   /**
@@ -732,6 +739,8 @@ export class BotCache {
    * Any entry from a different `registrationId` or `registrationEpoch` is immediately evicted.
    */
   confirmRegistration(registration: BotCacheRegistration | null): void {
+    void this.requests.retire(row => !registration || row.registrationId !== registration.registrationId
+      || row.registrationEpoch !== registration.epoch).catch(() => {});
     this.registration = registration;
     const filtered =
       registration === null
@@ -755,6 +764,8 @@ export class BotCache {
     const owner = this.owner;
     const reg = this.registration;
     if (!owner || owner.platformId === null || !reg) return;
+    void this.requests.retire(row => !items.some(item => item.nodeId === row.nodeId && item.bot.botId === row.botId
+      && item.grantEpoch === row.grant)).catch(() => {});
     const now = this.now();
     const existingByPair = new Map(this.entries.map(e => [`${e.nodeId}:${e.botId}`, e] as const));
     const next: StoredBotEntry[] = [];
@@ -1049,6 +1060,7 @@ export class BotCache {
   retireThreads(nodeId: string, botId: string, threadIds: readonly string[]): void {
     if (threadIds.length === 0) return;
     const retired = new Set(threadIds);
+    void this.requests.retire(row => row.nodeId === nodeId && row.botId === botId && retired.has(row.threadId)).catch(() => {});
     const entry = this.entries.find(e => e.nodeId === nodeId && e.botId === botId);
     if (!entry) return;
     const mainId = entry.historyThreadId ?? entry.threads?.threads.find(thread => thread.isMain)?.threadId;
@@ -1107,6 +1119,7 @@ export class BotCache {
 
   /** Immediately retire one Bot's cached summary & history (e.g. on `bot/access/revoked` or `permission/denied`). */
   retireBot(nodeId: string, botId: string, retireGroups = true): void {
+    void this.requests.retire(row => row.nodeId === nodeId && row.botId === botId).catch(() => {});
     const filtered = this.entries.filter(e => !(e.nodeId === nodeId && e.botId === botId));
     const groups = retireGroups
       ? this.groups.filter(entry => entry.summary.group.nodeId !== nodeId || !entry.memberGrants.some(([id]) => id === botId))

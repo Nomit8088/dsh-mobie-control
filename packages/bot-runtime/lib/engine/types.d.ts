@@ -1,5 +1,6 @@
-import type { BotAttachmentRef, BotCliConnector, BotConnectorHint, BotConfirmClosedReason, BotConfirmDecision, BotDeliverableSummary, BotDshDispatchReceipt, BotGoogleService, BotGroupMemoryItem, BotGroupMessage, BotGroupQuotaMode, BotGroupVisibilityMode, BotMailProvider, BotMemoryChangeEvent, BotHistoryArgs, BotHistoryPage, BotPendingConfirmation, BotPersonaPreset, BotSchedule, BotScheduleCreateArgs, BotScheduleUpdateArgs, BotThreadSuggestion, BotThreadSummary, BotTurnSource, BotTurnTerminalStatus, BotTurnSpaceRoute, BotTurnUsage, BotWireError } from "@dsh-mobile/protocol";
+import type { BotAttachmentRef, BotCliConnector, BotConnectorHint, BotConfirmClosedReason, BotConfirmDecision, BotDeliverableSummary, BotDshDispatchReceipt, BotGoogleService, BotGroupMemoryItem, BotGroupMessage, BotGroupQuotaMode, BotGroupVisibilityMode, BotMailProvider, BotMemoryChangeEvent, BotHistoryArgs, BotHistoryPage, BotPendingConfirmation, BotPrivateCard, BotPrivateSource, BotPrivateCardArgs, BotPrivateCardResult, BotPrivateDecideArgs, BotPrivateDecideResult, BotPrivateRetryReadArgs, BotPersonaPreset, BotSchedule, BotScheduleCreateArgs, BotScheduleUpdateArgs, BotThreadSuggestion, BotThreadSummary, BotTurnSource, BotTurnTerminalStatus, BotTurnSpaceRoute, BotTurnUsage, BotWireError } from "@dsh-mobile/protocol";
 import type { AppConnectorAccess } from "../app-connector-access.ts";
+import type { ReplyIssue, ReplyRead } from "../reply-action-read.ts";
 import type { BotSessionActor } from "../admission.ts";
 import type { PendingAction } from "../pending-action.ts";
 import type { DshPreparedTarget } from "../dsh-dispatch.ts";
@@ -107,6 +108,11 @@ export interface RouteChoice {
     newest?(): RouteChoice | undefined;
 }
 export interface BotSendTurnInput {
+    readonly replyActions?: boolean;
+    readonly replyAction?: ReplyRead;
+    readonly privateRecords?: boolean;
+    readonly privateApproval?: boolean;
+    readonly retryRead?: BotPrivateRetryReadArgs;
     readonly scope: BotActorScope;
     readonly turnId: string;
     readonly requestId: string;
@@ -145,6 +151,41 @@ export interface BotSendTurnInput {
     readonly trackDispatch?: (phase: "sending" | "created" | "accepted" | "unknown", requestId: string, target: DshPreparedTarget, receipt?: BotDshDispatchReceipt) => void;
     /** Interactive target selection, scoped to this turn. Selection is never a write approval. */
     readonly routeChoice?: (targets: import("../execution-target.ts").ExecutionTargets, signal: AbortSignal, checkTurn: () => void) => Promise<RouteChoice | undefined>;
+    /** CET-055: open the prefilled confirmation sheet instead of creating a session from the model tool. */
+    readonly presentDispatchSheet?: (choice: {
+        target: import("@dsh-mobile/protocol").DispatchTarget;
+        hostName: string;
+        workspaceName: string;
+        sessionName?: string;
+        instruction: string;
+        title?: string;
+        recommendedPick?: {
+            provider?: string;
+            model: string;
+            reasoningEffort?: string;
+        };
+    }) => Promise<{
+        readonly status: "opened";
+        readonly originRef: string;
+        readonly originRevision: number;
+        readonly previewId: string;
+        readonly confirmId: string;
+        readonly ready: boolean;
+        readonly choice?: import("@dsh-mobile/protocol").DispatchModelChoice;
+        readonly reasonCode?: string;
+    } | {
+        readonly status: "existing_task";
+        readonly dispatchId: string;
+        readonly attemptId: string;
+        readonly delivery: string;
+        readonly result: string;
+        readonly hostName: string;
+        readonly workspaceName: string;
+    }>;
+    /** Read-only summary of any active unconfirmed dispatch preview in this topic for multi-turn continuity. */
+    readonly pendingDispatchContext?: string;
+    /** Read-only summary of recent confirmed DSH dispatches in this topic for status continuity. */
+    readonly dispatchContextSummary?: string;
     /** Google Workspace access bound to the originating account's authenticated Bot session. */
     readonly google?: {
         readonly services: readonly BotGoogleService[];
@@ -216,13 +257,36 @@ export interface BotRespondConfirmationInput {
     readonly argsDigest: string;
     readonly decision: BotConfirmDecision;
 }
+export interface PrivateContext {
+    readonly scope: BotActorScope;
+    readonly actor?: AppConnectorAccess;
+    readonly assertAccess: (require?: BotAccessRequirement) => void;
+    /** For receiving a dispatched write's response after its card was erased. */
+    readonly assertSubjectAccess?: (require?: BotAccessRequirement) => void;
+    readonly signal: AbortSignal;
+}
 export interface BotEngine {
+    readReplyText?(scope: BotActorScope, messageId: string): string | null;
+    prepareSave?(ctx: PrivateContext, source: BotPrivateSource, target: ReplyIssue): Promise<{
+        register: () => BotPrivateCard;
+        targetRevision: string;
+    }>;
     enforceSpaceGrants?(): void;
     readTaskText?(scope: BotActorScope, messageId: string): string | null;
+    /** Verify authentic persisted user message & turn metadata for CET-055 dispatch origin & dequeue recheck. */
+    readDispatchOriginMessage?(scope: Pick<BotActorScope, "botId" | "accountId" | "threadId">, turnId: string, userMessageId: string): {
+        readonly text: string;
+        readonly hasAttachments: boolean;
+        readonly isQuoteEnvelope: boolean;
+        readonly sourceKind: "user" | "action" | "assistant" | "system";
+        readonly revision: number;
+    } | null;
     start(): Promise<void>;
     stop(): Promise<void>;
     sendTurnStream(input: BotSendTurnInput): AsyncIterable<BotStreamEvent>;
     cancelTurn(scope: BotActorScope, turnId: string, reason?: string): Promise<void>;
+    privateDetails?(ctx: PrivateContext, args: BotPrivateCardArgs): Promise<BotPrivateCardResult>;
+    decidePrivate?(ctx: PrivateContext, args: BotPrivateDecideArgs): Promise<BotPrivateDecideResult>;
     respondConfirmation(input: BotRespondConfirmationInput): Promise<void>;
     /** `options.spaceActor` (P7): live actor of a spaces-negotiated session; required to restore a bound topic. */
     listHistory(scope: BotActorScope, cursor?: string, limit?: number, order?: BotHistoryArgs["order"], options?: {

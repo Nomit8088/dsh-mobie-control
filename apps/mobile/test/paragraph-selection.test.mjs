@@ -36,7 +36,7 @@ test('pinch cancels the menu; streaming updates cannot replace a long-pressed sn
   const stubs = {
     react: `let i = 0; const slots = [];
       export function reset() { i = 0; }
-      export const useMemo = fn => fn(), useRef = x => slots[i++] ??= {current:x};
+      export const useMemo = fn => fn(), useLayoutEffect = fn => fn(), useRef = x => slots[i++] ??= {current:x};
       export function useState(x) { const index = i++; if (!(index in slots)) slots[index] = x; return [slots[index], v => slots[index] = v]; }`,
     'react/jsx-runtime': 'export const Fragment = Symbol(), jsx = (type, props) => ({type, props}), jsxs = jsx;',
     'react-native': `export const View='View', Modal='Modal', Pressable='Pressable', Text='Text', StyleSheet={}, useWindowDimensions=()=>({width:320,height:480});`,

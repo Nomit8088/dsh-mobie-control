@@ -27,6 +27,7 @@ export interface NewSessionDraft {
   readonly model?: ModelSelection;
   readonly preset?: string;
   readonly permission?: string;
+  readonly teamEnabled?: boolean;
   readonly skill?: string;
   /** A confirmed creation receipt allows the caller to continue on that session. */
   readonly sessionId?: string;
@@ -95,12 +96,13 @@ function isValidPermission(value: unknown): value is string {
 }
 
 function normalizeDraft(value: unknown, fromStorage: boolean): NewSessionDraft | null {
-  const draft = record(value, fromStorage, ["text", "attachments", "model", "preset", "permission", "skill", "sessionId", "pending"]);
+  const draft = record(value, fromStorage, ["text", "attachments", "model", "preset", "permission", "teamEnabled", "skill", "sessionId", "pending"]);
   if (!draft || typeof draft.text !== "string" || draft.text.length > 4000 || !Array.isArray(draft.attachments)
     || draft.attachments.length > DEFAULT_ATTACHMENT_LIMITS.maxCount) return null;
-  const { text, skill, sessionId, preset, permission } = draft;
+  const { text, skill, sessionId, preset, permission, teamEnabled } = draft;
   if (skill !== undefined && !isDraftSkillName(skill) || sessionId !== undefined && !isPlatformSessionId(sessionId)) return null;
   if (preset !== undefined && !isValidPreset(preset) || permission !== undefined && !isValidPermission(permission)) return null;
+  if (teamEnabled !== undefined && typeof teamEnabled !== "boolean") return null;
   const model = draft.model === undefined ? undefined : normalizeModel(draft.model, fromStorage);
   const pending = draft.pending === undefined ? undefined : normalizePending(draft.pending, fromStorage);
   if (model === null || pending === null) return null;
@@ -118,6 +120,7 @@ function normalizeDraft(value: unknown, fromStorage: boolean): NewSessionDraft |
     ...(model === undefined ? {} : { model }),
     ...(preset === undefined ? {} : { preset }),
     ...(permission === undefined ? {} : { permission }),
+    ...(teamEnabled === undefined ? {} : { teamEnabled }),
     ...(skill === undefined ? {} : { skill }),
     ...(sessionId === undefined ? {} : { sessionId }),
     ...(pending === undefined ? {} : { pending }),

@@ -74,6 +74,17 @@ export interface CodexColors {
   accent: string;
   accentInk: string;
   accentSoft: string;
+  replyActionInk: string;
+  replyActionTint: string;
+  /** V2 private chat semantic colors aligned with Cetus-Chat-V2 prototype. */
+  v2Action: string;
+  v2ActionInk: string;
+  v2Soft: string;
+  v2Tint: string;
+  v2Sand: string;
+  v2Mint: string;
+  v2Green: string;
+  v2Amber: string;
   online: string;
   onlineSoft: string;
   warn: string;
@@ -115,6 +126,16 @@ export const CODEX_COLORS: Record<"dark" | "light", CodexColors> = {
     accent: "#FFFFFF",
     accentInk: "#000000",
     accentSoft: "#27272A",
+    replyActionInk: "#B9C0FF",
+    replyActionTint: "#313553",
+    v2Action: "#5763C6",
+    v2ActionInk: "#FFFFFF",
+    v2Soft: "#252836",
+    v2Tint: "#313553",
+    v2Sand: "#3E3021",
+    v2Mint: "#173B36",
+    v2Green: "#75DBC1",
+    v2Amber: "#FFCD83",
     online: "#4ADE80",
     onlineSoft: "#052E16",
     warn: "#FBBF24",
@@ -150,6 +171,16 @@ export const CODEX_COLORS: Record<"dark" | "light", CodexColors> = {
     accent: "#0D0D0D",
     accentInk: "#FFFFFF",
     accentSoft: "#EDEDEE",
+    replyActionInk: "#4856BE",
+    replyActionTint: "#EEF0FF",
+    v2Action: "#505EC6",
+    v2ActionInk: "#FFFFFF",
+    v2Soft: "#F4F5FA",
+    v2Tint: "#EEF0FF",
+    v2Sand: "#FFF3DE",
+    v2Mint: "#E8F6EF",
+    v2Green: "#127960",
+    v2Amber: "#9A540B",
     online: "#15803D",
     onlineSoft: "#DCFCE7",
     warn: "#92400E",

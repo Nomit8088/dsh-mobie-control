@@ -36,7 +36,7 @@ export function ComposerIconButton({ label, hint, children, onPress, onLongPress
 /** The capsule is a fixed sibling of the transcript inside the keyboard viewport. */
 export function CodexComposer({ value, onChange, selection, onSelectionChange, onFocusChange, onSend, onStop, stopLabel = "停止生成", stopDisabled = false, onSendOptions, onAttachments, modelControl,
   threadControl, permissionControl, onVoice, inputLabel = "平台会话消息", sendLabel, voiceLabel = "语音输入", voiceBusy = false, voiceDisabled = false,
-  placeholder, disabled, canSend, sending, bottomInset, accessory, suggestions, dock, expanded = false, maxLength = 4000 }: {
+  placeholder, disabled, canSend, sending, bottomInset, accessory, suggestions, dock, expanded = false, maxLength = 4000, privateLayout }: {
   value: string;
   onChange: (next: string) => void;
   selection?: InputSelection | undefined;
@@ -63,6 +63,8 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
   voiceBusy?: boolean;
   voiceDisabled?: boolean;
   expanded?: boolean;
+  /** Private Bot only. Keep this TextInput mounted across focus, quote and turn changes. */
+  privateLayout?: { hasExtras: boolean; viewportHeight: number; attachmentDisabled: boolean };
   maxLength?: number | null | undefined;
   placeholder: string;
   disabled: boolean;
@@ -75,15 +77,15 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
-  const lineHeight = Math.round(fonts.body * 1.4);
-  const verticalPadding = Math.max(4, Math.floor((INPUT_MIN_HEIGHT - lineHeight) / 2));
+  const lineHeight = Math.round(privateLayout ? fonts.title * 1.5 : fonts.body * 1.4);
   const [focused, setFocused] = useState(false);
   const haptic = useHaptics();
   const { width, height, fontScale } = useWindowDimensions();
   const [composerWidth, setComposerWidth] = useState(0);
   const [measurement, setMeasurement] = useState({ text: "", height: INPUT_MIN_HEIGHT });
   const landscape = width > height;
-  const hasToolbar = expanded || modelControl !== undefined || threadControl !== undefined || permissionControl !== undefined;
+  const hasToolbar = privateLayout ? Boolean(focused || value || privateLayout.hasExtras)
+    : expanded || modelControl !== undefined || threadControl !== undefined || permissionControl !== undefined;
   const toolCount = 1 + [onAttachments, onSendOptions, permissionControl, onVoice].filter(Boolean).length;
   const capsuleCount = Number(modelControl !== undefined) + Number(threadControl !== undefined);
   const minimumToolbarWidth = (toolCount + capsuleCount) * 44;
@@ -94,9 +96,14 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
   const minInputWidth = Math.max(144, Math.ceil(lineHeight * fontScale * 5));
   const inlineToolbar = landscape && hasToolbar && !expanded && innerWidth >= minimumToolbarWidth + minInputWidth;
   const stacked = hasToolbar && !inlineToolbar;
-  const contentLimit = Math.max(INPUT_MIN_HEIGHT, Math.min(lineHeight * (landscape ? 2 : 6) + verticalPadding * 2, Math.floor(height * 0.28)));
-  const lineFloor = value.split("\n").length * lineHeight + verticalPadding * 2;
-  const inputHeight = value ? Math.min(contentLimit, Math.max(INPUT_MIN_HEIGHT, lineFloor, measurement.height)) : INPUT_MIN_HEIGHT;
+  const scaledLine = privateLayout ? Math.ceil(lineHeight * fontScale) : lineHeight;
+  const minHeight = privateLayout ? Math.max(INPUT_MIN_HEIGHT, scaledLine) : INPUT_MIN_HEIGHT;
+  const verticalPadding = privateLayout && hasToolbar ? 0 : Math.max(4, Math.floor((INPUT_MIN_HEIGHT - scaledLine) / 2));
+  const contentLimit = privateLayout
+    ? Math.max(minHeight, Math.min(scaledLine * (height <= 475 ? 3 : 5), Math.floor(privateLayout.viewportHeight * 0.36)))
+    : Math.max(INPUT_MIN_HEIGHT, Math.min(lineHeight * (landscape ? 2 : 6) + verticalPadding * 2, Math.floor(height * 0.28)));
+  const lineFloor = value.split("\n").length * scaledLine + verticalPadding * 2;
+  const inputHeight = value ? Math.min(contentLimit, Math.max(minHeight, lineFloor, measurement.height)) : minHeight;
   // Model and topic capsules share the space left by the 44dp tools; each collapses to an icon below 70dp.
   const capsuleSpace = inlineToolbar
     ? Math.min(160 * Math.max(1, capsuleCount), innerWidth - toolCount * 44 - minInputWidth)
@@ -108,8 +115,9 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
     : threadIconOnly ? 44 : Math.floor(modelControl ? capsuleSpace / 2 : capsuleSpace);
   const modelWidth = capsuleSpace - threadWidth;
   const modelIconOnly = modelWidth < iconThreshold;
+  const splitEffort = privateLayout && modelControl?.effort && availableWidth > 370 && modelWidth >= 2.4 * iconThreshold;
   const model = modelControl && <Pressable accessibilityRole="button"
-    accessibilityLabel={`模型设置，${modelControl.label}${modelControl.effort ? `，思考强度 ${modelControl.effort}` : ""}`}
+    accessibilityLabel={`${privateLayout ? "对话模型" : "模型设置"}，${modelControl.label}${modelControl.effort && !splitEffort ? `，思考强度 ${modelControl.effort}` : ""}`}
     onPress={modelControl.onPress}
     style={({ pressed }) => ({ minHeight: 44, minWidth: 44, flex: 1, flexDirection: "row", alignItems: "center",
       paddingHorizontal: modelIconOnly ? 0 : metrics.space.xs, gap: metrics.space.xs, borderRadius: metrics.radius.chip,
@@ -118,10 +126,20 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
       <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, flexShrink: 1, minWidth: 0, weight: "600" })}>
         {compactModelLabel(modelControl.label)}
       </Text>
-      {modelControl.effort && <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.textSecondary, flexShrink: 1 })}>· {modelControl.effort}</Text>}
+      {modelControl.effort && !splitEffort && <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.textSecondary, flexShrink: 1 })}>· {modelControl.effort}</Text>}
       <ChevronDownIcon size={12} color={colors.textSecondary} />
     </>}
   </Pressable>;
+  const modelButtons = splitEffort && modelControl ? <>
+    {model}
+    <Pressable accessibilityRole="button" accessibilityLabel={`对话思考强度，${modelControl.effort}`} onPress={modelControl.onPress}
+      style={({ pressed }) => ({ minHeight: 44, minWidth: 44, maxWidth: "48%", flexDirection: "row", alignItems: "center",
+        paddingHorizontal: metrics.space.sm, borderRadius: metrics.radius.chip, gap: metrics.space.xs,
+        backgroundColor: pressed ? colors.bgPill : "transparent" })}>
+      <Text numberOfLines={1} style={text(fonts.small, { color: colors.textSecondary, flexShrink: 1 })}>思考 · {modelControl.effort}</Text>
+      <ChevronDownIcon size={12} color={colors.textSecondary} />
+    </Pressable>
+  </> : model;
   const thread = threadControl && <Pressable accessibilityRole="button" accessibilityLabel={threadControl.accessibilityLabel}
     accessibilityState={{ disabled: threadControl.disabled === true }} disabled={threadControl.disabled}
     onPress={threadControl.onPress}
@@ -141,7 +159,7 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
     <PermissionPresetIcon id={permissionControl.id} size={17} color={permissionControl.highRisk ? colors.danger : colors.textSecondary} />
   </ComposerIconButton>;
   const animatedHeight = useComposerHeight(inputHeight, expanded);
-  const input = <ComposerInput accessibilityLabel={inputLabel} accessibilityHint="回车换行，使用发送按钮提交"
+  const input = <ComposerInput key="editor" accessibilityLabel={inputLabel} accessibilityHint="回车换行，使用发送按钮提交"
     placeholder={placeholder} placeholderTextColor={colors.textTertiary} value={value} onChangeText={onChange}
     editable={!disabled} multiline disableFullscreenUI={landscape} submitBehavior="newline" textAlignVertical="top"
     {...(typeof maxLength === "number" ? { maxLength } : {})}
@@ -151,14 +169,14 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
       const measured = Math.round(nativeEvent.contentSize.height);
       if (!Number.isFinite(measured) || measured <= 0) return;
       setMeasurement((previous) => {
-        const nextHeight = previous.text === value ? Math.max(previous.height, measured) : measured;
+        const nextHeight = !privateLayout && previous.text === value ? Math.max(previous.height, measured) : measured;
         return previous.text === value && previous.height === nextHeight ? previous : { text: value, height: nextHeight };
       });
     }}
     style={{ ...(expanded ? { flex: 1, minHeight: INPUT_MIN_HEIGHT } : { ...(stacked ? {} : { flex: 1 }), height: animatedHeight }), minWidth: 0, color: colors.text,
-      fontSize: fonts.body, lineHeight, paddingHorizontal: stacked ? metrics.space.md : metrics.space.sm,
+      fontSize: privateLayout ? fonts.title : fonts.body, lineHeight, paddingHorizontal: stacked ? metrics.space.md : metrics.space.sm,
       paddingVertical: verticalPadding }} />;
-  const attachment = onAttachments && <ComposerIconButton label="添加附件" onPress={() => { haptic("selection"); onAttachments(); }}>
+  const attachment = onAttachments && <ComposerIconButton label="添加附件" disabled={privateLayout?.attachmentDisabled} onPress={() => { haptic("selection"); onAttachments(); }}>
     <PlusIcon size={18} color={colors.text} />
   </ComposerIconButton>;
   const voice = onVoice && <ComposerIconButton label={voiceLabel} disabled={voiceDisabled} busy={voiceBusy} onPress={onVoice}>
@@ -207,7 +225,7 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
         {hasToolbar ? (
           <View style={{ flexDirection: "row", alignItems: "center" }}>
             {attachment}
-            {inlineToolbar && model ? <View style={{ width: modelIconOnly ? 44 : modelWidth, flexDirection: "row" }}>{model}</View> : model}
+            {inlineToolbar && model ? <View style={{ width: modelIconOnly ? 44 : modelWidth, flexDirection: "row" }}>{modelButtons}</View> : modelButtons}
             {inlineToolbar && thread ? <View style={{ width: threadWidth, flexDirection: "row" }}>{thread}</View> : thread}
             {!inlineToolbar && !model && (!thread || threadIconOnly) && <View style={{ flex: 1 }} />}
             {permission}

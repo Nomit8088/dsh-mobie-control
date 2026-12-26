@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { connectExclusive, connectShared, fixture, HISTORY, ok } from "./platform-business-harness.mjs";
+import { PlatformBusinessRpcError } from "../src/protocol/platform-client.ts";
+import { failureLabel, teamFailureLabel } from "../src/screens/platform-chat/helpers.ts";
 
 const collaboration = ["session/timeline/get", "session/timeline/update", "session/team/get", "session/team/update", "session/activity/send"];
 const caps = ["session/list", "session/history", "session/activity", "session/activity/history", ...collaboration];
@@ -25,7 +27,7 @@ async function open(t, { shared = false, capabilities = caps, override } = {}) {
     const result = override?.(method, args);
     if (result !== undefined) return result;
     switch (method) {
-      case "host/info": return ok({ caps: capabilities });
+      case "host/info": return ok({ host: { dshVersion: "2.4.1" }, caps: capabilities });
       case "session/list": return ok({ items: [{ sessionId: "S" }, { sessionId: "T" }] });
       case "session/history": return ok(HISTORY);
       case "session/activity": return ok(activity);
@@ -160,4 +162,36 @@ test("losing read capabilities clears collaboration data and blocks pending and 
   await assert.rejects(store.updateTimeline(control), { code: "permission/denied" });
   await assert.rejects(store.sendSubagentMessage("C", "hello"), { code: "permission/denied" });
   assert.equal(calls.filter(({ args }) => args.operationId).length, 1);
+});
+
+test("team error details and host version are preserved for accurate failure labels", async (t) => {
+  const { store } = await open(t, {
+    override(method) {
+      if (method === "session/team/update") {
+        return {
+          ok: false,
+          error: {
+            code: "operation/unknown",
+            details: { reason: "state-applied-with-error", observedEnabled: true, requestedEnabled: true, upstreamCode: "SQLITE_READONLY" },
+          },
+        };
+      }
+    },
+  });
+  assert.equal(store.getSnapshot().hostVersion, "2.4.1");
+  await store.loadTeam();
+  let caught;
+  try { await store.setTeamEnabled(true); } catch (error) { caught = error; }
+  assert.ok(caught instanceof PlatformBusinessRpcError);
+  assert.equal(caught.code, "operation/unknown");
+  assert.equal(caught.details?.reason, "state-applied-with-error");
+  assert.equal(caught.details?.observedEnabled, true);
+  assert.equal(caught.details?.upstreamCode, "SQLITE_READONLY");
+  assert.match(teamFailureLabel(caught, "fallback"), /宿主状态已变更.*持久化.*已开启.*SQLITE_READONLY/);
+  assert.match(failureLabel(new PlatformBusinessRpcError("permission/denied", { reason: "not-owner" }), "fb"), /固定所有者/);
+  assert.match(failureLabel(new PlatformBusinessRpcError("permission/denied", { reason: "not-exclusive" }), "fb"), /独占实例/);
+  assert.match(failureLabel(new PlatformBusinessRpcError("permission/denied", { reason: "missing-permission" }), "fb"), /缺少.*权限/);
+  assert.match(failureLabel(new PlatformBusinessRpcError("protocol/unsupported-capability", { reason: "not-negotiated" }), "fb"), /重新连接/);
+  assert.match(failureLabel(new PlatformBusinessRpcError("control/operation-failed", { reason: "invalid-readback" }), "fb"), /状态异常/);
+  assert.match(failureLabel(new PlatformBusinessRpcError("control/operation-failed", { reason: "readback-mismatch" }), "fb"), /不一致/);
 });

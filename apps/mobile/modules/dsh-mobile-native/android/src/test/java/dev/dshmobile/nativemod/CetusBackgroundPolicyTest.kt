@@ -47,5 +47,44 @@ object CetusBackgroundPolicyTest {
     check(!CetusBackgroundPolicy.hasUserStopEvidence(100L, 110L, ApplicationExitInfo.REASON_LOW_MEMORY))
     check(!CetusBackgroundPolicy.hasUserStopEvidence(100L, 110L, ApplicationExitInfo.REASON_CRASH))
     println("PASS matching user-stop evidence and distinction from unexpected Android exits")
+
+    // CET-20 Stage 4: lightweight events mode, dual-mode summaries, and fence checks.
+    val eventsConnected = CetusBackgroundPolicy.summary(mapOf("mode" to "events", "eventsEnabled" to true, "eventsConnected" to true))
+    check(eventsConnected.configured == 0 && eventsConnected.eventsEnabled && eventsConnected.eventsConnected)
+    check(eventsConnected.notificationTitle == "Cetus 实时消息" && eventsConnected.text == "实时消息已连接")
+    check(CetusBackgroundPolicy.hasActiveWork(eventsConnected))
+
+    val eventsReconnecting = CetusBackgroundPolicy.summary(mapOf("eventsEnabled" to true, "eventsConnected" to false))
+    check(eventsReconnecting.text == "正在重连实时消息…")
+    check(CetusBackgroundPolicy.hasActiveWork(eventsReconnecting))
+
+    val dualConnected = CetusBackgroundPolicy.summary(mapOf("mode" to "both", "configuredCount" to 2, "connectedCount" to 2, "eventsEnabled" to true, "eventsConnected" to true))
+    check(dualConnected.notificationTitle == "Cetus 实时消息")
+    check(dualConnected.text == "实时消息 · 已连接 2 / 2 台电脑")
+
+    val dualReconnecting = CetusBackgroundPolicy.summary(mapOf("configuredCount" to 2, "connectedCount" to 1, "eventsEnabled" to true, "eventsConnected" to false))
+    check(dualReconnecting.text == "正在重连实时消息… · 已连接 1 / 2 台电脑")
+
+    val legacyDsh = CetusBackgroundPolicy.summary(mapOf("configuredCount" to 2, "connectedCount" to 2))
+    check(legacyDsh.notificationTitle == "Cetus 后台连接")
+    check(legacyDsh.text == "已连接 2 / 2 台")
+    check(!CetusBackgroundPolicy.hasActiveWork(CetusBackgroundPolicy.summary(emptyMap())))
+
+    for (badMode in listOf("invalid", 123, true)) {
+      check(runCatching { CetusBackgroundPolicy.summary(mapOf("mode" to badMode)) }.exceptionOrNull() is IllegalArgumentException)
+    }
+    check(runCatching { CetusBackgroundPolicy.summary(mapOf("eventsEnabled" to "yes")) }.exceptionOrNull() is IllegalArgumentException)
+    check(runCatching { CetusBackgroundPolicy.summary(mapOf("eventsConnected" to 1)) }.exceptionOrNull() is IllegalArgumentException)
+
+    // Pure events mode requires verified loginKey and valid loginEpoch (no DSH proof required).
+    check(CetusBackgroundPolicy.canStartSession(dshValid = false, eventsValid = true, epochOk = true))
+    check(!CetusBackgroundPolicy.canStartSession(dshValid = false, eventsValid = false, epochOk = true))
+    check(!CetusBackgroundPolicy.canStartSession(dshValid = false, eventsValid = true, epochOk = false))
+    check(!CetusBackgroundPolicy.canKeepSessionRunning(dshValid = false, eventsValid = true, epochOk = false))
+    check(CetusBackgroundPolicy.canKeepSessionRunning(dshValid = true, eventsValid = false, epochOk = true))
+    check(CetusBackgroundPolicy.canKeepSessionRunning(dshValid = false, eventsValid = true, epochOk = true))
+    check(CetusBackgroundPolicy.canRefreshSummary(false, false, false, eventsConnected, eventsVerified = true))
+    check(!CetusBackgroundPolicy.canRefreshSummary(false, false, false, eventsConnected, eventsVerified = false))
+    println("PASS events-only mode, dual-mode summaries, invalid mode rejection, and login fence")
   }
 }

@@ -19,7 +19,10 @@ import {
 } from "./connector-http.ts";
 import type { BotConnectorStatusItem } from "./connector-status.ts";
 import { executeCTeamAction, probeCTeamConnection, type BotCTeamAction } from "./cteam-api.ts";
-import { executeGitLabAction, isGitLabWriteAction, probeGitLabConnection, type BotGitLabAction } from "./gitlab-api.ts";
+import {
+  executeGitLabAction, gitlabIssueSnapshot, gitlabProjectMatches, inspectGitlabIssueNote, isGitLabWriteAction, probeGitLabConnection,
+  type BotGitLabAction, type GitLabIssueComment, type GitLabIssueTarget, type GitLabSession,
+} from "./gitlab-api.ts";
 import { ObsidianVault, ObsidianVaultError } from "./obsidian-vault.ts";
 import type { AccountSkillUpsertRecord, BotSkillStore } from "./skill-store.ts";
 import { parseSkillMarkdown } from "./skills.ts";
@@ -224,13 +227,14 @@ export class BotAppConnections {
     })();
   }
 
-  private request(actor: AppConnectorAccess, kind: HttpConnector, baseUrl: string, intranet: boolean, isCurrent?: () => boolean) {
+  private request(actor: AppConnectorAccess, kind: HttpConnector, baseUrl: string, intranet: boolean,
+    isCurrent?: () => boolean, beforeDial?: () => void) {
     const access = () => {
       if (isCurrent && !isCurrent()) throw conflict();
       return this.check(actor, kind, intranet);
     };
     return (input: Parameters<typeof requestConnectorJson>[0]["input"], signal: AbortSignal) =>
-      requestConnectorJson({ baseUrl, kind, network: this.#network, input, signal, access });
+      requestConnectorJson({ baseUrl, kind, network: this.#network, input, signal, access, beforeDial });
   }
 
   private requireRevision<T>(kind: BotAppConnector, actor: AppConnectorAccess, revision: number) {
@@ -324,6 +328,63 @@ export class BotAppConnections {
     return { revision, instances: (value ?? []).filter(item => this.available("gitlab", item, actor, revision, intranetAllowed)).map(item => ({
       instanceId: item.instanceId, alias: item.alias, host: parseConnectorBaseUrl(item.baseUrl, "gitlab").hostname,
     })) };
+  }
+
+  /** Resolve a pasted issue link locally against a unique authorized base, including its port and subpath. */
+  resolveGitlabIssueLink(actor: AppConnectorAccess, projectUrl: string) {
+    if (!actor.negotiated?.includes("gitlab")) return;
+    const { intranetAllowed } = this.check(actor, "gitlab");
+    const { revision, value } = this.load<readonly StoredGitLab[]>("gitlab", actor);
+    const matches = (value ?? []).filter(item => projectUrl.startsWith(`${item.baseUrl}/`)
+      && this.available("gitlab", item, actor, revision, intranetAllowed));
+    if (matches.length !== 1) return;
+    const { instanceId, baseUrl } = matches[0]!;
+    return { instanceId, revision, projectId: projectUrl.slice(baseUrl.length + 1) };
+  }
+
+  /** Scope evidence reads and writes to one authorized instance. No credential or raw response escapes. */
+  private gitlabSession(actor: AppConnectorAccess, instanceId: string, revision: number, signal: AbortSignal, assertAccess: () => void) {
+    if (!actor.negotiated?.includes("gitlab")) throw unavailable();
+    const { intranetAllowed } = this.check(actor, "gitlab");
+    const data = this.load<readonly StoredGitLab[]>("gitlab", actor);
+    const entry = data.value?.find(item => item.instanceId === instanceId);
+    if (!entry || data.revision !== revision || !this.available("gitlab", entry, actor, revision, intranetAllowed)) throw conflict();
+    const intranet = this.isIntranet("gitlab", entry);
+    const current = () => {
+      assertAccess();
+      this.requireRevision("gitlab", actor, revision);
+      return true;
+    };
+    const run = <T>(work: (session: GitLabSession) => Promise<T>, beforeDial?: () => void) =>
+      this.run(actor, "gitlab", intranet, signal, async operationSignal => {
+        const request = this.request(actor, "gitlab", entry.baseUrl, intranet, current, beforeDial);
+        const result = await work({ request, token: entry.token, signal: operationSignal });
+        current();
+        return result;
+      });
+    return run;
+  }
+
+  verifyGitlabProject(actor: AppConnectorAccess, instanceId: string, revision: number, signal: AbortSignal,
+    assertAccess: () => void, id: number, path: string) {
+    const run = this.gitlabSession(actor, instanceId, revision, signal, assertAccess);
+    return run(session => gitlabProjectMatches(session, id, path));
+  }
+
+  gitlabComments(actor: AppConnectorAccess, instanceId: string, revision: number, signal: AbortSignal, assertAccess: () => void) {
+    const run = this.gitlabSession(actor, instanceId, revision, signal, assertAccess);
+    return {
+      snapshot: (action: GitLabIssueComment, requireCommentAccess = false) =>
+        run(session => gitlabIssueSnapshot(session, action, requireCommentAccess)),
+      post: (target: GitLabIssueTarget, body: string, consume: () => void) => run(async session => {
+        if (typeof consume !== "function") throw new BotError("permission/denied");
+        const result = await executeGitLabAction({ ...session, approved: true,
+          action: { action: "comment_issue", instanceId, projectId: target.projectId, iid: target.iid, body } });
+        return result.items[0]?.id;
+      }, consume),
+      inspect: (target: GitLabIssueTarget, noteId: number, digest: string) =>
+        run(session => inspectGitlabIssueNote(session, target, noteId, digest)),
+    };
   }
 
   async useGitlab(actor: AppConnectorAccess, action: BotGitLabAction, signal: AbortSignal, approval?: { revision: number }) {

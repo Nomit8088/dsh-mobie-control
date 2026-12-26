@@ -1,4 +1,4 @@
-import { type SkillDiff, type SkillDelivery, type SkillManifest, type SkillNew, type SkillOwnerKind, type SkillReport, type SkillRequestMap, type SkillRole, type SkillTarget } from '@dsh-mobile/protocol';
+import { type SkillDiff, type SkillDelivery, type SkillLibraryHealthReport, type SkillLibraryHostHealth, type SkillManifest, type SkillNew, type SkillOwnerKind, type SkillReport, type SkillRequestMap, type SkillRole, type SkillTarget } from '@dsh-mobile/protocol';
 import { SkillFiles, type ArtifactFacts } from './platform-skill-files.ts';
 import { type ControlStore } from './platform-control-helpers.ts';
 import { skillSubject, type SkillActor } from './platform-skill-access.ts';
@@ -120,6 +120,18 @@ export declare class PlatformSkills {
     syncLibraryHost(hostId: string, now: number): void;
     /** Content ignoring the version, i.e. the manifest fields and every file except `manifest.yaml` itself. */
     protected contentKey(manifest: SkillManifest): string;
+    /** Record a redacted personal-library health heartbeat for an eligible exclusive host, stamping server time. */
+    reportLibraryHealth(actor: {
+        hostId: string;
+        keyFingerprint: string;
+    }, report: SkillLibraryHealthReport): {
+        ok: true;
+        reportedAt: number;
+    };
+    /** Query redacted personal-library health snapshots for hosts still exclusively claimed by `accountId`. */
+    protected queryLibraryHostsHealth(accountId: string, now: number): SkillLibraryHostHealth[];
+    /** Read redacted per-host personal-library health snapshots for an authenticated app or admin caller. */
+    listLibraryHostsHealth(actor: SkillActor, reauthenticate?: () => void): SkillLibraryHostHealth[];
     list(actor: SkillActor): {
         skillId: string;
         slug: string;

@@ -34,7 +34,7 @@ export declare function personalTool(service: BotDshDispatch, actor: BotSessionA
     action: "route";
     hostId: string;
     workspaceId: string;
-    choice: "explicit_new" | "only_match" | "explicit_session" | "new_task";
+    choice: "only_match" | "explicit_session" | "new_task" | "explicit_new";
     sessionId?: string | undefined;
 } | {
     action: "route";

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  describeWebhookScopeAndEvents,
   filterWebhooksForHost,
   summarizeAccountWebhooks,
   summarizeWebhooksForHost,
@@ -90,4 +91,34 @@ test("store.navigate deduplicates settings_webhooks by optional hostId", () => {
 
   store.getState().navigate({ name: "settings_webhooks" });
   assert.equal(store.getState().routes.length, 4);
+});
+
+test("describeWebhookScopeAndEvents distinguishes legacy global, explicit Bot, and group webhooks", () => {
+  const hostMap = new Map([["h_a", "Mac mini"]]);
+  const legacy = makeHook({ hostIds: [], kinds: ["approval/request"] });
+  assert.match(describeWebhookScopeAndEvents(legacy, hostMap), /全部电脑 \/ Bot（兼容模式）/);
+
+  const explicit = makeHook({
+    hostIds: ["h_a"],
+    kinds: ["approval/request"],
+    includeBots: true,
+    botKinds: ["bot/confirm-request"],
+    includeGroups: true,
+    groupKinds: ["bot/group-mention"],
+  });
+  const text = describeWebhookScopeAndEvents(explicit, hostMap);
+  assert.match(text, /Mac mini \/ Bot \/ 群聊/);
+  assert.match(text, /Bot 待确认/);
+  assert.match(text, /协作群 @ 我/);
+
+  const pureBot = makeHook({
+    hostIds: [],
+    kinds: [],
+    includeBots: true,
+    botKinds: ["bot/turn-ended", "bot/schedule-fired"],
+    includeGroups: false,
+    groupKinds: [],
+  });
+  const pureText = describeWebhookScopeAndEvents(pureBot, hostMap);
+  assert.match(pureText, /^范围：Bot · 事件：Bot 回合完成 \/ 定时任务触发$/);
 });

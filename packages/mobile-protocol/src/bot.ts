@@ -80,6 +80,8 @@ export {
   type BotDeliverableChunk,
   type BotDeliverableSummary,
   type BotDescriptor,
+  type BotDispatchReceiptMeta,
+  type BotDispatchReceiptMilestone,
   BotError,
   type BotErrorCode,
   type BotGrantEntry,
@@ -168,6 +170,8 @@ export {
   verifyBotSigned,
 } from "./bot-contracts.ts";
 export * from "./bot-frames.ts";
+export * from "./bot-private.ts";
+export * from "./bot-dispatch-config.ts";
 export * from "./bot-groups.ts";
 export * from "./bot-shared-groups.ts";
 export * from "./bot-computer.ts";

@@ -190,6 +190,8 @@ export interface SkillRequestMap {
   kind: Edit & SkillKind & { changeDigest: string; confirmationId: string };
   /** Node only. Skills this node's Bots may start on a computer, with the owner's computers that installed them. */
   inventory: { targetId: string };
+  /** Library channel only. Redacted host skill-library diagnostic heartbeat (no paths, tokens, or file contents). */
+  health: SkillLibraryHealthReport;
   /** `inspectDeliveryId` re-authorizes one known delivery, including an applied one, without moving the cursor. */
   plan: { targetId: string; sinceRevision: number; limit?: number; inspectDeliveryId?: string };
   download: { deliveryId: string; releaseId: string; offset: number; length: number };
@@ -197,14 +199,14 @@ export interface SkillRequestMap {
   status: { method: SkillWriteMethod; operationId: string };
 }
 export type SkillMethod = keyof SkillRequestMap;
-export type SkillWriteMethod = Exclude<SkillMethod, 'list' | 'diff' | 'plan' | 'download' | 'status' | 'inventory'>;
+export type SkillWriteMethod = Exclude<SkillMethod, 'list' | 'diff' | 'plan' | 'download' | 'status' | 'inventory' | 'health'>;
 /** `library` is the host identity in personal library mode, on its own path prefix. */
 export type SkillChannel = 'host' | 'node' | 'app' | 'admin' | 'library';
 const management = ['list', 'diff', 'begin', 'upload', 'candidate', 'preview', 'review', 'configure', 'fork', 'rollback', 'remove', 'restore', 'track', 'status', 'kind'] as const;
 const pull = ['plan', 'download', 'report', 'status'] as const;
 export const SKILL_CHANNEL_METHODS: Record<SkillChannel, readonly SkillMethod[]> = {
   host: ['begin', 'upload', 'candidate', ...pull], node: [...pull, 'inventory'], app: management, admin: management,
-  library: ['list', 'diff', 'preview', 'review', 'rollback', 'remove', 'restore', 'kind', 'status'],
+  library: ['list', 'diff', 'preview', 'review', 'rollback', 'remove', 'restore', 'kind', 'status', 'health'],
 };
 const prefixes = { host: '/api/v1/bridge/resources/skills/', node: '/api/v1/bot-nodes/resources/skills/', app: '/api/v1/app/resources/skills/',
   admin: '/api/v1/admin/resources/skills/', library: '/api/v1/bridge/resources/skills/library/' };
@@ -238,7 +240,7 @@ export function isSkillReport(value: unknown): value is SkillReport {
   }) !== null;
 }
 const isWrite = (m: unknown): m is SkillWriteMethod => typeof m === 'string' && Object.hasOwn(checks, m)
-  && !['list', 'diff', 'plan', 'download', 'status', 'inventory'].includes(m);
+  && !['list', 'diff', 'plan', 'download', 'status', 'inventory', 'health'].includes(m);
 const nodeTarget: Check = v => isSkillTarget(v) && (v as SkillTarget).targetKind === 'node';
 const kind = { skillId, executors: unique(oneOf('bot', 'dsh'), undefined, 1), bots: unique(nodeTarget, platformCanonicalJson) };
 /** The library channel only retires globally. Per-target uninstall belongs to the multi-user view. */
@@ -274,6 +276,7 @@ const checks: Record<SkillMethod, (v: Record<string, unknown>, channel: SkillCha
   track: v => platformExact(v, { ...edit, ...track, confirmationId }),
   kind: v => platformExact(v, { ...edit, ...kind, changeDigest: isSkillDigest, confirmationId }),
   inventory: v => platformExact(v, { targetId: isBotNodeId }),
+  health: isSkillLibraryHealthReport,
   plan: (v, channel) => platformExact(v, { targetId: channel === 'node' ? isBotNodeId : hostId, sinceRevision: platformInteger, ...optional(v, { limit: x => positive(x) && Number(x) <= 20, inspectDeliveryId: deliveryId }) }),
   download: v => platformExact(v, { deliveryId, releaseId, offset: platformInteger, length: x => positive(x) && Number(x) <= SKILL_MAX_CHUNK_BYTES }),
   report: isSkillReport,
@@ -350,8 +353,57 @@ const summary: Check = v => !!v && typeof v === 'object' && platformExact(v, {
   ...metadata, ownerKind, ownerId: x => x === 'platform' || isPlatformAccountId(x),
   skillId, revision: platformInteger, publishMode: oneOf('confirm', 'auto'),
 });
+export type SkillLibraryConfigState = 'disabled' | 'invalid' | 'valid';
+export type SkillLibraryConfigIssue = 'private-root-missing' | 'user-root-not-absolute' | 'root-overlap' | 'platform-plane-missing' | 'control-disabled';
+export type SkillLibraryGatewayState = 'unknown' | 'supported' | 'unsupported' | 'offline';
+export interface SkillLibraryCounts { managed: number; conflict: number; unmanaged: number; excluded: number }
+/** Redacted host personal-library health snapshot: status codes and counts only, never paths, tokens, or contents. */
+export interface SkillLibraryHealthReport {
+  enabled: boolean;
+  configState: SkillLibraryConfigState;
+  configIssue?: SkillLibraryConfigIssue;
+  platformControlEnabled: boolean;
+  takenOver: boolean;
+  gateway: SkillLibraryGatewayState;
+  revoked: boolean;
+  paused?: string;
+  toolRegistered: boolean;
+  toolIssue?: string;
+  approvalHookRegistered: boolean;
+  nextAction: string;
+  skillsCount?: SkillLibraryCounts;
+  reportedAt: number;
+}
+export interface SkillLibraryHostHealth extends SkillLibraryHealthReport { hostId: string }
+
+const libraryConfigState = oneOf('disabled', 'invalid', 'valid');
+const libraryConfigIssue = oneOf('private-root-missing', 'user-root-not-absolute', 'root-overlap', 'platform-plane-missing', 'control-disabled');
+const libraryGatewayState = oneOf('unknown', 'supported', 'unsupported', 'offline');
+const libraryCode: Check = v => typeof v === 'string' && /^[a-z][a-z0-9-]{0,63}$/.test(v);
+const libraryCounts: Check = v => platformExact(v, {
+  managed: platformInteger, conflict: platformInteger, unmanaged: platformInteger, excluded: platformInteger,
+});
+function libraryHealthFields(v: Record<string, unknown>): Record<string, Check> {
+  return {
+    ...optional(v, { configIssue: libraryConfigIssue, paused: libraryCode, toolIssue: libraryCode, skillsCount: libraryCounts }),
+    enabled: bool, configState: libraryConfigState, platformControlEnabled: bool, takenOver: bool,
+    gateway: libraryGatewayState, revoked: bool, toolRegistered: bool, approvalHookRegistered: bool,
+    nextAction: libraryCode, reportedAt: platformInteger,
+  };
+}
+export function isSkillLibraryHealthReport(value: unknown): value is SkillLibraryHealthReport {
+  return platformParseData(value, v => !!v && typeof v === 'object' && !Array.isArray(v)
+    && platformExact(v, libraryHealthFields(v as Record<string, unknown>))) !== null;
+}
+export function isSkillLibraryHostHealth(value: unknown): value is SkillLibraryHostHealth {
+  return platformParseData(value, v => !!v && typeof v === 'object' && !Array.isArray(v)
+    && platformExact(v, { ...libraryHealthFields(v as Record<string, unknown>), hostId })) !== null;
+}
+
 const listResponse: Check = v => !!v && typeof v === 'object' && platformExact(v, {
-  ...optional(v, { nextCursor: cursor, library: x => x === true }), items: capped(unique(summary, x => (x as SkillSummary).skillId), 50),
+  ...optional(v, { nextCursor: cursor, library: x => x === true,
+    hostsHealth: capped(unique(isSkillLibraryHostHealth, x => (x as SkillLibraryHostHealth).hostId), 64) }),
+  items: capped(unique(summary, x => (x as SkillSummary).skillId), 50),
 });
 export function isSkillSummary(value: unknown): value is SkillSummary {
   return platformParseData(value, summary) !== null;
@@ -379,8 +431,9 @@ export interface SkillResponseMap {
   /**
    * `library: true` only when personal library mode is on and the request carried the library header.
    * Clients that cannot read response headers (the Android transport) use this instead of the echo.
+   * `hostsHealth` carries redacted per-host personal-library diagnostics when available in library mode.
    */
-  list: { items: SkillSummary[]; nextCursor?: string; library?: true };
+  list: { items: SkillSummary[]; nextCursor?: string; library?: true; hostsHealth?: SkillLibraryHostHealth[] };
   diff: SkillDiff;
   begin: Revision & { uploadId: string; maxChunkBytes: number; expiresAt: number };
   upload: Revision & { nextOffset: number };
@@ -396,6 +449,7 @@ export interface SkillResponseMap {
   /** `releaseId` is present only when the executors changed and a new release was published. */
   kind: Revision & { releaseId?: string };
   inventory: { items: SkillInventoryItem[] };
+  health: { ok: true; reportedAt: number };
   plan: { signedChanges: Exclude<SkillSigned, { purpose: 'skill-release' }>[]; nextRevision: number; resetRequired: boolean; hasMore?: boolean;
     releases?: Extract<SkillSigned, { purpose: 'skill-release' }>[]; inspection?: SkillInspection };
   download: { bytes: string; eof: boolean };

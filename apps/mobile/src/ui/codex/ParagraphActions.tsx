@@ -1,17 +1,19 @@
 import { randomUUID } from "expo-crypto";
-import { useMemo, useRef, useState, type ReactNode } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Modal, Pressable, StyleSheet, Text, View, useWindowDimensions } from "react-native";
 import { WebView } from "react-native-webview";
 
 import { useScreenInsets } from "../hooks/useScreenInsets.ts";
 import { CloseIcon, CopyIcon } from "./icons.tsx";
-import { selectedFragment, selectionDocument, selectionText } from "./paragraph-selection.ts";
+import { selectedFragment, selectionDocument, selectionText, sourceSelection } from "./paragraph-selection.ts";
 import { text } from "./Primitives.tsx";
 import { useCodexColors, useCodexFonts } from "./tokens.ts";
 
 interface Actions {
   onCopy?: ((value: string) => void) | undefined;
-  onQuote?: ((value: string) => void) | undefined;
+  onQuote?: ((value: string, start?: number) => void) | undefined;
+  sourceOffsets?: boolean | undefined;
+  onSelectionChange?: ((open: boolean) => void) | undefined;
   plain?: boolean | undefined;
 }
 
@@ -20,7 +22,7 @@ interface Snapshot { x: number; y: number; value: string }
 export function ParagraphActions({ text: value, children, ...actions }: Actions & { text: string; children: ReactNode }) {
   const [snapshot, setSnapshot] = useState<Snapshot>();
   const multiTouch = useRef(false);
-  if (!value || (!actions.onCopy && !actions.onQuote)) return children;
+  if (!value || (!actions.onCopy && !actions.onQuote && !actions.sourceOffsets)) return children;
   return <>
     <Pressable accessible={false} delayLongPress={400} style={{ maxWidth: "100%" }}
       onTouchStart={event => { multiTouch.current = event.nativeEvent.touches.length > 1; }}
@@ -33,14 +35,20 @@ export function ParagraphActions({ text: value, children, ...actions }: Actions 
   </>;
 }
 
-function ActionMenu({ snapshot, onCopy, onQuote, plain, close }: Actions & { snapshot: Snapshot; close: () => void }) {
+function ActionMenu({ snapshot, onCopy, onQuote, plain, sourceOffsets, onSelectionChange, close }: Actions & { snapshot: Snapshot; close: () => void }) {
+  useLayoutEffect(() => {
+    if (!onSelectionChange) return;
+    onSelectionChange(true);
+    return () => onSelectionChange(false);
+  }, [onSelectionChange]);
   const { width, height } = useWindowDimensions();
   const insets = useScreenInsets();
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const [selecting, setSelecting] = useState(false);
-  const [fragment, setFragment] = useState("");
-  const content = useMemo(() => selecting ? selectionText(snapshot.value, plain) : snapshot.value, [selecting, snapshot, plain]);
+  const [selection, setSelection] = useState<{ value: string; start?: number } | null>(null);
+  const fragment = selection?.value ?? "";
+  const content = useMemo(() => selecting ? selectionText(snapshot.value, sourceOffsets || plain) : snapshot.value, [selecting, snapshot, plain, sourceOffsets]);
   const source = useMemo(() => selecting ? {
     html: selectionDocument(content, randomUUID(), fonts.body, colors.text), baseUrl: "https://selection.invalid/",
   } : null, [selecting, content, fonts.body, colors.text]);
@@ -57,7 +65,7 @@ function ActionMenu({ snapshot, onCopy, onQuote, plain, close }: Actions & { sna
     {onQuote && button(selecting ? "引用所选文字" : "引用整段", <View style={{ flexDirection: "row", gap: 3 }}>
       {[0, 1].map(i => <View key={i} style={{ width: 7, height: 12, borderWidth: 1.7, borderColor: colors.text,
         borderRadius: 2, borderBottomRightRadius: 7 }} />)}
-    </View>, () => { close(); onQuote(value); }, !value.trim())}
+    </View>, () => { close(); if (sourceOffsets) onQuote(value, selection?.start ?? 0); else onQuote(value); }, !value.trim())}
   </>;
   const menuWidth = 10 + 44 * (onCopy && onQuote ? 3 : 2);
   const left = Math.max(insets.left + 8, Math.min(width - insets.right - menuWidth - 8, snapshot.x - menuWidth / 2));
@@ -77,7 +85,8 @@ function ActionMenu({ snapshot, onCopy, onQuote, plain, close }: Actions & { sna
           originWhitelist={["*"]} onShouldStartLoadWithRequest={({ url }) => url === source.baseUrl || url === "about:blank"}
           domStorageEnabled={false} allowFileAccess={false} allowFileAccessFromFileURLs={false} allowUniversalAccessFromFileURLs={false}
           mixedContentMode="never" thirdPartyCookiesEnabled={false} setSupportMultipleWindows={false}
-          onMessage={({ nativeEvent }) => setFragment(selectedFragment(content, nativeEvent.data))} />
+          onMessage={({ nativeEvent }) => setSelection(sourceOffsets ? sourceSelection(snapshot.value, nativeEvent.data)
+            : { value: selectedFragment(content, nativeEvent.data) })} />
       </View> : <View style={{ position: "absolute", top, left, flexDirection: "row", padding: 4, borderRadius: 18,
         borderWidth: 1, borderColor: colors.border, backgroundColor: colors.bg, elevation: 8 }}>
         {actions}

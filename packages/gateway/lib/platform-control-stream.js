@@ -2,12 +2,12 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { CONTROL_STREAM_PATH, CONTROL_STREAM_VERSION, CONTROL_STREAM_MAX_BYTES, isControlStreamRead } from '@dsh-mobile/protocol';
 import { header } from "./platform-http-wire.js";
 import { requirePlatform, PlatformHttpError } from "./platform-common.js";
-/** Only host-proof authenticated reads. Writes and ACKs retain independent HTTPS proofs. */
-export function installControlStream(server, api, expectedHost) {
+/** Single-request upgrade handler for Bridge host-proof authenticated control reads. */
+export function createControlStreamHandler(api, expectedHost) {
     const wss = new WebSocketServer({ noServer: true, maxPayload: 4096, perMessageDeflate: false });
     const sessions = new Set();
     let stopped = false;
-    server.on('upgrade', (req, socket, head) => {
+    function handleUpgrade(req, socket, head) {
         socket.on('error', () => socket.destroy());
         try {
             requirePlatform(!stopped && req.url === CONTROL_STREAM_PATH && req.method === 'GET', 'resource/not-found');
@@ -67,13 +67,20 @@ export function installControlStream(server, api, expectedHost) {
             const status = error instanceof PlatformHttpError ? error.status : 503;
             socket.end(`HTTP/1.1 ${status} Rejected\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
         }
-    });
-    return () => {
+    }
+    function close() {
         if (stopped)
             return;
         stopped = true;
-        for (const close of sessions)
-            close();
+        for (const closeSession of sessions)
+            closeSession();
         wss.close();
-    };
+    }
+    return { handleUpgrade, close };
+}
+/** Only host-proof authenticated reads. Writes and ACKs retain independent HTTPS proofs. */
+export function installControlStream(server, api, expectedHost) {
+    const handler = createControlStreamHandler(api, expectedHost);
+    server.on('upgrade', handler.handleUpgrade);
+    return handler.close;
 }

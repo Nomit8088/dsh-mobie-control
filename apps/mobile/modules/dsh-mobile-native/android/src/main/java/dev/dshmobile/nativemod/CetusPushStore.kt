@@ -79,6 +79,8 @@ internal data class CetusPushState(
   val seen: Map<String, Long> = emptyMap(),
   // Keyed by the opaque deliveryId. The random token is the only identifier put into an Intent.
   val opens: Map<String, CetusPushOpen> = emptyMap(),
+  val privacyMode: String = "source",
+  val targetLabels: Map<String, String> = emptyMap(),
 ) {
   fun discardChannel(): CetusPushState = copy(preparedGeneration = null, activeGeneration = null,
     preferences = preferences.mapValues { (_, value) -> value.copy(subscriptions = null) }, opens = emptyMap())
@@ -111,6 +113,7 @@ internal class CetusPushStore(context: Context) {
     val preferences = obj.getJSONObject("preferences").decode(MAX_HOSTS) { targetId, value ->
       check(CetusPushPolicy.isValidTarget(targetId) && value is JSONObject)
       val isBot = CetusPushPolicy.isBotTarget(targetId)
+      val isGroup = CetusPushPolicy.isGroupTarget(targetId)
       val allowedKinds = CetusPushPolicy.allowedKindsForTarget(targetId)
       val revision = requireNotNull(CetusPushPolicy.positiveInteger(value.get("revision")))
       val kinds = value.getJSONArray("kinds").let { array ->
@@ -122,7 +125,7 @@ internal class CetusPushStore(context: Context) {
       val intent = CetusPushPolicy.Preference(revision, kinds)
       value.optJSONObject("subscriptions")?.let { subscriptions ->
         check(active != null)
-        requireNotNull(intent.apply(revision, subscriptions.decode(allowedKinds.size) { _, id -> id as String }, isBot = isBot))
+        requireNotNull(intent.apply(revision, subscriptions.decode(allowedKinds.size) { _, id -> id as String }, isBot = isBot, isGroup = isGroup))
       } ?: intent
     }
     val seen = obj.getJSONObject("seen").decode(CetusPushPolicy.MAX_SEEN) { key, value ->
@@ -136,7 +139,13 @@ internal class CetusPushStore(context: Context) {
       CetusPushOpen(value.getString("token"), value.getString("hostId"), value.getString("subscriptionId"), eventKey,
         value.getLong("expiresAt"), value.getBoolean("tapped"))
     }
-    return CetusPushState(scope, clock, tokenVersion, rejected, floor, prepared, active, preferences, seen, opens)
+    val rawPrivacy = obj.optString("privacyMode", "source")
+    val privacyMode = if (rawPrivacy == "hidden" || rawPrivacy == "source") rawPrivacy else "source"
+    val targetLabels = obj.optJSONObject("targetLabels")?.let { labelsObj ->
+      val raw = labelsObj.decode(CetusPushPolicy.MAX_TARGET_LABELS) { _, value -> value as String }
+      CetusPushPolicy.sanitizeTargetLabels(raw)
+    } ?: emptyMap()
+    return CetusPushState(scope, clock, tokenVersion, rejected, floor, prepared, active, preferences, seen, opens, privacyMode, targetLabels)
   }
 
   fun write(state: CetusPushState) {
@@ -154,6 +163,8 @@ internal class CetusPushStore(context: Context) {
         JSONObject().put("token", open.token).put("hostId", open.hostId).put("subscriptionId", open.subscriptionId)
           .put("eventKey", open.eventKey).put("expiresAt", open.expiresAt).put("tapped", open.tapped)
       }))
+      .put("privacyMode", state.privacyMode)
+      .put("targetLabels", JSONObject(state.targetLabels))
     val stream = file.startWrite()
     try {
       stream.write(obj.toString().toByteArray(Charsets.UTF_8))

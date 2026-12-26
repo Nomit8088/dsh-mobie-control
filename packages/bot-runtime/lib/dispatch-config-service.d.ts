@@ -1,0 +1,182 @@
+/**
+ * CET-055 Runtime orchestration service for model & reasoning-effort selection
+ * prior to Bot → DSH dispatch (both ordinary and personal queue routes).
+ *
+ * Strictly separates:
+ *   select target -> read-only catalog preview -> revise -> atomic confirm -> phased execution -> read-only inspect/calls/resolve.
+ */
+import { randomBytes } from "node:crypto";
+import { type BotDispatchConfigMethod, type BotDispatchLookupArgs, type BotDispatchLookupResult, type BotDispatchReceiptMeta, type BotDispatchReceiptMilestone, type BotPrivateSource, type BotPrivateTopic, type DispatchModelChoice, type DispatchTarget, type DispatchWireTask } from "@dsh-mobile/protocol";
+import { type BotAuthenticatedSession } from "./admission.ts";
+import type { BotDshDispatch } from "./dsh-dispatch.ts";
+import { type DispatchOwner, type StoredIntent } from "./dispatch-config-ledger.ts";
+import type { BotLedger } from "./ledger.ts";
+export declare const DISPATCH_CONTEXT_RULES = "Rules: For progress, status, results or deliverable lists of a verified terminal task (result=succeeded and verification=matched, or verified failed/cancelled/interrupted), answer directly from the ledger without calling `bot_dsh_read`. Read only for running or unverified tasks (e.g. pending), or explicit requests for live session details or logs. NEVER claim a task is complete unless result=succeeded and verification=matched. NEVER call `bot_dsh_dispatch` again for an existing dispatch unless the user explicitly asks to start a new dispatch or retry after confirming.";
+export declare function dispatchConfigEnabled(session: BotAuthenticatedSession): boolean;
+export declare function dispatchReceiptsEnabled(session: BotAuthenticatedSession): boolean;
+export interface PersistedUserMessage {
+    readonly text: string;
+    readonly hasAttachments: boolean;
+    readonly isQuoteEnvelope: boolean;
+    readonly sourceKind: "user" | "action" | "assistant" | "system";
+    readonly revision: number;
+}
+export interface PendingCoordDispatchInfo {
+    readonly confirmId: string;
+    readonly source: BotPrivateSource;
+    readonly target: DispatchTarget;
+    readonly hostName: string;
+    readonly workspaceName: string;
+    readonly sessionName?: string;
+    readonly instruction: string;
+    readonly expiresAt: number;
+    readonly planGoalId?: string;
+    readonly planItemId?: string;
+}
+export interface DispatchConfigServiceDeps {
+    readonly ledger: BotLedger;
+    readonly dsh: BotDshDispatch;
+    readonly canStartWork?: () => boolean;
+    readonly admission: {
+        checkRuntimeAccess(session: BotAuthenticatedSession): {
+            allowed: true;
+            policy: {
+                policyRevision: number;
+                expiresAt: number;
+            };
+        } | {
+            allowed: false;
+            code: string;
+        };
+        getBotConfig?(botId: string): {
+            ownerAccountId: string;
+        } | undefined;
+    };
+    readonly now?: () => number;
+    /** Re-read authentic persisted user message text from Mastra store (never trust model text). */
+    readonly readUserMessage?: (scope: {
+        botId: string;
+        accountId: string;
+        threadId: string;
+    }, turnId: string, userMessageId: string) => PersistedUserMessage | null;
+    /** Read an existing pending coord dispatch for `origin(kind:"pending")` without altering it. */
+    readonly readPendingDispatch?: (session: BotAuthenticatedSession, threadId: string, confirmId: string) => PendingCoordDispatchInfo | null;
+    /** Claim/invalidate a legacy coord pending dispatch inside the confirm/dismiss flow. */
+    readonly settlePendingDispatch?: (confirmId: string, outcome: "claimed" | "denied" | "settled" | "unknown", now: number) => void;
+    /** Optional check for whether account has CET-055 enforced even on sockets without the cap. */
+    readonly accountDispatchConfigEnabled?: (accountId: string) => boolean;
+    /** Push `bot/private/changed(kind:"task")` after committed intent updates. */
+    readonly onTaskChanged?: (intent: StoredIntent) => void;
+    /** Push `bot/private/changed(kind:"preview")` when a natural-language dispatch opens the sheet. */
+    readonly onDispatchPreview?: (notice: {
+        ownerKey: string;
+        threadId: string;
+        originRef: string;
+        originRevision: number;
+        previewId: string;
+    }) => void;
+    /** Persist a controlled zero-LLM follow-up receipt message once per `(attemptId, milestone)`. */
+    readonly onReceiptMilestone?: (info: {
+        readonly owner: DispatchOwner;
+        readonly session: BotAuthenticatedSession;
+        readonly intent: StoredIntent;
+        readonly milestone: BotDispatchReceiptMilestone;
+        readonly messageId: string;
+        readonly text: string;
+        readonly meta: BotDispatchReceiptMeta;
+        readonly at: number;
+    }) => Promise<boolean> | boolean | Promise<void> | void;
+    /** Emit a deduplicated, zero-content push notification once per `(attemptId, milestone)`. */
+    readonly onDispatchNotification?: (info: {
+        readonly session: BotAuthenticatedSession;
+        readonly intent: StoredIntent;
+        readonly milestone: BotDispatchReceiptMilestone;
+        readonly at: number;
+    }) => Promise<void> | void;
+}
+type StoredTargetChoice = {
+    target: DispatchTarget;
+    hostName: string;
+    workspaceName: string;
+    sessionName?: string;
+};
+export declare class DispatchConfigService {
+    #private;
+    private readonly deps;
+    constructor(deps: DispatchConfigServiceDeps);
+    get hasActiveWork(): boolean;
+    close(): void;
+    private createPersonalConsumer;
+    private assertAccess;
+    /** Lookup helper for `bot/private/lookup` dispatch namespaces. */
+    lookup(session: BotAuthenticatedSession, args: BotDispatchLookupArgs): BotDispatchLookupResult;
+    /** Tasks projection embedded in `bot/private/records` when `dispatchConfig` is negotiated. */
+    tasksForRecords(session: BotAuthenticatedSession, topic: BotPrivateTopic, limit?: number): DispatchWireTask[];
+    rpc(session: BotAuthenticatedSession, method: BotDispatchConfigMethod, raw: unknown, signal: AbortSignal): Promise<unknown>;
+    /** Public helper used by `reply-action-service.ts` to issue a real `kind: "dispatch"` origin. */
+    createDispatchOriginFromMessage(session: BotAuthenticatedSession, topic: BotPrivateTopic, operationId: string, turnId: string, userMessageId: string): {
+        originRef: string;
+        originRevision: number;
+        expiresAt: number;
+        previewId?: string;
+    };
+    /** Read-only summary of any active unconfirmed preview in this topic for multi-turn continuity. */
+    pendingContextSummary(session: BotAuthenticatedSession, topic: BotPrivateTopic): string | undefined;
+    /**
+     * Read-only summary of recent confirmed DSH dispatches in this topic so the Bot knows
+     * when a user confirmed dispatch, its target session, and its verified status/files.
+     */
+    dispatchContextSummary(session: BotAuthenticatedSession, topic: BotPrivateTopic): string | undefined;
+    /** Return the newest active non-expired pending preview for reconnect recovery, if any. */
+    latestPendingPreview(session: BotAuthenticatedSession, topic: BotPrivateTopic): {
+        originRef: string;
+        originRevision: number;
+        previewId: string;
+    } | null;
+    /** Open the adjustable confirmation sheet for a target the turn already verified. Does not create a session. */
+    presentVerified(session: BotAuthenticatedSession, topic: BotPrivateTopic, turnId: string, userMessageId: string, choice: StoredTargetChoice & {
+        instruction?: string;
+        title?: string;
+        recommendedPick?: {
+            provider?: string;
+            model: string;
+            reasoningEffort?: string;
+        };
+    }, signal: AbortSignal): Promise<{
+        status: "opened";
+        originRef: string;
+        originRevision: number;
+        previewId: string;
+        confirmId: string;
+        ready: boolean;
+        choice?: DispatchModelChoice;
+        reasonCode?: string;
+    } | {
+        status: "existing_task";
+        dispatchId: string;
+        attemptId: string;
+        delivery: string;
+        result: string;
+        hostName: string;
+        workspaceName: string;
+    }>;
+    /** Check whether a persisted user message is eligible for a `kind: "dispatch"` reply action. */
+    canDispatchMessage(session: BotAuthenticatedSession, topic: BotPrivateTopic, turnId: string, userMessageId: string): boolean;
+    private handleOrigin;
+    private handleOptions;
+    private resolveTargetRef;
+    private handlePrepare;
+    private materializePreview;
+    private handlePreview;
+    private handleModels;
+    private handleRevise;
+    private handleConfirm;
+    private executeConfirmedOrdinary;
+    private executeConfirmedPersonal;
+    private handleDismiss;
+    private handleInspect;
+    private handleCalls;
+    private handlePersonalInspect;
+    private handleResolve;
+}
+export { randomBytes };

@@ -17,7 +17,7 @@ export function decision(threadId, card, approved, operationId = 'op_approve_1')
   return { threadId, confirmId, turnId, toolCallId, argsDigest, approved, operationId, expectedRevision: revision };
 }
 
-export async function setup(t, { enabled = true } = {}) {
+export async function setup(t, { enabled = true, p2 } = {}) {
   const f = await createTaskServerFixture(t);
   const { config, ledger, hostId, threadId, dshDispatch } = f;
   if (enabled) Object.assign(config.dshDispatch, { pendingDispatch: true, coordView: true, taskPush: true });
@@ -56,7 +56,8 @@ export async function setup(t, { enabled = true } = {}) {
       }
     } });
   };
-  const engine = new MastraEngine({ config, ledger, dshDispatch, modelResolver: () => model });
+  if (p2?.dynamic) config.providers = { ...(config.providers ?? {}), mock: { api: 'chat' } };
+  const engine = new MastraEngine({ config, ledger, dshDispatch, modelResolver: () => model, ...(p2 ? { p2 } : {}) });
   await engine.start();
   t.after(() => engine.stop());
   for (const method of ['sendTurnStream', 'respondConfirmation', 'createThread', 'clearThread', 'deleteThread', 'listHistory', 'readTaskText']) {

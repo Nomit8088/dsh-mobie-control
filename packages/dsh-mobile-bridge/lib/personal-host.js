@@ -206,8 +206,12 @@ export class PersonalHost {
             if (request.requestId) {
                 const id = key('send', request.requestId);
                 const prior = this.db.prepare('SELECT subject,digest FROM personal_intents WHERE id=?').get(id);
-                const trace = prior?.subject === sessionId && typeof prior.digest === 'string'
-                    ? traceTaskInput(events, `personal_${id}`, prior.digest, session.inheritedEventCount, [], 'personal') : undefined;
+                const legacyMatch = prior?.subject === sessionId && typeof prior.digest === 'string';
+                const configMatch = !prior ? deps.lookupConfigIntent?.(request.requestId, sessionId) : undefined;
+                const rpcId = legacyMatch ? `personal_${id}` : configMatch?.rpcId;
+                const digest = legacyMatch ? prior.digest : configMatch?.digest;
+                const trace = rpcId && digest
+                    ? traceTaskInput(events, rpcId, digest, session.inheritedEventCount, [], 'personal') : undefined;
                 if (!trace || trace.status === 'corrupted' || trace.status === 'missing')
                     observation.state = 'unknown';
                 else {

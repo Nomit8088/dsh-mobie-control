@@ -46,3 +46,26 @@ export function selectedFragment(value: string, data: string) {
   if (end > value.length || /[\uDC00-\uDFFF]/.test(value.charAt(start) + value.charAt(end))) return "";
   return value.slice(start, end);
 }
+
+/** Map offsets in the single normalized DOM node back to the original Markdown. */
+export function sourceSelection(source: string, data: string) {
+  const normalized = selectionText(source, true);
+  if (!selectedFragment(normalized, data)) return null;
+  const [lower, upper] = data.split(",").map(Number).sort((a,b) => a - b);
+  let start = lower!, end = upper!;
+  for (const match of normalized.matchAll(/\n/g)) {
+    if (match.index >= upper!) break;
+    if (source.startsWith("\r\n", match.index + end - upper!)) {
+      end++;
+      if (match.index < lower!) start++;
+    }
+  }
+  // Android WebView normally expands a selection to graphemes. Never quote half of one.
+  if (typeof Intl.Segmenter === "function") {
+    const segments = new Intl.Segmenter("zh", { granularity: "grapheme" }).segment(source);
+    start = segments.containing(start)?.index ?? start;
+    const last = segments.containing(end - 1);
+    if (last) end = last.index + last.segment.length;
+  }
+  return { start, value: source.slice(start, end) };
+}

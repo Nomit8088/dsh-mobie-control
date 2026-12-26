@@ -12,6 +12,7 @@ import { type ProofIdentity } from './platform-proof.ts';
 import { PlatformUpgradeLedger } from './platform-upgrade-ledger.ts';
 import type { PlatformStore } from './platform-store.ts';
 import type { PlatformReleaseCatalog } from './platform-release.ts';
+import type { PlatformAppEvents } from './platform-app-events.ts';
 import { PlatformPush } from './platform-push.ts';
 export declare class PlatformApi {
     private readonly overlay;
@@ -35,6 +36,7 @@ export declare class PlatformApi {
     private readonly push;
     private readonly bots;
     private readonly botPush;
+    private readonly appEvents?;
     private readonly environments;
     private auditSetupDenial;
     private readonly setup;
@@ -44,6 +46,7 @@ export declare class PlatformApi {
     private readonly botRouteCheck;
     constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, signing: PlatformSigning, releases?: PlatformReleaseCatalog, overlay?: PlatformOverlay, push?: PlatformPush, bots?: PlatformBots, botPush?: PlatformBotPush, options?: {
         skillLibrary?: boolean;
+        appEvents?: PlatformAppEvents;
     });
     private identity;
     /** Library mode echo: always on the library channel, on other skill channels when the client asked for it. */

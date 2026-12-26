@@ -1,16 +1,18 @@
-import type { Server } from 'node:http';
+import type { IncomingMessage, Server } from 'node:http';
+import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
 import { CONTROL_STREAM_PATH, CONTROL_STREAM_VERSION, CONTROL_STREAM_MAX_BYTES, isControlStreamRead } from '@dsh-mobile/protocol';
 import { header } from './platform-http-wire.ts';
 import { requirePlatform, PlatformHttpError } from './platform-common.ts';
 import type { PlatformApi } from './platform-api.ts';
 
-/** Only host-proof authenticated reads. Writes and ACKs retain independent HTTPS proofs. */
-export function installControlStream(server: Server, api: PlatformApi, expectedHost: string) {
+/** Single-request upgrade handler for Bridge host-proof authenticated control reads. */
+export function createControlStreamHandler(api: PlatformApi, expectedHost: string) {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 4096, perMessageDeflate: false });
   const sessions = new Set<() => void>();
   let stopped = false;
-  server.on('upgrade', (req, socket, head) => {
+
+  function handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
     socket.on('error', () => socket.destroy());
     try {
       requirePlatform(!stopped && req.url === CONTROL_STREAM_PATH && req.method === 'GET', 'resource/not-found');
@@ -51,11 +53,21 @@ export function installControlStream(server: Server, api: PlatformApi, expectedH
       const status = error instanceof PlatformHttpError ? error.status : 503;
       socket.end(`HTTP/1.1 ${status} Rejected\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
     }
-  });
-  return () => {
+  }
+
+  function close(): void {
     if (stopped) return;
     stopped = true;
-    for (const close of sessions) close();
+    for (const closeSession of sessions) closeSession();
     wss.close();
-  };
+  }
+
+  return { handleUpgrade, close };
+}
+
+/** Only host-proof authenticated reads. Writes and ACKs retain independent HTTPS proofs. */
+export function installControlStream(server: Server, api: PlatformApi, expectedHost: string) {
+  const handler = createControlStreamHandler(api, expectedHost);
+  server.on('upgrade', handler.handleUpgrade);
+  return handler.close;
 }

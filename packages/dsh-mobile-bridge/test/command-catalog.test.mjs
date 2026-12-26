@@ -120,6 +120,54 @@ test("a draft lists skills from a workspace directory and does not invent comman
   assert.equal(skills.skills[1].commandConflict, undefined);
 });
 
+test("a draft acquires and disposes the default or selected agent preset scope when listing skills", async () => {
+  const calls = [];
+  const disposed = [];
+  const presetScope = { kind: "preset-scope" };
+  let failList = false;
+  const service = new CommandCatalogService({
+    get: (name) => {
+      if (name === "agentPresets") {
+        return {
+          acquireScope: async (id) => {
+            calls.push(["acquireScope", id]);
+            if (id === "missing") throw new Error("not found");
+            return {
+              key: { ...presetScope, id: id ?? "default" },
+              [Symbol.asyncDispose]: async () => { disposed.push(id ?? "default"); },
+            };
+          },
+        };
+      }
+      if (name === "skills") {
+        return {
+          list: async (options) => {
+            calls.push(["skills", options.cwd, options.scope?.id]);
+            if (failList) throw new Error("boom");
+            return [{ name: "cetus-project", description: "Manage project", invocation: { userInvocable: true, modelInvocable: true } }];
+          },
+        };
+      }
+      return undefined;
+    },
+  }, {});
+
+  const defaultResult = await service.listSkills({ cwd: "D:/work" });
+  assert.deepEqual(defaultResult.skills.map((item) => item.name), ["cetus-project"]);
+  assert.deepEqual(calls.slice(0, 2), [["acquireScope", undefined], ["skills", "D:/work", "default"]]);
+  assert.deepEqual(disposed, ["default"]);
+
+  await service.listSkills({ cwd: "D:/work", preset: "custom" });
+  assert.deepEqual(calls.slice(2, 4), [["acquireScope", "custom"], ["skills", "D:/work", "custom"]]);
+  assert.deepEqual(disposed, ["default", "custom"]);
+
+  await assert.rejects(() => service.listSkills({ cwd: "D:/work", preset: "missing" }), (error) => error.code === "agent-preset/not-found");
+
+  failList = true;
+  await assert.rejects(() => service.listSkills({ cwd: "D:/work", preset: "custom" }), (error) => error.code === "skill/unavailable");
+  assert.deepEqual(disposed, ["default", "custom", "custom"]);
+});
+
 test("missing services and unknown sessions fail closed", async () => {
   const bare = new CommandCatalogService({ get() { throw new Error("missing"); } }, { resolveAgent: async () => ({ agent: agent() }) });
   assert.equal(bare.commandsAvailable, false);

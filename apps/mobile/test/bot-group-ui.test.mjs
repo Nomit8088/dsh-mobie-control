@@ -396,3 +396,76 @@ test("reply settings chosen at creation apply once the new group is online, with
   assert.equal(await beforeReset, false);
   await yieldImmediate();
 });
+
+test("CET-13: deleting the last personal Bot keeps the group visible offline and reconnects cleanly when a new Bot arrives", async t => {
+  const saved = { groupId: "grp_personal", seq: 1, messageId: "m_1", senderKind: "bot", senderId: "research",
+    senderName: "研究 Bot", text: "保留的历史记录", createdAt: now };
+  let currentMembers = [
+    { botId: "research", displayName: "研究 Bot", status: "active", ready: true },
+    { botId: "writer", displayName: "写作 Bot", status: "active", ready: true },
+  ];
+  const { store, target } = await openPersonal(t, {
+    history: [saved],
+    handle(method) {
+      if (method === "bot/group/list") return { items: [{ group: groupRecord(), members: currentMembers, latestMessage: saved, running: false }] };
+      if (method === "bot/group/get") return { group: groupRecord(), members: currentMembers, latestMessage: saved, running: false, activeChain: null };
+      return undefined;
+    },
+  });
+  store.setHomeVisible(true);
+  await waitFor(() => store.getSnapshot().groups.length === 1);
+  assert.equal(store.getSnapshot().active.state, "online");
+  assert.equal(store.getSnapshot().active.messages[0]?.senderName, "研究 Bot");
+
+  // Delete both personal Bots — no anchor left on this node, but the group must stay visible & offline with readable history.
+  store.syncDirectory(
+    [],
+    [
+      { nodeId, botId: "research", displayName: "研究 Bot", state: "deleted" },
+      { nodeId, botId: "writer", displayName: "写作 Bot", state: "deleted" },
+    ],
+  );
+  assert.equal(store.getSnapshot().groups.length, 1, "group summary stays visible in memory after deleting last Bot");
+  assert.equal(store.getSnapshot().groups[0].running, false);
+  assert.equal(store.getSnapshot().groups[0].members.every(m => m.status === "removed" && !m.ready), true);
+  assert.equal(store.getSnapshot().active.state, "offline", "open personal group turns offline instead of unavailable");
+  assert.equal(store.getSnapshot().active.messages.length, 1, "loaded history remains visible");
+  assert.match(store.getSnapshot().active.error ?? "", /历史/);
+
+  // Recreate a same-name Bot (new botId): App reconnects using it as anchor, sees old Bots as removed and new Bot not a member.
+  currentMembers = [
+    { botId: "research", displayName: "研究 Bot", status: "removed", ready: false },
+    { botId: "writer", displayName: "写作 Bot", status: "removed", ready: false },
+  ];
+  const makeFreshConn = anchor => connection({
+    botId: anchor.botId,
+    handle: groupHandler({
+      record: () => groupRecord(),
+      history: [saved],
+      extra(method) {
+        if (method === "bot/group/list") return { items: [{ group: groupRecord(), members: currentMembers, latestMessage: saved, running: false }] };
+        if (method === "bot/group/get") return { group: groupRecord(), members: currentMembers, latestMessage: saved, running: false, activeChain: null };
+        return undefined;
+      },
+    }),
+  });
+  store.dial = async anchor => makeFreshConn(anchor);
+  store.syncDirectory(
+    [{ nodeId, grantEpoch: 1, nodeDisplayName: "节点", presence: "online", bot: { botId: "personal_new_same" } }],
+    [
+      { nodeId, botId: "research", displayName: "研究 Bot", state: "deleted" },
+      { nodeId, botId: "writer", displayName: "写作 Bot", state: "deleted" },
+      { nodeId, botId: "personal_new_same", displayName: "研究 Bot", state: "ready" },
+    ],
+  );
+  await waitFor(() => store.getSnapshot().active?.state === "online");
+  assert.equal(store.getSnapshot().active.groupId, target.groupId);
+  assert.equal(store.getSnapshot().active.summary.members.some(m => m.botId === "personal_new_same"), false);
+  assert.equal(store.getSnapshot().active.messages[0]?.senderName, "研究 Bot");
+
+  // Account-level revocation must still wipe the group and mark the active route unavailable.
+  store.retireAnchor(nodeId, "personal_new_same", "account_disabled");
+  assert.equal(store.getSnapshot().groups.length, 0);
+  assert.equal(store.getSnapshot().active.state, "unavailable");
+  assert.equal(store.getSnapshot().active.messages.length, 0);
+});

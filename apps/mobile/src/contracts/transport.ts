@@ -96,6 +96,8 @@ export interface PublicWssOpenOptions {
   /** Platform generation fence; native closes the socket immediately when this generation goes stale. */
   readonly generation: PlatformTransportGeneration;
   readonly headers?: Readonly<Record<string, string>>;
+  /** When set, validates the URL strictly as `/api/v1/app/events` locked to this configured platform origin. */
+  readonly platformOrigin?: string;
 }
 
 /**

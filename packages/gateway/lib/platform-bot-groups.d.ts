@@ -23,6 +23,7 @@ type RetiredResult = {
 export declare class PlatformBotGroups {
     private readonly store;
     private readonly project;
+    onMembershipRevoked?: (groupId: string, accountIds: readonly string[], now: number) => void;
     constructor(store: PlatformStore, project: (now: number, nodeId: string, restrictive: boolean) => void);
     private get;
     private all;
@@ -61,6 +62,9 @@ export declare class PlatformBotGroups {
     private update;
     private join;
     private bumpMembership;
+    private invalidateGroupPushMember;
+    private invalidateGroupPush;
+    private invalidateNodeGroupPush;
     private removeMember;
     private leave;
     private remove;

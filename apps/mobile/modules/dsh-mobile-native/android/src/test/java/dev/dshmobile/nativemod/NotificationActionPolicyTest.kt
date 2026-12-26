@@ -44,6 +44,65 @@ object NotificationActionPolicyTest {
         !NotificationActionPolicy.validRevision(" ") && !NotificationActionPolicy.validRevision("a".repeat(129)) &&
         NotificationActionPolicy.validRevision("abc123".repeat(10))
     }
+    test("interaction, approval, question, and bot confirm kinds route to interactions channel") {
+      listOf(
+        "approval",
+        "question",
+        "authorization",
+        "device-authorization",
+        "control-authorization",
+        "control",
+        "bot/confirm-request",
+        "bot/group-confirm-request",
+        "bot/task-attention",
+        "aggregate",
+      ).all { NotificationActionPolicy.resolveChannelId(it) == "cetus-interactions" }
+    }
+    test("connection and offline kinds route to connection channel") {
+      NotificationActionPolicy.resolveChannelId("connection") == "cetus-background-connection" &&
+        NotificationActionPolicy.resolveChannelId("offline") == "cetus-background-connection"
+    }
+    test("bot and group message kinds route to bot messages channel") {
+      listOf(
+        "bot/turn-ended",
+        "bot/schedule-fired",
+        "bot/task-result",
+        "bot/group-message",
+        "bot/group-mention",
+        "bot-message",
+      ).all { NotificationActionPolicy.resolveChannelId(it) == "cetus-bot-messages" }
+    }
+    test("other kinds such as DSH turn results route to tasks channel") {
+      listOf("session/turn-ended", "turn-ended", "result", "").all {
+        NotificationActionPolicy.resolveChannelId(it) == "cetus-session-results"
+      }
+    }
+    test("conceal mode hides source title and body completely") {
+      val expected = "Cetus" to "有一条新通知，打开应用查看"
+      NotificationActionPolicy.resolveDisplayContent(true, "Mac mini · 待审批", "代码助手请求确认") == expected &&
+        NotificationActionPolicy.resolveDisplayContent(true, null, null) == expected &&
+        NotificationActionPolicy.resolveDisplayContent(true, "   ", "") == expected
+    }
+    test("source mode keeps non-blank source title and body") {
+      NotificationActionPolicy.resolveDisplayContent(false, "Mac mini · 待审批", "打开应用处理审批") ==
+        ("Mac mini · 待审批" to "打开应用处理审批") &&
+        NotificationActionPolicy.resolveDisplayContent(false, "代码助手 · 回复已完成", "点击查看回复") ==
+        ("代码助手 · 回复已完成" to "点击查看回复")
+    }
+    test("source mode safely falls back when title or body is blank or null") {
+      NotificationActionPolicy.resolveDisplayContent(false, null, "有新消息") == ("Cetus" to "有新消息") &&
+        NotificationActionPolicy.resolveDisplayContent(false, "   ", "有新消息") == ("Cetus" to "有新消息") &&
+        NotificationActionPolicy.resolveDisplayContent(false, "前端协作群 · 有新消息", "") ==
+        ("前端协作群 · 有新消息" to "有一条新通知，打开应用查看") &&
+        NotificationActionPolicy.resolveDisplayContent(false, "", "  \t ") ==
+        ("Cetus" to "有一条新通知，打开应用查看")
+    }
+    test("lockscreen public constants stay generic and decoupled from source display") {
+      NotificationActionPolicy.LOCKSCREEN_PUBLIC_TITLE == "Cetus" &&
+        NotificationActionPolicy.LOCKSCREEN_PUBLIC_BODY == "有一条新通知" &&
+        NotificationActionPolicy.CONCEALED_TITLE == "Cetus" &&
+        NotificationActionPolicy.CONCEALED_BODY == "有一条新通知，打开应用查看"
+    }
     println("Native notification policy: $passed passed")
   }
 }

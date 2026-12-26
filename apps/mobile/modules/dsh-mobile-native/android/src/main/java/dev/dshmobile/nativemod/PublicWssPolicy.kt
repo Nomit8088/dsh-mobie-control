@@ -7,9 +7,10 @@ package dev.dshmobile.nativemod
  * on a plain JVM (see [PublicWssPolicyTest]).
  *
  * Invariants enforced here:
- *  - only canonical `wss://<public-dns>[:port]/bot/v1` URLs are accepted (rejects plaintext,
+ *  - only canonical `wss://<public-dns>[:port]<allowed-path>` URLs are accepted, where
+ *    `<allowed-path>` is in [ALLOWED_PATHS] (`/bot/v1` or `/api/v1/app/events`) (rejects plaintext,
  *    IP literals, `.ts.net` and reserved local/internal suffixes, single-label hosts,
- *    userinfo, query, fragment, non-canonical `:443`, and non-`/bot/v1` paths);
+ *    userinfo, query, fragment, non-canonical `:443`, and any other path);
  *  - restricted HTTP/WebSocket headers (authorization, cookie, host, etc.) are forbidden;
  *  - inbound/outbound frames are bounded by [MAX_FRAME_BYTES] (256 KiB);
  *  - 3xx redirects are never followed and are rejected with [PublicWssException.REDIRECT];
@@ -38,6 +39,8 @@ internal data class ParsedPublicWssUrl(
 
 internal object PublicWssPolicy {
   const val BOT_PROTOCOL_PATH = "/bot/v1"
+  const val APP_EVENTS_PATH = "/api/v1/app/events"
+  val ALLOWED_PATHS = setOf(BOT_PROTOCOL_PATH, APP_EVENTS_PATH)
   const val MAX_URL_LENGTH = 512
   const val MAX_FRAME_BYTES = 262_144 // 256 KiB, matches BOT_DEFAULT_LIMITS.maxFrameBytes
   const val MAX_CLOSE_REASON_BYTES = 123
@@ -56,8 +59,8 @@ internal object PublicWssPolicy {
     ".private",
   )
 
-  private val CANONICAL_WSS = Regex("^wss://([a-z0-9.-]+)(?::([1-9][0-9]{0,4}))?(/bot/v1)$")
-  private val TEST_LOOPBACK = Regex("^ws://127\\.0\\.0\\.1:([1-9][0-9]{0,4})(/bot/v1)$")
+  private val CANONICAL_WSS = Regex("^wss://([a-z0-9.-]+)(?::([1-9][0-9]{0,4}))?(/[^?#\\\\]*)$")
+  private val TEST_LOOPBACK = Regex("^ws://127\\.0\\.0\\.1:([1-9][0-9]{0,4})(/[^?#\\\\]*)$")
   private val DNS_LABEL = Regex("^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
   private val PUBLIC_TLD = Regex("^(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$")
   private val IPV4_LITERAL = Regex("^(?:\\d{1,3}\\.){3}\\d{1,3}$")
@@ -94,8 +97,8 @@ internal object PublicWssPolicy {
   }
 
   /**
-   * Strictly validates a public `/bot/v1` WebSocket URL.
-   * Mirrors `parseBotSocketUrl(value, "public-wss")` in `packages/mobile-protocol/src/bot.ts`.
+   * Strictly validates a public WSS URL (`/bot/v1` or `/api/v1/app/events`).
+   * Mirrors `parseBotSocketUrl(value, "public-wss")` and `assertAppEventsWssRoute`.
    */
   fun parseUrl(raw: String, allowLoopback: Boolean = false): ParsedPublicWssUrl {
     if (raw.isEmpty() || raw.length > MAX_URL_LENGTH) {
@@ -108,21 +111,26 @@ internal object PublicWssPolicy {
       val loop = TEST_LOOPBACK.matchEntire(raw)
       if (loop != null) {
         val port = loop.groupValues[1].toIntOrNull()
-        if (port != null && port in 1..65535) {
-          return ParsedPublicWssUrl(raw, "127.0.0.1", port, BOT_PROTOCOL_PATH)
+        val loopPath = loop.groupValues[2]
+        if (port != null && port in 1..65535 && loopPath in ALLOWED_PATHS) {
+          return ParsedPublicWssUrl(raw, "127.0.0.1", port, loopPath)
         }
       }
     }
     if (!raw.startsWith("wss://")) {
-      throw PublicWssException(PublicWssException.INSECURE_TRANSPORT, "public bot transport requires canonical wss://")
+      throw PublicWssException(PublicWssException.INSECURE_TRANSPORT, "public wss transport requires canonical wss://")
     }
     if (raw.contains('@') || raw.contains('?') || raw.contains('#') || raw.contains('\\')) {
       throw PublicWssException(PublicWssException.INVALID_URL, "public wss url must not contain userinfo, query, or fragment")
     }
     val match = CANONICAL_WSS.matchEntire(raw)
-      ?: throw PublicWssException(PublicWssException.INVALID_URL, "public wss url must be canonical wss://<public-dns>[:port]/bot/v1")
+      ?: throw PublicWssException(PublicWssException.INVALID_URL, "public wss url must be canonical wss://<public-dns>[:port]<allowed-path>")
     val host = match.groupValues[1]
     val portRaw = match.groupValues[2]
+    val path = match.groupValues[3]
+    if (path !in ALLOWED_PATHS) {
+      throw PublicWssException(PublicWssException.INVALID_URL, "public wss path is not allow-listed")
+    }
     val port = if (portRaw.isEmpty()) {
       443
     } else {
@@ -136,7 +144,7 @@ internal object PublicWssPolicy {
     if (!isPublicDnsHostname(host)) {
       throw PublicWssException(PublicWssException.INSECURE_TRANSPORT, "public wss url requires a public DNS hostname")
     }
-    return ParsedPublicWssUrl(raw, host, port, BOT_PROTOCOL_PATH)
+    return ParsedPublicWssUrl(raw, host, port, path)
   }
 
   fun validateHeaders(headers: Map<String, String>) {

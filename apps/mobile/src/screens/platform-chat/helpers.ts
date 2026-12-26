@@ -14,9 +14,27 @@ export function isTurnRunning(state: PlatformBusinessState, sessionId: string): 
 }
 
 export function failureLabel(error: unknown, fallback: string): string {
-  switch (error instanceof PlatformBusinessRpcError ? error.code : null) {
+  const rpcError = error instanceof PlatformBusinessRpcError ? error : undefined;
+  const reason = typeof rpcError?.details?.reason === "string" ? rpcError.details.reason : undefined;
+  switch (rpcError?.code ?? null) {
     case "resource/not-found": return "此会话已不可用，可能已失去访问权限";
-    case "permission/denied": return "当前账号不再有权执行此操作";
+    case "session/not-found": return "未找到此会话，可能已归档或无访问权限";
+    case "session/request-id-conflict": return "操作标识冲突，请刷新后重试";
+    case "permission/denied":
+      if (reason === "not-exclusive") return "仅独占实例的所有者可执行此操作";
+      if (reason === "not-owner") return "当前账号不是此电脑的固定所有者";
+      if (reason === "missing-permission") return "当前账号缺少执行此操作所需的权限";
+      return "当前账号不再有权执行此操作";
+    case "protocol/unsupported-capability":
+      if (reason === "not-negotiated") return "连接能力已变化，请重新连接电脑后再试";
+      if (reason === "service-unavailable") return "此电脑当前未提供或已停用该能力";
+      return "此电脑暂不支持此操作";
+    case "control/operation-failed":
+      if (reason === "invalid-readback") return "宿主返回的设置状态异常，请刷新核对";
+      if (reason === "readback-mismatch") return "宿主回读状态与目标不一致，请刷新核对";
+      if (reason === "host-rejected") return "宿主拒绝了此操作，请核对当前状态后重试";
+      return "电脑配置操作失败，请刷新确认当前状态";
+    case "internal/upstream-error": return "电脑端服务异常，未能完成操作，请稍后重试";
     case "revision/conflict": return "设置已变更，请刷新后重新编辑";
     case "goal/stale-revision": return "计划已变更，请重新打开计划后再编辑";
     case "goal/not-found": return "计划已被移除，请刷新后核对";
@@ -45,9 +63,30 @@ export function failureLabel(error: unknown, fallback: string): string {
     case "dev-preview/session-not-found": return "预览会话已过期或关闭，请重新打开";
     case "dev-preview/limit-reached": return "活跃预览会话已达上限，请关闭后重试";
     case "operation/unknown":
-    case "transport/request-timeout": return "未能确认操作结果。请先刷新并核对，避免重复提交";
+    case "transport/request-timeout":
+      if (reason === "state-applied-with-error") return "宿主状态已变更，但持久化或确认失败，请核对当前状态";
+      if (reason === "request-aborted") return "操作被中断，结果尚未确认，请先刷新核对";
+      return "未能确认操作结果。请先刷新并核对，避免重复提交";
     default: return fallback;
   }
+}
+
+export function teamFailureLabel(error: unknown, fallback: string, readbackEnabled?: boolean): string {
+  const base = failureLabel(error, fallback);
+  const rpcError = error instanceof PlatformBusinessRpcError ? error : undefined;
+  const details = rpcError?.details;
+  const observed = typeof readbackEnabled === "boolean"
+    ? readbackEnabled
+    : typeof details?.observedEnabled === "boolean"
+      ? details.observedEnabled
+      : undefined;
+  const upstreamCode = typeof details?.upstreamCode === "string" && details.upstreamCode.length <= 64
+    ? details.upstreamCode
+    : undefined;
+  const suffix: string[] = [];
+  if (observed !== undefined) suffix.push(`宿主当前：${observed ? "已开启" : "已关闭"}`);
+  if (upstreamCode !== undefined && upstreamCode !== rpcError?.code) suffix.push(`错误码：${upstreamCode}`);
+  return suffix.length > 0 ? `${base}（${suffix.join("，")}）` : base;
 }
 
 export function fileFailure(error: unknown, fallback: string): FileFailure {
