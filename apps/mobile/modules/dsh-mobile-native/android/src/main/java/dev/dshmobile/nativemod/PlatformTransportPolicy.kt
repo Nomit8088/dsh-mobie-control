@@ -223,6 +223,8 @@ internal object PlatformTransportPolicy {
   /** Map a low-level failure onto a stable transport error code. */
   fun classifyFailure(error: Throwable): PlatformApiException = when (error) {
     is PlatformApiException -> error
+    is javax.net.ssl.SSLException, is java.security.cert.CertificateException ->
+      PlatformApiException(PlatformApiException.INSECURE_TRANSPORT, "platform TLS verification failed")
     is java.net.SocketTimeoutException -> PlatformApiException(PlatformApiException.TIMEOUT, "platform request timed out")
     is java.io.InterruptedIOException -> PlatformApiException(PlatformApiException.CANCELLED, "platform request cancelled")
     else -> PlatformApiException(PlatformApiException.NETWORK, "platform network failure")

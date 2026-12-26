@@ -127,7 +127,8 @@ internal class LocalTlsPeer(p12: Path, private val handle: (SSLSocket, HttpMessa
 }
 
 /** Test-only authenticated SOCKS5 relay. Only the asserted name/port may reach loopback TLS. */
-internal class AuthenticatedSocksPeer(private val targetPort: Int, val hostname: String, private val acceptedPassword: String = "native-only-password") : Closeable {
+internal class AuthenticatedSocksPeer(private val targetPort: Int, val hostname: String, private val acceptedPassword: String = "native-only-password",
+  private val failureReply: Byte? = null) : Closeable {
   private val listener = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).apply { soTimeout = 5000 }
   val port: Int get() = listener.localPort
   val connections = AtomicInteger()
@@ -155,6 +156,10 @@ internal class AuthenticatedSocksPeer(private val targetPort: Int, val hostname:
           val requestedPort = input.readUnsignedShort()
           check(host == hostname && requestedPort == targetPort) { "Unexpected SOCKS destination: $host:$requestedPort" }
           destination.complete(host to requestedPort)
+          if (failureReply != null) {
+            output.write(byteArrayOf(5, failureReply, 0, 1, 0, 0, 0, 0, 0, 0)); output.flush()
+            return@use
+          }
           Socket("127.0.0.1", targetPort).use { upstream ->
             sockets.add(upstream); upstream.soTimeout = 5000
             output.write(byteArrayOf(5, 0, 0, 1, 127, 0, 0, 1, 0, 1)); output.flush()

@@ -126,6 +126,10 @@ Bridge 只在固定所有者的独占实例、成员有效且没有 `botHostGran
 
 ## 独立 Bot 运行时与公网 WSS 边界
 
+可选的 [Bot Tailnet 入口](../gateway/operations.md#bot-可选-tailnet-入口)只供已有可用登记和托管网络的设备使用。入口由 Gateway 按节点 ID 和公钥指纹配置。App 核验签名租约及节点绑定，经内嵌网络连接并固定 TLS 公钥。只有备用 WSS 打开之前的网络不可达或拨号超时才可改走原公网入口。明确的 TLS、HTTP、身份和协议错误终止此次连接。任一路径打开后只提交一次 `bot/offer`，连接失败后不得跨路径重用该握手。重连只恢复读取和订阅，不重放发送、工具确认或停止操作。
+
+路径诊断仅允许探测已打开且当前仍获授权的业务连接。手机端传递本机 socket 标识，不能指定任意探测目标。诊断仅保留路径类型、时延、耗时、退避及错误类别，不展示对端地址、令牌、证书指纹、会话标识和正文。无法确认当前路径时保留未知状态。
+
 - **两层准入与免 Tailnet 隔离**：手机登记获批（`approval=approved && status=enabled`）即可进入首页；仅当账号拥有获授权 DSH 工作台实例（或本机工作台缓存/作用域）时才按需启动内嵌 Tailscale。纯 Bot 用户全程不调用 `POST /api/v1/overlay/enroll`、不启动用户态 Tailnet 节点。
 - **公网 WSS 安全策略与代次围栏**：Android 原生 [PublicWssPolicy.kt](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/PublicWssPolicy.kt) 与 [PublicWssTransport.kt](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/PublicWssTransport.kt) 仅接受规范公网 DNS `wss://<public-dns>[:port]/bot/v1`（拒绝 IP、`.ts.net`、保留后缀、userinfo、query、fragment、`:443` 非规范写法、3xx 重定向、受限请求头、二进制帧及超 256 KiB 帧）；复用平台系统 CA + 主机名/SNI 校验，共享 `PlatformGenerationGate` 代次围栏（登出、换号、登记变更或 `cancelAll` 时立即关闭活跃 socket 并丢弃迟到帧），不走 Tailscale SOCKS，也不向 `DeviceControlRuntime` 登记远端连接，**在原生层硬性禁止远端 Bot 反向调用手机 `ControlService`**。
 - **隔离加密缓存与严禁静默重放**：[BotCache](../../apps/mobile/src/store/bot-cache.ts) 存放在 Android Keystore 加密存储中，隔离键严格绑定 `platformId × platformOrigin × accountId × loginSessionId × deviceId × deviceKeyFingerprint × registrationId × registrationEpoch × nodeId × botId × botGrantEpoch` 完整元组（总预算 96 KiB、单 Bot 历史 24 KiB / 40 条），仅存目录摘要、有界主话题已持久纯文字对话与可选有界话题标题摘要（裁剪时优先淘汰话题元数据以保主会话历史，次级话题正文不覆写主话题缓存），不保存长期记忆条目、附件字节、交付物字节、工具大载荷、未落盘流或凭据；离线只读展示时强制禁用 Markdown 外部链接（`linksEnabled={false}`），缓存绝不进入诊断导出或日志；登出、换号、`registrationEpoch` 推进、目录移除、`grantEpoch` 变化或收到 `bot/access/revoked` 时立即按精确范围退役。本机可在同一加密作用域记录待核对 `requestId` 与时间。节点按当前 Bot、账号与话题只读查询，状态未明的回合禁止自动重放。
@@ -268,6 +272,8 @@ P6 计划只保存来源引用的摘要、依赖和服务端资源键，不保�
 手机 Ed25519 seed 在 Android 原生生成并由 Keystore AES-GCM 包装；这是受 Keystore 保护的软件密钥，不能等同于硬件 Ed25519 attestation。绑定元数据与设置通过安全存储持久化。
 
 托管 App 使用 Android Keystore 在私有免备份目录加密保存有限的工作区和会话目录，以及已授权读取的最近持久文字消息。缓存绑定平台、账号、登录、设备钥、手机登记代次和电脑绑定。有效本地登录可只读查看缓存。明确收到登出、换号、登记失效、电脑授权拒绝或会话撤销后按对应范围退役缓存。断网期间本机可能尚未收到远端撤销。附件、工具输出、实时状态、未落盘的流式片段和操作所需信息留在实时连接路径。离线 Markdown 的外部链接禁用，缓存内容不进入诊断包。旧订阅帧和迟到历史结果不能写回当前会话。已有会话的权限可由 operator 在运行中通过 DSH 官方命令修改。完全权限仍需界面确认并重新校验电脑、绑定、连接代次、会话和配置状态。
+
+快速切换使用的原始首屏与更早的分页仅留在当前已授权连接的内存中。失去连接时清空，收到撤权时立即移除对应会话。预览只显示持久文字，不能恢复权限、审批、附件、工具或流。阅读位置和断线时续写的正文跟随当前登录与登记下仍可访问的本机目录退役，不追加到离线历史存储。重新订阅仍需当前电脑批准并核实会话可见性，摘要本身不能授权。
 
 bridge 的持久 JSON 包含主机私钥、TLS 材料及绑定信息；POSIX 权限与 Windows 用户目录 ACL 是实际存储边界。Gateway 数据目录含 SQLite/WAL、TLS 私钥与管理凭据，部署时限制目录权限并一致备份；备份步骤见[网关运维](../gateway/operations.md)。
 

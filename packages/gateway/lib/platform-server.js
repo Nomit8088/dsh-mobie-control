@@ -1,7 +1,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { APP_EVENT_STREAM_PATH, CONTROL_STREAM_PATH, PLATFORM_BUSINESS_CONNECT_PATH } from '@dsh-mobile/protocol';
+import { APP_EVENT_STREAM_PATH, CONTROL_STREAM_PATH, PLATFORM_BUSINESS_CONNECT_PATH, parseBotTailnetRoute } from '@dsh-mobile/protocol';
 import { PlatformReleaseCatalog, PlatformReleaseError } from "./platform-release.js";
 import { releaseIdIsValid, requireRelease } from "./platform-release-contract.js";
 import { MAX_ARTIFACT_BYTES } from "./updates.js";
@@ -122,9 +122,32 @@ function stop(server) {
         server.closeAllConnections();
     });
 }
+export function parseBotTailnetRoutes(value) {
+    const routes = new Map();
+    if (!value?.trim())
+        return routes;
+    const invalid = new TypeError('CETUS_BOT_TAILNET_ROUTES must contain a JSON array of valid, unique Bot node routes');
+    let entries;
+    try {
+        entries = JSON.parse(value);
+    }
+    catch {
+        throw invalid;
+    }
+    if (!Array.isArray(entries))
+        throw invalid;
+    for (const entry of entries) {
+        const route = parseBotTailnetRoute(entry);
+        if (!route || routes.has(route.nodeId))
+            throw invalid;
+        routes.set(route.nodeId, route);
+    }
+    return routes;
+}
 export async function startPlatform(options) {
     if (!originCheck(options.origin))
         throw new TypeError('platform origin must be a canonical public HTTPS DNS origin');
+    const botTailnetRoutes = parseBotTailnetRoutes(options.botTailnetRoutes);
     const uploadKey = options.distribution?.apkUploadKey;
     if (uploadKey !== undefined && !tokenCheck(uploadKey)) {
         throw new TypeError('APK upload key must be a base64url-encoded 32-byte token');
@@ -177,6 +200,7 @@ export async function startPlatform(options) {
         const botPush = new PlatformBotPush(store, control, bots, options.pushProvider, webhooks, localAppEvents);
         const api = new PlatformApi(store, auth, control, signing, releases, overlay, push, bots, botPush, {
             skillLibrary: options.skillLibrary === true,
+            botTailnetRoutes,
             appEvents: localAppEvents,
         });
         api.upgrades.recover();

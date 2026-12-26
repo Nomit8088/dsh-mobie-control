@@ -420,7 +420,8 @@ export interface BotEngine {
    - 每个 `bot-runtime` 节点拥有独立接入端点（例如独立子域名 `wss://bots.example.com/bot/v1`），在节点注册时向 Gateway 上报并经管理员审核；同机部署时由 Caddy 新增独立子域站点块反代至 `bot-runtime` 的 loopback 端口。
 2. **`BotBinding` 信任载荷**（对齐 [PlatformBusinessBinding](../../packages/mobile-protocol/src/platform.ts) 字段模式）：
    - 字段包含：`schemaVersion: 1`、`platformId`、`platformOrigin`、`nodeId`、`botId`、`accountId`、`registrationId`、`deviceId`、`deviceKeyFingerprint`、`bindingId`（确定性域分离 SHA-256）、`transport ("public-wss" | "tailnet-wss")`、`socketUrl`、`tlsSpkiSha256B64`（`public-wss` 为 `null`；`tailnet-wss` 必填）、`nodePublicKey`、`nodeKeyFingerprint`、`definitionRevision`、`grantEpoch`、`leaseId`、`expiresAt`；
-   - `socketUrl` 校验：`public-wss` 仅接受标准公网 DNS `wss://<public-dns>/bot/v1`（拒绝 IP、`.ts.net`、userinfo、query、fragment、非标准路径）；`tailnet-wss`（预留家庭无公网域名节点扩展）沿用 `isTailnetHost` + SPKI pin。
+   - `public-wss` 仅接受标准公网 DNS `wss://<public-dns>/bot/v1`，拒绝 IP、`.ts.net`、userinfo、query、fragment 和非标准路径。`tailnet-wss` 校验托管网络地址和 TLS 公钥指纹。
+   - 已有公网节点可[增加 Tailnet 入口](../gateway/operations.md#bot-可选-tailnet-入口)。Gateway 可在 HTTPS 响应中另带同节点的 `tailnetRoute`，原始 `BotBinding`、签名租约和握手内容都保持不变。手机先拨 Tailnet，只有打开前遇到明确网络故障或拨号超过 1.5 秒才可转公网一次。HTTP 拒绝、证书、身份和协议错误均禁止换路。
 3. **为何 `public-wss` 不强 pin 叶证书 SPKI（运维与安全平衡）**：
    - 公网反代（Caddy / Let's Encrypt）每 60 天自动轮换叶证书及私钥，且 `bot-runtime` 运行在反代后方并不持有反代 TLS 私钥，硬 pin 叶 SPKI 会导致周期性自动断连；
    - `public-wss` 通过**两层叠加防御**保证防劫持与防冒充：① 传输层采用 Android 原生系统 CA + SNI/主机名校验 + 禁止 3xx 重定向；② 应用层完成基于 Gateway 签名 `BotBinding.nodePublicKey` 的 **Ed25519 双向握手**。即便发生 DNS 劫持或异常 CA 签发假证书，攻击者没有节点私钥也无法伪造 `node-proof`。
@@ -601,7 +602,7 @@ M4 全部 6 项核心交付（Android 原生 `PublicWssTransport` 与 `bpe_`/`bp
 
 | 编号 | 决策主题 | 最终拍板结论 |
 | --- | --- | --- |
-| **ADR-1** | 接入域与传输信任链 | 独立节点域名（`wss://<public-dns>/bot/v1`，预留 `tailnet-wss`），保持 Gateway Caddy 拒绝 Bot 业务 WebSocket 升级；`public-wss` 采用系统 CA + SNI + 禁 3xx + Gateway 签名 `BotBinding.nodePublicKey` 双向 Ed25519 握手，不对 ACME 叶证书强 pin SPKI |
+| **ADR-1** | 接入域与传输信任链 | 节点使用独立公网域名，可选同节点的 Tailnet TLS 入口。Gateway 不转发业务 WebSocket。公网校验系统 CA 和主机名、禁止重定向，Tailnet 核验 SPKI。两种入口都使用原有的双向 Ed25519 握手。 |
 | **ADR-2** | 授权粒度与有界退权 SLA | `BotGrant` 为账号级，`BotLease` 绑定登录与设备（停用单台手机仅踢该手机）；退权承诺改为有界 SLA（`poll ≤ 30s` + 在途逐帧检查 + `schedules.prepare` 触发前复核 + Gateway 失联超策略期 fail-closed） |
 | **ADR-3** | Mastra 数据模型与双库真源 | V1 每 `(botId, accountId)` 单一主会话 + 强制 threaded schedule（禁用 threadless），显式 `mastra.startWorkers()`，接受 best-effort 触发语义；`ledger.sqlite` 为安全/幂等/归属真源、`mastra.sqlite` 为引擎存储，按 intent/对账兜底无跨库原子事务 |
 | **ADR-4** | 隔离浏览器安全架构 | 进程内每上下文防 SSRF / 防 DNS 重绑定过滤代理 + `context.route` 协议硬禁 + 下载沙箱配额 + 目录级 Profile 隔离叠加非 root 容器边界；V1 限定公网只读浏览与截图/确认卡片 |
@@ -899,6 +900,10 @@ Bot 只负责理解需求、整理上下文和调度。修改代码、运行测�
 ### 14.4 传输
 
 `direct` 与 `relay` 两种模式共用 `DshSocket` 文本帧接口，部署配置见[节点部署](../../deploy/bot-runtime/README.md#dsh-开发主机调度可选)。`relay` 沿用[电脑控制](mac-computer.md)已验证的回环反向连接方式：Colima `vz` 容器无法直连 Tailnet，因此由宿主机中继进程主动连入容器回环端口，再代为建立带 pin 校验的 TLS 连接。
+
+普通派发的 `preflight_dispatch` 只匹配到一台已授权主机且需要探测在线状态时，在探测握手成功后用同一条短租约连接读取 `workspace/list`，随即关闭连接。这样少申请一次租约、少建一次连接。工作区读取失败只报告 `workspaces_unavailable`，保留探测到的在线状态，当前预检不重试。在线状态仍只缓存 4 秒，工作区每次现读。匹配多台主机时先确定唯一在线目标，再读取工作区。
+
+预检在返回前复核候选主机的授权代次、开关修订、名称、端点与证书公钥固定值。会话分页另开连接，模型目录仍按路由申请配对租约。预检连接不用于审批或写入。[调度回归](../../packages/bot-runtime/test/p3-dispatch.test.mjs) · [直连与中继回环测试](../../packages/bot-runtime/test/dsh-transport.test.mjs)
 
 ### 节点离线队列
 

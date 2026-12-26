@@ -503,7 +503,7 @@ export function parseBotSocketUrl(value, transport) {
     catch {
         return null;
     }
-    if (parsed.protocol !== "wss:")
+    if (parsed.protocol !== "wss:" || parsed.port === "0")
         return null;
     if (parsed.username !== "" || parsed.password !== "")
         return null;

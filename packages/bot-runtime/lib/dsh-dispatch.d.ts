@@ -243,6 +243,7 @@ export declare class BotDshDispatch {
     observeSessionTimeline(session: BotSessionActor, hostId: string, sessionId: string, signal: AbortSignal, allowed?: ReadonlySet<string>): Promise<DshTimelineObservation>;
     private preflight;
     read(session: BotSessionActor, request: DshReadRequest, signal: AbortSignal, allowed?: ReadonlySet<string>, internal?: boolean, dispatchOptions?: boolean, onPreflight?: (event: DshPreflightEvent) => void): Promise<unknown>;
+    private listWorkspaces;
     private workspaces;
     private pending;
     private sessions;

@@ -82,6 +82,7 @@ import {
   BOT_CAP_TURN_STATUS,
   BOT_REASONING_EFFORTS,
   BotError,
+  botAuthEpochsEqual,
   parseBotCliConnectionResponse,
   parseBotCTeamConnectionRequest,
   parseBotCTeamConnectionResponse,
@@ -215,11 +216,14 @@ import {
 } from "../attachments/image-thumbnail-cache.ts";
 import { encodeBase64 } from "../preview/model.ts";
 import type { DeviceCrypto } from "../contracts/crypto.ts";
+import { platformElapsedMs, platformMonotonicNow } from "../contracts/platform-diagnostics.ts";
+import type { DefaultNetworkState } from "../native/default-network.ts";
 import type { PlatformSessionRecord } from "../contracts/platform-session.ts";
-import { platformGenerationMatches } from "../contracts/platform-transport.ts";
+import { platformGenerationMatches, type PlatformTransportGeneration } from "../contracts/platform-transport.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
 import type { PinnedTransport, PublicWssTransport } from "../contracts/transport.ts";
 import {
+  BotNetworkError,
   connectBotSession,
   supportsBotKnowledge,
   supportsBotModelOptions,
@@ -234,6 +238,9 @@ import {
   supportsBotTasksView,
   type BotConnectionHandle,
 } from "../transport/bot-connection.ts";
+import { BOT_RECONNECT_DELAYS_MS, BOT_STABLE_CONNECTION_MS, botCloseReason, botDialError,
+  emitBotConnectionEvent, observeBotDial, type BotConnectionEvent } from "./bot-reconnect.ts";
+export type { BotConnectionEvent } from "./bot-reconnect.ts";
 import { BotTaskDispatch, knownTaskVersion } from "./bot-task-dispatch.ts";
 import {
   BotTaskQueueController,
@@ -693,6 +700,7 @@ export interface BotStoreOptions {
   readonly verify?: BotVerify;
   readonly now?: () => number;
   readonly heartbeatIntervalMs?: number;
+  readonly onConnectionEvent?: (event: BotConnectionEvent) => void;
   readonly onBotRevoked?: (event: { nodeId: string; botId: string; reason: BotAccessRevokedReason }) => void;
   readonly onConfirmClosed?: (event: { nodeId: string; botId: string; confirmId: string }) => void;
   /** Lightweight zero-body real-time signals for foreground banners and unread counters (CET-19). */
@@ -1083,6 +1091,9 @@ export class BotStore {
   private owner: PlatformSessionRecord | null = null;
   private registration: BotCacheRegistration | null | undefined;
   private foreground = false;
+  private network: DefaultNetworkState = "unknown";
+  private retry: { attempt: number; kind: BotNetworkError["kind"]; generation: PlatformTransportGeneration;
+    timer?: ReturnType<typeof setTimeout> } | null = null;
   private sessionGeneration = 0;
 
   private directoryAbort: AbortController | null = null;
@@ -1224,6 +1235,16 @@ export class BotStore {
   }
 
   readonly getSnapshot = (): BotStoreSnapshot => this.snapshot;
+  readonly getTailnetProbe = () => {
+    if (this.groups.getSnapshot().active) return this.groups.getTailnetProbe();
+    return this.connection && this.isCurrentAuthorizedConnection(this.connection) ? this.connection.probeTailnetPath : undefined;
+  };
+
+  readonly subscribeTailnetProbe = (listener: () => void) => {
+    const privateChat = this.subscribe(listener);
+    const group = this.groups.subscribe(listener);
+    return () => { privateChat(); group(); };
+  };
 
   readonly subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
@@ -1568,6 +1589,8 @@ export class BotStore {
   setForeground(foreground: boolean): void {
     if (this.foreground === foreground) return;
     this.foreground = foreground;
+    if (foreground) this.syncSession();
+    this.syncBotRecovery();
     ++this.privateEpoch;
     if (!foreground) this.replyActions.clear(true);
     if (foreground) void this.refreshPrivateRecords();
@@ -1575,17 +1598,12 @@ export class BotStore {
     this.coord.bind(this.snapshot.active, this.connection);
     if (!foreground && this.taskDispatch.state) this.taskDispatch.cancel();
     if (!foreground && (this.snapshot.active?.dshAccess || this.routeRequest)) this.updateActive(a => ({ ...a, dshAccess: null }));
-    if (foreground) this.syncSession();
     this.groups.setForeground(foreground);
     if (foreground) void this.knowledge.onForeground();
     if (foreground) {
       if (this.owner) {
         void this.refreshRoutes();
         void this.refreshDirectory();
-        const active = this.snapshot.active;
-        if (active && (active.connectionState === "offline" || active.connectionState === "error") && this.registration) {
-          void this.reconnectActive();
-        }
       }
     } else {
       this.directoryAbort?.abort();
@@ -1595,6 +1613,67 @@ export class BotStore {
       if (this.snapshot.personal.refreshing) this.setPersonal({ refreshing: false });
       this.schedulePersonalPoll();
     }
+  }
+
+  setNetworkState(state: DefaultNetworkState): void {
+    // Android also reports a change of default network when both links are online.
+    const changed = state !== this.network;
+    this.network = state;
+    this.groups.setNetworkState(state);
+    if (changed || (state === "online" && this.connection)) this.syncBotRecovery(state === "online");
+  }
+
+  private connectionFailed(error: unknown, attempt: number, generation: PlatformTransportGeneration): void {
+    emitBotConnectionEvent(this.options.onConnectionEvent, { kind: "closed", reason: botCloseReason(error) });
+    this.spacesReconnectRun++;
+    if (!(error instanceof BotNetworkError) || !platformGenerationMatches(generation, this.options.account.currentGeneration())) return;
+    this.retry = { attempt, kind: error.kind, generation };
+    this.syncBotRecovery();
+  }
+
+  private syncBotRecovery(networkRestored = false): void {
+    const enabled = this.botLinkEnabled();
+    this.connection?.setHeartbeatEnabled(enabled);
+    if (!enabled) {
+      if (this.retry) {
+        clearTimeout(this.retry.timer);
+        this.retry.timer = undefined;
+      }
+      if (this.retry && this.connectAbort) {
+        this.connectAbort.abort();
+        this.connectAbort = null;
+        this.fallbackToOffline("等待恢复连接", false);
+      }
+      return;
+    }
+    if (this.connection) {
+      if (this.isCurrentAuthorizedConnection(this.connection)) this.connection.probeIfIdle(networkRestored);
+      return;
+    }
+    const retry = this.retry;
+    if (!retry || retry.timer !== undefined || this.connectAbort || !this.registration || !this.owner) return;
+    const wake = networkRestored && retry.kind !== "unavailable";
+    if (wake) retry.attempt = 0;
+    const delayMs = wake ? 0 : BOT_RECONNECT_DELAYS_MS[retry.attempt];
+    if (delayMs === undefined) return;
+    const attempt = retry.attempt + 1;
+    retry.timer = setTimeout(() => {
+      if (this.retry !== retry || !this.foreground || this.network === "offline" || !this.registration) return;
+      this.retry = null;
+      const active = this.snapshot.active;
+      if (active && (active.connectionState === "offline" || active.connectionState === "error")
+        && platformGenerationMatches(retry.generation, this.options.account.currentGeneration())
+        && sameSession(this.owner, this.options.account.getAuthorizedSession())) {
+        const personal = this.findPersonalBot(active.nodeId, active.botId);
+        if (!personal || personal.state === "ready") void this.dialActiveBot(true, attempt, retry.kind);
+      }
+    }, delayMs);
+    retry.timer.unref?.();
+    emitBotConnectionEvent(this.options.onConnectionEvent, { kind: "retry", attempt, delayMs });
+  }
+
+  private botLinkEnabled(): boolean {
+    return this.foreground && this.network !== "offline";
   }
 
   confirmRegistration(registration: BotCacheRegistration | null): void {
@@ -2343,7 +2422,7 @@ export class BotStore {
     }
   }
 
-  private async dialActiveBot(isReconnect: boolean): Promise<void> {
+  private async dialActiveBot(isReconnect: boolean, attempt = 0, retryKind?: BotNetworkError["kind"]): Promise<void> {
     const active = this.snapshot.active;
     const session = this.owner;
     if (!active || !session) return;
@@ -2364,8 +2443,11 @@ export class BotStore {
 
     const gen = this.sessionGeneration;
     this.teardownConnection("redial");
+    const platformGeneration = this.options.account.currentGeneration();
+    const currentGeneration = () => platformGenerationMatches(platformGeneration, this.options.account.currentGeneration());
     const controller = new AbortController();
     this.connectAbort = controller;
+    if (retryKind) this.retry = { attempt: attempt - 1, kind: retryKind, generation: platformGeneration };
     const { nodeId, botId } = active;
 
     this.updateActive(a => {
@@ -2414,103 +2496,97 @@ export class BotStore {
       this.snapshot.active?.nodeId === nodeId &&
       this.snapshot.active?.botId === botId;
 
-    // 1. Ensure trusted time anchor so `verifyBotNodeProof` verifies against verified authority time.
-    const timeRes = await this.options.account.ensureBusinessTime({ signal: controller.signal });
-    if (!isStillTarget()) return;
-    if (!timeRes.ok) {
-      this.fallbackToOffline(timeRes.code ?? timeRes.error, false);
-      return;
-    }
-
-    // 2. Request `BotBinding + BotLease` via POST /api/v1/bot-connect.
-    const connectRes = await this.options.account.connectBot({
-      nodeId,
-      botId,
-      registrationId: registration.registrationId,
-      signal: controller.signal,
-    });
-    if (!isStillTarget()) return;
-    if (!connectRes.ok) {
-      const revoked =
-        connectRes.status === 403 ||
-        connectRes.code === "permission/denied" ||
-        connectRes.code === "device/not-approved";
-      if (revoked) {
-        this.bumpAllTaskEpochs();
-        this.options.taskCache?.retireBot(nodeId, botId);
-        this.cachedTaskScope = null;
-        this.groups.retireAnchor(nodeId, botId);
-        this.threadStates.clear();
-        this.updateActive(a => ({
-          ...a,
-          connectionState: "revoked",
-          offlineReadOnly: false,
-          activeThreadId: null,
-          threads: [],
-          threadsLoading: false,
-          threadsError: null,
-          undoneMemoryEventIds: [],
-          messages: [],
-          streaming: null,
-          inFlightRequest: null,
-          turnRecovery: null,
-          pendingConfirmations: [],
-          tasks: createEmptyBotTasksState({ degradedReason: "revoked" }),
-          computer: null,
-          computerStateMode: null,
-          computerStateReason: null,
-          computerProfile: null,
-          computerTurnRecords: [],
-          revokedReason: "grant_revoked",
-          lastError: connectRes.code === "device/not-approved" ? "手机登记已失效" : "该 Bot 授权已被撤销",
-        }));
-      } else {
-        this.fallbackToOffline(connectRes.code ?? connectRes.error, false);
-      }
-      return;
-    }
-
-    const { binding, lease } = connectRes.value;
-    const platformGeneration = this.options.account.currentGeneration();
-
-    // 3. Establish `/bot/v1` connection with full 4-step mutual Ed25519 handshake.
+    let connected: BotConnectionHandle | undefined;
+    const diagnostics = observeBotDial(this.options.onConnectionEvent,
+      () => this.connection === connected && isStillTarget() && currentGeneration());
     try {
+      if (this.network === "offline") throw new BotNetworkError("network", "手机网络不可用，等待恢复连接");
+      const timeRes = await this.options.account.ensureBusinessTime({ signal: controller.signal });
+      if (!isStillTarget()) return;
+      if (!currentGeneration()) throw new BotError("authority/unavailable", "连接已更新");
+      if (!timeRes.ok) throw botDialError(timeRes, "time");
+
+      // Each attempt obtains a fresh binding and lease. No application writes are retried.
+      const connectRes = await this.options.account.connectBot({ nodeId, botId,
+        registrationId: registration.registrationId, signal: controller.signal });
+      if (!isStillTarget()) return;
+      if (!currentGeneration()) throw new BotError("authority/unavailable", "连接已更新");
+      if (!connectRes.ok) throw botDialError(connectRes, "lease");
+      const { binding, lease, tailnetRoute } = connectRes.value;
+      if (lease.payload.loginSessionId !== session.loginSessionId || lease.payload.authEpoch.registration !== registration.epoch
+        || binding.registrationId !== registration.registrationId || binding.deviceId !== session.deviceId
+        || binding.nodeId !== nodeId || binding.botId !== botId || binding.accountId !== session.accountId) {
+        throw new BotError("authority/unavailable", "手机登记或连接已更新");
+      }
+      let publicSocket = false;
+      let connectedAt = 0;
+      let earlyClose: BotError | undefined;
       const conn = await connectBotSession({
         binding,
         lease,
+        tailnetRoute,
+        ...diagnostics.hooks,
+        onRoute: (route, fallback) => {
+          publicSocket = route === "public-wss";
+          diagnostics.hooks.onRoute?.(route, fallback);
+        },
         publicTransport: this.options.publicTransport,
         pinnedTransport: this.options.pinnedTransport,
         crypto: this.options.crypto,
         generation: platformGeneration,
-        isCurrent: isStillTarget,
+        // The public transport fences an open socket in native code. Pinned sockets share the bridge
+        // transport and need to retain this platform-generation fence after the Bot handshake.
+        isCurrent: () => isStillTarget() && ((!!connected && publicSocket) || currentGeneration()),
         time: () => this.options.account.sampleTrustedTime(),
         sha256Hex: this.sha256Hex,
         verify: this.options.verify,
         signal: controller.signal,
         heartbeatIntervalMs: this.options.heartbeatIntervalMs,
         onPush: frame => {
-          if (isStillTarget() && platformGenerationMatches(platformGeneration, this.options.account.currentGeneration())) {
+          if (isStillTarget() && currentGeneration()) {
             this.handlePushFrame(nodeId, botId, gen, frame);
           }
         },
-        onRevoked: frame => this.handleRevoked(nodeId, botId, gen, frame.reason),
-        onClosed: info => this.handleSocketClosed(nodeId, botId, gen, conn, info),
+        onRevoked: frame => {
+          if (isStillTarget() && currentGeneration()) this.handleRevoked(nodeId, botId, gen, frame.reason);
+        },
+        onClosed: info => {
+          if (!connected) earlyClose = info.error;
+          else this.handleSocketClosed(nodeId, botId, gen, connected, info, platformElapsedMs(connectedAt) >= BOT_STABLE_CONNECTION_MS ? 0 : attempt);
+        },
       });
 
       if (!isStillTarget()) {
         conn.close(1000, "superseded");
         return;
       }
+      if (!currentGeneration() || !conn.isOpen()) {
+        conn.close(1000, "stale-generation");
+        throw earlyClose ?? new BotError("authority/unavailable", "连接已更新");
+      }
 
       this.connection = conn;
+      connected = conn;
+      this.retry = null;
+      connectedAt = platformMonotonicNow();
       this.connectionSerials.set(conn, ++this.connectionSerial);
       this.connectAbort = null;
+      conn.setHeartbeatEnabled(this.botLinkEnabled());
       const ctx = conn.context;
       if (isBotCoordTopicId(ctx.threadId) || isBotCoordTopicId(ctx.activeTurn?.threadId)) {
         conn.close(1008, "invalid chat thread");
         return;
       }
-      if (active.context && active.context.authEpoch.botGrant !== ctx.authEpoch.botGrant) this.resetTurnProgress();
+      diagnostics.connected();
+      const changedScope = !!active.context && !botAuthEpochsEqual(active.context.authEpoch, ctx.authEpoch);
+      if (changedScope) {
+        // The persisted chat key includes the grant but not account/node policy generations.
+        this.options.cache.retireBot(nodeId, botId, false);
+        this.options.taskCache?.retireBot(nodeId, botId);
+        this.resetTurnProgress();
+        this.threadStates.clear();
+        this.sentAttachmentThumbnails.clear();
+      }
       if (ctx.activeTurn) {
         const { threadId, turnId, lastSeq } = ctx.activeTurn;
         this.trackTurn(threadId, turnId);
@@ -2523,17 +2599,17 @@ export class BotStore {
 
       this.bumpAllTaskEpochs();
       this.updateActive(a => {
-        const dropPreview = a.offlineSavedAt !== null
-          && !this.options.cache.getActiveHistory(nodeId, botId, ctx.authEpoch.botGrant);
+        const dropPreview = changedScope || (!a.context && a.offlineSavedAt !== null
+          && !this.options.cache.getActiveHistory(nodeId, botId, ctx.authEpoch.botGrant));
         const computerCtx =
           ctx.negotiatedCaps.includes(BOT_CAP_COMPUTER) && ctx.computer?.enabled === true
             ? ctx.computer
             : null;
         const supportsThreads = ctx.negotiatedCaps.includes(BOT_CAP_THREADS);
         const preferredThreadId =
-          supportsThreads && a.activeThreadId
+          supportsThreads && a.activeThreadId && !dropPreview
             ? a.activeThreadId
-            : (ctx.threadsSummary?.activeThreadId ?? ctx.threadId);
+            : supportsThreads ? (ctx.threadsSummary?.activeThreadId ?? ctx.threadId) : ctx.threadId;
         const resolvedThreadId = isBotCoordTopicId(preferredThreadId) ? ctx.threadId : preferredThreadId;
         const baseSupported = supportsBotTasks(ctx);
         const tasksSupported = supportsBotTasksView(ctx);
@@ -2601,8 +2677,12 @@ export class BotStore {
           offlineSavedAt: null,
           context: ctx,
           activeThreadId: resolvedThreadId,
-          ...(supportsThreads ? {} : { threads: [], threadsLoading: false, threadsError: null }),
-          ...(dropPreview && { messages: [], hasMoreHistory: false }),
+          ...(supportsThreads && !dropPreview ? {} : { threads: [], threadsLoading: false, threadsError: null }),
+          ...(dropPreview || (a.activeThreadId && a.activeThreadId !== resolvedThreadId) ? {
+            messages: [], hasMoreHistory: false, historyCursor: null, historyLoaded: false,
+            streaming: null, inFlightRequest: null, turnRecovery: null, completedTurnId: null, deliverables: [], computerTurnRecords: [],
+            undoneMemoryEventIds: [], schedules: [], schedulesLoading: false, schedulesError: null,
+          } : {}),
           selectedModel: ctx.selectedModel,
           modelCatalog: [...ctx.modelCatalog],
           ...contextReasoning(ctx),
@@ -2649,37 +2729,14 @@ export class BotStore {
       // 4. Hydrate history & subscribe to active turn (with `afterSeq` on reconnect!).
       await this.hydrateAfterConnect(conn, dirEntry, isStillTarget);
     } catch (error) {
-      if (!isStillTarget()) return;
+      if (!isStillTarget() || (connected && this.connection !== connected)) return;
+      if (connected) this.teardownConnection("setup-failed");
+      this.connectAbort = null;
+      this.retry = null;
       const code = error instanceof BotError ? error.code : "transport/internal";
       if (code === "permission/denied") {
-        this.bumpAllTaskEpochs();
-        this.options.taskCache?.retireBot(nodeId, botId);
-        this.cachedTaskScope = null;
-        this.groups.retireAnchor(nodeId, botId);
-        this.threadStates.clear();
-        this.updateActive(a => ({
-          ...a,
-          connectionState: "revoked",
-          offlineReadOnly: false,
-          activeThreadId: null,
-          threads: [],
-          threadsLoading: false,
-          threadsError: null,
-          undoneMemoryEventIds: [],
-          messages: [],
-          streaming: null,
-          inFlightRequest: null,
-          turnRecovery: null,
-          pendingConfirmations: [],
-          tasks: createEmptyBotTasksState({ degradedReason: "revoked" }),
-          computer: null,
-          computerStateMode: null,
-          computerStateReason: null,
-          computerProfile: null,
-          computerTurnRecords: [],
-          revokedReason: "grant_revoked",
-          lastError: "该 Bot 授权已被撤销",
-        }));
+        this.handleRevoked(nodeId, botId, gen, error instanceof Error && error.message === "device/not-approved"
+          ? "registration_revoked" : "grant_revoked");
       } else {
         const message =
           code === "auth/node-key-mismatch"
@@ -2688,6 +2745,7 @@ export class BotStore {
               ? error.message
               : "连接 Bot 失败";
         this.fallbackToOffline(message, code === "auth/node-key-mismatch");
+        if (isStillTarget()) this.connectionFailed(error, attempt, platformGeneration);
       }
     }
   }
@@ -2712,7 +2770,8 @@ export class BotStore {
     const clear = this.threadClears.get(targetThreadId);
     try {
       const historyRaw = (await conn.rpc("bot/history", { threadId: targetThreadId, limit: 40, ...historyOrder(ctx) })) as BotHistoryPage;
-      if (!isStillTarget() || this.connection !== conn || clear !== this.threadClears.get(targetThreadId)) return;
+      if (!isStillTarget() || !this.isCurrentAuthorizedConnection(conn) || clear !== this.threadClears.get(targetThreadId)) return;
+      if (historyRaw?.threadId !== targetThreadId) throw new BotError("protocol/bad-frame", "话题历史不匹配");
       this.updateActive(a => {
         if ((a.activeThreadId ?? ctx.threadId) !== targetThreadId) return a;
         return { ...a, ...applyLatestHistory(a, historyRaw, Boolean(historyOrder(ctx))) };
@@ -2723,13 +2782,14 @@ export class BotStore {
       }
     } catch (error) {
       if (clear !== this.threadClears.get(targetThreadId)) return;
-      if (isStillTarget() && this.connection === conn && error instanceof BotError && error.code === "permission/denied") {
+      if (isStillTarget() && this.isCurrentAuthorizedConnection(conn) && error instanceof BotError && error.code === "permission/denied") {
         this.handleThreadHistoryDenied(conn, targetThreadId);
+        return;
       }
       /* Other history failures still allow subscribe/retry. */
     }
 
-    if (!isStillTarget() || this.connection !== conn) return;
+    if (!isStillTarget() || !this.isCurrentAuthorizedConnection(conn)) return;
 
     // Resume in-progress turn or catch up missed events after reconnect (`afterSeq`).
     const turnIdToSub = this.trackedByThread.get(ctx.activeTurn?.threadId ?? this.currentThreadId(conn))
@@ -2841,7 +2901,8 @@ export class BotStore {
       if (sub.gap || !sub.active) {
         // Reload history snapshot to ensure zero missing turns if buffer wrapped or turn completed while offline.
         const refreshed = (await conn.rpc("bot/history", { threadId: targetThreadId, limit: 40, ...historyOrder(ctx) })) as BotHistoryPage;
-        if (!isStillTarget() || this.turnReplay !== replay || !this.isCurrentAuthorizedConnection(conn) || clear !== this.threadClears.get(targetThreadId)) return;
+        if (!isStillTarget() || this.turnReplay !== replay || !this.isCurrentAuthorizedConnection(conn)
+          || clear !== this.threadClears.get(targetThreadId) || refreshed?.threadId !== targetThreadId) return;
         this.updateActive(a => {
           if ((a.activeThreadId ?? ctx.threadId) !== targetThreadId || (a.streaming && a.streaming.turnId !== turnIdToSub)) return a;
           return {
@@ -2855,11 +2916,12 @@ export class BotStore {
           this.persistActiveHistory(active.messages, active.hasMoreHistory, dirEntry);
         }
       }
-    } catch {
+    } catch (error) {
       /* Subscribe failure is non-fatal; history is already synced. */
       replay.throughSeq ??= Number.POSITIVE_INFINITY;
       replay.pendingBodySeqs.length = 0;
       if (isStillTarget() && this.turnReplay === replay && this.isCurrentAuthorizedConnection(conn)) {
+        if (error instanceof BotError && error.code === "permission/denied") return this.handleThreadHistoryDenied(conn, targetThreadId);
         this.applyReplayApprovals(replay, before);
       }
     }
@@ -2899,6 +2961,7 @@ export class BotStore {
     gen: number,
     conn: BotConnectionHandle,
     info: { code: number; reason: string; revoked?: unknown; error?: BotError },
+    attempt: number,
   ): void {
     if (this.connection !== conn) return;
     this.connection = null;
@@ -2919,6 +2982,7 @@ export class BotStore {
 
     this.bumpAllTaskEpochs();
     this.stopComputerStreamsBestEffort();
+    this.connectionFailed(info.error, attempt, conn.generation);
     this.updateActive(a => {
       const dirEntry = this.snapshot.bots.find(b => b.nodeId === nodeId && b.bot.botId === botId);
       const cachedEntry = this.snapshot.cachedBots.find(b => b.nodeId === nodeId && b.botId === botId);
@@ -2933,6 +2997,10 @@ export class BotStore {
         connectionState: "offline",
         offlineReadOnly: a.messages.length > 0 || nextTasks.items.length > 0,
         offlineSavedAt: a.offlineSavedAt ?? hydratedTasks?.syncedAt ?? nextTasks.syncedAt ?? null,
+        loadingHistory: false,
+        pendingConfirmations: [],
+        dshAccess: null,
+        connectorRequest: null,
         loadingModelOptions: false,
         modelOptionsError: null,
         savingModel: false,
@@ -2951,6 +3019,8 @@ export class BotStore {
 
   private handleRevoked(nodeId: string, botId: string, gen: number, reason: BotAccessRevokedReason): void {
     if (gen !== this.sessionGeneration) return;
+    emitBotConnectionEvent(this.options.onConnectionEvent, { kind: "closed", reason: "auth" });
+    this.spacesReconnectRun++;
     this.bumpAllTaskEpochs();
     this.stopComputerStreamsBestEffort();
     this.options.cache.retireBot(nodeId, botId, false);
@@ -4511,6 +4581,7 @@ export class BotStore {
     const active = this.snapshot.active;
     if (!active || this.connection !== conn) return;
     this.threadStates.delete(threadId);
+    this.trackedByThread.delete(threadId);
     this.options.cache.retireThreads(active.nodeId, active.botId, [threadId]);
     if (threadId === (active.activeThreadId ?? conn.context.threadId)) {
       this.dropPrivateRecords();
@@ -4528,6 +4599,7 @@ export class BotStore {
         historyLoaded: true,
         loadingHistory: false,
         streaming: a.streaming?.threadId === threadId ? null : a.streaming,
+        pendingConfirmations: a.pendingConfirmations.filter(entry => !this.isApprovalInThread(entry.confirmation.turnId, threadId)),
         inFlightRequest: a.inFlightRequest?.threadId === threadId ? null : a.inFlightRequest,
         turnRecovery: a.turnRecovery?.request.threadId === threadId ? null : a.turnRecovery,
         deliverables: [],
@@ -8637,6 +8709,8 @@ export class BotStore {
   }
 
   private teardownConnection(reason: string): void {
+    clearTimeout(this.retry?.timer);
+    this.retry = null;
     this.bumpAllTaskEpochs();
     this.stopComputerStreamsBestEffort();
     this.connectAbort?.abort();

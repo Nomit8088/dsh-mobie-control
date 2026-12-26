@@ -5,7 +5,7 @@
  * (docs/shared/protocol.md §5–§6).
  */
 import type { SessionAttachmentControllerLike } from "./session-attachment.ts";
-import { type ArchivedFilter, type OutboundFrame, type RawSessionEvent, type ResFrame, type SessionRecord, type SessionSnapshot, type SessionSummary, type SessionListPageArgs, type SessionListPageValue, type QueueItemAction } from "@dsh-mobile/protocol";
+import { type ArchivedFilter, type MethodArgsMap, type MethodValueMap, type OutboundFrame, type RawSessionEvent, type ResFrame, type SessionRecord, type SessionSummary, type SessionListPageArgs, type SessionListPageValue, type QueueItemAction } from "@dsh-mobile/protocol";
 import { RAW_LIST_TTL_MS, MAX_RAW_LIST_CACHE_ROWS, LIST_SNAPSHOT_TTL_MS, MAX_LIST_SNAPSHOTS, UNGROUPED_CONTAINER_KEY, mapUpstreamError, mapCreateError, hostCreationErrorSessionId, mapSessionSummary, containerKeyFor, effectiveContainerOrder, reorderContainer, projectSessionOrder, type ManualOrderStore, type SearchPage } from "./sessions-organization.ts";
 import { truncateEventLeaves, promptHashMaterial, fitSnapshotToBudget, fitPageToBudget, type DsPromptContentPart } from "./sessions-budget.ts";
 export { RAW_LIST_TTL_MS, MAX_RAW_LIST_CACHE_ROWS, LIST_SNAPSHOT_TTL_MS, MAX_LIST_SNAPSHOTS, UNGROUPED_CONTAINER_KEY, mapUpstreamError, mapCreateError, hostCreationErrorSessionId, mapSessionSummary, containerKeyFor, effectiveContainerOrder, reorderContainer, projectSessionOrder, truncateEventLeaves, promptHashMaterial, fitSnapshotToBudget, fitPageToBudget, type ManualOrderStore, type DsPromptContentPart, };
@@ -352,15 +352,8 @@ export declare class SessionService {
     }>;
     resolveAgent(sessionId: string): Promise<unknown>;
     /** Open a follow stream; resolves with the opening snapshot and then pumps frames. */
-    subscribe(conn: MobileSink, args: {
-        sessionId: string;
-        assistantStream?: boolean;
-        maxMessages?: number;
-        turnWindow?: unknown;
-    }, authorize?: () => void): Promise<{
-        subId: string;
-        snapshot: SessionSnapshot;
-    }>;
+    subscribe(conn: MobileSink, args: MethodArgsMap["session/subscribe"], authorize?: () => void): Promise<MethodValueMap["session/subscribe"]>;
+    private subscriptionValue;
     private canPublish;
     private pump;
     private sendSubEnd;

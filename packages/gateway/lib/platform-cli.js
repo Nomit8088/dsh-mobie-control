@@ -130,6 +130,7 @@ export async function runPlatformCommand(cmd, values) {
         const appReleaseKey = appReleaseKeyFile === undefined ? undefined : readFileSync(appReleaseKeyFile, 'utf8').trim();
         const live = await startPlatform({ ...options, overlayCloud: overlayCloudFromEnv(), pushProvider: pushProviderFromEnv(),
             webhookPush: { enabled: webhookPushEnabledFromEnv() }, skillLibrary: skillLibraryEnabledFromEnv(),
+            botTailnetRoutes: process.env.CETUS_BOT_TAILNET_ROUTES,
             signingKey: readFileSync(resolve(keyFile)), port, timeouts,
             distribution: { root: resolve(dataDir, 'release-catalog'), updatePublicKey: values['update-public-key'], https, apkSignature,
                 apkUploadKey, appReleaseKey } });

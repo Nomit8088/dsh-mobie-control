@@ -62,7 +62,11 @@ export interface PinnedSocketHandlers {
   }) => void;
 }
 
+import type { TailnetProbe } from "./tailnet.ts";
+
 export interface PinnedSocket {
+  /** Bound to this socket. Only an authorized connection may expose it to diagnostics. */
+  readonly probeTailnetPath?: TailnetProbe;
   /** Trusted protocol runtime binds control authority to this exact native socket. */
   bindControlIdentity?(identity: { connectionId: string; sourceId: string }): Promise<void>;
   send(text: string): void;

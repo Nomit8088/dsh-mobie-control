@@ -172,6 +172,18 @@ internal object PublicWssPolicy {
 
   fun isRedirect(status: Int): Boolean = status in 300..399
 
+  /** Only an unambiguous network failure can wake a Bot reconnect on a network change. */
+  fun failureCode(error: Throwable, status: Int?): String = when {
+    error is javax.net.ssl.SSLException || error is java.security.cert.CertificateException -> "ERR_BOT_TLS"
+    status != null && isRedirect(status) -> PublicWssException.REDIRECT
+    status == 404 -> "ERR_BOT_ENDPOINT_NOT_FOUND"
+    status == 503 -> "ERR_BOT_UNAVAILABLE"
+    status != null || error is java.net.ProtocolException -> "ERR_BOT_UPGRADE_REJECTED"
+    error is java.net.SocketException || error is java.net.SocketTimeoutException ||
+      error is java.net.UnknownHostException || error is java.io.EOFException -> "ERR_BOT_NETWORK"
+    else -> PublicWssException.NETWORK
+  }
+
   fun safeCloseReason(reason: String): String {
     val bytes = reason.toByteArray(Charsets.UTF_8)
     if (bytes.size <= MAX_CLOSE_REASON_BYTES) return reason

@@ -177,8 +177,10 @@ export function AppNavigator() {
   const draftText = recoveryDraftText(recovering, cachedHostScope?.registrationEpoch, offlineDraft);
   // Do not unmount the offline composer while the user is still editing this exact session.
   const readyWithDraft = matchesSelection && businessState?.history !== null && draftText.length > 0;
-  const liveChat = selected !== null && (!matchesSelection || businessState?.history !== null) && !readyWithDraft;
+  const liveChat = selected !== null && (!matchesSelection || businessState?.history !== null || (!!businessState?.previewChat && !draftText)) && !readyWithDraft;
   const cachedChat = recovering && !liveChat ? recovering : null;
+  const reader = liveChat && active && selected ? recent?.readerFor(active.hostId, selected, active.bindingId)
+    : cachedChat ? recent?.readerFor(cachedChat.hostId, cachedChat.sessionId, cachedChat.bindingId) : undefined;
   const cachedRow = cachedHost?.sessionList?.find(row => row.sessionId === cachedChat?.sessionId)
     ?? cachedHost?.sessions.find(row => row.sessionId === cachedChat?.sessionId);
   const cachedWorkspace = cachedHost?.workspaces?.find(row => row.workspaceId === cachedRow?.workspaceId)?.title;
@@ -242,7 +244,7 @@ export function AppNavigator() {
   };
   const recoveryFailed = (matchesSelection && businessState?.historyStatus === "failed")
     || (failedRecovery?.target === cachedChat && failedRecovery.generation === active?.connectionGeneration && failedRecovery.retry === retryRecovery);
-  const cachedChatStatus = readyWithDraft ? "draft" : recoveryFailed ? "failed" : connectionStatus;
+  const cachedChatStatus = readyWithDraft ? "draft" : recoveryFailed ? "failed" : cachedChat && active?.hostId === cachedChat.hostId ? "syncing" : connectionStatus;
 
   useEffect(() => {
     const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
@@ -1076,9 +1078,9 @@ export function AppNavigator() {
         onChangeTarget={setNewSession} onBusyChange={busy => { draftBusy.current = busy; }} onClose={() => setNewSession(null)} />}
     {route.name === "home" && liveChat && business && businessState?.active && selected !== null &&
       <PlatformChatScreen key={`${JSON.stringify(businessState.active)}:${selected}`} business={business} state={businessState}
-        sessionId={selected} computerTitle={computerTitle} onBack={closeChat} />}
+        reader={reader} sessionId={selected} computerTitle={computerTitle} onBack={closeChat} />}
     {cachedChat && <PlatformCachedChatScreen key={`${cachedChat.bindingId}:${cachedChat.sessionId}`}
-      draftText={draftText} setDraftText={text => {
+      reader={reader} draftText={draftText} setDraftText={text => {
         if (recoveryRef.current === cachedChat) setOfflineDraft(text ? { target: cachedChat, epoch: cachedHostScope?.registrationEpoch, text } : null);
       }}
       sessionId={cachedChat.sessionId} scope={cachedHostScope?.scope ?? null} registrationEpoch={cachedHostScope?.registrationEpoch}

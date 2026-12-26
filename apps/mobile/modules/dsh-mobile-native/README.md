@@ -8,8 +8,15 @@
 
 - `platformRequest` 使用系统网络、系统 CA 和主机名验证，禁止重定向；平台 origin、凭据用途和 boot/连接/任务代次按 [公网平台契约](../../../../docs/shared/platform.md)校验。取消或代次变化时中止旧请求，在响应返回前复核绑定。
 - `tailnetStartWithAuthKey` 接收平台代发的一次性凭据，启动 App 内用户态节点。节点状态使用应用私有目录。同进程传输按节点代次隔离，停止连接保留已登记节点数据，按已确认的撤销流程清理本机节点状态。
-- `openSocket`、`sendSocket`、`closeSocket` 按 `socketId` 管理固定 SPKI 的 WSS，`onSocketEvent` 报 `open`、`text`、`error`、`close`。只接收文本帧，关闭或队列失败向调用方报错。证书 SPKI 不符时在 TLS 层中止，业务数据不发出；宿主钥另由 App 握手验证。
-- `request` 和 APK 下载采用各自配置的 HTTPS 与 SPKI。下载源和平台控制面分别配置。业务与 APK pin 作为对应连接的 TLS 信任依据，不接受明文或失败后的降级路径。见[信任模型](../../../../docs/shared/security.md)。
+- `openSocket`、`sendSocket`、`closeSocket` 按 `socketId` 管理固定 SPKI 的 WSS，覆盖工作台 `/mobile/v3` 与托管网络 Bot `/bot/v1`。`onSocketEvent` 报 `open`、`text`、`error`、`close`。只接收文本帧，关闭或队列失败向调用方报错。证书 SPKI 不符时在 TLS 层中止，业务数据不发出。业务身份另由 App 握手验证。
+- `publicWssOpen` 通过系统 CA 和主机名校验连接公网 Bot 或平台事件流。它使用单独的 socket 集合，不能探测 Tailnet 对端。[Bot 选路](../../src/transport/bot-route.ts)仅在平台提供可选托管网络地址、WSS 尚未打开且超时或明确网络故障时回到原公网地址。证书、HTTP 升级、协议或授权失败均不切换地址。
+- `request` 使用固定 SPKI 的业务 HTTPS。APK 清单和下载沿用配置的 Gateway 和平台 HTTPS 信任策略，另校验签名清单、文件长度和 SHA-256。见[信任模型](../../../../docs/shared/security.md)。
+
+### 当前对端路径与切网
+
+`tailnetProbePath(socketId)` 只接受已打开且仍属于当前节点的固定 SPKI 工作台或 Bot 连接。原生层从 socket 取目标，调用 [Go 路径探测](../cetus-tailnet-go/README.md#peer-path-measurement)，在网络工作线程等待结果并再次核对连接。JS 只接收 `path` 和毫秒往返时延 `latencyMs`。无法确认时原生返回 `null`，旧模块没有该方法时同样按未知处理。在线状态或选中 Tailnet 都不能证明已经直连。
+
+前台业务会话通过授权后异步探测一次。`onDefaultNetworkChanged` 在默认网络更换时也会通知，即使更换前后均在线。事件不带网络标识，JS 通过 `getDefaultNetworkStatus()` 重读状态。[托管网络协调器](../../src/agent/platform-overlay.ts)在最后一次通知后至少等待 750 毫秒，并遵守每个对端五秒一次的限制。切网、离开前台、连接关闭或授权变化后会丢弃旧测量结果。诊断页可手动重测，显示的是发现包的回复路径与往返时延。
 
 ## 设备身份与平台存储
 
@@ -46,6 +53,7 @@
 
 ## 验证入口
 
-- 在生成的 Android 工程执行 `:dsh-mobile-native:testDebugUnitTest` 运行 Tailnet TLS 回归。测试使用 JDK `keytool` 生成临时证书，在本机回环验证 OkHttp HTTPS/WSS 的固定 SPKI、SOCKS 认证及取消行为。Windows 离线入口 [test-tailnet-tls.ps1](scripts/test-tailnet-tls.ps1) 使用缓存的依赖运行同一套用例。
+- 更新 Go 接口后，先从仓库根目录运行 `pwsh -File tools/android-env/build-tailnet.ps1` 重新生成 AAR，再编译原生模块。
+- 在生成的 Android 工程执行 `:dsh-mobile-native:testDebugUnitTest` 运行 Tailnet TLS 回归。测试使用 JDK `keytool` 生成临时证书，在本机回环验证 OkHttp HTTPS/WSS 的固定 SPKI、SOCKS 认证、工作台与 Bot 探测目标隔离及取消行为。Windows 离线入口 [test-tailnet-tls.ps1](scripts/test-tailnet-tls.ps1) 使用缓存的依赖运行同一套用例。默认网络更换通知由 [test-control.ps1](scripts/test-control.ps1) 覆盖。
 - [平台 HTTPS、存储及入网回归](scripts/test-platform.ps1)、[平台通知作用域](scripts/test-platform-notification.ps1)、[手机控制与通知](scripts/test-control.ps1)、[语音权限与会话](scripts/test-speech.ps1)和 [APK 更新](scripts/test-updater.ps1)分别运行独立 JVM 回归。
 - 在生成的 Android 工程执行 `:dsh-mobile-native:compileDebugKotlin :app:processDebugMainManifest`。设备验收覆盖公网 CA/SNI、内嵌节点、锁屏/切网、错误 pin、录音、无障碍及系统安装器。

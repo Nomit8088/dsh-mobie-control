@@ -15,6 +15,11 @@ const RPC_MS = 8_000;
 const PROBE_CONCURRENCY = 12;
 const PROBE_CACHE_MS = 4_000;
 const WRITE_METHODS = new Set(["session/create", "session/send", "session/stop", "personal/control", "dispatch/open", "dispatch/send"]);
+function sameHost(expected, current) {
+    return !!current && current.hostId === expected.hostId && current.grantEpoch === expected.grantEpoch
+        && current.tailnetEndpoint === expected.tailnetEndpoint && current.tlsSpkiSha256B64 === expected.tlsSpkiSha256B64
+        && current.displayName === expected.displayName && current.displayAlias === expected.displayAlias;
+}
 function probeFailureKind(error) {
     const code = error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : undefined;
     if (code === "dsh/target-changed" || code === "permission/denied" || code === "authority/unavailable")
@@ -405,9 +410,11 @@ export class BotDshDispatch {
         const { enabled, revision } = this.settings(session);
         return { botEnabled: enabled, hosts: enabled ? await this.listHosts(session, signal, revision) : [] };
     }
-    async listHosts(session, signal, revision, allowed) {
+    async listHosts(session, signal, revision, allowed, preflight) {
         const hosts = this.hosts(session).filter(h => !allowed || allowed.has(h.hostId));
-        const deadline = AbortSignal.any([signal, AbortSignal.timeout(PROBE_MS)]);
+        const single = hosts.length === 1 ? preflight : undefined;
+        // A single dial already has SETUP_MS. Keep the workspace RPC's own timeout after admission.
+        const deadline = single ? signal : AbortSignal.any([signal, AbortSignal.timeout(PROBE_MS)]);
         const online = new Map();
         let next = 0;
         const worker = async () => {
@@ -419,19 +426,25 @@ export class BotDshDispatch {
                     online.set(host.hostId, cached.online);
                     continue;
                 }
-                const ready = await this.withHost(session, host, revision, deadline, async () => true, false, allowed).catch(error => {
+                const remember = (ready) => {
+                    online.set(host.hostId, ready);
+                    if (this.#probes.size > 512)
+                        this.#probes.clear();
+                    this.#probes.set(key, { expires: Date.now() + PROBE_CACHE_MS, online: ready });
+                };
+                await this.withHost(session, host, revision, deadline, async (client) => {
+                    remember(true);
+                    if (single && this.options.canDispatch?.() !== false)
+                        await single.onReady(client);
+                }, false, single?.allowed ?? allowed).catch(error => {
                     // Keep host reachability fail-closed while exposing only a bounded,
                     // non-secret diagnostic for operators. Never log leases, URLs, pins,
                     // request payloads, or peer-provided content from this path.
                     console.warn(JSON.stringify({ component: "bot-dsh-host-probe", hostId: host.hostId,
                         accountId: session.accountId, botId: session.botId, outcome: "offline", kind: probeFailureKind(error),
                         ...(probeFailureStatus(error) === undefined ? {} : { status: probeFailureStatus(error) }) }));
-                    return false;
+                    remember(false);
                 });
-                online.set(host.hostId, ready);
-                if (this.#probes.size > 512)
-                    this.#probes.clear();
-                this.#probes.set(key, { expires: Date.now() + PROBE_CACHE_MS, online: ready });
             }
         };
         await Promise.all(Array.from({ length: Math.min(hosts.length, PROBE_CONCURRENCY) }, worker));
@@ -539,9 +552,7 @@ export class BotDshDispatch {
             if (allowed && !allowed.has(host.hostId))
                 throw new BotError("permission/denied");
             const current = this.target(session, host.hostId, revision, queue);
-            if (current.grantEpoch !== host.grantEpoch || current.tailnetEndpoint !== host.tailnetEndpoint
-                || current.displayName !== host.displayName || current.displayAlias !== host.displayAlias
-                || current.tlsSpkiSha256B64 !== host.tlsSpkiSha256B64)
+            if (!sameHost(host, current))
                 throw new BotError("dsh/target-changed");
         };
         authorize();
@@ -778,9 +789,7 @@ export class BotDshDispatch {
             if (this.options.canDispatch?.() === false)
                 throw new BotError("turn/busy");
             const current = this.target(session, host.hostId, rev, queue);
-            if (current.grantEpoch !== host.grantEpoch || current.tailnetEndpoint !== host.tailnetEndpoint
-                || current.displayName !== host.displayName || current.displayAlias !== host.displayAlias
-                || current.tlsSpkiSha256B64 !== host.tlsSpkiSha256B64)
+            if (!sameHost(host, current))
                 throw new BotError("dsh/target-changed");
         };
         authorize();
@@ -1157,11 +1166,27 @@ export class BotDshDispatch {
             && (!request.hostId || h.hostId === request.hostId));
         if (request.hostId && !candidates.length)
             throw new BotError("permission/denied");
-        const epochs = new Map(candidates.filter(h => matches(request.hostQuery, h.displayName, h.displayAlias))
-            .map(h => [h.hostId, h.grantEpoch]));
+        const matched = candidates.filter(h => matches(request.hostQuery, h.displayName, h.displayAlias)).map(h => ({ ...h }));
+        const check = () => {
+            signal.throwIfAborted();
+            // Check the original candidates, including any that disappeared while the probe was reading.
+            const current = new Map(this.hosts(session).map(h => [h.hostId, h]));
+            const settings = this.settings(session);
+            if (!settings.enabled || settings.revision !== revision || matched.some(h => (allowed && !allowed.has(h.hostId)) || !sameHost(h, current.get(h.hostId))))
+                throw new BotError("dsh/target-changed");
+        };
         const hostsStart = performance.now();
-        const hosts = await this.listHosts(session, signal, revision, new Set(epochs.keys()));
-        const hostsMs = performance.now() - hostsStart;
+        let probeRead;
+        const hosts = await this.listHosts(session, signal, revision, new Set(matched.map(h => h.hostId)), {
+            allowed,
+            onReady: async (client) => {
+                const start = performance.now();
+                const listed = await this.listWorkspaces(client).catch(() => undefined);
+                probeRead = { listed, ms: performance.now() - start };
+            },
+        });
+        const hostsMs = performance.now() - hostsStart - (probeRead?.ms ?? 0);
+        check();
         const choices = request.hostQuery ? hosts : hosts.filter(h => h.online);
         const result = { hosts, ambiguousHost: choices.length > 1, ambiguousWorkspace: false };
         const warnings = [];
@@ -1186,20 +1211,12 @@ export class BotDshDispatch {
         const selectedHost = choices[0];
         const { hostId } = selectedHost;
         result.selectedHost = selectedHost;
-        const check = () => {
-            signal.throwIfAborted();
-            // The response includes offline candidates too. Recheck every disclosed host after child reads.
-            const current = new Map(this.hosts(session).map(h => [h.hostId, h.grantEpoch]));
-            const settings = this.settings(session);
-            if (!settings.enabled || settings.revision !== revision || hosts.some(h => (allowed && !allowed.has(h.hostId)) || !current.has(h.hostId) || current.get(h.hostId) !== epochs.get(h.hostId))) {
-                throw new BotError("dsh/target-changed");
-            }
-        };
-        check();
+        // Cached probes and multi-host selection have no open connection. Never retry a failed read.
         const workspacesStart = performance.now();
-        const listed = await this.read(session, { action: "list_workspaces", hostId }, signal, allowed).then(row, () => undefined);
-        workspacesMs = performance.now() - workspacesStart;
-        check();
+        const listed = probeRead ? probeRead.listed : await this.read(session, { action: "list_workspaces", hostId }, signal, allowed).then(row, () => undefined);
+        workspacesMs = probeRead?.ms ?? performance.now() - workspacesStart;
+        if (!probeRead)
+            check();
         if (!Array.isArray(listed?.workspaces)) {
             warnings.push("workspaces_unavailable");
             return finish();
@@ -1276,11 +1293,7 @@ export class BotDshDispatch {
         const host = this.target(session, request.hostId, settings.revision);
         return this.withHost(session, host, settings.revision, signal, async (client) => {
             if (request.action === "list_workspaces") {
-                const { items, incomplete } = await this.workspaces(client);
-                const truncated = incomplete || items.some(item => item.rawTitle.length > 160);
-                return { hostId: host.hostId, workspaces: items.map(({ workspaceId, title, path, rawTitle }) => ({ workspaceId, title,
-                        ...(internal ? { directoryDigest: taskHash([path, rawTitle]) } : {}) })),
-                    ...(truncated ? { truncated } : {}) };
+                return { hostId: host.hostId, ...await this.listWorkspaces(client, internal) };
             }
             if (request.action === "list_sessions") {
                 const { items, hasMore, truncated } = await this.sessions(client, request.workspaceId ? { workspaceId: request.workspaceId } : {});
@@ -1310,6 +1323,13 @@ export class BotDshDispatch {
             }).slice(-8);
             return { hostId: host.hostId, session: this.sessionSummary(item, pending), excerpts, ...(truncated ? { truncated } : {}) };
         }, false, allowed, false, false, dispatchOptions ? { route: 'discover', requestedCaps: ['dispatch/catalog'] } : undefined);
+    }
+    async listWorkspaces(client, internal = false) {
+        const { items, incomplete } = await this.workspaces(client);
+        const truncated = incomplete || items.some(item => item.rawTitle.length > 160);
+        return { workspaces: items.map(({ workspaceId, title, path, rawTitle }) => ({ workspaceId, title,
+                ...(internal ? { directoryDigest: taskHash([path, rawTitle]) } : {}) })),
+            ...(truncated ? { truncated } : {}) };
     }
     async workspaces(client) {
         const result = row(await client.request("workspace/list", {}));

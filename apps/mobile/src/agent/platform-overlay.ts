@@ -1,7 +1,8 @@
 import type { PlatformAccountClient, PlatformAccountFailure } from "./platform-account.ts";
-import type { TailnetRuntime, TailnetSnapshot } from "../contracts/tailnet.ts";
+import type { TailnetPath, TailnetProbe, TailnetRuntime, TailnetSnapshot } from "../contracts/tailnet.ts";
 
 export type PlatformOverlayState = "idle" | "unregistered" | "pending" | "blocked" | "approved" | "enrolling" | "reporting" | "ready" | "retrying";
+const PROBE_COOLDOWN_MS = 5_000;
 
 export interface PlatformOverlayOptions {
   now?: () => number;
@@ -17,6 +18,9 @@ export interface PlatformOverlayOptions {
    * compatibility with DSH-workbench callers and unit tests.
    */
   overlayRequired?: boolean;
+  /** Current authorized sockets only. Reading these handles never starts a connection. */
+  getTailnetProbes?: () => readonly (TailnetProbe | undefined)[];
+  onTailnetPath?: (probe: TailnetProbe, sample: TailnetPath) => void;
   onRegistrationChecked?: (registration: { registrationId: string; epoch: number } | null) => void;
 }
 
@@ -45,6 +49,13 @@ export class PlatformOverlay {
   private offlineSince?: number;
   private lastRestartAt?: number;
   private manualRecoverRequested = false;
+  private readonly getTailnetProbes: PlatformOverlayOptions["getTailnetProbes"];
+  private readonly onTailnetPath: PlatformOverlayOptions["onTailnetPath"];
+  private probeTimer?: ReturnType<typeof setTimeout>;
+  private lastProbeAt?: number;
+  private paths = new WeakMap<TailnetProbe, { at: number; result?: TailnetPath }>();
+  private readonly pathListeners = new Set<() => void>();
+  private offline = false;
 
   private readonly account: PlatformAccountClient;
   private readonly tailnet: TailnetRuntime;
@@ -68,6 +79,8 @@ export class PlatformOverlay {
     this.steadyForegroundPollMs = options.steadyForegroundPollMs ?? 60_000;
     this.steadyBackgroundPollMs = options.steadyBackgroundPollMs ?? 180_000;
     this.baseOverlayRequired = options.overlayRequired ?? true;
+    this.getTailnetProbes = options.getTailnetProbes;
+    this.onTailnetPath = options.onTailnetPath;
     this.onRegistrationChecked = options.onRegistrationChecked;
   }
 
@@ -88,9 +101,86 @@ export class PlatformOverlay {
     return () => { this.listeners.delete(listener); };
   };
   private publish(state: PlatformOverlayState) {
-    if (this.state === state) return;
-    this.state = state;
-    for (const listener of this.listeners) { try { listener(); } catch { /* UI observer */ } }
+    if (this.state !== state) {
+      this.state = state;
+      if (state !== "ready") this.resetPaths();
+      for (const listener of this.listeners) { try { listener(); } catch { /* UI observer */ } }
+    }
+    // After an offline retry or return to foreground a live socket can outlast the network change.
+    if (state === "ready" && this.probeTimer === undefined) this.probeConnectedPeers();
+  }
+
+  readonly subscribePaths = (listener: () => void) => {
+    this.pathListeners.add(listener);
+    return () => { this.pathListeners.delete(listener); };
+  };
+
+  private resetPaths() {
+    clearTimeout(this.probeTimer);
+    this.probeTimer = undefined;
+    this.paths = new WeakMap();
+    this.pathsChanged();
+  }
+
+  private pathsChanged() {
+    for (const notify of this.pathListeners) { try { notify(); } catch { /* UI observer */ } }
+  }
+
+  private canProbe(probe: TailnetProbe) {
+    return this.foreground && !this.offline && this.overlayRequired && this.state === "ready"
+      && !!this.confirmed && this.confirmed.registrationId === this.approvedRegistration?.registrationId
+      && this.confirmed.epoch === this.approvedRegistration.epoch && this.getTailnetProbes?.().includes(probe);
+  }
+
+  readonly getPath = (probe: TailnetProbe) => this.canProbe(probe) ? this.paths.get(probe) : undefined;
+
+  /** A successful handshake can start path discovery without delaying application traffic. */
+  peerConnected(probe: TailnetProbe | undefined): void {
+    if (probe && !this.paths.has(probe)) void this.probePath(probe);
+  }
+
+  private probeConnectedPeers() {
+    if (!this.foreground || this.offline || this.state !== "ready") return;
+    for (const probe of this.getTailnetProbes?.() ?? []) this.peerConnected(probe);
+  }
+
+  async probePath(probe: TailnetProbe): Promise<void> {
+    if (!this.canProbe(probe)) return;
+    const previous = this.paths.get(probe);
+    const at = this.now();
+    if (previous && (!previous.result || (at >= previous.at && at - previous.at < PROBE_COOLDOWN_MS))) return;
+    this.lastProbeAt = at;
+    const pending = { at };
+    this.paths.set(probe, pending);
+    let result: TailnetPath;
+    try {
+      const reply = probe();
+      this.pathsChanged();
+      result = await reply;
+    } catch { result = { path: "unknown" }; }
+    if (this.paths.get(probe) !== pending) return;
+    if (!this.canProbe(probe)) {
+      this.paths.delete(probe);
+      this.pathsChanged();
+      return;
+    }
+    this.paths.set(probe, { at, result });
+    try { this.onTailnetPath?.(probe, result); } catch { /* Diagnostics cannot interrupt a live connection. */ }
+    this.pathsChanged();
+  }
+
+  /** Let Android publish the new link to netmon before asking Tailscale to rediscover a path. */
+  networkChanged(online: boolean) {
+    this.offline = !online;
+    this.resetPaths();
+    if (!online || !this.foreground || !this.overlayRequired) return;
+    const elapsed = this.lastProbeAt === undefined ? PROBE_COOLDOWN_MS : Math.max(0, this.now() - this.lastProbeAt);
+    this.probeTimer = setTimeout(() => {
+      this.probeTimer = undefined;
+      if (!this.foreground || !this.overlayRequired) return;
+      if (this.state === "retrying") this.refresh();
+      else this.probeConnectedPeers();
+    }, Math.max(750, PROBE_COOLDOWN_MS - elapsed));
   }
 
   private setApprovedRegistration(registration: typeof this.approvedRegistration): void {
@@ -148,6 +238,7 @@ export class PlatformOverlay {
   setForeground(active: boolean) {
     if (this.foreground === active) return;
     this.foreground = active;
+    if (!active) this.resetPaths();
     if (active) this.refresh();
     else if (!this.backgroundRetention) this.pausePolling();
     else if (!this.active) this.scheduleNext();

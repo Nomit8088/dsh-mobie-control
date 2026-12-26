@@ -12,8 +12,12 @@ import {
   type BotMemoryChangeEvent, type BotPersonalItem, type BotPushFrame,
 } from "@dsh-mobile/protocol";
 import { platformGenerationMatches } from "../contracts/platform-transport.ts";
+import { platformElapsedMs, platformMonotonicNow } from "../contracts/platform-diagnostics.ts";
 import { encodeBase64 } from "../preview/model.ts";
-import { connectBotSession, supportsGroupSenderName, type BotConnectionHandle } from "../transport/bot-connection.ts";
+import { BotNetworkError, connectBotSession, supportsGroupSenderName, type BotConnectSessionOptions, type BotConnectionHandle } from "../transport/bot-connection.ts";
+import type { DefaultNetworkState } from "../native/default-network.ts";
+import { BOT_RECONNECT_DELAYS_MS, BOT_STABLE_CONNECTION_MS, botCloseReason, botDialError,
+  emitBotConnectionEvent, observeBotDial } from "./bot-reconnect.ts";
 import { botCacheOwnerKey, type BotCacheRegistration } from "./bot-cache.ts";
 import { botDshApprovalTarget, isBotDshTool, isBotDshWriteTool } from "./bot-dsh-view.ts";
 import { groupMemberGrants, sameGroupGrants } from "./bot-group-cache.ts";
@@ -24,7 +28,6 @@ import type { PlatformAccountFailure } from "../agent/platform-account-wire.ts";
 import type { BotGroupNotificationSignalEvent, BotStoreOptions } from "./bot-store.ts";
 
 const GROUP_HISTORY_LIMIT = 30;
-const RECONNECT_DELAYS = [1_000, 3_000, 10_000, 30_000] as const;
 const GROUP_HOME_REFRESH_MS = 20_000;
 
 export interface BotGroupTarget { readonly nodeId: string; readonly groupId: string; readonly shared?: true }
@@ -116,6 +119,8 @@ export const EMPTY_BOT_GROUPS: BotGroupsSnapshot = {
   sharedGroups: [], sharedNodes: [], canCreateShared: false, canJoinShared: false, refreshingShared: false, sharedError: null,
 };
 
+type GroupSocketHooks = Pick<BotConnectSessionOptions, "onClosed" | "onRoute" | "onProbe">;
+
 interface GroupRoute extends BotGroupTarget {
   abort: AbortController | null;
   conn: BotConnectionHandle | null;
@@ -124,7 +129,8 @@ interface GroupRoute extends BotGroupTarget {
   reload: number;
   revision: number;
   frames: GroupChainFrame[] | null;
-  retry: number;
+  retry: number | null;
+  retryKind?: BotNetworkError["kind"];
   timer: ReturnType<typeof setTimeout> | null;
   /** Attachment refs committed on the current anchor connection; reset with the socket. */
   uploads: Map<string, BotAttachmentRef>;
@@ -237,6 +243,7 @@ export class BotGroupStore {
   private scope = 0;
   private ownerKey: string | null = null;
   private foreground = false;
+  private offline = false;
   private homeVisible = false;
   private homeTimer: ReturnType<typeof setTimeout> | null = null;
   private discovery: AbortController | null = null;
@@ -256,6 +263,13 @@ export class BotGroupStore {
   }
 
   readonly getSnapshot = (): BotGroupsSnapshot => this.snapshot;
+
+  readonly getTailnetProbe = () => {
+    const active = this.snapshot.active;
+    // Only the visible, hydrated route owns a probe. The handle rechecks its login, grant and lease.
+    return this.foreground && !this.offline && active?.state === "online" && sameTarget(this.route, active)
+      ? this.route?.conn?.probeTailnetPath : undefined;
+  };
 
   readonly subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
@@ -315,6 +329,40 @@ export class BotGroupStore {
         this.closeRouteSocket(this.route);
         this.markOffline(null);
       }
+    }
+  }
+
+  setNetworkState(state: DefaultNetworkState): void {
+    const offline = state === "offline";
+    if (offline === this.offline) {
+      if (state === "online" && this.foreground) this.route?.conn?.probeIfIdle(true);
+      return;
+    }
+    this.offline = offline;
+    if (offline) {
+      this.stopDiscovery();
+      this.stopSharedDirectory();
+    } else if (this.foreground) {
+      void this.refreshDirectory();
+      void this.refreshSharedDirectory();
+    }
+    const route = this.route;
+    if (!route || this.snapshot.active?.state === "unavailable") return;
+    route.conn?.setHeartbeatEnabled(!offline);
+    if (offline) {
+      if (route.timer) clearTimeout(route.timer);
+      route.timer = null;
+      if (!route.conn && route.abort) {
+        this.closeRouteSocket(route);
+        route.retryKind ??= "network";
+        this.markOffline("手机网络不可用，等待恢复连接");
+      }
+    } else if (route.conn) route.conn.probeIfIdle(true);
+    else if (route.retry !== null && this.foreground) {
+      if (route.retryKind && route.retryKind !== "unavailable") {
+        route.retry = 0;
+        this.scheduleRetry(route, 0, 0);
+      } else void this.dialRoute(route);
     }
   }
 
@@ -493,7 +541,7 @@ export class BotGroupStore {
   }
 
   async refreshDirectory(): Promise<void> {
-    if (!this.homeVisible || !this.foreground || this.discovery || !this.registration) return;
+    if (!this.homeVisible || !this.foreground || this.offline || this.discovery || !this.registration) return;
     if (this.homeTimer) clearTimeout(this.homeTimer);
     this.homeTimer = null;
     const anchors = [...new Map([...this.anchors()].reverse().map(anchor => [anchor.nodeId, anchor])).values()];
@@ -570,6 +618,8 @@ export class BotGroupStore {
         || this.sharedMember(previous)?.accountEpoch !== this.sharedMember(view)?.accountEpoch);
       if (scopeChanged) {
         this.closeRouteSocket(route);
+        route.retry = 0;
+        route.retryKind = undefined;
         this.markOffline(null);
       }
       this.updateActive({ sharedView: view, sharedRole: member.role });
@@ -599,7 +649,7 @@ export class BotGroupStore {
   async refreshSharedDirectory(): Promise<void> {
     const { account } = this.options;
     const { registration } = this;
-    if (!this.foreground || !registration || !account.listSharedBotGroups || this.sharedDirectoryRequest || this.sharedWriteRequest) return;
+    if (!this.foreground || this.offline || !registration || !account.listSharedBotGroups || this.sharedDirectoryRequest || this.sharedWriteRequest) return;
     if (this.sharedTimer) clearTimeout(this.sharedTimer);
     this.sharedTimer = null;
     const request = new AbortController();
@@ -803,6 +853,7 @@ export class BotGroupStore {
     }
     this.closeRouteSocket(route);
     route.retry = 0;
+    route.retryKind = undefined;
     void this.dialRoute(route);
   }
 
@@ -830,60 +881,89 @@ export class BotGroupStore {
       ...(route?.shared ? { messages: [], summary: null, limits: null, notice: null, contentGeneration: ++route.revision } : {}) });
   }
 
-  private retryRoute(route: GroupRoute): void {
-    if (!this.foreground || this.route !== route || route.timer) return;
-    const delay = RECONNECT_DELAYS[Math.min(route.retry++, RECONNECT_DELAYS.length - 1)]!;
-    route.timer = setTimeout(() => { route.timer = null; void this.dialRoute(route); }, delay);
+  private retryRoute(route: GroupRoute, error: unknown): void {
+    emitBotConnectionEvent(this.options.onConnectionEvent, { kind: "closed", reason: botCloseReason(error) });
+    if (!(error instanceof BotNetworkError)) {
+      route.retry = null;
+      return;
+    }
+    route.retryKind = error.kind;
+    if (!this.offline) void this.dialRoute(route);
   }
 
-  private async dialRoute(route: GroupRoute): Promise<void> {
-    if (this.route !== route || route.conn || route.abort || !this.foreground || (route.shared && this.snapshot.active?.retired)) return;
+  private scheduleRetry(route: GroupRoute, attempt: number, delay: number | undefined = BOT_RECONNECT_DELAYS_MS[attempt]): void {
+    if (delay === undefined) return;
+    const generation = this.options.account.currentGeneration();
+    route.timer = setTimeout(() => {
+      route.timer = null;
+      if (!platformGenerationMatches(generation, this.options.account.currentGeneration())) {
+        route.retry = null;
+        return;
+      }
+      route.retry = attempt + 1;
+      void this.dialRoute(route, true);
+    }, delay);
+    route.timer.unref?.();
+    emitBotConnectionEvent(this.options.onConnectionEvent, { kind: "retry", attempt: attempt + 1, delayMs: delay });
+  }
+
+  private async dialRoute(route: GroupRoute, retryNow = false): Promise<void> {
+    if (this.route !== route || route.conn || route.abort || route.timer || route.retry === null
+      || !this.foreground || (route.shared && this.snapshot.active?.retired)) return;
+    if (this.offline) return this.markOffline("手机网络不可用，等待恢复连接");
+    if (route.retryKind && !retryNow) return this.scheduleRetry(route, route.retry);
     const anchor = route.shared ? null : this.anchors().find(item => item.nodeId === route.nodeId);
     const shared = route.shared ? this.sharedGroups.get(route.groupId) : undefined;
     if (!anchor && !shared) {
       this.markOffline(route.shared ? "暂时没有可连接的同节点 Bot。" : NO_ANCHOR_OFFLINE_MESSAGE);
       return;
     }
-    if (route.timer) clearTimeout(route.timer);
-    route.timer = null;
     const request = new AbortController();
     route.abort = request;
     route.anchor = anchor ?? null;
+    let connectedAt: number | undefined;
+    const generation = this.options.account.currentGeneration();
+    const diagnostics = observeBotDial(this.options.onConnectionEvent, () => this.route === route && route.abort === request
+      && platformGenerationMatches(generation, this.options.account.currentGeneration()));
     this.updateActive({ state: "connecting", error: null });
     const push = (frame: BotPushFrame) => {
       if (this.route === route && route.abort === request) this.onPush(route.nodeId, route, frame);
     };
-    const closed = () => {
+    const closed: GroupSocketHooks["onClosed"] = info => {
       if (this.route !== route || route.abort !== request) return;
+      if (connectedAt !== undefined && platformElapsedMs(connectedAt) >= BOT_STABLE_CONNECTION_MS) route.retry = 0;
       this.closeRouteSocket(route);
+      if (platformGenerationMatches(generation, this.options.account.currentGeneration())) this.retryRoute(route, info.error);
+      else route.retry = null;
       this.markOffline("群聊连接已中断。");
       if (route.shared) void this.refreshSharedDirectory();
-      this.retryRoute(route);
     };
     try {
-      const conn = shared ? await this.dialShared(shared, request.signal, push, closed)
-        : await this.dial(anchor!, request.signal, push, closed);
+      const hooks = { ...diagnostics.hooks, onClosed: closed };
+      const conn = shared ? await this.dialShared(shared, request.signal, push, hooks)
+        : await this.dial(anchor!, request.signal, push, hooks);
       if (this.route !== route || route.abort !== request || !conn.isOpen()) {
         conn.close(1000, "stale-group-route");
         return;
       }
       route.conn = conn;
+      connectedAt = platformMonotonicNow();
+      diagnostics.connected();
       if (!route.shared) this.checkedNodes.set(route.nodeId, conn.context.groups!);
       await this.hydrate(route, conn);
     } catch (error) {
       if (route.abort !== request || this.route !== route) return;
+      if (inaccessible(error) && !route.shared) return this.unavailable(route, error);
       this.closeRouteSocket(route);
-      if (inaccessible(error) && !route.shared) this.unavailable(route, error);
-      else {
-        this.markOffline(groupErrorMessage(error));
-        if (route.shared) void this.refreshSharedDirectory();
-        this.retryRoute(route);
-      }
+      if (platformGenerationMatches(generation, this.options.account.currentGeneration())) this.retryRoute(route, error);
+      else route.retry = null;
+      this.markOffline(groupErrorMessage(error));
+      if (route.shared) void this.refreshSharedDirectory();
     }
   }
 
   private async dialShared(view: BotSharedGroupView, signal: AbortSignal, onPush: (frame: BotPushFrame) => void,
-    onClosed: () => void): Promise<BotConnectionHandle> {
+    hooks: GroupSocketHooks): Promise<BotConnectionHandle> {
     const { account } = this.options;
     const { registration } = this;
     const groupScope = this.groupScope(view);
@@ -898,10 +978,11 @@ export class BotGroupStore {
     };
     if (!current()) throw new BotError("authority/unavailable");
     const time = await account.ensureBusinessTime({ signal });
-    if (!time.ok || !current()) throw new BotError("authority/unavailable");
+    if (!current()) throw new BotError("authority/unavailable");
+    if (!time.ok) throw botDialError(time, "time");
     const result = await account.connectSharedBotGroup({ nodeId: view.nodeId, groupScope, registrationId: registration.registrationId, signal });
     if (!current()) throw new BotError("authority/unavailable");
-    if (!result.ok) throw gatewayGroupError(result);
+    if (!result.ok) throw botDialError(result, "lease");
     if (result.value.lease.payload.authEpoch.account !== member.accountEpoch || result.value.lease.payload.authEpoch.registration !== registration.epoch) {
       throw new BotError("auth/invalid");
     }
@@ -909,11 +990,12 @@ export class BotGroupStore {
       ...result.value, groupScope, crypto: this.options.crypto, publicTransport: this.options.publicTransport,
       pinnedTransport: this.options.pinnedTransport, verify: this.options.verify, sha256Hex: this.options.sha256Hex,
       heartbeatIntervalMs: this.options.heartbeatIntervalMs, generation, isCurrent: current,
-      time: () => account.sampleTrustedTime(), signal, onPush, onClosed,
+      time: () => account.sampleTrustedTime(), signal, onPush, ...hooks,
     });
   }
 
-  private async dial(anchor: GroupAnchor, signal: AbortSignal, onPush: (frame: BotPushFrame) => void, onClosed = () => {}): Promise<BotConnectionHandle> {
+  private async dial(anchor: GroupAnchor, signal: AbortSignal, onPush: (frame: BotPushFrame) => void,
+    hooks: GroupSocketHooks = { onClosed() {} }): Promise<BotConnectionHandle> {
     const { account } = this.options;
     const registration = this.registration;
     const scope = this.scope;
@@ -926,7 +1008,8 @@ export class BotGroupStore {
     };
     if (!registration || !current()) throw new BotError("authority/unavailable");
     const time = await account.ensureBusinessTime({ signal });
-    if (!time.ok || !current()) throw new BotError("authority/unavailable");
+    if (!current()) throw new BotError("authority/unavailable");
+    if (!time.ok) throw botDialError(time, "time");
     const result = await account.connectBot({ nodeId: anchor.nodeId, botId: anchor.botId, registrationId: registration.registrationId, signal });
     if (!current()) throw new BotError("authority/unavailable");
     if (!result.ok) {
@@ -934,14 +1017,15 @@ export class BotGroupStore {
         this.retireAnchor(anchor.nodeId, anchor.botId);
         throw new BotError("permission/denied");
       }
-      throw new BotError("authority/unavailable");
+      throw botDialError(result, "lease");
     }
+    if (result.value.lease.payload.authEpoch.registration !== registration.epoch) throw new BotError("auth/invalid");
     const conn = await connectBotSession({
       ...result.value, crypto: this.options.crypto, publicTransport: this.options.publicTransport,
       pinnedTransport: this.options.pinnedTransport, verify: this.options.verify, sha256Hex: this.options.sha256Hex,
       heartbeatIntervalMs: this.options.heartbeatIntervalMs, generation, isCurrent: current,
       time: () => account.sampleTrustedTime(), groups: true, signal, onPush,
-      onRevoked: frame => this.retireAnchor(frame.nodeId, frame.botId, frame.reason), onClosed,
+      onRevoked: frame => this.retireAnchor(frame.nodeId, frame.botId, frame.reason), ...hooks,
     });
     if (!current() || conn.context.authEpoch.botGrant !== anchor.grantEpoch) {
       conn.close(1000, "stale-group-anchor");
@@ -1020,7 +1104,7 @@ export class BotGroupStore {
       for (const frame of frames ?? []) this.applyFrame(frame, false);
       this.updateActive({ state: "online" });
       this.refreshDshSpeakers();
-      route.retry = 0;
+      route.retryKind = undefined;
       route.cachedPreview = false;
       this.rememberTranscript();
       if (route.shared) void this.applyPendingReply(route);
@@ -1029,9 +1113,9 @@ export class BotGroupStore {
       if (inaccessible(error) && !route.shared) this.unavailable(route, error);
       else {
         this.closeRouteSocket(route);
+        this.retryRoute(route, error);
         this.markOffline(groupErrorMessage(error));
         if (route.shared) void this.refreshSharedDirectory();
-        this.retryRoute(route);
       }
     }
   }
@@ -1057,6 +1141,7 @@ export class BotGroupStore {
   }
 
   private unavailable(route: GroupRoute, error: unknown): void {
+    if (route.conn || route.abort) emitBotConnectionEvent(this.options.onConnectionEvent, { kind: "closed", reason: botCloseReason(error) });
     this.closeRouteSocket(route);
     this.options.cache.retireGroup(route.nodeId, route.groupId);
     this.summaries.delete(groupKey(route));

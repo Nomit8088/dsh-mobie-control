@@ -1,6 +1,6 @@
 # Cetus userspace tailnet core
 
-This module is the Android S1a native prototype. It embeds `tailscale.com/tsnet` in the Cetus process and exports the `tailnet` package through gomobile. It does not create a system VPN, require root, install an external phone client, or expose the SDK LocalAPI over TCP.
+This Android module embeds `tailscale.com/tsnet` in the Cetus process and exports the `tailnet` package through gomobile. It does not create a system VPN, require root, install an external phone client, or expose the SDK LocalAPI over TCP.
 
 ## Locked build
 
@@ -16,7 +16,7 @@ From the repository root:
 pwsh -File tools/android-env/build-tailnet.ps1
 ```
 
-The script uses repository-local caches under `.tmp/tailscale-build`, checks module sums, runs offline tests, builds the pinned binding tools without `gomobile init` or `@latest`, and produces the ignored `android/build/outputs/cetus-tailnet.aar`. It neither starts a node nor installs an APK. `-SkipTests` skips only the offline tests. Environment path parameters are available for another Windows machine.
+The script uses repository-local caches under `.tmp/tailscale-build`, checks module sums, runs offline tests, builds the pinned binding tools without `gomobile init` or `@latest`, and produces the ignored `android/build/outputs/cetus-tailnet.aar`. Rebuild this AAR after changing the Go API and before compiling [the Android module](../dsh-mobile-native/README.md). The script neither starts a real node nor installs an APK. `-SkipTests` skips only the offline tests. Environment path parameters are available for another Windows machine.
 
 [go.mod](go.mod) and [go.sum](go.sum) define the dependency graph. The AAR includes the upstream Go runtime and Tailscale dependencies; their licenses and notices must accompany a distributed product. Generating an AAR is not evidence of enrollment, bridge connectivity, Android lifecycle behavior, or Clash compatibility.
 
@@ -27,8 +27,11 @@ The generated Java package is requested as `dev.cetus.tailnet.tailnet` using `-j
 ```text
 NewNode(stateDir string, hostname string) (*Node, error)
 Node.Start() error
+Node.StartWithAuthKey(authKey, hostname string) error
+Node.Restart() error
 Node.Login() error
 Node.SnapshotJSON() (string, error)
+Node.ProbePathJSON(host string, port int) string
 Node.Stop() error
 Node.Logout() error
 Node.Port() int
@@ -38,9 +41,9 @@ Node.Password() string
 
 `stateDir` must be a dedicated absolute directory under Android `noBackupFilesDir`. The SDK owns its `tsnet` child. `Stop` keeps that child for restart; `Logout` attempts SDK logout, shuts down the node, and removes that child even when remote logout is unavailable. Local logout does not claim to delete the control-plane node or the separate Cetus business pairing.
 
-`Start` initializes the SDK and a dedicated SOCKS5 listener on `127.0.0.1` with an ephemeral port and fresh random username/password. It does not wait for the node to become authorized. `Login` requests interactive browser authentication through the SDK LocalClient. No shared auth key is accepted, and ambient enrollment environment variables are rejected.
+`Start` initializes the SDK and a dedicated SOCKS5 listener on `127.0.0.1` with an ephemeral port and fresh random username/password. It does not wait for the node to become authorized. For explicit enrollment the managed App passes a platform-issued single-use key and hostname to `StartWithAuthKey`, which replaces the previous node identity. `Start` and `Restart` reuse the persisted identity. Ambient enrollment environment variables are rejected. `Login` is the SDK interactive login interface, unused by the managed enrollment flow.
 
-`SnapshotJSON` exposes only `state`, optional `authUrl`, and optional `errorCode`. States are `stopped`, `starting`, `needs_login`, `needs_machine_auth`, `running`, and `error`. Running is derived from SDK state, never a browser return. Transient login URLs are accepted only from the SDK and only over HTTPS to the default Tailscale login hosts. Never log snapshots containing an auth URL. SDK raw logs are discarded and logtail uploads are disabled before startup.
+`SnapshotJSON` reports `state` and `online`, plus optional `backendState`, `tailscaleDeviceId`, `hostname`, `authUrl`, and `errorCode`. States are `stopped`, `starting`, `needs_login`, `needs_machine_auth`, `running`, and `error`. Online requires both SDK `Running` and `Self.Online`. The device ID and hostname support platform enrollment reporting. Transient login URLs are accepted only from the SDK and only over HTTPS to the default Tailscale login hosts. Keep snapshots out of logs. SDK raw logs are discarded and logtail uploads are disabled before startup.
 
 Proxy port and credentials belong exclusively in native memory; do not expose them to JavaScript or diagnostics. Before Stop/Logout, the Kotlin owner must retire generation-bound OkHttp clients, calls, and WebSockets. The Go side cancels pending dials, closes accepted and outbound streams, and fences late callbacks. Getters return zero/empty values after retirement.
 
@@ -58,6 +61,12 @@ The dedicated proxy supports authenticated SOCKS5 TCP CONNECT only. It rejects u
 
 There are at most 64 accepted clients, bounded handshake/dial deadlines, and both accepted and outbound connections are tracked for Stop. The SOCKS listener carries raw TCP only: the existing Android OkHttp transport must still verify the bridge's pinned TLS key and retain Cetus binding authentication. Network enrollment is not business authorization.
 
+## Peer path measurement
+
+The Android caller takes the host and port from an open, pinned business WebSocket. [ProbePathJSON](path.go) finds the actual TCP peer on a matching live SOCKS stream, avoiding another DNS lookup. Multiple distinct peer IPs for one destination are ambiguous. The SDK `WhoIs` result must include the exact peer address as a single-IP prefix. The combined lookup and Tailscale `PingDisco` have a three-second deadline. Each node run allows one attempt per peer IP every five seconds.
+
+Discovery can try direct UDP candidates while relayed traffic continues. The first reply yields `path` (`direct`, `derp`, or `peer-relay`) and `latencyMs` for the discovery round trip. Business traffic may take another path or have a different latency. Missing, ambiguous, rate-limited, expired or retired measurements yield `{"path":"unknown"}`. Peer addresses, identities, relay locations and raw SDK errors stay out of the result.
+
 ## Offline tests
 
-The Go tests use fake SDK backends and local sockets. They cover allowed target boundaries, rejection before dialing, mandatory proxy authentication, cancellation during a dial, retirement of both stream ends, actual-state snapshots, late status callbacks, stop during startup, safe login URL handling, local logout preserving unrelated state, Android interface snapshot parsing, preservation of assigned host bits, independent snapshot memory, rejected malformed updates, and stale feed lease/revision retirement. They never start or enroll a real tsnet node.
+The Go tests use fake SDK backends and local sockets. They cover allowed target boundaries, rejection before dialing, mandatory proxy authentication, cancellation during a dial, retirement of both stream ends, actual-state snapshots, late status callbacks, stop during startup, safe login URL handling, local logout preserving unrelated state, Android interface snapshot parsing, preservation of assigned host bits, independent snapshot memory, rejected malformed updates, and stale feed lease/revision retirement. [Path tests](path_test.go) exercise the pinned SDK client with an in-memory LocalAPI transport, check exact peer matching, redaction and rate limits, and reject replies after node shutdown. They never start or enroll a real tsnet node.

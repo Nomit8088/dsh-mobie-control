@@ -33,13 +33,14 @@ function fixture(overrides = {}, observation = {}, options = {}) {
     'session/send': () => ({ accepted: true }),
     ...overrides,
   };
-  let connections = 0;
+  let connections = 0, leases = 0, closed = 0;
   const service = new BotDshDispatch({
     canDispatch: options.canDispatch,
     admission: { checkRuntimeAccess: () => ({ allowed: true, policy: {} }),
       getAccountPolicy: () => ({ status: 'enabled', permissions: actor.scope.permissions, dshHosts: [{ ...host }] }) },
     ledger: { getDshDispatchSettings: () => settings }, nodeKeyPair: generateBotEd25519KeyPair(),
     issueLease: async (_body, leaseSignal) => {
+      leases++;
       if (options.leaseDelayMs) await new Promise((resolve, reject) => {
         const timer = setTimeout(resolve, options.leaseDelayMs);
         leaseSignal.addEventListener('abort', () => { clearTimeout(timer); reject(leaseSignal.reason); }, { once: true });
@@ -66,11 +67,11 @@ function fixture(overrides = {}, observation = {}, options = {}) {
             response = { t: 'res', id: frame.id, ...(value.error ? { ok: false, error: value.error } : { ok: true, value }) };
           }
         },
-        async next() { return JSON.stringify(response); }, close() {},
+        async next() { return JSON.stringify(response); }, close() { closed++; },
       };
     },
   });
-  return { service, calls, host, settings, connections: () => connections,
+  return { service, calls, host, settings, connections: () => connections, counts: () => ({ leases, connections, closed }),
     read: (action = 'list_sessions', extra = {}) => service.read(actor, { hostId, action, ...extra }, signal) };
 }
 
@@ -92,6 +93,52 @@ test('host probe allows the lease request to finish beyond the old 2.5s window',
   const f = fixture({}, {}, { leaseDelayMs: 3_000 });
   const listed = await f.read('list_hosts');
   assert.equal(listed.hosts[0].online, true);
+});
+
+test('single-host preflight reads workspaces on the probe connection and never caches their contents', async () => {
+  const w = { ...workspace };
+  const f = fixture({ 'workspace/list': () => ({ items: [w] }) });
+  const first = await f.read('preflight_dispatch');
+  assert.equal(first.selectedHost.online, true);
+  assert.deepEqual(first.selectedWorkspace, { workspaceId: 'w', title: '项目' });
+  assert.equal(first.sessions[0].sessionId, 's');
+  assert.deepEqual(first.warnings, ['catalog_unavailable']);
+  assert.deepEqual(f.calls, ['workspace/list', 'session/list/page', 'pending/snapshot']);
+  assert.deepEqual(f.counts(), { leases: 2, connections: 2, closed: 2 });
+  w.title = 'Updated';
+  assert.equal((await f.read('preflight_dispatch')).selectedWorkspace.title, 'Updated');
+  assert.deepEqual(f.counts(), { leases: 4, connections: 4, closed: 4 });
+  assert.equal(f.service.hasActiveOperation, false);
+});
+
+test('a failed preflight workspace read keeps the handshake result and does not redial', async () => {
+  const f = fixture({ 'workspace/list': () => { throw Error('lost response'); } });
+  const result = await f.read('preflight_dispatch');
+  assert.equal(result.selectedHost.online, true);
+  assert.deepEqual(result.warnings, ['workspaces_unavailable']);
+  assert.deepEqual(f.calls, ['workspace/list']);
+  assert.deepEqual(f.counts(), { leases: 1, connections: 1, closed: 1 });
+});
+
+test('single-host preflight drops the workspace response on cancellation or a changed scope or target', async () => {
+  for (const change of ['cancel', 'scope', 'grant', 'pin', 'endpoint']) {
+    const controller = new AbortController();
+    const allowed = new Set([hostId]);
+    const f = fixture({ 'workspace/list': () => {
+      if (change === 'cancel') controller.abort();
+      if (change === 'scope') allowed.clear();
+      if (change === 'grant') f.host.grantEpoch++;
+      if (change === 'pin') f.host.tlsSpkiSha256B64 = 'new-pin';
+      if (change === 'endpoint') f.host.tailnetEndpoint = 'new-endpoint';
+      f.service.enforcePolicy();
+      return { items: [workspace] };
+    } });
+    await assert.rejects(f.service.read(actor, { action: 'preflight_dispatch' }, controller.signal, allowed),
+      change === 'cancel' ? { name: 'AbortError' } : changed, change);
+    assert.deepEqual(f.calls, ['workspace/list']);
+    assert.deepEqual(f.counts(), { leases: 1, connections: 1, closed: 1 });
+    assert.equal(f.service.hasActiveOperation, false);
+  }
 });
 
 test('host probe stays fail-closed and logs safe handshake diagnostics on bridge rejection', async () => {

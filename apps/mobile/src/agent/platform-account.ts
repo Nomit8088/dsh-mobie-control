@@ -162,6 +162,8 @@ import {
   type BotGroupPushPreferencesResponse,
   type BotGroupPushStatusResponse,
   PLATFORM_BOT_CONNECT_PATH,
+  BOT_TAILNET_HEADER,
+  BOT_TAILNET_VERSION,
   PLATFORM_APP_BOT_GROUPS_PATH,
   PLATFORM_BOT_GROUP_CONNECT_PATH,
   BOT_SHARED_GROUP_ANCHOR,
@@ -385,6 +387,7 @@ export class PlatformAccountClient {
   }
 
   private readonly onRegistrationChanged?: () => void;
+  private readonly isBotTailnetReady?: (registrationId: string) => boolean;
   private readonly transport: PlatformApiTransport;
   private readonly crypto: DeviceCrypto;
   private readonly store: KeyValueStore;
@@ -530,6 +533,7 @@ export class PlatformAccountClient {
       throw new PlatformTransportError("origin-mismatch", "platform origin does not match the transport origin");
     }
     this.onRegistrationChanged = options.onRegistrationChanged;
+    this.isBotTailnetReady = options.isBotTailnetReady;
     this.transport = options.transport;
     this.crypto = options.crypto;
     this.store = options.store;
@@ -2178,13 +2182,15 @@ export class PlatformAccountClient {
     ) {
       return fail("stale-generation", true);
     }
+    const requestTailnet = this.isBotTailnetReady?.(input.registrationId) === true;
     const res = await this.proven({
       path,
       method: "POST",
       body,
+      headers: requestTailnet ? { [BOT_TAILNET_HEADER]: BOT_TAILNET_VERSION } : undefined,
       identity: { deviceId: expectedDeviceId, publicKey: null, hostId: null, registrationId: input.registrationId },
       credential: { scheme: "bearer", token: session.accessToken },
-      ...(input.groupScope ? { expectedProfileLogin: session.loginSessionId, expectedProofPurpose: "lease-request" as const } : {}),
+      ...(input.groupScope || requestTailnet ? { expectedProfileLogin: session.loginSessionId, expectedProofPurpose: "lease-request" as const } : {}),
       signal: input.signal,
       timeoutMs: input.timeoutMs,
     });
@@ -2196,7 +2202,7 @@ export class PlatformAccountClient {
       return statusFailure(res.value.status, res.value.body);
     }
     const parsed = parseBotConnectResponse(safeJson(res.value.body));
-    if (parsed === null) return fail("invalid-response", false);
+    if (parsed === null || (parsed.tailnetRoute && !requestTailnet)) return fail("invalid-response", false);
 
     const { binding, lease, presence } = parsed;
     if (
@@ -2267,7 +2273,7 @@ export class PlatformAccountClient {
       return fail("lease-invalid", false);
     }
 
-    if (input.groupScope) {
+    if (input.groupScope || parsed.tailnetRoute) {
       let keyset = this.getEffectiveKeyset();
       if (!keyset?.keys.some(key => key.kid === lease.kid)) {
         const refreshed = await this.bootstrapTrustKeys(input);
@@ -2287,6 +2293,9 @@ export class PlatformAccountClient {
       this.getAuthorizedSession()?.loginSessionId !== session.loginSessionId
     ) {
       return fail("stale-generation", true);
+    }
+    if (parsed.tailnetRoute && !this.isBotTailnetReady?.(input.registrationId)) {
+      return ok({ schemaVersion: 1, binding, lease, presence });
     }
     return ok(parsed);
   }

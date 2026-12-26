@@ -59,6 +59,7 @@ type backend interface {
 	logout(context.Context) error
 	watch(context.Context, func(*ipn.Notify)) error
 	dial(context.Context, string) (net.Conn, error)
+	ping(context.Context, netip.Addr) (*ipnstate.PingResult, error)
 	close() error
 }
 
@@ -67,8 +68,9 @@ type nodeRun struct {
 	cancel         context.CancelFunc
 	backend        backend
 	proxy          *socksProxy
-	ready          bool // protected by Node.mu; LocalClient is initialized
-	loginRequested bool // protected by Node.mu
+	ready          bool                     // protected by Node.mu; LocalClient is initialized
+	loginRequested bool                     // protected by Node.mu
+	lastProbe      map[netip.Addr]time.Time // protected by Node.mu
 	closeOnce      sync.Once
 }
 

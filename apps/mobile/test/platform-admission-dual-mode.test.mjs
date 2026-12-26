@@ -9,6 +9,8 @@ import { setImmediate as yieldImmediate } from "node:timers/promises";
 import {
   PLATFORM_APP_BOTS_PATH,
   PLATFORM_BOT_CONNECT_PATH,
+  BOT_TAILNET_HEADER,
+  BOT_TAILNET_VERSION,
   PLATFORM_APP_BOT_GROUPS_PATH,
   PLATFORM_BOT_GROUP_CONNECT_PATH,
   BOT_SHARED_GROUP_ANCHOR,
@@ -529,14 +531,15 @@ function createInMemoryGateway() {
           expiresAt: now + 300_000,
           loginAbsoluteExpiresAt: session.absoluteExpiresAt,
         };
-        const leaseKey = connectBehavior === "bad-sig" ? generateKeyPairSync("ed25519").privateKey : shared ? botLeaf.privateKey : issuer.privateKey;
+        const routed = connectBehavior.startsWith("tailnet");
+        const leaseKey = connectBehavior.endsWith("bad-sig") ? generateKeyPairSync("ed25519").privateKey : shared || routed ? botLeaf.privateKey : issuer.privateKey;
         const lease = signBot(
           {
             schemaVersion: 1,
             purpose: "bot-lease",
             issuer: platformId,
             audience: { kind: "bot-node", nodeId: targetNodeId },
-            kid: shared ? botKid : issuerKid,
+            kid: shared || routed ? botKid : issuerKid,
             payload: leasePayload,
           },
           leaseKey,
@@ -546,6 +549,8 @@ function createInMemoryGateway() {
           binding,
           lease,
           presence: { nodeId: targetNodeId, state: "online", validForMs: 30_000 },
+          ...(routed ? { tailnetRoute: { nodeId, nodeKeyFingerprint: nodeKeyFp, socketUrl: "wss://100.64.0.12/bot/v1",
+            tlsSpkiSha256B64: "A".repeat(43) + "=" } } : {}),
         });
       }
 
@@ -666,6 +671,43 @@ test("PlatformAccountClient.connectBot sends registration-bound lease-request Po
   assert.equal(okAgain.ok, true);
 });
 
+
+test("Tailnet negotiation requires a ready registration, the configured origin and a verified Bot lease", async () => {
+  const gw = createInMemoryGateway();
+  const registrationId = `reg_${b64urlEncode(randomBytes(16))}`;
+  const input = { nodeId: gw.nodeId, botId: "research", registrationId };
+  let ready = null;
+  let drop = false;
+  const client = createPlatformAccountClient({ transport: gw.transport, crypto: createNodeDeviceCrypto(), store: createMemoryStore(),
+    origin: gw.origin, platformId: gw.platformId, sha256: platformSha256,
+    isBotTailnetReady: id => { const active = id === ready; if (drop) ready = null; return active; } });
+  assert.equal((await client.init()).ok, true);
+  assert.equal((await client.login({ username: "m4user", password: "secret" })).ok, true);
+  assert.equal((await client.ensureBusinessTime()).ok, true);
+  const header = () => gw.requests.findLast(r => r.path === PLATFORM_BOT_CONNECT_PATH).headers[BOT_TAILNET_HEADER];
+  assert.equal((await client.connectBot(input)).ok, true);
+  assert.equal(header(), undefined);
+  ready = `reg_${b64urlEncode(randomBytes(16))}`;
+  gw.setConnectBehavior("tailnet");
+  assert.equal((await client.connectBot(input)).error, "invalid-response", "reject an unsolicited route");
+  assert.equal(header(), undefined);
+  ready = registrationId;
+  gw.setConnectBehavior("ok");
+  assert.equal((await client.connectBot(input)).ok, true, "legacy Gateway still works");
+  assert.equal(header(), BOT_TAILNET_VERSION);
+  gw.setConnectBehavior("tailnet");
+  const result = await client.connectBot(input);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.value.tailnetRoute.nodeId, gw.nodeId);
+  assert.equal((await client.connectSharedBotGroup({ nodeId: gw.nodeId, registrationId, groupScope: gw.sharedScope })).value.tailnetRoute.nodeId, gw.nodeId);
+  gw.setConnectBehavior("tailnet-bad-sig");
+  assert.equal((await client.connectBot(input)).error, "lease-invalid");
+  gw.setConnectBehavior("tailnet");
+  drop = true;
+  const retired = await client.connectBot(input);
+  assert.equal(retired.value.binding.transport, "public-wss");
+  assert.equal(retired.value.tailnetRoute, undefined);
+});
 
 test("collaboration uses registration-bound app proof and verifies the exact group lease signature", async () => {
   const gw = createInMemoryGateway();

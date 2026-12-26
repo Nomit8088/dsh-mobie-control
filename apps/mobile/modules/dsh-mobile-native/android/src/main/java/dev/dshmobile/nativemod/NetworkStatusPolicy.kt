@@ -34,24 +34,29 @@ internal class NetworkStatusPolicy<K : Any> {
     available = value != null
     blocked = null
   }
-  fun onAvailable(token: Long, value: K) {
-    if (!current(token)) return
+  // A Wi-Fi to cellular handover can leave both availability booleans unchanged.
+  fun onAvailable(token: Long, value: K): Boolean {
+    if (!current(token)) return false
     callbackObserved = true
-    if (network != value) blocked = null
+    if (network == value) return false
+    blocked = null
     network = value
     available = true
+    return true
   }
-  fun onLost(token: Long, value: K) {
-    if (!current(token) || network != value) return
+  fun onLost(token: Long, value: K): Boolean {
+    if (!current(token) || network != value) return false
     callbackObserved = true
     network = null
     available = false
     blocked = null
+    return true
   }
-  fun onBlocked(token: Long, value: K, isBlocked: Boolean) {
-    if (!current(token) || network != value) return
+  fun onBlocked(token: Long, value: K, isBlocked: Boolean): Boolean {
+    if (!current(token) || network != value || blocked == isBlocked) return false
     callbackObserved = true
     blocked = isBlocked
+    return true
   }
   fun facts(): Map<String, Boolean> = buildMap {
     available?.let { put("networkAvailable", it) }

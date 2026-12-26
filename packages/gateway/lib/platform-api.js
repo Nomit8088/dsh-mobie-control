@@ -5,10 +5,10 @@ import { CAP_ENVIRONMENT_SETUP_V1, ENVIRONMENT_SETUP_HEADER, ENVIRONMENT_SETUP_P
 import { PlatformEnvironmentSetup } from "./platform-environment-setup.js";
 import { randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { APP_EVENTS_CAPABILITY, APP_EVENTS_CAPABILITY_HEADER, PRIVATE_APPROVAL_HEADER, APP_EVENT_STREAM_PATH, BOT_CONTROL_MAX_WAIT_MS, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER, PLATFORM_BOT_NODE_OBSERVATION_PATH, PLATFORM_BRIDGE_OBSERVATION_PATH, PLATFORM_APP_BOTS_PATH, PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH, PLATFORM_APP_BOT_PUSH_RESOLVE_PATH, PLATFORM_APP_BOT_PUSH_STATUS_PATH, PLATFORM_APP_BOT_GROUP_PUSH_PREFERENCES_PATH, PLATFORM_APP_BOT_GROUP_PUSH_STATUS_PATH, PLATFORM_BOT_CONNECT_PATH, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH, PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_GROUP_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_NODE_USAGE_PATH, PLATFORM_TRUST_KEYS_PATH, PLATFORM_APP_PERSONAL_BOTS_PATH, PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, PLATFORM_APP_BOT_GROUPS_PATH, PLATFORM_BOT_GROUP_CONNECT_PATH, parseBotSharedGroupConnectRequest, PLATFORM_APP_BOT_DSH_HOSTS_PATH, PLATFORM_APP_BOT_DSH_GRANTS_PATH, PLATFORM_BOT_NODE_DSH_LEASES_PATH, PLATFORM_BOT_NODE_DSH_CONFIG_LEASES_PATH, parseBotDshConfigLeaseRequest, PLATFORM_APP_BOT_SPACES_LIST_PATH, PLATFORM_APP_BOT_SPACES_POLICY_PATH, PLATFORM_SPACES_POLICY_PATH, parsePlatformBotSpaceListRequest, parsePlatformBotSpacePolicyRequest, PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH, PLATFORM_BOT_NODE_TASK_LEASES_PATH, isBotTaskCapabilities, parseBotTaskEndpoint, parseBotTaskDirectoryRequest, parseBotTaskLeaseRequest, parseBotDshEndpoint, parseBotDshGrantRequest, parseBotDshLeaseRequest, parseBotPersonalMutation, parseBotPersonalNodeSyncRequest, botCanonicalJson, isBotNodeId, isPlatformBase64url, parseBotConnectRequest, parseBotNodeChallengeRequest, parseBotNodeControlPollRequest, parseBotNodeHttpSignedProof, parseBotPushEventRequest, parseBotPushPreferencesRequest, parseBotPushResolveRequest, parseBotPushStatusRequest, parseBotGroupPushEventRequest, parseBotGroupPushPreferencesRequest, parseBotGroupPushStatusRequest, parseBotTaskPushCapabilitiesRequest, parsePlatformSessionInventoryReport, parsePlatformSigned, parsePlatformTimeRequest, parseOverlayEnrollRequest, parseOverlayNodeRequest, parsePlatformAppVersionReport, parseSessionShareAuthorizationRequest, platformCanonicalJson, platformShareTargetBytes, PLATFORM_OVERLAY_ENROLL_PATH as enrollPath, PLATFORM_OVERLAY_NODES_PATH as nodePath, PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_BRIDGE_SESSION_REPORTS_PATH, PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_BUSINESS_CONNECT_PATH, PLATFORM_INSTANCE_PRESENCE_HEADER, PLATFORM_INSTANCE_PRESENCE_VERSION, PLATFORM_APP_PROFILE_PATH, PLATFORM_APP_PROFILE_NAME_PATH, PLATFORM_APP_PROFILE_PASSWORD_PATH, PLATFORM_APP_PROFILE_AVATAR_PATH, PLATFORM_APP_ACCOUNT_AVATAR_PATH, PLATFORM_SHARE_AUTHORIZATIONS_PATH, PLATFORM_SHARE_RECEIPT_LIFETIME_MS, PLATFORM_NAS_REPORT_PATH, PLATFORM_NAS_AUTHORIZE_PATH, parseNasAuthorization, parseNasReport, PLATFORM_APP_PUSH_CHANNEL_PATH, PLATFORM_APP_PUSH_PREFERENCES_PATH, PLATFORM_APP_PUSH_RESOLVE_PATH, PLATFORM_APP_PUSH_STATUS_PATH, PLATFORM_APP_PUSH_WEBHOOKS_PATH, PLATFORM_APP_PUSH_WEBHOOK_DELETE_PATH, PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH, PLATFORM_APP_PUSH_WEBHOOK_TEST_PATH, PLATFORM_BRIDGE_PUSH_EVENTS_PATH, PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH, PLATFORM_PUSH_CAPABILITIES_PATH, PLATFORM_PUSH_CAPABILITIES_VERSION, PLATFORM_PUSH_CAPABILITIES_VERSION_HEADER, parsePushChannelRequest, parsePushPreferencesRequest, parsePushResolveRequest, parsePushStatusRequest, parsePushEventRequest, parsePushRecipientsRequest, parseWebhookDeleteRequest, parseWebhookSaveRequest, parseWebhookTestRequest, CAP_RESOURCES_V1, CAP_SKILL_LIBRARY_V1, SKILL_LIBRARY_HEADER, parseSkillRequest, skillMethodForPath, } from '@dsh-mobile/protocol';
+import { APP_EVENTS_CAPABILITY, APP_EVENTS_CAPABILITY_HEADER, PRIVATE_APPROVAL_HEADER, APP_EVENT_STREAM_PATH, BOT_CONTROL_MAX_WAIT_MS, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER, BOT_TAILNET_HEADER, BOT_TAILNET_VERSION, PLATFORM_BOT_NODE_OBSERVATION_PATH, PLATFORM_BRIDGE_OBSERVATION_PATH, PLATFORM_APP_BOTS_PATH, PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH, PLATFORM_APP_BOT_PUSH_RESOLVE_PATH, PLATFORM_APP_BOT_PUSH_STATUS_PATH, PLATFORM_APP_BOT_GROUP_PUSH_PREFERENCES_PATH, PLATFORM_APP_BOT_GROUP_PUSH_STATUS_PATH, PLATFORM_BOT_CONNECT_PATH, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH, PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_GROUP_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_NODE_USAGE_PATH, PLATFORM_TRUST_KEYS_PATH, PLATFORM_APP_PERSONAL_BOTS_PATH, PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, PLATFORM_APP_BOT_GROUPS_PATH, PLATFORM_BOT_GROUP_CONNECT_PATH, parseBotSharedGroupConnectRequest, PLATFORM_APP_BOT_DSH_HOSTS_PATH, PLATFORM_APP_BOT_DSH_GRANTS_PATH, PLATFORM_BOT_NODE_DSH_LEASES_PATH, PLATFORM_BOT_NODE_DSH_CONFIG_LEASES_PATH, parseBotDshConfigLeaseRequest, PLATFORM_APP_BOT_SPACES_LIST_PATH, PLATFORM_APP_BOT_SPACES_POLICY_PATH, PLATFORM_SPACES_POLICY_PATH, parsePlatformBotSpaceListRequest, parsePlatformBotSpacePolicyRequest, PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH, PLATFORM_BOT_NODE_TASK_LEASES_PATH, isBotTaskCapabilities, parseBotTaskEndpoint, parseBotTaskDirectoryRequest, parseBotTaskLeaseRequest, parseBotDshEndpoint, parseBotDshGrantRequest, parseBotDshLeaseRequest, parseBotPersonalMutation, parseBotPersonalNodeSyncRequest, botCanonicalJson, isBotNodeId, isPlatformBase64url, parseBotConnectRequest, parseBotNodeChallengeRequest, parseBotNodeControlPollRequest, parseBotNodeHttpSignedProof, parseBotPushEventRequest, parseBotPushPreferencesRequest, parseBotPushResolveRequest, parseBotPushStatusRequest, parseBotGroupPushEventRequest, parseBotGroupPushPreferencesRequest, parseBotGroupPushStatusRequest, parseBotTaskPushCapabilitiesRequest, parsePlatformSessionInventoryReport, parsePlatformSigned, parsePlatformTimeRequest, parseOverlayEnrollRequest, parseOverlayNodeRequest, parsePlatformAppVersionReport, parseSessionShareAuthorizationRequest, platformCanonicalJson, platformShareTargetBytes, PLATFORM_OVERLAY_ENROLL_PATH as enrollPath, PLATFORM_OVERLAY_NODES_PATH as nodePath, PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_BRIDGE_SESSION_REPORTS_PATH, PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_BUSINESS_CONNECT_PATH, PLATFORM_INSTANCE_PRESENCE_HEADER, PLATFORM_INSTANCE_PRESENCE_VERSION, PLATFORM_APP_PROFILE_PATH, PLATFORM_APP_PROFILE_NAME_PATH, PLATFORM_APP_PROFILE_PASSWORD_PATH, PLATFORM_APP_PROFILE_AVATAR_PATH, PLATFORM_APP_ACCOUNT_AVATAR_PATH, PLATFORM_SHARE_AUTHORIZATIONS_PATH, PLATFORM_SHARE_RECEIPT_LIFETIME_MS, PLATFORM_NAS_REPORT_PATH, PLATFORM_NAS_AUTHORIZE_PATH, parseNasAuthorization, parseNasReport, PLATFORM_APP_PUSH_CHANNEL_PATH, PLATFORM_APP_PUSH_PREFERENCES_PATH, PLATFORM_APP_PUSH_RESOLVE_PATH, PLATFORM_APP_PUSH_STATUS_PATH, PLATFORM_APP_PUSH_WEBHOOKS_PATH, PLATFORM_APP_PUSH_WEBHOOK_DELETE_PATH, PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH, PLATFORM_APP_PUSH_WEBHOOK_TEST_PATH, PLATFORM_BRIDGE_PUSH_EVENTS_PATH, PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH, PLATFORM_PUSH_CAPABILITIES_PATH, PLATFORM_PUSH_CAPABILITIES_VERSION, PLATFORM_PUSH_CAPABILITIES_VERSION_HEADER, parsePushChannelRequest, parsePushPreferencesRequest, parsePushResolveRequest, parsePushStatusRequest, parsePushEventRequest, parsePushRecipientsRequest, parseWebhookDeleteRequest, parseWebhookSaveRequest, parseWebhookTestRequest, CAP_RESOURCES_V1, CAP_SKILL_LIBRARY_V1, SKILL_LIBRARY_HEADER, parseSkillRequest, skillMethodForPath, } from '@dsh-mobile/protocol';
 /** Unauthenticated trust health for external monitors. */
 export const PLATFORM_TRUST_HEALTH_PATH = '/healthz/trust';
-import { PlatformOverlay } from "./platform-overlay.js";
+import { PlatformOverlay, overlayView } from "./platform-overlay.js";
 import { PlatformAuth } from "./platform-auth.js";
 import { PlatformBots, PlatformBotProofs } from "./platform-bots.js";
 import { appBotGroupPaths } from "./platform-bot-groups.js";
@@ -236,6 +236,7 @@ export class PlatformApi {
     push;
     bots;
     botPush;
+    botTailnetRoutes;
     appEvents;
     environments;
     // A rejected transaction rolls back its own audit. Record only authenticated principals and fixed error codes.
@@ -260,6 +261,7 @@ export class PlatformApi {
         this.environments = new PlatformEnvironments(store, signing, control);
         this.setup = new PlatformEnvironmentSetup(store, signing, control, this.environments);
         this.library = options.skillLibrary === true;
+        this.botTailnetRoutes = options.botTailnetRoutes;
         this.appEvents = options.appEvents;
         this.push = push;
         this.bots = bots;
@@ -350,6 +352,16 @@ export class PlatformApi {
         return { issuer: deviceId, publicKey: row.public_key, keyFingerprint: row.key_fingerprint, loginSessionId: principal.loginSessionId, subject,
             ...((skillMethodForPath('app', path) || isAppPersonalBotPath(path) || isAppBotDshPath(path) || isAppBotGroupPath(path) || path === PLATFORM_BOT_GROUP_CONNECT_PATH || path === APP_EVENT_STREAM_PATH)
                 && registrationId ? { registrationId } : {}) };
+    }
+    /** The version header negotiates the response shape only. Access has already been checked. */
+    botRoutes(req, response) {
+        const { binding } = response;
+        const tailnetRoute = this.botTailnetRoutes?.get(binding.nodeId);
+        if (!tailnetRoute || binding.transport !== 'public-wss' || header(req, BOT_TAILNET_HEADER) !== BOT_TAILNET_VERSION
+            || overlayView(this.store, binding.registrationId).overlayStatus !== 'enrolled')
+            return response;
+        requirePlatform(tailnetRoute.nodeKeyFingerprint === binding.nodeKeyFingerprint, 'trust/key-conflict');
+        return { ...response, tailnetRoute };
     }
     /** Library mode echo: always on the library channel, on other skill channels when the client asked for it. */
     libraryHeader(req, res, always = false) {
@@ -1109,8 +1121,8 @@ export class PlatformApi {
                 requirePlatform(input);
                 jsonResponse(res, 200, consume(now => {
                     const principal = pushIdentity(input.registrationId);
-                    return this.bots.groupConnect({ ...input, accountId: principal.accountId, loginSessionId: principal.loginId,
-                        deviceId: principal.deviceId, deviceKeyFingerprint: principal.keyFingerprint }, now);
+                    return this.botRoutes(req, this.bots.groupConnect({ ...input, accountId: principal.accountId, loginSessionId: principal.loginId,
+                        deviceId: principal.deviceId, deviceKeyFingerprint: principal.keyFingerprint }, now));
                 }));
                 return;
             }
@@ -1122,7 +1134,7 @@ export class PlatformApi {
                     const current = this.auth.appAccessPrincipal(bearer(req), device.keyFingerprint);
                     requirePlatform(current && device.loginSessionId === current.loginSessionId
                         && context.registrationId === input.registrationId, 'auth/invalid');
-                    return this.bots.botConnect({
+                    return this.botRoutes(req, this.bots.botConnect({
                         accountId: current.account.accountId,
                         loginSessionId: current.loginSessionId,
                         deviceId: device.issuer,
@@ -1130,7 +1142,7 @@ export class PlatformApi {
                         nodeId: input.nodeId,
                         botId: input.botId,
                         registrationId: input.registrationId,
-                    }, now);
+                    }, now));
                 }));
                 return;
             }

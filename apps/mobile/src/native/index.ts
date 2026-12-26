@@ -20,7 +20,7 @@ import { PermissionsAndroid, Platform } from "react-native";
 import type { DeviceCrypto, DeviceIdentity } from "../contracts/crypto.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
 import type { ApkUpdateBridge, UpdateVerifier } from "../contracts/update.ts";
-import type { TailnetRuntime } from "../contracts/tailnet.ts";
+import type { TailnetProbe, TailnetRuntime } from "../contracts/tailnet.ts";
 import {
   PLATFORM_DEFAULT_TIMEOUT_MS,
   PlatformTransportError,
@@ -161,6 +161,7 @@ function toDeviceIdentity(nativeIdentity: NativeDeviceIdentity): DeviceIdentity 
 
 interface SocketState {
   handlers: PinnedSocketHandlers;
+  opened?: boolean;
   /** Only one terminal (`close`/`onClose`) callback may reach JS. */
   closed: boolean;
   /** A `close()` was requested; further `send()` calls are a no-op. */
@@ -177,6 +178,22 @@ function requestAborted(): Error {
 let nextSocketId = 1;
 const socketStates = new Map<number, SocketState>();
 let socketEventSubscription: { remove(): void } | null = null;
+
+function socketProbe(native: DshMobileNativeModule, id: number, state: SocketState): TailnetProbe | undefined {
+  if (!native.tailnetProbePath) return undefined;
+  const current = () => state.opened && !state.closed && !state.closeRequested && socketStates.get(id) === state;
+  return async () => {
+    if (!current()) return { path: "unknown" };
+    try {
+      const sample = await native.tailnetProbePath?.(id);
+      if (current() && sample && (sample.path === "direct" || sample.path === "derp" || sample.path === "peer-relay")
+        && Number.isInteger(sample.latencyMs) && sample.latencyMs > 0 && sample.latencyMs <= 3000) {
+        return { path: sample.path, latencyMs: sample.latencyMs };
+      }
+    } catch { /* Network retirement and unavailable native probes are inconclusive. */ }
+    return { path: "unknown" };
+  };
+}
 
 function describeSocketFailure(event: NativeSocketEvent): string {
   if (event.errorCode === "ERR_TLS_PIN_MISMATCH") {
@@ -195,12 +212,14 @@ function ensureSocketEventSubscription(nativeModule: DshMobileNativeModule): voi
     if (state.closeRequested && event.event !== "close") return;
     switch (event.event) {
       case "open":
+        state.opened = true;
         state.handlers.onOpen?.();
         break;
       case "text":
         state.handlers.onText(event.text ?? "");
         break;
       case "error":
+        state.opened = false;
         state.handlers.onError(describeSocketFailure(event), event.errorCode, {
           httpStatus: event.httpStatus, retryAfterMs: event.retryAfterMs, authorityRefreshing: event.authorityRefreshing,
         });
@@ -301,6 +320,7 @@ export function createNativeTransport(): PinnedTransport {
       });
 
       return {
+        probeTailnetPath: socketProbe(nativeModule, socketId, state),
         async bindControlIdentity(identity) {
           const current = socketStates.get(socketId);
           if (!current || current.closed || current.closeRequested) throw new TransportError("控制连接已结束", false);
@@ -479,6 +499,7 @@ export function createNativeBotTailnetTransport(): Pick<PinnedTransport, "kind" 
       });
 
       return {
+        probeTailnetPath: socketProbe(nativeModule, socketId, state),
         send(text: string): void {
           const current = socketStates.get(socketId);
           if (current === undefined || current.closeRequested) return;

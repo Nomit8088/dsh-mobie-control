@@ -139,6 +139,18 @@ internal object PublicWssPolicyTest {
       check(!PublicWssPolicy.isRedirect(404))
     }
 
+    test("TLS failures, rejected upgrades and socket loss remain distinguishable") {
+      val lost = java.net.SocketException("connection reset")
+      check(PublicWssPolicy.failureCode(lost, null) == "ERR_BOT_NETWORK")
+      check(PublicWssPolicy.failureCode(java.io.EOFException(), null) == "ERR_BOT_NETWORK")
+      check(PublicWssPolicy.failureCode(javax.net.ssl.SSLHandshakeException("certificate"), null) == "ERR_BOT_TLS")
+      check(PublicWssPolicy.failureCode(javax.net.ssl.SSLPeerUnverifiedException("host"), null) == "ERR_BOT_TLS")
+      check(PublicWssPolicy.failureCode(lost, 403) == "ERR_BOT_UPGRADE_REJECTED")
+      check(PublicWssPolicy.failureCode(lost, 302) == PublicWssException.REDIRECT)
+      check(PublicWssPolicy.failureCode(lost, 404) == "ERR_BOT_ENDPOINT_NOT_FOUND")
+      check(PublicWssPolicy.failureCode(lost, 503) == "ERR_BOT_UNAVAILABLE")
+    }
+
     test("generation gate invalidates captured public wss generations on bump") {
       val gate = PlatformGenerationGate("boot-bot-1")
       val captured = gate.current()

@@ -122,6 +122,10 @@ P7 [空间路由](../bot/architecture.md#p7-空间路由与记忆隔离)与 P6 �
 
 ## 弱网恢复与回退
 
+工作台快速切换和短时锁屏后的探活可单独更新 App。新版 Bridge 通过 `host/info` 声明 `session/subscribe-resume/v1`。双方都支持且同一连接中存在可核对的旧记录时才请求[首屏记录复用](protocol.md#572-首屏记录复用)。旧端、窗口滑动、内容变化、重拨和超出缓存预算均走原来的完整快照。没有存储迁移。
+
+Bot 公网入口继续保留。可选的[Bot Tailnet 入口](../gateway/operations.md#bot-可选-tailnet-入口)需要新版 App 和 Gateway、目标节点对应的 TLS 反代及已就绪的手机 Tailnet。旧 App 不发送协商头，旧 Gateway 不返回备用地址，节点沿用现有握手。移除 Gateway 备用配置并重启后，新建连接恢复公网路径。路径诊断需要配套的 Android 原生模块和重新构建的 Tailnet AAR，缺少能力或无有效测量时显示未知。
+
 三端可独立升级。旧 Gateway 缺少协商头时继续 HTTPS 长轮询。新版 Gateway 接受旧 Bridge，更新反代配置后支持[主机控制流](platform.md#bridge-持久控制连接)。反代拒绝升级时 Bridge 回退，恢复旧反代规则即可阻止新的升级。已建连接最长 15 分钟。没有数据表迁移。旧 App 继续按 503 处理，新 App 缺少间隔时默认等待 5 秒。原生响应头和网络事件需要新版 Android 包。
 
 ## 部署与升级组合

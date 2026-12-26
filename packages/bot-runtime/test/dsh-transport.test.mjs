@@ -1,16 +1,12 @@
 import assert from "node:assert/strict";
-import { execFile as execFileCallback } from "node:child_process";
 import { createHash, randomBytes, X509Certificate } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer as createHttpsServer } from "node:https";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { test, before, after } from "node:test";
+import { test, before } from "node:test";
 import { connect as connectTls } from "node:tls";
 import { setTimeout as delay } from "node:timers/promises";
-import { promisify } from "node:util";
 import { BOT_DSH_PATH, BOT_TASK_PATH } from "@dsh-mobile/protocol";
+import { generate } from "selfsigned";
 import { WebSocket, WebSocketServer } from "ws";
 import {
   DSH_TAILNET_RELAY_PATH, DSH_TAILNET_RELAY_SLOTS, DshTailnetRelayServer, openDirectDshSocket, parseDshRelayRequest,
@@ -21,28 +17,19 @@ const HOST = "bridge.example.ts.net";
 const TAILNET_ADDRESS = "100.64.0.7";
 const authToken = randomBytes(32).toString("base64url");
 const noAbort = new AbortController().signal;
-const execFile = promisify(execFileCallback);
 const lookupTailnet = async hostname => {
   assert.equal(hostname, `${HOST}.`);
   return [{ address: TAILNET_ADDRESS, family: 4 }];
 };
-let tlsDir;
 let tls;
 let pin;
 
 before(async () => {
-  tlsDir = await mkdtemp(join(tmpdir(), "dsh-transport-"));
-  const certPath = join(tlsDir, "bridge.pem");
-  const keyPath = join(tlsDir, "bridge-key.pem");
-  await execFile("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=DSH Mobile Bridge",
-    "-keyout", keyPath, "-out", certPath]);
-  const [cert, key] = await Promise.all([readFile(certPath), readFile(keyPath)]);
+  const { cert, private: key } = await generate([{ name: "commonName", value: "DSH Mobile Bridge" }], {
+    keySize: 2048, algorithm: "sha256", notAfterDate: new Date(Date.now() + 86_400_000),
+  });
   tls = { cert, key };
   pin = createHash("sha256").update(new X509Certificate(cert).publicKey.export({ type: "spki", format: "der" })).digest("base64url");
-});
-
-after(async () => {
-  if (tlsDir) await rm(tlsDir, { recursive: true, force: true });
 });
 
 function localTls(expected = TAILNET_ADDRESS) {

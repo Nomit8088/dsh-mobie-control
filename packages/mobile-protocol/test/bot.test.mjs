@@ -400,6 +400,29 @@ describe("bot/v1 cross-platform wire protocol", () => {
     assert.equal(botBindingIdFromDigest(sha256Hex(Buffer.from(rawTuple))), fx.binding.bindingId);
   });
 
+  test("alternate WSS route requires the exact public binding, node key, pin and Tailnet target", () => {
+    const { binding, signedLease: lease } = makeFixture();
+    const { nodeId, nodeKeyFingerprint } = binding;
+    const tailnetRoute = { nodeId, nodeKeyFingerprint, socketUrl: "wss://bot.tail123.ts.net:8443/bot/v1",
+      tlsSpkiSha256B64: base64Encode(randomBytes(32)) };
+    const response = { schemaVersion: 1, binding, lease, presence: { nodeId, state: "online", validForMs: 5_000 }, tailnetRoute };
+    assert.deepEqual(parseBotConnectResponse(response), response);
+    assert.equal(parseBotBinding({ ...binding, tailnetRoute }), null);
+    assert.equal(parseBotConnectRequest({ nodeId, botId: binding.botId, registrationId: binding.registrationId, tailnetRoute }), null);
+    for (const socketUrl of ["ws://100.64.0.1/bot/v1", binding.socketUrl, "wss://127.0.0.1/bot/v1", "wss://10.0.0.1/bot/v1",
+      "wss://100.64.0.1:0/bot/v1", "wss://100.64.0.1/mobile/v3", "wss://user@100.64.0.1/bot/v1", `${tailnetRoute.socketUrl}?key=token`]) {
+      assert.equal(parseBotConnectResponse({ ...response, tailnetRoute: { ...tailnetRoute, socketUrl } }), null, socketUrl);
+    }
+    for (const patch of [{ nodeId: "bn_" + "9".repeat(32) }, { nodeKeyFingerprint: "9".repeat(64) },
+      { tlsSpkiSha256B64: null }, { tlsSpkiSha256B64: "A".repeat(43) }, { tlsSpkiSha256B64: "A".repeat(42) + "B=" }, { extra: true }]) {
+      assert.equal(parseBotConnectResponse({ ...response, tailnetRoute: { ...tailnetRoute, ...patch } }), null);
+    }
+    assert.equal(parseBotConnectResponse({ ...response, tailnetRoute: null }), null);
+    assert.equal(parseBotConnectResponse({ ...response, binding: { ...binding, ...tailnetRoute, transport: "tailnet-wss" } }), null);
+    assert.equal(parseBotConnectResponse({ ...response, binding: { ...binding, grantEpoch: binding.grantEpoch + 1 } }), null);
+    assert.equal(parseBotConnectResponse({ ...response, presence: { ...response.presence, nodeId: "bn_" + "9".repeat(32) } }), null);
+  });
+
   test("verifies Gateway-signed BotLease, BotNodePolicySnapshot, and channel-bound node-proof/app-proof", () => {
     const fx = makeFixture();
 

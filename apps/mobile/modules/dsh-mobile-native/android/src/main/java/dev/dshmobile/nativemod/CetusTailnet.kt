@@ -203,6 +203,19 @@ internal class CetusTailnet private constructor(context: Context) {
     snapshotLocked()
   }
 
+  fun probePath(host: String, port: Int, socketCurrent: () -> Boolean): Map<String, Any>? {
+    val current = synchronized(lock) {
+      if (!enabled || intents.paused || !online || state != "running" || !socketCurrent()) return null
+      node ?: return null
+    }
+    // Stop and network retirement must remain runnable while waiting for the discovery reply.
+    val sample = JSONObject(current.probePathJSON(host, port.toLong()))
+    val path = sample.optString("path")
+    val latency = sample.optInt("latencyMs", -1)
+    if (path !in setOf("direct", "derp", "peer-relay") || latency !in 1..3000) return null
+    return mapOf("path" to path, "latencyMs" to latency)
+  }
+
   private fun enableModeLocked(ticket: Long): Boolean = synchronized(intents) {
     if (!intents.latest(ticket)) return@synchronized false
     persistMode(true, active = node != null)

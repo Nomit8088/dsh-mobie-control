@@ -2,6 +2,7 @@
 import { SCHEDULE_CAPABILITIES } from "./schedules.ts";
 import { CAP_PLUGIN_INTERACTIONS } from "./plugin-interactions.ts";
 import { CAP_DEV_PREVIEW } from "./dev-preview.ts";
+import { CAP_SESSION_RESUME } from "./session-resume.ts";
 
 /** Defaults announced for connection limits; the bridge may narrow them. */
 export const DEFAULT_LIMITS = {
@@ -113,6 +114,7 @@ export const BRIDGE_CAPABILITIES = [
   "session/queue",
   "session/stop",
   "session/subscribe",
+  CAP_SESSION_RESUME,
   "session/activity",
   "session/activity/history",
   "session/activity/send",

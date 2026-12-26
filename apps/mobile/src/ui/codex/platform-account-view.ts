@@ -102,6 +102,10 @@ const timingLabels = { syncTime: "可信时间", binding: "绑定", activate: "�
 const probeLabels = { pong: "收到心跳回应", rpc: "收到业务响应", timeout: "等待超时", closed: "连接结束",
   stale: "连接需要重新验证", cancelled: "探活已取消" } as const;
 const connectLabels = { connected: "连接成功", failed: "连接失败", cancelled: "连接已取消" } as const;
+const closeLabels = { network: "网络中断", idle: "空闲超时", timeout: "心跳超时", auth: "授权失效", protocol: "协议错误",
+  released: "已主动释放", unknown: "原因未知" } as const;
+const sessionLabels = { snapshot: "新快照", resumed: "复用历史记录", history: "历史读取", failed: "同步失败" } as const;
+const routeLabels = { direct: "直连", derp: "DERP 中继", "peer-relay": "对端中继", unknown: "未知" } as const;
 
 export function diagnosticLines(entries: readonly PlatformRequestDiagnostic[]): string[] {
   const requests = entries.filter(entry => !entry.connection).slice(-5);
@@ -110,6 +114,19 @@ export function diagnosticLines(entries: readonly PlatformRequestDiagnostic[]): 
     const total = `${entry.durationMs} ms`;
     const detail = entry.connection;
     if (detail?.path === "mobile/v3 foreground probe") return [at, "mobile/v3 前台探活", probeLabels[detail.outcome], total].join(" · ");
+    if (detail?.path === "bot/v1 probe") return [at, "Bot 探活", probeLabels[detail.outcome], total].join(" · ");
+    if (detail?.path === "mobile/v3 path" || detail?.path === "bot/v1 path") {
+      const label = detail.path === "bot/v1 path" ? "Bot 路径" : "工作台路径";
+      return [at, label, routeLabels[detail.route], ...(detail.route === "unknown" ? [] : [total])].join(" · ");
+    }
+    if (detail?.path === "mobile/v3 close" || detail?.path === "bot/v1 close") {
+      return [at, detail.path === "bot/v1 close" ? "Bot 连接结束" : "工作台连接结束", closeLabels[detail.reason]].join(" · ");
+    }
+    if (detail?.path === "mobile/v3 session") return [at, "工作台会话", detail.warm ? "已显示最近内容" : "打开会话",
+      sessionLabels[detail.outcome], total].join(" · ");
+    if (detail?.path === "bot/v1 connect") return [at, "Bot 已连接", detail.route === "tailnet-wss" ? "Tailnet" :
+      detail.fallback ? "回退公网" : "公网", total].join(" · ");
+    if (detail?.path === "bot/v1 retry") return [at, "Bot 重连", `第 ${detail.attempt} 次`, `等待 ${detail.delayMs} ms`].join(" · ");
     if (detail && "stages" in detail) {
       const stages = Object.entries(timingLabels).flatMap(([stage, label]) => {
         const duration = detail.stages[stage as keyof typeof timingLabels];

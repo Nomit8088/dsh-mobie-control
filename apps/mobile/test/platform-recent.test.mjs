@@ -45,12 +45,60 @@ function event(seq, type, data) {
   return { type: "event", event: { type, seq, time: NOW + seq, data } };
 }
 
+test("ephemeral reading and editing stay in memory and expire with access, registration and login", async () => {
+  const storage = memory();
+  const cache = new PlatformRecentSessions(storage, () => NOW);
+  await cache.init(OWNER);
+  const binding = scope();
+  const get = () => cache.readerFor(HOST_ID, "S", binding.bindingId);
+  const open = epoch => {
+    cache.confirmRegistration({ ...REGISTRATION, epoch });
+    cache.recordConnection(binding, "电脑", true);
+    cache.reconcileLists(binding, [{ sessionId: "S" }], []);
+  };
+  open(REGISTRATION.epoch);
+  const reader = get();
+  reader.offset = 200;
+  reader.draft = { saved: "", text: "ephemeral-value" };
+  cache.recordOpened(binding, { sessionId: "S" });
+  await setImmediate();
+  assert.doesNotMatch(storage.snapshot(), /ephemeral-value/);
+  assert.equal(get(), reader);
+  assert.equal(cache.readerFor(HOST_ID, "S", "wrong-binding"), undefined);
+  cache.forgetSession(binding, "S");
+  assert.equal(get(), undefined);
+  open(REGISTRATION.epoch);
+  assert.deepEqual(get(), { offset: 0 });
+  get().offset = 300;
+  open(REGISTRATION.epoch + 1);
+  assert.deepEqual(get(), { offset: 0 });
+  cache.setSession({ ...OWNER, loginSessionId: `ls_${"M".repeat(22)}` });
+  assert.equal(get(), undefined);
+});
+
 async function openCache(storage = memory()) {
   const cache = new PlatformRecentSessions(storage, () => NOW);
   await cache.init(OWNER);
   cache.confirmRegistration(REGISTRATION);
   return cache;
 }
+
+test("a sixth reader evicts the least recently used position and edit, not the last one revisited", async () => {
+  const cache = await openCache();
+  const binding = scope();
+  cache.recordConnection(binding, "Computer", true);
+  cache.reconcileLists(binding, ["A", "B", "C", "D", "E", "F"].map(sessionId => ({ sessionId })), []);
+  const reader = id => cache.readerFor(HOST_ID, id, binding.bindingId);
+  for (const id of ["A", "B", "C", "D", "E"]) {
+    reader(id).offset = 400;
+    reader(id).draft = { saved: "", text: id, limit: 4000, rich: false };
+  }
+  const first = reader("A");
+  reader("F");
+  assert.deepEqual(reader("B"), { offset: 0 });
+  assert.equal(reader("A"), first);
+  assert.equal(first.draft.text, "A");
+});
 
 test("migrates v1 without inventing cached lists or history and clears rehydration mismatches", async () => {
   const storage = memory(legacyHost());

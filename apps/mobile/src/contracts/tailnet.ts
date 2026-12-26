@@ -1,6 +1,10 @@
 /** The app-local network node is independent of bridge pairing and phone permissions. */
 export type TailnetState = "stopped" | "starting" | "needs_login" | "needs_approval" | "running" | "error";
 
+/** One Tailscale discovery reply. No public endpoint, peer identity or relay details. */
+export type TailnetPath = { path: "direct" | "derp" | "peer-relay"; latencyMs: number } | { path: "unknown" };
+export type TailnetProbe = () => Promise<TailnetPath>;
+
 export interface TailnetSnapshot {
   state: TailnetState;
   /** True only when tsnet reports Self.Online while BackendState is Running. */

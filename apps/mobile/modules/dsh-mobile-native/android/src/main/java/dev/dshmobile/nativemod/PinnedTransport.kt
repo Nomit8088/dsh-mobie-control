@@ -40,7 +40,7 @@ internal class PinnedTransport(
   private val emitEvent: (Map<String, Any?>) -> Unit
 ) {
   private val sockets = ConcurrentHashMap<Int, WebSocket>()
-  private val socketClients = ConcurrentHashMap<Int, PinnedClient>()
+  private val socketClients = ConcurrentHashMap<Int, PinnedWebSocketListener>()
   private val terminatedSocketIds = ConcurrentHashMap.newKeySet<Int>()
   private val calls = ConcurrentHashMap<Int, okhttp3.Call>()
   private val cancelledRequests = java.util.TreeSet<Int>()
@@ -186,8 +186,8 @@ internal class PinnedTransport(
     }
     val pinnedClient = clients.get(expectedSpkiB64, request.url.host)
     if (!operationIsCurrent() || !pinnedClient.isCurrent()) throw PinnedTransportException("ERR_SOCKET_CLOSED", "网络连接已更新")
-    socketClients[socketId] = pinnedClient
     val listener = PinnedWebSocketListener(socketId, pinnedClient, operationIsCurrent)
+    socketClients[socketId] = listener
     // Store the handle before the asynchronous handshake so close()/send() can address it.
     val webSocket = pinnedClient.webSocketClient.newWebSocket(request, listener)
     sockets[socketId] = webSocket
@@ -197,6 +197,16 @@ internal class PinnedTransport(
       socketClients.remove(socketId)
       webSocket.cancel()
     }
+  }
+
+  /** JS can select only an existing socket. Never accept a host or address from a diagnostic request. */
+  fun probeTailnetPath(socketId: Int, probe: (String, Int, () -> Boolean) -> Map<String, Any>?): Map<String, Any>? {
+    val socket = sockets[socketId] ?: return null
+    val listener = socketClients[socketId] ?: return null
+    fun current() = !disposed && sockets[socketId] === socket && socketClients[socketId] === listener && listener.canProbe()
+    val url = socket.request().url
+    if (!current() || (url.encodedPath != "/mobile/v3" && url.encodedPath != "/bot/v1")) return null
+    return probe(url.host, url.port, ::current)?.takeIf { current() }
   }
 
   fun sendSocket(socketId: Int, text: String) {
@@ -247,7 +257,7 @@ internal class PinnedTransport(
 
   /** Node changes retire its pools and control sockets without touching system/Gateway routes. */
   fun retireTailnet() {
-    socketClients.entries.filter { it.value.usesTailnet }.forEach { closeSocket(it.key, 1006, "network-retired") }
+    socketClients.entries.filter { it.value.pinnedClient.usesTailnet }.forEach { closeSocket(it.key, 1006, "network-retired") }
     clients.retireTailnet()
   }
 
@@ -270,9 +280,12 @@ internal class PinnedTransport(
 
   private inner class PinnedWebSocketListener(
     private val socketId: Int,
-    private val pinnedClient: PinnedClient,
+    val pinnedClient: PinnedClient,
     private val operationIsCurrent: () -> Boolean
   ) : WebSocketListener() {
+    @Volatile private var open = false
+    fun canProbe() = open && pinnedClient.usesTailnet && operationIsCurrent() && pinnedClient.isCurrent()
+
     private fun canPublish(webSocket: WebSocket): Boolean {
       if (!disposed && !terminatedSocketIds.contains(socketId) && operationIsCurrent() && pinnedClient.isCurrent()) return true
       webSocket.cancel()
@@ -281,7 +294,9 @@ internal class PinnedTransport(
     }
 
     override fun onOpen(webSocket: WebSocket, response: Response) {
-      if (canPublish(webSocket)) emitSocketEvent(socketId, "open")
+      if (!canPublish(webSocket)) return
+      open = true
+      emitSocketEvent(socketId, "open")
     }
 
     override fun onMessage(webSocket: WebSocket, text: String) {
@@ -301,6 +316,7 @@ internal class PinnedTransport(
     }
 
     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+      open = false
       stopControlSocket(socketId)
       // Complete the closing handshake; OkHttp then calls onClosed.
       try {
@@ -332,6 +348,10 @@ internal class PinnedTransport(
         val errorCode = when (httpStatus) {
           404 -> "ERR_BRIDGE_ENDPOINT_NOT_FOUND"
           503 -> "ERR_BRIDGE_UNAVAILABLE"
+          null -> if (webSocket.request().url.encodedPath == "/bot/v1" &&
+            (t is java.net.SocketException || t is java.net.SocketTimeoutException || t is java.net.UnknownHostException)) {
+            "ERR_BOT_NETWORK"
+          } else "ERR_TRANSPORT"
           else -> "ERR_TRANSPORT"
         }
         if (httpStatus != null) {

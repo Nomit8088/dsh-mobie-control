@@ -1,5 +1,6 @@
 /** Business method args and values (docs/shared/protocol.md §5, §7). */
 import type { SessionAttachmentArgs, SessionAttachmentValue } from "./session-attachment.ts";
+import type { SessionResume } from "./session-resume.ts";
 import type { TurnDiffArgs, TurnDiffPatch, TurnDiffPatchArgs, TurnDiffSummary } from "./turn-diff.ts";
 import type { WorkspaceReviewMethodArgsMap, WorkspaceReviewMethodValueMap } from "./workspace-review.ts";
 import type { DevPreviewMethodArgsMap, DevPreviewMethodValueMap } from "./dev-preview.ts";
@@ -475,6 +476,7 @@ export interface MethodArgsMap extends DeviceControlMethodArgsMap, ScheduleMetho
         assistantStream?: boolean;
         maxMessages?: number;
         turnWindow?: number;
+        resume?: SessionResume;
     };
     "session/unsubscribe": {
         subId: string;
@@ -684,9 +686,11 @@ export type MethodValueMap = DeviceControlMethodValueMap & ScheduleMethodValueMa
     "session/stop": {
         accepted: true;
     };
+    /** With resumedDigest, prepend the offered records and verify the complete window before applying it. */
     "session/subscribe": {
         subId: string;
         snapshot: SessionSnapshot;
+        resumedDigest?: string;
     };
     "session/unsubscribe": Record<string, never>;
     "session/projections": ProjectionValue;

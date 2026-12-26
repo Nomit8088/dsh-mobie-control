@@ -2,10 +2,8 @@
  * App bootstrap (Lead-owned integration point).
  *
  * Wires the real platform pieces into the UI store dependency container
- * (`src/store/deps.ts`). The hosted product has exactly one connection path: the
- * Gateway-managed platform account mints a one-time tailnet enrollment for this
- * phone, and business traffic runs over that node. No QR pairing, host store or
- * manual tailnet login exists any more.
+ * (`src/store/deps.ts`). Workbench traffic uses the Gateway-managed tailnet node.
+ * Bot sessions can use a public route without enrolling the phone.
  *
  *   native module → Ed25519 device crypto + update bridge
  *   expo-secure-store → settings/grants + platform store
@@ -19,6 +17,7 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import { isPushEventId, utf8 } from "@dsh-mobile/protocol";
 
 import type { KeyValueStore } from "./contracts/storage.ts";
+import type { TailnetProbe } from "./contracts/tailnet.ts";
 import type { ApkUpdateBridge, AppBuildInfo } from "./contracts/update.ts";
 import type { AppDependencies, OfflineAssistantTurn } from "./store/deps.ts";
 import { mobileConnectSnapshot } from "./diagnostics/mobile-connect.ts";
@@ -239,6 +238,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       const botTailnetTransport = createNativeBotTailnetTransport();
       const platformClient = createPlatformAccountClient({
         transport: platformTransport,
+        isBotTailnetReady: registrationId => platformOverlay?.getReadyRegistrationId() === registrationId,
         crypto,
         store: platformStorage,
         origin: platformOrigin,
@@ -330,6 +330,17 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         personalStorage: platformStorage,
         appearanceStorage: settingsStore,
         stopComputerStreams: () => { void stopAllNativeBotComputerStreams(); },
+        onConnectionEvent: event => {
+          const generation = platformClient.currentGeneration();
+          if (event.kind === "connected") platformClient.recordConnectionDiagnostic({ path: "bot/v1 connect",
+            durationMs: event.durationMs, route: event.route, fallback: event.fallback }, generation);
+          else if (event.kind === "probe") platformClient.recordConnectionDiagnostic({ path: "bot/v1 probe",
+            durationMs: event.durationMs, outcome: event.outcome }, generation);
+          else if (event.kind === "retry") platformClient.recordConnectionDiagnostic({ path: "bot/v1 retry",
+            durationMs: 0, attempt: event.attempt, delayMs: event.delayMs }, generation);
+          else if (event.kind === "closed") platformClient.recordConnectionDiagnostic({ path: "bot/v1 close",
+            durationMs: 0, reason: event.reason }, generation);
+        },
         onNotificationSignal: (event) => {
           const targetKey = botTargetKey(event.nodeId, event.botId);
           if (event.action === "revoke") {
@@ -506,6 +517,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         appEventStream?.syncSession();
       });
       const defaultNetwork = observeDefaultNetwork(nativeModule);
+      localBotStore.setNetworkState(defaultNetwork.getSnapshot());
       platformBusiness = new PlatformBusinessStore({
         defaultNetwork,
         account: platformClient,
@@ -602,6 +614,13 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       const workbench = createWorkbenchAvailability({ account: platformClient, computers, recent, business });
       platformOverlay = new PlatformOverlay(platformClient, tailnet, {
         overlayRequired: workbench.getSnapshot(),
+        getTailnetProbes: () => [business.getTailnetProbe(), localBotStore.getTailnetProbe()],
+        onTailnetPath: (probe, sample) => {
+          const path = business.getTailnetProbe() === probe ? "mobile/v3 path" :
+            localBotStore.getTailnetProbe() === probe ? "bot/v1 path" : undefined;
+          if (path) platformClient.recordConnectionDiagnostic({ path, route: sample.path,
+            durationMs: sample.path === "unknown" ? 0 : sample.latencyMs }, platformClient.currentGeneration());
+        },
         onRegistrationChecked: registration => {
           if (!registration) {
             appEventStream?.invalidate();
@@ -626,6 +645,16 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         },
       });
       const overlay = platformOverlay;
+      for (const [subscribe, getProbe] of [[business.subscribe, business.getTailnetProbe],
+        [localBotStore.subscribeTailnetProbe, localBotStore.getTailnetProbe]] as const) {
+        let last: TailnetProbe | undefined;
+        subscribe(() => {
+          const probe = getProbe();
+          if (probe === last) return;
+          last = probe;
+          overlay.peerConnected(probe);
+        });
+      }
       workbench.subscribe(() => overlay.setOverlayRequired(workbench.getSnapshot()));
       platformBackground = new PlatformBackground({
         admission: () => {
@@ -651,7 +680,13 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         onPreferenceSaved: () => platformPush?.applyLocalIntents() ?? Promise.resolve(),
       });
       const background = platformBackground;
-      defaultNetwork.subscribe(() => background.schedule());
+      defaultNetwork.subscribe(() => {
+        const network = defaultNetwork.getSnapshot();
+        localBotStore.setNetworkState(network);
+        if (network !== "unknown") overlay.networkChanged(network === "online");
+        if (network === "online") business.networkRestored();
+        background.schedule();
+      });
       computers.subscribe(() => background.schedule());
       overlay.subscribe(() => background.schedule());
       background.subscribe(() => {

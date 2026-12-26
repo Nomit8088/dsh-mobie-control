@@ -108,11 +108,22 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
     return inFlight.current;
   }
 
-  async function refresh() {
+  function refresh() {
+    if (inFlight.current || drag.isDragging() || !current()) return;
+    if (rowRefresh.current) return rowRefresh.current;
+    setNotice("");
+    // Directory reads serialize with edits and reordering, but never take the tap lock.
+    rowRefresh.current = refreshDirectory().catch(error => {
+      if (current() && homeVisible.current) setNotice(failureLabel(error, "暂时无法读取会话数据"));
+    }).finally(() => { rowRefresh.current = null; });
+    return rowRefresh.current;
+  }
+
+  async function refreshDirectory() {
     setRefreshing(true);
     try {
       await business.loadCapabilities();
-      if (current() && homeVisible.current) await business.listSessions();
+      if (current() && homeVisible.current && business.getSnapshot().sessionId === null) await business.listSessions(true);
       if (current() && homeVisible.current) {
         const workspaceId = initialListComplete ? null : readPreferredWorkspace();
         const snapshot = business.getSnapshot();
@@ -131,7 +142,7 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
   useEffect(() => {
     if (!visible || initialized.current) return;
     initialized.current = true;
-    run(refresh);
+    void refresh();
   }, [business, visible]);
 
   useEffect(() => {
@@ -145,7 +156,7 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
       if (disposed || rowRefresh.current || drag.isDragging() || AppState.currentState !== "active") return;
       const snapshot = business.getSnapshot();
       if (snapshot.active !== owner || snapshot.sessionId !== null || !snapshot.caps.includes("session/list")) return;
-      rowRefresh.current = business.listSessions().catch(() => {
+      rowRefresh.current = business.listSessions(true).catch(() => {
         // Preserve the displayed rows. Pull-to-refresh can report connection errors.
       }).finally(() => { rowRefresh.current = null; });
     }
@@ -279,14 +290,14 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
   }
 
   function openSession(open: () => Promise<void>, fallback: string) {
+    if (inFlight.current || drag.isDragging() || !homeVisible.current || !current() || AppState.currentState !== "active") return;
     Keyboard.dismiss();
-    run(async () => {
-      try { await open(); }
-      catch (error) {
-        // The chat screen displays a history error once its selection is open.
-        if (business.getSnapshot().sessionId === null) throw error;
-      }
-    }, fallback);
+    // Selection is synchronous. A row refresh or a previous read must not own the next tap.
+    const opening = open();
+    const selected = business.getSnapshot().sessionId;
+    void opening.catch((error) => {
+      if (!selected && current() && homeVisible.current && business.getSnapshot().sessionId === null) setNotice(failureLabel(error, fallback));
+    });
   }
 
   function manage(row: PlatformBusinessSession) {
@@ -311,7 +322,7 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
     {renderHeader()}
     {notice ? <View style={{ paddingHorizontal: metrics.space.lg, gap: metrics.space.sm }}>
       <Hint accessibilityLiveRegion="polite">{notice}</Hint>
-      <ActionButton label="重试同步" size="sm" style={{ alignSelf: "flex-start" }} disabled={busy} onPress={() => run(refresh)} />
+      <ActionButton label="重试同步" size="sm" style={{ alignSelf: "flex-start" }} disabled={busy} onPress={refresh} />
     </View> : null}
     {renderCachedSessions(notice ? null : <View style={styles.syncStatus}>
       <ActivityIndicator size="small" color={colors.textSecondary} /><Text accessibilityLiveRegion="polite" style={muted}>同步中</Text>
@@ -433,8 +444,8 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
             setSheet("schedules");
             run(async () => { await business.loadSchedules(); }, "无法读取定时计划");
           } : null}
-          onRefresh={() => run(refresh)} />}
-        {search && <IconAction label="刷新会话" disabled={busy} onPress={() => run(refresh)}><RefreshIcon size={18} color={colors.textSecondary} /></IconAction>}
+          onRefresh={refresh} />}
+        {search && <IconAction label="刷新会话" disabled={busy} onPress={refresh}><RefreshIcon size={18} color={colors.textSecondary} /></IconAction>}
         {canCreate && <ScalePressable accessibilityRole="button" accessibilityLabel="新建会话" accessibilityState={{ disabled: busy }}
           disabled={busy} onPress={createSession} containerStyle={styles.createButton} hitSlop={{ top: 2, bottom: 2 }}
           style={({ pressed }) => ({
@@ -476,7 +487,7 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
         style={{ alignSelf: "center", marginTop: metrics.space.lg }} />
     : undefined;
 
-  const listRefreshControl = <RefreshControl enabled={drag.activeId === null && sheet === null} refreshing={refreshing && rows !== null} onRefresh={() => run(refresh)} colors={[colors.text]} tintColor={colors.text} />;
+  const listRefreshControl = <RefreshControl enabled={drag.activeId === null && sheet === null} refreshing={refreshing && rows !== null} onRefresh={refresh} colors={[colors.text]} tintColor={colors.text} />;
 
   return <>
     {renderHeader(caps.includes("session/search") ? () => {

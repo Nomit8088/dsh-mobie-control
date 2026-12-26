@@ -159,6 +159,12 @@ Web 配置页展示 `.volatile()` 字段。基础设施和平台身份用 DSH pr
 
 数据目录保存本机授权数据、主机身份、TLS 材料和管理凭据。保留该目录以维持原宿主身份。开发探针用独立 `DSH_HOME` 或 `dataDir`。
 
+### 首屏记录复用
+
+切回会话或解锁后，若 App 仍保留同一授权范围内的首屏记录，可按[订阅协议](../shared/protocol.md#572-首屏记录复用)提供记录摘要。[会话适配器](../../packages/dsh-mobile-bridge/src/sessions.ts)仍向宿主请求新 `follow`，先执行原有字节预算和权限检查，再省去内容一致的记录前缀。实时投影、助手流基线和后续帧均来自新订阅。Bridge 无需保存手机上次的快照。旧端、窗口左端移动或内容改变时仍发送完整首屏。
+
+从仓库根目录运行 `node --test --test-isolation=none packages/mobile-protocol/test/session-resume.test.mjs packages/dsh-mobile-bridge/test/session-resume.test.mjs`，核对合成响应字节数、追加记录、同游标改写、裁剪和打开期间撤权。真机锁屏恢复另验网络时延及流式显示。
+
 ## 平台控制消费端
 
 电脑通过官方 Tailscale 客户端入网。`platformOrigin` 和 `platformId` 分别与 Gateway 和 App 所用的公网 HTTPS origin 和身份一致。Bridge 从该 origin 获取签名密钥并轮询策略。模式 `applied` 只在本地持久化中心签名的完整提案后 ACK。`/mobile/v3` 升级前检查实例授权，连接中每次业务请求及发布也要核对 binding、证书、租约、登录期限和当前策略。[共享协议](../shared/protocol.md) · [安全模型](../shared/security.md)

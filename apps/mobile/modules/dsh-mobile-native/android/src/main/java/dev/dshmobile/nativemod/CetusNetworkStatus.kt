@@ -20,7 +20,7 @@ internal class CetusNetworkStatus(context: Context, private val changed: () -> U
       override fun onLost(network: Network) = update { policy.onLost(token, network) }
       // Only Android 10+ supplies this per-UID fact. No callback means unknown, not false.
       override fun onBlockedStatusChanged(network: Network, blocked: Boolean) = update {
-        if (Build.VERSION.SDK_INT >= 29) policy.onBlocked(token, network, blocked)
+        Build.VERSION.SDK_INT >= 29 && policy.onBlocked(token, network, blocked)
       }
     }
     try {
@@ -36,13 +36,8 @@ internal class CetusNetworkStatus(context: Context, private val changed: () -> U
 
   fun facts(): Map<String, Boolean> = synchronized(lock) { policy.facts() }
 
-  private fun update(applyChange: () -> Unit) {
-    val notify = synchronized(lock) {
-      val before = policy.facts()
-      applyChange()
-      before != policy.facts()
-    }
-    if (notify) changed()
+  private fun update(applyChange: () -> Boolean) {
+    if (synchronized(lock, applyChange)) changed()
   }
 
   fun stop() = synchronized(lock) {

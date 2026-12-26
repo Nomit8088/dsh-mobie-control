@@ -190,12 +190,7 @@ internal class PublicWssTransport(
         return
       }
       val httpStatus = response?.code
-      val errorCode = when {
-        httpStatus != null && PublicWssPolicy.isRedirect(httpStatus) -> PublicWssException.REDIRECT
-        httpStatus == 404 -> "ERR_BOT_ENDPOINT_NOT_FOUND"
-        httpStatus == 503 -> "ERR_BOT_UNAVAILABLE"
-        else -> PublicWssException.NETWORK
-      }
+      val errorCode = PublicWssPolicy.failureCode(t, httpStatus)
       if (httpStatus != null) {
         emitSocketEvent(
           socketId,

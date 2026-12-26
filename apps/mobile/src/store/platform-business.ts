@@ -119,6 +119,8 @@ import { DEFAULT_ATTACHMENT_LIMITS, makeAttachmentLocalId } from "../attachments
 import { NewSessionDrafts, type NewSessionDraft, type NewSessionDraftPending, type NewSessionDraftTarget } from "../chat/new-session-draft.ts";
 import { composerPrompt, draftKey, isDraftSkillName, type PersistedDraft, type PersistedDraftAttachment } from "../chat/draft.ts";
 import { existingDraftStorage } from "../chat/existing-draft-storage.ts";
+import { prepareSessionResume } from "../protocol/session-resume.ts";
+import { SessionWindows } from "./platform-business/session-windows.ts";
 import { chatTurnActive, createChatReducer } from "../chat/index.ts";
 import { latestTurnRunning } from "../chat/transcript.ts";
 import type { QueuedMessageView } from "../chat/queue.ts";
@@ -294,6 +296,7 @@ export class PlatformBusinessStore {
     cleanup: ReturnType<typeof setTimeout>;
   }>();
   private chatReducer: ChatReducer | null = null;
+  private readonly sessionWindows = new SessionWindows();
   private readonly attachmentStops = new Map<string, AbortController>();
   private readonly sessionAttachmentCache = new Map<string, { scopeKey: string; sessionId: string; value: SessionAttachmentData }>();
   private readonly compactionAttempts = new Map<string, {
@@ -326,14 +329,18 @@ export class PlatformBusinessStore {
           options.account.currentGeneration());
       },
       onFrame: (connection, frame) => this.receiveConnectionNotification(connection, frame),
-      onClosed: connection => {
+      onClosed: (connection, reason) => {
         void options.notifications?.unbindScope(connection.identity, connection.identity).catch(() => {});
+        if (reason !== "released" && this.currentSubject(connection.subject)) {
+          options.account.recordConnectionDiagnostic({ path: "mobile/v3 close", durationMs: 0, reason }, options.account.currentGeneration());
+        }
       },
     });
     this.newSessionDrafts = new NewSessionDrafts(options.newSessionSettings ?? options.settings);
   }
 
   readonly getSnapshot = (): PlatformBusinessState => this.state;
+  readonly getTailnetProbe = () => this.active?.isCurrent() ? this.active.connection.probeTailnetPath : undefined;
 
   readonly subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
@@ -358,14 +365,6 @@ export class PlatformBusinessStore {
       this.chatTimer = null;
     }
     this.chatQueued = null;
-  }
-
-  private bindChat(sessionId: string): ChatReducer {
-    this.releaseChat();
-    const reducer = createChatReducer(sessionId);
-    this.chatReducer = reducer;
-    this.stopChat = reducer.subscribe((state) => this.noteChat(state));
-    return reducer;
   }
 
   private noteChat(state: ChatViewState): void {
@@ -411,6 +410,7 @@ export class PlatformBusinessStore {
 
   disconnect(): void {
     this.options.stopDevPreviews?.();
+    this.sessionWindows.clear();
     for (const controller of this.overviewControllers) controller.abort();
     this.overviewControllers.clear();
     for (const stop of this.attachmentStops.values()) stop.abort();
@@ -628,6 +628,10 @@ export class PlatformBusinessStore {
 
   setForeground(foreground: boolean): void {
     this.connections.setForeground(foreground);
+  }
+
+  networkRestored(): void {
+    this.connections.networkRestored();
   }
 
   invalidateConnections(): void {
@@ -953,6 +957,7 @@ export class PlatformBusinessStore {
     if (retired.has(sessionId)) return;
     retired.add(sessionId);
     const { identity } = connection;
+    if (this.active?.connection === connection) this.sessionWindows.remove(sessionId);
     this.compactionAttempts.delete(this.compactionAttemptKey(connection, sessionId));
     this.options.recent?.forgetSession(identity, sessionId);
     this.options.outbox?.forgetSession(identity, sessionId);
@@ -1423,9 +1428,10 @@ export class PlatformBusinessStore {
     };
   }
 
-  async listSessions(): Promise<void> {
+  async listSessions(homeOnly = false): Promise<void> {
     const active = this.requireSessionRead();
     const sequence = ++this.listGeneration;
+    const selection = this.historyGeneration;
     const requestedFilter = this.state.archivedFilter;
     const [response, registry] = await Promise.all([
       this.state.caps.includes("session/list")
@@ -1434,7 +1440,7 @@ export class PlatformBusinessStore {
       this.state.caps.includes(CAP_WORKSPACE_LIST) ? active.rpc.request(CAP_WORKSPACE_LIST, {}) : null,
     ]);
     this.requireActive(active);
-    if (sequence !== this.listGeneration) return;
+    if (sequence !== this.listGeneration || (homeOnly && selection !== this.historyGeneration)) return;
     if ((this.state.caps.includes("session/list") && !Array.isArray(response?.items)) ||
       (this.state.caps.includes(CAP_WORKSPACE_LIST) && !Array.isArray(registry?.items))) throw badFrame();
     const workspaces: PlatformWorkspace[] | null = registry?.items.map((row: unknown) => {
@@ -1461,6 +1467,7 @@ export class PlatformBusinessStore {
       this.options.recent?.reconcileLists(active.identity, sessions, workspaces);
     }
     const currentIds = new Set(parsedSessions?.map(({ sessionId }) => sessionId));
+    this.sessionWindows.retain(currentIds);
     const workspaceId = workspaces?.some((row) => row.workspaceId === this.state.workspaceId) ? this.state.workspaceId : null;
     const selected = this.state.sessionId;
     if (requestedFilter !== "only" && selected !== null && !sessions?.some((row) => row.sessionId === selected &&
@@ -1518,11 +1525,24 @@ export class PlatformBusinessStore {
     }
   }
 
-  closeSelection(): void {
+  private leaveSelection(): void {
+    const active = this.active;
+    if (active && this.chatReducer && this.state.sessionId && this.hasSession(active, this.state.sessionId)) {
+      this.sessionWindows.remember(this.chatReducer.getState());
+    }
     ++this.historyGeneration;
-    this.sessionAttachmentCache.clear();
     this.resetFile();
-    if (this.active) this.dropFollow(this.active);
+    if (active) {
+      // A late response must release its own subId, but must not block a newer selection.
+      active.followAttempt = undefined;
+      active.followOpening = undefined;
+      this.dropFollow(active);
+    }
+  }
+
+  closeSelection(): void {
+    this.sessionAttachmentCache.clear();
+    this.leaveSelection();
     this.publish({ ...this.state, ...emptySelection });
   }
 
@@ -1544,10 +1564,10 @@ export class PlatformBusinessStore {
     const workspaceId = this.state.workspaceId;
     const nextWorkspaceId = pendingFocus === null && workspaceId !== null &&
       !this.state.sessions?.some((row) => row.sessionId === sessionId && row.workspaceId === workspaceId) ? null : workspaceId;
-    ++this.historyGeneration;
-    this.resetFile();
-    this.dropFollow(active);
-    this.publish({ ...this.state, ...emptySelection, workspaceId: nextWorkspaceId, sessionId, pendingFocus, historyStatus: "loading" });
+    this.leaveSelection();
+    const previewChat = this.sessionWindows.get(sessionId)?.preview;
+    const started = platformMonotonicNow();
+    this.publish({ ...this.state, ...emptySelection, workspaceId: nextWorkspaceId, sessionId, pendingFocus, previewChat, historyStatus: "loading" });
     const guard = this.selection(active, sessionId);
     try {
       if (this.state.caps.includes("session/subscribe")) await this.followSession(isCurrent);
@@ -1557,7 +1577,12 @@ export class PlatformBusinessStore {
         if (summary) this.options.recent?.recordOpened(active.identity, summary);
       }
     } catch (error) {
-      if (guard.request.isCurrent() && this.state.history === null) this.publish({ ...this.state, historyStatus: "failed" });
+      if (guard.request.isCurrent() && this.state.history === null) {
+        this.sessionWindows.remove(sessionId);
+        this.publish({ ...this.state, historyStatus: "failed", previewChat: undefined });
+        this.options.account.recordConnectionDiagnostic({ path: "mobile/v3 session", outcome: "failed",
+          durationMs: platformElapsedMs(started), warm: !!previewChat }, this.options.account.currentGeneration());
+      }
       throw error;
     }
   }
@@ -1579,23 +1604,35 @@ export class PlatformBusinessStore {
     if (this.state.following) this.publish({ ...this.state, following: false });
     const opening = { sessionId, events: [] as Record<string, unknown>[] };
     active.followOpening = opening;
-    active.followAttempt = (async () => {
+    const started = platformMonotonicNow();
+    const previous = this.sessionWindows.get(sessionId);
+    const attempt = (async () => {
       // An obsolete successful subscribe still needs to release its host subscription.
-      const response = await guard.settle(active.rpc.request("session/subscribe", { sessionId, assistantStream: true, maxMessages: 40 }), true);
+      const resume = prepareSessionResume(this.state.caps, sessionId, previous?.records);
+      const response = await guard.settle(active.rpc.request("session/subscribe", { sessionId, assistantStream: true, maxMessages: 40, ...resume.args }), true);
       const subId = typeof response?.subId === "string" && response.subId.length > 0 ? response.subId : undefined;
       try {
         guard.check();
         if (!isCurrent()) throw lostSession();
-        const { snapshot } = response;
+        const snapshot = resume.restore(response);
         if (!subId || !snapshot || !Number.isSafeInteger(snapshot.cursor) || snapshot.cursor < 0
           || typeof snapshot.hasMore !== "boolean" || !Array.isArray(snapshot.records)
           || !snapshot.records.every((record) => isSessionRecord(record) && record.event.seq <= snapshot.cursor)) throw badFrame();
         active.follow = { subId, sessionId, cursor: snapshot.cursor };
         active.followOpening = undefined;
-        const reducer = this.bindChat(sessionId);
-        this.applyChat((chat) => chat.applySnapshot(snapshot, sessionId), true);
+        const reducer = createChatReducer(sessionId);
         const history = { records: snapshot.records, hasMore: snapshot.hasMore };
-        this.publish({ ...this.state, following: true, historyStatus: null, history, chat: reducer.getState() });
+        const resumed = response.resumedDigest !== undefined;
+        const older = this.sessionWindows.open(sessionId, history, resumed);
+        // Publish the freshly verified snapshot and its contiguous cached pages together.
+        reducer.applySnapshot(snapshot, sessionId);
+        for (const page of older) reducer.prependHistory(page);
+        this.releaseChat();
+        this.chatReducer = reducer;
+        this.stopChat = reducer.subscribe((state) => this.noteChat(state));
+        this.publish({ ...this.state, following: true, historyStatus: null, previewChat: undefined, history, chat: reducer.getState() });
+        this.options.account.recordConnectionDiagnostic({ path: "mobile/v3 session", outcome: resumed ? "resumed" : "snapshot",
+          durationMs: platformElapsedMs(started), warm: !!previous?.preview }, this.options.account.currentGeneration());
         if (isCurrent() && guard.request.isCurrent() && this.state.history === history) {
           this.options.recent?.recordHistory(active.identity, sessionId, history);
         }
@@ -1608,8 +1645,14 @@ export class PlatformBusinessStore {
         if (subId) this.dropFollow(active, subId);
         throw error;
       }
-    })().finally(() => { active.followOpening = undefined; active.followAttempt = undefined; });
-    return active.followAttempt;
+    })().finally(() => {
+      if (active.followAttempt === attempt) {
+        active.followOpening = undefined;
+        active.followAttempt = undefined;
+      }
+    });
+    active.followAttempt = attempt;
+    return attempt;
   }
 
   async refreshHistory(isCurrent: () => boolean = () => true): Promise<void> {
@@ -1617,12 +1660,15 @@ export class PlatformBusinessStore {
     const { sessionId } = this.state;
     if (sessionId === null) throw lostSession();
     const guard = this.selection(active, sessionId);
+    const started = platformMonotonicNow();
     const result = await guard.settle(active.rpc.request("session/history", { sessionId, throughSeq: Number.MAX_SAFE_INTEGER, maxMessages: 40 }, guard.request), true);
     guard.check();
     if (!isCurrent()) throw lostSession();
     if (!Array.isArray(result?.records) || typeof result.hasMore !== "boolean" || !result.records.every(isSessionRecord)) throw badFrame();
-    this.publish({ ...this.state, history: result, historyStatus: null });
+    this.publish({ ...this.state, history: result, historyStatus: null, previewChat: undefined });
     if (isCurrent() && guard.request.isCurrent() && this.state.history === result) {
+      this.options.account.recordConnectionDiagnostic({ path: "mobile/v3 session", outcome: "history",
+        durationMs: platformElapsedMs(started), warm: false }, this.options.account.currentGeneration());
       this.options.recent?.recordHistory(active.identity, sessionId, result);
     }
   }
@@ -1663,6 +1709,7 @@ export class PlatformBusinessStore {
       || (result.records.length === 0 && (beforeSeq !== 0 || result.hasMore))
       || !result.records.every((record, index) => isSessionRecord(record)
         && record.event.seq === beforeSeq - result.records.length + index)) throw badFrame();
+    this.sessionWindows.append(sessionId, result);
     this.applyChat((chat) => chat.prependHistory(result), true);
     return result.records.length > 0;
   }

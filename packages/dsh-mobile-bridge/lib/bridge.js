@@ -18,6 +18,7 @@ import { b64urlEncode, deriveHostId, newHostBootId, nowMs } from "@dsh-mobile/pr
 import { generateEd25519Identity } from "@dsh-mobile/protocol";
 import { parseSessionGoalUpdateArgs, CAP_SESSION_GOAL_GET, CAP_SESSION_GOAL_UPDATE } from "@dsh-mobile/protocol";
 import { CAP_SESSION_ATTACHMENT, parseSessionAttachmentArgs } from "@dsh-mobile/protocol";
+import { CAP_SESSION_RESUME, isSessionResume } from "@dsh-mobile/protocol";
 import { SessionAttachmentService } from "./session-attachment.js";
 import { CAP_SESSION_TURN_DIFF, TURN_DIFF_LIMITS, parseTurnDiffArgs } from "@dsh-mobile/protocol";
 import { TurnDiffService } from "./turn-diff.js";
@@ -2272,6 +2273,7 @@ export class Bridge {
                         sessionId,
                         ...(assistantStream === undefined ? {} : { assistantStream }),
                         ...(maxMessages === undefined ? {} : { maxMessages }),
+                        ...(connection.negotiatedCapabilities.includes(CAP_SESSION_RESUME) && isSessionResume(args.resume) && { resume: args.resume }),
                     }, objectGuard);
                     return makeResOk(id, value);
                 }
@@ -2576,10 +2578,11 @@ export class Bridge {
         if (!shared && this.canListSessionReferences(context) && this.sessionReferences.available)
             base.push(CAP_SESSION_REFERENCES);
         const allowed = shared ? base.filter((cap) => PLATFORM_SHARED_METHODS.has(cap) || [CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE,
-            CAP_SESSION_QUEUE, CAP_SESSION_ATTACHMENT, CAP_NOTIFICATION_SUBSCRIBE, CAP_NOTIFICATION_PENDING, CAP_PENDING_INTERACTION_KEY, CAP_PLUGIN_INTERACTIONS, CAP_ATTACHMENT,
+            CAP_SESSION_QUEUE, CAP_SESSION_ATTACHMENT, CAP_SESSION_RESUME, CAP_NOTIFICATION_SUBSCRIBE, CAP_NOTIFICATION_PENDING, CAP_PENDING_INTERACTION_KEY, CAP_PLUGIN_INTERACTIONS, CAP_ATTACHMENT,
             ...SCHEDULE_CAPABILITIES].includes(cap)) : base;
         const nasCaps = this.nas.configured && this.config.platformControlEnabled !== false ? [CAP_NAS] : [];
         return [...new Set([CAP_PLATFORM_SESSION_ACCESS, ...(this.push?.available ? [PUSH_CAPABILITY] : []), ...nasCaps, ...allowed])]
+            .filter((cap) => cap !== CAP_SESSION_RESUME || negotiatedCaps === undefined || negotiatedCaps.includes(cap))
             .filter((cap) => cap !== "session/search" || !shared || this.sessions?.scopedSearchAvailable);
     }
     async handleSharedBusiness(connection, frame, captureSession) {

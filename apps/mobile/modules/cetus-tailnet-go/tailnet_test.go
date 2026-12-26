@@ -160,6 +160,7 @@ type fakeBackend struct {
 	statusEntered chan struct{}
 	started       chan struct{}
 	releaseStart  <-chan struct{}
+	probe         func(context.Context, netip.Addr) (*ipnstate.PingResult, error)
 }
 
 func (f *fakeBackend) start() error {
@@ -191,6 +192,9 @@ func (f *fakeBackend) watch(ctx context.Context, _ func(*ipn.Notify)) error {
 }
 func (f *fakeBackend) dial(context.Context, string) (net.Conn, error) {
 	return nil, errors.New("offline")
+}
+func (f *fakeBackend) ping(ctx context.Context, ip netip.Addr) (*ipnstate.PingResult, error) {
+	return f.probe(ctx, ip)
 }
 func (f *fakeBackend) close() error { return nil }
 func fakeNode(t *testing.T, f *fakeBackend) *Node {

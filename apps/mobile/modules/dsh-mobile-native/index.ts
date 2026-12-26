@@ -456,6 +456,7 @@ export interface DshMobileNativeApi {
 
   // ---- app-local userspace network node (independent of bridge bindings) ------------
   tailnetStatus(): Promise<TailnetSnapshot>;
+  tailnetProbePath?(socketId: number): Promise<{ path: string; latencyMs: number } | null>;
   tailnetStart(): Promise<TailnetSnapshot>;
   tailnetRestart?(): Promise<TailnetSnapshot>;
   tailnetStartWithAuthKey(authKey: string, hostname: string): Promise<TailnetSnapshot>;

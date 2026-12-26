@@ -1,5 +1,6 @@
 /** Business method args and values (docs/shared/protocol.md §5, §7). */
 import type { SessionAttachmentArgs, SessionAttachmentValue } from "./session-attachment.ts";
+import type { SessionResume } from "./session-resume.ts";
 import type { TurnDiffArgs, TurnDiffPatch, TurnDiffPatchArgs, TurnDiffSummary } from "./turn-diff.ts";
 import type { WorkspaceReviewMethodArgsMap, WorkspaceReviewMethodValueMap } from "./workspace-review.ts";
 import type { DevPreviewMethodArgsMap, DevPreviewMethodValueMap } from "./dev-preview.ts";
@@ -383,7 +384,7 @@ export interface MethodArgsMap extends DeviceControlMethodArgsMap, ScheduleMetho
    */
   "session/queue/update": { sessionId: string; itemId: string; action: QueueItemAction };
   "session/stop": { sessionId: string };
-  "session/subscribe": { sessionId: string; assistantStream?: boolean; maxMessages?: number; turnWindow?: number };
+  "session/subscribe": { sessionId: string; assistantStream?: boolean; maxMessages?: number; turnWindow?: number; resume?: SessionResume };
   "session/unsubscribe": { subId: string };
   "session/projections": { sessionId: string };
   "session/goal/get": { sessionId: string };
@@ -505,7 +506,8 @@ export type MethodValueMap = DeviceControlMethodValueMap & ScheduleMethodValueMa
   "session/send": { accepted: true; duplicate?: boolean };
   "session/queue/update": SessionQueueUpdateValue;
   "session/stop": { accepted: true };
-  "session/subscribe": { subId: string; snapshot: SessionSnapshot };
+  /** With resumedDigest, prepend the offered records and verify the complete window before applying it. */
+  "session/subscribe": { subId: string; snapshot: SessionSnapshot; resumedDigest?: string };
   "session/unsubscribe": Record<string, never>;
   "session/projections": ProjectionValue;
   "session/goal/get": SessionGoalValue;

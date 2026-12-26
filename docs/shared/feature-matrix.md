@@ -119,6 +119,8 @@ Android [Bot 私聊回复与阅读定位](../app/development.md#私聊回复与�
 
 ## 三端弱网恢复
 
+回归用例覆盖[工作台回切与乱序响应](../../apps/mobile/test/platform-session-windows.test.mjs)、[断线续写与离线待发](../../apps/mobile/test/platform-cached-chat.test.mjs)、[亮屏与联网探测](../../apps/mobile/test/platform-heartbeat.test.mjs)、[首屏记录复用](../../packages/dsh-mobile-bridge/test/session-resume.test.mjs)、[Bot 双入口](../../apps/mobile/test/bot-route.test.mjs)、[私聊与群聊重连](../../apps/mobile/test/bot-reconnect.test.mjs)和[单一候选电脑的预检](../../packages/bot-runtime/test/p3-dispatch.test.mjs)。合成数据可验证请求次数和帧大小。目标网络需另测 Android 真机锁屏、切换 Wi-Fi 和蜂窝网络、实际直连和中继占比、长消息定位、输入法焦点及公网回退。
+
 隔离环境已验证[主机认证、断流接续和拒绝重放](../../packages/dsh-mobile-bridge/test/platform-control.test.mjs)、[恢复调度与授权截止](../../packages/dsh-mobile-bridge/test/control-recovery.test.mjs)、[手机重试与材料复用](../../apps/mobile/test/platform-connection-recovery.test.mjs)。真实宽带中断后的恢复耗时、前后台切换和真机体验需在新版部署后核验。参见[兼容与回退](compatibility.md#弱网恢复与回退)。
 
 ## 当前实现

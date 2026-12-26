@@ -32,6 +32,8 @@ import { PlatformBusinessRpcError } from "../protocol/platform-client.ts";
 import { createNativeSpeechInput } from "../speech/native.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import type { PlatformBusinessState, PlatformBusinessStore } from "../store/platform-business.ts";
+import type { SessionReader } from "../store/platform-recent.ts";
+import { readingTarget, resumedEdit } from "../store/platform-session-recovery.ts";
 import { platformScopeKey } from "../store/platform-scope.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
 import { SessionAvatar } from "../ui/brand/SessionAvatar.tsx";
@@ -42,7 +44,7 @@ import { timelineSummary } from "../ui/codex/TimelineModel.ts";
 import { AttachmentDock } from "../ui/codex/AttachmentDock.tsx";
 import { copyOrShareText } from "../ui/codex/copy-text.ts";
 import { DeliverablePreviewModal } from "../ui/codex/DeliverablePreview.tsx";
-import { ChatRow, CompactionStatusRow } from "../ui/codex/ChatRows.tsx";
+import { ChatMessageRow, ChatRow, CompactionStatusRow } from "../ui/codex/ChatRows.tsx";
 import { messageRunEdges, transcriptRunRole } from "../chat/message-runs.ts";
 import { ChatTurnScrubber } from "../ui/codex/ChatTurnScrubber.tsx";
 import { FileTypeBadge } from "../ui/codex/FileTypeBadge.tsx";
@@ -104,11 +106,12 @@ const noOutboxSub = () => () => {};
 const EMPTY_OUTBOX_SNAPSHOT = { revision: 0, totalItems: 0 } as const;
 const emptyOutboxSnap = () => EMPTY_OUTBOX_SNAPSHOT;
 
-export function PlatformChatScreen({ business, state, sessionId, computerTitle, onBack }: {
+export function PlatformChatScreen({ business, state, sessionId, computerTitle, reader, onBack }: {
   business: PlatformBusinessStore;
   state: PlatformBusinessState;
   sessionId: string;
   computerTitle?: string | undefined;
+  reader?: SessionReader | undefined;
   onBack: () => void;
 }) {
   const colors = useCodexColors();
@@ -136,6 +139,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const latestDraft = useRef(draft);
   const [draftReady, setDraftReady] = useState(false);
   const [draftNotice, setDraftNotice] = useState("");
+  const [conflictingText, setConflictingText] = useState<string>();
   const [uploads, setUploads] = useState<Record<string, AttachmentUploadState>>({});
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
@@ -173,7 +177,10 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const [tool, setTool] = useState<ChatToolItem | null>(null);
   const [expandedTools, setExpandedTools] = useState<ReadonlySet<string>>(() => new Set());
   const [reasoning, setReasoning] = useState("");
-  const [awayFromLatest, setAwayFromLatest] = useState(false);
+  const [awayFromLatest, setAwayFromLatest] = useState(() => !!reader && !state.pendingFocus && !atLiveEdge(reader.offset));
+  const restoring = useRef(state.pendingFocus || !reader?.offset ? undefined : { ...reader });
+  const restoredPage = useRef<{ live: boolean; oldest: string } | undefined>(undefined);
+  const scrolled = useRef(false);
   const [pinching, setPinching] = useState(false);
   const turnRetry = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const cancelTurnRetry = () => {
@@ -253,6 +260,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     const edit = ++revision.current;
     latestDraft.current = next;
     setDraft(next);
+    mirrorDraft(next);
     void business.saveDraft(sessionId, savedText, next.attachments, owner, next.skill, 300).then(() => {
       if (current() && revision.current === edit) setDraftNotice("");
     }).catch(() => {
@@ -271,9 +279,17 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       try {
         if (cancelled || !current()) return;
         const saved = await business.loadDraft(sessionId);
-        if (cancelled || !current() || !saved) return;
-        const next = { ...decodeQuotes(saved.text), skill: saved.skill, attachments: saved.attachments.map((item) => ({ localId: item.attachmentId,
+        if (cancelled || !current()) return;
+        const next = { ...decodeQuotes(saved?.text ?? ""), skill: saved?.skill, attachments: (saved?.attachments ?? []).map((item) => ({ localId: item.attachmentId,
           kind: item.kind, name: item.name ?? item.attachmentId, byteLength: 0, attachmentId: item.attachmentId })) };
+        const edit = resumedEdit(reader, next.text);
+        restored.current = true;
+        if (edit && !edit.conflict && edit.text.length <= bodyLimit(next)) {
+          changeDraft({ ...next, text: edit.text });
+          return;
+        }
+        if (edit) setConflictingText(edit.text);
+        else mirrorDraft(next);
         latestDraft.current = next;
         setDraft(next);
       } catch {
@@ -322,13 +338,15 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   useEffect(() => { speechRef.current?.sync(); }, [draft, busy, draftReady]);
 
   // Per-session ACLs exist only in shared mode. An exclusive host advertises the capability but has no such method.
-  const accessAvailable = state.mode === "shared" && state.caps.includes(CAP_PLATFORM_SESSION_ACCESS);
+  const accessAvailable = !!state.history && state.mode === "shared" && state.caps.includes(CAP_PLATFORM_SESSION_ACCESS);
   useEffect(() => {
     if (accessAvailable) run(async () => { await business.getSessionAccess(); }, "无法读取会话访问设置");
   }, [accessAvailable, business, owner, sessionId]);
 
-  const pendingHere = useMemo(() => orderPendingCards(state.pending.filter((item) => item.sessionId === sessionId), state.pendingFocus),
-    [state.pending, state.pendingFocus, sessionId]);
+  const supportsFollow = state.caps.includes("session/subscribe");
+  const synchronized = state.history !== null && (!supportsFollow || state.following);
+  const pendingHere = useMemo(() => synchronized ? orderPendingCards(state.pending.filter((item) => item.sessionId === sessionId), state.pendingFocus) : [],
+    [state.pending, state.pendingFocus, synchronized, sessionId]);
   const approvalCount = pendingHere.filter((item) => item.answerable && item.kind === "approval").length;
   const questionCount = pendingHere.filter((item) => item.answerable && item.kind === "question").length;
   const pendingCount = approvalCount + questionCount;
@@ -340,7 +358,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     reducer.applySnapshot({ ...state.history, cursor, projections: {} }, sessionId);
     return reducer.getState();
   }, [state.chat, state.history, sessionId]);
-  const chatForRows = state.chat ?? fallbackChat;
+  const chatForRows = state.chat ?? fallbackChat ?? state.previewChat ?? null;
   const rows = useMemo(() => chatForRows === null ? [] : transcriptRows(rowsCache.getRows(chatForRows, [], owner), chatForRows.turnForkPoints,
     state.caps.includes(CAP_SESSION_TURN_DIFF) ? chatForRows.turnDiffMarkers : undefined), [chatForRows, owner, rowsCache, state.caps]);
   // Streaming deltas change the transient row, not the durable reply boundaries.
@@ -403,10 +421,9 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const title = session?.title?.trim() || sessionId;
   const workspace = state.workspaces?.find((row) => row.workspaceId === session?.workspaceId)?.title;
   const sessionContext = [computerTitle || state.hostLabel || "当前电脑", workspace].filter(Boolean).join(" / ");
-  const supportsFollow = state.caps.includes("session/subscribe");
-  const canWrite = state.history !== null && state.caps.includes("session/send");
+  const canWrite = synchronized && state.caps.includes("session/send");
   const allowAttachments = state.caps.includes(CAP_ATTACHMENT);
-  const canReadModel = state.caps.includes("session/settings/get");
+  const canReadModel = !!state.history && state.caps.includes("session/settings/get");
   const canListCommands = state.caps.includes("command/list");
   const canListSkills = state.caps.includes("skill/list");
   const canReadWorkspaceGitDiff = state.caps.includes(CAP_WORKSPACE_GIT_DIFF);
@@ -459,7 +476,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const team = state.team?.sessionId === sessionId ? state.team : null;
   const todos = timeline ? [] : state.chat?.todos?.filter((item) => item.content.trim().length > 0) ?? [];
   const hasPlan = Boolean(currentGoal || todos.length);
-  const canLoadGoal = state.caps.includes("session/goal/get");
+  const canLoadGoal = !!state.history && state.caps.includes("session/goal/get");
   const canReadActivities = state.caps.includes("session/activity");
   const showActivities = settings.showSessionActivities && canReadActivities;
   const observeGoal = canLoadGoal && (settings.showSessionGoal || sheet === "plan");
@@ -511,6 +528,10 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const bodyLimit = (value: Draft) => value.quotes?.length
     ? Math.max(0, DRAFT_LIMIT - composerPrompt(encodeQuotes("x", value.quotes), value.skill).length + 1)
     : DRAFT_LIMIT;
+  function mirrorDraft(value: Draft) {
+    if (reader && state.caps.includes("session/send")) reader.draft = { saved: value.text, text: value.text, limit: bodyLimit(value),
+      rich: !!(value.skill || value.quotes?.length || value.attachments.length) };
+  }
   const compactDraft = !draft.quotes?.length && draft.text.trim() === "/compact" && canListCommands && draft.skill === undefined && draft.attachments.length === 0;
   const canSend = canWrite && draftReady && (!compactDraft || (!commandUnavailable && !pendingCompaction && !activeTurn)) && prompt.length <= DRAFT_LIMIT &&
     (draft.skill === undefined || canListSkills) && (draft.attachments.length === 0 || allowAttachments) &&
@@ -587,7 +608,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   useEffect(() => {
     setExportPreview(null);
     setExportNotice("");
-    setAwayFromLatest(false);
+    setAwayFromLatest(!!restoring.current && !atLiveEdge(restoring.current.offset));
     setPinching(false);
     setActivityTab(null);
     setTimelineOpen(false);
@@ -1062,6 +1083,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         revision.current += 1;
         latestDraft.current = empty;
         setDraft(empty);
+        mirrorDraft(empty);
         setDraftNotice("");
         setUploads({});
       }
@@ -1732,6 +1754,11 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const viewabilityConfig = useRef({ itemVisiblePercentThreshold: 20 });
   const onViewableItemsChanged = useRef(({ viewableItems }: { viewableItems: Array<{ index?: number | null | undefined }> }) => {
     const indices = viewableItems.map((entry) => entry.index).filter((value): value is number => typeof value === "number");
+    if (reader && scrolled.current) {
+      const anchor = indices.map(index => rowsRef.current[index]).find(row => row?.kind === "item" &&
+        (row.item.kind === "user" || row.item.kind === "assistant"));
+      if (anchor) reader.anchor = anchor.key;
+    }
     const next = activeTurnIndexFromVisibleRows(turnAnchorsRef.current, indices);
     setActiveTurnIndex((prev) => (prev === next ? prev : next));
   });
@@ -1757,6 +1784,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     }).start();
   }, [awayFromLatest, jumpAnim, reduceMotion]);
   const scrollToTurn = (anchor: TurnAnchor) => {
+    scrolled.current = true;
     cancelTurnRetry();
     Keyboard.dismiss();
     const listRows = rowsRef.current;
@@ -1771,6 +1799,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     });
   };
   const jumpToLatest = () => {
+    scrolled.current = true;
     cancelTurnRetry();
     Keyboard.dismiss();
     const target = pendingHere.findLast(item => item.answerable);
@@ -1869,12 +1898,12 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     pendingApproval: approvalCount > 0,
     pendingQuestion: questionCount > 0,
   });
-  const taskLabel = avatarStatus === "approval" || avatarStatus === "question" ?
+  const taskLabel = initialLoading ? "正在同步消息" : avatarStatus === "approval" || avatarStatus === "question" ?
     [approvalCount ? `${approvalCount} 项待审批` : "", questionCount ? `${questionCount} 项待回答` : ""].filter(Boolean).join(" · ") :
     avatarStatus === "disconnected" && activeTurn ? "更新已断开 · 上次同步时仍在运行" : SESSION_AVATAR_LABELS[avatarStatus];
   const currentModel = modelView?.settings.model;
   const currentModelOption = modelView?.catalog?.models.find((model) => model.provider === currentModel?.provider && model.model === currentModel.model);
-  const showStop = activeTurn && !!state.history && (!supportsFollow || state.following) && state.caps.includes("session/stop");
+  const showStop = activeTurn && synchronized && state.caps.includes("session/stop");
   const headerText = <>
     <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.header, { color: colors.text, weight: "600" })}>{title}</Text>
     <View accessibilityLiveRegion="polite" style={{ flexDirection: "row", flexWrap: "wrap", columnGap: metrics.space.xs }}>
@@ -1929,7 +1958,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       {frame.landscape && !keyboardOpen ? <ComposerIconButton label={compactHeader ? "展开会话信息" : "收起会话信息"} onPress={() => setLandscapeHeaderCollapsed((collapsed) => !collapsed)}>
         <View style={compactHeader ? undefined : { transform: [{ rotate: "180deg" }] }}><ChevronDownIcon size={14} color={colors.textSecondary} /></View>
       </ComposerIconButton> : null}
-      <ComposerIconButton label="会话详情" onPress={openSessionDetails}>
+      <ComposerIconButton label="会话详情" disabled={!state.history} onPress={openSessionDetails}>
         <Text style={text(fonts.large, { color: colors.textSecondary, weight: "600" })}>⋯</Text>
       </ComposerIconButton>
     </View>
@@ -1948,9 +1977,30 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       <View style={{ flex: 1, position: "relative" }}>
       <ChatZoom key={sessionId} onPinchingChange={setPinching}>
       <FlatList<TranscriptRow> ref={transcriptRef} inverted data={rows} extraData={expandedTools} keyExtractor={(row) => row.key} style={{ flex: 1 }} keyboardShouldPersistTaps="handled"
-        onScrollBeginDrag={cancelTurnRetry}
+        onScrollBeginDrag={() => { scrolled.current = true; cancelTurnRetry(); }}
+        onContentSizeChange={(_, height) => {
+          const saved = restoring.current;
+          if (!saved || scrolled.current || !height || !transcriptRef.current) return;
+          // A stream can resize the same page many times while an older anchor is still loading.
+          const live = !!state.history;
+          const oldest = rows.at(-1)?.key;
+          if (!oldest || (restoredPage.current?.live === live && restoredPage.current.oldest === oldest)) return;
+          restoredPage.current = { live, oldest };
+          const target = readingTarget(saved, rows);
+          if (!target) return;
+          if (target.index !== undefined) transcriptRef.current.scrollToIndex({ index: target.index, animated: false, viewPosition: 0.5 });
+          else transcriptRef.current.scrollToOffset({ offset: target.offset, animated: false });
+          if (state.history && (!saved.anchor || !state.chat?.hasMore || rows.some(row => row.key === saved.anchor))) restoring.current = undefined;
+        }}
         onLayout={({ nativeEvent }) => { pendingLayout.current.viewport = nativeEvent.layout.height; }}
-        onScroll={({ nativeEvent }) => setAwayFromLatest(!atLiveEdge(nativeEvent.contentOffset.y))} scrollEventThrottle={16}
+        onScroll={({ nativeEvent }) => {
+          const offset = Math.max(0, nativeEvent.contentOffset.y);
+          setAwayFromLatest(!atLiveEdge(offset));
+          if (reader && scrolled.current) {
+            reader.offset = atLiveEdge(offset) ? 0 : offset;
+            reader.newest = rows[0]?.key;
+          }
+        }} scrollEventThrottle={16}
         onViewableItemsChanged={onViewableItemsChanged.current}
         viewabilityConfig={viewabilityConfig.current}
         onScrollToIndexFailed={(info) => {
@@ -1980,7 +2030,9 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         ListHeaderComponent={pendingHeader}
         ListFooterComponent={state.chat?.hasMore || olderLoading ? <ActionButton label={olderLoading ? "正在加载更早的消息…" : "加载更早的消息"}
           variant="secondary" disabled={busy || olderLoading} onPress={loadOlder} /> : rows.length === 1 ? <View style={{ height: 1 }} /> : undefined}
-        renderItem={({ item, index }) => item.kind === "turnDiff" ? <TurnDiffPanel business={business} sessionId={sessionId} eventSeq={item.eventSeq}
+        renderItem={({ item, index }) => state.previewChat && item.kind === "item" && (item.item.kind === "user" || item.item.kind === "assistant")
+          ? <ChatMessageRow item={item.item} linksEnabled={false} onCopyText={copyText} runEdges={messageRunEdges(runRoles, index, true)} />
+          : item.kind === "turnDiff" ? <TurnDiffPanel business={business} sessionId={sessionId} eventSeq={item.eventSeq}
           onOpenFullScreen={(summary, fileIndex) => {
             Keyboard.dismiss();
             setDiffModal({ kind: "turn", eventSeq: item.eventSeq, summary, initialIndex: fileIndex });
@@ -2023,6 +2075,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
           onRemove={(itemId) => platformOutbox.remove(owner, sessionId, itemId)}
         />
       )}
+      {conflictingText && <ActionButton label="手机上的草稿已变化，复制离线编辑的文字" size="sm" variant="secondary" onPress={() => copyText(conflictingText)} />}
       {canWrite ? <CodexComposer value={draft.text} onChange={editComposerText} {...composerTrigger.input} onFocusChange={focused => {
         setComposing(focused);
         composerTrigger.input.onFocusChange?.(focused);
@@ -2071,7 +2124,12 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
             "未获得录音权限，请检查系统的麦克风权限" : "语音输入未完成，请重试", true)}
           {showNotice(draftNotice, true)}
           {sheet === null && showNotice(busy && !sending ? "操作提交中…" : notice)}
-        </>} /> : <View style={{ paddingHorizontal: metrics.space.lg, paddingBottom: insets.bottom }}>
+        </>} /> : state.caps.includes("session/send") && (initialLoading || !!state.history) ?
+        <CodexComposer value={draft.text} onChange={changeText} maxLength={bodyLimit(draft)} disabled={!draftReady || busy}
+          accessory={!initialLoading && !refreshing ? <ActionButton label="重新同步会话" size="sm" variant="secondary" disabled={busy} onPress={refresh} /> : undefined}
+          placeholder={initialLoading || refreshing ? "同步中，可继续编辑…" : "更新已断开，可继续编辑…"}
+          sendLabel="同步后发送" canSend={false} sending={false} bottomInset={insets.bottom} onSend={() => {}} /> :
+        <View style={{ paddingHorizontal: metrics.space.lg, paddingBottom: insets.bottom }}>
           {queueDock}
            {sheet === null && showNotice(busy ? "操作提交中…" : notice)}
         </View>}

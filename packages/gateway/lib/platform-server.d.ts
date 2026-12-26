@@ -1,4 +1,5 @@
 import { type ServerOptions as HttpsOptions } from 'node:https';
+import { type BotTailnetRoute } from '@dsh-mobile/protocol';
 import type { OverlayCloud } from './platform-overlay-cloud.ts';
 import { PlatformBots } from './platform-bots.ts';
 import type { PushProvider } from './platform-push-provider.ts';
@@ -53,12 +54,14 @@ type ResolvedPlatformTimeouts = {
     uploadMs: number;
     downloadMs: number;
 };
+export declare function parseBotTailnetRoutes(value?: string): ReadonlyMap<string, BotTailnetRoute>;
 export declare function startPlatform(options: PlatformStoreOptions & {
     signingKey: Buffer | string;
     port: number;
     overlayCloud?: OverlayCloud;
     fixture?: PlatformControlTestCapability;
     distribution?: PlatformDistributionOptions;
+    botTailnetRoutes?: string;
     timeouts?: PlatformTimeoutOptions;
     pushProvider?: PushProvider | readonly PushProvider[] | null;
     webhookPush?: PlatformWebhookOptions;

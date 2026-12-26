@@ -39,6 +39,20 @@ internal object NetworkStatusPolicyTest {
       policy.onBlocked(token, "cellular", false)
       check(policy.facts() == mapOf("networkAvailable" to true, "networkBlocked" to false))
     }
+    test("a live handover notifies once even when the public booleans do not change") {
+      val policy = NetworkStatusPolicy<String>()
+      val token = policy.start()
+      policy.seed(token, "wifi")
+      val before = policy.facts()
+      check(!policy.onAvailable(token, "wifi"))
+      check(policy.onAvailable(token, "cellular"))
+      check(policy.facts() == before)
+      check(!policy.onAvailable(token, "cellular") && !policy.onLost(token, "wifi"))
+      check(policy.onBlocked(token, "cellular", false) && !policy.onBlocked(token, "cellular", false))
+      check(policy.onLost(token, "cellular") && !policy.onLost(token, "cellular"))
+      policy.stop()
+      check(!policy.onAvailable(token, "wifi"))
+    }
     test("current lost clears blocked and late blocked cannot revive a lost network") {
       val policy = NetworkStatusPolicy<String>()
       val token = policy.start()

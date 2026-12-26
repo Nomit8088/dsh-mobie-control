@@ -1,11 +1,11 @@
-import { PLATFORM_BUSINESS_PATH, PLATFORM_HANDSHAKE_TIMEOUT_MS, checkPlatformTime, platformCanonicalJson } from "@dsh-mobile/protocol";
+import { CLOSE_CODES, PLATFORM_BUSINESS_PATH, PLATFORM_HANDSHAKE_TIMEOUT_MS, checkPlatformTime, platformCanonicalJson } from "@dsh-mobile/protocol";
 import {
   createPlatformBusinessHandshakeClient,
   PlatformHandshakeClientError,
   type PlatformBusinessHandshakeDeps,
   type PlatformResponseOutcome,
 } from "../contracts/platform-handshake.ts";
-import { safePlatformCode } from "../contracts/platform-diagnostics.ts";
+import { platformExceptionCode, safePlatformCode, type PlatformCloseReason } from "../contracts/platform-diagnostics.ts";
 import type { PinnedSocket, PinnedTransport } from "../contracts/transport.ts";
 import { assertBusinessRoute } from "../native/business-route.ts";
 
@@ -33,7 +33,27 @@ export interface PlatformBusinessConnectOptions {
   signal: AbortSignal;
   onSocketOpen?: () => void;
   onText: (text: string) => void;
-  onClosed: () => void;
+  onClosed: (reason: PlatformCloseReason) => void;
+}
+
+function closeReason(code: string | number | undefined): PlatformCloseReason {
+  switch (code) {
+    case CLOSE_CODES.idleTimeout: return "idle";
+    case CLOSE_CODES.revoked:
+    case CLOSE_CODES.authFailed:
+    case CLOSE_CODES.authTimeout:
+    case "auth/expired":
+    case "authority/unavailable": return "auth";
+    case CLOSE_CODES.versionUnsupported:
+    case CLOSE_CODES.frameTooLarge:
+    case 1002: case 1003: case 1007: case 1009:
+    case "ERR_UNEXPECTED_BINARY_FRAME": return "protocol";
+    case 1006:
+    case "ERR_TRANSPORT":
+    case "ERR_SOCKET_SEND_FAILED":
+    case "ERR_TAILNET_NOT_READY": return "network";
+    default: return "unknown";
+  }
 }
 
 /** Open the pinned business path. Callers abort this socket when its scope retires. */
@@ -46,8 +66,8 @@ export function connectPlatformBusiness(options: PlatformBusinessConnectOptions)
     let validUntil = 0;
     let state: "connecting" | "offered" | "signing" | "hello" | "ready" | "closed" = "connecting";
     const timer = setTimeout(() => stop(new PlatformHandshakeClientError("auth/expired")), PLATFORM_HANDSHAKE_TIMEOUT_MS);
-    const abort = () => stop(new PlatformHandshakeClientError("authority/unavailable"));
-    function stop(error: unknown, closePeer = true) {
+    const abort = () => stop(new PlatformHandshakeClientError("authority/unavailable"), options.signal.aborted ? "released" : "auth");
+    function stop(error: unknown, reason = closeReason(platformExceptionCode(error)), closePeer = true) {
       if (state === "closed") return;
       const wasReady = state === "ready";
       state = "closed";
@@ -56,7 +76,7 @@ export function connectPlatformBusiness(options: PlatformBusinessConnectOptions)
       if (closePeer) {
         try { raw?.close(1000, "platform scope closed"); } catch { /* Local fence already closed. */ }
       }
-      if (wasReady) options.onClosed();
+      if (wasReady) options.onClosed(reason);
       else reject(error);
     }
     const current = () => !options.signal.aborted && options.handshake.isCurrent();
@@ -93,6 +113,7 @@ export function connectPlatformBusiness(options: PlatformBusinessConnectOptions)
         state = "ready";
         clearTimeout(timer);
         resolve({ ...outcome, socket: {
+          ...(raw?.probeTailnetPath && { probeTailnetPath: raw.probeTailnetPath }),
           send(message) {
             if (state !== "ready") throw new PlatformHandshakeClientError("authority/unavailable");
             try {
@@ -103,7 +124,7 @@ export function connectPlatformBusiness(options: PlatformBusinessConnectOptions)
               throw error;
             }
           },
-          close() { stop(new PlatformHandshakeClientError("authority/unavailable")); },
+          close() { stop(new PlatformHandshakeClientError("authority/unavailable"), "released"); },
         } });
       } catch (error) {
         stop(error);
@@ -130,9 +151,9 @@ export function connectPlatformBusiness(options: PlatformBusinessConnectOptions)
           if (state === "connecting" && code === "ERR_BRIDGE_UNAVAILABLE" && upgrade?.httpStatus === 503) {
             return stop(new BridgeUpgradeUnavailable(upgrade.retryAfterMs, upgrade.authorityRefreshing));
           }
-          stop(Object.assign(new Error(code), { code }));
+          stop(Object.assign(new Error(code), { code }), closeReason(nativeCode));
         },
-        onClose: () => stop(new PlatformHandshakeClientError("authority/unavailable"), false),
+        onClose: code => stop(new PlatformHandshakeClientError("authority/unavailable"), closeReason(code), false),
       });
       if (!current()) abort();
     } catch (error) { stop(error); }

@@ -80,6 +80,8 @@ private class TailnetSocket(private val route: TailnetRoute) : Socket() {
       val result = input.readUnsignedByte()
       val reserved = input.readUnsignedByte()
       val type = input.readUnsignedByte()
+      // The embedded SOCKS server uses reply 4 only when dialing an allowed target failed.
+      if (version == 5 && reserved == 0 && type == 1 && result == 4) throw java.net.ConnectException("Tailnet target unavailable")
       if (version != 5 || result != 0 || reserved != 0) throw IOException("Network connection failed")
       val addressBytes = when (type) {
         1 -> 4

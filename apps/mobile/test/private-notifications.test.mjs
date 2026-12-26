@@ -28,6 +28,8 @@ async function fixture(t, { foreground = false, enabled = true, running = true }
     async cancelEventNotification(cancel) { cancels.push(cancel); return true; },
   };
   let accountId = 'acc_alice', sync, ws, seq = 0;
+  const networkListeners = new Set(), botNetworks = [], overlayNetworks = [];
+  let network = 'online', restored = 0;
   const session = () => ({ platformOrigin, accountId, loginSessionId: `login_${accountId}` });
   class Stub {
     init() { return { ok: true }; }
@@ -53,14 +55,26 @@ async function fixture(t, { foreground = false, enabled = true, running = true }
     BotStore: class extends Stub {
       constructor(options) { super(); ws = options.onNotificationSignal; }
       groups = { subscribe() {}, getSnapshot: () => ({ groups: [], sharedGroups: [] }) };
+      setNetworkState(value) { botNetworks.push(value); }
+      subscribeTailnetProbe() { return () => {}; }
+      getTailnetProbe() { return undefined; }
       getSnapshot() { return { personal: {}, bots: [], cachedBots: [] }; }
+    },
+    PlatformBusinessStore: class extends Stub {
+      getTailnetProbe() { return undefined; }
+      networkRestored() { restored++; }
+    },
+    PlatformOverlay: class extends Stub {
+      networkChanged(online) { overlayNetworks.push(online); }
     },
     getNativePlatformPush: () => ({}), PlatformPush: class extends Stub {
       observeForegroundEvents() {} syncDisplayPreferences() {} invalidate() {}
       claimOnlineEvent(key, event) { claims.push([key, event]); return true; }
     },
     utf8: s => Buffer.from(s), sha256: digest, bytesToHex: s => s,
-    observeDefaultNetwork: () => new Stub(), createWorkbenchAvailability: () => new Stub(),
+    observeDefaultNetwork: () => ({ getSnapshot: () => network, subscribe: listener => {
+      networkListeners.add(listener); return () => networkListeners.delete(listener);
+    } }), createWorkbenchAvailability: () => new Stub(),
     availableSkills: () => [], Platform: { Version: 34 },
   }, { get: (obj, key) => obj[key] ?? function () { return new Stub(); } });
   const exports = {};
@@ -77,6 +91,8 @@ async function fixture(t, { foreground = false, enabled = true, running = true }
     occurredAt: Date.now(), expiresAt: Date.now() + 60_000 });
   const api = {
     posts, cancels, claims, center, prefs, sockets, native, onNotificationSignal: ws,
+    botNetworks, overlayNetworks, restored: () => restored,
+    changeNetwork(next) { network = next; for (const notify of networkListeners) notify(); },
     unread: () => prefs.getSnapshot().unread[targetKey],
     ws(confirmId = 'cf1', action = 'signal', privateApproval = true) {
       ws({ ...card(confirmId), action, nodeId, botId, threadId, confirmId, privateApproval });
@@ -92,6 +108,18 @@ async function fixture(t, { foreground = false, enabled = true, running = true }
   };
   return api;
 }
+
+test('bootstrap wires network transitions to Bot, overlay and workbench alongside the event stream', async t => {
+  const f = await fixture(t);
+  assert.deepEqual(f.botNetworks, ['online']);
+  f.changeNetwork('unknown');
+  f.changeNetwork('offline');
+  f.changeNetwork('online');
+  f.changeNetwork('online'); // New default link while still online.
+  assert.deepEqual(f.botNetworks, ['online', 'unknown', 'offline', 'online', 'online']);
+  assert.deepEqual(f.overlayNetworks, [false, true, true]);
+  assert.equal(f.restored(), 2);
+});
 
 for (const first of ['ws', 'event', 'replay']) test(`private approval ${first} first posts once across both paths and replay`, async t => {
   const h = await fixture(t);

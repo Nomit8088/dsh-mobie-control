@@ -1105,7 +1105,7 @@ export function parseBotSocketUrl(value: unknown, transport: BotTransportKind): 
   } catch {
     return null;
   }
-  if (parsed.protocol !== "wss:") return null;
+  if (parsed.protocol !== "wss:" || parsed.port === "0") return null;
   if (parsed.username !== "" || parsed.password !== "") return null;
   if (parsed.search !== "" || parsed.hash !== "") return null;
   if (parsed.pathname !== BOT_PROTOCOL_PATH) return null;

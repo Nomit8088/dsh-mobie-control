@@ -1,5 +1,6 @@
 import { type ControlStreamRead } from '@dsh-mobile/protocol';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { type BotTailnetRoute } from '@dsh-mobile/protocol';
 /** Unauthenticated trust health for external monitors. */
 export declare const PLATFORM_TRUST_HEALTH_PATH: "/healthz/trust";
 import { PlatformOverlay } from './platform-overlay.ts';
@@ -36,6 +37,7 @@ export declare class PlatformApi {
     private readonly push;
     private readonly bots;
     private readonly botPush;
+    private readonly botTailnetRoutes?;
     private readonly appEvents?;
     private readonly environments;
     private auditSetupDenial;
@@ -47,8 +49,11 @@ export declare class PlatformApi {
     constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, signing: PlatformSigning, releases?: PlatformReleaseCatalog, overlay?: PlatformOverlay, push?: PlatformPush, bots?: PlatformBots, botPush?: PlatformBotPush, options?: {
         skillLibrary?: boolean;
         appEvents?: PlatformAppEvents;
+        botTailnetRoutes?: ReadonlyMap<string, BotTailnetRoute>;
     });
     private identity;
+    /** The version header negotiates the response shape only. Access has already been checked. */
+    private botRoutes;
     /** Library mode echo: always on the library channel, on other skill channels when the client asked for it. */
     private libraryHeader;
     /** Native Android transport cannot read response headers, so a requested list also says so in its body. */

@@ -13,11 +13,14 @@ import {
   makeEventFrame,
   makeSubEnd,
   encodeFrame,
+  sessionResumeInput,
   utf8,
   DEFAULT_LIMITS,
   type ArchivedFilter,
   type AssistantInnerFrame,
   type EventFrame,
+  type MethodArgsMap,
+  type MethodValueMap,
   type OutboundFrame,
   type RawSessionEvent,
   type ResFrame,
@@ -866,7 +869,7 @@ export class SessionService {
   }
 
   /** Open a follow stream; resolves with the opening snapshot and then pumps frames. */
-  async subscribe(conn: MobileSink, args: { sessionId: string; assistantStream?: boolean; maxMessages?: number; turnWindow?: unknown }, authorize?: () => void): Promise<{ subId: string; snapshot: SessionSnapshot }> {
+  async subscribe(conn: MobileSink, args: MethodArgsMap["session/subscribe"], authorize?: () => void): Promise<MethodValueMap["session/subscribe"]> {
     authorize?.();
     if (this.lifetime.signal.aborted) throw new BridgeError("interaction/unavailable", "bridge is stopping");
     const abort = new AbortController();
@@ -913,6 +916,7 @@ export class SessionService {
     // an unfittable `res` frame would abort the connection (4006) instead of
     // failing one call, so degrade the window here (see fitSnapshotToBudget).
     const snapshot = fitSnapshotToBudget(subId, rawSnapshot, this.snapshotBudgetBytes, this.options.log);
+    const value = this.subscriptionValue(subId, snapshot, args);
     authorize?.();
     if (signal.aborted) throw new BridgeError("interaction/unavailable", "follow is no longer active");
     const subscription: Subscription = { subId, conn, sessionId: args.sessionId, abort, lastSeq: snapshot.cursor, iterator, authorize };
@@ -922,7 +926,7 @@ export class SessionService {
     setImmediate(() => {
       void this.pump(subscription);
     });
-    return { subId, snapshot };
+    return value;
     } catch (error) {
       throw mapUpstreamError(error);
     } finally {
@@ -932,6 +936,18 @@ export class SessionService {
         signal.removeEventListener("abort", closeIterator);
       }
     }
+  }
+
+  private subscriptionValue(subId: string, snapshot: SessionSnapshot, { sessionId, resume }: MethodArgsMap["session/subscribe"]): MethodValueMap["session/subscribe"] {
+    const { records } = snapshot;
+    const full = { subId, snapshot };
+    if (!resume || resume.count > records.length) return full;
+    // Compare only after clipping. Matching cursors alone cannot prove an identical record window.
+    const digest = (rows: SessionRecord[]) => createHash("sha256").update(sessionResumeInput(sessionId, rows)).digest("hex");
+    if (digest(records.slice(0, resume.count)) !== resume.digest) return full;
+    const resumedDigest = resume.count === records.length ? resume.digest : digest(records);
+    const value = { subId, resumedDigest, snapshot: { ...snapshot, records: records.slice(resume.count) } };
+    return byteLength({ t: "res", id: BUDGET_FRAME_ID, ok: true, value }) <= this.snapshotBudgetBytes ? value : full;
   }
 
   private canPublish(subscription: Subscription): boolean {

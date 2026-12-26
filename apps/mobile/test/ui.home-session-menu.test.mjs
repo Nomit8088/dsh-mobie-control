@@ -27,14 +27,15 @@ function renderComponent(name, deps) {
         return [values[i], next => { values[i] = typeof next === "function" ? next(values[i]) : next; }];
       } },
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
-    "react-native": { Animated: { View: "Animated" }, StyleSheet: { create: s => s }, useWindowDimensions: () => ({ width: 360, height: 720 }),
+    "react-native": { AppState: { currentState: "active" }, Keyboard: { dismiss: noop }, Animated: { View: "Animated" }, StyleSheet: { create: s => s }, useWindowDimensions: () => ({ width: 360, height: 720 }),
       Pressable: "Pressable", FlatList: "FlatList", Modal: "Modal", RefreshControl: "RefreshControl" },
     "./tokens.ts": { metrics, useCodexColors: () => ({}), useCodexFonts: () => metrics.font },
     "./Primitives.tsx": { text: noop }, "./session-organization.ts": organization,
     "./home-priority.ts": priority, "./home-workspace-tree.ts": tree,
     "./usePopover.ts": { usePopover: target => ({ target }) },
     "./Motion.tsx": { useHaptics: () => noop }, "./HomeFeedback.tsx": { useHomeFold: () => noop },
-    "./home-sessions.ts": { recentTurnLabels: () => ({}) },
+    "./home-sessions.ts": { recentTurnLabels: () => ({ labels: new Map(), tones: new Map() }), formatRelativeTime: () => "" },
+    "../../store/notification-prefs.ts": { hostTargetKey: id => id },
     "../../store/AppStoreProvider.tsx": { useAppStore: noop },
     "../../store/platform-business.ts": { visiblePlatformSessions: state => state.sessions },
     "../hooks/useScreenInsets.ts": { useScreenInsets: () => ({ left: 16, right: 16, top: 32, bottom: 24 }) },
@@ -49,7 +50,7 @@ function nodes(node) {
 }
 
 test("workbench uses an overlay without inserting header rows, applies sort/filter, and gates refresh during drag", async () => {
-  const state = { active: {}, caps: ["schedule/read"], pending: [], archivedFilter: "hide", workspaceId: "a",
+  const state = { active: {}, caps: ["schedule/read"], pending: [], archivedFilter: "hide", workspaceId: "a", sessionId: null,
     workspaces: [{ workspaceId: "a", title: "A" }], sessions: [1, 2].map(updatedAt => ({ workspaceId: "a", sessionId: String(updatedAt), updatedAt })) };
   const calls = [];
   const business = { getSnapshot: () => state, setArchivedFilter: mode => { state.archivedFilter = mode; },
@@ -109,6 +110,33 @@ test("workbench uses an overlay without inserting header rows, applies sort/filt
   find("刷新会话").onPress();
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(calls, ["list", "list", "list"]);
+});
+
+test("a slow directory refresh never disables an existing session or queues its tap", async () => {
+  const rows = ["A", "B"].map(sessionId => ({ sessionId, workspaceId: "w", updatedAt: 0 }));
+  const state = { active: { hostId: "h" }, caps: ["session/list", "session/subscribe"], pending: [], recentTurns: [],
+    archivedFilter: "hide", workspaceId: "w", sessionId: null, workspaces: [], sessions: rows };
+  const panel = renderComponent("PlatformBusinessPanel", { "./HomeSessionDrag.tsx": {
+    HomeSessionDragContext: { Provider: "Provider" }, useHomeSessionDrag: ({ rows }) => ({ rows, activeId: null, isDragging: () => false }),
+  } });
+  const directory = Promise.withResolvers();
+  const opened = [];
+  const business = { getSnapshot: () => state, loadCapabilities: noop, listSessions: homeOnly => {
+    assert.equal(homeOnly, true);
+    return directory.promise;
+  }, refreshPending: noop, subscribeNotifications: noop, openHistory: async id => { state.sessionId = id; opened.push(id); } };
+  const list = () => nodes(panel({ business, visible: true, renderHeader: noop, readPreferredWorkspace: noop })).find(n => n.type === "FlatList").props;
+  const refreshing = list().refreshControl.props.onRefresh();
+  await Promise.resolve();
+  const view = list();
+  assert.equal(view.refreshControl.props.refreshing, true);
+  const target = view.renderItem({ item: rows[1] }).props;
+  assert.equal(target.disabled, false);
+  target.onPress();
+  assert.deepEqual(opened, ["B"]);
+  directory.resolve();
+  await refreshing;
+  assert.equal(state.sessionId, "B");
 });
 
 test("receipt list shows short labels but opens the exact session and returns to the list", () => {

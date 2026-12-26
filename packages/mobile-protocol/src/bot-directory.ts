@@ -14,7 +14,11 @@ import {
   checkBotSigned,
   isBotId,
   isBotNodeId,
+  isPlainRecord,
   isRegistrationId,
+  isSha256Hex,
+  isSpkiB64,
+  isValidBotSocketUrl,
   literal,
   nullable,
   oneOf,
@@ -27,6 +31,8 @@ import { platformExact, platformInteger } from "./platform.ts";
 export const PLATFORM_APP_BOTS_PATH = "/api/v1/app/bots" as const;
 
 export const PLATFORM_BOT_CONNECT_PATH = "/api/v1/bot-connect" as const;
+export const BOT_TAILNET_HEADER = "x-cetus-bot-tailnet" as const;
+export const BOT_TAILNET_VERSION = "1" as const;
 
 export const BOT_MIN_APP_VERSION = "0.7.0" as const;
 export const BOT_NODE_PRESENCE_MS = 60_000 as const;
@@ -65,11 +71,32 @@ export interface BotConnectRequest {
   readonly registrationId: string;
 }
 
+/** Gateway-provisioned alternate endpoint for the same node. Never part of the signed offer. */
+export interface BotTailnetRoute {
+  readonly nodeId: string;
+  readonly nodeKeyFingerprint: string;
+  readonly socketUrl: string;
+  readonly tlsSpkiSha256B64: string;
+}
+
+export function parseBotTailnetRoute(value: unknown, binding?: BotBinding): BotTailnetRoute | null {
+  const route = platformParseData<BotTailnetRoute>(value, v => platformExact(v, {
+    nodeId: isBotNodeId,
+    nodeKeyFingerprint: isSha256Hex,
+    socketUrl: u => isValidBotSocketUrl(u, "tailnet-wss"),
+    tlsSpkiSha256B64: isSpkiB64,
+  }));
+  if (binding && (binding.transport !== "public-wss" || binding.nodeId !== route?.nodeId
+    || binding.nodeKeyFingerprint !== route.nodeKeyFingerprint)) return null;
+  return route;
+}
+
 export interface BotConnectResponse {
   readonly schemaVersion: 1;
   readonly binding: BotBinding;
   readonly lease: BotSigned<"bot-lease">;
   readonly presence: BotNodePresence;
+  readonly tailnetRoute?: BotTailnetRoute;
 }
 
 const checkBotNodePresence: Check = v =>
@@ -120,10 +147,12 @@ export function parseBotConnectResponse(value: unknown): BotConnectResponse | nu
       binding: checkBotBinding,
       lease: l => checkBotSigned(l) && (l as BotSigned).purpose === "bot-lease",
       presence: checkBotNodePresence,
+      ...(isPlainRecord(v) && Object.hasOwn(v, "tailnetRoute")
+        ? { tailnetRoute: (r: unknown) => !!parseBotTailnetRoute(r, v.binding as BotBinding) } : {}),
     })) return false;
-    const { binding, lease: { payload }, presence } = v as BotConnectResponse;
-    if (!binding.groupScope && !payload.groupScope) return true;
-    return sameBotSharedGroupScope(binding.groupScope, payload.groupScope)
+    const { binding, lease: { payload }, presence, tailnetRoute } = v as BotConnectResponse;
+    if (!tailnetRoute && !binding.groupScope && !payload.groupScope) return true;
+    return binding.botId === payload.botId && sameBotSharedGroupScope(binding.groupScope, payload.groupScope)
       && binding.nodeId === payload.nodeId && binding.nodeId === presence.nodeId
       && binding.accountId === payload.accountId && binding.registrationId === payload.registrationId
       && binding.deviceId === payload.deviceId && binding.deviceKeyFingerprint === payload.deviceKeyFingerprint

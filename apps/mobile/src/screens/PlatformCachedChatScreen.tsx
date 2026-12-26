@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "reac
 import { FlatList, Share, StyleSheet, Text, View } from "react-native";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { OFFLINE_OUTBOX_LIMITS } from "../store/platform-outbox.ts";
-import type { OfflinePlatformHistory, OfflinePlatformTruncationReason } from "../store/platform-recent.ts";
+import type { OfflinePlatformHistory, OfflinePlatformTruncationReason, SessionReader } from "../store/platform-recent.ts";
 import type { PlatformScope } from "../store/platform-scope.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
 import { SessionAvatar } from "../ui/brand/SessionAvatar.tsx";
@@ -22,7 +22,7 @@ import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
 import { MessageColumn } from "../ui/hooks/MessageColumn.tsx";
 import { screenEdges, useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 
-export type SessionRecoveryStatus = "connecting" | "refreshing" | "offline" | "phoneOffline" | "failed" | "draft";
+export type SessionRecoveryStatus = "connecting" | "syncing" | "refreshing" | "offline" | "phoneOffline" | "failed" | "draft";
 
 const noOutboxSub = () => () => {};
 const EMPTY_OUTBOX_SNAPSHOT = { revision: 0, totalItems: 0 } as const;
@@ -43,6 +43,7 @@ export function PlatformCachedChatScreen({
   computer,
   workspace,
   history,
+  reader,
   status,
   draftText,
   setDraftText,
@@ -56,6 +57,7 @@ export function PlatformCachedChatScreen({
   computer: string;
   workspace?: string | undefined;
   history: OfflinePlatformHistory | null;
+  reader?: SessionReader | undefined;
   status: SessionRecoveryStatus;
   draftText: string;
   setDraftText: (text: string) => void;
@@ -95,12 +97,20 @@ export function PlatformCachedChatScreen({
     () => (platformOutbox && scope && sessionId ? platformOutbox.getItems(scope, sessionId) : []),
     [outboxSnap.revision, platformOutbox, scope, sessionId],
   );
+  const [editing, setEditing] = useState(() => reader?.draft?.text);
+  const resumeDraft = editing !== undefined && reader?.draft !== undefined && status !== "draft";
   const canQueue = Boolean(platformOutbox && scope && sessionId);
+  const offlineQueue = canQueue && !(resumeDraft && reader?.draft?.rich);
+  const value = resumeDraft ? editing : offlineQueue ? draftText : "";
+  const changeText = (text: string) => {
+    if (resumeDraft && reader?.draft) { reader.draft.text = text; setEditing(text); }
+    else setDraftText(text);
+  };
   const queueMessage = () => {
-    if (!platformOutbox || !scope || !sessionId) return;
-    const result = platformOutbox.enqueue(scope, sessionId, draftText, registrationEpoch);
+    if (!offlineQueue || !platformOutbox || !scope || !sessionId) return;
+    const result = platformOutbox.enqueue(scope, sessionId, value, registrationEpoch);
     if (result.ok) {
-      setDraftText("");
+      changeText("");
       showToast("已加入本机离线待发，联网后需确认发送", "success");
     } else if (result.reason === "too-long") {
       showToast(`单条消息最多 ${OFFLINE_OUTBOX_LIMITS.maxTextChars} 字`, "warn");
@@ -122,13 +132,12 @@ export function PlatformCachedChatScreen({
     platformOutbox.remove(scope, sessionId, itemId);
   };
 
-  const connecting = status === "connecting";
+  const connecting = status === "connecting" || status === "syncing";
   // The cached reader mirrors the live chat page: same title bar, transcript and composer.
   // Connecting only adds the avatar ring, a sweeping hairline and the header status text.
   const statusLabel = status === "phoneOffline" ? "等待手机网络恢复" : status === "refreshing" ? "电脑正在恢复平台连接" : status === "draft" ? "已连接 · 正在编辑离线草稿"
-    : connecting ? "本机缓存 · 正在连接…" : status === "offline" ? "电脑离线" : "暂时无法恢复会话";
+    : status === "syncing" ? "已连接 · 正在同步消息" : connecting ? "正在重新连接…" : status === "offline" ? "电脑离线" : "暂时无法恢复会话";
   const sessionContext = [computer, workspace].filter(Boolean).join(" / ");
-  const offlineQueue = canQueue && (!connecting || draftText.length > 0);
   const messages = useMemo(
     () =>
       history?.messages
@@ -145,6 +154,8 @@ export function PlatformCachedChatScreen({
     [history],
   );
   const transcript = useRef<FlatList<NonNullable<typeof messages>[number]>>(null);
+  const restoring = useRef(reader?.offset ?? 0);
+  const dragged = useRef(false);
   const [away, setAway] = useState(false);
   const runRoles = useMemo(() => messages?.map((message) => message.kind) ?? [], [messages]);
   return (
@@ -193,7 +204,17 @@ export function PlatformCachedChatScreen({
         <MessageColumn>
         <View style={{ flex: 1 }}>
           {history ? (
-            <FlatList ref={transcript} onScroll={({ nativeEvent }) => setAway(nativeEvent.contentOffset.y > 112)} scrollEventThrottle={64}
+            <FlatList ref={transcript} onScroll={({ nativeEvent }) => {
+              const offset = Math.max(0, nativeEvent.contentOffset.y);
+              setAway(offset > 112);
+              if (reader && dragged.current) { reader.offset = offset; delete reader.anchor; }
+            }} scrollEventThrottle={64}
+              onScrollBeginDrag={() => { dragged.current = true; }}
+              onContentSizeChange={(_, height) => {
+                if (dragged.current || !restoring.current || !height) return;
+                transcript.current?.scrollToOffset({ offset: restoring.current, animated: false });
+                restoring.current = 0;
+              }}
               inverted
               data={messages}
               keyExtractor={(item) => item.id}
@@ -215,28 +236,30 @@ export function PlatformCachedChatScreen({
           ) : (
             <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: metrics.space.xxl, gap: metrics.space.md }}>
               <Text accessibilityLiveRegion="polite" style={text(fonts.body, { color: colors.textSecondary, textAlign: "center" })}>
-                {connecting ? `正在连接到 ${computer}…` : "此会话的历史尚未缓存"}
+                {status === "syncing" ? "正在同步会话消息…" : connecting ? `正在连接到 ${computer}…` : "此会话的历史尚未缓存"}
               </Text>
               {!connecting && status !== "draft" && <ActionButton label="重新连接" variant="secondary" onPress={onRetry} />}
             </View>
           )}
           {history && away && <ActionButton label="回到最新" style={{ position: "absolute", right: metrics.space.lg, bottom: metrics.space.sm }}
-            onPress={() => transcript.current?.scrollToOffset({ offset: 0, animated: !reduceMotion })} />}
+            onPress={() => { dragged.current = true; transcript.current?.scrollToOffset({ offset: 0, animated: !reduceMotion }); }} />}
         </View>
-        {offlineQueue && <OfflineOutboxBar mode="offline" items={outboxItems} onEdit={editQueued} onRemove={removeQueued} />}
+        {canQueue && <OfflineOutboxBar mode="offline" items={outboxItems} onEdit={editQueued} onRemove={removeQueued} />}
         <CodexComposer
-          value={offlineQueue ? draftText : ""}
-          onChange={setDraftText}
+          value={value}
+          onChange={changeText}
           onSend={queueMessage}
           inputLabel={offlineQueue ? "离线待发消息输入框" : "平台会话消息"}
           sendLabel={offlineQueue ? "加入离线待发" : "发送消息"}
-          placeholder={connecting ? `正在连接到 ${computer}…` : offlineQueue ? "离线编辑，联网后确认发送…" : `${computer} 离线`}
-          disabled={!offlineQueue}
-          canSend={offlineQueue && draftText.trim().length > 0}
+          placeholder={resumeDraft ? "可继续编辑，恢复后发送…" : offlineQueue ? "离线编辑，联网后确认发送…" : `${computer} 离线`}
+          disabled={!offlineQueue && !resumeDraft}
+          canSend={offlineQueue && value.trim().length > 0}
           sending={false}
-          maxLength={OFFLINE_OUTBOX_LIMITS.maxTextChars}
+          maxLength={resumeDraft && reader.draft ? reader.draft.limit : OFFLINE_OUTBOX_LIMITS.maxTextChars}
           bottomInset={insets.bottom}
-          accessory={offlineQueue ? (
+          accessory={resumeDraft ? <Text style={text(fonts.micro, { color: colors.textTertiary, paddingHorizontal: metrics.space.md })}>
+            {reader?.draft?.rich ? "暂时只编辑正文，连接恢复后请核对完整草稿" : "临时保留在手机内存中，恢复后需手动发送"}
+          </Text> : offlineQueue ? (
             <Text style={text(fonts.micro, { color: colors.textTertiary, paddingHorizontal: metrics.space.md })}>
               {status === "draft" ? "加入离线待发或清空输入后返回实时会话，消息仍需确认发送" : "仅加密保存在本机，恢复连接后需手动确认发送"}
             </Text>

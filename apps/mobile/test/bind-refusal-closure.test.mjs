@@ -26,10 +26,16 @@ const CHANNEL = agreeBindRefusal({ authenticated: true, version: BIND_REFUSAL_VE
 
 async function setup(t, { outcome = "busy", anchors = false, oldEndpoint = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "c7-bind-refusal-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const nodePath = join(dir, "node.db"), hostPath = join(dir, "host.db");
-  let nodeDb = new DatabaseSync(nodePath);
-  let hostDb = new DatabaseSync(hostPath);
+  let nodeDb, hostDb;
+  // Node runs after hooks in registration order. Windows won't unlink open SQLite files.
+  t.after(() => {
+    if (nodeDb?.isOpen) nodeDb.close();
+    if (hostDb?.isOpen) hostDb.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  nodeDb = new DatabaseSync(nodePath);
+  hostDb = new DatabaseSync(hostPath);
   let service = new TaskService({ db: nodeDb, now: Date.now });
   let journal = new TaskJournal(nodeDb);
   let commands = new TaskCommands(journal, service);
@@ -139,7 +145,6 @@ async function setup(t, { outcome = "busy", anchors = false, oldEndpoint = false
       }
     },
   });
-  t.after(() => { try { nodeDb.close(); } catch { /* closed by reopen */ } try { hostDb.close(); } catch { /* ignore */ } });
   const { store } = h;
   const active = () => store.getSnapshot().active;
   await store.openBot(h.nodeId, h.botId);

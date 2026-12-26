@@ -169,6 +169,8 @@ export interface PlatformBusinessState {
   readonly sessionId: string | null;
   readonly history: SessionPage | null;
   readonly historyStatus: "loading" | "failed" | null;
+  /** Read-only text while the live subscription is being established. */
+  readonly previewChat?: ChatViewState | undefined;
   /** Reducer projection for the open subscription. Null when the host has no `session/subscribe`. */
   readonly chat: ChatViewState | null;
   readonly following: boolean;
@@ -263,7 +265,7 @@ export interface ConnectionNotifications {
 }
 
 export const emptySelection = {
-  sessionId: null, pendingFocus: null, history: null, historyStatus: null, chat: null, following: false, access: null,
+  sessionId: null, pendingFocus: null, history: null, historyStatus: null, previewChat: undefined, chat: null, following: false, access: null,
   files: null, filesTruncated: false, preview: null, fileBytes: null, accessLost: false,
   goal: null, timeline: null, team: null, activity: null, commands: null, skills: null, schedules: null, pluginViews: null,
 };

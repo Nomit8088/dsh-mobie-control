@@ -1,5 +1,5 @@
 import { type AccountContextV2, type BusinessLease } from "@dsh-mobile/protocol";
-import type { PlatformProbeOutcome } from "../contracts/platform-diagnostics.ts";
+import type { PlatformCloseReason, PlatformProbeOutcome } from "../contracts/platform-diagnostics.ts";
 import type { PinnedSocket } from "../contracts/transport.ts";
 import { PlatformBusinessRpc } from "../protocol/platform-client.ts";
 import { createPlatformScope, type PlatformRuntimeFence, type PlatformScope } from "../store/platform-scope.ts";
@@ -31,6 +31,7 @@ export interface PlatformConnection {
   readonly context: AccountContextV2;
   readonly lease: BusinessLease;
   readonly rpc: PlatformBusinessRpc;
+  readonly probeTailnetPath?: PinnedSocket["probeTailnetPath"];
   readonly endpoint?: { readonly httpsOrigin: string; readonly expectedSpkiB64: string };
   readonly isCurrent: () => boolean;
 }
@@ -50,14 +51,14 @@ export interface PlatformConnectionHold<F extends ConnectionFailure> {
 
 interface Options<F extends ConnectionFailure> {
   open(subject: PlatformConnectionSubject, controller: AbortController, isCurrent: () => boolean,
-    callbacks: { onText(text: string): void; onClosed(): void }): Promise<OpenedPlatformConnection | F>;
+    callbacks: { onText(text: string): void; onClosed(reason: PlatformCloseReason): void }): Promise<OpenedPlatformConnection | F>;
   current(subject: PlatformConnectionSubject): boolean;
   cancelled(): F;
   bootId(): string;
   now(): number;
   onForegroundProbe?(subject: PlatformConnectionSubject, outcome: PlatformProbeOutcome, durationMs: number): void;
   onFrame?(connection: PlatformConnection, frame: Record<string, unknown>): void;
-  onClosed?(connection: PlatformConnection): void;
+  onClosed?(connection: PlatformConnection, reason: PlatformCloseReason): void;
 }
 
 interface Entry<F extends ConnectionFailure> {
@@ -84,16 +85,25 @@ export class PlatformConnections<F extends ConnectionFailure> {
     for (const [key, entry] of this.entries) {
       if (foreground && entry.connection && !entry.connection.isCurrent()) {
         this.options.onForegroundProbe?.(entry.subject, "stale", 0);
-        this.close(key, entry);
+        this.close(key, entry, "auth");
         continue;
       }
-      this.updateHeartbeat(entry);
+      this.updateHeartbeat(entry, !foreground);
       if (foreground) entry.connection?.rpc.probeIfIdle();
     }
   }
 
-  private updateHeartbeat(entry: Entry<F>): void {
-    entry.connection?.rpc.setHeartbeatEnabled(this.foreground || [...entry.holders].some(holder => holder.keepInBackground));
+  networkRestored(): void {
+    for (const [key, entry] of this.entries) {
+      if (!entry.connection) continue;
+      if (!entry.connection.isCurrent()) this.close(key, entry, "auth");
+      else entry.connection.rpc.probe(this.foreground);
+    }
+  }
+
+  private updateHeartbeat(entry: Entry<F>, leavingForeground = false): void {
+    const enabled = this.foreground || [...entry.holders].some(holder => holder.keepInBackground);
+    entry.connection?.rpc.setHeartbeatEnabled(enabled, leavingForeground);
   }
 
   acquire(subject: PlatformConnectionSubject, listener: ConnectionListener = {}, signal?: AbortSignal): PlatformConnectionHold<F> {
@@ -102,7 +112,7 @@ export class PlatformConnections<F extends ConnectionFailure> {
       subject.registrationId, subject.registrationEpoch, subject.deviceId, subject.deviceKeyFingerprint, subject.hostId]);
     let existing = this.entries.get(key);
     if (existing?.connection && !existing.connection.isCurrent()) {
-      this.close(key, existing);
+      this.close(key, existing, "auth");
       existing = undefined;
     }
     const entry = existing ?? this.start(key, subject);
@@ -119,7 +129,7 @@ export class PlatformConnections<F extends ConnectionFailure> {
       signal?.removeEventListener("abort", release);
       settle(this.options.cancelled());
       entry.holders.delete(holder);
-      if (!entry.holders.size) this.close(key, entry);
+      if (!entry.holders.size) this.close(key, entry, "released");
       else this.updateHeartbeat(entry);
     };
     // Closing the physical socket also detaches signals held by long-lived owners.
@@ -148,7 +158,7 @@ export class PlatformConnections<F extends ConnectionFailure> {
     for (const [key, entry] of this.entries) {
       if (!matches(entry.subject)) continue;
       if (entry.connection) beforeClose?.(entry.connection);
-      this.close(key, entry);
+      this.close(key, entry, "auth");
     }
   }
 
@@ -160,7 +170,7 @@ export class PlatformConnections<F extends ConnectionFailure> {
       if (!isCurrent()) return options.cancelled();
       const opened = await options.open(subject, controller, isCurrent, {
         onText: text => { if (isCurrent()) entry.connection?.rpc.receive(text); },
-        onClosed: () => this.close(key, entry),
+        onClosed: (reason = "unknown") => this.close(key, entry, reason),
       });
       if (!opened.ok) return opened;
       if (!isCurrent() || !opened.authorized()) {
@@ -175,18 +185,19 @@ export class PlatformConnections<F extends ConnectionFailure> {
       const rpc = new PlatformBusinessRpc(socket, authorized, frame => {
         if (entry.connection && authorized()) options.onFrame?.(entry.connection, frame);
         for (const holder of [...entry.holders]) if (authorized() && entry.holders.has(holder)) holder.onFrame?.(frame);
-      }, () => this.close(key, entry), (outcome, durationMs) => options.onForegroundProbe?.(subject, outcome, durationMs));
+      }, reason => this.close(key, entry, reason), (outcome, durationMs) => options.onForegroundProbe?.(subject, outcome, durationMs));
       entry.connection = {
         subject,
         identity,
         context,
         lease,
         rpc,
+        ...(socket.probeTailnetPath && { probeTailnetPath: socket.probeTailnetPath }),
         ...(opened.endpoint ? { endpoint: opened.endpoint } : {}),
         isCurrent: authorized,
       };
       this.updateHeartbeat(entry);
-      entry.timer = setTimeout(() => this.close(key, entry), Math.max(0, opened.expiresAt - options.now()));
+      entry.timer = setTimeout(() => this.close(key, entry, "auth"), Math.max(0, opened.expiresAt - options.now()));
       return { ok: true, connection: entry.connection };
     }).catch(() => options.cancelled());
     const entry: Entry<F> = { subject, controller, holders: new Set(), ready };
@@ -194,12 +205,12 @@ export class PlatformConnections<F extends ConnectionFailure> {
     return entry;
   }
 
-  private close(key: string, entry: Entry<F>): void {
+  private close(key: string, entry: Entry<F>, reason: PlatformCloseReason): void {
     if (this.entries.get(key) !== entry) return;
     this.entries.delete(key);
     clearTimeout(entry.timer);
     entry.connection?.rpc.close();
-    if (entry.connection) this.options.onClosed?.(entry.connection);
+    if (entry.connection) this.options.onClosed?.(entry.connection, reason);
     entry.controller.abort();
     for (const holder of [...entry.holders]) holder.onClosed?.();
     entry.holders.clear();

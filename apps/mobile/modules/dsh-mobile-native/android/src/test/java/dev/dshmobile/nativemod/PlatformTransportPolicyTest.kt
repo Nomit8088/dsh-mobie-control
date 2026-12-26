@@ -152,6 +152,8 @@ internal object PlatformTransportPolicyTest {
 
     test("failure classification maps timeout, cancel and generic IO") {
       check(PlatformTransportPolicy.classifyFailure(java.net.SocketTimeoutException()).code == PlatformApiException.TIMEOUT)
+      check(PlatformTransportPolicy.classifyFailure(javax.net.ssl.SSLHandshakeException("certificate")).code == PlatformApiException.INSECURE_TRANSPORT)
+      check(PlatformTransportPolicy.classifyFailure(javax.net.ssl.SSLPeerUnverifiedException("host")).code == PlatformApiException.INSECURE_TRANSPORT)
       check(PlatformTransportPolicy.classifyFailure(java.io.InterruptedIOException()).code == PlatformApiException.CANCELLED)
       check(PlatformTransportPolicy.classifyFailure(java.io.IOException()).code == PlatformApiException.NETWORK)
     }

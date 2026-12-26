@@ -11,6 +11,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import {
   BOT_MIN_APP_VERSION,
+  BOT_TAILNET_HEADER,
+  BOT_TAILNET_VERSION,
   BOT_TASK_PUSH_KINDS,
   BOT_SHARED_GROUP_ANCHOR,
   BOT_SHARED_GROUP_INVITE_TTL_MS,
@@ -83,7 +85,7 @@ import {
 import { platformId, sha256 } from '../src/platform-common.ts';
 import { controlAckResultDigest } from '../src/platform-control.ts';
 import { wholeDomainConsent } from '../src/platform-fixed-domain.ts';
-import { platformServices, startPlatform } from '../src/platform-server.ts';
+import { parseBotTailnetRoutes, platformServices, startPlatform } from '../src/platform-server.ts';
 import { PlatformSigning, ed25519Fingerprint, verifyEd25519 } from '../src/platform-signing.ts';
 import { PlatformStore } from '../src/platform-store.ts';
 import { removeBotDshSchema, removeBotGroupsSchema, removeBotSchema } from './push-schema-fixture.mjs';
@@ -155,7 +157,7 @@ function runCli(root, label, args) {
   });
 }
 
-async function appRequest(port, method, path, { accessToken, deviceId, deviceKey, publicKey = null, hostId = null, registrationId = null, body = undefined }) {
+async function appRequest(port, method, path, { accessToken, deviceId, deviceKey, publicKey = null, hostId = null, registrationId = null, body = undefined, headers }) {
   const bodyStr = method === 'GET' ? '' : platformCanonicalJson(body ?? {});
   const bodyDigest = sha256(bodyStr);
   const authHeaders = accessToken ? { Authorization: `Bearer ${accessToken}` } : {};
@@ -176,6 +178,7 @@ async function appRequest(port, method, path, { accessToken, deviceId, deviceKey
   const signature = sign(null, platformSigningBytes(unsigned), deviceKey.privateKey).toString('base64url');
   const proof = { ...unsigned, signature };
   return sendHttp(port, method, path, method === 'GET' ? undefined : bodyStr, {
+    ...headers,
     ...authHeaders,
     'X-Platform-Proof': Buffer.from(platformCanonicalJson(proof), 'utf8').toString('base64url'),
     'X-Platform-Identity': Buffer.from(platformCanonicalJson({ deviceId, publicKey, hostId, registrationId }), 'utf8').toString('base64url'),
@@ -1899,6 +1902,17 @@ test('Bot DSH grants use owner device PoP and CAS, project only approved hosts, 
 });
 
 
+test('Bot Tailnet route configuration is opt-in and rejects malformed or ambiguous targets', () => {
+  const route = { nodeId: `bn_${'7'.repeat(32)}`, nodeKeyFingerprint: 'a'.repeat(64),
+    socketUrl: 'wss://100.64.12.13/bot/v1', tlsSpkiSha256B64: randomBytes(32).toString('base64') };
+  assert.equal(parseBotTailnetRoutes().size, 0);
+  assert.deepEqual(parseBotTailnetRoutes(JSON.stringify([route])).get(route.nodeId), route);
+  for (const value of ['invalid', '{}', '[null]', JSON.stringify([route, route]), JSON.stringify([{ ...route, socketUrl: 'wss://public.example.com/bot/v1' }]),
+    JSON.stringify([{ ...route, tlsSpkiSha256B64: null }]), JSON.stringify([{ ...route, nodeKeyFingerprint: '' }])]) {
+    assert.throws(() => parseBotTailnetRoutes(value), /CETUS_BOT_TAILNET_ROUTES/);
+  }
+});
+
 test('shared Bot groups enforce membership, one-time invitations, moderation, and rolling signed policy', async t => {
   const root = mkdtempSync(join(tmpdir(), 'cetus-shared-bots-'));
   const dbPath = join(root, 'authority', 'platform.sqlite');
@@ -1930,7 +1944,10 @@ test('shared Bot groups enforce membership, one-time invitations, moderation, an
   }
   migrated.close();
 
-  const server = await startPlatform({ ...options, signingKey, port: 0, trustPlannerIntervalMs: 0 });
+  const tailnetRoute = { nodeId, nodeKeyFingerprint: ed25519Fingerprint(rawKey(nodeKey.publicKey)),
+    socketUrl: 'wss://bot.tail123.ts.net:8443/bot/v1', tlsSpkiSha256B64: randomBytes(32).toString('base64') };
+  const server = await startPlatform({ ...options, signingKey, port: 0, trustPlannerIntervalMs: 0,
+    botTailnetRoutes: JSON.stringify([tailnetRoute]) });
   const db = new DatabaseSync(dbPath);
   t.after(async () => {
     db.close();
@@ -2072,6 +2089,29 @@ test('shared Bot groups enforce membership, one-time invitations, moderation, an
   assert.ok(parseBotConnectResponse(personal.json));
   assert.equal(personal.json.binding.groupScope, undefined);
   assert.equal((await app(bob, 'POST', PLATFORM_BOT_CONNECT_PATH, { nodeId, botId, registrationId: bob.registrationId })).status, 403);
+  const routed = { ...alice, headers: { [BOT_TAILNET_HEADER]: BOT_TAILNET_VERSION } };
+  const request = { nodeId, botId, registrationId: alice.registrationId };
+  assert.equal((await app(routed, 'POST', PLATFORM_BOT_CONNECT_PATH, request)).json.tailnetRoute, undefined);
+  db.prepare(`INSERT INTO platform_overlay_nodes(registration_id,marker,hostname,status,tailscale_device_id,expires_at,updated_at)
+    VALUES (?, 'fixture', 'fixture', 'enrolled', 'fixture', ?, ?)`).run(alice.registrationId, now + 60_000, now);
+  assert.equal((await app(alice, 'POST', PLATFORM_BOT_CONNECT_PATH, request)).json.tailnetRoute, undefined);
+  const withRoute = parseBotConnectResponse((await app(routed, 'POST', PLATFORM_BOT_CONNECT_PATH, request)).json);
+  assert.deepEqual(withRoute.tailnetRoute, tailnetRoute);
+  assert.equal(withRoute.binding.transport, 'public-wss');
+  assert.equal(withRoute.binding.socketUrl, personal.json.binding.socketUrl);
+  assert.equal(withRoute.binding.bindingId, personal.json.binding.bindingId);
+  assert.deepEqual(parseBotConnectResponse((await connect(routed, groupId)).json).tailnetRoute, tailnetRoute);
+  assert.equal((await app(routed, 'POST', PLATFORM_BOT_CONNECT_PATH, { ...request, tailnetRoute })).status, 400);
+  assert.equal((await app({ ...bob, headers: routed.headers }, 'POST', PLATFORM_BOT_CONNECT_PATH,
+    { ...request, registrationId: bob.registrationId })).status, 403);
+  const setKeyFingerprint = db.prepare('UPDATE platform_bot_nodes SET key_fingerprint = ? WHERE node_id = ?');
+  setKeyFingerprint.run('f'.repeat(64), nodeId);
+  const staleRoute = await app(routed, 'POST', PLATFORM_BOT_CONNECT_PATH, request);
+  assert.equal(staleRoute.json.error, 'trust/key-conflict');
+  assert.equal(staleRoute.json.tailnetRoute, undefined);
+  setKeyFingerprint.run(tailnetRoute.nodeKeyFingerprint, nodeId);
+  db.prepare("UPDATE platform_overlay_nodes SET status='revoke_pending' WHERE registration_id=?").run(alice.registrationId);
+  assert.equal((await app(routed, 'POST', PLATFORM_BOT_CONNECT_PATH, request)).json.tailnetRoute, undefined);
   now += 10_000;
   const renewal = await apply(await poll());
   assert.equal(renewal.issuedAt, now);

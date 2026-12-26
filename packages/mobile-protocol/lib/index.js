@@ -17,6 +17,7 @@ export * from "./timeline.js";
 export * from "./device-control.js";
 export * from "./notifications.js";
 export * from "./session-attachment.js";
+export * from "./session-resume.js";
 export * from "./turn-diff.js";
 export * from "./workspace-review.js";
 export * from "./dev-preview.js";

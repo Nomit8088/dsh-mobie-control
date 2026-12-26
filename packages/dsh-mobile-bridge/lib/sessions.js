@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { BridgeError, toWireError, makeAssistantFrame, makeEventFrame, makeSubEnd, encodeFrame, utf8, DEFAULT_LIMITS, } from "@dsh-mobile/protocol";
+import { BridgeError, toWireError, makeAssistantFrame, makeEventFrame, makeSubEnd, encodeFrame, sessionResumeInput, utf8, DEFAULT_LIMITS, } from "@dsh-mobile/protocol";
 import { RAW_LIST_TTL_MS, MAX_RAW_LIST_CACHE_ROWS, LIST_SNAPSHOT_TTL_MS, MAX_LIST_SNAPSHOTS, UNGROUPED_CONTAINER_KEY, asDetails, mapUpstreamError, mapCreateError, hostCreationErrorSessionId, scopedCreationError, boundSummary, mapSessionSummary, containerKeyFor, effectiveContainerOrder, reorderContainer, projectSessionOrder, advanceSearchPosition, SessionSearchCursorError, SessionListCursorError, } from "./sessions-organization.js";
 import { BUDGET_FRAME_ID, byteLength, requestSignal, truncateEventLeaves, promptHashMaterial, fitSnapshotToBudget, fitPageToBudget, withTimeout, } from "./sessions-budget.js";
 export { RAW_LIST_TTL_MS, MAX_RAW_LIST_CACHE_ROWS, LIST_SNAPSHOT_TTL_MS, MAX_LIST_SNAPSHOTS, UNGROUPED_CONTAINER_KEY, mapUpstreamError, mapCreateError, hostCreationErrorSessionId, mapSessionSummary, containerKeyFor, effectiveContainerOrder, reorderContainer, projectSessionOrder, truncateEventLeaves, promptHashMaterial, fitSnapshotToBudget, fitPageToBudget, };
@@ -760,6 +760,7 @@ export class SessionService {
             // an unfittable `res` frame would abort the connection (4006) instead of
             // failing one call, so degrade the window here (see fitSnapshotToBudget).
             const snapshot = fitSnapshotToBudget(subId, rawSnapshot, this.snapshotBudgetBytes, this.options.log);
+            const value = this.subscriptionValue(subId, snapshot, args);
             authorize?.();
             if (signal.aborted)
                 throw new BridgeError("interaction/unavailable", "follow is no longer active");
@@ -770,7 +771,7 @@ export class SessionService {
             setImmediate(() => {
                 void this.pump(subscription);
             });
-            return { subId, snapshot };
+            return value;
         }
         catch (error) {
             throw mapUpstreamError(error);
@@ -782,6 +783,19 @@ export class SessionService {
                 signal.removeEventListener("abort", closeIterator);
             }
         }
+    }
+    subscriptionValue(subId, snapshot, { sessionId, resume }) {
+        const { records } = snapshot;
+        const full = { subId, snapshot };
+        if (!resume || resume.count > records.length)
+            return full;
+        // Compare only after clipping. Matching cursors alone cannot prove an identical record window.
+        const digest = (rows) => createHash("sha256").update(sessionResumeInput(sessionId, rows)).digest("hex");
+        if (digest(records.slice(0, resume.count)) !== resume.digest)
+            return full;
+        const resumedDigest = resume.count === records.length ? resume.digest : digest(records);
+        const value = { subId, resumedDigest, snapshot: { ...snapshot, records: records.slice(resume.count) } };
+        return byteLength({ t: "res", id: BUDGET_FRAME_ID, ok: true, value }) <= this.snapshotBudgetBytes ? value : full;
     }
     canPublish(subscription) {
         if (subscription.abort.signal.aborted || subscription.conn.signal?.aborted || this.lifetime.signal.aborted)

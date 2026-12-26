@@ -8,6 +8,7 @@ import type { PlatformAccountClient, PlatformAccountFailure, PlatformPhoneView }
 import type { PlatformOverlay, PlatformOverlayState } from "../agent/platform-overlay.ts";
 import type { PlatformSessionRecord } from "../contracts/platform-session.ts";
 import type { PluginClipboard } from "../contracts/plugin-interactions.ts";
+import type { TailnetProbe } from "../contracts/tailnet.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { DotIcon, InfoIcon, PermissionReadOnlyIcon, PowerIcon, RefreshIcon } from "../ui/codex/icons.tsx";
 import { ManagementGroup, ManagementHero, ManagementPage, ManagementRow } from "../ui/codex/ManagementPage.tsx";
@@ -49,6 +50,32 @@ export function PlatformAccountScreen(props: PlatformAccountScreenProps) {
   const session = useSyncExternalStore(props.client.subscribeSession, props.client.getAuthorizedSession);
   if (!session) return null;
   return <AccountScreen key={`${session.accountId}:${session.loginSessionId}`} {...props} session={session} />;
+}
+
+const noSubscription = () => () => {};
+const noProbe = () => undefined;
+const pathLabels = { direct: "直连", derp: "DERP 中继", "peer-relay": "对端中继" };
+
+function TailnetPathRow({ label, overlay, probe }: { label: string; overlay: PlatformOverlay; probe: TailnetProbe }) {
+  const sample = useSyncExternalStore(overlay.subscribePaths, () => overlay.getPath(probe));
+  useEffect(() => { void overlay.probePath(probe); }, [overlay, probe]);
+  const result = sample?.result;
+  const busy = !!sample && !result;
+  const value = result && result.path !== "unknown" ? `${pathLabels[result.path]} · ${result.latencyMs} ms` : busy ? "测量中…" : "未知";
+  return <ManagementRow label={label} value={value} disabled={busy}
+    subtitle={result ? `${new Date(sample.at).toLocaleTimeString()} 测量，点按重测` : "Tailscale 路径与往返时延"}
+    accessibilityLabel={`${label}，${value}，重新测量`} onPress={() => { void overlay.probePath(probe); }} />;
+}
+
+function TailnetDiagnostics({ overlay }: { overlay: PlatformOverlay }) {
+  const { platformBusiness, botStore } = useAppStore(state => state.deps);
+  const workbench = useSyncExternalStore(platformBusiness?.subscribe ?? noSubscription, platformBusiness?.getTailnetProbe ?? noProbe);
+  const bot = useSyncExternalStore(botStore?.subscribeTailnetProbe ?? noSubscription, botStore?.getTailnetProbe ?? noProbe);
+  return <ManagementGroup title="Tailscale 路径" hint={workbench || bot ? "仅显示本次探测的路径和往返时延，每 5 秒可重测。" : undefined}>
+    {workbench && <TailnetPathRow label="工作台" overlay={overlay} probe={workbench} />}
+    {bot && <TailnetPathRow label="Bot" overlay={overlay} probe={bot} />}
+    {!workbench && !bot && <ManagementRow label="连接路径" value="未知" subtitle="当前没有可测量的托管网络连接" />}
+  </ManagementGroup>;
 }
 
 function AccountScreen({ client, overlay, clipboard, onBack, session }: PlatformAccountScreenProps & { session: PlatformSessionRecord }) {
@@ -147,6 +174,7 @@ function AccountScreen({ client, overlay, clipboard, onBack, session }: Platform
         <ManagementRow label="审核状态" value={approvalLabel} />
         <ManagementRow label="托管网络" value={networkValue} />
       </ManagementGroup>
+      {networkPhase === "ready" && overlay && <TailnetDiagnostics overlay={overlay} />}
       <ManagementGroup title="最近平台请求">
         <Text selectable style={text(fonts.small, { color: colors.textSecondary, padding: metrics.space.md })}>
           {entries.join("\n") || "暂无平台请求记录"}

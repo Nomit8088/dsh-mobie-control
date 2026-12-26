@@ -1,5 +1,7 @@
 # Android App / Cetus
 
+工作台快速切换、锁屏恢复、Bot 重连和 Tailscale 路径测量见[连接恢复与路径诊断](../../docs/app/usage.md#连接恢复与路径诊断)。更新 Android 原生模块前需重新构建配套的 Tailnet AAR。[开发说明](../../docs/app/development.md#会话切换和路径探测)
+
 「设置 → Bot 私聊」可管理默认开启的[新版私聊](../../docs/app/usage.md#新版私聊)、回复快捷操作和派发前配置，修改后重启 App 生效。[验证与回退](../../docs/app/development.md#新版私聊开关)按界面、节点与通知三项分别核对。
 
 普通派发确认和电脑任务进度可在[原话题](../../docs/app/usage.md#在原话题跟进电脑任务)查看。通知只负责导航，工作台审批保留原入口。

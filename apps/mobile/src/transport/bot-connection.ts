@@ -103,6 +103,8 @@ import {
   type BotSharedGroupScope,
   type BotAccessRevokedFrame,
   type BotBinding,
+  type BotConnectResponse,
+  type BotTransportKind,
   type BotComputerControlAction,
   type BotComputerControlResult,
   type BotComputerSettings,
@@ -125,11 +127,12 @@ import {
 import { platformEd25519Verify } from "../agent/platform-verify.ts";
 import { PRIVATE_CHAT_V2, REPLY_ACTIONS, DISPATCH_CONFIG } from "../chat/private-chat-variant.ts";
 import type { DeviceCrypto } from "../contracts/crypto.ts";
+import { platformElapsedMs, platformMonotonicNow } from "../contracts/platform-diagnostics.ts";
 import type { PlatformTransportGeneration } from "../contracts/platform-transport.ts";
+import { isBotNetworkError, openBotSocket } from "./bot-route.ts";
 import type {
   PinnedSocket,
   PinnedTransport,
-  PublicWssSocket,
   PublicWssTransport,
 } from "../contracts/transport.ts";
 
@@ -323,9 +326,35 @@ export function supportsBotKnowledge(context: BotContextV1 | null | undefined): 
 
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 20_000;
 const DEFAULT_RPC_TIMEOUT_MS = 30_000;
+const PROBE_TIMEOUT_MS = 5_000;
 
 function defaultSha256Hex(bytes: Uint8Array): string {
   return bytesToHex(sha256(bytes));
+}
+
+/** Only classified link failures can trigger automatic reconnect. RPC errors never opt in. */
+export class BotNetworkError extends BotError {
+  readonly kind: "network" | "timeout" | "unavailable";
+  constructor(kind: BotNetworkError["kind"], message: string) {
+    super(kind === "timeout" ? "transport/idle-timeout" : "transport/internal", message);
+    this.kind = kind;
+  }
+}
+
+function peerCloseError(code: number, reason: string): BotError {
+  // 1012 from Bot Runtime signals a connector permission change.
+  if (code === 1006 || code === 1001 || code === 1011 || code === 1013) {
+    return new BotNetworkError(code === 1013 ? "unavailable" : "network", reason || `socket closed (${code})`);
+  }
+  return new BotError("transport/internal", reason || `socket closed (${code})`);
+}
+
+function sendFailure(error: unknown): BotError {
+  if (error instanceof BotError) return error;
+  const message = error instanceof Error ? error.message : "bot send failed";
+  const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+  return isBotNetworkError(message, typeof code === "string" ? code : "network")
+    ? new BotNetworkError("network", message) : new BotError("transport/internal", message);
 }
 
 export interface BotConnectionCloseInfo {
@@ -340,6 +369,9 @@ export interface BotConnectionHandle {
   readonly binding: BotBinding;
   readonly generation: PlatformTransportGeneration;
   readonly isOpen: () => boolean;
+  readonly probeTailnetPath?: PinnedSocket["probeTailnetPath"];
+  setHeartbeatEnabled(enabled: boolean): void;
+  probeIfIdle(force?: boolean): void;
   rpc<M extends BotRpcMethod>(
     method: M,
     args: BotRpcArgsMap[M],
@@ -367,6 +399,9 @@ export interface BotConnectionHandle {
 export interface BotConnectSessionOptions {
   readonly binding: BotBinding;
   readonly lease: BotSigned<"bot-lease">;
+  readonly tailnetRoute?: BotConnectResponse["tailnetRoute"];
+  readonly onRoute?: (route: BotTransportKind, fallback?: boolean) => void;
+  readonly onProbe?: (outcome: "pong" | "rpc" | "timeout" | "cancelled", durationMs: number) => void;
   readonly publicTransport: PublicWssTransport;
   readonly pinnedTransport?: Pick<PinnedTransport, "openSocket">;
   readonly crypto: DeviceCrypto;
@@ -447,14 +482,17 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
   };
 
   return new Promise<BotConnectionHandle>((resolve, reject) => {
-    let raw: PublicWssSocket | PinnedSocket | undefined;
+    let raw: PinnedSocket | undefined;
     let state: "connecting" | "offered" | "signing" | "hello" | "ready" | "closed" = "connecting";
     let validUntil = Math.min(binding.expiresAt, lease.payload.expiresAt);
     let maxFrameBytes: number = BOT_DEFAULT_LIMITS.maxFrameBytes;
     let reqCounter = 0;
     const pendingRpcs = new Map<string, PendingRpc>();
-    const pendingPings: Array<{ resolve: (at: number) => void; reject: (err: unknown) => void; timer: ReturnType<typeof setTimeout> }> = [];
-    let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+    let heartbeatEnabled = heartbeatIntervalMs > 0;
+    let heartbeatTimer: ReturnType<typeof setTimeout> | undefined;
+    let lastRoundTrip = Date.now();
+    let pendingPing: { promise: Promise<number>; resolve: (at: number) => void; reject: (err: unknown) => void;
+      started: number; probe: boolean } | undefined;
     let acceptsGroupPushes = false;
     let acceptsCoordChanges = false;
     let acceptsPrivateRecords = false;
@@ -469,18 +507,17 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
         pendingRpcs.delete(id);
         entry.reject(error);
       }
-      while (pendingPings.length > 0) {
-        const ping = pendingPings.shift()!;
-        clearTimeout(ping.timer);
-        ping.reject(error);
-      }
+      finishPing("cancelled")?.reject(error);
     };
 
-    const stopHeartbeat = () => {
-      if (heartbeatTimer !== null) {
-        clearInterval(heartbeatTimer);
-        heartbeatTimer = null;
+    const finishPing = (outcome: "pong" | "rpc" | "timeout" | "cancelled") => {
+      clearTimeout(heartbeatTimer);
+      const ping = pendingPing;
+      pendingPing = undefined;
+      if (ping?.probe) {
+        try { options.onProbe?.(outcome, platformElapsedMs(ping.started)); } catch { /* diagnostics */ }
       }
+      return ping;
     };
 
     const stop = (info: { code: number; reason: string; error?: BotError; revoked?: BotAccessRevokedFrame; closePeer?: boolean }) => {
@@ -488,7 +525,6 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
       const wasReady = state === "ready";
       state = "closed";
       clearTimeout(hsTimer);
-      stopHeartbeat();
       options.signal?.removeEventListener("abort", onAbort);
       const err = info.error ?? new BotError("transport/internal", info.reason || "bot connection closed");
       failAllPending(err);
@@ -524,7 +560,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
       stop({
         code: 1008,
         reason: "handshake-timeout",
-        error: new BotError("auth/expired", "bot handshake timed out"),
+        error: checkLiveAccess() ?? new BotNetworkError("timeout", "bot handshake timed out"),
       });
     }, handshakeTimeoutMs);
 
@@ -538,35 +574,53 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
       return null;
     };
 
-    const sendPing = (timeoutMs = 10_000): Promise<number> => {
+    const scheduleHeartbeat = () => {
+      if (heartbeatEnabled && state === "ready") {
+        heartbeatTimer = setTimeout(() => { void sendPing().catch(() => {}); }, heartbeatIntervalMs);
+      }
+    };
+
+    const noteRoundTrip = (outcome: "pong" | "rpc", at: number) => {
+      lastRoundTrip = Date.now();
+      finishPing(outcome)?.resolve(at);
+      scheduleHeartbeat();
+    };
+
+    // Bot nodes timestamp pong themselves. Keep a single ping in flight and allow one missed reply.
+    const sendPing = (timeoutMs = 10_000, probe = false): Promise<number> => {
       if (state !== "ready" || !raw) {
         return Promise.reject(new BotError("transport/internal", "bot connection is not ready"));
       }
-      const accessErr = checkLiveAccess();
-      if (accessErr) {
-        stop({ code: 1008, reason: accessErr.code, error: accessErr });
-        return Promise.reject(accessErr);
+      if (pendingPing) {
+        pendingPing.probe ||= probe;
+        return pendingPing.promise;
       }
-      return new Promise<number>((resPing, rejPing) => {
-        const timer = setTimeout(() => {
-          const idx = pendingPings.findIndex(p => p.timer === timer);
-          if (idx >= 0) pendingPings.splice(idx, 1);
-          const timeoutErr = new BotError("transport/idle-timeout", "bot heartbeat ping timed out");
-          rejPing(timeoutErr);
-          stop({ code: 1006, reason: "ping-timeout", error: timeoutErr });
+      clearTimeout(heartbeatTimer);
+      let resolvePing!: (at: number) => void, rejectPing!: (error: unknown) => void;
+      const promise = new Promise<number>((res, rej) => { resolvePing = res; rejectPing = rej; });
+      const ping = { promise, resolve: resolvePing, reject: rejectPing, started: platformMonotonicNow(), probe };
+      pendingPing = ping;
+      const send = (second: boolean) => {
+        if (pendingPing !== ping) return;
+        const accessErr = checkLiveAccess();
+        if (accessErr) return stop({ code: 1008, reason: accessErr.code, error: accessErr });
+        heartbeatTimer = setTimeout(() => {
+          if (pendingPing !== ping) return;
+          if (!second) return send(true);
+          const expired = checkLiveAccess();
+          if (expired) return stop({ code: 1008, reason: expired.code, error: expired });
+          const error = new BotNetworkError("timeout", "bot heartbeat ping timed out");
+          finishPing("timeout")?.reject(error);
+          stop({ code: 1006, reason: "ping-timeout", error });
         }, timeoutMs);
-        pendingPings.push({ resolve: resPing, reject: rejPing, timer });
         try {
           raw!.send(encodeBotFrame({ t: "ping", at: options.time().now }));
         } catch (sendErr) {
-          clearTimeout(timer);
-          const idx = pendingPings.findIndex(p => p.timer === timer);
-          if (idx >= 0) pendingPings.splice(idx, 1);
-          const botErr = new BotError("transport/internal", sendErr instanceof Error ? sendErr.message : "ping send failed");
-          rejPing(botErr);
-          stop({ code: 1006, reason: "ping-send-failed", error: botErr });
+          stop({ code: 1006, reason: "ping-send-failed", error: sendFailure(sendErr) });
         }
-      });
+      };
+      send(false);
+      return promise;
     };
 
     const handleText = async (rawText: string) => {
@@ -634,6 +688,8 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
           stop({ code: 1000, reason: "generation-stale", error: new BotError("authority/unavailable", "stale during signing") });
           return;
         }
+        const accessErr = checkLiveAccess();
+        if (accessErr) return stop({ code: 1008, reason: accessErr.code, error: accessErr });
         const hello: BotHelloFrame = {
           t: "bot/hello",
           proof: { ...unsignedAppProof, signature },
@@ -645,7 +701,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
           stop({
             code: 1006,
             reason: "send-hello-failed",
-            error: new BotError("transport/internal", err instanceof Error ? err.message : "failed to send bot/hello"),
+            error: sendFailure(err),
           });
         }
         return;
@@ -694,12 +750,8 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
         }
         state = "ready";
         clearTimeout(hsTimer);
-        if (heartbeatIntervalMs > 0) {
-          heartbeatTimer = setInterval(() => {
-            if (state !== "ready") return;
-            void sendPing().catch(() => { /* stop already called */ });
-          }, heartbeatIntervalMs);
-        }
+        lastRoundTrip = Date.now();
+        scheduleHeartbeat();
 
         const invokeRpc = <M extends BotRpcMethod>(
           method: M,
@@ -813,10 +865,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
                 pending.cleanupAbort?.();
                 pendingRpcs.delete(id);
               }
-              const botErr = new BotError(
-                "transport/internal",
-                sendErr instanceof Error ? sendErr.message : "failed to send bot rpc",
-              );
+              const botErr = sendFailure(sendErr);
               rejRpc(botErr);
               stop({ code: 1006, reason: "send-failed", error: botErr });
             }
@@ -828,6 +877,18 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
           binding,
           generation: options.generation,
           isOpen: () => state === "ready",
+          get probeTailnetPath() { return state === "ready" && !checkLiveAccess() ? raw?.probeTailnetPath : undefined; },
+          setHeartbeatEnabled(enabled) {
+            if (state !== "ready" || heartbeatIntervalMs <= 0 || heartbeatEnabled === enabled) return;
+            heartbeatEnabled = enabled;
+            if (enabled) scheduleHeartbeat();
+            else finishPing("cancelled")?.reject(new BotError("authority/unavailable", "heartbeat paused"));
+          },
+          probeIfIdle(force = false) {
+            const idle = Date.now() - lastRoundTrip;
+            if (!heartbeatEnabled || (!force && idle >= 0 && idle < PROBE_TIMEOUT_MS)) return;
+            void sendPing(PROBE_TIMEOUT_MS, true).catch(() => {});
+          },
           rpc: invokeRpc,
           async computerStatus(rpcOptions) {
             const rawRes = await invokeRpc("bot/computer/status", {}, rpcOptions);
@@ -897,6 +958,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
         case "res": {
           const entry = pendingRpcs.get(frame.id);
           if (!entry) return;
+          noteRoundTrip("rpc", options.time().now);
           clearTimeout(entry.timer);
           entry.cleanupAbort?.();
           pendingRpcs.delete(frame.id);
@@ -905,21 +967,18 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
           return;
         }
         case "pong": {
-          const ping = pendingPings.shift();
-          if (ping) {
-            clearTimeout(ping.timer);
-            ping.resolve(frame.at);
-          }
+          if (pendingPing) noteRoundTrip("pong", frame.at);
           return;
         }
         case "bye": {
-          stop({ code: frame.code, reason: frame.reason ?? "peer-bye", closePeer: false });
+          stop({ code: frame.code, reason: frame.reason ?? "peer-bye", error: peerCloseError(frame.code, frame.reason ?? "") });
           return;
         }
         case "error": {
-          const err = new BotError(frame.error.code, frame.error.message, frame.error.details);
           if (!frame.error.retryable || frame.error.code === "transport/idle-timeout") {
-            stop({ code: 1008, reason: frame.error.code, error: err, closePeer: false });
+            const error = frame.error.code === "transport/idle-timeout" ? new BotNetworkError("timeout", frame.error.message)
+              : new BotError(frame.error.code, frame.error.message, frame.error.details);
+            stop({ code: 1008, reason: frame.error.code, error });
           }
           return;
         }
@@ -978,10 +1037,8 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
     const socketHandlers = {
       onOpen: () => queueMicrotask(() => {
         if (state !== "connecting") return;
-        if (!isCurrent()) {
-          onAbort();
-          return;
-        }
+        const accessErr = checkLiveAccess();
+        if (accessErr) return stop({ code: 1008, reason: accessErr.code, error: accessErr });
         try {
           state = "offered";
           raw?.send(encodeBotFrame(offer));
@@ -989,7 +1046,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
           stop({
             code: 1006,
             reason: "send-offer-failed",
-            error: new BotError("transport/internal", err instanceof Error ? err.message : "failed to send bot/offer"),
+            error: sendFailure(err),
           });
         }
       }),
@@ -1002,16 +1059,15 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
           });
         });
       },
-      onError: (message: string, nativeCode?: string) => {
-        const code = nativeCode === "generation-stale"
-          ? "authority/unavailable"
-          : nativeCode === "frame-too-large"
-            ? "transport/frame-too-large"
-            : "transport/internal";
+      onError: (message: string, nativeCode?: string, upgrade?: { httpStatus?: number }) => {
+        if (nativeCode === "generation-stale" || nativeCode === "ERR_REQUEST_CANCELLED") return onAbort();
+        const error = nativeCode === "ERR_BOT_UNAVAILABLE" ? new BotNetworkError("unavailable", "Bot 节点暂时不可用")
+          : isBotNetworkError(message, nativeCode, upgrade) ? new BotNetworkError("network", message)
+          : new BotError(nativeCode === "frame-too-large" ? "transport/frame-too-large" : "protocol/incompatible", message);
         stop({
           code: 1006,
           reason: nativeCode ?? "socket-error",
-          error: new BotError(code, message),
+          error,
         });
       },
       onClose: (code: number, reason: string) => {
@@ -1019,28 +1075,13 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
           code,
           reason: reason || "socket-closed",
           closePeer: false,
-          error: new BotError("transport/internal", reason || `socket closed (${code})`),
+          error: peerCloseError(code, reason),
         });
       },
     };
 
     try {
-      if (binding.transport === "public-wss") {
-        raw = options.publicTransport.openSocket(
-          binding.socketUrl,
-          { generation: options.generation },
-          socketHandlers,
-        );
-      } else {
-        if (!options.pinnedTransport || !binding.tlsSpkiSha256B64) {
-          throw new BotError("protocol/incompatible", "tailnet-wss bot transport unavailable");
-        }
-        raw = options.pinnedTransport.openSocket(
-          binding.socketUrl,
-          binding.tlsSpkiSha256B64,
-          socketHandlers,
-        );
-      }
+      raw = openBotSocket({ ...options, binding, isCurrent }, socketHandlers);
       if (!isCurrent()) onAbort();
     } catch (err) {
       stop({

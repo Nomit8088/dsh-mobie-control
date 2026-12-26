@@ -132,7 +132,7 @@
 
 ### 2.5 心跳与恢复
 
-默认 ping 间隔 25 秒、pong 等待 10 秒、idle 75 秒、RPC 15 秒。断线后重新认证，然后 `pending/list`、当前会话新订阅和列表恢复；不复用旧订阅身份。超时、取消或断线不证明已派发业务未执行，unknown 不自动重放。
+默认 ping 间隔 25 秒、pong 等待 10 秒、idle 75 秒、RPC 15 秒。Android 在前台唤醒或联网恢复时可提前检查已有连接，连续两次各最多等待 5 秒，匹配的 pong 或有效 RPC 回执均可证明链路响应。关闭后台保活时，离开前台可补一次 ping，随后停止计时。断线后重新认证，再恢复列表、待处理事项和当前会话的新订阅。旧订阅身份作废。超时、取消或断线不证明已派发业务未执行，unknown 不自动重放。
 
 ### 2.6 多连接与 supersede
 
@@ -148,9 +148,9 @@ APK 分发服务公开提供 `GET /health` 和 `GET/HEAD /v1/updates/apk/*`；�
 | --- | --- |
 | 1000 | 正常结束 |
 | 4001 | revoked |
-| 4002 | version/capability unsupported |
+| 4002 | version/capability unsupported 或 `protocol/bad-frame` |
 | 4003 | auth failed |
-| 4004 | protocol error |
+| 4004 | 认证挑战超时（`auth/challenge-expired`） |
 | 4005 | superseded |
 | 4006 | backpressure / resync required |
 | 4007 | frame too large |
@@ -406,7 +406,7 @@ App 随 `platform/offer` 提交业务租约。随后双方核对 `platform/chall
 | `session/attachment` | `{sessionId, attachmentId, offset?, length?}` | `{attachmentId, mediaType, bytes, width, height, offset, length, data, eof}` | 可选持久图片读取，宿主先证明会话引用；§5.10.5 |
 | `session/send` | `{sessionId, requestId, mode, content, clientTimeZone?}` | `{accepted:true, duplicate?}` | `sessionController.prompt` |
 | `session/stop` | `{sessionId}` | `{accepted:true}` | `sessionController.cancel` |
-| `session/subscribe` | `{sessionId, assistantStream?, maxMessages?, turnWindow?}` | `{subId, snapshot}` | `sessionController.follow` |
+| `session/subscribe` | `{sessionId, assistantStream?, maxMessages?, turnWindow?, resume?}` | `{subId, snapshot, resumedDigest?}` | `sessionController.follow`，可选[首屏记录复用](#572-首屏记录复用) |
 | `session/unsubscribe` | `{subId}` | `{}` | bridge 本地关闭上游 follow |
 | `session/projections` | `{sessionId}` | `{kind:'sequenced',asOfSeq,values}` / `{kind:'migration-required',values}` / `null` | `sessionController.projections` |
 | `session/queue/update` | `{sessionId,itemId,action}` | `{accepted:true}` | `sessionController.updateQueue`（§5.13） |
@@ -599,6 +599,17 @@ App 随 `platform/offer` 提交业务租约。随后双方核对 `platform/chall
 
 传输上限取 `outboundMaxBytes`（默认 1 MiB），作用于最终 JSON 帧。SessionService 的业务响应预算预留 5% 外壳余量，快照另受 snapshotMaxBytes 约束。
 当前不含 seal/base64/AEAD 反预算；旧 E2EE 数值只属于历史实现。传输发送前检查最终字节、连接状态和背压，超限按 transport/frame-too-large 处理。
+
+#### 5.7.2 首屏记录复用
+
+当前连接的 `host/info.caps` 包含 `session/subscribe-resume/v1` 时，App 可在订阅请求中附带 `resume: {count, digest}`。`count` 是同一授权范围、同一会话上次首屏中完整的持久记录条数，须为正安全整数。一次请求的 40 条消息可能对应更多条记录。离线文字预览、已翻页的历史和助手临时行均不能作为复用依据。
+
+两端使用[同一输入](../../packages/mobile-protocol/src/session-resume.ts)，对 `JSON.stringify(["session/subscribe-resume/v1", sessionId, records])` 的 UTF-8 字节计算 SHA-256，编码为 64 位小写十六进制。保持原始 JSON 顺序和字段，包括 `truncated`、`originalBytes` 和事件附加信息。对象键顺序变化也会使摘要失配。
+
+1. Bridge 按当前连接与会话权限重新打开 `follow`，先按 §5.7.1 裁剪首屏，再核对前 `count` 条记录的摘要。缺少能力、没有有效提示、窗口移动或内容不同均返回原格式的完整首屏。游标相同不足以复用。失权时按原规则拒绝请求。
+2. 匹配且增量响应符合预算时，`snapshot.records` 仅传剩余记录，全部匹配时传空数组。`resumedDigest` 标识裁剪后整组记录的摘要。`subId`、`cursor`、`header`、`hasMore`、`projections` 和 `assistantStream` 均以本次订阅为准。
+3. [App](../../apps/mobile/src/protocol/session-resume.ts) 仅在收到 `resumedDigest` 时按原顺序把已提议的记录放在响应记录之前，核对完整摘要后再应用快照。未提议复用或核对失败时拒绝该增量并释放订阅。没有 `resumedDigest` 时直接使用新快照。
+
 ### 5.8 工作区分类与筛选
 
 > **扩展（2026-10-21）**：归档三态筛选（`archived`）、归档/取消归档、置顶/取消置顶、组内排序

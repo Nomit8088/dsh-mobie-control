@@ -50,7 +50,7 @@ type socksProxy struct {
 	port        int
 	dial        func(context.Context, string) (net.Conn, error)
 	mu          sync.Mutex
-	connections map[net.Conn]bool
+	connections map[net.Conn]string // original destination for upstream streams, empty for local clients
 	clients     int
 	stopped     bool
 	once        sync.Once
@@ -70,7 +70,7 @@ func newSocksProxy(parent context.Context, dial func(context.Context, string) (n
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(parent)
-	p := &socksProxy{ctx: ctx, cancel: cancel, listener: listener, username: username, password: password, port: listener.Addr().(*net.TCPAddr).Port, dial: dial, connections: make(map[net.Conn]bool)}
+	p := &socksProxy{ctx: ctx, cancel: cancel, listener: listener, username: username, password: password, port: listener.Addr().(*net.TCPAddr).Port, dial: dial, connections: make(map[net.Conn]string)}
 	go p.accept()
 	go func() { <-ctx.Done(); p.stop() }()
 	return p, nil
@@ -87,7 +87,7 @@ func (p *socksProxy) accept() {
 			conn.Close()
 			continue
 		}
-		p.connections[conn] = true
+		p.connections[conn] = ""
 		p.clients++
 		p.mu.Unlock()
 		go func() {
@@ -96,14 +96,14 @@ func (p *socksProxy) accept() {
 		}()
 	}
 }
-func (p *socksProxy) track(conn net.Conn) bool {
+func (p *socksProxy) track(conn net.Conn, destination string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.stopped {
 		conn.Close()
 		return false
 	}
-	p.connections[conn] = true
+	p.connections[conn] = destination
 	return true
 }
 func (p *socksProxy) remove(conn net.Conn) { p.mu.Lock(); delete(p.connections, conn); p.mu.Unlock() }
@@ -117,7 +117,7 @@ func (p *socksProxy) stop() {
 		for conn := range p.connections {
 			connections = append(connections, conn)
 		}
-		p.connections = make(map[net.Conn]bool)
+		clear(p.connections)
 		p.mu.Unlock()
 		for _, conn := range connections {
 			conn.Close()
@@ -218,13 +218,14 @@ func (p *socksProxy) serve(conn net.Conn) error {
 	ctx, cancel := context.WithTimeout(p.ctx, 20*time.Second)
 	// Node Stop cancels an in-flight dial. The 20s bound also covers a client
 	// disappearing before target establishment.
-	upstream, err := p.dial(ctx, net.JoinHostPort(host, strconv.Itoa(int(port))))
+	destination := net.JoinHostPort(host, strconv.Itoa(int(port)))
+	upstream, err := p.dial(ctx, destination)
 	cancel()
 	if err != nil {
 		reply(conn, 4)
 		return errors.New("target_unavailable")
 	}
-	if !p.track(upstream) {
+	if !p.track(upstream, destination) {
 		return errors.New("proxy_stopped")
 	}
 	defer func() { p.remove(upstream); upstream.Close() }()

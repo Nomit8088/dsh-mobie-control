@@ -541,6 +541,11 @@ class DshMobileNativeModule : Module() {
     AsyncFunction("tailnetStatus") { promise: Promise ->
       networkWorkers.execute { try { promise.resolve(tailnet.status()) } catch (error: Throwable) { promise.rejectNative(error) } }
     }
+    AsyncFunction("tailnetProbePath") { socketId: Int, promise: Promise ->
+      networkWorkers.execute {
+        promise.resolve(runCatching { transport.probeTailnetPath(socketId, tailnet::probePath) }.getOrNull())
+      }
+    }
     AsyncFunction("tailnetStart") { promise: Promise ->
       val ticket = tailnet.reserveIntent(false)
       networkWorkers.execute { try { promise.resolve(tailnet.start(ticket)) } catch (error: Throwable) { promise.rejectNative(error) } }

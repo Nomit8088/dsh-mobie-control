@@ -99,3 +99,22 @@ test("connection diagnostics keep stage timings and probe outcomes beside the la
   assert.doesNotMatch(lines[2], /private-detail/);
   assert.doesNotMatch(lines.join("\n"), /request-0/);
 });
+
+test("diagnostics distinguish public fallback, observed relay, unknown paths and subscription recovery", () => {
+  const events = [
+    { path: "bot/v1 connect", route: "public-wss", fallback: true, durationMs: 2160 },
+    { path: "bot/v1 path", route: "derp", durationMs: 120 },
+    { path: "mobile/v3 path", route: "unknown", durationMs: 0 },
+    { path: "mobile/v3 session", outcome: "resumed", warm: true, durationMs: 90 },
+    { path: "bot/v1 retry", attempt: 2, delayMs: 3000, durationMs: 0 },
+    { path: "mobile/v3 close", reason: "timeout", durationMs: 0 },
+  ];
+  const lines = diagnosticLines(events.map(connection => ({ at: 1, ...connection, connection: { ...connection, message: "private-value" } })));
+  assert.match(lines[0], /Bot 已连接.*回退公网.*2160 ms/);
+  assert.match(lines[1], /Bot 路径.*DERP 中继.*120 ms/);
+  assert.match(lines[2], /工作台路径.*未知$/);
+  assert.match(lines[3], /已显示最近内容.*复用历史记录.*90 ms/);
+  assert.match(lines[4], /第 2 次.*3000 ms/);
+  assert.match(lines[5], /工作台连接结束.*心跳超时/);
+  assert.doesNotMatch(lines.join("\n"), /private-value/);
+});

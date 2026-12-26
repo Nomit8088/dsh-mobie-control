@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- 新增默认关闭的 [Bot 可选 Tailnet 入口](../../docs/gateway/operations.md#bot-可选-tailnet-入口)。`CETUS_BOT_TAILNET_ROUTES` 按已审核节点及密钥配置带 SPKI 指纹的 WSS 地址。仅向已入网且显式请求的获授权手机返回候选路径，保留原公网绑定、旧版响应和数据库版本。已验证本地协议与回环连接，真实 Tailnet 和设备待验。
 - 升级中心新增 [Bridge 本机确认指引](../../docs/gateway/operations.md#bridge-本机确认升级)，区分版本登记、最近联系和运行观测时间。候选版本比较仅供核对，Git 来源、实际安装及业务恢复仍需在目标主机验证。
 - 修复代理声称未执行却携带实际版本、镜像、构建或健康证据时错误解除升级锁的问题。有效签名的矛盾回报进入 `unknown` 并留存冲突证据，须人工核查结案后才能重新预检。
 - 增加管理员升级中心、Bot Runtime 版本库存和独立持钥观测。App 沿用原 Feed，Bridge 保持只读观测，Gateway 仅展示运行版本与信任状态。

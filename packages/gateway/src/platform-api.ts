@@ -12,6 +12,7 @@ import {
   PRIVATE_APPROVAL_HEADER,
   APP_EVENT_STREAM_PATH,
   BOT_CONTROL_MAX_WAIT_MS, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER,
+  BOT_TAILNET_HEADER, BOT_TAILNET_VERSION, type BotConnectResponse, type BotTailnetRoute,
   PLATFORM_BOT_NODE_OBSERVATION_PATH, PLATFORM_BRIDGE_OBSERVATION_PATH,
   PLATFORM_APP_BOTS_PATH, PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH, PLATFORM_APP_BOT_PUSH_RESOLVE_PATH, PLATFORM_APP_BOT_PUSH_STATUS_PATH,
   PLATFORM_APP_BOT_GROUP_PUSH_PREFERENCES_PATH, PLATFORM_APP_BOT_GROUP_PUSH_STATUS_PATH,
@@ -50,7 +51,7 @@ import {
 } from '@dsh-mobile/protocol';
 /** Unauthenticated trust health for external monitors. */
 export const PLATFORM_TRUST_HEALTH_PATH = '/healthz/trust' as const;
-import { PlatformOverlay } from './platform-overlay.ts';
+import { PlatformOverlay, overlayView } from './platform-overlay.ts';
 import { PlatformAuth } from './platform-auth.ts';
 import { PlatformBots, PlatformBotProofs, type BotNodeProofIdentity } from './platform-bots.ts';
 import { appBotGroupPaths } from './platform-bot-groups.ts';
@@ -283,6 +284,7 @@ export class PlatformApi {
   private readonly push: PlatformPush;
   private readonly bots: PlatformBots;
   private readonly botPush: PlatformBotPush;
+  private readonly botTailnetRoutes?: ReadonlyMap<string, BotTailnetRoute>;
   private readonly appEvents?: PlatformAppEvents;
   private readonly environments: PlatformEnvironments;
   // A rejected transaction rolls back its own audit. Record only authenticated principals and fixed error codes.
@@ -305,10 +307,11 @@ export class PlatformApi {
   constructor(store: PlatformStore, auth: PlatformAuth, control: PlatformControl, signing: PlatformSigning,
     releases?: PlatformReleaseCatalog, overlay = new PlatformOverlay(store), push = new PlatformPush(store, control),
     bots = new PlatformBots(store, control, signing), botPush = new PlatformBotPush(store, control, bots, null, push.webhooks),
-    options: { skillLibrary?: boolean; appEvents?: PlatformAppEvents } = {}) {
+    options: { skillLibrary?: boolean; appEvents?: PlatformAppEvents; botTailnetRoutes?: ReadonlyMap<string, BotTailnetRoute> } = {}) {
     this.environments = new PlatformEnvironments(store, signing, control);
     this.setup = new PlatformEnvironmentSetup(store, signing, control, this.environments);
     this.library = options.skillLibrary === true;
+    this.botTailnetRoutes = options.botTailnetRoutes;
     this.appEvents = options.appEvents;
     this.push = push;
     this.bots = bots;
@@ -393,6 +396,16 @@ export class PlatformApi {
     return { issuer: deviceId, publicKey: row.public_key, keyFingerprint: row.key_fingerprint, loginSessionId: principal.loginSessionId, subject,
       ...((skillMethodForPath('app', path) || isAppPersonalBotPath(path) || isAppBotDshPath(path) || isAppBotGroupPath(path) || path === PLATFORM_BOT_GROUP_CONNECT_PATH || path === APP_EVENT_STREAM_PATH)
          && registrationId ? { registrationId } : {}) };
+  }
+
+  /** The version header negotiates the response shape only. Access has already been checked. */
+  private botRoutes(req: IncomingMessage, response: BotConnectResponse): BotConnectResponse {
+    const { binding } = response;
+    const tailnetRoute = this.botTailnetRoutes?.get(binding.nodeId);
+    if (!tailnetRoute || binding.transport !== 'public-wss' || header(req, BOT_TAILNET_HEADER) !== BOT_TAILNET_VERSION
+      || overlayView(this.store, binding.registrationId).overlayStatus !== 'enrolled') return response;
+    requirePlatform(tailnetRoute.nodeKeyFingerprint === binding.nodeKeyFingerprint, 'trust/key-conflict');
+    return { ...response, tailnetRoute };
   }
 
   /** Library mode echo: always on the library channel, on other skill channels when the client asked for it. */
@@ -1076,8 +1089,8 @@ export class PlatformApi {
         requirePlatform(input);
         jsonResponse(res, 200, consume(now => {
           const principal = pushIdentity(input.registrationId);
-          return this.bots.groupConnect({ ...input, accountId: principal.accountId, loginSessionId: principal.loginId,
-            deviceId: principal.deviceId, deviceKeyFingerprint: principal.keyFingerprint }, now);
+          return this.botRoutes(req, this.bots.groupConnect({ ...input, accountId: principal.accountId, loginSessionId: principal.loginId,
+            deviceId: principal.deviceId, deviceKeyFingerprint: principal.keyFingerprint }, now));
         }));
         return;
       }
@@ -1089,7 +1102,7 @@ export class PlatformApi {
           const current = this.auth.appAccessPrincipal(bearer(req), device.keyFingerprint);
           requirePlatform(current && device.loginSessionId === current.loginSessionId
             && context.registrationId === input.registrationId, 'auth/invalid');
-          return this.bots.botConnect({
+          return this.botRoutes(req, this.bots.botConnect({
             accountId: current.account.accountId,
             loginSessionId: current.loginSessionId,
             deviceId: device.issuer,
@@ -1097,7 +1110,7 @@ export class PlatformApi {
             nodeId: input.nodeId,
             botId: input.botId,
             registrationId: input.registrationId,
-          }, now);
+          }, now));
         }));
         return;
       }

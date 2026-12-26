@@ -1,7 +1,8 @@
 import { timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type RequestListener, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer, type ServerOptions as HttpsOptions } from 'node:https';
-import { APP_EVENT_STREAM_PATH, CONTROL_STREAM_PATH, PLATFORM_BUSINESS_CONNECT_PATH } from '@dsh-mobile/protocol';
+import { APP_EVENT_STREAM_PATH, CONTROL_STREAM_PATH, PLATFORM_BUSINESS_CONNECT_PATH,
+  parseBotTailnetRoute, type BotTailnetRoute } from '@dsh-mobile/protocol';
 import { PlatformReleaseCatalog, PlatformReleaseError } from './platform-release.ts';
 import { releaseIdIsValid, requireRelease } from './platform-release-contract.ts';
 import { MAX_ARTIFACT_BYTES } from './updates.ts';
@@ -161,8 +162,24 @@ function stop(server: Server): Promise<void> {
   });
 }
 
+export function parseBotTailnetRoutes(value?: string): ReadonlyMap<string, BotTailnetRoute> {
+  const routes = new Map<string, BotTailnetRoute>();
+  if (!value?.trim()) return routes;
+  const invalid = new TypeError('CETUS_BOT_TAILNET_ROUTES must contain a JSON array of valid, unique Bot node routes');
+  let entries: unknown;
+  try { entries = JSON.parse(value); } catch { throw invalid; }
+  if (!Array.isArray(entries)) throw invalid;
+  for (const entry of entries) {
+    const route = parseBotTailnetRoute(entry);
+    if (!route || routes.has(route.nodeId)) throw invalid;
+    routes.set(route.nodeId, route);
+  }
+  return routes;
+}
+
 export async function startPlatform(options: PlatformStoreOptions & { signingKey: Buffer | string; port: number;
   overlayCloud?: OverlayCloud; fixture?: PlatformControlTestCapability; distribution?: PlatformDistributionOptions;
+  botTailnetRoutes?: string;
   timeouts?: PlatformTimeoutOptions;
   pushProvider?: PushProvider | readonly PushProvider[] | null;
   webhookPush?: PlatformWebhookOptions;
@@ -172,6 +189,7 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
   trustPlannerIntervalMs?: number;
 }): Promise<{ port: number; distributionPort?: number; timeouts: ResolvedPlatformTimeouts; close(): Promise<void> }> {
   if (!originCheck(options.origin)) throw new TypeError('platform origin must be a canonical public HTTPS DNS origin');
+  const botTailnetRoutes = parseBotTailnetRoutes(options.botTailnetRoutes);
   const uploadKey = options.distribution?.apkUploadKey;
   if (uploadKey !== undefined && !tokenCheck(uploadKey)) {
     throw new TypeError('APK upload key must be a base64url-encoded 32-byte token');
@@ -225,6 +243,7 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
     const botPush = new PlatformBotPush(store, control, bots, options.pushProvider, webhooks, localAppEvents);
     const api = new PlatformApi(store, auth, control, signing, releases, overlay, push, bots, botPush, {
       skillLibrary: options.skillLibrary === true,
+      botTailnetRoutes,
       appEvents: localAppEvents,
     });
     api.upgrades.recover();

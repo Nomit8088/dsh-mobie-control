@@ -16,9 +16,9 @@ class TailnetPinnedTlsTest private constructor(private val certificates: Path) {
   }
 
   private fun run() {
-    val names = listOf("https-valid", "https-wrong-pin", "socks-rejected", "cancel-before-dispatch", "cancel-after-dispatch", "retire-after-dispatch", "wss-valid", "wss-wrong-pin", "wss-http-404", "wss-http-503", "wss-close-before-open", "wss-close-during-upgrade", "wss-retire-during-upgrade", "queued-work-retired", "route-wait-work-retired")
+    val names = listOf("https-valid", "https-wrong-pin", "socks-rejected", "cancel-before-dispatch", "cancel-after-dispatch", "retire-after-dispatch", "wss-valid", "wss-wrong-pin", "wss-http-404", "wss-http-503", "wss-close-before-open", "wss-close-during-upgrade", "wss-retire-during-upgrade", "queued-work-retired", "route-wait-work-retired", "bot-wss")
     for (name in names) generateLocalTlsCertificate(certificates.resolve("$name.p12"))
-    val tests: List<() -> Unit> = listOf(::httpsValid, ::httpsWrongPin, ::socksRejected, ::cancelBeforeDispatch, { cancelledAfterDispatch(false) }, { cancelledAfterDispatch(true) }, ::wssValid, ::wssWrongPin, { wssHttpRejected(404, "ERR_BRIDGE_ENDPOINT_NOT_FOUND") }, { wssHttpRejected(503, "ERR_BRIDGE_UNAVAILABLE") }, ::wssCloseBeforeOpen, { wssCloseDuringUpgrade(false) }, { wssCloseDuringUpgrade(true) }, { queuedWorkRetired(false) }, { queuedWorkRetired(true) })
+    val tests: List<() -> Unit> = listOf(::httpsValid, ::httpsWrongPin, ::socksRejected, ::cancelBeforeDispatch, { cancelledAfterDispatch(false) }, { cancelledAfterDispatch(true) }, ::wssValid, ::wssWrongPin, { wssHttpRejected(404, "ERR_BRIDGE_ENDPOINT_NOT_FOUND") }, { wssHttpRejected(503, "ERR_BRIDGE_UNAVAILABLE") }, ::wssCloseBeforeOpen, { wssCloseDuringUpgrade(false) }, { wssCloseDuringUpgrade(true) }, { queuedWorkRetired(false) }, { queuedWorkRetired(true) }, ::botSocket)
     val failures = ArrayList<Throwable>()
     tests.forEachIndexed { index, test ->
       try { test(); println("PASS ${names[index]}") }
@@ -170,9 +170,72 @@ class TailnetPinnedTlsTest private constructor(private val certificates: Path) {
         h.transport.sendSocket(1, "client-proof-placeholder")
         check(fromClient.bounded() == "client-proof-placeholder")
         check(h.proxy.destination.bounded() == (h.host to h.tls.port))
-        h.transport.closeSocket(1, 1006, "test-complete"); h.event("close")
+        check(h.transport.probeTailnetPath(2) { _, _, _ -> error("unrelated socket") } == null)
+        val sample = mapOf("path" to "direct", "latencyMs" to 42)
+        check(h.transport.probeTailnetPath(1) { host, port, current ->
+          check(host == h.host && port == h.tls.port && current())
+          sample
+        } == sample)
+        check(h.transport.probeTailnetPath(1) { _, _, current ->
+          h.transport.closeSocket(1, 1006, "test-complete")
+          check(!current())
+          sample
+        } == null)
+        h.event("close")
+        check(h.transport.probeTailnetPath(1) { _, _, _ -> error("closed socket") } == null)
       } finally { finish.countDown() }
       h.tls.done.bounded(); h.proxy.done.bounded(); check(h.tls.requests.get() == 1)
+    }
+  }
+  private fun botSocket() {
+    val host = "bot.example.ts.net"
+    for (reply in listOf<Byte>(2, 4, 7)) {
+      AuthenticatedSocksPeer(443, host, failureReply = reply).use { proxy ->
+        val errors = LinkedBlockingQueue<String>()
+        val transport = PinnedTransport(PinnedClientCache { proxy.route() }, {}, { event ->
+          if (event["event"] == "error") errors.add(event["errorCode"] as String)
+        })
+        try {
+          transport.openSocket("wss://$host/bot/v1", "A".repeat(43), 1)
+          val expected = if (reply.toInt() == 4) "ERR_BOT_NETWORK" else "ERR_TRANSPORT"
+          check(errors.poll(WAIT_SECONDS, TimeUnit.SECONDS) == expected) { "Unexpected classification for SOCKS reply $reply" }
+          proxy.done.bounded()
+        } finally { transport.dispose() }
+      }
+    }
+    Harness("bot-wss") { _, _ -> error("Wrong Bot pin leaked upgrade") }.use { h ->
+      h.transport.openSocket("wss://${h.host}:${h.tls.port}/bot/v1", "A".repeat(43), 1)
+      check(h.event("error")["errorCode"] == "ERR_TLS_PIN_MISMATCH")
+      h.event("close"); assertNoApplicationRequest(h)
+    }
+    for (rejected in listOf(true, false)) {
+      val finish = CountDownLatch(1)
+      Harness("bot-wss") { socket, request ->
+        check(request.firstLine == "GET /bot/v1 HTTP/1.1")
+        if (rejected) {
+          socket.outputStream.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".toByteArray())
+          socket.outputStream.flush()
+        } else {
+          upgrade(socket.outputStream, request); finish.awaitChecked()
+        }
+      }.use { h ->
+        try {
+          h.transport.openSocket("wss://${h.host}:${h.tls.port}/bot/v1", h.tls.pin, 1)
+          if (rejected) {
+            val error = h.event("error")
+            check(error["httpStatus"] == 403 && error["errorCode"] != "ERR_BOT_NETWORK")
+          } else {
+            h.event("open")
+            check(h.transport.probeTailnetPath(1) { target, port, current ->
+              check(target == h.host && port == h.tls.port && current())
+              mapOf("path" to "direct")
+            } != null)
+            h.transport.closeSocket(1, 1006, "test-complete")
+          }
+          h.event("close")
+        } finally { finish.countDown() }
+        h.tls.done.bounded(); h.proxy.done.bounded()
+      }
     }
   }
   private fun wssWrongPin() {
@@ -216,6 +279,7 @@ class TailnetPinnedTlsTest private constructor(private val certificates: Path) {
     }.use { h ->
       try {
         h.transport.openSocket(h.wss, h.tls.pin, 1); h.tls.requestSeen.awaitChecked()
+        check(h.transport.probeTailnetPath(1) { _, _, _ -> error("upgrade pending") } == null)
         if (retire) { h.current.set(false); h.transport.retireTailnet() }
         else h.transport.closeSocket(1, 1006, "cancel-during-upgrade")
         h.event("close")

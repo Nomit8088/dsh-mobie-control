@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
+import { CLOSE_CODES } from "@dsh-mobile/protocol";
 import { PlatformConnections } from "../src/transport/platform-connections.ts";
+import { fakeTransport, fixture as businessFixture, makeStore } from "./platform-business-harness.mjs";
 
 const subject = {
   platformId: "fixture", platformOrigin: "https://platform.example", loginSessionId: "login", accountId: `acc_${"a".repeat(22)}`,
@@ -92,4 +94,32 @@ test("revoking one binding fences its current holders and an in-flight open", as
   assert.deepEqual(closed, ["front", "background"]);
   assert.equal(openings[0].aborted(), true);
   assert.equal((await independent.ready).connection.isCurrent(), true);
+});
+
+test("the authenticated socket exposes its own path probe and only sanitized close categories", async t => {
+  const f = businessFixture();
+  const transport = fakeTransport(f);
+  const open = transport.openSocket;
+  const { store, account } = makeStore(f, { transport });
+  t.after(() => store.invalidateConnections());
+  const closes = [];
+  account.recordConnectionDiagnostic = item => { if (item.path === "mobile/v3 close") closes.push(item); };
+  for (const [code, reason] of [
+    [CLOSE_CODES.idleTimeout, "idle"], [CLOSE_CODES.revoked, "auth"], [CLOSE_CODES.versionUnsupported, "protocol"],
+    ["ERR_TRANSPORT", "network"], ["ERR_UNEXPECTED_BINARY_FRAME", "protocol"], ["ERR_PRIVATE_VALUE", "unknown"], [4999, "unknown"],
+  ]) {
+    const probeTailnetPath = async () => ({ path: "unknown" });
+    let events;
+    transport.openSocket = (url, pin, callbacks) => {
+      events = callbacks;
+      return { ...open(url, pin, callbacks), probeTailnetPath };
+    };
+    assert.deepEqual(await store.connect({ hostId: f.verifiedBinding.hostId, registrationId: f.registrationId }), { ok: true });
+    assert.strictEqual(store.getTailnetProbe(), probeTailnetPath);
+    if (typeof code === "string") events.onError("private exception", code);
+    else events.onClose(code, "private close reason");
+    events.onClose(1006, "late close");
+    assert.equal(store.getTailnetProbe(), undefined);
+    assert.deepEqual(closes.splice(0), [{ path: "mobile/v3 close", durationMs: 0, reason }]);
+  }
 });

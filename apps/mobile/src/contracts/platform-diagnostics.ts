@@ -3,16 +3,23 @@ import {
   BOT_HANDSHAKE_REJECT_CODES,
   PLATFORM_ERROR_CODES,
 } from "@dsh-mobile/protocol";
+import type { TailnetPath } from "./tailnet.ts";
 
 export type PlatformConnectStage = "syncTime" | "binding" | "activate" | "ws" | "handshake" | "acceptScope";
 
 export type PlatformProbeOutcome = "pong" | "rpc" | "timeout" | "closed" | "stale" | "cancelled";
+export type PlatformCloseReason = "network" | "timeout" | "auth" | "protocol" | "unknown" | "idle" | "released";
 
 export type PlatformConnectionDiagnostic =
   | { path: "mobile/v3 connect" | "mobile/v3 attach"; durationMs: number; stages: Partial<Record<PlatformConnectStage | "acquire", number>>;
       outcome: "connected" | "failed" | "cancelled"; trust?: "reused" | "synced"; code?: string;
       retryAfterMs?: number; authorityRefreshing?: boolean; reusedLease?: boolean; recoveryMs?: number; failures?: number }
-  | { path: "mobile/v3 foreground probe"; durationMs: number; outcome: PlatformProbeOutcome };
+  | { path: "mobile/v3 foreground probe" | "bot/v1 probe"; durationMs: number; outcome: PlatformProbeOutcome }
+  | { path: "mobile/v3 close" | "bot/v1 close"; durationMs: 0; reason: PlatformCloseReason }
+  | { path: "mobile/v3 path" | "bot/v1 path"; durationMs: number; route: TailnetPath["path"] }
+  | { path: "mobile/v3 session"; durationMs: number; outcome: "snapshot" | "resumed" | "history" | "failed"; warm: boolean }
+  | { path: "bot/v1 connect"; durationMs: number; route: "public-wss" | "tailnet-wss"; fallback?: boolean }
+  | { path: "bot/v1 retry"; durationMs: 0; attempt: number; delayMs: number };
 
 export function platformMonotonicNow(): number {
   return globalThis.performance?.now() ?? Date.now();

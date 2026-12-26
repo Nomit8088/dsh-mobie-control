@@ -227,6 +227,8 @@ export interface PlatformAccountClientOptions {
   readonly onInvalidated?: (event: PlatformInvalidation) => void;
   /** Wake foreground approval discovery after a durable login or successful registration. */
   readonly onRegistrationChanged?: () => void;
+  /** Read-only check for an already running overlay. Bot admission never enrolls or starts it. */
+  readonly isBotTailnetReady?: (registrationId: string) => boolean;
 }
 
 export interface ProvenTarget {

@@ -17,6 +17,7 @@ export * from "./timeline.ts";
 export * from "./device-control.ts";
 export * from "./notifications.ts";
 export * from "./session-attachment.ts";
+export * from "./session-resume.ts";
 export * from "./turn-diff.ts";
 export * from "./workspace-review.ts";
 export * from "./dev-preview.ts";

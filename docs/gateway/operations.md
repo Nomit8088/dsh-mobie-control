@@ -118,6 +118,27 @@ Gateway 从旧版本升级到 schema 16 时会在事务中创建账号级 Bot �
 - **单只 Bot 生命周期处置**：表格按 Bot 列出所属节点、创建时间、状态（「正在准备」「可使用」「创建失败」「已停用」「正在删除」「已删除」）、最近操作 ID 与处置入口。管理员可「停用此 Bot」立即收回访问权并挂起在途任务，也可对已停用 Bot 点「重新启用」恢复访问；「禁止新建」只阻止创建新 Bot，现有 Bot 继续可用。
 - 排查创建卡在「正在准备」时，先核对节点在线状态与账号策略是否启用，再查看 `platform_bot_personal_operations` 的 `status`、`ack_hash` 与审计事件 `bot.personal.*`、`bot.account.policy.set`。旧操作与新修订冲突时，节点 ACK 会记录 `revision-conflict`，不要手工改库。
 
+### Bot 可选 Tailnet 入口
+
+默认沿用节点登记的单一地址。已使用工作台内嵌 Tailscale 的手机，可优先通过 Tailnet 连接同一台公网 Bot 节点。纯 Bot 账号只需公网入口。开启前先更新 Gateway 和 App，保留已审核节点的 `public-wss` 注册、原域名和原有授权。无需迁移数据库或修改 Bot Runtime 握手。
+
+1. 在 Bot 主机上准备单独的 WSS 入口，只监听其 Tailnet 地址。用稳定的 TLS 密钥和对应证书，只将 `/bot/v1` 的 WebSocket 升级转发到同一 Bot Runtime 的回环业务端口（默认 `127.0.0.1:8788`）。可参考[节点反代的路径匹配](../../deploy/bot-runtime/Caddyfile.bot.example)。限制 Tailnet ACL，禁止转发管理、电脑控制和升级端口。原有 `tailscale serve --tcp 8788` 转发的上游是明文 WebSocket，直接当作 WSS 地址会导致 TLS 失败。
+2. 通过管理员 `GET /api/v1/admin/bot-nodes` 核对节点的 `nodeId` 与 `keyFingerprint`，后者填入 `nodeKeyFingerprint`。在节点主机上从入口的可信叶证书计算 `tlsSpkiSha256B64`，使用带填充的标准 Base64。两个指纹用途不同，轮换任一密钥时都需同步配置。执行下列命令时请替换为已核验的证书路径。
+
+   ```powershell
+   node --input-type=module -e 'import { readFileSync } from "node:fs"; import { X509Certificate, createHash } from "node:crypto"; const cert = new X509Certificate(readFileSync(process.argv[1])); console.log(createHash("sha256").update(cert.publicKey.export({format:"der", type:"spki"})).digest("base64"))' ./bot-tailnet.pem
+   ```
+
+3. 给执行 `platform-start` 的 Gateway 进程设置环境变量 `CETUS_BOT_TAILNET_ROUTES`，值为 JSON 数组，每个节点最多一项。下例各字段均为示例值。使用仓库的 systemd 或 Compose 部署时，在服务环境文件中用单引号包住整行 JSON，保留内部双引号。地址必须是规范的 Tailnet IP 或当前网络可解析的 `.ts.net` 名称，路径固定为 `/bot/v1`，默认端口 443 省略。格式无效或同一节点重复配置会阻止启动。更改配置后重启 Gateway。
+
+   ```json
+   [{"nodeId":"bn_0123456789abcdef0123456789abcdef","nodeKeyFingerprint":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","socketUrl":"wss://bot.example.ts.net:8443/bot/v1","tlsSpkiSha256B64":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}]
+   ```
+
+手机仅在当前登记已就绪时随私聊或群聊连接请求发送 `x-cetus-bot-tailnet: 1`。Gateway 在校验原授权、手机 `enrolled` 状态和节点密钥后，随 HTTPS 响应附加 `tailnetRoute`。旧客户端、旧 Gateway、未入网的手机和无配置的节点继续走原地址。节点指纹与配置不一致时返回 `trust/key-conflict`。App 复核租约签名，通过原生传输核验入口 SPKI，再按[原有握手协议](../shared/platform.md#独立-bot-控制面与-botv1)与节点双向验签。
+
+在 WebSocket 打开前，明确的网络故障或 1.5 秒未连通会关闭候选连接，再尝试原公网地址一次。证书不符、HTTP 升级拒绝、协议错误或准入失败时停止本次连接。遇到明确的 HTTP 503 时，App 可以稍后重新申请租约。打开后不切换路径或重放写入。可分别测试正常连接、屏蔽候选端口及错误证书，核对走向与失败处理。Tailnet 仍可能使用 DERP。回退部署时清空该变量并重启 Gateway，后续连接恢复单一路径。
+
 ### 空间资源策略
 
 P6、P7 空间策略由 [PlatformBotSpaces](../../packages/gateway/src/platform-bot-spaces.ts) 管理，协议见[空间与知识库协议](../shared/protocol.md#bot-空间与知识库协议p6p7)。附加表 `platform_bot_space_accounts`、`platform_bot_spaces`、`platform_bot_space_resources` 以 `CREATE TABLE IF NOT EXISTS` 创建，在 v24/v25 上不单独升版。表中只有归属、资源关联、动作、启用与外发标记和修订，不存标题、正文、索引、令牌或仓库地址。撤回的资源保留为墓碑，再授予时修订继续递增。

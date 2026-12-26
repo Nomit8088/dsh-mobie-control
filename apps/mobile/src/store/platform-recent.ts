@@ -95,6 +95,14 @@ interface StoredSnapshot extends PlatformRecentSnapshot {
   readonly hosts: readonly StoredHost[];
 }
 
+/** Ephemeral reader state. Never serialize this with the offline transcript. */
+export interface SessionReader {
+  offset: number;
+  anchor?: string;
+  newest?: string;
+  draft?: { saved: string; text: string; limit: number; rich: boolean };
+}
+
 const empty: StoredSnapshot = { preferredHostId: null, autoConnectSuppressed: false, hosts: [] };
 
 function ownerKey(session: SessionOwner): string {
@@ -282,6 +290,7 @@ export class PlatformRecentSessions {
   private pending = Promise.resolve();
   private revision = 0;
   private readonly listeners = new Set<() => void>();
+  private readonly readers = new Map<string, { hostId: string; sessionId: string; bindingId: string; reader: SessionReader }>();
 
   private readonly storage: KeyValueStore;
   private readonly now: () => number;
@@ -344,6 +353,16 @@ export class PlatformRecentSessions {
   getHistory(hostId: string, sessionId: string, bindingId?: string): OfflinePlatformHistory | null {
     const history = this.cachedHost(hostId, bindingId)?.histories.find(row => row.sessionId === sessionId);
     return history ? { savedAt: history.savedAt, partial: history.partial, messages: history.messages } : null;
+  }
+
+  readerFor(hostId: string, sessionId: string, bindingId: string): SessionReader | undefined {
+    if (!this.isCacheTarget(hostId, sessionId, bindingId)) return undefined;
+    const key = JSON.stringify([hostId, bindingId, sessionId]);
+    const entry = this.readers.get(key) ?? { hostId, sessionId, bindingId, reader: { offset: 0 } };
+    this.readers.delete(key);
+    this.readers.set(key, entry);
+    if (this.readers.size > 5) this.readers.delete(this.readers.keys().next().value!);
+    return entry.reader;
   }
 
   private cachedHost(hostId: string, bindingId?: string): StoredHost | undefined {
@@ -510,6 +529,9 @@ export class PlatformRecentSessions {
 
   private publish(state: StoredSnapshot): void {
     this.state = state;
+    for (const [key, entry] of this.readers) {
+      if (!this.isCacheTarget(entry.hostId, entry.sessionId, entry.bindingId)) this.readers.delete(key);
+    }
     this.snapshot = { ...state, hosts: state.hosts.map(({ scope, registrationEpoch, histories, ...host }) => host) };
     for (const listener of this.listeners) listener();
   }
