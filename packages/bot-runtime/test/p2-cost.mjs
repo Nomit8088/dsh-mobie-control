@@ -197,8 +197,8 @@ async function sample(version, mode, scenario) {
       if (scenario.previous) assert.ok(request.includes(scenario.previous[0]));
       if (scenario.name === "longHistory") assert.equal(request.includes("Cetus 首页开发说明。".repeat(100)), mode !== "full");
       const plan = state.scenario.plan ?? [];
-      // 当前个人路由另有两次目标扫描（每次四读），普通审批三次（每次三读）。
-      const expectedExecutions = { delegate: baseline ? 7 : 15, approval: baseline ? 2 : 11, multiMcp: 1, discoverMcp: 1 };
+      // 当前个人路由另有两次目标扫描（每次四读）；普通内联审批自 9edd024 移除冗余 verifyLegacy 后为两次执行。
+      const expectedExecutions = { delegate: baseline ? 7 : 15, approval: 2, multiMcp: 1, discoverMcp: 1 };
       const success = result.calls.length === plan.length + 1 && plan.every(([name], i) => {
         const call = result.calls[i].output;
         return call.toolName === name && result.calls[i + 1].messages.some(message => message.role === "tool" &&

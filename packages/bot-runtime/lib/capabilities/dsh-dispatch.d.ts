@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { type BotDshDispatchReceipt } from "@dsh-mobile/protocol";
 import type { BotSessionActor } from "../admission.ts";
 import { type BotDshDispatch } from "../dsh-dispatch.ts";
@@ -7,6 +8,16 @@ import { type ExecutionTargets } from "../execution-target.ts";
 import type { BotSendTurnInput } from "../engine/types.ts";
 import type { PendingAction } from "../pending-action.ts";
 export declare const isDshWriteTool: (tool: string) => tool is "bot_dsh_dispatch" | "bot_dsh_stop" | "bot_dsh_personal";
+export declare function getDshActionBranches(schema: z.ZodType): readonly z.ZodObject[];
+/**
+ * Compiles per-action strict object branches into a single flat `z.strictObject` for compact
+ * JSON Schema serialization, while preserving 100% of the strict per-action validation via
+ * `superRefine` and keeping the original branches addressable for `ActionTools.addDshTool`.
+ */
+export declare function flattenDshActionBranches(branches: readonly z.ZodObject[], extraRefine?: {
+    readonly check: (value: any) => boolean;
+    readonly message: string;
+}): z.ZodType;
 export interface DshApprovalDetails {
     readonly changed?: AbortSignal;
     readonly assertCurrent?: () => void;

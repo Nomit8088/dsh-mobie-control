@@ -1117,7 +1117,7 @@ export function mountAdminComputerTools(options) {
     // 1. Layer 1: bot_computer_profile (no approval required, text-only)
     tools.bot_computer_profile = createTool({
         id: "bot_computer_profile",
-        description: "Read sanitized Mac mini host hardware/software profile (macOS version, chip, memory, root and mounted external disks, virtual display status, TCC readiness, frontmost app, Bot display windows, installed apps, available CLIs).",
+        description: "Read sanitized Mac mini hardware/OS profile, virtual display status, TCC readiness, frontmost app, windows, and installed apps/CLIs.",
         inputSchema: z.strictObject({}),
         requireApproval: false,
         execute: async () => {
@@ -1141,7 +1141,7 @@ export function mountAdminComputerTools(options) {
         const protectedPaths = computerConfig.authTokenFile ? [computerConfig.authTokenFile] : [];
         tools.bot_computer_exec = createTool({
             id: "bot_computer_exec",
-            description: "Execute a controlled command on the admin's Mac mini host. Provide EITHER `bin`+`args` OR `command` (NEVER both). Approval follows the Bot's admin policy (safe read-only commands may run automatically; write/high-risk commands require mobile confirmation). Privilege escalation, TCC/Keychain tampering, and SSH/signing/bot credential paths are hard-blocked (`computer/exec-denied`) — NEVER blindly retry a command rejected by security policy.",
+            description: "Run a controlled command on the admin Mac mini. Pass EITHER `bin`+`args` OR `command` (never both). Approval follows Bot policy; never retry `computer/exec-denied`.",
             inputSchema: z.strictObject({
                 bin: z.string().min(1).max(256).optional(),
                 args: z.array(z.string().max(4096)).max(64).optional(),
@@ -1274,7 +1274,7 @@ export function mountAdminComputerTools(options) {
         };
         tools.bot_computer_observe = createTool({
             id: "bot_computer_observe",
-            description: "Capture the latest screenshot and window summary of the Mac mini Bot virtual display. The screenshot is injected into your next visual context automatically.",
+            description: "Capture Mac Bot display screenshot and window list (auto-injected into next visual step).",
             inputSchema: z.strictObject({
                 quality: z.number().min(0.25).max(0.95).optional(),
             }),
@@ -1304,7 +1304,7 @@ export function mountAdminComputerTools(options) {
         });
         tools.bot_computer_mouse = createTool({
             id: "bot_computer_mouse",
-            description: "Perform a mouse action on the Mac mini Bot virtual display using display-relative coordinates (0..width x 0..height). Automatically captures an updated screenshot after the action.",
+            description: "Mouse action on Mac Bot display (0..width x 0..height); auto-captures updated screenshot.",
             inputSchema: z.strictObject({
                 action: z.enum(["click", "double_click", "right_click", "move", "drag", "scroll"]),
                 x: z.number().min(0).max(3840),
@@ -1389,7 +1389,7 @@ export function mountAdminComputerTools(options) {
         });
         tools.bot_computer_keyboard = createTool({
             id: "bot_computer_keyboard",
-            description: "Type text (Unicode or clipboard fallback for Chinese/multiline text) or send keyboard shortcuts on the Mac mini Bot virtual display. Automatically captures an updated screenshot after the action.",
+            description: "Type text or send keys/hotkeys on Mac Bot display; auto-captures updated screenshot.",
             inputSchema: z.strictObject({
                 action: z.enum(["type", "hotkey", "key_press", "key_down", "key_up"]),
                 text: z.string().max(4096).optional(),
@@ -1432,7 +1432,7 @@ export function mountAdminComputerTools(options) {
         });
         tools.bot_computer_app = createTool({
             id: "bot_computer_app",
-            description: "Open or focus a non-browser application on the Mac mini Bot display or wait briefly. Never open URLs or user browser windows here. Automatically captures an updated screenshot after the action.",
+            description: "Open/focus a non-browser app on Mac Bot display, or wait (never open URLs/browsers); auto-captures screenshot.",
             inputSchema: z.strictObject({
                 action: z.enum(["open", "focus", "wait"]),
                 appName: z.string().min(1).max(160).optional(),

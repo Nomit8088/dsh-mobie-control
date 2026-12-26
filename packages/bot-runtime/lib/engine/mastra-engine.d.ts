@@ -1,6 +1,6 @@
 import { Mastra } from "@mastra/core";
 import { Memory } from "@mastra/memory";
-import { type BotActiveTurnSnapshot, type BotHistoryArgs, type BotHistoryPage, type BotPrivateCardArgs, type BotPrivateSource, type BotPrivateDecideArgs, type BotSchedule, type BotThreadSummary } from "@dsh-mobile/protocol";
+import { type BotActiveTurnSnapshot, type BotHistoryArgs, type BotHistoryPage, type BotPrivateCardArgs, type BotPrivateSource, type BotPrivateDecideArgs, type BotSchedule, type BotThreadSummary, type BotTurnUsage } from "@dsh-mobile/protocol";
 import { type BotAdmissionController } from "../admission.ts";
 import type { BotBrowserManager } from "../capabilities/browser.ts";
 import { type BotBrowserToolsProvider, type BotToolMap } from "../capabilities/registry.ts";
@@ -75,7 +75,31 @@ export interface MastraEngineOptions {
         phase: string;
         message: string;
     }) => void;
+    /** Internal usage observation callback including provider cache token breakdowns (never alters `/bot/v1` wire `BotTurnUsage`). */
+    readonly onTurnUsage?: (event: BotTurnUsageObservation) => void;
 }
+export interface BotTurnUsageDetails extends BotTurnUsage {
+    readonly cachedInputTokens?: number;
+    readonly cacheReadTokens?: number;
+    readonly cacheWriteTokens?: number;
+    readonly noCacheInputTokens?: number;
+}
+export interface BotTurnUsageObservation {
+    readonly turnId: string;
+    readonly botId: string;
+    readonly accountId: string;
+    readonly threadId: string;
+    readonly model: string;
+    readonly usage: BotTurnUsageDetails;
+    readonly steps: readonly BotTurnUsageDetails[];
+}
+/**
+ * Normalizes AI SDK v2/v3, OpenAI Chat/Responses, Anthropic, DeepSeek, and Magpie usage objects
+ * into a unified internal breakdown including prompt cache read/write tokens.
+ * External `/bot/v1` frames MUST continue stripping this via `normalizeUsage` to preserve strict `BotTurnUsage`.
+ */
+export declare function normalizeDetailedUsage(raw: unknown): BotTurnUsageDetails | undefined;
+export declare function normalizeUsage(raw: unknown): BotTurnUsage | undefined;
 /**
  * Mastra 1.86.0 implementation of `BotEngine` (Apache-2.0 non-EE subpaths only).
  *

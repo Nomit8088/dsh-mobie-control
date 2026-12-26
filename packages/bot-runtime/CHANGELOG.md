@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- 推进 CET-21 P1（Tool Schema 瘦身、可缓存前缀重排、路由边界修复与双层基准套件）：
+  - **高膨胀 Tool Schema 瘦身（零放松服务端校验）**：`bot_gitlab_read` 与 `bot_gitlab_write` 模型侧 `inputSchema` 改为精简扁平参数对象（双实例合计从 ~5,496 estTok / 19.2 KiB 降至 ~1,147 estTok / 4.0 KiB），`execute`、`beforeApproval` 与 `ActionTools.observeIssue` 仍使用原严格 `gitlabReadActionSchema` / `gitlabWriteActionSchema` + 实例白名单校验，非法参数返回可读错误且不触发审批卡；`bot_dsh_read` / `bot_dsh_dispatch` 引入 `flattenDshActionBranches` 保留每动作 `superRefine` 与 `ActionTools.addDshTool` 裁剪/宿主枚举锁定/`cwd` 剥离边界；同步精简 `bot_dsh_stop` 及 `bot_computer_*` 描述与 UUID 模型侧 schema（运行期保持严格校验）。
+  - **`stablePrefix` 严格前缀重排与日期级 UTC 时钟**：系统提示时钟降为日期级 `Current UTC date: YYYY-MM-DD (Weekday)`（定时任务与过期校验继续使用服务端 `nowMs`）；开启 `p2.stablePrefix`（本阶段仍保持默认关闭）时重排为稳定前半段（L1 安全护栏 → L2 无时钟人格 → L3 固定指令 → L6 按 `slug` 排序技能目录 → L5 置顶记忆与稳定工具指引 → L7 静态场景指导）在前、动态后半段（召回记忆 → `threadSummary` → 拆出的动态 `pendingDispatchContext` / `dispatchContextSummary` → 日期级 UTC 时钟）在后，并在 `budget + stablePrefix` 下保持置顶记忆稳定。
+  - **修复两处路由与安全边界缺陷**：`action-tools.ts` 中 `bot_computer_exec` 英文命令触发词补齐词边界，避免 `GitHub`/`GitLab` + `Mac` 误挂本机命令工具；修复 `computerHints` 先删后取导致 `remaining` 递减成死代码的问题，保持按 `(nodeId, accountId, botId)` + `scope` 隔离与 TTL/切题/`clear()` 失效。
+  - **内部缓存指标观测与双层基准**：`MastraEngine` 新增 `normalizeDetailedUsage` 与内部 `onTurnUsage` 回调（兼容 AI SDK v2/v3、OpenAI Chat/Responses、Anthropic、DeepSeek/Magpie 缓存字段，严格不破坏 `/bot/v1` 线协议 `BotTurnUsage`）；同步修正 `test/p2-cost.mjs` 中 `approval` 执行计数漂移（156/156 全绿）；新增 `test/cet021-bench.mjs`（离线确定性 Layer A + 环境变量可选真实模型 `--live` Layer B）与 `test/cet021-p1.test.mjs`。已重建 `lib/`；未重启/部署运行中容器，真实模型 `--live` 实测待配置凭据后按需运行。
+
 - 修复 CET-066（Bot 派发确认后无感知、状态同步偏慢与历史卡片落位）：
   - **受控上下文感知与零 LLM 终态回执**：`DispatchConfigService` 新增按 `(nodeId, accountId, botId, topic)` 严格隔离的 `dispatchContextSummary` 并注入 `dshGuidance`（附带防幻觉、防重复派发约束）；首次达到权威里程碑（`needs_user`、`succeeded`、`turn_end`、`failed`、`interrupted`、`cancelled`）时经 `claimReceiptMilestoneAtomic` 原子去重落库一条零 LLM、零配额的受控跟进回执消息（`drec:<attemptId>:<milestone>`），并通过既有 `publishTaskOnce`（`bot/task-attention` / `bot/task-result`）发送独立确定性去重提醒，不触发 `bot/turn-ended`。
   - **Bridge 实时 watch 协调器**：`BotDshDispatch.openDispatchWatch` 与 `DispatchConfigService` 在任务处于 `accepted` 活跃态时按 `(owner, host, route)` 维持受限只读 watch 连接，收到零正文 `dispatch/changed` 提示后立即节流并触发权威只读 `handleInspect` 落账，再经既有 `bot/private/changed(kind:"task")` 推给在线手机；终态或失权立即退订断连，旧 Bridge 自动降级轮询兜底。

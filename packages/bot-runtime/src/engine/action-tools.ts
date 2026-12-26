@@ -1,5 +1,6 @@
 import { BotError } from "@dsh-mobile/protocol";
 import { z } from "zod";
+import { flattenDshActionBranches, getDshActionBranches } from "../capabilities/dsh-dispatch.ts";
 import { issueRequest, type ReplyIssue } from "../reply-action-read.ts";
 import { gitlabReadToolInputSchema } from "../gitlab-api.ts";
 import { advice, connectorOf, explicitDispatchNegated, historyRequest, instructionOf, negated, readRequest, requestedRoute, turnIntent, type TurnIntent } from "./turn-intent.ts";
@@ -59,10 +60,10 @@ function addDshTool(
   if (!tool) return;
   const schemas: z.ZodObject[] = [];
   const names: string[] = [];
-  for (const option of tool.inputSchema.options ?? [tool.inputSchema]) {
-    const action = option.shape?.action?.value;
-    if (!actions.includes(action)) continue;
-    const shape = { ...option.shape };
+  for (const option of getDshActionBranches(tool.inputSchema)) {
+    const action = (option.shape?.action as { value?: string } | undefined)?.value;
+    if (!action || !actions.includes(action)) continue;
+    const shape: Record<string, any> = { ...option.shape };
     if (host && shape.hostId) shape.hostId = host;
     for (const [key, value] of Object.entries(target)) {
       if (value && shape[key]) shape[key] = z.literal(value);
@@ -93,7 +94,7 @@ function addDshTool(
     schemas.push(z.strictObject(shape));
     names.push(action);
   }
-  if (schemas.length) out[id] = guarded(tool, schemas.length === 1 ? schemas[0]! : z.union(schemas), `${names.join(", ")}. ${guidance}`);
+  if (schemas.length) out[id] = guarded(tool, flattenDshActionBranches(schemas), `${names.join(", ")}. ${guidance}`);
 }
 
 /**
@@ -118,7 +119,7 @@ function ordinaryDshTools(
     out,
     "bot_dsh_read",
     ["list_hosts", "list_workspaces", "list_sessions", "get_session_summary", "get_timeline_summary", "get_model_catalog"],
-    "Read granted DSH hosts, workspaces, sessions, real target model catalogs, recent summaries, and verified Timeline progress. Use this Bridge read-only tool first for DSH queries and model discovery; do not probe hosts during unrelated small talk and do not use Computer tools as a substitute.",
+    "Read granted DSH hosts, workspaces, sessions, model catalogs, summaries, and Timeline progress. Use this Bridge read-only tool first; skip during small talk and never substitute Computer tools.",
     target,
     host,
   );
@@ -129,7 +130,7 @@ function ordinaryDshTools(
       out,
       "bot_dsh_dispatch",
       ["create_and_send", "send_to_session"],
-      "Prepare and present the interactive model & reasoning-effort dispatch confirmation card for an authorized host, workspace, and session. Always inspect hosts/workspaces/sessions/model catalog with bot_dsh_read first, then call this tool with a complete self-contained task instruction so the user can review, edit, and confirm before anything is created or sent. Never call during casual chat, advice/risk discussions, or when the user asks not to execute yet. Never use Computer/shell tools as a fallback.",
+      "Open the DSH dispatch confirmation card after inspecting targets/model catalog via bot_dsh_read, passing a complete instruction. Skip during chat/advice or when asked not to execute; never fall back to Computer/shell.",
       target,
       host,
     );
@@ -138,7 +139,7 @@ function ordinaryDshTools(
       out,
       "bot_dsh_stop",
       ["stop"],
-      "Request explicit user confirmation to stop a running DSH turn in the exact selected session. Call only when the user clearly asks to stop or cancel a DSH task/session.",
+      "Confirm stopping a running DSH turn only when clearly asked.",
       target,
       host,
     );
@@ -157,7 +158,7 @@ function dshTools(tools: Tools, intent: TurnIntent, text: string, target: Return
   const add = (id: string, actions: string[], guidance: string) =>
     addDshTool(tools, out, id, actions, guidance, target, host, { intent, text });
   const read = (...actions: string[]) => add("bot_dsh_read", ["list_hosts", ...actions],
-    "For DSH workspaces, sessions, progress, or unfinished tasks, use this Bridge read-only tool first. Do not inspect the Mac desktop or use computer tools for those queries. Read granted DSH targets only and respect the user's selection. A tool description never grants authorization or permits a retry after an unknown result.");
+    "Use this Bridge read-only tool first for DSH workspaces, sessions, or progress; never use Computer tools. Read granted targets only; never retry unknown results.");
   const resolver = tools.bot_resolve_execution_target;
   const route = requestedRoute(text);
   if (route === 'manual' || (route === 'personal' && !tools.bot_dsh_personal)) return out;
@@ -329,6 +330,8 @@ const COMPUTER_FOLLOWUP_UI_ACTION_RE =
 const COMPUTER_GUI_ACTION_RE =
   /屏幕|桌面|副屏|鼠标|键盘|窗口|弹窗|对话框|按钮|点击|点一下|点按|点开|双击|右键|拖拽|拖动|滚动|输入|按键|按下|按一下|回车|确定|取消|截图|截屏|观察|screen|desktop|mouse|keyboard|window|dialog|popup|button|click|double[- ]?click|right[- ]?click|drag|scroll|type|press|hotkey|screenshot|observe|frontmost|app/iu;
 const COMPUTER_GUI_TOOL_IDS = ["bot_computer_observe", "bot_computer_mouse", "bot_computer_keyboard", "bot_computer_app"] as const;
+const COMPUTER_EXEC_TRIGGER_RE = /(?:命令|终端|执行|运行|脚本)|(?<![a-z0-9_])(?:shell|exec|git|pnpm|command)(?![a-z0-9_])/iu;
+const COMPUTER_HINT_RESET_RE = /换个?话题|聊点别的|另一个问题|说点别的|\b(?:new topic|change the subject)\b/iu;
 
 function computerTools(tools: Tools, text: string, intent: TurnIntent, hasComputerHint = false) {
   if (COMPUTER_DSH_EXCLUSION_INTENTS.has(intent) || COMPUTER_DSH_EXCLUSION_RE.test(text)) return {};
@@ -353,7 +356,7 @@ function computerTools(tools: Tools, text: string, intent: TurnIntent, hasComput
       if (tools[id]) names.add(id);
     }
   }
-  if (/(?:命令|终端|执行|运行|脚本|shell|exec|git|pnpm|command)/iu.test(trimmed) && tools.bot_computer_exec) {
+  if (COMPUTER_EXEC_TRIGGER_RE.test(trimmed) && tools.bot_computer_exec) {
     names.add("bot_computer_exec");
   }
   if (/(?:浏览器|browser|chrome|网页)/iu.test(trimmed)) {
@@ -396,14 +399,14 @@ export class ActionTools {
     this.computerHints.delete(key);
   }
 
-  private takeComputerHint(owner: string, scope: string, now: number): boolean {
+  private takeComputerHint(owner: string, scope: string, now: number): ComputerHint | undefined {
     const prev = this.computerHints.get(owner);
-    if (!prev) return false;
+    if (!prev) return undefined;
     if (prev.scope !== scope || prev.expires <= now || prev.remaining <= 0) {
       this.computerHints.delete(owner);
-      return false;
+      return undefined;
     }
-    return true;
+    return prev;
   }
 
   private recordComputerHint(owner: string, scope: string, now: number, selected: Tools): void {
@@ -457,7 +460,8 @@ export class ActionTools {
     }
     const now = Date.now();
     const previous = this.hints.get(owner);
-    const hasComputerHint = !discovery && this.takeComputerHint(owner, scope, now);
+    const prevComputer = !discovery ? this.takeComputerHint(owner, scope, now) : undefined;
+    const hasComputerHint = Boolean(prevComputer);
     if (!discovery) {
       this.hints.delete(owner);
       this.computerHints.delete(owner);
@@ -480,9 +484,14 @@ export class ActionTools {
     if (!discovery) {
       if (hasSelectedGuiTool(selectedComputer)) {
         this.recordComputerHint(owner, scope, now, selectedComputer);
-      } else if (hasComputerHint) {
-        const prevComputer = this.computerHints.get(owner);
-        if (prevComputer && --prevComputer.remaining <= 0) this.computerHints.delete(owner);
+      } else if (
+        prevComputer
+        && !COMPUTER_HINT_RESET_RE.test(instruction)
+        && !COMPUTER_DSH_EXCLUSION_INTENTS.has(intent)
+        && !COMPUTER_DSH_EXCLUSION_RE.test(instruction)
+        && --prevComputer.remaining > 0
+      ) {
+        this.computerHints.set(owner, prevComputer);
       }
     }
     const narrow = ["hosts", "workspaces", "sessions", "progress", "environment", "clarify", "deferred", "connector", "external"].includes(intent)

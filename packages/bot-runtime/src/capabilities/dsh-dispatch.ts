@@ -3,7 +3,7 @@ import { createTool } from "@mastra/core/tools";
 import { z } from "zod";
 import { BotError, botValueCanonicalJson, type BotDshDispatchReceipt } from "@dsh-mobile/protocol";
 import type { BotSessionActor } from "../admission.ts";
-import { redactDshText, type BotDshDispatch, type DshPreparedTarget, type DshWriteRequest } from "../dsh-dispatch.ts";
+import { redactDshText, type BotDshDispatch, type DshPreparedTarget, type DshReadRequest, type DshWriteRequest } from "../dsh-dispatch.ts";
 import { personalTool } from "./personal.ts";
 import type { BotLedger } from "../ledger.ts";
 import type { BotToolMap } from "./registry.ts";
@@ -15,21 +15,84 @@ export const isDshWriteTool = (tool: string) => tool === "bot_dsh_dispatch" || t
 const hostId = z.string().regex(/^h_[0-9a-f]{32}$/u);
 const id = z.string().regex(/^[\w.:@+-]{1,256}$/u);
 const instruction = z.string().trim().min(1).max(16_000);
-const readInput = z.discriminatedUnion("action", [
+
+const ACTION_BRANCHES = new WeakMap<z.ZodType, readonly z.ZodObject[]>();
+
+export function getDshActionBranches(schema: z.ZodType): readonly z.ZodObject[] {
+  const registered = ACTION_BRANCHES.get(schema);
+  if (registered) return registered;
+  const anySchema = schema as { options?: readonly z.ZodObject[] };
+  if (Array.isArray(anySchema.options)) return anySchema.options;
+  return [schema as z.ZodObject];
+}
+
+/**
+ * Compiles per-action strict object branches into a single flat `z.strictObject` for compact
+ * JSON Schema serialization, while preserving 100% of the strict per-action validation via
+ * `superRefine` and keeping the original branches addressable for `ActionTools.addDshTool`.
+ */
+export function flattenDshActionBranches(
+  branches: readonly z.ZodObject[],
+  extraRefine?: { readonly check: (value: any) => boolean; readonly message: string },
+): z.ZodType {
+  if (branches.length === 1) {
+    const single = extraRefine ? branches[0]!.refine(extraRefine.check, extraRefine.message) : branches[0]!;
+    ACTION_BRANCHES.set(single, branches);
+    return single;
+  }
+  const actionNames = branches.map(branch => String((branch.shape.action as { value: unknown }).value)) as [string, ...string[]];
+  const strictUnion = z.discriminatedUnion("action", branches as [z.ZodObject, ...z.ZodObject[]]);
+  const keys: string[] = [];
+  for (const branch of branches) {
+    for (const key of Object.keys(branch.shape)) {
+      if (key !== "action" && !keys.includes(key)) keys.push(key);
+    }
+  }
+  const flatShape: Record<string, z.ZodType> = { action: z.enum(actionNames) };
+  for (const key of keys) {
+    const present = branches.filter(branch => key in branch.shape);
+    const allRequired = present.length === branches.length
+      && present.every(branch => !(branch.shape[key] instanceof z.ZodOptional));
+    const sample = present[0]!.shape[key] as z.ZodType;
+    if (allRequired) {
+      flatShape[key] = sample;
+    } else {
+      const inner = sample instanceof z.ZodOptional ? (sample.unwrap() as z.ZodType) : sample;
+      flatShape[key] = inner.optional();
+    }
+  }
+  const flat = z.strictObject(flatShape).superRefine((value, ctx) => {
+    const parsed = strictUnion.safeParse(value);
+    if (!parsed.success) {
+      for (const issue of parsed.error.issues) {
+        ctx.addIssue({ code: "custom", path: issue.path, message: issue.message });
+      }
+      return;
+    }
+    if (extraRefine && !extraRefine.check(parsed.data)) {
+      ctx.addIssue({ code: "custom", message: extraRefine.message });
+    }
+  });
+  ACTION_BRANCHES.set(flat, branches);
+  return flat;
+}
+
+const readBranches = [
   z.strictObject({ action: z.literal("list_hosts") }),
   z.strictObject({ action: z.literal("list_workspaces"), hostId }),
   z.strictObject({ action: z.literal("list_sessions"), hostId, workspaceId: id.optional() }),
   z.strictObject({ action: z.literal("get_session_summary"), hostId, sessionId: id }),
   z.strictObject({ action: z.literal("get_timeline_summary"), hostId, sessionId: id }),
   z.strictObject({ action: z.literal("get_model_catalog"), hostId, workspaceId: id, sessionId: id.optional() }),
-]);
+] as const;
+const readInput = flattenDshActionBranches(readBranches);
 const modelRecommendationFields = {
   recommendedProvider: z.string().trim().min(1).max(128).optional(),
   recommendedModel: z.string().trim().min(1).max(128).optional(),
   recommendedEffort: z.string().trim().min(1).max(64).optional(),
   summary: z.string().trim().min(1).max(160).optional(),
 };
-const dispatchInput = z.discriminatedUnion("action", [
+const dispatchBranches = [
   z.strictObject({
     action: z.literal("create_and_send"),
     hostId,
@@ -46,14 +109,21 @@ const dispatchInput = z.discriminatedUnion("action", [
     instruction,
     ...modelRecommendationFields,
   }),
-]).refine(args => args.action !== "create_and_send" || Number(args.workspaceId !== undefined) + Number(args.cwd !== undefined) === 1,
-  "Select one registered workspace by its ID or exact path.");
+] as const;
+const dispatchInput = flattenDshActionBranches(dispatchBranches, {
+  check: args => args.action !== "create_and_send" || Number(args.workspaceId !== undefined) + Number(args.cwd !== undefined) === 1,
+  message: "Select one registered workspace by its ID or exact path.",
+});
 const stopInput = z.strictObject({ action: z.literal("stop"), hostId, sessionId: id });
-const referenceInput = z.discriminatedUnion("action", [
+const referenceBranches = [
   z.strictObject({ action: z.literal("create_and_send"), targetRef: id, instruction, ...modelRecommendationFields }),
   z.strictObject({ action: z.literal("send_to_session"), targetRef: id, instruction, ...modelRecommendationFields }),
-]);
-type WriteInput = DshWriteRequest | z.infer<typeof referenceInput>;
+] as const;
+const referenceInput = flattenDshActionBranches(referenceBranches);
+type ReferenceInput =
+  | { action: "create_and_send"; targetRef: string; instruction: string; recommendedProvider?: string; recommendedModel?: string; recommendedEffort?: string; summary?: string }
+  | { action: "send_to_session"; targetRef: string; instruction: string; recommendedProvider?: string; recommendedModel?: string; recommendedEffort?: string; summary?: string };
+type WriteInput = DshWriteRequest | ReferenceInput;
 
 export interface DshApprovalDetails {
   readonly changed?: AbortSignal;
@@ -351,16 +421,16 @@ export function createDshDispatchTools(options: {
       ...(options.original && !session.groupScope && session.context.personal && session.context.dispatchConfig !== true && session.scope.personalDefinitionRevision !== undefined
         ? { bot_dsh_personal: personalTool(service, session, signal, options.original, options.onReceipt, targets, aggregate ? personalGate : undefined, options.checkTurn) } : {}),
       bot_dsh_read: createTool({ id: "bot_dsh_read", requireApproval: false, inputSchema: readInput,
-        description: "Read only the explicitly granted DSH hosts, registered workspaces, active sessions, real target model catalogs (get_model_catalog), bounded recent text, and verified Timeline summaries for bound sessions. Check list_hosts before selecting a host.",
-        execute: args => service.read(session, args, signal, options.hosts) }),
+        description: "Read granted DSH hosts, workspaces, sessions, model catalogs (get_model_catalog), summaries, and Timeline status. Call list_hosts first.",
+        execute: args => service.read(session, args as DshReadRequest, signal, options.hosts) }),
       bot_dsh_dispatch: createTool({ id: "bot_dsh_dispatch", requireApproval: true, inputSchema: aggregate ? referenceInput : dispatchInput,
-        description: "Prepare and present the interactive DSH dispatch confirmation card (host, workspace, new/existing session, model, reasoning effort, and full task instruction). Inspect hosts, workspaces, sessions, and get_model_catalog via bot_dsh_read first, then pass a complete self-contained instruction and optional recommendedModel/recommendedEffort. Never retry unknown results and never use Computer/shell tools as a fallback.",
-        beforeApproval: args => before("bot_dsh_dispatch", args),
-        execute: (args, context) => execute("bot_dsh_dispatch", args, context?.agent?.toolCallId) }),
+        description: "Open DSH dispatch confirmation card (host, workspace/session, model, effort, full instruction). Inspect via bot_dsh_read first. Never retry unknown results or fall back to Computer/shell.",
+        beforeApproval: args => before("bot_dsh_dispatch", args as WriteInput),
+        execute: (args, context) => execute("bot_dsh_dispatch", args as WriteInput, context?.agent?.toolCallId) }),
       bot_dsh_stop: createTool({ id: "bot_dsh_stop", requireApproval: true, inputSchema: stopInput,
-        description: "Request confirmation to stop the current DSH turn in the exact selected session on the selected host.",
-        beforeApproval: args => before("bot_dsh_stop", args),
-        execute: (args, context) => execute("bot_dsh_stop", args, context?.agent?.toolCallId) }),
+        description: "Request confirmation to stop the active DSH turn in the selected host session.",
+        beforeApproval: args => before("bot_dsh_stop", args as WriteInput),
+        execute: (args, context) => execute("bot_dsh_stop", args as WriteInput, context?.agent?.toolCallId) }),
     },
   };
 }

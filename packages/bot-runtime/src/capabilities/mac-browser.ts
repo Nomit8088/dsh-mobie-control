@@ -11,15 +11,31 @@ export const MAC_BROWSER = "bot_computer_browser";
 export const MAC_BROWSER_CONFIRM = "bot_computer_browser_confirm";
 
 // Closed model schema. Neither scripts, management actions nor approval flags are model inputs.
-const browserInput = z.strictObject({
-  action: z.enum(["open", "snapshot", "click", "fill", "type", "select", "press", "scroll", "wait", "tabs",
-    "new_tab", "switch_tab", "close_tab", "back", "forward", "reload", "screenshot", "download", "upload"]),
+// Keep strict regex/UUID validation in `browserStrictInput` for runtime checks while keeping
+// the model-facing JSON Schema compact (Zod v4 `uuid()` emits a ~200B regex per field).
+const uuidSchema = z.string().uuid();
+const browserActions = ["open", "snapshot", "click", "fill", "type", "select", "press", "scroll", "wait", "tabs",
+  "new_tab", "switch_tab", "close_tab", "back", "forward", "reload", "screenshot", "download", "upload"] as const;
+const browserKeys = ["Enter", "Tab", "Escape", "Backspace", "Delete", "Space", "Home", "End", "PageUp", "PageDown",
+  "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"] as const;
+const browserModelInput = z.strictObject({
+  action: z.enum(browserActions),
   url: z.string().max(4096).optional(),
-  tabId: z.string().uuid().optional(),
+  tabId: z.string().min(1).max(64).optional(),
+  ref: z.string().min(2).max(16).optional(),
+  text: z.string().max(16384).optional(),
+  key: z.enum(browserKeys).optional(),
+  fileName: z.string().min(1).max(255).optional(),
+  x: z.number().nonnegative().optional(), y: z.number().nonnegative().optional(),
+  deltaX: z.number().optional(), deltaY: z.number().optional(), waitMs: z.number().int().optional(),
+});
+const browserStrictInput = z.strictObject({
+  action: z.enum(browserActions),
+  url: z.string().max(4096).optional(),
+  tabId: uuidSchema.optional(),
   ref: z.string().regex(/^e\d{1,12}$/).optional(),
   text: z.string().max(16384).optional(),
-  key: z.enum(["Enter", "Tab", "Escape", "Backspace", "Delete", "Space", "Home", "End", "PageUp", "PageDown",
-    "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"]).optional(),
+  key: z.enum(browserKeys).optional(),
   fileName: z.string().min(1).max(255).regex(/^[^.\\/\x00-\x1f][^\\/\x00-\x1f]*$/).optional(),
   x: z.number().nonnegative().optional(), y: z.number().nonnegative().optional(),
   deltaX: z.number().optional(), deltaY: z.number().optional(), waitMs: z.number().int().optional(),
@@ -118,12 +134,12 @@ export function mountMacBrowser(
 
   tools[MAC_BROWSER] = createTool({
     id: MAC_BROWSER,
-    description: "Control this Bot's dedicated Mac Chrome. Open public HTTP(S) URLs, snapshot for element refs, click ref, fill/select ref+text (select by non-empty option value), type text, press key, scroll deltaY, wait waitMs, switch_tab/close_tab by tabId, download url or upload ref+fileName from Bot uploads. Never enter credentials. For login ask for human takeover." +
-      (supportsImages ? " For canvas use screenshot then click page x/y." : " Use text snapshots and refs only."),
-    inputSchema: browserInput,
+    description: "Control Bot's dedicated Mac Chrome: open/download(url), snapshot, click(ref), fill/select(ref+text), type(text), press(key), scroll(deltaY), wait(waitMs), tabs/new_tab/switch_tab/close_tab(tabId), back/forward/reload, upload(ref+fileName). Never enter credentials." +
+      (supportsImages ? " Canvas: screenshot then click x/y." : " Text snapshots/refs only."),
+    inputSchema: browserModelInput,
     requireApproval: false,
     execute: async args => {
-      const parsed = browserInput.safeParse(args);
+      const parsed = browserStrictInput.safeParse(args);
       const input = parsed.success && parseMacBrowserAction(parsed.data, "runtime");
       if (!input || !validAction(input, supportsImages)) return { error: true, code: "protocol/args-invalid" };
       return run(input, false);
@@ -132,19 +148,19 @@ export function mountMacBrowser(
 
   if (consumeApproval) tools[MAC_BROWSER_CONFIRM] = createTool({
     id: MAC_BROWSER_CONFIRM,
-    description: "Request one explicit approval for the latest dedicated Chrome action marked approvalRequired. Pass only its requestId. Never retry a declined action.",
-    inputSchema: z.strictObject({ requestId: z.string().uuid() }),
+    description: "Request user approval for the latest approvalRequired Chrome action via its requestId. Never retry if declined.",
+    inputSchema: z.strictObject({ requestId: z.string().min(1).max(64) }),
     requireApproval: true,
     beforeApproval: async args => {
       try {
         check();
-        if (pending && args.requestId === pending.requestId) return;
+        if (uuidSchema.safeParse(args.requestId).success && pending && args.requestId === pending.requestId) return;
       } catch { /* Mastra treats a thrown preflight as proceed. */ }
       return { proceed: false, output: { error: true, message: "No matching pending browser action." } };
     },
     execute: async (args, context) => {
       check();
-      if (!pending || args.requestId !== pending.requestId) throw new BotError("permission/denied");
+      if (!uuidSchema.safeParse(args.requestId).success || !pending || args.requestId !== pending.requestId) throw new BotError("permission/denied");
       consumeApproval(MAC_BROWSER_CONFIRM, context?.agent?.toolCallId, args, { ...pending.input });
       return run(pending.input, true);
     },
