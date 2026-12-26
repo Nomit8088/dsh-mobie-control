@@ -83,7 +83,9 @@ prepare 的 `checks: not-run` 表示仅做版本/Git 预检，不是测试通过
 
 ## Bridge 原生市场发行
 
-`bridge/v2.0.0` 标记源码。`cetus-bridge` 分支保留独立编译的 Git 对象。先核对签名清单、制品和索引，完成分发及登记后才开放 `cetus-market`。使用本地链接的主机须按[迁移指南](bridge/development.md#原生市场安装与升级)先切到同版 Git 来源。`0.2.0` 迁移材料仅适用于对应基线，不能代替新版索引。
+[Bridge 2.0.0 正式发行](https://github.com/Nomit8088/dsh-mobie-control/releases/tag/bridge/v2.0.0)提供签名清单和制品。`bridge/v2.0.0` 标记[源码](https://github.com/Nomit8088/dsh-mobie-control/commit/2c78a6e5688190217de9b2a95eac9cb20745d6d5)。本次发布的 [cetus-market 索引](https://github.com/Nomit8088/dsh-mobie-control/blob/4bcbd610ff26934c7e9b5ff499ae9ec3a69a12ab/index.json)指向 `cetus-bridge` 分支中[独立编译的分发目录](https://github.com/Nomit8088/dsh-mobie-control/tree/41e55011397c893d80ae6266f53c046edca7fa0d/bridge)。本次清单有效期至 `2027-01-25T06:08:17.082Z`。
+
+市场地址和本机操作见[安装与迁移指南](bridge/development.md#原生市场安装与升级)。开发链接迁移前须核实旧版源码提交。保留的 `0.2.0` 分发提交 `6475dca4` 仅对应源码 `06d19458`，本次未签发或上架该版。其他开发提交即使版本号相同，也需先核对差异，避免切换时丢失功能。
 
 发布者从核过版本、构建、类型与测试的干净源码开始，按冻结锁文件安装依赖。准备独立的发行工作目录 `$repo`，其父级不能混入工作区配置。在同一 GitHub 仓库的独立发行分支保留固定的 `bridge/`，提交中只放发行文件，勿混入源码根、安装钩子、软链或密钥。源码 tag 规则不变，另记源码与发行提交的对应关系。下列命令从源码根运行，均不会提交或上传。
 

@@ -4,7 +4,9 @@
 
 `06d19458` 对应 `0.2.0` 迁移基线。Windows 执行 `pnpm test:release`、Gateway 专项和正式构建。Linux / WSL2 的独立 DSH `0.3.0-rc.4` 运行[市场探针](../../tools/bridge-probe/README.md#p3-a-市场安装和升级)，覆盖 Git 子目录、市场兼容判断、临时签名与实装比对、激活异常恢复、重启以及链接迁移边界。[宿主事实](implementation-facts.md#p3-a-原生市场)记录确认与失败语义。
 
-本机用户仍须按[安装指南](../bridge/development.md#原生市场安装与升级)核对并确认。真实公网仓库与权限、图形界面点击、在用 profile、Windows 原生宿主切换、手机和真实 Tailnet 待验。未发布，未开放 Gateway 远程执行。
+[Bridge 2.0.0](../releases.md#bridge-原生市场发行) 已正式签发，生产 Gateway 验签发布后开放市场。匿名拉取的索引、签名清单、制品及固定分发提交通过复核，分发目录共 353 个文件。Windows 和 macOS 上的 DSH `0.3.0-rc.4` 原生解析器均解析出预期的安装目标。
+
+本机用户仍须按[安装指南](../bridge/development.md#原生市场安装与升级)核对并确认。Windows 和 macOS 在用 profile 的实际安装、图形界面更新、手机重连和真实 Tailnet 业务仍待验收。Gateway 仅登记和展示 Bridge 候选，不远程执行升级。
 
 ## 升级中心 P1
 
