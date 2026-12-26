@@ -53,6 +53,15 @@ export type DshWriteRequest = {
     hostId: string;
     sessionId: string;
 };
+export interface DshPreflightEvent {
+    readonly hostsMs: number;
+    readonly workspacesMs?: number;
+    readonly sessionsAndCatalogMs?: number;
+    readonly hostCandidates: number;
+    readonly workspaceCandidates?: number;
+    readonly partial: boolean;
+    readonly warnings: readonly string[];
+}
 export interface DshTimelineReadRequest {
     readonly hostId: string;
     readonly grantEpoch: number;
@@ -231,7 +240,7 @@ export declare class BotDshDispatch {
      */
     observeSessionTimeline(session: BotSessionActor, hostId: string, sessionId: string, signal: AbortSignal, allowed?: ReadonlySet<string>): Promise<DshTimelineObservation>;
     private preflight;
-    read(session: BotSessionActor, request: DshReadRequest, signal: AbortSignal, allowed?: ReadonlySet<string>, internal?: boolean, dispatchOptions?: boolean): Promise<unknown>;
+    read(session: BotSessionActor, request: DshReadRequest, signal: AbortSignal, allowed?: ReadonlySet<string>, internal?: boolean, dispatchOptions?: boolean, onPreflight?: (event: DshPreflightEvent) => void): Promise<unknown>;
     private workspaces;
     private pending;
     private sessions;

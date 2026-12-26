@@ -32,6 +32,8 @@ export declare function createDshDispatchTools(options: {
     session: BotSessionActor;
     signal: AbortSignal;
     hosts?: ReadonlySet<string>;
+    onPreflight?: Parameters<BotDshDispatch["read"]>[6];
+    onRead?: () => void;
     targets?: ExecutionTargets;
     aggregate?: boolean;
     detachable?: boolean;

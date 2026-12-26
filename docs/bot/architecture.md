@@ -724,11 +724,19 @@ App 与节点协商 `bot/v1/mail-connection` 与握手上下文中的 `mailConne
 {"p2":{"dynamic":true,"botIds":["bot_example"],"adapters":["chat"],"budget":true,"modelWindows":{"example/model":32000},"stablePrefix":true}}
 ```
 
-[逐步装配](../../packages/bot-runtime/src/engine/mastra-engine.ts)沿用同一模型。意图不清时可用仅接受 `query` 的 `bot_discover_capabilities` 查询本地索引，无匹配返回空。每轮最多补载一次，下一步替换工具和提示，用户 MCP 只连接选定来源。第三方工具名称与自报的只读属性均不构成授权。明确目标、用户否定和服务端校验优先。五分钟内最多两次同范围追问能复用读取线索，换话题、清空与授权变化后失效。恢复审批按 Mastra 累计用量结算。旧调用不会自动重投。
+[逐步装配](../../packages/bot-runtime/src/engine/mastra-engine.ts)沿用同一模型。动态模式下，新话题无工作状态且无工具诉求时，首个模型请求不挂工具。意图不清时可用仅接受 `query` 的 `bot_discover_capabilities` 查询本地索引，无匹配返回空。每轮最多补载一次，下一步替换工具和提示。用户 MCP 只连接选定来源，第三方名称与自报的只读属性均不构成授权。恢复审批按 Mastra 累计用量结算。旧调用不会自动重投。
+
+[普通私聊路由](../../packages/bot-runtime/src/engine/action-tools.ts)结合本轮原始指令、服务端待确认卡和话题派发账本，合并 DSH、GitLab、网页、定时、连接器和已选 MCP 等能力。每个域的线索独立保留五分钟，节点、账号、Bot、空间、话题、模型、授权版本、主机 grant 和 MCP 修订必须匹配。切题、清空或范围变化后失效。桌面 GUI 和 DSH 澄清仍受两轮线索限制。每轮从当前授权重新生成工具，线索不保存工具实例、提示正文或执行凭据。无审批连接器与 MCP 只能沿用只读能力，写操作和本机命令必须由本轮明确请求。显式否定、目标锁定、人工审批与执行前复核优先于工具集稳定性。
 
 [开发委托](../../packages/bot-runtime/test/p2-delegation.test.mjs)区分两类运行边界：在默认静态带确认卡路径（`p2.dynamic=false`、非 `personalQueue`、非 `executionTargets`）下，已授权的 `bot_dsh_read`、`bot_dsh_dispatch`（强制 `requireApproval: true`，无 `cwd`）与 `bot_dsh_stop`（强制 `requireApproval: true`）按授权事实直接挂载并锁定在 `allowedHosts`（点名未授权主机或显式指定受管/个人队列时拒绝挂载），与已授权的只读和带确认卡日常助手工具同回合协同，无审批的外部写连接器（CLI、Google Workspace、QQ 邮箱）保持只读收窄直至显式请求写操作；写副作用由人类确认卡、执行前实机二次核验与单次消费兜底，拒绝即零写入。启用 `p2.dynamic`、免确认个人队列（`bot_dsh_personal`）或聚合路由（`bot_resolve_execution_target`）时，继续按当前指令的主动作和目标做严格意图门禁：“修复搜索功能”可以委托，“检查搜索功能”只读；要求先征得本人同意时，等待期间不提供个人路由、创建、普通派发或停止动作，也不切换通道。
 
-[预算](../../packages/bot-runtime/src/engine/context-budget.ts)按模型窗口预留输出和工具结果。优先读取 `p2.modelWindows` 中的完整模型 ID，其次解析末尾 `@128k` 等容量标记（每 k 为 1,000，推导值限制在 4,096 至 1,000,000），否则使用 `memory.hotWindowTokens`（默认 40,000）。预算关闭沿用原热窗口。开启稳定前缀时，置顶记忆沿用 `pinnedBudgetTokens`（默认 1,800），召回、历史摘要、派发事实和 UTC 日期后置。换题保留获准原话中的长期禁止、隐私、语言和格式要求与来源，明确的同类偏好更新可替换旧偏好。引文与代码示例不建立偏好。必要信息放不下时在模型请求前提示分批。线索键区分节点、账号、Bot、空间、话题、授权版本、模型和工具集，不缓存工具正文。供应商缓存命中需要单独观测。
+[预算](../../packages/bot-runtime/src/engine/context-budget.ts)按模型窗口预留输出和工具结果。优先读取 `p2.modelWindows` 中的完整模型 ID，其次解析末尾 `@128k` 等容量标记（每 k 为 1,000，推导值限制在 4,096 至 1,000,000），否则使用 `memory.hotWindowTokens`（默认 40,000）。预算关闭沿用原热窗口。换题保留获准原话中的长期禁止、隐私、语言和格式要求与来源，明确的同类偏好更新可替换旧偏好。引文与代码示例不建立偏好。必要信息放不下时在模型请求前提示分批。
+
+稳定前缀开启时，交互请求的 `system` 保留 L1、人格、置顶记忆（`pinnedBudgetTokens` 默认 1,800）、静态工具指引和 UTC 日期。召回记忆、历史摘要、待确认卡及近期派发事实计入输入预算，按轮暂存于内存。`processLLMRequest` 在历史之后、当前用户消息正文之前加入标注为不可信参考资料的文本段，不可覆盖 L1。只修改请求副本，不新增角色，不写入 Mastra 历史，轮次结束清除。跨 UTC 日、置顶记忆变化或授权工具集变化仍可能改变前缀。
+
+内部 `onTurnDiagnostics` 按轮提供首次路由模式、域名类别、装配前后工具数、最新派发是否已核实终态及该轮额外 DSH 读取次数。启用预算时还报告窗口来源、固定输入与置顶正文估算、召回及历史条数、预留量和超限原因。预检数组记录主机、工作区、并发会话与目录阶段耗时（毫秒）、候选数、部分成功及警告代码。跳过的阶段省略，不输出提示、服务标识或凭据，不进入 `/bot/v1`。
+
+从根目录运行 `node packages/bot-runtime/test/cet021-bench.mjs` 比较四种配置。Layer A 用脚本模型检查两类 Bot 的冷闲聊、多 MCP、漏挂与误挂，以及 GitLab 查询、DSH 派发、终态追问中第二、三轮的 `system + tools` 字节。真实供应商命中需另行授权，沿用 `CET021_LIVE_*` 和 `--live-only`，结合 `turn3CacheHitRate`、`extraDshReadsOnTerminal` 与逐轮用量判断。
 
 V2 普通派发优先用 `bot_dsh_read` 的 `preflight_dispatch` 在授权主机交集内预检。唯一在线目标和工作区确定后并发读取近期会话与模型目录，歧义时返回候选，缺失或读取失败时标记 `partial` 并提示原因。派发仍需确认卡。已核实终态的状态和交付清单追问优先按话题账本直答，仅进行中、待核实或明确索取实时细节时补读。
 

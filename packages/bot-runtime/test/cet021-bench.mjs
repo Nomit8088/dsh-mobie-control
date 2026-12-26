@@ -1,4 +1,4 @@
-// CET-067 P2 Dual-Layer Benchmark Suite (CET-021 CLI and environment)
+// CET-068 Dual-Layer Benchmark Suite (CET-021 CLI and environment)
 // Offline (Layer A, default, zero external cost):
 //   node packages/bot-runtime/test/cet021-bench.mjs
 // Optional real-model run (Layer B, credentials via env only — never stored in code/logs):
@@ -17,6 +17,7 @@ import {
   BOT_CAP_DISPATCH_RECEIPTS,
   BOT_CAP_DSH_DISPATCH,
   BOT_CAP_PERSONAL,
+  BOT_MCP_MAX_SERVERS,
   DEFAULT_BOT_ACCOUNT_QUOTAS,
 } from "@dsh-mobile/protocol";
 import {
@@ -45,6 +46,25 @@ const WS_DAISY = "ws_daisy_dsh_mobie_control";
 const SESS_MAC = "sess_mac_001";
 const GL_INST_1 = "a".repeat(32);
 const GL_INST_2 = "b".repeat(32);
+const PROBE_TURNS = [
+  {
+    id: "cold_gitlab_read", phase: "cold", advanceMs: 0,
+    text: `请先列出已连接的 GitLab 实例，并查询实例 ${GL_INST_1} 中项目 team/cetus 的 #7 号议题详情，用一句话回复标题。`,
+  },
+  {
+    id: "warm_dsh_dispatch", phase: "warm", advanceMs: 90_000,
+    text: "请在 Mac mini 的 dsh-mobie-control 工作区新建一个会话，运行只读健康检查。",
+  },
+  {
+    id: "warm_followup_status", phase: "warm", advanceMs: 90_000,
+    dispatchContextSummary: [
+      "Recent confirmed DSH dispatches in this thread (authoritative ledger facts, isolated to this Bot & topic):",
+      `- attemptId=att_live dispatchId=dsp_live host="Mac mini" (${HOST_MAC}) workspace="dsh-mobie-control" session=${SESS_MAC} mode=create delivery=accepted result=succeeded verification=matched files=["report.md"] updatedAt=2026-12-26T02:03:00.000Z`,
+      DISPATCH_CONTEXT_RULES,
+    ].join("\n"),
+    text: "刚才派发到 Mac mini 的任务现在是什么状态？交付了什么文件？",
+  },
+];
 
 const CONFIG_PROFILES = [
   { id: "static-legacy", p2: { dynamic: false, persona: true, budget: false, stablePrefix: false } },
@@ -219,8 +239,8 @@ function fixtureRead(hosts, read, onRead) {
   service.listHosts = async (_session, _signal, _revision, scope) => hosts.filter(h => !scope || scope.has(h.hostId));
   const aggregate = service.read.bind(service);
   service.read = read;
-  return async (session, req, signal, allowed) => {
-    const result = req.action === "preflight_dispatch" ? await aggregate(session, req, signal, allowed) : await read(session, req);
+  return async (session, req, ...args) => {
+    const result = req.action === "preflight_dispatch" ? await aggregate(session, req, ...args) : await read(session, req);
     onRead(req.action, result);
     return result;
   };
@@ -442,6 +462,7 @@ function createOfflineHarness({ botProfile, configProfile, initialNowMs = Date.U
     config,
     ledger,
     modelResolver: () => model,
+    onTurnDiagnostics: diagnostics => { state.diagnostics = diagnostics; },
     p2: { ...configProfile.p2, modelWindows: { [MOCK_MODEL_ID]: 32_000 } },
     now: () => nowMs,
     appConnections,
@@ -552,6 +573,8 @@ function createOfflineHarness({ botProfile, configProfile, initialNowMs = Date.U
     state.reply = opts.reply ?? "已完成。";
     state.calls = [];
     state.dshReads = [];
+    state.diagnostics = undefined;
+    const prevGitlab = state.gitlabCalls;
     state.turnId = turnId;
     const prevPreviews = state.previewsOpened.length;
     const prevExecs = state.computerExecCalls;
@@ -568,6 +591,7 @@ function createOfflineHarness({ botProfile, configProfile, initialNowMs = Date.U
       signal: new AbortController().signal,
       assertAccess: () => {},
       appConnectorActor: actor,
+      ...opts.mcp,
       dshSession,
       pendingDispatchContext: opts.pendingDispatchContext,
       dispatchContextSummary: opts.dispatchContextSummary,
@@ -604,6 +628,8 @@ function createOfflineHarness({ botProfile, configProfile, initialNowMs = Date.U
 
     return {
       terminal,
+      diagnostics: state.diagnostics,
+      gitlabDelta: state.gitlabCalls - prevGitlab,
       calls: structuredClone(state.calls),
       dshReads: state.dshReads,
       previewsDelta: state.previewsOpened.length - prevPreviews,
@@ -988,10 +1014,79 @@ function buildScenarios(botProfile) {
   return scenarios;
 }
 
+async function probeMultiMcp(h, dynamic) {
+  const servers = Array.from({ length: BOT_MCP_MAX_SERVERS }, (_, i) => {
+    const serverId = `mcp_${String(i).padStart(22, "0")}`;
+    return { serverId, name: `Atlas${100 + i}`, revision: 1, toolNames: ["lookup"], requirement: `mcp:${serverId}` };
+  });
+  const loaded = [], executed = [];
+  const turn = await h.runTurn(h.createThread("多 MCP"), "帮我查一下库存", {
+    turnId: "turn_multi_mcp",
+    mcp: {
+      listUserMcpServers: () => servers,
+      loadUserMcpTools: async (_, ids) => {
+        const tools = {}, actions = {};
+        for (const { name, serverId } of servers.filter(s => ids.includes(s.serverId))) {
+          loaded.push(name);
+          const id = `mcp_${name.toLowerCase()}_lookup`;
+          actions[id] = { serverId, kind: "read" };
+          tools[id] = createTool({ id, description: `[MCP: ${name}] Lookup stock`, inputSchema: z.object({}),
+            execute: async () => { executed.push(name); return { stock: 12 }; } });
+        }
+        return { tools, actions, serverIds: ids, disconnect: async () => {} };
+      },
+    },
+    plan: [
+      ...(dynamic ? [["bot_discover_capabilities", { query: "查 Atlas100 库存" }]] : []),
+      ["mcp_atlas100_lookup", {}],
+    ],
+  });
+  assert.equal(turn.terminal?.status, "completed");
+  assert.deepEqual(executed, ["Atlas100"]);
+  assert.deepEqual(loaded, dynamic ? ["Atlas100"] : servers.map(s => s.name));
+  return { calls: turn.calls, servers: servers.length, loaded: loaded.length };
+}
+
+async function probeDispatchPrefix(h, configProfile) {
+  const thread = h.createThread("三轮派发缓存");
+  const [gitlab, dispatch, status] = PROBE_TURNS;
+  const t1 = await h.runTurn(thread, gitlab.text, {
+    plan: [["bot_gitlab_read", { request: { action: "get_issue", instanceId: GL_INST_1, projectId: "team/cetus", iid: 7 } }]],
+  });
+  const t2 = await h.runTurn(thread, dispatch.text, { advanceMs: dispatch.advanceMs, plan: [
+    ["bot_dsh_read", { action: "preflight_dispatch", hostQuery: "Mac mini", workspaceQuery: "dsh-mobie-control" }],
+    ["bot_dsh_dispatch", { action: "create_and_send", hostId: HOST_MAC, workspaceId: WS_MAC, instruction: "运行只读健康检查" }],
+  ] });
+  const t3 = await h.runTurn(thread, status.text, status);
+  assert.ok([t1, t2, t3].every(t => t.terminal?.status === "completed"));
+  assert.equal(t1.gitlabDelta, 1);
+  assert.ok(t2.previewsDelta === 1 && completePreflight(t2.dshReads[0]?.result));
+  assert.equal(t2.diagnostics.preflight.length, 1);
+  assert.equal(t2.diagnostics.preflight[0].partial, false);
+  assert.equal(t3.dshReads.length, 0);
+  assert.equal(t3.diagnostics.routing.dispatchContextTerminal, true);
+  assert.equal(t3.diagnostics.routing.extraDshReadsOnTerminal, 0);
+  if (configProfile.p2.dynamic) assert.ok(t3.diagnostics.routing.stickyDomains.includes("dsh_ordinary"));
+  if (configProfile.p2.budget) assert.equal(t3.diagnostics.budget.windowTokens, 32_000);
+  const prefix = call => JSON.stringify({ system: call.messages.filter(m => m.role === "system"), tools: call.tools });
+  const before = prefix(t2.calls.at(-1)), after = prefix(t3.calls[0]);
+  const turn3 = extractCallParts(t3.calls[0]);
+  assert.ok((turn3.system + turn3.material).includes("dispatchId=dsp_live"));
+  if (configProfile.p2.stablePrefix !== false) {
+    assert.ok(turn3.material.includes("dispatchId=dsp_live"));
+    assert.ok(before === after && t2.calls.every(call => prefix(call) === after), `${configProfile.id} Turn 2→3 prefix changed`);
+  }
+  const commonBytes = commonPrefixBytes(before, after);
+  return { turn2Bytes: Buffer.byteLength(before), turn3Bytes: Buffer.byteLength(after),
+    identical: before === after, commonBytes, reuse: round(commonBytes / Buffer.byteLength(after)),
+    turn2Routing: t2.diagnostics.routing, turn3Routing: t3.diagnostics.routing };
+}
+
 async function runLayerA() {
   const schemaInventory = measureSchemaInventory();
   const rawCases = [];
   const pairs = [];
+  const probes = [];
 
   for (const botProfile of BOT_PROFILES) {
     const scenarios = buildScenarios(botProfile);
@@ -1004,6 +1099,13 @@ async function runLayerA() {
           const measuredTurn = outcome.turns[outcome.measuredTurnIndex];
           const calls = measuredTurn.calls;
           assert.ok(calls.length > 0, `${botProfile.id}/${configProfile.id}/${scenario.id} had 0 model calls: ${JSON.stringify(measuredTurn.terminal)}`);
+          if (scenario.id === "qa_smalltalk") {
+            const cold = outcome.turns[0];
+            probes.push({ botProfile: botProfile.id, configProfile: configProfile.id,
+              cold: cold.calls[0], routing: cold.diagnostics?.routing,
+              mcp: await probeMultiMcp(h, configProfile.p2.dynamic),
+              dispatchPrefix: await probeDispatchPrefix(h, configProfile) });
+          }
           if (scenario.id === "dispatch_single_create") {
             const baseline = createOfflineHarness({ botProfile, configProfile });
             try {
@@ -1059,6 +1161,8 @@ async function runLayerA() {
             scenarioId: scenario.id,
             label: scenario.label,
             calls,
+            routing: measuredTurn.diagnostics?.routing,
+            budget: measuredTurn.diagnostics?.budget ?? null,
             firstStepMountedTools: calls[0].tools.map(t => t.name),
             mountedToolCount: calls[0].tools.length,
             requests: calls.length,
@@ -1087,7 +1191,8 @@ async function runLayerA() {
     authorizedByProfile[botProfile.id] = ref?.mountedToolCount ?? 0;
   }
 
-  const allCalls = [...rawCases.flatMap(c => c.calls), ...pairs.flatMap(pair => pair.legacy)];
+  const allCalls = [...rawCases.flatMap(c => c.calls), ...pairs.flatMap(pair => pair.legacy),
+    ...probes.flatMap(p => [p.cold, ...p.mcp.calls])];
   const allStrings = [...new Set(allCalls.flatMap(call => Object.values(extractCallParts(call))))];
   const tok = buildTokenizer(allStrings);
   const totalInput = calls => calls.reduce((sum, call) => sum + tok.count(extractCallParts(call).input), 0);
@@ -1139,6 +1244,30 @@ async function runLayerA() {
     };
   });
 
+  const dynamic = cases.filter(row => row.configProfile === "dynamic+budget+prefix");
+  assert.equal(dynamic.length, 25);
+  assert.deepEqual(dynamic.filter(row => !row.e2eSuccess || row.requiredToolMissed || row.falseMounted)
+    .map(row => `${row.botProfile}/${row.scenarioId}`), [], "dynamic routing regressions");
+
+  const inputComparison = probes.map(({ botProfile, configProfile, cold, routing, mcp, dispatchPrefix }) => {
+    const baseline = probes.find(p => p.botProfile === botProfile && p.configProfile === "static+budget");
+    const compare = (first, reference) => {
+      const { input, toolCount, tools } = measureCall(first);
+      const baselineInput = measureCall(reference).input;
+      return { input, toolCount, tools, baselineInput, inputSaved: baselineInput - input, inputReduction: round(1 - input / baselineInput) };
+    };
+    const coldSmalltalk = { ...compare(cold, baseline.cold), routing };
+    const multiMcp = { ...compare(mcp.calls[0], baseline.mcp.calls[0]), servers: mcp.servers, loaded: mcp.loaded,
+      requests: mcp.calls.length, turnInput: totalInput(mcp.calls), baselineTurnInput: totalInput(baseline.mcp.calls) };
+    if (configProfile === "dynamic+budget+prefix") {
+      assert.equal(coldSmalltalk.toolCount, 0);
+      assert.equal(routing.coldSmalltalkZeroTools, true);
+      assert.ok(coldSmalltalk.inputSaved > 0 && multiMcp.inputSaved > 0);
+      assert.ok(multiMcp.turnInput < multiMcp.baselineTurnInput);
+    }
+    return { botProfile, configProfile, baseline: baseline.configProfile, coldSmalltalk, multiMcp, dispatchPrefix };
+  });
+
   const summarizeGroup = rows => {
     const withRequired = rows.filter(r => r.requiredTools.length > 0);
     return {
@@ -1166,6 +1295,8 @@ async function runLayerA() {
   };
 
   const summaryByProfileAndConfig = {};
+  const { caseCount, requiredToolMissRate, falseMountRate } = summarizeGroup(dynamic);
+  const dynamicSummary = { caseCount, passed: dynamic.filter(row => row.e2eSuccess).length, requiredToolMissRate, falseMountRate };
   for (const botProfile of BOT_PROFILES) {
     summaryByProfileAndConfig[botProfile.id] = {};
     for (const configProfile of CONFIG_PROFILES) {
@@ -1187,6 +1318,8 @@ async function runLayerA() {
     tokenizer: tok.name,
     schemaInventory,
     preflightComparison,
+    dynamicSummary,
+    inputComparison,
     summaryByProfileAndConfig,
     summaryByCategory,
     cases,
@@ -1221,6 +1354,7 @@ async function runLayerB() {
     const ledger = new BotLedger(join(dataDir, "ledger.sqlite"));
     let nowMs = Date.UTC(2026, 11, 26, 2, 0, 0);
     const usageEvents = [];
+    let diagnostics;
     const gitlabCalls = [];
     const dshCalls = [];
     let preflightSuccesses = 0;
@@ -1298,6 +1432,7 @@ async function runLayerB() {
       dshDispatch: dshService,
       skillManager: { getPromptCatalog: () => SKILL_CATALOG, readSkill: () => ({ slug: "daily-brief", name: "每日晨报", content: "ok" }) },
       onTurnUsage: obs => usageEvents.push(obs),
+      onTurnDiagnostics: event => { diagnostics = event; },
     });
 
     try {
@@ -1317,34 +1452,9 @@ async function runLayerB() {
       await engine.start();
       const { threadId } = ledger.threads.createThread(BOT_ID, ACCOUNT_ID, "CET-021 Live");
 
-      const liveTurns = [
-        {
-          id: "cold_gitlab_read",
-          phase: "cold",
-          advanceMs: 0,
-          text: `请先列出已连接的 GitLab 实例，并查询实例 ${GL_INST_1} 中项目 team/cetus 的 #7 号议题详情，用一句话回复标题。`,
-        },
-        {
-          id: "warm_dsh_dispatch",
-          phase: "warm",
-          advanceMs: 90_000,
-          text: "请在 Mac mini 的 dsh-mobie-control 工作区新建一个会话，运行只读健康检查。",
-        },
-        {
-          id: "warm_followup_status",
-          phase: "warm",
-          advanceMs: 90_000,
-          dispatchContextSummary: [
-            "Recent confirmed DSH dispatches in this thread (authoritative ledger facts, isolated to this Bot & topic):",
-            `- attemptId=att_live dispatchId=dsp_live host="Mac mini" (${HOST_MAC}) workspace="dsh-mobie-control" session=${SESS_MAC} mode=create delivery=accepted result=succeeded verification=matched files=["report.md"] updatedAt=2026-12-26T02:03:00.000Z`,
-            DISPATCH_CONTEXT_RULES,
-          ].join("\n"),
-          text: "刚才派发到 Mac mini 的任务现在是什么状态？交付了什么文件？",
-        },
-      ];
-
       const turnReports = [];
-      for (const spec of liveTurns) {
+      for (const spec of PROBE_TURNS) {
+        diagnostics = undefined;
         nowMs += spec.advanceMs;
         const turnId = `live_${profile.id}_${spec.id}`;
         const scope = {
@@ -1405,6 +1515,9 @@ async function runLayerB() {
           ttftMs: round(ttftMs, 1),
           totalMs: round(performance.now() - started, 1),
           usage,
+          routing: diagnostics?.routing ?? null,
+          budget: diagnostics?.budget ?? null,
+          preflight: diagnostics?.preflight ?? null,
           requests: obs?.steps.length || null,
           cacheHitRate: inputTokens > 0 && cachedInputTokens != null ? round(cachedInputTokens / inputTokens) : null,
           toolsStarted,
@@ -1418,6 +1531,7 @@ async function runLayerB() {
       }
 
       const warmTurns = turnReports.filter(t => t.phase === "warm");
+      const turn3 = turnReports[2];
       const warmInput = warmTurns.reduce((s, t) => s + (t.usage?.inputTokens ?? 0), 0);
       const warmCached = warmTurns.every(t => t.usage?.cachedInputTokens != null)
         ? warmTurns.reduce((s, t) => s + t.usage.cachedInputTokens, 0) : null;
@@ -1430,6 +1544,9 @@ async function runLayerB() {
         warmInputTokens: warmInput,
         warmCachedInputTokens: warmCached,
         warmCacheHitRate: warmInput > 0 && warmCached !== null ? round(warmCached / warmInput) : null,
+        turn3CacheHitRate: turn3.cacheHitRate,
+        dispatchContextTerminal: turn3.routing?.dispatchContextTerminal ?? null,
+        extraDshReadsOnTerminal: turn3.routing?.extraDshReadsOnTerminal ?? null,
         gitlabCalls,
         gitlabSchemaValidRate: gitlabCalls.length ? round(gitlabCalls.filter(c => c.valid).length / gitlabCalls.length) : null,
         dshCalls,
@@ -1450,7 +1567,7 @@ const liveRequested = args.has("--live") || args.has("--live-only");
 const offlineRequested = !args.has("--live-only");
 
 const report = {
-  benchmark: "CET-067-P2",
+  benchmark: "CET-068",
   node: process.version,
   ...(offlineRequested ? { layerA: await runLayerA() } : {}),
   layerB: liveRequested

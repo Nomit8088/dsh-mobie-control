@@ -20,8 +20,8 @@ export function selectWriteServer(servers, text) {
 }
 /** A server match only narrows the source. Apply the same local contract on
  * initial load, static fallback and reload, always using the original request. */
-export function projectMcp(loaded, text, ids, discovery) {
-    const read = mcpReadRequest(text);
+export function projectMcp(loaded, text, ids, discovery, stickyRead = false) {
+    const read = stickyRead || mcpReadRequest(text);
     const tools = {};
     const sources = new Set();
     for (const [name, tool] of Object.entries(loaded.tools)) {
@@ -39,13 +39,13 @@ export function projectMcp(loaded, text, ids, discovery) {
 }
 export function readSources(servers, text) {
     text = instructionOf(text);
-    if (!mcpReadRequest(text))
-        return { candidates: [] };
     const matches = servers.filter(s => [s.name, s.serverId].some(key => key.length >= 2 && new RegExp(`(?<![a-z0-9_-])${key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![a-z0-9_-])`, "iu").test(text)));
+    if (!mcpReadRequest(text))
+        return { candidates: [], named: matches.length > 0 };
     // Resolve explicit targets before filtering. A denied target cannot fall
     // through to another server, even if the model names it during discovery.
     const candidates = (matches.length ? matches : servers).filter(s => s.readable !== false);
-    return { candidates, selected: matches.length === 1 ? candidates[0] : undefined };
+    return { candidates, named: matches.length > 0, selected: matches.length === 1 ? candidates[0] : undefined };
 }
 export function dependencyMounted(id, tools, input, servers) {
     if (id === "dsh")

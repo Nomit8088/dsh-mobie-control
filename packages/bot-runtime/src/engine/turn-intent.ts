@@ -11,6 +11,10 @@ export function connectorOf(text: string) {
   return connectors.find(([match]) => match.test(text))?.[1];
 }
 
+export function connectorDomains(text: string) {
+  return connectors.filter(([match]) => match.test(text)).map(([, service]) => service);
+}
+
 /** Quoted examples, pasted records and code are data, never independent instructions. */
 export function instructionOf(text: string) {
   return text.replace(/```[\s\S]*?(?:```|$)/gu, " ")
@@ -39,7 +43,7 @@ const development = /首页|代码|项目|仓库|测试|程序|页面|列表页|
 
 // A prerequisite in any clause applies to the whole handoff, including a
 // later instruction after a connector read. Text never resolves an approval.
-function pendingConsent(text: string) {
+export function pendingConsent(text: string) {
   const compact = text.replace(/\s+/gu, "");
   const withheld = /未经|尚未|没有我|没得到|不(?:准|可|得|能|许)|暂勿|暂缓|先别|先不要|前别|前请先/u;
   const prerequisite = /等(?:我|本人|到|候|通知|指令)|征(?:得|求|询)|先问|问过我|过问我|听我|待我|[须需]经|经我|由我|让我先|再决定|再说|才能|方可|才可|获准|获批|报批|请示|只有|除非/u;
@@ -64,6 +68,15 @@ function affirmative(text: string) {
 
 export function permitsDelegation(text: string) {
   return affirmative(text) && !pendingConsent(text);
+}
+
+// A later destination may request a confirmation card. It must never enable personal enqueue.
+export function ordinaryCardRequest(text: string, pending: boolean) {
+  const request = pending ? text.replace(/待确认(?:的)?(?:派发)?(?:卡片|卡|预览)?/gu, "") : text;
+  if (pendingConsent(request) || explicitDispatchNegated.test(request) || advice.test(request)
+    || /如果|假如|评估|翻译|示例|解释|风险|先讨论|暂不|先别|请勿|[?？]|\bif\b/iu.test(request)) return false;
+  if (pending && /改派|转派|改用|换成|换到|改成|调整|更换|修改|切换/u.test(request) && !negated.test(request)) return true;
+  return /(?:^|[，,。；;\n]|然后|接着|随后|并且|顺便)\s*(?:再|请|帮我|直接)*\s*(?:(?:在|给|向|让|用)[^，,。；;\n]{1,80}?)?(?:新建|创建|新开|开|建)(?:一?个)?\s*(?:DSH\s*)?(?:会话|任务)/iu.test(request);
 }
 
 export function requestedRoute(text: string) {

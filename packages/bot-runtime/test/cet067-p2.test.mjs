@@ -63,8 +63,11 @@ test("budget keeps both pinned tiers byte-stable ahead of recall and earlier con
   for (let i = 0; i < 4; i++) await turn(thread, `旧话题 ${i}`);
   const prefixes = [];
   for (const tag of ["alpha", "beta"]) {
-    const prompt = system((await turn(thread, `查一下 ${tag} 进度`)).calls[0]);
-    const [prefix, tail] = prompt.split("[Turn Recalled Memory");
+    const { calls } = await turn(thread, `查一下 ${tag} 进度`);
+    const prefix = system(calls[0]);
+    const tail = JSON.stringify(calls[0].prompt.findLast(m => m.role === "user").content);
+    assert.doesNotMatch(prefix, /Turn Recalled Memory|Earlier Thread Summary/);
+    assert.match(tail, /Turn Recalled Memory/);
     assert.match(prefix, /固定账号偏好/);
     assert.match(prefix, /固定项目偏好/);
     assert.ok(tail.includes(`${tag} 项目资料`));

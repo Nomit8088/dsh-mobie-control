@@ -414,7 +414,10 @@ export function createDshDispatchTools(options) {
                 ? { bot_dsh_personal: personalTool(service, session, signal, options.original, options.onReceipt, targets, aggregate ? personalGate : undefined, options.checkTurn) } : {}),
             bot_dsh_read: createTool({ id: "bot_dsh_read", requireApproval: false, inputSchema: readInput,
                 description: "Read granted DSH hosts, workspaces, sessions, model catalogs (get_model_catalog), summaries, and Timeline status. Start dispatch with preflight_dispatch.",
-                execute: args => service.read(session, args, signal, options.hosts) }),
+                execute: args => {
+                    options.onRead?.();
+                    return service.read(session, args, signal, options.hosts, false, false, options.onPreflight);
+                } }),
             bot_dsh_dispatch: createTool({ id: "bot_dsh_dispatch", requireApproval: true, inputSchema: aggregate ? referenceInput : dispatchInput,
                 description: "Open DSH dispatch confirmation card (host, workspace/session, model, effort, full instruction). Inspect via bot_dsh_read first. Never retry unknown results or fall back to Computer/shell.",
                 beforeApproval: args => before("bot_dsh_dispatch", args),

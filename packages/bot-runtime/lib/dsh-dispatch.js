@@ -1144,7 +1144,7 @@ export class BotDshDispatch {
             observer.close();
         }
     }
-    async preflight(session, request, signal, revision, allowed) {
+    async preflight(session, request, signal, revision, allowed, onPreflight) {
         const matches = (query, ...labels) => !query || labels.some(label => typeof label === "string" && label.toLowerCase().includes(query.trim().toLowerCase()));
         const candidates = this.hosts(session).filter(h => (!allowed || allowed.has(h.hostId))
             && (!request.hostId || h.hostId === request.hostId));
@@ -1152,11 +1152,24 @@ export class BotDshDispatch {
             throw new BotError("permission/denied");
         const epochs = new Map(candidates.filter(h => matches(request.hostQuery, h.displayName, h.displayAlias))
             .map(h => [h.hostId, h.grantEpoch]));
+        const hostsStart = performance.now();
         const hosts = await this.listHosts(session, signal, revision, new Set(epochs.keys()));
+        const hostsMs = performance.now() - hostsStart;
         const choices = request.hostQuery ? hosts : hosts.filter(h => h.online);
         const result = { hosts, ambiguousHost: choices.length > 1, ambiguousWorkspace: false };
         const warnings = [];
-        const finish = () => ({ ...result, partial: warnings.length > 0, ...(warnings.length ? { warnings } : {}) });
+        let workspacesMs, workspaceCandidates, sessionsAndCatalogMs;
+        const finish = () => {
+            const partial = warnings.length > 0;
+            try {
+                onPreflight?.(Object.freeze({ hostsMs, hostCandidates: choices.length, partial, warnings: Object.freeze([...warnings]),
+                    ...(workspacesMs === undefined ? {} : { workspacesMs }),
+                    ...(workspaceCandidates === undefined ? {} : { workspaceCandidates }),
+                    ...(sessionsAndCatalogMs === undefined ? {} : { sessionsAndCatalogMs }) }));
+            }
+            catch { /* Diagnostics must not affect dispatch. */ }
+            return { ...result, partial, ...(warnings.length ? { warnings } : {}) };
+        };
         if (!hosts.length)
             warnings.push("host_not_found");
         else if (hosts.some(h => !h.online))
@@ -1176,7 +1189,9 @@ export class BotDshDispatch {
             }
         };
         check();
+        const workspacesStart = performance.now();
         const listed = await this.read(session, { action: "list_workspaces", hostId }, signal, allowed).then(row, () => undefined);
+        workspacesMs = performance.now() - workspacesStart;
         check();
         if (!Array.isArray(listed?.workspaces)) {
             warnings.push("workspaces_unavailable");
@@ -1185,6 +1200,7 @@ export class BotDshDispatch {
         const workspaces = rows(listed.workspaces).filter(w => (!request.workspaceId || w.workspaceId === request.workspaceId)
             && matches(request.workspaceQuery, w.title));
         result.workspaces = workspaces;
+        workspaceCandidates = workspaces.length;
         result.ambiguousWorkspace = workspaces.length > 1;
         if (listed.truncated)
             warnings.push("workspaces_incomplete");
@@ -1194,11 +1210,13 @@ export class BotDshDispatch {
         if (listed.truncated || workspaces.length !== 1 || !workspaceId)
             return finish();
         result.selectedWorkspace = workspaces[0];
+        const parallelStart = performance.now();
         const [recent, catalog] = await Promise.all([
             this.read(session, { action: "list_sessions", hostId, workspaceId }, signal, allowed).then(row, () => undefined),
             this.read(session, { action: "get_model_catalog", hostId, workspaceId,
                 ...(request.sessionId ? { sessionId: request.sessionId } : {}) }, signal, allowed).then(row, () => undefined),
         ]);
+        sessionsAndCatalogMs = performance.now() - parallelStart;
         check();
         if (Array.isArray(recent?.sessions)) {
             result.sessions = recent.sessions.slice(0, 8);
@@ -1216,14 +1234,14 @@ export class BotDshDispatch {
             warnings.push("catalog_unavailable");
         return finish();
     }
-    async read(session, request, signal, allowed, internal = false, dispatchOptions = false) {
+    async read(session, request, signal, allowed, internal = false, dispatchOptions = false, onPreflight) {
         const settings = this.settings(session);
         if (!settings.enabled)
             throw new BotError("permission/denied");
         if (request.action === "list_hosts")
             return { hosts: await this.listHosts(session, signal, settings.revision, allowed) };
         if (request.action === "preflight_dispatch")
-            return this.preflight(session, request, signal, settings.revision, allowed);
+            return this.preflight(session, request, signal, settings.revision, allowed, onPreflight);
         if (request.action === "get_timeline_summary") {
             return this.observeSessionTimeline(session, request.hostId, request.sessionId, signal, allowed);
         }

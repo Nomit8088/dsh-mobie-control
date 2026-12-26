@@ -8,7 +8,7 @@ import type { BotSandboxFs } from "../capabilities/sandbox-fs.ts";
 import type { BotAppConnections } from "../app-connections.ts";
 import { type ReplyIssue } from "../reply-action-read.ts";
 import type { PrivateGitlab } from "../private-gitlab.ts";
-import type { BotDshDispatch } from "../dsh-dispatch.ts";
+import type { BotDshDispatch, DshPreflightEvent } from "../dsh-dispatch.ts";
 import type { BotPlatformSync } from "../platform-sync.ts";
 import type { BotGoogleConnections } from "../google-connections.ts";
 import type { BotMailConnections } from "../mail-connections.ts";
@@ -77,6 +77,7 @@ export interface MastraEngineOptions {
     }) => void;
     /** Internal usage observation callback including provider cache token breakdowns (never alters `/bot/v1` wire `BotTurnUsage`). */
     readonly onTurnUsage?: (event: BotTurnUsageObservation) => void;
+    readonly onTurnDiagnostics?: (event: BotTurnDiagnostics) => void;
 }
 export interface BotTurnUsageDetails extends BotTurnUsage {
     readonly cachedInputTokens?: number;
@@ -100,7 +101,41 @@ export interface BotTurnUsageObservation {
  */
 export declare function normalizeDetailedUsage(raw: unknown): BotTurnUsageDetails | undefined;
 export declare function normalizeUsage(raw: unknown): BotTurnUsage | undefined;
-export declare function resolveModelContextWindow(modelId: string, modelWindows: Readonly<Record<string, number>> | undefined, fallbackTokens: number): number;
+export interface BotTurnDiagnostics {
+    readonly routing: Readonly<{
+        routingMode: "static" | "dynamic";
+        coldSmalltalkZeroTools: boolean;
+        stickyDomains: readonly string[];
+        authorizedToolCount: number;
+        mountedToolCount: number;
+        dispatchContextTerminal: boolean;
+        extraDshReadsOnTerminal: number;
+    }>;
+    readonly preflight: readonly DshPreflightEvent[];
+    readonly budget?: Readonly<{
+        windowSource: "modelWindows" | "suffix" | "hotWindowTokens";
+        windowTokens: number;
+        fixedTokens: number;
+        pinnedTokens: number;
+        recalledCount: number;
+        keptHistoryCount: number;
+        prunedHistoryCount: number;
+        outputReserve: number;
+        toolResultReserve: number;
+        overflowReason: "none" | "model_window" | "daily_quota";
+    }>;
+}
+declare function modelWindow(modelId: string, modelWindows: Readonly<Record<string, number>> | undefined, fallbackTokens: number): {
+    readonly windowSource: "modelWindows";
+    readonly windowTokens: number;
+} | {
+    readonly windowSource: "suffix";
+    readonly windowTokens: number;
+} | {
+    readonly windowSource: "hotWindowTokens";
+    readonly windowTokens: number;
+};
+export declare function resolveModelContextWindow(...args: Parameters<typeof modelWindow>): number;
 /**
  * Mastra 1.86.0 implementation of `BotEngine` (Apache-2.0 non-EE subpaths only).
  *
@@ -275,3 +310,4 @@ export declare class MastraEngine implements BotEngine {
     deletePersonalBot(definition: PersonalBotDefinition): Promise<void>;
     purgeUserData(botId: string, accountId: string, strict?: boolean): Promise<void>;
 }
+export {};

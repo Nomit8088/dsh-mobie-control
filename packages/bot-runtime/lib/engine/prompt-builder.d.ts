@@ -1,4 +1,5 @@
-import type { BotMemoryItem, BotPersonaPreset } from "@dsh-mobile/protocol";
+import { type BotMemoryItem, type BotPersonaPreset } from "@dsh-mobile/protocol";
+import type { ProcessLLMRequestArgs } from "@mastra/core/processors";
 import type { BotConnectorStatusItem } from "../connector-status.ts";
 import type { GroupExecutionContext } from "./types.ts";
 export interface PromptSkillCatalogEntry {
@@ -66,3 +67,11 @@ export declare function formatGroupPromptContext(group: GroupExecutionContext): 
  *   recalled memories (sorted by memoryId) -> L3 thread summary -> dynamic DSH dispatch context -> date-level UTC clock
  */
 export declare function buildAgentSystemPrompt(input: AgentPromptInput): string;
+/** Interactive requests keep the UTC day in system and attach changing facts only at model dispatch. */
+export declare function buildAgentPromptParts(input: AgentPromptInput): {
+    systemPrompt: string;
+    turnContext: string;
+};
+type Prompt = ProcessLLMRequestArgs["prompt"];
+export declare function injectTurnContext(prompt: Prompt, turnContext: string): Prompt;
+export {};

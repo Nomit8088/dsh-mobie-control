@@ -311,6 +311,7 @@ test("CET-021 P1: stablePrefix puts strictly static prefix before dynamic tail w
   t.after(() => ledger.close());
   let nowMs = Date.UTC(2026, 11, 26, 2, 0, 0);
   const seenPrompts = [];
+  const seenUsers = [];
   let plan = [];
   const model = {
     specificationVersion: "v2",
@@ -321,6 +322,7 @@ test("CET-021 P1: stablePrefix puts strictly static prefix before dynamic tail w
     async doStream({ prompt }) {
       const sys = prompt.filter(m => m.role === "system").map(m => m.content).join("\n");
       seenPrompts.push(sys);
+      seenUsers.push(JSON.stringify(prompt.findLast(m => m.role === "user").content));
       const next = plan.shift();
       if (next) nowMs += 75_000; // advance >60s between steps inside one turn
       const chunks = next
@@ -398,15 +400,13 @@ test("CET-021 P1: stablePrefix puts strictly static prefix before dynamic tail w
     dispatchContextSummary: "Recent dispatch: result=succeeded updatedAt=2026-12-26T02:04:00.000Z",
   })) {}
   assert.equal(seenPrompts.length, 3);
-  const stableEnd = seenPrompts[0].indexOf("\n\n[Turn Recalled Memory");
-  assert.ok(stableEnd > 200);
-  assert.equal(
-    Buffer.compare(Buffer.from(seenPrompts[0].slice(0, stableEnd), "utf8"), Buffer.from(seenPrompts[2].slice(0, stableEnd), "utf8")),
-    0,
-  );
-  assert.match(seenPrompts[0], /alpha 项目使用 Node 24/);
-  assert.match(seenPrompts[2], /beta 项目使用 SQLite/);
-  assert.match(seenPrompts[2], /result=succeeded/);
+  assert.ok(seenPrompts[0].length > 200);
+  assert.deepEqual(Buffer.from(seenPrompts[0]), Buffer.from(seenPrompts[2]));
+  assert.doesNotMatch(seenPrompts[0], /Turn Recalled Memory|Dynamic DSH Dispatch Context/);
+  assert.equal(seenUsers[0], seenUsers[1]);
+  assert.match(seenUsers[0], /alpha 项目使用 Node 24/);
+  assert.match(seenUsers[2], /beta 项目使用 SQLite/);
+  assert.match(seenUsers[2], /result=succeeded/);
 });
 
 test("CET-021 P1: action-tools fixes git word boundary (GitHub/GitLab+Mac never mounts bot_computer_exec) and computerHints decrement lifecycle", t => {

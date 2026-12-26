@@ -24,8 +24,8 @@ export function selectWriteServer(servers: readonly UserMcpServerSummary[], text
 
 /** A server match only narrows the source. Apply the same local contract on
  * initial load, static fallback and reload, always using the original request. */
-export function projectMcp(loaded: LoadedUserMcpTools, text: string, ids: readonly string[], discovery: boolean) {
-  const read = mcpReadRequest(text);
+export function projectMcp(loaded: LoadedUserMcpTools, text: string, ids: readonly string[], discovery: boolean, stickyRead = false) {
+  const read = stickyRead || mcpReadRequest(text);
   const tools: BotToolMap = {};
   const sources = new Set<string>();
   for (const [name, tool] of Object.entries(loaded.tools)) {
@@ -42,13 +42,13 @@ export function projectMcp(loaded: LoadedUserMcpTools, text: string, ids: readon
 
 export function readSources(servers: readonly UserMcpServerSummary[], text: string) {
   text = instructionOf(text);
-  if (!mcpReadRequest(text)) return { candidates: [] };
   const matches = servers.filter(s => [s.name, s.serverId].some(key =>
     key.length >= 2 && new RegExp(`(?<![a-z0-9_-])${key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![a-z0-9_-])`, "iu").test(text)));
+  if (!mcpReadRequest(text)) return { candidates: [], named: matches.length > 0 };
   // Resolve explicit targets before filtering. A denied target cannot fall
   // through to another server, even if the model names it during discovery.
   const candidates = (matches.length ? matches : servers).filter(s => s.readable !== false);
-  return { candidates, selected: matches.length === 1 ? candidates[0] : undefined };
+  return { candidates, named: matches.length > 0, selected: matches.length === 1 ? candidates[0] : undefined };
 }
 
 type Dependencies = { google?: Pick<NonNullable<BotSendTurnInput["google"]>, "services">;

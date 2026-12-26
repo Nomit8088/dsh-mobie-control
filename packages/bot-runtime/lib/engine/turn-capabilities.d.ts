@@ -6,7 +6,7 @@ export declare function mcpReadRequest(text: string): boolean;
 export declare function selectWriteServer(servers: readonly UserMcpServerSummary[], text: string): UserMcpServerSummary | undefined;
 /** A server match only narrows the source. Apply the same local contract on
  * initial load, static fallback and reload, always using the original request. */
-export declare function projectMcp(loaded: LoadedUserMcpTools, text: string, ids: readonly string[], discovery: boolean): {
+export declare function projectMcp(loaded: LoadedUserMcpTools, text: string, ids: readonly string[], discovery: boolean, stickyRead?: boolean): {
     tools: BotToolMap;
     serverIds: string[];
     actions?: Readonly<Record<string, {
@@ -19,9 +19,11 @@ export declare function projectMcp(loaded: LoadedUserMcpTools, text: string, ids
 };
 export declare function readSources(servers: readonly UserMcpServerSummary[], text: string): {
     candidates: never[];
+    named: boolean;
     selected?: undefined;
 } | {
     candidates: UserMcpServerSummary[];
+    named: boolean;
     selected: UserMcpServerSummary | undefined;
 };
 type Dependencies = {
