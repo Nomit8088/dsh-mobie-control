@@ -96,15 +96,15 @@ export interface BotHomeBlockInput {
   readonly ungroupedCount: number;
 }
 
-/** Pin stage on top, then 群聊, then the Bot sections (「我的 Bot」, or folders plus 未分组). */
+/** Pins, then 群聊, then the personal and authorized directories or local folders plus 未分组. */
 export function botHomeBlocks(input: BotHomeBlockInput): BotHomeBlock[] {
   const blocks: BotHomeBlock[] = [];
   if (!input.searching && input.pinnedCount > 0) blocks.push({ kind: "pinned" });
   if (input.groupRowCount > 0 || input.groupError) blocks.push({ kind: "groups" });
   blocks.push({ kind: "botStatus" });
-  if (input.botCount === 0) return blocks;
-  if (input.searching) blocks.push({ kind: "search" });
-  else if (input.folderMode) {
+  if (input.searching) {
+    if (input.botCount > 0) blocks.push({ kind: "search" });
+  } else if (input.folderMode) {
     for (let index = 0; index < input.folderCount; index++) blocks.push({ kind: "folder", index });
     if (input.ungroupedCount > 0) blocks.push({ kind: "ungrouped" });
   } else if (input.ungroupedCount > 0) blocks.push({ kind: "bots" });

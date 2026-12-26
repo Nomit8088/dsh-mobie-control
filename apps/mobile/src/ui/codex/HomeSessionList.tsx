@@ -1,9 +1,9 @@
-import type { ReactNode } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { useState, type ReactNode } from "react";
+import { Pressable, StyleSheet, Text, useWindowDimensions, View } from "react-native";
 import type { OfflinePlatformWorkspace } from "../../store/platform-recent.ts";
 import { CardIconTile } from "./FileTypeBadge.tsx";
 import type { WorkspaceGroupKind } from "./home-workspace-tree.ts";
-import { AlertCircleIcon, ArchiveIcon, ChatBubbleIcon, ChevronDownIcon, ChevronRightIcon, DotIcon, PinIcon, SparkIcon } from "./icons.tsx";
+import { AlertCircleIcon, ArchiveIcon, ChatBubbleIcon, ChevronDownIcon, ChevronRightIcon, DotIcon, FolderIcon, PinIcon, TerminalPromptIcon } from "./icons.tsx";
 import { PulseView, RotatingChevron } from "./Motion.tsx";
 import { text } from "./Primitives.tsx";
 import { CodexSheet, SheetRow } from "./Sheet.tsx";
@@ -19,16 +19,21 @@ export function HomeWorkspacePicker({ title, detail, onPress, disabled = false }
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
+  const { width, fontScale } = useWindowDimensions();
+  const [rowWidth, setRowWidth] = useState(width);
+  const showCount = Math.min(width, rowWidth) >= Math.max(360, fonts.body * fontScale * 20);
   return <Pressable accessibilityRole="button" accessibilityLabel={`选择工作区，${title}，${detail}`}
+    onLayout={event => setRowWidth(event.nativeEvent.layout.width)}
     accessibilityState={{ disabled }} disabled={disabled} onPress={onPress}
     style={({ pressed }) => [styles.workspacePicker, {
-      backgroundColor: pressed ? colors.bgPill : colors.bgRow,
+      backgroundColor: pressed ? colors.v2Soft : colors.bg,
+      borderBottomColor: colors.border,
       opacity: disabled ? 0.5 : 1,
     }]}>
-    <WorkspaceIcon color={colors.textSecondary} />
-    <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600", flexShrink: 1 })}>{title}</Text>
-    <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.textTertiary, flexShrink: 0 })}>{detail}</Text>
-    <ChevronDownIcon size={12} color={colors.textSecondary} />
+    <FolderIcon size={19} color={colors.textSecondary} />
+    <Text numberOfLines={1} ellipsizeMode="middle" style={text(fonts.body, { color: colors.text, weight: "600", flex: 1, minWidth: 0 })}>{title}</Text>
+    {showCount && <Text numberOfLines={1} style={text(fonts.small, { color: colors.textSecondary, maxWidth: "42%" })}>{detail}</Text>}
+    <ChevronDownIcon size={15} color={colors.textSecondary} />
   </Pressable>;
 }
 
@@ -41,10 +46,15 @@ export function HomeWorkspaceSheet({ workspaces, workspaceId, visible, bottomIns
   onSelect: (id: string | null) => void;
   countLabel: (workspace: OfflinePlatformWorkspace) => string;
 }) {
+  const total = `${workspaces?.length ?? 0} 个工作区`;
   return <CodexSheet visible={visible} title="工作区" bottomInset={bottomInset} onClose={onClose}>
-    <SheetRow title="全部工作区" selected={workspaceId === null} onPress={() => onSelect(null)} />
-    {workspaces?.map(row => <SheetRow key={row.workspaceId} title={row.title || row.workspaceId}
-      note={countLabel(row)} selected={row.workspaceId === workspaceId} onPress={() => onSelect(row.workspaceId)} />)}
+    <SheetRow title="全部工作区" note={total} accessibilityLabel={`全部工作区，${total}`} selected={workspaceId === null} onPress={() => onSelect(null)} />
+    {workspaces?.map(row => {
+      const title = row.title.trim() || row.workspaceId;
+      const note = countLabel(row);
+      return <SheetRow key={row.workspaceId} title={title} note={note} accessibilityLabel={`${title}，${note}`}
+        selected={row.workspaceId === workspaceId} onPress={() => onSelect(row.workspaceId)} />;
+    })}
   </CodexSheet>;
 }
 
@@ -53,49 +63,25 @@ export function HomeSessionHeading({ title, count, trailing }: { title: string; 
   const fonts = useCodexFonts();
   return <View style={styles.heading}>
     <View accessible accessibilityRole="header" accessibilityLabel={count === undefined ? title : `${title}，${count} 个`} style={styles.headingTitle}>
-      <Text style={text(fonts.title, { color: colors.text, weight: "700" })}>{title}</Text>
-      {count !== undefined && <Text style={text(fonts.small, { color: colors.textTertiary, weight: "600" })}>{count}</Text>}
+      <Text style={text(fonts.header, { color: colors.text, weight: "700" })}>{title}</Text>
+      {count !== undefined && <Text style={text(fonts.small, { color: colors.textTertiary })}>{count}</Text>}
     </View>
     {trailing}
   </View>;
 }
 
-function SessionLeadingIcon({ stateKind }: { stateKind: SessionRowStateKind }) {
+function SessionLeadingIcon({ stateKind, size }: { stateKind: SessionRowStateKind; size: number }) {
   const colors = useCodexColors();
-  switch (stateKind) {
-    case "pending":
-      return (
-        <CardIconTile size={38} tone="neutral">
-          <AlertCircleIcon size={16} color={colors.warn} />
-        </CardIconTile>
-      );
-    case "running":
-      return (
-        <CardIconTile size={38} tone="neutral">
-          <PulseView active minOpacity={0.45} duration={900}>
-            <SparkIcon size={15} color={colors.online} />
-          </PulseView>
-        </CardIconTile>
-      );
-    case "pinned":
-      return (
-        <CardIconTile size={38} tone="accent">
-          <PinIcon size={15} color={colors.text} />
-        </CardIconTile>
-      );
-    case "archived":
-      return (
-        <CardIconTile size={38} tone="neutral">
-          <ArchiveIcon size={15} color={colors.textTertiary} />
-        </CardIconTile>
-      );
-    default:
-      return (
-        <CardIconTile size={38} tone="neutral">
-          <ChatBubbleIcon size={15} color={colors.textSecondary} />
-        </CardIconTile>
-      );
-  }
+  const [Icon, backgroundColor, color] = ({
+    pending: [AlertCircleIcon, colors.v2Sand, colors.v2Amber],
+    running: [TerminalPromptIcon, colors.v2Mint, colors.v2Green],
+    pinned: [PinIcon, colors.v2Tint, colors.replyActionInk],
+    archived: [ArchiveIcon, colors.v2Soft, colors.textTertiary],
+    idle: [ChatBubbleIcon, colors.v2Soft, colors.textSecondary],
+  } as const)[stateKind];
+  return <CardIconTile size={size} style={{ backgroundColor, borderWidth: 0, borderRadius: size < 37 ? 10 : 13 }}>
+    <Icon size={size < 37 ? 16 : 18} color={color} />
+  </CardIconTile>;
 }
 
 export function HomeWorkspaceGroupHeader({
@@ -134,7 +120,7 @@ export function HomeWorkspaceGroupHeader({
     expandable ? (expanded ? "已展开" : "已收起") : null,
   ].filter(Boolean).join("，");
   return (
-    <View style={styles.groupHeaderRow}>
+    <View style={[styles.groupHeaderRow, { backgroundColor: colors.v2Soft }]}>
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={accessLabel}
@@ -143,7 +129,7 @@ export function HomeWorkspaceGroupHeader({
         onPress={expandable ? onToggle : onFocus}
         style={({ pressed }) => [
           styles.groupHeaderToggle,
-          { backgroundColor: pressed ? colors.bgRow : "transparent", opacity: disabled ? 0.5 : 1 },
+          { backgroundColor: pressed ? colors.bgPill : "transparent", opacity: disabled ? 0.5 : 1 },
         ]}
       >
         <View style={styles.groupChevronSlot}>
@@ -157,15 +143,15 @@ export function HomeWorkspaceGroupHeader({
           {kind === "pinned" ? (
             <PinIcon size={14} color={colors.textSecondary} />
           ) : kind === "workspace" ? (
-            <WorkspaceIcon color={colors.textSecondary} />
+            <FolderIcon size={17} color={colors.textSecondary} />
           ) : (
             <ChatBubbleIcon size={14} color={colors.textSecondary} />
           )}
         </View>
-        <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600", flexShrink: 1 })}>
+        <Text numberOfLines={1} ellipsizeMode="middle" style={text(fonts.body, { color: colors.textSecondary, weight: "600", flexShrink: 1 })}>
           {title}
         </Text>
-        <Text style={text(fonts.tiny, { color: colors.textTertiary, weight: "600" })}>
+        <Text style={text(fonts.small, { color: colors.textTertiary })}>
           {count}
         </Text>
         {pendingCount > 0 && (
@@ -202,11 +188,10 @@ export function HomeWorkspaceGroupHeader({
   );
 }
 
-export function HomeSessionRow({ title, context, timeLabel, dotColor, stateKind, muted, disabled = false, manageDisabled = disabled, treeLine, onPress, onManage, grip, children }: {
+export function HomeSessionRow({ title, context, timeLabel, stateKind, muted, disabled = false, manageDisabled = false, treeLine, onPress, onManage, grip, reserveGrip, children }: {
   title: string;
   context?: string;
   timeLabel?: string | undefined;
-  dotColor?: string | undefined;
   stateKind?: SessionRowStateKind;
   muted?: boolean;
   disabled?: boolean;
@@ -215,12 +200,17 @@ export function HomeSessionRow({ title, context, timeLabel, dotColor, stateKind,
   onPress: () => void;
   onManage?: (() => void) | undefined;
   grip?: ReactNode;
+  reserveGrip?: boolean;
   children?: ReactNode;
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
+  const narrow = useWindowDimensions().width <= 355;
   const resolvedKind: SessionRowStateKind = stateKind ?? (muted ? "archived" : "idle");
-  const showDot = dotColor !== undefined && resolvedKind !== "pending" && resolvedKind !== "running";
+  const iconSize = treeLine ? 30 : narrow ? 31 : 37;
+  const gap = narrow ? 9 : metrics.space.md;
+  const manage = manageDisabled ? undefined : onManage;
+  const inactive = disabled && !manage;
   return <View style={[styles.rowOuter, treeLine ? styles.rowOuterTree : null]}>
     {treeLine && (
       <>
@@ -245,32 +235,33 @@ export function HomeSessionRow({ title, context, timeLabel, dotColor, stateKind,
     )}
     <View style={styles.card}>
       <Pressable accessibilityRole="button" accessibilityLabel={[title, context, timeLabel].filter(Boolean).join("，")}
-        accessibilityState={{ disabled }} disabled={disabled} onPress={onPress} onLongPress={onManage}
+        accessibilityHint={manage ? (disabled ? "无法打开历史，长按管理会话" : "点按打开会话，长按管理会话") : undefined}
+        accessibilityActions={manage ? [{ name: "longpress", label: "管理会话" }] : undefined}
+        onAccessibilityAction={event => { if (event.nativeEvent.actionName === "longpress") manage?.(); }}
+        accessibilityState={{ disabled: inactive }} disabled={inactive}
+        onPress={disabled ? undefined : onPress} onLongPress={manage} delayLongPress={475}
         style={({ pressed }) => [styles.rowTarget, {
-          paddingLeft: metrics.space.md,
-          paddingRight: grip || onManage ? 0 : metrics.space.md,
-          backgroundColor: pressed ? colors.bgRow : "transparent",
+          gap, minHeight: narrow ? 66 : 71,
+          paddingRight: grip ? 3 : reserveGrip ? 47 : metrics.space.lg,
+          backgroundColor: pressed ? colors.v2Soft : "transparent",
         }]}>
-        <SessionLeadingIcon stateKind={resolvedKind} />
+        <SessionLeadingIcon stateKind={resolvedKind} size={iconSize} />
         <View style={styles.rowContent}>
           <View style={styles.rowTitle}>
-            {showDot && <DotIcon size={6} color={dotColor} />}
-            <Text numberOfLines={1} ellipsizeMode="tail" style={text(fonts.body, {
-              flex: 1,
+            <Text numberOfLines={1} ellipsizeMode="tail" style={text(narrow ? fonts.body : fonts.title, {
+              flexGrow: 1, flexBasis: "50%",
               color: muted ? colors.textSecondary : colors.text,
               weight: "600",
-              lineHeight: Math.round(fonts.body * 1.35),
             })}>{title}</Text>
-            {timeLabel && <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.textTertiary, flexShrink: 0 })}>{timeLabel}</Text>}
+            {timeLabel && <Text numberOfLines={1} style={text(narrow ? fonts.micro : fonts.tiny, { color: colors.textTertiary, fontVariant: ["tabular-nums"] })}>{timeLabel}</Text>}
           </View>
           {hasMeta(children) && <View style={styles.rowMeta}>{children}</View>}
         </View>
       </Pressable>
       {grip}
-      {onManage && <Pressable accessibilityRole="button" accessibilityLabel={`管理会话 ${title}`} accessibilityState={{ disabled: manageDisabled }}
-        disabled={manageDisabled} onPress={onManage} style={({ pressed }) => [styles.rowMenu, { backgroundColor: pressed ? colors.bgRow : "transparent" }]}>
-        <DotIcon size={3} color={colors.textTertiary} /><DotIcon size={3} color={colors.textTertiary} /><DotIcon size={3} color={colors.textTertiary} />
-      </Pressable>}
+      {!treeLine?.isLast && <View pointerEvents="none" style={[styles.separator, {
+        left: metrics.space.lg + iconSize + gap, backgroundColor: colors.border,
+      }]} />}
     </View>
   </View>;
 }
@@ -284,48 +275,31 @@ function hasMeta(children: ReactNode): boolean {
 export function HomePinnedBadge() {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
-  return <View style={[styles.pinned, { backgroundColor: colors.bgPill }]}>
-    <PinIcon size={12} color={colors.textSecondary} />
-    <Text style={text(fonts.micro, { color: colors.textSecondary, weight: "600" })}>置顶</Text>
-  </View>;
-}
-
-export function WorkspaceIcon({ color }: { color: string }) {
-  return <View style={styles.workspaceIcon}>
-    <View style={[styles.workspaceIconTab, { borderColor: color }]} />
-    <View style={[styles.workspaceIconBody, { borderColor: color }]} />
-  </View>;
+  return <Text style={text(fonts.small, { color: colors.replyActionInk })}>置顶</Text>;
 }
 
 const styles = StyleSheet.create({
-  workspacePicker: { alignSelf: "flex-start", maxWidth: "92%", flexDirection: "row", alignItems: "center", gap: metrics.space.sm,
-    marginHorizontal: metrics.space.lg, marginTop: metrics.space.sm, marginBottom: metrics.space.xs, minHeight: 40,
-    paddingHorizontal: metrics.space.md + 2, borderRadius: 20 },
-  workspaceIcon: { width: 18, height: 16 },
-  workspaceIconTab: { position: "absolute", left: 1, top: 1, width: 8, height: 5, borderWidth: 1.5,
-    borderBottomWidth: 0, borderTopLeftRadius: 2, borderTopRightRadius: 2 },
-  workspaceIconBody: { position: "absolute", left: 1, right: 1, top: 5, bottom: 0, borderWidth: 1.5, borderRadius: 2 },
-  heading: { minHeight: 44, marginTop: metrics.space.md, marginBottom: 2, paddingLeft: metrics.space.lg, paddingRight: metrics.space.md,
+  workspacePicker: { alignSelf: "stretch", flexDirection: "row", alignItems: "center", gap: 10, minHeight: 50,
+    paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.sm, borderBottomWidth: StyleSheet.hairlineWidth },
+  heading: { minHeight: 59, marginTop: 5, paddingHorizontal: metrics.space.xl,
     flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: metrics.space.xs },
   headingTitle: { flexDirection: "row", alignItems: "baseline", gap: 6 },
-  groupHeaderRow: { flexDirection: "row", alignItems: "center", marginTop: metrics.space.xs + 2, paddingLeft: metrics.space.lg, paddingRight: metrics.space.md },
-  groupHeaderToggle: { flex: 1, minWidth: 0, minHeight: 44, flexDirection: "row", alignItems: "center", gap: metrics.space.sm,
+  groupHeaderRow: { flexDirection: "row", alignItems: "center", paddingLeft: metrics.space.lg, paddingRight: 6 },
+  groupHeaderToggle: { flex: 1, minWidth: 0, minHeight: 47, flexDirection: "row", alignItems: "center", gap: metrics.space.sm,
     paddingHorizontal: metrics.space.xs, borderRadius: 10 },
   groupChevronSlot: { width: 14, alignItems: "center", justifyContent: "center" },
   groupIconSlot: { width: 18, alignItems: "center", justifyContent: "center" },
   groupLivePill: { flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 6, paddingVertical: 2, borderRadius: 8 },
   groupFocusBtn: { width: 44, height: 44, alignItems: "center", justifyContent: "center", borderRadius: 12 },
-  // Borderless rows with a rounded press highlight, matching the Bots home list.
-  rowOuter: { paddingHorizontal: metrics.space.xs, paddingVertical: 1 },
-  rowOuterTree: { position: "relative", paddingLeft: metrics.space.lg + 16, paddingRight: metrics.space.xs, paddingVertical: 1 },
-  treeRailVertical: { position: "absolute", left: metrics.space.lg + 11, top: 0, width: 1.5 },
-  treeRailElbow: { position: "absolute", left: metrics.space.lg + 11, top: "50%", marginTop: -0.75, width: 9, height: 1.5 },
+  rowOuter: { paddingHorizontal: metrics.space.xs },
+  rowOuterTree: { paddingLeft: metrics.space.xl },
+  treeRailVertical: { position: "absolute", left: metrics.space.xl + 6, top: 0, width: 1.5 },
+  treeRailElbow: { position: "absolute", left: metrics.space.xl + 6, top: "50%", marginTop: -0.75, width: 7, height: 1.5 },
   card: { width: "100%", flexDirection: "row", alignItems: "center", borderRadius: metrics.radius.card, overflow: "hidden" },
-  rowTarget: { flex: 1, minWidth: 0, minHeight: 60, flexDirection: "row", alignItems: "center", gap: metrics.space.md,
-    paddingVertical: metrics.space.sm + 2, borderRadius: metrics.radius.card, overflow: "hidden" },
-  rowContent: { flex: 1, minWidth: 0, gap: 4 },
-  rowTitle: { flexDirection: "row", alignItems: "center", gap: metrics.space.sm, minWidth: 0 },
-  rowMeta: { minWidth: 0, flexDirection: "row", flexWrap: "nowrap", alignItems: "center", gap: 6, overflow: "hidden" },
-  pinned: { flexDirection: "row", alignItems: "center", gap: 3, paddingHorizontal: 6, paddingVertical: 2, borderRadius: 8 },
-  rowMenu: { width: 40, minHeight: 44, marginRight: 2, borderRadius: 20, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 3 },
+  rowTarget: { flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", paddingLeft: metrics.space.lg,
+    paddingVertical: 10, borderRadius: metrics.radius.card, overflow: "hidden" },
+  rowContent: { flex: 1, minWidth: 0, gap: 3 },
+  rowTitle: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: metrics.space.sm, minWidth: 0 },
+  rowMeta: { minWidth: 0, flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 },
+  separator: { position: "absolute", right: metrics.space.lg, bottom: 0, height: StyleSheet.hairlineWidth },
 });

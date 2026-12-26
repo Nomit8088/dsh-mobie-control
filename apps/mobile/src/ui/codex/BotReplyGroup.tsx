@@ -68,7 +68,7 @@ export function BotReplyGroup({ scope, spaceKey, messageId, content, time, trunc
       <View style={{ gap: 5 }}>
         {head && (!first || first.layout === "wide") && <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <View importantForAccessibility="no-hide-descendants">{renderAvatar(29)}</View>
-          <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600", flexShrink: 1 })}>{name}</Text>
+          <Text style={text(fonts.small + 1, { color: colors.text, weight: "600", flexShrink: 1 })}>{name}</Text>
         </View>}
         {head && steps}
         {head && streaming && !first && <Text style={text(fonts.small, { color: colors.textSecondary })}>正在组织回答…</Text>}

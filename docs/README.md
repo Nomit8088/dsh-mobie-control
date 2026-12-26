@@ -7,7 +7,7 @@
 | 模块 | 使用与维护 | 变更记录 |
 | --- | --- | --- |
 | DSH 插件 | [插件](bridge/README.md) · [开发](bridge/development.md) | [CHANGELOG](../packages/dsh-mobile-bridge/CHANGELOG.md) |
-| Android App | [App](app/README.md) · [使用](app/usage.md) · [开发构建](app/development.md) · [手机控制](app/device-control.md) · [视觉规范](app/ui-style.md) | [CHANGELOG](../apps/mobile/CHANGELOG.md) |
+| Android App | [App](app/README.md) · [使用](app/usage.md) · [开发构建](app/development.md) · [手机控制](app/device-control.md) · [视觉规范](app/ui-style.md) · [界面回归](app/ui-regression.md) | [CHANGELOG](../apps/mobile/CHANGELOG.md) |
 | Gateway | [网关](gateway/README.md) · [运维](gateway/operations.md) · [部署](../deploy/README.md) | [CHANGELOG](../packages/gateway/CHANGELOG.md) |
 
 ## 共享规范

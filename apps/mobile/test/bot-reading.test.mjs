@@ -174,6 +174,7 @@ test('回底按钮热区、图标和读屏文案独立于审批', () => {
   const { exports } = fixture();
   for (const hasNewBody of [false, true]) {
     const button = exports.BotLatestButton({ hasNewBody, onPress() {} });
+    assert.equal(button.props.style?.position, undefined, 'the centered reading controls own placement, away from right-hand timestamps');
     const press = button.props.children.props;
     assert.equal(press.accessibilityLabel, hasNewBody ? '有新内容，回到最新' : '回到最新');
     assert.equal(press.style.width, 48);

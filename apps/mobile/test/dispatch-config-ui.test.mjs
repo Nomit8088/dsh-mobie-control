@@ -83,6 +83,7 @@ function loadComponent(relPath, extraModules = {}) {
       FileIcon: props => React.createElement("Icon", { name: "file", ...props }),
       FolderIcon: props => React.createElement("Icon", { name: "folder", ...props }),
       LaptopIcon: props => React.createElement("Icon", { name: "laptop", ...props }),
+      RefreshIcon: props => React.createElement("Icon", { name: "refresh", ...props }),
       SparkIcon: props => React.createElement("Icon", { name: "spark", ...props }),
       ThinkIcon: props => React.createElement("Icon", { name: "think", ...props }),
     },
@@ -184,6 +185,8 @@ test("Round 3 Issue 6: mounted DispatchSheet & TaskReceipt drive target reselect
   t.after(() => { globalThis.IS_REACT_ACT_ENVIRONMENT = prevActEnv; });
   const { DispatchSheet } = loadComponent("../src/ui/codex/DispatchSheet.tsx");
   const { TaskReceipt } = loadComponent("../src/ui/codex/TaskReceipt.tsx");
+  // The sheet checks wall time too. Keep it on the same clock as the controller.
+  t.mock.timers.enable({ apis: ["Date"], now: 5_000 });
   const requests = new PrivateRequests(makeMemStore());
   const openedFiles = [];
   const openedWb = [];
@@ -271,7 +274,7 @@ test("Round 3 Issue 6: mounted DispatchSheet & TaskReceipt drive target reselect
   const findBtn = label => tree.root.findAllByType("Button").find(b => b.props.label === label);
   // Mandatory disclosure present & confirm disabled on invalid effort
   assert.ok(tree.root.findAllByType("Hint").some(h => h.props.children === BOT_DISPATCH_DISCLOSURE));
-  assert.equal(findBtn("确认派发").props.disabled, true);
+  assert.equal(tree.root.findByProps({ accessibilityLabel: "确认派发" }).props.disabled, true);
   // Click load more models -> Model 2 appears
   await renderer.act(async () => { findBtn("加载更多模型").props.onPress(); });
   renderSheet();
@@ -309,11 +312,16 @@ test("Round 3 Issue 6: mounted DispatchSheet & TaskReceipt drive target reselect
   };
   renderReceipt();
   const findRBtn = label => rTree.root.findAllByType("Button").find(b => b.props.label === label);
-  await renderer.act(async () => { findRBtn("加载更多调用证据").props.onPress(); });
+  const receiptAction = label => rTree.root.findAllByType("Pressable").find(p =>
+    p.findAllByType("Text").some(x => x.props.children === label));
+  await renderer.act(async () => { receiptAction("查看已核实调用记录（1）").props.onPress(); });
+  await renderer.act(async () => { findRBtn("加载更多记录").props.onPress(); });
   renderReceipt();
-  assert.ok(rTree.root.findAllByType("Text").some(x => String(Array.isArray(x.props.children) ? x.props.children.join("") : x.props.children).includes("已加载 2 条")));
-  await renderer.act(async () => { findRBtn("查看文件 · report.md").props.onPress(); });
-  await renderer.act(async () => { findRBtn("打开工作台").props.onPress(); });
+  assert.ok(receiptAction("收起调用记录（2）"));
+  assert.equal(ctrl.getSnapshot().extraCalls.att_1[0].eventSeq, 4);
+  await renderer.act(async () => { findRBtn("查看 · report.md").props.onPress(); });
+  assert.equal(openedWb.length, 0);
+  await renderer.act(async () => { receiptAction("打开工作台").props.onPress(); });
   assert.equal(openedFiles.length, 1);
   assert.equal(openedFiles[0].seq, 11);
   assert.equal(openedWb.length, 1);
@@ -330,6 +338,7 @@ test("Round 4 Issue 5: selecting page-2 model in mounted DispatchSheet keeps Mod
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   t.after(() => { globalThis.IS_REACT_ACT_ENVIRONMENT = prevActEnv; });
   const { DispatchSheet } = loadComponent("../src/ui/codex/DispatchSheet.tsx");
+  t.mock.timers.enable({ apis: ["Date"], now: 5_000 });
   const requests = new PrivateRequests(makeMemStore());
   const m1 = { provider: "openai", model: "m1", name: "Model 1", efforts: ["low"], defaultEffort: "low", effortSupport: "selectable" };
   const m2 = { provider: "anthropic", model: "m2", name: "Model 2", efforts: ["medium", "high"], defaultEffort: "medium", effortSupport: "selectable" };
@@ -406,11 +415,11 @@ test("Round 4 Issue 5: selecting page-2 model in mounted DispatchSheet keeps Mod
   };
   renderSheet();
   const findBtn = label => tree.root.findAllByType("Button").find(b => b.props.label === label);
-  await renderer.act(async () => { findBtn("加载更多模型").props.onPress(); });
-  renderSheet();
-  const modelPickerBtn = tree.root.findAllByType("Pressable").find(p => String(p.props.accessibilityLabel ?? "").startsWith("执行模型"));
+  const modelPickerBtn = tree.root.findAllByType("Pressable").find(p => String(p.props.accessibilityLabel ?? "").startsWith("模型与思考"));
   assert.ok(modelPickerBtn);
   await renderer.act(async () => { modelPickerBtn.props.onPress(); });
+  renderSheet();
+  await renderer.act(async () => { findBtn("加载更多模型").props.onPress(); });
   renderSheet();
   const m2Pressable = tree.root.findAllByType("Pressable").find(p => {
     const txt = p.findAllByType("Text").map(x => (Array.isArray(x.props.children) ? x.props.children.join("") : String(x.props.children))).join("");

@@ -57,7 +57,7 @@ export type ScreenRoute =
   /** Per-node L1 account memory and Skills library opened from the home drawer. */
   | { name: "bot_account_library"; personalScope: number }
   /** Independent remote Bot conversation (`/bot/v1`, M4). */
-  | { name: "bot_chat"; nodeId: string; botId: string; personalScope?: number }
+  | { name: "bot_chat"; nodeId: string; botId: string; personalScope?: number; initialSettings?: boolean }
   | { name: "bot_group_create"; groupScope: number; shared?: true }
   | { name: "bot_group_join"; groupScope: number }
   | GroupScreen<"bot_group_chat">

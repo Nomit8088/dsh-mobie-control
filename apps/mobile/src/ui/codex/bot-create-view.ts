@@ -2,7 +2,7 @@
  * Rules for the single creation entry: the home "+" and the 「个人 Bot | 群聊」 create screen.
  * Zero React Native imports so `node --test` exercises them directly.
  */
-import { BOT_GROUP_MIN_BOTS } from "@dsh-mobile/protocol";
+import { BOT_GROUP_MIN_BOTS, BOT_PERSONAL_LEGACY_MAX_INSTRUCTIONS } from "@dsh-mobile/protocol";
 import type { BotGroupsSnapshot } from "../../store/bot-group-store.ts";
 import { canCreatePersonalBot, type BotStoreSnapshot } from "../../store/bot-store.ts";
 import { personalBotError } from "./personal-bot-view.ts";
@@ -17,6 +17,7 @@ export interface BotCreateOptions {
   /** The account has a personal Bot surface, even if creation is blocked (quota, permission, error). */
   readonly personalAccess: boolean;
   readonly createIntent: boolean;
+  readonly pendingSettings: "accessory" | "instructions" | null;
   /** Some node offers at least `BOT_GROUP_MIN_BOTS` ready personal Bots. */
   readonly personalGroup: boolean;
   /** Group chat is enabled on some node, even without enough Bots for a personal group. */
@@ -36,6 +37,7 @@ export function botCreateOptions(
     personal: Boolean(personal && (createIntent || canCreatePersonalBot(personal))),
     personalAccess: Boolean(personal && personal.scope !== null && personal.status !== "unsupported"),
     createIntent,
+    pendingSettings: personal?.createIntent?.target ? personal.createIntent.target.retryAccessory ? "accessory" : "instructions" : null,
     personalGroup: scoped && groups.nodes.some(node => node.candidates.length >= BOT_GROUP_MIN_BOTS),
     personalGroupFeature: scoped && groups.nodes.length > 0,
     sharedGroup: scoped && groups.canCreateShared,
@@ -53,6 +55,7 @@ export function showsHomeCreateButton(options: BotCreateOptions): boolean {
 }
 
 export function homeCreateButtonLabel(options: BotCreateOptions): string {
+  if (options.pendingSettings) return options.pendingSettings === "accessory" ? "继续保存装饰" : "继续保存性格提示";
   if (options.createIntent) return "继续创建个人 Bot";
   if (!hasGroupCreateAction(options)) return "创建个人 Bot";
   return options.personal ? "创建 Bot 或群聊" : "新建或加入群聊";
@@ -98,3 +101,15 @@ export function personalGroupBlockedReason(options: BotCreateOptions): string | 
     ? `同一节点上至少需要 ${BOT_GROUP_MIN_BOTS} 个就绪的个人 Bot`
     : "暂无支持群聊的 Bot 节点";
 }
+
+export const instructionSaveError = {
+  stale: "连接或授权已变化，请核对 Bot 状态后重试。",
+  invalid: "请检查性格提示中的特殊字符。",
+  offline: "暂时无法读取设置，请检查网络后重试。",
+  unavailable: "还未核实 Bot 的就绪状态，请稍后重试。",
+  accessory: "装饰未保存到手机。请检查本机存储后重试，也可稍后在「名称与头像」中修改。",
+  unsupported: "当前节点不支持个人设置，可先复制提示。",
+  "too-long": `当前节点最多支持 ${BOT_PERSONAL_LEGACY_MAX_INSTRUCTIONS} 个字符，请缩短提示后重试。`,
+  unknown: "未收到有效保存回执。重试时会先核对已保存的内容。",
+  conflict: "设置已在别处修改。重试会读取最新设置，只更新自定义指令。",
+};

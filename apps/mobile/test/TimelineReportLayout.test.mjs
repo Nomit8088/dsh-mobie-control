@@ -60,3 +60,11 @@ test("report details keep both local dates when an interval crosses midnight", (
   assert.equal(reportRange({ start, end: start + 5 * minute }), "11/2 23:53 – 23:58");
   assert.equal(reportRange({ start, end: start + 15 * minute }), "11/2 23:53 – 11/3 00:08");
 });
+
+test("large type expands short report rows without losing shared time boundaries", () => {
+  const reports = [report("a", 0, 0, 1), report("b", 0, 1, 2), report("group", 1, 0, 2)];
+  const { columns, ticks } = reportLayout({ reports, periodsMs: [15 * minute, 60 * minute] }, 80, 72);
+  assert.deepEqual(ticks.map(t => t.top), [0, 72, 144]);
+  assert.deepEqual(columns[0].blocks.map(b => b.height), [72, 72]);
+  assert.equal(columns[1].blocks[0].height, 144);
+});

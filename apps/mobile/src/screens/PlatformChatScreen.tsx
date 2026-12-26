@@ -4,7 +4,7 @@ import { ChatZoom } from "../ui/codex/ChatZoom.tsx";
 import { useHaptics } from "../ui/codex/Motion.tsx";
 import { CAP_ATTACHMENT, CAP_DEV_PREVIEW, CAP_SESSION_QUEUE, CAP_PLATFORM_SESSION_ACCESS, CAP_SESSION_ATTACHMENT, CAP_SESSION_REFERENCES, CAP_SESSION_TURN_DIFF, CAP_WORKSPACE_GIT_DIFF, CAP_WORKSPACE_TREE, GOAL_MAX_OBJECTIVE_CHARS, utf8, type SessionGoalAction, type DeliverableTarget, type HostCommandSummary, type HostSkillSummary, type ImageMediaType, type ModelSelection, type QuestionItem, type TurnDiffSummary, type WorkspaceTreeEntry } from "@dsh-mobile/protocol";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { Alert, Animated, AppState, Easing, FlatList, Keyboard, Pressable, Share, StyleSheet, Switch, Text, TextInput, View } from "react-native";
+import { Alert, Animated, AppState, Easing, FlatList, Keyboard, Pressable, Share, StyleSheet, Switch, Text, TextInput, View, useWindowDimensions } from "react-native";
 
 import { getNativeModule } from "../../modules/dsh-mobile-native/index.ts";
 import { DEFAULT_ATTACHMENT_LIMITS } from "../attachments/limits.ts";
@@ -119,6 +119,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const { settings, reduceMotion } = useTheme();
   const insets = useScreenInsets();
   const frame = useLayoutFrame();
+  const { fontScale } = useWindowDimensions();
   const keyboardOpen = useKeyboardOpen();
   const [landscapeHeaderCollapsed, setLandscapeHeaderCollapsed] = useState(true);
   const [landscapeProgressCollapsed, setLandscapeProgressCollapsed] = useState(true);
@@ -474,7 +475,8 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const summary = useMemo(() => timeline && timelineSummary(timeline), [timeline]);
   const canReadTeam = state.mode === "exclusive" && state.caps.includes("session/team/get");
   const team = state.team?.sessionId === sessionId ? state.team : null;
-  const todos = timeline ? [] : state.chat?.todos?.filter((item) => item.content.trim().length > 0) ?? [];
+  // The timeline replaces the header summary only. The original plan remains available in session details.
+  const todos = state.chat?.todos?.filter((item) => item.content.trim().length > 0) ?? [];
   const hasPlan = Boolean(currentGoal || todos.length);
   const canLoadGoal = !!state.history && state.caps.includes("session/goal/get");
   const canReadActivities = state.caps.includes("session/activity");
@@ -1380,24 +1382,28 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         backgroundColor: pressed ? colors.bgPill : "transparent" })}>
       {!active && <SessionActionIcon kind={tab === "agents" ? "activity" : "terminal"} />}
       <Text numberOfLines={1} style={text(fonts.small, { weight: "600", color: colors.text, flexShrink: 1 })}>{label}{count === undefined ? "" : ` ${count}${state.activity?.truncated ? "+" : ""}`}</Text>
-      {!!active && <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.mentionInk })}>{active} 运行</Text>}
+      {!!active && <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.v2Green })}>{active} 运行中</Text>}
       <ChevronRightIcon color={colors.textSecondary} />
     </Pressable>
   );
-  const percent = summary ? Math.floor(summary.progress * 100) : 0;
-  const progressCard = (direction: "column" | "row", plan: boolean, activity: boolean, fill = false) => (plan || activity) ? <Card style={{ ...cardGroup, ...(fill ? { flex: 1 } : null), flexDirection: direction }}>
-    {plan && (summary ? <Pressable accessibilityRole="button" accessibilityLabel={`查看时间线，${summary.title}，${percent}%`}
+  const progress = summary?.progress;
+  const percent = progress == null ? null : `${Math.floor(progress * 100)}%`;
+  const needsTimelineRefresh = timelineStale || !!timeline?.error;
+  const summaryLabel = summary && needsTimelineRefresh ? `待刷新 · ${summary.title}` : summary?.title;
+  const progressCard = (direction: "column" | "row", plan: boolean, activity: boolean, fill = false) => (plan || activity) ? <Card style={{ ...cardGroup, borderWidth: 0, backgroundColor: colors.v2Soft, ...(fill ? { flex: 1 } : null), flexDirection: direction }}>
+    {plan && (summary ? <Pressable accessibilityRole="button" accessibilityLabel={["查看时间线", summaryLabel, percent].filter(Boolean).join("，")}
       onPress={() => openPanel("timeline")} style={({ pressed }) => ({ ...(direction === "row" && { flex: 1 }), minWidth: 0, minHeight: 52,
         paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.sm, gap: metrics.space.xs, backgroundColor: pressed ? colors.bgPill : "transparent" })}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
-        <ClockIcon size={16} color={colors.mentionInk} />
-        <Text numberOfLines={1} style={text(fonts.small, { flex: 1, color: timelineStale ? colors.warn : colors.text, weight: "600" })}>{timelineStale ? `待刷新 · ${summary.title}` : summary.title}</Text>
-        <Text style={text(fonts.small, { color: colors.mentionInk, weight: "600" })}>{percent}%</Text>
+        <ClockIcon size={16} color={colors.replyActionInk} />
+        <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>时间线</Text>
+        <Text numberOfLines={2} style={text(fonts.small, { flex: 1, minWidth: 0, color: needsTimelineRefresh ? colors.warn : colors.textSecondary })}>{summaryLabel}</Text>
+        {percent && <Text style={text(fonts.small, { color: colors.replyActionInk, weight: "600" })}>{percent}</Text>}
         <ChevronRightIcon color={colors.textSecondary} />
       </View>
-      <View style={{ height: 5, backgroundColor: colors.border, borderRadius: 3 }}>
-        <View style={{ height: 5, width: `${summary.progress * 100}%`, borderRadius: 3, backgroundColor: colors.mentionInk }} />
-      </View>
+      {progress != null && <View style={{ height: 5, backgroundColor: colors.border, borderRadius: 3 }}>
+        <View style={{ height: 5, width: `${progress * 100}%`, borderRadius: 3, backgroundColor: colors.replyActionInk }} />
+      </View>}
     </Pressable> : <Pressable accessibilityRole="button" onPress={() => openSheet("plan")}
       style={({ pressed }) => ({ ...(direction === "row" && { flex: 1 }), minWidth: 0, minHeight: 44, flexDirection: "row", alignItems: "center",
         gap: metrics.space.sm, paddingHorizontal: metrics.space.md, backgroundColor: pressed ? colors.bgPill : "transparent" })}>
@@ -1425,7 +1431,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const landscapeProgress = landscapePlan || landscapeActivity;
   const progressRecall = [landscapePlan ? (timeline ? "时间线" : planTitle) : "", landscapeActivity ? "会话活动" : ""].filter(Boolean).join(" · ");
   const landscapePanels = frame.landscape && !keyboardOpen && landscapeProgress && !landscapeProgressCollapsed ? <View style={{ marginHorizontal: metrics.space.lg, marginTop: metrics.space.xs, flexDirection: "row", alignItems: "center" }}>
-    {progressCard(landscapePlan && landscapeActivity ? "row" : "column", landscapePlan, landscapeActivity, true)}
+    {progressCard(landscapePlan && landscapeActivity && frame.twoColumns && fonts.small * fontScale <= 18 ? "row" : "column", landscapePlan, landscapeActivity, true)}
     <ComposerIconButton label="收起计划和活动" onPress={() => setLandscapeProgressCollapsed(true)}>
       <View style={{ transform: [{ rotate: "180deg" }] }}><ChevronDownIcon size={14} color={colors.textSecondary} /></View>
     </ComposerIconButton>
@@ -1472,7 +1478,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       sheetBody = <>
         {state.chat?.metrics && <SessionStatistics value={state.chat.metrics} />}
         {button(supportsFollow ? state.following ? "重新同步会话" : "接收会话更新" : "刷新会话历史", refresh)}
-        {(state.caps.includes("file") || canDevPreview || canReadWorkspaceGitDiff || canReadWorkspaceTree || canReadModel || hasMoreActions || canReadTeam || timeline || planInDetails || queueInDetails || activitiesInDetails) && (
+        {(state.caps.includes("file") || canDevPreview || canReadWorkspaceGitDiff || canReadWorkspaceTree || canReadModel || hasMoreActions || canReadTeam || timeline || (canReadTimeline && timelineStale) || planInDetails || queueInDetails || activitiesInDetails) && (
           <Card style={cardGroup}>
             {canDevPreview && (
               <SheetRow
@@ -1505,7 +1511,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
             {canReadTimeline && timelineStale && !timeline && <SheetRow title="时间线" note="读取失败，点按重试" onPress={() => run(async () => {
               await business.refreshTimeline();
             }, "暂时无法读取时间线")} />}
-            {timeline && (!showPlan || frame.landscape) && <SheetRow title="时间线" note={summary?.title ?? ""} onPress={() => openPanel("timeline")}
+            {timeline && (!showPlan || frame.landscape) && <SheetRow title="时间线" note={summaryLabel ?? ""} onPress={() => openPanel("timeline")}
               trailing={<ChevronRightIcon color={colors.textSecondary} />} />}
             {(planInDetails || (!timeline && frame.landscape && showPlan)) && menu(planTitle, "plan", planSummary || undefined)}
             {queueInDetails && menu("发送队列", "queue", queue && queueStripSummary(queue, 0, { online: true, supported: true }))}
@@ -2080,6 +2086,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         setComposing(focused);
         composerTrigger.input.onFocusChange?.(focused);
       }} suggestions={suggestions}
+        compactWhenEmpty={!draft.quotes?.length && !draft.attachments.length && !draft.skill && !permissionHighRisk}
         maxLength={allowAttachments ? null : DRAFT_LIMIT}
         onSend={() => {
           if (!compactDraft) { send(); return; }

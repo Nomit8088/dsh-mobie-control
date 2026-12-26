@@ -210,6 +210,8 @@ import { TopBarBackButton } from "../ui/codex/TopBar.tsx";
 export interface BotChatScreenProps {
   nodeId: string;
   botId: string;
+  initialSettings?: boolean | undefined;
+  onShowChat?: (() => void) | undefined;
   approvalNavigation?: ApprovalNavigation | undefined;
   personalScope?: number;
   onOpenDshReceipt: (receipt: BotDshDispatchReceipt, options?: { interactionKey?: string }) => void;
@@ -336,7 +338,7 @@ function ReplySuggestions({ store, messageId, operationTurn, onInvoke, thread }:
     thread={matches || items.length < BOT_REPLY_ACTION_MAX_ITEMS ? thread : undefined} />;
 }
 
-export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, onOpenDshFile, approvalNavigation }: BotChatScreenProps) {
+export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, onShowChat, onOpenDshReceipt, onOpenDshFile, approvalNavigation }: BotChatScreenProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const { settings, reduceMotion } = useTheme();
@@ -351,7 +353,6 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
     platformAccount,
     platformBusiness,
     platformOverlay,
-    workbenchAvailability,
     settingsStore,
   } = useAppStore(state => state.deps);
   const paint = useMemo(() => PRIVATE_CHAT_V2 && botStore ? replyPaintStore(botStore) : null, [botStore, nodeId, botId]);
@@ -371,16 +372,26 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
     settingsStore,
     session ? { platformOrigin: session.platformOrigin, accountId: session.accountId } : null,
   );
-  const hasWorkbench = useSyncExternalStore(workbenchAvailability?.subscribe ?? noSubscription, workbenchAvailability?.getSnapshot ?? (() => false));
   const currentBotKey = botPrefKey(nodeId, botId);
-  const shownInWorkbench = prefs.workbenchKeys.includes(currentBotKey);
 
+  const liveEntry = snapshot?.bots.find(item => item.nodeId === nodeId && item.bot.botId === botId);
+  const cachedEntry = snapshot?.cachedBots.find(item => item.nodeId === nodeId && item.botId === botId);
   const personal = snapshot?.personal;
   const personalItem = personal?.directory?.bots.find(item => item.nodeId === nodeId && item.botId === botId);
   const lifecycle = personalItem?.state ?? (personalScope === undefined ? undefined : "unverified");
   const canConnect = lifecycle === undefined || lifecycle === "ready";
+  const ownerScope = personal?.scope ?? null;
+  const canManagePersonal = Boolean(personalItem) && ownerScope !== null &&
+    (lifecycle === "ready" || lifecycle === "failed" || lifecycle === "disabled");
+  const revoked = active?.connectionState === "revoked";
+  const canOpenSettings = !revoked && (personalItem ? canManagePersonal : canConnect && !!(liveEntry || cachedEntry || active));
+  const connectChat = canConnect && (!initialSettings || canOpenSettings);
 
-  const [detailsOpen, setDetailsOpen] = useState(false);
+  // A notification can replace a settings-only route with the same Bot without remounting the screen.
+  const [chatSettingsOpen, setChatSettingsOpen] = useState(false);
+  const detailsOpen = canOpenSettings && (initialSettings === true || chatSettingsOpen);
+  const fromHome = useRef(initialSettings);
+  useLayoutEffect(() => { fromHome.current = initialSettings; }, [initialSettings]);
   const [quickOpen, setQuickOpen] = useState(false);
   const [startInMemory, setStartInMemory] = useState(false);
   const [chatConnector, setChatConnector] = useState<BotConnectorRoute | null>(null);
@@ -486,12 +497,12 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
   }, []);
 
   useEffect(() => {
-    if (!botStore || !canConnect) return;
+    if (!botStore || !connectChat) return;
     void botStore.openBot(nodeId, botId);
     return () => {
       botStore.closeBot();
     };
-  }, [botStore, nodeId, botId, canConnect]);
+  }, [botStore, nodeId, botId, connectChat]);
 
   useEffect(() => {
     if (!canConnect) void botStore?.refreshPersonalDirectory();
@@ -561,7 +572,6 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
 
   const isConnected = active?.connectionState === "connected";
   const offlineReadOnly = active?.offlineReadOnly === true;
-  const revoked = active?.connectionState === "revoked";
   const canManageDsh = !!active?.context && botStore?.isCurrentDshConnection(active.context) === true;
   const dshContext = appForeground && canManageDsh ? active.context : null;
   const botHosts = dshContext && active?.dshAccess?.context === dshContext ? active.dshAccess.hosts : null;
@@ -875,10 +885,17 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
   }, [active?.streaming?.turnId, botStore, canPollInlineThumbnail, platformAccount]);
 
   useEffect(() => {
-    if (revoked) {
+    if (!canOpenSettings) {
       setQuickOpen(false);
       setStartInMemory(false);
-      setDetailsOpen(false);
+      setChatSettingsOpen(false);
+      setFallbackDetailsPage("menu");
+      if (initialSettings) back();
+    }
+  }, [back, canOpenSettings, initialSettings]);
+
+  useEffect(() => {
+    if (revoked) {
       setComputerModalOpen(false);
       setTaskCenterOpen(false);
       setThreadsOpen(false);
@@ -888,7 +905,6 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
       setSpacePickerOpen(false);
       setTransferSheetOpen(false);
       setLiveThumb(null);
-      setFallbackDetailsPage("menu");
       setChatConnector(null);
       setDrafts(new Map());
       attachmentUpload.current?.abort();
@@ -1672,8 +1688,6 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
     showToast(res.message, "warn");
   }, [showToast]);
 
-  const liveEntry = snapshot?.bots.find(item => item.nodeId === nodeId && item.bot.botId === botId);
-  const cachedEntry = snapshot?.cachedBots.find(item => item.nodeId === nodeId && item.botId === botId);
   const title = personalItem?.displayName ?? liveEntry?.bot.displayName ?? cachedEntry?.displayName ?? active?.displayName ?? "Bot";
   const savedAppearance = botAppearancePreference(prefs, currentBotKey);
   const appearance = resolveBotAppearance(personalItem?.avatar ?? liveEntry?.bot.avatar ?? cachedEntry?.avatar,
@@ -1681,11 +1695,6 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
   const { avatar, accessory } = appearance;
   const currentModelLabel = (selectedModelId ? botModelName(selectedModelId).name : undefined) || modelOptions[0]?.label || undefined;
   const bubbleAvatar = <BotAvatar avatar={avatar} accessory={accessory} name={title} size={BUBBLE_AVATAR_SIZE} />;
-  const ownerScope = personal?.scope ?? null;
-  const canManagePersonal =
-    Boolean(personalItem) &&
-    ownerScope !== null &&
-    (lifecycle === "ready" || lifecycle === "failed" || lifecycle === "disabled");
 
   const request = canManagePersonal && lifecycle === "ready" && platformAccount && isConnected && !offlineReadOnly && !threadRoute
     && active?.connectorRequest && active.connectorRequest.context === active.context && active.connectorRequest.threadId === spaceThreadId
@@ -1755,7 +1764,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
       botStore.closeCoordCenter();
       if (taskCenterOpen) {
         setTaskCenterOpen(false);
-        setDetailsOpen(false);
+        showChat();
       }
       if (sameThread) return;
       const loaded = await botStore.selectThread(originThreadId);
@@ -1787,18 +1796,6 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
     streaming: active?.streaming,
   });
 
-  const workbenchToggle =
-    hasWorkbench && prefsStore
-      ? {
-          enabled: shownInWorkbench,
-          onToggle: () => {
-            void prefsStore.toggleWorkbench(currentBotKey).then(shown => {
-              showToast(shown ? `已在工作台显示「${title}」` : `已从工作台移除「${title}」`, "info");
-            });
-          },
-        }
-      : undefined;
-
   const statusLabel = canConnect ? botStatus.label : lifecycle === "unverified" ? "正在核对 Bot" : personalBotStateLabel[lifecycle];
   const summaryParts = [statusLabel, currentModelLabel].filter(Boolean).join(" · ");
   function openModel() {
@@ -1811,11 +1808,23 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
   const canOpenMemory = canConnect && isConnected && (supportsMemory ||
     (canManagePersonal && supportsAgentProfile && caps.includes(BOT_CAP_PERSONAL_SETTINGS)));
   function openSettings(memory: boolean) {
+    if (!canOpenSettings) return;
+    Keyboard.dismiss();
     setQuickOpen(false);
     setStartInMemory(memory);
     setFallbackDetailsPage(memory ? "memory" : "menu");
-    setDetailsOpen(true);
+    setChatSettingsOpen(true);
   }
+  function closeSettings() {
+    if (!mounted.current || initialSettings !== fromHome.current) return;
+    if (initialSettings) back();
+    else setChatSettingsOpen(false);
+  }
+  function showChat() {
+    setChatSettingsOpen(false);
+    if (initialSettings) onShowChat?.();
+  }
+  const avatarSettings = canOpenSettings ? () => openSettings(false) : undefined;
   const quickMenu = (
     <CodexSheet visible={quickOpen} bottomInset={insets.bottom} onClose={() => setQuickOpen(false)}>
       <View accessible accessibilityLabel={`${title}，${statusLabel}`} style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md, padding: metrics.space.xl }}>
@@ -1852,7 +1861,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
             }
           }} />}
       </>}
-      <SheetRow icon={<GearIcon size={19} color={colors.textSecondary} />} title="Bot 设置" onPress={() => openSettings(false)} />
+      {canOpenSettings && <SheetRow icon={<GearIcon size={19} color={colors.textSecondary} />} title="Bot 设置" onPress={() => openSettings(false)} />}
     </CodexSheet>
   );
   const webCapabilitySummary = chatFeatures
@@ -1884,7 +1893,9 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
       <View style={[styles.screen, { backgroundColor: colors.bg, ...screenEdges(insets) }]}>
         <View style={[styles.header, { backgroundColor: colors.bg, borderBottomColor: colors.border }]}>
           <TopBarBackButton label="返回首页" onPress={back} />
-          <BotAvatar avatar={avatar} accessory={accessory} name={title} size={36} />
+          {avatarSettings ? <ChatAvatar signals={{ idle: false }} onOpenSettings={avatarSettings}>
+            {motion => <BotAvatar avatar={avatar} accessory={accessory} name={title} size={36} motion={motion} />}
+          </ChatAvatar> : <BotAvatar avatar={avatar} accessory={accessory} name={title} size={36} />}
           <View style={styles.headerTitleBox}>
             <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.header, { color: colors.text, weight: "600" })}>
               {title}
@@ -1951,11 +1962,10 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
             savedAccessory={accessory}
             instructionsAvailable={false}
             summarySubtitle={summaryParts}
-            workbenchToggle={workbenchToggle}
             onDeleted={() => {
               void prefsStore?.removeKey(currentBotKey);
             }}
-            onClose={() => setDetailsOpen(false)}
+            onClose={closeSettings}
           />
         ) : null}
       </View>
@@ -2516,13 +2526,14 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
           }
         } : undefined}
         onThreads={supportsThreads && !revoked ? openThreadsSheet : undefined}
+        onOpenSettings={avatarSettings}
         onPending={() => { Keyboard.dismiss(); if (pending.length === 1) location.locate(pending[0]!); else location.setList("pending"); }}
         onBack={() => { privateDrafts.cancel(); Keyboard.dismiss(); back(); }}
         onMore={() => { Keyboard.dismiss(); setQuickOpen(true); }} /> :
       <View style={[styles.header, { backgroundColor: colors.bg, borderBottomColor: colors.border }]}>
         <TopBarBackButton label="返回首页" onPress={() => { speechSession.cancel(); Keyboard.dismiss(); back(); }} />
 
-        <ChatAvatar signals={{
+        <ChatAvatar onOpenSettings={avatarSettings} signals={{
           composing, idle: botStatus.tone === "online" && !active?.inFlightRequest,
           thinking: botStatus.thinking,
           completedTurnId: active?.completedTurnId,
@@ -2826,12 +2837,17 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
             </Pressable>
           </ChatReveal>
         ) : null}
-        {replyScope && reading.showLatest && !attachmentSheetOpen && !previewState.visible && !taskFilePreview.visible && (
-          <BotLatestButton hasNewBody={reading.hasNewBody} onPress={() => reading.scrollToLatest(true)} />
+        {(location.goBack || (replyScope && reading.showLatest)) && (
+          <View pointerEvents="box-none" style={[styles.readingActions, !location.goBack && {
+            // Center over the text column. With a native clipboard, clear the extra 44dp copy action too.
+            paddingLeft: 34 + (handleCopyText && windowWidth < 400 ? 2 * 44 : 0),
+          }]}>
+            {location.goBack && <ActionButton size="sm" label="返回阅读位置" onPress={location.goBack} style={{ flexShrink: 1 }} />}
+            {replyScope && reading.showLatest && !attachmentSheetOpen && !previewState.visible && !taskFilePreview.visible && (
+              <BotLatestButton hasNewBody={reading.hasNewBody} onPress={() => reading.scrollToLatest(true)} />
+            )}
+          </View>
         )}
-        {location.goBack && <View style={{ position: "absolute", bottom: 9, left: 12 }}>
-          <ActionButton size="sm" label="返回阅读位置" onPress={location.goBack} />
-        </View>}
         </View>
         {DISPATCH_CONFIG && botStore && privateDispatchSnap && taskAnchors.unanchored.length > 0 ? (
           <View style={{ paddingHorizontal: metrics.space.lg, paddingBottom: metrics.space.xs, gap: metrics.space.xs }}>
@@ -3304,7 +3320,6 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
               ? () => void botStore.reconnectActive()
               : undefined
           }
-          workbenchToggle={workbenchToggle}
           tasksOption={canShowTasksMenu ? { subtitle: tasksMenuSubtitle, onPress: openTaskCenter } : undefined}
           deliverablesOption={
             deliverables.length > 0 && !offlineReadOnly
@@ -3318,7 +3333,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
           onDeleted={() => {
             void prefsStore?.removeKey(currentBotKey);
           }}
-          onClose={() => setDetailsOpen(false)}
+          onClose={closeSettings}
         />
       ) : !detailsOpen || taskCenterOpen ? null : typeof fallbackDetailsPage !== "string" ? (
         session && platformAccount && !revoked && (fallbackDetailsPage.initialConnectorId !== "dsh" || canManageDsh) ? <AppConnectionsModal {...fallbackDetailsPage} client={platformAccount} target={{ nodeId, botId, displayName: title }}
@@ -3328,7 +3343,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
           title={{ menu: "Bot 设置", devices: "应用与设备", computer: "Mac 电脑控制", memory: "记忆", more: "更多设置" }[fallbackDetailsPage]}
           onBack={() => {
             setFallbackComputerError(null);
-            if (fallbackDetailsPage === "menu" || (startInMemory && fallbackDetailsPage === "memory")) setDetailsOpen(false);
+            if (fallbackDetailsPage === "menu" || (startInMemory && fallbackDetailsPage === "memory")) closeSettings();
             else setFallbackDetailsPage(fallbackDetailsPage === "computer" ? "devices" : "menu");
           }}
         >
@@ -3529,7 +3544,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
                     size="sm"
                     disabled={active?.connectionState === "connecting" || active?.connectionState === "reconnecting"}
                     onPress={() => {
-                      setDetailsOpen(false);
+                      showChat();
                       void botStore.reconnectActive();
                     }}
                   />
@@ -3549,7 +3564,6 @@ export function BotChatScreen({ nodeId, botId, personalScope, onOpenDshReceipt, 
               <BotPushSettings nodeId={nodeId} botId={botId} />
               <BotTaskPushSettings />
               <SettingsGroup title="通用">
-                {workbenchToggle ? <SettingsRow icon={LaptopIcon} title="在工作台显示" toggle={workbenchToggle} onPress={workbenchToggle.onToggle} /> : null}
                 <SettingsRow icon={GearIcon} title="更多设置" onPress={() => setFallbackDetailsPage("more")} />
               </SettingsGroup>
             </>
@@ -3912,6 +3926,11 @@ const styles = StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   transcriptArea: { flex: 1, minHeight: 0 },
+  // Keep the jump target between reply actions on the left and the timestamp on the right.
+  readingActions: {
+    position: "absolute", bottom: 7, left: 12, right: 12,
+    flexDirection: "row", alignItems: "center", justifyContent: "center", gap: metrics.space.sm,
+  },
   backToLatest: {
     flexDirection: "row", gap: metrics.space.xs, paddingHorizontal: metrics.space.sm, elevation: 4,
     minWidth: 44,

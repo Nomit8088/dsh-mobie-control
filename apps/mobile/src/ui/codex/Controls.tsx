@@ -32,26 +32,22 @@ export function CodexSwitch({ value, onValueChange, accessibilityLabel, accessib
     >
       <View
         style={{
-          width: 52,
-          height: 30,
-          borderRadius: 15,
-          padding: 4,
+          width: 44,
+          height: 26,
+          borderRadius: 13,
+          padding: 3,
           flexDirection: "row",
           alignItems: "center",
           justifyContent: value ? "flex-end" : "flex-start",
-          backgroundColor: value ? colors.accent : colors.bgRow,
-          borderWidth: 1,
-          borderColor: value ? colors.accent : colors.border,
+          backgroundColor: value ? colors.v2Action : colors.borderStrong,
         }}
       >
         <View
           style={{
-            width: 22,
-            height: 22,
-            borderRadius: 11,
-            backgroundColor: value ? colors.accentInk : colors.bg,
-            borderWidth: value ? 0 : 1,
-            borderColor: colors.border,
+            width: 20,
+            height: 20,
+            borderRadius: 10,
+            backgroundColor: colors.v2ActionInk,
           }}
         />
       </View>
@@ -92,12 +88,10 @@ export function CodexSegmented<T extends string>({
         {
           flexDirection: "row",
           alignSelf: "stretch",
-          borderRadius: metrics.radius.chip,
-          padding: 4,
+          borderRadius: 14,
+          padding: 3,
           gap: metrics.space.xs,
-          backgroundColor: colors.bgRow,
-          borderWidth: 1,
-          borderColor: colors.border,
+          backgroundColor: colors.v2Soft,
         },
         style,
       ]}
@@ -109,27 +103,28 @@ export function CodexSegmented<T extends string>({
             key={option.value}
             accessibilityRole="radio"
             accessibilityLabel={option.accessibilityLabel ?? option.label}
-            accessibilityState={{ selected, disabled }}
+            accessibilityState={{ checked: selected, selected, disabled }}
             disabled={disabled}
             onPress={() => onChange(option.value)}
             style={[
               {
                 flex: 1,
-                minHeight: MIN_TAP_TARGET - 8,
-                borderRadius: metrics.radius.chip,
+                minHeight: MIN_TAP_TARGET,
+                borderRadius: 11,
                 alignItems: "center",
                 justifyContent: "center",
                 paddingHorizontal: metrics.space.sm,
               },
               selected
-                ? { backgroundColor: colors.text, borderRadius: metrics.radius.chip }
+                ? { backgroundColor: colors.bg, elevation: 2 }
                 : { backgroundColor: "transparent" },
             ]}
           >
             <Text
-              numberOfLines={1}
+              numberOfLines={2}
               style={text(fonts.small, {
-                color: selected ? colors.accentInk : colors.textSecondary,
+                color: selected ? colors.text : colors.textSecondary,
+                textAlign: "center",
                 weight: selected ? "600" : "400",
               })}
             >

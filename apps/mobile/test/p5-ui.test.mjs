@@ -227,7 +227,7 @@ test("T09 只读详情显式返回原入口，阻止未获授权、草稿、引�
     draftRef: { current: { scope: "s", composer } }, draftScope: "s", sendingDraft: { current: false }, attachmentUpload: { current: null },
     attachmentPickerOpen: { current: false }, dshContext: active.context, currentTopics: () => authorized,
     mounted: { current: true }, showToast: noop, isBotCoordTopicId: protocol.isBotCoordTopicId,
-    setTaskCenterOpen: () => calls.push("center"), setDetailsOpen: () => calls.push("settings"),
+    setTaskCenterOpen: () => calls.push("center"), showChat: () => calls.push("showChat"),
   });
   const render = () => panel({ center, store, origins: new Map([[origin, "项目讨论"]]), originAction: action({
     dshThread: active.activeThreadId, coordTopics: authorized, taskCenterOpen: true,
@@ -264,10 +264,10 @@ test("T09 只读详情显式返回原入口，阻止未获授权、草稿、引�
   assert.deepEqual(calls, []);
   active.activeThreadId = origin;
   await back().onPress();
-  assert.deepEqual(calls.sort(), ["center", "close", "settings"]);
+  assert.deepEqual(calls, ["close", "center", "showChat"]);
   active.activeThreadId = "other";
   composer.text = "";
   calls.length = 0;
   await back().onPress();
-  assert.deepEqual(calls.sort(), ["center", "close", origin, "settings"].sort());
+  assert.deepEqual(calls, ["close", "center", "showChat", origin]);
 });

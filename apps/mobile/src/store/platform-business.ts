@@ -2135,8 +2135,7 @@ export class PlatformBusinessStore {
     if (draft.pending) throw new PlatformBusinessRpcError("operation/unknown");
     if (draft.sessionId !== undefined) return { ...draft, sessionId: draft.sessionId };
     if (draft.preset !== undefined && !isValidPresetId(draft.preset)) throw unavailable();
-    if (!this.state.canCreate || (this.state.caps.includes(CAP_WORKSPACE_LIST) && this.state.workspaces === null)
-      || (target.workspaceId !== null && !this.state.workspaces?.some(row => row.workspaceId === target.workspaceId))) throw denied();
+    this.checkSessionWorkspace(target.workspaceId);
     const sessionId = await this.runNewSessionMutation(target, draft, "create", guard, save,
       operationId => this.requestSessionCreate(active, target.workspaceId, operationId, guard, draft.preset));
     const prepared = { ...draft, sessionId };
@@ -2348,14 +2347,20 @@ export class PlatformBusinessStore {
     return this.active === active && this.state.sessionId === sessionId ? "opened" : "sent";
   }
 
+  private checkSessionWorkspace(workspaceId: string | null): void {
+    const { canCreate, caps, workspaces } = this.state;
+    if (!canCreate || (caps.includes(CAP_WORKSPACE_LIST) && workspaces === null)) throw denied();
+    if (workspaceId === null ? workspaces?.length : !workspaces?.some(row => row.workspaceId === workspaceId)) throw denied();
+  }
+
   async createSession(): Promise<string> {
     const active = this.requireActive();
     const { workspaceId } = this.state;
     const selection = this.historyGeneration;
     const check = () => {
       this.requireActive(active);
-      if (!this.state.canCreate || this.historyGeneration !== selection || this.state.workspaceId !== workspaceId ||
-        (this.state.caps.includes(CAP_WORKSPACE_LIST) && this.state.workspaces === null)) throw denied();
+      if (this.historyGeneration !== selection || this.state.workspaceId !== workspaceId) throw denied();
+      this.checkSessionWorkspace(workspaceId);
     };
     check();
     const operationId = await this.operationId();
@@ -2367,6 +2372,8 @@ export class PlatformBusinessStore {
 
   private async requestSessionCreate(active: Active, workspaceId: string | null, operationId: string,
     request?: { isCurrent: () => boolean }, agentPreset?: string): Promise<string> {
+    // Recheck after asynchronous operation-ID and pending-draft persistence.
+    this.checkSessionWorkspace(workspaceId);
     const result = await active.rpc.request("session/create", {
       ...(workspaceId === null ? { allowUngrouped: true } : { workspaceId }),
       ...(agentPreset === undefined ? {} : { agentPreset }),

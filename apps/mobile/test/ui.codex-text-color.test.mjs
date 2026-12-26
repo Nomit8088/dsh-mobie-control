@@ -17,6 +17,7 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import { codexColors } from "../src/ui/codex/palette.ts";
 
 const MOBILE_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const SRC_ROOT = join(MOBILE_ROOT, "src");
@@ -123,6 +124,29 @@ function findTextCallsWithoutColor() {
   }
   return findings;
 }
+
+test("chat, action and status text keep 4.5:1 contrast in both themes", () => {
+  function luminance(hex) {
+    const [r, g, b] = hex.slice(1).match(/../g).map(channel => {
+      const value = Number.parseInt(channel, 16) / 255;
+      return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  }
+  const pairs = [
+    ["text", "bg"], ["textSecondary", "bg"], ["textTertiary", "v2Soft"], ["v2ActionInk", "v2Action"],
+    ["replyActionInk", "v2Tint"], ["v2Green", "v2Mint"], ["v2Amber", "v2Sand"], ["danger", "dangerSoft"],
+    ["bubbleSelfInk", "bubbleSelf"], ["bubbleSelfMention", "bubbleSelf"], ["mentionInk", "bubbleMember"], ["mentionInk", "bubblePeer"],
+  ];
+  for (const scheme of ["light", "dark"]) {
+    const colors = codexColors(scheme);
+    for (const [ink, bg] of pairs) {
+      const a = luminance(colors[ink]), b = luminance(colors[bg]);
+      const ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+      assert.ok(ratio >= 4.5, `${scheme}: ${ink} on ${bg} has ${ratio.toFixed(2)}:1 contrast`);
+    }
+  }
+});
 
 test("every inline <Text> style declares a colour", () => {
   const findings = findUncolouredInlineTextStyles();

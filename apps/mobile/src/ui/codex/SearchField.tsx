@@ -13,7 +13,7 @@ export function SearchField({ label, value, onChangeText }: {
   return (
     <View style={{ minHeight: 44, flexDirection: "row", alignItems: "center", gap: metrics.space.sm,
       paddingHorizontal: metrics.space.md, borderRadius: metrics.radius.capsule,
-      backgroundColor: colors.bgElevated, borderWidth: 1, borderColor: colors.border }}>
+      backgroundColor: colors.v2Soft }}>
       <SearchIcon size={16} color={colors.textSecondary} />
       <TextInput accessibilityLabel={label} placeholder={label} placeholderTextColor={colors.textTertiary}
         value={value} onChangeText={onChangeText} autoCorrect={false} autoCapitalize="none" returnKeyType="search"

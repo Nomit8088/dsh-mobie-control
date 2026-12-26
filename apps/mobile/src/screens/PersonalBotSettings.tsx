@@ -38,7 +38,7 @@ import { SheetRow } from "../ui/codex/Sheet.tsx";
 import { PersonaPresetRadioList } from "../ui/codex/PersonaPresetRadioList.tsx";
 import { personalBotError } from "../ui/codex/personal-bot-view.ts";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
-import { ChevronRightIcon, ConnectorsIcon, FolderIcon, GearIcon, LaptopIcon, PencilIcon, SparkIcon, ThinkIcon, ChatBubbleIcon } from "../ui/codex/icons.tsx";
+import { ChevronRightIcon, ConnectorsIcon, FolderIcon, GearIcon, PencilIcon, SparkIcon, ThinkIcon, ChatBubbleIcon } from "../ui/codex/icons.tsx";
 import { ConnectorPage } from "./connector-ui.tsx";
 import { AppConnectionsModal, BotConnectorSettingsRows, type BotConnectorRoute } from "./AppConnectionsScreen.tsx";
 import { BotSpacePolicyPanel } from "./BotSpacePolicyPanel.tsx";
@@ -50,11 +50,6 @@ type ProfileMutation = Exclude<BotPersonalMutation, { type: "create" }>;
 export interface BotComputerSettingsOption {
   readonly enabled: boolean;
   readonly execPolicy: BotComputerExecPolicy;
-}
-
-export interface BotWorkbenchToggleOption {
-  readonly enabled: boolean;
-  readonly onToggle: () => void;
 }
 
 export interface BotDeliverablesMenuOption {
@@ -90,7 +85,6 @@ export function PersonalBotSettings({
   webCapabilitySummary,
   onReconnect,
   showReconnect = false,
-  workbenchToggle,
   tasksOption,
   deliverablesOption,
   onDeleted,
@@ -120,7 +114,6 @@ export function PersonalBotSettings({
   webCapabilitySummary?: string | undefined;
   showReconnect?: boolean;
   onReconnect?: (() => void) | undefined;
-  workbenchToggle?: BotWorkbenchToggleOption | undefined;
   tasksOption?: BotTasksMenuOption | undefined;
   deliverablesOption?: BotDeliverablesMenuOption | undefined;
   onDeleted?: (() => void) | undefined;
@@ -508,7 +501,6 @@ export function PersonalBotSettings({
           {ready && <BotPushSettings nodeId={item.nodeId} botId={item.botId} />}
           {ready && <BotTaskPushSettings nodeId={item.nodeId} botId={item.botId} />}
           <SettingsGroup title="通用">
-            {workbenchToggle ? <SettingsRow icon={LaptopIcon} title="在工作台显示" toggle={workbenchToggle} onPress={workbenchToggle.onToggle} /> : null}
             <SettingsRow icon={GearIcon} title="更多设置" onPress={() => choose("more")} />
           </SettingsGroup>
           {pending ? <Hint>上次更新尚待确认，请打开原操作继续核对。</Hint> : null}
@@ -875,17 +867,16 @@ export function SettingsGroup({ title, children }: { title: string; children: Re
   );
 }
 
-export function SettingsRow({ icon: Icon, title, note, onPress, toggle }: {
+export function SettingsRow({ icon: Icon, title, note, onPress }: {
   icon: typeof GearIcon;
   title: string;
   note?: string | undefined;
   onPress: () => void;
-  toggle?: BotWorkbenchToggleOption;
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   return (
-    <Pressable accessibilityRole={toggle ? "switch" : "button"} accessibilityState={toggle ? { checked: toggle.enabled } : {}}
+    <Pressable accessibilityRole="button"
       onPress={onPress} style={({ pressed }) => ({
         minHeight: 48, flexDirection: "row", alignItems: "center", paddingHorizontal: metrics.space.md,
         gap: metrics.space.md, backgroundColor: pressed ? colors.bgRow : colors.bgElevated,
@@ -893,9 +884,7 @@ export function SettingsRow({ icon: Icon, title, note, onPress, toggle }: {
       <Icon size={19} color={colors.textSecondary} />
       <Text style={text(fonts.body, { color: colors.text, weight: "600", flex: 1 })}>{title}</Text>
       {note ? <Text numberOfLines={1} style={text(fonts.small, { color: colors.textSecondary, maxWidth: "45%" })}>{note}</Text> : null}
-      {toggle ? <View pointerEvents="none" importantForAccessibility="no-hide-descendants">
-        <CodexSwitch accessibilityLabel={title} value={toggle.enabled} onValueChange={onPress} />
-      </View> : <ChevronRightIcon color={colors.textTertiary} />}
+      <ChevronRightIcon color={colors.textTertiary} />
     </Pressable>
   );
 }

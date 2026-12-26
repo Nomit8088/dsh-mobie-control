@@ -238,7 +238,7 @@ function createSession(initial: Options, redraw: () => void) {
 
 export function BotLatestButton({ hasNewBody, onPress }: { hasNewBody: boolean; onPress: () => void }) {
   const colors = useCodexColors();
-  return <ChatReveal enter style={{ position: "absolute", right: 11, bottom: 7 }}>
+  return <ChatReveal enter>
     <Pressable accessibilityRole="button" accessibilityLabel={hasNewBody ? "有新内容，回到最新" : "回到最新"}
       onPress={onPress} style={{ width: 48, height: 48, alignItems: "center", justifyContent: "center" }}>
       <View style={{ width: 38, height: 38, borderRadius: 19, alignItems: "center", justifyContent: "center",

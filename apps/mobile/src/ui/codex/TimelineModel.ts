@@ -60,7 +60,8 @@ export function taskModel(tree?: TimelineTree) {
   }
   const leaves = rows.filter(row => !row.group);
   const counts = states.map(status => ({ status, count: leaves.filter(row => row.status === status).length })).filter(s => s.count);
-  return { ...aggregate(roots), rows, byId, counts };
+  const completed = counts.find(item => item.status === "done")?.count ?? 0;
+  return { ...aggregate(roots), rows, byId, counts, total: leaves.length, completed };
 }
 
 export function visibleTasks(rows: TaskRow[], collapsed: ReadonlySet<string>) {
@@ -76,12 +77,12 @@ export function currentTree(view: SessionTimelineValue) {
   return view.trees.find(t => t.id === view.activeTreeId) ?? view.trees.at(-1);
 }
 
-export function timelineSummary(view: SessionTimelineValue): { progress: number; title: string } {
+export function timelineSummary(view: SessionTimelineValue): { progress: number | null; title: string } {
   const tree = currentTree(view);
   const { rows, progress, status } = taskModel(tree);
   const current = rows.filter(row => !row.group && row.status === status);
-  const title = current[0]?.task.title ?? tree?.title;
-  if (!title) return { progress: 0, title: view.error ? "时间线暂不可用" : "等待创建任务" };
+  if (!current[0]) return { progress: null, title: view.error ? "时间线暂不可用" : "等待创建任务" };
+  const title = current[0].task.title;
   if (status === "done") return { progress, title: `已完成 · ${tree?.title}` };
   if (status !== "active") return { progress, title: `${statusLabels[status]} · ${title}` };
   return { progress, title: current.length > 1 ? `${title} 等 ${current.length} 项` : title };

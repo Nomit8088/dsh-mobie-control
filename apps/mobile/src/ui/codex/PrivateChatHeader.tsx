@@ -20,6 +20,7 @@ type Props = Pick<ComponentProps<typeof BotAvatar>, "avatar" | "accessory" | "na
   uncertain: boolean;
   onBack: () => void;
   onMore: () => void;
+  onOpenSettings: (() => void) | undefined;
   onThreads: (() => void) | undefined;
   onPending: () => void;
   onTasks: (() => void) | undefined;
@@ -40,8 +41,8 @@ export function PrivateChatHeader(props: Props) {
     borderColor: colors.border, minHeight: 59, paddingHorizontal: 4, paddingVertical: 5, flexDirection: "row", alignItems: "center" }}>
     <TopBarBackButton label="返回首页" onPress={props.onBack} />
     <View style={{ width: 46, alignItems: "center" }}>
-      <ChatAvatar signals={props.signals}>{motion => <BotAvatar name={name} avatar={props.avatar}
-        accessory={props.accessory} size={38} motion={motion} presence={online ? "online" : undefined} />}</ChatAvatar>
+      <ChatAvatar signals={props.signals} onOpenSettings={props.onOpenSettings}>{motion => <BotAvatar name={name} avatar={props.avatar}
+        accessory={props.accessory} size={40} motion={motion} presence={online ? "online" : undefined} />}</ChatAvatar>
     </View>
     <Pressable accessibilityRole={action ? "button" : "header"} onPress={action}
       accessibilityLabel={[name, online ? "在线" : "", subtitle, hint].filter(Boolean).join("，")}

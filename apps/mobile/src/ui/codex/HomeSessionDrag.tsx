@@ -222,7 +222,9 @@ export function HomeSessionGrip({ row, label, disabled, canMoveUp, canMoveDown }
     accessibilityActions={[...(canMoveUp ? [{ name: "decrement", label: "向上移动" }] : []),
       ...(canMoveDown ? [{ name: "increment", label: "向下移动" }] : [])]}
     onAccessibilityAction={event => {
-      if (!disabled) drag?.step(row, event.nativeEvent.actionName === "decrement" ? -1 : 1);
+      if (disabled) return;
+      if (event.nativeEvent.actionName === "decrement" && canMoveUp) drag?.step(row, -1);
+      if (event.nativeEvent.actionName === "increment" && canMoveDown) drag?.step(row, 1);
     }}
     onStartShouldSetResponder={() => !disabled}
     onResponderGrant={event => drag?.start(row, event.nativeEvent.pageY)}
@@ -230,12 +232,12 @@ export function HomeSessionGrip({ row, label, disabled, canMoveUp, canMoveDown }
     onResponderRelease={event => drag?.release(event.nativeEvent.pageY)}
     onResponderTerminationRequest={() => !drag?.activeId}
     onResponderTerminate={() => drag?.cancel()}
-    style={[styles.grip, { opacity: active ? 1 : 0.55 }]}>
-    <GripIcon size={12} color={active ? colors.text : colors.textTertiary} />
+    style={[styles.grip, { opacity: disabled ? 0.45 : 1 }]}>
+    <GripIcon size={15} color={active ? colors.replyActionInk : colors.textTertiary} />
   </View>;
 }
 
 const styles = StyleSheet.create({
-  grip: { width: 26, minHeight: 48, alignItems: "center", justifyContent: "center" },
+  grip: { width: 44, minHeight: 56, alignItems: "center", justifyContent: "center" },
   raised: { zIndex: 2, elevation: 8, backgroundColor: "transparent", borderRadius: metrics.radius.card, shadowOpacity: 0.24, shadowRadius: 12, shadowOffset: { width: 0, height: 6 } },
 });

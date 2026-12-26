@@ -355,10 +355,10 @@ test("only the private variant moves topic and schedule shortcuts into the quick
   assert.match(chatSource, /const canOpenMemory = canConnect && isConnected &&/);
 });
 
-test("available persona, memory, skills, workbench and deliverables routes preserve callbacks", () => {
+test("private settings keep persona, memory, skills and deliverables without a Workbench shortcut", () => {
   const actions = [];
   const ui = settingsFixture({ instructionsAvailable: true, agentProfileAvailable: true,
-    onOpenSkills: () => actions.push("skills"), workbenchToggle: { enabled: true, onToggle: () => actions.push("toggle") },
+    onOpenSkills: () => actions.push("skills"),
     deliverablesOption: { count: 2, onPress: () => actions.push("files") } });
   for (const title of ["人格与指令", "记忆"]) {
     ui.open(title);
@@ -366,10 +366,12 @@ test("available persona, memory, skills, workbench and deliverables routes prese
     ui.back();
   }
   ui.open("技能");
-  ui.open("在工作台显示");
+  assert.equal(ui.row("在工作台显示"), undefined);
+  assert.equal(ui.row("添加到工作台"), undefined);
+  assert.doesNotMatch(chatSource + settingsSource, /toggleWorkbench|workbenchToggle|添加到工作台|在工作台显示/);
   ui.open("更多设置");
   ui.open("本会话交付物（2）");
-  assert.deepEqual(actions, ["skills", "toggle", "files"]);
+  assert.deepEqual(actions, ["skills", "files"]);
   assert.equal(ui.closed(), 0);
 });
 

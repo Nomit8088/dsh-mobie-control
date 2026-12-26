@@ -4,40 +4,80 @@ import { registerHooks } from "node:module";
 import test from "node:test";
 import ts from "typescript";
 import { encodeQuotes } from "../src/chat/quote-cards.ts";
+import { codexColors } from "../src/ui/codex/palette.ts";
 
 const bubbleUrl = new URL("../src/ui/codex/ChatBubbles.tsx", import.meta.url).href;
+const rowsUrl = new URL("./ChatRows.tsx", bubbleUrl).href;
+const modules = new Set([bubbleUrl, rowsUrl]);
 const prefix = "bot-bubble-test:";
 const stubs = {
-  react: "export const useState = value => [value, () => {}];",
+  react: "export const useState = value => [value, () => {}], useEffect = () => {}, useRef = current => ({current});",
   "react/jsx-runtime": "export const jsx = (type, props) => ({ type, props }); export const jsxs = jsx;",
-  "react-native": "export const View = 'View', Text = 'Text', Pressable = 'Pressable';",
-  "./ChatRows.tsx": "export const BubbleAction = 'BubbleAction', MessageTime = 'MessageTime';",
+  "react-native": "export const View = 'View', Text = 'Text', Pressable = 'Pressable', Animated = {}, Easing = {};",
+  "./ChatEffects.tsx": "export const ChatReveal = 'ChatReveal';",
+  "./Motion.tsx": "export const PulseView = 'PulseView', RotatingChevron = 'RotatingChevron';",
+  "./FileTypeBadge.tsx": "export const CardIconTile = 'CardIconTile', FileTypeBadge = 'FileTypeBadge';",
+  "./icons.tsx": "export const ChevronRightIcon = 'Chevron', CopyIcon = 'Copy', ForkIcon = 'Fork', SlashIcon = 'Slash', ThinkIcon = 'Think';",
+  "./ToolCallViews.tsx": "export const ToolCallGroup = 'ToolCallGroup';",
+  "../brand/SessionAvatar.tsx": "export const SessionAvatar = 'SessionAvatar';",
+  "../../theme/ThemeProvider.tsx": "export const useTheme = () => ({ settings: {} });",
   "./MarkdownBlock.tsx": "export const MarkdownBlock = 'MarkdownBlock';",
   "./ParagraphActions.tsx": "export const ParagraphActions = 'ParagraphActions';",
   "./QuoteCards.tsx": "export const QuoteCards = 'QuoteCards';",
   "./MessageAttachments.tsx": "export const MessageAttachmentGroup = 'MessageAttachmentGroup';",
   "./Primitives.tsx": "export const text = (fontSize, style) => ({ fontSize, ...style });",
-  "./tokens.ts": `export const metrics = { space: { xs: 4, sm: 8, md: 12, xl: 20 } };
-    export const useCodexColors = () => ({ bubblePeer: 'gray', bubbleMember: 'blue', bubbleSelf: '#282d43', bubbleSelfInk: '#fff' });
-    export const useCodexFonts = () => ({ body: 15, small: 13, tiny: 12 });`,
+  "./tokens.ts": `import { metrics, codexColors } from "${new URL("./palette.ts", bubbleUrl)}";
+    export { metrics }; export const useCodexColors = () => codexColors('light'), useCodexFonts = () => metrics.font;`,
 };
 const hooks = registerHooks({
   resolve(specifier, context, next) {
-    return context.parentURL === bubbleUrl && Object.hasOwn(stubs, specifier)
+    return modules.has(context.parentURL) && Object.hasOwn(stubs, specifier)
       ? { url: prefix + specifier, shortCircuit: true } : next(specifier, context);
   },
   load(url, context, next) {
     if (url.startsWith(prefix)) return { format: "module", source: stubs[url.slice(prefix.length)], shortCircuit: true };
-    if (url !== bubbleUrl) return next(url, context);
+    if (!modules.has(url)) return next(url, context);
     return { format: "module", shortCircuit: true, source: ts.transpileModule(readFileSync(new URL(url), "utf8"), {
       compilerOptions: { module: ts.ModuleKind.ESNext, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
     }).outputText };
   },
 });
 const { ChatBubbleRow, PeerBubbleFrame } = await import(bubbleUrl);
+const { ChatMessageRow } = await import(rowsUrl);
 hooks.deregister();
 
 const assistant = { role: "assistant", avatar: "avatar", time: 1 };
+const nodes = node => Array.isArray(node) ? node.flatMap(nodes) : node?.props ? [node, ...nodes(node.props.children)] : [];
+
+test("Bot and workbench use the same right-aligned self bubble and quote insets", () => {
+  const content = encodeQuotes("继续", [{ kind: "assistant", text: "上文" }]);
+  const dsh = ChatMessageRow({ item: { kind: "user", text: content, time: 1 } });
+  const bot = ChatBubbleRow({ role: "user", content, time: 1, privateChat: true });
+  const palette = codexColors("light");
+  for (const row of [dsh.type(dsh.props), bot]) {
+    assert.equal(row.props.style.alignSelf, "flex-end");
+    const bubble = nodes(row).find(n => n.props.style?.backgroundColor === palette.bubbleSelf);
+    const { paddingHorizontal, paddingVertical, borderRadius, borderBottomRightRadius, alignSelf } = bubble.props.style;
+    assert.deepEqual([paddingHorizontal, paddingVertical, borderRadius, borderBottomRightRadius, alignSelf], [14, 10, 20, 5, "stretch"]);
+    const body = nodes(bubble).find(n => n.type === "ParagraphActions").props.children;
+    const { style } = (body.type === "Text" ? body : body.type(body.props)).props;
+    assert.deepEqual([style.fontSize, style.lineHeight, style.color], [16, 26, palette.bubbleSelfInk]);
+  }
+});
+
+test("workbench keeps whole-answer copy, paragraph quote and fork alongside full-width replies", () => {
+  const calls = [];
+  const item = { kind: "assistant", text: "第二段", time: 1 };
+  const row = ChatMessageRow({ item, fullAnswer: "第一段\n第二段", onCopyText: text => calls.push(text),
+    onQuoteText: (value, kind) => calls.push([value, kind]), onQuoteMessage: message => calls.push(message), onFork: () => calls.push("fork") });
+  const tree = row.type(row.props);
+  const list = nodes(tree);
+  assert.equal(tree.props.style.width, "100%");
+  assert.ok(!list.some(n => n.props.style?.borderWidth || n.props.style?.paddingHorizontal));
+  list.find(n => n.type === "ParagraphActions").props.onQuote("二");
+  for (const label of ["复制本轮完整回答", "引用助手回复", "从此轮分叉"]) list.find(n => n.props.accessibilityLabel === label).props.onPress();
+  assert.deepEqual(calls, [["二", "assistant"], "第一段\n第二段", item, "fork"]);
+});
 
 test("private user messages separate quotes from plain body while group text stays literal", () => {
   const quotes = [{ kind: "assistant", text: "*引用*" }];
@@ -94,7 +134,7 @@ test("private user attachment-only message omits empty text bubble and honors pr
   const group = children.find(c => c?.type === "MessageAttachmentGroup");
   assert.ok(group);
   assert.equal(group.props.items[0].canPreview, true);
-  assert.equal(children.some(c => c?.type === "View"), false, "expected no empty dark text bubble");
+  assert.equal(children.some(c => c?.type === "View"), false, "expected no empty text bubble");
 });
 
 test("private user keeps !files guard so legacy files never duplicate inline [Attachment: ...] cards", () => {

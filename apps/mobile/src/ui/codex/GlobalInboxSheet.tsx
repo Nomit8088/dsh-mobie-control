@@ -42,23 +42,24 @@ export function GlobalInboxSheet({
   openingKey: string | null;
   onRefresh: () => void;
   onClose: () => void;
-  onOpenPending: (item: PlatformHostOverviewPendingItem, hostTitle: string) => void;
-  onOpenRunning: (item: PlatformHostOverviewRunningItem, hostTitle: string) => void;
+  onOpenPending: (item: PlatformHostOverviewPendingItem) => void;
+  onOpenRunning: (item: PlatformHostOverviewRunningItem) => void;
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
-  const hostById = new Map(hosts.map((host) => [host.hostId, host]));
 
   const pendingItems: Array<PlatformHostOverviewPendingItem & { hostTitle: string }> = [];
   const runningItems: Array<PlatformHostOverviewRunningItem & { hostTitle: string }> = [];
   let pendingTotal = 0;
   let runningTotal = 0;
+  let pendingKnown = 0;
+  let runningKnown = 0;
 
   for (const host of hosts) {
     const entry = overviews.get(host.hostId);
-    if (!entry || entry === "loading" || entry === "unavailable") continue;
-    pendingTotal += entry.pending ?? 0;
-    runningTotal += entry.running ?? 0;
+    if (!host.canConnect || host.denied || !entry || entry === "loading" || entry === "unavailable") continue;
+    if (entry.pending !== undefined) { pendingKnown++; pendingTotal += entry.pending; }
+    if (entry.running !== undefined) { runningKnown++; runningTotal += entry.running; }
     for (const item of entry.pendingItems ?? []) {
       pendingItems.push({ ...item, hostTitle: host.title });
     }
@@ -68,6 +69,7 @@ export function GlobalInboxSheet({
   }
   pendingItems.sort((a, b) => b.createdAt - a.createdAt);
   runningItems.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+  const countLabel = (known: number, total: number) => !known ? "未知" : known < hosts.length ? `${total}（部分）` : total;
 
   return (
     <CodexSheet visible={visible} title="全局待处理收件箱" bottomInset={bottomInset} onClose={onClose}>
@@ -75,7 +77,7 @@ export function GlobalInboxSheet({
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm }}>
           <View style={{ flex: 1, gap: 2 }}>
             <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>
-              {busy ? "正在查询各电脑状态…" : `待处理 ${pendingTotal} · 运行中 ${runningTotal}`}
+              {busy ? "正在查询各电脑状态…" : `待处理 ${countLabel(pendingKnown, pendingTotal)} · 运行中 ${countLabel(runningKnown, runningTotal)}`}
             </Text>
             <Hint>仅在前台按需只读查询，关闭后不留存本机</Hint>
           </View>
@@ -96,7 +98,7 @@ export function GlobalInboxSheet({
           <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>待处理审批与提问</Text>
           {pendingItems.length === 0 ? (
             <Card>
-              <Hint>{busy ? "正在汇总各电脑待处理卡片…" : "当前已连通的电脑没有待处理审批或提问"}</Hint>
+              <Hint>{busy ? "正在汇总各电脑待处理卡片…" : !pendingKnown ? "暂时无法核实待处理事项，请查看各电脑查询状态。" : "已核实的电脑没有待处理审批或提问"}</Hint>
             </Card>
           ) : (
             pendingItems.map((item) => {
@@ -110,7 +112,7 @@ export function GlobalInboxSheet({
                   accessibilityRole="button"
                   accessibilityLabel={`${item.hostTitle}，${item.kind === "approval" ? "待审批" : "待回答"}，${item.sessionTitle || item.sessionId}，${item.summary}`}
                   disabled={openingKey !== null}
-                  onPress={() => onOpenPending(item, item.hostTitle)}
+                  onPress={() => onOpenPending(item)}
                   style={({ pressed }) => ({ opacity: pressed || openingKey !== null ? 0.72 : 1 })}
                 >
                   <Card style={{ gap: metrics.space.xs, borderColor: isHighRisk ? colors.danger : colors.border }}>
@@ -156,7 +158,7 @@ export function GlobalInboxSheet({
                     key={key}
                     accessibilityRole="button"
                     disabled={openingKey !== null}
-                    onPress={() => onOpenRunning(item, item.hostTitle)}
+                    onPress={() => onOpenRunning(item)}
                     style={({ pressed }) => ({
                       flexDirection: "row",
                       alignItems: "center",
@@ -195,7 +197,7 @@ export function GlobalInboxSheet({
           ) : (
             <Card style={{ padding: 0, overflow: "hidden", gap: 0 }}>
               {hosts.map((host, idx) => {
-                const summary = overviews.get(host.hostId);
+                const summary = host.denied || !host.canConnect ? undefined : overviews.get(host.hostId);
                 let statusText: string;
                 if (host.denied) {
                   statusText = "平台拒绝访问";
@@ -234,7 +236,7 @@ export function GlobalInboxSheet({
                       borderTopColor: colors.hairline,
                     }}
                   >
-                    <ComputerIcon iconKey={hostById.get(host.hostId)?.iconKey ?? "laptop"} size={18} color={iconColor} />
+                    <ComputerIcon iconKey={host.iconKey} size={18} color={iconColor} />
                     <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                       <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "500" })}>
                         {host.title}

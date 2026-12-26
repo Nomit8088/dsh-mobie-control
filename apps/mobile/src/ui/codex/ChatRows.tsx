@@ -26,6 +26,10 @@ import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 type Message = Extract<ChatItem, { kind: "assistant" | "user" }>;
 type QuoteText = (text: string, kind: Message["kind"]) => void;
 
+export const SELF_BUBBLE = {
+  paddingHorizontal: 14, paddingVertical: 10, borderRadius: 20, borderBottomRightRadius: 5, gap: metrics.space.xs,
+} as const;
+
 export function MessageTime({ time }: { time: number }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
@@ -95,7 +99,8 @@ function UserBubble({ item, onCopyText, onQuoteMessage, onQuoteText, onOpenImage
       if (original) onOpenImageAttachment(original);
     }
     : undefined;
-  return <View style={{ alignSelf: "flex-end", alignItems: "flex-end", maxWidth: "86%", gap: metrics.space.xs }}>
+  return <View style={{ alignSelf: "flex-end", alignItems: "flex-end", maxWidth: "86%", gap: metrics.space.xs,
+    ...(quotes.length > 0 && { width: "86%" as const }) }}>
     {attachmentItems.length > 0 && (
       <MessageAttachmentGroup
         items={attachmentItems}
@@ -104,17 +109,16 @@ function UserBubble({ item, onCopyText, onQuoteMessage, onQuoteText, onOpenImage
         onPressItem={handlePressAttachment}
       />
     )}
-    {(body.trim() || quotes.length || item.truncated) ? <View style={{ maxWidth: "100%", paddingHorizontal: metrics.space.lg,
-      paddingVertical: metrics.space.md, borderRadius: 22, borderBottomRightRadius: 6, backgroundColor: colors.accentSoft,
-      gap: metrics.space.xs }}>
+    {(body.trim() || quotes.length || item.truncated) ? <View style={{ ...SELF_BUBBLE, maxWidth: "100%", backgroundColor: colors.bubbleSelf,
+      ...(quotes.length > 0 && { alignSelf: "stretch" as const }) }}>
       {quotes.length > 0 && <QuoteCards quotes={quotes} />}
       {body.trim() ? <ParagraphActions plain text={body} onCopy={onCopyText} onQuote={onQuoteText && (value => onQuoteText(value, "user"))}>
-        <Text selectable={!onCopyText && !onQuoteText} style={text(fonts.body, {
-        color: colors.text, lineHeight: Math.round(fonts.body * 1.45),
-      })}>{body}</Text></ParagraphActions> : null}
+        <Text selectable={!onCopyText && !onQuoteText} style={text(fonts.title, {
+          color: colors.bubbleSelfInk, lineHeight: Math.round(fonts.title * 1.65),
+        })}>{body}</Text></ParagraphActions> : null}
       {item.truncated && <Text style={text(fonts.tiny, { color: colors.warn })}>{truncationLabel ?? "内容过长 · 已截断"}</Text>}
     </View> : null}
-    <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.xs }}>
+    <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", alignItems: "center", gap: metrics.space.xs }}>
       {canQuote && <BubbleAction kind="quote" accessibilityLabel="引用此消息" onPress={() => onQuoteMessage?.({ ...item, text: body })} />}
       {canCopy && <BubbleAction kind="copy" accessibilityLabel="复制此消息" onPress={() => onCopyText?.(body)} />}
       <MessageTime time={item.time} />
@@ -150,9 +154,7 @@ function AssistantBubble({ content, reasoning, time, truncated, truncationLabel,
   const canFork = !streaming && hasText && onFork !== undefined;
   const hasActions = canCopy || canQuote || canFork;
   const showActions = (time !== undefined || hasActions) && (runEdges.last || !!fullAnswer || canFork);
-  // The framed card separates replies from user bubbles and keeps long Markdown answers readable.
-  const body = <View style={{ paddingHorizontal: metrics.space.lg, paddingVertical: metrics.space.md, borderRadius: 18, borderBottomLeftRadius: 4,
-    backgroundColor: colors.bg, borderWidth: 1, borderColor: streaming ? colors.borderStrong : colors.border, gap: metrics.space.sm }}>
+  const body = <View style={{ minWidth: 0, gap: metrics.space.sm }}>
     {hasReasoning && <Pressable accessibilityRole="button" accessibilityLabel="查看思考过程"
       onPress={() => onOpenReasoning(reasoning)} style={({ pressed }) => ({ minHeight: 44, alignSelf: "flex-start", flexDirection: "row", alignItems: "center",
         gap: metrics.space.sm, paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.xs,
@@ -179,7 +181,7 @@ function AssistantBubble({ content, reasoning, time, truncated, truncationLabel,
   return <View style={{ alignSelf: "flex-start", width: "100%", gap: metrics.space.xs, marginTop: runEdges.first ? 0 : -metrics.space.xs }}>
     {runEdges.first && <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
       {assistantIdentity?.avatar ?? <SessionAvatar status="history" variant="reply" />}
-      <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600", flexShrink: 1 })}>
+      <Text style={text(fonts.small + 1, { color: colors.text, weight: "600", flexShrink: 1 })}>
         {assistantIdentity?.name ?? resolveAssistantDisplayName(settings.assistantName)}
       </Text>
     </View>}
@@ -335,12 +337,9 @@ export function ChatRow({ row, expandedTools, onToggleTools, onOpenTool, onOpenR
   if (row.kind === "streaming") return <AssistantBubble content={row.text} reasoning={row.reasoningText} streaming onOpenReasoning={onOpenReasoning}
     onCopyText={onCopyText} onQuoteText={onQuoteText} runEdges={runEdges} />;
   if (row.kind === "date") {
-    const line = { flex: 1, height: 1, backgroundColor: colors.hairline };
-    return <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm, paddingVertical: metrics.space.xs }}>
-      <View style={line} />
-      <Text accessibilityRole="header" style={text(fonts.tiny, { color: colors.textSecondary })}>{row.label}</Text>
-      <View style={line} />
-    </View>;
+    return <Text accessibilityRole="header" style={text(fonts.tiny, {
+      color: colors.textTertiary, textAlign: "center", paddingVertical: metrics.space.xs,
+    })}>{row.label}</Text>;
   }
   if (row.kind === "pending" || row.kind === "turnDiff") return null;
   const tools = (items: readonly ChatToolItem[]) => <ToolCallGroup items={items}

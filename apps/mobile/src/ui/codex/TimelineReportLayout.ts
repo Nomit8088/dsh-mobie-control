@@ -35,7 +35,7 @@ export function reportRange({ start, end }: TimelineReport): string {
 
 /** One descending ruler for every column. Short intervals need a tap target,
  * and an overnight gap must not produce thousands of empty screenfuls. */
-export function reportLayout({ reports, periodsMs }: Pick<SessionTimelineValue, "reports" | "periodsMs">, unit: number) {
+export function reportLayout({ reports, periodsMs }: Pick<SessionTimelineValue, "reports" | "periodsMs">, unit: number, minHeight = 48) {
   const sorted = reports.filter(r => r.end > r.start).sort((a, b) => b.end - a.end);
   const sample = sorted.find(r => r.level === 0) ?? sorted[0];
   const base = periodsMs?.[0] || (sample ? sample.end - sample.start : MINUTE);
@@ -57,8 +57,8 @@ export function reportLayout({ reports, periodsMs }: Pick<SessionTimelineValue, 
       const report = sorted[cursor++]!;
       const top = Math.max(height, laneBottom.get(report.level) ?? 0);
       tops.set(report.id, top);
-      laneBottom.set(report.level, top + 48);
-      minBottom.set(report.start, Math.max(top + 48, minBottom.get(report.start) ?? 0));
+      laneBottom.set(report.level, top + minHeight);
+      minBottom.set(report.start, Math.max(top + minHeight, minBottom.get(report.start) ?? 0));
     }
     return { at, top: height, compressed: delta > 8 };
   });

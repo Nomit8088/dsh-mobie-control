@@ -2,7 +2,7 @@ import type { ArchivedFilter } from "@dsh-mobile/protocol";
 import { useRef, useState, type ReactNode } from "react";
 import { Animated, Modal, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from "react-native";
 import type { ScreenInsets } from "../hooks/useScreenInsets.ts";
-import { ArchiveIcon, CheckIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ClockIcon, DotIcon, RefreshIcon, SwapVerticalIcon } from "./icons.tsx";
+import { ArchiveIcon, ArrowUpIcon, CheckIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ClockIcon, RefreshIcon, SwapVerticalIcon } from "./icons.tsx";
 import { text } from "./Primitives.tsx";
 import { ARCHIVED_FILTER_OPTIONS, archivedFilterLabel, type ArchivedFilterOption } from "./session-organization.ts";
 import { useCodexColors, useCodexFonts } from "./tokens.ts";
@@ -61,7 +61,10 @@ export function HomeSessionMenu({ insets, disabled, byUpdate, onSort, filter, on
           setAnchor({ right: x + w, top: y, bottom: y + h });
         });
       }} style={({ pressed }) => [styles.trigger, { opacity: disabled || pressed ? 0.45 : 1 }]}>
-      {[0, 1, 2].map(id => <DotIcon key={id} size={4} color={colors.text} />)}
+      <View style={{ gap: 3 }}>
+        {[12, 9, 6].map(length => <View key={length} style={{ width: length, height: 2, borderRadius: 1, backgroundColor: colors.text }} />)}
+      </View>
+      <ArrowUpIcon size={14} color={colors.text} style={{ marginLeft: -4, transform: [{ rotate: "180deg" }] }} />
     </Pressable>
     {target && <Modal visible transparent animationType="none" statusBarTranslucent navigationBarTranslucent onRequestClose={close}>
       <Pressable accessibilityRole="button" accessibilityLabel="关闭会话菜单" onPress={close} style={StyleSheet.absoluteFill} />
@@ -95,7 +98,7 @@ export function HomeSessionMenu({ insets, disabled, byUpdate, onSort, filter, on
 }
 
 const styles = StyleSheet.create({
-  trigger: { width: 44, height: 44, flexDirection: "row", gap: 3, alignItems: "center", justifyContent: "center" },
+  trigger: { width: 44, height: 44, flexDirection: "row", alignItems: "center", justifyContent: "center" },
   menu: { position: "absolute", borderRadius: 16, borderWidth: StyleSheet.hairlineWidth, elevation: 6,
     shadowColor: "#000", shadowOpacity: 0.16, shadowRadius: 12, shadowOffset: { width: 0, height: 4 } },
   row: { minHeight: 48, paddingHorizontal: 12, paddingVertical: 8, flexDirection: "row", alignItems: "center", gap: 10, borderRadius: 12 },

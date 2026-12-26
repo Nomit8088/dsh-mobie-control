@@ -9,6 +9,7 @@
 | [CET-075 独立本地审核模型设计](../开发设计/CET-075%20【Bot】独立本地审核模型与增量部署.md) | [审核方式、旧偏好兼容和异常转人工](usage.md#在私聊中处理连续审批)，Android 真机待验 |
 | [手机控制](device-control.md) | 本地助手的资源授权、任务续接、Android 执行与数据边界 |
 | [视觉规范](ui-style.md) | 当前界面结构、主题、交互反馈与可访问性 |
+| [界面回归清单](ui-regression.md) | CET-074 入口变动、账号权限、状态、对应测试及需现场补验的场景 |
 | [App CHANGELOG](../../apps/mobile/CHANGELOG.md) | 源码变更与已记录的发布结果 |
 
 跨模块接口和运行范围见[协议](../shared/protocol.md)、[权限模型](../shared/security.md)与[现状表](../shared/feature-matrix.md)。发布规则见[独立发布](../releases.md)。

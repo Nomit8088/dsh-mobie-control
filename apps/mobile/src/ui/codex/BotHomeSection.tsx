@@ -1,5 +1,5 @@
-import { Fragment, useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Fragment, useEffect, useRef, useState } from "react";
+import { Pressable, StyleSheet, Text, View } from "react-native";
 import { BOT_PERSONAL_DEFAULT_AVATAR, type AppBotDirectoryItem, type BotCapabilityPack, type BotPersonalItem } from "@dsh-mobile/protocol";
 import { botAppearancePreference, botPrefKey, DEFAULT_BOT_HOME_PREFS, type BotHomePrefsState, type BotHomePrefsStore } from "../../store/bot-home-prefs.ts";
 import { botTargetKey, type MutedTargetRule, type UnreadEntry } from "../../store/notification-prefs.ts";
@@ -12,11 +12,12 @@ import { PersonalBotSettings } from "../../screens/PersonalBotSettings.tsx";
 import { botFolderMoveAction } from "./bot-folder-actions.ts";
 import { botRowPreviewSubtitle } from "./bot-ui-helpers.ts";
 import { BotAvatar } from "./BotAvatar.tsx";
-import { BotContextMenu, type BotContextMenuTarget } from "./BotContextMenu.tsx";
+import { BotContextMenu } from "./BotContextMenu.tsx";
 import { BotFolderMenu, type BotFolderMenuTarget } from "./BotFolderMenu.tsx";
 import { BotGroupContextMenu } from "./BotGroupContextMenu.tsx";
 import { BotGroupHomeSection, BotGroupPinnedTile } from "./BotGroupHomeSection.tsx";
-import { botHomeBlocks, homeGroupEntries, homeGroupSectionRows, projectHomePins, type HomeGroupEntry } from "./bot-home-view.ts";
+import { botHomeBlocks, homeGroupEntries, homeGroupSectionRows, projectHomePins } from "./bot-home-view.ts";
+import { formatRelativeTime } from "./home-sessions.ts";
 import { HomeLoading, useHomeFold } from "./HomeFeedback.tsx";
 import { RotatingChevron } from "./Motion.tsx";
 import { ActionButton, Badge, Card, Hint, text } from "./Primitives.tsx";
@@ -157,7 +158,9 @@ export function resolveDisplayBots(snapshot: BotStoreSnapshot | null, prefs = DE
     ];
   });
 
-  return ownedRows.concat([...runtimeByKey.values()]);
+  const rows = ownedRows.concat([...runtimeByKey.values()]);
+  const active = snapshot.active;
+  return active?.connectionState === "revoked" ? rows.filter(row => row.nodeId !== active.nodeId || row.botId !== active.botId) : rows;
 }
 
 export function botPresenceKind(row: DisplayBotRow): "online" | "warn" | "preparing" | "muted" {
@@ -168,23 +171,6 @@ export function botPresenceKind(row: DisplayBotRow): "online" | "warn" | "prepar
 }
 
 export { botRowPreviewSubtitle };
-
-function formatCompactTime(epochMs?: number): string | null {
-  if (epochMs === undefined || !Number.isFinite(epochMs)) return null;
-  const diff = Math.max(0, Date.now() - epochMs);
-  if (diff < 60_000) return "刚刚";
-  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
-  const date = new Date(epochMs);
-  const now = new Date();
-  if (
-    date.getFullYear() === now.getFullYear() &&
-    date.getMonth() === now.getMonth() &&
-    date.getDate() === now.getDate()
-  ) {
-    return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
-  }
-  return `${date.getMonth() + 1}/${date.getDate()}`;
-}
 
 function BotListSectionHeader({
   title,
@@ -220,7 +206,7 @@ function BotListSectionHeader({
       delayLongPress={320}
       style={({ pressed }) => [styles.groupHeader, { opacity: pressed ? 0.72 : 1 }]}
     >
-      <Text style={text(fonts.small, { color: colors.textSecondary, weight: "500" })}>{title}</Text>
+      <Text numberOfLines={1} style={text(fonts.small, { color: colors.textSecondary, weight: "600", flexShrink: 1 })}>{title}</Text>
       <Text style={text(fonts.tiny, { color: colors.textTertiary })}>{count}</Text>
       <RotatingChevron expanded={expanded} size={11} color={colors.textTertiary} />
       {trailing ? <Text style={text(fonts.micro, { color: colors.textTertiary, marginLeft: "auto" })}>{trailing}</Text> : null}
@@ -236,7 +222,7 @@ export interface BotHomeSectionProps {
   prefsStore: BotHomePrefsStore | null;
   /** True only when the current account also has DSH Workbench access. */
   hasWorkbench: boolean;
-  onOpenBot: (nodeId: string, botId: string) => void;
+  onOpenBot: (nodeId: string, botId: string, initialSettings?: boolean) => void;
   onCreateBot: () => void;
   onOpenDrawer?: () => void;
   onRefresh?: () => void;
@@ -250,16 +236,23 @@ export interface BotHomeSectionProps {
   onOpenGroup?: (target: BotGroupTarget) => void;
 }
 
-/**
- * Grok-inspired airy pure-Bot list, in `botHomeBlocks` order:
- *  - Top pinned big-avatar stage (local per-account pin), Bots and group chats mixed in pin order
- *  - 「群聊」: unpinned group chats under a collapsible header
- *  - Collapsible Bot sections. With no custom folder: "我的 Bot".
- *    After the first folder: user folders, then the residual "未分组" bucket.
- *  - Borderless full-bleed chat rows (NO Local Assistant card — Drawer-only)
- *  - Long-press context popover menu for Pin / Move / Workbench toggle / Personal settings / Delete;
- *    groups get a pin-only popover
- */
+export function canOpenBotSettings(row: DisplayBotRow, snapshot: BotStoreSnapshot | null) {
+  return !row.personalItem || (snapshot?.personal.scope != null &&
+    (row.personalState === "ready" || row.personalState === "failed" || row.personalState === "disabled"));
+}
+
+export function useBotHomeToast(visible: boolean, notify: BotHomeSectionProps["onToast"]) {
+  const active = useRef(visible);
+  useEffect(() => {
+    active.current = visible;
+    return () => { active.current = false; };
+  }, [visible]);
+  return (message: string, tone: "info" | "success" | "warn" | "error" = "info") => {
+    if (active.current) notify?.(message, tone);
+  };
+}
+
+/** Both orientations share one mixed pin stage above groups and the personal and authorized directories. */
 export function BotHomeSection({
   visible = true,
   snapshot,
@@ -271,7 +264,7 @@ export function BotHomeSection({
   onCreateBot,
   onOpenDrawer,
   onRefresh,
-  onToast,
+  onToast: notify,
   searchQuery = "",
   compact = false,
   groups,
@@ -282,25 +275,33 @@ export function BotHomeSection({
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const fold = useHomeFold();
+  const onToast = useBotHomeToast(visible, notify);
   const status = snapshot?.directoryStatus ?? "idle";
   const personal = snapshot?.personal;
   const refreshing = snapshot?.refreshingDirectory === true || personal?.refreshing === true;
   const unsupported = status === "unsupported";
 
   const [botsCollapsed, setBotsCollapsed] = useState(false);
+  const [authorizedCollapsed, setAuthorizedCollapsed] = useState(false);
   const [groupsCollapsed, setGroupsCollapsed] = useState(false);
   const [collapsedSearch, setCollapsedSearch] = useState<string | null>(null);
-  const [groupMenu, setGroupMenu] = useState<HomeGroupEntry | null>(null);
-  const [menuTarget, setMenuTarget] = useState<BotContextMenuTarget | null>(null);
+  const [groupKey, setGroupKey] = useState<string | null>(null);
+  const [menuKey, setMenuKey] = useState<string | null>(null);
   const [folderMenu, setFolderMenu] = useState<BotFolderMenuTarget | null>(null);
   const [settingsState, setSettingsState] = useState<{
-    item: BotPersonalItem;
+    key: string;
+    scope: number;
     initialPage: "identity" | "delete";
   } | null>(null);
 
   const allRows = resolveDisplayBots(snapshot, prefs);
   const pinnedSet = new Set(prefs.pinnedKeys);
-  const workbenchSet = new Set(prefs.workbenchKeys);
+  const menuRow = allRows.find(row => row.key === menuKey);
+  const menuTarget = menuRow ? { ...menuRow, pinned: pinnedSet.has(menuRow.key), shownInWorkbench: prefs.workbenchKeys.includes(menuRow.key) } : null;
+  const settingsRow = settingsState && settingsState.scope === personal?.scope
+    ? allRows.find(row => row.key === settingsState.key) : undefined;
+  const settingsItem = settingsRow && canOpenBotSettings(settingsRow, snapshot) &&
+    (settingsState?.initialPage === "delete" || settingsRow.personalState === "ready") ? settingsRow.personalItem : undefined;
   const projected = projectBotFolders(allRows, prefs.pinnedKeys, prefs.folders);
   const folderMode = projected.mode === "folders";
 
@@ -308,8 +309,16 @@ export function BotHomeSection({
   const needle = searchQuery.trim().toLowerCase();
   const searching = needle.length > 0;
   const searchResults = searching ? allRows.filter(row => row.displayName.toLowerCase().includes(needle)) : [];
-  const unpinnedBots = folderMode ? [] : projected.ungrouped;
+  const myBots = folderMode ? [] : projected.ungrouped.filter(row => row.personalItem);
+  const authorizedBots = folderMode ? [] : projected.ungrouped.filter(row => !row.personalItem);
   const groupEntries = groups ? homeGroupEntries(groups) : [];
+  const groupMenu = groupEntries.find(entry => entry.key === groupKey) ?? null;
+  useEffect(() => {
+    if (!visible || !menuRow) setMenuKey(null);
+    if (!visible || !groupMenu) setGroupKey(null);
+    if (!visible || !settingsItem) setSettingsState(null);
+    if (!visible) setFolderMenu(null);
+  }, [visible, menuKey, menuRow?.key, groupKey, groupMenu?.key, settingsState, settingsItem?.botId]);
   const pinnedItems = searching ? [] : projectHomePins(prefs.pinnedKeys, pinnedRows, groupEntries);
   const groupRows = homeGroupSectionRows(groupEntries, prefs.pinnedKeys, searchQuery);
   const blocks = botHomeBlocks({
@@ -332,7 +341,8 @@ export function BotHomeSection({
     ...(prefs.ungroupedCollapsed ? [] : projected.ungrouped),
   ] : [
     ...pinnedRows,
-    ...(botsCollapsed ? [] : unpinnedBots),
+    ...(botsCollapsed ? [] : myBots),
+    ...(authorizedCollapsed ? [] : authorizedBots),
   ];
   const livelyRowKey = visible && visibleRows.find(row => row.status === "online" && (row.personalState === undefined || row.personalState === "ready"))?.key;
 
@@ -353,7 +363,7 @@ export function BotHomeSection({
       ? personalBotError(personal.error)
       : null;
   const errorText =
-    status === "error" && snapshot?.directoryError
+    snapshot?.directoryError
       ? failureLabel(snapshot.directoryError, "读取 Bot 目录")
       : null;
 
@@ -361,44 +371,37 @@ export function BotHomeSection({
     !searching && groupEntries.length === 0 && !groups?.refreshing && !groups?.refreshingShared && !groups?.directoryError && !groups?.sharedError &&
     allRows.length === 0 &&
     !createIntent &&
-    !personal?.error &&
+    !personalNotice && !errorText &&
     (status === "ready" || unsupported) &&
     !personal?.refreshing;
 
-  const openMenuFor = (row: DisplayBotRow) => {
-    const canEdit = Boolean(row.personalItem && row.personalState === "ready");
-    const canDelete = Boolean(
-      row.personalItem &&
-        row.personalState !== "preparing" &&
-        row.personalState !== "deleting",
-    );
-    setMenuTarget({
-      key: row.key,
-      nodeId: row.nodeId,
-      botId: row.botId,
-      displayName: row.displayName,
-      avatar: row.avatar,
-      accessory: row.accessory,
-      canEditPersonal: canEdit,
-      canDeletePersonal: canDelete,
-      pinned: pinnedSet.has(row.key),
-      shownInWorkbench: workbenchSet.has(row.key),
-    });
+  const openMenuFor = (row: DisplayBotRow) => setMenuKey(row.key);
+  const openPersonalSettings = (initialPage: "identity" | "delete") => {
+    setMenuKey(null);
+    if (!menuTarget || personal?.scope == null) return;
+    const latest = botStore.findPersonalBot(menuTarget.nodeId, menuTarget.botId);
+    if (!latest || botStore.getSnapshot().personal.scope !== personal.scope ||
+      !(latest.state === "ready" || (initialPage === "delete" && (latest.state === "failed" || latest.state === "disabled")))) return;
+    setSettingsState({ key: menuTarget.key, scope: personal.scope, initialPage });
   };
 
-  const openPersonalSettings = (target: BotContextMenuTarget, initialPage: "identity" | "delete") => {
-    const latest = botStore.findPersonalBot(target.nodeId, target.botId);
-    setMenuTarget(null);
-    if (!latest) {
-      onOpenBot(target.nodeId, target.botId);
-      return;
-    }
-    setSettingsState({ item: latest, initialPage });
+  const saveFolderFailed = () => onToast("分组设置未保存，请重试", "error");
+  const togglePin = (key: string, title: string) => {
+    setMenuKey(null);
+    setGroupKey(null);
+    void prefsStore?.togglePinned(key, !pinnedSet.has(key)).then(pinned => {
+      if (!pinned) {
+        if (key === groupKey) setGroupsCollapsed(false);
+        else if (menuRow?.personalItem) setBotsCollapsed(false);
+        else setAuthorizedCollapsed(false);
+      }
+      onToast(pinned ? `已将「${title}」置顶` : `已取消置顶「${title}」`);
+    }, error => onToast(error instanceof RangeError ? "置顶已满，请先取消一项置顶" : "置顶设置未保存，请重试", "error"));
   };
 
-  const renderRow = (row: DisplayBotRow) => {
+  const renderRow = (row: DisplayBotRow, index: number) => {
     const presence = botPresenceKind(row);
-    const timeText = formatCompactTime(row.lastMessageAt);
+    const timeText = formatRelativeTime(row.lastMessageAt, Date.now());
     const subtitle = botRowPreviewSubtitle(row);
     const directGatewayOffline =
       row.status === "offline" &&
@@ -443,16 +446,17 @@ export function BotHomeSection({
           styles.botRow,
           compact && styles.compactRow,
           {
-            backgroundColor: pressed ? colors.bgRow : "transparent",
+            backgroundColor: pressed ? colors.v2Soft : "transparent",
             opacity: isMuted ? 0.8 : 1,
           },
         ]}
       >
-        <BotAvatar avatar={row.avatar} accessory={row.accessory} name={row.displayName} size={compact ? 38 : 46} presence={presence}
+        <BotAvatar avatar={row.avatar} accessory={row.accessory} name={row.displayName} size={compact ? 38 : 46} presence={directGatewayOffline ? "online" : presence}
           motion={row.key === livelyRowKey ? { idle: true } : undefined} />
-        <View style={styles.rowBody}>
+        <View style={[styles.rowBody, { paddingVertical: compact ? metrics.space.xs : metrics.space.md,
+          borderTopWidth: index ? StyleSheet.hairlineWidth : 0, borderTopColor: colors.hairline }]}>
           <View style={styles.rowTop}>
-            <Text numberOfLines={1} style={text(fonts.title, { color: colors.text, weight: "600", flex: 1 })}>
+            <Text numberOfLines={1} style={text(fonts.title, { color: colors.text, weight: "600", flexGrow: 1, flexShrink: 1, minWidth: "36%" })}>
               {row.displayName}
             </Text>
             {statusBadge ? <Badge label={statusBadge.label} tone={statusBadge.tone} /> : null}
@@ -477,7 +481,7 @@ export function BotHomeSection({
 
   const pinnedTiles = pinnedItems.map(item => {
     if (item.kind === "group") {
-      return <BotGroupPinnedTile key={item.key} entry={item.entry} compact={compact} unread={unread} mutedTargets={mutedTargets} onOpen={openGroup} onMenu={setGroupMenu} />;
+      return <BotGroupPinnedTile key={item.key} entry={item.entry} unread={unread} mutedTargets={mutedTargets} onOpen={openGroup} onMenu={entry => setGroupKey(entry.key)} />;
     }
     const row = item.row;
     const targetKey = botTargetKey(row.nodeId, row.botId);
@@ -499,15 +503,15 @@ export function BotHomeSection({
         onLongPress={() => openMenuFor(row)}
         delayLongPress={320}
         style={({ pressed }) => [
-          compact ? [styles.pinnedChip, { borderColor: colors.hairline }] : styles.pinnedTile,
+          styles.pinnedTile,
           {
-            backgroundColor: pressed ? colors.bgRow : compact ? colors.bgElevated : "transparent",
+            backgroundColor: pressed ? colors.v2Soft : "transparent",
             opacity: row.status === "offline" ? 0.8 : 1,
           },
         ]}
       >
         <View style={{ position: "relative" }}>
-          <BotAvatar avatar={row.avatar} accessory={row.accessory} name={row.displayName} size={compact ? 36 : 74} pinBadge
+          <BotAvatar avatar={row.avatar} accessory={row.accessory} name={row.displayName} size={74} pinBadge
             motion={row.key === livelyRowKey ? { idle: true } : undefined} />
           {unreadCount > 0 ? (
             <View style={[styles.unreadBadge, styles.pinnedUnread, isNotificationMuted
@@ -519,8 +523,7 @@ export function BotHomeSection({
             </View>
           ) : null}
         </View>
-        <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600", maxWidth: compact ? 120 : 92,
-          textAlign: compact ? "left" : "center" })}>
+        <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600", maxWidth: 92, textAlign: "center" })}>
           {row.displayName}
         </Text>
       </Pressable>
@@ -554,7 +557,8 @@ export function BotHomeSection({
         <View style={styles.noticePad}>
           <Card style={{ gap: metrics.space.sm }}>
             <Text style={text(fonts.small, { color: colors.warn, weight: "600" })}>{errorText}</Text>
-            {allRows.length > 0 ? <Hint>当前展示本机加密缓存的 Bot 列表，可点击查看离线历史。</Hint> : null}
+            {allRows.length > 0 ? <Hint>{snapshot?.cachedBots.length && !snapshot.bots.length
+              ? "有缓存的 Bot 可点击查看离线历史。" : "当前展示上次读取的 Bot 列表。"}</Hint> : null}
             {onRefresh ? (
               <ActionButton
                 label={refreshing ? "正在刷新…" : "重新加载"}
@@ -567,6 +571,11 @@ export function BotHomeSection({
           </Card>
         </View>
       ) : null}
+      {(groups?.directoryError || groups?.sharedError) && onRefresh && !errorText && !personalNotice ? (
+        <View style={styles.noticePad}>
+          <ActionButton label="重新加载群聊" size="sm" onPress={onRefresh} disabled={groups.refreshing || groups.refreshingShared} style={{ alignSelf: "flex-start" }} />
+        </View>
+      ) : null}
     </>
   );
 
@@ -576,23 +585,21 @@ export function BotHomeSection({
       {createIntent ? (
         <View style={[styles.intentBar, { backgroundColor: colors.bgElevated, borderColor: colors.borderStrong }]}>
           <View style={{ flex: 1, gap: 2 }}>
-            <Text style={text(fonts.small, { color: colors.warn, weight: "600" })}>有 1 个个人 Bot 创建请求待确认</Text>
+            <Text style={text(fonts.small, { color: colors.warn, weight: "600" })}>
+              {createIntent.target ? "Bot 已创建，继续保存设置" : "有 1 个个人 Bot 创建请求待确认"}
+            </Text>
             <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textSecondary })}>
               {createIntent.displayName}
             </Text>
           </View>
-          <ActionButton label="继续创建" size="sm" variant="primary" onPress={onCreateBot} />
+          <ActionButton label={createIntent.target ? "继续保存" : "继续创建"} size="sm" variant="primary" onPress={onCreateBot} />
         </View>
       ) : null}
 
       {blocks.map(block => {
         switch (block.kind) {
           case "pinned":
-            return compact ? (
-              <ScrollView key="pinned" horizontal keyboardShouldPersistTaps="handled" fadingEdgeLength={16} contentContainerStyle={styles.pinnedStrip}>
-                {pinnedTiles}
-              </ScrollView>
-            ) : <View key="pinned" style={styles.pinnedStage}>{pinnedTiles}</View>;
+            return <View key="pinned" style={styles.pinnedStage}>{pinnedTiles}</View>;
           case "groups":
             return (
               <BotGroupHomeSection
@@ -610,7 +617,7 @@ export function BotHomeSection({
                   else setGroupsCollapsed(value => !value);
                 }}
                 onOpen={openGroup}
-                onMenu={setGroupMenu}
+                onMenu={entry => setGroupKey(entry.key)}
               />
             );
           case "botStatus":
@@ -631,7 +638,7 @@ export function BotHomeSection({
                   expanded={expanded}
                   accessibilityLabel={`分组 ${group.folder.name}，${group.rows.length} 个 Bot`}
                   trailing={index === 0 ? quotaLabel : undefined}
-                  onToggle={() => { fold(); void prefsStore?.setFolderCollapsed(group.folder.id, expanded); }}
+                  onToggle={() => { fold(); void prefsStore?.setFolderCollapsed(group.folder.id, expanded).catch(saveFolderFailed); }}
                   onLongPress={() => setFolderMenu({
                     id: group.folder.id,
                     name: group.folder.name,
@@ -658,19 +665,27 @@ export function BotHomeSection({
                   count={projected.ungrouped.length}
                   expanded={!prefs.ungroupedCollapsed}
                   accessibilityLabel={`未分组，${projected.ungrouped.length} 个 Bot`}
-                  onToggle={() => { fold(); void prefsStore?.setUngroupedCollapsed(!prefs.ungroupedCollapsed); }}
+                  onToggle={() => { fold(); void prefsStore?.setUngroupedCollapsed(!prefs.ungroupedCollapsed).catch(saveFolderFailed); }}
                 />
                 {!prefs.ungroupedCollapsed ? projected.ungrouped.map(renderRow) : null}
               </View>
             );
           case "bots":
             return (
-              <View key="bots" style={styles.groupBlock}>
-                <BotListSectionHeader title="我的 Bot" count={unpinnedBots.length} expanded={!botsCollapsed}
-                  accessibilityLabel={`我的 Bot，${unpinnedBots.length} 个${quotaLabel ? `，${quotaLabel}` : ""}`}
-                  trailing={quotaLabel} onToggle={() => { fold(); setBotsCollapsed(value => !value); }} />
-                {!botsCollapsed ? unpinnedBots.map(renderRow) : null}
-              </View>
+              <Fragment key="bots">
+                {myBots.length > 0 && <View style={styles.groupBlock}>
+                  <BotListSectionHeader title="我的 Bot" count={myBots.length} expanded={!botsCollapsed}
+                    accessibilityLabel={`我的 Bot，${myBots.length} 个${quotaLabel ? `，${quotaLabel}` : ""}`}
+                    trailing={quotaLabel} onToggle={() => { fold(); setBotsCollapsed(value => !value); }} />
+                  {!botsCollapsed && myBots.map(renderRow)}
+                </View>}
+                {authorizedBots.length > 0 && <View style={styles.groupBlock}>
+                  <BotListSectionHeader title="已授权 Bot" count={authorizedBots.length} expanded={!authorizedCollapsed}
+                    accessibilityLabel={`已授权 Bot，${authorizedBots.length} 个`}
+                    trailing={myBots.length ? undefined : quotaLabel} onToggle={() => { fold(); setAuthorizedCollapsed(value => !value); }} />
+                  {!authorizedCollapsed && authorizedBots.map(renderRow)}
+                </View>}
+              </Fragment>
             );
         }
       })}
@@ -702,38 +717,25 @@ export function BotHomeSection({
         </View>
       ) : null}
 
-      {/* Long-Press Floating Context Menu */}
+      {visible && <>
       <BotContextMenu
         visible={menuTarget !== null}
         target={menuTarget}
-        allowWorkbenchToggle={hasWorkbench}
-        onClose={() => setMenuTarget(null)}
-        folderMove={botFolderMoveAction(prefs, prefsStore, menuTarget, () => setMenuTarget(null), onToast)}
-        onTogglePin={() => {
-          if (!menuTarget || !prefsStore) return;
-          const target = menuTarget;
-          setMenuTarget(null);
-          void prefsStore.togglePinned(target.key).then(pinned => {
-            onToast?.(pinned ? `已将「${target.displayName}」置顶` : `已取消置顶「${target.displayName}」`, "info");
-          });
-        }}
-        onToggleWorkbench={
-          hasWorkbench && prefsStore
-            ? () => {
-                if (!menuTarget) return;
-                const target = menuTarget;
-                setMenuTarget(null);
-                void prefsStore.toggleWorkbench(target.key).then(shown => {
-                  onToast?.(
-                    shown ? `已在工作台显示「${target.displayName}」` : `已从工作台移除「${target.displayName}」`,
-                    "info",
-                  );
-                });
-              }
-            : undefined
-        }
-        onEditIdentity={menuTarget?.canEditPersonal ? () => openPersonalSettings(menuTarget, "identity") : undefined}
-        onDelete={menuTarget?.canDeletePersonal ? () => openPersonalSettings(menuTarget, "delete") : undefined}
+        onClose={() => setMenuKey(null)}
+        folderMove={botFolderMoveAction(prefs, prefsStore, menuTarget, () => setMenuKey(null), onToast)}
+        onTogglePin={menuTarget && prefsStore ? () => togglePin(menuTarget.key, menuTarget.displayName) : undefined}
+        onToggleWorkbench={hasWorkbench && prefsStore && menuTarget ? () => {
+          setMenuKey(null);
+          void prefsStore.toggleWorkbench(menuTarget.key, !menuTarget.shownInWorkbench).then(shown => {
+            onToast(shown ? `已将「${menuTarget.displayName}」添加到工作台` : `已从工作台移除「${menuTarget.displayName}」`);
+          }, error => onToast(error instanceof RangeError ? "常用 Bot 已满，请先移除一项" : "常用 Bot 设置未保存，请重试", "error"));
+        } : undefined}
+        onOpenSettings={menuTarget && canOpenBotSettings(menuTarget, snapshot) ? () => {
+          setMenuKey(null);
+          onOpenBot(menuTarget.nodeId, menuTarget.botId, true);
+        } : undefined}
+        onEditIdentity={menuTarget?.personalState === "ready" && personal?.scope != null ? () => openPersonalSettings("identity") : undefined}
+        onDelete={menuTarget?.personalItem && canOpenBotSettings(menuTarget, snapshot) ? () => openPersonalSettings("delete") : undefined}
       />
       <BotFolderMenu
         visible={folderMenu !== null}
@@ -745,57 +747,50 @@ export function BotHomeSection({
           if (!target || !prefsStore) return;
           setFolderMenu(null);
           void prefsStore.renameFolder(target.id, name).then(result => {
-            if (!result.ok) onToast?.(folderNameErrorLabel(result.error), "warn");
-            else onToast?.(`已重命名为「${name}」`, "info");
-          });
+            if (!result.ok) onToast(folderNameErrorLabel(result.error), "warn");
+            else onToast(`已重命名为「${name}」`);
+          }, saveFolderFailed);
         }}
         onMove={direction => {
           const target = folderMenu;
           if (!target || !prefsStore) return;
           setFolderMenu(null);
-          void prefsStore.moveFolder(target.id, direction);
+          void prefsStore.moveFolder(target.id, direction).catch(saveFolderFailed);
         }}
         onDelete={() => {
           const target = folderMenu;
           if (!target || !prefsStore) return;
           setFolderMenu(null);
           void prefsStore.deleteFolder(target.id).then(() => {
-            onToast?.(`已删除分组「${target.name}」`, "info");
-          });
+            onToast(`已删除分组「${target.name}」`);
+          }, saveFolderFailed);
         }}
       />
 
       <BotGroupContextMenu
         target={groupMenu}
         pinned={groupMenu !== null && pinnedSet.has(groupMenu.key)}
-        onClose={() => setGroupMenu(null)}
+        onClose={() => setGroupKey(null)}
         onTogglePin={() => {
-          const target = groupMenu;
-          if (!target || !prefsStore) return;
-          setGroupMenu(null);
-          void prefsStore.togglePinned(target.key).then(pinned => {
-            onToast?.(pinned ? `已将「${target.title}」置顶` : `已取消置顶「${target.title}」`, "info");
-          });
+          if (groupMenu) togglePin(groupMenu.key, groupMenu.title);
         }}
       />
 
-      {settingsState && personal?.scope != null ? (
+      {settingsState && settingsItem ? (
         <PersonalBotSettings
           visible
-          item={botStore.findPersonalBot(settingsState.item.nodeId, settingsState.item.botId) ?? settingsState.item}
-          scope={personal.scope}
+          item={settingsItem}
+          scope={settingsState.scope}
           store={botStore}
           prefsStore={prefsStore}
-          savedAccessory={botAppearancePreference(prefs, botPrefKey(settingsState.item.nodeId, settingsState.item.botId))?.accessory ?? null}
+          savedAccessory={botAppearancePreference(prefs, settingsState.key)?.accessory ?? null}
           instructionsAvailable={false}
           initialPage={settingsState.initialPage}
-          onDeleted={() => {
-            const key = botPrefKey(settingsState.item.nodeId, settingsState.item.botId);
-            void prefsStore?.removeKey(key);
-          }}
+          onDeleted={() => { void prefsStore?.removeKey(settingsState.key); }}
           onClose={() => setSettingsState(null)}
         />
       ) : null}
+      </>}
     </View>
   );
 }
@@ -817,30 +812,17 @@ const styles = StyleSheet.create({
     gap: metrics.space.sm,
   },
   pinnedStage: {
+    width: "100%",
+    maxWidth: 298,
+    alignSelf: "center",
     flexDirection: "row",
     flexWrap: "wrap",
     justifyContent: "center",
-    paddingHorizontal: metrics.space.lg,
-    paddingTop: metrics.space.sm,
-    paddingBottom: metrics.space.md,
-    gap: metrics.space.lg,
-  },
-  pinnedStrip: {
-    paddingHorizontal: metrics.space.xl,
-    paddingVertical: metrics.space.xs,
-    gap: metrics.space.sm,
-  },
-  pinnedChip: {
-    minHeight: 48,
-    flexDirection: "row",
-    alignItems: "center",
-    paddingHorizontal: metrics.space.sm,
-    gap: metrics.space.sm,
-    borderWidth: 1,
-    borderRadius: metrics.radius.card,
+    marginVertical: 10,
+    rowGap: metrics.space.md,
   },
   pinnedTile: {
-    width: 96,
+    width: "50%",
     alignItems: "center",
     gap: metrics.space.sm,
     paddingVertical: metrics.space.xs,
@@ -848,8 +830,8 @@ const styles = StyleSheet.create({
   },
   unreadBadge: {
     minWidth: 18,
-    height: 18,
-    borderRadius: 9,
+    minHeight: 18,
+    borderRadius: 18,
     paddingHorizontal: 5,
     alignItems: "center",
     justifyContent: "center",
@@ -858,7 +840,7 @@ const styles = StyleSheet.create({
   pinnedUnread: {
     position: "absolute",
     top: -2,
-    right: -4,
+    right: -3,
   },
   noticePad: {
     paddingHorizontal: metrics.space.lg,
@@ -881,14 +863,12 @@ const styles = StyleSheet.create({
   botRow: {
     minHeight: 68,
     paddingHorizontal: metrics.space.xl,
-    paddingVertical: metrics.space.sm + 2,
     flexDirection: "row",
     alignItems: "center",
     gap: metrics.space.md,
   },
   compactRow: {
     minHeight: 52,
-    paddingVertical: metrics.space.xs,
   },
   rowBody: {
     flex: 1,
@@ -897,8 +877,10 @@ const styles = StyleSheet.create({
   },
   rowTop: {
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
-    gap: metrics.space.sm,
+    columnGap: metrics.space.sm,
+    rowGap: metrics.space.xs,
   },
   emptyStage: {
     paddingHorizontal: metrics.space.xxl,

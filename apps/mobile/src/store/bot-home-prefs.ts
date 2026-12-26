@@ -112,6 +112,10 @@ function validBotKey(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= MAX_KEY_CHARS && !/[\p{Cc}\p{Cs}]/u.test(value);
 }
 
+function isGroupKey(key: string): boolean {
+  return key.startsWith("group:") || key.startsWith("shared:");
+}
+
 function sanitizeKeyList(raw: unknown): readonly string[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
@@ -140,7 +144,7 @@ export function parseBotHomePrefs(raw: string | null): BotHomePrefsState {
     const folders = parseBotFolderState(rec);
     return {
       pinnedKeys: sanitizeKeyList(rec.pinnedKeys),
-      workbenchKeys: sanitizeKeyList(rec.workbenchKeys),
+      workbenchKeys: sanitizeKeyList(rec.workbenchKeys).filter(key => !isGroupKey(key)),
       homeMode,
       workbenchBotsCollapsed: rec.workbenchBotsCollapsed === true,
       folders: folders.folders,
@@ -213,8 +217,8 @@ export interface BotHomePrefsStore {
   subscribe(listener: () => void): () => void;
   getSnapshot(): BotHomePrefsState;
   load(): Promise<BotHomePrefsState>;
-  togglePinned(key: string): Promise<boolean>;
-  toggleWorkbench(key: string): Promise<boolean>;
+  togglePinned(key: string, pinned?: boolean): Promise<boolean>;
+  toggleWorkbench(key: string, shown?: boolean): Promise<boolean>;
   setHomeMode(mode: DualHomeMode): Promise<void>;
   setWorkbenchBotsCollapsed(collapsed: boolean): Promise<void>;
   createFolder(name: string, initialKey?: string): Promise<{ ok: true; id: string } | { ok: false; error: FolderNameError }>;
@@ -265,34 +269,42 @@ export function createBotHomePrefsStore(
   };
 
   function loadPreferences(): Promise<void> {
-    prefsLoad ??= (async () => {
-      try {
-        const raw = await storage.get(storageKey);
-        snapshot = {
-          ...parseBotHomePrefs(raw),
-          appearances: snapshot.appearances,
-          dismissedThreadSuggestions: snapshot.dismissedThreadSuggestions,
-        };
-      } catch {
-        // Keep defaults if the current account's preferences cannot be read.
-      }
+    prefsLoad ??= storage.get(storageKey).then(raw => {
+      snapshot = {
+        ...parseBotHomePrefs(raw),
+        appearances: snapshot.appearances,
+        dismissedThreadSuggestions: snapshot.dismissedThreadSuggestions,
+      };
       loaded = true;
       emit();
-    })();
+    }).finally(() => { prefsLoad = undefined; });
     return prefsLoad;
   }
 
-  const commit = async (updater: (current: BotHomePrefsState) => BotHomePrefsState): Promise<void> => {
-    if (!loaded) await loadPreferences();
-    const next = updater(snapshot);
-    snapshot = next;
-    const persisted = serializeBotHomePrefs(next);
-    queue = queue
-      .then(() => storage.set(storageKey, persisted))
-      .catch(() => undefined);
-    emit();
-    await queue;
-  };
+  function commit(updater: (current: BotHomePrefsState) => BotHomePrefsState): Promise<void> {
+    // Compute against the last successful write so a failed edit cannot leak into a later one.
+    const write = queue.then(async () => {
+      if (!loaded) await loadPreferences();
+      const next = updater(snapshot);
+      if (next === snapshot) return;
+      const persisted = serializeBotHomePrefs(next);
+      if (persisted.length > MAX_RECORD_CHARS) throw new Error("Bot home preferences too large");
+      await storage.set(storageKey, persisted);
+      snapshot = { ...next, appearances: snapshot.appearances, dismissedThreadSuggestions: snapshot.dismissedThreadSuggestions };
+      emit();
+    });
+    queue = write.catch(() => {});
+    return write;
+  }
+
+  async function updateFolder(mutate: (current: BotFolderState) => FolderMutation): Promise<FolderMutation> {
+    let result: FolderMutation;
+    await commit(current => {
+      result = mutate(folderSlice(current));
+      return result.ok ? applyFolderSlice(current, result.state) : current;
+    });
+    return result!;
+  }
 
   function loadAppearances(): Promise<void> {
     if (appearanceLoaded) return Promise.resolve();
@@ -363,88 +375,77 @@ export function createBotHomePrefsStore(
       const appearance = loadAppearances().catch(() => {});
       const suggestions = loadSuggestions().catch(() => {});
       await queue;
-      if (!loaded) await loadPreferences();
+      if (!loaded) await loadPreferences().catch(() => {});
       await appearance;
       await suggestions;
       return snapshot;
     },
-    async togglePinned(key) {
-      if (!key || key.length > MAX_KEY_CHARS) return false;
+    async togglePinned(key, pinned) {
+      if (!validBotKey(key)) throw new Error("Invalid pin key");
       let nextPinned = false;
       await commit(current => {
         const exists = current.pinnedKeys.includes(key);
-        nextPinned = !exists;
+        nextPinned = pinned ?? !exists;
+        if (nextPinned === exists) return current;
+        if (nextPinned && current.pinnedKeys.length >= MAX_KEYS) throw new RangeError("Pin limit");
         const pinnedKeys = exists
           ? current.pinnedKeys.filter(item => item !== key)
-          : [key, ...current.pinnedKeys].slice(0, MAX_KEYS);
-        return { ...current, pinnedKeys };
+          : [key, ...current.pinnedKeys];
+        const next = { ...current, pinnedKeys };
+        if (nextPinned || isGroupKey(key) || !current.folders.length) return next;
+        const folder = current.folders.find(item => item.botKeys.includes(key));
+        return applyFolderSlice(next, folder ? setBotFolderCollapsed(current, folder.id, false) : setUngroupedCollapsed(current, false));
       });
       return nextPinned;
     },
-    async toggleWorkbench(key) {
-      if (!key || key.length > MAX_KEY_CHARS) return false;
+    async toggleWorkbench(key, shown) {
+      if (!validBotKey(key) || isGroupKey(key)) throw new Error("Invalid workbench Bot key");
       let nextShown = false;
       await commit(current => {
         const exists = current.workbenchKeys.includes(key);
-        nextShown = !exists;
+        nextShown = shown ?? !exists;
+        if (nextShown === exists) return current;
+        if (nextShown && current.workbenchKeys.length >= MAX_KEYS) throw new RangeError("Workbench Bot limit");
         const workbenchKeys = exists
           ? current.workbenchKeys.filter(item => item !== key)
-          : [...current.workbenchKeys, key].slice(0, MAX_KEYS);
-        return { ...current, workbenchKeys };
+          : [...current.workbenchKeys, key];
+        return { ...current, workbenchKeys, workbenchBotsCollapsed: !nextShown && current.workbenchBotsCollapsed };
       });
       return nextShown;
     },
     async setHomeMode(mode) {
-      if (snapshot.homeMode === mode && loaded) return;
-      await commit(current => ({ ...current, homeMode: mode }));
+      await commit(current => current.homeMode === mode ? current : { ...current, homeMode: mode }).catch(() => {});
     },
     async setWorkbenchBotsCollapsed(collapsed) {
-      if (snapshot.workbenchBotsCollapsed === collapsed && loaded) return;
-      await commit(current => ({ ...current, workbenchBotsCollapsed: collapsed }));
+      await commit(current => current.workbenchBotsCollapsed === collapsed ? current : { ...current, workbenchBotsCollapsed: collapsed });
     },
     async createFolder(name, initialKey) {
-      if (!loaded) await loadPreferences();
-      const id = createBotFolderId(snapshot.folders);
-      const next = addBotFolder(folderSlice(snapshot), name, initialKey, id);
-      if (!next.ok) return next;
-      await commit(current => applyFolderSlice(current, next.state));
-      return { ok: true, id: next.folderId };
+      const next = await updateFolder(current => addBotFolder(current, name, initialKey, createBotFolderId(current.folders)));
+      return next.ok ? { ok: true, id: next.folderId } : next;
     },
     async moveBot(key, folderId) {
-      const slice = folderSlice(snapshot);
-      if (moveBotToFolder(slice, key, folderId) === slice) return false;
-      await commit(current => applyFolderSlice(current, moveBotToFolder(folderSlice(current), key, folderId)));
-      return true;
+      let moved = false;
+      await commit(current => {
+        const next = applyFolderSlice(current, moveBotToFolder(folderSlice(current), key, folderId));
+        moved = next !== current;
+        return next;
+      });
+      return moved;
     },
     async renameFolder(id, name) {
-      const preview = renameBotFolder(folderSlice(snapshot), id, name);
-      if (!preview.ok) return { ok: false, error: preview.error };
-      const settled = { current: preview as FolderMutation };
-      await commit(current => {
-        const next = renameBotFolder(folderSlice(current), id, name);
-        settled.current = next;
-        return next.ok ? applyFolderSlice(current, next.state) : current;
-      });
-      return settled.current.ok ? { ok: true as const } : { ok: false as const, error: settled.current.error };
+      const next = await updateFolder(current => renameBotFolder(current, id, name));
+      return next.ok ? { ok: true } : next;
     },
     async deleteFolder(id) {
-      const slice = folderSlice(snapshot);
-      if (deleteBotFolder(slice, id) === slice) return;
       await commit(current => applyFolderSlice(current, deleteBotFolder(folderSlice(current), id)));
     },
     async moveFolder(id, direction) {
-      const slice = folderSlice(snapshot);
-      if (moveBotFolder(slice, id, direction) === slice) return;
       await commit(current => applyFolderSlice(current, moveBotFolder(folderSlice(current), id, direction)));
     },
     async setFolderCollapsed(id, collapsed) {
-      const slice = folderSlice(snapshot);
-      if (setBotFolderCollapsed(slice, id, collapsed) === slice) return;
       await commit(current => applyFolderSlice(current, setBotFolderCollapsed(folderSlice(current), id, collapsed)));
     },
     async setUngroupedCollapsed(collapsed) {
-      const slice = folderSlice(snapshot);
-      if (setUngroupedCollapsed(slice, collapsed) === slice) return;
       await commit(current => applyFolderSlice(current, setUngroupedCollapsed(folderSlice(current), collapsed)));
     },
     setAppearance,
@@ -461,14 +462,14 @@ export function createBotHomePrefsStore(
       const prefix = `${key}:`;
       const clearSuggestions = updateSuggestions(current => current.some(item => item.startsWith(prefix))
         ? current.filter(item => !item.startsWith(prefix)) : current).catch(() => {});
-      const inFolder = snapshot.folders.some(folder => folder.botKeys.includes(key));
-      if (snapshot.pinnedKeys.includes(key) || snapshot.workbenchKeys.includes(key) || inFolder) {
-        await commit(current => applyFolderSlice({
+      await commit(current => {
+        if (!current.pinnedKeys.includes(key) && !current.workbenchKeys.includes(key) && !current.folders.some(folder => folder.botKeys.includes(key))) return current;
+        return applyFolderSlice({
           ...current,
           pinnedKeys: current.pinnedKeys.filter(item => item !== key),
           workbenchKeys: current.workbenchKeys.filter(item => item !== key),
-        }, removeBotKeyFromFolders(folderSlice(current), key)));
-      }
+        }, removeBotKeyFromFolders(folderSlice(current), key));
+      }).catch(() => {});
       await clearAppearance;
       await clearSuggestions;
     },

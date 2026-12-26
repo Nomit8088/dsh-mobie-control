@@ -173,7 +173,7 @@ test("T04/T14 二次确认前改选，旧预览消失且仅能拒绝", () => {
 });
 
 test("T04/T12/T13 仅在前台有权且收到当前选择时显示，进度不触发额外探测", () => {
-  const body = screen.slice(screen.indexOf("const isConnected = active?"), screen.indexOf("const taskCenterOpen ="));
+  const body = screen.match(/const revoked = [^;]+;/)[0] + screen.slice(screen.indexOf("const isConnected = active?"), screen.indexOf("const taskCenterOpen ="));
   const context = { threadId: "thread" }, choice = { intentId: "intent" };
   const spacesSnapshot = { items: [], turnRoutes: {}, threadRoutes: {} };
   const active = { context, connectionState: "connected", tasks: { items: [], summaryItems: [] }, messages: [], pendingConfirmations: [],
@@ -194,6 +194,8 @@ test("T04/T12/T13 仅在前台有权且收到当前选择时显示，进度不�
   context.negotiatedCaps.push(BOT_CAP_PERSONAL);
   assert.equal(run(true).needsDsh, true);
   assert.ok(!run(false).routeChoice);
+  active.connectionState = "revoked";
+  assert.ok(!run(true).routeChoice);
   active.connectionState = "disconnected";
   assert.ok(!run(true).routeChoice);
   active.connectionState = "connected";

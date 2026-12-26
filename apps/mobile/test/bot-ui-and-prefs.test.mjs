@@ -91,6 +91,76 @@ test("bot-home-prefs isolates accounts and persists pin, workbench, mode, and cl
   assert.deepEqual(reloadedA.getSnapshot().workbenchKeys, []);
 });
 
+test("CET-074 取消置顶回到原分组，工作台重复移除不反向添加，群聊不能进入工作台", async () => {
+  const storage = createMemoryStore();
+  const scope = { platformOrigin: "https://platform.example.com", accountId: "acc_shortcuts" };
+  const store = createBotHomePrefsStore(storage, scope);
+  const key = botPrefKey("bn_first", "writer");
+  const { id } = await store.createFolder("写作", key);
+  await store.setFolderCollapsed(id, true);
+  await store.setWorkbenchBotsCollapsed(true);
+  await Promise.all([store.togglePinned(key, true), store.toggleWorkbench(key, true)]);
+  assert.equal(store.getSnapshot().workbenchBotsCollapsed, false);
+  await Promise.all([store.toggleWorkbench(key, false), store.toggleWorkbench(key, false)]);
+  assert.deepEqual(store.getSnapshot().workbenchKeys, []);
+  assert.deepEqual(store.getSnapshot().pinnedKeys, [key]);
+  await store.toggleWorkbench(key, true);
+  await store.togglePinned(key, false);
+  const restored = await createBotHomePrefsStore(storage, scope).load();
+  assert.deepEqual(restored.folders[0].botKeys, [key]);
+  assert.equal(restored.folders[0].collapsed, false);
+  assert.deepEqual(restored.workbenchKeys, [key]);
+  assert.deepEqual(restored.pinnedKeys, []);
+  for (const prefix of ["group:", "shared:"]) await assert.rejects(store.toggleWorkbench(prefix + key, true));
+  assert.deepEqual(parseBotHomePrefs(JSON.stringify({ version: 1, workbenchKeys: ["group:x:y", "shared:x:y", key] })).workbenchKeys, [key]);
+});
+
+test("CET-074 读写失败不覆盖偏好，后续保存不夹带失败的置顶、常用项和分组", async () => {
+  const storage = createMemoryStore();
+  const scope = { platformOrigin: "https://platform.example.com", accountId: "acc_storage" };
+  const key = botPrefKey("bn_first", "writer");
+  const saved = createBotHomePrefsStore(storage, scope);
+  await saved.togglePinned(key);
+  const store = createBotHomePrefsStore(storage, scope);
+  const { get, set } = storage;
+  storage.get = async () => { throw new Error("read failed"); };
+  await store.load();
+  await assert.rejects(store.toggleWorkbench(key, true), /read failed/);
+  storage.get = get;
+  assert.deepEqual((await store.load()).pinnedKeys, [key]);
+  storage.set = async () => { throw new Error("write failed"); };
+  await assert.rejects(store.togglePinned(key, false), /write failed/);
+  await assert.rejects(store.toggleWorkbench(key, true), /write failed/);
+  await assert.rejects(store.createFolder("不应保存", key), /write failed/);
+  await store.setHomeMode("bots");
+  assert.equal(store.getSnapshot().homeMode, "workbench");
+  assert.deepEqual(store.getSnapshot().pinnedKeys, [key]);
+  assert.deepEqual(store.getSnapshot().workbenchKeys, []);
+  storage.set = set;
+  await Promise.all([store.createFolder("工作"), store.createFolder("生活"), store.setHomeMode("bots")]);
+  const restored = await createBotHomePrefsStore(storage, scope).load();
+  assert.equal(restored.homeMode, "bots");
+  assert.deepEqual(restored.pinnedKeys, [key]);
+  assert.deepEqual(restored.workbenchKeys, []);
+  assert.deepEqual(restored.folders.map(folder => folder.name), ["工作", "生活"]);
+});
+
+test("CET-074 满 64 项不误报添加成功，也不静默挤掉已有项", async () => {
+  const storage = createMemoryStore();
+  const scope = { platformOrigin: "https://platform.example.com", accountId: "acc_full" };
+  const keys = Array.from({ length: 64 }, (_, i) => botPrefKey("bn_first", `bot_${i}`));
+  await storage.set(botHomePrefsStorageKey(scope), JSON.stringify({ version: 1, pinnedKeys: keys, workbenchKeys: keys }));
+  const store = createBotHomePrefsStore(storage, scope);
+  const extra = botPrefKey("bn_second", "bot_0");
+  await assert.rejects(store.toggleWorkbench(extra, true), RangeError);
+  await assert.rejects(store.togglePinned(extra, true), RangeError);
+  assert.deepEqual(store.getSnapshot().pinnedKeys, keys);
+  assert.deepEqual(store.getSnapshot().workbenchKeys, keys);
+  await store.toggleWorkbench(keys[0], false);
+  assert.equal(await store.toggleWorkbench(extra, true), true);
+  assert.deepEqual(store.getSnapshot().workbenchKeys, [...keys.slice(1), extra]);
+});
+
 test("parseBotHomePrefs falls back safely on malformed input", () => {
   assert.deepEqual(parseBotHomePrefs(null), DEFAULT_BOT_HOME_PREFS);
   assert.deepEqual(parseBotHomePrefs("not-json"), DEFAULT_BOT_HOME_PREFS);

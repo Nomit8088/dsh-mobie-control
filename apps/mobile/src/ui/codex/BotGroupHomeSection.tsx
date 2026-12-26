@@ -5,19 +5,21 @@ import type { BotGroupTarget } from "../../store/bot-group-store.ts";
 import { groupTargetKey, type MutedTargetRule, type UnreadEntry } from "../../store/notification-prefs.ts";
 import { BotAvatar, BotPinBadge } from "./BotAvatar.tsx";
 import type { HomeGroupEntry } from "./bot-home-view.ts";
+import { formatRelativeTime } from "./home-sessions.ts";
 import { RotatingChevron } from "./Motion.tsx";
 import { Badge, Hint, text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
-export function GroupAvatarStack({ members, size = 32 }: { members: readonly BotGroupBotView[]; size?: number }) {
+export function GroupAvatarStack({ members, size = 32, showCount = true }: { members: readonly BotGroupBotView[]; size?: number; showCount?: boolean }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const active = members.filter(member => member.status === "active");
   return <View importantForAccessibility="no-hide-descendants" style={styles.avatars}>
+    {active.length === 0 && <Text style={text(fonts.title, { color: colors.textSecondary, weight: "600", minWidth: size, textAlign: "center" })}>群</Text>}
     {active.slice(0, 3).map((member, index) => <View key={member.botId} style={{ marginLeft: index === 0 ? 0 : -8 }}>
       <BotAvatar name={member.displayName} avatar={member.avatar} size={size} />
     </View>)}
-    {active.length > 3 ? <Text style={text(fonts.tiny, { color: colors.textSecondary, marginLeft: 2 })}>+{active.length - 3}</Text> : null}
+    {showCount && active.length > 3 ? <Text style={text(fonts.tiny, { color: colors.textSecondary, marginLeft: 2 })}>+{active.length - 3}</Text> : null}
   </View>;
 }
 
@@ -58,46 +60,49 @@ export function BotGroupHomeSection({ rows, expanded, directoryError, sharedErro
       onPress={onToggle}
       style={({ pressed }) => [styles.header, { opacity: pressed ? 0.72 : 1 }]}
     >
-      <Text style={text(fonts.small, { color: colors.textSecondary, weight: "500" })}>群聊</Text>
+      <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>群聊</Text>
       <Text style={text(fonts.tiny, { color: colors.textTertiary })}>{rows.length}</Text>
       <RotatingChevron expanded={expanded} size={11} color={colors.textTertiary} />
     </Pressable> : null}
-    {expanded ? rows.map(entry => {
+    {expanded ? rows.map((entry, index) => {
       const running = entry.kind === "personal" && entry.summary.running;
       const kindLabel = entry.kind === "shared" ? "协作群" : "个人群";
       const preview = groupPreview(entry);
+      const time = entry.kind === "personal" ? formatRelativeTime(entry.summary.latestMessage?.createdAt, Date.now()) : undefined;
       const targetKey = groupTargetKey(entry.target.nodeId, entry.target.groupId, entry.kind === "shared");
       const unreadCount = unread?.[targetKey]?.count ?? 0;
       const muted = mutedTargets?.[targetKey]?.muted === true;
       const unreadLabel = unreadCount > 99 ? "99+" : String(unreadCount);
       const unreadA11y = unreadCount > 0 ? `${unreadCount} 条未读${muted ? "（已静音）" : ""}` : null;
       return <Pressable key={entry.key} accessibilityRole="button"
-        accessibilityLabel={[entry.title, kindLabel, running ? "正在回复" : null, unreadA11y, preview].filter(Boolean).join("，")}
+        accessibilityLabel={[entry.title, kindLabel, running ? "正在回复" : null, unreadA11y, time, preview].filter(Boolean).join("，")}
         accessibilityHint={MENU_HINT}
         accessibilityActions={MENU_ACTION}
         onAccessibilityAction={event => { if (event.nativeEvent.actionName === "longpress") onMenu(entry); }}
         onPress={() => onOpen(entry.target)}
         onLongPress={() => onMenu(entry)}
         delayLongPress={320}
-        style={({ pressed }) => [styles.row, compact && styles.compactRow, { backgroundColor: pressed ? colors.bgRow : "transparent" }]}>
+        style={({ pressed }) => [styles.row, compact && styles.compactRow, { backgroundColor: pressed ? colors.v2Soft : "transparent" }]}>
         <GroupAvatarStack members={entry.members} size={compact ? 28 : 32} />
-        <View style={styles.rowBody}>
+        <View style={[styles.rowBody, { paddingVertical: compact ? metrics.space.xs : metrics.space.md,
+          borderTopWidth: index ? StyleSheet.hairlineWidth : 0, borderTopColor: colors.hairline }]}>
           <View style={styles.rowTitle}>
             <Text numberOfLines={1} style={text(fonts.title, { color: colors.text, weight: "600", flexShrink: 1 })}>{entry.title}</Text>
             <Badge label={kindLabel} tone="muted" />
             {running ? <Badge label="回复中" tone="online" /> : null}
+            {time && <Text style={text(fonts.tiny, { color: colors.textTertiary, marginLeft: "auto" })}>{time}</Text>}
+            {unreadCount > 0 ? (
+              <View style={[styles.unreadBadge, !time && { marginLeft: "auto" }, muted
+                ? { backgroundColor: colors.bgPill, borderWidth: 1, borderColor: colors.borderStrong }
+                : { backgroundColor: colors.danger }]}>
+                <Text style={text(fonts.micro, { color: muted ? colors.textTertiary : colors.invert, weight: "700" })}>
+                  {unreadLabel}
+                </Text>
+              </View>
+            ) : null}
           </View>
           <Text numberOfLines={1} style={text(fonts.small, { color: colors.textSecondary })}>{preview}</Text>
         </View>
-        {unreadCount > 0 ? (
-          <View style={[styles.unreadBadge, muted
-            ? { backgroundColor: colors.bgPill, borderWidth: 1, borderColor: colors.borderStrong }
-            : { backgroundColor: colors.danger }]}>
-            <Text style={text(fonts.micro, { color: muted ? colors.textTertiary : colors.invert, weight: "700" })}>
-              {unreadLabel}
-            </Text>
-          </View>
-        ) : null}
       </Pressable>;
     }) : null}
     {directoryError ? <Hint accessibilityLiveRegion="polite" style={styles.hint}>{directoryError}</Hint> : null}
@@ -106,9 +111,8 @@ export function BotGroupHomeSection({ rows, expanded, directoryError, sharedErro
 }
 
 /** Pin-stage tile for a group: avatar stack, title and the same star badge as pinned Bots. */
-export function BotGroupPinnedTile({ entry, compact, unread, mutedTargets, onOpen, onMenu }: {
+export function BotGroupPinnedTile({ entry, unread, mutedTargets, onOpen, onMenu }: {
   entry: HomeGroupEntry;
-  compact: boolean;
   unread?: Readonly<Record<string, UnreadEntry>>;
   mutedTargets?: Readonly<Record<string, MutedTargetRule>>;
   onOpen: (target: BotGroupTarget) => void;
@@ -116,7 +120,6 @@ export function BotGroupPinnedTile({ entry, compact, unread, mutedTargets, onOpe
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
-  const stage = compact ? 36 : 74;
   const targetKey = groupTargetKey(entry.target.nodeId, entry.target.groupId, entry.kind === "shared");
   const unreadCount = unread?.[targetKey]?.count ?? 0;
   const muted = mutedTargets?.[targetKey]?.muted === true;
@@ -131,14 +134,11 @@ export function BotGroupPinnedTile({ entry, compact, unread, mutedTargets, onOpe
     onPress={() => onOpen(entry.target)}
     onLongPress={() => onMenu(entry)}
     delayLongPress={320}
-    style={({ pressed }) => [
-      compact ? [styles.pinnedChip, { borderColor: colors.hairline }] : styles.pinnedTile,
-      { backgroundColor: pressed ? colors.bgRow : compact ? colors.bgElevated : "transparent" },
-    ]}
+    style={({ pressed }) => [styles.pinnedTile, { backgroundColor: pressed ? colors.v2Soft : "transparent" }]}
   >
-    <View style={[compact ? styles.pinnedStackCompact : styles.pinnedStack, !compact && { backgroundColor: colors.bgElevated, borderColor: colors.hairline }]}>
-      <GroupAvatarStack members={entry.members} size={compact ? 22 : 28} />
-      <BotPinBadge size={stage} />
+    <View style={[styles.pinnedStack, { backgroundColor: colors.v2Soft, borderColor: colors.hairline }]}>
+      <GroupAvatarStack members={entry.members} size={28} showCount={false} />
+      <BotPinBadge size={74} />
       {unreadCount > 0 ? (
         <View style={[styles.unreadBadge, styles.pinnedUnread, muted
           ? { backgroundColor: colors.bgPill, borderWidth: 1, borderColor: colors.borderStrong }
@@ -149,8 +149,7 @@ export function BotGroupPinnedTile({ entry, compact, unread, mutedTargets, onOpe
         </View>
       ) : null}
     </View>
-    <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600", maxWidth: compact ? 120 : 92,
-      textAlign: compact ? "left" : "center" })}>
+    <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600", maxWidth: 92, textAlign: "center" })}>
       {entry.title}
     </Text>
   </Pressable>;
@@ -160,17 +159,13 @@ const styles = StyleSheet.create({
   section: { marginTop: metrics.space.xs },
   header: { minHeight: 44, paddingHorizontal: metrics.space.xl, flexDirection: "row", alignItems: "center", gap: metrics.space.xs + 2 },
   avatars: { flexDirection: "row", alignItems: "center", flexShrink: 0 },
-  row: { minHeight: 68, flexDirection: "row", alignItems: "center", gap: metrics.space.md,
-    paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.sm + 2 },
-  compactRow: { minHeight: 52, paddingVertical: metrics.space.xs },
+  row: { minHeight: 68, flexDirection: "row", alignItems: "center", gap: metrics.space.md, paddingHorizontal: metrics.space.xl },
+  compactRow: { minHeight: 52 },
   rowBody: { flex: 1, minWidth: 0, gap: 3 },
-  rowTitle: { flexDirection: "row", alignItems: "center", gap: metrics.space.xs },
+  rowTitle: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: metrics.space.xs },
   hint: { paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.xs },
-  pinnedTile: { width: 96, alignItems: "center", gap: metrics.space.sm, paddingVertical: metrics.space.xs, borderRadius: metrics.radius.card },
-  pinnedChip: { minHeight: 48, flexDirection: "row", alignItems: "center", paddingHorizontal: metrics.space.sm, gap: metrics.space.sm,
-    borderWidth: 1, borderRadius: metrics.radius.card },
+  pinnedTile: { width: "50%", alignItems: "center", gap: metrics.space.sm, paddingVertical: metrics.space.xs, borderRadius: metrics.radius.card },
   pinnedStack: { width: 74, height: 74, borderRadius: 24, borderWidth: StyleSheet.hairlineWidth, alignItems: "center", justifyContent: "center", position: "relative" },
-  pinnedStackCompact: { height: 36, minWidth: 36, paddingRight: 6, justifyContent: "center", position: "relative" },
-  unreadBadge: { minWidth: 20, height: 20, borderRadius: 10, paddingHorizontal: 6, alignItems: "center", justifyContent: "center", flexShrink: 0 },
-  pinnedUnread: { position: "absolute", top: -4, right: -4 },
+  unreadBadge: { minWidth: 18, minHeight: 18, borderRadius: 18, paddingHorizontal: 5, alignItems: "center", justifyContent: "center", flexShrink: 0 },
+  pinnedUnread: { position: "absolute", top: -2, right: -3 },
 });

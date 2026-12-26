@@ -329,6 +329,50 @@ test("T09/T10 对端归档复核原详情，删除和撤权立即清空，不重
   assert.deepEqual(active().threads, [main]);
 });
 
+test("CET-074 关闭派发时先到的话题失效通知不能覆盖关闭回执或恢复旧权限", async t => {
+  const { store, data, active, view, topic, activeSockets, rpcCalls } = await fixture(t);
+  data.topics = [topic];
+  await store.refreshThreads();
+  await store.openCoordTopic(topic.threadId);
+  assert.ok(view()?.detail);
+  const start = rpcCalls.length;
+  let finish;
+  data.override = (method, args, reply) => {
+    if (method !== "bot/dsh/connection" || args.action !== "toggle") return;
+    finish = () => reply({ botEnabled: false, hosts: data.hosts });
+    return true;
+  };
+  const disabling = store.dshConnection(active().context, { action: "toggle", botEnabled: false });
+  await waitFor(() => finish);
+  // A policy update can reach the watch before the RPC returns. Drain the same socket before delivering the receipt.
+  [...activeSockets][0].send(encodeBotFrame({ t: "bot/coord/changed", goalId: BOT_COORD_TOPICS_RESET, revision: 0, lastSeq: 0 }));
+  await store.connection.rpc("bot/thread/list", {});
+  const hidden = !store.supportsCoordTopics() && !view() && !store.coord.getSnapshot();
+  finish();
+  assert.equal((await disabling).botEnabled, false);
+  assert.ok(hidden);
+  assert.equal(active().dshAccess.hosts.size, 0);
+  assert.deepEqual(active().threads, [main]);
+  assert.deepEqual(rpcCalls.slice(start).filter(c => c.method === "bot/dsh/connection").map(c => c.args),
+    [{ action: "toggle", botEnabled: false }]);
+});
+
+test("CET-074 派发关闭回执不符时不报成功、不重放，重新核权后才能恢复话题", async t => {
+  const { store, data, active, topic, rpcCalls } = await fixture(t);
+  data.topics = [topic];
+  await store.refreshThreads();
+  const context = active().context;
+  const start = rpcCalls.length;
+  // This node still reports enabled, contrary to the requested change.
+  await assert.rejects(store.dshConnection(context, { action: "toggle", botEnabled: false }), /Invalid DSH connection response/);
+  assert.equal(store.supportsCoordTopics(), false);
+  assert.equal(store.coord.getSnapshot(), null);
+  assert.deepEqual(active().threads, [main]);
+  assert.equal((await store.dshConnection(context, { action: "list" })).botEnabled, true);
+  assert.equal(store.supportsCoordTopics(), true);
+  assert.deepEqual(rpcCalls.slice(start).filter(c => c.method === "bot/dsh/connection").map(c => c.args.action), ["toggle", "list"]);
+});
+
 test("T12/T14 空间授权丢失、恢复被拒、断线均移除已展示的详情和摘要", async t => {
   for (const reason of ["space", "denied", "offline"]) {
     const { store, data, active, view, topic, dropSockets } = await fixture(t, { spaces: true });

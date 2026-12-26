@@ -1,6 +1,7 @@
 import { usePopover } from "./usePopover.ts";
 import { useEffect, useState } from "react";
-import { Animated, KeyboardAvoidingView, Modal, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
+import { Animated, KeyboardAvoidingView, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import type { BotPersonalItem } from "@dsh-mobile/protocol";
 import { folderNameErrorLabel, folderNameIssue, normalizeFolderName } from "../../store/bot-folders.ts";
 import type { BotAppearance } from "../../theme/bot-appearance.ts";
 import type { BotFolderMoveAction } from "./bot-folder-actions.ts";
@@ -13,6 +14,7 @@ import {
   FolderPlusIcon,
   GearIcon,
   LaptopIcon,
+  PencilIcon,
   PinIcon,
   TrashIcon,
 } from "./icons.tsx";
@@ -24,8 +26,8 @@ export interface BotContextMenuTarget extends BotAppearance {
   readonly nodeId: string;
   readonly botId: string;
   readonly displayName: string;
-  readonly canEditPersonal: boolean;
-  readonly canDeletePersonal: boolean;
+  readonly nodeDisplayName: string;
+  readonly personalState?: BotPersonalItem["state"];
   readonly pinned: boolean;
   readonly shownInWorkbench: boolean;
 }
@@ -33,28 +35,24 @@ export interface BotContextMenuTarget extends BotAppearance {
 export interface BotContextMenuProps {
   visible: boolean;
   target: BotContextMenuTarget | null;
-  /** True only when the signed-in account has Workbench access. */
-  allowWorkbenchToggle: boolean;
   onClose: () => void;
-  onTogglePin: () => void;
+  onTogglePin?: (() => void) | undefined;
   onToggleWorkbench?: (() => void) | undefined;
+  onOpenSettings?: (() => void) | undefined;
   onEditIdentity?: (() => void) | undefined;
   onDelete?: (() => void) | undefined;
   /** Present when this account can save a local folder choice. */
   folderMove?: BotFolderMoveAction | undefined;
 }
 
-/**
- * Grok-inspired floating context popover launched by long-pressing any Bot
- * (either in the top pinned stage or the Bot list / Workbench Bots group).
- */
+/** Long-press actions for Bot rows, pins and Workbench shortcuts. */
 export function BotContextMenu({
   visible,
   target: selection,
-  allowWorkbenchToggle,
   onClose,
   onTogglePin,
   onToggleWorkbench,
+  onOpenSettings,
   onEditIdentity,
   onDelete,
   folderMove,
@@ -86,8 +84,9 @@ export function BotContextMenu({
     folderMove.onCreate(normalizeFolderName(draft));
   }
 
-  const subtitleParts = ["我的 Bot"];
-  if (allowWorkbenchToggle && target.shownInWorkbench) subtitleParts.push("已在工作台显示");
+  const subtitleParts = [target.personalState ? "我的 Bot" : "已授权 Bot"];
+  if (target.nodeDisplayName && target.nodeDisplayName !== subtitleParts[0]) subtitleParts.push(target.nodeDisplayName);
+  if (onToggleWorkbench && target.shownInWorkbench) subtitleParts.push("已在工作台显示");
 
   return (
     <Modal visible transparent animationType="none" statusBarTranslucent onRequestClose={page === "root" ? onClose : () => setPage(page === "create" ? "move" : "root")}>
@@ -110,6 +109,7 @@ export function BotContextMenu({
             },
           ]}
         >
+          <ScrollView keyboardShouldPersistTaps="handled">
           {page === "root" ? <>
             <View style={[styles.header, { borderBottomColor: colors.hairline }]}>
               <BotAvatar avatar={target.avatar} accessory={target.accessory} name={target.displayName} size={32} />
@@ -123,11 +123,11 @@ export function BotContextMenu({
               </View>
             </View>
 
-            <MenuRow
+            {onTogglePin && <MenuRow
               icon={<PinIcon size={16} color={colors.textSecondary} />}
               label={target.pinned ? "取消置顶" : "置顶"}
               onPress={onTogglePin}
-            />
+            />}
 
             {folderMove ? (
               <MenuRow
@@ -138,24 +138,33 @@ export function BotContextMenu({
               />
             ) : null}
 
-            {allowWorkbenchToggle && onToggleWorkbench && (
+            {onToggleWorkbench && (
               <MenuRow
                 icon={<LaptopIcon size={16} color={colors.textSecondary} />}
-                label={target.shownInWorkbench ? "从工作台移除" : "在工作台显示"}
+                label={target.shownInWorkbench ? "从工作台移除" : "添加到工作台"}
                 onPress={onToggleWorkbench}
               />
             )}
 
-            {target.canEditPersonal && onEditIdentity && (
+            {onOpenSettings && (
               <MenuRow
                 icon={<GearIcon size={16} color={colors.textSecondary} />}
+                label="Bot 设置"
+                chevron
+                onPress={onOpenSettings}
+              />
+            )}
+
+            {onEditIdentity && (
+              <MenuRow
+                icon={<PencilIcon size={16} color={colors.textSecondary} />}
                 label="名称与头像"
                 chevron
                 onPress={onEditIdentity}
               />
             )}
 
-            {target.canDeletePersonal && onDelete && (
+            {onDelete && (
               <>
                 <View style={[styles.sep, { backgroundColor: colors.hairline }]} />
                 <MenuRow
@@ -222,12 +231,13 @@ export function BotContextMenu({
                 returnKeyType="done"
                 onSubmitEditing={submitCreate}
                 underlineColorAndroid="transparent"
-                style={[styles.input, text(fonts.body, { color: colors.text }), { borderColor: colors.border, backgroundColor: colors.bgElevated }]}
+                style={[styles.input, text(fonts.body, { color: colors.text }), { borderColor: colors.border, backgroundColor: colors.v2Soft }]}
               />
               {nameError ? <Text style={text(fonts.micro, { color: colors.danger, paddingHorizontal: metrics.space.md })}>{nameError}</Text> : null}
               <ActionButton label="完成" size="sm" variant="primary" onPress={submitCreate} style={{ alignSelf: "stretch", marginHorizontal: metrics.space.md, marginTop: metrics.space.sm }} />
             </>
           ) : null}
+          </ScrollView>
         </Animated.View>
       </KeyboardAvoidingView>
       </Animated.View>
@@ -249,10 +259,10 @@ function MoveChoice({ icon, label, selected, onPress }: {
       accessibilityLabel={label}
       accessibilityState={{ selected }}
       onPress={onPress}
-      style={({ pressed }) => [styles.row, { backgroundColor: pressed ? colors.bgRow : "transparent" }]}
+      style={({ pressed }) => [styles.row, { backgroundColor: pressed ? colors.v2Soft : selected ? colors.v2Tint : "transparent" }]}
     >
       <View style={styles.rowIcon} importantForAccessibility="no-hide-descendants">{icon}</View>
-      <Text numberOfLines={1} style={text(fonts.body, { color: colors.text, weight: selected ? "700" : "500", flex: 1 })}>{label}</Text>
+      <Text style={text(fonts.body, { color: selected ? colors.replyActionInk : colors.text, weight: selected ? "700" : "500", flex: 1 })}>{label}</Text>
     </Pressable>
   );
 }
@@ -279,13 +289,13 @@ export function MenuRow({
       onPress={onPress}
       style={({ pressed }) => [
         styles.row,
-        { backgroundColor: pressed ? colors.bgRow : "transparent" },
+        { backgroundColor: pressed ? colors.v2Soft : "transparent" },
       ]}
     >
       <View style={styles.rowIcon} importantForAccessibility="no-hide-descendants">
         {icon}
       </View>
-      <Text numberOfLines={1} style={text(fonts.body, { color: danger ? colors.danger : colors.text, weight: "500", flex: 1 })}>
+      <Text style={text(fonts.body, { color: danger ? colors.danger : colors.text, weight: "500", flex: 1 })}>
         {label}
       </Text>
       {chevron ? <ChevronRightIcon size={12} color={colors.textTertiary} /> : null}
@@ -302,7 +312,8 @@ const styles = StyleSheet.create({
   },
   popover: {
     width: "100%",
-    maxWidth: 276,
+    maxWidth: 322,
+    maxHeight: "92%",
     borderRadius: 22,
     borderWidth: 1,
     padding: metrics.space.sm,
@@ -324,7 +335,7 @@ const styles = StyleSheet.create({
     gap: 2,
   },
   row: {
-    minHeight: 46,
+    minHeight: 50,
     flexDirection: "row",
     alignItems: "center",
     gap: metrics.space.md,

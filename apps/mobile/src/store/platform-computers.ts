@@ -23,7 +23,7 @@ export function isComputerIcon(value: unknown): value is ComputerIconKey {
   return typeof value === "string" && Object.hasOwn(computerIcons, value);
 }
 
-function validName(value: string): boolean {
+export function isValidComputerName(value: string): boolean {
   return value.length <= COMPUTER_NAME_LIMIT * 2 && [...value].length <= COMPUTER_NAME_LIMIT
     && !/[\u0000-\u001f\u007f-\u009f\ud800-\udfff]/u.test(value);
 }
@@ -33,7 +33,7 @@ function parsePreference(raw: string | null): DisplayPreference {
   const value = JSON.parse(raw) as Record<string, unknown> | null;
   if (!value || value.version !== 1) throw new Error("unknown computer display schema");
   const name = typeof value.displayNameOverride === "string" ? value.displayNameOverride.trim() : "";
-  return { displayNameOverride: validName(name) ? name : "", iconKey: isComputerIcon(value.iconKey) ? value.iconKey : defaults.iconKey };
+  return { displayNameOverride: isValidComputerName(name) ? name : "", iconKey: isComputerIcon(value.iconKey) ? value.iconKey : defaults.iconKey };
 }
 
 type Owner = Pick<PlatformSessionRecord, "platformId" | "platformOrigin" | "accountId" | "loginSessionId" | "deviceKeyFingerprint">;
@@ -233,7 +233,7 @@ export class PlatformComputers {
     const owner = this.owner;
     const name = patch.displayNameOverride?.trim();
     if (!owner || owner.loginSessionId !== loginSessionId || !this.canEdit(owner, hostId)
-      || (name !== undefined && !validName(name)) || (patch.iconKey !== undefined && !isComputerIcon(patch.iconKey))) return false;
+      || (name !== undefined && !isValidComputerName(name)) || (patch.iconKey !== undefined && !isComputerIcon(patch.iconKey))) return false;
     const key = computerDisplayStorageKey(owner, hostId);
     let saved = false;
     try {

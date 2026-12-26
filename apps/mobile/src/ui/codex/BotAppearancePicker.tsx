@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { Image, Pressable, ScrollView, Text, TextInput, View, type ViewStyle } from "react-native";
+import { Image, Pressable, ScrollView, Text, TextInput, useWindowDimensions, View } from "react-native";
 import { BOT_PERSONAL_MAX_NAME, type BotPersonalAvatar } from "@dsh-mobile/protocol";
 import { AVATAR_PRESETS, botAvatarPreset } from "../../theme/appearance-identity.ts";
 import { BOT_AVATAR_ACCESSORIES, type BotAppearance, type BotAvatarAccessory } from "../../theme/bot-appearance.ts";
@@ -25,29 +25,19 @@ interface BotAppearancePickerProps {
   /** Landscape create-bot: portrait on the left, fields and the pinned action on the right. */
   arrangement?: "stack" | "aside";
   leading?: ReactNode;
+  afterAppearance?: ReactNode;
   footer?: ReactNode;
 }
 
-const APPEARANCE_TILE_SIZE = 44;
-const PORTRAIT_COLUMNS = 5;
-const PORTRAIT_COLUMN_GAP = metrics.space.lg;
-const PORTRAIT_GRID: ViewStyle = {
-  alignSelf: "center",
-  width: "100%",
-  maxWidth: PORTRAIT_COLUMNS * APPEARANCE_TILE_SIZE + (PORTRAIT_COLUMNS - 1) * PORTRAIT_COLUMN_GAP,
-  justifyContent: "center",
-  columnGap: PORTRAIT_COLUMN_GAP,
-  rowGap: metrics.space.md,
-};
-
 /** A large preview, an optional name field, and separate role and accessory choices. */
 export function BotAppearancePicker({
-  name, appearance, onChange, disabled, subtitle, caption, children, arrangement = "stack", leading, footer,
+  name, appearance, onChange, disabled, subtitle, caption, children, arrangement = "stack", leading, afterAppearance, footer,
 }: BotAppearancePickerProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const haptic = useHaptics();
   const { reduceMotion } = useTheme();
+  const { width } = useWindowDimensions();
   const presetId = botAvatarPreset(appearance.avatar);
   const selectedPreset = AVATAR_PRESETS.find(preset => preset.id === presetId) ?? AVATAR_PRESETS[0];
   const selectedAccessory = BOT_AVATAR_ACCESSORIES.find(option => option.id === appearance.accessory) ?? BOT_AVATAR_ACCESSORIES[0];
@@ -74,11 +64,11 @@ export function BotAppearancePicker({
   }
 
   const hero = (
-    <View style={{ alignItems: "center", gap: metrics.space.xs, paddingTop: metrics.space.xs }}>
+    <View style={{ alignItems: "center", gap: metrics.space.xs }}>
       <Pressable accessibilityRole="button" accessible={!disabled && !reduceMotion} disabled={disabled || reduceMotion}
         accessibilityLabel={`让${name.trim() || selectedPreset.label}点头问好`}
         onPress={() => { haptic("light"); setPicked(undefined); setIntro(requestAvatarMotion("greet")); }}>
-        <AvatarPortrait preset={selectedPreset.id} size={arrangement === "aside" ? 148 : 140}
+        <AvatarPortrait preset={selectedPreset.id} size={width < 356 ? 96 : 140}
           accessory={selectedAccessory.id} motion={heroMotion} />
       </Pressable>
       {caption || subtitle ? (
@@ -100,7 +90,7 @@ export function BotAppearancePicker({
   const tracks = <>
       {children}
 
-      <AppearanceTrack label="角色" optionsStyle={PORTRAIT_GRID}>
+      <AppearanceTrack label="头像" selected={selectedPreset.label}>
         {AVATAR_PRESETS.map(preset => {
           const selected = preset.id === selectedPreset.id;
           return (
@@ -117,19 +107,20 @@ export function BotAppearancePicker({
         })}
       </AppearanceTrack>
 
-      <AppearanceTrack label="配件">
+      <AppearanceTrack label="装饰" selected={selectedAccessory.id ? selectedAccessory.label : "无装饰"}>
         {BOT_AVATAR_ACCESSORIES.map(({ id, label }) => (
-          <AppearanceTile key={id ?? "none"} label={label} selected={id === selectedAccessory.id} disabled={disabled}
+          <AppearanceTile key={id ?? "none"} label={id ? label : "无装饰"} selected={id === selectedAccessory.id} disabled={disabled}
             onPress={() => selectAccessory(id)}>
             {id === null ? (
-              <CircleCloseIcon size={20} color={colors.textSecondary} />
+              <CircleCloseIcon size={21} color={selectedAccessory.id ? colors.textSecondary : colors.replyActionInk} />
             ) : (
               <Image source={BOT_PICKER_ACCESSORY_IMAGES[id]} fadeDuration={0} resizeMode="contain"
-                style={{ width: 30, height: 30 }} />
+                style={{ width: 32, height: 32 }} />
             )}
           </AppearanceTile>
         ))}
       </AppearanceTrack>
+      {afterAppearance}
   </>;
   if (arrangement === "aside") {
     return (
@@ -149,23 +140,32 @@ export function BotAppearancePicker({
     );
   }
   return (
-    <View style={{ gap: metrics.space.md }}>
+    <View style={{ gap: width < 356 ? metrics.space.sm : metrics.space.md }}>
       {hero}
       {tracks}
     </View>
   );
 }
 
-function AppearanceTrack({ label, optionsStyle, children }: { label: string; optionsStyle?: ViewStyle; children: ReactNode }) {
+export function BotFieldLabel({ label, detail, invalid }: { label: string; detail: string; invalid?: boolean }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   return (
-    <View style={{ gap: metrics.space.xs }}>
-      <Text accessibilityRole="header" style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>{label}</Text>
+    <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "baseline", justifyContent: "space-between", columnGap: metrics.space.sm }}>
+      <Text accessibilityRole="header" style={text(fonts.body, { color: colors.text, weight: "600" })}>{label}</Text>
+      <Text style={text(fonts.tiny, { color: invalid ? colors.danger : colors.textTertiary })}>{detail}</Text>
+    </View>
+  );
+}
+
+function AppearanceTrack({ label, selected, children }: { label: string; selected: string; children: ReactNode }) {
+  return (
+    <View style={{ gap: metrics.space.sm }}>
+      <BotFieldLabel label={label} detail={selected} />
       <View
         accessibilityRole="radiogroup"
         accessibilityLabel={label}
-        style={[{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.xs }, optionsStyle]}
+        style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "center", alignSelf: "center", width: "100%", maxWidth: 7 * 52, rowGap: metrics.space.xs }}
       >
         {children}
       </View>
@@ -188,13 +188,13 @@ function AppearanceTile({ label, selected, disabled, onPress, children }: {
       accessibilityState={{ checked: selected, disabled }}
       disabled={disabled}
       onPress={onPress}
+      containerStyle={{ width: "14.2857%", aspectRatio: 1, minWidth: 44, maxWidth: 52 }}
       style={({ pressed }) => ({
-        width: APPEARANCE_TILE_SIZE,
-        height: APPEARANCE_TILE_SIZE,
-        borderRadius: APPEARANCE_TILE_SIZE / 2,
-        borderWidth: 1.5,
-        borderColor: selected ? colors.borderStrong : "transparent",
-        backgroundColor: "transparent",
+        flex: 1,
+        borderRadius: 13,
+        borderWidth: 1.75,
+        borderColor: selected ? colors.replyActionInk : "transparent",
+        backgroundColor: selected ? colors.v2Tint : "transparent",
         alignItems: "center",
         justifyContent: "center",
         opacity: disabled ? 0.65 : pressed ? 0.72 : 1,
@@ -211,7 +211,7 @@ interface BotIdentityFieldsProps extends Omit<BotAppearancePickerProps, "onChang
   onSubmit?: (() => void) | undefined;
 }
 
-export function BotIdentityFields({ name, appearance, onName, onAppearance, disabled, onSubmit, subtitle, arrangement, leading, footer }: BotIdentityFieldsProps) {
+export function BotIdentityFields({ name, appearance, onName, onAppearance, disabled, onSubmit, subtitle, arrangement, leading, afterAppearance, footer }: BotIdentityFieldsProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const [focused, setFocused] = useState(false);
@@ -220,14 +220,9 @@ export function BotIdentityFields({ name, appearance, onName, onAppearance, disa
 
   return (
     <BotAppearancePicker name={name} appearance={appearance} onChange={onAppearance} disabled={disabled} subtitle={subtitle}
-      arrangement={arrangement} leading={leading} footer={footer}>
-      <View style={{ gap: metrics.space.xs }}>
-        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "baseline", justifyContent: "space-between", columnGap: metrics.space.sm }}>
-          <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>名称</Text>
-          <Text style={text(fonts.small, { color: overLimit ? colors.danger : colors.textTertiary })}>
-            {`${charCount} / ${BOT_PERSONAL_MAX_NAME}`}
-          </Text>
-        </View>
+      arrangement={arrangement} leading={leading} afterAppearance={afterAppearance} footer={footer}>
+      <View style={{ gap: metrics.space.sm }}>
+        <BotFieldLabel label="名称" detail={`${charCount} / ${BOT_PERSONAL_MAX_NAME}`} invalid={overLimit} />
         <TextInput
           accessibilityLabel="Bot 名称"
           placeholder="为 Bot 取个名字"
@@ -241,15 +236,14 @@ export function BotIdentityFields({ name, appearance, onName, onAppearance, disa
           autoCorrect={false}
           {...(onSubmit === undefined ? {} : { onSubmitEditing: onSubmit })}
           maxLength={BOT_PERSONAL_MAX_NAME * 2}
-          style={text(fonts.large, {
+          style={text(fonts.body, {
             color: colors.text,
-            textAlign: "center",
-            minHeight: 56,
-            borderRadius: 28,
+            minHeight: 46,
+            borderRadius: 12,
             borderWidth: 1,
-            borderColor: overLimit ? colors.danger : focused ? colors.text : colors.borderStrong,
-            backgroundColor: colors.bgElevated,
-            paddingHorizontal: metrics.space.lg,
+            borderColor: overLimit ? colors.danger : focused ? colors.replyActionInk : "transparent",
+            backgroundColor: colors.v2Soft,
+            paddingHorizontal: 14,
             paddingVertical: metrics.space.sm,
           })}
         />

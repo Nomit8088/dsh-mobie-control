@@ -1,7 +1,6 @@
 import { Image, StyleSheet, Text, View } from "react-native";
 import whaleMark from "../../../assets/brand/whale-maid.png";
 import type { DualHomeMode } from "../../store/bot-home-prefs.ts";
-import { useTheme } from "../../theme/ThemeProvider.tsx";
 import { SparkIcon, SwapVerticalIcon, TerminalPromptIcon } from "../codex/icons.tsx";
 import { ScalePressable } from "../codex/Motion.tsx";
 import { text } from "../codex/Primitives.tsx";
@@ -21,7 +20,6 @@ export interface WhaleModeSwitcherProps {
 
 export function WhaleModeSwitcher({ mode, canSwitch, showBadge, onToggle, greeting }: WhaleModeSwitcherProps) {
   const colors = useCodexColors();
-  const { resolvedScheme } = useTheme();
 
   if (!showBadge && !canSwitch) {
     return (
@@ -30,19 +28,16 @@ export function WhaleModeSwitcher({ mode, canSwitch, showBadge, onToggle, greeti
   }
 
   const isBots = mode === "bots";
-  const botTint = resolvedScheme === "dark" ? "#8C8EFF" : "#4749C1";
-  const botBg = resolvedScheme === "dark" ? "rgba(140, 142, 255, 0.16)" : "rgba(71, 73, 193, 0.12)";
-  const workBg = resolvedScheme === "dark" ? "rgba(74, 222, 128, 0.14)" : "rgba(21, 128, 61, 0.12)";
 
   const lockup = (
     <>
       <AvatarPortrait preset="whale" size={34} motion={greeting ? { request: greeting } : undefined} />
       <View style={styles.badgeRow}>
-        <View style={[styles.glyphBox, { backgroundColor: isBots ? botBg : workBg }]}>
+        <View style={[styles.glyphBox, { backgroundColor: isBots ? colors.v2Tint : colors.v2Mint }]}>
           {isBots ? (
-            <SparkIcon size={11} color={botTint} />
+            <SparkIcon size={13} color={colors.replyActionInk} />
           ) : (
-            <TerminalPromptIcon size={11} color={colors.online} />
+            <TerminalPromptIcon size={13} color={colors.online} />
           )}
         </View>
         <Text

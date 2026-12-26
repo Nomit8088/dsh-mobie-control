@@ -35,7 +35,7 @@ export function botFolderMoveAction(
       if (current === folderId) return;
       void prefsStore.moveBot(key, folderId).then(moved => {
         if (moved) onToast?.(botMovedToast(name), "info");
-      });
+      }, () => onToast?.("无法移动 Bot，请重试", "error"));
     },
     onCreate(name) {
       close();

@@ -39,6 +39,7 @@ import type { BotGroupTarget } from "../store/bot-group-store.ts";
 import { BotGroupMemoryScreen } from "./BotMemoryScreen.tsx";
 import { BotAccountLibraryScreen } from "./BotAccountLibraryScreen.tsx";
 import { CreatePersonalBotScreen } from "./CreatePersonalBotScreen.tsx";
+import { botCreateOptions } from "../ui/codex/bot-create-view.ts";
 import { getEmptyBotStoreSnapshot, noBotStoreSubscription } from "../store/bot-store.ts";
 import { platformGenerationMatches } from "../contracts/platform-transport.ts";
 import { LocalAssistantScreen } from "./LocalAssistantScreen.tsx";
@@ -446,7 +447,8 @@ export function AppNavigator() {
       ? "dsh"
       : route.name === "home" && cachedChat
         ? "dsh"
-        : route.name === "bot_chat" && (routeScope === undefined || routeScope === botScope)
+        // A long press opens management without reading the underlying chat or clearing its reminders.
+        : route.name === "bot_chat" && !route.initialSettings && (routeScope === undefined || routeScope === botScope)
           ? "bot"
           : route.name === "bot_group_chat" && activeGroupRoute
             ? "bot-group"
@@ -913,11 +915,11 @@ export function AppNavigator() {
   }, [openNotificationDestination]);
 
   useEffect(() => {
-    if (route.name !== "bot_chat" || !platformPush || !botStore || openingBot) return;
+    if (route.name !== "bot_chat" || surfaceKind !== "bot" || !platformPush || !botStore || openingBot) return;
     const retire = () => {
       const view = botStore.coord.getSnapshot();
       const active = botStore.getSnapshot().active;
-      if (AppState.currentState !== "active" || !view?.online || view.busy || view.error || !active?.context
+      if (store.getState().routes.at(-1) !== route || AppState.currentState !== "active" || !view?.online || view.busy || view.error || !active?.context
         || (active.activeThreadId ?? active.context.threadId) !== view.threadId || view.nodeId !== route.nodeId || view.botId !== route.botId
         || active.nodeId !== route.nodeId || active.botId !== route.botId) return;
       platformPush.retireReadEvents(active.context, view.threadId, view.goals.flatMap(row => row.events));
@@ -926,7 +928,7 @@ export function AppNavigator() {
     const onResume = AppState.addEventListener("change", retire);
     retire();
     return () => { unsubscribe(); onResume.remove(); };
-  }, [route, platformPush, botStore, openingBot]);
+  }, [route, surfaceKind, platformPush, botStore, openingBot, store]);
 
   const receiptOpen = useRef<{ routes: typeof routes } | null>(null);
   const openDshReceipt = (receipt: BotDshDispatchReceipt, options?: { interactionKey?: string }) => {
@@ -1107,13 +1109,15 @@ export function AppNavigator() {
       const generation = platformAccount.currentGeneration();
       const routeGroups = groupController && route.groupScope !== undefined && route.groupScope === groupScope ? groupController : undefined;
       return <CreatePersonalBotScreen key={route.personalScope ?? "none"} store={botStore} scope={route.personalScope} onBack={back}
+        isCurrent={() => store.getState().routes.at(-1) === route && platformGenerationMatches(generation, platformAccount.currentGeneration())}
         groupController={routeGroups}
         onGroupAction={action => {
           // Replace the chooser so leaving or finishing the group flow returns to home, not back to「群聊」.
           const routes = store.getState().routes;
           const snapshot = routeGroups?.getSnapshot();
           if (routes.at(-1) !== route || route.groupScope === undefined || snapshot?.scope !== route.groupScope) return;
-          if (action === "join" && !snapshot.canJoinShared) return;
+          const options = botCreateOptions(null, snapshot);
+          if (!(action === "join" ? options.joinShared : action === "shared" ? options.sharedGroup : options.personalGroup)) return;
           const next = action === "join" ? { name: "bot_group_join" as const, groupScope: route.groupScope }
             : { name: "bot_group_create" as const, groupScope: route.groupScope, ...(action === "shared" ? { shared: true as const } : {}) };
           store.setState({ routes: [...routes.slice(0, -1), next] });
@@ -1133,6 +1137,14 @@ export function AppNavigator() {
     {route.name === "bot_chat" && (routeScope === undefined || routeScope === botScope) &&
       <View style={{ flex: 1, display: openingBot?.routes === routes && !locating ? "none" : "flex" }}>
         <BotChatScreen key={`${route.nodeId}:${route.botId}`} nodeId={route.nodeId} botId={route.botId} personalScope={route.personalScope}
+          initialSettings={route.initialSettings}
+          onShowChat={() => {
+            const current = store.getState().routes;
+            if (route.initialSettings && current.at(-1) === route
+              && (route.personalScope === undefined || route.personalScope === botStore?.getSnapshot().personal.scope)) {
+              store.setState({ routes: [...current.slice(0, -1), { ...route, initialSettings: false }] });
+            }
+          }}
           approvalNavigation={openingBot?.routes === routes && openingBot.sequence === locating?.sequence ? locating : undefined}
           onOpenDshReceipt={openDshReceipt}
           onOpenDshFile={openDshFile} />

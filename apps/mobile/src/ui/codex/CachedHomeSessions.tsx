@@ -9,9 +9,10 @@ import { areAllGroupsExpanded, buildWorkspaceGroups, flattenWorkspaceTree, type 
 import { Hint, text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
-export function CachedHomeSessions({ host, status, visible, onSelectWorkspace, onOpen }: {
+export function CachedHomeSessions({ host, status, topSection, visible, onSelectWorkspace, onOpen }: {
   host: RecentPlatformHost;
   status?: ReactNode;
+  topSection?: ReactNode;
   visible: boolean;
   onSelectWorkspace: (id: string | null) => void;
   onOpen: (sessionId: string) => void;
@@ -56,7 +57,7 @@ export function CachedHomeSessions({ host, status, visible, onSelectWorkspace, o
     }
     setGroupOverrides(next);
   };
-  const header = <HomeSessionHeading title={host.sessionList === null ? "最近打开" : "会话"} count={total}
+  const header = <>{topSection}<HomeSessionHeading title={host.sessionList === null ? "最近打开" : "会话"} count={total}
     trailing={<View style={styles.status}>
       {groupedMode && workspaceGroups.some(group => group.sessions.length > 0) && (
         <Pressable
@@ -72,12 +73,12 @@ export function CachedHomeSessions({ host, status, visible, onSelectWorkspace, o
       )}
       <Text style={text(fonts.tiny, { color: colors.textSecondary })}>本机缓存</Text>
       {status}
-    </View>} />;
+    </View>} /></>;
   const empty = <HomeEmpty title={workspace ? "这个工作区没有已缓存的会话" : "没有已缓存的会话"} />;
   const footer = host.listPartial ? <Hint style={styles.hint}>当前显示部分会话，连接后可查看完整列表。</Hint> : undefined;
   return <>
-    {!!host.workspaces?.length && <HomeWorkspacePicker title={workspace ? workspace.title || workspace.workspaceId : "全部工作区"}
-      detail={`${host.workspaces.length} 个工作区`} onPress={() => setPicker(true)} />}
+    {!!host.workspaces?.length && <HomeWorkspacePicker title={workspace ? workspace.title.trim() || workspace.workspaceId : "全部工作区"}
+      detail={workspace ? `${total} 个已缓存会话` : `${host.workspaces.length} 个工作区`} onPress={() => setPicker(true)} />}
     {groupedMode ? (
       <FlatList<WorkspaceTreeItem<OfflinePlatformSession>>
         data={treeItems}
@@ -98,16 +99,19 @@ export function CachedHomeSessions({ host, status, visible, onSelectWorkspace, o
                 expanded={expanded}
                 expandable={group.sessions.length > 0}
                 onToggle={() => { fold(); setGroupOverrides(prev => ({ ...prev, [group.id]: !expanded })); }}
-                onFocus={group.workspaceId !== null ? () => select(group.workspaceId) : undefined}
+                onFocus={group.workspaceId !== null && counts.has(group.workspaceId) ? () => select(group.workspaceId) : undefined}
               />
             );
           }
           const { session } = item;
+          const workspaceLabel = session.pinned && session.workspaceId
+            ? host.workspaces?.find(row => row.workspaceId === session.workspaceId)?.title.trim() || session.workspaceId : undefined;
           return <HomeSessionRow title={session.title || session.sessionId} timeLabel={formatRelativeTime(session.updatedAt, now)}
             stateKind={session.pinned ? "pinned" : "idle"}
             treeLine={{ isFirst: item.isFirst, isLast: item.isLast }}
-            context={session.pinned ? "置顶" : ""} onPress={() => onOpen(session.sessionId)}>
+            context={[session.pinned && "置顶", workspaceLabel].filter(Boolean).join(" · ")} onPress={() => onOpen(session.sessionId)}>
             {session.pinned && <HomePinnedBadge />}
+            {workspaceLabel && <Text numberOfLines={1} ellipsizeMode="middle" style={text(fonts.small, { color: colors.textSecondary, maxWidth: "100%" })}>{workspaceLabel}</Text>}
           </HomeSessionRow>;
         }}
       />
@@ -134,7 +138,7 @@ export function CachedHomeSessions({ host, status, visible, onSelectWorkspace, o
 }
 
 const styles = StyleSheet.create({
-  status: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: metrics.space.sm },
+  status: { maxWidth: "100%", flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: metrics.space.sm },
   expandAllBtn: { minHeight: 44, minWidth: 44, paddingHorizontal: 10, borderRadius: 12, alignItems: "center", justifyContent: "center" },
   hint: { paddingHorizontal: metrics.space.lg, paddingVertical: metrics.space.sm },
 });

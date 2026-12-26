@@ -175,7 +175,7 @@ const PrivateEditor = memo(function PrivateEditor({ drafts, store, scope, genera
       voiceBusy={speaking} voiceDisabled={draft.sending || uploading}
       voiceLabel={speech.phase === "listening" ? "结束听写并识别" : speaking ? "取消听写" : "语音听写"}
       inputLabel={`发送给 ${title} 的消息`} sendLabel="发送消息" sending={draft.sending}
-      placeholder={note ?? (canSend ? `发消息给${title}…` : "可以先写下一条消息…")}
+      placeholder={note ?? (canSend ? "发消息…" : "可以先写下一条消息…")}
       bottomInset={keyboard ? metrics.space.sm : bottomInset}
       accessory={extras || speaking || onSpace || tooLong || (canEdit && note) ? <ScrollView keyboardShouldPersistTaps="handled"
         style={{ maxHeight: Math.max(52, Math.min(180, viewportHeight * 0.22)) }}

@@ -38,6 +38,34 @@ async function opened(t, { shared = true, capabilities = caps, identity = fixtur
     options: { save, accepted: () => save(null), readAttachment: async () => Uint8Array.of(1, 2) } };
 }
 
+test("all workspaces must resolve to an explicit target before a create, including after a directory refresh", async t => {
+  let rows = [{ workspaceId: "w", title: "Project", sessionCount: 0 }];
+  const writes = [];
+  const { store } = await opened(t, { rpc: ({ method, args }) => {
+    if (method === "workspace/list") return ok({ items: rows });
+    if (method === "session/create") writes.push(args);
+  } });
+  store.selectWorkspace(null);
+  const all = store.newSessionTarget();
+  const save = async () => assert.fail("no pending draft before a workspace is chosen");
+  await assert.rejects(store.prepareNewSession(all, empty, save), { code: "permission/denied" });
+  await assert.rejects(store.createSession(), { code: "permission/denied" });
+  const previous = rows;
+  rows = [];
+  await store.listSessions();
+  const saved = [];
+  await assert.rejects(store.prepareNewSession(all, empty, async draft => {
+    saved.push(draft);
+    if (draft.pending) { rows = previous; await store.listSessions(); }
+  }), { code: "permission/denied" });
+  assert.deepEqual(saved.at(-1), empty);
+  assert.deepEqual(writes, []);
+  rows = [];
+  await store.listSessions();
+  assert.equal(await store.createSession(), "new");
+  assert.equal(writes[0].allowUngrouped, true);
+});
+
 test("new-session draft remains writable after disconnect and opens on the same binding and workspace", async (t) => {
   const first = await opened(t);
   await first.save({ text: "连接中输入", attachments: [image], skill: "review-code", model: selected });

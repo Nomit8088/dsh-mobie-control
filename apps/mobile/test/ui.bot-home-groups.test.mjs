@@ -146,6 +146,8 @@ test("home order is pin stage, then 群聊, then the Bot sections", () => {
   assert.deepEqual(kinds({ pinnedCount: 0, ungroupedCount: 0 }), ["groups", "botStatus"]);
   assert.deepEqual(kinds({ searching: true }), ["groups", "botStatus", "search"], "search hides the stage");
   assert.deepEqual(kinds({ botCount: 0, ungroupedCount: 0 }), ["pinned", "groups", "botStatus"]);
+  assert.deepEqual(kinds({ botCount: 0, ungroupedCount: 0, folderMode: true, folderCount: 1 }), ["pinned", "groups", "botStatus", "folder:0"],
+    "empty folders stay manageable after the last Bot leaves");
 });
 
 // ----- "+" entry -------------------------------------------------------------------------------------------------
@@ -283,10 +285,9 @@ test("the 群聊 section uses a collapsible header without action buttons and lo
   assert.equal(errorsOnly.some(node => node.props.accessibilityLabel?.startsWith("群聊，")), false, "no header without rows");
   assert.match(textOf(errorsOnly), /群聊目录暂不可用/);
 
-  for (const compact of [false, true]) {
-    const tile = flatten(render({ type: BotGroupPinnedTile, props: { entry: entries[0], compact, onOpen: props.onOpen, onMenu: props.onMenu } }));
-    assert.equal(tile[0].props.accessibilityLabel, "置顶个人群 周报群");
-    assert.ok(tile.some(node => node.type === "BotPinBadge"), "pinned group tiles carry the pin badge");
-    assert.ok(tile.filter(node => node.type === "BotAvatar").length >= 2, "avatar stack");
-  }
+  const tile = flatten(render({ type: BotGroupPinnedTile, props: { entry: entries[0], onOpen: props.onOpen, onMenu: props.onMenu } }));
+  assert.equal(tile[0].props.accessibilityLabel, "置顶个人群 周报群");
+  assert.equal(tile[0].props.style({ pressed: false })[0].width, "50%");
+  assert.equal(tile.find(node => node.type === "BotPinBadge").props.size, 74);
+  assert.equal(tile.filter(node => node.type === "BotAvatar").length, 2);
 });

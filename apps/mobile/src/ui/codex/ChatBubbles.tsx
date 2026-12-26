@@ -9,7 +9,7 @@ import { Pressable, Text, View } from "react-native";
 
 import { splitMentionText, type MentionCandidate } from "../../chat/group-mentions.ts";
 import type { MessageRunEdges } from "../../chat/message-runs.ts";
-import { BubbleAction, MessageTime } from "./ChatRows.tsx";
+import { BubbleAction, MessageTime, SELF_BUBBLE } from "./ChatRows.tsx";
 import { MarkdownBlock } from "./MarkdownBlock.tsx";
 import { ParagraphActions } from "./ParagraphActions.tsx";
 import { QuoteCards } from "./QuoteCards.tsx";
@@ -97,9 +97,8 @@ function MessageMeta({ align, time, showTime, revealed, actions }: {
 function MentionText({ content, mentions, self }: { content: string; mentions: readonly MentionCandidate[] | undefined; self: boolean }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
-  const lineHeight = Math.round(fonts.body * 1.45);
-  const style = self ? text(fonts.body, { color: colors.bubbleSelfInk, lineHeight }) : text(fonts.body, { color: colors.text, lineHeight });
-  const mention = self ? text(fonts.body, { color: colors.bubbleSelfMention, weight: "600" }) : text(fonts.body, { color: colors.mentionInk, weight: "600" });
+  const style = text(fonts.title, { color: self ? colors.bubbleSelfInk : colors.text, lineHeight: Math.round(fonts.title * 1.65) });
+  const mention = text(fonts.title, { color: self ? colors.bubbleSelfMention : colors.mentionInk, weight: "600" });
   if (!mentions?.length) return <Text style={style}>{content}</Text>;
   return <Text style={style}>
     {splitMentionText(content, mentions).map((part, index) => part.mention ? <Text key={index} style={mention}>{part.text}</Text> : part.text)}
@@ -183,10 +182,9 @@ export function ChatBubbleRow({ role, content, time, truncated, avatar, name, ru
       : [];
   const hasBodyText = sent ? cleanUserText.length > 0 : hasText;
   const showTextBubble = Boolean(lead || sent?.quotes.length || hasBodyText || truncated || files);
-  const bubble = showTextBubble ? <View style={{ backgroundColor: colors.bubbleSelf, borderRadius: RADIUS,
+  const bubble = showTextBubble ? <View style={{ ...SELF_BUBBLE, backgroundColor: colors.bubbleSelf,
     ...(sent?.quotes.length && { alignSelf: "stretch" as const }),
-    borderTopRightRadius: runEdges.first ? TAIL_RADIUS : RADIUS,
-    paddingHorizontal: metrics.space.md + 2, paddingVertical: metrics.space.sm + 2, gap: metrics.space.xs }}>
+    ...(!runEdges.first && { borderBottomRightRadius: SELF_BUBBLE.borderRadius }) }}>
     {lead ? <Text style={text(fonts.small, { color: colors.bubbleSelfInk, weight: "600", opacity: 0.72 })}>{lead}</Text> : null}
     {sent?.quotes.length ? <QuoteCards quotes={sent.quotes} /> : null}
     {files}
@@ -196,7 +194,7 @@ export function ChatBubbleRow({ role, content, time, truncated, avatar, name, ru
     </ParagraphActions> : null) : hasText ? <MentionText content={content} mentions={mentions} self /> : null}
     {truncated ? <Text style={text(fonts.tiny, { color: colors.bubbleSelfInk, opacity: 0.72 })}>内容过长 · 已截断</Text> : null}
   </View> : null;
-  const width = privateWidth ?? "80%";
+  const width = privateWidth ?? "86%";
   const column = <View style={{ alignSelf: "flex-end", alignItems: "flex-end", maxWidth: selfAvatar ? "100%" : width, flexShrink: 1,
     ...(sent?.quotes.length && { width }),
     gap: metrics.space.xs, marginTop: runEdges.first || selfAvatar ? 0 : -metrics.space.sm }}>

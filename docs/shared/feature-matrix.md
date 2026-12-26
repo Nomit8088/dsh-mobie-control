@@ -126,13 +126,30 @@
 
 ## 移动端会话菜单与 Bot 设置
 
+### CET-074 Android 工作区验证
+
+2026-12-26 以本地 `master` 的 `1296173c` 加本轮工作区变更核对 [21 个路由、62 组入口和原审查之后的增量](../app/ui-regression.md)。本地已有弱网与锁屏恢复、CET-057 回合审批和 CET-075 审核模型选择。三项私聊开关仍按构建限制、本机偏好、重启及节点协商生效。未更改版本、协议、网关或节点代码。
+
+| 核对方式 | 结果与边界 |
+| --- | --- |
+| `pnpm typecheck:app`、`pnpm --filter @dsh-mobile/mobile export:android` | 通过。Expo 为 Android 导出一份 Hermes 包及 150 项资源，未构建签名发行包 |
+| `pnpm test:app` | Node 26.15.1、pnpm 11.7.0。独立 Ubuntu 22.04 环境对照当前 App 源码与测试逐文件一致，2,328 项全部通过。Windows 同一工作树通过 2,306 项、失败 22 项。两边均无跳过。复验时通过 `NODE_PATH` 加载隔离安装的 React 和 react-test-renderer 19.3.0，设置 `EXPO_PUBLIC_CETUS_DISPATCH_CONFIG=1`，未变更仓库依赖 |
+| Windows 基线与差异 | 改前 2,255 项中通过 2,228 项、失败 22 项、跳过 5 项。改前和最终失败都在[派发卡](../../apps/mobile/test/p4-dispatch-card.test.mjs)和[跟进回环](../../apps/mobile/test/p5-loop.test.mjs)各 11 项，均为 [SQLite 测试目录清理](../../packages/bot-runtime/test/p456-transport-fixture.mjs)报 `EPERM`。未跳过清理或删减断言 |
+| 异常与回执 | 复跑中另发现关闭派发时旧话题的授权通知会触发并发读取，令关闭回执失效。已用[固定顺序测试](../../apps/mobile/test/p5-store.test.mjs)复现并修复，保留未知结果与重新核权。Windows 关联测试 175 项通过。Linux 切空间、撤权和回执顺序 6 项连跑五次均通过 |
+| 同机整屏 | Android 16 模拟器使用实际 React Native 组件和合成数据。390dp、320dpi、系统 1.0 倍和 App 标准字号下，单行光标上下各 10dp，工作区选择器整行 390 × 50dp。任务样例显示完成 2/6、加权 56%、两项并行。另对照 320dp、系统 1.3 倍加 App 大字、深色和强制横屏，并检查混合置顶、个人创建、电脑详情。320dp 上翻时回底箭头原先遮住时间，复拍后与更多操作热区间隔 13dp，点击回到最新。带剪贴板的额外复制按钮由组件测试覆盖 |
+| 读屏与输入 | TalkBack 16 键盘焦点抽查了回复菜单、会话、排序把手、创建及显示名输入。回车可打开工作区选择器与进展报告。工作区行曾需 17 次 Tab，面板初始焦点框覆盖全屏。Gboard 英文键盘实测输入、换行、收起再编辑，未发消息 |
+
+对照使用同一份旧原生壳 0.6.7（21）及隔离测试入口。旧壳缺少当前的系统栏接口，键盘收起时的默认 12dp 边距不足。主对照统一传入系统实测的 24dp，横屏保留状态栏。现行原生壳、真机安全区、中文输入法、完整朗读顺序、触摸双击和自定义动作仍需实机复验。未连接真实平台、宿主或 Bot 节点，未做跨网、实际审批和派发、推送、OAuth、Mac 接管或安装器验收。
+
+### 相关功能既有验证
+
 私聊修复回归覆盖缩进围栏分片、同文终帧和重读历史的一致性，以及审批关闭后的旧事件重放。在 `24889f1` 加工作树增量上，运行 `node --test apps/mobile/test/bot-reply-{stream,table,identity}.test.mjs`，通过组件夹具检查显示、复制与分享参数，通过本地 WebSocket 检查卡片和实际重连订阅。未执行真实审批。
 
 CET-18 核查与修复已覆盖多步工具调用回合 `extractMessageText` 优先读取 `parts` 全段正文（修复仅取 `content` 导致历史丢失前段）以及 `bot/turn/subscribe` 回放与实时扇出的顺序竞态（修复中间增量因先收到高序号帧而被丢弃），并补充 [Bot Runtime 回归](../../packages/bot-runtime/test/stream-history-consistency-cet18.test.mjs)与 [App 流式一致性回归](../../apps/mobile/test/bot-stream-consistency-cet18.test.mjs)。审批恢复回合在 Mastra 存储中按 `responseBoundary` 拆分为两条助手记录，拼接正文与流式/终帧一致；真机 Markdown 重排、首泡扩宽及录屏对照仍待 Android 真机验收。
 
-Android [Bot 私聊回复与阅读定位](../app/development.md#私聊回复与阅读定位)在开发态默认开启，正式构建保留旧视图。2026-12-19 在 `24889f1` 加工作树增量上验证了[分片与终帧](../../apps/mobile/test/bot-reply-stream.test.mjs)、[测量与展开](../../apps/mobile/test/bot-reply-table.test.mjs)、[身份和重放](../../apps/mobile/test/bot-reply-identity.test.mjs)、[阅读锚点](../../apps/mobile/test/bot-reading.test.mjs)、[组件回退](../../apps/mobile/test/bot-reply-group.test.mjs)和 App 类型。隔离副本执行 `pnpm --filter @dsh-mobile/mobile export:android` 生成 Android Hermes 包。四种 Node 合成压力场景各跑十轮虚拟时钟及一轮 60 秒实时输入。表格字宽和滚动位置由夹具模拟。APK、真机尺寸和手势、TalkBack、系统分享与剪贴板、真实授权环境及 Release 新旧路径帧间隔、绘制延迟、内存和锚点误差仍待验证。
+Android [Bot 私聊回复与阅读定位](../app/development.md#私聊回复与阅读定位)随新版私聊开关启用，关闭后使用旧视图。2026-12-19 在 `24889f1` 加工作树增量上验证了[分片与终帧](../../apps/mobile/test/bot-reply-stream.test.mjs)、[测量与展开](../../apps/mobile/test/bot-reply-table.test.mjs)、[身份和重放](../../apps/mobile/test/bot-reply-identity.test.mjs)、[阅读锚点](../../apps/mobile/test/bot-reading.test.mjs)、[组件回退](../../apps/mobile/test/bot-reply-group.test.mjs)和 App 类型。隔离副本执行 `pnpm --filter @dsh-mobile/mobile export:android` 生成 Android Hermes 包。四种 Node 合成压力场景各跑十轮虚拟时钟及一轮 60 秒实时输入。表格字宽和滚动位置由夹具模拟。APK、真机尺寸和手势、TalkBack、系统分享与剪贴板、真实授权环境及 Release 新旧路径帧间隔、绘制延迟、内存和锚点误差仍待验证。
 
-当前 App 开发版的工作台悬浮菜单、Bot 快捷入口和全屏设置已完成组件测试、类型检查和 Android JS 导出。实际设备上的滚动位置、拖拽与下拉刷新互斥、系统返回、深浅色、大字号和 TalkBack 仍待验收。
+工作台会话长按管理、列表级排序筛选、常用 Bot 和设置直达已做组件回归。实际设备上的双模式滚动位置、拖拽与下拉刷新互斥、系统返回及读屏排序仍待验收。
 
 ## 个人远程工作台
 
@@ -179,7 +196,7 @@ P4～P8 已合入，见[当前进度](../开发设计/Cetus多端智能调度与
 | 独立 Bot 运行时与双形态 App（V1 代码基线） | Gateway 双轨控制面（v12 起，统一签名信任 v15，账号级 Bot 权限/模型池/UTC 用量治理 v16）、Bot 对象由统一 keyset 的 `bot` 域 leaf 钥签名，零正文 Bot 推送；`packages/bot-runtime` 独立运行时（`/bot/v1` 双向 Ed25519、`ledger.sqlite`、Mastra `1.86.0`、Magpie `/v1/models` 自动发现、`core + search + browser + schedules + connectors` 账号级策略执行、沙箱 FS 与双库备份）；Android App 两层准入门控（纯 Bot 用户免 Tailscale 入网）、原生 `PublicWssTransport`、双形态首页（顶部 Bots + 按权显隐工作台）、独立 `BotChatScreen`、11 元组 Keystore 隔离加密缓存与 `bpe_/bpd_/bps_` 推送识别。[Bot 架构](../bot/architecture.md) · [App 使用](../app/usage.md#bots-与独立-bot-会话) |
 | Android Bot 与群聊气泡 | 空正文的 Bot 记录只显示可用的附属卡片，历史和流式 Markdown 按可用消息列宽测量。已通过本地 Yoga 布局验证、App 类型检查、自动化测试和 Android JS 导出。原故障会话的真机滚动与渲染待验。[App 开发](../app/development.md#平台登录手机接入与托管连接) |
 | Android Bot 分组 | 按平台和账号保存在手机上。新建分组后默认展开并显示移入的未置顶 Bot。回归覆盖缺少 Web Crypto、同一时刻创建的 ID 冲突、旧偏好恢复和归组投影。已通过 App 测试和 Android JS 导出，真机待验。[App 使用](../app/usage.md#bot-分组) |
-| Android Bot 形象 | 所有远程 Bot 统一由用户在 App 内创建并在「Bot 设置」修改名称、角色头像、配件与使用说明，使用同一大预览与角色、配件单选控件，角色以每行最多五个居中排列。基本角色经平台同步，配件按平台、账号与 Bot 存在本机。显示范围包括 Bots 列表、置顶区、工作台快捷区、会话顶栏和回复署名。会话顶栏及选中预览的配件随头像动效。真机版式与 TalkBack 待验证。[App 使用](../app/usage.md#bots-与独立-bot-会话) |
+| Android Bot 形象 | 个人 Bot 在 App 内创建，在「Bot 设置」修改名称、头像、装饰与使用说明。创建与编辑共用大预览和两组单选，按可用宽度居中换行。基本角色经平台同步，配件按平台、账号与 Bot 存在本机。显示范围包括 Bots 列表、置顶区、工作台快捷区、会话顶栏和回复署名。会话顶栏及选中预览的配件随头像动效。真机版式与 TalkBack 待验证。[App 使用](../app/usage.md#bots-与独立-bot-会话) |
 | 账号级 Bot 管理与全员自建（Schema v16） | 移除静态官方 Bot 与固定模板，所有远程 Bot 均由用户在 App 中自建、定制与删除。`bot-runtime` 支持自动从 Magpie `/v1/models` 发现模型并合并静态元数据后上报节点能力与模型池，同时按 UTC 00:00 周期上报脱敏账号日用量；Gateway Schema v16 在 `/console/bots` 及账号详情「Bot 权限」页集中管理账号托管节点、自建资格/名额（1–32）、功能权限（`search`/`browser`/`schedules`/`connectors`）、可用模型与默认模型分配、每日配额及今日 UTC 用量展示，并通过签名策略下发节点执行（支持停用与重新启用单只 Bot）。[Bot 架构](../bot/architecture.md#10-m45-个人-bot-自建2026-12-01) · [网关运维](../gateway/operations.md#个人-bot-管理) · [App 使用](../app/usage.md#个人-bot-创建与设置) |
 | Bot 模型能力热更新 | Bot Runtime 支持从已启用能力发现的 Magpie 路由读取图片输入和思考档位，容器运行中可更新本地 `models[]`，并可用 `exposeToGateway: false` 隔离不参与账号模型池的兼容 provider。发现连续失败两次会清除旧目录并重新上报 Gateway。配套 App 打开模型选择器时直接向 Bot 节点读取选项。自动化覆盖同一连接读取、保存和撤销档位。当前在线容器、真实模型调用和 Android 真机待验。[节点配置](../../deploy/bot-runtime/README.md#模型目录与热更新) · [Bot 模型选项协议](protocol.md#bot-模型选项协议) |
 | Bot 公开网页、图片与文档 | 聊天接入公开网页读取，节点配置 DeepSeek API Key 后使用 DeepSeek Search API 搜索。节点按实际模型路由说明图片输入能力。支持图片、UTF-8 文档及文字层 PDF，App 可针对当前消息切换到图片模型。已通过使用受控后端的聊天链路验证，真实 DeepSeek Search、当前部署的视觉路由与 Android 真机待验。[App 使用](../app/usage.md#联网和附件) · [节点配置](../../deploy/bot-runtime/README.md#公网搜索与网页读取) |

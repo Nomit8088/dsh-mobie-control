@@ -316,7 +316,7 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
           void groupController.cancel(target).catch(reason => setLocalError(groupErrorMessage(reason)));
         }}><StopIcon color={colors.danger} /></ManagementIconButton> : null}
       </View> : null}
-      {terminal ? null : <View style={[styles.composer, { backgroundColor: colors.bg, borderTopColor: colors.hairline }]}>
+      {terminal ? null : <View style={[styles.composer, { backgroundColor: colors.bg }]}>
         {mentionMatches.length ? <View accessibilityLabel="选择要 @ 的 Bot" style={[styles.picker, { borderColor: colors.border, backgroundColor: colors.bgElevated }]}>
           <ScrollView keyboardShouldPersistTaps="always" style={{ maxHeight: 236 }}>
             {mentionMatches.map(bot => <Pressable key={bot.botId} accessibilityRole="button"
@@ -343,16 +343,18 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
           {files.failures.length ? <Hint accessibilityLiveRegion="polite">{files.failures.join("；")}。请重试或移除后再发送。</Hint> : null}
           {active?.anchorBot ? <Hint>附件由「{active.anchorBot.displayName}」读取，该 Bot 不可用时整条回复会停止。</Hint> : null}
         </View> : null}
-        <View style={[styles.inputWrap, { borderColor: focused ? colors.borderStrong : colors.border, backgroundColor: colors.bgElevated }]}>
+        <View style={[styles.inputWrap, { borderColor: focused ? colors.replyActionInk : colors.capsuleBorder, backgroundColor: focused ? colors.bg : colors.capsule }]}>
           {files.enabled ? <ManagementIconButton label="添加附件" disabled={!online || files.uploading} onPress={() => { Keyboard.dismiss(); setAttachmentSheet(true); }}>
             <PlusIcon size={20} color={colors.text} />
           </ManagementIconButton> : null}
-          <TextInput ref={input} accessibilityLabel="群聊消息" multiline editable={online} value={draft} maxLength={BOT_GROUP_MAX_TEXT}
+          <TextInput ref={input} accessibilityLabel="群聊消息" accessibilityHint="回车换行，使用发送按钮提交" multiline submitBehavior="newline"
+            underlineColorAndroid="transparent" disableFullscreenUI editable={online} value={draft} maxLength={BOT_GROUP_MAX_TEXT}
             onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
             onChangeText={updateDraft} selection={pendingSelection}
             onSelectionChange={event => { setCursor(event.nativeEvent.selection.end); setPendingSelection(undefined); }}
             placeholder={online ? available.length ? "发消息，输入 @ 指定 Bot" : "发消息" : "等待群聊连接"} placeholderTextColor={colors.textTertiary}
-            style={text(fonts.body, { color: colors.text, flex: 1, minHeight: 44, maxHeight: 120, paddingVertical: metrics.space.sm })} />
+            style={text(fonts.title, { color: colors.text, flex: 1, minWidth: 0, minHeight: 44, maxHeight: 140, lineHeight: Math.round(fonts.title * 1.5),
+              paddingVertical: 10, paddingLeft: files.enabled ? 0 : metrics.space.md })} />
           <ManagementIconButton label="发送群聊消息" disabled={!canSend} onPress={() => { void send(); }}>
             <ChatReveal signal={canSend}><View style={[styles.sendIcon, { backgroundColor: canSend ? colors.text : colors.bgPill }]}>
               <ArrowUpIcon color={canSend ? colors.invert : colors.textTertiary} />
@@ -486,9 +488,10 @@ const styles = StyleSheet.create({
   receipt: { borderWidth: StyleSheet.hairlineWidth, borderRadius: metrics.radius.card, padding: metrics.space.sm, marginLeft: BUBBLE_INDENT,
     flexDirection: "row", alignItems: "center", minHeight: 48, gap: metrics.space.sm },
   chain: { flexDirection: "row", alignItems: "center", gap: metrics.space.sm, borderTopWidth: StyleSheet.hairlineWidth, paddingHorizontal: metrics.space.lg, minHeight: 48 },
-  composer: { paddingHorizontal: metrics.space.lg, paddingVertical: metrics.space.sm, borderTopWidth: StyleSheet.hairlineWidth, gap: metrics.space.xs },
+  composer: { paddingHorizontal: 14, paddingVertical: metrics.space.sm, gap: metrics.space.xs },
   picker: { borderWidth: 1, borderRadius: metrics.radius.card, paddingVertical: metrics.space.xs, overflow: "hidden" },
   mentionRow: { flexDirection: "row", alignItems: "center", gap: metrics.space.sm, minHeight: 48, paddingHorizontal: metrics.space.md },
-  inputWrap: { flexDirection: "row", alignItems: "flex-end", gap: metrics.space.xs, borderWidth: 1, borderRadius: 23, paddingHorizontal: 2 },
+  inputWrap: { flexDirection: "row", alignItems: "flex-end", gap: metrics.space.xs, borderWidth: 1, borderRadius: metrics.radius.capsule,
+    paddingHorizontal: metrics.space.sm, paddingVertical: metrics.space.xs, minHeight: 56 },
   sendIcon: { width: 33, height: 33, borderRadius: 17, alignItems: "center", justifyContent: "center" },
 });
