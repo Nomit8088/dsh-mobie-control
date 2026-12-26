@@ -1,9 +1,32 @@
-import { BOT_CAP_PRIVATE_LEGACY_LIVE, type BotContextV1, type BotPendingConfirmation, type BotPrivateCard, type BotPrivateCardResult } from "@dsh-mobile/protocol";
+import { BOT_CAP_PRIVATE_LEGACY_LIVE, type BotContextV1, type BotPendingConfirmation, type BotPrivateCard,
+  type BotPrivateCardResult, type BotPrivateStep } from "@dsh-mobile/protocol";
 import { isBotDshWriteTool } from "../store/bot-dsh-view.ts";
 import { supportsBotPrivateApproval } from "../transport/bot-connection.ts";
 import type { ActiveBotSessionSnapshot, BotConfirmationEntry } from "../store/bot-store.ts";
+import { latestApprovals } from "./bot-reply-records.ts";
+export { latestApprovals };
 
 export const BOT_REJECTION_LIMIT = 512;
+
+const reviewReasons = {
+  low_risk: "已核对为低风险浏览操作", uncertain: "无法确定操作影响", ineligible: "不符合自动审批条件",
+  unauthorized: "缺少授权", unsupported: "此操作不支持自动审批", timeout: "审核超时", cancelled: "审核已取消",
+  invalid_output: "审核结果无效", unavailable: "审核服务不可用", manual: "要求逐项确认", stale: "目标或页面已变化",
+  sensitive: "涉及敏感操作", out_of_scope: "超出本次授权范围", insufficient_evidence: "缺少可核实的现场信息", revoked: "授权已撤销",
+};
+
+export function reviewBasis(card: BotPrivateCard) {
+  const review = card.review;
+  if (!review) return undefined;
+  const source = { ai: "智能审批", trust: "任务授权", rule: "规则审批", human: "人工确认" }[review.source];
+  const shadow = review.stage === "shadow" ? `${review.suggestion === "allow" ? "建议允许" : review.suggestion === "manual" ? "建议人工确认" : "仅评估"}，未自动放行` : "";
+  const action = review.kind && { paginate: "翻页", filter: "筛选", query: "查询" }[review.kind];
+  return [source, action, reviewReasons[review.reason], shadow].filter(Boolean).join(" · ");
+}
+
+export function automaticApproval(card: BotPrivateCard) {
+  return card.decision === "approved" && !!card.review && card.review.stage !== "shadow" && card.review.source !== "human";
+}
 
 export function usesLiveConfirmation(context: BotContextV1, confirmation: BotPendingConfirmation) {
   return !supportsBotPrivateApproval(context) || isBotDshWriteTool(confirmation.toolName)
@@ -20,7 +43,40 @@ export function approvalStatus(card: BotPrivateCard) {
     not_executed: card.reasonCode === "target_changed" ? "未执行，目标已变化"
       : card.reasonCode === "revalidation_failed" ? "未执行，权限或目标复核失败" : "未执行", unknown: "执行结果待核实",
   }[card.execution];
-  return { decision, execution };
+  return { decision: automaticApproval(card) ? "已自动批准" : decision, execution };
+}
+
+export function approvalWarning(card: BotPrivateCard) {
+  const { decision, execution } = approvalStatus(card);
+  if (card.execution === "failed" || card.execution === "unknown") return execution;
+  if (card.decision !== "pending" && card.decision !== "approved") return decision;
+  return card.execution === "not_executed" ? execution : undefined;
+}
+
+/** Count execution once per tool call. Its individual approval decisions stay independently addressable. */
+export function approvalProgress(cards: readonly BotPrivateCard[], steps: readonly BotPrivateStep[],
+  totalSteps: number, checking: readonly string[] = []) {
+  const byCall = new Map<string, { step?: BotPrivateStep; cards: BotPrivateCard[] }>();
+  for (const step of steps) byCall.set(step.toolCallId, { step, cards: [] });
+  for (const card of cards) {
+    const call = byCall.get(card.toolCallId);
+    if (call) call.cards.push(card);
+    else byCall.set(card.toolCallId, { cards: [card] });
+  }
+  const calls = [...byCall.values()];
+  const total = Math.max(calls.length, totalSteps);
+  const completed = calls.filter(({ step, cards }) => cards.length ? cards.every(card => card.execution === "succeeded")
+    : step?.state === "succeeded").length;
+  const auto = cards.filter(automaticApproval).length;
+  const human = cards.filter(card => (card.decision === "approved" && !automaticApproval(card)) || card.decision === "declined").length;
+  const running = cards.find(c => c.decision === "approved" && ["running", "waiting", "not_started"].includes(c.execution));
+  const uncertain = cards.find(c => c.execution === "unknown" || checking.includes(c.confirmId));
+  const problem = uncertain ?? cards.find(c => c.execution === "failed") ?? cards.find(approvalWarning);
+  const issue = problem ? checking.includes(problem.confirmId) ? "决定待核实" : approvalWarning(problem)
+    : calls.some(c => !c.cards.length && c.step?.state === "failed") ? "执行失败"
+    : calls.some(c => !c.cards.length && c.step?.state === "unknown") ? "执行结果待核实"
+    : calls.some(c => !c.cards.length && c.step?.state === "stopped") ? "已停止" : undefined;
+  return { calls, total, completed, auto, human, running, uncertain, issue, problem };
 }
 
 type Session = ActiveBotSessionSnapshot | null | undefined;
@@ -32,7 +88,12 @@ export function approvalThread(active: Session) {
 
 export function currentApproval(active: Session, confirmId: string) {
   const threadId = approvalThread(active);
-  return threadId ? active?.privateCards?.find(card => card.confirmId === confirmId && card.source.threadId === threadId) : undefined;
+  if (!threadId) return undefined;
+  let selected: BotPrivateCard | undefined;
+  for (const card of active?.privateCards ?? []) {
+    if (card.confirmId === confirmId && card.source.threadId === threadId && (!selected || selected.revision < card.revision)) selected = card;
+  }
+  return selected;
 }
 
 /** Never let an older live snapshot resurrect a card already settled in the ledger. */
@@ -44,8 +105,8 @@ export function pendingApprovalIds(active: Session, legacy: readonly BotConfirma
   for (const { confirmation, routeChanged } of legacy) {
     if (!routeChanged && confirmation.expiresAt > serverTime) entries.set(confirmation.confirmId, confirmation.createdAt);
   }
-  for (const card of active.privateCards ?? []) {
-    if (card.source.threadId === threadId && card.decision === "pending" && card.expiresAt > serverTime) {
+  for (const card of latestApprovals(active.privateCards ?? [], threadId).values()) {
+    if (card.decision === "pending" && card.expiresAt > serverTime) {
       entries.set(card.confirmId, card.updatedAt);
     } else entries.delete(card.confirmId);
   }
@@ -57,6 +118,9 @@ export function sameApproval(card: BotPrivateCard, other: BotPrivateCard | undef
   return !!other && card.confirmId === other.confirmId && card.revision === other.revision && card.turnId === other.turnId
     && card.toolCallId === other.toolCallId && card.argsDigest === other.argsDigest && card.source.threadId === other.source.threadId
     && card.source.spaceId === other.source.spaceId && card.source.contextId === other.source.contextId
+    && card.review?.hostId === other.review?.hostId && card.review?.tabId === other.review?.tabId
+    && card.review?.scopeId === other.review?.scopeId && card.review?.targetHash === other.review?.targetHash
+    && card.review?.projectHash === other.review?.projectHash && card.review?.origin === other.review?.origin
     && card.source.requestId === other.source.requestId && card.source.sourceMessageId === other.source.sourceMessageId
     && card.source.sourceRevision === other.source.sourceRevision && card.decision === other.decision;
 }

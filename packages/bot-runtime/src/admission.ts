@@ -27,7 +27,7 @@ import {
   BOT_CAP_OBSIDIAN_CONNECTION,
   BOT_CAP_ROUTE_OPTIONS,
   BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH,
-  BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_CAP_REPLY_ACTIONS,
+  BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_CAP_REPLY_ACTIONS, BOT_CAP_AUTO_REVIEW,
   BOT_CAP_DISPATCH_CONFIG,
   BOT_CAP_DISPATCH_RECEIPTS,
   BOT_CAP_MODEL_OPTIONS,
@@ -109,6 +109,7 @@ import {
   type PlatformTime,
 } from "@dsh-mobile/protocol";
 import {
+  autoReviewRollout,
   dshTaskQueueEnabled,
   dshTaskWritesEnabled,
   getEffectiveBotDefinition,
@@ -375,6 +376,10 @@ export class BotAdmissionController {
 
   routeOptionsEnabled(): boolean {
     return this.#config.dshDispatch?.enabled === true && this.#config.dshDispatch.executionTargets === true;
+  }
+
+  autoReviewStage(accountId: string) {
+    return this.privateChatEnabled(accountId, BOT_CAP_PRIVATE_APPROVAL) && autoReviewRollout(this.#config.privateChat, accountId);
   }
 
   privateChatEnabled(accountId: string, cap: typeof BOT_CAP_PRIVATE_RECORDS | typeof BOT_CAP_PRIVATE_APPROVAL | typeof BOT_CAP_REPLY_ACTIONS | typeof BOT_CAP_DISPATCH_CONFIG): boolean {
@@ -1258,7 +1263,7 @@ export class BotAdmissionController {
     const scope = this.buildActorScope(identity, checked.localBot, checked.botPolicy, checked.accountPolicy);
     if (!scope.allowedModels.length) return null;
     // The personal socket can also host a group speaker. Its private approvals never travel with that speaker.
-    const { privateRecords, privateApproval, replyActions, dispatchConfig, ...groupContext } = anchor.context;
+    const { privateRecords, privateApproval, autoReview, replyActions, dispatchConfig, ...groupContext } = anchor.context;
     return {
       nodeId: anchor.nodeId, botId, accountId: anchor.accountId, registrationId: anchor.registrationId, deviceId: anchor.deviceId,
       loginSessionId: anchor.loginSessionId, deviceKeyFingerprint: anchor.deviceKeyFingerprint, leaseId: anchor.leaseId,
@@ -1267,7 +1272,7 @@ export class BotAdmissionController {
       context: { ...groupContext, botId, threadId: scope.threadId, authEpoch: subject.authEpoch,
         negotiatedCaps: groupContext.negotiatedCaps.filter(cap => cap !== BOT_CAP_PRIVATE_RECORDS && cap !== BOT_CAP_PRIVATE_APPROVAL
           && cap !== BOT_CAP_PRIVATE_LEGACY_LIVE && cap !== BOT_CAP_REPLY_ACTIONS && cap !== BOT_CAP_DISPATCH_CONFIG
-          && cap !== BOT_CAP_DISPATCH_RECEIPTS),
+          && cap !== BOT_CAP_DISPATCH_RECEIPTS && cap !== BOT_CAP_AUTO_REVIEW),
         capabilityPacks: scope.capabilityPacks, modelCatalog: scope.allowedModels, selectedModel: scope.defaultModel ?? null,
         activeTurn: null, pendingConfirmations: [] },
     };
@@ -1724,8 +1729,14 @@ export class BotNodeHandshakeSession {
     const spacesOffered = admission.kind === "personal" && this.#controller.spacesEnabled() && !lease.groupScope
       && lease.botId !== BOT_SHARED_GROUP_ANCHOR && this.#offeredCaps.includes(BOT_CAP_SPACES)
       && admission.accountPolicy.spaces !== undefined;
+    const autoReview = this.#controller.autoReviewStage(lease.accountId);
     const negotiatedCaps = this.#offeredCaps.filter(cap => {
       if (admission.kind === "shared") return cap === BOT_CAP_CORE || cap === BOT_CAP_GROUPS || cap === BOT_CAP_MULTI_USER_GROUPS;
+      if (cap === BOT_CAP_AUTO_REVIEW) {
+        return !!autoReview && !lease.groupScope && lease.botId !== BOT_SHARED_GROUP_ANCHOR && !scope.threadId.startsWith("group:")
+          && !isBotCoordTopicId(scope.threadId) && !!computerContext && scope.permissions.computer === true
+          && [BOT_CAP_THREADS, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_COMPUTER].every(c => this.#offeredCaps.includes(c));
+      }
       if (cap === BOT_CAP_PRIVATE_RECORDS || cap === BOT_CAP_PRIVATE_APPROVAL || cap === BOT_CAP_PRIVATE_LEGACY_LIVE || cap === BOT_CAP_REPLY_ACTIONS || cap === BOT_CAP_DISPATCH_CONFIG || cap === BOT_CAP_DISPATCH_RECEIPTS) {
         return !lease.groupScope && lease.botId !== BOT_SHARED_GROUP_ANCHOR && !scope.threadId.startsWith("group:")
           && (cap !== BOT_CAP_REPLY_ACTIONS || !isBotCoordTopicId(scope.threadId))
@@ -1863,6 +1874,7 @@ export class BotNodeHandshakeSession {
       ...(negotiatedCaps.includes(BOT_CAP_TURN_STATUS) ? { turnStatus: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_PRIVATE_RECORDS) ? { privateRecords: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_PRIVATE_APPROVAL) ? { privateApproval: true as const } : {}),
+      ...(autoReview && negotiatedCaps.includes(BOT_CAP_AUTO_REVIEW) ? { autoReview } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_REPLY_ACTIONS) ? { replyActions: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_DISPATCH_CONFIG) ? { dispatchConfig: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_RECENT_HISTORY) ? { recentHistory: true as const } : {}),

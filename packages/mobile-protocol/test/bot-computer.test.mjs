@@ -2,8 +2,12 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, test } from "node:test";
 import {
+  BOT_CAP_AUTO_REVIEW,
   BOT_CAP_COMPUTER,
   BOT_CAP_CORE,
+  BOT_CAP_PRIVATE_APPROVAL,
+  BOT_CAP_PRIVATE_RECORDS,
+  BOT_CAP_THREADS,
   BOT_DEFAULT_LIMITS,
   BOT_ERROR_CODES,
   BOT_ERROR_DEFINITIONS,
@@ -24,6 +28,8 @@ import {
   parseBotComputerStreamOpenResult,
   parseBotNodeCapabilitiesReport,
   parseBotServerFrame,
+  parseMacBrowserAction,
+  parseMacBrowserEvidence,
   parseMacHostProfile,
 } from "../lib/index.js";
 
@@ -114,6 +120,75 @@ function sampleAcceptedContext(overrides = {}) {
 }
 
 describe("bot-computer protocol contracts and backward compatibility", () => {
+  test("auto-review requires explicit stage, private approval, threads and computer access", () => {
+    const caps = [BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_COMPUTER, BOT_CAP_AUTO_REVIEW];
+    const legacy = sampleAcceptedContext({ negotiatedCaps: caps });
+    const parse = context => parseBotServerFrame(encodeBotFrame({ t: "bot/accepted", context })).context;
+    assert.deepEqual(parse(legacy), legacy, "mere capability echo adds no privileges");
+    const accepted = { ...legacy, computer: sampleComputerContext(), autoReview: "shadow", privateApproval: true,
+      privateRecords: true, threadsSummary: { activeThreadId: legacy.threadId, totalCount: 1 } };
+    assert.deepEqual(parse(accepted), accepted);
+    assert.equal(parse({ ...accepted, autoReview: "enforce" }).autoReview, "enforce");
+    for (const autoReview of [true, false, null, "smart", "off"]) assert.throws(() => parse({ ...accepted, autoReview }));
+    for (const cap of caps.slice(1)) assert.throws(() => parse({ ...accepted, negotiatedCaps: caps.filter(c => c !== cap) }));
+    for (const key of ["computer", "privateApproval", "privateRecords", "threadsSummary"]) {
+      const partial = { ...accepted };
+      delete partial[key];
+      assert.throws(() => parse(partial));
+    }
+  });
+
+  test("auto-review preferences require revision and cannot persist a trust grant", () => {
+    const legacy = { enabled: true, revision: 2, execPolicy: "always_ask" };
+    assert.deepEqual(parseBotComputerSettings(legacy), legacy);
+    for (const autoReview of [{ mode: "manual" }, { mode: "smart" }, { mode: "smart", reviewModelId: "authorized/model" }]) {
+      const value = { ...legacy, autoReview };
+      assert.deepEqual(parseBotComputerSettings(value), value);
+      const req = { t: "req", id: "review", method: "bot/computer/settings/set", args: { autoReview, expectedRevision: 2 } };
+      assert.deepEqual(parseBotClientFrame(encodeBotFrame(req)), req);
+      assert.equal(parseBotComputerSettingsSetArgs({ autoReview }), null);
+      assert.equal(parseBotComputerSettingsSetArgs({ autoReview, expectedRevision: 0 }), null);
+    }
+    for (const autoReview of [null, {}, { mode: "trust" }, { mode: "smart", scopeId: "scope" },
+      { mode: "manual", stage: "enforce" }, ...["", "a b", "a".repeat(161), null].map(reviewModelId => ({ mode: "smart", reviewModelId }))]) {
+      assert.equal(parseBotComputerSettings({ ...legacy, autoReview }), null);
+      assert.equal(parseBotComputerSettingsSetArgs({ autoReview, expectedRevision: 1 }), null);
+    }
+  });
+
+  test("browser evidence has a closed target vocabulary, exact fields and an accessor-safe snapshot", () => {
+    const evidence = { action: "click", kind: "paginate", field: "page", value: "2", origin: "https://gitlab.com",
+      project: "group/team/project", projectHash: "d".repeat(64), targetHash: "a".repeat(64), ref: "e3",
+      tabId: "01234567-89ab-4cde-8012-3456789abcde", token: "11234567-89ab-4cde-8012-3456789abcde", expiresAt: 1_900_000_030_000 };
+    const parse = patch => parseMacBrowserEvidence({ ...evidence, ...patch });
+    assert.deepEqual(parse({}), evidence);
+    for (const [kind, field, value] of [["filter", "state", "opened"], ["filter", "sort", "updated_desc"], ["query", "scope", "all"]]) {
+      assert.ok(parse({ action: "select", kind, field, value }));
+      assert.equal(parse({ action: "select", kind, field, value: "delete" }), null);
+      assert.equal(parse({ kind: "paginate", field, value }), null);
+    }
+    for (const patch of [{ value: "01" }, { value: "10000" }, { value: "0" }, { field: "token" }, { action: "select" },
+      { origin: "http://gitlab.com" }, { origin: "https://gitlab.com/" }, { origin: "https://a:b@example.com" },
+      { project: "a/../b" }, { project: "a/b?token=secret" }, { projectHash: "missing" }, { targetHash: "A".repeat(64) },
+      { tabId: "wrong" }, { token: "invalid" }, { ref: "#submit" }, { expiresAt: 0 }, { approved: true }, { rawText: "leak" }]) {
+      assert.equal(parse(patch), null);
+    }
+    let touched = false;
+    assert.equal(parseMacBrowserEvidence({ ...evidence, get token() { touched = true; return evidence.token; } }), null);
+    assert.equal(touched, false);
+    const click = { action: "click", ref: evidence.ref, approved: true };
+    assert.deepEqual(parseMacBrowserAction(click, "runtime"), click, "legacy manual approval");
+    const approved = { ...click, approvalToken: evidence.token };
+    assert.deepEqual(parseMacBrowserAction(approved, "runtime"), approved);
+    assert.ok(parseMacBrowserAction({ ...approved, action: "select", text: "opened" }, "runtime"));
+    assert.equal(parseMacBrowserAction(approved, "model"), null);
+    for (const patch of [{ approved: false }, { action: "select" }, { action: "select", text: "delete" }, { action: "upload" }, { approvalToken: "fake" },
+      { x: 2, y: 4 }, { url: "https://gitlab.com" }, { ref: "#submit" }, { evidence }]) {
+      assert.equal(parseMacBrowserAction({ ...approved, ...patch }, "runtime"), null);
+    }
+    assert.equal(parseMacBrowserAction({ action: "open", approvalToken: evidence.token }, "phone"), null);
+  });
+
   test("exports BOT_CAP_COMPUTER and all 9 structured computer/* error codes", () => {
     assert.equal(BOT_CAP_COMPUTER, "bot/v1/computer");
     const expectedCodes = [

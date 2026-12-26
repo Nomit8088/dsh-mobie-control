@@ -4,7 +4,8 @@ import { chromium, type BrowserContext, type Page } from "playwright-core";
 import type { MacBrowserAction } from "@dsh-mobile/protocol";
 import { browserUrl, startBrowserProxy } from "./browser-egress.ts";
 import { invalid, ownerKey, prepareFiles } from "./browser-files.ts";
-import { approvalReason, authorize, describe, invalidate, pageKeys, point, sendKeyboard, sendMouse, snapshot, type Tab } from "./browser-page.ts";
+import { approvalReason, authorize, controlDigest, describe, invalidate, pageKeys, point, sendKeyboard, sendMouse, snapshot, type Tab } from "./browser-page.ts";
+import { issueReview, navigateIssues, plainLink } from "./browser-review.ts";
 import { ComputerError, type BinaryVideoFrame, type KeyboardActionParams, type MouseActionParams } from "./types.ts";
 
 interface Owner { accountId: string; botId: string; threadId?: string }
@@ -31,6 +32,8 @@ function selected(session: Session, owner: Owner, id?: string) {
   return tab ?? [...session.tabs.values()].find(t => visible(t, owner));
 }
 function activate(session: Session, tab: Tab) {
+  const previous = session.active && session.tabs.get(session.active);
+  if (previous && previous !== tab) previous.pending = undefined;
   session.active = tab.id;
   if (tab.thread !== undefined) session.current.set(tab.thread, tab.id);
 }
@@ -68,6 +71,12 @@ export class BrowserManager {
   private seq = 0;
   private ref = 0;
   constructor(options: Options) { this.options = options; }
+
+  invalidateApprovals() {
+    for (const session of this.sessions.values()) {
+      for (const tab of session.tabs.values()) tab.pending = undefined;
+    }
+  }
 
   private async launch(owner: Owner, signal: AbortSignal) {
     const key = ownerKey(owner);
@@ -193,7 +202,11 @@ export class BrowserManager {
       const url = input.url !== undefined ? browserUrl(input.url) ?? invalid("Only public HTTP(S) URLs allowed") : undefined;
       if ((action === "open" || action === "download") && !url) invalid("URL required");
       if (["switch_tab", "close_tab"].includes(action) && !input.tabId) invalid("Tab id required");
-      const tab = (action !== "new_tab" && selected(session, owner, input.tabId)) || await this.newTab(session, owner);
+      const requested = action !== "new_tab" && selected(session, owner, input.tabId);
+      if (input.approvalToken !== undefined && (!requested || !owner.threadId || requested.id !== session.active)) {
+        invalid("Browser approval expired or target changed");
+      }
+      const tab = requested || await this.newTab(session, owner);
       const page = tab.page;
       safePage(page);
       activate(session, tab);
@@ -202,8 +215,13 @@ export class BrowserManager {
         return this.status(session, owner);
       }
       if (action === "switch_tab") return this.status(session, owner);
-      const handle = input.ref ? tab.refs.get(input.ref) ?? invalid("Expired browser reference") : undefined;
-      const element = handle ? await describe(handle) : undefined;
+      const entry = input.ref ? tab.refs.get(input.ref) ?? invalid("Expired browser reference") : undefined;
+      const handle = entry?.handle;
+      const element = handle ? await describe(handle, !!entry?.digest) : undefined;
+      if (entry?.digest && entry.digest !== controlDigest(element?.markup)) {
+        tab.pending = undefined;
+        invalid("Browser control changed since snapshot");
+      }
       const upload = action === "upload" ? await session.files.upload(input.fileName ?? invalid("File name required")) : undefined;
       // Bind key/coordinate approvals to what the browser would actually act on.
       // Never send HTML or input values to the approval UI.
@@ -215,7 +233,19 @@ export class BrowserManager {
             el.getAttribute("href"), el.textContent?.slice(0, 160)] : null;
         }, coords) : undefined;
       const target = upload ? [element, createHash("sha256").update(upload.buffer).digest("hex")] : element ?? focusTarget;
-      const review = authorize(tab, input, approvalReason(input, element, session.files.autoDownload), target);
+      let reason = approvalReason(input, element, session.files.autoDownload);
+      if (!reason && action === "click" && handle && !await plainLink(handle, page.url(), element?.href ?? "")) {
+        reason = "Click may submit data or change website state";
+      }
+      const source = page.url();
+      const revision = tab.revision;
+      const issue = reason && tab.thread && handle && element?.markup
+        ? await issueReview(source, input, handle, element.tag, element.markup) : undefined;
+      const current = () => session.active === tab.id && tab.revision === revision && page.url() === source;
+      if ((issue || input.approvalToken !== undefined) && !current()) invalid("Browser page changed");
+      const until = tab.pending?.until;
+      abort.throwIfAborted();
+      const review = authorize(tab, input, reason, target, issue);
       if (review) {
         const host = (action === "download" ? url : browserUrl(page.url()))?.hostname ?? "";
         const label = (element?.name || input.fileName || input.key || (action === "click" ? `(${input.x}, ${input.y})` : action))
@@ -223,6 +253,13 @@ export class BrowserManager {
         return { ...review, host, label };
       }
       abort.throwIfAborted();
+      if (input.approvalToken !== undefined) {
+        if (!issue || !until) invalid("Browser approval expired or target changed");
+        await navigateIssues(page, issue.href, () => current() && Date.now() < until, abort);
+        const title = (await page.title()).slice(0, 512);
+        if (page.url() !== issue.href || session.active !== tab.id) invalid("Browser page changed");
+        return { tabId: tab.id, url: issue.href, title };
+      }
       switch (action) {
         case "open": case "new_tab": if (url) await page.goto(url.href, { waitUntil: "domcontentloaded", signal: abort }); break;
         case "back": await page.goBack({ waitUntil: "domcontentloaded", signal: abort }); break;

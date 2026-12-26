@@ -37,7 +37,7 @@ function RetryRead({ step, turnId, store }: StepProps) {
   </Pressable>;
 }
 
-const Step = memo(function Step({ step, turnId, store }: StepProps) {
+export const Step = memo(function Step({ step, turnId, store }: StepProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const tone = step.state === "failed" ? colors.danger

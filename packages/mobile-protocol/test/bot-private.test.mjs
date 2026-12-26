@@ -19,6 +19,7 @@ const args = {
   decide: { ...topic, ...key, expectedRevision: 8, operationId, decision: { approved: true, grantScope: "once" } },
   lookup: { ...topic, namespace: "decide", operationId },
   retryRead: { ...topic, operationId, toolCallId: step.toolCallId, expectedRevision: step.revision, requestId: "r1" },
+  trust: { ...topic, turnId: key.turnId, action: "get" },
 };
 const results = {
   records: { schemaVersion: 1, operations: [operation], cards: [card], tasks: [], snapshotRevision: 3, serverTime: 100 },
@@ -26,7 +27,54 @@ const results = {
   decide: { schemaVersion: 1, operationId, card: { ...card, decision: "approved", execution: "waiting" } },
   lookup: { schemaVersion: 1, state: "recorded", ref: { kind: "card", confirmId: key.confirmId } },
   retryRead: { schemaVersion: 1, requestId: "r1", turnId: "t2" },
+  trust: { schemaVersion: 1, turnId: key.turnId },
 };
+
+test("turn trust can only grant or revoke a server-defined scope, independently of pending decisions", () => {
+  const trust = { scopeId: "s1", active: false, hostId: "mac1", project: "group/repo", origin: "https://gitlab.com",
+    projectHash: "a".repeat(64), tabId: "01234567-89ab-4cde-8012-3456789abcde", targetHash: "b".repeat(64),
+    target: "议题列表翻页", kind: "paginate", expiresAt: 1_900_000_000_000 };
+  const method = "bot/private/trust";
+  for (const action of ["grant", "revoke"]) {
+    const request = { ...args.trust, action, scopeId: trust.scopeId };
+    assert.deepEqual(p.parseBotRpcArgs(method, request), request);
+    assert.equal(p.parseBotPrivateRpcArgs(method, { ...args.trust, action }), null);
+    for (const patch of [{ action: "get" }, { action: "approve" }, { scopeId: "*" }, { turnId: "" },
+      { origin: trust.origin }, { trust }, { decision: args.decide.decision }, { botId: "other" }]) {
+      assert.equal(p.parseBotPrivateRpcArgs(method, { ...request, ...patch }), null);
+    }
+  }
+  assert.equal(p.parseBotPrivateRpcArgs("bot/private/decide", { ...args.decide, scopeId: trust.scopeId }), null);
+  const parse = patch => p.parseBotPrivateResult(method, { ...results.trust, trust: { ...trust, ...patch } });
+  assert.deepEqual(parse({}).trust, trust);
+  assert.equal(parse({ active: true }).trust.active, true);
+  for (const field of Object.keys(trust)) {
+    const partial = { ...trust };
+    delete partial[field];
+    assert.equal(p.parseBotPrivateResult(method, { ...results.trust, trust: partial }), null);
+  }
+  for (const patch of [{ active: 1 }, { scopeId: "" }, { target: "\u202ehidden" }, { project: "a/*" },
+    { hostId: "*" }, { expiresAt: -1 }, { token: "leak" }, { kind: "submit" }]) assert.equal(parse(patch), null);
+});
+
+test("private review attribution preserves human fallback, separates execution and rejects contradictory automatic approvals", () => {
+  const live = { ...card, mode: "live", needsSecondCheck: false };
+  const ai = { source: "ai", stage: "enforce", mode: "smart", reason: "low_risk", kind: "paginate", reviewModelId: "provider/model", elapsedMs: 24 };
+  const parse = (review, patch = {}) => p.parseBotPrivateResult("bot/private/card", { ...results.card,
+    card: { ...live, decision: "approved", execution: "waiting", review, ...patch } });
+  for (const execution of ["waiting", "running", "failed", "succeeded", "not_executed", "unknown"]) assert.ok(parse(ai, { execution }));
+  assert.ok(parse({ source: "rule", mode: "smart", reason: "low_risk", kind: "query" }));
+  const trusted = { source: "trust", mode: "trust", reason: "low_risk", kind: "filter" };
+  assert.equal(parse(trusted), null);
+  assert.ok(parse({ ...trusted, scopeId: "scope1" }));
+  assert.ok(parse({ source: "human", mode: "smart", reason: "timeout" }, live));
+  assert.ok(parse({ ...ai, source: "human", stage: "shadow", suggestion: "allow" }, live));
+  for (const patch of [live, { needsSecondCheck: true }, { allowTurnGrant: true }, { mode: "dispatch" },
+    { decision: "declined", execution: "not_executed" }]) assert.equal(parse(ai, patch), null);
+  for (const patch of [{ mode: "manual" }, { stage: "shadow" }, { suggestion: "manual" }, { source: "forged" },
+    { reason: "timeout" }, { reason: "unknown" }, { reviewModelId: "" }, { kind: "download" }, { elapsedMs: -1 },
+    { token: "never persist" }, { rawReason: "page text" }]) assert.equal(parse({ ...ai, ...patch }), null);
+});
 
 test("R6 legacy evidence is true-only, server-only and optional on live requests", () => {
   const confirmation = { ...key, toolName: "bot_browser_download", title: "下载", summary: "下载文件",

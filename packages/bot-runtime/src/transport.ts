@@ -42,6 +42,8 @@ import { isDeepStrictEqual } from "node:util";
 import type { TaskCandidate, TaskScope, TaskSources } from "./task-context.ts";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
 import {
+  BOT_CAP_AUTO_REVIEW,
+  type BotComputerSettings,
   BOT_CAP_COMPUTER,
   BOT_CAP_MODEL_OPTIONS,
   BOT_CAP_MANAGED_SKILLS,
@@ -3103,33 +3105,51 @@ export class BotWssServer {
           };
           break;
         }
-        case "bot/computer/settings/get": {
-          this.assertComputerRpcAccess(session, livePolicy);
-          value = this.#ledger.getBotComputerSettings(session.botId, session.accountId);
-          break;
-        }
+        case "bot/computer/settings/get":
         case "bot/computer/settings/set": {
           const computer = this.assertComputerRpcAccess(session, livePolicy);
+          const review = session.context.autoReview && privateApprovalEnabled(session)
+            && session.context.negotiatedCaps.includes(BOT_CAP_AUTO_REVIEW)
+            && this.#admission.autoReviewStage(session.accountId) === session.context.autoReview;
+          const authorized = this.#admission.getAccountPolicy(livePolicy, session.accountId)?.allowedModels;
+          const project = ({ autoReview, ...base }: BotComputerSettings): BotComputerSettings => {
+            if (!review || !autoReview) return base;
+            // A temporarily unavailable model remains selected, so the user can see and disable it.
+            if (autoReview.reviewModelId && !authorized?.includes(autoReview.reviewModelId)) return base;
+            return { ...base, autoReview };
+          };
+          if (frame.method === "bot/computer/settings/get") {
+            value = project(this.#ledger.getBotComputerSettings(session.botId, session.accountId));
+            break;
+          }
+          if (frame.args.autoReview) {
+            if (!review) throw new BotError("capability/unavailable");
+            const model = frame.args.autoReview.reviewModelId;
+            if (model && (!authorized?.includes(model) || !session.scope.allowedModels.includes(model)
+              || !this.#admission.modelCatalog.hasModel(model))) throw new BotError("turn/model-not-allowed");
+          }
           const updated = this.#ledger.setBotComputerSettings(
             session.botId,
             session.accountId,
             frame.args,
             this.#now(),
           );
+          this.#engine.onComputerSettingsChanged?.(session.botId, session.accountId);
           this.#ledger.appendAudit({
             at: this.#now(),
             event: "computer.settings.updated",
             nodeId: session.nodeId,
             botId: session.botId,
             accountId: session.accountId,
-            subject: `enabled:${updated.enabled ? 1 : 0},policy:${updated.execPolicy}`,
+            subject: `enabled:${updated.enabled ? 1 : 0},policy:${updated.execPolicy}`
+              + (frame.args.autoReview ? `,review:${frame.args.autoReview.mode}` : ""),
             outcome: `rev:${updated.revision}`,
           });
           if (!updated.enabled) {
             computer.revokeForBot(session.botId, session.accountId, "bot_computer_disabled");
             this.#engine.onComputerBotDisabled?.(session.botId, session.accountId);
           }
-          value = updated;
+          value = project(updated);
           break;
         }
         case "bot/computer/stream/open": {
@@ -3468,6 +3488,9 @@ export class BotWssServer {
       ...(replyActionsEnabled(session) ? { replyActions: true } : {}),
       ...(read ? { replyAction: read.action, appConnectorActor: appConnectorAccessForSession(this.#admission, session) } : {}),
       ...(buf.privateApproval ? { privateApproval: true } : {}),
+      ...(buf.privateApproval && personalText !== undefined && session.context.autoReview
+        && session.context.negotiatedCaps.includes(BOT_CAP_AUTO_REVIEW)
+        ? { autoReview: { stage: session.context.autoReview, disconnected: conn.closedSignal.signal } } : {}),
       ...(retryRead ? { retryRead } : {}),
       turnId,
       requestId: args.requestId,

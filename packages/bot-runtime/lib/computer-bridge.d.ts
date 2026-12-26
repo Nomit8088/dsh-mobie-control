@@ -104,6 +104,7 @@ export declare class ComputerBridgeServer {
     get url(): string;
     get isListening(): boolean;
     get browserReady(): boolean;
+    get browserGeneration(): number;
     get isDaemonOnline(): boolean;
     get daemonId(): string | null;
     get hostName(): string | null;

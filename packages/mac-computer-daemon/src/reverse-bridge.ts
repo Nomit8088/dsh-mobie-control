@@ -122,6 +122,7 @@ export class ReverseBridgeClient {
     if (this.running) return;
     this.running = true;
     this.unsubState = this.controlState.onStateChange((mode, _prev, reason) => {
+      if (mode === "human_takeover" || mode === "estop") this.browser?.invalidateApprovals();
       void this.pushStateNotification(mode, reason);
     });
     this.connectNow();
@@ -416,6 +417,7 @@ export class ReverseBridgeClient {
   }
 
   private cancelBrowserCalls(accountId?: string, botId?: string): void {
+    if (!accountId) this.browser?.invalidateApprovals();
     for (const call of this.browserCalls.values()) {
       if ((!accountId || accountId === call.accountId) && (!botId || botId === call.botId)) call.controller.abort();
     }

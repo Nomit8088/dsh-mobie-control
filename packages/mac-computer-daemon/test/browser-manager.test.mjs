@@ -5,7 +5,9 @@ import { mkdtemp, rm, writeFile, symlink, access, truncate } from "node:fs/promi
 import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { request } from "node:http";
+import { randomUUID, createHash } from "node:crypto";
 import { chromium } from "playwright-core";
+import { parseMacBrowserEvidence } from "@dsh-mobile/protocol";
 
 const modulePath = name => process.env.CETUS_BROWSER_TEST_SRC === "1" ? `../src/browser-${name}.ts` : `../lib/browser-${name}.js`;
 const { BrowserManager } = await import(modulePath("manager"));
@@ -104,6 +106,38 @@ test("browser approvals: bind target, page revision and exact input, consume onc
   assert.ok(approvalReason({ action: "download" }, undefined, false));
 });
 
+const issues = "https://gitlab.com/team/sub/project/-/issues";
+const projectHash = createHash("sha256").update(new URL(issues).pathname).digest("hex");
+test("browser approvals: proof is private, single-use and bound to the exact live action", () => {
+  const tab = { id: randomUUID(), thread: "thread", page: { url: () => issues }, revision: 1 };
+  const input = { action: "click", ref: "e3" };
+  const issue = { ...input, project: "team/sub/project", projectHash, origin: "https://gitlab.com", field: "page",
+    kind: "paginate", value: "2", href: issues + "?page=2" };
+  const prepare = () => authorize(tab, input, "click", {}, issue).evidence;
+  const approve = (proof, patch, plan = issue) => authorize(tab, { ...input, approved: true, approvalToken: proof.token, ...patch }, "click", {}, plan);
+  const first = prepare();
+  assert.deepEqual(parseMacBrowserEvidence(first), first);
+  assert.ok(!("href" in first));
+  assert.throws(() => approve(first, { approvalToken: randomUUID() }));
+  assert.throws(() => approve(first));
+  const stale = prepare();
+  assert.notEqual(stale.token, prepare().token);
+  assert.throws(() => approve(stale));
+  const expired = prepare();
+  tab.pending.until = Date.now();
+  assert.throws(() => approve(expired));
+  assert.throws(() => approve(prepare(), { ref: "e4" }));
+  assert.throws(() => approve(prepare(), { approved: false }));
+  assert.throws(() => approve(prepare(), {}, { ...issue, href: issues + "?page=3" }));
+  assert.throws(() => approve(prepare(), {}, null));
+  const valid = prepare();
+  assert.equal(approve(valid), undefined);
+  assert.throws(() => approve(valid));
+  const manual = prepare();
+  assert.equal(authorize(tab, { ...input, approved: true }, "click", {}, issue), undefined, "legacy human confirmation");
+  assert.throws(() => approve(manual));
+});
+
 function mockChrome(t) {
   const events = [];
   t.mock.method(chromium, "launchPersistentContext", async (profile, options) => {
@@ -186,4 +220,134 @@ test("browser manager: offline real headless Chrome with isolated persistent pro
   await manager.run(human, { action: "clear" });
   await manager.run(owner, open);
   assert.match((await manager.run(owner, { action: "snapshot" })).text, /new/);
+});
+
+test("browser review: offline Chrome follows bounded issue queries without activating page scripts", {
+  skip: process.env.CETUS_TEST_REAL_CHROME !== "1", timeout: 120_000,
+}, async t => {
+  const launch = chromium.launchPersistentContext.bind(chromium);
+  const requests = [];
+  const observed = [];
+  let page;
+  let redirect = false;
+  t.mock.method(chromium, "launchPersistentContext", async (...args) => {
+    const context = await launch(...args);
+    await context.setOffline(true);
+    context.on("request", request => observed.push(request.url()));
+    await context.route("**/*", route => {
+      const req = route.request();
+      page ??= req.frame().page();
+      requests.push([req.method(), req.url()]);
+      if (redirect) return route.fulfill({ status: 302, headers: { location: "https://example.com/unexpected" } });
+      const url = new URL(req.url());
+      url.searchParams.set("page", String(Number(url.searchParams.get("page") ?? 1) + 1));
+      return route.fulfill({ contentType: "text/html; charset=utf-8", body: `<!doctype html><body>
+        <button type="button" data-href="${url.search}">Next</button>
+        <a role="button" href="${url.search}">Next page</a>
+        <select name="state"><option value="opened">Open</option><option value="closed">Closed</option></select>
+        <select name="sort"><option value="created_date">Created</option><option value="updated_desc">Updated</option></select>
+        <select name="scope"><option value="all">All</option><option value="assigned_to_me">Mine</option></select>
+        <script>for (const event of ['change','click']) document.addEventListener(event, () => {
+          localStorage.activated = 'yes'; fetch('/comment',{method:'POST'});
+        })</script>` });
+    });
+    return context;
+  });
+  const { manager } = await setup(t);
+  const run = input => manager.run(owner, input);
+  const { tabId } = await run({ action: "open", url: issues });
+  const snapshot = () => run({ action: "snapshot" });
+  const prepare = async (i, text) => {
+    const { elements } = await snapshot();
+    assert.equal(JSON.stringify(elements).includes("data-href"), false);
+    const input = { action: text ? "select" : "click", ref: elements[i].ref, ...(text ? { text } : {}) };
+    const result = await run(input);
+    assert.equal(result.approvalRequired, true);
+    assert.ok(parseMacBrowserEvidence(result.evidence), JSON.stringify(result));
+    assert.equal(result.evidence.tabId, tabId);
+    assert.equal(result.evidence.project, "team/sub/project");
+    assert.equal(result.evidence.projectHash, projectHash);
+    return { input, evidence: result.evidence, confirm: { ...input, approved: true, approvalToken: result.evidence.token } };
+  };
+  const expected = new URL(issues);
+  for (const [i, field, value, kind] of [[0, "page", "2", "paginate"], [1, "page", "3", "paginate"], [2, "state", "closed", "filter"],
+    [3, "sort", "updated_desc", "filter"], [4, "scope", "assigned_to_me", "query"]]) {
+    const { evidence, confirm } = await prepare(i, i > 1 ? value : undefined);
+    assert.deepEqual([evidence.field, evidence.value, evidence.kind], [field, value, kind]);
+    expected.searchParams.set(field, value);
+    const count = requests.length;
+    assert.equal((await run(confirm)).url, expected.href);
+    assert.deepEqual(requests.slice(count), [["GET", expected.href]]);
+    await assert.rejects(run(confirm));
+    assert.equal(await page.evaluate(() => localStorage.activated), undefined);
+  }
+
+  const before = requests.length;
+  const revoked = await prepare(0);
+  manager.invalidateApprovals();
+  await assert.rejects(run(revoked.confirm));
+  const spoofed = await prepare(0);
+  await assert.rejects(manager.run(other, spoofed.confirm));
+  assert.deepEqual((await manager.run(other, { action: "tabs" })).tabs, []);
+  await assert.rejects(run({ ...spoofed.confirm, approvalToken: randomUUID() }));
+  await assert.rejects(run(spoofed.confirm));
+  const changed = await prepare(2, "opened");
+  await page.locator('select[name="state"] option').first().evaluate(el => el.value = "all");
+  await assert.rejects(run(changed.confirm));
+  const overwritten = await prepare(0);
+  await page.locator("button").evaluate(el => el.dataset.href = "?page=9");
+  await assert.rejects(run(overwritten.confirm));
+  const switched = await prepare(1);
+  await run({ action: "new_tab" });
+  await run({ action: "switch_tab", tabId });
+  await assert.rejects(run(switched.confirm));
+  const refreshed = await prepare(1);
+  await snapshot();
+  await assert.rejects(run(refreshed.confirm));
+  assert.equal(requests.length, before);
+
+  for (const url of [issues.replace("gitlab.com", "gitlab.com.example.org"), issues + "?api_key=hidden"]) {
+    await run({ action: "open", url });
+    const { elements } = await snapshot();
+    assert.equal((await run({ action: "click", ref: elements[0].ref })).evidence, undefined);
+  }
+
+  await run({ action: "open", url: issues });
+  const rejects = [
+    '<button>Next</button>', '<button type="submit" data-href="?page=2">Next</button>',
+    '<form><button type="button" data-href="?page=2">Next</button></form>',
+    '<button type="button" data-href="?page=2" onclick="bad()">Next</button>',
+    '<button type="button" data-href="?page=2">删除</button>',
+    '<button type="button" data-href="?page=2">Confirm payment</button>',
+    '<button type="button" data-href="?page=2" data-method="POST">Next</button>',
+    '<a href="?page=2" onclick="bad()">Next</a>', '<a href="?page=2" data-method="POST">Next</a>',
+    ...["https://gitlab.com.evil.org/team/sub/project/-/issues?page=2", "/team/sub/other/-/issues?page=2", "?page=3",
+      "?page=2&token=abc", "?page=2&page=2", "?state=opened&page=2", "?page=2#x", "?page=2&action=delete",
+      "?sort=unsafe", "javascript:void(0)", "/team/sub/project/-/issues/new?page=2"].map(href => `<a role="button" href="${href}">Next</a>`),
+    '<select name="permission"><option value="closed">Closed</option></select>',
+    '<select name="state" onchange="bad()"><option value="closed">Closed</option></select>',
+  ];
+  await page.setContent(rejects.join("\n"));
+  const { elements } = await snapshot();
+  assert.equal(elements.length, rejects.length);
+  for (const { tag, ref } of elements) {
+    const result = await run(tag === "select" ? { action: "select", ref, text: "closed" } : { action: "click", ref });
+    assert.equal(result.approvalRequired, true);
+    assert.equal(result.evidence, undefined, ref);
+  }
+  assert.equal((await run({ action: "click", x: 1, y: 1 })).evidence, undefined);
+  await run({ action: "open", url: issues });
+  const { input } = await prepare(0);
+  assert.equal((await run({ ...input, url: issues + "?page=2" })).evidence, undefined);
+  await page.locator("button").evaluate(el => {
+    el.dataset.href = "?page=2&destroy=1";
+    el.getAttribute = name => name === "data-href" ? "?page=2" : null;
+    Object.defineProperty(el, "outerHTML", { value: '<button type="button" data-href="?page=2">Next</button>' });
+  });
+  assert.equal((await run(input)).evidence, undefined, "the page cannot overwrite trusted target reads");
+  await run({ action: "open", url: issues });
+  const final = await prepare(0);
+  redirect = true;
+  await assert.rejects(run(final.confirm), /Unexpected browser navigation/);
+  assert.ok(!observed.some(url => url.includes("unexpected")));
 });

@@ -11,6 +11,8 @@
 
 ## 私聊快捷操作
 
+专属 Chrome 的[浏览器审批](../../docs/bot/architecture.md#私聊记录与人工审批)默认仅建议，个人偏好默认逐次确认。试用时保留 `privateChat.autoReview` 为 `"shadow"`，用 `privateChat.accountIds` 限定私聊试用账号，核实自动建议、转人工原因和执行回执。确认适用后可显式设置 `"enforce"`。该操作会让已有智能偏好对新的合格任务生效。回退时用 `false` 关闭协商，保留记录与未结审批。
+
 `bots.json` 顶层的 `privateChat` 能力默认开启：`records`、`approval`、`replyActions`、`detachedGitlab`，以及有 DSH 调度时的 `dispatchConfig`。`accountIds` 省略时面向已有授权的账号，显式空名单不会放行任何账号。`records: false` 连同依赖项停用本条记录、审批和快捷操作，各能力可分别设 `false` 关闭。以下给出显式回退示例，保留原有审批配置和未结记录。
 
 ```json

@@ -135,6 +135,7 @@ export declare class BotAdmissionController {
     /** True only when node config explicitly opts into `dshDispatch.enabled && dshDispatch.taskWrites`. */
     taskWritesEnabled(): boolean;
     routeOptionsEnabled(): boolean;
+    autoReviewStage(accountId: string): false | import("@dsh-mobile/protocol").BotReviewStage;
     privateChatEnabled(accountId: string, cap: typeof BOT_CAP_PRIVATE_RECORDS | typeof BOT_CAP_PRIVATE_APPROVAL | typeof BOT_CAP_REPLY_ACTIONS | typeof BOT_CAP_DISPATCH_CONFIG): boolean;
     /** Requires DSH dispatch and an enabled personal queue. Host authorization is checked separately. */
     personalQueueEnabled(): boolean;

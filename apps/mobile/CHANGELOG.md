@@ -7,6 +7,8 @@
 - 工作台切回最近会话时先显示文字和阅读位置，目录刷新与前一会话的订阅不再挡住打开。配套 Bridge 可校验并复用首屏记录和连续分页。短时锁屏后优先沿用仍获授权的连接，断线期间支持继续编辑正文，恢复后手动发送。
 - Bot 私聊和群聊增加前台网络恢复及有限重试。已入网设备可通过 Gateway 配置的备用入口连接同一 Bot 节点。账号的「平台诊断」增加工作台同步、Bot 选路、探活、断开原因和 Tailscale 路径测量。[使用说明](../../docs/app/usage.md#连接恢复与路径诊断) · [部署和回退](../../docs/shared/compatibility.md#弱网恢复与回退)
 
+- CET-057 同一回合的审批合成一张卡，可定位待办、逐项查看执行结果和审核依据。在私聊中设置专属 Chrome 审批方式及独立审核模型，支持核对并撤销本次任务信任。
+
 - CET-058 个人技能库模式新增轻量只读健康提醒：`SkillResourcesStore` 在 `library: true` 响应中保存可选 `hostsHealth`（按最新页替换，非库模式、缺失、错误态或切换登录/登记时清理），`BotManagedSkills` 顶部渲染「电脑同步健康提醒」只读卡片汇总正常/需关注电脑（含未启动控制/待接管/待核实/冲突数、中文暂停原因与统一末 6 位主机标识，引导前往电脑 DSH `/cetus-skill-sync` 或 Gateway 管理台，不提供开关与合并器）。另修复两处既有单测陈旧夹具（`bot-reply-group.test.mjs:105` 收窄至 `const gatewayPresence =`、`platform-business-store.test.mjs:513` 补齐 `truncatedBy: "source"`）。未构建 APK 或真机验收。
 
 - 优化 CET-065（会话附件图片缩略图与按类型图标卡片，App 单端收敛）：

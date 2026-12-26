@@ -20,7 +20,7 @@
 import { homedir } from "node:os";
 import { basename, resolve } from "node:path";
 import { createTool } from "@mastra/core/tools";
-import { BotError, type BotErrorCode } from "@dsh-mobile/protocol";
+import { BotError, type BotErrorCode, type MacBrowserAction } from "@dsh-mobile/protocol";
 import { z } from "zod";
 import type {
   ComputerBridgeServer,
@@ -1215,6 +1215,7 @@ export interface MountAdminComputerToolsOptions {
   readonly now: () => number;
   readonly assertAccess?: (require?: BotAccessRequirement) => void;
   readonly consumeApproval?: (tool: string, callId: string | undefined, args: unknown, binding?: Record<string, unknown>) => void;
+  readonly beforeBrowserAction?: (input: MacBrowserAction) => void;
   readonly onFrame: (observe: ComputerObservePayload, source: string) => void;
   readonly waitForTakeoverRelease: (signal: AbortSignal) => Promise<{
     readonly waited: boolean;

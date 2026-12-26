@@ -13,6 +13,7 @@ import { BOT_CAP_MAIL_CONNECTION, isBotMailConnectionContext, parseBotMailConnec
 import { BOT_CAP_CTEAM_CONNECTION, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_OBSIDIAN_CONNECTION, parseBotCTeamConnectionRequest, parseBotGitLabConnectionRequest, parseBotObsidianConnectionRequest, } from "./bot-app-connections.js";
 import { BOT_CAP_DSH_DISPATCH, parseBotDshDispatches, parseBotDshConnectionRequest, } from "./bot-dsh.js";
 import { BOT_CAP_PERSONAL, parsePersonalRequest } from "./personal.js";
+import { BOT_CAP_AUTO_REVIEW } from "./bot-auto-review.js";
 import { BOT_CAP_COMPUTER, checkBotComputerStateFrame, isBotComputerContext, parseBotComputerControlArgs, parseBotComputerSettingsSetArgs, parseBotComputerStreamCloseArgs, } from "./bot-computer.js";
 import { BOT_CAP_TURN_SOURCES, isBotConnectorHints, isBotTurnSources, } from "./bot-turn-sources.js";
 import { BOT_CAP_GROUPS, BOT_CAP_GROUP_SENDER_NAME, BOT_GROUP_RPC_METHODS, checkBotGroupPushFrame, isBotGroupRpcMethod, isBotGroupsContext, parseBotGroupRpcArgs, } from "./bot-groups.js";
@@ -351,7 +352,7 @@ const checkBotChatFeatures = v => platformExact(v, {
 const checkBotContextV1 = v => {
     if (!isPlainRecord(v))
         return false;
-    const { modelEfforts, selectedReasoningEffort, modelOptions, googleConnection, cliConnectors, mcpConnections, mailConnection, gitlabConnection, cteamConnection, obsidianConnection, pendingDispatch, coordView, coordTopics, coordPlan, taskPush, dshDispatch, routeOptions, personal, tasks, tasksView, taskInteractions, taskFiles, taskFileRefs, taskQueue, tasksExecute, taskAnchors, taskCommandRead, spaces, knowledge, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, privateRecords, privateApproval, replyActions, dispatchConfig, agentProfile, skills, managedSkillSpaceId, groups, groupSenderName, multiUserGroups, ...rest } = v;
+    const { modelEfforts, selectedReasoningEffort, modelOptions, googleConnection, cliConnectors, mcpConnections, mailConnection, gitlabConnection, cteamConnection, obsidianConnection, pendingDispatch, coordView, coordTopics, coordPlan, taskPush, dshDispatch, routeOptions, personal, tasks, tasksView, taskInteractions, taskFiles, taskFileRefs, taskQueue, tasksExecute, taskAnchors, taskCommandRead, spaces, knowledge, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, privateRecords, privateApproval, autoReview, replyActions, dispatchConfig, agentProfile, skills, managedSkillSpaceId, groups, groupSenderName, multiUserGroups, ...rest } = v;
     if (!checkBotContextBase(rest))
         return false;
     const context = rest;
@@ -430,6 +431,10 @@ const checkBotContextV1 = v => {
         return false;
     if (Object.hasOwn(v, "privateApproval") && (privateApproval !== true || privateRecords !== true
         || !context.negotiatedCaps.includes(BOT_CAP_PRIVATE_APPROVAL)))
+        return false;
+    if (Object.hasOwn(v, "autoReview") && ((autoReview !== "shadow" && autoReview !== "enforce")
+        || privateApproval !== true || !computer || isBotCoordTopicId(context.threadId)
+        || !context.negotiatedCaps.includes(BOT_CAP_AUTO_REVIEW)))
         return false;
     if (Object.hasOwn(v, "replyActions") && (replyActions !== true || privateRecords !== true
         || isBotCoordTopicId(context.threadId) || !context.negotiatedCaps.includes(BOT_CAP_REPLY_ACTIONS)))

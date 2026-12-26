@@ -4,6 +4,8 @@
 
 ## 专属 Chrome
 
+[受限列表导航](../../packages/mac-computer-daemon/src/browser-review.ts)仅识别 `https://gitlab.com/<命名空间>/<项目>/-/issues`。从现场按钮、按钮式链接或原生选择框推导确定目标，一次仅变更相邻页码、状态、排序或查询范围中的一项。审批凭证有效期五分钟，绑定原页面、标签、修订、元素与动作。新节点收到有效凭证后，人工批准和自动批准都走受限导航。执行前复核目标，只对核准地址发起主文档 GET，拒绝重定向和意外响应。不会点击原控件或提交表单，页面仍可运行正常渲染脚本。旧节点不回传凭证时仍走原人工操作路径。参见[浏览器审批与任务信任](../shared/protocol.md#浏览器审批与任务信任)。
+
 交互网页优先走 [Bot 浏览器工具](../../packages/bot-runtime/src/capabilities/mac-browser.ts)和 [Mac 浏览器管理器](../../packages/mac-computer-daemon/src/browser-manager.ts)。普通公开资料仍可用节点的只读浏览器。后台实例采用本机正式版 Google Chrome、Playwright 持久化上下文和独立页面流，不打开可见窗口，不连接已有 Chrome，也不向外暴露调试端口。手机在「电脑屏幕」内切换页面和副屏，具体见[操作说明](../app/usage.md#mac-mini-电脑控制与实时屏幕仅-admin)。
 
 - **部署**。在 Mac 安装 `/Applications/Google Chrome.app`。从仓库根目录运行 `pnpm install --frozen-lockfile`、`pnpm --filter @dsh-mobile/protocol build`、`pnpm --filter @dsh-mobile/bot-runtime build` 和 `pnpm --filter @dsh-mobile/mac-computer-daemon build`。更新运行环境的 `playwright-core` 与 `@dsh-mobile/protocol` 依赖及 `lib`，同步用原有稳定签名构建并更新 Helper，核对 TCC 和实际加载版本。单独替换 TypeScript 文件不会改变运行中的服务。能力协商见[协议参考](../shared/protocol.md#mac-专属浏览器扩展)。

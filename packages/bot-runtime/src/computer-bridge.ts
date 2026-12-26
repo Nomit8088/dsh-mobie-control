@@ -274,6 +274,7 @@ export class ComputerBridgeServer {
   #daemonWs: WebSocket | null = null;
   #daemonReady = false;
   #browserReady = false;
+  #browserGeneration = 0;
   #rpcSeq = 1;
   #daemonId: string | null = null;
   #hostName: string | null = null;
@@ -351,6 +352,10 @@ export class ComputerBridgeServer {
 
   get browserReady(): boolean {
     return this.isDaemonOnline && this.#browserReady;
+  }
+
+  get browserGeneration(): number {
+    return this.#browserGeneration;
   }
 
   get isDaemonOnline(): boolean {
@@ -586,6 +591,7 @@ export class ComputerBridgeServer {
       this.#hostName = typeof msg.hostName === "string" ? msg.hostName : null;
       this.applyIncomingState(msg.state, msg.controlMode);
       this.#browserReady = msg.browserReady === true;
+      this.#browserGeneration++;
       this.#daemonReady = true;
       this.#context = { ...this.#context, daemonOnline: true };
       this.audit("computer.bridge.connected", this.#daemonId ?? "daemon");

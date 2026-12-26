@@ -18,6 +18,7 @@ export declare class BrowserManager {
     private seq;
     private ref;
     constructor(options: Options);
+    invalidateApprovals(): void;
     private launch;
     private remove;
     private dispose;

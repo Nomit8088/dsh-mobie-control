@@ -1,5 +1,5 @@
 import { type BotCTeamOpenApi } from "./cteam-api.ts";
-import { type BotAccountQuotas, type BotDescriptor, type BotModelInputModality, type BotModelMetadata, type BotReasoningEffort, type BotTransportKind } from "@dsh-mobile/protocol";
+import { type BotAccountQuotas, type BotDescriptor, type BotModelInputModality, type BotModelMetadata, type BotReasoningEffort, type BotReviewStage, type BotTransportKind } from "@dsh-mobile/protocol";
 import type { BotLedger, PersonalBotDefinition } from "./ledger.ts";
 import type { BotActorQuotas, BotCapabilityPack } from "./types.ts";
 export declare const DEFAULT_MAX_DAILY_SEARCHES: number;
@@ -252,6 +252,8 @@ export interface BotRuntimeConfig {
         readonly records?: boolean;
         readonly replyActions?: boolean;
         readonly approval?: boolean;
+        /** Suggest only by default. Enforcement additionally requires an explicit user opt-in. */
+        readonly autoReview?: false | BotReviewStage;
         readonly detachedGitlab?: boolean;
         /** Defaults on when approval and DSH dispatch are enabled. */
         readonly dispatchConfig?: boolean;
@@ -374,6 +376,7 @@ export declare function resolveBotBrowserConfig(config: BotRuntimeConfig): BotBr
 export declare function resolveEffectiveQuotas(config: BotRuntimeConfig, accountQuotas?: Partial<BotAccountQuotas>): BotAccountQuotas;
 export declare function normalizeStaticModelEntries(models: readonly BotModelConfigEntry[] | undefined): BotModelMetadata[];
 export declare function privateChatAccountEnabled(chat: BotRuntimeConfig["privateChat"], accountId: string): boolean;
+export declare function autoReviewRollout(chat: BotRuntimeConfig["privateChat"], accountId: string): false | BotReviewStage;
 export declare function validateBotRuntimeConfig(config: BotRuntimeConfig): BotRuntimeConfig;
 export declare function loadBotRuntimeConfig(filePath: string): BotRuntimeConfig;
 /**

@@ -1,3 +1,4 @@
+import { type BotAutoReviewSettings } from "./bot-auto-review.ts";
 export declare const BOT_CAP_COMPUTER: "bot/v1/computer";
 export declare const BOT_COMPUTER_STREAM_PATH: "/computer/v1/stream";
 export declare const BOT_COMPUTER_CONTROL_MODES: readonly ["idle", "bot_active", "human_takeover", "yielding"];
@@ -25,18 +26,22 @@ export interface MacBrowserAction {
     readonly waitMs?: number;
     readonly idleMinutes?: number;
     readonly autoDownload?: boolean;
-    /** Only the trusted runtime may set this after an explicit approval. */
+    /** Only the trusted runtime may set this after approval. */
     readonly approved?: boolean;
+    /** Single-use daemon proof. Never a model or phone argument. */
+    readonly approvalToken?: string;
 }
 export declare function parseMacBrowserAction(value: unknown, source: "runtime" | "phone"): MacBrowserAction | null;
 export interface BotComputerSettings {
     readonly enabled: boolean;
     readonly execPolicy: BotComputerExecPolicy;
+    readonly autoReview?: BotAutoReviewSettings;
     readonly revision: number;
 }
 export interface BotComputerSettingsSetArgs {
     readonly enabled?: boolean;
     readonly execPolicy?: BotComputerExecPolicy;
+    readonly autoReview?: BotAutoReviewSettings;
     readonly expectedRevision?: number;
 }
 export interface BotComputerDisplay {

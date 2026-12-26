@@ -225,6 +225,7 @@ import type { PinnedTransport, PublicWssTransport } from "../contracts/transport
 import {
   BotNetworkError,
   connectBotSession,
+  supportsBotAutoReview,
   supportsBotKnowledge,
   supportsBotModelOptions,
   supportsBotRouteOptions,
@@ -241,6 +242,8 @@ import {
 import { BOT_RECONNECT_DELAYS_MS, BOT_STABLE_CONNECTION_MS, botCloseReason, botDialError,
   emitBotConnectionEvent, observeBotDial, type BotConnectionEvent } from "./bot-reconnect.ts";
 export type { BotConnectionEvent } from "./bot-reconnect.ts";
+import { readAutoReview, readReviewTrust, reviewTurn, sameReviewScope, writeAutoReview,
+  type AutoReviewChange, type AutoReviewState } from "./bot-auto-review.ts";
 import { BotTaskDispatch, knownTaskVersion } from "./bot-task-dispatch.ts";
 import {
   BotTaskQueueController,
@@ -444,6 +447,7 @@ export interface BotComputerTurnRecord {
 }
 
 export interface ActiveBotSessionSnapshot {
+  readonly autoReview?: AutoReviewState;
   readonly privateCards?: readonly BotPrivateCard[];
   readonly privateOperations?: readonly BotPrivateOperation[];
   readonly privateServerOffset?: number;
@@ -1106,6 +1110,7 @@ export class BotStore {
   private connectAbort: AbortController | null = null;
   private connection: BotConnectionHandle | null = null;
   private modelOptionsRequest = 0;
+  private reviewTrustRequest = 0;
   private taskListEpoch = 0;
   private taskDetailEpoch = 0;
   /** Bumped by every task wipe (revoke, denial, toggle-off, scope change); fences late persisted-cache writes. */
@@ -1398,6 +1403,11 @@ export class BotStore {
         routeChoice: { ...choice, canReselect, ...(canReselect && { error: undefined }) } } };
     }
     const old = this.snapshot.active;
+    if (next.active?.autoReview && (!old || !this.foreground || next.active.offlineReadOnly || next.active.revokedReason
+      || next.active.connectionState !== "connected" || next.active.context !== old.context || next.active.activeThreadId !== old.activeThreadId
+      || next.active.computer?.botEnabled === false || reviewTurn(next.active) !== reviewTurn(old))) {
+      next = { ...next, active: { ...next.active, autoReview: undefined } };
+    }
     const latest = next.active?.messages.at(-1), previous = old?.messages.at(-1);
     if (supportsBotReplyActions(old?.context) && (old?.activeThreadId !== next.active?.activeThreadId
       || old?.context !== next.active?.context || next.active?.connectionState !== "connected" || next.active.offlineReadOnly
@@ -1592,6 +1602,7 @@ export class BotStore {
     if (foreground) this.syncSession();
     this.syncBotRecovery();
     ++this.privateEpoch;
+    if (supportsBotAutoReview(this.snapshot.active?.context)) this.updateActive(a => ({ ...a, autoReview: undefined }));
     if (!foreground) this.replyActions.clear(true);
     if (foreground) void this.refreshPrivateRecords();
     if (!foreground) this.coordCenter.close();
@@ -3165,6 +3176,12 @@ export class BotStore {
     if ("threadId" in frame && isBotCoordTopicId(frame.threadId)) return;
     if (frame.t === "bot/private/changed") {
       if (!supportsBotPrivateRecords(active.context) || !this.connection || !this.isCurrentAuthorizedConnection(this.connection)) return;
+      if (active.autoReview && frame.threadId === this.currentThreadId(this.connection)
+        && (frame.kind === "card" || frame.kind === "operation")) {
+        if (active.autoReview.phase === "ready") {
+          if (frame.kind === "card" || active.autoReview.trust) void this.refreshReviewTrust();
+        } else ++this.reviewTrustRequest;
+      }
       if (frame.kind === "card" && supportsBotPrivateApproval(active.context) && frame.pushEventId
         && frame.pushEventId === this.buildBotNotificationEventId(nodeId, botId, "bot/confirm-request", frame.threadId, frame.id)) {
         const common = { eventId: frame.pushEventId, nodeId, botId, threadId: frame.threadId, kind: "bot/confirm-request" as const,
@@ -4017,8 +4034,8 @@ export class BotStore {
       clearTimeout(this.dispatchReceiptRetryTimer);
       this.dispatchReceiptRetryTimer = null;
     }
-    this.updateActive(a => !a.privateCards && !a.privateOperations && !a.actionUncertain ? a : {
-      ...a, privateCards: undefined, privateOperations: undefined, privateChecking: undefined, privateServerOffset: undefined, actionUncertain: undefined,
+    this.updateActive(a => !a.privateCards && !a.privateOperations && !a.actionUncertain && !a.autoReview ? a : {
+      ...a, privateCards: undefined, privateOperations: undefined, privateChecking: undefined, privateServerOffset: undefined, actionUncertain: undefined, autoReview: undefined,
     });
   }
 
@@ -8004,6 +8021,61 @@ export class BotStore {
 
   // ----- Admin Mac Computer Control (`bot/computer/*`) -------------------
 
+  autoReviewAvailable(turnId?: string): boolean {
+    const active = this.snapshot.active;
+    if (!active || active.offlineReadOnly || active.revokedReason || active.computer?.botEnabled === false
+      || !supportsBotAutoReview(active.context) || (turnId && turnId !== reviewTurn(active))) return false;
+    const session = this.privateSession(true), spaces = this.spaces.getSnapshot();
+    return !!session && !spaces.threadRoutes[session.threadId] && !(active.streaming && spaces.turnRoutes[active.streaming.turnId]);
+  }
+
+  private async refreshReviewTrust(): Promise<void> {
+    const state = this.snapshot.active?.autoReview, conn = this.connection;
+    if (!conn || conn.context.autoReview !== "enforce" || state?.phase !== "ready" || !state.turnId
+      || state.preference.mode !== "manual" || !this.autoReviewAvailable(state.turnId)) return;
+    const serial = ++this.reviewTrustRequest;
+    const next = await readReviewTrust(conn, state.threadId, state.turnId);
+    if (serial !== this.reviewTrustRequest || this.snapshot.active?.autoReview !== state || !this.autoReviewAvailable(state.turnId)) return;
+    if (state.trustError !== next.trustError || state.trust?.active !== next.trust?.active || !sameReviewScope(state.trust, next.trust)) {
+      this.updateActive(a => ({ ...a, autoReview: { ...state, ...next } }));
+    }
+  }
+
+  refreshAutoReview(): Promise<boolean> {
+    return this.updateAutoReview();
+  }
+
+  async updateAutoReview(edit?: { expected: AutoReviewState; change: AutoReviewChange }): Promise<boolean> {
+    const active = this.snapshot.active, session = this.privateSession(true);
+    if (!active || !session || !this.autoReviewAvailable() || active.autoReview?.phase === "saving" || active.autoReview?.phase === "loading") return false;
+    const { conn, threadId, current } = session;
+    const turnId = reviewTurn(active);
+    const previous = active.autoReview;
+    if (edit && (!previous || previous !== edit.expected || previous.phase !== "ready" || previous.turnId !== turnId
+      || previous.threadId !== threadId
+      || (typeof edit.change === "string" && (!turnId || !previous.trust
+        || previous.trust.expiresAt <= this.now() + (active.privateServerOffset ?? 0))))) return false;
+    const pending: AutoReviewState = { phase: edit ? "saving" : "loading" };
+    const original = this.reviewTrustRequest;
+    // The exact in-memory snapshot is the write token. A reconnect, takeover or topic switch retires it.
+    const valid = () => this.snapshot.active?.autoReview === pending && current() && this.autoReviewAvailable(turnId);
+    this.updateActive(a => ({ ...a, autoReview: pending }));
+    if (!valid()) return false;
+    try {
+      const result = edit && previous?.phase === "ready" ? await writeAutoReview(conn, previous, edit.change)
+        : await readAutoReview(conn, active, threadId, turnId);
+      if (!valid()) return false;
+      this.updateActive(a => ({ ...a, autoReview: result }));
+      // A change notification can precede the reply to our own read or grant.
+      if (original !== this.reviewTrustRequest) void this.refreshReviewTrust();
+      return true;
+    } catch {
+      if (valid()) this.updateActive(a => ({ ...a, autoReview: { phase: "error", message: edit
+        ? "更改结果待核实，请重新读取审批设置。" : "未能读取审批设置，请重试。" } }));
+      return false;
+    }
+  }
+
   private isCurrentComputerConnection(expected?: BotConnectionHandle): boolean {
     const conn = expected ?? this.connection;
     const active = this.snapshot.active;
@@ -8093,6 +8165,7 @@ export class BotStore {
       throw new BotError("capability/unavailable", "电脑控制能力仅对当前已授权的管理员会话可用");
     }
     try {
+      if (this.snapshot.active?.autoReview && action !== "release") this.updateActive(a => ({ ...a, autoReview: undefined }));
       const result = await conn.controlComputer(action, { signal });
       if (signal?.aborted || !this.isCurrentComputerConnection(conn)) {
         throw new BotError("turn/cancelled", "Bot 连接已变更");
@@ -8163,6 +8236,7 @@ export class BotStore {
       }
       this.updateActive(a => ({
         ...a,
+        autoReview: undefined,
         ...(a.computer
           ? {
               computer: {

@@ -154,6 +154,7 @@ import {
   type BotDshConnectionRequest, type BotDshDispatchReceipt,
 } from "./bot-dsh.ts";
 import { BOT_CAP_PERSONAL, parsePersonalRequest, type PersonalRequest } from "./personal.ts";
+import { BOT_CAP_AUTO_REVIEW } from "./bot-auto-review.ts";
 import {
   BOT_CAP_COMPUTER,
   type BotComputerControlArgs,
@@ -996,7 +997,7 @@ const checkBotContextV1: Check = v => {
     turnSources,
     memory,
     threadsSummary,
-    privateRecords, privateApproval, replyActions, dispatchConfig,
+    privateRecords, privateApproval, autoReview, replyActions, dispatchConfig,
     agentProfile,
     skills,
     managedSkillSpaceId,
@@ -1050,6 +1051,9 @@ const checkBotContextV1: Check = v => {
     || context.threadId.startsWith("group:") || !context.negotiatedCaps.includes(BOT_CAP_PRIVATE_RECORDS))) return false;
   if (Object.hasOwn(v, "privateApproval") && (privateApproval !== true || privateRecords !== true
     || !context.negotiatedCaps.includes(BOT_CAP_PRIVATE_APPROVAL))) return false;
+  if (Object.hasOwn(v, "autoReview") && ((autoReview !== "shadow" && autoReview !== "enforce")
+    || privateApproval !== true || !computer || isBotCoordTopicId(context.threadId)
+    || !context.negotiatedCaps.includes(BOT_CAP_AUTO_REVIEW))) return false;
   if (Object.hasOwn(v, "replyActions") && (replyActions !== true || privateRecords !== true
     || isBotCoordTopicId(context.threadId) || !context.negotiatedCaps.includes(BOT_CAP_REPLY_ACTIONS))) return false;
   if (Object.hasOwn(v, "dispatchConfig") && (dispatchConfig !== true || privateApproval !== true || privateRecords !== true

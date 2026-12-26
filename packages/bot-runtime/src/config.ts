@@ -27,6 +27,7 @@ import {
   type BotModelInputModality,
   type BotModelMetadata,
   type BotReasoningEffort,
+  type BotReviewStage,
   type BotTransportKind,
 } from "@dsh-mobile/protocol";
 import type { BotLedger, PersonalBotDefinition } from "./ledger.ts";
@@ -367,6 +368,8 @@ export interface BotRuntimeConfig {
     readonly records?: boolean;
     readonly replyActions?: boolean;
     readonly approval?: boolean;
+    /** Suggest only by default. Enforcement additionally requires an explicit user opt-in. */
+    readonly autoReview?: false | BotReviewStage;
     readonly detachedGitlab?: boolean;
     /** Defaults on when approval and DSH dispatch are enabled. */
     readonly dispatchConfig?: boolean;
@@ -886,6 +889,11 @@ export function privateChatAccountEnabled(chat: BotRuntimeConfig["privateChat"],
   return !!chat && (chat.accountIds === undefined || chat.accountIds.includes(accountId));
 }
 
+export function autoReviewRollout(chat: BotRuntimeConfig["privateChat"], accountId: string): false | BotReviewStage {
+  if (!chat?.records || !chat.approval || !privateChatAccountEnabled(chat, accountId)) return false;
+  return chat.autoReview ?? "shadow";
+}
+
 function resolvePrivateChat(config: BotRuntimeConfig) {
   const chat = config.privateChat;
   const records = chat?.records ?? true;
@@ -898,6 +906,7 @@ function resolvePrivateChat(config: BotRuntimeConfig) {
     ...(chat.records !== undefined ? { records: value => typeof value === "boolean" } : {}),
     ...(chat.accountIds !== undefined ? { accountIds: ids => Array.isArray(ids) && ids.every(isPlatformAccountId) && new Set(ids).size === ids.length } : {}),
     ...(chat.approval !== undefined ? { approval: value => typeof value === "boolean" } : {}),
+    ...(chat.autoReview !== undefined ? { autoReview: value => value === false || (approval && (value === "shadow" || value === "enforce")) } : {}),
     ...(chat.replyActions !== undefined ? { replyActions: value => typeof value === "boolean" } : {}),
     ...(chat.detachedGitlab !== undefined ? { detachedGitlab: value => typeof value === "boolean" } : {}),
     ...(chat.dispatchConfig !== undefined ? { dispatchConfig: value => typeof value === "boolean" } : {}),

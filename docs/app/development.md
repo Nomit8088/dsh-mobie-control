@@ -2,6 +2,8 @@
 
 ## 新版私聊开关
 
+[聊天投影](../../apps/mobile/src/chat/bot-reply-records.ts)按话题、空间、上下文、回合和请求聚合审批，按卡号保留最新修订，分开已知的不同电脑。卡片、流式记录和历史步骤共用一个入口。顶栏定位仍以真实卡号为准。[审批偏好](../../apps/mobile/src/store/bot-auto-review.ts)由节点提供，切换账号、连接或话题后丢弃迟到结果。用 `node --test apps/mobile/test/cet057-*.test.mjs` 检查 19 条完成加 1 条待办、完成后回看、多端与断线恢复。
+
 Expo 构建变量 `EXPO_PUBLIC_CETUS_PRIVATE_CHAT_V2`、`EXPO_PUBLIC_CETUS_REPLY_ACTIONS`、`EXPO_PUBLIC_CETUS_DISPATCH_CONFIG` 依次控制[新版私聊](usage.md#新版私聊)、[回复快捷操作](usage.md#回复下的快捷操作)和派发前配置。未设置或设为 `1` 时默认开启，设为 `0` 或其他无效值后重建会禁用对应功能及其下游。本机开关不能覆盖构建限制。关闭新版私聊可回到原屏。
 
 [启动流程](../../apps/mobile/src/bootstrap.ts)在创建连接前从安全存储载入[本机偏好](../../apps/mobile/src/chat/private-chat-variant.ts)，读取异常时本次关闭三项。保存后重新启动 App，界面、通知和能力协商共同使用新值。功能仍需节点[账号配置](../bot/architecture.md#私聊记录与人工审批)和实际权限。验证开关关闭、新端对旧节点、只读记录及完整协商。离线时不得保留可操作详情。页内草稿由 [PrivateDraft](../../apps/mobile/src/chat/private-draft.ts) 管理，步骤用[按回合订阅](../../apps/mobile/src/store/private-steps.ts)，查证表与普通历史分开。以下命令从仓库根目录导出只启用前两项的 Android JS（POSIX shell）。

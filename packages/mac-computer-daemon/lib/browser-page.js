@@ -1,26 +1,31 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { parseMacBrowserEvidence } from "@dsh-mobile/protocol";
+import { isIssueList, sensitive } from "./browser-review.js";
 import { browserUrl } from "./browser-egress.js";
 import { invalid } from "./browser-files.js";
 export function invalidate(tab) {
-    for (const handle of tab.refs.values())
+    for (const { handle } of tab.refs.values())
         void handle.dispose().catch(() => { });
     tab.refs.clear();
     tab.revision++;
     tab.pending = undefined;
 }
-export async function describe(handle) {
-    return handle.evaluate(el => {
+export async function describe(handle, inspectControl = false) {
+    return handle.evaluate((el, inspect) => {
         if (!(el instanceof Element) || !el.isConnected)
             throw new Error("Element detached");
         const tag = el.tagName.toLowerCase();
         const name = el.getAttribute("aria-label") || el.getAttribute("placeholder") || el.getAttribute("title")
             || el.innerText || el.getAttribute("name") || "";
         const href = tag === "a" ? el.href : "";
-        return { tag, role: el.getAttribute("role"), type: el.getAttribute("type"), name: name.trim().slice(0, 200),
+        const html = inspect && ["a", "button", "select"].includes(tag) ? el.outerHTML : "";
+        const markup = html && html.length <= 4096 ? html + (tag === "select" ? el.selectedIndex : "") : undefined;
+        return { markup, tag, role: el.getAttribute("role"), type: el.getAttribute("type"), name: name.trim().slice(0, 200),
             href: href.slice(0, 4096), download: el.hasAttribute("download"), form: Boolean(el.closest("form")),
             sensitive: Boolean(el.closest('[type=password],[autocomplete=one-time-code],[autocomplete^=cc-]')) };
-    });
+    }, inspectControl);
 }
+export const controlDigest = (markup) => markup ? createHash("sha256").update(markup).digest("hex") : undefined;
 export async function snapshot(tab, nextId, signal) {
     invalidate(tab);
     const page = tab.page;
@@ -28,6 +33,7 @@ export async function snapshot(tab, nextId, signal) {
     // Upload controls often hide the native input behind a styled label.
     const controls = page.locator('a[href]:visible,button:visible,input:not([type=hidden]):visible,input[type=file],select:visible,textarea:visible,[role=button]:visible,[role=link]:visible,[contenteditable=true]:visible,[tabindex="0"]:visible');
     const revision = tab.revision;
+    const inspectControl = isIssueList(page.url());
     const count = Math.min(100, await controls.count());
     const elements = [];
     for (let i = 0; i < count; i++) {
@@ -37,19 +43,19 @@ export async function snapshot(tab, nextId, signal) {
         const handle = await controls.nth(i).elementHandle({ timeout: 500, signal }).catch(() => null);
         if (!handle)
             break;
-        const details = await describe(handle).catch(() => null);
+        const details = await describe(handle, inspectControl).catch(() => null);
         if (!details) {
             void handle.dispose().catch(() => { });
             continue;
         }
         const ref = nextId();
-        tab.refs.set(ref, handle);
-        elements.push({ ref, ...details });
+        const { markup, ...summary } = details;
+        tab.refs.set(ref, { handle, digest: controlDigest(markup) });
+        elements.push({ ref, ...summary });
     }
     const text = await page.evaluate(() => document.body?.innerText.slice(0, 12_000) ?? "");
     return { text, elements };
 }
-const sensitive = /(?:delete|remove|submit|send|publish|purchase|order|pay|confirm|authorize|approve|accept|unsubscribe|logout|sign.?out|save|transfer|share|upload|删除|移除|提交|发送|发布|购买|下单|支付|付款|确认|授权|同意|退出|保存|转账|分享|上传)/i;
 export function approvalReason(input, element, autoDownload) {
     switch (input.action) {
         case "upload": return "Upload a local file to this page";
@@ -71,19 +77,32 @@ export function approvalReason(input, element, autoDownload) {
             }
     }
 }
-export function authorize(tab, input, reason, target) {
+export function authorize(tab, input, reason, target, issue) {
+    if (input.approvalToken !== undefined && !input.approved)
+        invalid("Browser approval required");
     if (!reason && !input.approved)
         return;
-    const params = Object.entries(input).filter(([key, value]) => key !== "approved" && value !== undefined).sort(([a], [b]) => a.localeCompare(b));
-    const hash = createHash("sha256").update(JSON.stringify([params, tab.revision, tab.page.url(), target])).digest("hex");
+    const params = Object.entries(input).filter(([key, value]) => !["approved", "approvalToken"].includes(key) && value !== undefined).sort(([a], [b]) => a.localeCompare(b));
+    const hash = createHash("sha256").update(JSON.stringify([params, tab.id, tab.thread, tab.revision, tab.page.url(), target, issue])).digest("hex");
     if (!input.approved) {
-        tab.pending = { hash, until: Date.now() + 5 * 60_000 };
+        const until = Date.now() + 5 * 60_000;
+        tab.pending = { hash, until };
+        if (issue) {
+            const { href, ...scope } = issue;
+            const evidence = parseMacBrowserEvidence({ ...scope, token: randomUUID(), tabId: tab.id, targetHash: hash, expiresAt: until });
+            if (evidence) {
+                tab.pending.token = evidence.token;
+                return { approvalRequired: true, reason, evidence };
+            }
+        }
         return { approvalRequired: true, reason };
     }
     const pending = tab.pending;
     tab.pending = undefined;
-    if (!pending || pending.hash !== hash || Date.now() >= pending.until)
+    if (!pending || pending.hash !== hash || Date.now() >= pending.until
+        || (input.approvalToken !== undefined && (!issue || pending.token !== input.approvalToken))) {
         invalid("Browser approval expired or target changed");
+    }
 }
 export const pageKeys = new Set(["Enter", "Tab", "Escape", "Backspace", "Delete", "Space", "Home", "End", "PageUp", "PageDown", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"]);
 export function point(page, x, y) {

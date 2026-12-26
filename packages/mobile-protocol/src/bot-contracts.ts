@@ -1,6 +1,8 @@
 /** Shared Bot identities, signed envelopes, and business data types. */
 import { type BotCliConnectorsContext } from "./bot-cli-connectors.ts";
-import { type BotComputerContext } from "./bot-computer.ts";
+import type { BotComputerContext } from "./bot-computer.ts";
+import type { BotReviewStage } from "./bot-auto-review.ts";
+import { isModelId, isSha256Hex } from "./bot-fields.ts";
 import { BOT_DSH_MAX_HOSTS, checkBotDshHostSummary, type BotDshDispatchReceipt, type BotDshHostSummary } from "./bot-dsh.ts";
 import { type BotMailConnectionContext } from "./bot-mail.ts";
 import { type BotMcpConnectionsContext } from "./bot-mcp.ts";
@@ -905,6 +907,7 @@ export interface BotContextV1 {
   /** Private extensions require explicit acceptance. Legacy nodes echo unrecognized caps. */
   readonly privateRecords?: true;
   readonly privateApproval?: true;
+  readonly autoReview?: BotReviewStage;
   readonly replyActions?: true;
   readonly dispatchConfig?: true;
   /** Explicit node support. Requires {@link BOT_CAP_AGENT_PROFILE}. */
@@ -1157,11 +1160,9 @@ export const isLeaseId: Check = prefixedId("lease_");
 export const isOperationId: Check = prefixedId("op_");
 export const isChallengeId: Check = prefixedId("ch_");
 export const isDeviceId: Check = v => typeof v === "string" && /^d_[0-9a-f]{32}$/.test(v);
-export const isSha256Hex: Check = v => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
+export { isModelId, isSha256Hex };
 export const isSpkiB64: Check = v => typeof v === "string" && /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/.test(v);
 export const isCapName: Check = v => typeof v === "string" && /^[a-z][a-z0-9/-]{0,127}$/.test(v);
-export const isModelId: Check = v =>
-  typeof v === "string" && v.length > 0 && v.length <= 160 && !/[\p{Cc}\p{Cs}\s]/u.test(v);
 
 export const checkArray = <T = unknown>(check: Check, key?: (item: T) => string, max = 10_000): Check => value => {
   if (

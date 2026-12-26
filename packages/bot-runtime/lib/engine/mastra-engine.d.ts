@@ -1,6 +1,6 @@
 import { Mastra } from "@mastra/core";
 import { Memory } from "@mastra/memory";
-import { type BotActiveTurnSnapshot, type BotHistoryArgs, type BotHistoryPage, type BotPrivateCardArgs, type BotPrivateSource, type BotPrivateDecideArgs, type BotSchedule, type BotThreadSummary, type BotTurnUsage } from "@dsh-mobile/protocol";
+import { type BotActiveTurnSnapshot, type BotHistoryArgs, type BotHistoryPage, type BotPrivateCardArgs, type BotPrivateTrustArgs, type BotPrivateSource, type BotPrivateDecideArgs, type BotSchedule, type BotThreadSummary, type BotTurnUsage } from "@dsh-mobile/protocol";
 import { type BotAdmissionController } from "../admission.ts";
 import type { BotBrowserManager } from "../capabilities/browser.ts";
 import { type BotBrowserToolsProvider, type BotToolMap } from "../capabilities/registry.ts";
@@ -224,6 +224,8 @@ export declare class MastraEngine implements BotEngine {
     onComputerRelease(observe?: ComputerObservePayload | null, accountId?: string): void;
     onComputerEstop(accountId?: string, reason?: string): void;
     onComputerBotDisabled(botId: string, accountId: string): void;
+    onComputerSettingsChanged(botId: string, accountId: string): void;
+    browserTrust(scope: BotActorScope, args: BotPrivateTrustArgs): import("@dsh-mobile/protocol").BotPrivateTrustResult;
     private assembleTurnTools;
     /**
      * The stored reasoning effort applies only to a turn on the stored model selection. It is re-checked against

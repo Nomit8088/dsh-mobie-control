@@ -1,3 +1,4 @@
+import { type BotPrivateReview, type BotReviewTrust } from "./bot-auto-review.ts";
 export declare const BOT_CAP_PRIVATE_RECORDS = "bot/v1/private-records";
 export declare const BOT_CAP_REPLY_ACTIONS = "bot/v1/reply-actions";
 export declare const BOT_REPLY_ACTION_MAX_ITEMS = 3;
@@ -9,7 +10,7 @@ export declare const BOT_PRIVATE_DEFAULT_LIMIT = 20;
 export declare const BOT_PRIVATE_MAX_LIMIT = 50;
 export declare const BOT_PRIVATE_PAGE_BYTES: number;
 export declare const BOT_PRIVATE_MAX_STEPS = 32;
-export declare const BOT_PRIVATE_RPC_METHODS: readonly ["bot/private/records", "bot/private/card", "bot/private/decide", "bot/private/lookup", "bot/private/retryRead", "bot/action/list", "bot/action/invoke"];
+export declare const BOT_PRIVATE_RPC_METHODS: readonly ["bot/private/records", "bot/private/card", "bot/private/decide", "bot/private/lookup", "bot/private/retryRead", "bot/private/trust", "bot/action/list", "bot/action/invoke"];
 export type BotPrivateMethod = typeof BOT_PRIVATE_RPC_METHODS[number];
 export declare function isBotPrivateMethod(method: unknown): method is BotPrivateMethod;
 interface Version {
@@ -75,6 +76,19 @@ export interface BotPrivateCard extends CardKey {
     evidenceRef?: string;
     previewId?: string;
     reasonCode?: string;
+    review?: BotPrivateReview;
+}
+export type BotPrivateTrustArgs = Version & BotPrivateTopic & {
+    turnId: string;
+} & ({
+    action: "get";
+} | {
+    action: "grant" | "revoke";
+    scopeId: string;
+});
+export interface BotPrivateTrustResult extends Version {
+    turnId: string;
+    trust?: BotReviewTrust;
 }
 export interface BotPrivateRecordsArgs extends Version, BotPrivateTopic {
     filter: "all" | "pending";
@@ -208,6 +222,7 @@ export interface BotPrivateRpcArgsMap {
     "bot/private/decide": BotPrivateDecideArgs;
     "bot/private/lookup": BotPrivateLookupArgs;
     "bot/private/retryRead": BotPrivateRetryReadArgs;
+    "bot/private/trust": BotPrivateTrustArgs;
 }
 export interface BotPrivateResults {
     "bot/action/list": BotActionListResult;
@@ -217,6 +232,7 @@ export interface BotPrivateResults {
     "bot/private/decide": BotPrivateDecideResult;
     "bot/private/lookup": BotPrivateLookupResult;
     "bot/private/retryRead": BotPrivateRetryReadResult;
+    "bot/private/trust": BotPrivateTrustResult;
 }
 export declare function isBotPrivateOperationId(x: unknown): x is string;
 export declare function parseBotPrivateRpcArgs<M extends BotPrivateMethod>(method: M, raw: unknown): BotPrivateRpcArgsMap[M] | null;

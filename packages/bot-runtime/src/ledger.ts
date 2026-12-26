@@ -26,10 +26,12 @@ import {
   isBotThreadSuggestion,
   isBotPersonaPreset,
   isBotTurnSources,
+  isBotAutoReviewSettings,
   parseBotComputerSettings,
+  parseBotComputerSettingsSetArgs,
   parseBotDshDispatches,
   type BotAccountUsageItem,
-  type BotComputerExecPolicy,
+  type BotComputerSettingsSetArgs,
   type BotComputerSettings,
   type BotHistoryItem,
   parseBotLoginRevocation,
@@ -406,6 +408,15 @@ function sanitizeAuditField(value: string | null | undefined, maxLen: number): s
   const cleaned = value.replace(/[\u0000-\u001f\u007f]/g, " ").trim();
   if (!cleaned) return null;
   return cleaned.length > maxLen ? cleaned.slice(0, maxLen) : cleaned;
+}
+
+// Review preferences are optional. A damaged one must not reset command policy or block signed revocations.
+function storedReviewPreference(raw: unknown): BotComputerSettings["autoReview"] {
+  if (typeof raw !== "string") return;
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (isBotAutoReviewSettings(value)) return value;
+  } catch { /* Treat unreadable preferences as manual. */ }
 }
 
 // ---------------------------------------------------------------------------
@@ -948,6 +959,7 @@ export class BotLedger {
         account_id TEXT NOT NULL,
         enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
         exec_policy TEXT NOT NULL DEFAULT 'smart' CHECK (exec_policy IN ('smart', 'auto_safe', 'always_ask')),
+        auto_review_json TEXT,
         revision INTEGER NOT NULL DEFAULT 1,
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (bot_id, account_id)
@@ -973,6 +985,12 @@ export class BotLedger {
       CREATE INDEX IF NOT EXISTS idx_revoked_login_sessions_retain
         ON revoked_login_sessions (retain_until);
     `);
+
+    // NULL preserves the original browser policy. Command preferences never opt users in.
+    const computerCols = this.#db.prepare("PRAGMA table_info(bot_computer_settings)").all() as Array<{ name: string }>;
+    if (!computerCols.some(col => col.name === "auto_review_json")) {
+      this.#db.exec("ALTER TABLE bot_computer_settings ADD COLUMN auto_review_json TEXT;");
+    }
 
     // Older `user_model_prefs` tables lack the nullable reasoning effort (NULL = model default).
     const prefCols = this.#db.prepare("PRAGMA table_info(user_model_prefs)").all() as Array<{ name: string }>;
@@ -1447,6 +1465,7 @@ export class BotLedger {
         seenKeys.add(`${grant.botId}\0${grant.accountId}`);
         const prev = this.getGrantStatus(grant.botId, grant.accountId);
         if (prev && (grant.status !== "enabled" || grant.grantEpoch !== prev.grantEpoch)) {
+          this.clearBrowserReview(grant.botId, grant.accountId, now);
           this.privateRecords.purge(grant.botId, grant.accountId, undefined, now);
           this.replyActions.purge(grant.botId, grant.accountId);
         }
@@ -1459,9 +1478,24 @@ export class BotLedger {
         .all() as Array<{ bot_id: string; account_id: string; status: BotGrantStatus; grant_epoch: number }>;
       for (const row of existingGrants) {
         if (!seenKeys.has(`${row.bot_id}\0${row.account_id}`) && row.status !== "revoked") {
+          this.clearBrowserReview(row.bot_id, row.account_id, now);
           this.privateRecords.purge(row.bot_id, row.account_id, undefined, now);
           this.replyActions.purge(row.bot_id, row.account_id);
           upsertGrant.run(row.bot_id, row.account_id, "revoked", row.grant_epoch + 1, now);
+        }
+      }
+
+      // Removing a model or computer permission in a signed policy must not silently switch
+      // a reviewer or reactivate the previous opt-in when the grant is restored later.
+      const reviewers = this.#db.prepare(`SELECT bot_id, account_id, auto_review_json FROM bot_computer_settings
+        WHERE auto_review_json IS NOT NULL`).all();
+      const policies = new Map(payload.accountPolicies.map(policy => [policy.accountId, policy]));
+      for (const { bot_id, account_id, auto_review_json } of reviewers) {
+        const bot = String(bot_id), account = String(account_id);
+        const policy = policies.get(account);
+        const reviewer = storedReviewPreference(auto_review_json)?.reviewModelId;
+        if (policy?.status !== "enabled" || !policy.permissions.computer || (reviewer && !policy.allowedModels.includes(reviewer))) {
+          this.clearBrowserReview(bot, account, now);
         }
       }
 
@@ -2287,6 +2321,7 @@ export class BotLedger {
   private writeGrantStatus(botId: string, accountId: string, status: BotGrantStatus, grantEpoch: number, now: number): void {
     const prev = this.getGrantStatus(botId, accountId);
     if (prev && (status !== "enabled" || grantEpoch !== prev.grantEpoch)) {
+      this.clearBrowserReview(botId, accountId, now);
       this.privateRecords.purge(botId, accountId, undefined, now);
       this.replyActions.purge(botId, accountId);
     }
@@ -2676,14 +2711,20 @@ export class BotLedger {
   // Per-Bot Mac computer control settings (`bot_computer_settings`)
   // -------------------------------------------------------------------------
 
+  private clearBrowserReview(botId: string, accountId: string, now: number): void {
+    this.#db.prepare(`UPDATE bot_computer_settings SET auto_review_json = NULL,
+      revision = revision + 1, updated_at = ? WHERE bot_id = ? AND account_id = ? AND auto_review_json IS NOT NULL`)
+      .run(now, botId, accountId);
+  }
+
   getBotComputerSettings(botId: string, accountId: string): BotComputerSettings {
     const row = this.#db
       .prepare(`
-        SELECT enabled, exec_policy, revision
+        SELECT enabled, exec_policy, auto_review_json, revision
         FROM bot_computer_settings
         WHERE bot_id = ? AND account_id = ?
       `)
-      .get(botId, accountId) as { enabled: number; exec_policy: string; revision: number } | undefined;
+      .get(botId, accountId) as { enabled: number; exec_policy: string; auto_review_json: string | null; revision: number } | undefined;
     if (!row) {
       return { enabled: true, execPolicy: "smart", revision: 1 };
     }
@@ -2692,30 +2733,29 @@ export class BotLedger {
       execPolicy: row.exec_policy,
       revision: row.revision,
     });
-    return parsed ?? { enabled: true, execPolicy: "smart", revision: 1 };
+    if (!parsed) throw new BotError("protocol/args-invalid", "invalid stored computer settings");
+    const autoReview = storedReviewPreference(row.auto_review_json);
+    return autoReview ? { ...parsed, autoReview } : parsed;
   }
 
   setBotComputerSettings(
     botId: string,
     accountId: string,
-    patch: {
-      readonly enabled?: boolean;
-      readonly execPolicy?: BotComputerExecPolicy;
-      readonly expectedRevision?: number;
-    },
+    patch: BotComputerSettingsSetArgs,
     now = Date.now(),
   ): BotComputerSettings {
-    if (patch.enabled === undefined && patch.execPolicy === undefined) {
-      throw new BotError("protocol/args-invalid", "computer settings update requires enabled or execPolicy");
-    }
+    const update = parseBotComputerSettingsSetArgs(patch);
+    if (!update) throw new BotError("protocol/args-invalid", "invalid computer settings update");
     return this.runTransaction(() => {
       const current = this.getBotComputerSettings(botId, accountId);
-      if (patch.expectedRevision !== undefined && current.revision !== patch.expectedRevision) {
+      if (update.expectedRevision !== undefined && current.revision !== update.expectedRevision) {
         throw new BotError("personal/settings-conflict", "computer settings changed since they were loaded");
       }
+      const autoReview = update.autoReview ?? current.autoReview;
       const next = parseBotComputerSettings({
-        enabled: patch.enabled ?? current.enabled,
-        execPolicy: patch.execPolicy ?? current.execPolicy,
+        enabled: update.enabled ?? current.enabled,
+        execPolicy: update.execPolicy ?? current.execPolicy,
+        ...(autoReview ? { autoReview } : {}),
         revision: current.revision + 1,
       });
       if (!next) {
@@ -2723,15 +2763,17 @@ export class BotLedger {
       }
       this.#db
         .prepare(`
-          INSERT INTO bot_computer_settings (bot_id, account_id, enabled, exec_policy, revision, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?)
+          INSERT INTO bot_computer_settings (bot_id, account_id, enabled, exec_policy, auto_review_json, revision, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT (bot_id, account_id) DO UPDATE SET
             enabled = excluded.enabled,
             exec_policy = excluded.exec_policy,
+            auto_review_json = excluded.auto_review_json,
             revision = excluded.revision,
             updated_at = excluded.updated_at
         `)
-        .run(botId, accountId, next.enabled ? 1 : 0, next.execPolicy, next.revision, now);
+        .run(botId, accountId, next.enabled ? 1 : 0, next.execPolicy,
+          next.autoReview ? JSON.stringify(next.autoReview) : null, next.revision, now);
       return next;
     });
   }

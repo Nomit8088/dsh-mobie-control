@@ -85,6 +85,9 @@ export function usePrivateApprovalLocation(options: Options) {
     const until = Date.now() + 8000;
     const cursors = new Set<string>();
     let loading = false, checked = false, aligned = false, key: string | undefined;
+    // Measuring an expanded group cannot prove the requested item was visible.
+    const needsDetail = (row: BotTranscriptRow | undefined) => !!row?.approvals && (row.approvals.length !== 1
+      || !row.pending || !!store.privateSteps.get(row.approvals[0]!.turnId)?.expanded);
     const poll = () => {
       if (current.current !== target) return;
       if (!valid(target)) return finish(target, "cancelled");
@@ -93,7 +96,13 @@ export function usePrivateApprovalLocation(options: Options) {
       const page = latest.current;
       if (loading || page.blocked || target.detail) return;
       const active = store.getSnapshot().active!;
-      const index = page.rows.findIndex(row => row.kind === "confirmation" && row.confirmId === id);
+      const index = page.rows.findIndex(row => row.kind === "confirmation" && (row.confirmId === id
+        || row.approvals?.some(card => card.confirmId === id)));
+      if (page.allowLookup && needsDetail(page.rows[index])) {
+        target.detail = true;
+        setDetail(target);
+        return;
+      }
       if (index < 0) {
         if (!page.allowLookup) {
           if (active.loadingHistory) return;
@@ -135,7 +144,7 @@ export function usePrivateApprovalLocation(options: Options) {
         if (!valid(target) || width <= 0 || height <= 0) return;
         card.measureInWindow((cx, cy, cw, ch) => {
           if (!valid(target) || viewport.current !== listView || cards.current.get(id) !== card || latest.current.blocked
-            || !latest.current.rows.some(item => item.key === key && item.confirmId === id)) return;
+            || !latest.current.rows.some(item => item.key === key && item.confirmId === id && !needsDetail(item))) return;
           if (cw > 0 && cx < x + width && cx + cw > x && ch > 0
             && Math.min(y + height, cy + ch) - Math.max(y, cy) >= Math.min(ch * 0.5, height * 0.5)) finish(target, "visible");
           else aligned = false;

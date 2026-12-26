@@ -3,6 +3,7 @@ import { isPlatformBase64url, platformExact, platformInteger } from "./platform.
 import { isBotPushEventId } from "./bot-push.ts";
 import { isBotSpaceId } from "./bot-spaces.ts";
 import { isBotCoordTopicId, isBotThreadId } from "./bot-threads.ts";
+import { isBotPrivateReview, isBotReviewTrust, type BotPrivateReview, type BotReviewTrust } from "./bot-auto-review.ts";
 import { utf8 } from "./util.ts";
 
 export const BOT_CAP_PRIVATE_RECORDS = "bot/v1/private-records";
@@ -19,7 +20,7 @@ export const BOT_PRIVATE_PAGE_BYTES = 224 * 1024;
 export const BOT_PRIVATE_MAX_STEPS = 32;
 export const BOT_PRIVATE_RPC_METHODS = [
   "bot/private/records", "bot/private/card", "bot/private/decide", "bot/private/lookup", "bot/private/retryRead",
-  "bot/action/list", "bot/action/invoke",
+  "bot/private/trust", "bot/action/list", "bot/action/invoke",
 ] as const;
 export type BotPrivateMethod = typeof BOT_PRIVATE_RPC_METHODS[number];
 export function isBotPrivateMethod(method: unknown): method is BotPrivateMethod {
@@ -52,7 +53,12 @@ export interface BotPrivateCard extends CardKey {
   allowTurnGrant: boolean; expiresAt: number; updatedAt: number; decision: BotPrivateDecision;
   grantScope?: "once" | "turn";
   execution: BotPrivateExecution; evidenceRef?: string; previewId?: string; reasonCode?: string;
+  review?: BotPrivateReview;
 }
+export type BotPrivateTrustArgs = Version & BotPrivateTopic & { turnId: string } & (
+  { action: "get" } | { action: "grant" | "revoke"; scopeId: string }
+);
+export interface BotPrivateTrustResult extends Version { turnId: string; trust?: BotReviewTrust }
 export interface BotPrivateRecordsArgs extends Version, BotPrivateTopic {
   filter: "all" | "pending"; cursor?: string; limit?: number;
 }
@@ -107,6 +113,7 @@ export interface BotPrivateRpcArgsMap {
   "bot/private/decide": BotPrivateDecideArgs;
   "bot/private/lookup": BotPrivateLookupArgs;
   "bot/private/retryRead": BotPrivateRetryReadArgs;
+  "bot/private/trust": BotPrivateTrustArgs;
 }
 export interface BotPrivateResults {
   "bot/action/list": BotActionListResult;
@@ -116,6 +123,7 @@ export interface BotPrivateResults {
   "bot/private/decide": BotPrivateDecideResult;
   "bot/private/lookup": BotPrivateLookupResult;
   "bot/private/retryRead": BotPrivateRetryReadResult;
+  "bot/private/trust": BotPrivateTrustResult;
 }
 
 type Check = (x: unknown) => boolean;
@@ -150,6 +158,9 @@ export function parseBotPrivateRpcArgs<M extends BotPrivateMethod>(method: M, ra
         ...optional(x, "limit", v => positive(v) && Number(v) <= BOT_PRIVATE_MAX_LIMIT),
       });
       case "bot/private/card": return platformExact(x, { ...fields, confirmId: id });
+      case "bot/private/trust": return platformExact(x, {
+        ...fields, turnId: id, action: choice("get", "grant", "revoke"), ...(x.action === "get" ? {} : { scopeId: id }),
+      });
       case "bot/private/decide": return platformExact(x, { ...fields, ...cardKey, operationId, expectedRevision: platformInteger, decision });
       case "bot/private/lookup": return x.namespace === "action"
         ? platformExact(x, { ...fields, namespace: choice("action"), requestId: id })
@@ -195,6 +206,8 @@ function card(x: unknown): x is BotPrivateCard {
     expiresAt: positive, updatedAt: platformInteger,
     decision: choice("pending", "approved", "declined", "expired", "cancelled", "revoked"), execution,
     ...optional(x, "evidenceRef", id), ...optional(x, "previewId", id), ...optional(x, "reasonCode", id),
+    ...optional(x, "review", v => x.mode === "live" && isBotPrivateReview(v) && (v.source === "human"
+      || (x.decision === "approved" && x.needsSecondCheck === false && x.allowTurnGrant === false))),
   });
 }
 
@@ -252,6 +265,7 @@ export function parseBotPrivateResult<M extends BotPrivateMethod>(method: M, raw
           && v.every(d => platformExact(d, { label: text(120), value: text(64_000) })),
       });
       case "bot/private/decide": return platformExact(x, { ...version, operationId, card: v => card(v) && v.decision !== "pending" });
+      case "bot/private/trust": return platformExact(x, { ...version, turnId: id, ...optional(x, "trust", isBotReviewTrust) });
       case "bot/private/lookup": return x.state === "recorded"
         ? platformExact(x, { ...version, state: choice("recorded"), ref: v => platformExact(v, { kind: choice("card"), confirmId: id })
           || platformExact(v, { kind: choice("action"), value: actionResult }) })

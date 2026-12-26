@@ -22,6 +22,17 @@
 | 隔离测试节点已验证 | [演练程序](../../deploy/bot-runtime/upgrade-drill.mjs)在 WSL Ubuntu 22.04、Docker 29.3.1、Compose 5.1.0 和本地 Registry 3 上使用测试密钥和独立网络，实际完成固定摘要升级和受控首启失败回滚。核对两端在线证据、三库完整性、恢复日志和测试文件。测试镜像使用本地 Linux Node 26 及工作区构建产物，测试版本仅用于隔离镜像。 |
 | 目标环境待验 | 按[宿主机代理手册](../../deploy/bot-runtime/README.md#宿主机升级代理)核实私有 GHCR 权限、实际离线公钥分发、首次本地构建迁移、systemd 服务账号权限、生产形全量镜像和业务负载。断联锁定与人工结案已做隔离接口回归，未在生产触发。 |
 
+## 私聊浏览器审批与任务信任
+
+2026-12-26，基于 `1c2be6a7` 的 CET-057 工作树已接入[审批偏好与任务信任](protocol.md#浏览器审批与任务信任)。默认每次确认，节点默认只提供建议。测试使用 Node 26.15.1 和 pnpm 11.7.0。
+
+| 验证层次 | 结果与复核方式 |
+| --- | --- |
+| 聊天与设置 | `node --test apps/mobile/test/cet057-*.test.mjs` 与 `pnpm --filter @dsh-mobile/mobile export:android` 通过。Android API 36 模拟器中的 Expo Go 58 使用合成数据挂载真实组件，验证 19 条自动审批加 1 条人工待办、完成收起、20 条历史入口、多待办拒绝、授信撤销与模型切换。示例数量仅用于布局验证。 |
+| 节点和浏览器 | `node --test packages/bot-runtime/test/cet057-*.test.mjs` 覆盖[双连接与断线](../../packages/bot-runtime/test/cet057-integration.test.mjs)、[授权边界](../../packages/bot-runtime/test/cet057-runtime.test.mjs)与[模型退回人工](../../packages/bot-runtime/test/cet057-review.test.mjs)。安装正式 Chrome 并设置 `CETUS_TEST_REAL_CHROME=1` 可复测[签名节点连续翻页 9 次后拦截发布](../../packages/bot-runtime/test/cet057-chrome.test.mjs)。 |
+| 独立模型压力验证 | Windows 上由本地 llama.cpp 加载 Qwen2.5 0.5B Instruct，使用正式 Chrome、离线网页、模拟工作模型和 Mac 连接。一次高负载测试在第 4 次审核超时转人工。另一次在相同 3 秒限制下完成连续 19 次翻页，发布转人工并拒绝。只观察到初始 GET 和 19 次翻页 GET。 |
+| 目标环境待验 | Android 实体机和真实 macOS 宿主尚未联合验收。需用目标模型及授权测试项目核对在线 GitLab 控件、实际登录、接管和跨设备恢复。没有执行线上写入、签名打包或部署。 |
+
 ## 新版私聊的默认配置
 
 2026-12-24 起，新版私聊、人工审批、回复快捷操作和派发前配置在 App「设置 → Bot 私聊」及节点默认开启，可按账号名单、本机设置或显式 `false` 关闭；开关见[兼容指南](compatibility.md#新版私聊的升级与回退)。以下验证条目记录当时的基线与默认值。

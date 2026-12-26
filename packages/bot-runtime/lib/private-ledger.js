@@ -134,6 +134,11 @@ export class PrivateLedger {
         this.#db.prepare("UPDATE private_operations SET body=? WHERE turn_id=?").run(JSON.stringify(op), op.source.turnId);
         this.notice(op.source.turnId, { kind: "operation", at, revision: op.revision, operationId: op.operationId });
     }
+    trustChanged(turnId, at) {
+        const op = this.operation(turnId);
+        if (op)
+            this.save(op, at);
+    }
     begin(scope, turnId, requestId, at, space, originRef, action) {
         const { nodeId, botId, accountId, threadId, botGrantEpoch: grantEpoch } = scope;
         const owner = { nodeId, botId, accountId, threadId, grantEpoch, space };

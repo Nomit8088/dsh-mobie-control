@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { createTool } from "@mastra/core/tools";
-import { BotError, parseMacBrowserAction, type MacBrowserAction } from "@dsh-mobile/protocol";
+import { BotError, parseMacBrowserAction, parseMacBrowserEvidence, type MacBrowserAction, type MacBrowserEvidence } from "@dsh-mobile/protocol";
 import { z } from "zod";
 import type { ComputerBridgeServer } from "../computer-bridge.ts";
 import { detectMemorySecret } from "../memory-guard.ts";
@@ -9,6 +9,13 @@ import type { BotToolMap } from "./registry.ts";
 
 export const MAC_BROWSER = "bot_computer_browser";
 export const MAC_BROWSER_CONFIRM = "bot_computer_browser_confirm";
+
+export function browserOutcome(record: Record<string, unknown>) {
+  if (record.actionSkipped === true) return "not_executed";
+  if (record.unknown || record.code === "computer/unavailable" || /unknown|timeout|disconnected/.test(String(record.code ?? ""))) return "unknown";
+  if (record.error || record.ok === false || record.status === "failed") return "failed";
+  return record.ok === true || (typeof record.tabId === "string" && record.tabId.trim()) ? "succeeded" : "unknown";
+}
 
 // Closed model schema. Neither scripts, management actions nor approval flags are model inputs.
 // Keep strict regex/UUID validation in `browserStrictInput` for runtime checks while keeping
@@ -69,10 +76,14 @@ interface PendingAction {
   readonly reason: string;
   readonly host?: string;
   readonly label?: string;
+  readonly evidence?: MacBrowserEvidence;
+  readonly generation: number;
+  autoCheck?: () => boolean;
 }
 
 export type BrowserApprovalDetails = (args: Record<string, unknown>) => {
   title: string; summary: string; preview: Record<string, unknown>; binding: Record<string, unknown>;
+  pending: PendingAction;
 } | undefined;
 
 export function mountMacBrowser(
@@ -94,7 +105,8 @@ export function mountMacBrowser(
     options.assertAccess?.("computer");
     if (!bridge.browserReady) throw new BotError("computer/unavailable", "Dedicated Mac Chrome unavailable");
   };
-  const run = async (input: MacBrowserAction, approved: boolean) => {
+  const run = async (input: MacBrowserAction, approval?: PendingAction) => {
+    const approved = !!approval;
     const tool = approved ? MAC_BROWSER_CONFIRM : MAC_BROWSER;
     pending = undefined;
     check();
@@ -104,17 +116,25 @@ export function mountMacBrowser(
       audit(tool, "skipped:takeover");
       return { actionSkipped: true, summary: "User released control. Take a fresh browser snapshot before acting." };
     }
+    const generation = bridge.browserGeneration;
+    if (approval && (approval.generation !== generation || (approval.evidence && approval.evidence.expiresAt <= options.now())
+      || (approval.autoCheck && !approval.autoCheck()))) {
+      audit(tool, "skipped:stale");
+      return { actionSkipped: true, summary: "Approval no longer valid. Refresh the browser snapshot." };
+    }
     try {
-      const { result, observe } = await bridge.browser({
+      const { result: raw, observe } = await bridge.browser({
         accountId: scope.accountId, botId: scope.botId, botName: options.botName, threadId: scope.threadId,
-        input: approved ? { ...input, approved: true } : input,
+        input: approved ? { ...input, approved: true, ...(approval.evidence ? { approvalToken: approval.evidence.token } : {}) } : input,
       }, signal);
       check();
+      // Daemon proofs are never part of a model result, even on a malformed response.
+      const { evidence, approvalToken: _token, ...result } = raw;
       if (result.approvalRequired === true) {
         audit(tool, "approval-required");
-        if (approved || !consumeApproval) return { error: true, message: "Approval expired or unavailable. Refresh the snapshot." };
+        if (approved || !consumeApproval) return { error: true, actionSkipped: true, message: "Approval expired or unavailable. Refresh the snapshot." };
         pending = {
-          requestId: randomUUID(), input,
+          requestId: randomUUID(), input, generation, evidence: parseMacBrowserEvidence(evidence) ?? undefined,
           reason: display(result.reason, 140, input.text) || "需要确认网页操作",
           host: typeof result.host === "string" && /^[a-z0-9.-]{1,253}$/i.test(result.host) ? result.host : undefined,
           label: display(result.label, 80, input.text),
@@ -123,9 +143,14 @@ export function mountMacBrowser(
           next: `Call ${MAC_BROWSER_CONFIRM} with this requestId to request explicit user approval.` };
       }
       if (observe && supportsImages) options.onFrame(observe, "browser");
-      audit(tool, result.ok === false || result.error ? "failed" : `ok:${input.action}`);
+      const outcome = approved ? browserOutcome(result) : result.ok === false || result.error ? "failed" : "succeeded";
+      audit(tool, outcome === "succeeded" ? `ok:${input.action}` : outcome);
       return result;
     } catch (error) {
+      if (approved && error instanceof BotError && error.code === "protocol/args-invalid") {
+        audit(tool, "skipped:changed");
+        return { actionSkipped: true, summary: "Browser target changed. Refresh the snapshot." };
+      }
       if (!(error instanceof BotError) || !error.code.startsWith("computer/")) throw error;
       audit(tool, `error:${error.code}`);
       return { error: true, code: error.code, message: error.message };
@@ -142,7 +167,8 @@ export function mountMacBrowser(
       const parsed = browserStrictInput.safeParse(args);
       const input = parsed.success && parseMacBrowserAction(parsed.data, "runtime");
       if (!input || !validAction(input, supportsImages)) return { error: true, code: "protocol/args-invalid" };
-      return run(input, false);
+      options.beforeBrowserAction?.(input);
+      return run(input);
     },
   });
 
@@ -162,7 +188,7 @@ export function mountMacBrowser(
       check();
       if (!uuidSchema.safeParse(args.requestId).success || !pending || args.requestId !== pending.requestId) throw new BotError("permission/denied");
       consumeApproval(MAC_BROWSER_CONFIRM, context?.agent?.toolCallId, args, { ...pending.input });
-      return run(pending.input, true);
+      return run(pending.input, pending);
     },
   });
 
@@ -185,6 +211,7 @@ export function mountMacBrowser(
         ...(option ? { option } : text !== undefined ? { textLength: text.length } : {}),
       },
       binding: { ...pending.input },
+      pending,
     };
   };
 }

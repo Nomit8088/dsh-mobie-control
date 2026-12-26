@@ -1,7 +1,7 @@
 import type { ScrubRow } from "./turn-scrubber-model.ts";
 import type { ReplyPart } from "../../chat/bot-reply-plan.ts";
 import { decodeQuotes } from "../../chat/quote-cards.ts";
-import type { BotCoordEvent } from "@dsh-mobile/protocol";
+import type { BotCoordEvent, BotPrivateCard } from "@dsh-mobile/protocol";
 
 /**
  * Rows for the inverted bot transcript. Index 0 is the visual bottom, so the
@@ -15,6 +15,10 @@ export interface BotTranscriptRow {
   readonly report?: BotCoordEvent;
   readonly messageId?: string;
   readonly confirmId?: string;
+  readonly approvals?: readonly BotPrivateCard[];
+  /** The adjacent approval row owns this turn's steps and computer preview. */
+  readonly groupedSteps?: boolean;
+  readonly splitHosts?: boolean;
   readonly pending?: boolean;
   readonly groupKey?: string;
   readonly start?: number;

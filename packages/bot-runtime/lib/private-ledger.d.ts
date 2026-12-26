@@ -60,6 +60,7 @@ export declare class PrivateLedger {
     matchesAssistant(source: BotPrivateSource): boolean;
     private operation;
     private save;
+    trustChanged(turnId: string, at: number): void;
     begin(scope: BotActorScope, turnId: string, requestId: string, at: number, space?: BotTurnSpaceRoute, originRef?: string, action?: ReplyRead): BotPrivateOperation | undefined;
     operationMeta(turnId: string): {
         originRef?: string;
