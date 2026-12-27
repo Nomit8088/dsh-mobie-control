@@ -6,6 +6,7 @@
 
 | 范围 | 已验证结果与边界 |
 | --- | --- |
+| 正式交付 | [Bridge 2.1.0](../releases.md#bridge-原生市场发行) 已签发、登记并上架。一台 Mac 正式更新后，原身份、证书和 604 份历史保持，5 组固定截点一致。Gateway 观测健康。[正式切换记录](implementation-facts.md#bridge-210-正式切换) |
 | 安装与会话 | Mac 独立 RC1 Web 实例已通过插件管理器安装启用、原生 JSONL 共存、冷热历史、热卸载、重装和重启。卸载后旧身份失效，原生历史仍可读。只读目录检查 8 条合成历史一致。 |
 | 工作区与删除 | 同名同目录按 ID 创建，模糊路径拒绝。增加第二根时阻断操作，恢复后旧凭据仍失效。空会话分叉被拒绝，已完成回合分叉成功。归档、热删除失败、冷态删除和仅注销工作区均已验证。 |
 | [授权范围检索](../../packages/dsh-mobile-bridge/test/cet076-search.test.mjs) | 三个会话命中同一检索词。使用真实索引、临时 `AuthorityStore` 和四个合成主体，按各自的协调授权范围查询，依次得到 1、1、0、2 条。对能看到两条的主体，在查询期间撤销其中一条授权，在途请求被拒绝，重新查询只返回 1 条。 |
@@ -13,7 +14,7 @@
 | 保留的实现 | [冷会话标题](../../packages/dsh-mobile-bridge/test/title-summary.test.mjs)保留最近一次正式标题、首条本人文本兜底和空白判定。技能目录、图片上传和状态观察沿用现有实现，工作区文件树也未改用 `workspaceFiles`。各项差异与测量见[实装与原生能力对照](implementation-facts.md#rc1-实装与原生能力对照)。 |
 | 未开放的入口 | 该实例没有 Timeline 服务。手机工作台不提供 DSH 原生定时计划管理，独立 Bot 的定时简报不受影响。[受管任务](#受管任务现场验收)生产写入和附件输入仍关闭。 |
 
-本次 Mac 验证使用真实宿主服务，身份和授权范围由测试构造。生产账号与授权链路、真实 Tailnet、签名 APK 和 Android 真机仍待联合验收。Windows 隔离工作树执行 `node --test packages/dsh-mobile-bridge/test/title-summary.test.mjs`，16 项通过，覆盖缓存复核超时、读取期间撤权和当前页范围。Windows 全量检查仍有失败，分平台结果见[回归范围](implementation-facts.md#回归范围)。
+隔离用例使用真实宿主服务，身份和授权范围由测试构造。正式主机已核对控制连接与业务准入。真实 Tailnet 断线恢复、Android 真机和 Bot 实际派发仍待联合验收。Windows 隔离工作树执行 `node --test packages/dsh-mobile-bridge/test/title-summary.test.mjs`，16 项通过，覆盖缓存复核超时、读取期间撤权和当前页范围。Windows 全量检查仍有失败，分平台结果见[回归范围](implementation-facts.md#回归范围)。
 
 ## Gateway 网页管理台 CET-028
 

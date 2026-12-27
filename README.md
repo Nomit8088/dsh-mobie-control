@@ -166,7 +166,7 @@ pnpm release:check
 
 | 范围 | 已有验证与后续验收 |
 | --- | --- |
-| [Bridge 宿主适配 CET-076](docs/shared/feature-matrix.md#bridge-宿主适配-cet-076) | 在 Mac 独立 RC1 Web 实例验证了插件安装启用、原生 JSONL 共存、冷会话和活跃会话读取、授权范围内检索、在途撤权及 DOCX 预览。身份与授权使用测试数据，Android 真机和生产联调待验收。 |
+| [Bridge 宿主适配 CET-076](docs/shared/feature-matrix.md#bridge-宿主适配-cet-076) | [2.1.0 已发布](https://github.com/Nomit8088/dsh-mobie-control/releases/tag/bridge/v2.1.0)。一台 Mac 正式切换后历史和身份保持，Gateway 观测健康。检索撤权和 Office 转换另在隔离实例验证，Android 真机和实际 Bot 派发待验收。 |
 | Bot 单节点升级 | 已实现[管理台审批与单节点升级](docs/gateway/operations.md#bot-单节点升级)。启用前要先将本地构建迁移到固定镜像并配置[宿主机代理](deploy/bot-runtime/README.md#宿主机升级代理)。真实测试节点升级和受控失败回滚[待验收](docs/shared/feature-matrix.md#升级中心-p2)。 |
 | 多端智能调度 P4～P8 | 任务中心、队列、知识库、空间和初始化已合入本地 `master`，通过隔离回归，未部署。下一步是手机与 Mac、Windows 双机验收。初始化仅可选只读预览。[实施与验收](docs/开发设计/Cetus多端智能调度与资源管理/10-实施计划与验收方案.md#当前进度) |
 | Personal Agent 基础能力（Phase 1） | 记忆、多话题、人格与 Skills 已通过本地自动化、类型检查和 Android JS 导出。该阶段的签名 APK、真机界面及生产联调待验收。 |

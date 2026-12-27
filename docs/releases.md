@@ -85,6 +85,17 @@ prepare 的 `checks: not-run` 表示仅做版本/Git 预检，不是测试通过
 
 **Bridge 2.1.0** 和现行工具仅接受 DSH `0.4.0-rc.1`。协议仍为 `mobile/v3`。旧制品不得重签、覆盖或通过版本豁免安装。上线前先按[网关运维](gateway/operations.md#升级中心和离线登记)核清旧候选和在途操作。
 
+2026-12-27 已发布 [Bridge 2.1.0](https://github.com/Nomit8088/dsh-mobie-control/releases/tag/bridge/v2.1.0)。`bridge/v2.1.0` 指向[源码提交](https://github.com/Nomit8088/dsh-mobie-control/commit/bea6a3c18147a4b60844f5718fbb82a48d196632)。[市场索引](https://github.com/Nomit8088/dsh-mobie-control/blob/3eef289eb981328d662c5c7548ca2600f66bf1af/index.json)固定到 [Git 分发目录](https://github.com/Nomit8088/dsh-mobie-control/tree/9a3b3401dda74a5f87987e5633ddfd70dc4ca6d7/bridge)。安装前通过独立可信渠道核对发行公钥。清单有效期至 `2027-01-26T08:56:31.831Z`。
+
+| 核对对象 | SHA-256 |
+| --- | --- |
+| 发行包，834,150 字节 | `8dfedce9b85f377f5d2b5e2c7fff45aed709e6c639017c1689942bbd89c262a5` |
+| 签名清单 | `4d44ad0d1cae4309e700aefdd128e17e7aab27089973e92eaf728f21357a5859` |
+| 市场索引原始字节 | `cfb73e5cf9bea20d162bd26d0978782f1310cdafdd19981139badedc0b370b8d` |
+| 运行时安装树，算法见[版本观测](bridge/development.md#升级中心只读观测) | `fe71033e2672044903d4ddd73c8c5a6b3d23e77c6fb3e0767280b6b9d17a44ce` |
+
+Windows 与 macOS 的独立编译结果一致。匿名下载后重新验签，核对压缩包、索引和提交，RC1 原生市场解析器确认安装规格。[生产 Gateway 兼容补丁](https://github.com/Nomit8088/dsh-mobie-control/commit/d0add23466988dcb4f0c71643857834cebba2e63) 在原有 `d19dd450` 基线上只更新 5 个运行文件。断网副本演练和停写备份完成后，正式登记签名通过，Bridge 分发源修订号为 2，发布操作已对账。App 仍为 0.7.17（43），切换前后匿名下载的完整 APK 摘要相同。目标主机结果见[正式切换记录](shared/implementation-facts.md#bridge-210-正式切换)。
+
 **历史查证。** [Bridge 2.0.0 正式发行](https://github.com/Nomit8088/dsh-mobie-control/releases/tag/bridge/v2.0.0)面向 DSH `0.3.0-rc.4`。`bridge/v2.0.0` 标记[源码](https://github.com/Nomit8088/dsh-mobie-control/commit/2c78a6e5688190217de9b2a95eac9cb20745d6d5)。当时的 [cetus-market 索引](https://github.com/Nomit8088/dsh-mobie-control/blob/4bcbd610ff26934c7e9b5ff499ae9ec3a69a12ab/index.json)指向 `cetus-bridge` 分支中[独立编译的分发目录](https://github.com/Nomit8088/dsh-mobie-control/tree/41e55011397c893d80ae6266f53c046edca7fa0d/bridge)。该清单有效期至 `2027-01-25T06:08:17.082Z`，即使尚未过期也不适用于 RC1。保留的 `0.2.0` 分发提交 `6475dca4` 仅对应源码 `06d19458`，当时未签发或上架该版。
 
 市场地址和本机操作见[安装与迁移指南](bridge/development.md#原生市场安装与升级)。已有开发链接时，先核实旧源码提交、链接实际指向和恢复材料。直接覆盖或移除后未检查残留链接就安装，可能破坏原工作区的依赖。先用一次性副本演练迁移，保留原目录及依赖。
