@@ -1,6 +1,6 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign as cryptoSign, verify as cryptoVerify, } from "node:crypto";
 import { isPersonalQueueActor } from "./personal-queue.js";
-import { BOT_CAP_AGENT_PROFILE, BOT_CAP_BROWSER, BOT_CAP_CHAT_FEATURES, BOT_CAP_CORE, BOT_CAP_COMPUTER, BOT_CAP_MEMORY, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_PERSONAL, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_CLI_CONNECTORS, BOT_CAP_MCP_CONNECTIONS, BOT_CAP_MAIL_CONNECTION, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_CTEAM_CONNECTION, BOT_CAP_DSH_DISPATCH, BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_FILES, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASK_BIND_REFUSAL, BOT_CAP_TASK_ANCHORS, BOT_CAP_TASK_COMMAND_READ, BOT_CAP_TASKS_EXECUTE, BOT_CAP_OBSIDIAN_CONNECTION, BOT_CAP_ROUTE_OPTIONS, BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_CAP_REPLY_ACTIONS, BOT_CAP_AUTO_REVIEW, BOT_CAP_REVIEW_ROUTING, BOT_CAP_DISPATCH_CONFIG, BOT_CAP_DISPATCH_RECEIPTS, BOT_CAP_MODEL_OPTIONS, BOT_CAP_REASONING, BOT_CAP_RECENT_HISTORY, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_CAP_SKILLS, BOT_CAP_MANAGED_SKILLS, BOT_CAP_MANAGED_SKILLS_DISPATCH, BOT_CAP_THREADS, BOT_CAP_THREAD_SUGGEST, isBotCoordTopicId, BOT_CAP_TURN_SOURCES, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_CAP_GROUPS, BOT_CAP_GROUP_SENDER_NAME, BOT_CAP_KNOWLEDGE, BOT_CAP_SPACES, BOT_CAP_MULTI_USER_GROUPS, BOT_SHARED_GROUP_ANCHOR, BOT_SHARED_GROUP_MAX_PER_ACCOUNT, BOT_GROUP_MAX_BOTS, BOT_GROUP_MAX_CHAIN_REPLIES, BOT_GROUP_MAX_GROUPS_PER_ACCOUNT, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, PLATFORM_CHALLENGE_LIFETIME_MS, b64urlDecode, b64urlEncode, botAuthEpochsEqual, botMainThreadId, botSigningBytes, checkPlatformTime, computeBotBindingId, sameBotSharedGroupScope, computeBotOfferDigest, isBotChatImageMimeType, parseBotHandshakeFrame, verifyBotAppProof, verifyBotNodeProof, verifyBotSigned, } from "@dsh-mobile/protocol";
+import { BOT_CAP_AGENT_PROFILE, BOT_CAP_BROWSER, BOT_CAP_CHAT_FEATURES, BOT_CAP_CORE, BOT_CAP_COMPUTER, BOT_CAP_MEMORY, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_PERSONAL, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_CLI_CONNECTORS, BOT_CAP_MCP_CONNECTIONS, BOT_CAP_MAIL_CONNECTION, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_CTEAM_CONNECTION, BOT_CAP_DSH_DISPATCH, BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_FILES, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASK_BIND_REFUSAL, BOT_CAP_TASK_ANCHORS, BOT_CAP_TASK_COMMAND_READ, BOT_CAP_TASKS_EXECUTE, BOT_CAP_OBSIDIAN_CONNECTION, BOT_CAP_ROUTE_OPTIONS, BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_CAP_REPLY_ACTIONS, BOT_CAP_AUTO_REVIEW, BOT_CAP_REVIEW_ROUTING, BOT_CAP_DISPATCH_CONFIG, BOT_CAP_DISPATCH_RECEIPTS, BOT_CAP_MODEL_OPTIONS, BOT_CAP_REASONING, BOT_CAP_RECENT_HISTORY, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_CAP_SKILLS, BOT_CAP_MANAGED_SKILLS, BOT_CAP_MANAGED_SKILLS_DISPATCH, BOT_CAP_THREADS, BOT_CAP_THREAD_SUGGEST, isBotCoordTopicId, BOT_CAP_TURN_SOURCES, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_CAP_GROUPS, BOT_CAP_GROUP_SENDER_NAME, BOT_CAP_KNOWLEDGE, BOT_CAP_KNOWLEDGE_HUB, BOT_CAP_SPACES, BOT_CAP_MULTI_USER_GROUPS, BOT_SHARED_GROUP_ANCHOR, BOT_SHARED_GROUP_MAX_PER_ACCOUNT, BOT_GROUP_MAX_BOTS, BOT_GROUP_MAX_CHAIN_REPLIES, BOT_GROUP_MAX_GROUPS_PER_ACCOUNT, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, PLATFORM_CHALLENGE_LIFETIME_MS, b64urlDecode, b64urlEncode, botAuthEpochsEqual, botMainThreadId, botSigningBytes, checkPlatformTime, computeBotBindingId, sameBotSharedGroupScope, computeBotOfferDigest, isBotChatImageMimeType, parseBotHandshakeFrame, verifyBotAppProof, verifyBotNodeProof, verifyBotSigned, } from "@dsh-mobile/protocol";
 import { autoReviewRollout, dshTaskQueueEnabled, dshTaskWritesEnabled, getEffectiveBotDefinition, privateChatAccountEnabled, resolveBotMemoryConfig, resolveBotThreadsConfig, resolveEffectiveQuotas, } from "./config.js";
 import { BotModelCatalogManager } from "./model-catalog.js";
 // ---------------------------------------------------------------------------
@@ -1251,10 +1251,15 @@ export class BotNodeHandshakeSession {
         const nodeCaps = this.#controller.getNodeCapabilities();
         const managedSpace = this.#offeredCaps.includes(BOT_CAP_MANAGED_SKILLS) && this.#offeredCaps.includes(BOT_CAP_SKILLS)
             && this.#controller.supportsSkills() ? this.#controller.managedSkillSpace(lease.accountId, lease.botId) : undefined;
-        // P7: spaces need the node switch and a signed `spaces` section for this account; never on the shared group anchor.
+        // An owner can provision a library before the first signed space exists. No read, sync or
+        // write is possible until its resource is included in a live, signed space policy.
+        const hubOffered = admission.kind === "personal" && nodeCaps.knowledgeHub === true && admission.localBot.ownerAccountId === lease.accountId
+            && this.#controller.knowledgeEnabled() && scope.permissions.connectors === true && !scope.threadId.startsWith("group:")
+            && !isBotCoordTopicId(scope.threadId) && this.#offeredCaps.includes(BOT_CAP_KNOWLEDGE_HUB)
+            && this.#offeredCaps.includes(BOT_CAP_KNOWLEDGE);
         const spacesOffered = admission.kind === "personal" && this.#controller.spacesEnabled() && !lease.groupScope
             && lease.botId !== BOT_SHARED_GROUP_ANCHOR && this.#offeredCaps.includes(BOT_CAP_SPACES)
-            && admission.accountPolicy.spaces !== undefined;
+            && (admission.accountPolicy.spaces !== undefined || hubOffered);
         const autoReview = this.#controller.autoReviewStage(lease.accountId);
         const negotiatedCaps = this.#offeredCaps.filter(cap => {
             if (admission.kind === "shared")
@@ -1276,6 +1281,8 @@ export class BotNodeHandshakeSession {
             }
             if (cap === BOT_CAP_SPACES)
                 return spacesOffered;
+            if (cap === BOT_CAP_KNOWLEDGE_HUB)
+                return spacesOffered && hubOffered;
             if (cap === BOT_CAP_KNOWLEDGE)
                 return spacesOffered && this.#controller.knowledgeEnabled() && scope.permissions.connectors;
             if (cap === BOT_CAP_MULTI_USER_GROUPS)
@@ -1428,6 +1435,7 @@ export class BotNodeHandshakeSession {
             ...(negotiatedCaps.includes(BOT_CAP_PERSONAL) ? { personal: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_SPACES) ? { spaces: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_SPACES) && negotiatedCaps.includes(BOT_CAP_KNOWLEDGE) ? { knowledge: true } : {}),
+            ...(negotiatedCaps.includes(BOT_CAP_KNOWLEDGE_HUB) ? { knowledgeHub: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_COMPUTER) && computerContext ? { computer: computerContext } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_TURN_STATUS) ? { turnStatus: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_PRIVATE_RECORDS) ? { privateRecords: true } : {}),

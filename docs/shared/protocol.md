@@ -2164,7 +2164,7 @@ App 与节点协商 `bot/v1/task-bind-refusal` 后，获授权的主话题可在
 
 ## Bot 空间与知识库协议（P6、P7）
 
-[空间类型与解析器](../../packages/mobile-protocol/src/bot-spaces.ts)和[知识库类型](../../packages/mobile-protocol/src/bot-knowledge.ts)定义两项可选能力。`bot/v1/spaces` 只在节点配置 `spaces.enabled`、账号签名策略带 `spaces` 段、个人 Bot 非共享群锚点时协商，`bot/accepted.context` 带 `spaces: true`。`bot/v1/knowledge` 另需节点 `spaces.knowledge.enabled` 与账号 `connectors` 权限，`context` 带 `knowledge: true`。两组方法都在 `BOT_RPC_METHODS` 中，参数精确解析、拒绝未知字段。未协商时返回 `capability/unavailable`，App 隐藏全部入口，不发送这些方法或 `spaceTarget`。越权统一为 `permission/denied`（消息 `scope/denied…`），格式错误为 `protocol/args-invalid`，不新增错误码。
+[空间类型与解析器](../../packages/mobile-protocol/src/bot-spaces.ts)和[知识库类型](../../packages/mobile-protocol/src/bot-knowledge.ts)定义可选能力。个人 Bot 私聊协商 `bot/v1/spaces` 需要节点启用 `spaces.enabled`，且账号签名策略带 `spaces` 段或符合下文 `bot/v1/knowledge-hub` 的首次登记条件。成功时 `bot/accepted.context` 带 `spaces: true`。`bot/v1/knowledge` 另需节点 `spaces.knowledge.enabled` 与账号 `connectors` 权限，`context` 带 `knowledge: true`。两组方法都在 `BOT_RPC_METHODS` 中，参数精确解析、拒绝未知字段。未协商时返回 `capability/unavailable`，App 隐藏相应入口，不发送这些方法或 `spaceTarget`。越权统一为 `permission/denied`（消息 `scope/denied…`），格式错误为 `protocol/args-invalid`，不新增错误码。
 
 所有请求带 `threadId`（非 `group:`）。节点按该话题重新构造实时主体，核对话题属于本账号本 Bot；主话题 `main:…` 不能绑定空间。目前所有空间都只给 Bot 所有者在私聊中使用。
 
@@ -2181,7 +2181,7 @@ App 与节点协商 `bot/v1/task-bind-refusal` 后，获授权的主话题可在
 
 `bot/turn/send` 增加可选 `spaceTarget`（App 中本人选择的空间，须带 `threadId`）。空的未绑定话题绑定为主空间，其他与主空间不同的目标在临时上下文中执行，消息键为 `user:<turnId>`。协商了 spaces 的会话收到的 `bot/turn/started` 带 `space{mode, spaceId, contextId}`，其他订阅者收到的帧去掉该字段。未协商的会话访问已绑定话题或临时上下文时，`bot/history`、`bot/turn/send`、`bot/turn/subscribe` 回放、`bot/thread/update|clear|delete` 和 `bot/schedule/*` 写操作均拒绝，`bot/thread/list` 与 `bot/schedule/list` 不列出它们。
 
-知识库方法都要求本人私聊，`spaceId` 只能选签名策略已允许的空间，`libraryId` 必须是该空间的知识库资源。
+知识库方法都要求本人私聊。访问内容时，`spaceId` 只能选签名策略已允许的空间，`libraryId` 必须是该空间的知识库资源。
 
 | 方法 | 参数 → 返回 | 边界 |
 | --- | --- | --- |
@@ -2193,7 +2193,23 @@ App 与节点协商 `bot/v1/task-bind-refusal` 后，获授权的主话题可在
 
 授权有效但库未连接或未选根页时返回 `permission/denied` 且消息为 `knowledge/disconnected`、`knowledge/select-roots` 等原因，App 只提示原因、不清除空间缓存；真正失权仍为 `scope/denied`。节点 HTTP 监听另提供 `GET /oauth/notion/start`（设置 `HttpOnly; Secure; SameSite=Lax` 的短期 Cookie 后跳转上游，可选 PKCE S256）与 `GET /oauth/notion/callback`（核对一次性 state 与 Cookie，换取的令牌加密暂存，回调页不回显敏感值）。
 
-**签名策略段。** `BotAccountPolicyEntry.spaces = {revision, items[]}`，每项为 `botId, spaceId, kind, revision, enabled, egress, resources[]`。资源类型为 `knowledge-library`（`provider` 为 `notion` 或 `obsidian`，动作分别限于 `read/write/manage` 与 `read/sync`）、`dsh-host`（须在同一条目 `dshHosts` 中）和 `connector`（`google`、`mail`、`cli`、`mcp`、`gitlab`、`cteam`，动作含 `read`，可选 `write`）。空间与资源修订在任何变化及撤回后再授予时递增。Gateway 只对上报 `BotNodeCapabilitiesReport.spaces: true` 的节点下发该段，不含标题、正文、索引、令牌或仓库地址。
+**签名策略段。** `BotAccountPolicyEntry.spaces = {revision, items[]}`，每项为 `botId, spaceId, kind, revision, enabled, egress, resources[]`。资源类型为 `knowledge-library`、`dsh-host`（须在同一条目 `dshHosts` 中）和 `connector`（`google`、`mail`、`cli`、`mcp`、`gitlab`、`cteam`，动作含 `read`，可选 `write`）。Notion 允许 `read/write/manage`，Obsidian 默认 `read/sync`，上报 `knowledgeHub: true` 的节点另支持 `manage/write`。Git 管理需读，写入需读和管理，实际确认还要同步权限。空间与资源修订在任何变化及撤回后再授予时递增。Gateway 只对上报 `BotNodeCapabilitiesReport.spaces: true` 的节点下发该段，不含标题、正文、索引、令牌或仓库地址。
+
+#### 多库管理和私聊保存
+
+`bot/v1/knowledge-hub` 要求同时协商空间和知识库，且 `context.knowledgeHub` 为真。仅个人 Bot 所有者的普通私聊可用。开启空间及知识库并具备连接器权限时，允许在签名策略首次出现空间前协商以登记目录。下表均以 `bot/knowledge/` 为前缀，带 `threadId`，除目录操作外还需 `spaceId` 和 `libraryId`。完整类型与限制见[解析器](../../packages/mobile-protocol/src/bot-knowledge.ts)。
+
+| 方法 | 输入与结果 | 约束 |
+| --- | --- | --- |
+| `catalog`、`register` | 目录、默认空间、Notion 可用性，或按提供方登记并返回单项 | 目录不返回 Git 地址或令牌。登记不授予空间权限。 |
+| `forget`、`default` | 库标识与预期修订，或默认空间标识及 `null` 清除 | 只移除尚无生效绑定的自建库。只允许选择已授权空间。 |
+| `settings` | `expectedRevision, mode, autoSync, suggest` → 新修订 | `read`、`bot`、`dsh` 按库校验。Notion 无 DSH 写入或 Git 同步。预配 Git 库无 Bot 写入。 |
+| `browse` | `prefix?, cursor?` → 目录或页、下一游标、新鲜度 | Git 只列一层。Notion 分页列出授权范围内的页面。 |
+| `status`、`pull` | 各副本版本与最近事件，或指定 `hostId, baseVersion` 快进 | 有同步权时节点只读查询 Git 分支。没有本次远端证据或各端结果不同，省略 `remoteCommit`。`behind` 表示版本不同，快进前验证祖先关系。未知、冲突和离线不算同步。 |
+| `preview` | `ref, title, text, hostId?` → 原文、位置、执行端、基线、到期时间和 `previewId` | 仅当前话题的主空间。预览五分钟有效，不能用于其他登录、话题、空间、库或电脑。 |
+| `confirm`、`receipt` | `previewId` 与决定，或仅按原号查证 | 先登记后执行，重复确认返回原记录。`pending`、`unknown` 不可重放。`written` 表示已核对新页，`pushed` 表示远端已更新，`indexed` 表示 Bot 副本也已验证该提交。另有 `failed`、`conflict` 和 `cancelled`。 |
+
+Git 的 `connection.disconnect` 需管理权限，只能清除本人的自建连接。取消某个空间的绑定仍走空间策略。电脑端另需[独立的配对授权和仓库登记](../bridge/development.md#知识库主机副本)，不回退到通用命令。模型和无人值守回合只有检索、阅读工具。
 
 **App → Gateway。** registered App 请求 `POST /api/v1/app/bot-spaces/list`（`nodeId, botId → policyRevision, items`）与 `POST /api/v1/app/bot-spaces/policy`（`nodeId, botId, spaceId, kind, enabled, egress, resources[无 revision], expectedRevision → spaceId, revision, policyRevision`），Web 会话入口为 `POST /api/v1/resources/spaces/policy`。规则见 [Gateway 运维](../gateway/operations.md#空间资源策略)。
 

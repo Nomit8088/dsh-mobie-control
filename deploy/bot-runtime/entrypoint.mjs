@@ -6,6 +6,8 @@ import { b64urlEncode, isPlatformBase64url } from "../../packages/mobile-protoco
 import {
   createBotRuntimeServer, createDeepSeekSearchBackend, createPublicUrlReader, loadBotRuntimeConfig, startBotModelConfigPolling,
 } from "../../packages/bot-runtime/lib/index.js";
+import { validateKnowledgeConfig } from "../../packages/bot-runtime/lib/knowledge-service.js";
+import { createNotionUpstream } from "../../packages/bot-runtime/lib/notion-api.js";
 import { holdRestoreGuard } from "./restore-point.mjs";
 
 function loadOrCreateNodeKeyPair(keyPath, autoInit) {
@@ -105,6 +107,14 @@ function readGoogleOptions(publicOrigin, connectorKey) {
   };
 }
 
+function readNotionUpstream(config, publicOrigin) {
+  const secretFile = process.env.BOT_NOTION_CLIENT_SECRET_FILE?.trim();
+  if (!secretFile || config.spaces?.enabled !== true) return undefined;
+  const knowledge = validateKnowledgeConfig(config.spaces.knowledge);
+  if (!knowledge?.enabled || !knowledge.notion) return undefined;
+  return createNotionUpstream(knowledge.notion, readFileSync(secretFile, "utf8").trim(), publicOrigin);
+}
+
 function detectCliBinary(envName, candidates) {
   const configured = process.env[envName];
   if (configured === "0" || configured === "false") return undefined;
@@ -202,6 +212,7 @@ async function main() {
   const connectorKey = loadOrCreateConnectorEncryptionKey(config.dataDir);
   const nodeKeyPair = loadOrCreateNodeKeyPair(keyPath, autoInit);
   const googleOptions = readGoogleOptions(publicOrigin, connectorKey);
+  const notionUpstream = readNotionUpstream(config, publicOrigin);
   const cliOptions = readCliOptions();
   const mcpOptions = readMcpOptions(publicOrigin, connectorKey);
   const mailOptions = readMailOptions(connectorKey);
@@ -220,6 +231,7 @@ async function main() {
     nodeKeyPair,
     defaultSearch,
     google: googleOptions,
+    ...(notionUpstream ? { knowledgeService: { notionUpstream } } : {}),
     cli: cliOptions,
     mcp: mcpOptions,
     mail: mailOptions,
@@ -267,6 +279,7 @@ async function main() {
   const enabledConnectors = [
     ...(cliOptions?.github ? ["github"] : []),
     ...(googleOptions ? ["google"] : []),
+    ...(notionUpstream ? ["notion"] : []),
     ...(cliOptions?.feishu ? ["feishu"] : []),
     ...(cliOptions?.wecom ? ["wecom"] : []),
     ...(mailOptions ? ["qq-mail"] : []),

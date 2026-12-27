@@ -132,6 +132,11 @@ export const Config = z.object({
   platformId: z.string(),
   /** Optional MagicDNS name to advertise for the Bot DSH endpoint. */
   botDshTailnetHost: z.string(),
+  knowledgeRepositories: z.array(z.object({
+    accountId: z.string(), nodeId: z.string(), hostId: z.string(), grantEpoch: z.number(), botId: z.string(),
+    spaceId: z.string(), libraryId: z.string(), root: z.string(), remoteUrl: z.string(), branch: z.string(),
+    notesSubdir: z.string(), authorizationEnv: z.string(), allowWrite: z.boolean(), allowPull: z.boolean(),
+  })),
   dispatchConfigEnabled: z.boolean().default(true)
     .description("允许已授权的 Bot 在派发前核对模型与思考强度。修改后重启 DSH 生效。")
     .volatile(),

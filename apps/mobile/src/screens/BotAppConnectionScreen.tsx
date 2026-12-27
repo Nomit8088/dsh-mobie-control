@@ -221,6 +221,7 @@ function SingletonConnectionScreen({ kind, ...props }: ConnectedProps & { kind: 
   };
 
   const obsidian = connection && "remoteUrl" in connection ? connection : null;
+  const existingVaultOnly = kind === "obsidian" && botName !== undefined && store.knowledge?.getSnapshot().hub;
   const cteam = connection && "userId" in connection ? connection : null;
   const showForm = connection === null || editing;
   const sync = () => perform("Obsidian 同步未完成。", async signal => {
@@ -242,6 +243,9 @@ function SingletonConnectionScreen({ kind, ...props }: ConnectedProps & { kind: 
 
   return (
     <ConnectionPage kind={kind} ready={connection !== undefined} {...{ busy, notice, refresh, onClose }}>
+      {existingVaultOnly ? (
+        <Hint>这里管理账号共享的 Vault 和 Skills。要为一个 Bot 接入多个仓库，请在该 Bot 的「连接应用」中打开「知识库」。</Hint>
+      ) : null}
       {connection ? (
         <ConnectionCard
           title={cteam ? "CTeam 账号" : "Obsidian 仓库"}
@@ -264,7 +268,7 @@ function SingletonConnectionScreen({ kind, ...props }: ConnectedProps & { kind: 
       {showForm && kind === "cteam" ? (
         <CTeamForm connection={cteam} busy={busy} onSubmit={saveCTeam} onCancel={editing ? () => setEditing(false) : undefined} />
       ) : null}
-      {showForm && kind === "obsidian" ? (
+      {showForm && kind === "obsidian" && (!existingVaultOnly || obsidian) ? (
         <ObsidianForm connection={obsidian} busy={busy} onSubmit={saveObsidian} onCancel={editing ? () => setEditing(false) : undefined} />
       ) : null}
       {obsidian && !editing ? (
@@ -418,7 +422,7 @@ function ConnectionForm({ busy, ready, onSubmit, onCancel, children }: {
   );
 }
 
-function ConnectionInput({ label, value, onChangeText, maxLength, disabled, secure = false }: {
+export function ConnectionInput({ label, value, onChangeText, maxLength, disabled, secure = false }: {
   label: string;
   value: string;
   onChangeText: (value: string) => void;

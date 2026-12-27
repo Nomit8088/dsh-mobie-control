@@ -1,6 +1,8 @@
 import { type ObsidianGitRemote, type ObsidianGitRunner } from "./obsidian-git.ts";
 export { ObsidianVaultError } from "./obsidian-git.ts";
 export type { ObsidianGitRemote, ObsidianGitRunner, ObsidianVaultErrorCode } from "./obsidian-git.ts";
+export declare const DEFAULT_VAULT_BYTES: number;
+export declare const DEFAULT_NOTE_BYTES: number;
 export interface ObsidianVaultOptions {
     readonly dataDir: string;
     readonly maxVaultBytes?: number;
@@ -61,6 +63,7 @@ export declare class ObsidianVault {
     test(accountId: string, remote: ObsidianGitRemote, signal?: AbortSignal): Promise<{
         status: "reachable";
     }>;
+    remoteHead(accountId: string, remote: ObsidianGitRemote, signal?: AbortSignal): Promise<string>;
     clone(accountId: string, remote: ObsidianGitRemote, signal?: AbortSignal): Promise<ObsidianVaultReceipt>;
     sync(accountId: string, remote: ObsidianGitRemote, signal?: AbortSignal): Promise<ObsidianVaultReceipt>;
     /** Never reconcile unpublished edits, even if the remote happens to contain them. */
@@ -70,6 +73,7 @@ export declare class ObsidianVault {
     push(accountId: string, remote: ObsidianGitRemote, signal?: AbortSignal): Promise<ObsidianVaultReceipt>;
     writeNote(accountId: string, remote: ObsidianGitRemote, request: ObsidianVaultWrite, signal?: AbortSignal): Promise<ObsidianVaultReceipt>;
     list(accountId: string, options?: ObsidianVaultListOptions, signal?: AbortSignal): Promise<ObsidianVaultEntry[]>;
+    listDirectory(accountId: string, prefix?: string, signal?: AbortSignal): Promise<ObsidianVaultEntry[]>;
     listSkillFiles(accountId: string, prefix: string, signal?: AbortSignal): Promise<ObsidianVaultEntry[]>;
     recent(accountId: string, options?: ObsidianVaultListOptions, signal?: AbortSignal): Promise<ObsidianVaultEntry[]>;
     read(accountId: string, path: string, signal?: AbortSignal): Promise<ObsidianVaultNote>;

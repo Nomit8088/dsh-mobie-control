@@ -429,6 +429,30 @@ test('space policy: owner CAS, authorization, tombstones, capability-gated signe
   const bobWeb = await loginWeb(port, 'bob', 'BobPass123!');
   assert.equal((await web({ ...webBody, enabled: false, expectedRevision: disabled.json.revision }, bobWeb.headers)).status, 403);
 
+  // CET-046: a pre-hub node may not receive or enable new Obsidian actions. Downgrading
+  // narrows the signed projection and keeps the owner's configuration available for removal.
+  const vault = { resourceType: 'knowledge-library', resourceId: 'lib_git', provider: 'obsidian', actions: ['read', 'sync', 'manage', 'write'] };
+  const createVault = () => policy(alice, { spaceId: 'vault', resources: [vault], expectedRevision: 0 });
+  assert.equal((await createVault()).status, 403);
+  await setAccount(alice, { connectors: true, dshDispatch: true, intranetConnectors: true });
+  delete capabilities.gitlabConnector;
+  delete capabilities.cteamConnector;
+  assert.equal((await catalog(3, { spaces: true, knowledgeHub: true })).status, 200);
+  assert.equal((await createVault()).status, 200);
+  const vaultOf = snapshot => entryOf(snapshot, alice).spaces.items.find(space => space.spaceId === 'vault');
+  const upgraded = await drainNode();
+  assert.equal(entryOf(upgraded, alice).permissions.intranetConnectors, true);
+  const full = vaultOf(upgraded);
+  assert.deepEqual(new Set(full.resources[0].actions), new Set(vault.actions));
+  assert.equal((await catalog(4, { spaces: true })).status, 200);
+  const downgraded = await drainNode();
+  assert.equal(entryOf(downgraded, alice).permissions.intranetConnectors, undefined);
+  const limited = vaultOf(downgraded);
+  assert.deepEqual(limited.resources[0].actions, ['read', 'sync']);
+  assert.ok(limited.revision > full.revision);
+  assert.equal((await policy(alice, { spaceId: 'vault', resources: [], expectedRevision: limited.revision })).status, 200);
+  assert.deepEqual(vaultOf(await drainNode()).resources, []);
+
   // A removed Bot is no longer projected.
   assert.equal((await sendHttp(port, 'POST', `/admin/users/${alice.accountId}/personal-bots`, new URLSearchParams({
     csrf: admin.csrf, type: 'disable', nodeId, botId, expectedRevision: '1', operationId: platformId('op_'),
@@ -441,7 +465,7 @@ test('space policy: owner CAS, authorization, tombstones, capability-gated signe
   const projected = parsePlatformBotSpaceListResponse((await list(alice)).json).items[0];
   assert.ok(projected.revision > disabled.json.revision, 'removing the Bot from the projection bumps the space');
   assert.equal((await policy(alice, { resources: [google], expectedRevision: projected.revision })).status, 200);
-  assert.equal((await catalog(3)).status, 200);
+  assert.equal((await catalog(5)).status, 200);
   const deliveries = [];
   for (;;) {
     const poll = await nodeCall('GET', PLATFORM_BOT_NODE_CONTROL_PATH, { poll: { afterCursor: nodeCursor, reconcileOperationIds: [], waitMs: 0 } });

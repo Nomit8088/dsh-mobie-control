@@ -39,6 +39,16 @@
 		reverse_proxy 127.0.0.1:{$BOT_LISTEN_PORT:8788}
 	}
 
+	# Notion knowledge connection. Both one-time links contain credentials in the query.
+	@notion_oauth {
+		path /oauth/notion/start /oauth/notion/callback
+		method GET
+	}
+	log_skip @notion_oauth
+	handle @notion_oauth {
+		reverse_proxy 127.0.0.1:{$BOT_LISTEN_PORT:8788}
+	}
+
 	# Custom remote MCP OAuth 2.1 callback and SEP-991 Client ID Metadata Document.
 	@mcp_callback {
 		path /oauth/mcp/callback

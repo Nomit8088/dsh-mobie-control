@@ -13,7 +13,7 @@ function storageId(options) {
 export function getKnowledgeGitRoot(options) {
     return resolve(options.dataDir, "knowledge-git", "accounts", storageId(options), "obsidian", "vault");
 }
-const commands = new Set(["clone", "config", "symbolic-ref", "rev-parse", "ls-tree", "ls-files", "status", "fetch",
+const commands = new Set(["clone", "config", "symbolic-ref", "rev-parse", "ls-tree", "ls-files", "status", "fetch", "ls-remote",
     "for-each-ref", "merge-base", "merge", "reset", "update-ref"]);
 const locks = new Map();
 /** Internal provider only. The node owns authorization, destination pinning and freshness. */
@@ -98,6 +98,9 @@ export class KnowledgeGit {
                 locks.delete(key);
         }
     }
+    remoteHead(signal) {
+        return this.#vault.remoteHead(this.#id, this.#remote, signal);
+    }
     sync(signal) {
         return this.#locked(signal, async () => {
             const receipt = await this.#vault.syncReadOnly(this.#id, this.#remote, signal);
@@ -138,6 +141,9 @@ export class KnowledgeGit {
     }
     list(options = {}, signal) {
         return this.#read(signal, () => this.#vault.list(this.#id, this.#options(options), signal));
+    }
+    directory(prefix, signal) {
+        return this.#read(signal, () => this.#vault.listDirectory(this.#id, this.#options({ prefix }).prefix, signal));
     }
     search(query, options = {}, signal) {
         return this.#read(signal, () => this.#vault.search(this.#id, query, this.#options(options), signal, true));

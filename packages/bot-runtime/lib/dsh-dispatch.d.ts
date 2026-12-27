@@ -1,4 +1,4 @@
-import { type BotDispatchRoute, type BotDshConfigLeasePair, type BotDshConfigLeaseRequest, type DshConfigCatalogArgs, type DshConfigInspectArgs, type DshConfigInspectReply, type DshConfigOpenArgs, type DshConfigOpenReply, type DshConfigSendArgs, type DshConfigSendReply, type DshDispatchChangedEvent, type DshDispatchUnwatchArgs, type DshDispatchWatchArgs, type DshObserveRecord, type PersonalHostRequest, type PersonalHostReply, type BotDshConnectionRequest, type BotDshConnectionView, type BotDshDispatchReceipt, type BotDshHostSummary, type BotDshLeaseRequest, type BotTaskMethod, type PlatformSigned, type DshTimelineBinding, type DshTimelineObservation, type DispatchCatalog } from "@dsh-mobile/protocol";
+import { type BotDispatchRoute, type BotDshConfigLeasePair, type BotDshConfigLeaseRequest, type DshConfigCatalogArgs, type DshConfigInspectArgs, type DshConfigInspectReply, type DshConfigOpenArgs, type DshConfigOpenReply, type DshConfigSendArgs, type DshConfigSendReply, type DshDispatchChangedEvent, type DshDispatchUnwatchArgs, type DshDispatchWatchArgs, type DshObserveRecord, type PersonalHostRequest, type PersonalHostReply, type KnowledgeHostRequest, type KnowledgeHostReply, type BotDshConnectionRequest, type BotDshConnectionView, type BotDshDispatchReceipt, type BotDshHostSummary, type BotDshLeaseRequest, type BotTaskMethod, type PlatformSigned, type DshTimelineBinding, type DshTimelineObservation, type DispatchCatalog } from "@dsh-mobile/protocol";
 import { type BotAdmissionController, type BotSessionActor, type Ed25519KeyPair } from "./admission.ts";
 import type { DshDialer } from "./dsh-transport.ts";
 import type { BotDshDispatchAttemptRecord, BotLedger } from "./ledger.ts";
@@ -176,6 +176,8 @@ export declare class BotDshDispatch {
     private target;
     personalEpoch(session: BotSessionActor, hostId: string): string;
     personal(session: BotSessionActor, hostId: string, request: PersonalHostRequest, signal: AbortSignal, expected?: string): Promise<PersonalHostReply>;
+    /** The node binds the preview to its connection. Re-check the signed space and host grants at every socket fence. */
+    knowledgeHost(session: BotSessionActor, hostId: string, request: KnowledgeHostRequest, signal?: AbortSignal, check?: () => void): Promise<KnowledgeHostReply>;
     enforcePolicy(): void;
     close(): void;
     status(session: BotSessionActor): {

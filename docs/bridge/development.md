@@ -17,6 +17,39 @@ Bot 进度回答必须优先使用[时间线进度规范](../shared/timeline-pro
 
 允许协商时，`/mobile/bot-v1` 的升级响应同时带有 `x-cetus-dispatch-config` 和 `x-cetus-dispatch-route`。未配置 `personalBot` 时路由为 `ordinary`，配置后为 `personal`。节点可据此申请对应租约。Bridge 仍独立验证配对租约、路由及当前授权。受管任务通道不宣告这组能力。
 
+## 知识库主机副本
+
+在独占主机上预先克隆专用 Git 副本，并在 Bridge 的本地配置中为每个授权库添加一条 `knowledgeRepositories`。默认列表为空。下例中的身份、授权代次和目录须换成本机实际值。`root` 必须是物理绝对路径，Windows 使用如 `D:\Vaults\work` 的本机形式。`origin` 的唯一地址、当前分支和笔记子目录须与 Bot 节点绑定完全一致。每个根目录只登记一次。配置变更后重启该实例。
+
+```yaml
+knowledgeRepositories:
+  - accountId: acc_AAAAAAAAAAAAAAAAAAAAAA
+    nodeId: bn_22222222222222222222222222222222
+    hostId: h_11111111111111111111111111111111
+    grantEpoch: 8
+    botId: my_bot
+    spaceId: work
+    libraryId: work_vault
+    root: /srv/vaults/work
+    remoteUrl: https://git.example.org/team/work.git
+    branch: main
+    notesSubdir: Notes
+    authorizationEnv: CETUS_WORK_VAULT_AUTH
+    allowWrite: false
+    allowPull: false
+```
+
+公开仓库可省略 `authorizationEnv`。私有仓库通过主机环境变量提供完整的 `Basic …` 或 `Bearer …` 授权值，配置中只填变量名。Bridge 仅在访问指定 HTTPS 源时把凭据交给 Git，禁用交互、跳转、全局配置、外部过滤器和提交钩子。主机也能核验显式配置的本地 `file:///` 镜像，不接受网络文件共享或镜像凭据。Bot 的 HTTPS 知识库仍须匹配相同的远端地址摘要。
+
+使用普通 `/mobile/bot-v1` 直连和 `dispatchConfigEnabled`。缺少 `x-cetus-knowledge-host: knowledge/host-v1`、配对租约或握手确认时停止。节点核验本人私聊、Bot 调度开关、主机授权、同一空间的 `dsh-host` 与 Obsidian 授权。Bridge 核对租约的 Bot 身份、授权代次、本地登记和双向证明覆盖的完整请求摘要。个人路由还核验 `personalBot`。中继不转发升级头，受管任务通道也不开放此方法。撤销本机权限时移除登记并重启，重新授予电脑权限后须核对新代次。
+
+- **状态**使用配对的 `dispatch/inspect` 身份凭据，独立读取本机提交、工作区状态和远端分支头。状态查询不拉取对象。已证明的本地未推送提交或分叉显示冲突。远端无法核实时不返回远端版本。仅版本不同还需快进检查。
+- **写笔记**还需 `allowWrite: true`、节点的写入模式、空间 `read`、`sync`、`manage`、`write` 和本人逐次确认。准备和确认使用配对的 `dispatch/send` 身份凭据。主机只接受笔记子目录下的普通 Markdown 文件，路径包含子目录名，拒绝隐藏目录、Skills、链接、路径别名及设备名。新建直接写入确认的正文，追加保留原字节，总计不超过 2 MiB。准备在主机最多保留 10 分钟，以节点更短的预览有效期为准。
+- **推送与查证**要求本机和远端都在原基线。Bridge 在临时索引生成提交，核对唯一父提交、唯一变更路径及完整字节，再用指定分支和精确旧提交的 `--force-with-lease` 防止覆盖并发提交、分支删除或回退。远端回读一致后才报告 `pushed`，随后尝试快进本机副本。若此时用户已修改工作区，保留修改并单独查询本机状态。`knowledge-host.sqlite` 只记录操作和参数摘要、期限、候选提交及结果。断线后通过 `dispatch/inspect` 身份凭据查证原操作，无法证明时保留 `unknown`，不会自动补推。
+- **检查并拉取**另需 `allowPull: true`、同一组空间写权限和明确的用户操作。Bridge 核对指定远端提交和快进祖先关系，仅接受授权目录内普通 Markdown 的新增与修改。删除、改名、越界变更、特殊文件、未跟踪或忽略文件、未完成的合并和本地编辑均须先在电脑上处理。不会强制检出、重置、暂存用户改动或自动解决冲突。
+
+从仓库根目录运行 `node --test packages/dsh-mobile-bridge/test/cet046-host.test.mjs` 可验证临时 Git 仓库。构建协议与 Bot Runtime 后，运行 `node --test packages/bot-runtime/test/cet046-host.test.mjs` 可验证回环 TLS、配对租约、撤权与真实推送。测试不连接生产仓库。
+
 ## 普通派发只读观察
 
 [观察适配器](../../packages/dsh-mobile-bridge/src/dispatch-observation.ts)在发送前将原 RPC、授权范围摘要、会话、内容摘要和起始位置登记到 `dispatch-observation.sqlite`。查证需稳定事件快照，核对原消息与轮次，结束时确认保存成功。无法证明时退回静态回执。用 `node --test packages/dsh-mobile-bridge/test/p4-observe.test.mjs` 验证跨主体和迟到请求。

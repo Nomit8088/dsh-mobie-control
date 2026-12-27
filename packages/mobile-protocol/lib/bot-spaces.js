@@ -263,10 +263,10 @@ export function isBotTurnSpaceRoute(value) {
 export const BOT_SPACE_RESOURCE_TYPES = ["knowledge-library", "dsh-host", "connector"];
 export const BOT_KNOWLEDGE_PROVIDERS = ["notion", "obsidian"];
 export const BOT_KNOWLEDGE_ACTIONS = ["read", "sync", "write", "manage"];
-/** Actions each provider can ever carry. Obsidian stays read-only on the node. */
+/** Upper bound only. The Gateway gates expanded Obsidian grants on node support. */
 export const BOT_KNOWLEDGE_PROVIDER_ACTIONS = {
     notion: ["read", "write", "manage"],
-    obsidian: ["read", "sync"],
+    obsidian: BOT_KNOWLEDGE_ACTIONS,
 };
 /** Account-level connectors a space may additionally bind. Unbound connectors are not mounted in routed turns. */
 export const BOT_SPACE_CONNECTOR_IDS = ["google", "mail", "cli", "mcp", "gitlab", "cteam"];
@@ -286,7 +286,9 @@ export function checkBotSpacePolicyResource(value) {
                 resourceId: isBotSpaceId,
                 provider: oneOf(BOT_KNOWLEDGE_PROVIDERS),
                 actions: v => BOT_KNOWLEDGE_PROVIDERS.includes(provider)
-                    && actionsOf(BOT_KNOWLEDGE_PROVIDER_ACTIONS[provider])(v),
+                    && actionsOf(BOT_KNOWLEDGE_PROVIDER_ACTIONS[provider])(v)
+                    && (provider !== "obsidian" || (Array.isArray(v) && (!v.includes("write") || v.includes("manage"))
+                        && (!v.includes("manage") || v.includes("read")))),
                 revision: positive,
             });
         }

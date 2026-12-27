@@ -2875,6 +2875,11 @@ export class MastraEngine implements BotEngine {
         priorMessageIds = new Set(existingMessages.map(message => message.id));
         // P7: a bound topic must not carry stored messages from before its binding into the space.
         const boundAt = spaceRoute?.mode === "primary" ? spaceRoute.boundAt : null;
+        // The history adapter also returns [] for an unavailable thread. If the durable store
+        // disagrees, we cannot prove the binding boundary before giving the turn its tools.
+        if (boundAt !== null && !existingMessages.length && this.hasThreadMessages(scope.botId, scope.accountId, threadId)) {
+          throw scopeDenied("scope/denied: cannot verify the history of this bound topic");
+        }
         if (boundAt !== null && existingMessages.some(message => message.createdAt < boundAt
             && this.#ledger.threads.getIndexedMessage(scope.botId, scope.accountId, message.id)?.spaceId !== spaceRoute!.spaceId)) {
           throw scopeDenied("scope/denied: topic has messages from before its space binding");

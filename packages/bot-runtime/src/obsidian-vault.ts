@@ -32,8 +32,8 @@ import {
 export { ObsidianVaultError } from "./obsidian-git.ts";
 export type { ObsidianGitRemote, ObsidianGitRunner, ObsidianVaultErrorCode } from "./obsidian-git.ts";
 
-const DEFAULT_VAULT_BYTES = 256 * 1024 * 1024;
-const DEFAULT_NOTE_BYTES = 2 * 1024 * 1024;
+export const DEFAULT_VAULT_BYTES = 256 * 1024 * 1024;
+export const DEFAULT_NOTE_BYTES = 2 * 1024 * 1024;
 const DEFAULT_RESULT_LIMIT = 50;
 const MAX_RESULTS = 200;
 const MAX_SEARCH_BYTES = 8 * 1024 * 1024;
@@ -149,16 +149,18 @@ export class ObsidianVault {
   }
 
   async test(accountId: string, remote: ObsidianGitRemote, signal?: AbortSignal): Promise<{ status: "reachable" }> {
+    await this.remoteHead(accountId, remote, signal);
+    return { status: "reachable" };
+  }
+
+  async remoteHead(accountId: string, remote: ObsidianGitRemote, signal?: AbortSignal): Promise<string> {
     validateVaultAccount(accountId);
     const target = validateObsidianRemote(remote);
     const ref = `refs/heads/${target.branch}`;
     const output = await this.#git.require("/", ["ls-remote", "--exit-code", "--heads", "--", target.url, ref], signal, target);
-    const exactMatch = output.toString().split("\n").some(line => {
-      const [commit, name] = line.split("\t");
-      return HEAD_ID.test(commit ?? "") && name === ref;
-    });
-    if (!exactMatch) throw new ObsidianVaultError("git-failed");
-    return { status: "reachable" };
+    const [commit, name, extra] = output.toString().replace(/\r?\n$/, "").split("\t");
+    if (!commit || !HEAD_ID.test(commit) || name !== ref || extra !== undefined) throw new ObsidianVaultError("git-failed");
+    return commit;
   }
 
   async clone(accountId: string, remote: ObsidianGitRemote, signal?: AbortSignal): Promise<ObsidianVaultReceipt> {
@@ -339,6 +341,13 @@ export class ObsidianVault {
     return safeOperation(async () => {
       const paths = await this.#active(accountId, signal);
       return (await this.#entries(paths.root, options.prefix, signal)).slice(0, resultLimit(options));
+    });
+  }
+
+  async listDirectory(accountId: string, prefix?: string, signal?: AbortSignal): Promise<ObsidianVaultEntry[]> {
+    return safeOperation(async () => {
+      const paths = await this.#active(accountId, signal);
+      return this.#entries(paths.root, prefix, signal, false);
     });
   }
 
@@ -592,7 +601,7 @@ export class ObsidianVault {
     }
   }
 
-  async #entries(root: string, prefix: string | undefined, signal?: AbortSignal): Promise<ObsidianVaultEntry[]> {
+  async #entries(root: string, prefix: string | undefined, signal?: AbortSignal, recursive = true): Promise<ObsidianVaultEntry[]> {
     const starting = prefix ? vaultPathParts(prefix) : [];
     const pending = [starting];
     const entries: ObsidianVaultEntry[] = [];
@@ -609,8 +618,9 @@ export class ObsidianVault {
         catch (error) { if (error instanceof ObsidianVaultError && error.code === "invalid-path") continue; throw error; }
         const { stats } = await inspectVaultPath(root, parts);
         if (!stats) continue;
-        if (stats.isDirectory()) pending.push(parts);
-        else if (!isMarkdown(item.name)) continue;
+        if (stats.isDirectory()) {
+          if (recursive) pending.push(parts);
+        } else if (!isMarkdown(item.name)) continue;
         entries.push({ path, kind: stats.isDirectory() ? "directory" : "file", sizeBytes: stats.isDirectory() ? 0 : stats.size, modifiedAt: stats.mtimeMs });
         if (entries.length > MAX_VAULT_ENTRIES) throw new ObsidianVaultError("quota-exceeded");
       }

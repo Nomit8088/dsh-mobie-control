@@ -92,6 +92,7 @@ async function listener(t, f, callbacks) {
   const botDshTransport = new BotDshTransport({
     allowObserve: callbacks.allowObserve,
     allowConfig: callbacks.allowConfig,
+    allowKnowledge: callbacks.allowKnowledge,
     configRoute: callbacks.configRoute,
     admission: f.plane.admission, available: () => f.plane.businessAvailable,
     createHandshake: () => f.plane.createBotDshHandshake(callbacks.tasks, undefined, callbacks.allowConfig ? callbacks.configRoute : undefined), maxFrameBytes: 1024 * 1024,
@@ -130,7 +131,7 @@ async function listener(t, f, callbacks) {
     await once(socket, "open");
     return socket;
   }
-  return { transport, open };
+  return { transport, open, port, pin: tls.spkiFingerprint };
 }
 
 async function send(socket, frame) {

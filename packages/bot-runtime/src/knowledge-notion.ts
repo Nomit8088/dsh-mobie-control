@@ -1,16 +1,19 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 
-// Synthetic node-side boundary. A revision must cover ancestry, content and grants.
-// A provider without these guarantees cannot enable the connector.
+// The public API has no global revision or conditional writes. Only a new direct child
+// of an explicit root is safe there. Other providers must guarantee atomic creation.
 export interface NotionUpstream {
+  readonly createMode?: "root-child";
   /** `verifier` is the RFC 7636 code verifier when the node sent an S256 challenge. */
   exchange(code: string, verifier?: string): Promise<{ token: string; expiresAt: number }>;
+  refresh?(token: string): Promise<string>;
+  /** Connection identity for root-child mode, otherwise a revision covering ancestry, content and grants. */
   revision(token: string): Promise<string>;
-  inspect(token: string, id: string): Promise<NotionItem>;
+  inspect(token: string, id: string, kind?: "page" | "block"): Promise<NotionItem>;
   children(token: string, parentId: string, cursor?: string): Promise<{
-    ids: string[]; nextCursor: string | null; truncated: boolean;
+    ids: string[]; items?: NotionItem[]; nextCursor: string | null; truncated: boolean;
   }>;
-  // Check the revision and parent write grant atomically at creation.
   create(token: string, draft: Template, revision: string): Promise<{ id: string }>;
   /**
    * Optional: pages the upstream actually shared with this connection, for root selection only.
@@ -22,9 +25,12 @@ export interface NotionUpstream {
 export interface NotionItem {
   id: string;
   parentId: string | null;
+  parentKind?: "page" | "block";
+  hasChildren?: boolean;
+  version?: string;
   kind: "page" | "text" | "link" | "attachment" | "synced" | "database";
   readable: boolean;
-  writable: boolean;
+  writable: boolean | "on-create";
   truncated: boolean;
   // Normalized plain text only. Never expand links, mentions or synced content.
   value: string;
@@ -32,7 +38,7 @@ export interface NotionItem {
 
 type Template = { parentId: string; title: string; text: string };
 type Guard = () => void;
-type Preview = { previewId: string; draft: Template; revision: string };
+type Preview = { previewId: string; draft: Template; revision: string; targetVersion?: string };
 /**
  * Shared confirmation slot. A node service keeps one per trusted connection revision so that a
  * preview made in one request can be confirmed (once) in another, by a fresh instance.
@@ -43,17 +49,23 @@ export interface NotionRestore { readonly token: string; readonly expiresAt: num
 type Options = {
   upstream: NotionUpstream; manage: Guard; read: Guard; write: Guard; now?: () => number;
   restore?: NotionRestore; previews?: NotionPreviewSlot;
+  /** Synchronously seals the rotated grant against this connection's current revision and old token. */
+  rotateToken?: (previous: string, next: string) => void;
   /** Called once when the upstream rejects the connection itself (401, or 403 on the revision probe). */
   onRevoked?: () => void;
 };
-type Access = { check: Guard; token: string; remaining: number };
+type Access = { check: Guard; session: { token: string }; remaining: number };
 
 function requireNotion(ok: unknown, reason = "denied"): asserts ok {
   if (!ok) throw new Error(`notion/${reason}`);
 }
 
-function valid(value: string) {
+function valid(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0 && value.length <= 512;
+}
+
+function validToken(value: string) {
+  return typeof value === "string" && value.trim().length > 0 && value.length <= 4096;
 }
 
 /** One instance per trusted binding and revision. Only search, read and preview are model-facing. */
@@ -71,7 +83,7 @@ export class KnowledgeNotion {
     this.#slot = options.previews ?? {};
     const restore = options.restore;
     if (restore) {
-      requireNotion(valid(restore.token) && Number.isFinite(restore.expiresAt) && Array.isArray(restore.roots) &&
+      requireNotion(validToken(restore.token) && Number.isFinite(restore.expiresAt) && Array.isArray(restore.roots) &&
         restore.roots.length <= 64 && restore.roots.every(valid), "disconnected");
       this.#session = { token: restore.token, expiresAt: restore.expiresAt };
       this.#roots = new Set(restore.roots);
@@ -129,7 +141,7 @@ export class KnowledgeNotion {
       throw new Error("notion/callback");
     }
     manage();
-    requireNotion(generation === this.#roots && pending.expiresAt > this.#now() && valid(result?.token) &&
+    requireNotion(generation === this.#roots && pending.expiresAt > this.#now() && validToken(result?.token) &&
       Number.isFinite(result.expiresAt) && result.expiresAt > this.#now(), "callback");
     this.#session = { token: result.token, expiresAt: result.expiresAt };
   }
@@ -143,21 +155,39 @@ export class KnowledgeNotion {
       requireNotion(roots === this.#roots && (selecting || roots.size), "select-roots");
     };
     check();
-    return { token: session!.token, check, remaining: 2048 };
+    return { session: session!, check, remaining: 2048 };
   }
 
-  async #call<T>(access: Access, request: (api: NotionUpstream, token: string) => Promise<T>, probe = false) {
+  async #call<T>(access: Access, request: (api: NotionUpstream, token: string) => Promise<T>, mode: "probe" | "read" | "create" = "read") {
     access.check();
     requireNotion(--access.remaining >= 0, "truncated");
+    const { upstream, rotateToken, restore } = this.#options;
+    const token = access.session.token;
     let value: T;
     try {
-      value = await request(this.#options.upstream, access.token);
+      try {
+        value = await request(upstream, token);
+      } catch (error) {
+        if (mode === "create" || (error as { status?: number })?.status !== 401 || !upstream.refresh || (restore && !rotateToken)) throw error;
+        access.check();
+        if (access.session.token === token) {
+          const next = await upstream.refresh(token);
+          access.check();
+          requireNotion(validToken(next));
+          rotateToken?.(token, next);
+          access.session.token = next;
+        }
+        access.check();
+        value = await request(upstream, access.session.token);
+      }
     } catch (error) {
       const status = (error as { status?: number } | null)?.status;
       // Connection-level rejection: forget the session even when another check fails first.
       try { access.check(); }
-      finally { if (status === 401 || (probe && status === 403)) this.#reset(true); }
-      throw new Error(status === 429 ? "notion/rate-limited" : status === 401 || status === 403 ? "notion/denied" :
+      finally {
+        if (this.#session === access.session && (status === 401 || (mode === "probe" && status === 403))) this.#reset(true);
+      }
+      throw new Error(status === 429 || status === 529 ? "notion/rate-limited" : status === 401 || status === 403 || status === 404 ? "notion/denied" :
         status === 409 ? "notion/conflict" : "notion/unavailable");
     }
     access.check();
@@ -165,14 +195,15 @@ export class KnowledgeNotion {
   }
 
   async #revision(access: Access, expected?: string) {
-    const value = await this.#call(access, (api, token) => api.revision(token), true);
+    const value = await this.#call(access, (api, token) => api.revision(token), "probe");
     requireNotion(valid(value) && (expected === undefined || value === expected), "conflict");
     return value;
   }
 
-  async #item(access: Access, id: string) {
+  async #item(access: Access, id: string, kind?: "page" | "block", listed?: NotionItem) {
     requireNotion(valid(id));
-    const item = await this.#call(access, (api, token) => api.inspect(token, id));
+    if (listed) requireNotion(--access.remaining >= 0, "truncated");
+    const item = listed ?? await this.#call(access, (api, token) => api.inspect(token, id, kind));
     requireNotion(item?.id === id && item.readable === true);
     requireNotion(item.truncated === false && typeof item.value === "string" && item.value.length <= 65_536, "truncated");
     return { ...item };
@@ -232,18 +263,21 @@ export class KnowledgeNotion {
   }
 
   async #page(access: Access, id: string, write = false) {
+    const rootOnly = this.#options.upstream.createMode === "root-child";
+    if (write && rootOnly) requireNotion(this.#roots.has(id), "select-target");
     const page = await this.#item(access, id);
-    requireNotion(page.kind === "page" && (!write || page.writable === true));
+    requireNotion(page.kind === "page" && (!write || page.writable === true || (rootOnly && page.writable === "on-create")));
+    if (rootOnly) requireNotion(valid(page.version), "conflict");
     const visited = new Set<string>();
     let current = page;
     while (!this.#roots.has(current.id)) {
       requireNotion(current.parentId && !visited.has(current.id) && visited.size < 64);
       visited.add(current.id);
-      current = await this.#item(access, current.parentId);
+      current = await this.#item(access, current.parentId, current.parentKind);
       requireNotion(current.kind === "page" || current.kind === "text");
     }
     requireNotion(current.kind === "page");
-    return { id, title: page.value };
+    return { id, title: page.value, version: page.version, parentId: page.parentId };
   }
 
   async *#children(access: Access, parentId: string) {
@@ -252,8 +286,9 @@ export class KnowledgeNotion {
     for (;;) {
       const batch = await this.#call(access, (api, token) => api.children(token, parentId, cursor));
       requireNotion(batch?.truncated === false && Array.isArray(batch.ids) && batch.ids.length <= 512, "truncated");
-      for (const id of batch.ids) {
-        const item = await this.#item(access, id);
+      if (batch.items) requireNotion(batch.items.length === batch.ids.length, "truncated");
+      for (const [index, id] of batch.ids.entries()) {
+        const item = await this.#item(access, id, "block", batch.items?.[index]);
         requireNotion(item.parentId === parentId);
         yield item;
       }
@@ -265,29 +300,61 @@ export class KnowledgeNotion {
   }
 
   async search(query: string) {
+    return (await this.#titles(query)).items;
+  }
+
+  async browse(cursor?: string) {
+    requireNotion(cursor === undefined || valid(cursor), "truncated");
+    return this.#titles("", { cursor });
+  }
+
+  async *#pages(access: Access) {
+    const seen = new Set(this.#roots);
+    const queue = [...this.#roots];
+    for (const id of this.#roots) {
+      const root = await this.#item(access, id);
+      requireNotion(root.kind === "page");
+      yield root;
+    }
+    // Yield a whole level before requesting descendants. A full browse page can stop here.
+    for (const id of queue) {
+      for await (const child of this.#children(access, id)) {
+        if (seen.has(child.id) || (child.kind !== "page" && child.kind !== "text")) continue;
+        seen.add(child.id);
+        if (child.kind === "page") yield child;
+        if (child.hasChildren !== false) queue.push(child.id);
+      }
+    }
+  }
+
+  async #titles(query: string, browse?: { cursor?: string }) {
     const access = this.#access(this.#options.read);
     requireNotion(typeof query === "string" && query.length <= 512, "truncated");
     const revision = await this.#revision(access);
     const needle = query.toLowerCase();
-    const queue = new Set(this.#roots);
     const results: { id: string; title: string }[] = [];
+    let after = browse?.cursor;
+    let nextCursor: string | undefined;
     let size = 0;
-    for (const id of queue) {
-      const item = await this.#item(access, id);
-      if (this.#roots.has(id)) requireNotion(item.kind === "page");
-      if (item.kind === "page" && item.value.toLowerCase().includes(needle)) {
-        size += id.length + item.value.length;
-        requireNotion(results.length < 100 && size <= 65_536, "truncated");
-        results.push({ id, title: item.value });
+    for await (const { id, value: title } of this.#pages(access)) {
+      if (after !== undefined) {
+        if (id === after) after = undefined;
+        continue;
       }
-      for await (const child of this.#children(access, id)) {
-        if (child.kind === "page" || child.kind === "text") queue.add(child.id);
+      if (!title.toLowerCase().includes(needle)) continue;
+      if (browse && results.length === 20) {
+        nextCursor = results.at(-1)!.id;
+        break;
       }
+      size += id.length + title.length;
+      requireNotion(results.length < 100 && size <= 65_536, "truncated");
+      results.push({ id, title });
     }
+    requireNotion(after === undefined, "conflict");
     for (const result of results) requireNotion((await this.#page(access, result.id)).title === result.title, "conflict");
     await this.#revision(access, revision);
     access.check();
-    return results;
+    return { items: results, ...(nextCursor ? { nextCursor } : {}) };
   }
 
   async readPage(id: string) {
@@ -296,8 +363,7 @@ export class KnowledgeNotion {
     return this.#readPage(access, id, revision);
   }
 
-  async #readPage(access: Access, id: string, revision: string) {
-    const page = await this.#page(access, id);
+  async #blocks(access: Access, id: string) {
     const seen = new Set([id]);
     const blocks: NotionItem[] = [];
     let size = 0;
@@ -311,18 +377,23 @@ export class KnowledgeNotion {
         size += child.value.length + (blocks.length ? 1 : 0);
         requireNotion(size <= 65_536, "truncated");
         blocks.push(child);
-        await visit(child.id, depth + 1);
+        if (child.hasChildren !== false) await visit(child.id, depth + 1);
       }
     };
     await visit(id, 0);
-    for (const block of blocks) {
-      const current = await this.#item(access, block.id);
-      requireNotion(current.kind === "text" && current.parentId === block.parentId && current.value === block.value, "conflict");
-    }
-    requireNotion((await this.#page(access, id)).title === page.title, "conflict");
+    return blocks;
+  }
+
+  async #readPage(access: Access, id: string, revision: string, expectedParent?: string) {
+    const page = await this.#page(access, id);
+    requireNotion(expectedParent === undefined || page.parentId === expectedParent, "conflict");
+    const blocks = await this.#blocks(access, id);
+    // Re-list complete batches to detect insertions, moves and reordering as well as edited text.
+    requireNotion(isDeepStrictEqual(await this.#blocks(access, id), blocks), "conflict");
     await this.#revision(access, revision);
+    requireNotion(isDeepStrictEqual(await this.#page(access, id), page), "conflict");
     access.check();
-    return { ...page, text: blocks.map(block => block.value).join("\n") };
+    return { id, title: page.title, text: blocks.map(block => block.value).join("\n") };
   }
 
   #writeAccess(confirm: boolean) {
@@ -336,14 +407,14 @@ export class KnowledgeNotion {
   async previewTemplate(parentId: string, title: string, text: string) {
     const access = this.#writeAccess(false);
     requireNotion(valid(parentId), "select-target");
-    requireNotion(valid(title) && typeof text === "string" && text.length <= 65_536);
+    requireNotion(valid(title) && typeof text === "string" && text.length <= 65_536 && !/\p{Cs}/u.test(title) && !/\p{Cs}/u.test(text));
     const revision = await this.#revision(access);
-    await this.#page(access, parentId, true);
+    const target = await this.#page(access, parentId, true);
     await this.#revision(access, revision);
     access.check();
     const draft = { parentId, title, text };
     const previewId = randomUUID();
-    this.#preview = { previewId, draft, revision };
+    this.#preview = { previewId, draft, revision, targetVersion: target.version };
     return { previewId, ...draft };
   }
 
@@ -363,18 +434,17 @@ export class KnowledgeNotion {
     requireNotion(preview && preview.previewId === previewId && !this.#slot.writing, "preview");
     this.#slot.writing = true;
     try {
-      await this.#page(access, preview.draft.parentId, true);
       await this.#revision(access, preview.revision);
+      const target = await this.#page(access, preview.draft.parentId, true);
+      requireNotion(target.version === preview.targetVersion, "conflict");
       requireNotion(this.#preview === preview, "preview");
       access.check();
       this.#preview = undefined;
       commit?.();
       try {
-        const created = await this.#call(access, (api, token) => api.create(token, { ...preview.draft }, preview.revision));
+        const created = await this.#call(access, (api, token) => api.create(token, { ...preview.draft }, preview.revision), "create");
         const revision = await this.#revision(access);
-        const item = await this.#item(access, created.id);
-        requireNotion(item.parentId === preview.draft.parentId && item.value === preview.draft.title);
-        const page = await this.#readPage(access, item.id, revision);
+        const page = await this.#readPage(access, created.id, revision, preview.draft.parentId);
         requireNotion(page.title === preview.draft.title && page.text === preview.draft.text);
         access.check();
         return { id: page.id, title: page.title };

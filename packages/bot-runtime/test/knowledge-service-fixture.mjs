@@ -24,7 +24,14 @@ export const IDS = Object.freeze({
 
 export async function serviceFixture(t, { obsidian = true, extra = {}, pkce = false, botIds } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "cetus-kb-service-")));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  // Release every open SQLite handle before removing the fixture directory on Windows.
+  let db;
+  let service;
+  t.after(async () => {
+    await service?.close();
+    if (db?.isOpen) db.close();
+    await rm(root, { recursive: true, force: true, maxRetries: 3 });
+  });
   const dataDir = join(root, "data");
   const dbPath = join(root, "ledger.sqlite");
   const key = randomBytes(32);
@@ -87,7 +94,7 @@ export async function serviceFixture(t, { obsidian = true, extra = {}, pkce = fa
     },
   };
 
-  let db = new DatabaseSync(dbPath);
+  db = new DatabaseSync(dbPath);
   db.exec("PRAGMA journal_mode = WAL;");
   const make = () => new BotKnowledgeService({
     db, key, dataDir, config,
@@ -98,7 +105,7 @@ export async function serviceFixture(t, { obsidian = true, extra = {}, pkce = fa
     log: (event, fields) => logs.push(JSON.stringify([event, fields])),
     ...extra,
   });
-  let service = make();
+  service = make();
 
   /** Mirrors node-spaces: bindings derive live from the grants and the service's connection records. */
   function derive(accountId = IDS.accountId) {
@@ -195,8 +202,6 @@ export async function serviceFixture(t, { obsidian = true, extra = {}, pkce = fa
     db = new DatabaseSync(dbPath);
     service = make();
   }
-  t.after(async () => { await service.close(); db.close(); });
-
   return {
     root, dataDir, dbPath, notion, clock, logs, protectedUrls, commands, gitControl, repos, grants, actor,
     get service() { return service; }, get db() { return db; },

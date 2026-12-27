@@ -1,13 +1,17 @@
 export interface NotionUpstream {
+    readonly createMode?: "root-child";
     /** `verifier` is the RFC 7636 code verifier when the node sent an S256 challenge. */
     exchange(code: string, verifier?: string): Promise<{
         token: string;
         expiresAt: number;
     }>;
+    refresh?(token: string): Promise<string>;
+    /** Connection identity for root-child mode, otherwise a revision covering ancestry, content and grants. */
     revision(token: string): Promise<string>;
-    inspect(token: string, id: string): Promise<NotionItem>;
+    inspect(token: string, id: string, kind?: "page" | "block"): Promise<NotionItem>;
     children(token: string, parentId: string, cursor?: string): Promise<{
         ids: string[];
+        items?: NotionItem[];
         nextCursor: string | null;
         truncated: boolean;
     }>;
@@ -26,9 +30,12 @@ export interface NotionUpstream {
 export interface NotionItem {
     id: string;
     parentId: string | null;
+    parentKind?: "page" | "block";
+    hasChildren?: boolean;
+    version?: string;
     kind: "page" | "text" | "link" | "attachment" | "synced" | "database";
     readable: boolean;
-    writable: boolean;
+    writable: boolean | "on-create";
     truncated: boolean;
     value: string;
 }
@@ -42,6 +49,7 @@ type Preview = {
     previewId: string;
     draft: Template;
     revision: string;
+    targetVersion?: string;
 };
 /**
  * Shared confirmation slot. A node service keeps one per trusted connection revision so that a
@@ -65,6 +73,8 @@ type Options = {
     now?: () => number;
     restore?: NotionRestore;
     previews?: NotionPreviewSlot;
+    /** Synchronously seals the rotated grant against this connection's current revision and old token. */
+    rotateToken?: (previous: string, next: string) => void;
     /** Called once when the upstream rejects the connection itself (401, or 403 on the revision probe). */
     onRevoked?: () => void;
 };
@@ -93,10 +103,17 @@ export declare class KnowledgeNotion {
         id: string;
         title: string;
     }[]>;
+    browse(cursor?: string): Promise<{
+        nextCursor?: string | undefined;
+        items: {
+            id: string;
+            title: string;
+        }[];
+    }>;
     readPage(id: string): Promise<{
-        text: string;
         id: string;
         title: string;
+        text: string;
     }>;
     previewTemplate(parentId: string, title: string, text: string): Promise<{
         parentId: string;

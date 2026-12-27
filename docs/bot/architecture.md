@@ -831,13 +831,16 @@ P6 计划协调使用独立的 `bot/v1/coord-plan` 能力，与知识库权限�
 
 [节点入口](../../packages/bot-runtime/src/knowledge-node.ts)、[个人连接](../../packages/bot-runtime/src/knowledge-personal.ts)由[知识库服务](../../packages/bot-runtime/src/knowledge-service.ts)装配，节点配置 `spaces.knowledge` 启用后经 `bot/knowledge/*`、路由回合的 `bot_knowledge_search|read` 工具和节点 OAuth 路由对外，默认关闭。下文 Phase 2 的旧库策略仅适用于未登记保护的目标。
 
-- **接线。** 可信会话由[空间运行时](../../packages/bot-runtime/src/space-runtime.ts)从签名策略的 knowledge-library 资源与本地连接状态实时构造，App 管理请求用 `manage:<spaceId>` 会话。Obsidian 库只服务配置中 `accountIds`/`botIds` 列出的主体，签名策略应用后挂载副本，副本清单持久化，重启后回收旧修订目录，撤权时有未推送内容的副本保留为 `held`。Notion 授权绑定发起会话的哈希与浏览器 Cookie，回调只加密暂存令牌，由同一会话的 `connection view` 确认落库，可选 PKCE；令牌、state 与 Cookie 只存密文或散列。真实 Notion 上游尚未实现。
+- **接线。** [空间运行时](../../packages/bot-runtime/src/space-runtime.ts)从签名资源和本地连接构造管理会话。新目录支持本人在首个空间建立前登记，但读取或写入需要单独授权。运营方预配的 Obsidian 库仍限 `accountIds` 和 `botIds`。签名策略生效后挂载副本，重启后回收旧修订目录，有未推送内容的副本保留为 `held`。
+- **所有者目录。** [目录](../../packages/bot-runtime/src/knowledge-catalog.ts)按平台、节点、账号和 Bot 加密保存连接信息、库设置和默认空间。预配库禁止 Bot 直接写。每个自建库初始只读。自建 Git 与旧账号连接相互检查目标，不接管旧目录。用户登记的仓库地址在清理清单中加密，仓库本身及本地文件仍需受限目录和备份保护。
+- **保存。** [操作记录](../../packages/bot-runtime/src/knowledge-operations.ts)先消费五分钟内的原预览，再执行一次外部写入。节点重启后未决记录转为未知。Git 由[临时工作目录](../../packages/bot-runtime/src/knowledge-writer.ts)或[指定电脑](../bridge/development.md#知识库主机副本)提交，核对唯一父提交、单文件路径和追加后的字节。推送与检索副本追上该提交分别记账。
+- **自动检查。** 启用后，有同步权限的空间在查询、阅读或打开目录首页时检查检索副本。上次成功同步超过一分钟或副本已标为过期时尝试同步。首次使用请先完成同步，节点没有定时拉取其他电脑的工作目录。
 - [可信会话](../../packages/bot-runtime/src/knowledge-scope.ts)由节点提供原话题实时查询函数。平台、节点、账号、Bot、空间、库、连接、动作及修订必须匹配。策略来源在变更、撤回再授予时须递增修订。凭据和已核验的网络目标由节点注入，不接受模型指定。每节点使用一个注册表，库按绑定分区，复用 Git 索引与限额扫描，不建立共享全文缓存。
 - [限额扫描](../../packages/bot-runtime/src/obsidian-vault-fs.ts)覆盖整个副本。仅在 Git 运行期间，`.git` 内普通文件出现零链接，或 `.git/objects/pack` 直属普通文件出现双链接时，立即复查同一路径。确认已消失或恢复为单链接普通文件才从根重扫一次。持续异常、符号链接及超限仍拒绝，结束后照常检查。见[扫描回归](../../packages/bot-runtime/test/obsidian-vault.test.mjs)。
 - `attach` 先登记旧入口保护，再构造独立副本。登记返回的清理函数交策略监听器持有，撤权时立即调用以中止在途操作并等待释放。清理遇未决内容须保留副本，供本人核对后显式再清理。重启后重新提供可信绑定并成功同步才允许读取。`sync` 仅允许初次克隆和拉取快进。仅能明确归类为离线且授权有效时，允许返回本进程最后验证副本并携带 `stale` 和 `lastSyncedAt`。鉴权失败或未知错误封闭缓存。检索限定笔记目录，正文单次返回上限 24 KiB。
-- 受限回合仅取 `tools()` 返回的读工具，不继承通用 MCP、旧连接或账号级 Skills。个人连接按本人授权根逐页检查，检索只匹配标题。附件、同步块、数据库与外链不展开。模拟上游必须提供覆盖父链、权限和内容的修订与原子条件创建。模板需本人另行确认。没有上游保证时保持关闭。
+- 受限回合仅取 `tools()` 返回的知识读工具，不继承通用 MCP、旧 Vault 或账号级 Skills。[Notion 适配器](../../packages/bot-runtime/src/notion-api.ts)绑定专属授权，会话和浏览器 Cookie 共同确认。原 P6 凭据按空间隔离，新目录的同一 Notion 登记可在明确授权的空间中共用。按选定根逐页核对父链，只搜索标题。附件、同步块、数据库与外链不展开。官方接口无原子条件创建，节点限定在选定根直接新建子页，提交前复核版本，提交后回读。无法核实时记为未知，禁止重试。模板需本人另行确认。见[部署要求](../../deploy/bot-runtime/README.md#notion-知识库授权)。
 
-在仓库根运行 `pnpm --filter @dsh-mobile/bot-runtime build` 后执行 `node --test packages/bot-runtime/test/knowledge-*.test.mjs`。测试使用临时 Git 裸库、合成身份和模拟上游。[主机沉淀夹具](../../packages/bot-runtime/test/knowledge-receipt.test.mjs)只演示精确差异确认与原提交查证。正式接入条件和分工见[知识库设计](../开发设计/Cetus多端智能调度与资源管理/08-知识库与连接器.md)。
+在 POSIX 环境构建协议、Bridge 和 Bot Runtime 后，从仓库根执行 `node --test packages/bot-runtime/test/cet046-*.test.mjs packages/bot-runtime/test/knowledge-*.test.mjs packages/bot-runtime/test/p7-*.test.mjs`。测试使用临时 Git 裸库、合成身份和模拟上游。[配对连接测试](../../packages/bot-runtime/test/cet046-host.test.mjs)使用独立的回环 TLS 端点。
 
 ### P7 空间路由与记忆隔离
 

@@ -79,6 +79,37 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     platformId: z<string, string, "plain">;
     /** Optional MagicDNS name to advertise for the Bot DSH endpoint. */
     botDshTailnetHost: z<string, string, "plain">;
+    knowledgeRepositories: z<({
+        accountId?: string | null | undefined;
+        nodeId?: string | null | undefined;
+        hostId?: string | null | undefined;
+        grantEpoch?: number | null | undefined;
+        botId?: string | null | undefined;
+        spaceId?: string | null | undefined;
+        libraryId?: string | null | undefined;
+        root?: string | null | undefined;
+        remoteUrl?: string | null | undefined;
+        branch?: string | null | undefined;
+        notesSubdir?: string | null | undefined;
+        authorizationEnv?: string | null | undefined;
+        allowWrite?: boolean | null | undefined;
+        allowPull?: boolean | null | undefined;
+    } & import("@deepseek-ai/cosmokit").Dict)[], Schemastery.ObjectT<NoInfer<{
+        accountId: z<string, string, "plain">;
+        nodeId: z<string, string, "plain">;
+        hostId: z<string, string, "plain">;
+        grantEpoch: z<number, number, "plain">;
+        botId: z<string, string, "plain">;
+        spaceId: z<string, string, "plain">;
+        libraryId: z<string, string, "plain">;
+        root: z<string, string, "plain">;
+        remoteUrl: z<string, string, "plain">;
+        branch: z<string, string, "plain">;
+        notesSubdir: z<string, string, "plain">;
+        authorizationEnv: z<string, string, "plain">;
+        allowWrite: z<boolean, boolean, "plain">;
+        allowPull: z<boolean, boolean, "plain">;
+    }>>[], "plain">;
     dispatchConfigEnabled: z<boolean, boolean, "volatile-defined">;
     dispatchConfigMandatory: z<boolean, boolean, "volatile-defined">;
     personalBot: z<({
@@ -213,6 +244,37 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     platformId: z<string, string, "plain">;
     /** Optional MagicDNS name to advertise for the Bot DSH endpoint. */
     botDshTailnetHost: z<string, string, "plain">;
+    knowledgeRepositories: z<({
+        accountId?: string | null | undefined;
+        nodeId?: string | null | undefined;
+        hostId?: string | null | undefined;
+        grantEpoch?: number | null | undefined;
+        botId?: string | null | undefined;
+        spaceId?: string | null | undefined;
+        libraryId?: string | null | undefined;
+        root?: string | null | undefined;
+        remoteUrl?: string | null | undefined;
+        branch?: string | null | undefined;
+        notesSubdir?: string | null | undefined;
+        authorizationEnv?: string | null | undefined;
+        allowWrite?: boolean | null | undefined;
+        allowPull?: boolean | null | undefined;
+    } & import("@deepseek-ai/cosmokit").Dict)[], Schemastery.ObjectT<NoInfer<{
+        accountId: z<string, string, "plain">;
+        nodeId: z<string, string, "plain">;
+        hostId: z<string, string, "plain">;
+        grantEpoch: z<number, number, "plain">;
+        botId: z<string, string, "plain">;
+        spaceId: z<string, string, "plain">;
+        libraryId: z<string, string, "plain">;
+        root: z<string, string, "plain">;
+        remoteUrl: z<string, string, "plain">;
+        branch: z<string, string, "plain">;
+        notesSubdir: z<string, string, "plain">;
+        authorizationEnv: z<string, string, "plain">;
+        allowWrite: z<boolean, boolean, "plain">;
+        allowPull: z<boolean, boolean, "plain">;
+    }>>[], "plain">;
     dispatchConfigEnabled: z<boolean, boolean, "volatile-defined">;
     dispatchConfigMandatory: z<boolean, boolean, "volatile-defined">;
     personalBot: z<({

@@ -50,6 +50,21 @@ test("connectors mount only when bound; CLI and user MCP need write; legacy Obsi
   assert.equal(ctx.managedConnector("github"), false);
 });
 
+test("a generic MCP grant cannot bypass a dedicated knowledge boundary in a primary or temporary route", () => {
+  for (const mode of ['primary', 'temporary']) for (const provider of ['obsidian', 'notion']) {
+    const gate = spaceToolGate(route([
+      { resourceType: 'knowledge-library', resourceId: 'notes', provider, actions: ['read'], revision: 1 },
+      { resourceType: 'connector', resourceId: 'mcp', actions: ['read', 'write'], revision: 1 },
+      { resourceType: 'connector', resourceId: 'mail', actions: ['read'], revision: 1 },
+    ], { mode }));
+    assert.equal(gate.read('mcp'), false);
+    assert.equal(gate.mounts('mcp'), false);
+    assert.equal(gate.allows('mcp:notion'), false);
+    assert.equal(gate.allows('obsidian'), false);
+    assert.equal(gate.read('mail'), true);
+  }
+});
+
 test("DSH tools are limited to the hosts bound to the space", async () => {
   const gate = spaceToolGate(route([{ resourceType: "dsh-host", resourceId: HOST_A, actions: ["dispatch"], revision: 1 }]));
   const seen = [];

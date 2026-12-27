@@ -11,6 +11,9 @@ export declare const BOT_DSH_MAX_RECEIPTS_PER_TURN = 8;
 export declare const BOT_DSH_OBSERVE: "coord/observe-v1";
 export declare const BOT_DSH_OBSERVE_HEADER: "x-cetus-observe";
 export declare const BOT_DSH_TIMELINE_HEADER: "x-cetus-dsh-timeline-read";
+export declare const BOT_DSH_KNOWLEDGE: "knowledge/host-v1";
+export declare const BOT_DSH_KNOWLEDGE_HEADER: "x-cetus-knowledge-host";
+export declare const BOT_DSH_KNOWLEDGE_METHOD: "knowledge/host";
 export declare const BOT_DSH_METHODS: readonly ["workspace/list", "session/list", "session/list/page", "session/search", "session/history", "session/activity", "session/settings/get", "pending/snapshot", "session/create", "session/send", "session/stop", "personal/control", "coord/observe", "session/timeline/summary", "session/timeline/locate"];
 export type BotDshMethod = typeof BOT_DSH_METHODS[number];
 interface HostLabel {
@@ -59,6 +62,10 @@ export interface BotDshOffer {
         capability: typeof BOT_CAP_DSH_TIMELINE_READ;
         scopeDigest: string;
     };
+    readonly knowledge?: {
+        capability: typeof BOT_DSH_KNOWLEDGE;
+        scopeDigest: string;
+    };
     readonly config?: {
         capability: typeof BOT_DSH_CONFIG;
         configLease: PlatformSigned<"bot-dsh-config-lease">;
@@ -82,6 +89,7 @@ export type BotDshBridgeReply = BotDshChallenge | {
     readonly observe?: typeof BOT_DSH_OBSERVE;
     readonly timeline?: typeof BOT_CAP_DSH_TIMELINE_READ;
     readonly config?: typeof BOT_DSH_CONFIG;
+    readonly knowledge?: typeof BOT_DSH_KNOWLEDGE;
 } | {
     readonly t: "platform/bot-rejected";
     readonly schemaVersion: 1;
@@ -115,7 +123,7 @@ export declare const parseBotDshGrantRequest: (v: unknown) => BotDshGrantRequest
 export declare const parseBotDshLeaseRequest: (v: unknown) => BotDshLeaseRequest | null;
 export declare function parseBotDshSignedLease(v: unknown): PlatformSigned<"bot-dsh-lease"> | null;
 export declare const parseBotDshOffer: (v: unknown) => BotDshOffer | null;
-export declare function isBotDshAccepted(v: unknown, observe: boolean, timeline?: boolean, config?: boolean): boolean;
+export declare function isBotDshAccepted(v: unknown, observe: boolean, timeline?: boolean, config?: boolean, knowledge?: boolean): boolean;
 /** One exact request has one current snapshot. No event history or continuation cursor is exposed. */
 export interface DshObserveRequest {
     sessionId: string;

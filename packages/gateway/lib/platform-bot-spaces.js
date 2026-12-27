@@ -41,10 +41,12 @@ export class PlatformBotSpaces {
     store;
     control;
     project;
-    constructor(store, control, project) {
+    supportsKnowledgeHub;
+    constructor(store, control, project, supportsKnowledgeHub = () => false) {
         this.store = store;
         this.control = control;
         this.project = project;
+        this.supportsKnowledgeHub = supportsKnowledgeHub;
     }
     get(sql, ...params) {
         return this.store.db.prepare(sql).get(...params);
@@ -117,6 +119,17 @@ export class PlatformBotSpaces {
                 const policy = this.get('SELECT node_id,status,permissions_json FROM platform_bot_account_policies WHERE account_id=?', accountId);
                 requirePlatform(policy?.node_id === input.nodeId && policy.status === 'enabled', 'permission/denied');
                 const permissions = JSON.parse(policy.permissions_json);
+                // A downgrade must still allow the owner to remove a previously granted action.
+                if (!this.supportsKnowledgeHub(input.nodeId)) {
+                    for (const { resource, key } of requested) {
+                        if (resource.resourceType !== 'knowledge-library' || resource.provider !== 'obsidian')
+                            continue;
+                        const previous = existing.get(key);
+                        const retained = previous?.status === 'granted' && previous.provider === resource.provider
+                            ? JSON.parse(previous.actions_json) : [];
+                        requirePlatform(resource.actions.every(action => action === 'read' || action === 'sync' || retained.includes(action)), 'permission/denied');
+                    }
+                }
                 const needsHosts = requested.some(item => item.resource.resourceType === 'dsh-host');
                 const hosts = needsHosts
                     ? new Set((this.control.botDsh.nodeHosts(accountId, input.nodeId, now) ?? []).map(host => host.hostId)) : new Set();
@@ -211,7 +224,14 @@ export class PlatformBotSpaces {
                 if (effective) {
                     if (row.projected !== 1)
                         this.setProjected(row, 1, row.revision, now);
-                    resources.push(resourceView(row));
+                    const grant = resourceView(row);
+                    if (!scope.knowledgeHub && grant.resourceType === 'knowledge-library' && grant.provider === 'obsidian') {
+                        const actions = grant.actions.filter(action => action === 'read' || action === 'sync');
+                        if (actions.length)
+                            resources.push({ ...grant, actions });
+                    }
+                    else
+                        resources.push(grant);
                 }
                 else if (row.projected === 1) {
                     this.setProjected(row, 0, increment(row.revision), now);

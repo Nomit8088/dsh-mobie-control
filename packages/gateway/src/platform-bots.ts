@@ -540,7 +540,7 @@ export class PlatformBots {
     };
     this.groups = new PlatformBotGroups(store, project);
     this.review = new PlatformBotReview(store);
-    this.spaces = new PlatformBotSpaces(store, control, project);
+    this.spaces = new PlatformBotSpaces(store, control, project, nodeId => this.nodeCatalog(nodeId)?.capabilities.knowledgeHub === true);
     control.botDsh.setNodeProjection(project);
   }
 
@@ -811,13 +811,14 @@ export class PlatformBots {
       const projectedPermissions: BotAccountPermissions = {
         ...basePermissions,
         ...(supportsConnectorGrants && enterpriseConnectors === true ? { enterpriseConnectors: true } : {}),
-        ...(supportsConnectorGrants && intranetConnectors === true ? { intranetConnectors: true } : {}),
+        ...((supportsConnectorGrants || reportedCaps?.knowledgeHub === true) && intranetConnectors === true ? { intranetConnectors: true } : {}),
         ...(dshHosts !== null ? { dshDispatch: true } : {}),
         ...(supportsSharedGroups && effectiveStatus === 'enabled' && multiUserGroups === true ? { multiUserGroups: true } : {}),
       };
       accountPoliciesById.set(row.account_id, { ...parsed, status: effectiveStatus, permissions: projectedPermissions });
       const spaces = supportsSpaces ? this.spaces.projectAccount(node.node_id, row.account_id, {
         active: effectiveStatus === 'enabled', permissions: projectedPermissions,
+        knowledgeHub: reportedCaps?.knowledgeHub === true,
         hostIds: new Set((dshHosts ?? []).map(host => host.hostId)),
       }, now) : null;
       accountPolicies.push({
@@ -1203,7 +1204,8 @@ export class PlatformBots {
       const previousCapabilities = prev ? JSON.parse(prev.capabilities_json) as BotNodeCapabilitiesReport : null;
       const lostDshDispatch = previousCapabilities?.dshDispatch === true && input.capabilities.dshDispatch !== true;
       const lostSharedGroups = previousCapabilities?.multiUserGroups === true && input.capabilities.multiUserGroups !== true;
-      const lostSpaces = previousCapabilities?.spaces === true && input.capabilities.spaces !== true;
+      const lostSpaces = (previousCapabilities?.spaces === true && input.capabilities.spaces !== true)
+        || (previousCapabilities?.knowledgeHub === true && input.capabilities.knowledgeHub !== true);
       const lostReview = previousCapabilities?.localReview === true && (!input.capabilities.localReview
         || (previousCapabilities.computer === true && input.capabilities.computer !== true));
       if (lostDshDispatch) this.control.botDsh.reconcile(now, { nodeId }, true);

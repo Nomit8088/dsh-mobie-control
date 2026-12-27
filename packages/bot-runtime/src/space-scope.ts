@@ -32,6 +32,7 @@ export interface SpacePolicy {
   readonly botId: string;
   /** Bot owner. Every space is currently usable only by the owner in a private chat. */
   readonly ownerAccountId: string;
+  readonly intranet?: boolean;
   readonly revision: number;
   readonly spaces: readonly SpacePolicyEntry[];
   /** P6 knowledge bindings; only those of the routed space reach {@link SpaceRoute.knowledge}. */
@@ -51,6 +52,7 @@ export type SpaceActor = () => {
   readonly private: boolean;
   readonly capability: boolean;
   readonly connectors: boolean;
+  readonly intranet?: boolean;
 } | undefined;
 
 export interface SpaceGrant {
@@ -355,6 +357,7 @@ export class BotSpaceRouter {
         owner: live.accountId === allowed.policy.ownerAccountId,
         capability: live.capability,
         connectors: live.connectors,
+        intranet: live.intranet === true && allowed.policy.intranet === true,
         bindings: allowed.policy.bindings.filter(binding => binding.spaceId === spaceId),
       };
     };

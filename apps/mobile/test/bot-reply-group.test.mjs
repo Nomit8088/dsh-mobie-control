@@ -27,7 +27,8 @@ const compile = source => ts.transpileModule(source, { compilerOptions: {
 const components = ["MarkdownScroll", "CodeBlock", "ReplyTable", "MarkdownBlock", "ChatBubbles", "BotReplyGroup"].map(name =>
   [name, compile(read(`ui/codex/${name}`))]);
 const row = compile(`exports.render = (item) => {
-    ${section("const spaceThreadId =", "const threadSpaceLabel =")}
+    ${section("const spaceThreadId =", "const showKnowledge =")}
+    ${section("const threadSpaceKey =", "const threadSpaceLabel =")}
     ${section("const renderTranscriptItem =", "// Single-slot prioritized edge banner")}
     return renderTranscriptItem({item, index: 0});
   }`);
@@ -222,7 +223,7 @@ function fixture(dev = true, scale = 1, scheme = "light") {
     setSelectionOpen() {}, setApprovalSheetOpen() {},
     active: { context: { accountId: "A", threadId: "T" }, connectionState: "connected", activeThreadId: "T" },
     nodeId: "N", botId: "B", session: { accountId: "A" }, platformAccount: { currentGeneration: () => 1 },
-    botStore: { spaces: { messageRoute: () => null } }, spacesSnapshot: { threadRoutes: {} },
+    botStore: { spaces: { messageRoute: () => null } }, spacesSnapshot: { threadRoutes: {} }, showKnowledge: false,
     avatar: "cat", accessory: "cap", title: "小鲸", bubbleAvatar: "avatar", ChatReveal: "Reveal", BotAvatar: "Avatar",
     messageRunEdges: () => ({ first: true, last: true }), botRunRoles: [], edge: {}, turnFocus: {}, recoveryMessageId: null,
     actionsEnabled: false, threadSuggestion: null, computerRecordByMessageId: new Map(), dshAuthorized: false, dshHosts: new Set(), offlineReadOnly: false, isConnected: true,

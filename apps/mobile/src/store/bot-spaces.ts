@@ -248,6 +248,7 @@ export interface BotSpaceScopeInfo {
   /** Topic every call is issued for. */
   readonly threadId: string;
   readonly knowledge: boolean;
+  readonly knowledgeHub?: boolean;
 }
 
 /** Store-provided seams. `liveToken` is non-null only for a connected, authorized, spaces-capable connection. */
@@ -285,6 +286,7 @@ export class BotSpacesStore<Token> {
   private snapshot: BotSpacesSnapshot = EMPTY_BOT_SPACES;
   private epoch = 0;
   private listing: Promise<BotSpaceResult<readonly BotSpaceItem[]>> | null = null;
+  private choiceRevision = 0;
 
   constructor(host: BotSpacesHost<Token>) {
     this.host = host;
@@ -517,6 +519,7 @@ export class BotSpacesStore<Token> {
    * topic's primary space. Zero RPC.
    */
   choose(spaceId: string | null): BotSpaceResult<BotSpaceSelection | null> {
+    this.choiceRevision++;
     const state = this.snapshot;
     if (!state.supported || !state.threadId) {
       const why = this.unavailable();
@@ -539,6 +542,15 @@ export class BotSpacesStore<Token> {
     };
     this.patch(current => ({ ...current, selection }));
     return { ok: true, value: selection };
+  }
+
+  /** Only the create-thread path may seed the first send. An explicit choice, including clear, always wins. */
+  async chooseDefault(threadId: string, lookup: Promise<string | undefined>): Promise<void> {
+    const revision = this.choiceRevision;
+    const epoch = this.epoch;
+    const [id, spaces] = await Promise.all([lookup, this.list()]);
+    if (id && spaces.ok && epoch === this.epoch && revision === this.choiceRevision && this.snapshot.threadId === threadId
+      && !this.snapshot.selection && this.bindable(threadId)) this.choose(id);
   }
 
   /** `spaceTarget` for a `bot/turn/send` on `threadId`, or `undefined` (always on old nodes). Zero RPC. */

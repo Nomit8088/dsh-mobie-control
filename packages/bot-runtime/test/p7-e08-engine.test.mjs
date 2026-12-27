@@ -432,6 +432,22 @@ test("a topic whose stored messages predate its space binding can be neither bou
   assert.equal(ledger.threads.searchHistory({ botId: IDS.botId, accountId: IDS.accountId, query: MARK.legacyBody, space: { spaceId: IDS.dev } }).length, 0);
 });
 
+test("a bound knowledge topic refuses an empty history read when the durable thread already has messages", async t => {
+  const { f, engine, model, turn } = await setup(t);
+  const topic = f.ledger.threads.createThread(IDS.botId, IDS.accountId, "未归类").threadId;
+  assert.equal((await turn(topic, MARK.legacyBody)).terminal.status, "completed");
+  f.ledger.threads.clearThreadData(IDS.botId, IDS.accountId, topic);
+  assert.equal(engine.hasThreadMessages(IDS.botId, IDS.accountId, topic), true);
+  f.ledger.spaces.bindThread(IDS.botId, IDS.accountId, topic, IDS.dev);
+  // Simulate the history adapter temporarily seeing no messages, without deleting the durable rows.
+  engine.loadChronologicalThreadMessages = async () => [];
+  const calls = model.calls.length;
+  const { terminal } = await turn(topic, "继续");
+  assert.equal(terminal.status, "failed");
+  assert.equal(terminal.error.code, "permission/denied");
+  assert.equal(model.calls.length, calls);
+});
+
 test("R1: schedule tools in a routed turn list and change only schedules of the routed space", { timeout: 30_000 }, async t => {
   const { f, engine, scope, turn } = await setup(t);
   const personal = f.personalThread.threadId;

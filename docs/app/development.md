@@ -1,5 +1,11 @@
 # App 开发、构建与交付
 
+## 知识库与私聊
+
+[知识库页面](../../apps/mobile/src/screens/BotKnowledgeScreen.tsx)按账号、节点、Bot 和空间修订装配。[状态管理](../../apps/mobile/src/store/bot-knowledge.ts)负责能力判断、响应校验、清理过期引用和核对操作回执。[回复操作](../../apps/mobile/src/screens/KnowledgeChat.tsx)只允许明确归属主空间的消息进入预览，正文不会写入回执存储。回到前台重新核对 OAuth 和节点状态。
+
+构建共享协议后，从根目录运行 `node --test apps/mobile/test/cet046-*.test.mjs` 复核界面交互和 WebSocket 状态，再运行 `pnpm typecheck:app`、`pnpm test:app` 与 `pnpm --filter @dsh-mobile/mobile export:android`。实际浏览器回跳、切后台、重连和真机验收范围见[现状表](../shared/feature-matrix.md)。
+
 ## 新版私聊开关
 
 [聊天投影](../../apps/mobile/src/chat/bot-reply-records.ts)按话题、空间、上下文、回合和请求聚合审批，按卡号保留最新修订，分开已知的不同电脑。卡片、流式记录和历史步骤共用一个入口。顶栏定位仍以真实卡号为准。

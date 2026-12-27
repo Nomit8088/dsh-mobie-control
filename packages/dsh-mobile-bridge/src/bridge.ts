@@ -7,7 +7,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { mkdir } from "node:fs/promises";
 import { parsePublicPlatformOrigin, BRIDGE_CAPABILITIES, CAP_ATTACHMENT, CAP_DEVICE, CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE, CAP_PENDING_INTERACTION_KEY, CAP_SESSION_QUEUE, DEFAULT_LIMITS, DEFAULT_SNAPSHOT_MAX_BYTES } from "@dsh-mobile/protocol";
-import { BridgeError, parsePersonalHostRequest, toWireError } from "@dsh-mobile/protocol";
+import { BOT_DSH_KNOWLEDGE_METHOD, BridgeError, parsePersonalHostRequest, toWireError } from "@dsh-mobile/protocol";
+import { KnowledgeHost } from "./knowledge-host.ts";
 import { PersonalHost } from "./personal-host.ts";
 import { DispatchConfigService, DispatchWatchRegistry, personalConfigOwnerKey, type DispatchConfigDeps } from "./dispatch-config.ts";
 import { DispatchObservation, dispatchRpcId } from './dispatch-observation.ts';
@@ -314,6 +315,7 @@ export class Bridge {
   private stopHostSkills?: (() => Promise<void>) & { edits?(): unknown; library?(): unknown; healthReport?(): unknown };
   private skillLibraryResolution?: SkillLibraryConfigResolution;
   private readonly nas: PlatformNasFiles;
+  private readonly knowledgeHost: KnowledgeHost;
   private admin: AdminServer | undefined;
   /** Bearer token guarding every /admin/* route (docs/shared/security.md). */
   private adminToken = "";
@@ -385,6 +387,7 @@ export class Bridge {
     );
     const dshHome = process.env.DSH_HOME ?? join(homedir(), ".dsh");
     this.dataDir = this.config.dataDir ?? join(dshHome, "mobile-bridge");
+    this.knowledgeHost = new KnowledgeHost(this.dataDir, this.config.knowledgeRepositories);
   }
 
   get hostDescriptor(): HostDescriptor {
@@ -899,6 +902,7 @@ export class Bridge {
       allowObserve: !this.config.personalBot && !this.taskModeActive && !!this.optionalService<TaskAgentRegistryLike>('agents')?.get
         && !!this.optionalService<TaskSessionStoreLike>('sessions')?.flush,
       allowConfig: dispatchConfigEnabled,
+      allowKnowledge: dispatchConfigEnabled && this.knowledgeHost.enabled,
       allowDispatchWatch: dispatchConfigEnabled,
       configRoute: expectedConfigRoute,
       admission: platformPlane.admission,
@@ -1681,11 +1685,23 @@ export class Bridge {
   private async handleBotDshRequest(scope: BotDshRequestScope, frame: ReqFrame): Promise<ResFrame> {
     if (this.taskModeActive || scope.taskLease) throw new BridgeError("permission/denied");
     scope.authorize();
-    const sessions = this.requireSessions();
     const mandatory = Boolean(this.config.dispatchConfigMandatory || scope.configMandatory);
     if (mandatory && (!this.config.dispatchConfigEnabled || !scope.configScope || !scope.configLease)) {
       throw new BridgeError("permission/denied");
     }
+    if (frame.method === BOT_DSH_KNOWLEDGE_METHOD || scope.knowledgeScope) {
+      if (frame.method !== BOT_DSH_KNOWLEDGE_METHOD || !this.config.dispatchConfigEnabled || !scope.knowledgeScope
+        || !scope.configScope || !scope.configLease) throw new BridgeError("capability/unavailable");
+      const lease = scope.configLease.payload;
+      if (lease.route !== (this.config.personalBot ? "personal" : "ordinary") || (this.config.personalBot
+        && !this.personalAuthorized(JSON.stringify([scope.accountId, scope.nodeId, scope.hostId, scope.grantEpoch]), lease.botId))) {
+        throw new BridgeError("permission/denied");
+      }
+      const reply = await this.knowledgeHost.handle(scope, frame.args);
+      scope.authorize();
+      return makeResOk(frame.id, reply);
+    }
+    const sessions = this.requireSessions();
     // CET-055 `dispatch/config-v1` exact route-separated dispatch before legacy method table.
     if (isBotDshConfigMethod(frame.method)) {
       if (this.config.dispatchConfigEnabled !== true || !scope.configScope || !scope.configLease) {

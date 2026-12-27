@@ -95,6 +95,7 @@ export declare class Bridge {
     private stopHostSkills?;
     private skillLibraryResolution?;
     private readonly nas;
+    private readonly knowledgeHost;
     private admin;
     /** Bearer token guarding every /admin/* route (docs/shared/security.md). */
     private adminToken;

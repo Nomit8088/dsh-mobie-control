@@ -1,5 +1,7 @@
 # Android App / Cetus
 
+个人 Bot 的[知识库](../../docs/app/usage.md#知识库)可独立接入 Obsidian 和 Notion。接入、授权、查阅及确认保存的界面回归见[开发指南](../../docs/app/development.md#知识库与私聊)。
+
 工作台快速切换、锁屏恢复、Bot 重连和 Tailscale 路径测量见[连接恢复与路径诊断](../../docs/app/usage.md#连接恢复与路径诊断)。更新 Android 原生模块前需重新构建配套的 Tailnet AAR。[开发说明](../../docs/app/development.md#会话切换和路径探测)
 
 「设置 → Bot 私聊」可管理默认开启的[新版私聊](../../docs/app/usage.md#新版私聊)、回复快捷操作和派发前配置，修改后重启 App 生效。[验证与回退](../../docs/app/development.md#新版私聊开关)按界面、节点与通知三项分别核对。

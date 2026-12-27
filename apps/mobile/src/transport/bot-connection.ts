@@ -75,6 +75,9 @@ import {
   BOT_CAP_MANAGED_SKILLS,
   BOT_CAP_MANAGED_SKILLS_DISPATCH,
   BOT_CAP_KNOWLEDGE,
+  BOT_CAP_KNOWLEDGE_HUB,
+  isBotKnowledgeHubRpcMethod,
+  parseBotKnowledgeRpcArgs,
   BOT_CAP_SPACES,
   BOT_CAP_THREADS,
   BOT_CAP_THREAD_SUGGEST,
@@ -186,6 +189,7 @@ const botClientCaps = () => [
   BOT_CAP_MANAGED_SKILLS_DISPATCH,
   BOT_CAP_SPACES,
   BOT_CAP_KNOWLEDGE,
+  BOT_CAP_KNOWLEDGE_HUB,
 ] as const;
 
 /** Build defaults for capability inventory. Offers use the preferences loaded during bootstrap. */
@@ -343,6 +347,11 @@ export function supportsBotSpaces(context: BotContextV1 | null | undefined): boo
 /** P6 knowledge libraries (`bot/knowledge/*`): requires spaces plus the `knowledge: true` marker and cap. */
 export function supportsBotKnowledge(context: BotContextV1 | null | undefined): boolean {
   return supportsBotSpaces(context) && context?.knowledge === true && context.negotiatedCaps.includes(BOT_CAP_KNOWLEDGE);
+}
+
+export function supportsBotKnowledgeHub(context: BotContextV1 | null | undefined): boolean {
+  return supportsBotKnowledge(context) && context?.knowledgeHub === true && context.negotiatedCaps.includes(BOT_CAP_KNOWLEDGE_HUB)
+    && !context.threadId?.startsWith("group:");
 }
 
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 20_000;
@@ -761,6 +770,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
         }
         acceptsGroupPushes = (options.groups === true || Boolean(shared)) && ctx.groups?.enabled === true && ctx.negotiatedCaps.includes(BOT_CAP_GROUPS);
         acceptsCoordChanges = !shared && ctx.coordView === true && ctx.negotiatedCaps.includes(BOT_CAP_COORD_VIEW);
+        const acceptsKnowledgeHub = !shared && offer.caps.includes(BOT_CAP_KNOWLEDGE_HUB) && supportsBotKnowledgeHub(ctx);
         acceptsPrivateRecords = !shared && offer.caps.includes(BOT_CAP_PRIVATE_RECORDS) && supportsBotPrivateRecords(ctx);
         acceptsPrivateApproval = acceptsPrivateRecords && offer.caps.includes(BOT_CAP_PRIVATE_APPROVAL) && supportsBotPrivateApproval(ctx);
         const acceptsAutoReview = acceptsPrivateApproval && offer.caps.includes(BOT_CAP_AUTO_REVIEW) && supportsBotAutoReview(ctx);
@@ -849,6 +859,10 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
             if (!supportsBotRouteOptions(ctx)) return Promise.reject(new BotError("capability/unavailable"));
             if (!parseBotRouteRpcArgs(method, args)) return Promise.reject(new BotError("protocol/args-invalid"));
           }
+          if (isBotKnowledgeHubRpcMethod(method)) {
+            if (!acceptsKnowledgeHub) return Promise.reject(new BotError("capability/unavailable"));
+            if (!parseBotKnowledgeRpcArgs(method, args)) return Promise.reject(new BotError("protocol/args-invalid"));
+          }
           if (shared && (!SHARED_GROUP_RPCS.has(method) || !("groupId" in args) || args.groupId !== shared.groupId
             || (method === "bot/group/update" && ("title" in args || "botIds" in args)))) {
             return Promise.reject(new BotError("permission/denied"));
@@ -856,7 +870,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
           const id = `r_${++reqCounter}`;
           const reqFrame: BotReqFrame<M> = { t: "req", id, method, args: dispatchConfigRequest?.args ?? privateRequest?.args ?? settingsPatch ?? args } as BotReqFrame<M>;
           const encoded = encodeBotFrame(reqFrame);
-          if (privateRequest && utf8(encoded).length > maxFrameBytes) return Promise.reject(new BotError("transport/frame-too-large"));
+          if ((privateRequest || isBotKnowledgeHubRpcMethod(method)) && utf8(encoded).length > maxFrameBytes) return Promise.reject(new BotError("transport/frame-too-large"));
           return new Promise((resRpc, rejRpc) => {
             const timeoutMs = rpcOptions?.timeoutMs ?? defaultRpcTimeoutMs;
             const onRpcAbort = () => {

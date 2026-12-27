@@ -61,4 +61,5 @@ export * from "./bot-coord.ts";
 export * from "./bot-dsh-timeline.ts";
 export * from "./bot-spaces.ts";
 export * from "./bot-knowledge.ts";
+export * from "./knowledge-host.ts";
 export * from "./task-wire.ts";

@@ -1,10 +1,11 @@
-import { utf8 } from "@dsh-mobile/protocol";
+import { isBotSpaceId, utf8 } from "@dsh-mobile/protocol";
 import type { KeyValueStore } from "../contracts/storage.ts";
 
 // Independent AtomicFile in PlatformSecureStore. Cache eviction must never lose a lookup key.
 export const PRIVATE_REQUESTS_KEY = "dsh-mobile.bot.requests.v1";
 // Older builds reject the whole turn/decision journal if they encounter a new namespace.
 export const ACTION_REQUESTS_KEY = "dsh-mobile.bot.action-requests.v1";
+export const KNOWLEDGE_REQUESTS_KEY = "dsh-mobile.bot.knowledge-requests.v1";
 // CET-055 dispatch-config operations live in their own AtomicFile key so older builds stay unaffected.
 export const DISPATCH_REQUESTS_KEY = "dsh-mobile.bot.dispatch-requests.v1";
 export type DispatchRequestNamespace = "origin" | "prepare" | "revise" | "confirm" | "dismiss";
@@ -42,17 +43,26 @@ type Coordinates = { threadId: string; spaceId?: string; contextId?: string; cre
   | { namespace: "turn"; continued?: true }
   | { namespace: "decide"; confirmId: string }
   | { namespace: "action" }
+  | { namespace: "knowledge"; spaceId: string; spaceRevision: number; libraryId: string }
 );
 export type PrivateRequest = RequestOwner & Coordinates;
+export type KnowledgeRequest = Extract<PrivateRequest, { namespace: "knowledge" }>;
+
+function requestKey(row: PrivateRequest) {
+  return row.namespace === "knowledge" ? KNOWLEDGE_REQUESTS_KEY : row.namespace === "action" ? ACTION_REQUESTS_KEY : PRIVATE_REQUESTS_KEY;
+}
 
 function valid(row: PrivateRequest): boolean {
   return !!row && /^[a-f0-9]{64}$/.test(row.scope) && /^[a-f0-9]{64}$/.test(row.login)
     && [row.createdAt, row.grant, row.registrationEpoch].every(n => Number.isSafeInteger(n) && n > 0)
-    && (row.namespace === "turn" || row.namespace === "action" || (row.namespace === "decide" && typeof row.confirmId === "string" && !!row.confirmId))
+    && (row.namespace === "turn" || row.namespace === "action" || (row.namespace === "decide" && typeof row.confirmId === "string" && !!row.confirmId)
+      || (row.namespace === "knowledge" && isBotSpaceId(row.libraryId) && isBotSpaceId(row.spaceId) && isBotSpaceId(row.requestId)
+        && row.contextId === undefined && Number.isSafeInteger(row.spaceRevision) && row.spaceRevision > 0))
     && [row.nodeId, row.botId, row.registrationId, row.threadId, row.requestId].every(id => typeof id === "string" && id.length > 0 && id.length <= 512)
     && [row.spaceId,row.contextId].every(id => id === undefined || (typeof id === "string" && !!id && id.length <= 512))
     && Object.keys(row).every(key => ["scope", "login", "nodeId", "botId", "registrationId", "registrationEpoch", "grant", "threadId",
-      "namespace", "createdAt", "requestId", "spaceId", "contextId", ...(row.namespace === "decide" ? ["confirmId"] : row.namespace === "turn" && row.continued === true ? ["continued"] : [])].includes(key));
+      "namespace", "createdAt", "requestId", "spaceId", "contextId", ...(row.namespace === "knowledge" ? ["libraryId", "spaceRevision"]
+        : row.namespace === "decide" ? ["confirmId"] : row.namespace === "turn" && row.continued === true ? ["continued"] : [])].includes(key));
 }
 
 export class PrivateRequests {
@@ -71,7 +81,7 @@ export class PrivateRequests {
     const raw = await this.storage.get(key);
     if (raw === null) return [];
     const rows = JSON.parse(raw);
-    if (!Array.isArray(rows) || !rows.every(row => valid(row) && (row.namespace === "action") === (key === ACTION_REQUESTS_KEY))) throw new Error("待核实记录损坏");
+    if (!Array.isArray(rows) || !rows.every(row => valid(row) && requestKey(row) === key)) throw new Error("待核实记录损坏");
     return rows;
   }
 
@@ -81,6 +91,11 @@ export class PrivateRequests {
 
   actions(scope: string): Promise<PrivateRequest[]> {
     return this.serial(async () => (await this.rows(ACTION_REQUESTS_KEY)).filter(row => row.scope === scope));
+  }
+
+  knowledge(scope: string, threadId: string): Promise<KnowledgeRequest | undefined> {
+    return this.serial(async () => (await this.rows(KNOWLEDGE_REQUESTS_KEY)).find((row): row is KnowledgeRequest =>
+      row.namespace === "knowledge" && row.scope === scope && row.threadId === threadId));
   }
 
   // Queue at the clear acknowledgement, before a fresh source can reserve a new action.
@@ -106,11 +121,14 @@ export class PrivateRequests {
     const row = { ...owner, ...request };
     return this.serial(async () => {
       if (!valid(row)) return false;
-      const key = row.namespace === "action" ? ACTION_REQUESTS_KEY : PRIVATE_REQUESTS_KEY;
-      const rows = await this.rows(key);
+      const key = requestKey(row);
+      // New grants cannot recover receipts scoped to a retired policy revision.
+      const rows = (await this.rows(key)).filter(old => !(old.namespace === "knowledge" && row.namespace === "knowledge"
+        && old.scope === row.scope && old.threadId === row.threadId && (old.spaceId !== row.spaceId || old.spaceRevision !== row.spaceRevision)));
       // One live turn per Bot. Decisions on different cards are independent.
       if (rows.some(old => old.scope === row.scope && old.namespace === row.namespace &&
         (old.requestId === row.requestId || (old.namespace === "turn" && !old.continued) ||
+          (old.namespace === "knowledge" && old.threadId === row.threadId) ||
           (old.namespace === "decide" && row.namespace === "decide" && old.confirmId === row.confirmId)))) return false;
       const raw = JSON.stringify([...rows, row]);
       if (utf8(raw).length > 64 * 1024) return false;
@@ -131,7 +149,7 @@ export class PrivateRequests {
 
   retire(matches: (row: PrivateRequest) => boolean): Promise<void> {
     return this.serial(async () => {
-      for (const key of [PRIVATE_REQUESTS_KEY, ACTION_REQUESTS_KEY]) {
+      for (const key of [PRIVATE_REQUESTS_KEY, ACTION_REQUESTS_KEY, KNOWLEDGE_REQUESTS_KEY]) {
         const rows = await this.rows(key);
         const keep = rows.filter(row => !matches(row));
         if (keep.length === rows.length) continue;
@@ -146,6 +164,7 @@ export class PrivateRequests {
       await Promise.all([
         this.storage.delete(PRIVATE_REQUESTS_KEY),
         this.storage.delete(ACTION_REQUESTS_KEY),
+        this.storage.delete(KNOWLEDGE_REQUESTS_KEY),
         this.storage.delete(DISPATCH_REQUESTS_KEY),
       ]);
     });

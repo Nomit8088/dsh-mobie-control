@@ -389,7 +389,7 @@ import {
 import { BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH, BOT_COORD_RPC_METHODS, isBotCoordChanged,
   isBotCoordMethod, parseBotCoordRpcArgs, type BotCoordChanged, type BotCoordRpcArgsMap } from "./bot-coord.ts";
 import { BOT_CAP_SPACES, BOT_SPACE_RPC_METHODS, isBotSpaceId, isBotSpaceRpcMethod, isBotTurnSpaceRoute, parseBotSpaceRpcArgs, type BotSpaceRpcArgsMap, type BotTurnSpaceRoute } from "./bot-spaces.ts";
-import { BOT_CAP_KNOWLEDGE, BOT_KNOWLEDGE_RPC_METHODS, isBotKnowledgeRpcMethod, parseBotKnowledgeRpcArgs, type BotKnowledgeRpcArgsMap } from "./bot-knowledge.ts";
+import { BOT_CAP_KNOWLEDGE, BOT_CAP_KNOWLEDGE_HUB, BOT_KNOWLEDGE_RPC_METHODS, isBotKnowledgeRpcMethod, parseBotKnowledgeRpcArgs, type BotKnowledgeRpcArgsMap } from "./bot-knowledge.ts";
 import { BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_FILES, BOT_CAP_TASK_FILE_REFS, BOT_CAP_TASK_QUEUE, BOT_CAP_TASKS_EXECUTE, BOT_CAP_TASK_ANCHORS, BOT_CAP_TASK_COMMAND_READ, TASK_RPC_METHODS, isTaskRpcMethod, checkTaskArgs, type TaskRpcArgsMap } from "./bot-tasks.ts";
 
 export interface BotRpcArgsMap extends BotGroupRpcArgsMap, TaskRpcArgsMap, BotRouteRpcArgsMap, BotCoordRpcArgsMap, BotSpaceRpcArgsMap, BotKnowledgeRpcArgsMap, Omit<BotPrivateRpcArgsMap, "bot/private/lookup">, BotDispatchConfigRpcArgsMap {
@@ -989,7 +989,7 @@ const checkBotContextV1: Check = v => {
     obsidianConnection,
     pendingDispatch, coordView, coordTopics, coordPlan, taskPush,
     dshDispatch, routeOptions, personal, tasks, tasksView, taskInteractions, taskFiles, taskFileRefs, taskQueue, tasksExecute, taskAnchors, taskCommandRead,
-    spaces, knowledge,
+    spaces, knowledge, knowledgeHub,
     computer,
     chatFeatures,
     turnStatus,
@@ -1041,6 +1041,8 @@ const checkBotContextV1: Check = v => {
     || context.botId === BOT_SHARED_GROUP_ANCHOR || !context.negotiatedCaps.includes(BOT_CAP_ROUTE_OPTIONS))) return false;
   if (Object.hasOwn(v, "spaces") && (spaces !== true || !context.negotiatedCaps.includes(BOT_CAP_SPACES))) return false;
   if (Object.hasOwn(v, "knowledge") && (knowledge !== true || spaces !== true || !context.negotiatedCaps.includes(BOT_CAP_KNOWLEDGE))) return false;
+  if (Object.hasOwn(v, "knowledgeHub") && (knowledgeHub !== true || knowledge !== true || !context.negotiatedCaps.includes(BOT_CAP_KNOWLEDGE_HUB)
+    || context.botId === BOT_SHARED_GROUP_ANCHOR || context.threadId.startsWith("group:") || isBotCoordTopicId(context.threadId))) return false;
   if (Object.hasOwn(v, "computer") && (!context.negotiatedCaps.includes(BOT_CAP_COMPUTER) || !isBotComputerContext(computer))) return false;
   if (Object.hasOwn(v, "turnStatus") && (turnStatus !== true || !context.negotiatedCaps.includes(BOT_CAP_TURN_STATUS))) return false;
   if (Object.hasOwn(v, "recentHistory") && (recentHistory !== true || !context.negotiatedCaps.includes(BOT_CAP_RECENT_HISTORY))) return false;

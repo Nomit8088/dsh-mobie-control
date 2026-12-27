@@ -45,6 +45,7 @@ const mocks = {
       addEventListener: (_, fn) => globalThis.connectionTest.listen(fn) };
     export const Keyboard = { dismiss: () => {} };`,
   "AppStoreProvider.tsx": "export const useAppStore = selector => selector(globalThis.connectionTest.store);",
+  "BotSpacesScreen.tsx": "export const BotSpacesScreen = ({initialTab,botName,onClose}) => ({ type:'Knowledge',props:{label:initialTab,children:botName,onPress:onClose} });",
   "KeyboardViewport.tsx": "export const KeyboardViewport = 'KeyboardViewport';",
   "useScreenInsets.ts": "export const useScreenInsets = () => ({ top: 0, bottom: 0, left: 0, right: 0 }); export const screenEdges = () => ({});",
   "ToastHost.tsx": "export const ToastHost = 'ToastHost';",
@@ -352,6 +353,72 @@ function fixture() {
     dispose: () => { closed = true; repaint(); delete globalThis.connectionTest; },
   };
 }
+
+test("knowledge management requires an explicit, connected Bot with negotiated hub support", async () => {
+  const f = fixture();
+  try {
+    let hub = true;
+    f.botStore.knowledge = { subscribe: () => () => {}, getSnapshot: () => ({ hub }) };
+    f.setActiveBot(research);
+    await f.flush();
+    assert.equal(f.lookup("知识库"), undefined);
+    assert.ok(f.get("Obsidian"));
+    assert.ok(f.get("Notion"));
+    f.openSettings(research);
+    await f.flush();
+    await f.press("连接应用");
+    assert.equal(f.lookup("Obsidian"), undefined);
+    assert.equal(f.lookup("共享 Vault 与 Skills"), undefined);
+    assert.equal(f.lookup("Notion"), undefined);
+    assert.equal(f.lookup("Notion MCP"), undefined);
+    await f.press("知识库");
+    assert.match(f.text(), /研究 Bot/);
+    await f.press("knowledge");
+    await f.press("高级 MCP");
+    assert.equal(f.lookup("知识库"), undefined);
+    assert.match(f.text(), /单独授权给账号，不受知识库根页限制/);
+    await f.press("Notion MCP");
+    assert.ok(f.get("连接 Notion"));
+    await f.back();
+    hub = false;
+    await f.flush();
+    assert.equal(f.lookup("知识库"), undefined);
+    assert.ok(f.lookup("Obsidian"));
+    assert.ok(f.get("Notion"));
+    hub = true;
+    f.setActiveBot(support);
+    await f.flush();
+    assert.equal(f.lookup("知识库"), undefined);
+  } finally { f.dispose(); }
+});
+
+test("knowledge-capable Bot settings retain only existing shared Vault and Skills management", async () => {
+  const f = fixture();
+  try {
+    f.botStore.knowledge = { subscribe: () => () => {}, getSnapshot: () => ({ hub: true }) };
+    f.setActiveBot(research, fullContext({ negotiatedCaps: [BOT_CAP_OBSIDIAN_CONNECTION], obsidianConnection: true }));
+    let connection = { remoteUrl: "https://git.example.com/shared.git", branch: "main", skillsSubdir: "skills",
+      writePolicy: "always_ask", state: "connected", revision: 3, botEnabled: true };
+    f.setAppHandler((kind, input) => {
+      assert.equal(kind, "obsidian");
+      if (input.action === "disconnect") connection = null;
+      return { action: input.action, connection };
+    });
+    f.openSettings(research);
+    await f.flush();
+    await f.press("连接应用");
+    assert.ok(f.get("知识库"));
+    assert.equal(f.lookup("Obsidian"), undefined);
+    await f.press("共享 Vault 与 Skills");
+    assert.match(f.text(), /Skills 目录.*skills/);
+    await f.press("断开连接");
+    await f.confirm();
+    assert.equal(f.lookup("Git 仓库地址（HTTPS）"), undefined);
+    await f.back();
+    assert.equal(f.lookup("共享 Vault 与 Skills"), undefined);
+    assert.ok(f.get("知识库"));
+  } finally { f.dispose(); }
+});
 
 test("managed skill switches are scoped to the explicitly selected Bot, never a borrowed channel", async () => {
   const f = fixture();

@@ -1,6 +1,6 @@
 export type TurnIntent = "chat" | "hosts" | "workspaces" | "sessions" | "progress" | "dispatch" | "continue" | "create" | "stop" | "environment" | "connector" | "external" | "ambiguous" | "clarify" | "deferred";
-export declare function connectorOf(text: string): "obsidian" | "cteam" | "gitlab" | "github" | "feishu" | "wecom" | "google" | "mail" | undefined;
-export declare function connectorDomains(text: string): ("obsidian" | "cteam" | "gitlab" | "github" | "feishu" | "wecom" | "google" | "mail")[];
+export declare function connectorOf(text: string): "obsidian" | "cteam" | "gitlab" | "google" | "mail" | "github" | "feishu" | "wecom" | undefined;
+export declare function connectorDomains(text: string): ("obsidian" | "cteam" | "gitlab" | "google" | "mail" | "github" | "feishu" | "wecom")[];
 /** Quoted examples, pasted records and code are data, never independent instructions. */
 export declare function instructionOf(text: string): string;
 export declare const readRequest: RegExp;

@@ -28,6 +28,7 @@ export interface SpacePolicy {
     readonly botId: string;
     /** Bot owner. Every space is currently usable only by the owner in a private chat. */
     readonly ownerAccountId: string;
+    readonly intranet?: boolean;
     readonly revision: number;
     readonly spaces: readonly SpacePolicyEntry[];
     /** P6 knowledge bindings; only those of the routed space reach {@link SpaceRoute.knowledge}. */
@@ -45,6 +46,7 @@ export type SpaceActor = () => {
     readonly private: boolean;
     readonly capability: boolean;
     readonly connectors: boolean;
+    readonly intranet?: boolean;
 } | undefined;
 export interface SpaceGrant {
     /** Stable key for derived caches. Contains space, context and every authorizing revision. */

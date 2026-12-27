@@ -61,4 +61,5 @@ export * from "./bot-coord.js";
 export * from "./bot-dsh-timeline.js";
 export * from "./bot-spaces.js";
 export * from "./bot-knowledge.js";
+export * from "./knowledge-host.js";
 export * from "./task-wire.js";

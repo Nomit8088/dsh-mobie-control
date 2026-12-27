@@ -12,9 +12,9 @@ export declare function personalKnowledge(current: KnowledgeSession, libraryId: 
             title: string;
         }[]>;
         knowledge_read: (id: string) => Promise<{
-            text: string;
             id: string;
             title: string;
+            text: string;
         }>;
     };
 };

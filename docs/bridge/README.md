@@ -4,6 +4,7 @@
 
 - [模块说明](../../packages/dsh-mobile-bridge/README.md)
 - [构建、安装、配置与排障](development.md)
+- [为个人 Bot 登记知识库主机副本](development.md#知识库主机副本)
 - [模块变更记录](../../packages/dsh-mobile-bridge/CHANGELOG.md)
 - [共享协议](../shared/protocol.md)、[安全模型](../shared/security.md)、[宿主实现事实](../shared/implementation-facts.md)、[功能现状与环境依赖](../shared/feature-matrix.md)
 
@@ -17,5 +18,6 @@
 | [sessions.ts](../../packages/dsh-mobile-bridge/src/sessions.ts) / [workspaces.ts](../../packages/dsh-mobile-bridge/src/workspaces.ts) | 会话、工作区、订阅、分组与帧预算管理，业务经 `ctx.sessionController` 适配 |
 | [owner-client.ts](../../packages/dsh-mobile-bridge/src/owner-client.ts) / [pending.ts](../../packages/dsh-mobile-bridge/src/pending.ts) | 内部 owner 事件、审批和提问结算 |
 | [attachments.ts](../../packages/dsh-mobile-bridge/src/attachments.ts) / [files.ts](../../packages/dsh-mobile-bridge/src/files.ts) | 附件提交和交付物读取 |
+| [knowledge-host.ts](../../packages/dsh-mobile-bridge/src/knowledge-host.ts) / [knowledge-git.ts](../../packages/dsh-mobile-bridge/src/knowledge-git.ts) | 受控 Git 副本的范围核验、快进、单笔确认和结果查证 |
 | [device-tools.ts](../../packages/dsh-mobile-bridge/src/device-tools.ts) / [device-control.ts](../../packages/dsh-mobile-bridge/src/device-control.ts) | 手机能力登记及设备控制通道 |
 | [client/index.js](../../packages/dsh-mobile-bridge/client/index.js) | DSH 插件配置入口 |

@@ -133,9 +133,13 @@ P6 计划扩展 `bot/v1/coord-plan` 默认关闭。升级顺序为共享协议�
 
 ## 知识库与空间隔离
 
+新增[多库管理和私聊保存](protocol.md#多库管理和私聊保存)沿用已有协议版本。先升级 Gateway，再启用新 Bot 节点与 App。新节点可在创建首个空间前协商目录操作，其他资源仍需签名策略。无 `knowledgeHub` 时沿用原来的空间与知识库入口，Gateway 只下发旧版 Obsidian 读和同步权限。新建登记不会改写已有账号库、Skills 或旧版按空间保存的 Notion 授权。电脑协作另需支持知识库的 Bridge 和本地白名单。旧 Bridge 不可通过普通派发代写。
+
+节点在 `knowledge.sqlite` 追加 `knowledge_catalog`、`knowledge_receipts` 和 `knowledge_events`。回退前先停止新写入、核对未决回执、备份节点数据及加密密钥，关闭新入口并保留各库目录。降级不要让旧程序处理新登记的库、加密清理清单或待确认记录。预配 Obsidian 库沿用下述运营方名单与隔离规则。
+
 P7 [空间路由](../bot/architecture.md#p7-空间路由与记忆隔离)与 P6 知识库是可选能力 `bot/v1/spaces`、`bot/v1/knowledge`，节点 `spaces.enabled`、`spaces.knowledge.enabled` 默认关闭。只有节点上报 `spaces: true` 时 Gateway 才在签名策略中加入 `spaces` 段，旧节点按原样精确校验不会收到新键；节点不再上报时 Gateway 不签带该键的旧快照。旧 App 不提供能力时保持普通聊天，看不到已绑定话题、其计划和回合回放，也不能改写它们；新 App 遇旧节点隐藏全部空间入口。已协商会话的主话题与未绑定话题只剩通用能力，这是启用空间后的有意行为变化。Gateway 新增 `platform_bot_space_*` 三张附加表，schema 版本不变；节点新增 `dataDir/knowledge.sqlite`（`knowledge_oauth_flows` 等）。节点本地新增 `space_thread_scopes`、`space_contexts`、`space_memories`、`space_global_memories`、`space_global_evidence`、`space_memory_batches`、`space_memory_batch_items`、`space_transfers`、`space_labels`，并给 `thread_history_index` 增加 `space_id`、`context_id`，给 `thread_summaries` 增加 `space_id`，均为可空的增量列。旧行保持为空，即未归类。无空间参数的旧历史检索与摘要只读空列行，降级到不识别空间的节点时不会读出空间历史；未启用 `spaces` 的新节点拒绝已绑定话题的回合、恢复和定时运行；空间记忆在独立表中，旧节点不读取。旧话题自身的 Mastra 历史仍按原权限供所有者查看。回退时关闭 `spaces` 选项并保留上述表，不把空间数据回写旧表；切回不识别空间的旧程序前须隔离含空间数据的库。存量分类前用 `ledger.backupTo` 备份。
 
-[P6 知识库](../bot/architecture.md#p6-隔离知识库服务)的线上入口随上述能力协商，旧端缺少可信绑定时无权访问新库。Obsidian 库须配置 `accountIds`，名单外账号写同一库 ID 不会触发克隆或旧连接保护。未登记保护的旧连接在 `disconnect` 与撤权时仍删除副本，含未推送提交，迁移前须先登记保护。节点本地新增 `knowledge_git_protection` 和 `knowledge_git_legacy`，保护标记按规范化 URL 散列，覆盖所有分支、大小写和常用 `.git` 后缀差异。接入前须核对服务端别名和仅大小写不同的仓库。登记保护后须保留目标标记、加密的旧来源与策略元数据及隔离副本。原令牌不随元数据归档。旧目录整体隔离为 `obsidian-quarantine-<旧修订>`，包含旧 Skill 源文件和可能存在的未决工作区、暂存及备份。旧派生 Skill 从账号目录撤下，尚未自动导入独立技能空间。存在保护记录时，无法判定原目标的残留副本也隔离待核实。回退时停用新入口，保留上述数据并关闭不识别保护的旧节点 Obsidian 能力，禁止沿用旧写策略、恢复旧令牌或自动补推。其他未登记目标沿用现有协议。
+[P6 知识库](../bot/architecture.md#p6-隔离知识库服务)的线上入口随上述能力协商，旧端缺少可信绑定时无权访问新库。运营方预配的 Obsidian 库须配置 `accountIds`，名单外账号写同一库 ID 不会触发克隆或旧连接保护。未登记保护的旧连接在 `disconnect` 与撤权时仍删除副本，含未推送提交，迁移前须先登记保护。节点本地新增 `knowledge_git_protection` 和 `knowledge_git_legacy`，保护标记按规范化 URL 散列，覆盖所有分支、大小写和常用 `.git` 后缀差异。接入前须核对服务端别名和仅大小写不同的仓库。登记保护后须保留目标标记、加密的旧来源与策略元数据及隔离副本。原令牌不随元数据归档。旧目录整体隔离为 `obsidian-quarantine-<旧修订>`，包含旧 Skill 源文件和可能存在的未决工作区、暂存及备份。旧派生 Skill 从账号目录撤下，尚未自动导入独立技能空间。存在保护记录时，无法判定原目标的残留副本也隔离待核实。回退时停用新入口，保留上述数据并关闭不识别保护的旧节点 Obsidian 能力，禁止沿用旧写策略、恢复旧令牌或自动补推。其他未登记目标沿用现有协议。
 
 ## 弱网恢复与回退
 

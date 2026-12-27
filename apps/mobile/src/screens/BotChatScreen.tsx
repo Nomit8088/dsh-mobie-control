@@ -208,6 +208,8 @@ import { BotSkillsScreen } from "./BotSkillsScreen.tsx";
 import { ConnectorPage } from "./connector-ui.tsx";
 import { PersonalBotSettings, SettingsGroup, SettingsRow } from "./PersonalBotSettings.tsx";
 import { BotSpacesScreen } from "./BotSpacesScreen.tsx";
+import { KnowledgeChatBar, KnowledgeReply, KnowledgeSaveSheet, type ChatNote, type KnowledgeReview } from "./KnowledgeChat.tsx";
+import { EMPTY_BOT_KNOWLEDGE } from "../store/bot-knowledge.ts";
 import { BotSpaceComposerChip, BotSpacePickerSheet, BotSpaceTransferCard, BotSpaceTransferSheet } from "../ui/codex/BotSpaceChatParts.tsx";
 import { SPACES_LEGACY_MEMORY_TEXT, threadSpaceSubtitle } from "../ui/codex/bot-space-view.ts";
 import { EMPTY_BOT_SPACES } from "../store/bot-spaces.ts";
@@ -227,6 +229,7 @@ export interface BotChatScreenProps {
 const noSubscription = () => () => {};
 const noSnapshot = (): BotStoreSnapshot | null => null;
 const noSpacesSnapshot = () => EMPTY_BOT_SPACES;
+const noKnowledgeSnapshot = () => EMPTY_BOT_KNOWLEDGE;
 const noBusinessSnapshot = (): PlatformBusinessState | null => null;
 const defaultOverlaySnapshot = (): PlatformOverlayState => "ready";
 const INLINE_THUMBNAIL_POLL_MS = 2_500;
@@ -432,9 +435,19 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
   const [skillsOpen, setSkillsOpen] = useState(false);
   // P7 spaces (only rendered when the connection negotiated `bot/v1/spaces`).
   const [spacesScreenOpen, setSpacesScreenOpen] = useState(false);
+  const [knowledgeEntry, setKnowledgeEntry] = useState<ChatNote | null>();
+  const [review, setReview] = useState<KnowledgeReview>();
+  const creatingCitation = useRef(false);
+  const openKnowledge = useCallback((note?: ChatNote) => {
+    Keyboard.dismiss();
+    setQuickOpen(false);
+    setKnowledgeEntry(note ?? null);
+    setSpacesScreenOpen(true);
+  }, []);
   const [spacePickerOpen, setSpacePickerOpen] = useState(false);
   const [transferSheetOpen, setTransferSheetOpen] = useState(false);
   const spacesSnapshot = useSyncExternalStore(botStore?.spaces.subscribe ?? noSubscription, botStore?.spaces.getSnapshot ?? noSpacesSnapshot);
+  const knowledge = useSyncExternalStore(botStore?.knowledge.subscribe ?? noSubscription, botStore?.knowledge.getSnapshot ?? noKnowledgeSnapshot);
   const draftOwner = JSON.stringify([session?.platformOrigin, session?.accountId, platformAccount?.currentGeneration(), nodeId, botId]);
   const privateDrafts = usePrivateDrafts(PRIVATE_CHAT_V2 ? botStore : undefined, draftOwner);
   const getDispatchSnapshot = useCallback(
@@ -963,6 +976,21 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
   const spaceThreadId = active?.activeThreadId ?? active?.context?.threadId ?? null;
   const accountGeneration = platformAccount?.currentGeneration();
   const threadRoute = spaceThreadId ? spacesSnapshot.threadRoutes[spaceThreadId] : undefined;
+  const showKnowledge = supportsSpaces && knowledge.hub && !revoked && !offlineReadOnly && knowledge.threadId === spaceThreadId;
+  const knowledgeSpace = showKnowledge ? botStore?.knowledgeSpace() : undefined;
+  const knowledgeRevision = spacesSnapshot.items.find(item => item.spaceId === knowledgeSpace)?.revision;
+  const historySource = showKnowledge && active?.historyLoaded && !threadRoute && !spacesSnapshot.selection
+    ? active.messages.find(item => item.role === "user" && item.messageId.startsWith("user:"))?.messageId : undefined;
+  useEffect(() => {
+    // Restore a primary route on re-entry. Without an explicit target this never binds or moves a topic.
+    if (historySource && spacesSnapshot.loaded) void botStore?.spaces.resolve(historySource);
+  }, [historySource, botStore, spacesSnapshot.loaded, knowledge.connKey, spaceThreadId]);
+  useEffect(() => {
+    if (!botStore || !knowledgeSpace || knowledgeRevision === undefined) return;
+    if (!botStore.knowledge.getSnapshot().catalog) void botStore.knowledge.catalog();
+    if (!botStore.knowledge.libraries(knowledgeSpace)?.loaded) void botStore.knowledge.list(knowledgeSpace);
+  }, [botStore, knowledgeSpace, knowledgeRevision, knowledge.connKey, spaceThreadId, !!knowledge.catalog]);
+  useLayoutEffect(() => { setReview(undefined); setKnowledgeEntry(undefined); }, [knowledge.connKey, spaceThreadId]);
   const threadSpaceKey = JSON.stringify([threadRoute?.spaceId, threadRoute?.contextId]);
   // 同话题重连也按上下文对象失效，不把授权对象交给计划。
   const replyScope = useMemo(() => PRIVATE_CHAT_V2 ? {
@@ -1070,12 +1098,14 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
     Keyboard.dismiss();
     dismissThreadSuggestion(target.messageId);
     try {
+      const source = botStore.knowledgeSpace();
       const created = await botStore.createThread(target.title);
       // Prefill only an empty composer so a draft in progress is never replaced; the user sends it.
       const next = botStore.getSnapshot().active;
       if (!mounted.current || next?.activeThreadId !== created.threadId || next.context !== active?.context) return;
       const scope = draftKey(next?.activeThreadId ?? next?.context?.threadId ?? null);
-      const prefilled = Boolean(target.triggerText) && (PRIVATE_CHAT_V2
+      const sameSpace = source === botStore.knowledgeSpace() && !target.triggerText.includes("【知识库引用】");
+      const prefilled = sameSpace && Boolean(target.triggerText) && (PRIVATE_CHAT_V2
         ? privateDrafts.fillEmpty(botStore.privateDraftScope(), target.triggerText) : !drafts.get(scope)?.trim());
       if (prefilled && !PRIVATE_CHAT_V2) updateDraft(target.triggerText, scope);
       showToast(`已切换到新话题「${target.title}」${prefilled ? "，原问题已填入输入框" : ""}`, "success");
@@ -1231,6 +1261,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
     } else reading.scrollToLatest(true);
   };
   const locatedMessages = useMemo(() => new Map(transcriptMessages.map(message => [message.messageId, message] as const)), [transcriptMessages]);
+  const reviewMessage = review && showKnowledge ? locatedMessages.get(review.messageId) : undefined;
   // Anchor each dispatched task below the Bot's reply for that turn (matching Cetus-Chat-V2.html),
   // using both live/server turnId bindings and authenticated `privateOperations` links.
   const taskAnchors = useMemo(() => {
@@ -1725,7 +1756,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
     threadId: spaceThreadId, rows: transcriptRows, reading, foreground: appForeground, allowLookup,
     blocked: taskCenterOpen || detailsOpen || quickOpen || !!menuMessage || threadsOpen || attachmentSheetOpen || approvalSheetOpen || selectionOpen
       || previewState.visible || taskFilePreview.visible || deliverablesSheetOpen || memoryScreen.visible || !!chatConnector
-      || skillsOpen || spacesScreenOpen || spacePickerOpen || transferSheetOpen || computerModalOpen || schedulesOpen
+      || skillsOpen || spacesScreenOpen || spacePickerOpen || transferSheetOpen || !!reviewMessage || computerModalOpen || schedulesOpen
       || (!!modelPickerContext && modelPickerContext === active?.context) || !!queueContext || (!!coordCenter && (coordTopics || !!topicAccessNotice)),
     unavailable: () => showToast(allowLookup ? "未能定位原审批，请在审批记录中核对" : "当前话题中未找到这项审批", "warn") });
   const stopId = stream?.turnId ?? (isAwaitingReply && active?.inFlightRequest?.threadId === spaceThreadId
@@ -1742,7 +1773,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
     active?.computer, active?.computerStateMode, computerRecordByMessageId, liveThumb, overlayState, openComputerModal,
     dshHosts, dshSpace, onOpenDshReceipt, active?.undoneMemoryEventIds, supportsMemory, threadSuggestion, request, guide,
     appForeground, recoveryMessageId, active?.privateOperations, reading.capture, handleThreadSuggestion, platformOverlay,
-    isConnected, offlineReadOnly, revoked, canShowComputerEntry, privateDispatchSnap, taskAnchors,
+    isConnected, offlineReadOnly, revoked, canShowComputerEntry, privateDispatchSnap, taskAnchors, showKnowledge, knowledge, latestId,
   ]);
   if (!botStore) {
     return (
@@ -1852,6 +1883,29 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
     }
   };
   const dispatchNote = "只带入当前话题正文，引用和附件留在草稿中。确认前不创建会话或入队";
+  const newTopicCitation = showKnowledge && supportsThreads && !composerDisabled && !privateBusy && !draft.trim()
+    && !attachmentDrafts.length && !knowledge.reference ? async (note: ChatNote & { title: string }) => {
+      const idle = (thread: string | null) => {
+        const current = botStore.getSnapshot().active;
+        const hub = botStore.knowledge.getSnapshot();
+        return mounted.current && current?.context === active?.context && hub.connKey === knowledge.connKey && hub.threadId === thread
+          && !current?.streaming && !current?.inFlightRequest && !hub.reference && !sendingDraft.current
+          && !privateDrafts.hasContent() && !draftRef.current.composer.text && !attachmentUpload.current && !attachmentPickerOpen.current;
+      };
+      if (creatingCitation.current || !idle(spaceThreadId)) return;
+      creatingCitation.current = true;
+      try {
+        const { threadId } = await botStore.createThread(undefined, undefined, note.spaceId);
+        if (!idle(threadId)) return;
+        const loaded = await botStore.knowledge.list(note.spaceId);
+        if (!idle(threadId)) return;
+        const result = loaded.ok ? botStore.knowledge.cite(note.spaceId, note.libraryId, note.ref, note.title) : loaded;
+        if (!result.ok) showToast(result.message, "warn");
+        else { setSpacesScreenOpen(false); setKnowledgeEntry(undefined); }
+      } catch {
+        if (idle(spaceThreadId)) showToast("创建话题失败，请检查连接。", "warn");
+      } finally { creatingCitation.current = false; }
+    } : undefined;
   const quickMenu = (
     <CodexSheet visible={quickOpen} bottomInset={insets.bottom} onClose={() => setQuickOpen(false)}>
       <View accessible accessibilityLabel={`${title}，${statusLabel}`} style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md, padding: metrics.space.xl }}>
@@ -1862,6 +1916,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
         </View>
       </View>
       {canOpenMemory ? <SheetRow icon={<ThinkIcon size={19} color={colors.textSecondary} />} title="管理记忆" onPress={() => openSettings(true)} /> : null}
+      {showKnowledge && <SheetRow icon={<FolderIcon size={19} color={colors.textSecondary} />} title="知识库" onPress={() => openKnowledge()} />}
       {PRIVATE_CHAT_V2 && canConnect && !revoked && <>
         {supportsThreads && <SheetRow title="切换话题" icon={<ChatBubbleIcon size={19} color={colors.textSecondary} />} note={threadCapsule.label}
           onPress={() => { setQuickOpen(false); openThreadsSheet(); }} />}
@@ -2224,6 +2279,8 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
         {turnFocus.key === item.key && <CardFocus pulse={turnFocus.pulse} />}
         <View style={{ gap: metrics.space.xs, paddingLeft: !grouped && msg.role === "assistant" ? BUBBLE_INDENT : 0 }}>
         {msg.messageId === recoveryMessageId ? recoveryNotice : null}
+        {showKnowledge && msg.role === "assistant" && <KnowledgeReply key={msg.messageId} store={botStore} knowledge={knowledge}
+          message={msg} latest={latestId === msg.messageId} open={openKnowledge} onSave={setReview} />}
         {(() => {
           const computerRecord = computerRecordByMessageId.get(msg.messageId);
           if (!computerRecord || item.groupedSteps || active?.computer?.botEnabled === false) return null;
@@ -2903,6 +2960,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
             <PendingDispatchCard controller={botStore.privateDispatch} state={privateDispatchSnap.sheet} />
           </View>
         ) : null}
+        {showKnowledge && <KnowledgeChatBar store={botStore} knowledge={knowledge} open={openKnowledge} notify={showToast} />}
         {PRIVATE_CHAT_V2 ? <PrivateComposer drafts={privateDrafts} store={botStore} title={title}
           canEdit={isConnected && !offlineReadOnly && !revoked && !noAssignedModels}
           canSend={!hasUnknownTurn && !isSending && !isAwaitingReply && !isStreaming}
@@ -3757,12 +3815,19 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
         <>
           <BotSpacesScreen
             visible={spacesScreenOpen && !revoked}
+            initialTab={knowledgeEntry !== undefined ? "knowledge" : "spaces"}
+            initialNote={knowledgeEntry ?? undefined}
+            initialSpaceId={knowledgeEntry !== undefined ? knowledgeSpace : undefined}
+            onNewTopicCitation={newTopicCitation}
             store={botStore}
             botName={title}
             canMutate={isConnected && !offlineReadOnly && !revoked}
-            onClose={() => setSpacesScreenOpen(false)}
+            onClose={() => { setSpacesScreenOpen(false); setKnowledgeEntry(undefined); }}
             onToast={showToast}
           />
+          {review && reviewMessage && botStore.knowledgeMessageRoute(reviewMessage) && <KnowledgeSaveSheet
+            key={review.messageId} store={botStore} knowledge={knowledge} message={reviewMessage} review={review}
+            bottomInset={insets.bottom} onClose={() => setReview(undefined)} />}
           <BotSpacePickerSheet
             visible={spacePickerOpen}
             store={botStore}

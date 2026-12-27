@@ -230,6 +230,7 @@ import {
   connectBotSession,
   supportsBotAutoReview,
   supportsBotKnowledge,
+  supportsBotKnowledgeHub,
   supportsBotModelOptions,
   supportsBotRouteOptions,
   supportsBotPrivateApproval, supportsBotPrivateRecords, supportsBotReplyActions,
@@ -281,7 +282,7 @@ import { newer, privateTopic, readPrivateRecords } from "./private-records.ts";
 import { PrivateDispatchController, type PrivateDispatchOptions } from "./private-dispatch.ts";
 import { supportsBotDispatchConfig } from "../transport/bot-connection.ts";
 import { requestedConnector, type ConnectorRequest } from "./bot-connector-guide.ts";
-import { BotKnowledgeStore } from "./bot-knowledge.ts";
+import { BotKnowledgeStore, withKnowledgeReference } from "./bot-knowledge.ts";
 import { BotSpacePolicyStore } from "./bot-space-policy.ts";
 import { botPrefKey, getBotHomePrefsStore } from "./bot-home-prefs.ts";
 import { botDshApprovalTarget, isBotDshWriteTool, isBotRouteApproval, scopedDshTasks } from "./bot-dsh-view.ts";
@@ -1217,6 +1218,8 @@ export class BotStore {
     this.skillResources = new SkillResourcesStore({ account: options.account, crypto: options.crypto, now: options.now });
     this.spaces = this.createSpacesStore();
     this.spaces.subscribe(() => {
+      const reference = this.knowledge?.getSnapshot().reference;
+      if (reference && !this.knowledge.referenceValid(reference)) this.knowledge.clearReference();
       if (supportsBotReplyActions(this.snapshot?.active?.context)) this.syncReplyScope();
       if (this.snapshot?.active?.context?.coordTopics && !this.supportsCoordTopics()) this.clearCoordTopics();
     });
@@ -1514,6 +1517,7 @@ export class BotStore {
         owner?.platformOrigin ?? null, owner?.loginSessionId ?? null, this.connectionSerials.get(token.conn) ?? 0]),
       threadId: this.connection === token.conn ? this.currentThreadId(token.conn) : token.threadId,
       knowledge: supportsBotKnowledge(ctx),
+      knowledgeHub: supportsBotKnowledgeHub(ctx) && !isBotCoordTopicId(token.threadId),
     };
   }
 
@@ -1538,7 +1542,12 @@ export class BotStore {
         return threadId.startsWith("main:") || threadId === active?.context?.threadId
           || active?.threads.some(thread => thread.threadId === threadId && thread.isMain) === true;
       },
-      onItems: (items, previous) => this.reconcileCachedThreadSpaces(items, previous),
+      onItems: (items, previous) => {
+        if (previous.some(old => !items.some(item => item.spaceId === old.spaceId && item.revision === old.revision))) {
+          this.knowledge.wipe();
+        }
+        this.reconcileCachedThreadSpaces(items, previous);
+      },
       threadEmpty: threadId => {
         const active = this.snapshot.active;
         if (!active) return false;
@@ -1592,13 +1601,40 @@ export class BotStore {
     this.options.cache.retireThreads(active.nodeId, active.botId, [...threadIds]);
   }
 
+  knowledgeSpace(): string | undefined {
+    const { threadId, threadRoutes, selection } = this.spaces.getSnapshot();
+    if (!threadId || !this.knowledge.getSnapshot().hub) return undefined;
+    return selection ? (selection.mode === "bind" ? selection.spaceId : undefined) : threadRoutes[threadId]?.spaceId;
+  }
+
+  knowledgeMessageRoute(message: BotChatMessage) {
+    const { threadId, threadRoutes, turnRoutes, selection } = this.spaces.getSnapshot();
+    if (!threadId || selection || message.truncated || message.turnError || message.dispatchReceipt || !message.text.trim()) return;
+    const turnId = replyTurnId(message);
+    const route = turnId ? turnRoutes[turnId] : this.spaces.messageRoute(message.messageId);
+    const primary = threadRoutes[threadId];
+    if (primary && route?.threadId === threadId && route.mode === "primary" && route.spaceId === primary.spaceId
+      && route.contextId === primary.contextId) return route;
+  }
+
   private createKnowledgeStore(): BotKnowledgeStore<BotSpaceToken> {
     return new BotKnowledgeStore<BotSpaceToken>({
       liveToken: () => this.spaceToken(true),
       isLive: token => this.isLiveSpaceToken(token, true),
       scope: token => this.spaceScope(token),
-      request: (token, method, args) => token.conn.rpc(method, args as never),
+      // A confirmed Git write may wait for a host push, its receipt and a fresh index in sequence.
+      request: (token, method, args) => token.conn.rpc(method, args as never,
+        method === "bot/knowledge/confirm" || method === "bot/knowledge/pull" || method === "bot/knowledge/preview"
+          ? { timeoutMs: 90_000 } : undefined),
       spaceRevision: spaceId => this.spaces.getSnapshot().items.find(item => item.spaceId === spaceId)?.revision,
+      chatSpace: () => this.knowledgeSpace(),
+      owner: () => this.requestOwner(),
+      requests: this.options.cache.requests,
+      messageSpace: messageId => {
+        const message = this.snapshot.active?.messages.find(item => item.messageId === messageId);
+        return message && this.knowledgeMessageRoute(message)?.spaceId;
+      },
+      now: () => this.now(),
       onScopeDenied: () => this.spaces.markScopeDenied(),
     });
   }
@@ -3893,7 +3929,12 @@ export class BotStore {
     const trimmed = text.trim();
     const preserveText = (PRIVATE_CHAT_V2 && supportsBotPrivateRecords(conn.context))
       || (conn.context.tasks && conn.context.negotiatedCaps.includes(BOT_CAP_TASKS));
-    const original = preserveText ? text : trimmed;
+    const reference = this.knowledge.getSnapshot().reference;
+    if (reference && !this.knowledge.referenceValid(reference)) {
+      return { ok: false, code: "permission/denied", message: "引用的笔记已不可用，请移除引用或重新选择。" };
+    }
+    const body = preserveText ? text : trimmed;
+    const original = reference ? withKnowledgeReference(body, reference) : body;
     const attachments = options.attachments?.map(item => ({ ...item })) ?? [];
     if (!trimmed && attachments.length === 0) {
       return { ok: false, code: "protocol/args-invalid", message: "请输入内容或添加附件" };
@@ -3917,6 +3958,7 @@ export class BotStore {
     const spaceTarget = supportsBotSpaces(conn.context) ? this.spaces.sendTarget(targetThreadId) : undefined;
     const modelOverride = options.modelOverride;
     const current = () => this.privateEpoch === epoch && this.isCurrentAuthorizedConnection(conn)
+      && (reference ? this.knowledge.referenceValid(reference) : !this.knowledge.getSnapshot().reference)
       && draftScope === this.privateDraftScope() && active.selectedModel === this.snapshot.active?.selectedModel
       && active.selectedReasoningEffort === this.snapshot.active?.selectedReasoningEffort;
     if (!owner || !draftScope || (PRIVATE_CHAT_V2 && !this.foreground) || (options.expectedScope !== undefined && draftScope !== options.expectedScope)
@@ -3973,6 +4015,7 @@ export class BotStore {
 
       if (this.connection !== conn) return unknownSendResult();
       const status = res?.status ?? "started";
+      if (epoch === this.privateEpoch && reference) this.knowledge.sent(reference, requestId);
       if (status !== "unknown" && epoch === this.privateEpoch) this.spaces.onSendAccepted(targetThreadId, spaceTarget);
       if (status === "unknown") {
         this.updateActive(a => a.inFlightRequest?.requestId !== requestId ? a : {
@@ -4000,6 +4043,7 @@ export class BotStore {
         if (spaceTarget !== undefined && botErr.code === "permission/denied") this.spaces.markScopeDenied();
       }
       const isUnknown = !(error instanceof BotError) || botErr.code === "turn/result-unknown" || botErr.code.startsWith("transport/");
+      if (isUnknown && epoch === this.privateEpoch && reference) this.knowledge.sent(reference, requestId);
       if (!isUnknown) this.clearPendingTurn(requestId);
       this.updateActive(a => a.inFlightRequest?.requestId !== requestId ? a : {
         ...a,
@@ -7393,6 +7437,7 @@ export class BotStore {
   }
   closeCoordCenter() { this.coordCenter.close(); }
   tryCoordQuery(text: string): boolean {
+    if (this.knowledge.getSnapshot().reference) return false;
     const query = parseCoordQuestion(text);
     if (!query || !this.coordTopicScope()) return false;
     if (!this.snapshot.active?.dshAccess) {
@@ -7677,7 +7722,7 @@ export class BotStore {
     }
   }
 
-  async createThread(title?: string, signal?: AbortSignal): Promise<BotThreadSummary> {
+  async createThread(title?: string, signal?: AbortSignal, initialSpaceId?: string): Promise<BotThreadSummary> {
     const conn = this.connection;
     const epoch = this.privateEpoch;
     if (!conn || !this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn)) {
@@ -7728,6 +7773,11 @@ export class BotStore {
       });
       const updated = this.snapshot.active;
       if (updated) this.persistActiveThreads(updated.threads, created.threadId);
+      if (this.knowledge.getSnapshot().hub && !created.isMain && created.messageCount === 0) {
+        const lookup = initialSpaceId ? Promise.resolve(initialSpaceId)
+          : this.knowledge.catalog().then(result => result.ok ? result.value.defaultSpaceId : undefined);
+        await this.spaces.chooseDefault(created.threadId, lookup);
+      }
       if (this.deniedTopicHosts && this.deniedTopicHosts === currentActive?.dshAccess?.hosts) {
         await this.retryTopicAccess(conn, created.threadId, signal);
       }
@@ -7820,6 +7870,7 @@ export class BotStore {
       const isTargetCurrentlyActive = (this.snapshot.active?.activeThreadId ?? conn.context.threadId) === targetId;
       if (isTargetCurrentlyActive) {
         // Revoke the old binding before updateActive rebinds this same thread and socket.
+        if (this.knowledge.getSnapshot().hub) this.knowledge.wipe();
         this.dropPrivateRecords();
         this.sentAttachmentThumbnails.clear();
         this.coord.clear();

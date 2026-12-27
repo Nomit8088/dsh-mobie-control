@@ -11,7 +11,7 @@ import { createServer as createHttpServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { WebSocket, WebSocketServer } from "ws";
-import { BOT_CAP_AUTO_REVIEW, BOT_CAP_COMPUTER, BOT_CAP_MODEL_OPTIONS, BOT_CAP_MANAGED_SKILLS, BOT_CAP_MANAGED_SKILLS_DISPATCH, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_REASONING, BOT_CAP_SCHEDULES, BOT_CAP_THREAD_SUGGEST, BOT_CLI_CONNECTORS, BOT_DEFAULT_LIMITS, BOT_GROUP_PUSH_MAX_ACCOUNTS, BOT_CAP_GROUPS, BOT_SHARED_GROUP_ANCHOR, isAccountId, isBotGroupRpcMethod, isBotKnowledgeRpcMethod, isBotPrivateMethod, isBotSpaceRpcMethod, makeBotGroupPushEventId, makeBotPushEventId, isBotPersonalAvatar, BOT_GOOGLE_CALLBACK_PATH, BOT_GOOGLE_SERVICES, BOT_MAIL_PROVIDERS, BOT_MCP_CLIENT_METADATA_PATH, BOT_MCP_OAUTH_CALLBACK_PATH, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, botMainThreadId, botValueCanonicalJson, checkBotPersonalLegacyInstructions, encodeBotFrame, parseBotClientFrame, toBotWireError, } from "@dsh-mobile/protocol";
+import { BOT_CAP_AUTO_REVIEW, BOT_CAP_COMPUTER, BOT_CAP_MODEL_OPTIONS, BOT_CAP_MANAGED_SKILLS, BOT_CAP_MANAGED_SKILLS_DISPATCH, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_REASONING, BOT_CAP_SCHEDULES, BOT_CAP_THREAD_SUGGEST, BOT_CLI_CONNECTORS, BOT_DEFAULT_LIMITS, BOT_GROUP_PUSH_MAX_ACCOUNTS, BOT_CAP_GROUPS, BOT_SHARED_GROUP_ANCHOR, isAccountId, isBotGroupRpcMethod, isBotKnowledgeRpcMethod, isBotKnowledgeHubRpcMethod, isBotPrivateMethod, isBotSpaceRpcMethod, makeBotGroupPushEventId, makeBotPushEventId, isBotPersonalAvatar, BOT_GOOGLE_CALLBACK_PATH, BOT_GOOGLE_SERVICES, BOT_MAIL_PROVIDERS, BOT_MCP_CLIENT_METADATA_PATH, BOT_MCP_OAUTH_CALLBACK_PATH, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, botMainThreadId, botValueCanonicalJson, checkBotPersonalLegacyInstructions, encodeBotFrame, parseBotClientFrame, toBotWireError, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex, } from "./admission.js";
 import { appConnectorAccessForSession } from "./app-connector-access.js";
 import { isDshWriteTool } from "./capabilities/dsh-dispatch.js";
@@ -1554,12 +1554,28 @@ export class BotWssServer {
             throw scopeDenied();
         try {
             if (knowledge) {
-                if (typeof args.spaceId !== "string")
+                const hub = spaces.hubNegotiated(session);
+                if (isBotKnowledgeHubRpcMethod(method) && !hub)
+                    throw new BotError("capability/unavailable");
+                const bootstrap = method === "bot/knowledge/catalog" || method === "bot/knowledge/register" || method === "bot/knowledge/forget" || method === "bot/knowledge/default";
+                if (!bootstrap && typeof args.spaceId !== "string")
                     throw scopeDenied();
-                const manage = spaces.manageSession(actor, args.spaceId);
+                const conversation = method === "bot/knowledge/preview" || method === "bot/knowledge/confirm" || method === "bot/knowledge/receipt";
+                const current = hub ? spaces.hubSession(session, actor, args.spaceId, conversation) : spaces.manageSession(actor, args.spaceId);
+                const manage = () => conn.closed ? undefined : current();
                 if (!manage())
                     throw scopeDenied();
-                const value = await spaces.knowledge.handle(method, manage, args);
+                const dsh = this.#options.dshDispatch;
+                const value = await spaces.knowledge.handle(method, manage, args, hub && dsh && session.context.dshDispatch === true ? {
+                    list: () => {
+                        const grant = dsh.turnGrant(session);
+                        if (!grant)
+                            return [];
+                        return dsh.authorizedHosts(session).map(h => ({ hostId: h.hostId, label: h.displayAlias || h.displayName || h.hostId,
+                            revision: `${grant.revision}:${h.grantEpoch}` }));
+                    },
+                    call: (hostId, request, signal, check) => dsh.knowledgeHost(session, hostId, request, signal, check),
+                } : undefined);
                 if (conn.closed || !manage())
                     throw scopeDenied();
                 return value;

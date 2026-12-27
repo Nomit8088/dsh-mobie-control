@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   BOT_DSH_CONFIG,
+  BOT_DSH_KNOWLEDGE,
   BOT_DSH_CONFIG_ORDINARY_METHODS,
   BOT_DSH_CONFIG_PERSONAL_METHODS,
   botDshConfigScopeDigest,
@@ -117,6 +118,19 @@ test('C04: BotDshHandshake verifies full paired offer, rejects bare lease under 
   const hello = hsOk.hello({ t: 'platform/bot-hello', schemaVersion: 1, botNodeProof: nodeProof });
   assert.ok('configLease' in hello && hello.configLease);
   assert.ok(hsOk.configScope);
+
+  // A paired capability alone cannot opt this host into a knowledge RPC, or vice versa.
+  const knowledge = { capability: BOT_DSH_KNOWLEDGE, scopeDigest: 'd'.repeat(64) };
+  const handshake = () => new BotDshHandshake(admission, makeSigner(hostKey), false, false, false, 'ordinary');
+  assert.equal(handshake().offer({ ...offer, knowledge }, false, true, false).code, 'protocol/bad-frame');
+  assert.equal(handshake().offer({ ...bareOffer, knowledge }, false, true, true).code, 'protocol/bad-frame');
+  assert.equal(handshake().offer({ ...offer, knowledge: { ...knowledge, path: '/tmp' } }, false, true, true).code, 'protocol/bad-frame');
+  const hsScoped = handshake();
+  const scoped = hsScoped.offer({ ...offer, knowledge }, false, true, true);
+  assert.equal(scoped.t, 'platform/bot-challenge');
+  const unbound = sign(null, botDshProofSigningBytes('bot-node-proof', offerDigest, scoped.nonce), nodeKey.privateKey);
+  assert.equal(hsScoped.hello({ t: 'platform/bot-hello', schemaVersion: 1, botNodeProof: unbound.toString('base64url') }).code, 'auth/invalid');
+  assert.equal(hsScoped.knowledgeScope, undefined);
 
   // Proof computed only over bare offer fails verification!
   const hsBadProof = new BotDshHandshake(admission, makeSigner(hostKey), false, false, false, 'ordinary');
@@ -290,9 +304,8 @@ function createBridgeHarness(dir, { route = 'ordinary', failPrompt = false, inte
 
 test('C05: read-only catalog isolates cold sessions, partial failures, duplicate provider names, effort modes, and A-B-A drift', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'cetus-bcfg-c05-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const h = createBridgeHarness(dir);
-  t.after(() => h.service.close());
+  t.after(() => { h.service.close(); rmSync(dir, { recursive: true, force: true }); });
 
   // Cold session does not wake resolveAgent
   const cold = await h.service.catalog(h.scope, {
@@ -337,9 +350,8 @@ test('C05: read-only catalog isolates cold sessions, partial failures, duplicate
 
 test('C06/C08: open + send isolate session A, skip same-value select, block foreign personal event, and verify request/header evidence', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'cetus-bcfg-c06-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const h = createBridgeHarness(dir);
-  t.after(() => h.service.close());
+  t.after(() => { h.service.close(); rmSync(dir, { recursive: true, force: true }); });
 
   const cat = await h.service.catalog(h.scope, {
     schemaVersion: 1, target: { hostId: h.hostId, workspaceId: 'ws_1', route: 'ordinary', mode: 'continue', sessionId: 'sess_a' },
@@ -417,9 +429,8 @@ test('C06/C08: open + send isolate session A, skip same-value select, block fore
 
   // Personal route with interleaved foreign event stops as configured/not_sent without rollback!
   const dir2 = mkdtempSync(join(tmpdir(), 'cetus-bcfg-pers-'));
-  t.after(() => rmSync(dir2, { recursive: true, force: true }));
   const hp = createBridgeHarness(dir2, { route: 'personal', interleaveOnSelect: true });
-  t.after(() => hp.service.close());
+  t.after(() => { hp.service.close(); rmSync(dir2, { recursive: true, force: true }); });
   const pcat = await hp.service.catalog(hp.scope, {
     schemaVersion: 1, target: { hostId: hp.hostId, workspaceId: 'ws_1', route: 'personal', mode: 'continue', sessionId: 'sess_a' },
   }, hp.deps);
@@ -442,8 +453,9 @@ test('C06/C08: open + send isolate session A, skip same-value select, block fore
 
 test('C06/C07: open dedups create and lost prompt reply never resends across restart', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'cetus-bcfg-crash-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const h = createBridgeHarness(dir, { failPrompt: true, defaultDrifted: true });
+  let active = h.service;
+  t.after(() => { active.close(); rmSync(dir, { recursive: true, force: true }); });
   const cat = await h.service.catalog(h.scope, {
     schemaVersion: 1, target: { hostId: h.hostId, workspaceId: 'ws_1', route: 'ordinary', mode: 'create' },
   }, h.deps);
@@ -469,7 +481,7 @@ test('C06/C07: open dedups create and lost prompt reply never resends across res
   );
   h.service.close();
   const restarted = new DispatchConfigService(dir, () => h.now);
-  t.after(() => restarted.close());
+  active = restarted;
   await assert.rejects(
     () => restarted.send(h.scope, { schemaVersion: 1, bound, sessionId: opened.sessionId, text, boundConfigRevision: opened.boundConfigRevision }, h.deps),
     e => e.code === 'operation/unknown',

@@ -19,6 +19,9 @@ export const BOT_DSH_MAX_RECEIPTS_PER_TURN = 8;
 export const BOT_DSH_OBSERVE = 'coord/observe-v1' as const;
 export const BOT_DSH_OBSERVE_HEADER = 'x-cetus-observe' as const;
 export const BOT_DSH_TIMELINE_HEADER = 'x-cetus-dsh-timeline-read' as const;
+export const BOT_DSH_KNOWLEDGE = "knowledge/host-v1" as const;
+export const BOT_DSH_KNOWLEDGE_HEADER = "x-cetus-knowledge-host" as const;
+export const BOT_DSH_KNOWLEDGE_METHOD = "knowledge/host" as const;
 
 export const BOT_DSH_METHODS = [
   "workspace/list", "session/list", "session/list/page", "session/search", "session/history",
@@ -68,6 +71,7 @@ export interface BotDshOffer {
   /** Present only after discovery on this pinned socket. Both proofs cover the complete offer. */
   readonly observe?: { capability: typeof BOT_DSH_OBSERVE; scopeDigest: string };
   readonly timeline?: { capability: typeof BOT_CAP_DSH_TIMELINE_READ; scopeDigest: string };
+  readonly knowledge?: { capability: typeof BOT_DSH_KNOWLEDGE; scopeDigest: string };
   readonly config?: { capability: typeof BOT_DSH_CONFIG; configLease: PlatformSigned<"bot-dsh-config-lease">; scopeDigest: string };
 }
 export interface BotDshChallenge {
@@ -82,7 +86,7 @@ export interface BotDshHello {
   readonly botNodeProof: string;
 }
 export type BotDshBridgeReply = BotDshChallenge
-  | { readonly t: "platform/bot-accepted"; readonly schemaVersion: 1; readonly observe?: typeof BOT_DSH_OBSERVE; readonly timeline?: typeof BOT_CAP_DSH_TIMELINE_READ; readonly config?: typeof BOT_DSH_CONFIG }
+  | { readonly t: "platform/bot-accepted"; readonly schemaVersion: 1; readonly observe?: typeof BOT_DSH_OBSERVE; readonly timeline?: typeof BOT_CAP_DSH_TIMELINE_READ; readonly config?: typeof BOT_DSH_CONFIG; readonly knowledge?: typeof BOT_DSH_KNOWLEDGE }
   | { readonly t: "platform/bot-rejected"; readonly schemaVersion: 1; readonly code: string };
 
 export interface BotDshOnlineHost extends HostLabel { readonly online: boolean }
@@ -152,12 +156,14 @@ export function parseBotDshSignedLease(v: unknown): PlatformSigned<"bot-dsh-leas
 const digest = (v: unknown) => typeof v === 'string' && /^[a-f0-9]{64}$/u.test(v);
 const observeCapability = (v: unknown) => v === BOT_DSH_OBSERVE;
 const timelineCapability = (v: unknown) => v === BOT_CAP_DSH_TIMELINE_READ;
+const knowledgeCapability = (v: unknown) => v === BOT_DSH_KNOWLEDGE;
 const configCapability = (v: unknown) => v === BOT_DSH_CONFIG;
 const offerFields = {
   t: (t: unknown) => t === "platform/bot-offer", schemaVersion: version, lease: (l: unknown) => parseBotDshSignedLease(l) !== null, connectionNonce: nonce,
 };
 const observeField = (o: unknown) => platformExact(o, { capability: observeCapability, scopeDigest: digest });
 const timelineField = (o: unknown) => platformExact(o, { capability: timelineCapability, scopeDigest: digest });
+const knowledgeField = (o: unknown) => platformExact(o, { capability: knowledgeCapability, scopeDigest: digest });
 const configField = (o: unknown) => platformExact(o, {
   capability: configCapability,
   configLease: (l: unknown) => parseBotDshConfigSignedLease(l) !== null,
@@ -169,15 +175,17 @@ export const parseBotDshOffer = (v: unknown) => platformParseData<BotDshOffer>(v
     ...offerFields,
     ...(Object.hasOwn(value, "observe") ? { observe: observeField } : {}),
     ...(Object.hasOwn(value, "timeline") ? { timeline: timelineField } : {}),
+    ...(Object.hasOwn(value, "knowledge") ? { knowledge: knowledgeField } : {}),
     ...(Object.hasOwn(value, "config") ? { config: configField } : {}),
   });
 });
-export function isBotDshAccepted(v: unknown, observe: boolean, timeline = false, config = false): boolean {
+export function isBotDshAccepted(v: unknown, observe: boolean, timeline = false, config = false, knowledge = false): boolean {
   const fields = {
     t: (t: unknown) => t === 'platform/bot-accepted',
     schemaVersion: version,
     ...(observe ? { observe: observeCapability } : {}),
     ...(timeline ? { timeline: timelineCapability } : {}),
+    ...(knowledge ? { knowledge: knowledgeCapability } : {}),
     ...(config ? { config: configCapability } : {}),
   };
   return platformExact(v, fields);

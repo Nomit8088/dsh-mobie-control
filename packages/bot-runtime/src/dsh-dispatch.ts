@@ -11,6 +11,9 @@ import {
   type DshConfigOpenArgs, type DshConfigOpenReply, type DshConfigSendArgs, type DshConfigSendReply,
   type DshDispatchChangedEvent, type DshDispatchUnwatchArgs, type DshDispatchWatchArgs, type DshObserveRecord,
   BOT_CAP_PERSONAL, parsePersonalHostRequest, parsePersonalHostReply, type PersonalHostRequest, type PersonalHostReply,
+  BOT_CAP_DSH_DISPATCH, BOT_CAP_KNOWLEDGE_HUB, BOT_CAP_KNOWLEDGE, BOT_CAP_SPACES,
+  BOT_DSH_KNOWLEDGE, BOT_DSH_KNOWLEDGE_METHOD, knowledgeHostLeaseMethod, parseKnowledgeHostReply, parseKnowledgeHostRequest,
+  type KnowledgeHostRequest, type KnowledgeHostReply,
   BotError, botDshProofSigningBytes, parseBotDshChallenge, platformCanonicalJson, b64urlDecode,
   type BotErrorCode,
   type BotDshConnectionRequest, type BotDshConnectionView, type BotDshDispatchReceipt, type BotDshHostSummary,
@@ -151,7 +154,7 @@ interface DshClient {
   readonly config: boolean;
   readonly timelinePolicyRevision?: number;
   readonly configPolicyRevision?: number;
-  request(method: BotDshMethod | BotDshConfigMethod, args: Readonly<Record<string, unknown>>): Promise<unknown>;
+  request(method: BotDshMethod | BotDshConfigMethod | typeof BOT_DSH_KNOWLEDGE_METHOD, args: Readonly<Record<string, unknown>>): Promise<unknown>;
 }
 interface ActiveOperation { readonly controller: AbortController; readonly authorize: () => void }
 
@@ -433,6 +436,55 @@ export class BotDshDispatch {
       ? { route: 'personal', requestedCaps: ['dispatch/inspect'] } : undefined);
   }
 
+  /** The node binds the preview to its connection. Re-check the signed space and host grants at every socket fence. */
+  async knowledgeHost(session: BotSessionActor, hostId: string, request: KnowledgeHostRequest,
+    signal = AbortSignal.timeout(35_000), check?: () => void): Promise<KnowledgeHostReply> {
+    const args = parseKnowledgeHostRequest(request);
+    if (!args) throw new BotError("protocol/args-invalid");
+    const { context } = session;
+    if (session.groupScope || isPersonalQueueActor(session) || args.accountId !== session.accountId || args.botId !== session.botId
+      || !context.spaces || !context.knowledge || !context.knowledgeHub || !session.scope.permissions.connectors
+      || ![BOT_CAP_SPACES, BOT_CAP_KNOWLEDGE, BOT_CAP_KNOWLEDGE_HUB, BOT_CAP_DSH_DISPATCH].every(cap => context.negotiatedCaps.includes(cap))) {
+      throw new BotError("permission/denied");
+    }
+    const revision = this.settings(session).revision;
+    const host = this.target(session, hostId, revision);
+    const binding = () => {
+      const access = this.options.admission.checkRuntimeAccess(session);
+      if (!access.allowed) throw new BotError(access.code);
+      const account = this.options.admission.getAccountPolicy(access.policy, session.accountId);
+      const space = account?.spaces?.items.find(item => item.botId === session.botId && item.spaceId === args.spaceId);
+      const target = space?.resources.find(item => item.resourceType === "dsh-host" && item.resourceId === hostId);
+      const library = space?.resources.find(item => item.resourceType === "knowledge-library" && item.resourceId === args.libraryId);
+      if (!account?.permissions.connectors || this.options.admission.getBotConfig(session.botId)?.ownerAccountId !== session.accountId
+        || !space?.enabled || target?.resourceType !== "dsh-host" || !target.actions.includes("dispatch")
+        || library?.resourceType !== "knowledge-library" || library.provider !== "obsidian" || !library.actions.includes("read")
+        || (args.action !== "status" && (!library.actions.includes("write") || !library.actions.includes("sync")
+          || !library.actions.includes("manage")))) {
+        throw new BotError("permission/denied");
+      }
+      return JSON.stringify([space.revision, target.revision, library.revision]);
+    };
+    const original = binding();
+    return this.withHost(session, host, revision, signal, async client => {
+      const result = parseKnowledgeHostReply(await client.request(BOT_DSH_KNOWLEDGE_METHOD, { ...args }));
+      if (result && (result.state === "conflict" || result.state === "failed" || result.state === "unknown"
+        || (args.action === "status" && (result.state === "clean" || result.state === "dirty"))
+        || (args.action === "pull" && result.state === "pulled" && result.commit === args.baseVersion)
+        || (args.action === "prepare" && result.state === "ready" && result.commit === args.baseVersion)
+        || ((args.action === "confirm" || args.action === "receipt") && result.state === "pushed" && result.commit !== args.baseVersion))) {
+        return result;
+      }
+      throw new BotError("dsh/result-unknown");
+    }, false, undefined, false, false, {
+      route: "discover", requestedCaps: [knowledgeHostLeaseMethod(args.action)],
+      knowledge: { digest: sha256Hex(platformCanonicalJson(args)), check: () => {
+        check?.();
+        if (binding() !== original) throw new BotError("dsh/target-changed");
+      } },
+    });
+  }
+
   enforcePolicy(): void {
     for (const { authorize, controller } of this.#active) {
       try { authorize(); } catch (error) { controller.abort(error); }
@@ -617,10 +669,13 @@ export class BotDshDispatch {
 
   private async withHost<T>(session: BotSessionActor, host: BotDshHostSummary, revision: number | undefined,
     parent: AbortSignal, run: (client: DshClient) => Promise<T>, queue = false, allowed?: ReadonlySet<string>, wantObserve = false, wantTimeline = false,
-    wantConfig?: { route: BotDispatchRoute | 'discover'; requestedCaps: readonly BotDshConfigMethod[] }): Promise<T> {
+    wantConfig?: { route: BotDispatchRoute | 'discover'; requestedCaps: readonly BotDshConfigMethod[];
+      knowledge?: { digest: string; check(): void } }): Promise<T> {
     if (this.options.canDispatch?.() === false) throw new BotError("turn/busy");
+    const knowledge = wantConfig?.knowledge;
     const authorize = () => {
       if (allowed && !allowed.has(host.hostId)) throw new BotError("permission/denied");
+      knowledge?.check();
       const current = this.target(session, host.hostId, revision, queue);
       if (!sameHost(host, current)) throw new BotError("dsh/target-changed");
     };
@@ -675,6 +730,7 @@ export class BotDshDispatch {
         } finally { setup.removeEventListener("abort", cancelDial); }
         setup.throwIfAborted();
         authorize();
+        if (knowledge && !ws.knowledgeAdvertised) throw new BotError("capability/unavailable");
         if (wantConfig?.route === 'discover') {
           if (!ws.configAdvertised || !ws.configRoute) throw new BotError('capability/unavailable');
           if (ws.configRoute === 'personal' && !session.context.personal) throw new BotError('permission/denied');
@@ -709,6 +765,7 @@ export class BotDshDispatch {
           enforcementMode: configLease.payload.enforcementMode,
         }, sha256Hex) : undefined;
         const offer: BotDshOffer = { t: "platform/bot-offer", schemaVersion: 1, lease, connectionNonce: randomBytes(32).toString("base64url"),
+          ...(knowledge ? { knowledge: { capability: BOT_DSH_KNOWLEDGE, scopeDigest: knowledge.digest } } : {}),
           ...(observe ? {observe: {capability: BOT_DSH_OBSERVE, scopeDigest: taskHash([session.nodeId, session.accountId,
             session.botId, session.scope.threadId, session.scope.botGrantEpoch, host.hostId, host.grantEpoch, revision])}} : {}),
           ...(timeline ? {timeline: {capability: BOT_CAP_DSH_TIMELINE_READ, scopeDigest: botDshTimelineScopeDigest({
@@ -750,7 +807,7 @@ export class BotDshDispatch {
         const proof = sign(null, botDshProofSigningBytes("bot-node-proof", offerDigest, challenge.nonce), this.options.nodeKeyPair.privateKey);
         ws.send(platformCanonicalJson({ t: "platform/bot-hello", schemaVersion: 1, botNodeProof: proof.toString("base64url") }));
         const accepted = row(JSON.parse(await ws.next(setup)));
-        if (!isBotDshAccepted(accepted, observe, timeline, configNegotiated)) {
+        if (!isBotDshAccepted(accepted, observe, timeline, configNegotiated, !!knowledge)) {
           console.warn(JSON.stringify({
             component: "bot-dsh-handshake",
             stage: "hello-accepted",
@@ -774,6 +831,7 @@ export class BotDshDispatch {
         ...(configPolicyRevision !== undefined ? { configPolicyRevision } : {}),
         request: async (method, args) => {
          if (method === 'coord/observe' && !observe) throw new BotError('capability/unavailable');
+         if ((method === BOT_DSH_KNOWLEDGE_METHOD) !== !!knowledge) throw new BotError("capability/unavailable");
          if ((method === 'session/timeline/summary' || method === 'session/timeline/locate') && !timeline) throw new BotError('capability/unavailable');
          if (isBotDshConfigMethod(method) && (!configNegotiated || !BOT_DSH_CONFIG_METHODS.includes(method))) {
            throw new BotError('capability/unavailable');
@@ -782,14 +840,15 @@ export class BotDshDispatch {
         signal.throwIfAborted();
         const requestId = randomBytes(16).toString("hex");
         const frame = platformCanonicalJson({ t: "req", id: requestId, method, args });
-        if (WRITE_METHODS.has(method) && this.options.canDispatch?.() === false) throw new BotError("turn/busy");
+        const writes = WRITE_METHODS.has(method) || (knowledge && (args.action === "confirm" || args.action === "pull"));
+        if (writes && this.options.canDispatch?.() === false) throw new BotError("turn/busy");
         let response: Row;
         try {
           socket.send(frame);
-          response = row(JSON.parse(await socket.next(AbortSignal.any([signal, AbortSignal.timeout(RPC_MS)]))));
+          response = row(JSON.parse(await socket.next(AbortSignal.any([signal, AbortSignal.timeout(knowledge ? 20_000 : RPC_MS)]))));
           if (response.t !== "res" || response.id !== requestId || typeof response.ok !== "boolean") throw new Error("Invalid DSH response");
         } catch {
-          if (WRITE_METHODS.has(method)) throw new BotError("dsh/result-unknown");
+          if (writes) throw new BotError("dsh/result-unknown");
           signal.throwIfAborted();
           throw new BotError("dsh/host-offline");
         }

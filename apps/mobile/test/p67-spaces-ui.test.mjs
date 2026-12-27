@@ -172,7 +172,8 @@ test("policy drafts drop revisions, keep only the owner's picks and validate wit
   const draft = draftFromGrant(grant);
   assert.equal(draft.expectedRevision, 3);
   assert.deepEqual(draft.resources, [{ resourceType: "knowledge-library", resourceId: "lib_n", provider: "notion", actions: ["read"] }]);
-  assert.deepEqual(knowledgeResource("lib_o", "obsidian", ["read", "write", "sync"]).actions, ["read", "sync"], "provider limits");
+  assert.deepEqual(knowledgeResource("lib_o", "obsidian", ["read", "sync"]).actions, ["read", "sync"], "old grants stay read-only");
+  assert.deepEqual(knowledgeResource("lib_n", "notion", ["read", "sync"]).actions, ["read"], "provider limits");
   assert.deepEqual(connectorResource("google", true).actions, ["read", "write"]);
   let next = withResource(draft, connectorResource("mail", false));
   next = withResource(next, connectorResource("mail", true));
@@ -266,6 +267,7 @@ test("chat screen gates every space surface on negotiated spaces and keeps logic
 test("bot store forwards only the user's choice as spaceTarget and records turn routes", () => {
   const store = read("../src/store/bot-store.ts");
   assert.match(store, /spaceTarget = supportsBotSpaces\(conn\.context\) \? this\.spaces\.sendTarget\(targetThreadId\) : undefined;/);
+  assert.match(store, /reference \? this\.knowledge\.referenceValid\(reference\)/);
   assert.match(store, /\.\.\.\(spaceTarget !== undefined \? \{ spaceTarget \} : \{\}\)/);
   assert.match(store, /if \(supportsBotSpaces\(active\.context\)\) \{\s*this\.spaces\.onTurnStarted\(frame\);\s*this\.recordCachedThreadSpace\(frame\.threadId, frame\.turnId\);/);
   assert.match(store, /if \(spaceTarget !== undefined && botErr\.code === "permission\/denied"\) this\.spaces\.markScopeDenied\(\);/);

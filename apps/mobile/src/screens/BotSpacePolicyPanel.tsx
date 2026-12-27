@@ -25,11 +25,13 @@ import {
   type SpacePolicyDraft,
 } from "../store/bot-space-policy.ts";
 import type { BotStore } from "../store/bot-store.ts";
+import { knowledgeCards } from "../ui/codex/bot-knowledge-view.ts";
 import { spaceKindLabel, spacePolicyRow } from "../ui/codex/bot-space-view.ts";
 import { CodexSegmented, CodexSwitch } from "../ui/codex/Controls.tsx";
 import { ActionButton, Hint, text } from "../ui/codex/Primitives.tsx";
 import { SheetRow } from "../ui/codex/Sheet.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
+import { KnowledgeMcpHint, KnowledgePermissions } from "./BotKnowledgeAccess.tsx";
 
 const CONNECTOR_LABELS: Readonly<Record<BotSpaceConnectorId, string>> = {
   google: "Google", mail: "邮箱", cli: "命令行连接", mcp: "MCP", gitlab: "GitLab", cteam: "CTeam",
@@ -46,6 +48,10 @@ export function BotSpacePolicyPanel({ store, nodeId, botId, client, registration
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const policies = useSyncExternalStore(store.spacePolicies.subscribe, store.spacePolicies.getSnapshot);
+  const active = useSyncExternalStore(store.subscribe, store.getSnapshot).active;
+  const knowledge = useSyncExternalStore(store.knowledge.subscribe, store.knowledge.getSnapshot);
+  const current = active?.nodeId === nodeId && active.botId === botId && active.connectionState === "connected";
+  const hub = current && knowledge.hub;
   const [draft, setDraft] = useState<SpacePolicyDraft | null>(null);
   const [hosts, setHosts] = useState<readonly { hostId: string; name: string }[]>([]);
   const [libraryId, setLibraryId] = useState("");
@@ -56,6 +62,10 @@ export function BotSpacePolicyPanel({ store, nodeId, botId, client, registration
     void store.spacePolicies.open({ nodeId, botId });
     return () => store.spacePolicies.close();
   }, [botId, nodeId, store]);
+
+  useEffect(() => {
+    if (hub) void store.knowledge.catalog();
+  }, [hub, knowledge.connKey, knowledge.threadId, store]);
 
   useEffect(() => {
     if (!client || !registrationId) return;
@@ -115,11 +125,15 @@ export function BotSpacePolicyPanel({ store, nodeId, botId, client, registration
       {row("允许外发", "开启后，内容经你逐次确认可转移到其他空间", draft.egress, egress => setDraft({ ...draft, egress }))}
 
       <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>知识库</Text>
+      {hub ? knowledge.catalog ? (
+        <KnowledgePermissions cards={knowledgeCards(knowledge.catalog.items, [])} draft={draft} setDraft={setDraft} disabled={policies.busy} />
+      ) : <ActionButton label="重新读取知识库目录" onPress={() => void store.knowledge.catalog()} /> : <>
+      <KnowledgeMcpHint draft={draft} />
       {libraries.map(resource => resource.resourceType === "knowledge-library" ? (
         <View key={resource.resourceId} style={{ gap: metrics.space.xs }}>
           <Text style={text(fonts.small, { color: colors.text })}>{`${resource.provider === "notion" ? "Notion" : "Obsidian"} · ${resource.resourceId}`}</Text>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.xs }}>
-            {BOT_KNOWLEDGE_PROVIDER_ACTIONS[resource.provider].map(action => {
+            {BOT_KNOWLEDGE_PROVIDER_ACTIONS[resource.provider].filter(action => resource.provider !== "obsidian" || action === "read" || action === "sync").map(action => {
               const on = resource.actions.includes(action);
               return <ActionButton key={action} size="sm" label={`${ACTION_LABELS[action]}${on ? " ✓" : ""}`} variant={on ? "primary" : "secondary"}
                 disabled={action === "read"}
@@ -141,6 +155,7 @@ export function BotSpacePolicyPanel({ store, nodeId, botId, client, registration
           setLibraryId("");
         }} />
       </View>
+      </>}
 
       <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>DSH 电脑</Text>
       {[...boundHosts].filter(id => !hosts.some(host => host.hostId === id)).map(id => (

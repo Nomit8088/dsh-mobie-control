@@ -157,7 +157,7 @@ function spaceSection(state) {
   if (state.personal) {
     items.push({
       botId: state.botId, spaceId: SPACES.personal, kind: "personal", revision: state.personalRevision, enabled: true, egress: false,
-      resources: [{ resourceType: "knowledge-library", resourceId: LIBS.notion, provider: "notion", actions: ["read", "write", "manage"], revision: 1 }],
+      resources: [{ resourceType: "knowledge-library", resourceId: state.notionId ?? LIBS.notion, provider: "notion", actions: ["read", "write", "manage"], revision: 1 }],
     });
   }
   if (state.dev) {
@@ -178,7 +178,6 @@ function spaceSection(state) {
  */
 export async function createSpaceTransportFixture(t, { knowledge = true, spacesConfig = { enabled: true }, runtimeOptions = {}, schedules = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "bot-p7-wss-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const now = Date.now();
   const gatewayKey = generateBotEd25519KeyPair();
   const nodeKey = generateBotEd25519KeyPair();
@@ -267,7 +266,6 @@ export async function createSpaceTransportFixture(t, { knowledge = true, spacesC
   });
 
   const { url } = await runtime.start();
-  t.after(() => runtime.stop());
 
   const bindingId = computeBotBindingId(
     { platformId, platformOrigin, nodeId, botId, accountId, registrationId, deviceId, deviceKeyFingerprint: deviceKey.fingerprint },
@@ -301,7 +299,11 @@ export async function createSpaceTransportFixture(t, { knowledge = true, spacesC
     const accepted = await client.handshake(appClient, caps);
     return { client, accepted };
   }
-  t.after(() => { for (const client of clients) client.close(); });
+  t.after(async () => {
+    for (const client of clients) client.close();
+    await runtime.stop();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+  });
 
   let seq = 0;
   /** Sends one turn and waits for its terminal frame. Returns the RPC response, started, terminal and model calls. */

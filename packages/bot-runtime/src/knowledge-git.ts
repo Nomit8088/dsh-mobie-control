@@ -22,7 +22,7 @@ export function getKnowledgeGitRoot(options: KnowledgeGitOptions): string {
   return resolve(options.dataDir, "knowledge-git", "accounts", storageId(options), "obsidian", "vault");
 }
 
-const commands = new Set(["clone", "config", "symbolic-ref", "rev-parse", "ls-tree", "ls-files", "status", "fetch",
+const commands = new Set(["clone", "config", "symbolic-ref", "rev-parse", "ls-tree", "ls-files", "status", "fetch", "ls-remote",
   "for-each-ref", "merge-base", "merge", "reset", "update-ref"]);
 const locks = new Map<string, Promise<unknown>>();
 
@@ -97,6 +97,10 @@ export class KnowledgeGit {
     finally { if (locks.get(key) === next) locks.delete(key); }
   }
 
+  remoteHead(signal: AbortSignal) {
+    return this.#vault.remoteHead(this.#id, this.#remote, signal);
+  }
+
   sync(signal?: AbortSignal) {
     return this.#locked(signal, async () => {
       const receipt = await this.#vault.syncReadOnly(this.#id, this.#remote, signal);
@@ -135,6 +139,10 @@ export class KnowledgeGit {
 
   list(options: ObsidianVaultListOptions = {}, signal?: AbortSignal) {
     return this.#read(signal, () => this.#vault.list(this.#id, this.#options(options), signal));
+  }
+
+  directory(prefix?: string, signal?: AbortSignal) {
+    return this.#read(signal, () => this.#vault.listDirectory(this.#id, this.#options({ prefix }).prefix, signal));
   }
 
   search(query: string, options: ObsidianVaultListOptions = {}, signal?: AbortSignal) {

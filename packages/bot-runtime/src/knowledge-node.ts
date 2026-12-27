@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { isBotKnowledgeRef, type BotKnowledgeBrowseResponse, type BotKnowledgeEntry } from "@dsh-mobile/protocol";
 import { authorizeKnowledge, type KnowledgeSession } from "./knowledge-scope.ts";
 import { KnowledgeGit, type KnowledgeGitOptions } from "./knowledge-git.ts";
 import { ObsidianVaultError, validateObsidianRemote } from "./obsidian-git.ts";
@@ -34,20 +36,23 @@ function lock(replica: Replica, check: () => void) {
 }
 
 type Query = { path: string } | { query: string };
+type Legacy = { protectKnowledgeGit(url: string, ownerAccountId?: string): Promise<void> };
+const PAGE_SIZE = 50;
 
 /** One registry per node. Only trusted provisioning supplies pinned remotes and credentials. */
 export class KnowledgeNode {
   readonly #replicas = new Map<string, Replica>();
-  readonly #legacy: { protectKnowledgeGit(url: string): Promise<void> };
+  readonly #legacy: Legacy;
 
-  constructor(legacy: { protectKnowledgeGit(url: string): Promise<void> }) {
+  constructor(legacy: Legacy) {
     this.#legacy = legacy;
   }
 
-  async attach(current: KnowledgeSession, libraryId: string, options: Omit<KnowledgeGitOptions, "storageKey" | "check">) {
+  async attach(current: KnowledgeSession, libraryId: string, options: Omit<KnowledgeGitOptions, "storageKey" | "check">, ownerAccountId?: string) {
     const grant = authorizeKnowledge(current, libraryId, "obsidian", "sync");
     const config = { ...options, storageKey: grant.key, remote: validateObsidianRemote(options.remote) };
-    await this.#legacy.protectKnowledgeGit(config.remote.url);
+    if (ownerAccountId !== undefined && current()?.accountId !== ownerAccountId) throw new Error("scope/denied");
+    await this.#legacy.protectKnowledgeGit(config.remote.url, ownerAccountId);
     grant.check();
     if (this.#replicas.has(grant.key)) throw new Error("knowledge/conflict");
     const replica: Replica = {
@@ -75,21 +80,37 @@ export class KnowledgeNode {
   }
 
   /** Node-internal status by binding key, for owner views. Never exposes paths or content. */
-  describe(key: string): { attached: boolean; verified?: { lastSyncedAt: number; stale: boolean } } {
+  describe(key: string): { attached: boolean; verified?: Replica["verified"] } {
     const replica = this.#replicas.get(key);
     if (!replica || replica.controller.signal.aborted) return { attached: false };
     const verified = replica.verified;
-    return verified ? { attached: true, verified: { lastSyncedAt: verified.lastSyncedAt, stale: verified.stale } } : { attached: true };
+    return verified ? { attached: true, verified: { ...verified } } : { attached: true };
   }
 
   #access(current: KnowledgeSession, libraryId: string, action: "sync" | "read") {
     const grant = authorizeKnowledge(current, libraryId, "obsidian", action);
     const replica = this.#replicas.get(grant.key);
     if (!replica || replica.controller.signal.aborted) throw new Error("scope/denied");
-    return { replica, check() {
+    return { replica, key: grant.key, check() {
       grant.check();
       if (replica.controller.signal.aborted) throw new Error("scope/denied");
     } };
+  }
+
+  /** Inspect the pinned branch without fetching, updating the index or advancing lastSyncedAt. */
+  async remoteHead(current: KnowledgeSession, libraryId: string, signal: AbortSignal) {
+    const { replica, check } = this.#access(current, libraryId, "sync");
+    const release = lock(replica, check);
+    try {
+      const head = await replica.git.remoteHead(AbortSignal.any([signal, replica.controller.signal]));
+      check();
+      return head;
+    } catch (error) {
+      check();
+      if (error instanceof ObsidianVaultError && error.code === "offline" && replica.verified) replica.verified.stale = true;
+      else replica.verified = undefined;
+      throw error;
+    } finally { release(); }
   }
 
   async sync(current: KnowledgeSession, libraryId: string) {
@@ -118,14 +139,14 @@ export class KnowledgeNode {
     }
   }
 
-  async query(current: KnowledgeSession, libraryId: string, request: Query) {
-    const { replica, check } = this.#access(current, libraryId, "read");
+  async #read<T>(current: KnowledgeSession, libraryId: string,
+    operation: (replica: Replica, signal: AbortSignal, commit: string, key: string) => Promise<T>) {
+    const { replica, check, key } = this.#access(current, libraryId, "read");
     const verified = replica.verified;
     if (!verified) throw new Error("knowledge/unverified");
     const release = lock(replica, check);
     try {
       const signal = replica.controller.signal;
-      const { redact } = replica;
       // The checkout is named by the shared storage key, so another node may have synced it
       // since this replica last verified. Compare the on-disk published commit instead of
       // trusting the cached one, both before and after reading.
@@ -134,29 +155,52 @@ export class KnowledgeNode {
         replica.verified = undefined;
         throw new Error("knowledge/unverified");
       }
-      let items;
-      if ("path" in request) {
-        const note = await replica.git.read(request.path, signal);
-        const bytes = Buffer.from(redact(note.content));
-        const truncated = bytes.length > 24 * 1024;
-        const content = new TextDecoder().decode(bytes.subarray(0, 24 * 1024), { stream: truncated });
-        items = [{ ...note, path: redact(note.path), content, truncated }];
-      } else {
-        const hits = await replica.git.search(request.query, { limit: 20 }, signal);
-        items = hits.map(hit => ({ ...hit, path: redact(hit.path), snippet: redact(hit.snippet) }));
-      }
+      const result = await operation(replica, signal, commit, key);
       if (await replica.git.currentCommit(signal) !== commit) {
         replica.verified = undefined;
         throw new Error("knowledge/unverified");
       }
       check();
-      return { items, ...verified };
+      return { result, ...verified };
     } catch (error) {
       check();
       throw error;
     } finally {
       release();
     }
+  }
+
+  async query(current: KnowledgeSession, libraryId: string, request: Query) {
+    const { result: items, ...verified } = await this.#read(current, libraryId, async ({ git, redact }, signal) => {
+      if ("path" in request) {
+        const note = await git.read(request.path, signal);
+        const bytes = Buffer.from(redact(note.content));
+        const truncated = bytes.length > 24 * 1024;
+        const content = new TextDecoder().decode(bytes.subarray(0, 24 * 1024), { stream: truncated });
+        return [{ ...note, path: redact(note.path), content, truncated }];
+      }
+      const hits = await git.search(request.query, { limit: 20 }, signal);
+      return hits.map(hit => ({ ...hit, path: redact(hit.path), snippet: redact(hit.snippet) }));
+    });
+    return { items, ...verified };
+  }
+
+  async browse(current: KnowledgeSession, libraryId: string, { prefix, cursor }: { prefix?: string; cursor?: string } = {}): Promise<BotKnowledgeBrowseResponse> {
+    const { result, stale, lastSyncedAt } = await this.#read(current, libraryId, async ({ git, redact }, signal, commit, key) => {
+      const page = (offset: number) => `${offset}.${createHash("sha256").update(JSON.stringify([key, commit, prefix, offset])).digest("base64url")}`;
+      const offset = cursor === undefined ? 0 : Number.parseInt(cursor, 10);
+      if (cursor !== undefined && (!Number.isSafeInteger(offset) || offset <= 0 || cursor !== page(offset))) throw new Error("knowledge/unverified");
+      const entries = (await git.directory(prefix, signal)).filter(({ path }) => isBotKnowledgeRef(path) && redact(path) === path);
+      entries.sort((a, b) => a.kind === b.kind ? 0 : a.kind === "directory" ? -1 : 1);
+      const items = entries.slice(offset, offset + PAGE_SIZE).map(({ path, kind }): BotKnowledgeEntry => {
+        const name = path.split("/").at(-1)!;
+        return kind === "directory" ? { kind: "folder", ref: path, title: name }
+          : { kind: "note", ref: path, title: name.replace(/\.md$/i, "") || name };
+      });
+      const next = offset + items.length;
+      return { items, ...(next < entries.length ? { nextCursor: page(next) } : {}) };
+    });
+    return { ...result, freshness: stale ? "stale" : "fresh", lastSyncedAt };
   }
 
   /** Complete restricted tool set for either interactive or scheduled reads. Never merge legacy/MCP tools. */

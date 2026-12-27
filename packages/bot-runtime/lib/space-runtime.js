@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { BOT_CAP_KNOWLEDGE, BOT_CAP_SPACES, BOT_KNOWLEDGE_PROVIDER_ACTIONS, BOT_SHARED_GROUP_ANCHOR, botValueCanonicalJson, } from "@dsh-mobile/protocol";
+import { BOT_CAP_KNOWLEDGE, BOT_CAP_KNOWLEDGE_HUB, BOT_CAP_SPACES, BOT_KNOWLEDGE_PROVIDER_ACTIONS, BOT_SHARED_GROUP_ANCHOR, botValueCanonicalJson, } from "@dsh-mobile/protocol";
 import { BotSpaceRouter } from "./space-scope.js";
 import { BotSpaceService } from "./space-service.js";
 import { BotSpaceTransfers } from "./space-transfer.js";
@@ -108,6 +108,7 @@ export class BotSpaceRuntime {
         }
         const policy = Object.freeze({
             platformId, nodeId, accountId, botId, ownerAccountId: owner, revision: account.spaces.revision,
+            intranet: account.permissions.intranetConnectors === true,
             spaces: Object.freeze(spaces), bindings: Object.freeze(bindings),
         });
         this.#cache.set(slot, { key, policy });
@@ -122,6 +123,32 @@ export class BotSpaceRuntime {
     knowledgeNegotiated(session) {
         return this.negotiated(session) && this.knowledge !== undefined
             && session.context.knowledge === true && session.context.negotiatedCaps.includes(BOT_CAP_KNOWLEDGE);
+    }
+    hubNegotiated(session) {
+        return this.knowledgeNegotiated(session) && session.context.knowledgeHub === true
+            && session.context.negotiatedCaps.includes(BOT_CAP_KNOWLEDGE_HUB);
+    }
+    /** Catalog bootstrap has no bindings. Content operations always re-resolve a signed space.
+     * A conversational write is additionally pinned to the primary topic, never a temporary route. */
+    hubSession(session, actor, spaceId, conversation) {
+        const bound = conversation ? this.router.route(actor) : undefined;
+        const select = spaceId ? this.manageSession(actor, spaceId) : undefined;
+        return () => {
+            const live = actor();
+            if (!this.hubNegotiated(session) || !live?.private || !live.connectors || !live.capability
+                || this.#admission.getBotConfig(live.botId)?.ownerAccountId !== live.accountId)
+                return undefined;
+            if (!spaceId)
+                return { ...live, owner: true, spaceId: "", bindings: [], scopeRevision: 1, hub: true };
+            if (bound && (bound.mode !== "primary" || bound.spaceId !== spaceId))
+                return undefined;
+            const scope = bound ? bound.knowledge() : select?.();
+            const entry = this.router.allowedSpace(live, spaceId)?.entry;
+            if (!scope?.owner || !entry)
+                return undefined;
+            const hostIds = (entry.resources ?? []).filter(r => r.resourceType === "dsh-host").map(r => r.resourceId);
+            return { ...scope, hub: true, hostIds };
+        };
     }
     /**
      * Live actor of one authenticated session on one topic. Every call re-checks the admission fence
@@ -151,6 +178,7 @@ export class BotSpaceRuntime {
                 private: owned,
                 capability: this.knowledgeNegotiated(session),
                 connectors: session.scope.permissions.connectors === true && account.permissions.connectors === true,
+                intranet: session.scope.permissions.intranetConnectors === true && account.permissions.intranetConnectors === true,
             };
         };
     }
@@ -168,6 +196,7 @@ export class BotSpaceRuntime {
             return {
                 platformId, nodeId, accountId: owner.accountId, botId: owner.botId, threadId: owner.threadId,
                 sessionId: `schedule:${owner.scheduleId}`, private: true, capability: this.knowledge !== undefined && connectors, connectors,
+                intranet: access.accountPolicy.permissions.intranetConnectors === true,
             };
         };
     }
@@ -196,6 +225,7 @@ export class BotSpaceRuntime {
                 owner: true,
                 capability: live.capability,
                 connectors: live.connectors,
+                intranet: live.intranet === true && allowed.policy.intranet === true,
                 bindings: allowed.policy.bindings.filter(binding => binding.spaceId === spaceId),
             };
         };

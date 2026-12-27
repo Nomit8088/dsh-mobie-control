@@ -718,8 +718,9 @@ export const checkBotNodeCapabilitiesReport = v => isPlainRecord(v) && platformE
     ...(Object.hasOwn(v, "multiUserGroups") ? { multiUserGroups: isBool } : {}),
     ...(Object.hasOwn(v, "dshDispatch") ? { dshDispatch: isBool } : {}),
     ...(Object.hasOwn(v, "spaces") ? { spaces: isBool } : {}),
+    ...(Object.hasOwn(v, "knowledgeHub") ? { knowledgeHub: isBool } : {}),
     ...(Object.hasOwn(v, "localReview") ? { localReview: literal(true) } : {}),
-});
+}) && (v.knowledgeHub !== true || v.spaces === true);
 export const checkBotAccountPermissions = v => isPlainRecord(v) && platformExact(v, {
     search: isBool,
     browser: isBool,

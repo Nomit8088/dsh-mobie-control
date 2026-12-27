@@ -3,8 +3,8 @@ import { join } from "node:path";
 import { checkObsidianAbort, ObsidianGit, ObsidianVaultError, runObsidianGitProcess, validateObsidianRemote, } from "./obsidian-git.js";
 import { decodeVaultText, discardStage, inspectVaultPath, isMarkdown, MAX_VAULT_ENTRIES, measureVault, pathKey, publishVault, readVaultBytes, recoverVault, stageVault, storeVaultNote, validateVaultAccount, vaultPathParts, vaultStorage, verifyVaultMetadata, } from "./obsidian-vault-fs.js";
 export { ObsidianVaultError } from "./obsidian-git.js";
-const DEFAULT_VAULT_BYTES = 256 * 1024 * 1024;
-const DEFAULT_NOTE_BYTES = 2 * 1024 * 1024;
+export const DEFAULT_VAULT_BYTES = 256 * 1024 * 1024;
+export const DEFAULT_NOTE_BYTES = 2 * 1024 * 1024;
 const DEFAULT_RESULT_LIMIT = 50;
 const MAX_RESULTS = 200;
 const MAX_SEARCH_BYTES = 8 * 1024 * 1024;
@@ -67,17 +67,18 @@ export class ObsidianVault {
         this.#git = new ObsidianGit(options.gitBin ?? "git", options.gitRunner ?? runObsidianGitProcess);
     }
     async test(accountId, remote, signal) {
+        await this.remoteHead(accountId, remote, signal);
+        return { status: "reachable" };
+    }
+    async remoteHead(accountId, remote, signal) {
         validateVaultAccount(accountId);
         const target = validateObsidianRemote(remote);
         const ref = `refs/heads/${target.branch}`;
         const output = await this.#git.require("/", ["ls-remote", "--exit-code", "--heads", "--", target.url, ref], signal, target);
-        const exactMatch = output.toString().split("\n").some(line => {
-            const [commit, name] = line.split("\t");
-            return HEAD_ID.test(commit ?? "") && name === ref;
-        });
-        if (!exactMatch)
+        const [commit, name, extra] = output.toString().replace(/\r?\n$/, "").split("\t");
+        if (!commit || !HEAD_ID.test(commit) || name !== ref || extra !== undefined)
             throw new ObsidianVaultError("git-failed");
-        return { status: "reachable" };
+        return commit;
     }
     async clone(accountId, remote, signal) {
         return safeOperation(async () => {
@@ -276,6 +277,12 @@ export class ObsidianVault {
         return safeOperation(async () => {
             const paths = await this.#active(accountId, signal);
             return (await this.#entries(paths.root, options.prefix, signal)).slice(0, resultLimit(options));
+        });
+    }
+    async listDirectory(accountId, prefix, signal) {
+        return safeOperation(async () => {
+            const paths = await this.#active(accountId, signal);
+            return this.#entries(paths.root, prefix, signal, false);
         });
     }
     async listSkillFiles(accountId, prefix, signal) {
@@ -550,7 +557,7 @@ export class ObsidianVault {
             return { status: "pending", reason: "push-unconfirmed", commit, ...(path ? { path } : {}) };
         }
     }
-    async #entries(root, prefix, signal) {
+    async #entries(root, prefix, signal, recursive = true) {
         const starting = prefix ? vaultPathParts(prefix) : [];
         const pending = [starting];
         const entries = [];
@@ -575,8 +582,10 @@ export class ObsidianVault {
                 const { stats } = await inspectVaultPath(root, parts);
                 if (!stats)
                     continue;
-                if (stats.isDirectory())
-                    pending.push(parts);
+                if (stats.isDirectory()) {
+                    if (recursive)
+                        pending.push(parts);
+                }
                 else if (!isMarkdown(item.name))
                     continue;
                 entries.push({ path, kind: stats.isDirectory() ? "directory" : "file", sizeBytes: stats.isDirectory() ? 0 : stats.size, modifiedAt: stats.mtimeMs });

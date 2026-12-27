@@ -2,6 +2,7 @@ import { type BotKnowledgeRpcMethod } from "@dsh-mobile/protocol";
 import type { BotAdmissionController, BotSessionActor } from "./admission.ts";
 import type { BotToolMap } from "./capabilities/registry.ts";
 import type { KnowledgeSession } from "./knowledge-scope.ts";
+import type { KnowledgeHosts } from "./knowledge-operations.ts";
 import type { BotLedger } from "./ledger.ts";
 import type { BotSpaceMigration } from "./space-migration.ts";
 import { BotSpaceRouter, type SpaceActor, type SpacePolicy, type SpaceRoute } from "./space-scope.ts";
@@ -28,7 +29,7 @@ export interface SpaceKnowledgePort {
         readonly connected: boolean;
     } | undefined;
     /** Owner management call. `args` were parsed strictly by the shared protocol. */
-    handle(method: BotKnowledgeRpcMethod, session: KnowledgeSession, args: unknown): Promise<unknown>;
+    handle(method: BotKnowledgeRpcMethod, session: KnowledgeSession, args: unknown, hosts?: KnowledgeHosts): Promise<unknown>;
     /** Read-only tools of a routed turn (`route.spaceId` non-null). Unattended runs get the schedule subset. */
     tools(route: SpaceRoute, options: {
         readonly unattended: boolean;
@@ -81,6 +82,10 @@ export declare class BotSpaceRuntime {
     negotiated(session: BotSessionActor): boolean;
     /** The session negotiated `bot/v1/knowledge` and the node has a knowledge service. */
     knowledgeNegotiated(session: BotSessionActor): boolean;
+    hubNegotiated(session: BotSessionActor): boolean;
+    /** Catalog bootstrap has no bindings. Content operations always re-resolve a signed space.
+     * A conversational write is additionally pinned to the primary topic, never a temporary route. */
+    hubSession(session: BotSessionActor, actor: SpaceActor, spaceId: string | undefined, conversation: boolean): KnowledgeSession;
     /**
      * Live actor of one authenticated session on one topic. Every call re-checks the admission fence
      * (signed policy, epochs, login revocation, lease and login expiry) and the account status; it

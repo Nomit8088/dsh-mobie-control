@@ -60,7 +60,7 @@ import {
   BOT_SHARED_GROUP_ANCHOR,
   isAccountId,
   isBotGroupRpcMethod,
-  isBotKnowledgeRpcMethod,
+  isBotKnowledgeRpcMethod, isBotKnowledgeHubRpcMethod,
   isBotPrivateMethod,
   type BotPrivateRetryReadArgs,
   isBotSpaceRpcMethod,
@@ -1913,10 +1913,24 @@ export class BotWssServer {
     if (!actor()) throw scopeDenied();
     try {
       if (knowledge) {
-        if (typeof args.spaceId !== "string") throw scopeDenied();
-        const manage = spaces.manageSession(actor, args.spaceId);
+        const hub = spaces.hubNegotiated(session);
+        if (isBotKnowledgeHubRpcMethod(method) && !hub) throw new BotError("capability/unavailable");
+        const bootstrap = method === "bot/knowledge/catalog" || method === "bot/knowledge/register" || method === "bot/knowledge/forget" || method === "bot/knowledge/default";
+        if (!bootstrap && typeof args.spaceId !== "string") throw scopeDenied();
+        const conversation = method === "bot/knowledge/preview" || method === "bot/knowledge/confirm" || method === "bot/knowledge/receipt";
+        const current = hub ? spaces.hubSession(session, actor, args.spaceId, conversation) : spaces.manageSession(actor, args.spaceId!);
+        const manage = () => conn.closed ? undefined : current();
         if (!manage()) throw scopeDenied();
-        const value = await spaces.knowledge!.handle(method, manage, args);
+        const dsh = this.#options.dshDispatch;
+        const value = await spaces.knowledge!.handle(method, manage, args, hub && dsh && session.context.dshDispatch === true ? {
+          list: () => {
+            const grant = dsh.turnGrant(session);
+            if (!grant) return [];
+            return dsh.authorizedHosts(session).map(h => ({ hostId: h.hostId, label: h.displayAlias || h.displayName || h.hostId,
+              revision: `${grant.revision}:${h.grantEpoch}` }));
+          },
+          call: (hostId, request, signal, check) => dsh.knowledgeHost(session, hostId, request, signal, check),
+        } : undefined);
         if (conn.closed || !manage()) throw scopeDenied();
         return value;
       }

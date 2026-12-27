@@ -195,6 +195,7 @@ export function createBotRuntimeServer(options) {
             ...(computerBridge ? { computer: true } : {}),
             ...(dshEnabled ? { dshDispatch: true } : {}),
             ...(spacesOn ? { spaces: true } : {}),
+            ...(builtKnowledge?.enabled ? { knowledgeHub: true } : {}),
             multiUserGroups: true,
             ...(options.reviewConfigPath ? { localReview: true } : {}),
         };
@@ -236,15 +237,20 @@ export function createBotRuntimeServer(options) {
             key,
             dataDir: config.dataDir,
             config: knowledgeConfig,
-            legacy: { protectKnowledgeGit: url => appConnections?.protectKnowledgeGit(url) ?? Promise.resolve() },
+            legacy: {
+                protectKnowledgeGit: (url, accountId) => appConnections?.protectKnowledgeGit(url, accountId) ?? Promise.resolve(),
+                assertKnowledgeGitAvailable: (url, accountId) => appConnections?.assertKnowledgeGitAvailable(url, accountId),
+            },
             network: {
                 ...(config.intranetHostAllowlist ? { allowlist: config.intranetHostAllowlist } : {}),
+                excludedHosts: [config.platformOrigin, config.publicEndpoint].flatMap(url => url ? [new URL(url).hostname] : []),
                 ...(options.connectorNetwork?.resolve ? { resolve: options.connectorNetwork.resolve } : {}),
             },
             now: () => getTime().now,
             transferRecords: ledger.spaceTransfers,
             ...options.knowledgeService,
         });
+        appConnections?.setKnowledgeGitGuard((scope, url) => builtKnowledge.hasGitTarget(scope, url));
     }
     const spaceKnowledge = spacesOn ? options.spaceKnowledge ?? builtKnowledge : undefined;
     const admission = new BotAdmissionController({
@@ -732,11 +738,14 @@ export function createBotRuntimeServer(options) {
         : null;
     const observe = createUpgradeObserver({ engine, server, ledger, browser, computerBridge }, getNodeCapabilities(), control && {
         backgroundBusy: () => !!(notificationsRef?.hasPending || platformSyncRef?.hasBackgroundWork || taskFiles?.hasActiveWork
-            || appConnections?.hasActiveWork || cli?.hasActiveWork || google?.hasActiveWork || mcp?.hasActiveWork),
+            || builtKnowledge?.hasActiveWork || appConnections?.hasActiveWork || cli?.hasActiveWork || google?.hasActiveWork || mcp?.hasActiveWork),
         checkKnowledgeSchema() {
             knowledgeDb?.prepare("SELECT connection_id,revision,sealed FROM knowledge_connections LIMIT 0").get();
             knowledgeDb?.prepare("SELECT flow_id,session_hash,binding_revision FROM knowledge_oauth_flows LIMIT 0").get();
             knowledgeDb?.prepare("SELECT storage_key,binding_key,status FROM knowledge_replicas LIMIT 0").get();
+            knowledgeDb?.prepare("SELECT library_id,revision,sealed FROM knowledge_catalog LIMIT 0").get();
+            knowledgeDb?.prepare("SELECT preview_id,scope,state FROM knowledge_receipts LIMIT 0").get();
+            knowledgeDb?.prepare("SELECT scope,at,state FROM knowledge_events LIMIT 0").get();
         },
     });
     if (syncEnabled) {

@@ -1,25 +1,39 @@
+import { type BotKnowledgeBrowseResponse } from "@dsh-mobile/protocol";
 import { type KnowledgeSession } from "./knowledge-scope.ts";
-import { type KnowledgeGitOptions } from "./knowledge-git.ts";
+import { KnowledgeGit, type KnowledgeGitOptions } from "./knowledge-git.ts";
+type Replica = {
+    redact: (value: string) => string;
+    git: KnowledgeGit;
+    check?: () => void;
+    active?: Promise<void>;
+    cleanup?: Promise<void>;
+    controller: AbortController;
+    verified?: {
+        commit: string;
+        lastSyncedAt: number;
+        stale: boolean;
+    };
+};
 type Query = {
     path: string;
 } | {
     query: string;
 };
+type Legacy = {
+    protectKnowledgeGit(url: string, ownerAccountId?: string): Promise<void>;
+};
 /** One registry per node. Only trusted provisioning supplies pinned remotes and credentials. */
 export declare class KnowledgeNode {
     #private;
-    constructor(legacy: {
-        protectKnowledgeGit(url: string): Promise<void>;
-    });
-    attach(current: KnowledgeSession, libraryId: string, options: Omit<KnowledgeGitOptions, "storageKey" | "check">): Promise<() => Promise<void>>;
+    constructor(legacy: Legacy);
+    attach(current: KnowledgeSession, libraryId: string, options: Omit<KnowledgeGitOptions, "storageKey" | "check">, ownerAccountId?: string): Promise<() => Promise<void>>;
     /** Node-internal status by binding key, for owner views. Never exposes paths or content. */
     describe(key: string): {
         attached: boolean;
-        verified?: {
-            lastSyncedAt: number;
-            stale: boolean;
-        };
+        verified?: Replica["verified"];
     };
+    /** Inspect the pinned branch without fetching, updating the index or advancing lastSyncedAt. */
+    remoteHead(current: KnowledgeSession, libraryId: string, signal: AbortSignal): Promise<string>;
     sync(current: KnowledgeSession, libraryId: string): Promise<{
         readonly status: "conflict";
         readonly reason: "local-changes" | "pending-local" | "diverged";
@@ -52,6 +66,10 @@ export declare class KnowledgeNode {
             modifiedAt: number;
         }[];
     }>;
+    browse(current: KnowledgeSession, libraryId: string, { prefix, cursor }?: {
+        prefix?: string;
+        cursor?: string;
+    }): Promise<BotKnowledgeBrowseResponse>;
     /** Complete restricted tool set for either interactive or scheduled reads. Never merge legacy/MCP tools. */
     tools(current: KnowledgeSession, libraryId: string): {
         knowledge_read?: undefined;

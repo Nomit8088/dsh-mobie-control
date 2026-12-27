@@ -608,10 +608,10 @@ export declare const gitlabResultSchema: z.ZodObject<{
         kind: z.ZodEnum<{
             project: "project";
             file: "file";
+            commit: "commit";
             branch: "branch";
             issue: "issue";
             tree_entry: "tree_entry";
-            commit: "commit";
             merge_request: "merge_request";
             pipeline: "pipeline";
             job: "job";

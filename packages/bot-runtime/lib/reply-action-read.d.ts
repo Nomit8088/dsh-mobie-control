@@ -34,7 +34,7 @@ export declare function issueRequest({ instanceId, projectId, iid }: ReplyIssue)
 export declare function verifiedIssue(target: ReplyIssue, raw: unknown, connections: BotAppConnections, actor: AppConnectorAccess, signal: AbortSignal, assertAccess: () => void): Promise<{
     issue: ReplyIssue;
     item: {
-        kind: "project" | "file" | "branch" | "issue" | "tree_entry" | "commit" | "merge_request" | "pipeline" | "job" | "note" | "blob";
+        kind: "project" | "file" | "commit" | "branch" | "issue" | "tree_entry" | "merge_request" | "pipeline" | "job" | "note" | "blob";
         id?: string | number | undefined;
         iid?: number | undefined;
         projectId?: number | undefined;

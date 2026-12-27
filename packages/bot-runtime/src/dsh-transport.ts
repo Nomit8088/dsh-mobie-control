@@ -8,6 +8,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import {
   BOT_CAP_DSH_TIMELINE_READ, BOT_DSH_CONFIG, BOT_DSH_CONFIG_HEADER,
   BOT_DSH_DISPATCH_WATCH, BOT_DSH_DISPATCH_WATCH_HEADER,
+  BOT_DSH_KNOWLEDGE, BOT_DSH_KNOWLEDGE_HEADER,
   BOT_DSH_PATH, BOT_DSH_OBSERVE, BOT_DSH_OBSERVE_HEADER, BOT_DSH_TIMELINE_HEADER, BOT_TASK_PATH, parseBotTaskEndpoint, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES,
   BOT_DSH_CONFIG_ROUTE_HEADER, type BotDispatchRoute, isPlatformBase64url, isTailnetHost, parseBotDshEndpoint,
 } from "@dsh-mobile/protocol";
@@ -16,6 +17,7 @@ export interface DshSocket {
   readonly observeAdvertised?: boolean;
   readonly timelineAdvertised?: boolean;
   readonly configAdvertised?: boolean;
+  readonly knowledgeAdvertised?: boolean;
   readonly dispatchWatchAdvertised?: boolean;
   readonly configRoute?: BotDispatchRoute;
   send(text: string): void;
@@ -168,6 +170,7 @@ class TextWebSocket implements DshSocket {
   observeAdvertised = false;
   timelineAdvertised = false;
   configAdvertised = false;
+  knowledgeAdvertised = false;
   dispatchWatchAdvertised = false;
   configRoute?: BotDispatchRoute;
   readonly #ws: WebSocket;
@@ -319,6 +322,7 @@ export async function openDirectDshSocket(
       direct.observeAdvertised = !target.taskVersion && response.headers[BOT_DSH_OBSERVE_HEADER] === BOT_DSH_OBSERVE;
       direct.timelineAdvertised = !target.taskVersion && response.headers[BOT_DSH_TIMELINE_HEADER] === BOT_CAP_DSH_TIMELINE_READ;
       direct.configAdvertised = !target.taskVersion && response.headers[BOT_DSH_CONFIG_HEADER] === BOT_DSH_CONFIG;
+      direct.knowledgeAdvertised = direct.configAdvertised && response.headers[BOT_DSH_KNOWLEDGE_HEADER] === BOT_DSH_KNOWLEDGE;
       direct.dispatchWatchAdvertised = direct.configAdvertised && response.headers[BOT_DSH_DISPATCH_WATCH_HEADER] === BOT_DSH_DISPATCH_WATCH;
       const route = response.headers[BOT_DSH_CONFIG_ROUTE_HEADER];
       if (direct.configAdvertised && (route === 'personal' || route === 'ordinary')) direct.configRoute = route;

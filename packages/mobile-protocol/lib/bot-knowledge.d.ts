@@ -13,7 +13,11 @@ import { type BotKnowledgeAction, type BotKnowledgeProvider } from "./bot-spaces
  * as `permission/denied` with message `knowledge/<reason>` (see {@link BOT_KNOWLEDGE_REASONS}).
  */
 export declare const BOT_CAP_KNOWLEDGE: "bot/v1/knowledge";
-export declare const BOT_KNOWLEDGE_RPC_METHODS: readonly ["bot/knowledge/list", "bot/knowledge/connection", "bot/knowledge/roots", "bot/knowledge/roots/select", "bot/knowledge/query", "bot/knowledge/sync", "bot/knowledge/template/preview", "bot/knowledge/template/confirm"];
+export declare const BOT_CAP_KNOWLEDGE_HUB: "bot/v1/knowledge-hub";
+export declare const BOT_KNOWLEDGE_HUB_RPC_METHODS: readonly ["bot/knowledge/catalog", "bot/knowledge/register", "bot/knowledge/forget", "bot/knowledge/default", "bot/knowledge/settings", "bot/knowledge/browse", "bot/knowledge/status", "bot/knowledge/pull", "bot/knowledge/preview", "bot/knowledge/confirm", "bot/knowledge/receipt"];
+export type BotKnowledgeHubRpcMethod = (typeof BOT_KNOWLEDGE_HUB_RPC_METHODS)[number];
+export declare function isBotKnowledgeHubRpcMethod(method: unknown): method is BotKnowledgeHubRpcMethod;
+export declare const BOT_KNOWLEDGE_RPC_METHODS: readonly ["bot/knowledge/list", "bot/knowledge/connection", "bot/knowledge/roots", "bot/knowledge/roots/select", "bot/knowledge/query", "bot/knowledge/sync", "bot/knowledge/template/preview", "bot/knowledge/template/confirm", "bot/knowledge/catalog", "bot/knowledge/register", "bot/knowledge/forget", "bot/knowledge/default", "bot/knowledge/settings", "bot/knowledge/browse", "bot/knowledge/status", "bot/knowledge/pull", "bot/knowledge/preview", "bot/knowledge/confirm", "bot/knowledge/receipt"];
 export type BotKnowledgeRpcMethod = (typeof BOT_KNOWLEDGE_RPC_METHODS)[number];
 export declare function isBotKnowledgeRpcMethod(method: unknown): method is BotKnowledgeRpcMethod;
 /**
@@ -31,6 +35,8 @@ export type BotKnowledgeTemplate = (typeof BOT_KNOWLEDGE_TEMPLATES)[number];
 export declare const BOT_KNOWLEDGE_CONNECTION_ACTIONS: readonly ["view", "connect", "disconnect"];
 export type BotKnowledgeConnectionAction = (typeof BOT_KNOWLEDGE_CONNECTION_ACTIONS)[number];
 export declare const BOT_KNOWLEDGE_MAX_LIBRARIES = 32;
+/** Owner registrations plus preconfigured libraries across spaces. */
+export declare const BOT_KNOWLEDGE_MAX_CATALOG: number;
 export declare const BOT_KNOWLEDGE_MAX_ROOTS = 64;
 export declare const BOT_KNOWLEDGE_MAX_ITEMS = 100;
 export declare const BOT_KNOWLEDGE_TITLE_MAX = 512;
@@ -138,6 +144,128 @@ export interface BotKnowledgeTemplateConfirmResponse {
     /** Present exactly for `written`. */
     readonly pageId?: string;
 }
+export interface BotKnowledgeCatalogArgs {
+    readonly threadId: string;
+    readonly spaceId?: string;
+}
+export type BotKnowledgeWriteMode = "read" | "bot" | "dsh";
+interface LibrarySettings {
+    readonly mode: BotKnowledgeWriteMode;
+    readonly autoSync: boolean;
+    readonly suggest: boolean;
+}
+export interface BotKnowledgeCatalogItem extends LibrarySettings {
+    readonly libraryId: string;
+    readonly provider: BotKnowledgeProvider;
+    readonly label: string;
+    readonly revision: number;
+    /** Preconfigured by the operator. Credentials and repository URLs stay on the node. */
+    readonly managed: boolean;
+    readonly branch?: string;
+    readonly notesSubdir?: string;
+}
+export interface BotKnowledgeCatalogResponse {
+    readonly items: readonly BotKnowledgeCatalogItem[];
+    readonly notionAvailable: boolean;
+    readonly defaultSpaceId?: string;
+}
+export type BotKnowledgeRegisterArgs = BotKnowledgeCatalogArgs & ({
+    readonly provider: "notion";
+    readonly label: string;
+} | {
+    readonly provider: "obsidian";
+    readonly label: string;
+    readonly remoteUrl: string;
+    readonly branch: string;
+    readonly notesSubdir?: string;
+    readonly token?: string;
+    readonly intranet?: boolean;
+});
+export interface BotKnowledgeRegisterResponse {
+    readonly item: BotKnowledgeCatalogItem;
+}
+export interface BotKnowledgeForgetArgs extends BotKnowledgeCatalogArgs {
+    readonly libraryId: string;
+    readonly expectedRevision: number;
+}
+export interface BotKnowledgeForgetResponse {
+    readonly removed: true;
+}
+export interface BotKnowledgeDefaultResponse {
+    readonly defaultSpaceId: string | null;
+}
+export type BotKnowledgeDefaultArgs = BotKnowledgeCatalogArgs & BotKnowledgeDefaultResponse;
+export interface BotKnowledgeSettingsArgs extends LibraryArgs, LibrarySettings {
+    readonly expectedRevision: number;
+}
+export type BotKnowledgeSettingsResponse = BotKnowledgeRegisterResponse;
+export interface BotKnowledgeBrowseArgs extends LibraryArgs {
+    readonly prefix?: string;
+    readonly cursor?: string;
+}
+export interface BotKnowledgeEntry {
+    readonly kind: "folder" | "note";
+    readonly ref: string;
+    readonly title: string;
+}
+export interface BotKnowledgeBrowseResponse {
+    readonly items: readonly BotKnowledgeEntry[];
+    readonly nextCursor?: string;
+    readonly freshness: "fresh" | "stale";
+    readonly lastSyncedAt?: number;
+}
+export type BotKnowledgeStatusArgs = LibraryArgs;
+export interface BotKnowledgeStatusResponse {
+    readonly botCommit?: string;
+    readonly remoteCommit?: string;
+    readonly lastSyncedAt?: number;
+    readonly hosts: readonly {
+        readonly hostId: string;
+        readonly label: string;
+        readonly commit?: string;
+        readonly state: "current" | "behind" | "dirty" | "offline" | "unknown" | "conflict";
+    }[];
+    readonly events: readonly {
+        readonly at: number;
+        readonly state: string;
+        readonly commit?: string;
+    }[];
+}
+export interface BotKnowledgePullArgs extends LibraryArgs {
+    readonly hostId: string;
+    readonly baseVersion: string;
+}
+export interface BotKnowledgePullResponse {
+    readonly state: "pulled" | "conflict" | "failed" | "unknown";
+    readonly commit?: string;
+}
+interface NoteDraft {
+    readonly libraryId: string;
+    readonly ref: string;
+    readonly title: string;
+    /** Exact content for the confirmed write, including whitespace. */
+    readonly text: string;
+    readonly hostId?: string;
+}
+export type BotKnowledgePreviewArgs = LibraryArgs & NoteDraft;
+export interface BotKnowledgePreviewResponse extends NoteDraft {
+    readonly previewId: string;
+    readonly mode: "bot" | "dsh";
+    readonly baseVersion: string;
+    readonly expiresAt: number;
+}
+export type BotKnowledgeConfirmArgs = BotKnowledgeTemplateConfirmArgs;
+export interface BotKnowledgeReceiptArgs extends LibraryArgs {
+    readonly previewId: string;
+}
+export interface BotKnowledgeConfirmResponse {
+    readonly previewId: string;
+    readonly state: "cancelled" | "written" | "pushed" | "indexed" | "conflict" | "unknown" | "pending" | "failed";
+    /** For an unknown Git outcome this is a candidate commit, not proof of delivery. */
+    readonly commit?: string;
+    readonly pageId?: string;
+}
+export type BotKnowledgeReceiptResponse = BotKnowledgeConfirmResponse;
 export interface BotKnowledgeRpcArgsMap {
     "bot/knowledge/list": BotKnowledgeListArgs;
     "bot/knowledge/connection": BotKnowledgeConnectionArgs;
@@ -147,11 +275,27 @@ export interface BotKnowledgeRpcArgsMap {
     "bot/knowledge/sync": BotKnowledgeSyncArgs;
     "bot/knowledge/template/preview": BotKnowledgeTemplatePreviewArgs;
     "bot/knowledge/template/confirm": BotKnowledgeTemplateConfirmArgs;
+    "bot/knowledge/catalog": BotKnowledgeCatalogArgs;
+    "bot/knowledge/register": BotKnowledgeRegisterArgs;
+    "bot/knowledge/forget": BotKnowledgeForgetArgs;
+    "bot/knowledge/default": BotKnowledgeDefaultArgs;
+    "bot/knowledge/settings": BotKnowledgeSettingsArgs;
+    "bot/knowledge/browse": BotKnowledgeBrowseArgs;
+    "bot/knowledge/status": BotKnowledgeStatusArgs;
+    "bot/knowledge/pull": BotKnowledgePullArgs;
+    "bot/knowledge/preview": BotKnowledgePreviewArgs;
+    "bot/knowledge/confirm": BotKnowledgeConfirmArgs;
+    "bot/knowledge/receipt": BotKnowledgeReceiptArgs;
 }
 /** Note paths and page IDs: printable, no traversal, bounded. */
 export declare function isBotKnowledgeRef(value: unknown): value is string;
+export declare function isBotKnowledgeCommit(value: unknown): value is string;
+export declare function isBotKnowledgeBranch(value: unknown): value is string;
+/** Both Git writers must be able to address the exact path shown at confirmation. */
+export declare function isKnowledgeWritePath(v: unknown): v is string;
+export declare const isKnowledgeWriteText: (v: unknown) => v is string;
 export declare function checkBotKnowledgeLibraryView(value: unknown): value is BotKnowledgeLibraryView;
-export declare function parseBotKnowledgeRpcArgs(method: BotKnowledgeRpcMethod, value: unknown): unknown;
+export declare function parseBotKnowledgeRpcArgs<M extends BotKnowledgeRpcMethod>(method: M, value: unknown): BotKnowledgeRpcArgsMap[M] | null;
 export declare function parseBotKnowledgeListResponse(value: unknown): BotKnowledgeListResponse | null;
 export declare function parseBotKnowledgeConnectionResponse(value: unknown): BotKnowledgeConnectionResponse | null;
 export declare function parseBotKnowledgeRootsResponse(value: unknown): BotKnowledgeRootsResponse | null;
@@ -160,4 +304,15 @@ export declare function parseBotKnowledgeQueryResponse(value: unknown): BotKnowl
 export declare function parseBotKnowledgeSyncResponse(value: unknown): BotKnowledgeSyncResponse | null;
 export declare function parseBotKnowledgeTemplatePreviewResponse(value: unknown): BotKnowledgeTemplatePreviewResponse | null;
 export declare function parseBotKnowledgeTemplateConfirmResponse(value: unknown): BotKnowledgeTemplateConfirmResponse | null;
+export declare function parseBotKnowledgeCatalogResponse(value: unknown): BotKnowledgeCatalogResponse | null;
+export declare function parseBotKnowledgeRegisterResponse(value: unknown): BotKnowledgeRegisterResponse | null;
+export declare const parseBotKnowledgeSettingsResponse: typeof parseBotKnowledgeRegisterResponse;
+export declare function parseBotKnowledgeForgetResponse(value: unknown): BotKnowledgeForgetResponse | null;
+export declare function parseBotKnowledgeDefaultResponse(value: unknown): BotKnowledgeDefaultResponse | null;
+export declare function parseBotKnowledgeBrowseResponse(value: unknown): BotKnowledgeBrowseResponse | null;
+export declare function parseBotKnowledgeStatusResponse(value: unknown): BotKnowledgeStatusResponse | null;
+export declare function parseBotKnowledgePullResponse(value: unknown): BotKnowledgePullResponse | null;
+export declare function parseBotKnowledgePreviewResponse(value: unknown): BotKnowledgePreviewResponse | null;
+export declare function parseBotKnowledgeConfirmResponse(value: unknown): BotKnowledgeConfirmResponse | null;
+export declare const parseBotKnowledgeReceiptResponse: typeof parseBotKnowledgeConfirmResponse;
 export {};

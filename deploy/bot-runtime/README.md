@@ -4,7 +4,7 @@
 
 ## 安全与架构边界
 
-1. **与 Gateway 公网 origin 严格分离**：Gateway 主反代（`deploy/Caddyfile`）拒绝一切 WebSocket 升级；Bot 节点的 `/bot/v1` WSS 必须通过独立子域名暴露（见 [Caddyfile.bot.example](./Caddyfile.bot.example)），公网放行 `/bot/v1`、可选 Google OAuth 回调（`/oauth/google/callback`）以及自定义远程 MCP OAuth 路由（`/oauth/mcp/callback`、`/oauth/mcp/client-metadata.json`）。`/healthz` 和其他内部路径仍只供节点侧使用。
+1. Gateway 主反代（`deploy/Caddyfile`）拒绝一切 WebSocket 升级。Bot 节点的 `/bot/v1` WSS 使用独立子域名（见 [Caddyfile.bot.example](./Caddyfile.bot.example)）。按需放行 Google OAuth 回调（`/oauth/google/callback`）、[Notion 知识库授权](#notion-知识库授权)和自定义远程 MCP OAuth 路由（`/oauth/mcp/callback`、`/oauth/mcp/client-metadata.json`）。`/healthz` 和其他内部路径仍只供节点侧使用。
 2. **非 root 最小权限**：容器固定以 `10001:10001` 运行，应用层只读挂载（`read_only: true`、`cap_drop: [ALL]`、`no-new-privileges:true`），严禁挂载宿主机家目录、SSH 密钥或 `/var/run/docker.sock`。
 3. **单写者约束**：`ledger.sqlite` 与 `mastra.sqlite` 均使用本地 SQLite WAL，同一数据卷严禁多副本并发写入（`replicas: 1`）。
 4. **零敏感信息外泄**：Bot 系统提示词（`systemPrompt`）与模型供应商 API Key 仅存放于 Bot 节点本地 `/etc/cetus-bot/` 与本地环境变量中，绝不上传至 Gateway。
@@ -327,22 +327,32 @@ Bot 节点负责连接器和远程 MCP 的凭据与执行。Gateway 通过账号
 
 ### 空间与知识库（P6、P7，默认关闭）
 
-`spaces.enabled: true` 打开空间路由，账号签名策略带 `spaces` 段后才协商。`spaces.knowledge` 由 [knowledge-service](../../packages/bot-runtime/src/knowledge-service.ts) 严格校验，配置中不允许出现令牌或密钥，非 HTTPS 地址与未知键均拒绝：
+`spaces.enabled: true` 打开空间路由。新版个人 Bot 所有者可在首个空间授权前登记知识库，访问内容仍需签名空间策略。`spaces.knowledge` 由 [knowledge-service](../../packages/bot-runtime/src/knowledge-service.ts) 严格校验，配置中不允许出现令牌或密钥，非 HTTPS 地址与未知键均拒绝。
 
 ```json
 { "spaces": { "enabled": true, "knowledge": { "enabled": true,
-  "notion": { "clientId": "cetus-node-notion", "redirectUri": "https://node.example.com/oauth/notion/callback",
-              "authorizeUrl": "https://api.notion.com/v1/oauth/authorize", "pkce": true },
+  "notion": { "clientId": "your-notion-oauth-client-id", "redirectUri": "https://node.example.com/oauth/notion/callback" },
   "obsidian": { "libraries": [
     { "libraryId": "lib_dev_kb", "accountIds": ["acc_owner"], "botIds": ["bot_dev"],
       "remoteUrl": "https://git.example.com/team/kb.git", "branch": "main", "notesSubdir": "notes",
       "credentialEnv": "CETUS_KB_DEV_TOKEN", "intranet": false } ] } } } }
 ```
 
-- Obsidian 库必须列出 `accountIds`，名单外的账号即使在签名策略中写了同一库 ID 也不会克隆、保护或读取。只读凭据从 `credentialEnv` 读取，远端经连接器目的地解析固定地址，`intranet: true` 才走内网白名单。
+- 上例的预配 Obsidian 库必须列出 `accountIds`，名单外的账号即使在签名策略中写了同一库 ID 也不会克隆、保护或读取。只读凭据从 `credentialEnv` 读取，远端经连接器目的地解析固定地址，`intranet: true` 才走内网白名单。
+- 只使用[手机自建 Git 库](../../docs/app/usage.md#知识库)时可省略 `obsidian` 和 `notion` 两段。保留 `spaces.enabled`、`spaces.knowledge.enabled` 和节点连接器加密密钥。Bot Git 工作进程需 POSIX 与支持固定地址的 Git。默认使用只读令牌。仅选择 Bot 写入的库需要给节点提供可推送的凭据。仅由电脑写入时，在[对应电脑上](../../docs/bridge/development.md#知识库主机副本)独立配置。仓库目录、令牌和加密密钥应限制为服务账号可读。
 - 知识状态保存在 `dataDir/knowledge.sqlite`，令牌以 `connectorEncryptionKey` 派生的子密钥加密。备份时与 `ledger.sqlite` 一同处理。
-- Notion 上游尚无生产实现，未注入时 Notion 库不可用。真实授权、页面类型与撤权须另行验证。
 - 回退时关闭 `spaces.enabled`，节点拒绝已绑定话题，保留空间表与 `knowledge.sqlite`。
+
+#### Notion 知识库授权
+
+1. 在 [Notion 开发者门户](https://app.notion.com/developers/connections)创建 OAuth 集成，启用读取内容。需要创建子页时再启用插入内容。登记精确的 `https://<Bot 公网域名>/oauth/notion/callback`，将同一 URL 和客户端 ID 填入上述 `spaces.knowledge.notion`。`BOT_PUBLIC_ORIGIN` 应为同一 HTTPS 源站，默认从 `publicEndpoint` 推导。保留默认授权地址并省略 `pkce`，公开的[授权码交换接口](https://developers.notion.com/reference/create-a-token)使用客户端密钥和 HTTP Basic。
+2. 将 OAuth 客户端密钥单独写入 `BOT_CONFIG_DIR` 下仅节点服务账号可读的 `notion-client-secret` 文件，在节点环境文件中设置 `BOT_NOTION_CLIENT_SECRET_FILE=/etc/cetus-bot/notion-client-secret`。[部署入口](./entrypoint.mjs)在空间、知识库、Notion 配置和密钥文件路径都已启用时加载[专属适配器](../../packages/bot-runtime/src/notion-api.ts)。未提供密钥路径时 Notion 保持不可用。访问和刷新令牌仅以密文存于节点，刷新时核对授权身份和工作区。
+3. 在 [Bot 域名反代](./Caddyfile.bot.example)放行 `GET /oauth/notion/start` 和 `GET /oauth/notion/callback`，保留查询串、`Cookie` 和 `Set-Cookie`，在所有代理层关闭这两条路由的访问日志和缓存。此适配器只向 `https://api.notion.com` 发送请求。核对启动日志 `connectors=` 中的 `notion`，从回环与公网分别请求不带参数的两个路径，已启用时都应返回 HTTP 400。公网单独返回 404 时检查反代，回环也返回 404 时先核对节点配置和密钥路径。
+4. 给本人账号启用 `connectors`，在个人空间为目标库授权 `manage` 和 `read`。本人在 App 发起连接，在同一浏览器使用 Notion 页面选择器授权，回到同一 App 会话确认连接并选根页。链接限时且仅能用一次，请勿转发。候选来自 [Notion 标题搜索](https://developers.notion.com/reference/post-search)，索引可能延迟，列表缺页时稍后刷新。断开连接会清除节点凭据，要撤销上游授权还需在 Notion 移除集成。
+
+节点逐级验证页面归属并分页读取文字块。只搜索根及其后代的标题，正文返回前重读比对。数据库、附件、同步块、提及和不支持的内容不展开，无法完整验证时拒绝读取。
+
+新登记的库要在空间中授予 `write` 并在库设置中选择 Bot 写入。经本人逐次确认后，节点只在所选根页下直接新建子页。[公开 API](https://developers.notion.com/reference/post-page)没有原子条件建页或可提前验证的逐页插入许可。节点在提交前复查根页和版本，Notion 在创建时检查插入权限。并发变更仍可能发生。回包丢失或读回的父页、标题、正文不符时结果为 `unknown`，请到 Notion 核对，切勿自动重发。真实账号授权、页面移动和撤权仍需在部署环境验收。
 
 ## Admin 专属 Mac mini 宿主机电脑控制桥接（可选）
 

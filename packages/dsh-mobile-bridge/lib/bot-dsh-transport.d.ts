@@ -13,6 +13,7 @@ export declare class BotDshHandshake {
     private transcript?;
     observeScope?: string;
     timelineScope?: string;
+    knowledgeScope?: string;
     configScope?: string;
     configLease?: PlatformSigned<"bot-dsh-config-lease">;
     configMandatory: boolean;
@@ -29,7 +30,7 @@ export declare class BotDshHandshake {
     channel: BindChannel | undefined;
     constructor(admission: PlatformAdmissionGate, signer: Ed25519Signer, tasks?: boolean, taskWrites?: boolean, bindRefusal?: boolean, expectedRoute?: "ordinary" | "personal");
     private checkOfferAdmission;
-    offer(raw: unknown, allowObserve?: boolean, allowConfig?: boolean): BotDshBridgeReply | BotTaskChallenge | BindRefusalChallenge;
+    offer(raw: unknown, allowObserve?: boolean, allowConfig?: boolean, allowKnowledge?: boolean): BotDshBridgeReply | BotTaskChallenge | BindRefusalChallenge;
     hello(raw: unknown): {
         lease: BotLease;
         configLease?: PlatformSigned<"bot-dsh-config-lease">;
@@ -43,6 +44,7 @@ export declare class BotDshHandshake {
 export interface BotDshRequestScope {
     readonly observeScope?: string;
     readonly timelineScope?: string;
+    readonly knowledgeScope?: string;
     readonly configScope?: string;
     readonly configLease?: PlatformSigned<"bot-dsh-config-lease">;
     readonly configMandatory?: boolean;
@@ -68,6 +70,7 @@ export interface BotDshRequestScope {
 export interface BotDshTransportOptions {
     readonly allowObserve?: boolean;
     readonly allowConfig?: boolean;
+    readonly allowKnowledge?: boolean;
     /** Advertise and allow zero-content `dispatch/watch` event hints on config sockets. */
     readonly allowDispatchWatch?: boolean;
     /** True only when the Bot Runtime advertised `x-cetus-dispatch-watch: dispatch/watch-v1` on upgrade. */

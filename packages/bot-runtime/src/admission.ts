@@ -47,7 +47,7 @@ import {
   BOT_DEFAULT_LIMITS,
   BOT_CAP_GROUPS,
   BOT_CAP_GROUP_SENDER_NAME,
-  BOT_CAP_KNOWLEDGE,
+  BOT_CAP_KNOWLEDGE, BOT_CAP_KNOWLEDGE_HUB,
   BOT_CAP_SPACES,
   BOT_CAP_MULTI_USER_GROUPS,
   BOT_SHARED_GROUP_ANCHOR,
@@ -1725,10 +1725,15 @@ export class BotNodeHandshakeSession {
     const nodeCaps = this.#controller.getNodeCapabilities();
     const managedSpace = this.#offeredCaps.includes(BOT_CAP_MANAGED_SKILLS) && this.#offeredCaps.includes(BOT_CAP_SKILLS)
       && this.#controller.supportsSkills() ? this.#controller.managedSkillSpace(lease.accountId, lease.botId) : undefined;
-    // P7: spaces need the node switch and a signed `spaces` section for this account; never on the shared group anchor.
+    // An owner can provision a library before the first signed space exists. No read, sync or
+    // write is possible until its resource is included in a live, signed space policy.
+    const hubOffered = admission.kind === "personal" && nodeCaps.knowledgeHub === true && admission.localBot.ownerAccountId === lease.accountId
+      && this.#controller.knowledgeEnabled() && scope.permissions.connectors === true && !scope.threadId.startsWith("group:")
+      && !isBotCoordTopicId(scope.threadId) && this.#offeredCaps.includes(BOT_CAP_KNOWLEDGE_HUB)
+      && this.#offeredCaps.includes(BOT_CAP_KNOWLEDGE);
     const spacesOffered = admission.kind === "personal" && this.#controller.spacesEnabled() && !lease.groupScope
       && lease.botId !== BOT_SHARED_GROUP_ANCHOR && this.#offeredCaps.includes(BOT_CAP_SPACES)
-      && admission.accountPolicy.spaces !== undefined;
+      && (admission.accountPolicy.spaces !== undefined || hubOffered);
     const autoReview = this.#controller.autoReviewStage(lease.accountId);
     const negotiatedCaps = this.#offeredCaps.filter(cap => {
       if (admission.kind === "shared") return cap === BOT_CAP_CORE || cap === BOT_CAP_GROUPS || cap === BOT_CAP_MULTI_USER_GROUPS;
@@ -1748,6 +1753,7 @@ export class BotNodeHandshakeSession {
           && this.#controller.privateChatEnabled(lease.accountId, cap === BOT_CAP_PRIVATE_LEGACY_LIVE ? BOT_CAP_PRIVATE_APPROVAL : cap === BOT_CAP_DISPATCH_RECEIPTS ? BOT_CAP_DISPATCH_CONFIG : cap);
       }
       if (cap === BOT_CAP_SPACES) return spacesOffered;
+      if (cap === BOT_CAP_KNOWLEDGE_HUB) return spacesOffered && hubOffered;
       if (cap === BOT_CAP_KNOWLEDGE) return spacesOffered && this.#controller.knowledgeEnabled() && scope.permissions.connectors;
       if (cap === BOT_CAP_MULTI_USER_GROUPS) return false;
       if (cap === BOT_CAP_GROUPS) return Boolean(admission.localBot.ownerAccountId === lease.accountId && scope.allowedModels.length);
@@ -1870,6 +1876,7 @@ export class BotNodeHandshakeSession {
       ...(negotiatedCaps.includes(BOT_CAP_PERSONAL) ? { personal: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_SPACES) ? { spaces: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_SPACES) && negotiatedCaps.includes(BOT_CAP_KNOWLEDGE) ? { knowledge: true as const } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_KNOWLEDGE_HUB) ? { knowledgeHub: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_COMPUTER) && computerContext ? { computer: computerContext } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_TURN_STATUS) ? { turnStatus: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_PRIVATE_RECORDS) ? { privateRecords: true as const } : {}),

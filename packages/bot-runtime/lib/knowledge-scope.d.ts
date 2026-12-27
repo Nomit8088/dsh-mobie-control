@@ -30,6 +30,10 @@ export type KnowledgeSession = () => {
     readonly owner: boolean;
     readonly capability: boolean;
     readonly connectors: boolean;
+    /** Stamped only by the node after negotiating hub access with the private owner. */
+    readonly hub?: true;
+    readonly intranet?: boolean;
+    readonly hostIds?: readonly string[];
     readonly bindings: readonly KnowledgeBinding[];
 } | undefined;
 export declare function authorizeKnowledge(current: KnowledgeSession, libraryId: string, provider: KnowledgeProvider, action: KnowledgeAction): {

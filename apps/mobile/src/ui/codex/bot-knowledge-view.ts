@@ -2,7 +2,10 @@
  * Pure-TS presentation for P6 knowledge libraries: state labels with reasons and last sync time, and which
  * actions a library offers. Zero React Native imports.
  */
-import type { BotKnowledgeLibraryView, BotKnowledgeState, BotKnowledgeTemplate } from "@dsh-mobile/protocol";
+import {
+  isBotKnowledgeRef, isBotSpaceId, type BotContextV1, type BotKnowledgeCatalogItem, type BotKnowledgeLibraryView,
+  type BotKnowledgeState, type BotKnowledgeStatusResponse, type BotKnowledgeTemplate,
+} from "@dsh-mobile/protocol";
 import { KNOWLEDGE_REASON_TEXT } from "../../store/bot-knowledge.ts";
 import { formatLocalDateTime } from "./bot-ui-helpers.ts";
 import type { BotTaskTone } from "./bot-task-view.ts";
@@ -118,3 +121,52 @@ export const KNOWLEDGE_ACTION_LABELS: Readonly<Record<KnowledgeLibraryAction, st
   query: "查询",
   template: "初始化模板",
 };
+
+export interface KnowledgeNoteRef { spaceId: string; libraryId: string; ref: string }
+export interface KnowledgeCard {
+  item: BotKnowledgeCatalogItem;
+  title: string;
+  views: BotKnowledgeLibraryView[];
+}
+
+/** A catalog entry alone grants no access. Keep each selected space's own view, even for the same library. */
+export function knowledgeCards(items: readonly BotKnowledgeCatalogItem[], views: readonly BotKnowledgeLibraryView[], preferred?: string) {
+  return items.map((item): KnowledgeCard => {
+    const matches = views.filter(view => view.libraryId === item.libraryId && view.provider === item.provider);
+    matches.sort((a, b) => Number(b.spaceId === preferred) - Number(a.spaceId === preferred));
+    const duplicate = items.some(other => other.libraryId !== item.libraryId && other.label === item.label);
+    return { item, title: duplicate ? `${item.label} · ${item.libraryId}` : item.label, views: matches };
+  });
+}
+
+export function readableKnowledge(view?: BotKnowledgeLibraryView): view is BotKnowledgeLibraryView {
+  return !!view && view.actions.includes("read") && (view.state === "ready" || (view.provider === "obsidian" && view.state === "stale"));
+}
+
+export function canPullKnowledge(view: BotKnowledgeLibraryView, status: BotKnowledgeStatusResponse, host: BotKnowledgeStatusResponse["hosts"][number]) {
+  return view.provider === "obsidian" && view.state === "ready" && view.actions.includes("read") && view.actions.includes("sync")
+    && view.actions.includes("manage") && view.actions.includes("write")
+    && !!status.botCommit && status.botCommit === status.remoteCommit && host.state === "behind";
+}
+
+export function knowledgeNoteKey({ spaceId, libraryId, ref }: KnowledgeNoteRef) {
+  return JSON.stringify([spaceId, libraryId, ref]);
+}
+
+export function knowledgeFavoritesKey(platform: { platformId: string | null; platformOrigin: string }, context: BotContextV1) {
+  return "knowledge.favorites.v1." + JSON.stringify([platform.platformOrigin, platform.platformId, context.accountId,
+    context.registrationId, context.nodeId, context.botId]);
+}
+
+/** Secure storage contains only coordinates. The node must authorize a new read before we show a title. */
+export function readKnowledgeFavorites(raw: string | null): KnowledgeNoteRef[] {
+  if (!raw) return [];
+  const rows: unknown = JSON.parse(raw);
+  if (!Array.isArray(rows)) throw new Error("Invalid knowledge favorites");
+  return rows.map(row => {
+    if (!row || !isBotSpaceId(row.spaceId) || !isBotSpaceId(row.libraryId) || !isBotKnowledgeRef(row.ref)) {
+      throw new Error("Invalid knowledge reference");
+    }
+    return { spaceId: row.spaceId, libraryId: row.libraryId, ref: row.ref };
+  });
+}

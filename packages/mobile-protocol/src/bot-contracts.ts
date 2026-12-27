@@ -191,6 +191,8 @@ export interface BotNodeCapabilitiesReport {
   readonly multiUserGroups?: boolean;
   /** P6/P7: node routes spaces and validates the signed `spaces` account section. */
   readonly spaces?: boolean;
+  /** Node supports the hub's expanded Obsidian grants in signed space policies. */
+  readonly knowledgeHub?: boolean;
 }
 
 export interface BotAccountPermissions {
@@ -899,8 +901,10 @@ export interface BotContextV1 {
   readonly taskCommandRead?: true;
   /** P7: negotiated `bot/v1/spaces`; topic routing and `bot/space/*` are available. */
   readonly spaces?: true;
-  /** P6: negotiated `bot/v1/knowledge` (requires `spaces`); `bot/knowledge/*` are available. */
+  /** P6 knowledge operations require `spaces`. */
   readonly knowledge?: true;
+  /** Catalog, settings and confirmed writes require explicit `bot/v1/knowledge-hub` acceptance. */
+  readonly knowledgeHub?: true;
   /** Explicit admin computer control state. Requires {@link BOT_CAP_COMPUTER} plus node and account double-lock. */
   readonly computer?: BotComputerContext;
   /** Explicit node support. Requires {@link BOT_CAP_TURN_STATUS}. */
@@ -1372,8 +1376,9 @@ export const checkBotNodeCapabilitiesReport: Check = v =>
     ...(Object.hasOwn(v, "multiUserGroups") ? { multiUserGroups: isBool } : {}),
     ...(Object.hasOwn(v, "dshDispatch") ? { dshDispatch: isBool } : {}),
     ...(Object.hasOwn(v, "spaces") ? { spaces: isBool } : {}),
+    ...(Object.hasOwn(v, "knowledgeHub") ? { knowledgeHub: isBool } : {}),
     ...(Object.hasOwn(v, "localReview") ? { localReview: literal(true) } : {}),
-  });
+  }) && (v.knowledgeHub !== true || v.spaces === true);
 
 export const checkBotAccountPermissions: Check = v =>
   isPlainRecord(v) && platformExact(v, {

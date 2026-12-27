@@ -12,6 +12,7 @@ export interface BotSpaceActor {
 /** Live account scope the signed projection intersects with. */
 export interface BotSpaceProjectionScope {
     readonly active: boolean;
+    readonly knowledgeHub?: boolean;
     readonly permissions: BotAccountPermissions;
     /** DSH hosts signed in the same account entry. */
     readonly hostIds: ReadonlySet<string>;
@@ -24,7 +25,8 @@ export declare class PlatformBotSpaces {
     private readonly store;
     private readonly control;
     private readonly project;
-    constructor(store: PlatformStore, control: PlatformControl, project: Projection);
+    private readonly supportsKnowledgeHub;
+    constructor(store: PlatformStore, control: PlatformControl, project: Projection, supportsKnowledgeHub?: (nodeId: string) => boolean);
     private get;
     private all;
     private run;

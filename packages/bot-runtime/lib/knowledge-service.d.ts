@@ -3,6 +3,8 @@ import { type BotKnowledgeRpcMethod } from "@dsh-mobile/protocol";
 import type { BotToolMap } from "./capabilities/registry.ts";
 import { type ConnectorDnsLookup } from "./connector-http.ts";
 import type { IntranetHostRule } from "./config.ts";
+import { type KnowledgeCatalogScope } from "./knowledge-catalog.ts";
+import { type KnowledgeHosts } from "./knowledge-operations.ts";
 import { type NotionUpstream } from "./knowledge-notion.ts";
 import { type KnowledgeSession } from "./knowledge-scope.ts";
 import { type ObsidianGitRunner } from "./obsidian-git.ts";
@@ -71,14 +73,12 @@ export interface BotKnowledgeServiceOptions {
     readonly key: Uint8Array;
     readonly dataDir: string;
     readonly config: KnowledgeNodeConfig | undefined;
-    /** Old single-repository Obsidian connections; registration closes them for the same remote. */
+    /** Operator protection is node-wide. Owner registrations only guard that account. */
     readonly legacy: {
-        protectKnowledgeGit(url: string): Promise<void>;
+        protectKnowledgeGit(url: string, ownerAccountId?: string): Promise<void>;
+        assertKnowledgeGitAvailable?(url: string, accountId: string): void;
     };
-    /**
-     * Dedicated Notion upstream. It must provide the revision and atomic conditional create described
-     * by {@link NotionUpstream}; without one the Notion provider stays unavailable.
-     */
+    /** Dedicated OAuth connector. Without the configured upstream no connection action is offered. */
     readonly notionUpstream?: NotionUpstream;
     readonly network?: {
         readonly allowlist?: readonly IntranetHostRule[];
@@ -109,7 +109,9 @@ export interface KnowledgeOAuthResult {
 export declare class BotKnowledgeService {
     #private;
     constructor(options: BotKnowledgeServiceOptions);
+    hasGitTarget(scope: Omit<KnowledgeCatalogScope, "botId">, remoteUrl: string): boolean;
     get enabled(): boolean;
+    get hasActiveWork(): boolean;
     /** Synchronous connection lookup for the policy source. `undefined` = no node record. */
     connection(accountId: string, botId: string, spaceId: string, libraryId: string): KnowledgeConnectionInfo | undefined;
     /**
@@ -118,7 +120,7 @@ export declare class BotKnowledgeService {
      * and removed (or kept and marked `held` when they contain unpublished content).
      */
     applyPolicy(policies: readonly SpacePolicy[]): Promise<void>;
-    handle(method: BotKnowledgeRpcMethod, session: KnowledgeSession, raw: unknown): Promise<unknown>;
+    handle(method: BotKnowledgeRpcMethod, session: KnowledgeSession, raw: unknown, hosts?: KnowledgeHosts): Promise<unknown>;
     /**
      * `GET /oauth/notion/start?state=<start>`: the App opens this link from the connect response. It is
      * single use; it sets a short-lived HttpOnly cookie on `/oauth/notion` and redirects (302) to the

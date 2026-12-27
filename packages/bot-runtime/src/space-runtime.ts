@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import {
-  BOT_CAP_KNOWLEDGE,
+  BOT_CAP_KNOWLEDGE, BOT_CAP_KNOWLEDGE_HUB,
   BOT_CAP_SPACES,
   BOT_KNOWLEDGE_PROVIDER_ACTIONS,
   BOT_SHARED_GROUP_ANCHOR,
@@ -11,6 +11,7 @@ import {
 import type { BotAdmissionController, BotSessionActor } from "./admission.ts";
 import type { BotToolMap } from "./capabilities/registry.ts";
 import type { KnowledgeAction, KnowledgeBinding, KnowledgeSession } from "./knowledge-scope.ts";
+import type { KnowledgeHosts } from "./knowledge-operations.ts";
 import type { BotLedger } from "./ledger.ts";
 import type { BotSpaceMigration } from "./space-migration.ts";
 import { BotSpaceRouter, type SpaceActor, type SpacePolicy, type SpacePolicyEntry, type SpaceRoute } from "./space-scope.ts";
@@ -36,7 +37,7 @@ export interface SpaceKnowledgePort {
   connection(accountId: string, botId: string, spaceId: string, libraryId: string):
     { readonly connectionId: string; readonly connectionRevision: number; readonly connected: boolean } | undefined;
   /** Owner management call. `args` were parsed strictly by the shared protocol. */
-  handle(method: BotKnowledgeRpcMethod, session: KnowledgeSession, args: unknown): Promise<unknown>;
+  handle(method: BotKnowledgeRpcMethod, session: KnowledgeSession, args: unknown, hosts?: KnowledgeHosts): Promise<unknown>;
   /** Read-only tools of a routed turn (`route.spaceId` non-null). Unattended runs get the schedule subset. */
   tools(route: SpaceRoute, options: { readonly unattended: boolean }): BotToolMap;
   transferWriter(): SpaceTransferWriter | undefined;
@@ -172,6 +173,7 @@ export class BotSpaceRuntime {
     }
     const policy: SpacePolicy = Object.freeze({
       platformId, nodeId, accountId, botId, ownerAccountId: owner, revision: account.spaces.revision,
+      intranet: account.permissions.intranetConnectors === true,
       spaces: Object.freeze(spaces), bindings: Object.freeze(bindings),
     });
     this.#cache.set(slot, { key, policy });
@@ -188,6 +190,30 @@ export class BotSpaceRuntime {
   knowledgeNegotiated(session: BotSessionActor): boolean {
     return this.negotiated(session) && this.knowledge !== undefined
       && session.context.knowledge === true && session.context.negotiatedCaps.includes(BOT_CAP_KNOWLEDGE);
+  }
+
+  hubNegotiated(session: BotSessionActor): boolean {
+    return this.knowledgeNegotiated(session) && session.context.knowledgeHub === true
+      && session.context.negotiatedCaps.includes(BOT_CAP_KNOWLEDGE_HUB);
+  }
+
+  /** Catalog bootstrap has no bindings. Content operations always re-resolve a signed space.
+   * A conversational write is additionally pinned to the primary topic, never a temporary route. */
+  hubSession(session: BotSessionActor, actor: SpaceActor, spaceId: string | undefined, conversation: boolean): KnowledgeSession {
+    const bound = conversation ? this.router.route(actor) : undefined;
+    const select = spaceId ? this.manageSession(actor, spaceId) : undefined;
+    return () => {
+      const live = actor();
+      if (!this.hubNegotiated(session) || !live?.private || !live.connectors || !live.capability
+        || this.#admission.getBotConfig(live.botId)?.ownerAccountId !== live.accountId) return undefined;
+      if (!spaceId) return { ...live, owner: true, spaceId: "", bindings: [], scopeRevision: 1, hub: true };
+      if (bound && (bound.mode !== "primary" || bound.spaceId !== spaceId)) return undefined;
+      const scope = bound ? bound.knowledge() : select?.();
+      const entry = this.router.allowedSpace(live, spaceId)?.entry;
+      if (!scope?.owner || !entry) return undefined;
+      const hostIds = (entry.resources ?? []).filter(r => r.resourceType === "dsh-host").map(r => r.resourceId);
+      return { ...scope, hub: true, hostIds };
+    };
   }
 
   /**
@@ -215,6 +241,7 @@ export class BotSpaceRuntime {
         private: owned,
         capability: this.knowledgeNegotiated(session),
         connectors: session.scope.permissions.connectors === true && account.permissions.connectors === true,
+        intranet: session.scope.permissions.intranetConnectors === true && account.permissions.intranetConnectors === true,
       };
     };
   }
@@ -231,6 +258,7 @@ export class BotSpaceRuntime {
       return {
         platformId, nodeId, accountId: owner.accountId, botId: owner.botId, threadId: owner.threadId,
         sessionId: `schedule:${owner.scheduleId}`, private: true, capability: this.knowledge !== undefined && connectors, connectors,
+        intranet: access.accountPolicy.permissions.intranetConnectors === true,
       };
     };
   }
@@ -258,6 +286,7 @@ export class BotSpaceRuntime {
         owner: true,
         capability: live.capability,
         connectors: live.connectors,
+        intranet: live.intranet === true && allowed.policy.intranet === true,
         bindings: allowed.policy.bindings.filter(binding => binding.spaceId === spaceId),
       };
     };

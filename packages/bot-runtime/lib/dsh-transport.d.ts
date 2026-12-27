@@ -4,6 +4,7 @@ export interface DshSocket {
     readonly observeAdvertised?: boolean;
     readonly timelineAdvertised?: boolean;
     readonly configAdvertised?: boolean;
+    readonly knowledgeAdvertised?: boolean;
     readonly dispatchWatchAdvertised?: boolean;
     readonly configRoute?: BotDispatchRoute;
     send(text: string): void;

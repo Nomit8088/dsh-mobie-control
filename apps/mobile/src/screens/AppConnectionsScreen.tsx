@@ -39,6 +39,7 @@ import {
   type GoogleAppScreenId,
 } from "./bot-connector-types.ts";
 import { BotManagedSkills } from "./BotManagedSkills.tsx";
+import { BotSpacesScreen } from "./BotSpacesScreen.tsx";
 import { BotAppConnectionScreen } from "./BotAppConnectionScreen.tsx";
 import { BOT_APP_CONNECTOR_CATALOG, isBotAppConnector, visibleBotAppConnectors } from "./bot-app-connector-catalog.ts";
 import { BotCliConnectionScreen } from "./BotCliConnectionScreen.tsx";
@@ -483,6 +484,9 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
   const fonts = useCodexFonts();
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState<CategoryId>("all");
+  const [knowledgeOpen, setKnowledgeOpen] = useState(false);
+  const showToast = useAppStore(state => state.showToast);
+  const knowledge = useSyncExternalStore(store?.knowledge?.subscribe ?? noSubscription, store?.knowledge?.getSnapshot ?? noRegistration);
   const [loadedSummary, setSummary] = useState(EMPTY_SUMMARY);
   const [refreshTick, setRefreshTick] = useState(0);
   const retries = useRef<Partial<Record<ReadKey, () => void>>>({});
@@ -643,8 +647,18 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
   const showDsh = dshDirectory !== null
     && (category === "all" || category === "开发" || (category === "connected" && dshConnected))
     && matchesSearch(`${BOT_DSH_HOSTS_TITLE} 工作台 ${dshDirectory.hosts.map(host => `${host.displayName} ${host.displayAlias ?? ""}`).join(" ")}`);
+  const canManageKnowledge = hasBotTarget && current && knowledge?.hub === true;
+  const showKnowledge = canManageKnowledge && (category === "all" || category === "办公效率" || category === "开发")
+    && matchesSearch("知识库 笔记 文件夹 空间 授权 同步 Notion Obsidian Vault Git Markdown");
+  const existingVault = canManageKnowledge && summary.obsidian && (category === "all" || category === "办公效率"
+    || (category === "connected" && summary.obsidian.state === "connected"))
+    && matchesSearch("已有共享 Vault Obsidian Skills 账号管理");
+  const advancedNotion = canManageKnowledge && matchesSearch("Notion MCP 独立授权 高级")
+    ? resolvedPresets.find(({ preset, status }) => preset.key === "notion" && (category === "mcp"
+      || (category === "connected" && status === "connected"))) : undefined;
 
   const visibleBuiltins = resolvedBuiltins.filter(({ app, status }) => {
+    if (canManageKnowledge && app.id === "obsidian") return false;
     const gitlabInstances = app.id === "gitlab" ? summary.gitlab.map(item => `${item.alias ?? ""} ${item.baseUrl}`).join(" ") : "";
     if (!matchesSearch(`${app.title} ${app.subtitle} ${app.group} ${app.keywords} ${gitlabInstances}`)) return false;
     if (category === "mcp") return false;
@@ -657,6 +671,7 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
   const unavailableBuiltins = visibleBuiltins.filter(item => item.status === "unavailable");
 
   const visiblePresets = resolvedPresets.filter(({ preset, status }) => {
+    if (canManageKnowledge && preset.key === "notion") return false;
     if (!matchesSearch(`${preset.name} ${preset.subtitle} ${preset.group} ${preset.keywords} mcp`)) return false;
     if (category === "mcp") return false;
     if (category === "connected") return status === "connected";
@@ -726,11 +741,12 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
     >
       {CATEGORIES.map(item => {
         const selected = category === item.id;
+        const label = canManageKnowledge && item.id === "mcp" ? "高级 MCP" : item.label;
         return (
           <Pressable
             key={item.id}
             accessibilityRole="button"
-            accessibilityLabel={item.label}
+            accessibilityLabel={label}
             accessibilityState={{ selected }}
             onPress={() => setCategory(item.id)}
             style={({ pressed }) => ({
@@ -752,7 +768,7 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
                 weight: selected ? "600" : "500",
               })}
             >
-              {item.label}
+              {label}
             </Text>
           </Pressable>
         );
@@ -764,7 +780,12 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
     availableBuiltins.length === 0
     && visiblePresets.length === 0
     && unavailableBuiltins.length === 0
-    && !showMcpSection && !showDsh;
+    && !showMcpSection && !showDsh && !showKnowledge && !existingVault && !advancedNotion;
+
+  if (knowledgeOpen && canManageKnowledge && store && target) {
+    return <BotSpacesScreen visible fromConnections initialTab="knowledge" canMutate store={store} botName={target.displayName}
+      onToast={showToast} onClose={() => setKnowledgeOpen(false)} />;
+  }
 
   return (
     <ConnectorPage
@@ -790,6 +811,8 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
       }
       footer={target || dshDirectory ? <SearchField label="搜索应用和 MCP" value={query} onChangeText={setQuery} /> : null}
     >
+      {showKnowledge ? <ConnectorAppRow icon="obsidian" title="知识库" subtitle="管理此 Bot 的 Obsidian、Notion 和空间授权"
+        status="disconnected" actionOverride="管理" onPress={() => { Keyboard.dismiss(); setKnowledgeOpen(true); }} /> : null}
       {showDsh ? (
         <ConnectorAppRow icon="dsh" title={BOT_DSH_HOSTS_TITLE} subtitle="选择允许 Bot 派发任务的电脑"
           status={dshConnected ? "connected" : "disconnected"} actionOverride="管理" onPress={() => openConnector("dsh")} />
@@ -869,6 +892,18 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
             </View>
           ) : null}
 
+          {existingVault ? <View style={{ gap: 4 }}>
+            <SectionHeading title="已有账号连接" />
+            <ConnectorAppRow icon="obsidian" title="共享 Vault 与 Skills" subtitle="管理已有 Obsidian 仓库和导入的 Skills"
+              status={summary.obsidian?.state === "connected" ? "connected" : "reauthorize"} onPress={() => openConnector("obsidian")} />
+          </View> : null}
+
+          {advancedNotion ? <View style={{ gap: 4 }}>
+            <SectionHeading title="独立授权的 MCP 服务" />
+            <ConnectorAppRow icon="notion" title="Notion MCP" subtitle="单独授权给账号，不受知识库根页限制"
+              status={advancedNotion.status} onPress={() => openConnector(advancedNotion.preset.id)} />
+          </View> : null}
+
           {showMcpSection ? (
             <View style={{ gap: 4 }}>
               <SectionHeading
@@ -947,6 +982,7 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
               paddingTop: metrics.space.xs,
             })}
           >
+            {canManageKnowledge ? "知识库单独授权给此 Bot 的空间。" : ""}
             连接由当前账号在此节点上管理。各 Bot 的实际访问范围还取决于单独授权和服务配置。
           </Text>
         </>

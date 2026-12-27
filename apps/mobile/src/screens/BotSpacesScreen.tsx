@@ -12,6 +12,7 @@ import {
   KNOWLEDGE_TEMPLATE_LABELS,
   NOTION_MCP_NOT_DEDICATED_TEXT,
   describeKnowledgeLibrary,
+  type KnowledgeNoteRef,
 } from "../ui/codex/bot-knowledge-view.ts";
 import {
   SPACE_MEMORY_LEVEL_HINTS,
@@ -28,6 +29,7 @@ import { ManagementGroup, ManagementPage, ManagementRow } from "../ui/codex/Mana
 import { ActionButton, Badge, Card, Hint, text, type BadgeTone } from "../ui/codex/Primitives.tsx";
 import { useTheme } from "../theme/ThemeProvider.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
+import { BotKnowledgeScreen } from "./BotKnowledgeScreen.tsx";
 
 type Tab = "spaces" | "memory" | "knowledge";
 
@@ -35,11 +37,15 @@ export function badgeTone(tone: BotTaskTone): BadgeTone {
   return tone === "neutral" ? "idle" : tone;
 }
 
-export function BotSpacesScreen({ visible, store, botName, initialTab = "spaces", canMutate, onClose, onToast }: {
+export function BotSpacesScreen({ visible, store, botName, initialTab = "spaces", initialSpaceId, initialNote, canMutate, onClose, onToast, fromConnections, onNewTopicCitation }: {
   visible: boolean;
   store: BotStore;
   botName: string;
   initialTab?: Tab;
+  initialSpaceId?: string;
+  initialNote?: KnowledgeNoteRef;
+  onNewTopicCitation?: (note: KnowledgeNoteRef & { title: string }) => void;
+  fromConnections?: boolean;
   canMutate: boolean;
   onClose: () => void;
   onToast: (message: string, tone?: "info" | "success" | "warn" | "error") => void;
@@ -49,6 +55,13 @@ export function BotSpacesScreen({ visible, store, botName, initialTab = "spaces"
   useEffect(() => { if (visible) setTab(initialTab); }, [initialTab, visible]);
   const spaces = useSyncExternalStore(store.spaces.subscribe, store.spaces.getSnapshot);
   const knowledge = useSyncExternalStore(store.knowledge.subscribe, store.knowledge.getSnapshot);
+  if (visible && tab === "knowledge" && knowledge.hub && knowledge.supported && spaces.supported) {
+    return <BotKnowledgeScreen key={JSON.stringify([knowledge.connKey, knowledge.threadId])} store={store} botName={botName}
+      initialSpaceId={initialSpaceId} initialNote={initialNote} onNewTopicCitation={onNewTopicCitation} fromConnections={fromConnections} canMutate={canMutate}
+      onClose={onClose} onBack={initialTab === "knowledge" ? onClose : () => setTab("spaces")} onToast={onToast}
+      libraryPanel={(view, writable) => <LibraryCard key={`${view.spaceId}:${view.libraryId}`} store={store} spaceId={view.spaceId}
+        view={view} canMutate={canMutate} onToast={onToast} hub={writable === undefined ? undefined : { writable }} />} />;
+  }
   const tabs = [
     { value: "spaces" as const, label: "空间" },
     { value: "memory" as const, label: "记忆" },
@@ -62,7 +75,7 @@ export function BotSpacesScreen({ visible, store, botName, initialTab = "spaces"
           {spaces.error ? <Hint accessibilityLiveRegion="polite">{spaces.error}</Hint> : null}
           {tab === "spaces" ? <SpacesTab store={store} canMutate={canMutate} onToast={onToast} /> : null}
           {tab === "memory" ? <MemoryTab store={store} canMutate={canMutate} onToast={onToast} /> : null}
-          {tab === "knowledge" && knowledge.supported ? <KnowledgeTab store={store} canMutate={canMutate} onToast={onToast} /> : null}
+          {visible && tab === "knowledge" && knowledge.supported && !knowledge.hub ? <KnowledgeTab store={store} canMutate={canMutate} onToast={onToast} /> : null}
         </>}
       </ManagementPage>
     </Modal>
@@ -239,7 +252,9 @@ function KnowledgeTab({ store, canMutate, onToast }: TabProps) {
   </>;
 }
 
-function LibraryCard({ store, spaceId, view, canMutate, onToast }: TabProps & { spaceId: string; view: BotKnowledgeLibraryView }) {
+function LibraryCard({ store, spaceId, view, canMutate, onToast, hub }: TabProps & {
+  spaceId: string; view: BotKnowledgeLibraryView; hub?: { writable: boolean };
+}) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const knowledge = useSyncExternalStore(store.knowledge.subscribe, store.knowledge.getSnapshot);
@@ -248,9 +263,12 @@ function LibraryCard({ store, spaceId, view, canMutate, onToast }: TabProps & { 
   const [templateParent, setTemplateParent] = useState<string | null>(null);
   const presentation = describeKnowledgeLibrary(view);
   const busy = knowledge.busy !== null;
-  const roots = knowledge.roots?.libraryId === view.libraryId ? knowledge.roots : null;
-  const query = knowledge.query?.libraryId === view.libraryId ? knowledge.query : null;
-  const template = knowledge.template?.libraryId === view.libraryId ? knowledge.template : null;
+  const roots = knowledge.roots?.spaceId === spaceId && knowledge.roots.libraryId === view.libraryId ? knowledge.roots : null;
+  const query = knowledge.query?.spaceId === spaceId && knowledge.query.libraryId === view.libraryId ? knowledge.query : null;
+  const template = knowledge.template?.spaceId === spaceId && knowledge.template.libraryId === view.libraryId ? knowledge.template : null;
+  const manage = view.actions.includes("manage");
+  const actions = !hub ? presentation.actions : presentation.actions.filter(action => manage && action !== "disconnect" && action !== "query"
+    && (action !== "template" || hub.writable));
   const fail = (res: { ok: boolean; message?: string }) => { if (!res.ok && res.message) onToast(res.message, "error"); };
 
   const run = (action: (typeof presentation.actions)[number]) => {
@@ -267,7 +285,10 @@ function LibraryCard({ store, spaceId, view, canMutate, onToast }: TabProps & { 
       case "disconnect":
         Alert.alert("断开此知识库？", "断开后 Bot 不再读取或写入此库。", [
           { text: "取消", style: "cancel" },
-          { text: "断开", style: "destructive", onPress: () => void store.knowledge.disconnect(spaceId, view.libraryId, { confirmed: true }).then(fail) },
+          { text: "断开", style: "destructive", onPress: () => {
+            if (store.knowledge.library(spaceId, view.libraryId) !== view) return;
+            void store.knowledge.disconnect(spaceId, view.libraryId, { confirmed: true }).then(fail);
+          } },
         ]);
         return;
       case "sync":
@@ -285,31 +306,36 @@ function LibraryCard({ store, spaceId, view, canMutate, onToast }: TabProps & { 
   return (
     <Card style={{ gap: metrics.space.sm }} >
       <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
-        <Text accessibilityLabel={presentation.accessibilityLabel} style={text(fonts.body, { color: colors.text, weight: "600", flex: 1 })}>{presentation.title}</Text>
+        <Text accessibilityLabel={hub ? undefined : presentation.accessibilityLabel} style={text(fonts.body, { color: colors.text, weight: "600", flex: 1 })}>{hub ? `Notion · 已选择 ${view.roots?.length ?? 0} 个根页面` : presentation.title}</Text>
         <Badge label={presentation.label} tone={badgeTone(presentation.tone)} />
       </View>
       {presentation.detail ? <Text style={text(fonts.small, { color: colors.textSecondary })}>{presentation.detail}</Text> : null}
-      {presentation.roots ? <Text style={text(fonts.small, { color: colors.textSecondary })}>{presentation.roots}</Text> : null}
+      {hub ? <>
+        {(view.roots ?? []).map(root => <ManagementRow key={root.rootId} label={root.title || root.rootId} subtitle={root.rootId} />)}
+        <Hint>授权此库的空间共用所选根页面及其子页面。每次打开笔记都会重新核对访问权限。</Hint>
+        {!manage ? <Hint>管理根页需要当前空间授予管理权限。</Hint> : null}
+      </> : presentation.roots ? <Text style={text(fonts.small, { color: colors.textSecondary })}>{presentation.roots}</Text> : null}
       {canMutate ? (
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.xs }}>
-          {presentation.actions.map(action => (
+          {actions.map(action => (
             <ActionButton key={action} size="sm" label={KNOWLEDGE_ACTION_LABELS[action]} disabled={busy}
               variant={action === "disconnect" ? "danger" : "secondary"} onPress={() => run(action)} />
           ))}
         </View>
       ) : null}
 
-      {roots ? (
+      {roots && canMutate && (!hub || manage) ? (
         <View style={{ gap: metrics.space.xs }}>
-          <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>选择允许访问的根页（不会默认开放整个工作区）</Text>
+          <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>{`选择允许访问的根页 · 已选 ${roots.selected.length} 项`}</Text>
+          {roots.loading ? <Hint>正在读取可选页面…</Hint> : !roots.items.length && !roots.error ? <Hint>还没有可选页面，请检查 Notion 共享范围。</Hint> : null}
           {roots.items.map(root => {
             const selected = roots.selected.includes(root.rootId);
             return (
               <Pressable key={root.rootId} accessibilityRole="checkbox" accessibilityState={{ checked: selected }}
-                onPress={() => store.knowledge.toggleRoot(root.rootId)}
-                style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm, minHeight: 40 }}>
+                disabled={busy || roots.loading} onPress={() => store.knowledge.toggleRoot(root.rootId)}
+                style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm, minHeight: 44 }}>
                 <Badge label={selected ? "已选" : "未选"} tone={selected ? "online" : "idle"} />
-                <Text style={text(fonts.small, { color: colors.text, flex: 1 })}>{root.title || root.rootId}</Text>
+                <Text style={text(fonts.small, { color: colors.text, flex: 1 })}>{root.title ? `${root.title} · ${root.rootId}` : root.rootId}</Text>
               </Pressable>
             );
           })}
@@ -317,7 +343,7 @@ function LibraryCard({ store, spaceId, view, canMutate, onToast }: TabProps & { 
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.xs }}>
             {roots.nextCursor ? <ActionButton size="sm" label="加载更多" disabled={roots.loading}
               onPress={() => void store.knowledge.loadRoots(spaceId, view.libraryId, { more: true }).then(fail)} /> : null}
-            <ActionButton size="sm" variant="primary" label="保存根页" disabled={busy || roots.selected.length === 0}
+            <ActionButton size="sm" variant="primary" label="保存根页" disabled={busy || roots.loading || roots.selected.length === 0}
               onPress={() => void store.knowledge.selectRoots(spaceId, view.libraryId).then(fail)} />
           </View>
         </View>
@@ -344,7 +370,7 @@ function LibraryCard({ store, spaceId, view, canMutate, onToast }: TabProps & { 
         </View>
       ) : null}
 
-      {templateParent !== null || template ? (
+      {canMutate && actions.includes("template") && (templateParent !== null || template) ? (
         <TemplatePanel store={store} spaceId={spaceId} view={view} parentId={templateParent} onDone={() => setTemplateParent(null)} onToast={onToast} />
       ) : null}
     </Card>
@@ -359,20 +385,20 @@ function TemplatePanel({ store, spaceId, view, parentId, onDone, onToast }: {
   const fonts = useCodexFonts();
   const knowledge = useSyncExternalStore(store.knowledge.subscribe, store.knowledge.getSnapshot);
   const [parent, setParent] = useState(parentId ?? view.roots?.[0]?.rootId ?? "");
-  const template = knowledge.template?.libraryId === view.libraryId ? knowledge.template : null;
+  const template = knowledge.template?.spaceId === spaceId && knowledge.template.libraryId === view.libraryId ? knowledge.template : null;
   if (!template) {
     return (
       <View style={{ gap: metrics.space.xs }}>
         <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>在哪个根页下创建模板</Text>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.xs }}>
           {(view.roots ?? []).map(root => (
-            <ActionButton key={root.rootId} size="sm" label={root.title || root.rootId}
+            <ActionButton key={root.rootId} size="sm" label={root.title ? `${root.title} · ${root.rootId}` : root.rootId}
               variant={root.rootId === parent ? "primary" : "secondary"} onPress={() => setParent(root.rootId)} />
           ))}
         </View>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.xs }}>
           {BOT_KNOWLEDGE_TEMPLATES.map((kind: BotKnowledgeTemplate) => (
-            <ActionButton key={kind} size="sm" label={`预览「${KNOWLEDGE_TEMPLATE_LABELS[kind]}」`} disabled={!parent}
+            <ActionButton key={kind} size="sm" label={`预览「${KNOWLEDGE_TEMPLATE_LABELS[kind]}」`} disabled={!view.roots?.some(root => root.rootId === parent)}
               onPress={() => void store.knowledge.previewTemplate(spaceId, view.libraryId, parent, kind).then(res => {
                 if (!res.ok) onToast(res.message, "error");
               })} />

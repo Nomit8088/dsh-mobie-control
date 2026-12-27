@@ -9,7 +9,8 @@ export function authorizeKnowledge(current, libraryId, provider, action) {
         const session = current();
         if (!session || session.private !== true || session.capability !== true || session.connectors !== true ||
             !id(session.threadId) || !id(session.sessionId) || !revision(session.scopeRevision) || !Array.isArray(session.bindings) ||
-            !(provider === "obsidian" ? ["read", "sync"] : provider === "notion" ? ["manage", "read", "write"] : []).includes(action)) {
+            !(provider === "obsidian" ? (session.hub && session.owner ? ["read", "sync", "manage", "write"] : ["read", "sync"])
+                : provider === "notion" ? ["manage", "read", "write"] : []).includes(action)) {
             throw new Error("scope/denied");
         }
         if (provider === "notion" && session.owner !== true)

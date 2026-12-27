@@ -12,12 +12,19 @@ import {
   parseBotKnowledgeTemplateConfirmResponse, parseBotKnowledgeTemplatePreviewResponse,
   type BotKnowledgeAction, type BotKnowledgeItem, type BotKnowledgeLibraryView, type BotKnowledgeReason,
   type BotKnowledgeRoot, type BotKnowledgeRpcArgsMap, type BotKnowledgeRpcMethod, type BotKnowledgeState,
-  type BotKnowledgeTemplate,
+  type BotKnowledgeTemplate, type BotKnowledgeStatusResponse, type BotKnowledgeConfirmResponse,
+  type BotKnowledgePreviewArgs, type BotKnowledgePullArgs, type KnowledgeHostTarget,
+  isBotKnowledgeHubRpcMethod, parseBotKnowledgeCatalogResponse, parseBotKnowledgeDefaultResponse,
+  parseBotKnowledgeRegisterResponse, parseBotKnowledgeSettingsResponse, parseBotKnowledgeBrowseResponse,
+  parseBotKnowledgeStatusResponse, parseBotKnowledgePreviewResponse, parseBotKnowledgePullResponse,
 } from "@dsh-mobile/protocol";
 import type { BotToolMap } from "./capabilities/registry.ts";
 import { parseConnectorBaseUrl, resolveConnectorDestination, type ConnectorDnsLookup } from "./connector-http.ts";
 import type { IntranetHostRule } from "./config.ts";
 import { KnowledgeGit } from "./knowledge-git.ts";
+import { KnowledgeCatalog, type KnowledgeCatalogScope } from "./knowledge-catalog.ts";
+import { KnowledgeOperations, type KnowledgeDraft, type KnowledgeHosts } from "./knowledge-operations.ts";
+import { isKnowledgeNotePath, writeKnowledgeNote } from "./knowledge-writer.ts";
 import { KnowledgeNode } from "./knowledge-node.ts";
 import { KnowledgeNotion, type NotionPreviewSlot, type NotionUpstream } from "./knowledge-notion.ts";
 import { authorizeKnowledge, type KnowledgeAction, type KnowledgeBinding, type KnowledgeProvider, type KnowledgeSession } from "./knowledge-scope.ts";
@@ -341,12 +348,12 @@ export interface BotKnowledgeServiceOptions {
   readonly key: Uint8Array;
   readonly dataDir: string;
   readonly config: KnowledgeNodeConfig | undefined;
-  /** Old single-repository Obsidian connections; registration closes them for the same remote. */
-  readonly legacy: { protectKnowledgeGit(url: string): Promise<void> };
-  /**
-   * Dedicated Notion upstream. It must provide the revision and atomic conditional create described
-   * by {@link NotionUpstream}; without one the Notion provider stays unavailable.
-   */
+  /** Operator protection is node-wide. Owner registrations only guard that account. */
+  readonly legacy: {
+    protectKnowledgeGit(url: string, ownerAccountId?: string): Promise<void>;
+    assertKnowledgeGitAvailable?(url: string, accountId: string): void;
+  };
+  /** Dedicated OAuth connector. Without the configured upstream no connection action is offered. */
   readonly notionUpstream?: NotionUpstream;
   readonly network?: {
     readonly allowlist?: readonly IntranetHostRule[];
@@ -376,7 +383,7 @@ export interface KnowledgeOAuthResult {
 }
 
 type LibraryKey = { accountId: string; botId: string; spaceId: string; libraryId: string };
-type Attached = { key: string; storageKey: string; cleanup: () => Promise<void>; config: KnowledgeObsidianLibraryConfig };
+type Attached = { key: string; storageKey: string; cleanup: () => Promise<void> };
 type ObsidianStatus = { kind: "ok" } | { kind: "conflict" } | { kind: "error"; reason: BotKnowledgeReason } | { kind: "revoked" };
 type Mount = { libraryId: string; provider: KnowledgeProvider; check: () => void };
 
@@ -431,11 +438,14 @@ export class BotKnowledgeService {
   readonly #options: BotKnowledgeServiceOptions;
   readonly #now: () => number;
   readonly #node: KnowledgeNode;
+  readonly #catalog: KnowledgeCatalog;
+  readonly #operations: KnowledgeOperations;
   readonly #policies = new Map<string, SpacePolicy>();
   readonly #attached = new Map<string, Attached>();
   readonly #held = new Map<string, () => Promise<void>>();
   readonly #obsidian = new Map<string, ObsidianStatus>();
   readonly #slots = new Map<string, NotionPreviewSlot>();
+  readonly #active = new Set<Promise<unknown>>();
   #queue: Promise<unknown> = Promise.resolve();
   #closed = false;
 
@@ -450,31 +460,45 @@ export class BotKnowledgeService {
     this.#now = options.now ?? Date.now;
     this.#node = new KnowledgeNode(options.legacy);
     migrate(this.#db);
+    this.#catalog = new KnowledgeCatalog({ db: this.#db, key: this.#key, config: this.#config ?? { enabled: false }, legacy: options.legacy });
+    this.#operations = new KnowledgeOperations(this.#db, this.#now);
+  }
+
+  hasGitTarget(scope: Omit<KnowledgeCatalogScope, "botId">, remoteUrl: string) {
+    return this.#catalog.hasGitTarget(scope, remoteUrl);
   }
 
   get enabled(): boolean {
     return this.#config?.enabled === true && !this.#closed;
   }
 
+  get hasActiveWork() { return this.#active.size > 0; }
+
   #notionConfigured(): boolean {
     return this.enabled && this.#config?.notion !== undefined && this.#upstream !== undefined;
   }
 
-  /**
-   * Node-held repository for this account and Bot, or `undefined`. Libraries belong to the accounts
-   * (and Bots) the node operator listed; for anyone else the libraryId simply is not configured, so
-   * nothing is cloned, protected, listed or read on their behalf.
-   */
-  #library(libraryId: string, accountId: string, botId: string): KnowledgeObsidianLibraryConfig | undefined {
+  /** Static allowlist or the owner's registered repository, gated by the applied policy. */
+  #library(libraryId: string, accountId: string, botId: string) {
     if (!this.enabled) return undefined;
-    const config = this.#config?.obsidian?.libraries.find(item => item.libraryId === libraryId);
-    if (!config || !config.accountIds.includes(accountId) || (config.botIds && !config.botIds.includes(botId))) return undefined;
+    const scope = this.#scope(accountId, botId);
+    if (!scope) return undefined;
+    const config = this.#catalog.git(scope, libraryId);
+    if (config?.intranet && !scope.intranet && !this.#catalog.get(scope, libraryId)?.managed) return undefined;
     return config;
   }
 
   // ---- storage -----------------------------------------------------------
 
+  // New Notion libraries are registered once per owner+Bot. Space IDs still gate every use,
+  // including OAuth callbacks. Pre-hub per-space connections never implicitly become shared.
+  #storage(item: LibraryKey): LibraryKey {
+    const scope = this.#scope(item.accountId, item.botId);
+    return scope && this.#catalog.get(scope, item.libraryId)?.provider === "notion" ? { ...item, spaceId: "" } : item;
+  }
+
   #row(item: LibraryKey): ConnectionRow | undefined {
+    item = this.#storage(item);
     return this.#db.prepare(`SELECT * FROM knowledge_connections WHERE account_id = ? AND bot_id = ? AND space_id = ? AND library_id = ?`)
       .get(item.accountId, item.botId, item.spaceId, item.libraryId) as ConnectionRow | undefined;
   }
@@ -518,6 +542,7 @@ export class BotKnowledgeService {
   #writeRow(item: LibraryKey, provider: KnowledgeProvider, expected: number, patch: {
     state: ConnectionState; fingerprint?: string | null; secret?: NotionSecret | null; connectionId?: string;
   }): number | undefined {
+    item = this.#storage(item);
     const current = this.#row(item);
     if ((current?.revision ?? 0) !== expected || (current && current.provider !== provider)) return undefined;
     const revision = expected + 1;
@@ -540,15 +565,24 @@ export class BotKnowledgeService {
         .run(item.accountId, item.botId, item.spaceId, item.libraryId, provider, connectionId, revision, patch.state, fingerprint, sealed, this.#now());
     if (Number(result.changes) !== 1) return undefined;
     // Previews and pending authorizations belong to the replaced connection revision.
-    this.#slots.delete(rowKey(item));
+    this.#invalidate(item);
     return revision;
   }
 
+  #invalidate(item: LibraryKey) {
+    this.#operations.invalidate(item);
+    for (const key of this.#slots.keys()) {
+      const [account, bot, , library] = JSON.parse(key) as string[];
+      if (account === item.accountId && bot === item.botId && library === item.libraryId) this.#slots.delete(key);
+    }
+  }
+
   #clearNotion(item: LibraryKey, state: "unconnected" | "revoked"): void {
+    item = this.#storage(item);
     const row = this.#row(item);
-    this.#db.prepare(`DELETE FROM knowledge_oauth_flows WHERE account_id = ? AND bot_id = ? AND space_id = ? AND library_id = ?`)
-      .run(item.accountId, item.botId, item.spaceId, item.libraryId);
-    this.#slots.delete(rowKey(item));
+    this.#db.prepare(`DELETE FROM knowledge_oauth_flows WHERE account_id = ? AND bot_id = ? AND (space_id = ? OR ? = '') AND library_id = ?`)
+      .run(item.accountId, item.botId, item.spaceId, item.spaceId, item.libraryId);
+    this.#invalidate(item);
     if (!row || row.provider !== "notion" || (row.state === state && row.sealed === null)) return;
     this.#db.prepare(`UPDATE knowledge_connections SET revision = revision + 1, state = ?, sealed = NULL, updated_at = ?
       WHERE account_id = ? AND bot_id = ? AND space_id = ? AND library_id = ?`)
@@ -622,6 +656,9 @@ export class BotKnowledgeService {
     const rows = this.#db.prepare("SELECT * FROM knowledge_connections").all() as unknown as ConnectionRow[];
     for (const row of rows) {
       const item = { accountId: row.account_id, botId: row.bot_id, spaceId: row.space_id, libraryId: row.library_id };
+      if (row.provider === "notion" && row.space_id === "" && this.#scope(item.accountId, item.botId)?.bindings.some(b =>
+        b.provider === "notion" && b.libraryId === item.libraryId && b.actions.includes("manage")
+          && this.#binding({ ...item, spaceId: b.spaceId }) === b)) continue;
       const binding = this.#binding(item);
       if (row.provider === "notion" && (!binding || binding.provider !== "notion" || !binding.actions.includes("manage"))) {
         this.#clearNotion(item, "revoked");
@@ -693,37 +730,39 @@ export class BotKnowledgeService {
         if (this.#writeRow(item, "obsidian", row?.revision ?? 0, { state: "connected", fingerprint }) === undefined) throw new Error("knowledge/conflict");
         row = this.#row(item)!;
       }
-      const network = this.#options.network;
-      const destination = await resolveConnectorDestination(config.remoteUrl, "obsidian", config.intranet === true, {
-        allowlist: network?.allowlist ?? [], excludedHosts: network?.excludedHosts, resolve: network?.resolve,
-      }, AbortSignal.timeout(10_000));
-      let authorization: string | undefined;
-      if (config.credentialEnv) {
-        const token = (this.#options.env ?? process.env)[config.credentialEnv];
-        if (!token) throw new Error("knowledge/unavailable");
-        authorization = `Basic ${Buffer.from(`oauth2:${token}`, "utf8").toString("base64")}`;
-      }
-      const remote = { url: config.remoteUrl, branch: config.branch, pinnedIp: destination.pinnedIp,
-        ...(authorization ? { authorization } : {}) };
+      const remote = await this.#remote(config);
       const session = this.#nodeSession(binding, row);
       const key = authorizeKnowledge(session, item.libraryId, "obsidian", "read").key;
       const gitOptions = this.#gitOptions(config);
       // `attach` registers the legacy protection for this remote before building the replica.
-      const cleanup = await this.#node.attach(session, item.libraryId, { ...gitOptions, remote });
+      const managed = this.#catalog.get(binding, item.libraryId)?.managed;
+      const cleanup = await this.#node.attach(session, item.libraryId, { ...gitOptions, remote }, managed ? undefined : item.accountId);
       const storageKey = sha256(JSON.stringify([key, config.remoteUrl, config.branch, config.notesSubdir ?? null]));
       // The binding key (it already contains every revision) rebuilds the same directory after a restart.
       this.#db.prepare(`INSERT INTO knowledge_replicas (storage_key, binding_key, account_id, bot_id, space_id, library_id,
           remote_url, branch, notes_subdir, status, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)
-        ON CONFLICT(storage_key) DO UPDATE SET status = 'active', updated_at = excluded.updated_at`)
-        .run(storageKey, key, item.accountId, item.botId, item.spaceId, item.libraryId, config.remoteUrl, config.branch,
+        ON CONFLICT(storage_key) DO UPDATE SET status = 'active', remote_url = excluded.remote_url, updated_at = excluded.updated_at`)
+        .run(storageKey, key, item.accountId, item.botId, item.spaceId, item.libraryId,
+          managed ? config.remoteUrl : this.#sealRemote(storageKey, config.remoteUrl), config.branch,
           config.notesSubdir ?? null, this.#now());
-      this.#attached.set(statusKey, { key, storageKey, cleanup, config });
+      this.#attached.set(statusKey, { key, storageKey, cleanup });
       this.#obsidian.delete(statusKey);
       this.#log("knowledge.obsidian.attached", { libraryId: item.libraryId });
     } catch (error) {
       this.#obsidian.set(statusKey, { kind: "error", reason: reasonOf(error) === "scope" ? "denied" : reasonOf(error) as BotKnowledgeReason });
       throw error;
     }
+  }
+
+  async #remote(config: KnowledgeObsidianLibraryConfig & { readonly token?: string }) {
+    const network = this.#options.network;
+    const destination = await resolveConnectorDestination(config.remoteUrl, "obsidian", config.intranet === true, {
+      allowlist: network?.allowlist ?? [], excludedHosts: network?.excludedHosts, resolve: network?.resolve,
+    }, AbortSignal.timeout(10_000));
+    const token = config.credentialEnv ? (this.#options.env ?? process.env)[config.credentialEnv] : config.token;
+    if (config.credentialEnv && !token) throw deny("unavailable");
+    return { url: config.remoteUrl, branch: config.branch, pinnedIp: destination.pinnedIp,
+      ...(token ? { authorization: `Basic ${Buffer.from(`oauth2:${token}`, "utf8").toString("base64")}` } : {}) };
   }
 
   #gitOptions(config: Pick<KnowledgeObsidianLibraryConfig, "notesSubdir">) {
@@ -753,13 +792,31 @@ export class BotKnowledgeService {
     }
   }
 
+  /** Cleanup after disconnect must be possible without keeping the catalog entry or credentials. */
+  #sealRemote(storageKey: string, url: string) {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', this.#key, iv);
+    cipher.setAAD(Buffer.from(`cetus-replica-v1:${storageKey}`));
+    const data = Buffer.concat([cipher.update(url, 'utf8'), cipher.final()]);
+    return 'sealed:' + Buffer.concat([iv, cipher.getAuthTag(), data]).toString('base64url');
+  }
+
+  #openRemote(row: ReplicaRow) {
+    if (!row.remote_url.startsWith('sealed:')) return row.remote_url; // existing operator manifests
+    const data = Buffer.from(row.remote_url.slice(7), 'base64url');
+    const decipher = createDecipheriv('aes-256-gcm', this.#key, data.subarray(0, 12));
+    decipher.setAAD(Buffer.from(`cetus-replica-v1:${row.storage_key}`));
+    decipher.setAuthTag(data.subarray(12, 28));
+    return Buffer.concat([decipher.update(data.subarray(28)), decipher.final()]).toString('utf8');
+  }
+
   /** Cleanup of a directory left by an earlier process. The binding key is kept in the manifest. */
   async #reclaim(row: ReplicaRow) {
     const git = new KnowledgeGit({
       ...this.#gitOptions(row.notes_subdir !== null ? { notesSubdir: row.notes_subdir } : {}),
       storageKey: row.binding_key,
       // No network is used by cleanup; the address only satisfies remote validation.
-      remote: { url: row.remote_url, branch: row.branch, pinnedIp: "192.0.2.1" },
+      remote: { url: this.#openRemote(row), branch: row.branch, pinnedIp: "192.0.2.1" },
     });
     await git.cleanup();
   }
@@ -768,7 +825,8 @@ export class BotKnowledgeService {
 
   #view(session: ReturnType<KnowledgeSession> & object, binding: KnowledgeBinding): BotKnowledgeLibraryView {
     const item = { accountId: session.accountId, botId: session.botId, spaceId: binding.spaceId, libraryId: binding.libraryId };
-    const granted = binding.actions.filter(action => BOT_KNOWLEDGE_PROVIDER_ACTIONS[binding.provider].includes(action));
+    const granted = binding.actions.filter(action => BOT_KNOWLEDGE_PROVIDER_ACTIONS[binding.provider].includes(action)
+      && (session.hub || binding.provider !== "obsidian" || action === "read" || action === "sync"));
     const base = { libraryId: binding.libraryId, spaceId: binding.spaceId, provider: binding.provider, revision: binding.bindingRevision };
     if (binding.provider === "notion") {
       if (!this.#notionConfigured() || session.owner !== true) {
@@ -788,10 +846,10 @@ export class BotKnowledgeService {
     const attached = this.#attached.get(rowKey(item));
     const described = attached ? this.#node.describe(attached.key) : { attached: false };
     const status = this.#obsidian.get(attached?.key ?? rowKey(item)) ?? this.#obsidian.get(rowKey(item));
-    const sync = granted.filter(action => action === "sync");
+    const sync = granted.filter(action => action === "sync" || action === "manage");
     if (!described.attached) {
-      if (status?.kind === "error") return { ...base, actions: [], state: "error", reason: status.reason };
-      return { ...base, actions: [], state: "unconnected", reason: "unverified" };
+      if (status?.kind === "error") return { ...base, actions: sync, state: "error", reason: status.reason };
+      return { ...base, actions: sync, state: "unconnected", reason: "unverified" };
     }
     if (status?.kind === "conflict") return { ...base, actions: sync, state: "conflict", reason: "conflict" };
     if (status?.kind === "revoked") return { ...base, actions: sync, state: "revoked", reason: "denied" };
@@ -814,18 +872,53 @@ export class BotKnowledgeService {
     return slot;
   }
 
+  #tokenLifecycle(item: LibraryKey, row: ConnectionRow, secret: NotionSecret) {
+    const current = () => {
+      const next = this.#row(item);
+      return next?.revision === row.revision && next.connection_id === row.connection_id ? this.#open(next) : undefined;
+    };
+    return {
+      rotateToken: (previous: string, next: string) => {
+        const fresh = current();
+        const scope = this.#scope(item.accountId, item.botId);
+        if (!scope || !fresh || this.#closed || !next || next.length > 4096 || (fresh.token !== previous && fresh.token !== next)) {
+          throw deny("disconnected");
+        }
+        if (fresh.token !== next) {
+          const sealed = this.#seal(scope, row, row.revision, { ...fresh, token: next });
+          const swapped = this.#db.prepare(`UPDATE knowledge_connections SET sealed = ?, updated_at = ?
+            WHERE account_id = ? AND bot_id = ? AND space_id = ? AND library_id = ? AND revision = ? AND sealed = ?`)
+            .run(sealed, this.#now(), row.account_id, row.bot_id, row.space_id, row.library_id, row.revision, row.sealed);
+          if (!swapped.changes) throw deny("disconnected");
+          row.sealed = sealed;
+        }
+        secret.token = next;
+      },
+      onRevoked: () => { if (current()?.token === secret.token) this.#clearNotion(item, "revoked"); },
+    };
+  }
+
+  #canWriteNotion(binding: KnowledgeBinding) {
+    const item = this.#catalog.get(binding, binding.libraryId);
+    // Pre-hub Notion connections retain their signed template grant.
+    return binding.provider === "notion" && binding.actions.includes("write")
+      && (!item || (item.provider === "notion" && item.mode === "bot"));
+  }
+
   /**
    * Fresh client bound to the caller's live session and the stored connection revision. Every guard
    * re-authorizes the session and re-reads the stored revision, so concurrent disconnects, root
    * changes or policy changes stop it.
    */
-  #notion(session: KnowledgeSession, libraryId: string, action: "manage" | "read" | "write") {
+  #notion(session: KnowledgeSession, libraryId: string, action: "manage" | "read" | "write", previews?: NotionPreviewSlot) {
     if (!this.#notionConfigured()) throw new BotError("capability/unavailable");
     const base = authorizeKnowledge(session, libraryId, "notion", action);
     const live = session()!;
     const item = { accountId: live.accountId, botId: live.botId, spaceId: live.spaceId, libraryId };
     const row = this.#row(item);
     const binding = live.bindings.find(entry => entry.libraryId === libraryId)!;
+    const preference = this.#catalog.get(live, libraryId);
+    if (preference && preference.provider !== "notion") throw scopeDenied();
     if (!row || row.provider !== "notion" || binding.connectionId !== row.connection_id || binding.connectionRevision !== row.revision) {
       throw deny("disconnected");
     }
@@ -837,33 +930,94 @@ export class BotKnowledgeService {
     };
     const guard = (needed: "manage" | "read" | "write") => () => {
       const grant = authorizeKnowledge(session, libraryId, "notion", needed);
+      if (needed === "write" && (!this.#canWriteNotion(binding)
+          || this.#catalog.get(live, libraryId)?.revision !== preference?.revision)) throw scopeDenied();
       if (grant.key !== base.key || grant.turn !== base.turn) throw new Error("scope/denied");
       stored();
     };
     const client = new KnowledgeNotion({
       upstream: this.#upstream!, manage: guard("manage"), read: guard("read"), write: guard("write"), now: this.#now,
       restore: { token: secret.token, expiresAt: secret.expiresAt, roots: secret.roots.map(root => root.rootId) },
-      previews: this.#slot(item),
-      onRevoked: () => {
-        const current = this.#row(item);
-        if (current?.revision === row.revision) this.#clearNotion(item, "revoked");
-      },
+      previews: previews ?? this.#slot(item),
+      ...this.#tokenLifecycle(item, row, secret),
     });
     return { client, item, row, secret, check: base.check };
   }
 
   // ---- RPC ---------------------------------------------------------------
 
-  async handle(method: BotKnowledgeRpcMethod, session: KnowledgeSession, raw: unknown): Promise<unknown> {
+  /** Filter on every authorization check, including model calls already in progress during a revoke. */
+  #restricted(current: KnowledgeSession): KnowledgeSession {
+    return () => {
+      const live = current();
+      if (!live || live.intranet || !live.bindings.length) return live;
+      const bindings = live.bindings.filter(binding => binding.provider !== 'obsidian'
+        || !this.#catalog.git(live, binding.libraryId)?.intranet || this.#catalog.get(live, binding.libraryId)?.managed);
+      return bindings.length === live.bindings.length ? live : { ...live, bindings };
+    };
+  }
+
+  async handle(method: BotKnowledgeRpcMethod, session: KnowledgeSession, raw: unknown, hosts?: KnowledgeHosts): Promise<unknown> {
+    const request = this.#handle(method, session, raw, hosts);
+    this.#active.add(request);
+    try { return await request; } finally { this.#active.delete(request); }
+  }
+
+  async #handle(method: BotKnowledgeRpcMethod, session: KnowledgeSession, raw: unknown, hosts?: KnowledgeHosts): Promise<unknown> {
     if (!this.enabled) throw new BotError("capability/unavailable");
     const parsed = parseBotKnowledgeRpcArgs(method, raw);
     if (parsed === null) throw new BotError("protocol/args-invalid");
-    const live = typeof session === "function" ? session() : undefined;
-    const args = parsed as { spaceId: string; libraryId?: string };
-    if (!live || live.private !== true || live.capability !== true || live.connectors !== true || live.spaceId !== args.spaceId) {
+    if (typeof session !== "function") throw scopeDenied();
+    session = this.#restricted(session);
+    const live = session();
+    const args = parsed as { spaceId?: string; libraryId?: string };
+    if (!live || live.private !== true || live.capability !== true || live.connectors !== true || live.spaceId !== (args.spaceId ?? "")) {
       throw scopeDenied();
     }
     try {
+      if (isBotKnowledgeHubRpcMethod(method)) {
+        if (!live.hub || !live.owner) throw scopeDenied();
+        const allowed = (id: string) => this.#scope(live.accountId, live.botId)?.spaces.some(space => space.enabled && space.spaceId === id);
+        if (method === "bot/knowledge/catalog") {
+          const id = this.#catalog.defaultSpace(live);
+          return checked({ items: this.#catalog.list(live), notionAvailable: this.#notionConfigured(),
+            ...(id && allowed(id) ? { defaultSpaceId: id } : {}) }, parseBotKnowledgeCatalogResponse);
+        }
+        if (method === "bot/knowledge/default") {
+          const { defaultSpaceId } = parsed as BotKnowledgeRpcArgsMap[typeof method];
+          if (defaultSpaceId && !allowed(defaultSpaceId)) throw scopeDenied();
+          this.#catalog.setDefault(live, defaultSpaceId);
+          return checked({ defaultSpaceId }, parseBotKnowledgeDefaultResponse);
+        }
+        if (method === "bot/knowledge/forget") {
+          const { libraryId, expectedRevision } = parsed as BotKnowledgeRpcArgsMap[typeof method];
+          return await this.#enqueue(async () => {
+            const active = session();
+            if (!active?.hub || !active.owner || active.sessionId !== live.sessionId || active.botId !== live.botId
+              || active.accountId !== live.accountId || !active.connectors) throw scopeDenied();
+            const entry = this.#catalog.get(live, libraryId);
+            if (!entry || entry.managed || entry.revision !== expectedRevision || this.#scope(live.accountId, live.botId)?.bindings
+              .some(b => b.enabled && b.libraryId === libraryId)) throw deny("conflict");
+            this.#catalog.disconnect(live, libraryId);
+            this.#invalidate({ ...live, libraryId });
+            for (const table of ["knowledge_oauth_flows", "knowledge_connections"]) {
+              this.#db.prepare(`DELETE FROM ${table} WHERE account_id=? AND bot_id=? AND library_id=?`)
+                .run(live.accountId, live.botId, libraryId);
+            }
+            return { removed: true };
+          });
+        }
+        if (method === "bot/knowledge/register") {
+          const request = parsed as BotKnowledgeRpcArgsMap[typeof method];
+          if (request.provider === "notion" && !this.#notionConfigured()) throw new BotError("capability/unavailable");
+          if (request.provider === "obsidian") {
+            if (request.intranet && !live.intranet) throw scopeDenied();
+            parseConnectorBaseUrl(request.remoteUrl, "obsidian");
+          }
+          const item = await this.#catalog.register(live, request);
+          return checked({ item }, parseBotKnowledgeRegisterResponse);
+        }
+      }
       if (method === "bot/knowledge/list") {
         const items = live.bindings.filter(binding => binding.spaceId === live.spaceId).slice(0, BOT_KNOWLEDGE_MAX_LIBRARIES)
           .map(binding => this.#view(live, binding));
@@ -872,8 +1026,52 @@ export class BotKnowledgeService {
       const matches = live.bindings.filter(binding => binding.libraryId === args.libraryId && binding.spaceId === live.spaceId);
       if (matches.length !== 1) throw scopeDenied();
       const binding = matches[0]!;
+      const library = this.#catalog.get(live, binding.libraryId);
+      if (library && library.provider !== binding.provider) throw scopeDenied();
       this.#requireConnection(method, session, binding);
       switch (method) {
+        case "bot/knowledge/settings": {
+          const request = parsed as BotKnowledgeRpcArgsMap[typeof method];
+          authorizeKnowledge(session, binding.libraryId, binding.provider, "manage");
+          if (request.mode !== "read" && !binding.actions.includes("write")) throw scopeDenied();
+          if (request.autoSync && !binding.actions.includes("sync")) throw scopeDenied();
+          const item = this.#catalog.settings(live, request);
+          this.#invalidate(binding);
+          return checked({ item }, parseBotKnowledgeSettingsResponse);
+        }
+        case "bot/knowledge/browse": {
+          const request = parsed as BotKnowledgeRpcArgsMap[typeof method];
+          if (binding.provider === "notion") {
+            if (request.prefix) throw deny("unsupported");
+            const { client } = this.#notion(session, binding.libraryId, "read");
+            const page = await client.browse(request.cursor);
+            return checked({ items: page.items.map(p => ({ kind: "note", ref: p.id, title: cleanTitle(p.title) })),
+              ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}), freshness: "fresh" }, parseBotKnowledgeBrowseResponse);
+          }
+          if (!request.cursor) await this.#refreshIfDue(session, binding);
+          return checked(await this.#node.browse(session, binding.libraryId, request), parseBotKnowledgeBrowseResponse);
+        }
+        case "bot/knowledge/status":
+          return await this.#status(session, binding, hosts);
+        case "bot/knowledge/pull":
+          return await this.#pull(session, binding, parsed as BotKnowledgePullArgs, hosts);
+        case "bot/knowledge/preview":
+          return await this.#draft(session, binding, parsed as BotKnowledgePreviewArgs, hosts);
+        case "bot/knowledge/confirm":
+        case "bot/knowledge/receipt": {
+          const request = parsed as BotKnowledgeRpcArgsMap[typeof method];
+          if (live.threadId !== request.threadId) throw scopeDenied();
+          const grant = this.#writing(session, binding);
+          if (method === "bot/knowledge/receipt") {
+            const receipt = this.#operations.receipt(binding, live.threadId, request.previewId);
+            if (!receipt) throw deny("preview");
+            return receipt;
+          }
+          const response = await this.#operations.confirm(binding, live.threadId, request.previewId,
+            "decision" in request && request.decision === "approve", grant, draft => this.#publish(session, binding, draft, hosts));
+          grant.check();
+          return response;
+        }
         case "bot/knowledge/connection":
           return await this.#connectionRpc(session, binding, parsed as BotKnowledgeRpcArgsMap[typeof method]);
         case "bot/knowledge/roots":
@@ -954,6 +1152,18 @@ export class BotKnowledgeService {
       if (binding.provider === "notion" && this.#notionConfigured()) this.#adoptPending(session, binding);
       return respond({ library: this.#liveView(session, binding.libraryId) });
     }
+    if (binding.provider === "obsidian" && live.hub && live.owner && args.action === "disconnect") {
+      authorizeKnowledge(session, binding.libraryId, "obsidian", "manage");
+      await this.#enqueue(async () => {
+        authorizeKnowledge(session, binding.libraryId, "obsidian", "manage");
+        this.#catalog.disconnect(live, binding.libraryId);
+        this.#invalidate(binding);
+        this.#db.prepare(`DELETE FROM knowledge_connections WHERE account_id=? AND bot_id=? AND library_id=? AND provider='obsidian'`)
+          .run(live.accountId, live.botId, binding.libraryId);
+        await this.#apply([...this.#policies.values()]);
+      });
+      return respond({ library: this.#liveView(session, binding.libraryId) });
+    }
     if (binding.provider !== "notion") throw deny("unsupported");
     if (!this.#notionConfigured()) throw new BotError("capability/unavailable");
     authorizeKnowledge(session, binding.libraryId, "notion", "manage");
@@ -968,8 +1178,9 @@ export class BotKnowledgeService {
     const start = randomBytes(32).toString("base64url");
     const now = this.#now();
     // One flow per library; a new connect supersedes any earlier start link, callback or pending token.
-    this.#db.prepare("DELETE FROM knowledge_oauth_flows WHERE expires_at <= ? OR (account_id = ? AND bot_id = ? AND space_id = ? AND library_id = ?)")
-      .run(now, item.accountId, item.botId, item.spaceId, item.libraryId);
+    const storage = this.#storage(item);
+    this.#db.prepare("DELETE FROM knowledge_oauth_flows WHERE expires_at <= ? OR (account_id = ? AND bot_id = ? AND (space_id = ? OR ? = '') AND library_id = ?)")
+      .run(now, item.accountId, item.botId, storage.spaceId, storage.spaceId, item.libraryId);
     const flow: FlowRow = {
       flow_id: randomUUID(), session_hash: sha256(live.sessionId), account_id: item.accountId, bot_id: item.botId,
       space_id: item.spaceId, library_id: item.libraryId, binding_revision: binding.bindingRevision,
@@ -1026,9 +1237,12 @@ export class BotKnowledgeService {
   async #selectRoots(session: KnowledgeSession, binding: KnowledgeBinding, args: BotKnowledgeRpcArgsMap["bot/knowledge/roots/select"]) {
     if (binding.provider !== "notion") throw deny("unsupported");
     if (args.expectedRevision !== binding.bindingRevision) throw deny("conflict");
-    const { client, item, row, secret } = this.#notion(session, binding.libraryId, "manage");
+    const { client, item, row } = this.#notion(session, binding.libraryId, "manage");
     const verified = await client.selectRoots(args.rootIds);
     const roots = verified.map(entry => ({ rootId: entry.id, title: cleanTitle(entry.title) }));
+    const current = this.#row(item);
+    const secret = current?.revision === row.revision ? this.#open(current) : undefined;
+    if (!secret) throw deny("conflict");
     if (this.#writeRow(item, "notion", row.revision, { state: "connected", secret: { ...secret, roots } }) === undefined) throw deny("conflict");
     this.#log("knowledge.notion.roots", { libraryId: item.libraryId, count: roots.length });
     return checked({ library: this.#liveView(session, binding.libraryId) }, parseBotKnowledgeSelectRootsResponse);
@@ -1057,6 +1271,8 @@ export class BotKnowledgeService {
     const live = session();
     if (!live) throw scopeDenied();
     if (!this.#library(libraryId, live.accountId, live.botId)) throw new BotError("capability/unavailable");
+    const binding = live.bindings.find(entry => entry.libraryId === libraryId);
+    if (binding) await this.#refreshIfDue(session, binding);
     let result;
     try {
       result = await this.#node.query(session, libraryId, "query" in request ? { query: request.query } : { path: request.ref });
@@ -1083,6 +1299,17 @@ export class BotKnowledgeService {
     if (!attached || !(error instanceof ObsidianVaultError)) return;
     if (error.code === "authentication-failed") this.#obsidian.set(attached.key, { kind: "revoked" });
     else if (error.code !== "offline") this.#obsidian.set(attached.key, { kind: "error", reason: obsidianReason(error.code) });
+  }
+
+  #verified(binding: KnowledgeBinding) {
+    const attached = this.#attached.get(rowKey(binding));
+    return attached ? this.#node.describe(attached.key).verified : undefined;
+  }
+
+  async #refreshIfDue(session: KnowledgeSession, binding: KnowledgeBinding) {
+    if (!binding.actions.includes("sync") || !this.#catalog.get(binding, binding.libraryId)?.autoSync) return;
+    const verified = this.#verified(binding);
+    if (!verified || verified.stale || this.#now() - verified.lastSyncedAt > 60_000) await this.#sync(session, binding);
   }
 
   async #sync(session: KnowledgeSession, binding: KnowledgeBinding) {
@@ -1115,9 +1342,208 @@ export class BotKnowledgeService {
       }
     } catch (error) {
       this.#noteObsidianError(live, binding.libraryId, error);
+      this.#operations.event(binding, "failed");
       throw error;
     }
+    this.#operations.event(binding, status, this.#verified(binding)?.commit);
     return checked({ status, library: this.#liveView(session, binding.libraryId) }, parseBotKnowledgeSyncResponse);
+  }
+
+  #hostTarget(binding: KnowledgeBinding): KnowledgeHostTarget {
+    const { accountId, botId, spaceId, libraryId } = binding;
+    const repository = this.#library(libraryId, accountId, botId);
+    if (!repository || binding.provider !== "obsidian") throw scopeDenied();
+    return { accountId, botId, spaceId, libraryId, branch: repository.branch, remoteHash: sha256(repository.remoteUrl),
+      ...(repository.notesSubdir ? { notesSubdir: repository.notesSubdir } : {}) };
+  }
+
+  #hostRevision(session: KnowledgeSession, hosts: KnowledgeHosts | undefined, hostId: string) {
+    if (!hosts || !session()?.hostIds?.includes(hostId)) throw scopeDenied();
+    const entry = hosts.list().find(h => h.hostId === hostId);
+    if (!entry) throw scopeDenied();
+    return entry.revision;
+  }
+
+  async #status(session: KnowledgeSession, binding: KnowledgeBinding, hosts?: KnowledgeHosts) {
+    const grant = authorizeKnowledge(session, binding.libraryId, "obsidian", "read");
+    const target = this.#hostTarget(binding);
+    const allowed = session()?.hostIds ?? [];
+    const candidates = hosts?.list().filter(h => allowed.includes(h.hostId)) ?? [];
+    const replies: BotKnowledgeStatusResponse["hosts"][number][] = [];
+    const remotes = new Set<string>();
+    const signal = AbortSignal.timeout(10_000);
+    // Avoid dialing the entire fleet at once. A missing probe never counts as a synchronized PC.
+    let index = 0;
+    const worker = async () => {
+      while (index < candidates.length) {
+        const i = index++;
+        const { hostId, label, revision } = candidates[i]!;
+        const view = { hostId, label: cleanTitle(label) || hostId };
+        const check = () => {
+          grant.check();
+          if (this.#hostRevision(session, hosts, hostId) !== revision) throw scopeDenied();
+        };
+        if (signal.aborted) { replies[i] = { ...view, state: "unknown" }; continue; }
+        check();
+        const result = await hosts!.call(hostId, { ...target, action: "status" }, signal, check).catch(() => undefined);
+        check();
+        if (result?.remoteCommit) remotes.add(result.remoteCommit);
+        const state = !result ? "offline" : result.state === "dirty" ? "dirty" : result.state === "conflict" ? "conflict"
+          : result.state !== "clean" || !result.remoteCommit ? "unknown" : result.commit === result.remoteCommit ? "current" : "behind";
+        replies[i] = { ...view, state, ...(result?.commit ? { commit: result.commit } : {}) };
+      }
+    };
+    const probes = Array.from({ length: Math.min(4, candidates.length) }, worker);
+    if (binding.actions.includes("sync")) {
+      probes.push(this.#node.remoteHead(session, binding.libraryId, signal).then(commit => {
+        remotes.add(commit);
+      }, error => {
+        grant.check();
+        this.#noteObsidianError(session()!, binding.libraryId, error);
+      }));
+    }
+    await Promise.all(probes);
+    grant.check();
+    const head = this.#verified(binding);
+    const latest = remotes.size === 1 ? [...remotes][0] : undefined;
+    if (remotes.size > 1) for (const [index, host] of replies.entries()) {
+      if (host.state === "current" || host.state === "behind") replies[index] = { ...host, state: "unknown" };
+    }
+    return checked({ hosts: replies, events: this.#operations.events(binding), ...(latest ? { remoteCommit: latest } : {}),
+      ...(head ? { botCommit: head.commit, lastSyncedAt: head.lastSyncedAt } : {}) }, parseBotKnowledgeStatusResponse);
+  }
+
+  #writing(session: KnowledgeSession, binding: KnowledgeBinding) {
+    if (!session()?.hub || !session()?.owner) throw scopeDenied();
+    const grants = (["manage", "read", "write", ...(binding.provider === "obsidian" ? ["sync"] as const : [])] as const)
+      .map(action => authorizeKnowledge(session, binding.libraryId, binding.provider, action));
+    return { key: grants[0]!.key, turn: grants[0]!.turn, check: () => {
+      if (this.#closed) throw scopeDenied();
+      for (const grant of grants) grant.check();
+    } };
+  }
+
+  async #pull(session: KnowledgeSession, binding: KnowledgeBinding, args: BotKnowledgePullArgs, hosts?: KnowledgeHosts) {
+    const grant = this.#writing(session, binding);
+    const { hostId, baseVersion } = args;
+    const revision = this.#hostRevision(session, hosts, hostId);
+    const check = () => {
+      grant.check();
+      if (this.#hostRevision(session, hosts, hostId) !== revision) throw scopeDenied();
+      const head = this.#verified(binding);
+      if (!head || head.stale || head.commit !== baseVersion) throw deny("conflict");
+    };
+    check();
+    const response = await hosts!.call(hostId, { ...this.#hostTarget(binding), action: "pull", baseVersion },
+      AbortSignal.timeout(40_000), check).catch(() => undefined);
+    grant.check();
+    const result = response?.state === "pulled" && response.commit === baseVersion ? { state: "pulled", commit: baseVersion }
+      : { state: response?.state === "conflict" || response?.state === "failed" ? response.state : "unknown" };
+    this.#operations.event(binding, result.state, result.commit);
+    return checked(result, parseBotKnowledgePullResponse);
+  }
+
+  async #draft(session: KnowledgeSession, binding: KnowledgeBinding, args: BotKnowledgePreviewArgs, hosts?: KnowledgeHosts) {
+    const { libraryId, ref, title, text, hostId } = args;
+    if (session()?.threadId !== args.threadId) throw scopeDenied();
+    const grant = this.#writing(session, binding);
+    const item = this.#catalog.get(binding, libraryId);
+    if (!item || item.mode === "read" || (item.mode === "dsh") !== Boolean(hostId)) throw scopeDenied();
+    const check = () => {
+      grant.check();
+      if (this.#catalog.get(binding, libraryId)?.revision !== item.revision) throw deny("conflict");
+    };
+    let previewId: string = randomUUID();
+    let baseVersion: string;
+    let notion: NotionPreviewSlot | undefined;
+    let hostRevision: string | undefined;
+    if (binding.provider === "notion") {
+      notion = {};
+      const { client, secret } = this.#notion(session, libraryId, "write", notion);
+      if (!secret.roots.some(root => root.rootId === ref)) throw scopeDenied();
+      const draft = await client.previewTemplate(ref, title, text);
+      if (!notion.value || draft.text !== text || draft.title !== title) throw deny("preview");
+      previewId = draft.previewId;
+      baseVersion = sha256(JSON.stringify([binding.connectionRevision, notion.value.revision, notion.value.targetVersion]));
+    } else {
+      if (!isKnowledgeNotePath(ref, item.notesSubdir)) throw deny("denied");
+      const head = this.#verified(binding);
+      if (!head || head.stale) throw deny(head ? "offline" : "unverified");
+      baseVersion = head.commit;
+      if (hostId) {
+        hostRevision = this.#hostRevision(session, hosts, hostId);
+        const reply = await hosts!.call(hostId, { ...this.#hostTarget(binding), action: "prepare", operationId: previewId, ref, text,
+          baseVersion }, AbortSignal.timeout(30_000), check);
+        if (this.#hostRevision(session, hosts, hostId) !== hostRevision || reply.state !== "ready" || reply.commit !== baseVersion) {
+          throw deny(reply.state === "unknown" ? "unknown" : "conflict");
+        }
+      }
+    }
+    check();
+    const preview = parseBotKnowledgePreviewResponse({ previewId, libraryId, ref, title, text, mode: item.mode, baseVersion,
+      expiresAt: this.#now() + 300_000, ...(hostId ? { hostId } : {}) });
+    if (!preview) throw deny("preview");
+    return this.#operations.stage({ preview, accountId: binding.accountId, botId: binding.botId,
+      grant: grant.key, turn: grant.turn, settings: item.revision,
+      ...(hostRevision ? { hostRevision } : {}), ...(notion ? { notion } : {}) });
+  }
+
+  async #publish(session: KnowledgeSession, binding: KnowledgeBinding, draft: KnowledgeDraft,
+    hosts?: KnowledgeHosts): Promise<BotKnowledgeConfirmResponse> {
+    const { previewId, libraryId, hostId, baseVersion, mode, ref, text, expiresAt } = draft.preview;
+    const grant = this.#writing(session, binding);
+    const check = () => {
+      grant.check();
+      const item = this.#catalog.get(binding, libraryId);
+      if (this.#now() >= expiresAt || !item || item.revision !== draft.settings || item.mode !== mode
+        || (hostId && this.#hostRevision(session, hosts, hostId) !== draft.hostRevision)) throw deny("preview");
+    };
+    check();
+    if (binding.provider === "notion") {
+      if (!draft.notion) throw deny("preview");
+      const { client } = this.#notion(session, libraryId, "write", draft.notion);
+      try {
+        const page = await client.confirmTemplate(previewId, check);
+        return { previewId, state: "written", pageId: page.id };
+      } catch (error) {
+        const reason = reasonOf(error);
+        if (reason === "scope") throw scopeDenied();
+        return { previewId, state: reason === "unknown" ? "unknown" : reason === "conflict" || reason === "preview" ? "conflict" : "failed" };
+      }
+    }
+    const head = this.#verified(binding);
+    if (!head || head.stale || head.commit !== baseVersion) return { previewId, state: "conflict" };
+    const config = this.#library(libraryId, binding.accountId, binding.botId);
+    if (!config) throw scopeDenied();
+    const signal = AbortSignal.timeout(60_000);
+    let commit: string;
+    if (hostId) {
+      const request = { ...this.#hostTarget(binding), operationId: previewId, ref, text, baseVersion };
+      let reply = await hosts!.call(hostId, { ...request, action: "confirm" }, signal, check).catch(() => undefined);
+      if (!reply || reply.state === "unknown") {
+        check();
+        reply = await hosts!.call(hostId, { ...request, action: "receipt" }, AbortSignal.timeout(10_000), check).catch(() => undefined);
+      }
+      if (reply?.state !== "pushed") return { previewId, state: reply?.state === "conflict" || reply?.state === "failed" ? reply.state : "unknown" };
+      commit = reply.commit;
+    } else {
+      if (mode !== "bot" || this.#catalog.get(binding, libraryId)?.managed) throw scopeDenied();
+      const remote = await this.#remote(config);
+      check();
+      const result = await writeKnowledgeNote({ ...this.#gitOptions(config), remote, check }, { ref, text, baseVersion, previewId }, signal);
+      if (result.state !== "pushed" || !result.commit) return { previewId, state: result.state === "pushed" ? "unknown" : result.state,
+        ...(result.state === "unknown" && result.commit ? { commit: result.commit } : {}) };
+      commit = result.commit;
+    }
+    // A push receipt is not proof that the replica (or another PC) has fetched this commit.
+    try {
+      grant.check();
+      const sync = await this.#sync(session, binding);
+      if ((sync.status === "updated" || sync.status === "unchanged") && this.#verified(binding)?.commit === commit) {
+        return { previewId, state: "indexed", commit };
+      }
+    } catch { /* preserve the confirmed push even when refresh fails */ }
+    return { previewId, state: "pushed", commit };
   }
 
   async #preview(session: KnowledgeSession, binding: KnowledgeBinding, args: BotKnowledgeRpcArgsMap["bot/knowledge/template/preview"]) {
@@ -1321,8 +1747,9 @@ export class BotKnowledgeService {
   tools(route: Pick<SpaceRoute, "knowledge">, options: { unattended: boolean }): BotToolMap {
     void options.unattended; // Both tools are read-only; there is no write or manage tool in any mode.
     if (!this.enabled) return {};
-    const session = route.knowledge;
-    const live = typeof session === "function" ? session() : undefined;
+    if (typeof route.knowledge !== "function") return {};
+    const session = this.#restricted(route.knowledge);
+    const live = session();
     if (!live) return {};
     const mounts: Mount[] = [];
     for (const binding of live.bindings) {
@@ -1406,7 +1833,7 @@ export class BotKnowledgeService {
     const policy = this.#scope(target.accountId, target.botId);
     const binding = this.#binding(target);
     if (!policy || policy.platformId !== target.platformId || policy.nodeId !== target.nodeId ||
-        !binding || binding.provider !== "notion" || !binding.actions.includes("write")) return undefined;
+        !binding || !this.#canWriteNotion(binding)) return undefined;
     const row = this.#row(target);
     const secret = row && this.#open(row);
     if (!secret || secret.expiresAt <= this.#now()) return undefined;
@@ -1425,21 +1852,21 @@ export class BotKnowledgeService {
       const binding = this.#binding(target);
       const row = this.#row(target);
       const secret = row && this.#open(row);
-      if (!binding || binding.provider !== "notion" || !binding.actions.includes("write") || !row || !secret ||
+      if (!binding || !this.#canWriteNotion(binding) || !row || !secret ||
           secret.expiresAt <= this.#now() || !secret.roots.some(root => root.rootId === draft.rootRef)) throw scopeDenied();
       const stored = () => {
         const current = this.#row(target);
         const live = this.#binding(target);
         if (!current || current.revision !== row.revision || current.state !== "connected" || this.#closed ||
             !live || live.bindingRevision !== binding.bindingRevision || live.policyRevision !== binding.policyRevision ||
-            !live.actions.includes("write")) throw new Error("scope/denied");
+            !this.#canWriteNotion(live)) throw new Error("scope/denied");
       };
       const client = new KnowledgeNotion({
         upstream: this.#upstream!, manage: stored, read: stored, write: stored, now: this.#now,
         restore: { token: secret.token, expiresAt: secret.expiresAt, roots: secret.roots.map(root => root.rootId) },
         // A private slot: transfer drafts never mix with template previews.
         previews: {},
-        onRevoked: () => { if (this.#row(target)?.revision === row.revision) this.#clearNotion(target, "revoked"); },
+        ...this.#tokenLifecycle(target, row, secret),
       });
       let preview;
       try {
@@ -1468,6 +1895,8 @@ export class BotKnowledgeService {
 
   /** Account or Bot deletion: forgets connections, pending states and replica records. */
   async purge(botId: string | null, accountId: string): Promise<void> {
+    this.#catalog.purge(botId, accountId);
+    this.#operations.purge(botId, accountId);
     const where = botId === null ? "account_id = ?" : "account_id = ? AND bot_id = ?";
     const args = botId === null ? [accountId] : [accountId, botId];
     this.#db.prepare(`DELETE FROM knowledge_oauth_flows WHERE ${where}`).run(...args);
@@ -1476,11 +1905,14 @@ export class BotKnowledgeService {
       const [account, bot] = JSON.parse(key) as string[];
       if (account === accountId && (botId === null || bot === botId)) this.#slots.delete(key);
     }
+    await this.#enqueue(() => this.#apply([...this.#policies.values()].filter(p => p.accountId !== accountId || (botId && p.botId !== botId))));
   }
 
   async close(): Promise<void> {
     this.#closed = true;
+    await Promise.allSettled(this.#active);
     await this.#queue.catch(() => {});
     this.#slots.clear();
+    this.#operations.invalidate();
   }
 }

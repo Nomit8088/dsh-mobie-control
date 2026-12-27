@@ -32,6 +32,10 @@ export function spaceToolGate(route) {
         else if (resource.resourceType === "dsh-host" && resource.actions.includes("dispatch"))
             dshHosts.add(resource.resourceId);
     }
+    // A generic MCP grant covers every configured server. It cannot enforce the library's roots,
+    // write mode or revocation, even when the dedicated connection is currently unavailable.
+    if (inSpace && route.resources.some(r => r.resourceType === "knowledge-library"))
+        connectors.delete("mcp");
     const read = (connector) => connectors.get(connector)?.includes("read") === true;
     const write = (connector) => read(connector) && connectors.get(connector)?.includes("write") === true;
     const mounts = (connector) => connector === "cli" || connector === "mcp" ? write(connector) : read(connector);

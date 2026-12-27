@@ -6,6 +6,7 @@ import type { WebSocket, WebSocketServer } from "ws";
 import {
   BOT_CAP_DSH_TIMELINE_READ, BOT_DSH_CONFIG, BOT_DSH_CONFIG_HEADER, BOT_DSH_CONFIG_ROUTE_HEADER,
   BOT_DSH_DISPATCH_WATCH, BOT_DSH_DISPATCH_WATCH_HEADER,
+  BOT_DSH_KNOWLEDGE, BOT_DSH_KNOWLEDGE_HEADER,
   BOT_DSH_OBSERVE, BOT_DSH_OBSERVE_HEADER, BOT_DSH_TIMELINE_HEADER,
   botDshConfigConnectionScopeDigest, botDshConfigScopeDigest, botDshTimelineConnectionScopeDigest,
   BOT_DSH_PATH, botTaskProofSigningBytes, parseBotTaskOffer, parseBotTaskHello, type BotTaskSignedLease, type BotTaskChallenge, BridgeError, CLOSE_CODES, DEFAULT_LIMITS, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES,
@@ -43,11 +44,12 @@ export function botDshEndpointFor(mobileEndpoint: string, dnsHost?: string): str
 export class BotDshHandshake {
   private transcript?: {
     lease: BotLease; digest: string; nonce: string; v3?: boolean;
-    observeScope?: string; timelineScope?: string;
+    observeScope?: string; timelineScope?: string; knowledgeScope?: string;
     configLease?: PlatformSigned<"bot-dsh-config-lease">; configScope?: string; ordinaryDigest?: string;
   };
   observeScope?: string;
   timelineScope?: string;
+  knowledgeScope?: string;
   configScope?: string;
   configLease?: PlatformSigned<"bot-dsh-config-lease">;
   configMandatory = false;
@@ -90,13 +92,15 @@ export class BotDshHandshake {
     return this.admission.recheckBotDsh(lease);
   }
 
-  offer(raw: unknown, allowObserve = false, allowConfig = false): BotDshBridgeReply | BotTaskChallenge | BindRefusalChallenge {
+  offer(raw: unknown, allowObserve = false, allowConfig = false, allowKnowledge = false): BotDshBridgeReply | BotTaskChallenge | BindRefusalChallenge {
     const v3 = this.tasks && this.bindRefusal ? parseBindRefusalOffer(raw) : null;
     const offer = v3 ?? (this.tasks ? parseBotTaskOffer(raw) : parseBotDshOffer(raw));
     if (!offer || this.transcript) return this.rejected("protocol/bad-frame");
     const observe = 'observe' in offer ? offer.observe : undefined;
     const timeline = 'timeline' in offer ? offer.timeline : undefined;
     const config = 'config' in offer ? offer.config : undefined;
+    const knowledge = 'knowledge' in offer ? offer.knowledge : undefined;
+    if (knowledge && (!allowKnowledge || !config || observe || timeline || this.tasks)) return this.rejected('protocol/bad-frame');
     if ((observe && (!allowObserve || this.tasks)) || (timeline && (!allowObserve || this.tasks || offer.lease.payload.policyRevision === undefined))) {
       return this.rejected('protocol/bad-frame');
     }
@@ -139,6 +143,7 @@ export class BotDshHandshake {
       lease: offer.lease, digest, nonce, v3: Boolean(v3),
       ...(observe ? { observeScope: sha256Hex(platformCanonicalJson([offer.lease.payload.authEpoch, observe.scopeDigest])) } : {}),
       ...(timeline ? { timelineScope: botDshTimelineConnectionScopeDigest(offer.lease.payload.authEpoch, timeline.scopeDigest, sha256Hex) } : {}),
+      ...(knowledge ? { knowledgeScope: knowledge.scopeDigest } : {}),
       ...(config && configScope && ordinaryDigest ? { configLease: config.configLease, configScope, ordinaryDigest } : {}),
     };
     this.configMandatory = Boolean(decision.configMandatory);
@@ -173,6 +178,7 @@ export class BotDshHandshake {
     }
     if (transcript.observeScope) this.observeScope = transcript.observeScope;
     if (transcript.timelineScope) this.timelineScope = transcript.timelineScope;
+    if (transcript.knowledgeScope) this.knowledgeScope = transcript.knowledgeScope;
     if (transcript.configScope && transcript.configLease) {
       this.configScope = transcript.configScope;
       this.configLease = transcript.configLease;
@@ -197,6 +203,7 @@ export class BotDshHandshake {
 export interface BotDshRequestScope {
   readonly observeScope?: string;
   readonly timelineScope?: string;
+  readonly knowledgeScope?: string;
   readonly configScope?: string;
   readonly configLease?: PlatformSigned<"bot-dsh-config-lease">;
   readonly configMandatory?: boolean;
@@ -223,6 +230,7 @@ export interface BotDshRequestScope {
 export interface BotDshTransportOptions {
   readonly allowObserve?: boolean;
   readonly allowConfig?: boolean;
+  readonly allowKnowledge?: boolean;
   /** Advertise and allow zero-content `dispatch/watch` event hints on config sockets. */
   readonly allowDispatchWatch?: boolean;
   /** True only when the Bot Runtime advertised `x-cetus-dispatch-watch: dispatch/watch-v1` on upgrade. */
@@ -255,6 +263,7 @@ export class BotDshTransport {
         }
         if (options.allowConfig) {
           headers.push(`${BOT_DSH_CONFIG_HEADER}: ${BOT_DSH_CONFIG}`);
+          if (options.allowKnowledge) headers.push(`${BOT_DSH_KNOWLEDGE_HEADER}: ${BOT_DSH_KNOWLEDGE}`);
           if (options.configRoute) headers.push(`${BOT_DSH_CONFIG_ROUTE_HEADER}: ${options.configRoute}`);
           if (options.allowDispatchWatch) headers.push(`${BOT_DSH_DISPATCH_WATCH_HEADER}: ${BOT_DSH_DISPATCH_WATCH}`);
         }
@@ -475,7 +484,8 @@ class BotDshConnection {
 
   private handleHandshake(raw: unknown): void {
     if (!this.offered) {
-       const reply = this.handshake.offer(raw, this.transport.options.allowObserve, this.transport.options.allowConfig);
+      const { allowObserve, allowConfig, allowKnowledge } = this.transport.options;
+      const reply = this.handshake.offer(raw, allowObserve, allowConfig, allowKnowledge);
       this.send(platformCanonicalJson(reply));
       if (reply.t === "platform/bot-rejected") this.close(CLOSE_CODES.authFailed, reply.code);
       else {
@@ -504,6 +514,7 @@ class BotDshConnection {
          schemaVersion: 1,
          ...(this.handshake.observeScope ? { observe: BOT_DSH_OBSERVE } : {}),
          ...(this.handshake.timelineScope ? { timeline: BOT_CAP_DSH_TIMELINE_READ } : {}),
+         ...(this.handshake.knowledgeScope ? { knowledge: BOT_DSH_KNOWLEDGE } : {}),
          ...(this.handshake.configScope ? { config: BOT_DSH_CONFIG } : {}),
        }));
   }
@@ -518,6 +529,7 @@ class BotDshConnection {
       taskWrites: this.handshake.taskWrites,
       ...(this.handshake.observeScope ? {observeScope:this.handshake.observeScope} : {}),
       ...(this.handshake.timelineScope ? {timelineScope:this.handshake.timelineScope} : {}),
+      ...(this.handshake.knowledgeScope ? { knowledgeScope: this.handshake.knowledgeScope } : {}),
       ...(this.handshake.configScope && this.handshake.configLease ? {
         configScope: this.handshake.configScope,
         configLease: this.handshake.configLease,

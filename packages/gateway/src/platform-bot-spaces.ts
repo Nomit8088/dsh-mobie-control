@@ -41,6 +41,7 @@ export interface BotSpaceActor {
 /** Live account scope the signed projection intersects with. */
 export interface BotSpaceProjectionScope {
   readonly active: boolean;
+  readonly knowledgeHub?: boolean;
   readonly permissions: BotAccountPermissions;
   /** DSH hosts signed in the same account entry. */
   readonly hostIds: ReadonlySet<string>;
@@ -79,11 +80,14 @@ export class PlatformBotSpaces {
   private readonly store: PlatformStore;
   private readonly control: PlatformControl;
   private readonly project: Projection;
+  private readonly supportsKnowledgeHub: (nodeId: string) => boolean;
 
-  constructor(store: PlatformStore, control: PlatformControl, project: Projection) {
+  constructor(store: PlatformStore, control: PlatformControl, project: Projection,
+    supportsKnowledgeHub: (nodeId: string) => boolean = () => false) {
     this.store = store;
     this.control = control;
     this.project = project;
+    this.supportsKnowledgeHub = supportsKnowledgeHub;
   }
 
   private get<T>(sql: string, ...params: SQLInputValue[]): T | undefined {
@@ -170,6 +174,17 @@ export class PlatformBotSpaces {
           'SELECT node_id,status,permissions_json FROM platform_bot_account_policies WHERE account_id=?', accountId);
         requirePlatform(policy?.node_id === input.nodeId && policy.status === 'enabled', 'permission/denied');
         const permissions = JSON.parse(policy.permissions_json) as BotAccountPermissions;
+        // A downgrade must still allow the owner to remove a previously granted action.
+        if (!this.supportsKnowledgeHub(input.nodeId)) {
+          for (const { resource, key } of requested) {
+            if (resource.resourceType !== 'knowledge-library' || resource.provider !== 'obsidian') continue;
+            const previous = existing.get(key);
+            const retained = previous?.status === 'granted' && previous.provider === resource.provider
+              ? JSON.parse(previous.actions_json) as string[] : [];
+            requirePlatform(resource.actions.every(action => action === 'read' || action === 'sync' || retained.includes(action)),
+              'permission/denied');
+          }
+        }
         const needsHosts = requested.some(item => item.resource.resourceType === 'dsh-host');
         const hosts = needsHosts
           ? new Set((this.control.botDsh.nodeHosts(accountId, input.nodeId, now) ?? []).map(host => host.hostId)) : new Set<string>();
@@ -272,7 +287,11 @@ export class PlatformBotSpaces {
           ? scope.hostIds.has(row.resource_id) : permitted(row.resource_type, row.resource_id, scope.permissions));
         if (effective) {
           if (row.projected !== 1) this.setProjected(row, 1, row.revision, now);
-          resources.push(resourceView(row));
+          const grant = resourceView(row);
+          if (!scope.knowledgeHub && grant.resourceType === 'knowledge-library' && grant.provider === 'obsidian') {
+            const actions = grant.actions.filter(action => action === 'read' || action === 'sync');
+            if (actions.length) resources.push({ ...grant, actions });
+          } else resources.push(grant);
         } else if (row.projected === 1) {
           this.setProjected(row, 0, increment(row.revision), now);
         }

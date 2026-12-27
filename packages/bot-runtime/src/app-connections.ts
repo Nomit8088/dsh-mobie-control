@@ -41,6 +41,7 @@ interface StoredConnection {
 type StoredGitLab = StoredConnection & Pick<BotGitLabConnection, "instanceId" | "baseUrl" | "alias">;
 type StoredCTeam = StoredConnection & Pick<BotCTeamConnection, "userId"> & { readonly baseUrl: string };
 type StoredObsidian = StoredConnection & Pick<BotObsidianConnection, "remoteUrl" | "branch" | "notesSubdir" | "skillsSubdir" | "writePolicy">;
+type KnowledgeGitGuard = (scope: { platformId: string; nodeId: string; accountId: string }, remoteUrl: string) => boolean;
 
 type ObsidianRead =
   | { readonly action: "list_tree" | "recent"; readonly prefix?: string; readonly limit?: number }
@@ -87,7 +88,7 @@ function canonicalBase(raw: string, kind: BotAppConnector): string {
   return parseConnectorBaseUrl(raw, kind).href.replace(/\/+$/u, "");
 }
 
-function repositoryKey(url: string): string {
+export function repositoryKey(url: string): string {
   const parsed = new URL(canonicalBase(url, "obsidian"));
   const path = parsed.pathname.toLowerCase().replace(/\/{2,}/g, "/").replace(/\.git$/, "");
   return createHash("sha256").update(parsed.origin + path).digest("hex");
@@ -101,6 +102,7 @@ export class BotAppConnections {
   readonly #lastSync = new Map<string, number>();
   readonly #queues = new Map<string, Promise<unknown>>();
   readonly #running = new Set<{ actor: AppConnectorAccess; kind: BotAppConnector; intranet: boolean; controller: AbortController; repository?: string }>();
+  #knowledgeGitGuard?: KnowledgeGitGuard;
   #closed = false;
 
   constructor(
@@ -424,8 +426,23 @@ export class BotAppConnections {
     });
   }
 
-  /** Trusted node registration only. There is deliberately no inverse legacy operation. */
-  async protectKnowledgeGit(remoteUrl: string): Promise<void> {
+  setKnowledgeGitGuard(guard: KnowledgeGitGuard): void {
+    this.#knowledgeGitGuard = guard;
+  }
+
+  /** An owner-supplied URL must never evict a legacy checkout, including an unfinished first clone. */
+  assertKnowledgeGitAvailable(remoteUrl: string, accountId: string): void {
+    const repository = repositoryKey(remoteUrl);
+    const { value } = this.store.read<StoredObsidian>("obsidian", accountId, this.#scope, this.#key);
+    if (this.store.protectedRepository(repository) || (value && repositoryKey(value.remoteUrl) === repository)
+        || [...this.#running].some(item => item.actor.accountId === accountId && item.repository === repository)) {
+      throw new BotError("permission/denied", "knowledge/conflict");
+    }
+  }
+
+  /** Only an operator-configured repository can quarantine a legacy connection. */
+  async protectKnowledgeGit(remoteUrl: string, ownerAccountId?: string): Promise<void> {
+    if (ownerAccountId !== undefined) return this.assertKnowledgeGitAvailable(remoteUrl, ownerAccountId);
     const repository = repositoryKey(remoteUrl);
     this.store.protectRepository(repository);
     const accounts = new Set(this.store.obsidianAccounts());
@@ -525,6 +542,9 @@ export class BotAppConnections {
     }
     if (protectedVault) throw disconnected();
     const remoteUrl = args.action === "connect" ? canonicalBase(args.remoteUrl, "obsidian") : value?.remoteUrl;
+    if (args.action === "connect" && this.#knowledgeGitGuard?.({
+      platformId: this.config.platformId, nodeId: this.config.nodeId, accountId: actor.accountId,
+    }, remoteUrl!)) throw conflict();
     const intranet = remoteUrl ? usesIntranetConnectorRoute(remoteUrl, "obsidian", this.#network) || value?.intranet === true : false;
     if (args.action === "disconnect") {
       return this.serialized(actor.accountId, async () => {

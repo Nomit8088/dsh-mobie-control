@@ -18,6 +18,11 @@ interface StoredConnection {
     readonly intranet: boolean;
 }
 type StoredObsidian = StoredConnection & Pick<BotObsidianConnection, "remoteUrl" | "branch" | "notesSubdir" | "skillsSubdir" | "writePolicy">;
+type KnowledgeGitGuard = (scope: {
+    platformId: string;
+    nodeId: string;
+    accountId: string;
+}, remoteUrl: string) => boolean;
 type ObsidianRead = {
     readonly action: "list_tree" | "recent";
     readonly prefix?: string;
@@ -36,6 +41,7 @@ type ObsidianWrite = {
     readonly path: string;
     readonly content: string;
 };
+export declare function repositoryKey(url: string): string;
 export declare class BotAppConnections {
     #private;
     private readonly config;
@@ -94,7 +100,7 @@ export declare class BotAppConnections {
     }): Promise<{
         action: string;
         items: {
-            kind: "project" | "file" | "branch" | "issue" | "tree_entry" | "commit" | "merge_request" | "pipeline" | "job" | "note" | "blob";
+            kind: "project" | "file" | "commit" | "branch" | "issue" | "tree_entry" | "merge_request" | "pipeline" | "job" | "note" | "blob";
             id?: string | number | undefined;
             iid?: number | undefined;
             projectId?: number | undefined;
@@ -128,8 +134,11 @@ export declare class BotAppConnections {
         }[];
         truncated: boolean;
     }>;
-    /** Trusted node registration only. There is deliberately no inverse legacy operation. */
-    protectKnowledgeGit(remoteUrl: string): Promise<void>;
+    setKnowledgeGitGuard(guard: KnowledgeGitGuard): void;
+    /** An owner-supplied URL must never evict a legacy checkout, including an unfinished first clone. */
+    assertKnowledgeGitAvailable(remoteUrl: string, accountId: string): void;
+    /** Only an operator-configured repository can quarantine a legacy connection. */
+    protectKnowledgeGit(remoteUrl: string, ownerAccountId?: string): Promise<void>;
     private quarantineVault;
     private serialized;
     private gitRemote;
@@ -142,7 +151,7 @@ export declare class BotAppConnections {
     } | null;
     readVault(actor: AppConnectorAccess, args: ObsidianRead, signal: AbortSignal, expectedRevision: number): Promise<{
         entries: import("./obsidian-vault.ts").ObsidianVaultEntry[];
-        sync: "conflict" | "pending" | "synced" | "pushed" | "unchanged";
+        sync: "conflict" | "pending" | "pushed" | "synced" | "unchanged";
         notes?: undefined;
     } | {
         entries: {
@@ -150,7 +159,7 @@ export declare class BotAppConnections {
             path: string;
             line: number;
         }[];
-        sync: "conflict" | "pending" | "synced" | "pushed" | "unchanged";
+        sync: "conflict" | "pending" | "pushed" | "synced" | "unchanged";
         notes?: undefined;
     } | {
         notes: {
@@ -160,7 +169,7 @@ export declare class BotAppConnections {
             sizeBytes: number;
             modifiedAt: number;
         }[];
-        sync: "conflict" | "pending" | "synced" | "pushed" | "unchanged";
+        sync: "conflict" | "pending" | "pushed" | "synced" | "unchanged";
         entries?: undefined;
     }>;
     writeVault(actor: AppConnectorAccess, args: ObsidianWrite, revision: number, approvalRequired: boolean, signal: AbortSignal): Promise<import("./obsidian-vault.ts").ObsidianVaultReceipt>;
