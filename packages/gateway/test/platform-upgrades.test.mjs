@@ -15,7 +15,7 @@ function fixture() {
   const releases = ['bridge', 'bot-runtime', 'app', 'gateway'].map(product => ({
     product, releaseId: `rel_${product}`, status: 'published', version: '1.10.0', versionCode: product === 'app' ? 42 : null,
     validatedAt: now - 10, expiresAt: now + 20, compatibility: { protocol: 'proto/v1', capabilities: ['chat'],
-      ...(product === 'bridge' ? { dsh: '0.3.0-rc.4' } : { minDatabaseVersion: 4 }) },
+      ...(product === 'bridge' ? { dsh: '0.4.0-rc.1' } : { minDatabaseVersion: 4 }) },
     artifacts: [{ target: 'linux', reference: '<fixture>', sha256: '1'.repeat(64), manifest: { sig: 'private-evidence' } }],
   }));
   const feeds = releases.map(({ product, releaseId }) => ({ product, releaseId, frozen: false }));
@@ -26,7 +26,7 @@ function fixture() {
   const bridge = { product: 'bridge', hostId: 'hostA', nodeId: null, version: '1.9.0', observation, authorized: true,
     hostContact: 'online', lastReportedAt: now - 120000, lastSeenAt: now, observedAt: now - 5000 };
   const bot = { ...bridge, product: 'bot-runtime', hostId: null, nodeId: 'nodeB', version: '1.10.0', observation: { ...observation, databaseVersion: 4 } };
-  const dsh = { product: 'dsh', hostId: 'hostA', version: '0.3.0-rc.4' };
+  const dsh = { product: 'dsh', hostId: 'hostA', version: '0.4.0-rc.1' };
   const items = [bridge, bot, dsh];
   return { bridge, bot, dsh, items, releases, feeds, catalog, query: () => queryUpgrades(items, catalog, trust, now) };
 }
@@ -43,7 +43,7 @@ test('metadata checks refresh against reported DSH, runtime, capability, digest 
   assert.doesNotMatch(JSON.stringify(first), /rel_gateway|private-evidence|private-issuer|confirmationDigest|executorId/);
   assert.match(render(first), /&lt;fixture&gt;/);
   assert.match(render(first), /缺少升级能力/);
-  f.dsh.version = '0.3.0-rc.3';
+  f.dsh.version = '0.3.0-rc.4';
   Object.assign(f.bot.observation, { databaseVersion: 3, protocol: 'proto/v2', capabilities: [], busy: true, busyReasons: ['chat'], health: 'degraded', actualReference: null });
   const changed = f.query();
   assert.equal(changed.bridge.instances[0].checks.dsh, 'incompatible');
@@ -62,6 +62,19 @@ test('metadata checks refresh against reported DSH, runtime, capability, digest 
   assert.match(render(offline), /离线 · 已授权/);
   assert.match(render(offline), /忙闲未知/);
   assert.doesNotMatch(render(offline), /<form\b|<fixture>|发起升级|升级成功|\/preflight|\/confirm/);
+});
+
+test('a historical Bridge target never becomes a candidate even when the host matches and the catalog reports verified', () => {
+  const f = fixture();
+  for (const version of ['0.3.0-rc.4', '0.4.0', '0.4.0-rc.2', '0.4.0-rc.1+build', undefined]) {
+    f.releases[0].compatibility.dsh = f.dsh.version = version;
+    const snapshot = f.query();
+    assert.equal(snapshot.bridge.candidate, null);
+    assert.equal(snapshot.bridge.instances[0].versionStatus, 'unknown');
+    assert.equal(snapshot.bridge.instances[0].checks.dsh, 'unknown');
+    assert.doesNotMatch(render(snapshot), /候选通过元数据核对/);
+    assert.equal(snapshot.botRuntime.instances[0].checks.database, 'passed');
+  }
 });
 
 test('Bridge compares registration only and keeps Git source and installation checks on the host', () => {

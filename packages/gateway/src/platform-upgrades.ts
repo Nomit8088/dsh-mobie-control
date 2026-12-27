@@ -1,4 +1,4 @@
-import { UPGRADE_CAPABILITIES } from '@dsh-mobile/protocol';
+import { BRIDGE_RELEASE_DSH, UPGRADE_CAPABILITIES } from '@dsh-mobile/protocol';
 import { CONSOLE_ROUTES, code, consoleTable, escape, hidden, page, rows, time, type ConsoleContext } from './platform-console.ts';
 import type { UpgradeOperation, UpgradeSnapshot } from './platform-upgrade-ledger.ts';
 import type { PlatformRelease, PlatformReleaseCatalog } from './platform-release.ts';
@@ -32,8 +32,8 @@ function instance(product: Product, item: PlatformVersionInventoryItem, dshVersi
   };
   if (product === 'bridge') {
     const exact = /^\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/;
-    checks.dsh = !exact.test(required?.dsh ?? '') || !exact.test(dshVersion ?? '') ? 'unknown'
-      : dshVersion === required?.dsh ? 'passed' : 'incompatible';
+    checks.dsh = !required || !exact.test(dshVersion ?? '') ? 'unknown'
+      : dshVersion === BRIDGE_RELEASE_DSH ? 'passed' : 'incompatible';
   } else {
     checks.database = !observation?.databaseVersion || !required?.minDatabaseVersion ? 'unknown'
       : observation.databaseVersion >= required.minDatabaseVersion ? 'passed' : 'incompatible';
@@ -51,7 +51,8 @@ export function queryUpgrades(items: PlatformVersionInventoryItem[], catalog: Pl
   const feed = (product: string) => snapshot?.feeds.find(f => f.product === product);
   const current = (product: string) => {
     const releaseId = feed(product)?.releaseId;
-    return snapshot?.releases.find(r => r.product === product && r.releaseId === releaseId && r.status === 'published');
+    return snapshot?.releases.find(r => r.product === product && r.releaseId === releaseId && r.status === 'published'
+      && (product !== 'bridge' || r.compatibility.dsh === BRIDGE_RELEASE_DSH));
   };
   const live = current('app');
   const appFrozen = feed('app')?.frozen ?? false;

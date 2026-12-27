@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { BRIDGE_RELEASE_DSH } from '@dsh-mobile/protocol';
 import { PlatformHttpError, platformId, requirePlatform } from "./platform-common.js";
 import { checkCsrf, emptyBody, formBody, header, htmlResponse, jsonResponse } from "./platform-http-wire.js";
 import { compareVersion, PlatformReleaseError, RELEASE_PRODUCTS, releaseIdIsValid } from "./platform-release-contract.js";
@@ -27,6 +28,9 @@ const UPLOAD_SCRIPT = `document.querySelectorAll('[data-upload]').forEach(form =
   });
 });`;
 const releaseStates = { draft: '草稿', published: '已发布', withdrawn: '已撤回' };
+const unsupportedBridge = (release) => release.product === 'bridge' && release.compatibility.dsh !== BRIDGE_RELEASE_DSH;
+const releaseState = (release) => releaseStates[release.status]
+    + (release.status !== 'withdrawn' && unsupportedBridge(release) ? ' · 宿主不兼容，仅供查证' : '');
 const releaseActions = { publish: '发布', withdraw: '撤回' };
 const releasePhases = { prepared: '准备就绪', materialized: '制品已生成', activated: '已激活', reconciled: '已核对', failed: '失败', unknown: '结果未知' };
 const products = [...RELEASE_PRODUCTS, 'dsh'];
@@ -68,10 +72,11 @@ function draftForm(csrf) {
     <div data-for-product="app">${label('Android versionCode（仅 App）', input('versionCode', 'type="number" min="1" max="2100000000"'))}</div>
     ${label('声明支持的协议', input('protocol', 'required maxlength="128" placeholder="例如 mobile/v3"'))}
     ${label('声明的能力（使用逗号分隔，顺序与清单一致）', input('capabilities', 'maxlength="3200"'))}
-    <div data-for-product="bridge">${label('Bridge 包的 engines.dsh', input('dsh', 'maxlength="256" placeholder="0.3.0-rc.4"'))}</div>
+    <div data-for-product="bridge">${label('Bridge 包的 engines.dsh', input('dsh', `maxlength="256" placeholder="${BRIDGE_RELEASE_DSH}"`))}</div>
     <div data-for-product="bot-runtime">${label('最低数据库版本', input('minDatabaseVersion', 'type="number" min="1"'))}</div>
     <div data-for-product="bridge,bot-runtime,gateway">${label('已测试的组合与手动升级步骤（非 App 必填）', '<textarea name="instructions" maxlength="4000"></textarea>')}</div>
     <p data-for-product="bridge,bot-runtime">先创建草稿，在详情页粘贴离线签名清单，逐个登记目标。平台只保存引用和清单。</p>
+    <p data-for-product="bridge">DSH 仅支持 ${BRIDGE_RELEASE_DSH}。能力栏留空兼容清单中省略能力或空数组，签名后请勿改写。</p>
     <div data-for-product="gateway" class="artifact-builder">
       <strong>快捷登记首个受控制品（自动生成下方 JSON）</strong>
       <label>目标平台（target）<input type="text" data-art-target maxlength="64" placeholder="例如 linux-amd64"></label>
@@ -88,7 +93,7 @@ function catalogView(csrf, snapshot) {
         productName(feed.product), String(feed.revision), feed.releaseId ? `<a href="${releaseLink(feed.releaseId)}">${html(feed.releaseId)}</a>` : '—',
         `<code>${html(feed.digest ?? '—')}</code>`, feed.frozen ? '已冻结，请核查当前摘要' : '就绪',
     ]))}${table('发布目录', ['产品与版本', '状态', '修订号', '校验时间', '发布时间', '撤回时间'], snapshot.releases.map(release => [
-        `<a href="${releaseLink(release.releaseId)}">${productName(release.product)} ${html(release.version)}</a>`, releaseStates[release.status],
+        `<a href="${releaseLink(release.releaseId)}">${productName(release.product)} ${html(release.version)}</a>`, releaseState(release),
         String(release.revision), time(release.validatedAt), time(release.publishedAt), time(release.withdrawnAt),
     ]))}<section><h2 id="lookup-heading">查询原操作</h2><form action="${RESULT}/lookup" method="post" aria-labelledby="lookup-heading">${hidden('csrf', csrf)}
   ${label('操作 ID', input('operationId', 'required maxlength="128"'))}<button type="submit">查询</button></form>
@@ -113,10 +118,11 @@ function operationForm(intent, csrf, text) {
 function releaseView(release, feed, csrf, now) {
     const link = releaseLink(release.releaseId);
     const expired = release.expiresAt !== null && release.expiresAt <= now;
-    const action = release.status === 'draft' && release.validatedAt !== null && !expired ? 'publish'
+    const obsolete = unsupportedBridge(release);
+    const action = release.status === 'draft' && !obsolete && release.validatedAt !== null && !expired ? 'publish'
         : release.status === 'published' && release.withdrawnAt === null ? 'withdraw' : null;
     return `<p><a href="${ROOT}">返回发布目录</a></p><dl><dt>产品</dt><dd>${productName(release.product)}</dd><dt>发布 ID</dt><dd><code>${release.releaseId}</code></dd>
-    <dt>状态与修订号</dt><dd>${releaseStates[release.status]} · ${release.revision}</dd><dt>分发源修订号</dt><dd>${feed.revision}${feed.frozen ? ' · 已冻结' : ''}</dd>
+    <dt>状态与修订号</dt><dd>${releaseState(release)} · ${release.revision}</dd><dt>分发源修订号</dt><dd>${feed.revision}${feed.frozen ? ' · 已冻结' : ''}</dd>
     <dt>Android versionCode</dt><dd>${release.versionCode ?? '—'}</dd><dt>上次校验</dt><dd>${time(release.validatedAt)}</dd><dt>签名清单有效期至</dt><dd>${time(release.expiresAt)}</dd>
     <dt>声明的协议与能力</dt><dd>${html(release.compatibility.protocol)} ${html(release.compatibility.capabilities?.join(', '))}</dd>
     <dt>声明支持的 DSH 范围</dt><dd>${html(release.compatibility.dsh ?? '—')}</dd><dt>最低数据库版本</dt><dd>${html(release.compatibility.minDatabaseVersion ?? '—')}</dd><dt>已测试的组合与升级说明</dt><dd>${html(release.upgradeInstructions ?? '—')}</dd></dl>
@@ -124,14 +130,14 @@ function releaseView(release, feed, csrf, now) {
         html(artifact.target), artifact.kind, `<code>${html(artifact.reference)}</code>`, `<code>${html(artifact.sha256)}</code>`, String(artifact.sizeBytes ?? '—'),
         release.product === 'app' && release.status === 'draft' && release.validatedAt === null
             ? `<form action="${link}/discard-upload" method="post" aria-label="移除暂存文件 ${html(artifact.target)}">${hidden('csrf', csrf)}${hidden('target', artifact.target)}${hidden('expectedRevision', release.revision)}<button type="submit">移除暂存文件</button></form>` : '—',
-    ]))}${release.status === 'draft' ? `<section><h2>准备发布</h2>${release.product === 'app' && release.validatedAt === null ? `${uploadForm(release, 'apk', csrf)}${uploadForm(release, 'manifest', csrf)}` : ''}${expired && release.product === 'app' ? `<p>请为同一 APK 和下载文件名重新签署清单，然后在此处上传。</p>${uploadForm(release, 'manifest', csrf)}` : ''}
+    ]))}${release.status === 'draft' ? `<section>${obsolete ? `<h2>旧版草稿</h2><p>当前仅支持 DSH ${BRIDGE_RELEASE_DSH}，请另建草稿。</p>` : `<h2>准备发布</h2>${release.product === 'app' && release.validatedAt === null ? `${uploadForm(release, 'apk', csrf)}${uploadForm(release, 'manifest', csrf)}` : ''}${expired && release.product === 'app' ? `<p>请为同一 APK 和下载文件名重新签署清单，然后在此处上传。</p>${uploadForm(release, 'manifest', csrf)}` : ''}
     ${release.product === 'bridge' || release.product === 'bot-runtime' ? `<form action="${link}/register" method="post">${hidden('csrf', csrf)}
       ${label('完整离线签名清单（JSON）', '<textarea name="manifest" maxlength="16000" required></textarea>')}<button type="submit">登记签名制品</button></form>` : ''}
     ${release.product === 'gateway' ? `<form action="${link}/register" method="post" aria-label="登记制品目标">${hidden('csrf', csrf)}
       ${label('目标', input('target', 'required maxlength="64"'))}${label('受控软件包或镜像引用', input('reference', 'required maxlength="300"'))}
       ${label('SHA-256', input('sha256', 'maxlength="64"'))}${label('大小（字节）', input('sizeBytes', 'type="number" min="1"'))}
       <button type="submit">登记制品目标</button></form>` : ''}
-    <form action="${link}/validate" method="post">${hidden('csrf', csrf)}<button type="submit">校验制品</button></form>
+    <form action="${link}/validate" method="post">${hidden('csrf', csrf)}<button type="submit">校验制品</button></form>`}
     <details class="danger-fold"><summary>废弃整个草稿</summary><form action="${link}/discard-draft" method="post">${hidden('csrf', csrf)}${hidden('expectedRevision', release.revision)}
     <p>移除此草稿的全部制品，释放无其他引用的暂存文件。</p><button type="submit">确认废弃整个草稿</button></form></details></section>` : ''}
     ${action && !feed.frozen ? (action === 'withdraw'
@@ -176,7 +182,8 @@ function inventoryTable(inventory, filters, snapshot, actorIsAdmin, csrf, now, i
     const feeds = snapshot?.feeds ?? [];
     const live = (product) => {
         const feed = feeds.find(candidate => candidate.product === product);
-        return feed && !feed.frozen ? snapshot?.releases.find(release => release.releaseId === feed.releaseId && release.status === 'published') : undefined;
+        return feed && !feed.frozen ? snapshot?.releases.find(release => release.releaseId === feed.releaseId
+            && release.status === 'published' && !unsupportedBridge(release)) : undefined;
     };
     const latest = actorIsAdmin ? products.map(product => {
         const release = live(product);
