@@ -150,7 +150,7 @@ pnpm install --frozen-lockfile
 | 产品 | 当前源码版本 | Tag 规则 |
 | --- | --- | --- |
 | DSH Bridge | 2.0.0 | `bridge/vX.Y.Z` |
-| Android App | 0.7.16 / Android versionCode 42 | `app/vX.Y.Z` |
+| Android App | 0.7.17 / Android versionCode 43 | `app/vX.Y.Z` |
 | Gateway | 0.2.0 | `gateway/vX.Y.Z` |
 
 ```sh

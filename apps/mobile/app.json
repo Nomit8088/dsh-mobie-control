@@ -2,7 +2,7 @@
   "expo": {
     "name": "Cetus",
     "slug": "cetus",
-    "version": "0.7.16",
+    "version": "0.7.17",
     "orientation": "default",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
@@ -13,7 +13,7 @@
     },
     "android": {
       "package": "dev.dshmobile.app",
-      "versionCode": 42,
+      "versionCode": 43,
       "adaptiveIcon": {
         "backgroundColor": "#ffffff",
         "foregroundImage": "./assets/android-icon-foreground.png",
