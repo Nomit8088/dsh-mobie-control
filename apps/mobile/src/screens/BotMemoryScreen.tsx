@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { useTheme } from "../theme/ThemeProvider.tsx";
+import { BusyIndicator } from "../ui/codex/Motion.tsx";
 import {
   BOT_MEMORY_CATEGORIES,
   BOT_MEMORY_MAX_CONTENT,
@@ -66,8 +68,9 @@ export interface BotMemoryScreenProps {
 }
 
 export function BotMemoryScreen(props: BotMemoryScreenProps) {
+  const { reduceMotion } = useTheme();
   return (
-    <Modal visible={props.visible} animationType="slide" onRequestClose={props.onClose}>
+    <Modal visible={props.visible} animationType={reduceMotion ? "none" : "slide"} onRequestClose={props.onClose}>
       <MemoryManager {...props} />
     </Modal>
   );
@@ -523,7 +526,7 @@ function MemoryManager({
 
         {readable && !error && (loading || loadedKey !== listKey) && visibleItems.length === 0 ? (
           <View style={{ paddingVertical: metrics.space.xxl, alignItems: "center" }}>
-            <ActivityIndicator color={colors.textSecondary} />
+            <BusyIndicator color={colors.textSecondary} />
           </View>
         ) : visibleItems.length === 0 ? (readable && !error && loadedKey === listKey ? (
           <Card>

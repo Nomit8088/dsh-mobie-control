@@ -291,6 +291,8 @@ const mocks = {
   "bot-group-store.ts": "export const groupErrorMessage = () => '群聊错误';",
   "bot-ui-helpers.ts": "export const formatBotMemoryCategory = value => value; export const formatLocalDateTime = () => '刚刚';",
   "Controls.tsx": "export const CodexSwitch = 'Switch';",
+  "ThemeProvider.tsx": "export const useTheme = () => ({ reduceMotion: true });",
+  "Motion.tsx": "export const BusyIndicator = 'ActivityIndicator';",
   "icons.tsx": "export const LaptopIcon = 'LaptopIcon', ThinkIcon = 'ThinkIcon', SparkIcon = 'SparkIcon';",
   "ManagementPage.tsx": "export const ManagementHero = 'ManagementHero', ManagementPage = 'ManagementPage', ManagementGroup = 'ManagementGroup', ManagementRow = 'ManagementRow';",
   "MarkdownBlock.tsx": "export const MarkdownBlock = 'MarkdownBlock';",

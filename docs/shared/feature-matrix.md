@@ -148,6 +148,20 @@ Windows 上使用 Node.js 26.15.1、pnpm 11.7.0、Playwright 1.65.1 和 Chrome 1
 
 ## 移动端会话菜单与 Bot 设置
 
+### CET-029 与 CET-030 图标、状态和交互反馈
+
+2026-12-27 在 `e7c7f202` 加本地工作区变更上核对[图标与交互回归项](../app/ui-regression.md#cet-029-与-cet-030-图标和交互)。应用内图标、Android 桌面单色层和通知资源、双首页、会话恢复、听写与附件、审批、派发、文件、接管、设置与授权已按确认稿调整。彩色桌面头像保持原样。只有本机待发支持重新排序，电脑发送队列遵守宿主顺序。任务中心仍从获权的 Bot 私聊进入。未更改线协议或发布版本。
+
+| 验证 | 结果与边界 |
+| --- | --- |
+| `pnpm typecheck:app`、`pnpm --filter @dsh-mobile/mobile export:android` | 通过。Android 导出 1 个 Hermes 包和 150 项资源。两端使用相同的锁文件，正式依赖新增 `react-native-svg` 15.16.0 |
+| `pnpm test:app` | 使用 Node 26、pnpm 11.7.0，以 `NODE_PATH` 加载隔离的 React 与 react-test-renderer 19.3.0，设置 `EXPO_PUBLIC_CETUS_DISPATCH_CONFIG=1`。Ubuntu 22.04 与 Windows 逐文件核对 964 个 App 文件，均加载两条本机会话回放。Ubuntu 2,383 项全部通过，无跳过 |
+| Windows 回归 | 全量 2,364 项通过，19 项失败，无跳过。[派发卡](../../apps/mobile/test/p4-dispatch-card.test.mjs) 10 项、[跟进回环](../../apps/mobile/test/p5-loop.test.mjs) 9 项在[清理临时数据库目录](../../packages/bot-runtime/test/p456-transport-fixture.mjs#L95)时发生 `EPERM`，与下方 CET-074 记录的失败位置一致。保留清理和断言。此后仅精简派发勾选提示，Windows 补跑 30 项全部通过，Ubuntu 再次全量通过 |
+| 原生包与预览 | 预构建后执行 `:app:assembleDebug -PreactNativeArchitectures=x86_64` 通过，调试包包含 8 个通知矢量资源。[更新器 JVM 测试](../../apps/mobile/modules/dsh-mobile-native/scripts/test-updater.ps1)通过 15 项。`pnpm --filter @dsh-mobile/mobile test:preview:browser` 在 Edge 通过 14 个场景，包括本地图片、PDF、图表及模拟远程画面的缩放与坐标检查 |
+| Android 16 隔离模拟器 | 调试包加载真实 React Native 组件和本地示例数据。浅色与深色各核对 88 个图标。复核无缓存重连、离线阅读与手动发送、设置、资源授权、审批提交、派发前核对和任务回执。320dp 大字下发送选项、停止与排队同排，停止与排队间距 6dp。390dp 首屏能完整显示派发核对框，勾选后才允许确认 |
+
+待真机验证桌面遮罩、通知投递与锁屏隐私、横屏与输入法、TalkBack、系统触感、麦克风、弱网恢复及远程电脑的接管和急停。模拟器与合成画面没有验证真实推送、网络或宿主执行。本轮未制作签名发行包，未安装到用户设备。
+
 ### CET-074 Android 工作区验证
 
 2026-12-26 以本地 `master` 的 `1296173c` 加本轮工作区变更核对 [21 个路由、62 组入口和原审查之后的增量](../app/ui-regression.md)。本地已有弱网与锁屏恢复、CET-057 回合审批和 CET-075 审核模型选择。三项私聊开关仍按构建限制、本机偏好、重启及节点协商生效。未更改版本、协议、网关或节点代码。

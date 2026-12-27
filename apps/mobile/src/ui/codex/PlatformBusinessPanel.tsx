@@ -1,6 +1,6 @@
 import { CAP_WORKSPACE_LIST, type PendingItem, type QuestionItem } from "@dsh-mobile/protocol";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { ActivityIndicator, AppState, FlatList, Keyboard, Pressable, RefreshControl, StyleSheet, Text, TextInput, View } from "react-native";
+import { AppState, FlatList, Keyboard, Pressable, RefreshControl, StyleSheet, Text, TextInput, View } from "react-native";
 import { visiblePlatformSessions, type PlatformBusinessSession, type PlatformBusinessStore } from "../../store/platform-business.ts";
 import { hostTargetKey, type MutedTargetRule, type UnreadEntry } from "../../store/notification-prefs.ts";
 import { useAppStore } from "../../store/AppStoreProvider.tsx";
@@ -16,21 +16,23 @@ import { HomeSessionCell, HomeSessionDragContext, HomeSessionGrip, useHomeSessio
 import { HomePinnedBadge, HomeSessionHeading, HomeSessionRow, HomeWorkspaceGroupHeader, HomeWorkspacePicker, HomeWorkspaceSheet } from "./HomeSessionList.tsx";
 import { formatRelativeTime, recentTurnLabels } from "./home-sessions.ts";
 import { areAllGroupsExpanded, buildWorkspaceGroups, flattenWorkspaceTree, type WorkspaceTreeItem } from "./home-workspace-tree.ts";
-import { AlertCircleIcon, ArchiveIcon, ChevronRightIcon, CloseIcon, CopyIcon, DotIcon, ForkIcon, PinIcon, PlusIcon, QuestionCircleIcon, RefreshIcon, SearchIcon } from "./icons.tsx";
+import { ArchiveIcon, ArrowUpIcon, ChecklistIcon, ChevronRightIcon, CloseIcon, CopyIcon, DotIcon, ForkIcon, PinIcon, PlusIcon, QuestionCircleIcon, RefreshIcon, SearchIcon } from "./icons.tsx";
 import { HomeEmpty, HomeLoading, useHomeFold } from "./HomeFeedback.tsx";
 import { homePending, homeSessionOrder } from "./home-priority.ts";
-import { PulseView, RotatingChevron, ScalePressable, useHaptics } from "./Motion.tsx";
+import { BusyIndicator, RotatingChevron, ScalePressable, useHaptics } from "./Motion.tsx";
 import {
   archivedFilterLabel,
+  canMoveSessionBeside,
   canReorderGroup,
   isArchivedSession,
   isDefaultArchivedFilter,
+  moveSessionInList,
   showArchivedFilterButton,
 } from "./session-organization.ts";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 export function PlatformBusinessPanel({ business, visible, computerTitle, renderHeader, renderTopSection, renderCachedSessions,
-  unread, mutedTargets, readPreferredWorkspace, onWorkspaceChange, onNewSession, onToast, searchBridge, onSearchAvailable }: {
+  unread, mutedTargets, outboxCount, readPreferredWorkspace, onWorkspaceChange, onNewSession, onToast, searchBridge, onSearchAvailable }: {
   business: PlatformBusinessStore;
   visible: boolean;
   computerTitle?: string | undefined;
@@ -39,6 +41,7 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
   renderCachedSessions?: ((status: ReactNode) => ReactNode) | undefined;
   unread?: Readonly<Record<string, UnreadEntry>> | undefined;
   mutedTargets?: Readonly<Record<string, MutedTargetRule>> | undefined;
+  outboxCount?: (id: string) => number;
   readPreferredWorkspace: () => string | null;
   onWorkspaceChange: (id: string | null) => void;
   onNewSession: (target: NewSessionDraftTarget) => void;
@@ -81,7 +84,7 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
   const homeVisible = useRef(visible);
   homeVisible.current = visible;
 
-  function run(action: () => Promise<string | void>, fallback = "暂时无法读取会话数据") {
+  function run(action: () => Promise<string | { message: string; tone: "info" | "warn" } | void>, fallback = "暂时无法读取会话数据") {
     if (inFlight.current || drag.isDragging() || !current()) return;
     setBusy(true);
     setNotice("");
@@ -94,8 +97,9 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
         if (!current()) return;
         const result = await action();
         if (result && current()) {
-          if (onToast) onToast(result, result.includes("未知") ? "warn" : "success");
-          else setNotice(result);
+          const feedback = typeof result === "string" ? { message: result, tone: "success" as const } : result;
+          if (onToast) onToast(feedback.message, feedback.tone);
+          else setNotice(feedback.message);
         }
       } catch (error) {
         if (current()) setNotice(failureLabel(error, fallback));
@@ -186,7 +190,8 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
   const canOpen = caps.includes("session/history") || caps.includes("session/subscribe");
   const canDraft = canOpen && caps.includes("session/list") && caps.includes("session/send");
   const canCreate = state.canCreate && (!caps.includes(CAP_WORKSPACE_LIST) || state.workspaces !== null);
-  const sessionById = new Map(state.sessions?.map(row => [row.sessionId, row]));
+  const revision = state.sessions;
+  const sessionById = new Map(revision?.map(row => [row.sessionId, row]));
   const workspaceSessions = visiblePlatformSessions(state);
   const rows = found ? found.ids.flatMap(id => {
     const session = sessionById.get(id);
@@ -194,8 +199,9 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
   }) : homeSessionOrder(workspaceSessions, byUpdate && !search);
   const groupedMode = state.workspaceId === null && !search && found === null && state.workspaces !== null && state.workspaces.length > 0 && rows !== null;
   const canReorder = !byUpdate && !groupedMode && canReorderGroup({ reorderCapability: caps.includes("session/reorder"), searching: search || found !== null });
-  const drag = useHomeSessionDrag({ rows, revision: state.sessions, enabled: canReorder && visible && sheet === null && !busy,
+  const drag = useHomeSessionDrag({ rows, revision, enabled: canReorder && visible && sheet === null && !busy,
     canStart: () => !inFlight.current && !rowRefresh.current && current() && homeVisible.current && AppState.currentState === "active",
+    onNoTarget: manage,
     onDrop: (sessionId, beforeSessionId, settled) => {
       const task = run(async () => {
         await business.reorderSession(sessionId, beforeSessionId);
@@ -246,6 +252,7 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
   }, [recentClock, recentLabelsExpireAt, visible]);
 
   const selectedRow = menuId === null ? undefined : sessionById.get(menuId);
+  const selectedMoves = selectedRow && reorderActions.get(selectedRow.sessionId);
   const showingFork = confirmFork && state.canFork;
   useEffect(() => {
     if (sheet === "session" && !selectedRow) setSheet(null);
@@ -296,7 +303,7 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
       return;
     }
     run(async () => {
-      if (business.getSnapshot().workspaceId !== state.workspaceId) return "工作区已变化，请核对后再新建";
+      if (business.getSnapshot().workspaceId !== state.workspaceId) return { message: "工作区已变化，请核对后再新建", tone: "warn" };
       const sessionId = await business.createSession();
       if (current()) await business.listSessions();
       if (current() && canOpen && visiblePlatformSessions(business.getSnapshot())?.some(row => row.sessionId === sessionId)) {
@@ -329,6 +336,19 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
     setSheet("session");
   }
 
+  function moveSelected(direction: -1 | 1) {
+    if (!selectedRow || !canReorder || !rows || !current() || !homeVisible.current || AppState.currentState !== "active") return;
+    if (business.getSnapshot().sessions !== revision || rowRefresh.current) {
+      setNotice("列表正在更新，请稍后重新选择会话");
+      return;
+    }
+    const peers = rows.filter(row => canMoveSessionBeside(selectedRow, row));
+    const index = peers.findIndex(row => row.sessionId === selectedRow.sessionId);
+    const target = index >= 0 && peers[index + direction];
+    const move = target && moveSessionInList(rows, selectedRow, target.sessionId);
+    if (move) sessionAction(() => business.reorderSession(selectedRow.sessionId, move.beforeSessionId), "顺序已更新");
+  }
+
   const selectedSchedule = selectedScheduleKey && state.schedules
     ? state.schedules.find(item => item.id === selectedScheduleKey.id && item.sessionId === selectedScheduleKey.sessionId)
     : undefined;
@@ -345,7 +365,7 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
       <ActionButton label="重试同步" size="sm" style={{ alignSelf: "flex-start" }} disabled={busy} onPress={refresh} />
     </View> : null}
     {renderCachedSessions(notice ? null : <View style={styles.syncStatus}>
-      <ActivityIndicator size="small" color={colors.textSecondary} /><Text accessibilityLiveRegion="polite" style={muted}>同步中</Text>
+      <BusyIndicator size="small" color={colors.textSecondary} /><Text accessibilityLiveRegion="polite" style={muted}>同步中</Text>
     </View>)}
   </>;
   const pendingSessionIds = new Set(pendingBySession.keys());
@@ -391,15 +411,19 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
     const showSessionUnread = Boolean(hostUnread && hostUnread.count > 0 && (pendingCount > 0 || hasRecentUnread));
     const recentLabel = recentLabels.get(row.sessionId);
     const recentTone = recentTones.get(row.sessionId) ?? "muted";
+    const localCount = outboxCount?.(row.sessionId);
+    const waiting = localCount ? `本机待发 · ${localCount}` : undefined;
     const timeLabel = formatRelativeTime(row.updatedAt, recentClock);
-    const context = [...(pendingLabels ?? []), row.running && "运行中", recentLabel, row.pinned && "置顶",
-      showSessionUnread && (pendingCount ? `${pendingCount} 项待处理，有未读` : "有未读消息"), showSessionUnread && hostMuted && "已静音",
+    const context = [...(pendingLabels ?? []), row.running && "运行中", waiting, recentLabel, row.pinned && "置顶",
+      pendingCount > 0 && `${pendingCount} 项待处理`, showSessionUnread && "有未读消息", showSessionUnread && hostMuted && "已静音",
       archived && "已归档", workspaceLabel].filter(Boolean).join(" · ");
     const reorder = reorderActions.get(row.sessionId);
     const grip = reorder && (reorder.up || reorder.down)
       ? <HomeSessionGrip row={row} label={title} disabled={busy || refreshing} canMoveUp={reorder.up} canMoveDown={reorder.down} />
       : undefined;
-    const stateKind = pendingLabels ? "pending" : row.running ? "running" : archived ? "archived" : row.pinned ? "pinned" : "idle";
+    const stateKind = pendingLabels ? pendingLabels.has("待审批") ? "pending" : "question"
+      : row.pinned ? "pinned" : row.running ? "running" : waiting ? "draft" : archived ? "archived"
+      : recentTone === "success" ? "success" : recentTone === "danger" ? "failed" : "idle";
     return <HomeSessionRow title={title} grip={grip} reserveGrip={reserveGrip} context={context} timeLabel={timeLabel} muted={archived}
       stateKind={stateKind}
       treeLine={options?.treeLine}
@@ -408,20 +432,11 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
       {pendingLabels && [...pendingLabels].map(label => <Text key={label} style={text(fonts.small, {
         color: label === "待审批" ? colors.v2Amber : colors.replyActionInk,
       })}>{label}</Text>)}
-      {showSessionUnread && (pendingCount > 0 ? (
-        <View style={{
-          minWidth: 18, minHeight: 18, borderRadius: 9, paddingHorizontal: 5, alignItems: "center", justifyContent: "center",
-          ...(hostMuted ? { backgroundColor: colors.bgPill, borderWidth: 1, borderColor: colors.borderStrong } : { backgroundColor: colors.danger }),
-        }}>
-          <Text style={text(fonts.micro, { color: hostMuted ? colors.textTertiary : colors.invert, weight: "700" })}>
-            {pendingCount > 99 ? "99+" : String(pendingCount)}
-          </Text>
-        </View>
-      ) : (
-        <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: hostMuted ? colors.textTertiary : colors.danger }} />
-      ))}
+      {pendingCount > 1 && <Text style={text(fonts.tiny, { color: colors.textSecondary })}>{pendingCount} 项</Text>}
+      {showSessionUnread && <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: hostMuted ? colors.textTertiary : colors.danger }} />}
+      {waiting && <Text style={muted}>{waiting}</Text>}
       {row.running && <View style={styles.running}>
-        <PulseView active minOpacity={0.45} duration={900}><DotIcon size={6} color={colors.v2Green} /></PulseView>
+        <DotIcon size={6} color={colors.v2Green} />
         <Text style={text(fonts.small, { color: colors.v2Green })}>运行中</Text>
       </View>}
       {recentLabel && <Text style={text(fonts.small, {
@@ -475,7 +490,7 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
         {canCreate && <ScalePressable accessibilityRole="button" accessibilityLabel="新建会话" accessibilityState={{ disabled: busy }}
           disabled={busy} onPress={createSession} containerStyle={styles.createButton} hitSlop={{ top: 4, bottom: 4 }}
           style={({ pressed }) => ({
-            minHeight: 36,
+            minHeight: 44,
             paddingHorizontal: 15,
             borderRadius: metrics.radius.capsule,
             flexDirection: "row",
@@ -494,7 +509,7 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
         <Badge label={archivedFilterLabel(state.archivedFilter)} tone="idle" />
         <Pressable accessibilityRole="button" accessibilityLabel="恢复隐藏已归档" disabled={busy}
           onPress={() => run(async () => { await business.setArchivedFilter("hide"); }, "无法切换筛选")}
-          style={({ pressed }) => ({ minHeight: 34, paddingHorizontal: metrics.space.sm, justifyContent: "center", opacity: busy ? 0.45 : pressed ? 0.7 : 1 })}>
+          style={({ pressed }) => ({ minHeight: 44, paddingHorizontal: metrics.space.sm, justifyContent: "center", opacity: busy ? 0.45 : pressed ? 0.7 : 1 })}>
           <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>恢复默认</Text>
         </Pressable>
       </View>
@@ -617,6 +632,10 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
           onPress={() => sessionAction(() => business.unpinSession(selectedRow.sessionId), "已取消置顶")} />}
         {!selectedRow.pinned && !selectedRow.archived && caps.includes("session/pin") && <SheetRow icon={<PinIcon />} title="置顶"
           onPress={() => sessionAction(() => business.pinSession(selectedRow.sessionId), "已置顶")} />}
+        {selectedMoves && (selectedMoves.up || selectedMoves.down) && <>
+          <SheetRow icon={<ArrowUpIcon color={colors.textSecondary} />} title="向上移动" disabled={busy || !selectedMoves.up} onPress={() => moveSelected(-1)} />
+          <SheetRow icon={<ArrowUpIcon color={colors.textSecondary} style={{ transform: [{ rotate: "180deg" }] }} />} title="向下移动" disabled={busy || !selectedMoves.down} onPress={() => moveSelected(1)} />
+        </>}
         {state.canFork && <SheetRow icon={<ForkIcon />} title="分叉会话" onPress={() => { if (!busy) setConfirmFork(true); }} />}
         <SheetRow icon={<CopyIcon />} title="复制 Session ID" onPress={() => copySessionId(selectedRow.sessionId)} />
         {showCopyId && <Text selectable style={[muted, { paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.sm }]}>{selectedRow.sessionId}</Text>}
@@ -657,7 +676,7 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
                   {item.status === "paused" && caps.includes("schedule/resume") && <ActionButton label="继续" size="sm" disabled={busy} onPress={() => run(async () => { await business.resumeSchedule(item); return "已继续"; })} />}
                   {caps.includes("schedule/run") && item.status !== "inactive" && <ActionButton label="运行一次" size="sm" disabled={busy} onPress={() => run(async () => {
                     const outcome = await business.runSchedule(item);
-                    return outcome === "unknown" ? "运行结果未知，请勿重复提交" : "已请求运行一次";
+                    return outcome === "unknown" ? { message: "运行结果未知，请勿重复提交", tone: "warn" } : { message: "已请求运行一次", tone: "info" };
                   })} />}
                 </View>
               </Card>
@@ -709,7 +728,7 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
         if (current() && homeVisible.current && AppState.currentState === "active" && canOpen
           && business.getSnapshot().sessions?.some(row => row.sessionId === id)) await business.openHistory(id);
       } catch {
-        return "会话已分叉，列表或历史暂时无法读取";
+        return { message: "会话已分叉，列表或历史暂时无法读取", tone: "warn" };
       }
     }, "未能确认分叉结果，请刷新会话后核对");
   }
@@ -761,7 +780,7 @@ function PendingHomeRow({ item, sessionTitle, workspaceTitle, onPress }: {
   return <Pressable accessibilityRole="button" accessibilityLabel={`${subject || sessionTitle}，${context}`}
     disabled={!onPress} accessibilityState={{ disabled: !onPress }} onPress={onPress}
     style={({ pressed }) => [styles.pendingCard, { backgroundColor: isApproval ? colors.v2Sand : colors.v2Tint, opacity: pressed ? 0.8 : 1 }]}>
-    {isApproval ? <AlertCircleIcon size={21} color={ink} /> : <QuestionCircleIcon size={21} color={ink} />}
+    {isApproval ? <ChecklistIcon size={21} color={ink} /> : <QuestionCircleIcon size={21} color={ink} />}
     <View style={{ flex: 1, gap: 1, minWidth: 0 }}>
       <Text numberOfLines={2} style={text(fonts.body, { color: colors.text, weight: "600" })}>{subject || sessionTitle}</Text>
       <Text numberOfLines={2} style={text(fonts.small, { color: ink })}>{context}</Text>

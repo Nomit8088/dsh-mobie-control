@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
 import * as XLSX from "xlsx";
+import { buildBotComputerViewerHtml } from "../src/computer/viewer.ts";
+import { buildViewerCommandScript } from "../src/computer/policy.ts";
 import { buildViewerDocument } from "../src/preview/viewer/document.ts";
 import { diagramDocument } from "../src/preview/viewer/diagram.ts";
 
@@ -166,6 +168,28 @@ try {
   assert.equal(await evaluate("document.querySelector('.preview-image').style.width"), "50px");
   console.log("PASS SVG image context / inert scripts / zoom");
 
+  await call("Emulation.setDeviceMetricsOverride", { width: 320, height: 640, deviceScaleFactor: 1, mobile: true });
+  await open("wide.svg", { mode: "image", content: '<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1200"/>' });
+  await until("document.querySelector('.zoom output')?.textContent === '15%'");
+  const clickZoom = name => evaluate(`document.querySelector('.zoom button[aria-label="${name}"]').click()`);
+  const imageWidth = () => evaluate("document.querySelector('.preview-image').getBoundingClientRect().width");
+  const fitted = await imageWidth();
+  await clickZoom("缩小");
+  assert.ok(Math.abs(await imageWidth() - fitted * .8) < 1);
+  await clickZoom("适应宽度");
+  assert.equal(await imageWidth(), fitted);
+  for (let i = 0; i < 8; ++i) await clickZoom("放大");
+  await evaluate("document.querySelector('.image-view').scrollTo(150,225)");
+  const imageFocus = () => evaluate(`(() => {
+    const box = document.querySelector('.image-view'), rect = document.querySelector('.preview-image').getBoundingClientRect();
+    return [(box.clientWidth / 2 - rect.left) / rect.width, (box.clientHeight / 2 - rect.top) / rect.height];
+  })()`);
+  const focus = await imageFocus();
+  await clickZoom("放大");
+  assert.ok((await imageFocus()).every((coord, index) => Math.abs(focus[index] - coord) < .002));
+  assert.equal(await evaluate("document.querySelector('.zoom').scrollWidth <= innerWidth && [...document.querySelectorAll('.zoom button')].every(b=>b.clientHeight>=44 && b.clientWidth>=44)"), true);
+  console.log("PASS narrow image / zoom out below fit / preserve panned focus / accessible controls");
+
   const stripModern = "delete Promise.withResolvers;delete Promise.try;delete Map.prototype.getOrInsertComputed;delete Map.prototype.getOrInsert;delete WeakMap.prototype.getOrInsertComputed;delete WeakMap.prototype.getOrInsert;delete Uint8Array.fromBase64;delete Uint8Array.prototype.setFromBase64;delete Uint8Array.prototype.toBase64;";
   await call("Page.addScriptToEvaluateOnNewDocument", { source: `if(location.pathname==='/document.pdf'){${stripModern}window.__legacyTest=true;const NativeWorker=window.Worker;window.Worker=class extends NativeWorker{constructor(url,options){const source=${JSON.stringify(stripModern)}+window.__DSH_PDF_WORKER__;super(URL.createObjectURL(new Blob([source],{type:'text/javascript'})),options)}}}` });
   await open("document.pdf", { mode: "pdf", base64: tinyPdf() });
@@ -175,8 +199,16 @@ try {
   assert.equal(await evaluate("window.__legacyTest"), true);
   assert.equal(await evaluate("typeof Promise.withResolvers"), "function");
   assert.equal(await evaluate("typeof Map.prototype.getOrInsertComputed"), "function");
-  await evaluate("document.querySelectorAll('.zoom button')[1].click()");
-  await until("document.querySelector('.pdf-page')?.style.width === '500px'");
+  const pageWidth = await evaluate("document.querySelector('.pdf-page').getBoundingClientRect().width");
+  assert.equal(await evaluate("document.querySelector('.zoom output').textContent"), `${Math.round(pageWidth / 4)}%`);
+  await clickZoom("缩小");
+  await until(`Math.abs(document.querySelector('.pdf-page')?.getBoundingClientRect().width - ${pageWidth * .8}) < 1`);
+  await clickZoom("适应宽度");
+  await clickZoom("放大");
+  await until(`Math.abs(document.querySelector('.pdf-page')?.getBoundingClientRect().width - ${pageWidth * 1.25}) < 1`);
+  await evaluate("document.querySelector('.pdf-pages').scrollLeft = 0");
+  assert.ok(await evaluate("document.querySelector('.pdf-page').getBoundingClientRect().left >= 0"));
+  await call("Emulation.clearDeviceMetricsOverride");
   console.log("PASS PDF.js legacy worker / missing modern APIs restored / offline fonts / canvas / selectable text / zoom");
 
   await open("data.csv", { mode: "spreadsheet", content: '001,"=SUM(A1:A2)","a,b"\n2,3,4' });
@@ -213,8 +245,71 @@ try {
     await until(`location.pathname === '/${name}' && document.images[0]?.naturalWidth > 0`);
     assert.equal(await evaluate('!!window.bad || !!document.querySelector("svg")'), false);
     assert.equal(await evaluate('document.images[0].clientWidth === innerWidth'), true);
+    await evaluate(`window.originalDiagram = document.images[0];
+      const touch = (type, x) => document.dispatchEvent(Object.assign(new Event(type), { touches: [{clientX:10,clientY:30}, {clientX:x,clientY:30}] }));
+      touch('touchstart', 110); touch('touchmove', 210);`);
+    assert.equal(await evaluate('document.images[0].clientWidth === innerWidth * 2'), true);
+    await evaluate('window.fitDiagram()');
+    assert.equal(await evaluate('document.images[0] === window.originalDiagram && document.images[0].clientWidth === innerWidth'), true);
   }
   console.log('PASS isolated Mermaid flow, sequence and chart images');
+  // The real desktop viewer decodes one synthetic frame. No socket or native bridge leaves the fixture.
+  await call("Page.addScriptToEvaluateOnNewDocument", { source: `if (location.pathname === '/control') {
+    window.sent = [];
+    window.WebSocket = class { constructor() { window.stream = this; this.readyState = 1; } send(data) { sent.push(JSON.parse(data)); } };
+  }` });
+  await call("Emulation.setDeviceMetricsOverride", { width: 320, height: 640, deviceScaleFactor: 1, mobile: true });
+  documents.set('/control', buildBotComputerViewerHtml({ width: 1280, height: 800, initialControlMode: "idle", initialInputMode: "direct", initialInputLocked: true }));
+  await call('Page.navigate', { url: base + '/control' });
+  await until("location.pathname === '/control' && !!window.stream?.onmessage");
+  await evaluate(`(async () => {
+    window.touch = (type, ...points) => document.getElementById('stage').dispatchEvent(Object.assign(new Event(type), {
+      touches: points.map(([clientX,clientY]) => ({clientX, clientY})) }));
+    window.tap = point => { touch('touchstart', point); touch('touchend'); };
+    stream.onmessage({data:JSON.stringify({t:'ready',mode:'human_takeover'})});
+    const frame = document.createElement('canvas'); frame.width = 1280; frame.height = 800;
+    const jpeg = await new Promise(resolve => frame.toBlob(resolve,'image/jpeg'));
+    const header = new DataView(new ArrayBuffer(17)); header.setUint8(0,1); header.setUint16(13,1280); header.setUint16(15,800);
+    stream.onmessage({data: await new Blob([header,jpeg]).arrayBuffer()});
+  })()`);
+  await until("document.getElementById('hint').classList.contains('hidden')");
+  await evaluate('tap([80,300])');
+  assert.deepEqual(await evaluate('sent'), []);
+  await evaluate(buildViewerCommandScript({ t: "setInputLocked", locked: false }));
+  await evaluate('tap([80,50]);tap([80,300])');
+  assert.deepEqual(await evaluate('sent'), [{ t: "mouse", action: "click", x: 320, y: 320, button: "left" }]);
+  const cursorCenter = `(() => {const r=document.getElementById('cursor').getBoundingClientRect();return [r.left+r.width/2,r.top+r.height/2]})()`;
+  assert.deepEqual(await evaluate(cursorCenter), [80, 300]);
+  await evaluate("touch('touchstart',[70,320],[170,320]);touch('touchmove',[20,320],[220,320]);touch('touchend');tap([200,360])");
+  assert.deepEqual(await evaluate(cursorCenter), [200, 360]);
+  assert.deepEqual(await evaluate('sent.at(-1)'), { t: "mouse", action: "click", x: 640, y: 480, button: "left" });
+  await evaluate("touch('touchstart',[210,355])");
+  await evaluate(buildViewerCommandScript({ t: "setInputLocked", locked: true }));
+  await evaluate("stream.onmessage({data:JSON.stringify({t:'state',mode:'human_takeover'})});touch('touchend');tap([200,360])");
+  assert.equal(await evaluate('sent.length'), 2);
+  assert.equal(await evaluate("document.getElementById('cursor').style.display"), "none");
+  await evaluate(buildViewerCommandScript({ t: "resetView" }));
+  await evaluate(buildViewerCommandScript({ t: "setInputLocked", locked: false }));
+  for (const [width, height] of [[360,640], [640,360]]) {
+    await call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: true });
+    await until(`document.getElementById('screen').clientWidth === ${Math.min(width, height * 1.6)}`);
+    for (const [u,v] of [[0,0],[.999,0],[.999,.999],[0,.999],[.5,.5]]) {
+      const point = await evaluate(`(() => { const r = document.getElementById('screen').getBoundingClientRect();
+        const p = [r.left + r.width * ${u}, r.top + r.height * ${v}]; tap(p); return p; })()`);
+      const actual = await evaluate(cursorCenter);
+      assert.ok(actual.every((n,index) => Math.abs(n-point[index]) < 0.6));
+      assert.equal(await evaluate("sent.at(-1).x"), Math.round(1280 * u));
+      assert.equal(await evaluate("sent.at(-1).y"), Math.round(800 * v));
+    }
+  }
+  await evaluate(buildViewerCommandScript({ t: "setInputMode", inputMode: "trackpad" }));
+  await evaluate("touch('touchstart',[150,170]);touch('touchmove',[180,200]);touch('touchend')");
+  assert.equal(await evaluate("sent.at(-1).action"), "move");
+  assert.ok(await evaluate(`(() => { const r = document.getElementById('screen').getBoundingClientRect();
+    const [x,y] = ${cursorCenter}; const packet = sent.at(-1);
+    return Math.abs(x - r.left - packet.x / 1280 * r.width) < .1 && Math.abs(y - r.top - packet.y / 800 * r.height) < .1;
+  })()`));
+  console.log('PASS offline simulated stream / letterbox rejection / direct tap and pinched cursor / handover lock');
   assert.equal(responses.some((url) => /^https?:/.test(url) && !url.startsWith(base)), false, "viewer loaded an external HTTP response");
   console.log("All offline viewer browser smoke scenarios passed.");
 } catch (error) {

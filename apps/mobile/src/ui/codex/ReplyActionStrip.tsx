@@ -2,7 +2,7 @@ import { BOT_REPLY_ACTION_MAX_ITEMS, type BotActionKind, type BotWireAction } fr
 import { memo, useLayoutEffect, useState } from "react";
 import { Animated, Pressable, Text, useWindowDimensions, View } from "react-native";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
-import { ChatBubbleIcon, ChecklistIcon, CloseIcon, FileIcon, LaptopIcon, PermissionReadOnlyIcon, RefreshIcon,
+import { ChatBubbleIcon, ChecklistIcon, CloseIcon, FileIcon, TimelineIcon, ReceiptIcon, RefreshIcon,
   SaveIcon, SearchIcon } from "./icons.tsx";
 import { motion, ScalePressable } from "./Motion.tsx";
 import { text } from "./Primitives.tsx";
@@ -14,8 +14,8 @@ const choices: Partial<Record<BotActionKind, Presentation>> = {
   brief: { label: "查看简报", icon: FileIcon, hint: "查看本次结果的简报" },
   plan: { label: "制定计划", icon: ChecklistIcon, hint: "根据本次结果制定计划" },
   save: { label: "保存到目标", icon: SaveIcon, hint: "先预览写入内容和目标，确认后才会保存" },
-  locateApproval: { label: "定位审批", icon: PermissionReadOnlyIcon, hint: "查看对应的待确认请求" },
-  locateTask: { label: "定位任务", icon: LaptopIcon, hint: "查看对应的任务记录" },
+  locateApproval: { label: "定位审批", icon: ReceiptIcon, hint: "查看对应的待确认请求" },
+  locateTask: { label: "定位任务", icon: TimelineIcon, hint: "查看对应的任务记录" },
   refreshTask: { label: "重新核实", icon: RefreshIcon, hint: "只核实原任务的状态" },
   retryRead: { label: "重新查询", icon: RefreshIcon, hint: "重新执行这次只读查询" },
 };

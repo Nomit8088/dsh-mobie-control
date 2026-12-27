@@ -10,7 +10,7 @@ import type { PlatformSessionRecord } from "../contracts/platform-session.ts";
 import type { PluginClipboard } from "../contracts/plugin-interactions.ts";
 import type { TailnetProbe } from "../contracts/tailnet.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
-import { DotIcon, InfoIcon, PermissionReadOnlyIcon, PowerIcon, RefreshIcon } from "../ui/codex/icons.tsx";
+import { ConnectorsIcon, CopyIcon, DotIcon, GalleryIcon, InfoIcon, LockIcon, PencilIcon, PhoneIcon, PowerIcon, RefreshIcon, SuccessIcon } from "../ui/codex/icons.tsx";
 import { ManagementGroup, ManagementHero, ManagementPage, ManagementRow } from "../ui/codex/ManagementPage.tsx";
 import { PlatformSignOutSheet, useOverlayState } from "../ui/codex/PlatformAccountControls.tsx";
 import { deviceActions, diagnosticLines, emptyList, failureLabel, refreshedList, sourceLabel } from "../ui/codex/platform-account-view.ts";
@@ -62,7 +62,7 @@ function TailnetPathRow({ label, overlay, probe }: { label: string; overlay: Pla
   const result = sample?.result;
   const busy = !!sample && !result;
   const value = result && result.path !== "unknown" ? `${pathLabels[result.path]} · ${result.latencyMs} ms` : busy ? "测量中…" : "未知";
-  return <ManagementRow label={label} value={value} disabled={busy}
+  return <ManagementRow label={label} value={value} disabled={busy} chevron={false} leading={<RefreshIcon size={18} />}
     subtitle={result ? `${new Date(sample.at).toLocaleTimeString()} 测量，点按重测` : "Tailscale 路径与往返时延"}
     accessibilityLabel={`${label}，${value}，重新测量`} onPress={() => { void overlay.probePath(probe); }} />;
 }
@@ -92,6 +92,12 @@ function AccountScreen({ client, overlay, clipboard, onBack, session }: Platform
   const [edit, setEdit] = useState<EditAccount | null>(null);
   const [profileFailure, setProfileFailure] = useState<PlatformAccountFailure | null>(null);
   const [confirmSignOut, setConfirmSignOut] = useState(false);
+  const [copied, setCopied] = useState<string>();
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(undefined), 2500);
+    return () => clearTimeout(timer);
+  }, [copied]);
   const { accountId, loginSessionId, deviceId, deviceKeyFingerprint } = session;
   const avatar = useAccountAvatar(client, accountId);
   const currentLogin = useCallback(() => {
@@ -149,9 +155,15 @@ function AccountScreen({ client, overlay, clipboard, onBack, session }: Platform
   const accountIdLabel = `${accountId.slice(0, 8)}…${accountId.slice(-4)}`;
   const copy = (content: string, confirmation: string) => run(async signal => {
     if (!clipboard || !currentLogin()) return;
-    await clipboard.copy(content, Date.now() + 3000);
-    if (!signal.aborted && currentLogin()) showToast(confirmation, "success");
+    setCopied(undefined);
+    try { await clipboard.copy(content, Date.now() + 3000); }
+    catch {
+      if (!signal.aborted && currentLogin()) showToast("复制失败，请重试", "error");
+      return;
+    }
+    if (!signal.aborted && currentLogin()) { setCopied(confirmation); showToast(confirmation, "success"); }
   });
+  const copyIcon = (confirmation: string) => copied === confirmation ? <SuccessIcon size={18} color={colors.online} /> : <CopyIcon size={18} />;
   const feedback = notice ? <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.textSecondary })}>{notice}</Text> : null;
 
   if (edit === "avatar") return <AvatarEditScreen client={client} loginSessionId={loginSessionId}
@@ -179,7 +191,7 @@ function AccountScreen({ client, overlay, clipboard, onBack, session }: Platform
         <Text selectable style={text(fonts.small, { color: colors.textSecondary, padding: metrics.space.md })}>
           {entries.join("\n") || "暂无平台请求记录"}
         </Text>
-        <ManagementRow label="复制诊断摘要" disabled={busy || !clipboard || entries.length === 0}
+        <ManagementRow label={copied === "已复制诊断摘要" ? copied : "复制诊断摘要"} leading={copyIcon("已复制诊断摘要")} chevron={false} disabled={busy || !clipboard || entries.length === 0}
           onPress={() => copy(entries.join("\n"), "已复制诊断摘要")} />
       </ManagementGroup>
       {feedback}
@@ -192,26 +204,27 @@ function AccountScreen({ client, overlay, clipboard, onBack, session }: Platform
     <ManagementGroup title="账号资料" hint={profileUnavailable ? "当前 Gateway 版本暂不支持 App 内修改账号资料。" : undefined}>
       <ManagementRow label="头像" value={<UserAvatar avatar={avatar} name={client.getAccountDisplayName()} size={28} crown={false} />}
         accessibilityLabel="修改头像" onPress={() => setEdit("avatar")} />
-      <ManagementRow label="显示名称" subtitle="群聊和 Bot 用这个名字称呼你" value={profile?.displayName ?? "未知"} disabled={profileUnavailable}
+      <ManagementRow label="显示名称" leading={<PencilIcon size={18} />} subtitle="群聊和 Bot 用这个名字称呼你" value={profile?.displayName ?? "未知"} disabled={profileUnavailable}
         onPress={() => setEdit("name")} />
       <ManagementRow label="用户名" value={profile?.username ?? "未知"} />
       <ManagementRow label="角色" value={profile?.role ? accountRoles[profile.role] : "未知"} />
       <ManagementRow label="账号状态" value={profile?.status ? accountStates[profile.status] : "未知"} />
       {profile?.createdAt !== undefined && <ManagementRow label="创建时间" value={new Date(profile.createdAt).toLocaleDateString()} />}
       <ManagementRow label="当前平台" value={client.getPlatformOrigin()} />
-      <ManagementRow label="账号 ID" value={clipboard ? accountIdLabel : accountId}
+      <ManagementRow label={clipboard ? copied === "已复制账号 ID" ? copied : "复制账号 ID" : "账号 ID"} value={clipboard ? accountIdLabel : accountId}
+        leading={clipboard ? copyIcon("已复制账号 ID") : undefined} chevron={false}
         accessibilityLabel={clipboard ? `复制账号 ID，${accountId}` : undefined}
         {...(clipboard ? { disabled: busy, onPress: () => copy(accountId, "已复制账号 ID") } : {})} />
-      <ManagementRow label="修改密码" leading={<PermissionReadOnlyIcon size={18} color={colors.textSecondary} />}
+      <ManagementRow label="修改密码" leading={<LockIcon size={18} color={colors.textSecondary} />}
         disabled={profileUnavailable} onPress={() => setEdit("password")} />
-      {profileFailure && <ManagementRow label="刷新账号资料" leading={<RefreshIcon size={18} color={colors.textSecondary} />}
+      {profileFailure && <ManagementRow label="刷新账号资料" chevron={false} leading={<RefreshIcon size={18} color={colors.textSecondary} />}
         disabled={busy} onPress={() => run(readProfile)} />}
     </ManagementGroup>
     <ManagementGroup title="本机接入" {...(registrations.failure ? { hint: sourceLabel(registrations) } : {})}>
       <ManagementRow label="手机登记" value={registrationLabel} />
       <ManagementRow label="审核状态" value={approvalLabel} />
       <ManagementRow label="托管网络" value={networkValue} />
-      {canRegister && <ManagementRow label="登记此手机" disabled={busy} onPress={() => run(async signal => {
+      {canRegister && <ManagementRow label="登记此手机" chevron={false} leading={<PhoneIcon size={18} />} disabled={busy} onPress={() => run(async signal => {
         if (!currentLogin()) return;
         const result = await client.registerPhone({ signal });
         if (!result.ok) return failureLabel(result, "登记手机");
@@ -219,7 +232,7 @@ function AccountScreen({ client, overlay, clipboard, onBack, session }: Platform
         overlay?.refresh();
         await readRegistration(signal);
       })} />}
-      <ManagementRow label="刷新接入状态" leading={<RefreshIcon size={18} color={colors.textSecondary} />}
+      <ManagementRow label="刷新接入状态" chevron={false} leading={<RefreshIcon size={18} color={colors.textSecondary} />}
         disabled={busy} onPress={() => run(async signal => {
           if (!currentLogin()) return;
           overlay?.refresh({ recover: true });
@@ -228,9 +241,9 @@ function AccountScreen({ client, overlay, clipboard, onBack, session }: Platform
         })} />
     </ManagementGroup>
     <ManagementGroup>
-      <ManagementRow label="连接应用" onPress={() => setConnectionsOpen(true)} />
+      <ManagementRow label="连接应用" leading={<ConnectorsIcon size={18} />} onPress={() => setConnectionsOpen(true)} />
       <ManagementRow label="平台诊断" leading={<InfoIcon size={18} color={colors.textSecondary} />} onPress={() => setDiagnostics(true)} />
-      <ManagementRow label="退出登录" leading={<PowerIcon size={18} color={colors.danger} />} tone="danger"
+      <ManagementRow label="退出登录" chevron={false} leading={<PowerIcon size={18} color={colors.danger} />} tone="danger"
         disabled={busy} onPress={() => setConfirmSignOut(true)} />
     </ManagementGroup>
     {feedback}
@@ -366,8 +379,8 @@ function AvatarEditScreen({ client, loginSessionId, name, current, onBack, onSav
       <Text style={text(fonts.small, { color: colors.textSecondary, textAlign: "center" })}>头像右上角的小王冠表示真人，用来和 Bot 区分。</Text>
     </View>
     <ManagementGroup title="自己的图片">
-      <ManagementRow label={picking ? "正在读取…" : "从相册选择"} disabled={busy || picking} onPress={pick} />
-      <ManagementRow label="使用名字首字" value={choice === null ? "已选" : undefined} disabled={busy} onPress={() => setChoice(null)} />
+      <ManagementRow label={picking ? "正在读取…" : "从相册选择"} leading={<GalleryIcon size={18} />} disabled={busy || picking} onPress={pick} />
+      <ManagementRow label="使用名字首字" chevron={false} value={choice === null ? "已选" : undefined} disabled={busy} onPress={() => setChoice(null)} />
     </ManagementGroup>
     <ManagementGroup title="Bot 形象">
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm, padding: metrics.space.md }}>

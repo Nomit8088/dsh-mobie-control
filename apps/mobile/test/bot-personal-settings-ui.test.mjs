@@ -204,7 +204,7 @@ const stubs = {
   "react-native": `export const Keyboard = { dismiss() {} }, View = "View", Text = "Text", Pressable = "Pressable", TextInput = "TextInput",
     ScrollView = "ScrollView", ActivityIndicator = "ActivityIndicator";
     export const StyleSheet = { create: styles => styles, hairlineWidth: 1 };`,
-  "./Motion.tsx": 'export const RotatingChevron = "RotatingChevron";',
+  "./Motion.tsx": 'export const RotatingChevron = "RotatingChevron", BusyIndicator = "ActivityIndicator";',
   "./Primitives.tsx": `export const text = (fontSize, style) => ({ fontSize, ...style });
     export const ActionButton = "ActionButton", Badge = "Badge", Card = "Card", Hint = "Hint", Pill = "Pill";`,
   "./Sheet.tsx": 'export const CodexSheet = "CodexSheet";',

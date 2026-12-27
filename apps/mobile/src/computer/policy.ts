@@ -132,6 +132,7 @@ export function clampDisplayCoord(
 export type ViewerInboundMessage =
   | { readonly t: "viewer/connecting" }
   | { readonly t: "viewer/blank" }
+  | { readonly t: "viewer/zoom"; readonly zoom: number }
   | { readonly t: "viewer/painted"; readonly source: WatchSource }
   | { readonly t: "viewer/source"; readonly source: WatchSource }
   | { readonly t: "viewer/browser"; readonly status: BrowserStatus }
@@ -185,6 +186,8 @@ export function parseViewerInboundMessage(raw: string): ViewerInboundMessage | n
   switch (msg.t) {
     case "viewer/blank":
       return { t: msg.t };
+    case "viewer/zoom":
+      return isFinitePositive(msg.zoom, 4) && msg.zoom >= 1 ? { t: msg.t, zoom: msg.zoom } : null;
     case "viewer/painted":
     case "viewer/source":
       return msg.source === "browser" || msg.source === "desktop" ? { t: msg.t, source: msg.source } : null;
@@ -274,6 +277,7 @@ export type ViewerOutboundCommand =
   | { readonly t: "source"; readonly source: WatchSource }
   | { readonly t: "browser"; readonly input: BrowserInput }
   | { readonly t: "setControlMode"; readonly mode: BotComputerStateMode }
+  | { readonly t: "setInputLocked"; readonly locked: boolean }
   | { readonly t: "setInputMode"; readonly inputMode: BotComputerInputMode }
   | { readonly t: "resetView" }
   | { readonly t: "setFps"; readonly fps: number }
@@ -306,6 +310,10 @@ export function buildViewerCommandScript(cmd: ViewerOutboundCommand): string | n
     case "setControlMode":
       if (!isBotComputerStateMode(cmd.mode)) return null;
       normalized = { t: "setControlMode", mode: cmd.mode };
+      break;
+    case "setInputLocked":
+      if (typeof cmd.locked !== "boolean") return null;
+      normalized = { t: cmd.t, locked: cmd.locked };
       break;
     case "setInputMode":
       if (cmd.inputMode !== "trackpad" && cmd.inputMode !== "direct") return null;

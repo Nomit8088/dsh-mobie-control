@@ -9,8 +9,9 @@ import { areAllGroupsExpanded, buildWorkspaceGroups, flattenWorkspaceTree, type 
 import { Hint, text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
-export function CachedHomeSessions({ host, status, topSection, visible, onSelectWorkspace, onOpen }: {
+export function CachedHomeSessions({ host, status, topSection, visible, onSelectWorkspace, onOpen, outboxCount }: {
   host: RecentPlatformHost;
+  outboxCount?: (id: string) => number;
   status?: ReactNode;
   topSection?: ReactNode;
   visible: boolean;
@@ -76,6 +77,19 @@ export function CachedHomeSessions({ host, status, topSection, visible, onSelect
     </View>} /></>;
   const empty = <HomeEmpty title={workspace ? "这个工作区没有已缓存的会话" : "没有已缓存的会话"} />;
   const footer = host.listPartial ? <Hint style={styles.hint}>当前显示部分会话，连接后可查看完整列表。</Hint> : undefined;
+  const renderSession = (session: OfflinePlatformSession, treeLine?: { isFirst: boolean; isLast: boolean }) => {
+    const workspaceLabel = treeLine && session.pinned && session.workspaceId
+      ? host.workspaces?.find(row => row.workspaceId === session.workspaceId)?.title.trim() || session.workspaceId : undefined;
+    const count = outboxCount?.(session.sessionId);
+    const waiting = count ? `本机待发 · ${count}` : undefined;
+    return <HomeSessionRow title={session.title || session.sessionId} timeLabel={formatRelativeTime(session.updatedAt, now)}
+      stateKind={waiting ? "draft" : session.pinned ? "pinned" : "idle"} treeLine={treeLine}
+      context={[session.pinned && "置顶", waiting, workspaceLabel].filter(Boolean).join(" · ")} onPress={() => onOpen(session.sessionId)}>
+      {session.pinned && <HomePinnedBadge />}
+      {waiting && <Text style={text(fonts.small, { color: colors.textSecondary })}>{waiting}</Text>}
+      {workspaceLabel && <Text numberOfLines={1} ellipsizeMode="middle" style={text(fonts.small, { color: colors.textSecondary, maxWidth: "100%" })}>{workspaceLabel}</Text>}
+    </HomeSessionRow>;
+  };
   return <>
     {!!host.workspaces?.length && <HomeWorkspacePicker title={workspace ? workspace.title.trim() || workspace.workspaceId : "全部工作区"}
       detail={workspace ? `${total} 个已缓存会话` : `${host.workspaces.length} 个工作区`} onPress={() => setPicker(true)} />}
@@ -103,16 +117,7 @@ export function CachedHomeSessions({ host, status, topSection, visible, onSelect
               />
             );
           }
-          const { session } = item;
-          const workspaceLabel = session.pinned && session.workspaceId
-            ? host.workspaces?.find(row => row.workspaceId === session.workspaceId)?.title.trim() || session.workspaceId : undefined;
-          return <HomeSessionRow title={session.title || session.sessionId} timeLabel={formatRelativeTime(session.updatedAt, now)}
-            stateKind={session.pinned ? "pinned" : "idle"}
-            treeLine={{ isFirst: item.isFirst, isLast: item.isLast }}
-            context={[session.pinned && "置顶", workspaceLabel].filter(Boolean).join(" · ")} onPress={() => onOpen(session.sessionId)}>
-            {session.pinned && <HomePinnedBadge />}
-            {workspaceLabel && <Text numberOfLines={1} ellipsizeMode="middle" style={text(fonts.small, { color: colors.textSecondary, maxWidth: "100%" })}>{workspaceLabel}</Text>}
-          </HomeSessionRow>;
+          return renderSession(item.session, { isFirst: item.isFirst, isLast: item.isLast });
         }}
       />
     ) : (
@@ -123,12 +128,7 @@ export function CachedHomeSessions({ host, status, topSection, visible, onSelect
         ListFooterComponent={footer}
         renderItem={({ item }) => {
           if (item.kind !== "session") return null;
-          const { session } = item;
-          return <HomeSessionRow title={session.title || session.sessionId} timeLabel={formatRelativeTime(session.updatedAt, now)}
-            stateKind={session.pinned ? "pinned" : "idle"}
-            context={session.pinned ? "置顶" : ""} onPress={() => onOpen(session.sessionId)}>
-            {session.pinned && <HomePinnedBadge />}
-          </HomeSessionRow>;
+          return renderSession(item.session);
         }} />
     )}
     <HomeWorkspaceSheet visible={visible && picker} workspaces={host.workspaces} workspaceId={workspace?.workspaceId ?? null}

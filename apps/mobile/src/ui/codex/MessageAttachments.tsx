@@ -6,7 +6,8 @@
  * is injected through the optional {@link ThumbnailSourceReader} contract.
  */
 import { useEffect, useSyncExternalStore } from "react";
-import { ActivityIndicator, Image, Pressable, Text, View } from "react-native";
+import { Image, Pressable, Text, View } from "react-native";
+import { BusyIndicator } from "./Motion.tsx";
 
 import {
   IDLE_THUMBNAIL_STATE,
@@ -334,7 +335,7 @@ function AttachmentImageTile({
       ) : (
         <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: metrics.space.xs }}>
           <GalleryIcon size={20} color={colors.textTertiary} />
-          <ActivityIndicator size="small" color={colors.textSecondary} />
+          <BusyIndicator size="small" color={colors.textSecondary} />
         </View>
       )}
       <View

@@ -211,6 +211,7 @@ const stubs = {
     + " Keyboard = { dismiss() {} }, Pressable = 'Pressable', ScrollView = 'ScrollView', StyleSheet = { create: s => s }, Text = 'Text', View = 'View';",
   "../hooks/useScreenInsets.ts": "export const useScreenInsets = () => ({ top: 0, bottom: 0, left: 0, right: 0 }); export const screenEdges = () => ({});",
   "./icons.tsx": "export const AlertCircleIcon = 'AlertCircleIcon', ChevronRightIcon = 'ChevronRightIcon', LaptopIcon = 'LaptopIcon', RefreshIcon = 'RefreshIcon';",
+  "./Motion.tsx": "export const BusyIndicator = 'BusyIndicator';",
   "./Primitives.tsx": "export const ActionButton = 'ActionButton', Card = 'Card', Hint = 'Hint', Pill = 'Pill', text = (size, opts) => ({ fontSize: size, ...opts });",
   "./tokens.ts": "export const { metrics, colors } = globalThis.__taskModalPalette; export const useCodexColors = () => colors, useCodexFonts = () => metrics.font;",
   "./TopBar.tsx": "export const TopBar = 'TopBar', TopBarBackButton = 'TopBarBackButton', TopBarTitle = 'TopBarTitle';",
@@ -271,6 +272,21 @@ function baseProps(overrides = {}) {
     ...overrides,
   };
 }
+
+test("task center keeps cached rows during refresh, shows one indicator and waits for a confirmed empty result", () => {
+  const view = fields => BotTaskCenterOverlay(baseProps({ tasks: makeTasksState({ items: [], loaded: false, ...fields }) }));
+  const first = view({ loading: true });
+  assert.equal(all(first).filter(n => n.type === "BusyIndicator").length, 1);
+  assert.match(allText(first), /正在加载已关联任务/);
+  assert.doesNotMatch(allText(view({})), /暂无已关联/);
+  const failed = view({ error: "列表读取失败" });
+  assert.match(allText(failed), /列表读取失败/);
+  assert.doesNotMatch(allText(failed), /暂无已关联/);
+  assert.equal(all(failed).find(n => n.props.accessibilityLabel === "刷新任务列表").props.disabled, false);
+  const cached = view({ loading: true, items: [makeTask()] });
+  assert.equal(all(cached).filter(n => n.type === "BusyIndicator").length, 1);
+  assert.match(allText(cached), /日志延迟分析/);
+});
 
 test("BotTaskCenterOverlay renders empty, degraded/old-node, offline, revoked, list, and detail views accurately", () => {
   // 1. Empty list

@@ -35,21 +35,19 @@ export function WhaleModeSwitcher({ mode, canSwitch, showBadge, onToggle, greeti
       <View style={styles.badgeRow}>
         <View style={[styles.glyphBox, { backgroundColor: isBots ? colors.v2Tint : colors.v2Mint }]}>
           {isBots ? (
-            <SparkIcon size={13} color={colors.replyActionInk} />
+            <SparkIcon size={16} color={colors.replyActionInk} />
           ) : (
-            <TerminalPromptIcon size={13} color={colors.online} />
+            <TerminalPromptIcon size={16} color={colors.online} />
           )}
         </View>
         <Text
           allowFontScaling={false}
-          style={text(11, {
+          style={text(14, {
             color: colors.text,
-            weight: "800",
-            mono: true,
-            letterSpacing: 1.2,
+            weight: "700",
           })}
         >
-          {isBots ? "BOTS" : "DSH"}
+          {isBots ? "Bots" : "DSH"}
         </Text>
       </View>
       {canSwitch ? <SwapVerticalIcon size={12} color={colors.textTertiary} /> : null}
@@ -96,9 +94,8 @@ const styles = StyleSheet.create({
     minHeight: 44,
     flexDirection: "row",
     alignItems: "center",
-    gap: 7,
-    paddingLeft: 6,
-    paddingRight: 10,
+    gap: 5,
+    paddingHorizontal: 4,
     borderRadius: 14,
   },
   badgeRow: {
@@ -107,8 +104,8 @@ const styles = StyleSheet.create({
     gap: 5,
   },
   glyphBox: {
-    width: 20,
-    height: 20,
+    width: 24,
+    height: 24,
     borderRadius: 7,
     alignItems: "center",
     justifyContent: "center",

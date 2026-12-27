@@ -15,7 +15,6 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
-  ActivityIndicator,
   AppState,
   BackHandler,
   Keyboard,
@@ -24,6 +23,7 @@ import {
   StyleSheet,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from "react-native";
 import { WebView } from "react-native-webview";
@@ -67,13 +67,22 @@ import {
 import {
   AlertCircleIcon,
   ChevronDownIcon,
+  ClockIcon,
   CloseIcon,
+  ControlIcon,
+  EmergencyStopIcon,
+  EyeIcon,
+  FitIcon,
+  HandIcon,
   KeyboardIcon,
-  LaptopIcon,
+  LockIcon,
+  OfflineIcon,
+  PauseIcon,
+  QuestionCircleIcon,
   RefreshIcon,
-  StopIcon,
 } from "./icons.tsx";
-import { ActionButton, Badge, text } from "./Primitives.tsx";
+import { BusyIndicator } from "./Motion.tsx";
+import { ActionButton, text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 export interface BotComputerModalProps {
@@ -100,6 +109,7 @@ interface ActiveLocalStream {
 }
 
 const BACKGROUND_GRACE_MS = 15_000;
+type ControlRequest = BotComputerControlAction | "verify";
 
 export function BotComputerModal({
   currentBotId,
@@ -119,6 +129,9 @@ export function BotComputerModal({
   const fonts = useCodexFonts();
   const insets = useScreenInsets();
   const orientation = useModalOrientation(true);
+  const { width, height, fontScale } = useWindowDimensions();
+  const compact = (width - insets.left - insets.right) / Math.max(1, fontScale) < 600;
+  const bottomControls = compact && height >= 480;
   const [support] = useState(() => getNativeBotComputerSupport());
 
   const overlayState = useSyncExternalStore(
@@ -135,6 +148,7 @@ export function BotComputerModal({
   const [localStream, setLocalStream] = useState<ActiveLocalStream | null>(null);
   const [connectingStream, setConnectingStream] = useState(false);
   const [viewerReady, setViewerReady] = useState(false);
+  const [viewerMode, setViewerMode] = useState<BotComputerStateMode | null>(null);
   const [paintedSource, setPaintedSource] = useState<WatchSource | null>(null);
   const [browserReady, setBrowserReady] = useState(false);
   const [source, setSource] = useState<WatchSource>("desktop");
@@ -148,7 +162,10 @@ export function BotComputerModal({
   const [closeNotice, setCloseNotice] = useState<ComputerStreamCloseNotice | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
 
-  const [controlBusy, setControlBusy] = useState<BotComputerControlAction | null>(null);
+  const [controlBusy, setControlBusy] = useState<ControlRequest | null>(null);
+  const controlRequest = useRef<{ action: ControlRequest; controller: AbortController } | null>(null);
+  const [controlUnknown, setControlUnknown] = useState(false);
+  const [stoppedHere, setStoppedHere] = useState(false);
   const [inputMode, setInputMode] = useState<BotComputerInputMode>("trackpad");
   const inputModeRef = useRef<BotComputerInputMode>("trackpad");
   inputModeRef.current = inputMode;
@@ -158,17 +175,22 @@ export function BotComputerModal({
   const [confirmExpanded, setConfirmExpanded] = useState(true);
   const [retryCounter, setRetryCounter] = useState(0);
 
-  const effectiveMode: BotComputerStateMode = stateMode ?? computer.controlMode;
-  const isTakeover = effectiveMode === "human_takeover";
+  const reportedMode = stateMode ?? computer.controlMode;
+  // A status snapshot maps estop to idle. Preserve the stronger live signal.
+  const effectiveMode = viewerMode === "estop" ? "estop" : reportedMode;
+  const canControl = computer.enabled && computer.botEnabled !== false && computer.daemonOnline && !closeNotice?.revoked;
+  const needsCheck = controlUnknown || (viewerReady && viewerMode !== effectiveMode && effectiveMode !== "estop");
+  const isTakeover = canControl && !stoppedHere && !needsCheck && !controlBusy && effectiveMode === "human_takeover" &&
+    viewerMode === "human_takeover" && !computer.screenLocked && computer.tccReady && !streamError;
   const otherOwnerNotice = describeOtherBotComputerOwner(computer, currentBotId);
-  const statusView = describeBotComputerModalStatus(computer, stateMode, currentBotId);
+  const statusView = describeBotComputerModalStatus(computer, effectiveMode, currentBotId);
   const latestTool = streaming?.tools.length ? streaming.tools[streaming.tools.length - 1] : null;
   const latestToolView = latestTool ? humanizeBotTool(latestTool) : null;
   const firstConfirmation = pendingConfirmations[0] ?? null;
 
   const canDialStream =
+    canControl &&
     support.streamProxySupported &&
-    computer.daemonOnline &&
     !computer.screenLocked &&
     computer.tccReady &&
     (platformOverlay === undefined || overlayState === "ready");
@@ -205,6 +227,7 @@ export function BotComputerModal({
     activeStreamRef.current = null;
     setLocalStream(null);
     setViewerReady(false);
+    setViewerMode(null);
     setPaintedSource(null);
     setBrowserReady(false);
     setSource("desktop");
@@ -310,11 +333,11 @@ export function BotComputerModal({
     };
   }, [teardownLocalStream]);
 
-  // Sync control mode changes to the WebView canvas viewer.
+  // Both the authenticated control channel and the live stream must agree before input is enabled.
   useEffect(() => {
-    if (!localStream) return;
-    dispatchToViewer({ t: "setControlMode", mode: effectiveMode });
-  }, [dispatchToViewer, effectiveMode, localStream]);
+    if (!localStream || !viewerReady) return;
+    dispatchToViewer({ t: "setInputLocked", locked: !isTakeover || switching || paintedSource !== source });
+  }, [dispatchToViewer, isTakeover, localStream, viewerReady, switching, paintedSource, source]);
 
   // Sync trackpad/direct input mode changes to the WebView canvas viewer.
   useEffect(() => {
@@ -353,6 +376,7 @@ export function BotComputerModal({
           width: opened.display.width,
           height: opened.display.height,
           initialControlMode: opened.controlMode,
+          initialInputLocked: true,
           initialInputMode: inputModeRef.current,
         });
         const generation = platformAccount?.currentGeneration() ?? null;
@@ -389,34 +413,55 @@ export function BotComputerModal({
     };
   }, [botStore, canDialStream, closeNotice?.revoked, platformAccount, retryCounter]);
 
-  const handleControlAction = useCallback(async (action: BotComputerControlAction) => {
-    if (controlBusy) return;
+  const transferAction: ControlRequest = needsCheck ? "verify" : effectiveMode === "human_takeover" ? "release" : "takeover";
+  const canTransfer = canControl && !controlBusy && (transferAction !== "takeover" ||
+    (!stoppedHere && canDialStream && viewerReady && !switching && paintedSource === source && !streamError));
+  const canStop = canControl && controlBusy !== "estop" && (effectiveMode !== "estop" || !!controlBusy || needsCheck);
+  const handleControlAction = async (action: ControlRequest) => {
+    const previous = controlRequest.current;
+    if (closedRef.current || (action === "estop" ? !canStop || previous?.action === "estop" : !canTransfer || previous)) return;
+    // Abort suppresses a late store update. Only the daemon can confirm the remote effect.
+    previous?.controller.abort();
+    const controller = new AbortController();
+    controlRequest.current = { action, controller };
+    dispatchToViewer({ t: "setInputLocked", locked: true });
     setControlBusy(action);
     setBanner(null);
+    Keyboard.dismiss();
     try {
-      if (action === "estop" && streaming) {
-        void botStore.cancelActiveTurn("computer_estop");
+      if (action === "verify") {
+        await botStore.refreshComputerStatus(controller.signal);
+        if (!controller.signal.aborted && !closedRef.current) setControlUnknown(false);
+        return;
       }
-      const res = await botStore.controlComputer(action);
-      dispatchToViewer({ t: "setControlMode", mode: res.controlMode });
+      const res = await botStore.controlComputer(action, controller.signal);
+      if (controller.signal.aborted || closedRef.current) return;
+      const expected = action === "takeover" ? "human_takeover" : action === "release" ? "idle" : "estop";
+      if (!res.ok || res.action !== action || res.controlMode !== expected) {
+        throw new Error("电脑回执与请求不一致，请核实控制权");
+      }
+      setControlUnknown(false);
       if (action === "takeover") {
         setAuxExpanded(true);
         onToast?.("已接管 Mac，Bot 已暂停键鼠操作", "info");
       } else if (action === "release") {
-        Keyboard.dismiss();
-        onToast?.("已交还给 Bot，正在补拍当前屏幕续跑", "success");
+        onToast?.("电脑已确认交还控制权", "success");
       } else {
-        Keyboard.dismiss();
-        onToast?.("已触发急停：中止回合、释放修饰键并恢复只读", "warn");
+        setStoppedHere(true);
+        onToast?.("电脑已确认急停", "warn");
       }
     } catch (error) {
-      const msg = error instanceof Error ? error.message : "控制状态切换失败";
+      if (controller.signal.aborted || closedRef.current) return;
+      setControlUnknown(true);
+      const msg = error instanceof Error ? error.message : "未收到电脑确认，请核实控制权";
       setBanner(msg);
-      onToast?.(msg, "error");
     } finally {
-      setControlBusy(null);
+      if (controlRequest.current?.controller === controller) {
+        controlRequest.current = null;
+        if (!closedRef.current) setControlBusy(null);
+      }
     }
-  }, [botStore, controlBusy, dispatchToViewer, onToast, streaming]);
+  };
 
   const handleReconnect = useCallback(() => {
     teardownLocalStream(true);
@@ -436,6 +481,7 @@ export function BotComputerModal({
     switch (parsed.t) {
       case "viewer/ready":
         setViewerReady(true);
+        setViewerMode(parsed.mode);
         setBrowserReady(parsed.browserReady === true);
         if (parsed.browserReady && initialChrome.current) switchSource("browser");
         setViewerFps(parsed.fps);
@@ -444,6 +490,7 @@ export function BotComputerModal({
         return;
       case "viewer/blank":
         setPaintedSource(null);
+        setViewerZoom(1);
         setTextInput("");
         return;
       case "viewer/painted":
@@ -471,7 +518,11 @@ export function BotComputerModal({
         setBanner(`专属 Chrome 操作失败 · ${parsed.error}`);
         return;
       case "viewer/state":
+        setViewerMode(parsed.mode);
         if (parsed.fps !== undefined) setViewerFps(parsed.fps);
+        return;
+      case "viewer/zoom":
+        setViewerZoom(parsed.zoom);
         return;
       case "viewer/stats":
         setViewerFps(Math.round(parsed.fps));
@@ -624,14 +675,43 @@ export function BotComputerModal({
     support.streamProxySupported,
   ]);
 
-  const badgeTone =
-    statusView.tone === "danger"
-      ? "danger"
-      : statusView.tone === "warn"
-        ? "warn"
-        : statusView.tone === "online"
-          ? "online"
-          : "idle";
+  const waiting = controlBusy && ({ takeover: "正在请求接管", release: "正在交还电脑", estop: "正在急停", verify: "正在核实控制权" })[controlBusy];
+  const status = closeNotice?.revoked ? "控制权限已收回" : waiting ?? (needsCheck ? "控制权待核实"
+    : effectiveMode === "estop" ? "电脑已确认急停" : isTakeover ? "你正在控制" : statusView.label);
+  const StatusIcon = closeNotice?.revoked ? LockIcon : waiting ? ClockIcon : needsCheck ? QuestionCircleIcon
+    : effectiveMode === "estop" ? EmergencyStopIcon : !computer.daemonOnline ? OfflineIcon
+    : computer.screenLocked || !computer.tccReady ? LockIcon : effectiveMode === "human_takeover" ? HandIcon
+    : effectiveMode === "yielding" ? PauseIcon : effectiveMode === "bot_active" ? ControlIcon : EyeIcon;
+  const statusColor = closeNotice?.revoked || controlBusy === "estop" || effectiveMode === "estop" ? colors.danger
+    : needsCheck || controlBusy ? colors.warn : isTakeover ? colors.mentionInk : statusView.tone === "online" ? colors.online
+    : statusView.tone === "warn" ? colors.warn : statusView.tone === "danger" ? colors.danger : colors.textSecondary;
+  const TransferIcon = controlBusy ? ClockIcon : needsCheck ? RefreshIcon : transferAction === "release" ? ControlIcon : HandIcon;
+  const transferLabel = waiting && controlBusy !== "estop" ? waiting : needsCheck ? "核实控制权"
+    : transferAction === "release" ? "交还 Bot" : effectiveMode === "estop" && !stoppedHere ? "重新接管" : "接管电脑";
+  const showProgress = !isTakeover && !needsCheck && !controlBusy && effectiveMode === "bot_active" && !!(latestToolView || streaming?.text.trim());
+  const controlButtons = (
+    <View style={[styles.controlBar, compact && { paddingHorizontal: metrics.space.md, paddingVertical: 6,
+      paddingBottom: bottomControls ? insets.bottom + 6 : 6, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.border }]}>
+      <Pressable accessibilityRole="button" accessibilityLabel={transferLabel}
+        accessibilityState={{ disabled: !canTransfer, busy: !!controlBusy && controlBusy !== "estop" }}
+        disabled={!canTransfer} onPress={() => void handleControlAction(transferAction)}
+        style={({ pressed }) => [styles.takeoverBtn, compact && { flex: 1 }, {
+          backgroundColor: colors.text, opacity: !canTransfer ? 0.48 : pressed ? 0.82 : 1,
+        }]}>
+        <TransferIcon size={17} color={colors.invert} />
+        <Text style={text(fonts.small, { color: colors.invert, weight: "700", flexShrink: 1 })}>{transferLabel}</Text>
+      </Pressable>
+      <Pressable accessibilityRole="button" accessibilityLabel={controlBusy === "estop" ? "正在急停" : "紧急停止电脑操作"}
+        accessibilityState={{ disabled: !canStop, busy: controlBusy === "estop" }}
+        disabled={!canStop} onPress={() => void handleControlAction("estop")}
+        style={({ pressed }) => [styles.estopBtn, { backgroundColor: colors.danger, opacity: !canStop ? 0.48 : pressed ? 0.82 : 1 }]}>
+        <EmergencyStopIcon size={18} color={colors.invert} />
+        <Text style={text(fonts.small, { color: colors.invert, weight: "700" })}>
+          {controlBusy === "estop" ? "急停中" : "急停"}
+        </Text>
+      </Pressable>
+    </View>
+  );
 
   return (
     <View
@@ -667,10 +747,11 @@ export function BotComputerModal({
           <CloseIcon size={16} color={colors.text} />
         </Pressable>
 
-        <View style={styles.statusCluster}>
-          <LaptopIcon size={15} color={colors.textSecondary} />
-          <Badge label={statusView.label} tone={badgeTone} />
-          {viewerReady && viewerFps !== null ? (
+        <View style={styles.statusCluster} accessible accessibilityLabel={status}
+          accessibilityLiveRegion={controlBusy === "estop" || effectiveMode === "estop" ? "assertive" : "polite"}>
+          <StatusIcon size={21} color={statusColor} />
+          <Text numberOfLines={2} style={text(fonts.small, { color: statusColor, weight: "700", flexShrink: 1 })}>{status}</Text>
+          {!compact && viewerReady && viewerFps !== null ? (
             <Text style={text(fonts.micro, { color: colors.textTertiary, mono: true })}>
               {`${viewerFps}fps`}
             </Text>
@@ -678,13 +759,12 @@ export function BotComputerModal({
         </View>
 
         <View style={styles.topActions}>
-          {viewerZoom > 1.05 ? (
+          {viewerZoom > 1 ? (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="重置画面缩放"
+              accessibilityLabel={`当前为适屏的 ${Math.round(viewerZoom * 100)}%，恢复适屏`}
               onPress={() => {
                 dispatchToViewer({ t: "resetView" });
-                setViewerZoom(1);
               }}
               style={({ pressed }) => [
                 styles.compactChip,
@@ -694,7 +774,8 @@ export function BotComputerModal({
                 },
               ]}
             >
-              <Text style={text(fonts.micro, { color: colors.text, weight: "600" })}>1:1</Text>
+              <FitIcon size={18} color={colors.text} />
+              <Text style={text(fonts.micro, { color: colors.text, weight: "600" })}>适屏</Text>
             </Pressable>
           ) : null}
 
@@ -717,56 +798,10 @@ export function BotComputerModal({
             </Pressable>
           ) : null}
 
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={isTakeover ? "交还给 Bot" : "接管电脑"}
-            disabled={controlBusy !== null || !computer.daemonOnline || computer.screenLocked || !computer.tccReady}
-            onPress={() => void handleControlAction(isTakeover ? "release" : "takeover")}
-            style={({ pressed }) => [
-              styles.takeoverBtn,
-              {
-                backgroundColor: isTakeover ? colors.warn : colors.text,
-                opacity:
-                  controlBusy !== null || !computer.daemonOnline || computer.screenLocked || !computer.tccReady
-                    ? 0.4
-                    : pressed
-                      ? 0.82
-                      : 1,
-              },
-            ]}
-          >
-            <Text style={text(fonts.tiny, { color: colors.invert, weight: "700" })}>
-              {controlBusy === "takeover"
-                ? "接管中…"
-                : controlBusy === "release"
-                  ? "交还中…"
-                  : isTakeover
-                    ? "交还 Bot"
-                    : "接管电脑"}
-            </Text>
-          </Pressable>
-
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="紧急急停"
-            disabled={controlBusy !== null || !computer.daemonOnline}
-            onPress={() => void handleControlAction("estop")}
-            style={({ pressed }) => [
-              styles.estopBtn,
-              {
-                backgroundColor: colors.dangerSoft,
-                borderColor: colors.danger,
-                opacity: controlBusy !== null || !computer.daemonOnline ? 0.4 : pressed ? 0.8 : 1,
-              },
-            ]}
-          >
-            <StopIcon size={10} color={colors.danger} />
-            <Text style={text(fonts.tiny, { color: colors.danger, weight: "700" })}>
-              {controlBusy === "estop" ? "急停中" : "急停"}
-            </Text>
-          </Pressable>
+          {!compact && controlButtons}
         </View>
       </View>
+      {compact && !bottomControls && controlButtons}
 
       {/* Secondary live notices (host busy yielding / other Bot owner / error banner) */}
       {banner || effectiveMode === "yielding" || otherOwnerNotice ? (
@@ -845,7 +880,7 @@ export function BotComputerModal({
               { backgroundColor: colors.bgHeader, borderColor: colors.border },
             ]}
           >
-            <ActivityIndicator size="small" color={colors.text} />
+            <BusyIndicator size="small" color={colors.text} />
             <Text style={text(fonts.tiny, { color: colors.textSecondary })}>
               {connectingStream ? "正在建立 Tailnet 加密直连…" : "正在等待 Mac 副屏画面…"}
             </Text>
@@ -863,7 +898,7 @@ export function BotComputerModal({
             >
               <View style={styles.blockerHeader}>
                 {blocker.tone === "loading" ? (
-                  <ActivityIndicator size="small" color={colors.text} />
+                  <BusyIndicator size="small" color={colors.text} />
                 ) : (
                   <AlertCircleIcon
                     size={18}
@@ -942,7 +977,7 @@ export function BotComputerModal({
       </View>
 
       {/* Watch-mode collapsible Bot progress strip */}
-      {!isTakeover && (latestToolView || streaming?.text.trim()) ? (
+      {showProgress ? (
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={progressExpanded ? "收起 Bot 执行进度" : "展开 Bot 执行进度"}
@@ -952,7 +987,7 @@ export function BotComputerModal({
             {
               backgroundColor: colors.bgHeader,
               borderTopColor: colors.border,
-              paddingBottom: Math.max(insets.bottom, metrics.space.xs) + 4,
+              paddingBottom: bottomControls ? 6 : insets.bottom + 4,
             },
           ]}
         >
@@ -985,7 +1020,7 @@ export function BotComputerModal({
             {
               backgroundColor: colors.bgHeader,
               borderTopColor: colors.border,
-              paddingBottom: Math.max(insets.bottom, metrics.space.xs) + 4,
+              paddingBottom: bottomControls ? 6 : insets.bottom + 4,
             },
           ]}
         >
@@ -1130,21 +1165,25 @@ export function BotComputerModal({
       ) : null}
 
       {/* Minimal watch-only footer when no streaming progress is active */}
-      {!isTakeover && !latestToolView && !streaming?.text.trim() ? (
+      {!isTakeover && !showProgress ? (
         <View
           style={[
             styles.watchFooter,
             {
               backgroundColor: colors.bgHeader,
               borderTopColor: colors.border,
-              paddingBottom: Math.max(insets.bottom, metrics.space.xs) + 4,
+              paddingBottom: bottomControls ? 6 : insets.bottom + 4,
             },
           ]}
         >
-          <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textSecondary, flex: 1 })}>
-            只读观看 · 双指缩放平移 · 点击「接管电脑」可输入密码或手动操作
+          <EyeIcon size={16} color={colors.textSecondary} />
+          <Text numberOfLines={2} style={text(fonts.tiny, { color: colors.textSecondary, flex: 1 })}>
+            {controlBusy ? "已锁定输入，等待电脑确认" : needsCheck ? "已锁定输入，请核实控制权"
+              : stoppedHere ? "本次控制已结束。如需重新接管，请关闭后重新打开屏幕。"
+              : effectiveMode === "estop" ? "已急停，仅可查看。不会自动恢复操作。"
+              : viewerReady ? "仅查看 · 双指缩放平移，接管后可操作" : "尚未连上画面，输入已锁定"}
           </Text>
-          <Pressable
+          {!controlBusy && !closeNotice?.revoked && <Pressable
             accessibilityRole="button"
             accessibilityLabel="刷新画面连接"
             onPress={handleReconnect}
@@ -1154,9 +1193,10 @@ export function BotComputerModal({
             ]}
           >
             <RefreshIcon size={14} color={colors.textSecondary} />
-          </Pressable>
+          </Pressable>}
         </View>
       ) : null}
+      {bottomControls && controlButtons}
     </View>
   );
 }
@@ -1172,9 +1212,9 @@ const styles = StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   iconBtn: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
+    width: 44,
+    height: 44,
+    borderRadius: 22,
     alignItems: "center",
     justifyContent: "center",
   },
@@ -1191,25 +1231,34 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   compactChip: {
-    minHeight: 32,
+    minHeight: 44,
+    minWidth: 44,
+    flexDirection: "row",
+    gap: 5,
     paddingHorizontal: 8,
     borderRadius: 12,
     borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",
   },
+  controlBar: {
+    flexDirection: "row",
+    gap: 10,
+    alignItems: "center",
+  },
   takeoverBtn: {
-    minHeight: 34,
-    paddingHorizontal: 11,
-    borderRadius: 14,
+    minHeight: 48,
+    paddingHorizontal: 14,
+    borderRadius: 23,
+    flexDirection: "row",
+    gap: 6,
     alignItems: "center",
     justifyContent: "center",
   },
   estopBtn: {
-    minHeight: 34,
-    paddingHorizontal: 10,
-    borderRadius: 14,
-    borderWidth: 1,
+    minHeight: 48,
+    paddingHorizontal: 18,
+    borderRadius: 23,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
@@ -1317,6 +1366,8 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   modePill: {
+    minHeight: 44,
+    justifyContent: "center",
     paddingHorizontal: 10,
     paddingVertical: 5,
     borderRadius: 10,
@@ -1327,8 +1378,8 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   keyCap: {
-    minWidth: 42,
-    minHeight: 34,
+    minWidth: 44,
+    minHeight: 44,
     paddingHorizontal: 10,
     borderRadius: 10,
     borderWidth: 1,
@@ -1349,9 +1400,9 @@ const styles = StyleSheet.create({
     borderTopWidth: 1,
   },
   refreshMiniBtn: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
+    width: 44,
+    height: 44,
+    borderRadius: 22,
     alignItems: "center",
     justifyContent: "center",
   },

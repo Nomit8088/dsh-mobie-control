@@ -15,7 +15,7 @@ import {
   GearIcon,
   LaptopIcon,
   PencilIcon,
-  PinIcon,
+  StarIcon,
   TrashIcon,
 } from "./icons.tsx";
 import { ActionButton, text } from "./Primitives.tsx";
@@ -124,7 +124,7 @@ export function BotContextMenu({
             </View>
 
             {onTogglePin && <MenuRow
-              icon={<PinIcon size={16} color={colors.textSecondary} />}
+              icon={<StarIcon size={18} color={target.pinned ? colors.v2Amber : colors.textSecondary} />}
               label={target.pinned ? "取消置顶" : "置顶"}
               onPress={onTogglePin}
             />}

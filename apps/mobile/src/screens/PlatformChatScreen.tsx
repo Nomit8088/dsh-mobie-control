@@ -31,7 +31,7 @@ import { saveBytesToPhone, saveTempFileToPhone } from "../preview/save-to-phone.
 import { PlatformBusinessRpcError } from "../protocol/platform-client.ts";
 import { createNativeSpeechInput } from "../speech/native.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
-import type { PlatformBusinessState, PlatformBusinessStore } from "../store/platform-business.ts";
+import { isNonAnswerableSettlement, pendingKey, type PlatformBusinessState, type PlatformBusinessStore } from "../store/platform-business.ts";
 import type { SessionReader } from "../store/platform-recent.ts";
 import { readingTarget, resumedEdit } from "../store/platform-session-recovery.ts";
 import { platformScopeKey } from "../store/platform-scope.ts";
@@ -60,7 +60,7 @@ import { buildScreenshotDraftPrompt } from "../dev-preview/policy.ts";
 import type { OfflineOutboxItem } from "../store/platform-outbox.ts";
 import { CodexComposer, ComposerIconButton } from "../ui/codex/Composer.tsx";
 import { ComposerSuggestions, type ComposerSuggestion } from "../ui/codex/ComposerSuggestions.tsx";
-import { CameraIcon, ChevronDownIcon, ChevronRightIcon, CloseIcon, FileIcon, GalleryIcon, ClockIcon, SparkIcon, StopIcon } from "../ui/codex/icons.tsx";
+import { CameraIcon, ChevronDownIcon, ChevronRightIcon, CloseIcon, FileIcon, GalleryIcon, ClockIcon, InfoIcon, InterveneIcon, MoreIcon, QueueIcon, SparkIcon, StopIcon, TimelineIcon } from "../ui/codex/icons.tsx";
 import { ActionButton, Badge, Card, Pill, text } from "../ui/codex/Primitives.tsx";
 import { SessionCommandPicker } from "../ui/codex/SessionCommandPicker.tsx";
 import { modelEffortLabel, SessionModelPicker } from "../ui/codex/SessionModelPicker.tsx";
@@ -86,7 +86,8 @@ import { useKeyboardOpen, useLayoutFrame } from "../ui/hooks/useLayoutFrame.ts";
 import { useComposerTrigger } from "../ui/hooks/useComposerTrigger.ts";
 import { useComposerReferences } from "../ui/hooks/useComposerReferences.ts";
 import { attachmentFailure, failureLabel, fileFailure, isTurnRunning, teamFailureLabel } from "./platform-chat/helpers.ts";
-import { SessionPendingCard } from "./platform-chat/SessionPendingCard.tsx";
+import { pendingTone, SessionPendingCard } from "./platform-chat/SessionPendingCard.tsx";
+import { SessionConnectionDetails, SessionSync } from "./platform-chat/SessionSync.tsx";
 import {
   DRAFT_LIMIT,
   sheetTitles,
@@ -146,6 +147,8 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const [busy, setBusy] = useState(false);
   const [sending, setSending] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [refreshFailed, setRefreshFailed] = useState(false);
+  const [connectionDetails, setConnectionDetails] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [sheetStack, setSheetStack] = useState<readonly Sheet[]>([]);
   const sheet = sheetStack.at(-1) ?? null;
@@ -230,20 +233,18 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     const snapshot = business.getSnapshot();
     return mounted.current && owner !== null && snapshot.active === owner && snapshot.sessionId === sessionId;
   };
-  const run = (work: Parameters<RunAction>[0], fallback = "暂时无法完成此操作", decision = false) => {
+  const run: RunAction = (work, fallback = "暂时无法完成此操作") => {
     if (action.current || !current()) return;
     action.current = true;
     setBusy(true);
     setNotice("");
-    void Promise.resolve().then(() => current() ? work() : undefined).then((message) => {
-      if (!message || !current()) return;
-      const warning = message.includes("未知") || message.includes("未能");
-      if (decision && !warning) haptic("success");
+    void Promise.resolve().then(() => current() ? work() : undefined).then((result) => {
+      if (!result || !current()) return;
+      const { message, tone } = typeof result === "string" ? { message: result, tone: "info" as const } : result;
       if (sheetOpenRef.current !== null) setNotice(message);
-      else showToast(message, warning ? "warn" : "success");
+      else showToast(message, tone);
     }).catch((error: unknown) => {
       if (current()) {
-        if (decision) haptic("error");
         setNotice(failureLabel(error, fallback));
       }
     }).finally(() => {
@@ -345,9 +346,11 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   }, [accessAvailable, business, owner, sessionId]);
 
   const supportsFollow = state.caps.includes("session/subscribe");
-  const synchronized = state.history !== null && (!supportsFollow || state.following);
-  const pendingHere = useMemo(() => synchronized ? orderPendingCards(state.pending.filter((item) => item.sessionId === sessionId), state.pendingFocus) : [],
-    [state.pending, state.pendingFocus, synchronized, sessionId]);
+  const synchronized = !state.accessLost && state.history !== null && (!supportsFollow || state.following);
+  const pendingHere = useMemo(() => synchronized ? orderPendingCards(state.pending.filter((item) => item.sessionId === sessionId).map(item => {
+    const result = state.pendingSettlements[pendingKey(item)];
+    return result && item.answerable && isNonAnswerableSettlement(result.status) ? { ...item, answerable: false } : item;
+  }), state.pendingFocus) : [], [state.pending, state.pendingSettlements, state.pendingFocus, synchronized, sessionId]);
   const approvalCount = pendingHere.filter((item) => item.answerable && item.kind === "approval").length;
   const questionCount = pendingHere.filter((item) => item.answerable && item.kind === "question").length;
   const pendingCount = approvalCount + questionCount;
@@ -365,6 +368,35 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   // Streaming deltas change the transient row, not the durable reply boundaries.
   const answers = useMemo(() => fullAnswers(rows), [chatForRows?.items, chatForRows?.turnForkPoints]);
   const haptic = useHaptics();
+  // Only this screen's decisions may produce a delayed completion haptic. The store locks each pending ID before its first await.
+  const waitingDecisions = useMemo(() => new Set<string>(), [business, owner, sessionId]);
+  const runDecision = (item: Pending): RunAction => (work, fallback = "未能提交") => {
+    if (!current()) return;
+    const key = pendingKey(item);
+    void work().then(result => {
+      if (!current() || !result) return;
+      const status = business.getSnapshot().pendingSettlements[key]?.status;
+      if (status === "submitted" || status === "queued") waitingDecisions.add(key);
+      if (status === "settled" && (typeof result === "string" || result.tone === "success")) haptic("success");
+      if (typeof result === "string") showToast(result, pendingTone(status));
+      else showToast(result.message, result.tone);
+    }).catch((error: unknown) => {
+      if (!current()) return;
+      const receipt = business.getSnapshot().pendingSettlements[key];
+      if (receipt?.status === "failed") haptic("error");
+      showToast(receipt?.detail ?? failureLabel(error, fallback), pendingTone(receipt?.status));
+    });
+  };
+  useEffect(() => {
+    for (const key of waitingDecisions) {
+      const receipt = state.pendingSettlements[key];
+      if (receipt?.status === "submitting" || receipt?.status === "submitted" || receipt?.status === "queued") continue;
+      waitingDecisions.delete(key);
+      if (!receipt || receipt.sessionId !== sessionId || !current()) continue;
+      if (receipt.status === "settled") haptic("success");
+      showToast(receipt.detail, pendingTone(receipt.status));
+    }
+  }, [state.pendingSettlements, waitingDecisions, sessionId, haptic, showToast]);
   const boundary = state.chat?.turnBoundary;
   const capturedStart = useRef<{ owner: typeof owner; sessionId: string; seq: number; cursor: number; end?: number } | null>(null);
   useEffect(() => {
@@ -543,14 +575,10 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const input = { color: colors.text, fontSize: fonts.body, borderColor: colors.border, borderWidth: 1, borderRadius: 10,
     backgroundColor: colors.bgRow, padding: metrics.space.md };
 
-  const copyText = (value: string) => {
-    void copyOrShareText(value, {
-      clipboard: pluginClipboard,
-      share: (message) => Share.share({ message }),
-    }).then((outcome) => {
-      if (!mounted.current) return;
-      if (outcome === "failed") showToast("复制失败", "error");
-    });
+  const copyText = async (value: string) => {
+    const copied = await copyOrShareText(value, { clipboard: pluginClipboard }) === "copied";
+    if (current()) showToast(copied ? "已复制到剪贴板" : "复制失败，请尝试选取较短的内容", copied ? "success" : "error");
+    return copied;
   };
   const addQuote = (quote: ChatQuote) => {
     if (!current() || !canWrite || !draftReady || action.current || !quote.text.trim()) return;
@@ -671,7 +699,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       if (sheetOpenRef.current === "model") {
         closeSheet();
       }
-      return "会话模型设置已更新";
+      return { message: "会话模型设置已更新", tone: "success" };
     } catch (error) {
       if (current()) setModelRead({ error: failureLabel(error, "未能应用模型设置") });
     } finally {
@@ -695,7 +723,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       if (sheetOpenRef.current === "permission") {
         popSheet();
       }
-      return "会话权限预设已更新";
+      return { message: "会话权限预设已更新", tone: "success" };
     } catch (error) {
       if (current()) setModelRead({ error: failureLabel(error, "未能应用权限预设") });
     } finally {
@@ -715,7 +743,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       if (sheetOpenRef.current === "preset") {
         popSheet();
       }
-      return "会话 Agent 预设已更新";
+      return { message: "会话 Agent 预设已更新", tone: "success" };
     } catch (error) {
       if (current()) setModelRead({ error: failureLabel(error, "未能应用 Agent 预设") });
     } finally {
@@ -755,12 +783,12 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     const remaining = limits.maxCount - latestDraft.current.attachments.length;
     const picked = createTextAttachment(attachmentText, { limits, maxCount: remaining });
     const created = picked.attachments[0];
-    if (!created) return picked.error ?? "未能将粘贴内容转为附件";
+    if (!created) return { message: picked.error ?? "未能将粘贴内容转为附件", tone: "warn" };
     const baseDraft = latestDraft.current;
     changeDraft({ ...baseDraft, text: keepText, attachments: [...baseDraft.attachments, created] });
     const uploaded = await uploadDraft(created);
     if (!current()) return;
-    return uploaded ? "超长粘贴已自动转为文本附件" : "已转为文本附件，但上传失败，可重试或移除";
+    return uploaded ? { message: "超长粘贴已自动转为文本附件", tone: "success" } : { message: "已转为文本附件，但上传失败，可重试或移除", tone: "warn" };
   }, "无法将超长粘贴保存为附件");
   const editComposerText = (value: string) => {
     if (action.current) return;
@@ -1006,7 +1034,13 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   };
   const refresh = () => run(async () => {
     setRefreshing(true);
-    try { await (supportsFollow ? business.followSession(current) : business.refreshHistory(current)); }
+    try {
+      await (supportsFollow ? business.followSession(current) : business.refreshHistory(current));
+      if (current()) setRefreshFailed(false);
+    } catch (error) {
+      if (current()) setRefreshFailed(true);
+      throw error;
+    }
     finally { if (current()) setRefreshing(false); }
   }, "暂时无法加载会话消息，请重试");
   const stop = () => run(async () => {
@@ -1015,7 +1049,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       || !isTurnRunning(latest, sessionId) || latest.chat?.turnBoundary !== boundary
       || (!boundary?.running && latest.chat?.streaming?.attemptId !== state.chat?.streaming?.attemptId)
       || (!supportsFollow && latest.history !== state.history)) {
-      return "会话状态已变化，请同步后再确认停止";
+      return { message: "会话状态已变化，请同步后再确认停止", tone: "warn" };
     }
     await business.stopSession(() => current() && AppState.currentState === "active");
     return "已请求停止";
@@ -1050,7 +1084,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     const picked = await pick({ limits, maxCount: remaining });
     if (!current()) return;
     const selected = picked.attachments.slice(0, remaining);
-    if (selected.length === 0) return picked.error;
+    if (selected.length === 0) return picked.error ? { message: picked.error, tone: "warn" } : undefined;
     changeDraft({ ...latestDraft.current, attachments: [...latestDraft.current.attachments, ...selected] });
     closeSheet();
     let failed = 0;
@@ -1058,8 +1092,8 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       if (!current()) return;
       if (!await uploadDraft(item)) failed += 1;
     }
-    if (failed > 0) return [picked.error, `${failed} 个附件上传失败，可重试或移除`].filter(Boolean).join(" · ");
-    return picked.error ?? "附件已上传";
+    if (failed > 0) return { message: [picked.error, `${failed} 个附件上传失败，可重试或移除`].filter(Boolean).join(" · "), tone: "warn" };
+    return picked.error ? { message: picked.error, tone: "warn" } : { message: "附件已上传", tone: "success" };
   }, "无法读取手机上的附件");
   const removeAttachment = (localId: string) => run(async () => {
     changeDraft({ ...latestDraft.current, attachments: latestDraft.current.attachments.filter((item) => item.localId !== localId) });
@@ -1073,7 +1107,8 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     speechRef.current?.cancel();
     setSending(true);
     try {
-      if (mode === "steer" && !isTurnRunning(business.getSnapshot(), sessionId)) {
+      const latest = business.getSnapshot();
+      if (mode === "steer" && (!latest.following || !isTurnRunning(latest, sessionId) || latest.chat?.turnBoundary !== boundary)) {
         throw new PlatformBusinessRpcError("session/steer-unavailable");
       }
       const value = latestDraft.current;
@@ -1089,6 +1124,8 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         setDraftNotice("");
         setUploads({});
       }
+      if (mode === "steer") return "已提交介入请求";
+      if (activeTurn) return "已提交排队请求";
     } finally {
       if (current()) setSending(false);
     }
@@ -1273,6 +1310,9 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
 
   const confirmSendOutboxItem = (item: OfflineOutboxItem) => {
     if (!owner || !platformOutbox || !canWrite || action.current || outboxSendingId !== null || !current()) return;
+    const latest = business.getSnapshot();
+    if (!platformOutbox.getItems(owner, sessionId).includes(item) || !latest.history || latest.accessLost ||
+      (supportsFollow && !latest.following) || !latest.caps.includes("session/send")) return;
     action.current = true;
     setBusy(true);
     setOutboxSendingId(item.id);
@@ -1288,7 +1328,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
           next.delete(item.id);
           return next;
         });
-        showToast("已发送离线暂存消息", "success");
+        showToast(activeTurn ? "已提交排队请求" : "电脑已接收这条消息", "info");
       })
       .catch((error: unknown) => {
         if (!current()) return;
@@ -1323,8 +1363,8 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     else speech.cancel();
   };
   const voiceLabel = voice.availability === "unavailable" ? "语音不可用" : voice.phase === "listening" ? "结束录音并识别" :
-    voice.phase === "transcribing" ? "取消语音识别" : "语音输入";
-  const voiceDisabled = busy || !draftReady || voice.availability === "unavailable" || voice.phase === "starting";
+    voice.phase === "transcribing" ? "取消语音识别" : voice.phase === "starting" ? "取消启动语音输入" : "语音输入";
+  const voiceDisabled = busy || !draftReady || voice.availability === "unavailable";
 
   const cardGroup = { padding: 0, overflow: "hidden", gap: 0 } as const;
   const canUpdateGoal = canLoadGoal && state.caps.includes("session/goal/update") && ownerOnlyReason === undefined;
@@ -1438,7 +1478,10 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   </View> : null;
   const updateQueue = async (itemId: string, change: Parameters<PlatformBusinessStore["updateQueue"]>[1]) => {
     try {
-      if (change.kind === "steer" && !isTurnRunning(business.getSnapshot(), sessionId)) throw new PlatformBusinessRpcError("session/steer-unavailable");
+      const latest = business.getSnapshot();
+      if (change.kind === "steer" && (!latest.following || !isTurnRunning(latest, sessionId) || latest.chat?.turnBoundary !== boundary)) {
+        throw new PlatformBusinessRpcError("session/steer-unavailable");
+      }
       const expected = queue?.status === "ready" && queue.items.find(item => item.id === itemId);
       if (!expected) throw new PlatformBusinessRpcError("session/queue-item-not-found");
       await business.updateQueue(itemId, change, expected);
@@ -1461,13 +1504,17 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     { text: "删除", style: "destructive", onPress: () => run(() => updateQueue(item.id, { kind: "remove" }), "未能确认删除，请重新同步会话后核对") },
   ]);
   const queueContent = queue?.status === "ready" && queue.items.length > 0 ? <SessionQueueDock
-    attached={settings.showSessionSendQueue} items={queue.items} busy={busy} canUpdate={state.caps.includes(CAP_SESSION_QUEUE)} canSteer={activeTurn && state.following}
+    keyboardOpen={keyboardOpen && settings.showSessionSendQueue} short={frame.landscape}
+    attached={settings.showSessionSendQueue} items={queue.items} busy={busy} running={activeTurn} canUpdate={synchronized && state.caps.includes(CAP_SESSION_QUEUE)} canSteer={activeTurn && state.following}
     onSave={(id, value, done) => run(async () => {
       await updateQueue(id, { kind: "edit", content: [{ type: "text", text: value }] });
       done();
       Keyboard.dismiss();
     }, "未能确认队列消息保存，请重新同步会话后核对")}
-    onDelete={deleteQueued} onSendNow={(id) => run(() => updateQueue(id, { kind: "steer" }), "未能确认发送，请重新同步会话后核对")} /> : null;
+    onDelete={deleteQueued} onSendNow={(id) => run(async () => {
+      await updateQueue(id, { kind: "steer" });
+      return "已提交介入请求";
+    }, "未能确认介入，请重新同步会话后核对")} /> : null;
   const queueDock = settings.showSessionSendQueue ? queueContent : null;
   const planInDetails = (!settings.showSessionGoal || !!timeline) && (hasPlan || canLoadGoal);
   const queueInDetails = !settings.showSessionSendQueue && state.caps.includes("session/projections");
@@ -1611,8 +1658,10 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       break;
     case "send-options":
       sheetBody = <Card style={cardGroup}>
-        <SheetRow title="排队发送" note="当前回合结束后处理" onPress={() => send()} />
-        {activeTurn && state.following && <SheetRow title="现在介入" note="向正在运行的回合追加指示" onPress={() => send("steer")} />}
+        {activeTurn && state.following && canSend ? <>
+          <SheetRow title="排队发送" icon={<QueueIcon color={colors.text} />} note="当前回合结束后处理" onPress={() => send()} />
+          <SheetRow title="立即介入" icon={<InterveneIcon color={colors.replyActionInk} />} note="向正在运行的回合追加指示" onPress={() => send("steer")} />
+        </> : <Text style={muted}>会话状态已变化，请返回输入区核对后发送。</Text>}
       </Card>;
       break;
     case "plugins":
@@ -1628,7 +1677,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
                 const version = revision.current;
                 const value = await business.invokePluginInteraction(view, item.actionId);
                 if (!current()) return;
-                if (value.status === "unknown") return "插件结果未知，请勿重复提交";
+                if (value.status === "unknown") return { message: "插件结果未知，请勿重复提交", tone: "warn" };
                 const insert = value.effects.flatMap((effect) => effect.type === "insert" ? [effect.text] : []).join("");
                 if (insert) {
                   if (revision.current !== version || AppState.currentState !== "active") return "插件操作已完成，未改写当前草稿";
@@ -1751,6 +1800,11 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   }
 
   const initialLoading = state.history === null && (refreshing || state.historyStatus === "loading");
+  const syncStatus = refreshing || initialLoading ? "syncing" : refreshFailed && !synchronized ? "failed" : state.history === null ?
+    state.historyStatus === "failed" ? "failed" : "unloaded" : synchronized ? null : "disconnected";
+  useEffect(() => {
+    if (!syncStatus) { setRefreshFailed(false); setConnectionDetails(false); }
+  }, [syncStatus]);
   const olderLoading = loadingOlder || state.chat?.loadingHistory === true;
   const turnAnchors = useMemo(() => extractTurnAnchors(rows, pendingCount > 0), [rows, pendingCount]);
   const turnAnchorsRef = useRef(turnAnchors);
@@ -1829,8 +1883,8 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       style={pendingMatches(item, state.pendingFocus) ? {
       borderWidth: 1, borderColor: colors.warn, borderRadius: metrics.radius.card, padding: metrics.space.xs,
     } : undefined}>
-      <SessionPendingCard item={item} busy={busy} business={business} sessionId={sessionId} run={(work, fallback) => run(work, fallback, true)}
-        pendingApproval={pendingApproval} setPendingApproval={setPendingApproval} canRejectWithReason={canWrite} />
+      <SessionPendingCard item={item} business={business} sessionId={sessionId} run={runDecision(item)}
+        pendingApproval={pendingApproval} setPendingApproval={next => setPendingApproval(previous => next ?? (previous === item ? null : previous))} canRejectWithReason={canWrite} />
       {focus.key === `${item.kind}:${item.pendingId}` && <CardFocus pulse={focus.pulse} />}
     </View>)}
   </View> : undefined;
@@ -1896,7 +1950,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     </Animated.View>
   );
   const avatarStatus = sessionAvatarFromChat({
-    connection: !supportsFollow ? "history" : state.following ? "live" : initialLoading || refreshing ? "connecting" : "disconnected",
+    connection: syncStatus ? syncStatus === "syncing" ? "connecting" : "disconnected" : supportsFollow ? "live" : "history",
     chat: state.chat,
     history: state.history,
     recentTurn: state.recentTurns.find((event) => event.sessionId === sessionId),
@@ -1914,7 +1968,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.header, { color: colors.text, weight: "600" })}>{title}</Text>
     <View accessibilityLiveRegion="polite" style={{ flexDirection: "row", flexWrap: "wrap", columnGap: metrics.space.xs }}>
       <Text numberOfLines={1} style={[muted, { flexShrink: 1 }]}>{sessionContext}</Text>
-      <Text style={text(fonts.tiny, { color: avatarStatus === "approval" ? colors.warn : colors.textSecondary })}>{`· ${taskLabel}`}</Text>
+      {!syncStatus && <Text style={text(fonts.tiny, { color: avatarStatus === "approval" ? colors.warn : activeTurn ? colors.online : colors.textSecondary })}>{`· ${taskLabel}`}</Text>}
     </View>
   </>;
 
@@ -1953,8 +2007,13 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 44, paddingVertical: compactHeader ? 0 : metrics.space.xs, justifyContent: "center", opacity: pressed ? 0.72 : 1 })}>
         {titleBlock}
       </Pressable> : <View style={{ flex: 1, minWidth: 0, paddingVertical: metrics.space.xs, justifyContent: "center" }}>{titleBlock}</View>}
-      {showStop && <ComposerIconButton label="停止当前会话运行" disabled={busy} onPress={stop}>
-        <StopIcon color={colors.textSecondary} />
+      {showStop && (frame.landscape || !canWrite) && <ComposerIconButton label="停止本轮" disabled={busy} onPress={stop}>
+        <View style={{ width: 40, height: 40, borderRadius: 20, alignItems: "center", justifyContent: "center", backgroundColor: colors.dangerSoft }}>
+          <StopIcon color={colors.danger} />
+        </View>
+      </ComposerIconButton>}
+      {!frame.landscape && timeline && settings.showSessionGoal && !syncStatus && <ComposerIconButton label="查看任务时间线" onPress={() => openPanel("timeline")}>
+        <TimelineIcon size={19} color={colors.text} />
       </ComposerIconButton>}
       {showProgressRecall ? <Pressable accessibilityRole="button" accessibilityLabel={`唤出${progressRecall}`} onPress={() => setLandscapeProgressCollapsed(false)}
         style={({ pressed }) => ({ minHeight: 44, maxWidth: 120, justifyContent: "center", paddingHorizontal: metrics.space.sm, borderRadius: 12,
@@ -1964,9 +2023,11 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       {frame.landscape && !keyboardOpen ? <ComposerIconButton label={compactHeader ? "展开会话信息" : "收起会话信息"} onPress={() => setLandscapeHeaderCollapsed((collapsed) => !collapsed)}>
         <View style={compactHeader ? undefined : { transform: [{ rotate: "180deg" }] }}><ChevronDownIcon size={14} color={colors.textSecondary} /></View>
       </ComposerIconButton> : null}
-      <ComposerIconButton label="会话详情" disabled={!state.history} onPress={openSessionDetails}>
-        <Text style={text(fonts.large, { color: colors.textSecondary, weight: "600" })}>⋯</Text>
-      </ComposerIconButton>
+      {syncStatus ? <ComposerIconButton label="查看连接详情" onPress={() => setConnectionDetails(true)}>
+        <InfoIcon size={19} color={colors.text} />
+      </ComposerIconButton> : <ComposerIconButton label="会话详情" disabled={!state.history} onPress={openSessionDetails}>
+        <MoreIcon size={21} color={colors.text} />
+      </ComposerIconButton>}
     </View>
     {!frame.landscape && !keyboardOpen && sessionPanels}
     <View style={{ flex: 1, flexDirection: "row", minHeight: 0, ...(frame.landscape && landscapeSide) }}>
@@ -1980,7 +2041,11 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     <KeyboardViewport>
       <MessageColumn>
       {landscapePanels}
+      {syncStatus && rows.length > 0 && <SessionSync status={syncStatus} cached onRetry={refresh} />}
       <View style={{ flex: 1, position: "relative" }}>
+      {rows.length === 0 && !pendingHeader && !olderLoading && !state.chat?.hasMore ?
+        <SessionSync status={syncStatus ?? "empty"} readOnly={!canWrite} onRetry={refresh}
+          onDetails={syncStatus ? () => setConnectionDetails(true) : undefined} /> : <>
       <ChatZoom key={sessionId} onPinchingChange={setPinching}>
       <FlatList<TranscriptRow> ref={transcriptRef} inverted data={rows} extraData={expandedTools} keyExtractor={(row) => row.key} style={{ flex: 1 }} keyboardShouldPersistTaps="handled"
         onScrollBeginDrag={() => { scrolled.current = true; cancelTurnRetry(); }}
@@ -2026,13 +2091,6 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
         removeClippedSubviews={false} showsVerticalScrollIndicator={!settings.showSessionTurnScrubber || turnAnchors.length < 3}
         maintainVisibleContentPosition={awayFromLatest ? historyAnchor : undefined}
         contentContainerStyle={{ paddingHorizontal: metrics.space.lg, paddingVertical: metrics.space.sm, gap: metrics.space.md }}
-        ListEmptyComponent={state.history === null || pendingHere.length === 0 ? <View style={{ alignItems: "center", paddingVertical: metrics.space.xl, gap: metrics.space.sm }}>
-          <Text accessibilityLiveRegion="polite" style={muted}>
-            {initialLoading ? "正在加载会话消息…" : state.historyStatus === "failed" ? "未能加载会话消息" :
-              state.history === null ? "会话消息尚未加载" : "这段历史没有可显示的消息"}
-          </Text>
-          {state.history === null && !initialLoading && button("重新加载会话", refresh)}
-        </View> : undefined}
         ListHeaderComponent={pendingHeader}
         ListFooterComponent={state.chat?.hasMore || olderLoading ? <ActionButton label={olderLoading ? "正在加载更早的消息…" : "加载更早的消息"}
           variant="secondary" disabled={busy || olderLoading} onPress={loadOlder} /> : rows.length === 1 ? <View style={{ height: 1 }} /> : undefined}
@@ -2064,12 +2122,15 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
           <ChatTurnScrubber key={sessionId} hidden={keyboardOpen || pinching} anchors={turnAnchors} activeIndex={activeTurnIndex} hasMore={state.chat?.hasMore === true} onSelectTurn={scrollToTurn} />
         )}
         {floatingJumpButton}
+      </>}
       </View>
       {owner && platformOutbox && outboxItems.length > 0 && (
         <OfflineOutboxBar
           mode="confirm"
+          keyboardOpen={keyboardOpen} short={frame.landscape}
           items={outboxItems}
           canSend={canWrite}
+          running={activeTurn}
           busy={busy}
           sendingId={outboxSendingId}
           unknownIds={outboxUnknownIds}
@@ -2077,7 +2138,9 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
           onEdit={(itemId, nextText) => {
             const res = platformOutbox.update(owner, sessionId, itemId, nextText);
             if (!res.ok) showToast(res.reason === "too-long" ? "内容超出长度限制" : "未能更新离线待发消息", "warn");
+            return res.ok;
           }}
+          onMove={(id, target) => current() && platformOutbox.move(owner, sessionId, id, target)}
           onRemove={(itemId) => platformOutbox.remove(owner, sessionId, itemId)}
         />
       )}
@@ -2105,8 +2168,10 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
             onPress: () => openPermission(false),
           },
         } : {})}
-        voiceLabel={voiceLabel} voiceBusy={voiceBusy} voiceDisabled={voiceDisabled}
-        sendLabel={activeTurn ? "排队发送" : "发送消息"}
+        voiceLabel={voiceLabel} voiceBusy={voiceBusy} voicePhase={voice.phase} voiceDisabled={voiceDisabled}
+        onStop={showStop && !frame.landscape ? stop : undefined} stopDisabled={busy} stopLabel="停止本轮"
+        sendKind={compactDraft ? "compact" : activeTurn ? "queue" : "send"}
+        sendLabel={compactDraft ? "压缩会话上下文" : activeTurn ? "排队发送" : "发送消息"}
         placeholder={activeTurn ? "追加消息…" : "发送消息…"} disabled={busy || !draftReady} canSend={canSend}
         sending={sending} bottomInset={insets.bottom} dock={queueDock} accessory={<>
           {!!draft.quotes?.length && <QuoteCards quotes={draft.quotes} onRemove={index => {
@@ -2126,16 +2191,16 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
           {draft.skill !== undefined && !canListSkills && showNotice("此电脑未开放技能，请移除技能后发送", true)}
           {prompt.length > DRAFT_LIMIT && showNotice("消息、引用与技能名称合计超出长度限制，请缩短草稿", true)}
           {!draftReady && showNotice("正在恢复会话草稿…")}
-          {voiceBusy && showNotice(voice.phase === "listening" ? "正在聆听…" : voice.phase === "transcribing" ? "正在识别…" : "正在启动语音…")}
+          {voiceBusy && showNotice(voice.phase === "listening" ? "正在聆听，点勾结束录音" : voice.phase === "transcribing" ? "正在转文字，点波形取消" : "正在启动语音，点叉取消")}
           {voice.error && showNotice(voice.error === "permission_denied" || voice.error === "permission_blocked" ?
             "未获得录音权限，请检查系统的麦克风权限" : "语音输入未完成，请重试", true)}
           {showNotice(draftNotice, true)}
           {sheet === null && showNotice(busy && !sending ? "操作提交中…" : notice)}
-        </>} /> : state.caps.includes("session/send") && (initialLoading || !!state.history) ?
-        <CodexComposer value={draft.text} onChange={changeText} maxLength={bodyLimit(draft)} disabled={!draftReady || busy}
-          accessory={!initialLoading && !refreshing ? <ActionButton label="重新同步会话" size="sm" variant="secondary" disabled={busy} onPress={refresh} /> : undefined}
-          placeholder={initialLoading || refreshing ? "同步中，可继续编辑…" : "更新已断开，可继续编辑…"}
-          sendLabel="同步后发送" canSend={false} sending={false} bottomInset={insets.bottom} onSend={() => {}} /> :
+        </>} /> : state.caps.includes("session/send") && !state.accessLost ?
+        <CodexComposer value={draft.text} onChange={changeText} maxLength={bodyLimit(draft)} disabled={!draftReady || sending}
+          accessory={showNotice(draftNotice || "可先编辑，恢复后由你确认发送", !!draftNotice)}
+          placeholder="可继续编辑…" sendKind="editing"
+          sendLabel="恢复后手动发送" canSend={false} sending={false} bottomInset={insets.bottom} onSend={() => {}} /> :
         <View style={{ paddingHorizontal: metrics.space.lg, paddingBottom: insets.bottom }}>
           {queueDock}
            {sheet === null && showNotice(busy ? "操作提交中…" : notice)}
@@ -2149,10 +2214,15 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       {showNotice(busy ? "操作提交中…" : notice)}
     </ChatDetailPanel> : null}
     </View>
+    {connectionDetails && syncStatus && <SessionConnectionDetails status={syncStatus} context={sessionContext} onClose={() => setConnectionDetails(false)} />}
     <SessionActivityScreen business={business} state={state} sessionId={sessionId} title={title} tab={activityTab}
       onClose={() => setActivityTab(null)} onCopyText={copyText} />
     {timelineOpen && timeline && !state.accessLost && <TimelineModal
       view={timelineStale ? { ...timeline, error: "上次刷新失败，正在显示之前的进度。请刷新后再操作。" } : timeline} onClose={() => setTimelineOpen(false)}
+      pending={pendingCount > 0 && state.following ? { approvalCount, questionCount, locate: () => {
+        setTimelineOpen(false);
+        requestAnimationFrame(() => { if (current()) jumpToLatest(); });
+      } } : undefined}
       onRefresh={async () => { await business.refreshTimeline(); }}
       {...(state.caps.includes("session/timeline/update") && { onEdit: async (edit) => { await business.updateTimeline(edit); } })} />}
     {sheet === "model" && <SessionModelPicker visible onClose={closeSheet} bottomInset={insets.bottom}

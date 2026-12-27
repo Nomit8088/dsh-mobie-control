@@ -13,7 +13,7 @@
 import * as React from "react";
 import { useEffect } from "react";
 import * as ReactNative from "react-native";
-import { ActivityIndicator, BackHandler, Keyboard, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { BackHandler, Keyboard, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import type {
   BotDshDispatchReceipt,
   BotTaskFileView,
@@ -77,6 +77,7 @@ import {
 } from "./bot-task-queue-view.ts";
 import { formatByteSize } from "./session-progress.ts";
 import { AlertCircleIcon, ChevronRightIcon, LaptopIcon, RefreshIcon } from "./icons.tsx";
+import { BusyIndicator } from "./Motion.tsx";
 import { ActionButton, Card, Hint, Pill, text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts, type CodexColors } from "./tokens.ts";
 import { TopBar, TopBarBackButton, TopBarTitle } from "./TopBar.tsx";
@@ -427,12 +428,13 @@ export function BotTaskCenterOverlay({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="刷新任务详情"
+            accessibilityState={{ busy: detail.loading, disabled: !connected || detail.loading }}
             disabled={!connected || detail.loading}
             onPress={() => onRefreshDetail(task.taskId)}
             style={({ pressed }) => [styles.iconBtn, { backgroundColor: pressed ? colors.bgRow : "transparent", opacity: !connected || detail.loading ? 0.45 : 1 }]}
           >
             {detail.loading
-              ? <ActivityIndicator size="small" color={colors.textSecondary} />
+              ? <BusyIndicator size="small" color={colors.textSecondary} />
               : <RefreshIcon size={18} color={colors.text} />}
           </Pressable>
         </TopBar>
@@ -856,7 +858,7 @@ export function BotTaskCenterOverlay({
             </Hint>
             {evidence?.loading && evidence.items.length === 0 ? (
               <View style={styles.loadingRow}>
-                <ActivityIndicator size="small" color={colors.textSecondary} />
+                {!detail.loading && <BusyIndicator size="small" color={colors.textSecondary} />}
                 <Text style={text(fonts.tiny, { color: colors.textSecondary })}>正在读取原文依据…</Text>
               </View>
             ) : evidence?.error ? (
@@ -923,7 +925,7 @@ export function BotTaskCenterOverlay({
             </Text>
             {events?.loading && events.events.length === 0 ? (
               <View style={styles.loadingRow}>
-                <ActivityIndicator size="small" color={colors.textSecondary} />
+                {!detail.loading && <BusyIndicator size="small" color={colors.textSecondary} />}
                 <Text style={text(fonts.tiny, { color: colors.textSecondary })}>正在加载进度记录…</Text>
               </View>
             ) : events?.error ? (
@@ -968,6 +970,8 @@ export function BotTaskCenterOverlay({
 
   // List view (任务中心)
   const canBrowseTopics = connected && !!onOpenCoordCenter;
+  const firstLoad = tasks.loading && !tasks.items.length;
+  const refreshDisabled = !connected || !tasks.supported || tasks.loading;
   const hostFilters = extractTaskHostFilters(tasks.items, tasks.knownHosts, tasks.hostFilter);
   return (
     <View style={[styles.screen, { backgroundColor: colors.bg }]}>
@@ -980,13 +984,14 @@ export function BotTaskCenterOverlay({
         />
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="刷新任务列表"
-          disabled={!connected || !tasks.supported || tasks.loading}
+          accessibilityLabel={tasks.loading && !firstLoad ? "正在刷新任务列表" : "刷新任务列表"}
+          accessibilityState={{ busy: tasks.loading && !firstLoad, disabled: refreshDisabled }}
+          disabled={refreshDisabled}
           onPress={onRefreshList}
-          style={({ pressed }) => [styles.iconBtn, { backgroundColor: pressed ? colors.bgRow : "transparent", opacity: !connected || !tasks.supported || tasks.loading ? 0.45 : 1 }]}
+          style={({ pressed }) => [styles.iconBtn, { backgroundColor: pressed ? colors.bgRow : "transparent", opacity: refreshDisabled ? 0.6 : 1 }]}
         >
-          {tasks.loading
-            ? <ActivityIndicator size="small" color={colors.textSecondary} />
+          {tasks.loading && !firstLoad
+            ? <BusyIndicator size="small" color={colors.textSecondary} />
             : <RefreshIcon size={18} color={colors.text} />}
         </Pressable>
       </TopBar>
@@ -1011,7 +1016,7 @@ export function BotTaskCenterOverlay({
           </Card>
         ) : null}
 
-        {tasks.error ? (
+        {tasks.error && !tasks.loading ? (
           <Card style={[styles.noticeCard, { borderColor: colors.danger }]}>
             <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.danger, weight: "600" })}>
               {tasks.error}
@@ -1062,12 +1067,12 @@ export function BotTaskCenterOverlay({
           </View>
         ) : null}
 
-        {revoked ? null : tasks.loading && !tasks.loaded ? (
+        {revoked ? null : firstLoad ? (
           <View style={styles.loadingRow}>
-            <ActivityIndicator size="small" color={colors.textSecondary} />
-            <Text style={text(fonts.small, { color: colors.textSecondary })}>正在加载已关联任务…</Text>
+            <BusyIndicator size="small" color={colors.textSecondary} />
+            <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.textSecondary })}>正在加载已关联任务…</Text>
           </View>
-        ) : tasks.items.length === 0 ? (
+        ) : !tasks.items.length && (!tasks.loaded || tasks.error || !tasks.supported) ? null : tasks.items.length === 0 ? (
           <Card style={styles.sectionCard}>
             <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>
               {canBrowseTopics ? "暂无已关联受管任务" : "暂无已关联任务"}

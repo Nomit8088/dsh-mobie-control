@@ -26,6 +26,7 @@ import { canShowBotDshHosts } from "../store/bot-dsh-view.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import type { BotAppConnector, BotStore, BotStoreSnapshot } from "../store/bot-store.ts";
 import { ConnectorIcon, type ConnectorIconKind } from "../ui/codex/ConnectorIcon.tsx";
+import { ChevronRightIcon, ConnectorsIcon, RefreshIcon } from "../ui/codex/icons.tsx";
 import { ActionButton, Hint, text } from "../ui/codex/Primitives.tsx";
 import { SearchField } from "../ui/codex/SearchField.tsx";
 import { SheetRow } from "../ui/codex/Sheet.tsx";
@@ -183,7 +184,13 @@ const BUILTIN_APPS: readonly BuiltinAppEntry[] = [
   },
 ];
 
-type ItemStatus = "connecting" | "loading" | "connected" | "disconnected" | "reauthorize" | "unavailable";
+type ItemStatus = "connecting" | "connected" | "disconnected" | "reauthorize" | "needs_auth" | "error" | "unavailable";
+type ReadState = { state: "loading" | "failed" | "ready"; checkedAt?: number };
+type ReadKey = keyof HubData;
+const STATE_LABELS: Record<ItemStatus, string> = {
+  connecting: "待核实", connected: "已连接", disconnected: "未连接", reauthorize: "需要重新授权",
+  needs_auth: "等待授权", error: "连接异常", unavailable: "未配置",
+};
 
 const noSubscription = () => () => {};
 const noRegistration = () => null;
@@ -224,7 +231,7 @@ export function BotConnectorSettingsRows({ onOpen, dshAuthorized = false }: {
 }) {
   return (
     <>
-      <SheetRow title="连接应用" note="管理账号连接和此 Bot 的应用权限" onPress={() => onOpen({})} />
+      <SheetRow icon={<ConnectorsIcon />} title="连接应用" note="管理账号连接和此 Bot 的应用权限" onPress={() => onOpen({})} />
       {dshAuthorized ? (
         <SheetRow icon={<ComputerIcon />} title={BOT_DSH_HOSTS_TITLE} note="管理此 Bot 的派发开关与电脑授权"
           onPress={() => onOpen({ initialConnectorId: "dsh" })} />
@@ -430,8 +437,7 @@ export function AppConnectionsModal({ client, target, initialConnectorId, onClos
   );
 }
 
-interface HubSummary {
-  readonly loading: boolean;
+interface HubData {
   readonly cli: readonly BotCliConnection[];
   readonly google: BotGoogleConnection | null;
   readonly mail: readonly BotMailConnection[];
@@ -439,12 +445,20 @@ interface HubSummary {
   readonly gitlab: readonly BotGitLabConnection[];
   readonly cteam: BotCTeamConnection | null;
   readonly obsidian: BotObsidianConnection | null;
+}
+
+interface HubSummary extends HubData {
+  readonly reads: Partial<Record<ReadKey, ReadState>>;
   readonly context: BotContextV1 | null;
 }
 
 const EMPTY_SUMMARY: HubSummary = {
-  loading: false, context: null, cli: [], google: null, mail: [], mcp: [], gitlab: [], cteam: null, obsidian: null,
+  reads: {}, context: null, cli: [], google: null, mail: [], mcp: [], gitlab: [], cteam: null, obsidian: null,
 };
+
+function mcpStatus(server: BotMcpServer): ItemStatus {
+  return server.state === "ready" ? "connected" : server.state;
+}
 
 function hostSummary(rawUrl: string): string {
   try {
@@ -471,6 +485,7 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
   const [category, setCategory] = useState<CategoryId>("all");
   const [loadedSummary, setSummary] = useState(EMPTY_SUMMARY);
   const [refreshTick, setRefreshTick] = useState(0);
+  const retries = useRef<Partial<Record<ReadKey, () => void>>>({});
 
   const getActive = useCallback(() => {
     const active = store?.getSnapshot().active ?? null;
@@ -491,82 +506,82 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
     }
     const controller = new AbortController();
     const { signal } = controller;
-    setSummary(prev => ({ ...(prev.context === context ? prev : EMPTY_SUMMARY), context, loading: true }));
-    void (async () => {
-      const tasks: Array<Promise<void>> = [];
-      let cli: readonly BotCliConnection[] = [];
-      let google: BotGoogleConnection | null = null;
-      let mail: readonly BotMailConnection[] = [];
-      let mcp: readonly BotMcpServer[] = [];
-      let gitlab: readonly BotGitLabConnection[] = [];
-      let cteam: BotCTeamConnection | null = null;
-      let obsidian: BotObsidianConnection | null = null;
-
-      if (store.isCurrentCliConnection(context)) {
-        tasks.push(
-          store.cliConnection(context, { action: "list" }, signal)
-            .then(res => { if (res.action === "list") cli = res.connections; })
-            .catch(() => {}),
-        );
-      }
-      if (store.isCurrentGoogleConnection(context)) {
-        tasks.push(
-          store.googleConnection(context, { action: "view" }, signal)
-            .then(res => { if (res.action === "view") google = res.connection; })
-            .catch(() => {}),
-        );
-      }
-      if (store.isCurrentMailConnection?.(context)) {
-        tasks.push(
-          store.mailConnection(context, { action: "list" }, signal)
-            .then(res => { if (res.action === "list") mail = res.connections; })
-            .catch(() => {}),
-        );
-      }
-      if (store.isCurrentMcpConnection(context)) {
-        tasks.push(
-          store.mcpConnection(context, { action: "list" }, signal)
-            .then(res => { if (res.action === "list") mcp = res.servers; })
-            .catch(() => {}),
-        );
-      }
-      if (store.isCurrentAppConnection("gitlab", context)) {
-        tasks.push(store.gitlabConnection(context, { action: "list" }, signal)
-          .then(result => { if (result.action === "list") gitlab = result.connections; }).catch(() => {}));
-      }
-      if (store.isCurrentAppConnection("cteam", context)) {
-        tasks.push(store.cteamConnection(context, { action: "view" }, signal)
-          .then(result => { cteam = result.connection; }).catch(() => {}));
-      }
-      if (store.isCurrentAppConnection("obsidian", context)) {
-        tasks.push(store.obsidianConnection(context, { action: "view" }, signal)
-          .then(result => { obsidian = result.connection; }).catch(() => {}));
-      }
-      await Promise.all(tasks);
-      if (!signal.aborted && isCurrent()) {
-        setSummary({ loading: false, context, cli, google, mail, mcp, gitlab, cteam, obsidian });
-      }
-    })();
-    return () => controller.abort();
+    setSummary(prev => prev.context === context ? prev : { ...EMPTY_SUMMARY, context });
+    const live = () => !signal.aborted && isCurrent() && store.getSnapshot().active?.context === context;
+    // One retry per backing RPC. Related entries (e.g. Gmail and Drive) share its result.
+    function read<K extends ReadKey>(key: K, fetch: () => Promise<HubData[K] | undefined>) {
+      let pending = false;
+      const load = async () => {
+        if (pending || !live()) return;
+        pending = true;
+        setSummary(prev => {
+          const base = prev.context === context ? prev : EMPTY_SUMMARY;
+          return { ...base, context, reads: { ...base.reads, [key]: { ...base.reads[key], state: "loading" } } };
+        });
+        try {
+          const value = await fetch();
+          if (value === undefined) throw new Error("连接状态回执不完整");
+          if (!live()) return;
+          const checkedAt = Date.now();
+          setSummary(prev => ({ ...prev, [key]: value, reads: { ...prev.reads, [key]: { state: "ready", checkedAt } } }));
+        } catch {
+          if (live()) setSummary(prev => ({ ...prev, reads: { ...prev.reads, [key]: { ...prev.reads[key], state: "failed" } } }));
+        } finally { pending = false; }
+      };
+      retries.current[key] = load;
+      void load();
+    }
+    if (store.isCurrentCliConnection(context)) read("cli", async () => {
+      const res = await store.cliConnection(context, { action: "list" }, signal);
+      return res.action === "list" ? res.connections : undefined;
+    });
+    if (store.isCurrentGoogleConnection(context)) read("google", async () => {
+      const res = await store.googleConnection(context, { action: "view" }, signal);
+      return res.action === "view" ? res.connection : undefined;
+    });
+    if (store.isCurrentMailConnection(context)) read("mail", async () => {
+      const res = await store.mailConnection(context, { action: "list" }, signal);
+      return res.action === "list" ? res.connections : undefined;
+    });
+    if (store.isCurrentMcpConnection(context)) read("mcp", async () => {
+      const res = await store.mcpConnection(context, { action: "list" }, signal);
+      return res.action === "list" ? res.servers : undefined;
+    });
+    if (store.isCurrentAppConnection("gitlab", context)) read("gitlab", async () => {
+      const res = await store.gitlabConnection(context, { action: "list" }, signal);
+      return res.action === "list" ? res.connections : undefined;
+    });
+    if (store.isCurrentAppConnection("cteam", context)) read("cteam", async () => {
+      const res = await store.cteamConnection(context, { action: "view" }, signal);
+      return res.action === "view" ? res.connection : undefined;
+    });
+    if (store.isCurrentAppConnection("obsidian", context)) read("obsidian", async () => {
+      const res = await store.obsidianConnection(context, { action: "view" }, signal);
+      return res.action === "view" ? res.connection : undefined;
+    });
+    return () => { controller.abort(); retries.current = {}; };
   }, [context, isCurrent, refreshTick, store]);
 
-  const mcpSupported = context?.mcpConnections?.enabled === true && context.negotiatedCaps.includes(BOT_CAP_MCP_CONNECTIONS);
+  const reads = Object.values(summary.reads);
+  const loading = current && (loadedSummary.context !== context || reads.some(read => read.state === "loading"));
+  const failed = reads.some(read => read.state === "failed");
+
+  const mcpSupported = current && context.mcpConnections?.enabled === true && context.negotiatedCaps.includes(BOT_CAP_MCP_CONNECTIONS);
   const mcpOAuthEnabled = mcpSupported && context?.mcpConnections?.oauthEnabled === true;
 
   function appStatus(app: BuiltinAppEntry): ItemStatus {
-    if (!context) return "connecting";
+    if (!context || !current) return "connecting";
     if (app.kind === "app") {
-      if (!current || !store?.isCurrentAppConnection(app.id, context)) return "unavailable";
+      if (!store?.isCurrentAppConnection(app.id, context)) return "unavailable";
       const states = app.id === "gitlab" ? summary.gitlab : [summary[app.id]];
       if (states.some(item => item?.state === "connected")) return "connected";
       if (states.some(item => item?.state === "reauthorize")) return "reauthorize";
-      return summary.loading ? "loading" : "disconnected";
+      return "disconnected";
     }
     if (app.kind === "google") {
       if (context.googleConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION)) {
         return "unavailable";
       }
-      if (summary.loading && !summary.google) return "loading";
       if (!summary.google) return "disconnected";
       if (summary.google.state !== "connected") return "reauthorize";
       return summary.google.services.includes(app.service) ? "connected" : "disconnected";
@@ -579,26 +594,23 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
         return "unavailable";
       }
       const found = summary.mail.find(item => item.provider === app.provider);
-      if (!found) return summary.loading ? "loading" : "disconnected";
+      if (!found) return "disconnected";
       return found.state === "connected" ? "connected" : "reauthorize";
     }
     if (context.cliConnectors?.[app.connector] !== true || !context.negotiatedCaps.includes(BOT_CAP_CLI_CONNECTORS)) {
       return "unavailable";
     }
     const found = summary.cli.find(item => item.connector === app.connector);
-    if (!found) return summary.loading ? "loading" : "disconnected";
+    if (!found) return "disconnected";
     if (found.state !== "connected") return "reauthorize";
     return "connected";
   }
 
   function presetStatus(preset: McpPresetEntry, matched: BotMcpServer | undefined): ItemStatus {
-    if (!context) return "connecting";
+    if (!context || !current) return "connecting";
     if (!mcpSupported) return "unavailable";
     if (preset.authMode === "oauth" && !mcpOAuthEnabled && !matched) return "unavailable";
-    if (!matched) return summary.loading ? "loading" : "disconnected";
-    if (matched.state === "ready") return "connected";
-    if (matched.state === "needs_auth") return "disconnected";
-    return "reauthorize";
+    return matched ? mcpStatus(matched) : "disconnected";
   }
 
   const mcpByNormalizedUrl = useMemo(() => {
@@ -612,7 +624,9 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
   const appEntries = visibleBotAppConnectors(cteamAuthorized).map((id): BuiltinAppEntry => ({
     id, kind: "app", icon: id, ...BOT_APP_CONNECTOR_CATALOG[id],
   }));
-  const resolvedBuiltins = [...BUILTIN_APPS, ...appEntries].map(app => ({ app, status: appStatus(app) }));
+  const resolvedBuiltins = [...BUILTIN_APPS, ...appEntries].map(app => ({ app, status: appStatus(app), readKey: app.kind === "app" ? app.id : app.kind }));
+  const unverified = !current || failed || (!loading && (resolvedBuiltins.some(({ status, readKey }) => status !== "unavailable" && !summary.reads[readKey])
+    || mcpSupported && !summary.reads.mcp));
   const resolvedPresets = MCP_PRESETS.map(preset => {
     const server = mcpByNormalizedUrl.get(normalizeMcpUrl(preset.url));
     return { preset, server, status: presetStatus(preset, server) };
@@ -673,6 +687,15 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
     onOpenConnector(id);
   };
 
+  function readProps(key: ReadKey, status: ItemStatus) {
+    if (!current || status === "unavailable") return {};
+    return { read: summary.reads[key] ?? { state: loading ? "loading" as const : "failed" as const }, onRetry: () => {
+      const retry = retries.current[key];
+      if (retry) retry();
+      else handleRefresh();
+    } };
+  }
+
   const handleRefresh = () => {
     onRefreshDsh();
     if (context) {
@@ -686,7 +709,7 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
     ? undefined
     : !context
       ? (isConnecting ? "同步中…" : "离线")
-      : `已连接 ${totalConnected} 个`;
+      : unverified ? "部分待核实" : loading ? "核实中…" : `已连接 ${totalConnected} 个`;
 
   const categoryBar = target ? (
     <ScrollView
@@ -711,7 +734,7 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
             accessibilityState={{ selected }}
             onPress={() => setCategory(item.id)}
             style={({ pressed }) => ({
-              minHeight: 36,
+              minHeight: 44,
               paddingHorizontal: 16,
               borderRadius: 999,
               alignItems: "center",
@@ -748,7 +771,7 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
       title="连接应用"
       close
       onBack={goBack}
-      refreshing={summary.loading}
+      refreshing={loading && refreshTick > 0}
       onRefresh={target || dshDirectory ? handleRefresh : undefined}
       headerExtension={categoryBar}
       trailing={
@@ -756,7 +779,7 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
           <ConnectorHeaderPill
             label={headerBadgeLabel}
             active={category === "connected"}
-            accessibilityLabel={context ? `已连接 ${totalConnected} 个，点击筛选` : headerBadgeLabel}
+            accessibilityLabel={context ? `${headerBadgeLabel}，点击筛选已连接应用` : headerBadgeLabel}
             onPress={
               context
                 ? () => setCategory(prev => (prev === "connected" ? "all" : "connected"))
@@ -803,6 +826,7 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
             </ConnectorInfoCard>
           ) : null}
 
+          {failed ? <Hint accessibilityLiveRegion="polite">部分连接状态读取失败。可在应用行重试，或下拉刷新全部。上次核实的状态仅供参考。</Hint> : null}
           {hasBotTarget && current && store && context.managedSkillSpaceId && category === "all" && !query.trim() ? (
             <BotManagedSkills store={store} context={context} refreshTick={refreshTick} />
           ) : null}
@@ -810,13 +834,14 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
           {availableBuiltins.length > 0 ? (
             <View style={{ gap: 4 }}>
               <SectionHeading title={category === "connected" ? "已连接应用" : "常用应用"} />
-              {availableBuiltins.map(({ app, status }) => (
+              {availableBuiltins.map(({ app, status, readKey }) => (
                 <ConnectorAppRow
                   key={app.id}
                   icon={app.icon}
                   title={app.title}
                   subtitle={app.subtitle}
                   status={status}
+                  {...readProps(readKey, status)}
                   onPress={() => openConnector(app.id)}
                 />
               ))}
@@ -837,6 +862,7 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
                       : preset.subtitle
                   }
                   status={status}
+                  {...readProps("mcp", status)}
                   onPress={() => openConnector(preset.id)}
                 />
               ))}
@@ -851,11 +877,7 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
                 onAction={mcpSupported && category !== "connected" ? () => openConnector("mcp") : undefined}
               />
               {visibleCustomMcpServers.map(server => {
-                const mcpRowStatus: ItemStatus = server.state === "ready"
-                  ? "connected"
-                  : server.state === "needs_auth"
-                    ? "disconnected"
-                    : "reauthorize";
+                const mcpRowStatus = mcpStatus(server);
                 return (
                   <ConnectorAppRow
                     key={server.serverId}
@@ -867,6 +889,7 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
                         : hostSummary(server.url)
                     }
                     status={mcpRowStatus}
+                    {...readProps("mcp", mcpRowStatus)}
                     onPress={() => openConnector("mcp")}
                   />
                 );
@@ -880,12 +903,9 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
                       ? `已配置 ${summary.mcp.length} 个远程 HTTPS MCP 服务`
                       : "添加并授权任意远程 HTTPS MCP 服务"
                   }
-                  status={!context ? "connecting" : !mcpSupported ? "unavailable" : "disconnected"}
-                  actionOverride={
-                    !context ? "…"
-                      : !mcpSupported ? "未开启"
-                        : summary.mcp.length > 0 ? "管理" : "添加"
-                  }
+                  status={!current ? "connecting" : !mcpSupported ? "unavailable" : "disconnected"}
+                  {...readProps("mcp", mcpSupported ? "disconnected" : "unavailable")}
+                  actionOverride={!mcpSupported ? "未开启" : summary.mcp.length > 0 ? "管理" : "添加"}
                   onPress={() => openConnector("mcp")}
                 />
               ) : null}
@@ -911,7 +931,7 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
           {isEmpty ? (
             <View style={{ paddingVertical: metrics.space.xxl, alignItems: "center", gap: metrics.space.sm }}>
               <Text style={text(fonts.body, { color: colors.textSecondary, weight: "500" })}>
-                {category === "connected" ? "还没有已连接的应用" : "没有找到匹配的应用"}
+                {needle ? "没有找到匹配的应用" : unverified ? "连接状态待核实" : loading ? "正在核实连接状态…" : "还没有已连接的应用"}
               </Text>
               {category === "connected" ? (
                 <ConnectorHeaderPill label="浏览全部应用" onPress={() => setCategory("all")} />
@@ -927,7 +947,7 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
               paddingTop: metrics.space.xs,
             })}
           >
-            连接凭据按当前账号隔离加密保存，授权一次即可在你的全部 Bot 中共享使用。
+            连接由当前账号在此节点上管理。各 Bot 的实际访问范围还取决于单独授权和服务配置。
           </Text>
         </>
       )}
@@ -960,7 +980,9 @@ function SectionHeading({ title, actionLabel, onAction }: {
           accessibilityLabel={actionLabel}
           onPress={onAction}
           style={({ pressed }) => ({
-            paddingHorizontal: 12,
+              minHeight: 44,
+              justifyContent: "center",
+              paddingHorizontal: 12,
             paddingVertical: 5,
             borderRadius: 999,
             backgroundColor: pressed ? colors.bgPill : colors.bgRow,
@@ -978,6 +1000,8 @@ function ConnectorAppRow({
   title,
   subtitle,
   status,
+  read,
+  onRetry,
   actionOverride,
   onPress,
 }: {
@@ -985,41 +1009,37 @@ function ConnectorAppRow({
   title: string;
   subtitle: string;
   status: ItemStatus;
+  read?: ReadState;
+  onRetry?: () => void;
   actionOverride?: string;
   onPress: () => void;
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const unavailable = status === "unavailable";
-
-  const pillLabel = actionOverride ?? (
-    status === "connected" ? "已连接"
-      : status === "reauthorize" ? "重连"
-        : status === "unavailable" ? "未配置"
-          : status === "loading" || status === "connecting" ? "…"
-            : "连接"
+  const loading = read?.state === "loading";
+  const failed = read?.state === "failed";
+  const disabled = loading || status === "connecting";
+  const last = (failed || loading) && read?.checkedAt ? `上次核实 ${new Date(read.checkedAt).toLocaleTimeString()}${actionOverride ? "" : " " + STATE_LABELS[status]}` : "";
+  const needsAttention = status === "reauthorize" || status === "error" || status === "needs_auth";
+  const detail = failed ? ["读取失败", last].filter(Boolean).join(" · ") : loading ? last || subtitle : needsAttention ? STATE_LABELS[status] : subtitle;
+  const pillLabel = failed ? "重试" : loading ? "核实中" : status === "connecting" ? "待核实" : actionOverride ?? (
+    status === "disconnected" ? "连接" : status === "reauthorize" ? "重新授权" : status === "needs_auth" ? "授权" : status === "error" ? "查看" : STATE_LABELS[status]
   );
-
-  const pillBg = status === "connected"
-    ? colors.onlineSoft
-    : status === "reauthorize"
-      ? colors.dangerSoft
-      : colors.bgRow;
-
-  const pillInk = status === "connected"
-    ? colors.online
-    : status === "reauthorize"
-      ? colors.warn
-      : unavailable || status === "loading" || status === "connecting"
-        ? colors.textTertiary
-        : colors.text;
+  const connected = !loading && !failed && status === "connected";
+  const warn = failed || !loading && needsAttention;
+  const pillBg = connected ? colors.onlineSoft : warn ? colors.v2Sand : colors.bgRow;
+  const pillInk = connected ? colors.online : warn ? colors.warn : unavailable || disabled ? colors.textTertiary : colors.text;
 
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={title}
       accessibilityValue={{ text: pillLabel }}
-      onPress={onPress}
+      accessibilityHint={warn || loading ? detail : undefined}
+      accessibilityState={{ busy: loading, disabled }}
+      disabled={disabled}
+      onPress={failed ? onRetry : onPress}
       style={({ pressed }) => ({
         flexDirection: "row",
         alignItems: "center",
@@ -1045,17 +1065,18 @@ function ConnectorAppRow({
           {title}
         </Text>
         <Text
-          numberOfLines={2}
-          style={text(fonts.small, { color: colors.textSecondary, lineHeight: Math.round(fonts.small * 1.35) })}
+          numberOfLines={failed || loading ? undefined : 2}
+          style={text(fonts.small, { color: warn ? colors.warn : colors.textSecondary, lineHeight: Math.round(fonts.small * 1.35) })}
         >
-          {subtitle}
+          {detail}
         </Text>
       </View>
       <View
         style={{
           minWidth: 64,
           minHeight: 34,
-          paddingHorizontal: 14,
+          paddingHorizontal: 10,
+          maxWidth: "42%",
           borderRadius: 999,
           flexDirection: "row",
           alignItems: "center",
@@ -1064,10 +1085,9 @@ function ConnectorAppRow({
           backgroundColor: pillBg,
         }}
       >
-        {status === "connected" && !actionOverride ? (
-          <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: colors.online }} />
-        ) : null}
-        <Text style={text(fonts.small, { color: pillInk, weight: "600" })}>{pillLabel}</Text>
+        {failed ? <RefreshIcon size={14} color={pillInk} /> : null}
+        <Text style={text(fonts.small, { color: pillInk, weight: "600", flexShrink: 1 })}>{pillLabel}</Text>
+        {connected ? <ChevronRightIcon size={12} color={pillInk} /> : null}
       </View>
     </Pressable>
   );

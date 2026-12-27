@@ -2,6 +2,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Pressable, ScrollView, Text, TextInput, View, useWindowDimensions, type TextStyle } from "react-native";
 import { text } from "./Primitives.tsx";
+import { CheckIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon } from "./icons.tsx";
 import { CodexSheet, SheetRow } from "./Sheet.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
@@ -30,7 +31,7 @@ export function DshConfigBar({ items, compact = false }: DshConfigBarProps) {
         paddingHorizontal: 6, borderRadius: 12, backgroundColor: pressed ? colors.bgRow : "transparent", opacity: item.disabled ? 0.45 : 1 })}>
       {item.icon}
       <Text numberOfLines={1} style={text(fonts.small, { color: colors.textSecondary, flexShrink: 1 })}>{item.compactLabel ?? item.label}</Text>
-      <Text style={text(fonts.micro, { color: colors.textTertiary })}>⌄</Text>
+      <ChevronDownIcon size={13} color={colors.textTertiary} />
     </Pressable>)}
   </View>;
   const primaryCount = Math.max(1, Math.min(2, items.length));
@@ -44,7 +45,7 @@ export function DshConfigBar({ items, compact = false }: DshConfigBarProps) {
         borderRadius: metrics.radius.chip, borderWidth: 1, borderColor: colors.border,
         backgroundColor: pressed ? colors.bgRow : colors.bgPillIdle, opacity: item.disabled ? 0.45 : 1 })}>
       <Text numberOfLines={1} style={text(fonts.small, { color: colors.textSecondary, flexShrink: 1 })}>{item.label}</Text>
-      <Text style={text(fonts.micro, { color: colors.textTertiary })}>▾</Text>
+      <ChevronDownIcon size={13} color={colors.textTertiary} />
     </Pressable>)}
   </ScrollView>;
 }
@@ -111,8 +112,9 @@ export function DshSelectionSheet({ visible, title, subtitle, options, busy = fa
     <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.sm, paddingBottom: metrics.space.md }}>
       {onBack ? <Pressable accessibilityRole="button" accessibilityLabel="返回模型列表" disabled={blocked}
         onPress={() => { if (!busy && !lock.current) onBack(); }}
-        style={({ pressed }) => ({ minHeight: 44, justifyContent: "center", opacity: blocked ? 0.45 : 1, backgroundColor: pressed ? colors.bgRow : "transparent" })}>
-        <Text style={text(fonts.body, { color: colors.textSecondary })}>‹ 返回模型列表</Text>
+        style={({ pressed }) => ({ minHeight: 44, flexDirection: "row", gap: metrics.space.xs, alignItems: "center", opacity: blocked ? 0.45 : 1, backgroundColor: pressed ? colors.bgRow : "transparent" })}>
+        <ChevronLeftIcon color={colors.textSecondary} />
+        <Text style={text(fonts.body, { color: colors.textSecondary })}>返回模型列表</Text>
       </Pressable> : null}
       {showSearch ? <TextInput accessibilityLabel={`搜索${title}`} placeholder="搜索名称或说明" placeholderTextColor={colors.textTertiary}
         value={query} onChangeText={setQuery} autoCorrect={false} editable={!blocked}
@@ -121,15 +123,15 @@ export function DshSelectionSheet({ visible, title, subtitle, options, busy = fa
       <ErrorLine message={error || localError} />
       {blocked ? <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.textSecondary })}>正在加载…</Text> : null}
     </View>
-    {filtered.length === 0 ? <Text style={text(fonts.body, { color: colors.textSecondary, paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.lg })}>
+    {filtered.length === 0 ? blocked || error || localError ? null : <Text style={text(fonts.body, { color: colors.textSecondary, paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.lg })}>
       {options.length === 0 ? "暂无可选项" : "没有匹配的选项"}
     </Text> : filtered.map((option) => {
       const accessibilityLabel = `${option.label}${option.description ? `，${option.description}` : ""}${option.badgesLabel ? `，${option.badgesLabel}` : ""}${option.valueLabel ? `，思考强度：${option.valueLabel}` : ""}${option.disclosure ? "，选择思考强度" : ""}`;
       const trailing = <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm, maxWidth: "52%" }}>
         {option.badges}
         {option.valueLabel ? <Text style={text(fonts.small, { color: colors.textSecondary, flexShrink: 1 })}>{option.valueLabel}</Text> : null}
-        {option.selected ? <Text style={text(fonts.body, { color: colors.text })}>✓</Text> : null}
-        {option.disclosure ? <Text style={text(fonts.header, { color: colors.textTertiary })}>›</Text> : null}
+        {option.selected ? <CheckIcon size={18} color={colors.replyActionInk} /> : null}
+        {option.disclosure ? <ChevronRightIcon size={15} color={colors.textTertiary} /> : null}
       </View>;
       return blocked || option.disabled ? <View key={option.id} accessible accessibilityRole="button" accessibilityLabel={accessibilityLabel}
         accessibilityState={{ disabled: true, selected: option.selected === true }}

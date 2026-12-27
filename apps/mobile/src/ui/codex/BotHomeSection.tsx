@@ -11,7 +11,7 @@ import type { BotGroupsSnapshot, BotGroupTarget } from "../../store/bot-group-st
 import { PersonalBotSettings } from "../../screens/PersonalBotSettings.tsx";
 import { botFolderMoveAction } from "./bot-folder-actions.ts";
 import { botRowPreviewSubtitle } from "./bot-ui-helpers.ts";
-import { BotAvatar } from "./BotAvatar.tsx";
+import { BotAvatar, BotPinBadge } from "./BotAvatar.tsx";
 import { BotContextMenu } from "./BotContextMenu.tsx";
 import { BotFolderMenu, type BotFolderMenuTarget } from "./BotFolderMenu.tsx";
 import { BotGroupContextMenu } from "./BotGroupContextMenu.tsx";
@@ -163,11 +163,25 @@ export function resolveDisplayBots(snapshot: BotStoreSnapshot | null, prefs = DE
   return active?.connectionState === "revoked" ? rows.filter(row => row.nodeId !== active.nodeId || row.botId !== active.botId) : rows;
 }
 
-export function botPresenceKind(row: DisplayBotRow): "online" | "warn" | "preparing" | "muted" {
-  if (row.personalState === "preparing" || row.personalState === "deleting") return "preparing";
-  if (row.personalState === "failed" || row.status === "offline") return "warn";
-  if (row.status === "online") return "online";
-  return "muted";
+export function homeBotStatus(row: DisplayBotRow, active: BotStoreSnapshot["active"]) {
+  if (row.personalState && row.personalState !== "ready") {
+    const presence = row.personalState === "preparing" || row.personalState === "deleting" ? "preparing"
+      : row.personalState === "failed" ? "warn" : "muted";
+    return { presence, label: personalBotStateLabel[row.personalState] } as const;
+  }
+  if (row.status === "online") return { presence: "online", label: "在线" } as const;
+  if (active?.connectionState === "connected" && !active.offlineReadOnly && active.nodeId === row.nodeId && active.botId === row.botId) {
+    return { presence: "online", label: "直连在线 · 网关未上报" } as const;
+  }
+  if (row.status === "cached" || row.status === "offline" && row.hasCache) return { presence: "muted", label: "离线缓存 · 只读" } as const;
+  return { presence: "muted", label: row.status === "offline" ? "离线" : "状态未知" } as const;
+}
+
+export function homeBotUnread(row: DisplayBotRow, unread: BotHomeSectionProps["unread"], mutedTargets: BotHomeSectionProps["mutedTargets"]) {
+  const targetKey = botTargetKey(row.nodeId, row.botId);
+  const count = unread?.[targetKey]?.count ?? 0;
+  const muted = mutedTargets?.[targetKey]?.muted === true;
+  return { count, muted, label: `${count > 0 ? `，${count} 条未读` : ""}${muted ? "（已静音）" : ""}` };
 }
 
 export { botRowPreviewSubtitle };
@@ -206,7 +220,7 @@ function BotListSectionHeader({
       delayLongPress={320}
       style={({ pressed }) => [styles.groupHeader, { opacity: pressed ? 0.72 : 1 }]}
     >
-      <Text numberOfLines={1} style={text(fonts.small, { color: colors.textSecondary, weight: "600", flexShrink: 1 })}>{title}</Text>
+      <Text numberOfLines={1} style={text(fonts.title, { color: colors.text, weight: "700", flexShrink: 1 })}>{title}</Text>
       <Text style={text(fonts.tiny, { color: colors.textTertiary })}>{count}</Text>
       <RotatingChevron expanded={expanded} size={11} color={colors.textTertiary} />
       {trailing ? <Text style={text(fonts.micro, { color: colors.textTertiary, marginLeft: "auto" })}>{trailing}</Text> : null}
@@ -389,10 +403,11 @@ export function BotHomeSection({
   const togglePin = (key: string, title: string) => {
     setMenuKey(null);
     setGroupKey(null);
+    fold();
     void prefsStore?.togglePinned(key, !pinnedSet.has(key)).then(pinned => {
       if (!pinned) {
-        if (key === groupKey) setGroupsCollapsed(false);
-        else if (menuRow?.personalItem) setBotsCollapsed(false);
+        if (groupEntries.some(entry => entry.key === key)) setGroupsCollapsed(false);
+        else if (allRows.find(row => row.key === key)?.personalItem) setBotsCollapsed(false);
         else setAuthorizedCollapsed(false);
       }
       onToast(pinned ? `已将「${title}」置顶` : `已取消置顶「${title}」`);
@@ -400,40 +415,17 @@ export function BotHomeSection({
   };
 
   const renderRow = (row: DisplayBotRow, index: number) => {
-    const presence = botPresenceKind(row);
+    const { presence, label } = homeBotStatus(row, snapshot?.active ?? null);
     const timeText = formatRelativeTime(row.lastMessageAt, Date.now());
-    const subtitle = botRowPreviewSubtitle(row);
-    const directGatewayOffline =
-      row.status === "offline" &&
-      snapshot?.active?.connectionState === "connected" &&
-      !snapshot.active.offlineReadOnly &&
-      snapshot.active.nodeId === row.nodeId &&
-      snapshot.active.botId === row.botId;
-    const isMuted = (row.status === "offline" && !directGatewayOffline) || row.personalState === "deleting";
-    const targetKey = botTargetKey(row.nodeId, row.botId);
-    const unreadCount = unread?.[targetKey]?.count ?? 0;
-    const isNotificationMuted = mutedTargets?.[targetKey]?.muted === true;
-    const unreadLabel = unreadCount > 99 ? "99+" : String(unreadCount);
-    const unreadA11y = unreadCount > 0 ? `，${unreadCount} 条未读${isNotificationMuted ? "（已静音）" : ""}` : "";
-    const statusBadge =
-      row.personalState && row.personalState !== "ready"
-        ? {
-            label: personalBotStateLabel[row.personalState],
-            tone: row.personalState === "failed" ? ("warn" as const) : ("muted" as const),
-          }
-        : directGatewayOffline
-          ? { label: "直连 · 网关未上报", tone: "warn" as const }
-          : row.status === "offline"
-            ? { label: row.hasCache ? "缓存" : "离线", tone: "warn" as const }
-            : row.status === "cached"
-              ? { label: "只读", tone: "muted" as const }
-              : null;
+    const subtitle = botRowPreviewSubtitle(presence === "online" ? { ...row, status: "online" } : row);
+    const notice = homeBotUnread(row, unread, mutedTargets);
+    const pinned = pinnedSet.has(row.key);
 
     return (
       <Pressable
         key={row.key}
         accessibilityRole="button"
-        accessibilityLabel={`${row.displayName}，${subtitle}${unreadA11y}`}
+        accessibilityLabel={`${row.displayName}，${pinned ? "已置顶，" : ""}${label}，${subtitle}${notice.label}`}
         accessibilityHint="点按打开对话，长按打开 Bot 操作菜单"
         accessibilityActions={[{ name: "longpress", label: "打开 Bot 操作菜单" }]}
         onAccessibilityAction={event => {
@@ -447,11 +439,11 @@ export function BotHomeSection({
           compact && styles.compactRow,
           {
             backgroundColor: pressed ? colors.v2Soft : "transparent",
-            opacity: isMuted ? 0.8 : 1,
           },
         ]}
       >
-        <BotAvatar avatar={row.avatar} accessory={row.accessory} name={row.displayName} size={compact ? 38 : 46} presence={directGatewayOffline ? "online" : presence}
+        <BotAvatar avatar={row.avatar} accessory={row.accessory} name={row.displayName} size={compact ? 38 : 48} presence={presence}
+          unreadCount={notice.count} muted={notice.muted}
           motion={row.key === livelyRowKey ? { idle: true } : undefined} />
         <View style={[styles.rowBody, { paddingVertical: compact ? metrics.space.xs : metrics.space.md,
           borderTopWidth: index ? StyleSheet.hairlineWidth : 0, borderTopColor: colors.hairline }]}>
@@ -459,17 +451,9 @@ export function BotHomeSection({
             <Text numberOfLines={1} style={text(fonts.title, { color: colors.text, weight: "600", flexGrow: 1, flexShrink: 1, minWidth: "36%" })}>
               {row.displayName}
             </Text>
-            {statusBadge ? <Badge label={statusBadge.label} tone={statusBadge.tone} /> : null}
+            {pinned && <BotPinBadge name={row.displayName} />}
+            {label !== "在线" && <Badge label={label} tone={presence === "warn" ? "warn" : "muted"} />}
             {timeText ? <Text style={text(fonts.tiny, { color: colors.textTertiary })}>{timeText}</Text> : null}
-            {unreadCount > 0 ? (
-              <View style={[styles.unreadBadge, isNotificationMuted
-                ? { backgroundColor: colors.bgPill, borderWidth: 1, borderColor: colors.borderStrong }
-                : { backgroundColor: colors.danger }]}>
-                <Text style={text(fonts.micro, { color: isNotificationMuted ? colors.textTertiary : colors.invert, weight: "700" })}>
-                  {unreadLabel}
-                </Text>
-              </View>
-            ) : null}
           </View>
           <Text numberOfLines={1} ellipsizeMode="tail" style={text(fonts.small, { color: colors.textSecondary })}>
             {subtitle}
@@ -481,23 +465,23 @@ export function BotHomeSection({
 
   const pinnedTiles = pinnedItems.map(item => {
     if (item.kind === "group") {
-      return <BotGroupPinnedTile key={item.key} entry={item.entry} unread={unread} mutedTargets={mutedTargets} onOpen={openGroup} onMenu={entry => setGroupKey(entry.key)} />;
+      return <BotGroupPinnedTile key={item.key} entry={item.entry} unread={unread} mutedTargets={mutedTargets} onOpen={openGroup}
+        onUnpin={prefsStore ? () => togglePin(item.key, item.entry.title) : undefined} onMenu={entry => setGroupKey(entry.key)} />;
     }
     const row = item.row;
-    const targetKey = botTargetKey(row.nodeId, row.botId);
-    const unreadCount = unread?.[targetKey]?.count ?? 0;
-    const isNotificationMuted = mutedTargets?.[targetKey]?.muted === true;
-    const unreadLabel = unreadCount > 99 ? "99+" : String(unreadCount);
-    const unreadA11y = unreadCount > 0 ? `，${unreadCount} 条未读${isNotificationMuted ? "（已静音）" : ""}` : "";
+    const { presence, label } = homeBotStatus(row, snapshot?.active ?? null);
+    const notice = homeBotUnread(row, unread, mutedTargets);
+    const unpin = prefsStore ? () => togglePin(row.key, row.displayName) : undefined;
     return (
       <Pressable
         key={row.key}
         accessibilityRole="button"
-        accessibilityLabel={`置顶 Bot ${row.displayName}${unreadA11y}`}
+        accessibilityLabel={`置顶 Bot ${row.displayName}，${label}${notice.label}`}
         accessibilityHint="点按打开对话，长按打开 Bot 操作菜单"
-        accessibilityActions={[{ name: "longpress", label: "打开 Bot 操作菜单" }]}
+        accessibilityActions={[{ name: "longpress", label: "打开 Bot 操作菜单" }, ...(unpin ? [{ name: "unpin", label: "取消置顶" }] : [])]}
         onAccessibilityAction={event => {
           if (event.nativeEvent.actionName === "longpress") openMenuFor(row);
+          if (event.nativeEvent.actionName === "unpin") unpin?.();
         }}
         onPress={() => onOpenBot(row.nodeId, row.botId)}
         onLongPress={() => openMenuFor(row)}
@@ -506,26 +490,17 @@ export function BotHomeSection({
           styles.pinnedTile,
           {
             backgroundColor: pressed ? colors.v2Soft : "transparent",
-            opacity: row.status === "offline" ? 0.8 : 1,
           },
         ]}
       >
-        <View style={{ position: "relative" }}>
-          <BotAvatar avatar={row.avatar} accessory={row.accessory} name={row.displayName} size={74} pinBadge
-            motion={row.key === livelyRowKey ? { idle: true } : undefined} />
-          {unreadCount > 0 ? (
-            <View style={[styles.unreadBadge, styles.pinnedUnread, isNotificationMuted
-              ? { backgroundColor: colors.bgPill, borderWidth: 1, borderColor: colors.borderStrong }
-              : { backgroundColor: colors.danger }]}>
-              <Text style={text(fonts.micro, { color: isNotificationMuted ? colors.textTertiary : colors.invert, weight: "700" })}>
-                {unreadLabel}
-              </Text>
-            </View>
-          ) : null}
+        <BotAvatar avatar={row.avatar} accessory={row.accessory} name={row.displayName} size={74} presence={presence}
+          unreadCount={notice.count} muted={notice.muted} motion={row.key === livelyRowKey ? { idle: true } : undefined} />
+        <View style={{ flexDirection: "row", alignItems: "center", minHeight: 44, paddingLeft: 12 }}>
+          <Text numberOfLines={1} style={text(fonts.body, { color: colors.text, weight: "700", maxWidth: "70%" })}>{row.displayName}</Text>
+          <BotPinBadge name={row.displayName} onUnpin={unpin} />
         </View>
-        <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600", maxWidth: 92, textAlign: "center" })}>
-          {row.displayName}
-        </Text>
+        <Text style={text(fonts.tiny, { color: presence === "online" ? colors.online : presence === "warn" ? colors.warn : colors.textSecondary,
+          marginTop: -6, textAlign: "center" })}>{label}</Text>
       </Pressable>
     );
   });
@@ -599,7 +574,13 @@ export function BotHomeSection({
       {blocks.map(block => {
         switch (block.kind) {
           case "pinned":
-            return <View key="pinned" style={styles.pinnedStage}>{pinnedTiles}</View>;
+            return <Fragment key="pins">
+              <View accessible accessibilityRole="header" accessibilityLabel={`置顶，${pinnedItems.length} 个`} style={styles.groupHeader}>
+                <Text style={text(fonts.title, { color: colors.text, weight: "700" })}>置顶</Text>
+                <Text style={text(fonts.tiny, { color: colors.textTertiary })}>{pinnedItems.length}</Text>
+              </View>
+              <View key="pinned" style={styles.pinnedStage}>{pinnedTiles}</View>
+            </Fragment>;
           case "groups":
             return (
               <BotGroupHomeSection
@@ -813,7 +794,7 @@ const styles = StyleSheet.create({
   },
   pinnedStage: {
     width: "100%",
-    maxWidth: 298,
+    maxWidth: 364,
     alignSelf: "center",
     flexDirection: "row",
     flexWrap: "wrap",
@@ -824,23 +805,8 @@ const styles = StyleSheet.create({
   pinnedTile: {
     width: "50%",
     alignItems: "center",
-    gap: metrics.space.sm,
     paddingVertical: metrics.space.xs,
     borderRadius: metrics.radius.card,
-  },
-  unreadBadge: {
-    minWidth: 18,
-    minHeight: 18,
-    borderRadius: 18,
-    paddingHorizontal: 5,
-    alignItems: "center",
-    justifyContent: "center",
-    flexShrink: 0,
-  },
-  pinnedUnread: {
-    position: "absolute",
-    top: -2,
-    right: -3,
   },
   noticePad: {
     paddingHorizontal: metrics.space.lg,

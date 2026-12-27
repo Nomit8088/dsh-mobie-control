@@ -26,6 +26,7 @@ import type { BotTaskTone } from "../ui/codex/bot-task-view.ts";
 import { CodexSegmented } from "../ui/codex/Controls.tsx";
 import { ManagementGroup, ManagementPage, ManagementRow } from "../ui/codex/ManagementPage.tsx";
 import { ActionButton, Badge, Card, Hint, text, type BadgeTone } from "../ui/codex/Primitives.tsx";
+import { useTheme } from "../theme/ThemeProvider.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 
 type Tab = "spaces" | "memory" | "knowledge";
@@ -44,6 +45,7 @@ export function BotSpacesScreen({ visible, store, botName, initialTab = "spaces"
   onToast: (message: string, tone?: "info" | "success" | "warn" | "error") => void;
 }) {
   const [tab, setTab] = useState<Tab>(initialTab);
+  const { reduceMotion } = useTheme();
   useEffect(() => { if (visible) setTab(initialTab); }, [initialTab, visible]);
   const spaces = useSyncExternalStore(store.spaces.subscribe, store.spaces.getSnapshot);
   const knowledge = useSyncExternalStore(store.knowledge.subscribe, store.knowledge.getSnapshot);
@@ -53,7 +55,7 @@ export function BotSpacesScreen({ visible, store, botName, initialTab = "spaces"
     ...(spaces.knowledge ? [{ value: "knowledge" as const, label: "知识库" }] : []),
   ];
   return (
-    <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
+    <Modal visible={visible} animationType={reduceMotion ? "none" : "slide"} onRequestClose={onClose}>
       <ManagementPage title={`${botName} · 空间`} onBack={onClose} close columns={false}>
         {!spaces.supported ? <Hint>当前节点未启用空间，聊天按原方式进行。</Hint> : <>
           <CodexSegmented options={tabs} value={tab} onChange={setTab} accessibilityLabel="空间管理分栏" />

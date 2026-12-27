@@ -178,12 +178,14 @@ function GoogleConnectionPage({ store, context, botName, hero, isCurrent, attemp
   }, [context, current, store]);
 
   const readView = useCallback(async (signal: AbortSignal) => {
+    setView(prev => prev.state === "error" ? { state: "loading" } : prev);
     try {
       const result = await request({ action: "view" }, signal);
       if (result?.action === "view") {
         setView({ state: "ready", connection: result.connection });
         return result.connection;
       }
+      if (current(signal)) setView({ state: "error", message: "未能核实 Google 连接，请重试。" });
     } catch (error) {
       if (current(signal)) setView({ state: "error", message: googleError(error, "无法读取 Google 连接，请刷新。") });
     }
@@ -282,6 +284,7 @@ function GoogleConnectionPage({ store, context, botName, hero, isCurrent, attemp
 
   const heroStatus = view.state === "loading"
     ? { label: "同步中…", tone: "muted" as const }
+    : view.state === "error" ? { label: "读取失败", tone: "warn" as const }
     : !connection
       ? { label: "未连接", tone: "idle" as const }
       : canUse
@@ -294,7 +297,7 @@ function GoogleConnectionPage({ store, context, botName, hero, isCurrent, attemp
       onBack={onClose}
       refreshing={busy}
       onRefresh={refresh}
-      trailing={<ConnectorHeaderPill label="刷新" disabled={busy} onPress={refresh} />}
+      trailing={<ConnectorHeaderPill label={view.state === "error" ? "重试" : "刷新"} disabled={busy} onPress={refresh} />}
     >
       <ConnectorDetailHero
         icon={hero.icon}

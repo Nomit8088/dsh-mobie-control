@@ -27,7 +27,7 @@ export function mount({ store, active, account, variant, renderer }) {
     'useBotHomePrefs.ts': { useBotHomePrefs: () => ({ prefs: DEFAULT_BOT_HOME_PREFS }) },
     'ThemeProvider.tsx': { useTheme: () => ({ settings: {} }) },
     'AppStoreProvider.tsx': { useAppStore: select => select({ showToast, deps: { botStore: store, platformAccount: account } }) },
-    'ChatEffects.tsx': { useLiveEdge: () => ({}) }, 'Motion.tsx': { useHaptics: () => () => {} },
+    'ChatEffects.tsx': { useLiveEdge: () => ({}) }, 'Motion.tsx': { useHaptics: () => () => {}, BusyIndicator: 'ActivityIndicator' },
     'BotReading.tsx': { useBotReading: () => ({}) },
     'PrivateComposer.tsx': { PrivateComposer: 'PrivateComposer', usePrivateDrafts: () => ({ subscribe() {}, hasContent: () => false, cancel() {} }) },
     'PrivateApproval.tsx': { usePendingApprovalIds: () => [] },

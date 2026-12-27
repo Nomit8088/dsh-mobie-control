@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { FlatList, Pressable, Text, TextInput, View } from "react-native";
 import { useEffect, useRef } from "react";
-import { ChevronRightIcon } from "../ui/codex/icons.tsx";
+import { ChevronRightIcon, ShieldIcon } from "../ui/codex/icons.tsx";
 import { text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { CodexSwitch } from "../ui/codex/Controls.tsx";
@@ -32,13 +32,26 @@ export function ControlRow({ title, subtitle, value, onPress, disabled = false }
     {onPress ? <ChevronRightIcon size={16} color={colors.textTertiary} /> : null}
   </>;
   const style = { minHeight: 56, paddingHorizontal: 16, paddingVertical: 12, gap: 12, flexDirection: "row" as const, alignItems: "center" as const, borderBottomWidth: 1, borderBottomColor: colors.hairline };
-  return onPress ? <Pressable accessibilityRole="button" accessibilityLabel={title} accessibilityState={{ disabled }} disabled={disabled} onPress={onPress} style={({ pressed }) => [style, pressed && !disabled ? { backgroundColor: colors.bgRow } : null]}>{contents}</Pressable> : <View style={style}>{contents}</View>;
+  return onPress ? <Pressable accessibilityRole="button" accessibilityLabel={title} accessibilityValue={{ text: [value, subtitle].filter(Boolean).join("，") }} accessibilityState={{ disabled }} disabled={disabled} onPress={onPress} style={({ pressed }) => [style, pressed && !disabled ? { backgroundColor: colors.bgRow } : null]}>{contents}</Pressable> : <View style={style}>{contents}</View>;
 }
-export function ControlToggle({ label, detail, value, disabled = false, onChange }: { label: string; detail?: string; value: boolean; disabled?: boolean; onChange: (value: boolean) => void }) {
-  return <Pressable accessibilityRole="switch" accessibilityLabel={label} accessibilityState={{ checked: value, disabled }} disabled={disabled} onPress={() => onChange(!value)} style={{ minHeight: 56, paddingHorizontal: 16, paddingVertical: 12, flexDirection: "row", alignItems: "center", gap: 16 }}>
-    <View style={{ flex: 1, gap: 4 }}><ControlBody>{label}</ControlBody>{detail ? <ControlBody muted>{detail}</ControlBody> : null}</View>
+export function ControlToggle({ label, detail, value, disabled = false, draft = false, onChange }: { label: string; detail?: string; value: boolean; disabled?: boolean; draft?: boolean; onChange: (value: boolean) => void }) {
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  return <Pressable accessibilityRole="switch" accessibilityLabel={label} accessibilityHint={draft ? [detail, "保存或确认撤销后生效"].filter(Boolean).join("，") : detail}
+    accessibilityState={{ checked: value, disabled }} disabled={disabled} onPress={() => onChange(!value)} style={({ pressed }) => ({ minHeight: 56, paddingHorizontal: 16, paddingVertical: 8, flexDirection: "row", alignItems: "center", gap: 16, backgroundColor: pressed ? colors.bgPill : undefined })}>
+    <View style={{ flex: 1, gap: 4 }}><Text style={text(fonts.body, { color: colors.text, weight: "500" })}>{label}</Text>{detail ? <ControlBody muted>{detail}</ControlBody> : null}</View>
     <View pointerEvents="none" importantForAccessibility="no-hide-descendants" style={{ minHeight: 44, justifyContent: "center" }}><CodexSwitch value={value} disabled={disabled} onValueChange={onChange} accessibilityLabel={label} /></View>
   </Pressable>;
+}
+export function GrantSummary({ title, detail }: { title: string; detail: string }) {
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  return <View accessibilityLiveRegion="polite" style={{ flexDirection: "row", alignItems: "center", padding: 16, gap: 12, borderRadius: 16, backgroundColor: colors.bgElevated }}>
+    <View importantForAccessibility="no-hide-descendants" style={{ padding: 8, borderRadius: 12, backgroundColor: colors.v2Tint }}>
+      <ShieldIcon size={22} color={colors.replyActionInk} />
+    </View>
+    <View style={{ flex: 1, gap: 4 }}><Text style={text(fonts.body, { color: colors.text, weight: "600" })}>{title}</Text><ControlBody muted>{detail}</ControlBody></View>
+  </View>;
 }
 export function ControlSearch({ query, onChange, label }: { query: string; onChange: (value: string) => void; label: string }) {
   const colors = useCodexColors();

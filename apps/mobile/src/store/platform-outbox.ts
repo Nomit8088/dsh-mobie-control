@@ -371,6 +371,18 @@ export class PlatformOfflineOutbox {
     return { ok: true, value: updated };
   }
 
+  /** Only reorder the current local list. Each draft still requires its own explicit send. */
+  move(scope: PlatformScope, sessionId: string, itemId: string, targetId: string): boolean {
+    const current = this.getItems(scope, sessionId);
+    const from = current.findIndex(item => item.id === itemId);
+    const to = current.findIndex(item => item.id === targetId);
+    if (from < 0 || to < 0 || from === to) return false;
+    const items = [...current];
+    items.splice(to, 0, ...items.splice(from, 1));
+    this.commit(this.buckets.map(bucket => bucket.items === current ? { ...bucket, items } : bucket));
+    return true;
+  }
+
   remove(scope: PlatformScope, sessionId: string, itemId: string): void {
     const bucket = this.buckets.find((entry) => platformScopeMatches(entry.scope, scope) && entry.sessionId === sessionId);
     if (!bucket) return;

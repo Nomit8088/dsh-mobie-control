@@ -207,19 +207,57 @@ function renderCode(): void {
   toggle.onclick = () => { pre.classList.toggle("wrap"); numbers.hidden = pre.classList.contains("wrap"); toggle.textContent = numbers.hidden ? "不换行" : "自动换行"; };
   root.replaceChildren(toolbar, view);
 }
-function zoomControls(onChange: (scale: number | null) => void): HTMLElement {
+function zoomControls(
+  viewport: HTMLElement,
+  target: () => { node: HTMLElement; width: number } | undefined,
+  onChange: (scale: number | null) => void,
+) {
+  root.classList.add("zoomable");
   const toolbar = element("div", "toolbar zoom");
-  const label = element("span", "", "适应宽度");
-  let scale: number | null = null;
-  const fit = element("button", "", "适应宽度");
-  const minus = element("button", "", "−");
-  const plus = element("button", "", "+");
-  const update = (next: number | null): void => { scale = next; label.textContent = scale === null ? "适应宽度" : Math.round(scale * 100) + "%"; onChange(scale); };
+  const label = element("output", "", "—");
+  label.setAttribute("aria-live", "polite");
+  const button = (name: string, path: string) => {
+    const node = element("button");
+    node.setAttribute("aria-label", name);
+    node.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="${path}"/></svg>`;
+    return node;
+  };
+  const minus = button("缩小", "M5 12h14");
+  const plus = button("放大", "M5 12h14M12 5v14");
+  const fit = button("适应宽度", "M4 8V5h5m6 0h5v3M4 16v3h5m6 0h5v-3M3 12h18");
+  fit.append("适宽");
+  const refresh = () => {
+    const item = target();
+    const scale = item?.width ? item.node.getBoundingClientRect().width / item.width : 0;
+    const percent = scale * 100;
+    label.textContent = scale ? `${percent < 10 ? percent.toFixed(1) : Math.round(percent)}%` : "—";
+    minus.disabled = !scale || scale <= 0.0101;
+    plus.disabled = !scale || scale >= 3.999;
+    fit.disabled = !scale;
+  };
+  const update = (factor: number | null) => {
+    const item = target();
+    if (!item?.width) return;
+    const before = item.node.getBoundingClientRect();
+    if (!before.width || !before.height) return;
+    const bounds = viewport.getBoundingClientRect();
+    const x = bounds.left + viewport.clientWidth / 2;
+    const y = bounds.top + viewport.clientHeight / 2;
+    // Anchor the same part of the image or current PDF page across layout and redraw.
+    const scale = before.width / item.width;
+    onChange(factor === null ? null : factor > 1 ? Math.min(4, scale * factor) : Math.max(0.01, scale * factor));
+    const after = item.node.getBoundingClientRect();
+    viewport.scrollLeft += after.left + (x - before.left) * after.width / before.width - x;
+    viewport.scrollTop += after.top + (y - before.top) * after.height / before.height - y;
+    refresh();
+  };
   fit.onclick = () => update(null);
-  minus.onclick = () => update(Math.max(0.25, (scale ?? 1) - 0.25));
-  plus.onclick = () => update(Math.min(4, (scale ?? 1) + 0.25));
+  minus.onclick = () => update(0.8);
+  plus.onclick = () => update(1.25);
   toolbar.append(minus, label, plus, fit);
-  return toolbar;
+  root.replaceChildren(viewport, toolbar);
+  refresh();
+  return refresh;
 }
 const IMAGE_MIMES: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", bmp: "image/bmp", ico: "image/x-icon", svg: "image/svg+xml" };
 function renderImage(): void {
@@ -227,15 +265,18 @@ function renderImage(): void {
   if (!mime) throw new Error("图片类型不受支持");
   const img = element("img", "preview-image");
   img.alt = input.name;
-  img.src = blobUrl(input.base64 !== undefined ? bytes(input.base64) : sourceText(), mime);
   img.onerror = () => fail(new Error("图片内容无效或此系统不支持该格式"));
   const viewport = element("div", "image-view");
   viewport.append(img);
-  const toolbar = zoomControls((scale) => {
+  const refresh = zoomControls(viewport, () => ({ node: img, width: img.naturalWidth }), (scale) => {
     img.style.maxWidth = scale === null ? "100%" : "none";
     img.style.width = scale === null ? "auto" : img.naturalWidth * scale + "px";
   });
-  root.replaceChildren(toolbar, viewport);
+  const resize = new ResizeObserver(refresh);
+  resize.observe(img);
+  disposers.push(() => resize.disconnect());
+  img.onload = refresh;
+  img.src = blobUrl(input.base64 !== undefined ? bytes(input.base64) : sourceText(), mime);
 }
 async function renderPdf(): Promise<void> {
   const workerURL = blobUrl(window.__DSH_PDF_WORKER__, "text/javascript");
@@ -259,17 +300,45 @@ async function renderPdf(): Promise<void> {
   const rendered = new Map<number, number>();
   const pending = new Map<number, { cancel(): void }>();
   const placeholders: HTMLElement[] = [];
-  const toolbar = zoomControls((next) => { scale = next; revision += 1; for (const task of pending.values()) task.cancel(); for (const page of visible) void draw(page); });
-  root.replaceChildren(toolbar, pages);
+  const sizes = new Map<number, { width: number; height: number }>();
+  const fitWidth = () => Math.max(1, pages.clientWidth - 24);
+  const currentPage = () => {
+    const center = pages.getBoundingClientRect().top + pages.clientHeight / 2;
+    let closest, distance = Infinity;
+    for (const number of visible) {
+      const node = placeholders[number - 1];
+      const size = sizes.get(number);
+      if (!node || !size) continue;
+      const rect = node.getBoundingClientRect();
+      const gap = Math.max(rect.top - center, center - rect.bottom, 0);
+      if (gap < distance) { closest = { node, width: size.width }; distance = gap; }
+    }
+    return closest;
+  };
+  const layout = (next: number | null) => {
+    scale = next;
+    revision += 1;
+    for (const task of pending.values()) task.cancel();
+    const width = fitWidth();
+    for (const [number, size] of sizes) {
+      const placeholder = placeholders[number - 1]!;
+      const factor = scale ?? width / size.width;
+      placeholder.style.width = size.width * factor + "px";
+      placeholder.style.height = size.height * factor + "px";
+    }
+    for (const page of visible) void draw(page);
+  };
+  const refresh = zoomControls(pages, currentPage, layout);
+  pages.addEventListener("scroll", refresh, { passive: true });
   let renderQueue = Promise.resolve();
   const draw = (number: number): Promise<void> => {
     renderQueue = renderQueue.catch(() => undefined).then(async () => {
       if (rendered.get(number) === revision || !visible.has(number)) return;
       const ticket = revision;
       const page = await pdf.getPage(number);
-      const unit = page.getViewport({ scale: 1 });
-      const width = Math.max(100, pages.clientWidth - 24);
-      const viewport = page.getViewport({ scale: scale === null ? width / unit.width : scale * 96 / 72 });
+      if (ticket !== revision || !visible.has(number)) return;
+      const unit = page.getViewport({ scale: 96 / 72 });
+      const viewport = page.getViewport({ scale: unit.scale * (scale ?? fitWidth() / unit.width) });
       const ratio = Math.min(window.devicePixelRatio || 1, Math.sqrt(VIEWER_LIMITS.pdfPagePixels / (viewport.width * viewport.height)));
       const container = element("div", "pdf-page");
       container.style.width = viewport.width + "px";
@@ -296,12 +365,14 @@ async function renderPdf(): Promise<void> {
           const layer = new pdfjs.TextLayer({ textContentSource: await page.getTextContent(), container: text, viewport });
           await layer.render();
         } catch { text.remove(); }
-        if (ticket !== revision) return;
+        if (ticket !== revision || !visible.has(number)) return;
         const placeholder = placeholders[number - 1];
         if (placeholder) {
+          sizes.set(number, { width: unit.width, height: unit.height });
           placeholder.style.width = viewport.width + "px";
           placeholder.style.height = viewport.height + "px";
           placeholder.replaceChildren(container);
+          refresh();
         }
         rendered.set(number, ticket);
       } catch (error) {
@@ -338,7 +409,13 @@ async function renderPdf(): Promise<void> {
     pages.append(placeholder);
     observer.observe(placeholder);
   }
-  const resize = new ResizeObserver(() => { if (scale === null) { revision += 1; for (const number of visible) void draw(number); } });
+  let lastWidth = fitWidth();
+  const resize = new ResizeObserver(() => {
+    const width = fitWidth();
+    if (scale === null && width !== lastWidth) layout(null);
+    lastWidth = width;
+    refresh();
+  });
   resize.observe(pages);
   disposers.push(() => resize.disconnect());
 }

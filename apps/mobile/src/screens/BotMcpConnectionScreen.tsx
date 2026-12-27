@@ -185,12 +185,14 @@ function McpConnectionPage({ store, context, oauthEnabled, maxServers, isCurrent
   }, [context, current, store]);
 
   const readList = useCallback(async (signal: AbortSignal) => {
+    setView(prev => prev.state === "error" ? { state: "loading" } : prev);
     try {
       const result = await request({ action: "list" }, signal);
       if (result?.action === "list") {
         setView({ state: "ready", servers: result.servers });
         return result.servers;
       }
+      if (current(signal)) setView({ state: "error", message: "未能核实 MCP 列表，请重试。" });
     } catch (error) {
       if (current(signal)) setView({ state: "error", message: mcpError(error, "无法读取自定义 MCP 列表，请刷新。") });
     }
@@ -386,7 +388,7 @@ function McpConnectionPage({ store, context, oauthEnabled, maxServers, isCurrent
       onBack={goBack}
       refreshing={busy}
       onRefresh={mode.kind !== "form" ? refresh : undefined}
-      trailing={mode.kind !== "form" ? <ConnectorHeaderPill label="刷新" disabled={busy} onPress={refresh} /> : null}
+      trailing={mode.kind !== "form" ? <ConnectorHeaderPill label={view.state === "error" ? "重试" : "刷新"} disabled={busy} onPress={refresh} /> : null}
     >
       {notice ? <Hint accessibilityLiveRegion="polite">{notice}</Hint> : null}
 
@@ -417,7 +419,7 @@ function McpConnectionPage({ store, context, oauthEnabled, maxServers, isCurrent
             onDelete={() => confirmDelete(activeServer)}
           />
         ) : (
-          <Hint>该 MCP 服务已不存在，请返回列表刷新。</Hint>
+          <Hint accessibilityLiveRegion="polite">{view.state === "error" ? view.message : view.state === "loading" ? "正在核实 MCP 服务…" : "最新列表中没有该 MCP 服务，请返回列表核对。"}</Hint>
         )
       ) : (
         <>
@@ -425,8 +427,8 @@ function McpConnectionPage({ store, context, oauthEnabled, maxServers, isCurrent
             icon="mcp"
             title="自定义远程 MCP"
             subtitle="支持任意远程 HTTPS MCP 服务（OAuth 2.1 / Bearer Token / 自定义请求头）"
-            statusLabel={`已配置 ${servers.length}/${maxServers}`}
-            statusTone={servers.some(item => item.state === "ready") ? "connected" : "idle"}
+            statusLabel={view.state === "loading" ? "核实中…" : view.state === "error" ? "读取失败" : `已配置 ${servers.length}/${maxServers}`}
+            statusTone={view.state === "error" ? "warn" : servers.some(item => item.state === "ready") ? "connected" : "idle"}
           />
 
           {view.state === "loading" ? <Hint accessibilityLiveRegion="polite">正在读取自定义 MCP 列表…</Hint> : null}

@@ -12,10 +12,10 @@ export function SplashPerformance({ still, size, scheme, children }: { still: bo
   const lyricWidth = Math.min(156, Math.max(0, width / 2 - size * 0.02 - 16));
   const [songLines] = useState(() => SONG_VERSES[Math.floor(Math.random() * SONG_VERSES.length)]!);
   const clock = useRef(new Animated.Value(0)).current;
-  const reveal = useRef(new Animated.Value(still ? 1 : 0)).current;
+  const reveal = useRef(new Animated.Value(0)).current;
   useEffect(() => {
     clock.setValue(0);
-    reveal.setValue(still ? 1 : 0);
+    reveal.setValue(0);
     if (still) return;
     const appear = Animated.sequence([
       Animated.delay(SONG_DELAY_MS),
@@ -32,7 +32,7 @@ export function SplashPerformance({ still, size, scheme, children }: { still: bo
 
   return (
     <View style={{ width: size, height: size }}>
-      <Animated.View style={[styles.lyrics, { width: lyricWidth }, {
+      {!still && <Animated.View style={[styles.lyrics, { width: lyricWidth }, {
         opacity: reveal,
         transform: [{ translateY: reveal.interpolate({ inputRange: [0, 1], outputRange: [12, 0] }) }],
       }]}>
@@ -47,7 +47,7 @@ export function SplashPerformance({ still, size, scheme, children }: { still: bo
             </View>
           </Animated.View>
         ))}
-      </Animated.View>
+      </Animated.View>}
       <Animated.View style={[StyleSheet.absoluteFill, {
         transform: [
           { translateY: clock.interpolate({ inputRange: MASCOT_INPUT, outputRange: MASCOT_Y }) },

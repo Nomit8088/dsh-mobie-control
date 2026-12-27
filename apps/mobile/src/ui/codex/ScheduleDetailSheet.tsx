@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { ActivityIndicator, Keyboard, Pressable, Text, TextInput, View } from "react-native";
+import { Keyboard, Pressable, Text, TextInput, View } from "react-native";
+import { BusyIndicator } from "./Motion.tsx";
 import type { ScheduleCatalogEntry, ScheduleHistoryValue, ScheduleTimingChange } from "@dsh-mobile/protocol";
 
 import { ActionButton, Badge, Card, text } from "./Primitives.tsx";
@@ -476,7 +477,7 @@ function ScheduleDetailContent({
             ) : null}
             {historyLoading && history === null ? (
               <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm, paddingVertical: metrics.space.md }}>
-                <ActivityIndicator size="small" color={colors.textSecondary} />
+                <BusyIndicator size="small" color={colors.textSecondary} />
                 <Text style={muted}>正在读取投递历史…</Text>
               </View>
             ) : history && history.records.length === 0 ? (

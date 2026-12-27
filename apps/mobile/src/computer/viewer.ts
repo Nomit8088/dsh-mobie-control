@@ -27,6 +27,7 @@ export interface BotComputerViewerOptions {
   readonly width: number;
   readonly height: number;
   readonly initialControlMode: BotComputerStateMode;
+  readonly initialInputLocked?: boolean;
   readonly initialInputMode?: BotComputerInputMode;
 }
 
@@ -47,9 +48,9 @@ export function buildBotComputerViewerHtml(options: BotComputerViewerOptions): s
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent;user-select:none;-webkit-user-select:none}
 html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#000;touch-action:none;font-family:-apple-system,BlinkMacSystemFont,sans-serif}
 #stage{position:relative;width:100%;height:100%;overflow:hidden;display:flex;align-items:center;justify-content:center;background:#000;touch-action:none}
-#viewport{position:relative;transform-origin:center center;will-change:transform;display:flex;align-items:center;justify-content:center}
+#viewport{position:relative;transform-origin:center center;will-change:transform;flex:none}
 #screen{display:block;background:#09090b;box-shadow:0 0 0 1px rgba(255,255,255,0.08)}
-#cursor{position:absolute;width:18px;height:18px;margin-left:-9px;margin-top:-9px;border-radius:50%;border:2px solid #fbbf24;background:rgba(251,191,36,0.22);box-shadow:0 0 0 1px rgba(0,0,0,0.8);pointer-events:none;display:none;z-index:10;will-change:transform}
+#cursor{position:absolute;left:0;top:0;width:18px;height:18px;margin-left:-9px;margin-top:-9px;border-radius:50%;border:2px solid #fbbf24;background:rgba(251,191,36,0.22);box-shadow:0 0 0 1px rgba(0,0,0,0.8);pointer-events:none;display:none;z-index:10;will-change:transform}
 #cursor::after{content:"";position:absolute;left:50%;top:50%;width:4px;height:4px;margin-left:-2px;margin-top:-2px;border-radius:50%;background:#fff}
 #hint{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);color:#a1a1aa;font-size:13px;letter-spacing:0.2px;pointer-events:none;text-align:center;padding:8px 14px;border-radius:10px;background:rgba(16,16,19,0.78);border:1px solid rgba(255,255,255,0.08)}
 #hint.hidden{display:none}
@@ -58,11 +59,11 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
 <body>
 <div id="stage">
   <div id="viewport">
-    <canvas id="screen" width="${safeW}" height="${safeH}"></canvas>
-    <div id="cursor"></div>
+    <canvas id="screen" role="img" aria-label="Mac 副屏，仅查看" width="${safeW}" height="${safeH}"></canvas>
+    <div id="cursor" aria-hidden="true"></div>
   </div>
 </div>
-<div id="hint">正在等待 Mac 副屏首帧…</div>
+<div id="hint" role="status">正在等待 Mac 副屏首帧…</div>
 <script>
 (function(){
   var FRAME_TYPE = ${BOT_COMPUTER_VIDEO_FRAME_TYPE};
@@ -79,6 +80,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
   var displayW = ${safeW};
   var displayH = ${safeH};
   var controlMode = ${initMode};
+  var inputLocked = ${options.initialInputLocked === true};
   var inputMode = ${initInput};
   var zoom = 1;
   var panX = 0;
@@ -124,13 +126,13 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
   }
 
   function isTakeover() {
-    return controlMode === "human_takeover";
+    return !inputLocked && controlMode === "human_takeover";
   }
 
   function clampCoord(x, y) {
     return {
-      x: Math.max(0, Math.min(displayW, Math.round(x))),
-      y: Math.max(0, Math.min(displayH, Math.round(y))),
+      x: Math.max(0, Math.min(displayW - 1, Math.round(x))),
+      y: Math.max(0, Math.min(displayH - 1, Math.round(y))),
     };
   }
 
@@ -143,7 +145,6 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
     canvas.style.width = cssW + "px";
     canvas.style.height = cssH + "px";
     applyTransform();
-    updateCursorOverlay();
   }
 
   function clampPan() {
@@ -166,10 +167,14 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
   function applyTransform() {
     clampPan();
     viewport.style.transform = "translate3d(" + panX.toFixed(1) + "px," + panY.toFixed(1) + "px,0) scale(" + zoom.toFixed(3) + ")";
+    updateCursorOverlay();
   }
 
   function updateCursorOverlay() {
-    if (!isTakeover()) {
+    var enabled = isTakeover() && hasRenderedFirstFrame && !requestedSource && !awaitingPage;
+    canvas.ariaLabel = (source === "browser" ? "专属 Chrome" : "Mac 副屏") +
+      (!enabled ? "，仅查看" : inputMode === "direct" ? "，直点模式" : "，触控板模式");
+    if (!enabled) {
       cursorEl.style.display = "none";
       return;
     }
@@ -178,14 +183,15 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
     var px = (cursorX / displayW) * cw;
     var py = (cursorY / displayH) * ch;
     cursorEl.style.display = "block";
-    cursorEl.style.transform = "translate3d(" + px.toFixed(1) + "px," + py.toFixed(1) + "px,0)";
+    cursorEl.style.transform = "translate3d(" + px.toFixed(1) + "px," + py.toFixed(1) + "px,0) scale(" + (1 / zoom) + ")";
   }
 
-  function screenToDisplay(clientX, clientY) {
+  function screenToDisplay(clientX, clientY, dragging) {
     var rect = canvas.getBoundingClientRect();
-    if (!rect.width || !rect.height) return clampCoord(cursorX, cursorY);
+    if (!rect.width || !rect.height) return null;
     var rx = (clientX - rect.left) / rect.width;
     var ry = (clientY - rect.top) / rect.height;
+    if (!dragging && (rx < 0 || ry < 0 || rx >= 1 || ry >= 1)) return null;
     return clampCoord(rx * displayW, ry * displayH);
   }
 
@@ -195,17 +201,23 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
     pendingFrame = null;
     decoding = true;
 
-    function commitSize() {
-      if (next.generation !== frameGeneration) return false;
-      if (next.width > 0 && next.height > 0 && (canvas.width !== next.width || canvas.height !== next.height)) {
+    function paint(image) {
+      if (!ctx || next.generation !== frameGeneration) return;
+      if (canvas.width !== next.width || canvas.height !== next.height || displayW !== next.width || displayH !== next.height) {
         canvas.width = next.width;
         canvas.height = next.height;
         displayW = next.width;
         displayH = next.height;
+        cursorX = Math.floor(displayW / 2);
+        cursorY = Math.floor(displayH / 2);
+        cancelGesture();
         fitCanvas();
       }
+      // A decoded packet is not proof that this surface received a frame.
+      ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
       if (!hasRenderedFirstFrame) {
         hasRenderedFirstFrame = true;
+        updateCursorOverlay();
         postToRn({ t: "viewer/painted", source: source });
         hintEl.classList.add("hidden");
       }
@@ -225,7 +237,6 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
         framesInWindow = 0;
         statsWindowStart = now;
       }
-      return true;
     }
 
     function done() {
@@ -235,19 +246,15 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
 
     if (typeof createImageBitmap === "function") {
       createImageBitmap(next.blob).then(function(bitmap) {
-        if (commitSize() && ctx) ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-        if (typeof bitmap.close === "function") bitmap.close();
-        done();
-      }).catch(function() {
-        done();
-      });
+        try { paint(bitmap); }
+        finally { if (typeof bitmap.close === "function") bitmap.close(); }
+      }).then(done, done);
     } else {
       var url = URL.createObjectURL(next.blob);
       var img = new Image();
       img.onload = function() {
-        if (commitSize() && ctx) ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        URL.revokeObjectURL(url);
-        done();
+        try { paint(img); }
+        finally { URL.revokeObjectURL(url); done(); }
       };
       img.onerror = function() {
         URL.revokeObjectURL(url);
@@ -315,6 +322,14 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
     }
   }
 
+  function cancelGesture() {
+    clearLongPress();
+    gesture.mode = "none";
+    gesture.dragging = false;
+    lastTapCoord = null;
+    lastTapAt = 0;
+  }
+
   function touchDist(t0, t1) {
     var dx = t1.clientX - t0.clientX;
     var dy = t1.clientY - t0.clientY;
@@ -329,6 +344,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
   stage.addEventListener("touchstart", function(ev) {
     ev.preventDefault();
     clearLongPress();
+    if (requestedSource || awaitingPage || !hasRenderedFirstFrame) return;
     var touches = ev.touches;
     if (touches.length === 1) {
       var t = touches[0];
@@ -345,6 +361,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
 
       if (isTakeover() && inputMode === "direct") {
         var pt = screenToDisplay(t.clientX, t.clientY);
+        if (!pt) { cancelGesture(); return; }
         cursorX = pt.x;
         cursorY = pt.y;
         gesture.dragOriginX = pt.x;
@@ -368,6 +385,8 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
       gesture.twoStartDist = Math.max(10, touchDist(t0, t1));
       gesture.twoLastDist = gesture.twoStartDist;
       gesture.twoStartZoom = zoom;
+      gesture.startPanX = panX;
+      gesture.startPanY = panY;
       gesture.twoStartMidX = (t0.clientX + t1.clientX) / 2;
       gesture.twoStartMidY = (t0.clientY + t1.clientY) / 2;
       gesture.twoLastMidX = gesture.twoStartMidX;
@@ -417,7 +436,8 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
           sendMouse({ t: "mouse", action: "move", x: cursorX, y: cursorY });
         }
       } else {
-        var pt = screenToDisplay(t.clientX, t.clientY);
+        var pt = screenToDisplay(t.clientX, t.clientY, true);
+        if (!pt) { cancelGesture(); return; }
         cursorX = pt.x;
         cursorY = pt.y;
         updateCursorOverlay();
@@ -450,8 +470,10 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
 
       if (gesture.twoIntent === "pinch" || !isTakeover()) {
         zoom = Math.max(1, Math.min(4, gesture.twoStartZoom * distRatio));
-        panX += (midX - gesture.twoLastMidX);
-        panY += (midY - gesture.twoLastMidY);
+        var cx = stage.clientWidth / 2, cy = stage.clientHeight / 2;
+        var factor = zoom / gesture.twoStartZoom;
+        panX = midX - cx - (gesture.twoStartMidX - cx - gesture.startPanX) * factor;
+        panY = midY - cy - (gesture.twoStartMidY - cy - gesture.startPanY) * factor;
         applyTransform();
       } else if (gesture.twoIntent === "scroll" && isTakeover()) {
         var sdx = midX - gesture.twoLastMidX;
@@ -481,10 +503,12 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
     var now = Date.now();
 
     if (gesture.mode === "two" && ev.touches.length === 0) {
+      if (zoom !== gesture.twoStartZoom) postToRn({ t: "viewer/zoom", zoom: zoom });
       var twoElapsed = now - gesture.twoStartAt;
       if (!gesture.twoMoved && twoElapsed < 280 && isTakeover()) {
         if (inputMode === "direct") {
           var rightPt = screenToDisplay(gesture.twoStartMidX, gesture.twoStartMidY);
+          if (!rightPt) { cancelGesture(); return; }
           cursorX = rightPt.x;
           cursorY = rightPt.y;
           updateCursorOverlay();
@@ -505,6 +529,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
             panX = 0;
             panY = 0;
             applyTransform();
+            postToRn({ t: "viewer/zoom", zoom: zoom });
             lastTapAt = 0;
           } else {
             lastTapAt = now;
@@ -542,11 +567,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
     }
   }, { passive: false });
 
-  stage.addEventListener("touchcancel", function() {
-    clearLongPress();
-    gesture.mode = "none";
-    gesture.dragging = false;
-  });
+  stage.addEventListener("touchcancel", cancelGesture);
 
   // Drop queued frames and asynchronous decodes from the prior surface, even at equal resolutions.
   function resetSurface() {
@@ -557,11 +578,9 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
     if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
     hintEl.textContent = source === "browser" ? "正在等待 Chrome 页面…" : "正在等待 Mac 副屏首帧…";
     hintEl.classList.remove("hidden");
-    clearLongPress();
-    gesture.mode = "none";
-    gesture.dragging = false;
-    lastTapCoord = null;
-    lastTapAt = 0;
+    cancelGesture();
+    cursorX = Math.floor(displayW / 2);
+    cursorY = Math.floor(displayH / 2);
     zoom = 1;
     panX = panY = 0;
     fitCanvas();
@@ -574,6 +593,8 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
       if (!browserReady || requestedSource || cmd.source === source ||
           (cmd.source !== "desktop" && cmd.source !== "browser")) return;
       requestedSource = cmd.source;
+      cancelGesture();
+      updateCursorOverlay();
       sendWs({ t: "source", source: requestedSource });
       // No acknowledgement means the input destination is ambiguous. Force a fresh session.
       sourceTimer = setTimeout(function() { ws.close(4010, "source timeout"); }, 30000);
@@ -583,23 +604,35 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
         postToRn({ t: "viewer/browserError", error: "请先接管浏览器" });
         return;
       }
-      if (cmd.input.action !== "status" && cmd.input.action !== "settings") awaitingPage = true;
+      if (cmd.input.action !== "status" && cmd.input.action !== "settings") {
+        awaitingPage = true;
+        cancelGesture();
+        updateCursorOverlay();
+      }
       sendWs({ t: "browser", input: cmd.input });
+    } else if (cmd.t === "setInputLocked" && typeof cmd.locked === "boolean") {
+      if (inputLocked !== cmd.locked) cancelGesture();
+      inputLocked = cmd.locked;
+      updateCursorOverlay();
     } else if (cmd.t === "setControlMode" && typeof cmd.mode === "string") {
       var wasTakeover = isTakeover();
+      if (controlMode !== cmd.mode) cancelGesture();
       controlMode = cmd.mode;
       updateCursorOverlay();
       if (isTakeover() !== wasTakeover) {
         sendWs({ t: "mode", fps: isTakeover() ? 10 : 4 });
       }
     } else if (cmd.t === "setInputMode" && (cmd.inputMode === "trackpad" || cmd.inputMode === "direct")) {
+      if (inputMode !== cmd.inputMode) cancelGesture();
       inputMode = cmd.inputMode;
       updateCursorOverlay();
     } else if (cmd.t === "resetView") {
+      cancelGesture();
       zoom = 1;
       panX = 0;
       panY = 0;
       applyTransform();
+      postToRn({ t: "viewer/zoom", zoom: 1 });
     } else if (cmd.t === "setFps" && typeof cmd.fps === "number") {
       sendWs({ t: "mode", fps: Math.max(1, Math.min(30, Math.round(cmd.fps))) });
     } else if (cmd.t === "sendKey" && isTakeover()) {
@@ -664,6 +697,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
           requestedSource = null;
           awaitingPage = false;
           if (source === "browser") resetSurface();
+          else updateCursorOverlay();
           postToRn({ t: "viewer/browserError", error: msg.error.slice(0, 512) || "Chrome 操作失败" });
         } else if (source === "browser" && !requestedSource && msg.status && ev.data.length <= 1048576) {
           if (awaitingPage) resetSurface();
@@ -672,6 +706,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
         }
       } else if (msg.t === "state") {
         if (typeof msg.mode === "string") {
+          if (controlMode !== msg.mode) cancelGesture();
           controlMode = msg.mode;
           updateCursorOverlay();
         }

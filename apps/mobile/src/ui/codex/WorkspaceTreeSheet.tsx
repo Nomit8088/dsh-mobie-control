@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ActivityIndicator, Pressable, ScrollView, Text, View } from "react-native";
-import type { WorkspaceTreeEntry } from "@dsh-mobile/protocol";
+import { Pressable, ScrollView, Text, View } from "react-native";
+import { WORKSPACE_REVIEW_LIMITS, type WorkspaceTreeEntry } from "@dsh-mobile/protocol";
 import type { PlatformBusinessStore } from "../../store/platform-business.ts";
-import { FileTypeBadge } from "./FileTypeBadge.tsx";
-import { ChevronRightIcon } from "./icons.tsx";
+import { FileTypeBadge, FolderBadge } from "./FileTypeBadge.tsx";
+import { classifyAttachmentIcon } from "./file-icon-kind.ts";
+import { ArrowUpIcon, ChevronRightIcon, EyeIcon, FolderIcon, LockIcon, RefreshIcon } from "./icons.tsx";
+import { BusyIndicator } from "./Motion.tsx";
 import { ActionButton, Card, Hint, text } from "./Primitives.tsx";
 import { formatByteSize } from "./session-progress.ts";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
@@ -39,7 +41,9 @@ export function WorkspaceTreeSheet({
       const append = cursor !== undefined;
       if (append) setLoadingMore(true);
       else {
+        setDirPath(targetPath);
         setLoading(true);
+        setLoadingMore(false);
         setEntries([]);
         setHasMore(false);
         setNextCursor(undefined);
@@ -87,8 +91,9 @@ export function WorkspaceTreeSheet({
             accessibilityRole="button"
             disabled={loading || dirPath === ""}
             onPress={() => loadDirectory("")}
-            style={{ paddingVertical: 6, paddingHorizontal: 8, borderRadius: 8, backgroundColor: dirPath === "" ? colors.bgPill : "transparent" }}
+            style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 44, paddingHorizontal: 8, borderRadius: 8, backgroundColor: dirPath === "" ? colors.bgPill : "transparent" }}
           >
+            <FolderIcon size={16} />
             <Text style={text(fonts.tiny, { color: colors.text, weight: dirPath === "" ? "600" : "400" })}>工作区</Text>
           </Pressable>
           {segments.map((seg, idx) => {
@@ -96,12 +101,12 @@ export function WorkspaceTreeSheet({
             const isCurrent = idx === segments.length - 1;
             return (
               <View key={segPath} style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-                <Text style={text(fonts.tiny, { color: colors.textTertiary })}>/</Text>
+                <ChevronRightIcon size={12} />
                 <Pressable
                   accessibilityRole="button"
                   disabled={loading || isCurrent}
                   onPress={() => loadDirectory(segPath)}
-                  style={{ paddingVertical: 6, paddingHorizontal: 8, borderRadius: 8, backgroundColor: isCurrent ? colors.bgPill : "transparent" }}
+                  style={{ minHeight: 44, justifyContent: "center", paddingHorizontal: 8, borderRadius: 8, backgroundColor: isCurrent ? colors.bgPill : "transparent" }}
                 >
                   <Text style={text(fonts.tiny, { color: colors.text, weight: isCurrent ? "600" : "400" })}>{seg}</Text>
                 </Pressable>
@@ -109,21 +114,20 @@ export function WorkspaceTreeSheet({
             );
           })}
         </ScrollView>
-        <ActionButton
-          label="刷新"
-          size="sm"
-          disabled={loading || loadingMore}
-          onPress={() => loadDirectory(dirPath)}
-        />
+        <Pressable accessibilityRole="button" accessibilityLabel={error ? "重试读取目录" : "刷新目录"}
+          accessibilityState={{ disabled: loading || loadingMore }} disabled={loading || loadingMore}
+          style={({ pressed }) => ({ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center",
+            backgroundColor: pressed ? colors.bgRow : "transparent", opacity: loading || loadingMore ? 0.45 : 1 })}
+          onPress={() => loadDirectory(dirPath)}><RefreshIcon size={19} color={colors.text} /></Pressable>
       </View>
 
       {truncated && <Hint>该目录条目较多，仅展示前部分内容（已过滤 .git 与符号链接）</Hint>}
-      {error && <Text style={text(fonts.tiny, { color: colors.warn })}>{error}</Text>}
+      {error && <Text accessibilityLiveRegion="polite" style={text(fonts.tiny, { color: colors.warn })}>{error}</Text>}
 
       {loading ? (
         <View style={{ paddingVertical: metrics.space.xl, alignItems: "center", gap: metrics.space.sm }}>
-          <ActivityIndicator size="small" color={colors.text} />
-          <Hint>正在读取目录…</Hint>
+          <BusyIndicator size="small" color={colors.text} />
+          <Hint accessibilityLiveRegion="polite">正在读取目录…</Hint>
         </View>
       ) : (
         <Card style={{ padding: 0, overflow: "hidden", gap: 0 }}>
@@ -142,10 +146,11 @@ export function WorkspaceTreeSheet({
                 backgroundColor: pressed ? colors.bgRow : "transparent",
               })}
             >
-              <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>..（返回上一级）</Text>
+              <ArrowUpIcon size={16} color={colors.textSecondary} />
+              <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>返回上一级</Text>
             </Pressable>
           )}
-          {entries.length === 0 ? (
+          {entries.length === 0 ? !error && (
             <View style={{ padding: metrics.space.lg }}>
               <Hint>此目录为空</Hint>
             </View>
@@ -153,11 +158,18 @@ export function WorkspaceTreeSheet({
             entries.map((entry, idx) => {
               const isDir = entry.kind === "dir";
               const unreadable = !isDir && entry.readable === false;
+              const summary = isDir ? "文件夹" : [
+                classifyAttachmentIcon({ name: entry.name }).label,
+                entry.bytes !== undefined ? formatByteSize(entry.bytes) : undefined,
+                unreadable ? `超过只读预览上限（${formatByteSize(WORKSPACE_REVIEW_LIMITS.fileMaxBytes)}）` : "仅预览 UTF-8 文本",
+              ].filter(Boolean).join(" · ");
               return (
                 <Pressable
                   key={entry.path}
                   accessibilityRole="button"
-                  disabled={busy}
+                  accessibilityLabel={`${entry.name}，${summary}`}
+                  accessibilityState={{ disabled: busy || unreadable }}
+                  disabled={busy || unreadable}
                   onPress={() => {
                     if (isDir) loadDirectory(entry.path);
                     else onOpenFile(entry);
@@ -174,38 +186,16 @@ export function WorkspaceTreeSheet({
                     opacity: unreadable ? 0.68 : 1,
                   })}
                 >
-                  {isDir ? (
-                    <View
-                      style={{
-                        width: 28,
-                        height: 28,
-                        borderRadius: 6,
-                        backgroundColor: colors.bgPill,
-                        alignItems: "center",
-                        justifyContent: "center",
-                      }}
-                    >
-                      <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>DIR</Text>
-                    </View>
-                  ) : (
-                    <FileTypeBadge name={entry.name} size={28} />
-                  )}
+                  {isDir ? <FolderBadge /> : <FileTypeBadge name={entry.name} size={42} />}
                   <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                    <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: isDir ? "600" : "400" })}>
-                      {isDir ? `${entry.name}/` : entry.name}
+                    <Text numberOfLines={1} ellipsizeMode="middle" style={text(fonts.small, { color: colors.text, weight: "600" })}>
+                      {entry.name}
                     </Text>
-                    {!isDir && (
-                      <Text style={text(fonts.micro, { color: unreadable ? colors.warn : colors.textSecondary })}>
-                        {[
-                          entry.bytes !== undefined ? formatByteSize(entry.bytes) : undefined,
-                          unreadable ? "超过只读预览上限（256 KiB）" : undefined,
-                        ]
-                          .filter(Boolean)
-                          .join(" · ")}
-                      </Text>
-                    )}
+                    <Text style={text(fonts.micro, { color: unreadable ? colors.warn : colors.textSecondary })}>
+                      {summary}
+                    </Text>
                   </View>
-                  {isDir && <ChevronRightIcon color={colors.textSecondary} />}
+                  {isDir ? <ChevronRightIcon size={15} /> : unreadable ? <LockIcon size={17} /> : <EyeIcon size={17} />}
                 </Pressable>
               );
             })
@@ -215,7 +205,7 @@ export function WorkspaceTreeSheet({
 
       {hasMore && nextCursor && (
         <ActionButton
-          label={loadingMore ? "加载更多…" : "加载更多条目"}
+          label={loadingMore ? "加载更多…" : error ? "重试加载更多" : "加载更多条目"}
           size="sm"
           variant="secondary"
           disabled={loadingMore || loading}

@@ -1,4 +1,5 @@
-import { ActivityIndicator, Text, View } from "react-native";
+import { Text, View } from "react-native";
+import { BusyIndicator } from "./Motion.tsx";
 import type { BotPersonaPreset } from "@dsh-mobile/protocol";
 import { PERSONA_ONBOARDING_OPTIONS } from "./personal-settings-view.ts";
 import { Pill, text } from "./Primitives.tsx";
@@ -28,7 +29,7 @@ export function PersonaOnboardingRow({
             accessibilityLabel={`回复风格：${option.label}`}
             onPress={saving === null ? () => onSelect(option.value) : undefined}
           >
-            {saving === option.value ? <ActivityIndicator size="small" color={colors.textSecondary} /> : null}
+            {saving === option.value ? <BusyIndicator size="small" color={colors.textSecondary} /> : null}
             <Text style={text(fonts.tiny, { color: colors.text, weight: "500" })}>{option.label}</Text>
           </Pill>
         ))}

@@ -38,11 +38,11 @@ const hooks = registerHooks({
       const sources = {
         react: `export const useState = value => globalThis.__dc.useState(value); export const useRef = value => globalThis.__dc.useRef(value); export const useEffect = (fn,deps) => globalThis.__dc.useEffect(fn,deps); export const useCallback = (fn,deps) => globalThis.__dc.useCallback(fn,deps); export const Children = { toArray: value => Array.isArray(value) ? value.flat() : value == null || value === false ? [] : [value] };`,
         'react/jsx-runtime': `export const Fragment=Symbol.for('dc.fragment');export const jsx=(type,props,key)=>({type,props:props??{},key});export const jsxs=jsx;`,
-        'react-native': `export const View='View',Text='Text',Pressable='Pressable',ScrollView='ScrollView',TextInput='TextInput',FlatList='FlatList';export const StyleSheet={hairlineWidth:0.5,create:s=>s,flatten:s=>Array.isArray(s)?Object.assign({},...s.filter(Boolean)):s};export const StatusBar={currentHeight:24};export const AppState={addEventListener:(_,fn)=>globalThis.__dc.listen('app',fn)};export const BackHandler={addEventListener:(_,fn)=>globalThis.__dc.listen('back',fn)};`,
+        'react-native': `export const Alert={alert:(title,message,buttons)=>globalThis.__dc.alert={title,message,buttons}};export const View='View',Text='Text',Pressable='Pressable',ScrollView='ScrollView',TextInput='TextInput',FlatList='FlatList';export const StyleSheet={hairlineWidth:0.5,create:s=>s,flatten:s=>Array.isArray(s)?Object.assign({},...s.filter(Boolean)):s};export const StatusBar={currentHeight:24};export const AppState={addEventListener:(_,fn)=>globalThis.__dc.listen('app',fn)};export const BackHandler={addEventListener:(_,fn)=>globalThis.__dc.listen('back',fn)};`,
         store: `export const useAppStore=selector=>selector(globalThis.__dc.store);`,
         logic: `export const describeError=value=>value?.message??String(value);`,
         tokens: `export const metrics=globalThis.__deviceControlPalette.metrics;export const useCodexColors=()=>globalThis.__deviceControlPalette.colors;export const useCodexFonts=()=>globalThis.__deviceControlPalette.metrics.font;export const useCodexFontScale=()=>1;`,
-        icons: `export const ChevronLeftIcon='ChevronLeftIcon',ChevronRightIcon='ChevronRightIcon',CloseIcon='CloseIcon';`,
+        icons: `export const ShieldIcon='ShieldIcon',ChevronLeftIcon='ChevronLeftIcon',ChevronRightIcon='ChevronRightIcon',CloseIcon='CloseIcon';`,
         theme: `export const useTheme=()=>({reduceMotion:false});`,
         motion: `export const ScalePressable='Pressable';`,
         controls: `export const CodexSwitch=({accessibilityLabel,...props})=>({type:'Switch',props:{...props,accessibilityLabel}});`,
@@ -84,7 +84,8 @@ function fixture(patch={}) {
     ensureSystemPermission:async id=>{calls.push(['permission',id]);return false},
     openSystemPermissionSettings:async id=>{calls.push(['openSettings',id])},
     saveGrant:async input=>{calls.push(['save',clone(input)]);snapshot.grants=snapshot.grants.filter(row=>!(row.sourceId===input.sourceId&&row.resourceId===input.resourceId&&row.lifetime==='persistent'));snapshot.grants.push({...input,grantId:'saved',lifetime:'persistent'})},
-    revokeGrant:async id=>{calls.push(['revoke',id]);snapshot.grants=snapshot.grants.filter(row=>row.grantId!==id)},
+    revokeGrant:async id=>{calls.push(['revoke',id]);const grant=snapshot.grants.find(row=>row.grantId===id);
+      if(grant)snapshot.grants=snapshot.grants.filter(row=>row.sourceId!==grant.sourceId||row.resourceId!==grant.resourceId)},
     pickResource:async input=>{calls.push(['pick',input]);return null},
     selectRequestResource:async(id,selected)=>{calls.push(['selectRequest',id,selected]);return null},
     decideRequest:async input=>{calls.push(['decide',input]);snapshot.requests.find(row=>row.requestId===input.requestId).state=input.decision;return {state:input.decision}},
@@ -125,7 +126,7 @@ function fixture(patch={}) {
   async function back(){assert.equal([...events.back][0]?.(),true);await flush();}
   async function emit(){for(const fn of listeners.values())fn();await flush();}
   function dispose(){closed=true;for(const fiber of fibers.values())for(const hook of fiber.slots)hook?.cleanup?.();fibers.clear();if(globalThis.__dc===runtime)delete globalThis.__dc;}
-  return{api,snapshot,calls,toasts,flush,press,toggle,search,back,emit,find,nodes,visible,events,dispose};
+  return{api,snapshot,calls,toasts,flush,press,toggle,search,back,emit,find,nodes,visible,events,dispose,get alert(){return runtime.alert}};
 }
 async function inApps(f,source='本机助手'){await f.press('控制来源');await f.press(source);await f.press('应用权限');}
 
@@ -149,8 +150,52 @@ test('overview stays compact; real FlatList lazily loads, searches and opens a d
 test('persistent grants refill exactly, unrelated/task grants never widen the editor; revoke stays in detail footer',async()=>{
  const f=fixture({grants:[{grantId:'persistent',sourceId:'local',resourceId:'app:two',actions:['observe'],lifetime:'persistent'},{grantId:'temporary',sourceId:'local',resourceId:'app:two',actions:['observe','act'],lifetime:'task'},{grantId:'other',sourceId:'host:B',resourceId:'app:two',actions:['observe','act'],lifetime:'persistent'}]});
  try{await f.flush();await inApps(f);await f.press('QQ');assert.equal(f.find('操作界面','Switch').props.value,false);await f.toggle('操作界面',true);assert.equal(f.find('查看界面','Switch').props.value,true);await f.toggle('查看界面',false);assert.equal(f.find('操作界面','Switch').props.value,false);
- await f.press('撤销授权');assert.deepEqual(f.calls.filter(row=>row[0]==='revoke'),[['revoke','persistent']]);assert.equal(f.calls.filter(row=>row[0]==='save').length,0);
+ assert.match(f.visible(),/当前已授权.*本机助手 · 查看界面/);assert.match(f.visible(),/已选 0 项。确认撤销前/);
+ await f.press('撤销全部授权');assert.deepEqual(f.calls.filter(row=>row[0]==='revoke'),[]);
+ assert.match(f.alert.message,/本机助手.*QQ.*临时授权.*停止此来源的所有活动任务/);
+ assert.equal(f.alert.buttons[0].style,'cancel');f.alert.buttons[1].onPress();await f.flush();
+ assert.deepEqual(f.calls.filter(row=>row[0]==='revoke'),[['revoke','persistent']]);assert.equal(f.calls.filter(row=>row[0]==='save').length,0);
+ assert.deepEqual(f.snapshot.grants.map(g=>g.grantId),['other']);assert.equal(f.toasts.at(-1)[1],'success');
  }finally{f.dispose()}
+});
+
+test('revoke rechecks temporary grants before acting and after acknowledgement',async()=>{
+ const f=fixture({grants:[{grantId:'saved',sourceId:'local',resourceId:'app:two',actions:['observe'],lifetime:'persistent'}]});
+ try {
+  await f.flush();await inApps(f);await f.press('QQ');await f.press('撤销授权');
+  f.snapshot.grants.push({grantId:'new',sourceId:'local',resourceId:'app:two',actions:['act'],lifetime:'task'});
+  f.alert.buttons[1].onPress();await f.flush();assert.equal(f.calls.some(([kind])=>kind==='revoke'),false);
+  assert.match(f.toasts.at(-1)[0],/授权已变化/);
+  f.api.revokeGrant=async id=>{f.snapshot.grants=f.snapshot.grants.filter(row=>row.grantId!==id)};
+  await f.press('撤销授权');f.alert.buttons[1].onPress();await f.flush();
+  assert.deepEqual(f.toasts.at(-1),['仍有授权，请核对后重试','error']);
+ } finally {f.dispose()}
+});
+
+test('draft, cancellation and failed revoke leave the saved scope visible and a stale confirmation cannot revoke a new grant',async()=>{
+ const f=fixture({grants:[{grantId:'old',sourceId:'local',resourceId:'app:two',actions:['observe'],lifetime:'persistent'}]});
+ try {
+  await f.flush();await inApps(f);await f.press('QQ');assert.equal(f.find('保存授权','Pressable').props.disabled,true);
+  await f.toggle('操作界面',true);assert.match(f.visible(),/尚未保存 · 已选 2 项/);await f.back();await f.press('QQ');
+  assert.equal(f.find('操作界面','Switch').props.value,false);await f.toggle('查看界面',false);
+  await f.press('撤销全部授权');f.alert.buttons[0].onPress?.();await f.flush();assert.equal(f.calls.some(([op])=>op==='revoke'||op==='save'),false);
+  await f.press('撤销全部授权');f.snapshot.grants[0].grantId='replacement';f.alert.buttons[1].onPress();await f.flush();
+  assert.equal(f.calls.some(([op])=>op==='revoke'),false);assert.match(f.toasts.at(-1)[0],/授权已变化/);
+  f.api.revokeGrant=async()=>{throw Error('撤销失败')};await f.press('撤销全部授权');f.alert.buttons[1].onPress();await f.flush();
+  assert.match(f.visible(),/当前已授权.*本机助手 · 查看界面/);assert.deepEqual(f.toasts.at(-1),['撤销失败','error']);
+  await f.press('撤销全部授权');await f.back();f.alert.buttons[1].onPress();await f.flush();assert.equal(f.toasts.length,2);
+ } finally { f.dispose() }
+});
+
+test('saved grants remain distinct from Android access, global pause and disabled source', async()=>{
+ const f=fixture({grants:[{grantId:'stored',sourceId:'local',resourceId:'media',actions:['read'],lifetime:'persistent'}]});
+ try {
+  await f.flush();await f.press('控制来源');await f.press('本机助手');await f.press('相册权限');await f.press('相册元数据');
+  assert.match(f.visible(),/已保存长期授权.*读取 · 缺少系统权限/);assert.doesNotMatch(f.visible(),/当前已授权/);
+  f.snapshot.settings.paused=true;await f.emit();assert.match(f.visible(),/读取 · 全部模型访问已暂停/);
+  f.snapshot.settings.paused=false;f.snapshot.sources[0].enabled=false;await f.emit();assert.match(f.visible(),/读取 · 来源已停用/);
+  assert.equal(f.find('读取','Pressable').props.disabled,true);assert.equal(f.find('撤销授权','Pressable').props.disabled,false);
+ } finally { f.dispose() }
 });
 
 test('media request only locks its own action; back, pause and stop remain usable and duplicates are suppressed',async()=>{

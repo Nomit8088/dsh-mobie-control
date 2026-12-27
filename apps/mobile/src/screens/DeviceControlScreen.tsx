@@ -1,5 +1,5 @@
 import { Children, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { AppState, BackHandler, Pressable, ScrollView, Text, View } from "react-native";
+import { Alert, AppState, BackHandler, Pressable, ScrollView, Text, View } from "react-native";
 import type { DeviceControlRequest, DeviceControlResource, DeviceControlSnapshot, DeviceGrantAction } from "../contracts/device-control.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { describeError } from "../store/logic.ts";
@@ -9,8 +9,8 @@ import { useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { useLayoutFrame } from "../ui/hooks/useLayoutFrame.ts";
 import { screenEdges, useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
-import { ControlBody, ControlList, ControlNote, ControlRow, ControlSearch, ControlSection, ControlToggle } from "./device-control-components.tsx";
-import { ACTION_LABELS, CAPABILITY_LABELS, CATEGORY_CAPABILITIES, CATEGORY_LABELS, actionSummary, activeRequest, approveRequest, categoryAuthorizationCount, categoryResources, changeGrantAction, grantDraft, pendingRequests, requestApprovalProblem, resourceAuthorization, selectionConfirmationKey, systemPermissionView, taskStateLabel, type ResourceCategory } from "./device-control-model.ts";
+import { ControlBody, ControlList, ControlNote, ControlRow, ControlSearch, ControlSection, ControlToggle, GrantSummary } from "./device-control-components.tsx";
+import { ACTION_LABELS, CAPABILITY_LABELS, CATEGORY_CAPABILITIES, CATEGORY_LABELS, actionSummary, activeRequest, approveRequest, categoryAuthorizationCount, categoryResources, changeGrantAction, grantAccessNotice, grantDraft, pendingRequests, requestApprovalProblem, resourceAuthorization, selectionConfirmationKey, systemPermissionView, taskStateLabel, type ResourceCategory } from "./device-control-model.ts";
 import { TopBar, TopBarBackButton, TopBarTitle } from "../ui/codex/TopBar.tsx";
 
 const REQUEST_STATES = { pending: "待授权", approved: "已批准", denied: "已拒绝", cancelled: "已取消", expired: "已到期", superseded: "已被新选择替代" };
@@ -168,7 +168,7 @@ export function DeviceControlScreen() {
       <ControlSection title="访问管理">
         <ControlRow title="控制来源" subtitle="按本机助手或配对电脑分别授权" value={snapshot.sources.length + " 个"} onPress={() => push({ kind: "sources" })} />
         <ControlRow title="当前任务" subtitle={snapshot.tasks.find((task) => task.controlsUi)?.summary ?? "当前没有任务控制手机界面"} value={snapshot.tasks.length + " 项"} onPress={() => push({ kind: "tasks" })} />
-        <ControlToggle label="暂停全部模型访问" detail="保留已保存的授权，暂停后续访问" value={snapshot.settings.paused} disabled={busy("settings:paused")} onChange={(paused) => void run("settings:paused", () => api.updateSettings({ paused }))} />
+        <ControlToggle label="暂停全部模型访问" detail="立即停止所有活动任务，保留长期授权" value={snapshot.settings.paused} disabled={busy("settings:paused")} onChange={(paused) => void run("settings:paused", () => api.updateSettings({ paused }))} />
       </ControlSection>
       <ControlSection>
         <ControlRow title="执行策略" value={snapshot.settings.confirmFinalSubmission ? "提交前确认" : "授权范围内自动执行"} onPress={() => push({ kind: "policy" })} />
@@ -184,7 +184,7 @@ export function DeviceControlScreen() {
   } else if (page.kind === "source") {
     const source = snapshot.sources.find((row) => row.sourceId === page.sourceId); title = source?.displayName ?? "来源已失效";
     content = source ? <PageScroll>
-      <ControlSection><ControlToggle label="允许此来源访问" detail="仍需逐项授予资源权限" value={source.enabled} disabled={busy("source:" + source.sourceId)} onChange={(enabled) => void run("source:" + source.sourceId, () => api.setSourceEnabled(source.sourceId, enabled))} /></ControlSection>
+      <ControlSection><ControlToggle label="允许此来源访问" detail="关闭会停止此来源的任务。开启后仍需逐项授权。" value={source.enabled} disabled={busy("source:" + source.sourceId)} onChange={(enabled) => void run("source:" + source.sourceId, () => api.setSourceEnabled(source.sourceId, enabled))} /></ControlSection>
       <ControlSection title="资源权限">{(Object.keys(CATEGORY_LABELS) as ResourceCategory[]).map((category) => <ControlRow key={category} title={CATEGORY_LABELS[category]} value={categoryAuthorizationCount(snapshot, source.sourceId, category) + " 项长期授权"} onPress={() => push({ kind: "resources", sourceId: source.sourceId, category, query: "", offset: 0 })} />)}</ControlSection>
       <ControlSection title="数据去向"><ControlNote>{source.dataDestination}</ControlNote></ControlSection>
       <ControlBody muted>授权仅限此来源；离线仍保留。</ControlBody>
@@ -217,17 +217,53 @@ export function DeviceControlScreen() {
     const source = snapshot.sources.find((row) => row.sourceId === page.sourceId);
     const resource = snapshot.resources.find((row) => row.resourceId === page.resource.resourceId) ?? page.resource;
     const mutation = "grant:" + page.sourceId + ":" + resource.resourceId;
-    const persistent = snapshot.grants.filter((grant) => grant.sourceId === page.sourceId && grant.resourceId === resource.resourceId && grant.lifetime === "persistent");
+    const matchesResource = (grant: DeviceControlSnapshot["grants"][number]) => grant.sourceId === page.sourceId && grant.resourceId === resource.resourceId;
+    const grants = snapshot.grants.filter(matchesResource);
+    const persistent = grants.filter(grant => grant.lifetime === "persistent");
+    const saved = new Set(persistent.flatMap(grant => grant.actions));
+    const temporary = new Set(grants.filter(grant => grant.lifetime === "task").flatMap(grant => grant.actions));
+    const modified = saved.size !== page.actions.length || page.actions.some(action => !saved.has(action));
+    const cleared = !!persistent.length && !page.actions.length;
     const category = resource.kind === "app" ? "apps" : resource.kind === "directory" || resource.kind === "file" ? "files" : resource.kind;
     title = resource.displayName;
     const writable = !!source?.enabled && !busy(mutation) && !error;
+    const access = source && grantAccessNotice(snapshot, source, category);
+    const summary = [source?.displayName, saved.size ? actionSummary([...saved]) : "未授予长期权限", access].filter(Boolean).join(" · ");
+    const grantTitle = saved.size ? access ? "已保存长期授权" : "当前已授权" : temporary.size ? "仅有任务授权" : "当前未授权";
+    const revoke = () => {
+      if (!source || !persistent.length || busy(mutation) || error) return;
+      Alert.alert("撤销此资源的全部授权？", `将撤销「${source.displayName}」对「${resource.displayName}」的长期和临时授权，并停止此来源的所有活动任务。已发送的数据无法收回。`, [
+        { text: "取消", style: "cancel" },
+        { text: "确认撤销", style: "destructive", onPress: () => {
+          if (!isCurrentPage(page.key)) return;
+          void run(mutation, async () => {
+            const fresh = await reload();
+            if (!fresh || !isCurrentPage(page.key)) return;
+            // The service revokes both lifetimes for the source/resource pair.
+            const latest = fresh.grants.filter(matchesResource);
+            if (latest.length !== grants.length || latest.some(grant => !grants.some(row => row.grantId === grant.grantId
+              && row.lifetime === grant.lifetime && row.actions.length === grant.actions.length
+              && row.actions.every(action => grant.actions.includes(action))))) {
+              throw new Error("授权已变化，请核对后再撤销");
+            }
+            await api.revokeGrant(persistent[0]!.grantId);
+            const result = await reload();
+            if (!result || !isCurrentPage(page.key)) return;
+            if (result.grants.some(matchesResource)) throw new Error("仍有授权，请核对后重试");
+            showToast(`已撤销「${source.displayName}」对「${resource.displayName}」的授权`, "success");
+            back();
+          });
+        } },
+      ]);
+    };
     content = !source ? <ControlNote>此来源已移除，当前编辑已失效。</ControlNote> : <PageScroll>
-      <ControlSection title="授权对象"><ControlRow title={source.displayName} subtitle={source.kind === "local" ? "本机助手" : "配对电脑"} value={source.enabled ? "已启用" : "已停用"} />
-        <ControlNote>{resource.displayName}{resource.identitySummary ? "\n" + resource.identitySummary : ""}{resource.userId ? "\n用户资料 " + resource.userId : ""}</ControlNote>
-      </ControlSection>
+      <GrantSummary title={error ? "授权待核实 · 上次记录" : grantTitle}
+        detail={[summary, temporary.size ? "任务授权 · " + actionSummary([...temporary]) : undefined, resource.displayName,
+          resource.identitySummary, resource.userId && "用户资料 " + resource.userId].filter(Boolean).join("\n")} />
       <ControlSection title="此来源的长期权限">
-        {resource.systemActions.map((action) => <ControlToggle key={action} label={ACTION_LABELS[action]} value={page.actions.includes(action)} disabled={!writable} detail={action === "delete" ? "独立授权，默认关闭" : action === "act" ? "操作界面同时需要查看权限" : undefined} onChange={(checked) => updatePage(page.key, (current) => current.kind === "resource" ? { ...current, actions: changeGrantAction(current.actions, action, checked) } : current)} />)}
+        {resource.systemActions.map((action) => <ControlToggle key={action} draft label={ACTION_LABELS[action]} value={page.actions.includes(action)} disabled={!writable} detail={action === "delete" ? "独立授权，默认关闭" : action === "act" ? "操作界面同时需要查看权限" : undefined} onChange={(checked) => updatePage(page.key, (current) => current.kind === "resource" ? { ...current, actions: changeGrantAction(current.actions, action, checked) } : current)} />)}
         {!resource.systemActions.length ? <ControlNote>当前系统未提供可授予的操作权限。</ControlNote> : null}
+        {snapshot.tasks.some(task => task.sourceId === source.sourceId) ? <ControlNote>保存或撤销会停止此来源的所有活动任务。</ControlNote> : null}
       </ControlSection>
       {!source.enabled ? <ControlBody muted>此来源已停用。返回来源页面启用后才能保存新授权。</ControlBody> : null}
       {permissionSection(CATEGORY_CAPABILITIES[category], source.sourceId)}
@@ -235,17 +271,15 @@ export function DeviceControlScreen() {
       <ControlBody muted>{resource.kind === "app" ? "应用界面与文件工具分别授权。允许文件管理器操作界面时，它仍可能修改文件。" : resource.kind === "file" || resource.kind === "directory" ? "仅限文件工具，保存后生效。" : "仅此来源可读取，其他来源不继承。"}</ControlBody>
     </PageScroll>;
     footer = source ? <Footer>
-      <ActionButton label={busy(mutation) ? "正在保存…" : "保存授权"} variant="primary" disabled={!writable || !page.actions.length || page.actions.some((action) => !resource.systemActions.includes(action))} onPress={() => void run(mutation, async () => {
+      <View accessibilityLiveRegion="polite"><ControlBody muted>{error ? "授权状态待核实，请刷新。" : cleared ? "已选 0 项。确认撤销前，原授权保持不变。"
+        : modified ? `尚未保存 · 已选 ${page.actions.length} 项。返回将放弃修改。` : "选择后点按保存，长期授权才会变更。"}</ControlBody></View>
+      {!cleared ? <ActionButton label={busy(mutation) ? "正在处理…" : "保存授权"} variant="primary" disabled={!writable || !modified || !page.actions.length || page.actions.some((action) => !resource.systemActions.includes(action))} onPress={() => void run(mutation, async () => {
         if (!snapshotRef.current?.sources.some((row) => row.sourceId === page.sourceId && row.enabled)) throw new Error("此来源已停用或移除");
         await api.saveGrant({ sourceId: page.sourceId, resourceId: resource.resourceId, actions: [...page.actions] });
         if (mounted.current) showToast("已保存 " + source.displayName + " 的资源授权", "success");
         if (isCurrentPage(page.key)) back();
-      })} />
-      {persistent.length ? <ActionButton label="撤销授权" variant="danger" disabled={busy(mutation)} onPress={() => void run(mutation, async () => {
-        for (const grant of persistent) await api.revokeGrant(grant.grantId);
-        if (mounted.current) showToast("已撤销 " + source.displayName + " 的资源授权", "success");
-        if (isCurrentPage(page.key)) back();
       })} /> : null}
+      {persistent.length ? <ActionButton label={cleared ? busy(mutation) ? "正在撤销…" : "撤销全部授权" : "撤销授权"} variant="danger" disabled={busy(mutation) || !!error} onPress={revoke} /> : null}
     </Footer> : null;
   } else if (page.kind === "capability") {
     const capability = snapshot.capabilities.find((row) => row.id === page.capabilityId); title = capability?.label ?? "手机能力";

@@ -154,7 +154,7 @@ function ConnectedPresetScreen({ store, context, scope, oauthEnabled, preset, is
 
   const loadPresetServer = useCallback(async (signal?: AbortSignal): Promise<BotMcpServer | null> => {
     const res = await callMcp({ action: "list" }, signal);
-    if (res.action !== "list") return null;
+    if (res.action !== "list") throw new Error("未收到 MCP 列表");
     return res.servers.find(item => normalizeMcpUrl(item.url) === presetNormalized) ?? null;
   }, [callMcp, presetNormalized]);
 
@@ -180,15 +180,14 @@ function ConnectedPresetScreen({ store, context, scope, oauthEnabled, preset, is
       if (res.state !== "pending") {
         setAttempt(null);
         setLocalNotice(attemptNotices[res.state]);
-        const refreshed = await loadPresetServer().catch(() => null);
-        if (stillCurrent()) setView({ state: "ready", server: refreshed });
+        setRefreshTick(t => t + 1);
       }
     } catch {
       // Keep polling until user cancels or expires.
     } finally {
       checkingRef.current = false;
     }
-  }, [callMcp, loadPresetServer, stillCurrent]);
+  }, [callMcp, stillCurrent]);
 
   useEffect(() => {
     if (!attempt || attempt.scope !== scope) return;
@@ -331,7 +330,7 @@ function ConnectedPresetScreen({ store, context, scope, oauthEnabled, preset, is
             ? "已连接 · 全部 Bot 共享"
             : server.state === "needs_auth"
               ? "待授权登录"
-              : "需重新授权";
+              : server.state === "error" ? "连接异常" : "需重新授权";
 
   const heroStatusTone: ConnectorBadgeTone = view.state === "error"
     ? "warn"
@@ -392,7 +391,7 @@ function ConnectedPresetScreen({ store, context, scope, oauthEnabled, preset, is
             subtitle={server.toolCount !== null ? `已同步 ${server.toolCount} 个可用工具` : "尚未同步工具"}
             value={
               <ConnectorStatusBadge
-                label={server.state === "ready" ? "已就绪" : server.state === "needs_auth" ? "待授权" : "需重连"}
+                label={server.state === "ready" ? "已就绪" : server.state === "needs_auth" ? "待授权" : server.state === "error" ? "连接异常" : "需重连"}
                 tone={server.state === "ready" ? "connected" : server.state === "needs_auth" ? "idle" : "warn"}
               />
             }

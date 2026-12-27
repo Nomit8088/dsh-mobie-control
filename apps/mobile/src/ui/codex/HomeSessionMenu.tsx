@@ -2,7 +2,7 @@ import type { ArchivedFilter } from "@dsh-mobile/protocol";
 import { useRef, useState, type ReactNode } from "react";
 import { Animated, Modal, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from "react-native";
 import type { ScreenInsets } from "../hooks/useScreenInsets.ts";
-import { ArchiveIcon, ArrowUpIcon, CheckIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ClockIcon, RefreshIcon, SwapVerticalIcon } from "./icons.tsx";
+import { ArchiveIcon, CheckIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ClockIcon, RefreshIcon, SortIcon } from "./icons.tsx";
 import { text } from "./Primitives.tsx";
 import { ARCHIVED_FILTER_OPTIONS, archivedFilterLabel, type ArchivedFilterOption } from "./session-organization.ts";
 import { useCodexColors, useCodexFonts } from "./tokens.ts";
@@ -55,16 +55,14 @@ export function HomeSessionMenu({ insets, disabled, byUpdate, onSort, filter, on
   const icon = { size: 18, color: colors.textSecondary };
   return <>
     <Pressable ref={trigger} accessibilityRole="button" accessibilityLabel="会话排序、筛选与更多操作" disabled={disabled}
+      accessibilityHint={[byUpdate ? "最近更新优先" : "默认排序", filter && archivedFilterLabel(filter), onSchedules && "可查看定时计划", "刷新会话"].filter(Boolean).join("，")}
       accessibilityState={{ expanded: !!anchor, disabled }} onPress={() => {
         trigger.current?.measureInWindow((x, y, w, h) => {
           setPage("root");
           setAnchor({ right: x + w, top: y, bottom: y + h });
         });
       }} style={({ pressed }) => [styles.trigger, { opacity: disabled || pressed ? 0.45 : 1 }]}>
-      <View style={{ gap: 3 }}>
-        {[12, 9, 6].map(length => <View key={length} style={{ width: length, height: 2, borderRadius: 1, backgroundColor: colors.text }} />)}
-      </View>
-      <ArrowUpIcon size={14} color={colors.text} style={{ marginLeft: -4, transform: [{ rotate: "180deg" }] }} />
+      <SortIcon size={21} color={byUpdate || (filter && filter !== "hide") ? colors.replyActionInk : colors.text} />
     </Pressable>
     {target && <Modal visible transparent animationType="none" statusBarTranslucent navigationBarTranslucent onRequestClose={close}>
       <Pressable accessibilityRole="button" accessibilityLabel="关闭会话菜单" onPress={close} style={StyleSheet.absoluteFill} />
@@ -72,7 +70,7 @@ export function HomeSessionMenu({ insets, disabled, byUpdate, onSort, filter, on
         style={[styles.menu, placement, { left, width: menuWidth, opacity, transform: [{ scale }], backgroundColor: colors.bgSheet, borderColor: colors.border }]}>
         <ScrollView key={page} accessibilityRole="menu" style={{ borderRadius: 16 }} contentContainerStyle={{ padding: 4 }}>
           {page === "root" ? <>
-            {row("排序方式", () => setPage("sort"), <SwapVerticalIcon {...icon} />, byUpdate ? "最近更新优先" : "默认排序")}
+            {row("排序方式", () => setPage("sort"), <SortIcon {...icon} />, byUpdate ? "最近更新优先" : "默认排序")}
             {filter && row("归档筛选", () => setPage("filter"), <ArchiveIcon {...icon} />, archivedFilterLabel(filter))}
             {divider}
             {expanded !== null && row(expanded ? "全部收起" : "全部展开", () => { close(); onToggleGroups(); },

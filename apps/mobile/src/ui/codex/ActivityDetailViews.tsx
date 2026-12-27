@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, AppState, Pressable, ScrollView, Text, View } from "react-native";
+import { AppState, Pressable, ScrollView, Text, View } from "react-native";
+import { BusyIndicator } from "./Motion.tsx";
 import type { SessionRecord, SessionSubagent } from "@dsh-mobile/protocol";
 
 import { fullAnswers } from "../../chat/answer-copy.ts";
@@ -166,7 +167,7 @@ export function JobOutputView({
       <Card style={{ backgroundColor: colors.bgSection, padding: metrics.space.md }}>
         {!canReadOutput ? <Text style={muted}>此电脑未开放任务输出</Text> : loading && !buffer ? (
           <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm, paddingVertical: metrics.space.lg }}>
-            <ActivityIndicator size="small" color={colors.textSecondary} />
+            <BusyIndicator size="small" color={colors.textSecondary} />
             <Text style={muted}>正在读取任务输出…</Text>
           </View>
         ) : buffer && buffer.segments.length > 0 ? (
@@ -306,7 +307,7 @@ export function SubagentHistoryView({
       {error ? <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.danger })}>{error}</Text> : null}
       {loading && records.length === 0 ? (
         <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm, paddingVertical: metrics.space.lg }}>
-          <ActivityIndicator size="small" color={colors.textSecondary} />
+          <BusyIndicator size="small" color={colors.textSecondary} />
           <Text style={muted}>正在读取子代理记录…</Text>
         </View>
       ) : rows.length === 0 ? (

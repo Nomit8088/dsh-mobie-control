@@ -42,7 +42,7 @@ const appSource = readFileSync(join(here, "..", "App.tsx"), "utf8");
 // Execute the real BootSplash function with a deterministic hook/effect clock.
 // This tests the lifecycle without introducing a React Native renderer dependency.
 function bootFixture({ loaded = true, scheme = "dark", initializing = false, connection = null } = {}) {
-  let theme = { settingsLoaded: loaded, resolvedScheme: scheme };
+  const theme = { settingsLoaded: loaded, resolvedScheme: scheme, motionReady: false, reduceMotion: true, motionPaused: true };
   const boot = appSource.slice(appSource.indexOf("function BootSplash("), appSource.indexOf("function BootStage("));
   const compiled = ts.transpileModule(boot, {
     compilerOptions: { jsx: ts.JsxEmit.React, jsxFactory: "element", target: ts.ScriptTarget.ES2022 },
@@ -58,10 +58,6 @@ function bootFixture({ loaded = true, scheme = "dark", initializing = false, con
   let clock = 0;
   let nextTimer = 0;
   let hidden = 0;
-  let removedListener = 0;
-  let motionListener;
-  let resolveMotion;
-  const motionQuery = new Promise((resolve) => { resolveMotion = resolve; });
   const react = {
     useRef(value) {
       const index = cursor++;
@@ -95,19 +91,11 @@ function bootFixture({ loaded = true, scheme = "dark", initializing = false, con
       return exit;
     },
   };
-  const AccessibilityInfo = {
-    isReduceMotionEnabled: () => motionQuery,
-    addEventListener(name, callback) {
-      assert.equal(name, "reduceMotionChanged");
-      motionListener = callback;
-      return { remove: () => { removedListener++; } };
-    },
-  };
   const BootSplash = new Function(
-    ...Object.keys(react), "Animated", "AccessibilityInfo", "element", "StyleSheet", "Easing", "SplashAnimation", "useTheme", "CODEX_COLORS", "hideNativeSplash", "setTimeout", "clearTimeout", "Text", "SPLASH_MIN_VISIBLE_MS", "SPLASH_CONNECTION_WAIT_MS", "SPLASH_EXIT_MS",
+    ...Object.keys(react), "Animated", "element", "StyleSheet", "Easing", "SplashAnimation", "useTheme", "CODEX_COLORS", "hideNativeSplash", "setTimeout", "clearTimeout", "Text", "SPLASH_MIN_VISIBLE_MS", "SPLASH_CONNECTION_WAIT_MS", "SPLASH_EXIT_MS",
     `${compiled}\nreturn BootSplash;`,
   )(
-    ...Object.values(react), Animated, AccessibilityInfo, element, { absoluteFill: {} }, { out: (value) => value, quad: {} }, "SplashAnimation", () => theme, { dark: { bg: "#000000" }, light: { bg: "#FFFFFF" } }, () => { hidden++; },
+    ...Object.values(react), Animated, element, { absoluteFill: {} }, { out: (value) => value, quad: {} }, "SplashAnimation", () => theme, { dark: { bg: "#000000" }, light: { bg: "#FFFFFF" } }, () => { hidden++; },
     (callback, delay) => { const id = ++nextTimer; timers.set(id, { callback, at: clock + delay }); return id; },
     (id) => timers.delete(id), "Text", SPLASH_MIN_VISIBLE_MS, SPLASH_CONNECTION_WAIT_MS, SPLASH_EXIT_MS,
   );
@@ -126,13 +114,16 @@ function bootFixture({ loaded = true, scheme = "dark", initializing = false, con
   };
   flush();
   return {
-    get output() { return output; }, get hidden() { return hidden; }, get removedListener() { return removedListener; }, timers, exits,
+    get output() { return output; }, get hidden() { return hidden; }, timers, exits,
     get mascot() { return output?.children.find(child => child?.type === "SplashAnimation"); },
     get status() { return output?.children.find(child => child?.type === "Text")?.children[0]; },
-    themeLoaded(scheme) { theme = { settingsLoaded: true, resolvedScheme: scheme }; dirty = true; flush(); },
+    themeLoaded(scheme) { Object.assign(theme, { settingsLoaded: true, resolvedScheme: scheme }); dirty = true; flush(); },
     layout() { output.props.onLayout(); flush(); },
-    async motion(enabled) { resolveMotion(enabled); await Promise.resolve(); flush(); },
-    motionChanged(enabled) { motionListener(enabled); flush(); },
+    motion(reduceMotion, foreground = true) {
+      Object.assign(theme, { motionReady: true, reduceMotion, motionPaused: reduceMotion || !foreground });
+      dirty = true;
+      flush();
+    },
     fail() { failed = true; dirty = true; flush(); },
     progress(label) { initializing = false; connection = label; dirty = true; flush(); },
     advance(ms) {
@@ -246,7 +237,6 @@ test("native splash hands off on layout and the quick path has a 650 ms minimum"
   assert.equal(boot.output.props.pointerEvents, "none");
   boot.finishFade();
   assert.equal(boot.output, null, "the finished overlay and its animation loops unmount");
-  assert.equal(boot.removedListener, 1);
   boot.unmount();
 });
 
@@ -274,7 +264,7 @@ test("saved appearance is ready before native handoff or visible playback starts
 test("platform phases update the same splash and release it as soon as admission settles", async () => {
   const boot = bootFixture({ initializing: true });
   boot.layout();
-  assert.equal(boot.mascot, undefined, "an unresolved motion setting must not draw a preliminary mascot");
+  assert.equal(boot.mascot.props.still, true, "the brand stays still until motion preferences resolve");
   await boot.motion(false);
   boot.advance(SPLASH_MIN_VISIBLE_MS);
   assert.equal(boot.status, "正在启动 Cetus…");
@@ -335,7 +325,7 @@ test("startup failure releases the native window even while appearance is pendin
   boot.unmount();
 });
 
-test("system reduced motion shows still art while waiting and skips the minimum playback", async () => {
+test("system or app reduced motion shows still art while waiting and skips the minimum playback", async () => {
   const boot = bootFixture({ connection: "正在连接托管网络" });
   await boot.motion(true);
   boot.layout();
@@ -344,12 +334,27 @@ test("system reduced motion shows still art while waiting and skips the minimum 
   assert.equal(boot.output, null);
   assert.equal(boot.exits.length, 0);
   boot.unmount();
-  const changed = bootFixture({ initializing: true });
-  changed.motionChanged(true);
-  await changed.motion(false);
-  changed.layout();
-  assert.equal(changed.mascot.props.still, true, "a stale initial query cannot override a live preference event");
-  changed.unmount();
+});
+
+test("pending preferences never block admission and background waits freeze the mascot", () => {
+  const pending = bootFixture();
+  pending.layout();
+  assert.equal(pending.mascot.props.still, true);
+  pending.advance(SPLASH_MIN_VISIBLE_MS);
+  assert.equal(pending.output, null);
+  assert.equal(pending.exits.length, 0);
+  pending.unmount();
+  const boot = bootFixture({ initializing: true });
+  boot.motion(false);
+  boot.layout();
+  assert.equal(boot.mascot.props.still, false);
+  boot.motion(false, false);
+  assert.equal(boot.mascot.props.still, true);
+  boot.motion(false, true);
+  assert.equal(boot.mascot.props.still, false);
+  boot.motion(true);
+  assert.equal(boot.mascot.props.still, true);
+  boot.unmount();
 });
 
 test("live reduced motion changes stop the exit and early unmount clears the clock", async () => {
@@ -357,7 +362,7 @@ test("live reduced motion changes stop the exit and early unmount clears the clo
   await boot.motion(false);
   boot.layout();
   boot.advance(SPLASH_MIN_VISIBLE_MS);
-  boot.motionChanged(true);
+  boot.motion(true);
   assert.equal(boot.output, null);
   assert.equal(boot.exits[0].stopped, true);
   boot.unmount();
@@ -365,7 +370,6 @@ test("live reduced motion changes stop the exit and early unmount clears the clo
   early.layout();
   early.unmount();
   assert.equal(early.timers.size, 0);
-  assert.equal(early.removedListener, 1);
 });
 
 test("dependency readiness keeps one overlay and render errors release the native window", () => {
@@ -559,7 +563,7 @@ test("every animation leg opts into the native driver", () => {
 test("the stage follows the app theme with a compact character on the short axis", () => {
   assert.match(source, /backgroundColor: scheme === "dark" \? "#000000" : "#FFFFFF"/);
   assert.match(source, /Math\.min\(width, height\) \* CHARACTER_SCALE/);
-  assert.match(source, /CHARACTER_SCALE = 0\.18/);
+  assert.match(source, /CHARACTER_SCALE = 0\.28/);
   assert.match(source, /resizeMode="stretch"/);
   assert.match(source, /useWindowDimensions\(\)/);
 });

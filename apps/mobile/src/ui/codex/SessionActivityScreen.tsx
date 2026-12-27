@@ -1,6 +1,7 @@
 import { MAX_SUBAGENT_TEXT, type SessionActivityHistoryValue, type SessionJob, type SessionSubagent } from "@dsh-mobile/protocol";
 import { useEffect, useRef, useState } from "react";
 import { AppState, Modal, ScrollView, Text, View } from "react-native";
+import { useTheme } from "../../theme/ThemeProvider.tsx";
 
 import { encodeQuotes, hasQuote, type ChatQuote } from "../../chat/quote-cards.ts";
 import { PlatformBusinessRpcError } from "../../protocol/platform-client.ts";
@@ -72,6 +73,7 @@ function useForegroundRefresh(refresh: () => void, interval: number | null) {
 
 function ActivityPages({ business, state, sessionId, title, tab: initialTab, onClose, onCopyText, conversations, positions, update }:
   Props & { tab: ActivityTab } & Conversations) {
+  const { reduceMotion } = useTheme();
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const insets = useScreenInsets();
@@ -128,7 +130,7 @@ function ActivityPages({ business, state, sessionId, title, tab: initialTab, onC
     void refresh(undefined, true);
   };
   const common = { business, state, sessionId, title, current, onCopyText, onClose, back, refresh: () => void refresh() };
-  return <Modal visible animationType="slide" statusBarTranslucent navigationBarTranslucent onRequestClose={back}>
+  return <Modal visible animationType={reduceMotion ? "none" : "slide"} statusBarTranslucent navigationBarTranslucent onRequestClose={back}>
     <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets), paddingBottom: insets.bottom }}>
       <KeyboardViewport>
         {!!notice && <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.textSecondary, padding: metrics.space.md })}>{notice}</Text>}

@@ -492,8 +492,10 @@ test("Stage 1 wiring across bootstrap, AppNavigator, Settings, BotSettings, Comp
 
   const botHome = readSrc("src/ui/codex/BotHomeSection.tsx");
   assert.match(botHome, /botTargetKey\(row\.nodeId,\s*row\.botId\)/);
-  assert.match(botHome, /colors\.danger/);
-  assert.match(botHome, /isNotificationMuted/);
+  assert.match(botHome, /unreadCount=\{notice.count\} muted=\{notice.muted\}/);
+  const botAvatar = readSrc("src/ui/codex/BotAvatar.tsx");
+  assert.match(botAvatar, /muted \? colors\.bgPill : colors\.danger/);
+  assert.match(botAvatar, /count > 99 \? "99\+"/);
 
   const businessPanel = readSrc("src/ui/codex/PlatformBusinessPanel.tsx");
   assert.match(businessPanel, /hostTargetKey\(state\.active\.hostId\)/);

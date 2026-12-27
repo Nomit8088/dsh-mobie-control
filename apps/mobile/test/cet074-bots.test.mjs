@@ -81,17 +81,19 @@ test("CET-074 横竖屏 0/1/2/3/5 个混合置顶按时间居中换行，搜索�
     assert.equal(find(rows, "BotGroupHomeSection")?.rows.length ?? 0, 2 - pinnedKeys.filter(k => k.includes(":g")).length);
     if (!stage) continue;
     assert.deepEqual(stage.props.children.map(item => item.key), pinnedKeys);
-    assert.equal(stage.props.style.maxWidth, 298);
+    assert.equal(stage.props.style.maxWidth, 364);
     assert.equal(stage.props.style.flexWrap, "wrap");
     assert.equal(stage.props.style.justifyContent, "center");
     for (const item of stage.props.children) {
       if (item.type === "BotGroupPinnedTile") continue;
       assert.equal(item.props.style({ pressed: false })[0].width, "50%");
       assert.equal(find(nodes(item), "BotAvatar").size, 74);
-      assert.equal(find(nodes(item), "BotAvatar").pinBadge, true);
+      assert.ok(find(nodes(item), "BotAvatar").presence);
+      assert.equal(typeof find(nodes(item), "BotPinBadge").onUnpin, "function");
     }
     assert.match(stage.props.children[0].props.accessibilityLabel, /120 条未读（已静音）/);
-    assert.ok(rows.some(n => n.props.children === "99+"));
+    assert.equal(find(rows, "BotAvatar").unreadCount, 120);
+    assert.equal(find(rows, "BotAvatar").muted, true);
     const shared = find(rows, "BotGroupPinnedTile");
     if (shared) {
       assert.equal(shared.unread[sharedUnread].count, 3);

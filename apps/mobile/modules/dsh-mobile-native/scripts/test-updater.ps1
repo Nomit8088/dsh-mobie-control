@@ -45,16 +45,23 @@ function ExtractCachedAar([string]$group, [string]$name, [string]$version, [stri
   return $outputPath
 }
 $core = ExtractCachedAar 'androidx.core' 'core' '1.13.1'
-$react = ExtractCachedAar 'com.facebook.react' 'react-android' '0.88.0' '-debug'
+$appcompat = ExtractCachedAar 'androidx.appcompat' 'appcompat' '1.7.1'
+$androidAnnotations = CachedJar 'androidx.annotation' 'annotation-jvm' '1.9.1'
+$variant = if (Test-Path (Join-Path $GradleCache 'modules-2\files-2.1\com.facebook.react\react-android\0.88.0\*\*-debug.aar')) { '-debug' } else { '-release' }
+$react = ExtractCachedAar 'com.facebook.react' 'react-android' '0.88.0' $variant
 $expoPackage = Get-ChildItem -LiteralPath (Join-Path $repoRoot 'node_modules\.pnpm') -Directory -Filter 'expo-modules-core@*' | Select-Object -First 1
-$expo = Join-Path $expoPackage.FullName 'node_modules\expo-modules-core\android\build\intermediates\compile_library_classes_jar\debug\bundleLibCompileToJarDebug\classes.jar'
-foreach ($file in @($core, $react, $expo)) {
+$expo = (Get-Item (Join-Path $expoPackage.FullName 'node_modules\expo-modules-core\android\build\intermediates\compile_library_classes_jar\*\*\classes.jar') | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).FullName
+$resources = (Get-Item (Join-Path $moduleRoot 'android\build\intermediates\compile_r_class_jar\*\*\R.jar') | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).FullName
+$tailnet = Join-Path $moduleRoot 'android\build\tailnet-sdk\classes.jar'
+if (-not $resources) { throw 'Generate the module resource IDs first with :dsh-mobile-native:generateDebugRFile' }
+foreach ($file in @($core, $react, $expo, $tailnet)) {
   if (-not $file -or -not (Test-Path $file)) { throw "Required cached Android/Expo dependency missing" }
 }
-$compileClassPath = @((Join-Path $SdkRoot "platforms\$CompileSdk\android.jar"), $stdlib, $annotations, $okhttp, $okio, $bc, $core, $react, $expo) -join ';'
+$compileClassPath = @((Join-Path $SdkRoot "platforms\$CompileSdk\android.jar"), $stdlib, $annotations, $okhttp, $okio, $bc, $core, $react, $expo, $resources, $tailnet, $appcompat, $androidAnnotations) -join ';'
 $compilerClassPath = @($compiler, $stdlib, $scriptRuntime, $reflect, $coroutines, $annotations) -join ';'
 $sources = @((Get-ChildItem (Join-Path $moduleRoot 'android\src\main\java\dev\dshmobile\nativemod\*.kt')).FullName)
-$sources += (Get-ChildItem (Join-Path $moduleRoot 'android\src\test\java\dev\dshmobile\nativemod\*.kt')).FullName
+$sources += Join-Path $moduleRoot 'android\src\pushNone\java\dev\dshmobile\nativemod\CetusPushProvider.kt'
+$sources += Join-Path $moduleRoot 'android\src\test\java\dev\dshmobile\nativemod\UpdateApkTransferTest.kt'
 $classes = Join-Path $buildRoot 'classes'
 & (Join-Path $JdkRoot 'bin\java.exe') -cp $compilerClassPath org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect -jvm-target 17 -classpath $compileClassPath -d $classes @sources
 if ($LASTEXITCODE -ne 0) { throw "Kotlin compilation failed ($LASTEXITCODE)" }

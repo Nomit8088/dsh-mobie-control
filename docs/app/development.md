@@ -71,6 +71,8 @@ pnpm build:app
 
 [Android 环境工具](../../tools/android-env/README.md)管理 SDK/JDK、模拟器、Metro 与 Gradle。原生模块、Expo plugin、`app.json` 或版本变更后重新 prebuild，构建脚本会执行这一步。纯 TS/TSX 改动可通过 Metro 查看，Release APK 内嵌构建时的 JS。
 
+应用内[矢量图标](../../apps/mobile/src/ui/codex/icons.tsx)使用 Expo 58 对应的 `react-native-svg`。首次切换到这套图标应先按锁文件安装并重建 Android 原生包。Android 桌面主题图层和普通通知共用[鲸形矢量](../../apps/mobile/modules/dsh-mobile-native/android/src/main/res/drawable/ic_cetus_notification.xml)。在仓库根运行 `node tools/brand-assets/build-icons.mjs --monochrome` 可单独生成[单色位图](../../apps/mobile/assets/android-icon-monochrome.png)。修改后重新预构建，检查标准和圆形两种桌面入口。原生更新测试还需要本地构建生成的模块资源索引和 Tailnet 类文件。
+
 ```powershell
 pwsh -File tools/android-env/setup-android-sdk.ps1
 pnpm --filter @dsh-mobile/mobile build:preview

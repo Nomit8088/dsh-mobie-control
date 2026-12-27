@@ -1,6 +1,6 @@
 import { measurePreviewSource } from "../ui/codex/preview-origin.ts";
 import { CardFocus, ChatReveal, useLiveEdge } from "../ui/codex/ChatEffects.tsx";
-import { useHaptics } from "../ui/codex/Motion.tsx";
+import { BusyIndicator, PulseView, useHaptics } from "../ui/codex/Motion.tsx";
 /**
  * Standalone remote Bot chat screen (`/bot/v1`).
  *
@@ -16,7 +16,6 @@ import { useHaptics } from "../ui/codex/Motion.tsx";
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
-  ActivityIndicator,
   Alert,
   AppState,
   FlatList,
@@ -83,11 +82,13 @@ import { resolveTaskAnchors } from "../chat/bot-task-anchors.ts";
 import type { ReadingPosition } from "../chat/bot-reading.ts";
 import { PRIVATE_CHAT_V2, DISPATCH_CONFIG } from "../chat/private-chat-variant.ts";
 import { DispatchSheet, PendingDispatchCard } from "../ui/codex/DispatchSheet.tsx";
+import { dispatchTaskStatus } from "../store/private-dispatch.ts";
 import { TaskReceipt } from "../ui/codex/TaskReceipt.tsx";
 import { attachmentLabels, inferAttachmentMimeType } from "../chat/private-attachments.ts";
 import { PrivateChatHeader } from "../ui/codex/PrivateChatHeader.tsx";
 import { PrivateReplyMenu } from "../ui/codex/PrivateReplyMenu.tsx";
 import { usePrivateApprovalLocation } from "../ui/codex/PrivateApprovalLocation.tsx";
+import { DictationBar, dictationErrorMessage } from "../ui/codex/DictationBar.tsx";
 import { PrivateComposer, usePrivateDrafts } from "../ui/codex/PrivateComposer.tsx";
 import { PrivateSteps } from "../ui/codex/PrivateSteps.tsx";
 import { PrivateApprovalDetails, PrivateApprovalList, usePendingApprovalIds } from "../ui/codex/PrivateApproval.tsx";
@@ -162,7 +163,9 @@ import { DeliverablePreviewModal, type PreviewFile } from "../ui/codex/Deliverab
 import { FileTypeBadge } from "../ui/codex/FileTypeBadge.tsx";
 import {
   AlertCircleIcon,
+  ArrowUpIcon,
   ChatBubbleIcon,
+  ChecklistIcon,
   ChevronDownIcon,
   ChevronRightIcon,
   ClockIcon,
@@ -172,12 +175,15 @@ import {
   GearIcon,
   FolderIcon,
   ConnectorsIcon,
+  ControlIcon,
+  MoreIcon,
+  SlidersIcon,
   SparkIcon,
   LaptopIcon,
   ThinkIcon,
+  TimelineIcon,
 } from "../ui/codex/icons.tsx";
 import { MarkdownBlock } from "../ui/codex/MarkdownBlock.tsx";
-import { PulseView } from "../ui/codex/Motion.tsx";
 import { personalBotError, personalBotStateLabel } from "../ui/codex/personal-bot-view.ts";
 import { scheduleThreadNames, shouldShowPersonaOnboarding } from "../ui/codex/personal-settings-view.ts";
 import { botThreadCapsuleView, botThreadSuggestionTarget, type BotThreadSuggestionTarget } from "../ui/codex/bot-thread-view.ts";
@@ -400,6 +406,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
   const [fallbackComputerError, setFallbackComputerError] = useState<string | null>(null);
   const [deliverablesSheetOpen, setDeliverablesSheetOpen] = useState(false);
   const [composing, setComposing] = useState(false);
+  const [listening, setListening] = useState(false);
   const [drafts, setDrafts] = useState(() => new Map<string, string>());
   const draftRevision = useRef(0);
   const sendingDraft = useRef(false);
@@ -443,6 +450,11 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
   const [directDispatchText, setDirectDispatchText] = useState("");
   const [dispatchTasksSheetOpen, setDispatchTasksSheetOpen] = useState(false);
   const privateScope = PRIVATE_CHAT_V2 ? botStore?.privateDraftScope() ?? null : null;
+  useLayoutEffect(() => {
+    setDirectDispatchOpen(false);
+    setDirectDispatchText("");
+    setDispatchTasksSheetOpen(false);
+  }, [privateScope, active?.connectionSerial]);
   const privateBusy = useSyncExternalStore(privateDrafts.subscribe, privateDrafts.hasContent);
   const draftKey = useCallback((thread: string | null) => {
     const route = thread ? botStore?.spaces.getSnapshot().threadRoutes[thread] : undefined;
@@ -550,13 +562,10 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
     };
   }, [speechSession]);
 
-  const handleToggleVoice = useCallback(() => {
-    if (speechState.phase === "listening" || speechState.phase === "starting") {
-      void speechSession.stop();
-    } else if (speechState.phase === "idle") {
-      void speechSession.start();
-    }
-  }, [speechSession, speechState.phase]);
+  useEffect(() => {
+    if (PRIVATE_CHAT_V2 || !speechState.error) return;
+    showToast(dictationErrorMessage(speechState.error), "warn");
+  }, [speechState.error, showToast]);
 
   const handleCopyText = useMemo(() => !pluginClipboard || pluginClipboard.available === false ? undefined :
     (value: string) => {
@@ -998,23 +1007,19 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
     () => (DISPATCH_CONFIG && privateDispatchSnap ? Object.values(privateDispatchSnap.tasks).sort((a, b) => b.updatedAt - a.updatedAt) : []),
     [privateDispatchSnap],
   );
-  const activeDispatchTask = dispatchTaskList.find(
-    t => t.delivery === "creating" || t.delivery === "configuring" || t.delivery === "sending"
+  const activeDispatchTask = dispatchTaskList.find(t => t.result === "needs_user") ?? dispatchTaskList.find(
+    t => t.delivery === "creating" || t.delivery === "configuring" || t.delivery === "sending" || t.delivery === "queued"
+      || t.delivery === "unknown" || t.result === "unknown" || t.freshness !== "current"
       || (t.delivery === "accepted" && (t.result === "running" || t.result === "pending")),
   );
-  const uncertainDispatchTask = dispatchTaskList.find(
-    t => t.delivery === "unknown" || t.result === "unknown" || t.freshness === "offline",
-  );
+  const dispatchStatus = activeDispatchTask && dispatchTaskStatus(activeDispatchTask);
   const canShowTasksMenu = dshAuthorized && (coordTopics || taskState.supported || taskState.baseSupported || taskState.items.length > 0);
   const canShowHeaderTasks = (canShowTasksMenu || (dshAuthorized && dispatchConfigEnabled)) && isConnected && !revoked;
-  const hasPendingDispatchPreview = Boolean(DISPATCH_CONFIG && privateDispatchSnap?.sheet.preview);
-  const headerTaskLabel = activeDispatchTask
-    ? "电脑正在执行"
-    : hasPendingDispatchPreview
-      ? "待确认派发"
-    : canShowTasksMenu && isConnected && taskSummaryBar.visible
-      ? taskSummaryBar.label
-      : undefined;
+  const hasPendingDispatchPreview = Boolean(privateDispatchSnap?.sheet.preview || privateDispatchSnap?.sheet.unverifiedOperationId);
+  const previewLabel = privateDispatchSnap?.sheet.unverifiedOperationId ? "派发待核实"
+    : privateDispatchSnap?.sheet.confirming ? "等待派发回执" : hasPendingDispatchPreview ? "待确认派发" : undefined;
+  const headerTaskLabel = (dispatchConfigEnabled ? previewLabel ?? dispatchStatus?.liveLabel : undefined)
+    ?? (canShowTasksMenu && isConnected && taskSummaryBar.visible ? taskSummaryBar.label : undefined);
   const tasksMenuSubtitle = taskSummaryBar.visible
     ? `${taskSummaryBar.label} · ${taskSummaryBar.detail}`
     : coordTopics ? "跨话题查看任务进度" : taskState.supported
@@ -1158,7 +1163,10 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
   const composerDisabled =
     !isConnected || offlineReadOnly || revoked || noAssignedModels || hasUnknownTurn || isStreaming || isSending || isAwaitingReply || uploadingAttachment;
   const tooLong = draft.length > MAX_BOT_TURN_TEXT;
-  const canSend = !composerDisabled && !hasFailedAttachment && !tooLong && (draft.trim().length > 0 || attachments.length > 0);
+  const canSend = !composerDisabled && !voiceBusy && !hasFailedAttachment && !tooLong && (draft.trim().length > 0 || attachments.length > 0);
+  useEffect(() => {
+    if (!PRIVATE_CHAT_V2 && composerDisabled && voiceBusy) speechSession.cancel();
+  }, [composerDisabled, speechSession, voiceBusy]);
   const quoteText = isConnected && !offlineReadOnly && !revoked ? (kind: ChatQuote["kind"], text: string, truncated?: boolean,
     messageId?: string, start = 0) => {
     if (PRIVATE_CHAT_V2) {
@@ -1828,6 +1836,22 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
     if (initialSettings) onShowChat?.();
   }
   const avatarSettings = canOpenSettings ? () => openSettings(false) : undefined;
+  const openDirectDispatch = () => {
+    if (!dispatchConfigEnabled || !privateDrafts.live(privateScope) || botStore.getSnapshot().active?.context !== active?.context) {
+      showToast("话题或连接已变化，请核对后重试", "warn");
+      return;
+    }
+    setQuickOpen(false);
+    setDispatchTasksSheetOpen(false);
+    const { text } = privateDrafts.current();
+    if (text.trim()) {
+      void botStore.privateDispatch.openFromOrigin({ kind: "direct", text }, { draftSnapshot: text });
+    } else {
+      setDirectDispatchText("");
+      setDirectDispatchOpen(true);
+    }
+  };
+  const dispatchNote = "只带入当前话题正文，引用和附件留在草稿中。确认前不创建会话或入队";
   const quickMenu = (
     <CodexSheet visible={quickOpen} bottomInset={insets.bottom} onClose={() => setQuickOpen(false)}>
       <View accessible accessibilityLabel={`${title}，${statusLabel}`} style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md, padding: metrics.space.xl }}>
@@ -1839,30 +1863,22 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
       </View>
       {canOpenMemory ? <SheetRow icon={<ThinkIcon size={19} color={colors.textSecondary} />} title="管理记忆" onPress={() => openSettings(true)} /> : null}
       {PRIVATE_CHAT_V2 && canConnect && !revoked && <>
-        {supportsThreads && <SheetRow title="切换话题" note={threadCapsule.label}
+        {supportsThreads && <SheetRow title="切换话题" icon={<ChatBubbleIcon size={19} color={colors.textSecondary} />} note={threadCapsule.label}
           onPress={() => { setQuickOpen(false); openThreadsSheet(); }} />}
-        {canOpenModelPicker && <SheetRow title="对话设置" note={currentModelLabel}
+        {canOpenModelPicker && <SheetRow title="对话设置" icon={<SlidersIcon size={19} color={colors.textSecondary} />} note={currentModelLabel}
           onPress={() => { setQuickOpen(false); openModel(); }} />}
         {allowLookup && <AutoReviewSettings store={botStore} />}
         {supportsSchedules && <SheetRow icon={<ClockIcon size={19} color={colors.textSecondary} />} title="定时例程"
           note={`${activeScheduleCount} 条启用中`} onPress={() => {
             setQuickOpen(false); setSchedulesOpen(true); if (isConnected) void botStore.refreshSchedules();
           }} />}
-        {canShowComputerEntry && <SheetRow icon={<LaptopIcon size={19} color={colors.textSecondary} />} title="电脑控制"
+        {canShowComputerEntry && <SheetRow icon={<ControlIcon size={19} color={colors.textSecondary} />} title="电脑控制"
           onPress={() => { setQuickOpen(false); openComputerModal(); }} />}
-        {(allowLookup || pending.length > 0) && <SheetRow title={allowLookup ? "审批记录" : "待确认事项"} note={`${pending.length} 项待确认`}
+        {(allowLookup || pending.length > 0) && <SheetRow icon={<ChecklistIcon size={19} color={colors.textSecondary} />}
+          title={allowLookup ? "审批记录" : "待确认事项"} note={`${pending.length} 项待确认`}
           onPress={() => { setQuickOpen(false); location.setList(allowLookup ? "history" : "pending"); }} />}
-        {dispatchConfigEnabled && <SheetRow icon={<LaptopIcon size={19} color={colors.textSecondary} />} title="派发到电脑（选模型与强度）"
-          note="确认前不创建会话或入队"
-          onPress={() => {
-            setQuickOpen(false);
-            if (draft.trim().length > 0) {
-              void botStore.privateDispatch.openFromOrigin({ kind: "direct", text: draft }, { draftSnapshot: draft });
-            } else {
-              setDirectDispatchText("");
-              setDirectDispatchOpen(true);
-            }
-          }} />}
+        {dispatchConfigEnabled && <SheetRow icon={<ArrowUpIcon size={19} color={colors.textSecondary} />} title="派发到电脑（选模型与强度）"
+          note={dispatchNote} accessibilityLabel={`派发到电脑，${dispatchNote}`} onPress={openDirectDispatch} />}
       </>}
       {canOpenSettings && <SheetRow icon={<GearIcon size={19} color={colors.textSecondary} />} title="Bot 设置" onPress={() => openSettings(false)} />}
     </CodexSheet>
@@ -1917,7 +1933,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
               }}
               style={({ pressed }) => [styles.headerBtn, { backgroundColor: pressed ? colors.bgRow : "transparent" }]}
             >
-              <Text style={text(fonts.large, { color: colors.textSecondary, weight: "600" })}>⋯</Text>
+              <MoreIcon size={22} color={colors.text} />
             </Pressable>
           ) : null}
         </View>
@@ -1932,7 +1948,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
           }}
         >
           <BotAvatar avatar={avatar} accessory={accessory} name={title} size={82} />
-          {waitForStatus && !personal?.error ? <ActivityIndicator color={colors.textSecondary} /> : null}
+          {waitForStatus && !personal?.error ? <BusyIndicator color={colors.textSecondary} /> : null}
           <Text accessibilityRole="header" accessibilityLiveRegion="polite" style={text(fonts.large, { color: colors.text, weight: "700", textAlign: "center" })}>
             {label}
           </Text>
@@ -2035,7 +2051,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
         <View style={styles.emptyState}>
           {active?.connectionState === "connecting" ? (
             <>
-              <ActivityIndicator color={colors.textSecondary} />
+              <BusyIndicator color={colors.textSecondary} />
               <Hint>{`正在连接 ${title}…`}</Hint>
             </>
           ) : (
@@ -2110,7 +2126,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
     if (item.kind === "reconnecting") {
       return (
         <View style={[styles.resumeNotice, { backgroundColor: colors.bgElevated, borderColor: colors.borderStrong }]}>
-          <ActivityIndicator size="small" color={colors.textSecondary} />
+          <BusyIndicator size="small" color={colors.textSecondary} />
           <Text style={text(fonts.tiny, { color: colors.textSecondary, flex: 1 })}>
             网络波动，正在按序号续接回复…
           </Text>
@@ -2122,8 +2138,8 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
       const lastTool = streamingComputerTools.at(-1);
       const view = lastTool && humanizeBotTool(lastTool);
       const summary = view ? (view.detail ? `${view.label} · ${view.detail}` : view.label)
-        : active.computerStateMode === "human_takeover" ? "人工接管中，Bot 已暂停键鼠操作" : "Bot 正在操作 Mac 虚拟副屏…";
-      return <BotComputerPreviewCard mode="live_operating" stateMode={active.computerStateMode}
+        : isThisBotOperatingMac ? "Bot 正在操作 Mac 虚拟副屏…" : "查看 Mac 虚拟副屏";
+      return <BotComputerPreviewCard mode="live_operating" stateMode={active.computerStateMode === "bot_active" && !isThisBotOperatingMac ? null : active.computerStateMode}
         display={active.computer.display} syncingLive={thumbSyncing} summary={summary}
         thumbnailUri={!preferChrome && liveThumb?.turnId === active.streaming?.turnId ? liveThumb?.dataUri : null}
         tailnetHint={preferChrome ? "点击查看 Mac 专属 Chrome，接管后可登录"
@@ -2157,7 +2173,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
           error={entry.error}
           onRespond={decision => {
             void botStore.respondConfirmation(entry.confirmation.confirmId, decision).then(ok => {
-              if (ok && mounted.current && botStore.getSnapshot().active?.context === active?.context) { haptic("success"); showToast("决定已提交", "success"); }
+              if (ok && mounted.current && botStore.getSnapshot().active?.context === active?.context) showToast("决定已提交", "info");
             });
           }}
         />
@@ -2190,14 +2206,14 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
                 <MarkdownBlock source={active.streaming.text} selectable={false} linksEnabled={isConnected && !offlineReadOnly} onCopyCode={handleCopyText} />
               </ParagraphActions>
             ) : (
-              <Text style={text(fonts.body, { color: colors.textSecondary })}>正在组织回答…</Text>
+              <Text style={text(fonts.body, { color: colors.textSecondary })}>{visibleConfirmations.length ? "等待确认" : "正在组织回答…"}</Text>
             )}
             </ChatReveal>
-            <PulseView active minOpacity={0.2} duration={650} style={{ alignSelf: "flex-start" }}>
+            {appForeground && isConnected && !visibleConfirmations.length && !botStatus.thinking && !streamingHasComputerActivity && <PulseView active minOpacity={0.2} duration={650} style={{ alignSelf: "flex-start" }}>
               <Text importantForAccessibility="no" style={text(fonts.small, { color: colors.warn })}>
                 ▍
               </Text>
-            </PulseView>
+            </PulseView>}
         </PeerBubbleFrame>
       );
     }
@@ -2517,8 +2533,10 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
         online={isConnected && !offlineReadOnly && appForeground} pending={pending.length} busy={isStreaming || isAwaitingReply}
         steps={botStore.privateSteps} turnId={active?.cancellingTurnId ? undefined : stream?.turnId}
         status={!appForeground ? "已暂停" : active?.cancellingTurnId ? "正在停止…" : isAwaitingReply ? "正在等待回复…" : statusLabel}
-        signals={{ composing, idle: isConnected && !active?.inFlightRequest, thinking: botStatus.thinking, completedTurnId: active?.completedTurnId }}
-        uncertain={hasUnknownTurn || !!privateCards?.some(card => card.execution === "unknown") || Boolean(uncertainDispatchTask)}
+        signals={{ composing: composing || listening, idle: appForeground && isConnected && !offlineReadOnly && !active?.inFlightRequest && !isStreaming && !pending.length,
+          thinking: appForeground && !pending.length && botStatus.thinking, completedTurnId: active?.completedTurnId }}
+        uncertain={hasUnknownTurn || !!privateCards?.some(card => card.execution === "unknown")
+          || (dispatchConfigEnabled && (dispatchStatus?.tone === "warn" || Boolean(privateDispatchSnap?.sheet.unverifiedOperationId)))}
         tasks={headerTaskLabel}
         onTasks={canShowHeaderTasks ? () => {
           Keyboard.dismiss();
@@ -2537,8 +2555,8 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
         <TopBarBackButton label="返回首页" onPress={() => { speechSession.cancel(); Keyboard.dismiss(); back(); }} />
 
         <ChatAvatar onOpenSettings={avatarSettings} signals={{
-          composing, idle: botStatus.tone === "online" && !active?.inFlightRequest,
-          thinking: botStatus.thinking,
+          composing: composing || speechState.phase === "listening", idle: appForeground && botStatus.tone === "online" && !active?.inFlightRequest && !isStreaming,
+          thinking: appForeground && botStatus.thinking,
           completedTurnId: active?.completedTurnId,
         }}>
           {motion => <BotAvatar avatar={avatar} accessory={accessory} name={title} size={36} motion={motion} />}
@@ -2612,13 +2630,11 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
                   },
                 ]}
               >
-                <PulseView active={computerCapsule.pulse} minOpacity={0.35} duration={750}>
-                  <LaptopIcon size={18} color={iconInk} />
-                </PulseView>
+                <ControlIcon size={18} color={iconInk} />
                 {dotColor ? (
-                  <PulseView active={computerCapsule.pulse} minOpacity={0.3} duration={750} style={styles.computerDotWrap}>
+                  <View style={styles.computerDotWrap}>
                     <View style={[styles.computerDot, { backgroundColor: dotColor, borderColor: colors.bg }]} />
-                  </PulseView>
+                  </View>
                 ) : null}
               </Pressable>
             );
@@ -2650,9 +2666,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
                 },
               ]}
             >
-              <PulseView active={computerCapsule.pulse} minOpacity={0.35} duration={750}>
-                <LaptopIcon size={13} color={iconInk} />
-              </PulseView>
+              <ControlIcon size={16} color={iconInk} />
               <Text numberOfLines={1} style={text(fonts.micro, { color: iconInk, weight: "600" })}>
                 {computerCapsule.label}
               </Text>
@@ -2687,7 +2701,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
           }}
           style={({ pressed }) => [styles.headerBtn, { backgroundColor: pressed ? colors.bgRow : "transparent" }]}
         >
-          <Text style={text(fonts.large, { color: colors.textSecondary, weight: "600" })}>⋯</Text>
+          <MoreIcon size={22} color={colors.text} />
         </Pressable>
       </View>}
 
@@ -2893,7 +2907,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
           canEdit={isConnected && !offlineReadOnly && !revoked && !noAssignedModels}
           canSend={!hasUnknownTurn && !isSending && !isAwaitingReply && !isStreaming}
           onStop={stopId && isConnected && privateScope && (!stream || stream.threadId === spaceThreadId) ? stopPrivate : undefined}
-          stopDisabled={!!active?.cancellingTurnId} onFocusChange={setComposing} bottomInset={Math.max(insets.bottom, metrics.space.sm)}
+          stopDisabled={!!active?.cancellingTurnId} onFocusChange={setComposing} onListeningChange={setListening} bottomInset={Math.max(insets.bottom, metrics.space.sm)}
           onModel={canOpenModelPicker ? openModel : undefined}
           onSpace={supportsSpaces ? () => { Keyboard.dismiss(); setSpacePickerOpen(true); } : undefined}
           onTransfer={() => setTransferSheetOpen(true)} onSheetChange={setAttachmentSheetOpen} showToast={showToast} /> :
@@ -2904,7 +2918,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
           onStop={isStreaming ? () => { paint?.flush(); void botStore.cancelActiveTurn("user_cancelled"); } : undefined}
           stopLabel="停止 Bot 回复"
           onAttachments={
-            supportsAttachments
+            supportsAttachments && !voiceBusy
               ? () => {
                   Keyboard.dismiss();
                   setAttachmentSheetOpen(true);
@@ -2930,10 +2944,12 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
                 }
               : undefined
           }
-          onVoice={!composerDisabled && speechState.availability !== "unavailable" ? handleToggleVoice : undefined}
+          dock={voiceBusy && <DictationBar phase={speechState.phase} session={speechSession} />}
+          onVoice={!composerDisabled && !voiceBusy && speechState.availability !== "unavailable" ? () => void speechSession.start() : undefined}
+          voicePhase={speechState.phase}
           voiceBusy={voiceBusy}
           voiceDisabled={composerDisabled}
-          voiceLabel={speechState.phase === "listening" ? "停止语音输入" : "语音输入"}
+          voiceLabel="语音听写"
           inputLabel={`发送给 ${title} 的消息`}
           sendLabel="发送消息"
           placeholder={
@@ -3042,34 +3058,22 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
             )) : <Hint>本话题暂无已派发的电脑任务。直接发消息告诉 {title} 要执行的项目任务，会自动弹出配置确认卡。</Hint>}
             {canShowTasksMenu ? (
               <SheetRow
-                icon={<LaptopIcon size={18} color={colors.textSecondary} />}
+                icon={<TimelineIcon size={18} color={colors.textSecondary} />}
                 title="打开任务中心"
                 note={tasksMenuSubtitle}
                 onPress={() => { setDispatchTasksSheetOpen(false); openTaskCenter(); }}
               />
             ) : null}
-            <SheetRow
-              icon={<LaptopIcon size={18} color={colors.replyActionInk ?? colors.accent} />}
-              title="手动派发电脑任务"
-              note="输入指令并配置电脑、工作区、会话与模型"
-              onPress={() => {
-                setDispatchTasksSheetOpen(false);
-                if (draft.trim().length > 0) {
-                  void botStore.privateDispatch.openFromOrigin({ kind: "direct", text: draft }, { draftSnapshot: draft });
-                } else {
-                  setDirectDispatchText("");
-                  setDirectDispatchOpen(true);
-                }
-              }}
-            />
+            {dispatchConfigEnabled && <SheetRow icon={<ArrowUpIcon size={18} color={colors.replyActionInk} />}
+              title="手动派发电脑任务" note={dispatchNote} accessibilityLabel={`手动派发电脑任务，${dispatchNote}`} onPress={openDirectDispatch} />}
           </View>
         </CodexSheet>
       )}
-      {DISPATCH_CONFIG && botStore && directDispatchOpen && (
+      {dispatchConfigEnabled && directDispatchOpen && (
         <CodexSheet
           visible={directDispatchOpen}
           title="派发指令到电脑"
-          subtitle="输入本人原文，下一步选择目标电脑、模型和思考强度"
+          subtitle="输入本人原文，引用和附件仍留在聊天草稿中"
           bottomInset={insets.bottom}
           avoidKeyboard
           onClose={() => setDirectDispatchOpen(false)}
@@ -3101,6 +3105,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
                   variant="primary"
                   disabled={!directDispatchText.trim()}
                   onPress={() => {
+                    if (!privateDrafts.live(privateScope) || botStore.getSnapshot().active?.context !== active?.context) return;
                     const textValue = directDispatchText;
                     setDirectDispatchOpen(false);
                     setDirectDispatchText("");

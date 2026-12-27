@@ -3,13 +3,12 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { BotHomePrefsState, BotHomePrefsStore } from "../../store/bot-home-prefs.ts";
 import type { BotStoreSnapshot } from "../../store/bot-store.ts";
 import { botFolderMoveAction } from "./bot-folder-actions.ts";
-import { BotAvatar } from "./BotAvatar.tsx";
+import { BotAvatar, BotPinBadge } from "./BotAvatar.tsx";
 import { BotContextMenu } from "./BotContextMenu.tsx";
-import { botPresenceKind, canOpenBotSettings, resolveDisplayBots, useBotHomeToast, type BotHomeSectionProps, type DisplayBotRow } from "./BotHomeSection.tsx";
+import { homeBotStatus, homeBotUnread, canOpenBotSettings, resolveDisplayBots, useBotHomeToast, type BotHomeSectionProps, type DisplayBotRow } from "./BotHomeSection.tsx";
 import { useHomeFold } from "./HomeFeedback.tsx";
 import { RotatingChevron } from "./Motion.tsx";
 import { text } from "./Primitives.tsx";
-import { personalBotStateLabel } from "./personal-bot-view.ts";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 export interface WorkbenchBotsSectionProps {
@@ -17,6 +16,8 @@ export interface WorkbenchBotsSectionProps {
   snapshot: BotStoreSnapshot | null;
   prefs: BotHomePrefsState;
   prefsStore: BotHomePrefsStore | null;
+  unread?: BotHomeSectionProps["unread"];
+  mutedTargets?: BotHomeSectionProps["mutedTargets"];
   onOpenBot: BotHomeSectionProps["onOpenBot"];
   onToast?: BotHomeSectionProps["onToast"];
 }
@@ -27,6 +28,8 @@ export function WorkbenchBotsSection({
   snapshot,
   prefs,
   prefsStore,
+  unread,
+  mutedTargets,
   onOpenBot,
   onToast: notify,
 }: WorkbenchBotsSectionProps) {
@@ -65,16 +68,13 @@ export function WorkbenchBotsSection({
       </Pressable>
       {!collapsed && <View style={styles.list}>
         {optedRows.map(row => {
-          const direct = row.status === "offline" && snapshot?.active?.connectionState === "connected" &&
-            !snapshot.active.offlineReadOnly && snapshot.active.nodeId === row.nodeId && snapshot.active.botId === row.botId;
-          const state = row.personalState && row.personalState !== "ready" ? personalBotStateLabel[row.personalState]
-            : direct ? "直连在线 · 网关未上报"
-            : row.status === "cached" || (row.status === "offline" && row.hasCache) ? "离线缓存 · 只读"
-            : row.status === "offline" ? "暂时离线" : null;
+          const { presence, label } = homeBotStatus(row, snapshot?.active ?? null);
+          const notice = homeBotUnread(row, unread, mutedTargets);
+          const pinned = prefs.pinnedKeys.includes(row.key);
           return <Pressable
             key={row.key}
             accessibilityRole="button"
-            accessibilityLabel={[row.displayName, state, row.description, "打开 Bot 对话"].filter(Boolean).join("，")}
+            accessibilityLabel={[row.displayName, pinned && "已置顶", label + notice.label, row.description, "打开 Bot 对话"].filter(Boolean).join("，")}
             accessibilityHint="点按打开对话，长按打开 Bot 操作菜单"
             accessibilityActions={[{ name: "longpress", label: "打开 Bot 操作菜单" }]}
             onAccessibilityAction={event => { if (event.nativeEvent.actionName === "longpress") setMenuKey(row.key); }}
@@ -83,10 +83,14 @@ export function WorkbenchBotsSection({
             delayLongPress={320}
             style={({ pressed }) => [styles.botRow, { backgroundColor: pressed ? colors.v2Soft : "transparent" }]}
           >
-            <BotAvatar avatar={row.avatar} accessory={row.accessory} name={row.displayName} size={38} presence={direct ? "online" : botPresenceKind(row)} />
+            <BotAvatar avatar={row.avatar} accessory={row.accessory} name={row.displayName} size={38} presence={presence}
+              unreadCount={notice.count} muted={notice.muted} />
             <View style={{ flexShrink: 1 }}>
-              <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600" })}>{row.displayName}</Text>
-              {state && <Text style={text(fonts.tiny, { color: colors.textSecondary })}>{state}</Text>}
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+                <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600", flexShrink: 1 })}>{row.displayName}</Text>
+                {pinned && <BotPinBadge name={row.displayName} />}
+              </View>
+              <Text style={text(fonts.tiny, { color: presence === "online" ? colors.online : colors.textSecondary })}>{label}</Text>
             </View>
           </Pressable>;
         })}

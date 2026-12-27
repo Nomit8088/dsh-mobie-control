@@ -38,7 +38,7 @@ function renderComponent(name, deps, file = name) {
     "./session-organization.ts": organization, "./copy-text.ts": copyText,
     "./home-priority.ts": priority, "./home-workspace-tree.ts": tree,
     "./usePopover.ts": { usePopover: target => ({ target }) },
-    "./Motion.tsx": { useHaptics: () => noop }, "./HomeFeedback.tsx": { useHomeFold: () => noop },
+    "./Motion.tsx": { useHaptics: () => noop, BusyIndicator: "ActivityIndicator" }, "./HomeFeedback.tsx": { useHomeFold: () => noop },
     "./home-sessions.ts": sessions,
     "../../store/notification-prefs.ts": { hostTargetKey: id => id },
     "../../store/AppStoreProvider.tsx": { useAppStore: noop },
@@ -118,7 +118,8 @@ test("pending cards keep the actionable deadline, read-only context and muted un
   assert.doesNotMatch(row().context, /本轮失败/);
   state.pending = Array.from({ length: 101 }, (_, i) => ({ ...first, pendingId: String(i) }));
   assert.match(row().context, /101 项待处理/);
-  assert.ok(nodes({ props: row() }).some(n => n.props.children === "99+"));
+  assert.ok(nodes({ props: row() }).some(n => n.props.children?.join?.("") === "101 项"));
+  assert.equal(row().stateKind, "question");
   state.pending = [];
   assert.doesNotMatch(row().context, /本轮失败/);
   state.sessions[0].running = false;
@@ -153,12 +154,15 @@ test("full-width workspace picker, accessible counts and cached rows keep the or
   const host = { workspaces, preferredWorkspaceId: "w", sessionList: state.sessions, sessions: [state.sessions[0], { sessionId: "outside", workspaceId: "retired" }] };
   const cached = renderComponent("CachedHomeSessions");
   const topSection = jsx("WorkbenchBotsSection", {});
-  const view = () => cached({ host, visible: true, topSection, onSelectWorkspace: id => selected.push(id), onOpen: id => opened.push(id) });
+  const view = () => cached({ host, visible: true, topSection, outboxCount: id => id === "B" ? 2 : 0,
+    onSelectWorkspace: id => selected.push(id), onOpen: id => opened.push(id) });
   assert.equal(propsOf(view(), "HomeWorkspacePicker").detail, "2 个已缓存会话");
   const list = propsOf(view(), "FlatList");
   assert.ok(nodes(list.ListHeaderComponent).includes(topSection));
   const row = list.renderItem({ item: list.data[1] }).props;
   assert.equal(row.onManage, undefined);
+  assert.equal(row.stateKind, "draft");
+  assert.equal(row.context, "本机待发 · 2");
   row.onPress();
   assert.deepEqual(opened, ["B"]);
   propsOf(view(), "HomeWorkspacePicker").onPress();
@@ -213,13 +217,37 @@ test("only reorderable peers get a six-dot grip and advertised screen-reader mov
   assert.equal(row().grip, undefined);
 });
 
+test("management menu moves rows across the viewport only within their own group and exposes local outbox counts", async () => {
+  const moves = [];
+  const { state, screen, row } = workbench({ caps: ["session/reorder"], archivedFilter: "show" },
+    { reorderSession: async (...args) => { moves.push(args); } }, { outboxCount: id => id === "A" ? 2 : 0 });
+  state.sessions.splice(1, 0, { sessionId: "archived", workspaceId: "w", archived: true });
+  assert.equal(row().stateKind, "draft");
+  assert.match(row().context, /本机待发 · 2/);
+  row().onManage();
+  const button = title => nodes(screen()).find(n => n.props.title === title)?.props;
+  assert.equal(button("向上移动").disabled, true);
+  button("向下移动").onPress();
+  await tick();
+  assert.deepEqual(moves, [["A", undefined]]);
+  row(2).onManage();
+  const stale = button("向上移动");
+  state.sessions = [...state.sessions];
+  stale.onPress();
+  await tick();
+  assert.equal(moves.length, 1);
+  button("向上移动").onPress();
+  await tick();
+  assert.deepEqual(moves.at(-1), ["B", "A"]);
+});
+
 test("a list-only shared session is manageable by ID and fork confirmation respects revocation and partial success", async () => {
   const writes = [], notices = [];
   const { row, screen, state } = workbench({ mode: "shared", canFork: true, caps: ["session/list", "session/fork", "session/rename"] }, {
     openHistory: async () => assert.fail("history is not permitted"),
     forkSession: async (...args) => { writes.push(args); return "copy"; },
     listSessions: async () => { throw new Error("offline"); },
-  }, { onToast: label => notices.push(label) });
+  }, { onToast: (label, tone) => notices.push([label, tone]) });
   const render = renderComponent("HomeSessionRow", {}, "HomeSessionList");
   const target = propsOf(render(row(1)), "Pressable");
   assert.equal(target.onPress, undefined);
@@ -246,7 +274,7 @@ test("a list-only shared session is manageable by ID and fork confirmation respe
   nodes(sheet()).find(n => n.props.label === "确认分叉").props.onPress();
   await tick();
   assert.deepEqual(writes, [["B", "list"]]);
-  assert.deepEqual(notices, ["会话已分叉，列表或历史暂时无法读取"]);
+  assert.deepEqual(notices, [["会话已分叉，列表或历史暂时无法读取", "warn"]]);
   state.sessions = [state.sessions[0]];
   target.onLongPress();
   assert.equal(sheet(), undefined);

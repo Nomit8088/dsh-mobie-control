@@ -147,6 +147,7 @@ export function Pill({
 /** Solid neutral primary action with secondary and destructive variants. */
 export function ActionButton({
   label,
+  icon,
   onPress,
   variant = "secondary",
   disabled = false,
@@ -155,6 +156,7 @@ export function ActionButton({
   style,
 }: {
   label: string;
+  icon?: ReactNode;
   onPress: () => void;
   variant?: "primary" | "secondary" | "danger";
   disabled?: boolean;
@@ -210,9 +212,11 @@ export function ActionButton({
           backgroundColor: background,
           paddingHorizontal: size === "sm" ? metrics.space.md : metrics.space.lg + 2,
           paddingVertical: size === "sm" ? 9 : 13,
-          minHeight: size === "sm" ? 38 : 46,
+          minHeight: size === "sm" ? 44 : 46,
           borderWidth: 0,
-          borderRadius: size === "sm" ? 14 : 16,
+          borderRadius: size === "sm" ? 22 : 23,
+          flexDirection: "row",
+          gap: icon ? metrics.space.sm : 0,
           alignItems: "center",
           justifyContent: "center",
           opacity: disabled ? 0.45 : pressed ? 0.84 : 1,
@@ -220,7 +224,8 @@ export function ActionButton({
         innerStyle,
       ]}
     >
-      <Text style={text(size === "sm" ? fonts.small : Math.round(14 * fontScale * 2) / 2, { color: ink, weight: "600", textAlign: "center" })}>
+      {icon}
+      <Text style={text(size === "sm" ? fonts.small : Math.round(14 * fontScale * 2) / 2, { color: ink, weight: "600", textAlign: "center", flexShrink: 1 })}>
         {label}
       </Text>
     </ScalePressable>
@@ -327,7 +332,7 @@ export function Badge({ label, tone }: { label: string; tone: BadgeTone }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const map: Record<BadgeTone, { bg: string; fg: string }> = {
-    running: { bg: colors.onlineSoft, fg: colors.online },
+    running: { bg: colors.replyActionTint, fg: colors.replyActionInk },
     idle: { bg: colors.bgPill, fg: colors.textSecondary },
     danger: { bg: colors.dangerSoft, fg: colors.danger },
     online: { bg: colors.onlineSoft, fg: colors.online },
@@ -335,7 +340,7 @@ export function Badge({ label, tone }: { label: string; tone: BadgeTone }) {
     // aliases
     success: { bg: colors.onlineSoft, fg: colors.online },
     alert: { bg: colors.dangerSoft, fg: colors.danger },
-    warn: { bg: colors.bgPill, fg: colors.warn },
+    warn: { bg: colors.v2Sand, fg: colors.warn },
     muted: { bg: colors.bgPill, fg: colors.textTertiary },
   };
   const chosen = map[tone];

@@ -1,15 +1,22 @@
 import { useState, type ReactNode } from "react";
-import { ActivityIndicator, Pressable, Text, useWindowDimensions, View } from "react-native";
+import { Pressable, Text, useWindowDimensions, View } from "react-native";
 import type { InputSelection } from "../../chat/input-trigger.ts";
-import { ArrowUpIcon, ChatBubbleIcon, ChevronDownIcon, MicIcon, PlusIcon, SlidersIcon, StopIcon } from "./icons.tsx";
+import type { SpeechPhase } from "../../contracts/speech.ts";
+import { ArrowUpIcon, ChatBubbleIcon, CheckIcon, ChevronDownIcon, CloseIcon, DraftIcon, InterveneIcon, MicIcon, PlusIcon, QueueIcon, SlidersIcon, SparkIcon, StopIcon, WaveIcon } from "./icons.tsx";
 import { ChatReveal, ComposerInput, useComposerHeight } from "./ChatEffects.tsx";
-import { ScalePressable, useHaptics } from "./Motion.tsx";
+import { BusyIndicator, ScalePressable, useHaptics } from "./Motion.tsx";
 import { text } from "./Primitives.tsx";
 import { PermissionPresetIcon } from "./SessionPermissionPicker.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 const INPUT_MIN_HEIGHT = 44;
 const CAPSULE_INSET = 5;
+const workbenchActions = {
+  send: { icon: ArrowUpIcon, title: "发送", hint: "将消息发送到当前会话" },
+  queue: { icon: QueueIcon, title: "排队", hint: "本轮结束后处理，不打断当前任务" },
+  draft: { icon: DraftIcon, title: "加入待发", hint: "只保存在本机，连接恢复后仍需确认发送" },
+  compact: { icon: SparkIcon, title: "压缩", hint: "压缩会话上下文" },
+};
 
 function compactModelLabel(label: string): string {
   return label.replace(/\s+·\s+routing group$/i, "").replace(/^DeepSeek[\s-]+V4\.1[\s-]+(?=(?:Flash|Pro)\b)/i, "");
@@ -37,7 +44,7 @@ export function ComposerIconButton({ label, hint, children, onPress, onLongPress
 
 /** The capsule is a fixed sibling of the transcript inside the keyboard viewport. */
 export function CodexComposer({ value, onChange, selection, onSelectionChange, onFocusChange, onSend, onStop, stopLabel = "停止生成", stopDisabled = false, onSendOptions, onAttachments, modelControl,
-  threadControl, permissionControl, onVoice, inputLabel = "平台会话消息", sendLabel, voiceLabel = "语音输入", voiceBusy = false, voiceDisabled = false,
+  threadControl, permissionControl, onVoice, inputLabel = "平台会话消息", sendLabel, sendKind, voiceLabel = "语音输入", voicePhase, voiceBusy = false, voiceDisabled = false,
   placeholder, disabled, canSend, sending, bottomInset, accessory, suggestions, dock, expanded = false, maxLength = 4000, privateLayout, compactWhenEmpty }: {
   value: string;
   onChange: (next: string) => void;
@@ -45,7 +52,7 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
   onSelectionChange?: ((selection: InputSelection) => void) | undefined;
   onFocusChange?: ((focused: boolean) => void) | undefined;
   onSend: () => void;
-  /** When set, replaces the send circle in place with a 44dp red stop button. */
+  /** Workbench can still queue a message while running. Other chats replace send with stop. */
   onStop?: (() => void) | undefined;
   stopLabel?: string;
   stopDisabled?: boolean;
@@ -61,7 +68,9 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
   onVoice?: (() => void) | undefined;
   inputLabel?: string;
   sendLabel: string;
+  sendKind?: keyof typeof workbenchActions | "editing";
   voiceLabel?: string;
+  voicePhase?: SpeechPhase;
   voiceBusy?: boolean;
   voiceDisabled?: boolean;
   expanded?: boolean;
@@ -88,19 +97,35 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
   const [composerWidth, setComposerWidth] = useState(0);
   const [measuredHeight, setMeasuredHeight] = useState(INPUT_MIN_HEIGHT);
   const landscape = width > height;
-  const collapsed = (privateLayout ? !privateLayout.hasExtras : compactWhenEmpty) && !expanded && !focused
+  const action = sendKind && sendKind !== "editing" ? workbenchActions[sendKind] : undefined;
+  const collapsed = (privateLayout ? !privateLayout.hasExtras : compactWhenEmpty) && !(action && onStop) && !expanded && !focused
     && !value && !voiceBusy && !canSend && !sending && !permissionControl?.highRisk;
-  const hasToolbar = !collapsed && Boolean(privateLayout || expanded || modelControl || threadControl || permissionControl);
+  const hasToolbar = !collapsed && Boolean(privateLayout || expanded || modelControl || threadControl || permissionControl || action);
   const focusBorder = privateLayout || compactWhenEmpty !== undefined ? colors.replyActionInk : colors.borderStrong;
-  const toolCount = 1 + [onAttachments, onSendOptions, permissionControl, onVoice].filter(Boolean).length;
+  const sendWidth = action ? 46 + Math.ceil(action.title.length * fonts.small * fontScale) : 44;
+  const showPermissionLabel = !!permissionControl && !!sendKind && (permissionControl.highRisk || width >= 320);
+  const permissionWidth = showPermissionLabel ? 44 + Math.ceil(Math.min(permissionControl.label.length, 5) * fonts.small * fontScale) : 44;
+  const stopGap = action && onStop ? 6 : 0;
+  const toolsWidth = sendWidth + stopGap + (permissionControl ? permissionWidth : 0) + [onAttachments, onSendOptions, onVoice, action && onStop].filter(Boolean).length * 44;
   const capsuleCount = Number(modelControl !== undefined) + Number(threadControl !== undefined);
-  const minimumToolbarWidth = (toolCount + capsuleCount) * 44;
+  const allToolsWidth = toolsWidth + capsuleCount * 44;
   // The session list, details, and safe insets can make this column narrower than the window.
   const availableWidth = Math.min(composerWidth || width, width);
+  const inputTools = Number(!!onVoice) + Number(!!onAttachments);
+  // When the large-font toolbar still won't fit, keep permission text visible
+  // and move the whole set of turn actions together, including stop.
+  const separateActions = !!action && allToolsWidth - inputTools * 44 > availableWidth - 12;
+  const actionWidth = sendWidth + stopGap + (Number(!!onSendOptions) + Number(!!onStop)) * 44;
+  // On narrow phones let the input line carry the mic and, if needed, the attachment button.
+  const toolRowWidth = allToolsWidth - (separateActions ? actionWidth : 0);
+  const moveVoice = !!(action && onVoice && toolRowWidth > availableWidth - 32);
+  const moveAttachment = !!(action && onAttachments && toolRowWidth - (moveVoice ? 44 : 0) > availableWidth - 12);
+  const movedWidth = Number(moveVoice) * 44 + Number(moveAttachment) * 44;
+  const minimumToolbarWidth = toolRowWidth - movedWidth;
   const gutter = Math.min(availableWidth <= 355 ? 10 : 14, Math.max(0, Math.floor((availableWidth - minimumToolbarWidth) / 2) - CAPSULE_INSET - 1));
   const innerWidth = availableWidth - 2 * (gutter + CAPSULE_INSET + 1);
   const minInputWidth = Math.max(144, Math.ceil(lineHeight * fontScale * 5));
-  const inlineToolbar = landscape && hasToolbar && !expanded && innerWidth >= minimumToolbarWidth + minInputWidth;
+  const inlineToolbar = landscape && hasToolbar && !expanded && innerWidth >= allToolsWidth + minInputWidth;
   const stacked = hasToolbar && !inlineToolbar;
   // Android reports the wrapped text with both insets already included. Keep them on the first and last lines even when capped.
   const scaledLine = Math.ceil(lineHeight * fontScale);
@@ -113,11 +138,9 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
   const inputHeight = value ? Math.min(contentLimit, Math.max(minHeight, lineFloor, measuredHeight)) : minHeight;
   // Model and topic capsules share the space left by the 44dp tools; each collapses to an icon below 70dp.
   const capsuleSpace = inlineToolbar
-    ? Math.min(160 * Math.max(1, capsuleCount), innerWidth - toolCount * 44 - minInputWidth)
-    : innerWidth - toolCount * 44;
+    ? Math.min(160 * Math.max(1, capsuleCount), innerWidth - toolsWidth - minInputWidth)
+    : innerWidth - toolsWidth + movedWidth + (separateActions ? actionWidth : 0);
   const iconThreshold = 70 * (fonts.small / metrics.font.small) * fontScale;
-  const modeWidth = Math.max(44, Math.ceil(sendLabel.length * fonts.small * fontScale) + 24);
-  const showMode = onSendOptions && !inlineToolbar && capsuleSpace + 44 >= modeWidth + iconThreshold;
   const threadIconOnly = threadControl !== undefined
     && (threadControl.iconOnly === true || capsuleSpace / Math.max(1, capsuleCount) < iconThreshold);
   const threadWidth = threadControl === undefined ? 0
@@ -125,6 +148,9 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
   const modelWidth = capsuleSpace - threadWidth;
   const modelIconOnly = modelWidth < iconThreshold;
   const splitEffort = privateLayout && modelControl?.effort && availableWidth > 370 && modelWidth >= 2.4 * iconThreshold;
+  // Leave the model enough room for a readable name before adding the optional suffix.
+  const effort = modelControl?.effort;
+  const showEffort = effort && !splitEffort && modelWidth >= iconThreshold + (effort.length + 1) * fonts.tiny * fontScale + metrics.space.xs;
   const model = modelControl && <Pressable accessibilityRole="button"
     accessibilityLabel={`${privateLayout ? "对话模型" : "模型设置"}，${modelControl.label}${modelControl.effort && !splitEffort ? `，思考强度 ${modelControl.effort}` : ""}`}
     onPress={modelControl.onPress}
@@ -135,7 +161,7 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
       <Text numberOfLines={1} style={text(fonts.small, { color: colors.textSecondary, flexShrink: 1, minWidth: 0 })}>
         {compactModelLabel(modelControl.label)}
       </Text>
-      {modelControl.effort && !splitEffort && <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.textSecondary, flexShrink: 1 })}>· {modelControl.effort}</Text>}
+      {showEffort && <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.textSecondary })}>· {effort}</Text>}
       <ChevronDownIcon size={12} color={colors.textSecondary} />
     </>}
   </Pressable>;
@@ -164,11 +190,18 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
       <ChevronDownIcon size={12} color={colors.textSecondary} />
     </>}
   </Pressable>;
-  const permission = permissionControl && <ComposerIconButton label={`权限预设，${permissionControl.label}`} onPress={permissionControl.onPress}>
-    <PermissionPresetIcon id={permissionControl.id} size={17} color={permissionControl.highRisk ? colors.danger : colors.textSecondary} />
+  const permissionInk = permissionControl?.highRisk ? colors.danger : colors.textSecondary;
+  const permission = permissionControl && <ComposerIconButton label={`权限预设，${permissionControl.label}`} onPress={permissionControl.onPress} width={permissionWidth}>
+    <View style={{ flexDirection: "row", gap: 3, alignItems: "center" }}>
+      <PermissionPresetIcon id={permissionControl.id} size={17} color={permissionInk} />
+      {showPermissionLabel && <>
+        <Text numberOfLines={1} style={text(fonts.small, { color: permissionInk, flexShrink: 1, weight: permissionControl.highRisk ? "600" : "400" })}>{permissionControl.label}</Text>
+        <ChevronDownIcon size={11} color={permissionInk} />
+      </>}
+    </View>
   </ComposerIconButton>;
   const animatedHeight = useComposerHeight(inputHeight, expanded);
-  const input = <ComposerInput key="editor" accessibilityLabel={inputLabel} accessibilityHint="回车换行，使用发送按钮提交"
+  const input = <ComposerInput key="editor" accessibilityLabel={inputLabel} accessibilityHint={action?.hint ?? (sendKind === "editing" ? "可编辑草稿，恢复后再发送" : "回车换行，使用发送按钮提交")}
     placeholder={placeholder} placeholderTextColor={colors.textTertiary} value={value} onChangeText={onChange}
     editable={!disabled} multiline disableFullscreenUI={landscape} submitBehavior="newline" textAlignVertical="top" underlineColorAndroid="transparent"
     {...(typeof maxLength === "number" ? { maxLength } : {})}
@@ -178,20 +211,22 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
       const measured = Math.ceil(nativeEvent.contentSize.height);
       if (Number.isFinite(measured) && measured > 0) setMeasuredHeight(measured);
     }}
-    style={{ ...(expanded ? { flex: 1, minHeight } : { ...(stacked ? {} : { flex: 1 }), height: animatedHeight }), minWidth: 0, color: colors.text,
+    style={{ ...(expanded ? { flex: 1, minHeight } : { ...(stacked && !sendKind ? {} : { flex: 1 }), height: animatedHeight }), minWidth: 0, color: colors.text,
       fontSize: fonts.title, lineHeight, includeFontPadding: false, paddingLeft: 14, paddingRight: stacked ? 14 : 4, paddingVertical: verticalPadding }} />;
   const attachment = onAttachments && <ComposerIconButton label="添加附件" disabled={privateLayout?.attachmentDisabled} onPress={() => { haptic("selection"); onAttachments(); }}>
     <PlusIcon size={21} color={colors.text} />
   </ComposerIconButton>;
+  const VoiceIcon = voicePhase === "listening" ? CheckIcon : voicePhase === "transcribing" ? WaveIcon : voicePhase === "starting" ? CloseIcon : MicIcon;
   const voice = onVoice && <ComposerIconButton label={voiceLabel} disabled={voiceDisabled} busy={voiceBusy} onPress={onVoice}>
-    <ChatReveal signal={voiceBusy}><MicIcon size={20} color={voiceBusy ? colors.online : colors.text} /></ChatReveal>
+    <ChatReveal signal={voicePhase ?? voiceBusy}><VoiceIcon size={20} color={voiceBusy ? colors.replyActionInk : colors.text} /></ChatReveal>
   </ComposerIconButton>;
-  const send = onStop ? (
+  const stop = onStop && (
     <ScalePressable
       pressedScale={0.94}
       accessibilityRole="button"
       accessibilityLabel={stopLabel}
       accessibilityState={{ disabled: stopDisabled }}
+      containerStyle={stopGap ? { marginRight: stopGap } : undefined}
       disabled={stopDisabled}
       onPress={onStop}
       style={({ pressed }) => ({
@@ -206,10 +241,21 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
     >
       <ChatReveal enter><StopIcon size={14} color={colors.danger} /></ChatReveal>
     </ScalePressable>
-  ) : (
-    <ComposerIconButton label={sending ? "正在发送" : sendLabel} disabled={disabled || !canSend} busy={sending} filled onPress={() => { haptic("light"); onSend(); }}>
+  );
+  const SendIcon = action?.icon ?? ArrowUpIcon;
+  const options = onSendOptions && <ComposerIconButton label="发送选项" width={44} hint="选择排队或立即介入当前回合" disabled={disabled || !canSend || sending} onPress={onSendOptions}>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
+      <InterveneIcon size={18} color={colors.replyActionInk} />
+      <ChevronDownIcon size={10} color={colors.replyActionInk} />
+    </View>
+  </ComposerIconButton>;
+  const send = sendKind === "editing" ? null : !action && stop ? stop : (
+    <ComposerIconButton label={sending ? "正在发送" : sendLabel} hint={action?.hint} disabled={disabled || !canSend || sending} busy={sending} filled width={sendWidth} onPress={() => { haptic("light"); onSend(); }}>
       <ChatReveal enter signal={sending ? "sending" : canSend ? "ready" : "idle"}>
-        {sending ? <ActivityIndicator size="small" color={colors.invert} /> : <ArrowUpIcon size={18} color={colors.invert} />}
+        <View style={{ flexDirection: "row", gap: metrics.space.xs, alignItems: "center" }}>
+          {sending ? <BusyIndicator size="small" color={colors.invert} /> : <SendIcon size={18} color={colors.invert} />}
+          {action && <Text style={text(fonts.small, { color: colors.invert, weight: "600" })}>{action.title}</Text>}
+        </View>
       </ChatReveal>
     </ComposerIconButton>
   );
@@ -225,25 +271,26 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
         backgroundColor: focused ? colors.bg : colors.v2Soft, paddingHorizontal: CAPSULE_INSET,
         paddingVertical: metrics.space.xs, ...(expanded && { flex: 1 }),
         ...(stacked ? {} : { flexDirection: "row", alignItems: inlineToolbar ? "flex-end" : "center" }) }}>
-        {input}
+        {sendKind ? <View style={{ flexDirection: "row", alignItems: "center", ...(!stacked && { flex: 1 }) }}>
+          {input}{moveAttachment && attachment}{moveVoice && voice}
+        </View> : input}
         {hasToolbar ? (
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "flex-end",
             flexWrap: innerWidth < minimumToolbarWidth ? "wrap" : "nowrap" }}>
-            {attachment}
+            {!moveAttachment && attachment}
             {inlineToolbar && model ? <View style={{ width: modelIconOnly ? 44 : modelWidth, flexDirection: "row" }}>{modelButtons}</View> : modelButtons}
             {inlineToolbar && thread ? <View style={{ width: threadWidth, flexDirection: "row" }}>{thread}</View> : thread}
             {!inlineToolbar && !model && (!thread || threadIconOnly) && <View style={{ flex: 1 }} />}
             {permission}
-            {voice}
-            {onSendOptions ? <ComposerIconButton label="发送选项" disabled={disabled || !canSend} onPress={onSendOptions} width={showMode ? modeWidth : 44}>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
-                {showMode && <Text numberOfLines={1} style={text(fonts.small, { color: colors.replyActionInk })}>{sendLabel}</Text>}
-                <ChevronDownIcon size={13} color={colors.replyActionInk} />
-              </View>
-            </ComposerIconButton> : null}
-            {send}
+            {!moveVoice && voice}
+            {!separateActions && options}
+            {!separateActions && action && stop}
+            {!separateActions && send}
           </View>
-        ) : <>{attachment}{voice}{(!collapsed || onStop) && send}</>}
+        ) : <>{!moveAttachment && attachment}{!moveVoice && voice}{(!collapsed || onStop) && send}</>}
+        {hasToolbar && separateActions && <View style={{ flexDirection: "row", flexWrap: "wrap", rowGap: stopGap, justifyContent: "flex-end", alignItems: "center", marginTop: metrics.space.xs }}>
+          {options}{stop}{send}
+        </View>}
       </View>
     </View>
   </View>;

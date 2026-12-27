@@ -3,13 +3,13 @@ import { Pressable, StyleSheet, Text, useWindowDimensions, View } from "react-na
 import type { OfflinePlatformWorkspace } from "../../store/platform-recent.ts";
 import { CardIconTile } from "./FileTypeBadge.tsx";
 import type { WorkspaceGroupKind } from "./home-workspace-tree.ts";
-import { AlertCircleIcon, ArchiveIcon, ChatBubbleIcon, ChevronDownIcon, ChevronRightIcon, DotIcon, FolderIcon, PinIcon, TerminalPromptIcon } from "./icons.tsx";
-import { PulseView, RotatingChevron } from "./Motion.tsx";
+import { AlertCircleIcon, ArchiveIcon, ChatBubbleIcon, ChecklistIcon, ChevronDownIcon, ChevronRightIcon, DotIcon, DraftIcon, FolderIcon, PinIcon, QuestionCircleIcon, SuccessIcon, TimelineIcon } from "./icons.tsx";
+import { RotatingChevron } from "./Motion.tsx";
 import { text } from "./Primitives.tsx";
 import { CodexSheet, SheetRow } from "./Sheet.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
-export type SessionRowStateKind = "idle" | "running" | "pending" | "pinned" | "archived";
+export type SessionRowStateKind = "idle" | "running" | "pending" | "question" | "pinned" | "archived" | "draft" | "success" | "failed";
 
 export function HomeWorkspacePicker({ title, detail, onPress, disabled = false }: {
   title: string;
@@ -30,7 +30,9 @@ export function HomeWorkspacePicker({ title, detail, onPress, disabled = false }
       borderBottomColor: colors.border,
       opacity: disabled ? 0.5 : 1,
     }]}>
-    <FolderIcon size={19} color={colors.textSecondary} />
+    <CardIconTile size={34} style={{ backgroundColor: colors.v2Soft, borderWidth: 0, borderRadius: 10 }}>
+      <FolderIcon size={19} color={colors.textSecondary} />
+    </CardIconTile>
     <Text numberOfLines={1} ellipsizeMode="middle" style={text(fonts.body, { color: colors.text, weight: "600", flex: 1, minWidth: 0 })}>{title}</Text>
     {showCount && <Text numberOfLines={1} style={text(fonts.small, { color: colors.textSecondary, maxWidth: "42%" })}>{detail}</Text>}
     <ChevronDownIcon size={15} color={colors.textSecondary} />
@@ -73,8 +75,12 @@ export function HomeSessionHeading({ title, count, trailing }: { title: string; 
 function SessionLeadingIcon({ stateKind, size }: { stateKind: SessionRowStateKind; size: number }) {
   const colors = useCodexColors();
   const [Icon, backgroundColor, color] = ({
-    pending: [AlertCircleIcon, colors.v2Sand, colors.v2Amber],
-    running: [TerminalPromptIcon, colors.v2Mint, colors.v2Green],
+    pending: [ChecklistIcon, colors.v2Sand, colors.v2Amber],
+    question: [QuestionCircleIcon, colors.v2Tint, colors.replyActionInk],
+    running: [TimelineIcon, colors.v2Mint, colors.v2Green],
+    draft: [DraftIcon, colors.v2Soft, colors.textSecondary],
+    success: [SuccessIcon, colors.v2Mint, colors.v2Green],
+    failed: [AlertCircleIcon, colors.v2Soft, colors.danger],
     pinned: [PinIcon, colors.v2Tint, colors.replyActionInk],
     archived: [ArchiveIcon, colors.v2Soft, colors.textTertiary],
     idle: [ChatBubbleIcon, colors.v2Soft, colors.textSecondary],
@@ -162,9 +168,7 @@ export function HomeWorkspaceGroupHeader({
         )}
         {runningCount > 0 && (
           <View style={[styles.groupLivePill, { backgroundColor: colors.bgPill }]}>
-            <PulseView active minOpacity={0.4} duration={900}>
-              <DotIcon size={6} color={colors.online} />
-            </PulseView>
+            <DotIcon size={6} color={colors.online} />
             <Text style={text(fonts.micro, { color: colors.online, weight: "600" })}>{runningCount}</Text>
           </View>
         )}
@@ -257,6 +261,7 @@ export function HomeSessionRow({ title, context, timeLabel, stateKind, muted, di
           </View>
           {hasMeta(children) && <View style={styles.rowMeta}>{children}</View>}
         </View>
+        {!disabled && !reserveGrip && !grip && <ChevronRightIcon size={14} color={colors.textTertiary} />}
       </Pressable>
       {grip}
       {!treeLine?.isLast && <View pointerEvents="none" style={[styles.separator, {

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { FlatList, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import type { TimelineAction, TimelineAnnotation, TimelineTree } from "@dsh-mobile/protocol";
-import { AlertCircleIcon, CheckIcon, ChevronDownIcon, ChevronRightIcon, ClockIcon } from "./icons.tsx";
+import { AlertCircleIcon, ChevronDownIcon, ChevronRightIcon, ClockIcon, PauseIcon, SuccessIcon } from "./icons.tsx";
 import { MarkdownBlock } from "./MarkdownBlock.tsx";
 import { ActionButton, text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
@@ -44,17 +44,17 @@ export function TimelineTasks({ tree, trees, select, model, open }: {
           </Text>
         </Pressable>)}
       </ScrollView>}
-      {model.total > 0 && <View style={[styles.line, { flexWrap: "wrap" }]}>
-        <Text style={muted}>{`已完成 ${model.completed} / ${model.total} 项`}</Text>
-        <View style={[styles.line, { flexGrow: 1, minWidth: "42%" }]} accessible accessibilityRole="progressbar"
+      {model.total > 0 && <View style={{ borderWidth: 1, borderColor: colors.border, borderRadius: 18, padding: metrics.space.lg, gap: 10 }}>
+        <Text style={text(fonts.title, { color: colors.text, weight: "600" })}>{`已完成 ${model.completed} / ${model.total} 项`}</Text>
+        <View style={styles.line} accessible accessibilityRole="progressbar"
           accessibilityLabel="加权进度" accessibilityValue={{ text: percent(model.progress) }}>
           <View style={{ flex: 1, flexDirection: "row", minWidth: 48, gap: 4 }}>
             {Array.from({ length: segments }, (_, i) => <View key={i} style={[styles.track, { backgroundColor: colors.border }]}>
-              <View style={{ height: 5, borderRadius: 3, backgroundColor: colors.replyActionInk,
+              <View style={{ height: 5, borderRadius: 3, backgroundColor: colors.v2Green,
                 width: `${Math.min(1, Math.max(0, model.progress * segments - i)) * 100}%` }} />
             </View>)}
           </View>
-          <Text style={text(fonts.small, { color: colors.replyActionInk, weight: "600", fontVariant: ["tabular-nums"] })}>
+          <Text style={text(fonts.small, { color: colors.v2Green, weight: "600", fontVariant: ["tabular-nums"] })}>
             {`加权 ${percent(model.progress)}`}
           </Text>
         </View>
@@ -76,7 +76,7 @@ export function TimelineTasks({ tree, trees, select, model, open }: {
       const { task, group, depth, status } = row;
       const closed = collapsed.has(task.id);
       const active = status === "active", done = status === "done";
-      const ink = active ? colors.replyActionInk : status === "blocked" || status === "paused" ? colors.v2Amber : colors.textSecondary;
+      const ink = done ? colors.v2Green : active ? colors.replyActionInk : status === "blocked" || status === "paused" ? colors.v2Amber : colors.textSecondary;
       const level = Math.min(depth, 3);
       const next = rows[index + 1];
       const time = done && !group && task.updatedAt > 0 ? reportTime(task.updatedAt, new Date(task.updatedAt).toDateString() !== today) : "";
@@ -106,9 +106,9 @@ export function TimelineTasks({ tree, trees, select, model, open }: {
         </Pressable> : <View style={styles.marker}>
           {active ? <View style={[styles.circle, { borderWidth: 2, borderColor: ink }]}>
             <View style={{ width: 11, height: 11, borderRadius: 6, backgroundColor: ink }} />
-          </View> : done ? <View style={[styles.circle, { backgroundColor: colors.v2Mint }]}><CheckIcon color={colors.v2Green} /></View>
-            : status === "blocked" ? <AlertCircleIcon size={20} color={ink} /> : status === "paused" ? <ClockIcon size={20} color={ink} />
-              : <View style={[styles.circle, { borderWidth: 1.5, borderColor: colors.textTertiary }]} />}
+          </View> : done ? <SuccessIcon size={20} color={ink} />
+            : status === "blocked" ? <AlertCircleIcon size={20} color={ink} /> : status === "paused" ? <PauseIcon size={20} color={ink} />
+              : <ClockIcon size={19} color={ink} />}
         </View>}
         <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityHint="查看任务详情与讨论" onPress={() => open(task.id)}
           hitSlop={group ? undefined : { left: 44 }}
@@ -117,8 +117,9 @@ export function TimelineTasks({ tree, trees, select, model, open }: {
             <Text numberOfLines={2} style={text(active ? fonts.header : fonts.title, { color: done ? colors.textSecondary : colors.text,
               weight: group || active ? "600" : "400", flexGrow: 1, flexBasis: "52%", minWidth: 0 })}>{task.title}</Text>
             <Text style={text(fonts.small, { color: ink, weight: active ? "600" : "400", fontVariant: ["tabular-nums"] })}>
-              {time || [statusLabels[status], progress].filter(Boolean).join(" · ")}
+              {[statusLabels[status], progress, time].filter(Boolean).join(" · ")}
             </Text>
+            <ChevronRightIcon color={colors.textSecondary} size={12} />
           </View>
           {!!meta && <Text style={muted}>{meta}</Text>}
           {!!preview && <Text numberOfLines={active || status === "blocked" ? 3 : 1}

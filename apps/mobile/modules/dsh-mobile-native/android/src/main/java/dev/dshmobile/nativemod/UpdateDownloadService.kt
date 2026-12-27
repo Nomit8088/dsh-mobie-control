@@ -127,11 +127,11 @@ class UpdateDownloadService : Service() {
     val status = snapshot?.get("status") as? String ?: "downloading"
     val received = (snapshot?.get("receivedBytes") as? Number)?.toLong() ?: 0L
     val total = (snapshot?.get("totalBytes") as? Number)?.toLong() ?: 0L
-    val title = when (status) {
-      "ready" -> "更新已下载，可安装"
-      "failed" -> "更新下载未完成"
-      "verifying" -> "正在校验更新"
-      else -> "正在下载更新"
+    val (icon, title) = when (status) {
+      "ready" -> R.drawable.ic_cetus_ready to "更新已下载，可安装"
+      "failed" -> R.drawable.ic_cetus_failed to "更新下载未完成"
+      "verifying" -> R.drawable.ic_cetus_verifying to "正在校验更新"
+      else -> R.drawable.ic_cetus_download to "正在下载更新"
     }
     val text = when (status) {
       "ready" -> "点击返回应用安装更新"
@@ -140,7 +140,7 @@ class UpdateDownloadService : Service() {
       else -> if (total > 0) "${received * 100 / total}% · ${received / 1024} / ${total / 1024} KiB" else "正在准备下载"
     }
     return NotificationCompat.Builder(this, CHANNEL_ID)
-      .setSmallIcon(android.R.drawable.stat_sys_download)
+      .setSmallIcon(icon)
       .setContentTitle(title)
       .setContentText(text)
       .setOnlyAlertOnce(true)
@@ -153,8 +153,7 @@ class UpdateDownloadService : Service() {
           setContentIntent(PendingIntent.getActivity(this@UpdateDownloadService, 0, launch,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
         }
-        if (status == "downloading") setProgress(1000, if (total > 0) (received * 1000 / total).toInt().coerceIn(0, 1000) else 0, total <= 0)
-        else if (status == "verifying") setProgress(0, 0, true)
+        if (status == "downloading" && total > 0) setProgress(1000, (received * 1000 / total).toInt().coerceIn(0, 1000), false)
       }
       .build()
   }

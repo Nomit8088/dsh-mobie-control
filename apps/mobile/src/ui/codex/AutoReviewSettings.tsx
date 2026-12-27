@@ -4,7 +4,7 @@ import type { BotAutoReviewSettings, BotReviewTrust } from "@dsh-mobile/protocol
 import { reviewRouteLabels } from "../../chat/private-approval.ts";
 import { localReviewNotes, reviewChoice, reviewIssue, type AutoReviewChange, type ReadyReview } from "../../store/bot-auto-review.ts";
 import type { BotStore } from "../../store/bot-store.ts";
-import { ChevronDownIcon, PermissionReadOnlyIcon } from "./icons.tsx";
+import { ChevronDownIcon, ReceiptIcon } from "./icons.tsx";
 import { ActionButton, Hint, text } from "./Primitives.tsx";
 import { CodexSheet, SheetRow } from "./Sheet.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
@@ -88,11 +88,11 @@ export function AutoReviewSettings({ store, turnId, onDetailChange }: Props) {
       style={{ minHeight: 44, flexShrink: 1, justifyContent: "center" }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 10, paddingVertical: 7,
         borderRadius: metrics.radius.chip, backgroundColor: colors.replyActionTint }}>
-        <PermissionReadOnlyIcon size={16} color={colors.replyActionInk} />
+        <ReceiptIcon size={16} color={colors.replyActionInk} />
         <Text style={text(fonts.tiny, { color: colors.replyActionInk, weight: "600", flexShrink: 1 })}>{label}</Text>
         <ChevronDownIcon size={11} color={colors.replyActionInk} />
       </View>
-    </Pressable> : <SheetRow icon={<PermissionReadOnlyIcon size={19} />} title="电脑操作审批"
+    </Pressable> : <SheetRow icon={<ReceiptIcon size={19} />} title="电脑操作审批"
       note={ready ? label : "浏览器审批与审核方式"} onPress={show} />}
     {open && <CodexSheet visible bottomInset={0} onClose={() => setOpen(false)} onBack={subpage ? back : undefined}
       title={subpage === "grant" ? "信任本次任务" : subpage === "smart" ? smart ? "更改审核方式" : "开启智能审批"

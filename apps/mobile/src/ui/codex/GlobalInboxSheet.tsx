@@ -1,4 +1,5 @@
-import { ActivityIndicator, Pressable, Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
+import { BusyIndicator } from "./Motion.tsx";
 import type {
   PlatformHostOverview,
   PlatformHostOverviewPendingItem,
@@ -125,7 +126,7 @@ export function GlobalInboxSheet({
                         <Badge label={item.hostTitle} tone="idle" />
                       </View>
                       {isOpening ? (
-                        <ActivityIndicator size="small" color={colors.text} />
+                        <BusyIndicator size="small" color={colors.text} />
                       ) : (
                         <ChevronRightIcon color={colors.textSecondary} />
                       )}
@@ -179,7 +180,7 @@ export function GlobalInboxSheet({
                       </Text>
                     </View>
                     {isOpening ? (
-                      <ActivityIndicator size="small" color={colors.text} />
+                      <BusyIndicator size="small" color={colors.text} />
                     ) : (
                       <ChevronRightIcon color={colors.textSecondary} />
                     )}
@@ -245,7 +246,7 @@ export function GlobalInboxSheet({
                         {statusText}
                       </Text>
                     </View>
-                    {summary === "loading" && <ActivityIndicator size="small" color={colors.textSecondary} />}
+                    {summary === "loading" && <BusyIndicator size="small" color={colors.textSecondary} />}
                   </View>
                 );
               })}

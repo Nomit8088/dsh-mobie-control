@@ -11,17 +11,23 @@
  *  - Expired / stale previews expose one-tap「重新核对」in both the sheet and inline card.
  *  - Responsive scroll height + sticky footer for short screens (T24) and light/dark contrast.
  */
-import { useRef, type ComponentRef } from "react";
-import { Pressable, ScrollView, Text, useWindowDimensions, View } from "react-native";
+import { useRef, useState, type ComponentRef } from "react";
+import { AccessibilityInfo, Pressable, ScrollView, Text, useWindowDimensions, View } from "react-native";
 import type { DispatchModelChoice, DispatchModelOption, DispatchTargetOption } from "@dsh-mobile/protocol";
 import type { PrivateDispatchController, DispatchSheetState } from "../../store/private-dispatch.ts";
+import { useTheme } from "../../theme/ThemeProvider.tsx";
 import {
   AlertCircleIcon,
+  ArrowUpIcon,
   CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
+  ClockIcon,
   FolderIcon,
   LaptopIcon,
+  QuestionCircleIcon,
+  ReceiptIcon,
+  RefreshIcon,
   SparkIcon,
   ThinkIcon,
 } from "./icons.tsx";
@@ -105,6 +111,10 @@ export function PendingDispatchCard({
   const amberInk = colors.v2Amber ?? colors.warn;
 
   const stale = state.expired || Boolean(state.needsRefresh) || preview.expiresAt <= Date.now();
+  const uncertain = !!state.unverifiedOperationId;
+  const waiting = state.confirming;
+  const title = uncertain ? "派发结果待核实" : waiting ? "等待派发回执" : stale ? "派发预览已失效" : "派发前核对";
+  const StatusIcon = uncertain ? QuestionCircleIcon : waiting ? ClockIcon : stale ? AlertCircleIcon : ReceiptIcon;
   const hostLabel = preview.hostName || preview.target.hostId;
   const wsLabel = preview.workspaceName || preview.target.workspaceId;
   const sessionLabel = preview.target.mode === "create" ? "新建会话" : `续发 · ${preview.sessionName ?? preview.target.sessionId}`;
@@ -132,32 +142,26 @@ export function PendingDispatchCard({
     >
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`${stale ? "预览已过期，重新核对派发" : "查看待确认派发"}，${summarizeTask(preview.instruction)}`}
+        accessibilityLabel={`${title}，${summarizeTask(preview.instruction)}`}
+        disabled={waiting || state.busy}
         onPress={handleOpen}
         style={{ gap: 7 }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <View style={{
-            width: 26, height: 26, borderRadius: 8,
-            backgroundColor: stale ? sandBg : tintBg,
+            width: 40, height: 40, borderRadius: 13,
+            backgroundColor: stale || uncertain ? sandBg : tintBg,
             alignItems: "center", justifyContent: "center",
           }}>
-            {stale ? <AlertCircleIcon size={15} color={amberInk} /> : <LaptopIcon size={15} color={accentInk} />}
+            <StatusIcon size={21} color={stale || uncertain ? amberInk : accentInk} />
           </View>
           <View style={{ flex: 1, minWidth: 0 }}>
             <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600" })}>
-              {stale ? "派发预览已过期" : "待确认派发电脑任务"}
+              {title}
             </Text>
+            <Text style={text(fonts.tiny, { color: colors.textSecondary })}>配置版本 {preview.revision}</Text>
           </View>
-          <View style={{
-            paddingHorizontal: 8, paddingVertical: 3, borderRadius: 999,
-            backgroundColor: stale ? sandBg : tintBg,
-          }}>
-            <Text style={text(fonts.micro, { color: stale ? amberInk : accentInk, weight: "600" })}>
-              {stale ? "需重新核对" : "等待确认"}
-            </Text>
-          </View>
-          <ChevronRightIcon size={13} color={colors.textSecondary} />
+          {!waiting && <ChevronRightIcon size={13} color={colors.textSecondary} />}
         </View>
 
         <Text numberOfLines={2} style={text(fonts.small, { color: colors.text, lineHeight: 20 })}>
@@ -177,7 +181,9 @@ export function PendingDispatchCard({
         </View>
       </Pressable>
 
-      <View style={{ flexDirection: "row", gap: 8 }}>
+      {uncertain ? <VerifyDispatch controller={controller} operationId={state.unverifiedOperationId!} /> : waiting ? (
+        <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: amberInk })}>正在提交派发，请等待回执…</Text>
+      ) : <View style={{ flexDirection: "row", gap: 8 }}>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="取消本次派发"
@@ -185,7 +191,7 @@ export function PendingDispatchCard({
           onPress={() => void controller.dismiss()}
           style={({ pressed }) => ({
             flex: 1,
-            minHeight: 38,
+            minHeight: 44,
             borderRadius: 11,
             backgroundColor: softBg,
             alignItems: "center",
@@ -202,7 +208,7 @@ export function PendingDispatchCard({
           onPress={handleOpen}
           style={({ pressed }) => ({
             flex: 1.6,
-            minHeight: 38,
+            minHeight: 44,
             borderRadius: 11,
             backgroundColor: actionBg,
             alignItems: "center",
@@ -214,9 +220,25 @@ export function PendingDispatchCard({
             {stale ? "重新核对" : "查看并确认"}
           </Text>
         </Pressable>
-      </View>
+      </View>}
     </View>
   );
+}
+
+function VerifyDispatch({ controller, operationId }: { controller: PrivateDispatchController; operationId: string }) {
+  const [state, setState] = useState<"idle" | "busy" | "unresolved">("idle");
+  const colors = useCodexColors();
+  const verify = async () => {
+    setState("busy");
+    try { await controller.reconcilePending(operationId); }
+    catch { /* The original journal entry remains available for the next check. */ }
+    if (controller.getSnapshot().sheet.unverifiedOperationId === operationId) setState("unresolved");
+  };
+  return <>
+    {state === "unresolved" && <Hint accessibilityLiveRegion="polite">尚未查到这次派发的回执，请稍后再核实。</Hint>}
+    <ActionButton label={state === "busy" ? "正在核实…" : "核实原请求"} disabled={state === "busy"}
+      icon={<RefreshIcon size={16} color={colors.text} />} onPress={() => void verify()} />
+  </>;
 }
 
 export function DispatchSheet({
@@ -233,7 +255,16 @@ export function DispatchSheet({
   const { height: windowHeight } = useWindowDimensions();
   const sheetBodyMaxHeight = Math.max(300, Math.min(580, Math.round((windowHeight || 800) * 0.76)));
   const scrollRef = useRef<ComponentRef<typeof ScrollView> | null>(null);
-  const modelEffortY = useRef(0);
+  const { reduceMotion } = useTheme();
+  const effortPosition = useRef({ section: 0, panel: 0, control: 0 });
+  const effortHeading = useRef<ComponentRef<typeof Text>>(null);
+  const focusEffort = () => {
+    const { section, panel, control } = effortPosition.current;
+    scrollRef.current?.scrollTo({ y: section + panel + control, animated: !reduceMotion });
+    requestAnimationFrame(() => {
+      if (effortHeading.current) AccessibilityInfo.sendAccessibilityEvent(effortHeading.current, "focus");
+    });
+  };
   const {
     preview,
     expired,
@@ -265,6 +296,8 @@ export function DispatchSheet({
     : undefined;
 
   const needsRecheck = Boolean(expired || needsRefresh || (preview && preview.expiresAt <= Date.now()));
+  const editingDisabled = busy || confirming || modelsBusy;
+  const checkDisabled = editingDisabled || needsRecheck || !preview?.ready || !preview.choice;
   const modelPanelOpen = activePicker === "model"
     || !selectedModel
     || state.needsEffortScroll
@@ -273,11 +306,7 @@ export function DispatchSheet({
   const canConfirm = Boolean(
     preview
     && !reselectingTarget
-    && preview.ready
-    && preview.choice
-    && !needsRecheck
-    && !busy
-    && !confirming
+    && !checkDisabled
     && (!preview.needsSecondCheck || secondCheckConfirmed),
   );
 
@@ -286,7 +315,7 @@ export function DispatchSheet({
   };
 
   const sheetTitle = preview && !reselectingTarget
-    ? "派发电脑任务"
+    ? state.unverifiedOperationId ? "派发结果待核实" : confirming ? "等待派发回执" : "派发前核对"
     : state.optionStep === "host"
       ? "选择目标电脑"
       : state.optionStep === "workspace"
@@ -301,7 +330,7 @@ export function DispatchSheet({
       visible={state.open}
       bottomInset={bottomInset}
       title={sheetTitle}
-      subtitle={!preview || reselectingTarget ? "确认前不会创建会话、修改配置或执行任务" : undefined}
+      subtitle={!preview || reselectingTarget ? "确认前不会创建会话、修改配置或执行任务" : `配置版本 ${preview.revision}`}
       onClose={() => controller.minimize()}
       scroll={false}
     >
@@ -321,7 +350,16 @@ export function DispatchSheet({
             </View>
           ) : null}
 
-          {!preview || reselectingTarget ? (
+          {(state.unverifiedOperationId || confirming) && preview ? (
+            <View style={{ gap: 10 }}>
+              {confirming && <View style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
+                <ClockIcon size={20} color={amberInk} />
+                <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: amberInk, flex: 1 })}>正在提交派发，请等待回执…</Text>
+              </View>}
+              <Text style={text(fonts.small, { color: colors.text })}>{hostLabel} · {workspaceLabel} · {shortModelName(preview.catalog.models, preview.pick)}</Text>
+              <Text selectable style={text(fonts.small, { color: colors.textSecondary })}>{preview.instruction}</Text>
+            </View>
+          ) : !preview || reselectingTarget ? (
             <View style={{ gap: 6 }}>
               {state.options.map(option => (
                 <SheetRow
@@ -333,7 +371,7 @@ export function DispatchSheet({
               {state.optionsNextCursor ? (
                 <ActionButton label={busy ? "加载中…" : "加载更多"} disabled={busy} onPress={() => void controller.loadMoreOptions()} />
               ) : null}
-              {!busy && !state.options.length ? <Hint>暂无可用目标</Hint> : null}
+              {!state.options.length && !state.error ? <Hint>{busy ? "正在读取派发目标…" : "暂无可用目标"}</Hint> : null}
               {reselectingTarget ? (
                 <ActionButton label="返回当前预览" onPress={() => controller.cancelTargetReselect()} />
               ) : null}
@@ -341,6 +379,7 @@ export function DispatchSheet({
           ) : (
             <>
               {/* Task summary box — tap directly to expand/collapse full dispatch instruction */}
+              {state.anchor?.draftSnapshot && <Hint>只带入当前话题的正文，引用和附件仍留在草稿中。</Hint>}
               <Pressable
                 accessibilityRole="button"
                 accessibilityState={{ expanded: instructionExpanded }}
@@ -373,7 +412,8 @@ export function DispatchSheet({
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={`目标电脑，当前 ${hostLabel}`}
-                  disabled={busy || confirming}
+                  accessibilityState={{ expanded: activePicker === "host", disabled: editingDisabled }}
+                  disabled={editingDisabled}
                   onPress={() => void controller.openFieldPicker("host")}
                   style={{ minHeight: 46, flexDirection: "row", alignItems: "center", gap: 9 }}
                 >
@@ -396,7 +436,7 @@ export function DispatchSheet({
                           accessibilityState={{ selected: active }}
                           onPress={() => void controller.switchHost(hostOpt.optionId)}
                           style={{
-                            minHeight: 42,
+                            minHeight: 44,
                             borderRadius: 11,
                             paddingHorizontal: 12,
                             flexDirection: "row",
@@ -422,7 +462,8 @@ export function DispatchSheet({
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={`工作区，当前 ${workspaceLabel}`}
-                  disabled={busy || confirming}
+                  accessibilityState={{ expanded: activePicker === "workspace", disabled: editingDisabled }}
+                  disabled={editingDisabled}
                   onPress={() => void controller.openFieldPicker("workspace")}
                   style={{ minHeight: 46, flexDirection: "row", alignItems: "center", gap: 9 }}
                 >
@@ -445,7 +486,7 @@ export function DispatchSheet({
                           accessibilityState={{ selected: active }}
                           onPress={() => void controller.switchWorkspace(wsOpt.optionId)}
                           style={{
-                            minHeight: 42,
+                            minHeight: 44,
                             borderRadius: 11,
                             paddingHorizontal: 12,
                             flexDirection: "row",
@@ -475,13 +516,13 @@ export function DispatchSheet({
                     return (
                       <Pressable
                         key={mode}
-                        accessibilityRole="button"
-                        accessibilityState={{ selected }}
-                        disabled={busy || confirming}
+                        accessibilityRole="radio"
+                        accessibilityState={{ checked: selected, disabled: editingDisabled }}
+                        disabled={editingDisabled}
                         onPress={() => void controller.switchSessionMode(mode)}
                         style={{
                           flex: 1,
-                          minHeight: 36,
+                          minHeight: 44,
                           borderRadius: 10,
                           alignItems: "center",
                           justifyContent: "center",
@@ -503,10 +544,10 @@ export function DispatchSheet({
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel="切换已有会话"
-                    disabled={busy || confirming}
+                    disabled={editingDisabled}
                     onPress={() => void controller.switchSessionMode("continue")}
                     style={{
-                      minHeight: 40,
+                      minHeight: 44,
                       borderRadius: 11,
                       paddingHorizontal: 12,
                       flexDirection: "row",
@@ -539,7 +580,7 @@ export function DispatchSheet({
                           accessibilityState={{ selected: active }}
                           onPress={() => void controller.switchSession(sessOpt)}
                           style={{
-                            minHeight: 42,
+                            minHeight: 44,
                             borderRadius: 11,
                             paddingHorizontal: 12,
                             paddingVertical: 7,
@@ -569,14 +610,14 @@ export function DispatchSheet({
 
               {/* Unified Model & Thinking Effort row + single expandable panel */}
               <View
-                onLayout={e => { modelEffortY.current = e.nativeEvent.layout.y; }}
+                onLayout={e => { effortPosition.current.section = e.nativeEvent.layout.y; }}
                 style={{ borderBottomWidth: 1, borderBottomColor: colors.border, paddingBottom: modelPanelOpen ? 10 : 0 }}
               >
                 <Pressable
                   accessibilityRole="button"
                   accessibilityState={{ expanded: modelPanelOpen }}
                   accessibilityLabel={`模型与思考，当前 ${shortModelName(preview.catalog.models, preview.pick)}，思考 ${effortShortText(preview.choice)}`}
-                  disabled={busy || confirming}
+                  disabled={editingDisabled}
                   onPress={() => void controller.openFieldPicker("model")}
                   style={{ minHeight: 48, flexDirection: "row", alignItems: "center", gap: 9 }}
                 >
@@ -589,7 +630,7 @@ export function DispatchSheet({
                 </Pressable>
 
                 {modelPanelOpen ? (
-                  <View style={{ gap: 10, paddingTop: 2 }}>
+                  <View onLayout={e => { effortPosition.current.panel = e.nativeEvent.layout.y; }} style={{ gap: 10, paddingTop: 2 }}>
                     {preview.reasonCode === "default_fallback" ? (
                       <View style={{ backgroundColor: sandBg, borderRadius: 10, padding: 9 }}>
                         <Text style={text(fonts.tiny, { color: amberInk })}>
@@ -603,7 +644,7 @@ export function DispatchSheet({
                         <Hint accessibilityLiveRegion="assertive" style={{ color: amberInk }}>
                           原思考强度在当前模型不可用，请重新选择后再确认。
                         </Hint>
-                        <ActionButton label="定位到思考强度" size="sm" onPress={() => scrollRef.current?.scrollTo({ y: modelEffortY.current, animated: true })} />
+                        <ActionButton label="定位到思考强度" onPress={focusEffort} />
                       </View>
                     ) : null}
 
@@ -614,12 +655,12 @@ export function DispatchSheet({
                         return (
                           <Pressable
                             key={`${model.provider}/${model.model}`}
-                            accessibilityRole="button"
-                            accessibilityState={{ selected: active }}
-                            disabled={busy || confirming}
+                            accessibilityRole="radio"
+                            accessibilityState={{ checked: active, disabled: editingDisabled }}
+                            disabled={editingDisabled}
                             onPress={() => void controller.reviseModel(model)}
                             style={{
-                              minHeight: 42,
+                              minHeight: 44,
                               borderRadius: 11,
                               paddingHorizontal: 12,
                               paddingVertical: 7,
@@ -653,11 +694,12 @@ export function DispatchSheet({
                     </View>
 
                     {/* Thinking Effort segmented control inside the same panel */}
-                    <View style={{ gap: 6, paddingTop: 2 }}>
+                    <View onLayout={e => { effortPosition.current.control = e.nativeEvent.layout.y; }} style={{ gap: 6, paddingTop: 2 }}>
                       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                         <ThinkIcon size={15} color={colors.textSecondary} />
-                        <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>思考强度</Text>
+                        <Text ref={effortHeading} accessible accessibilityRole="header" style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>思考强度</Text>
                       </View>
+                      {state.needsEffortScroll && <Hint style={{ color: amberInk }}>请选择当前模型支持的强度。</Hint>}
                       {selectedModel ? (
                         selectedModel.effortSupport === "unsupported" ? (
                           <View style={{ backgroundColor: softBg, borderRadius: 11, paddingHorizontal: 12, paddingVertical: 9 }}>
@@ -667,15 +709,15 @@ export function DispatchSheet({
                           <Hint>当前无法核实该模型支持的思考强度，请选择其他模型。</Hint>
                         ) : (
                           <View style={{ gap: 6 }}>
-                            <View style={{ flexDirection: "row", backgroundColor: softBg, borderRadius: 13, padding: 3, gap: 3 }}>
+                            <View style={{ flexDirection: "row", flexWrap: "wrap", backgroundColor: softBg, borderRadius: 13, padding: 3, gap: 3 }}>
                               {selectedModel.efforts.map(level => {
                                 const isSelected = preview.choice?.effortMode === "explicit" && preview.choice.reasoningEffort === level;
                                 return (
                                   <Pressable
                                     key={level}
-                                    accessibilityRole="button"
-                                    accessibilityState={{ selected: isSelected }}
-                                    disabled={busy || confirming}
+                                    accessibilityRole="radio"
+                                    accessibilityState={{ checked: isSelected, disabled: editingDisabled }}
+                                    disabled={editingDisabled}
                                     onPress={() => selectEffort(selectedModel, {
                                       provider: selectedModel.provider,
                                       model: selectedModel.model,
@@ -683,8 +725,9 @@ export function DispatchSheet({
                                       reasoningEffort: level,
                                     })}
                                     style={{
-                                      flex: 1,
-                                      minHeight: 36,
+                                      flexGrow: 1,
+                                      minWidth: 44,
+                                      minHeight: 44,
                                       borderRadius: 10,
                                       alignItems: "center",
                                       justifyContent: "center",
@@ -704,22 +747,26 @@ export function DispatchSheet({
                             </View>
                             {selectedModel.defaultEffort ? (
                               <Pressable
-                                accessibilityRole="button"
-                                accessibilityState={{ selected: preview.choice?.effortMode === "default" }}
-                                disabled={busy || confirming}
+                                accessibilityRole="radio"
+                                accessibilityState={{ checked: preview.choice?.effortMode === "default", disabled: editingDisabled }}
+                                disabled={editingDisabled}
                                 onPress={() => selectEffort(selectedModel, {
                                   provider: selectedModel.provider,
                                   model: selectedModel.model,
                                   effortMode: "default",
                                   effectiveDefault: selectedModel.defaultEffort!,
                                 })}
-                                style={{ alignSelf: "flex-start", paddingVertical: 2 }}
+                                style={{ flexDirection: "row", alignItems: "center", minHeight: 44, gap: 8 }}
                               >
+                                <View style={{ width: 18, height: 18, borderRadius: 9, alignItems: "center", justifyContent: "center", borderWidth: 1.5,
+                                  borderColor: preview.choice?.effortMode === "default" ? accentInk : colors.textSecondary }}>
+                                  {preview.choice?.effortMode === "default" && <View style={{ width: 10, height: 10, borderRadius: 5, backgroundColor: accentInk }} />}
+                                </View>
                                 <Text style={text(fonts.tiny, {
+                                  flex: 1,
                                   color: preview.choice?.effortMode === "default" ? accentInk : colors.textSecondary,
                                   weight: preview.choice?.effortMode === "default" ? "600" : "400",
                                 })}>
-                                  {preview.choice?.effortMode === "default" ? "● " : "○ "}
                                   沿用默认强度（当前为 {effortLabel(selectedModel.defaultEffort)}）
                                 </Text>
                               </Pressable>
@@ -740,7 +787,7 @@ export function DispatchSheet({
 
               {/* Safety & scope disclosure (compact) */}
               <View style={{ gap: 3, paddingTop: 2 }}>
-                <Hint>确认前不会创建会话或执行任务；右上角关闭仅收起到会话卡片。</Hint>
+                <Hint>确认后才会新建会话或执行任务。关闭仅收起。</Hint>
                 <Hint>{state.disclosure}</Hint>
                 {preview.executeBy ? (
                   <Hint>队列执行截止：{new Date(preview.executeBy).toLocaleTimeString()}</Hint>
@@ -750,12 +797,17 @@ export function DispatchSheet({
               {preview.needsSecondCheck ? (
                 <Pressable
                   accessibilityRole="checkbox"
-                  accessibilityState={{ checked: secondCheckConfirmed }}
-                  onPress={() => controller.setSecondCheckConfirmed(!secondCheckConfirmed)}
-                  style={{ paddingVertical: 4 }}
+                  accessibilityState={{ checked: secondCheckConfirmed, disabled: checkDisabled }}
+                  disabled={checkDisabled}
+                  onPress={() => controller.setSecondCheckConfirmed(!secondCheckConfirmed, preview)}
+                  style={{ minHeight: 44, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 4 }}
                 >
-                  <Text style={text(fonts.small, { color: colors.text })}>
-                    {secondCheckConfirmed ? "☑ " : "☐ "}我已核对目标、配置与完整原文，同意加入个人队列或派发
+                  <View style={{ width: 20, height: 20, borderRadius: 6, alignItems: "center", justifyContent: "center", borderWidth: 1.5,
+                    borderColor: secondCheckConfirmed ? colors.text : colors.textSecondary, backgroundColor: secondCheckConfirmed ? colors.text : "transparent" }}>
+                    {secondCheckConfirmed && <CheckIcon size={14} color={colors.invert} />}
+                  </View>
+                  <Text style={text(fonts.small, { color: checkDisabled ? colors.textSecondary : colors.text, flex: 1 })}>
+                    我已核对目标、配置和完整原文，同意{preview.target.route === "personal" ? "加入个人队列" : "派发"}
                   </Text>
                 </Pressable>
               ) : null}
@@ -764,15 +816,19 @@ export function DispatchSheet({
         </ScrollView>
 
         {/* Sticky bottom summary & Cancel / Confirm (or One-Tap Re-check) bar */}
-        {preview && !reselectingTarget ? (
-          <View style={{ flexShrink: 0, borderTopWidth: 1, borderTopColor: colors.border, paddingHorizontal: 18, paddingTop: 10, paddingBottom: Math.max(bottomInset, 10), gap: 9 }}>
+        {state.unverifiedOperationId ? (
+          <View style={{ paddingHorizontal: 18, gap: 8, paddingVertical: 12 }}>
+            <VerifyDispatch controller={controller} operationId={state.unverifiedOperationId} />
+          </View>
+        ) : confirming ? null : preview && !reselectingTarget ? (
+          <View style={{ flexShrink: 0, borderTopWidth: 1, borderTopColor: colors.border, paddingHorizontal: 18, paddingTop: 10, gap: 9 }}>
             <View style={{
               borderRadius: 10,
               paddingHorizontal: (!canConfirm && (state.needsEffortScroll || needsRecheck)) ? 9 : 0,
               paddingVertical: (!canConfirm && (state.needsEffortScroll || needsRecheck)) ? 7 : 0,
               backgroundColor: (!canConfirm && (state.needsEffortScroll || needsRecheck)) ? sandBg : "transparent",
             }}>
-              <Text numberOfLines={2} style={text(fonts.tiny, {
+              <Text accessibilityLiveRegion="polite" numberOfLines={2} style={text(fonts.tiny, {
                 color: (!canConfirm && (state.needsEffortScroll || needsRecheck)) ? amberInk : colors.textSecondary,
                 weight: "600",
               })}>
@@ -780,7 +836,9 @@ export function DispatchSheet({
                   ? "预览已过期或目标有更新，点击下方「重新核对」即可刷新"
                   : !canConfirm && state.needsEffortScroll
                     ? `${shortModelName(preview.catalog.models, preview.pick)} 不支持原强度，请重新选择`
-                    : formatFooterSummary(hostLabel, preview.target.mode, preview.sessionName, preview.choice)}
+                    : preview.needsSecondCheck && !secondCheckConfirmed && preview.revision > 1
+                      ? `配置已更新至版本 ${preview.revision}，请重新核对后勾选`
+                      : formatFooterSummary(hostLabel, preview.target.mode, preview.sessionName, preview.choice)}
               </Text>
               {preview.choice && !needsRecheck ? (
                 <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.text, weight: "600", marginTop: 2 })}>
@@ -816,26 +874,29 @@ export function DispatchSheet({
               ) : (
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel={confirming ? "正在提交" : "确认派发"}
+                  accessibilityLabel="确认派发"
                   accessibilityState={{ disabled: !canConfirm }}
                   disabled={!canConfirm}
-                  onPress={() => void controller.confirm()}
+                  onPress={() => void controller.confirm(preview)}
                   style={({ pressed }) => ({
                     flex: 1.45,
                     minHeight: 44,
-                    borderRadius: 14,
+                    borderRadius: 24,
+                    flexDirection: "row",
+                    gap: 6,
                     alignItems: "center",
                     justifyContent: "center",
-                    paddingHorizontal: 16,
-                    backgroundColor: canConfirm ? actionBg : softBg,
-                    opacity: pressed && canConfirm ? 0.85 : 1,
+                    paddingHorizontal: 10,
+                    backgroundColor: colors.text,
+                    opacity: !canConfirm ? 0.45 : pressed ? 0.85 : 1,
                   })}
                 >
+                  <ArrowUpIcon size={16} color={colors.invert} />
                   <Text style={text(fonts.small, {
-                    color: canConfirm ? actionInk : colors.textSecondary,
+                    color: colors.invert, flexShrink: 1,
                     weight: "600",
                   })}>
-                    {confirming ? "正在提交…" : "确认派发"}
+                    确认派发
                   </Text>
                 </Pressable>
               )}

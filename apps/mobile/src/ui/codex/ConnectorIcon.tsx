@@ -1,4 +1,5 @@
 import { Image, View, type ImageSourcePropType } from "react-native";
+import { useTheme } from "../../theme/ThemeProvider.tsx";
 import { FileIcon } from "./icons.tsx";
 import { useCodexColors } from "./tokens.ts";
 
@@ -72,6 +73,7 @@ export function ConnectorIcon({ kind, size = 44, muted = false }: {
   muted?: boolean;
 }) {
   const colors = useCodexColors();
+  const dark = useTheme().resolvedScheme === "dark";
   const radius = Math.round(size * 0.27);
   // Obsidian keeps a vector placeholder until its official artwork lands with the deferred connector work.
   if (kind === "obsidian") {
@@ -83,7 +85,6 @@ export function ConnectorIcon({ kind, size = 44, muted = false }: {
     );
   }
   const fullBleed = FULL_BLEED.has(kind);
-  const dark = colors.bg === "#000000";
 
   if (fullBleed) {
     return (
@@ -94,13 +95,13 @@ export function ConnectorIcon({ kind, size = 44, muted = false }: {
           borderRadius: radius,
           overflow: "hidden",
           borderWidth: dark && (kind === "github" || kind === "linear" || kind === "sentry") ? 1 : 0,
-          borderColor: colors.borderStrong,
+          borderColor: colors.textTertiary,
           opacity: muted ? 0.48 : 1,
         }}
       >
         <Image
           source={CONNECTOR_IMAGES[kind]}
-          style={{ width: size, height: size }}
+          style={{ width: "100%", height: "100%" }}
           resizeMode="cover"
         />
       </View>

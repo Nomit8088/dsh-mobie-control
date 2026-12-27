@@ -106,7 +106,7 @@
     }
   },
   "monochrome": {
-    "alphaThreshold": 0.5,
+    "source": "apps/mobile/modules/dsh-mobile-native/android/src/main/res/drawable/ic_cetus_notification.xml",
     "ink": "#000000"
   },
   "files": {
@@ -159,18 +159,18 @@
       }
     },
     "monochrome": {
-      "bytes": 8118,
+      "bytes": 16810,
       "alphaStats": {
-        "transparent": 848881,
-        "opaque": 199695,
-        "partial": 0,
+        "transparent": 931186,
+        "opaque": 114431,
+        "partial": 2959,
         "total": 1048576
       },
       "alphaBounds": {
-        "minX": 202,
-        "minY": 253,
-        "maxX": 822,
-        "maxY": 771
+        "minX": 227,
+        "minY": 302,
+        "maxX": 796,
+        "maxY": 715
       }
     },
     "splash": {

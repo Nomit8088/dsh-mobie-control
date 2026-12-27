@@ -1,8 +1,9 @@
 import { useState } from "react";
-import { ActivityIndicator, Keyboard, Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import { Keyboard, Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import { BusyIndicator } from "./Motion.tsx";
 import type { ControlModelOption, ModelSelection } from "@dsh-mobile/protocol";
 
-import { SearchIcon } from "./icons.tsx";
+import { CheckIcon, SearchIcon } from "./icons.tsx";
 import { ActionButton, text } from "./Primitives.tsx";
 import { CodexSheet } from "./Sheet.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
@@ -90,7 +91,7 @@ function ModelSheet({ visible, onClose, bottomInset, models, current, loading = 
         {onRetry && <ActionButton label="重新读取模型设置" onPress={onRetry} disabled={loading || saving} />}
       </View>}
       {loading && <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
-        <ActivityIndicator size="small" color={colors.textSecondary} />
+        <BusyIndicator size="small" color={colors.textSecondary} />
         <Text accessibilityLiveRegion="polite" style={muted}>正在读取模型设置…</Text>
       </View>}
       {models.length > 0 && <>
@@ -122,7 +123,7 @@ function ModelSheet({ visible, onClose, bottomInset, models, current, loading = 
                   <Text style={text(fonts.body, { color: colors.text, weight: isSelected ? "600" : "500" })}>{model.label}</Text>
                   {!hideProvider && model.provider ? <Text style={muted}>{model.provider}</Text> : null}
                 </View>
-                {isSelected ? <Text accessible={false} style={text(fonts.body, { color: colors.accent, weight: "600" })}>✓</Text> :
+                {isSelected ? <CheckIcon size={18} color={colors.replyActionInk} /> :
                   isCurrent && <Text style={muted}>当前</Text>}
               </Pressable>;
             })}

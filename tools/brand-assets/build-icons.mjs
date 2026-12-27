@@ -2,6 +2,7 @@
  * Build the Cetus launcher icon set from the whale-maid (鲸鱼娘) design artwork.
  *
  * Usage: node tools/brand-assets/build-icons.mjs
+ * Only the Android themed icon: node tools/brand-assets/build-icons.mjs --monochrome
  *
  * Why this script exists
  * ---------------------
@@ -90,8 +91,7 @@ const BROWSER_CANDIDATES = [
 const LAUNCHER_OCCUPANCY = 66 / 108; // 0.6111…
 /** The splash draws on pure black, where the white lace needs a touch more room. */
 const SPLASH_OCCUPANCY = 0.62;
-/** Alpha at or below this counts as background when building the silhouette. */
-const MONO_ALPHA_THRESHOLD = 0.5;
+const MONO_SOURCE = "apps/mobile/modules/dsh-mobile-native/android/src/main/res/drawable/ic_cetus_notification.xml";
 
 /** Padding around the eye ink when cutting the blink overlay, in source pixels. */
 const EYE_PADDING = 6;
@@ -345,27 +345,18 @@ function resampleArea(src, ratio) {
 // were removed with it rather than left as dead code whose comments describe an
 // asset that no longer ships.
 
-/**
- * Silhouette for Android 13+ themed icons.
- *
- * The spec wants a single opaque colour where the glyph is and transparency
- * everywhere else, so this deliberately throws away the antialiased edge: a
- * threshold produces the crisp two-level alpha the system recolours, whereas
- * keeping partial alpha would tint the edges against the themed plate and read
- * as a halo.
- */
-function silhouette(src) {
-  const out = createCanvas(src.width, src.height);
-  const cutoff = MONO_ALPHA_THRESHOLD * 255;
-  for (let i = 0; i < src.data.length; i += 4) {
-    if (src.data[i + 3] > cutoff) {
-      out.data[i] = 0;
-      out.data[i + 1] = 0;
-      out.data[i + 2] = 0;
-      out.data[i + 3] = 255;
-    }
-  }
-  return out;
+/** Centre the 64-unit notification glyph within Android's 108dp layer. */
+async function writeMonochrome(browser, workDir) {
+  const vector = await readFile(join(repo, MONO_SOURCE), "utf8");
+  const path = vector.match(/android:pathData="([^"]+)"/)?.[1];
+  if (!path) throw new Error(`Missing notification silhouette in ${MONO_SOURCE}`);
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="-22 -22 108 108"><path fill-rule="evenodd" d="${path}"/></svg>`;
+  const src = `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`;
+  const png = await rasteriseSvg(browser, src, 2048, workDir, "monochrome");
+  const image = resampleArea(decodePng(await readFile(png)), 0.5);
+  const buffer = encodePng(image);
+  await writeFile(join(assetsDir, "android-icon-monochrome.png"), buffer);
+  return logMetrics("android-icon-monochrome.png", image, buffer);
 }
 
 /**
@@ -494,9 +485,14 @@ async function screenshotHtml(browser, htmlPath, pngPath, width, height, workDir
 
 async function main() {
   const browser = findBrowser();
+  const workDir = await mkdtemp(join(tmpdir(), "cetus-icons-"));
+  if (process.argv.includes("--monochrome")) {
+    try { await writeMonochrome(browser, workDir); }
+    finally { await rm(workDir, { recursive: true, force: true }); }
+    return;
+  }
   await mkdir(brandDir, { recursive: true });
   await mkdir(outDir, { recursive: true });
-  const workDir = await mkdtemp(join(tmpdir(), "cetus-icons-"));
 
   const log = (message) => {
     console.log(message);
@@ -545,10 +541,7 @@ async function main() {
   // would be dead weight in the APK and a second source of truth for the plate
   // colour, free to drift from the one the launcher actually composites.
 
-  // Android 13+ themed icon: single-colour silhouette of the same composition.
-  const monochrome = silhouette(foreground);
-  const monochromeBuffer = encodePng(monochrome);
-  await writeFile(join(assetsDir, "android-icon-monochrome.png"), monochromeBuffer);
+  const monochrome = await writeMonochrome(browser, workDir);
 
   // Splash: transparent artwork only, on black, a hair larger than the launcher.
   const splashLayout = layoutFor(artwork.image, bounds, 1024, SPLASH_OCCUPANCY);
@@ -591,7 +584,7 @@ async function main() {
     launcher: logMetrics("icon.png", launcher, launcherBuffer),
     favicon: logMetrics("favicon.png", favicon, faviconBuffer),
     foreground: logMetrics("android-icon-foreground.png", foreground, foregroundBuffer),
-    monochrome: logMetrics("android-icon-monochrome.png", monochrome, monochromeBuffer),
+    monochrome,
     splash: logMetrics("splash-icon.png", splash, splashBuffer),
   };
 
@@ -657,7 +650,7 @@ async function main() {
         },
       },
     },
-    monochrome: { alphaThreshold: MONO_ALPHA_THRESHOLD, ink: "#000000" },
+    monochrome: { source: MONO_SOURCE, ink: "#000000" },
     files: Object.fromEntries(
       Object.entries(metrics).map(([key, value]) => [
         key,

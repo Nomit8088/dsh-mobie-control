@@ -69,7 +69,7 @@ test("T09 原话题的同名目标按目标 ID 跳转，保留原事件和旧端
 test("T09 任务中心保留受管任务，已连接且获权时才可查看跨话题跟进", () => {
   const overlay = mount("BotTaskCenterOverlay", read("ui/codex/BotTaskCenterModal"));
   let calls = 0;
-  const render = props => overlay({ visible: true, connectionState: "connected", tasks: createEmptyBotTasksState(),
+  const render = props => overlay({ visible: true, connectionState: "connected", tasks: { ...createEmptyBotTasksState(), supported: true, loaded: true },
     onOpenCoordCenter: () => calls++, ...props });
   assert.match(text(render()), /暂无已关联受管任务/);
   assert.doesNotMatch(text(render()), /仅保留普通聊天|暂不支持任务中心/);

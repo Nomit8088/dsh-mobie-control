@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
-import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { BusyIndicator } from "./Motion.tsx";
 import type { TurnDiffFile, TurnDiffPatch, TurnDiffSummary } from "@dsh-mobile/protocol";
 import type { DiffLineSelection, DiffQuotedLine } from "../../chat/diff-quote.ts";
 import type { PlatformBusinessStore } from "../../store/platform-business.ts";
@@ -357,7 +358,7 @@ export function TurnDiffModal({
         <View style={{ flex: 1 }}>
           {patch === undefined ? (
             <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: metrics.space.sm }}>
-              <ActivityIndicator size="small" color={colors.text} />
+              <BusyIndicator size="small" color={colors.text} />
               <Text style={text(fonts.small, { color: colors.textSecondary })}>正在读取文件差异…</Text>
             </View>
           ) : patch === null ? (

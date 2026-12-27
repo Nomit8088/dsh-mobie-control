@@ -17,7 +17,7 @@ const stubs = {
   "./ChatEffects.tsx": "export const ChatReveal = 'ChatReveal';",
   "./Motion.tsx": "export const PulseView = 'PulseView', RotatingChevron = 'RotatingChevron';",
   "./FileTypeBadge.tsx": "export const CardIconTile = 'CardIconTile', FileTypeBadge = 'FileTypeBadge';",
-  "./icons.tsx": "export const ChevronRightIcon = 'Chevron', CopyIcon = 'Copy', ForkIcon = 'Fork', SlashIcon = 'Slash', ThinkIcon = 'Think';",
+  "./icons.tsx": "export const ChevronRightIcon = 'Chevron', CopyIcon = 'Copy', ForkIcon = 'Fork', QuoteIcon = 'Quote', SlashIcon = 'Slash', ThinkIcon = 'Think';",
   "./ToolCallViews.tsx": "export const ToolCallGroup = 'ToolCallGroup';",
   "../brand/SessionAvatar.tsx": "export const SessionAvatar = 'SessionAvatar';",
   "../../theme/ThemeProvider.tsx": "export const useTheme = () => ({ settings: {} });",

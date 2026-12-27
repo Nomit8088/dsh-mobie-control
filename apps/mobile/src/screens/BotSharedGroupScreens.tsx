@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
-import { AppState, Keyboard, TextInput, View } from "react-native";
+import { Alert, AppState, Keyboard, TextInput, View } from "react-native";
 import {
   BOT_GROUP_DEFAULT_CHAIN_REPLIES, BOT_GROUP_MAX_BOTS, BOT_GROUP_MAX_CHAIN_REPLIES, BOT_SHARED_GROUP_INVITE_MAX_USES, BotError,
   isBotSharedGroupInviteToken, isBotSharedGroupTitle, type BotGroupRoutingMode,
@@ -11,6 +11,7 @@ import { groupErrorMessage, type ActiveBotGroup, type BotGroupStore, type BotGro
 import { BotAvatar } from "../ui/codex/BotAvatar.tsx";
 import { BotGroupPushSettings } from "../ui/codex/BotGroupPushSettings.tsx";
 import { formatLocalDateTime } from "../ui/codex/bot-ui-helpers.ts";
+import { CopyIcon, PowerIcon, TrashIcon } from "../ui/codex/icons.tsx";
 import { ManagementGroup, ManagementPage, ManagementRow } from "../ui/codex/ManagementPage.tsx";
 import { ActionButton, Hint, text } from "../ui/codex/Primitives.tsx";
 import { CodexSheet } from "../ui/codex/Sheet.tsx";
@@ -171,6 +172,7 @@ function SharedSettingsForm({ groupController, active, view, scope, choices, onC
   onOpenInvites: () => void;
 }) {
   const toast = useAppStore(state => state.showToast);
+  const colors = useCodexColors();
   const insets = useScreenInsets();
   const [patch, setPatch] = useState<{ revision: number; title?: string; botIds?: readonly string[] } | null>(null);
   const [routing, setRouting] = useState<{ revision: number; routingMode: BotGroupRoutingMode; maxChainReplies: number } | null>(null);
@@ -278,9 +280,9 @@ function SharedSettingsForm({ groupController, active, view, scope, choices, onC
       <ManagementGroup>
         {owner ? <ManagementRow label="管理邀请" onPress={onOpenInvites} disabled={busy} /> : null}
         <ManagementRow label="群共享记忆" onPress={onOpenMemory} disabled={busy || !online} />
-        {owner ? <ManagementRow label="清空聊天记录" tone="danger" disabled={busy || !online}
+        {owner ? <ManagementRow label="清空聊天记录" tone="danger" chevron={false} leading={<TrashIcon size={18} color={colors.danger} />} disabled={busy || !online}
           onPress={() => { Keyboard.dismiss(); setError(null); setConfirmation({ kind: "clear", revision: view.revision }); }} /> : null}
-        <ManagementRow label={owner ? "解散协作群" : "退出协作群"} tone="danger" disabled={busy}
+        <ManagementRow label={owner ? "解散协作群" : "退出协作群"} tone="danger" chevron={false} leading={<PowerIcon size={18} color={colors.danger} />} disabled={busy}
           onPress={() => { setError(null); setConfirmation({ kind: owner ? "dissolve" : "leave", revision: view.revision }); }} />
       </ManagementGroup>
     </ManagementPage>
@@ -359,6 +361,21 @@ function InviteManager({ groupController, scope, groupId, revision, onClose }: {
 
   useEffect(() => { void run({ action: "list", groupId }); }, [groupId]);
 
+  function confirmRevoke(invite: BotSharedGroupInvite) {
+    Alert.alert("撤销这条邀请？", `此邀请码已使用 ${invite.usedCount} / ${invite.maxUses} 次，到期时间为 ${formatLocalDateTime(invite.expiresAt)}。撤销后无法再用它加入协作群，已加入的成员和其他邀请不受影响。`, [
+      { text: "取消", style: "cancel" },
+      { text: "确认撤销", style: "destructive", onPress: () => {
+        const { scope: currentScope, active } = groupController.getSnapshot();
+        if (!mounted.current || currentScope !== scope || active?.groupId !== groupId || active.sharedRole !== "owner") return;
+        if (active.sharedView?.revision !== revision || invite.expiresAt <= Date.now()) {
+          setError("群资料已更新或邀请已过期，请刷新邀请后核对。");
+          return;
+        }
+        void run({ action: "revoke", groupId, inviteId: invite.inviteId, expectedRevision: revision });
+      } },
+    ]);
+  }
+
   function copy() {
     const state = groupController.getSnapshot();
     if (!clipboard || !token || !mounted.current || state.scope !== scope || state.active?.groupId !== groupId
@@ -380,7 +397,7 @@ function InviteManager({ groupController, scope, groupId, revision, onClose }: {
       }} />
       {token ? <ManagementGroup title="新邀请码" hint="请复制后发给要邀请的成员。离开此页后将无法再次查看原码。">
         <ManagementRow label={token} />
-        {clipboard ? <ManagementRow label="复制邀请码" onPress={copy} /> : null}
+        {clipboard ? <ManagementRow label="复制邀请码" leading={<CopyIcon size={18} />} chevron={false} onPress={copy} /> : null}
       </ManagementGroup> : null}
       <ManagementGroup title="邀请记录">
         {items?.map(invite => {
@@ -389,9 +406,9 @@ function InviteManager({ groupController, scope, groupId, revision, onClose }: {
           const status = invite.status === "revoked" ? "已撤销" : expired ? "已过期" : usedUp ? "已用完" : "有效";
           return <ManagementRow key={invite.inviteId} label={`${status} · 已使用 ${invite.usedCount} / ${invite.maxUses} 次`}
             subtitle={`到期时间 ${formatLocalDateTime(invite.expiresAt)}`}
-            {...(invite.status === "active" && !expired && !usedUp ? { value: "撤销", disabled: busy,
-              accessibilityLabel: `撤销邀请，已使用 ${invite.usedCount} / ${invite.maxUses} 次，到期时间 ${formatLocalDateTime(invite.expiresAt)}`,
-              onPress: () => void run({ action: "revoke", groupId, inviteId: invite.inviteId, expectedRevision: revision }) } : {})} />;
+            value={invite.status === "active" && !expired && !usedUp ? <ActionButton label="撤销" variant="danger" size="sm" style={{ minHeight: 44 }} disabled={busy}
+              accessibilityLabel={`撤销邀请，已使用 ${invite.usedCount} / ${invite.maxUses} 次，到期时间 ${formatLocalDateTime(invite.expiresAt)}`}
+              onPress={() => confirmRevoke(invite)} /> : null} />;
         })}
         {items?.length ? null : <ManagementRow label={busy ? "正在读取邀请…" : items ? "暂无邀请" : "尚未读取邀请"} />}
       </ManagementGroup>

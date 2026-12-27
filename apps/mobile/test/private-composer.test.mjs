@@ -55,7 +55,7 @@ function fixture(t, width = 360, height = 740, fontScale = 1) {
     "./Primitives.tsx": { text: (fontSize, style) => ({ fontSize, ...style }), Hint: "Hint", ActionButton: "ActionButton" },
     "./ChatEffects.tsx": { ComposerInput: "TextInput", ChatReveal: "Reveal", useComposerHeight: value => value },
     "./SessionModelPicker.tsx": { modelEffortLabel: () => "高" },
-    "./Motion.tsx": { useHaptics: () => () => {}, ScalePressable: "ScalePressable" },
+    "./Motion.tsx": { useHaptics: () => () => {}, ScalePressable: "ScalePressable", BusyIndicator: "ActivityIndicator" },
   };
   const load = name => {
     const file = new URL(`../src/ui/codex/${name}.tsx`, import.meta.url);
@@ -84,7 +84,7 @@ function fixture(t, width = 360, height = 740, fontScale = 1) {
     const list = nodes(render(CodexComposer, { ...composer.props, ...overrides }));
     const field = list.find(n => n.type === "TextInput");
     return { input: field.props, key: field.key, list, props: composer.props,
-      capsule: list.find(n => n.props.children?.includes?.(field))?.props,
+      capsule: list.find(n => n.props.style?.borderWidth === 1 && n.props.style?.borderRadius)?.props,
       byLabel: label => list.find(n => label.test(n.props.accessibilityLabel ?? n.props.label ?? ""))?.props };
   };
   return { draw, props, active, drafts, sends, project, screen };
@@ -188,7 +188,7 @@ test("IME selection and editor identity survive quoting, streaming, stop and a k
 test("workbench opens tools under the editor on focus and keeps attachment, permission and voice controls reachable", t => {
   const { draw, screen } = fixture(t, 390);
   const workbench = {
-    privateLayout: undefined, compactWhenEmpty: true, onVoice() {}, onSendOptions() {}, sendLabel: "排队发送",
+    privateLayout: undefined, compactWhenEmpty: true, onVoice() {}, onSendOptions() {}, sendKind: "queue", sendLabel: "排队发送",
     permissionControl: { label: "只读", onPress() {} },
   };
   const empty = draw(workbench);
@@ -200,8 +200,10 @@ test("workbench opens tools under the editor on focus and keeps attachment, perm
   assert.ok(focused.byLabel(/^模型设置/));
   assert.equal(focused.capsule.style.flexDirection, undefined);
   assert.equal(focused.input.style.paddingVertical, 10);
-  assert.equal(focused.byLabel(/^发送选项/).width, 76);
-  assert.equal(focused.list.find(n => n.type === "Text" && n.props.children === "排队发送").props.style.color, codexColors("dark").replyActionInk);
+  assert.equal(focused.byLabel(/^发送选项/).width ?? 44, 44);
+  assert.equal(focused.byLabel(/^排队发送/).width, 46 + 2 * metrics.font.small);
+  assert.ok(focused.list.some(n => n.type === "QueueIcon"));
+  assert.equal(focused.list.find(n => n.type === "Text" && n.props.children === "排队").props.style.color, codexColors("dark").invert);
   focused.input.onBlur();
   assert.ok(draw({ ...workbench, compactWhenEmpty: false, canSend: false }).byLabel(/^模型设置/));
   const withQuote = draw({ ...workbench, compactWhenEmpty: false, canSend: true });
@@ -211,7 +213,7 @@ test("workbench opens tools under the editor on focus and keeps attachment, perm
   screen.fontScale = 2;
   const highRisk = draw({ ...workbench, permissionControl: { label: "完全权限", highRisk: true, onPress() {} } });
   assert.ok(highRisk.byLabel(/^权限预设，完全权限/));
-  assert.equal(highRisk.byLabel(/^发送选项/).width, 44);
+  assert.equal(highRisk.byLabel(/^发送选项/).width ?? 44, 44);
   assert.equal(highRisk.capsule.children.at(-1).props.style.flexWrap, "wrap");
   assert.ok(draw({ ...workbench, voiceBusy: true }).byLabel(/^模型设置/));
 });

@@ -53,7 +53,8 @@ export function CodeBlock({ language, code, onCopy, privateReply = false }: {
         await Share.share({ message: value });
         return;
       }
-      await onCopy(value);
+      // Workbench reports a handled failure with false. Bot writers reject.
+      if (await onCopy(value) === false) return;
     } catch {
       // 写入被拒绝不能转为分享，分享失败也不重试。
       return;
@@ -76,8 +77,8 @@ export function CodeBlock({ language, code, onCopy, privateReply = false }: {
           <Text style={text(fonts.small, { color: colors.accent })}>全屏看图</Text>
         </Pressable>}
       <Pressable accessibilityRole="button" accessibilityLabel={shareOnly ? "分享代码" : copied ? "已复制代码" : "复制代码"}
-        hitSlop={{ top: 8, bottom: 8, left: 12, right: 12 }} onPress={() => handleAction()}
-        style={({ pressed }) => ({ opacity: pressed ? 0.65 : 1 })}>
+        onPress={() => handleAction()}
+        style={({ pressed }) => ({ minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.65 : 1 })}>
         <Text style={text(fonts.tiny, { color: copied && !shareOnly ? colors.online : colors.text, weight: "600" })}>
           {shareOnly ? "分享代码" : copied ? "已复制" : "复制"}
         </Text>

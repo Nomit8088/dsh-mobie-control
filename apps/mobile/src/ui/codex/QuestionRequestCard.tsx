@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 import type { QuestionAnswerItem, QuestionItem, QuestionPhase } from "@dsh-mobile/protocol";
 
@@ -21,6 +21,8 @@ export interface QuestionRequestCardProps {
   questions: readonly QuestionItem[];
   answerable: boolean;
   busy?: boolean;
+  statusLabel?: string | undefined;
+  children?: ReactNode;
   onAnswer: (answers: QuestionAnswerItem[]) => void;
 }
 
@@ -30,6 +32,8 @@ export function QuestionRequestCard({
   questions,
   answerable,
   busy = false,
+  statusLabel,
+  children,
   onAnswer,
 }: QuestionRequestCardProps) {
   const colors = useCodexColors();
@@ -51,7 +55,7 @@ export function QuestionRequestCard({
 
   return (
     <View
-      accessibilityLabel={`待回答，${questions.length} 个问题，${phaseLabel}`}
+      accessibilityLabel={`${statusLabel ?? "待回答"}，${questions.length} 个问题，${phaseLabel}`}
       style={{
         backgroundColor: colors.bgElevated,
         borderRadius: metrics.radius.card,
@@ -65,14 +69,14 @@ export function QuestionRequestCard({
         <CardIconTile size={32} tone="cyan">
           <QuestionCircleIcon size={16} color={colors.text} />
         </CardIconTile>
-        <Badge label="待回答" tone="idle" />
+        <Badge label={statusLabel ?? "待回答"} tone={statusLabel ? "warn" : "idle"} />
         <Text numberOfLines={2} style={text(fonts.body, { weight: "600", color: colors.text, flex: 1 })}>
           {`${questions.length} 个问题（${phaseLabel}）`}
         </Text>
       </View>
-      <Text style={text(fonts.tiny, { color: colors.textSecondary, lineHeight: Math.round(fonts.tiny * 1.45) })}>
+      {!statusLabel && <Text style={text(fonts.tiny, { color: colors.textSecondary, lineHeight: Math.round(fonts.tiny * 1.45) })}>
         {phaseHint}
-      </Text>
+      </Text>}
       {questions.map((question, index) => {
         const draft = drafts[question.id] ?? { selected: [], custom: "" };
         return (
@@ -102,7 +106,7 @@ export function QuestionRequestCard({
                     key={option.label}
                     accessibilityRole={question.multiSelect === true ? "checkbox" : "radio"}
                     accessibilityLabel={option.description ? `${option.label}，${option.description}` : option.label}
-                    accessibilityState={{ selected, disabled: !respondable }}
+                    accessibilityState={{ checked: selected, disabled: !respondable }}
                     disabled={!respondable}
                     onPress={() =>
                       setDrafts((current) => ({
@@ -171,14 +175,15 @@ export function QuestionRequestCard({
       })}
       {answerable ? (
         <ActionButton
-          label={busy ? "正在提交…" : "提交回答"}
+          label="提交回答"
           variant="primary"
           disabled={!respondable || !ready}
           onPress={() => onAnswer(buildQuestionAnswers(questions, drafts, { preserveWhitespace: true }))}
         />
-      ) : (
+      ) : !statusLabel && (
         <Text style={text(fonts.tiny, { color: colors.textSecondary })}>当前仅可查看，请在电脑端或由会话所有者回答。</Text>
       )}
+      {children}
     </View>
   );
 }

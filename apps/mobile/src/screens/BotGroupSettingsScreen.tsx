@@ -13,6 +13,7 @@ import {
   type BotGroupRoutingMode,
   type BotGroupSummary,
 } from "@dsh-mobile/protocol";
+import { duplicateMentionNames } from "../chat/group-mentions.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { groupErrorMessage, type ActiveBotGroup, type BotGroupStore, type BotGroupTarget } from "../store/bot-group-store.ts";
 import { BotAvatar } from "../ui/codex/BotAvatar.tsx";
@@ -110,6 +111,7 @@ export function GroupMemberChoices({ members, selectedIds, limit, minimum = BOT_
   disabled: boolean;
   onToggle: (botId: string) => void;
 }) {
+  const duplicates = duplicateMentionNames(members);
   return (
     <ManagementGroup title={`发言 Bot · ${selectedIds.length} / ${limit}`} hint={`选择同一节点的 ${minimum}–${limit} 位个人 Bot。数字表示全员模式的发言顺序。`}>
       {members.length ? members.map(member => {
@@ -118,7 +120,7 @@ export function GroupMemberChoices({ members, selectedIds, limit, minimum = BOT_
           <ChoiceRow
             key={member.botId}
             label={member.displayName}
-            subtitle={member.available ? undefined : "暂不可用"}
+            subtitle={[duplicates.has(member.displayName) && `同名成员 · 尾号 ${member.botId.slice(-4)}`, !member.available && "暂不可用"].filter(Boolean).join(" · ") || undefined}
             leading={<BotAvatar name={member.displayName} avatar={member.avatar} size={36} />}
             selected={order > 0}
             disabled={disabled || (!order && (!member.available || selectedIds.length >= limit))}

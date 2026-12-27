@@ -53,7 +53,7 @@ const mocks = {
   "Controls.tsx": "export const CodexSwitch = 'Switch';",
   "SearchField.tsx": "export const SearchField = 'SearchField';",
   "Sheet.tsx": "export const SheetRow = 'SheetRow';",
-  "icons.tsx": ["ChatBubbleIcon", "ChevronLeftIcon", "ClockIcon", "CloseIcon", "CodeBracketsIcon", "ConnectorsIcon", "FileIcon", "GlobeIcon", "MailIcon", "SearchIcon"]
+  "icons.tsx": ["ChatBubbleIcon", "ChevronLeftIcon", "ChevronRightIcon", "RefreshIcon", "ClockIcon", "CloseIcon", "CodeBracketsIcon", "ConnectorsIcon", "FileIcon", "GlobeIcon", "MailIcon", "SearchIcon"]
     .map(name => `export const ${name} = '${name}';`).join("\n"),
   "Primitives.tsx": `export const ActionButton = 'ActionButton', Card = 'Card', Badge = 'Badge', Hint = 'Hint', Pill = 'Pill'; export const text = () => ({});`,
   "tokens.ts": `export const metrics = { space:{ xs:4, sm:8, md:12, lg:16, xl:20, xxl:24 }, radius:{ card:12, capsule:28 } };
@@ -333,6 +333,7 @@ function fixture() {
     setDshConnectionHandler: fn => { handleDshConnection = fn; },
     setDshSettingsAuthorized: allowed => { dshSettingsAuthorized = allowed; },
     get, lookup, text, press, typeText, confirm, back, appState, flush,
+    refresh: async () => { nodes().find(node => node.props?.refreshControl).props.refreshControl.props.onRefresh(); await flush(); },
     labels: () => nodes().flatMap(node => typeof node.props?.label === "string" ? [node.props.label] : []),
     getAlert: () => alert,
     openSettings: target => { settingsTarget = target; settingsOpen = true; },
@@ -604,6 +605,74 @@ test("account-level connector hub hides Bot topology, lists Gmail/Drive/Calendar
     assert.ok(f.lookup("Notes"));
     assert.equal(f.lookup("飞书"), undefined);
   } finally { f.dispose(); }
+});
+
+test("a slow or failed connector does not reset other results or claim an empty account, and a retry only reads its own endpoint", async () => {
+  const f = fixture();
+  try {
+    f.setActiveBot(research);
+    const waiting = Promise.withResolvers();
+    f.setCliHandler(() => waiting.promise);
+    f.setGoogleHandler(() => ({ action: "view", connection: { state: "connected", services: ["drive"] } }));
+    await f.flush();
+    assert.equal(f.get("GitHub").accessibilityState.busy, true);
+    assert.equal(f.get("Google Drive").accessibilityValue.text, "已连接");
+    assert.doesNotMatch(f.text(), /已连接 \d+ 个/);
+    waiting.reject(new Error("transport")); await f.flush();
+    assert.equal(f.get("GitHub").accessibilityValue.text, "重试");
+    assert.match(f.get("GitHub").accessibilityHint, /读取失败/);
+    assert.equal(f.get("Google Drive").accessibilityValue.text, "已连接");
+    const retry = Promise.withResolvers();
+    f.setCliHandler(() => retry.promise);
+    const press = f.get("GitHub").onPress;
+    press(); press(); await f.flush();
+    assert.equal(f.get("GitHub").disabled, true);
+    assert.equal(f.cliRequests.length, 2);
+    assert.equal(f.googleRequests.length, 1);
+    retry.resolve({ action: "list", connections: [{ connector: "github", state: "connected" }] }); await f.flush();
+    assert.equal(f.get("GitHub").accessibilityValue.text, "已连接");
+    assert.match(f.text(), /已连接 2 个/);
+    f.setCliHandler(() => { throw Error("no response"); });
+    await f.refresh();
+    assert.match(f.get("GitHub").accessibilityHint, /读取失败.*上次核实.*已连接/);
+    assert.doesNotMatch(f.text(), /已连接 \d+ 个/);
+    f.setActiveBot(research, fullContext({ leaseId: "new" })); await f.flush();
+    assert.doesNotMatch(f.get("GitHub").accessibilityHint, /上次核实/);
+    f.setGoogleHandler(() => ({ action: "view", connection: null })); await f.refresh(); await f.press("已连接");
+    assert.match(f.text(), /状态待核实/);assert.doesNotMatch(f.text(), /还没有已连接的应用/);
+    await f.press("全部");f.setCliHandler(() => ({ action: "list", connections: [] }));await f.press("GitHub");
+    assert.equal(f.get("GitHub").accessibilityValue.text, "连接");
+    assert.match(f.text(), /已连接 0 个/);
+  } finally { f.dispose(); }
+});
+
+test("failed MCP detail refresh offers a retry, only a verified list can report a missing service", async () => {
+  const f = fixture();
+  try {
+    f.setActiveBot(research);
+    f.setInitialConnector("mcp");
+    f.setMcpHandler(() => ({ action: "list", servers: [{ serverId: "s", name: "Notes", url: "https://notes.example", state: "ready", authMode: "none", toolCount: 0, toolNames: [] }] }));
+    await f.flush(); await f.press("Notes");
+    f.setMcpHandler(() => { throw Error("no list"); }); await f.press("刷新");
+    assert.match(f.text(), /无法读取自定义 MCP 列表/);
+    assert.doesNotMatch(f.text(), /不存在|没有该 MCP|已配置 0/);
+    f.setMcpHandler(() => ({ action: "list", servers: [] })); await f.press("重试");
+    assert.match(f.text(), /最新列表中没有该 MCP 服务/);
+  } finally { f.dispose(); }
+});
+
+test("Google and GitHub details distinguish read failures from verified disconnection", async () => {
+  for (const connector of ["google", "github"]) {
+    const f = fixture();
+    try {
+      f.setActiveBot(research); f.setInitialConnector(connector);
+      const set = connector === "google" ? f.setGoogleHandler : f.setCliHandler;
+      set(() => { throw Error("transport"); }); await f.flush();
+      assert.match(f.text(), /读取失败/); assert.doesNotMatch(f.text(), /未连接/);
+      set(() => ({ action: "view", connection: null })); await f.press("重试");
+      assert.match(f.text(), /未连接/);
+    } finally { f.dispose(); }
+  }
 });
 
 test("global Bot DSH management requires a non-empty device-proof directory and clears when denied", async () => {

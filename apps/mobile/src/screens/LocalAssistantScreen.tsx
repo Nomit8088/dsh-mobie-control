@@ -3,7 +3,7 @@ import { CardFocus, ChatReveal, useLiveEdge } from "../ui/codex/ChatEffects.tsx"
 import { useHaptics } from "../ui/codex/Motion.tsx";
 /** On-device assistant: explicit actions, cancellable execution and local history. */
 import { type ComponentRef, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { AppState, Keyboard, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, View } from "react-native";
+import { AppState, Keyboard, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 
 import { getNativeModule } from "../../modules/dsh-mobile-native/index.ts";
 import type { AccountLoginPhase } from "../agent/account.ts";
@@ -24,10 +24,11 @@ import type { SessionAvatarStatus } from "../ui/brand/session-avatar-status.ts";
 import { messageRunEdges, type MessageRunRole } from "../chat/message-runs.ts";
 import { ChatMessageRow } from "../ui/codex/ChatRows.tsx";
 import { CodexComposer } from "../ui/codex/Composer.tsx";
+import { DictationBar, dictationErrorMessage } from "../ui/codex/DictationBar.tsx";
 import { CodexSegmented, CodexSwitch } from "../ui/codex/Controls.tsx";
 import { copyOrShareText } from "../ui/codex/copy-text.ts";
 import { CardIconTile } from "../ui/codex/FileTypeBadge.tsx";
-import { AlertCircleIcon, GearIcon, PermissionReadOnlyIcon, SparkIcon } from "../ui/codex/icons.tsx";
+import { AlertCircleIcon, CheckIcon, ClockIcon, CloseIcon, GearIcon, PhoneIcon, QuestionCircleIcon, ShieldIcon, SparkIcon, SuccessIcon } from "../ui/codex/icons.tsx";
 import { ActionButton, Badge, Card, Hint, text, type BadgeTone } from "../ui/codex/Primitives.tsx";
 import { CodexSheet } from "../ui/codex/Sheet.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
@@ -76,7 +77,7 @@ const ACTION_LABELS: Record<string, string> = {
 const ACTION_TONES: Record<string, BadgeTone> = {
   waiting: "warn",
   running: "running",
-  opened: "success",
+  opened: "muted",
   succeeded: "success",
   failed: "alert",
   cancelled: "muted",
@@ -165,13 +166,10 @@ export function LocalAssistantScreen() {
     };
   }, [speechSession]);
 
-  const handleToggleVoice = useCallback(() => {
-    if (speechState.phase === "listening" || speechState.phase === "starting") {
-      void speechSession.stop();
-    } else if (speechState.phase === "idle") {
-      void speechSession.start();
-    }
-  }, [speechSession, speechState.phase]);
+  useEffect(() => {
+    if (!speechState.error) return;
+    showToast(dictationErrorMessage(speechState.error), "warn");
+  }, [speechState.error, showToast]);
 
   useEffect(() => () => pluginClipboard?.retire(), [pluginClipboard]);
   const followIfNear = () => {
@@ -298,6 +296,7 @@ export function LocalAssistantScreen() {
     updateInput("");
     followsLatest.current = true;
     push("user", message);
+    setCompletedTurnId(null);
     setBusy(true);
     setError("");
     const timer = deviceControl
@@ -455,6 +454,7 @@ export function LocalAssistantScreen() {
       await assistant?.conversation?.clear();
       conversationRef.current = emptyConversation();
       setConversation(emptyConversation());
+      setCompletedTurnId(null);
       setLogicalPending(false);
       setError("");
       setSettingsOpen(false);
@@ -530,15 +530,12 @@ export function LocalAssistantScreen() {
     );
   };
   const copyText = useCallback(
-    (value: string) => {
-      void copyOrShareText(value, {
-        clipboard: pluginClipboard,
-        share: message => Share.share({ message }),
-      }).then(outcome => {
-        if (!mounted.current) return;
-        if (outcome === "copied") showToast("已复制到剪贴板", "success");
-        else if (outcome === "failed") showToast("复制失败", "error");
-      });
+    async (value: string) => {
+      const outcome = await copyOrShareText(value, { clipboard: pluginClipboard });
+      if (!mounted.current) return false;
+      if (outcome === "copied") showToast("已复制到剪贴板", "success");
+      else if (outcome === "failed") showToast("复制失败，请选择较短的文字重试", "error");
+      return outcome === "copied";
     },
     [pluginClipboard, showToast],
   );
@@ -553,14 +550,15 @@ export function LocalAssistantScreen() {
     minHeight: 44,
   };
   const cloudReady = Boolean(settings && (settings.source === "account" ? settings.signedIn : settings.hasApiKey));
-  const canSend = Boolean(assistant && loaded && !signingIn && !saving && !busy && input.trim());
+  const speaking = speechState.phase !== "idle";
+  const canSend = Boolean(assistant && loaded && !signingIn && !saving && !busy && !speaking && input.trim());
   const runRoles = useMemo(() => runRolesFor(conversation.entries), [conversation.entries]);
   const avatarStatus: SessionAvatarStatus =
     confirmation !== null || logicalPending
       ? "approval"
       : busy
         ? "processing"
-        : cloudReady
+        : completedTurnId !== null
           ? "completed"
           : "idle";
   const localIdentity = useMemo(
@@ -595,8 +593,9 @@ export function LocalAssistantScreen() {
           <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.header, { weight: "600", color: colors.text })}>
             本机助手
           </Text>
-          <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textSecondary })}>
-            {busy ? "正在执行本机任务…" : cloudReady ? `手机本地 · ${settings?.model}` : "离线技能随时可用"}
+          <Text accessibilityLiveRegion="polite" numberOfLines={1} style={text(fonts.micro, { color: colors.textSecondary })}>
+            {confirmation ? "等待你确认本机操作" : busy ? "正在执行本机任务…" : logicalPending ? "等待授权或确认结果"
+              : completedTurnId ? "本轮已完成" : cloudReady ? `手机本地 · ${settings?.model}` : "离线技能随时可用"}
           </Text>
         </View>
         {deviceControl ? (
@@ -616,7 +615,7 @@ export function LocalAssistantScreen() {
               backgroundColor: pressed ? colors.bgRow : "transparent",
             })}
           >
-            <PermissionReadOnlyIcon size={19} color={colors.text} />
+            <ShieldIcon size={20} color={colors.text} />
           </Pressable>
         ) : null}
         <Pressable
@@ -749,10 +748,14 @@ export function LocalAssistantScreen() {
 
           {conversation.entries.map((entry, index) => {
             if (entry.role === "action") {
-              const statusKey = entry.status ?? "running";
+              const statusKey = entry.status ?? "unknown";
+              const Icon = statusKey === "failed" ? AlertCircleIcon : statusKey === "cancelled" ? CloseIcon
+                : statusKey === "succeeded" ? SuccessIcon : statusKey === "opened" ? PhoneIcon
+                  : statusKey === "unknown" ? QuestionCircleIcon : ClockIcon;
               return (
                 <Card key={entry.id} style={{ gap: metrics.space.sm }}>
                   <View style={{ flexDirection: "row", gap: metrics.space.sm, alignItems: "center", justifyContent: "space-between" }}>
+                    <Icon size={18} color={statusKey === "failed" ? colors.danger : statusKey === "succeeded" ? colors.online : colors.textSecondary} />
                     <Text style={text(fonts.small, { color: colors.text, weight: "600", flex: 1 })}>{entry.text}</Text>
                     <Badge label={ACTION_LABELS[statusKey] ?? statusKey} tone={ACTION_TONES[statusKey] ?? "idle"} />
                   </View>
@@ -815,8 +818,8 @@ export function LocalAssistantScreen() {
                 {confirmation.summary}
               </Text>
               <View style={{ flexDirection: "row", gap: metrics.space.sm }}>
-                <ActionButton label="允许" variant="primary" onPress={() => confirmation.finish(true)} />
-                <ActionButton label="取消" variant="secondary" onPress={() => confirmation.finish(false)} />
+                <ActionButton label="取消" icon={<CloseIcon color={colors.text} />} variant="secondary" onPress={() => confirmation.finish(false)} />
+                <ActionButton label="允许" icon={<CheckIcon color={colors.invert} />} variant="primary" onPress={() => confirmation.finish(true)} />
               </View>
             </Card>
             <CardFocus pulse={focusPulse} />
@@ -838,18 +841,13 @@ export function LocalAssistantScreen() {
           onSend={() => void send()}
           onStop={busy || logicalPending ? () => void stop() : undefined}
           stopLabel="停止本机任务"
-          onVoice={!busy && loaded && speechState.availability !== "unavailable" ? handleToggleVoice : undefined}
-          voiceBusy={
-            speechState.phase === "listening" ||
-            speechState.phase === "starting" ||
-            speechState.phase === "transcribing"
-          }
-          voiceDisabled={busy || !loaded}
-          voiceLabel={speechState.phase === "listening" ? "停止语音输入" : "语音输入"}
+          onVoice={!busy && loaded && !speaking && speechState.availability !== "unavailable" ? () => void speechSession.start() : undefined}
+          voiceBusy={speaking} voicePhase={speechState.phase} voiceLabel="语音听写"
+          dock={speaking && <DictationBar phase={speechState.phase} session={speechSession} />}
           inputLabel="本机助手消息"
           sendLabel="发送"
           placeholder="例如：明天下午 3 点提醒我开会"
-          disabled={busy || !loaded}
+          disabled={busy || !loaded || speaking}
           canSend={canSend}
           sending={false}
           maxLength={16_000}
@@ -860,7 +858,7 @@ export function LocalAssistantScreen() {
                 label="发送新目标（将终止当前待定任务）"
                 variant="secondary"
                 size="sm"
-                disabled={!assistant || !loaded || !input.trim()}
+                disabled={!canSend}
                 onPress={() => void send()}
               />
             ) : undefined

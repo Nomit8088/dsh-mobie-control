@@ -1,6 +1,6 @@
 import { NAS_LIMITS, parseNasTarget, type NasDirectoryResponse, type NasEntry, type NasResource, type NasTarget } from "@dsh-mobile/protocol";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
-import { ActivityIndicator, AppState, BackHandler, View } from "react-native";
+import { AppState, BackHandler, View } from "react-native";
 
 import { viewableDeliverableMode } from "../preview/deliverable-view.ts";
 import { previewMode, renderByteLimit } from "../preview/model.ts";
@@ -11,7 +11,10 @@ import { useAppStoreApi } from "../store/AppStoreProvider.tsx";
 import type { PlatformBusinessStore } from "../store/platform-business.ts";
 import type { ScreenRoute } from "../store/store.ts";
 import { DeliverablePreviewModal, type PreviewFile } from "../ui/codex/DeliverablePreview.tsx";
-import { FileIcon, RefreshIcon } from "../ui/codex/icons.tsx";
+import { FileTypeBadge, FolderBadge } from "../ui/codex/FileTypeBadge.tsx";
+import { classifyAttachmentIcon } from "../ui/codex/file-icon-kind.ts";
+import { DownloadIcon, EyeIcon, RefreshIcon } from "../ui/codex/icons.tsx";
+import { BusyIndicator } from "../ui/codex/Motion.tsx";
 import { ManagementGroup, ManagementIconButton, ManagementPage, ManagementRow } from "../ui/codex/ManagementPage.tsx";
 import { Hint } from "../ui/codex/Primitives.tsx";
 import { formatByteSize } from "../ui/codex/session-progress.ts";
@@ -219,17 +222,19 @@ function NasBrowser({ client, computerTitle, isPageCurrent, onExit }: {
   function entryRow(entry: NasEntry, current: NonNullable<Location>) {
     const path = [...current.path, entry.name];
     const target = parseNasTarget({ resourceId: current.resource.resourceId, path });
-    if (entry.kind === "directory") return <ManagementRow key={entry.name} label={entry.name}
+    if (entry.kind === "directory") return <ManagementRow key={entry.name} label={entry.name} leading={<FolderBadge />}
       subtitle={target ? "文件夹" : "文件夹 · 路径超出读取限制"} {...(target && { onPress: () => openLocation({ ...current, path }) })} />;
     const size = entry.size;
     const kind = previewMode(entry.name);
     const mode = kind === "pdf" ? "pdf" : viewableDeliverableMode(entry.name) ?? "download";
     const action = mode === "download" || (size !== null && size > renderByteLimit(kind)) ? "download" : mode;
     const withinLimit = size !== null && size <= NAS_LIMITS.fileBytes;
-    const summary = !target ? "路径超出读取限制" : !withinLimit ? `NAS 读取上限 ${formatByteSize(NAS_LIMITS.fileBytes)}`
+    const summary = !target ? "路径超出读取限制" : size === null ? "大小未知，无法读取" : !withinLimit ? `超过 NAS 读取上限 ${formatByteSize(NAS_LIMITS.fileBytes)}`
       : mode === "download" ? "仅下载" : action === "download" ? `超过预览上限 ${formatByteSize(renderByteLimit(kind))}，仅下载` : "预览";
-    return <ManagementRow key={entry.name} label={entry.name} leading={<FileIcon />}
-      subtitle={`${size === null ? "" : `${formatByteSize(size)} · `}${summary}`}
+    const subtitle = [classifyAttachmentIcon({ name: entry.name }).label, size === null ? null : formatByteSize(size), summary].filter(Boolean).join(" · ");
+    return <ManagementRow key={entry.name} label={entry.name} leading={<FileTypeBadge name={entry.name} size={42} />}
+      subtitle={subtitle} accessibilityLabel={`${entry.name}，${subtitle}`} chevron={false}
+      value={target && withinLimit ? (action === "download" ? <DownloadIcon size={17} /> : <EyeIcon size={17} />) : null}
       {...(target && withinLimit && { onPress: () => openFile({ target, name: entry.name, size, mode: action }) })} />;
   }
 
@@ -241,12 +246,12 @@ function NasBrowser({ client, computerTitle, isPageCurrent, onExit }: {
     }>
       <Hint>{location ? `${computerTitle} / ${[location.resource.displayName, ...location.path].join(" / ")}` : `${computerTitle} · 只读`}</Hint>
       {listing.kind === "loading" && <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
-        <ActivityIndicator size="small" color={colors.textSecondary} />
+        <BusyIndicator size="small" color={colors.textSecondary} />
         <Hint accessibilityLiveRegion="polite">正在读取 NAS…</Hint>
       </View>}
       {listing.kind === "error" && <Hint accessibilityLiveRegion="polite">{listing.message}</Hint>}
       {listing.kind === "resources" && (listing.resources.length > 0 ? <ManagementGroup>
-        {listing.resources.map(resource => <ManagementRow key={resource.resourceId} label={resource.displayName}
+        {listing.resources.map(resource => <ManagementRow key={resource.resourceId} label={resource.displayName} leading={<FolderBadge />}
           onPress={() => openLocation({ resource, path: [] })} />)}
       </ManagementGroup> : <Hint>当前账号和电脑没有共同获准读取的 NAS 资源。</Hint>)}
       {location && listing.kind === "directory" && <>

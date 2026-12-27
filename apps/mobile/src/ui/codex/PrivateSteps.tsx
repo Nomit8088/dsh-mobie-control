@@ -2,7 +2,7 @@ import { memo, useCallback, useSyncExternalStore } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { BotPrivateStep } from "@dsh-mobile/protocol";
 import type { BotStore } from "../../store/bot-store.ts";
-import { AlertCircleIcon, CheckIcon, ChevronDownIcon, ClockIcon, StopIcon } from "./icons.tsx";
+import { AlertCircleIcon, ChevronDownIcon, ClockIcon, HandIcon, QuestionCircleIcon, StopIcon, SuccessIcon, SyncIcon } from "./icons.tsx";
 import { text } from "./Primitives.tsx";
 import { useCodexColors, useCodexFonts } from "./tokens.ts";
 
@@ -16,10 +16,12 @@ function StepStateIcon({ state }: { state: BotPrivateStep["state"] }) {
   const colors = useCodexColors();
   const green = colors.v2Green ?? colors.online;
   const amber = colors.v2Amber ?? colors.warn;
-  if (state === "succeeded") return <CheckIcon size={15} color={green} />;
+  if (state === "succeeded") return <SuccessIcon size={16} color={green} />;
   if (state === "failed") return <AlertCircleIcon size={15} color={colors.danger} />;
   if (state === "stopped") return <StopIcon size={12} color={colors.textSecondary} />;
-  if (state === "waiting" || state === "unknown") return <AlertCircleIcon size={15} color={amber} />;
+  if (state === "waiting") return <HandIcon size={16} color={amber} />;
+  if (state === "unknown") return <QuestionCircleIcon size={16} color={amber} />;
+  if (state === "running") return <SyncIcon size={16} color={colors.replyActionInk} />;
   return <ClockIcon size={14} color={colors.replyActionInk ?? colors.textSecondary} />;
 }
 
@@ -70,7 +72,7 @@ export const PrivateSteps = memo(function PrivateSteps({ store, turnId, messageI
   return <View>
     <Pressable accessibilityRole="button" accessibilityState={{ expanded: !!expanded }}
       accessibilityLabel={`${summary}，${partial ? `显示 ${steps.length} 步` : `已完成 ${count} 步`}，共 ${total} 步`} onPress={() => source.toggle(id)}
-      style={{ minHeight: 40, flexDirection: "row", alignItems: "center", gap: 7 }}>
+      style={{ minHeight: 44, flexDirection: "row", alignItems: "center", gap: 7 }}>
       <StepStateIcon state={current.state} />
       <Text numberOfLines={1} style={text(fonts.small, { flexShrink: 1, color: colors.textSecondary, weight: "500" })}>{summary}</Text>
       {!allDone ? <Text style={text(fonts.tiny, { color: colors.textSecondary })}>{partial ? `共 ${total} 步` : `${count}/${total}`}</Text> : null}

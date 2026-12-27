@@ -1,10 +1,42 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { Animated, Easing, Pressable, View, type PressableProps, type StyleProp, type ViewStyle } from "react-native";
+import { ActivityIndicator, Animated, Easing, Pressable, View, type ActivityIndicatorProps, type PressableProps, type StyleProp, type ViewStyle } from "react-native";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
 import { getNativeModule } from "../../../modules/dsh-mobile-native/index.ts";
-import { ChevronDownIcon } from "./icons.tsx";
+import { ChevronDownIcon, ClockIcon, SyncIcon } from "./icons.tsx";
 
 export const motion = { press: 90, fast: 120, release: 140, normal: 180, page: 240, expressive: 320 } as const;
+
+/** Keep the same footprint when the system or app has disabled movement. */
+export function BusyIndicator({ size = "small", color, style, animating = true, sync = false, ...rest }: ActivityIndicatorProps & { sync?: boolean }) {
+  const { motionPaused } = useTheme();
+  const edge = typeof size === "number" ? size : size === "large" ? 36 : 20;
+  if (motionPaused || !animating || sync) {
+    const ink = typeof color === "string" ? color : undefined;
+    return <View style={[{ width: edge, height: edge, alignItems: "center", justifyContent: "center" }, style]}
+      accessibilityRole="progressbar" accessibilityState={{ busy: animating }} {...rest}>
+      {animating && (sync ? <SyncMark size={edge} color={ink} still={motionPaused} /> : <ClockIcon size={edge} color={ink} />)}
+    </View>;
+  }
+  return <ActivityIndicator size={size} color={color} style={style} accessibilityRole="progressbar"
+    accessibilityState={{ busy: true }} {...rest} />;
+}
+
+function SyncMark({ size, color, still }: { size: number; color?: string; still: boolean }) {
+  const turn = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    if (still) return;
+    turn.setValue(0);
+    const loop = Animated.loop(Animated.timing(turn, {
+      toValue: 1, duration: 1400, easing: Easing.linear, useNativeDriver: true, isInteraction: false,
+    }));
+    loop.start();
+    return () => loop.stop();
+  }, [still, turn]);
+  const mark = <SyncIcon size={size} color={color} />;
+  if (still) return mark;
+  const rotate = turn.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "360deg"] });
+  return <Animated.View style={{ transform: [{ rotate }] }}>{mark}</Animated.View>;
+}
 
 export function useHaptics() {
   const { settings, settingsLoaded } = useTheme();
@@ -80,7 +112,10 @@ export function ScalePressable({
   const { reduceMotion } = useTheme();
   const scale = useRef(new Animated.Value(1)).current;
 
-  useEffect(() => { if (disabled || reduceMotion) scale.setValue(1); }, [disabled, reduceMotion, scale]);
+  useEffect(() => {
+    if (disabled || reduceMotion) scale.setValue(1);
+    return () => scale.stopAnimation();
+  }, [disabled, reduceMotion, scale]);
   const animateTo = (toValue: number, duration: number) => {
     if (reduceMotion || disabled) {
       scale.setValue(1);
@@ -126,10 +161,10 @@ export function IndeterminateBar({ active = true, color, trackColor, height = 2 
   trackColor?: string | undefined;
   height?: number;
 }) {
-  const { reduceMotion } = useTheme();
+  const { motionPaused } = useTheme();
   const [width, setWidth] = useState(0);
   const progress = useRef(new Animated.Value(0)).current;
-  const animate = active && !reduceMotion && width > 0;
+  const animate = active && !motionPaused && width > 0;
 
   useEffect(() => {
     if (!animate) {
@@ -153,7 +188,7 @@ export function IndeterminateBar({ active = true, color, trackColor, height = 2 
   const translateX = progress.interpolate({ inputRange: [0, 1], outputRange: [-segment, width] });
   return <View importantForAccessibility="no-hide-descendants" onLayout={({ nativeEvent }) => setWidth(nativeEvent.layout.width)}
     style={{ height, overflow: "hidden", backgroundColor: trackColor ?? "transparent" }}>
-    {reduceMotion ? <View style={{ flex: 1, backgroundColor: color, opacity: 0.45 }} />
+    {motionPaused ? <View style={{ flex: 1, backgroundColor: color, opacity: 0.45 }} />
       : <Animated.View style={{ width: segment, height, borderRadius: height / 2, backgroundColor: color, transform: [{ translateX }] }} />}
   </View>;
 }
@@ -171,11 +206,11 @@ export function PulseView({
   style?: StyleProp<ViewStyle>;
   children: ReactNode;
 }) {
-  const { reduceMotion } = useTheme();
+  const { motionPaused } = useTheme();
   const opacity = useRef(new Animated.Value(1)).current;
 
   useEffect(() => {
-    if (!active || reduceMotion) {
+    if (!active || motionPaused) {
       opacity.setValue(1);
       return;
     }
@@ -200,7 +235,7 @@ export function PulseView({
     );
     loop.start();
     return () => loop.stop();
-  }, [active, duration, minOpacity, opacity, reduceMotion]);
+  }, [active, duration, minOpacity, motionPaused, opacity]);
 
   return <Animated.View style={[style, { opacity }]}>{children}</Animated.View>;
 }

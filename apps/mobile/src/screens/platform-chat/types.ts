@@ -7,7 +7,7 @@ import type { PlatformBusinessState, PlatformBusinessStore } from "../../store/p
 export const DRAFT_LIMIT = 4000;
 
 export type Pending = PlatformBusinessState["pending"][number];
-export type RunAction = (action: () => Promise<string | void>, fallback?: string) => void;
+export type RunAction = (action: () => Promise<string | void | { message: string; tone: "success" | "warn" | "info" }>, fallback?: string) => void;
 export type Draft = { text: string; quotes?: ChatQuote[]; attachments: DraftAttachment[]; skill?: string | undefined };
 export type BasicSheet = "session" | "more" | "plan" | "queue" | "fork" | "plugins" | "files" | "preview" | "attachments" | "tool" | "reasoning" | "send-options" | "workspace-tree" | "dev-preview";
 export type Sheet = BasicSheet | "commands" | "model" | "permission" | "preset";

@@ -136,7 +136,11 @@ function ConnectedMailScreen({ store, context, isCurrent, onClose }: {
     setView({ state: "loading" });
     void callMail({ action: "view", provider: "qq" }, controller.signal).then(res => {
       if (controller.signal.aborted || !stillCurrent()) return;
-      const conn = res.action === "view" ? res.connection : null;
+      if (res.action !== "view") {
+        setView({ state: "error", message: "未能核实 QQ 邮箱连接，请重试。" });
+        return;
+      }
+      const conn = res.connection;
       setView({ state: "ready", connection: conn });
       if (conn) setEmailInput(prev => prev || conn.email);
     }, err => {

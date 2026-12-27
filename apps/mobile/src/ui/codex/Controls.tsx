@@ -39,7 +39,7 @@ export function CodexSwitch({ value, onValueChange, accessibilityLabel, accessib
           flexDirection: "row",
           alignItems: "center",
           justifyContent: value ? "flex-end" : "flex-start",
-          backgroundColor: value ? colors.v2Action : colors.borderStrong,
+          backgroundColor: value ? colors.v2Action : colors.textTertiary,
         }}
       >
         <View
@@ -47,7 +47,7 @@ export function CodexSwitch({ value, onValueChange, accessibilityLabel, accessib
             width: 20,
             height: 20,
             borderRadius: 10,
-            backgroundColor: colors.v2ActionInk,
+            backgroundColor: value ? colors.v2ActionInk : colors.invert,
           }}
         />
       </View>

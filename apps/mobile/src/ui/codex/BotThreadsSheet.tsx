@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { BusyIndicator } from "./Motion.tsx";
 import { BOT_THREAD_MAX_TITLE, isBotCoordTopicId, type BotThreadSummary, type BotThreadUpdateArgs } from "@dsh-mobile/protocol";
 import { formatLocalDateTime } from "./bot-ui-helpers.ts";
 import { ActionButton, Badge, Card, Hint, text } from "./Primitives.tsx";
@@ -262,7 +263,7 @@ export function BotThreadsSheet({
 
         {loading && threads.length === 0 ? (
           <View style={{ paddingVertical: metrics.space.xl, alignItems: "center" }}>
-            <ActivityIndicator color={colors.textSecondary} />
+            <BusyIndicator color={colors.textSecondary} />
           </View>
         ) : (
           <ScrollView

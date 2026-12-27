@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
-import { ActivityIndicator, AppState, View } from "react-native";
+import { AppState, View } from "react-native";
+import { BusyIndicator } from "../ui/codex/Motion.tsx";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import type { BotAccountLibraryStore } from "../store/bot-account-library.ts";
 import { ManagementGroup, ManagementHero, ManagementPage, ManagementRow } from "../ui/codex/ManagementPage.tsx";
@@ -87,7 +88,7 @@ export function BotAccountLibraryScreen({ library, scope, onBack }: BotAccountLi
         subtitle={online ? (page.botName ? `已连接 · ${page.botName}` : "已连接") : "当前节点"} />
       {!page || page.state === "connecting" ? <Card>
         <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
-          <ActivityIndicator color={colors.textSecondary} />
+          <BusyIndicator color={colors.textSecondary} />
           <Hint accessibilityLiveRegion="polite" style={{ flex: 1 }}>
             {page?.botName ? `正在通过个人 Bot「${page.botName}」连接此节点…` : "正在连接此节点…"}
           </Hint>

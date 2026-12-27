@@ -639,7 +639,8 @@ export function PersonalBotSettings({
                   <Pressable
                     accessibilityRole="switch"
                     accessibilityLabel="自动记忆"
-                    accessibilityState={{ checked: memoryEnabled }}
+                    accessibilityHint="允许此 Bot 在对话中记录重要偏好、决定与工作记忆，保存后生效"
+                    accessibilityState={{ checked: memoryEnabled, disabled: editorLocked }}
                     disabled={editorLocked}
                     onPress={() => setMemoryEnabled(v => !v)}
                     style={({ pressed }) => ({
@@ -661,18 +662,16 @@ export function PersonalBotSettings({
                         允许此 Bot 在对话中记录重要偏好、决定与工作记忆（敏感密钥会自动拦截）
                       </Text>
                     </View>
-                    <CodexSwitch
-                      accessibilityLabel="自动记忆"
-                      value={memoryEnabled}
-                      disabled={editorLocked}
-                      onValueChange={setMemoryEnabled}
-                    />
+                    <View pointerEvents="none" importantForAccessibility="no-hide-descendants">
+                      <CodexSwitch accessibilityLabel="自动记忆" value={memoryEnabled} disabled={editorLocked} onValueChange={setMemoryEnabled} />
+                    </View>
                   </Pressable>
 
                   <Pressable
                     accessibilityRole="switch"
                     accessibilityLabel="使用账号记忆"
-                    accessibilityState={{ checked: inheritAccountMemory }}
+                    accessibilityHint="允许此 Bot 读取跨 Bot 通用信息，保存后生效"
+                    accessibilityState={{ checked: inheritAccountMemory, disabled: editorLocked }}
                     disabled={editorLocked}
                     onPress={() => setInheritAccountMemory(v => !v)}
                     style={({ pressed }) => ({
@@ -694,14 +693,12 @@ export function PersonalBotSettings({
                         关闭后此 Bot 将不再读取你在「我的记忆」中保存的跨 Bot 通用信息
                       </Text>
                     </View>
-                    <CodexSwitch
-                      accessibilityLabel="使用账号记忆"
-                      value={inheritAccountMemory}
-                      disabled={editorLocked}
-                      onValueChange={setInheritAccountMemory}
-                    />
+                    <View pointerEvents="none" importantForAccessibility="no-hide-descendants">
+                      <CodexSwitch accessibilityLabel="使用账号记忆" value={inheritAccountMemory} disabled={editorLocked} onValueChange={setInheritAccountMemory} />
+                    </View>
                   </Pressable>
 
+                  <Hint accessibilityLiveRegion="polite">{memoryDirty ? `尚未保存。当前自动记忆${savedMemoryEnabled ? "已开启" : "已关闭"}，${savedInheritAccountMemory ? "使用" : "不使用"}账号记忆。` : "修改后点按「保存记忆设置」才会生效。"}</Hint>
                   <ActionButton
                     label={busy ? "正在保存…" : "保存记忆设置"}
                     variant="primary"

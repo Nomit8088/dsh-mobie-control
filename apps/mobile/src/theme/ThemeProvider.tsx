@@ -7,7 +7,7 @@
  * under `dsh-mobile/settings/v1`; they are app-wide, never per host.
  */
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { AccessibilityInfo, useColorScheme } from "react-native";
+import { AccessibilityInfo, AppState, useColorScheme } from "react-native";
 
 import { getNativeModule } from "../../modules/dsh-mobile-native/index.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
@@ -65,6 +65,10 @@ export interface ThemeContextValue {
   assistantAvatarUri: string | null;
   resolvedScheme: ResolvedScheme;
   reduceMotion: boolean;
+  systemReduceMotion: boolean;
+  motionReady: boolean;
+  /** Long-running decoration also stops when the app leaves the foreground. */
+  motionPaused: boolean;
   settingsLoaded: boolean;
   setMode(mode: ThemeMode): void;
   setFontScale(fontScale: FontScaleName): void;
@@ -131,7 +135,8 @@ export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
   const [settings, setSettings] = useState<AppearanceSettings>(DEFAULT_SETTINGS);
   const [assistantAvatarUri, setAssistantAvatarUri] = useState<string | null>(null);
   const [settingsLoaded, setSettingsLoaded] = useState(false);
-  const [systemReduceMotion, setSystemReduceMotion] = useState(false);
+  const [systemMotion, setSystemMotion] = useState<boolean>();
+  const [foreground, setForeground] = useState(() => AppState.currentState === "active");
   const currentSettings = useRef<AppearanceSettings>(DEFAULT_SETTINGS);
   const avatarUriRef = useRef<string | null>(null);
   const loadedStore = useRef<KeyValueStore | null>(null);
@@ -166,16 +171,17 @@ export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
 
   useEffect(() => {
     let cancelled = false;
-    const apply = (value: boolean) => {
-      if (!cancelled) setSystemReduceMotion(value);
-    };
-    AccessibilityInfo.isReduceMotionEnabled()
-      .then(apply)
-      .catch(() => apply(false));
-    const subscription = AccessibilityInfo.addEventListener("reduceMotionChanged", apply);
+    // A preference change can arrive before the initial asynchronous read.
+    const subscription = AccessibilityInfo.addEventListener("reduceMotionChanged", setSystemMotion);
+    const app = AppState.addEventListener("change", next => setForeground(next === "active"));
+    setForeground(AppState.currentState === "active");
+    void AccessibilityInfo.isReduceMotionEnabled().catch(() => true).then(value => {
+      if (!cancelled) setSystemMotion(current => current ?? value);
+    });
     return () => {
       cancelled = true;
       subscription.remove();
+      app.remove();
     };
   }, []);
 
@@ -263,7 +269,9 @@ export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
   const resolvedScheme: ResolvedScheme =
     settings.mode === "light" ? "light" : settings.mode === "dark" ? "dark" : systemScheme === "dark" ? "dark" : "light";
 
-  const reduceMotion = systemReduceMotion || settings.simplifiedShadows;
+  const systemReduceMotion = systemMotion === true;
+  const motionReady = settingsLoaded && systemMotion !== undefined;
+  const reduceMotion = !motionReady || systemReduceMotion || settings.simplifiedShadows;
 
   const value = useMemo<ThemeContextValue>(
     () => ({
@@ -271,6 +279,9 @@ export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
       assistantAvatarUri,
       resolvedScheme,
       reduceMotion,
+      systemReduceMotion,
+      motionReady,
+      motionPaused: reduceMotion || !foreground,
       settingsLoaded,
       setMode,
       setFontScale,
@@ -291,6 +302,9 @@ export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
       assistantAvatarUri,
       resolvedScheme,
       reduceMotion,
+      systemReduceMotion,
+      motionReady,
+      foreground,
       settingsLoaded,
       setMode,
       setFontScale,

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import type { BotSchedule, BotScheduleCreateArgs } from "@dsh-mobile/protocol";
 import {
   buildPresetCron,
@@ -7,7 +7,7 @@ import {
   parseClockText,
   type RoutinePresetKind,
 } from "./bot-ui-helpers.ts";
-import { RotatingChevron } from "./Motion.tsx";
+import { BusyIndicator, RotatingChevron } from "./Motion.tsx";
 import { scheduleThreadLabel, shouldLabelScheduleThreads } from "./personal-settings-view.ts";
 import { ActionButton, Badge, Card, Hint, Pill, text } from "./Primitives.tsx";
 import { CodexSheet } from "./Sheet.tsx";
@@ -182,7 +182,7 @@ export function BotSchedulesSheet({
         {error ? <Text style={text(fonts.small, { color: colors.danger })}>{error}</Text> : null}
         {loading ? (
           <View style={styles.loadingRow}>
-            <ActivityIndicator size="small" color={colors.textSecondary} />
+            <BusyIndicator size="small" color={colors.textSecondary} />
             <Hint>正在读取定时例程…</Hint>
           </View>
         ) : null}

@@ -1,5 +1,6 @@
 import { useState, useSyncExternalStore, type ReactNode } from "react";
-import { ActivityIndicator, Text, View } from "react-native";
+import { Text, View } from "react-native";
+import { BusyIndicator } from "./codex/Motion.tsx";
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
 import type { PlatformOverlay } from "../agent/platform-overlay.ts";
 import {
@@ -64,7 +65,7 @@ export function PlatformAdmission({ client, overlay, recent, botCache, children 
         <Card style={{ padding: metrics.space.xl, gap: metrics.space.sm }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
             <View importantForAccessibility="no-hide-descendants" style={{ width: 20, alignItems: "center" }}>
-              {status.indicator === "progress" ? <ActivityIndicator size="small" color={colors.textSecondary} /> : (
+              {status.indicator === "progress" ? <BusyIndicator size="small" color={colors.textSecondary} /> : (
                 <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: colors[status.indicator] }} />
               )}
             </View>

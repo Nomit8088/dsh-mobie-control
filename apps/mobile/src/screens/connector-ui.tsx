@@ -56,9 +56,9 @@ export function ConnectorPage({
               accessibilityLabel={close ? "关闭" : "返回"}
               onPress={onBack}
               style={({ pressed }) => ({
-                width: 40,
-                height: 40,
-                borderRadius: 20,
+                width: 44,
+                height: 44,
+                borderRadius: 22,
                 alignItems: "center",
                 justifyContent: "center",
                 borderWidth: 1,
@@ -138,7 +138,7 @@ export function ConnectorHeaderPill({
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const style = {
-    minHeight: 36,
+    minHeight: 44,
     paddingHorizontal: 14,
     borderRadius: 999,
     borderWidth: 1,

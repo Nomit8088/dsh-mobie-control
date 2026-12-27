@@ -28,9 +28,8 @@ import { type FontScaleName, type ThemeMode } from "../theme/types.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
 import { AvatarPortrait } from "../ui/brand/AvatarPortrait.tsx";
 import { SessionAvatar } from "../ui/brand/SessionAvatar.tsx";
-import { CodexSwitch } from "../ui/codex/Controls.tsx";
 import { DiagnosticsCard } from "../ui/codex/DiagnosticsCard.tsx";
-import { InfoIcon, LaptopIcon, RefreshIcon } from "../ui/codex/icons.tsx";
+import { AlertCircleIcon, BellIcon, GearIcon, InfoIcon, LaptopIcon, PhoneIcon, RefreshIcon, SuccessIcon, SunIcon } from "../ui/codex/icons.tsx";
 import { ManagementGroup, ManagementHero, ManagementPage, ManagementRow } from "../ui/codex/ManagementPage.tsx";
 import { ActionButton, Card, text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts, useCodexFontScale } from "../ui/codex/tokens.ts";
@@ -137,20 +136,20 @@ export function SettingsScreen() {
       onPress={() => navigate({ name: "settings_notifications" })} />
   );
   const phone = (
-    <ManagementRow label="手机能力与授权" leading={<SettingsGlyph kind="phone" />}
+    <ManagementRow label="手机能力与授权" subtitle="查看已授权范围，管理资源与任务" leading={<SettingsGlyph kind="phone" />}
       onPress={() => navigate({ name: "device_control" })} />
   );
   const appearance = (
-    <ManagementRow label="外观与显示" leading={<SettingsGlyph kind="sun" />}
+    <ManagementRow label="外观与显示" subtitle="主题、字号、动画与触觉反馈" leading={<SettingsGlyph kind="sun" />}
       onPress={() => navigate({ name: "settings_appearance" })} />
   );
   const about = (
-    <ManagementRow label="关于与更新" leading={<InfoIcon size={18} />} value={`v${version}`}
+    <ManagementRow label="关于与更新" leading={<SettingsGlyph kind="info" />} value={`v${version}`}
       onPress={() => navigate({ name: "settings_about" })} />
   );
 
   return (
-    <ManagementPage title="设置" onBack={back} columns={false}>
+    <ManagementPage title="设置" onBack={back} columns={false} plain={!landscape}>
       {landscape ? (
         <View style={settingsStyles.landscapeMenu}>
           {twoColumns ? <>
@@ -199,10 +198,8 @@ function PrivateChatSettings() {
       {rows.map(([name, label, description, dependency]) => {
         const reason = !privateChatBuild[name] ? "此安装包已禁用该功能" : dependency;
         const subtitle = reason || description;
-        return <ManagementRow key={name} label={label} subtitle={subtitle} value={(
-          <CodexSwitch accessibilityLabel={label} accessibilityHint={subtitle} value={next[name]}
-            disabled={busy || !!reason} onValueChange={value => void savePrivateChatSetting(name, value)} />
-        )} />;
+        return <ManagementRow key={name} label={label} subtitle={subtitle} checked={next[name]}
+          disabled={busy || !!reason} onPress={() => void savePrivateChatSetting(name, !next[name])} />;
       })}
     </ManagementGroup>
   );
@@ -244,6 +241,8 @@ export function SettingsNotificationsScreen() {
     appEventStream?.getSnapshot ?? getEmptyEventStream);
   const prefsEditable = Boolean(notificationPrefs && prefs.scope !== null);
   const [busy, setBusy] = useState(false);
+  const [testStatus, setTestStatus] = useState<{ message: string; state: "pending" | "posted" | "failed" }>();
+  const colors = useCodexColors();
   const [webhookStatus, setWebhookStatus] = useState<
     | { status: "idle" }
     | { status: "ready"; serverEnabled: boolean; webhooks: WebhookView[] }
@@ -314,15 +313,19 @@ export function SettingsNotificationsScreen() {
   const testNotification = () => {
     if (!showTestNotification || testBlocked) return;
     void run(async () => {
-      if (canRequest) await canRequest();
-      if (!mounted.current) return;
-      const outcome = await showTestNotification();
-      if (!mounted.current) return;
-      switch (outcome) {
-        case "posted": showToast("已试发通知"); break;
-        case "blocked": showToast("系统设置阻止了试发通知，请核对通知权限与会话结果通道。", "error"); break;
-        case "notForeground": showToast("请在 App 前台试发通知。", "error"); break;
-        case "failed": showToast("试发通知失败", "error"); break;
+      setTestStatus({ state: "pending", message: "正在试发通知…" });
+      try {
+        if (canRequest) await canRequest();
+        if (!mounted.current) return;
+        const outcome = await showTestNotification();
+        if (!mounted.current) return;
+        const message = outcome === "posted" ? "已试发通知" : outcome === "blocked" ? "系统阻止了试发，请核对通知权限与会话结果通道。"
+          : outcome === "notForeground" ? "请在 App 前台试发通知。" : "试发通知失败，请重试。";
+        setTestStatus({ state: outcome === "posted" ? "posted" : "failed", message });
+        showToast(message, outcome === "posted" ? "success" : "error");
+      } catch (cause) {
+        if (mounted.current) setTestStatus({ state: "failed", message: "试发通知失败，请重试。" });
+        throw cause;
       }
     }, "试发通知失败", true);
   };
@@ -332,10 +335,12 @@ export function SettingsNotificationsScreen() {
       <ManagementGroup title="系统通知">
         <ManagementRow label="系统通知权限" value={showState(permission, "已允许", "未允许")} />
         {canRequest ? (
-          <ManagementRow label="允许通知" disabled={busy} onPress={() => void run(canRequest, "无法请求系统通知权限", true)} />
+          <ManagementRow label="允许通知" chevron={false} leading={<BellIcon size={18} />} disabled={busy} onPress={() => void run(canRequest, "无法请求系统通知权限", true)} />
         ) : null}
-        {api ? <ManagementRow label="打开系统设置" disabled={busy} onPress={() => void run(() => api.openSettings(), "无法打开系统设置")} /> : null}
-        <ManagementRow label="试发通知" subtitle={testBlocked ?? "使用会话结果通道"} leading={<SettingsGlyph kind="bell" />}
+        {api ? <ManagementRow label="打开系统设置" leading={<GearIcon size={18} />} disabled={busy} onPress={() => void run(() => api.openSettings(), "无法打开系统设置")} /> : null}
+        <ManagementRow label="试发通知" subtitle={testBlocked ?? testStatus?.message ?? "使用会话结果通道"} chevron={false}
+          leading={!testBlocked && testStatus?.state === "posted" ? <SuccessIcon color={colors.online} size={18} />
+            : testBlocked || testStatus?.state === "failed" ? <AlertCircleIcon color={colors.warn} size={18} /> : <BellIcon size={18} />}
           disabled={busy || !!testBlocked} onPress={showTestNotification ? testNotification : undefined} />
       </ManagementGroup>
       <ManagementGroup title="通知通道">
@@ -354,26 +359,14 @@ export function SettingsNotificationsScreen() {
         <ManagementRow
           label="全局免打扰"
           subtitle="静音期间仍累加未读灰点，不弹窗不响铃"
-          value={(
-            <CodexSwitch
-              accessibilityLabel="全局免打扰"
-              value={prefs.dnd.enabled}
-              disabled={!prefsEditable}
-              onValueChange={(enabled) => notificationPrefs?.updateDnd({ enabled })}
-            />
-          )}
+          checked={prefs.dnd.enabled} disabled={!prefsEditable}
+          onPress={() => notificationPrefs?.updateDnd({ enabled: !prefs.dnd.enabled })}
         />
         <ManagementRow
           label="每日静默时段"
           subtitle={formatQuietHoursRange(prefs.dnd.startMinute, prefs.dnd.endMinute)}
-          value={(
-            <CodexSwitch
-              accessibilityLabel="每日静默时段"
-              value={prefs.dnd.quietHoursEnabled}
-              disabled={!prefsEditable}
-              onValueChange={(quietHoursEnabled) => notificationPrefs?.updateDnd({ quietHoursEnabled })}
-            />
-          )}
+          checked={prefs.dnd.quietHoursEnabled} disabled={!prefsEditable}
+          onPress={() => notificationPrefs?.updateDnd({ quietHoursEnabled: !prefs.dnd.quietHoursEnabled })}
         />
         {prefs.dnd.quietHoursEnabled ? (
           <View style={quietHoursStyles.editor}>
@@ -394,14 +387,9 @@ export function SettingsNotificationsScreen() {
         <ManagementRow
           label="紧急审批/确认穿透静音"
           subtitle="全局免打扰或静默时段内仍提醒待审批、提问与确认请求"
-          value={(
-            <CodexSwitch
-              accessibilityLabel="紧急审批或确认穿透静音"
-              value={prefs.dnd.allowUrgentBypass}
-              disabled={!prefsEditable}
-              onValueChange={(allowUrgentBypass) => notificationPrefs?.updateDnd({ allowUrgentBypass })}
-            />
-          )}
+          accessibilityLabel="紧急审批或确认穿透静音"
+          checked={prefs.dnd.allowUrgentBypass} disabled={!prefsEditable}
+          onPress={() => notificationPrefs?.updateDnd({ allowUrgentBypass: !prefs.dnd.allowUrgentBypass })}
         />
       </ManagementGroup>
       <ManagementGroup title="独立推送">
@@ -415,7 +403,7 @@ export function SettingsNotificationsScreen() {
               label="Webhook 离线提醒"
               subtitle={webhookStatus.status === "unsupported" ? "当前 Gateway 版本暂不支持" : summary?.subtitle ?? "飞书、企业微信、钉钉、Bark、Gotify、通用 Webhook"}
               value={webhookStatus.status === "unsupported" ? "暂不支持" : summary?.value}
-              leading={<SettingsGlyph kind="bell" />}
+              leading={<BellIcon size={18} />}
               onPress={() => navigate({ name: "settings_webhooks" })}
             />
           );
@@ -430,17 +418,13 @@ export function SettingsNotificationsScreen() {
               ? `${EVENT_STREAM_STATUS_LABELS[eventStream.status]} · 免 Tailscale，纯 Bot 与无 GMS 手机可用`
               : "免 Tailscale，纯 Bot 与无 GMS 手机可用"
           }
-          value={(
-            <CodexSwitch
-              accessibilityLabel="统一后台实时送达"
-              value={prefs.backgroundEventsEnabled}
-              disabled={!prefsEditable || !background || eventStream.status === "unsupported"}
-              onValueChange={(enabled) => {
-                notificationPrefs?.setBackgroundEventsEnabled(enabled);
-                background?.requestEventsIntent(enabled);
-              }}
-            />
-          )}
+          checked={prefs.backgroundEventsEnabled}
+          disabled={!prefsEditable || !background || eventStream.status === "unsupported"}
+          onPress={() => {
+            const enabled = !prefs.backgroundEventsEnabled;
+            notificationPrefs?.setBackgroundEventsEnabled(enabled);
+            background?.requestEventsIntent(enabled);
+          }}
         />
         <ManagementRow label="本机前台服务" value={service ? SERVICE_LABELS[service.status] : showState(snapshot?.backgroundRunning, "运行中", "未运行")}
           subtitle={runtime.resuming ? "正在启动后台服务" : service?.reason ? SERVICE_REASONS[service.reason] : undefined} />
@@ -448,12 +432,12 @@ export function SettingsNotificationsScreen() {
         <ManagementRow label="后台已开启的电脑" value={identity ? enabledCount : countUnknown} />
         <ManagementRow label="后台已连接的电脑" value={identity ? connectedCount : countUnknown}
           subtitle={identity && connectedCount > 0 && service?.running === false ? "前台服务尚未运行" : undefined} />
-        {background && canResume ? <ManagementRow label={service?.userStopped ? "恢复后台服务" : "重试启动后台服务"}
+        {background && canResume ? <ManagementRow label={service?.userStopped ? "恢复后台服务" : "重试启动后台服务"} chevron={false} leading={<RefreshIcon size={18} />}
           subtitle={backgroundRestricted ? "Android 限制了后台运行" : undefined} disabled={busy || backgroundRestricted === true}
           onPress={() => void run(async () => {
             if (!await background.resume()) throw new Error("Background service cannot be resumed");
           }, "无法恢复后台服务", true)} /> : null}
-        {openBackground ? <ManagementRow label="打开系统电池设置" disabled={busy}
+        {openBackground ? <ManagementRow label="打开系统电池设置" leading={<GearIcon size={18} />} disabled={busy}
           onPress={() => void run(openBackground, "无法打开系统电池设置")} /> : null}
         <ManagementRow label="管理各电脑的连接" leading={<LaptopIcon size={18} />} onPress={() => navigate({ name: "computers" })} />
       </ManagementGroup>
@@ -468,6 +452,9 @@ export function SettingsAppearanceScreen() {
   const fonts = useCodexFonts();
   const {
     settings,
+    systemReduceMotion,
+    motionReady,
+    reduceMotion,
     assistantAvatarUri,
     setMode,
     setFontScale,
@@ -516,8 +503,8 @@ export function SettingsAppearanceScreen() {
       </ManagementGroup>
       <ManagementGroup title="显示">
         <AppearanceChoices<FontScaleName> label="字号大小" options={FONT_OPTIONS} value={settings.fontScale} onChange={setFontScale} />
-        <AppearanceSwitch label="减少动画" subtitle="关闭头像呼吸、面板滑入与交互动效"
-          value={settings.simplifiedShadows} onValueChange={setSimplifiedShadows} />
+        <ManagementRow label="减少动画" subtitle={!motionReady ? "正在读取系统动画设置…" : systemReduceMotion ? "系统已开启减少动画。关闭系统选项后可在这里调整。" : "关闭头像呼吸、面板滑入与交互动效"}
+          checked={reduceMotion} disabled={!motionReady || systemReduceMotion} onPress={() => setSimplifiedShadows(!settings.simplifiedShadows)} />
         <AppearanceSwitch label="触觉反馈" subtitle="切换、拖动和操作结果跟随系统触感设置"
           value={settings.haptics} onValueChange={setHaptics} />
       </ManagementGroup>
@@ -689,9 +676,7 @@ function AppearanceSwitch({ label, subtitle, value, onValueChange }: {
   onValueChange: (value: boolean) => void;
 }) {
   return (
-    <ManagementRow label={label} subtitle={subtitle} value={(
-      <CodexSwitch value={value} onValueChange={onValueChange} accessibilityLabel={label} accessibilityHint={subtitle} />
-    )} />
+    <ManagementRow label={label} subtitle={subtitle} checked={value} onPress={() => onValueChange(!value)} />
   );
 }
 
@@ -816,34 +801,8 @@ export function SettingsAboutScreen() {
   );
 }
 
-function SettingsGlyph({ kind }: { kind: "bell" | "phone" | "sun" }) {
-  const { textSecondary: color } = useCodexColors();
-  if (kind === "phone") return (
-    <View style={{ width: 18, height: 18, alignItems: "center", justifyContent: "center" }}>
-      <View style={{ width: 11, height: 17, borderColor: color, borderWidth: 1.5, borderRadius: 3,
-        alignItems: "center", justifyContent: "flex-end", paddingBottom: 1.5 }}>
-        <View style={{ width: 3, height: 1, borderRadius: 1, backgroundColor: color }} />
-      </View>
-    </View>
-  );
-  if (kind === "bell") return (
-    <View style={{ width: 18, height: 18, alignItems: "center", justifyContent: "center" }}>
-      <View style={{ width: 11, height: 11, borderColor: color, borderWidth: 1.5, borderBottomWidth: 0,
-        borderTopLeftRadius: 6, borderTopRightRadius: 6 }} />
-      <View style={{ width: 15, height: 1.5, borderRadius: 1, backgroundColor: color }} />
-      <View style={{ width: 3, height: 1.5, marginTop: 2, borderRadius: 1, backgroundColor: color }} />
-    </View>
-  );
-  return (
-    <View style={{ width: 18, height: 18, alignItems: "center", justifyContent: "center" }}>
-      <View style={{ width: 8, height: 8, borderRadius: 4, borderWidth: 1.5, borderColor: color }} />
-      {[0, 45, 90, 135].map((angle) => (
-        <View key={angle} style={{ position: "absolute", top: 0, left: 8.25, width: 1.5, height: 18,
-          justifyContent: "space-between", transform: [{ rotate: `${angle}deg` }] }}>
-          <View style={{ height: 3, borderRadius: 1, backgroundColor: color }} />
-          <View style={{ height: 3, borderRadius: 1, backgroundColor: color }} />
-        </View>
-      ))}
-    </View>
-  );
+function SettingsGlyph({ kind }: { kind: "bell" | "phone" | "sun" | "info" }) {
+  const colors = useCodexColors();
+  const Icon = { bell: BellIcon, phone: PhoneIcon, sun: SunIcon, info: InfoIcon }[kind];
+  return <View style={{ padding: 8, backgroundColor: colors.bgPill, borderRadius: 10 }}><Icon size={18} color={colors.textSecondary} /></View>;
 }

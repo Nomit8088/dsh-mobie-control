@@ -4,7 +4,7 @@ import { Modal, Pressable, StyleSheet, Text, View, useWindowDimensions } from "r
 import { WebView } from "react-native-webview";
 
 import { useScreenInsets } from "../hooks/useScreenInsets.ts";
-import { CloseIcon, CopyIcon } from "./icons.tsx";
+import { CloseIcon, CopyIcon, QuoteIcon } from "./icons.tsx";
 import { selectedFragment, selectionDocument, selectionText, sourceSelection } from "./paragraph-selection.ts";
 import { text } from "./Primitives.tsx";
 import { useCodexColors, useCodexFonts } from "./tokens.ts";
@@ -62,10 +62,8 @@ function ActionMenu({ snapshot, onCopy, onQuote, plain, sourceOffsets, onSelecti
   const actions = <>
     {onCopy && button(selecting ? "复制所选文字" : "复制整段", <CopyIcon size={19} color={colors.text} />,
       () => { close(); onCopy(value); }, !value)}
-    {onQuote && button(selecting ? "引用所选文字" : "引用整段", <View style={{ flexDirection: "row", gap: 3 }}>
-      {[0, 1].map(i => <View key={i} style={{ width: 7, height: 12, borderWidth: 1.7, borderColor: colors.text,
-        borderRadius: 2, borderBottomRightRadius: 7 }} />)}
-    </View>, () => { close(); if (sourceOffsets) onQuote(value, selection?.start ?? 0); else onQuote(value); }, !value.trim())}
+    {onQuote && button(selecting ? "引用所选文字" : "引用整段", <QuoteIcon size={19} color={colors.text} />,
+      () => { close(); if (sourceOffsets) onQuote(value, selection?.start ?? 0); else onQuote(value); }, !value.trim())}
   </>;
   const menuWidth = 10 + 44 * (onCopy && onQuote ? 3 : 2);
   const left = Math.max(insets.left + 8, Math.min(width - insets.right - menuWidth - 8, snapshot.x - menuWidth / 2));

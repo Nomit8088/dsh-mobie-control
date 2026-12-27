@@ -1,6 +1,7 @@
 import type { DevPreviewPortCandidate, DevPreviewPortRange } from "@dsh-mobile/protocol";
 import { useEffect, useState } from "react";
-import { ActivityIndicator, Pressable, Text, TextInput, View } from "react-native";
+import { Pressable, Text, TextInput, View } from "react-native";
+import { BusyIndicator } from "./Motion.tsx";
 
 import { getNativeDevPreviewSupport } from "../../dev-preview/native.ts";
 import { parseManualDevPreviewInput } from "../../dev-preview/policy.ts";
@@ -111,7 +112,7 @@ export function DevPreviewSheet({ business, sessionId, busy = false, onOpenPrevi
         </View>
         {loading ? (
           <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm, paddingVertical: metrics.space.xs }}>
-            <ActivityIndicator size="small" color={colors.text} />
+            <BusyIndicator size="small" color={colors.text} />
             <Text style={text(fonts.tiny, { color: colors.textSecondary })}>正在探测宿主机 loopback 常见开发端口…</Text>
           </View>
         ) : probeError ? (

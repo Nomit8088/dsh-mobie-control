@@ -180,15 +180,20 @@ test("CET-074 按时间列出报告并保留分层图、缺失子报告、下钻
   assert.match(ui.text(), /需要你处理 1 项 · 待确认 1 项/);
   ui.props.view = { ...view, periodsMs: [...view.periodsMs, 7_200_000, 14_400_000, 86_400_000] };
   ui.press(/^查看分层图$/);
+  assert.ok(ui.nodes().some(n => n.type === "AlertCircleIcon"));
+  assert.match(ui.text(), /^2$/m);
+  assert.ok(ui.button(/需要你处理 1 项 · 待确认 1 项，报告 汇总$/));
   const rail = ui.nodes().find(n => n.type === "ScrollView" && n.props.horizontal);
   assert.ok(rail.props.contentContainerStyle.minWidth > 320);
   ui.press(/^放大时间轴$/);
   ui.press(/^1小时$/);
+  assert.match(ui.text(), /待办 2/);
   assert.equal(ui.button(/^1小时$/).accessibilityState.selected, true);
   ui.press(/^查看报告列表$/);
   ui.press(/^查看分层图$/);
   assert.equal(ui.button(/^1小时$/).accessibilityState.selected, true);
   ui.press(/，报告 汇总$/);
+  assert.match(ui.text(), /需要你处理 1 项 · 待确认 1 项/);
   assert.match(ui.text(), /需要你处理\n选择尺寸/);
   assert.match(ui.text(), /有 1 份报告未加载/);
   ui.get("ListRow").onPress();
@@ -209,6 +214,22 @@ test("CET-074 按时间列出报告并保留分层图、缺失子报告、下钻
   ui.press(/^任务进度$/);
   ui.press(/第 2 层，手机/);
   assert.equal(ui.get("TextInput").value, "任务草稿");
+});
+
+test("CET-029 会话待办在任务、报告列表和分层图间保留，历史报告不计入可处理事项", () => {
+  let navigations = 0;
+  const ui = timeline({ pending: { approvalCount: 1, questionCount: 2, locate() { navigations++; } } });
+  const label = /^当前会话，待审批 1 项 · 待回答 2 项，回到会话处理$/;
+  assert.ok(ui.button(label));
+  ui.press(/^进展报告$/);
+  assert.ok(ui.button(label));
+  ui.press(/^查看分层图$/);
+  assert.equal(navigations, 0);
+  ui.press(label);
+  assert.equal(navigations, 1);
+  ui.props.pending = undefined;
+  assert.equal(ui.button(label), undefined);
+  assert.ok(ui.button(/需要你处理 1 项 · 待确认 1 项，报告 汇总$/));
 });
 
 test("CET-074 操作和刷新失败后原文仍在，刷新成功才可手动重试", async () => {

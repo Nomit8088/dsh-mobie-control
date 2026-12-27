@@ -16,7 +16,7 @@ import { useTheme } from "../../theme/ThemeProvider.tsx";
 import { CardIconTile, FileTypeBadge } from "./FileTypeBadge.tsx";
 import { MessageAttachmentGroup, type MessageAttachmentItem } from "./MessageAttachments.tsx";
 import type { ThumbnailSourceReader } from "../../attachments/image-thumbnail-cache.ts";
-import { ChevronRightIcon, CopyIcon, ForkIcon, SlashIcon, ThinkIcon } from "./icons.tsx";
+import { ChevronRightIcon, CopyIcon, ForkIcon, QuoteIcon, SlashIcon, ThinkIcon } from "./icons.tsx";
 import { MarkdownBlock } from "./MarkdownBlock.tsx";
 import { PulseView, RotatingChevron } from "./Motion.tsx";
 import { text } from "./Primitives.tsx";
@@ -39,17 +39,6 @@ export function MessageTime({ time }: { time: number }) {
   return <Text style={text(fonts.micro, { color: colors.textTertiary, paddingHorizontal: 4 })}>{clock}</Text>;
 }
 
-function QuoteBubbleIcon() {
-  const { textSecondary: ink } = useCodexColors();
-  return <View style={{ width: 19, height: 19, alignItems: "center", paddingTop: 1 }}>
-    <View style={{ width: 16, height: 13, borderRadius: 3, borderWidth: 1.4, borderColor: ink, alignItems: "center", justifyContent: "center" }}>
-      <Text allowFontScaling={false} style={text(12, { color: ink, lineHeight: 10, weight: "700", includeFontPadding: false })}>“</Text>
-    </View>
-    <View style={{ position: "absolute", left: 4, top: 12, width: 5, height: 5,
-      borderLeftWidth: 1.4, borderBottomWidth: 1.4, borderColor: ink, transform: [{ skewY: "-35deg" }] }} />
-  </View>;
-}
-
 export function BubbleAction({ kind, accessibilityLabel, onPress }: {
   kind: "copy" | "quote" | "fork";
   accessibilityLabel: string;
@@ -62,7 +51,7 @@ export function BubbleAction({ kind, accessibilityLabel, onPress }: {
     <View importantForAccessibility="no-hide-descendants">
       {kind === "copy" && <CopyIcon size={17} />}
       {kind === "fork" && <ForkIcon size={17} />}
-      {kind === "quote" && <QuoteBubbleIcon />}
+      {kind === "quote" && <QuoteIcon size={19} />}
     </View>
   </Pressable>;
 }
@@ -119,8 +108,8 @@ function UserBubble({ item, onCopyText, onQuoteMessage, onQuoteText, onOpenImage
       {item.truncated && <Text style={text(fonts.tiny, { color: colors.warn })}>{truncationLabel ?? "内容过长 · 已截断"}</Text>}
     </View> : null}
     <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", alignItems: "center", gap: metrics.space.xs }}>
-      {canQuote && <BubbleAction kind="quote" accessibilityLabel="引用此消息" onPress={() => onQuoteMessage?.({ ...item, text: body })} />}
-      {canCopy && <BubbleAction kind="copy" accessibilityLabel="复制此消息" onPress={() => onCopyText?.(body)} />}
+      {canQuote && <BubbleAction kind="quote" accessibilityLabel={item.truncated ? "引用此消息已加载部分" : "引用此消息"} onPress={() => onQuoteMessage?.({ ...item, text: body })} />}
+      {canCopy && <BubbleAction kind="copy" accessibilityLabel={item.truncated ? "复制此消息已加载部分" : "复制此消息"} onPress={() => onCopyText?.(body)} />}
       <MessageTime time={item.time} />
     </View>
   </View>;
@@ -187,8 +176,8 @@ function AssistantBubble({ content, reasoning, time, truncated, truncationLabel,
     </View>}
     {body}
     {showActions && <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 2 }}>
-      {canCopy && <BubbleAction kind="copy" accessibilityLabel={fullAnswer ? "复制本轮完整回答" : "复制助手回复"} onPress={() => onCopyText(fullAnswer ?? content)} />}
-      {canQuote && <BubbleAction kind="quote" accessibilityLabel="引用助手回复" onPress={onQuote} />}
+      {canCopy && <BubbleAction kind="copy" accessibilityLabel={truncated ? "复制助手回复已加载部分" : fullAnswer ? "复制本轮完整回答" : "复制助手回复"} onPress={() => onCopyText(fullAnswer ?? content)} />}
+      {canQuote && <BubbleAction kind="quote" accessibilityLabel={truncated ? "引用助手回复已加载部分" : "引用助手回复"} onPress={onQuote} />}
       {canFork && <BubbleAction kind="fork" accessibilityLabel="从此轮分叉" onPress={onFork} />}
       {time !== undefined && <MessageTime time={time} />}
     </View>}
@@ -235,19 +224,19 @@ const COMPACTING_LABEL = "正在压缩…";
 function CompactingText() {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
-  const { reduceMotion } = useTheme();
+  const { motionPaused } = useTheme();
   const progress = useRef(new Animated.Value(0)).current;
   useEffect(() => {
-    if (reduceMotion) return;
+    if (motionPaused) return;
     const sweep = Animated.loop(Animated.timing(progress, {
       toValue: 1, duration: 2_000, easing: Easing.linear, useNativeDriver: true, isInteraction: false,
     }));
     sweep.start();
     return () => sweep.stop();
-  }, [progress, reduceMotion]);
+  }, [progress, motionPaused]);
 
   const baseStyle = text(fonts.small, { color: colors.textSecondary });
-  if (reduceMotion) return <Text style={baseStyle}>{COMPACTING_LABEL}</Text>;
+  if (motionPaused) return <Text style={baseStyle}>{COMPACTING_LABEL}</Text>;
   return <View importantForAccessibility="no-hide-descendants" style={{ flexDirection: "row" }}>
     {Array.from(COMPACTING_LABEL, (character, index) => {
       const center = (index + 1.5) / (COMPACTING_LABEL.length + 2);

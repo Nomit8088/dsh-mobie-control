@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { ActivityIndicator, Keyboard, Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import { Keyboard, Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import { BusyIndicator } from "./Motion.tsx";
 import type { HostCommandSummary, HostSkillSummary } from "@dsh-mobile/protocol";
 
 import { ChevronRightIcon, SearchIcon } from "./icons.tsx";
@@ -105,7 +106,7 @@ function CommandSheet({ visible, bottomInset, onClose, commands, skills, command
         <ScrollView key={tab} keyboardShouldPersistTaps="handled" style={{ flexShrink: 1 }}
           contentContainerStyle={{ gap: metrics.space.xs, paddingBottom: metrics.space.xs }}>
           {loading && <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
-            <ActivityIndicator size="small" color={colors.textSecondary} />
+            <BusyIndicator size="small" color={colors.textSecondary} />
             <Text accessibilityLiveRegion="polite" style={muted}>{`正在加载${listLabel}…`}</Text>
           </View>}
           {unavailable && <Text accessibilityLiveRegion="polite" style={muted}>{unavailable}</Text>}

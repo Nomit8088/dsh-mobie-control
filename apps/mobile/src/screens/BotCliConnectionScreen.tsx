@@ -214,12 +214,14 @@ function CliConnectionPage({ store, context, botName, connector, isCurrent, clip
   }, [context, current, store]);
 
   const readView = useCallback(async (signal: AbortSignal) => {
+    setView(prev => prev.state === "error" ? { state: "loading" } : prev);
     try {
       const result = await request({ action: "view", connector }, signal);
       if (result?.action === "view") {
         setView({ state: "ready", connection: result.connection });
         return result.connection;
       }
+      if (current(signal)) setView({ state: "error", message: "未能核实连接状态，请重试。" });
     } catch (error) {
       if (current(signal)) setView({ state: "error", message: cliError(error, `无法读取 ${meta.title} 连接状态，请刷新。`) });
     }
@@ -353,6 +355,7 @@ function CliConnectionPage({ store, context, botName, connector, isCurrent, clip
   const disabledForBot = botName && connected && !connection.enabledForBot;
   const heroStatus = view.state === "loading"
     ? { label: "同步中…", tone: "muted" as const }
+    : view.state === "error" ? { label: "读取失败", tone: "warn" as const }
     : !connection
       ? { label: "未连接", tone: "idle" as const }
       : connected
@@ -365,7 +368,7 @@ function CliConnectionPage({ store, context, botName, connector, isCurrent, clip
       onBack={onClose}
       refreshing={busy}
       onRefresh={refresh}
-      trailing={<ConnectorHeaderPill label="刷新" disabled={busy} onPress={refresh} />}
+      trailing={<ConnectorHeaderPill label={view.state === "error" ? "重试" : "刷新"} disabled={busy} onPress={refresh} />}
     >
       <ConnectorDetailHero
         icon={connector}

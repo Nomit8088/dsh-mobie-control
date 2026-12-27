@@ -1,5 +1,5 @@
 import { Component, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ErrorInfo, type ReactNode } from "react";
-import { AccessibilityInfo, Animated, AppState, Easing, Platform, StyleSheet, Text, View } from "react-native";
+import { Animated, AppState, Easing, Platform, StyleSheet, Text, View } from "react-native";
 import { StatusBar } from "expo-status-bar";
 import * as SplashScreen from "expo-splash-screen";
 
@@ -36,7 +36,7 @@ function hideNativeSplash(): void {
 
 /** One visual surface for startup and the initial, bounded wait for platform admission. */
 function BootSplash({ failed, initializing, connection }: { failed: boolean; initializing: boolean; connection: string | null }) {
-  const { resolvedScheme, settingsLoaded } = useTheme();
+  const { resolvedScheme, settingsLoaded, reduceMotion, motionReady, motionPaused } = useTheme();
   const colors = CODEX_COLORS[resolvedScheme];
   const fade = useRef(new Animated.Value(1)).current;
   const [laidOut, setLaidOut] = useState(false);
@@ -44,7 +44,6 @@ function BootSplash({ failed, initializing, connection }: { failed: boolean; ini
   const [connectionTimedOut, setConnectionTimedOut] = useState(false);
   const [dismissed, setDismissed] = useState(false);
   const [removed, setRemoved] = useState(false);
-  const [reduceMotion, setReduceMotion] = useState<boolean | null>(null);
   const visible = laidOut && settingsLoaded;
   const waitingForConnection = connection !== null && !connectionTimedOut;
 
@@ -55,24 +54,6 @@ function BootSplash({ failed, initializing, connection }: { failed: boolean; ini
   useEffect(() => {
     if (visible || (laidOut && failed)) hideNativeSplash();
   }, [visible, laidOut, failed]);
-
-  useEffect(() => {
-    if (removed) return;
-    let active = true;
-    let changed = false;
-    const subscription = AccessibilityInfo.addEventListener("reduceMotionChanged", (enabled) => {
-      changed = true;
-      if (active) setReduceMotion(enabled);
-    });
-    const setInitialMotion = (enabled: boolean) => {
-      if (active && !changed) setReduceMotion(enabled);
-    };
-    void AccessibilityInfo.isReduceMotionEnabled().then(setInitialMotion, () => setInitialMotion(true));
-    return () => {
-      active = false;
-      subscription.remove();
-    };
-  }, [removed]);
 
   useEffect(() => {
     if (!visible || dismissed) return;
@@ -87,14 +68,14 @@ function BootSplash({ failed, initializing, connection }: { failed: boolean; ini
   }, [visible, waitingForConnection, dismissed]);
 
   useEffect(() => {
-    if (laidOut && (failed || (visible && (minimumElapsed || reduceMotion === true) && !initializing && !waitingForConnection))) {
+    if (laidOut && (failed || (visible && (minimumElapsed || (motionReady && reduceMotion)) && !initializing && !waitingForConnection))) {
       setDismissed(true);
     }
-  }, [laidOut, visible, failed, minimumElapsed, reduceMotion, initializing, waitingForConnection]);
+  }, [laidOut, visible, failed, minimumElapsed, motionReady, reduceMotion, initializing, waitingForConnection]);
 
   useEffect(() => {
     if (!dismissed || removed) return;
-    if (reduceMotion !== false || failed) {
+    if (motionPaused || failed) {
       setRemoved(true);
       return;
     }
@@ -108,7 +89,7 @@ function BootSplash({ failed, initializing, connection }: { failed: boolean; ini
       if (finished) setRemoved(true);
     });
     return () => exit.stop();
-  }, [dismissed, failed, reduceMotion, removed, fade]);
+  }, [dismissed, failed, motionPaused, removed, fade]);
 
   if (removed) return null;
   const status = waitingForConnection ? connection : initializing && minimumElapsed ? "正在启动 Cetus…" : null;
@@ -118,9 +99,9 @@ function BootSplash({ failed, initializing, connection }: { failed: boolean; ini
       pointerEvents={dismissed ? "none" : "auto"}
       style={[StyleSheet.absoluteFill, { backgroundColor: colors.bg, opacity: fade }]}
     >
-      {visible && reduceMotion !== null && <SplashAnimation scheme={resolvedScheme} still={reduceMotion} />}
+      {visible && <SplashAnimation scheme={resolvedScheme} still={motionPaused} />}
       {visible && status !== null && !dismissed && (
-        <Text accessibilityLiveRegion="polite" style={{ position: "absolute", top: "50%", marginTop: 60,
+        <Text accessibilityLiveRegion="polite" style={{ position: "absolute", top: "50%", marginTop: 80,
           left: 24, right: 24, color: colors.textSecondary, fontSize: 14, textAlign: "center" }}>
           {status}
         </Text>

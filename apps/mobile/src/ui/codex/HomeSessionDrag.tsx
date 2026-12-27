@@ -29,6 +29,7 @@ type Options = {
   revision: readonly Session[] | null;
   enabled: boolean;
   canStart: () => boolean;
+  onNoTarget: (id: string) => void;
   onDrop: (sessionId: string, beforeSessionId: string | undefined, settled: () => void) => void;
 };
 
@@ -87,7 +88,10 @@ export function useHomeSessionDrag(options: Options) {
       measured.push(row);
     }
     const peers = measured.filter(row => canMoveSessionBeside(source, row.row));
-    if (peers.length < 2) return;
+    if (peers.length < 2) {
+      latest.current.onNoTarget(source.sessionId);
+      return;
+    }
     gesture.current = { source, start: origin, pageY, measured, peers, target: source, settling: false, shifted: new Map() };
     haptic("light");
     setActiveId(source.sessionId);
@@ -205,6 +209,7 @@ export function HomeSessionCell({ item, index, onLayout, style, onFocusCapture, 
       onLayout?.(event);
     }}>
     {children}
+    {raised && <View pointerEvents="none" style={{ position: "absolute", left: 8, right: 8, bottom: 0, height: 2, backgroundColor: colors.replyActionInk }} />}
   </Animated.View>;
 }
 
@@ -219,6 +224,7 @@ export function HomeSessionGrip({ row, label, disabled, canMoveUp, canMoveDown }
   const colors = useCodexColors();
   const active = drag?.activeId === row.sessionId;
   return <View accessible accessibilityRole="adjustable" accessibilityLabel={`拖拽排序，${label}`} accessibilityState={{ disabled }}
+    accessibilityHint="可在同组内调整顺序，长按会话也可上移或下移"
     accessibilityActions={[...(canMoveUp ? [{ name: "decrement", label: "向上移动" }] : []),
       ...(canMoveDown ? [{ name: "increment", label: "向下移动" }] : [])]}
     onAccessibilityAction={event => {

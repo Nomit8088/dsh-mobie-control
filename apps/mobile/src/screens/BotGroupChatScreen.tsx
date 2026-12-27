@@ -1,18 +1,22 @@
 import { useTheme } from "../theme/ThemeProvider.tsx";
 import { ChatReveal, useLiveEdge } from "../ui/codex/ChatEffects.tsx";
-import { useHaptics } from "../ui/codex/Motion.tsx";
-import { useCallback, useMemo, useRef, useState, useSyncExternalStore, type ComponentRef, type ReactNode } from "react";
-import { ActivityIndicator, FlatList, Keyboard, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { BusyIndicator, PulseView, useHaptics } from "../ui/codex/Motion.tsx";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentRef, type ReactNode } from "react";
+import { AppState, FlatList, Keyboard, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import {
   BOT_GROUP_MAX_TEXT, BotError, isBotChatImageMimeType,
   type BotDshDispatchReceipt, type BotGroupBotView, type BotGroupMessage, type BotMemoryChangeEvent, type BotSharedGroupMember,
 } from "@dsh-mobile/protocol";
+import { getNativeModule } from "../../modules/dsh-mobile-native/index.ts";
+import type { SpeechSession } from "../contracts/speech.ts";
+import { createNativeSpeechInput } from "../speech/native.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { botDshApprovalTarget, isBotDshTool } from "../store/bot-dsh-view.ts";
 import {
   canCancelGroupChain, canUndoGroupMemoryEvent, groupErrorMessage, type ActiveBotGroup, type BotGroupStore, type BotGroupTarget, type GroupToolActivity,
 } from "../store/bot-group-store.ts";
 import { AttachmentDock } from "../ui/codex/AttachmentDock.tsx";
+import { DictationBar, dictationErrorMessage } from "../ui/codex/DictationBar.tsx";
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
 import {
   activeMentionQuery, duplicateMentionNames, filterMentionCandidates, insertMentionAtWithBindings,
@@ -22,7 +26,6 @@ import {
 import { senderRunEdges, type MessageRunEdges } from "../chat/message-runs.ts";
 import { BUBBLE_AVATAR_SIZE, BUBBLE_INDENT, ChatBubbleRow, PeerBubbleFrame } from "../ui/codex/ChatBubbles.tsx";
 import { UserAvatar, useAccountAvatar } from "../ui/codex/UserAvatar.tsx";
-import { PulseView } from "../ui/codex/Motion.tsx";
 import { BotAvatar } from "../ui/codex/BotAvatar.tsx";
 import { BotConfirmationCard } from "../ui/codex/BotConfirmationCard.tsx";
 import { GroupAvatarStack } from "../ui/codex/BotGroupHomeSection.tsx";
@@ -33,7 +36,7 @@ import { ManagementIconButton } from "../ui/codex/ManagementPage.tsx";
 import { MarkdownBlock } from "../ui/codex/MarkdownBlock.tsx";
 import { ActionButton, Hint, text } from "../ui/codex/Primitives.tsx";
 import { CodexSheet, SheetRow } from "../ui/codex/Sheet.tsx";
-import { ArrowUpIcon, ChevronRightIcon, FileIcon, GalleryIcon, GearIcon, LaptopIcon, PlusIcon, StopIcon } from "../ui/codex/icons.tsx";
+import { ArrowUpIcon, ChevronDownIcon, ChevronRightIcon, FileIcon, GalleryIcon, GearIcon, LaptopIcon, MicIcon, PlusIcon, ReceiptIcon, StopIcon } from "../ui/codex/icons.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { GROUP_ATTACHMENT_LABELS, useGroupAttachments } from "./useGroupAttachments.ts";
@@ -54,9 +57,10 @@ interface Props {
 
 export function BotGroupChatScreen(props: Props) {
   const { groupController, target } = props;
-  const state = useSyncExternalStore(groupController.subscribe, groupController.getSnapshot).active;
+  const { active: state, scope } = useSyncExternalStore(groupController.subscribe, groupController.getSnapshot);
   const active = state?.nodeId === target.nodeId && state.groupId === target.groupId && state.shared === target.shared ? state : null;
-  return <GroupChat key={target.shared ? active?.contentGeneration ?? -1 : 0} {...props} active={active} />;
+  const key = JSON.stringify([scope, target.nodeId, target.groupId, target.shared, target.shared ? active?.contentGeneration : null]);
+  return <GroupChat key={key} {...props} active={active} />;
 }
 
 function GroupChat({ groupController, target, onBack, onSettings, onOpenDshReceipt, active }: Props & { active: ActiveBotGroup | null }) {
@@ -85,7 +89,8 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
   const online = active?.state === "online";
   const members = active?.summary?.members ?? active?.sharedView?.bots ?? NO_MEMBERS;
   const available = useMemo(() => members.filter(member => member.status === "active" && member.ready), [members]);
-  const duplicateNames = useMemo(() => duplicateMentionNames(available), [available]);
+  const duplicateNames = useMemo(() => duplicateMentionNames(members), [members]);
+  const memberLabel = (name: string, id: string) => duplicateNames.has(name) ? `${name} · 尾号 ${id.slice(-4)}` : name;
   // Selections from the candidate picker or avatar long-press carry stable `botId` bindings alongside `@Name`.
   const mentionResolution = useMemo(() => resolveMentionTargets(draft, mentionBindings, available, members),
     [draft, mentionBindings, available, members]);
@@ -110,14 +115,17 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
   const notify = useCallback((message: string, tone: "warn" | "error") => showToast(message, tone), [showToast]);
   const files = useGroupAttachments({ groupController, target, policy: online && personal ? active.attachmentPolicy ?? null : null, notify });
   const imageFormats = active?.attachmentPolicy?.mimeTypes.filter(isBotChatImageMimeType) ?? [];
-  const canSend = online && !busy && !files.uploading && !files.hasFailed && Boolean(draft.trim() || files.refs.length);
   const showDsh = groupController.canShowDshActivity(target);
   const pluginClipboard = useAppStore(state => state.deps.pluginClipboard);
-  const copyText = pluginClipboard ? (value: string) => {
-    void pluginClipboard.copy(value, Date.now() + 3_000).then(
-      () => showToast("已复制到剪贴板", "success"),
-      () => showToast("复制失败", "warn"),
-    );
+  const copyText = pluginClipboard && pluginClipboard.available !== false ? async (value: string) => {
+    try {
+      await pluginClipboard.copy(value, Date.now() + 3_000);
+      showToast("已复制到剪贴板", "success");
+      return true;
+    } catch {
+      showToast("复制失败", "warn");
+      return false;
+    }
   } : undefined;
   // IM runs per sender; the live reply is appended so it continues its speaker's run.
   const messages = useMemo(() => active?.messages.filter(message => {
@@ -140,14 +148,46 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
 
   const composerState = useRef({ draft, cursor, bindings: mentionBindings });
   composerState.current = { draft, cursor, bindings: mentionBindings };
-  const updateDraft = (value: string) => {
+  const updateDraft = useCallback((value: string) => {
     ++draftRevision.current;
     const nextBindings = shiftMentionBindings(composerState.current.draft, value, composerState.current.bindings);
     composerState.current = { ...composerState.current, draft: value, bindings: nextBindings };
     setDraft(value);
     setMentionBindings(nextBindings);
     setLocalError(null);
-  };
+  }, []);
+  const [speech, setSpeech] = useState<SpeechSession>();
+  useLayoutEffect(() => {
+    if (!online) { setSpeech(undefined); return; }
+    const session = createNativeSpeechInput(getNativeModule()).createSession({
+      foreground: AppState.currentState === "active",
+      readDraft: () => {
+        const { active: group, scope } = groupController.getSnapshot();
+        if (sending.current || !group || group.state !== "online" || group.retired || group.nodeId !== target.nodeId
+          || group.groupId !== target.groupId || group.shared !== target.shared || group.contentGeneration !== active.contentGeneration) return null;
+        return { scope: JSON.stringify([scope, group.accountId, group.nodeId, group.groupId, group.shared, group.contentGeneration, group.chain?.chainId]),
+          revision: draftRevision.current, text: composerState.current.draft };
+      },
+      applyDraft: value => {
+        if (value.length > BOT_GROUP_MAX_TEXT) { showToast(dictationErrorMessage("too_long"), "warn"); return; }
+        updateDraft(value);
+        setCursor(value.length);
+        setPendingSelection({ start: value.length, end: value.length });
+      },
+    });
+    const subscription = AppState.addEventListener("change", state => session.setForeground(state === "active"));
+    const unsubscribe = groupController.subscribe(() => session.sync());
+    setSpeech(session);
+    void session.refresh();
+    return () => { unsubscribe(); subscription.remove(); session.dispose(); };
+  }, [online, groupController, active?.contentGeneration, target.nodeId, target.groupId, target.shared, updateDraft, showToast]);
+  const speechState = useSyncExternalStore(speech?.subscribe ?? noSubscribe, () => speech?.getSnapshot());
+  useLayoutEffect(() => { speech?.sync(); }, [speech, draft]);
+  useEffect(() => {
+    if (speechState?.error) showToast(dictationErrorMessage(speechState.error), "warn");
+  }, [speechState?.error, showToast]);
+  const speaking = !!speechState && speechState.phase !== "idle";
+  const canSend = online && !busy && !files.uploading && !files.hasFailed && !speaking && Boolean(draft.trim() || files.refs.length);
   const pickMention = (bot: BotGroupBotView) => {
     if (!mentionQuery) return;
     ++draftRevision.current;
@@ -191,7 +231,7 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
     if (id) setFocus(previous => ({ id, pulse: previous.pulse + 1 }));
   };
   const send = async () => {
-    if (!canSend || sending.current) return;
+    if (!canSend || sending.current || (speech && speech.getSnapshot().phase !== "idle")) return;
     if (mentionIssueError) {
       setLocalError(mentionIssueError);
       return;
@@ -219,17 +259,18 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
   };
 
   const terminal = active?.state === "unavailable";
-  const status = terminal ? "无法访问" : online ? active.chain ? "正在回复" : "已连接"
+  const status = terminal ? "无法访问" : online ? confirmations ? `待你确认 ${confirmations} 项` : active.chain ? "正在回复"
+    : active.sharedView ? `${active.sharedView.members.length} 位成员 · ${available.length} 位可用 Bot` : `已连接 · ${available.length} 位可用 Bot`
     : active?.state === "offline" ? "连接中断" : "连接中…";
   const error = active?.error ?? localError ?? mentionIssueError;
 
   return <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
     <TopBar>
-      <TopBarBackButton onPress={onBack} />
+      <TopBarBackButton onPress={() => { speech?.cancel(); onBack(); }} />
       <GroupAvatarStack members={members} size={24} />
       <TopBarTitle title={active?.sharedView?.title ?? active?.summary?.group.title ?? (target.shared ? "协作群" : "个人群")}
         subtitle={status} subtitleLive />
-      <ManagementIconButton label="群聊设置" disabled={target.shared ? !active?.sharedView : !online} onPress={() => { Keyboard.dismiss(); onSettings(); }}>
+      <ManagementIconButton label="群聊设置" disabled={target.shared ? !active?.sharedView : !online} onPress={() => { speech?.cancel(); Keyboard.dismiss(); onSettings(); }}>
         <GearIcon size={21} color={colors.text} />
       </ManagementIconButton>
     </TopBar>
@@ -262,7 +303,7 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
           disabled={active.loadingHistory || !online} size="sm" style={{ alignSelf: "center" }}
           onPress={() => { followsLatest.current = false; void groupController.loadOlder(target); }} /> : undefined}
         ListEmptyComponent={!turn && !terminal ? <View style={styles.empty}>
-          {active?.state === "connecting" ? <ActivityIndicator color={colors.textSecondary} /> : <>
+          {active?.state === "connecting" ? <BusyIndicator color={colors.textSecondary} /> : <>
             <GroupAvatarStack members={members} size={42} />
             <Hint>{online ? available.length ? "发一条消息开始群聊。输入 @ 可以指定 Bot 回复。" : "发一条消息开始群聊。" : "暂无可显示的群聊记录。"}</Hint>
           </>}
@@ -270,6 +311,7 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
         renderItem={({ item, index }) => <ChatReveal enter={edge.fresh === item.messageId}><GroupMessage item={item} online={online} memberNames={members}
           runEdges={senderRunEdges(runKeys, index, false)} onCopyText={copyText} mentionNames={mentionNames}
           onMentionBot={item.senderKind === "bot" ? mentionBot(item.senderId) : undefined}
+          botLabel={memberLabel(item.senderName, item.senderId)}
           platformAccount={platformAccount} self={{ name: selfName, avatar: <UserAvatar avatar={selfAvatar} name={selfName} size={BUBBLE_AVATAR_SIZE} /> }}
           accounts={active?.sharedView?.members} accountId={selfAccountId} canOpenReceipt={receipt => Boolean(groupController.dshReceiptContext(target, receipt))} onOpenReceipt={onOpenDshReceipt}
           onLinkError={() => showToast("无法打开来源链接", "warn")}
@@ -286,31 +328,40 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
               } catch (reason) { showToast(groupErrorMessage(reason), "error"); }
             }} /> : null} /></ChatReveal>}
         ListFooterComponent={<View onLayout={({ nativeEvent }) => { layout.current.footer = nativeEvent.layout.height; }} style={{ gap: metrics.space.sm }}>
-          {turn ? <StreamingReply name={turn.botName} avatar={turn.botAvatar ?? members.find(bot => bot.botId === turn.speakerBotId)?.avatar}
+          {turn ? <StreamingReply name={memberLabel(turn.botName, turn.speakerBotId)} waiting={confirmations > 0}
+            avatar={turn.botAvatar ?? members.find(bot => bot.botId === turn.speakerBotId)?.avatar}
             content={turn.text} online={online} runEdges={senderRunEdges(runKeys, runKeys.length - 1, false)}
             onMention={mentionBot(turn.speakerBotId)}
             turnId={turn.turnId} tools={turn.tools?.filter(tool => showDsh || !isBotDshTool(tool.toolName))} /> : null}
           {turn && visibleConfirmations.map((confirmation, index) => <View key={`${turn.turnId}:${confirmation.confirmId}`}
             onLayout={({ nativeEvent }) => { if (index === 0) layout.current.card = nativeEvent.layout.y; }}
             style={{ gap: metrics.space.xs, paddingLeft: BUBBLE_INDENT }}>
-            <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>{turn.botName} 请求确认</Text>
-            <BotConfirmationCard focusPulse={confirmation.confirmId === focus.id ? focus.pulse : 0} confirmation={confirmation} answerable={online} busy={Boolean(active?.confirming)}
+            <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>{memberLabel(turn.botName, turn.speakerBotId)} 请求确认</Text>
+            <BotConfirmationCard focusPulse={confirmation.confirmId === focus.id ? focus.pulse : 0} confirmation={confirmation} answerable={online}
+              busy={active?.confirming === confirmation.confirmId} blocked={Boolean(active?.confirming) && active?.confirming !== confirmation.confirmId}
               onRespond={decision => { setLocalError(null); void groupController.confirm(target, confirmation.confirmId, decision)
                 .catch(reason => setLocalError(groupErrorMessage(reason))); }} />
           </View>)}
           {active?.notice ? <Hint accessibilityLiveRegion="polite">{active.notice}</Hint> : null}
         </View>} />
-      {away ? <ChatReveal enter style={{ alignSelf: "center", marginBottom: metrics.space.xs }}>
-        <ActionButton label={confirmations ? `待确认 · ${confirmations} ↓` : edge.unread ? "有新内容 ↓" : "回到最新"} onPress={locateLatest} />
+      {away && !confirmations ? <ChatReveal enter style={{ alignSelf: "center", marginBottom: metrics.space.xs }}>
+        <ActionButton icon={<ChevronDownIcon />} label={edge.unread ? "有新内容" : "回到最新"} onPress={locateLatest} />
       </ChatReveal> : null}
       {online && active.chain ? <View style={[styles.chain, { backgroundColor: colors.bgRow, borderColor: colors.hairline }]}>
-        {turn ? <BotAvatar name={turn.botName} avatar={turn.botAvatar ?? members.find(bot => bot.botId === turn.speakerBotId)?.avatar} size={27} /> : <ActivityIndicator size="small" color={colors.textSecondary} />}
-        <View accessibilityLiveRegion="polite" style={{ flex: 1, minWidth: 0, gap: 2 }}>
-          <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600" })}>
-            {turn ? `${turn.botName} 正在回复` : "正在安排回复"}
-          </Text>
-          {nextBot ? <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.textSecondary })}>下一位 · {nextBot.displayName}</Text> : null}
-        </View>
+        {confirmations ? <Pressable accessibilityRole="button" accessibilityLabel={`定位待确认事项，共 ${confirmations} 项`} onPress={locateLatest}
+          style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minHeight: 44, opacity: pressed ? 0.6 : 1 })}>
+          <ReceiptIcon size={19} color={colors.v2Amber} />
+          <Text style={text(fonts.small, { color: colors.v2Amber, weight: "600", flexShrink: 1 })}>待你确认 {confirmations} 项</Text>
+          <ChevronRightIcon color={colors.v2Amber} />
+        </Pressable> : <>
+          {turn ? <BotAvatar name={turn.botName} avatar={turn.botAvatar ?? members.find(bot => bot.botId === turn.speakerBotId)?.avatar} size={27} /> : <BusyIndicator size="small" color={colors.textSecondary} />}
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+            <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600" })}>
+              {turn ? `${memberLabel(turn.botName, turn.speakerBotId)} 正在回复` : "正在安排回复"}
+            </Text>
+            {nextBot ? <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.textSecondary })}>下一位 · {memberLabel(nextBot.displayName, nextBot.botId)}</Text> : null}
+          </View>
+        </>}
         {canCancelGroupChain(active) ? <ManagementIconButton label="停止本轮回复" disabled={active.cancelling} onPress={() => {
           setLocalError(null);
           void groupController.cancel(target).catch(reason => setLocalError(groupErrorMessage(reason)));
@@ -343,10 +394,8 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
           {files.failures.length ? <Hint accessibilityLiveRegion="polite">{files.failures.join("；")}。请重试或移除后再发送。</Hint> : null}
           {active?.anchorBot ? <Hint>附件由「{active.anchorBot.displayName}」读取，该 Bot 不可用时整条回复会停止。</Hint> : null}
         </View> : null}
+        {speech && speaking && <DictationBar phase={speechState.phase} session={speech} />}
         <View style={[styles.inputWrap, { borderColor: focused ? colors.replyActionInk : colors.capsuleBorder, backgroundColor: focused ? colors.bg : colors.capsule }]}>
-          {files.enabled ? <ManagementIconButton label="添加附件" disabled={!online || files.uploading} onPress={() => { Keyboard.dismiss(); setAttachmentSheet(true); }}>
-            <PlusIcon size={20} color={colors.text} />
-          </ManagementIconButton> : null}
           <TextInput ref={input} accessibilityLabel="群聊消息" accessibilityHint="回车换行，使用发送按钮提交" multiline submitBehavior="newline"
             underlineColorAndroid="transparent" disableFullscreenUI editable={online} value={draft} maxLength={BOT_GROUP_MAX_TEXT}
             onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
@@ -354,12 +403,17 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
             onSelectionChange={event => { setCursor(event.nativeEvent.selection.end); setPendingSelection(undefined); }}
             placeholder={online ? available.length ? "发消息，输入 @ 指定 Bot" : "发消息" : "等待群聊连接"} placeholderTextColor={colors.textTertiary}
             style={text(fonts.title, { color: colors.text, flex: 1, minWidth: 0, minHeight: 44, maxHeight: 140, lineHeight: Math.round(fonts.title * 1.5),
-              paddingVertical: 10, paddingLeft: files.enabled ? 0 : metrics.space.md })} />
-          <ManagementIconButton label="发送群聊消息" disabled={!canSend} onPress={() => { void send(); }}>
+              paddingVertical: 10, paddingLeft: metrics.space.md })} />
+          {files.enabled ? <ManagementIconButton label="添加附件" disabled={!online || files.uploading || speaking} onPress={() => { Keyboard.dismiss(); setAttachmentSheet(true); }}>
+            <PlusIcon size={20} color={colors.text} />
+          </ManagementIconButton> : null}
+          {online && speech && speechState?.availability === "available" && !speaking && !draft.trim() && !files.items.length ? (
+            <ManagementIconButton label="群聊语音听写" onPress={() => void speech.start()}><MicIcon size={20} color={colors.text} /></ManagementIconButton>
+          ) : <ManagementIconButton label="发送群聊消息" disabled={!canSend} onPress={() => { void send(); }}>
             <ChatReveal signal={canSend}><View style={[styles.sendIcon, { backgroundColor: canSend ? colors.text : colors.bgPill }]}>
               <ArrowUpIcon color={canSend ? colors.invert : colors.textTertiary} />
             </View></ChatReveal>
-          </ManagementIconButton>
+          </ManagementIconButton>}
         </View>
       </View>}
     </KeyboardViewport>
@@ -376,8 +430,9 @@ function GroupChat({ groupController, target, onBack, onSettings, onOpenDshRecei
 }
 
 /** The live reply of the current speaker, in the same left bubble as finished Bot messages. */
-function StreamingReply({ name, avatar, content, online, runEdges, turnId, tools, onMention }: {
+function StreamingReply({ name, avatar, content, online, runEdges, turnId, tools, onMention, waiting }: {
   name: string; avatar?: string | undefined; content: string; online: boolean; runEdges: MessageRunEdges;
+  waiting: boolean;
   onMention?: (() => void) | undefined;
   turnId: string; tools?: readonly GroupToolActivity[] | undefined;
 }) {
@@ -386,16 +441,17 @@ function StreamingReply({ name, avatar, content, online, runEdges, turnId, tools
   return <PeerBubbleFrame avatar={<BotAvatar name={name} avatar={avatar} size={BUBBLE_AVATAR_SIZE} />} name={name} runEdges={runEdges}
     onAvatarLongPress={onMention} avatarLongPressLabel={`@ ${name}`} stretchBody
     header={tools?.length ? <BotToolCallGroup turnId={turnId} tools={tools} /> : undefined}>
-    <ChatReveal signal={!!content.trim()}>{content.trim() ? <MarkdownBlock source={content} linksEnabled={online} /> : <Text style={text(fonts.body, { color: colors.textSecondary })}>正在组织回复…</Text>}</ChatReveal>
-    <PulseView active minOpacity={0.2} duration={650} style={{ alignSelf: "flex-start" }}>
+    <ChatReveal signal={!!content.trim()}>{content.trim() ? <MarkdownBlock source={content} linksEnabled={online} /> : <Text style={text(fonts.body, { color: colors.textSecondary })}>{waiting ? "等待确认" : "正在组织回复…"}</Text>}</ChatReveal>
+    {!waiting && online && !tools?.length && <PulseView active minOpacity={0.2} duration={650} style={{ alignSelf: "flex-start" }}>
       <Text importantForAccessibility="no" style={text(fonts.small, { color: colors.warn })}>▍</Text>
-    </PulseView>
+    </PulseView>}
   </PeerBubbleFrame>;
 }
 
-function GroupMessage({ item, online, memberNames, mentionNames, onMentionBot, platformAccount, self, accounts, accountId, runEdges, onCopyText, canOpenReceipt,
+function GroupMessage({ item, botLabel, online, memberNames, mentionNames, onMentionBot, platformAccount, self, accounts, accountId, runEdges, onCopyText, canOpenReceipt,
   onOpenReceipt, onLinkError, memory }: {
   item: BotGroupMessage; online: boolean; memberNames: readonly BotGroupBotView[];
+  botLabel: string;
   mentionNames: readonly MentionCandidate[];
   /** Present when this Bot can be @-mentioned now; bound to a long press on its avatar. */
   onMentionBot?: (() => void) | undefined;
@@ -403,7 +459,7 @@ function GroupMessage({ item, online, memberNames, mentionNames, onMentionBot, p
   self: { name: string; avatar: ReactNode };
   accounts?: readonly BotSharedGroupMember[] | undefined; accountId?: string | undefined;
   runEdges: MessageRunEdges;
-  onCopyText?: ((value: string) => void) | undefined;
+  onCopyText?: ((value: string) => Promise<boolean>) | undefined;
   canOpenReceipt: (receipt: BotDshDispatchReceipt) => boolean;
   onOpenReceipt: (receipt: BotDshDispatchReceipt) => void;
   onLinkError: () => void;
@@ -429,7 +485,7 @@ function GroupMessage({ item, online, memberNames, mentionNames, onMentionBot, p
   return <View style={{ gap: metrics.space.xs }}>
     <ChatBubbleRow role="assistant" content={item.text} time={item.createdAt} linksEnabled={online} runEdges={runEdges} onCopyText={onCopyText}
       avatar={<BotAvatar name={item.senderName} avatar={item.senderAvatar ?? memberNames.find(bot => bot.botId === item.senderId)?.avatar} size={BUBBLE_AVATAR_SIZE} />}
-      name={item.senderName} onAvatarLongPress={onMentionBot} avatarLongPressLabel={`@ ${item.senderName}`} />
+      name={botLabel} onAvatarLongPress={onMentionBot} avatarLongPressLabel={`@ ${botLabel}`} />
     {item.metadata?.dshDispatches?.filter(canOpenReceipt).map((receipt, index) => <Pressable
       key={`${receipt.hostId}:${receipt.sessionId}:${index}`} accessibilityRole="button"
       accessibilityLabel={`在工作台打开 ${receipt.hostName} 的会话`} onPress={() => { Keyboard.dismiss(); onOpenReceipt(receipt); }}

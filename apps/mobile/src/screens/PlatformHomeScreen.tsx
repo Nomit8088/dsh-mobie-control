@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ComponentRef, type ReactNode, type RefObject } from "react";
-import { AppState, Image, Keyboard, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
+import { AppState, Image, Keyboard, Pressable, RefreshControl, ScrollView, StyleSheet, Text, type TextInput, View } from "react-native";
 import { CAP_NAS, type PlatformInstance } from "@dsh-mobile/protocol";
 import whaleMark from "../../assets/brand/whale-maid.png";
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
@@ -45,7 +45,7 @@ import { overlayLabels, useOverlayState } from "../ui/codex/PlatformAccountContr
 import { ActionButton, Hint, ListRow, text } from "../ui/codex/Primitives.tsx";
 import { CodexSheet, Drawer, SheetRow } from "../ui/codex/Sheet.tsx";
 import { WorkbenchBotsSection } from "../ui/codex/WorkbenchBotsSection.tsx";
-import { ChevronDownIcon, DotIcon, FileIcon, GearIcon, InboxIcon, MenuIcon, PlusIcon, PowerIcon, RefreshIcon, SearchIcon, SidebarIcon, SparkIcon, ThinkIcon } from "../ui/codex/icons.tsx";
+import { ChevronDownIcon, ChevronRightIcon, DotIcon, FileIcon, GearIcon, InboxIcon, LockIcon, MenuIcon, OfflineIcon, PlusIcon, PowerIcon, QuestionCircleIcon, RefreshIcon, SearchIcon, SidebarIcon, SlidersIcon, SparkIcon, SyncIcon, ThinkIcon } from "../ui/codex/icons.tsx";
 import { failureLabel, foregroundConnectRetryMs, foregroundFailureDelay, homeConnectionLabel, instanceAvailability, networkRetryCanWake } from "../ui/codex/platform-account-view.ts";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
@@ -130,6 +130,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   const { resolvedScheme } = useTheme();
   const haptic = useHaptics();
   const searchBridge = useRef<(() => void) | undefined>(undefined);
+  const botSearch = useRef<ComponentRef<typeof TextInput>>(null);
   const [searchAvailable, setSearchAvailable] = useState(false);
   const onSearchAvailable = useCallback((available: boolean) => {
     setSearchAvailable((current) => current === available ? current : available);
@@ -160,6 +161,10 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   const workbenchVisible = visible && !showBotHome;
   const connectedScope = useSyncExternalStore(business?.subscribe ?? noSubscription, () => business?.getSnapshot().active ?? null);
   const active = connectedScope?.accountId === accountId ? connectedScope : null;
+  const pendingHere = useSyncExternalStore(business?.subscribe ?? noSubscription,
+    () => active && workbenchVisible && business?.getSnapshot().active === active ? business.getSnapshot().pending?.length ?? 0 : 0);
+  const outbox = useAppStore(state => state.deps.platformOutbox);
+  useSyncExternalStore(outbox?.subscribe ?? noSubscription, () => workbenchVisible ? outbox?.getSnapshot().revision : undefined);
   const nasAvailable = useSyncExternalStore(business?.subscribe ?? noSubscription,
     () => business?.getSnapshot().caps.includes(CAP_NAS) === true);
   const { preferredHostId, autoConnectSuppressed, hosts } = useSyncExternalStore(recent?.subscribe ?? noSubscription, recent?.getSnapshot ?? noRecent);
@@ -474,15 +479,15 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   }
 
   function computerStatus(computer: Computer) {
-    if (connectingId === computer.hostId) return "正在连接";
-    if (active?.hostId === computer.hostId) return "已连接";
-    if (instances.denied.has(computer.hostId)) return "平台拒绝访问";
+    if (connectingId === computer.hostId) return { status: "正在连接", indicator: <SyncIcon size={15} color={colors.textSecondary} /> };
+    if (active?.hostId === computer.hostId) return { status: "已连接", indicator: <DotIcon size={8} color={colors.online} /> };
     const available = computer.instance && instanceAvailability(computer.instance, accountId);
-    if (available && !available.connect) return available.reason;
+    const denied = instances.denied.has(computer.hostId) ? "平台拒绝访问" : available && !available.connect ? available.reason : null;
+    if (denied) return { status: denied, indicator: <LockIcon size={15} color={colors.warn} /> };
     const presence = computerPresence(instances, computer.hostId);
-    if (presence === "offline") return "电脑离线";
-    if (presence === "online") return "电脑在线 · 手机未连接";
-    return computer.cached ? "状态未知 · 有本机缓存" : "电脑状态未知";
+    if (presence === "offline") return { status: "电脑离线", indicator: <OfflineIcon size={15} color={colors.textSecondary} /> };
+    if (presence === "online") return { status: "电脑在线 · 手机未连接", indicator: null };
+    return { status: computer.cached ? "状态未知 · 有本机缓存" : "电脑状态未知", indicator: <QuestionCircleIcon size={15} color={colors.textSecondary} /> };
   }
 
   function canChoose(computer: Computer) {
@@ -557,12 +562,14 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
         snapshot={botState}
         prefs={botPrefs}
         prefsStore={botPrefsStore}
+        unread={notifPrefs.unread}
+        mutedTargets={notifPrefs.mutedTargets}
         onOpenBot={openBot}
         visible={workbenchVisible}
         onToast={showToast}
       />
     );
-  }, [botPrefs, botPrefsStore, botState, botStore, canSwitchMode, hasWorkbench, openBot, workbenchVisible, showToast]);
+  }, [botPrefs, botPrefsStore, botState, botStore, canSwitchMode, hasWorkbench, notifPrefs, openBot, workbenchVisible, showToast]);
 
   const showInboxAction = Boolean(business && available?.length);
 
@@ -574,8 +581,9 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     const selected = selectedId === computer.hostId;
     const opensPicker = !frame.landscape && active?.hostId === computer.hostId;
     const pressable = active?.hostId !== computer.hostId && connectingId !== computer.hostId && canChoose(computer);
-    return <ComputerChip key={computer.hostId} title={computer.title} iconKey={computer.iconKey} status={computerStatus(computer)}
-      block={frame.landscape} dotColor={connectingId === computer.hostId ? colors.warn : active?.hostId === computer.hostId ? colors.online : colors.textTertiary}
+    const { status, indicator } = computerStatus(computer);
+    return <ComputerChip key={computer.hostId} title={computer.title} iconKey={computer.iconKey} status={status}
+      block={frame.landscape} indicator={indicator}
       unread={hostUnreadBadge(computer.hostId)}
       selected={selected} opensPicker={opensPicker} disabled={!opensPicker && !pressable}
       onPress={opensPicker ? openComputerPicker : pressable ? () => chooseComputer(computer.hostId) : undefined} />;
@@ -598,16 +606,18 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
           onToggle={toggleHomeMode}
         />
         <View style={styles.headerRightGroup}>
-          {showInboxAction ? (
-            <MenuButton label="全局待处理收件箱" disabled={connectingId !== null} onPress={openGlobalInbox}>
-              <InboxIcon size={18} color={colors.text} />
-            </MenuButton>
-          ) : null}
           {onSearch ? <MenuButton label="搜索会话" onPress={onSearch}><SearchIcon color={colors.text} /></MenuButton>
             : <MenuButton label="刷新" disabled={listing && (botState?.refreshingDirectory === true || !botStore)} onPress={() => {
               refreshComputers();
               void botStore?.refreshDirectory();
             }}><RefreshIcon color={colors.text} /></MenuButton>}
+          {showInboxAction && <MenuButton label={`全局待处理收件箱${pendingHere ? `，当前电脑 ${pendingHere} 项待处理` : ""}`}
+            disabled={connectingId !== null} onPress={openGlobalInbox}>
+            <InboxIcon size={21} color={colors.text} />
+            {pendingHere > 0 && <View style={[styles.unreadBadge, { position: "absolute", right: 0, top: 0, backgroundColor: colors.danger }]}>
+              <Text maxFontSizeMultiplier={1.25} style={text(fonts.micro, { color: colors.invert, weight: "700" })}>{pendingHere > 99 ? "99+" : pendingHere}</Text>
+            </View>}
+          </MenuButton>}
         </View>
       </View>
       {!ready && phase && phase !== "idle" && (
@@ -660,9 +670,11 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   const openLandscapeSearch = searchAvailable ? () => searchBridge.current?.() : undefined;
   const renderCachedSessions = cachedHost ? (status?: ReactNode) => <CachedHomeSessions key={cachedHost.hostId}
     host={cachedHost} visible={workbenchVisible} status={status} topSection={workbenchBotsTopSection()}
+    outboxCount={id => cachedScope && workbenchVisible ? outbox?.getItems(cachedScope, id).length ?? 0 : 0}
     onSelectWorkspace={id => { if (cachedScope) recent?.setPreferredWorkspace(cachedScope, id); }}
     onOpen={sessionId => onOpenCachedSession(cachedHost.hostId, sessionId)} /> : undefined;
   const businessPanel = live ? <PlatformBusinessPanel key={JSON.stringify(active)} business={business} visible={workbenchVisible} computerTitle={selectedComputer?.title}
+    outboxCount={id => workbenchVisible ? outbox?.getItems(active, id).length ?? 0 : 0}
     renderHeader={frame.landscape ? () => null : header}
     searchBridge={frame.landscape ? searchBridge : undefined}
     onSearchAvailable={frame.landscape ? onSearchAvailable : undefined}
@@ -702,6 +714,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
           onToggle={toggleHomeMode}
         />
         <View style={styles.headerRightGroup}>
+          <MenuButton label="搜索 Bot 和群聊" onPress={() => botSearch.current?.focus()}><SearchIcon color={colors.text} /></MenuButton>
           {showCreate ? (
             <Pressable
               accessibilityRole="button"
@@ -715,7 +728,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
                 },
               ]}
             >
-              <PlusIcon size={18} color={colors.text} />
+              <PlusIcon size={20} color={colors.text} />
               {personal?.createIntent ? <View style={[styles.createResumeDot, { backgroundColor: colors.warn }]} /> : null}
             </Pressable>
           ) : (
@@ -748,8 +761,15 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
             mutedTargets={notifPrefs.mutedTargets}
             onOpenGroup={openGroup}
           />
+          {!botQuery.trim() && <View style={{ paddingVertical: metrics.space.md }}>
+            <Text accessibilityRole="header" style={text(fonts.title, { color: colors.text, weight: "700", paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.sm })}>常用入口</Text>
+            <SheetRow title="本机助手" icon={<SparkIcon size={20} />} trailing={<ChevronRightIcon />}
+              onPress={() => { Keyboard.dismiss(); navigate({ name: "local_assistant" }); }} />
+            <SheetRow title="设置与授权" icon={<SlidersIcon size={20} />} trailing={<ChevronRightIcon />}
+              onPress={() => { Keyboard.dismiss(); navigate({ name: "settings" }); }} />
+          </View>}
         </ScrollView>
-        <BotHomeToolbar query={botQuery} onQueryChange={setBotQuery} onOpenConnections={() => {
+        <BotHomeToolbar inputRef={botSearch} query={botQuery} onQueryChange={setBotQuery} onOpenConnections={() => {
           Keyboard.dismiss();
           setConnectionsOpen(true);
         }} />
@@ -790,7 +810,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
           closeComputerPicker();
           chooseComputer(computer.hostId);
         } : undefined;
-        return <ComputerPickerRow key={computer.hostId} title={computer.title} iconKey={computer.iconKey} mode={mode} status={computerStatus(computer)}
+        return <ComputerPickerRow key={computer.hostId} title={computer.title} iconKey={computer.iconKey} mode={mode} status={computerStatus(computer).status}
           summary={instances.denied.has(computer.hostId) ? undefined : overviewLabel(overview.get(computer.hostId))} unread={hostUnreadBadge(computer.hostId)}
           selected={selectedId === computer.hostId} connected={connectedHere && connected}
           onPress={onPress} />;
@@ -922,11 +942,11 @@ function ComputerRail({ offset, vertical = false, children }: { offset: RefObjec
   </ScrollView>;
 }
 
-function ComputerChip({ title, iconKey, status, dotColor, unread, selected, disabled, opensPicker, block = false, onPress }: {
+function ComputerChip({ title, iconKey, status, indicator, unread, selected, disabled, opensPicker, block = false, onPress }: {
   title: string;
   iconKey: ComputerIconKey;
   status: string;
-  dotColor: string;
+  indicator: ReactNode;
   unread?: { readonly count: number; readonly label: string; readonly muted: boolean } | null | undefined;
   selected: boolean;
   disabled: boolean;
@@ -941,14 +961,13 @@ function ComputerChip({ title, iconKey, status, dotColor, unread, selected, disa
     accessibilityHint={opensPicker ? "选择电脑、管理电脑与查看任务概览" : undefined}
     accessibilityState={{ selected, disabled }} disabled={disabled} onPress={onPress}
     style={({ pressed }) => [styles.computerChip, block && styles.computerChipBlock, {
-      backgroundColor: selected ? colors.v2Soft : colors.bg,
-      borderColor: selected ? colors.border : "transparent",
+       backgroundColor: selected ? colors.v2Soft : colors.bg,
       opacity: pressed ? 0.7 : 1,
     }]}>
     <ComputerIcon iconKey={iconKey} size={18} color={selected ? colors.text : colors.textSecondary} />
     <Text numberOfLines={1} style={text(fonts.body, { flexShrink: 1, color: selected ? colors.text : colors.textSecondary,
       weight: selected ? "600" : "500" })}>{title}</Text>
-    <DotIcon color={dotColor} />
+    {indicator}
     {opensPicker && <ChevronDownIcon size={12} color={colors.text} />}
     {unread ? <View style={[styles.unreadBadge, unread.muted
       ? { backgroundColor: colors.bgPill, borderWidth: 1, borderColor: colors.borderStrong }
@@ -1007,7 +1026,7 @@ const styles = StyleSheet.create({
   headerLeftGroup: { flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "flex-start" },
   headerRightGroup: { flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 2 },
   overlayNoteRow: { paddingHorizontal: metrics.space.lg, paddingBottom: 2 },
-  botCreateCircle: { width: 44, height: 44, borderRadius: 22, borderWidth: 1, alignItems: "center", justifyContent: "center", position: "relative" },
+  botCreateCircle: { width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", position: "relative" },
   createResumeDot: { position: "absolute", top: 7, right: 7, width: 8, height: 8, borderRadius: 4 },
   icon: { width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center" },
   computerRail: { flexDirection: "row", alignItems: "center", gap: metrics.space.xs, borderBottomWidth: StyleSheet.hairlineWidth,
@@ -1016,7 +1035,7 @@ const styles = StyleSheet.create({
   accountEntry: { marginHorizontal: metrics.space.lg, marginBottom: metrics.space.md, borderRadius: 16, borderWidth: 1, overflow: "hidden" },
   computerChips: { paddingLeft: metrics.space.xl, paddingRight: metrics.space.md, gap: metrics.space.sm, alignItems: "center" },
   computerChip: { maxWidth: 210, minHeight: 44, paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.sm,
-    flexDirection: "row", alignItems: "center", gap: metrics.space.sm, borderRadius: 14, borderWidth: 1 },
+    flexDirection: "row", alignItems: "center", gap: metrics.space.sm, borderRadius: 24 },
   computerChipBlock: { maxWidth: undefined, alignSelf: "stretch", borderRadius: 12 },
   computerColumn: { borderRightWidth: StyleSheet.hairlineWidth },
   computerColumnChips: { paddingHorizontal: metrics.space.sm, paddingBottom: metrics.space.sm, gap: metrics.space.xs },

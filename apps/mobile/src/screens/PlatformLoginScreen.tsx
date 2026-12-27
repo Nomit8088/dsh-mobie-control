@@ -2,6 +2,7 @@ import { useRef, useState, useSyncExternalStore, type ComponentRef } from "react
 import { Keyboard, Pressable, Text, TextInput, View } from "react-native";
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
 import { PlatformEntryPage } from "../ui/PlatformEntryPage.tsx";
+import { EyeIcon, EyeOffIcon } from "../ui/codex/icons.tsx";
 import { ActionButton, text } from "../ui/codex/Primitives.tsx";
 import { failureLabel } from "../ui/codex/platform-account-view.ts";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
@@ -118,6 +119,8 @@ export function PlatformLoginScreen({ client }: { client: PlatformAccountClient 
               style={({ pressed }) => ({
                 minWidth: 44,
                 minHeight: 44,
+                flexDirection: "row",
+                gap: metrics.space.xs,
                 paddingHorizontal: metrics.space.sm,
                 borderRadius: 10,
                 alignItems: "center",
@@ -125,6 +128,7 @@ export function PlatformLoginScreen({ client }: { client: PlatformAccountClient 
                 opacity: busy ? 0.45 : pressed ? 0.7 : 1,
               })}
             >
+              {showPassword ? <EyeOffIcon size={18} /> : <EyeIcon size={18} />}
               <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>
                 {showPassword ? "隐藏" : "显示"}
               </Text>

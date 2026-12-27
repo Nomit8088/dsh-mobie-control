@@ -3,7 +3,7 @@ export type PreviewMode = "markdown" | "html" | "code" | "text" | "image" | "pdf
 
 const IMAGES = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg"]);
 const CODE = new Set(["js", "mjs", "cjs", "jsx", "ts", "tsx", "json", "jsonc", "py", "java", "kt", "kts", "go", "rs", "c", "h", "cpp", "hpp", "cs", "rb", "php", "swift", "sh", "bash", "ps1", "sql", "css", "scss", "less", "xml", "yaml", "yml", "toml", "ini", "conf", "dockerfile"]);
-const BINARY = new Set(["zip", "gz", "tar", "7z", "rar", "exe", "dll", "apk", "aab", "jar", "mp3", "mp4", "wav", "ogg", "mov", "avi", "webm", "db", "sqlite", "woff", "woff2", "ttf", "otf", "psd", "heic", "avif", "tiff", "tif", "odt", "ods", "odp", "pages", "numbers", "key"]);
+const BINARY = new Set(["zip", "gz", "tar", "7z", "rar", "tgz", "bz2", "xz", "zst", "exe", "dll", "apk", "aab", "jar", "mp3", "wav", "m4a", "ogg", "opus", "aac", "flac", "wma", "mp4", "mov", "avi", "mkv", "webm", "m4v", "flv", "wmv", "db", "sqlite", "woff", "woff2", "ttf", "otf", "psd", "heic", "avif", "tiff", "tif", "odt", "ods", "odp", "pages", "numbers", "key"]);
 
 export function suffixOf(name: string): string {
   const base = name.replace(/\\/g, "/").split("/").pop()!.toLowerCase();

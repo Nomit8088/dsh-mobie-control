@@ -1,14 +1,14 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
 
 import { classifyApprovalRisk, MAX_REJECTION_REASON_CHARS, REJECTION_REASON_PRESETS, type ApprovalRiskLevel } from "../../chat/approval-risk.ts";
 import { CardIconTile } from "./FileTypeBadge.tsx";
-import { AlertCircleIcon } from "./icons.tsx";
+import { ShieldIcon } from "./icons.tsx";
 import { RotatingChevron } from "./Motion.tsx";
 import { ActionButton, Badge, Pill, text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
-export function ApprovalRequestCard({ toolName, displayReason, reason, commandText, diffText, answerable, busy = false, confirming, riskLevel, canRejectWithReason = false, onConfirmChange, onRespond, onRejectWithReason }: {
+export function ApprovalRequestCard({ toolName, displayReason, reason, commandText, diffText, answerable, busy = false, confirming, riskLevel, canRejectWithReason = false, onConfirmChange, onRespond, onRejectWithReason, statusLabel, children }: {
   toolName: string;
   displayReason?: string | undefined;
   reason?: string | undefined;
@@ -16,6 +16,8 @@ export function ApprovalRequestCard({ toolName, displayReason, reason, commandTe
   diffText?: string | undefined;
   answerable: boolean;
   busy?: boolean;
+  statusLabel?: string | undefined;
+  children?: ReactNode;
   confirming: boolean;
   riskLevel?: ApprovalRiskLevel | undefined;
   canRejectWithReason?: boolean | undefined;
@@ -48,20 +50,20 @@ export function ApprovalRequestCard({ toolName, displayReason, reason, commandTe
 
   return <View style={{ backgroundColor: colors.bgElevated, borderRadius: metrics.radius.card, borderWidth: 1,
     borderColor: colors.borderStrong, padding: metrics.space.md, gap: metrics.space.sm }}>
-    <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
+    <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: metrics.space.sm }}>
       <CardIconTile size={32} tone="amber">
-        <AlertCircleIcon size={16} color={colors.warn} />
+        <ShieldIcon size={18} color={colors.warn} />
       </CardIconTile>
-      <Badge label="待审批" tone="warn" />
-      <Badge label={risk === "low" ? "低风险" : "需确认"} tone={risk === "low" ? "online" : "muted"} />
-      <Text numberOfLines={2} style={text(fonts.body, { weight: "600", color: colors.text, flex: 1 })}>{toolName}</Text>
+      <Badge label={statusLabel ?? "待审批"} tone="warn" />
+      {answerable && <Badge label={risk === "low" ? "低风险" : "需确认"} tone={risk === "low" ? "online" : "muted"} />}
+      <Text style={text(fonts.body, { weight: "600", color: colors.text, flexGrow: 1, flexShrink: 1 })}>{toolName}</Text>
     </View>
     {displayReason?.trim() ? <Text style={muted}>{displayReason.trim()}</Text> : null}
     {extraReason ? <Text style={text(fonts.tiny, { color: colors.textTertiary, lineHeight: Math.round(fonts.tiny * 1.45) })}>{extraReason}</Text> : null}
     {(command || diff) && <View style={{ gap: metrics.space.xs }}>
       {collapsible && <Pressable accessibilityRole="button" accessibilityLabel={expanded ? "收起详情" : "展开完整内容"}
-        onPress={() => setExpanded((value) => !value)}
-        style={({ pressed }) => ({ minHeight: 34, alignSelf: "flex-start", flexDirection: "row", alignItems: "center", gap: 6, opacity: pressed ? 0.7 : 1 })}>
+        accessibilityState={{ expanded }} onPress={() => setExpanded((value) => !value)}
+        style={({ pressed }) => ({ minHeight: 44, alignSelf: "flex-start", flexDirection: "row", alignItems: "center", gap: 6, opacity: pressed ? 0.7 : 1 })}>
         <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>
           {expanded ? "收起命令 / 差异" : "展开命令 / 差异"}
         </Text>
@@ -146,6 +148,8 @@ export function ApprovalRequestCard({ toolName, displayReason, reason, commandTe
           </View>
         </View>
       ) : null}
-    </View> : <Text style={text(fonts.tiny, { color: colors.textSecondary })}>当前仅可查看，请在电脑端或由会话所有者处理。</Text>}
+    </View> : !statusLabel && <Text style={text(fonts.tiny, { color: colors.textSecondary })}>当前仅可查看，请在电脑端或由会话所有者处理。</Text>}
+    {!answerable && statusLabel && rejectingWithReason && !!rejectReason && <Text selectable style={muted}>拒绝说明 · {rejectReason}</Text>}
+    {children}
   </View>;
 }

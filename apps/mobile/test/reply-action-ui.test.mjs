@@ -27,9 +27,10 @@ function fixture({ width = 360, scale = 1, scheme = 'light', reduceMotion = true
       Object.assign(m['react-native'], { useWindowDimensions: () => ({ width, height: 800, fontScale: 1 }),
         FlatList: ({ data, renderItem }) => data.map((item, index) => React.createElement(React.Fragment,
           { key: item.key }, renderItem({ item, index }))), ScrollView: 'ScrollView',
-        Animated: { View: 'AnimatedView', Value: class { setValue() {} },
+        Animated: { View: 'AnimatedView', Value: class { setValue() {} stopAnimation() {} },
           timing: (_, opts) => ({ start: () => animations.push(opts), stop() {} }) } });
       m['react-native'].AppState.addEventListener = () => ({ remove() {} });
+      m['react-native-svg'] = { __esModule: true, default: 'Svg', Path: 'Path' };
       m['ThemeProvider.tsx'].useTheme = () => ({ settings: {}, reduceMotion });
       Object.assign(m['tokens.ts'], { useCodexColors: () => codexColors(scheme), useCodexFonts: () => scaledCodexFonts(scale), useCodexFontScale: () => scale });
       m['ChatEffects.tsx'] = { useLiveEdge: () => ({}), ChatReveal: 'Reveal', useComposerHeight: v => v, ComposerInput: 'TextInput' };
@@ -134,7 +135,12 @@ reactTest('React 失效时立即撤下点按和读屏焦点，淡出结束无占
     await act(async () => tree.update(render([])));
     assert.equal(tree.root.findAllByType('Pressable').length, 0);
     if (!reduceMotion) {
-      assert.equal(tree.root.findAllByProps({ pointerEvents: 'none', importantForAccessibility: 'no-hide-descendants' }).length, 2);
+      const exiting = tree.root.findAllByType('AnimatedView');
+      assert.equal(exiting.length, 2);
+      for (const chip of exiting) {
+        assert.equal(chip.props.pointerEvents, 'none');
+        assert.equal(chip.props.importantForAccessibility, 'no-hide-descendants');
+      }
       assert.deepEqual(animations.slice(2).map(a => a.toValue), [0, 0]);
       await act(async () => new Promise(resolve => setTimeout(resolve, 180)));
     }

@@ -120,7 +120,6 @@ export function ManagementRow({ label, subtitle, leading, value, checked, onPres
   const columns = resolveLayoutFrame(window.width, window.height).twoColumns ? 2 : 1;
   const available = list?.rowWidth ?? window.width / columns - 2 * (PAGE_INSET + ROW_INSET);
   const stackValue = checked === undefined && available / (window.fontScale * fontScale) < 250;
-  const Chevron = expanded ? ChevronDownIcon : ChevronRightIcon;
   const renderedValue = checked !== undefined && onPress ? (
     <View pointerEvents="none" importantForAccessibility="no-hide-descendants">
       <CodexSwitch value={checked} disabled={disabled} accessibilityLabel={label} onValueChange={onPress} />
@@ -137,7 +136,8 @@ export function ManagementRow({ label, subtitle, leading, value, checked, onPres
       {stackValue && renderedValue != null ? <View style={{ alignItems: "flex-start" }}>{renderedValue}</View> : null}
     </View>
     {!stackValue && renderedValue != null ? <View style={{ maxWidth: "53%", flexShrink: 1, alignItems: "flex-end" }}>{renderedValue}</View> : null}
-    {chevron ? <Chevron size={14} color={colors.textTertiary} /> : null}
+    {chevron && expanded !== undefined ? <ChevronDownIcon size={14} color={colors.textTertiary} style={expanded ? { transform: [{ rotate: "180deg" }] } : undefined} />
+      : chevron ? <ChevronRightIcon size={14} color={colors.textTertiary} /> : null}
   </>;
   const row = { flexDirection: "row", alignItems: "center", minHeight: list ? 53 : 52, gap: metrics.space.md,
     paddingHorizontal: list ? 0 : ROW_INSET, paddingVertical: list ? 10 : 9 } as const;

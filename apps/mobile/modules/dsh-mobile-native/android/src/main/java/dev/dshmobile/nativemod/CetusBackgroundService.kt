@@ -179,7 +179,7 @@ class CetusBackgroundService : Service() {
 
   private fun notification(summary: CetusBackgroundPolicy.Summary): Notification {
     val builder = NotificationCompat.Builder(this, CetusNotifications.CHANNEL_CONNECTION)
-      .setSmallIcon(android.R.drawable.stat_notify_sync)
+      .setSmallIcon(R.drawable.ic_cetus_connection)
       .setContentTitle(summary.notificationTitle)
       .setContentText(summary.text)
       .setCategory(NotificationCompat.CATEGORY_SERVICE)

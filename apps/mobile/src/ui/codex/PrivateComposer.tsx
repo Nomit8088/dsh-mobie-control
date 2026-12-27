@@ -1,5 +1,5 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { AppState, Keyboard, ScrollView, View, useWindowDimensions } from "react-native";
+import { AppState, Keyboard, ScrollView, useWindowDimensions } from "react-native";
 import { File } from "expo-file-system";
 import { isBotChatImageMimeType } from "@dsh-mobile/protocol";
 import { getNativeModule } from "../../../modules/dsh-mobile-native/index.ts";
@@ -16,6 +16,7 @@ import { botModelName } from "./bot-model-name.ts";
 import { BotSpaceComposerChip, BotSpaceTransferCard } from "./BotSpaceChatParts.tsx";
 import { ChatReveal } from "./ChatEffects.tsx";
 import { CodexComposer } from "./Composer.tsx";
+import { DictationBar, dictationErrorMessage } from "./DictationBar.tsx";
 import { FileIcon, GalleryIcon } from "./icons.tsx";
 import { ActionButton, Hint } from "./Primitives.tsx";
 import { QuoteCards } from "./QuoteCards.tsx";
@@ -48,6 +49,7 @@ interface Props {
   onStop?: () => void;
   stopDisabled?: boolean;
   onFocusChange: (focused: boolean) => void;
+  onListeningChange?: (listening: boolean) => void;
   onSheetChange?: (open: boolean) => void;
   bottomInset: number;
   onModel?: () => void;
@@ -113,13 +115,18 @@ export function PrivateComposer(props: Props) {
 
 const PrivateEditor = memo(function PrivateEditor({ drafts, store, scope, generation, threadId, canEdit, canSend,
   title, model, effort, imageModel, imageAllowed, formats, note, onModel, onSpace, onTransfer, onFocusChange,
-  onStop, stopDisabled, bottomInset, showToast, onSheetChange }: Props & {
+  onStop, stopDisabled, bottomInset, showToast, onSheetChange, onListeningChange }: Props & {
     scope: string | null; generation: number; threadId: string | null; note?: string;
     model?: string; effort?: string; imageModel?: string; imageAllowed: boolean; formats?: readonly string[];
   }) {
   const draft = useSyncExternalStore(drafts.subscribe, drafts.current);
   const { state: speech, session } = useDictation(drafts, scope, generation, canEdit);
   const speaking = speech.phase !== "idle";
+  useEffect(() => {
+    if (speech.phase !== "listening") return;
+    onListeningChange?.(true);
+    return () => onListeningChange?.(false);
+  }, [speech.phase, onListeningChange]);
   const [sheet, setSheet] = useState(false);
   const [quoteOpen, setQuoteOpen] = useState(false);
   const covered = sheet || draft.picking || (quoteOpen && draft.quotes.length > 0);
@@ -153,8 +160,7 @@ const PrivateEditor = memo(function PrivateEditor({ drafts, store, scope, genera
   };
   useEffect(() => {
     if (!speech.error) return;
-    showToast(speech.error === "permission_denied" || speech.error === "permission_blocked" ? "未获得录音权限，请检查麦克风权限"
-      : speech.error === "too_long" ? "听写结果过长，原草稿已保留" : "语音输入未完成，请重试", "warn");
+    showToast(dictationErrorMessage(speech.error), "warn");
   }, [speech.error, showToast]);
   useLayoutEffect(() => () => onFocusChange(false), [onFocusChange]);
   return <>
@@ -167,23 +173,15 @@ const PrivateEditor = memo(function PrivateEditor({ drafts, store, scope, genera
       stopLabel={stopDisabled ? "正在停止 Bot 回复" : "停止 Bot 回复"} stopDisabled={stopDisabled}
       onAttachments={formats?.length && canEdit ? () => { Keyboard.dismiss(); setSheet(true); } : undefined}
       modelControl={onModel && canEdit ? { label: model ? botModelName(model).name : "默认模型", effort, onPress: onModel } : undefined}
-      onVoice={session && speech.availability !== "unavailable" && canEdit ? () => {
-        if (speech.phase === "listening") void session.stop();
-        else if (speech.phase === "idle" && live()) void session.start();
-        else session.cancel();
-      } : undefined}
-      voiceBusy={speaking} voiceDisabled={draft.sending || uploading}
-      voiceLabel={speech.phase === "listening" ? "结束听写并识别" : speaking ? "取消听写" : "语音听写"}
+      onVoice={session && !speaking && speech.availability !== "unavailable" && canEdit ? () => { if (live()) void session.start(); } : undefined}
+      voiceBusy={speaking} voicePhase={speech.phase} voiceDisabled={draft.sending || uploading} voiceLabel="语音听写"
       inputLabel={`发送给 ${title} 的消息`} sendLabel="发送消息" sending={draft.sending}
       placeholder={note ?? (canSend ? "发消息…" : "可以先写下一条消息…")}
       bottomInset={keyboard ? metrics.space.sm : bottomInset}
-      accessory={extras || speaking || onSpace || tooLong || (canEdit && note) ? <ScrollView keyboardShouldPersistTaps="handled"
+      dock={speaking && session ? <DictationBar phase={speech.phase} session={session} /> : undefined}
+      accessory={extras || onSpace || tooLong || (canEdit && note) ? <ScrollView keyboardShouldPersistTaps="handled"
         style={{ maxHeight: Math.max(52, Math.min(180, viewportHeight * 0.22)) }}
         contentContainerStyle={{ gap: metrics.space.xs }}>
-        {speaking && <View style={{ minHeight: 44, flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-          <Hint>{speech.phase === "listening" ? "正在听写…" : speech.phase === "transcribing" ? "正在识别…" : "正在启动听写…"}</Hint>
-          <ActionButton label="取消听写" style={{ minHeight: 44 }} variant="secondary" onPress={() => session?.cancel()} />
-        </View>}
         {tooLong && <Hint>消息与引用合计不能超过 64000 个字符，请删减后发送。</Hint>}
         {canEdit && note && <Hint>{note}</Hint>}
         {draft.quotes.length > 0 && <QuoteCards quotes={draft.quotes} onSheetChange={setQuoteOpen} onRemove={canEdit ? index => {

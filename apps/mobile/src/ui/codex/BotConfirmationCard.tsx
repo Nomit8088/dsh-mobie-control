@@ -1,13 +1,13 @@
 import { CardFocus, ChatReveal } from "./ChatEffects.tsx";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import type { BotConfirmDecision, BotConfirmGrantScope, BotPendingConfirmation } from "@dsh-mobile/protocol";
 import { MAX_REJECTION_REASON_CHARS } from "../../chat/approval-risk.ts";
 import { BOT_REJECTION_LIMIT } from "../../chat/private-approval.ts";
 import { formatBotConfirmation, formatRemainingTtl, getBotConfirmationActions } from "./bot-ui-helpers.ts";
 import { CardIconTile } from "./FileTypeBadge.tsx";
-import { AlertCircleIcon } from "./icons.tsx";
-import { RotatingChevron, useHaptics } from "./Motion.tsx";
+import { AlertCircleIcon, CheckIcon, ClockIcon, CloseIcon, ShieldIcon } from "./icons.tsx";
+import { BusyIndicator, RotatingChevron, useHaptics } from "./Motion.tsx";
 import { ActionButton, Badge, Pill, text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
@@ -24,6 +24,7 @@ export interface BotConfirmationCardProps {
   focusPulse?: number;
   answerable: boolean;
   busy: boolean;
+  blocked?: boolean;
   error?: string;
   onRespond: (decision: BotConfirmDecision) => void;
 }
@@ -43,6 +44,7 @@ export function BotConfirmationCard({
   focusPulse = 0,
   answerable,
   busy,
+  blocked = false,
   error,
   onRespond,
 }: BotConfirmationCardProps) {
@@ -55,7 +57,9 @@ export function BotConfirmationCard({
     previousError.current = error;
   }, [error, haptic]);
   const [now, setNow] = useState(Date.now);
-  const [confirmScope, setConfirmScope] = useState<BotConfirmGrantScope | null>(null);
+  const [check, setCheck] = useState<{ confirmation: BotPendingConfirmation; scope: BotConfirmGrantScope } | null>(null);
+  const confirmScope = check && check.confirmation.confirmId === confirmation.confirmId && check.confirmation.argsDigest === confirmation.argsDigest
+    && check.confirmation.turnId === confirmation.turnId && check.confirmation.toolCallId === confirmation.toolCallId ? check.scope : null;
   const [showRaw, setShowRaw] = useState(false);
   const [rejecting, setRejecting] = useState(false);
   const [rejectReason, setRejectReason] = useState("");
@@ -70,7 +74,8 @@ export function BotConfirmationCard({
   const limit = privateChat ? BOT_REJECTION_LIMIT : MAX_REJECTION_REASON_CHARS;
   const allowTurnGrant = actions.allowTurnGrant && (!privateChat || confirmation.toolName === "bot_computer_exec");
   const ttl = formatRemainingTtl(confirmation.expiresAt, now);
-  const canAct = answerable && !ttl.expired && !busy;
+  const canAct = answerable && !ttl.expired && !busy && !blocked;
+  const StatusIcon = busy ? ClockIcon : error || ttl.expired ? AlertCircleIcon : ShieldIcon;
 
   if (routeChanged) return (
     <View style={[styles.card, { backgroundColor: colors.bgElevated, borderColor: colors.warn }]}>
@@ -87,18 +92,21 @@ export function BotConfirmationCard({
       style={[
         styles.card,
         {
-          backgroundColor: colors.bgElevated,
-          borderColor: ttl.expired ? colors.border : ttl.urgent ? colors.warn : colors.borderStrong,
+          backgroundColor: colors.bg,
+          borderColor: ttl.urgent && !ttl.expired ? colors.warn : colors.border,
         },
       ]}
     >
       <View style={styles.header}>
-        <CardIconTile size={34} tone="amber">
-          <AlertCircleIcon size={16} color={colors.warn} />
+        <CardIconTile size={40} tone="amber">
+          <StatusIcon size={21} color={colors.v2Amber} />
         </CardIconTile>
-        <Text numberOfLines={2} style={text(fonts.body, { color: colors.text, weight: "600", flex: 1 })}>
-          {view.title}
-        </Text>
+        <View style={{ flex: 1, gap: 3 }}>
+          <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>{view.title}</Text>
+          <Text style={text(fonts.tiny, { color: colors.textSecondary })}>
+            {busy ? "等待回执" : ttl.expired ? "已过期" : blocked ? "待你确认 · 暂不可操作" : "待你确认"}
+          </Text>
+        </View>
         <Badge label={ttl.label} tone={ttl.expired || ttl.urgent ? "danger" : "warn"} />
       </View>
 
@@ -109,11 +117,11 @@ export function BotConfirmationCard({
       ) : null}
 
       {view.rows.length > 0 ? (
-        <View style={[styles.kvBox, { backgroundColor: colors.bgRow, borderColor: colors.border }]}>
+        <View>
           {view.rows.map((row, index) => (
-            <View key={`${row.label}:${index}`} style={styles.kvRow}>
-              <Text style={text(fonts.tiny, { color: colors.textTertiary, flexShrink: 0 })}>{row.label}</Text>
-              <Text selectable style={text(fonts.tiny, { color: colors.text, weight: "500", flex: 1, textAlign: "right" })}>
+            <View key={`${row.label}:${index}`} style={[styles.kvRow, { borderTopColor: colors.hairline }]}>
+              <Text style={text(fonts.small, { color: colors.textSecondary, maxWidth: "40%" })}>{row.label}</Text>
+              <Text selectable style={text(fonts.small, { color: colors.text, weight: "500", flex: 1, textAlign: "right" })}>
                 {row.value}
               </Text>
             </View>
@@ -148,7 +156,10 @@ export function BotConfirmationCard({
         </View>
       ) : null}
 
-      {ttl.expired ? (
+      {busy ? <ChatReveal enter style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
+        <BusyIndicator size="small" color={colors.textSecondary} />
+        <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.textSecondary })}>正在提交决定…</Text>
+      </ChatReveal> : ttl.expired ? (
         <Text style={text(fonts.tiny, { color: colors.danger })}>
           此确认卡片已超过有效期，如需继续请让 Bot 重新发起请求。
         </Text>
@@ -162,18 +173,14 @@ export function BotConfirmationCard({
             {confirmScope !== null ? (
               <>
                 <ActionButton
-                  label={
-                    busy
-                      ? "正在提交…"
-                      : confirmScope === "turn"
-                        ? (actions.confirmTurnAgainLabel ?? actions.confirmOnceAgainLabel)
-                        : actions.confirmOnceAgainLabel
-                  }
+                  label={confirmScope === "turn" ? (actions.confirmTurnAgainLabel ?? actions.confirmOnceAgainLabel) : actions.confirmOnceAgainLabel}
+                  icon={<CheckIcon size={16} color={colors.invert} />}
                   variant="primary"
-                  disabled={!canAct || view.approvalDisabled}
+                  disabled={!canAct || view.approvalDisabled || (confirmScope === "turn" && !allowTurnGrant)}
                   onPress={() => {
+                    if (!canAct || view.approvalDisabled || (confirmScope === "turn" && !allowTurnGrant)) return;
                     const scope = confirmScope;
-                    setConfirmScope(null);
+                    setCheck(null);
                     onRespond(
                       scope === "turn" && allowTurnGrant
                         ? { approved: true, grantScope: "turn" }
@@ -181,47 +188,44 @@ export function BotConfirmationCard({
                     );
                   }}
                 />
-                <ActionButton label="取消" disabled={busy} onPress={() => setConfirmScope(null)} />
+                <ActionButton label="取消" onPress={() => setCheck(null)} />
               </>
             ) : (
               <>
+                <ActionButton label={actions.rejectLabel} icon={<CloseIcon size={14} color={colors.text} />}
+                  style={{ flexGrow: 1, borderRadius: 24 }} disabled={!canAct} onPress={() => {
+                    setCheck(null);
+                    setRejecting(false);
+                    onRespond({ approved: false });
+                  }} />
                 <ActionButton
-                  label={actions.approveOnceLabel}
+                  label={actions.approveOnceLabel} icon={<CheckIcon size={16} color={colors.invert} />}
+                  style={{ flexGrow: 1, borderRadius: 24 }}
                   variant="primary"
                   disabled={!canAct || view.approvalDisabled}
                   onPress={() => {
                     setRejecting(false);
                     haptic("selection");
-                    setConfirmScope("once");
+                    setCheck({ confirmation, scope: "once" });
                   }}
                 />
                 {allowTurnGrant && actions.turnGrantLabel ? (
                   <ActionButton
                     label={actions.turnGrantLabel}
-                    disabled={!canAct}
+                    disabled={!canAct || view.approvalDisabled}
                     onPress={() => {
                       setRejecting(false);
                       haptic("selection");
-                      setConfirmScope("turn");
+                      setCheck({ confirmation, scope: "turn" });
                     }}
                   />
                 ) : null}
-                <ActionButton
-                  label={actions.rejectLabel}
-                  variant="danger"
-                  disabled={!canAct}
-                  onPress={() => {
-                    setConfirmScope(null);
-                    setRejecting(false);
-                    onRespond({ approved: false });
-                  }}
-                />
                 {!rejecting && !allowTurnGrant ? (
                   <ActionButton
                     label="说明原因"
                     disabled={!canAct}
                     onPress={() => {
-                      setConfirmScope(null);
+                      setCheck(null);
                       setRejecting(true);
                     }}
                   />
@@ -240,7 +244,7 @@ export function BotConfirmationCard({
                   <Pill
                     key={preset}
                     tone={rejectReason.trim() === preset ? "active" : "idle"}
-                    onPress={busy ? undefined : () => setRejectReason(preset)}
+                    onPress={!canAct ? undefined : () => setRejectReason(preset)}
                   >
                     <Text style={text(fonts.tiny, { color: colors.text })}>{preset}</Text>
                   </Pill>
@@ -252,7 +256,7 @@ export function BotConfirmationCard({
                 placeholderTextColor={colors.textTertiary}
                 value={rejectReason}
                 onChangeText={setRejectReason}
-                editable={!busy}
+                editable={canAct}
                 multiline
                 maxLength={limit}
                 style={text(fonts.small, {
@@ -287,11 +291,7 @@ export function BotConfirmationCard({
         </View>
       )}
 
-      {busy ? <ChatReveal enter style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
-        <ActivityIndicator size="small" color={colors.textSecondary} />
-        <Text accessibilityLiveRegion="polite" style={text(fonts.tiny, { color: colors.textSecondary })}>正在提交决定…</Text>
-      </ChatReveal> : null}
-      {error ? (
+      {error && !busy ? (
         <Text accessibilityRole="alert" style={text(fonts.tiny, { color: colors.danger })}>
           {error}
         </Text>
@@ -303,7 +303,7 @@ export function BotConfirmationCard({
 
 const styles = StyleSheet.create({
   card: {
-    borderRadius: metrics.radius.card,
+    borderRadius: 18,
     borderWidth: 1,
     padding: metrics.space.md + 2,
     gap: metrics.space.sm + 2,
@@ -313,14 +313,9 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: metrics.space.sm,
   },
-  kvBox: {
-    borderRadius: 12,
-    borderWidth: 1,
-    paddingHorizontal: metrics.space.md,
-    paddingVertical: metrics.space.sm + 2,
-    gap: metrics.space.xs + 2,
-  },
   kvRow: {
+    borderTopWidth: 1,
+    paddingVertical: 10,
     flexDirection: "row",
     alignItems: "flex-start",
     justifyContent: "space-between",

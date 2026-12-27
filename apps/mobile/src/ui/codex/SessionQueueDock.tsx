@@ -1,13 +1,12 @@
-import { useState, type ReactNode } from "react";
-import { Pressable, Text, TextInput, View } from "react-native";
+import { useState } from "react";
+import { Keyboard, Pressable, ScrollView, Text, TextInput, View } from "react-native";
 
 import type { QueuedMessageView } from "../../chat/queue.ts";
 import { decodeQuotes, encodeQuotes, quotePreview } from "../../chat/quote-cards.ts";
 import { QuoteCards } from "./QuoteCards.tsx";
-import { ArrowUpIcon, PencilIcon, TrashIcon } from "./icons.tsx";
+import { ChevronRightIcon, InterveneIcon, QueueIcon } from "./icons.tsx";
 import { RotatingChevron } from "./Motion.tsx";
 import { ActionButton, text } from "./Primitives.tsx";
-import { SessionActionIcon } from "./SessionActionIcon.tsx";
 import { CodexSheet } from "./Sheet.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
@@ -17,37 +16,23 @@ const TARGET_HINT: Record<QueuedMessageView["target"], string> = {
   "next-step": "当前步骤结束后发送",
 };
 
-/** A 44dp touch target around a round control, so the row can stay compact. */
-function RowButton({ label, hint, disabled, onPress, filled = false, children }: {
-  label: string;
-  hint?: string;
-  disabled: boolean;
-  onPress: () => void;
-  filled?: boolean;
-  children: ReactNode;
-}) {
-  const colors = useCodexColors();
-  return <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityHint={hint}
-    accessibilityState={{ disabled }} disabled={disabled} onPress={onPress} hitSlop={2}
-    style={({ pressed }) => ({ width: 44, height: 44, alignItems: "center", justifyContent: "center", opacity: disabled ? 0.42 : pressed ? 0.7 : 1 })}>
-    <View style={{ width: 32, height: 32, borderRadius: 16, alignItems: "center", justifyContent: "center",
-      backgroundColor: filled ? colors.text : "transparent" }}>{children}</View>
-  </Pressable>;
-}
-
-export function SessionQueueDock({ items, busy, canUpdate, canSteer, onSave, onDelete, onSendNow, attached = true }: {
+export function SessionQueueDock({ items, busy, canUpdate, canSteer, onSave, onDelete, onSendNow, attached = true, running = canSteer, keyboardOpen, short }: {
   items: readonly QueuedMessageView[];
   attached?: boolean;
   busy: boolean;
   canUpdate: boolean;
   canSteer: boolean;
+  running?: boolean;
+  keyboardOpen?: boolean;
+  short?: boolean;
   onSave: (id: string, value: string, done: () => void) => void;
   onDelete: (item: QueuedMessageView) => void;
   onSendNow: (id: string) => void;
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
-  const [expanded, setExpanded] = useState(false);
+  const [showList, setShowList] = useState(items.length === 1);
+  const expanded = showList && !keyboardOpen;
   const [openId, setOpenId] = useState<string | null>(null);
   const [edit, setEdit] = useState<({ original: string; prefix: string } & ReturnType<typeof decodeQuotes>) | null>(null);
   const beginEdit = (original: string) => {
@@ -61,43 +46,55 @@ export function SessionQueueDock({ items, busy, canUpdate, canSteer, onSave, onD
   const shown = decodeQuotes(opened?.text ?? "");
   const changed = opened?.text !== edit?.original || !opened?.textOnly;
   const multiple = items.length > 1;
-  const open = !multiple || expanded;
-  const label = `${items.length} 条待发送`;
+  const label = `${running ? "排队中" : "待发送"} · ${items.length}`;
   const closeCard = () => { setOpenId(null); setEdit(null); };
   const canSendNow = (item: QueuedMessageView) => canUpdate && item.target === "next-turn" && canSteer;
   const canEdit = (item: QueuedMessageView) => canUpdate && item.textOnly === true;
 
-  return <View style={{ backgroundColor: colors.capsule, borderColor: colors.capsuleBorder, borderWidth: 1, borderRadius: metrics.radius.card,
-    overflow: "hidden",
-    ...(attached && { marginHorizontal: metrics.space.md, borderBottomWidth: 0, borderBottomLeftRadius: 0, borderBottomRightRadius: 0 }) }}>
-    {multiple && <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ expanded: open }}
-      onPress={() => setExpanded(!expanded)} style={({ pressed }) => ({
+  return <View style={{ backgroundColor: colors.bg, borderColor: colors.border, borderWidth: 1, borderRadius: metrics.radius.card,
+    overflow: "hidden", marginBottom: attached ? metrics.space.sm : 0 }}>
+    <Pressable accessibilityRole="button" accessibilityLabel={`电脑发送队列，${label}`} accessibilityState={{ expanded }}
+      onPress={() => { if (keyboardOpen) Keyboard.dismiss(); setShowList(!expanded); }} style={({ pressed }) => ({
         minHeight: 44, flexDirection: "row", alignItems: "center", paddingHorizontal: metrics.space.md, gap: metrics.space.sm,
         backgroundColor: pressed ? colors.bgPill : "transparent" })}>
-      <SessionActionIcon kind="queue" />
-      <Text style={text(fonts.small, { color: colors.text, flex: 1, weight: "600" })}>{label}</Text>
-      <RotatingChevron expanded={open} collapsedDeg={0} expandedDeg={180} color={colors.textSecondary} />
-    </Pressable>}
-    {open && items.map((item, index) => <View key={item.id} style={{ minHeight: 52, flexDirection: "row", alignItems: "center",
-      paddingLeft: metrics.space.xs, borderTopWidth: multiple || index > 0 ? 1 : 0, borderTopColor: colors.border }}>
-      <Pressable accessibilityRole="button" accessibilityLabel={`待发送消息，${quotePreview(item.text)}`} accessibilityHint="查看完整内容"
-        onPress={() => { setEdit(null); setOpenId(item.id); }}
-        style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 52, flexDirection: "row", alignItems: "center", gap: metrics.space.sm,
-          paddingLeft: metrics.space.sm, paddingVertical: metrics.space.sm, opacity: pressed ? 0.7 : 1 })}>
-        {!multiple && <SessionActionIcon kind="queue" />}
-        <Text numberOfLines={2} ellipsizeMode="tail"
-          style={text(fonts.small, { color: colors.text, flex: 1, lineHeight: Math.round(fonts.small * 1.4) })}>{quotePreview(item.text)}</Text>
-      </Pressable>
-      {canEdit(item) && <RowButton label="编辑待发送消息" disabled={busy} onPress={() => { beginEdit(item.text); setOpenId(item.id); }}>
-        <PencilIcon size={16} color={colors.textSecondary} />
-      </RowButton>}
-      {canUpdate && <RowButton label="删除待发送消息" disabled={busy} onPress={() => onDelete(item)}>
-        <TrashIcon size={16} color={colors.danger} />
-      </RowButton>}
-      {canSendNow(item) && <RowButton label="立即发送" hint="将消息介入当前回合" disabled={busy} filled onPress={() => onSendNow(item.id)}>
-        <ArrowUpIcon size={15} color={colors.invert} />
-      </RowButton>}
-    </View>)}
+      <QueueIcon size={17} color={colors.textSecondary} />
+      <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.text, flex: 1, weight: "600" })}>{label}</Text>
+      {multiple && <Text style={text(fonts.tiny, { color: colors.textSecondary })}>按电脑顺序</Text>}
+      <RotatingChevron expanded={expanded} collapsedDeg={0} expandedDeg={180} color={colors.textSecondary} />
+    </Pressable>
+    {expanded && <ScrollView nestedScrollEnabled keyboardShouldPersistTaps="handled" style={{ maxHeight: !attached ? 320 : short ? 56 : 144 }}>
+      {items.map((item, index) => {
+        const preview = quotePreview(item.text);
+        const openItem = (edit: boolean) => { if (edit) beginEdit(item.text); else setEdit(null); setOpenId(item.id); };
+        const editable = canEdit(item) && !busy;
+        const removable = canUpdate && !busy;
+        return <View key={item.id} style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: metrics.space.md,
+          borderTopWidth: index > 0 ? 1 : 0, borderTopColor: colors.hairline }}>
+          <Pressable accessibilityRole="button" accessibilityLabel={`第 ${index + 1} 条，${TARGET_HINT[item.target]}，${preview}`}
+            accessibilityHint={canUpdate ? "查看完整内容并管理消息" : "查看完整内容"}
+            accessibilityActions={[...(editable ? [{ name: "edit", label: "编辑待发送消息" }] : []),
+              ...(removable ? [{ name: "delete", label: "删除待发送消息" }] : [])]}
+            onAccessibilityAction={({ nativeEvent: { actionName } }) => {
+              if (actionName === "edit" && editable) openItem(true);
+              if (actionName === "delete" && removable) onDelete(item);
+            }} onPress={() => openItem(false)}
+            style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 44, flexDirection: "row", alignItems: "center", gap: metrics.space.sm,
+              paddingVertical: metrics.space.xs, opacity: pressed ? 0.7 : 1 })}>
+            {multiple && <Text style={text(fonts.tiny, { color: colors.textTertiary, weight: "600" })}>{index + 1}</Text>}
+            <Text numberOfLines={2} style={text(fonts.small, { color: colors.text, flex: 1, lineHeight: Math.round(fonts.small * 1.45) })}>{preview}</Text>
+            {item.target === "next-step" && <Text style={text(fonts.tiny, { color: colors.replyActionInk })}>下一步</Text>}
+            {!canSendNow(item) && <ChevronRightIcon size={13} color={colors.textSecondary} />}
+          </Pressable>
+          {canSendNow(item) && <Pressable accessibilityRole="button" accessibilityLabel={`立即介入，第 ${index + 1} 条`}
+            accessibilityHint="把这条消息交给正在运行的回合" accessibilityState={{ disabled: busy }} disabled={busy} onPress={() => onSendNow(item.id)}
+            style={({ pressed }) => ({ minHeight: 44, maxWidth: "55%", paddingLeft: metrics.space.sm, gap: metrics.space.xs,
+              alignItems: "center", flexDirection: "row", opacity: busy ? 0.42 : pressed ? 0.7 : 1 })}>
+            <InterveneIcon size={17} color={colors.replyActionInk} />
+            <Text style={text(fonts.small, { color: colors.replyActionInk, weight: "600", flexShrink: 1 })}>立即介入</Text>
+          </Pressable>}
+        </View>;
+      })}
+    </ScrollView>}
 
     <CodexSheet visible={opened !== null} onClose={closeCard} title="待发送消息" subtitle={opened ? TARGET_HINT[opened.target] : undefined}
       bottomInset={0} avoidKeyboard>
@@ -114,7 +111,7 @@ export function SessionQueueDock({ items, busy, canUpdate, canSteer, onSave, onD
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
             {canUpdate && <ActionButton label="删除" variant="danger" disabled={busy} onPress={() => onDelete(opened)} />}
             {canEdit(opened) && <ActionButton label="编辑" disabled={busy} onPress={() => beginEdit(opened.text)} />}
-            {canSendNow(opened) && <ActionButton label="立即发送" variant="primary" disabled={busy}
+            {canSendNow(opened) && <ActionButton label="立即介入" variant="primary" disabled={busy}
               onPress={() => { closeCard(); onSendNow(opened.id); }} />}
           </View>
         </> : <>

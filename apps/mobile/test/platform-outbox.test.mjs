@@ -97,6 +97,30 @@ test("PlatformOfflineOutbox persists, edits, removes, and isolates entries by sc
   assert.equal(otherOutbox.getItems(scope1, "s_1").length, 0);
 });
 
+test("local reordering preserves the original drafts across restart and rejects stale or cross-scope moves", async () => {
+  const store = memoryStore();
+  const owner = makeOwner(), scope = makeScope(owner);
+  const outbox = new PlatformOfflineOutbox(store);
+  await outbox.init(owner);
+  const [a, b, c] = ["A", "B", "C"].map(text => outbox.enqueue(scope, "s", text, 4).value);
+  const other = outbox.enqueue(scope, "other", "D", 4).value;
+  assert.equal(outbox.move(scope, "s", a.id, c.id), true);
+  assert.deepEqual(outbox.getItems(scope, "s"), [b, c, a]);
+  assert.equal(outbox.move(scope, "s", c.id, b.id), true);
+  const revision = outbox.getSnapshot().revision;
+  assert.equal(outbox.move(scope, "s", a.id, other.id), false);
+  assert.equal(outbox.move(scope, "s", c.id, c.id), false);
+  assert.equal(outbox.move(makeScope(owner, "2"), "s", a.id, b.id), false);
+  assert.equal(outbox.getSnapshot().revision, revision);
+  await outbox.flush();
+  const reloaded = new PlatformOfflineOutbox(store);
+  await reloaded.init(owner);
+  assert.deepEqual(reloaded.getItems(scope, "s"), [c, b, a]);
+  assert.deepEqual(reloaded.getItems(scope, "other"), [other]);
+  reloaded.confirmRegistration({ registrationId: scope.registrationId, epoch: 5 });
+  assert.equal(reloaded.move(scope, "s", a.id, b.id), false);
+});
+
 test("PlatformOfflineOutbox enforces bounds and retires cleanly on registration, host, session, and logout changes", async () => {
   const store = memoryStore();
   let now = 1_760_000_000_000;

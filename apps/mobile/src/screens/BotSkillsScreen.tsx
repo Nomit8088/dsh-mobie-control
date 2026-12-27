@@ -1,5 +1,7 @@
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
-import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { useTheme } from "../theme/ThemeProvider.tsx";
+import { BusyIndicator } from "../ui/codex/Motion.tsx";
 import {
   BOT_SKILL_MAX_CONTENT_BYTES,
   BOT_SKILL_MAX_DESCRIPTION,
@@ -74,6 +76,7 @@ export function BotSkillsScreen({
   onClose,
   onToast,
 }: BotSkillsScreenProps) {
+  const { reduceMotion } = useTheme();
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const insets = useScreenInsets();
@@ -336,7 +339,7 @@ export function BotSkillsScreen({
   };
 
   return (
-    <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
+    <Modal visible={visible} animationType={reduceMotion ? "none" : "slide"} onRequestClose={onClose}>
       <ManagementPage
         title={title}
         close
@@ -363,7 +366,7 @@ export function BotSkillsScreen({
 
         {loading && skills.length === 0 ? (
           <View style={{ paddingVertical: metrics.space.xxl, alignItems: "center" }}>
-            <ActivityIndicator color={colors.textSecondary} />
+            <BusyIndicator color={colors.textSecondary} />
           </View>
         ) : (
           <>

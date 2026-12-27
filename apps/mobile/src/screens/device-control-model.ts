@@ -1,4 +1,4 @@
-import type { DeviceCapabilityStatus, DeviceControlApi, DeviceControlCapability, DeviceControlRequest, DeviceControlResource, DeviceControlSnapshot, DeviceGrantAction } from "../contracts/device-control.ts";
+import type { DeviceCapabilityStatus, DeviceControlApi, DeviceControlCapability, DeviceControlRequest, DeviceControlResource, DeviceControlSnapshot, DeviceControlSource, DeviceGrantAction } from "../contracts/device-control.ts";
 
 export const CAPABILITY_LABELS: Record<DeviceCapabilityStatus, string> = {
   unconfigured: "未配置", system_permission_required: "缺系统权限", partial: "部分授权",
@@ -37,6 +37,20 @@ export function hasPersistentGrant(snapshot: DeviceControlSnapshot, sourceId: st
 }
 export function grantDraft(snapshot: DeviceControlSnapshot, sourceId: string, resource: DeviceControlResource): DeviceGrantAction[] {
   return hasPersistentGrant(snapshot, sourceId, resource.resourceId) ? persistentActions(snapshot, sourceId, resource) : defaultGrantActions(resource, false);
+}
+/** A stored grant survives pauses, offline sources and changes to Android permissions. */
+export function grantAccessNotice(snapshot: DeviceControlSnapshot, source: DeviceControlSource, category: ResourceCategory): string | undefined {
+  if (snapshot.settings.paused) return "全部模型访问已暂停";
+  if (!source.enabled) return "来源已停用";
+  if (!source.online) return "来源离线";
+  const capability = snapshot.capabilities.find(row => row.id === CATEGORY_CAPABILITIES[category]);
+  if (capability?.status === "unsupported" || capability?.status === "temporarily_unavailable") return CAPABILITY_LABELS[capability.status];
+  switch (capability?.systemPermission?.status) {
+    case "not_required": case "granted": return undefined;
+    case "denied": return "缺少系统权限";
+    case "partial": return "系统只允许部分访问";
+    default: return "系统权限待核实";
+  }
 }
 export function changeGrantAction(actions: readonly DeviceGrantAction[], action: DeviceGrantAction, checked: boolean): DeviceGrantAction[] {
   const next = new Set(actions);

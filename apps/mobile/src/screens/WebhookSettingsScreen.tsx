@@ -205,7 +205,7 @@ export function WebhookSettingsScreen({ initialHostId }: { initialHostId?: strin
       return;
     }
     setWebhooks(prev => prev.map(row => row.webhookId === item.webhookId ? res.value.webhook : row));
-    showToast(next ? "已启用通知通道" : "已停用通知通道");
+    showToast(res.value.webhook.enabled ? "已启用通知通道" : "已停用通知通道");
   };
 
   const testWebhook = async (item: WebhookView) => {
@@ -363,6 +363,7 @@ export function WebhookSettingsScreen({ initialHostId }: { initialHostId?: strin
   };
 
   const now = Date.now();
+  const savedChannel = draft && webhooks.find(item => item.webhookId === draft.webhookId);
   const pageTitle = draft
     ? (draft.webhookId ? "编辑通知通道" : "新增通知通道")
     : "Webhook 离线提醒";
@@ -382,7 +383,7 @@ export function WebhookSettingsScreen({ initialHostId }: { initialHostId?: strin
     >
       {draft ? (
         <>
-          <Hint>仅发送脱敏提醒（来源名称、事件类型与时间），绝不传输聊天正文、提示词、命令、审批详情或成员私密资料；无 GMS 进程被杀时用于离线兜底。</Hint>
+          <Hint>{savedChannel ? `当前通道${savedChannel.enabled ? "已启用" : "已停用"}。` : "正在新建通道。"}本页修改需保存后生效。只发送来源、事件类型与时间等脱敏提醒，不发送聊天正文、提示词、命令或审批详情。</Hint>
           <ManagementGroup title="基础配置">
             <View style={{ padding: metrics.space.md, gap: metrics.space.md }}>
               <View style={{ gap: metrics.space.xs }}>
@@ -451,13 +452,8 @@ export function WebhookSettingsScreen({ initialHostId }: { initialHostId?: strin
               <ManagementRow
                 label="清除已有密钥"
                 subtitle="开启后保存将移除当前保存的密钥或 Token"
-                value={
-                  <CodexSwitch
-                    accessibilityLabel="清除已有密钥"
-                    value={draft.clearSecret}
-                    onValueChange={v => setDraft({ ...draft, clearSecret: v, secret: v ? "" : draft.secret })}
-                  />
-                }
+                checked={draft.clearSecret} disabled={busy}
+                onPress={() => setDraft({ ...draft, clearSecret: !draft.clearSecret, secret: draft.clearSecret ? draft.secret : "" })}
               />
             ) : null}
           </ManagementGroup>
@@ -520,13 +516,8 @@ export function WebhookSettingsScreen({ initialHostId }: { initialHostId?: strin
             <ManagementRow
               label="接收 Bot 提醒"
               subtitle="独立筛选 Bot 回合完成、待确认与定时任务事件"
-              value={(
-                <CodexSwitch
-                  accessibilityLabel="接收 Bot 提醒"
-                  value={draft.includeBots}
-                  onValueChange={v => setDraft({ ...draft, includeBots: v, sendBotGroupFields: true })}
-                />
-              )}
+              checked={draft.includeBots} disabled={busy}
+              onPress={() => setDraft({ ...draft, includeBots: !draft.includeBots, sendBotGroupFields: true })}
             />
             {draft.includeBots ? (
               <View style={{ paddingHorizontal: metrics.space.md, paddingBottom: metrics.space.md, gap: metrics.space.xs }}>
@@ -553,13 +544,8 @@ export function WebhookSettingsScreen({ initialHostId }: { initialHostId?: strin
             <ManagementRow
               label="接收群聊提醒"
               subtitle="覆盖个人群与多人协作群（零正文脱敏）"
-              value={(
-                <CodexSwitch
-                  accessibilityLabel="接收群聊提醒"
-                  value={draft.includeGroups}
-                  onValueChange={v => setDraft({ ...draft, includeGroups: v, sendBotGroupFields: true })}
-                />
-              )}
+              checked={draft.includeGroups} disabled={busy}
+              onPress={() => setDraft({ ...draft, includeGroups: !draft.includeGroups, sendBotGroupFields: true })}
             />
             {draft.includeGroups ? (
               <View style={{ paddingHorizontal: metrics.space.md, paddingBottom: metrics.space.md, gap: metrics.space.xs }}>
@@ -589,23 +575,13 @@ export function WebhookSettingsScreen({ initialHostId }: { initialHostId?: strin
             <ManagementRow
               label="仅在手机离线时发送"
               subtitle="当该账号的手机已连线该电脑时，避免重复推送"
-              value={
-                <CodexSwitch
-                  accessibilityLabel="仅在手机离线时发送"
-                  value={draft.whenOfflineOnly}
-                  onValueChange={v => setDraft({ ...draft, whenOfflineOnly: v })}
-                />
-              }
+              checked={draft.whenOfflineOnly} disabled={busy}
+              onPress={() => setDraft({ ...draft, whenOfflineOnly: !draft.whenOfflineOnly })}
             />
             <ManagementRow
               label="启用该通道"
-              value={
-                <CodexSwitch
-                  accessibilityLabel="启用该通道"
-                  value={draft.enabled}
-                  onValueChange={v => setDraft({ ...draft, enabled: v })}
-                />
-              }
+              subtitle="保存通道后生效" checked={draft.enabled} disabled={busy}
+              onPress={() => setDraft({ ...draft, enabled: !draft.enabled })}
             />
             <View style={{ padding: metrics.space.md, gap: metrics.space.xs }}>
               <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>冷却间隔（秒，0 表示无冷却）</Text>
@@ -718,7 +694,9 @@ export function WebhookSettingsScreen({ initialHostId }: { initialHostId?: strin
                     const statusColor = !item.enabled ? colors.textTertiary : circuitOpen ? colors.danger : colors.online;
                     return (
                       <View key={item.webhookId} style={{ padding: metrics.space.md, gap: metrics.space.sm }}>
-                        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm }}>
+                        <Pressable accessibilityRole="switch" accessibilityLabel={`启用或停用 ${item.name}，${WEBHOOK_CHANNEL_LABELS[item.channel]}，${statusText}`} accessibilityHint="切换后立即保存"
+                          accessibilityState={{ checked: item.enabled, disabled: busy }} disabled={busy} onPress={() => void toggleEnabled(item, !item.enabled)}
+                          style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm, backgroundColor: pressed ? colors.bgPill : undefined })}>
                           <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                             <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.xs, flexWrap: "wrap" }}>
                               <Text style={text(fonts.body, { color: colors.text, weight: "600" })} numberOfLines={1}>
@@ -735,13 +713,10 @@ export function WebhookSettingsScreen({ initialHostId }: { initialHostId?: strin
                               {WEBHOOK_CHANNEL_LABELS[item.channel]} · {item.urlMask}
                             </Text>
                           </View>
-                          <CodexSwitch
-                            accessibilityLabel={`启用或停用 ${item.name}`}
-                            value={item.enabled}
-                            disabled={busy}
-                            onValueChange={v => void toggleEnabled(item, v)}
-                          />
-                        </View>
+                          <View pointerEvents="none" importantForAccessibility="no-hide-descendants">
+                            <CodexSwitch accessibilityLabel={`启用或停用 ${item.name}`} value={item.enabled} disabled={busy} onValueChange={v => void toggleEnabled(item, v)} />
+                          </View>
+                        </Pressable>
                         <Text style={text(fonts.small, { color: colors.textSecondary })}>
                           {summaryLine} · {item.whenOfflineOnly ? "仅离线发送" : "始终发送"}
                         </Text>

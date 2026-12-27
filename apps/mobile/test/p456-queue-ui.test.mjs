@@ -125,6 +125,7 @@ const stubs = {
     + " Alert = { alert: (...args) => globalThis.__p456Alerts.push(args) };",
   "../hooks/useScreenInsets.ts": "export const useScreenInsets = () => ({ top: 0, bottom: 0, left: 0, right: 0 });",
   "./icons.tsx": "export const AlertCircleIcon = 'AlertCircleIcon', ChevronRightIcon = 'ChevronRightIcon', LaptopIcon = 'LaptopIcon', RefreshIcon = 'RefreshIcon';",
+  "./Motion.tsx": "export const BusyIndicator = 'BusyIndicator';",
   "./Primitives.tsx": "export const ActionButton = 'ActionButton', Card = 'Card', Hint = 'Hint', Pill = 'Pill', text = (size, opts) => ({ fontSize: size, ...opts });",
   "./tokens.ts": "export const { metrics, colors } = globalThis.__p456Palette; export const useCodexColors = () => colors, useCodexFonts = () => metrics.font;",
   "./TopBar.tsx": "export const TopBar = 'TopBar', TopBarBackButton = 'TopBarBackButton', TopBarTitle = 'TopBarTitle';",

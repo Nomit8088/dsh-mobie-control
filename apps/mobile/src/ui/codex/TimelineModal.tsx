@@ -4,7 +4,8 @@ import type { SessionTimelineValue, TimelineAction, TimelineAnnotation, Timeline
 import { useTheme } from "../../theme/ThemeProvider.tsx";
 import { KeyboardViewport } from "../hooks/KeyboardViewport.tsx";
 import { screenEdges, useScreenInsets } from "../hooks/useScreenInsets.ts";
-import { ArrowUpIcon, RefreshIcon } from "./icons.tsx";
+import { ArrowUpIcon, ChevronRightIcon, ListIcon, QuestionCircleIcon, RefreshIcon, ShieldIcon, TimelineIcon } from "./icons.tsx";
+import { BusyIndicator } from "./Motion.tsx";
 import { MarkdownBlock } from "./MarkdownBlock.tsx";
 import { text } from "./Primitives.tsx";
 import { currentTree, targetKey, taskModel } from "./TimelineModel.ts";
@@ -19,13 +20,14 @@ interface Props {
   onClose: () => void;
   onEdit?: (action: TimelineAction) => Promise<void>;
   onRefresh?: () => Promise<void>;
+  pending?: { approvalCount: number; questionCount: number; locate: () => void };
 }
 
 export function TimelineModal(props: Props) {
   return <TimelinePage key={props.view.sessionId} {...props} />;
 }
 
-function TimelinePage({ view, onClose, onEdit, onRefresh }: Props) {
+function TimelinePage({ view, onClose, onEdit, onRefresh, pending }: Props) {
   const { reduceMotion } = useTheme();
   const colors = useCodexColors();
   const fonts = useCodexFonts();
@@ -88,6 +90,8 @@ function TimelinePage({ view, onClose, onEdit, onRefresh }: Props) {
     ? "已保存，通知智能体的结果未确认。" : view.truncated ? "当前仅展示部分时间线记录。" : "");
   const sending = request && request !== "refresh" && request.action !== "priority" && targetKey(request.target) === key;
   const sendable = !disabled && !!draft.trim() && draft.trim().length <= 4000;
+  const pendingLabel = pending && [pending.approvalCount && `待审批 ${pending.approvalCount} 项`,
+    pending.questionCount && `待回答 ${pending.questionCount} 项`].filter(Boolean).join(" · ");
   return <Modal visible statusBarTranslucent animationType={reduceMotion ? "none" : "slide"} onRequestClose={back}>
     <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets), paddingBottom: insets.bottom }}>
       <KeyboardViewport>
@@ -97,7 +101,8 @@ function TimelinePage({ view, onClose, onEdit, onRefresh }: Props) {
             subtitle={target?.kind === "task" || (!reports && view.trees.length === 1) ? tree?.title : undefined} />
           {onRefresh && <Pressable style={styles.icon} accessibilityLabel="刷新时间线" accessibilityRole="button"
             accessibilityState={{ disabled: busy, busy: request === "refresh" }} disabled={busy} onPress={() => void run()}>
-            <RefreshIcon color={busy ? colors.textTertiary : colors.text} />
+            {request === "refresh" ? <BusyIndicator size="small" color={colors.textSecondary} />
+              : <RefreshIcon color={busy ? colors.textTertiary : colors.text} />}
           </Pressable>}
         </TopBar>
         {!!warning && <ScrollView style={{ flexGrow: 0, maxHeight: "25%", backgroundColor: colors.v2Sand }}>
@@ -109,17 +114,30 @@ function TimelinePage({ view, onClose, onEdit, onRefresh }: Props) {
         <View style={{ flex: 1 }}>
           <View style={{ flex: 1 }} pointerEvents={target ? "none" : "auto"} accessibilityElementsHidden={!!target}
             importantForAccessibility={target ? "no-hide-descendants" : "auto"}>
-            <View accessibilityRole="tablist" style={[styles.tabs, { borderColor: colors.border }]}>
+            <View accessibilityRole="tablist" style={[styles.tabs, { backgroundColor: colors.v2Soft }]}>
               {["任务进度", "进展报告"].map((title, index) => {
                 const selected = reports === (index === 1);
-                return <Pressable key={title} accessibilityRole="tab" accessibilityState={{ selected }}
-                  onPress={() => { if (!selected) setTab(index === 1 ? "reports" : "tasks"); }} style={styles.tab}>
-                  <Text style={text(fonts.body, { color: selected ? colors.replyActionInk : colors.textSecondary,
-                    weight: selected ? "600" : "400", paddingVertical: 10 })}>{title}</Text>
-                  {selected && <View style={[styles.underline, { backgroundColor: colors.replyActionInk }]} />}
+                const Icon = index === 0 ? ListIcon : TimelineIcon;
+                const ink = selected ? colors.text : colors.textSecondary;
+                return <Pressable key={title} accessibilityRole="tab" accessibilityLabel={title} accessibilityState={{ selected }}
+                  onPress={() => { if (!selected) setTab(index === 1 ? "reports" : "tasks"); }}
+                  style={[styles.tab, selected && { backgroundColor: colors.bg }]}>
+                  <Icon size={17} color={ink} />
+                  <Text style={text(fonts.small, { color: ink, flexShrink: 1,
+                    weight: selected ? "600" : "400", paddingVertical: 8 })}>{title}</Text>
                 </Pressable>;
               })}
             </View>
+            {pending && !!pendingLabel && <Pressable accessibilityRole="button" onPress={pending.locate}
+              accessibilityLabel={`当前会话，${pendingLabel}，回到会话处理`}
+              style={({ pressed }) => [styles.pending, { backgroundColor: colors.v2Sand, opacity: pressed ? 0.72 : 1 }]}>
+              {pending.approvalCount ? <ShieldIcon size={18} color={colors.v2Amber} /> : <QuestionCircleIcon size={18} color={colors.v2Amber} />}
+              <Text style={text(fonts.small, { color: colors.v2Amber, flex: 1, weight: "600" })}>本会话 · {pendingLabel}</Text>
+              <Text style={text(fonts.small, { color: colors.v2Amber, weight: "600" })}>
+                {pending.approvalCount && pending.questionCount ? "去处理" : pending.approvalCount ? "去审批" : "去回答"}
+              </Text>
+              <ChevronRightIcon size={12} color={colors.v2Amber} />
+            </Pressable>}
             {/* Keep both native scroll views measured after the first visit. */}
             <View style={{ flex: 1 }}>
               <View style={[StyleSheet.absoluteFill, { opacity: reports ? 0 : 1 }]} pointerEvents={reports ? "none" : "auto"}
@@ -185,9 +203,10 @@ function TimelineDiscussion({ notes }: { notes: TimelineAnnotation[] }) {
 
 const styles = StyleSheet.create({
   icon: { width: 44, height: 44, alignItems: "center", justifyContent: "center" },
-  tabs: { flexDirection: "row", borderBottomWidth: StyleSheet.hairlineWidth },
-  tab: { flex: 1, alignItems: "center", justifyContent: "center", minHeight: 48 },
-  underline: { position: "absolute", bottom: 0, width: 30, height: 3, borderRadius: 2 },
+  tabs: { flexDirection: "row", marginHorizontal: metrics.space.lg, marginTop: metrics.space.md, padding: 4, borderRadius: 15 },
+  tab: { flex: 1, flexDirection: "row", gap: 7, alignItems: "center", justifyContent: "center", minHeight: 44, borderRadius: 12 },
+  pending: { flexDirection: "row", alignItems: "center", marginHorizontal: metrics.space.lg, marginTop: metrics.space.sm,
+    minHeight: 44, borderRadius: 12, gap: 7, paddingHorizontal: metrics.space.md, paddingVertical: 7 },
   content: { padding: metrics.space.lg, gap: metrics.space.md },
   composer: { flexDirection: "row", gap: metrics.space.sm, alignItems: "flex-end", padding: metrics.space.sm, borderTopWidth: StyleSheet.hairlineWidth },
   input: { flex: 1, minHeight: 44, maxHeight: 120, paddingHorizontal: metrics.space.lg, paddingVertical: 10, borderRadius: 20 },

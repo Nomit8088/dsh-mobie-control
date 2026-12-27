@@ -1,6 +1,6 @@
 import { randomUUID } from "expo-crypto";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Animated, Easing, Modal, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from "react-native";
+import { Animated, Easing, Modal, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from "react-native";
 import { WebView } from "react-native-webview";
 
 import { encodeBase64, shouldStartPreviewNavigation } from "../../preview/model.ts";
@@ -10,11 +10,12 @@ import { useTheme } from "../../theme/ThemeProvider.tsx";
 import { screenEdges, useScreenInsets } from "../hooks/useScreenInsets.ts";
 import { useModalOrientation } from "../hooks/useScreenOrientation.ts";
 import { ActionButton, Card, text } from "./Primitives.tsx";
-import { CloseIcon, FileIcon } from "./icons.tsx";
+import { FileTypeBadge } from "./FileTypeBadge.tsx";
+import { CloseIcon, DownloadIcon } from "./icons.tsx";
 import { formatByteSize } from "./session-progress.ts";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 import { takePreviewSource } from "./preview-origin.ts";
-import { motion } from "./Motion.tsx";
+import { BusyIndicator, motion } from "./Motion.tsx";
 import { TopBarBackButton } from "./TopBar.tsx";
 
 export interface PreviewFile {
@@ -46,11 +47,13 @@ export function DeliverablePreview({ file, loadResources, fill = false }: {
   const { height } = useWindowDimensions();
   const allowResources = loadResources !== undefined && (file.mode === "markdown" || file.mode === "html");
   const [viewer, setViewer] = useState(() => initialViewerState(file, allowResources));
-  if (viewer.file !== file || viewer.allowResources !== allowResources) {
+  // Chat recreates file wrappers during save. Resource discovery still follows the original file scope.
+  if (viewer.file.bytes !== file.bytes || viewer.file.name !== file.name || viewer.file.mode !== file.mode ||
+    viewer.allowResources !== allowResources || (allowResources && viewer.file !== file)) {
     setViewer(initialViewerState(file, allowResources));
   }
   const { resources, interactive } = viewer;
-  const nonce = useMemo(() => randomUUID(), [file, resources, interactive, resolvedScheme]);
+  const nonce = useMemo(() => randomUUID(), [viewer.file, resources, interactive, resolvedScheme]);
   const discovery = useRef<{ nonce: string; handled: boolean } | null>(null);
   useLayoutEffect(() => {
     // Scope native messages and async results to the currently mounted WebView.
@@ -71,7 +74,8 @@ export function DeliverablePreview({ file, loadResources, fill = false }: {
     } catch (error) {
       return { html: "", discovering: false, error: error instanceof Error ? error.message : "无法渲染此文件" };
     }
-  }, [file, nonce, interactive, resources, resolvedScheme]);
+  }, [file.bytes, file.mode, file.name, nonce, interactive, resources, resolvedScheme]);
+  const source = useMemo(() => ({ html: document.html, baseUrl: "https://preview.invalid/" }), [document]);
   function updateResources(loaded: Record<string, ViewerResource>, keepInteractive: boolean) {
     setViewer(current => current === viewer ? { ...current, resources: loaded, interactive: keepInteractive } : current);
   }
@@ -80,7 +84,7 @@ export function DeliverablePreview({ file, loadResources, fill = false }: {
       缺少字体，排版可能不同 · {file.missingFonts?.join("、")}
     </Text>}
     {document.error ? <Text style={text(fonts.small, { color: colors.warn })}>{document.error}</Text> : <WebView
-      key={nonce} source={{ html: document.html, baseUrl: "https://preview.invalid/" }} style={{ flex: 1, backgroundColor: colors.bg }}
+      key={nonce} source={source} style={{ flex: 1, backgroundColor: colors.bg }}
       originWhitelist={["*"]} javaScriptEnabled domStorageEnabled={false} allowFileAccess={false}
       allowFileAccessFromFileURLs={false} allowUniversalAccessFromFileURLs={false} sharedCookiesEnabled={false}
       thirdPartyCookiesEnabled={false} mixedContentMode="never" setSupportMultipleWindows={false}
@@ -143,7 +147,8 @@ export function DeliverablePreviewModal({
   const insets = useScreenInsets();
   const orientation = useModalOrientation(visible);
   const showDownloadOriginal = Boolean(onDownloadOriginal && !error && file && file.mode !== "download");
-  const showFooter = Boolean(notice) || showDownloadOriginal;
+  const imageNotice = file?.mode === "image" && notice;
+  const showFooter = Boolean(notice && !imageNotice) || showDownloadOriginal;
   const { reduceMotion } = useTheme();
   const { width, height } = useWindowDimensions();
   const [source, setSource] = useState<ReturnType<typeof takePreviewSource>>();
@@ -195,9 +200,9 @@ export function DeliverablePreviewModal({
             <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.header, { color: colors.text, weight: "600" })}>
               {title}
             </Text>
-            {subtitle ? (
-              <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textSecondary })}>
-                {subtitle}
+            {imageNotice || subtitle ? (
+              <Text accessibilityLiveRegion="polite" numberOfLines={1} style={text(fonts.micro, { color: colors.textSecondary })}>
+                {imageNotice || subtitle}
               </Text>
             ) : null}
           </View>
@@ -207,7 +212,8 @@ export function DeliverablePreviewModal({
               accessibilityLabel={orientation.isLandscape ? "切换为竖屏" : "切换为横屏"}
               onPress={orientation.toggleLandscape}
               style={({ pressed }) => ({
-                minHeight: 38,
+                minHeight: 44,
+                minWidth: 44,
                 paddingHorizontal: metrics.space.sm + 2,
                 borderRadius: metrics.radius.chip,
                 borderWidth: 1,
@@ -226,10 +232,12 @@ export function DeliverablePreviewModal({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="分享"
+              accessibilityState={{ disabled: busy }}
               disabled={busy}
               onPress={onShare}
               style={({ pressed }) => ({
-                minHeight: 38,
+                minHeight: 44,
+                minWidth: 44,
                 paddingHorizontal: metrics.space.md,
                 borderRadius: metrics.radius.chip,
                 borderWidth: 1,
@@ -247,11 +255,13 @@ export function DeliverablePreviewModal({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={onSave.label}
+              accessibilityState={{ disabled: busy, busy }}
               disabled={busy}
               onPress={onSave.onPress}
               style={({ pressed }) => ({
-                minHeight: 38,
-                paddingHorizontal: metrics.space.md,
+                minHeight: 44,
+                minWidth: 44,
+                paddingHorizontal: metrics.space.sm,
                 borderRadius: metrics.radius.chip,
                 borderWidth: 1,
                 borderColor: colors.borderStrong,
@@ -261,7 +271,9 @@ export function DeliverablePreviewModal({
                 opacity: busy ? 0.45 : 1,
               })}
             >
-              <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>{onSave.label}</Text>
+              {busy ? <BusyIndicator size="small" color={colors.text} /> : file?.mode === "image" || (width < 420 && file?.mode !== "pdf")
+                ? <DownloadIcon size={20} color={colors.text} />
+                : <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>{onSave.label}</Text>}
             </Pressable>
           ) : null}
           {onBack ? (
@@ -285,8 +297,8 @@ export function DeliverablePreviewModal({
         <View style={{ flex: 1, paddingHorizontal: metrics.space.md, paddingTop: metrics.space.sm, paddingBottom: showFooter ? metrics.space.sm : insets.bottom + metrics.space.md, gap: metrics.space.sm }}>
           {loading ? (
             <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: metrics.space.md }}>
-              <ActivityIndicator size="small" color={colors.text} />
-              <Text style={text(fonts.small, { color: colors.textSecondary })}>正在读取文件…</Text>
+              <BusyIndicator size="small" color={colors.text} />
+              <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.textSecondary })}>正在读取文件…</Text>
             </View>
           ) : error ? (
             <View style={{ padding: metrics.space.md }}>
@@ -308,7 +320,7 @@ export function DeliverablePreviewModal({
             <View style={{ flex: 1, justifyContent: "center", paddingHorizontal: metrics.space.lg }}>
               <Card accent>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md }}>
-                  <FileIcon size={20} color={colors.text} />
+                  <FileTypeBadge name={file.name} size={42} />
                   <View style={{ flex: 1, gap: 2 }}>
                     <Text selectable style={text(fonts.body, { color: colors.text, weight: "600" })}>{file.name}</Text>
                     <Text style={text(fonts.tiny, { color: colors.textSecondary })}>

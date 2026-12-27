@@ -47,7 +47,7 @@
  * - `whale-maid.png` is the 256px icon derivative used elsewhere.
  */
 import { useEffect, useRef } from "react";
-import { Animated, Easing, Image, StyleSheet, View, useWindowDimensions } from "react-native";
+import { Animated, Easing, Image, StyleSheet, Text, View, useWindowDimensions } from "react-native";
 
 import whaleMaid from "../../../assets/brand/whale-maid-blink.png";
 import whaleMaidClosed from "../../../assets/brand/whale-maid-closed.png";
@@ -75,7 +75,7 @@ export interface SplashAnimationProps {
 /* -------------------------------------------------------------------------- */
 
 /** Character art as a fraction of `min(screenWidth, screenHeight)`. */
-export const CHARACTER_SCALE = 0.18;
+export const CHARACTER_SCALE = 0.28;
 
 /** One-shot entrance, ms. Short enough to feel like a launch, not a load. */
 export const ENTRANCE_DURATION_MS = 300;
@@ -480,12 +480,13 @@ export function SplashAnimation({ still = false, scheme = "dark", onSettled }: S
   // Size by the narrow axis so portrait and landscape keep the same proportion.
   const { width, height } = useWindowDimensions();
   const box = Math.min(width, height) * CHARACTER_SCALE;
-  const fittedBox = Math.min(box, 88, Math.max(0, height - 192));
+  const fittedBox = Math.min(box, 109, Math.max(0, height - 216));
   // RN Image supplies intrinsic asset dimensions unless width/height are explicit.
   // Both raster frames must fill this exact box, including during the crossfade.
   const frameStyle = { position: "absolute" as const, top: 0, left: 0, width: fittedBox, height: fittedBox };
 
   const entrance = useRef(new Animated.Value(still ? 1 : 0)).current;
+  const showedStill = useRef(still);
   const breathe = useRef(new Animated.Value(0)).current;
   const blink = useRef(new Animated.Value(0)).current;
 
@@ -504,13 +505,15 @@ export function SplashAnimation({ still = false, scheme = "dark", onSettled }: S
     if (still) {
       // Snap to rest and leave the frame alone: no loops, no timers. Note there is
       // deliberately no `onSettled` call — a frozen stage never "enters".
+      showedStill.current = true;
       entrance.setValue(1);
       breathe.setValue(0);
       blink.setValue(0);
       return;
     }
 
-    entrance.setValue(0);
+    // Returning from the background or resolving the preference must not flash the art off.
+    entrance.setValue(showedStill.current ? 1 : 0);
     breathe.setValue(0);
     blink.setValue(0);
 
@@ -586,7 +589,7 @@ export function SplashAnimation({ still = false, scheme = "dark", onSettled }: S
 
     const enter = Animated.timing(entrance, {
       toValue: 1,
-      duration: ENTRANCE_DURATION_MS,
+      duration: showedStill.current ? 0 : ENTRANCE_DURATION_MS,
       // `Easing.linear` here is exactly what it says: the driver walks the node
       // from 0 to 1 linearly, and the *curve* lives in the interpolations that read
       // it (see `entranceKeyframes`). Using the driver's easing to trace the spring
@@ -694,11 +697,13 @@ export function SplashAnimation({ still = false, scheme = "dark", onSettled }: S
         </Animated.View>
       </Animated.View>
       </SplashPerformance>
+      <Text maxFontSizeMultiplier={1.2} style={[styles.wordmark, { color: scheme === "dark" ? "#FFFFFF" : "#171A24" }]}>Cetus</Text>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
+  wordmark: { marginTop: 8, fontSize: 24, lineHeight: 30, fontWeight: "700", letterSpacing: -0.5 },
   stage: {
     // RN 0.88's generated types expose `absoluteFill` only — there is no
     // `absoluteFillObject` (that was TS2551) — so the inset box is written out.
@@ -712,6 +717,7 @@ const styles = StyleSheet.create({
     left: 0,
     alignItems: "center",
     justifyContent: "center",
+    paddingBottom: 24,
   },
 });
 

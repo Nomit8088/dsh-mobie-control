@@ -43,7 +43,7 @@ test('pinch cancels the menu; streaming updates cannot replace a long-pressed sn
     'react-native-webview': `export const WebView='WebView';`,
     'expo-crypto': `export const randomUUID=()=>crypto.randomUUID();`,
     '../hooks/useScreenInsets.ts': 'export const useScreenInsets=()=>({left:0, right:0, top:24, bottom:12});',
-    './icons.tsx': `export const CopyIcon='CopyIcon', CloseIcon='CloseIcon';`,
+    './icons.tsx': `export const CopyIcon='CopyIcon', CloseIcon='CloseIcon', QuoteIcon='QuoteIcon';`,
     './Primitives.tsx': 'export const text=()=>({});',
     './tokens.ts': `export const useCodexColors=()=>({text:'#222'}), useCodexFonts=()=>({body:16});`,
   };

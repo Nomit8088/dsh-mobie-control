@@ -3,7 +3,7 @@ import { Animated, Modal, Pressable, StyleSheet, Text, View } from "react-native
 import { MenuRow } from "./BotContextMenu.tsx";
 import { GroupAvatarStack } from "./BotGroupHomeSection.tsx";
 import type { HomeGroupEntry } from "./bot-home-view.ts";
-import { PinIcon } from "./icons.tsx";
+import { StarIcon } from "./icons.tsx";
 import { text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
@@ -35,7 +35,7 @@ export function BotGroupContextMenu({ target: selection, pinned, onClose, onTogg
               <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textTertiary })}>{subtitle}</Text>
             </View>
           </View>
-          <MenuRow icon={<PinIcon size={16} color={colors.textSecondary} />} label={pinned ? "取消置顶" : "置顶"} onPress={onTogglePin} />
+          <MenuRow icon={<StarIcon size={18} color={pinned ? colors.v2Amber : colors.textSecondary} />} label={pinned ? "取消置顶" : "置顶"} onPress={onTogglePin} />
         </Animated.View>
       </View>
       </Animated.View>

@@ -15,12 +15,13 @@ const activityUrl = new URL('../src/ui/codex/SessionActivityScreen.tsx', import.
 const listUrl = new URL('../src/ui/codex/SessionActivityList.tsx', import.meta.url).href;
 const modules = new Set([composerUrl, jobUrl, activityUrl, listUrl]);
 const stubs = {
+  '../../theme/ThemeProvider.tsx': 'export const useTheme = () => ({ reduceMotion: true });',
   react: 'export const useMemo = fn => fn(), useState = value => globalThis.__sessionUi.useState(value), useRef = value => globalThis.__sessionUi.useRef(value), useEffect = (fn, deps) => globalThis.__sessionUi.useEffect(fn, deps);',
   'react/jsx-runtime': 'export const Fragment = Symbol(); export const jsx = (type, props) => ({ type, props }); export const jsxs = jsx;',
   'react-native': 'export const Modal = "Modal", View = "View", Text = "Text", Pressable = "Pressable", ScrollView = "ScrollView", TextInput = "TextInput", ActivityIndicator = "ActivityIndicator"; export const useWindowDimensions = () => globalThis.__sessionUi.dimensions; export const AppState = { addEventListener: () => ({ remove() {} }) };',
-  './icons.tsx': 'export const RefreshIcon = "RefreshIcon", ChevronRightIcon = "ChevronRightIcon", ArrowUpIcon = "ArrowUpIcon", ChatBubbleIcon = "ChatBubbleIcon", ChevronDownIcon = "ChevronDownIcon", MicIcon = "MicIcon", PlusIcon = "PlusIcon", SlidersIcon = "SlidersIcon", StopIcon = "StopIcon";',
+  './icons.tsx': 'export const RefreshIcon = "RefreshIcon", ChevronRightIcon = "ChevronRightIcon", ArrowUpIcon = "ArrowUpIcon", ChatBubbleIcon = "ChatBubbleIcon", ChevronDownIcon = "ChevronDownIcon", MicIcon = "MicIcon", PlusIcon = "PlusIcon", SlidersIcon = "SlidersIcon", StopIcon = "StopIcon", DraftIcon="DraftIcon", QueueIcon="QueueIcon", InterveneIcon="InterveneIcon", SparkIcon="SparkIcon", WaveIcon="WaveIcon", CheckIcon="CheckIcon", CloseIcon="CloseIcon";',
   './ChatEffects.tsx': 'export const ChatReveal = "ChatReveal", ComposerInput = "TextInput", useComposerHeight = height => height;',
-  './Motion.tsx': 'export const useHaptics = () => () => {}, ScalePressable = "Pressable";',
+  './Motion.tsx': 'export const useHaptics = () => () => {}, ScalePressable = "Pressable", BusyIndicator = "BusyIndicator";',
   './tokens.ts': 'export const { metrics, colors } = globalThis.__sessionUiPalette; export const useCodexColors = () => colors, useCodexFonts = () => metrics.font;',
   './Primitives.tsx': 'export const text = (fontSize, style) => ({ fontSize, ...style }); export const ListRow = "ListRow", ActionButton = "ActionButton", Badge = "Badge", Card = "Card", Pill = "Pill";',
   './TopBar.tsx': 'export const TopBar="TopBar", TopBarBackButton="TopBarBackButton", TopBarTitle="TopBarTitle";',
@@ -58,11 +59,11 @@ const { SessionActivityScreen } = await import(activityUrl);
 const { SessionActivityList } = await import(listUrl);
 hooks.deregister();
 
-function fixture(width = 390, height = 800) {
+function fixture(width = 390, height = 800, fontScale = 1) {
   let cursor = 0;
   const slots = [];
   const runtime = {
-    dimensions: { width, height, fontScale: 1 },
+    dimensions: { width, height, fontScale },
     useState(value) {
       const index = cursor++;
       if (!(index in slots)) slots[index] = typeof value === 'function' ? value() : value;
@@ -291,6 +292,31 @@ test('model and send stay in one toolbar with or without the turn-only action', 
   assert.equal(children(children(narrow)[0])[0].type, 'SlidersIcon');
 });
 
+test('narrow model button keeps the effort in its spoken label without two ellipses', () => {
+  const compose = width => allNodes(fixture(width)(CodexComposer, {
+    value: '正文', onChange: noop, onSend: noop, onAttachments: noop, onVoice: noop,
+    sendKind: 'send', canSend: true, bottomInset: 0,
+    modelControl: { label: 'DeepSeek Chat', effort: '超高', onPress: noop },
+    permissionControl: { label: '工作区写入', onPress: noop },
+  })).find(node => node.props?.accessibilityLabel === '模型设置，DeepSeek Chat，思考强度 超高');
+  const modelTexts = width => allNodes(compose(width)).filter(node => node.type === 'Text');
+  assert.equal(modelTexts(390).length, 1);
+  assert.equal(modelTexts(460).length, 2);
+});
+
+test('large text keeps stop next to queue and moves model and permission to a separate row', () => {
+  const tree = allNodes(fixture(320, 700, 1.25)(CodexComposer, {
+    value: '草稿', onChange: noop, onSend: noop, onAttachments: noop, onVoice: noop,
+    sendKind: 'queue', sendLabel: '排队', canSend: true, bottomInset: 0,
+    onStop: noop, stopLabel: '停止本轮', onSendOptions: noop,
+    modelControl: { label: '模型', onPress: noop },
+    permissionControl: { label: '工作区写入', onPress: noop },
+  }));
+  const actions = tree.find(node => children(node).some(child => child.props?.label === '排队'));
+  assert.deepEqual(children(actions).map(child => child.props.label ?? child.props.accessibilityLabel), ['发送选项', '停止本轮', '排队']);
+  assert.ok(tree.some(node => node.props?.children === '工作区写入'));
+});
+
 test('landscape puts the chat input alongside controls when the measured column has room', () => {
   const render = fixture(844, 390);
   const props = {
@@ -311,6 +337,37 @@ test('landscape puts the chat input alongside controls when the measured column 
   const narrower = compose();
   assert.equal(capsule(narrower).props.style.flexDirection, undefined);
   assert.equal(allNodes(narrower).some((node) => node.props?.label === '发送消息'), true);
+});
+
+test('workbench action labels survive narrow and landscape layouts and stop stays separate from queue', () => {
+  for (const [width, height] of [[320, 660], [390, 800], [740, 360]]) {
+    const events = [];
+    const render = fixture(width, height);
+    const compose = (sendKind, extra = {}) => allNodes(render(CodexComposer, {
+      value: '草稿', onChange: noop, onSend: () => events.push(sendKind), sendKind, sendLabel: sendKind,
+      canSend: true, bottomInset: 0, onAttachments: noop, onVoice: noop,
+      modelControl: { label: 'DeepSeek V4.1 Flash', onPress: noop },
+      permissionControl: { label: '完全访问', highRisk: true, onPress: noop }, ...extra,
+    }));
+    const queue = compose('queue', { onStop: () => events.push('stop'), stopLabel: '停止本轮', onSendOptions: () => events.push('options') });
+    assert.ok(queue.some(n => n.type === 'QueueIcon'));
+    assert.ok(queue.some(n => n.type === 'InterveneIcon'));
+    assert.ok(queue.some(n => n.type === 'Text' && n.props.children === '排队'));
+    assert.ok(queue.some(n => n.type === 'Text' && n.props.children === '完全访问'));
+    queue.find(n => n.props?.accessibilityLabel === '停止本轮').props.onPress();
+    queue.find(n => n.props?.label === '发送选项').props.onPress();
+    queue.find(n => n.props?.label === 'queue').props.onPress();
+    assert.deepEqual(events, ['stop', 'options', 'queue']);
+    for (const [kind, icon, label] of [['draft', 'DraftIcon', '加入待发'], ['send', 'ArrowUpIcon', '发送'], ['compact', 'SparkIcon', '压缩']]) {
+      const nodes = compose(kind);
+      assert.ok(nodes.some(node => node.type === icon));
+      assert.ok(nodes.some(node => node.type === 'Text' && node.props.children === label));
+    }
+    assert.ok(!compose('editing').some(n => n.type === 'ArrowUpIcon'));
+    for (const [voicePhase, icon] of [['starting', 'CloseIcon'], ['listening', 'CheckIcon'], ['transcribing', 'WaveIcon'], ['idle', 'MicIcon']]) {
+      assert.ok(compose('send', { voicePhase }).some(node => node.type === icon));
+    }
+  }
 });
 
 test('stop sends only on a second press within three seconds', (context) => {

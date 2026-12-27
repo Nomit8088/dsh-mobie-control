@@ -146,14 +146,14 @@ export function ChatBubbleRow({ role, content, time, truncated, avatar, name, ru
   const toggle = !privateChat && canCopy ? () => setRevealed((value) => !value) : undefined;
   const label = revealed ? "收起操作" : "显示复制等操作";
   const meta = <MessageMeta align={role === "user" ? "flex-end" : "flex-start"} time={time} showTime={runEdges.last} revealed={revealed}
-    actions={canCopy ? <BubbleAction kind="copy" accessibilityLabel={role === "user" ? "复制此消息" : "复制 Bot 回复"}
+    actions={canCopy ? <BubbleAction kind="copy" accessibilityLabel={truncated ? "复制已加载部分" : role === "user" ? "复制此消息" : "复制 Bot 回复"}
       onPress={() => { onCopyText(content); setRevealed(false); }} /> : null} />;
 
   if (role === "assistant") {
     if (!hasText && !lead && !truncated) return null;
     const markdown = <MarkdownBlock source={content} linksEnabled={linksEnabled} onCopyCode={onCopyText} selectable={false} />;
     const footer = privateChat && canCopy ? <View style={{ flexDirection: "row", alignItems: "center" }}>
-      <BubbleAction kind="copy" accessibilityLabel="复制本轮完整回答" onPress={() => onCopyText(content)} />{meta}
+      <BubbleAction kind="copy" accessibilityLabel={truncated ? "复制本轮已加载部分" : "复制本轮完整回答"} onPress={() => onCopyText(content)} />{meta}
     </View> : meta;
     return <PeerBubbleFrame avatar={avatar} name={name} runEdges={runEdges} footer={footer} onLongPress={toggle} longPressLabel={label} tone={tone}
       onAvatarLongPress={onAvatarLongPress} avatarLongPressLabel={avatarLongPressLabel} stretchBody={hasText && !plain}>

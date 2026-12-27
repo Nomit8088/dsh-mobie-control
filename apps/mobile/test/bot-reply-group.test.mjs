@@ -212,6 +212,7 @@ function fixture(dev = true, scale = 1, scheme = "light") {
   const modules = { react, "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" }, "react-native": native,
     "./tokens.ts": tokens, "./Primitives.tsx": { text }, "./ChatRows.tsx": { MessageTime: "Time", BubbleAction: "Action" },
     "./ParagraphActions.tsx": { ParagraphActions: "ParagraphActions" },
+    "./icons.tsx": { MoreIcon: "MoreIcon" },
     "./MessageAttachments.tsx": { MessageAttachmentGroup: "MessageAttachmentGroup" },
     "./ChatEffects.tsx": { ChatReveal: "Reveal" }, "../../chat/group-mentions.ts": mentions,
     "./markdown.ts": { ...markdown, parseMarkdown(value) { parsed.push(value); return markdown.parseMarkdown(value); } },
@@ -230,6 +231,7 @@ function fixture(dev = true, scale = 1, scheme = "light") {
     BotReplySources: "Sources", BotMemoryCapsule: "Memory", supportsMemory: true, revoked: false, handleCopyText() {},
     pluginClipboard: { copy: async value => { copied.push(value); } }, showToast: (...args) => notices.push(args),
     fonts: tokens.useCodexFonts(), colors: tokens.useCodexColors(), BotToolCallGroup: "Tools", streamingHasComputerActivity: false,
+    appForeground: true, botStatus: { thinking: false }, visibleConfirmations: [], BusyIndicator: "ActivityIndicator",
     PulseView: "Pulse", styles: {}, BotConfirmationCard: "Confirmation", focusPulse: 0 };
   for (const [name, source] of components) {
     const exports = {};

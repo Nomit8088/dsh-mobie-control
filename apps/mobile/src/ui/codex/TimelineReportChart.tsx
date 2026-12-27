@@ -4,7 +4,7 @@ import type { SessionTimelineValue, TimelineReport } from "@dsh-mobile/protocol"
 
 import { useTheme } from "../../theme/ThemeProvider.tsx";
 import { sessionAvatarRing } from "../brand/session-avatar-status.ts";
-import { ChevronRightIcon, FileIcon } from "./icons.tsx";
+import { AlertCircleIcon, ChevronRightIcon, FileIcon, ListIcon, TimelineIcon } from "./icons.tsx";
 import { ListRow, text } from "./Primitives.tsx";
 import { reportLayout, reportOffset, reportPeriod, reportRange, reportTime } from "./TimelineReportLayout.ts";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
@@ -21,6 +21,11 @@ function reportTitle(report: TimelineReport) {
   return report.summary.progress[0] || (report.source === "no-activity" ? "此时段无活动" : "进展报告");
 }
 
+function reportAttention({ summary: { userActions, uncertainties } }: TimelineReport) {
+  return [userActions.length && `需要你处理 ${userActions.length} 项`, uncertainties.length && `待确认 ${uncertainties.length} 项`]
+    .filter(Boolean).join(" · ");
+}
+
 export function TimelineReportChart({ view, onOpen }: ReportProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
@@ -33,6 +38,7 @@ export function TimelineReportChart({ view, onOpen }: ReportProps) {
     {!chart && <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", paddingHorizontal: metrics.space.md }}>
       <Text style={text(fonts.small, { color: colors.textSecondary, flexGrow: 1, paddingHorizontal: 8 })}>{`最新 ${reportTime(latest.end, true)}`}</Text>
       <Pressable accessibilityRole="button" accessibilityLabel="查看分层图" style={styles.action} onPress={() => setChart(true)}>
+        <TimelineIcon color={colors.replyActionInk} size={16} />
         <Text style={text(fonts.small, { color: colors.replyActionInk, weight: "600" })}>分层图</Text>
       </Pressable>
       <Pressable accessibilityRole="button" style={styles.action} onPress={() => list.current?.scrollToOffset({ offset: 0, animated: false })}>
@@ -44,9 +50,7 @@ export function TimelineReportChart({ view, onOpen }: ReportProps) {
         accessibilityElementsHidden={!!chart} importantForAccessibility={chart ? "no-hide-descendants" : "auto"}>
         <FlatList ref={list} data={ordered} keyExtractor={item => item.id}
         maintainVisibleContentPosition={{ minIndexForVisible: 0, autoscrollToTopThreshold: 2 }} renderItem={({ item }) => {
-          const { userActions, uncertainties } = item.summary;
-          const attention = [userActions.length && `需要你处理 ${userActions.length} 项`, uncertainties.length && `待确认 ${uncertainties.length} 项`]
-            .filter(Boolean).join(" · ");
+          const attention = reportAttention(item);
           const range = `${reportPeriod(view.periodsMs?.[item.level], item.level)} · ${reportRange(item)}`;
           return <ListRow onPress={() => onOpen(item.id)} accessibilityLabel={[range, reportTitle(item), attention].filter(Boolean).join("，")}
             style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md }}>
@@ -74,7 +78,7 @@ function ReportLayers({ view, onOpen, showList }: ReportProps & { showList: () =
   const { resolvedScheme } = useTheme();
   const { fontScale } = useWindowDimensions();
   const tiny = fonts.tiny * fontScale, micro = fonts.micro * fontScale;
-  const minHeight = Math.max(48, Math.ceil(tiny * 1.6 + 16));
+  const minHeight = Math.max(56, Math.ceil(tiny * 1.6 + micro * 1.6 + 16));
   const chartPadding = Math.max(18, Math.ceil(micro * 1.5));
   const scroll = useRef<React.ComponentRef<typeof ScrollView>>(null);
   const [zoom, setZoom] = useState(1);
@@ -119,6 +123,7 @@ function ReportLayers({ view, onOpen, showList }: ReportProps & { showList: () =
   return <View style={{ flex: 1, paddingHorizontal: metrics.space.sm }} onLayout={e => setWidth(e.nativeEvent.layout.width)}>
     <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap" }}>
       <Pressable accessibilityRole="button" accessibilityLabel="查看报告列表" style={styles.action} onPress={showList}>
+        <ListIcon color={colors.replyActionInk} size={16} />
         <Text style={text(fonts.small, { color: colors.replyActionInk, weight: "600" })}>列表</Text>
       </Pressable>
       <Pressable accessibilityRole="button" onPress={() => scroll.current?.scrollTo({ y: 0, animated: false })}
@@ -163,13 +168,24 @@ function ReportLayers({ view, onOpen, showList }: ReportProps & { showList: () =
               {blocks.filter(b => b.top < bottom && b.top + b.height > top).map(b => {
                 const { report } = b;
                 const label = reportTitle(report);
+                const attention = reportAttention(report);
+                const count = report.summary.userActions.length + report.summary.uncertainties.length;
                 const inset = Math.max(0, Math.min(offset - b.top - chartPadding, b.height - Math.max(60, minHeight)));
-                const lines = Math.max(1, Math.min(selected === level ? 8 : 3, Math.floor((b.height - inset - 14) / (tiny * 1.45))));
-                return <Pressable key={report.id} accessibilityRole="button" accessibilityLabel={`${title}，${reportRange(report)}，${label}`}
+                const lines = Math.max(1, Math.min(selected === level ? 8 : 3, Math.floor((b.height - inset - 14 - (attention ? micro * 1.6 : 0)) / (tiny * 1.45))));
+                return <Pressable key={report.id} accessibilityRole="button" accessibilityLabel={[title, reportRange(report), attention, label].filter(Boolean).join("，")}
                   onPress={() => onOpen(report.id)} style={({ pressed }) => ({ position: "absolute", top: b.top + 2, left: 2, right: 2,
                     height: Math.max(1, b.height - 4), backgroundColor: `${blockInk}${pressed ? "33" : "14"}`, borderLeftWidth: 3,
                     borderLeftColor: `${blockInk}99`, paddingHorizontal: 4, borderRadius: 6, overflow: "hidden" })}>
-                  <Text numberOfLines={lines} style={text(fonts.tiny, { marginTop: 5 + inset, color: blockInk, weight: "600" })}>{label}</Text>
+                  <View style={{ marginTop: 5 + inset }}>
+                    {!!attention && <View style={{ alignSelf: "flex-start", flexDirection: "row", gap: 2, alignItems: "center",
+                      backgroundColor: colors.v2Sand, borderRadius: 5, paddingHorizontal: 2 }}>
+                      <AlertCircleIcon size={12} color={colors.v2Amber} />
+                      <Text numberOfLines={1} style={text(fonts.micro, { color: colors.v2Amber, fontVariant: ["tabular-nums"], weight: "600" })}>
+                        {selected === level || (!narrow && selected === null) ? `待办 ${count}` : String(count)}
+                      </Text>
+                    </View>}
+                    <Text numberOfLines={lines} style={text(fonts.tiny, { color: blockInk, weight: "600" })}>{label}</Text>
+                  </View>
                   {b.height - inset > 100 && (selected === null || selected === level) &&
                     <Text style={text(fonts.micro, { color: blockInk, marginTop: 4 })}>{`${reportTime(report.start)} – ${reportTime(report.end)}`}</Text>}
                 </Pressable>;
@@ -195,6 +211,7 @@ export function TimelineReportDetail({ view, report, onOpen }: ReportProps & { r
   const groups = [["本时段进展", report.summary.progress], ["需要你处理", report.summary.userActions], ["待确认事项", report.summary.uncertainties]] as const;
   return <View style={{ gap: metrics.space.lg }}>
     <Text style={muted}>{reportPeriod(view.periodsMs?.[report.level], report.level)} · {reportRange(report)}</Text>
+    {!!reportAttention(report) && <Text style={text(fonts.small, { color: colors.v2Amber, weight: "600" })}>{reportAttention(report)}</Text>}
     {report.source === "no-activity" && <Text style={muted}>此时段无活动</Text>}
     {groups.map(([title, lines]) => lines.length > 0 && <View key={title} style={[{ gap: metrics.space.sm },
       title === "需要你处理" && { backgroundColor: colors.v2Sand, padding: metrics.space.md, borderRadius: metrics.radius.card }]}>
@@ -210,6 +227,7 @@ export function TimelineReportDetail({ view, report, onOpen }: ReportProps & { r
           <View style={{ flex: 1, gap: 4 }}>
             <Text style={muted}>{reportRange(child)}</Text>
             <Text numberOfLines={2} style={text(fonts.body, { color: colors.text })}>{reportTitle(child)}</Text>
+            {!!reportAttention(child) && <Text style={text(fonts.small, { color: colors.v2Amber })}>{reportAttention(child)}</Text>}
           </View>
           <ChevronRightIcon />
         </ListRow>;
@@ -219,6 +237,6 @@ export function TimelineReportDetail({ view, report, onOpen }: ReportProps & { r
 }
 
 const styles = StyleSheet.create({
-  action: { minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center", paddingHorizontal: 8 },
+  action: { minWidth: 44, minHeight: 44, flexDirection: "row", gap: 5, alignItems: "center", justifyContent: "center", paddingHorizontal: 8 },
   file: { width: 36, height: 36, alignItems: "center", justifyContent: "center", borderRadius: 12 },
 });

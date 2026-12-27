@@ -308,6 +308,8 @@ test("旧复制迟到成功不能覆盖最近拒绝或其他代码内容", async
   pending.resolve();
   await first;
   assert.equal(button("a", async () => {}).accessibilityLabel, "复制代码");
+  await button("a", async () => false).onPress();
+  assert.equal(button("a", async () => {}).accessibilityLabel, "复制代码");
   await button("a", async () => {}).onPress();
   assert.equal(button("b", async () => {}).accessibilityLabel, "复制代码");
   assert.deepEqual(f.shared, []);

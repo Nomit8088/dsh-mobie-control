@@ -55,26 +55,27 @@ test('settings switches explain build limits and preserve a disabled child when 
   }).outputText;
   const jsx = (_, props) => props;
   const env = { ...flags, require: () => ({ jsx, jsxs: jsx }), exports: {}, useSyncExternalStore: (_, get) => get(),
-    ManagementRow: 'row', ManagementGroup: 'group', CodexSwitch: 'switch' };
+    ManagementRow: 'row', ManagementGroup: 'group' };
   await flags.initPrivateChatSettings({ get: async () => null, set: async () => {} });
   const render = () => compileFunction(body + '\nreturn PrivateChatSettings();', Object.keys(env))(...Object.values(env));
-  const switches = () => render().children.map(row => row.value);
-  assert.deepEqual(switches().map(s => s.accessibilityLabel), ['新版私聊', '回复快捷操作', '派发前配置']);
+  const switches = () => render().children;
+  assert.deepEqual(switches().map(s => s.label), ['新版私聊', '回复快捷操作', '派发前配置']);
   if (!Object.values(flags.privateChatBuild).every(Boolean)) {
     const blocked = Object.values(flags.privateChatBuild).indexOf(false);
-    assert.match(switches()[blocked].accessibilityHint, /安装包/);
-    assert.ok(switches().slice(blocked).every(s => s.disabled && !s.value));
+    assert.match(switches()[blocked].subtitle, /安装包/);
+    assert.ok(switches().slice(blocked).every(s => s.disabled && !s.checked));
     return;
   }
   const change = async (index, value) => {
-    switches()[index].onValueChange(value);
+    assert.equal(switches()[index].checked, !value);
+    switches()[index].onPress();
     assert.ok(switches().every(s => s.disabled));
     await Promise.resolve();
   };
   await change(2, false);
   await change(0, false);
-  assert.ok(switches().slice(1).every(s => s.disabled && !s.value));
+  assert.ok(switches().slice(1).every(s => s.disabled && !s.checked));
   await change(0, true);
-  assert.deepEqual(switches().map(s => s.value), [true, true, false]);
+  assert.deepEqual(switches().map(s => s.checked), [true, true, false]);
   assert.match(render().hint, /重新启动/);
 });

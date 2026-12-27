@@ -1,4 +1,5 @@
-import { ActivityIndicator, Pressable, ScrollView, Text, useWindowDimensions, View } from "react-native";
+import { Pressable, ScrollView, Text, useWindowDimensions, View } from "react-native";
+import { BusyIndicator } from "./Motion.tsx";
 
 import { CloseIcon } from "./icons.tsx";
 import { text } from "./Primitives.tsx";
@@ -43,7 +44,7 @@ export function ComposerSuggestions({ source, onSource, items, loading, message,
     </View>
     <ScrollView keyboardShouldPersistTaps="always" nestedScrollEnabled style={{ flexShrink: 1, maxHeight: Math.min(220, height * 0.28) }}>
       {loading && <View style={{ padding: metrics.space.sm, flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
-        <ActivityIndicator size="small" color={colors.textSecondary} /><Text accessibilityLiveRegion="polite" style={muted}>正在读取候选…</Text>
+        <BusyIndicator size="small" color={colors.textSecondary} /><Text accessibilityLiveRegion="polite" style={muted}>正在读取候选…</Text>
       </View>}
       {message && <Text accessibilityLiveRegion="polite" style={[muted, { padding: metrics.space.sm }]}>{message}</Text>}
       {action && <Pressable accessibilityRole="button" onPress={action.onPress} style={{ justifyContent: "center", minHeight: 44, paddingHorizontal: metrics.space.sm }}>

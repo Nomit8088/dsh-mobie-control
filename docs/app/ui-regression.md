@@ -116,6 +116,21 @@
 
 ## 增量复查
 
+### CET-029 与 CET-030 图标和交互
+
+对照原型 01，在同一条操作路径上核对图形、文字、读屏名称、触发时机和停止条件。至少复查浅色、深色、320dp 大字、普通竖屏与横屏。运行中切换系统与应用的「减少动画」，再分别切后台、返回和关闭页面。静止后仍应能辨认状态并完成操作。
+
+| 路径 | 复查重点 | 自动回归 |
+| --- | --- | --- |
+| 启动与系统通知 | 普通与主题图标、锁屏隐私、后台连接、控制与更新剪影。初始化失败可重试，静态开屏不多等 | [品牌](../../apps/mobile/test/cet029-brand.test.mjs) · [动效与图标](../../apps/mobile/test/cet029-motion.test.mjs) |
+| 工作台 | 无缓存居中等待，有缓存原位阅读。断线可保留草稿，恢复后逐条确认。区分本机排序、电脑顺序、排队、介入和停止 | [队列和恢复](../../apps/mobile/test/cet029-queue.test.mjs) · [输入栏](../../apps/mobile/test/ui.session-controls.test.mjs) |
+| 首页与聊天 | 金星、未读和在线分开。切话题或群后旧听写不写回，复制失败不亮勾，附件可重试 | [Bot 与群聊](../../apps/mobile/test/cet029-bots.test.mjs) · [回复操作](../../apps/mobile/test/reply-action-ui.test.mjs) |
+| 审批与派发 | 风险二次核对、单卡防重复提交、按原请求查证。未知、部分完成和成功有不同反馈 | [任务与审批](../../apps/mobile/test/cet029-tasks.test.mjs) |
+| 设置与授权 | 导航、即时开关和待保存的选择可区分。撤销时核对来源、资源和临时授权，回读成功再提示 | [设置](../../apps/mobile/test/cet029-settings.test.mjs) · [资源授权](../../apps/mobile/test/ui.device-control-navigation.test.mjs) |
+| 预览与接管 | 区分文件类型。验证缩放焦点与黑边。接管、交还或急停等待中锁住输入，核实前不显示成功 | [文件与屏幕](../../apps/mobile/test/cet029-viewers.test.mjs) · [预览实测](../../apps/mobile/tools/preview-smoke.mjs) |
+
+### 既有入口
+
 以下入口在旧版文档或原型中没有完整呈现。它们归入原编号，另按现行实现验证。
 
 | 归属 | 原入口及保留位置 | 生效边界 | 定向复验 |

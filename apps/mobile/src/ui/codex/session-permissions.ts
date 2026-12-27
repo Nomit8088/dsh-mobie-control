@@ -1,6 +1,6 @@
 import type { ControlOption, ImageMediaType } from "@dsh-mobile/protocol";
 
-export type PermissionIconKind = "read-only" | "workspace-write" | "full-access" | "auto-review" | "default";
+export type PermissionIconKind = "read-only" | "workspace-write" | "full-access" | "auto-review" | "default" | "unknown";
 
 const HIGH_RISK_PERMISSION_IDS = new Set([
   "danger-full-access",
@@ -19,12 +19,12 @@ export function isHighRiskPermissionPreset(id: string): boolean {
 export function permissionIconKind(id?: string): PermissionIconKind {
   if (!id) return "default";
   const normalized = id.trim().toLowerCase();
-  if (!normalized) return "default";
+  if (!normalized || normalized === "default") return "default";
   if (isHighRiskPermissionPreset(normalized)) return "full-access";
-  if (/read[-_]?only|sandbox[-_]?read|\bro\b/.test(normalized)) return "read-only";
-  if (/workspace[-_]?write|write[-_]?workspace|sandbox/.test(normalized)) return "workspace-write";
-  if (/auto[-_]?review|review/.test(normalized)) return "auto-review";
-  return "default";
+  if (/^(?:read[-_]?only|sandbox[-_]?read(?:[-_]?only)?|ro)$/.test(normalized)) return "read-only";
+  if (/^(?:workspace[-_]?write|write[-_]?workspace|sandbox[-_]?workspace[-_]?write)$/.test(normalized)) return "workspace-write";
+  if (/^(?:auto[-_]?)?review$/.test(normalized)) return "auto-review";
+  return "unknown";
 }
 
 export function permissionOptionLabel(id: string | undefined, options: readonly ControlOption[]): string {

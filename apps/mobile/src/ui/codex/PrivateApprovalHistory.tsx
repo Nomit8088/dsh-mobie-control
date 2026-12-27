@@ -6,7 +6,7 @@ import type { BotStore } from "../../store/bot-store.ts";
 import { AutoReviewSettings } from "./AutoReviewSettings.tsx";
 import { PrivateApprovalCard, PrivateApprovalDetails, usePendingApprovalIds } from "./PrivateApproval.tsx";
 import { Step } from "./PrivateSteps.tsx";
-import { AlertCircleIcon, CheckIcon, ChevronRightIcon, ClockIcon, LaptopIcon } from "./icons.tsx";
+import { AlertCircleIcon, ChevronRightIcon, ClockIcon, CloseIcon, LaptopIcon, QuestionCircleIcon, SuccessIcon } from "./icons.tsx";
 import { text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
@@ -72,18 +72,20 @@ export const PrivateApprovalHistory = memo(function PrivateApprovalHistory({ sto
   const latest = current ?? running ?? cards.at(-1)!;
   const host = latest.review?.hostId ?? cards.find(c => c.review?.hostId)?.review?.hostId;
   const device = host && host.length > 20 ? `Mac · …${host.slice(-8)}` : host;
-  const tone = issue && !otherIssue ? colors.danger : colors.textSecondary;
+  const tone = issue && !otherIssue ? uncertain ? colors.v2Amber : problem?.decision === "declined" ? colors.textSecondary : colors.danger : colors.textSecondary;
+  const IssueIcon = uncertain ? QuestionCircleIcon : problem?.decision === "declined" ? CloseIcon : AlertCircleIcon;
   const open = sameTurn && group.steps.length ? !!group.expanded : expanded;
   const toggle = () => sameTurn && group.steps.length ? source.toggle(turnId) : expand(!open);
   const inProgress = calls.findLast(c => !c.cards.length && (c.step?.state === "running" || c.step?.state === "preparing"))?.step;
-  return <View style={active ? [styles.card, { backgroundColor: colors.bgElevated, borderColor: current ? colors.v2Action : colors.border }]
+  const singlePending = current && cards.length === 1 && total === 1 && !host && !onOpenComputer && !streaming;
+  return <View style={active ? [styles.card, { backgroundColor: colors.bg, borderColor: colors.border }]
     : { borderColor: colors.hairline, borderTopWidth: 1, borderBottomWidth: 1 }}>
-    {active && <>
+    {active && !singlePending && <>
       <View style={[styles.row, { flexWrap: "wrap" }]}>
         {(host || onOpenComputer) && <LaptopIcon color={colors.v2Action} size={20} />}
         <View style={{ flexGrow: 1, flexShrink: 1 }}>
           <Text numberOfLines={2} style={text(fonts.body, { color: colors.text, weight: "600" })}>
-            {device ?? (onOpenComputer ? "Mac 电脑" : current ? "等待你的确认" : "操作进度")}
+            {device ?? (onOpenComputer ? "Mac 电脑" : waiting.length ? "等待你的确认" : "操作进度")}
           </Text>
           {latest.review?.project && <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.textSecondary })}>
             专属 Chrome · {latest.review.project}
@@ -91,19 +93,20 @@ export const PrivateApprovalHistory = memo(function PrivateApprovalHistory({ sto
         </View>
         {!splitHosts && streaming && <AutoReviewSettings store={store} turnId={turnId} onDetailChange={onDetailChange} />}
       </View>
-      <View style={{ backgroundColor: colors.bgPill, height: 4, borderRadius: 2 }}>
-        <View style={{ backgroundColor: colors.v2Action, width: `${100 * completed / total}%`, height: 4, borderRadius: 2 }} />
+      <View accessible accessibilityRole="progressbar" accessibilityLabel="操作完成进度" accessibilityValue={{ min: 0, max: total, now: completed }}
+        style={{ backgroundColor: colors.bgPill, height: 4, borderRadius: 2 }}>
+        <View style={{ backgroundColor: colors.v2Green, width: `${100 * completed / total}%`, height: 4, borderRadius: 2 }} />
       </View>
     </>}
-    <Pressable accessibilityRole="button" accessibilityLabel={`操作记录，${summary}`} accessibilityState={{ expanded: open }}
+    {!singlePending && <Pressable accessibilityRole="button" accessibilityLabel={`操作记录，${summary}`} accessibilityState={{ expanded: open }}
       style={styles.row} onPress={toggle}>
-      {issue && !otherIssue ? <AlertCircleIcon color={tone} size={16} /> : completed === total && !active ? <CheckIcon size={16} color={colors.v2Green} />
+      {issue && !otherIssue ? <IssueIcon color={tone} size={16} /> : completed === total && !active ? <SuccessIcon size={16} color={colors.v2Green} />
         : <ClockIcon size={16} color={colors.textSecondary} />}
       <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: tone, flex: 1, weight: "500" })}>{summary}</Text>
       {active && <Text style={text(fonts.small, { color: colors.textSecondary })}>操作记录</Text>}
       <View style={{ transform: [{ rotate: open ? "90deg" : "0deg" }] }}><ChevronRightIcon size={13} color={tone} /></View>
-    </Pressable>
-    {open && <View>{calls.flatMap(({ cards, step }) => cards.length
+    </Pressable>}
+    {open && !singlePending && <View>{calls.flatMap(({ cards, step }) => cards.length
       ? cards.map(card => <RecordRow key={card.confirmId} card={card} checking={!!checking?.includes(card.confirmId)} open={() => showDetail(card.confirmId)} />)
       : [<Step key={`step:${step!.toolCallId}`} step={step!} store={store} turnId={turnId} />])}</View>}
     {otherIssue && !open && <Pressable style={styles.row} accessibilityRole="button" onPress={() => showDetail(otherIssue.confirmId)}
@@ -137,5 +140,5 @@ export const PrivateApprovalHistory = memo(function PrivateApprovalHistory({ sto
 
 const styles = StyleSheet.create({
   row: { minHeight: 44, flexDirection: "row", alignItems: "center", gap: metrics.space.sm },
-  card: { borderWidth: 1, borderRadius: metrics.radius.card, padding: metrics.space.md, gap: metrics.space.xs },
+  card: { borderWidth: 1, borderRadius: 18, padding: metrics.space.lg, gap: metrics.space.xs },
 });

@@ -15,7 +15,7 @@ function render(width, height, scheme) {
   const modules = {
     react: { useEffect() {}, useRef: (value) => ({ current: value }) },
     "react-native": {
-      View: "View", Image: "Image", StyleSheet: { create: (value) => value },
+      View: "View", Image: "Image", Text: "Text", StyleSheet: { create: (value) => value },
       useWindowDimensions: () => ({ width, height }),
       Animated: { View: "Animated.View", Value: class { interpolate() { return 1; } } },
     },
@@ -30,6 +30,7 @@ function render(width, height, scheme) {
   return exports.SplashAnimation({ still: true, scheme });
 }
 function images(node) {
+  if (typeof node === "string") return [];
   return node.type === "Image" ? [node] : node.children.flatMap(images);
 }
 
@@ -40,13 +41,15 @@ for (const [width, height] of [[320, 760], [411, 914], [844, 390], [1200, 2670]]
       assert.equal(tree.props.style[1].backgroundColor, scheme === "dark" ? "#000000" : "#FFFFFF");
       const frames = images(tree);
       assert.equal(frames.length, 2);
-      const size = Math.min(Math.min(width, height) * 0.18, 88, Math.max(0, height - 192));
+      const size = Math.min(Math.min(width, height) * 0.28, 109, Math.max(0, height - 216));
       for (const frame of frames) {
         assert.deepEqual(frame.props.style, { position: "absolute", top: 0, left: 0, width: size, height: size });
         assert.equal(frame.props.resizeMode, "stretch");
       }
       assert.equal(tree.children[0].props.size, size);
       assert.equal(tree.children[0].props.scheme, scheme);
+      assert.equal(tree.children[0].props.still, true);
+      assert.equal(tree.children[1].children[0], "Cetus");
     });
   }
 }

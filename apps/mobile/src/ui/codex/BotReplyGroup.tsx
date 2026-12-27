@@ -5,6 +5,7 @@ import { planReply } from "../../chat/bot-reply-plan.ts";
 import type { BotTranscriptRow } from "./bot-transcript.ts";
 import type { PluginClipboard } from "../../contracts/plugin-interactions.ts";
 import { ChatReveal } from "./ChatEffects.tsx";
+import { MoreIcon } from "./icons.tsx";
 import { BubbleAction, MessageTime } from "./ChatRows.tsx";
 import { ParagraphActions } from "./ParagraphActions.tsx";
 import { MarkdownBlock } from "./MarkdownBlock.tsx";
@@ -101,12 +102,12 @@ export function BotReplyGroup({ scope, spaceKey, messageId, content, time, trunc
     {parts.length > 0 && <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center",
       paddingLeft: parts.at(-1)?.layout === "bubble" ? avatarSize + gutter : 0 }}>
       {tail && !streaming && actions}
-      {clipboard && tail && !streaming && <BubbleAction kind="copy" accessibilityLabel="复制本轮完整回答" onPress={() => copy()} />}
-      {onQuote && tail && !streaming && <BubbleAction kind="quote" accessibilityLabel="引用本轮回答" onPress={() => onQuote(content, 0)} />}
+      {clipboard && tail && !streaming && <BubbleAction kind="copy" accessibilityLabel={truncated ? "复制本轮已加载部分" : "复制本轮完整回答"} onPress={() => copy()} />}
+      {onQuote && tail && !streaming && <BubbleAction kind="quote" accessibilityLabel={truncated ? "引用本轮已加载部分" : "引用本轮回答"} onPress={() => onQuote(content, 0)} />}
       {onMore && tail && !streaming && <Pressable accessibilityRole="button" accessibilityLabel="回复更多操作" onPress={onMore}
         style={({ pressed }) => ({ width: 44, height: 44, justifyContent: "center", alignItems: "center", borderRadius: 8,
           backgroundColor: pressed ? colors.bgRow : "transparent" })}>
-        <Text allowFontScaling={false} style={text(20, { color: colors.textSecondary, weight: "600" })}>⋯</Text>
+        <MoreIcon size={20} color={colors.textSecondary} />
       </Pressable>}
       {/* 操作挂在组尾，正文、链接和代码按钮保留独立的读屏焦点。 */}
       <Pressable accessible={!!clipboard} style={{ marginLeft: "auto", justifyContent: "center", minHeight: tail && !streaming ? 44 : 1 }}

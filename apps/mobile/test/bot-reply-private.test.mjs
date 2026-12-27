@@ -83,11 +83,13 @@ test('顶栏仅在有权时显示电脑，待确认、查询、任务、待核�
   assert.equal(title({}).accessibilityLabel, `${props.name}，在线，切换话题`);
   title({}).onPress();
   const busy = { pending: 3, busy: true, tasks: '电脑运行中', uncertain: true, onTasks() {} };
-  assert.equal(draw(busy).filter(n => n.type === 'Pressable').length, 3);
-  assert.match(title(busy).accessibilityLabel, /3 项待确认，查看待确认事项/);
+  assert.equal(draw(busy).filter(n => n.type === 'Pressable').length, 4);
+  assert.match(title(busy).accessibilityLabel, /3 项待确认，切换话题/);
   title(busy).onPress();
-  assert.deepEqual(clicks, ['threads', 'pending']);
-  assert.match(title({ ...busy, pending: 1 }).accessibilityLabel, /定位到待确认事项/);
+  draw(busy).find(n => n.props.accessibilityLabel === '3 项待确认，查看待确认事项').props.onPress();
+  draw({ ...busy, pending: 1 }).find(n => n.props.accessibilityLabel === '1 项待确认，定位到待确认事项').props.onPress();
+  assert.deepEqual(clicks, ['threads', 'threads', 'pending', 'pending']);
+  assert.equal(draw({ ...busy, online: false }).some(n => n.props.onPress === props.onPending), false);
   assert.match(title({ ...busy, pending: 0 }).accessibilityLabel, /回复中/);
   steps.progress({ turnId: 'turn', toolCallId: 'call', seq: 1, phase: 'started', toolName: 'bot_web_search' });
   assert.match(title({ ...busy, pending: 0 }).accessibilityLabel, /正在搜索公开资料/);

@@ -1,25 +1,25 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { FlatList, Share, StyleSheet, Text, View } from "react-native";
+import { FlatList, StyleSheet, Text, View } from "react-native";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { OFFLINE_OUTBOX_LIMITS } from "../store/platform-outbox.ts";
 import type { OfflinePlatformHistory, OfflinePlatformTruncationReason, SessionReader } from "../store/platform-recent.ts";
 import type { PlatformScope } from "../store/platform-scope.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
 import { SessionAvatar } from "../ui/brand/SessionAvatar.tsx";
-import { sessionAvatarRing } from "../ui/brand/session-avatar-status.ts";
 import { messageRunEdges } from "../chat/message-runs.ts";
 import { ChatMessageRow } from "../ui/codex/ChatRows.tsx";
 import { CodexComposer, ComposerIconButton } from "../ui/codex/Composer.tsx";
 import { copyOrShareText } from "../ui/codex/copy-text.ts";
-import { RefreshIcon } from "../ui/codex/icons.tsx";
+import { InfoIcon } from "../ui/codex/icons.tsx";
 import { TopBarBackButton } from "../ui/codex/TopBar.tsx";
-import { IndeterminateBar, PulseView } from "../ui/codex/Motion.tsx";
+import { SessionConnectionDetails, SessionSync } from "./platform-chat/SessionSync.tsx";
 import { OfflineOutboxBar } from "../ui/codex/OfflineOutboxBar.tsx";
 import { ActionButton, Hint, text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
 import { MessageColumn } from "../ui/hooks/MessageColumn.tsx";
+import { useKeyboardOpen, useLayoutFrame } from "../ui/hooks/useLayoutFrame.ts";
 import { screenEdges, useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 
 export type SessionRecoveryStatus = "connecting" | "syncing" | "refreshing" | "offline" | "phoneOffline" | "failed" | "draft";
@@ -67,7 +67,10 @@ export function PlatformCachedChatScreen({
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const insets = useScreenInsets();
-  const { resolvedScheme, reduceMotion } = useTheme();
+  const keyboardOpen = useKeyboardOpen();
+  const frame = useLayoutFrame();
+  const { reduceMotion } = useTheme();
+  const [details, setDetails] = useState(false);
   const showToast = useAppStore((state) => state.showToast);
   const pluginClipboard = useAppStore((state) => state.deps.pluginClipboard);
   const platformOutbox = useAppStore((state) => state.deps.platformOutbox);
@@ -83,15 +86,10 @@ export function PlatformCachedChatScreen({
       pluginClipboard?.retire();
     };
   }, [pluginClipboard]);
-  const copyText = (value: string) => {
-    void copyOrShareText(value, {
-      clipboard: pluginClipboard,
-      share: (message) => Share.share({ message }),
-    }).then((outcome) => {
-      if (!mounted.current) return;
-      if (outcome === "copied") showToast("已复制到剪贴板", "success");
-      else if (outcome === "failed") showToast("复制失败", "error");
-    });
+  const copyText = async (value: string) => {
+    const copied = await copyOrShareText(value, { clipboard: pluginClipboard }) === "copied";
+    if (mounted.current) showToast(copied ? "已复制到剪贴板" : "复制失败，请尝试选取较短的内容", copied ? "success" : "error");
+    return copied;
   };
   const outboxItems = useMemo(
     () => (platformOutbox && scope && sessionId ? platformOutbox.getItems(scope, sessionId) : []),
@@ -107,11 +105,11 @@ export function PlatformCachedChatScreen({
     else setDraftText(text);
   };
   const queueMessage = () => {
-    if (!offlineQueue || !platformOutbox || !scope || !sessionId) return;
+    if (!offlineQueue || !platformOutbox || !scope || !sessionId || !value.trim()) return;
     const result = platformOutbox.enqueue(scope, sessionId, value, registrationEpoch);
     if (result.ok) {
       changeText("");
-      showToast("已加入本机离线待发，联网后需确认发送", "success");
+      showToast("已加入本机待发，仍需确认发送", "info");
     } else if (result.reason === "too-long") {
       showToast(`单条消息最多 ${OFFLINE_OUTBOX_LIMITS.maxTextChars} 字`, "warn");
     } else if (result.reason === "limit-reached") {
@@ -121,11 +119,12 @@ export function PlatformCachedChatScreen({
     }
   };
   const editQueued = (itemId: string, nextText: string) => {
-    if (!platformOutbox || !scope || !sessionId) return;
+    if (!platformOutbox || !scope || !sessionId) return false;
     const result = platformOutbox.update(scope, sessionId, itemId, nextText);
     if (!result.ok) {
       showToast(result.reason === "too-long" ? "内容超出长度限制" : "未能更新离线待发消息", "warn");
     }
+    return result.ok;
   };
   const removeQueued = (itemId: string) => {
     if (!platformOutbox || !scope || !sessionId) return;
@@ -133,10 +132,6 @@ export function PlatformCachedChatScreen({
   };
 
   const connecting = status === "connecting" || status === "syncing";
-  // The cached reader mirrors the live chat page: same title bar, transcript and composer.
-  // Connecting only adds the avatar ring, a sweeping hairline and the header status text.
-  const statusLabel = status === "phoneOffline" ? "等待手机网络恢复" : status === "refreshing" ? "电脑正在恢复平台连接" : status === "draft" ? "已连接 · 正在编辑离线草稿"
-    : status === "syncing" ? "已连接 · 正在同步消息" : connecting ? "正在重新连接…" : status === "offline" ? "电脑离线" : "暂时无法恢复会话";
   const sessionContext = [computer, workspace].filter(Boolean).join(" / ");
   const messages = useMemo(
     () =>
@@ -173,37 +168,23 @@ export function PlatformCachedChatScreen({
           zIndex: 1,
         }}
       >
-        <View pointerEvents="none" style={{ position: "absolute", left: 0, right: 0, bottom: -1 }}>
-          <IndeterminateBar active={connecting} color={sessionAvatarRing("connecting", resolvedScheme)} />
-        </View>
         <TopBarBackButton label="返回会话列表" onPress={onBack} />
-        <SessionAvatar status={connecting ? "connecting" : "disconnected"} />
+        <SessionAvatar status={status === "draft" ? "idle" : connecting ? "connecting" : "disconnected"} />
         <View style={{ flex: 1, minWidth: 0, paddingVertical: metrics.space.xs, justifyContent: "center" }}>
           <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.header, { color: colors.text, weight: "600" })}>
             {title}
           </Text>
-          <View accessibilityLiveRegion="polite" style={{ flexDirection: "row", alignItems: "center", columnGap: metrics.space.xs }}>
-            <Text numberOfLines={1} style={text(fonts.small, { color: colors.textSecondary, flexShrink: 1 })}>{sessionContext}</Text>
-            <PulseView active={connecting} minOpacity={0.4} duration={800}>
-              <Text style={text(fonts.tiny, { color: connecting ? colors.textSecondary : colors.warn })}>{`· ${statusLabel}`}</Text>
-            </PulseView>
-          </View>
+          <Text numberOfLines={1} style={text(fonts.small, { color: colors.textSecondary })}>{sessionContext}</Text>
         </View>
-        {connecting || status === "draft" ? (
-          // Keeps the title width identical to the live page so nothing shifts once the session opens.
-          <ComposerIconButton label="会话详情，连接后可用" disabled onPress={() => {}}>
-            <Text style={text(fonts.large, { color: colors.textSecondary, weight: "600" })}>⋯</Text>
-          </ComposerIconButton>
-        ) : (
-          <ComposerIconButton label="重新连接" onPress={onRetry}>
-            <RefreshIcon size={18} color={colors.textSecondary} />
-          </ComposerIconButton>
-        )}
+        <ComposerIconButton label="查看连接详情" onPress={() => setDetails(true)}>
+          <InfoIcon size={19} color={colors.text} />
+        </ComposerIconButton>
       </View>
       <KeyboardViewport>
         <MessageColumn>
         <View style={{ flex: 1 }}>
-          {history ? (
+          {history && messages?.length ? <>
+            <SessionSync status={status} cached onRetry={onRetry} />
             <FlatList ref={transcript} onScroll={({ nativeEvent }) => {
               const offset = Math.max(0, nativeEvent.contentOffset.y);
               setAway(offset > 112);
@@ -225,48 +206,40 @@ export function PlatformCachedChatScreen({
                 paddingVertical: metrics.space.sm,
                 gap: metrics.space.md,
               }}
-              ListEmptyComponent={<Hint>本机没有可显示的消息</Hint>}
               ListFooterComponent={
-                history.partial ? <Hint style={{ textAlign: "center" }}>这里显示最近缓存的文字消息（最多 60 条，单条约 32KB），连接后可读取完整历史</Hint> : undefined
+                history.partial ? <Hint style={{ textAlign: "center" }}>仅显示部分记录，连接后可查看完整历史</Hint> : undefined
               }
               renderItem={({ item, index }) => <ChatMessageRow item={item} linksEnabled={false} onCopyText={copyText}
                 truncationLabel={item.truncationLabel}
                 runEdges={messageRunEdges(runRoles, index, true)} />}
             />
-          ) : (
-            <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: metrics.space.xxl, gap: metrics.space.md }}>
-              <Text accessibilityLiveRegion="polite" style={text(fonts.body, { color: colors.textSecondary, textAlign: "center" })}>
-                {status === "syncing" ? "正在同步会话消息…" : connecting ? `正在连接到 ${computer}…` : "此会话的历史尚未缓存"}
-              </Text>
-              {!connecting && status !== "draft" && <ActionButton label="重新连接" variant="secondary" onPress={onRetry} />}
-            </View>
-          )}
-          {history && away && <ActionButton label="回到最新" style={{ position: "absolute", right: metrics.space.lg, bottom: metrics.space.sm }}
+          </> : <SessionSync status={status} onDetails={() => setDetails(true)} onRetry={onRetry} />}
+          {!!messages?.length && away && <ActionButton label="回到最新" style={{ position: "absolute", right: metrics.space.lg, bottom: metrics.space.sm }}
             onPress={() => { dragged.current = true; transcript.current?.scrollToOffset({ offset: 0, animated: !reduceMotion }); }} />}
         </View>
-        {canQueue && <OfflineOutboxBar mode="offline" items={outboxItems} onEdit={editQueued} onRemove={removeQueued} />}
+        {platformOutbox && scope && sessionId && <OfflineOutboxBar mode="offline" items={outboxItems} onEdit={editQueued} onRemove={removeQueued}
+          keyboardOpen={keyboardOpen} short={frame.landscape}
+          onMove={(id, target) => platformOutbox.move(scope, sessionId, id, target)} />}
         <CodexComposer
           value={value}
           onChange={changeText}
           onSend={queueMessage}
           inputLabel={offlineQueue ? "离线待发消息输入框" : "平台会话消息"}
-          sendLabel={offlineQueue ? "加入离线待发" : "发送消息"}
-          placeholder={resumeDraft ? "可继续编辑，恢复后发送…" : offlineQueue ? "离线编辑，联网后确认发送…" : `${computer} 离线`}
+          sendKind={offlineQueue ? "draft" : "editing"} sendLabel={offlineQueue ? "加入本机待发" : "恢复后手动发送"}
+          placeholder={resumeDraft ? "可继续编辑…" : offlineQueue ? "可离线编辑…" : "暂不可编辑"}
           disabled={!offlineQueue && !resumeDraft}
           canSend={offlineQueue && value.trim().length > 0}
           sending={false}
           maxLength={resumeDraft && reader.draft ? reader.draft.limit : OFFLINE_OUTBOX_LIMITS.maxTextChars}
           bottomInset={insets.bottom}
-          accessory={resumeDraft ? <Text style={text(fonts.micro, { color: colors.textTertiary, paddingHorizontal: metrics.space.md })}>
-            {reader?.draft?.rich ? "暂时只编辑正文，连接恢复后请核对完整草稿" : "临时保留在手机内存中，恢复后需手动发送"}
-          </Text> : offlineQueue ? (
-            <Text style={text(fonts.micro, { color: colors.textTertiary, paddingHorizontal: metrics.space.md })}>
-              {status === "draft" ? "加入离线待发或清空输入后返回实时会话，消息仍需确认发送" : "仅加密保存在本机，恢复连接后需手动确认发送"}
-            </Text>
-          ) : undefined}
+          accessory={(resumeDraft || offlineQueue) && <Text style={text(fonts.tiny, { color: colors.textSecondary, textAlign: "center", paddingHorizontal: metrics.space.md })}>
+            {status === "draft" ? "加入待发或清空输入后，返回实时会话" : resumeDraft && reader?.draft?.rich ? "仅可编辑正文，恢复后请核对完整草稿" :
+              resumeDraft ? "临时保留在本机，恢复后由你确认发送" : "可先编辑，恢复后由你确认发送"}
+          </Text>}
         />
         </MessageColumn>
       </KeyboardViewport>
+      {details && <SessionConnectionDetails status={status} context={sessionContext} partial={history?.partial} onClose={() => setDetails(false)} />}
       <ToastHost bottomOffset={insets.bottom + 84} />
     </View>
   );

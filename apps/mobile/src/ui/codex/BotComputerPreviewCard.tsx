@@ -13,7 +13,7 @@
  */
 import { Image, Pressable, StyleSheet, Text, View } from "react-native";
 import type { BotComputerDisplay, BotComputerStateMode } from "@dsh-mobile/protocol";
-import { ChevronRightIcon, LaptopIcon, LockIcon } from "./icons.tsx";
+import { ChevronRightIcon, ControlIcon, EmergencyStopIcon, EyeIcon, HandIcon, LockIcon, MonitorIcon, PauseIcon } from "./icons.tsx";
 import { PulseView } from "./Motion.tsx";
 import { text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
@@ -47,7 +47,7 @@ export function BotComputerPreviewCard({
 }: BotComputerPreviewCardProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
-  const resolution = display ? `${display.width}×${display.height}` : "1280×800";
+  const resolution = display ? `${display.width}×${display.height}` : null;
 
   if (mode === "expired_locked") {
     return (
@@ -70,11 +70,11 @@ export function BotComputerPreviewCard({
             </Text>
           </View>
           <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textFaint })}>
-            新一轮对话已开始 · 不可再点击
+            当前无法打开此画面
           </Text>
         </View>
         <View style={styles.lockedFooter}>
-          <LaptopIcon size={12} color={colors.textTertiary} />
+          <MonitorIcon size={14} color={colors.textTertiary} />
           <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textTertiary, flex: 1 })}>
             {summary}
           </Text>
@@ -83,40 +83,27 @@ export function BotComputerPreviewCard({
     );
   }
 
-  const isOperating = mode === "live_operating";
+  const isOperating = mode === "live_operating" && stateMode === "bot_active";
   const isTakeover = stateMode === "human_takeover";
   const isYielding = stateMode === "yielding";
-  const accentColor = isTakeover || isYielding
-    ? colors.warn
-    : isOperating
-      ? colors.online
-      : colors.borderStrong;
-  const badgeBg = isTakeover || isYielding
-    ? colors.bgPill
-    : isOperating
-      ? colors.onlineSoft
-      : colors.bgHeader;
-  const badgeFg = isTakeover || isYielding
-    ? colors.warn
-    : isOperating
-      ? colors.online
-      : colors.textSecondary;
-  const statusLabel = isTakeover
-    ? "人工接管中"
-    : isYielding
-      ? "本机使用中 · 已礼让"
-      : isOperating
-        ? syncingLive
-          ? "正在操作 Mac · 定期同步"
-          : "正在操作 Mac"
-        : "本轮操作已完成";
-  const ctaLabel = isTakeover ? "回到接管" : "查看实时操作";
+  const stopped = stateMode === "estop";
+  const StateIcon = isTakeover ? HandIcon : isYielding ? PauseIcon : stopped ? EmergencyStopIcon : isOperating ? ControlIcon : EyeIcon;
+  const badgeFg = isTakeover ? colors.mentionInk : isYielding ? colors.warn : stopped ? colors.danger : isOperating ? colors.online : colors.textSecondary;
+  const badgeBg = isTakeover ? colors.v2Tint : isYielding ? colors.v2Sand : stopped ? colors.dangerSoft : isOperating ? colors.onlineSoft : colors.bgHeader;
+  const accentColor = isTakeover || isYielding || stopped || isOperating ? badgeFg : colors.borderStrong;
+  const statusLabel = isTakeover ? "你正在控制" : isYielding ? "已礼让本机用户" : stopped ? "已急停" : isOperating
+    ? syncingLive ? "Bot 正在操作 · 定期同步" : "Bot 正在操作"
+    : mode === "live_completed" ? "本轮已结束" : "只读观看";
+  const ctaLabel = isTakeover ? "回到接管" : isOperating ? "查看实时操作" : "查看屏幕";
+  const detail = isTakeover ? "Bot 已暂停键鼠操作" : isYielding ? "本机正在操作" : stopped ? "电脑已确认急停" : summary;
   const hasImage = Boolean(thumbnailUri);
 
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`${statusLabel}，${summary}，点击进入全屏实时电脑屏幕`}
+      accessibilityLabel={`${statusLabel}，${detail}，${ctaLabel}`}
+      accessibilityState={{ disabled: !onPress }}
+      disabled={!onPress}
       onPress={onPress}
       style={({ pressed }) => [
         styles.liveCard,
@@ -139,15 +126,13 @@ export function BotComputerPreviewCard({
         ) : (
           <View style={[styles.placeholderSurface, { backgroundColor: colors.bgRow }]}>
             <View style={[styles.placeholderIconBox, { backgroundColor: colors.bgPill, borderColor: colors.borderStrong }]}>
-              <PulseView active={isOperating} minOpacity={0.45} duration={850}>
-                <LaptopIcon size={20} color={isOperating ? colors.online : colors.textSecondary} />
-              </PulseView>
+              <StateIcon size={22} color={badgeFg} />
             </View>
             <Text numberOfLines={2} style={text(fonts.tiny, { color: colors.text, weight: "600", textAlign: "center" })}>
-              {summary}
+              {detail}
             </Text>
             <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textTertiary, textAlign: "center" })}>
-              {tailnetHint || (isOperating ? "点击进入全屏实时画面与人工接管" : "点击可查看当前 Mac 实时桌面")}
+              {isTakeover || isYielding || stopped ? ctaLabel : tailnetHint || "点按查看电脑屏幕"}
             </Text>
           </View>
         )}
@@ -155,31 +140,31 @@ export function BotComputerPreviewCard({
         {/* Top overlay pills */}
         <View style={styles.overlayTop}>
           <View style={[styles.statusBadge, { backgroundColor: badgeBg, borderColor: accentColor }]}>
-            <PulseView active={isOperating} minOpacity={0.3} duration={750}>
-              <View style={[styles.liveDot, { backgroundColor: isOperating ? colors.online : badgeFg }]} />
+            <PulseView active={isOperating} minOpacity={0.55} duration={850}>
+              <StateIcon size={15} color={badgeFg} />
             </PulseView>
-            <Text numberOfLines={1} style={text(fonts.micro, { color: badgeFg, weight: "600" })}>
+            <Text numberOfLines={1} style={text(fonts.micro, { color: badgeFg, weight: "600", flexShrink: 1 })}>
               {statusLabel}
             </Text>
           </View>
-          <View style={[styles.resBadge, { backgroundColor: colors.bgHeader, borderColor: colors.border }]}>
+          {resolution && <View style={[styles.resBadge, { backgroundColor: colors.bgHeader, borderColor: colors.border }]}>
             <Text style={text(fonts.micro, { color: colors.textSecondary, mono: true })}>
               {resolution}
             </Text>
-          </View>
+          </View>}
         </View>
       </View>
 
       {/* Bottom info & click-through strip */}
       <View style={[styles.liveFooter, { backgroundColor: colors.bgHeader, borderTopColor: colors.border }]}>
         <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.text, weight: "500", flex: 1 })}>
-          {summary}
+          {detail}
         </Text>
         <View style={styles.ctaCluster}>
-          <Text style={text(fonts.tiny, { color: isTakeover ? colors.warn : colors.online, weight: "600" })}>
+          <Text style={text(fonts.tiny, { color: colors.mentionInk, weight: "600" })}>
             {ctaLabel}
           </Text>
-          <ChevronRightIcon size={11} color={isTakeover ? colors.warn : colors.online} />
+          <ChevronRightIcon size={13} color={colors.mentionInk} />
         </View>
       </View>
     </Pressable>
@@ -245,11 +230,6 @@ const styles = StyleSheet.create({
     borderRadius: 999,
     borderWidth: 1,
     flexShrink: 1,
-  },
-  liveDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
   },
   resBadge: {
     paddingHorizontal: 7,

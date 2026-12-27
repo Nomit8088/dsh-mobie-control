@@ -215,7 +215,7 @@ const root = new URL("ui/codex/BotGroupHomeSection.tsx", source).href;
 const mocks = {
   "react/jsx-runtime": "export const Fragment = Symbol('Fragment'); export const jsx = (type, props, key) => ({ type, props, key }); export const jsxs = jsx;",
   "react-native": "export const Pressable = 'Pressable', Text = 'Text', View = 'View'; export const StyleSheet = { create: value => value, hairlineWidth: 1 };",
-  "BotAvatar.tsx": "export const BotAvatar = 'BotAvatar', BotPinBadge = 'BotPinBadge';",
+  "BotAvatar.tsx": "export const BotAvatar = 'BotAvatar', BotPinBadge = 'BotPinBadge', BotUnreadBadge = 'BotUnreadBadge';",
   "Motion.tsx": "export const RotatingChevron = 'RotatingChevron';",
   "Primitives.tsx": "export const Badge = 'Badge', Hint = 'Hint'; export const text = () => ({});",
   "tokens.ts": `export const metrics = { space: { xs: 4, sm: 8, md: 12, lg: 16, xl: 20, xxl: 24 }, radius: { card: 12 } };
@@ -286,8 +286,8 @@ test("the 群聊 section uses a collapsible header without action buttons and lo
   assert.match(textOf(errorsOnly), /群聊目录暂不可用/);
 
   const tile = flatten(render({ type: BotGroupPinnedTile, props: { entry: entries[0], onOpen: props.onOpen, onMenu: props.onMenu } }));
-  assert.equal(tile[0].props.accessibilityLabel, "置顶个人群 周报群");
+  assert.match(tile[0].props.accessibilityLabel, /^置顶个人群 周报群，2 位 Bot/);
   assert.equal(tile[0].props.style({ pressed: false })[0].width, "50%");
-  assert.equal(tile.find(node => node.type === "BotPinBadge").props.size, 74);
+  assert.equal(tile.find(node => node.type === "BotPinBadge").props.name, "周报群");
   assert.equal(tile.filter(node => node.type === "BotAvatar").length, 2);
 });

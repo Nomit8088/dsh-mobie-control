@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ActivityIndicator, AppState, BackHandler, Pressable, StyleSheet, Text, View } from "react-native";
+import { AppState, BackHandler, Pressable, StyleSheet, Text, View, useWindowDimensions } from "react-native";
 import { WebView, type WebViewNavigation } from "react-native-webview";
 
 import {
@@ -12,7 +12,8 @@ import { extractPreviewDisplayPath, isAllowedDevPreviewNavigation } from "../../
 import type { PlatformBusinessStore } from "../../store/platform-business.ts";
 import { screenEdges, useScreenInsets } from "../hooks/useScreenInsets.ts";
 import { useModalOrientation } from "../hooks/useScreenOrientation.ts";
-import { ChevronLeftIcon, ChevronRightIcon, CloseIcon, RefreshIcon } from "./icons.tsx";
+import { ChevronLeftIcon, ChevronRightIcon, CloseIcon, MonitorIcon, PhoneIcon, RefreshIcon } from "./icons.tsx";
+import { BusyIndicator } from "./Motion.tsx";
 import { ActionButton, text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
@@ -64,6 +65,7 @@ export function DevPreviewModal({
   const fonts = useCodexFonts();
   const insets = useScreenInsets();
   const orientation = useModalOrientation(true);
+  const narrow = useWindowDimensions().width - insets.left - insets.right < 460;
   const [support] = useState(() => getNativeDevPreviewSupport());
   const webViewRef = useRef<{ goBack(): void; goForward(): void; reload(): void } | null>(null);
   const closedRef = useRef(false);
@@ -72,6 +74,7 @@ export function DevPreviewModal({
   const [canGoForward, setCanGoForward] = useState(false);
   const [loading, setLoading] = useState(true);
   const [desktopMode, setDesktopMode] = useState(false);
+  const ViewportIcon = desktopMode ? PhoneIcon : MonitorIcon;
   const [capturing, setCapturing] = useState(false);
   const [banner, setBanner] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -190,6 +193,7 @@ export function DevPreviewModal({
         style={{
           minHeight: 54,
           flexDirection: "row",
+          flexWrap: "wrap",
           alignItems: "center",
           paddingHorizontal: metrics.space.xs,
           paddingVertical: metrics.space.xs,
@@ -204,8 +208,8 @@ export function DevPreviewModal({
           accessibilityLabel="关闭预览"
           onPress={handleClose}
           style={({ pressed }) => ({
-            width: 40,
-            height: 40,
+            width: 44,
+            height: 44,
             borderRadius: 20,
             alignItems: "center",
             justifyContent: "center",
@@ -235,11 +239,12 @@ export function DevPreviewModal({
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="后退"
+          accessibilityState={{ disabled: !canGoBack }}
           disabled={!canGoBack}
           onPress={() => webViewRef.current?.goBack()}
           style={({ pressed }) => ({
-            width: 34,
-            height: 36,
+            width: 44,
+            height: 44,
             borderRadius: 8,
             alignItems: "center",
             justifyContent: "center",
@@ -253,11 +258,12 @@ export function DevPreviewModal({
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="前进"
+          accessibilityState={{ disabled: !canGoForward }}
           disabled={!canGoForward}
           onPress={() => webViewRef.current?.goForward()}
           style={({ pressed }) => ({
-            width: 34,
-            height: 36,
+            width: 44,
+            height: 44,
             borderRadius: 8,
             alignItems: "center",
             justifyContent: "center",
@@ -277,8 +283,8 @@ export function DevPreviewModal({
             webViewRef.current?.reload();
           }}
           style={({ pressed }) => ({
-            width: 34,
-            height: 36,
+            width: 44,
+            height: 44,
             borderRadius: 8,
             alignItems: "center",
             justifyContent: "center",
@@ -288,12 +294,17 @@ export function DevPreviewModal({
           <RefreshIcon size={16} color={colors.text} />
         </Pressable>
 
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: metrics.space.xs,
+          ...(narrow && { width: "100%" }) }}>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={desktopMode ? "切换为手机视口" : "切换为桌面视口"}
           onPress={toggleViewport}
           style={({ pressed }) => ({
-            minHeight: 34,
+            minHeight: 44,
+            minWidth: 44,
+            flexDirection: "row",
+            gap: 5,
             paddingHorizontal: metrics.space.sm,
             borderRadius: metrics.radius.chip,
             borderWidth: 1,
@@ -303,9 +314,10 @@ export function DevPreviewModal({
             justifyContent: "center",
           })}
         >
-          <Text style={text(fonts.micro, { color: colors.text, weight: "600" })}>
-            {desktopMode ? "桌面" : "手机"}
-          </Text>
+          <ViewportIcon size={17} color={colors.text} />
+          {narrow && <Text style={text(fonts.micro, { color: colors.text, weight: "600" })}>
+            {desktopMode ? "切换为手机视口" : "切换为桌面视口"}
+          </Text>}
         </Pressable>
 
         {orientation.supported ? (
@@ -314,7 +326,8 @@ export function DevPreviewModal({
             accessibilityLabel={orientation.isLandscape ? "切换为竖屏" : "切换为横屏"}
             onPress={orientation.toggleLandscape}
             style={({ pressed }) => ({
-              minHeight: 34,
+              minHeight: 44,
+              minWidth: 44,
               paddingHorizontal: metrics.space.sm,
               borderRadius: metrics.radius.chip,
               borderWidth: 1,
@@ -329,6 +342,7 @@ export function DevPreviewModal({
             </Text>
           </Pressable>
         ) : null}
+        </View>
       </View>
 
       {banner ? (
@@ -399,8 +413,8 @@ export function DevPreviewModal({
               borderColor: colors.border,
             }}
           >
-            <ActivityIndicator size="small" color={colors.text} />
-            <Text style={text(fonts.micro, { color: colors.textSecondary })}>加载中</Text>
+            <BusyIndicator size="small" color={colors.text} />
+            <Text accessibilityLiveRegion="polite" style={text(fonts.micro, { color: colors.textSecondary })}>加载中</Text>
           </View>
         ) : null}
 

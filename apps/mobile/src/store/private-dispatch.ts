@@ -31,6 +31,38 @@ function sameTarget(a: DispatchTarget, b: DispatchTarget): boolean {
     && (a.mode === "create" || (b.mode === "continue" && a.sessionId === b.sessionId));
 }
 
+/** A receipt, its header and TalkBack must describe the same observation. */
+export function dispatchTaskStatus(task: DispatchWireTask): {
+  tone: "ok" | "accent" | "warn" | "danger" | "muted";
+  running: boolean;
+  liveLabel: string;
+  leaves?: { done: number; total: number };
+} {
+  const { delivery, result, freshness, progress } = task;
+  if (freshness !== "current") return { tone: "warn", running: false,
+    liveLabel: freshness === "offline" ? "已断线 · 状态待核实" : "进度已过期 · 待核实" };
+  if (delivery === "unknown" || result === "unknown") return { tone: "warn", running: false, liveLabel: "结果待核实" };
+  if (delivery === "denied") return { tone: "danger", running: false, liveLabel: "派发被拒绝" };
+  if (result === "failed") return { tone: "danger", running: false, liveLabel: "执行失败" };
+  if (result === "cancelled") return { tone: "muted", running: false, liveLabel: "已取消" };
+  if (result === "turn_end") return { tone: "warn", running: false, liveLabel: "本轮已结束 · 结果待核实" };
+  if (result === "interrupted") return { tone: "warn", running: false, liveLabel: "执行已中断 · 结果待核实" };
+  if (result === "not_sent") return { tone: "muted", running: false, liveLabel: "尚未发送" };
+  const counts = progress?.leaves;
+  const leaves = counts && counts.total > 0 && counts.done >= 0 && counts.done <= counts.total ? counts : undefined;
+  if (result === "paused") return { tone: "warn", running: false, liveLabel: "已暂停", leaves };
+  if (result === "needs_user") return { tone: "warn", running: false, liveLabel: "需要你处理", leaves };
+  if (result === "succeeded") return { tone: "ok", running: false, liveLabel: "电脑任务已完成", leaves };
+  if (delivery === "accepted" && result === "running") {
+    return { tone: "accent", running: true, liveLabel: progress?.stage || "正在电脑端执行", leaves };
+  }
+  const label = {
+    prepared: "等待你确认", creating: "正在创建会话", created: "已创建会话", configuring: "正在配置会话",
+    configured: "会话已配置", sending: "正在提交到电脑", accepted: "电脑已受理，等待执行", queued: "已排队，等待电脑受理",
+  }[delivery];
+  return { tone: delivery === "prepared" ? "warn" : "muted", running: false, liveLabel: label };
+}
+
 export interface DispatchAnchorState {
   readonly messageId?: string;
   readonly draftSnapshot?: string;
@@ -59,6 +91,7 @@ export interface DispatchSheetState {
   readonly sessionOptions?: readonly DispatchTargetOption[];
   readonly busy: boolean;
   readonly confirming: boolean;
+  readonly unverifiedOperationId?: string;
   readonly reselectingTarget: boolean;
   readonly modelsBusy: boolean;
   readonly modelsError?: string;
@@ -283,7 +316,10 @@ export class PrivateDispatchController {
     this.#sheet = { ...this.#sheet, instructionScrollY: Math.max(0, scrollY) };
   }
 
-  setSecondCheckConfirmed(checked: boolean): void {
+  setSecondCheckConfirmed(checked: boolean, shown = this.#sheet.preview): void {
+    const { preview, confirming, busy, needsRefresh, expired, unverifiedOperationId } = this.#sheet;
+    if (!preview || shown !== preview || confirming || busy || needsRefresh || expired || unverifiedOperationId
+      || !preview.ready || !preview.choice || preview.expiresAt <= this.#now()) return;
     this.#patchSheet({ secondCheckConfirmed: checked });
   }
 
@@ -330,18 +366,20 @@ export class PrivateDispatchController {
       | { readonly kind: "recheck"; readonly dispatchId: string; readonly attemptId: string; readonly queueRevision?: number },
     anchor?: DispatchAnchorState,
   ): Promise<void> {
+    if (this.#confirmInFlight) return;
     const scope = this.#captureScope();
     const gen = ++this.#loadGen;
     const preservedExpanded = this.#sheet.instructionExpanded;
     const preservedScrollY = this.#sheet.instructionScrollY;
-    this.#patchSheet({
+    this.#sheet = {
       ...INITIAL_SHEET,
       open: true,
       busy: true,
       instructionExpanded: preservedExpanded,
       instructionScrollY: preservedScrollY,
       anchor,
-    });
+    };
+    this.#emit();
     try {
       const conn = this.#activeConn();
       const topic = this.#topic();
@@ -442,7 +480,7 @@ export class PrivateDispatchController {
     if (!preview) return;
     const isExpired = this.#sheet.expired || preview.expiresAt <= this.#now();
     this.#patchSheet({ open: true, expired: isExpired });
-    if (isExpired || this.#sheet.needsRefresh) {
+    if (!this.#sheet.unverifiedOperationId && (isExpired || this.#sheet.needsRefresh)) {
       await this.refreshPreview();
     }
   }
@@ -450,13 +488,14 @@ export class PrivateDispatchController {
   /** Re-prepare a fresh preview for the current task & target when expired or policy/config changed. */
   async refreshPreview(): Promise<void> {
     const prev = this.#sheet.preview;
-    if (!prev) return;
+    if (!prev || this.#sheet.unverifiedOperationId || this.#confirmInFlight) return;
     const scope = this.#captureScope();
     const gen = ++this.#loadGen;
     this.#minimizedPreviewId = null;
     this.#patchSheet({
       open: true,
       busy: true,
+      secondCheckConfirmed: false,
       error: undefined,
       modelsError: undefined,
       needsRefresh: false,
@@ -573,21 +612,23 @@ export class PrivateDispatchController {
     anchor?: DispatchAnchorState,
     opts?: { readonly autoOpen?: boolean },
   ): Promise<void> {
+    if (this.#confirmInFlight || (this.#sheet.unverifiedOperationId && this.#sheet.preview?.previewId === action.previewId)) return;
     const scope = this.#captureScope();
     const gen = ++this.#loadGen;
     const stayMinimized = Boolean(action.previewId && this.#minimizedPreviewId === action.previewId) || opts?.autoOpen === false;
     const shouldOpen = !stayMinimized;
     if (shouldOpen) this.#minimizedPreviewId = null;
-    this.#patchSheet({
-      ...(this.#sheet.preview?.previewId === action.previewId ? this.#sheet : INITIAL_SHEET),
+    this.#sheet = {
+      ...(action.previewId && this.#sheet.preview?.previewId === action.previewId ? this.#sheet : INITIAL_SHEET),
       open: shouldOpen,
       busy: true,
       originRef: action.originRef,
       originRevision: action.originRevision,
       instructionExpanded: this.#sheet.instructionExpanded,
       instructionScrollY: this.#sheet.instructionScrollY,
-      anchor: anchor ?? this.#sheet.anchor,
-    });
+      anchor: anchor ?? (action.originRef === this.#sheet.originRef ? this.#sheet.anchor : undefined),
+    };
+    this.#emit();
     try {
       const conn = this.#activeConn();
       const topic = this.#topic();
@@ -820,7 +861,8 @@ export class PrivateDispatchController {
     }
     const scope = this.#captureScope();
     const gen = ++this.#loadGen;
-    this.#patchSheet({ busy: mode === "create", fieldBusy: mode === "continue" ? "session" : null, activePicker: mode === "continue" ? "session" : null, error: undefined });
+    this.#patchSheet({ busy: mode === "create", fieldBusy: mode === "continue" ? "session" : null, activePicker: mode === "continue" ? "session" : null,
+      ...(mode === "create" ? { secondCheckConfirmed: false } : {}), error: undefined });
     try {
       const conn = this.#activeConn();
       const topic = this.#topic();
@@ -1033,7 +1075,9 @@ export class PrivateDispatchController {
       if (res.catalog.catalogRevision !== expectedCatalogRev) {
         this.#patchSheet({
           modelsBusy: false,
-          modelsError: "模型目录已更新，请更换目标或重新打开核对面板",
+          needsRefresh: true,
+          secondCheckConfirmed: false,
+          modelsError: "模型目录已更新，请重新核对配置",
         });
         return;
       }
@@ -1061,6 +1105,7 @@ export class PrivateDispatchController {
       const stale = error instanceof BotError && error.code === "private/stale";
       this.#patchSheet({
         modelsBusy: false,
+        ...(stale ? { needsRefresh: true, secondCheckConfirmed: false } : {}),
         modelsError: stale ? "模型目录游标已失效，请重新打开核对面板" : (error instanceof Error ? error.message : "加载更多模型失败"),
       });
     }
@@ -1072,7 +1117,7 @@ export class PrivateDispatchController {
     if (!preview) return;
     const scope = this.#captureScope();
     const gen = ++this.#loadGen;
-    this.#patchSheet({ busy: true, error: undefined, modelsError: undefined, warningCode: undefined, needsEffortScroll: false });
+    this.#patchSheet({ busy: true, error: undefined, modelsError: undefined, warningCode: undefined, needsEffortScroll: false, secondCheckConfirmed: false });
     try {
       const conn = this.#activeConn();
       const topic = this.#topic();
@@ -1132,6 +1177,14 @@ export class PrivateDispatchController {
   ): void {
     const expired = preview.expiresAt <= this.#now();
     const effortInvalid = preview.reasonCode === "effort_invalid";
+    const previous = this.#sheet.preview;
+    // Read-only refreshes and model pagination may keep the same preview. Never carry a check to a new binding.
+    const samePreview = previous?.previewId === preview.previewId && previous.revision === preview.revision
+      && previous.bindingDigest === preview.bindingDigest && previous.confirmId === preview.confirmId
+      && previous.originRef === preview.originRef && previous.source?.sourceRevision === preview.source?.sourceRevision
+      && previous.catalog.catalogRevision === preview.catalog.catalogRevision && previous.instruction === preview.instruction
+      && sameTarget(previous.target, preview.target) && previous.pick?.provider === preview.pick?.provider && previous.pick?.model === preview.pick?.model
+      && JSON.stringify(previous.choice) === JSON.stringify(preview.choice);
     this.#patchSheet({
       busy: false,
       reselectingTarget: false,
@@ -1147,13 +1200,15 @@ export class PrivateDispatchController {
       expired,
       warningCode: preview.reasonCode,
       needsEffortScroll: effortInvalid,
+      secondCheckConfirmed: !expired && samePreview && this.#sheet.secondCheckConfirmed,
       // Keep instructionExpanded and instructionScrollY strictly preserved!
     });
   }
 
   /** Single-flight confirm with mandatory durable journal write before network call. */
-  async confirm(): Promise<DispatchWireTask | null> {
-    if (this.#confirmInFlight) return null;
+  async confirm(shown = this.#sheet.preview): Promise<DispatchWireTask | null> {
+    if (this.#confirmInFlight || this.#sheet.busy || this.#sheet.modelsBusy || this.#sheet.needsRefresh || this.#sheet.expired
+      || this.#sheet.unverifiedOperationId || this.#sheet.reselectingTarget || this.#sheet.preview !== shown) return null;
     const { preview, secondCheckConfirmed } = this.#sheet;
     if (!preview || !preview.ready || !preview.choice || preview.expiresAt <= this.#now()) {
       this.#patchSheet({ expired: !!preview && preview.expiresAt <= this.#now(), error: "当前预览不可确认，请检查目标与思考强度" });
@@ -1167,6 +1222,7 @@ export class PrivateDispatchController {
     const scope = this.#captureScope();
     const gen = ++this.#loadGen;
     this.#patchSheet({ confirming: true, error: undefined });
+    let dispatched: string | undefined;
     try {
       const conn = this.#activeConn();
       const topic = this.#topic();
@@ -1178,6 +1234,7 @@ export class PrivateDispatchController {
       });
       if (!persisted) throw new BotError("internal/error", "无法持久记录确认操作，已阻止发送");
       if (!this.#sameScope(scope) || gen !== this.#loadGen) return null;
+      dispatched = opId;
       const res = await conn.rpc("bot/dispatch/confirm", {
         schemaVersion: 1, ...topic, previewId: preview.previewId, confirmId: preview.confirmId,
         operationId: opId, expectedRevision: preview.revision, bindingDigest: preview.bindingDigest,
@@ -1194,10 +1251,14 @@ export class PrivateDispatchController {
     } catch (error) {
       if (!this.#sameScope(scope) || gen !== this.#loadGen) return null;
       const formatted = this.#formatDispatchError(error, "派发确认失败，请查证原单后再操作");
+      const unknown = dispatched && (!(error instanceof BotError) || error.code === "transport/internal" || error.code === "transport/idle-timeout"
+        || error.code.endsWith("/result-unknown") || error.code === "internal/error" || error.code === "protocol/bad-frame");
       this.#patchSheet({
         confirming: false,
-        error: formatted.message,
-        needsRefresh: formatted.needsRefresh,
+        secondCheckConfirmed: false,
+        unverifiedOperationId: unknown ? dispatched : undefined,
+        error: unknown ? "未收到派发回执，请核实原请求，避免重复派发。" : formatted.message,
+        needsRefresh: !unknown && formatted.needsRefresh,
         ...(formatted.expired ? { expired: true } : {}),
       });
       return null;
@@ -1208,6 +1269,7 @@ export class PrivateDispatchController {
 
   /** Explicit cancel: cancels un-claimed preview on server and removes the inline pending card. */
   async dismiss(): Promise<void> {
+    if (this.#sheet.unverifiedOperationId || this.#confirmInFlight) return;
     const scope = this.#captureScope();
     const { preview, originRef, originRevision, anchor } = this.#sheet;
     ++this.#loadGen;
@@ -1391,7 +1453,7 @@ export class PrivateDispatchController {
     }
   }
 
-  async reconcilePending(): Promise<void> {
+  async reconcilePending(operationId?: string): Promise<void> {
     const scope = this.#captureScope();
     const owner = this.#opts.getOwnerKeys();
     const topic = this.#opts.getTopic();
@@ -1400,7 +1462,7 @@ export class PrivateDispatchController {
     const entries = await this.#opts.requests.listDispatch(owner.scope);
     if (!this.#sameScope(scope)) return;
     for (const entry of entries) {
-      if (entry.namespace !== "confirm" || entry.threadId !== topic.threadId
+      if ((operationId && entry.operationId !== operationId) || entry.namespace !== "confirm" || entry.threadId !== topic.threadId
         || entry.spaceId !== topic.spaceId || entry.contextId !== topic.contextId) continue;
       try {
         const res = await conn.rpc("bot/private/lookup", {
@@ -1414,6 +1476,12 @@ export class PrivateDispatchController {
           const task = await this.inspectTask(res.ref.dispatchId, res.ref.attemptId);
           // Only retire the local recovery record once inspect succeeded for the exact task in the same scope!
           if (task && this.#sameScope(scope) && task.dispatchId === res.ref.dispatchId && task.attemptId === res.ref.attemptId) {
+            if (this.#sheet.unverifiedOperationId === entry.operationId) {
+              const anchor = this.#sheet.anchor;
+              this.#sheet = { ...INITIAL_SHEET };
+              this.#emit();
+              anchor?.onRestore?.();
+            }
             await this.#opts.requests.retireDispatch(r => r.operationId === entry.operationId && r.scope === owner.scope);
           }
         }
@@ -1421,13 +1489,14 @@ export class PrivateDispatchController {
     }
     // T13: If a preview exists (open OR minimized to inline card) across disconnect/reconnect,
     // re-fetch its live server state without auto-confirming or losing the user's expanded instruction.
-    if (this.#sheet.preview) {
-      const trackedPreviewId = this.#sheet.preview.previewId;
+    if (!operationId && this.#sheet.preview && !this.#sheet.busy && !this.#confirmInFlight && !this.#sheet.unverifiedOperationId) {
+      const tracked = this.#sheet.preview;
+      const gen = this.#loadGen;
       try {
         const refreshed = await conn.rpc("bot/dispatch/preview", {
-          schemaVersion: 1, ...topic, previewId: trackedPreviewId,
+          schemaVersion: 1, ...topic, previewId: tracked.previewId,
         }) as { preview: DispatchPreview; expired?: true };
-        if (this.#sameScope(scope) && this.#sheet.preview?.previewId === trackedPreviewId) {
+        if (this.#sameScope(scope) && this.#loadGen === gen && this.#sheet.preview === tracked && refreshed.preview.revision >= tracked.revision) {
           this.#applyPreview(refreshed.preview, this.#sheet.originRef, this.#sheet.originRevision);
           if (refreshed.expired) this.#patchSheet({ expired: true, needsRefresh: true });
         }

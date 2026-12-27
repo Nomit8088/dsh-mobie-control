@@ -1,13 +1,17 @@
 import { useState } from "react";
-import { ActivityIndicator, Keyboard, Pressable, ScrollView, Text, View } from "react-native";
+import { Keyboard, Pressable, ScrollView, Text, View } from "react-native";
+import { BusyIndicator } from "./Motion.tsx";
 import type { ControlOption } from "@dsh-mobile/protocol";
 
 import {
   PermissionAutoReviewIcon,
+  PermissionDefaultIcon,
   PermissionFullAccessIcon,
   PermissionReadOnlyIcon,
   PermissionWorkspaceWriteIcon,
+  QuestionCircleIcon,
   SparkIcon,
+  SuccessIcon,
 } from "./icons.tsx";
 import { ActionButton, Badge, Card, text } from "./Primitives.tsx";
 import { CodexSheet } from "./Sheet.tsx";
@@ -32,8 +36,11 @@ export function PermissionPresetIcon({ id, size = 18, color }: {
     case "auto-review":
       return <PermissionAutoReviewIcon {...props} />;
     case "read-only":
-    case "default":
       return <PermissionReadOnlyIcon {...props} />;
+    case "default":
+      return <PermissionDefaultIcon {...props} />;
+    case "unknown":
+      return <QuestionCircleIcon {...props} />;
   }
 }
 
@@ -149,7 +156,7 @@ function PermissionPickerSheet({
             ) : null}
             {loading ? (
               <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
-                <ActivityIndicator size="small" color={colors.textSecondary} />
+                <BusyIndicator size="small" color={colors.textSecondary} />
                 <Text accessibilityLiveRegion="polite" style={muted}>正在读取权限预设…</Text>
               </View>
             ) : null}
@@ -189,11 +196,11 @@ function PermissionPickerSheet({
                         opacity: !canEdit ? 0.55 : 1,
                       })}
                     >
-                      <PermissionPresetIcon
-                        id={option.id}
-                        size={18}
-                        color={highRisk ? colors.danger : selected ? colors.text : colors.textSecondary}
-                      />
+                      <View style={{ width: 34, height: 34, alignItems: "center", justifyContent: "center", borderRadius: 10,
+                        backgroundColor: highRisk ? colors.dangerSoft : selected ? colors.replyActionTint : colors.v2Soft }}>
+                        <PermissionPresetIcon id={option.id} size={20}
+                          color={highRisk ? colors.danger : selected ? colors.replyActionInk : colors.textSecondary} />
+                      </View>
                       <View style={{ flex: 1, minWidth: 0, gap: metrics.space.xs }}>
                         <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.xs, flexWrap: "wrap" }}>
                           <Text style={text(fonts.body, { color: highRisk ? colors.danger : colors.text, weight: selected ? "600" : "500" })}>
@@ -203,7 +210,7 @@ function PermissionPickerSheet({
                         </View>
                         {option.description ? <Text style={muted}>{option.description}</Text> : null}
                       </View>
-                      {selected ? <Text style={text(fonts.small, { color: colors.textSecondary })}>当前</Text> : null}
+                      {selected ? <SuccessIcon size={19} color={colors.replyActionInk} /> : null}
                     </Pressable>
                   );
                 })}
@@ -286,7 +293,7 @@ function PresetPickerSheet({
         ) : null}
         {loading ? (
           <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
-            <ActivityIndicator size="small" color={colors.textSecondary} />
+            <BusyIndicator size="small" color={colors.textSecondary} />
             <Text accessibilityLiveRegion="polite" style={muted}>正在读取 Agent 预设…</Text>
           </View>
         ) : null}

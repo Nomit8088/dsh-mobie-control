@@ -86,7 +86,7 @@ internal class CetusNotifications private constructor(private val context: Conte
       "blocked"
     } else {
       val notification = NotificationCompat.Builder(context, CHANNEL_TASKS)
-        .setSmallIcon(android.R.drawable.ic_dialog_info)
+        .setSmallIcon(R.drawable.ic_cetus_notification)
         .setContentTitle("Cetus 测试通知")
         .setContentText("这是一条本机测试通知。")
         .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
@@ -155,13 +155,13 @@ internal class CetusNotifications private constructor(private val context: Conte
     val rawBody = if (conceal) null else text(raw, "body", 2048, true)
     val (title, body) = NotificationActionPolicy.resolveDisplayContent(conceal, rawTitle, rawBody)
     val builder = NotificationCompat.Builder(context, channel)
-      .setSmallIcon(android.R.drawable.ic_dialog_info)
+      .setSmallIcon(R.drawable.ic_cetus_notification)
       .setContentTitle(title).setContentText(body)
       .setStyle(NotificationCompat.BigTextStyle().bigText(body))
       .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
       .setPublicVersion(
         NotificationCompat.Builder(context, channel)
-          .setSmallIcon(android.R.drawable.ic_dialog_info)
+          .setSmallIcon(R.drawable.ic_cetus_notification)
           .setContentTitle(NotificationActionPolicy.LOCKSCREEN_PUBLIC_TITLE)
           .setContentText(NotificationActionPolicy.LOCKSCREEN_PUBLIC_BODY)
           .build(),
@@ -250,13 +250,13 @@ internal class CetusNotifications private constructor(private val context: Conte
     val (title, body) = NotificationActionPolicy.resolveDisplayContent(conceal, rawTitle, rawBody)
     val staged = LinkedHashMap<String, JSONObject>()
     val builder = NotificationCompat.Builder(context, channel)
-      .setSmallIcon(android.R.drawable.ic_dialog_info)
+      .setSmallIcon(R.drawable.ic_cetus_notification)
       .setContentTitle(title).setContentText(body)
       .setStyle(NotificationCompat.BigTextStyle().bigText(body))
       .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
       .setPublicVersion(
         NotificationCompat.Builder(context, channel)
-          .setSmallIcon(android.R.drawable.ic_dialog_info)
+          .setSmallIcon(R.drawable.ic_cetus_notification)
           .setContentTitle(NotificationActionPolicy.LOCKSCREEN_PUBLIC_TITLE)
           .setContentText(NotificationActionPolicy.LOCKSCREEN_PUBLIC_BODY)
           .build(),
@@ -483,7 +483,8 @@ internal class CetusNotifications private constructor(private val context: Conte
       invalidateRecords("control:$taskId")
       val stop = pending(payload, "stop", System.currentTimeMillis() + 86_400_000L, false)
       persist()
-      val notification = NotificationCompat.Builder(context, CHANNEL_CONTROL).setSmallIcon(android.R.drawable.ic_menu_view)
+      val notification = NotificationCompat.Builder(context, CHANNEL_CONTROL)
+        .setSmallIcon(if (mode == "act") R.drawable.ic_cetus_act else R.drawable.ic_cetus_view)
         .setContentTitle(if (mode == "act") "Cetus 正在操作手机" else "Cetus 正在查看屏幕")
         .setContentText("点击“立即停止”可撤销当前任务的手机访问")
         .setOngoing(true).setOnlyAlertOnce(true).setVisibility(NotificationCompat.VISIBILITY_PRIVATE)

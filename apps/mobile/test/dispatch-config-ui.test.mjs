@@ -15,7 +15,7 @@ import {
   base64Encode,
 } from "@dsh-mobile/protocol";
 import { DISPATCH_CONFIG } from "../src/chat/private-chat-variant.ts";
-import { PrivateDispatchController } from "../src/store/private-dispatch.ts";
+import { dispatchTaskStatus, PrivateDispatchController } from "../src/store/private-dispatch.ts";
 import { PrivateRequests } from "../src/store/private-requests.ts";
 import { readDeliverableFile } from "../src/store/platform-business/files.ts";
 
@@ -66,6 +66,9 @@ function loadComponent(relPath, extraModules = {}) {
     react: React,
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: React.Fragment },
     "react-native": rn,
+    "../../store/private-dispatch.ts": { dispatchTaskStatus },
+    "../../theme/ThemeProvider.tsx": { useTheme: () => ({ reduceMotion: true }) },
+    "./Motion.tsx": { BusyIndicator: "BusyIndicator" },
     "./tokens.ts": {
       useCodexColors: () => ({
         text: "#111", textSecondary: "#666", border: "#ddd", borderStrong: "#ccc", accent: "#06c", danger: "#c00", warn: "#c60",
@@ -75,6 +78,8 @@ function loadComponent(relPath, extraModules = {}) {
       useCodexFonts: () => ({ body: 15, small: 13, tiny: 11 }),
     },
     "./icons.tsx": {
+      ArrowUpIcon: "ArrowUpIcon", ReceiptIcon: "ReceiptIcon", SuccessIcon: "SuccessIcon", PauseIcon: "PauseIcon",
+      QuestionCircleIcon: "QuestionCircleIcon", ShieldIcon: "ShieldIcon",
       AlertCircleIcon: props => React.createElement("Icon", { name: "alert", ...props }),
       CheckIcon: props => React.createElement("Icon", { name: "check", ...props }),
       ChevronDownIcon: props => React.createElement("Icon", { name: "chevron-down", ...props }),

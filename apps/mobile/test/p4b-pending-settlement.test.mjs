@@ -1223,10 +1223,13 @@ const uiStubs = {
     + " Keyboard = { dismiss() {} }, Pressable = 'Pressable', ScrollView = 'ScrollView', StyleSheet = { create: s => s }, Text = 'Text', View = 'View';",
   "../hooks/useScreenInsets.ts": "export const useScreenInsets = () => ({ top: 0, bottom: 0, left: 0, right: 0 });",
   "./icons.tsx": "export const AlertCircleIcon = 'AlertCircleIcon', ChevronRightIcon = 'ChevronRightIcon', LaptopIcon = 'LaptopIcon', RefreshIcon = 'RefreshIcon';",
+  "./Motion.tsx": "export const BusyIndicator = 'BusyIndicator';",
   "./Primitives.tsx": "export const ActionButton = 'ActionButton', Card = 'Card', Hint = 'Hint', Pill = 'Pill', text = (size, opts) => ({ fontSize: size, ...opts });",
   "./tokens.ts": "export const { metrics, colors } = globalThis.__p4bUiPalette; export const useCodexColors = () => colors, useCodexFonts = () => metrics.font;",
   "./TopBar.tsx": "export const TopBar = 'TopBar', TopBarBackButton = 'TopBarBackButton', TopBarTitle = 'TopBarTitle';",
   "../../ui/codex/ApprovalRequestCard.tsx": "export const ApprovalRequestCard = 'ApprovalRequestCard';",
+  "../../ui/codex/icons.tsx": "export const AlertCircleIcon='AlertCircleIcon', ClockIcon='ClockIcon', SuccessIcon='SuccessIcon';",
+  "../../ui/codex/Motion.tsx": "export const BusyIndicator='BusyIndicator';",
   "../../ui/codex/QuestionRequestCard.tsx": "export const QuestionRequestCard = 'QuestionRequestCard';",
   "../../ui/codex/Primitives.tsx": "export const text = (size, opts) => ({ fontSize: size, ...opts });",
   "../../ui/codex/tokens.ts": "export const { metrics, colors } = globalThis.__p4bUiPalette; export const useCodexColors = () => colors, useCodexFonts = () => metrics.font;",
@@ -1256,7 +1259,7 @@ const uiHooks = registerHooks({
   },
 });
 const { BotTaskCenterOverlay } = await import(modalUrl);
-const { SessionPendingCard, pendingRespondToast } = await import(pendingCardUrl);
+const { SessionPendingCard, pendingRespondToast, pendingTone } = await import(pendingCardUrl);
 uiHooks.deregister();
 
 const kids = (node) => [node?.props?.children].flat(Infinity).filter((c) => c && typeof c === "object");
@@ -1270,6 +1273,9 @@ const allRenderedText = (node) => allNodes(node)
   .join("\n");
 
 test("SessionPendingCard returns honest toasts based on settleState and disables card while in-flight", async () => {
+  for (const status of ["submitted", "submitting", "queued", "external"]) assert.equal(pendingTone(status), "info");
+  for (const status of [undefined, "expired", "closed-unconfirmed", "failed", "revoked", "conflict"]) assert.equal(pendingTone(status), "warn");
+  assert.equal(pendingTone("settled"), "success");
   assert.equal(pendingRespondToast("approval", { submitted: true, settleState: "settled" }), "审批已由电脑端确认");
   assert.equal(pendingRespondToast("question", { submitted: true, settleState: "settled" }), "答复已由电脑端确认");
   assert.equal(pendingRespondToast("question", { submitted: true, settleState: "queued" }), "答复已进入电脑端后续队列，等待结算");
@@ -1332,6 +1338,10 @@ test("SessionPendingCard returns honest toasts based on settleState and disables
   assert.ok(approvalCardNode);
   assert.equal(approvalCardNode.props.answerable, false);
   assert.equal(approvalCardNode.props.busy, true);
+  assert.equal(approvalCardNode.props.statusLabel, "待确认");
+  assert.equal(card.type, cardInFlight.type, "a receipt must not unmount the card and reset the user's local answer");
+  assert.ok(allNodes(cardInFlight).some(n => n.type === "ClockIcon"));
+  assert.ok(!allNodes(cardInFlight).some(n => n.type === "SuccessIcon"));
   assert.match(allRenderedText(cardInFlight), /已提交，等待电脑端结算确认/);
 });
 
