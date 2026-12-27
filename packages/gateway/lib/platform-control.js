@@ -9,6 +9,11 @@ import { assembleHostPolicySnapshot, evaluateLeaseSubject } from "./platform-con
 import { PlatformBotDsh } from "./platform-bot-dsh.js";
 export { CONTROL_SCHEMA } from "./platform-control-schema.js";
 export { ControlSyncPendingError, controlAckResultDigest, phoneAliasMaxLength, hostAliasMaxLength, };
+/** Revoked identities still matter when an administrator reviews a replacement. */
+export function changedPhoneKeys(phone, peers) {
+    return peers.filter(peer => peer.accountId === phone.accountId && peer.deviceId === phone.deviceId
+        && peer.registrationId !== phone.registrationId && peer.deviceKeyFingerprint !== phone.deviceKeyFingerprint);
+}
 /** Phase B control authority. Route handlers must verify current login and PoP within the outer transaction. */
 export class PlatformControl {
     botDsh;
@@ -424,7 +429,7 @@ export class PlatformControl {
         return this.readPhone(row).approval === approval;
     }
     /** Submit host or registration changes. Account mutations are handled by PlatformAuth. */
-    submit(actorAccountId, input) {
+    submit(actorAccountId, input, webReview) {
         return this.store.transaction(now => {
             this.admin(actorAccountId);
             const requested = this.newOperation(actorAccountId, input, now);
@@ -435,7 +440,7 @@ export class PlatformControl {
                 return existing;
             }
             if ('registrationId' in requested.payload && !('hostId' in requested.payload)) {
-                return this.submitPhone(requested, now);
+                return this.submitPhone(requested, now, webReview);
             }
             if ('hostId' in requested.payload)
                 return this.submitHost(requested, now);
@@ -521,7 +526,13 @@ export class PlatformControl {
     consoleMode(accountId, hostId) {
         this.admin(accountId);
         const host = this.host(hostId);
-        return { domainId: this.domains.reported(hostId)?.domain_id ?? null, claimed: !!this.domains.claim(hostId),
+        const claim = this.domains.claim(hostId);
+        // Standalone policy renewals and logout deliveries do not have a pollable control operation.
+        const pending = this.get(`SELECT o.operation_id AS id FROM platform_control_outbox p
+      JOIN platform_control_operations o ON o.operation_id=coalesce(p.parent_operation_id,p.operation_id)
+      WHERE p.host_id=? AND (p.ack IS NULL OR json_extract(p.ack,'$.status')='unknown') ORDER BY p.cursor LIMIT 1`, hostId);
+        return { domainId: this.domains.reported(hostId)?.domain_id ?? null, claimed: !!claim,
+            claimOperationId: claim?.operation_id ?? null, pendingOperationId: pending?.id ?? null,
             coordinated: isVerifiedControlFixture(this.fixture, hostId, host.publicKey) };
     }
     readEndpoint(hostId, domainId) {
@@ -603,7 +614,7 @@ export class PlatformControl {
     localResult(operation) {
         return { ...operation, status: 'applied', resultRevision: operation.desiredRevision };
     }
-    submitPhone(operation, now) {
+    submitPhone(operation, now, webReview) {
         requirePlatform(operation.type === 'registration.approval.set' || operation.type === 'registration.status.set');
         const row = this.phoneRow(operation.payload.registrationId);
         requirePlatform(row, 'resource/not-found');
@@ -616,6 +627,13 @@ export class PlatformControl {
                 this.requireSettled(host);
         requirePlatform(phone.status !== 'revoked' || restrictive, 'permission/denied');
         if (operation.type === 'registration.approval.set') {
+            if (webReview && operation.payload.approved) {
+                const peers = this.all(`SELECT entity,revision FROM platform_control_phones
+          WHERE account_id=? AND device_id=? AND registration_id<>?`, phone.accountId, phone.deviceId, phone.registrationId);
+                if (changedPhoneKeys(phone, peers.map(peer => this.readPhone(peer))).length) {
+                    requirePlatform(webReview.verifiedFingerprint === phone.deviceKeyFingerprint, 'request/invalid');
+                }
+            }
             phone.approval = operation.payload.approved ? 'approved' : 'rejected';
             phone.reviewedAt = now;
             phone.reviewedBy = operation.requestedBy;

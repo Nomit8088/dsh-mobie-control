@@ -1,10 +1,10 @@
 import { BOT_MIN_APP_VERSION } from '@dsh-mobile/protocol';
 import { platformId } from "./platform-common.js";
 import { consoleBotGroupDissolvePath } from "./platform-bot-groups.js";
-import { code, consoleTable, CONSOLE_ROUTES as routes, escape, form, hidden, icon, notice, page, time } from "./platform-console.js";
+import { code, consoleTable, CONSOLE_ROUTES as routes, escape, form, hidden, notice, page, rows, time } from "./platform-console.js";
 import { unifiedDevicePill, userPath } from "./platform-console-control.js";
 import { BOT_REVIEW_SCRIPT, botReviewDrawer } from "./platform-console-bot-review.js";
-import { personalBotAdminPath } from "./platform-console-personal-bots.js";
+import { nodePolicyStatus, personalBotAction, personalBotReceipt, policyPermissions } from "./platform-console-personal-bots.js";
 import { relationshipControlPath, relationshipsPath } from "./platform-console-relationships.js";
 const contactLabels = {
     online: '在线',
@@ -21,6 +21,9 @@ const botStateLabels = {
 };
 function statusPill(kind, text) {
     return `<span class="pill${kind ? ` ${kind}` : ''}">${escape(text)}</span>`;
+}
+function nodeAccessPill({ approval, status }) {
+    return approval === 'approved' && status === 'enabled' ? statusPill('active', '已启用') : unifiedDevicePill(approval, status);
 }
 function formatCompact(n) {
     if (n >= 1_000_000_000)
@@ -67,8 +70,10 @@ function renderNodeCapabilities(cap) {
         tags.push('DSH 工作台调度');
     if (cap.multiUserGroups)
         tags.push('跨账号 Bot 群聊');
+    if (cap.spaces)
+        tags.push('空间');
     if (!tags.length)
-        return '<span class="muted">仅基础对话</span>';
+        return '<span class="muted">未上报以上扩展能力</span>';
     return checklist('能力', tags);
 }
 function renderModelPoolCell(models) {
@@ -80,6 +85,48 @@ function renderModelPoolCell(models) {
     });
     return `<details><summary>${models.length} 个模型</summary>${groups.join('')}</details>`;
 }
+function nodeLink(id, label) {
+    const key = `node-${escape(id)}`;
+    return `<a href="#${key}" data-dialog-open="${key}" aria-haspopup="dialog">${escape(label)}</a>`;
+}
+function nodeManagement(context, node, topology, bots) {
+    const { nodeId, displayName, desiredRevision, approval, status } = node;
+    const target = `${displayName} · ${nodeId} · r${desiredRevision}`;
+    const scope = `${node.assignedAccountCount} 个已启用策略的账号，${node.personalBotCount} 个占用名额的 Bot，${node.groupCount} 个活跃协作群。`;
+    const impact = `变更节点代次会重置本地审核名单与模型，重新核查 ${node.dispatchGrantCount} 项逐机授权。已撤销的授权不会自动恢复。`;
+    const change = (label, value) => {
+        const review = value === 'yes' || value === 'no';
+        const revoke = value === 'revoked';
+        const restrict = value === 'no' || value === 'disabled' || revoke;
+        const effect = restrict ? '阻止新请求，定时任务将受影响。' : '操作记录后仍需核对节点联系和策略回执。';
+        return form(relationshipControlPath, context.csrf, hidden('workspaceAccount', context.principal.account.accountId) + hidden('returnTo', `${routes.bots}#node-${nodeId}`)
+            + hidden('type', review ? 'bot.node.approval.set' : 'bot.node.status.set') + hidden('nodeId', nodeId)
+            + hidden(review ? 'approval' : 'status', value) + hidden('expectedRevision', desiredRevision) + hidden('operationId', platformId('op_'))
+            + (revoke ? `<label>输入完整节点 ID<input name="confirmNodeId" required pattern="${escape(nodeId)}" autocomplete="off" spellcheck="false"></label>` : ''), label, { buttonClass: revoke ? 'button-danger-solid' : restrict ? 'button-danger' : 'button-primary',
+            confirm: `${label}？\n${target}\n${scope}\n${effect}${impact}${revoke ? '协作群会解散，此身份永久失效，无法恢复。' : ''}` });
+    };
+    return `<details id="node-${escape(nodeId)}" data-drawer="节点 · ${escape(displayName)}"><summary>${approval === 'pending' && status !== 'revoked' ? '审核节点' : '管理'}</summary>
+    ${rows([
+        ['节点 ID', code(nodeId)], ['登记名称', escape(node.reportedName ?? displayName)],
+        ['访问与联系', `${nodeAccessPill(node)} ${contactLabels[node.contact]} · ${time(node.lastContactAt, '尚无联系', true)}`],
+        ['传输方式', escape(node.transport)],
+        ['运行时', escape(node.runtimeVersion)], ['节点策略', `${nodePolicyStatus(node)}${node.policyExpiresAt ? ` · 有效期至 ${time(node.policyExpiresAt, '', true)}` : ''}`],
+        ['节点代次', String(node.nodeEpoch)], ['节点公钥指纹', node.keyFingerprint ? code(node.keyFingerprint) : '尚未上报'],
+        ['托管规模', scope], ['目录上报', `${time(node.reportedAt ?? null, '尚未上报', true)} · r${node.reportRevision ?? 0}`],
+    ])}
+    <div class="actions">${renderNodeCapabilities(node.capabilities)}${renderModelPoolCell(node.models)}</div>
+    <p class="muted">节点扩展能力与账号许可分别核对。专用审核模型不进入聊天模型池。</p>
+    <div class="actions"><button type="button" hidden data-review-from="${escape(nodeId)}" data-name="${escape(displayName)}" aria-haspopup="dialog">本地审核</button>
+      <a href="${bots}">查看 Bot</a><a href="${topology}">拓扑关系</a><a href="${routes.audit}/${escape(nodeId)}">查看审计</a></div>
+    <details class="fold"><summary>可选 Tailnet 路径</summary><p>由运维按节点 ID、节点公钥指纹和入口 TLS 指纹配置。已入网的手机可请求候选路径。连接前的网络故障可回退公网一次，信任不符时停止，不重放写入。</p></details>
+    ${status === 'revoked' ? '<p>节点已永久吊销，此身份无法恢复。</p>' : `<h3>接入与状态</h3><p>${impact}</p>
+      <div class="actions">${approval !== 'approved' ? change('批准接入', 'yes') : ''}
+      ${approval !== 'rejected' ? change(approval === 'pending' ? '拒绝接入' : '撤回批准', 'no') : ''}
+      ${approval === 'approved' ? status === 'enabled' ? change('暂停节点', 'disabled') : change('重新启用', 'enabled') : ''}</div>
+      <details class="danger-fold"><summary>永久吊销节点</summary><p>将解散本节点 ${node.groupCount} 个活跃协作群，节点身份无法恢复。请核对 ${code(nodeId)}。</p>
+        ${change('确认永久吊销', 'revoked')}</details>`}
+  </details>`;
+}
 export function consoleBots(context, botNodes, accountSummaries, listing, options = {}) {
     const { csrf, principal } = context;
     const actorId = principal.account.accountId;
@@ -88,62 +135,42 @@ export function consoleBots(context, botNodes, accountSummaries, listing, option
     const identifier = (id) => `<details class="identifier"><summary>ID · ${escape(id.slice(-8))}</summary>${code(id)}</details>`;
     const policies = new Map(accountSummaries.map(s => [s.account.accountId, s.view.policy]));
     const accountById = new Map(accountSummaries.map(s => [s.account.accountId, s.account]));
-    const nodeNameById = new Map(botNodes.map(n => [n.nodeId, n.displayName]));
+    const nodeById = new Map(botNodes.map(n => [n.nodeId, n]));
+    const nodeName = (id) => nodeById.get(id)?.displayName ?? id;
+    const nodeRef = (id) => nodeById.has(id) ? nodeLink(id, nodeName(id)) + identifier(id) : `原节点不可用 ${code(id)}`;
     const totalModels = botNodes.reduce((sum, node) => sum + node.models.length, 0);
     const totalUserBots = botNodes.reduce((sum, node) => sum + node.personalBotCount, 0);
-    const pendingNodes = botNodes.filter(node => node.approval === 'pending' && node.status !== 'revoked').length;
+    const pendingNodes = botNodes.filter(node => node.approval === 'pending' && node.status !== 'revoked');
+    const reporters = accountSummaries.filter(s => s.view.usageToday).length;
     const totalTokensToday = accountSummaries.reduce((sum, s) => sum + (s.view.usageToday?.tokensUsed ?? 0), 0);
     const totalSearchesToday = accountSummaries.reduce((sum, s) => sum + (s.view.usageToday?.searchCalls ?? 0), 0);
     const dayKey = accountSummaries[0]?.view.dayKey ?? new Date().toISOString().slice(0, 10);
     const bannerHtml = options.errorMessage
         ? `<p role="alert" tabindex="-1" autofocus>${escape(options.errorMessage)}</p>`
         : options.savedNotice === 'saved-first'
-            ? notice(`账号 Bot 策略已保存。请提示该账号将 App 升级至 ${BOT_MIN_APP_VERSION} 或更高版本后再创建并连接 Bot。`)
+            ? notice(`账号 Bot 策略已保存。首次开通请使用 App ${BOT_MIN_APP_VERSION} 或更高版本。请另行核对创建资格、模型分配和节点回执。`)
             : options.savedNotice === 'saved'
-                ? notice('Bot 节点或账号策略设置已保存。')
+                ? notice('平台已保存变更。请在原对象核对修订和节点回执。')
                 : '';
-    const statsHtml = `<div class="bot-metrics" aria-label="Bot 运行概况">
-    <div>${icon('bot')}<span>在线节点</span><strong>${botNodes.filter(n => n.contact === 'online').length} <small>/ ${botNodes.length}</small></strong></div>
-    <div>${icon('relationships')}<span>上报模型</span><strong>${totalModels}</strong></div>
-    <div>${icon('users')}<span>全站用户 Bot</span><strong>${totalUserBots}</strong></div>
-    <div>${icon('search')}<span>今日 Token</span><strong>${escape(formatCompact(totalTokensToday))} <small>搜索 ${totalSearchesToday} 次</small></strong></div>
-    ${pendingNodes ? `<a href="${routes.overview}#pending-devices">${icon('operations')}<span>待审核节点</span><strong>${pendingNodes} →</strong></a>` : ''}
+    const statsHtml = `<div class="entity-hero-row" aria-label="Bot 运行概况">
+    <span>全站　${statusPill(botNodes.some(n => n.contact === 'online') ? 'active' : '', `${botNodes.filter(n => n.contact === 'online').length} / ${botNodes.length} 在线`)}
+      ${totalModels} 个上报模型 · ${totalUserBots} 个 Bot 占用名额</span>
+    <small>${escape(dayKey)} UTC　${reporters ? `${escape(formatCompact(totalTokensToday))} Token · 搜索 ${totalSearchesToday} 次 · ${reporters} 个账号已上报` : '尚无用量上报'}</small>
+    ${pendingNodes.length ? `<a href="${routes.overview}#pending-devices">待审核节点 ${pendingNodes.length} →</a>` : ''}
   </div>`;
     const nodeRecords = botNodes.map(node => {
         const contactTone = node.contact === 'online' ? 'active' : node.contact === 'offline' ? 'off' : '';
         const relHref = `${relationshipsPath}/${encodeURIComponent(actorId)}#${encodeURIComponent(node.nodeId)}`;
-        const approveAction = node.approval === 'pending' && node.status !== 'revoked'
-            ? form(relationshipControlPath, csrf, hidden('workspaceAccount', actorId) + hidden('returnTo', routes.bots)
-                + hidden('type', 'bot.node.approval.set')
-                + hidden('nodeId', node.nodeId)
-                + hidden('approval', 'yes')
-                + hidden('expectedRevision', node.desiredRevision)
-                + hidden('operationId', platformId('op_')), '批准接入', { buttonClass: 'button-primary' })
-            : '';
-        const toggleAction = node.approval === 'approved' && node.status !== 'revoked'
-            ? node.status === 'enabled'
-                ? `<details class="danger-fold"><summary>暂停节点</summary><div class="confirm"><p>「${escape(node.displayName)}」已分配给 ${node.assignedAccountCount} 个账号，托管 ${node.personalBotCount} 个 Bot。暂停后全部停止受理新请求并挂起定时任务。</p>${form(relationshipControlPath, csrf, hidden('workspaceAccount', actorId) + hidden('returnTo', routes.bots)
-                    + hidden('type', 'bot.node.status.set')
-                    + hidden('nodeId', node.nodeId)
-                    + hidden('status', 'disabled')
-                    + hidden('expectedRevision', node.desiredRevision)
-                    + hidden('operationId', platformId('op_')), '确认暂停', { buttonClass: 'button-danger-solid' })}</div></details>`
-                : form(relationshipControlPath, csrf, hidden('workspaceAccount', actorId) + hidden('returnTo', routes.bots)
-                    + hidden('type', 'bot.node.status.set')
-                    + hidden('nodeId', node.nodeId)
-                    + hidden('status', 'enabled')
-                    + hidden('expectedRevision', node.desiredRevision)
-                    + hidden('operationId', platformId('op_')), '重新启用', { buttonClass: 'button-primary' })
-            : '';
         const reviewAction = `<button type="button" hidden aria-haspopup="dialog" aria-controls="bot-review" data-review-node="${escape(node.nodeId)}" data-name="${escape(node.displayName)}">本地审核</button>`;
-        const actions = `<div class="actions">${approveAction}${reviewAction}${toggleAction}<a class="button button-quiet" href="${relHref}">拓扑</a></div>`;
+        const receipt = node.reviewStatus;
+        const reviewStatus = receipt ? `<small>审核期望${receipt.enabled ? '开启' : '关闭'} r${receipt.revision} · ${receipt.appliedRevision === null ? '尚无回执' : `已应用 r${receipt.appliedRevision}`}</small>` : '';
+        const actions = `<div class="actions">${reviewAction}${nodeManagement(context, node, relHref, listPath(node.nodeId))}</div>${reviewStatus}`;
         return [
-            `<strong class="entity">${escape(node.displayName)}</strong>${identifier(node.nodeId)}`,
-            `${unifiedDevicePill(node.approval, node.status)} ${statusPill(contactTone, contactLabels[node.contact])}<small class="identifier">${time(node.lastContactAt, '尚未联系', true)}</small>`,
-            `${escape(node.runtimeVersion)}<small class="identifier">${node.appliedRevision === node.desiredRevision ? `已同步 · r${node.appliedRevision}` : `待同步 · r${node.appliedRevision} → r${node.desiredRevision}`}</small>`,
-            renderNodeCapabilities(node.capabilities),
-            renderModelPoolCell(node.models),
-            `${node.assignedAccountCount} 个账号<br><a href="${listPath(node.nodeId)}">查看 Bot（${node.personalBotCount}）</a>`,
+            `<strong class="entity">${nodeLink(node.nodeId, node.displayName)}</strong>${identifier(node.nodeId)}`,
+            `${nodeAccessPill(node)} ${statusPill(contactTone, contactLabels[node.contact])}<small class="identifier">${time(node.lastContactAt, '尚未联系', true)}</small>`,
+            `${escape(node.runtimeVersion)}<small>${nodePolicyStatus(node)}</small>`,
+            renderNodeCapabilities(node.capabilities) + renderModelPoolCell(node.models),
+            `<a href="${listPath(node.nodeId)}">查看 Bot</a><small>占用 ${node.personalBotCount} 个名额 · ${node.assignedAccountCount} 个已启用策略</small>`,
             actions,
         ];
     });
@@ -151,51 +178,31 @@ export function consoleBots(context, botNodes, accountSummaries, listing, option
         const policy = view.policy;
         const usage = view.usageToday;
         const statusHtml = policy
-            ? `${statusPill(policy.status === 'enabled' ? 'active' : 'off', policy.status === 'enabled' ? (policy.canCreate ? '已启用 · 可自建' : '已启用 · 禁新建') : '已停用')}
-         <small class="identifier">${escape(nodeNameById.get(policy.nodeId) ?? policy.nodeId)}</small>`
+            ? policy.status !== 'enabled' ? statusPill('off', '已停用')
+                : account.status !== 'active' ? statusPill('pending', '策略开启 · 账号未启用')
+                    : statusPill('active', policy.canCreate ? '启用 · 允许新建' : '启用 · 禁止新建')
             : '<span class="muted">未配置</span>';
-        const grants = [];
-        if (policy && policy.status === 'enabled') {
-            if (policy.permissions.search)
-                grants.push('搜索');
-            if (policy.permissions.browser)
-                grants.push('浏览器');
-            if (policy.permissions.schedules)
-                grants.push('定时');
-            if (policy.permissions.connectors)
-                grants.push('连接器');
-            if (policy.permissions.enterpriseConnectors)
-                grants.push('企业连接器');
-            if (policy.permissions.intranetConnectors)
-                grants.push('内网连接器');
-            if (policy.permissions.dshDispatch)
-                grants.push('DSH 工作台调度');
-            if (policy.permissions.multiUserGroups)
-                grants.push('跨账号群聊');
-            if (account.role === 'admin' && policy.permissions.computer)
-                grants.push('电脑控制');
-        }
+        const grants = policyPermissions(policy, account.role === 'admin');
         const permHtml = policy
             ? (grants.length ? checklist('权限', grants) : policy.status === 'enabled' ? '仅对话' : '已停用')
-            : '<span class="muted">—</span>';
+            : '';
         const modelsHtml = policy
             ? (policy.allowedModels.length
                 ? `<details><summary>${policy.allowedModels.length} 个模型</summary>${policy.allowedModels.map(m => code(m)).join('<br>')}</details>`
                 : '<span class="pill pending">未分配模型</span>')
             : '<span class="muted">—</span>';
-        const usageHtml = policy
-            ? `Token ${escape(formatCompact(usage?.tokensUsed ?? 0))} / ${escape(formatCompact(policy.quotas.maxDailyTokens))}${usageBar('今日 Token', usage?.tokensUsed ?? 0, policy.quotas.maxDailyTokens)}
-         <small class="identifier">搜索 ${usage?.searchCalls ?? 0}/${policy.quotas.maxDailySearches} · 回合 ${usage?.turnsCount ?? 0}/${policy.quotas.maxDailyTurns} · 定时 ${usage?.activeSchedules ?? 0}/${policy.quotas.maxActiveSchedules}</small>`
-            : '<span class="muted">—</span>';
-        const quotaHtml = `<a href="${listPath(account.accountId)}">${policy ? `${view.used} / ${policy.limit}${view.used >= policy.limit ? ' · 已满' : ''}` : '查看 Bot'}</a>${policy ? usageBar('Bot 数量', view.used, policy.limit) : ''}`;
+        const usageHtml = policy && usage
+            ? `${usage.tokensUsed.toLocaleString('en-US')} / ${policy.quotas.maxDailyTokens.toLocaleString('en-US')}${usageBar('今日 Token', usage.tokensUsed, policy.quotas.maxDailyTokens)}
+         <details><summary>搜索 ${usage.searchCalls}/${policy.quotas.maxDailySearches}</summary>回合 ${usage.turnsCount}/${policy.quotas.maxDailyTurns} · 活跃定时 ${usage.activeSchedules}/${policy.quotas.maxActiveSchedules}<small>${time(usage.updatedAt ?? null, '尚无上报时间', true)}</small></details>`
+            : policy ? `— / ${policy.quotas.maxDailyTokens.toLocaleString('en-US')}<small>尚未上报</small>` : '—';
+        const quotaHtml = policy ? `<a href="${listPath(account.accountId)}">${view.used} / ${policy.limit}${view.used >= policy.limit ? ' · 已满' : ''}</a>${usageBar('Bot 数量', view.used, policy.limit)}` : '—';
         return [
-            `<a class="entity" href="${userPath(account.accountId)}#tab-bots">${escape(account.displayName)}</a><small class="identifier">@${escape(account.username)}</small>`,
-            statusHtml,
-            permHtml,
-            modelsHtml,
+            `<a class="entity" href="${userPath(account.accountId)}#tab-bots">${escape(account.displayName)}</a><small class="identifier">@${escape(account.username)}</small>${identifier(account.accountId)}`,
+            policy ? nodeRef(policy.nodeId) : '未分配',
+            statusHtml + (policy ? `<div class="entity-meta">${permHtml}${modelsHtml}</div>` : ''),
             usageHtml,
             quotaHtml,
-            `<a class="button" href="${userPath(account.accountId)}#tab-bots">${policy ? '调整配置' : '配置 Bot'}</a>`,
+            `<div class="actions"><a href="${userPath(account.accountId)}#tab-bots">配置权限</a><a href="${listPath(account.accountId)}">查看 Bot</a></div>`,
         ];
     });
     const userBotRecords = listing.items.map(bot => {
@@ -203,49 +210,43 @@ export function consoleBots(context, botNodes, accountSummaries, listing, option
         const ownerHtml = owner
             ? `<a class="entity" href="${userPath(owner.accountId)}#tab-bots">${escape(owner.displayName)}</a><small class="identifier">@${escape(owner.username)}</small>`
             : code(bot.ownerAccountId);
-        const ownerPolicy = policies.get(bot.ownerAccountId);
-        const actionUrl = personalBotAdminPath(bot.ownerAccountId);
-        const canDisable = bot.state === 'ready' || bot.state === 'preparing';
-        const canEnable = bot.state === 'disabled' && ownerPolicy?.status === 'enabled' && ownerPolicy.nodeId === bot.nodeId;
-        let actionHtml = '';
-        if (canDisable) {
-            actionHtml = `<details class="danger-fold"><summary>停用</summary><div class="confirm"><p>停用 ${escape(owner ? '@' + owner.username : bot.ownerAccountId)} 的「${escape(bot.displayName)}」（${escape(bot.botId.slice(-8))}）？</p>${form(actionUrl, csrf, hidden('type', 'disable')
-                + hidden('returnTo', returnTo)
-                + hidden('nodeId', bot.nodeId)
-                + hidden('botId', bot.botId)
-                + hidden('expectedRevision', String(bot.revision))
-                + hidden('operationId', platformId('op_')), '确认停用', { buttonClass: 'button-danger-solid' })}</div></details>`;
-        }
-        else if (canEnable) {
-            actionHtml = form(actionUrl, csrf, hidden('type', 'enable')
-                + hidden('returnTo', returnTo)
-                + hidden('nodeId', bot.nodeId)
-                + hidden('botId', bot.botId)
-                + hidden('expectedRevision', String(bot.revision))
-                + hidden('operationId', platformId('op_')), '启用', { buttonClass: 'button-primary' });
-        }
+        const receipt = personalBotReceipt(bot);
+        const detail = `<details data-drawer="${escape(bot.displayName)}"><summary>详情</summary>${rows([
+            ['Bot ID', code(bot.botId)], ['账号', code(bot.ownerAccountId)], ['节点', code(bot.nodeId)],
+            ['创建时间', time(bot.createdAt, '—', true)], ['Bot 修订', `r${bot.revision}`],
+            ['最近操作', bot.operationId ? code(bot.operationId) : '尚无记录'],
+            ['操作回执', receipt],
+        ])}</details>`;
         const tone = bot.state === 'ready' ? 'active' : bot.state === 'disabled' || bot.state === 'failed' ? 'off' : 'pending';
         return [
             `<strong class="entity">${escape(bot.displayName)}</strong>${identifier(bot.botId)}`,
             ownerHtml,
-            `${escape(bot.nodeName)}${identifier(bot.nodeId)}`,
-            statusPill(tone, botStateLabels[bot.state]),
-            time(bot.createdAt, '—', true),
-            actionHtml,
+            nodeRef(bot.nodeId),
+            statusPill(tone, botStateLabels[bot.state]) + (!bot.applied && bot.operationStatus ? `<small>${receipt}</small>` : ''),
+            `<div class="actions">${detail}${personalBotAction(csrf, bot, policies.get(bot.ownerAccountId) ?? null, owner, nodeById.get(bot.nodeId), returnTo)}</div>`,
         ];
     });
-    const sharedGroupRecords = (options.sharedGroups ?? []).map(group => [
-        code(group.groupId), `${escape(nodeNameById.get(group.nodeId) ?? '未知节点')}${identifier(group.nodeId)}`, String(group.memberCount), String(group.botCount),
-        `<details class="danger-fold"><summary>解散群聊</summary><div class="confirm"><p>解散后，群成员将失去访问权限。</p>${form(consoleBotGroupDissolvePath, csrf, hidden('groupId', group.groupId) + hidden('expectedRevision', group.revision), '确认解散', { buttonClass: 'button-danger-solid' })}</div></details>`,
-    ]);
+    const sharedGroupRecords = (options.sharedGroups ?? []).map(group => {
+        const name = nodeName(group.nodeId);
+        return [code(group.groupId) + `<small>r${group.revision}</small>`, nodeRef(group.nodeId), `${group.memberCount} 人`, `${group.botCount} 个`,
+            form(consoleBotGroupDissolvePath, csrf, hidden('groupId', group.groupId) + hidden('expectedRevision', group.revision), '解散群聊', { buttonClass: 'button-danger', confirm: `确认解散群聊 ${group.groupId} · r${group.revision}？\n${name} · ${group.nodeId}\n`
+                    + `${group.memberCount} 位成员和 ${group.botCount} 个 Bot 将被移除，未使用的邀请与相关推送失效。此操作无法撤销。` }),
+        ];
+    });
     const { scope, total, pages, page: index } = listing;
     const owner = scope && accountById.get(scope);
-    const title = owner ? `${owner.displayName} @${owner.username} 的 Bot` : scope ? `${nodeNameById.get(scope) ?? scope} 的 Bot` : '全部用户 Bot';
-    const navigation = `<div class="actions">
-    ${scope ? `<a class="button" href="${listPath()}">查看全站 Bot</a>` : ''}
-    ${pages > 1 ? `<span>共 ${total} 条 · 第 ${index} / ${pages} 页</span>` : ''}
-    ${index > 1 ? `<a class="button" href="${listPath(scope, index - 1)}">上一页</a>` : ''}
-    ${index < pages ? `<a class="button" href="${listPath(scope, index + 1)}">下一页</a>` : ''}</div>`;
+    const title = owner ? `${owner.displayName} @${owner.username} 的 Bot` : scope ? `${nodeName(scope)} 的 Bot` : '全部用户 Bot';
+    const scopeOption = (id, label) => `<option value="${listPath(id)}"${scope === id ? ' selected' : ''}>${escape(label)}</option>`;
+    const navigation = `<div class="entity-hero-row">
+    <div class="actions" hidden><label for="bot-scope">查看范围</label><select id="bot-scope" data-bot-scope>${scopeOption('all', '全部 Bot')}
+      ${scope && !owner && !nodeById.has(scope) ? scopeOption(scope, `原对象不可用 · ${scope}`) : ''}
+      ${botNodes.map(n => scopeOption(n.nodeId, `节点 · ${n.displayName} · ${n.nodeId}`)).join('')}
+      ${accountSummaries.map(({ account: a }) => scopeOption(a.accountId, `账号 · ${a.displayName} @${a.username}`)).join('')}
+    </select></div>
+    <div>共 ${total} 条 · 第 ${index} / ${pages} 页<br><small>每页 25 条，关键词只匹配本页。含创建失败，不含已删除。</small></div>
+    <div class="actions">${scope ? `${code(scope)}<a href="${listPath()}">查看全站 Bot</a>` : ''}
+    ${index > 1 ? `<a class="button" href="${listPath(scope, index - 1)}">上一页</a>` : '<button disabled>上一页</button>'}
+    ${index < pages ? `<a class="button" href="${listPath(scope, index + 1)}">下一页</a>` : '<button disabled>下一页</button>'}</div></div>`;
     const tabs = [
         ['nodes', '节点与模型', nodeRecords.length], ['accounts', '账号与配额', accountRecords.length],
         ['bots', '用户 Bot', scope ? '已筛选' : total], ['groups', '跨账号群聊', sharedGroupRecords.length],
@@ -254,11 +255,11 @@ export function consoleBots(context, botNodes, accountSummaries, listing, option
   <div data-tab-group class="bot-catalog">
     <div class="tabs" role="tablist" aria-label="Bot 管理">${tabs.map(([key, label, count]) => `<button type="button" role="tab" aria-selected="${key === 'nodes'}" data-tab-target="${key}">${label} <span class="tab-count">${count}</span></button>`).join('')}</div>
     <div class="tab-panels">
-      <div data-tab-panel="nodes">${consoleTable('节点运行情况', ['节点', '连接状态', '版本与策略', '能力', '模型池', '托管规模', '操作'], nodeRecords, '暂无节点，注册后将在这里显示。', '查找节点')}</div>
-      <div data-tab-panel="accounts" data-page-size="25">${consoleTable(`账号 Bot 策略与今日用量 · ${dayKey} UTC`, ['账号', '策略与节点', '权限', '模型', '今日用量 / 配额', 'Bot 已用 / 上限', '操作'], accountRecords, '暂无账号记录。', '搜索账号、节点或权限')}</div>
-      <div data-tab-panel="bots">${scope || pages > 1 ? navigation : ''}${consoleTable(title, ['Bot', '所属账号', '所属节点', '状态', '创建时间', '操作'], userBotRecords, '此范围内暂无 Bot。', '查找本页 Bot')}</div>
-      <div data-tab-panel="groups" id="shared-groups">${consoleTable('跨账号 Bot 群聊', ['群聊 ID', '托管节点', '成员数', 'Bot 数', '操作'], sharedGroupRecords, '暂无跨账号 Bot 群聊。', '查找群聊')}</div>
+      <div data-tab-panel="nodes" data-filter-key="bots-nodes">${consoleTable('节点运行情况', ['节点', '访问与联系', '版本与策略', '能力 / 模型池', '托管规模', '操作'], nodeRecords, '暂无节点，注册后将在这里显示。', '查找节点')}</div>
+      <div data-tab-panel="accounts" data-page-size="25" data-filter-key="bots-accounts">${consoleTable(`账号 Bot 策略与今日用量 · ${dayKey} UTC`, ['账号', '节点', '已配置策略', 'Token · 今日 UTC', 'Bot 名额', '操作'], accountRecords, '暂无账号记录。', '搜索账号、节点或权限')}</div>
+      <div data-tab-panel="bots" data-filter-key="bots-list-${escape(scope ?? 'all')}-${index}" data-filter-empty="本页无匹配${pages > 1 ? '，请换页查找' : '，请调整筛选'}。">${navigation}${consoleTable(title, ['Bot', '所属账号', '所属节点', '状态', '操作'], userBotRecords, '此范围内暂无 Bot。', '查找本页 Bot')}</div>
+      <div data-tab-panel="groups" id="shared-groups" data-filter-key="bots-groups">${consoleTable('跨账号 Bot 群聊', ['群聊 ID', '托管节点', '成员数', 'Bot 数', '操作'], sharedGroupRecords, '暂无跨账号 Bot 群聊。', '查找群聊')}</div>
     </div>
   </div>${botNodes.length ? botReviewDrawer(csrf) : ''}`;
-    return page('Bot 与节点', body, context, routes.bots, botNodes.length ? `<script>${BOT_REVIEW_SCRIPT}</script>` : '', `<a class="button button-quiet" href="${relationshipsPath}">拓扑视图</a>`);
+    return page('Bot 与节点', body, context, routes.bots, `<script>${BOT_REVIEW_SCRIPT}</script>`, `<a class="button button-quiet" href="${relationshipsPath}">拓扑视图</a>`);
 }

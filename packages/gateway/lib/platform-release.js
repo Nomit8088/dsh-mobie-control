@@ -293,6 +293,32 @@ export class PlatformReleaseCatalog {
         };
     }
     getRelease(releaseId) { return this.releaseView(this.release(releaseId)); }
+    requireConsoleDraftWrite(product) {
+        this.ensureOpen();
+        requireRelease(RELEASE_PRODUCTS.includes(product), 'release/invalid-draft');
+        requireRelease(!this.feed(product).frozen, 'release/feed-frozen', 409);
+        requireRelease(!this.pending(product), 'release/operation-pending', 409);
+    }
+    // The console only reads the bounded live marker. A failed read never reconciles or freezes a feed.
+    consoleLiveDigest(product) {
+        this.ensureOpen();
+        requireRelease(RELEASE_PRODUCTS.includes(product), 'release/invalid-artifact');
+        try {
+            const actual = this.files.actual(product);
+            return typeof actual === 'symbol' ? 'invalid' : actual;
+        }
+        catch (error) {
+            if (error instanceof PlatformReleaseError && error.code === 'release/live-unreadable')
+                return 'unreadable';
+            throw error;
+        }
+    }
+    consoleOperationTarget(operationId) {
+        this.ensureOpen();
+        const operation = this.operation(operationId);
+        requireRelease(operation, 'release/operation-not-found', 404);
+        return operation.targetReleaseId;
+    }
     botUpgradeCandidate(releaseId, currentReference) {
         this.ensureOpen();
         const feed = this.feed('bot-runtime');

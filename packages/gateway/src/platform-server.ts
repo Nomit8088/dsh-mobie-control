@@ -361,7 +361,19 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
             ? { reason: failure.reason } : failure instanceof SigningUnavailableError ? { reason: failure.reason } : {};
           jsonResponse(res, failure.status, { error: failure.code, ...detail });
         }
-        else htmlResponse(res, failure.status, page('请求未完成', `<p>${code(failure.code)}</p><p><a href="/">返回管理台</a></p>`));
+        else {
+          const retry = path === '/login' || path === '/activate' || path === '/reset' ? path
+            : path === '/me/password' ? '/me#change-password' : null;
+          const help = failure.status === 429 ? '操作过于频繁，请至少等 60 秒再试。'
+            : failure.status >= 500 && req.method === 'POST' ? '未能确认操作结果。请先重新登录并查询原记录，避免重复提交。'
+            : path === '/login' ? '请核对用户名和密码。首次登录请先激活账号。'
+            : path === '/activate' || path === '/reset' ? '请核对一次性凭据的用途、有效期和新密码长度。已使用的凭据不能重复使用。'
+            : path === '/me/password' ? '请重新验证当前登录、原密码和新密码长度。'
+            : failure.status === 403 ? '当前身份或表单已失效，请核对权限并重新打开原页面。'
+            : failure.status === 401 ? '登录已失效，请重新登录。' : '请核对对象和当前状态。';
+          htmlResponse(res, failure.status, page('请求未完成', `<p role="alert" tabindex="-1" autofocus>${help} ${code(failure.code)}</p>
+            <div class="actions">${retry ? `<a href="${retry}">返回重填</a>` : ''}${retry !== '/login' ? '<a href="/login">重新登录</a>' : ''}<a href="/">返回管理台</a></div>`));
+        }
       });
     });
     listener.maxConnections = 256;

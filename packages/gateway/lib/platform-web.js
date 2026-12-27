@@ -1,5 +1,5 @@
-import { randomBytes } from 'node:crypto';
-import { BOT_MIN_APP_VERSION, isBotGroupId, isBotId, isBotNodeId, isUpgradeAgentId, isUpgradeOperationId, isNasDisplayName, isNasResourceId, isPlatformSessionId, isWebhookChannel, isWebhookId, parseBotAccountPermissions, parseBotAccountQuotas, parseWebhookSaveRequest, platformCanonicalJson, PLATFORM_DISPLAY_NAME_MAX_LENGTH, PLATFORM_WEB_PROFILE_PATH, PLATFORM_WEB_WEBHOOKS_PATH, } from '@dsh-mobile/protocol';
+import { createHmac, randomBytes } from 'node:crypto';
+import { BOT_MIN_APP_VERSION, isBotGroupId, isBotId, isBotNodeId, isUpgradeAgentId, isUpgradeOperationId, isNasDisplayName, isNasResourceId, isPlatformSessionId, isWebhookId, parseBotAccountPermissions, parseBotAccountQuotas, parseWebhookSaveRequest, platformCanonicalJson, PLATFORM_DISPLAY_NAME_MAX_LENGTH, PLATFORM_WEB_PROFILE_PATH, PLATFORM_WEB_WEBHOOKS_PATH, } from '@dsh-mobile/protocol';
 import { consoleRelationships, relationshipControlPath, relationshipsPath } from "./platform-console-relationships.js";
 import { consoleAccountBots } from "./platform-console-personal-bots.js";
 import { consoleBots } from "./platform-console-bots.js";
@@ -9,8 +9,8 @@ import { consoleNasDirectory } from "./platform-console-nas.js";
 import { PlatformBots } from "./platform-bots.js";
 import { adminBotGroupDissolvePath, consoleBotGroupDissolvePath } from "./platform-bot-groups.js";
 import { PlatformNas } from "./platform-nas.js";
-import { code, CONSOLE_ROUTES, consoleAccount, consoleCredential, consoleLogin, consolePersonal, consoleUsers, page, rows, time } from "./platform-console.js";
-import { consoleWebhooks, WEBHOOK_CONSOLE_ROUTES } from "./platform-console-webhooks.js";
+import { code, CONSOLE_ROUTES, consoleAccount, consoleCredential, consoleLogin, consolePersonal, consoleTable, consoleUsers, page, rows, time } from "./platform-console.js";
+import { consoleWebhooks, parseWebhookForm, webhookFailure, WEBHOOK_CONSOLE_ROUTES } from "./platform-console-webhooks.js";
 import { PlatformResources, resourceIdCheck } from "./platform-resources.js";
 import { accountResources, resourceChanges, resourcePanel, resourceResult } from "./platform-console-resources.js";
 import { auditIdCheck, consoleAudit } from "./platform-console-audit.js";
@@ -50,7 +50,7 @@ const botsRouteDetail = /^\/console\/bots(?:\/(saved|saved-first)|\/list\/(all|a
 const botAccountApiPath = /^\/api\/v1\/admin\/bot-accounts\/(acc_[A-Za-z0-9_-]{22})$/;
 const dshConfigApiPath = /^\/api\/v1\/admin\/bot-accounts\/(acc_[A-Za-z0-9_-]{22})\/dsh-config-policies$/;
 const relationshipDetail = /^\/console\/relationships(?:\/(acc_[A-Za-z0-9_-]{22})(?:\/(saved|bot-saved|bot-saved-first|review-unchanged|op_[A-Za-z0-9_-]{22}))?)?$/;
-const webhookEditPage = /^\/me\/webhooks\/(wh_[A-Za-z0-9_-]{22})$/;
+const webhookEditPage = /^\/me\/webhooks\/(?:(new|wh_[A-Za-z0-9_-]{22})|receipt\/([1-9]\d{0,15}))$/;
 const webhookApiItem = /^\/api\/v1\/me\/webhooks\/(wh_[A-Za-z0-9_-]{22})(?:\/(delete|test))?$/;
 const workspaceOperations = new Set(['instance.approval.set', 'registration.approval.set', 'instance.member.set', 'instance.phone-grant.set', 'resource.grant.set']);
 function parseConsoleReturnTo(value) {
@@ -81,7 +81,7 @@ export function platformWebSession(req) {
     const token = cookie(req, sessionCookie);
     return token ? { token, csrf: webCsrf(token) } : null;
 }
-import { consoleTrust, trustOverviewBanner } from "./platform-console-trust.js";
+import { consoleTrust, trustActionBanner, trustOverviewBanner } from "./platform-console-trust.js";
 import { SigningUnavailableError } from "./trust-authority.js";
 export class PlatformWeb {
     overlay;
@@ -112,63 +112,33 @@ export class PlatformWeb {
         this.webhooks = webhooks;
         this.bots = bots;
     }
-    renderWebhooksPage(context, editId, banner) {
+    webhookFormKey = randomBytes(32);
+    webhookOptions(context, now, editId) {
         const accountId = context.principal.account.accountId;
-        return this.store.transaction(now => {
-            const list = this.webhooks.list(accountId);
-            const edit = editId ? list.webhooks.find(item => item.webhookId === editId) : undefined;
-            requirePlatform(!editId || edit, 'resource/not-found');
-            const hosts = this.control.consoleHosts(accountId, now).map(view => ({ hostId: view.host.hostId, displayName: view.displayName }));
-            return consoleWebhooks(context, { enabled: list.enabled, webhooks: list.webhooks, hosts, now, edit, banner });
-        });
+        const list = this.webhooks.list(accountId);
+        const edit = list.webhooks.find(item => item.webhookId === editId);
+        requirePlatform(!editId || editId === 'new' || edit, 'resource/not-found');
+        const hosts = this.control.consoleHosts(accountId, now).map(({ host, displayName }) => ({
+            hostId: host.hostId, displayName, eligible: !!this.control.webhookAccountEligibility(host.hostId, accountId, now),
+        }));
+        // Bind both stages to the session, original selection and current grants. Never echo a credential.
+        const stamp = (at, payload) => createHmac('sha256', this.webhookFormKey)
+            .update(JSON.stringify([context.csrf, at, editId, hosts.map(h => [h.hostId, h.eligible]), payload])).digest('base64url');
+        return { ...list, now, edit, hosts, open: !!editId, revision: this.webhooks.consoleRevision(), stamp };
     }
-    parseWebhookForm(form) {
-        const parsed = exactWithOptional(form, {
-            csrf: textCheck,
-            name: textCheck,
-            channel: isWebhookChannel,
-            url: textCheck,
-            secret: textCheck,
-            cooldownSeconds: textCheck,
-        }, {
-            webhookId: isWebhookId,
-            clearSecret: literal('yes'),
-            hostId: textCheck,
-            kindApproval: literal('yes'),
-            kindQuestion: literal('yes'),
-            kindTurnEnded: literal('yes'),
-            enabled: literal('yes'),
-            whenOfflineOnly: literal('yes'),
+    renderWebhooksPage(context, editId, receipt, state) {
+        return this.store.transaction(now => {
+            const options = this.webhookOptions(context, now, editId);
+            if (receipt) {
+                const entry = this.store.db.prepare(`SELECT event,subject,detail,at FROM platform_audit WHERE id=? AND actor=?
+          AND event IN ('webhook.create','webhook.update','webhook.delete','webhook.test')`)
+                    .get(Number(receipt), context.principal.account.accountId);
+                requirePlatform(entry && isWebhookId(entry.subject), 'resource/not-found');
+                state = { receipt: { event: String(entry.event), id: entry.subject, at: Number(entry.at),
+                        detail: entry.detail ? JSON.parse(String(entry.detail)) : null } };
+            }
+            return consoleWebhooks(context, { ...options, ...state });
         });
-        const kinds = [];
-        if (parsed.kindApproval === 'yes')
-            kinds.push('approval/request');
-        if (parsed.kindQuestion === 'yes')
-            kinds.push('question/request');
-        if (parsed.kindTurnEnded === 'yes')
-            kinds.push('session/turn-ended');
-        const hostIds = parsed.hostId && parsed.hostId.trim() !== '' ? [parsed.hostId.trim()] : [];
-        const cooldownRaw = parsed.cooldownSeconds.trim() === '' ? '0' : parsed.cooldownSeconds.trim();
-        requirePlatform(/^\d+$/.test(cooldownRaw));
-        const urlTrimmed = parsed.url.trim();
-        const secretTrimmed = parsed.secret.trim();
-        const candidate = {
-            schemaVersion: 1,
-            webhookId: parsed.webhookId ?? null,
-            name: parsed.name.trim(),
-            channel: parsed.channel,
-            url: urlTrimmed === '' ? null : urlTrimmed,
-            secret: secretTrimmed === '' ? null : secretTrimmed,
-            clearSecret: parsed.clearSecret === 'yes',
-            enabled: parsed.enabled === 'yes',
-            hostIds,
-            kinds,
-            whenOfflineOnly: parsed.whenOfflineOnly === 'yes',
-            cooldownSeconds: Number(cooldownRaw),
-        };
-        const validated = parseWebhookSaveRequest(candidate);
-        requirePlatform(validated);
-        return validated;
     }
     versionItems(query = {}) {
         const items = [];
@@ -214,13 +184,15 @@ export class PlatformWeb {
         const resourcesHtml = accountNasSection(context, account, nasList, instanceAccess, phones)
             + accountResources(account.accountId, this.resources.list(actorId, { accountId: account.accountId }), new Map(hosts.map(v => [v.host.hostId, v.displayName])), true);
         return consoleAccount(context, account, {
+            disabledBeforeActivation: account.status === 'disabled' && !!this.store.db.prepare('SELECT 1 FROM platform_users WHERE account_id=? AND password_hash IS NULL').get(account.accountId),
+            resourcesError: options.resourcesError,
             phonesHtml: accountPhonesTab(context, account, accountPhones),
             phoneCount: accountPhones.length,
             pendingPhoneCount: accountPhones.filter(p => p.approval === 'pending' && p.status !== 'revoked').length,
             hostsHtml: accountHostsTab(context, account, instanceAccess, accountPhones),
             hostCount: relevantHosts.length,
             botsHtml: accountBotsTab(context, account, botNodes, consoleAccountBots(context, account.accountId, accountBotView, {
-                isAdmin: account.role === 'admin', dshGrants: this.control.botDsh.activeForConsole(account.accountId, now),
+                account, botNodes, isAdmin: account.role === 'admin', dshGrants: this.control.botDsh.activeForConsole(account.accountId, now),
             })),
             botCount: accountBotView.used,
             resourcesHtml,
@@ -228,24 +200,25 @@ export class PlatformWeb {
             issue: options.issue,
         });
     }
-    browserPage(context, path, profileError, relationshipError) {
+    browserPage(context, path, profileError, relationshipError, issue) {
         const { principal } = context;
         const accountId = principal.account.accountId;
         return this.store.transaction(now => {
             if (path === CONSOLE_ROUTES.me || (path === '/' && principal.account.role !== 'admin')) {
                 const sessions = this.store.db.prepare(`SELECT login_session_id,client_type,device_key_fingerprint,created_at,last_active_at,
-          access_expires_at,absolute_expires_at,revoked_at FROM platform_login_sessions WHERE account_id=? ORDER BY created_at DESC LIMIT 100`).all(accountId);
-                const logins = `<details class="fold"><summary>我的登录会话（共 ${sessions.length} 条）</summary>${list(sessions.map(session => {
-                    const current = session.login_session_id === principal.loginSessionId;
-                    const status = session.revoked_at !== null ? '已撤销' : now >= session.absolute_expires_at ? '已到期'
-                        : now >= session.access_expires_at ? '访问已到期' : '有效';
-                    return rows([['登录会话 ID', code(session.login_session_id)], ['客户端', `${session.client_type === 'web' ? '浏览器' : 'App'}${current ? ' · 当前浏览器' : ''}`],
-                        ['状态', status], ['登录时间', time(session.created_at)], ['最近活动', time(session.last_active_at)], ['访问到期时间', time(session.access_expires_at)],
-                        ['最终到期时间', time(session.absolute_expires_at)], ...(session.device_key_fingerprint ? [['手机指纹', code(session.device_key_fingerprint)]] : [])]);
-                }), '暂无登录会话。')}</details>`;
+          access_expires_at,absolute_expires_at,revoked_at FROM platform_login_sessions WHERE account_id=?
+          ORDER BY login_session_id=? DESC, created_at DESC, login_session_id LIMIT 101`).all(accountId, principal.loginSessionId);
+                const logins = `<p class="muted">置顶当前浏览器，另列最近 100 条其他登录。访问到期后能否续期，取决于客户端和最终到期时间。</p>`
+                    + consoleTable('我的登录会话', ['客户端与会话 ID', '状态', '登录时间', '最近活动', '访问到期时间', '最终到期时间'], sessions.map(session => {
+                        const current = session.login_session_id === principal.loginSessionId;
+                        const status = session.revoked_at !== null ? '已撤销' : now >= session.absolute_expires_at ? '已到期'
+                            : now >= session.access_expires_at ? '访问已到期' : '有效';
+                        return [`<strong>${current ? '当前浏览器' : session.client_type === 'web' ? '浏览器' : 'App'}</strong><small>${code(session.login_session_id)}</small>`
+                                + (session.device_key_fingerprint ? `<small>手机指纹 ${code(session.device_key_fingerprint)}</small>` : ''), status, time(session.created_at),
+                            time(session.last_active_at), time(session.access_expires_at), time(session.absolute_expires_at)];
+                    }), '暂无登录会话。', '查找当前列表中的登录');
                 const instances = this.control.consoleHosts(accountId, now).map(view => ({ view, access: this.control.consoleHostAccess(accountId, view) }));
-                return consolePersonal(context, `<section><h2>研发环境</h2><p>管理项目模板、电脑映射和检测结果。</p><a class="button" href="${environmentPage}">管理我的环境</a></section>`
-                    + logins + personalAccess(accountId, this.control.consolePhones(accountId), instances, this.appVersions(accountId)) + accountResources(accountId, this.resources.list(accountId), new Map(instances.map(({ view }) => [view.host.hostId, view.displayName])), false), profileError);
+                return consolePersonal(context, logins, personalAccess(accountId, this.control.consolePhones(accountId), instances, this.appVersions(accountId)) + accountResources(accountId, this.resources.list(accountId), new Map(instances.map(({ view }) => [view.host.hostId, view.displayName])), false), profileError);
             }
             requirePlatform(principal.account.role === 'admin', 'permission/denied');
             const instance = instanceDetail.exec(path);
@@ -278,7 +251,7 @@ export class PlatformWeb {
                 const hosts = this.control.consoleHosts(accountId, now, true);
                 const phones = this.control.consolePhones(accountId, true);
                 const nas = this.nas.console(accountId, now);
-                return consoleAudit(context, this.store, id, { accounts: accounts(), hosts, phones, nas });
+                return consoleAudit(context, this.store, id, { accounts: accounts(), hosts, phones, nas, nodes: this.bots.consoleBotNodes(accountId, now) });
             }
             if (path === CONSOLE_ROUTES.operations)
                 return consoleOperations(context, operationViews(), resourceChanges(this.resources.operations(accountId), this.resources.list(accountId), accounts()));
@@ -293,6 +266,31 @@ export class PlatformWeb {
             }
             const hosts = this.control.consoleHosts(accountId, now, true);
             const phones = this.control.consolePhones(accountId, true);
+            // An operation may be readable in the ledger without belonging to this detail page.
+            if (entityReceipt || membersReceipt || sectionReceipt) {
+                const op = receipt?.operation;
+                requirePlatform(op && op.operationId === receiptOpId, 'resource/not-found');
+                const payload = op.payload;
+                const registration = 'registrationId' in payload ? payload.registrationId : undefined;
+                if (group === 'instances') {
+                    if ('hostId' in payload)
+                        requirePlatform(payload.hostId === id, 'resource/not-found');
+                    else {
+                        const owner = phones.find(p => p.registrationId === registration)?.accountId;
+                        const host = hosts.find(view => view.host.hostId === id);
+                        requirePlatform(op.type === 'registration.approval.set' && owner && host && this.control.consoleHostAccess(accountId, host, true)
+                            .members.some(member => member.accountId === owner), 'resource/not-found');
+                    }
+                }
+                if (group === 'devices')
+                    requirePlatform(registration === id, 'resource/not-found');
+                if (group === 'users')
+                    requirePlatform('accountId' in payload ? payload.accountId === id
+                        : registration ? phones.some(p => p.registrationId === registration && p.accountId === id)
+                            : 'exclusiveOwnerAccountId' in payload && payload.exclusiveOwnerAccountId === id, 'resource/not-found');
+                if (sectionReceipt?.[1] === 'devices')
+                    requirePlatform(registration, 'resource/not-found');
+            }
             if (path === CONSOLE_ROUTES.users) {
                 const directory = accounts();
                 const stats = new Map(directory.map(acc => [acc.accountId, {
@@ -300,7 +298,7 @@ export class PlatformWeb {
                         hosts: hosts.filter(({ host }) => host.exclusiveOwnerAccountId === acc.accountId).length,
                         bots: this.bots.accountBotSummary(acc.accountId, now).used,
                     }]));
-                return consoleUsers(context, directory, undefined, stats);
+                return consoleUsers(context, directory, issue, stats);
             }
             if (path === CONSOLE_ROUTES.bots || botsMatch) {
                 const directory = accounts();
@@ -322,7 +320,7 @@ export class PlatformWeb {
             if (path === CONSOLE_ROUTES.nas || nasSavedPage.test(path)) {
                 const hostViews = hosts.map(view => ({ view, access: this.control.consoleHostAccess(accountId, view, true) }));
                 const banner = relationshipError
-                    ? { kind: 'error', message: relationshipError.message }
+                    ? { kind: 'error', message: relationshipError.message, node: relationshipError.node }
                     : nasSavedPage.test(path) ? { kind: 'notice', message: 'NAS 共享目录设置已保存。' } : undefined;
                 return consoleNasDirectory(context, this.nas.console(accountId, now), hostViews, accounts(), phones, banner);
             }
@@ -330,6 +328,11 @@ export class PlatformWeb {
                 const accessByHost = new Map(hosts.map(view => [view.host.hostId, this.control.consoleHostAccess(accountId, view, true)]));
                 return consoleInstances(context, hosts, accounts(), accessByHost);
             }
+            const botSummaries = (directory) => new Map(directory.map(account => {
+                const { policy, used } = this.bots.accountBotSummary(account.accountId, now);
+                return [account.accountId, policy ? { enabled: policy.status === 'enabled', canCreate: policy.canCreate, used,
+                        limit: policy.limit, nodeId: policy.nodeId, modelCount: policy.allowedModels.length } : null];
+            }));
             const focus = relationshipDetail.exec(path);
             if (focus) {
                 const directory = accounts();
@@ -337,34 +340,32 @@ export class PlatformWeb {
                 const tagOrId = focus[2];
                 const operation = operationIdCheck(tagOrId) ? this.control.consoleOperation(accountId, tagOrId, now) ?? undefined : undefined;
                 const resourceOp = operationIdCheck(tagOrId) && !operation ? this.resources.operation(accountId, tagOrId) : undefined;
-                requirePlatform(!operationIdCheck(tagOrId) || operation || resourceOp, 'resource/not-found');
-                const personalBotMap = new Map(directory.map(account => {
-                    const view = this.bots.accountBotView(account.accountId, now);
-                    const p = view.policy;
-                    return [account.accountId, p ? {
-                            enabled: p.status === 'enabled',
-                            canCreate: p.canCreate,
-                            used: view.used,
-                            limit: p.limit,
-                            nodeId: p.nodeId,
-                            modelCount: p.allowedModels.length,
-                        } : null];
-                }));
+                if (operationIdCheck(tagOrId)) {
+                    const op = operation?.operation;
+                    if (op) {
+                        const { payload } = op;
+                        requirePlatform(workspaceOperations.has(op.type) && (op.type === 'instance.approval.set'
+                            || ('accountId' in payload && payload.accountId === focus[1])
+                            || ('registrationId' in payload && phones.some(p => p.registrationId === payload.registrationId && p.accountId === focus[1]))), 'resource/not-found');
+                    }
+                    else
+                        requirePlatform(resourceOp && resourceOp.accountId === focus[1], 'resource/not-found');
+                }
                 return consoleRelationships(context, directory, hosts.map(view => ({ view, access: this.control.consoleHostAccess(accountId, view, true),
                     settled: this.control.consoleHostSettled(view.host) })), phones, this.resources.list(accountId), this.nas.console(accountId, now), { accountId: focus[1], review: operation, saved: tagOrId === 'saved', botSaved: tagOrId === 'bot-saved' || tagOrId === 'bot-saved-first',
                     firstBotGrant: tagOrId === 'bot-saved-first', unchangedReview: tagOrId === 'review-unchanged',
-                    resourceOperation: resourceOp ?? undefined, error: relationshipError }, this.bots.consoleBotNodes(accountId, now), personalBotMap);
+                    resourceOperation: resourceOp ?? undefined, error: relationshipError }, this.bots.consoleBotNodes(accountId, now), botSummaries(directory));
             }
             // Admin root `/` now lands directly on the Actionable Overview Workbench.
             if (path === '/' || path === CONSOLE_ROUTES.overview || (sectionReceipt && !sectionReceipt[1])) {
                 const directory = accounts();
                 const resources = this.resources.list(accountId);
-                const offline = resources.filter(r => r.status === 'offline').map(r => `${link(`${hostPath(r.hostId)}/resources/${r.resourceId}`, r.displayName)} · 离线 · 最近上报 ${time(r.lastReportedAt)}`);
+                const offline = resources.filter(r => r.status === 'offline').map(r => `${link(`${hostPath(r.hostId)}/resources/${r.resourceId}`, r.displayName)} · ${code(r.hostId)} · ${code(r.resourceId)} · 离线 · 最近上报 ${time(r.lastReportedAt)}`);
                 const attention = offline.length || this.resources.operations(accountId).length
                     ? section('需要关注', list(offline, '暂无离线资源。'))
                         + section('最近资源访问变更', resourceChanges(this.resources.operations(accountId).slice(0, 3), resources, directory))
                     : '';
-                return consoleOverview(context, hosts, phones, operationViews(true), this.versionItems(), attention, this.bots.consoleBotNodes(accountId, now), this.trust ? trustOverviewBanner(this.trust.status()) : '', directory, receipt ?? undefined);
+                return consoleOverview(context, hosts, phones, operationViews(true), this.versionItems(), attention, this.bots.consoleBotNodes(accountId, now), this.trust ? trustOverviewBanner(this.trust.status()) : '', directory, receipt ?? undefined, hosts.map(view => ({ view, access: this.control.consoleHostAccess(accountId, view, true) })), operationViews().slice(0, 3), botSummaries(directory));
             }
             if (path === CONSOLE_ROUTES.devices || sectionReceipt?.[1] === 'devices') {
                 return consoleDevices(context, accounts(), hosts, phones, this.appVersions(), receipt ?? undefined);
@@ -395,7 +396,7 @@ export class PlatformWeb {
                 const report = this.versions.list({ product: 'app', registrationId: phone.registrationId, limit: 1 }).items[0];
                 return consolePhone(context, phone, phones, accounts(), phoneAuthorizations(phone.registrationId, instanceAccess()), report, receipt ?? undefined);
             }
-            return this.renderAccountPage(context, id, now, { receipt });
+            return this.renderAccountPage(context, id, now, { receipt, resourcesError: relationshipError?.message });
         });
     }
     saveNas(form, session) {
@@ -408,10 +409,14 @@ export class PlatformWeb {
         const resolveReturn = (fallback, tag) => {
             if (!returnTo)
                 return fallback;
+            if (tag && returnTo.base === CONSOLE_ROUTES.overview && isBotNodeId(form.nodeId))
+                return `${CONSOLE_ROUTES.bots}/${tag}#node-${form.nodeId}`;
             if (returnTo.base === CONSOLE_ROUTES.nas)
                 return `${CONSOLE_ROUTES.nas}/saved${returnTo.hash}`;
+            if (returnTo.base === userPath(form.workspaceAccount) && returnTo.hash === '#tab-resources')
+                return `${returnTo.base}#nas-saved`;
             if (returnTo.base === CONSOLE_ROUTES.bots || returnTo.base.startsWith(`${CONSOLE_ROUTES.bots}/`)) {
-                return `${returnTo.base}/${tag ?? 'saved'}${returnTo.hash}`;
+                return returnTo.base === CONSOLE_ROUTES.bots ? `${returnTo.base}/${tag ?? 'saved'}${returnTo.hash}` : `${returnTo.base}${returnTo.hash}`;
             }
             return `${returnTo.base}${returnTo.hash}`;
         };
@@ -427,13 +432,13 @@ export class PlatformWeb {
                     return resolveReturn(`${relationshipsPath}/${input.workspaceAccount}/saved#${input.resourceId}`);
                 }
                 case 'nas.path.set': {
-                    const input = exact(form, { ...fields, type: literal('nas.path.set'), hostId: hostIdCheck, enabled: review });
-                    this.nas.setPath(accountId, input.resourceId, input.hostId, input.enabled === 'yes');
+                    const input = exact(form, { ...fields, type: literal('nas.path.set'), hostId: hostIdCheck, enabled: review, expectedRevision: revision });
+                    this.nas.setPath(accountId, input.resourceId, input.hostId, input.enabled === 'yes', Number(input.expectedRevision));
                     return resolveReturn(`${relationshipsPath}/${input.workspaceAccount}/saved#${input.resourceId}`);
                 }
                 case 'nas.grant.set': {
-                    const input = exact(form, { ...fields, type: literal('nas.grant.set'), accountId: accountCheck, granted: review });
-                    this.nas.setGrant(accountId, input.resourceId, input.accountId, input.granted === 'yes');
+                    const input = exact(form, { ...fields, type: literal('nas.grant.set'), accountId: accountCheck, granted: review, expectedRevision: revision });
+                    this.nas.setGrant(accountId, input.resourceId, input.accountId, input.granted === 'yes', Number(input.expectedRevision));
                     return resolveReturn(`${relationshipsPath}/${input.workspaceAccount}/saved#${input.resourceId}`);
                 }
                 case 'bot.node.approval.set': {
@@ -448,10 +453,11 @@ export class PlatformWeb {
                     return resolveReturn(`${relationshipsPath}/${input.workspaceAccount}/bot-saved#${input.nodeId}`, 'saved');
                 }
                 case 'bot.node.status.set': {
-                    const input = exact(form, {
+                    const input = exactWithOptional(form, {
                         csrf: textCheck, workspaceAccount: accountCheck, type: literal('bot.node.status.set'),
                         nodeId: isBotNodeId, status: access, expectedRevision: revision, operationId: operationIdCheck,
-                    });
+                    }, { confirmNodeId: isBotNodeId });
+                    requirePlatform(input.status === 'revoked' ? input.confirmNodeId === input.nodeId : input.confirmNodeId === undefined);
                     this.bots.setNodeStatus(accountId, {
                         operationId: input.operationId, nodeId: input.nodeId,
                         status: input.status, expectedRevision: Number(input.expectedRevision),
@@ -624,7 +630,7 @@ export class PlatformWeb {
                 return { ...base, type, payload: { accountId: target, status } };
             }
             case 'registration.approval.set': {
-                const { target, approval } = exact(form, { ...phone, approval: review });
+                const { target, approval } = exactWithOptional(form, { ...phone, approval: review }, { verifiedFingerprint: fingerprintCheck });
                 return { ...base, type, payload: { registrationId: target, approved: approval === 'yes' } };
             }
             case 'registration.status.set': {
@@ -669,40 +675,43 @@ export class PlatformWeb {
      * Trust operator actions. Each calls the same TrustAuthority method as the planner
      * timer; emergency revocation additionally re-verifies the admin password.
      */
-    async trustAction(res, context, actor, form) {
+    async trustAction(res, context, actor, form, session) {
         const trust = this.trust;
         const who = `account:${actor.account.accountId}`;
-        const done = (result, message) => {
+        const done = (result) => {
             if (result.changed)
                 this.webhooks.notifyTrustHealth(result.previousLevel, result.status);
-            htmlResponse(res, 200, consoleTrust(context, result.status, { kind: 'notice', message }));
+            htmlResponse(res, 200, consoleTrust(context, result.status, trustActionBanner(result.status, form)));
         };
         try {
             this.store.rate(`trust:console:${actor.account.accountId}`, 10, 60_000);
             if (form.action === 'resign') {
                 exact(form, { csrf: textCheck, action: literal('resign') });
-                done(trust.resignNow(who), '已重签密钥集。');
+                done(trust.resignNow(who));
             }
             else if (form.action === 'run') {
                 exact(form, { csrf: textCheck, action: literal('run') });
-                const result = trust.run(who);
-                done(result, result.status.planner.lastError ? '规划器运行失败，详见状态。' : '规划器已运行。');
+                done(trust.run(who));
             }
             else if (form.action === 'rotate') {
                 const fields = exact(form, { csrf: textCheck, action: literal('rotate'), domain: (v) => v === 'dsh' || v === 'bot', confirm: literal('yes') });
-                done(trust.rotateNow(fields.domain, who), '已生成并预发布下一把密钥，24 小时后接替。');
+                done(trust.rotateNow(fields.domain, who));
             }
             else {
                 const fields = exact(form, { csrf: textCheck, action: literal('revoke'), kid: (v) => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v),
                     kidPrefix: textCheck, reason: textCheck, password: textCheck });
-                requirePlatform(fields.kidPrefix === fields.kid.slice(0, 12), 'request/invalid');
+                requirePlatform(fields.kidPrefix === fields.kid.slice(0, 12) && fields.reason.trim() && fields.reason.length <= 200, 'request/invalid');
                 await this.auth.confirmPassword(actor, fields.password, source);
-                done(trust.revoke(fields.kid, fields.reason, who), '密钥已撤销，替代密钥已启用。');
+                const current = this.auth.webPrincipal(session, false);
+                requirePlatform(current?.account.role === 'admin' && current.account.accountId === actor.account.accountId, 'permission/denied');
+                done(trust.revoke(fields.kid, fields.reason, who));
             }
         }
         catch (error) {
-            if (!(error instanceof PlatformHttpError) || error.status >= 500 && !(error instanceof SigningUnavailableError))
+            if (!(error instanceof PlatformHttpError) || error.code === 'permission/denied' || error.status >= 500 && !(error instanceof SigningUnavailableError))
                 throw error;
+            if (this.auth.webPrincipal(session, false)?.account.role !== 'admin')
+                throw new PlatformHttpError('permission/denied');
             const message = error.code === 'auth/invalid' ? '管理员密码不正确。' : error.code === 'operation/conflict' ? '已有待生效的密钥或该密钥已撤销。'
                 : error.code === 'rate/limited' ? '操作过于频繁，请稍后再试。' : error instanceof SigningUnavailableError ? `签名不可用：${error.reason}` : '请核对输入后重试。';
             htmlResponse(res, error.status, consoleTrust(context, trust.status(), { kind: 'error', message }));
@@ -760,6 +769,7 @@ export class PlatformWeb {
         }
         const dshConfigApi = dshConfigApiPath.exec(path);
         const operationPath = /^\/(?:api\/v1\/)?(?:admin\/)?operations\/(op_[A-Za-z0-9_-]{22})$/.exec(path);
+        const receiptPath = method === 'GET' && /^\/api\/v1\/admin\/operations\/(op_[A-Za-z0-9_-]{22})\/receipt$/.exec(path);
         const sessionInventoryPath = /^\/api\/v1\/admin\/instances\/(h_[0-9a-f]{32})\/unassigned-sessions$/.exec(path);
         const webhookEdit = webhookEditPage.exec(path);
         const webhookApi = webhookApiItem.exec(path);
@@ -781,7 +791,7 @@ export class PlatformWeb {
             || path === CONSOLE_ROUTES.logout || path === '/api/v1/auth/logout' || path === CONSOLE_ROUTES.changePassword || path === '/api/v1/me/password'
             || path === CONSOLE_ROUTES.changeProfile || path === PLATFORM_WEB_PROFILE_PATH
             || path === CONSOLE_ROUTES.createAccount || path === '/api/v1/admin/users' || accountAction || personalBotAction || botAccountApi || operationPath || sessionInventoryPath
-            || dshConfigApi || botReviewApi || path === CONSOLE_ROUTES.trustAction
+            || dshConfigApi || botReviewApi || receiptPath || path === CONSOLE_ROUTES.trustAction
             || ['/api/v1/admin/instances', '/api/v1/admin/registrations', '/api/v1/admin/bot-nodes', '/api/v1/admin/bot-operations', '/api/v1/admin/audit', '/admin/control', '/api/v1/admin/control-operations', relationshipControlPath].includes(path);
         if (!known)
             return false;
@@ -878,7 +888,7 @@ export class PlatformWeb {
             if (path === environmentPage)
                 renderEnvironmentPage(res, context);
             else if (webhookPage)
-                htmlResponse(res, 200, this.renderWebhooksPage(context, webhookEdit?.[1]));
+                htmlResponse(res, 200, this.renderWebhooksPage(context, webhookEdit?.[1], webhookEdit?.[2]));
             else if (path === PLATFORM_WEB_WEBHOOKS_PATH)
                 jsonResponse(res, 200, this.webhooks.list(accountId));
             else if (path === CONSOLE_ROUTES.skills) {
@@ -922,6 +932,14 @@ export class PlatformWeb {
             }
             else if (path === '/api/v1/admin/audit')
                 jsonResponse(res, 200, this.store.db.prepare('SELECT id,at,event,actor,subject,detail FROM platform_audit ORDER BY id DESC LIMIT 100').all());
+            else if (receiptPath) {
+                const id = receiptPath[1];
+                requirePlatform(operationIdCheck(id), 'resource/not-found');
+                const view = this.store.transaction(now => this.control.consoleOperation(accountId, id, now));
+                requirePlatform(view?.operation, 'resource/not-found');
+                jsonResponse(res, 200, { operationId: id, status: view.operation.status, tracking: view.deliveryTracking,
+                    deliveries: view.deliveries.map(delivery => delivery.state) });
+            }
             else if (operationPath) {
                 const id = operationPath[1];
                 if (html) {
@@ -941,14 +959,23 @@ export class PlatformWeb {
         }
         if (path === CONSOLE_ROUTES.trustAction) {
             requirePlatform(form && this.trust, 'request/invalid');
-            await this.trustAction(res, context, actor, form);
+            await this.trustAction(res, context, actor, form, session);
             return true;
         }
         const input = form ?? await jsonBody(req);
         if (groupDissolve) {
             if (form) {
                 const fields = exact(form, { csrf: textCheck, groupId: isBotGroupId, expectedRevision: positiveRevision });
-                this.bots.groups.adminDissolve(accountId, { groupId: fields.groupId, expectedRevision: Number(fields.expectedRevision) });
+                try {
+                    this.bots.groups.adminDissolve(accountId, { groupId: fields.groupId, expectedRevision: Number(fields.expectedRevision) });
+                }
+                catch (error) {
+                    if (!(error instanceof PlatformHttpError) || error.code !== 'revision/conflict')
+                        throw error;
+                    htmlResponse(res, error.status, page('群聊状态已变化', `<p role="alert">${code(fields.groupId)} 未解散。请重新核对群成员与修订。</p>
+            ${link(`${CONSOLE_ROUTES.bots}#shared-groups`, '返回跨账号群聊')}`, context, CONSOLE_ROUTES.bots));
+                    return true;
+                }
                 this.redirect(res, `${CONSOLE_ROUTES.bots}#shared-groups`);
             }
             else
@@ -984,7 +1011,7 @@ export class PlatformWeb {
                         ? (returnTo.base === CONSOLE_ROUTES.bots
                             ? `${CONSOLE_ROUTES.bots}/${result.isFirstEnableForAccount ? 'saved-first' : 'saved'}${returnTo.hash}`
                             : `${returnTo.base}${returnTo.hash}`)
-                        : `${userPath(targetId)}#tab-bots`;
+                        : `${userPath(targetId)}#${result.isFirstEnableForAccount ? 'bot-saved-first' : 'bot-saved'}`;
                     this.redirect(res, dest);
                 }
                 else if (form.type === 'dsh-config') {
@@ -993,13 +1020,13 @@ export class PlatformWeb {
                     this.control.botDsh.setConfigPolicy(accountId, { accountId: targetId, nodeId: fields.nodeId, hostId: fields.hostId,
                         expectedRevision: Number(fields.expectedRevision), expectedGrantRevision: Number(fields.expectedGrantRevision),
                         mandatory: fields.mandatory === 'yes' });
-                    this.redirect(res, `${userPath(targetId)}#tab-bots`);
+                    this.redirect(res, `${userPath(targetId)}#dsh-saved`);
                 }
                 else if (form.type === 'dsh-revoke') {
                     const fields = exact(form, { csrf: textCheck, type: literal('dsh-revoke'),
                         nodeId: isBotNodeId, hostId: hostIdCheck, expectedRevision: positiveRevision });
                     this.control.botDsh.adminRevoke(accountId, targetId, fields.nodeId, fields.hostId, Number(fields.expectedRevision));
-                    this.redirect(res, `${userPath(targetId)}#tab-bots`);
+                    this.redirect(res, `${userPath(targetId)}#dsh-revoked`);
                 }
                 else if (form.type === 'disable' || form.type === 'enable') {
                     const fields = exactWithOptional(form, {
@@ -1023,7 +1050,7 @@ export class PlatformWeb {
                     }
                     const dest = returnTo
                         ? (returnTo.base === CONSOLE_ROUTES.bots ? `${CONSOLE_ROUTES.bots}/saved${returnTo.hash}` : `${returnTo.base}${returnTo.hash}`)
-                        : `${userPath(targetId)}#tab-bots`;
+                        : `${userPath(targetId)}#${form.type === 'enable' ? 'bot-enabled' : 'bot-disabled'}`;
                     this.redirect(res, dest);
                 }
                 else {
@@ -1037,13 +1064,15 @@ export class PlatformWeb {
                     ? '派发策略未保存。请刷新页面，核对当前账号的电脑授权、所属节点和策略版本后重试。'
                     : form.type === 'dsh-revoke'
                         ? '撤销未完成。请刷新页面，核对工作台授权状态后重试。'
-                        : error.code === 'bot/personal-unavailable'
-                            ? '所选 Bot 节点尚未启用、尚未上报模型目录或暂不可用。'
-                            : error.code === 'permission/denied'
-                                ? '仅管理员账号可开启电脑控制权限。'
-                                : error.code === 'revision/conflict'
-                                    ? '策略或 Bot 状态已更新，请刷新页面后重试（已有 Bot 的账号不可直接切换节点）。'
-                                    : '请核对节点、权限、所选模型、默认模型与配额范围后重试。';
+                        : form.type === 'enable' || form.type === 'disable'
+                            ? `单个 Bot ${form.type === 'enable' ? '启用' : '停用'}未完成。请核对目标账号、原节点状态、Bot 登记和最新修订。`
+                            : error.code === 'bot/personal-unavailable'
+                                ? '所选 Bot 节点尚未启用、尚未上报模型目录或暂不可用。'
+                                : error.code === 'permission/denied'
+                                    ? '请核对管理权限和目标账号角色。仅管理员账号可开启电脑控制权限。'
+                                    : error.code === 'revision/conflict'
+                                        ? '策略或 Bot 状态已更新，请重读原账号。历史绑定仍会限制换节点，包括已删除或创建失败的记录。'
+                                        : '请核对节点、权限、所选模型、默认模型与配额范围后重试。';
                 htmlResponse(res, error.status, page('账号 Bot 设置未保存', `<p role="alert">${detail}</p><p>${link(`${userPath(targetId)}#tab-bots`, '返回账号 Bot 权限')}</p>`, context, CONSOLE_ROUTES.users));
             }
             return true;
@@ -1074,39 +1103,58 @@ export class PlatformWeb {
             return true;
         }
         if (form && webhookFormAction) {
+            const saving = path === WEBHOOK_CONSOLE_ROUTES.save;
+            const editing = isWebhookId(form.webhookId) ? form.webhookId : 'new';
             try {
-                if (path === WEBHOOK_CONSOLE_ROUTES.save) {
-                    const payload = this.parseWebhookForm(form);
-                    const saved = this.webhooks.save(accountId, payload);
-                    htmlResponse(res, 200, this.renderWebhooksPage(context, undefined, {
-                        kind: 'notice',
-                        message: `通知通道「${saved.webhook.name}」已保存。`,
-                    }));
-                }
-                else if (path === WEBHOOK_CONSOLE_ROUTES.delete) {
-                    const { webhookId } = exact(form, { csrf: textCheck, webhookId: isWebhookId });
-                    this.webhooks.remove(accountId, webhookId);
-                    htmlResponse(res, 200, this.renderWebhooksPage(context, undefined, {
-                        kind: 'notice',
-                        message: '通知通道已删除。',
-                    }));
+                requirePlatform(revision(form.revision));
+                const at = Number(form.revision);
+                let subject;
+                if (saving) {
+                    const result = this.store.transaction(now => {
+                        const options = this.webhookOptions(context, now, editing);
+                        requirePlatform(options.enabled, 'authority/unavailable');
+                        this.webhooks.checkConsoleRevision(accountId, options.edit?.webhookId ?? null, at);
+                        requirePlatform(form.snapshot === options.stamp(at), 'revision/conflict');
+                        const payload = parseWebhookForm(form, options.edit);
+                        const intent = options.stamp(at, payload);
+                        if (form.stage === 'preview') {
+                            return { html: consoleWebhooks(context, { ...options, preview: { payload, intent, form } }) };
+                        }
+                        requirePlatform(form.stage === 'save' && form.intent === intent, 'revision/conflict');
+                        const saved = this.webhooks.save(accountId, payload, { revision: at,
+                            confirmScope: form.confirmScope === 'yes', confirmReuse: form.confirmReuse === 'yes' });
+                        return { id: saved.webhook.webhookId };
+                    });
+                    if (result.html !== undefined) {
+                        htmlResponse(res, 200, result.html);
+                        return true;
+                    }
+                    subject = result.id;
                 }
                 else {
-                    const { webhookId } = exact(form, { csrf: textCheck, webhookId: isWebhookId });
-                    const result = await this.webhooks.test(accountId, webhookId);
-                    htmlResponse(res, 200, this.renderWebhooksPage(context, undefined, result.ok
-                        ? { kind: 'notice', message: `测试提醒已送达「${result.webhook.name}」。` }
-                        : { kind: 'error', message: `测试提醒未送达（错误码：${result.errorCode ?? 'network_error'}${result.httpStatus ? `，HTTP ${result.httpStatus}` : ''}）。请检查目标地址与密钥。` }));
+                    const { webhookId } = exact(form, { csrf: textCheck, webhookId: isWebhookId, revision });
+                    subject = webhookId;
+                    if (path === WEBHOOK_CONSOLE_ROUTES.delete)
+                        this.webhooks.remove(accountId, webhookId, at);
+                    else
+                        await this.webhooks.test(accountId, webhookId, undefined, at);
                 }
+                const event = saving ? (form.webhookId ? 'webhook.update' : 'webhook.create')
+                    : path === WEBHOOK_CONSOLE_ROUTES.delete ? 'webhook.delete' : 'webhook.test';
+                const receipt = this.store.db.prepare(`SELECT id FROM platform_audit WHERE actor=? AND subject=? AND event=? AND id>? ORDER BY id DESC LIMIT 1`)
+                    .get(accountId, subject, event, at);
+                requirePlatform(receipt, 'authority/unavailable');
+                const location = `${WEBHOOK_CONSOLE_ROUTES.list}/receipt/${receipt.id}#webhook-result`;
+                if (header(req, 'accept') === 'application/json')
+                    jsonResponse(res, 200, { location });
+                else
+                    this.redirect(res, location);
             }
             catch (error) {
-                if (!(error instanceof PlatformHttpError) || error.status >= 500)
-                    throw error;
-                const message = error.code === 'rate/limited'
-                    ? '已达到数量或频率限制，请稍后重试。'
-                    : '配置无效。请确认使用公网 HTTPS 地址、已选至少一项订阅事件，且 Gotify 通道填写了 App Token。';
-                htmlResponse(res, error.status, this.renderWebhooksPage(context, isWebhookId(form.webhookId) ? form.webhookId : undefined, {
-                    kind: 'error', message,
+                const status = error instanceof PlatformHttpError ? error.status : 503;
+                const draft = saving && status === 400 ? form : undefined;
+                htmlResponse(res, status, this.renderWebhooksPage(context, draft && editing, undefined, {
+                    error: webhookFailure(error, saving, this.webhooks.enabled), draft,
                 }));
             }
             return true;
@@ -1125,6 +1173,7 @@ export class PlatformWeb {
                 if (!(error instanceof PlatformHttpError) || error.status >= 500)
                     throw error;
                 const home = parsedReturn?.base === CONSOLE_ROUTES.nas || parsedReturn?.base === CONSOLE_ROUTES.bots || parsedReturn?.base.startsWith(`${CONSOLE_ROUTES.bots}/`)
+                    || parsedReturn && accountCheck(form.workspaceAccount) && parsedReturn.base === userPath(form.workspaceAccount) && parsedReturn.hash === '#tab-resources'
                     ? parsedReturn.base
                     : accountCheck(form.workspaceAccount) ? `${relationshipsPath}/${form.workspaceAccount}` : relationshipsPath;
                 const node = isNasResourceId(form.resourceId)
@@ -1134,8 +1183,10 @@ export class PlatformWeb {
                         : undefined;
                 const message = form.type?.startsWith('bot.')
                     ? 'Bot 节点或授权设置未保存。请核对当前状态、版本号与权限条件后重试。'
-                    : '关联设置未保存。请核对当前账号、实例和共享目录。';
-                htmlResponse(res, error.status, this.browserPage(context, home, undefined, { message, node }));
+                    : error.code === 'revision/conflict' ? '目录授权或路径已变化，旧设置未保存。请核对最新范围后重新确认。'
+                        : '关联设置未保存。请刷新后核对当前账号、实例和共享目录。';
+                htmlResponse(res, error.status, this.browserPage(context, home, undefined, { message, node,
+                    operationId: operationIdCheck(form.operationId) ? form.operationId : undefined }));
             }
             return true;
         }
@@ -1253,8 +1304,16 @@ export class PlatformWeb {
                     const current = this.auth.webPrincipal(session, false);
                     requirePlatform(current?.account.role === 'admin', 'permission/denied');
                     const currentAccountId = current.account.accountId;
+                    const accountPage = returnTo?.base.startsWith('/console/users/') ? returnTo.base.slice('/console/users/'.length) : undefined;
                     if (workspace)
-                        requirePlatform(this.auth.listAccounts(current).some(account => account.accountId === workspace), 'resource/not-found');
+                        requirePlatform(!returnTo && this.auth.listAccounts(current).some(account => account.accountId === workspace), 'resource/not-found');
+                    const scopedAccount = workspace ?? accountPage;
+                    if (form && scopedAccount && !(workspace && form.type === 'instance.approval.set')) {
+                        const registrationId = form.type?.startsWith('registration.') ? form.target : form.registrationId;
+                        const subject = registrationId ? this.control.registrations(currentAccountId, true).find(p => p.registrationId === registrationId)?.accountId
+                            : form.type?.startsWith('user.') ? form.target : form.accountId;
+                        requirePlatform(subject === scopedAccount, 'request/invalid');
+                    }
                     if (form?.type === 'resource.grant.set') {
                         const { operationId, target, accountId, resourceId, granted, expectedRevision } = exact(form, { csrf: textCheck, type: literal('resource.grant.set'),
                             operationId: operationIdCheck, target: hostIdCheck, resourceId: resourceIdCheck, accountId: accountCheck, granted: review, expectedRevision: revision });
@@ -1278,7 +1337,7 @@ export class PlatformWeb {
                     if (form && this.control.unchangedReview(intent))
                         return null;
                     return typeof intent.type === 'string' && intent.type.startsWith('user.')
-                        ? this.auth.submitUserOperation(current, intent) : this.control.submit(currentAccountId, intent);
+                        ? this.auth.submitUserOperation(current, intent) : this.control.submit(currentAccountId, intent, form ? { verifiedFingerprint: form.verifiedFingerprint } : undefined);
                 });
                 if (!operation && form) {
                     const target = form.target;
@@ -1334,7 +1393,8 @@ export class PlatformWeb {
                     this.store.audit(now, 'control.rejected', current.account.accountId, auditIdCheck(target) ? target : operationId, platformCanonicalJson({ operationId, reason: error.code }));
                 });
                 const reason = error instanceof ControlSyncPendingError ? '权限变更未提交。关联实例仍有操作等待 Bridge 回执，请先查看同步状态。'
-                    : error.code === 'revision/conflict' ? '权限变更未提交。页面已载入最新状态，请核对后再次确认。'
+                    : error.code === 'revision/conflict' ? workspace ? '权限变更未提交。页面已载入最新状态，请核对后再次确认。'
+                        : '权限变更未提交。请查看当前详情，核对最新修订后再确认。'
                         : error.code === 'account/last-admin' ? '必须保留至少一名有效管理员。'
                             : error.code === 'operation/conflict' ? '此操作与已有请求冲突。请先核对原操作和当前状态。'
                                 : error.code === 'instance/mode-blocked' ? '当前实例模式或支持的能力限制了此操作。'
@@ -1345,7 +1405,7 @@ export class PlatformWeb {
                     const work = this.auth.listAccounts(actor).some(account => account.accountId === workspace) ? `${relationshipsPath}/${workspace}` : relationshipsPath;
                     const node = host && form.type === 'resource.grant.set' && resourceIdCheck(form.resourceId) ? `${target}_${form.resourceId}`
                         : host || registrationCheck(target) ? target : undefined;
-                    htmlResponse(res, error.status, this.browserPage(context, work, undefined, { message: reason, node }));
+                    htmlResponse(res, error.status, this.browserPage(context, work, undefined, { message: reason, node, operationId }));
                     return true;
                 }
                 htmlResponse(res, error.status, page('控制请求被拒绝', `<p role="alert">${reason}</p>
@@ -1362,7 +1422,7 @@ export class PlatformWeb {
                 htmlResponse(res, 200, this.store.transaction(now => this.renderAccountPage(context, issueTargetAccountId, now, { issue })));
             }
             else {
-                htmlResponse(res, 200, consoleUsers(context, this.auth.listAccounts(actor), issue));
+                htmlResponse(res, 200, this.browserPage(context, CONSOLE_ROUTES.users, undefined, undefined, issue));
             }
         }
         else

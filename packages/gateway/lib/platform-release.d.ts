@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { type PlatformStore } from './platform-store.ts';
-import { type PlatformRelease, type ReleaseAuthorize, type ReleaseFeed, type ReleaseOperation, type ReleaseUploadKind } from './platform-release-contract.ts';
+import { type PlatformRelease, type ReleaseAuthorize, type ReleaseFeed, type ReleaseOperation, type ReleaseProduct, type ReleaseUploadKind } from './platform-release-contract.ts';
 import { type ApkSignatureConfig, type ApkSignatureVerifier } from './platform-apk-signature.ts';
 import { type StoredBlob } from './platform-release-files.ts';
 import { type ReleaseDownloadListener } from './platform-release-public.ts';
@@ -39,6 +39,9 @@ export declare class PlatformReleaseCatalog {
         feeds: ReleaseFeed[];
     };
     getRelease(releaseId: string): PlatformRelease;
+    requireConsoleDraftWrite(product: ReleaseProduct): void;
+    consoleLiveDigest(product: ReleaseProduct): string | null | 'invalid' | 'unreadable';
+    consoleOperationTarget(operationId: string): string | null;
     botUpgradeCandidate(releaseId: string, currentReference: string): {
         manifest: import("@dsh-mobile/protocol").SignedReleaseManifest;
         releaseRevision: number;

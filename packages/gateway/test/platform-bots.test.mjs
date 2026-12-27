@@ -1250,8 +1250,9 @@ test('personal Bot creation: eligibility, signed node apply, owner-only access, 
   const signingKeyPair = generateKeyPairSync('ed25519');
   const keyPath = join(root, 'signer.pem');
   writeFileSync(keyPath, pemKey(signingKeyPair), { mode: 0o600 });
-  assert.equal((await runCli(root, 'init', ['platform-init', '--data-dir', dataDir, '--origin', origin,
-    '--witness', witnessPath, '--signing-key-file', keyPath])).code, 0);
+  const initialized = await runCli(root, 'init', ['platform-init', '--data-dir', dataDir, '--origin', origin,
+    '--witness', witnessPath, '--signing-key-file', keyPath]);
+  assert.equal(initialized.code, 0, initialized.stderr);
   const boot = await runCli(root, 'bootstrap', ['platform-bootstrap', '--data-dir', dataDir, '--origin', origin,
     '--witness', witnessPath, '--username', 'admin', '--display-name', 'Admin']);
   assert.equal(boot.code, 0, boot.stderr);

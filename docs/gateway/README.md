@@ -3,6 +3,7 @@
 状态为当前维护。Gateway 使用 Node.js 和 SQLite，提供账号与设备审核、实例控制、手机 overlay 登记、版本库存及管理台发布。App 业务流量经 Tailnet 直连 Bridge，更新流量使用 Gateway 的平台公网入口。旧 APK 快照可通过独立的只读分发入口继续提供。
 
 - [开发、日常运维与恢复](operations.md)
+- [登录、账号与设备](operations.md#管理设备与账号) · [通知通道](operations.md#独立推送) · [研发环境](operations.md#本人研发环境) · [技能中心](operations.md#技能中心) · [网页验收边界](../shared/feature-matrix.md#gateway-网页管理台-cet-028)
 - [Bot 单节点升级](operations.md#bot-单节点升级) · [未知结果核查与结案](operations.md#unknown-人工核查与结案)
 - [独立本地审核的节点授权与诊断](operations.md#独立本地审核) · [CET-075 已确认设计](../开发设计/CET-075%20【Bot】独立本地审核模型与增量部署.md)
 - [公网配置、systemd 与 Compose](../../deploy/README.md)

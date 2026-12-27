@@ -183,10 +183,14 @@ test('operation actions follow live phase, actor, deadline and lock through refr
   assert.match(queued, /uop_example\/cancel/);
   for (const phase of ['cancel-requested', 'accepted', 'draining', 'running', 'verifying']) {
     const page = html({ ...op, phase });
-    assert.match(page, new RegExp(`data-operation="${phase}" open`));
+    assert.match(page, new RegExp(`data-operation="${phase}" data-drawer`));
+    assert.match(page, /锁定中/);
     assert.doesNotMatch(page, /\/cancel"|\/preflight"|已取消|\/resolve"/);
   }
-  const unknown = html({ ...op, phase: 'unknown', errorCode: '<timeout>', rollbackReference: 'rp_1' });
+  const stale = html({ ...op, phase: 'unknown' });
+  assert.match(stale, /严格晚于转未知时刻/);
+  assert.doesNotMatch(stale, /\/resolve"/);
+  const unknown = html({ ...op, phase: 'unknown', updatedAt: now - 5001, errorCode: '<timeout>', rollbackReference: 'rp_1' });
   for (const text of ['role="alert"', 'uop_example/resolve', 'observedVersion', 'observedReference', 'evidenceDigest', 'name="note"', '&lt;timeout&gt;', 'rp_1']) assert.ok(unknown.includes(text), text);
   assert.doesNotMatch(unknown, /\/preflight"|\/cancel"|<timeout>/);
   const resolved = html({ ...op, phase: 'resolved', resolutionNote: '<note>', observedVersion: '1.9.0' });
@@ -196,29 +200,39 @@ test('operation actions follow live phase, actor, deadline and lock through refr
   assert.match(html({ ...op, phase: 'rolled-back', rollbackReference: 'rp_1' }), /已核验回滚[\s\S]*恢复点 <code>rp_1/);
 });
 
+function upgradeClient({ panel, form, ...env }) {
+  const toolbar = { querySelector: () => ({ addEventListener() {} }) };
+  const center = { dataset: { requestToken: 'token' }, querySelector: () => toolbar, querySelectorAll: () => panel ? [panel] : [] };
+  runInNewContext(UPGRADE_SCRIPT, { AbortSignal, window: { addEventListener() {} },
+    document: { getElementById: id => id === 'bot-upgrades' ? center : id === panel?.id ? panel : null,
+      querySelectorAll: name => form && name === 'form[data-upgrade]' ? [form] : [], createElement: () => ({}) }, ...env });
+}
+
 test('client sends one canonical CSRF request, clears password and recovers only an operation ID, never retries ambiguous requests', async () => {
   let submit, hash, reloads = 0, request;
   const button = { disabled: true }, password = { value: 'secret' }, status = {};
-  const form = { action: '/api/v1/admin/upgrades', querySelector: name => name === 'button' ? button : name === '[role=status]' ? status : password,
+  const id = 'uop_' + 'A'.repeat(22);
+  const form = { action: '/api/v1/admin/upgrades', closest: () => null, querySelectorAll: () => [button],
+    querySelector: name => name.startsWith('button') ? button : name === '[role=status]' ? status : password,
     addEventListener: (name, cb) => { assert.equal(name, 'submit'); submit = () => cb({ preventDefault() {} }); } };
-  const center = { dataset: { requestToken: 'token' }, querySelectorAll: name => name.startsWith('form') ? [form] : [] };
   let response = { ok: false, json: () => ({ error: 'auth/invalid' }) };
-  runInNewContext(UPGRADE_SCRIPT, { document: { getElementById: () => center },
-    FormData: class { constructor() { return [['password', password.value], ['operationId', 'uop_1']]; } },
+  const start = () => upgradeClient({ form,
+    FormData: class { constructor() { return [['password', password.value], ['operationId', id], ['targetId', 'nodeB']]; } },
     fetch: (path, options) => { request = { path, options }; return response; },
-    history: { replaceState: (_, __, url) => { hash = url; } }, location: { reload: () => { reloads++; } } });
+    history: { replaceState: (_, __, url) => { hash = url; } }, location: { hash: '', reload: () => { reloads++; } } });
+  start();
   await submit();
-  assert.equal(request.options.body, '{"operationId":"uop_1","password":"secret"}');
+  assert.equal(request.options.body, `{"operationId":"${id}","password":"secret","targetId":"nodeB"}`);
   assert.equal(request.options.headers['X-CSRF-Token'], 'token');
   assert.equal(request.path, form.action);
   assert.equal(password.value, '');
   assert.match(status.textContent, /auth\/invalid/);
   assert.equal(reloads, 0);
-  response = { ok: true, json: () => ({ operationId: 'uop_1' }) };
+  response = { ok: true, json: () => ({ operationId: id, targetId: 'nodeB' }) };
   await Promise.all([submit(), submit()]);
   assert.equal(reloads, 1);
-  assert.equal(hash, '#uop_1');
-  button.disabled = false;
+  assert.equal(hash, '#' + id);
+  start();
   response = undefined;
   await submit();
   assert.equal(button.disabled, true);
@@ -228,16 +242,16 @@ test('client sends one canonical CSRF request, clears password and recovers only
 
 test('deep link opens the real event timeline and a phase change suppresses stale actions', async () => {
   const status = {}, button = {}, children = [];
-  const timeline = { hasAttribute: () => false, setAttribute() {}, removeAttribute() {}, append: child => children.push(child) };
-  const panel = { id: 'uop_1', dataset: { operation: 'queued' }, open: false,
-    querySelector: key => key === 'ol' ? timeline : status, querySelectorAll: () => [button], addEventListener() {} };
-  const center = { querySelectorAll: name => name.startsWith('details') ? [panel] : [] };
-  const op = { operationId: panel.id, phase: 'cancel-requested', events: [{ seq: 10, at: now, actor: 'admin', phase: 'cancel-requested', detail: '<script>fixture</script>' }] };
+  const timeline = { replaceChildren() { children.length = 0; }, append: child => children.push(child) };
+  const panel = { id: 'uop_' + 'B'.repeat(22), dataset: { operation: 'queued', updated: String(now), target: 'nodeB' }, open: true,
+    querySelector: key => key === 'ol' ? timeline : key === 'summary' ? { getAttribute: () => null } : status,
+    querySelectorAll: () => [button], addEventListener() {} };
+  const op = { operationId: panel.id, targetId: 'nodeB', phase: 'cancel-requested', events: [{ seq: 10, at: now, actor: 'admin', phase: 'cancel-requested', detail: '<script>fixture</script>' }] };
   let request;
-  runInNewContext(UPGRADE_SCRIPT, { document: { getElementById: () => center, createElement: () => ({}) }, location: { hash: '#uop_1' },
+  upgradeClient({ panel, location: { hash: '#' + panel.id },
     fetch: url => { request = url; return { ok: true, json: () => op }; } });
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(request, '/api/v1/admin/upgrades/uop_1');
+  assert.equal(request, '/api/v1/admin/upgrades/' + panel.id);
   assert.equal(panel.open, true);
   assert.equal(children.length, 1);
   assert.match(children[0].textContent, /#10.*cancel-requested.*<script>fixture/);

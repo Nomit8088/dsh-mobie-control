@@ -74,15 +74,18 @@ export class PlatformResources {
             const account = admin ? filter.accountId ?? null : actor;
             const rows = this.store.db.prepare(`SELECT r.* FROM platform_resource_registrations r WHERE (? IS NULL OR host_id=?) AND
         (? IS NULL OR EXISTS(SELECT 1 FROM platform_resource_grants g WHERE g.host_id=r.host_id AND g.resource_id=r.resource_id AND account_id=?
-        AND (applied=1 OR desired=1 OR pending_id IS NOT NULL))) ORDER BY host_id,display_name,resource_id`).all(filter.hostId ?? null, filter.hostId ?? null, account, account);
-            const grants = this.store.db.prepare(`SELECT account_id,desired,applied,pending_id FROM platform_resource_grants
-        WHERE host_id=? AND resource_id=? AND (? IS NULL OR account_id=?) ORDER BY account_id`);
+        AND (applied=1 OR (? AND pending_id IS NOT NULL)))) ORDER BY host_id,display_name,resource_id`).all(filter.hostId ?? null, filter.hostId ?? null, account, account, Number(admin));
+            const grants = this.store.db.prepare(`SELECT g.account_id,g.desired,g.applied,g.pending_id,o.state FROM platform_resource_grants g
+        LEFT JOIN platform_resource_operations o ON o.operation_id=g.pending_id
+        WHERE g.host_id=? AND g.resource_id=? AND (? IS NULL OR g.account_id=?) ORDER BY g.account_id`);
             return rows.map(row => {
                 const hostId = String(row.host_id), resourceId = String(row.resource_id);
-                const status = row.status === 'online' && (this.control.hostContact(hostId, now).contact !== 'online' || !this.control.hostShareKey(hostId)) ? 'offline' : row.status;
-                return { hostId, resourceId, displayName: String(row.display_name), resourceType: String(row.resource_type), status,
+                const hostApproved = !!this.control.hostShareKey(hostId);
+                const status = row.status === 'online' && (this.control.hostContact(hostId, now).contact !== 'online' || !hostApproved) ? 'offline' : row.status;
+                return { hostId, hostApproved, resourceId, displayName: String(row.display_name), resourceType: String(row.resource_type), status,
                     revision: Number(row.revision), lastReportedAt: Number(row.reported_at), grants: grants.all(hostId, resourceId, admin ? null : actor, actor).map(g => ({
-                        accountId: String(g.account_id), desired: !!g.desired, applied: !!g.applied, pendingOperationId: g.pending_id
+                        accountId: String(g.account_id), desired: !!g.desired, applied: !!g.applied, pendingOperationId: g.pending_id,
+                        pendingState: !g.pending_id ? null : g.state === 'pending' ? 'pending' : 'unknown'
                     })) };
             });
         });

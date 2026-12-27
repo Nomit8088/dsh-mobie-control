@@ -6,6 +6,8 @@ Gateway 是独立的 Node.js + SQLite 服务。`platform-start` 运行账号、�
 
 首次有效受管端点登记的 v25 兼容限制见[运维说明](../../docs/gateway/operations.md)。
 
+[网页管理台](../../docs/gateway/operations.md#管理设备与账号)按当前登录进入个人中心或管理员概览。查看[原操作回执](../../docs/shared/platform.md#网页管理台回执)、[个人研发环境](../../docs/shared/platform.md#个人研发环境)和[兼容与回退](../../docs/shared/compatibility.md#网页管理台兼容性)。运行 `pnpm test:gateway` 时最多并行三个测试文件，减少多个浏览器、签名与 CLI 夹具之间的资源争用。
+
 当前源码版本为 **0.2.0**，产品 tag 形如 `gateway/vX.Y.Z`。[版本源](package.json) · [独立发布规范](../../docs/releases.md)
 
 ## 构建与检查

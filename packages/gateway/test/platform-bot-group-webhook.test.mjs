@@ -329,7 +329,13 @@ test('additive migration upgrades pre-Stage-4 webhook table seamlessly without d
 
 test('Bot independent filtering, group webhooks, shared sender exclusion, revocation, and legacy compatibility work end-to-end', async t => {
   const root = mkdtempSync(join(tmpdir(), 'cetus-wh-e2e-'));
-  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const hold = Promise.withResolvers();
+  let server;
+  t.after(async () => {
+    hold.resolve();
+    try { await server?.close(); }
+    finally { rmSync(root, { recursive: true, force: true, maxRetries: 5 }); }
+  });
   const dataDir = join(root, 'authority');
   const dbPath = join(dataDir, 'platform.sqlite');
   const witnessPath = join(root, 'witness', 'witness.sqlite');
@@ -348,18 +354,17 @@ test('Bot independent filtering, group webhooks, shared sender exclusion, revoca
   let holdDelivery = null;
   const webhookTransport = {
     async send(req) {
-      if (holdDelivery) await holdDelivery;
       delivered.push({ url: req.url, headers: req.headers, body: JSON.parse(req.body) });
+      if (holdDelivery) await holdDelivery;
       return { ok: true, status: 200, body: '{}' };
     },
   };
 
-  const server = await startPlatform({
+  server = await startPlatform({
     dbPath, witnessPath, origin, signingKey: pemKey(signingKey), port: 0, clock,
     trustPlannerIntervalMs: 0,
     webhookPush: { enabled: true, transport: webhookTransport },
   });
-  t.after(() => server.close());
 
   const csrfPre = await sendHttp(server.port, 'GET', '/api/v1/auth/web-csrf');
   const preCookie = csrfPre.headers['set-cookie'][0].split(';')[0];
@@ -592,6 +597,8 @@ test('Bot independent filtering, group webhooks, shared sender exclusion, revoca
   assert.equal(delivered.some(d => d.url === 'https://hooks.example.com/alice-group'), false);
 
   // Personal group confirm-request for Alice -> Alice receives, zero private title leaked
+  // Keep this dispatch in flight so the next event is still queued at revocation.
+  holdDelivery = hold.promise;
   const personalConfirmEventId = makeBotGroupPushEventId(nodeId, 'grp_secret_99', 'bot/group-confirm-request', 'cfm_pg', sha256Hex);
   assert.equal((await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_GROUP_PUSH_EVENTS_PATH, {
     nodeId, nodeKey,
@@ -609,8 +616,6 @@ test('Bot independent filtering, group webhooks, shared sender exclusion, revoca
   assert.equal(pgBody.group.displayName, '个人群聊');
 
   // Revoking a queued group webhook invalidates it before dispatch
-  let releaseHold;
-  holdDelivery = new Promise(resolve => { releaseHold = resolve; });
   const beforeCount = delivered.length;
   const revokedEventId = makeBotGroupPushEventId(nodeId, 'grp_secret_99', 'bot/group-confirm-request', 'cfm_revoke', sha256Hex);
   assert.equal((await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_GROUP_PUSH_EVENTS_PATH, {
@@ -629,9 +634,15 @@ test('Bot independent filtering, group webhooks, shared sender exclusion, revoca
       eventId: revokedEventId, expiresAt: now + 120_000,
     },
   })).json.state, 'revoked');
-  releaseHold();
   holdDelivery = null;
-  await delay(400);
+  hold.resolve();
+  const ledger = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const row = ledger.prepare('SELECT state,attempts,dispatched_at FROM platform_bot_group_webhook_deliveries WHERE event_id=?').get(revokedEventId);
+    assert.equal(row.state, 'invalidated');
+    assert.equal(row.attempts, 0);
+    assert.equal(row.dispatched_at, null);
+  } finally { ledger.close(); }
   assert.equal(delivered.length, beforeCount);
 
   // Removing Carol from the shared group stops future deliveries and invalidates any pending webhook row.

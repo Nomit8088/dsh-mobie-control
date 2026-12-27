@@ -1,7 +1,7 @@
 import type { PlatformAccount } from './platform-auth.ts';
 import type { ConsoleBotNodeView } from './platform-bots.ts';
 import { type ConsoleContext } from './platform-console.ts';
-import type { ConsoleHost, ConsoleHostAccess, ConsoleOperation, ConsolePhone } from './platform-control.ts';
+import { type ConsoleHost, type ConsoleHostAccess, type ConsoleOperation, type ConsolePhone } from './platform-control.ts';
 import type { ConsoleNas } from './platform-nas.ts';
 import type { ResourceOperation, ResourceView } from './platform-resources.ts';
 export declare const relationshipsPath = "/console/relationships";
@@ -22,6 +22,7 @@ type RelationshipSelection = {
     error?: {
         message: string;
         node?: string;
+        operationId?: string;
     };
 };
 export type RelationshipPersonalBotSummary = {

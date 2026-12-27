@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 /** Last tracked Gateway build without the P8 setup channel. The working `lib` is rebuilt from source, so it cannot stand in for it. */
 export const PRE_SETUP_COMMIT = 'cdc72141559fdb7b7f1a4084057faf676607185d';
@@ -19,7 +19,7 @@ export async function preSetupGateway(t) {
   const dir = await mkdtemp(join(pkg, '.baseline-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   execFileSync('tar', ['-x', '-C', dir], { input: git('archive', '--prefix=lib/', `${PRE_SETUP_COMMIT}:packages/gateway/lib`) });
-  const load = name => import(join(dir, 'lib', name));
+  const load = name => import(pathToFileURL(join(dir, 'lib', name)).href);
   return {
     PlatformApi: (await load('platform-api.js')).PlatformApi, PlatformSigning: (await load('platform-signing.js')).PlatformSigning,
     PlatformStore: (await load('platform-store.js')).PlatformStore, platformServices: (await load('platform-server.js')).platformServices,

@@ -1,7 +1,8 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { BOT_REVIEW_SCRIPT } from './platform-console-bot-review.ts';
-import { RESOURCE_DRAWER_SCRIPT } from './platform-console-resource-script.ts';
-import { CONSOLE_FILTER_SCRIPT } from './platform-console-filter-script.ts';
+import { NAS_DIRECTORY_SCRIPT, RESOURCE_DRAWER_SCRIPT } from './platform-console-resource-script.ts';
+import { WEBHOOK_SCRIPT } from './platform-console-webhook-script.ts';
+import { BOT_POLICY_SCRIPT } from './platform-console-policy-script.ts';
 import { RELATIONSHIP_SCRIPT } from './platform-console-relationship-script.ts';
 import { CONSOLE_UI_SCRIPT } from './platform-console-ui-script.ts';
 import { LIBRARY_SCRIPT, SKILLS_SCRIPT } from './platform-console-skills.ts';
@@ -146,7 +147,8 @@ export function checkCsrf(expected: string | null, supplied: unknown): void {
 
 const defaultPolicy = "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
-const consoleScripts = [CONSOLE_UI_SCRIPT, RESOURCE_DRAWER_SCRIPT, CONSOLE_FILTER_SCRIPT, RELATIONSHIP_SCRIPT, SKILLS_SCRIPT, LIBRARY_SCRIPT, BOT_REVIEW_SCRIPT].map(script => ({
+const consoleScripts = [CONSOLE_UI_SCRIPT, RESOURCE_DRAWER_SCRIPT, NAS_DIRECTORY_SCRIPT, RELATIONSHIP_SCRIPT,
+  SKILLS_SCRIPT, LIBRARY_SCRIPT, BOT_REVIEW_SCRIPT, WEBHOOK_SCRIPT, BOT_POLICY_SCRIPT].map(script => ({
   markup: `<script>${script}</script>`, source: `'sha256-${createHash('sha256').update(script).digest('base64')}'`,
 }));
 

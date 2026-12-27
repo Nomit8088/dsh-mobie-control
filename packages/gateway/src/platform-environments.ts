@@ -15,6 +15,13 @@ const target = (accountId: string, targetId: string) => ({ targetKind: 'host' as
 const tables = { host: 'platform_environment_hosts', template: 'platform_environment_templates', instance: 'platform_environment_instances' };
 type Records = { host: EnvironmentHost; template: EnvironmentTemplate; instance: EnvironmentInstance };
 export type HostActor = { hostId: string; keyFingerprint: string };
+// Web-only recovery. The two channels negotiate independently, including on readback.
+export const environmentReceiptPath = '/api/v1/me/resources/environments/receipt';
+export const setupReceiptPath = '/api/v1/me/resources/environments/setup/receipt';
+export type SetupAction = 'prepare' | 'apply' | 'cancel' | 'resume' | 'attest';
+type ReceiptQuery = { operationId: string; digest: string } & (
+  { method: 'save' } | { method: SetupAction; hostId: string; instanceId: string; runId?: string }
+);
 export function page<T>(items: T[], scope: string, input: { cursor?: string; limit?: number }, identity: (item: T) => string) {
   const token = (item: T) => environmentDigest([scope, identity(item)]);
   const start = input.cursor ? items.findIndex(i => token(i) === input.cursor) + 1 : 0;
@@ -61,17 +68,45 @@ export class PlatformEnvironments {
       requirePlatform(binding && this.bound(account, host, binding), 'permission/denied');
     }
   }
+  private operation(subject: string, method: string, operationId: string, digest: string) {
+    const old = this.db.prepare('SELECT digest,receipt FROM platform_environment_operations WHERE subject=? AND method=? AND operation_id=?')
+      .get(subject, method, operationId);
+    if (!old) return null;
+    requirePlatform(old.digest === digest, 'operation/conflict');
+    const receipt = JSON.parse(String(old.receipt));
+    requirePlatform(receipt && typeof receipt === 'object', 'operation/conflict');
+    return receipt;
+  }
+  /** Absence is a snapshot, never a new operation. Never return a saved request, plan or approval token. */
+  receipt(actor: SkillActor, query: ReceiptQuery, now: number) {
+    const { accountId, subject } = skillSubject(this.store, actor, now);
+    const { method, operationId, digest } = query;
+    const result = this.operation(subject, method === 'save' ? method : 'setup-' + method, operationId, digest);
+    if (query.method === 'save') {
+      if (!result || result.id.startsWith('et_')) this.authorizeTemplate(accountId, result?.id, now);
+      else {
+        const value = this.rows(accountId, result.id.startsWith('ei_') ? 'instance' : 'host', result.id)[0];
+        requirePlatform(value && this.bound(accountId, value.hostId, this.binding(accountId, value.hostId, now)), 'permission/denied');
+      }
+      return { ...query, receipt: result && { id: result.id, revision: result.revision } };
+    }
+    const { hostId, instanceId, runId } = query;
+    requirePlatform(this.rows(accountId, 'instance', instanceId)[0]?.hostId === hostId
+      && this.bound(accountId, hostId, this.binding(accountId, hostId, now)), 'permission/denied');
+    if (result && runId) requirePlatform(result.runId === runId, 'operation/conflict');
+    if (result || runId) requirePlatform(this.db.prepare('SELECT 1 FROM platform_environment_setup_runs WHERE account_id=? AND host_id=? AND instance_id=? AND id=?')
+      .get(accountId, hostId, instanceId, result?.runId ?? runId), 'permission/denied');
+    return { ...query, receipt: result && { runId: result.runId, state: result.state, ...(result.resume ? { resume: result.resume } : {}) } };
+  }
   write(subject: string, method: string, input: { operationId: string }, apply: () => object,
     authorizeReplay?: (id: string) => void, replay?: (receipt: Record<string, unknown>) => object) {
     const args = [subject, method, input.operationId], digest = environmentDigest(input);
-    const old = this.db.prepare('SELECT digest,receipt FROM platform_environment_operations WHERE subject=? AND method=? AND operation_id=?').get(...args);
-    if (old) {
-      requirePlatform(old.digest === digest, 'operation/conflict');
-      const receipt = JSON.parse(String(old.receipt));
-      authorizeReplay?.(receipt.id);
+    const previous = this.operation(subject, method, input.operationId, digest);
+    if (previous) {
+      authorizeReplay?.(previous.id);
       // The stored receipt identifies the operation; a caller that must decide again (setup report `control`)
       // supplies its own replay result instead of inheriting a decision made in the past.
-      return replay ? replay(receipt) : receipt;
+      return replay ? replay(previous) : previous;
     }
     const receipt = apply();
     this.db.prepare('INSERT INTO platform_environment_operations VALUES (?,?,?,?,?)').run(...args, digest, json(receipt));
@@ -186,7 +221,7 @@ export class PlatformEnvironments {
       for (const value of this.rows(a, 'template')) if (!input.projectId || value.projectId === input.projectId) items.push({ kind: 'template', value });
     }
     for (const [hostId, binding] of hosts) {
-      items.push({ kind: 'candidate', value: { hostId } });
+      items.push({ kind: 'candidate', value: { hostId, displayName: this.control.hostDisplayName(hostId) } });
       const host = this.rows(a, 'host', hostId)[0];
       if (host) items.push({ kind: 'host', value: host });
       for (const value of this.rows(a, 'instance')) if (value.hostId === hostId && (!input.projectId || value.projectId === input.projectId))

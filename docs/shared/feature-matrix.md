@@ -1,5 +1,13 @@
 # 功能现状与环境依赖
 
+## Gateway 网页管理台 CET-028
+
+本轮基于 `3abff1b1` 的工作区修改。Windows 以临时 SQLite、回环服务、受控 HTTP 响应和系统 Chrome 验证[三种身份与登录](../../packages/gateway/test/cet028-console.test.mjs)、[设备与逐机授权](../../packages/gateway/test/cet028-control.test.mjs)、[拓扑和资源](../../packages/gateway/test/cet028-assets.test.mjs)、[Bot 管理](../../packages/gateway/test/cet028-bots.test.mjs)、[独立审核](../../packages/gateway/test/cet075-console.test.mjs)、[技能](../../packages/gateway/test/platform-console-skills.test.mjs)、[通知](../../packages/gateway/test/cet028-webhooks.test.mjs)、[环境回执](../../packages/gateway/test/cet028-environment.test.mjs)和[运维边界](../../packages/gateway/test/cet028-ops.test.mjs)。复跑使用 `pnpm build:gateway`、`pnpm typecheck:gateway`、`pnpm test:gateway`。回归需要浏览器、OpenSSL 和 APK 验签工具，受限环境可能跳过文件符号链接用例。
+
+Windows 上使用 Node.js 26.15.1、pnpm 11.7.0、Playwright 1.65.1 和 Chrome 159。构建与类型检查通过。网关全量 539 项通过 537 项、失败 0 项，工作进程清理与发布目录两项因文件符号链接权限跳过。包括[两种技能模式的回执和冲突](../../packages/gateway/test/cet028-skills.test.mjs)。使用 JDK 17 和 Android Build Tools 36.0.0 完成临时 APK 验签，37.0.0 的输出格式未通过现有解析器。独立的 [Bot Runtime 派发来源测试](../../packages/bot-runtime/test/dispatch-config-round2.test.mjs) 在退出时清理临时 SQLite 目录出现 `EPERM`，另行跟踪。
+
+本机覆盖键盘、浏览器模拟触控、无障碍语义树、禁用存储和无脚本基础路径。端侧回执、通知收件端、硬件状态与异常由夹具提供。实际读屏、手机输入法、网络入网、目标电脑、真实挂载、在用技能库、真实第三方投递、节点升级及故障恢复待独立验收。未部署。[操作指南](../gateway/operations.md#管理设备与账号) · [兼容性](compatibility.md#网页管理台兼容性)
+
 ## Bridge 原生市场 P3-A
 
 `06d19458` 对应 `0.2.0` 迁移基线。Windows 执行 `pnpm test:release`、Gateway 专项和正式构建。Linux / WSL2 的独立 DSH `0.3.0-rc.4` 运行[市场探针](../../tools/bridge-probe/README.md#p3-a-市场安装和升级)，覆盖 Git 子目录、市场兼容判断、临时签名与实装比对、激活异常恢复、重启以及链接迁移边界。[宿主事实](implementation-facts.md#p3-a-原生市场)记录确认与失败语义。

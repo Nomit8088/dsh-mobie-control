@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
-import { parseEnvironmentRequest, platformCanonicalJson } from '@dsh-mobile/protocol';
+import { environmentDigest, parseEnvironmentRequest, platformCanonicalJson } from '@dsh-mobile/protocol';
+import { environmentReceiptPath } from '../src/platform-environments.ts';
 import { PlatformWeb, platformWebSession } from '../src/platform-web.ts';
 import { safeHeaders } from '../src/platform-http-wire.ts';
 
@@ -63,16 +64,21 @@ test('personal console paginates, edits each kind, isolates paths and drops stal
     calls.push({ path: url.pathname, method: req.method(), headers: req.headers(), data, body: req.postData() });
     const headers = mode === 'legacy' ? {} : { 'x-cetus-environments': 'environments/v1' };
     if (mode === 'denied') return route.fulfill({ status: 403, headers, json: { error: 'permission/denied', detail: 'SECRET' } });
+    if (url.pathname === environmentReceiptPath) {
+      assert.deepEqual(data, { method: 'save', operationId: saves.at(-1).operationId, digest: environmentDigest(saves.at(-1)) });
+      return route.fulfill({ headers, json: { ...data, receipt: null } });
+    }
     if (url.pathname === api + 'save') {
       saves.push(data);
       if (mode === 'lost') return route.abort();
       if (mode === 'conflict') return route.fulfill({ status: 409, headers, json: { error: 'revision/conflict' } });
-      return route.fulfill({ headers, json: { id: 'new', revision: data.expectedRevision + 1 } });
+      const id = data.kind === 'host' ? data.value.hostId : data.kind === 'template' ? data.value.templateId ?? 'et_' + 'e'.repeat(32) : data.value.instanceId ?? 'ei_' + 'f'.repeat(32);
+      return route.fulfill({ headers, json: { id, revision: data.expectedRevision + 1 } });
     }
     if (mode === 'empty') return route.fulfill({ headers, json: { items: [] } });
     if (mode === 'initial') return route.fulfill({ headers, json: { items: [{ kind: 'candidate', value: { hostId } }] } });
     const json = data.cursor ? { items: [{ kind: 'host', value: host }, { kind: 'instance', value: instance,
-      environmentRevision: 4, stale: mode === 'stale', readiness: { inspect: 'ready', test: 'blocked', deliver: 'blocked', overall: 'partial' },
+      environmentRevision: 4, stale: mode === 'stale', remainingMs: mode === 'stale' ? 0 : 300_000, readiness: { inspect: 'ready', test: 'blocked', deliver: 'blocked', overall: 'partial' },
       probe: { observedAt: 1700000000000, checks: [{ name: 'privateDependencies', state: 'blocked' }, { name: 'gitlabAuth', state: 'blocked', reason: 'SECRET' }] } }] }
       : { items: [{ kind: 'candidate', value: { hostId } }, { kind: 'template', value: template }], nextCursor: 'f'.repeat(64) };
     if (mode === 'expiring' && data.cursor) json.items[1].remainingMs = 500;
@@ -89,6 +95,8 @@ test('personal console paginates, edits each kind, isolates paths and drops stal
   assert.deepEqual(calls.map(c => c.data), [{}, { cursor: 'f'.repeat(64) }]);
   await field('versionFamily').fill('5.3.x');
   await click('保存模板');
+  assert.deepEqual(errors, []);
+  assert.deepEqual(await page.locator('dialog[open] :invalid').evaluateAll(nodes => nodes.map(n => [n.name,n.validationMessage])), []);
   await click('主机');
   await click('编辑主机');
   await field('maxWriters').fill('3');
@@ -113,9 +121,11 @@ test('personal console paginates, edits each kind, isolates paths and drops stal
   await field('preferred').uncheck();
   mode = 'lost';
   await click('保存实例');
-  await page.getByText(/保存结果未知/).waitFor();
+  await page.getByText(/保存实例结果未知/).waitFor();
+  assert.equal(await page.getByRole('button', { name: /重试原操作/ }).count(), 0);
   mode = 'ok';
-  await click('重试原操作');
+  await click('查询原操作');
+  await click('重试原操作 · 保存实例');
   await click('编辑实例');
   mode = 'conflict';
   await click('保存实例');
@@ -182,8 +192,8 @@ test('personal console paginates, edits each kind, isolates paths and drops stal
   assert.equal(saves[6].value.hostId, hostId);
   assert.deepEqual(saves[6].value.roots, [{ ref: 'project.root' }, { ref: 'workspace.worktreeRoot' }]);
   for (const call of calls) {
-    assert.ok([api + 'list', api + 'save'].includes(call.path));
-    assert.ok(parseEnvironmentRequest(call.path.slice(api.length), call.data));
+    assert.ok([api + 'list', api + 'save', environmentReceiptPath].includes(call.path));
+    if (call.path !== environmentReceiptPath) assert.ok(parseEnvironmentRequest(call.path.slice(api.length), call.data));
     assert.equal(call.body, platformCanonicalJson(call.data));
     assert.equal(call.method, 'POST');
     assert.equal(call.headers['x-cetus-environments'], 'environments/v1');

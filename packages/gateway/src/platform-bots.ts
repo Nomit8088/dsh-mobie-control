@@ -293,6 +293,8 @@ export interface AccountBotItemView {
   readonly revision: number;
   readonly operationId: string;
   readonly applied: boolean;
+  readonly operationStatus: PersonalBotOperationRow['status'] | null;
+  readonly registered: boolean;
 }
 
 export interface AccountBotManagementView {
@@ -302,6 +304,8 @@ export interface AccountBotManagementView {
   readonly usageToday: BotAccountUsageItem | null;
   readonly nodes: readonly AccountBotNodeChoice[];
   readonly bots: readonly AccountBotItemView[];
+  readonly historyCount: number;
+  readonly groupImpact: { owned: number; joined: number };
 }
 
 type BotGrantRow = {
@@ -376,6 +380,7 @@ export interface ConsoleBotNodeView {
   readonly desiredRevision: number;
   readonly appliedRevision: number;
   readonly policy: 'unconfirmed' | 'current' | 'expired';
+  readonly policyExpiresAt: number | null;
   readonly contact: 'online' | 'offline' | 'unknown';
   readonly lastContactAt: number | null;
   readonly runtimeVersion: string;
@@ -385,6 +390,9 @@ export interface ConsoleBotNodeView {
   readonly reportedAt: number | null;
   readonly personalBotCount: number;
   readonly assignedAccountCount: number;
+  readonly groupCount: number;
+  readonly dispatchGrantCount: number;
+  readonly reviewStatus: { enabled: boolean; revision: number; appliedRevision: number | null } | null;
 }
 
 export interface BotConnectInput {
@@ -1722,7 +1730,7 @@ export class PlatformBots {
     return { schemaVersion: 1, creation, bots: this.personalRows(accountId).map(row => this.personalItem(row)) };
   }
 
-  accountBotSummary(accountId: string, now: number): Omit<AccountBotManagementView, 'nodes' | 'bots'> {
+  accountBotSummary(accountId: string, now: number): Omit<AccountBotManagementView, 'nodes' | 'bots' | 'historyCount' | 'groupImpact'> {
     const account = this.account(accountId);
     const policyRow = this.accountPolicyRow(accountId);
     const rawPolicy = policyRow ? this.parseAccountPolicyRow(policyRow) : null;
@@ -1752,6 +1760,18 @@ export class PlatformBots {
     return { policy, used: this.personalCount(accountId), dayKey, usageToday };
   }
 
+  private consolePersonalItem(row: PersonalBotRow, nodeNames: ReadonlyMap<string, string>): AccountBotItemView {
+    const state = this.get<{ status: PersonalBotOperationRow['status'] | null; registered: number }>(`SELECT
+        (SELECT status FROM platform_bot_personal_operations WHERE operation_id=?) AS status,
+        EXISTS (SELECT 1 FROM platform_bot_registrations WHERE node_id=? AND bot_id=?) AS registered`,
+      row.current_operation_id, row.node_id, row.bot_id)!;
+    return {
+      ...this.personalItem(row), nodeName: nodeNames.get(row.node_id) ?? row.node_id,
+      ownerAccountId: row.owner_account_id, createdAt: row.created_at,
+      applied: state.status === 'applied', operationStatus: state.status, registered: Boolean(state.registered),
+    };
+  }
+
   accountBotView(accountId: string, now: number): AccountBotManagementView {
     const allNodes = this.all<BotNodeRow>('SELECT * FROM platform_bot_nodes ORDER BY coalesce(display_alias,display_name), node_id');
     const nodeNameById = new Map(allNodes.map(n => [n.node_id, n.display_alias ?? n.display_name]));
@@ -1768,24 +1788,15 @@ export class PlatformBots {
         };
       });
 
-    const bots: AccountBotItemView[] = this.personalRows(accountId).map(row => ({
-      nodeId: row.node_id,
-      nodeName: nodeNameById.get(row.node_id) ?? row.node_id,
-      botId: row.bot_id,
-      ownerAccountId: row.owner_account_id,
-      displayName: row.display_name,
-      avatar: row.avatar,
-      state: row.state,
-      createdAt: row.created_at,
-      revision: row.revision,
-      operationId: row.current_operation_id,
-      applied: this.get<PersonalBotOperationRow>(
-        'SELECT status FROM platform_bot_personal_operations WHERE operation_id=?',
-        row.current_operation_id,
-      )?.status === 'applied',
-    }));
+    const bots = this.personalRows(accountId).map(row => this.consolePersonalItem(row, nodeNameById));
 
-    return { ...this.accountBotSummary(accountId, now), nodes, bots };
+    const historyCount = this.get<{ total: number }>('SELECT count(*) AS total FROM platform_bot_personal_items WHERE owner_account_id=?', accountId)!.total;
+    const groupImpact = this.get<{ owned: number; joined: number }>(`SELECT
+        count(*) FILTER (WHERE g.owner_account_id=m.account_id) AS owned,
+        count(*) FILTER (WHERE g.owner_account_id<>m.account_id) AS joined
+      FROM platform_bot_group_members m JOIN platform_bot_groups g USING(group_id)
+      WHERE m.account_id=? AND m.status='active' AND g.status='active'`, accountId)!;
+    return { ...this.accountBotSummary(accountId, now), nodes, bots, historyCount, groupImpact };
   }
 
   userBotPage(actorId: string, requestedPage: number, scope?: string) {
@@ -1803,22 +1814,7 @@ export class PlatformBots {
       `SELECT * FROM platform_bot_personal_items WHERE ${where}
        ORDER BY created_at DESC, bot_id LIMIT ? OFFSET ?`, ...args, pageSize, (page - 1) * pageSize,
     );
-    const items = rows.map(row => ({
-      nodeId: row.node_id,
-      nodeName: nodeNameById.get(row.node_id) ?? row.node_id,
-      botId: row.bot_id,
-      ownerAccountId: row.owner_account_id,
-      displayName: row.display_name,
-      avatar: row.avatar,
-      state: row.state,
-      createdAt: row.created_at,
-      revision: row.revision,
-      operationId: row.current_operation_id,
-      applied: this.get<PersonalBotOperationRow>(
-        'SELECT status FROM platform_bot_personal_operations WHERE operation_id=?',
-        row.current_operation_id,
-      )?.status === 'applied',
-    }));
+    const items = rows.map(row => this.consolePersonalItem(row, nodeNameById));
     return { items, total, pages, page, scope };
   }
 
@@ -2571,7 +2567,11 @@ export class PlatformBots {
 
   consoleBotNodes(actorId: string, now: number): ConsoleBotNodeView[] {
     this.admin(actorId);
-    const nodes = this.all<BotNodeRow>('SELECT * FROM platform_bot_nodes ORDER BY node_id');
+    const nodes = this.all<BotNodeRow & { groupCount: number; dispatchGrantCount: number; reviewRevision: number | null; reviewEnabled: number | null }>(`SELECT n.*,
+        r.revision AS reviewRevision, r.enabled AS reviewEnabled,
+        (SELECT count(*) FROM platform_bot_groups g WHERE g.node_id=n.node_id AND g.status='active') AS groupCount,
+        (SELECT count(*) FROM platform_bot_host_grants h WHERE h.node_id=n.node_id AND h.status='enabled') AS dispatchGrantCount
+      FROM platform_bot_nodes n LEFT JOIN platform_bot_review_settings r ON r.node_id=n.node_id ORDER BY n.node_id`);
     return nodes.map(node => {
       const pres = this.nodePresence(node.node_id, now);
       const policy: ConsoleBotNodeView['policy'] =
@@ -2581,6 +2581,7 @@ export class PlatformBots {
         WHERE node_id=? AND state NOT IN ('deleted','failed')`, node.node_id)?.total ?? 0);
       const assignedAccountCount = Number(this.get<{ total: number }>(`SELECT count(*) AS total FROM platform_bot_account_policies
         WHERE node_id=? AND status='enabled'`, node.node_id)?.total ?? 0);
+      const applied = node.reviewRevision === null ? null : this.appliedSnapshot(node.node_id);
       return {
         nodeId: node.node_id,
         displayName: node.display_alias ?? node.display_name,
@@ -2595,6 +2596,7 @@ export class PlatformBots {
         desiredRevision: node.desired_revision,
         appliedRevision: node.applied_revision,
         policy,
+        policyExpiresAt: node.policy_expires_at,
         contact: pres.state,
         lastContactAt: node.last_contact_at,
         runtimeVersion: node.runtime_version,
@@ -2604,6 +2606,12 @@ export class PlatformBots {
         reportedAt: catalog?.reportedAt ?? null,
         personalBotCount,
         assignedAccountCount,
+        groupCount: node.groupCount,
+        dispatchGrantCount: node.dispatchGrantCount,
+        reviewStatus: node.reviewRevision === null ? null : {
+          enabled: Boolean(node.reviewEnabled), revision: node.reviewRevision,
+          appliedRevision: applied?.nodeEpoch === node.node_epoch ? applied.localReview?.revision ?? null : null,
+        },
       };
     });
   }

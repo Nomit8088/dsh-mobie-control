@@ -8,6 +8,8 @@ export { ControlSyncPendingError, controlAckResultDigest, phoneAliasMaxLength, h
 export type ConsoleInventory = ReturnType<PlatformControl['unassignedSessions']> & {
     supported: boolean;
 };
+/** Revoked identities still matter when an administrator reviews a replacement. */
+export declare function changedPhoneKeys<T extends PhoneRegistration>(phone: T, peers: readonly T[]): T[];
 /** Phase B control authority. Route handlers must verify current login and PoP within the outer transaction. */
 export declare class PlatformControl {
     readonly botDsh: PlatformBotDsh;
@@ -79,7 +81,9 @@ export declare class PlatformControl {
     /** Treat a fresh browser operation ID for an unchanged review as a read, not an epoch change. */
     unchangedReview(intent: ControlIntent): boolean;
     /** Submit host or registration changes. Account mutations are handled by PlatformAuth. */
-    submit(actorAccountId: string, input: ControlIntent): ControlOperation;
+    submit(actorAccountId: string, input: ControlIntent, webReview?: {
+        verifiedFingerprint?: string;
+    }): ControlOperation;
     claimFixedOwner(actor: string, input: {
         hostId: string;
         domainId: string;
@@ -111,6 +115,8 @@ export declare class PlatformControl {
     consoleMode(accountId: string, hostId: string): {
         domainId: string | null;
         claimed: boolean;
+        claimOperationId: string | null;
+        pendingOperationId: string | null;
         coordinated: boolean;
     };
     private readEndpoint;

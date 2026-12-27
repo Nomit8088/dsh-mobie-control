@@ -106,6 +106,14 @@ v23 增加[删除修订](../../packages/gateway/src/platform-skill-schema.ts)表
 
 `/business-leases` 与 `/business-connect` 的 `permission/denied` 响应可附 `reason: missing-member` 或 `missing-phone-grant`，未知宿主与缺成员使用同一结果。App 优先调用 `/business-connect`，遇到旧版 Gateway（`404`/`405`/`501` 或 challenge 路径未知返回 `400 request/invalid`）时自动回退至并发 `/business-bindings` + `/business-leases` 并在当前登录期内缓存降级标记。`revision/conflict` 要求重读权威状态，`operation/conflict` 表示同 ID 参数不一致。结果未明须按原 ID 核实。
 
+### 网页管理台回执
+
+管理员查询 `GET /api/v1/admin/bot-nodes` 时，节点摘要增加 `policyExpiresAt`、`groupCount`、`dispatchGrantCount` 和 `reviewStatus`。审核期望修订和已应用修订单独展示。`GET /api/v1/admin/bot-accounts/{accountId}` 增加 `historyCount` 和 `groupImpact`，单项 Bot 增加 `operationStatus` 与 `registered`。换节点限制看全部历史，名额按当前占用计算。参见[管理视图](../../packages/gateway/src/platform-bots.ts)。
+
+`GET /api/v1/admin/operations/{opId}/receipt` 使用当前管理员 Web 会话，返回 `{operationId,status,tracking,deliveries}`。`status` 为控制账本状态，`tracking` 区分有记录、受限、历史缺失或无需投递等情况。`deliveries` 仅列保留的逐机状态字符串，详细目标从原操作与审计核对。受限、未知、没有记录或缺少某台回执均不能用来证明所有目标已应用。原操作详情接口保持原响应。[读取实现](../../packages/gateway/src/platform-web.ts) · [控制账本](../../packages/gateway/src/platform-control.ts)
+
+管理台表单只接受指定站内返回路径。按账号、登记、主机查看回执时核对目标，不能把别的对象的回执用作本页成功凭据。对同账号同设备的换钥登记，网页批准时另交核实过的新指纹，按登记事务复查。旧版 JSON 控制接口保持原字段和授权规则。
+
 ### 自助资料和密码
 
 App 资料接口返回账号 ID、用户名、显示名称、角色、状态、创建时间与资料修订。改名请求只包含 `{displayName}`，长度为 1–80 Unicode 码点，成功后保留登录。密码请求发送 `{currentPassword,newPassword}`，成功返回 `{changed:true}`，并撤销该账号的 Web 与 App 登录、排队发送 Bridge 登录撤销。App 在派发前在安全存储写入退役标记。提交结果不确定时回到登录页核对。Web 改名使用 `/api/v1/me/profile` 或 `/me/profile` 表单，用户身份取自当前会话。[资料契约](../../packages/mobile-protocol/src/platform-profile.ts)
@@ -189,6 +197,8 @@ Gateway 为同一 NAS 共享目录分配一个 `nas_` 资源 ID，按 `(resource
 Gateway 复核宿主证明、签名租约、当前账号与登录、登记设备、已生效成员和手机准入、账号 NAS 授权及本实例的最新可读证据。桥接端在列目录或取文件字节的前后查询此授权。App 业务请求通过当前已认证的 Tailnet WSS 发往该实例，文件字节由 Bridge 原路返回。 [NAS 线协议](../../packages/mobile-protocol/src/platform-nas.ts) · [业务 RPC](protocol.md#518-nas-共享目录只读访问)
 
 ## 独立推送
+
+网页 `/me/webhooks` 在保存前预览变更。表单以当前会话、原通道、授权候选、审计位置与变更内容校验两步提交，写入时另查最新授权、事件集合和范围确认。回执按本人和审计编号读取。新增网页通道显式关闭未选的 Bot 和群聊事件，编辑保留缺省、显式关闭、空集合及具体子集的含义。电脑范围作用于 DSH 事件。Web JSON 与 App 接口仍使用下述原契约。[网页表单](../../packages/gateway/src/platform-console-webhooks.ts) · [投递规则](../../packages/gateway/src/platform-webhook.ts)
 
 App 与 Bridge 从同一 HTTPS origin 的 `GET /api/v1/trust/push` 协商 `push/v1` 及可用 provider。携带 `X-Platform-Push-Version: 2` 时返回全部已启用 provider（`fcm`、`webhook`）；不带该头时保持向后兼容，仅在配置 FCM 时返回 `['fcm']`。`POST /api/v1/app/push/{channel,preferences,status,resolve}` 使用 App 设备持钥证明和当前 Bearer，正文和签名绑定当前手机登记。通道代次与逐电脑偏好修订递增。`status` 反映宿主近期签名联系和当前通道，包括永久 token 失效。`resolve` 只用投递 ID 核对当前主体后返回最少导航信息。
 
@@ -276,6 +286,15 @@ Gateway SQLite schema 19 在 18 的基础上增加 `platform_bot_groups`、`plat
 支持的节点从签名 `BotNodePolicySnapshot.sharedGroups` 读取 `{groupId, ownerAccountId, title, groupEpoch, membershipRevision, members, botIds}`，成员带 `accountId`、角色、显示名、账号代次与成员代次。非空群清单在控制轮询中每 10 秒续签，授权有效期由签名 `sharedGroupsExpiresAt` 独立限制到 25 秒。常规 Bot 策略保留自身有效期。节点正常轮询收到限制修订后即时停用旧权限，失联时等群授权到期关闭。退群、移出、解散、账号禁用、收回权限及群内 Bot 去除会入队限制策略。已接收且清单为空的权威快照也会触发节点清理。签名策略受总字节预算限制，超过预算的建群或加入会拒绝并回滚。限制操作在基础策略仍可签发时可以先提交省略群扩展的签名策略，暂停群访问，直到完整群清单可重新签发。[数据面协议](protocol.md#多人协作群数据面)
 
 ## 个人研发环境
+
+两条只读查询沿用各自的能力头、精确 Origin、当前 Web 会话和 CSRF 校验，拒绝 Bearer。传入原操作号和原写入请求规范 JSON 的 SHA-256 摘要（64 位小写十六进制）。按当前账号、原登录会话、动作和操作号定位，摘要不匹配返回 `operation/conflict`。服务端复查当前对象及主机授权，结果回显查询字段并附 `receipt`，不返回原始请求、计划或审批凭据。[入口校验](../../packages/gateway/src/platform-api.ts) · [回执读取](../../packages/gateway/src/platform-environments.ts)
+
+| POST 路径 | 能力与请求 | 已记录的回执 |
+| --- | --- | --- |
+| `/api/v1/me/resources/environments/receipt` | `x-cetus-environments: environments/v1`，`{method:'save',operationId,digest}` | `{id,revision}` |
+| `/api/v1/me/resources/environments/setup/receipt` | `x-cetus-environment-setup: environment-setup/v1`，`{method,operationId,digest,hostId,instanceId,runId?}`。`prepare` 不带运行号，`apply`、`cancel`、`resume`、`attest` 必须带原运行号 | `{runId,state,resume?}` |
+
+`receipt: null` 只表示查询时当前范围没有记录。网络错误、网关错误缺少能力回显或只读查询不可用时，保留原号，按原对象核对最新状态，禁止自动重发。回执反映写入时的决定，当前运行进度仍读状态接口。
 
 [个人中心](../../packages/gateway/src/platform-environment-web.ts)的 `/me/environments` 按账号隔离模板和主机配置。[Gateway 服务](../../packages/gateway/src/platform-environments.ts)通过[独立通道](protocol.md#环境检测)下发配置，按实例保存最近观测和操作回执。主机、模板或实例更新在同一事务内递增受影响的环境修订并作废在途计划。Gateway 将计划和观测绑定到本次连续联络。联络间隔达到 60 秒或 Gateway 重启后，旧计划不得首次上报，旧观测仅本人可参考，Bot 获得未知状态。普通联络或原回执对账不会恢复就绪，须逐实例获取新计划并重新上报。管理台按主机联络期限和五分钟观测上限中较早者过期。
 

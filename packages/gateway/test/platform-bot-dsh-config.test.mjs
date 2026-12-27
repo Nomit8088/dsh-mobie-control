@@ -31,7 +31,6 @@ const pemKey = pair => pair.privateKey.export({ type: 'pkcs8', format: 'pem' }).
 
 test('C03: Gateway paired config leases bind snapshot, bot, route, policy ACK, and block bare leases when mandatory', async t => {
   const root = mkdtempSync(join(tmpdir(), 'cetus-gw-cfg-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
   let now = NOW;
   const store = new PlatformStore({
     dbPath: join(root, 'authority', 'platform.sqlite'),
@@ -41,6 +40,7 @@ test('C03: Gateway paired config leases bind snapshot, bot, route, policy ACK, a
     clock: { wall: () => now, monotonic: () => now - NOW },
   });
   t.after(() => store.close());
+  t.after(() => rmSync(root, { recursive: true, force: true }));
 
   const signing = new PlatformSigning(store, pemKey(generateKeyPairSync('ed25519')));
   const services = platformServices(store, undefined, signing);

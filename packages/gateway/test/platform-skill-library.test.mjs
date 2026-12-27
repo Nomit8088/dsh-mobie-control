@@ -622,8 +622,10 @@ test('Chromium library console hides multi-user controls and changes kind, resol
   page.on('pageerror', err => errors.push(err.message));
   assert.equal((await page.goto(origin + '/console/skills')).status(), 200);
   const click = name => page.getByRole('button', { name, exact: true }).first().click();
-  const feedback = text => page.locator('#feedback').filter({ hasText: text }).waitFor();
+  const feedback = text => page.locator('#skills:not([aria-busy]) #feedback').filter({ hasText: text }).waitFor();
+  const tab = name => page.getByRole('tab', {name, exact:true}).click();
   await feedback('本页共 1 项');
+  await click('处理冲突');
   const text = await page.locator('main').innerText();
   for (const hidden of ['归属', '授权、目标与发布策略', '创建个人副本', '预览拒绝', '待审核', '发布模式', '预览本机卸载', '共享', '上游']) {
     assert.ok(!text.includes(hidden), hidden);
@@ -632,7 +634,7 @@ test('Chromium library console hides multi-user controls and changes kind, resol
   for (const shown of ['种类 · 仅电脑', '当前版本 2.0.0', '工作电脑 <A>', 'Laptop', '冲突 · 本机版 2.1.0', '已装版本 2.0.0',
     '与当前版一致', '目标版本 2.0.0', '无安装记录', '电脑安装情况 · 3 台']) assert.ok(text.includes(shown), shown);
   assert.ok(!(await page.content()).includes('其他账号电脑'));
-  assert.equal(await page.getByRole('link', { name: /工作电脑/ }).getAttribute('href'), '/console/instances/' + f.hostA.targetId);
+  assert.equal(await page.locator('#skill-detail').getByRole('link', { name: /工作电脑/ }).getAttribute('href'), '/console/instances/' + f.hostA.targetId);
   // Conflict: keep the Gateway version. The local copy stays retrievable as a rejected candidate.
   await click('预览保留 Gateway 版');
   await page.locator('#preview').getByText('三方核对').waitFor();
@@ -640,11 +642,11 @@ test('Chromium library console hides multi-user controls and changes kind, resol
   await feedback('保留 Gateway 版成功');
   assert.equal(await page.getByText('冲突 · 本机版').count(), 0);
   // Kind: Bot starts, computer runs. Choose the Bot and space, preview, confirm. No new version.
-  await page.getByText('修改种类', { exact: true }).click();
+  await click('修改种类');
   await page.getByText('普通跨电脑同步').waitFor();
-  await page.getByLabel('种类').selectOption('bot');
+  await page.locator('#skill-detail').getByLabel('种类').selectOption('bot');
   await page.getByText('在自己的节点上直接运行').waitFor();
-  await page.getByLabel('种类').selectOption('dispatch');
+  await page.locator('#skill-detail').getByLabel('种类').selectOption('dispatch');
   await page.getByText('由电脑上的 DSH 执行').waitFor();
   await click('添加 Bot');
   await page.getByLabel('节点 ID').fill(f.nodeTarget.targetId);
@@ -658,20 +660,21 @@ test('Chromium library console hides multi-user controls and changes kind, resol
   await page.getByText('种类 · Bot 发起、电脑执行').waitFor();
   assert.equal(f.releases(first.skillId), 2);
   // Roll back, delete everywhere, restore.
-  await page.getByText('历史版本与删除').click();
+  await tab('历史与恢复');
+  await click('历史与恢复');
   await click('预览回退至 1.0.0');
   await click('确认回退');
   await feedback('回退成功');
-  await page.getByText('当前版本 1.0.0').waitFor();
-  await page.getByText('历史版本与删除').click();
-  await click('预览删除');
+  await click('历史与恢复');
+  await page.locator('#skill-detail').getByText('当前版本 1.0.0').waitFor();
+  await page.locator('#skill-detail').getByRole('button', { name: '预览全局下架' }).click();
   await page.locator('#preview').getByText(f.hostA.targetId).first().waitFor();
-  await click('确认删除');
-  await feedback('删除成功');
-  await page.getByText(/已删除 · 删除修订/).waitFor();
-  await click('预览恢复');
-  await click('确认恢复');
-  await feedback('恢复成功');
+  await click('确认全局下架');
+  await feedback('全局下架成功');
+  await page.locator('#skills-library-history').getByText(/已全局下架 · 删除修订/).waitFor();
+  await click('预览恢复上架');
+  await click('确认恢复上架');
+  await feedback('恢复上架成功');
   const [item] = await f.items(alice);
   assert.equal(item.retiredRevision, undefined);
   assert.equal(item.currentVersion, '1.0.0');

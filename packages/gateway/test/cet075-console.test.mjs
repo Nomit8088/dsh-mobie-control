@@ -83,7 +83,11 @@ async function open(t, overrides = {}) {
   const field = name => page.locator('#review-' + name);
   const account = id => field('accounts').locator('input[value="' + id + '"]');
   const wait = () => field('content').waitFor();
-  const click = async name => { await field(name).click(); await wait(); };
+  const click = async name => {
+    await field(name).click();
+    if (await field('confirm').isVisible()) await field('apply').click();
+    await wait();
+  };
   await page.locator('[data-review-node="' + nodeId + '"]').click();
   await wait();
   return { page, state, mock, reads, writes, field, account, click, wait };
@@ -94,6 +98,10 @@ test('local review drawer separates node ACK, settings, model health and adminis
   assert.equal(await field('node').locator('b').count(), 0);
   assert.equal(await page.locator('#bot-review').evaluate(el => el.scrollWidth <= el.clientWidth), true);
   assert.match(await field('stage').innerText(), /仅建议.*仍需本人确认/);
+  assert.equal(await field('revisions').isVisible(), true);
+  assert.equal(await field('policy').isVisible(), true);
+  await field('models').locator('xpath=ancestor::details/summary').click();
+  assert.equal(await field('audit').getAttribute('href'), '/console/audit/' + nodeId);
   assert.match(await field('engine').innerText(), /ollama · 0 ms/);
   assert.match(await field('stats').innerText(), /调用 20 · 超时 1 · 转人工 2/);
   assert.match(await field('models').textContent(), /Review B · v2/);
@@ -111,6 +119,9 @@ test('local review drawer separates node ACK, settings, model health and adminis
   await click('refresh');
   assert.match(await field('policy').textContent(), /期望 r19 · 已应用 r17/);
   assert.match(await field('sync').innerText(), /已应用/);
+  assert.match(await field('availability').innerText(), /节点策略仍待同步/);
+  state.appliedRevision = state.desiredRevision;
+  await click('refresh');
   assert.match(await field('availability').innerText(), /可供获准账号使用/);
   state.policyCurrent = false;
   await click('refresh');
@@ -188,6 +199,78 @@ test('live expiry and unavailable observations never permit activation or retain
   assert.equal(await field('health').innerText(), '状态未知');
   assert.match(await field('sample').innerText(), /尚无报告/);
   assert.deepEqual(writes, []);
+});
+
+test('R01 R14 R17 removal of the final reviewer needs the original node and an explicit confirmation', async t => {
+  const { page, writes, field, account, wait } = await open(t, {
+    settings: { revision: 2, enabled: true, reviewerKey: first, accountIds: [amy] }, contact: 'offline',
+  });
+  await account(amy).uncheck();
+  await field('save').click();
+  const dialog = field('confirm');
+  await dialog.waitFor();
+  assert.match(await dialog.innerText(), /最后一.*关闭/);
+  assert.ok((await dialog.innerText()).includes(nodeId));
+  assert.ok((await dialog.innerText()).includes(amy));
+  await page.keyboard.press('Escape');
+  assert.deepEqual(writes, []);
+  await field('save').click();
+  await field('apply').click();
+  await wait();
+  assert.deepEqual(writes, [{ expectedRevision: 2, enabled: false, reviewerKey: first, accountIds: [] }]);
+  await page.keyboard.press('Escape');
+  assert.ok(await page.locator('[data-review-node="' + nodeId + '"]').evaluate(el => document.activeElement === el));
+});
+
+test('R02 cancel dropping a draft, then refresh after session loss without resubmitting', async t => {
+  const { page, field, writes, reads, mock, account } = await open(t);
+  await field('enabled').check();
+  await field('model').selectOption(first);
+  await account(amy).check();
+  await field('refresh').click();
+  await field('confirm').waitFor();
+  await page.keyboard.press('Escape');
+  assert.equal(await account(amy).isChecked(), true);
+  assert.equal(reads.length, 1);
+  mock.read = route => route.fulfill({ status: 401, json: { error: 'auth/invalid' } });
+  await field('refresh').click();
+  await field('apply').click();
+  await field('message').filter({ hasText: '登录已失效' }).waitFor();
+  assert.equal(await field('content').isVisible(), false);
+  assert.equal(await field('accounts').locator('input').count(), 0);
+  assert.deepEqual(writes, []);
+});
+
+test('R15 R17 a late write cannot replace another node and denial hides the original choices', async t => {
+  const { page, writes, field, mock, account, wait } = await open(t);
+  const started = Promise.withResolvers(), resume = Promise.withResolvers();
+  mock.write = async route => {
+    started.resolve();
+    await resume.promise;
+    return route.fulfill({ status: 409, json: { error: 'revision/conflict' } });
+  };
+  await field('enabled').check();
+  await field('model').selectOption(first);
+  await account(amy).check();
+  await field('save').click();
+  await started.promise;
+  await field('close').click();
+  await page.locator('[data-review-node="' + otherId + '"]').click();
+  await wait();
+  const late = page.waitForResponse(r => r.url() === origin + api(nodeId) && r.request().method() === 'POST');
+  resume.resolve();
+  await (await late).finished();
+  assert.ok((await field('node').innerText()).includes(otherId));
+  assert.equal(await field('message').isVisible(), false);
+  mock.write = mock.read = route => route.fulfill({ status: 403, json: { error: 'permission/denied' } });
+  await field('enabled').check();
+  await field('model').selectOption(second);
+  await account(bob).check();
+  await field('save').click();
+  await field('message').filter({ hasText: '权限不足' }).waitFor();
+  assert.equal(await field('content').isVisible(), false);
+  assert.equal(await field('accounts').locator('input').count(), 0);
+  assert.equal(writes.length, 2);
 });
 
 test('GET reconciles concurrent changes, rejection and a lost POST without replay or leaking raw errors', async t => {

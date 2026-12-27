@@ -1,4 +1,4 @@
-import { type PushAccountRecipient, type PushKind, type PushPublishRequest, type WebhookChannel, type WebhookDeleteResponse, type WebhookListResponse, type WebhookSaveRequest, type WebhookSaveResponse, type WebhookTestResponse } from '@dsh-mobile/protocol';
+import { type PushAccountRecipient, type PushKind, type PushPublishRequest, type WebhookChannel, type WebhookDeleteResponse, type WebhookListResponse, type WebhookSaveRequest, type WebhookSaveResponse, type WebhookTestResponse, type WebhookView } from '@dsh-mobile/protocol';
 import type { PlatformControl } from './platform-control.ts';
 import type { PlatformStore } from './platform-store.ts';
 import type { TrustStatus } from './trust-authority.ts';
@@ -36,6 +36,22 @@ export interface PlatformWebhookOptions {
     transport?: WebhookTransport;
     hasOnlineAppStream?: (accountId: string) => boolean;
 }
+type Subscription = Pick<WebhookView, 'hostIds' | 'kinds' | 'includeBots' | 'botKinds' | 'includeGroups' | 'groupKinds'>;
+export declare function effectiveWebhookEvents(item: Subscription, prior?: Subscription): {
+    bots: readonly ["bot/turn-ended", "bot/confirm-request", "bot/schedule-fired"] | ("bot/turn-ended" | "bot/confirm-request" | "bot/schedule-fired")[];
+    groups: readonly ["bot/group-message", "bot/group-mention", "bot/group-confirm-request"] | ("bot/group-message" | "bot/group-mention" | "bot/group-confirm-request")[];
+};
+export declare function webhookImpact(old: WebhookView | undefined, input: WebhookSaveRequest): {
+    changedTarget: boolean;
+    reuse: boolean;
+    wider: boolean;
+    scope: boolean;
+};
+type ConsoleGuard = {
+    revision: number;
+    confirmScope: boolean;
+    confirmReuse: boolean;
+};
 export declare function webhookPushEnabledFromEnv(env?: NodeJS.ProcessEnv): boolean;
 export declare class PlatformWebhook {
     readonly enabled: boolean;
@@ -50,9 +66,11 @@ export declare class PlatformWebhook {
     private requireActiveAccount;
     private webhookForAccount;
     list(accountId: string): WebhookListResponse;
-    save(accountId: string, rawInput: WebhookSaveRequest): WebhookSaveResponse;
-    remove(accountId: string, webhookId: string): WebhookDeleteResponse;
-    test(accountId: string, webhookId: string, signal?: AbortSignal): Promise<WebhookTestResponse>;
+    consoleRevision(): number;
+    checkConsoleRevision(accountId: string, webhookId: string | null, revision: number): void;
+    save(accountId: string, rawInput: WebhookSaveRequest, guard?: ConsoleGuard): WebhookSaveResponse;
+    remove(accountId: string, webhookId: string, revision?: number): WebhookDeleteResponse;
+    test(accountId: string, webhookId: string, signal?: AbortSignal, revision?: number): Promise<WebhookTestResponse>;
     /**
      * Trust health transition alert. Delivered best-effort to enabled webhooks of
      * active ADMIN accounts only, regardless of their event-kind filter. The body

@@ -21,7 +21,7 @@ export const NAS_SCHEMA = `
   CREATE INDEX IF NOT EXISTS platform_nas_paths_host ON platform_nas_paths(host_id, resource_id);
   CREATE INDEX IF NOT EXISTS platform_nas_grants_account ON platform_nas_grants(account_id, resource_id);
 `;
-const reportLifetimeMs = 90_000;
+export const reportLifetimeMs = 90_000;
 export class PlatformNas {
     store;
     control;
@@ -44,14 +44,21 @@ export class PlatformNas {
                 requirePlatform(this.store.db.prepare('SELECT display_name FROM platform_nas_resources WHERE resource_id=?').get(resourceId)?.display_name === displayName, 'operation/conflict');
         });
     }
-    setPath(actor, resourceId, hostId, enabled) {
+    // Only configuration writes advance this cursor. A Bridge heartbeat must not invalidate a preview.
+    checkRevision(resourceId, expectedRevision) {
+        const db = this.store.db;
+        requirePlatform(db.prepare('SELECT 1 FROM platform_nas_resources WHERE resource_id=?').get(resourceId), 'resource/not-found');
+        const current = db.prepare("SELECT max(id) AS revision FROM platform_audit WHERE subject=? AND event GLOB 'nas.*'").get(resourceId);
+        requirePlatform((current?.revision ?? 0) === expectedRevision, 'revision/conflict');
+    }
+    setPath(actor, resourceId, hostId, enabled, expectedRevision) {
         requirePlatform(isNasResourceId(resourceId) && hostIdCheck(hostId));
         this.store.transaction(now => {
             this.admin(actor);
             const db = this.store.db;
-            requirePlatform(db.prepare('SELECT 1 FROM platform_nas_resources WHERE resource_id=?').get(resourceId), 'resource/not-found');
+            this.checkRevision(resourceId, expectedRevision);
             if (enabled) {
-                requirePlatform(db.prepare('SELECT 1 FROM platform_control_hosts WHERE host_id=?').get(hostId), 'resource/not-found');
+                requirePlatform(this.control.hostShareKey(hostId), 'permission/denied');
                 const count = db.prepare('SELECT count(*) AS entries FROM platform_nas_paths WHERE host_id=?').get(hostId)?.entries;
                 requirePlatform(Number(count) < NAS_LIMITS.resources || db.prepare('SELECT 1 FROM platform_nas_paths WHERE resource_id=? AND host_id=?').get(resourceId, hostId), 'request/invalid');
             }
@@ -61,12 +68,12 @@ export class PlatformNas {
                 this.store.audit(now, enabled ? 'nas.path.enable' : 'nas.path.remove', actor, resourceId, hostId);
         });
     }
-    setGrant(actor, resourceId, accountId, granted) {
+    setGrant(actor, resourceId, accountId, granted, expectedRevision) {
         requirePlatform(isNasResourceId(resourceId) && accountCheck(accountId));
         this.store.transaction(now => {
             this.admin(actor);
             const db = this.store.db;
-            requirePlatform(db.prepare('SELECT 1 FROM platform_nas_resources WHERE resource_id=?').get(resourceId), 'resource/not-found');
+            this.checkRevision(resourceId, expectedRevision);
             if (granted)
                 requirePlatform(db.prepare('SELECT status FROM platform_users WHERE account_id=?').get(accountId)?.status === 'active', 'permission/denied');
             const sql = granted ? 'INSERT OR IGNORE INTO platform_nas_grants VALUES (?,?)' : 'DELETE FROM platform_nas_grants WHERE resource_id=? AND account_id=?';
@@ -103,7 +110,14 @@ export class PlatformNas {
         this.admin(actor);
         const db = this.store.db;
         const resources = new Map(db.prepare('SELECT resource_id,display_name FROM platform_nas_resources ORDER BY display_name,resource_id')
-            .all().map(row => [row.resource_id, { resourceId: row.resource_id, displayName: row.display_name, paths: [], accounts: [] }]));
+            .all().map(row => [row.resource_id, { resourceId: row.resource_id, displayName: row.display_name, revision: 0, paths: [], accounts: [] }]));
+        if (!resources.size)
+            return [];
+        for (const row of db.prepare("SELECT subject,max(id) AS revision FROM platform_audit WHERE event GLOB 'nas.*' GROUP BY subject").all()) {
+            const resource = resources.get(String(row.subject));
+            if (resource)
+                resource.revision = Number(row.revision);
+        }
         const paths = db.prepare('SELECT resource_id,host_id,readable,reported_at FROM platform_nas_paths ORDER BY host_id').all();
         for (const path of paths)
             resources.get(path.resource_id)?.paths.push({ hostId: path.host_id, reportedAt: path.reported_at,

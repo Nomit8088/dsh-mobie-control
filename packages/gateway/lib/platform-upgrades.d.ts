@@ -24,6 +24,7 @@ export declare function queryUpgrades(items: PlatformVersionInventoryItem[], cat
             }[];
         } | null;
         frozen: boolean;
+        pendingId: string | null;
         distribution: {
             latest: number;
             behind: number;
@@ -55,8 +56,9 @@ export declare function queryUpgrades(items: PlatformVersionInventoryItem[], cat
     bridge: {
         product: Product;
         frozen: boolean;
+        pendingId: string | null;
         candidate: {
-            signature: "expired" | "missing" | "verified" | "invalid" | "unconfigured" | null;
+            signature: "expired" | "missing" | "invalid" | "verified" | "unconfigured" | null;
             digest: boolean;
             releaseId: string;
             version: string;
@@ -71,11 +73,6 @@ export declare function queryUpgrades(items: PlatformVersionInventoryItem[], cat
             }[];
         } | null;
         instances: {
-            observation: import("@dsh-mobile/protocol").UpgradeObservation | null;
-            missingUpgradeCapabilities: ("upgrade/v1/drain" | "upgrade/v1/bridge-supervisor" | "upgrade/v1/bot-host-agent")[] | null;
-            missingCapabilities: string[] | null;
-            checks: Record<string, "unknown" | "passed" | "incompatible">;
-            lastReportedAt?: number | null | undefined;
             hostId: string | null;
             nodeId: string | null;
             version: string | null;
@@ -85,13 +82,19 @@ export declare function queryUpgrades(items: PlatformVersionInventoryItem[], cat
             lastSeenAt: number | null;
             authorized: boolean | null;
             observedAt: number | null;
+            lastReportedAt: number | null;
+            observation: import("@dsh-mobile/protocol").UpgradeObservation | null;
+            missingUpgradeCapabilities: ("upgrade/v1/drain" | "upgrade/v1/bridge-supervisor" | "upgrade/v1/bot-host-agent")[] | null;
+            missingCapabilities: string[] | null;
+            checks: Record<string, "unknown" | "passed" | "incompatible">;
         }[];
     };
     botRuntime: {
         product: Product;
         frozen: boolean;
+        pendingId: string | null;
         candidate: {
-            signature: "expired" | "missing" | "verified" | "invalid" | "unconfigured" | null;
+            signature: "expired" | "missing" | "invalid" | "verified" | "unconfigured" | null;
             digest: boolean;
             releaseId: string;
             version: string;
@@ -106,11 +109,6 @@ export declare function queryUpgrades(items: PlatformVersionInventoryItem[], cat
             }[];
         } | null;
         instances: {
-            observation: import("@dsh-mobile/protocol").UpgradeObservation | null;
-            missingUpgradeCapabilities: ("upgrade/v1/drain" | "upgrade/v1/bridge-supervisor" | "upgrade/v1/bot-host-agent")[] | null;
-            missingCapabilities: string[] | null;
-            checks: Record<string, "unknown" | "passed" | "incompatible">;
-            lastReportedAt?: number | null | undefined;
             hostId: string | null;
             nodeId: string | null;
             version: string | null;
@@ -120,6 +118,11 @@ export declare function queryUpgrades(items: PlatformVersionInventoryItem[], cat
             lastSeenAt: number | null;
             authorized: boolean | null;
             observedAt: number | null;
+            lastReportedAt: number | null;
+            observation: import("@dsh-mobile/protocol").UpgradeObservation | null;
+            missingUpgradeCapabilities: ("upgrade/v1/drain" | "upgrade/v1/bridge-supervisor" | "upgrade/v1/bot-host-agent")[] | null;
+            missingCapabilities: string[] | null;
+            checks: Record<string, "unknown" | "passed" | "incompatible">;
         }[];
     };
     gateway: {

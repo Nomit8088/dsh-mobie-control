@@ -13,7 +13,7 @@
     "build": "pnpm --filter @dsh-mobile/protocol build && tsc -p tsconfig.build.json",
     "start": "node src/cli.ts start",
     "typecheck": "tsc --noEmit",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test --test-concurrency=3 test/*.test.mjs"
   },
   "dependencies": {
     "@dsh-mobile/protocol": "workspace:*",

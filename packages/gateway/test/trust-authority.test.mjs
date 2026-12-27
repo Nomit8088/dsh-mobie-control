@@ -21,16 +21,20 @@ const pem = key => key.privateKey.export({ type: 'pkcs8', format: 'pem' });
 
 function setup(t) {
   const root = mkdtempSync(join(tmpdir(), 'cetus-trust-authority-'));
-  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  let store;
+  t.after(() => {
+    try { if (store?.db.isOpen) store.close(); }
+    finally { rmSync(root, { recursive: true, force: true, maxRetries: 5 }); }
+  });
   let wall = epoch, mono = 0;
   const clock = { wall: () => wall, monotonic: () => mono };
   const options = { dbPath: join(root, 'authority', 'platform.sqlite'), witnessPath: join(root, 'witness', 'witness.sqlite'), origin, clock };
-  const store = new PlatformStore({ ...options, initialize: true });
+  store = new PlatformStore({ ...options, initialize: true });
   const rootKey = generateKeyPairSync('ed25519');
   const signing = new PlatformSigning(store, pem(rootKey));
-  t.after(() => { try { store.close(); } catch { /* already closed */ } });
   return {
-    store, signing, rootKey, options,
+    get store() { return store; }, signing, rootKey,
+    reopen() { store.close(); store = new PlatformStore(options); return store; },
     at(ms) { wall = epoch + ms; mono = ms; },
     get now() { return wall; },
   };
@@ -90,11 +94,8 @@ test('schema 17 upgrades without changing the legacy DSH key descriptor or exist
     VALUES (?, 'legacy', 'Legacy', 'admin', 'active', 4, 'fixture', ?, ?)`).run(account, now, now));
   removeBotDshSchema(f.store.db);
   f.store.db.exec('PRAGMA user_version=17');
-  f.store.close();
-
   f.at(100);
-  const migrated = new PlatformStore(f.options);
-  t.after(() => migrated.close());
+  const migrated = f.reopen();
   assert.equal(migrated.issuer, oldConsumer.value.keyset.issuer);
   assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 24);
   assert.equal(migrated.db.prepare('SELECT account_epoch FROM platform_users WHERE account_id=?').get(account).account_epoch, 4);

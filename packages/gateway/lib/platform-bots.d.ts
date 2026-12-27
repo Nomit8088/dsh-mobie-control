@@ -19,6 +19,17 @@ export type BotNodeProofRequest = {
 /** Timeline read is a strict projection of the existing DSH dispatch grant. It never enables writes, files or queue access. */
 export declare function projectBotDshTimelineRead(accountEnabled: boolean, dshDispatch: boolean, nodeSupportsDshDispatch: boolean): boolean;
 export declare function botUtcDayKey(ms: number): string;
+type PersonalBotOperationRow = {
+    operation_id: string;
+    node_id: string;
+    bot_id: string;
+    actor_id: string;
+    revision: number;
+    type: BotPersonalMutation['type'] | 'disable' | 'enable';
+    status: 'queued' | 'awaiting_policy' | 'applied' | 'failed';
+    payload_hash: string;
+    ack_hash: string | null;
+};
 export interface AccountBotPolicySettings {
     readonly nodeId: string;
     readonly status: BotAccountPolicyStatus;
@@ -61,6 +72,8 @@ export interface AccountBotItemView {
     readonly revision: number;
     readonly operationId: string;
     readonly applied: boolean;
+    readonly operationStatus: PersonalBotOperationRow['status'] | null;
+    readonly registered: boolean;
 }
 export interface AccountBotManagementView {
     readonly policy: AccountBotPolicySettings | null;
@@ -69,6 +82,11 @@ export interface AccountBotManagementView {
     readonly usageToday: BotAccountUsageItem | null;
     readonly nodes: readonly AccountBotNodeChoice[];
     readonly bots: readonly AccountBotItemView[];
+    readonly historyCount: number;
+    readonly groupImpact: {
+        owned: number;
+        joined: number;
+    };
 }
 export interface BotOperationRecord {
     readonly operationId: string;
@@ -95,6 +113,7 @@ export interface ConsoleBotNodeView {
     readonly desiredRevision: number;
     readonly appliedRevision: number;
     readonly policy: 'unconfirmed' | 'current' | 'expired';
+    readonly policyExpiresAt: number | null;
     readonly contact: 'online' | 'offline' | 'unknown';
     readonly lastContactAt: number | null;
     readonly runtimeVersion: string;
@@ -104,6 +123,13 @@ export interface ConsoleBotNodeView {
     readonly reportedAt: number | null;
     readonly personalBotCount: number;
     readonly assignedAccountCount: number;
+    readonly groupCount: number;
+    readonly dispatchGrantCount: number;
+    readonly reviewStatus: {
+        enabled: boolean;
+        revision: number;
+        appliedRevision: number | null;
+    } | null;
 }
 export interface BotConnectInput {
     readonly accountId: string;
@@ -238,22 +264,11 @@ export declare class PlatformBots {
     private personalNodeAvailable;
     private personalNodeHasCapacity;
     personalAppDirectory(accountId: string, now: number): BotPersonalAppDirectory;
-    accountBotSummary(accountId: string, now: number): Omit<AccountBotManagementView, 'nodes' | 'bots'>;
+    accountBotSummary(accountId: string, now: number): Omit<AccountBotManagementView, 'nodes' | 'bots' | 'historyCount' | 'groupImpact'>;
+    private consolePersonalItem;
     accountBotView(accountId: string, now: number): AccountBotManagementView;
     userBotPage(actorId: string, requestedPage: number, scope?: string): {
-        items: {
-            nodeId: string;
-            nodeName: string;
-            botId: string;
-            ownerAccountId: string;
-            displayName: string;
-            avatar: "whale:slate" | "whale:blue" | "whale:teal" | "whale:amber" | "whale:rose" | "whale:violet" | "wave:slate" | "wave:blue" | "wave:teal" | "wave:amber" | "wave:rose" | "wave:violet" | "star:slate" | "star:blue" | "star:teal" | "star:amber" | "star:rose" | "star:violet" | "moon:slate" | "moon:blue" | "moon:teal" | "moon:amber" | "moon:rose" | "moon:violet" | "leaf:slate" | "leaf:blue" | "leaf:teal" | "leaf:amber" | "leaf:rose" | "leaf:violet" | "spark:slate" | "spark:blue" | "spark:teal" | "spark:amber" | "spark:rose" | "spark:violet" | "bun:slate" | "bun:blue" | "bun:teal" | "bun:amber" | "bun:rose" | "bun:violet" | "relay:slate" | "relay:blue" | "relay:teal" | "relay:amber" | "relay:rose" | "relay:violet" | "penguin:slate" | "penguin:blue" | "penguin:teal" | "penguin:amber" | "penguin:rose" | "penguin:violet" | "nailoong:slate" | "nailoong:blue" | "nailoong:teal" | "nailoong:amber" | "nailoong:rose" | "nailoong:violet" | "gemini:slate" | "gemini:blue" | "gemini:teal" | "gemini:amber" | "gemini:rose" | "gemini:violet" | "grok:slate" | "grok:blue" | "grok:teal" | "grok:amber" | "grok:rose" | "grok:violet" | "kit-t:slate" | "kit-t:blue" | "kit-t:teal" | "kit-t:amber" | "kit-t:rose" | "kit-t:violet";
-            state: "ready" | "failed" | "disabled" | "preparing" | "deleting" | "deleted";
-            createdAt: number;
-            revision: number;
-            operationId: string;
-            applied: boolean;
-        }[];
+        items: AccountBotItemView[];
         total: number;
         pages: number;
         page: number;

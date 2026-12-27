@@ -9,5 +9,9 @@ export interface AuditLookups {
     readonly hosts?: readonly ConsoleHost[];
     readonly phones?: readonly ConsolePhone[];
     readonly nas?: readonly ConsoleNas[];
+    readonly nodes?: readonly {
+        nodeId: string;
+        displayName: string;
+    }[];
 }
 export declare function consoleAudit(context: ConsoleContext, store: PlatformStore, id?: string, lookups?: AuditLookups): string;

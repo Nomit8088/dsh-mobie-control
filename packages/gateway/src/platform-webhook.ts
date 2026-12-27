@@ -146,6 +146,33 @@ export interface PlatformWebhookOptions {
   hasOnlineAppStream?: (accountId: string) => boolean;
 }
 
+type Subscription = Pick<WebhookView, 'hostIds' | 'kinds' | 'includeBots' | 'botKinds' | 'includeGroups' | 'groupKinds'>;
+
+const sameSet = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every(item => b.includes(item));
+
+export function effectiveWebhookEvents(item: Subscription, prior?: Subscription) {
+  // Match the legacy routing in PlatformBotPush without changing nullable stored settings.
+  const bots = item.includeBots === undefined
+    ? BOT_WEBHOOK_KINDS.filter(kind => !item.hostIds.length && item.kinds.includes(
+      kind === 'bot/confirm-request' ? 'approval/request' : 'session/turn-ended'))
+    : item.includeBots ? item.botKinds ?? prior?.botKinds ?? BOT_WEBHOOK_KINDS : [];
+  const groups = item.includeGroups ? item.groupKinds ?? prior?.groupKinds ?? BOT_GROUP_PUSH_KINDS : [];
+  return { bots, groups };
+}
+
+export function webhookImpact(old: WebhookView | undefined, input: WebhookSaveRequest) {
+  if (!old) return { changedTarget: false, reuse: false, wider: false, scope: false };
+  const changedTarget = input.channel !== old.channel || input.url !== null;
+  const reuse = changedTarget && old.hasSecret && !input.clearSecret && input.secret === null;
+  const wider = !!old.hostIds.length && (!input.hostIds.length || input.hostIds.some(id => !old.hostIds.includes(id)));
+  const before = effectiveWebhookEvents(old), after = effectiveWebhookEvents(input, old);
+  const scope = !sameSet(old.hostIds, input.hostIds) || input.kinds.some(kind => !old.kinds.includes(kind))
+    || after.bots.some(kind => !before.bots.includes(kind)) || after.groups.some(kind => !before.groups.includes(kind));
+  return { changedTarget, reuse, wider, scope };
+}
+
+type ConsoleGuard = { revision: number; confirmScope: boolean; confirmReuse: boolean };
+
 export function webhookPushEnabledFromEnv(env = process.env): boolean {
   const value = env.CETUS_WEBHOOK_PUSH_DISABLED?.trim().toLowerCase();
   return value !== '1' && value !== 'true' && value !== 'yes';
@@ -204,23 +231,51 @@ export class PlatformWebhook {
     });
   }
 
-  save(accountId: string, rawInput: WebhookSaveRequest): WebhookSaveResponse {
+  // Audit IDs increase even for writes in the same millisecond. Check only newer writes to
+  // this object (or creations by this account), including changes made from the App.
+  consoleRevision(): number {
+    return this.get<{ id: number }>('SELECT coalesce(max(id),0) AS id FROM platform_audit')!.id;
+  }
+
+  checkConsoleRevision(accountId: string, webhookId: string | null, revision: number): void {
+    requirePlatform(Number.isSafeInteger(revision) && revision >= 0 && revision <= this.consoleRevision());
+    const changed = webhookId === null
+      ? this.get(`SELECT 1 FROM platform_audit WHERE id>? AND actor=? AND event='webhook.create' LIMIT 1`, revision, accountId)
+      : this.get(`SELECT 1 FROM platform_audit WHERE id>? AND actor=? AND subject=?
+          AND event IN ('webhook.update','webhook.create','webhook.delete') LIMIT 1`, revision, accountId, webhookId);
+    requirePlatform(!changed, 'revision/conflict');
+  }
+
+  save(accountId: string, rawInput: WebhookSaveRequest, guard?: ConsoleGuard): WebhookSaveResponse {
     requirePlatform(this.enabled, 'authority/unavailable');
     const input = parseWebhookSaveRequest(rawInput);
     requirePlatform(input);
     return this.store.transaction(now => {
       this.requireActiveAccount(accountId);
+      const existing = input.webhookId === null ? null : this.webhookForAccount(accountId, input.webhookId);
+      const prior = existing && toView(existing);
+      if (guard) {
+        this.checkConsoleRevision(accountId, input.webhookId, guard.revision);
+        const impact = webhookImpact(prior ?? undefined, input);
+        requirePlatform(!impact.scope || guard.confirmScope);
+        requirePlatform(!impact.reuse || guard.confirmReuse);
+      }
       const allowedHostIds = new Set(this.control.instances(accountId, false).map(item => item.hostId));
-      for (const id of input.hostIds) requirePlatform(allowedHostIds.has(id), 'permission/denied');
+      for (const id of input.hostIds) {
+        // A retained, no-longer-eligible selection stays inert. Only a new selection needs a live grant.
+        if (guard && prior?.hostIds.includes(id)) continue;
+        requirePlatform(allowedHostIds.has(id) && (!guard || this.control.webhookAccountEligibility(id, accountId, now)), 'permission/denied');
+      }
       const sortedHostIds = [...input.hostIds].sort();
       const sortedKinds = PUSH_KINDS.filter(kind => input.kinds.includes(kind));
       const nextIncludeBots = (value: number | null) =>
         input.includeBots === undefined ? value : (input.includeBots ? 1 : 0);
       const nextBotKinds = (value: string | null) => {
         if (input.botKinds !== undefined) {
+          if (guard && prior?.includeBots && sameSet(prior.botKinds ?? BOT_WEBHOOK_KINDS, input.botKinds)) return value;
           return platformCanonicalJson(BOT_WEBHOOK_KINDS.filter(kind => input.botKinds!.includes(kind)));
         }
-        if (input.includeBots === true && value === null) {
+        if (input.includeBots === true && value === null && !(guard && prior?.includeBots)) {
           return platformCanonicalJson([...BOT_WEBHOOK_KINDS]);
         }
         return value;
@@ -229,15 +284,16 @@ export class PlatformWebhook {
         input.includeGroups === undefined ? value : (input.includeGroups ? 1 : 0);
       const nextGroupKinds = (value: string | null) => {
         if (input.groupKinds !== undefined) {
+          if (guard && prior?.includeGroups && sameSet(prior.groupKinds ?? BOT_GROUP_PUSH_KINDS, input.groupKinds)) return value;
           return platformCanonicalJson(BOT_GROUP_PUSH_KINDS.filter(kind => input.groupKinds!.includes(kind)));
         }
-        if (input.includeGroups === true && value === null) {
+        if (input.includeGroups === true && value === null && !(guard && prior?.includeGroups)) {
           return platformCanonicalJson([...BOT_GROUP_PUSH_KINDS]);
         }
         return value;
       };
 
-      if (input.webhookId === null) {
+      if (!existing) {
         requirePlatform(input.url !== null);
         const parsedUrl = parseWebhookUrl(input.url);
         requirePlatform(parsedUrl !== null);
@@ -267,7 +323,6 @@ export class PlatformWebhook {
         return { schemaVersion: 1, webhook: toView(this.webhookForAccount(accountId, webhookId)) };
       }
 
-      const existing = this.webhookForAccount(accountId, input.webhookId);
       let nextUrl = existing.url;
       let nextUrlMask = existing.url_mask;
       if (input.url !== null) {
@@ -294,7 +349,8 @@ export class PlatformWebhook {
           include_bots=?,bot_kinds=?,include_groups=?,group_kinds=?
          WHERE webhook_id=? AND account_id=?`,
         input.name, input.channel, nextUrl, nextUrlMask, nextSecret, input.enabled ? 1 : 0,
-        platformCanonicalJson(sortedHostIds), platformCanonicalJson(sortedKinds),
+        guard && prior && sameSet(prior.hostIds, sortedHostIds) ? existing.host_ids : platformCanonicalJson(sortedHostIds),
+        guard && prior && sameSet(prior.kinds, sortedKinds) ? existing.kinds : platformCanonicalJson(sortedKinds),
         input.whenOfflineOnly ? 1 : 0, input.cooldownSeconds, now, nextEnabledAt,
         includeBots, botKinds, includeGroups, groupKinds,
         existing.webhook_id, accountId,
@@ -308,10 +364,11 @@ export class PlatformWebhook {
     });
   }
 
-  remove(accountId: string, webhookId: string): WebhookDeleteResponse {
+  remove(accountId: string, webhookId: string, revision?: number): WebhookDeleteResponse {
     return this.store.transaction(now => {
       this.requireActiveAccount(accountId);
       requirePlatform(isWebhookId(webhookId));
+      if (revision !== undefined) this.checkConsoleRevision(accountId, webhookId, revision);
       const result = this.run('DELETE FROM platform_push_webhooks WHERE webhook_id=? AND account_id=?', webhookId, accountId);
       requirePlatform(result.changes === 1, 'resource/not-found');
       this.store.audit(now, 'webhook.delete', accountId, webhookId);
@@ -319,7 +376,7 @@ export class PlatformWebhook {
     });
   }
 
-  async test(accountId: string, webhookId: string, signal?: AbortSignal): Promise<WebhookTestResponse> {
+  async test(accountId: string, webhookId: string, signal?: AbortSignal, revision?: number): Promise<WebhookTestResponse> {
     requirePlatform(this.enabled, 'authority/unavailable');
     requirePlatform(isWebhookId(webhookId));
     this.store.rate(`webhook:test:${accountId}`, 5, 60_000);
@@ -328,14 +385,14 @@ export class PlatformWebhook {
     const snapshot = this.store.transaction(now => {
       this.requireActiveAccount(accountId);
       const row = this.webhookForAccount(accountId, webhookId);
+      if (revision !== undefined) this.checkConsoleRevision(accountId, webhookId, revision);
       const hosts = this.control.instances(accountId, false);
       const configuredIds = parseJsonStringArray<string>(row.host_ids);
-      const sampleHost = configuredIds.length > 0
-        ? hosts.find(h => configuredIds.includes(h.hostId))
-        : hosts[0];
+      const sampleHost = hosts.find(h => (!configuredIds.length || configuredIds.includes(h.hostId))
+        && this.control.webhookAccountEligibility(h.hostId, accountId, now));
       const hostId = sampleHost?.hostId ?? `h_${'0'.repeat(32)}`;
       const hostDisplayName = sampleHost ? this.control.hostDisplayName(sampleHost.hostId) : '测试电脑';
-      return { row, hostId, hostDisplayName, now };
+      return { row, hostId, hostDisplayName, now, revision: this.consoleRevision() };
     });
 
     const req = buildWebhookRequest(snapshot.row.channel, snapshot.row.url, snapshot.row.secret, {
@@ -355,6 +412,8 @@ export class PlatformWebhook {
     const webhook = this.store.transaction(now => {
       const current = this.get<WebhookRow>('SELECT * FROM platform_push_webhooks WHERE webhook_id=? AND account_id=?', webhookId, accountId);
       requirePlatform(current, 'resource/not-found');
+      // A late reply from an old target cannot clear a different configuration's circuit breaker.
+      this.checkConsoleRevision(accountId, webhookId, snapshot.revision);
       if (ok) {
         this.recordAccepted(webhookId, now);
       } else {

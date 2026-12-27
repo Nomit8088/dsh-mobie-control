@@ -225,7 +225,8 @@ test('HTTPS phone publishes to two hosts and one Bot, recipients verify each rel
     const nextPage = ok(await endpoint(target, 'plan', { ...plan(target), sinceRevision: page.nextRevision }));
     assert.equal(nextPage.hasMore, false);
     assert.ok(nextPage.nextRevision > page.nextRevision);
-    const pendingDelivery = verifySkillDelivery(nextPage.signedChanges[0], context);
+    // Verify the later page at receipt time, after the intervening download and report requests.
+    const pendingDelivery = verifySkillDelivery(nextPage.signedChanges[0], { ...context, time: { ...context.time, now: Date.now() } });
     assert.ok(pendingDelivery.ok);
     assert.equal(pendingDelivery.value.releaseId, more.releaseId);
     const partial = { ...request, length: 32, deliveryId: pendingDelivery.value.deliveryId, releaseId: more.releaseId };

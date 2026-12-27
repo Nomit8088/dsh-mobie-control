@@ -12,6 +12,20 @@ export type HostActor = {
     hostId: string;
     keyFingerprint: string;
 };
+export declare const environmentReceiptPath = "/api/v1/me/resources/environments/receipt";
+export declare const setupReceiptPath = "/api/v1/me/resources/environments/setup/receipt";
+export type SetupAction = 'prepare' | 'apply' | 'cancel' | 'resume' | 'attest';
+type ReceiptQuery = {
+    operationId: string;
+    digest: string;
+} & ({
+    method: 'save';
+} | {
+    method: SetupAction;
+    hostId: string;
+    instanceId: string;
+    runId?: string;
+});
 export declare function page<T>(items: T[], scope: string, input: {
     cursor?: string;
     limit?: number;
@@ -31,6 +45,22 @@ export declare class PlatformEnvironments {
     bound(account: string, id: string, binding: string): boolean;
     eligibleHosts(account: string, now: number, filter?: string): Map<string, string>;
     private authorizeTemplate;
+    private operation;
+    /** Absence is a snapshot, never a new operation. Never return a saved request, plan or approval token. */
+    receipt(actor: SkillActor, query: ReceiptQuery, now: number): {
+        receipt: any;
+        operationId: string;
+        digest: string;
+        method: "save";
+    } | {
+        receipt: any;
+        operationId: string;
+        digest: string;
+        method: SetupAction;
+        hostId: string;
+        instanceId: string;
+        runId?: string;
+    };
     write(subject: string, method: string, input: {
         operationId: string;
     }, apply: () => object, authorizeReplay?: (id: string) => void, replay?: (receipt: Record<string, unknown>) => object): any;

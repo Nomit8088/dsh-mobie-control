@@ -230,7 +230,11 @@ async function createAndActivateUser(port, adminWeb, username, password, tokenPr
 
 test('group push: personal owner-only, shared fanout excludes sender, mention intersection, 16-member cap, leave/dissolve invalidation, and 3-track prefix isolation', async t => {
   const root = mkdtempSync(join(tmpdir(), 'cetus-group-push-'));
-  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  let server;
+  t.after(async () => {
+    try { await server?.close(); }
+    finally { rmSync(root, { recursive: true, force: true, maxRetries: 5 }); }
+  });
   const dataDir = join(root, 'authority');
   const dbPath = join(dataDir, 'platform.sqlite');
   const witnessPath = join(root, 'witness', 'witness.sqlite');
@@ -258,11 +262,10 @@ test('group push: personal owner-only, shared fanout excludes sender, mention in
     }),
   };
 
-  const server = await startPlatform({
+  server = await startPlatform({
     dbPath, witnessPath, origin, signingKey: pemKey(signingKey), port: 0, clock,
     pushProvider, trustPlannerIntervalMs: 0,
   });
-  t.after(() => server.close());
 
   const csrfPre = await sendHttp(server.port, 'GET', '/api/v1/auth/web-csrf');
   const preCookie = csrfPre.headers['set-cookie'][0].split(';')[0];

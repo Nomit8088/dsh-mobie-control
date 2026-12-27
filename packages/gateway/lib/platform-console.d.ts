@@ -21,6 +21,7 @@ export declare const CONSOLE_ROUTES: {
     readonly upgrades: "/console/upgrades";
     readonly myVersions: "/me/versions";
     readonly myWebhooks: "/me/webhooks";
+    readonly environments: "/me/environments";
     readonly control: "/admin/control";
     readonly changeProfile: "/me/profile";
     readonly changePassword: "/me/password";
@@ -36,6 +37,13 @@ export type ConsoleContext = {
 type CredentialPage = 'activate' | 'reset' | 'password-reset' | 'local-recovery';
 export declare function escape(value: string | number): string;
 declare const icons: {
+    readonly terminal: "<rect x=\"2\" y=\"4\" width=\"20\" height=\"16\" rx=\"2\"/><path d=\"m6 9 3 3-3 3m6 0h5\"/>";
+    readonly layers: "<path d=\"m12 3 10 5-10 5L2 8Zm-10 9 10 5 10-5M2 16l10 5 10-5\"/>";
+    readonly shield: "<path d=\"m12 2 8 3v6q0 7-8 11-8-4-8-11V5Z\"/><path d=\"m8.5 12 2 2 5-5\"/>";
+    readonly upload: "<path d=\"M12 16V3m-6 6 6-6 6 6M3 15v5h18v-5\"/>";
+    readonly plus: "<path d=\"M12 4v16M4 12h16\"/>";
+    readonly moon: "<path d=\"M21 14A9 9 0 0 1 10 3a9.1 9.1 0 1 0 11 11Z\"/>";
+    readonly sun: "<circle cx=\"12\" cy=\"12\" r=\"4\"/><path d=\"M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1\"/>";
     readonly relationships: "<circle cx=\"6\" cy=\"12\" r=\"2.5\"/><circle cx=\"18\" cy=\"6\" r=\"2.5\"/><circle cx=\"18\" cy=\"18\" r=\"2.5\"/><path d=\"M8.3 11 15.7 7.1M8.3 13 15.7 16.9\"/>";
     readonly overview: "<rect x=\"3\" y=\"3\" width=\"7\" height=\"7\" rx=\"1.3\"/><rect x=\"14\" y=\"3\" width=\"7\" height=\"7\" rx=\"1.3\"/><rect x=\"3\" y=\"14\" width=\"7\" height=\"7\" rx=\"1.3\"/><rect x=\"14\" y=\"14\" width=\"7\" height=\"7\" rx=\"1.3\"/>";
     readonly users: "<circle cx=\"10\" cy=\"8\" r=\"3\"/><path d=\"M4 20v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2M17 5a3 3 0 0 1 0 6m2 3a4 4 0 0 1 2 4v2\"/>";
@@ -65,6 +73,7 @@ export declare function renameAction(path: string, name: string): string;
 export declare function form(action: string, csrf: string, fields: string, submit: string, options?: {
     idempotent?: boolean;
     buttonClass?: string;
+    confirm?: string;
 }): string;
 export declare function consoleLogin(csrf: string, message?: string): string;
 export declare function consoleCredential(csrf: string, purpose: CredentialPage, message?: string): string;
@@ -72,6 +81,7 @@ export declare function hidden(name: string, value: string | number): string;
 export declare function operationForm(csrf: string, type: string, target: string, revision: number, fields: string, submit: string, options?: {
     returnTo?: string;
     buttonClass?: string;
+    confirm?: string;
 }): string;
 export declare function time(value: number | null, missing?: string, compact?: boolean): string;
 export declare function rows(fields: [string, string][]): string;
@@ -79,6 +89,8 @@ export declare const code: (value: string | number) => string;
 export declare const accountLabel: (account: PlatformAccount) => string;
 export declare function issuedCredential(issue: CredentialIssue, showAccountLink?: boolean): string;
 export interface AccountTabContent {
+    readonly disabledBeforeActivation?: boolean;
+    readonly resourcesError?: string;
     readonly phonesHtml: string;
     readonly phoneCount: number;
     readonly pendingPhoneCount: number;
@@ -97,5 +109,5 @@ export interface AccountDirectoryStats {
     readonly bots: number;
 }
 export declare function consoleUsers(context: ConsoleContext, accounts: readonly PlatformAccount[], issue?: CredentialIssue, statsByAccount?: ReadonlyMap<string, AccountDirectoryStats>): string;
-export declare function consolePersonal(context: ConsoleContext, details: string, profileError?: string): string;
+export declare function consolePersonal(context: ConsoleContext, sessions: string, access: string, profileError?: string): string;
 export {};

@@ -788,7 +788,7 @@ test('app-events/v1: upgrade coexistence, capability negotiation, zero-content 3
   const reconnected = openEventStream(server.port);
   await reconnected.openPromise;
   reconnected.ws.send(JSON.stringify(await buildEventAuthFrame(server.port, alice)));
-  await reconnected.waitForFrame(f => f.t === 'event/ready');
+  assert.ok((await reconnected.waitForFrame(f => f.t === 'event/ready')).latestSeq > 0);
   const secondId = makeBotPushEventId(nodeId, botId, 'bot/confirm-request', 'main:1', 'cfm_new', sha256Hex);
   assert.equal((await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, {
     nodeId, nodeKey, body: {
@@ -807,6 +807,7 @@ test('app-events/v1: upgrade coexistence, capability negotiation, zero-content 3
     },
   })).status, 200);
   await reconnected.waitForFrame(f => f.t === 'event/revoked' && f.eventId === dshEventId);
+  assert(!reconnected.frames.some(f => f.replay || f.t === 'event/replay-end'), 'a missing cursor requests only live frames');
   assert.equal(reconnected.frames.some(f => f.eventId === secondId), false);
 
   // 7. Bob leaves shared group -> emits event/revoked and filters replay!
@@ -837,16 +838,26 @@ test('app-events/v1: upgrade coexistence, capability negotiation, zero-content 3
   })).status, 200);
   assert.equal((await reconnected.closedPromise).code, APP_EVENT_STREAM_CLOSE_CODES.REVOKED);
 
-  // Re-login Bob -> open stream -> admin disables Bob's phone -> immediate disconnect!
+  // Expire Bob's retained window, leaving its sequence high-water mark intact.
+  const retention = new DatabaseSync(dbPath);
+  try { assert.ok(retention.prepare('UPDATE platform_app_events SET retain_until=? WHERE account_id=?').run(now, bob.accountId).changes); }
+  finally { retention.close(); }
   const bobLive = openEventStream(server.port);
   await bobLive.openPromise;
-  bobLive.ws.send(JSON.stringify(await buildEventAuthFrame(server.port, bob)));
-  await bobLive.waitForFrame(f => f.t === 'event/ready');
+  bobLive.ws.send(JSON.stringify(await buildEventAuthFrame(server.port, bob, { afterSeq: 0 })));
+  assert.equal((await bobLive.waitForFrame(f => f.t === 'event/ready')).truncated, true);
+  assert.equal((await bobLive.waitForFrame(f => f.t === 'event/replay-end')).replayedCount, 0);
+  const beforeDisable = await buildEventAuthFrame(server.port, bob, { afterSeq: 0 });
   assert.equal((await sendHttp(server.port, 'POST', '/api/v1/admin/control-operations', {
     operationId: platformId('op_'), type: 'registration.status.set', expectedRevision: bob.registrationRevision,
     payload: { registrationId: bob.registrationId, status: 'disabled' },
   }, adminWeb.headers)).status, 200);
   assert.equal((await bobLive.closedPromise).code, APP_EVENT_STREAM_CLOSE_CODES.REVOKED);
+  const stale = openEventStream(server.port);
+  await stale.openPromise;
+  stale.ws.send(JSON.stringify(beforeDisable));
+  assert.equal((await stale.closedPromise).code, APP_EVENT_STREAM_CLOSE_CODES.AUTH_FAILED);
+  assert(!stale.frames.some(f => f.t === 'event/ready' || f.t === 'event/signal'));
 
   // Create Charlie -> password change -> immediate disconnect!
   const charlie = await createAndActivateUser(server.port, adminWeb, 'charlie', 'CharliePass123!');

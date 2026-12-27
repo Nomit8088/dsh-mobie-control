@@ -11,6 +11,7 @@ import {
 import { fixture } from './skill-https-fixture.mjs';
 import { platformId, sha256 } from '../src/platform-common.ts';
 import { verifyEd25519 } from '../src/platform-signing.ts';
+import { environmentReceiptPath, setupReceiptPath } from '../src/platform-environments.ts';
 
 const sh = { [H]: CAP_ENVIRONMENT_SETUP_V1 };
 const encode = v => Buffer.from(platformCanonicalJson(v)).toString('base64url');
@@ -193,6 +194,95 @@ test('headers, challenge echo and Web rules match the environment channel', asyn
   fail(await web('prepare', s.prepareBody({ instanceId: 'ei_' + 'f'.repeat(32), expectedRevision: 1 })), 403);
   const listed = await s.status({ instanceId: s.id });
   assert.deepEqual(listed.available.recipes, [{ recipeId: 'uv-python311-darwin', scopes: ['inspect', 'test'] }]);
+});
+
+test('CET-028 receipt lookup is read-only, session scoped, capability specific and rechecks host authority', async t => {
+  const s = await setup(t), { f } = s;
+  const body = s.prepareBody(), query = { method: 'prepare', operationId: body.operationId, instanceId: s.id, hostId: f.hostId, digest: sha256(platformCanonicalJson(body)) };
+  const read = (extra, headers = {}) => f.post(setupReceiptPath, { ...query, ...extra }, { ...f.admin, ...sh, ...headers });
+  const runs = () => f.store.db.prepare('SELECT * FROM platform_environment_setup_runs').all();
+  assert.deepEqual(ok(await read()), { ...query, receipt: null });
+  assert.deepEqual(runs(), []);
+  const { runId, state } = ok(await s.web('prepare', body));
+  const before = runs();
+  assert.deepEqual(ok(await read()), { ...query, receipt: { runId, state } });
+  const another = Buffer.alloc(32, 31).toString('base64url'), now = Date.now();
+  f.store.db.prepare('INSERT INTO platform_login_sessions VALUES (?,?,?,?,?,?,1,?,?,?,?,NULL)')
+    .run(platformId('ls_'), f.accountId, 'web', null, sha256(another), null, now, now, now + 600000, now + 700000);
+  const otherSession = { cookie: '__Host-cetus-platform=' + another,
+    'x-csrf-token': Buffer.from(sha256('cetus-web-csrf-v1:' + another),'hex').toString('base64url') };
+  assert.equal(ok(await read({},otherSession)).receipt, null, 'another web session cannot recover this session’s receipt');
+  f.store.db.prepare("UPDATE platform_login_sessions SET account_id=(SELECT account_id FROM platform_users WHERE username='manager') WHERE access_token_hash=?").run(sha256(another));
+  fail(await read({},otherSession), 403);
+  fail(await read({ digest: 'a'.repeat(64) }), 409, 'operation/conflict');
+  fail(await read({ method: 'cancel' }), 400);
+  fail(await read({ method: 'evidence', runId }), 400);
+  fail(await read({ instanceId: 'ei_' + 'a'.repeat(32) }), 403);
+  fail(await read({ hostId: f.targets[1].targetId }), 403);
+  fail(await read({}, { 'x-csrf-token': 'bad' }), 403);
+  fail(await read({}, { origin: 'https://other.example.test' }), 403);
+  assert.equal((await read({}, { [H]: 'old' })).status, 400);
+  assert.equal((await read({}, { [ENVIRONMENT_HEADER]: CAP_ENVIRONMENTS_V1 })).status, 400);
+  assert.deepEqual(runs(), before);
+  const save = { operationId: op(), expectedRevision: 0, kind: 'template', value: { ...s.template, projectId: 'other' } };
+  const saved = JSON.parse((await s.env('save', save)).text);
+  const lookup = { method: 'save', operationId: save.operationId, digest: sha256(platformCanonicalJson(save)) };
+  const savedReceipt = () => f.post(environmentReceiptPath, lookup, { ...f.admin, [ENVIRONMENT_HEADER]: CAP_ENVIRONMENTS_V1 });
+  const result = await savedReceipt();
+  assert.equal(result.status, 200);
+  assert.equal(result.headers[ENVIRONMENT_HEADER], CAP_ENVIRONMENTS_V1);
+  assert.deepEqual(JSON.parse(result.text), { ...lookup, receipt: saved });
+  const cancel = { runId, operationId: op() };
+  const findCancel = { method: 'cancel', runId, operationId: cancel.operationId, digest: sha256(platformCanonicalJson(cancel)) };
+  assert.equal(ok(await read(findCancel)).receipt, null);
+  const cancelled = ok(await s.web('cancel', cancel));
+  assert.deepEqual(ok(await read(findCancel)).receipt, cancelled);
+  fail(await read({ ...findCancel, runId: 'es_' + 'e'.repeat(32) }), 409);
+  f.store.db.prepare("UPDATE platform_control_members SET entity=json_set(entity,'$.status','disabled')").run();
+  fail(await read(), 403);
+  assert.equal((await savedReceipt()).status, 403);
+});
+
+test('CET-028 E12–16 E26 E46 binding revisions, independent defaults, trusted scopes and 21 actual runs', async t => {
+  const s = await setup(t);
+  const listed = async () => JSON.parse((await s.env('list', {})).text).items.filter(i => i.kind === 'instance').map(i => i.value);
+  const save = (value, expectedRevision = 0) => s.env('save', {kind:'instance', operationId:op(), expectedRevision, value});
+  const otherHost = s.f.targets[1].targetId;
+  await s.save('host', { ...s.host,hostId:otherHost });
+  await s.save('instance', { ...s.instance,hostId:otherHost });
+  assert.equal((await save({ ...s.instance,preferred:false })).status,409,'workspace is unique within the project and host');
+  const otherWorkspace = { ...s.instance,workspaceId:'w-two' };
+  assert.equal((await save(otherWorkspace)).status,409,'only one default per project and host');
+  const { id: second } = await s.save('instance',{ ...otherWorkspace,preferred:false });
+  const original = { ...s.instance,instanceId:s.id,preferred:false };
+  assert.equal((await save({ ...original,hostId:otherHost },1)).status,409);
+  await s.save('instance',original,1);
+  await s.save('instance',{ ...otherWorkspace,instanceId:second },1);
+  assert.deepEqual((await listed()).filter(i => i.preferred).map(i => i.hostId).sort(),[otherHost,s.host.hostId].sort());
+  const { id: templateId } = await s.save('template',{...s.template,versionFamily:'5.3.x'});
+  let revision = 2;
+  for (const [runtime, recipes] of [
+    ['none',[['uv-python311-darwin',['inspect']],['poetry-python36-darwin-rosetta',['inspect']]]],
+    ['container',[]], ['native-rosetta',[['poetry-python36-darwin-rosetta',['inspect','test']]]], ['native',[['uv-python311-darwin',['inspect','test']]]],
+  ]) {
+    const value = { ...original,templateId,runtime,pythonArch:'x64',branch:'main' };
+    await s.save('instance',value,revision++);
+    assert.deepEqual((await listed()).find(i => i.instanceId === s.id), { ...value,revision });
+    const { available } = await s.status({instanceId:s.id});
+    assert.deepEqual(available.recipes.map(r => [r.recipeId,r.scopes]),recipes);
+  }
+  const ids = [];
+  for (let i = 0; i < 21; ++i) ids.push(ok(await s.web('prepare',s.prepareBody())).runId);
+  const page = await s.status({instanceId:s.id});
+  assert.equal(page.items.length,20);
+  assert.ok(page.nextCursor);
+  const more = await s.status({instanceId:s.id,cursor:page.nextCursor});
+  assert.equal(more.items.length,1);
+  const runId = more.items[0].runId;
+  assert.ok(ids.includes(runId));
+  assert.equal((await s.status({instanceId:s.id,runId})).items[0].runId,runId);
+  assert.deepEqual((await s.status({instanceId:second,runId})).items,[]);
+  fail(await s.web('status',{ instanceId:second,cursor:page.nextCursor }),409);
 });
 
 test('operation replay, revision checks and one initialization per instance', async t => {
@@ -542,7 +632,8 @@ test('console page carries the setup section and paths', async () => {
   const page = await renderPage();
   assert.equal(page.status, 200);
   for (const path of [paths.prepare, paths.apply, paths.status, paths.cancel, paths.resume]) assert.ok(page.body.includes(path), path);
-  assert.match(page.body, /已完成登录\/注册，继续/);
+  assert.match(page.body, /已完成登录，继续/);
+  assert.match(page.body, /已完成登记或人工步骤，继续/);
   assert.ok(!page.body.includes(paths.plan) && !page.body.includes(paths.report));
   assert.match(page.body, /初始化/);
   assert.ok(page.body.includes(H) && page.body.includes(CAP_ENVIRONMENT_SETUP_V1));
@@ -563,7 +654,7 @@ test('console setup flow: plan, preview, per-risk confirmation and cancel over t
   const request = { recipeId: 'uv-python311-darwin', scope: 'test', target: { relativePath: 'demo' } };
   const recipe = buildSetupRecipe({ template, host, instance, environmentRevision: 3 }, request);
   const run = { runId, instanceId, hostId, state: 'previewed', createdAt: 1, updatedAt: 1, environmentRevision: 3, request, recipeDigest: 'f'.repeat(64), recipe,
-    preview: { observedAt: 1700000000000, previewedAt: 1, expiresAt: 2, previewDigest: '1'.repeat(64), steps: SETUP_STEP_IDS.map(stepId => ({ stepId, status: 'absent' })),
+    preview: { observedAt: Date.now(), previewedAt: Date.now(), expiresAt: Date.now() + 600_000, previewDigest: '1'.repeat(64), steps: SETUP_STEP_IDS.map(stepId => ({ stepId, status: 'absent' })),
       risks: ['staged-tool'], disk: 'sufficient', executor: 'enabled', acknowledgements: [...acks, 'staged-tool'], blocking: [] },
     derived: { authority: 'active', approvable: true } };
   const calls = [], errors = [];
@@ -580,7 +671,16 @@ test('console setup flow: plan, preview, per-risk confirmation and cancel over t
     calls.push({ path: url.pathname, headers: req.headers(), data, body: req.postData() });
     const headers = { [H]: CAP_ENVIRONMENT_SETUP_V1 };
     if (url.pathname === paths.status) return route.fulfill({ headers, json: { items: [run], available: { environmentRevision: 3, recipes: [{ recipeId: request.recipeId, scopes: ['inspect', 'test'] }] } } });
-    return route.fulfill({ headers, json: { runId, state: 'approved' } });
+    if (url.pathname === paths.apply) {
+      run.state = 'approved';
+      run.derived.approvable = false;
+      run.approval = { approvalId: 'ea_' + 'a'.repeat(32), approvedAt: Date.now(), expiresAt: Date.now() + data.ttlMs, acknowledgements: data.acknowledgements };
+      return route.fulfill({ headers, json: { runId, state: run.state, approval: { ...run.approval, accountId: 'acc_demo', hostId,
+        runId, recipeDigest: data.recipeDigest, previewDigest: data.previewDigest } } });
+    }
+    assert.equal(url.pathname, paths.cancel);
+    run.state = 'cancelled';
+    return route.fulfill({ headers, json: { runId, state: run.state } });
   });
   await page.goto(origin + '/me/environments');
   await page.getByRole('button', { name: '项目', exact: true }).click();
@@ -597,6 +697,8 @@ test('console setup flow: plan, preview, per-risk confirmation and cancel over t
   await page.getByRole('button', { name: '确认并执行' }).click();
   await page.getByText(/已确认，等待主机执行/).waitFor();
   await page.getByRole('button', { name: '取消初始化' }).click();
+  assert.equal(calls.filter(c => c.path === paths.cancel).length, 0);
+  await page.getByRole('button', { name: '确认取消初始化' }).click();
   await page.getByText(/已提交取消/).waitFor();
   const writes = calls.filter(c => c.path !== paths.status);
   assert.deepEqual(writes.map(c => c.path), [paths.apply, paths.cancel]);

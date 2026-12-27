@@ -313,6 +313,33 @@ export class PlatformReleaseCatalog {
 
   getRelease(releaseId: string): PlatformRelease { return this.releaseView(this.release(releaseId)); }
 
+  requireConsoleDraftWrite(product: ReleaseProduct): void {
+    this.ensureOpen();
+    requireRelease(RELEASE_PRODUCTS.includes(product), 'release/invalid-draft');
+    requireRelease(!this.feed(product).frozen, 'release/feed-frozen', 409);
+    requireRelease(!this.pending(product), 'release/operation-pending', 409);
+  }
+
+  // The console only reads the bounded live marker. A failed read never reconciles or freezes a feed.
+  consoleLiveDigest(product: ReleaseProduct): string | null | 'invalid' | 'unreadable' {
+    this.ensureOpen();
+    requireRelease(RELEASE_PRODUCTS.includes(product), 'release/invalid-artifact');
+    try {
+      const actual = this.files.actual(product);
+      return typeof actual === 'symbol' ? 'invalid' : actual;
+    } catch (error) {
+      if (error instanceof PlatformReleaseError && error.code === 'release/live-unreadable') return 'unreadable';
+      throw error;
+    }
+  }
+
+  consoleOperationTarget(operationId: string): string | null {
+    this.ensureOpen();
+    const operation = this.operation(operationId);
+    requireRelease(operation, 'release/operation-not-found', 404);
+    return operation.targetReleaseId;
+  }
+
   botUpgradeCandidate(releaseId: string, currentReference: string) {
     this.ensureOpen();
     const feed = this.feed('bot-runtime');

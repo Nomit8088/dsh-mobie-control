@@ -29,6 +29,7 @@ export interface ResourceOperation extends ResourceIntent {
 }
 export interface ResourceView {
     hostId: string;
+    hostApproved: boolean;
     resourceId: string;
     displayName: string;
     resourceType: string;
@@ -40,6 +41,7 @@ export interface ResourceView {
         desired: boolean;
         applied: boolean;
         pendingOperationId: string | null;
+        pendingState: 'pending' | 'unknown' | null;
     }[];
 }
 type Filter = {

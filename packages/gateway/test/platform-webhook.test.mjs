@@ -218,7 +218,11 @@ test('all six webhook formatters sign properly and leak zero session content', (
 
 test('webhook push bridge works without FCM: CRUD, test send, online suppression, revoke, retry, and circuit breaker', async t => {
   const root = mkdtempSync(join(tmpdir(), 'cetus-webhook-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let live, initStore;
+  t.after(async () => {
+    try { initStore?.close(); await live?.close(); }
+    finally { rmSync(root, { recursive: true, force: true, maxRetries: 5 }); }
+  });
   const dbPath = join(root, 'authority', 'platform.sqlite');
   const witnessPath = join(root, 'witness', 'witness.sqlite');
   const signingKey = generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' });
@@ -234,7 +238,7 @@ test('webhook push bridge works without FCM: CRUD, test send, online suppression
     signature: edSign(null, platformControlFixtureBytes(pin), bridgeKey.privateKey).toString('base64url'),
   }]);
 
-  const initStore = new PlatformStore({ dbPath, witnessPath, origin, initialize: true, clock });
+  initStore = new PlatformStore({ dbPath, witnessPath, origin, initialize: true, clock });
   new PlatformSigning(initStore, signingKey).initialize();
   const { auth } = platformServices(initStore, fixture);
   const adminBoot = auth.bootstrap('admin', 'Admin User');
@@ -245,6 +249,7 @@ test('webhook push bridge works without FCM: CRUD, test send, online suppression
     { username: 'alice', displayName: 'Alice', role: 'user', requestId: `op_${randomBytes(16).toString('base64url')}` });
   await auth.completeCredential(userAccount.token, 'AlicePass#1234', 'test', 'activate');
   initStore.close();
+  initStore = undefined;
 
   const deliveries = [];
   const nextResponses = [];
@@ -257,11 +262,10 @@ test('webhook push bridge works without FCM: CRUD, test send, online suppression
   };
 
   // Start WITHOUT pushProvider (no FCM!) — webhook push is enabled by default.
-  const live = await startPlatform({
+  live = await startPlatform({
     dbPath, witnessPath, origin, signingKey, port: 0, clock, fixture,
     webhookPush: { enabled: true, transport: webhookTransport },
   });
-  t.after(() => live.close());
 
   const call = (method, path, body, headers) => rawCall(live.port, method, path, body, headers);
 

@@ -95,7 +95,7 @@ function expectHtml(response, status = 200) {
 }
 
 function controlForm(html, type, accountId) {
-  const variant = [...html.matchAll(/<form method="post" action="\/admin\/control">([\s\S]*?)<\/form>/g)]
+  const variant = [...html.matchAll(/<form method="post" action="\/admin\/control"[^>]*>([\s\S]*?)<\/form>/g)]
     .find(([, fields]) => fields.includes(`name="type" value="${type}"`) && (!accountId || fields.includes(`name="accountId" value="${accountId}"`)));
   assert.ok(variant, `missing ${type} form`);
   return Object.fromEntries([...variant[1].matchAll(/<input type="hidden" name="([^"]+)" value="([^"]*)">/g)]
@@ -358,6 +358,54 @@ function prepareAppLogin(call, key, loginUsername = username) {
 function prepareRefresh(call, key, token, requestId) {
   return prepareProof(call, { path: '/api/v1/auth/refresh', body: { requestId }, identity: { deviceId }, key, token });
 }
+
+test('L01–09 L16 L21 M04–05 M07 HTML forms protect one-use codes, show safe retry links and isolate logout', async t => {
+  const env = await setup(t);
+  const { call } = env;
+  const pre = await webCsrf(call);
+  const { token } = env.bootstrap();
+  for (const path of ['/me', '/console', '/console/users', '/me/webhooks', '/console/versions', '/me/environments']) {
+    const response = await call(path);
+    assert.equal(response.status, 303, path);
+    assert.equal(response.headers.location, '/login');
+  }
+  for (const path of ['/activate', '/reset']) {
+    const html = expectHtml(await call(path));
+    assert.match(html, /name="token" type="password" autocomplete="off"/);
+    assert.ok(html.includes('UTF-8') && html.includes('返回登录'));
+    assert.ok(!html.includes(token));
+  }
+  const wrong = await postForm(call, '/reset', pre, { token, password });
+  assert.ok([400, 401].includes(wrong.status));
+  assert.ok(!wrong.text.includes(token) && !wrong.text.includes(password));
+  assert.match(wrong.text, /href="\/reset">返回重填/);
+  const short = expectHtml(await postForm(call, '/activate', pre, { token, password: 'short' }), 400);
+  assert.ok(short.includes('返回重填') && !short.includes(token));
+  const complete = expectHtml(await postForm(call, '/activate', pre, { token, password }));
+  assert.ok(complete.includes('账号已激活') && complete.includes('action="/login"') && !complete.includes(token));
+  const retry = await postForm(call, '/activate', pre, { token, password });
+  assert.ok([400, 401].includes(retry.status) && !retry.text.includes(token));
+  const logged = await postForm(call, '/login', pre, { username, password });
+  assert.equal(logged.status, 303);
+  assert.equal(logged.headers.location, '/');
+  const headers = await webCsrf(call, readCookie(logged, sessionCookie, 43_200));
+  const second = await webLogin(call);
+  const changed = await postForm(call, '/me/password', headers, { currentPassword: 'wrong-password', newPassword: 'another-test-password' });
+  const error = expectHtml(changed, 401);
+  assert.match(error, /href="\/me#change-password">返回重填/);
+  assert.ok(!error.includes('wrong-password') && !error.includes('another-test-password'));
+  const out = await postForm(call, '/logout', headers, {});
+  assert.equal(out.headers.location, '/login');
+  assert.equal((await call('/me', { headers })).status, 303);
+  assert.ok(expectHtml(await call('/me', { headers: second.headers })).includes('当前浏览器'));
+  for (let i = 0; i <= 8; i++) {
+    const denied = await postForm(call, '/login', pre, { username: 'unknown.member', password: 'bad' });
+    const page = expectHtml(denied, i === 8 ? 429 : 401);
+    assert.match(page, /href="\/login">返回重填/);
+    assert.ok(!page.includes('unknown.member'));
+    if (i === 8) { assert.equal(denied.headers['retry-after'], '60'); assert.match(page, /60 秒/); }
+  }
+});
 
 test('Web auth requires an exact public Host, Origin and session CSRF and audits the real actor', async t => {
   const env = await setup(t);
@@ -1659,11 +1707,16 @@ test('E-01 and E-02: signed dual-host logout evidence and cross-account phone au
     const [leaseFirst, leaseSecond] = await Promise.all(hosts.map(async host => expectJson(await (await leaseProof(host, login)).send(), 200)));
     const report = (host, resources = [{ resourceId: nasId, readable: true }]) => nasHost(host, PLATFORM_NAS_REPORT_PATH, { resources });
     const authorize = (host, lease, resourceId = nasId) => nasHost(host, PLATFORM_NAS_AUTHORIZE_PATH, { lease, resourceId });
-    const setPath = (host, enabled = 'yes') => nasEdit({ type: 'nas.path.set', hostId: host.hostId, enabled });
-    const setGrant = granted => nasEdit({ type: 'nas.grant.set', accountId, granted });
+    const currentRevision = async () => {
+      const html = expectHtml(await call(`/console/relationships/${accountId}`, { headers: admin.headers }));
+      return JSON.parse(html.match(/id="relationship-data">([\s\S]+?)<\/script>/)[1]).nas.find(r => r.id === nasId).revision;
+    };
+    const setPath = async (host, enabled = 'yes') => nasEdit({ type: 'nas.path.set', hostId: host.hostId, enabled, expectedRevision: await currentRevision() });
+    const setGrant = async granted => nasEdit({ type: 'nas.grant.set', accountId, granted, expectedRevision: await currentRevision() });
     const allowed = { resources: [{ resourceId: nasId, displayName: nasName }] };
 
     assert.equal((await setPath(first)).status, 303);
+    assert.equal((await nasEdit({ type: 'nas.grant.set', accountId, granted: 'yes', expectedRevision: 0 })).status, 409);
     assert.deepEqual(expectJson(await report(first), 200), { reported: true });
     expectError(await authorize(first, leaseFirst), 403, 'permission/denied');
     assert.equal((await setGrant('yes')).status, 303);
@@ -1720,8 +1773,8 @@ test('E-01 and E-02: signed dual-host logout evidence and cross-account phone au
   elapsed += 100;
   const unrelated = await apply(hosts[1], 'instance.member.set', { accountId: adminId, status: 'disabled' });
   assert.ok(unrelated.delivery.desiredRevision > logoutAcks[1].delivery.desiredRevision);
-  const auditEvents = async id => [...(await getPage(`/console/audit/${id}`)).matchAll(/<li>([^\n]*?<code>control\.[^\n]*?)<\/li>/g)]
-    .map(match => match[1]);
+  const auditEvents = async id => [...(await getPage(`/console/audit/${id}`)).matchAll(/<tr>([\s\S]*?)<\/tr>/g)]
+    .map(match => match[1]).filter(row => row.includes('<code>control.'));
   const field = (label, value) => `<dt>${label}</dt><dd><code>${value}</code>`;
   const time = value => `<time datetime="${value}">${value}</time>`;
   const assertLogoutEvidence = async () => {
@@ -2185,7 +2238,7 @@ test('redesigned console defaults to overview inbox, keeps account resets/edits 
   // 6. Audit page resolves friendly account/host names and provides quick picker + list filter.
   const auditHtml = expectHtml(await call('/console/audit', { headers: admin.headers }));
   assert.match(auditHtml, /data-audit-picker/);
-  assert.match(auditHtml, /data-list-filter/);
+  assert.match(auditHtml, /data-table-filter/);
   assert.match(auditHtml, /林栖/);
   assert.match(auditHtml, /Workstation-UX/);
 });

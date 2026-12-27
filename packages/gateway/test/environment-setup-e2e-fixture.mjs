@@ -2,8 +2,10 @@
 // synthetic hosts, each a mkdtemp tree with fake node tools, a real owner mapping file, the real read-only preview,
 // the real executor and the real Bridge sync layer. Nothing outside the temporary directories is read or written.
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
 import { sign } from 'node:crypto';
 import { lstat, readdir, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { join, relative } from 'node:path';
 import {
   CAP_ENVIRONMENTS_V1, CAP_ENVIRONMENT_SETUP_V1, ENVIRONMENT_HEADER, ENVIRONMENT_PATHS as envPaths, ENVIRONMENT_SETUP_HEADER as H,
@@ -25,6 +27,25 @@ export const op = () => 'op_' + sha256(platformId('op_')).slice(0, 32);
 const encode = v => Buffer.from(platformCanonicalJson(v)).toString('base64url');
 export const relativePath = 'projects/demo';
 export const crash = () => { throw new Error('simulated crash'); };
+
+// Windows does not honor the fake tools' Node shebang. Keep the real toolbox, argv and pins, including staged copies.
+const scriptsByTest = new WeakMap();
+function useNodeForFixtureScripts(t, sf) {
+  let scripts = scriptsByTest.get(t);
+  if (!scripts) {
+    scripts = new Set();
+    scriptsByTest.set(t, scripts);
+    const original = childProcess.execFile;
+    const launch = t.mock.method(childProcess, 'execFile', (file, args, ...rest) => scripts.has(file)
+      ? original(process.execPath, [file, ...args], ...rest) : original(file, args, ...rest));
+    syncBuiltinESMExports();
+    t.after(() => { launch.mock.restore(); syncBuiltinESMExports(); });
+  }
+  scripts.add(sf.interpreter.path);
+  for (const [name, pin] of Object.entries(sf.ctx.mapping.tools)) {
+    scripts.add(pin.stage ? join(sf.toolsPath, `${name}-${pin.stage.version}`, name) : pin.path);
+  }
+}
 
 export function ok(r, status = 200) {
   assert.equal(r.status, status, r.text);
@@ -118,6 +139,7 @@ export async function e2e(t) {
       preferred: true, repoKey, branch: 'develop/5.3.0', ...opts.instance };
     const { id: instanceId } = await save('instance', instance);
     const sf = await setupFixture(t, opts.fixture ?? {});
+    if (process.platform === 'win32') useNodeForFixtureScripts(t, sf);
     // The owner's mapping file in the shape Bridge parses: roots plus the setup section.
     const mappingFile = join(sf.home, 'environments.json');
     const m = sf.ctx.mapping;

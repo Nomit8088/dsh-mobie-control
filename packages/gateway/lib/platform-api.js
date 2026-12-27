@@ -1,5 +1,5 @@
 import { ENVIRONMENT_HEADER, CAP_ENVIRONMENTS_V1, ENVIRONMENT_PATHS as envPaths, parseEnvironmentRequest } from '@dsh-mobile/protocol';
-import { PlatformEnvironments } from "./platform-environments.js";
+import { PlatformEnvironments, environmentReceiptPath, setupReceiptPath } from "./platform-environments.js";
 import { CONTROL_STREAM_HEADER, CONTROL_STREAM_HELLO, CONTROL_STREAM_PATH, CONTROL_STREAM_VERSION } from '@dsh-mobile/protocol';
 import { CAP_ENVIRONMENT_SETUP_V1, ENVIRONMENT_SETUP_HEADER, ENVIRONMENT_SETUP_PATHS as setupPaths, parseEnvironmentSetupRequest } from '@dsh-mobile/protocol';
 import { PlatformEnvironmentSetup } from "./platform-environment-setup.js";
@@ -65,7 +65,8 @@ function setupHeaders(req, res, proof) {
         requirePlatform(header(req, 'x-platform-proof') === undefined && header(req, 'x-platform-identity') === undefined);
     res.setHeader(ENVIRONMENT_SETUP_HEADER, CAP_ENVIRONMENT_SETUP_V1);
 }
-const setupMethods = { [setupPaths.prepare]: 'prepare', [setupPaths.apply]: 'apply', [setupPaths.status]: 'status', [setupPaths.cancel]: 'cancel', [setupPaths.resume]: 'resume', [setupPaths.attest]: 'attest' };
+const setupMethods = { [setupPaths.prepare]: 'prepare', [setupPaths.apply]: 'apply', [setupPaths.status]: 'status', [setupPaths.cancel]: 'cancel', [setupPaths.resume]: 'resume', [setupPaths.attest]: 'attest', [setupReceiptPath]: 'receipt' };
+const receiptFields = { operationId: (v) => typeof v === 'string' && /^op_[a-f0-9]{32}$/.test(v), digest: fingerprintCheck };
 const isSetupHostPath = (path) => path === setupPaths.plan || path === setupPaths.report || path === setupPaths.evidence;
 const proofRoutes = {
     [envPaths.plan]: ['host-control', 'POST', true],
@@ -544,7 +545,7 @@ export class PlatformApi {
             await this.provenBotNode(req, res, path);
             return;
         }
-        if (method === 'POST' && (path === envPaths.list || path === envPaths.save)) {
+        if (method === 'POST' && (path === envPaths.list || path === envPaths.save || path === environmentReceiptPath)) {
             environmentHeaders(req, res);
             requirePlatform(header(req, 'origin') === this.store.origin && header(req, 'authorization') === undefined, 'permission/denied');
             const session = platformWebSession(req);
@@ -555,6 +556,10 @@ export class PlatformApi {
                 const current = this.auth.webPrincipal(session.token);
                 requirePlatform(current, 'auth/invalid');
                 const actor = { accountId: current.account.accountId, loginSessionId: current.loginSessionId };
+                if (path === environmentReceiptPath) {
+                    requirePlatform(header(req, ENVIRONMENT_SETUP_HEADER) === undefined);
+                    return this.environments.receipt(actor, exact(body, { ...receiptFields, method: literal('save') }), now);
+                }
                 if (path === envPaths.save) {
                     const input = parseEnvironmentRequest('save', body);
                     requirePlatform(input);
@@ -578,6 +583,14 @@ export class PlatformApi {
                 const current = this.auth.webPrincipal(session.token);
                 requirePlatform(current, 'auth/invalid');
                 const actor = { accountId: current.account.accountId, loginSessionId: current.loginSessionId };
+                if (name === 'receipt') {
+                    const input = exactWithOptional(body, { ...receiptFields, hostId: hostIdCheck,
+                        instanceId: (v) => typeof v === 'string' && /^ei_[a-f0-9]{32}$/.test(v),
+                        method: (v) => typeof v === 'string' && ['prepare', 'apply', 'cancel', 'resume', 'attest'].includes(v),
+                    }, { runId: (v) => typeof v === 'string' && /^es_[a-f0-9]{32}$/.test(v) });
+                    requirePlatform((input.method === 'prepare') === !input.runId);
+                    return this.environments.receipt(actor, input, now);
+                }
                 if (name === 'prepare') {
                     const input = parseEnvironmentSetupRequest('prepare', body);
                     requirePlatform(input);
