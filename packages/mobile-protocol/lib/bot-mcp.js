@@ -1,4 +1,5 @@
 import { isPlatformBase64url, platformExact, platformInteger } from "./platform.js";
+import { actionOf, attemptId, attemptState, bool, literal, revision } from "./bot-fields.js";
 export const BOT_CAP_MCP_CONNECTIONS = "bot/v1/mcp-connections";
 export const BOT_MCP_OAUTH_CALLBACK_PATH = "/oauth/mcp/callback";
 export const BOT_MCP_CLIENT_METADATA_PATH = "/oauth/mcp/client-metadata.json";
@@ -49,10 +50,6 @@ export function isBotMcpConnectionsContext(value) {
         maxServers: (item) => typeof item === "number" && platformInteger(item) && item > 0 && item <= BOT_MCP_MAX_SERVERS,
     });
 }
-const revision = (value) => typeof value === "number" && platformInteger(value) && value > 0;
-const attemptId = (value) => isPlatformBase64url(value, 16);
-const literal = (expected) => (value) => value === expected;
-const bool = (value) => typeof value === "boolean";
 const nameOk = (value) => typeof value === "string" && value.trim().length > 0
     && value.trim() === value && [...value].length <= 64 && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(value);
 const secretOk = (value) => typeof value === "string" && value.length > 0 && value.length <= 4096
@@ -68,7 +65,6 @@ const toolNameOk = (value) => typeof value === "string" && value.length > 0 && v
 const lastErrorOk = (value) => typeof value === "string" && value.length > 0 && value.length <= 300
     && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(value);
 const stateOk = (value) => value === "ready" || value === "needs_auth" || value === "reauthorize" || value === "error";
-const attemptState = (value) => value === "pending" || value === "connected" || value === "failed" || value === "expired" || value === "cancelled";
 function isHeaderEntry(value) {
     return platformExact(value, { name: headerNameOk, value: headerValueOk });
 }
@@ -133,9 +129,6 @@ function checkMutationOptionals(record, allowedKeys) {
 }
 const CREATE_KEYS = new Set(["action", "name", "url", "authMode", "bearerToken", "headers", "oauthClientId", "oauthClientSecret", "oauthScope"]);
 const UPDATE_KEYS = new Set(["action", "serverId", "revision", "name", "url", "authMode", "bearerToken", "headers", "oauthClientId", "oauthClientSecret", "oauthScope"]);
-function actionOf(value) {
-    return typeof value === "object" && value !== null && "action" in value ? value.action : undefined;
-}
 export function parseBotMcpConnectionRequest(value) {
     if (typeof value !== "object" || value === null || Array.isArray(value))
         return null;

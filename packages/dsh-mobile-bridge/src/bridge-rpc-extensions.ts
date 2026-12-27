@@ -43,6 +43,7 @@ import {
   parseAttachmentChunkArgs,
   parseDeliverableTarget,
   parseFilePurpose,
+  parsePendingResponse,
   parseUploadId,
   previewVersions,
   previewWindow,
@@ -271,14 +272,9 @@ export async function dispatchExtensionRpc(
       };
       const pending = ctx.pending();
       const deviceId = connection.deviceId ?? "";
-      if (method === "approval/respond") {
-        const value = requireString(args, "value");
-        if (value !== "allowed-once" && value !== "rejected") throw new BridgeError("protocol/args-invalid", "approval value must be allowed-once or rejected");
-        return makeResOk(id, await pending.respond(deviceId, connection.bindingId, pendingId, "approval", { value }, authorize, undefined,
-          value === "allowed-once" ? beforeAnswer : undefined));
-      }
-      if (!Array.isArray(args.answers)) throw new BridgeError("protocol/args-invalid", "answers must be an array");
-      return makeResOk(id, await pending.respond(deviceId, connection.bindingId, pendingId, "question", { answers: args.answers }, authorize, undefined, beforeAnswer));
+      const { kind, payload } = parsePendingResponse(method, args, "exclusive");
+      return makeResOk(id, await pending.respond(deviceId, connection.bindingId, pendingId, kind, payload, authorize, undefined,
+        kind === "approval" && payload.value === "rejected" ? undefined : beforeAnswer));
     }
 
     case "dev-preview/ports":

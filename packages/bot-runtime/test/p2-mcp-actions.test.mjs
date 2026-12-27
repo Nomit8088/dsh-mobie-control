@@ -49,6 +49,8 @@ async function fixture(t, mode, binding = "trusted", { declared = tools, keys = 
   lists.length = calls.length = 0;
   const p2 = { dynamic: mode !== "static" };
   const state = await setup(t, { spaces: false, adapter: mode === "fallback" ? null : "chat", p2,
+    // This fixture only exercises tool selection. Keep the real ledger, avoid libSQL file locks on Windows.
+    engineOptions: { mastraDbPath: ":memory:" },
     scopeOptions: { permissions: { connectors: true } },
     turnOptions: { assertAccess() {}, listUserMcpServers: () => service.listServersForTurn(actor),
       loadUserMcpTools: (signal, ids) => service.loadToolsForTurn(actor, ledger, signal, ids) },

@@ -50,7 +50,6 @@ import {
   type BotAccountUsageItem,
   type BotApprovalStatus,
   type BotAuthEpoch,
-  type BotCapabilityPack,
   type BotConnectResponse,
   type BotDefinitionPolicyEntry,
   type BotDefinitionStatus,
@@ -94,6 +93,7 @@ import {
   type PhoneRegistration,
 } from '@dsh-mobile/protocol';
 import { PlatformBotGroups } from './platform-bot-groups.ts';
+import { deriveCapabilityPacks, normalizeAccountPermissions, projectNodePermissions, storedBotAccess, storedChatModels } from './platform-bot-policy.ts';
 import { PlatformBotReview } from './platform-bot-review.ts';
 import { PlatformBotSpaces } from './platform-bot-spaces.ts';
 import { PlatformHttpError, platformId, requirePlatform, sha256 } from './platform-common.ts';
@@ -158,31 +158,12 @@ type BotRegistrationRow = {
   reported_at: number;
 };
 
-function normalizeAccountPermissions(perms: BotAccountPermissions, allowComputer: boolean): BotAccountPermissions {
-  return {
-    search: perms.search,
-    browser: perms.browser,
-    schedules: perms.schedules,
-    connectors: perms.connectors,
-    ...(allowComputer && perms.computer === true ? { computer: true } : {}),
-    ...(perms.enterpriseConnectors === true ? { enterpriseConnectors: true } : {}),
-    ...(perms.intranetConnectors === true ? { intranetConnectors: true } : {}),
-    ...(perms.dshDispatch === true ? { dshDispatch: true } : {}),
-    ...(perms.multiUserGroups === true ? { multiUserGroups: true } : {}),
-  };
-}
-
 // A pre-upgrade policy may contain a now reserved key. Never rewrite its signed content in place.
 function hasReservedModel(snapshot: BotNodePolicySnapshot): boolean {
   const reserved = (id: unknown) => typeof id === 'string' && !isBotChatModelId(id);
   return (Array.isArray(snapshot?.bots) && snapshot.bots.some(row => Array.isArray(row?.allowedModels) && row.allowedModels.some(reserved)))
     || (Array.isArray(snapshot?.accountPolicies) && snapshot.accountPolicies.some(row => reserved(row?.defaultModel)
       || (Array.isArray(row?.allowedModels) && row.allowedModels.some(reserved))));
-}
-
-/** Timeline read is a strict projection of the existing DSH dispatch grant. It never enables writes, files or queue access. */
-export function projectBotDshTimelineRead(accountEnabled: boolean, dshDispatch: boolean, nodeSupportsDshDispatch: boolean): boolean {
-  return accountEnabled === true && dshDispatch === true && nodeSupportsDshDispatch === true;
 }
 
 export function botUtcDayKey(ms: number): string {
@@ -762,7 +743,7 @@ export class PlatformBots {
       canCreate: Boolean(row.can_create),
       limit: row.bot_limit,
       permissions: JSON.parse(row.permissions_json) as BotAccountPermissions,
-      allowedModels: (JSON.parse(row.allowed_models_json) as string[]).filter(isBotChatModelId),
+      allowedModels: storedChatModels(row.allowed_models_json),
       defaultModel: isBotChatModelId(row.default_model) ? row.default_model : null,
       quotas: JSON.parse(row.quotas_json) as BotAccountQuotas,
       revision: row.revision,
@@ -770,14 +751,16 @@ export class PlatformBots {
     };
   }
 
-  private deriveCapabilityPacks(
-    permissions: BotAccountPermissions,
-    nodeCapabilities: BotNodeCapabilitiesReport | null,
-  ): BotCapabilityPack[] {
-    const packs: BotCapabilityPack[] = ['core'];
-    if (permissions.search) packs.push('search');
-    if (permissions.browser && (nodeCapabilities?.browser ?? true)) packs.push('browser');
-    return packs;
+  /** Only an account edit assigns models. A node report refreshes packs without rewriting legacy model lists. */
+  private refreshRegistrationAccess(nodeId: string, accountId: string, permissions: BotAccountPermissions,
+    reported: BotNodeCapabilitiesReport | undefined, allowedModelsJson: string | null = null): void {
+    const packsJson = botCanonicalJson(deriveCapabilityPacks(permissions, reported));
+    this.run(
+      `UPDATE platform_bot_registrations SET allowed_models_json=coalesce(?,allowed_models_json), capabilities_json=?
+       WHERE node_id=? AND bot_id IN (SELECT bot_id FROM platform_bot_personal_items WHERE node_id=? AND owner_account_id=?)
+         AND (allowed_models_json<>? OR capabilities_json<>?)`,
+      allowedModelsJson, packsJson, nodeId, nodeId, accountId, allowedModelsJson, packsJson,
+    );
   }
 
   private buildPolicySnapshot(node: BotNodeRow, revision: number, now: number, allowSharedOverflow = false): BotNodePolicySnapshot {
@@ -790,32 +773,20 @@ export class PlatformBots {
     const supportsSharedGroups = reportedCaps?.multiUserGroups === true;
     // P7: only nodes that reported `spaces: true` validate the signed `spaces` account section.
     const supportsSpaces = reportedCaps?.spaces === true;
-    // Older nodes validate signed policy objects exactly. Do not send new grant keys until a compatible report arrives.
-    const supportsConnectorGrants = reportedCaps?.gitlabConnector !== undefined || reportedCaps?.cteamConnector !== undefined ||
-      reportedCaps?.obsidianConnector !== undefined;
     const policyRows = this.all<AccountBotPolicyRow>(
       'SELECT * FROM platform_bot_account_policies WHERE node_id=? ORDER BY account_id',
       node.node_id,
     );
-    const accountPoliciesById = new Map<string, AccountBotPolicySettings>();
     const accountPolicies: BotAccountPolicyEntry[] = [];
     for (const row of policyRows) {
       const parsed = this.parseAccountPolicyRow(row);
       const account = this.account(row.account_id);
       const effectiveStatus: BotAccountPolicyStatus =
         account?.status === 'active' && parsed.status === 'enabled' ? 'enabled' : 'disabled';
-      const { enterpriseConnectors, intranetConnectors, dshDispatch, multiUserGroups, ...basePermissions } =
-        normalizeAccountPermissions(parsed.permissions, account?.role === 'admin');
-      const dshHosts = effectiveStatus === 'enabled' && dshDispatch === true && reportedCaps?.dshDispatch === true
+      const normalized = normalizeAccountPermissions(parsed.permissions, account?.role === 'admin');
+      const dshHosts = effectiveStatus === 'enabled' && normalized.dshDispatch && reportedCaps?.dshDispatch === true
         ? this.control.botDsh.nodeHosts(row.account_id, node.node_id, now) : null;
-      const projectedPermissions: BotAccountPermissions = {
-        ...basePermissions,
-        ...(supportsConnectorGrants && enterpriseConnectors === true ? { enterpriseConnectors: true } : {}),
-        ...((supportsConnectorGrants || reportedCaps?.knowledgeHub === true) && intranetConnectors === true ? { intranetConnectors: true } : {}),
-        ...(dshHosts !== null ? { dshDispatch: true } : {}),
-        ...(supportsSharedGroups && effectiveStatus === 'enabled' && multiUserGroups === true ? { multiUserGroups: true } : {}),
-      };
-      accountPoliciesById.set(row.account_id, { ...parsed, status: effectiveStatus, permissions: projectedPermissions });
+      const projectedPermissions = projectNodePermissions(normalized, reportedCaps, effectiveStatus === 'enabled', dshHosts !== null);
       const spaces = supportsSpaces ? this.spaces.projectAccount(node.node_id, row.account_id, {
         active: effectiveStatus === 'enabled', permissions: projectedPermissions,
         knowledgeHub: reportedCaps?.knowledgeHub === true,
@@ -834,6 +805,7 @@ export class PlatformBots {
       });
     }
 
+    const accountPoliciesById = new Map(accountPolicies.map(policy => [policy.accountId, policy]));
     const botRows = this.all<BotRegistrationRow & { owner_account_id: string }>(
       `SELECT r.*, p.owner_account_id FROM platform_bot_registrations r
        JOIN platform_bot_personal_items p ON p.node_id=r.node_id AND p.bot_id=r.bot_id
@@ -842,16 +814,14 @@ export class PlatformBots {
     );
     const bots: BotDefinitionPolicyEntry[] = botRows.map(row => {
       const ownerPolicy = accountPoliciesById.get(row.owner_account_id);
-      const allowedModels = ownerPolicy ? [...ownerPolicy.allowedModels] : (JSON.parse(row.allowed_models_json) as string[]).filter(isBotChatModelId);
-      const capabilityPacks = ownerPolicy
-        ? this.deriveCapabilityPacks(ownerPolicy.permissions, catalog?.capabilities ?? null)
-        : (JSON.parse(row.capabilities_json) as BotCapabilityPack[]);
       return {
         botId: row.bot_id,
         status: ownerPolicy?.status === 'disabled' ? 'disabled' : row.status,
         definitionRevision: row.definition_revision,
-        allowedModels,
-        capabilityPacks,
+        ...(ownerPolicy ? {
+          allowedModels: [...ownerPolicy.allowedModels],
+          capabilityPacks: deriveCapabilityPacks(ownerPolicy.permissions, reportedCaps),
+        } : storedBotAccess(row)),
       };
     });
 
@@ -1216,12 +1186,7 @@ export class PlatformBots {
       );
       for (const row of accountPolicies) {
         const parsed = this.parseAccountPolicyRow(row);
-        const packsJson = botCanonicalJson(this.deriveCapabilityPacks(parsed.permissions, input.capabilities));
-        this.run(
-          `UPDATE platform_bot_registrations SET capabilities_json=?
-           WHERE node_id=? AND bot_id IN (SELECT bot_id FROM platform_bot_personal_items WHERE node_id=? AND owner_account_id=?)`,
-          packsJson, nodeId, nodeId, row.account_id,
-        );
+        this.refreshRegistrationAccess(nodeId, row.account_id, parsed.permissions, input.capabilities);
       }
       if (accountPolicies.length > 0 || reviewConfirmed || lostReview) {
         this.enqueuePolicy(now, nodeId, 'policy', platformId('op_'), lostDshDispatch || lostSharedGroups || lostSpaces || lostReview);
@@ -1911,14 +1876,7 @@ export class PlatformBots {
         this.enqueuePolicy(now, nodeId, 'policy', platformId('op_'), true);
         queueMicrotask(() => this.notifyNode(nodeId));
       }
-      // Keep existing user Bots' registrations projected in sync with the account policy.
-      const derivedPacks = this.deriveCapabilityPacks(normalizedPermissions, catalog?.capabilities ?? null);
-      this.run(
-        `UPDATE platform_bot_registrations
-         SET allowed_models_json=?,capabilities_json=?
-         WHERE node_id=? AND bot_id IN (SELECT bot_id FROM platform_bot_personal_items WHERE node_id=? AND owner_account_id=?)`,
-        allowedModelsJson, botCanonicalJson(derivedPacks), input.nodeId, input.nodeId, accountId,
-      );
+      this.refreshRegistrationAccess(input.nodeId, accountId, normalizedPermissions, catalog?.capabilities, allowedModelsJson);
 
       const restrictive =
         affectedGroupNodes.has(input.nodeId) || input.status !== 'enabled' ||
@@ -2104,7 +2062,7 @@ export class PlatformBots {
 
       const parsedPolicy = this.parseAccountPolicyRow(policyRow);
       const catalog = this.nodeCatalog(nodeId);
-      const packs = this.deriveCapabilityPacks(parsedPolicy.permissions, catalog?.capabilities ?? null);
+      const packs = deriveCapabilityPacks(parsedPolicy.permissions, catalog?.capabilities);
       this.run(
         `UPDATE platform_bot_registrations SET status='enabled', allowed_models_json=?, capabilities_json=? WHERE node_id=? AND bot_id=?`,
         botCanonicalJson(parsedPolicy.allowedModels), botCanonicalJson(packs), nodeId, botId,
@@ -2208,9 +2166,7 @@ export class PlatformBots {
     const parsedPolicy = policyRow ? this.parseAccountPolicyRow(policyRow) : null;
     const catalog = this.nodeCatalog(row.node_id);
     const allowedModels = parsedPolicy ? parsedPolicy.allowedModels : [];
-    const capabilityPacks = parsedPolicy
-      ? this.deriveCapabilityPacks(parsedPolicy.permissions, catalog?.capabilities ?? null)
-      : (['core'] as BotCapabilityPack[]);
+    const capabilityPacks = deriveCapabilityPacks(parsedPolicy?.permissions, catalog?.capabilities);
     const active = this.account(row.owner_account_id)?.status === 'active' && parsedPolicy?.status === 'enabled';
     this.run(`INSERT INTO platform_bot_registrations (node_id,bot_id,display_name,description,avatar,capabilities_json,allowed_models_json,
       status,definition_revision,report_revision,reported_at) VALUES (?,?,?,'',?,?,?,?,?,1,?)
@@ -2290,8 +2246,7 @@ export class PlatformBots {
         avatar: row.avatar,
         status: row.bot_status,
         definitionRevision: row.definition_revision,
-        allowedModels: (JSON.parse(row.allowed_models_json) as string[]).filter(isBotChatModelId),
-        capabilityPacks: JSON.parse(row.capabilities_json) as BotCapabilityPack[],
+        ...storedBotAccess(row),
       };
       return {
         nodeId: row.node_id,

@@ -293,11 +293,12 @@ export class BotAdmissionController {
         const connectorNodeRevoked = nextPolicy.nodeStatus !== "enabled" || nextPolicy.nodeApproval !== "approved" ||
             (prevPolicy !== null && nextPolicy.nodeEpoch !== prevPolicy.nodeEpoch);
         const revokedRegMap = new Map();
-        const addRevokedReg = (accountId, registrationId, authEpoch) => {
-            const k = `${accountId}\0${registrationId}`;
-            if (!revokedRegMap.has(k)) {
-                revokedRegMap.set(k, authEpoch ? { accountId, registrationId, authEpoch } : { accountId, registrationId });
-            }
+        const addRevokedReg = (subject, authEpoch) => {
+            const { accountId, botId, deviceId, registrationId, authEpoch: previousAuthEpoch } = subject;
+            // A registration can have distinct grant epochs for several Bots. Retain the old tuple to revoke.
+            revokedRegMap.set(`${accountId}\0${botId}\0${deviceId}\0${registrationId}`, {
+                accountId, botId, deviceId, registrationId, previousAuthEpoch, ...(authEpoch ? { authEpoch } : {}),
+            });
         };
         if (this.#config.computer?.enabled === true &&
             (nextPolicy.nodeStatus !== "enabled" ||
@@ -315,7 +316,7 @@ export class BotAdmissionController {
                 computerDisabledAccounts.add(se.accountId);
             }
             if (se.registrationStatus !== "enabled" || se.registrationApproval !== "approved") {
-                addRevokedReg(se.accountId, se.registrationId, se.authEpoch);
+                addRevokedReg(se, se.authEpoch);
             }
         }
         if (prevPolicy) {
@@ -333,7 +334,7 @@ export class BotAdmissionController {
                     nextSe.registrationStatus !== "enabled" ||
                     nextSe.registrationApproval !== "approved" ||
                     !botAuthEpochsEqual(prevSe.authEpoch, nextSe.authEpoch)) {
-                    addRevokedReg(prevSe.accountId, prevSe.registrationId, nextSe?.authEpoch);
+                    addRevokedReg(prevSe, nextSe?.authEpoch);
                 }
             }
         }

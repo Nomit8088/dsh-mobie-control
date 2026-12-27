@@ -1,6 +1,6 @@
 /** Shared Bot identities, signed envelopes, and business data types. */
 import {} from "./bot-cli-connectors.js";
-import { isBotReviewerKey, isModelId, isSha256Hex } from "./bot-fields.js";
+import { isBotReviewerKey, isModelId, isSha256Hex, literal, positiveInt } from "./bot-fields.js";
 import { BOT_DSH_MAX_HOSTS, checkBotDshHostSummary } from "./bot-dsh.js";
 import {} from "./bot-mail.js";
 import {} from "./bot-mcp.js";
@@ -530,10 +530,9 @@ export const isPlainRecord = (value) => {
     const proto = Object.getPrototypeOf(value);
     return proto === Object.prototype || proto === null;
 };
-export const literal = (expected) => v => v === expected;
+export { literal, positiveInt };
 export const oneOf = (values) => v => typeof v === "string" && values.includes(v);
 export const nullable = (check) => v => v === null || check(v);
-export const positiveInt = v => platformInteger(v) && v > 0;
 export const shortText = v => typeof v === "string" && v.length > 0 && v.length <= 512 && !/[\p{Cc}\p{Cs}]/u.test(v);
 const prefixedId = (prefix) => v => typeof v === "string" && v.startsWith(prefix) && isPlatformBase64url(v.slice(prefix.length), 16);
 export { isBotNodeId };

@@ -268,7 +268,7 @@ Bot 节点负责连接器和远程 MCP 的凭据与执行。Gateway 通过账号
 
 - 节点默认开启用户自定义远程 HTTPS MCP（单账号默认最多 16 个，可用 `BOT_MCP_MAX_SERVERS` 调整或 `BOT_MCP_DISABLED=1` 关闭），凭据以 AES-256-GCM 加密保存在 `ledger.sqlite`。
 - 支持 `none`、`bearer`、`headers` 与 **OAuth 2.1**（PKCE S256 + RFC 9728 / RFC 8414 自动发现 + RFC 7591 动态注册（按服务端能力自动选用 `none` / `client_secret_post`）+ SEP-991 CIMD，自动刷新令牌）。需启用远程 MCP OAuth 时，在反代暴露 `/oauth/mcp/callback`（关闭访问日志）与 `/oauth/mcp/client-metadata.json`（见 [Caddyfile.bot.example](./Caddyfile.bot.example)）。App 内置 Notion、Atlassian、Linear、Vercel、Cloudflare、Sentry、Supabase、Context7 与 DeepWiki 一键预设。
-- 所有远程 MCP 均强制 HTTPS 并经过 DNS 与反 SSRF 校验（禁止 loopback / 私网 / 元数据地址）。连接就绪后自动发现并挂载该 MCP 的全部读写工具（`mcp_<slug>_<tool>`）。[App 使用](../../docs/app/usage.md#连接应用)
+- 所有远程 MCP 均强制 HTTPS 并经过 DNS 与反 SSRF 校验（禁止 loopback / 私网 / 元数据地址）。连接后可发现工具，但模型只获得[本地规则与当前请求](../../packages/bot-runtime/src/engine/turn-capabilities.ts)共同放行的动作。写操作还要匹配明确指令，发现阶段不开放写入。[App 使用](../../docs/app/usage.md#连接应用)
 
 ### GitLab、CTeam 与 Obsidian
 
@@ -441,7 +441,9 @@ node deploy/bot-runtime/backup-sqlite.mjs \
 
 ## 节点停写恢复点
 
-1. 停止全部写者，冻结任务领取并核对未结命令。使用 [restore-point.mjs](restore-point.mjs) 的 `create` 建立独立恢复点，`verify` 检查清单与文件摘要。核对 `ledger.sqlite`、`mastra.sqlite`、`knowledge.sqlite`、`task-files`、`managed-skills` 和 `knowledge-git` 的存在状态。保护配置与备份，另行保全连接器主密钥，工具仅核对该密钥摘要。
+1. 停止全部写者，冻结任务领取并核对未结命令。使用 [restore-point.mjs](restore-point.mjs) 的 `create` 建立独立恢复点，`verify` 检查清单与文件摘要。核对 `ledger.sqlite`、`mastra.sqlite`、`knowledge.sqlite`、`task-files`、`managed-skills` 和 `knowledge-git` 的存在状态。保护配置与备份，另行保全连接器密钥，工具只记录角色和摘要。
+   - 手工 `create` 和 `restore` 都要提供与节点相同的 `BOT_CONNECTOR_ENCRYPTION_KEY_FILE`、`BOT_GOOGLE_ENCRYPTION_KEY_FILE` 配置。两者并存时，Google 使用专用文件。仅设置后者时通用连接器也使用它。外置文件必须位于数据目录外，使用独立常规文件。角色缺失或摘要不符时停止恢复。
+   - 仅使用默认密钥时兼容旧清单。启用外置密钥后，旧清单缺少对应证据，不能推定密钥一致。自动升级还要求旧镜像支持外置密钥核验，并把文件放在现有只读配置挂载目录 `/etc/cetus-bot` 的直接下级。其他布局先人工核对并建立可恢复的基线。
 2. `restore` 要求相同节点与 Runtime 版本，默认要求配置一致。核对实际构建和数据库兼容性，版本号相同也可能有不同代码。创建和运行入口持有共享恢复锁，恢复独占 `.restore-lock.sqlite`。创建另锁定各库，不能代替停写。遇忙、目录替换、旧锁或锁丢失时暂停排查，禁止删锁抢占。
 3. 中断时保留 `.restore-journal.json`、暂存目录和原恢复点，核实没有其他恢复进程后用同一恢复点继续。新容器入口阻止未完成恢复时启动，旧入口或直接启动不能假定有此保护。文件系统需支持可靠的 SQLite 锁、重命名和同步落盘。
 4. 保持写入关闭，核对 Gateway 当前授权、原主机回执及资源占用。不得联退 Bot 和宿主命令日志，不能从快照缺项推断从未发送。冲突或无法证明时保留未知，禁止重发。参见[兼容规则](../../docs/shared/compatibility.md)。

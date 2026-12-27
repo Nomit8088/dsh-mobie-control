@@ -1,10 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { AppState, Keyboard, Pressable, ScrollView, Text, View } from "react-native";
 import {
-  BOT_CAP_CLI_CONNECTORS,
-  BOT_CAP_GOOGLE_CONNECTION,
-  BOT_CAP_MAIL_CONNECTION,
-  BOT_CAP_MCP_CONNECTIONS,
   type BotCliConnection,
   type BotCliConnector,
   type BotContextV1,
@@ -570,7 +566,7 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
   const loading = current && (loadedSummary.context !== context || reads.some(read => read.state === "loading"));
   const failed = reads.some(read => read.state === "failed");
 
-  const mcpSupported = current && context.mcpConnections?.enabled === true && context.negotiatedCaps.includes(BOT_CAP_MCP_CONNECTIONS);
+  const mcpSupported = current && store?.isCurrentMcpConnection(context) === true;
   const mcpOAuthEnabled = mcpSupported && context?.mcpConnections?.oauthEnabled === true;
 
   function appStatus(app: BuiltinAppEntry): ItemStatus {
@@ -583,9 +579,7 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
       return "disconnected";
     }
     if (app.kind === "google") {
-      if (context.googleConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION)) {
-        return "unavailable";
-      }
+      if (!store?.isCurrentGoogleConnection(context)) return "unavailable";
       if (!summary.google) return "disconnected";
       if (summary.google.state !== "connected") return "reauthorize";
       return summary.google.services.includes(app.service) ? "connected" : "disconnected";
@@ -593,7 +587,7 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
     if (app.kind === "mail") {
       if (
         context.mailConnection?.providers.includes(app.provider) !== true
-        || !context.negotiatedCaps.includes(BOT_CAP_MAIL_CONNECTION)
+        || !store?.isCurrentMailConnection(context)
       ) {
         return "unavailable";
       }
@@ -601,7 +595,7 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
       if (!found) return "disconnected";
       return found.state === "connected" ? "connected" : "reauthorize";
     }
-    if (context.cliConnectors?.[app.connector] !== true || !context.negotiatedCaps.includes(BOT_CAP_CLI_CONNECTORS)) {
+    if (context.cliConnectors?.[app.connector] !== true || !store?.isCurrentCliConnection(context)) {
       return "unavailable";
     }
     const found = summary.cli.find(item => item.connector === app.connector);

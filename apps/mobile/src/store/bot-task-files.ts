@@ -82,7 +82,9 @@ export interface BotTaskFileContent {
   readonly mime: string;
   readonly digest: string;
   readonly bytes: Uint8Array;
-  /** True when served from the phone cache without contacting the node. */
+  /** Recheck after a permission prompt or directory picker before exporting any bytes. */
+  readonly isCurrent: () => boolean;
+  /** True when served from the phone cache, with a live probe when connected. */
   readonly fromLocalCopy: boolean;
 }
 
@@ -826,16 +828,31 @@ export class BotTaskFilesController<Token> {
     const digest = file.digest;
     const scope = this.host.cacheScope();
     const key = scope ? taskFileCacheKey(scope, snapshotId, digest) : null;
+    const epoch = this.epoch;
+    const token = this.host.liveToken();
+    const isCurrent = () => {
+      if (epoch !== this.epoch) return false;
+      const current = this.findFile(snapshotId);
+      if (current?.detail.taskId !== taskId || current.file.state !== "ready" || current.file.digest !== digest
+        || current.file.hostId !== file.hostId) return false;
+      if (token) return this.host.isLive(token);
+      // Offline reads are scoped to a verified cache entry and cannot survive reconnect or revocation.
+      const now = this.host.cacheScope();
+      return !!now && this.host.session()?.tasks.degradedReason === "offline"
+        && taskFileCacheKey(now, snapshotId, digest) === key;
+    };
     const content = (bytes: Uint8Array, fromLocalCopy: boolean): BotTaskFileContent => ({
-      snapshotId, taskId, name: file.name, mime: file.mime ?? "application/octet-stream", digest, bytes, fromLocalCopy,
+      snapshotId, taskId, name: file.name, mime: file.mime ?? "application/octet-stream", digest, bytes, fromLocalCopy, isCurrent,
     });
 
     if (key) {
       const cached = await this.bytes.get(key);
+      if (epoch !== this.epoch) return failure("turn/cancelled", "视图已变化");
       if (cached) {
         if (cached.byteLength === file.bytes && this.host.sha256Hex(cached) === digest) {
           const served = await this.serveLocalCopy(taskId, snapshotId, digest, file.bytes, cached, key);
           if (served === "serve") {
+            if (!isCurrent()) return failure("turn/cancelled", "视图已变化");
             this.patch(taskId, state => ({ ...state, localCopies: { ...state.localCopies, [snapshotId]: true } }));
             return { ok: true, value: content(cached, true) };
           }
@@ -846,15 +863,14 @@ export class BotTaskFilesController<Token> {
       }
     }
 
-    const token = this.host.liveToken();
     if (!token) {
       const why = this.unavailable();
       const message = why.code === "offline" ? "当前未连接节点，本机没有该文件的缓存副本" : why.message;
       return failure(why.code, message);
     }
+    if (!isCurrent()) return failure("turn/cancelled", "视图已变化");
     const busy = this.host.session()?.tasks.files;
     if (busy?.taskId === taskId && busy.busy[snapshotId]) return failure("busy", "正在读取，请稍候");
-    const epoch = this.epoch;
     this.setBusy(taskId, snapshotId, "read");
     try {
       const bytes = await readVerifiedTaskFile({
@@ -863,14 +879,15 @@ export class BotTaskFilesController<Token> {
         bytes: file.bytes,
         request: args => this.host.request(token, "bot/task/file/read", args),
         sha256Hex: data => this.host.sha256Hex(data),
-        isCurrent: () => this.epoch === epoch && this.host.isLive(token),
+        isCurrent,
       });
-      if (this.epoch !== epoch || !this.host.isLive(token)) return failure("turn/cancelled", "视图已变化");
+      if (!isCurrent()) return failure("turn/cancelled", "视图已变化");
       if (key && scope) {
         const stored = await this.bytes.put(key, {
           scope, hostId: file.hostId, taskId, snapshotId, digest, name: file.name,
         }, bytes);
-        if (stored && this.epoch === epoch) {
+        if (!isCurrent()) return failure("turn/cancelled", "视图已变化");
+        if (stored) {
           this.patch(taskId, state => ({ ...state, localCopies: { ...state.localCopies, [snapshotId]: true } }));
         }
       }
@@ -881,13 +898,8 @@ export class BotTaskFilesController<Token> {
         this.onPermissionDenied(taskId, error);
         return failure(error.code, this.host.humanize(error.code, error.message));
       }
-      if (error instanceof BotError && (error.code === "file/not-found" || error.code === "file/conflict")) {
-        this.snapshotScopeWipe(taskId, snapshotId);
-        this.patch(taskId, state => {
-          const localCopies = { ...state.localCopies };
-          delete localCopies[snapshotId];
-          return { ...state, localCopies };
-        });
+      if (error instanceof BotError && (error.code === "file/not-found" || error.code === "file/conflict" || error.code === "file/not-ready")) {
+        this.dropLocalCopy(taskId, snapshotId, digest);
       }
       const why = this.errorMessage(error, "读取交付文件失败");
       this.patch(taskId, state => ({ ...state, error: why.message }));
@@ -897,9 +909,12 @@ export class BotTaskFilesController<Token> {
     }
   }
 
-  /** Drop the phone copy of one snapshot and its 「本机已缓存副本」 label. */
-  private dropLocalCopy(taskId: string, snapshotId: string): void {
+  /** Retire only the rejected version. A refresh may already have supplied a replacement. */
+  private dropLocalCopy(taskId: string, snapshotId: string, digest: string): void {
+    const current = this.findFile(snapshotId);
+    if (current?.detail.taskId !== taskId || current.file.digest !== digest) return;
     this.snapshotScopeWipe(taskId, snapshotId);
+    this.applyFiles(taskId, files => files.filter(file => file.snapshotId !== snapshotId));
     this.patch(taskId, state => {
       const localCopies = { ...state.localCopies };
       delete localCopies[snapshotId];
@@ -948,7 +963,7 @@ export class BotTaskFilesController<Token> {
       const parsed = parseBotTaskFileListResponse(raw);
       const live = parsed?.items.find(item => item.snapshotId === snapshotId);
       if (live?.state === "ready" && live.digest === digest) return "serve";
-      this.dropLocalCopy(taskId, snapshotId);
+      this.dropLocalCopy(taskId, snapshotId, digest);
       const code = live ? "file/not-ready" : "file/not-found";
       const message = humanizeTaskFileError(code)!;
       this.patch(taskId, state => ({ ...state, error: message }));
@@ -960,7 +975,7 @@ export class BotTaskFilesController<Token> {
         return failure(error.code, this.host.humanize(error.code, error.message));
       }
       if (error instanceof BotError && (error.code === "file/not-found" || error.code === "file/conflict" || error.code === "file/not-ready")) {
-        this.dropLocalCopy(taskId, snapshotId);
+        this.dropLocalCopy(taskId, snapshotId, digest);
         const message = humanizeTaskFileError(error.code)!;
         this.patch(taskId, state => ({ ...state, error: message }));
         return failure(error.code, message);
@@ -1042,13 +1057,14 @@ export class BotTaskFilesController<Token> {
     const detail = this.detail(taskId);
     const scope = this.host.cacheScope();
     if (!detail || !scope) return;
+    const epoch = this.epoch;
     this.wipeDead(detail.files);
     const copies: Record<string, true> = {};
     for (const file of detail.files) {
       if (file.state !== "ready" || !file.digest) continue;
       if (await this.bytes.has(taskFileCacheKey(scope, file.snapshotId, file.digest))) copies[file.snapshotId] = true;
     }
-    if (!this.detail(taskId)) return;
+    if (this.epoch !== epoch || this.detail(taskId)?.files !== detail.files) return;
     this.patch(taskId, state => ({ ...state, localCopies: copies }));
   }
 

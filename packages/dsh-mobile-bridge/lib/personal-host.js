@@ -6,6 +6,10 @@ import { sha256Hex } from "./platform-http.js";
 import { dispatchEnvironment, personalWorkspace } from "./personal-workspace.js";
 import { directoryIdentity } from "./workspace-environment.js";
 import { exchangePanel } from "./personal-panel.js";
+/** Preserve the tuple used by the owner panel and persisted personal intents. */
+export function personalHostScope(scope) {
+    return JSON.stringify([scope.accountId, scope.nodeId, scope.hostId, scope.grantEpoch]);
+}
 function known(ok) {
     if (!ok)
         throw new BridgeError('operation/unknown');

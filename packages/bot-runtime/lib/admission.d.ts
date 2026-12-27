@@ -76,7 +76,10 @@ export interface PolicyApplyDiff {
     readonly dshDispatchDisabledAccounts: readonly string[];
     readonly revokedRegistrations: ReadonlyArray<{
         readonly accountId: string;
+        readonly botId: string;
+        readonly deviceId: string;
         readonly registrationId: string;
+        readonly previousAuthEpoch: BotAuthEpoch;
         readonly authEpoch?: BotAuthEpoch;
     }>;
     readonly revokedLoginSessions: readonly string[];

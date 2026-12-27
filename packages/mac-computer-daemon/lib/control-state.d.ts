@@ -98,6 +98,7 @@ export declare class ControlStateMachine {
     unregisterStreamSession(sessionId: string): void;
     getActiveSessions(): readonly ActiveStreamSession[];
     getPendingTicketCount(): number;
+    getStreamSessionIds(): string[];
     /**
      * Revoke pending tickets and active stream sessions matching filter.
      * If `currentAuthEpoch` semantics are desired (kick any stale epoch != latest),

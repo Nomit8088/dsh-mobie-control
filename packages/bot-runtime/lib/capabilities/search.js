@@ -263,11 +263,12 @@ export function createReadPublicUrlTool(params) {
         execute: async ({ url }) => runPublicSearchTool(params, id, "The public page could not be retrieved", async (signal) => boundPublicUrlResult(await params.fetchReader({ url, signal }), maxResultBytes)),
     });
 }
+export const BOT_GOOGLE_READ_ONLY_ACTIONS = ["search", "read"];
 export function createGoogleConnectionTool(params) {
     const id = "bot_google_workspace";
     const services = params.google.services;
     const writable = (name) => !params.readOnlyOnly && services.includes(name);
-    const actions = ["search", "read"];
+    const actions = [...BOT_GOOGLE_READ_ONLY_ACTIONS];
     const description = [`Google Workspace (${services.join(", ")}): search (query), read (id).`];
     if (services.includes("calendar"))
         description.push("An empty calendar query lists upcoming events.");
@@ -317,7 +318,7 @@ export function createGoogleConnectionTool(params) {
         }),
         requireApproval: false,
         execute: async (input) => {
-            if (params.readOnlyOnly && input.action !== "search" && input.action !== "read") {
+            if (params.readOnlyOnly && !BOT_GOOGLE_READ_ONLY_ACTIONS.some(action => action === input.action)) {
                 throw new BotError("capability/forbidden", "scheduled Google Workspace actions must be read-only");
             }
             // Conditional Zod shapes infer optional fields as unknown even after strict validation.

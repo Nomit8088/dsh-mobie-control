@@ -4,6 +4,8 @@ These scripts set up a portable Temurin JDK, the Android SDK and an emulator und
 
 The PowerShell scripts below target Windows. On macOS/Linux use [`build-android.sh`](build-android.sh), which builds the pinned tailnet AAR, runs `expo prebuild`, produces a signed Release APK and copies it to `$CETUS_TOOLCHAIN/out`. The toolchain can live on an external disk; see [macOS and external toolchains](#macos-and-external-toolchains).
 
+For a managed Release APK, set `EXPO_PUBLIC_PLATFORM_ORIGIN` and `EXPO_PUBLIC_PLATFORM_ID` or point `CETUS_PLATFORM_ENV_FILE` to a file with one `NAME=value` per line. Both scripts [validate the configuration](check-platform-bundle.mjs) before building and check the embedded bundle after assembly. Keep `tar.exe` available on Windows and `unzip` on macOS/Linux.
+
 ## What gets installed
 
 | Component | Path | Default version or path |
@@ -129,7 +131,7 @@ CETUS_GRADLE_MIRROR=https://mirrors.cloud.tencent.com/gradle \
   tools/android-env/build-android.sh
 ```
 
-Both platform values are required: the managed App boots to "平台配置或安全存储不可用" without them, so the script fails instead of producing an unusable APK. Put the pair in `$CETUS_TOOLCHAIN/platform.env` (mode 600) or point `CETUS_PLATFORM_ENV_FILE` at another file to avoid exporting them every time. The issuer is the Gateway keyset issuer (`platform_meta.issuer`, also returned by `GET <origin>/api/v1/trust/keys`).
+The shell script also reads `$CETUS_TOOLCHAIN/platform.env` (mode 600) by default. The issuer is the Gateway keyset issuer (`platform_meta.issuer`, also returned by `GET <origin>/api/v1/trust/keys`).
 
 The script refuses to build without `apps/mobile/keystore.properties`, runs the pinned Go tests, writes `$CETUS_TOOLCHAIN/out/cetus-<version>-vc<code>-release.apk`, and prints the signing certificate plus SHA-256. `--clean`, `--skip-tailnet` and `--skip-tests` shorten iteration. Android only allows in-place upgrades signed by the same key: keep `keys/` backed up, otherwise uninstall (which also clears the Keystore-wrapped device identity and requires re-pairing).
 

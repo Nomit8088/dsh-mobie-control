@@ -3,9 +3,11 @@
  */
 import {
   BridgeError,
+  type AnswerValue,
   type ArchivedFilter,
   type AttachmentKind,
   type ImageMediaType,
+  type QuestionAnswerItem,
   type QueueItemAction,
   type SendContentPart,
   type SessionSettingsPatch,
@@ -105,6 +107,21 @@ export function parseArchivedFilter(args: Record<string, unknown>): ArchivedFilt
     throw new BridgeError("protocol/args-invalid", "archived must be hide, show or only");
   }
   return value as ArchivedFilter;
+}
+
+/** Parse the RPC envelope only. PendingManager validates answers against the live question batch. */
+export function parsePendingResponse(method: "approval/respond" | "question/respond", args: Record<string, unknown>, mode: "shared" | "exclusive"):
+  | { kind: "approval"; payload: { value: AnswerValue } }
+  | { kind: "question"; payload: { answers: QuestionAnswerItem[] } } {
+  if (method === "approval/respond") {
+    const value = requireString(args, "value");
+    if (value !== "allowed-once" && value !== "rejected") {
+      throw new BridgeError("protocol/args-invalid", mode === "shared" ? undefined : "approval value must be allowed-once or rejected");
+    }
+    return { kind: "approval", payload: { value } };
+  }
+  if (!Array.isArray(args.answers)) throw new BridgeError("protocol/args-invalid", mode === "shared" ? undefined : "answers must be an array");
+  return { kind: "question", payload: { answers: args.answers } };
 }
 
 export function parseQueueAction(args: Record<string, unknown>): QueueItemAction {

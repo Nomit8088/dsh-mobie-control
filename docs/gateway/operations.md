@@ -2,6 +2,8 @@
 
 ## 知识库授权
 
+[节点权限投影](../../packages/gateway/src/platform-bot-policy.ts)根据节点上报决定哪些可选字段可写入签名策略。字段缺失与显式 `false` 有不同含义。节点重新上报时只刷新登记的能力包，模型分配随账号策略调整。排查目录差异时分别查看账号设置、登记快照与节点已应用的策略修订。恢复账号总开关后仍需核验节点连接和单 Bot 的实际授权。
+
 核对个人 Bot 归属、账号 `connectors` 权限、节点最新 `spaces` 与 `knowledgeHub` 报告、空间资源和实际签名修订。仅登记目录不会使笔记可读。缺少新能力时不能新增 Obsidian 管理和写入，仍可撤回原授权。检查内网权限时，需同时核实节点目的地白名单。电脑协作还需已生效的主机授权、同空间 `dispatch` 资源和 [Bridge 仓库配置](../bridge/development.md#知识库主机副本)。
 
 运行 `node --test packages/gateway/test/platform-spaces.test.mjs` 验证旧节点限制、个人授权及降级。排查时只核对标识、动作和修订，切勿上传 Git 令牌、OAuth 链接或笔记正文。详见[业务协议](../shared/protocol.md#多库管理和私聊保存)。

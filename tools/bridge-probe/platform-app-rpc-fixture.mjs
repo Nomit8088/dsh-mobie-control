@@ -68,7 +68,9 @@ export function attachPlatformApp(t, { plane, binding, lease, signText, sessionI
       sampleTrustedTime: () => plane.time(), ensureBusinessTime: async () => ({ ok: true, value: 'reused' }),
       recordConnectionDiagnostic: () => {},
       getBusinessBinding: async () => ({ ok: true, value: binding }),
-      activate: async () => ({ ok: true, value: { signedLease: lease, lease: lease.payload } }),
+      prepareBusinessConnect: async () => ({ ok: true, value: {
+        binding, activation: { signedLease: lease, lease: lease.payload }, presence: null,
+      } }),
       acceptScope: async next => { scope = next; return { ok: true }; },
     },
     transport: { openSocket(url, pin, app) {

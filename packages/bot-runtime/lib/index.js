@@ -822,16 +822,7 @@ export function createBotRuntimeServer(options) {
                         for (const reg of diff.revokedRegistrations) {
                             if (reg.accountId !== ownerId)
                                 continue;
-                            if (reg.authEpoch) {
-                                computerBridge.pushAuthEpoch({
-                                    authEpoch: reg.authEpoch,
-                                    accountId: ownerId,
-                                    reason: "epoch_mismatch",
-                                });
-                            }
-                            else {
-                                computerBridge.revokeRegistration(ownerId, reg.registrationId, "registration_revoked");
-                            }
+                            computerBridge.revokeSubject({ ...reg, authEpoch: reg.previousAuthEpoch }, reg.authEpoch ? "epoch_mismatch" : "registration_revoked");
                         }
                     }
                     for (const loginSessionId of diff.revokedLoginSessions) {

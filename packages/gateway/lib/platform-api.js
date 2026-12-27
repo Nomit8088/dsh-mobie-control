@@ -1160,22 +1160,6 @@ export class PlatformApi {
                 }));
                 return;
             }
-            case '/api/v1/business-leases': {
-                const input = exact(body, { hostId: hostIdCheck, registrationId: registrationCheck });
-                jsonResponse(res, 200, consume(() => {
-                    const current = identity();
-                    const subject = current.subject;
-                    requirePlatform(subject && current.loginSessionId && input.hostId === subject.hostId && input.registrationId === subject.registrationId, 'auth/invalid');
-                    const claims = this.control.leaseEligibility({ hostId: input.hostId, registrationId: input.registrationId,
-                        accountId: subject.accountId, loginSessionId: current.loginSessionId });
-                    requirePlatform(claims.deviceKeyFingerprint === current.keyFingerprint, 'auth/invalid');
-                    const lease = { ...claims, leaseId: platformId('lease_') };
-                    const signed = this.signing.issue({ schemaVersion: 1, purpose: 'business-lease', payload: lease }, { kind: 'host', hostId: input.hostId });
-                    this.control.recordLease(lease);
-                    return signed;
-                }));
-                return;
-            }
             case PLATFORM_BUSINESS_BINDINGS_PATH: {
                 const input = exact(body, { hostId: hostIdCheck, registrationId: registrationCheck });
                 jsonResponse(res, 200, consume(now => {
@@ -1188,7 +1172,9 @@ export class PlatformApi {
                 }));
                 return;
             }
+            case '/api/v1/business-leases':
             case PLATFORM_BUSINESS_CONNECT_PATH: {
+                const withBinding = path === PLATFORM_BUSINESS_CONNECT_PATH;
                 const input = exact(body, { hostId: hostIdCheck, registrationId: registrationCheck });
                 jsonResponse(res, 200, consume(now => {
                     const current = identity();
@@ -1198,11 +1184,13 @@ export class PlatformApi {
                     const claims = this.control.leaseEligibility({ hostId: input.hostId, registrationId: input.registrationId,
                         accountId: subject.accountId, loginSessionId: current.loginSessionId });
                     requirePlatform(claims.deviceKeyFingerprint === current.keyFingerprint, 'auth/invalid');
-                    const binding = this.control.businessBinding({ accountId: subject.accountId, hostId: input.hostId,
-                        registrationId: input.registrationId, deviceId: subject.deviceId, now, loginSessionId: current.loginSessionId });
+                    const binding = withBinding ? this.control.businessBinding({ accountId: subject.accountId, hostId: input.hostId,
+                        registrationId: input.registrationId, deviceId: subject.deviceId, now, loginSessionId: current.loginSessionId }) : null;
                     const lease = { ...claims, leaseId: platformId('lease_') };
                     const signed = this.signing.issue({ schemaVersion: 1, purpose: 'business-lease', payload: lease }, { kind: 'host', hostId: input.hostId });
                     this.control.recordLease(lease);
+                    if (!binding)
+                        return signed;
                     const presence = this.control.hostPresence(input.hostId, now);
                     return { schemaVersion: 1, binding, lease: signed, presence };
                 }));

@@ -1,4 +1,4 @@
-import { platformExact, platformInteger } from "./platform.js";
+import { actionOf, connectionState, exact, literal, revision } from "./bot-fields.js";
 export const BOT_CAP_MAIL_CONNECTION = "bot/v1/mail-connection";
 export const BOT_MAIL_PROVIDERS = ["qq"];
 export function isBotMailProvider(value) {
@@ -19,9 +19,7 @@ export function isBotMailAuthCode(value) {
     return typeof value === "string" && value.length >= 4 && value.length <= 256 && /^[\x21-\x7e]+$/u.test(value);
 }
 export function isBotMailConnectionContext(value) {
-    if (typeof value !== "object" || value === null || Array.isArray(value))
-        return false;
-    return platformExact(value, {
+    return exact(value, {
         providers: (items) => Array.isArray(items)
             && items.length > 0
             && items.length <= BOT_MAIL_PROVIDERS.length
@@ -29,25 +27,16 @@ export function isBotMailConnectionContext(value) {
             && new Set(items).size === items.length,
     });
 }
-const revision = (value) => typeof value === "number" && platformInteger(value) && value > 0;
-const literal = (expected) => (value) => value === expected;
-const stateOk = (value) => value === "connected" || value === "reauthorize";
-function exact(value, fields) {
-    return platformExact(value, fields);
-}
 function isConnection(value) {
     return exact(value, {
         provider: isBotMailProvider,
         email: isBotMailAddress,
         revision,
-        state: stateOk,
+        state: connectionState,
     });
 }
 function isNullableConnection(value) {
     return value === null || isConnection(value);
-}
-function actionOf(value) {
-    return typeof value === "object" && value !== null && "action" in value ? value.action : undefined;
 }
 export function parseBotMailConnectionRequest(value) {
     const action = actionOf(value);

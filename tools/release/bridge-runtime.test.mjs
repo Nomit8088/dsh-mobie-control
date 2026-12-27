@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -32,10 +32,19 @@ function runtime(t) {
   writeFileSync(process.env.DSH_BIN, 'throw Error("do not launch the host");');
   pkg(component('cordis'), '@deepseek-ai/cordis', '4.3.0');
   writeFileSync(join(root, 'cordis.patch.yml'), `platformOrigin: 'https://test.example.com'\nplatformId: 'fixture'\nruntimeRoot: '${cli}'\nplatformHistoryRoot: '${history}'\n`);
-  const preflight = (...args) => spawnSync(process.execPath, ['--import',
-    `data:text/javascript,globalThis.fetch = async () => Response.json({issuer: 'fixture'})`,
-    fileURLToPath(new URL('../bridge-platform-preflight.mjs', import.meta.url)), ...args],
-  { env: { ...process.env, DSH_PROFILE_DIR: root }, encoding: 'utf8' });
+  const preflight = (...args) => {
+    // A file descriptor also works in Windows test environments that disallow named pipes.
+    const log = join(root, 'preflight.log');
+    const fd = openSync(log, 'w');
+    try {
+      const result = spawnSync(process.execPath, ['--import',
+        `data:text/javascript,globalThis.fetch = async () => Response.json({issuer: 'fixture'})`,
+        fileURLToPath(new URL('../bridge-platform-preflight.mjs', import.meta.url)), ...args],
+      { env: { ...process.env, DSH_PROFILE_DIR: root }, stdio: ['ignore', fd, fd] });
+      if (result.error) throw result.error;
+      return { status: result.status, stdout: readFileSync(log, 'utf8') };
+    } finally { closeSync(fd); }
+  };
   return { cli, root, component, pkg, preflight };
 }
 
@@ -49,7 +58,7 @@ test('environment preflight and mobile E2E require matching DSH, Cordis and JSON
   assert.equal(dshVersion(), dsh);
   assert.equal(dshVersion(join(cli, 'lib', 'index.js')), 'unknown', 'DSH_BIN must select the CLI entry');
   const good = preflight();
-  assert.equal(good.status, 0, good.stdout + good.stderr);
+  assert.equal(good.status, 0, good.stdout);
   for (const [dir, name, version] of [[jsonl, `@deepseek-ai/${backend}`, '0.3.0-rc.4'], [jsonl, 'other', dsh],
     [component('cordis'), '@deepseek-ai/cordis', '4.2.1'], [cli, '@deepseek-ai/dsh', '0.4.0']]) {
     const manifest = join(dir, 'package.json');
@@ -61,6 +70,23 @@ test('environment preflight and mobile E2E require matching DSH, Cordis and JSON
     assert.match(bad.stdout, /runtimeRoot unusable: Expected @deepseek-ai\//);
     writeFileSync(manifest, original);
   }
+});
+
+test('preflight uses the Bridge catalog rules for interrupted native publications and extra aliases', t => {
+  const { root, component, pkg, preflight } = runtime(t);
+  pkg(component('dsh-session-persistence-jsonl'), '@deepseek-ai/dsh-session-persistence-jsonl', dsh);
+  const dir = join(root, 'history', 'project', 'session');
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, 'session.v4.jsonl.zstd');
+  writeFileSync(path, 'fixture');
+  linkSync(path, `${path}.85c3f791cdb0.tmp`);
+  const pair = preflight();
+  assert.equal(pair.status, process.platform === 'win32' ? 1 : 0, pair.stdout);
+  linkSync(path, join(root, 'extra'));
+  const bad = preflight();
+  assert.equal(bad.status, 1);
+  assert.match(bad.stdout, /catalog would block: .*aliased-artifact/);
+  assert.doesNotMatch(bad.stdout, /85c3f791cdb0/);
 });
 
 test('a JSONL package from a different installation cannot complete the runtime', t => {

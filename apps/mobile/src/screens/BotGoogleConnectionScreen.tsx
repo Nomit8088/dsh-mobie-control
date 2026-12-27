@@ -1,7 +1,6 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, AppState, Linking, View } from "react-native";
 import {
-  BOT_CAP_GOOGLE_CONNECTION,
   BOT_GOOGLE_SERVICES,
   BotError,
   isBotGoogleAuthorizationUrl,
@@ -24,6 +23,7 @@ import {
   ConnectorInfoCard,
   ConnectorPage,
   ConnectorStatusBadge,
+  useConnectorTarget,
 } from "./connector-ui.tsx";
 
 const SERVICE_META = {
@@ -54,8 +54,6 @@ const attemptNotices: Record<BotGoogleAttemptState, string> = {
   expired: "授权请求已过期，请重新连接。",
   cancelled: "已取消本次 Google 授权。",
 };
-
-const noSubscription = () => () => {};
 
 type Attempt = { id: string; scope: string; services: readonly BotGoogleService[] };
 type ConnectionView =
@@ -96,22 +94,15 @@ export function BotGoogleConnectionScreen({ store, target, botName, focusService
   isCurrent: () => boolean;
   onClose: () => void;
 }) {
-  const getContext = useCallback(() => {
-    const active = store?.getSnapshot().active;
-    return active?.nodeId === target.nodeId && active.botId === target.botId && active.connectionState === "connected"
-      ? active.context : null;
-  }, [store, target.botId, target.nodeId]);
-  const context = useSyncExternalStore(store?.subscribe ?? noSubscription, getContext);
+  const { context, scope } = useConnectorTarget(store, target);
   const [attempt, setAttempt] = useState<Attempt | null>(null);
-  const scope = context ? JSON.stringify([context.registrationId, context.authEpoch.account, context.authEpoch.node,
-    context.authEpoch.registration, context.authEpoch.botGrant]) : null;
   useEffect(() => {
     if (scope && attempt && attempt.scope !== scope) setAttempt(null);
   }, [attempt, scope]);
 
   const hero = heroMeta(focusService);
 
-  if (store && context && scope && context.googleConnection === true && context.negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION)) {
+  if (store && context && scope && isCurrent() && store.isCurrentGoogleConnection(context)) {
     return (
       <GoogleConnectionPage
         key={context.leaseId}

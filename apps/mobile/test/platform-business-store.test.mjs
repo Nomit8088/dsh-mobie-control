@@ -13,229 +13,10 @@
  * carries canonical wire frames into the real bridge PlatformHandshakeSession).
  */
 import assert from "node:assert/strict";
-import { generateKeyPairSync, sign, randomBytes, createHash } from "node:crypto";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import test from "node:test";
-
-import { parsePlatformCanonicalWire, platformBindingIdFromDigest, platformBindingIdInput, platformCanonicalJson, platformSigningBytes } from "@dsh-mobile/protocol";
-import { PlatformBusinessStore, visiblePlatformSessions } from "../src/store/platform-business.ts";
+import { visiblePlatformSessions } from "../src/store/platform-business.ts";
 import { PlatformRecentSessions } from "../src/store/platform-recent.ts";
-import { AuthorityStore } from "../../../packages/dsh-mobile-bridge/src/platform-authority.ts";
-import { PlatformHandshakeSession } from "../../../packages/dsh-mobile-bridge/src/platform-handshake.ts";
-import { PlatformTrustStore } from "../../../packages/dsh-mobile-bridge/src/platform-trust.ts";
-import { sha256Hex, verifyEd25519 } from "../../../packages/dsh-mobile-bridge/src/platform-http.ts";
-import { platformEd25519Verify } from "../src/agent/platform-verify.ts";
-import { trustBundleFor } from "../../../packages/dsh-mobile-bridge/test/trust-fixture.mjs";
-
-const ORIGIN = "https://gateway.fixture.example.com";
-const SOCKET_URL = "wss://gateway.fixture.ts.net/mobile/v3";
-const PLATFORM = "plat_fixture";
-const HOST_ID = `h_${"1".repeat(32)}`;
-const DAY = 24 * 3600 * 1000;
-const id = (prefix) => `${prefix}${randomBytes(16).toString("base64url")}`;
-const sha256 = (bytes) => createHash("sha256").update(bytes).digest();
-
-function keypair() {
-  const pair = generateKeyPairSync("ed25519");
-  const raw = Buffer.from(pair.publicKey.export({ format: "der", type: "spki" }).subarray(-32));
-  return { pair, raw, b64: raw.toString("base64url"), fingerprint: sha256Hex(raw) };
-}
-function signEnvelope(unsigned, privateKey) {
-  return { ...unsigned, signature: sign(null, platformSigningBytes(unsigned), privateKey).toString("base64url") };
-}
-function trustStore(dir, platform) {
-  const store = new PlatformTrustStore({ filePath: join(dir, "trust.json"), origin: ORIGIN, platformId: PLATFORM });
-  store.load();
-  assert.equal(store.bootstrap(trustBundleFor(PLATFORM, platform.b64), verifyEd25519).ok, true);
-  return store;
-}
-
-/** Real bridge-side handshake session + a producer-shaped device binding. */
-function fixture(options = {}) {
-  const dir = mkdtempSync(join(tmpdir(), "app-business-"));
-  const platform = keypair();
-  const host = keypair();
-  const device = keypair();
-  const now = Date.now();
-  const accountId = id("acc_");
-  const registrationId = id("reg_");
-  const deviceId = `d_${"2".repeat(32)}`;
-  const leaseId = id("lease_");
-  const loginSessionId = id("ls_");
-  // Production gateways and the App both derive the id from this exact subject tuple.
-  const bindingId = platformBindingIdFromDigest(sha256(platformBindingIdInput({ platformId: PLATFORM,
-    platformOrigin: ORIGIN, accountId, hostId: HOST_ID, registrationId, deviceId,
-    deviceKeyFingerprint: device.fingerprint })).toString("hex"));
-  const authEpoch = { account: 1, host: 1, registration: 1, membership: 1, grant: 1 };
-  const policy = {
-    schemaVersion: 1, hostId: HOST_ID, policyRevision: 5, mode: options.shared ? "shared" : "exclusive", hostEpoch: 1,
-    hostStatus: "enabled", hostApproval: "approved", exclusiveOwnerAccountId: options.shared ? null : accountId,
-    issuedAt: now - 1000, expiresAt: now + 12 * 3600 * 1000,
-    members: [{ accountId, status: "enabled", membershipEpoch: 1 }],
-    phoneGrants: [{ accountId, hostId: HOST_ID, registrationId, deviceId, status: "enabled", grantEpoch: 1 }],
-    subjectEpochs: [{ accountId, hostId: HOST_ID, registrationId, deviceId, authEpoch,
-      accountStatus: "active", registrationStatus: "enabled", registrationApproval: "approved" }],
-    revokedLoginSessions: [],
-  };
-  const leasePayload = { schemaVersion: 1, accountId, hostId: HOST_ID, registrationId, deviceId,
-    leaseId, loginSessionId, deviceKeyFingerprint: device.fingerprint, authEpoch, policyRevision: 5,
-    issuedAt: now, expiresAt: now + DAY, loginAbsoluteExpiresAt: now + 2 * DAY };
-  const leaseEnvelope = signEnvelope({ schemaVersion: 1, purpose: "business-lease", issuer: PLATFORM,
-    audience: { kind: "host", hostId: HOST_ID }, kid: platform.fingerprint, payload: leasePayload }, platform.pair.privateKey);
-
-  const trust = trustStore(dir, platform);
-  const authority = new AuthorityStore({ filePath: join(dir, "authority.json"), hostId: HOST_ID });
-  authority.load({ freshOk: true });
-  authority.mutate((draft) => { draft.policy = policy; draft.policyRevision = policy.policyRevision; });
-  const binding = { bindingId, deviceId, devicePublicKey: device.b64,
-    deviceKeyFingerprint: device.fingerprint, certificateExpiresAt: now + 2 * DAY,
-    ...(options.shared ? { accountId, registrationId } : {}) };
-
-  const newHandshake = () => new PlatformHandshakeSession({
-    hostId: HOST_ID, hostSigner: { fingerprint: host.fingerprint, publicKey: host.b64,
-      sign: (m) => new Uint8Array(sign(null, m, host.pair.privateKey)) },
-    trust, authority,
-    sharedVerified: () => options.shared === true,
-    resolveBinding: (a) => (options.bindingResolvable === false ? undefined : (a === bindingId ? binding : undefined)),
-    time: () => ({ now, lastTrustedNow: now - 1000, trusted: true }),
-    verify: verifyEd25519, origin: ORIGIN, now: () => now,
-  });
-
-  const pinBytes = randomBytes(32);
-  const verifiedBinding = {
-    platformId: PLATFORM, platformOrigin: ORIGIN, accountId, hostId: HOST_ID, registrationId,
-    deviceId, deviceKeyFingerprint: device.fingerprint, bindingId, socketUrl: SOCKET_URL,
-    tlsSpkiSha256B64: pinBytes.toString("base64"),
-    hostPublicKey: host.b64, hostKeyFingerprint: host.fingerprint, expiresAt: now + 2 * DAY,
-  };
-  return { newHandshake, trust, leaseEnvelope, leasePayload, verifiedBinding, pinBytes, bindingId, accountId, registrationId,
-    deviceId, deviceFingerprint: device.fingerprint, devicePublicKey: device.b64,
-    loginSessionId, devicePair: device.pair, now };
-}
-
-function fakeAccount(f, options = {}) {
-  const calls = [];
-  const diagnostics = [];
-  let generation = { bootId: options.bootId ?? "boot-1", connectionGeneration: 0, taskGeneration: 0 };
-  let scope = options.initialScope ?? null;
-  let trusted = options.trusted !== false;
-  const account = {
-    calls,
-    getSession: () => ({ accountId: f.accountId, deviceId: f.deviceId,
-      deviceKeyFingerprint: f.deviceFingerprint, loginSessionId: f.loginSessionId }),
-    getAuthorizedSession: () => account.getSession(),
-    getScope: () => (options.scopeOnGet ? options.scopeOnGet(scope) : scope),
-    getDeviceId: () => f.deviceId,
-    getDeviceKeyFingerprint: () => f.deviceFingerprint,
-    currentGeneration: () => generation,
-    bumpConnection: () => {
-      generation = { ...generation, connectionGeneration: generation.connectionGeneration + 1 };
-      return generation;
-    },
-    getTrust: () => ({ keyset: f.trust.keyset }),
-    getEffectiveKeyset: () => f.trust.keyset,
-    sampleTrustedTime: () => ({ now: f.now, lastTrustedNow: f.now - 1000, trusted }),
-    ensureBusinessTime: async () => { calls.push("ensureBusinessTime"); return { ok: true, value: "reused" }; },
-    diagnostics,
-    recordConnectionDiagnostic: (entry) => diagnostics.push(entry),
-    getBusinessBinding: async (input) => {
-      calls.push("getBusinessBinding");
-      if (options.binding) return options.binding(input);
-      return { ok: true, value: f.verifiedBinding };
-    },
-    activate: async () => {
-      calls.push("activate");
-      return { ok: true, value: { signedLease: f.leaseEnvelope, lease: f.leasePayload } };
-    },
-    acceptScope: async (next) => {
-      calls.push("acceptScope");
-      if (options.failAcceptScope) return options.failAcceptScope(next);
-      scope = next;
-      return { ok: true, value: undefined };
-    },
-    setTrusted(value) { trusted = value; },
-  };
-  return account;
-}
-
-/** A PinnedTransport whose sockets are wired to the REAL bridge handshake session. */
-function fakeTransport(f, rpcHandler = async () => { throw new Error("unexpected RPC"); }) {
-  const opened = [];
-  const sockets = [];
-  return {
-    kind: "android",
-    opened,
-    sockets,
-    async request() { throw new Error("the business store must not use HTTPS requests"); },
-    openSocket(url, spki, handlers) {
-      // Mirrors the real native pinned transport: PinnedTransport.validatePin rejects anything that
-      // is not exactly 43 base64url characters (sha256 of the TLS SPKI) before it dials.
-      assert.match(spki, /^[A-Za-z0-9_-]{43}$/, "native pinned transport requires a 43-character base64url SPKI pin");
-      opened.push({ url, spki });
-      const handshake = f.newHandshake();
-      const state = { closed: false, sent: [], push: (frame) => handlers.onText(JSON.stringify(frame)) };
-      sockets.push(state);
-      const socket = {
-        send(text) {
-          state.sent.push(text);
-          const decoded = parsePlatformCanonicalWire(Buffer.from(text, "utf8"));
-          assert.equal(decoded.ok, true, `noncanonical wire frame on the actual App sender: ${text}`);
-          const frame = decoded.value;
-          queueMicrotask(async () => {
-            if (state.closed) return;
-            try {
-              if (frame.t === "platform/offer") {
-                const step = await handshake.offer(frame, { origin: ORIGIN, method: "POST", path: "/mobile/v3" });
-                assert.equal(step.ok, true, JSON.stringify(step));
-                if (!state.closed) handlers.onText(platformCanonicalJson(step.frame));
-                return;
-              }
-              if (frame.t === "platform/hello") {
-                const step = handshake.hello(frame);
-                assert.equal(step.ok, true, JSON.stringify(step));
-                if (!state.closed) handlers.onText(platformCanonicalJson(step.frame));
-                return;
-              }
-              if (frame.t === "req") {
-                const result = await rpcHandler(frame);
-                if (!state.closed) state.push({ t: "res", id: frame.id, ...result });
-              }
-            } catch (error) {
-              state.error = String(error);
-              handlers.onError(state.error);
-            }
-          });
-        },
-        close() { state.closed = true; handlers.onClose(1000, "closed"); },
-      };
-      queueMicrotask(() => { if (!state.closed) handlers.onOpen?.(); });
-      return socket;
-    },
-  };
-}
-
-function makeStore(f, overrides = {}) {
-  const account = overrides.account ?? fakeAccount(f, overrides.accountOptions);
-  const transport = overrides.transport ?? fakeTransport(f, overrides.rpc);
-  const store = new PlatformBusinessStore({
-    account, platformId: PLATFORM, platformOrigin: ORIGIN, transport, notifications: overrides.notifications, recent: overrides.recent,
-    onHostAccessChecked: overrides.onHostAccessChecked,
-    resolveNotificationPresentation: overrides.resolveNotificationPresentation,
-    onNotificationSignal: overrides.onNotificationSignal,
-    crypto: {
-      ensureIdentity: async () => ({ deviceId: f.deviceId, publicKeyB64url: f.devicePublicKey }),
-      getIdentity: async () => ({ deviceId: f.deviceId, publicKeyB64url: f.devicePublicKey }),
-      deleteIdentity: async () => {},
-      signText: async (context) =>
-        Buffer.from(sign(null, Buffer.from(context, "utf8"), f.devicePair.privateKey)).toString("base64url"),
-      verifyText: async () => false,
-      randomBytes: async (length) => new Uint8Array(randomBytes(length)),
-    },
-  });
-  return { store, account, transport };
-}
+import { ORIGIN, PLATFORM, SOCKET_URL, HOST_ID, HISTORY, id, ok, connectShared, fakeAccount, fakeTransport, fixture, makeStore } from "./platform-business-harness.mjs";
 
 test("management checks do not switch the current computer and disconnect only on explicit loss of access", async (t) => {
   const f = fixture();
@@ -294,7 +75,7 @@ test("business store accepts only after the real mobile/v3 handshake + durable s
 
   const result = await store.connect({ hostId: HOST_ID, registrationId: f.registrationId });
   assert.equal(result.ok, true, JSON.stringify(result));
-  assert.deepEqual(account.calls, ["ensureBusinessTime", "getBusinessBinding", "activate", "acceptScope"]);
+  assert.deepEqual(account.calls, ["ensureBusinessTime", "prepareBusinessConnect", "acceptScope"]);
   const [diagnostic, attached] = account.diagnostics;
   assert.equal(diagnostic.path, "mobile/v3 connect");
   assert.equal(diagnostic.outcome, "connected");
@@ -358,7 +139,7 @@ test("business store refuses a missing, mismatched, or tampered producer binding
   });
   assert.deepEqual(await missing.store.connect({ hostId: HOST_ID, registrationId: f.registrationId }),
     { ok: false, error: "resource/not-found", recoverable: true, stage: "binding" });
-  assert.deepEqual(missing.account.calls, ["ensureBusinessTime", "getBusinessBinding", "activate"]);
+  assert.deepEqual(missing.account.calls, ["ensureBusinessTime", "prepareBusinessConnect"]);
   assert.equal(missing.transport.opened.length, 0);
 
   // A descriptor for a different host cannot be bound to this subject: refused before opening a socket.
@@ -368,7 +149,7 @@ test("business store refuses a missing, mismatched, or tampered producer binding
   });
   assert.deepEqual(await mismatched.store.connect({ hostId: HOST_ID, registrationId: f2.registrationId }),
     { ok: false, error: "binding-invalid", stage: "binding" });
-  assert.deepEqual(mismatched.account.calls, ["ensureBusinessTime", "getBusinessBinding", "activate"]);
+  assert.deepEqual(mismatched.account.calls, ["ensureBusinessTime", "prepareBusinessConnect"]);
   assert.equal(mismatched.transport.opened.length, 0);
 
   // The id is derived from the subject tuple, so a producer cannot re-label the enrollment.
@@ -388,7 +169,7 @@ test("business store refuses a missing, mismatched, or tampered producer binding
     { ok: false, error: "connection-unavailable", stage: "handshake", code: "authority/unavailable" });
   assert.equal(revoked.account.diagnostics.at(-1).outcome, "failed");
   assert.ok(Object.hasOwn(revoked.account.diagnostics.at(-1).stages, "handshake"));
-  assert.deepEqual(revoked.account.calls, ["ensureBusinessTime", "getBusinessBinding", "activate"]);
+  assert.deepEqual(revoked.account.calls, ["ensureBusinessTime", "prepareBusinessConnect"]);
   assert.equal(revoked.store.getSnapshot().active, null);
 });
 
@@ -400,13 +181,11 @@ test("business store never publishes active when a logout races the scope accept
   });
   const result = await store.connect({ hostId: HOST_ID, registrationId: f.registrationId });
   assert.deepEqual(result, { ok: false, error: "connection-unavailable", stage: "acceptScope", code: "stale-generation" });
-  assert.deepEqual(account.calls, ["ensureBusinessTime", "getBusinessBinding", "activate", "acceptScope"]);
+  assert.deepEqual(account.calls, ["ensureBusinessTime", "prepareBusinessConnect", "acceptScope"]);
   assert.equal(store.getSnapshot().active, null);
 });
 
-const ok = (value) => ({ ok: true, value });
 const error = (code) => ({ ok: false, error: { code } });
-const HISTORY = { records: [], hasMore: false };
 
 test("authorized session lists and durable history survive a cold start without creating live business authority", async t => {
   const f = fixture({ shared: true });
@@ -528,17 +307,6 @@ test("subscribed cache follows accepted durable messages and excludes transient 
 });
 
 const operationId = /^bop_[A-Za-z0-9_-]{21}[AQgw]$/;
-
-async function connectShared(t, f, options) {
-  const result = makeStore(f, options);
-  t.after(() => result.store.disconnect());
-  const connected = await result.store.connect({ hostId: HOST_ID, registrationId: f.registrationId });
-  assert.deepEqual(connected, { ok: true }, result.transport.sockets[0]?.error);
-  assert.equal(result.store.getSnapshot().mode, "shared");
-  await result.store.loadCapabilities();
-  await result.store.listSessions();
-  return result;
-}
 
 test("first-send creates in an empty workspace and sends before the new session appears in the list", async (t) => {
   const f = fixture({ shared: true });
@@ -939,21 +707,26 @@ test("cold notification opens only after the real handshake and matching shared 
   const alternateOwner = id("acc_");
   t.after(() => clients.forEach(({ store }) => store.disconnect()));
   const matching = create();
-  assert.equal(await matching.store.openFromNotification(target, () => true), matching.store.getSnapshot().active);
+  const open = (client, destination) => client.store.openFromNotificationWithOutcome(destination, () => true);
+  const cold = await open(matching, target);
+  assert.equal(cold.status, "opened");
+  assert.equal(cold.active, matching.store.getSnapshot().active);
   assert.equal(matching.store.getSnapshot().sessionId, "S");
-  assert.deepEqual(matching.account.calls, ["ensureBusinessTime", "getBusinessBinding", "activate", "acceptScope"]);
+  assert.deepEqual(matching.account.calls, ["ensureBusinessTime", "prepareBusinessConnect", "acceptScope"]);
   const warm = matching.store.getSnapshot().active;
-  assert.equal(await matching.store.openFromNotification({ ...target, fence: warm }, () => true), warm);
-  assert.equal(await matching.store.openFromNotification(target, () => true), undefined);
+  const reopened = await open(matching, { ...target, fence: warm });
+  assert.equal(reopened.status, "opened");
+  assert.equal(reopened.active, warm);
+  assert.equal((await open(matching, target)).status, "denied");
   assert.equal(matching.transport.sockets.length, 1);
   revision = 3;
-  assert.equal(await create().store.openFromNotification(target, () => true), undefined, "old token after regrant");
+  assert.equal((await open(create(), target)).status, "denied", "old token after regrant");
   allowed = false;
-  assert.equal(await create().store.openFromNotification(target, () => true), undefined, "session no longer listed");
+  assert.equal((await open(create(), target)).status, "session-deleted", "session no longer listed");
   const stale = create();
-  assert.equal(await stale.store.openFromNotification({ ...target, scope: { ...scope, accountId: alternateOwner } }, () => true), undefined);
-  assert.equal(await stale.store.openFromNotification({ ...target, fence: { ...target.fence, bootId: "boot-1" } }, () => true), undefined);
-  assert.equal(await stale.store.openFromNotification({ ...target, expiresAt: Date.now() - 1 }, () => true), undefined);
+  assert.equal((await open(stale, { ...target, scope: { ...scope, accountId: alternateOwner } })).status, "denied");
+  assert.equal((await open(stale, { ...target, fence: { ...target.fence, bootId: "boot-1" } })).status, "denied");
+  assert.equal((await open(stale, { ...target, expiresAt: Date.now() - 1 })).status, "expired");
   assert.equal(stale.transport.sockets.length, 0);
   assert.equal(reads, 2);
 });
@@ -1214,8 +987,7 @@ test("lease and scope failures preserve their actionable details", async () => {
   const denied = { ok: false, error: "server", recoverable: false, status: 403, code: "permission/denied", detail: "missing-phone-grant" };
   const storage = { ok: false, error: "storage", recoverable: true, code: "storage/invalid-key" };
   for (const [stage, failure] of [["activate", denied], ["acceptScope", storage]]) {
-    const account = fakeAccount(f);
-    account[stage] = async () => failure;
+    const account = fakeAccount(f, stage === "activate" ? { activation: () => failure } : { failAcceptScope: () => failure });
     const { store } = makeStore(f, { account });
     assert.deepEqual(await store.connect({ hostId: HOST_ID, registrationId: f.registrationId }), { ...failure, stage });
     assert.equal(store.getSnapshot().active, null);
@@ -1343,20 +1115,20 @@ test("openFromNotificationWithOutcome and openResolvedPushWithOutcome downgrade 
   assert.deepEqual(await mismatch.store.openFromNotificationWithOutcome(notification, () => true), { status: "denied" });
   assert.equal(mismatch.store.getSnapshot().sessionId, null);
 
-  // Deleted session returns session-deleted with active identity, while legacy wrapper returns undefined.
+  // Deleted session returns the same outcome on the initial and warm paths.
   revision = 2;
   listedSessions = [{ sessionId: "OTHER" }];
   const deletedNotif = create();
   const deletedNotifOutcome = await deletedNotif.store.openFromNotificationWithOutcome(notification, () => true);
   assert.equal(deletedNotifOutcome.status, "session-deleted");
   assert.equal(deletedNotifOutcome.active, deletedNotif.store.getSnapshot().active);
-  assert.equal(await deletedNotif.store.openFromNotification({ ...notification, fence: deletedNotif.store.getSnapshot().active }, () => true), undefined);
+  assert.deepEqual(await deletedNotif.store.openFromNotificationWithOutcome({ ...notification, fence: deletedNotif.store.getSnapshot().active }, () => true), deletedNotifOutcome);
 
   const deletedPush = create();
   const deletedPushOutcome = await deletedPush.store.openResolvedPushWithOutcome(resolvedPush, f.registrationId, () => true);
   assert.equal(deletedPushOutcome.status, "session-deleted");
   assert.equal(deletedPushOutcome.active, deletedPush.store.getSnapshot().active);
-  assert.equal(await deletedPush.store.openResolvedPush(resolvedPush, f.registrationId, () => true), undefined);
+  assert.deepEqual(await deletedPush.store.openResolvedPushWithOutcome(resolvedPush, f.registrationId, () => true), deletedPushOutcome);
 
   // Expired targets never dial.
   const expired = create();

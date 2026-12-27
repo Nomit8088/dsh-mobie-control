@@ -55,6 +55,7 @@ import {
   parseBotSpaceListResponse,
   parseBotTaskContextReadResponse,
   parseBotTaskEventsResponse,
+  type BotTaskEventsResponse,
   parseBotTaskGetResponse,
   parseBotTaskListResponse,
   parseBotTaskStatusReceipt,
@@ -85,6 +86,7 @@ import {
   BotError,
   botAuthEpochsEqual,
   checkBotPersonalInstructions,
+  parseBotCliConnectionRequest,
   parseBotCliConnectionResponse,
   parseBotCTeamConnectionRequest,
   parseBotCTeamConnectionResponse,
@@ -93,8 +95,11 @@ import {
   parseBotDshDispatches,
   parseBotGitLabConnectionRequest,
   parseBotGitLabConnectionResponse,
+  parseBotGoogleConnectionRequest,
   parseBotGoogleConnectionResponse,
+  parseBotMailConnectionRequest,
   parseBotMailConnectionResponse,
+  parseBotMcpConnectionRequest,
   parseBotMcpConnectionResponse,
   parseBotMemoryClearResponse,
   parseBotMemoryDeleteResponse,
@@ -747,6 +752,15 @@ const APP_CONNECTION_CAPS = {
 } as const;
 
 export type BotAppConnector = keyof typeof APP_CONNECTION_CAPS;
+
+const CONNECTOR_CAPS = {
+  ...APP_CONNECTION_CAPS,
+  google: BOT_CAP_GOOGLE_CONNECTION,
+  cli: BOT_CAP_CLI_CONNECTORS,
+  mail: BOT_CAP_MAIL_CONNECTION,
+  mcp: BOT_CAP_MCP_CONNECTIONS,
+} as const;
+type ConnectorKind = keyof typeof CONNECTOR_CAPS;
 
 function historyOrder(ctx: BotContextV1): { order: "recent" } | undefined {
   return ctx.recentHistory === true && ctx.negotiatedCaps.includes(BOT_CAP_RECENT_HISTORY) ? { order: "recent" } : undefined;
@@ -1579,11 +1593,10 @@ export class BotStore {
     const retired = this.options.cache.reconcileThreadSpaces(active.nodeId, active.botId, items);
     for (const threadId of retired) this.threadStates.delete(threadId);
     const revisions = new Map(items.map(item => [item.spaceId, item.revision]));
-    if (retired.length || previous.some(item => revisions.get(item.spaceId) !== item.revision)) {
-      this.sentAttachmentThumbnails.clear();
-    }
+    const changed = retired.length > 0 || previous.some(item => revisions.get(item.spaceId) !== item.revision);
+    if (changed) this.sentAttachmentThumbnails.clear();
     if (supportsBotPrivateRecords(active.context)) {
-      if (retired.length || previous.some(item => revisions.get(item.spaceId) !== item.revision)) this.dropPrivateRecords();
+      if (changed) this.dropPrivateRecords();
       void this.refreshPrivateRecords();
     }
   }
@@ -4814,20 +4827,7 @@ export class BotStore {
   }
 
   isCurrentGoogleConnection(context: BotContextV1): boolean {
-    const conn = this.connection;
-    // Older nodes may echo unknown capabilities, so also require the explicit support marker.
-    return conn?.context === context
-      && conn.isOpen()
-      && this.snapshot.active?.connectionState === "connected"
-      && this.snapshot.active.context === context
-      && context.googleConnection === true
-      && Math.min(context.leaseExpiresAt, context.policyExpiresAt) > this.now()
-      && context.negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION)
-      && this.registration?.registrationId === context.registrationId
-      && this.registration.epoch === context.authEpoch.registration
-      && this.owner !== null
-      && sameSession(this.owner, this.options.account.getAuthorizedSession())
-      && platformGenerationMatches(conn.generation, this.options.account.currentGeneration());
+    return this.isCurrentAppConnection("google", context);
   }
 
   async googleConnection(
@@ -4835,33 +4835,12 @@ export class BotStore {
     request: BotGoogleConnectionRequest,
     signal?: AbortSignal,
   ): Promise<BotGoogleConnectionResponse> {
-    const conn = this.connection;
-    if (!conn || signal?.aborted || !this.isCurrentGoogleConnection(context)) {
-      throw new BotError("capability/unavailable", "Google settings require the current Bot connection");
-    }
-    const raw = await conn.rpc("bot/google/connection", request, { signal });
-    if (signal?.aborted || !this.isCurrentGoogleConnection(context)) {
-      throw new BotError("turn/cancelled", "Google settings connection changed");
-    }
-    const result = parseBotGoogleConnectionResponse(raw);
-    if (!result || result.action !== request.action) throw new Error("Invalid Google connection response");
-    return result;
+    return this.appConnectionRpc("google", context,
+      parseBotGoogleConnectionRequest(request), parseBotGoogleConnectionResponse, signal);
   }
 
   isCurrentCliConnection(context: BotContextV1): boolean {
-    const conn = this.connection;
-    return conn?.context === context
-      && conn.isOpen()
-      && this.snapshot.active?.connectionState === "connected"
-      && this.snapshot.active.context === context
-      && context.cliConnectors !== undefined
-      && Math.min(context.leaseExpiresAt, context.policyExpiresAt) > this.now()
-      && context.negotiatedCaps.includes(BOT_CAP_CLI_CONNECTORS)
-      && this.registration?.registrationId === context.registrationId
-      && this.registration.epoch === context.authEpoch.registration
-      && this.owner !== null
-      && sameSession(this.owner, this.options.account.getAuthorizedSession())
-      && platformGenerationMatches(conn.generation, this.options.account.currentGeneration());
+    return this.isCurrentAppConnection("cli", context);
   }
 
   async cliConnection(
@@ -4869,32 +4848,12 @@ export class BotStore {
     request: BotCliConnectionRequest,
     signal?: AbortSignal,
   ): Promise<BotCliConnectionResponse> {
-    const conn = this.connection;
-    if (!conn || signal?.aborted || !this.isCurrentCliConnection(context)) {
-      throw new BotError("capability/unavailable", "CLI connector settings require the current Bot connection");
-    }
-    const raw = await conn.rpc("bot/cli/connection", request, { signal });
-    if (signal?.aborted || !this.isCurrentCliConnection(context)) {
-      throw new BotError("turn/cancelled", "CLI connector settings connection changed");
-    }
-    const result = parseBotCliConnectionResponse(raw);
-    if (!result || result.action !== request.action) throw new Error("Invalid CLI connector response");
-    return result;
+    return this.appConnectionRpc("cli", context,
+      parseBotCliConnectionRequest(request), parseBotCliConnectionResponse, signal);
   }
 
   isCurrentMcpConnection(context: BotContextV1): boolean {
-    const conn = this.connection;
-    return conn?.context === context
-      && conn.isOpen()
-      && this.snapshot.active?.connectionState === "connected"
-      && this.snapshot.active.context === context
-      && context.mcpConnections?.enabled === true
-      && context.negotiatedCaps.includes(BOT_CAP_MCP_CONNECTIONS)
-      && this.registration?.registrationId === context.registrationId
-      && this.registration.epoch === context.authEpoch.registration
-      && this.owner !== null
-      && sameSession(this.owner, this.options.account.getAuthorizedSession())
-      && platformGenerationMatches(conn.generation, this.options.account.currentGeneration());
+    return this.isCurrentAppConnection("mcp", context);
   }
 
   async mcpConnection(
@@ -4902,33 +4861,12 @@ export class BotStore {
     request: BotMcpConnectionRequest,
     signal?: AbortSignal,
   ): Promise<BotMcpConnectionResponse> {
-    const conn = this.connection;
-    if (!conn || signal?.aborted || !this.isCurrentMcpConnection(context)) {
-      throw new BotError("capability/unavailable", "MCP connector settings require the current Bot connection");
-    }
-    const raw = await conn.rpc("bot/mcp/connection", request, { signal });
-    if (signal?.aborted || !this.isCurrentMcpConnection(context)) {
-      throw new BotError("turn/cancelled", "MCP connector settings connection changed");
-    }
-    const result = parseBotMcpConnectionResponse(raw);
-    if (!result || result.action !== request.action) throw new Error("Invalid MCP connector response");
-    return result;
+    return this.appConnectionRpc("mcp", context,
+      parseBotMcpConnectionRequest(request), parseBotMcpConnectionResponse, signal);
   }
 
   isCurrentMailConnection(context: BotContextV1): boolean {
-    const conn = this.connection;
-    return conn?.context === context
-      && conn.isOpen()
-      && this.snapshot.active?.connectionState === "connected"
-      && this.snapshot.active.context === context
-      && context.mailConnection !== undefined
-      && Math.min(context.leaseExpiresAt, context.policyExpiresAt) > this.now()
-      && context.negotiatedCaps.includes(BOT_CAP_MAIL_CONNECTION)
-      && this.registration?.registrationId === context.registrationId
-      && this.registration.epoch === context.authEpoch.registration
-      && this.owner !== null
-      && sameSession(this.owner, this.options.account.getAuthorizedSession())
-      && platformGenerationMatches(conn.generation, this.options.account.currentGeneration());
+    return this.isCurrentAppConnection("mail", context);
   }
 
   async mailConnection(
@@ -4936,17 +4874,8 @@ export class BotStore {
     request: BotMailConnectionRequest,
     signal?: AbortSignal,
   ): Promise<BotMailConnectionResponse> {
-    const conn = this.connection;
-    if (!conn || signal?.aborted || !this.isCurrentMailConnection(context)) {
-      throw new BotError("capability/unavailable", "Mail connector settings require the current Bot connection");
-    }
-    const raw = await conn.rpc("bot/mail/connection", request, { signal });
-    if (signal?.aborted || !this.isCurrentMailConnection(context)) {
-      throw new BotError("turn/cancelled", "Mail connector settings connection changed");
-    }
-    const result = parseBotMailConnectionResponse(raw);
-    if (!result || result.action !== request.action) throw new Error("Invalid mail connector response");
-    return result;
+    return this.appConnectionRpc("mail", context,
+      parseBotMailConnectionRequest(request), parseBotMailConnectionResponse, signal);
   }
 
   async refreshTaskSources(context: BotContextV1): Promise<void> {
@@ -5036,15 +4965,9 @@ export class BotStore {
   }
 
   private bumpAllTaskEpochs(): void {
-    this.taskDispatch.reset();
-    this.taskFiles.reset();
-    this.taskQueue.reset();
+    this.bumpTaskDetailEpochs();
     this.taskWipeEpoch++;
     this.taskListEpoch++;
-    this.taskDetailEpoch++;
-    this.taskEvidenceEpoch++;
-    this.taskEventsEpoch++;
-    this.taskReconcileEpoch++;
   }
 
   private bumpTaskDetailEpochs(): void {
@@ -6068,6 +5991,24 @@ export class BotStore {
     }
   }
 
+  private applyTaskEvents(scopeKey: string, page: BotTaskEventsResponse, replace: boolean, previous: BotTaskEventsState | null): void {
+    const { taskId, revision, nextSeq, hasMore, resetRequired } = page;
+    this.updateActive(a => {
+      const detail = a.tasks.detail;
+      if (detail?.taskId !== taskId || a.tasks.scopeKey !== scopeKey) return a;
+      const base = replace ? null : detail.events ?? previous;
+      const events: BotTaskEventsState = {
+        taskId, revision, hasMore, resetRequired,
+        events: mergeTaskEvents(base?.events ?? [], page.events),
+        nextSeq: base ? Math.max(base.nextSeq, nextSeq) : nextSeq,
+        loading: false,
+        error: null,
+      };
+      return { ...a, tasks: { ...a.tasks, detail: { ...detail, events } } };
+    });
+    this.taskQueue.onEvents(taskId, page.events);
+  }
+
   private async fetchTaskEventsIntoDetail(
     conn: BotConnectionHandle,
     context: BotContextV1,
@@ -6105,35 +6046,7 @@ export class BotStore {
         isReplacement = true;
       }
 
-      this.updateActive(a => {
-        const detail = a.tasks.detail;
-        if (!detail || detail.taskId !== taskId || a.tasks.scopeKey !== scopeKey) return a;
-        const base = isReplacement ? [] : (detail.events?.events ?? prevEvents?.events ?? []);
-        const merged = mergeTaskEvents(base, parsed!.events);
-        const nextSeq = isReplacement
-          ? parsed!.nextSeq
-          : Math.max(detail.events?.nextSeq ?? prevEvents?.nextSeq ?? 0, parsed!.nextSeq);
-        return {
-          ...a,
-          tasks: {
-            ...a.tasks,
-            detail: {
-              ...detail,
-              events: {
-                taskId,
-                revision: parsed!.revision,
-                events: merged,
-                nextSeq,
-                hasMore: parsed!.hasMore,
-                resetRequired: parsed!.resetRequired,
-                loading: false,
-                error: null,
-              },
-            },
-          },
-        };
-      });
-      this.taskQueue.onEvents(taskId, parsed!.events);
+      this.applyTaskEvents(scopeKey, parsed, isReplacement, prevEvents);
     } catch (error) {
       if (!isCurrent()) return;
       if (error instanceof BotError && error.code === "permission/denied") {
@@ -6480,30 +6393,7 @@ export class BotStore {
         await this.refreshTaskDetail(targetTaskId);
         return;
       }
-      this.updateActive(a => {
-        const curDetail = a.tasks.detail;
-        if (!curDetail || curDetail.taskId !== targetTaskId || !curDetail.events) return a;
-        return {
-          ...a,
-          tasks: {
-            ...a.tasks,
-            detail: {
-              ...curDetail,
-              events: {
-                taskId: targetTaskId,
-                revision: parsed.revision,
-                events: mergeTaskEvents(curDetail.events.events, parsed.events),
-                nextSeq: Math.max(curDetail.events.nextSeq, parsed.nextSeq),
-                hasMore: parsed.hasMore,
-                resetRequired: false,
-                loading: false,
-                error: null,
-              },
-            },
-          },
-        };
-      });
-      this.taskQueue.onEvents(targetTaskId, parsed.events);
+      this.applyTaskEvents(scopeKey, parsed, false, events);
     } catch (error) {
       if (!isCurrent()) return;
       if (error instanceof BotError && error.code === "permission/denied") {
@@ -7240,10 +7130,16 @@ export class BotStore {
     }
   }
 
-  isCurrentAppConnection(kind: BotAppConnector, context: BotContextV1): boolean {
-    return this.connection?.context === context
-      && context[`${kind}Connection`] === true
-      && this.isCurrentCapabilityConnection(APP_CONNECTION_CAPS[kind]);
+  isCurrentAppConnection(kind: ConnectorKind, context: BotContextV1): boolean {
+    // Older nodes can echo unknown capabilities. Each connector also needs its explicit marker.
+    if (this.connection?.context !== context || !this.isCurrentCapabilityConnection(CONNECTOR_CAPS[kind])
+      || !(Math.min(context.leaseExpiresAt, context.policyExpiresAt) > this.now())) return false;
+    switch (kind) {
+      case "cli": return context.cliConnectors !== undefined;
+      case "mcp": return context.mcpConnections?.enabled === true;
+      case "mail": return context.mailConnection !== undefined;
+      default: return context[`${kind}Connection`] === true;
+    }
   }
 
   async gitlabConnection(
@@ -7251,7 +7147,7 @@ export class BotStore {
     request: BotGitLabConnectionRequest,
     signal?: AbortSignal,
   ): Promise<BotGitLabConnectionResponse> {
-    const result = await this.appConnectionRpc("gitlab", context, "bot/gitlab/connection",
+    const result = await this.appConnectionRpc("gitlab", context,
       parseBotGitLabConnectionRequest(request), parseBotGitLabConnectionResponse, signal);
     if ("instanceId" in request && "connection" in result && result.connection
       && result.connection.instanceId !== request.instanceId) {
@@ -7261,22 +7157,21 @@ export class BotStore {
   }
 
   cteamConnection(context: BotContextV1, request: BotCTeamConnectionRequest, signal?: AbortSignal): Promise<BotCTeamConnectionResponse> {
-    return this.appConnectionRpc("cteam", context, "bot/cteam/connection",
+    return this.appConnectionRpc("cteam", context,
       parseBotCTeamConnectionRequest(request), parseBotCTeamConnectionResponse, signal);
   }
 
   obsidianConnection(context: BotContextV1, request: BotObsidianConnectionRequest, signal?: AbortSignal): Promise<BotObsidianConnectionResponse> {
     // Remote Git operations can run beyond the standard 30-second RPC deadline.
     const timeoutMs = request.action === "connect" || request.action === "sync" || request.action === "test" ? 120_000 : undefined;
-    return this.appConnectionRpc("obsidian", context, "bot/obsidian/connection",
+    return this.appConnectionRpc("obsidian", context,
       parseBotObsidianConnectionRequest(request), parseBotObsidianConnectionResponse, signal, timeoutMs);
   }
 
-  private async appConnectionRpc<M extends `bot/${BotAppConnector}/connection`, T extends { readonly action: string }>(
-    kind: BotAppConnector,
+  private async appConnectionRpc<K extends ConnectorKind, T extends { readonly action: string }>(
+    kind: K,
     context: BotContextV1,
-    method: M,
-    request: BotRpcArgsMap[M] | null,
+    request: BotRpcArgsMap[`bot/${K}/connection`] | null,
     parse: (value: unknown) => T | null,
     signal?: AbortSignal,
     timeoutMs?: number,
@@ -7291,14 +7186,20 @@ export class BotStore {
     assertCurrent();
     let raw: unknown;
     try {
-      raw = await conn.rpc(method, request, { signal, timeoutMs });
+      raw = await conn.rpc(`bot/${kind}/connection`, request, { signal, timeoutMs });
     } catch (error) {
+      if (error instanceof BotError && (error.code === "authority/unavailable" || error.code === "auth/expired")) throw error;
       assertCurrent();
       throw error;
     }
     assertCurrent();
     const result = parse(raw);
-    if (!result || result.action !== request.action) throw new Error("Invalid connector response");
+    if (!result || result.action !== request.action) {
+      const labels: Partial<Record<ConnectorKind, string>> = {
+        google: "Google connection", cli: "CLI connector", mail: "mail connector", mcp: "MCP connector",
+      };
+      throw new Error(`Invalid ${labels[kind] ?? "connector"} response`);
+    }
     return result;
   }
 

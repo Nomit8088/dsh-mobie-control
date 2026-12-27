@@ -16,8 +16,6 @@ export type BotNodeProofRequest = {
     bodyDigest: string;
     purpose: BotNodeProofPurpose;
 };
-/** Timeline read is a strict projection of the existing DSH dispatch grant. It never enables writes, files or queue access. */
-export declare function projectBotDshTimelineRead(accountEnabled: boolean, dshDispatch: boolean, nodeSupportsDshDispatch: boolean): boolean;
 export declare function botUtcDayKey(ms: number): string;
 type PersonalBotOperationRow = {
     operation_id: string;
@@ -208,7 +206,8 @@ export declare class PlatformBots {
     private recordOperation;
     private nodeCatalog;
     private parseAccountPolicyRow;
-    private deriveCapabilityPacks;
+    /** Only an account edit assigns models. A node report refreshes packs without rewriting legacy model lists. */
+    private refreshRegistrationAccess;
     private buildPolicySnapshot;
     private persistPolicySnapshot;
     private enqueuePolicy;

@@ -2,7 +2,8 @@
 // loopback listener and temp ledger only.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
+import { removeEngineFixtureDir } from "./engine-fixture-cleanup.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebSocket } from "ws";
@@ -92,7 +93,7 @@ export async function createTaskServerFixture(t, { taskWrites = false, taskBindR
   const cleanup = new AsyncDisposableStack();
   t.after(() => cleanup.disposeAsync());
   const dir = mkdtempSync(join(tmpdir(), "bot-p456-rpc-"));
-  cleanup.defer(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  cleanup.defer(() => removeEngineFixtureDir(dir));
   const now = Date.now();
   const gatewayKey = generateBotEd25519KeyPair();
   const nodeKey = generateBotEd25519KeyPair();

@@ -603,4 +603,10 @@ test('Gateway projects optional Bot permissions, enforces the admin-only compute
   assert.equal(upgraded.status, 200, upgraded.text);
   const snap8 = await pollLatestPolicy(snap7.cursor);
   assert.deepEqual(snap8.policy.accountPolicies.find(a => a.accountId === aliceId)?.permissions, aliceGrantedPermissions);
+
+  // An explicit false means the node understands these keys but has no ready connector.
+  const notReady = await reportCapabilities(6, { cteamConnector: false });
+  assert.equal(notReady.status, 200, notReady.text);
+  const snap9 = await pollLatestPolicy(snap8.cursor);
+  assert.deepEqual(snap9.policy.accountPolicies.find(a => a.accountId === aliceId)?.permissions, aliceGrantedPermissions);
 });

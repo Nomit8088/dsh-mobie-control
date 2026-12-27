@@ -1,8 +1,9 @@
+import { type ConnectionAttemptState } from "./bot-fields.ts";
 export declare const BOT_CAP_GOOGLE_CONNECTION: "bot/v1/google-connection";
 export declare const BOT_GOOGLE_CALLBACK_PATH: "/oauth/google/callback";
 export declare const BOT_GOOGLE_SERVICES: readonly ["gmail", "calendar", "drive"];
 export type BotGoogleService = (typeof BOT_GOOGLE_SERVICES)[number];
-export type BotGoogleAttemptState = "pending" | "connected" | "failed" | "expired" | "cancelled";
+export type BotGoogleAttemptState = ConnectionAttemptState;
 export interface BotGoogleConnection {
     readonly email: string;
     readonly revision: number;

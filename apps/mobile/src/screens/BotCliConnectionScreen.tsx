@@ -1,7 +1,6 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, AppState, Image, Linking, Text, TextInput, View } from "react-native";
 import {
-  BOT_CAP_CLI_CONNECTORS,
   BotError,
   isCliQrPng,
   isFeishuVerificationUrl,
@@ -27,6 +26,7 @@ import {
   ConnectorInfoCard,
   ConnectorPage,
   ConnectorStatusBadge,
+  useConnectorTarget,
 } from "./connector-ui.tsx";
 
 const CONNECTOR_META = {
@@ -79,8 +79,6 @@ const attemptNotices: Record<BotCliAttemptState, string> = {
   cancelled: "已取消本次授权。",
 };
 
-const noSubscription = () => () => {};
-
 type Attempt = { id: string; scope: string; connector: BotCliConnector; challenge: BotCliChallenge };
 type ConnectionView =
   | { state: "loading" }
@@ -124,23 +122,15 @@ export function BotCliConnectionScreen({ store, target, botName, connector, isCu
   clipboard?: PluginClipboard;
   onClose: () => void;
 }) {
-  const getContext = useCallback(() => {
-    const active = store?.getSnapshot().active;
-    return active?.nodeId === target.nodeId && active.botId === target.botId && active.connectionState === "connected"
-      ? active.context : null;
-  }, [store, target.botId, target.nodeId]);
-  const context = useSyncExternalStore(store?.subscribe ?? noSubscription, getContext);
+  const { context, scope } = useConnectorTarget(store, target);
   const [attempt, setAttempt] = useState<Attempt | null>(null);
-  const scope = context ? JSON.stringify([context.registrationId, context.authEpoch.account, context.authEpoch.node,
-    context.authEpoch.registration, context.authEpoch.botGrant]) : null;
   useEffect(() => {
     if (scope && attempt && attempt.scope !== scope) setAttempt(null);
   }, [attempt, scope]);
 
-  const enabled = context?.cliConnectors?.[connector] === true && context.negotiatedCaps.includes(BOT_CAP_CLI_CONNECTORS);
   const meta = CONNECTOR_META[connector];
 
-  if (store && context && scope && enabled) {
+  if (store && context && scope && isCurrent() && context.cliConnectors?.[connector] && store.isCurrentCliConnection(context)) {
     return (
       <CliConnectionPage
         key={`${context.leaseId}:${connector}`}

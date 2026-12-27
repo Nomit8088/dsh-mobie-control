@@ -58,8 +58,8 @@ export async function setup(t, { enabled = true, p2 } = {}) {
   };
   if (p2?.dynamic) config.providers = { ...(config.providers ?? {}), mock: { api: 'chat' } };
   const engine = new MastraEngine({ config, ledger, dshDispatch, modelResolver: () => model, ...(p2 ? { p2 } : {}) });
-  await engine.start();
   f.cleanup.defer(() => engine.stop());
+  await engine.start();
   for (const method of ['sendTurnStream', 'respondConfirmation', 'createThread', 'clearThread', 'deleteThread', 'listHistory', 'readTaskText']) {
     f.engine[method] = engine[method].bind(engine);
   }

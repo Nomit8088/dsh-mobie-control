@@ -190,6 +190,70 @@ test("真实预览回调丢弃被替换、关闭及换话题后的结果，保�
   assert.equal(requests[3].signal.aborted,true);
   assert.equal(env.previewState.loaded,null);
 });
+test("任务快照关闭、撤权或切任务后，确认框与目录选择器都不能继续保存", async () => {
+  const slots = [], notices = [], pickers = [];
+  let cursor, confirm, allowed = true;
+  const file = { name: "demo.txt", mime: "text/plain", taskId: "task_1", bytes: new Uint8Array([42]), isCurrent: () => allowed };
+  const store = { readTaskFile: async () => ({ ok: true, value: file }) };
+  const env = {
+    exports: {}, TASK_FILE_SAVE_WARNING: "独立副本", Alert: { alert: (_, text, actions) => {
+      assert.match(text, /独立副本/);
+      confirm = actions[1].onPress;
+    } },
+    useState(initial) {
+      const i = cursor++;
+      if (!(i in slots)) slots[i] = initial;
+      return [slots[i], next => { slots[i] = next; }];
+    },
+    useRef: initial => slots[cursor++] ??= { current: initial },
+    useCallback: (fn, deps) => deps.length ? fn : (slots[cursor++] ??= fn),
+    useLayoutEffect(fn, deps) {
+      const i = cursor++, old = slots[i];
+      if (!old || deps.some((dep, n) => dep !== old.deps[n])) {
+        old?.cleanup?.();
+        slots[i] = { deps, cleanup: fn() };
+      }
+    },
+    resolveDeliverablePreview: () => ({}),
+    saveBytesToPhone: (_, bytes, mime, guard) => new Promise(resolve => pickers.push(() => {
+      const current = guard();
+      resolve(current);
+      return current;
+    })),
+  };
+  runInNewContext(compile(`${section("function useTaskFilePreview(", "function deriveBotStatus(")}
+    exports.useTaskFilePreview = useTaskFilePreview;`), env);
+  function render(taskId = file.taskId) {
+    cursor = 0;
+    return env.exports.useTaskFilePreview(store, taskId, text => notices.push(text));
+  }
+  await render().read("fs_1", "preview");
+  const open = render();
+  assert.equal(open.preview.loaded, file);
+  open.confirm();
+  open.close();
+  confirm();
+  assert.equal(pickers.length, 0);
+  await render().read("fs_1", "preview");
+  render().confirm();
+  confirm();
+  allowed = false;
+  assert.equal(pickers.shift()(), false, "picker checks grant synchronously, even before React repaints");
+  assert.equal(render().preview, null);
+  allowed = true;
+  const pending = render().read("fs_1", "save");
+  await tick();
+  render("task_2");
+  assert.equal(pickers.shift()(), false);
+  await pending;
+  assert.deepEqual(notices, []);
+  const ok = render().read("fs_1", "save");
+  await tick();
+  assert.equal(pickers.shift()(), true);
+  await ok;
+  assert.match(notices[0], /已保存/);
+});
+
 function fixture(dev = true, scale = 1, scheme = "light") {
   const plans = [], parsed = [], copied = [], notices = [], links = [], shared = [];
   const slots = [];

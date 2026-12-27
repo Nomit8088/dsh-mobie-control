@@ -3,7 +3,10 @@ import type { SessionControllerLike, SessionService } from './sessions.ts';
 import type { WorkspaceService } from './workspaces.ts';
 import type { TaskAgentLike, TaskSessionLike } from './task-cordis-host.ts';
 import { type PersonalGrant } from './personal-workspace.ts';
-interface Dependencies {
+import type { BotDshRequestScope } from './bot-dsh-transport.ts';
+/** Preserve the tuple used by the owner panel and persisted personal intents. */
+export declare function personalHostScope(scope: Pick<BotDshRequestScope, 'accountId' | 'nodeId' | 'hostId' | 'grantEpoch'>): string;
+export interface PersonalHostDeps {
     sessions: SessionService;
     controller: SessionControllerLike;
     workspaces: WorkspaceService;
@@ -29,6 +32,5 @@ export declare class PersonalHost {
     private reserve;
     control(scope: string, grant: PersonalGrant, request: Exclude<PersonalHostRequest, {
         action: 'discover';
-    }>, deps: Dependencies): Promise<PersonalHostReply>;
+    }>, deps: PersonalHostDeps): Promise<PersonalHostReply>;
 }
-export {};

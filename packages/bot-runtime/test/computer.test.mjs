@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -336,6 +337,7 @@ function createComputerHarness(modelHandler, {
     adminStatus = "enabled",
     adminRegStatus = "enabled",
     adminEpochOverride,
+    extraAdminDevices = [],
     revokedLoginSessions = [],
   } = {}) => {
     const effAdminEpoch = adminEpochOverride ?? { ...adminEpoch };
@@ -421,6 +423,11 @@ function createComputerHarness(modelHandler, {
               registrationApproval: "approved",
               authEpoch: effAdminEpoch,
             },
+            ...extraAdminDevices.map(device => ({
+              nodeId, botId: adminBotId, accountId: ADMIN_ACCOUNT_ID,
+              devicePublicKey: otherDeviceKey.publicKeyB64Url, deviceKeyFingerprint: otherDeviceKey.fingerprint,
+              accountStatus: "active", registrationStatus: "enabled", registrationApproval: "approved", ...device,
+            })),
             {
               nodeId,
               botId: otherBotId,
@@ -528,13 +535,15 @@ function createComputerHarness(modelHandler, {
     runtime,
     adminBotId,
     otherBotId,
+    adminRegId,
+    adminDevId,
     adminEpoch,
     signAndApplyPolicy,
     createAppClient,
     advanceTime: ms => { currentNow += ms; },
     cleanup: async () => {
       await runtime.stop();
-      rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+      await rm(dir, { recursive: true, force: true, maxRetries: 5 });
     },
   };
 }
@@ -1473,6 +1482,104 @@ describe("M2 Mac mini computer control (config, bridge, isolation, vision loop, 
     assert.equal(terminal2.status, "cancelled");
   });
 
+  test("stream inventory retires unused tickets and disconnected viewers, preserving long streams and scoped revocation", async t => {
+    const harness = createComputerHarness(controller => emitTextTurn(controller, "ok"));
+    const bridge = harness.runtime.computerBridge;
+    await harness.runtime.start();
+    let now = Date.now();
+    const controlState = new ControlStateMachine({ now: () => now });
+    const daemon = new ReverseBridgeClient({
+      url: bridge.url, authToken: STRONG_SECRET, controlState, heartbeatIntervalMs: 20,
+      helper: { isConnected: false }, execEnabled: false, displayWidth: 1280, displayHeight: 800,
+      streamServer: { tailnetUrl: "wss://100.64.0.1:18790/computer/v1/stream" },
+      tls: { spkiFingerprint: b64urlEncode(randomBytes(32)) }, browser: { async close() {}, invalidateApprovals() {} },
+    });
+    t.after(async () => { await daemon.stop(); controlState.dispose(); await harness.cleanup(); });
+    const until = async check => {
+      for (let i = 0; i < 100 && !check(); i++) await delay(10);
+      assert.ok(check());
+    };
+    daemon.start();
+    await until(() => bridge.isDaemonOnline);
+    const first = {
+      accountId: ADMIN_ACCOUNT_ID, botId: harness.adminBotId, registrationId: harness.adminRegId,
+      deviceId: harness.adminDevId, loginSessionId: "login1", authEpoch: harness.adminEpoch,
+    };
+    const second = { registrationId: `reg_${b64urlEncode(randomBytes(16))}`, deviceId: "d_cccccccccccccccccccccccccccccccc",
+      authEpoch: { ...first.authEpoch, registration: 7 } };
+    harness.signAndApplyPolicy({ extraAdminDevices: [second] });
+    const long = await bridge.openStream({ ...first, ...second, loginSessionId: "login2" });
+    controlState.consumeStreamTicket(long.sessionId, long.ticket);
+    const unused = await bridge.openStream(first);
+    now = unused.expiresAt + 1;
+    await until(() => bridge.getTrackedSessions().length === 1);
+    assert.equal(bridge.getTrackedSessions()[0].sessionId, long.sessionId);
+    assert.equal(bridge.hasComputerActivity, true);
+
+    const old = await bridge.openStream(first);
+    controlState.consumeStreamTicket(old.sessionId, old.ticket);
+    const diff = harness.signAndApplyPolicy({ extraAdminDevices: [second], adminEpochOverride: { ...first.authEpoch, registration: 2 } });
+    assert.equal(diff.revokedRegistrations.length, 1);
+    assert.equal(diff.revokedRegistrations[0].deviceId, first.deviceId);
+    assert.deepEqual(diff.revokedRegistrations[0].previousAuthEpoch, first.authEpoch);
+    await harness.runtime.server.enforcePolicyNow();
+    await until(() => controlState.getActiveSessions().length === 1);
+    assert.deepEqual(controlState.getStreamSessionIds(), [long.sessionId]);
+    assert.deepEqual(bridge.getTrackedSessions().map(s => s.sessionId), [long.sessionId]);
+
+    // The viewer disappears while the bridge is down. Only the next hello can establish idleness.
+    await daemon.stop();
+    await until(() => !bridge.isDaemonOnline);
+    controlState.unregisterStreamSession(long.sessionId);
+    assert.equal(bridge.hasComputerActivity, true);
+    daemon.start();
+    await until(() => bridge.isDaemonOnline && !bridge.hasComputerActivity);
+  });
+
+  test("legacy daemon and malformed or concurrent inventories do not prematurely clear stream activity", async t => {
+    let now = Date.now();
+    const bridge = new ComputerBridgeServer({ now: () => now, config: { ownerAccountId: ADMIN_ACCOUNT_ID,
+      internalListenHost: "127.0.0.1", internalListenPort: 0, authToken: STRONG_SECRET } });
+    await bridge.listen();
+    const daemon = await connectMockDaemon(bridge.url, STRONG_SECRET, async () => {
+      daemon.ws.send(JSON.stringify({ t: "stream_sessions", sessionIds: [] }));
+      return { sessionId: `cs_${randomBytes(16).toString("hex")}`, ticket: b64urlEncode(randomBytes(32)), expiresAt: now + 30_000,
+        tailnetUrl: "wss://100.64.0.1:18790/computer/v1/stream", spkiFingerprint: b64urlEncode(randomBytes(32)),
+        display: { width: 1280, height: 800 }, controlMode: "idle" };
+    });
+    t.after(async () => { await daemon.close(); await bridge.close(); });
+    const subject = { accountId: ADMIN_ACCOUNT_ID, botId: "one", deviceId: "phone", registrationId: "reg",
+      loginSessionId: "login", authEpoch: { account: 1, node: 1, registration: 1, botGrant: 1 } };
+    const old = await bridge.openStream(subject);
+    const other = await bridge.openStream({ ...subject, botId: "two" });
+    now = other.expiresAt + 1;
+    daemon.ws.send(JSON.stringify({ t: "stream_sessions", sessionIds: [null] }));
+    await delay(30);
+    assert.equal(bridge.getTrackedSessions().length, 2);
+    bridge.revokeSubject(subject, "epoch_mismatch");
+    await delay(30);
+    assert.deepEqual(daemon.receivedFrames.filter(f => f.t === "revoke").map(f => f.sessionId), [old.sessionId]);
+    assert.deepEqual(bridge.getTrackedSessions().map(s => s.sessionId), [other.sessionId]);
+    await daemon.close();
+    assert.equal((await bridge.closeStream(other.sessionId, ADMIN_ACCOUNT_ID)).closed, false);
+    assert.equal(bridge.hasComputerActivity, true);
+    bridge.revokeAllForAccount(ADMIN_ACCOUNT_ID);
+    assert.equal(bridge.getTrackedSessions().length, 0);
+    assert.equal(bridge.hasComputerActivity, true, "missing revoke ACK is not evidence of idleness");
+    const fresh = await connectMockDaemon(bridge.url, STRONG_SECRET, async () => ({ ok: false }));
+    t.after(() => fresh.close());
+    assert.equal(bridge.hasComputerActivity, true, "legacy hello does not attest that streams ended");
+    await assert.rejects(bridge.closeStream(other.sessionId, ADMIN_ACCOUNT_ID), /did not confirm/);
+    assert.equal(bridge.hasComputerActivity, true);
+    fresh.ws.send(JSON.stringify({ t: "stream_sessions", sessionIds: [other.sessionId] }));
+    await delay(30);
+    assert.equal(bridge.hasComputerActivity, true);
+    assert.ok(fresh.receivedFrames.some(f => f.t === "revoke" && f.sessionId === other.sessionId));
+    fresh.ws.send(JSON.stringify({ t: "stream_sessions", sessionIds: [] }));
+    await delay(30);
+    assert.equal(bridge.hasComputerActivity, false);
+  });
+
   test("M1<->M2 real end-to-end integration: ReverseBridgeClient + StreamServer + bot-runtime (/bot/v1 RPCs, 43-char SPKI pin, live stream, and revocation disconnect)", async t => {
     const harness = createComputerHarness(controller => {
       emitTextTurn(controller, "ok");
@@ -1702,7 +1809,7 @@ describe("M2 Mac mini computer control (config, bridge, isolation, vision loop, 
     assert.equal(estopRes.ok, true);
     assert.equal(estopRes.value.controlMode, "estop");
 
-    // 6. Revocation linkage part A: authEpoch bump pushes { t: "auth_epoch" } to M1 -> live viewer WS disconnects with 4008!
+    // 6. An authEpoch bump revokes the stale subject -> live viewer WS disconnects with 4008!
     harness.signAndApplyPolicy({
       adminEpochOverride: { ...harness.adminEpoch, registration: harness.adminEpoch.registration + 1 },
     });
@@ -1765,7 +1872,6 @@ describe("M2 Mac mini computer control (config, bridge, isolation, vision loop, 
     const woke = new Promise(r => { onWake = r; });
 
     const dir = mkdtempSync(join(tmpdir(), "cetus-m2-sched-"));
-    t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
     const baseNow = Date.now();
     const gatewayKey = generateBotEd25519KeyPair();
     const nodeKey = generateBotEd25519KeyPair();
@@ -1809,7 +1915,10 @@ describe("M2 Mac mini computer control (config, bridge, isolation, vision loop, 
       }),
       schedulerTickIntervalMs: 100,
     });
-    t.after(() => runtime.stop());
+    t.after(async () => {
+      await runtime.stop();
+      await rm(dir, { recursive: true, force: true, maxRetries: 5 });
+    });
 
     const trust = botTrustState(platformId, gatewayKey.publicKeyB64Url, baseNow);
     runtime.ledger.advanceTrustedClock(baseNow, baseNow);

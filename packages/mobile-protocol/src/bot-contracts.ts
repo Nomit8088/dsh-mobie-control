@@ -2,7 +2,7 @@
 import { type BotCliConnectorsContext } from "./bot-cli-connectors.ts";
 import type { BotComputerContext } from "./bot-computer.ts";
 import type { BotReviewStage } from "./bot-auto-review.ts";
-import { isBotReviewerKey, isModelId, isSha256Hex } from "./bot-fields.ts";
+import { isBotReviewerKey, isModelId, isSha256Hex, literal, positiveInt } from "./bot-fields.ts";
 import { BOT_DSH_MAX_HOSTS, checkBotDshHostSummary, type BotDshDispatchReceipt, type BotDshHostSummary } from "./bot-dsh.ts";
 import { type BotMailConnectionContext } from "./bot-mail.ts";
 import { type BotMcpConnectionsContext } from "./bot-mcp.ts";
@@ -1152,10 +1152,9 @@ export const isPlainRecord = (value: unknown): value is Record<string, unknown> 
   return proto === Object.prototype || proto === null;
 };
 
-export const literal = <T extends string | number | boolean>(expected: T): Check => v => v === expected;
+export { literal, positiveInt };
 export const oneOf = (values: readonly string[]): Check => v => typeof v === "string" && values.includes(v);
 export const nullable = (check: Check): Check => v => v === null || check(v);
-export const positiveInt: Check = v => platformInteger(v) && (v as number) > 0;
 export const shortText: Check = v =>
   typeof v === "string" && v.length > 0 && v.length <= 512 && !/[\p{Cc}\p{Cs}]/u.test(v);
 const prefixedId = (prefix: string): Check => v =>

@@ -1,4 +1,4 @@
-import { platformExact, platformInteger } from "./platform.ts";
+import { actionOf, connectionState, exact, literal, revision } from "./bot-fields.ts";
 
 export const BOT_CAP_MAIL_CONNECTION = "bot/v1/mail-connection" as const;
 
@@ -53,8 +53,7 @@ export function isBotMailAuthCode(value: unknown): value is string {
 }
 
 export function isBotMailConnectionContext(value: unknown): value is BotMailConnectionContext {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  return platformExact(value, {
+  return exact<BotMailConnectionContext>(value, {
     providers: (items): items is readonly BotMailProvider[] =>
       Array.isArray(items)
       && items.length > 0
@@ -64,31 +63,17 @@ export function isBotMailConnectionContext(value: unknown): value is BotMailConn
   });
 }
 
-const revision = (value: unknown): value is number =>
-  typeof value === "number" && platformInteger(value) && value > 0;
-const literal = <T extends string>(expected: T) => (value: unknown): value is T => value === expected;
-const stateOk = (value: unknown): value is BotMailConnection["state"] =>
-  value === "connected" || value === "reauthorize";
-
-function exact<T>(value: unknown, fields: { [K in keyof T]-?: (value: unknown) => value is T[K] }): value is T {
-  return platformExact(value, fields);
-}
-
 function isConnection(value: unknown): value is BotMailConnection {
   return exact<BotMailConnection>(value, {
     provider: isBotMailProvider,
     email: isBotMailAddress,
     revision,
-    state: stateOk,
+    state: connectionState,
   });
 }
 
 function isNullableConnection(value: unknown): value is BotMailConnection | null {
   return value === null || isConnection(value);
-}
-
-function actionOf(value: unknown): unknown {
-  return typeof value === "object" && value !== null && "action" in value ? value.action : undefined;
 }
 
 export function parseBotMailConnectionRequest(value: unknown): BotMailConnectionRequest | null {

@@ -6,7 +6,7 @@ import test from "node:test";
 import { WebSocket } from "ws";
 import {
   BOT_DSH_PATH, BOT_DSH_LEASE_MAX_MS, BOT_DSH_CONFIG, BOT_DSH_CONFIG_HEADER, BOT_DSH_CONFIG_ROUTE_HEADER, CLOSE_CODES, botDshProofSigningBytes, parseBotDshChallenge,
-  platformCanonicalJson, platformSigningBytes, botTaskSigningBytes, botTaskProofSigningBytes,
+  BOT_DSH_KNOWLEDGE_METHOD, platformCanonicalJson, platformSigningBytes, botTaskSigningBytes, botTaskProofSigningBytes,
 } from "@dsh-mobile/protocol";
 import { botDshEndpointFor } from "../src/bot-dsh-transport.ts";
 import { Bridge } from "../src/bridge.ts";
@@ -210,6 +210,69 @@ test('paired mandatory connections keep Bot reads and refuse legacy writes, bare
   await assert.rejects(rpc('dispatch/catalog'), { code: 'capability/unavailable' });
   assert.equal((await rpc('workspace/list', {}, { authorize() {} })).ok, true);
   assert.equal(calls.length, 0);
+});
+
+test('paired and legacy personal dispatch use the same live approval policy and scope', async t => {
+  const { bridge } = bridgeFixture({ now: 1 }, t);
+  const owner = { accountId: 'account', nodeId: 'node', hostId: 'host', grantEpoch: 5, botId: 'bot' };
+  const identity = JSON.stringify(['account', 'node', 'host', 5]);
+  bridge.config.personalBot = owner;
+  let granted = true, approval = 'ask';
+  bridge.personalAuthorized = (key, botId) => granted && key === identity && botId === owner.botId;
+  const services = {
+    permissionPresets: { current: () => 'workspace-write', resolve: sandbox => ({ sandbox, approval }) },
+    approval: { request() { assert.fail('dispatch must not answer an approval'); } },
+  };
+  bridge.ctx.get = name => services[name];
+  const scope = { ...owner, authorize() {}, configScope: 'paired', configLease: { payload: { route: 'personal', botId: owner.botId } } };
+  const dispatch = (method, args = {}) => bridge.handleBotDshRequest(scope, { id: 'r', method, args });
+  const checks = [];
+  bridge.personalHost = { async control(key, _grant, request, deps) {
+    assert.equal(key, identity);
+    assert.equal(request.action, 'observe');
+    checks.push(deps);
+    return { observation: { state: 'idle', cursor: 'current' } };
+  } };
+  bridge.dispatchConfig = { async send(s, _args, deps) {
+    checks.push(deps);
+    return deps.readPersonalCursor(s, 's1');
+  } };
+  assert.equal((await dispatch('dispatch/send')).value, 'current');
+  await dispatch('personal/control', { action: 'observe', sessionId: 's1', botId: owner.botId });
+  assert.equal(checks.length, 3);
+  for (const dep of checks) {
+    dep.authorize();
+    assert.equal(dep.approval({}), true);
+  }
+  approval = 'never';
+  for (const dep of checks) assert.equal(dep.approval({}), false);
+  approval = 'ask';
+  delete services.approval;
+  granted = false;
+  for (const dep of checks) {
+    assert.equal(dep.approval({}), false);
+    assert.throws(() => dep.authorize(), { code: 'permission/denied' });
+  }
+  await assert.rejects(dispatch('dispatch/send'), { code: 'permission/denied' });
+  assert.equal(checks.length, 3);
+});
+
+test('watch and knowledge routes check the paired owner before reaching their service', async t => {
+  const { bridge } = bridgeFixture({ now: 1 }, t);
+  bridge.config.personalBot = { botId: 'owner' };
+  bridge.personalAuthorized = (_key, bot) => bot === 'owner';
+  bridge.dispatchWatch = { unregister: () => 'unwatched' };
+  bridge.knowledgeHost = { handle: () => 'verified' };
+  const payload = { route: 'personal', botId: 'owner', allowedMethods: ['dispatch/inspect'] };
+  for (const [method, expected] of [['dispatch/unwatch', 'unwatched'], [BOT_DSH_KNOWLEDGE_METHOD, 'verified']]) {
+    const invoke = patch => bridge.handleBotDshRequest({ authorize() {}, configScope: 'paired',
+      knowledgeScope: method === BOT_DSH_KNOWLEDGE_METHOD ? 'verified' : undefined,
+      configLease: { payload: { ...payload, ...patch } } }, { id: 'r', method, args: {} });
+    await assert.rejects(invoke({ route: 'ordinary' }), { code: 'permission/denied' });
+    await assert.rejects(invoke({ botId: 'other' }), { code: 'permission/denied' });
+    if (method === 'dispatch/unwatch') await assert.rejects(invoke({ allowedMethods: [] }), { code: 'permission/denied' });
+    assert.equal((await invoke({})).value, expected);
+  }
 });
 
 test("TLS Bot route has separate slots, a hard dispatcher whitelist, and fenced async host completion", { timeout: 10_000 }, async t => {

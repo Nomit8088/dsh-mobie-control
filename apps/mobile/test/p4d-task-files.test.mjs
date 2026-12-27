@@ -253,13 +253,15 @@ test("connected phone-copy reads re-check the node: gone, conflict or not-ready 
   for (const code of ["file/not-found", "file/conflict", "file/not-ready"]) {
     const state = newState(64);
     const { h, ops } = await openWithFiles(t, state);
-    assert.equal((await h.store.readTaskFile("fs_1")).ok, true);
+    const previous = await h.store.readTaskFile("fs_1");
+    assert.equal(previous.value.isCurrent(), true);
     assert.equal(ops.files.size, 1);
     state.readError = code;
     const res = await h.store.readTaskFile("fs_1");
     assert.equal(res.ok, false, code);
     assert.equal(res.code, code);
     assert.equal(res.message, humanizeTaskFileError(code));
+    assert.equal(previous.value.isCurrent(), false, "a rejected copy cannot still be exported from its preview");
     await waitFor(() => ops.files.size === 0);
     assert.equal(h.store.getSnapshot().active.tasks.files.localCopies.fs_1, undefined);
   }
@@ -417,6 +419,7 @@ test("phone offline: cached snapshot metadata stays visible and only a cached ph
   const local = await h.store.readTaskFile("fs_1");
   assert.equal(local.ok, true);
   assert.equal(local.value.fromLocalCopy, true);
+  assert.equal(local.value.isCurrent(), true);
   const missing = await h.store.readTaskFile("fs_2");
   assert.equal(missing.ok, false);
   assert.match(missing.message, /本机没有该文件的缓存副本/);
@@ -426,6 +429,8 @@ test("phone offline: cached snapshot metadata stays visible and only a cached ph
 
   await h.store.checkTaskFileLocalCopies("task_1");
   assert.deepEqual(h.store.getSnapshot().active.tasks.files.localCopies, { fs_1: true });
+  h.store.closeTaskDetail();
+  assert.equal(local.value.isCurrent(), false);
 });
 
 test("source computer offline: ready snapshots still read from the node; exports refused with 目标电脑离线", async t => {
@@ -442,6 +447,28 @@ test("source computer offline: ready snapshots still read from the node; exports
 // ---------------------------------------------------------------------------
 // Wipes and cache key
 // ---------------------------------------------------------------------------
+
+test("task preview and picker callbacks expire with the task, digest or permission", async t => {
+  const state = newState(64);
+  const { h } = await openWithFiles(t, state);
+  const first = await h.store.readTaskFile("fs_1");
+  assert.equal(first.value.isCurrent(), true);
+  h.store.closeTaskDetail();
+  await h.store.openTaskDetail("task_1");
+  assert.equal(first.value.isCurrent(), false, "reopening the same task must not revive a picker");
+  const cached = await h.store.readTaskFile("fs_1");
+  assert.equal(cached.value.isCurrent(), true);
+  state.files.get("fs_1").view.digest = sha256Hex(contentOf(65));
+  await h.store.listTaskFiles("task_1");
+  assert.equal(cached.value.isCurrent(), false);
+  state.files.get("fs_1").view.digest = sha256Hex(contentOf(64));
+  await h.store.listTaskFiles("task_1");
+  const next = await h.store.readTaskFile("fs_1");
+  assert.equal(next.value.isCurrent(), true);
+  state.denyGet = true;
+  await h.store.refreshTaskDetail();
+  assert.equal(next.value.isCurrent(), false);
+});
 
 test("permission denial, bot revocation, toggle-off and logout wipe cached snapshot bytes", async t => {
   // Permission denied on a file read.
@@ -861,7 +888,7 @@ test("BotChatScreen wires file actions, delete confirmation and the save warning
   const modal = readFileSync(new URL("../src/ui/codex/BotTaskCenterModal.tsx", import.meta.url), "utf8");
   assert.match(chat, /taskFilesSupported=\{taskFilesSupported\}/);
   assert.match(chat, /changeTaskFile\(snapshotId, "delete", \{ confirmed: true \}\)/);
-  assert.match(chat, /保存到手机后为独立副本，无法远程收回/);
+  assert.match(chat, /Alert\.alert\("保存到手机？", `\$\{TASK_FILE_SAVE_WARNING\}/);
   assert.match(chat, /botStore\?\.snapshotTaskFile\(taskId, exportId\)/);
   for (const src of [chat, modal]) {
     assert.doesNotMatch(src, /已存入节点队列/);

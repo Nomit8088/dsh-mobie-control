@@ -60,7 +60,7 @@ Google 浏览器 → Bot 域名 HTTPS 回调 → Bot Runtime → Google OAuth / 
 
 ## 会话与手机端
 
-当前未发布的 [Bridge](../../packages/dsh-mobile-bridge/package.json) 只支持 DSH `0.4.0-rc.1`。[插件入口](../../packages/dsh-mobile-bridge/src/index.ts)按启动器的安装锚点核对宿主。[平台 provider](../../packages/dsh-mobile-bridge/src/platform-provider.ts)另核对同一安装中的 Cordis `4.3.0`、JSONL `0.4.0-rc.1` 和实际会话目录。能打开 Web 页面、平台授权有效和某项业务能力可用须分别确认。见[平台准入](platform.md#生产准入与验收)。
+[Bridge 2.1.0](../releases.md#bridge-原生市场发行) 只支持 DSH `0.4.0-rc.1`。[插件入口](../../packages/dsh-mobile-bridge/src/index.ts)按启动器的安装锚点核对宿主。[平台 provider](../../packages/dsh-mobile-bridge/src/platform-provider.ts)另核对同一安装中的 Cordis `4.3.0`、JSONL `0.4.0-rc.1` 和实际会话目录。能打开 Web 页面、平台授权有效和某项业务能力可用须分别确认。见[平台准入](platform.md#生产准入与验收)。
 
 - [会话适配器](../../packages/dsh-mobile-bridge/src/sessions.ts)通过 `ctx.sessionController` 发送和取消。`events` 按会话地址和固定截点分页，`follow` 先返回快照，再跟进持久事件与临时 assistant 流。App 的[聊天 reducer](../../apps/mobile/src/chat/reducer.ts)在断线后以新订阅恢复。协商 `session/subscribe-resume/v1` 后，只有新快照前缀与手机保留记录的摘要一致时才省去对应记录。
 - [工作区](../../packages/dsh-mobile-bridge/src/workspaces.ts)按 `workspaceId` 和宿主注册表组织会话。展示路径来自默认环境，发送、工作区审阅和交付物读取另核对[实际执行环境](security.md#工作台会话协作授权)。手机搜索在 Bridge 内消费宿主结果流，只下发当前主体可见的会话摘要。

@@ -20,7 +20,6 @@ internal class DeviceControlGuard(private val now: () -> Long = System::currentT
   private val retired = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
   private val previousContexts = java.util.concurrent.ConcurrentHashMap<String, Map<String, Any?>>()
   private val invalidated = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-  private val sourceFloors = java.util.concurrent.ConcurrentHashMap<String, Long>()
   @Volatile private var paused = false
   @Volatile private var leaseTask: String? = null
 
@@ -73,7 +72,7 @@ internal class DeviceControlGuard(private val now: () -> Long = System::currentT
     return actual
   }
 
-  /** The check and actual dispatch share this monitor with stop/revoke. */
+  /** Serialize dispatch with context installation. Revocation must not wait on a blocked effect. */
   @Synchronized fun <T> dispatch(context: Map<String, Any?>, ui: Boolean = false, action: () -> T): T {
     check(context, ui)
     return action()
@@ -81,9 +80,11 @@ internal class DeviceControlGuard(private val now: () -> Long = System::currentT
 
   fun invalidateTask(taskId: String) { invalidated.add(taskId); contexts.remove(taskId); if (leaseTask == taskId) leaseTask = null }
   fun revokeTask(taskId: String) { retired.add(taskId); contexts.remove(taskId); invalidated.remove(taskId); if (leaseTask == taskId) leaseTask = null }
-  fun revokeSource(sourceId: String) { previousContexts.values.filter { it["sourceId"] == sourceId }.map { it.controlString("taskId") }.forEach(::revokeTask) }
+  // Include invalidated tasks. They have no live context but could otherwise resume with a newer fence.
+  fun revokeSource(sourceId: String): List<String> = previousContexts.entries
+    .filter { it.value["sourceId"] == sourceId }.map { it.key }.also { it.forEach(::revokeTask) }
   fun revokeConnection(connectionId: String) { previousContexts.values.filter { it["connectionId"] == connectionId }.map { it.controlString("taskId") }.forEach(::revokeTask) }
   fun revokeRemote() { previousContexts.values.filter { it["sourceKind"] == "host" }.map { it.controlString("taskId") }.forEach(::revokeTask) }
   fun pause(value: Boolean) { paused = value; if (value) leaseTask = null }
-  fun clear() { previousContexts.keys.toList().forEach(::revokeTask) }
+  fun clear(): List<String> = previousContexts.keys.toList().also { it.forEach(::revokeTask) }
 }

@@ -237,7 +237,9 @@ async function connectStore(t, f, { rpc, onPendingReminderClosed } = {}) {
     ensureBusinessTime: async () => ({ ok: true, value: "reused" }),
     recordConnectionDiagnostic: () => {},
     getBusinessBinding: async () => ({ ok: true, value: f.verifiedBinding }),
-    activate: async () => ({ ok: true, value: { signedLease: f.leaseEnvelope, lease: f.leasePayload } }),
+    prepareBusinessConnect: async () => ({ ok: true, value: {
+      binding: f.verifiedBinding, activation: { signedLease: f.leaseEnvelope, lease: f.leasePayload }, presence: null,
+    } }),
     acceptScope: async (next) => {
       scope = next;
       return { ok: true, value: undefined };

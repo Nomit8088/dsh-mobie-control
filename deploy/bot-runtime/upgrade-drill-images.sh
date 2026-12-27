@@ -16,7 +16,7 @@ for package in bot-runtime mobile-protocol; do
   mkdir "$work/packages/$package"
   cp -r "packages/$package/lib" "packages/$package/package.json" "$work/packages/$package/"
 done
-cp deploy/bot-runtime/{entrypoint,restore-point,backup-sqlite}.mjs "$work/deploy/bot-runtime/"
+cp deploy/bot-runtime/{entrypoint,restore-point,backup-sqlite,connector-keys}.mjs "$work/deploy/bot-runtime/"
 # Only the throwaway build context gets fixture versions. Keep production metadata unchanged.
 printf 'FROM %s\nCOPY packages /opt/cetus-bot/packages\nCOPY deploy /opt/cetus-bot/deploy\n' "$base" > "$work/Dockerfile"
 for version in 1.0.0 1.1.0 1.2.0; do

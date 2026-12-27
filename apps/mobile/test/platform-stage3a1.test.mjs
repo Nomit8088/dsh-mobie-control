@@ -27,7 +27,7 @@ function signEnv(unsigned, privateKey) {
   return { ...unsigned, signature: sign(null, platformSigningBytes(unsigned), privateKey).toString("base64url") };
 }
 
-async function createAccountFixture(t, { supportConnect = true, connectStatus = 400, connectError = "request/invalid" } = {}) {
+async function createAccountFixture(t, { supportConnect = true, connectStatus = 400, connectError = "request/invalid", denyLease = false } = {}) {
   const origin = "https://gateway.example.com";
   const platformId = "plat_stage3a1";
   const now = 1_760_000_000_000;
@@ -195,6 +195,7 @@ async function createAccountFixture(t, { supportConnect = true, connectStatus = 
         return respond(200, { binding });
       }
       if (req.path === "/api/v1/business-leases") {
+        if (denyLease) return respond(403, { error: "permission/denied", reason: "missing-phone-grant" });
         return respond(200, makeLease());
       }
       return respond(404, { error: "resource/not-found" });
@@ -266,6 +267,22 @@ test("prepareBusinessConnect uses single batched endpoint when supported and fal
     legacy.requests.some((r) => r.body?.path === PLATFORM_BUSINESS_CONNECT_PATH),
     false,
   );
+});
+
+test("business preparation never downgrades on denial and preserves a legacy lease denial", async t => {
+  const modern = await createAccountFixture(t, { supportConnect: false, connectStatus: 403, connectError: "permission/denied" });
+  const denied = await modern.client.prepareBusinessConnect({ hostId: modern.hostId, registrationId: modern.registrationId });
+  assert.equal(denied.ok, false);
+  assert.equal(denied.status, 403);
+  assert.deepEqual(modern.requests.map(r => r.path), ["/api/v1/auth/challenges"]);
+
+  const legacy = await createAccountFixture(t, { supportConnect: false, denyLease: true });
+  const failure = await legacy.client.prepareBusinessConnect({ hostId: legacy.hostId, registrationId: legacy.registrationId });
+  assert.equal(failure.ok, false);
+  assert.equal(failure.stage, "activate");
+  assert.equal(failure.status, 403);
+  assert.equal(failure.detail, "missing-phone-grant");
+  assert.equal(legacy.requests.filter(r => r.path === "/api/v1/business-leases").length, 1);
 });
 
 test("Global Inbox aggregates rich pending cards & running sessions across hosts and openHostSession switches and focuses pending", async (t) => {

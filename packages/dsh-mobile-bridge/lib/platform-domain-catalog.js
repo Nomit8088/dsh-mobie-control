@@ -118,6 +118,21 @@ async function physical(root) {
     }
     return { artifacts, counts, issues, domain, fingerprint: hash.digest("hex") };
 }
+// Provider/OS exceptions may contain full paths, historical headers or event excerpts.
+function scanError(error) {
+    if (error instanceof Error && /^domain-catalog\/(noncanonical-directory|redirected-directory|entry-budget|invalid-provider-list)$/.test(error.message))
+        return error;
+    return failure("source-unavailable");
+}
+/** Offline preflight only. Provider membership and concurrent changes require scanDomainCatalog. */
+export async function scanDomainDiskIssues(root) {
+    try {
+        return [...(await physical(await directory(root))).issues].sort();
+    }
+    catch (error) {
+        throw scanError(error);
+    }
+}
 /** Host-local metadata check. No history handles, session headers, paths or IDs in the result. */
 export async function scanDomainCatalog(root, list) {
     try {
@@ -157,10 +172,7 @@ export async function scanDomainCatalog(root, list) {
             issues: [...issues].sort(), contentStatus: "unverified", modeEligible: false };
     }
     catch (error) {
-        // Provider/OS exceptions may contain full paths, historical headers or event excerpts.
-        if (error instanceof Error && /^domain-catalog\/(noncanonical-directory|redirected-directory|entry-budget|invalid-provider-list)$/.test(error.message))
-            throw error;
-        throw failure("source-unavailable");
+        throw scanError(error);
     }
 }
 /** Monotonic local observation number, never an admission token. A caller retaining an

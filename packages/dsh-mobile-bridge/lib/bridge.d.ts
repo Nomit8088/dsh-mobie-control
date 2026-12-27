@@ -13,6 +13,12 @@ export interface BridgeTaskCommands {
     /** Optional negotiated pre-create refusal. Only used when the connection also negotiated task.bindRefusal/v1. */
     runNegotiatedBind?(command: TaskCommand, payload: unknown, statusOnly: boolean, recheck: () => void, actor: Readonly<Record<string, unknown>>, channel: BindChannel): Promise<TaskReceipt | BindProof | null>;
 }
+type BridgeTestOptions = Pick<PlatformPlaneOptions, "coordinatedTest" | "transport" | "clock" | "now" | "taskWrites"> & {
+    taskBindingVerifier?: (actor: Readonly<Record<string, unknown>>, taskId: string, sessionId: string) => boolean;
+    timelineBindingVerifier?: (binding: DshTimelineBinding) => boolean;
+    /** Synthetic resource adapter, never supplied by the plugin entry. */
+    taskResources?: Omit<SyntheticTaskResourceAssembly, "workspaceRegistry" | "host" | "agents">;
+};
 export declare const TASK_CONTEXT_LIMITS: {
     readonly contexts: 8;
     readonly perAccountNode: 2;
@@ -119,19 +125,13 @@ export declare class Bridge {
     private devPreview;
     private boundBridgePort;
     private boundAdminPort;
-    private readonly platformTest;
+    private readonly platformTest?;
     private readonly taskCommands?;
     private readonly taskContexts;
     private readonly taskInventory?;
-    private readonly taskBindingVerifier?;
-    private readonly timelineBindingVerifier?;
     private cordisTaskHost;
     private taskResourceAdapter;
-    constructor(ctx: BridgeContext, config: BridgeConfig, platformTest?: Pick<PlatformPlaneOptions, "coordinatedTest" | "transport" | "clock" | "now" | "taskWrites"> & {
-        taskBindingVerifier?: (actor: Readonly<Record<string, unknown>>, taskId: string, sessionId: string) => boolean;
-        timelineBindingVerifier?: (binding: DshTimelineBinding) => boolean;
-        taskResources?: Omit<SyntheticTaskResourceAssembly, "workspaceRegistry" | "host" | "agents">;
-    }, inventory?: Bridge["taskInventory"], taskCommands?: BridgeTaskCommands);
+    constructor(ctx: BridgeContext, config: BridgeConfig, platformTest?: BridgeTestOptions, inventory?: Bridge["taskInventory"], taskCommands?: BridgeTaskCommands);
     get hostDescriptor(): HostDescriptor;
     start(): Promise<void>;
     private initializeStore;
@@ -145,12 +145,14 @@ export declare class Bridge {
      * from starting (upgrades then answer 503 until a provider is verified).
      */
     private startPlatformPlane;
-    private get activeTaskCommands();
+    private get taskDiscoveryConfigured();
+    private get taskDiscoveryEnabled();
+    private get taskWritesEnabled();
+    private get taskModeActive();
     /** Bind refusal is advertised only when the configured writer can take a negotiated pre-create decision. */
     private get bindRefusalEnabled();
     private runTaskCommand;
     private get activeTaskInventory();
-    private get taskModeActive();
     private handleTaskRequest;
     /** Number of currently buffered chunked task contexts in memory (diagnostics/tests). */
     get activeTaskContextCount(): number;
@@ -178,7 +180,9 @@ export declare class Bridge {
     private observationHost;
     personalAuthorized(scope: string, botId: string): boolean;
     private timelineBindingAllowed;
-    private dispatchConfigDeps;
+    private get dispatchConfigRoute();
+    private checkDispatchRoute;
+    private dispatchHostDeps;
     private handleBotDshRequest;
     private handleRequest;
     private handleNasRequest;

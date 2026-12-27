@@ -1,7 +1,6 @@
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Alert, Pressable, Text, TextInput, View } from "react-native";
 import {
-  BOT_CAP_MAIL_CONNECTION,
   BotError,
   isBotMailAddress,
   type BotContextV1,
@@ -20,9 +19,8 @@ import {
   ConnectorPage,
   ConnectorStatusBadge,
   type ConnectorBadgeTone,
+  useConnectorTarget,
 } from "./connector-ui.tsx";
-
-const noSubscription = () => () => {};
 
 type ViewState =
   | { state: "loading" }
@@ -55,23 +53,9 @@ export function BotMailConnectionScreen({ store, target, isCurrent, onClose }: {
   isCurrent: () => boolean;
   onClose: () => void;
 }) {
-  const getContext = useCallback(() => {
-    const active = store?.getSnapshot().active;
-    return active?.nodeId === target.nodeId && active.botId === target.botId && active.connectionState === "connected"
-      ? active.context : null;
-  }, [store, target.botId, target.nodeId]);
-  const context = useSyncExternalStore(store?.subscribe ?? noSubscription, getContext);
-  const scope = context ? JSON.stringify([
-    context.registrationId,
-    context.authEpoch.account,
-    context.authEpoch.node,
-    context.authEpoch.registration,
-    context.authEpoch.botGrant,
-  ]) : null;
-  const supported = context?.mailConnection?.providers.includes("qq") === true
-    && context.negotiatedCaps.includes(BOT_CAP_MAIL_CONNECTION);
+  const { context, scope } = useConnectorTarget(store, target);
 
-  if (store && context && scope && supported) {
+  if (store && context && scope && isCurrent() && context.mailConnection?.providers.includes("qq") && store.isCurrentMailConnection(context)) {
     return (
       <ConnectedMailScreen
         key={scope}

@@ -1,6 +1,8 @@
 import { BotError } from "@dsh-mobile/protocol";
 import { z } from "zod";
 import { flattenDshActionBranches, getDshActionBranches } from "../capabilities/dsh-dispatch.ts";
+import { BOT_GOOGLE_READ_ONLY_ACTIONS } from "../capabilities/search.ts";
+import { BOT_MAIL_READ_ONLY_ACTIONS } from "../mail-connections.ts";
 import { issueRequest, type ReplyIssue } from "../reply-action-read.ts";
 import { gitlabReadToolInputSchema } from "../gitlab-api.ts";
 import { advice, connectorDomains, connectorOf, explicitDispatchNegated, historyRequest, instructionOf, negated, ordinaryCardRequest, pendingConsent, progressQuestion, readRequest, requestedRoute, turnIntent, type TurnIntent } from "./turn-intent.ts";
@@ -234,18 +236,41 @@ function dshTools(tools: Tools, intent: TurnIntent, text: string, target: Return
   return out;
 }
 
-function readOnlyConnectorTool(id: string, tool: any) {
-  if (id === "bot_google_workspace" || id === "bot_mail") {
-    const google = id === "bot_google_workspace";
-    const keys = google ? ["service", "id", "query"] : ["provider", "folder", "unreadOnly", "limit", "query", "uid"];
-    const shape = tool.inputSchema?.shape;
-    if (!shape?.action?.options) return tool;
-    const allowed = ["list_folders", "list", "search", "read"];
-    const actions = shape.action.options.filter((action: string) => allowed.includes(action));
-    if (!actions.length) return undefined;
-    const fields = Object.fromEntries(keys.filter(key => shape[key]).map(key => [key, shape[key]]));
-    return guarded(tool, z.strictObject({ ...fields, action: z.enum(actions) }), `${google ? "google" : "mail"}: ${actions.join(", ")}.`);
+function projectServiceTool(id: string, tool: any, text = "", write = false) {
+  const google = id === "bot_google_workspace";
+  const shape = tool.inputSchema?.shape;
+  if (!Array.isArray(shape?.action?.options)) return undefined;
+  const requested = !google ? undefined : /gmail/iu.test(text) ? "gmail" : /日历|日程|calendar/iu.test(text) ? "calendar" : /云盘|drive/iu.test(text) ? "drive" : undefined;
+  if (requested && !shape.service?.safeParse(requested).success) return undefined;
+  const keys = google ? ["service", "id", "query"] : ["provider", "folder", "unreadOnly", "limit", "query", "uid"];
+  const allowed: string[] = [...(google ? BOT_GOOGLE_READ_ONLY_ACTIONS : BOT_MAIL_READ_ONLY_ACTIONS)];
+  if (write) {
+    const remove = /删除|delete/iu.test(text);
+    const update = /更新|update/iu.test(text);
+    if (requested === "calendar") {
+      allowed.push(remove ? "delete_event" : update ? "update_event" : "create_event");
+      if (!remove) keys.push("summary", "start", "end", "description", "location", "attendees");
+    } else if (requested === "drive" && !remove) {
+      allowed.push(update ? "update_file" : "create_file");
+      keys.push("name", "content", "mimeType", "parentId");
+    } else if (!google || requested === "gmail") {
+      if (!google && remove) allowed.push("delete");
+      else if (!google && /标记/u.test(text)) allowed.push(/未读/u.test(text) ? "mark_unread" : "mark_read");
+      else if (/草稿|发送|发一封|send|draft/iu.test(text)) {
+        allowed.push(/草稿|draft/iu.test(text) ? "create_draft" : "send");
+        keys.push("to", "cc", "bcc", "subject", "body", "threadId", "inReplyTo");
+      }
+    }
   }
+  const actions = shape.action.options.filter((action: string) => allowed.includes(action));
+  if (!actions.length) return undefined;
+  const fields = Object.fromEntries(keys.filter(key => shape[key]).map(key => [key, shape[key]]));
+  if (requested) fields.service = z.literal(requested);
+  return guarded(tool, z.strictObject({ ...fields, action: z.enum(actions) }), `${requested ?? (google ? "google" : "mail")}: ${actions.join(", ")}.`);
+}
+
+function readOnlyConnectorTool(id: string, tool: any) {
+  if (id === "bot_google_workspace" || id === "bot_mail") return projectServiceTool(id, tool);
   if (id === "bot_feishu_cli") {
     const flags = z.string().regex(/^(?:--(?:query|as|format|page-size)|[^-\s][^\r\n]*)$/u);
     const args = z.union([
@@ -275,35 +300,8 @@ function connectorTools(tools: Tools, text: string, discovery: boolean, service 
   for (const [id, tool] of Object.entries(tools)) {
     if (id !== `bot_${service}` && !id.startsWith(`bot_${service}_`)) continue;
     if (id === "bot_google_workspace" || id === "bot_mail") {
-      const google = id === "bot_google_workspace";
-      const keys = google ? ["service", "id", "query"] : ["provider", "folder", "unreadOnly", "limit", "query", "uid"];
-      const shape = tool.inputSchema.shape;
-      const requested = !google ? undefined : /gmail/iu.test(text) ? "gmail" : /日历|日程|calendar/iu.test(text) ? "calendar" : /云盘|drive/iu.test(text) ? "drive" : undefined;
-      if (requested && !shape.service.safeParse(requested).success) continue;
-      const allowed = ["list_folders", "list", "search", "read"];
-      if (write) {
-        const remove = /删除|delete/iu.test(text);
-        const update = /更新|update/iu.test(text);
-        if (requested === "calendar") {
-          allowed.push(remove ? "delete_event" : update ? "update_event" : "create_event");
-          if (!remove) keys.push("summary", "start", "end", "description", "location", "attendees");
-        } else if (requested === "drive" && !remove) {
-          allowed.push(update ? "update_file" : "create_file");
-          keys.push("name", "content", "mimeType", "parentId");
-        } else if (!google || requested === "gmail") {
-          if (!google && remove) allowed.push("delete");
-          else if (!google && /标记/u.test(text)) allowed.push(/未读/u.test(text) ? "mark_unread" : "mark_read");
-          else if (/草稿|发送|发一封|send|draft/iu.test(text)) {
-            allowed.push(/草稿|draft/iu.test(text) ? "create_draft" : "send");
-            keys.push("to", "cc", "bcc", "subject", "body", "threadId", "inReplyTo");
-          }
-        }
-      }
-      const actions = shape.action.options.filter((action: string) => allowed.includes(action));
-      if (!actions.length) continue;
-      const fields = Object.fromEntries(keys.filter(key => shape[key]).map(key => [key, shape[key]]));
-      if (requested) fields.service = z.literal(requested);
-      out[id] = guarded(tool, z.strictObject({ ...fields, action: z.enum(actions) }), `${requested ?? service}: ${actions.join(", ")}.`);
+      const projected = projectServiceTool(id, tool, text, write);
+      if (projected) out[id] = projected;
     } else if (write || id.endsWith("_read")) out[id] = tool;
     else {
       const readOnly = readOnlyConnectorTool(id, tool);

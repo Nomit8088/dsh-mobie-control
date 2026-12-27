@@ -1,10 +1,10 @@
-import { isPlatformBase64url, platformExact, platformInteger } from "./platform.ts";
+import { actionOf, attemptId, attemptState, connectionState, exact, literal, revision, type ConnectionAttemptState } from "./bot-fields.ts";
 
 export const BOT_CAP_GOOGLE_CONNECTION = "bot/v1/google-connection" as const;
 export const BOT_GOOGLE_CALLBACK_PATH = "/oauth/google/callback" as const;
 export const BOT_GOOGLE_SERVICES = ["gmail", "calendar", "drive"] as const;
 export type BotGoogleService = (typeof BOT_GOOGLE_SERVICES)[number];
-export type BotGoogleAttemptState = "pending" | "connected" | "failed" | "expired" | "cancelled";
+export type BotGoogleAttemptState = ConnectionAttemptState;
 
 export interface BotGoogleConnection {
   readonly email: string;
@@ -40,24 +40,15 @@ export const isConnectionSearchQuery = (value: unknown): value is string =>
 
 const services = (value: unknown): value is readonly BotGoogleService[] =>
   Array.isArray(value) && value.length <= BOT_GOOGLE_SERVICES.length && value.every(isBotGoogleService) && new Set(value).size === value.length;
-const revision = (value: unknown): value is number => typeof value === "number" && platformInteger(value) && value > 0;
-function exact<T>(value: unknown, fields: { [K in keyof T]-?: (value: unknown) => value is T[K] }): value is T {
-  return platformExact(value, fields);
-}
-const attemptId = (value: unknown): value is string => isPlatformBase64url(value, 16);
-const literal = <T extends string>(expected: T) => (value: unknown): value is T => value === expected;
 const connection = (value: unknown): value is BotGoogleConnection | null => value === null || (
   exact<BotGoogleConnection>(value, {
     email: (email: unknown): email is string => typeof email === "string" && email.length <= 254 && /^[^\s\p{Cc}]+@[^\s\p{Cc}]+$/u.test(email),
     revision,
-    state: (state: unknown): state is BotGoogleConnection["state"] => state === "connected" || state === "reauthorize",
+    state: connectionState,
     services,
     grantedServices: services,
   }) && value.grantedServices.every(service => value.services.includes(service))
 );
-const attemptState = (value: unknown): value is BotGoogleAttemptState =>
-  value === "pending" || value === "connected" || value === "failed" || value === "expired" || value === "cancelled";
-const actionOf = (value: unknown): unknown => typeof value === "object" && value !== null && "action" in value ? value.action : undefined;
 
 export function parseBotGoogleConnectionRequest(value: unknown): BotGoogleConnectionRequest | null {
   const action = actionOf(value);

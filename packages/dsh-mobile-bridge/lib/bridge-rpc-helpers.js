@@ -79,6 +79,19 @@ export function parseArchivedFilter(args) {
     }
     return value;
 }
+/** Parse the RPC envelope only. PendingManager validates answers against the live question batch. */
+export function parsePendingResponse(method, args, mode) {
+    if (method === "approval/respond") {
+        const value = requireString(args, "value");
+        if (value !== "allowed-once" && value !== "rejected") {
+            throw new BridgeError("protocol/args-invalid", mode === "shared" ? undefined : "approval value must be allowed-once or rejected");
+        }
+        return { kind: "approval", payload: { value } };
+    }
+    if (!Array.isArray(args.answers))
+        throw new BridgeError("protocol/args-invalid", mode === "shared" ? undefined : "answers must be an array");
+    return { kind: "question", payload: { answers: args.answers } };
+}
 export function parseQueueAction(args) {
     const raw = asObject(args.action);
     if (raw.kind === "remove")

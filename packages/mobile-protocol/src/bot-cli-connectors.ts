@@ -1,10 +1,10 @@
-import { isPlatformBase64url, platformExact, platformInteger } from "./platform.ts";
+import { actionOf, attemptId, attemptState, bool, connectionState, exact, literal, revision, type ConnectionAttemptState } from "./bot-fields.ts";
 
 export const BOT_CAP_CLI_CONNECTORS = "bot/v1/cli-connectors" as const;
 
 export const BOT_CLI_CONNECTORS = ["github", "feishu", "wecom"] as const;
 export type BotCliConnector = (typeof BOT_CLI_CONNECTORS)[number];
-export type BotCliAttemptState = "pending" | "connected" | "failed" | "expired" | "cancelled";
+export type BotCliAttemptState = ConnectionAttemptState;
 
 export interface BotCliConnectorsContext {
   readonly github?: true;
@@ -91,25 +91,17 @@ export function isBotCliConnectorsContext(value: unknown): value is BotCliConnec
     && keys.every(key => isBotCliConnector(key) && record[key] === true);
 }
 
-const revision = (value: unknown): value is number => typeof value === "number" && platformInteger(value) && value > 0;
-const attemptId = (value: unknown): value is string => isPlatformBase64url(value, 16);
-const literal = <T extends string>(expected: T) => (value: unknown): value is T => value === expected;
-const bool = (value: unknown): value is boolean => typeof value === "boolean";
 const labelOk = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 80
   && value.trim() === value && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(value);
 const tokenOk = (value: unknown): value is string => typeof value === "string" && value.length >= 10 && value.length <= 512
   && /^[\x21-\x7e]+$/u.test(value);
-
-function exact<T>(value: unknown, fields: { [K in keyof T]-?: (value: unknown) => value is T[K] }): value is T {
-  return platformExact(value, fields);
-}
 
 function connection(value: unknown): value is BotCliConnection {
   return exact<BotCliConnection>(value, {
     connector: isBotCliConnector,
     label: labelOk,
     revision,
-    state: (state): state is BotCliConnection["state"] => state === "connected" || state === "reauthorize",
+    state: connectionState,
     enabledForBot: bool,
   });
 }
@@ -133,13 +125,6 @@ function challengeFor(connector: BotCliConnector, value: unknown): value is BotC
   const fields = { kind: literal("url"), url: isFeishuVerificationUrl };
   if (exact(value, fields)) return true;
   return exact(value, { ...fields, qrPngBase64: isCliQrPng });
-}
-
-const attemptState = (value: unknown): value is BotCliAttemptState =>
-  value === "pending" || value === "connected" || value === "failed" || value === "expired" || value === "cancelled";
-
-function actionOf(value: unknown): unknown {
-  return typeof value === "object" && value !== null && "action" in value ? value.action : undefined;
 }
 
 export function parseBotCliConnectionRequest(value: unknown): BotCliConnectionRequest | null {

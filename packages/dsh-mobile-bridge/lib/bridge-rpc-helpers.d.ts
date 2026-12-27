@@ -1,7 +1,7 @@
 /**
  * Argument parsers, validators, method sets, and host-adapter glue extracted from bridge.ts.
  */
-import { BridgeError, type ArchivedFilter, type AttachmentKind, type ImageMediaType, type QueueItemAction, type SendContentPart, type SessionSettingsPatch } from "@dsh-mobile/protocol";
+import { BridgeError, type AnswerValue, type ArchivedFilter, type AttachmentKind, type ImageMediaType, type QuestionAnswerItem, type QueueItemAction, type SendContentPart, type SessionSettingsPatch } from "@dsh-mobile/protocol";
 export interface ValidatedSend {
     sessionId: string;
     requestId: string;
@@ -27,6 +27,18 @@ export declare function optionalString(args: Record<string, unknown>, key: strin
 export declare function optionalNumber(args: Record<string, unknown>, key: string): number | undefined;
 export declare function optionalBoolean(args: Record<string, unknown>, key: string): boolean | undefined;
 export declare function parseArchivedFilter(args: Record<string, unknown>): ArchivedFilter | undefined;
+/** Parse the RPC envelope only. PendingManager validates answers against the live question batch. */
+export declare function parsePendingResponse(method: "approval/respond" | "question/respond", args: Record<string, unknown>, mode: "shared" | "exclusive"): {
+    kind: "approval";
+    payload: {
+        value: AnswerValue;
+    };
+} | {
+    kind: "question";
+    payload: {
+        answers: QuestionAnswerItem[];
+    };
+};
 export declare function parseQueueAction(args: Record<string, unknown>): QueueItemAction;
 export declare function platformBusinessError(code: string): BridgeError;
 export declare function parseSendArgs(args: Record<string, unknown>): ValidatedSend;

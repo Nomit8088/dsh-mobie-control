@@ -10,8 +10,14 @@ import { sha256Hex } from './platform-http.ts';
 import { dispatchEnvironment, personalWorkspace, type PersonalGrant } from './personal-workspace.ts';
 import { directoryIdentity } from './workspace-environment.ts';
 import { exchangePanel } from './personal-panel.ts';
+import type { BotDshRequestScope } from './bot-dsh-transport.ts';
 
-interface Dependencies {
+/** Preserve the tuple used by the owner panel and persisted personal intents. */
+export function personalHostScope(scope: Pick<BotDshRequestScope, 'accountId' | 'nodeId' | 'hostId' | 'grantEpoch'>): string {
+  return JSON.stringify([scope.accountId, scope.nodeId, scope.hostId, scope.grantEpoch]);
+}
+
+export interface PersonalHostDeps {
   sessions: SessionService;
   controller: SessionControllerLike;
   workspaces: WorkspaceService;
@@ -36,7 +42,7 @@ function contains(parent: string, child: string) {
 }
 
 // JobView omits producerReported. A registry-forced failure can leave the producer running.
-function jobOccupancy(id: string, agent: TaskAgentLike | undefined, list: Dependencies['jobs']) {
+function jobOccupancy(id: string, agent: TaskAgentLike | undefined, list: PersonalHostDeps['jobs']) {
   try {
     const jobs = list(id);
     if (!Array.isArray(jobs)) return 'unknown';
@@ -88,7 +94,7 @@ export class PersonalHost {
     known(result.changes === 1);
   }
 
-  async control(scope: string, grant: PersonalGrant, request: Exclude<PersonalHostRequest,{action:'discover'}>, deps: Dependencies): Promise<PersonalHostReply> {
+  async control(scope: string, grant: PersonalGrant, request: Exclude<PersonalHostRequest,{action:'discover'}>, deps: PersonalHostDeps): Promise<PersonalHostReply> {
     const {sessions,workspaces,authorize,controller} = deps;
     authorize();
     const key = (action:string, id:string) => sha256Hex(JSON.stringify([scope,grant.botId,action,id]));

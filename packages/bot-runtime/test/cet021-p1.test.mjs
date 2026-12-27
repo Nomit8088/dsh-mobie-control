@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -22,6 +22,7 @@ import { BotAppConnections } from "../lib/app-connections.js";
 import { createAppConnectorTools } from "../lib/capabilities/app-connections.js";
 import { createDshDispatchTools } from "../lib/capabilities/dsh-dispatch.js";
 import { ActionTools } from "../lib/engine/action-tools.js";
+import { closeEngineFixture } from "./engine-fixture-cleanup.mjs";
 
 const NODE_ID = "bn_0123456789abcdef0123456789abcdef";
 const ACCOUNT_ID = `acc_${Buffer.alloc(16, 9).toString("base64url")}`;
@@ -306,9 +307,7 @@ test("CET-021 P1: stablePrefix puts strictly static prefix before dynamic tail w
 
   // Engine-level cross-turn (>60s) & intra-turn multi-step byte-exact prefix verification
   const dataDir = mkdtempSync(join(tmpdir(), "cet021-prefix-"));
-  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
   const ledger = new BotLedger(join(dataDir, "ledger.sqlite"));
-  t.after(() => ledger.close());
   let nowMs = Date.UTC(2026, 11, 26, 2, 0, 0);
   const seenPrompts = [];
   const seenUsers = [];
@@ -357,7 +356,7 @@ test("CET-021 P1: stablePrefix puts strictly static prefix before dynamic tail w
     },
     skillManager: { getPromptCatalog: () => [{ slug: "alpha", name: "Alpha", description: "a" }] },
   });
-  t.after(() => engine.stop());
+  t.after(() => closeEngineFixture(engine, ledger, dataDir));
   ledger.beginPersonalOperation({
     schemaVersion: 1, platformId: "plat_p1", nodeId: NODE_ID, botId: BOT_ID, ownerAccountId: ACCOUNT_ID,
     operationId: "op_p1", revision: 1, issuedAt: nowMs, expiresAt: nowMs + 60_000,
@@ -591,9 +590,7 @@ test("CET-021 P1: normalizeDetailedUsage parses AI SDK v2/v3, OpenAI, Anthropic,
 
   // Engine emits detailed cache usage via internal onTurnUsage while keeping stream terminal.usage strict
   const dataDir = mkdtempSync(join(tmpdir(), "cet021-usage-"));
-  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
   const ledger = new BotLedger(join(dataDir, "ledger.sqlite"));
-  t.after(() => ledger.close());
   const observed = [];
   const model = {
     specificationVersion: "v2",
@@ -625,7 +622,7 @@ test("CET-021 P1: normalizeDetailedUsage parses AI SDK v2/v3, OpenAI, Anthropic,
     providers: { mock: { providerId: "mock", api: "chat" } }, models: [{ id: "mock/cache-usage" }], memory: { autoExtract: false },
   });
   const engine = new MastraEngine({ config, ledger, modelResolver: () => model, onTurnUsage: ev => observed.push(ev) });
-  t.after(() => engine.stop());
+  t.after(() => closeEngineFixture(engine, ledger, dataDir));
   const now = Date.now();
   ledger.beginPersonalOperation({
     schemaVersion: 1, platformId: "plat_u", nodeId: NODE_ID, botId: BOT_ID, ownerAccountId: ACCOUNT_ID,

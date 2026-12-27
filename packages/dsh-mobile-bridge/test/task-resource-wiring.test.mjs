@@ -134,7 +134,7 @@ test("M1-H Bridge.start keeps the workbench and refuses configured writes withou
     assert.ok(bridge.activeCordisTaskHost);
     assert.equal(bridge.taskResourceAdapter, undefined);
     assert.equal(bridge.platformPlane.createBotDshHandshake(true).taskWrites, false);
-    assert.equal(bridge.activeTaskCommands, undefined);
+    assert.equal(bridge.taskCommands, undefined);
     assert.deepEqual(bridge.activeCordisTaskHost.actions, []);
     assert.ok(bridge.recentLogs.some(line => line.includes("platformTaskWritesEnabled")));
     await assert.rejects(bridge.handleTaskRequest({ authorize() {}, taskWrites: true,

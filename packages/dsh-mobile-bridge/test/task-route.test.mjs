@@ -41,6 +41,31 @@ async function setup(t, enabled = true, injected = true) {
   return {f,args,offer,bridge,calls,adapter};
 }
 
+test('task discovery excludes ordinary dispatch while only a configured test writer advertises writes', async () => {
+  const writer = { runNegotiatedBind() {}, run() {} };
+  const inventory = async () => ({ items: [] });
+  for (const [config, testWrites, discover, commands, discovery, writes] of [
+    [{}, false, undefined, undefined, false, false],
+    [{ platformTaskExportsEnabled: true }, false, undefined, undefined, false, false],
+    [{ platformTaskDiscoveryEnabled: true }, false, undefined, undefined, true, false],
+    [{ platformTaskWritesEnabled: true }, false, undefined, undefined, true, false],
+    [{}, true, undefined, undefined, false, false],
+    [{}, false, inventory, writer, true, false],
+    [{}, true, undefined, writer, false, true],
+    [{}, true, inventory, writer, true, true],
+  ]) {
+    const bridge = new Bridge({ get: () => undefined }, config, { taskWrites: testWrites }, discover, commands);
+    assert.equal(bridge.taskDiscoveryEnabled, discovery);
+    assert.equal(bridge.taskWritesEnabled, writes);
+    assert.equal(bridge.bindRefusalEnabled, writes);
+    assert.equal(bridge.taskModeActive, discovery || writes);
+    if (discovery || writes) {
+      await assert.rejects(bridge.handleBotDshRequest({ authorize: () => assert.fail('ordinary dispatch entered') },
+        { method: 'session/list', args: {} }), { code: 'permission/denied' });
+    }
+  }
+});
+
 test('plane rejects task leases by default and requires one supported capability when enabled', async t => {
   for (const enabled of [false,true]) {
     const {f,offer} = await setup(t,enabled);

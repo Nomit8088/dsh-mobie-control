@@ -403,6 +403,12 @@ test('pending dispatcher binds one host effect and later durable evidence to the
   const { pendingId } = pending.list().items[0];
   const operation = operationId(2);
   const args = { pendingId, sessionId: 'parent', value: 'allowed-once', operationId: operation };
+  for (const method of ['approval/respond', 'question/respond']) {
+    const invalid = await rpc('B', method, { ...args, value: 'always', answers: {} });
+    errorCode(invalid, 'protocol/args-invalid');
+    assert.equal(invalid.error.message, 'invalid arguments');
+  }
+  errorCode(await rpc('B', 'session/operation/get', { operationId: operation }), 'session/not-found');
   errorCode(await rpc('C', 'approval/respond', args), 'session/not-found');
   errorCode(await rpc('B', 'approval/respond', { ...args, sessionId: 'b-private' }), 'session/not-found');
   assert.equal(effects.length, 0);

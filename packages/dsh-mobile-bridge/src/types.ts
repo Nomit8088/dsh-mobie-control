@@ -112,7 +112,7 @@ export interface BridgeConfig {
   platformNasRoots?: Record<string, string>;
   /** Opt in to exposing `/mobile/bot-v2` task discovery (default false; mutually exclusive with ordinary `/mobile/bot-v1` per D2). */
   platformTaskDiscoveryEnabled?: boolean;
-  /** Opt in to enabling Plan 1 managed task execution on `/mobile/bot-v2` via CordisTaskHost (default false; mutually exclusive with ordinary `/mobile/bot-v1` per D2). */
+  /** Legacy opt-in to task mode. Only enables discovery and excludes ordinary Bot dispatch in production. */
   platformTaskWritesEnabled?: boolean;
   /**
    * Opt in to read-only declared-deliverable export (`task/export/list`, `task/export/chunk`) on `/mobile/bot-v2`

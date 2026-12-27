@@ -2,13 +2,11 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { b64urlEncode, isPlatformBase64url } from "../../packages/mobile-protocol/lib/index.js";
-import {
-  createBotRuntimeServer, createDeepSeekSearchBackend, createPublicUrlReader, loadBotRuntimeConfig, startBotModelConfigPolling,
-} from "../../packages/bot-runtime/lib/index.js";
-import { validateKnowledgeConfig } from "../../packages/bot-runtime/lib/knowledge-service.js";
+import { b64urlEncode } from "../../packages/mobile-protocol/lib/index.js";
+import { loadBotRuntimeConfig } from "../../packages/bot-runtime/lib/config.js";
 import { createNotionUpstream } from "../../packages/bot-runtime/lib/notion-api.js";
 import { holdRestoreGuard } from "./restore-point.mjs";
+import { connectorKeyFiles, DEFAULT_CONNECTOR_KEY, readConnectorKey } from "./connector-keys.mjs";
 
 function loadOrCreateNodeKeyPair(keyPath, autoInit) {
   let privateKey;
@@ -54,22 +52,10 @@ function resolvePublicOrigin(config) {
 }
 
 function loadOrCreateConnectorEncryptionKey(dataDir) {
-  const explicitPath = process.env.BOT_CONNECTOR_ENCRYPTION_KEY_FILE || process.env.BOT_GOOGLE_ENCRYPTION_KEY_FILE;
-  if (explicitPath) {
-    const encodedKey = readFileSync(explicitPath, "utf8").trim();
-    if (!isPlatformBase64url(encodedKey, 32)) {
-      throw new Error(`${explicitPath} must hold an unpadded base64url-encoded 32-byte key`);
-    }
-    return Buffer.from(encodedKey, "base64url");
-  }
-  const autoPath = join(dataDir, "connector-master.key");
-  if (existsSync(autoPath)) {
-    const encodedKey = readFileSync(autoPath, "utf8").trim();
-    if (!isPlatformBase64url(encodedKey, 32)) {
-      throw new Error(`Invalid auto-generated connector master key at ${autoPath}`);
-    }
-    return Buffer.from(encodedKey, "base64url");
-  }
+  const [explicit] = connectorKeyFiles(process.env);
+  if (explicit) return readConnectorKey(explicit.path);
+  const autoPath = join(dataDir, DEFAULT_CONNECTOR_KEY);
+  if (existsSync(autoPath)) return readConnectorKey(autoPath);
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const key = randomBytes(32);
   writeFileSync(autoPath, `${b64urlEncode(key)}\n`, { mode: 0o600, flag: "wx" });
@@ -90,15 +76,7 @@ function readGoogleOptions(publicOrigin, connectorKey) {
   if (!clientId || !secretFile || !resolvedOrigin) {
     throw new Error("Set BOT_GOOGLE_CLIENT_ID, BOT_GOOGLE_CLIENT_SECRET_FILE, and BOT_PUBLIC_ORIGIN (or BOT_GOOGLE_PUBLIC_ORIGIN) to enable Google");
   }
-  const key = googleKeyFile
-    ? (() => {
-        const encoded = readFileSync(googleKeyFile, "utf8").trim();
-        if (!isPlatformBase64url(encoded, 32)) {
-          throw new Error("BOT_GOOGLE_ENCRYPTION_KEY_FILE must hold a base64url-encoded 32-byte key");
-        }
-        return Buffer.from(encoded, "base64url");
-      })()
-    : connectorKey;
+  const key = googleKeyFile && process.env.BOT_CONNECTOR_ENCRYPTION_KEY_FILE ? readConnectorKey(googleKeyFile) : connectorKey;
   return {
     clientId,
     clientSecret: readFileSync(secretFile, "utf8").trim(),
@@ -107,9 +85,10 @@ function readGoogleOptions(publicOrigin, connectorKey) {
   };
 }
 
-function readNotionUpstream(config, publicOrigin) {
+async function readNotionUpstream(config, publicOrigin) {
   const secretFile = process.env.BOT_NOTION_CLIENT_SECRET_FILE?.trim();
   if (!secretFile || config.spaces?.enabled !== true) return undefined;
+  const { validateKnowledgeConfig } = await import("../../packages/bot-runtime/lib/knowledge-service.js");
   const knowledge = validateKnowledgeConfig(config.spaces.knowledge);
   if (!knowledge?.enabled || !knowledge.notion) return undefined;
   return createNotionUpstream(knowledge.notion, readFileSync(secretFile, "utf8").trim(), publicOrigin);
@@ -194,6 +173,9 @@ async function main() {
   // lock shared for the life of this process so no restore can start underneath the runtime.
   restoreGuard = holdRestoreGuard(config.dataDir);
 
+  // Load the engine and native database drivers only after the restore guard admits this process.
+  const { createBotRuntimeServer, createDeepSeekSearchBackend, createPublicUrlReader, startBotModelConfigPolling } =
+    await import("../../packages/bot-runtime/lib/index.js");
   const searchKeyFile = process.env.BOT_DEEPSEEK_SEARCH_API_KEY_FILE;
   const searchKey = searchKeyFile ? readFileSync(searchKeyFile, "utf8") : process.env.DEEPSEEK_API_KEY;
   const defaultSearch = {
@@ -212,7 +194,7 @@ async function main() {
   const connectorKey = loadOrCreateConnectorEncryptionKey(config.dataDir);
   const nodeKeyPair = loadOrCreateNodeKeyPair(keyPath, autoInit);
   const googleOptions = readGoogleOptions(publicOrigin, connectorKey);
-  const notionUpstream = readNotionUpstream(config, publicOrigin);
+  const notionUpstream = await readNotionUpstream(config, publicOrigin);
   const cliOptions = readCliOptions();
   const mcpOptions = readMcpOptions(publicOrigin, connectorKey);
   const mailOptions = readMailOptions(connectorKey);

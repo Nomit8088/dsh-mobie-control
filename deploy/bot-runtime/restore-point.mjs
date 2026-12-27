@@ -13,9 +13,10 @@ import {
   chmodSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync,
   realpathSync, renameSync, rmSync, rmdirSync, statSync, symlinkSync, writeFileSync,
 } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { connectorKeyFiles, CONNECTOR_KEY_VARS, DEFAULT_CONNECTOR_KEY, readConnectorKey } from "./connector-keys.mjs";
 
 export const RESTORE_POINT_KIND = "cetus-bot-restore-point";
 export const RESTORE_JOURNAL = ".restore-journal.json";
@@ -25,7 +26,7 @@ const DATABASES = ["ledger.sqlite", "mastra.sqlite", "knowledge.sqlite"];
 const DIRECTORIES = ["task-files", "managed-skills", "knowledge-git"];
 export const REQUIRED_COMPONENTS = [...DATABASES, ...DIRECTORIES];
 /** Credentials are never copied. The restore point keeps only a digest so a restore can prove the same key is in place. */
-const CREDENTIALS = ["connector-master.key"];
+const CREDENTIALS = [DEFAULT_CONNECTOR_KEY];
 const SIDE_FILES = ["-wal", "-shm", "-journal"];
 const TOOL_STATE = /^\.(?:restore-journal\.json(?:\.[0-9a-f]+)?|restore-staging-.*|pre-restore-.*|restore-lock(?:\..*)?)$/;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
@@ -82,7 +83,7 @@ function fsyncTree(root) {
 
 const isWithin = (parent, child) => {
   const rel = relative(parent, child);
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 };
 /** Resolve symlinks in the existing prefix of a path that may not exist yet. */
 function realpathFor(path) {
@@ -168,13 +169,27 @@ function lockDatabase(path) {
   }
 }
 
-function credentialFacts(dataDir) {
-  return CREDENTIALS.map(name => {
-    const path = join(dataDir, name);
-    if (!existsSync(path)) return { name, present: false };
-    // The digest identifies the key without revealing it; the key itself never leaves the data directory.
-    return { name, present: true, sha256: sha256(readFileSync(path)) };
+// Snapshot the selected roles, never local file names or key contents. A key stored among
+// normal data entries would otherwise be copied into the point and replaced on restore.
+export function externalCredentialFacts(dataDir, env = process.env) {
+  return connectorKeyFiles(env).map(({ name, path }) => {
+    try {
+      const stat = lstatSync(path);
+      if (stat.isFile() && stat.nlink === 1 && !pathsOverlap(dataDir, path)) {
+        return { name, present: true, sha256: sha256(readConnectorKey(path)) };
+      }
+    } catch { /* File-system diagnostics can contain private paths. */ }
+    fail("restore-point/credential-invalid", `${name} requires a readable independent connector key outside the data directory`);
   });
+}
+
+function credentialFacts(dataDir, env) {
+  // Keep the existing raw-byte digest so points made before external roles were supported still match.
+  const path = join(dataDir, DEFAULT_CONNECTOR_KEY);
+  const st = lstatSync(path, { throwIfNoEntry: false });
+  if (st && (!st.isFile() || st.nlink !== 1)) fail("restore-point/credential-invalid", "invalid local connector key file");
+  return [{ name: DEFAULT_CONNECTOR_KEY, present: Boolean(st), ...(st && { sha256: sha256(readFileSync(path)) }) },
+    ...externalCredentialFacts(dataDir, env)];
 }
 
 function configFacts(configPath) {
@@ -215,7 +230,18 @@ function validateManifest(manifest) {
     fail("restore-point/integrity", "invalid config record in manifest");
   }
   if (!Array.isArray(manifest.components) || !Array.isArray(manifest.files)) fail("restore-point/integrity", "manifest lists are missing");
-  if (!Array.isArray(manifest.credentials)) fail("restore-point/integrity", "manifest credentials are missing");
+  const records = manifest.credentials;
+  if (!Array.isArray(records) || records[0]?.name !== DEFAULT_CONNECTOR_KEY) fail("restore-point/integrity", "manifest credentials are missing");
+  const names = new Set();
+  for (const row of records) {
+    const local = row?.name === DEFAULT_CONNECTOR_KEY;
+    const absent = local && row.present === false && row.sha256 === undefined;
+    if (!row || names.has(row.name) || (!local && !CONNECTOR_KEY_VARS.includes(row.name))
+      || (!absent && (row.present !== true || typeof row.sha256 !== "string" || !SHA256_HEX.test(row.sha256)))) {
+      fail("restore-point/integrity", "invalid credential record");
+    }
+    names.add(row.name);
+  }
   const components = new Map();
   for (const component of manifest.components) {
     if (!component || typeof component.name !== "string" || !REQUIRED_COMPONENTS.includes(component.name)
@@ -283,6 +309,7 @@ async function createLocked({ options, dataDir, outputDir, hook, allowAbsent, co
   try {
     for (const c of components) if (c.kind === "sqlite" && c.present) locks.push(lockDatabase(join(dataDir, c.name)));
     hook("locked");
+    const credentials = credentialFacts(dataDir, options.env);
     const before = listTree(dataDir, dataEntries(dataDir));
     mkdirSync(join(partial, "data"), { recursive: true, mode: 0o700 });
     mkdirSync(join(partial, "config"), { mode: 0o700 });
@@ -333,7 +360,7 @@ async function createLocked({ options, dataDir, outputDir, hook, allowAbsent, co
         node: process.version,
         sqlite: (() => { const db = new DatabaseSync(":memory:"); try { return db.prepare("SELECT sqlite_version() AS v").get().v; } finally { db.close(); } })(),
       },
-      components, config: config.file, credentials: credentialFacts(dataDir), files: before,
+      components, config: config.file, credentials, files: before,
     };
     if (!manifest.versions.runtime) fail("restore-point/version-unknown", "runtime version could not be determined; pass runtimeVersion");
     const text = `${JSON.stringify(manifest, null, 2)}\n`;
@@ -342,6 +369,7 @@ async function createLocked({ options, dataDir, outputDir, hook, allowAbsent, co
     writeDurable(join(partial, "COMPLETE"), `${sha256(text)}\n`, 0o600);
     fsyncTree(partial);
     fsyncDirectory(dirname(outputDir));
+    if (canonical(credentialFacts(dataDir, options.env)) !== canonical(credentials)) fail("restore-point/source-changed", "connector credentials changed during the copy");
     restoreLock.check();
     renameSync(partial, outputDir);
     fsyncDirectory(dirname(outputDir));
@@ -640,7 +668,10 @@ export async function restoreBotRestorePoint(options) {
     if (current.nodeId !== manifest.node.nodeId) fail("restore/node-mismatch", "restore point belongs to a different nodeId");
     // restoreConfig is a per-invocation permission: resuming does not silently carry an earlier flag.
     if (current.file.sha256 !== manifest.config.sha256 && !options.restoreConfig) fail("restore/config-mismatch", "config differs from the restore point; review it or pass restoreConfig");
-    if (canonical(credentialFacts(dataDir)) !== canonical(manifest.credentials)) fail("restore/credential-mismatch", "connector key differs from the one the restore point was taken with");
+    const checkCredentials = () => {
+      if (canonical(credentialFacts(dataDir, options.env)) !== canonical(manifest.credentials)) fail("restore/credential-mismatch", "connector credentials differ from the restore point");
+    };
+    checkCredentials();
     const assertStopped = () => { for (const name of DATABASES) if (existsSync(join(dataDir, name))) lockDatabase(join(dataDir, name)).close(); };
     if (!resuming) {
       assertStopped();
@@ -675,6 +706,7 @@ export async function restoreBotRestorePoint(options) {
     }
 
     if (journal.state === "aside") {
+      checkCredentials();
       const freshAside = journal.asideFresh === true;
       if (freshAside) { journal = { ...journal, asideFresh: false }; saveJournal(journal); }
       assertStopped();
@@ -764,6 +796,7 @@ export async function restoreBotRestorePoint(options) {
         fsyncDirectory(dirname(journal.configPath));
         hook("config-replaced");
       }
+      checkCredentials();
       advance("complete");
     }
     return { restorePointId: manifest.id, preRestore: pre, journal };
@@ -791,6 +824,7 @@ const USAGE = `Usage (bot-runtime must be stopped):
   node deploy/bot-runtime/restore-point.mjs create  --data-dir <dir> --config <bots.json> --output-dir <dir> [--allow-absent knowledge.sqlite,...] [--runtime-version <v>]
   node deploy/bot-runtime/restore-point.mjs verify  --restore-point <dir>
   node deploy/bot-runtime/restore-point.mjs restore --restore-point <dir> --data-dir <dir> --config <bots.json> [--restore-config] [--runtime-version <v>]
+For create and restore, supply the node's BOT_CONNECTOR_ENCRYPTION_KEY_FILE and BOT_GOOGLE_ENCRYPTION_KEY_FILE when configured.
 `;
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

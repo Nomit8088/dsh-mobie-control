@@ -1,4 +1,4 @@
-import { isPlatformBase64url, platformExact, platformInteger } from "./platform.js";
+import { actionOf, attemptId, attemptState, bool, connectionState, exact, literal, revision } from "./bot-fields.js";
 export const BOT_CAP_CLI_CONNECTORS = "bot/v1/cli-connectors";
 export const BOT_CLI_CONNECTORS = ["github", "feishu", "wecom"];
 const FEISHU_HOSTS = new Set([
@@ -50,23 +50,16 @@ export function isBotCliConnectorsContext(value) {
     return keys.length > 0 && keys.length <= BOT_CLI_CONNECTORS.length
         && keys.every(key => isBotCliConnector(key) && record[key] === true);
 }
-const revision = (value) => typeof value === "number" && platformInteger(value) && value > 0;
-const attemptId = (value) => isPlatformBase64url(value, 16);
-const literal = (expected) => (value) => value === expected;
-const bool = (value) => typeof value === "boolean";
 const labelOk = (value) => typeof value === "string" && value.length > 0 && value.length <= 80
     && value.trim() === value && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(value);
 const tokenOk = (value) => typeof value === "string" && value.length >= 10 && value.length <= 512
     && /^[\x21-\x7e]+$/u.test(value);
-function exact(value, fields) {
-    return platformExact(value, fields);
-}
 function connection(value) {
     return exact(value, {
         connector: isBotCliConnector,
         label: labelOk,
         revision,
-        state: (state) => state === "connected" || state === "reauthorize",
+        state: connectionState,
         enabledForBot: bool,
     });
 }
@@ -90,10 +83,6 @@ function challengeFor(connector, value) {
     if (exact(value, fields))
         return true;
     return exact(value, { ...fields, qrPngBase64: isCliQrPng });
-}
-const attemptState = (value) => value === "pending" || value === "connected" || value === "failed" || value === "expired" || value === "cancelled";
-function actionOf(value) {
-    return typeof value === "object" && value !== null && "action" in value ? value.action : undefined;
 }
 export function parseBotCliConnectionRequest(value) {
     const action = actionOf(value);

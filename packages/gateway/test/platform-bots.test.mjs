@@ -1286,15 +1286,15 @@ test('personal Bot creation: eligibility, signed node apply, owner-only access, 
   assert.equal((await sendHttp(server.port, 'POST', '/admin/relationships', approve, {
     Origin: origin, Cookie: adminWeb.cookie, 'Content-Type': 'application/x-www-form-urlencoded',
   })).status, 303);
-  assert.equal((await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_REPORT_PATH, {
+  const reportBrowser = (reportRevision, browser) => botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_REPORT_PATH, {
     nodeId, nodeKey,
     body: {
-      schemaVersion: 1,
-      reportRevision: 1,
-      capabilities: { webSearch: true, webRead: true, browser: false, schedules: true, googleConnector: false },
+      schemaVersion: 1, reportRevision,
+      capabilities: { webSearch: true, webRead: true, browser, schedules: true, googleConnector: false },
       models: [{ id: 'mock/model', displayName: 'Mock', providerId: 'mock', inputModalities: ['text'], source: 'config' }],
     },
-  })).status, 200);
+  });
+  assert.equal((await reportBrowser(1, false)).status, 200);
 
   // Template-free personal sync works immediately once the node is approved and enabled.
   const attest = await botNodeRequest(server.port, 'POST', PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, {
@@ -1312,6 +1312,7 @@ test('personal Bot creation: eligibility, signed node apply, owner-only access, 
     limit: '1',
     expectedRevision: '0',
     permSearch: 'yes',
+    permBrowser: 'yes',
     permSchedules: 'yes',
     model0x0: 'mock/model',
     defaultModel: 'mock/model',
@@ -1456,6 +1457,24 @@ test('personal Bot creation: eligibility, signed node apply, owner-only access, 
   });
   assert.equal(directory.status, 200);
   assert.deepEqual(directory.json.bots.map(item => [item.bot.botId, item.role]), [[personalBotId, 'user']]);
+  const checkAccess = (bot, models, packs) => {
+    assert.equal(bot.botId, personalBotId);
+    assert.deepEqual(bot.allowedModels, models);
+    assert.deepEqual(bot.capabilityPacks, packs);
+  };
+  const directoryBot = async () => {
+    const result = await appRequest(server.port, 'GET', PLATFORM_APP_BOTS_PATH, {
+      accessToken: alice.accessToken, deviceId: alice.deviceId, deviceKey: alice.deviceKey,
+    });
+    assert.equal(result.status, 200, result.text);
+    return result.json.bots[0].bot;
+  };
+  checkAccess(directory.json.bots[0].bot, ['mock/model'], ['core', 'search']);
+  checkAccess(lastSnap.bots[0], ['mock/model'], ['core', 'search']);
+  // The directory reflects the new report before ACK. The signed policy must project the same access.
+  assert.equal((await reportBrowser(2, true)).status, 200);
+  checkAccess(await directoryBot(), ['mock/model'], ['core', 'search', 'browser']);
+  checkAccess((await drainPolicy()).bots[0], ['mock/model'], ['core', 'search', 'browser']);
   now += 60_000;
   const connect = await personalCall(alice, 'POST', PLATFORM_BOT_CONNECT_PATH, {
     nodeId, botId: personalBotId, registrationId: alice.registrationId,
@@ -1496,6 +1515,7 @@ test('personal Bot creation: eligibility, signed node apply, owner-only access, 
   await drainPolicy();
   const reenabled = await personalCall(alice, 'GET', PLATFORM_APP_PERSONAL_BOTS_PATH);
   assert.equal(reenabled.json.bots[0].state, 'ready');
+  checkAccess(await directoryBot(), ['mock/model'], ['core', 'search', 'browser']);
   assert.equal((await personalCall(alice, 'POST', PLATFORM_BOT_CONNECT_PATH, {
     nodeId, botId: personalBotId, registrationId: alice.registrationId,
   })).status, 200);
@@ -1525,6 +1545,15 @@ test('personal Bot creation: eligibility, signed node apply, owner-only access, 
   assert.equal((await personalCall(alice, 'POST', PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, {
     operationId: platformId('op_'), type: 'create', displayName: 'No eligibility', avatar: 'wave:blue',
   })).status, 403);
+  checkAccess(await directoryBot(), ['mock/model'], ['core', 'search']);
+  checkAccess((await drainPolicy()).bots[0], ['mock/model'], ['core', 'search']);
+  const narrowed = await sendHttp(server.port, 'POST', `/api/v1/admin/bot-accounts/${alice.accountId}`, {
+    nodeId, expectedRevision: 2, status: 'enabled', canCreate: false, limit: 2, allowedModels: [], defaultModel: null,
+    permissions: { ...DEFAULT_BOT_ACCOUNT_PERMISSIONS, search: false }, quotas: DEFAULT_BOT_ACCOUNT_QUOTAS,
+  }, adminWeb.headers);
+  assert.equal(narrowed.status, 200, narrowed.text);
+  checkAccess(await directoryBot(), [], ['core']);
+  checkAccess((await drainPolicy()).bots[0], [], ['core']);
 });
 
 test('Bot DSH grants use owner device PoP and CAS, project only approved hosts, and issue short node-PoP leases', async t => {
@@ -1644,8 +1673,8 @@ test('Bot DSH grants use owner device PoP and CAS, project only approved hosts, 
     body: { schemaVersion: 1, reportRevision, capabilities: { ...capabilities, ...(dshDispatch === undefined ? {} : { dshDispatch }) }, models: [] },
   });
   assert.equal((await catalog(1)).status, 200);
-  const setPolicy = (accountId, expectedRevision, dshDispatch) => sendHttp(port, 'POST', `/api/v1/admin/bot-accounts/${accountId}`, {
-    nodeId, expectedRevision, status: 'enabled', canCreate: true, limit: 1, allowedModels: [], defaultModel: null,
+  const setPolicy = (accountId, expectedRevision, dshDispatch, status = 'enabled') => sendHttp(port, 'POST', `/api/v1/admin/bot-accounts/${accountId}`, {
+    nodeId, expectedRevision, status, canCreate: true, limit: 1, allowedModels: [], defaultModel: null,
     permissions: { ...DEFAULT_BOT_ACCOUNT_PERMISSIONS, dshDispatch }, quotas: DEFAULT_BOT_ACCOUNT_QUOTAS,
   }, admin.headers);
   assert.equal((await setPolicy(owner.accountId, 0, true)).status, 200);
@@ -1797,6 +1826,9 @@ test('Bot DSH grants use owner device PoP and CAS, project only approved hosts, 
   assert.equal((await setPolicy(owner.accountId, 1, false)).status, 200);
   assert.deepEqual(recordedGrantActor(), { actor_id: 'local:bot-dsh-authority', updated_at: now });
   assert.equal((await lease(owner.accountId, 3)).status, 403);
+  const dispatchOff = (await drainNode()).accountPolicies.find(x => x.accountId === owner.accountId);
+  assert.equal(dispatchOff.permissions.dshDispatch, undefined);
+  assert.equal(dispatchOff.dshHosts, undefined);
   assert.equal((await setPolicy(owner.accountId, 2, true)).status, 200);
   assert.deepEqual((await appDirectory(owner)).json.hosts[0], { ...hostLabel, status: 'revoked', grantEpoch: 4, revision: 4 });
   assert.equal((await host.nextHostPolicy()).policy.payload.botHostGrants, undefined);
@@ -1900,6 +1932,11 @@ test('Bot DSH grants use owner device PoP and CAS, project only approved hosts, 
   assert.deepEqual((await appDirectory(owner)).json.hosts[0], { ...hostLabel, status: 'revoked', grantEpoch: 14, revision: 14 });
   assert.equal((await host.nextHostPolicy()).policy.payload.botHostGrants, undefined);
   assert.equal((await drainNode()).accountPolicies.find(x => x.accountId === owner.accountId).dshHosts, undefined);
+  assert.equal((await setPolicy(owner.accountId, 3, true, 'disabled')).status, 200);
+  const disabledOwner = (await drainNode()).accountPolicies.find(x => x.accountId === owner.accountId);
+  assert.equal(disabledOwner.status, 'disabled');
+  assert.equal(disabledOwner.permissions.dshDispatch, undefined);
+  assert.equal(disabledOwner.dshHosts, undefined);
 });
 
 

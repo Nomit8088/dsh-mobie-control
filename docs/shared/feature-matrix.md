@@ -1,5 +1,20 @@
 # 功能现状与环境依赖
 
+## CET-077 跨模块治理
+
+以下为基于 `0895ab4d` 的工作区变更。验收依据为本地编译与隔离测试，原发行包不含这些变更。
+
+| 范围 | 已核对行为 | 仍需现场验证 |
+| --- | --- | --- |
+| App 与 Android | [托管建连](../../apps/mobile/src/store/platform-business/host-connector.ts)集中处理握手和未使用租约重试。连接器复核会话与有效期，任务文件预览和保存复核原任务及摘要。原生连接和探针使用相同业务路径。 | Release 包与真机启动、断线换机、选择保存目录期间撤权 |
+| Bridge、Gateway、协议 | 共用审批请求校验，保留共享与独占结算。预检和运行时共用目录扫描，已验证 POSIX 中断发布的双硬链接。统一租约签发、节点权限投影和连接器字段校验。旧网关回退仍可用。 | 已安装宿主的只读目录、真实账号与新旧节点联调 |
+| Bot 与 Mac | [定时协调](../../packages/bot-runtime/src/engine/schedules.ts)先预留恢复配额，暂停未确认时禁止触发。屏幕流以守护进程快照对账，撤权认准具体主体。 | 真实 Mac 长流、离线重连、接管和升级排空 |
+| 构建与部署 | Windows 与 macOS 共用 APK 配置检查。恢复点按实际配置核对连接器凭据来源。启动先检查恢复锁，再加载引擎。 | 签名包检查、容器升级与外置双密钥恢复演练 |
+
+本次沿用托管身份与原授权默认值。免 Gateway 配对和按服务、动作、Bot 重新授权均未在本次启用。
+
+在 Windows 和 Ubuntu 22.04 使用 Node 26.15.1 复核。Windows `pnpm verify` 通过构建、工作区与 App 类型检查、协议 398 项，随后停在 Bridge。涉及符号链接、进程信号、文件清理和换行的 18 份失败套件，在 Ubuntu 使用工作区源码和 Git 中的 LF 技能样本复测，338 项通过。`node --test packages/dsh-mobile-bridge/test/platform-domain-catalog.test.mjs` 在 Ubuntu 通过 14 项，跳过已安装宿主目录。`node --test deploy/bot-runtime/restore-point.test.mjs deploy/bot-runtime/connector-keys.test.mjs` 通过 64 项。Windows 上的 libSQL 落盘测试使用 `node --expose-gc --test` 辅助释放句柄，覆盖调度重启、派发回执和手机跟进。各环境补测结果单独记录，完整验证仍需在具备对应依赖的环境执行。
+
 ## Bridge 宿主适配 CET-076
 
 [Bridge 2.1.0](../../packages/dsh-mobile-bridge/src/host-version.ts) 仅适配 DSH `0.4.0-rc.1`（RC1），适配提交为 `917703a0`。[旧发行 2.0.0](../releases.md#bridge-原生市场发行) 面向 DSH `0.3.0-rc.4`，不能安装到 RC1。切换前按[接入与迁移指南](../bridge/development.md#rc1-接入与迁移)核实历史目录、实际加载的版本和备份。
@@ -258,7 +273,7 @@ P4～P8 已合入，见[当前进度](../开发设计/Cetus多端智能调度与
 | Bot 聊天恢复与来源 | 新节点支持原请求状态查询、按最新消息向前翻页和来源回看。App 包含阅读位置保持、能力示例、独立附件上传进度以及连接器授权入口。Bot 状态、历史和来源已在回环 WebSocket/受控模型环境验证。Android 上滚动锚定、软键盘与真实网络切换待验。[App 使用](../app/usage.md#bots-与独立-bot-会话) |
 | 节点侧统一 CLI 连接器（GitHub `gh` / 飞书 / 企业微信） | 彻底剥离 Gateway 侧 GitHub 连接器（schema 17 自动删表）。GitHub 改用节点预装 `gh` CLI，支持 8 位设备码 OAuth 与 Personal Access Token 登录；飞书 `lark-cli` 与企业微信 `wecom-cli` 统一纳入 `bot/cli/connection`。登录态按账号在节点内共享并自动启用，支持单 Bot 开关与全量读写业务命令（无写审批）。自动化测试使用受控假 CLI 覆盖设备码、PAT、扫码、跨 Bot 共享、参数安全护栏与断开清理；真实上游服务与 Android 真机浏览器/扫码往返待验。[CLI 测试](../../packages/bot-runtime/test/cli-connectors.test.mjs) · [App 使用](../app/usage.md#连接应用) · [节点配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp) |
 | 节点侧 Google Workspace 读写连接器 | 节点侧 Google OAuth 升级为 Gmail（读/搜/发/草稿）、Calendar（读/搜/建/改/删）与 Drive（读/搜/建/改）全量读写（无写审批），兼容旧只读令牌；连接后自动对账号下全部 Bot 启用，支持单 Bot 开关与按服务微调。自动化测试覆盖 PKCE 回调、读写 API、刷新与撤销围栏；真实 Google OAuth 与真机待验。[Google 测试](../../packages/bot-runtime/test/google-api.test.mjs) · [App 使用](../app/usage.md#googlegmail--google-drive--google-calendar) · [节点配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp) |
-| 自定义远程 MCP（OAuth 2.1 / Bearer / Headers） | 开放用户自定义远程 HTTPS MCP 服务，支持 `none`/`bearer`/`headers` 与 OAuth 2.1（PKCE S256、RFC 9728/8414 自动发现、RFC 7591 DCR、SEP-991 CIMD、自动刷新），自动发现并挂载全部读写工具（无写审批），严格执行公网 HTTPS 与反 SSRF 校验。自动化测试覆盖完整 OAuth 发现/注册/回调/刷新与工具执行闭环；真实公网第三方 MCP 服务与真机待验。[MCP 测试](../../packages/bot-runtime/test/mcp-connections.test.mjs) · [App 使用](../app/usage.md#精选官方远程-mcp-服务与自定义远程-mcp) · [节点配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp) |
+| 自定义远程 MCP（OAuth 2.1 / Bearer / Headers） | 支持 `none`/`bearer`/`headers` 与 OAuth 2.1（PKCE S256、RFC 9728/8414 自动发现、RFC 7591 DCR、SEP-991 CIMD、自动刷新），严格执行公网 HTTPS 与反 SSRF 校验。发现工具后按节点本地规则与用户当轮请求筛选，匹配的写动作仍无逐次审批。自动化测试覆盖授权、刷新与[动作筛选](../../packages/bot-runtime/test/p2-mcp-actions.test.mjs)。真实公网服务与真机待验。[MCP 测试](../../packages/bot-runtime/test/mcp-connections.test.mjs) · [App 使用](../app/usage.md#精选官方远程-mcp-服务与自定义远程-mcp) · [节点配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp) |
 | Mac 专属 Chrome 与原生窗口保护 | 需安装正式版 Chrome、更新 Runtime、Daemon、签名 Helper 及 App。支持后台页面操作、独立登录、切源接管和受控文件传输。原生窗口归属与输入策略已收紧。此前副屏真机验收不覆盖此扩展，Android 真机、第三方登录、原生应用焦点及部署待验。[专属 Chrome](../bot/mac-computer.md#专属-chrome) |
 | Admin 专属 Mac mini 电脑控制（`bot/v1/computer`） | Gateway 仅允许 `role === "admin"` 开启 `permissions.computer`；`bot-runtime` 本地硬锁唯一 `ownerAccountId` 并通过仅宿主机回环映射的 `127.0.0.1:8789` 反向桥接内盘常驻的 `mac-computer-daemon` + 稳定签名 `CetusComputerHelper.app`（双虚拟屏 `1920×1080` + `1280×800 @ (1920, 0)`）；App `0.7.6`（`versionCode 32`）经原生 `BotComputerLocalProxy`（`127.0.0.1` 回环明文 + Tailnet P2P SPKI + 30s 一次性票据）支持横屏实时观看、触控板/直点人工接管、快捷键与红色急停。2026-12-07 已完成 M1–M4 部署（内盘守护进程、本机 `cetus-bot-runtime`、生产 Gateway 升级及 `0.7.6` 发布）与真机验收，核实 `mastra.sqlite` 零 base64 落库。[Mac 电脑控制设计](../bot/mac-computer.md) · [App 使用](../app/usage.md#mac-mini-电脑控制与实时屏幕仅-admin) |
 | Bot 通用 Personal Agent 底座（Phase 1：`memory`/`threads`/`agent-profile`/`skills`） | `packages/mobile-protocol`、`packages/bot-runtime` 与 `apps/mobile` 新增三层记忆（L1 账号级 + L2 Bot 级 + L3 按 Token 滚动压缩与 `bot_history_search`，Node 24 SQLite FTS5 `trigram` + 短词参数化 `LIKE` 回退、锁保护、防密钥与防注入、回复胶囊查看/一键撤销）、单 Bot 多话题（列表/新建/重命名/置顶/归档/清空上下文/删话题活跃定时任务保护）、7 层 Prompt 编排（6 套人格预设、8,000 字说明、自动记忆与 L1 继承开关、连接器实时状态摘要、`defaultMaxSteps=30`/上限 `50`）与两段式只读声明式 Markdown Skills（节点公共目录 + 账号私有表覆盖 + 单 Bot 开关，预留 `source='obsidian'` 供 Phase 2 同步）。Gateway 与 Bridge 零改动，全量本地自动化单测、类型检查与 Android JS 导出已通过；签名 Release APK 与真机 UI/生产联调待验收。[Bot 架构 §12](../bot/architecture.md#12-通用-personal-agent-底座phase-1记忆多话题人格编排与只读-skills) |

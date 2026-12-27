@@ -1,9 +1,10 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, openSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, posix } from 'node:path';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { isBotUpgradeReference } from '../../packages/mobile-protocol/lib/index.js';
+import { connectorKeyFiles, CONNECTOR_KEY_VARS } from './connector-keys.mjs';
 
 const service = 'bot-runtime';
 const data = '/var/lib/cetus-bot';
@@ -176,6 +177,11 @@ export function deployment(options, dispatch = docker, guard = action => action(
       ? !c.Config.Env.some(v => v.startsWith(`${key}=`)) : c.Config.Env.includes(`${key}=${value}`))
       && isDeepStrictEqual(host.Dns ?? [], effective.dns ?? [])
       && matchesDeployment(effective, c, state === 'running'), 'upgrade/compose-drift');
+    // Never let an image-only default or an ambiguous environment select an unobserved key.
+    for (const name of CONNECTOR_KEY_VARS) {
+      const selected = c.Config.Env.filter(entry => entry.startsWith(`${name}=`));
+      check(selected.length <= 1 && (selected[0]?.slice(name.length + 1) || '') === (effective.environment[name] || ''), 'upgrade/compose-drift');
+    }
     check(c.Id === list[0] && c.State.Status === state && c.Config.Image === ref && c.Image === await image(ref)
       && labels['com.docker.compose.project.config_files'] === files().join(',') && effective.image === ref
       && (effective.deploy?.replicas ?? 1) === 1 && (effective.scale ?? 1) === 1 && !effective.entrypoint
@@ -242,6 +248,21 @@ export function deployment(options, dispatch = docker, guard = action => action(
     return created;
   }
 
+  function snapshotKeys(args) {
+    const keys = connectorKeyFiles(initial.environment);
+    // The helper only needs the individual key files that the existing read-only config bind supplies.
+    for (const [index, { name, path }] of keys.entries()) {
+      const file = posix.basename(path);
+      check(path === `${config}/${file}` && /^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(file) && file !== 'bots.json', 'upgrade/config-drift');
+      const source = join(configDir, file);
+      const stat = lstatSync(source, { throwIfNoEntry: false });
+      check(stat?.isFile() && stat.nlink === 1, 'upgrade/config-drift');
+      const target = `${config}/.restore-key-${index}`;
+      args.push('--mount', `type=bind,source=${source},target=${target},readonly`, '--env', `${name}=${target}`);
+    }
+    return keys.length;
+  }
+
   async function snapshot(action, dir, version) {
     const cfg = `${config}/bots.json`;
     const point = posix.join('/points', dir);
@@ -250,6 +271,7 @@ export function deployment(options, dispatch = docker, guard = action => action(
       '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true', '--entrypoint', 'node',
       '--mount', `type=bind,source=${join(configDir, 'bots.json')},target=${cfg},readonly`,
       '--mount', `type=bind,source=${restoreDir},target=/points${action === 'create' || preflight ? '' : ',readonly'}`];
+    const keyCount = action === 'verify' ? 0 : snapshotKeys(args);
     if (preflight || action === 'check') {
       if (preflight) args.push('--mount', `type=volume,source=${volume.Name},target=${data},readonly,volume-nocopy`);
       const script = `import fs from 'node:fs'; import { createHash } from 'node:crypto'; import * as tool from '${tool}';
@@ -263,7 +285,13 @@ export function deployment(options, dispatch = docker, guard = action => action(
           }
         }
         const bytes = fs.readFileSync('${cfg}');
-        console.log(JSON.stringify({nodeId:JSON.parse(bytes).nodeId, digest:createHash('sha256').update(bytes).digest('hex'),
+        const digest = createHash('sha256').update(bytes);
+        if (${keyCount}) {
+          const keys = tool.externalCredentialFacts?.('${data}');
+          if (keys?.length !== ${keyCount}) process.exit(1);
+          digest.update(JSON.stringify(keys));
+        }
+        console.log(JSON.stringify({nodeId:JSON.parse(bytes).nodeId, digest:digest.digest('hex'),
           version:JSON.parse(fs.readFileSync('/opt/cetus-bot/packages/bot-runtime/package.json')).version,
           ready:['createBotRestorePoint','verifyBotRestorePoint','restoreBotRestorePoint'].every(k=>typeof tool[k]==='function')}))`;
       const info = JSON.parse(await command([...args, oldImage, '--input-type=module', '-e', script]));

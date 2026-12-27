@@ -21,6 +21,7 @@ import { WebSocketServer } from "ws";
 import {
   BOT_CAP_ATTACHMENTS,
   BOT_CAP_CHAT_FEATURES,
+  BOT_CAP_CLI_CONNECTORS,
   BOT_CAP_CONFIRMATIONS,
   BOT_CAP_CORE,
   BOT_CAP_CTEAM_CONNECTION,
@@ -28,6 +29,8 @@ import {
   BOT_CAP_GITLAB_CONNECTION,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_GROUPS,
+  BOT_CAP_MAIL_CONNECTION,
+  BOT_CAP_MCP_CONNECTIONS,
   BOT_CAP_MULTI_USER_GROUPS,
   BOT_SHARED_GROUP_ANCHOR,
   BOT_CAP_MODEL_OPTIONS,
@@ -323,6 +326,9 @@ async function createBotTestHarness(t, options = {}) {
           return replyOk(options.historyPages?.(clientFrame.args) ?? { threadId: "thr_main", items: history, nextCursor: null, hasMore: false });
         case "bot/google/connection":
           return handleGoogle(clientFrame.args, replyOk);
+        case "bot/mcp/connection":
+        case "bot/mail/connection":
+        case "bot/cli/connection":
         case "bot/gitlab/connection":
         case "bot/cteam/connection":
         case "bot/obsidian/connection":
@@ -600,6 +606,7 @@ async function createBotTestHarness(t, options = {}) {
       crypto,
       publicTransport,
       cache,
+      now: options.now,
       heartbeatIntervalMs: 60_000,
       onBotRevoked: evt => revokedEvents.push(evt),
     });
@@ -749,6 +756,43 @@ test("Google RPC requires the configured node marker even when an old node echoe
   await assert.rejects(h.store.googleConnection(context, { action: "view" }), { code: "capability/unavailable" });
   assert.equal(h.rpcCalls.some(call => call.method === "bot/google/connection"), false);
   assert.equal(h.store.getSnapshot().active.connectionState, "connected");
+});
+
+test("all connector RPCs require current policy and validate arguments before dispatch", async t => {
+  let now = Date.now();
+  const h = await createBotTestHarness(t, {
+    now: () => now,
+    google: { cap: true, marker: true },
+    appConnections: {
+      caps: [BOT_CAP_CLI_CONNECTORS, BOT_CAP_MAIL_CONNECTION, BOT_CAP_MCP_CONNECTIONS,
+        BOT_CAP_GITLAB_CONNECTION, BOT_CAP_CTEAM_CONNECTION, BOT_CAP_OBSIDIAN_CONNECTION],
+      markers: {
+        cliConnectors: { github: true }, mailConnection: { providers: ["qq"] },
+        mcpConnections: { enabled: true, oauthEnabled: false, maxServers: 5 },
+        gitlabConnection: true, cteamConnection: true, obsidianConnection: true,
+      },
+      handle: ({ method }, reply) => reply(method === "bot/mcp/connection"
+        ? { action: "list", servers: [] } : { action: "list", connections: [] }),
+    },
+  });
+  await h.store.openBot(h.nodeId, h.botId);
+  const context = h.store.getSnapshot().active.context;
+  const kinds = ["google", "mail", "cli", "mcp", "cteam", "gitlab", "obsidian"];
+  for (const kind of kinds) {
+    assert.equal(h.store.isCurrentAppConnection(kind, context), true, kind);
+    await assert.rejects(h.store[`${kind}Connection`](context, { action: "invalid" }), { code: "protocol/args-invalid" });
+  }
+  for (const kind of ["mail", "cli", "mcp"]) {
+    assert.equal((await h.store[`${kind}Connection`](context, { action: "list" })).action, "list");
+    assert.equal(h.rpcCalls.at(-1).method, `bot/${kind}/connection`);
+  }
+  const before = h.rpcCalls.length;
+  now = context.policyExpiresAt;
+  for (const kind of kinds) {
+    assert.equal(h.store.isCurrentAppConnection(kind, context), false, kind);
+    await assert.rejects(h.store[`${kind}Connection`](context, { action: "list" }), { code: "capability/unavailable" });
+  }
+  assert.equal(h.rpcCalls.length, before);
 });
 
 test("Google RPC verifies response shape and action on the authenticated Bot socket", async t => {

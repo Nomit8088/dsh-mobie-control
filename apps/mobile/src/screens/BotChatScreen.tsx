@@ -101,6 +101,7 @@ import { ParagraphActions } from "../ui/codex/ParagraphActions.tsx";
 import { QuoteCards } from "../ui/codex/QuoteCards.tsx";
 import { decodeQuotes, encodeQuotes, hasQuote, type ChatQuote } from "../chat/quote-cards.ts";
 import { createEmptyBotTasksState } from "../store/bot-tasks.ts";
+import { TASK_FILE_SAVE_WARNING, type BotTaskFileContent } from "../store/bot-task-files.ts";
 import { botDshApprovalTarget, isBotDshTool, isBotRouteApproval, scopedDshHosts, scopedDshTasks } from "../store/bot-dsh-view.ts";
 import { usesLiveConfirmation } from "../chat/private-approval.ts";
 import type { PlatformBusinessState } from "../store/platform-business.ts";
@@ -260,7 +261,7 @@ interface BotAttachmentDraft {
   readonly upload?: AttachmentUploadState;
 }
 
-function resolveDeliverablePreview(loaded: BotLoadedDeliverable): {
+function resolveDeliverablePreview(loaded: Pick<BotLoadedDeliverable, "fileName" | "mimeType" | "bytes" | "byteLength">): {
   file?: PreviewFile;
   textPreview?: { name: string; text: string };
 } {
@@ -296,6 +297,76 @@ function resolveDeliverablePreview(loaded: BotLoadedDeliverable): {
       byteLength: loaded.byteLength,
     },
   };
+}
+
+/** Scope ends on task change, close, or revocation, including while Android's picker is open. */
+function useTaskFilePreview(store: BotStore | null | undefined, taskId: string | undefined,
+  showToast: (text: string, tone: "warn" | "success") => void) {
+  const [preview, setPreview] = useState<{
+    snapshotId: string;
+    error?: string;
+    loaded?: BotTaskFileContent;
+    file?: PreviewFile;
+    textPreview?: { name: string; text: string };
+  } | null>(null);
+  const [saving, setSaving] = useState(false);
+  const request = useRef(0);
+  const close = useCallback(() => {
+    request.current++;
+    setPreview(null);
+    setSaving(false);
+  }, []);
+  useLayoutEffect(() => {
+    close();
+    return () => { request.current++; };
+  }, [store, taskId, close]);
+  const stale = !!preview?.loaded && !preview.loaded.isCurrent();
+  useLayoutEffect(() => { if (stale) close(); }, [stale, close]);
+
+  const save = useCallback(async (content: BotTaskFileContent, id: number) => {
+    const current = () => request.current === id && content.isCurrent();
+    if (!current()) return;
+    setSaving(true);
+    try {
+      const saved = await saveBytesToPhone(content.name, content.bytes, content.mime, current);
+      if (saved && current()) showToast("已保存到所选手机文件夹（独立副本）", "success");
+    } catch {
+      if (current()) showToast("未能保存文件，请重试", "warn");
+    } finally {
+      if (request.current === id) setSaving(false);
+    }
+  }, [showToast]);
+
+  const read = useCallback(async (snapshotId: string, mode: "preview" | "save") => {
+    if (!store || !taskId || saving) return;
+    const id = ++request.current;
+    if (mode === "preview") setPreview({ snapshotId });
+    const result = await store.readTaskFile(snapshotId);
+    if (request.current !== id) return;
+    if (!result.ok) {
+      if (result.code === "turn/cancelled") close();
+      else if (mode === "preview") setPreview({ snapshotId, error: result.message });
+      else showToast(result.message, "warn");
+      return;
+    }
+    const loaded = result.value;
+    if (loaded.taskId !== taskId || !loaded.isCurrent()) return close();
+    if (mode === "save") return save(loaded, id);
+    setPreview({ snapshotId, loaded, ...resolveDeliverablePreview({
+      fileName: loaded.name, mimeType: loaded.mime, bytes: loaded.bytes, byteLength: loaded.bytes.byteLength,
+    }) });
+  }, [store, taskId, saving, close, save, showToast]);
+
+  const confirm = () => {
+    const loaded = preview?.loaded;
+    if (!loaded || saving || !loaded.isCurrent()) return;
+    const id = request.current;
+    Alert.alert("保存到手机？", `${TASK_FILE_SAVE_WARNING}。`, [
+      { text: "取消", style: "cancel" },
+      { text: "继续保存", onPress: () => void save(loaded, id) },
+    ]);
+  };
+  return { preview: stale ? null : preview, saving, read, confirm, close };
 }
 
 function deriveBotStatus(input: {
@@ -1598,18 +1669,8 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
   }, [previewState.loaded, previewState.textPreview, currentFile]);
 
   // P4-D task deliverable snapshots: verified read via the store, preview reuses the deliverable viewer.
-  const [taskFilePreview, setTaskFilePreview] = useState<{
-    visible: boolean;
-    snapshotId: string | null;
-    loading: boolean;
-    loaded: BotLoadedDeliverable | null;
-    file: PreviewFile | null;
-    textPreview: { name: string; text: string } | null;
-    error: string | null;
-    notice: string | undefined;
-    fromLocalCopy: boolean;
-  }>({ visible: false, snapshotId: null, loading: false, loaded: null, file: null, textPreview: null, error: null, notice: undefined, fromLocalCopy: false });
-  const [savingTaskFile, setSavingTaskFile] = useState(false);
+  const taskFile = useTaskFilePreview(botStore, active?.tasks.detail?.taskId, showToast);
+  const taskFilePreview = taskFile.preview;
 
   const botAttachmentThumbnailReader = useMemo<ThumbnailSourceReader | undefined>(() => {
     if (!botStore) return undefined;
@@ -1654,72 +1715,6 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
       );
   }, [attachmentPreview.entry, attachmentPreview.name, attachmentPreview.saving, botStore, canReadFile]);
 
-  const loadTaskFile = useCallback(async (snapshotId: string): Promise<BotLoadedDeliverable | null> => {
-    if (!botStore) return null;
-    const res = await botStore.readTaskFile(snapshotId);
-    if (!res.ok) {
-      if (mounted.current) showToast(res.message, "warn");
-      return null;
-    }
-    const value = res.value;
-    return {
-      deliverableId: value.snapshotId,
-      fileName: value.name,
-      mimeType: value.mime,
-      bytes: value.bytes,
-      byteLength: value.bytes.byteLength,
-      sha256: value.digest,
-    };
-  }, [botStore, showToast]);
-
-  const handlePreviewTaskFile = useCallback(async (snapshotId: string) => {
-    setTaskFilePreview({ visible: true, snapshotId, loading: true, loaded: null, file: null, textPreview: null, error: null, notice: undefined, fromLocalCopy: false });
-    const res = botStore ? await botStore.readTaskFile(snapshotId) : null;
-    if (!mounted.current) return;
-    if (!res || !res.ok) {
-      setTaskFilePreview(prev => prev.snapshotId === snapshotId
-        ? { ...prev, loading: false, error: res && !res.ok ? res.message : "无法读取交付文件" }
-        : prev);
-      return;
-    }
-    const loaded: BotLoadedDeliverable = {
-      deliverableId: res.value.snapshotId,
-      fileName: res.value.name,
-      mimeType: res.value.mime,
-      bytes: res.value.bytes,
-      byteLength: res.value.bytes.byteLength,
-      sha256: res.value.digest,
-    };
-    const resolved = resolveDeliverablePreview(loaded);
-    setTaskFilePreview(prev => prev.snapshotId === snapshotId
-      ? {
-          ...prev,
-          loading: false,
-          loaded,
-          file: resolved.file ?? null,
-          textPreview: resolved.textPreview ?? null,
-          fromLocalCopy: res.value.fromLocalCopy,
-        }
-      : prev);
-  }, [botStore]);
-
-  /** Callers must have shown the 「保存到手机后为独立副本，无法远程收回」 warning first. */
-  const saveTaskFileBytes = useCallback((loaded: BotLoadedDeliverable) => {
-    if (savingTaskFile) return;
-    setSavingTaskFile(true);
-    void saveBytesToPhone(loaded.fileName, loaded.bytes, loaded.mimeType || "application/octet-stream", () => mounted.current)
-      .then(
-        saved => { if (mounted.current && saved) showToast("已保存到所选手机文件夹（独立副本）", "success"); },
-        () => { if (mounted.current) showToast("未能保存文件，请重试", "warn"); },
-      )
-      .finally(() => { if (mounted.current) setSavingTaskFile(false); });
-  }, [savingTaskFile, showToast]);
-
-  const handleSaveTaskFile = useCallback(async (snapshotId: string) => {
-    const loaded = await loadTaskFile(snapshotId);
-    if (loaded && mounted.current) saveTaskFileBytes(loaded);
-  }, [loadTaskFile, saveTaskFileBytes]);
-
   const reportTaskFileResult = useCallback((res: { ok: boolean; message?: string } | undefined) => {
     if (res && !res.ok && res.message && mounted.current) showToast(res.message, "warn");
   }, [showToast]);
@@ -1755,7 +1750,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
   const location = usePrivateApprovalLocation({ store: botStore, scope: readingScope, navigation: approvalNavigation,
     threadId: spaceThreadId, rows: transcriptRows, reading, foreground: appForeground, allowLookup,
     blocked: taskCenterOpen || detailsOpen || quickOpen || !!menuMessage || threadsOpen || attachmentSheetOpen || approvalSheetOpen || selectionOpen
-      || previewState.visible || taskFilePreview.visible || deliverablesSheetOpen || memoryScreen.visible || !!chatConnector
+      || previewState.visible || !!taskFilePreview || deliverablesSheetOpen || memoryScreen.visible || !!chatConnector
       || skillsOpen || spacesScreenOpen || spacePickerOpen || transferSheetOpen || !!reviewMessage || computerModalOpen || schedulesOpen
       || (!!modelPickerContext && modelPickerContext === active?.context) || !!queueContext || (!!coordCenter && (coordTopics || !!topicAccessNotice)),
     unavailable: () => showToast(allowLookup ? "未能定位原审批，请在审批记录中核对" : "当前话题中未找到这项审批", "warn") });
@@ -2917,7 +2912,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
             paddingLeft: 34 + (handleCopyText && windowWidth < 400 ? 2 * 44 : 0),
           }]}>
             {location.goBack && <ActionButton size="sm" label="返回阅读位置" onPress={location.goBack} style={{ flexShrink: 1 }} />}
-            {replyScope && reading.showLatest && !attachmentSheetOpen && !previewState.visible && !taskFilePreview.visible && (
+            {replyScope && reading.showLatest && !attachmentSheetOpen && !previewState.visible && !taskFilePreview && (
               <BotLatestButton hasNewBody={reading.hasNewBody} onPress={() => reading.scrollToLatest(true)} />
             )}
           </View>
@@ -3199,8 +3194,8 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
         onRefreshFiles={taskId => void botStore?.listTaskFiles(taskId).then(reportTaskFileResult)}
         onLoadFileExports={taskId => void botStore?.listTaskFileExports(taskId).then(reportTaskFileResult)}
         onSnapshotFile={(taskId, exportId) => void botStore?.snapshotTaskFile(taskId, exportId).then(reportTaskFileResult)}
-        onPreviewFile={snapshotId => void handlePreviewTaskFile(snapshotId)}
-        onSaveFile={snapshotId => void handleSaveTaskFile(snapshotId)}
+        onPreviewFile={snapshotId => void taskFile.read(snapshotId, "preview")}
+        onSaveFile={snapshotId => void taskFile.read(snapshotId, "save")}
         onToggleFilePin={(snapshotId, pin) => void botStore?.changeTaskFile(snapshotId, pin ? "pin" : "unpin").then(reportTaskFileResult)}
         onDeleteFile={snapshotId => void botStore?.changeTaskFile(snapshotId, "delete", { confirmed: true }).then(reportTaskFileResult)}
         taskQueueSupported={taskState.supported ? taskQueueSupported : undefined}
@@ -3729,34 +3724,21 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
 
       {/* P4-D task deliverable snapshot preview (verified bytes; save warns about the independent copy) */}
       <DeliverablePreviewModal
-        visible={taskFilePreview.visible}
-        title={taskFilePreview.loaded?.fileName ?? "交付文件预览"}
-        subtitle={taskFilePreview.loaded
-          ? `${taskFilePreview.loaded.mimeType} · ${formatByteSize(taskFilePreview.loaded.byteLength)}${taskFilePreview.fromLocalCopy ? " · 本机已缓存副本" : ""}`
+        visible={!!taskFilePreview}
+        title={taskFilePreview?.loaded?.name ?? "交付文件预览"}
+        subtitle={taskFilePreview?.loaded
+          ? `${taskFilePreview.loaded.mime} · ${formatByteSize(taskFilePreview.loaded.bytes.byteLength)}${taskFilePreview.loaded.fromLocalCopy ? " · 本机已缓存副本" : ""}`
           : undefined}
-        loading={taskFilePreview.loading}
-        busy={savingTaskFile}
-        file={taskFilePreview.file}
-        textPreview={taskFilePreview.textPreview}
-        notice={taskFilePreview.notice}
-        error={taskFilePreview.error ? { message: taskFilePreview.error, retry: true } : null}
-        onRetry={taskFilePreview.snapshotId ? () => void handlePreviewTaskFile(taskFilePreview.snapshotId!) : undefined}
-        onSave={taskFilePreview.loaded
-          ? {
-              label: savingTaskFile ? "正在保存…" : "保存到手机",
-              onPress: () => {
-                const loaded = taskFilePreview.loaded;
-                if (!loaded) return;
-                Alert.alert("保存到手机？", "保存到手机后为独立副本，无法远程收回。", [
-                  { text: "取消", style: "cancel" },
-                  { text: "继续保存", onPress: () => saveTaskFileBytes(loaded) },
-                ]);
-              },
-            }
+        loading={!!taskFilePreview && !taskFilePreview.loaded && !taskFilePreview.error}
+        busy={taskFile.saving}
+        file={taskFilePreview?.file ?? null}
+        textPreview={taskFilePreview?.textPreview ?? null}
+        error={taskFilePreview?.error ? { message: taskFilePreview.error, retry: true } : null}
+        onRetry={taskFilePreview ? () => void taskFile.read(taskFilePreview.snapshotId, "preview") : undefined}
+        onSave={taskFilePreview?.loaded
+          ? { label: taskFile.saving ? "正在保存…" : "保存到手机", onPress: taskFile.confirm }
           : undefined}
-        onClose={() => {
-          setTaskFilePreview({ visible: false, snapshotId: null, loading: false, loaded: null, file: null, textPreview: null, error: null, notice: undefined, fromLocalCopy: false });
-        }}
+        onClose={taskFile.close}
       />
 
       {coordCenter && (coordTopics || topicAccessNotice) ? <BotCoordTopics key={coordCenter.detail?.goal.goalId} store={botStore}

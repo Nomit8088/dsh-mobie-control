@@ -181,8 +181,8 @@ export const Config = z.object({
   platformNasRoots: z.transform(z.any<Record<string, string>>(), (value) => Object.fromEntries(parsePlatformNasRoots(value))),
   /** Opt in to exposing `/mobile/bot-v2` task discovery (default false; mutually exclusive with ordinary `/mobile/bot-v1`). */
   platformTaskDiscoveryEnabled: z.boolean().default(false),
-  /** Opt in to enabling Plan 1 managed task execution on `/mobile/bot-v2` via CordisTaskHost (default false; mutually exclusive with ordinary `/mobile/bot-v1`). */
-  platformTaskWritesEnabled: z.boolean().default(false),
+  platformTaskWritesEnabled: z.boolean().default(false)
+    .description("保留旧配置。当前版本开启后仅启用任务发现，并停用普通 Bot 派发，无法开启任务写入。"),
   /** Opt in to read-only declared-deliverable export (`task/export/list`, `task/export/chunk`) on `/mobile/bot-v2` (default false; needs task discovery or writes). */
   platformTaskExportsEnabled: z.boolean().default(false),
   /** Enable controlled loopback dev-server preview over Tailnet (exclusive mode only). */

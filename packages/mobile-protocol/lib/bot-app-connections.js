@@ -1,13 +1,10 @@
-import { platformExact, platformInteger } from "./platform.js";
+import { platformExact } from "./platform.js";
+import { actionOf, bool, connectionState, literal, revision } from "./bot-fields.js";
 export const BOT_CAP_GITLAB_CONNECTION = "bot/v1/gitlab-connection";
 export const BOT_CAP_CTEAM_CONNECTION = "bot/v1/cteam-connection";
 export const BOT_CAP_OBSIDIAN_CONNECTION = "bot/v1/obsidian-connection";
 export const BOT_MAX_GITLAB_INSTANCES = 16;
-const literal = (expected) => (value) => value === expected;
-const boolean = (value) => typeof value === "boolean";
-const revision = (value) => typeof value === "number" && platformInteger(value) && value > 0;
 const instanceId = (value) => typeof value === "string" && /^[a-f0-9]{32}$/u.test(value);
-const state = (value) => value === "connected" || value === "reauthorize";
 const writePolicy = (value) => value === "always_ask" || value === "auto_notes";
 const token = (value) => typeof value === "string" && /^[\x21-\x7e]{1,2048}$/u.test(value);
 const userId = (value) => typeof value === "string" && /^[A-Za-z0-9_.@-]{1,128}$/u.test(value);
@@ -33,9 +30,6 @@ function branch(value) {
     return typeof value === "string" && value.length <= 255 && /^[A-Za-z0-9][A-Za-z0-9._/-]*$/u.test(value)
         && !value.includes("..") && value.split("/").every(part => part.length && !part.startsWith(".") && !part.endsWith(".") && !part.endsWith(".lock"));
 }
-function actionOf(value) {
-    return typeof value === "object" && value !== null && "action" in value ? value.action : undefined;
-}
 function has(value, key) {
     return typeof value === "object" && value !== null && Object.hasOwn(value, key);
 }
@@ -46,7 +40,7 @@ export function parseBotGitLabConnectionRequest(value) {
         case "view":
         case "test": return platformExact(value, { action: literal(action), instanceId }) ? value : null;
         case "disconnect": return platformExact(value, { action: literal(action), instanceId, revision }) ? value : null;
-        case "toggle": return platformExact(value, { action: literal(action), instanceId, revision, botEnabled: boolean }) ? value : null;
+        case "toggle": return platformExact(value, { action: literal(action), instanceId, revision, botEnabled: bool }) ? value : null;
         case "connect": return platformExact(value, {
             action: literal(action), baseUrl: url, accessToken: token, ...(has(value, "alias") ? { alias } : {}),
         }) ? value : null;
@@ -59,7 +53,7 @@ export function parseBotCTeamConnectionRequest(value) {
         case "view":
         case "test": return platformExact(value, { action: literal(action) }) ? value : null;
         case "disconnect": return platformExact(value, { action: literal(action), revision }) ? value : null;
-        case "toggle": return platformExact(value, { action: literal(action), revision, botEnabled: boolean }) ? value : null;
+        case "toggle": return platformExact(value, { action: literal(action), revision, botEnabled: bool }) ? value : null;
         case "connect": return platformExact(value, { action: literal(action), accessToken: token, userId }) ? value : null;
         default: return null;
     }
@@ -71,7 +65,7 @@ export function parseBotObsidianConnectionRequest(value) {
         case "test":
         case "sync": return platformExact(value, { action: literal(action) }) ? value : null;
         case "disconnect": return platformExact(value, { action: literal(action), revision }) ? value : null;
-        case "toggle": return platformExact(value, { action: literal(action), revision, botEnabled: boolean }) ? value : null;
+        case "toggle": return platformExact(value, { action: literal(action), revision, botEnabled: bool }) ? value : null;
         case "update_policy": return platformExact(value, { action: literal(action), revision, writePolicy }) ? value : null;
         case "connect": return platformExact(value, {
             action: literal(action), remoteUrl: httpsUrl, accessToken: token, branch,
@@ -82,7 +76,7 @@ export function parseBotObsidianConnectionRequest(value) {
         default: return null;
     }
 }
-const viewFields = { botEnabled: boolean, revision, state };
+const viewFields = { botEnabled: bool, revision, state: connectionState };
 const gitlabView = (value) => platformExact(value, { ...viewFields, instanceId, baseUrl: url, alias: nullable(alias) });
 const cteamView = (value) => platformExact(value, { ...viewFields, userId });
 const obsidianView = (value) => platformExact(value, {

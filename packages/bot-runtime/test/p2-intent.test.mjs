@@ -224,6 +224,23 @@ test("dynamic projection preserves the authorized Computer family and browser ac
   assert.deepEqual(Object.keys(personal.project("点击“确定”", scope, false).tools), guiExpected);
 });
 
+test("static and dynamic service projections require a bounded action enum and never widen a read", async () => {
+  const { tools, project } = fixture(false);
+  const execute = async input => input;
+  tools.bot_mail = { inputSchema: z.strictObject({ action: z.string() }), execute };
+  tools.bot_google_workspace = { inputSchema: z.strictObject({ service: z.enum(["gmail", "calendar"]),
+    action: z.enum(["read", "search", "send", "delete_event"]), body: z.string().optional() }), execute };
+  for (const dynamic of [false, true]) {
+    const selected = project("查看 Google 日历", scope, dynamic).tools;
+    assert.equal(selected.bot_mail, undefined);
+    const calendar = selected.bot_google_workspace;
+    await calendar.execute({ service: "calendar", action: "read" });
+    await assert.rejects(calendar.execute({ service: "gmail", action: "read" }), { code: "permission/denied" });
+    await assert.rejects(calendar.execute({ service: "calendar", action: "delete_event" }), { code: "permission/denied" });
+    await assert.rejects(calendar.execute({ service: "calendar", action: "read", body: "unexpected" }), { code: "permission/denied" });
+  }
+});
+
 test("approved connectors still limit CLI commands and Google services by intent", async () => {
   const { tools, project } = fixture();
   const execute = async input => input;

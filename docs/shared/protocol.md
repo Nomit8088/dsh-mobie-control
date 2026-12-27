@@ -105,6 +105,8 @@
 
 源码依据：[常量](../../packages/mobile-protocol/src/constants.ts)、[帧](../../packages/mobile-protocol/src/frames.ts)、[签名](../../packages/mobile-protocol/src/sign.ts)、[端点校验](../../packages/mobile-protocol/src/tailnet.ts)。
 
+Bot 连接器沿用各自的动作与能力标记。[共用字段校验](../../packages/mobile-protocol/src/bot-fields.ts)要求 `action` 是对象自身可枚举的数据字段，`revision` 是正安全整数。授权尝试的 `expired`、`cancelled` 等终态和连接本身的 `reauthorize` 分别处理。新增动作须在对应解析器列全允许的字段，并回归[跨连接器契约](../../packages/mobile-protocol/test/bot-app-connections.test.mjs)。
+
 ### Mac 专属浏览器扩展
 
 `bot/v1/computer` 的既有上下文和开流结果不变。Daemon 的反向桥 `hello.browserReady` 告知 Runtime 是否支持 `computer/browser`。Runtime 绑定账号、Bot 和话题，发送[受限操作](../../packages/mobile-protocol/src/bot-computer.ts)，取消和超时时按原请求 ID 发 `rpc_cancel`。浏览器审批仅能由 Runtime 写入 `approved`，手机管理操作与模型可调用的动作分开校验。

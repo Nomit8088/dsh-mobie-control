@@ -416,6 +416,8 @@ export declare class BotLedger {
     } | null;
     private mapScheduleRow;
     validateCronCadence(cron: string, minScheduleIntervalSec?: number): number;
+    /** Called inside the same transaction as the reservation. Pending creates and resumes share the account limit. */
+    private checkScheduleCapacity;
     /**
      * Reserves an authoritative schedule slot in `ledger.sqlite` BEFORE creating
      * the row in Mastra (`mastra.sqlite`), enforcing active count and cadence quotas.
@@ -448,21 +450,26 @@ export declare class BotLedger {
         status?: BotScheduleLedgerStatus;
         now?: number;
     }): void;
-    activateSchedule(scheduleId: string, targetStatus?: "active" | "paused" | "completed", now?: number): void;
+    activateSchedule(scheduleId: string, targetStatus?: "active" | "paused" | "completed", now?: number, recovered?: {
+        name?: string;
+        cron?: string;
+        runAt?: number;
+    }): boolean;
     updateScheduleOwnership(scheduleId: string, botId: string, accountId: string, patch: {
         name?: string;
         cron?: string;
         runAt?: number;
-        status?: "active" | "paused";
+        status?: "active" | "paused" | "pending" | "completed";
     }, quotas?: {
         maxActiveSchedules?: number;
         minScheduleIntervalSec?: number;
         now?: number;
+        expectedStatus?: BotScheduleLedgerStatus;
     }): BotScheduleOwnerRow;
     getScheduleOwner(scheduleId: string): BotScheduleOwnerRow | null;
     listSchedulesForUser(botId: string, accountId: string): BotScheduleOwnerRow[];
     listPendingSchedules(): BotScheduleOwnerRow[];
-    markScheduleStatus(scheduleId: string, status: BotScheduleLedgerStatus, now?: number): void;
+    markScheduleStatus(scheduleId: string, status: BotScheduleLedgerStatus, now?: number, expected?: BotScheduleLedgerStatus): boolean;
     suspendUserSchedules(botId: string, accountId: string, status?: "paused" | "revoked", now?: number): string[];
     suspendAccountSchedules(accountId: string, status?: "paused" | "revoked", now?: number): string[];
     revokeUserGrant(botId: string, accountId: string, nextGrantEpoch: number, now?: number): void;

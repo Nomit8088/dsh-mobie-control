@@ -785,17 +785,11 @@ final class WindowManager {
     }
 
     // Pin the entire keyboard operation to one verified focused owned instance.
-    func sender(at point: CGPoint? = nil, end: CGPoint? = nil, select: Bool = false) throws -> (CGEvent, CGPoint?) throws -> Void {
-        if let point {
-            let target = try mouseTarget(at: point, end: end, select: select)
-            return { event, explicitPoint in
-                try target.send(event, explicitPoint ?? point)
-            }
-        }
+    func keyboardSender() throws -> (CGEvent) throws -> Void {
         guard let key = selected, let candidate = owned[key] else { throw denied }
         let window = try verified(candidate)
         let ticket = currentTicket
-        return { [self] event, _ in
+        return { [self] event in
             let target = try verified(window)
             guard let focused = attribute(AXUIElementCreateApplication(target.id.pid), kAXFocusedWindowAttribute),
                   CFEqual(focused, target.element) else { throw denied }
@@ -1013,13 +1007,13 @@ final class InputManager {
         guard CGPreflightPostEventAccess(), let source = CGEventSource(stateID: .privateState) else {
             throw HelperError("computer/permission-missing", "PostEvent access unavailable")
         }
-        let send = try windows.sender()
+        let send = try windows.keyboardSender()
         let invalid = HelperError("computer/invalid-argument", "Invalid keyboard operation")
         func emit(_ code: CGKeyCode, _ down: Bool, flags: CGEventFlags = [], units: [UInt16] = []) throws {
             guard let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else { throw invalid }
             event.flags = flags
             if !units.isEmpty { event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units) }
-            try send(event, nil)
+            try send(event)
         }
         switch action {
         case "type":

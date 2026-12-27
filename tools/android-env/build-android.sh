@@ -76,32 +76,8 @@ if [ -f "$platform_env_file" ]; then
     esac
   done < <(grep -E '^(EXPO_PUBLIC_PLATFORM_ORIGIN|EXPO_PUBLIC_PLATFORM_ID)=' "$platform_env_file" 2>/dev/null || true)
 fi
-missing_platform=""
-[ -n "${EXPO_PUBLIC_PLATFORM_ORIGIN:-}" ] || missing_platform="EXPO_PUBLIC_PLATFORM_ORIGIN"
-[ -n "${EXPO_PUBLIC_PLATFORM_ID:-}" ] || missing_platform="${missing_platform:+$missing_platform, }EXPO_PUBLIC_PLATFORM_ID"
-if [ -n "$missing_platform" ]; then
-  cat >&2 <<EOF
-missing platform bootstrap value(s): $missing_platform
-The managed App cannot start without them. Provide them in the environment:
-
-  EXPO_PUBLIC_PLATFORM_ORIGIN=https://<public-gateway-origin> \\
-  EXPO_PUBLIC_PLATFORM_ID=<gateway keyset issuer> \\
-    tools/android-env/build-android.sh
-
-or put those two lines in $toolchain/platform.env (mode 600), or point
-CETUS_PLATFORM_ENV_FILE at another file containing them.
-EOF
-  exit 1
-fi
-case "$EXPO_PUBLIC_PLATFORM_ORIGIN" in
-  https://*[!/]*) : ;;
-  *) echo "EXPO_PUBLIC_PLATFORM_ORIGIN must be a lowercase https origin without a trailing slash: $EXPO_PUBLIC_PLATFORM_ORIGIN" >&2; exit 1 ;;
-esac
-if [ "$EXPO_PUBLIC_PLATFORM_ORIGIN" != "$(printf '%s' "$EXPO_PUBLIC_PLATFORM_ORIGIN" | tr 'A-Z' 'a-z')" ]; then
-  echo "EXPO_PUBLIC_PLATFORM_ORIGIN must be lowercase: $EXPO_PUBLIC_PLATFORM_ORIGIN" >&2; exit 1
-fi
 export EXPO_PUBLIC_PLATFORM_ORIGIN EXPO_PUBLIC_PLATFORM_ID
-echo "=== platform origin: $EXPO_PUBLIC_PLATFORM_ORIGIN (id ${EXPO_PUBLIC_PLATFORM_ID:0:10}…) ==="
+node "$repo_root/tools/android-env/check-platform-bundle.mjs"
 
 export JAVA_HOME="$jdk"
 export ANDROID_HOME="$sdk"

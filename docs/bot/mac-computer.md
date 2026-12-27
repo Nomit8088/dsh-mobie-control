@@ -118,6 +118,8 @@
 
 ### 3.1 典型交互生命周期
 
+[守护进程](../../packages/mac-computer-daemon/src/reverse-bridge.ts)通过回环连接在握手及心跳时报告未消费票据与活动流的会话 ID。[节点](../../packages/bot-runtime/src/computer-bridge.ts)据此核对升级忙闲状态。票据过期只影响首次连接，已在观看的流保持有效。签票期间暂缓对账，未确认撤销的流继续计忙。旧守护进程缺少快照时，须取得明确的关闭回执。设备或 Bot 授权变化只撤销对应主体的旧代次，整账号停用仍撤销该账号全部会话。
+
 1. **Bot 自主执行（对话态）**：
    - Admin 在 `BotChatScreen` 发消息（例如：“查看我 Mac mini 磁盘余量并打开浏览器查一下某某页面，到登录页叫我”）。
    - `MastraEngine` 校验账号为已授权 `admin`、所选模型支持 `image`、且宿主机 daemon 在线后，在系统提示词注入精简的 `MacHostProfile` 摘要，并挂载 `bot_computer_*` 工具。

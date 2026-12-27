@@ -4,7 +4,7 @@
  * extracted from Bridge.handleRequest.
  */
 import { BridgeError, CAP_DEV_PREVIEW, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE, CAP_NOTIFICATION_SUBSCRIBE, CAP_PLUGIN_INTERACTIONS, makeResOk, parseDevPreviewCloseArgs, parseDevPreviewOpenArgs, parseDevPreviewPortsArgs, parseDevPreviewRenewArgs, parseNotificationSubscribeArgs, parsePluginInteractionsCancelArgs, parsePluginInteractionsInvokeArgs, parsePluginInteractionsListArgs, } from "@dsh-mobile/protocol";
-import { optionalNumber, optionalString, parseAttachmentBeginArgs, parseAttachmentChunkArgs, parseDeliverableTarget, parseFilePurpose, parseUploadId, previewVersions, previewWindow, requireString, } from "./bridge-rpc-helpers.js";
+import { optionalNumber, optionalString, parseAttachmentBeginArgs, parseAttachmentChunkArgs, parseDeliverableTarget, parseFilePurpose, parsePendingResponse, parseUploadId, previewVersions, previewWindow, requireString, } from "./bridge-rpc-helpers.js";
 export async function dispatchExtensionRpc(ctx, connection, frame) {
     const { id, method, args } = frame;
     switch (method) {
@@ -182,15 +182,8 @@ export async function dispatchExtensionRpc(ctx, connection, frame) {
             };
             const pending = ctx.pending();
             const deviceId = connection.deviceId ?? "";
-            if (method === "approval/respond") {
-                const value = requireString(args, "value");
-                if (value !== "allowed-once" && value !== "rejected")
-                    throw new BridgeError("protocol/args-invalid", "approval value must be allowed-once or rejected");
-                return makeResOk(id, await pending.respond(deviceId, connection.bindingId, pendingId, "approval", { value }, authorize, undefined, value === "allowed-once" ? beforeAnswer : undefined));
-            }
-            if (!Array.isArray(args.answers))
-                throw new BridgeError("protocol/args-invalid", "answers must be an array");
-            return makeResOk(id, await pending.respond(deviceId, connection.bindingId, pendingId, "question", { answers: args.answers }, authorize, undefined, beforeAnswer));
+            const { kind, payload } = parsePendingResponse(method, args, "exclusive");
+            return makeResOk(id, await pending.respond(deviceId, connection.bindingId, pendingId, kind, payload, authorize, undefined, kind === "approval" && payload.value === "rejected" ? undefined : beforeAnswer));
         }
         case "dev-preview/ports":
         case "dev-preview/open":

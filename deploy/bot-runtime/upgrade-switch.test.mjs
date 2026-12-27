@@ -17,7 +17,7 @@ const token = Buffer.alloc(32, 1).toString('base64url');
 const cliError = code => { throw Object.assign(new Error(code), { code }); };
 
 // Emulate the Docker CLI and loopback responses only. The gate, override, SQLite snapshot and restore are real.
-function fixture(t, fault = '') {
+function fixture(t, fault = '', keys = '') {
   const root = mkdtempSync(join(tmpdir(), 'switch-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const [gateDir, restoreDir, stateDir, configDir, dataDir] = ['gate', 'points', 'state', 'config', 'volume'].map(name => {
@@ -28,6 +28,15 @@ function fixture(t, fault = '') {
   writeFileSync(gatePath, 'serving');
   writeFileSync(join(gateDir, 'token'), token, { mode: 0o640 });
   writeFileSync(configPath, JSON.stringify({ nodeId: 'test' }));
+  const keyEnv = keys ? {
+    BOT_CONNECTOR_ENCRYPTION_KEY_FILE: keys === 'outside' ? '/opt/custom/main.key' : '/etc/cetus-bot/main.key',
+    BOT_GOOGLE_ENCRYPTION_KEY_FILE: '/etc/cetus-bot/google.key',
+  } : {};
+  const localKeys = {};
+  for (const [name, path] of Object.entries(keyEnv)) {
+    localKeys[name] = join(configDir, basename(path));
+    writeFileSync(localKeys[name], Buffer.alloc(32, name.includes('GOOGLE') ? 2 : 3).toString('base64url'));
+  }
   const db = new DatabaseSync(join(dataDir, 'ledger.sqlite'));
   db.exec('CREATE TABLE tasks(id INTEGER PRIMARY KEY)'); db.close();
   const marker = join(dataDir, 'marker'); writeFileSync(marker, 'original');
@@ -83,7 +92,7 @@ function fixture(t, fault = '') {
         assert.deepEqual(model, { services: { 'bot-runtime': { image: desired } } });
       }
       if (args.includes('config')) return JSON.stringify({ volumes: { data: { name: 'bot-data' } }, services: { 'bot-runtime': {
-        image: desired, restart, deploy: { replicas: 1 }, dns: ['1.1.1.1'], environment: { BOT_DATA_DIR: '/var/lib/cetus-bot' },
+        image: desired, restart, deploy: { replicas: 1 }, dns: ['1.1.1.1'], environment: { BOT_DATA_DIR: '/var/lib/cetus-bot', ...keyEnv },
         ports: (drift === 'omit-port' ? [8788, 17991] : [8788, 17991, 8789]).map(port => ({ host_ip: '127.0.0.1',
           target: port, published: port === 8789 ? '18789' : String(port) })),
         tmpfs: Object.entries(serviceTmpfs(false)).map(([target, opts]) => `${target}:${opts}`),
@@ -131,7 +140,9 @@ function fixture(t, fault = '') {
       return JSON.stringify([{ Id: id, Image: image(ref), State: { Status: state, Running: state === 'running' },
         Config: { User: '10001:10001', Image: fault === 'tag' ? 'bot:latest' : ref,
           Labels: { 'com.docker.compose.project.config_files': (fault === 'omitted' ? files.slice(1) : files).join(',') },
-          Env: ['BOT_DATA_DIR=/var/lib/cetus-bot', 'BOT_CONFIG_PATH=/etc/cetus-bot/bots.json', 'BOT_UPGRADE_GATE_FILE=/run/cetus-upgrade/gate'] },
+          Env: ['BOT_DATA_DIR=/var/lib/cetus-bot', 'BOT_CONFIG_PATH=/etc/cetus-bot/bots.json', 'BOT_UPGRADE_GATE_FILE=/run/cetus-upgrade/gate',
+            ...Object.entries(keyEnv).map(([name, path]) => `${name}=${path}`),
+            ...(keys === 'duplicate' ? ['BOT_GOOGLE_ENCRYPTION_KEY_FILE=/etc/cetus-bot/other.key'] : [])] },
         HostConfig: { Dns: fault === 'drift' ? [] : ['1.1.1.1'], ReadonlyRootfs: true, CapDrop: ['ALL'],
           Tmpfs: serviceTmpfs(true), Mounts: drift === 'long-missing' ? [dataMount] : [dataMount, tmpfs],
           SecurityOpt: ['no-new-privileges:true'], PortBindings: configured }, NetworkSettings: { Ports: state === 'created' ? {} : actual },
@@ -161,7 +172,19 @@ function fixture(t, fault = '') {
       return id;
     }
     assert.equal(args[0], 'run'); assert(args.includes(mode === 'serving' && ref === next ? next : old) && args.includes('--read-only') && args.includes('none'));
+    const expected = args.includes('verify') ? [] : Object.entries(localKeys);
+    assert.equal(args.filter(s => s === '--env').length, expected.length);
+    for (const [i, [name, source]] of expected.entries()) {
+      const target = `/etc/cetus-bot/.restore-key-${i}`;
+      assert(args.includes(`type=bind,source=${source},target=${target},readonly`));
+      assert(args.includes(`${name}=${target}`));
+      assert(!args.join(' ').includes(readFileSync(source, 'utf8')));
+    }
     if (args.includes('-e')) {
+      if (keys === 'legacy-tool') {
+        assert(args.at(-1).includes('tool.externalCredentialFacts'));
+        cliError('upgrade/docker-failed');
+      }
       if (!history.includes('stop')) {
         assert(args.includes('type=volume,source=bot-data,target=/var/lib/cetus-bot,readonly,volume-nocopy'));
         if (fault === 'missing-component') cliError('upgrade/docker-failed');
@@ -171,7 +194,7 @@ function fixture(t, fault = '') {
     }
     assert.notEqual(state, 'running');
     const point = join(restoreDir, basename(args.find(v => v.startsWith('/points/'))));
-    const params = { dataDir, configPath, runtimeVersion: '1.0.0', allowAbsent: options.allowAbsent };
+    const params = { dataDir, configPath, runtimeVersion: '1.0.0', allowAbsent: options.allowAbsent, env: localKeys };
     if (args.includes('create')) {
       if (fault === 'create') cliError('upgrade/docker-failed');
       history.push('create'); const p = await createBotRestorePoint({ ...params, outputDir: point });
@@ -185,6 +208,7 @@ function fixture(t, fault = '') {
       return JSON.stringify({ id: p.manifest.id, versions: p.manifest.versions, manifestSha256: p.manifestSha256 });
     }
     history.push('restore'); assert(args.includes('restore'));
+    if (keys === 'rotated') writeFileSync(localKeys.BOT_GOOGLE_ENCRYPTION_KEY_FILE, Buffer.alloc(32, 4).toString('base64url'));
     const p = await restoreBotRestorePoint({ ...params, restorePoint: point });
     return JSON.stringify({ restorePointId: p.restorePointId, state: p.journal.state });
   }
@@ -241,6 +265,30 @@ for (const at of ['rollback-report', 'candidate-stop', 'reverify', 'before-resto
     assert.equal(f.sentinel(), 1);
     assert(!f.history.some(step => ['restore', 'start-old', 'resume'].includes(step)));
     assert.equal(f.history.at(-1), 'business-write');
+  });
+}
+
+test('external keys are mounted individually and read-only for snapshot and rollback, never for offline verification', async t => {
+  const f = fixture(t, 'health', 'both');
+  assert.equal((await f.execute()).phase, 'rolled-back');
+  assert.equal(f.marker(), 'original');
+});
+
+test('a changed external key blocks rollback even if the last config probe succeeded', async t => {
+  const f = fixture(t, 'health', 'rotated');
+  assert.equal((await f.execute()).phase, 'unknown');
+  assert.equal(f.gate(), 'isolated');
+  assert(!f.history.includes('start-old'));
+  assert.equal(f.marker(), 'migration');
+});
+
+for (const keys of ['outside', 'duplicate', 'legacy-tool']) {
+  test(`external key layout ${keys} is refused before drain`, async t => {
+    const f = fixture(t, '', keys);
+    await assert.rejects(f.inspect());
+    assert.equal((await f.execute()).phase, 'unknown');
+    assert.deepEqual(f.history, ['draining']);
+    assert.equal(f.gate(), 'serving');
   });
 }
 

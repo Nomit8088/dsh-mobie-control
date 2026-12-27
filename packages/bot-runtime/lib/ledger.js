@@ -1914,6 +1914,18 @@ export class BotLedger {
         }
         return intervalSec;
     }
+    /** Called inside the same transaction as the reservation. Pending creates and resumes share the account limit. */
+    checkScheduleCapacity(accountId, maxActive, scheduleId) {
+        const { cnt } = this.#db.prepare(`
+      SELECT COUNT(*) AS cnt FROM bot_schedules
+      WHERE account_id = ? AND status IN ('pending', 'active') AND schedule_id != ?
+    `).get(accountId, scheduleId);
+        if (cnt >= maxActive) {
+            throw new BotError("schedule/quota-exceeded", `active schedule limit (${maxActive}) reached`, {
+                limit: maxActive, active: cnt,
+            });
+        }
+    }
     /**
      * Reserves an authoritative schedule slot in `ledger.sqlite` BEFORE creating
      * the row in Mastra (`mastra.sqlite`), enforcing active count and cadence quotas.
@@ -1927,18 +1939,7 @@ export class BotLedger {
         }
         return this.runTransaction(() => {
             if ((input.targetStatus ?? "active") === "active") {
-                const countRow = this.#db
-                    .prepare(`
-            SELECT COUNT(*) AS cnt FROM bot_schedules
-            WHERE account_id = ? AND status IN ('pending', 'active')
-          `)
-                    .get(input.accountId);
-                if (countRow.cnt >= maxActive) {
-                    throw new BotError("schedule/quota-exceeded", `active schedule limit (${maxActive}) reached`, {
-                        limit: maxActive,
-                        active: countRow.cnt,
-                    });
-                }
+                this.checkScheduleCapacity(input.accountId, maxActive, input.scheduleId);
             }
             this.#db
                 .prepare(`
@@ -1981,11 +1982,17 @@ export class BotLedger {
       `)
             .run(input.scheduleId, input.botId, input.accountId, input.agentId, input.threadId, input.resourceId, input.name ?? null, input.cron ?? null, input.runAt ?? null, input.status ?? "active", ts, ts);
     }
-    activateSchedule(scheduleId, targetStatus = "active", now = Date.now()) {
-        this.#db
-            .prepare("UPDATE bot_schedules SET status = ?, updated_at = ? WHERE schedule_id = ?")
-            .run(targetStatus, now, scheduleId);
+    activateSchedule(scheduleId, targetStatus = "active", now = Date.now(), recovered) {
+        // A pending slot already holds capacity. After a crash, use the timer's acknowledged fields.
+        const result = this.#db.prepare(`
+      UPDATE bot_schedules SET status = ?, updated_at = ?, name = COALESCE(?, name),
+        cron = COALESCE(?, cron), run_at = COALESCE(?, run_at)
+      WHERE schedule_id = ? AND status = 'pending'
+    `).run(targetStatus, now, recovered?.name ?? null, recovered?.cron ?? null, recovered?.runAt ?? null, scheduleId);
+        if (!result.changes)
+            return false;
         this.notifyUsageChanged();
+        return true;
     }
     updateScheduleOwnership(scheduleId, botId, accountId, patch, quotas = {}) {
         const now = quotas.now ?? Date.now();
@@ -1999,19 +2006,12 @@ export class BotLedger {
             if (!owner || owner.status === "deleted") {
                 throw new BotError("schedule/not-found");
             }
-            if (owner.botId !== botId || owner.accountId !== accountId) {
+            if (owner.botId !== botId || owner.accountId !== accountId || owner.status === "revoked" ||
+                (quotas.expectedStatus !== undefined && owner.status !== quotas.expectedStatus)) {
                 throw new BotError("schedule/forbidden");
             }
-            if (patch.status === "active" && owner.status !== "active") {
-                const countRow = this.#db
-                    .prepare(`
-            SELECT COUNT(*) AS cnt FROM bot_schedules
-            WHERE account_id = ? AND status IN ('pending', 'active') AND schedule_id != ?
-          `)
-                    .get(accountId, scheduleId);
-                if (countRow.cnt >= maxActive) {
-                    throw new BotError("schedule/quota-exceeded", `active schedule limit (${maxActive}) reached`);
-                }
+            if ((patch.status === "pending" || patch.status === "active") && owner.status !== "active") {
+                this.checkScheduleCapacity(accountId, maxActive, scheduleId);
             }
             const nextName = patch.name !== undefined ? patch.name : owner.name;
             const nextCron = patch.cron !== undefined ? patch.cron : owner.cron;
@@ -2057,11 +2057,14 @@ export class BotLedger {
             .all();
         return rows.map(r => this.mapScheduleRow(r));
     }
-    markScheduleStatus(scheduleId, status, now = Date.now()) {
-        this.#db
-            .prepare("UPDATE bot_schedules SET status = ?, updated_at = ? WHERE schedule_id = ?")
-            .run(status, now, scheduleId);
+    markScheduleStatus(scheduleId, status, now = Date.now(), expected) {
+        const result = this.#db
+            .prepare("UPDATE bot_schedules SET status = ?, updated_at = ? WHERE schedule_id = ? AND (? IS NULL OR status = ?)")
+            .run(status, now, scheduleId, expected ?? null, expected ?? null);
+        if (!result.changes)
+            return false;
         this.notifyUsageChanged();
+        return true;
     }
     suspendUserSchedules(botId, accountId, status = "paused", now = Date.now()) {
         const ids = this.runTransaction(() => {

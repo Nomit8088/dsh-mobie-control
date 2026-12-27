@@ -1,4 +1,4 @@
-import { isPlatformBase64url, platformExact, platformInteger } from "./platform.js";
+import { actionOf, attemptId, attemptState, connectionState, exact, literal, revision } from "./bot-fields.js";
 export const BOT_CAP_GOOGLE_CONNECTION = "bot/v1/google-connection";
 export const BOT_GOOGLE_CALLBACK_PATH = "/oauth/google/callback";
 export const BOT_GOOGLE_SERVICES = ["gmail", "calendar", "drive"];
@@ -12,21 +12,13 @@ export function isBotGoogleService(value) {
 }
 export const isConnectionSearchQuery = (value) => typeof value === "string" && value.trim().length > 0 && value.length <= 200 && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(value);
 const services = (value) => Array.isArray(value) && value.length <= BOT_GOOGLE_SERVICES.length && value.every(isBotGoogleService) && new Set(value).size === value.length;
-const revision = (value) => typeof value === "number" && platformInteger(value) && value > 0;
-function exact(value, fields) {
-    return platformExact(value, fields);
-}
-const attemptId = (value) => isPlatformBase64url(value, 16);
-const literal = (expected) => (value) => value === expected;
 const connection = (value) => value === null || (exact(value, {
     email: (email) => typeof email === "string" && email.length <= 254 && /^[^\s\p{Cc}]+@[^\s\p{Cc}]+$/u.test(email),
     revision,
-    state: (state) => state === "connected" || state === "reauthorize",
+    state: connectionState,
     services,
     grantedServices: services,
 }) && value.grantedServices.every(service => value.services.includes(service)));
-const attemptState = (value) => value === "pending" || value === "connected" || value === "failed" || value === "expired" || value === "cancelled";
-const actionOf = (value) => typeof value === "object" && value !== null && "action" in value ? value.action : undefined;
 export function parseBotGoogleConnectionRequest(value) {
     const action = actionOf(value);
     switch (action) {

@@ -91,6 +91,8 @@ pwsh -File tools/android-env/build-android.ps1 -Release
 
 直接调用原生构建脚本或启动 Metro 前，先重建修改过的查看器资源。调试 APK 使用 `-Install` 显式安装。产物通常位于 `apps/mobile/android/app/build/outputs/apk/{debug,release}/`。构建脚本将 Git 短提交号和 UTC 构建时间注入 `EXPO_PUBLIC_CETUS_BUILD`，在“关于”和本地诊断预览中可核对。Android 更新仍按 `versionCode` 判定。
 
+Windows 的 `-Release` 或 `assembleRelease` 与 macOS 使用[同一套托管配置检查](../../tools/android-env/check-platform-bundle.mjs)。构建前提供 `EXPO_PUBLIC_PLATFORM_ORIGIN` 和 `EXPO_PUBLIC_PLATFORM_ID`，也可用 `CETUS_PLATFORM_ENV_FILE` 指向每行一个 `名称=值` 的文件。构建后从 APK 读取 `assets/index.android.bundle` 确认两项值已嵌入，Windows 需要 `tar.exe`，macOS 需要 `unzip`。此检查不验证签名或平台是否在线。
+
 ### macOS 与外置磁盘工具链
 
 Windows 之外可用 [`build-android.sh`](../../tools/android-env/build-android.sh) 在 macOS 构建 Release APK。JDK、Android SDK、NDK、Go 与 Gradle 缓存都放在仓库外的一个目录，可整体置于外置 APFS 磁盘（默认 `CETUS_TOOLCHAIN=/Volumes/EXT-1TB/android-toolchain`，目录布局与一次性安装命令见[构建环境说明](../../tools/android-env/README.md#macos-and-external-toolchains)）。本机实际的工具链路径、版本和 `env.sh` 入口见[本机 macOS 工具链](../shared/local-toolchain.md)。
@@ -102,13 +104,17 @@ CETUS_GRADLE_MIRROR=https://mirrors.cloud.tencent.com/gradle \
   tools/android-env/build-android.sh
 ```
 
-两个平台值也可以用 `$CETUS_TOOLCHAIN/platform.env`（或 `CETUS_PLATFORM_ENV_FILE` 指定的文件）提供。构建脚本在缺值时直接失败：托管 App 没有平台配置会停在“平台配置或安全存储不可用”，而不是登录页。`platformId` 是 Gateway 首次启动生成的 keyset issuer，可从部署机 `platform_meta.issuer` 或同 origin 的 `GET /api/v1/trust/keys` 读取。
+macOS 默认还会读取 `$CETUS_TOOLCHAIN/platform.env`。`platformId` 是 Gateway 首次启动生成的 keyset issuer，可从部署机 `platform_meta.issuer` 或同 origin 的 `GET /api/v1/trust/keys` 读取。
 
 脚本构建固定的 tailnet AAR、执行 `expo prebuild`、用 `apps/mobile/keystore.properties` 签名 `assembleRelease`，核对证书与 `versionCode` 后把 APK 和 SHA-256 写入 `$CETUS_TOOLCHAIN/out/`。签名密钥不入库：Android 只允许同一密钥覆盖升级，更换密钥必须先卸载（会清除 Keystore 包裹的设备身份并要求重新接入）。未配置密钥、缺少 SDK 组件或 `DSH_REQUIRE_RELEASE_SIGNING=1` 未满足时脚本直接失败。APK 构建通过不包含真机安装、相机或键盘验收。
 
 ## 平台登录、手机接入与托管连接
 
 构建时同时设置 `EXPO_PUBLIC_PLATFORM_ORIGIN` 和 `EXPO_PUBLIC_PLATFORM_ID`，分别指定公网 HTTPS origin 和 Gateway 平台标识。配置或安全存储不可用时显示初始化错误。平台 HTTPS 走 Android 系统网络，执行系统 CA 与主机名校验并拒绝重定向。业务使用绑定中的地址与 SPKI 经内嵌 Tailnet 连接精确的 `/mobile/v3`。
+
+[启动装配](../../apps/mobile/src/bootstrap.ts)区分安装包缺参数、平台地址非法和平台服务初始化失败。前两种需核对安装包，后一种先检查设备安全存储并重试。[托管连接](../../apps/mobile/src/store/platform-business/host-connector.ts)负责校时、握手与 503 退避，[账号客户端](../../apps/mobile/src/agent/platform-account.ts)负责合并请求及旧网关回退。仅在尚未发送握手且主体、代次和期限均有效时复用租约。连接池仍按电脑和登记隔离。
+
+连接器详情页与列表共用 [BotStore](../../apps/mobile/src/store/bot-store.ts) 的会话、有效期和能力判断。RPC 发出和响应时均复核原连接，具体服务另查节点标记。任务文件在[聊天页](../../apps/mobile/src/screens/BotChatScreen.tsx)预览、重试和选择保存目录后继续校验原任务。撤权或切换任务使未完成的操作失效，已导出到用户目录的副本独立保留。
 
 [App 入口](../../apps/mobile/App.tsx)负责启动的加载、就绪和失败状态。必需依赖初始化失败时，启动页会让出界面并提供重试。手机接入后，[可选 APK 更新初始化](../../apps/mobile/src/store/store.ts)在后台读取本机下载信息，监听或恢复异常不阻塞首页。App 回到前台时会重试缺失的监听，并重新读取下载状态。
 

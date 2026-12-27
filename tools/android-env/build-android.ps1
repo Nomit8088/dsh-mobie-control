@@ -20,6 +20,20 @@ $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $appRoot = Join-Path $repoRoot 'apps\mobile'
+$releaseApk = if ($Task) { $Task -match '(^|:)assembleRelease$' } else { $Release -and -not $Install }
+if ($releaseApk) {
+  if ($env:CETUS_PLATFORM_ENV_FILE) {
+    foreach ($line in (Get-Content -LiteralPath $env:CETUS_PLATFORM_ENV_FILE)) {
+      if ($line -cmatch '^(EXPO_PUBLIC_PLATFORM_ORIGIN|EXPO_PUBLIC_PLATFORM_ID)=(.*)$' -and
+          -not [Environment]::GetEnvironmentVariable($Matches[1])) {
+        [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2])
+      }
+    }
+  }
+  $bundleCheck = Join-Path $PSScriptRoot 'check-platform-bundle.mjs'
+  & node $bundleCheck
+  if ($LASTEXITCODE -ne 0) { throw 'Invalid managed App platform configuration' }
+}
 
 # Expo inlines this public label into the JS bundle used for acceptance builds.
 $sourceRevision = git -C $repoRoot rev-parse --short=10 HEAD
@@ -85,8 +99,13 @@ try {
     & .\gradlew.bat $gradleTask -x lint
     if ($LASTEXITCODE -ne 0) { throw "gradle $gradleTask failed ($LASTEXITCODE)" }
 
-    $apkDir = if ($Release) { 'app\build\outputs\apk\release' } else { 'app\build\outputs\apk\debug' }
-    $apk = Get-ChildItem $apkDir -Filter '*.apk' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($releaseApk) {
+      $apk = Get-Item -LiteralPath 'app\build\outputs\apk\release\app-release.apk'
+      & node $bundleCheck $apk.FullName
+      if ($LASTEXITCODE -ne 0) { throw 'Release APK platform configuration check failed' }
+    } else {
+      $apk = Get-ChildItem 'app\build\outputs\apk\debug' -Filter '*.apk' -ErrorAction SilentlyContinue | Select-Object -First 1
+    }
     if ($apk) { Write-Host "APK: $($apk.FullName) ($([math]::Round($apk.Length / 1MB, 1)) MB)" }
   } finally { Pop-Location }
 } finally { Pop-Location }

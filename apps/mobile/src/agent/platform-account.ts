@@ -2369,7 +2369,7 @@ export class PlatformAccountClient {
         this.activateInner(input),
       ]);
       if (!binding.ok) return binding;
-      if (!activation.ok) return activation;
+      if (!activation.ok) return { ...activation, stage: "activate" };
       return ok({ binding: binding.value, activation: activation.value, presence: null });
     };
     if (this.businessConnectUnsupported) return fallback();

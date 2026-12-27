@@ -2,11 +2,42 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   isBotVaultPath, parseBotCTeamConnectionResponse, parseBotGitLabConnectionResponse,
-  parseBotObsidianConnectionResponse, parseBotRpcArgs,
+  parseBotObsidianConnectionResponse, parseBotRpcArgs, parseBotGoogleConnectionResponse,
+  parseBotCliConnectionResponse, parseBotMailConnectionResponse, parseBotMcpConnectionResponse,
 } from "../lib/index.js";
 
 const instanceId = "0123456789abcdef0123456789abcdef";
 const credentials = { accessToken: "fixture-token" };
+
+test("connector actions use own data fields and share the same positive revision boundary", () => {
+  const invalid = { get action() { throw new Error("action getter invoked"); } };
+  for (const parse of [parseBotGoogleConnectionResponse, parseBotCliConnectionResponse, parseBotMailConnectionResponse,
+    parseBotMcpConnectionResponse, parseBotCTeamConnectionResponse, parseBotGitLabConnectionResponse, parseBotObsidianConnectionResponse]) {
+    assert.equal(parse(invalid), null);
+  }
+  for (const [kind, args] of [
+    ["google", { action: "disconnect" }], ["cli", { action: "disconnect", connector: "github" }],
+    ["mail", { action: "disconnect", provider: "qq" }], ["mcp", { action: "delete", serverId: `mcp_${"A".repeat(22)}` }],
+    ["cteam", { action: "disconnect" }], ["gitlab", { action: "disconnect", instanceId }], ["obsidian", { action: "disconnect" }],
+  ]) {
+    const method = `bot/${kind}/connection`;
+    const valid = { ...args, revision: Number.MAX_SAFE_INTEGER };
+    assert.deepEqual(parseBotRpcArgs(method, valid), valid);
+    for (const revision of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, "1"]) {
+      assert.throws(() => parseBotRpcArgs(method, { ...args, revision }), { code: "protocol/args-invalid" });
+    }
+  }
+});
+
+test("connector attempt states stay distinct from connection states", () => {
+  for (const [parse, action] of [[parseBotGoogleConnectionResponse, "status"], [parseBotCliConnectionResponse, "status"],
+    [parseBotMcpConnectionResponse, "oauth_status"]]) {
+    for (const state of ["pending", "connected", "failed", "expired", "cancelled"]) {
+      assert.deepEqual(parse({ action, state }), { action, state });
+    }
+    assert.equal(parse({ action, state: "reauthorize" }), null);
+  }
+});
 
 test("new connector RPCs accept only each action's exact fields", () => {
   const gitlab = { action: "connect", baseUrl: "https://forge.example.test", ...credentials, alias: "Fixture" };

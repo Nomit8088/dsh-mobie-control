@@ -16,12 +16,12 @@ import { PlatformTrustStore } from "../../../packages/dsh-mobile-bridge/src/plat
 import { sha256Hex, verifyEd25519 } from "../../../packages/dsh-mobile-bridge/src/platform-http.ts";
 import { trustBundleFor } from "../../../packages/dsh-mobile-bridge/test/trust-fixture.mjs";
 
-const ORIGIN = "https://gateway.fixture.example.com";
-const SOCKET_URL = "wss://gateway.fixture.ts.net/mobile/v3";
-const PLATFORM = "plat_fixture";
-const HOST_ID = `h_${"1".repeat(32)}`;
+export const ORIGIN = "https://gateway.fixture.example.com";
+export const SOCKET_URL = "wss://gateway.fixture.ts.net/mobile/v3";
+export const PLATFORM = "plat_fixture";
+export const HOST_ID = `h_${"1".repeat(32)}`;
 const DAY = 24 * 3600 * 1000;
-const id = (prefix) => `${prefix}${randomBytes(16).toString("base64url")}`;
+export const id = (prefix) => `${prefix}${randomBytes(16).toString("base64url")}`;
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest();
 
 function keypair() {
@@ -103,15 +103,17 @@ export function fixture(options = {}) {
     loginSessionId, devicePair: device.pair, now, identity: { platform, device, accountId, registrationId, loginSessionId, now } };
 }
 
-function fakeAccount(f, options = {}) {
+export function fakeAccount(f, options = {}) {
   const calls = [];
+  const diagnostics = [];
   let generation = { bootId: options.bootId ?? "boot-1", connectionGeneration: 0, taskGeneration: 0 };
   let scope = options.initialScope ?? null;
   let trusted = options.trusted !== false;
   const session = { accountId: f.accountId, deviceId: f.deviceId,
     deviceKeyFingerprint: f.deviceFingerprint, loginSessionId: f.loginSessionId };
+  const bindingFor = input => options.binding ? options.binding(input) : ok(f.verifiedBinding);
   return {
-    calls,
+    calls, diagnostics,
     getSession: () => session,
     getAuthorizedSession: () => options.authorizedSession ? options.authorizedSession(session) : session,
     getScope: () => (options.scopeOnGet ? options.scopeOnGet(scope) : scope),
@@ -125,17 +127,19 @@ function fakeAccount(f, options = {}) {
     getTrust: () => ({ keyset: f.trust.keyset }),
     getEffectiveKeyset: () => f.trust.keyset,
     sampleTrustedTime: () => ({ now: f.now, lastTrustedNow: f.now - 1000, trusted }),
-    ensureBusinessTime: async () => ({ ok: true, value: "reused" }),
-    recordConnectionDiagnostic: () => {},
+    ensureBusinessTime: async () => { calls.push("ensureBusinessTime"); return ok("reused"); },
+    recordConnectionDiagnostic: entry => diagnostics.push(entry),
     getBusinessBinding: async (input) => {
       calls.push("getBusinessBinding");
-      if (options.binding) return options.binding(input);
-      return { ok: true, value: f.verifiedBinding };
+      return bindingFor(input);
     },
-    activate: async (input) => {
-      calls.push("activate");
-      if (options.activation) return options.activation(input);
-      return { ok: true, value: { signedLease: f.leaseEnvelope, lease: f.leasePayload } };
+    prepareBusinessConnect: async input => {
+      calls.push("prepareBusinessConnect");
+      const binding = await bindingFor(input);
+      if (!binding.ok) return binding;
+      const activation = options.activation ? await options.activation(input) : ok({ signedLease: f.leaseEnvelope, lease: f.leasePayload });
+      if (!activation.ok) return { ...activation, stage: "activate" };
+      return ok({ binding: binding.value, activation: activation.value, presence: null });
     },
     acceptScope: async (next) => {
       calls.push("acceptScope");
@@ -206,6 +210,11 @@ export function makeStore(f, overrides = {}) {
   const store = new PlatformBusinessStore({
     account, platformId: PLATFORM, platformOrigin: ORIGIN, transport, notifications: overrides.notifications,
     settings: overrides.settings,
+    recent: overrides.recent,
+    onHostAccessChecked: overrides.onHostAccessChecked,
+    resolveNotificationPresentation: overrides.resolveNotificationPresentation,
+    onNotificationSignal: overrides.onNotificationSignal,
+    verifiedRegistration: overrides.verifiedRegistration,
     crypto: {
       ensureIdentity: async () => ({ deviceId: f.deviceId, publicKeyB64url: f.devicePublicKey }),
       getIdentity: async () => ({ deviceId: f.deviceId, publicKeyB64url: f.devicePublicKey }),

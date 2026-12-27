@@ -183,7 +183,9 @@ test("control-state: 30s single-use tickets expire, resist replay, and revoke by
     registrationId: "reg_1",
     authEpoch: { account: 1, node: 2, registration: 3, botGrant: 4 },
   });
+  assert.deepEqual(new Set(sm.getStreamSessionIds()), new Set([tExp.sessionId, s1.sessionId]));
   fakeNow += 30_001;
+  assert.deepEqual(sm.getStreamSessionIds(), [s1.sessionId]);
   assert.throws(
     () => sm.consumeStreamTicket(tExp.sessionId, tExp.ticket),
     (err) => err instanceof ComputerError && err.code === "computer/auth-failed",

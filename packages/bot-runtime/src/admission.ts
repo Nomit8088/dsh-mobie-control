@@ -235,7 +235,10 @@ export interface PolicyApplyDiff {
   readonly dshDispatchDisabledAccounts: readonly string[];
   readonly revokedRegistrations: ReadonlyArray<{
     readonly accountId: string;
+    readonly botId: string;
+    readonly deviceId: string;
     readonly registrationId: string;
+    readonly previousAuthEpoch: BotAuthEpoch;
     readonly authEpoch?: BotAuthEpoch;
   }>;
   readonly revokedLoginSessions: readonly string[];
@@ -571,12 +574,13 @@ export class BotAdmissionController {
     const dshDispatchDisabledAccounts = new Set<string>();
     const connectorNodeRevoked = nextPolicy.nodeStatus !== "enabled" || nextPolicy.nodeApproval !== "approved" ||
       (prevPolicy !== null && nextPolicy.nodeEpoch !== prevPolicy.nodeEpoch);
-    const revokedRegMap = new Map<string, { accountId: string; registrationId: string; authEpoch?: BotAuthEpoch }>();
-    const addRevokedReg = (accountId: string, registrationId: string, authEpoch?: BotAuthEpoch) => {
-      const k = `${accountId}\0${registrationId}`;
-      if (!revokedRegMap.has(k)) {
-        revokedRegMap.set(k, authEpoch ? { accountId, registrationId, authEpoch } : { accountId, registrationId });
-      }
+    const revokedRegMap = new Map<string, PolicyApplyDiff["revokedRegistrations"][number]>();
+    const addRevokedReg = (subject: BotSubjectEpochEntry, authEpoch?: BotAuthEpoch) => {
+      const { accountId, botId, deviceId, registrationId, authEpoch: previousAuthEpoch } = subject;
+      // A registration can have distinct grant epochs for several Bots. Retain the old tuple to revoke.
+      revokedRegMap.set(`${accountId}\0${botId}\0${deviceId}\0${registrationId}`, {
+        accountId, botId, deviceId, registrationId, previousAuthEpoch, ...(authEpoch ? { authEpoch } : {}),
+      });
     };
     if (
       this.#config.computer?.enabled === true &&
@@ -595,7 +599,7 @@ export class BotAdmissionController {
         computerDisabledAccounts.add(se.accountId);
       }
       if (se.registrationStatus !== "enabled" || se.registrationApproval !== "approved") {
-        addRevokedReg(se.accountId, se.registrationId, se.authEpoch);
+        addRevokedReg(se, se.authEpoch);
       }
     }
     if (prevPolicy) {
@@ -616,7 +620,7 @@ export class BotAdmissionController {
           nextSe.registrationApproval !== "approved" ||
           !botAuthEpochsEqual(prevSe.authEpoch, nextSe.authEpoch)
         ) {
-          addRevokedReg(prevSe.accountId, prevSe.registrationId, nextSe?.authEpoch);
+          addRevokedReg(prevSe, nextSe?.authEpoch);
         }
       }
     }

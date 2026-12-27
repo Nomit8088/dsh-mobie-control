@@ -1,7 +1,8 @@
+import { type ConnectionAttemptState } from "./bot-fields.ts";
 export declare const BOT_CAP_CLI_CONNECTORS: "bot/v1/cli-connectors";
 export declare const BOT_CLI_CONNECTORS: readonly ["github", "feishu", "wecom"];
 export type BotCliConnector = (typeof BOT_CLI_CONNECTORS)[number];
-export type BotCliAttemptState = "pending" | "connected" | "failed" | "expired" | "cancelled";
+export type BotCliAttemptState = ConnectionAttemptState;
 export interface BotCliConnectorsContext {
     readonly github?: true;
     readonly feishu?: true;

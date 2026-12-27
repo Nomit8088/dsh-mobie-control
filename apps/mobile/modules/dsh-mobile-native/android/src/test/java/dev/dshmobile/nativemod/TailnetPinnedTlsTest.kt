@@ -165,6 +165,8 @@ class TailnetPinnedTlsTest private constructor(private val certificates: Path) {
       fromClient.complete(readClientText(socket.inputStream)); finish.awaitChecked()
     }.use { h ->
       try {
+        failure("ERR_INVALID_ARGUMENT") { h.transport.openSocket(h.wss.replace("/mobile/v3", "/mobile/v2"), h.tls.pin, 1) }
+        check(h.proxy.connections.get() == 0)
         h.transport.openSocket(h.wss, h.tls.pin, 1)
         h.event("open"); check(h.event("text")["text"] == "signed-challenge-placeholder")
         h.transport.sendSocket(1, "client-proof-placeholder")

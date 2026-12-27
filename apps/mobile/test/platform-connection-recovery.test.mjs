@@ -20,7 +20,8 @@ function setup(t, options = {}) {
     queueMicrotask(() => options.afterOffer ? callbacks.onOpen() : reject());
     return { close() {}, send() { stats.sent++; reject(); } };
   };
-  const { store, account } = makeStore(f, { transport });
+  const registration = { registrationId: f.registrationId, epoch: 1 };
+  const { store, account } = makeStore(f, { transport, verifiedRegistration: () => registration });
   account.recordConnectionDiagnostic = item => stats.diagnostics.push(item);
   account.prepareBusinessConnect = async () => {
     stats.issued++;
@@ -30,7 +31,7 @@ function setup(t, options = {}) {
   const target = { hostId: f.verifiedBinding.hostId, registrationId: f.registrationId };
   const connect = () => store.connect(target);
   t.after(() => store.invalidateConnections());
-  return { f, store, account, target, stats, connect, advance(ms) { now += ms; } };
+  return { f, store, account, registration, target, stats, connect, advance(ms) { now += ms; } };
 }
 
 test("only an explicit pre-offer 503 can reuse a lease and suppress duplicate foreground and background issuance", async t => {
@@ -62,6 +63,7 @@ for (const [name, options, change] of [
   ["expired retry window", {}, h => h.advance(30_000)],
   ["expired local lease", {}, h => { h.account.canRetryBusinessLease = () => false; }],
   ["changed generation", {}, h => h.account.bumpConnection()],
+  ["new registration epoch", {}, h => h.registration.epoch++],
   ["lost host access", {}, h => h.store.reconcileHosts([])],
   ["retired login", {}, h => h.store.invalidateConnections()],
 ]) test(`discard preflight on ${name}`, async t => {
@@ -72,6 +74,15 @@ for (const [name, options, change] of [
   change?.(h);
   assert.deepEqual(await h.connect(), { ok: true });
   assert.equal(h.stats.issued, 2);
+});
+
+test("a changed registration never inherits the previous registration's backoff", async t => {
+  const h = setup(t);
+  assert.equal((await h.connect()).status, 503);
+  h.registration.epoch++;
+  assert.deepEqual(await h.connect(), { ok: true });
+  assert.equal(h.stats.issued, 2);
+  assert.equal(h.stats.dialed, 2);
 });
 
 test("invalid retry hints use five seconds, transient errors back off and hard failures stop", async t => {
@@ -91,6 +102,22 @@ test("a generation change during trusted time synchronization precludes a second
   h.advance(7000);
   h.account.ensureBusinessTime = async () => { h.account.bumpConnection(); return { ok: true, value: "synced" }; };
   assert.equal((await h.connect()).code, "stale-generation");
+  assert.equal(h.stats.dialed, 1);
+});
+
+test("a late first preflight cannot dial or carry a retry into a new generation", async t => {
+  const h = setup(t, { failures: 0 });
+  const prepare = h.account.prepareBusinessConnect;
+  h.account.prepareBusinessConnect = async () => {
+    const prepared = await prepare();
+    h.account.bumpConnection();
+    return prepared;
+  };
+  assert.equal((await h.connect()).code, "stale-generation");
+  assert.equal(h.stats.dialed, 0);
+  h.account.prepareBusinessConnect = prepare;
+  assert.deepEqual(await h.connect(), { ok: true });
+  assert.equal(h.stats.issued, 2);
   assert.equal(h.stats.dialed, 1);
 });
 

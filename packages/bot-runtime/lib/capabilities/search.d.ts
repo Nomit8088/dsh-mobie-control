@@ -76,6 +76,7 @@ export declare function createReadPublicUrlTool(params: PublicSearchToolOptions 
     text: string;
     truncated: boolean;
 }, unknown, unknown, import("@mastra/core/tools").ToolExecutionContext<unknown, unknown, unknown>, "bot_read_public_url", unknown>;
+export declare const BOT_GOOGLE_READ_ONLY_ACTIONS: readonly ["search", "read"];
 export declare function createGoogleConnectionTool(params: {
     readonly scope: BotActorScope;
     readonly ledger: BotLedger;

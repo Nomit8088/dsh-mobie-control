@@ -1,6 +1,8 @@
-import { type ReactNode } from "react";
+import { useCallback, useSyncExternalStore, type ReactNode } from "react";
 import { Modal, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 
+import type { BotStore } from "../store/bot-store.ts";
+import type { ConnectionBotTarget } from "./bot-connector-types.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { ConnectorIcon, type ConnectorIconKind } from "../ui/codex/ConnectorIcon.tsx";
 import { ChevronLeftIcon, CloseIcon } from "../ui/codex/icons.tsx";
@@ -10,6 +12,21 @@ import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
 import { screenEdges, useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 
 export type ConnectorBadgeTone = "connected" | "idle" | "warn" | "muted";
+
+const noSubscription = () => () => {};
+
+/** Browser challenges survive a renewed lease only for the same Bot and authorization epochs. */
+export function useConnectorTarget(store: BotStore | null, { nodeId, botId }: ConnectionBotTarget) {
+  const getContext = useCallback(() => {
+    const active = store?.getSnapshot().active;
+    return active?.nodeId === nodeId && active.botId === botId && active.connectionState === "connected"
+      ? active.context : null;
+  }, [store, botId, nodeId]);
+  const context = useSyncExternalStore(store?.subscribe ?? noSubscription, getContext);
+  const scope = context ? JSON.stringify([nodeId, botId, context.accountId, context.registrationId,
+    context.authEpoch.account, context.authEpoch.node, context.authEpoch.registration, context.authEpoch.botGrant]) : null;
+  return { context, scope };
+}
 
 export function ConnectorPage({
   title,

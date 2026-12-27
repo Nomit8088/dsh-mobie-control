@@ -393,6 +393,7 @@ test("exclusive answers verify the requested session, batch and authorization be
     captureLocalScope: async (id, check) => ({ check }) },
     { deviceId: "d", bindingId: "b" }, { id: "r", method: "question/respond", args: { pendingId, ...args } });
   await assert.rejects(rpc({ sessionId: "other", ...payload }), { code: "session/not-found" });
+  await assert.rejects(rpc({ answers: {} }), { code: "protocol/args-invalid", message: "answers must be an array" });
   await assert.rejects(rpc({ answers: [{ id: "other", selected: [] }] }), { code: "protocol/args-invalid" });
   await assert.rejects(rpc(payload), /revoked/);
   assert.equal(effects, 0);
@@ -408,6 +409,7 @@ test("exclusive approval checks the owning environment only for a new grant, lea
   { deviceId: "d", bindingId: "b" }, { id: "r", method: "approval/respond", args: { pendingId, value } });
   manager.onWaterfall(approvalEvent);
   const { pendingId } = manager.list().items[0];
+  await assert.rejects(rpc(pendingId, "always"), { code: "protocol/args-invalid", message: "approval value must be allowed-once or rejected" });
   const first = rpc(pendingId, "allowed-once");
   const duplicate = rpc(pendingId, "allowed-once");
   await assert.rejects(rpc(pendingId, "rejected"), { code: "interaction/conflict" });

@@ -1,6 +1,6 @@
 import { Mastra } from "@mastra/core";
 import { Memory } from "@mastra/memory";
-import { type BotActiveTurnSnapshot, type BotHistoryArgs, type BotHistoryPage, type BotPrivateCardArgs, type BotPrivateTrustArgs, type BotPrivateSource, type BotPrivateDecideArgs, type BotSchedule, type BotThreadSummary, type BotTurnUsage } from "@dsh-mobile/protocol";
+import { type BotActiveTurnSnapshot, type BotHistoryArgs, type BotHistoryPage, type BotPrivateCardArgs, type BotPrivateTrustArgs, type BotPrivateSource, type BotPrivateDecideArgs, type BotSchedule, type BotThreadSummary } from "@dsh-mobile/protocol";
 import { type BotAdmissionController } from "../admission.ts";
 import type { BotBrowserManager } from "../capabilities/browser.ts";
 import { type BotBrowserToolsProvider, type BotToolMap } from "../capabilities/registry.ts";
@@ -23,6 +23,8 @@ import { type SpaceActor } from "../space-scope.ts";
 import type { BotActorScope } from "../types.ts";
 import { type ThreadCompactorOptions } from "./thread-compactor.ts";
 import type { BotEngine, BotEngineSpaceOptions, BotRespondConfirmationInput, BotScheduleInput, BotSchedulePatch, BotSendTurnInput, BotStreamEvent, PrivateContext } from "./types.ts";
+import { type BotTurnUsageObservation } from "./turn-usage.ts";
+export { normalizeDetailedUsage, normalizeUsage, type BotTurnUsageDetails, type BotTurnUsageObservation } from "./turn-usage.ts";
 export type BotModelResolver = (modelId: string, context: {
     readonly botId: string;
     readonly accountId?: string;
@@ -82,28 +84,6 @@ export interface MastraEngineOptions {
     readonly onTurnUsage?: (event: BotTurnUsageObservation) => void;
     readonly onTurnDiagnostics?: (event: BotTurnDiagnostics) => void;
 }
-export interface BotTurnUsageDetails extends BotTurnUsage {
-    readonly cachedInputTokens?: number;
-    readonly cacheReadTokens?: number;
-    readonly cacheWriteTokens?: number;
-    readonly noCacheInputTokens?: number;
-}
-export interface BotTurnUsageObservation {
-    readonly turnId: string;
-    readonly botId: string;
-    readonly accountId: string;
-    readonly threadId: string;
-    readonly model: string;
-    readonly usage: BotTurnUsageDetails;
-    readonly steps: readonly BotTurnUsageDetails[];
-}
-/**
- * Normalizes AI SDK v2/v3, OpenAI Chat/Responses, Anthropic, DeepSeek, and Magpie usage objects
- * into a unified internal breakdown including prompt cache read/write tokens.
- * External `/bot/v1` frames MUST continue stripping this via `normalizeUsage` to preserve strict `BotTurnUsage`.
- */
-export declare function normalizeDetailedUsage(raw: unknown): BotTurnUsageDetails | undefined;
-export declare function normalizeUsage(raw: unknown): BotTurnUsage | undefined;
 export interface BotTurnDiagnostics {
     readonly routing: Readonly<{
         routingMode: "static" | "dynamic";
@@ -307,8 +287,6 @@ export declare class MastraEngine implements BotEngine {
         readonly clearedMessages: number;
     }>;
     deleteThread(scope: BotActorScope, threadId: string): Promise<void>;
-    private toBotSchedule;
-    private assertSchedulesEnabled;
     listSchedules(scope: BotActorScope, threadId?: string): Promise<readonly BotSchedule[]>;
     createSchedule(scope: BotActorScope, spec: BotScheduleInput): Promise<BotSchedule>;
     updateSchedule(scope: BotActorScope, scheduleId: string, patch: BotSchedulePatch): Promise<BotSchedule>;
@@ -320,4 +298,3 @@ export declare class MastraEngine implements BotEngine {
     deletePersonalBot(definition: PersonalBotDefinition): Promise<void>;
     purgeUserData(botId: string, accountId: string, strict?: boolean): Promise<void>;
 }
-export {};

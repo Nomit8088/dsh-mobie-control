@@ -1,4 +1,5 @@
-import { platformExact, platformInteger } from "./platform.ts";
+import { platformExact } from "./platform.ts";
+import { actionOf, bool, connectionState, literal, revision } from "./bot-fields.ts";
 
 export const BOT_CAP_GITLAB_CONNECTION = "bot/v1/gitlab-connection" as const;
 export const BOT_CAP_CTEAM_CONNECTION = "bot/v1/cteam-connection" as const;
@@ -56,11 +57,7 @@ export type BotCTeamConnectionResponse = ViewResponse<BotCTeamConnectionRequest[
 export type BotObsidianConnectionResponse = ViewResponse<Exclude<BotObsidianConnectionRequest["action"], "sync">, BotObsidianConnection>
   | (ViewResponse<"sync", BotObsidianConnection> & { readonly status: "synced" | "unchanged" | "conflict" });
 
-const literal = <T extends string>(expected: T) => (value: unknown): value is T => value === expected;
-const boolean = (value: unknown): value is boolean => typeof value === "boolean";
-const revision = (value: unknown): value is number => typeof value === "number" && platformInteger(value) && value > 0;
 const instanceId = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{32}$/u.test(value);
-const state = (value: unknown): value is ConnectionView["state"] => value === "connected" || value === "reauthorize";
 const writePolicy = (value: unknown): value is BotObsidianWritePolicy => value === "always_ask" || value === "auto_notes";
 const token = (value: unknown): value is string => typeof value === "string" && /^[\x21-\x7e]{1,2048}$/u.test(value);
 const userId = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9_.@-]{1,128}$/u.test(value);
@@ -92,10 +89,6 @@ function branch(value: unknown): value is string {
     && !value.includes("..") && value.split("/").every(part => part.length && !part.startsWith(".") && !part.endsWith(".") && !part.endsWith(".lock"));
 }
 
-function actionOf(value: unknown): unknown {
-  return typeof value === "object" && value !== null && "action" in value ? value.action : undefined;
-}
-
 function has(value: unknown, key: string): boolean {
   return typeof value === "object" && value !== null && Object.hasOwn(value, key);
 }
@@ -107,7 +100,7 @@ export function parseBotGitLabConnectionRequest(value: unknown): BotGitLabConnec
     case "view":
     case "test": return platformExact(value, { action: literal(action), instanceId }) ? value as BotGitLabConnectionRequest : null;
     case "disconnect": return platformExact(value, { action: literal(action), instanceId, revision }) ? value as BotGitLabConnectionRequest : null;
-    case "toggle": return platformExact(value, { action: literal(action), instanceId, revision, botEnabled: boolean }) ? value as BotGitLabConnectionRequest : null;
+    case "toggle": return platformExact(value, { action: literal(action), instanceId, revision, botEnabled: bool }) ? value as BotGitLabConnectionRequest : null;
     case "connect": return platformExact(value, {
       action: literal(action), baseUrl: url, accessToken: token, ...(has(value, "alias") ? { alias } : {}),
     }) ? value as BotGitLabConnectionRequest : null;
@@ -121,7 +114,7 @@ export function parseBotCTeamConnectionRequest(value: unknown): BotCTeamConnecti
     case "view":
     case "test": return platformExact(value, { action: literal(action) }) ? value as BotCTeamConnectionRequest : null;
     case "disconnect": return platformExact(value, { action: literal(action), revision }) ? value as BotCTeamConnectionRequest : null;
-    case "toggle": return platformExact(value, { action: literal(action), revision, botEnabled: boolean }) ? value as BotCTeamConnectionRequest : null;
+    case "toggle": return platformExact(value, { action: literal(action), revision, botEnabled: bool }) ? value as BotCTeamConnectionRequest : null;
     case "connect": return platformExact(value, { action: literal(action), accessToken: token, userId }) ? value as BotCTeamConnectionRequest : null;
     default: return null;
   }
@@ -134,7 +127,7 @@ export function parseBotObsidianConnectionRequest(value: unknown): BotObsidianCo
     case "test":
     case "sync": return platformExact(value, { action: literal(action) }) ? value as BotObsidianConnectionRequest : null;
     case "disconnect": return platformExact(value, { action: literal(action), revision }) ? value as BotObsidianConnectionRequest : null;
-    case "toggle": return platformExact(value, { action: literal(action), revision, botEnabled: boolean }) ? value as BotObsidianConnectionRequest : null;
+    case "toggle": return platformExact(value, { action: literal(action), revision, botEnabled: bool }) ? value as BotObsidianConnectionRequest : null;
     case "update_policy": return platformExact(value, { action: literal(action), revision, writePolicy }) ? value as BotObsidianConnectionRequest : null;
     case "connect": return platformExact(value, {
       action: literal(action), remoteUrl: httpsUrl, accessToken: token, branch,
@@ -146,7 +139,7 @@ export function parseBotObsidianConnectionRequest(value: unknown): BotObsidianCo
   }
 }
 
-const viewFields = { botEnabled: boolean, revision, state };
+const viewFields = { botEnabled: bool, revision, state: connectionState };
 const gitlabView = (value: unknown): value is BotGitLabConnection =>
   platformExact(value, { ...viewFields, instanceId, baseUrl: url, alias: nullable(alias) });
 const cteamView = (value: unknown): value is BotCTeamConnection =>

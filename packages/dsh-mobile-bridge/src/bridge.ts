@@ -9,7 +9,7 @@ import { mkdir } from "node:fs/promises";
 import { parsePublicPlatformOrigin, BRIDGE_CAPABILITIES, CAP_ATTACHMENT, CAP_DEVICE, CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE, CAP_PENDING_INTERACTION_KEY, CAP_SESSION_QUEUE, DEFAULT_LIMITS, DEFAULT_SNAPSHOT_MAX_BYTES } from "@dsh-mobile/protocol";
 import { BOT_DSH_KNOWLEDGE_METHOD, BridgeError, parsePersonalHostRequest, toWireError } from "@dsh-mobile/protocol";
 import { KnowledgeHost } from "./knowledge-host.ts";
-import { PersonalHost } from "./personal-host.ts";
+import { PersonalHost, personalHostScope, type PersonalHostDeps } from "./personal-host.ts";
 import { DispatchConfigService, DispatchWatchRegistry, personalConfigOwnerKey, type DispatchConfigDeps } from "./dispatch-config.ts";
 import { DispatchObservation, dispatchRpcId } from './dispatch-observation.ts';
 import { BOT_TASK_EXPORT_CHUNK_BYTES, isBotDshConfigAllowedForRoute, isBotDshConfigMethod, isBotDshDispatchWatchMethod, isBotTaskReadMethod, type BotTaskReadMethod } from "@dsh-mobile/protocol";
@@ -120,6 +120,7 @@ import {
   optionalNumber,
   optionalString,
   parseArchivedFilter,
+  parsePendingResponse,
   parseQueueAction,
   parseSendArgs,
   parseSettingsPatch,
@@ -138,6 +139,13 @@ export interface BridgeTaskCommands {
   runNegotiatedBind?(command: TaskCommand, payload: unknown, statusOnly: boolean, recheck: () => void,
     actor: Readonly<Record<string, unknown>>, channel: BindChannel): Promise<TaskReceipt | BindProof | null>;
 }
+
+type BridgeTestOptions = Pick<PlatformPlaneOptions, "coordinatedTest" | "transport" | "clock" | "now" | "taskWrites"> & {
+  taskBindingVerifier?: (actor: Readonly<Record<string, unknown>>, taskId: string, sessionId: string) => boolean;
+  timelineBindingVerifier?: (binding: DshTimelineBinding) => boolean;
+  /** Synthetic resource adapter, never supplied by the plugin entry. */
+  taskResources?: Omit<SyntheticTaskResourceAssembly, "workspaceRegistry" | "host" | "agents">;
+};
 
 const validTaskId = (v: unknown): v is string => typeof v === "string" && /^[\w.:@+-]{1,256}$/.test(v);
 /**
@@ -353,30 +361,17 @@ export class Bridge {
   private boundBridgePort = 3780;
   private boundAdminPort = 3781;
 
-  private readonly platformTest: (Pick<PlatformPlaneOptions, "coordinatedTest" | "transport" | "clock" | "now" | "taskWrites"> & {
-    taskBindingVerifier?: (actor: Readonly<Record<string, unknown>>, taskId: string, sessionId: string) => boolean;
-    timelineBindingVerifier?: (binding: DshTimelineBinding) => boolean;
-    /** M1-C: synthetic-test-only P5 resource adapter. Never set by the plugin entry. */
-    taskResources?: Omit<SyntheticTaskResourceAssembly, "workspaceRegistry" | "host" | "agents">;
-  }) | undefined;
+  private readonly platformTest?: BridgeTestOptions;
 
   private readonly taskCommands?: BridgeTaskCommands;
   private readonly taskContexts = new Map<string, TaskContextEntry>();
   private readonly taskInventory?: (scope: BotDshRequestScope, args: Record<string,unknown>) => Promise<unknown>;
-  private readonly taskBindingVerifier?: (actor: Readonly<Record<string, unknown>>, taskId: string, sessionId: string) => boolean;
-  private readonly timelineBindingVerifier?: (binding: DshTimelineBinding) => boolean;
   private cordisTaskHost: CordisTaskHost | undefined;
   private taskResourceAdapter: AssembledTaskResourceClaims | undefined;
-  constructor(ctx: BridgeContext, config: BridgeConfig, platformTest?: Pick<PlatformPlaneOptions, "coordinatedTest" | "transport" | "clock" | "now" | "taskWrites"> & {
-    taskBindingVerifier?: (actor: Readonly<Record<string, unknown>>, taskId: string, sessionId: string) => boolean;
-    timelineBindingVerifier?: (binding: DshTimelineBinding) => boolean;
-    taskResources?: Omit<SyntheticTaskResourceAssembly, "workspaceRegistry" | "host" | "agents">;
-  },
+  constructor(ctx: BridgeContext, config: BridgeConfig, platformTest?: BridgeTestOptions,
     inventory?: Bridge["taskInventory"], taskCommands?: BridgeTaskCommands) {
     this.taskCommands = taskCommands;
     this.taskInventory = inventory;
-    this.taskBindingVerifier = platformTest?.taskBindingVerifier;
-    this.timelineBindingVerifier = platformTest?.timelineBindingVerifier;
     this.platformTest = platformTest;
     this.ctx = ctx;
     this.goals = new GoalService(ctx, ctx.sessionController);
@@ -815,13 +810,10 @@ export class Bridge {
     }
 
     const configTaskWrites = this.config.platformTaskWritesEnabled === true;
-    const configTaskDiscovery = this.config.platformTaskDiscoveryEnabled === true;
     // No production resource fence exists. Configuration alone can only enable discovery.
     if (configTaskWrites) this.log("warn", "platformTaskWritesEnabled ignored: no production exclusive resource fence; discovery only");
-    const taskWritesEnabled = Boolean(this.taskCommands) && this.platformTest?.taskWrites === true;
-    const taskDiscoveryEnabled = Boolean(this.taskInventory) || configTaskDiscovery || configTaskWrites;
 
-    if (platformPlane && (configTaskDiscovery || configTaskWrites) && (!this.taskInventory || (!this.taskCommands && configTaskWrites))) {
+    if (platformPlane && this.taskDiscoveryConfigured && (!this.taskInventory || (!this.taskCommands && configTaskWrites))) {
       const authorityReady = () =>
         platformPlane.available
         && !platformPlane.trust.isHalted()
@@ -901,7 +893,7 @@ export class Bridge {
     const botEndpointConfigured = botDns === undefined || (botDns.endsWith(".ts.net") && isTailnetHost(botDns));
     if (!botEndpointConfigured) this.log("warn", "botDshTailnetHost must be a .ts.net DNS name");
     const dispatchConfigEnabled = this.config.dispatchConfigEnabled === true && !this.taskModeActive;
-    const expectedConfigRoute: "ordinary" | "personal" = this.config.personalBot ? "personal" : "ordinary";
+    const expectedConfigRoute = this.dispatchConfigRoute;
     const botDshTransport = platformPlane && botEndpointConfigured ? new BotDshTransport({
       timelineAvailable: () => this.collaboration.supports("session/timeline/get"),
       allowObserve: !this.config.personalBot && !this.taskModeActive && !!this.optionalService<TaskAgentRegistryLike>('agents')?.get
@@ -926,7 +918,7 @@ export class Bridge {
     if (platformPlane && botDshTransport) {
       this.shutdownDisposers.push(platformPlane.authority.onPolicyChange(() => botDshTransport.recheckConnections()));
     }
-    const botTaskTransport = (taskDiscoveryEnabled || taskWritesEnabled) && platformPlane && botEndpointConfigured ? new BotDshTransport({
+    const botTaskTransport = this.taskModeActive && platformPlane && botEndpointConfigured ? new BotDshTransport({
       admission: platformPlane.admission,
       available: () => !this.stopped && platformPlane.businessAvailable,
       createHandshake: () => platformPlane.createBotDshHandshake(true, this.bindRefusalEnabled),
@@ -1076,7 +1068,7 @@ export class Bridge {
         pending: this.requirePending().botSnapshot().items,
         agents: () => this.optionalService<{ list?(): TaskAgentLike[] }>('agents')?.list?.(),
         claims: () => this.taskResourceAdapter ? this.taskResourceAdapter.ledger.active().length > 0
-          : configTaskWrites || taskWritesEnabled ? undefined : false,
+          : configTaskWrites || this.taskWritesEnabled ? undefined : false,
         setupPreview: this.stopEnvironmentSetup !== undefined,
       }));
     }
@@ -1190,7 +1182,7 @@ export class Bridge {
       }
       provider = await this.bindProviderOnce();
     }
-    const { taskBindingVerifier: _taskBindingVerifier, taskResources: _taskResources, ...planeTest } = this.platformTest ?? {};
+    const { taskBindingVerifier: _taskBindingVerifier, timelineBindingVerifier: _timelineBindingVerifier, taskResources: _taskResources, ...planeTest } = this.platformTest ?? {};
     const plane = new PlatformPlane({
       hostId: this.hostId,
       hostName: this.hostName,
@@ -1204,12 +1196,12 @@ export class Bridge {
       ...(provider ? { provider } : {}),
       ...(this.config.platformProviderEnabled === true ? { rebindProvider: () => this.bindProviderOnce() } : {}),
       ...planeTest,
-      taskDiscovery: Boolean(this.taskInventory) || this.config.platformTaskDiscoveryEnabled === true || this.config.platformTaskWritesEnabled === true,
-      taskWrites: Boolean(this.taskCommands) && this.platformTest?.taskWrites === true,
+      taskDiscovery: this.taskDiscoveryEnabled,
+      taskWrites: this.taskWritesEnabled,
       taskInteractions: this.taskModeActive && this.pending !== undefined,
       taskExports: this.taskModeActive && this.config.platformTaskExportsEnabled === true && this.files !== undefined,
       dispatchConfigMandatory: this.config.dispatchConfigMandatory === true,
-      dispatchConfigRoute: this.config.personalBot ? "personal" : "ordinary",
+      dispatchConfigRoute: this.dispatchConfigRoute,
       onRecipientRetired: (sessionId, accountId) => this.retireSessionRecipient(accountId, sessionId),
     });
     try {
@@ -1244,14 +1236,25 @@ export class Bridge {
     return plane;
   }
 
-  private get activeTaskCommands(): BridgeTaskCommands | undefined {
-    return this.taskCommands;
+  private get taskDiscoveryConfigured(): boolean {
+    return this.config.platformTaskDiscoveryEnabled === true || this.config.platformTaskWritesEnabled === true;
+  }
+
+  private get taskDiscoveryEnabled(): boolean {
+    return Boolean(this.taskInventory) || this.taskDiscoveryConfigured;
+  }
+
+  private get taskWritesEnabled(): boolean {
+    return Boolean(this.taskCommands) && this.platformTest?.taskWrites === true;
+  }
+
+  private get taskModeActive(): boolean {
+    return this.taskDiscoveryEnabled || this.taskWritesEnabled;
   }
 
   /** Bind refusal is advertised only when the configured writer can take a negotiated pre-create decision. */
   private get bindRefusalEnabled(): boolean {
-    return Boolean(this.taskCommands) && this.platformTest?.taskWrites === true
-      && typeof this.taskCommands?.runNegotiatedBind === "function";
+    return this.taskWritesEnabled && typeof this.taskCommands?.runNegotiatedBind === "function";
   }
 
   private runTaskCommand(commands: BridgeTaskCommands, scope: BotDshRequestScope, command: TaskCommand, payload: unknown,
@@ -1264,17 +1267,10 @@ export class Bridge {
 
   private get activeTaskInventory(): ((scope: BotDshRequestScope, args: Record<string, unknown>) => Promise<unknown>) | undefined {
     if (this.taskInventory) return this.taskInventory;
-    if ((this.config.platformTaskDiscoveryEnabled === true || this.config.platformTaskWritesEnabled === true) && this.cordisTaskHost) {
+    if (this.taskDiscoveryConfigured && this.cordisTaskHost) {
       return (scope, args) => this.cordisTaskHost!.discover(scope, args);
     }
     return undefined;
-  }
-
-  private get taskModeActive(): boolean {
-    return Boolean(this.taskInventory)
-      || (Boolean(this.taskCommands) && this.platformTest?.taskWrites === true)
-      || this.config.platformTaskDiscoveryEnabled === true
-      || this.config.platformTaskWritesEnabled === true;
   }
 
   private async handleTaskRequest(scope: BotDshRequestScope, frame: ReqFrame): Promise<ResFrame> {
@@ -1319,7 +1315,7 @@ export class Bridge {
           local.check();
           const state = this.cordisTaskHost
             ? this.cordisTaskHost.taskSessionReadState(actor, taskId, sessionId, local.environment.identity)
-            : this.taskBindingVerifier?.(actor, taskId, sessionId) === true ? "readable" : "denied";
+            : this.platformTest?.taskBindingVerifier?.(actor, taskId, sessionId) === true ? "readable" : "denied";
           if (state === "readable") return;
           if (state === "gone") throw new BridgeError(TASK_READ_TARGET_GONE);
           if (state === "unavailable") throw new BridgeError("authority/unavailable");
@@ -1359,7 +1355,7 @@ export class Bridge {
         requireReadable();
         return makeResOk(frame.id, value);
       }
-      const commands = this.activeTaskCommands;
+      const commands = this.taskCommands;
       if (scope.taskWrites !== true || !commands) throw new BridgeError("permission/denied");
       if (lease.requestedCaps.length !== 1 || lease.requestedCaps[0] !== frame.method
         || !args || typeof args !== "object" || Array.isArray(args)) throw new BridgeError("permission/denied");
@@ -1633,7 +1629,7 @@ export class Bridge {
     const plane = this.platformPlane;
     if (this.stopped || this.taskModeActive || !plane?.businessAvailable || !config || config.hostApprovalRequired !== true
       || !config.projectRoot || !config.worktreeRoot || !botId || config.botId !== botId || this.hostId !== config.hostId
-      || scope !== JSON.stringify([config.accountId,config.nodeId,config.hostId,config.grantEpoch])) return false;
+      || scope !== personalHostScope(config)) return false;
     try {
       const time = plane.time();
       if (!time.trusted || !plane.authority.isLoaded || plane.authority.unavailable !== undefined
@@ -1649,7 +1645,7 @@ export class Bridge {
   }
 
   private timelineBindingAllowed(scope: BotDshRequestScope, binding: DshTimelineBinding | DshTimelineLocateBinding): boolean {
-    if (this.timelineBindingVerifier) return this.timelineBindingVerifier(binding as DshTimelineBinding);
+    if (this.platformTest?.timelineBindingVerifier) return this.platformTest.timelineBindingVerifier(binding as DshTimelineBinding);
     const plane = this.platformPlane;
     if (!plane) return false;
     try {
@@ -1672,13 +1668,24 @@ export class Bridge {
     } catch { return false; }
   }
 
-  private dispatchConfigDeps(sessions: SessionService, authorize: () => void): DispatchConfigDeps {
+  private get dispatchConfigRoute(): "ordinary" | "personal" {
+    return this.config.personalBot ? "personal" : "ordinary";
+  }
+
+  private checkDispatchRoute(scope: BotDshRequestScope, route: "ordinary" | "personal"): void {
+    const lease = scope.configLease?.payload;
+    if (lease?.route !== route || (route === "personal" && !this.personalAuthorized(personalHostScope(scope), lease.botId))) {
+      throw new BridgeError("permission/denied");
+    }
+  }
+
+  private dispatchHostDeps(sessions: SessionService, authorize: () => void): PersonalHostDeps {
     return {
-      ctx: this.ctx,
       sessions,
-      controller: this.ctx.sessionController as DispatchConfigDeps["controller"],
+      controller: this.ctx.sessionController,
       workspaces: this.requireWorkspaces(),
       agent: id => this.optionalService<TaskAgentRegistryLike>("agents")?.get(id),
+      agents: () => this.optionalService<{ list?(): TaskAgentLike[] }>("agents")?.list?.() ?? [],
       pending: id => this.requirePending().botSnapshot().items.some(item => item.sessionId === id),
       jobs: id => this.optionalService<JobsLike>("jobs")?.list(id),
       flush: session => this.optionalService<TaskSessionStoreLike>("sessions")?.flush?.(session),
@@ -1704,11 +1711,7 @@ export class Bridge {
     if (frame.method === BOT_DSH_KNOWLEDGE_METHOD || scope.knowledgeScope) {
       if (frame.method !== BOT_DSH_KNOWLEDGE_METHOD || !this.config.dispatchConfigEnabled || !scope.knowledgeScope
         || !scope.configScope || !scope.configLease) throw new BridgeError("capability/unavailable");
-      const lease = scope.configLease.payload;
-      if (lease.route !== (this.config.personalBot ? "personal" : "ordinary") || (this.config.personalBot
-        && !this.personalAuthorized(JSON.stringify([scope.accountId, scope.nodeId, scope.hostId, scope.grantEpoch]), lease.botId))) {
-        throw new BridgeError("permission/denied");
-      }
+      this.checkDispatchRoute(scope, this.dispatchConfigRoute);
       const reply = await this.knowledgeHost.handle(scope, frame.args);
       scope.authorize();
       return makeResOk(frame.id, reply);
@@ -1719,37 +1722,20 @@ export class Bridge {
       if (this.config.dispatchConfigEnabled !== true || !scope.configScope || !scope.configLease) {
         throw new BridgeError("capability/unavailable");
       }
-      const expectedRoute: "ordinary" | "personal" = this.config.personalBot ? "personal" : "ordinary";
-      if (scope.configLease.payload.route !== expectedRoute || !isBotDshConfigAllowedForRoute(expectedRoute, frame.method)) {
-        throw new BridgeError("permission/denied");
-      }
-      if (expectedRoute === "personal") {
-        const grant = this.config.personalBot;
-        const identity = JSON.stringify([scope.accountId, scope.nodeId, scope.hostId, scope.grantEpoch]);
-        if (!grant || !this.personalAuthorized(identity, scope.configLease.payload.botId)) {
-          throw new BridgeError("permission/denied");
-        }
-      }
+      const expectedRoute = this.dispatchConfigRoute;
+      if (!isBotDshConfigAllowedForRoute(expectedRoute, frame.method)) throw new BridgeError("permission/denied");
+      this.checkDispatchRoute(scope, expectedRoute);
       const service = this.dispatchConfig ??= new DispatchConfigService(this.dataDir);
-      const deps = this.dispatchConfigDeps(sessions, () => {
+      const hostDeps = this.dispatchHostDeps(sessions, () => {
         scope.authorize();
-        if (expectedRoute === "personal") {
-          const identity = JSON.stringify([scope.accountId, scope.nodeId, scope.hostId, scope.grantEpoch]);
-          if (!this.personalAuthorized(identity, scope.configLease!.payload.botId)) throw new BridgeError("permission/denied");
-        }
+        this.checkDispatchRoute(scope, expectedRoute);
       });
+      const deps: DispatchConfigDeps = { ctx: this.ctx, ...hostDeps };
       if (expectedRoute === "personal" && frame.method === "dispatch/send") {
         deps.readPersonalCursor = async (_s, sessionId) => {
           const grant = this.config.personalBot!;
-          const identity = JSON.stringify([scope.accountId, scope.nodeId, scope.hostId, scope.grantEpoch]);
           const host = this.personalHost ??= new PersonalHost(this.dataDir);
-          const reply = await host.control(identity, grant, { botId: grant.botId, action: "observe", sessionId }, {
-            sessions, controller: this.ctx.sessionController, workspaces: this.requireWorkspaces(),
-            authorize: deps.authorize, agent: deps.agent,
-            agents: () => this.optionalService<{ list?(): TaskAgentLike[] }>("agents")?.list?.() ?? [],
-            jobs: id => this.optionalService<JobsLike>("jobs")?.list(id),
-            pending: deps.pending, flush: deps.flush!, approval: deps.approval!,
-          });
+          const reply = await host.control(personalHostScope(scope), grant, { botId: grant.botId, action: "observe", sessionId }, hostDeps);
           return "observation" in reply && !reply.observation.nativePending
             && !["waiting", "running", "conflict", "unknown"].includes(reply.observation.state) ? reply.observation.cursor : undefined;
         };
@@ -1766,16 +1752,11 @@ export class Bridge {
       if (this.config.dispatchConfigEnabled !== true || !this.dispatchWatch || !scope.configScope || !scope.configLease) {
         throw new BridgeError("capability/unavailable");
       }
-      const expectedRoute: "ordinary" | "personal" = this.config.personalBot ? "personal" : "ordinary";
-      if (scope.configLease.payload.route !== expectedRoute || !scope.configLease.payload.allowedMethods.includes("dispatch/inspect")) {
-        throw new BridgeError("permission/denied");
-      }
+      const expectedRoute = this.dispatchConfigRoute;
+      if (!scope.configLease.payload.allowedMethods?.includes("dispatch/inspect")) throw new BridgeError("permission/denied");
       const authorizeWatch = () => {
         scope.authorize();
-        if (expectedRoute === "personal") {
-          const identity = JSON.stringify([scope.accountId, scope.nodeId, scope.hostId, scope.grantEpoch]);
-          if (!this.personalAuthorized(identity, scope.configLease!.payload.botId)) throw new BridgeError("permission/denied");
-        }
+        this.checkDispatchRoute(scope, expectedRoute);
       };
       authorizeWatch();
       if (frame.method === "dispatch/unwatch") {
@@ -1786,7 +1767,7 @@ export class Bridge {
         scope,
         frame.args,
         (owner, dispatchId, attemptId, sendRequestId, sessionId) =>
-          service.verifyWatchTarget(owner, dispatchId, attemptId, sendRequestId, sessionId, this.dispatchConfigDeps(sessions, authorizeWatch)),
+          service.verifyWatchTarget(owner, dispatchId, attemptId, sendRequestId, sessionId, { ctx: this.ctx, ...this.dispatchHostDeps(sessions, authorizeWatch) }),
         authorizeWatch,
       );
       authorizeWatch();
@@ -1865,7 +1846,7 @@ export class Bridge {
         if (mandatory && (request.action === 'open' || request.action === 'send' || request.action === 'workspace')) {
           throw new BridgeError('permission/denied');
         }
-        const identity = JSON.stringify([scope.accountId,scope.nodeId,scope.hostId,scope.grantEpoch]);
+        const identity = personalHostScope(scope);
         const authorize = () => {
           scope.authorize();
           if (!this.personalAuthorized(identity,request.botId)) throw new BridgeError('permission/denied');
@@ -1879,13 +1860,8 @@ export class Bridge {
         }
         value = await botDshWrite(async () => {
           const host = this.personalHost ??= new PersonalHost(this.dataDir);
-          return host.control(identity,grant,request,{
-            sessions, controller:this.ctx.sessionController, workspaces:this.requireWorkspaces(), authorize,
-            agent:id => this.optionalService<TaskAgentRegistryLike>('agents')?.get(id),
-            agents:() => this.optionalService<{list?(): TaskAgentLike[]}>('agents')?.list?.() ?? [],
-            jobs:id => this.optionalService<JobsLike>('jobs')?.list(id),
-            pending:id => this.requirePending().botSnapshot().items.some(item => item.sessionId === id),
-            flush:session => this.optionalService<TaskSessionStoreLike>('sessions')?.flush?.(session),
+          return host.control(identity, grant, request, {
+            ...this.dispatchHostDeps(sessions, authorize),
             lookupConfigIntent: this.config.dispatchConfigEnabled === true
               ? (sendRequestId, targetSessionId, environmentIdentity) => {
                 if (typeof scope.hostId !== "string" || typeof scope.grantEpoch !== "number") return undefined;
@@ -1898,15 +1874,6 @@ export class Bridge {
                 );
               }
               : undefined,
-            approval:session => {
-              const presets = this.optionalService<{current(session: unknown): string;
-                resolve(name: string): {sandbox: string; approval: string}}>('permissionPresets');
-              const mode = presets?.current(session);
-              if (!presets || (mode !== 'read-only' && mode !== 'workspace-write')) return false;
-              const spec = presets.resolve(mode);
-              return spec.sandbox === mode && spec.approval === 'ask'
-                && typeof this.optionalService<{request?:unknown}>('approval')?.request === 'function';
-            },
           });
         });
         authorize();
@@ -3021,18 +2988,14 @@ export class Bridge {
         const sessionId = optionalString(args, "sessionId") ?? storedSession;
         if (!sessionId || (storedSession !== undefined && sessionId !== storedSession)) throw new BridgeError("session/not-found");
         let authorize = captureSession(sessionId);
-        const kind = method === "approval/respond" ? "approval" : "question";
-        const value = kind === "approval" ? requireString(args, "value") : null;
-        if (kind === "approval" && value !== "allowed-once" && value !== "rejected") throw new BridgeError("protocol/args-invalid");
-        if (kind === "question" && !Array.isArray(args.answers)) throw new BridgeError("protocol/args-invalid");
-        const payload = value === "allowed-once" || value === "rejected" ? { value } as const : { answers: args.answers as Array<{ id: string; selected: string[]; custom?: string }> };
+        const { kind, payload } = parsePendingResponse(method, args, "shared");
         const original = operationId();
         if (storedSession === undefined && !service.operation(actor, original)) throw new BridgeError("session/not-found");
         const result = await service.run(actor, { operationId: original, action: method, sessionId, input: { pendingId, payload } },
           (request) => pending.respond(actor.principal.deviceId, actor.principal.bindingId, request.pendingId, kind, request.payload, (actual) => {
             if (actual !== sessionId) throw new BridgeError("session/not-found");
             authorize?.();
-          }, original, value === 'rejected' ? undefined : async actual => {
+          }, original, kind === "approval" && payload.value === "rejected" ? undefined : async actual => {
             if (actual !== sessionId) throw new BridgeError('session/not-found');
             authorize = (await this.captureLocalScope(sessionId, authorize)).check;
             this.responseFences.set(frame, authorize);

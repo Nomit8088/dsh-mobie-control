@@ -184,7 +184,7 @@ Gateway 的授权库和独立见证按固定锁序提交，两者及高水位一
 
 ## 生产准入与验收
 
-当前未发布的 Bridge 精确匹配 DSH `0.4.0-rc.1`。[平台 provider](../../packages/dsh-mobile-bridge/src/platform-provider.ts)要求启动器 `profileContext.installAnchor` 指向配置的安装根，核实该安装的 Cordis `4.3.0` 上下文和 JSONL `0.4.0-rc.1` 后端。加载前后比对 JSONL 入口摘要并记入身份。该摘要用于识别实际产物，发行签名另行核验。
+[Bridge 2.1.0](../releases.md#bridge-原生市场发行) 精确匹配 DSH `0.4.0-rc.1`。[平台 provider](../../packages/dsh-mobile-bridge/src/platform-provider.ts)要求启动器 `profileContext.installAnchor` 指向配置的安装根，核实该安装的 Cordis `4.3.0` 上下文和 JSONL `0.4.0-rc.1` 后端。加载前后比对 JSONL 入口摘要并记入身份。该摘要用于识别实际产物，发行签名另行核验。
 
 已有原生 `sessionPersistence` 时，只有实现类、严格可见的服务实例、所属插件、删除与预留接口、规范路径及物理目录全部吻合，provider 才能为该挂载签发身份。核对失败保留现有宿主存储，拒绝授予该身份。原生服务卸载后，先停止旧写者登记并排空，再核实安装与空位，重新挂载使用新代次。版本上报、域名或相同路径字符串均不能替代上述检查。
 

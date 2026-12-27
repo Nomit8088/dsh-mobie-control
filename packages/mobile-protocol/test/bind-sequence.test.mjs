@@ -1,9 +1,11 @@
 import {DatabaseSync} from 'node:sqlite';
 import * as j from '../src/task-journal.ts';
 import assert from 'node:assert/strict';
-import {mkdtempSync} from 'node:fs';
+import {mkdtempSync, rmSync} from 'node:fs';
+import {after} from 'node:test';
 import {tmpdir} from 'node:os';
 const root=mkdtempSync(tmpdir()+'/seq-');
+after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
 const scope={platformId:'platform',accountId:'owner',nodeId:'node',botId:'bot',spaceId:'space',deviceEpoch:1};
 const payload={scope,target:{hostId:'mac',workspaceId:'repo',projectId:'demo',versionFamily:'v1',grantEpoch:1},grantId:'g',actions:['inspect'],contextId:'ctx',contextDigest:j.taskHash([]),expiresAt:1000};
 const c={platformId:'platform',accountId:'owner',nodeId:'node',botId:'bot',spaceId:'space',hostId:'mac',kind:'bind',taskId:'t',commandId:j.taskHash(['t','bind','initial']),revision:1,payloadDigest:j.taskHash(payload)};
@@ -17,11 +19,11 @@ host.begin(c,undefined,intent);host.bindDecisions.decide(c,id,'busy');
 const proof=host.bindDecisions.proof(c,id,channel);
 assert.equal(proof.sourceSeq,2);assert.equal(node.bindDecisions.observe(c,id,payload,channel,proof),proof);
 const before=node.bindDecisions.confirmed(c,id);
-console.log({hostSeq:proof.sourceSeq,nodeSeq:db.prepare('SELECT seq FROM task_bind_decisions_v1').get().seq,observed:true,before});
+assert.equal(db.prepare('SELECT seq FROM task_bind_decisions_v1').get().seq, 1);
 db.close();hostDb.close();
 const reopened=new DatabaseSync(root+'/node.sqlite');
-const after=new j.TaskJournal(reopened).bindDecisions.confirmed(c,id);
-reopened.close();console.log({after});assert.deepEqual(after,proof);assert.deepEqual(before,proof);
+const recovered=new j.TaskJournal(reopened).bindDecisions.confirmed(c,id);
+reopened.close();assert.deepEqual(recovered,proof);assert.deepEqual(before,proof);
 
 // Two fresh hosts observe different commands on a node with existing history.
 const local = new DatabaseSync(root+'/node.sqlite');

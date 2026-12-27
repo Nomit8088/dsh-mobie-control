@@ -22,6 +22,8 @@ export interface DomainCatalogObservation {
     contentStatus: "unverified";
     modeEligible: false;
 }
+/** Offline preflight only. Provider membership and concurrent changes require scanDomainCatalog. */
+export declare function scanDomainDiskIssues(root: string): Promise<string[]>;
 /** Host-local metadata check. No history handles, session headers, paths or IDs in the result. */
 export declare function scanDomainCatalog(root: string, list: List): Promise<DomainCatalogObservation>;
 /** Monotonic local observation number, never an admission token. A caller retaining an

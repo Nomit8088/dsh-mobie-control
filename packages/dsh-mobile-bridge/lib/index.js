@@ -17,6 +17,7 @@ import { readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { Bridge } from "./bridge.js";
 import { registerPanel } from "./personal-panel.js";
+import { personalHostScope } from "./personal-host.js";
 import { registerSkillLibraryPanel } from "./skill-library-panel.js";
 import { supportedDsh } from "./host-version.js";
 export { Config } from "./config.js";
@@ -46,7 +47,7 @@ export async function apply(ctx, config = {}) {
             closeSkillLibraryPanel = registerSkillLibraryPanel(fetchRegistry, () => bridge.skillLibraryStatus());
             const owner = config.personalBot;
             if (owner) {
-                const scope = JSON.stringify([owner.accountId, owner.nodeId, owner.hostId, owner.grantEpoch]);
+                const scope = personalHostScope(owner);
                 closePanel = registerPanel(fetchRegistry, scope, owner.botId, () => bridge.personalAuthorized(scope, owner.botId));
             }
         }

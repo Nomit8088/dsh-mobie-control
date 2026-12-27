@@ -277,9 +277,12 @@ test('credential references pass only with the library rule; literal values, key
 
 test('directory reads keep the package rules: links, paths, sensitive text and a missing manifest are rejected', async t => {
   const reason = async promise => { try { await promise; return 'ok'; } catch (error) { return error.reason; } };
-  const outside = await folder(t, { 'x.md': 'x' });
   const linked = await folder(t, { 'SKILL.md': '# A\n' });
-  await symlink(join(outside, 'x.md'), join(linked, 'references'));
+  const outside = await folder(t, { 'x.md': 'x' });
+  const reference = join(linked, 'references');
+  // Windows directory junctions exercise the same traversal guard without requiring Developer Mode.
+  if (process.platform === 'win32') await symlink(outside, reference, 'junction');
+  else await symlink(join(outside, 'x.md'), reference);
   assert.equal(await reason(readSkillDirectory(linked)), 'link');
   assert.equal(await reason(readSkillDirectory(await folder(t, { 'SKILL.md': '# A\n', 'docs/x.md': 'x' }))), 'path');
   assert.equal(await reason(readSkillDirectory(await folder(t, { 'SKILL.md': 'see /Users/me/notes\n' }))), 'sensitive');

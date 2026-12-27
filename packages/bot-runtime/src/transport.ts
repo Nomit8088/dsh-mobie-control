@@ -58,6 +58,7 @@ import {
   BOT_GROUP_PUSH_MAX_ACCOUNTS,
   BOT_CAP_GROUPS,
   BOT_SHARED_GROUP_ANCHOR,
+  botAuthEpochsEqual,
   isAccountId,
   isBotGroupRpcMethod,
   isBotKnowledgeRpcMethod, isBotKnowledgeHubRpcMethod,
@@ -1094,6 +1095,10 @@ export class BotWssServer {
         computer.revokeLoginSession(tracked.loginSessionId, tracked.accountId, "login_revoked");
         continue;
       }
+      if (!this.#admission.checkAccountBotAccess(tracked.botId, tracked.accountId, "computer").allowed) {
+        computer.revokeForBot(tracked.botId, tracked.accountId, "grant_revoked");
+        continue;
+      }
       const subjectEpoch = policy.subjectEpochs.find(
         s =>
           s.nodeId === policy.nodeId &&
@@ -1108,20 +1113,11 @@ export class BotWssServer {
         subjectEpoch.registrationStatus !== "enabled" ||
         subjectEpoch.registrationApproval !== "approved"
       ) {
-        computer.revokeRegistration(tracked.accountId, tracked.registrationId, "registration_revoked");
+        computer.revokeSubject(tracked, "registration_revoked");
         continue;
       }
-      if (
-        subjectEpoch.authEpoch.node !== tracked.authEpoch.node ||
-        subjectEpoch.authEpoch.account !== tracked.authEpoch.account ||
-        subjectEpoch.authEpoch.botGrant !== tracked.authEpoch.botGrant ||
-        subjectEpoch.authEpoch.registration !== tracked.authEpoch.registration
-      ) {
-        computer.pushAuthEpoch({
-          authEpoch: subjectEpoch.authEpoch,
-          accountId: tracked.accountId,
-          reason: "epoch_mismatch",
-        });
+      if (!botAuthEpochsEqual(subjectEpoch.authEpoch, tracked.authEpoch)) {
+        computer.revokeSubject(tracked, "epoch_mismatch");
       }
     }
   }
@@ -1256,12 +1252,12 @@ export class BotWssServer {
     // Link active revocation to the Mac computer daemon so live Tailnet streams disconnect immediately
     const computer = this.#options.computer;
     if (computer && conn.session.accountId === computer.ownerAccountId) {
-      if (reason === "epoch_mismatch" && currentEpoch) {
-        computer.pushAuthEpoch({ authEpoch: currentEpoch, accountId: conn.session.accountId, reason });
-      } else if (reason === "login_revoked") {
+      if (reason === "epoch_mismatch" || reason === "registration_revoked") {
+        computer.revokeSubject(conn.session, reason);
+      } else if (reason === "login_revoked" || reason === "lease_expired") {
         computer.revokeLoginSession(conn.session.loginSessionId, conn.session.accountId, reason);
-      } else if (reason === "registration_revoked") {
-        computer.revokeRegistration(conn.session.accountId, conn.session.registrationId, reason);
+      } else if (reason === "grant_disabled" || reason === "grant_revoked") {
+        computer.revokeForBot(conn.session.botId, conn.session.accountId, reason);
       } else {
         computer.revokeAllForAccount(conn.session.accountId, reason);
       }

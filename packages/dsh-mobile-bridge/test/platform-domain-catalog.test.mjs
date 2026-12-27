@@ -7,7 +7,7 @@ import { homedir, tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
-import { observeDomainCatalog, scanDomainCatalog } from "../src/platform-domain-catalog.ts";
+import { observeDomainCatalog, scanDomainCatalog, scanDomainDiskIssues } from "../src/platform-domain-catalog.ts";
 
 /** The identity an older build wrote: it hashed st_dev too. Default: a nearby
  * mount id so only the device number differs. */
@@ -54,6 +54,16 @@ test("compares every id and covers all physical generations, including coexistin
   const mismatch = await scanDomainCatalog(f.root, f.list);
   assert.deepEqual([mismatch.missing, mismatch.extra], [1, 1]);
   await assert.rejects(observeDomainCatalog(f), /inventory-mismatch/);
+});
+
+test("offline preflight shares disk checks without returning paths or comparing provider rows", async t => {
+  const f = await fixture(t);
+  await f.add("opaque-a", "session.v4.jsonl.zstd");
+  assert.deepEqual(await scanDomainDiskIssues(f.root), []);
+  await f.add("opaque-b", "session.v99.jsonl.zstd");
+  assert.deepEqual(await scanDomainDiskIssues(f.root), ["no-artifact", "unsupported-artifact"]);
+  await assert.rejects(scanDomainDiskIssues(join(f.root, "PRIVATE_PATH")), { message: "domain-catalog/source-unavailable" });
+  assert.deepEqual(await readdir(f.dataDir), []);
 });
 
 test("external addition and deletion each advance the durable observation, including return to old bytes", async t => {

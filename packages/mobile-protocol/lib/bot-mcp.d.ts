@@ -1,3 +1,4 @@
+import { type ConnectionAttemptState } from "./bot-fields.ts";
 export declare const BOT_CAP_MCP_CONNECTIONS: "bot/v1/mcp-connections";
 export declare const BOT_MCP_OAUTH_CALLBACK_PATH: "/oauth/mcp/callback";
 export declare const BOT_MCP_CLIENT_METADATA_PATH: "/oauth/mcp/client-metadata.json";
@@ -7,7 +8,7 @@ export declare const BOT_MCP_MAX_TOOL_NAMES = 64;
 export declare const BOT_MCP_AUTH_MODES: readonly ["none", "bearer", "headers", "oauth"];
 export type BotMcpAuthMode = (typeof BOT_MCP_AUTH_MODES)[number];
 export type BotMcpConnectionState = "ready" | "needs_auth" | "reauthorize" | "error";
-export type BotMcpAttemptState = "pending" | "connected" | "failed" | "expired" | "cancelled";
+export type BotMcpAttemptState = ConnectionAttemptState;
 export interface BotMcpConnectionsContext {
     readonly enabled: true;
     readonly oauthEnabled: boolean;

@@ -303,6 +303,8 @@ node tools/bridge-platform-preflight.mjs --profile "$profileDir"
 
 预检会访问 `platformOrigin` 的 `/api/v1/trust/keys`。核对公网 HTTPS DNS origin、`issuer` 与 `platformId`、宿主包和已编译 Bridge 要求、历史目录及认领证据。退出码非零时暂停，退出码为零时仍要核查警告。若 `.cetus-fixed-owner.v1` 与 `.cetus-domain-*.sqlite` 不成对、所属平台不符或根身份异常，保留现场并查清来源，禁止借改名、降低水位或重新认领绕过检查。
 
+预检与运行时共用[目录扫描规则](../../packages/dsh-mobile-bridge/src/platform-domain-catalog.ts)。POSIX 发布中断留下的临时文件须与最终日志满足严格的名称、文件身份、链接数及时间条件。Windows 不适用此例外。启动时仍会复扫并比对提供方目录，预检成功不能替代这一步。
+
 启动后检查目标实例 `/admin/debug` 中的 `providerIdentity`、`domain`、`catalogRevision`、`claim`、`policy` 和 `checkpoint`，再验证业务连接。仅当目标实例使用 `HOME` 下的 `.dsh/mobile-bridge/admin.token` 和 `127.0.0.1:3781` 时，才可在上述命令中加 `--admin`。该参数访问固定端口，指定 `--profile` 不会改变它。
 
 **开发部署脚本仅适用于单实例接管布局。** [脚本](../../tools/bridge-v3-deploy.mjs)要求 `link:` 或 `file:` 依赖确实指向当前工作区，bundle 已选中、平台配置已填写、原生 JSONL 行已停用。它会拒绝共存布局和市场安装。以下命令仅校验并打印重启计划。

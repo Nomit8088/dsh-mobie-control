@@ -18,7 +18,7 @@ import { isPushEventId, utf8 } from "@dsh-mobile/protocol";
 
 import type { KeyValueStore } from "./contracts/storage.ts";
 import type { TailnetProbe } from "./contracts/tailnet.ts";
-import type { ApkUpdateBridge, AppBuildInfo } from "./contracts/update.ts";
+import type { AppBuildInfo } from "./contracts/update.ts";
 import type { AppDependencies, OfflineAssistantTurn } from "./store/deps.ts";
 import { mobileConnectSnapshot } from "./diagnostics/mobile-connect.ts";
 import { createAppDiagnostics } from "./native/diagnostics-integration.ts";
@@ -57,7 +57,7 @@ import {
 } from "./native/index.ts";
 import { getNativeModule } from "../modules/dsh-mobile-native/index.ts";
 import { getNativePlatformPush } from "../modules/dsh-mobile-native/push.ts";
-import { createPlatformAccountClient, type PlatformAccountClient } from "./agent/platform-account.ts";
+import { createPlatformAccountClient } from "./agent/platform-account.ts";
 import { PlatformOverlay } from "./agent/platform-overlay.ts";
 import { platformSha256 } from "./agent/platform-verify.ts";
 import { createPlatformNotificationRuntime } from "./native/platform-notification-runtime.ts";
@@ -77,12 +77,10 @@ import {
   evaluateDndDecision,
   groupTargetKey,
   hostTargetKey,
-  type NotificationPrefsStore,
 } from "./store/notification-prefs.ts";
 import {
   createNotificationCenter,
   formatDesensitizedNotification,
-  type NotificationCenter,
 } from "./store/notification-center.ts";
 import { BotCache } from "./store/bot-cache.ts";
 import { BotTaskSnapshotCache } from "./store/bot-task-cache.ts";
@@ -92,7 +90,7 @@ import { BotStore } from "./store/bot-store.ts";
 import { BotAccountLibraryStore } from "./store/bot-account-library.ts";
 import type { PlatformHostPreferences } from "./store/platform-host-preferences.ts";
 import { createPlatformHostPreferences } from "./store/platform-host-preferences.ts";
-import { createWorkbenchAvailability, type WorkbenchAvailability } from "./store/workbench-availability.ts";
+import { createWorkbenchAvailability } from "./store/workbench-availability.ts";
 import { createPlatformNotificationTaps } from "./native/platform-notification-taps.ts";
 import { createPlatformBackgroundService } from "./native/platform-background-service.ts";
 import { observeDefaultNetwork } from "./native/default-network.ts";
@@ -117,6 +115,17 @@ declare const process: { env: Record<string, string | undefined> };
 const PLATFORM_ORIGIN = process.env.EXPO_PUBLIC_PLATFORM_ORIGIN ?? "";
 const PLATFORM_AUTHORITY_ID = (process.env.EXPO_PUBLIC_PLATFORM_ID ?? "").trim();
 
+function managedPlatformOrigin(): string {
+  if (!PLATFORM_ORIGIN.trim() || !PLATFORM_AUTHORITY_ID) {
+    throw new Error("安装包缺少平台地址或平台标识，请核对安装包配置");
+  }
+  try {
+    return resolvePlatformOrigin(PLATFORM_ORIGIN, false).origin;
+  } catch {
+    throw new Error("安装包的平台地址无效，请核对安装包配置");
+  }
+}
+
 async function readInstalledAppBuild(): Promise<AppBuildInfo | undefined> {
   try {
     return await getNativeModule().getAppBuildInfo();
@@ -130,6 +139,7 @@ async function readInstalledAppBuild(): Promise<AppBuildInfo | undefined> {
  * created/loaded from Android secure storage on first launch.
  */
 export async function createAppDependencies(): Promise<AppDependencies> {
+  const platformOrigin = managedPlatformOrigin();
   pendingNotificationDedup.clearAll();
   const transport = createNativeTransport();
   const crypto = createNativeCrypto();
@@ -147,38 +157,26 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     console.log("[app] " + line);
   };
 
-  // App-owned platform account: a SEPARATE account from the DeepSeek assistant OAuth
-  // below. Wired only when a single public HTTPS origin is configured; it gets its own
-  // independent system-CA transport (never a pinned bridge), a Keystore-backed store and
-  // a fresh per-launch boot fence so a response from a previous boot cannot commit.
-  const tailnet = createNativeTailnet();
-  let platformOverlay: PlatformOverlay | undefined;
-  let platformAccount: PlatformAccountClient | undefined;
-  let platformBusiness: PlatformBusinessStore | undefined;
-  let platformRecent: PlatformRecentSessions | undefined;
-  let platformOutbox: PlatformOfflineOutbox | undefined;
-  let platformComputers: PlatformComputers | undefined;
-  let workbenchAvailability: WorkbenchAvailability | undefined;
-  let platformBackground: PlatformBackground | undefined;
-  let platformPush: PlatformPush | undefined;
-  let nativeLoginKey: string | null = null;
-  let notificationPrefs: NotificationPrefsStore | undefined;
-  let notificationCenter: NotificationCenter | undefined;
-  let appEventStream: AppEventStream | undefined;
-  let botCache: BotCache | undefined;
-  let botStore: BotStore | undefined;
-  let botAccountLibrary: BotAccountLibraryStore | undefined;
-  let update: ApkUpdateBridge | undefined;
-  if (PLATFORM_ORIGIN !== "" && PLATFORM_AUTHORITY_ID !== "") {
+  // Account callbacks can run during recovery. Keep only their forward references mutable,
+  // and publish the managed dependencies together after successful initialization.
+  async function initializeManagedPlatform() {
+    let platformOverlay: PlatformOverlay | undefined;
+    let platformBusiness: PlatformBusinessStore | undefined;
+    let platformBackground: PlatformBackground | undefined;
+    let platformPush: PlatformPush | undefined;
+    let nativeLoginKey: string | null = null;
+    let appEventStream: AppEventStream | undefined;
+    let botStore: BotStore | undefined;
+    let botAccountLibrary: BotAccountLibraryStore | undefined;
     try {
-      const platformOrigin = resolvePlatformOrigin(PLATFORM_ORIGIN, false).origin;
+      const tailnet = createNativeTailnet();
       const platformBootId = ExpoCrypto.randomUUID();
       // Platform-scoped native notifications. The durable retirement hook runs on
       // logout/switch BEFORE the account client deletes local scope state (fail closed).
       const notifications = createPlatformNotificationRuntime({ bridge: createNativePlatformNotificationBridge() });
       await notifications.init();
       const platformTransport = await createNativePlatformTransport({ origin: platformOrigin, bootId: platformBootId });
-      update = createNativeUpdateBridge(platformOrigin);
+      const update = createNativeUpdateBridge(platformOrigin);
       const platformStorage = createNativePlatformStore();
       const localNotificationPrefs = createNotificationPrefsStore(platformStorage);
       const canAlertInBackground = () => {
@@ -228,8 +226,6 @@ export async function createAppDependencies(): Promise<AppDependencies> {
           posting.set(key, pending);
         },
       });
-      notificationPrefs = localNotificationPrefs;
-      notificationCenter = localNotificationCenter;
       const recent = new PlatformRecentSessions(platformStorage);
       const outbox = new PlatformOfflineOutbox(platformStorage);
       const localBotCache = new BotCache(platformStorage);
@@ -244,8 +240,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         origin: platformOrigin,
         platformId: PLATFORM_AUTHORITY_ID,
         bootId: platformBootId,
-        // Hermes has no `crypto.subtle`: the protocol default would throw while computing
-        // the device-key fingerprint, silently unwiring platform.
+        // Hermes has no `crypto.subtle` for computing the device-key fingerprint.
         sha256: platformSha256,
         installedVersion: installedBuild && { versionName: installedBuild.versionName, versionCode: installedBuild.versionCode },
         onInvalidated: event => {
@@ -289,10 +284,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         },
       });
       const initialized = await platformClient.init();
-      if (!initialized.ok) {
-        // Report the failing phase instead of a generic message so device logs are actionable.
-        throw new Error("Platform account state could not be recovered: " + initialized.error);
-      }
+      if (!initialized.ok) throw new Error("Platform account state could not be recovered");
       await recent.init(platformClient.getAuthorizedSession());
       await outbox.init(platformClient.getAuthorizedSession());
       await localBotCache.init(platformClient.getAuthorizedSession());
@@ -317,8 +309,6 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       let resolveHostTitle = (_hostId: string) => "电脑";
       let resolveBotTitle = (_nodeId: string, _botId: string) => "Bot";
       let resolveGroupTitle = (_nodeId: string, _groupId: string, _shared: boolean) => "群聊";
-      platformOutbox = outbox;
-      botCache = localBotCache;
       const localBotStore = new BotStore({
         account: platformClient,
         crypto,
@@ -517,7 +507,8 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         appEventStream?.syncSession();
       });
       const defaultNetwork = observeDefaultNetwork(nativeModule);
-      localBotStore.setNetworkState(defaultNetwork.getSnapshot());
+      const initialNetwork = defaultNetwork.getSnapshot();
+      localBotStore.setNetworkState(initialNetwork);
       platformBusiness = new PlatformBusinessStore({
         defaultNetwork,
         account: platformClient,
@@ -680,13 +671,6 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         onPreferenceSaved: () => platformPush?.applyLocalIntents() ?? Promise.resolve(),
       });
       const background = platformBackground;
-      defaultNetwork.subscribe(() => {
-        const network = defaultNetwork.getSnapshot();
-        localBotStore.setNetworkState(network);
-        if (network !== "unknown") overlay.networkChanged(network === "online");
-        if (network === "online") business.networkRestored();
-        background.schedule();
-      });
       computers.subscribe(() => background.schedule());
       overlay.subscribe(() => background.schedule());
       background.subscribe(() => {
@@ -862,7 +846,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
           group: resolveGroupTitle,
         },
         initialForeground: localNotificationCenter.getSnapshot().appForeground,
-        initialNetworkState: defaultNetwork.getSnapshot(),
+        initialNetworkState: initialNetwork,
         storage: platformStorage,
       });
       let prevEventsEnabled = localNotificationPrefs.getSnapshot().backgroundEventsEnabled;
@@ -882,27 +866,42 @@ export async function createAppDependencies(): Promise<AppDependencies> {
           background.schedule();
         }
       });
-      defaultNetwork.subscribe(() => localAppEventStream.setNetworkState(defaultNetwork.getSnapshot()));
-      localAppEventStream.start();
-      platformRecent = recent;
-      platformComputers = computers;
-      workbenchAvailability = workbench;
-      platformAccount = platformClient;
+      return {
+        platformAccount: platformClient, platformOverlay: overlay, platformBusiness: business,
+        platformRecent: recent, platformOutbox: outbox, platformComputers: computers,
+        workbenchAvailability: workbench, platformBackground: background, ...(platformPush && { platformPush }),
+        notificationPrefs: localNotificationPrefs, notificationCenter: localNotificationCenter,
+        appEventStream: localAppEventStream, botCache: localBotCache, botStore: localBotStore,
+        botAccountLibrary: accountLibrary,
+        observePlatformNotificationTaps: createPlatformNotificationTaps(nativeModule, () => nativeLoginKey),
+        ...(update === undefined ? {} : { update, verifyUpdateSignature: createNativeUpdateVerifier() }),
+        startNetwork() {
+          const syncNetwork = () => {
+            const network = defaultNetwork.getSnapshot();
+            localBotStore.setNetworkState(network);
+            if (network !== "unknown") overlay.networkChanged(network === "online");
+            if (network === "online") business.networkRestored();
+            background.schedule();
+            localAppEventStream.setNetworkState(network);
+          };
+          let unsubscribe: (() => void) | undefined;
+          try {
+            unsubscribe = defaultNetwork.subscribe(syncNetwork);
+            if (defaultNetwork.getSnapshot() !== initialNetwork) syncNetwork();
+            localAppEventStream.start();
+          } catch {
+            unsubscribe?.();
+            localAppEventStream.stop();
+            throw new Error("平台网络监听启动失败，请重试");
+          }
+        },
+      };
     } catch {
-      // Invalid origin config: leave the platform account unwired rather than silently falling
-      // back. The UI reports it as unavailable (the root gate demands a platform account).
-      platformAccount = undefined;
-      platformBusiness = undefined;
-      platformOverlay = undefined;
-      notificationPrefs = undefined;
-      notificationCenter = undefined;
-      appEventStream?.invalidate();
-      appEventStream = undefined;
-      botCache = undefined;
-      botStore = undefined;
-      botAccountLibrary = undefined;
+      // Do not expose raw native errors or continue with a partial account after a failed boot.
+      throw new Error("平台服务初始化失败，请检查设备安全存储后重试");
     }
   }
+  const { startNetwork, ...managed } = await initializeManagedPlatform();
 
   // Phone-local file policy: survives as the read/write gate of the on-device
   // assistant and as the source for the legacy-grant migration report.
@@ -970,30 +969,15 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     settingsStore,
     pluginClipboard: createPluginClipboard(nativeModule),
     deviceControl: control.api,
-    ...(platformAccount ? { platformAccount } : {}),
-    ...(platformOverlay ? { platformOverlay } : {}),
-    ...(platformBusiness ? { platformBusiness } : {}),
-    ...(platformRecent ? { platformRecent } : {}),
-    ...(platformOutbox ? { platformOutbox } : {}),
-    ...(platformComputers ? { platformComputers } : {}),
-    ...(workbenchAvailability ? { workbenchAvailability } : {}),
-    ...(platformBackground ? { platformBackground } : {}),
-    ...(platformPush ? { platformPush } : {}),
+    ...managed,
     pendingNotificationDedup,
-    ...(notificationPrefs ? { notificationPrefs } : {}),
-    ...(notificationCenter ? { notificationCenter } : {}),
-    ...(appEventStream ? { appEventStream } : {}),
-    ...(botCache ? { botCache } : {}),
-    ...(botStore ? { botStore } : {}),
-    ...(botAccountLibrary ? { botAccountLibrary } : {}),
-    ...(platformAccount ? { observePlatformNotificationTaps: createPlatformNotificationTaps(nativeModule, () => nativeLoginKey) } : {}),
     notificationSettings: createNotificationSettings(nativeModule),
     diagnostics: createAppDiagnostics({
       appVersion,
       ...(installedBuild === undefined ? {} : { appVersionCode: installedBuild.versionCode }),
       control: controlService,
       native: nativeModule,
-      ...(platformAccount ? { connectionFacts: () => mobileConnectSnapshot(platformAccount.getRequestTimeline()) } : {}),
+      connectionFacts: () => mobileConnectSnapshot(managed.platformAccount.getRequestTimeline()),
     }),
     // On-device assistant: T0 offline + T2 cloud over one skill table.
     localAssistant: (() => {
@@ -1161,10 +1145,10 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         },
       };
     })(),
-    ...(update === undefined ? {} : { update, verifyUpdateSignature: createNativeUpdateVerifier() }),
     ...(installedBuild && { appVersionCode: installedBuild.versionCode }),
     appVersion,
     platform: APP_PLATFORM,
   };
+  startNetwork();
   return dependencies;
 }

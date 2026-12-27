@@ -70,6 +70,7 @@ import type { BotSandboxFs } from "../capabilities/sandbox-fs.ts";
 import { createConnectorTools } from "./connector-tools.ts";
 import { createContextAccess, projectGroupContext, type ContextAccess } from "./context-access.ts";
 import { ActionTools } from "./action-tools.ts";
+import { BotSchedules } from "./schedules.ts";
 import { dependencyMounted, discovery, guardTools, projectMcp, readSources, selectWriteServer, stableTools } from "./turn-capabilities.ts";
 import { asksTaskStatus, instructionOf, negated, permitsDelegation, requestedRoute, turnIntent } from "./turn-intent.ts";
 import {
@@ -158,6 +159,12 @@ import type {
   GroupExecutionContext,
   PrivateContext,
 } from "./types.ts";
+
+import {
+  addUsage, estimateTurnTokens, finalizeUsageDetails, mergeUsageDetails, normalizeDetailedUsage, normalizeUsage, toWireUsage,
+  type BotTurnUsageDetails, type BotTurnUsageObservation,
+} from "./turn-usage.ts";
+export { normalizeDetailedUsage, normalizeUsage, type BotTurnUsageDetails, type BotTurnUsageObservation } from "./turn-usage.ts";
 
 export type BotModelResolver = (
   modelId: string,
@@ -694,213 +701,6 @@ function createGroupHandoffTool(group: GroupExecutionContext, signal: AbortSigna
   };
 }
 
-function estimateTurnTokens(inputText: string, outputText: string, extraInputBudget = 0): number {
-  const bytes = Buffer.byteLength(inputText, "utf8") + Buffer.byteLength(outputText, "utf8");
-  return Math.max(1, Math.ceil(bytes / 3) + Math.max(0, Math.floor(extraInputBudget)));
-}
-
-export interface BotTurnUsageDetails extends BotTurnUsage {
-  readonly cachedInputTokens?: number;
-  readonly cacheReadTokens?: number;
-  readonly cacheWriteTokens?: number;
-  readonly noCacheInputTokens?: number;
-}
-
-export interface BotTurnUsageObservation {
-  readonly turnId: string;
-  readonly botId: string;
-  readonly accountId: string;
-  readonly threadId: string;
-  readonly model: string;
-  readonly usage: BotTurnUsageDetails;
-  readonly steps: readonly BotTurnUsageDetails[];
-}
-
-function recordOf(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
-}
-
-function nonNegInt(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : undefined;
-}
-
-/**
- * Normalizes AI SDK v2/v3, OpenAI Chat/Responses, Anthropic, DeepSeek, and Magpie usage objects
- * into a unified internal breakdown including prompt cache read/write tokens.
- * External `/bot/v1` frames MUST continue stripping this via `normalizeUsage` to preserve strict `BotTurnUsage`.
- */
-export function normalizeDetailedUsage(raw: unknown): BotTurnUsageDetails | undefined {
-  const r = recordOf(raw);
-  if (!r) return undefined;
-  const rawInner = recordOf(r.raw);
-  const inputObj = recordOf(r.inputTokens);
-  const outputObj = recordOf(r.outputTokens);
-  const inputDetails = recordOf(r.inputTokenDetails) ?? recordOf(rawInner?.inputTokenDetails);
-  const promptDetails = recordOf(r.prompt_tokens_details) ?? recordOf(rawInner?.prompt_tokens_details);
-  const inputTokensDetails = recordOf(r.input_tokens_details) ?? recordOf(rawInner?.input_tokens_details);
-
-  const cacheReadTokens =
-    nonNegInt(inputDetails?.cacheReadTokens) ??
-    nonNegInt(inputObj?.cacheRead) ??
-    nonNegInt(r.cacheReadTokens) ??
-    nonNegInt(r.cachedInputTokens) ??
-    nonNegInt(r.cache_read_input_tokens) ??
-    nonNegInt(promptDetails?.cached_tokens) ??
-    nonNegInt(inputTokensDetails?.cached_tokens) ??
-    nonNegInt(r.prompt_cache_hit_tokens) ??
-    nonNegInt(rawInner?.cachedInputTokens) ??
-    nonNegInt(rawInner?.cache_read_input_tokens) ??
-    nonNegInt(rawInner?.prompt_cache_hit_tokens);
-
-  const cacheWriteTokens =
-    nonNegInt(inputDetails?.cacheWriteTokens) ??
-    nonNegInt(inputObj?.cacheWrite) ??
-    nonNegInt(r.cacheWriteTokens) ??
-    nonNegInt(r.cacheCreationInputTokens) ??
-    nonNegInt(r.cache_creation_input_tokens) ??
-    nonNegInt(rawInner?.cacheCreationInputTokens) ??
-    nonNegInt(rawInner?.cache_creation_input_tokens);
-
-  const cachedInputTokens =
-    nonNegInt(r.cachedInputTokens) ??
-    nonNegInt(rawInner?.cachedInputTokens) ??
-    cacheReadTokens;
-
-  const explicitNoCache =
-    nonNegInt(inputDetails?.noCacheTokens) ??
-    nonNegInt(inputObj?.noCache) ??
-    nonNegInt(r.prompt_cache_miss_tokens) ??
-    nonNegInt(rawInner?.prompt_cache_miss_tokens);
-
-  const hasCamelInput =
-    nonNegInt(r.inputTokens) !== undefined ||
-    nonNegInt(r.promptTokens) !== undefined ||
-    inputObj !== undefined;
-  const rawAnthropicStyle =
-    !hasCamelInput &&
-    nonNegInt(r.prompt_tokens) === undefined &&
-    nonNegInt(r.total_tokens) === undefined &&
-    nonNegInt(r.input_tokens) !== undefined &&
-    (nonNegInt(r.cache_read_input_tokens) !== undefined || nonNegInt(r.cache_creation_input_tokens) !== undefined);
-
-  const inputTokens =
-    nonNegInt(r.inputTokens) ??
-    nonNegInt(r.promptTokens) ??
-    (inputObj
-      ? nonNegInt(inputObj.total) ??
-        ((nonNegInt(inputObj.noCache) !== undefined || nonNegInt(inputObj.cacheRead) !== undefined || nonNegInt(inputObj.cacheWrite) !== undefined)
-          ? (nonNegInt(inputObj.noCache) ?? 0) + (nonNegInt(inputObj.cacheRead) ?? 0) + (nonNegInt(inputObj.cacheWrite) ?? 0)
-          : undefined)
-      : undefined) ??
-    nonNegInt(r.prompt_tokens) ??
-    (rawAnthropicStyle
-      ? (nonNegInt(r.input_tokens) ?? 0) + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0)
-      : nonNegInt(r.input_tokens)) ??
-    0;
-
-  const outputTokens =
-    nonNegInt(r.outputTokens) ??
-    nonNegInt(r.completionTokens) ??
-    (outputObj
-      ? nonNegInt(outputObj.total) ??
-        ((nonNegInt(outputObj.text) !== undefined || nonNegInt(outputObj.reasoning) !== undefined)
-          ? (nonNegInt(outputObj.text) ?? 0) + (nonNegInt(outputObj.reasoning) ?? 0)
-          : undefined)
-      : undefined) ??
-    nonNegInt(r.completion_tokens) ??
-    nonNegInt(r.output_tokens) ??
-    0;
-
-  const totalTokens =
-    nonNegInt(r.totalTokens) ??
-    nonNegInt(r.total_tokens) ??
-    inputTokens + outputTokens;
-
-  if (inputTokens === 0 && outputTokens === 0 && totalTokens === 0) return undefined;
-
-  const noCacheInputTokens = explicitNoCache ?? (rawAnthropicStyle ? nonNegInt(r.input_tokens) : undefined);
-
-  return {
-    inputTokens,
-    outputTokens,
-    totalTokens,
-    ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
-    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
-    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
-    ...(noCacheInputTokens !== undefined ? { noCacheInputTokens } : {}),
-  };
-}
-
-function toWireUsage(usage: BotTurnUsageDetails): BotTurnUsage {
-  return {
-    inputTokens: usage.inputTokens,
-    outputTokens: usage.outputTokens,
-    totalTokens: usage.totalTokens,
-  };
-}
-
-function addUsage(a: BotTurnUsage, b: BotTurnUsage): BotTurnUsage {
-  return { inputTokens: a.inputTokens + b.inputTokens, outputTokens: a.outputTokens + b.outputTokens,
-    totalTokens: a.totalTokens + b.totalTokens };
-}
-
-function mergeUsageDetails(
-  prev: BotTurnUsageDetails | undefined,
-  next: BotTurnUsageDetails,
-): BotTurnUsageDetails {
-  if (!prev) return next;
-  return {
-    inputTokens: next.inputTokens,
-    outputTokens: next.outputTokens,
-    totalTokens: next.totalTokens,
-    ...(next.cachedInputTokens !== undefined ? { cachedInputTokens: next.cachedInputTokens }
-      : prev.cachedInputTokens !== undefined ? { cachedInputTokens: prev.cachedInputTokens } : {}),
-    ...(next.cacheReadTokens !== undefined ? { cacheReadTokens: next.cacheReadTokens }
-      : prev.cacheReadTokens !== undefined ? { cacheReadTokens: prev.cacheReadTokens } : {}),
-    ...(next.cacheWriteTokens !== undefined ? { cacheWriteTokens: next.cacheWriteTokens }
-      : prev.cacheWriteTokens !== undefined ? { cacheWriteTokens: prev.cacheWriteTokens } : {}),
-    ...(next.noCacheInputTokens !== undefined ? { noCacheInputTokens: next.noCacheInputTokens }
-      : prev.noCacheInputTokens !== undefined ? { noCacheInputTokens: prev.noCacheInputTokens } : {}),
-  };
-}
-
-function finalizeUsageDetails(
-  total: BotTurnUsageDetails | undefined,
-  steps: readonly BotTurnUsageDetails[],
-): BotTurnUsageDetails | undefined {
-  if (!total) return undefined;
-  const sumOptional = (key: "cachedInputTokens" | "cacheReadTokens" | "cacheWriteTokens" | "noCacheInputTokens") => {
-    if (total[key] !== undefined) return total[key];
-    let found = false;
-    let sum = 0;
-    for (const step of steps) {
-      if (step[key] !== undefined) {
-        found = true;
-        sum += step[key]!;
-      }
-    }
-    return found ? sum : undefined;
-  };
-  const cachedInputTokens = sumOptional("cachedInputTokens");
-  const cacheReadTokens = sumOptional("cacheReadTokens");
-  const cacheWriteTokens = sumOptional("cacheWriteTokens");
-  const noCacheInputTokens = sumOptional("noCacheInputTokens");
-  return {
-    inputTokens: total.inputTokens,
-    outputTokens: total.outputTokens,
-    totalTokens: total.totalTokens,
-    ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
-    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
-    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
-    ...(noCacheInputTokens !== undefined ? { noCacheInputTokens } : {}),
-  };
-}
-
-export function normalizeUsage(raw: unknown): BotTurnUsage | undefined {
-  const detailed = normalizeDetailedUsage(raw);
-  return detailed ? toWireUsage(detailed) : undefined;
-}
-
 export interface BotTurnDiagnostics {
   readonly routing: Readonly<{
     routingMode: "static" | "dynamic";
@@ -972,6 +772,7 @@ export class MastraEngine implements BotEngine {
   #historyDb?: DatabaseSync;
   readonly #memory: Memory;
   readonly #mastra: Mastra;
+  readonly #schedules: BotSchedules;
   readonly #actions = new ActionTools();
   readonly #turnContexts = new Map<string, string>();
   readonly #agents = new Map<string, Agent>();
@@ -1059,10 +860,11 @@ export class MastraEngine implements BotEngine {
         this.#admission?.checkScheduleAccess(botId, accountId) ?? { allowed: true },
       onDecision: evt => this.#options.onSchedulePrepareDecision?.(evt),
       onUnauthorizedSchedule: async (scheduleId, owner) => {
+        if (owner?.status === "pending") return;
         if (owner && owner.status === "active") {
-          this.#ledger.markScheduleStatus(scheduleId, "paused", this.#now());
+          this.#ledger.markScheduleStatus(scheduleId, "paused", this.#now(), "active");
         }
-        await this.#mastra.schedules.pause(scheduleId).catch(() => {});
+        await this.#schedules.pauseTimer(scheduleId);
       },
     });
 
@@ -1105,6 +907,7 @@ export class MastraEngine implements BotEngine {
         },
       },
     });
+    this.#schedules = new BotSchedules(this.#ledger, this.#mastra.schedules, this.#now, this.#config.nodeId, this.#admission);
   }
 
   get mastra(): Mastra {
@@ -1444,11 +1247,13 @@ export class MastraEngine implements BotEngine {
     // 2. Reconcile orphan pending schedules in ledger.sqlite against Mastra schedule store
     const pendingRows = this.#ledger.listPendingSchedules();
     for (const row of pendingRows) {
-      const mastraRow = await this.#mastra.schedules.get(row.scheduleId).catch(() => null);
+      const mastraRow = await this.#mastra.schedules.get(row.scheduleId);
       if (!mastraRow) {
-        this.#ledger.markScheduleStatus(row.scheduleId, "deleted", now);
-      } else if (mastraRow.status === "active" || mastraRow.status === "paused" || mastraRow.status === "completed") {
-        this.#ledger.activateSchedule(row.scheduleId, mastraRow.status, now);
+        this.#ledger.markScheduleStatus(row.scheduleId, "deleted", now, "pending");
+      } else if (mastraRow.agentId === row.agentId && mastraRow.threadId === row.threadId && mastraRow.resourceId === row.resourceId) {
+        this.#ledger.activateSchedule(row.scheduleId, mastraRow.status, now, mastraRow);
+      } else {
+        this.#ledger.markScheduleStatus(row.scheduleId, "paused", now, "pending");
       }
     }
 
@@ -1460,7 +1265,7 @@ export class MastraEngine implements BotEngine {
       for (const s of activeMastra) {
         const owner = this.#ledger.getScheduleOwner(s.id);
         if (!owner || owner.status !== "active") {
-          await this.#mastra.schedules.pause(s.id).catch(() => {});
+          await this.#schedules.pauseTimer(s.id);
         }
       }
     }
@@ -1776,26 +1581,24 @@ export class MastraEngine implements BotEngine {
       };
       const scheduleDisabledSkills = [...profile.disabledSkillIds, ...(scheduleSkills?.disabled ?? [])];
       const memoryEventCollector = createTurnMemoryEventCollector();
-      assembled = await this.assembleTurnTools(
+      assembled = await this.assembleTurnTools({
         bot,
         scope,
-        controller.signal,
+        signal: controller.signal,
         assertAccess,
-        actor && google && services.length ? {
+        unattended: true,
+        appConnectorActor: actor,
+        google: actor && google && services.length ? {
           services,
           isAvailable: service => google.availableServicesForActor(actor, assertConnectors).includes(service),
           execute: (request, signal) => google.executeForActor(actor, request, assertConnectors, { signal, readOnlyOnly: true }),
         } : undefined,
-        undefined,
-        undefined,
-        actor && mail && providers.length ? {
+        mail: actor && mail && providers.length ? {
           providers,
           isAvailable: provider => mail.isAvailableForActor(actor, provider, assertConnectors),
           execute: (request, signal) => mail.executeForActor(actor, request, assertConnectors, { signal, readOnlyOnly: true }),
         } : undefined,
-        true,
-        undefined,
-        {
+        personalAgentContext: {
           threadId: owner.threadId,
           memoryEnabled: profile.memoryEnabled,
           inheritAccountMemory: profile.inheritAccountMemory,
@@ -1804,8 +1607,7 @@ export class MastraEngine implements BotEngine {
           memoryEventCollector,
           ...(spaceRoute ? { space: { route: spaceRoute, memory: this.#ledger.spaceMemory } } : {}),
         },
-        actor,
-      );
+      });
       assembled.tools = guardTools(assembled.tools, checkSchedule);
       const memSelection = spaceRoute
         ? this.#ledger.spaceMemory.selectForPrompt({
@@ -2103,20 +1905,15 @@ export class MastraEngine implements BotEngine {
     throw new BotError("private/stale");
   }
 
-  private async assembleTurnTools(
-    bot: Pick<EffectiveBotDefinition, "botId" | "displayName" | "publicMcpServers">,
-    scope: BotActorScope,
-    signal: AbortSignal,
-    assertAccess?: BotSendTurnInput["assertAccess"],
-    google?: BotSendTurnInput["google"],
-    cli?: BotSendTurnInput["cli"],
-    loadUserMcpTools?: BotSendTurnInput["loadUserMcpTools"],
-    mail?: BotSendTurnInput["mail"],
-    unattended = false,
+  private async assembleTurnTools(input: Pick<BotSendTurnInput, "assertAccess" | "google" | "cli" | "loadUserMcpTools" | "mail"> & {
+    bot: Pick<EffectiveBotDefinition, "botId" | "displayName" | "publicMcpServers">;
+    scope: BotActorScope;
+    signal: AbortSignal;
+    unattended: boolean;
     computerContext?: {
       readonly supportsImages: boolean;
       readonly state: ComputerTurnState;
-    },
+    };
     personalAgentContext?: {
       readonly threadId: string;
       readonly memoryEnabled: boolean;
@@ -2128,14 +1925,14 @@ export class MastraEngine implements BotEngine {
       readonly readMemory?: boolean;
       /** P7 routed turn: memory and history tools use only the routed space. */
       readonly space?: PersonalAgentSpaceContext;
-    },
-    appConnectorActor?: AppConnectorAccess,
-    consumeAppWriteApproval?: (toolName: string, callId: string | undefined, args: unknown, binding?: Record<string, unknown>) => number | undefined,
-    dshTools?: BotToolMap,
-    groupContext?: GroupExecutionContext,
-    loadPublicMcp = true,
-    privateTurnId?: string,
-  ): Promise<{
+    };
+    appConnectorActor?: AppConnectorAccess;
+    consumeAppWriteApproval?: (toolName: string, callId: string | undefined, args: unknown, binding?: Record<string, unknown>) => number | undefined;
+    dshTools?: BotToolMap;
+    groupContext?: GroupExecutionContext;
+    loadPublicMcp?: boolean;
+    privateTurnId?: string;
+  }): Promise<{
     tools: BotToolMap;
     cleanup: () => Promise<void>;
     publicMcpNames: Set<string>;
@@ -2143,6 +1940,9 @@ export class MastraEngine implements BotEngine {
     computerVisionMounted: boolean;
     browserApproval?: BrowserApprovalDetails;
   }> {
+    const { bot, scope, signal, assertAccess, google, cli, loadUserMcpTools, mail, unattended,
+      computerContext, personalAgentContext, appConnectorActor, consumeAppWriteApproval,
+      dshTools, groupContext, loadPublicMcp = true, privateTurnId } = input;
     const sharedGroup = groupContext?.visibilityMode === "multi_account";
     const searchCfg = sharedGroup ? this.#options.defaultSearch
       : resolveBotSearchOptions(bot.botId, this.#options.searchByBot, this.#options.defaultSearch);
@@ -3087,18 +2887,18 @@ export class MastraEngine implements BotEngine {
         loadedServers = loaded.serverIds ?? [];
         return loaded;
       } : undefined;
-      const assembled = await this.assembleTurnTools(
+      const assembled = await this.assembleTurnTools({
         bot,
         scope,
-        turnController.signal,
+        signal: turnController.signal,
         assertAccess,
-        allowConnectors ? input.google : undefined,
-        allowConnectors ? input.cli : undefined,
-        loadMcp,
-        allowConnectors ? input.mail : undefined,
-        false,
-        computerTurnState ? { supportsImages: effectiveModelSupportsImages, state: computerTurnState } : undefined,
-        {
+        unattended: false,
+        google: allowConnectors ? input.google : undefined,
+        cli: allowConnectors ? input.cli : undefined,
+        loadUserMcpTools: loadMcp,
+        mail: allowConnectors ? input.mail : undefined,
+        computerContext: computerTurnState ? { supportsImages: effectiveModelSupportsImages, state: computerTurnState } : undefined,
+        personalAgentContext: {
           threadId,
           memoryEnabled: !groupContext && memoryEnabled,
           inheritAccountMemory: readMemory && inheritAccountMemory,
@@ -3110,13 +2910,13 @@ export class MastraEngine implements BotEngine {
             space: { route: spaceRoute, memory: this.#ledger.spaceMemory, userText: text, userMessageId: `user:${turnId}` },
           } : {}),
         },
-        allowConnectors ? input.appConnectorActor : undefined,
-        consumeApproval,
-        dsh?.tools,
+        appConnectorActor: allowConnectors ? input.appConnectorActor : undefined,
+        consumeAppWriteApproval: consumeApproval,
+        dshTools: dsh?.tools,
         groupContext,
-        !dynamic || mountPublic,
-        operation ? turnId : undefined,
-      );
+        loadPublicMcp: !dynamic || mountPublic,
+        privateTurnId: operation ? turnId : undefined,
+      });
       if (!assembled.computerMounted && computerTurnState) {
         this.#computerTurns.delete(turnId);
       }
@@ -5074,60 +4874,12 @@ export class MastraEngine implements BotEngine {
   // Threaded schedule CRUD (strictly isolated by (botId, accountId) + ledger truth)
   // -------------------------------------------------------------------------
 
-  private toBotSchedule(scope: BotActorScope, mastraRow: any): BotSchedule {
-    return {
-      scheduleId: mastraRow.id,
-      botId: scope.botId,
-      threadId: mastraRow.threadId ?? botMainThreadId(scope.botId, scope.accountId),
-      ...(mastraRow.name !== undefined ? { name: mastraRow.name } : {}),
-      prompt: mastraRow.prompt,
-      ...(mastraRow.cron ? { cron: mastraRow.cron } : {}),
-      ...(mastraRow.runAt !== undefined ? { runAt: mastraRow.runAt } : {}),
-      ...(mastraRow.endAt !== undefined ? { endAt: mastraRow.endAt } : {}),
-      ...(mastraRow.timezone !== undefined ? { timezone: mastraRow.timezone } : {}),
-      status: mastraRow.status,
-      ...(mastraRow.nextFireAt !== undefined ? { nextFireAt: mastraRow.nextFireAt } : {}),
-      ...(mastraRow.lastFireAt !== undefined ? { lastFireAt: mastraRow.lastFireAt } : {}),
-      createdAt: mastraRow.createdAt,
-      updatedAt: mastraRow.updatedAt,
-    };
-  }
-
-  private assertSchedulesEnabled(scope: BotActorScope): void {
-    if (!scope.permissions.schedules) {
-      throw new BotError("capability/unavailable", "定时任务未对该账号开放");
-    }
-    if (this.#admission) {
-      const check = this.#admission.checkScheduleAccess(scope.botId, scope.accountId);
-      if (!check.allowed) {
-        throw new BotError("capability/unavailable", `定时任务不可用: ${check.reason}`);
-      }
-    }
-  }
-
-  async listSchedules(scope: BotActorScope, threadId?: string): Promise<readonly BotSchedule[]> {
-    this.assertSchedulesEnabled(scope);
-    const agentId = botAgentId(scope.botId);
-    const resourceId = botResourceId(scope.botId, scope.accountId);
-    const filterThreadId = threadId
-      ? this.#ledger.threads.resolveOwnedThread(scope.botId, scope.accountId, threadId, this.#now()).threadId
-      : undefined;
-
-    const ledgerRows = this.#ledger.listSchedulesForUser(scope.botId, scope.accountId);
-    const ownedIds = new Set(ledgerRows.map(r => r.scheduleId));
-    const mastraRows = await this.#mastra.schedules.list({
-      agentId,
-      resourceId,
-      ...(filterThreadId ? { threadId: filterThreadId } : {}),
-    });
-
-    return mastraRows
-      .filter(s => ownedIds.has(s.id))
-      .map(s => this.toBotSchedule(scope, s));
+  listSchedules(scope: BotActorScope, threadId?: string): Promise<readonly BotSchedule[]> {
+    return this.#schedules.list(scope, threadId);
   }
 
   async createSchedule(scope: BotActorScope, spec: BotScheduleInput): Promise<BotSchedule> {
-    this.assertSchedulesEnabled(scope);
+    this.#schedules.assertEnabled(scope);
     this.getBotConfigOrThrow(scope.botId);
     const hasCron = typeof spec.cron === "string" && spec.cron.trim().length > 0;
     const hasRunAt = spec.runAt !== undefined;
@@ -5135,178 +4887,21 @@ export class MastraEngine implements BotEngine {
       throw new BotError("schedule/invalid-params", "schedule requires exactly one of cron or runAt");
     }
 
-    const liveQuotas = this.#admission ? this.#admission.getLiveAccountQuotas(scope.accountId) : scope.quotas;
-    const agentId = botAgentId(scope.botId);
-    const now = this.#now();
-    const targetThread = this.#ledger.threads.resolveOwnedThread(
-      scope.botId,
-      scope.accountId,
-      spec.threadId ?? scope.threadId,
-      now,
-    );
-    const { threadId, resourceId } = await this.ensureThread(
-      scope.botId,
-      scope.accountId,
-      targetThread.threadId,
-      targetThread.title,
-    );
-    const scheduleId = `agent_${randomUUID()}`;
-
-    // 1. Reserve slot in authoritative ledger.sqlite first (checks account-wide active count & min interval!)
-    this.#ledger.reserveScheduleSlot({
-      scheduleId,
-      botId: scope.botId,
-      accountId: scope.accountId,
-      agentId,
-      threadId,
-      resourceId,
-      name: spec.name,
-      cron: spec.cron,
-      runAt: spec.runAt,
-      targetStatus: spec.status ?? "active",
-      maxActiveSchedules: liveQuotas.maxActiveSchedules,
-      minScheduleIntervalSec: liveQuotas.minScheduleIntervalSec,
-      now,
-    });
-
-    // 2. Create threaded schedule in Mastra (strictly pinned agentId/threadId/resourceId)
-    try {
-      const created = await this.#mastra.schedules.create({
-        id: scheduleId,
-        agentId,
-        threadId,
-        resourceId,
-        prompt: spec.prompt,
-        ...(spec.name !== undefined ? { name: spec.name } : {}),
-        ...(spec.cron !== undefined ? { cron: spec.cron } : {}),
-        ...(spec.runAt !== undefined ? { runAt: spec.runAt } : {}),
-        ...(spec.endAt !== undefined ? { endAt: spec.endAt } : {}),
-        ...(spec.timezone !== undefined ? { timezone: spec.timezone } : {}),
-        ...(spec.status !== undefined ? { status: spec.status } : {}),
-      });
-
-      const finalStatus =
-        created.status === "paused" || created.status === "completed" ? created.status : "active";
-      this.#ledger.activateSchedule(created.id, finalStatus, this.#now());
-      this.#ledger.appendAudit({
-        at: this.#now(),
-        event: "schedule.create",
-        nodeId: scope.nodeId,
-        botId: scope.botId,
-        accountId: scope.accountId,
-        subject: created.id,
-        outcome: "ok",
-      });
-      return this.toBotSchedule(scope, created);
-    } catch (error) {
-      this.#ledger.markScheduleStatus(scheduleId, "deleted", this.#now());
-      if (error instanceof BotError) throw error;
-      throw new BotError(
-        "schedule/invalid-params",
-        error instanceof Error ? error.message : String(error),
-      );
-    }
+    const target = this.#ledger.threads.resolveOwnedThread(scope.botId, scope.accountId, spec.threadId ?? scope.threadId, this.#now());
+    const thread = await this.ensureThread(scope.botId, scope.accountId, target.threadId, target.title);
+    return this.#schedules.create(scope, spec, thread);
   }
 
-  async updateSchedule(scope: BotActorScope, scheduleId: string, patch: BotSchedulePatch): Promise<BotSchedule> {
-    this.assertSchedulesEnabled(scope);
-    const owner = this.#ledger.getScheduleOwner(scheduleId);
-    if (!owner || owner.status === "deleted") {
-      throw new BotError("schedule/not-found");
-    }
-    if (owner.botId !== scope.botId || owner.accountId !== scope.accountId) {
-      throw new BotError("schedule/forbidden");
-    }
-
-    const liveQuotas = this.#admission ? this.#admission.getLiveAccountQuotas(scope.accountId) : scope.quotas;
-
-    // Validate cadence & quota before mutating Mastra
-    if (patch.cron !== undefined) {
-      this.#ledger.validateCronCadence(patch.cron, liveQuotas.minScheduleIntervalSec);
-    }
-
-    const updated = await this.#mastra.schedules.update(scheduleId, {
-      ...(patch.name !== undefined ? { name: patch.name } : {}),
-      ...(patch.prompt !== undefined ? { prompt: patch.prompt } : {}),
-      ...(patch.cron !== undefined ? { cron: patch.cron } : {}),
-      ...(patch.runAt !== undefined ? { runAt: patch.runAt } : {}),
-      ...(patch.endAt !== undefined ? { endAt: patch.endAt } : {}),
-      ...(patch.timezone !== undefined ? { timezone: patch.timezone } : {}),
-      ...(patch.status !== undefined ? { status: patch.status } : {}),
-    });
-
-    this.#ledger.updateScheduleOwnership(
-      scheduleId,
-      scope.botId,
-      scope.accountId,
-      {
-        ...(patch.name !== undefined ? { name: patch.name } : {}),
-        ...(patch.cron !== undefined ? { cron: patch.cron } : {}),
-        ...(patch.runAt !== undefined ? { runAt: patch.runAt } : {}),
-        ...(updated.status === "active" || updated.status === "paused" ? { status: updated.status } : {}),
-      },
-      {
-        maxActiveSchedules: liveQuotas.maxActiveSchedules,
-        minScheduleIntervalSec: liveQuotas.minScheduleIntervalSec,
-        now: this.#now(),
-      },
-    );
-
-    this.#ledger.appendAudit({
-      at: this.#now(),
-      event: "schedule.update",
-      nodeId: scope.nodeId,
-      botId: scope.botId,
-      accountId: scope.accountId,
-      subject: scheduleId,
-      outcome: "ok",
-    });
-
-    return this.toBotSchedule(scope, updated);
+  updateSchedule(scope: BotActorScope, scheduleId: string, patch: BotSchedulePatch): Promise<BotSchedule> {
+    return this.#schedules.update(scope, scheduleId, patch);
   }
 
-  async pauseSchedule(scope: BotActorScope, scheduleId: string): Promise<void> {
-    this.assertSchedulesEnabled(scope);
-    const owner = this.#ledger.getScheduleOwner(scheduleId);
-    if (!owner || owner.status === "deleted") {
-      throw new BotError("schedule/not-found");
-    }
-    if (owner.botId !== scope.botId || owner.accountId !== scope.accountId) {
-      throw new BotError("schedule/forbidden");
-    }
-    this.#ledger.markScheduleStatus(scheduleId, "paused", this.#now());
-    await this.#mastra.schedules.pause(scheduleId).catch(() => {});
-    this.#ledger.appendAudit({
-      at: this.#now(),
-      event: "schedule.pause",
-      nodeId: scope.nodeId,
-      botId: scope.botId,
-      accountId: scope.accountId,
-      subject: scheduleId,
-      outcome: "ok",
-    });
+  pauseSchedule(scope: BotActorScope, scheduleId: string): Promise<void> {
+    return this.#schedules.stop(scope, scheduleId, "pause");
   }
 
-  async deleteSchedule(scope: BotActorScope, scheduleId: string): Promise<void> {
-    this.assertSchedulesEnabled(scope);
-    const owner = this.#ledger.getScheduleOwner(scheduleId);
-    if (!owner || owner.status === "deleted") {
-      throw new BotError("schedule/not-found");
-    }
-    if (owner.botId !== scope.botId || owner.accountId !== scope.accountId) {
-      throw new BotError("schedule/forbidden");
-    }
-    this.#ledger.markScheduleStatus(scheduleId, "deleted", this.#now());
-    await this.#mastra.schedules.delete(scheduleId).catch(() => {});
-    this.#ledger.appendAudit({
-      at: this.#now(),
-      event: "schedule.delete",
-      nodeId: scope.nodeId,
-      botId: scope.botId,
-      accountId: scope.accountId,
-      subject: scheduleId,
-      outcome: "ok",
-    });
+  deleteSchedule(scope: BotActorScope, scheduleId: string): Promise<void> {
+    return this.#schedules.stop(scope, scheduleId, "delete");
   }
 
   // -------------------------------------------------------------------------
@@ -5317,7 +4912,7 @@ export class MastraEngine implements BotEngine {
     const now = this.#now();
     const scheduleIds = this.#ledger.suspendAccountSchedules(accountId, "paused", now);
     for (const id of scheduleIds) {
-      await this.#mastra.schedules.pause(id).catch(() => {});
+      await this.#schedules.pauseTimer(id);
     }
   }
 
@@ -5363,7 +4958,7 @@ export class MastraEngine implements BotEngine {
     // 3. Suspend schedules in ledger & pause in Mastra
     const scheduleIds = this.#ledger.suspendUserSchedules(botId, accountId, "paused", now);
     for (const id of scheduleIds) {
-      await this.#mastra.schedules.pause(id).catch(() => {});
+      await this.#schedules.pauseTimer(id);
     }
 
     const mastraRows = await this.#mastra.schedules
@@ -5371,7 +4966,7 @@ export class MastraEngine implements BotEngine {
       .catch(() => []);
     for (const row of mastraRows) {
       if (row.status === "active") {
-        await this.#mastra.schedules.pause(row.id).catch(() => {});
+        await this.#schedules.pauseTimer(row.id);
       }
     }
 

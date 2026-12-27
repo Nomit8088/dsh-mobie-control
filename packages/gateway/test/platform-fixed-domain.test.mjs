@@ -734,4 +734,23 @@ test('POST business-connect atomically returns binding, signed lease, and presen
   const deniedRes = await deniedProof.send();
   assert.equal(deniedRes.status, 403);
   assert.deepEqual(deniedRes.json(), { error: 'permission/denied', reason: 'missing-member' });
+
+  // Older clients request only the envelope. Both routes record each accepted lease exactly once.
+  const legacyProof = await prepareProof(env.call, { path: '/api/v1/business-leases', key: phone, token: login.accessToken,
+    identity: { deviceId, hostId, registrationId: registration.registrationId },
+    body: { hostId, registrationId: registration.registrationId } });
+  const legacy = expectJson(await legacyProof.send(), 200);
+  assert.equal(legacy.purpose, 'business-lease');
+  assert.equal(legacy.payload.loginSessionId, login.principal.loginSessionId);
+  assert.equal(legacy.payload.hostId, hostId);
+  assert.equal(legacy.binding, undefined);
+  expectError(await legacyProof.send(), 401, 'auth/replay');
+  const leases = [parsedFirst.lease.payload, second.lease.payload, legacy.payload];
+  env.withControl((_, local) => {
+    const issued = local.db.prepare("SELECT detail FROM platform_audit WHERE event='lease.issue' AND actor=? ORDER BY id").all(accountId);
+    assert.deepEqual(issued.map(row => row.detail), leases.map(lease => lease.leaseId));
+    const max = local.db.prepare('SELECT expires_at FROM platform_control_lease_max WHERE host_id=? AND login_session_id=?')
+      .get(hostId, login.principal.loginSessionId);
+    assert.equal(max.expires_at, Math.max(...leases.map(lease => lease.expiresAt)));
+  });
 });

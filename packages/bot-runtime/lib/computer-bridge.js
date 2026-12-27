@@ -17,7 +17,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
-import { BOT_ERROR_DEFINITIONS, BotError, botAuthEpochsEqual, isBotComputerContext, isBotComputerStateMode, parseBotComputerControlResult, parseBotComputerStreamOpenResult, parseMacHostProfile, } from "@dsh-mobile/protocol";
+import { BOT_ERROR_DEFINITIONS, BotError, botAuthEpochsEqual, isBotComputerContext, isBotComputerSessionId, isBotComputerStateMode, parseBotComputerControlResult, parseBotComputerStreamOpenResult, parseMacHostProfile, } from "@dsh-mobile/protocol";
 import { isAllowedComputerListenHost, validateComputerSharedSecret, } from "./config.js";
 export const COMPUTER_INTERNAL_BRIDGE_PATH = "/internal/computer/v1";
 const MAX_BRIDGE_PAYLOAD_BYTES = 8 * 1024 * 1024; // Accommodates observe JPEG payloads from local daemon
@@ -123,6 +123,8 @@ export class ComputerBridgeServer {
     #pendingRpcs = new Map();
     #stateListeners = new Set();
     #trackedSessions = new Map();
+    #unconfirmedRevokes = new Set();
+    #openingStreams = 0;
     #listening = false;
     #host;
     #port;
@@ -211,7 +213,8 @@ export class ComputerBridgeServer {
         return this.#controlMode;
     }
     get hasComputerActivity() {
-        return this.#trackedSessions.size > 0 || this.#pendingRpcs.size > 0 || this.#controlMode !== "idle";
+        return this.#openingStreams > 0 || this.#unconfirmedRevokes.size > 0 || this.#trackedSessions.size > 0 ||
+            this.#pendingRpcs.size > 0 || this.#controlMode !== "idle";
     }
     getContext() {
         return {
@@ -285,6 +288,7 @@ export class ComputerBridgeServer {
             }
         }
         this.#trackedSessions.clear();
+        this.#unconfirmedRevokes.clear();
         await new Promise(resolve => {
             this.#wss.close(() => resolve());
         });
@@ -411,9 +415,14 @@ export class ComputerBridgeServer {
             this.#browserReady = msg.browserReady === true;
             this.#browserGeneration++;
             this.#daemonReady = true;
+            this.reconcileStreams(msg.streamSessionIds);
             this.#context = { ...this.#context, daemonOnline: true };
             this.audit("computer.bridge.connected", this.#daemonId ?? "daemon");
             this.emitStateChange("daemon-connected");
+            return;
+        }
+        if (msg.t === "stream_sessions" && this.#daemonReady) {
+            this.reconcileStreams(msg.sessionIds);
             return;
         }
         if (msg.t === "state") {
@@ -435,6 +444,27 @@ export class ComputerBridgeServer {
             else {
                 pending.reject(mapDaemonWireError(msg.error));
             }
+        }
+    }
+    reconcileStreams(raw) {
+        // A heartbeat and an RPC response may arrive in the same socket read, before openStream resumes.
+        if (this.#openingStreams > 0)
+            return;
+        // Older daemons lack snapshots. Never expire a viewer based on the one-time ticket deadline.
+        if (!Array.isArray(raw) || !raw.every(isBotComputerSessionId))
+            return;
+        const live = new Set(raw);
+        for (const id of this.#trackedSessions.keys()) {
+            if (!live.has(id))
+                this.#trackedSessions.delete(id);
+        }
+        // A reconnect can outlive a lost revoke or even a runtime restart. Do not adopt orphan streams.
+        this.#unconfirmedRevokes.clear();
+        for (const sessionId of live) {
+            if (this.#trackedSessions.has(sessionId))
+                continue;
+            this.#unconfirmedRevokes.add(sessionId);
+            this.pushRevoke({ sessionId, reason: "untracked_stream" });
         }
     }
     applyIncomingState(rawState, rawControlMode) {
@@ -678,13 +708,20 @@ export class ComputerBridgeServer {
         if (binding.accountId !== this.#config.ownerAccountId) {
             throw new BotError("permission/denied", "computer stream is restricted to configured ownerAccountId");
         }
-        const raw = await this.callRpc("computer/stream/open", {
-            accountId: binding.accountId,
-            botId: binding.botId,
-            deviceId: binding.deviceId,
-            registrationId: binding.registrationId,
-            authEpoch: binding.authEpoch,
-        }, { signal });
+        let raw;
+        this.#openingStreams++;
+        try {
+            raw = await this.callRpc("computer/stream/open", {
+                accountId: binding.accountId,
+                botId: binding.botId,
+                deviceId: binding.deviceId,
+                registrationId: binding.registrationId,
+                authEpoch: binding.authEpoch,
+            }, { signal });
+        }
+        finally {
+            this.#openingStreams--;
+        }
         if (!raw || typeof raw !== "object") {
             throw new BotError("computer/unavailable", "Mac computer daemon returned empty stream open result");
         }
@@ -724,11 +761,14 @@ export class ComputerBridgeServer {
         if (tracked && tracked.accountId !== accountId) {
             throw new BotError("permission/denied", "stream session belongs to another account");
         }
-        this.#trackedSessions.delete(sessionId);
         if (!this.isDaemonOnline) {
             return { closed: false, sessionId };
         }
-        await this.callRpc("computer/stream/close", { sessionId }, { signal });
+        const reply = await this.callRpc("computer/stream/close", { sessionId }, { signal });
+        if (reply?.ok !== true)
+            throw new BotError("computer/unavailable", "Mac daemon did not confirm stream close");
+        this.#trackedSessions.delete(sessionId);
+        this.#unconfirmedRevokes.delete(sessionId);
         this.audit("computer.stream.closed", "ok", sessionId);
         return { closed: true, sessionId };
     }
@@ -763,12 +803,31 @@ export class ComputerBridgeServer {
     // -------------------------------------------------------------------------
     // Active revocation & authEpoch push to Mac daemon
     // -------------------------------------------------------------------------
+    markRevoked(sessionId) {
+        // A best-effort revoke is not proof that a viewer stopped. Only a snapshot or close ACK can clear busy.
+        this.#trackedSessions.delete(sessionId);
+        this.#unconfirmedRevokes.add(sessionId);
+    }
+    revokeSubject(subject, reason) {
+        const { accountId, botId, deviceId, registrationId, authEpoch } = subject;
+        for (const [sessionId, session] of this.#trackedSessions) {
+            if (session.accountId !== accountId || session.botId !== botId || session.deviceId !== deviceId ||
+                session.registrationId !== registrationId || !botAuthEpochsEqual(session.authEpoch, authEpoch))
+                continue;
+            this.markRevoked(sessionId);
+            // Even old daemons support a precise session ID. Never send a device's epoch as account-wide truth.
+            if (!this.browserReady)
+                this.pushRevoke({ sessionId, accountId, reason });
+        }
+        if (this.browserReady)
+            this.pushRevoke({ accountId, botId, deviceId, registrationId, authEpoch, reason });
+    }
     pushAuthEpoch(params) {
         for (const [sid, session] of this.#trackedSessions) {
             if (params.accountId && session.accountId !== params.accountId)
                 continue;
             if (!botAuthEpochsEqual(session.authEpoch, params.authEpoch)) {
-                this.#trackedSessions.delete(sid);
+                this.markRevoked(sid);
             }
         }
         if (!this.#daemonWs || this.#daemonWs.readyState !== WebSocket.OPEN)
@@ -794,7 +853,7 @@ export class ComputerBridgeServer {
         let pushed = 0;
         for (const [sid, session] of this.#trackedSessions) {
             if (session.loginSessionId === loginSessionId && session.accountId === accountId) {
-                this.#trackedSessions.delete(sid);
+                this.markRevoked(sid);
                 if (this.pushRevoke({ sessionId: sid, accountId, reason })) {
                     pushed++;
                 }
@@ -805,7 +864,7 @@ export class ComputerBridgeServer {
     revokeRegistration(accountId, registrationId, reason = "registration_revoked") {
         for (const [sid, session] of this.#trackedSessions) {
             if (session.accountId === accountId && session.registrationId === registrationId) {
-                this.#trackedSessions.delete(sid);
+                this.markRevoked(sid);
             }
         }
         return this.pushRevoke({ accountId, registrationId, reason });
@@ -814,7 +873,7 @@ export class ComputerBridgeServer {
         let pushed = 0;
         for (const [sid, session] of this.#trackedSessions) {
             if (session.botId === botId && session.accountId === accountId) {
-                this.#trackedSessions.delete(sid);
+                this.markRevoked(sid);
                 if (this.pushRevoke({ sessionId: sid, accountId, reason })) {
                     pushed++;
                 }
@@ -828,7 +887,7 @@ export class ComputerBridgeServer {
     revokeAllForAccount(accountId, reason = "account_revoked") {
         for (const [sid, session] of this.#trackedSessions) {
             if (session.accountId === accountId) {
-                this.#trackedSessions.delete(sid);
+                this.markRevoked(sid);
             }
         }
         return this.pushRevoke({ accountId, all: true, reason });

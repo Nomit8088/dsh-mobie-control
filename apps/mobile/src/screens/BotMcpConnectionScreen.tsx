@@ -1,7 +1,6 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, AppState, Linking, ScrollView, Text, TextInput, View } from "react-native";
 import {
-  BOT_CAP_MCP_CONNECTIONS,
   BOT_MCP_MAX_HEADERS,
   BotError,
   isBotMcpAuthorizationUrl,
@@ -28,6 +27,7 @@ import {
   ConnectorPage,
   ConnectorStatusBadge,
   type ConnectorBadgeTone,
+  useConnectorTarget,
 } from "./connector-ui.tsx";
 
 const AUTH_MODES: ReadonlyArray<{ id: BotMcpAuthMode; label: string; hint: string }> = [
@@ -58,8 +58,6 @@ const attemptNotices: Record<BotMcpAttemptState, string> = {
   expired: "授权请求已过期，请重新发起授权。",
   cancelled: "已取消本次授权。",
 };
-
-const noSubscription = () => () => {};
 
 type OAuthAttempt = { id: string; serverId: string; scope: string };
 type ListView =
@@ -101,23 +99,15 @@ export function BotMcpConnectionScreen({ store, target, isCurrent, onClose }: {
   isCurrent: () => boolean;
   onClose: () => void;
 }) {
-  const getContext = useCallback(() => {
-    const active = store?.getSnapshot().active;
-    return active?.nodeId === target.nodeId && active.botId === target.botId && active.connectionState === "connected"
-      ? active.context : null;
-  }, [store, target.botId, target.nodeId]);
-  const context = useSyncExternalStore(store?.subscribe ?? noSubscription, getContext);
+  const { context, scope } = useConnectorTarget(store, target);
   const [attempt, setAttempt] = useState<OAuthAttempt | null>(null);
-  const scope = context ? JSON.stringify([context.registrationId, context.authEpoch.account, context.authEpoch.node,
-    context.authEpoch.registration, context.authEpoch.botGrant]) : null;
   useEffect(() => {
     if (scope && attempt && attempt.scope !== scope) setAttempt(null);
   }, [attempt, scope]);
 
   const mcpCaps = context?.mcpConnections;
-  const enabled = mcpCaps?.enabled === true && context?.negotiatedCaps.includes(BOT_CAP_MCP_CONNECTIONS) === true;
 
-  if (store && context && scope && enabled) {
+  if (store && context && scope && mcpCaps && isCurrent() && store.isCurrentMcpConnection(context)) {
     return (
       <McpConnectionPage
         key={context.leaseId}

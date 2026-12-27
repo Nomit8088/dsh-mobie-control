@@ -61,6 +61,18 @@ internal object DeviceControlGuardTest {
       val g = DeviceControlGuard { 1000 }; val a = context(); val b = context("t2", "other"); g.install(a); g.install(b)
       g.revokeSource("local"); g.check(b); rejected("device/cancelled") { g.check(a) }
     }
+    test("cleanup follows the revoked tasks including temporarily invalidated contexts") {
+      val g = DeviceControlGuard { 1000 }
+      val paused = context("paused")
+      val remote = context("remote", "hostA", "host")
+      g.install(paused); g.install(context("local")); g.install(remote)
+      g.invalidateTask("paused")
+      check(g.revokeSource("local").toSet() == setOf("paused", "local"))
+      rejected("device/cancelled") { g.install(paused + ("generation" to 2)) }
+      g.check(remote)
+      check("remote" in g.clear())
+      rejected("device/cancelled") { g.check(remote) }
+    }
     test("pause rejects content release") {
       val g = DeviceControlGuard { 1000 }; val c = context(); g.install(c); g.pause(true)
       rejected("device/permission-revoked") { g.check(c) }; g.pause(false); g.check(c)

@@ -1,4 +1,5 @@
 import { isPlatformBase64url, platformExact, platformInteger } from "./platform.ts";
+import { actionOf, attemptId, attemptState, bool, literal, revision, type ConnectionAttemptState } from "./bot-fields.ts";
 
 export const BOT_CAP_MCP_CONNECTIONS = "bot/v1/mcp-connections" as const;
 export const BOT_MCP_OAUTH_CALLBACK_PATH = "/oauth/mcp/callback" as const;
@@ -10,7 +11,7 @@ export const BOT_MCP_MAX_TOOL_NAMES = 64;
 export const BOT_MCP_AUTH_MODES = ["none", "bearer", "headers", "oauth"] as const;
 export type BotMcpAuthMode = (typeof BOT_MCP_AUTH_MODES)[number];
 export type BotMcpConnectionState = "ready" | "needs_auth" | "reauthorize" | "error";
-export type BotMcpAttemptState = "pending" | "connected" | "failed" | "expired" | "cancelled";
+export type BotMcpAttemptState = ConnectionAttemptState;
 
 export interface BotMcpConnectionsContext {
   readonly enabled: true;
@@ -118,10 +119,6 @@ export function isBotMcpConnectionsContext(value: unknown): value is BotMcpConne
   });
 }
 
-const revision = (value: unknown): value is number => typeof value === "number" && platformInteger(value) && value > 0;
-const attemptId = (value: unknown): value is string => isPlatformBase64url(value, 16);
-const literal = <T extends string>(expected: T) => (value: unknown): value is T => value === expected;
-const bool = (value: unknown): value is boolean => typeof value === "boolean";
 const nameOk = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0
   && value.trim() === value && [...value].length <= 64 && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(value);
 const secretOk = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 4096
@@ -138,8 +135,6 @@ const lastErrorOk = (value: unknown): value is string => typeof value === "strin
   && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(value);
 const stateOk = (value: unknown): value is BotMcpConnectionState =>
   value === "ready" || value === "needs_auth" || value === "reauthorize" || value === "error";
-const attemptState = (value: unknown): value is BotMcpAttemptState =>
-  value === "pending" || value === "connected" || value === "failed" || value === "expired" || value === "cancelled";
 
 function isHeaderEntry(value: unknown): value is BotMcpHeaderEntry {
   return platformExact(value, { name: headerNameOk, value: headerValueOk });
@@ -196,10 +191,6 @@ function checkMutationOptionals(record: Record<string, unknown>, allowedKeys: Re
 
 const CREATE_KEYS = new Set(["action", "name", "url", "authMode", "bearerToken", "headers", "oauthClientId", "oauthClientSecret", "oauthScope"]);
 const UPDATE_KEYS = new Set(["action", "serverId", "revision", "name", "url", "authMode", "bearerToken", "headers", "oauthClientId", "oauthClientSecret", "oauthScope"]);
-
-function actionOf(value: unknown): unknown {
-  return typeof value === "object" && value !== null && "action" in value ? value.action : undefined;
-}
 
 export function parseBotMcpConnectionRequest(value: unknown): BotMcpConnectionRequest | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;

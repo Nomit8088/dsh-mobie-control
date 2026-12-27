@@ -18,6 +18,7 @@ import { isAbsolute } from "node:path";
 import { Bridge, type BridgeContext } from "./bridge.ts";
 import type { BridgeConfig } from "./types.ts";
 import { registerPanel } from "./personal-panel.ts";
+import { personalHostScope } from "./personal-host.ts";
 import { registerSkillLibraryPanel } from "./skill-library-panel.ts";
 import { supportedDsh } from "./host-version.ts";
 
@@ -50,7 +51,7 @@ export async function apply(ctx: BridgeContext, config: BridgeConfig = {}): Prom
       closeSkillLibraryPanel = registerSkillLibraryPanel(fetchRegistry, () => bridge.skillLibraryStatus());
       const owner = config.personalBot;
       if (owner) {
-        const scope = JSON.stringify([owner.accountId, owner.nodeId, owner.hostId, owner.grantEpoch]);
+        const scope = personalHostScope(owner);
         closePanel = registerPanel(fetchRegistry, scope, owner.botId, () => bridge.personalAuthorized(scope, owner.botId));
       }
     }

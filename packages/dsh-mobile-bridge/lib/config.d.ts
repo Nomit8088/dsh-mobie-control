@@ -173,7 +173,6 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     }, "plain">;
     /** Opt in to exposing `/mobile/bot-v2` task discovery (default false; mutually exclusive with ordinary `/mobile/bot-v1`). */
     platformTaskDiscoveryEnabled: z<boolean, boolean, "defined">;
-    /** Opt in to enabling Plan 1 managed task execution on `/mobile/bot-v2` via CordisTaskHost (default false; mutually exclusive with ordinary `/mobile/bot-v1`). */
     platformTaskWritesEnabled: z<boolean, boolean, "defined">;
     /** Opt in to read-only declared-deliverable export (`task/export/list`, `task/export/chunk`) on `/mobile/bot-v2` (default false; needs task discovery or writes). */
     platformTaskExportsEnabled: z<boolean, boolean, "defined">;
@@ -338,7 +337,6 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     }, "plain">;
     /** Opt in to exposing `/mobile/bot-v2` task discovery (default false; mutually exclusive with ordinary `/mobile/bot-v1`). */
     platformTaskDiscoveryEnabled: z<boolean, boolean, "defined">;
-    /** Opt in to enabling Plan 1 managed task execution on `/mobile/bot-v2` via CordisTaskHost (default false; mutually exclusive with ordinary `/mobile/bot-v1`). */
     platformTaskWritesEnabled: z<boolean, boolean, "defined">;
     /** Opt in to read-only declared-deliverable export (`task/export/list`, `task/export/chunk`) on `/mobile/bot-v2` (default false; needs task discovery or writes). */
     platformTaskExportsEnabled: z<boolean, boolean, "defined">;

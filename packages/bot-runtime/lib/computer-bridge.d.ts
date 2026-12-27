@@ -123,6 +123,7 @@ export declare class ComputerBridgeServer {
     private handleUpgrade;
     private attachDaemon;
     private handleDaemonMessage;
+    private reconcileStreams;
     private applyIncomingState;
     private emitStateChange;
     private sendJson;
@@ -183,6 +184,8 @@ export declare class ComputerBridgeServer {
         readonly result: BotComputerControlResult;
         readonly observe: ComputerObservePayload | null;
     }>;
+    private markRevoked;
+    revokeSubject(subject: Pick<TrackedComputerStreamSession, "accountId" | "botId" | "deviceId" | "registrationId" | "authEpoch">, reason: string): void;
     pushAuthEpoch(params: {
         readonly authEpoch: BotAuthEpoch;
         readonly accountId?: string;

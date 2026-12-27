@@ -179,7 +179,7 @@ internal class PinnedTransport(
     if (disposed || !operationIsCurrent()) throw PinnedTransportException("ERR_SOCKET_CLOSED", "传输或排队的网络操作已结束")
     val request = Request.Builder().url(trimmed).build()
     val rawUri = try { java.net.URI(url) } catch (_: java.net.URISyntaxException) { null }
-    if (rawUri == null || (rawUri.rawPath != "/mobile/v2" && rawUri.rawPath != "/mobile/v3" && rawUri.rawPath != "/bot/v1") ||
+    if (rawUri == null || !isBusinessSocketPath(rawUri.rawPath) ||
       rawUri.rawPath != request.url.encodedPath || rawUri.rawUserInfo != null ||
       rawUri.rawQuery != null || rawUri.rawFragment != null) {
       throw PinnedTransportException("ERR_INVALID_ARGUMENT", "电脑业务 WebSocket 路径无效")
@@ -199,13 +199,15 @@ internal class PinnedTransport(
     }
   }
 
+  private fun isBusinessSocketPath(path: String?): Boolean = path == "/mobile/v3" || path == "/bot/v1"
+
   /** JS can select only an existing socket. Never accept a host or address from a diagnostic request. */
   fun probeTailnetPath(socketId: Int, probe: (String, Int, () -> Boolean) -> Map<String, Any>?): Map<String, Any>? {
     val socket = sockets[socketId] ?: return null
     val listener = socketClients[socketId] ?: return null
     fun current() = !disposed && sockets[socketId] === socket && socketClients[socketId] === listener && listener.canProbe()
     val url = socket.request().url
-    if (!current() || (url.encodedPath != "/mobile/v3" && url.encodedPath != "/bot/v1")) return null
+    if (!current() || !isBusinessSocketPath(url.encodedPath)) return null
     return probe(url.host, url.port, ::current)?.takeIf { current() }
   }
 

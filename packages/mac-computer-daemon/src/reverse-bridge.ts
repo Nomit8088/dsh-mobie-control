@@ -236,6 +236,7 @@ export class ReverseBridgeClient {
       if (ws.readyState !== WebSocket.OPEN) return;
       try {
         ws.ping();
+        this.sendJson(ws, { t: "stream_sessions", sessionIds: this.controlState.getStreamSessionIds() });
       } catch {
         return;
       }
@@ -297,6 +298,7 @@ export class ReverseBridgeClient {
     this.sendJson(ws, {
       t: "hello",
       ...(this.browser ? { browserReady: true } : {}),
+      streamSessionIds: this.controlState.getStreamSessionIds(),
       protocolVersion: 1,
       daemonId: this.daemonId,
       hostName: this.hostName,

@@ -2,7 +2,7 @@
 import { type BotCliConnectorsContext } from "./bot-cli-connectors.ts";
 import type { BotComputerContext } from "./bot-computer.ts";
 import type { BotReviewStage } from "./bot-auto-review.ts";
-import { isModelId, isSha256Hex } from "./bot-fields.ts";
+import { isModelId, isSha256Hex, literal, positiveInt } from "./bot-fields.ts";
 import { type BotDshDispatchReceipt, type BotDshHostSummary } from "./bot-dsh.ts";
 import { type BotMailConnectionContext } from "./bot-mail.ts";
 import { type BotMcpConnectionsContext } from "./bot-mcp.ts";
@@ -1152,10 +1152,9 @@ export declare function parseBotSocketUrl(value: unknown, transport: BotTranspor
 export declare function isValidBotSocketUrl(value: unknown, transport: BotTransportKind): boolean;
 export type Check = (value: unknown) => boolean;
 export declare const isPlainRecord: (value: unknown) => value is Record<string, unknown>;
-export declare const literal: <T extends string | number | boolean>(expected: T) => Check;
+export { literal, positiveInt };
 export declare const oneOf: (values: readonly string[]) => Check;
 export declare const nullable: (check: Check) => Check;
-export declare const positiveInt: Check;
 export declare const shortText: Check;
 export { isBotNodeId };
 export declare const isBotId: (v: unknown) => v is string;

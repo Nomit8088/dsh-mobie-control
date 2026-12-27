@@ -1,7 +1,6 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import {
   BridgeError,
-  b64urlDecode,
   b64urlEncode,
   base64Decode,
   base64Encode,
@@ -33,7 +32,6 @@ import {
   isSessionTeamValue,
   isSessionTimelineUpdateArgs,
   isSessionTimelineValue,
-  fromUtf8,
   parseDevPreviewCloseValue,
   parseDevPreviewOpenValue,
   parseDevPreviewPortsValue,
@@ -50,9 +48,6 @@ import {
   parseWorkspaceFileReadValue,
   parseWorkspaceGitDiffSummary,
   parseWorkspaceTreeValue,
-  PLATFORM_BUSINESS_PATH,
-  platformBindingIdFromDigest,
-  platformBindingIdInput,
   pushEventIdentityBytes,
   toHex,
   utf8,
@@ -76,7 +71,6 @@ import {
   type NotificationCursor,
   type PendingItem,
   type PendingNotificationEvent,
-  type PlatformBusinessBinding,
   type PushResolveResponse,
   type QuestionItem,
   type RespondValue,
@@ -127,21 +121,13 @@ import type { QueuedMessageView } from "../chat/queue.ts";
 import { classifyApprovalRisk } from "../chat/approval-risk.ts";
 import { encodeReadingPosition, parseReadingPosition, readingPositionKey } from "../chat/reading-position.ts";
 import type { ChatEventMeta, ChatReducer, ChatViewState } from "../contracts/chat.ts";
-import type { PlatformAccountClient, PlatformAccountFailure, PlatformBusinessConnectBundle } from "../agent/platform-account.ts";
-import { platformEd25519Verify } from "../agent/platform-verify.ts";
-import type { DeviceCrypto } from "../contracts/crypto.ts";
-import type { KeyValueStore } from "../contracts/storage.ts";
 import type { PlatformNotificationDestination } from "../contracts/notifications.ts";
-import { platformElapsedMs, platformExceptionCode, platformMonotonicNow, type PlatformConnectStage, type PlatformFailureDiagnostics } from "../contracts/platform-diagnostics.ts";
+import { platformElapsedMs, platformExceptionCode, platformMonotonicNow } from "../contracts/platform-diagnostics.ts";
 import { platformGenerationMatches } from "../contracts/platform-transport.ts";
-import type { PinnedTransport } from "../contracts/transport.ts";
-import { assertBusinessRoute } from "../native/business-route.ts";
-import type { PlatformNotificationRuntime } from "../native/platform-notification-runtime.ts";
 import { businessRecord, PlatformBusinessRpcError, type PlatformBusinessRpcView } from "../protocol/platform-client.ts";
 import { createPlatformNasClient, type PlatformNasStatus } from "../protocol/platform-nas.ts";
 import { PlatformConnections, type PlatformConnection, type PlatformConnectionSubject } from "../transport/platform-connections.ts";
-import { BridgeUpgradeUnavailable, connectPlatformBusiness, type PlatformBusinessConnectOptions } from "../transport/platform-business.ts";
-import type { PlatformRecentSessions } from "./platform-recent.ts";
+import { PlatformHostConnector } from "./platform-business/host-connector.ts";
 import { applyArchivedFilter, applyArchivedSet } from "../ui/codex/session-organization.ts";
 import { hostAccessDenied, type ComputerAccessCheck } from "./platform-computers.ts";
 import { createPlatformScope, platformFenceMatches, platformScopeKey, platformScopeMatches, type PlatformRuntimeFence, type PlatformScope } from "./platform-scope.ts";
@@ -174,7 +160,6 @@ import {
   scheduleCas,
   sendContent,
   sessionSummary,
-  validateBinding,
 } from "./platform-business/parsers.ts";
 import {
   CHAT_PUBLISH_DELAY_MS,
@@ -208,7 +193,6 @@ import {
   type VerifiedPlatformBinding,
 } from "./platform-business/types.ts";
 import type { ViewerResource } from "../preview/viewer/model.ts";
-import { bridgeOriginFromSocketUrl } from "../dev-preview/policy.ts";
 
 export { isNonAnswerableSettlement, pendingKey, visiblePlatformSessions };
 export type {
@@ -287,14 +271,7 @@ export class PlatformBusinessStore {
   private readonly retiredSessions = new WeakMap<PlatformConnection, Set<string>>();
   private readonly notificationCheckpoints = new Map<string, NotificationCursor>();
   private readonly connections: PlatformConnections<Exclude<PlatformBusinessConnectResult, { ok: true }>>;
-  private readonly upgradeRetries = new Map<string, {
-    subject: PlatformConnectionSubject;
-    generation: ReturnType<PlatformAccountClient["currentGeneration"]>;
-    started: number; failures: number; nextAt: number; authorityRefreshing: boolean;
-    unused?: PlatformBusinessConnectBundle;
-    unusedUntil: number;
-    cleanup: ReturnType<typeof setTimeout>;
-  }>();
+  private readonly connector: PlatformHostConnector;
   private chatReducer: ChatReducer | null = null;
   private readonly sessionWindows = new SessionWindows();
   private readonly attachmentStops = new Map<string, AbortController>();
@@ -318,20 +295,21 @@ export class PlatformBusinessStore {
   constructor(options: PlatformBusinessOptions) {
     this.options = options;
     this.defaultNetwork = options.defaultNetwork;
+    this.connector = new PlatformHostConnector(options);
     this.connections = new PlatformConnections<Exclude<PlatformBusinessConnectResult, { ok: true }>>({
-      open: (subject, controller, isCurrent, callbacks) => this.openHost(subject, controller, isCurrent, callbacks),
-      current: subject => this.currentSubject(subject),
+      open: (subject, controller, isCurrent, callbacks) => this.connector.openHost(subject, controller, isCurrent, callbacks),
+      current: subject => this.connector.currentSubject(subject),
       cancelled: () => ({ ok: false, error: "connection-unavailable", stage: "ws", code: "stale-generation" }),
       bootId: () => options.account.currentGeneration().bootId,
       now: () => options.account.sampleTrustedTime().now,
       onForegroundProbe: (subject, outcome, durationMs) => {
-        if (this.currentSubject(subject)) options.account.recordConnectionDiagnostic({ path: "mobile/v3 foreground probe", outcome, durationMs },
+        if (this.connector.currentSubject(subject)) options.account.recordConnectionDiagnostic({ path: "mobile/v3 foreground probe", outcome, durationMs },
           options.account.currentGeneration());
       },
       onFrame: (connection, frame) => this.receiveConnectionNotification(connection, frame),
       onClosed: (connection, reason) => {
         void options.notifications?.unbindScope(connection.identity, connection.identity).catch(() => {});
-        if (reason !== "released" && this.currentSubject(connection.subject)) {
+        if (reason !== "released" && this.connector.currentSubject(connection.subject)) {
           options.account.recordConnectionDiagnostic({ path: "mobile/v3 close", durationMs: 0, reason }, options.account.currentGeneration());
         }
       },
@@ -432,191 +410,8 @@ export class PlatformBusinessStore {
     if (this.state !== emptyState) this.publish(emptyState);
   }
 
-  private async openHost(subject: PlatformConnectionSubject, controller: AbortController, isCurrent: () => boolean,
-    callbacks: Pick<PlatformBusinessConnectOptions, "onText" | "onClosed">): Promise<
-    Exclude<PlatformBusinessConnectResult, { ok: true }> | {
-      ok: true;
-      accepted: Awaited<ReturnType<typeof connectPlatformBusiness>>;
-      endpoint: { readonly httpsOrigin: string; readonly expectedSpkiB64: string };
-      expiresAt: number;
-      authorized: () => boolean;
-    }> {
-    const options = this.options;
-    const { account } = options;
-    const generation = account.currentGeneration();
-    const started = platformMonotonicNow();
-    const retry = this.upgradeRetries.get(subject.hostId);
-    const previous = retry && retry.subject.registrationId === subject.registrationId && this.currentSubject(retry.subject)
-      && platformGenerationMatches(retry.generation, generation) ? retry : undefined;
-    if (previous && previous.nextAt > started) {
-      return { ok: false, error: "connection-unavailable", code: "ERR_BRIDGE_UNAVAILABLE", status: 503,
-        stage: "ws", retryAfterMs: Math.ceil(previous.nextAt - started), authorityRefreshing: previous.authorityRefreshing };
-    }
-    // Take before the first await. A failed or cancelled handshake cannot put the offer back.
-    if (retry) clearTimeout(retry.cleanup);
-    this.upgradeRetries.delete(subject.hostId);
-    let unused: PlatformBusinessConnectBundle | undefined;
-    let reusedLease = false;
-    let unavailable: BridgeUpgradeUnavailable | undefined;
-    let stageStarted = started;
-    let stage: PlatformConnectStage = "syncTime";
-    const stages: Partial<Record<PlatformConnectStage, number>> = {};
-    let trust: "reused" | "synced" | undefined;
-    let connected = false;
-    let failureCode: string | undefined;
-    const nextStage = (next: PlatformConnectStage) => {
-      stages[stage] = platformElapsedMs(stageStarted);
-      stage = next;
-      stageStarted = platformMonotonicNow();
-    };
-    const rejected = <F extends Exclude<PlatformBusinessConnectResult, { ok: true }>>(failure: F) => {
-      failureCode = failure.code ?? failure.error;
-      return { ...failure, stage };
-    };
-    const failed = (code: string) => rejected({ ok: false, error: "connection-unavailable", code } as const);
-    try {
-      if (!isCurrent()) return failed("stale-generation");
-      const timeResult = await account.ensureBusinessTime({ signal: controller.signal });
-      if (!timeResult.ok) return rejected(timeResult);
-      trust = timeResult.value;
-      if (!isCurrent()) return failed("stale-generation");
-      const time = account.sampleTrustedTime();
-      if (!checkPlatformTime(time).ok) return failed("time-untrusted");
-      // The device proves its own logged-in account to the center and receives the host enrollment;
-      // this is the only producer of a binding the store can trust.
-      nextStage("binding");
-      let incoming: Awaited<ReturnType<PlatformAccountClient["getBusinessBinding"]>>;
-      let activation: Awaited<ReturnType<PlatformAccountClient["activate"]>>;
-      const saved = previous?.unused;
-      if (saved && !platformGenerationMatches(generation, account.currentGeneration())) return failed("stale-generation");
-      if (saved && previous && platformMonotonicNow() < previous.unusedUntil && saved.binding.expiresAt > time.now
-        && saved.activation.lease.expiresAt > time.now && account.canRetryBusinessLease?.(saved.activation.lease, subject)) {
-        unused = saved;
-        reusedLease = true;
-        incoming = { ok: true, value: saved.binding };
-        activation = { ok: true, value: saved.activation };
-      } else if (typeof account.prepareBusinessConnect === "function") {
-        const prepared = await account.prepareBusinessConnect({
-          hostId: subject.hostId, registrationId: subject.registrationId, signal: controller.signal,
-        });
-        if (!isCurrent()) return failed("stale-generation");
-        if (!prepared.ok) return rejected(prepared);
-        unused = prepared.value;
-        incoming = { ok: true, value: prepared.value.binding };
-        activation = { ok: true, value: prepared.value.activation };
-      } else {
-        [incoming, activation] = await Promise.all([
-          account.getBusinessBinding({
-            hostId: subject.hostId, registrationId: subject.registrationId, signal: controller.signal,
-          }),
-          account.activate({
-            hostId: subject.hostId, registrationId: subject.registrationId, signal: controller.signal,
-          }),
-        ]);
-      }
-      if (!isCurrent()) return failed("stale-generation");
-      if (!incoming.ok) return rejected(incoming);
-      const bindingTime = account.sampleTrustedTime();
-      if (!checkPlatformTime(bindingTime).ok) return failed("time-untrusted");
-      let binding: VerifiedPlatformBinding;
-      try { binding = validateBinding(incoming.value, subject, bindingTime.now); } catch {
-        return rejected({ ok: false, error: "binding-invalid" });
-      }
-      nextStage("activate");
-      if (!activation.ok) return rejected(activation);
-      nextStage("ws");
-      const nonce = b64urlEncode(await options.crypto.randomBytes(32));
-      const bindingCurrent = () => {
-        if (!isCurrent() || (reusedLease && !connected && !platformGenerationMatches(generation, account.currentGeneration()))) return false;
-        const sample = account.sampleTrustedTime();
-        return checkPlatformTime(sample).ok && sample.now < binding.expiresAt;
-      };
-      if (!bindingCurrent()) return failed("stale-generation");
-      const accepted = await connectPlatformBusiness({
-        transport: options.transport,
-        url: binding.socketUrl,
-        expectedSpkiB64: binding.tlsSpkiSha256B64,
-        handshake: {
-          lease: activation.value.signedLease, bindingId: binding.bindingId, connectionNonce: nonce,
-          deviceId: subject.deviceId, deviceKeyFingerprint: subject.deviceKeyFingerprint, hostId: subject.hostId,
-          hostKeyFingerprint: binding.hostKeyFingerprint, hostPublicKey: binding.hostPublicKey,
-          platformId: subject.platformId, origin: subject.platformOrigin, keyset: () => account.getEffectiveKeyset(),
-          sign: (message) => options.crypto.signText(fromUtf8(message)), verify: platformEd25519Verify,
-          sha256Hex: (bytes) => toHex(sha256(bytes)), time: () => account.sampleTrustedTime(), isCurrent: bindingCurrent,
-        },
-        signal: controller.signal,
-        onSocketOpen: () => { unused = undefined; nextStage("handshake"); },
-        ...callbacks,
-      });
-      const expiresAt = Math.min(binding.expiresAt, accepted.lease.expiresAt, accepted.context.policyExpiresAt);
-      const authorized = () => bindingCurrent() && account.sampleTrustedTime().now < expiresAt;
-      if (!authorized()) {
-        accepted.socket.close();
-        return failed("stale-generation");
-      }
-      connected = true;
-      return {
-        ok: true,
-        accepted,
-        endpoint: {
-          httpsOrigin: bridgeOriginFromSocketUrl(binding.socketUrl),
-          expectedSpkiB64: binding.tlsSpkiSha256B64,
-        },
-        expiresAt,
-        authorized,
-      };
-    } catch (error) {
-      if (error instanceof BridgeUpgradeUnavailable && isCurrent() && platformGenerationMatches(generation, account.currentGeneration())) {
-        unavailable = error;
-        const nextAt = platformMonotonicNow() + error.retryAfterMs;
-        const unusedUntil = reusedLease && previous ? previous.unusedUntil : started + 30_000;
-        const cleanup = setTimeout(() => {
-          const entry = this.upgradeRetries.get(subject.hostId);
-          if (entry?.cleanup === cleanup) this.upgradeRetries.delete(subject.hostId);
-        }, Math.max(30_000, error.retryAfterMs + 1_000));
-        (cleanup as unknown as { unref?: () => void }).unref?.();
-        this.upgradeRetries.set(subject.hostId, {
-          subject, generation, nextAt, started: previous?.started ?? started, failures: (previous?.failures ?? 0) + 1,
-          authorityRefreshing: error.authorityRefreshing, unused: nextAt < unusedUntil ? unused : undefined, unusedUntil, cleanup,
-        });
-        return rejected({ ok: false, error: "connection-unavailable", code: error.code, status: 503,
-          retryAfterMs: error.retryAfterMs, authorityRefreshing: error.authorityRefreshing });
-      }
-      return failed(platformExceptionCode(error) ?? "connection-unavailable");
-    } finally {
-      stages[stage] = platformElapsedMs(stageStarted);
-      account.recordConnectionDiagnostic({ path: "mobile/v3 connect", durationMs: platformElapsedMs(started), stages, trust,
-        ...(unavailable && { retryAfterMs: unavailable.retryAfterMs, authorityRefreshing: unavailable.authorityRefreshing,
-          failures: (previous?.failures ?? 0) + 1 }),
-        ...(reusedLease && { reusedLease }),
-        ...(connected && previous && { recoveryMs: platformElapsedMs(previous.started), failures: previous.failures }),
-        outcome: connected ? "connected" : controller.signal.aborted ? "cancelled" : "failed", code: failureCode }, generation);
-    }
-  }
-
-  private subject(hostId: string, registrationId: string): PlatformConnectionSubject | null {
-    const { account, platformId, platformOrigin, verifiedRegistration } = this.options;
-    const session = account.getAuthorizedSession();
-    const registration = verifiedRegistration?.();
-    if (!session || (verifiedRegistration && registration?.registrationId !== registrationId)) return null;
-    return { platformId, platformOrigin, accountId: session.accountId, loginSessionId: session.loginSessionId,
-      registrationId, registrationEpoch: registration?.epoch ?? 0, hostId,
-      deviceId: session.deviceId, deviceKeyFingerprint: session.deviceKeyFingerprint };
-  }
-
-  private currentSubject(subject: PlatformConnectionSubject): boolean {
-    const current = this.subject(subject.hostId, subject.registrationId);
-    return current !== null && current.loginSessionId === subject.loginSessionId && current.accountId === subject.accountId
-      && current.registrationEpoch === subject.registrationEpoch && current.deviceId === subject.deviceId
-      && current.deviceKeyFingerprint === subject.deviceKeyFingerprint
-      && this.options.account.getDeviceId() === subject.deviceId && this.options.account.getDeviceKeyFingerprint() === subject.deviceKeyFingerprint;
-  }
-
   private revokeConnections(matches: (subject: PlatformConnectionSubject) => boolean): void {
-    for (const [key, retry] of this.upgradeRetries) if (matches(retry.subject)) {
-      clearTimeout(retry.cleanup);
-      this.upgradeRetries.delete(key);
-    }
+    this.connector.invalidate(matches);
     for (const [key, attempt] of this.compactionAttempts) {
       if (matches(attempt.subject)) this.compactionAttempts.delete(key);
     }
@@ -635,8 +430,7 @@ export class PlatformBusinessStore {
   }
 
   invalidateConnections(): void {
-    for (const retry of this.upgradeRetries.values()) clearTimeout(retry.cleanup);
-    this.upgradeRetries.clear();
+    this.connector.invalidate();
     this.compactionAttempts.clear();
     this.disconnect();
     this.connections.invalidate(() => true);
@@ -648,7 +442,7 @@ export class PlatformBusinessStore {
     this.disconnect();
     const { account } = this.options;
     const session = account.getAuthorizedSession();
-    const subject = this.subject(input.hostId, input.registrationId);
+    const subject = this.connector.subject(input.hostId, input.registrationId);
     if (!session || !subject) return { ok: false, error: "not-logged-in", recoverable: true };
     const controller = new AbortController();
     this.attempt = controller;
@@ -657,7 +451,7 @@ export class PlatformBusinessStore {
     input.signal?.addEventListener("abort", cancel, { once: true });
     if (input.signal?.aborted) cancel();
     const generation = account.currentGeneration();
-    const stillCurrent = () => !controller.signal.aborted && this.currentSubject(subject) && (expected?.isCurrent() ?? true)
+    const stillCurrent = () => !controller.signal.aborted && this.connector.currentSubject(subject) && (expected?.isCurrent() ?? true)
       && platformGenerationMatches(generation, account.currentGeneration());
     const started = platformMonotonicNow();
     let scopeStarted: number | undefined;
@@ -770,7 +564,7 @@ export class PlatformBusinessStore {
   async readHostOverview(input: { hostId: string; registrationId: string; signal: AbortSignal }): Promise<PlatformHostOverview> {
     const { account } = this.options;
     const session = account.getAuthorizedSession();
-    const subject = this.subject(input.hostId, input.registrationId);
+    const subject = this.connector.subject(input.hostId, input.registrationId);
     if (!session || !subject || input.signal.aborted) throw unavailable();
     const controller = new AbortController();
     const cancel = () => controller.abort();
@@ -785,7 +579,7 @@ export class PlatformBusinessStore {
         if (revoked) retired.add(revoked.sessionId);
       } }, controller.signal).ready;
       if (!result.ok) {
-        if (!controller.signal.aborted && this.currentSubject(subject)) this.retireDeniedHost({ ...input, session, failure: result });
+        if (!controller.signal.aborted && this.connector.currentSubject(subject)) this.retireDeniedHost({ ...input, session, failure: result });
         throw unavailable();
       }
       const connection = result.connection;
@@ -1389,7 +1183,7 @@ export class PlatformBusinessStore {
   }
 
   holdBackground(hostId: string, registrationId: string, signal: AbortSignal, onClosed: () => void) {
-    const subject = this.subject(hostId, registrationId);
+    const subject = this.connector.subject(hostId, registrationId);
     const session = this.options.account.getAuthorizedSession();
     if (!subject || !session) return { ready: Promise.resolve({ ok: false, denied: true } as const), release() {} };
     const hold = this.connections.acquire(subject, { keepInBackground: true, onClosed }, signal);
@@ -1397,7 +1191,7 @@ export class PlatformBusinessStore {
       release: hold.release,
       ready: hold.ready.then(async result => {
         if (!result.ok) {
-          if (!signal.aborted && this.currentSubject(subject)) this.retireDeniedHost({ hostId, registrationId, session, failure: result });
+          if (!signal.aborted && this.connector.currentSubject(subject)) this.retireDeniedHost({ hostId, registrationId, session, failure: result });
           return { ok: false, denied: hostAccessDenied(result),
             ...(result.retryAfterMs && { retryAfterMs: result.retryAfterMs }),
             ...((result.code === "ERR_TLS_PIN_MISMATCH" || result.code === "ERR_BRIDGE_ENDPOINT_NOT_FOUND"
@@ -1778,11 +1572,6 @@ export class PlatformBusinessStore {
     }
   }
 
-  async openFromNotification(target: PlatformNotificationDestination, isCurrent: () => boolean): Promise<PlatformBusinessState["active"] | undefined> {
-    const outcome = await this.openFromNotificationWithOutcome(target, isCurrent);
-    return outcome.status === "opened" ? outcome.active : undefined;
-  }
-
   async openHostSession(
     input: {
       hostId: string;
@@ -1795,12 +1584,12 @@ export class PlatformBusinessStore {
     isCurrent: () => boolean,
   ): Promise<{ ok: true; pendingSettled?: boolean } | { ok: false }> {
     const session = this.options.account.getAuthorizedSession();
-    const subject = this.subject(input.hostId, input.registrationId);
+    const subject = this.connector.subject(input.hostId, input.registrationId);
     const stillCurrent = () =>
       isCurrent() &&
       session !== null &&
       subject !== null &&
-      this.currentSubject(subject);
+      this.connector.currentSubject(subject);
     if (!stillCurrent()) return { ok: false };
     if (this.attempt !== null) {
       try { await this.attempt; } catch { /* Previous connect settled; proceed below if still current. */ }
@@ -1908,11 +1697,6 @@ export class PlatformBusinessStore {
       if (error instanceof PlatformBusinessRpcError && error.code === "permission/denied") return { status: "denied" };
       return { status: "offline" };
     }
-  }
-
-  async openResolvedPush(target: PushResolveResponse, registrationId: string, isCurrent: () => boolean): Promise<PlatformBusinessState["active"] | undefined> {
-    const outcome = await this.openResolvedPushWithOutcome(target, registrationId, isCurrent);
-    return outcome.status === "opened" ? outcome.active : undefined;
   }
 
   private async openReminderSession(

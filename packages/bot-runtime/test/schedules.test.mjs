@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
@@ -12,6 +12,7 @@ import {
   MastraEngine,
   validateBotRuntimeConfig,
 } from "../lib/index.js";
+import { closeEngineFixture } from "./engine-fixture-cleanup.mjs";
 
 function streamFromChunks(chunks) {
   return new ReadableStream({
@@ -122,6 +123,100 @@ function registerUserBot(ledger, { nodeId, platformId = "plat_test", botId, owne
 }
 
 describe("M1 MastraEngine schedules, multi-user isolation, asUserTurn, and confirmation-gated schedule tool", () => {
+  test("a resume reserves account capacity before the timer write and cannot race a deletion or revocation", { timeout: 30_000 }, async t => {
+    const dir = mkdtempSync(join(tmpdir(), "cetus-schedule-resume-"));
+    const nodeId = "bn_0123456789abcdef0123456789abcdef";
+    const botId = "bot_schedules";
+    const accountId = "acc_owner";
+    const config = validateBotRuntimeConfig({ nodeId, platformId: "plat_test", platformOrigin: "https://platform.example.com",
+      dataDir: dir, models: [{ id: "mock/m1-fast" }] });
+    const ledger = new BotLedger(join(dir, "ledger.sqlite"));
+    registerUserBot(ledger, { nodeId, botId, ownerAccountId: accountId, displayName: "Schedules" });
+    ledger.setGrantStatus(botId, accountId, "enabled", 1);
+    const scope = makeScope(nodeId, botId, accountId);
+    scope.quotas.maxActiveSchedules = 1;
+    const createEngine = () => new MastraEngine({ config, ledger, sandbox: new BotSandboxFs(dir),
+      modelResolver: () => createScriptedLanguageModel(() => []) });
+    let engine = createEngine();
+    t.after(() => closeEngineFixture(engine, ledger, dir));
+    await engine.start(true);
+    const timers = engine.mastra.schedules;
+    const spec = { name: "weekdays", prompt: "brief", cron: "0 12 * * *", timezone: "UTC", status: "paused" };
+    const { scheduleId: a } = await engine.createSchedule(scope, spec);
+    const { scheduleId: b } = await engine.createSchedule(scope, spec);
+    const resume = id => engine.updateSchedule(scope, id, { status: "active" });
+    const update = t.mock.method(timers, "update");
+    const starting = resume(a);
+    assert.equal(ledger.getScheduleOwner(a).status, "pending");
+    const quota = assert.rejects(resume(b), { code: "schedule/quota-exceeded" });
+    const busy = assert.rejects(engine.deleteSchedule(scope, a), { code: "schedule/forbidden" });
+    await Promise.all([starting, quota, busy]);
+    assert.equal(update.mock.callCount(), 1);
+    assert.deepEqual(update.mock.calls[0].arguments, [a, { status: "active" }]);
+    assert.equal((await timers.get(b)).status, "paused");
+    assert.equal(ledger.getScheduleOwner(b).status, "paused");
+    const changed = await engine.updateSchedule(scope, a, { prompt: "changed", endAt: null });
+    assert.deepEqual(update.mock.calls[1].arguments, [a, { prompt: "changed", endAt: null }]);
+    assert.equal(changed.name, spec.name);
+    assert.equal(changed.cron, spec.cron);
+    assert.equal(changed.timezone, spec.timezone);
+
+    const pause = t.mock.method(timers, "pause", async () => { throw Error("offline"); });
+    await assert.rejects(engine.pauseSchedule(scope, a), { code: "internal/error" });
+    assert.equal(ledger.checkScheduleTriggerAllowed(a).allowed, false);
+    assert.equal((await timers.get(a)).status, "active");
+    assert.equal((await engine.listSchedules(scope)).find(s => s.scheduleId === a).status, "paused");
+    assert.equal(ledger.listAudit().find(e => e.event === "schedule.pause").outcome, "unconfirmed");
+    pause.mock.restore();
+    update.mock.restore();
+
+    // Simulate a crash between Mastra acknowledging a resume and the ledger accepting its result.
+    ledger.updateScheduleOwnership(b, botId, accountId, { status: "pending" }, scope.quotas);
+    await timers.update(b, { status: "active", name: "resumed" });
+    await engine.stop();
+    engine = createEngine();
+    await engine.start(true);
+    const restored = engine.mastra.schedules;
+    assert.equal((await restored.get(a)).status, "paused");
+    assert.equal(ledger.getScheduleOwner(b).status, "active");
+    assert.equal(ledger.getScheduleOwner(b).name, "resumed");
+    const remove = t.mock.method(restored, "delete", async () => { throw Error("offline"); });
+    await assert.rejects(engine.deleteSchedule(scope, b), { code: "internal/error" });
+    assert.equal(ledger.getScheduleOwner(b).status, "paused");
+    remove.mock.restore();
+    const deleting = engine.deleteSchedule(scope, b);
+    await assert.rejects(resume(b), { code: "schedule/forbidden" });
+    await deleting;
+    assert.equal(ledger.getScheduleOwner(b).status, "deleted");
+    await resume(a);
+    const failed = t.mock.method(restored, "update", async () => { throw Error("unavailable"); });
+    await assert.rejects(engine.updateSchedule(scope, a, { status: "paused" }), /unavailable/);
+    assert.equal(ledger.getScheduleOwner(a).status, "paused");
+    const compensating = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const compensate = t.mock.method(restored, "pause", async () => {
+      compensating.resolve();
+      await release.promise;
+    });
+    const interrupted = assert.rejects(resume(a), /unavailable/);
+    await compensating.promise;
+    try {
+      assert.equal(ledger.getScheduleOwner(a).status, "paused");
+      await assert.rejects(resume(a), { code: "schedule/forbidden" });
+    } finally {
+      release.resolve();
+      await interrupted;
+    }
+    compensate.mock.restore();
+    assert.equal(ledger.getScheduleOwner(a).status, "paused");
+    failed.mock.restore();
+    const revoked = resume(a);
+    ledger.revokeUserGrant(botId, accountId, 2);
+    await assert.rejects(revoked, { code: "schedule/forbidden" });
+    assert.equal(ledger.getScheduleOwner(a).status, "revoked");
+    assert.equal((await restored.get(a)).status, "paused");
+  });
+
   test(
     "auto-creates main thread before threaded schedule (no selfClean), isolates users, fires via startWorkers(), and blocks revoked user in schedules.prepare",
     { timeout: 30_000 },
@@ -268,9 +363,7 @@ describe("M1 MastraEngine schedules, multi-user isolation, asUserTurn, and confi
         assert.equal((await engine.listSchedules(bobScope)).length, 0);
         assert.equal(await engine.memory.getThreadById({ threadId: botMainThreadId(bobBotId, bob) }), null);
       } finally {
-        await engine.stop();
-        ledger.close();
-        rmSync(dir, { recursive: true, force: true });
+        await closeEngineFixture(engine, ledger, dir);
       }
       assert.equal(existsSync(dir), false);
     },
@@ -431,9 +524,7 @@ describe("M1 MastraEngine schedules, multi-user isolation, asUserTurn, and confi
         assert.equal(schedules[0].cron, "0 9 * * *");
         assert.equal(schedules[0].threadId, botMainThreadId(botId, alice));
       } finally {
-        await engine.stop();
-        ledger.close();
-        rmSync(dir, { recursive: true, force: true });
+        await closeEngineFixture(engine, ledger, dir);
       }
     },
   );
@@ -538,9 +629,7 @@ describe("M1 MastraEngine schedules, multi-user isolation, asUserTurn, and confi
         assert.ok(seenToolNames.some(names => names.includes("bot_browser_open")));
         assert.equal(seenToolNames.some(names => names.includes("bot_browser_download") || names.includes("bot_schedule_create")), false);
       } finally {
-        await engine.stop();
-        ledger.close();
-        rmSync(dir, { recursive: true, force: true });
+        await closeEngineFixture(engine, ledger, dir);
       }
     },
   );
@@ -704,9 +793,7 @@ describe("M1 MastraEngine schedules, multi-user isolation, asUserTurn, and confi
       const revoked = observed.find(call => call.prompt.includes("Run after connector revocation."));
       assert.equal(revoked.tools.some(tool => Object.hasOwn(readRequests, tool.name)), false);
     } finally {
-      await engine.stop();
-      ledger.close();
-      rmSync(dir, { recursive: true, force: true });
+      await closeEngineFixture(engine, ledger, dir);
     }
   });
 });

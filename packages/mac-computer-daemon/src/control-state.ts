@@ -641,6 +641,12 @@ export class ControlStateMachine {
     return this.pendingTickets.size;
   }
 
+  // Ticket expiry only applies until consumption. A connected viewer can outlive its ticket.
+  getStreamSessionIds(): string[] {
+    this.pruneExpiredTickets();
+    return [...this.pendingTickets.keys(), ...this.activeSessions.keys()];
+  }
+
   /**
    * Revoke pending tickets and active stream sessions matching filter.
    * If `currentAuthEpoch` semantics are desired (kick any stale epoch != latest),

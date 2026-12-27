@@ -1,7 +1,6 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, AppState, Linking, Text, View } from "react-native";
 import {
-  BOT_CAP_MCP_CONNECTIONS,
   BotError,
   isBotMcpAuthorizationUrl,
   type BotContextV1,
@@ -21,10 +20,9 @@ import {
   ConnectorPage,
   ConnectorStatusBadge,
   type ConnectorBadgeTone,
+  useConnectorTarget,
 } from "./connector-ui.tsx";
 import { normalizeMcpUrl, type McpPresetEntry } from "./mcp-presets.ts";
-
-const noSubscription = () => () => {};
 
 const attemptNotices: Record<BotMcpAttemptState, string> = {
   pending: "尚未完成授权。请在浏览器确认后返回检查。",
@@ -71,23 +69,10 @@ export function BotMcpPresetScreen({ store, target, preset, isCurrent, onClose }
   isCurrent: () => boolean;
   onClose: () => void;
 }) {
-  const getContext = useCallback(() => {
-    const active = store?.getSnapshot().active;
-    return active?.nodeId === target.nodeId && active.botId === target.botId && active.connectionState === "connected"
-      ? active.context : null;
-  }, [store, target.botId, target.nodeId]);
-  const context = useSyncExternalStore(store?.subscribe ?? noSubscription, getContext);
-  const scope = context ? JSON.stringify([
-    context.registrationId,
-    context.authEpoch.account,
-    context.authEpoch.node,
-    context.authEpoch.registration,
-    context.authEpoch.botGrant,
-  ]) : null;
+  const { context, scope } = useConnectorTarget(store, target);
   const mcpCaps = context?.mcpConnections;
-  const enabled = mcpCaps?.enabled === true && context?.negotiatedCaps.includes(BOT_CAP_MCP_CONNECTIONS) === true;
 
-  if (store && context && scope && enabled) {
+  if (store && context && scope && mcpCaps && isCurrent() && store.isCurrentMcpConnection(context)) {
     return (
       <ConnectedPresetScreen
         key={`${scope}:${preset.id}`}

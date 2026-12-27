@@ -14,12 +14,13 @@
 // Exit 1 = a hard blocker was found, do NOT restart into it
 // Exit 2 = profile is not configured for v3 yet
 import { createHash } from 'node:crypto';
-import { lstat, readFile, readdir, realpath } from 'node:fs/promises';
+import { readFile, realpath } from 'node:fs/promises';
 import { existsSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { checkBridgeRuntime } from './bridge-probe/runtime.mjs';
 import { supportedCordis, supportedDsh } from '../packages/dsh-mobile-bridge/src/host-version.ts';
+import { scanDomainDiskIssues } from '../packages/dsh-mobile-bridge/src/platform-domain-catalog.ts';
 
 // Built module; absent before the first build, so the identity check is optional.
 const physical = await import(new URL('../packages/dsh-mobile-bridge/lib/physical-domain.js', import.meta.url))
@@ -41,8 +42,6 @@ const fail = (m) => { problems.push(m); console.log(`  \u2718 ${m}`); };
 const warn = (m) => { warnings.push(m); console.log(`  \u26a0 ${m}`); };
 
 function pick(text, re) { const m = re.exec(text); return m ? m[1] : undefined; }
-
-const generation = /^session(?:\.v(3|4))?\.jsonl(?:\.zstd)?$/;
 
 // ---- 1. read profile configuration -------------------------------------------------
 console.log(`== profile: ${profilePatch}`);
@@ -115,35 +114,9 @@ if (!historyRoot || !isAbsolute(historyRoot)) {
   fail('platformHistoryRoot is missing or not absolute');
 } else {
   try {
-    const canon = await realpath(historyRoot);
-    if (canon !== resolve(historyRoot)) fail(`history root is not canonical (realpath=${canon})`);
-    else ok('history root canonical');
-    let sessions = 0;
-    const issues = [];
-    for (const project of await readdir(canon, { withFileTypes: true })) {
-      if (project.name === '.cetus-fixed-owner.v1') continue;
-      if (!project.isDirectory()) { issues.push('unknown-project-entry'); continue; }
-      for (const session of await readdir(join(canon, project.name), { withFileTypes: true })) {
-        if (!session.isDirectory()) { issues.push('unknown-session-entry'); continue; }
-        const sdir = join(canon, project.name, session.name);
-        let logs = 0;
-        for (const file of await readdir(sdir, { withFileTypes: true })) {
-          const st = await lstat(join(sdir, file.name), { bigint: true });
-          if (file.name === 'session.lock') {
-            if (!file.isFile() || !st.isFile() || st.nlink !== 1n) issues.push('aliased-artifact(session.lock)');
-            continue;
-          }
-          if (!generation.test(file.name) || !file.isFile()) { issues.push(`unsupported-artifact(${file.name})`); continue; }
-          if (!st.isFile() || st.nlink !== 1n) { issues.push(`aliased-artifact(${file.name})`); continue; }
-          if (st.size === 0n) issues.push(`empty-artifact(${file.name})`);
-          logs++;
-        }
-        if (logs === 0) issues.push('no-artifact');
-        sessions++;
-      }
-    }
-    if (issues.length) fail(`catalog would block: ${[...new Set(issues)].join(', ')}`);
-    else ok(`catalog scan clean (${sessions} session dirs)`);
+    const issues = await scanDomainDiskIssues(historyRoot);
+    if (issues.length) fail(`catalog would block: ${issues.join(', ')}`);
+    else ok('catalog disk scan clean (provider inventory checked at startup)');
   } catch (error) {
     fail(`history root unusable: ${error.message}`);
   }
