@@ -11,7 +11,7 @@ import { promisify } from 'node:util';
 import { generate } from 'selfsigned';
 import { bridgeMarketIndex, runBridgeMarket } from '../release/bridge-market.mjs';
 import { runReleaseManifest } from '../release/release-manifest.mjs';
-import { generateEd25519Identity } from '../../packages/mobile-protocol/src/index.ts';
+import { BRIDGE_RELEASE_DSH, generateEd25519Identity } from '../../packages/mobile-protocol/src/index.ts';
 import { fixture } from './p3-versions.mjs';
 
 const hostname = 'gateway.fixture.example.com';
@@ -49,7 +49,7 @@ function createRepo(scratch, packages) {
   } };
 }
 
-// Verify the exact release index with the unmodified rc.4 parser before adapting just the
+// Verify the exact release index with the unmodified DSH parser before adapting just the
 // transport hostname for loopback. The local test index does not carry a Cetus signature.
 async function signedRelease(scratch, repo, cli, commit) {
   const require = createRequire(join(cli, 'package.json'));
@@ -112,7 +112,7 @@ export async function serveMarket(scratch, registry, cli) {
   const index = `git+${url}.git?ref=cetus-market`;
   function publish(version, incompatible = false) {
     const content = version === fixture.upgrade ? structuredClone(signed.content)
-      : bridgeMarketIndex({ version, dsh: '0.3.0-rc.4', commit: commits[version], issuedAt: 1000 });
+      : bridgeMarketIndex({ version, dsh: BRIDGE_RELEASE_DSH, commit: commits[version], issuedAt: 1000 });
     const entry = content.plugins[0].versions[0];
     entry.source.url = url; // Never resolve the public repository in the disposable namespace.
     if (incompatible) entry.engines.dsh = '0.0.1';

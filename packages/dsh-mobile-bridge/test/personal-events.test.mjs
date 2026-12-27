@@ -8,13 +8,14 @@ import { tmpdir } from 'node:os';
 import { SessionService } from '../lib/sessions.js';
 import { PersonalHost } from '../lib/personal-host.js';
 import { Bridge } from '../lib/bridge.js';
+import { WorkspaceService } from '../lib/workspaces.js';
 
 // Opt in with the npm CLI directory. Expose private classes in memory only for this pinned fixture.
-const install = process.env.CETUS_DSH_RC4_DIR;
+const install = process.env.DSH_PHASE_A_RUNTIME_ROOT;
 async function runtime() {
   const require = createRequire(join(install,'package.json'));
-  assert.equal(require('./package.json').version,'0.3.0-rc.4');
-  const load = name => import(require.resolve('@deepseek-ai/'+name));
+  assert.equal(require('./package.json').version,'0.4.0-rc.1');
+  const load = name => import(pathToFileURL(require.resolve('@deepseek-ai/'+name)).href);
   async function internals(name, exports) {
     const url = pathToFileURL(require.resolve('@deepseek-ai/'+name)).href + '?personal-events';
     const hook = registerHooks({load(id, context, next) {
@@ -32,7 +33,7 @@ async function runtime() {
   };
 }
 
-test('rc.4 controller, Inbox, durable receipts and Bot history', {skip:!install}, async t => {
+test('RC1 controller, Inbox, durable receipts and Bot history', {skip:!install}, async t => {
   const dsh = await runtime();
   const temp = mkdtempDisposableSync(join(tmpdir(),'personal-events-'));
   const cwd = realpathSync.native(temp.path);
@@ -45,7 +46,11 @@ test('rc.4 controller, Inbox, durable receipts and Bot history', {skip:!install}
   const writer = await backend.create(header);
   let host = new PersonalHost(cwd);
   t.after(async()=>{host.close();await writer.close();temp.remove()});
-  const data = events => new dsh.ArraySessionData(dsh.checkSessionLog(sessionId,header,events,0,'snapshot'),{});
+  const sessionData = new dsh.SessionDataService(ctx);
+  for (const [key, value] of Object.entries({workingDirectory:cwd,workingDirectoryHost:null,environment:null})) {
+    await sessionData.register({key,init:()=>value,apply:(state,event)=>key==='environment' && event.type==='environment/change' ? event.data : state});
+  }
+  const data = events => new dsh.ArraySessionData(dsh.checkSessionLog(sessionId,header,events,0,'snapshot'),sessionData);
   const session = store.prepare(data([]),{mode:'create'});
   store.enter(session);
   store.announce(session);
@@ -55,6 +60,7 @@ test('rc.4 controller, Inbox, durable receipts and Bot history', {skip:!install}
   const agent = {id:sessionId,status:'idle',session,inbox,followup:message=>inbox.append('next-turn',message),cancel:(...args)=>stops.push(args)};
   const services = {
     sessions:store, agents:new Map([[sessionId,agent]]),
+    sandboxPolicy:{resolve:()=>({sessionId,workspaceRoot:cwd})},
     typertGateway:{getPendingRemoteEvents:()=>[]},
     attachments:{admitPromptContent:async parts=>parts},
     fileUploads:{bindPrompt:()=>({commit(){},[Symbol.dispose](){}}),retirePrompt(){}},
@@ -69,8 +75,12 @@ test('rc.4 controller, Inbox, durable receipts and Bot history', {skip:!install}
   controller.stateController = new dsh.StateController(services,controller.historyController);
   controller.listState = {list:async()=>[{sessionId,cwd,running:agent.status==='running'}]};
   const sessions = new SessionService(controller);
+  const workspace={id:'w',defaultEnvironmentId:'env',sessionIds:[sessionId]};
+  const workspaces=new WorkspaceService({list:()=>[workspace],get:()=>workspace,resolveBySession:()=>workspace,
+    archivedSessionIds:[],environments:{get:id=>({id,resources:[{kind:'dir',path:cwd}]}),mainDirectory:()=>cwd}},
+    undefined,{host:{get:name=>services[name]}});
   const deps = {sessions,controller,agent:id=>services.agents.get(id),jobs:()=>[],pending:()=>false,approval:()=>true,authorize(){},
-    flush:s=>store.flush(s),workspaces:{ownershipIndex:()=>new Map([[sessionId,'w']]),workspaceIdFor:()=> 'w',pathFor:()=>cwd,archivedSessionIds:()=>[]}};
+    flush:s=>store.flush(s),workspaces};
   const call = args=>host.control('scope',{botId:'bot'},{sessionId,...args},deps);
   const observe = async requestId=>(await call({action:'observe',requestId})).observation;
   const send = async requestId=>call({action:'send',requestId,text:'same',cursor:(await observe()).cursor});

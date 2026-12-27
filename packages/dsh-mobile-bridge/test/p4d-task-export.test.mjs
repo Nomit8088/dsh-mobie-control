@@ -1,4 +1,4 @@
-import { coordinates, taskEnvironments } from "./fixtures/task-environment.mjs";
+import { afterTaskHandles, coordinates, taskContext, taskEnvironments, taskReadWorkspaces, taskRegistry, taskSession, taskWorkspace } from "./fixtures/task-environment.mjs";
 import assert from "node:assert/strict";
 import { createHash, randomBytes, sign, verify } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -140,7 +140,7 @@ async function openTaskSocket(t, f, onRequest, offer) {
  */
 function createHostFiles({ declarations, sessions = [{ sessionId: "s3", cwd: "/work" }], links = {} } = {}) {
   const disk = new Map();
-  const counts = { reads: 0, stats: 0, sessionLists: 0, pages: 0 };
+  const counts = { reads: 0, stats: 0, roots: 0, pages: 0 };
   const put = (path, bytes, version, extra = {}) => disk.set(path, { bytes: typeof bytes === "string" ? Buffer.from(bytes) : bytes, version, ...extra });
   const follow = (path) => {
     for (let hops = 0; hops < 8; hops++) {
@@ -183,9 +183,9 @@ function createHostFiles({ declarations, sessions = [{ sessionId: "s3", cwd: "/w
   const files = new FileService({
     fs,
     realpath,
+    workspaceRoot: async id => { counts.roots++; return sessions.find(session => session.sessionId === id)?.cwd; },
     sessions: {
       page: async () => { counts.pages++; return { records, hasMore: false }; },
-      list: async () => { counts.sessionLists++; return { items: sessions }; },
     },
   });
   return { fs, files, disk, put, counts, links, setReadHook(fn) { readHook = fn; } };
@@ -203,6 +203,7 @@ function createExportBridge(f, host, { enabled = true, bound = () => true } = {}
     },
   );
   bridge.files = host.files;
+  bridge.workspaces = taskReadWorkspaces;
   return bridge;
 }
 
@@ -487,6 +488,7 @@ test("export methods enforce lease, actor, task and binding gates with taskWrite
 
   // Without cordisTaskHost or a verifier, exports fail closed.
   const noVerifier = new Bridge({ get: () => undefined }, { platformTaskExportsEnabled: true }, { taskWrites: false, now: () => f.now });
+  noVerifier.workspaces = taskReadWorkspaces;
   noVerifier.files = host.files;
   await assert.rejects(directCall(f, noVerifier, "task/export/list", listArgs(f)), denied);
   // No host fs service: file/unavailable, never a partial list.
@@ -513,7 +515,7 @@ test("platformTaskExportsEnabled off: export methods are denied, not advertised,
 
   // Bridge wiring: the plane gets taskExports only when the flag, task mode, and a FileService are all present.
   const dir = mkdtempSync(join(tmpdir(), "bridge-p4d-start-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  afterTaskHandles(t, () => rmSync(dir, { recursive: true, force: true }));
   for (const [config, withFiles, expected] of [
     [{ platformTaskDiscoveryEnabled: true }, true, false],
     [{ platformTaskDiscoveryEnabled: true, platformTaskExportsEnabled: true }, false, false],
@@ -642,19 +644,20 @@ test("TLS /mobile/bot-v2 export list and a full 128 KiB chunk fit the wire with 
 /** Real CordisTaskHost with an adjustable trusted clock; binds task_1 to a fresh session in ws1. */
 async function createCordisReadFixture(t, f) {
   const dir = mkdtempSync(join(tmpdir(), "bridge-p4d-cordis-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  afterTaskHandles(t, () => rmSync(dir, { recursive: true, force: true }));
   let now = f.now;
   let liveGrant = 8;
   const wsSessions = ["s_native"];
   const created = new Map();
   const host = new CordisTaskHost({
+    host: taskContext(created),
     taskEnvironments, agents: () => new Map(wsSessions.map(id => [id, { status: "idle", inbox: { nextTurn: [], nextStep: [] } }])),
     dbPath: join(dir, "task-host.sqlite"),
     hostId: f.hostId,
     sessionController: {
       async create({ sessionId }) {
         wsSessions.push(sessionId);
-        created.set(sessionId, { id: sessionId, seq: 0, snapshotEvents: () => [] });
+        created.set(sessionId, { ...taskSession(sessionId), id: sessionId, seq: 0, snapshotEvents: () => [] });
         return { sessionId };
       },
       async prompt() { return { accepted: true }; },
@@ -664,11 +667,7 @@ async function createCordisReadFixture(t, f) {
       get: (sid) => created.get(sid) ?? (sid === "s_native" ? { id: sid, seq: 0, snapshotEvents: () => [] } : undefined),
       async flush(session) { return created.get(session.id) === session; },
     }),
-    workspaceRegistry: () => ({
-      list: () => [{ id: "ws1", path: "/work", title: "Work", sessionIds: wsSessions, createdAt: "now", updatedAt: "now" }],
-      get: (id) => (id === "ws1" ? { id: "ws1", path: "/work", title: "Work", sessionIds: wsSessions, createdAt: "now", updatedAt: "now" } : undefined),
-      archivedSessionIds: [],
-    }),
+    workspaceRegistry: () => taskRegistry([taskWorkspace('ws1',wsSessions)]),
     authorityReady: () => true,
     time: () => ({ now, trusted: true }),
     grant: (acc, node) => (acc === f.actor.accountId && node === f.actor.nodeId ? liveGrant : undefined),
@@ -700,6 +699,7 @@ test("read methods outlive the 5-minute route expiry on a real CordisTaskHost; g
   host.put("/work/design.md", "# Design\n", "v1");
 
   const pending = new PendingManager({
+    activeAgent: id => ({id,session:{id}}),
     owner: { respond: async () => ({ ok: true }) },
     userQuestions: { answer: () => true },
     sessions: { projections: async () => ({ kind: "sequenced", asOfSeq: 1, values: { userQuestions: { active: [], settled: [] } } }), resolveAgent: async () => ({ id: sid }), page: async () => ({ records: [], hasMore: false }) },
@@ -708,6 +708,7 @@ test("read methods outlive the 5-minute route expiry on a real CordisTaskHost; g
   t.after(() => pending.dispose());
   const bridge = new Bridge({ get: () => undefined }, { platformTaskExportsEnabled: true }, { taskWrites: false, now: () => f.now });
   bridge.files = host.files;
+  bridge.workspaces = taskReadWorkspaces;
   bridge.cordisTaskHost = c.host;
   bridge.pending = pending;
 
@@ -808,14 +809,14 @@ test("symlink escape and sensitive directories are ineligible even though the fs
   );
 });
 
-test("host work is bounded: one session lookup per list/chunk, streamed digest, and cached eof digest on retry", async (t) => {
+test("host work is bounded: one workspace lookup per list/chunk, streamed digest, and cached eof digest on retry", async (t) => {
   const f = await createTaskPlaneFixture(t);
   const { host, big } = standardHost();
   const bridge = createExportBridge(f, host);
 
   const before = { ...host.counts };
   await directCall(f, bridge, "task/export/list", listArgs(f));
-  assert.equal(host.counts.sessionLists - before.sessionLists, 1, "list resolves the workspace once");
+  assert.equal(host.counts.roots - before.roots, 1, "list resolves the workspace once");
   assert.equal(host.counts.reads - before.reads, 0, "list never reads file bytes");
 
   const source = { seq: 42, index: 10 };
@@ -823,7 +824,7 @@ test("host work is bounded: one session lookup per list/chunk, streamed digest, 
   const c0 = { ...host.counts };
   const mid = await directCall(f, bridge, "task/export/chunk", chunkArgs(f, { source, sourceVersion: "r1", offset: 0 }));
   assert.equal(mid.value.eof, false);
-  assert.equal(host.counts.sessionLists - c0.sessionLists, 1, "chunk resolves the workspace once");
+  assert.equal(host.counts.roots - c0.roots, 1, "chunk resolves the workspace once");
   assert.equal(host.counts.pages - c0.pages, 1, "chunk reads the declaration once");
   assert.equal(host.counts.reads - c0.reads, 1, "non-eof chunk reads one window");
 
@@ -832,7 +833,7 @@ test("host work is bounded: one session lookup per list/chunk, streamed digest, 
   assert.equal(eof.value.eof, true);
   assert.equal(eof.value.digest, createHash("sha256").update(big).digest("hex"));
   assert.equal(host.counts.reads - c1.reads, 1 + 3, "eof = one window + one streamed pass of 3 windows");
-  assert.equal(host.counts.sessionLists - c1.sessionLists, 1);
+  assert.equal(host.counts.roots - c1.roots, 1);
 
   const c2 = { ...host.counts };
   const retry = await directCall(f, bridge, "task/export/chunk", chunkArgs(f, { source, sourceVersion: "r1", offset: lastOffset }));

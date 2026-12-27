@@ -1,19 +1,32 @@
 import { execFile } from 'node:child_process';
-import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { lstatSync, mkdirSync } from 'node:fs';
+import { dirname, join, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { BridgeError } from '@dsh-mobile/protocol';
+import { directoryIdentity } from "./workspace-environment.js";
 const run = promisify(execFile);
 function check(ok) {
     if (!ok)
         throw new BridgeError('workspace/invalid-path');
 }
+/** Check a cold target without activating it or using list metadata as evidence. */
+export async function dispatchEnvironment(workspaces, sessionId, session) {
+    if (session)
+        return workspaces.localSessionEnvironment(sessionId, session);
+    try {
+        const captured = await workspaces.captureSessionEnvironment(sessionId);
+        return workspaces.environmentCurrent(sessionId, captured) ? captured : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
 // Require operator-configured physical directories. No expansion or parent creation.
 function directory(path) {
-    check(isAbsolute(path) && resolve(path) === path && dirname(path) !== path && realpathSync.native(path) === path);
-    const stat = lstatSync(path, { bigint: true });
-    check(stat.isDirectory());
-    return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+    check(resolve(path) === path && dirname(path) !== path);
+    const identity = directoryIdentity(path);
+    check(identity);
+    return identity;
 }
 async function addLocalTree(source, path, name, recheck) {
     const git = async (...args) => {
@@ -29,8 +42,8 @@ async function addLocalTree(source, path, name, recheck) {
     };
     const dotGit = join(source, '.git');
     directory(dotGit);
-    check((await git('rev-parse', '--show-toplevel')) === source);
-    check((await git('rev-parse', '--path-format=absolute', '--git-common-dir')) === dotGit);
+    check((await git('rev-parse', '--show-toplevel')).replaceAll('/', sep) === source);
+    check((await git('rev-parse', '--path-format=absolute', '--git-common-dir')).replaceAll('/', sep) === dotGit);
     const keys = await git('config', '--name-only', '--list');
     check(!/^(filter\.|extensions\.worktreeconfig|core\.worktree|include(if)?\.)/im.test(keys));
     const head = await git('rev-parse', '--verify', 'HEAD^{commit}');
@@ -51,14 +64,15 @@ export async function personalWorkspace(grant, request, workspaces, authorize) {
     const path = join(root, name);
     const current = () => { authorize(); check(directory(root) === stamp); };
     if (mode === 'worktree') {
-        const source = workspaces.pathFor(workspaceId);
-        check(source && dirname(source) === grant.projectRoot);
-        const identity = directory(source);
+        const environment = workspaces.localWorkspaceEnvironment(workspaceId);
+        check(environment && dirname(environment.path) === grant.projectRoot);
+        const source = environment.path;
         await addLocalTree(source, path, name, () => {
             current();
-            check(directory(source) === identity && workspaces.pathFor(workspaceId) === source);
+            check(workspaces.localWorkspaceEnvironment(workspaceId)?.identity === environment.identity);
             check(!lstatSync(path, { throwIfNoEntry: false }));
         });
+        check(workspaces.localWorkspaceEnvironment(workspaceId)?.identity === environment.identity);
     }
     else if (mode === 'create') {
         current();
@@ -68,7 +82,7 @@ export async function personalWorkspace(grant, request, workspaces, authorize) {
     const identity = directory(path);
     const result = await workspaces.create({ path });
     current();
-    if (identity !== directory(path) || workspaces.pathFor(result.workspaceId) !== path)
+    if (identity !== directory(path) || workspaces.localWorkspaceEnvironment(result.workspaceId)?.path !== path)
         throw new BridgeError('operation/unknown');
     return result;
 }

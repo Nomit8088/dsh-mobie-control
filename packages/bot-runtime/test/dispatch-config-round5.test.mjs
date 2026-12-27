@@ -23,6 +23,7 @@ import {
   personalConfigOwnerKey,
 } from "../../dsh-mobile-bridge/lib/dispatch-config.js";
 import { PersonalHost } from "../../dsh-mobile-bridge/lib/personal-host.js";
+import { dispatchWorkspaces } from "./dispatch-config-round.fixture.mjs";
 
 const sha256 = v => nodeSha256Hex(Buffer.from(v));
 const ACC_A = "acc_QQQQQQQQQQQQQQQQQQQQQQ";
@@ -139,15 +140,7 @@ async function setupMultiSessionFixture(t, sessionIds = ["sess_a"]) {
     configScope: "cfg_scope_1",
     configLease: { payload: { botId: BOT_A, hostId: HOST_1, route: "personal", botHostGrantEpoch: 1, allowedMethods: [...BOT_DSH_CONFIG_PERSONAL_METHODS] } },
   };
-  const workspaces = {
-    pathFor: id => {
-      for (const w of wsMap.values()) if (w.wsId === id) return w.wsDir;
-      return undefined;
-    },
-    workspaceIdFor: id => wsMap.get(id)?.wsId,
-    archivedSessionIds: () => [],
-    ownershipIndex: () => new Map(sessionIds.map(id => [id, wsMap.get(id).wsId])),
-  };
+  const workspaces = dispatchWorkspaces(sessionIds.map(id => [wsMap.get(id).wsId, entries.get(id).sessionObj]));
   const controller = {
     list: async () => ({
       items: [...entries.values()].map(e => ({ sessionId: e.id, running: e.agent.status === "running", projections: { values: { workingDirectory: e.wsDir } } })),
@@ -160,7 +153,9 @@ async function setupMultiSessionFixture(t, sessionIds = ["sess_a"]) {
       const e = entries.get(sessionId);
       return { active: true, running: e.agent.status === "running", cursor: e.sessionObj.seq - 1, queue: [...e.agent.inbox.nextTurn, ...e.agent.inbox.nextStep], pendingInput: [] };
     },
-    modelCatalog: async () => ({
+  };
+  const modelController = {
+    catalog: async () => ({
       default: { provider: "openai", model: "gpt-5", reasoningEffort: "medium" },
       groups: [{ id: "openai", models: [
         { id: "gpt-5", name: "GPT-5", reasoning: { efforts: ["low", "medium", "high"], defaultEffort: "medium" } },
@@ -189,11 +184,11 @@ async function setupMultiSessionFixture(t, sessionIds = ["sess_a"]) {
     pending: () => false,
     approval: () => true,
     flush: async () => true,
-    lookupConfigIntent: (sendRequestId, sessionId) => bridgeCfg.lookupPersonalIntent(ownerKey, sessionId, sendRequestId),
+    lookupConfigIntent: (sendRequestId, sessionId, identity) => bridgeCfg.lookupPersonalIntent(ownerKey, sessionId, sendRequestId, identity),
     authorize() {},
   });
   const cfgDeps = {
-    ctx: { get: () => undefined }, sessions, controller, workspaces,
+    ctx: { get: name => name === "modelController" ? modelController : undefined }, sessions, controller, workspaces,
     agent: id => entries.get(id)?.agent,
     pending: () => false, jobs: () => [], flush: async () => true, approval: () => true,
     readPersonalCursor: async (_s, sessionId) => {
@@ -463,7 +458,6 @@ test("Round 5 P0: unresolved inspect on sess_a does not block independent person
 test("Round 5 P0 migration: legacy personal_inspect_outbox without queue_id migrates safely and blocks claiming until settled", async t => {
   const dir = mkdtempSync(join(tmpdir(), "cetus-r5-mig-"));
   const dbPath = join(dir, "legacy.sqlite");
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const raw = new DatabaseSync(dbPath);
   raw.exec(`CREATE TABLE personal_inspect_outbox (
     dispatch_id TEXT PRIMARY KEY, actor TEXT NOT NULL, binding TEXT NOT NULL, outcome TEXT NOT NULL, wake INTEGER NOT NULL
@@ -472,7 +466,7 @@ test("Round 5 P0 migration: legacy personal_inspect_outbox without queue_id migr
   raw.close();
 
   const ledger = new BotLedger(dbPath, { now: () => 10_000 });
-  t.after(() => ledger.close());
+  t.after(() => { ledger.close(); rmSync(dir, { recursive: true, force: true }); });
   const checkDb = new DatabaseSync(dbPath, { readOnly: true });
   try {
     const cols = checkDb.prepare("PRAGMA table_info(personal_inspect_outbox)").all().map(c => c.name);

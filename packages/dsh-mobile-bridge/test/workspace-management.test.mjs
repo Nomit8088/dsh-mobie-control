@@ -1,15 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import path from 'node:path';
+import { realpathSync } from 'node:fs';
 import { WorkspaceService } from '../src/workspaces.ts';
 
 function fixture() {
-  const directory = path.resolve('existing-project');
-  const workspaces = [{ id: 'w1', path: directory, title: 'Project', sessionIds: ['s1'], createdAt: '2026-10-20', updatedAt: '2026-10-20' }];
+  const directory = realpathSync.native(process.cwd());
+  const workspaces = [{ id: 'w1', defaultEnvironmentId: 'e1', title: 'Project', sessionIds: ['s1'], createdAt: '2026-10-20', updatedAt: '2026-10-20' }];
   const calls = [];
-  const registry = { list: () => workspaces, get: (id) => workspaces.find((w) => w.id === id), archivedSessionIds: ['archived'] };
+  const registry = {
+    list: () => workspaces, get: (id) => workspaces.find((w) => w.id === id), archivedSessionIds: ['archived'],
+    resolveBySession: id => workspaces.find(item => item.sessionIds.includes(id)),
+    environments: { get: id => ({ id, resources: [{ kind: 'dir', path: directory }] }), mainDirectory: () => directory },
+  };
   const controller = {
-    create: async (request) => { calls.push(['create', request]); return { workspace: { workspaceId: 'canonical-id', path: directory, title: 'Project' }, created: true }; },
+    create: async (request) => { calls.push(['create', request]); return { workspace: { workspaceId: 'w1', path: directory, title: 'Project' }, created: false }; },
     rename: async (request) => { calls.push(['rename', request]); return { workspace: { workspaceId: request.workspaceId, path: directory, title: request.title } }; },
     delete: async (request) => { calls.push(['delete', request]); return { deleted: true }; },
   };
@@ -19,7 +23,7 @@ function fixture() {
 test('workspace management uses exact controller methods and canonical identity receipts', async () => {
   const { directory, service, calls } = fixture();
   assert.equal(service.managementAvailable, true);
-  assert.deepEqual(await service.create({ path: directory }), { workspaceId: 'canonical-id' });
+  assert.deepEqual(await service.create({ path: directory }), { workspaceId: 'w1' });
   assert.deepEqual(await service.rename({ workspaceId: 'w1', title: 'Renamed' }), { workspaceId: 'w1' });
   assert.deepEqual(await service.remove({ workspaceId: 'w1' }), { workspaceId: 'w1' });
   assert.deepEqual(calls, [['create', { path: directory }], ['rename', { workspaceId: 'w1', title: 'Renamed' }], ['delete', { workspaceId: 'w1' }]]);

@@ -19,7 +19,7 @@
  *    service keeps its own per-connection window cap.
  */
 import { realpath } from "node:fs/promises";
-import { isAbsolute } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import { BridgeError, DEFAULT_LIMITS, } from "@dsh-mobile/protocol";
 /** Mirrors `dsh-fs-local`'s binary heuristic: a NUL in the leading sample ⇒ binary. */
 const BINARY_SAMPLE_BYTES = 4096;
@@ -89,6 +89,7 @@ export class FileService {
     available;
     fs;
     sessions;
+    workspaceRootOf;
     limits;
     log;
     realpathFn;
@@ -98,6 +99,7 @@ export class FileService {
     constructor(options) {
         this.fs = options.fs;
         this.sessions = options.sessions;
+        this.workspaceRootOf = options.workspaceRoot ?? (async () => undefined);
         this.limits = {
             chunkBytes: options.limits?.chunkBytes ?? DEFAULT_LIMITS.fileReadChunkBytes,
             maxBytes: options.limits?.maxBytes ?? DEFAULT_LIMITS.fileMaxBytes,
@@ -201,8 +203,10 @@ export class FileService {
         const byPath = new Map();
         let truncated = false;
         let beforeSeq;
+        let throughSeq;
         scan: for (let page = 0; page < MAX_LIST_PAGES; page += 1) {
-            const value = await this.sessions.page({ sessionId, beforeSeq, maxMessages: LIST_PAGE_MESSAGES });
+            const value = await this.sessions.page({ sessionId, throughSeq, beforeSeq, maxMessages: LIST_PAGE_MESSAGES });
+            throughSeq ??= value.cursor;
             check();
             truncated = value.hasMore;
             const oldest = value.records[0]?.event.seq;
@@ -248,11 +252,18 @@ export class FileService {
             return undefined;
         }
     }
-    resolvePath(path, cwd, signal) {
+    async resolvePath(path, cwd, signal) {
         // Without the owning session's cwd, fs-local would resolve legacy relative paths against the host cwd.
         if (!cwd?.trim() && !isAbsolute(path))
             throw new BridgeError("file/not-found");
-        return this.fs.resolve(path, { cwd, signal });
+        const entry = await this.fs.lstat?.(path, { cwd }, signal);
+        if (entry && entry.type !== 'file')
+            throw new BridgeError('file/not-regular-file');
+        const target = await this.fs.resolve(path, { cwd, signal });
+        // RC1 present stores the resolved process path. A replacement link cannot name another deliverable.
+        if (this.fs.lstat && this.fs.processPath(target) !== resolve(cwd ?? '', path))
+            throw new BridgeError('file/conflict');
+        return target;
     }
     async resolveWithRoot(declaredPath, workspaceRoot, rootTarget, check, signal) {
         const target = await this.resolvePath(declaredPath, workspaceRoot, signal);
@@ -284,8 +295,15 @@ export class FileService {
             throw new BridgeError("file/not-found", undefined, { seq: args.target.seq, index: args.target.index });
         if (info.type !== "file")
             throw new BridgeError("file/not-regular-file", undefined, { kind: info.type });
+        if (!versionString(info.version) || !Number.isSafeInteger(info.size) || info.size < 0)
+            throw new BridgeError('file/unavailable');
         const kind = await this.detectKind(resolved.target, info);
         check();
+        await resolved.recheck();
+        const after = await this.fs.stat(resolved.target);
+        check();
+        if (after?.type !== 'file' || after.version !== info.version || after.size !== info.size)
+            throw new BridgeError('file/conflict');
         const version = versionString(info.version);
         const bytes = info.size;
         return {
@@ -334,13 +352,17 @@ export class FileService {
                 check();
                 const resolved = await this.resolveDeclared(args.sessionId, declaration.path, check, controller.signal);
                 check();
+                if (scope.requireWorkspace && resolved.inWorkspace !== true)
+                    throw new BridgeError('permission/denied');
                 const info = await this.fs.stat(resolved.target, controller.signal);
                 check();
                 if (info === undefined)
                     throw new BridgeError("file/not-found", undefined, { seq: args.target.seq, index: args.target.index });
                 if (info.type !== "file")
                     throw new BridgeError("file/not-regular-file", undefined, { kind: info.type });
-                if (info.size !== undefined && info.size > this.limits.maxBytes) {
+                if (!versionString(info.version) || !Number.isSafeInteger(info.size) || info.size < 0)
+                    throw new BridgeError('file/unavailable');
+                if (info.size > this.limits.maxBytes) {
                     throw new BridgeError("file/too-large", "file exceeds fileMaxBytes", { limit: this.limits.maxBytes });
                 }
                 const version = versionString(info.version);
@@ -354,6 +376,13 @@ export class FileService {
                 }
                 const window = await this.fs.readByteRange(resolved.target, { offset, length }, controller.signal);
                 check();
+                await resolved.recheck();
+                const after = await this.fs.stat(resolved.target, controller.signal);
+                check();
+                if (after?.type !== "file" || versionString(after.version) !== version || after.size !== info.size
+                    || window.length !== Math.min(length, Math.max(0, info.size - offset))) {
+                    throw new BridgeError("file/conflict");
+                }
                 const data = Buffer.from(window.buffer, window.byteOffset, window.byteLength).toString("base64");
                 this.log?.("info", "file/read served seq=" + args.target.seq + " index=" + args.target.index + " offset=" + offset + " bytes=" + window.length + " purpose=" + purpose + (resolved.inWorkspace === false ? " outOfWorkspace" : ""));
                 return {
@@ -420,6 +449,8 @@ export class FileService {
         check();
         const resolved = await this.resolveDeclared(args.sessionId, declaration.path, check, signal);
         check();
+        if (scope.requireWorkspace && resolved.inWorkspace !== true)
+            throw new BridgeError('permission/denied');
         const info = await this.fs.stat(resolved.target, signal);
         check();
         if (!info)
@@ -484,16 +515,16 @@ export class FileService {
             }
         }
         check();
-        return { target, displayPath, inWorkspace };
-    }
-    async workspaceRootOf(sessionId) {
-        try {
-            const { items } = await this.sessions.list({ archived: "show" });
-            return items.find((item) => item.sessionId === sessionId)?.cwd;
-        }
-        catch {
-            return undefined;
-        }
+        const recheck = async () => {
+            // Stat on a pinned FsTarget alone misses a link substituted at the original declaration.
+            if (this.fs.lstat) {
+                const current = await this.resolvePath(declaredPath, workspaceRoot, signal);
+                check();
+                if (this.fs.processPath(current) !== displayPath)
+                    throw new BridgeError('file/conflict');
+            }
+        };
+        return { target, displayPath, inWorkspace, recheck };
     }
     async detectKind(target, info, signal) {
         const sampleLength = info.size === undefined ? BINARY_SAMPLE_BYTES : Math.min(BINARY_SAMPLE_BYTES, info.size);

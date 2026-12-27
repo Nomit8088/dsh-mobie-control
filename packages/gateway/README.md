@@ -16,6 +16,8 @@ Gateway 是独立的 Node.js + SQLite 服务。`platform-start` 运行账号、�
 
 管理员从[升级中心](../../docs/gateway/operations.md#升级中心和离线登记)查看 App Feed、Bridge 与 Bot Runtime 的运行报告和 Gateway 信任状态。上线前在独立副本演练 [APK 保留](../../docs/gateway/operations.md#apk-保留与草稿清理)与[控制面历史维护](../../docs/gateway/operations.md#控制面历史维护)。
 
+Bridge 草稿、[离线清单](../mobile-protocol/src/release-manifest.ts)与升级候选仅接受 DSH `0.4.0-rc.1`。旧目标保留原签名供查证和撤回。Gateway 独立部署，升级须经[目标主机确认](../../docs/gateway/operations.md#bridge-本机确认升级)。
+
 Gateway 使用 Node.js 24 内置的 `node:sqlite`，依赖 `@dsh-mobile/protocol` 的编译产物。构建先编译 protocol，再生成 Gateway 的 `lib/*.js` 和 `lib/*.d.ts`。[构建与检查命令](../../docs/gateway/operations.md#构建与运行) · [库入口](src/index.ts) · [CLI](src/cli.ts)
 
 [Skill 元数据服务](src/platform-skills.ts)仅供内部调用。用 `node --test packages/gateway/test/platform-{skills,storage}.test.mjs` 在仓库根目录的 Bash 验证独立库与临时密钥。升级前查看[回退前检查](../../docs/gateway/operations.md#回退前检查)。

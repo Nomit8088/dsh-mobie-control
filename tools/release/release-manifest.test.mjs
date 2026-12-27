@@ -42,7 +42,7 @@ async function fixture(t) {
 
 test('offline Bridge signing and verification bind the actual package, size, digest, version and engines.dsh', async t => {
   const { path, sign, verify, common } = await fixture(t);
-  const pkg = { name: '@dsh-mobile/bridge', version: common.version, engines: { dsh: '0.3.0-rc.4' } };
+  const pkg = { name: '@dsh-mobile/bridge', version: common.version, engines: { dsh: '0.4.0-rc.1' } };
   const policy = ['--bridge-package', path('bridge.tgz')];
   const body = bytes => {
     writeFileSync(path('bridge.tgz'), bytes);
@@ -52,6 +52,8 @@ test('offline Bridge signing and verification bind the actual package, size, dig
   };
   for (const bad of [tarball({ ...pkg, name: 'other' }), tarball({ ...pkg, version: '1.2.4' }), tarball({ ...pkg, engines: { dsh: '0.3.0' } }),
     tarball(pkg, 2), Buffer.from('invalid')]) await assert.rejects(sign(body(bad), ...policy));
+  const old = { dsh: '0.3.0-rc.4' };
+  await assert.rejects(sign({ ...body(tarball({ ...pkg, engines: old })), compatibility: { protocol: 'mobile/v3', ...old } }, ...policy));
   const input = body(tarball(pkg));
   await assert.rejects(sign({ ...input, sha256: 'f'.repeat(64) }, ...policy));
   await assert.rejects(sign({ ...input, sizeBytes: 1 }, ...policy));

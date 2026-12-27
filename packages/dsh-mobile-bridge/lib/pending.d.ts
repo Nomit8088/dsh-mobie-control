@@ -1,6 +1,5 @@
 import { type AnswerValue, type BotTaskPendingResponseWire, type InteractionClosedFrame, type OutboundFrame, type PendingItem, type QuestionAnswerItem, type QuestionItem, type QuestionPhase, type RawSessionEvent, type RespondValue } from "@dsh-mobile/protocol";
-import type { MobileSink } from "./sessions.ts";
-import { SessionService } from "./sessions.ts";
+import type { MobileSink, SessionService } from "./sessions.ts";
 import type { OwnerEventClient, WaterfallFrame } from "./owner-client.ts";
 export type PendingSettleState = "pending" | "submitted" | "queued" | "settled" | "closed-unconfirmed" | "failed";
 type AnswerPayload = {
@@ -12,7 +11,7 @@ export interface PendingRecord {
     interactionKey: string;
     kind: "approval" | "question";
     eventId?: string;
-    clientId?: string;
+    requestFingerprint?: string;
     sessionId: string;
     agentId: string;
     callId?: string;
@@ -29,20 +28,21 @@ export interface PendingRecord {
     expiresAt?: number;
     answerable: boolean;
     settleState: PendingSettleState;
-    /** A guarded host call may have executed without returning an acknowledgement. */
+    /** A host call may have executed without returning an acknowledgement. */
     answerUnknown?: boolean;
     guardedAnswer?: boolean;
     callIdVerified?: boolean;
+    questionSeq?: number;
     answer?: {
         value: unknown;
         deviceId: string;
         bindingId?: string;
         at: number;
+        acknowledged: boolean;
     };
     attempt?: {
         operationId: string;
         payload: AnswerPayload;
-        acknowledged: boolean;
     };
     outcomeExact?: boolean;
     outcome?: unknown;
@@ -61,6 +61,12 @@ export interface PendingManagerDeps {
     userQuestions: {
         answer(agent: unknown, callId: string, answer: unknown): boolean;
     };
+    activeAgent(sessionId: string): {
+        readonly id: string;
+        readonly session: {
+            readonly id: string;
+        };
+    } | undefined;
     sessions: SessionService;
     broadcast(frame: OutboundFrame, sessionId: string): void;
     /** Enable strict correlation when approval cards are exposed through platform authorization. */
@@ -100,11 +106,12 @@ export declare class PendingManager {
     private ownerGeneration;
     private readonly reminders;
     private readonly asked;
-    private readonly askCalls;
     private readonly toolCalls;
     private redeliveryTimer;
     private evidenceTimer;
+    private retentionTimer;
     private readonly awaitingRedelivery;
+    private readonly deletedSessions;
     private polling;
     private disposed;
     private readonly submitting;
@@ -121,6 +128,7 @@ export declare class PendingManager {
         generation: number;
     }): void;
     onOwnerDisconnect(reason: string): void;
+    private canAnswer;
     private assignRecentAskCall;
     onWaterfall(frame: WaterfallFrame): void;
     onCancel(eventId: string): void;
@@ -135,7 +143,7 @@ export declare class PendingManager {
      */
     private matchesApproval;
     private settleApprovalFromSessionEvents;
-    respond(deviceId: string, bindingId: string | undefined, pendingId: string, kind: "approval" | "question", payload: AnswerPayload, authorize?: (sessionId: string) => void, operationId?: string): Promise<RespondValue>;
+    respond(deviceId: string, bindingId: string | undefined, pendingId: string, kind: "approval" | "question", payload: AnswerPayload, authorize?: (sessionId: string) => void, operationId?: string, beforeAnswer?: (sessionId: string) => Promise<void>): Promise<RespondValue>;
     private respondOnce;
     private scheduleSettleGrace;
     /** Migrate an open timed question to the continued answer path (same pendingId). */
@@ -178,6 +186,8 @@ export declare class PendingManager {
     sendSnapshotTo(connection: MobileSink, canRead?: (sessionId: string) => boolean): void;
     retireSession(connectionId: string, sessionId: string): void;
     closeConnection(connectionId: string): void;
+    /** Only for confirmed workspace/session-deleted members, never stop or archive. */
+    onSessionDeleted(sessionId: string): void;
     /** Durable session-event evidence for approvals and questions. */
     onSessionEvent(sessionId: string, event: RawSessionEvent): void;
     private frameFor;
@@ -189,6 +199,7 @@ export declare class PendingManager {
     onDeviceRevoked(deviceId: string, connections: MobileSink[]): void;
     private revokeScoped;
     private close;
+    private dropRetained;
     private scheduleRetentionCleanup;
     /** Stop timers before Cordis releases the session services. */
     dispose(): void;

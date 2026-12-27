@@ -2,7 +2,6 @@
  * Session list projection, container ordering, summary mapping, and search cursor helpers
  * extracted from sessions.ts to keep SessionService focused on orchestration and streams.
  */
-import { createHash } from "node:crypto";
 import {
   BridgeError,
   isPlatformSessionId,
@@ -207,39 +206,6 @@ export interface ListSnapshot {
   expiresAt: number;
   items: SessionSummary[];
   cursors: Map<string, number>;
-}
-
-export interface SearchPage {
-  items: SessionSummary[];
-  hasMore: boolean;
-  nextCursor?: string;
-}
-
-export interface SearchProviderPosition {
-  cursor: string | undefined;
-  count: number;
-  digest: string;
-}
-
-export interface SearchContinuation {
-  key: string;
-  scopeKey: string;
-  connectionId?: string;
-  expiresAt: number;
-  position: SearchProviderPosition;
-  remainingIds: string[];
-}
-
-export function advanceSearchPosition(
-  position: SearchProviderPosition,
-  ids: readonly string[],
-  cursor: string | undefined,
-): SearchProviderPosition {
-  return {
-    cursor,
-    count: position.count + ids.length,
-    digest: createHash("sha256").update(JSON.stringify([position.digest, ids])).digest("base64url"),
-  };
 }
 
 export class SessionSearchCursorError extends BridgeError {

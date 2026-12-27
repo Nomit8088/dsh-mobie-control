@@ -1,8 +1,7 @@
 /**
  * Automatic stops freeze the root and remove only known Bot input. Neither session-level
  * cancel API selects an exact turn. Even a live snapshot can lag the owner's next turn.
- * - Targets DSH 0.3.0-rc.4 through Cordis services. The session store now lives in
- *   dsh-session-store. Structural fixtures from 0.2.2-rc.4 remain regression cases.
+ * - Targets DSH 0.4.0-rc.1 through Cordis services.
  * - Single-user full native capability model (D7/D8): skills are governed
  *   uniformly by Gateway skill sync, and Bot-dispatched sessions retain full
  *   native DSH capabilities (no kernel `TaskOrigin` action/skill/bash narrowing).
@@ -26,6 +25,7 @@ import { isDeepStrictEqual } from "node:util";
 import { BridgeError } from "@dsh-mobile/protocol";
 import { TaskJournal, taskHash, taskRefusal } from "@dsh-mobile/protocol/task-journal";
 import { HostCommands } from "./task-host.js";
+import { localSessionEnvironment, localWorkspaceEnvironment } from "./workspace-environment.js";
 export const DEFAULT_CORDIS_TASK_LEASE_WINDOW_MS = 35_000;
 export const MAX_CORDIS_TASK_LEASE_TTL_MS = 60_000;
 /**
@@ -83,8 +83,6 @@ function transaction(db, run) {
     }
 }
 function extractSummaryTitle(item) {
-    if (typeof item.title === "string")
-        return item.title;
     const proj = item.projections;
     return proj?.values?.title;
 }
@@ -105,7 +103,7 @@ function isAlreadyOwnedError(error) {
 }
 /**
  * Pure TypeScript equivalent of `@deepseek-ai/dsh-session/repair`'s `interruptedTurnClosers`.
- * Emits DSH 0.2.2-rc.4+ wire-valid synthetic `tool/result`, `step/end`, and `turn/end` events.
+ * Emits native `tool/result`, `step/end`, and `turn/end` events.
  */
 export function buildInterruptedTurnClosers(events) {
     let openTurn = null;
@@ -210,7 +208,7 @@ export function buildInterruptedTurnClosers(events) {
     return closers;
 }
 /**
- * Inspect a DSH 0.2.2-rc.4+ session event log for one exact `(requestId, textDigest)`.
+ * Inspect a DSH session event log for one exact `(requestId, textDigest)`.
  * Replays inbox splices and turn boundaries without relying on private DSH internals.
  */
 export function inspectCordisTaskEvents(events, requestId, textDigest, inheritedEventCount = 0) {
@@ -301,7 +299,8 @@ export class CordisTaskHost {
         grant_epoch INTEGER NOT NULL,
         actions TEXT NOT NULL,
         payload_digest TEXT NOT NULL,
-        created_on_host INTEGER NOT NULL DEFAULT 0
+        created_on_host INTEGER NOT NULL DEFAULT 0,
+        target_identity TEXT
       ) STRICT;
       CREATE TABLE IF NOT EXISTS cordis_task_roots (
         session_id TEXT PRIMARY KEY,
@@ -316,7 +315,8 @@ export class CordisTaskHost {
         withdrawn INTEGER NOT NULL DEFAULT 0,
         expired INTEGER NOT NULL DEFAULT 0,
         failed INTEGER NOT NULL DEFAULT 0,
-        interrupted TEXT
+        interrupted TEXT,
+        target_identity TEXT
       ) STRICT;
       CREATE TABLE IF NOT EXISTS cordis_task_ops (
         command_id TEXT PRIMARY KEY,
@@ -350,6 +350,14 @@ export class CordisTaskHost {
         created_at INTEGER NOT NULL
       ) STRICT;
     `);
+        // Never attach today's environment to a historical binding that did not record its target.
+        transaction(this.db, () => {
+            for (const table of ["cordis_task_bindings", "cordis_task_roots"]) {
+                if (!this.db.prepare(`PRAGMA table_info(${table})`).all().some(column => column.name === "target_identity")) {
+                    this.db.exec(`ALTER TABLE ${table} ADD COLUMN target_identity TEXT`);
+                }
+            }
+        });
         if (options.resourceClaims) {
             // P5: one row per submitted command. `claim` is the exact ledger handle (ownerRunId = request_id) and `digest`
             // its sha256; `releasable` records that the original run was proven finished or stopped. Created only when
@@ -487,10 +495,7 @@ export class CordisTaskHost {
         return next;
     }
     isWorkspaceKnown(workspaceId) {
-        const reg = this.options.workspaceRegistry?.();
-        if (reg)
-            return reg.get(workspaceId) !== undefined;
-        return this.options.allowedWorkspaceIds?.().has(workspaceId) === true;
+        return this.options.workspaceRegistry?.()?.get(workspaceId)?.id === workspaceId;
     }
     isSessionArchived(sessionId) {
         const reg = this.options.workspaceRegistry?.();
@@ -498,10 +503,61 @@ export class CordisTaskHost {
     }
     isSessionInWorkspace(workspaceId, sessionId) {
         const reg = this.options.workspaceRegistry?.();
-        if (!reg)
-            return this.options.allowedWorkspaceIds?.().has(workspaceId) === true;
-        const ws = reg.get(workspaceId);
-        return Boolean(ws && ws.sessionIds.includes(sessionId));
+        return reg?.resolveBySession(sessionId)?.id === workspaceId && reg.get(workspaceId)?.sessionIds.includes(sessionId) === true;
+    }
+    targetIdentity(workspace, sessionId, observation) {
+        const registry = this.options.workspaceRegistry?.();
+        const session = sessionId ? this.options.sessions?.()?.get(sessionId) : undefined;
+        const attached = sessionId ? this.options.agents?.()?.get(sessionId)?.session : undefined;
+        if (attached && attached !== session)
+            return;
+        if (sessionId && (!this.isSessionInWorkspace(workspace, sessionId) || this.isSessionArchived(sessionId)))
+            return;
+        const local = sessionId ? localSessionEnvironment(registry, sessionId, session ?? observation, this.options.host)
+            : localWorkspaceEnvironment(registry, workspace);
+        if (!local || local.workspaceId !== workspace)
+            return;
+        return taskHash([this.options.hostId, local.identity]);
+    }
+    liveTarget(row) {
+        return !!row.target_identity && this.targetIdentity(row.workspace, row.session_id) === row.target_identity;
+    }
+    // A cold observation may include in-memory interrupted-turn repairs. Compare the stored count, not that tail.
+    async currentTarget(row, storedCount) {
+        if (!row.target_identity)
+            return false;
+        const id = row.session_id;
+        if (this.options.sessions?.()?.get(id) || this.options.agents?.()?.get(id))
+            return storedCount === undefined && this.liveTarget(row);
+        try {
+            const signal = AbortSignal.timeout(3_000);
+            const observation = await this.options.sessionQuery?.()?.observeSession(id, { signal, projectionMode: "none" });
+            if (!observation)
+                return false;
+            try {
+                return !signal.aborted && observation.source === "prepared" && !this.options.sessions?.()?.get(id)
+                    && (storedCount === undefined || observation.persistedEventCount === storedCount)
+                    && this.targetIdentity(row.workspace, id, observation) === row.target_identity;
+            }
+            finally {
+                observation[Symbol.dispose]();
+            }
+        }
+        catch {
+            return false;
+        }
+    }
+    // Keep lost target authority (undefined) distinct from unavailable evidence (null).
+    async readTargetEvents(row) {
+        const live = this.options.sessions?.()?.get(row.session_id);
+        if (!await this.currentTarget(row))
+            return undefined;
+        const snapshot = await this.readSessionEvents(row.session_id);
+        if (!this.isDbOpen() || this.options.sessions?.()?.get(row.session_id) !== live)
+            return undefined;
+        if (live)
+            return this.liveTarget(row) ? snapshot : undefined;
+        return await this.currentTarget(row, snapshot?.events.length) ? snapshot : undefined;
     }
     getBindingByCommand(commandId) {
         if (!this.isDbOpen())
@@ -563,6 +619,13 @@ export class CordisTaskHost {
     ownerKey(scope, taskId) {
         return taskHash([scope, taskId]);
     }
+    handleMatches(handle, sessionId, access) {
+        const registry = this.options.workspaceRegistry?.();
+        const owner = registry?.resolveBySession(sessionId);
+        return handle.access === access && handle.id === sessionId && handle.header?.id === sessionId
+            && !!handle.header.cwd && !!owner && this.isSessionInWorkspace(owner.id, sessionId)
+            && localWorkspaceEnvironment(registry, owner.id)?.path === handle.header.cwd;
+    }
     async readSessionEvents(sessionId) {
         const stored = this.options.sessions?.()?.get(sessionId);
         const attached = this.options.agents?.()?.get(sessionId)?.session;
@@ -585,9 +648,11 @@ export class CordisTaskHost {
             let handle;
             try {
                 handle = await persistence.open(sessionId, "read");
-                if (handle.id !== sessionId || (handle.header?.id && handle.header.id !== sessionId))
+                if (!this.handleMatches(handle, sessionId, "read"))
                     return null;
                 const slice = await handle.read(0);
+                if (!this.handleMatches(handle, sessionId, "read"))
+                    return null;
                 return { events: slice.events, inheritedEventCount: handle.inheritedEventCount ?? 0 };
             }
             catch {
@@ -597,20 +662,14 @@ export class CordisTaskHost {
                 await handle?.close().catch(() => undefined);
             }
         }
-        // R2 N-4: real DSH 0.2.2-rc.4 `page()` is a backwards, message-aligned history read:
-        // `{ address, throughSeq?, beforeSeq?, maxMessages? }` -> `{ cursor: number (inclusive cut), records, hasMore }`.
-        // Pin `throughSeq` to the first page's cut, then walk older pages with `beforeSeq = oldest seq seen` until
-        // `hasMore` is false, so the result is the contiguous prefix from seq 0 that `inspectCordisTaskEvents` requires.
-        // R3 N3-5 / R4 N4-5: `page()` does not report the inherited prefix length; it is derived below from DSH's own
-        // `session/end-seed { inherited: true }` cut marker. Subagent children are additionally rejected (their history
-        // belongs to the durable parent address in DSH).
-        if (this.options.sessionController.page && await this.pageSafeForOwnership(sessionId)) {
+        // Task evidence must cover every event up to the first inclusive cut. Never use trimmed mobile frames.
+        if (this.options.sessionController.events && await this.eventsSafeForOwnership(sessionId)) {
             try {
                 const pages = [];
                 let throughSeq;
                 let beforeSeq;
                 for (let pageIndex = 0; pageIndex < 1_000; pageIndex++) {
-                    const res = await this.options.sessionController.page({
+                    const res = await this.options.sessionController.events({
                         address: { kind: "session", sessionId },
                         maxMessages: 1000,
                         ...(throughSeq !== undefined ? { throughSeq } : {}),
@@ -619,20 +678,26 @@ export class CordisTaskHost {
                     if (!Array.isArray(res.records) || typeof res.hasMore !== "boolean" || (throughSeq !== undefined && res.cursor !== throughSeq))
                         return null;
                     if (throughSeq === undefined) {
-                        if (typeof res.cursor !== "number" || !Number.isSafeInteger(res.cursor) || res.cursor < -1)
+                        if (typeof res.cursor !== "number" || !Number.isSafeInteger(res.cursor) || res.cursor < -1 || Object.is(res.cursor, -0))
                             return null;
                         throughSeq = res.cursor;
                     }
-                    const pageEvents = res.records
-                        .filter((r) => r?.type === "event" && Boolean(r.event))
-                        .map(r => r.event);
-                    if (res.hasMore !== true) {
-                        pages.unshift(pageEvents);
-                        const events = pages.flat();
-                        if (events.length !== throughSeq + 1)
+                    const end = beforeSeq ?? throughSeq + 1;
+                    const start = end - res.records.length;
+                    if (!Number.isSafeInteger(end) || start < 0 || res.hasMore !== (start > 0) || (end > 0 && start === end))
+                        return null;
+                    const page = [];
+                    for (const record of res.records) {
+                        const event = record?.event;
+                        if (record?.type !== "event" || !event || event.seq !== start + page.length || Object.is(event.seq, -0)
+                            || typeof event.type !== "string" || !event.data || typeof event.data !== "object")
                             return null;
-                        // R4 N4-5: DSH marks a seeded (forked) child's inherited cut with `session/end-seed { inherited: true }`
-                        // at seq == inheritedEventCount, and the final such marker identifies the cut (dsh-session Session ctor).
+                        page.push(event);
+                    }
+                    pages.push(page);
+                    if (!res.hasMore) {
+                        const events = pages.reverse().flat();
+                        // The final inherited seed marker identifies the cut of an ordinary fork.
                         let inheritedEventCount = 0;
                         for (const ev of events) {
                             if (ev.type === "session/end-seed" && ev.data?.inherited === true) {
@@ -641,13 +706,7 @@ export class CordisTaskHost {
                         }
                         return { events, inheritedEventCount };
                     }
-                    const oldest = pageEvents[0]?.seq;
-                    // Fail closed on a page that cannot make backward progress.
-                    if (typeof oldest !== "number" || !Number.isSafeInteger(oldest) || oldest <= 0
-                        || (beforeSeq !== undefined && oldest >= beforeSeq))
-                        return null;
-                    pages.unshift(pageEvents);
-                    beforeSeq = oldest;
+                    beforeSeq = start;
                 }
                 return null;
             }
@@ -657,21 +716,15 @@ export class CordisTaskHost {
         }
         return null;
     }
-    /**
-     * R3 N3-5 / R4 N4-5: the `page()` fallback is used only for sessions DSH lists as visible, not a subagent child
-     * (`origin`) and not a legacy fork reporting `parentSessionId`. Ordinary DSH 0.2.2-rc.4 forks carry no
-     * `parentSessionId`, so their inherited prefix is derived from the `session/end-seed { inherited: true }` marker in
-     * `readSessionEvents` rather than from the summary. An unknown or missing summary fails closed.
-     */
-    async pageSafeForOwnership(sessionId) {
+    /** Only a visible, unambiguous root can supply its own task evidence. */
+    async eventsSafeForOwnership(sessionId) {
         if (!this.options.sessionController.list)
             return false;
         try {
-            // Real DSH 0.2.2-rc.4 `list()` ignores its request and returns every visible SessionSummary in one value.
             const listed = await this.options.sessionController.list({}, AbortSignal.timeout(5_000));
-            const item = listed?.items?.find(i => i?.sessionId === sessionId);
+            const items = listed.items.filter(i => i?.sessionId === sessionId);
             // Legacy forks that report `parentSessionId` may predate the inherited cut marker: fail closed for them too.
-            return item !== undefined && item.parentSessionId === undefined && item.origin === undefined;
+            return items.length === 1 && items[0].parentSessionId === undefined && items[0].origin === undefined;
         }
         catch {
             return false;
@@ -685,7 +738,7 @@ export class CordisTaskHost {
             let handle;
             try {
                 handle = await persistence.open(sessionId, "read");
-                return true;
+                return this.handleMatches(handle, sessionId, "read");
             }
             catch {
                 return false;
@@ -867,26 +920,26 @@ export class CordisTaskHost {
      * Try to release releasable claims. The ledger still requires the trusted probe to report the exact run `stopped`
      * (and every other gate idle); otherwise the claim stays held and the blocked reason is recorded for a later retry.
      */
-    releaseClaims(sessionId) {
+    releaseClaims(sessionId, coldTarget) {
         const claims = this.options.resourceClaims;
         if (!claims || !this.isDbOpen())
             return;
-        const rows = (sessionId === undefined
-            ? this.db.prepare("SELECT * FROM cordis_task_claims WHERE state='held' AND releasable=1 ORDER BY rowid").all()
-            : this.db.prepare("SELECT * FROM cordis_task_claims WHERE state='held' AND releasable=1 AND session_id=? ORDER BY rowid").all(sessionId));
+        const rows = this.db.prepare("SELECT * FROM cordis_task_claims WHERE state='held' AND releasable=1 AND session_id=? ORDER BY rowid").all(sessionId);
         for (const row of rows) {
             const handle = this.claimHandle(row);
             let result = { state: "paused", reason: "identity" };
             if (handle) {
                 try {
                     const saved = this.claimIntent(String(row.command_id));
-                    if (saved) {
-                        const { intent, stage } = saved;
-                        need(stage !== "pending" && handle.claimId.startsWith(`${intent.intentId}.`) && intent.owner === handle.owner
-                            && intent.command.taskId === handle.taskId && intent.requestId === handle.ownerRunId && intent.sessionId === row.session_id);
-                    }
-                    result = claims.ledger.release(structuredClone(handle), !saved ? undefined
-                        : saved.stage === "started" ? "terminal" : "neverStarted");
+                    if (!saved)
+                        continue;
+                    const { intent, stage } = saved;
+                    const cold = coldTarget?.session_id === intent.sessionId && coldTarget.target_identity === intent.targetIdentity
+                        && !this.options.sessions?.()?.get(intent.sessionId) && !this.options.agents?.()?.get(intent.sessionId);
+                    need(stage !== "pending" && handle.claimId.startsWith(`${intent.intentId}.`) && intent.owner === handle.owner
+                        && intent.command.taskId === handle.taskId && intent.requestId === handle.ownerRunId && intent.sessionId === row.session_id
+                        && intent.targetIdentity && this.targetIdentity(intent.workspace, cold ? undefined : intent.sessionId) === intent.targetIdentity);
+                    result = claims.ledger.release(structuredClone(handle), stage === "started" ? "terminal" : "neverStarted");
                 }
                 catch {
                     result = { state: "paused", reason: "storage" };
@@ -956,14 +1009,23 @@ export class CordisTaskHost {
         USING(command_id,request_id,session_id) WHERE c.state='held' AND c.releasable=0 AND (o.closed=1 OR EXISTS(
           SELECT 1 FROM cordis_task_stops s WHERE s.command_id=o.command_id AND s.host_id=? AND s.ended=1))`).all(this.options.hostId);
             for (const op of closed) {
-                const snap = await this.readSessionEvents(op.session_id);
+                const target = this.getRoot(op.session_id);
+                const snap = target && await this.readTargetEvents(target);
                 if (!this.isDbOpen())
                     return;
                 if (snap && this.originalEnded(op, snap.events, snap.inheritedEventCount)) {
                     this.markClaimsReleasable(op.session_id, op.command_id);
                 }
             }
-            this.releaseClaims();
+            const sessions = this.db.prepare("SELECT DISTINCT session_id FROM cordis_task_claims WHERE state='held' AND releasable=1").all();
+            for (const row of sessions) {
+                const id = String(row.session_id);
+                const target = this.getRoot(id) ?? this.getBindingBySession(id);
+                if (target && await this.currentTarget(target))
+                    this.releaseClaims(id, target);
+                else if (!target)
+                    this.releaseClaims(id);
+            }
         }
         catch (error) {
             this.options.onError?.("claim-release", null, error);
@@ -991,7 +1053,8 @@ export class CordisTaskHost {
         const latest = ops[0];
         if (latest.closed === 1)
             return true;
-        const snapshot = await this.readSessionEvents(sessionId);
+        const target = this.getRoot(sessionId);
+        const snapshot = target && await this.readTargetEvents(target);
         if (!snapshot)
             return false;
         const trace = this.observeOriginal(latest, snapshot.events, snapshot.inheritedEventCount);
@@ -1154,6 +1217,9 @@ export class CordisTaskHost {
             return held() ? "undelivered" : "idle";
         if (ops.some(op => op.host_id !== this.options.hostId))
             return "undelivered";
+        const root = this.getRoot(sessionId);
+        if (!root || !await this.currentTarget(root))
+            return "undelivered";
         const agent = this.options.agents?.()?.get(sessionId);
         if (agent && agent.id === sessionId && agent.session.id === sessionId) {
             const inbox = [...agent.inbox.nextTurn, ...agent.inbox.nextStep];
@@ -1172,12 +1238,12 @@ export class CordisTaskHost {
                     && [...agent.inbox.nextTurn, ...agent.inbox.nextStep].filter(other => other.id === msg.id || other.source?.rpcId === op.request_id).length === 1
                     && this.options.agents?.()?.get(sessionId) === agent && agent.session.id === sessionId
                     && (this.options.sessions?.()?.get(sessionId) ?? session) === session
-                    && agent.session === session && session.seq === events.length)
+                    && agent.session === session && session.seq === events.length && this.liveTarget(root))
                     agent.inbox.remove(msg.id);
             }
             await this.flushDurability(sessionId);
         }
-        const snap = await this.readSessionEvents(sessionId);
+        const snap = await this.readTargetEvents(root);
         if (!this.isDbOpen())
             return "undelivered";
         let pending = false, notify = false;
@@ -1284,6 +1350,10 @@ export class CordisTaskHost {
                         }
                         const grantChanged = grantMatch === "changed";
                         const latestOp = this.db.prepare("SELECT * FROM cordis_task_ops WHERE session_id=? ORDER BY rowid DESC LIMIT 1").get(sessionId);
+                        const changed = () => {
+                            this.unrecoveredRoots.add(sessionId);
+                            return { sessionId, commandId: latestOp?.command_id, closed: false, reason: "target-changed" };
+                        };
                         // Live in-process agent (e.g. plugin reload without DSH exit): never open persistence for write.
                         const liveAgent = this.options.agents?.()?.get(sessionId);
                         if (liveAgent) {
@@ -1293,7 +1363,11 @@ export class CordisTaskHost {
                                 await this.terminateSessionUnlocked(sessionId, root.account_id, root.node_id, stopped === "expired" ? "expired" : "withdrawn");
                                 return { sessionId, commandId: latestOp?.command_id, closed: false, reason: stopped };
                             }
+                            if (!this.liveTarget(root))
+                                return changed();
                             if (latestOp && !latestOp.closed && !(await this.isSessionIdle(sessionId))) {
+                                if (!this.liveTarget(root))
+                                    return changed();
                                 const ttl = this.leaseTtlMs(latestOp.expires_at);
                                 if (ttl === null) {
                                     await this.terminateSessionUnlocked(sessionId, root.account_id, root.node_id, "expired");
@@ -1330,7 +1404,9 @@ export class CordisTaskHost {
                         // SQLite only (zero log writes, preserving V-8), so Turn N+1 with fresh authorization stays resumable.
                         const preTomb = this.getTombstone(sessionId);
                         if (!this.rootStoppedReason(root) && !preTomb && !grantChanged) {
-                            const roSnap = await this.readSessionEvents(sessionId);
+                            const roSnap = await this.readTargetEvents(root);
+                            if (roSnap === undefined)
+                                return changed();
                             if (roSnap) {
                                 const roTrace = this.observeOriginal(latestOp, roSnap.events, roSnap.inheritedEventCount);
                                 if (roTrace.status === "completed") {
@@ -1385,11 +1461,12 @@ export class CordisTaskHost {
                             throw error;
                         }
                         try {
-                            const validHandle = () => handle.access === "write" && handle.id === sessionId
-                                && (!handle.header || handle.header.id === sessionId);
+                            const validHandle = () => this.handleMatches(handle, sessionId, "write");
                             if (!validHandle())
                                 return { sessionId, commandId: latestOp.command_id, closed: false, reason: "mismatch" };
                             const { events } = await handle.read(0);
+                            if (!await this.currentTarget(root, events.length))
+                                return changed();
                             if (!this.isDbOpen())
                                 return undefined;
                             const inherited = handle.inheritedEventCount ?? 0;
@@ -1509,6 +1586,8 @@ export class CordisTaskHost {
                             }
                             // V-8: recheck authorization, trusted clock & expiry after persisting intent and before touching the physical log.
                             const before = await handle.read(0);
+                            if (!await this.currentTarget(root, events.length))
+                                return changed();
                             if (!validHandle() || !isDeepStrictEqual(events, before.events)) {
                                 return { sessionId, commandId: latestOp.command_id, closed: false, reason: "mismatch" };
                             }
@@ -1528,6 +1607,8 @@ export class CordisTaskHost {
                             await handle.flush();
                             await this.options.onRecoverStep?.("recover.physical", sessionId);
                             const after = await handle.read(0);
+                            if (!await this.currentTarget(root, after.events.length))
+                                return changed();
                             if (!validHandle() || !isDeepStrictEqual([...events, ...plan], after.events)) {
                                 return { sessionId, commandId: latestOp.command_id, closed: false, reason: "mismatch" };
                             }
@@ -1748,6 +1829,10 @@ export class CordisTaskHost {
                     skipped.push({ sessionId, reason: "stopped" });
                     return;
                 }
+                if (!this.liveTarget(root)) {
+                    skipped.push({ sessionId, reason: "target-changed" });
+                    return;
+                }
                 if (await this.isSessionIdle(sessionId)) {
                     this.clearLease(sessionId);
                     skipped.push({ sessionId, reason: "idle" });
@@ -1776,7 +1861,7 @@ export class CordisTaskHost {
                     }
                     return;
                 }
-                if (!this.isDbOpen())
+                if (!this.isDbOpen() || !this.liveTarget(root))
                     return;
                 transaction(this.db, () => {
                     this.db.prepare("UPDATE cordis_task_roots SET lease_expires=? WHERE session_id=?").run(clock.now + ttl, sessionId);
@@ -1864,7 +1949,8 @@ export class CordisTaskHost {
                     const bound = this.getBindingBySession(intent.sessionId);
                     need(intent.owner === owner && taskHash(intent.command) === taskHash(command) && intent.grantEpoch === liveGrant
                         && now < intent.expiresAt && intent.actions.length && intent.actions.every(a => this.actions.includes(a))
-                        && this.isWorkspaceKnown(intent.workspace) && !this.isSessionArchived(intent.sessionId)
+                        && this.isSessionInWorkspace(intent.workspace, intent.sessionId) && !this.isSessionArchived(intent.sessionId)
+                        && intent.targetIdentity && this.targetIdentity(intent.workspace) === intent.targetIdentity
                         && !this.getTombstone(intent.sessionId) && !root?.withdrawn && !root?.expired && !root?.failed
                         && (bound ? bound.owner === owner && bound.task_id === command.taskId && bound.workspace === intent.workspace
                             : this.isSessionInWorkspace(intent.workspace, intent.sessionId)));
@@ -1875,7 +1961,8 @@ export class CordisTaskHost {
             const root = this.getRoot(op.session_id);
             const bound = this.getBindingBySession(op.session_id);
             need(op.owner === owner && op.task_id === command.taskId && op.payload_digest === command.payloadDigest
-                && this.isWorkspaceKnown(op.workspace)
+                && root && root.target_identity && this.targetIdentity(op.workspace) === root.target_identity
+                && this.isSessionInWorkspace(op.workspace, op.session_id)
                 && !this.isSessionArchived(op.session_id)
                 && Number.isSafeInteger(op.expires_at) && now < op.expires_at
                 && liveGrant === op.grant_epoch
@@ -1911,21 +1998,19 @@ export class CordisTaskHost {
             need(typeof target.sessionId === "string" && VALID_TOKEN.test(target.sessionId)
                 && Array.isArray(body?.messages) && body.messages.length > 0);
             const sessionId = target.sessionId;
-            need(!this.isSessionArchived(sessionId));
+            need(!this.isSessionArchived(sessionId) && this.isSessionInWorkspace(target.workspaceId, sessionId));
             need(!this.getTombstone(sessionId));
             const root = this.getRoot(sessionId);
             if (root) {
                 need(!root.withdrawn && !root.expired && !root.failed
                     && (statusOnly || root.interrupted === null)
-                    && root.owner === owner && root.workspace === target.workspaceId && root.grant_epoch === target.grantEpoch);
+                    && root.owner === owner && root.workspace === target.workspaceId && root.grant_epoch === target.grantEpoch
+                    && root.target_identity && this.targetIdentity(target.workspaceId) === root.target_identity);
             }
             const bound = this.getBindingBySession(sessionId);
             if (bound) {
-                need(bound.owner === owner && bound.task_id === command.taskId && bound.workspace === target.workspaceId);
-            }
-            else {
-                // Resuming an existing native DSH session: must be an unarchived member of the exact workspace.
-                need(this.isSessionInWorkspace(target.workspaceId, sessionId));
+                need(bound.owner === owner && bound.task_id === command.taskId && bound.workspace === target.workspaceId
+                    && bound.target_identity && this.targetIdentity(target.workspaceId) === bound.target_identity);
             }
         }
         else {
@@ -1933,21 +2018,22 @@ export class CordisTaskHost {
         }
     }
     environmentCurrent(account, workspace, env) {
-        const ws = this.options.workspaceRegistry?.()?.get(workspace);
-        if (!ws || ws.id !== workspace || !env.current(ws.path) || !Number.isSafeInteger(env.environmentRevision)
+        const local = localWorkspaceEnvironment(this.options.workspaceRegistry?.(), workspace);
+        if (!local || !env.current(local.path) || !Number.isSafeInteger(env.environmentRevision)
             || env.environmentRevision <= 0 || !VALID_TOKEN.test(env.projectId) || !VALID_TOKEN.test(env.versionFamily)
             || env.versionFamily === "default" || !env.identity)
             return false;
+        const identity = taskHash([this.options.hostId, local.identity, env.identity]);
         // Never accept a rollback or a replacement instance reusing the same revision, even after restart.
         this.db.prepare(`INSERT INTO cordis_task_environments VALUES(?,?,?,?) ON CONFLICT(account,workspace)
       DO UPDATE SET revision=excluded.revision,identity=excluded.identity WHERE revision<excluded.revision`)
-            .run(account, workspace, env.environmentRevision, env.identity);
+            .run(account, workspace, env.environmentRevision, identity);
         return !!this.db.prepare(`SELECT 1 FROM cordis_task_environments WHERE account=? AND workspace=? AND revision=? AND identity=?`)
-            .get(account, workspace, env.environmentRevision, env.identity);
+            .get(account, workspace, env.environmentRevision, identity);
     }
     running(sessionId) {
         const agent = this.options.agents?.()?.get(sessionId);
-        // rc.4 also reports running=false for passive history with no live queue.
+        // Passive history can report running=false with an unknown queue.
         if (!agent)
             return undefined;
         if (agent.status === "running")
@@ -1982,6 +2068,8 @@ export class CordisTaskHost {
     }
     async verifyEnvironment(command, target, actions) {
         const { workspaceId, sessionId } = target;
+        const identity = this.targetIdentity(workspaceId);
+        need(identity);
         const expected = target;
         const env = (await this.options.taskEnvironments?.(command.accountId, workspaceId))?.get(workspaceId);
         need(env && this.isDbOpen() && this.environmentCurrent(command.accountId, workspaceId, env)
@@ -1989,22 +2077,23 @@ export class CordisTaskHost {
             && env.environmentRevision === expected.environmentRevision && env.policyRevision === expected.policyRevision
             && actions.every(action => env.actions.includes(action)));
         const ready = !sessionId || await env.sessionReady(sessionId);
-        const check = (checkWorkspace = true) => {
-            need(this.isDbOpen() && this.environmentCurrent(command.accountId, workspaceId, env));
+        const check = (checkWorkspace = true, requireIdle = true) => {
+            need(this.isDbOpen() && this.environmentCurrent(command.accountId, workspaceId, env) && this.targetIdentity(workspaceId) === identity);
             if (sessionId) {
                 need(this.isSessionInWorkspace(workspaceId, sessionId) && !this.isSessionArchived(sessionId));
                 const running = this.running(sessionId);
                 // A missing agent may reach the ledger only to obtain an ownerRun refusal.
-                if (checkWorkspace || running !== undefined)
-                    need(ready && running === false);
+                if (checkWorkspace || running !== undefined) {
+                    need(this.targetIdentity(workspaceId, sessionId) === identity && ready && (!requireIdle || running === false));
+                }
             }
-            if (checkWorkspace)
+            if (checkWorkspace && requireIdle)
                 need(this.workspaceRunning(workspaceId) === false);
         };
         // Let the claim ledger record a competing session as a proven pre-prompt refusal.
         // An acquired claim still requires the full workspace check before starting an operation.
         check(command.kind !== "message" || !this.options.resourceClaims);
-        return check;
+        return { check, identity };
     }
     adapter(recheck, statusOnly) {
         const self = this;
@@ -2031,6 +2120,8 @@ export class CordisTaskHost {
                     return current?.request_id === requestId && current.created_on_host === 0 && current.session_id === row.session_id
                         && !self.getRoot(row.session_id) && !self.options.sessions?.()?.get(row.session_id)
                         && !self.options.agents?.()?.get(row.session_id)
+                        && !!row.target_identity && self.targetIdentity(row.workspace) === row.target_identity
+                        && !self.options.workspaceRegistry?.()?.resolveBySession(row.session_id)
                         && self.options.workspaceRegistry?.()?.get(row.workspace)?.sessionIds.includes(row.session_id) === false;
                 }
                 await handle.close();
@@ -2043,16 +2134,16 @@ export class CordisTaskHost {
                     need(self.isDbOpen());
                     recheck();
                     need(!self.getTombstone(sessionId) && !self.isSessionArchived(sessionId));
-                    const current = await self.verifyEnvironment(command, body.target, body.actions);
+                    const { check: current, identity } = await self.verifyEnvironment(command, body.target, body.actions);
                     self.authorize(command, payload, recheck, body.scope);
                     const owner = self.ownerKey(body.scope, command.taskId);
                     const actorDigest = taskHash(body.scope);
                     transaction(self.db, () => {
                         self.db.prepare(`INSERT INTO cordis_task_bindings(
-                session_id,command_id,request_id,owner,actor,account_id,node_id,task_id,workspace,expires_at,grant_epoch,actions,payload_digest,created_on_host
-              ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0) ON CONFLICT DO NOTHING`).run(sessionId, command.commandId, requestId, owner, actorDigest, command.accountId, command.nodeId, command.taskId, body.target.workspaceId, body.expiresAt, body.target.grantEpoch, JSON.stringify(body.actions), command.payloadDigest);
+                session_id,command_id,request_id,owner,actor,account_id,node_id,task_id,workspace,expires_at,grant_epoch,actions,payload_digest,created_on_host,target_identity
+              ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,?) ON CONFLICT DO NOTHING`).run(sessionId, command.commandId, requestId, owner, actorDigest, command.accountId, command.nodeId, command.taskId, body.target.workspaceId, body.expiresAt, body.target.grantEpoch, JSON.stringify(body.actions), command.payloadDigest, identity);
                         const row = self.getBindingByCommand(command.commandId);
-                        need(row?.session_id === sessionId && row.request_id === requestId);
+                        need(row?.session_id === sessionId && row.request_id === requestId && row.target_identity === identity);
                     });
                     recheck();
                     current();
@@ -2064,14 +2155,15 @@ export class CordisTaskHost {
                     }
                     else
                         need(conflict !== "conflict");
+                    current();
                     const created = await self.options.sessionController.create({ workspaceId: body.target.workspaceId, sessionId });
-                    need(created?.sessionId === sessionId);
-                    // P0-3: Force header materialization onto disk before marking `created_on_host = 1` and returning `bound`
-                    // so real DSH 0.2.2-rc.4 lazy JsonlSessionPersistence survives a pre-submit crash.
+                    need(created?.sessionId === sessionId && self.targetIdentity(body.target.workspaceId, sessionId) === identity);
+                    // Materialize the lazy header before returning a bound receipt.
                     await self.flushDurability(sessionId);
                     need(self.isDbOpen());
-                    recheck();
-                    need(!self.getTombstone(sessionId));
+                    self.authorize(command, payload, recheck, body.scope);
+                    current(true, false);
+                    need(!self.getTombstone(sessionId) && self.targetIdentity(body.target.workspaceId, sessionId) === identity);
                     transaction(self.db, () => {
                         self.db.prepare("UPDATE cordis_task_bindings SET created_on_host=1 WHERE command_id=?").run(command.commandId);
                     });
@@ -2096,8 +2188,9 @@ export class CordisTaskHost {
                     const openOps = self.db.prepare("SELECT * FROM cordis_task_ops WHERE session_id=? AND command_id<>? AND closed=0 ORDER BY rowid DESC").all(sessionId, command.commandId);
                     if (openOps.length > 0) {
                         const latestPrior = openOps[0];
-                        const snap = await self.readSessionEvents(sessionId);
-                        need(self.isDbOpen());
+                        need(existingRoot && self.liveTarget(existingRoot));
+                        const snap = await self.readTargetEvents(existingRoot);
+                        need(self.isDbOpen() && self.liveTarget(existingRoot));
                         const priorTrace = snap
                             ? self.observeOriginal(latestPrior, snap.events, snap.inheritedEventCount)
                             : null;
@@ -2107,7 +2200,7 @@ export class CordisTaskHost {
                         });
                         self.claimSettled(sessionId, latestPrior.command_id);
                     }
-                    const current = await self.verifyEnvironment(command, body.target, body.actions);
+                    const { check: current, identity } = await self.verifyEnvironment(command, body.target, body.actions);
                     // DSH can acknowledge a prior request without delivering this prompt.
                     const before = await self.readSessionEvents(sessionId);
                     need(before && self.isDbOpen() && traceTaskInput(before.events, requestId, textDigest, before.inheritedEventCount).status === "missing"
@@ -2119,11 +2212,12 @@ export class CordisTaskHost {
                     need(ttl !== null);
                     // P5: take the exclusive host claim before any op row, lease or prompt (synchronous, no await).
                     const claimed = self.options.resourceClaims ? {
-                        command, requestId, sessionId, owner, workspace: body.target.workspaceId, intentId: randomUUID(),
+                        command, requestId, sessionId, owner, workspace: body.target.workspaceId, intentId: randomUUID(), targetIdentity: identity,
                         grantEpoch: body.target.grantEpoch, expiresAt: body.expiresAt, actions: body.actions,
                     } : undefined;
                     if (claimed) {
                         // A completed earlier turn of this session may still hold the same resources.
+                        current(false);
                         self.releaseClaims(sessionId);
                         const receipt = self.acquireClaim(claimed);
                         if (receipt)
@@ -2154,22 +2248,22 @@ export class CordisTaskHost {
                             const remaining = self.leaseTtlMs(body.expiresAt);
                             need(remaining !== null);
                             const leaseExpires = Math.min(now + ttl, self.requireTrustedNow() + remaining);
-                            if (claimed) {
-                                check();
-                                current();
+                            check();
+                            current();
+                            if (claimed)
                                 self.decideClaim(claimed, "started");
-                            }
                             need(!self.getTombstone(sessionId));
                             const root = self.getRoot(sessionId);
                             if (root) {
                                 need(!root.withdrawn && !root.expired && !root.failed && root.interrupted === null
-                                    && root.owner === owner && root.workspace === body.target.workspaceId && root.grant_epoch === body.target.grantEpoch);
+                                    && root.owner === owner && root.workspace === body.target.workspaceId && root.grant_epoch === body.target.grantEpoch
+                                    && root.target_identity === identity);
                                 self.db.prepare("UPDATE cordis_task_roots SET instance=?, lease_expires=? WHERE session_id=?")
                                     .run(self.instance, leaseExpires, sessionId);
                             }
                             else {
-                                self.db.prepare(`INSERT INTO cordis_task_roots(session_id,account_id,node_id,owner,actor,workspace,grant_epoch,instance,lease_expires)
-                   VALUES(?,?,?,?,?,?,?,?,?)`).run(sessionId, command.accountId, command.nodeId, owner, taskHash(body.scope), body.target.workspaceId, body.target.grantEpoch, self.instance, leaseExpires);
+                                self.db.prepare(`INSERT INTO cordis_task_roots(session_id,account_id,node_id,owner,actor,workspace,grant_epoch,instance,lease_expires,target_identity)
+                   VALUES(?,?,?,?,?,?,?,?,?,?)`).run(sessionId, command.accountId, command.nodeId, owner, taskHash(body.scope), body.target.workspaceId, body.target.grantEpoch, self.instance, leaseExpires, identity);
                             }
                             self.db.prepare(`INSERT INTO cordis_task_ops(
                   command_id,request_id,session_id,owner,account_id,node_id,task_id,workspace,grant_epoch,expires_at,payload_digest,text_digest,actions
@@ -2227,6 +2321,7 @@ export class CordisTaskHost {
                             denied();
                         }
                         check();
+                        current(true, false);
                         return { accepted: true, sessionId };
                     }
                     catch (error) {
@@ -2258,7 +2353,7 @@ export class CordisTaskHost {
                     const verifiedOnHost = hasPersistence
                         ? await self.hasPersistedSession(row.session_id)
                         : (row.created_on_host === 1 && existsLiveOrWorkspace) || existsLiveOrWorkspace;
-                    return verifiedOnHost ? { requestId, phase: "bound", sessionId: row.session_id } : undefined;
+                    return verifiedOnHost && await self.currentTarget(row) ? { requestId, phase: "bound", sessionId: row.session_id } : undefined;
                 }
                 const op = self.getOpByCommand(command.commandId);
                 if (!op)
@@ -2268,7 +2363,8 @@ export class CordisTaskHost {
                 if (!root || self.getTombstone(op.session_id) || root.withdrawn || root.expired || root.failed) {
                     return undefined;
                 }
-                const snapshot = await self.readSessionEvents(op.session_id);
+                const snapshot = await self.readTargetEvents(root);
+                need(snapshot !== undefined);
                 recheck();
                 if (!snapshot)
                     return undefined;
@@ -2296,6 +2392,14 @@ export class CordisTaskHost {
             },
         };
     }
+    // HostCommands short-circuits a cached bind. Revalidate that receipt as strictly as a freshly observed one.
+    async checkBinding(receipt, recheck) {
+        if (receipt?.phase !== "bound")
+            return;
+        const row = receipt.sessionId && this.getBindingBySession(receipt.sessionId);
+        need(row && row.request_id === receipt.requestId && await this.currentTarget(row));
+        recheck();
+    }
     /** Negotiated binding adapter. The public transport does not advertise or route this capability. */
     async runNegotiatedBind(command, payload, statusOnly, recheck, actor, channel) {
         need(command.kind === "bind");
@@ -2306,7 +2410,9 @@ export class CordisTaskHost {
                 return false;
             return this.getBindingByCommand(cmd.commandId)?.actor === taskHash(actor);
         };
-        return new HostCommands(this.journal, adapter, channel).run(command, payload, statusOnly, actor);
+        const receipt = await new HostCommands(this.journal, adapter, channel).run(command, payload, statusOnly, actor);
+        await this.checkBinding(receipt, () => adapter.authorize(command, payload, actor));
+        return receipt;
     }
     /** `BridgeTaskCommands.run` entry point for `/mobile/bot-v2`. */
     async run(command, payload, statusOnly, recheck, actor) {
@@ -2321,7 +2427,10 @@ export class CordisTaskHost {
             if (!this.journal.status(command))
                 need(this.resourceConflict(workspaceId) !== "conflict");
         }
-        return new HostCommands(this.journal, adapter).run(command, payload, statusOnly, actor);
+        const receipt = await new HostCommands(this.journal, adapter).run(command, payload, statusOnly, actor);
+        if (command.kind === "bind")
+            await this.checkBinding(receipt, () => adapter.authorize(command, payload, actor));
+        return receipt;
     }
     /**
      * Real `task/discover` inventory projection over `ctx.workspaceRegistry` + `ctx.agents` + `cordis_task_bindings`.
@@ -2360,13 +2469,13 @@ export class CordisTaskHost {
         for (const row of this.db.prepare("SELECT * FROM cordis_task_roots").all()) {
             rootsBySession.set(row.session_id, { ...row });
         }
-        // P1-3: Extract titles from real DSH 0.2.2-rc.4 `SessionSummary.projections.values.title` as well as flat `item.title`.
+        // Session summaries can carry a title projection.
         const titles = new Map();
         if (this.options.sessionController.list) {
             try {
                 const listed = await this.options.sessionController.list({}, AbortSignal.timeout(3_000));
                 for (const item of listed.items ?? []) {
-                    const sid = typeof item.sessionId === "string" ? item.sessionId : typeof item.id === "string" ? item.id : undefined;
+                    const sid = typeof item.sessionId === "string" ? item.sessionId : undefined;
                     const rawTitle = extractSummaryTitle(item);
                     if (sid && typeof rawTitle === "string")
                         titles.set(sid, rawTitle);
@@ -2411,13 +2520,13 @@ export class CordisTaskHost {
                 all.push({ ...base, title: wsTitle, archived: false, ...(running === undefined ? {} : { running }), enforceableActions: running === false ? enforceableActions : [] });
             }
             for (const sid of ws.sessionIds) {
-                if (!VALID_TOKEN.test(sid))
+                if (!VALID_TOKEN.test(sid) || !this.isSessionInWorkspace(ws.id, sid))
                     continue;
                 const bound = bindingsBySession.get(sid);
-                if (bound && bound.actor !== actorDigest)
+                if (bound && (bound.actor !== actorDigest || bound.workspace !== ws.id))
                     continue;
                 const root = rootsBySession.get(sid);
-                if (root && root.actor !== actorDigest)
+                if (root && (root.actor !== actorDigest || root.workspace !== ws.id))
                     continue;
                 all.push({
                     ...base,
@@ -2449,6 +2558,14 @@ export class CordisTaskHost {
         const held = new Set(this.options.resourceClaims ? this.db.prepare("SELECT session_id FROM cordis_task_claims WHERE state IN ('held','acquiring')").all().map(row => String(row.session_id)) : []);
         for (const item of slice) {
             const workspace = String(item.workspaceId);
+            if (typeof item.sessionId === "string") {
+                const sid = item.sessionId;
+                need(this.isSessionInWorkspace(workspace, sid) && this.isSessionArchived(sid) === item.archived);
+                for (const target of [this.getBindingBySession(sid), this.getRoot(sid)]) {
+                    if (target)
+                        need(target.workspace === workspace && target.actor === actorDigest);
+                }
+            }
             const env = environments?.get(workspace);
             if (env && item.environmentRevision) {
                 need(this.environmentCurrent(scope.accountId, workspace, env));
@@ -2468,9 +2585,16 @@ export class CordisTaskHost {
                     if (typeof item.sessionId !== "string" || !rootsBySession.has(item.sessionId))
                         item.enforceableActions = [];
                 }
-                if (typeof item.sessionId === "string" && (!this.isSessionInWorkspace(workspace, item.sessionId)
-                    || this.isSessionArchived(item.sessionId)))
-                    item.enforceableActions = [];
+                if (typeof item.sessionId === "string") {
+                    const sid = item.sessionId;
+                    const target = rootsBySession.get(sid) ?? bindingsBySession.get(sid);
+                    const identity = this.targetIdentity(workspace, sid);
+                    if (!identity || (target && target.target_identity !== identity)) {
+                        if (item.running === false)
+                            delete item.running;
+                        item.enforceableActions = [];
+                    }
+                }
             }
         }
         // A4: an alias, nested directory or shared resource of a held claim in another workspace is never idle.
@@ -2523,7 +2647,7 @@ export class CordisTaskHost {
                 || binding.node_id !== nodeId
                 || binding.task_id !== taskId
                 || binding.grant_epoch !== liveGrant
-                || !this.isWorkspaceKnown(binding.workspace)
+                || !this.liveTarget(binding)
                 || !this.isSessionInWorkspace(binding.workspace, sessionId)) {
                 return false;
             }
@@ -2533,7 +2657,8 @@ export class CordisTaskHost {
                     || root.account_id !== accountId
                     || root.node_id !== nodeId
                     || root.grant_epoch !== liveGrant
-                    || root.workspace !== binding.workspace) {
+                    || root.workspace !== binding.workspace
+                    || root.target_identity !== binding.target_identity) {
                     return false;
                 }
             }
@@ -2555,7 +2680,7 @@ export class CordisTaskHost {
             || root.account_id !== accountId
             || root.node_id !== nodeId
             || root.grant_epoch !== liveGrant
-            || !this.isWorkspaceKnown(root.workspace)
+            || !this.liveTarget(root)
             || !this.isSessionInWorkspace(root.workspace, sessionId)) {
             return false;
         }
@@ -2583,7 +2708,7 @@ export class CordisTaskHost {
      *   window ended). Callers report a non-destructive `dsh/target-changed`.
      * - `unavailable`: a temporary authority fence (not recovered, authority not ready, untrusted time, fenced grant).
      */
-    taskSessionReadState(actor, taskId, sessionId) {
+    taskSessionReadState(actor, taskId, sessionId, localIdentity) {
         if (!this.isDbOpen() || !this.recovered || !this.isAuthorityReady())
             return "unavailable";
         const clock = this.trustedTime();
@@ -2626,6 +2751,13 @@ export class CordisTaskHost {
         if (latestOp && latestOp.workspace !== workspace)
             return "denied";
         if (this.isSessionArchived(sessionId) || !this.isWorkspaceKnown(workspace) || !this.isSessionInWorkspace(workspace, sessionId))
+            return "gone";
+        const live = this.options.sessions?.()?.get(sessionId) ?? this.options.agents?.()?.get(sessionId)?.session;
+        const captured = localIdentity && taskHash([this.options.hostId, localIdentity]);
+        const identity = live ? this.targetIdentity(workspace, sessionId) : captured;
+        if (!identity || (localIdentity !== undefined && identity !== captured)
+            || this.targetIdentity(workspace) !== identity || (binding && binding.target_identity !== identity)
+            || (root && root.target_identity !== identity))
             return "gone";
         const activity = Math.max(binding && Number.isSafeInteger(binding.expires_at) ? binding.expires_at : 0, typeof latestOp?.expires_at === "number" && Number.isSafeInteger(latestOp.expires_at) ? latestOp.expires_at : 0);
         if (activity <= 0 || clock.now >= activity + TASK_READ_WINDOW_MS)

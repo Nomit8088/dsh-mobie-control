@@ -6,6 +6,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
+import { resolve } from 'node:path';
 
 import { FileService } from "../src/files.ts";
 import { SessionService } from "../src/sessions.ts";
@@ -47,8 +48,10 @@ function fakeFs(files) {
 
 /** The host reads up to the inclusive cut, excluding beforeSeq, and returns a chronological page. */
 function fakeSessions(events, pageRequests) {
+  const indexed = new Map(events.map(event => [event.seq, event]));
+  events = Array.from({ length: (events.at(-1)?.seq ?? -1) + 1 }, (_, seq) => indexed.get(seq) ?? { type: 'step/end', seq, time: 1, data: {} });
   return new SessionService({
-    page: async (args) => {
+    events: async (args) => {
       pageRequests?.push(args);
       const cursor = args.throughSeq ?? events.at(-1)?.seq ?? -1;
       assert.ok(cursor <= (events.at(-1)?.seq ?? -1), "the host rejects a cut beyond the observed end");
@@ -66,7 +69,7 @@ function fakeSessions(events, pageRequests) {
         }
       }
       const records = eligible.slice(start).map((event) => ({ type: "event", event }));
-      return { records, hasMore: start > 0 };
+      return { records, cursor, hasMore: start > 0 };
     },
     list: async () => ({ items: [{ sessionId: "s_1", cwd: WORKSPACE }] }),
   });
@@ -86,6 +89,7 @@ const TEXT_BYTES = new TextEncoder().encode("# hello\ndeliverable body\n");
 
 function makeService(files, events, options = {}) {
   return new FileService({
+    workspaceRoot: async () => WORKSPACE,
     fs: fakeFs(files),
     sessions: fakeSessions(events, options.pageRequests),
     limits: {
@@ -154,9 +158,14 @@ test("stat reports out-of-workspace declarations instead of hiding them", async 
   const value = await service.stat(SCOPE, { sessionId: "s_1", target: { seq: 4, index: 0 } });
   assert.equal(value.inWorkspace, false);
   assert.equal(value.kind, "text");
-  // The threat-model contract: the phone gets the flag and the full path so it
-  // can confirm before any byte leaves the machine.
   assert.equal(value.path, OUTSIDE + "\\id_rsa");
+  const args = { sessionId: 's_1', target: { seq: 4, index: 0 } };
+  const shared = { ...SCOPE, requireWorkspace: true };
+  assert.equal((await service.stat(shared, args)).inWorkspace, false);
+  await assert.rejects(service.read(shared, 'c', args), { code: 'permission/denied' });
+  await assert.rejects(service.locate(shared, args), { code: 'permission/denied' });
+  const first = await service.read(SCOPE, 'c', args);
+  assert.deepEqual(Buffer.from(first.data, 'base64'), Buffer.from(secret.subarray(0, 8)));
 });
 
 test("coordinates are the only address: wrong seq/index is not-found", async () => {
@@ -265,7 +274,7 @@ test("file/list starts at the observed end and deduplicates paths across exclusi
   const value = await service.list(SCOPE, { sessionId: "s_1", maxItems: 2 });
   assert.deepEqual(pageRequests.slice(0, 2), [
     { address: { kind: "session", sessionId: "s_1" }, maxMessages: 200 },
-    { address: { kind: "session", sessionId: "s_1" }, beforeSeq: 3, maxMessages: 200 },
+    { address: { kind: "session", sessionId: "s_1" }, throughSeq: 203, beforeSeq: 3, maxMessages: 200 },
   ]);
   assert.deepEqual(value.items.map(({ name, seq, index }) => ({ name, seq, index })), [
     { name: "a.md", seq: 203, index: 1 },
@@ -316,11 +325,37 @@ test("file/list keeps absent files visible with absent:true", async () => {
   assert.equal(value.items[0].absent, true);
 });
 
+test('file reads reject replacement links, unknown freshness and size changes before publication', async () => {
+  const fs = fakeFs(new Map([[WORKSPACE + '\\a.md', { version: '1', bytes: TEXT_BYTES }]]));
+  const sessions = fakeSessions([presentedEvent(5, [{ path: 'a.md' }])]);
+  const args = { sessionId: 's_1', target: { seq: 5, index: 0 } };
+  const file = new FileService({ fs, sessions, workspaceRoot: async () => WORKSPACE });
+  // The in-memory filesystem uses Windows keys, the host returns native process paths.
+  fs.processPath = () => resolve(WORKSPACE, 'a.md');
+  fs.lstat = async () => ({ type: 'symlink' });
+  await assert.rejects(file.read(SCOPE, 'conn', args), { code: 'file/not-regular-file' });
+  fs.lstat = async () => ({ type: 'file' });
+  fs.stat = async () => ({ type: 'file', size: TEXT_BYTES.length });
+  await assert.rejects(file.read(SCOPE, 'conn', args), { code: 'file/unavailable' });
+  let size = TEXT_BYTES.length;
+  fs.stat = async () => ({ type: 'file', version: '1', size: size++ });
+  await assert.rejects(file.stat(SCOPE, args), { code: 'file/conflict' });
+  fs.stat = async () => ({ type: 'file', version: '1', size: TEXT_BYTES.length });
+  let replacement = false;
+  fs.lstat = async () => ({ type: replacement ? 'symlink' : 'file' });
+  fs.readByteRange = async (_target, {offset, length}) => {
+    replacement = true;
+    return TEXT_BYTES.subarray(offset, offset + length);
+  };
+  await assert.rejects(file.read(SCOPE, 'conn', args), { code: 'file/not-regular-file' });
+});
+
 test("read is serialized by the per-connection window cap", async () => {
   const files = new Map([["D:\\ws\\a.md", { version: "v1", bytes: TEXT_BYTES }]]);
   let inFlight = 0;
   let peak = 0;
   const service = new FileService({
+    workspaceRoot: async () => WORKSPACE,
     fs: {
       ...fakeFs(files),
       readByteRange: async (target, range, signal) => {
@@ -347,6 +382,7 @@ test("abort cancels only the matching in-flight coordinates", async () => {
   let release;
   const gate = new Promise((resolve) => (release = resolve));
   const service = new FileService({
+    workspaceRoot: async () => WORKSPACE,
     fs: {
       ...fakeFs(files),
       readByteRange: (target, range, signal) =>
@@ -388,13 +424,13 @@ test("file/list stops and reports partial history if the cursor cannot advance",
     const pageRequests = [];
     const service = new FileService({
       fs: fakeFs(new Map()),
-      sessions: new SessionService({
+      sessions: {
         page: async (request) => {
           pageRequests.push(request);
           return { records: pages, hasMore: true };
         },
         list: async () => ({ items: [{ sessionId: "s_1", cwd: WORKSPACE }] }),
-      }),
+      },
     });
     const value = await service.list(SCOPE, { sessionId: "s_1" });
     assert.equal(pageRequests.length, expectedCalls);
@@ -412,6 +448,7 @@ test("releaseConnection rejects queued reads instead of parking them forever", a
   ]);
   const base = fakeFs(files);
   const service = new FileService({
+    workspaceRoot: async () => WORKSPACE,
     fs: {
       ...base,
       readByteRange: async (target, range) => {

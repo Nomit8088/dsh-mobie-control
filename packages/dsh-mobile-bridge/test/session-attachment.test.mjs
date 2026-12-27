@@ -11,15 +11,15 @@ function image(bytes = 100000, extra = {}) {
   const data = Buffer.alloc(bytes, 12);
   return { attachment: { attachmentId: `sha256:${createHash("sha256").update(data).digest("hex")}`, mediaType: "image/png", bytes, width: 100, height: 100, ...extra }, data: data.toString("base64") };
 }
-function history(attachment, seq = 1) {
+function history(attachment, seq = 0) {
   const content = [{ type: "image", attachment }];
-  return { records: [{ type: "event", event: { type: "user/message", seq, data: { role: "user", content } } }], hasMore: false };
+  return { cursor: seq, records: [{ type: "event", event: { type: "user/message", seq, data: { role: "user", content } } }], hasMore: seq > 0 };
 }
 function fixture(options = {}) {
   let loaded = options.image ?? image(); let calls = 0; let now = 0; let allowed = true;
   const controller = {
-    page: async ({ address }) => address.sessionId === "s1" ? history(loaded.attachment) : { records: [], hasMore: false },
-    attachment: async (args) => { calls++; assert.equal(args.sessionId, "s1"); assert.deepEqual(args.attachment, loaded.attachment); return loaded; },
+    events: async ({ address }) => address.sessionId === "s1" ? history(loaded.attachment) : { cursor: -1, records: [], hasMore: false },
+    attachment: async (args) => { calls++; assert.deepEqual(args, { sessionId: "s1", attachment: loaded.attachment }); return loaded; },
   };
   const service = new SessionAttachmentService(controller, options.budget ?? 1024 * 1024, () => now);
   const ctx = { connectionId: "c1", generation: 1, scope: { deviceId: "d1", bindingId: "b1" }, requestId: "r1", authorize() { if (!allowed) throw new BridgeError("auth/binding-revoked"); } };
@@ -44,35 +44,65 @@ test("durable image windows reconstruct exact data with bounded frames and scope
   await assert.rejects(h.service.read(h.ctx, { ...h.args, offset: offset + 1 }), rejected("protocol/args-invalid"));
 });
 
-test("rc.4 reads only an image reference found in the addressed session's user history", async () => {
+test("RC1 pins the first events cut and reads only references from that session's user messages", async () => {
   const h = fixture();
   const loaded = image();
   const cursors = [];
-  h.controller.page = async ({ address, beforeSeq }) => {
+  h.controller.events = async ({ address, beforeSeq, throughSeq, ...args }, signal) => {
     assert.equal(address.kind, "session");
-    cursors.push(beforeSeq);
-    if (beforeSeq === 10 && address.sessionId === "s1") return history(loaded.attachment);
-    const page = history(loaded.attachment, 10);
-    page.records[0].event.type = "tool/result";
-    page.hasMore = beforeSeq === undefined;
+    assert.deepEqual(args, { maxMessages: 200 });
+    assert.equal(signal.aborted, false);
+    cursors.push([beforeSeq, throughSeq]);
+    const page = history(loaded.attachment, beforeSeq === undefined ? 1 : 0);
+    page.cursor = 1;
+    if (beforeSeq === undefined || address.sessionId !== "s1") page.records[0].event.type = "tool/result";
     return page;
   };
   await assert.rejects(h.service.read(h.ctx, { ...h.args, sessionId: "foreign" }), rejected("session/attachment-invalid"));
   assert.equal(h.calls, 0);
   await h.service.read(h.ctx, h.args);
-  assert.deepEqual(cursors, [undefined, 10, undefined, 10]);
+  assert.deepEqual(cursors, [[undefined, undefined], [1, 1], [undefined, undefined], [1, 1]]);
   assert.equal(h.calls, 1);
 });
 
 test("missing history, stalled paging and loss of authority never issue a host image read", async () => {
   const h = fixture();
-  h.controller.page = undefined;
+  h.controller.page = h.controller.events;
+  h.controller.events = undefined;
   assert.equal(h.service.available, false);
-  h.controller.page = async () => ({ ...history(image(3).attachment), hasMore: true });
+  await assert.rejects(h.service.read(h.ctx, h.args), rejected("session/attachment-unavailable"));
+  h.controller.events = async () => ({ ...history(image(3).attachment), hasMore: true });
   await assert.rejects(h.service.read(h.ctx, h.args), rejected("session/attachment-read-failed"));
-  h.controller.page = async () => { h.revoke(); return history(image().attachment); };
+  h.controller.events = async () => { h.revoke(); return history(image().attachment); };
   await assert.rejects(h.service.read(h.ctx, h.args), rejected("auth/binding-revoked"));
   assert.equal(h.calls, 0);
+});
+
+test("matching image data on a malformed page or a changed cut cannot prove membership", async () => {
+  for (const invalid of [{ cursor: 2 }, { cursor: 1, hasMore: true }, { cursor: 1, records: history(image().attachment, 1).records }]) {
+    const h = fixture();
+    h.controller.events = async ({ beforeSeq }) => beforeSeq === undefined
+      ? history(image(3).attachment, 1) : { ...history(image().attachment), ...invalid };
+    await assert.rejects(h.service.read(h.ctx, h.args), rejected("session/attachment-read-failed"));
+    assert.equal(h.calls, 0);
+  }
+});
+
+test("retiring the session aborts in-flight event reads and lost host support cannot release image bytes", async () => {
+  const h = fixture();
+  const gate = deferred(), started = deferred();
+  h.controller.events = async (_request, signal) => { started.resolve(signal); return gate.promise; };
+  const reading = h.service.read(h.ctx, h.args);
+  const signal = await started.promise;
+  h.service.retireSession(h.ctx.connectionId, h.args.sessionId);
+  gate.resolve(history(image().attachment));
+  await assert.rejects(reading, rejected("session/attachment-unavailable"));
+  assert.equal(signal.aborted, true);
+  assert.equal(h.calls, 0);
+  const second = fixture();
+  second.controller.attachment = async () => { delete second.controller.events; return image(); };
+  await assert.rejects(second.service.read(second.ctx, second.args), rejected("session/attachment-unavailable"));
+  assert.equal(second.service.cache.size, 0);
 });
 
 test("input validation rejects upload ids, paths, unsafe offsets and oversized windows before host access", async () => {
@@ -155,7 +185,7 @@ test("missing host method and host errors degrade safely without leaking host di
 });
 
 function rpcFixture() {
-  const loaded = image(32); const ctx = { sessionController: { page: async () => history(loaded.attachment), attachment: async () => loaded }, get: () => undefined };
+  const loaded = image(32); const ctx = { sessionController: { events: async () => history(loaded.attachment), attachment: async () => loaded }, get: () => undefined };
   const bridge = new Bridge(ctx, { dataDir: ".tmp/unused-history-image" });
   bridge.store = { current: { version: 3 } };
   let admitted = { admit: true };

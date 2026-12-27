@@ -83,9 +83,11 @@ prepare 的 `checks: not-run` 表示仅做版本/Git 预检，不是测试通过
 
 ## Bridge 原生市场发行
 
-[Bridge 2.0.0 正式发行](https://github.com/Nomit8088/dsh-mobie-control/releases/tag/bridge/v2.0.0)提供签名清单和制品。`bridge/v2.0.0` 标记[源码](https://github.com/Nomit8088/dsh-mobie-control/commit/2c78a6e5688190217de9b2a95eac9cb20745d6d5)。本次发布的 [cetus-market 索引](https://github.com/Nomit8088/dsh-mobie-control/blob/4bcbd610ff26934c7e9b5ff499ae9ec3a69a12ab/index.json)指向 `cetus-bridge` 分支中[独立编译的分发目录](https://github.com/Nomit8088/dsh-mobie-control/tree/41e55011397c893d80ae6266f53c046edca7fa0d/bridge)。本次清单有效期至 `2027-01-25T06:08:17.082Z`。
+**当前适配尚未发行。** 现行工具仅接受 DSH `0.4.0-rc.1`。源码仍标为 Bridge `2.0.0`，该产品版本和 tag 已被旧发行占用。正式分发前须另选更高且未占用的 Bridge 版本，重新构建、验证、固定发行提交并签发新清单。旧制品不得重签、覆盖或通过版本豁免安装。上线前先按[网关运维](gateway/operations.md#升级中心和离线登记)核清旧候选和在途操作。
 
-市场地址和本机操作见[安装与迁移指南](bridge/development.md#原生市场安装与升级)。开发链接迁移前须核实旧版源码提交。保留的 `0.2.0` 分发提交 `6475dca4` 仅对应源码 `06d19458`，本次未签发或上架该版。其他开发提交即使版本号相同，也需先核对差异，避免切换时丢失功能。
+**历史查证。** [Bridge 2.0.0 正式发行](https://github.com/Nomit8088/dsh-mobie-control/releases/tag/bridge/v2.0.0)面向 DSH `0.3.0-rc.4`。`bridge/v2.0.0` 标记[源码](https://github.com/Nomit8088/dsh-mobie-control/commit/2c78a6e5688190217de9b2a95eac9cb20745d6d5)。当时的 [cetus-market 索引](https://github.com/Nomit8088/dsh-mobie-control/blob/4bcbd610ff26934c7e9b5ff499ae9ec3a69a12ab/index.json)指向 `cetus-bridge` 分支中[独立编译的分发目录](https://github.com/Nomit8088/dsh-mobie-control/tree/41e55011397c893d80ae6266f53c046edca7fa0d/bridge)。该清单有效期至 `2027-01-25T06:08:17.082Z`，即使尚未过期也不适用于 RC1。保留的 `0.2.0` 分发提交 `6475dca4` 仅对应源码 `06d19458`，当时未签发或上架该版。
+
+市场地址和本机操作见[安装与迁移指南](bridge/development.md#原生市场安装与升级)。已有开发链接时，先核实旧源码提交、链接实际指向和恢复材料。直接覆盖或移除后未检查残留链接就安装，可能破坏原工作区的依赖。先用一次性副本演练迁移，保留原目录及依赖。
 
 发布者从核过版本、构建、类型与测试的干净源码开始，按冻结锁文件安装依赖。准备独立的发行工作目录 `$repo`，其父级不能混入工作区配置。在同一 GitHub 仓库的独立发行分支保留固定的 `bridge/`，提交中只放发行文件，勿混入源码根、安装钩子、软链或密钥。源码 tag 规则不变，另记源码与发行提交的对应关系。下列命令从源码根运行，均不会提交或上传。
 
@@ -94,7 +96,9 @@ node tools/release/bridge-stage.mjs --out-dir "$repo/bridge"
 if ($LASTEXITCODE) { throw 'Bridge build failed' }
 ```
 
-[构建工具](../tools/release/bridge-stage.mjs)要求输出目录尚不存在。它用项目的 TypeScript 配置重新编译协议和 Bridge，包内 `#protocol` 指向 `lib/protocol`，保留 DSH 的补丁、浏览器入口、导出与兼容条件，去掉安装脚本并固定直接生产依赖。输出失败请重新创建干净目录。发布者审阅发行树并另行获准提交后，把完整 40 位小写提交号赋给 `$commit`。用全新目录 `$out` 和[离线密钥](#bridge-与-bot-runtime-离线清单)，`$expires` 指定将来的 Unix 毫秒值。
+[构建工具](../tools/release/bridge-stage.mjs)要求输出目录尚不存在。编译前检查 `engines.dsh`，再用项目的 TypeScript 配置重新编译协议和 Bridge。包内 `#protocol` 指向 `lib/protocol`，保留 DSH 的补丁、浏览器入口、导出与兼容条件，去掉安装脚本并固定直接生产依赖。输出失败请重新创建干净目录。
+
+发布者审阅发行树并另行获准提交后，把发行提交的完整 40 位小写提交号赋给 `$commit`。用全新目录 `$out` 和[离线密钥](#bridge-与-bot-runtime-离线清单)，`$expires` 指定将来的 Unix 毫秒值。
 
 ```powershell
 $issued = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
@@ -107,7 +111,9 @@ node tools/release/bridge-market.mjs verify --repo $repo --commit $commit --inpu
 if ($LASTEXITCODE) { throw 'Verify failed' }
 ```
 
-[市场工具](../tools/release/bridge-market.mjs)只读指定提交的 Git 对象。`prepare` 生成 `package/` 前缀的压缩包、单版本格式 1 的 `index.json` 和清单正文。v1 清单签名覆盖压缩包摘要和引用，引用的文件名为 `bridge-<发行提交>-<索引原始字节的 SHA-256>.tgz`。`verify` 用公钥检查有效期和签名，从提交重建索引，逐字节比较索引和解压后的完整归档。只认退出成功且 `verified: true` 的组合。严禁只凭文件名或索引信任新版本。
+[市场工具](../tools/release/bridge-market.mjs)只读指定提交的 Git 对象。它核对包声明与编译后的 `lib/host-version.js`，`engines.dsh` 和 `supportedDsh` 均须为 `0.4.0-rc.1`。若只改包声明或混入旧编译产物，停止发行并从核实过的源码重建。
+
+`prepare` 生成 `package/` 前缀的压缩包、单版本格式 1 的 `index.json` 和清单正文。v1 清单签名覆盖压缩包摘要和引用，引用的文件名为 `bridge-<发行提交>-<索引原始字节的 SHA-256>.tgz`。`verify` 用公钥检查有效期和签名，从提交重建索引，逐字节比较索引和解压后的完整归档。只认退出成功且 `verified: true` 的组合。严禁只凭文件名或索引信任新版本。
 
 发布时先保证插件提交可拉取并保留旧提交，再按签名引用提供压缩包、独立分发签名清单并在 Gateway 登记。最后才把**原样**的索引放入 `cetus-market` 分支根，避免换行转换。索引与发行提交分开，索引引用固定提交，下一版本沿用同仓同路径。撤回时同步处理 Gateway 目录和市场索引，核查本地缓存与已安装实例。任何一个渠道的撤回都不会自动卸载插件。
 
@@ -146,7 +152,7 @@ if ($LASTEXITCODE) { throw 'Verify failed' }
 
 - 版本为 `X.Y.Z`。时间为正整数 Unix 毫秒，要求 `issuedAt <= now < expiresAt`。`sha256` 为 64 位小写十六进制。
 - Bot 版本以镜像内 [Bot Runtime 包元数据](../packages/bot-runtime/package.json)为准，`target` 匹配宿主机配置的 `releaseTarget`。从可信推送记录取得 GHCR 的 OCI digest，核对拉取后 `RepoDigests` 中的完整引用，`sha256` 填其摘要部分。镜像本地 ID、节点 JS 构建摘要都不能用作该值。精确匹配仓库，禁止 tag、通配符和路径前缀匹配。`sizeBytes` 可选，若提供须为正整数。`capabilities` 列出必要能力，无要求时显式传 `[]`。`minDatabaseVersion` 为最低数据库兼容版本正整数。离线工具不访问 Registry，也不验证运行中的镜像。
-- Bridge 改用 `product: "bridge"`、`target: "npm"` 和 `compatibility: {"protocol":"mobile/v3","dsh":"0.3.0-rc.4"}`，可附 `capabilities`。引用只接受 `@dsh-mobile/bridge@<version>` 或 `https://github.com/Nomit8088/dsh-mobie-control/releases/download/bridge%2Fv<version>/<文件名>.tgz`（也接受 `.tar.gz`）。填入实际压缩包的 `sha256` 与必填的 `sizeBytes`。签发和离线验签都检查同一份包的字节数、摘要及包内 `package/package.json` 的 `name`、`version`、`engines.dsh`。使用普通 npm tar 条目，压缩大小最多 64 MiB，解压最多 256 MiB，拒绝链接和扩展头。Gateway 按当前目标 DSH 精确校验 `dsh`。
+- Bridge 改用 `product: "bridge"`、`target: "npm"` 和 `compatibility: {"protocol":"mobile/v3","dsh":"0.4.0-rc.1"}`，可附 `capabilities`。引用只接受 `@dsh-mobile/bridge@<version>` 或 `https://github.com/Nomit8088/dsh-mobie-control/releases/download/bridge%2Fv<version>/<文件名>.tgz`（也接受 `.tar.gz`）。填入实际压缩包的 `sha256` 与必填的 `sizeBytes`。签发和离线验签都检查同一份包的字节数、摘要及包内 `package/package.json` 的 `name`、`version`、`engines.dsh`。使用普通 npm tar 条目，压缩大小最多 64 MiB，解压最多 256 MiB，拒绝链接和扩展头。包与清单即使声称同一旧版本，也无法通过[独立的目标版本校验](../packages/mobile-protocol/src/release-manifest.ts)。Gateway 使用同一精确目标验签。
 
 从仓库根目录运行[离线工具](../tools/release/release-manifest.mjs)。以下变量分别指向已核对的公钥、私钥和本地制品。Bot 的 `--bot-repository` 应来自独立可信配置。Bridge 将两条命令中的 `--bot-repository ghcr.io/nomit8088/cetus-bot` 均替换为 `--bridge-package $tarball`。
 

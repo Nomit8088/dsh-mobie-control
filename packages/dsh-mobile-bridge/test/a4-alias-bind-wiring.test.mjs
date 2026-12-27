@@ -29,8 +29,8 @@ const command = (actor, hostId, taskId, kind, payload, revision = 1) => ({
 function world(t) {
   const tree = makeTree(t, { withGit: false });
   const alias = join(tree.root, "repo-alias"), rootLink = join(tree.root, "root-link"), nested = join(tree.wt1, "nested");
-  symlinkSync(tree.wt1, alias);
-  symlinkSync(tree.root, rootLink);
+  symlinkSync(tree.wt1, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  symlinkSync(tree.root, rootLink, process.platform === 'win32' ? 'junction' : 'dir');
   mkdirSync(nested);
   const svc = [{ kind: "service", id: "shared-svc" }];
   const map = { version: 1, workspaces: {
@@ -61,13 +61,14 @@ function openHost(t, { tree, dsh, fence, map, state }, { conflicts = true } = {}
   };
   const adapter = assembleSyntheticTaskResourceClaims({
     assembly: "synthetic-test", ledgerPath: tree.ledgerPath, machineId: MACHINE, map: () => map, fence: fence.fence,
-    workspaceRegistry: () => dsh.workspaceRegistry,
-    observers: [createInProcessDshObserver({ workspaceRegistry: () => dsh.workspaceRegistry, agents: () => dsh.agentRegistry, runOf }),
+    host: dsh.host, agents: () => dsh.agentRegistry, workspaceRegistry: () => dsh.workspaceRegistry,
+    observers: [createInProcessDshObserver({ host: dsh.host, workspaceRegistry: () => dsh.workspaceRegistry, agents: () => dsh.agentRegistry, runOf }),
       { worktree: () => "clean" }],
   });
   const resourceClaims = conflicts ? adapter.resourceClaims
     : { ledger: adapter.ledger, resourcesFor: adapter.resourceClaims.resourcesFor };
   host = new CordisTaskHost({
+    host: dsh.host, sessionQuery: () => dsh.sessionQuery,
     // A test hook may run inside the host's awaited environment read, like a concurrent writer would.
     taskEnvironments: async (account, workspace) => {
       for (const hook of state.hooks.splice(0)) hook(workspace);

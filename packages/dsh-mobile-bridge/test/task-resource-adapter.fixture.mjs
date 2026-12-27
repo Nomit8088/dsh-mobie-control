@@ -5,9 +5,11 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { afterTaskHandles, taskContext, taskQuery, taskRegistry, taskSession, taskWorkspace } from './fixtures/task-environment.mjs';
 
 export const GIT = (() => {
   try {
+    if (process.platform === 'win32') return execFileSync('where.exe', ['git.exe'], {encoding:'utf8'}).trim().split(/\r?\n/u)[0];
     const path = execFileSync("/bin/sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
     return path.startsWith("/") ? path : undefined;
   } catch { return undefined; }
@@ -16,13 +18,14 @@ export const LSOF = "/usr/sbin/lsof";
 
 export function git(cwd, ...args) {
   return execFileSync(GIT, ["-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid", "-c", "init.defaultBranch=main", ...args],
-    { cwd, encoding: "utf8", env: { PATH: "/usr/bin:/bin", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", HOME: cwd } });
+    { cwd, encoding: "utf8", env: { PATH: process.platform === 'win32' ? process.env.PATH : '/usr/bin:/bin', SystemRoot: process.env.SystemRoot,
+      GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null', GIT_CONFIG_NOSYSTEM: "1", HOME: cwd } });
 }
 
 /** Temp root with a Git repository, a second worktree of it, a shared SQLite file and the host-wide ledger path. */
 export function makeTree(t, { withGit = true } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "m1c-res-")));
-  t.after(() => {
+  afterTaskHandles(t, () => {
     assert.equal(dirname(root), realpathSync(tmpdir()));
     rmSync(root, { recursive: true, force: true });
   });
@@ -62,7 +65,8 @@ export function makeFence() {
 
 /** Fake DSH of one process: sessions in real workspace paths, queued prompts, turns that perform one business action. */
 export function createDsh(workspaces) {
-  const wsMap = new Map(Object.entries(workspaces).map(([id, path]) => [id, { id, title: id, path, createdAt: "", updatedAt: "", sessionIds: [] }]));
+  const wsMap = new Map(Object.entries(workspaces).map(([id, path]) => [id, taskWorkspace(id, [], realpathSync.native(path))]));
+  const workspaceRegistry = taskRegistry(wsMap);
   const agents = new Map(), sessions = new Map(), disk = new Map();
   const counts = { created: 0, prompts: 0, actions: 0 };
   let nextTurn = 1, clock = 1;
@@ -72,7 +76,8 @@ export function createDsh(workspaces) {
     const entry = entryOf(id);
     const inbox = { nextTurn: [], nextStep: [] };
     let status = "idle";
-    const session = { id, get seq() { return entry.events.length; }, inheritedEventCount: 0, snapshotEvents: (o = 0) => structuredClone(entry.events.slice(o)) };
+    entry.session ??= taskSession(id, workspaceRegistry.resolveBySession(id)?.resources[0].path);
+    const session = { ...entry.session, id, get seq() { return entry.events.length; }, inheritedEventCount: 0, snapshotEvents: (o = 0) => structuredClone(entry.events.slice(o)) };
     const agent = {
       id, session, get status() { return status; },
       inbox: {
@@ -142,7 +147,7 @@ export function createDsh(workspaces) {
       if (!entry?.materialized) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
       if (access === "write" && agents.has(id)) throw Object.assign(new Error("already owned"), { name: "SessionAlreadyOwnedError" });
       return {
-        id, access, inheritedEventCount: 0,
+        id, access, header: entry.session.header, inheritedEventCount: 0,
         async read(o = 0) { return { events: structuredClone(entry.events.slice(o)) }; },
         async append(events) { for (const ev of events) entry.events.push(structuredClone(ev)); },
         async flush() {}, async close() {},
@@ -154,7 +159,7 @@ export function createDsh(workspaces) {
     agents, counts, sessionController, sessionPersistence, makeAgent,
     sessionStore: { get: id => sessions.get(id), async flush(session) { entryOf(session.id).materialized = true; return true; } },
     agentRegistry: { get: id => agents.get(id) },
-    workspaceRegistry: { list: () => [...wsMap.values()], get: id => wsMap.get(id), archivedSessionIds: [] },
+    host: taskContext(sessions), sessionQuery: taskQuery(disk), workspaceRegistry,
     addSession(workspaceId, id) { wsMap.get(workspaceId).sessionIds.push(id); return makeAgent(id); },
     simulateCrash() {
       agents.clear();
@@ -174,8 +179,8 @@ if (process.send && process.argv[2] === "m1c-child") {
   const map = { version: 1, workspaces: { ws: { revision: 1, directory: dir, shared: [{ kind: "databaseFile", path: testDb }] } } };
   const adapter = assembleSyntheticTaskResourceClaims({
     assembly: "synthetic-test", ledgerPath, machineId: "mac-synthetic", map: () => map, fence: fence.fence,
-    workspaceRegistry: () => dsh.workspaceRegistry,
-    observers: [createInProcessDshObserver({ workspaceRegistry: () => dsh.workspaceRegistry, agents: () => dsh.agentRegistry, runOf: () => ({ sessionId: "s_child", settled: false }) }),
+    host: dsh.host, agents: () => dsh.agentRegistry, workspaceRegistry: () => dsh.workspaceRegistry,
+    observers: [createInProcessDshObserver({ host: dsh.host, workspaceRegistry: () => dsh.workspaceRegistry, agents: () => dsh.agentRegistry, runOf: () => ({ sessionId: "s_child", settled: false }) }),
       createGitWorktreeObserver({ git: GIT })],
   });
   const resources = adapter.resourceClaims.resourcesFor({}, { hostId: "h", workspaceId: "ws", sessionId: "s_child" });

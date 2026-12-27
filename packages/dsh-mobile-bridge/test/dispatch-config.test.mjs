@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import {
   BOT_DSH_CONFIG,
@@ -227,9 +230,12 @@ function createBridgeHarness(dir, { route = 'ordinary', failPrompt = false, inte
   };
 
   let cursorSeq = 1;
+  const environment = { workspaceId: 'ws_1', hostId: 'local', path: dir, environmentId: 'env_1', identity: 'environment-1' };
+  const catalog = { catalog: async () => structuredClone(catalogObj) };
+  const observations = [];
   const deps = {
     ctx: {
-      get: name => name === 'llm' ? {
+      get: name => name === 'modelController' ? catalog : name === 'llm' ? {
         isModelInCatalog: (p, m) => catalogObj.groups.some(g => g.id === p && g.models.some(x => x.id === m)),
         resolveCallConfig: async cfg => {
           const g = catalogObj.groups.find(x => x.id === cfg.provider);
@@ -269,7 +275,6 @@ function createBridgeHarness(dir, { route = 'ordinary', failPrompt = false, inte
       },
     },
     controller: {
-      modelCatalog: async () => structuredClone(catalogObj),
       projections: async ({ sessionId }) => {
         const s = sessionsMap.get(sessionId);
         if (!s) return null;
@@ -279,7 +284,19 @@ function createBridgeHarness(dir, { route = 'ordinary', failPrompt = false, inte
       selectModel: () => { selectModelCalls.push(true); throw new Error('MUST NOT CALL controller.selectModel'); },
     },
     workspaces: {
-      pathFor: id => id === 'ws_1' ? '/repo' : undefined,
+      pathFor: id => id === 'ws_1' ? dir : undefined,
+      localWorkspaceEnvironment: id => id === 'ws_1' ? { ...environment } : undefined,
+      localSessionEnvironment: (id, source) => {
+        const row = sessionsMap.get(id);
+        if (!row || row.unsafe || source !== row.agent.session) return undefined;
+        return { ...environment, workspaceId: row.wsId };
+      },
+      async captureSessionEnvironment(id) {
+        observations.push(id);
+        if (sessionsMap.get(id)?.unsafe) throw Error('unsafe environment');
+        return { ...environment };
+      },
+      environmentCurrent: (id, captured) => captured.identity === environment.identity && !sessionsMap.get(id)?.unsafe,
       workspaceIdFor: id => sessionsMap.get(id)?.wsId,
       archivedSessionIds: () => [],
     },
@@ -288,6 +305,7 @@ function createBridgeHarness(dir, { route = 'ordinary', failPrompt = false, inte
       return s && !s.agent.cold ? s.agent : undefined;
     },
     pending: () => false,
+    flush: async () => true,
     approval: () => true,
     readPersonalCursor: async () => `cur_${cursorSeq}`,
     authorize: () => {},
@@ -296,11 +314,233 @@ function createBridgeHarness(dir, { route = 'ordinary', failPrompt = false, inte
 
   return {
     service: new DispatchConfigService(dir, () => now),
-    scope, deps, sessionsMap, globalDefault, globalDefaultBefore,
+    scope, deps, sessionsMap, globalDefault, globalDefaultBefore, environment, catalog, catalogObj, observations,
     resolveAgentCalls, selectModelCalls, promptCalls, hostId, pair, now,
     getCursor: () => `cur_${cursorSeq}`,
   };
 }
+
+function dispatchFixture(t, route = 'ordinary') {
+  const dir = mkdtempSync(join(tmpdir(), 'cetus-bcfg-rc1-'));
+  const h = createBridgeHarness(dir, { route });
+  t.after(() => { h.service.close(); rmSync(dir, { recursive: true, force: true }); });
+  const sessionId = 'sess_a';
+  const target = { hostId: h.hostId, workspaceId: 'ws_1', route, mode: 'continue', sessionId };
+  const text = 'Check deployment';
+  const preview = async (where = target) => h.service.catalog(h.scope, { schemaVersion: 1, target: where }, h.deps);
+  const prepare = async (where = target) => {
+    const { configRevision, catalogRevision } = await preview(where);
+    const bound = { target: where, configRevision, catalogRevision,
+      dispatchId: 'dp_rc1', attemptId: 'att_rc1', sendRequestId: `bot_${'a'.repeat(32)}`,
+      choice: { provider: 'prov_b', model: 'm_b', effortMode: 'explicit', reasoningEffort: 'high' },
+      instructionDigest: sha256Hex(text), bindingDigest: 'a'.repeat(64), executeBy: h.now + 10_000,
+      originRevision: 1, sourceRevision: 1 };
+    return { schemaVersion: 1, bound, sessionId: where.sessionId, text, ...(route === 'personal' ? { cursor: h.getCursor() } : {}) };
+  };
+  const restart = () => { h.service.close(); h.service = new DispatchConfigService(dir, () => h.now); };
+  return { h, dir, prepare, preview, target, restart, row: h.sessionsMap.get(sessionId),
+    send: args => h.service.send(h.scope, args, h.deps),
+    inspect: ({ bound: { dispatchId, attemptId, sendRequestId } }, id = sessionId) => h.service.inspect(h.scope,
+      { schemaVersion: 1, dispatchId, attemptId, sendRequestId, sessionId: id }, h.deps) };
+}
+
+test('RC1 model catalog uses the independent service only, including absence and failure', async t => {
+  const { h, preview } = dispatchFixture(t);
+  let obsoleteCalls = 0;
+  h.deps.controller.modelCatalog = () => { obsoleteCalls++; return h.catalogObj; };
+  const available = await preview();
+  assert.equal(available.models.length, 4);
+  assert.equal(available.selected.model, 'm_default');
+  for (const method of [undefined, async () => { throw Error('private provider message'); }]) {
+    h.catalog.catalog = method;
+    const result = await preview();
+    assert.deepEqual(result.models, []);
+    assert.equal(result.partial, true);
+    assert.equal(result.selected, undefined);
+    assert.ok(!JSON.stringify(result).includes('private provider message'));
+  }
+  assert.equal(obsoleteCalls, 0);
+});
+
+test('RC1 installed modelController and synthetic catalog give the same dispatch choices',
+  { skip: !process.env.DSH_PHASE_A_RUNTIME_ROOT }, async t => {
+    const require = createRequire(join(process.env.DSH_PHASE_A_RUNTIME_ROOT, 'package.json'));
+    assert.equal(require('./package.json').version, '0.4.0-rc.1');
+    const load = name => import(pathToFileURL(require.resolve('@deepseek-ai/' + name)).href);
+    const { ModelController } = await load('dsh-api-settings-controller');
+    const { SessionController } = await load('dsh-api-session-controller');
+    assert.equal(SessionController.prototype.modelCatalog, undefined);
+    const { h, preview } = dispatchFixture(t);
+    const expected = await preview();
+    const ctx = {
+      get: () => undefined,
+      agentDefaultModel: h.deps.ctx.get('agentDefaultModel'),
+      llm: {
+        listProviders: () => [...h.catalogObj.groups, ...h.catalogObj.failures],
+        listModels(id) {
+          const group = h.catalogObj.groups.find(group => group.id === id);
+          if (!group) throw Error('private failure');
+          return group.models;
+        },
+        resolveModelInfo(id, model) { return this.listModels(id).find(m => m.id === model); },
+      },
+    };
+    h.catalog.catalog = () => ModelController.prototype.catalog.call({ ctx });
+    assert.deepEqual(await preview(), expected);
+    assert.deepEqual(h.resolveAgentCalls, []);
+  });
+
+test('RC1 changed environment invalidates confirmed model choice before activation or selection', async t => {
+  const { h, prepare, send, row } = dispatchFixture(t);
+  const args = await prepare();
+  h.environment.identity = 'another environment at the same path';
+  await assert.rejects(send(args), { code: 'dsh/target-changed' });
+  assert.deepEqual(h.resolveAgentCalls, []);
+  assert.equal(row.agent.model.current().model, 'm_default');
+  assert.deepEqual(h.promptCalls, []);
+});
+
+test('RC1 cold target uses passive evidence before reads or agent activation', async t => {
+  const { h, preview, target } = dispatchFixture(t);
+  h.sessionsMap.get('sess_cold').unsafe = true;
+  await assert.rejects(preview({ ...target, sessionId: 'sess_cold' }), { code: 'dsh/target-changed' });
+  assert.deepEqual(h.observations, ['sess_cold']);
+  assert.deepEqual(h.resolveAgentCalls, []);
+});
+
+test('RC1 cold selection remains usable only at its exact cut after activation', async t => {
+  const { h, prepare, target, send } = dispatchFixture(t);
+  const args = await prepare({ ...target, sessionId: 'sess_cold' });
+  assert.deepEqual(h.resolveAgentCalls, []);
+  assert.equal((await send(args)).accepted, true);
+  assert.deepEqual(h.resolveAgentCalls, ['sess_cold']);
+  assert.equal(h.promptCalls.length, 1);
+});
+
+test('RC1 expired execution permit during model validation grants no model write or prompt', async t => {
+  const { h, prepare, row, send } = dispatchFixture(t);
+  const args = await prepare();
+  const get = h.deps.ctx.get;
+  h.deps.ctx.get = name => {
+    const service = get(name);
+    if (name === 'llm') {
+      const resolve = service.resolveCallConfig;
+      service.resolveCallConfig = async cfg => { h.deps.now = () => args.bound.executeBy; return resolve(cfg); };
+    }
+    return service;
+  };
+  await assert.rejects(send(args), { code: 'permission/denied' });
+  assert.equal(row.agent.model.current().model, 'm_default');
+  assert.equal(h.promptCalls.length, 0);
+});
+
+test('RC1 dispatch rechecks enrollment and permission after personal cursor verification', async t => {
+  const { h, prepare, send, row } = dispatchFixture(t, 'personal');
+  const args = await prepare();
+  h.deps.readPersonalCursor = async () => { row.unsafe = true; return args.cursor; };
+  await assert.rejects(send(args), { code: 'dsh/target-changed' });
+  assert.equal(row.agent.model.current().model, 'm_default');
+  assert.deepEqual(h.promptCalls, []);
+});
+
+test('RC1 late native pending state never changes the selected model', async t => {
+  const { h, prepare, send, row } = dispatchFixture(t, 'personal');
+  const args = await prepare();
+  h.deps.readPersonalCursor = async () => { h.deps.pending = () => true; return args.cursor; };
+  await assert.rejects(send(args), { code: 'session/agent-busy' });
+  assert.equal(row.agent.model.current().model, 'm_default');
+  assert.deepEqual(h.promptCalls, []);
+});
+
+test('RC1 dispatch revocation during personal authorization prevents selection and prompt', async t => {
+  const { h, prepare, send, row } = dispatchFixture(t, 'personal');
+  const args = await prepare();
+  h.deps.readPersonalCursor = async () => { h.deps.authorize = () => { throw Error('revoked'); }; return args.cursor; };
+  await assert.rejects(send(args), /revoked/);
+  assert.equal(row.agent.model.current().model, 'm_default');
+  assert.deepEqual(h.promptCalls, []);
+});
+
+test('RC1 change during prompt admission leaves an unknown receipt and blocks retry', async t => {
+  const { h, prepare, send, row } = dispatchFixture(t);
+  const args = await prepare();
+  const prompt = h.deps.sessions.prompt;
+  h.deps.sessions.prompt = async request => { await prompt(request); row.unsafe = true; };
+  await assert.rejects(send(args), { code: 'operation/unknown' });
+  row.unsafe = false;
+  await assert.rejects(send(args), { code: 'operation/unknown' });
+  assert.equal(h.promptCalls.length, 1);
+});
+
+test('RC1 stale receipt, cross-session read and recovery never rebind or replay an accepted prompt', async t => {
+  const { h, prepare, send, inspect, restart } = dispatchFixture(t);
+  const args = await prepare();
+  await send(args);
+  await assert.rejects(inspect(args, 'sess_b'), { code: 'dsh/target-changed' });
+  restart();
+  h.environment.identity = 'replaced';
+  await assert.rejects(send(args), { code: 'dsh/target-changed' });
+  await assert.rejects(inspect(args), { code: 'dsh/target-changed' });
+  assert.equal(h.promptCalls.length, 1);
+});
+
+test('RC1 upgrade keeps pre-environment intent rows fenced without inventing their original roots', async t => {
+  const { h, dir, prepare, send, inspect } = dispatchFixture(t, 'personal');
+  const args = await prepare();
+  await send(args);
+  const owner = configOwnerKey(h.scope, h.scope.configLease);
+  const { sessionId, bound: { dispatchId, attemptId, sendRequestId } } = args;
+  const lookup = () => h.service.lookupPersonalIntent(owner, sessionId, sendRequestId, h.environment.identity);
+  const watch = () => h.service.verifyWatchTarget(owner, dispatchId, attemptId, sendRequestId, sessionId, h.deps);
+  assert.ok(lookup());
+  assert.equal(watch(), true);
+  h.service.close();
+  const db = new DatabaseSync(join(dir, 'dispatch-config.sqlite'));
+  try { db.exec('ALTER TABLE dispatch_config_intents DROP COLUMN environment_identity'); } finally { db.close(); }
+  h.service = new DispatchConfigService(dir, () => h.now);
+  assert.equal(lookup(), undefined);
+  assert.equal(watch(), false);
+  await assert.rejects(send(args), { code: 'dsh/target-changed' });
+  await assert.rejects(inspect(args), { code: 'dsh/target-changed' });
+  assert.equal(h.promptCalls.length, 1);
+});
+
+test('RC1 terminal evidence must be durable and remain in the same environment across flush', async t => {
+  const { h, prepare, send, inspect, row } = dispatchFixture(t);
+  const args = await prepare();
+  await send(args);
+  const message = row.agent.inbox.nextTurn.shift();
+  row.agent.session.append('turn/start', { turn: 1 });
+  row.agent.session.append('agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [] });
+  row.agent.session.append('user/message', message);
+  row.agent.session.append('step/start', { turn: 1, step: 1 });
+  row.agent.session.append('request/header', { header: { config: row.agent.model.current() } });
+  row.agent.session.append('assistant/message', { turn: 1, step: 1 });
+  row.agent.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+  assert.equal((await inspect(args)).verification, 'matched');
+  h.deps.flush = async () => false;
+  const uncertain = await inspect(args);
+  assert.equal(uncertain.verification, 'unknown');
+  assert.equal(uncertain.executionEnded, undefined);
+  h.deps.flush = async () => { row.unsafe = true; return true; };
+  await assert.rejects(inspect(args), { code: 'dsh/target-changed' });
+  assert.equal(h.promptCalls.length, 1);
+});
+
+test('RC1 creation binds the approved workspace environment and replay checks the created session', async t => {
+  const { h, prepare, target, restart } = dispatchFixture(t);
+  const { bound } = await prepare({ hostId: target.hostId, workspaceId: target.workspaceId, route: target.route, mode: 'create' });
+  const open = () => h.service.open(h.scope, { schemaVersion: 1, bound }, h.deps);
+  h.environment.identity = 'replaced';
+  await assert.rejects(open(), { code: 'dsh/target-changed' });
+  h.environment.identity = 'environment-1';
+  const opened = await open();
+  assert.equal(opened.sessionId, 'sess_new_1');
+  restart();
+  h.sessionsMap.get(opened.sessionId).unsafe = true;
+  await assert.rejects(open(), { code: 'dsh/target-changed' });
+  assert.equal(h.sessionsMap.size, 5);
+});
 
 test('C05: read-only catalog isolates cold sessions, partial failures, duplicate provider names, effort modes, and A-B-A drift', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'cetus-bcfg-c05-'));

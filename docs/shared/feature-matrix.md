@@ -1,5 +1,20 @@
 # 功能现状与环境依赖
 
+## Bridge 宿主适配 CET-076
+
+本轮基于 `da7c0146` 及工作树改动。[Bridge 源码](../../packages/dsh-mobile-bridge/src/host-version.ts)仅适配 DSH `0.4.0-rc.1`（RC1），**尚未发布**。源码版本仍为 `2.0.0`。该版本号和 tag 已用于 DSH `0.3.0-rc.4` 的[旧发行](../releases.md#bridge-原生市场发行)，不能将旧包安装到 RC1。切换前按[接入与迁移指南](../bridge/development.md#rc1-接入与迁移)核实历史目录、实际加载的版本和备份。
+
+| 范围 | 已验证结果与边界 |
+| --- | --- |
+| 安装与会话 | Mac 独立 RC1 Web 实例已通过插件管理器安装启用、原生 JSONL 共存、冷热历史、热卸载、重装和重启。卸载后旧身份失效，原生历史仍可读。只读目录检查 8 条合成历史一致。 |
+| 工作区与删除 | 同名同目录按 ID 创建，模糊路径拒绝。增加第二根时阻断操作，恢复后旧凭据仍失效。空会话分叉被拒绝，已完成回合分叉成功。归档、热删除失败、冷态删除和仅注销工作区均已验证。 |
+| [授权范围检索](../../packages/dsh-mobile-bridge/test/cet076-search.test.mjs) | 三个会话命中同一检索词。使用真实索引、临时 `AuthorityStore` 和四个合成主体，按各自的协调授权范围查询，依次得到 1、1、0、2 条。对能看到两条的主体，在查询期间撤销其中一条授权，在途请求被拒绝，重新查询只返回 1 条。 |
+| [Office 预览](../../packages/dsh-mobile-bridge/test/file-preview.test.mjs) | 通过宿主 `officeKit` 验证真实 DOCX 转 PDF、取消和源文件改版。服务缺失时不声明 Office 转换能力。 |
+| 保留的实现 | [冷会话标题](../../packages/dsh-mobile-bridge/test/title-summary.test.mjs)保留最近一次正式标题、首条本人文本兜底和空白判定。技能目录、图片上传和状态观察沿用现有实现，工作区文件树也未改用 `workspaceFiles`。各项差异与测量见[实装与原生能力对照](implementation-facts.md#rc1-实装与原生能力对照)。 |
+| 未开放的入口 | 该实例没有 Timeline 服务。手机工作台不提供 DSH 原生定时计划管理，独立 Bot 的定时简报不受影响。[受管任务](#受管任务现场验收)生产写入和附件输入仍关闭。 |
+
+本次 Mac 验证使用真实宿主服务，身份和授权范围由测试构造。生产账号与授权链路、真实 Tailnet、签名 APK 和 Android 真机仍待联合验收。Windows 隔离工作树执行 `node --test packages/dsh-mobile-bridge/test/title-summary.test.mjs`，16 项通过，覆盖缓存复核超时、读取期间撤权和当前页范围。Windows 全量检查仍有失败，分平台结果见[回归范围](implementation-facts.md#回归范围)。
+
 ## Gateway 网页管理台 CET-028
 
 本轮基于 `3abff1b1` 的工作区修改。Windows 以临时 SQLite、回环服务、受控 HTTP 响应和系统 Chrome 验证[三种身份与登录](../../packages/gateway/test/cet028-console.test.mjs)、[设备与逐机授权](../../packages/gateway/test/cet028-control.test.mjs)、[拓扑和资源](../../packages/gateway/test/cet028-assets.test.mjs)、[Bot 管理](../../packages/gateway/test/cet028-bots.test.mjs)、[独立审核](../../packages/gateway/test/cet075-console.test.mjs)、[技能](../../packages/gateway/test/platform-console-skills.test.mjs)、[通知](../../packages/gateway/test/cet028-webhooks.test.mjs)、[环境回执](../../packages/gateway/test/cet028-environment.test.mjs)和[运维边界](../../packages/gateway/test/cet028-ops.test.mjs)。复跑使用 `pnpm build:gateway`、`pnpm typecheck:gateway`、`pnpm test:gateway`。回归需要浏览器、OpenSSL 和 APK 验签工具，受限环境可能跳过文件符号链接用例。
@@ -9,6 +24,8 @@ Windows 上使用 Node.js 26.15.1、pnpm 11.7.0、Playwright 1.65.1 和 Chrome 1
 本机覆盖键盘、浏览器模拟触控、无障碍语义树、禁用存储和无脚本基础路径。端侧回执、通知收件端、硬件状态与异常由夹具提供。实际读屏、手机输入法、网络入网、目标电脑、真实挂载、在用技能库、真实第三方投递、节点升级及故障恢复待独立验收。未部署。[操作指南](../gateway/operations.md#管理设备与账号) · [兼容性](compatibility.md#网页管理台兼容性)
 
 ## Bridge 原生市场 P3-A
+
+本节保留 DSH `0.3.0-rc.4` 的市场发行与安装证据。当前适配状态见 [CET-076](#bridge-宿主适配-cet-076)。
 
 `06d19458` 对应 `0.2.0` 迁移基线。Windows 执行 `pnpm test:release`、Gateway 专项和正式构建。Linux / WSL2 的独立 DSH `0.3.0-rc.4` 运行[市场探针](../../tools/bridge-probe/README.md#p3-a-市场安装和升级)，覆盖 Git 子目录、市场兼容判断、临时签名与实装比对、激活异常恢复、重启以及链接迁移边界。[宿主事实](implementation-facts.md#p3-a-原生市场)记录确认与失败语义。
 
@@ -189,7 +206,7 @@ Android [Bot 私聊回复与阅读定位](../app/development.md#私聊回复与�
 
 ## 个人远程工作台
 
-[个人队列](protocol.md#个人工作台队列)、工作区调度和 DSH Web 面板处于隔离候选验证阶段。目标版本为 DSH `0.3.0-rc.4`。隔离 Web 与 Chromium 已验证加载及队列操作，授权和节点使用测试数据。真实 Android 设备、本人审批和实际网络下的多端联合验收仍待完成。
+[个人队列](protocol.md#个人工作台队列)、工作区调度和 DSH Web 面板处于隔离候选验证阶段。此前在 DSH `0.3.0-rc.4` 的隔离 Web 与 Chromium 上验证了加载及队列操作，授权和节点使用测试数据。当前 [RC1 实装](#bridge-宿主适配-cet-076)未覆盖这组联合验收。真实 Android 设备、本人审批和实际网络下的多端联合验收仍待完成。
 
 当前源码为 App 0.7.16 / Android versionCode 42、Bridge 2.0.0、Gateway 0.2.0、Bot Runtime 0.1.0。环境结论以目标部署、实际宿主和设备记录为准。[发布规范](../releases.md)
 
@@ -224,7 +241,7 @@ P4～P8 已合入，见[当前进度](../开发设计/Cetus多端智能调度与
 | Android 交互反馈 | 工作台待处理折叠和排序、聊天进度与摘要、转轮标记、面板拖动和文件预览转场已接入。已验证 Android JS 导出、原生模块调试单测与 ARM64 Debug 构建。键盘跟随、预测返回、触感、读屏与流畅度待真机验收。[界面规范](../app/ui-style.md) · [设备回归](../app/development.md#验证范围) |
 | Android 首页与会话窗口 | 曾连接电脑的有效登录可直接进入首页，连接恢复与前台探活异步/事件驱动执行。首页按工作区层级树查看在线及本机加密缓存会话、待处理事项和会话搜索，并提供跨电脑「全局收件箱」前台按需聚合待审批/待回答卡片与运行中会话一键直达。离线缓存会话支持向本机加密离线待发队列写入、编辑和删除消息，恢复实时连接后在输入区上方以确认条显式人工确认发送（严禁自动重放）。会话时间线提供富 Markdown、行内折叠工具、命令结果、实时思考、「记录转轮」与悬浮定位钮，顶栏使用带状态环的助手头像，输入区提供模型、思考强度、权限预设、拍照、相册、文件、`@` 引用、`/` 命令与技能，以及排队和介入。组件统一定型为 `ui/codex` 风格。[App 使用](../app/usage.md#实例会话与文件托管首页) |
 | [工作台会话协作](../app/usage.md#任务进度和会话活动) | 已接入加权任务进度、分层报告图与子报告、讨论及控制请求、会话详情中的 Agent Team（含错误分类与回读对账，CET-14）、新建会话草稿三态 Team 首发前预设（CET-15）、独立子代理会话和任务输出页。新接口限独占实例所有者，不改 `session/create` 线协议。隔离单测已覆盖错误细分、协商交集、应用回读顺序与失败重试不重发；真实 DSH 与 Android 联调待验收，重点核对旧端降级、权限撤销、暂停生效、团队模式读回与报错码、新建会话 Team 首发、子代理唤醒、回执丢失及窄屏图表。 |
-| Bot 任务进度事实来源 | 当前工作台 `session/timeline/get` 和独立 `session/timeline/summary` 可读 DSH Timeline 树、层级、状态、`done`、权重、讨论和报告。`bot/v1/coord-view` 只表示 Runtime 协调账本，当前没有通过 Bridge 暴露 Timeline revision、宿主 ETA、`timeline_pull`、watch 或事件游标。summary handler 已 fail-closed 要求 Timeline capability、lease/policy scope digest、workspace owner 和可信 projection verifier。缺少真实 verifier 时保持拒绝，整体保持 `review-required`。详见[时间线进度规范](timeline-progress.md)。 |
+| Bot 任务进度事实来源 | 仅在宿主提供 Timeline 且满足相应授权时，工作台 `session/timeline/get` 和独立 `session/timeline/summary` 才可读取时间线。本次 [RC1 实装](#bridge-宿主适配-cet-076)没有该服务。`bot/v1/coord-view` 只表示 Runtime 协调账本，当前没有通过 Bridge 暴露 Timeline revision、宿主 ETA、`timeline_pull`、watch 或事件游标。summary handler 已 fail-closed 要求 Timeline capability、lease/policy scope digest、workspace owner 和可信 projection verifier。缺少真实 verifier 时保持拒绝，整体保持 `review-required`。详见[时间线进度规范](timeline-progress.md)。 |
 | Android 会话面板、压缩与回合 diff | 外观支持独立开关，关闭时入口移至右上角会话详情。顶部卡片显示时间线或原计划与待办，以及会话活动。`/compact` 使用独立长操作时限，回合文件变更使用 `workspace/changes` 和原生快照；协商 `workspace/git-diff` / `workspace/tree` 后在会话详情开放工作区累计 Git Diff（复用 `TurnDiffModal` 高亮、横屏与行引用）及只读文件树与代码预览（复用 `DeliverablePreviewModal`）。具备宿主能力时支持从已验证回合结束事件分叉。[App 使用](../app/usage.md#实例会话与文件托管首页) |
 | Android 手机横屏 | 支持隐藏顶部状态栏、电脑侧栏收起、紧凑聊天和右侧详情、Bots 顶部置顶区，以及设置首页的响应式入口布局。目标设备上的正反横屏、刘海和系统导航样式、软键盘与横屏可读高度待验。[手机横屏](../app/usage.md#手机横屏) |
 | Android 设置、账号与电脑管理 | 首页侧栏提供账号、NAS 文件、本机助手、电脑管理和设置。支持 App 内改显示名称与改密并安全退役会话；电脑别名与图标偏好保存在本机；设置涵盖通知与后台、手机能力与授权、外观与显示（会话头像可选与 Bot 共用的13 款 Q 版预设或相册图片，支持自定义名称）、关于与更新。[App 使用](../app/usage.md#侧栏账号与电脑管理) |
@@ -364,7 +381,7 @@ R2 已在[隔离夹具](implementation-facts.md#环境初始化验证边界)实�
 | 范围 | 环境依赖与前提 |
 | --- | --- |
 | 公网平台与 Tailnet | Gateway 需要公网 HTTPS 反代与匹配的 CA/Host/CSRF 配置；Cloud OAuth 与 Tailscale ACL 决定手机 `tag:phone` overlay 登记及与宿主 `3780` 端口间的端到端连通性。 |
-| 宿主 provider 与持久域 | Bridge 固定 owner 生产模式依赖兼容的 DSH `0.2.x`、Cordis `4.x`、`sessionPersistence` 后端摘要与唯一原历史目录；NAS 读取依赖本机只读目录挂载。 |
+| 宿主 provider 与持久域 | 当前 Bridge 固定所有者模式要求 DSH `0.4.0-rc.1`、同一安装中的 Cordis `4.3.0` 与 JSONL `0.4.0-rc.1`。核实 `sessionPersistence` 身份和原历史目录，每个历史根只允许一个写入者。NAS 读取另需本机只读目录挂载。 |
 | 独立推送（可选） | FCM 离线推送仅在配置服务端密钥、Google Play 服务与客户端启用开关后生效；未配置时自动降级为在线连接提醒。 |
 | APK 更新构建与安装 | 原生 Android Kotlin/APK 编译依赖 JDK 17、Android SDK 与匹配原包签名的密钥库。 |
 

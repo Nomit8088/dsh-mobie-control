@@ -1,12 +1,12 @@
 /** Opt-in Cordis row replacing the stock JSONL row over its original root. */
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { deriveHostId } from "@dsh-mobile/protocol";
 import z from "@deepseek-ai/schemastery";
 import { ProviderWriterRegistry } from "./platform-writer-registry.ts";
-import { supportedDsh } from "./host-version.ts";
+import { supportedCordis, supportedDsh } from "./host-version.ts";
 
 export const name = "mobile-platform-provider";
 export const Config = z.object({ runtimeRoot: z.string().required(), root: z.string().required() });
@@ -14,7 +14,6 @@ export const Config = z.object({ runtimeRoot: z.string().required(), root: z.str
 const dshPackage = "@deepseek-ai/dsh";
 const cordisPackage = "@deepseek-ai/cordis";
 const backendPackage = "@deepseek-ai/dsh-session-persistence-jsonl";
-const supportedCordisMajor = 4;
 export const serviceName = "mobilePlatformProviderIdentity";
 const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 // Captured once per module evaluation. A different bridge copy cannot consume registrations.
@@ -29,9 +28,8 @@ interface ListedSession {
 interface Backend {
   identity: symbol;
   list(): Promise<readonly ListedSession[]>;
-  // Older supported DSH backends list sessions without `location`; `locate`
-  // computes the same absolute artifact path the newer list already reports.
-  locate?(header: ListedSession["header"]): { path?: string } | undefined;
+  capabilities(): { delete: boolean };
+  reserveDeletion(id: string): Promise<unknown>;
   name?: string;
   root?: string;
 }
@@ -44,9 +42,6 @@ interface Fiber {
 }
 interface ServiceImpl {
   value: Backend;
-  // Cordis 4.0.x records the owning fiber directly; 4.1.x records the providing
-  // context. Accept both so the supported DSH family binds on either artifact.
-  fiber?: Fiber;
   ctx?: { fiber: Fiber };
 }
 interface PluginContext {
@@ -64,24 +59,7 @@ interface PluginContext {
 }
 export type ProviderReader = { get: Lookup; reflect?: PluginContext["reflect"] };
 export function implementationOwner(impl: ServiceImpl | undefined): Fiber | undefined {
-  return impl?.ctx?.fiber ?? impl?.fiber;
-}
-/** Normalize listed sessions to the location-bearing shape catalogs verify. */
-export function withSessionLocations(
-  rows: readonly ListedSession[],
-  locate: Backend["locate"],
-): readonly ListedSession[] {
-  if (typeof locate !== "function") return rows;
-  return rows.map(row => {
-    if (row.location?.path) return row;
-    try {
-      const path = locate(row.header)?.path;
-      return path ? { ...row, location: { kind: "jsonl", path } } : row;
-    } catch {
-      // A header without a resolvable artifact path stays unmatched (fail closed).
-      return row;
-    }
-  });
+  return impl?.ctx?.fiber;
 }
 function physical(root: string) {
   if (!isAbsolute(root)) throw new Error("provider: absolute history root required");
@@ -92,14 +70,18 @@ function physical(root: string) {
   // time keep the identity stable across mounts while still catching a swap.
   return { path, key: `${st.ino}:${st.birthtimeNs}` };
 }
-function installedManifest(root: string, expected: string): { name: string; version: string } {
-  const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+function installedManifest(path: string, expected: string): { name: string; version: string } {
+  const manifest = JSON.parse(readFileSync(path, "utf8"));
   if (manifest.name !== expected || typeof manifest.version !== "string") throw new Error("provider: unsupported installed artifact");
   return manifest as { name: string; version: string };
 }
-const majorOf = (v: string) => { const m = /^(\d+)\./.exec(v); return m ? Number(m[1]) : Number.NaN; };
 function original(value: unknown): unknown {
   return value && typeof value === 'object' ? Reflect.get(value, Symbol.for('cordis.original')) ?? value : value;
+}
+function diagnostic(error: unknown): string {
+  if (error instanceof Error && /^provider: [A-Za-z0-9 -]{1,96}$/.test(error.message)) return error.message;
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return typeof code === 'string' && /^E[A-Z_]{1,32}$/.test(code) ? code : 'verification failed';
 }
 interface Mount {
   root: ReturnType<typeof physical>; generation: string; backend: Backend;
@@ -118,56 +100,53 @@ export async function apply(ctx: PluginContext, config: { runtimeRoot: string; r
   };
 
   const verifyInstalledRuntime = async () => {
-    const dsh = installedManifest(config.runtimeRoot, dshPackage);
-    if (dsh.version !== supportedDsh) throw new Error(`provider: unsupported dsh line ${dsh.version}`);
-    const cordisRoot = join(config.runtimeRoot, "node_modules", cordisPackage);
-    const cordis = installedManifest(cordisRoot, cordisPackage);
-    if (majorOf(cordis.version) !== supportedCordisMajor) throw new Error(`provider: unsupported Cordis major ${cordis.version}`);
-    const cordisEntry = join(cordisRoot, "lib/index.js");
+    const runtimeRoot = realpathSync.native(config.runtimeRoot);
+    const artifact = (...parts: string[]) => {
+      const path = realpathSync.native(join(runtimeRoot, ...parts));
+      const rel = relative(runtimeRoot, path);
+      if (isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep)) throw new Error('provider: artifact outside installation');
+      return path;
+    };
+    const anchor = (ctx.get("profileContext") as { installAnchor?: unknown } | undefined)?.installAnchor;
+    if (typeof anchor !== "string" || !isAbsolute(anchor)
+      || realpathSync.native(anchor) !== artifact("package.json")) {
+      throw new Error("provider: install anchor mismatch");
+    }
+    const dsh = installedManifest(artifact("package.json"), dshPackage);
+    if (dsh.version !== supportedDsh) throw new Error('provider: unsupported dsh version');
+    const cordis = installedManifest(artifact("node_modules", cordisPackage, "package.json"), cordisPackage);
+    if (cordis.version !== supportedCordis) throw new Error('provider: unsupported Cordis version');
+    const cordisEntry = artifact("node_modules", cordisPackage, "lib/index.js");
     const { Context } = await import(pathToFileURL(cordisEntry).href);
     if (!(ctx instanceof Context)) throw new Error("provider: Cordis runtime mismatch");
     if (typeof ctx.reflect?._getImpl !== "function") throw new Error("provider: unsupported Cordis artifact");
-    const pkg = join(config.runtimeRoot, "node_modules", backendPackage);
-    const backendManifest = installedManifest(pkg, backendPackage);
-    if (backendManifest.version !== supportedDsh) throw new Error(`provider: unsupported JSONL version ${backendManifest.version}`);
-    const entry = realpathSync.native(join(pkg, "lib/index.js"));
+    const backendManifest = installedManifest(artifact("node_modules", backendPackage, "package.json"), backendPackage);
+    if (backendManifest.version !== supportedDsh) throw new Error('provider: unsupported JSONL version');
+    const entry = artifact("node_modules", backendPackage, "lib/index.js");
     // Discovered at load, not pinned: the digest only has to stay stable across the
     // import below and is recorded in the provider identity for evidence.
     const backendSha256 = hash(readFileSync(entry));
-    return { backendManifest, entry, backendSha256 };
+    const jsonl = await import(pathToFileURL(entry).href);
+    if (typeof jsonl.apply !== 'function' || typeof jsonl.JsonlSessionPersistence !== 'function' || hash(readFileSync(entry)) !== backendSha256) {
+      throw new Error('provider: invalid or changed JSONL artifact');
+    }
+    return { backendManifest, jsonl, backendSha256 };
   };
 
-  // Mount our own copy of the installed JSONL backend over the history root and
-  // expose the platform provider identity. Returns whether the identity was
-  // issued; even when it was not (runtime verification failed), the child keeps
-  // `sessionPersistence` live so DSH workspaces and session lists do not break.
-  const mountBackend = async (): Promise<{ identity: boolean; cleanup: () => Promise<void> }> => {
-    let runtime: { backendManifest: { name: string; version: string }; entry: string; backendSha256: string } | undefined;
-    let runtimeError: unknown;
-    try {
-      runtime = await verifyInstalledRuntime();
-    } catch (error) {
-      runtimeError = error;
-    }
-
-    let entry: string;
-    if (runtime) {
-      entry = runtime.entry;
-    } else {
-      try {
-        entry = realpathSync.native(join(config.runtimeRoot, "node_modules", backendPackage, "lib/index.js"));
-      } catch {
-        throw runtimeError;
-      }
-    }
-
-    // A content-keyed URL prevents reuse of a stock module cached before our hash check.
-    const url = pathToFileURL(entry);
-    if (runtime) url.searchParams.set("cetus", runtime.backendSha256);
-    const jsonl = await import(url.href);
-    if (typeof (jsonl as { apply?: unknown }).apply !== "function") throw new Error("provider: unsupported JSONL artifact");
-    if (runtime && hash(readFileSync(entry)) !== runtime.backendSha256) {
-      runtimeError = new Error("provider: JSONL artifact changed during load");
+  type Runtime = Awaited<ReturnType<typeof verifyInstalledRuntime>>;
+  // Decide who owns storage *after* all asynchronous imports. On cold Web boot the two rows start concurrently.
+  const current = () => ctx.reflect?._getImpl?.("sessionPersistence", true) ?? ctx.reflect?._getImpl?.("sessionPersistence", false);
+  let verified: Runtime;
+  try { verified = await verifyInstalledRuntime(); }
+  catch (error) {
+    if (!current()) throw error;
+    warn(`mobile-platform-provider: keeping existing sessionPersistence without platform provider identity (${diagnostic(error)})`);
+    return () => {};
+  }
+  const mountBackend = async (runtime: Runtime): Promise<{ identity: boolean; cleanup: () => Promise<void> }> => {
+    const { jsonl } = runtime;
+    if (ctx.reflect._getImpl("sessionPersistence", false) || physical(root.path).key !== root.key) {
+      throw new Error("provider: storage changed during mount");
     }
 
     const child = ctx.plugin({ name: jsonl.name, Config: jsonl.Config, apply: jsonl.apply }, { root: root.path });
@@ -178,15 +157,10 @@ export async function apply(ctx: PluginContext, config: { runtimeRoot: string; r
       throw error;
     }
 
-    // Once child.await() succeeds, DSH's sessionPersistence is live. If provider
-    // verification failed, NEVER dispose child (which would break DSH workspace &
-    // session lists); simply withhold mobilePlatformProviderIdentity.
-    if (runtimeError || !runtime) {
-      warn(`mobile-platform-provider: keeping sessionPersistence active without platform provider identity (${runtimeError instanceof Error ? runtimeError.message : String(runtimeError)})`);
-      return { identity: false, cleanup: async () => {} };
-    }
     const impl = ctx.reflect?._getImpl?.("sessionPersistence", true);
-    if (!impl || child.uid === null || implementationOwner(impl)?.parent?.fiber?.uid !== child.uid) {
+    if (!impl || child.uid === null || implementationOwner(impl)?.parent?.fiber?.uid !== child.uid
+      || !(impl.value instanceof jsonl.JsonlSessionPersistence) || impl.value.root !== root.path
+      || !impl.value.capabilities().delete || typeof impl.value.reserveDeletion !== "function") {
       warn("mobile-platform-provider: keeping sessionPersistence active without platform provider identity (provider: JSONL registration owner mismatch)");
       return { identity: false, cleanup: async () => {} };
     }
@@ -210,21 +184,21 @@ export async function apply(ctx: PluginContext, config: { runtimeRoot: string; r
     };
   };
 
-  const existing = ctx.reflect?._getImpl?.("sessionPersistence", true) ?? ctx.reflect?._getImpl?.("sessionPersistence", false);
+  const existing = current();
   if (existing) {
     // Coexistence mode: stock session-persistence-jsonl is already mounted.
     // Verify it is the genuine installed JSONL backend over the exact physical
     // root before issuing an identity; on any mismatch fail closed WITHOUT
     // throwing or disrupting DSH's active sessionPersistence.
     try {
-      const runtime = await verifyInstalledRuntime();
+      const runtime = verified;
       const backend = existing.value;
       const strictImpl = ctx.reflect._getImpl("sessionPersistence", true);
       if (strictImpl !== existing) throw new Error("provider: existing persistence implementation not strictly visible");
-      // rc.4 uses the service key as its name. Check the installed class as well as the owning fiber.
-      const { JsonlSessionPersistence } = await import(pathToFileURL(runtime.entry).href);
+      // Verify the class identity from the launcher's installation as well as the owning fiber.
+      const { JsonlSessionPersistence } = runtime.jsonl;
       if (backend?.name !== "sessionPersistence" || !(backend instanceof JsonlSessionPersistence)
-        || typeof backend.list !== "function" || hash(readFileSync(runtime.entry)) !== runtime.backendSha256) {
+        || typeof backend.list !== "function" || !backend.capabilities().delete || typeof backend.reserveDeletion !== "function") {
         throw new Error("provider: existing persistence backend mismatch");
       }
       if (typeof backend.root !== "string") throw new Error("provider: existing persistence root unavailable");
@@ -263,13 +237,16 @@ export async function apply(ctx: PluginContext, config: { runtimeRoot: string; r
           registrations.delete(token);
           const drained = registry.stop();
           await drained;
-          const mounted = await mountBackend();
+          if (disposed || ctx.reflect._getImpl("sessionPersistence", false)) return;
+          const replacement = await verifyInstalledRuntime();
+          if (disposed || current()) return;
+          const mounted = await mountBackend(replacement);
           if (mounted.identity) takeoverCleanup = mounted.cleanup;
           warn(mounted.identity
             ? "mobile-platform-provider: stock persistence removed at runtime; took over with own JSONL backend"
             : "mobile-platform-provider: stock persistence removed at runtime; own JSONL backend is live without provider identity");
         })().catch((error: unknown) => {
-          warn(`mobile-platform-provider: takeover after stock persistence removal failed (${error instanceof Error ? error.message : String(error)})`);
+          warn(`mobile-platform-provider: takeover after stock persistence removal failed (${diagnostic(error)})`);
         });
       });
       return async () => {
@@ -282,12 +259,12 @@ export async function apply(ctx: PluginContext, config: { runtimeRoot: string; r
         await drained;
       };
     } catch (error) {
-      warn(`mobile-platform-provider: keeping existing sessionPersistence without platform provider identity (${error instanceof Error ? error.message : String(error)})`);
+      warn(`mobile-platform-provider: keeping existing sessionPersistence without platform provider identity (${diagnostic(error)})`);
       return () => {};
     }
   }
 
-  const mounted = await mountBackend();
+  const mounted = await mountBackend(verified);
   return mounted.cleanup;
 }
 
@@ -331,6 +308,6 @@ export async function bindPlatformProvider(options: {
     if (!identity()) throw new Error("provider: stale identity");
     const rows = await mount.backend.list();
     if (!identity()) throw new Error("provider: changed during list");
-    return withSessionLocations(rows, mount.backend.locate?.bind(mount.backend));
+    return rows;
   } });
 }

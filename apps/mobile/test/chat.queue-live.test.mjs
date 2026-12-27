@@ -28,6 +28,17 @@ function open(inbox = { "next-turn": [], "next-step": [] }, cursor = 3) {
   return reducer;
 }
 
+test("a late empty RC1 projection cannot roll back the first live inbox splice", () => {
+  const reducer = createChatReducer("S");
+  const projections = { asOfSeq: -1, values: { inbox: { "next-turn": [], "next-step": [] } } };
+  reducer.applySnapshot(snapshot({ cursor: -1, projections }), "S");
+  assert.equal(reducer.getHistoryBeforeSeq(), 0);
+  reducer.applyEvent(splice(0, { target: "next-turn", start: 0, inserted: [message("m1", "first")] }));
+  assert.deepEqual(ids(reducer), ["next-turn:m1"]);
+  reducer.applyProjections({ kind: "sequenced", ...projections });
+  assert.deepEqual(ids(reducer), ["next-turn:m1"]);
+});
+
 test("a queued send, its steer and its claim each update the queue live", () => {
   const reducer = open();
   const m = message("m1", "追加的消息");

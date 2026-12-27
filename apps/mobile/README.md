@@ -1,5 +1,7 @@
 # Android App / Cetus
 
+工作台配套 DSH `0.4.0-rc.1` 与对应 Bridge，继续使用 `/mobile/v3`。升级时请核对[兼容规则](../../docs/shared/compatibility.md#工作台宿主版本与升级)，并验证[空会话首发、历史与受限检索](../../docs/app/development.md#工作台历史与检索回归)。
+
 个人 Bot 的[知识库](../../docs/app/usage.md#知识库)可独立接入 Obsidian 和 Notion。接入、授权、查阅及确认保存的界面回归见[开发指南](../../docs/app/development.md#知识库与私聊)。
 
 工作台快速切换、锁屏恢复、Bot 重连和 Tailscale 路径测量见[连接恢复与路径诊断](../../docs/app/usage.md#连接恢复与路径诊断)。更新 Android 原生模块前需重新构建配套的 Tailnet AAR。[开发说明](../../docs/app/development.md#会话切换和路径探测)

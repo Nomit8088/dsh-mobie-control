@@ -1,15 +1,26 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { Bridge } from '../src/bridge.ts';
 import { collaborationMethods } from '../src/collaboration.ts';
+import { WorkspaceService } from '../src/workspaces.ts';
 
 const sessionId = 's1';
 const target = { kind: 'task', tree: 'tree', task: 't1' };
 const report = { id: 'report', policy: '[900000,4,4]', start: 100, end: 200, level: 0, source: 'model', children: [],
   summary: { progress: ['内容'], uncertainties: [], userActions: [] }, contextSeq: 42 };
 function fixture({ mode = 'exclusive', owner = 'acc', actions = ['session.read', 'session.create'], maxBytes } = {}) {
-  const agent = { session: { id: sessionId }, status: 'running' };
+  const cwd = realpathSync.native(process.cwd());
+  const workspace = { id: 'w1', defaultEnvironmentId: 'e1', sessionIds: [sessionId] };
+  const session = (id, parentSession) => {
+    const values = { workingDirectory: cwd, workingDirectoryHost: null, environment: null };
+    const meta = { seq: 2, error: false, registered: true };
+    const data = { getState: key => Object.hasOwn(values, key) ? { value: values[key], meta } : undefined };
+    return { id, header: { id, cwd, ...(parentSession && { origin: 'subagent', parentSession }) }, values, seq: 3, readonlyView: () => data };
+  };
+  const agent = { session: session(sessionId), status: 'running' };
+  const child = session('s2', sessionId);
   const task = { id: 't1', parent: null, title: '设计', description: '', note: '', details: '', status: 'active', priority: null,
     timeShare: 1, done: [1, 2], createdAt: 1, updatedAt: 2, history: [{ secret: true }] };
   const tree = { id: 'tree', title: '目标', description: '', createdAt: 1, tasks: [task] };
@@ -39,15 +50,27 @@ function fixture({ mode = 'exclusive', owner = 'acc', actions = ['session.read',
       listDescendants: async () => [{ kind: 'child', id: 's2', parentId: sessionId, depth: 1, mode: 'continuable' }],
       prompt: async request => { sends.push(request); return { messageId: 'm1' }; },
     },
-    workspaceRegistry: { list: () => [{ id: 'w1', sessionIds: [sessionId] }] },
+    workspaceRegistry: {
+      list: () => [workspace], get: id => id === workspace.id ? workspace : undefined, archivedSessionIds: [],
+      resolveBySession: id => id === sessionId ? workspace : undefined,
+      environments: { mainDirectory: () => cwd, get: id => ({ id, resources: [{ kind: 'dir', path: cwd }] }) },
+    },
+    sessions: new Map([[sessionId, agent.session], [child.id, child]]),
+    sessionQuery: { async observeSession(id) {
+      const current = services.sessions.get(id);
+      return { source: 'live', header: current.header, cursor: current.seq - 1, data: current.readonlyView(), [Symbol.dispose]() {} };
+    } },
+    sandboxPolicy: { resolve: ({ session }) => ({ workspaceRoot: cwd, sessionId: session?.id }) },
   };
   const controller = {
-    list: async () => { calls.push('list'); return { items: [{ sessionId, workspaceId: 'w1' }] }; },
+    list: async () => { calls.push('list'); return { items: [{ sessionId }] }; },
     resolveAgent: async () => { calls.push('resolve'); return { agent }; },
     prompt: async input => { prompts.push(input); return { accepted: true }; },
   };
-  const bridge = new Bridge({ sessionController: controller, get: name => services[name] }, { outboundMaxBytes: maxBytes });
+  const host = { sessionController: controller, get: name => services[name] };
+  const bridge = new Bridge(host, { outboundMaxBytes: maxBytes });
   bridge.store = { current: { version: 3 } };
+  bridge.workspaces = new WorkspaceService(services.workspaceRegistry, undefined, { host });
   const policy = { mode, exclusiveOwnerAccountId: owner };
   bridge.platformPlane = { admission: { recheckConnection: () => ({ admit: true }) }, authority: { effectivePolicy: () => policy } };
   const principal = { accountId: 'acc' };
@@ -111,7 +134,7 @@ test('host/info intersects live collaboration availability with handshake negoti
   assert.equal(unloaded.error.details?.reason, 'service-unavailable');
 });
 
-test('session availability and live unload clear progress on already-negotiated reads', async () => {
+test('session unavailability clears progress but missing services reject even previously negotiated reads', async () => {
   const f = fixture();
   f.services.timeline.available = () => false;
   const disabled = { sessionId, enabled: false, trees: [], activeTreeId: null, annotations: [], reports: [], error: null };
@@ -120,8 +143,17 @@ test('session availability and live unload clear progress on already-negotiated 
   assert.equal((await f.rpc('session/timeline/update', update)).ok, false);
   delete f.services.timeline;
   assert.equal(f.caps().includes('session/timeline/get'), false);
-  assert.deepEqual((await f.rpc('session/timeline/get')).value, disabled);
+  f.calls.length = 0;
+  assert.equal((await f.rpc('session/timeline/get')).error.code, 'protocol/unsupported-capability');
   assert.equal((await f.rpc('session/timeline/update', update)).ok, false);
+  const scope = { authorize() {}, archived: () => false, accountId: 'acc', signal: new AbortController().signal };
+  const service = f.bridge.collaboration;
+  await assert.rejects(service.request('session/timeline/get', { sessionId }, scope), { code: 'protocol/unsupported-capability' });
+  await assert.rejects(service.readTimelineSummary({ sessionId }, scope), { code: 'capability/unavailable' });
+  await assert.rejects(service.locateTimeline({ sessionId, binding: {} }, scope), { code: 'capability/unavailable' });
+  delete f.services.agentTeams;
+  await assert.rejects(service.request('session/team/get', { sessionId }, scope), { code: 'protocol/unsupported-capability' });
+  assert.deepEqual(f.calls, []);
   assert.deepEqual(f.edits, []);
 });
 
@@ -207,6 +239,39 @@ test('Timeline summary normalizes unequal leaf shares like DSH measureAll', asyn
   assert.equal(value.weightedProgress, 8333);
 });
 
+test('RC1 Timeline normalizes each sibling group recursively and the digest includes parent weights', async () => {
+  const f = fixture();
+  const tree = f.view.trees[0];
+  const task = tree.tasks[0];
+  tree.tasks = [
+    { ...task, id: 'group', timeShare: 3 },
+    { ...task, id: 'finished', parent: 'group', status: 'done', done: [1, 1] },
+    { ...task, id: 'retired', parent: 'group', status: 'retired', done: [0, 1], timeShare: 200 },
+    { ...task, id: 'todo', status: 'pending', done: [0, 1] },
+  ];
+  const summary = () => f.bridge.collaboration.readTimelineSummary({ sessionId, taskId: 'task_1', attemptId: 'attempt_1', treeId: 'tree' }, {
+    authorize() {}, archived: () => false, accountId: 'acc', signal: new AbortController().signal,
+  });
+  const first = await summary();
+  assert.equal(first.weightedProgress, 7500);
+  assert.equal(first.status, 'pending');
+  assert.equal(first.totalUnits, 2);
+  tree.tasks[0].timeShare = 1;
+  const second = await summary();
+  assert.equal(second.weightedProgress, 5000);
+  assert.notEqual(second.snapshotDigest, first.snapshotDigest);
+  for (const weight of [0.5, 1e200]) {
+    tree.tasks[0].timeShare = 3 * weight;
+    tree.tasks[3].timeShare = weight;
+    assert.equal((await summary()).weightedProgress, 7500);
+  }
+  tree.tasks[3].status = 'active';
+  tree.tasks[3].done = [1, 1];
+  assert.equal((await summary()).weightedProgress, 9999);
+  tree.tasks[3].parent = 'todo';
+  await assert.rejects(summary(), { code: 'internal/upstream-error' });
+});
+
 test('priority does not notify, control saves and steers with separate delivery and outcome', async () => {
   const f = fixture();
   const priority = { action: 'priority', tree: 'tree', task: 't1', priority: 'P0' };
@@ -254,9 +319,11 @@ test('a concurrent duplicate saves and notifies once; replay includes later repl
 
 test('team writes use the resolved root and recheck authority on either side of asynchronous work', async () => {
   const f = fixture();
+  f.services.agentTeams.defaultEnabled = { get: () => false, set: () => assert.fail('must not change defaults for new roots') };
   assert.deepEqual((await f.rpc('session/team/get')).value, { sessionId, enabled: false });
   const update = (enabled = true) => f.rpc('session/team/update', { operationId: randomUUID(), enabled });
   assert.deepEqual((await update(true)).value, { sessionId, enabled: true });
+  assert.equal(f.services.agentTeams.defaultEnabled.get(), false);
   f.services.agentTeams.setEnabled = async () => { throw new Error('path'); };
   const unknown = await update(true);
   assert.equal(unknown.error.code, 'operation/unknown');
@@ -302,11 +369,20 @@ test('simultaneous child sends share a receipt; hidden, archived or mismatched t
   assert.deepEqual(values[0].value, { sessionId, childSessionId: 's2', messageId: 'm1' });
   assert.deepEqual(values[0].value, values[1].value);
   assert.equal((await send({ text: '换内容' })).error.code, 'session/request-id-conflict');
-  f.bridge.workspaces = { archivedSessionIds: () => ['s2'] };
+  f.bridge.workspaces.archivedSessionIds = () => ['s2'];
   assert.equal((await send()).error.code, 'activity/not-owned');
   f.controller.list = async () => ({ items: [{ sessionId, origin: 'subagent' }] });
   assert.equal((await send()).error.code, 'session/not-found');
   assert.equal(f.sends.length, 1);
+});
+
+test('a child on another host cannot receive a direct prompt even when its root is local', async () => {
+  const f = fixture();
+  const child = f.services.sessions.get('s2');
+  child.values.workingDirectoryHost = { id: 'remote', cwd: child.header.cwd };
+  const result = await f.rpc('session/activity/send', { operationId: randomUUID(), childSessionId: 's2', text: '继续' });
+  assert.equal(result.error.code, 'permission/denied');
+  assert.deepEqual(f.sends, []);
 });
 
 test('locateTimeline returns the host activeTreeId and fails closed on workspace mismatch', async () => {
@@ -325,4 +401,9 @@ test('locateTimeline returns the host activeTreeId and fails closed on workspace
     () => f.bridge.collaboration.locateTimeline({ sessionId, binding: { ...baseBinding, workspaceId: 'w-other' } }, scope),
     error => error.code === 'permission/denied',
   );
+  f.controller.resolveAgent = async () => {
+    f.services.workspaceRegistry.resolveBySession = () => ({ id: 'w-other' });
+    return { agent: f.agent };
+  };
+  await assert.rejects(f.bridge.collaboration.locateTimeline({ sessionId, binding: baseBinding }, scope), { code: 'permission/denied' });
 });

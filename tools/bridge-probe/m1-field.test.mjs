@@ -1,15 +1,28 @@
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { inspect } from './m1-field.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const root = mkdtempSync(join(tmpdir(), 'm1-field-'));
+after(() => {
+  assert.equal(dirname(realpathSync(root)), realpathSync(tmpdir()));
+  rmSync(root, { recursive: true, force: true });
+});
 const bridgeRoot = join(root, 'bridge');
-const runningVersion = '0.3.0-rc.4';
+const runningVersion = '0.4.0-rc.1';
+function component(id, version) {
+  const name = '@deepseek-ai/' + id;
+  const dir = join(root, 'node_modules', name);
+  mkdirSync(join(dir, 'lib'), { recursive: true });
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name, version }));
+  writeFileSync(join(dir, 'lib/index.js'), 'throw Error("offline inspection only")');
+}
+component('cordis', '4.3.0');
+component('dsh-session-persistence-jsonl', runningVersion);
 mkdirSync(join(bridgeRoot, 'lib'), { recursive: true });
 writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: runningVersion }));
 writeFileSync(join(bridgeRoot, 'package.json'), JSON.stringify({ name: '@dsh-mobile/bridge', engines: { dsh: runningVersion } }));
@@ -33,9 +46,14 @@ test('offline comparison never authorizes execution or prints private fields', (
 });
 for (const [name, change] of Object.entries({
   'same content in wrong plugin': { loadedEntry: join(root, 'other.js') }, 'stale memory': { loadedHash: hash('old') },
-  'old host': { runningVersion: '0.2.2-rc.4' }, 'old Node': { nodeVersion: '24.22.2' },
+  'old host': { runningVersion: '0.3.0-rc.4' }, 'old Node': { nodeVersion: '24.22.2' },
   'expired lease': { expires: 75 }, 'wrong device': { device: hash('other') }, 'repeat acceptance': { submissions: 2 },
   'missing count': { replays: undefined }, 'accepted only': { events: sample.events.slice(0,2) },
   'old event after restart': { events: sample.events.map(e => e.stage === 'restored' ? { ...e, turn: hash('old') } : e) },
   'open file after completion': { handlesClosed: false }, 'session cancel': { hostConditionalStop: false },
 })) test(name, () => assert.equal(inspect(expected, { ...sample, ...change }, 75).verdict, 'blocked'));
+
+test('offline M1 evidence rejects a stale installed JSONL module even with matching reported versions', () => {
+  component('dsh-session-persistence-jsonl', '0.3.0-rc.4');
+  assert.deepEqual(inspect(expected, sample, 75).blocked, ['host']);
+});

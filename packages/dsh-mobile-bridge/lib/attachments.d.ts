@@ -171,7 +171,7 @@ export declare class AttachmentService {
     maintain(): void;
     /** Release all staged/committed bytes. Idempotent. */
     dispose(): void;
-    retireSession(accountId: string, sessionId: string): void;
+    retireSession(accountId: string | undefined, sessionId: string): void;
     private finalize;
     private requireRecord;
     private requireUploadId;

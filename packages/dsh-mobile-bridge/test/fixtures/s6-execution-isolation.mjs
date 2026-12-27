@@ -11,7 +11,7 @@ export function isolationFixture(t) {
   const map = { version: 1, workspaces: { ws: workspace, alias: structuredClone(workspace) } };
   const dsh = createDsh({ ws: tree.wt1, alias: tree.wt1 });
   dsh.addSession('ws', 'session');
-  const inventory = createTaskResourceInventory({ map: () => map, workspaceRegistry: () => dsh.workspaceRegistry });
+  const inventory = createTaskResourceInventory({ host:dsh.host,agents:()=>dsh.agentRegistry,map: () => map, workspaceRegistry: () => dsh.workspaceRegistry });
   const fence = makeFence();
   const context = { run: 'notStarted', worktree: 'clean', establishments: 0 };
   const probe = createTaskResourceProbe({ inventory: inventory.inventory, fence: fence.fence,

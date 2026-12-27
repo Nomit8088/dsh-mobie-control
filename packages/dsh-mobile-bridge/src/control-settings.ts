@@ -11,7 +11,6 @@ export interface ControlContextLike { get(name: string): unknown }
 export interface ControlSessionControllerLike {
   resolveAgent?(sessionId: string): Promise<unknown>;
   projections?(request: { sessionId: string }, signal: AbortSignal): Promise<unknown>;
-  modelCatalog?(): Promise<unknown>;
   selectModel?(request: ModelSelection & { sessionId: string }): Promise<unknown>;
 }
 type Row = Record<string, unknown>;
@@ -73,7 +72,7 @@ export class ControlSettingsService {
 
   get available(): boolean {
     const { modelController, presets, permissions } = this.services();
-    return typeof modelController?.catalog === "function" || typeof this.controller.modelCatalog === "function"
+    return typeof modelController?.catalog === "function"
       || typeof presets?.remoteExportList === "function" || typeof permissions?.catalog === "function";
   }
 
@@ -98,8 +97,7 @@ export class ControlSettingsService {
     try {
       const { modelController, presets, permissions, commands } = this.services();
       const sources = await Promise.allSettled([
-        Promise.resolve().then(() => typeof modelController?.catalog === "function"
-          ? modelController.catalog() : this.controller.modelCatalog?.()),
+        Promise.resolve().then(() => modelController?.catalog?.()),
         Promise.resolve().then(() => presets?.remoteExportList?.()),
         Promise.resolve().then(() => permissions?.catalog?.()),
       ]);

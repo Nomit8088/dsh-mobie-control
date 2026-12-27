@@ -487,6 +487,7 @@ function fakeFileUploads() {
 
 function bridgeFixture({ attachments, platformCaps = ["attachment"], authorize = () => undefined } = {}) {
   const bridge = new Bridge({ get: () => undefined }, { dataDir: ".tmp/unused-attachment-dispatch" });
+  bridge.workspaces = { available: true, captureSessionEnvironment: async () => ({ identity: 'env' }), environmentCurrent: () => true };
   bridge.store = { current: { version: 3 } };
   const prompts = [];
   bridge.sessions = {

@@ -30,7 +30,7 @@ export declare class BotDshHandshake {
     channel: BindChannel | undefined;
     constructor(admission: PlatformAdmissionGate, signer: Ed25519Signer, tasks?: boolean, taskWrites?: boolean, bindRefusal?: boolean, expectedRoute?: "ordinary" | "personal");
     private checkOfferAdmission;
-    offer(raw: unknown, allowObserve?: boolean, allowConfig?: boolean, allowKnowledge?: boolean): BotDshBridgeReply | BotTaskChallenge | BindRefusalChallenge;
+    offer(raw: unknown, allowObserve?: boolean, allowConfig?: boolean, allowKnowledge?: boolean, allowTimeline?: boolean): BotDshBridgeReply | BotTaskChallenge | BindRefusalChallenge;
     hello(raw: unknown): {
         lease: BotLease;
         configLease?: PlatformSigned<"bot-dsh-config-lease">;
@@ -69,6 +69,7 @@ export interface BotDshRequestScope {
 }
 export interface BotDshTransportOptions {
     readonly allowObserve?: boolean;
+    readonly timelineAvailable?: () => boolean;
     readonly allowConfig?: boolean;
     readonly allowKnowledge?: boolean;
     /** Advertise and allow zero-content `dispatch/watch` event hints on config sockets. */

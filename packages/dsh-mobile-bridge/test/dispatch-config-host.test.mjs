@@ -3,16 +3,13 @@ import assert from 'node:assert/strict';
 
 /**
  * C01 isolated two-session host fixture.
- * Mirrors the exact public contracts verified on disk in:
+ * Mirrors the RC1 contracts for two-session isolation in:
  * - dsh-agent/src/model-selection.ts (AgentModel & modelSelectionProjectionDefinition)
  * - dsh-agent-default-model/src/index.ts (saveSelection side effect)
  * - dsh-api-session-controller/src/commands.ts (selectModel calls saveSelection)
- * - dsh-api-session-controller/src/catalog.ts (buildModelCatalog via sessionController.modelCatalog)
+ * - dsh-api-settings-controller/src/models.ts (modelController.catalog)
  * - dsh-api-session-controller/src/history/controller.ts (non-activating projections)
  * - dsh-agent-loop/src/agent.ts (prepareRequest/buildRequest request/header sequence)
- *
- * Also documents that installed disk clean_modules in the local probe environment report
- * version 0.2.2-rc.4 while packages/dsh-mobile-bridge/package.json declares engines.dsh = 0.3.0-rc.4.
  */
 
 function sameSelection(left, right) {
@@ -162,8 +159,8 @@ function createTwoSessionHostFixture() {
         return { provider: config.provider, model: config.model, ...(effective !== undefined ? { reasoningEffort: effective } : {}) };
       },
     },
+    modelController: { async catalog() { return structuredClone(catalogData); } },
     sessionController: {
-      async modelCatalog() { return structuredClone(catalogData); },
       async projections({ sessionId }) {
         const entry = all.get(sessionId);
         if (!entry) return null;

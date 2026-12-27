@@ -1,6 +1,6 @@
 # Bot 任务进度与 DSH Timeline 规范
 
-状态：当前维护。本文基于仓库源码、共享协议和当前安装的 DSH `0.3.0-rc.4` 只读核对，定义 Bot 回答任务进度时的事实来源、状态语义、权限、新鲜度和后续协议方向。
+当前未发布的 Bridge 精确支持 DSH `0.4.0-rc.1`。本文按该版本的宿主源码、共享协议和适配器说明进度来源、权限与新鲜度。本次 Mac 隔离 Web 实例未挂载 Timeline，工作台和 Bot 均不提供该能力。下文的读取规则适用于已挂载相应服务并完成协商的环境。历史验证保留原版本与范围。
 
 本文讨论的是任务进度查询。继续执行、暂停、解除暂停、取消、重试和修改任务仍属于独立的有副作用操作。
 
@@ -8,13 +8,13 @@
 
 ### 1.0 A2A Timeline 读取安全边界
 
-`session/timeline/summary` 是 session/tree projection。Bridge 当前要求连接已协商 `bot/v1/dsh-timeline-read`，并将 lease、四项 Bot auth epoch、Bot/space/thread、host grant 与 Gateway `policyRevision` 纳入 scope digest。`accountId`、`nodeId`、`hostId`、`grantEpoch` 由当前 lease 复核。`workspaceId` 由 workspace registry 按 session owner 推导，registry 缺失或 owner 不明确时拒绝。
+普通 `/mobile/bot-v1` 连接通过 `bot/v1/dsh-timeline-read` 协商 `session/timeline/locate` 与 `session/timeline/summary`。Bridge 要求普通观察通道可用、宿主具备 `timeline.available`、`timeline.stateOf` 和会话解析能力。握手与请求都校验作用域，绑定租约、四项 Bot 授权代次、Bot、空间、话题、主机授权及 `policyRevision`。Bridge 复核当前独占所有者、有效成员资格、节点和逐机授权，并要求 `workspaceRegistry.resolveBySession(sessionId).id` 与请求的 `workspaceId` 相同。缺少注册表或归属不匹配时拒绝，不能凭同名目录补全。见[握手](../../packages/dsh-mobile-bridge/src/bot-dsh-transport.ts)和[请求校验](../../packages/dsh-mobile-bridge/src/bridge.ts)。
 
-Runtime 只有在本地 ledger 已登记完全相同的 task/attempt/sourceRef/binding 坐标时才可以发起读取。生产装配现在默认使用 `BotLedger.registerTimelineProjection()` 和 `isTimelineProjectionRegistered()`，也允许注入更严格的外部 projection verifier。未登记时保持 `permission/denied`。这保证字段格式正确不会被误当成任务授权，也明确了第一期不提供独立 DSH task ledger 语义。
+定位只列出当前获授权会话内的树 ID。读取摘要前，Runtime 还须核实完全相同的 `taskId`、`attemptId`、`sourceRef` 和含 `treeId` 的 `binding`。默认使用 [BotLedger](../../packages/bot-runtime/src/ledger.ts) 的 `registerTimelineProjection()` 和 `isTimelineProjectionRegistered()`，也可注入更严格的核验器。未登记时返回 `permission/denied`。这些坐标只标识已登记的会话与树投影。
 
 ### 1.1 当前已经可以读取的时间线事实
 
-工作台独占连接通过 `session/timeline/get` 读取 DSH Timeline。Bridge 的协作适配器从宿主 `timeline.stateOf(agent.session).view` 读取当前投影，并保留完整的活动树，避免截断子任务后改变加权进度。当前移动协议投影了以下字段。
+工作台独占所有者在 `mobile/v3` 单独协商 `session/timeline/get`。宿主缺少读取服务时不协商。已协商但该会话未启用 Timeline 时，工作台读取返回 `enabled: false`，Bot 查询返回 `capability/unavailable`。已启用时，Bridge 从 `timeline.stateOf(agent.session).view` 读取当前投影。活动树必须完整，超出预算则返回 `transport/frame-too-large`。讨论、报告及其他树可按预算缩减并标记 `truncated`。工作台协议投影以下字段。
 
 | 信息 | 当前来源 | 当前状态 |
 | --- | --- | --- |
@@ -34,21 +34,21 @@ Runtime 只有在本地 ledger 已登记完全相同的 task/attempt/sourceRef/b
 
 ### 1.2 当前没有通过 Bridge 暴露的字段
 
-当前 DSH Timeline 宿主内部还保存任务 `remaining`、`mode`、任务历史、树的 `lastTaskUpdate` 以及更完整的报告元数据。宿主 Web UI 用 `measureAll()` 计算加权进度，并在界面上用已用时间和进度生成粗略剩余时间。Bridge 的 `projectTree()` 没有投影这些内部字段，移动协议也没有对应字段。
+工作台的 `projectTree()` 不投影任务 `remaining`、`mode`、任务历史、树的 `lastTaskUpdate` 或完整报告元数据。工作台按收到的树计算加权进度。Bot 摘要由 Bridge 复现 RC1 `measureAll()` 的计算规则，单独返回整数基点。
 
 因此当前 Bridge 没有可靠的以下能力。
 
 - `treeRevision` 或全局 Timeline 修订号
 - 宿主明确提供的 ETA 或剩余时间
-- `weightedProgress` 的宿主计算结果
+- 宿主直接签发的 `weightedProgress` 或进度修订号
 - `timeline_pull` 的 `next`、`counts`、`hasMore` 和候选任务
 - 时间线事件序号、游标、watch 或 `resetRequired`
 - 任务负责人、执行端、代码提交、部署和交付成功证明
 - Timeline 自身的 `unknownItems` 计数
 
-DSH 的 `timeline_pull` 是宿主内部的 Agent 工具。它会按 active/pending leaf 的优先级返回下一步，工作项为空时才返回 blocked leaf，paused leaf 只计数不建议。当前 Bridge 只读 `stateOf()`，没有调用或转发该工具。
+`timeline_pull` 属于宿主内部的 Agent 工具。Bridge 的读取路径只取 `stateOf()` 投影，不调用或转发该工具。
 
-当前 Web UI 的剩余时间显示也不能直接复用于 Bot。它的公式是“已用时间 ×（1−进度）÷ 进度”，只在宿主判断该树仍在工作时显示，并明确标注为粗略估算。宿主没有通过 Bridge 返回 ETA、估算时间戳或估算修订号。
+Web 界面本地显示的粗略剩余时间不能直接复用于 Bot。宿主没有通过 Bridge 返回 ETA、估算时间戳或估算修订号。
 
 ### 1.3 当前两套进度模型不能混算
 
@@ -62,8 +62,8 @@ Bot 处理进度问题时，按当前话题、授权范围和目标类型选择�
 
 | 优先级 | 数据源 | 可证明的事实 | 不能证明的事实 |
 | --- | --- | --- | --- |
-| 1 | DSH `session/timeline/get` | 当前会话的任务树、层级、状态、`done`、权重、备注、讨论和报告 | 代码是否提交、部署是否成功、外部服务是否完成 |
-| 2 | DSH Timeline 宿主内部的 canonical measure | 树级状态和加权进度的计算规则 | 当前 Bridge 没有把这个结果作为字段返回 |
+| 1 | 工作台 `session/timeline/get` 或 Bot `session/timeline/summary` | 同一会话内已授权的任务树或指定树摘要，各通道按其返回字段回答 | 代码是否提交、部署是否成功、外部服务是否完成 |
+| 2 | DSH Timeline 的 `measureAll()` | 树级状态和加权进度的计算规则 | 规则本身不能证明某个会话的当前进度 |
 | 3 | `bot/coord/get`、`bot/coord/events`、`bot/coord/watch` | Runtime 账本中的投递、执行、待处理、失败、取消、未知和事件序号 | DSH Timeline 的任务项完成比例 |
 | 4 | `coord/observe` | 已登记原请求、会话和可核实的原始事件 | 未登记请求、整体目标完成和交付成功 |
 | 5 | `get_session_summary` | 宿主会话摘要和有限运行信息 | 时间线树的权重进度和整体交付 |
@@ -88,11 +88,14 @@ Bot 处理进度问题时，按当前话题、授权范围和目标类型选择�
 
 Bot 优先使用宿主明确提供的进度。如果只拿到任务叶子，按 DSH Timeline 的现有权重规则计算。规则必须复用宿主的 canonical `measureAll()` 语义，不能由 Bot 模型自行发明算法。
 
-对一个树，先忽略 `retired` 任务，递归识别 leaf 和 group。group 的进度与状态由非退休子任务汇总。兄弟任务的权重按 `timeShare / 同级最大 timeShare` 归一化，树级进度是各兄弟进度的归一化加权平均。宿主对未完成进度封顶为小于 1 的值，只有所有有效 leaf 为 `done` 时才返回 1。
+对单棵树先排除 `retired`，再递归识别叶子与分组。`done` 叶子进度为 1，其余叶子取 `done[0] / done[1]`。同级权重按 `timeShare / 同级最大 timeShare` 归一化，再求加权平均。分组把子级计算结果按自身权重带入上一级。任何未全部完成的分组或树最多记 `0.9999`。Bot 摘要将树级进度乘 10000 后四舍五入。没有有效根节点时省略 `weightedProgress`。
+
+例如，权重为 3 的分组只有一个有效叶子且已完成，另一同级任务权重为 1 且尚未开始。有效叶子完成 1/2，按工作量计 75%，摘要返回 `7500`。改为等权后返回 `5000`，快照摘要也随之变化。见[递归权重回归](../../packages/dsh-mobile-bridge/test/collaboration.test.mjs)。
 
 任务项完成比例和工作量完成比例必须分开写。
 
 - 任务项完成比例是 `done leaf 数 / 有效 leaf 总数`。它适合回答“完成了几项”。
+- Bot 摘要的 `completedUnits` 和 `totalUnits` 分别累计有效叶子的已完成单位数和总单位数，单项完成量以总量为上限。一个任务可含多个单位，不能据此推断完成了几项。
 - 工作量完成比例是 Timeline 的加权进度。它适合回答“按估计工作量做到哪一步”。
 - 两者不同的时候同时展示名称和口径，例如“2/5 个叶子任务完成，按权重约 41%”。
 - `done / total` 只有在分子和分母明确表示同一类任务项时才可以换算成百分比。
@@ -180,7 +183,7 @@ Bot 先根据问题和用户要求选择回答详细度。没有必要时不原�
 
 ### 6.1 权限坐标
 
-时间线读取必须绑定当前账号、Bot 或工作台主体、space、thread、host、workspace 和 session 的实际授权范围。工作台时间线当前只允许独占实例所有者，并在请求前、宿主读取后和响应前复核授权。当前 Bridge 的 `session/timeline/get` 还会核对主会话可见性和归档状态。独立 `session/timeline/summary` 已有 account/node/host/grantEpoch、session/tree 和 workspace owner 的复核，但仍需在 handler 层强制已协商 capability，并把 bot/space/thread/policy revision 绑定到当前授权主体后，才能满足本节的完整权限要求。
+工作台读取只允许独占实例所有者，要求 `session.read` 及当前连接协商的读取能力。写入另需 `session.create`、宿主编辑与消息入口及本机环境校验。Bot 只读方法执行[独立的握手与绑定检查](#10-a2a-timeline-读取安全边界)。两条路径均检查主会话可见、非空白、未归档，核实解析所得 Agent 的会话 ID，并在异步读取后和响应前复核授权。工作台协作权限不能转授给 Bot。
 
 Bot 协调读取沿用 `accountId`、`botId`、`nodeId`、device、registration、binding、policyRevision、auth epochs 和 thread。跨话题读取只能使用 `coordTopics` 已授权的范围。跨空间或跨话题切换必须重新核权，不能复用旧摘要。
 
@@ -205,6 +208,7 @@ Bot 协调读取沿用 `accountId`、`botId`、`nodeId`、device、registration�
 | 接口 | 权威范围 | 只表示已登记或收到的内容 | 不应推断 |
 | --- | --- | --- | --- |
 | DSH `session/timeline/get` | 当前工作台会话的 Timeline 树、任务、讨论和报告 | — | 提交、部署和外部交付 |
+| Bot `session/timeline/locate`、`session/timeline/summary` | 可见树 ID、指定树的只读摘要 | Runtime 已登记的投影坐标只用于摘要 | 工作台写权限、宿主任务账本、部署和交付 |
 | `coord/observe` | Bridge 观察账本中的原请求和会话事件 | 请求是否已登记 | 整体目标完成 |
 | `bot/coord/list` | Runtime 对当前授权范围可见的目标列表 | 目标已进入 ledger | DSH 任务完成百分比 |
 | `bot/coord/get` | Runtime 目标的 items、delivery、execution、pending、freshness | Runtime 已记录的投递和执行状态 | 宿主代码状态 |
@@ -215,7 +219,7 @@ Bot 协调读取沿用 `accountId`、`botId`、`nodeId`、device、registration�
 | 原始 DSH 会话事件 | 回合、工具和消息证据 | 事件已经记录 | 未绑定的任务项完成 |
 | Bot Runtime ledger | Bot 侧登记、发送、查证和恢复状态 | Bot 已经知道的事实 | DSH 宿主内部事实 |
 
-## 8. 当前统一只读摘要的评估和建议
+## 8. Bot 只读摘要的当前契约
 
 ### 8.1 不扩展 `coord-view`
 
@@ -223,30 +227,21 @@ Bot 协调读取沿用 `accountId`、`botId`、`nodeId`、device、registration�
 
 也不建议使用 `/mobile/bot-v2`。v2 是受管任务的独立入口，拥有不同的租约、证明上下文、任务绑定和生产开关，不能作为普通 DSH Timeline 的回退通道。
 
-### 8.2 建议新增只读 capability
+### 8.2 定位与摘要字段
 
-建议新增 `bot/v1/dsh-timeline-read`，先挂在 Bridge 的 `/mobile/bot-v1`。它只读取获授权 DSH session 的当前 Timeline 摘要，不提供暂停、继续、取消、编辑、评论或派发方法。
+`session/timeline/locate` 按会话绑定返回 `sessionId`、至多 128 个不重复的 `treeIds` 和可空的 `activeTreeId`。只有活动树出现在返回集合中，才会标注该 ID。[Runtime](../../packages/bot-runtime/src/dsh-dispatch.ts) 从原派发记录核对账号、节点、Bot、空间、话题和授权代次，仅登记实际返回的活动树。缺少该 ID 时返回 `timeline/not-found`，不能从空值推断任务已结束。
 
-建议先提供一个按 session 和 tree 定位的只读方法，例如 `session/timeline/summary`。请求必须严格绑定当前 `accountId`、`nodeId`、`botId`、`hostId`、`workspaceId`、`sessionId`、thread 和 lease。响应使用共享 `mobile-protocol` 类型，Runtime 的 `bot_dsh_read`、App 进度卡片和工作台卡片都复用同一摘要转换器。
+`session/timeline/summary` 按已登记的会话和树定位，找不到目标树时返回 `timeline/not-found`。响应字段由[共享类型与校验器](../../packages/mobile-protocol/src/bot-dsh-timeline.ts)限定。该能力不提供暂停、继续、取消、编辑、评论或派发。
 
-当前宿主可以支持的首版摘要字段如下。
-
-| 字段 | 首版处理 | 来源和限制 |
-| --- | --- | --- |
-| `treeId` | 可加入 | 当前树 ID |
-| `title` | 可加入 | 树标题 |
-| `status` | 可加入 | 由 canonical measure 或同语义适配器计算 |
-| `completedUnits`、`totalUnits` | 可加入 | 只统计有效 leaf，明确是任务项数量 |
-| `weightedProgress` | 适配后加入 | 必须复用 DSH `measureAll()`，不能由模型计算 |
-| `activeItems`、`pendingItems`、`pausedItems`、`blockedItems` | 可加入 | 由有效 leaf 的状态计数 |
-| `recentResults` | 可加入 | 取最近报告摘要和任务 note，按最小必要原则裁剪 |
-| `observedAt` | 可加入 | 由 Bridge 标注读取完成时间，不能冒充宿主事件时间 |
-| `stale` | 仅缓存摘要使用 | 需要定义缓存寿命。一次直读不应凭空标 stale |
-| `nextItems` | 暂不加入 | 当前 Bridge 没有调用 `timeline_pull` |
-| `treeRevision` | 暂不加入 | 宿主没有 Timeline revision。未来应使用宿主事件序号或明确的 snapshot digest |
-| `eta`、`etaSource` | 暂不加入 | 宿主没有通过 Bridge 提供 ETA |
-| `unknownItems` | 暂不加入 | Timeline 任务状态没有 unknown。传输未知应表达在摘要整体状态 |
-| `resetRequired` | 暂不加入 | 当前没有 Timeline 事件游标 |
+| 字段 | 来源和限制 |
+| --- | --- |
+| `schemaVersion`、`taskId`、`attemptId`、`sessionId`、`treeId` | 版本 1，绑定原任务、尝试、会话和树 |
+| `title`、`status` | 指定树标题和按有效叶子汇总的状态 |
+| `completedUnits`、`totalUnits`、`weightedProgress?` | 叶子工作单位合计与可选的递归加权基点，见[计算规则](#31-显示规则) |
+| `activeItems`、`pendingItems`、`pausedItems`、`blockedItems` | 按状态归类的有效叶子 ID 数组 |
+| `recentResults` | 按叶子顺序取非空 `note`，缺少时取 `details`，保留最后 32 条。不能推断是最后 32 次事件 |
+| `observedAt`、`freshness` | Bridge 标记观察时间，直读成功为 `fresh`。协议另允许 `stale`、`unknown`、`revoked` |
+| `snapshotDigest?`、`truncated` | 摘要覆盖会话 ID、活动树 ID 及完整目标树投影，含父级权重。它不提供宿主修订顺序。截断时禁止携带摘要和加权基点 |
 
 如果为了固定 schema 需要保留未来字段，应使用明确的可选字段和 capability 版本，不能把 `null` 当成宿主已经计算过的结果。旧 Bridge 或旧 Runtime 遇到该 capability 缺失时，继续使用现有 `bot_dsh_read`、`coord-view` 或工作台 Timeline，各自保持原有边界，并明确提示“时间线摘要不可用”。
 
@@ -258,7 +253,7 @@ Bot 协调读取沿用 `accountId`、`botId`、`nodeId`、device、registration�
 
 ## 9. 测试验收
 
-新增摘要能力前至少补齐以下测试。测试必须使用合成宿主和严格授权夹具，真实宿主、Tailnet、安装包和真机另行验收。
+以下为回归检查项。适配器与授权夹具、真实宿主、Tailnet、安装包和真机分别验收。
 
 ### 9.1 计算和回答
 
@@ -304,6 +299,8 @@ Bot 协调读取沿用 `accountId`、`botId`、`nodeId`、device、registration�
 - `pnpm docs:check`、`git diff --check`、受影响模块的 protocol/Bridge/App/Runtime 类型检查和单测全部记录结果
 
 ### 9.6 本轮审计验证
+
+以下为 DSH `0.3.0-rc.4` 只读核对时期的原始记录。RC1 的实际可用范围见[现状表](feature-matrix.md)。
 
 本轮在当前工作区运行了以下聚焦回归。时间线、coord-view、Bridge observe 和 App 协作测试共 30/30 通过。Bot Runtime 调度、兼容、服务和计划测试共 34/34 通过。`pnpm docs:check` 检查 70 个 Markdown 文件和 2490 个本地链接，0 个错误。`git diff --check` 通过。
 

@@ -72,7 +72,7 @@ export declare class OwnerEventClient {
     private exchangeCookie;
     private openSocket;
     private handleMessage;
-    private handleClose;
+    private disconnect;
     private scheduleReconnect;
     /** Answer one forwarded event. HTTP ok only means the Host received the frame. */
     respond(eventId: string, outcome: RemoteEventOutcome): Promise<{

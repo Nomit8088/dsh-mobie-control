@@ -1,4 +1,4 @@
-import { coordinates, taskEnvironments } from "./fixtures/task-environment.mjs";
+import { afterTaskHandles, coordinates, taskContext, taskEnvironments, taskQuery, taskRegistry, taskSession, taskWorkspace } from "./fixtures/task-environment.mjs";
 // P5 × Cordis host: exclusive host resource claims on the managed `submit` path.
 // Synthetic DSH fakes, a synthetic trusted probe, temp directories and temp SQLite files only.
 import assert from "node:assert/strict";
@@ -18,7 +18,7 @@ const MACHINE = "mac-1";
 
 /** Minimal synthetic DSH: lazy create, queued prompt, live agent turns, cancel, persistence for crash recovery. */
 function createDsh(workspaceIds) {
-  const wsMap = new Map(workspaceIds.map(id => [id, { id, title: id, path: `/synthetic/${id}`, sessionIds: [] }]));
+  const wsMap = new Map(workspaceIds.map(id => [id, taskWorkspace(id)]));
   const disk = new Map();
   const agents = new Map();
   const sessions = new Map();
@@ -43,6 +43,7 @@ function createDsh(workspaceIds) {
     let status = "idle";
     let current;
     const session = {
+      ...taskSession(id),
       id,
       get seq() { return entry.events.length; },
       inheritedEventCount: 0,
@@ -130,7 +131,7 @@ function createDsh(workspaceIds) {
         entry.writeLocked = true;
       }
       return {
-        id, access, inheritedEventCount: 0,
+        id, access, header: taskSession(id).header, inheritedEventCount: 0,
         async read(offset = 0) { return { events: structuredClone(entry.events.slice(offset)) }; },
         async append(events) { for (const ev of events) entry.events.push(structuredClone(ev)); },
         async flush() {},
@@ -144,7 +145,7 @@ function createDsh(workspaceIds) {
     agents, runs, promptCalls, sessionController, sessionPersistence,
     sessionStore: { get: id => sessions.get(id), async flush(session) { entryOf(session.id, true); return true; } },
     agentRegistry: { get: id => agents.get(id) },
-    workspaceRegistry: { list: () => [...wsMap.values()], get: id => wsMap.get(id), archivedSessionIds: [] },
+    host: taskContext(sessions), sessionQuery: taskQuery(disk), workspaceRegistry: taskRegistry(wsMap),
     failNextPrompts(n) { failPrompts = n; },
     simulateCrash() {
       agents.clear();
@@ -195,7 +196,7 @@ function makeCommand(actor, hostId, taskId, kind, payload, revision = 1) {
 /** Temp host tree: two worktrees of one repo, one shared test database file, the ledger file. */
 function makeTree(t) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "p456-claims-")));
-  t.after(() => {
+  afterTaskHandles(t, () => {
     assert.equal(dirname(root), realpathSync(tmpdir()));
     rmSync(root, { recursive: true, force: true });
   });
@@ -211,6 +212,7 @@ function openHost(t, { tree, dsh, ctl, name = "a", hostId = "h_p456", resources,
   const ledger = new TaskResourceClaims(tree.ledgerPath, MACHINE, ctl.probe);
   const resourceCalls = [];
   const host = new CordisTaskHost({
+    host: dsh.host, sessionQuery: () => dsh.sessionQuery,
     taskEnvironments,
     dbPath: join(tree.root, `task-host-${name}.sqlite`),
     hostId,
@@ -299,6 +301,7 @@ test("P5 host claims: default config creates no claim table and keeps the submit
   const dsh = createDsh(["ws_wt1"]);
   const state = { nowMs: 1_700_000_000_000, grantEpoch: 3 };
   const host = new CordisTaskHost({
+    host: dsh.host, sessionQuery: () => dsh.sessionQuery,
     taskEnvironments,
     dbPath: join(tree.root, "plain.sqlite"), hostId: "h_p456", sessionController: dsh.sessionController,
     sessions: () => dsh.sessionStore, agents: () => dsh.agentRegistry, workspaceRegistry: () => dsh.workspaceRegistry,

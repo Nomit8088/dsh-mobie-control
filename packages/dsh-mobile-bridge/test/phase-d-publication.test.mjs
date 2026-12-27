@@ -23,17 +23,19 @@ const scope = (key, allowed, authorize = () => {}, authorizationRevision = 1) =>
   key, connectionId: key, authorizationRevision, authorize, canRead: (id) => allowed.has(id),
 });
 const summary = (sessionId) => ({ sessionId, cwd: "/workspace", blank: false, running: true });
+const scopedProvider = (stream) => () => ({ capabilities: () => ({ enabled: true }), stream });
 
 test("list projection scopes cursors, totals, workspaces, search and title recovery", async () => {
   const batches = [];
   const rows = [summary("mine"), summary("hidden"), { ...summary("shared"), parentSessionId: "hidden" }];
   const service = new SessionService({
     list: async () => ({ items: rows }),
-    search: async () => ({ items: rows.toReversed().map(({ sessionId }) => ({ sessionId })), hasMore: true }),
+    searchStream: () => assert.fail("global search called"),
   }, {
-    scopedSearch: { searchSessions: async ({ sessionFilters }) => ({ items: rows.toReversed()
-      .filter(({ sessionId }) => sessionFilters[0].values.includes(sessionId))
-      .map(({ sessionId }) => ({ header: { id: sessionId } })) }) },
+    scopedSearch: scopedProvider(async function* ({ includeSessionIds }) {
+      yield { type: "matches", items: rows.toReversed().filter(({ sessionId }) => includeSessionIds.includes(sessionId)) };
+      yield { type: "done", hasMore: false, complete: true };
+    }),
     archivedSessionIds: () => ["hidden"],
     pinnedSessionIds: () => ["hidden", "mine"],
     workspaceOwnership: () => new Map(rows.map(({ sessionId }) => [sessionId, "project"])),
@@ -60,7 +62,9 @@ test("list projection scopes cursors, totals, workspaces, search and title recov
   assert.equal(search.items[0].parentSessionId, undefined);
   assert.equal(search.hasMore, false);
   const workspaces = new WorkspaceService({
-    list: () => [{ id: "project", title: "Project", path: "/workspace", createdAt: 1, updatedAt: 1 }],
+    list: () => [{ id: "project", title: "Project", sessionIds: [...allowed], defaultEnvironmentId: "env", createdAt: 1, updatedAt: 1 }],
+    get() { return this.list()[0]; }, resolveBySession() { return this.get(); },
+    environments: { get: () => ({ id: 'env', resources: [{ kind: 'dir', path: '/workspace' }] }), mainDirectory: () => '/workspace' },
     archivedSessionIds: ["hidden"],
     pinnedSessionIds: ["hidden", "mine"],
   }, undefined);
@@ -74,61 +78,56 @@ test("list projection scopes cursors, totals, workspaces, search and title recov
 
 test("scoped search filters before the host cutoff and binds continuation to recipient and query", async () => {
   const rows = ["hidden", "archived", "shared", "mine"].map(summary);
-  let ranking = ids(rows), generation = 0;
+  let ranking = ids(rows);
   const calls = [];
-  const service = new SessionService({ list: async () => ({ items: rows }), search: () => assert.fail("global search called") }, {
+  const service = new SessionService({ list: async () => ({ items: rows }), searchStream: () => assert.fail("global search called") }, {
     archivedSessionIds: () => ["archived"], pinnedSessionIds: () => ["mine"],
-    scopedSearch: { searchSessions: async ({ query, sessionFilters, cursor }) => {
-      const allowed = sessionFilters[0].values;
-      calls.push({ query, allowed, cursor });
-      const [prior, offset] = cursor?.split(":").map(Number) ?? [generation, 0];
-      if (prior !== generation) throw Object.assign(new Error(), { code: "SESSION_QUERY_STALE_CURSOR" });
-      const matches = ranking.filter((id) => allowed.includes(id));
-      return { items: matches.slice(offset, offset + 1).map((id) => ({ header: { id } })),
-        ...(offset + 1 < matches.length ? { nextCursor: `${generation}:${offset + 1}` } : {}) };
-    } },
+    scopedSearch: scopedProvider(async function* ({ query, includeSessionIds: allowed, excludeSessionIds: seen = [] }, { continuation }) {
+      calls.push({ query, allowed, seen, continuation });
+      const matches = ranking.filter((id) => allowed.includes(id) && !seen.includes(id));
+      yield { type: "matches", items: matches.slice(0, 1).map(summary) };
+      yield { type: "done", hasMore: matches.length > 1, complete: true };
+    }),
   });
   const allowed = new Set(["archived", "shared", "mine"]), alice = scope("alice", allowed);
   const args = { query: "hit" };
   const first = await service.search(args, alice);
-  assert.deepEqual(calls[0], { query: "hit", allowed: ["mine", "shared"], cursor: undefined });
+  assert.deepEqual(calls[0], { query: "hit", allowed: ["mine", "shared"], seen: [], continuation: false });
   assert.deepEqual(ids(first.items), ["shared"]);
   assert.equal(first.hasMore, true);
   assert.ok(first.nextCursor);
   const next = { ...args, cursor: first.nextCursor };
   const restart = (error) => error.code === "protocol/args-invalid" && error.details?.restart === true;
   await assert.rejects(service.search(next, scope("bob", allowed)), restart);
-  await assert.rejects(service.search(next, scope("alice", allowed, undefined, 2)), restart);
   await assert.rejects(service.search({ ...next, query: "different" }, alice), restart);
   await assert.rejects(service.search({ ...next, archived: "show" }, alice), restart);
-  generation += 1;
   ranking = ["archived", "shared", "hidden", "mine"];
   const last = await service.search(next, alice);
+  assert.deepEqual(calls[1], { query: "hit", allowed: ["mine", "shared"], seen: ["shared"], continuation: true });
   assert.deepEqual(ids(last.items), ["mine"]);
   assert.equal(last.items[0].pinned, true);
   assert.equal(last.hasMore, false);
   assert.equal(last.nextCursor, undefined);
-  generation += 1;
-  ranking = ["archived", "mine", "hidden", "shared"];
+  await assert.rejects(service.search(next, scope("alice", allowed, undefined, 2)), restart);
   await assert.rejects(service.search(next, alice), restart);
   const archived = await service.search({ ...args, archived: "only" }, alice);
   assert.deepEqual(ids(archived.items), ["archived"]);
   assert.equal(archived.hasMore, false);
-  const unavailable = new SessionService({ search: () => assert.fail("global search called") });
+  const unavailable = new SessionService({ searchStream: () => assert.fail("global search called") });
   assert.equal(unavailable.scopedSearchAvailable, false);
-  await assert.rejects(unavailable.search(args, alice), { code: "protocol/unknown-method" });
+  await assert.rejects(unavailable.search(args, alice), { code: "capability/unavailable" });
 });
 
-test("scoped search continues through the frame budget before advancing the provider cursor", async () => {
+test("scoped search drains the frame budget before advancing the provider exclusion set", async () => {
   const rows = ["a", "b", "c"].map((id) => ({ ...summary(id), cwd: `/${"abc".repeat(600)}` }));
-  const hostCursors = [];
+  const hostExclusions = [];
   const service = new SessionService({ list: async () => ({ items: rows }) }, {
     maxFrameBytes: 3000,
-    scopedSearch: { searchSessions: async ({ cursor }) => {
-      hostCursors.push(cursor);
-      return cursor === "host-second-page" ? { items: [{ header: { id: "c" } }] }
-        : { items: [{ header: { id: "a" } }, { header: { id: "b" } }], nextCursor: "host-second-page" };
-    } },
+    scopedSearch: scopedProvider(async function* ({ excludeSessionIds }) {
+      hostExclusions.push(excludeSessionIds);
+      yield { type: "matches", items: excludeSessionIds ? [summary("c")] : [summary("a"), summary("b")] };
+      yield { type: "done", hasMore: !excludeSessionIds, complete: true };
+    }),
   });
   const alice = scope("alice", new Set(ids(rows)));
   const first = await service.search({ query: "hit" }, alice);
@@ -136,14 +135,19 @@ test("scoped search continues through the frame budget before advancing the prov
   const last = await service.search({ query: "hit", cursor: second.nextCursor }, alice);
   assert.deepEqual([first, second, last].map((page) => ids(page.items)), [["a"], ["b"], ["c"]]);
   assert.deepEqual([first, second, last].map((page) => page.hasMore), [true, true, false]);
-  assert.deepEqual(hostCursors, [undefined, "host-second-page"]);
+  assert.deepEqual(hostExclusions, [undefined, ["a", "b"]]);
 });
 
 test("scoped search rechecks authorization while the host query is in flight", async () => {
   const started = deferred(), finish = deferred();
   let authorized = true;
   const service = new SessionService({ list: async () => ({ items: [summary("session")] }) }, {
-    scopedSearch: { searchSessions: async () => { started.resolve(); await finish.promise; return { items: [{ header: { id: "session" } }] }; } },
+    scopedSearch: scopedProvider(async function* () {
+      started.resolve();
+      await finish.promise;
+      yield { type: "matches", items: [summary("session")] };
+      yield { type: "done", hasMore: false, complete: true };
+    }),
   });
   const searching = service.search({ query: "text" }, scope("alice", new Set(["session"]), () => { if (!authorized) throw denied(); }));
   await started.promise;
@@ -256,18 +260,16 @@ test("pending snapshots, broadcasts and revisions only describe the recipient pr
   manager.dispose();
 });
 
-test("pending answer revoke during resolveAgent stops the actual side effect", async () => {
+test("pending answer revoke while checking the question projection stops the actual side effect", async () => {
   const resolving = deferred(), resolved = deferred();
   let allowed = true, answers = 0;
   const { manager } = pendingHarness({
-    sessions: { resolveAgent: async () => { resolving.resolve(); return resolved.promise; }, projections: async () => ({}) },
+    sessions: { projections: async () => { resolving.resolve(); return resolved.promise; } },
+    activeAgent: id => ({ id, session: { id } }),
     userQuestions: { answer: () => { answers += 1; return true; } },
   });
   manager.onWaterfall({ type: "waterfall", event: "user-questions/request", eventId: "question", agentId: "acl",
     request: { questions: [{ id: "q", question: "Answer?", options: [{ label: "A" }] }], wait: { callId: "c", timed: true } },
-  });
-  manager.onSessionEvent("acl", { type: "tool/result", seq: 1, time: 0,
-    data: { message: { toolCallId: "c", content: [{ type: "text", text: '{"pending":true}' }] } },
   });
   const { pendingId } = manager.list().items[0];
   const payload = { answers: [{ id: "q", selected: ["A"] }] };
@@ -275,7 +277,8 @@ test("pending answer revoke during resolveAgent stops the actual side effect", a
   await resolving.promise;
   const rejection = assert.rejects(answer, isDenied);
   allowed = false;
-  resolved.resolve({ id: "agent" });
+  resolved.resolve({ kind: "sequenced", asOfSeq: 1,
+    values: { userQuestions: { active: [{ callId: "c", state: "continued" }], settled: [] } } });
   await rejection;
   assert.equal(answers, 0);
   const retry = await manager.respond("other", "other", pendingId, "question", payload, () => {});
@@ -346,7 +349,9 @@ test("scoped workspace receipts preserve hidden order and recheck before the hos
   const save = deferred();
   let order = ["hidden", "visible", "anchor"], allowed = true, inserted = 0;
   const registry = {
-    list: () => [{ id: "project", title: "Project", path: "/private", createdAt: 1, updatedAt: 1, sessionIds: order }],
+    list: () => [{ id: "project", title: "Project", defaultEnvironmentId: "env", createdAt: 1, updatedAt: 1, sessionIds: order }],
+    get() { return this.list()[0]; }, resolveBySession() { return this.get(); },
+    environments: { get: () => ({ id: 'env', resources: [{ kind: 'dir', path: '/private' }] }), mainDirectory: () => '/private' },
     archivedSessionIds: ["hidden"], pinnedSessionIds: ["hidden"],
   };
   const controller = {
@@ -449,6 +454,7 @@ test("file retirement stops a queued read and prevents release of late bytes for
   const reading = deferred(), done = deferred();
   const logReads = [];
   const file = new FileService({
+    workspaceRoot: async () => '/workspace',
     sessions: {
       list: async () => ({ items: [summary("lost"), summary("kept")] }),
       page: async ({ sessionId }) => {

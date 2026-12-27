@@ -4,6 +4,7 @@ import { platformCanonicalJson } from "./platform-sign.js";
 import { signBytes } from "./sign.js";
 import { b64urlDecode, b64urlEncode, utf8 } from "./util.js";
 export const RELEASE_MANIFEST_VERSION = 'dshmobile/release-manifest/v1';
+export const BRIDGE_RELEASE_DSH = '0.4.0-rc.1';
 const versionPattern = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
 const github = 'https://github.com/Nomit8088/dsh-mobie-control/releases/download/bridge%2Fv';
 const positive = (x) => platformInteger(x) && Number(x) > 0;
@@ -47,7 +48,7 @@ function validBody(value, signed) {
         reference: x => typeof x === 'string', sha256: x => typeof x === 'string',
         ...(bridge || Object.hasOwn(body, 'sizeBytes') ? { sizeBytes: positive } : {}),
         compatibility: c => bridge ? platformExact(c, {
-            protocol: token, dsh: x => typeof x === 'string' && x.length <= 128 && /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(x),
+            protocol: token, dsh: x => x === BRIDGE_RELEASE_DSH,
             ...(c && Object.hasOwn(c, 'capabilities') ? { capabilities } : {}),
         }) : platformExact(c, { protocol: token, capabilities, minDatabaseVersion: positive }),
         issuedAt: positive, expiresAt: positive,

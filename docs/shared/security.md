@@ -26,9 +26,13 @@ GitLab 链接和路径查询须在同一授权实例按数字项目号读取项�
 
 ## 工作台会话协作授权
 
-[时间线、Agent Team 与子代理发信](protocol.md#工作台会话协作)只向独占实例所有者的已授权工作台连接开放。Bridge 复核账号、当前策略、协商方法与主会话可见性，响应返回前再次检查授权。共享实例中的会话所有者、Bot 调度连接及仅有活动读取权的设备均不会因此取得协作写权限。
+[时间线、Agent Team 与子代理发信](protocol.md#工作台会话协作)只向独占实例所有者的已授权工作台连接开放。Bridge 复核当前策略、已协商方法和实际服务。读取要求 `session.read`，写入还需 `session.create`。目标主会话须可见、非空白且未归档，返回前再核权。共享实例中的会话所有者、Bot 调度连接及仅有活动读取权的设备均不会因此取得协作写权限。Bot 查询另受[只读投影授权](timeline-progress.md#10-a2a-timeline-读取安全边界)约束。
 
-子代理直发调用宿主的用户消息入口。Bridge 重新读取主会话名册，沿目标父链逐层核对深度、归属和归档状态，拒绝路径不完整、跨树或不可接续的目标。切换 Team 模式不授予发信权。讨论可能触发主会话工作，直发可能唤醒子代理，均沿用宿主权限与审批机制。
+RC1 将工作区归属和执行环境分开。发送、队列和配置写入、Team 或 Timeline 更新、工作区审阅和交付物读取均须核对[会话环境](../../packages/dsh-mobile-bridge/src/workspace-environment.ts)。Bridge 按同一事件截点核实目录、执行主机、环境选择和沙箱可写范围。已登记会话还须唯一归属工作区，实际目录须与默认环境的本机单目录吻合。未分组会话须能证明独立的本机目录。缺失或过期的状态、远程主机、额外可写根、目录被替换或归属变化均拒绝。授权有效不能弥补环境证据缺失。
+
+[子代理历史与直发](../../packages/dsh-mobile-bridge/src/activity.ts)每次按宿主名册核对整条父链、深度及可见性。历史只返回子代理自身描述事件之后的记录，排除继承的历史和排队输入。直发仅允许未归档的 `continuable` 目标，逐级核对会话仍有效且与根会话使用同一执行环境，再调用宿主用户消息入口。切换 Team 模式不授予发信权。讨论可能触发主会话工作，直发可能唤醒子代理，均沿用宿主权限与审批机制。
+
+作业列表、输出读取和终止均要求宿主记录的 `owner` 与目标会话完全相同，并排除 `attached: true` 作业。仅持有作业 ID、能访问父会话或已协商读取输出，都不能授权跨会话终止作业。
 
 ## 任务话题隔离
 
@@ -128,7 +132,9 @@ Bridge 只在固定所有者的独占实例、成员有效且没有 `botHostGran
 ## Bridge 管理面与连接边界
 
 - 业务 WebSocket 仅在 `/mobile/v3` 上接受平台授权连接；`/mobile/v2` 与本机扫码配对/网页管理入口已移除。
-- 本机 admin 仅监听 loopback，并通过 `admin.token` Bearer/query 鉴权开放 JSON 诊断（`/admin/health`、`/admin/info`、`/admin/debug`）。见[Admin 服务](../../packages/dsh-mobile-bridge/src/admin.ts)与[兼容规则](compatibility.md)。
+- [本机管理服务](../../packages/dsh-mobile-bridge/src/admin.ts)只在回环地址开放 `/admin/health`、`/admin/info` 和 `/admin/debug`。令牌从 Bridge 数据目录的 `admin.token` 读取，启动日志只报告端口，不打印带令牌的链接。接口支持 Bearer 和查询参数，诊断时优先通过请求头传入，避免令牌进入浏览历史、截图和日志。见[令牌存储](../../packages/dsh-mobile-bridge/src/admin-token.ts)。
+- [宿主事件客户端](../../packages/dsh-mobile-bridge/src/owner-client.ts)只从当前 `webServer` 的 `webserver/entry-url` 选取唯一、同源且 `open: true` 的 `dsh web` 入口。在本机交换用于回答交互的 Cookie，启动令牌和 Cookie 均不交给手机。入口缺失、歧义或跨源时停止本次连接。
+- [审批和提问](../../packages/dsh-mobile-bridge/src/pending.ts)按原事项、当前会话与连接代次复核。新提交的单次放行和问题答复还须核实本机执行环境。明确拒绝审批仍需当前授权，无需为拒绝补建执行环境。超时后转入 `continued` 的问题只交给原会话当前活动的 Agent，须有已核实的 `callId`。`queued` 仅表示已入队，结算未知时按原操作查证，不重投。
 
 ## App 内嵌 Tailscale
 
@@ -296,17 +302,21 @@ bridge 的持久 JSON 包含主机私钥、TLS 材料及绑定信息；POSIX 权
 
 托管会话的模型更新和宿主命令执行按当前连接和会话授权派发。共享会话由当前所有者提交，原操作 ID 记录在账本中，结果未知时保持原结算记录。命令只接受宿主登记的名称和该命令的参数，目录只公开可用元数据。手机附件使用 Android 系统选择器或相机，上传按连接、设备、会话与当前权限校验。
 
-主机交付物通过 `sessionId + seq + index` 寻址，共享电脑上 App 拒绝读取工作区外或未知位置的文件；独享电脑只有一位所有者，不做此限制，也不弹确认；它与模型访问手机文件的授权是两个方向的流程。日志不应写入私钥、令牌、配对码或会话正文；历史 `.tmp` 文件可能包含实测数据，不进入发布包。
+主机交付物通过 `sessionId + seq + index` 寻址。[Bridge](../../packages/dsh-mobile-bridge/src/files.ts) 从会话 `present` 事件解析文件，核实普通文件、解析后的路径、版本和大小，拒绝替换链接或拼接不同版本。手机不能提交任意主机路径。模型访问手机文件另行授权。日志不应写入私钥、令牌、配对码或会话正文。历史 `.tmp` 文件可能包含实测数据，不进入发布包。
 
-输入引用限签名策略确认的固定所有者连接，返回宿主候选的标签和插入文本。回合 diff 限独占连接或已有的独立 operator 绑定，按宿主的会话事件和文件索引读取，经工作区相对路径过滤和响应预算限制。工作区累计 Git Diff（`workspace/git-diff`）与只读文件树（`workspace/tree`）同样仅限独占连接开放（不进入共享模式方法白名单），严格限定在已授权会话的工作区 `cwd` 之内：Git 命令一律经无 shell 拼接的 `execFile("git", ...)` 加 `--` 与超时预算执行；目录遍历与文件读取经逐段 `lstat`、`realpath` containment 与 `O_NOFOLLOW` + `fstat` 防止符号链接与 TOCTOU 逃逸，屏蔽 `.git`，并显式拒绝二进制与超限（256 KiB）文件而不静默截断。共享连接及不具备相应能力的实例不提供这些 RPC。
+共享模式下，`file/stat` 可报告文件位置。[App](../../apps/mobile/src/store/platform-business/files.ts) 只在 `inWorkspace: true` 时继续读取。[Bridge](../../packages/dsh-mobile-bridge/src/bridge.ts) 按连接模式设置 `requireWorkspace`，在读取原文、定位预览和资源根文件时独立复核。工作区外或位置未知的请求即使跳过 App 检查也返回 `permission/denied`。独占模式允许读取工作区外已声明的交付物，仍须验证会话与声明。见[共享请求回归](../../packages/dsh-mobile-bridge/test/phase-d-dispatcher.test.mjs)。
+
+输入引用限签名策略确认的固定所有者连接，返回宿主候选的标签和插入文本。[回合差异](../../packages/dsh-mobile-bridge/src/turn-diff.ts)、工作区累计 Git 差异和只读文件树只对协商对应能力的独占工作台连接开放。回合差异按会话、事件序号与文件索引读取，过滤相对路径并限制响应大小。异步读取后再次核对宿主服务、快照文件和路径。
+
+[工作区审阅](../../packages/dsh-mobile-bridge/src/workspace-review.ts)将可读内容限定在会话核实的本机目录内。文件树逐段检查路径，屏蔽 `.git`，拒绝链接越界、二进制和超过 256 KiB 的文本读取。Git 使用仓库和公共 Git 目录之外的绝对可执行路径，核实工作树与元数据的对应关系。命令以受限环境和固定选项运行，禁用钩子、外部差异程序和按需拉取。仓库配置含过滤器、外部配置引用或无法核实的重定向时拒绝读取，调用前后校验权限与关键元数据。
 
 宿主机本地开发服务预览（`dev-preview/v1`）同样严格限于独占 `mobile/v3` 连接。Bridge 仅代理宿主机字面量 loopback（`127.0.0.1` / `::1`）上落在允许范围内且不在不可绕过硬禁止列表中的端口（硬禁止覆盖 `< 1024` 特权端口、Bridge TLS/admin 端口、DSH `webServer` 端口、Gateway 端口及常见本机数据库/Docker/ADB/Tailscale 端口，任何配置不可覆盖）；每次代理 HTTP 请求与 WebSocket 升级均通过 `timingSafeEqual` 校验单端口绑定的短期令牌并同步复核连接代次与当前平台准入，禁用自动跳转并拦截跨端口或外域 `3xx` 重定向，且限制请求体（4 MiB）、响应体（16 MiB）、并发数与超时；断连、被替换、登出、失权、会话归档或关闭预览时立即撤销令牌并销毁活跃套接字。Android 端通过原生每会话一次性 `127.0.0.1:<ephemeralPort>` 本地回环桥转发至已验证 `VerifiedPlatformBinding` 的 Tailnet HTTPS/WSS + SPKI 端点：以单次消费 256-bit Bootstrap Nonce 换取 `HttpOnly; SameSite=Strict` 会话 Cookie 防止本机其他应用探测，转发前剥离内部 Cookie 并由原生层注入 Bridge 令牌（网页 JS 不可见）；Android 网络安全配置仅对 `127.0.0.1` 单域名放行明文而保持全局 `cleartextTrafficPermitted="false"`；预览 WebView 严格锁定当前本地 origin，拒绝外域与 `file://`/`content://`/`intent://`/`javascript:` 导航；截屏回传仅将压缩后的 JPEG 写入应用缓存草稿附件区，绝不自动静默发送。
 
-交付物扩展的 `file/resource` 只接受声明坐标和受限相对路径：HTML/Markdown 根文件目录及子目录中的指定类型可读，拒绝上级目录、绝对路径、协议、特殊编码和符号链接越界。`file/preview` 在原文件读授权后调用宿主 Office 转换；缓存按连接/绑定/源版本/转换 generation 隔离，逐窗口和转换发布前复核授权、证书、epoch、操作生命周期与源版本，取消/断连释放。共享电脑上工作区外检查同样先于任何资源或转换读取。接口和限额集中在[文件协议](protocol.md#511-交付物文件读取s16主机手机字节通道)。
+交付物扩展的 `file/resource` 只接受声明坐标和受限相对路径。HTML/Markdown 根文件目录及子目录中的指定类型可读，拒绝上级目录、绝对路径、协议、特殊编码和符号链接越界。`file/preview` 依赖 `officeKit.convert` 和非空 `generation`。Bridge 在转换和使用缓存前都验证原文件读取权，向转换器提供受限的分块读取回调。缓存按连接、绑定、声明坐标、源版本和转换代次隔离。逐窗口核权，转换发布前复查源文件、代次和 PDF 头，断连或撤权时退役对应结果。见[预览实现](../../packages/dsh-mobile-bridge/src/file-preview.ts)和[文件协议](protocol.md#511-交付物文件读取s16主机手机字节通道)。
 
 App 离线 WebView 的资源发现阶段仅解析 DOM，随机 nonce 校验清单；完成后用新的实例渲染，不挂原生消息处理器。交互 HTML 只授予脚本沙箱权限，不授予同源或手机能力；SVG 只进入图片上下文。所有查看器禁外网、外部导航和任意本地文件访问，正文不进入凭据/手机工具桥。查看器的 DOM/Worker 内存预算不等于进程硬隔离配额，真实 Android 内存和生命周期需设备验收。
 
-历史消息图片采用独立可选 `session/attachment`，以会话持久 SHA-256 图片引用寻址；宿主先证明该会话引用图片，bridge 再校验媒体类型、大小、像素、canonical base64 与摘要。拒绝上传句柄和任意路径，不将内容转入 prompt。缓存按连接、设备、绑定、代次、会话及图片 ID 隔离，短时缓存入口承接宿主的引用证明；每个窗口在派发及异步完成后复核绑定、operator、证书、epoch和连接身份，断连或停止清理缓存并拒绝迟到结果。宿主当前一次返回完整图像，bridge 的分片只约束出站帧；全局并发与缓存预算见[协议 §5.10.5](protocol.md#5105-历史消息图片读取可选-sessionattachment)。
+历史消息图片采用可选 `session/attachment`。RC1 的 `attachment` 可按持久引用直接读取字节，单凭图片摘要无法证明会话归属。缓存未命中时，[Bridge](../../packages/dsh-mobile-bridge/src/session-attachment.ts) 必须先从指定会话的 `events` 按固定截点逐页回查 `user/message`，找到对应的图片引用才可请求完整图像。分页异常、引用缺失、上传句柄或路径均不放行。Bridge 校验媒体类型、大小、像素、规范 Base64 与 SHA-256 摘要，按连接、设备、绑定、代次、会话及图片 ID 短时缓存。每个窗口复核身份和当前授权，断连或会话停止时清理并拒绝迟到结果。分片只限制手机侧出站帧。见[协议 §5.10.5](protocol.md#5105-历史消息图片读取可选-sessionattachment)。
 
 ## 会话目标管理
 
@@ -316,7 +326,7 @@ App 离线 WebView 的资源发现阶段仅解析 DOM，随机 nonce 校验清�
 
 ## 定时计划与可信插件交互
 
-计划读写沿用当前绑定、证书、authEpoch及实际连接校验，写入额外要求 operator；异步完成后再次校验，旧连接结果不进入新电脑范围。手机只管理已有计划，所有变更带原 session/id、完整规则记录和状态做 CAS，冲突不覆盖。立即运行在原会话投递，可能启动模型及工具；accepted 和 history 仅证明 durable inbox 接收。Host 扩展先持久预留 requestId 才尝试投递，unknown 保留去重且不自动另起 ID，不以“结果未知”当作未发生；删除计划不撤回已排队消息。安装和数据迁移边界见[兼容说明](compatibility.md#定时计划与插件交互)。
+DSH `0.4.0-rc.1` 的原生计划目录覆盖整台主机。计划 ID 无法证明每次投递归属目标会话，也不能满足原移动协议对规则和状态的完整比较条件。因此[工作台计划服务](../../packages/dsh-mobile-bridge/src/schedules.ts)关闭全部 `schedule/*` 读写能力，直调也拒绝。独占所有者、已知 ID、旧扩展和宿主已加载原生计划服务均不构成例外。独立 Bot 定时任务仍按节点权限与预算处理。
 
 `mobileInteractions` 只供可信宿主插件注册 handler，bridge 为已注册卡片签发 viewId/token 租约并绑定设备、实际 transport、会话及注册生命周期，actionId 必须属于该注册定义；工具结果 metadata、模型文字或自报 pluginId 不授予执行权。bridge 在读/调用前后核对 operator、会话可见性与原 Agent 身份；不把隐藏、空白、子代理或归档会话当成可操作对象。字段使用文本、单/多选和确认的闭合 schema，required confirm 必须为 true；不执行 URL、命令或下发的 JavaScript。
 

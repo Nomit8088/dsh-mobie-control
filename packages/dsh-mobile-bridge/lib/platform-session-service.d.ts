@@ -97,6 +97,8 @@ export declare class PlatformSessionService {
     view(actor: PlatformSessionActor, sessionId: string): PlatformSessionAccess | null;
     getAccess(actor: PlatformSessionActor, sessionId: string): PlatformSessionAccess;
     versionFor(actor: PlatformSessionActor, sessionId: string): string | null;
+    /** Only the host's confirmed deletion set can retire live grants. The replay ledger survives. */
+    retireDeletedSessions(sessionIds: readonly string[]): void;
     /** List fences track this account's effective visibility, avoiding unrelated retirement. */
     listRevision(actor: PlatformSessionActor): string;
     setAccess(actor: PlatformSessionActor, input: SessionAccessSetArgs, onFence?: (check: () => boolean) => void): Promise<PlatformSessionAccess>;

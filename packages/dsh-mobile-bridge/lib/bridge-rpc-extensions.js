@@ -162,16 +162,35 @@ export async function dispatchExtensionRpc(ctx, connection, frame) {
             return makeResOk(id, {});
         case "pending/list":
             return makeResOk(id, ctx.pending().list(ctx.shared ? connection : undefined, ctx.listScope?.canRead));
-        case "approval/respond": {
-            const value = requireString(args, "value");
-            if (value !== "allowed-once" && value !== "rejected")
-                throw new BridgeError("protocol/args-invalid", "approval value must be allowed-once or rejected");
-            return makeResOk(id, await ctx.pending().respond(connection.deviceId ?? "", connection.bindingId, requireString(args, "pendingId"), "approval", { value }));
-        }
+        case "approval/respond":
         case "question/respond": {
+            const pendingId = requireString(args, "pendingId");
+            const sessionId = optionalString(args, "sessionId");
+            const guard = ctx.objectGuard;
+            if (!guard)
+                throw new BridgeError("permission/denied");
+            let check = guard;
+            const authorize = (actual) => {
+                check();
+                if (sessionId !== undefined && sessionId !== actual)
+                    throw new BridgeError("session/not-found");
+            };
+            const beforeAnswer = async (actual) => {
+                const local = await ctx.captureLocalScope(actual, guard);
+                check = local.check;
+                ctx.setResponseFence?.(frame, check);
+            };
+            const pending = ctx.pending();
+            const deviceId = connection.deviceId ?? "";
+            if (method === "approval/respond") {
+                const value = requireString(args, "value");
+                if (value !== "allowed-once" && value !== "rejected")
+                    throw new BridgeError("protocol/args-invalid", "approval value must be allowed-once or rejected");
+                return makeResOk(id, await pending.respond(deviceId, connection.bindingId, pendingId, "approval", { value }, authorize, undefined, value === "allowed-once" ? beforeAnswer : undefined));
+            }
             if (!Array.isArray(args.answers))
                 throw new BridgeError("protocol/args-invalid", "answers must be an array");
-            return makeResOk(id, await ctx.pending().respond(connection.deviceId ?? "", connection.bindingId, requireString(args, "pendingId"), "question", { answers: args.answers }));
+            return makeResOk(id, await pending.respond(deviceId, connection.bindingId, pendingId, "question", { answers: args.answers }, authorize, undefined, beforeAnswer));
         }
         case "dev-preview/ports":
         case "dev-preview/open":

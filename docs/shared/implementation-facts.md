@@ -1,10 +1,52 @@
 # Bridge 依赖的 DSH 宿主行为
 
-当前目标为 DSH `0.3.0-rc.4`，隔离核对 Cordis 4.2.1 和同版 JSONL。下文标注旧版本的观测仅供追溯。升级时核对实际安装产物、运行时服务和完整实例域。[兼容](compatibility.md) · [Bridge 开发](../bridge/development.md)
+当前源码仅支持 DSH `0.4.0-rc.1`、Cordis `4.3.0` 和 JSONL `0.4.0-rc.1`。CET-076 在 `da7c0146` 上开发，尚未发行。下文标注旧版本的观测仅供追溯。升级时核对实际安装产物、运行时服务和完整实例域。[兼容](compatibility.md) · [Bridge 开发](../bridge/development.md)
 
 启动检查分三层。启动器检查 `engines.dsh`，Bridge 另查 `profileContext.installAnchor`，历史域提供方还检查实际 JSONL 服务。插件管理器显示已启用时仍要检查运行阶段、监听状态与身份绑定。共存时服务名是 `sessionPersistence`，需同时验证安装包导出的类、所属 fiber 和物理根。若验证失败，保留宿主历史服务并拒发身份。`reflect._getImpl` 属于私有实现，升级应重跑真实共存、接管和卸载测试。
 
 在隔离目录设置 `DSH_PHASE_A_RUNTIME_ROOT`、`DSH_SKILL_RUNTIME_ROOT` 和 `DSH_SDK_ROOT` 指向 CLI 包根目录，再执行 `pnpm test:bridge`。原生工具使用 `ToolsService.setRoot(new NativeToolRegistry())`，按 Agent 作用域注册并经过宿主策略。验证历史目录时只使用独立 HOME 与测试会话，并单独以 Node 只读权限运行目录探针。
+
+## RC1 实装与原生能力对照
+
+### 实装范围
+
+2026-12-27，Mac mini 安装版 RC1 以独立 HOME、DSH 数据、临时目录和回环端口启动真实 Web profile。插件管理器安装一次性构建副本并启用提供方，未使用版本豁免。测试驱动只把业务监听限制到回环、取得已启动的 Bridge 实例并调用其业务方法。Web、Cordis、工作区、索引、持久化和 Office 服务均来自实装。没有连接正式平台、付费模型或真实手机。复验时不能复用在线实例、已有开发链接或正式凭据。
+
+1. 先查原生 JSONL 的物理根和删除能力，再装插件。两个插件条目均为 `active`，原生存储保持原实现。冷启动时原生行和提供方可并发注册，因此须在异步导入完成后再决定共存或接管。核对[提供方用例](../../packages/dsh-mobile-bridge/test/platform-provider.test.mjs)中的错误版本、跨安装链接、同根共存、不同根拒绝、代次变化与失效行为。
+2. 在临时目录创建工作区并改名，按 ID 创建两个会话，另以相同 `cwd` 建立一个未分组会话。用宿主 API 写入合成用户事件并落盘。重启后核对新代次、三条冷历史、固定截点和越界拒绝。查询后所有样本仍为冷态，owner 事件流已就绪。
+3. 普通同词查询返回三条。用临时 `AuthorityStore`、协调测试适配器和四个合成主体核对两个已编目的会话，只读甲、只读乙、空集、同时可读分别命中 1、1、0、2 条。共享检索过程中撤去甲的授权，在途请求被拒绝，再查仅见乙。此项只覆盖真实索引和本机授权计算。跨端续页、断流与重复终帧见[搜索回归](../../packages/dsh-mobile-bridge/test/cet076-search.test.mjs)。
+4. 另建可丢弃的会话并归档，写句柄占用时删除被后端拒绝。重启后该会话仍在，冷态删除触发停止和确认删除，其他会话保持。仅在收到确认集合后清除活动授权和订阅，保留操作账本。批量部分删除见[接线测试](../../packages/dsh-mobile-bridge/test/cet076-wiring.test.mjs)。
+5. 新建第二个临时工作区，改为同名，再通过 `environments.setResources` 将主目录设为首个工作区的目录。路径选择被拒绝，按两个 ID 分别创建时归属正确。给第二个环境增加一个根后，原读取凭据和新操作都被拒绝。还原目录不能复用先前凭据。无完成回合的空会话无法分叉，已完成回合的会话可分叉并保留归属。注销工作区后历史仍存在。
+6. 同一构建通过插件管理器热卸载、重装、重启、再次热卸载并重新启动原生 Web。每次卸载后旧租约均失效，原生存储实现保持，重启时无残留插件条目，三个样本仍可读，测试进程正常退出。最终 [Bridge 业务实现](../../packages/dsh-mobile-bridge/lib/bridge.js) SHA-256 为 `cb26f7f183135dc56d8455da641f625944226309884501ff660c800d8429e907`，与 Windows 重建产物相同。该摘要只标识入口文件。对隔离历史副本单独运行[只读目录探针](../../packages/dsh-mobile-bridge/test/platform-domain-catalog.test.mjs)，Node 仅准许读测试目录和实装包，8 条 v4 记录与后端一一对应，缺失、额外和异常均为 0。
+
+### 回归范围
+
+| 检查 | 结果及限制 |
+| --- | --- |
+| Windows 隔离工作树 | `pnpm build:bridge`、`pnpm typecheck:bridge` 通过。独立输出目录再编译，协议、Bridge、Gateway 分别 174、194、198 个文件逐字节一致。29 组 Bridge 专项 416 通过、1 跳过。Bot 通道真实目录夹具在两端均为 11/11。 |
+| Windows 发布与网关 | `pnpm test:gateway` 537 通过、5 跳过。仅测试进程将 Playwright 指向本机 Chrome，使用系统 tar。两项链接权限和三项 Android 签名工具检查跳过。`pnpm test:release` 61 通过，跳过 1 项非 Windows 分支。 |
+| Windows 全套 | `pnpm verify` 编译、仓库类型、App 类型通过，协议 395 通过、1 项创建符号链接遇 `EPERM`，后续串行步骤未运行。单跑 `pnpm test:bridge` 1,393 通过、112 失败、20 跳过。在 `da7c0146` 的独立归档副本和当前工作树分别重跑相关模块，112 个失败用例名称逐一相同，集中于 macOS 环境、子进程信号、权限、链接和行尾。`pnpm test:bridge:probe` 35 通过、14 失败，涉及 SQLite 临时文件占用、清理、链接及 `chmod` 语义。没有修改权限或跳过断言。 |
+| Mac 隔离副本 | `pnpm test:bridge` 1,524 通过、1 项只读目录探针另跑通过。`pnpm test:protocol` 396/396，`pnpm test:bridge:probe` 49/49。历史夹具副本缺少未使用的头像 Git 对象并有告警，两个指定历史归档与原仓库按 LF 导出的字节相同。`pnpm test:app` 2,411 通过、6 跳过，缺真实会话夹具和可选组件挂载条件。Bot 派发配置轮次测试 23/23。 |
+
+以上不覆盖 Linux 专用 P3 环境、生产账号或网络、真实设备、实际模型调用、正式 Bot 派发、签名发布及部署。跨平台补测不消除 Windows 的失败。
+
+### 采用的原生能力
+
+- 实装模型目录由 `modelController.catalog` 提供。删除 RC1 已无的旧目录回退，服务缺失时停止对应操作。模型和推理档位须属于当前会话可用集合。辅助模型可能为标题、翻译、Timeline 单独计费，迁移时核对凭据提供方与辅助模型设置，移除旧的 `reportReasoningEffort` 和 `compactionRetries`，核对工具注册表。未对在线配置做迁移。
+- `officeKit.convert` 用合成的 842 B DOCX 生成 22,027 B PDF，返回一个缺失字体。验证了取消、源版本变化、预览元数据、PDF 头和分块读取。直接转换首次约 3,786 ms，再次约 499 ms，缓存条件不同，不能据此推断加速。Bridge 在协商、转换与交付时检查服务代次，服务缺失时隐藏 PDF 转换。
+
+### 保留现有实现的依据
+
+以下为 Windows、Node `26.15.1`、隔离 RC1 SDK 的合成对照。各组使用同一输入，时间和进程峰值 RSS 为多次独立进程中位数。首次调用未清空系统文件缓存。字节数按各行注明的口径计量，不能相加，也不能当作物理磁盘 I/O 或真机传输实测。
+
+| 候选与口径 | 实测结果 | 取舍 |
+| --- | --- | --- |
+| 冷标题，48 条中 12 条可见，5 轮，2 并发，2 秒预算 | 现有、原生快照、仅补缺题、完整补扫依次为 369.94 / 263.20 / 372.40 / 621.78 ms，峰值 119.61 / 117.87 / 123.82 / 132.50 MiB，成功读取 94,878 / 81,680 / 107,255 / 176,558 B | 原生缺两条本人首行和空白证据，仅补缺题仍缺八条空白判定。保留授权后扫描，修复缓存复核超时和撤权回放。 |
+| 技能，4,096 事件、96 项、一个预设，6 轮 | 现有、冷态原生、激活后原生依次为 622.78 / 568.87 / 556.57 ms，峰值 118.93 / 120.58 / 119.32 MiB，日志与技能均读 1,809,411 B | 冷态漏报一个同名命令冲突，原生 95 项带路径，草稿预设和取消语义不同。保留命令目录与路径过滤。 |
+| 图片，2,048 × 1,536 PNG，102 块，模拟 Agent，7 对进程 | 现有与 `uploadImageStream` 从开始至受理为 1,835.73 / 1,027.86 ms，峰值 444.65 / 185.47 MiB。手机侧均为 13,292,756 B，宿主载荷为 13,292,756 / 9,969,565 B，归一化结果均为 2,241,209 B 且摘要一致 | 流式方案降低峰值，但首条消息会消耗回执，另一次请求无法复用。孤立回执模拟一天后仍可用，取消也可能残留。保留原上传时限及重试语义，用指定会话的用户消息证明历史引用。 |
+| 状态，4,096 摘要、128 活跃、32 可读，24 次变化间隔 5 秒，5 轮 | 列表、逐项 `state`、`observeState` 首读为 18.784 / 20.071 / 24.543 ms，全程 74.544 / 25.892 / 25.381 ms，峰值 95.746 / 90.258 / 88.719 MiB。头、投影和队列的逻辑输入为 6,577,060 / 2,432,084 / 1,396,836 B | 30 秒列表缓存有 12 次陈旧，观察能合并中间变化，但不能独立覆盖待办、新增、归档和权限变更。128 个可读目标各含 128 KiB 队列时，观察需 768 个监听、输入 21,381,540 B。保留 `follow`、事件补读和发布前核权。 |
+| 工作区文件，2,500 个同级文件，5 轮 | 现有与原生列名均读 32,500 B，返回 100 / 2,000 项，首读 556.14 / 3,221.02 ms，峰值 102,724 / 105,340 KiB。245,759 B 文本均扫描全文，13.59 / 23.97 ms，峰值 99,392 / 99,264 KiB | 原生允许越根、链接、`.git` 及超出手机上限的读取，丢末尾换行，大文件还可能截行。两条路径均不能仅凭路径识别硬链接。保留受限审查。单轮差异走 `workspaceChanges`，累计差异禁用外部程序、索引刷新与懒拉取，拒绝过滤器、配置包含、无法验证的 Git 目录和替代对象库。前后复核无法保证对抗任意并发替换。 |
+| Timeline，257 棵树对照 RC1 `measureAll` | 同层递归加权结果一致。权重 3 的组完成、权重 1 的任务未完成，合计 7,500 基点 | 只在对照时提取宿主计算函数，生产不深引私有实现。隔离 Web 无 Timeline 服务，团队服务存在。原生计划无法逐次证明投递目标，工作台相关入口关闭。 |
 
 ## P3-A 原生市场
 
@@ -47,7 +89,7 @@
 - Windows 安装版 DSH `0.3.0-rc.4` 的 `dsh-api-session-controller` 将非空输入标为 `source.kind=user`，空重试标为 `retry`。子代理发信和结束、后台任务、审批策略变化也能写入 `UserMessage`，来源分别为 `agent-message`、`subagent-settled`、`tool-jobs`、`user-approval`。App 按来源生成[可操作队列](protocol.md#513-运行中发送与队列更新)，保留原始列表供增量更新。
 - 同版 `dsh-agent-team` 的 `setEnabled` 在开关变化时先追加 `team/mode {enabled}`，再等待持久化。App 对该事件静默处理，沿用[会话协作](protocol.md#工作台会话协作)的状态回读。
 - `ctx.sessions` 用于声明会话扩展。Bridge 的业务调用使用 `ctx.sessionController`。从 Cordis 服务取出方法时保留接收者；可选服务按运行时能力检查。
-- `prompt` 成功表示受理，生成和工具执行另由事件驱动。`cancel` 停止当前回合。`page` 提供持久事件分页，`follow` 先交付基线，再推送新事件与当前 assistant 流。后者是按回合/流和代次分段的临时投影，完整历史以持久事件为准。
+- `prompt` 成功表示受理，生成和工具执行另由事件驱动。`cancel` 停止当前回合，队列可能仍在。RC1 的 `events` 提供持久事件分页，Bridge 的内部 `page` 保留首个截点。空快照截点为 `-1`。`follow` 先交付基线，再推送新事件与当前 assistant 流。后者是按回合、流和代次分段的临时投影，完整历史以持久事件为准。
 - 重连从新快照和可读分页恢复。宿主不公开支持按任意 `lastSeq` 订阅历史尾部；流断口用新流基线处理。`control` 和 `projections` 提供当前状态，API 的字段及可选行为见[业务协议](protocol.md)。
 - 搜索沿用宿主相关度；分叉由宿主建立新会话，已显示列表不能据以确认一次丢失响应的创建或分叉。平台的原操作证据及隔离见[平台协议](platform.md#共享会话与原操作)。
 
@@ -75,7 +117,7 @@
 
 Host approval / question 服务负责 pending 仲裁，Bridge 通过宿主内部 loopback 的 `$events` 注册远端 owner 参与仲裁。宿主的持久会话事件才提供已解决的证据。`$events` 取消消息可来自 claimant 手动响应、归属变化或失效；Bridge 先等待可靠投影或持久事件，再结算，无法确认时保留不确定状态。`open` 提问从待答仲裁回答，进入 `continued` 后使用 `userQuestions.answer`，同一个请求只在实际权威状态下回答。
 
-宿主 web owner 会话与手机业务身份独立。精确的 `/` 用于 owner cookie 引导，不将本地引导凭据放进手机连接。宿主 API 与 owner 连接服务的监听范围须按实际 profile 验证。见 [Bridge 组装](../../packages/dsh-mobile-bridge/src/bridge.ts)及[业务协议](protocol.md#7-pending-交互审批与提问)。
+宿主 Web owner 会话与手机业务身份独立。RC1 从同源的 `webserver/entry-url` 贡献中选取唯一 Web 入口，通过回环 `/connect` 建立会话。不要转发引导凭据或打印带令牌的 URL。宿主 API 与 owner 连接服务的监听范围须按实际 profile 验证。见 [Bridge 组装](../../packages/dsh-mobile-bridge/src/bridge.ts)及[业务协议](protocol.md#7-pending-交互审批与提问)。
 
 ## 工作区
 
@@ -85,7 +127,7 @@ Host approval / question 服务负责 pending 仲裁，Bridge 通过宿主内部
 
 - DSH bundle 需要有效包名、入口和已发射的 JS。加载器优先默认导出再查找命名导出；配置通过当前 entry ID 查找。Cordis 的 scoped 设置由原接收者的 `.get()` 读取。插件元数据和前端配置入口见 [Bridge 包](../../packages/dsh-mobile-bridge/package.json)与[Bridge 开发](../bridge/development.md)。
 - 文件附件经宿主 `fileUploads` 的流式接口生成 receipt，绑定 Agent 与 Session 后作为 prompt 文件 part 使用。图片 part、上传 receipt、宿主历史图片引用、`present` 交付物坐标各自应用其作用域。历史读取核对持久会话引用，交付物定位到实际事件和索引。见[业务协议](protocol.md)。
-- 固定 owner 需要实际加载的 provider、原物理历史目录、稳定域标识和当前 checkpoint。Cordis `4.0.x` 的服务实现记录直接给出所属 `fiber`，`4.1.x` 改为 `ctx.fiber`；provider 同时接受两种形态，仍要求归属为其挂载的 JSONL 子 fiber。旧宿主 `list()` 不返回 `location` 时按后端 `locate()` 补齐绝对产物路径再交给目录扫描；无法解析的行保持未匹配并阻断。物理域身份取 inode 与创建时间，不含会随挂载变化的 `st_dev`；旧记录在挂载号区间内核对同一 inode/创建时间后沿用原域 ID。受控组合的注册或进程测试仅覆盖其运行环境。共享、转换和跨写者恢复需要对应独立运行证据。[平台准入](platform.md#生产准入与验收)
+- 固定 owner 需要实际加载的 provider、原物理历史目录、稳定域标识和当前 checkpoint。仅认 Cordis `4.3.0` 的 `ctx.fiber` 所有者与实装 JSONL，目录扫描直接核对 `list()` 的 `location.path`。物理域身份取 inode 与创建时间，排除随挂载变化的 `st_dev`。受控组合的注册或进程测试仅覆盖其运行环境。共享、转换和跨写者恢复需要对应独立运行证据。[平台准入](platform.md#生产准入与验收)
 - 平台历史目录扫描只认日志代次 `session[.v3|.v4].jsonl[.zstd]` 和普通 `session.lock` 租约文件（`0.2.2` POSIX，后者不计入计数与指纹）；只有 `session.lock` 无日志仍按 `no-artifact` 阻断，别名/链接按 `aliased-artifact` 阻断。见[目录扫描](../../packages/dsh-mobile-bridge/src/platform-domain-catalog.ts)。
 
 ## 环境检测验证边界

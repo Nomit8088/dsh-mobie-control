@@ -6,13 +6,12 @@ import { join, parse, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import {
-  RELEASE_MANIFEST_VERSION, isReleaseReferenceAllowed, platformCanonicalJson,
+  BRIDGE_RELEASE_DSH as dsh, RELEASE_MANIFEST_VERSION, isReleaseReferenceAllowed, platformCanonicalJson,
 } from '../../packages/mobile-protocol/src/index.ts';
 import { runReleaseManifest } from './release-manifest.mjs';
 
 const repository = 'https://github.com/Nomit8088/dsh-mobie-control';
 const name = '@dsh-mobile/bridge';
-const dsh = '0.3.0-rc.4';
 const stable = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const fullCommit = /^[0-9a-f]{40}$/;
 const maxTar = 256 * 1024 * 1024;
@@ -74,14 +73,16 @@ function releaseFiles(repo, commit) {
 }
 
 function checkPackage(files) {
-  for (const path of ['package.json', 'cordis.patch.yml', 'client/index.js', 'lib/index.js', 'lib/types.js', 'lib/protocol/index.js']) {
+  for (const path of ['package.json', 'cordis.patch.yml', 'client/index.js', 'lib/index.js', 'lib/types.js', 'lib/host-version.js', 'lib/protocol/index.js']) {
     if (!files.get(path)?.length) throw new Error('Missing Bridge file');
   }
   const metadata = files.get('package.json');
   if (metadata.length > 1024 * 1024) throw new Error('Oversize package manifest');
   const pkg = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(metadata));
   const versions = [...files.get('lib/types.js').toString().matchAll(/export const BRIDGE_VERSION = ["']([^"']+)["'];/g)];
+  const hosts = [...files.get('lib/host-version.js').toString().matchAll(/^export const supportedDsh = ["']([^"']+)["'];$/gm)];
   if (pkg.name !== name || pkg.engines?.dsh !== dsh || pkg.type !== 'module' || pkg.main !== './lib/index.js'
+    || hosts.length !== 1 || hosts[0][1] !== dsh
     || versions.length !== 1 || versions[0][1] !== pkg.version || pkg.dsh?.manifestVersion !== 1
     || pkg.dsh.bundle?.patch?.length !== 1 || pkg.dsh.bundle.patch[0] !== './cordis.patch.yml'
     || pkg.exports?.['.']?.default !== pkg.main || pkg.exports['./client'] !== './client/index.js' || './src/*' in pkg.exports

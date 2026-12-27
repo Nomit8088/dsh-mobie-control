@@ -39,6 +39,7 @@ function fixture({ mode = "exclusive", fixedOwner = true, accountId = "owner", s
     get: name => sources ? services[name] : undefined,
   }, {});
   bridge.store = { current: { version: 3 } };
+  bridge.workspaces = { available: true, captureSessionEnvironment: async () => ({ identity: 'env' }), environmentCurrent: () => true };
   const policy = { mode, exclusiveOwnerAccountId: "owner", ...(fixedOwner ? { fixedOwnerDomainId: "domain" } : {}) };
   bridge.platformPlane = { admission: { recheckConnection: () => ({ admit: true }) }, authority: { effectivePolicy: () => policy } };
   const principal = { accountId };

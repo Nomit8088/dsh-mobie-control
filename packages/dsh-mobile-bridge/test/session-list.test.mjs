@@ -14,6 +14,23 @@ const ids = (value) => value.items.map((item) => item.sessionId);
 const deferred = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };
 const restart = (error) => error.code === "protocol/args-invalid" && error.retryable === true && error.details?.restart === true;
 
+function workspacesFor({ ownership, archived }) {
+  const workspaces = [...new Set(ownership.values())].map((id) => ({ id, title: id, defaultEnvironmentId: id,
+    sessionIds: [...ownership].filter(([, owner]) => owner === id).map(([sessionId]) => sessionId), createdAt: "1", updatedAt: "2" }));
+  const get = (id) => workspaces.find((workspace) => workspace.id === id);
+  return new WorkspaceService({
+    list: () => workspaces, get, resolveBySession: (id) => get(ownership.get(id)), archivedSessionIds: archived,
+    environments: { mainDirectory: (id) => `D:/${id}`, get: (id) => ({ id, resources: [{ kind: "dir", path: `D:/${id}` }] }) },
+  }, undefined);
+}
+
+function searchResults(rows, hasMore = false) {
+  return async function* () {
+    yield { type: "matches", items: rows.map(({ sessionId }) => ({ sessionId, snippet: "hit" })) };
+    yield { type: "done", available: true, complete: true, hasMore };
+  };
+}
+
 function fixture(options = {}, input = Array.from({ length: 123 }, (_, i) => row(`s${i}`))) {
   let now = 1000;
   let scans = 0;
@@ -25,7 +42,7 @@ function fixture(options = {}, input = Array.from({ length: 123 }, (_, i) => row
     fork: async () => ({ sessionId: "forked" }),
     rename: async () => ({ title: "renamed", seq: 1 }),
     prompt: async () => ({ accepted: true }),
-    search: async () => ({ items: [], hasMore: false }),
+    searchStream: searchResults([]),
   };
   const service = new SessionService(controller, {
     now: () => now,
@@ -53,7 +70,7 @@ test("confirmed blank visibility agrees across archive modes, pages, search and 
   f.organization.archived = ["archived-blank", "archived-nonblank", "archived-unknown"];
   f.organization.pinned = ["blank-titled"];
   f.organization.ownership = new Map(rows.map((item) => [item.sessionId, item.sessionId === "other-workspace" ? "w2" : "w1"]));
-  f.controller.search = async () => ({ items: rows.toReversed().map((item) => ({ sessionId: item.sessionId, snippet: "hit" })), hasMore: true });
+  f.controller.searchStream = searchResults(rows.toReversed(), true);
   const expectedByMode = {
     hide: ["nonblank-untitled", "unknown-untitled", "other-workspace"],
     show: ["nonblank-untitled", "unknown-untitled", "archived-nonblank", "archived-unknown", "other-workspace"],
@@ -79,10 +96,7 @@ test("confirmed blank visibility agrees across archive modes, pages, search and 
   assert.deepEqual(ids({ items: visible }), expectedByMode.hide);
   assert.equal(visible[0].blank, false);
   assert.equal(Object.hasOwn(visible[1], "blank"), false, "missing metadata remains unknown");
-  const workspaces = new WorkspaceService({
-    list: () => ["w1", "w2"].map((id) => ({ id, title: id, path: `D:/${id}`, createdAt: 1, updatedAt: 2 })),
-    archivedSessionIds: f.organization.archived,
-  }, undefined);
+  const workspaces = workspacesFor(f.organization);
   assert.deepEqual(workspaces.list(visible).items.map((item) => [item.workspaceId, item.sessionCount, item.runningCount]), [["w1", 2, 1], ["w2", 1, 0]]);
   const scoped = await f.service.listPage({ workspaceId: "w1" });
   assert.deepEqual(ids(scoped), ["nonblank-untitled", "unknown-untitled"]);
@@ -102,7 +116,7 @@ test("page-only recovery cannot reclassify false or unknown blank metadata or ex
     batches.push(ids({ items }));
     return { items: items.map((item) => ({ ...item, title: "recovered", blank: true })), pending: false };
   } } }, rows);
-  f.controller.search = async () => ({ items: rows.map((item) => ({ sessionId: item.sessionId })), hasMore: false });
+  f.controller.searchStream = searchResults(rows);
   assert.equal((await f.service.list()).items.length, 102);
   assert.equal((await f.service.listVisible()).length, 102);
   assert.equal((await f.service.search({ query: "hit" })).items.length, 102);
@@ -123,7 +137,7 @@ test("workspace counts, legacy list and first page share a concurrent scan and s
   let enrichCalls = 0;
   const f = fixture({ summaryEnricher: { enrich: async (items) => { enrichCalls += 1; return { items: [...items], pending: false }; } } });
   const [visible, legacy, page] = await Promise.all([f.service.listVisible(), f.service.list(), f.service.listPage()]);
-  const workspaces = new WorkspaceService({ list: () => [], archivedSessionIds: [] }, undefined);
+  const workspaces = workspacesFor(f.organization);
   assert.deepEqual(workspaces.list(visible).items, []);
   assert.equal(f.scans, 1);
   assert.equal(legacy.items.length, 123);
@@ -265,7 +279,7 @@ test("limit is bounded and every successful content mutation expires cached rows
 
 test("search joins snippets with summaries and preserves relevance and subagent filtering", async () => {
   const f = fixture({}, [row("s0", "zero"), row("s1", "one"), { ...row("child"), origin: "subagent" }]);
-  f.controller.search = async () => ({ items: [{ sessionId: "s1", snippet: "hit" }, { sessionId: "child", snippet: "hit" }, { sessionId: "s0", snippet: "hit" }], hasMore: true });
+  f.controller.searchStream = searchResults([row("s1"), row("child"), row("s0")], true);
   const value = await f.service.search({ query: "hit" });
   assert.deepEqual(ids(value), ["s1", "s0"]);
   assert.deepEqual(value.items.map((item) => item.title), ["one", "zero"]);
@@ -312,10 +326,7 @@ test("workspace/list counts and two different workspace pages share one cached s
   const { rows, ownership } = workspaceRows(3);
   const f = fixture({}, rows);
   f.organization.ownership = ownership;
-  const workspaces = new WorkspaceService({
-    list: () => [{ id: "w0", title: "W0", path: "D:/w0", createdAt: 1, updatedAt: 2 }],
-    archivedSessionIds: [],
-  }, undefined);
+  const workspaces = workspacesFor(f.organization);
 
   // `workspace/list` reads counts from the scan, then a page reads rows from it.
   const visible = await f.service.listVisible();

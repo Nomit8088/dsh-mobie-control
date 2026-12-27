@@ -55,11 +55,15 @@ export class FilePreviewService {
   private readonly now: () => number;
   private readonly files: FileService;
   private readonly fs: FileSystemLike;
-  private readonly converter: OfficeConverterLike | undefined;
-  constructor(files: FileService, fs: FileSystemLike, converter?: OfficeConverterLike, now: () => number = Date.now) {
-    this.files = files; this.fs = fs; this.converter = converter; this.now = now;
+  private readonly resolveKit: () => OfficeConverterLike | undefined;
+  constructor(files: FileService, fs: FileSystemLike, converter?: OfficeConverterLike | (() => OfficeConverterLike | undefined), now: () => number = Date.now) {
+    this.files = files; this.fs = fs; this.resolveKit = typeof converter === 'function' ? converter : () => converter; this.now = now;
   }
-  get pdfAvailable(): boolean { return !!this.converter && typeof this.converter.convert === "function" && typeof this.converter.generation === "string"; }
+  get generation(): string | undefined {
+    const kit = this.resolveKit();
+    return typeof kit?.convert === 'function' && typeof kit.generation === 'string' && kit.generation ? kit.generation : undefined;
+  }
+  get pdfAvailable(): boolean { return this.generation !== undefined; }
 
   private start(ctx: PreviewContext, args: { sessionId: string; target: { seq: number; index: number } }, type: Pending["type"]): Pending {
     ctx.authorize();
@@ -87,7 +91,9 @@ export class FilePreviewService {
   }
   private async pdf(ctx: PreviewContext, args: FilePreviewArgs): Promise<PdfEntry> {
     if (args.format !== "pdf") throw new BridgeError("protocol/args-invalid");
-    if (!this.pdfAvailable) throw new BridgeError("file/unavailable");
+    const kit = this.resolveKit();
+    const generation = this.generation;
+    if (!kit || !generation || kit.generation !== generation) throw new BridgeError("file/unavailable");
     const operation = this.start(ctx, args, "pdf");
     const signal = operation.controller.signal;
     const key = ownerKey(ctx, args);
@@ -97,15 +103,15 @@ export class FilePreviewService {
       if (source.bytes > FILE_PREVIEW_LIMITS.maxBytes) throw new BridgeError("file/too-large");
       this.prune();
       const existing = this.cache.get(key);
-      if (existing && (existing.meta.sourceVersion !== source.version || existing.sourcePath !== source.path || existing.generation !== this.converter!.generation)) this.cache.delete(key);
+      if (generation !== this.generation) throw new BridgeError('file/conflict');
+      if (existing && (existing.meta.sourceVersion !== source.version || existing.sourcePath !== source.path || existing.generation !== generation)) this.cache.delete(key);
       const hit = this.cache.get(key);
       if (hit) { sameVersion(args.expectedVersion, hit.meta.version); cancelled(signal); ctx.authorize(); this.cache.delete(key); this.cache.set(key, hit); return hit; }
       // A prior PDF token is never reconstructed on another connection or after expiry.
       if (args.expectedVersion !== undefined) throw new BridgeError("file/conflict");
       if (this.conversions.has(key) || this.conversions.size >= FILE_PREVIEW_LIMITS.maxPending) throw new BridgeError("file/preview-busy");
-      const generation = this.converter!.generation;
       const work = (async (): Promise<PdfEntry> => {
-        const result = await this.converter!.convert({
+        const result = await kit.convert({
           extension: ext(source.path) as "doc", priority: "foreground",
           source: { key: JSON.stringify([ctx.connectionId, ctx.scope, args.sessionId, source.path]), version: source.version, bytes: source.bytes,
             read: async (readSignal, maxBytes) => {
@@ -125,7 +131,7 @@ export class FilePreviewService {
         }, signal);
         cancelled(signal); ctx.authorize();
         const current = await this.source(ctx, { ...args, expectedSourceVersion: source.version }, signal);
-        if (current.path !== source.path || generation !== this.converter!.generation || result.generation !== generation) throw new BridgeError("file/conflict");
+        if (current.path !== source.path || generation !== this.generation || result.generation !== generation) throw new BridgeError("file/conflict");
         if (result.pdf instanceof Uint8Array && result.pdf.length > FILE_PREVIEW_LIMITS.maxBytes) throw new BridgeError("file/too-large");
         if (!(result.pdf instanceof Uint8Array) || result.pdf.length < 5 || Buffer.from(result.pdf.subarray(0, 5)).toString() !== "%PDF-") throw new BridgeError("file/preview-failed", "invalid PDF output");
         const version = createHash("sha256").update(generation).update(source.version).update(result.pdf).digest("hex");
@@ -175,6 +181,7 @@ export class FilePreviewService {
     const root = await this.fs.resolve(directory, { signal });
     const target = await this.fs.resolve(relative, { cwd: directory, signal });
     if (!this.fs.contains(root, target)) throw new BridgeError("file/resource-forbidden");
+    if (this.fs.processPath(target) !== pathApi.resolve(directory, relative)) throw new BridgeError("file/resource-forbidden");
     const info = await this.fs.stat(target, signal);
     if (!info) throw new BridgeError("file/not-found");
     if (info.type !== "file") throw new BridgeError("file/not-regular-file");

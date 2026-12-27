@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes, sign, verify } from "node:crypto";
 import { once } from "node:events";
+import { realpathSync } from 'node:fs';
 import test from "node:test";
 import { WebSocket } from "ws";
 import {
@@ -103,8 +104,9 @@ test("Timeline read is negotiated independently from the legacy observe capabili
   const signed = f.lease();
   const base = f.offer(signed);
   const offer = { ...base, timeline: { capability: "bot/v1/dsh-timeline-read", scopeDigest: "c".repeat(64) } };
+  assert.equal(f.plane.createBotDshHandshake().offer(offer, true).code, 'protocol/bad-frame', 'observe alone cannot grant Timeline');
   const handshake = f.plane.createBotDshHandshake();
-  const challenge = checkChallenge(f, offer, handshake.offer(offer, true));
+  const challenge = checkChallenge(f, offer, handshake.offer(offer, true, false, false, true));
   const accepted = handshake.hello(hello(f, offer, challenge));
   assert.deepEqual(accepted, { lease: signed });
 
@@ -137,18 +139,19 @@ function bridgeFixture(f, t) {
   const createStarted = deferred();
   const createComplete = deferred();
   let delayCreate = false;
-  const rows = [1, 2].map(number => ({ sessionId: `s${number}`, title: `Project ${number}`, cwd: "/work/project", blank: false,
+  const project = realpathSync.native(process.cwd());
+  const rows = [1, 2].map(number => ({ sessionId: `s${number}`, title: `Project ${number}`, cwd: project, blank: false,
     projections: { values: { secret: "private projection" } } }));
   const records = [
     ["assistant/message", { message: { content: [{ type: "text", text: "answer" }, { type: "image", data: "private image" }] } }],
     ["tool/call", { arguments: "private tool arguments" }],
     ["approval/asked", { commandText: "private approval" }],
   ].map(([type, data], seq) => ({ type: "event", event: { type, data, seq, time: f.now } }));
-  const workspace = { id: "w1", path: "/work/project", title: "Project", sessionIds: ["s1", "s2"], createdAt: "today", updatedAt: "today" };
+  const workspace = { id: "w1", defaultEnvironmentId: 'env', title: "Project", sessionIds: ["s1", "s2"], createdAt: "today", updatedAt: "today" };
   const controller = {
     async list() { return { items: rows }; },
-    async search() { return { items: rows, hasMore: false }; },
-    async page(request) { calls.push(["page", request]); return { records, hasMore: false }; },
+    async *searchStream() { yield { type: 'matches', items: rows }; yield { type: 'done', complete: true, available: true, hasMore: false }; },
+    async events(request) { calls.push(["events", request]); return { cursor: records.length - 1, records, hasMore: false }; },
     async projections() { return { values: { sessionListMetadata: { blank: false } } }; },
     async resolveAgent() { return { agent: { session: {}, status: "idle", options: {} } }; },
     async create(request) {
@@ -171,11 +174,17 @@ function bridgeFixture(f, t) {
   const bridge = new Bridge(ctx, {});
   bridge.sessions = new SessionService(controller, { workspaceOwnership: () => new Map([["s1", "w1"], ["s2", "w1"]]) });
   bridge.controls = new ControlSettingsService(ctx, controller);
-  bridge.workspaces = new WorkspaceService({ list: () => [workspace], get: () => workspace, archivedSessionIds: [] }, undefined);
+  bridge.workspaces = new WorkspaceService({ list: () => [workspace], get: id => id === 'w1' ? workspace : undefined,
+    resolveBySession: () => workspace, environments: { mainDirectory: () => project,
+      get: () => ({ id: 'env', resources: [{ kind: 'dir', path: project }] }) }, archivedSessionIds: [] }, undefined);
+  const environment = bridge.workspaces.localWorkspaceEnvironment('w1');
+  assert.equal(environment.path, project);
+  bridge.workspaces.captureSessionEnvironment = async () => environment;
+  bridge.workspaces.environmentCurrent = () => true;
   bridge.pending = new PendingManager({ sessions: bridge.sessions });
   bridge.pending.live.set("private pending ID", { sessionId: "s1", kind: "approval", commandText: "private command" });
   t.after(() => { bridge.pending.dispose(); bridge.sessions.dispose(); });
-  return { bridge, calls, createStarted, createComplete, delayCreate: () => { delayCreate = true; } };
+  return { bridge, project, calls, createStarted, createComplete, delayCreate: () => { delayCreate = true; } };
 }
 
 test('paired mandatory connections keep Bot reads and refuse legacy writes, bare leases and missing grants', async t => {
@@ -222,7 +231,7 @@ test("TLS Bot route has separate slots, a hard dispatcher whitelist, and fenced 
   assert.equal(transport.readyConnections().length, 0);
   for (const socket of pending) socket.close();
   mobile.close();
-  assert.equal((await rpc(client, "workspace/list")).value.items[0].path, "/work/project");
+  assert.equal((await rpc(client, "workspace/list")).value.items[0].path, b.project);
   for (const method of ["session/list", "session/list/page", "session/search"]) {
     const result = await rpc(client, method, method === "session/search" ? { query: "Project" } : {});
     assert.ok(result.ok, JSON.stringify(result));
@@ -243,10 +252,10 @@ test("TLS Bot route has separate slots, a hard dispatcher whitelist, and fenced 
     "workspace/file/read", "workspace/tree", "workspace/git-diff/summary", "workspace/git-diff/patch", "session/turn-diff/summary",
     "session/turn-diff/patch", "session/job/kill", "session/fork", "session/archive"];
   for (const method of unsupported) assert.equal((await rpc(client, method)).error.code, "protocol/unknown-method", method);
-  assert.equal((await rpc(client, "session/create", { cwd: "/work/project/../project" })).error.code, "workspace/not-found");
-  assert.equal((await rpc(client, "session/create", { workspaceId: "w1", cwd: "/work/project" })).error.code, "protocol/args-invalid");
+  assert.equal((await rpc(client, "session/create", { cwd: b.project + '/nested/..' })).error.code, "workspace/not-found");
+  assert.equal((await rpc(client, "session/create", { workspaceId: "w1", cwd: b.project })).error.code, "protocol/args-invalid");
   assert.equal((await rpc(client, "session/create", { workspaceId: "w1", agentPreset: "overridden" })).error.code, "protocol/args-invalid");
-  const created = await rpc(client, "session/create", { cwd: "/work/project", title: "Follow up" });
+  const created = await rpc(client, "session/create", { cwd: b.project, title: "Follow up" });
   assert.deepEqual(created.value, { sessionId: "created", workspaceId: "w1", title: "Follow up" });
   assert.deepEqual(b.calls.slice(-2), [["create", { workspaceId: "w1" }], ["rename", { sessionId: "created", title: "Follow up" }]]);
   const validSend = { sessionId: "created", requestId: "bot-original-id", content: [{ type: "text", text: "hello" }] };

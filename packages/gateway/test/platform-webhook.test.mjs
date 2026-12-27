@@ -339,7 +339,7 @@ test('webhook push bridge works without FCM: CRUD, test send, online suppression
   }
 
   assert.equal((await hostPost('/api/v1/bridge/registrations', {
-    hostId, publicKey: bridgeKey.raw, displayName: '工作室 Mac', description: 'test', osVersion: 'macOS', dshVersion: '0.2.2', bridgeVersion: '0.2.0',
+    hostId, publicKey: bridgeKey.raw, displayName: '工作室 Mac', description: 'test', osVersion: 'macOS', dshVersion: '0.4.0-rc.1', bridgeVersion: '0.2.0',
   })).status, 202);
   assert.equal((await call('POST', '/api/v1/admin/control-operations', {
     operationId: `op_${randomBytes(16).toString('base64url')}`, type: 'instance.approval.set', expectedRevision: 0, payload: { hostId, approved: true },

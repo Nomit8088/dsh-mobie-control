@@ -63,3 +63,13 @@ test('a version mismatch is rejected before any release output', t => {
   assert.throws(() => stageBridge(join(root, 'out'), root), /version .* differs/);
   assert(!existsSync(join(root, 'out')));
 });
+
+test('a non-RC1 Bridge target is refused before compilation or output', t => {
+  const root = temporary(t);
+  const dir = join(root, 'packages/dsh-mobile-bridge');
+  mkdirSync(join(dir, 'src'), { recursive: true });
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: '@dsh-mobile/bridge', version: '2.0.0', engines: { dsh: '0.3.0-rc.4' } }));
+  writeFileSync(join(dir, 'src/types.ts'), 'export const BRIDGE_VERSION = "2.0.0";');
+  assert.throws(() => stageBridge(join(root, 'out'), root), /engines\.dsh/);
+  assert(!existsSync(join(root, 'out')));
+});

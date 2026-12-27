@@ -4,8 +4,7 @@
  * Two contracts are asserted here, and both are about not promising the phone
  * something the Host cannot do:
  *  1. the `session/queue` capability appears ONLY when the Host's
- *     `sessionController` actually exposes `updateQueue`, so an older host never
- *     advertises a dead method; and
+ *     `sessionController` actually exposes `updateQueue`, and
  *  2. the bridge forwards exactly the validated action and maps the Host's own
  *     refusal codes through unchanged (with `itemId` details) instead of
  *     flattening them into a generic upstream error.
@@ -21,13 +20,12 @@ const CAP = "session/queue";
 function controller(overrides = {}) {
   return {
     list: async () => ({ items: [] }),
-    search: async () => ({ items: [], hasMore: false }),
     create: async () => ({ sessionId: "s1" }),
     rename: async () => ({ title: "t", seq: 1 }),
     fork: async () => ({ sessionId: "s2" }),
     prompt: async () => ({ accepted: true }),
     cancel: () => ({ accepted: true }),
-    page: async () => ({ records: [], hasMore: false }),
+    events: async () => ({ cursor: 0, records: [], hasMore: false }),
     follow: () => (async function* generate() {})(),
     projections: async () => null,
     resolveAgent: async () => ({ agent: {} }),
@@ -54,6 +52,49 @@ test("an unmapped session error still degrades to internal/upstream-error", () =
 });
 
 // --------------------------------------------------------- service adapter
+
+test("RC1 requires an explicit receipt for every inbox mutation and rechecks cancellation access", async () => {
+  const service = new SessionService(controller({
+    prompt: async () => ({}), cancel: () => ({ accepted: false }), updateQueue: async () => undefined,
+  }), {});
+  const input = { sessionId: "s1", requestId: "r1", mode: "queue", content: [{ type: "text", text: "once" }] };
+  const missing = { code: "operation/unknown" };
+  await Promise.all([
+    assert.rejects(service.prompt(input), missing), assert.rejects(service.prompt(input), missing),
+    assert.rejects(service.cancel(input), missing),
+    assert.rejects(service.updateQueue({ sessionId: "s1", itemId: "m1", action: { kind: "remove" } }), missing),
+  ]);
+  let authorized = true;
+  const revoked = new SessionService(controller({ cancel() { authorized = false; return { accepted: true }; } }), {});
+  await assert.rejects(revoked.cancel(input, () => { if (!authorized) throw new Error("revoked"); }), /revoked/);
+});
+
+test("stopping preserves the queued send and subscription recovery never replays or resumes it", async () => {
+  const calls = [];
+  const service = new SessionService(controller({
+    prompt: async ({ requestId }) => { calls.push(requestId); return { accepted: true }; },
+    cancel() { calls.push("stop"); return { accepted: true }; },
+    resumeQueue() { calls.push("resume"); },
+    resolveAgent() { calls.push("activate"); },
+    async *follow() {
+      yield { type: "snapshot", header: { id: "s1" }, cursor: 0, records: [], projections: {}, hasMore: false };
+    },
+  }), {});
+  const input = { sessionId: "s1", requestId: "r1", mode: "queue", content: [{ type: "text", text: "once" }] };
+  const first = service.prompt(input);
+  const duplicate = service.prompt(input);
+  await assert.rejects(service.prompt({ ...input, content: [{ type: "text", text: "twice" }] }), { code: "session/request-id-conflict" });
+  assert.deepEqual(await first, { accepted: true });
+  assert.deepEqual(await duplicate, { accepted: true, duplicate: true });
+  await service.cancel({ sessionId: "s1" });
+  for (const id of ["first", "reconnected"]) {
+    const result = await service.subscribe({ id, send: () => true }, { sessionId: "s1" });
+    assert.equal(result.snapshot.projections.inbox, undefined);
+    service.closeConnection(id);
+  }
+  assert.deepEqual(await service.prompt(input), { accepted: true, duplicate: true });
+  assert.deepEqual(calls, ["r1", "stop"]);
+});
 
 test("the service delegates to the host verb and reports its receipt", async () => {
   const seen = [];
@@ -89,20 +130,24 @@ test("host refusals reach the caller as BridgeErrors, not raw throws", async () 
 
 // ------------------------------------------------------------- rpc dispatch
 
-function rpcFixture({ updateQueue = true } = {}) {
+function rpcFixture({ updateQueue = true, negotiated = true } = {}) {
   const bridge = new Bridge({ get: () => undefined, sessionController: { ...(updateQueue ? { updateQueue: async () => ({ accepted: true }) } : {}) } }, {
     dataDir: ".tmp/unused-session-queue",
   });
   bridge.store = { current: { version: 3 } };
   bridge.platformPlane = { admission: { recheckConnection: () => ({ admit: true }) } };
+  bridge.workspaces = { available: true, captureSessionEnvironment: async id => ({ identity: id }),
+    environmentCurrent: (id, expected) => expected.identity === id };
   const calls = [];
   bridge.sessions = {
-    updateQueue: async (args) => {
+    updateQueue: async (args, authorize) => {
+      authorize();
       calls.push(args);
       return { accepted: true };
     },
   };
   const connection = {
+    negotiatedCapabilities: negotiated ? [CAP] : [],
     platformPrincipal: { accountId: "acc_1" }, platformAuthorization: { mode: "exclusive" },
     bindingId: "b1", deviceId: "d1", authEpoch: 1, capturePublicationGuard: () => () => {}, close: () => undefined,
   };
@@ -123,6 +168,23 @@ test("session/queue/update is dispatched with the validated action", async () =>
     { sessionId: "s1", itemId: "m1", action: { kind: "steer" } },
     { sessionId: "s1", itemId: "m1", action: { kind: "edit", content: [{ type: "text", text: "改一下" }] } },
   ]);
+});
+
+test("a changed execution environment blocks queue mutation before the host call", async () => {
+  const { bridge, calls, rpc } = rpcFixture();
+  bridge.workspaces.environmentCurrent = () => false;
+  const result = await rpc("session/queue/update", { sessionId: "s1", itemId: "m1", action: { kind: "steer" } });
+  assert.equal(result.error.code, "permission/denied");
+  assert.deepEqual(calls, []);
+});
+
+test("queue mutation requires both negotiation and a still-available controller", async () => {
+  for (const options of [{ negotiated: false }, { updateQueue: false }]) {
+    const { rpc, calls } = rpcFixture(options);
+    const result = await rpc("session/queue/update", { sessionId: "s1", itemId: "m1", action: { kind: "remove" } });
+    assert.equal(result.error?.code, "protocol/unsupported-capability");
+    assert.deepEqual(calls, []);
+  }
 });
 
 test("malformed queue actions are refused before the host sees them", async () => {
@@ -154,7 +216,7 @@ test("malformed queue actions are refused before the host sees them", async () =
 
 test("the capability is advertised only when the host exposes the verb", () => {
   assert.equal(rpcFixture({ updateQueue: true }).bridge.capabilities().includes(CAP), true);
-  // An older host: no `updateQueue` on the controller, so no bit and no dead button.
+  // No `updateQueue` on the controller, so no bit and no dead button.
   assert.equal(rpcFixture({ updateQueue: false }).bridge.capabilities().includes(CAP), false);
   // A bridge built with no controller at all must not crash the capability scan.
   const bare = new Bridge({ get: () => undefined }, { dataDir: ".tmp/unused-session-queue-bare" });

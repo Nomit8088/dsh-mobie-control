@@ -483,11 +483,12 @@ test("subscribed cache follows accepted durable messages and excludes transient 
   recent.confirmRegistration({ registrationId: f.registrationId, epoch: 1 });
   const user = { type: "user/message", seq: 1, time: f.now, data: { source: { kind: "user" }, content: "First prompt" } };
   const answer = { type: "assistant/message", seq: 2, time: f.now + 1, data: { content: "Committed answer" } };
-  const { store, transport } = makeStore(f, { account, recent, rpc: async ({ method }) => {
+  const { store, transport } = makeStore(f, { account, recent, rpc: async ({ method, args }) => {
     switch (method) {
       case "host/info": return ok({ caps: ["session/list", "session/subscribe"] });
-      case "session/list": return ok({ items: [{ sessionId: "S" }] });
-      case "session/subscribe": return ok({ subId: "sub-S", snapshot: {
+      case "session/list": return ok({ items: [{ sessionId: "S" }, { sessionId: "E" }] });
+      case "session/subscribe": return ok({ subId: `sub-${args.sessionId}`, snapshot: args.sessionId === "E"
+        ? { cursor: -1, records: [], hasMore: false, projections: {} } : {
         cursor: 1, records: [{ type: "event", event: user }], hasMore: false, projections: { inbox: "pending" },
       } });
       case "session/unsubscribe": return ok({});
@@ -514,12 +515,16 @@ test("subscribed cache follows accepted durable messages and excludes transient 
   ] });
   push({ ...envelope, t: "event", seq: 99, event: { ...answer, seq: 99, data: { content: "Gap text" } } });
   assert.equal(history().messages.length, 2);
+  await store.openHistory("E");
+  assert.deepEqual(recent.getHistory(HOST_ID, "E"), { savedAt: f.now, partial: false, messages: [] });
+  push({ t: "event", subId: "sub-E", sessionId: "E", seq: 0, event: { ...user, seq: 0 } });
   store.disconnect();
   await new Promise(resolve => setImmediate(resolve));
 
   const restored = new PlatformRecentSessions(storage);
   await restored.init(owner);
   assert.deepEqual(restored.getHistory(HOST_ID, "S"), history());
+  assert.deepEqual(restored.getHistory(HOST_ID, "E").messages, [{ role: "user", text: "First prompt", time: f.now }]);
 });
 
 const operationId = /^bop_[A-Za-z0-9_-]{21}[AQgw]$/;

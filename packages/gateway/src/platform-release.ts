@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { closeSync } from 'node:fs';
-import { platformCanonicalJson, verifyReleaseManifest } from '@dsh-mobile/protocol';
+import { BRIDGE_RELEASE_DSH, platformCanonicalJson, verifyReleaseManifest } from '@dsh-mobile/protocol';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { apkUpdateContext, b64urlDecode, PLATFORM_BUSINESS_PROTOCOL, UPDATE_MANIFEST_VERSION, UPDATE_SIGNING_PUBLIC_KEY, verifyApkUpdate } from '@dsh-mobile/protocol';
 import { verifyEd25519 } from './platform-signing.ts';
@@ -380,7 +380,7 @@ export class PlatformReleaseCatalog {
       const signed = artifact.manifest!;
       if (signed.expiresAt <= now) return 'expired';
       const manifest = verifyReleaseManifest(signed, { publicKey: this.releasePublicKey, verify: verifyEd25519,
-        now, botRepositories: this.botRepositories, dsh: '0.3.0-rc.4' });
+        now, botRepositories: this.botRepositories, dsh: BRIDGE_RELEASE_DSH });
       if (!manifest || manifest.product !== product || manifest.version !== version || manifest.target !== artifact.target
         || artifact.kind !== (product === 'bridge' ? 'package' : 'image') || manifest.reference !== artifact.reference
         || manifest.sha256 !== artifact.sha256 || manifest.sizeBytes !== artifact.sizeBytes
@@ -812,10 +812,9 @@ export class PlatformReleaseCatalog {
     if (actual === previous) {
       if (record.action === 'publish' && (product === 'bridge' || product === 'bot-runtime')) {
         const release = this.getRelease(record.releaseId);
-        // Only pre-migration Bridge operations have no signed expiry. Never create one via operate().
+        // Already switched feeds can reconcile below. Never activate an obsolete pending release.
         if (this.candidate(product, record.expectedFeedRevision + 1, record.operationId, record.targetReleaseId) !== record.candidate
-          || (product === 'bot-runtime' || release.expiresAt !== null || release.artifacts.some(item => item.manifest))
-            && this.signatureStatus(release) !== 'verified') return this.fail(record, 'release/offline-manifest-invalid');
+          || this.signatureStatus(release) !== 'verified') return this.fail(record, 'release/offline-manifest-invalid');
       }
       if (record.action === 'publish' && product === 'app') {
         const expiresAt = this.release(record.releaseId).expiresAt;

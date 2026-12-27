@@ -13,7 +13,7 @@ const runtimeRoot = process.env.DSH_PHASE_A_RUNTIME_ROOT;
 
 test('bridge targets the audited DSH and Node versions', async () => {
   const { engines } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(engines.dsh, '0.3.0-rc.4');
+  assert.equal(engines.dsh, '0.4.0-rc.1');
   assert.equal((await import('../src/host-version.ts')).supportedDsh, engines.dsh);
   assert.equal(engines.node, '^24.22.3 || >=26.13.1');
 });
@@ -21,14 +21,15 @@ test('bridge targets the audited DSH and Node versions', async () => {
 test('only the exact DSH target reaches Cordis verification and missing Cordis never grants identity', async t => {
   const root = await mkdtemp(join(tmpdir(), 'bridge-version-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  for (const version of ['0.3.0-rc.4', '0.2.2-rc.4', '0.3.0-rc.3', '0.3.0-rc.40', '0.3.0', '0.3.0-rc.4+local']) {
+  for (const version of ['0.4.0-rc.1', '0.3.0-rc.4', '0.4.0-rc.2', '0.4.0-rc.10', '0.4.0', '0.4.0-rc.1+local']) {
     await writeFile(join(root, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version }));
     const warnings = [];
-    const cleanup = await row.apply({ reflect: { _getImpl: () => ({}) }, logger: { warn: msg => warnings.push(msg) },
+    const cleanup = await row.apply({ get: () => ({ installAnchor: join(root, 'package.json') }), reflect: { _getImpl: () => ({}) }, logger: { warn: msg => warnings.push(msg) },
       provide: () => assert.fail('unexpected identity') }, { root, runtimeRoot: root });
     await cleanup();
     assert.equal(warnings.length, 1);
-    assert.match(warnings[0], version === '0.3.0-rc.4' ? /ENOENT.*cordis/ : /unsupported dsh/, version);
+    assert.equal(warnings[0].includes('bridge-version-'), false, 'diagnostics cannot reveal an installation path');
+    assert.match(warnings[0], version === '0.4.0-rc.1' ? /ENOENT/ : /unsupported dsh/, version);
   }
 });
 test('a claimed capability or serialized identity cannot bind', async () => {
@@ -48,6 +49,7 @@ test('discovered JSONL child owns the service; effective domain, unload, replace
     root = await realpath(root); copy = await realpath(copy); dataDir = await realpath(dataDir);
     const { Context } = await import(pathToFileURL(join(runtimeRoot, 'node_modules/@deepseek-ai/cordis/lib/index.js')).href);
     const ctx = new Context();
+    ctx.provide('profileContext', { installAnchor: join(runtimeRoot, 'package.json') });
     t.after(() => ctx.fiber.dispose());
     const hostIdentity = await generateEd25519Identity();
     const hostId = await deriveHostId(hostIdentity.publicKey);
@@ -93,7 +95,17 @@ test('discovered JSONL child owns the service; effective domain, unload, replace
     const beforeWrite = plane2.observedCatalogRevision;
     await plane2.observeCatalog();
     assert.ok(plane2.observedCatalogRevision > beforeWrite, 'stable same-root activity updates the physical observation');
-    assert.ok((await latest.list()).some(row => row.header.id === 'w1-observation'));
+    const [entry] = await latest.list();
+    assert.equal(entry.header.id, 'w1-observation');
+    assert.equal(entry.location.kind, 'jsonl');
+    const backend = ctx.get('sessionPersistence');
+    assert.equal(backend.capabilities().delete, true);
+    const reservation = await backend.reserveDeletion(entry.header.id);
+    try {
+      await assert.rejects(backend.open(entry.header.id, 'write'));
+      await reservation.delete();
+    } finally { await reservation.release(); }
+    assert.deepEqual(await latest.list(), []);
     assert.equal(plane2.hasDomainAuthority(), false, 'observing an unopened domain cannot confer access');
     assert.throws(() => plane2.authority.current, /store not loaded/);
     await plane2.stop();
@@ -111,9 +123,26 @@ test('coexists with stock session-persistence-jsonl on same root and never break
     const hostIdentity = await generateEd25519Identity();
     const hostId = await deriveHostId(hostIdentity.publicKey);
 
+    // Cold Web boot starts both rows in the same batch. Re-read the owner after imports settle.
+    {
+      const ctx = new Context();
+      ctx.provide('profileContext', { installAnchor: join(runtimeRoot, 'package.json') });
+      t.after(() => ctx.fiber.dispose());
+      const loading = row.apply(ctx, { runtimeRoot, root });
+      const stock = ctx.plugin({ name: jsonl.name, Config: jsonl.Config, apply: jsonl.apply }, { root });
+      const [close] = await Promise.all([loading, stock.await()]);
+      const bound = await row.bindPlatformProvider({ reader: ctx, root, hostId, publicKey: hostIdentity.publicKey, bootId: 'concurrent' });
+      assert.equal(bound.identity().canonicalRoot, root);
+      const service = ctx.reflect._getImpl('sessionPersistence', true);
+      await close();
+      assert.equal(bound.identity(), undefined);
+      assert.equal(ctx.reflect._getImpl('sessionPersistence', true), service);
+      await stock.dispose();
+    }
     // 1. Stock session-persistence-jsonl registered on the SAME root: provider attaches without error.
     {
       const ctx = new Context();
+      ctx.provide('profileContext', { installAnchor: join(runtimeRoot, 'package.json') });
       t.after(() => ctx.fiber.dispose());
       const stockFiber = ctx.plugin({ name: jsonl.name, Config: jsonl.Config, apply: jsonl.apply }, { root });
       await stockFiber.await();
@@ -136,6 +165,7 @@ test('coexists with stock session-persistence-jsonl on same root and never break
     // 2. Stock session-persistence-jsonl on a DIFFERENT root: fail closed (no provider identity), no throw, stock stays alive.
     {
       const ctx = new Context();
+      ctx.provide('profileContext', { installAnchor: join(runtimeRoot, 'package.json') });
       t.after(() => ctx.fiber.dispose());
       const warnings = [];
       ctx.logger = { warn: (msg) => warnings.push(msg) };
@@ -148,20 +178,17 @@ test('coexists with stock session-persistence-jsonl on same root and never break
       assert.ok(ctx.get('sessionPersistence'));
     }
 
-    // 3. Unsupported DSH line in runtimeRoot when provider owns persistence: keeps sessionPersistence alive, withholds identity.
+    // A second installation cannot supply a backend, even if it shares the runtime's node_modules.
     {
       const fakeRuntime = join(temp, 'fake-dsh');
       await mkdir(fakeRuntime);
-      await writeFile(join(fakeRuntime, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.3.0' }));
+      await writeFile(join(fakeRuntime, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.4.0-rc.1' }));
       await symlink(join(runtimeRoot, 'node_modules'), join(fakeRuntime, 'node_modules'), 'junction');
       const ctx = new Context();
       t.after(() => ctx.fiber.dispose());
-      const warnings = [];
-      ctx.logger = { warn: (msg) => warnings.push(msg) };
-      const providerFiber = ctx.plugin({ name: row.name, apply: row.apply, Config: row.Config }, { root, runtimeRoot: fakeRuntime });
-      await providerFiber.await();
-      assert.ok(warnings.some(msg => msg.includes('unsupported dsh line')));
-      assert.ok(ctx.get('sessionPersistence'), 'DSH sessionPersistence must stay alive when provider identity fails');
+      ctx.provide('profileContext', { installAnchor: join(runtimeRoot, 'package.json') });
+      await assert.rejects(row.apply(ctx, { root, runtimeRoot: fakeRuntime }), /install anchor mismatch/);
+      assert.equal(ctx.get('sessionPersistence'), undefined);
       await assert.rejects(row.bindPlatformProvider({ reader: ctx, root, hostId, publicKey: hostIdentity.publicKey, bootId: 'boot-bad-dsh' }), /registration missing/);
     }
   });
@@ -176,6 +203,7 @@ test('takes over when a coexisting stock persistence backend is unmounted at run
     const hostIdentity = await generateEd25519Identity();
     const hostId = await deriveHostId(hostIdentity.publicKey);
     const ctx = new Context();
+    ctx.provide('profileContext', { installAnchor: join(runtimeRoot, 'package.json') });
     t.after(() => ctx.fiber.dispose());
 
     const stockFiber = ctx.plugin({ name: jsonl.name, Config: jsonl.Config, apply: jsonl.apply }, { root });
@@ -205,6 +233,7 @@ test('takes over when a coexisting stock persistence backend is unmounted at run
       }
     }
     assert.ok(rebound, 'provider identity is available after takeover');
+    assert.equal(first.identity(), undefined);
     const handle = await ctx.get('sessionPersistence').create({ version: 4, id: 'after-takeover', createdAt: 100, isSeeded: false });
     await handle.flush(); await handle.close();
     assert.ok((await rebound.list()).some((entry) => entry.header.id === 'after-takeover'));
@@ -213,31 +242,23 @@ test('takes over when a coexisting stock persistence backend is unmounted at run
     assert.equal(rebound.identity(), undefined);
   });
 
-test('service implementation records expose the owning fiber in both Cordis 4.0 and 4.1 shapes', () => {
+test('only the Cordis 4.3 providing context identifies the service owner', () => {
   const parent = { uid: 1 };
   const owner = { uid: 2, parent: { fiber: parent } };
   assert.equal(row.implementationOwner({ ctx: { fiber: owner } }), owner);
-  assert.equal(row.implementationOwner({ fiber: owner }), owner);
+  assert.equal(row.implementationOwner({ fiber: owner }), undefined);
   assert.equal(row.implementationOwner({}), undefined);
   assert.equal(row.implementationOwner(undefined), undefined);
 });
 
-test('listed sessions without a location derive one from the backend locate path', () => {
-  const rows = Object.freeze([
-    { header: { id: 'a', cwd: 'C:\\work' }, location: { kind: 'jsonl', path: 'C:\\logs\\a.jsonl' } },
-    { header: { id: 'b', cwd: 'C:\\work' } },
-    Object.freeze({ header: Object.freeze({ id: 'c' }) }),
-  ]);
-  const calls = [];
-  const located = row.withSessionLocations(rows, function (header) {
-    calls.push(header.id);
-    return { path: `C:\\logs\\${header.id}.jsonl` };
-  });
-  assert.equal(calls.join(','), 'b,c');
-  assert.deepEqual(located.map(entry => entry.location?.path), ['C:\\logs\\a.jsonl', 'C:\\logs\\b.jsonl', 'C:\\logs\\c.jsonl']);
-  assert.equal(rows[1].location, undefined, 'input rows are not mutated');
-  assert.equal(row.withSessionLocations(rows, undefined), rows);
-
-  const failing = row.withSessionLocations([{ header: { id: 'd' } }], () => { throw new Error('unresolvable'); });
-  assert.equal(failing[0].location, undefined, 'failures stay unmatched for the catalog to block');
+test('unsupported installation cannot mount a fallback backend when no stock provider exists', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-unsupported-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const installAnchor = join(root, 'package.json');
+  await writeFile(installAnchor, JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.3.0-rc.4' }));
+  const pkg = join(root, 'node_modules/@deepseek-ai/dsh-session-persistence-jsonl/lib');
+  await mkdir(pkg, { recursive: true });
+  await writeFile(join(pkg, 'index.js'), 'throw new Error("untrusted module imported");');
+  await assert.rejects(row.apply({ get: () => ({ installAnchor }), reflect: { _getImpl: () => undefined } },
+    { root, runtimeRoot: root }), /unsupported dsh/);
 });

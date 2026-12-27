@@ -218,6 +218,39 @@ test("session search keeps the cursor and rename updates the visible title", asy
   assert.equal(HISTORY.records.length, 0);
 });
 
+test("incomplete RC1 searches reject without replacing the previous results with an empty page", async t => {
+  let failure;
+  const { store } = await connectShared(t, fixture({ shared: true }), { rpc: ({ method, args }) => {
+    if (method === "host/info") return ok({ caps: CAPS });
+    if (method === "session/list") return ok({ items: [] });
+    assert.equal(method, "session/search");
+    if (args.query === "none") return ok({ items: [], hasMore: false });
+    if (!args.cursor) return ok({ items: [{ sessionId: "A" }], hasMore: true, nextCursor: "next" });
+    return { ok: false, error: failure };
+  } });
+  for (failure of [{ code: "internal/upstream-error" }, { code: "internal/upstream-timeout" }, { code: "capability/unavailable" },
+    { code: "protocol/args-invalid", details: { restart: true } }]) {
+    const first = await store.searchSessions("word");
+    const sessions = store.getSnapshot().sessions;
+    await assert.rejects(store.searchSessions("word", first.nextCursor), failure);
+    assert.equal(store.getSnapshot().sessions, sessions);
+  }
+  assert.deepEqual(await store.searchSessions("none"), { items: [], hasMore: false });
+});
+
+test("a late search continuation cannot restore a revoked session or publish a partial page", async t => {
+  const { store, transport } = await connectShared(t, fixture({ shared: true }), { rpc: ({ method, args }) => {
+    if (method === "host/info") return ok({ caps: CAPS });
+    if (method === "session/list") return ok({ items: [{ sessionId: "A" }, { sessionId: "B" }] });
+    if (!args.cursor) return ok({ items: [{ sessionId: "A" }], hasMore: true, nextCursor: "next" });
+    transport.sockets[0].push({ t: "session/access/revoked", sessionId: "B" });
+    return ok({ items: [{ sessionId: "C" }, { sessionId: "B", title: "revoked" }], hasMore: false });
+  } });
+  const first = await store.searchSessions("word");
+  await assert.rejects(store.searchSessions("word", first.nextCursor), { code: "resource/not-found" });
+  assert.deepEqual(store.getSnapshot().sessions.map(row => row.sessionId), ["A"]);
+});
+
 test("pin and unpin refresh authoritative host ordering, including host-side changes", async (t) => {
   let pinned = ["B"];
   const writes = [];

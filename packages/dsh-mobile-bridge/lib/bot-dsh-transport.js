@@ -53,7 +53,7 @@ export class BotDshHandshake {
         }
         return this.admission.recheckBotDsh(lease);
     }
-    offer(raw, allowObserve = false, allowConfig = false, allowKnowledge = false) {
+    offer(raw, allowObserve = false, allowConfig = false, allowKnowledge = false, allowTimeline = false) {
         const v3 = this.tasks && this.bindRefusal ? parseBindRefusalOffer(raw) : null;
         const offer = v3 ?? (this.tasks ? parseBotTaskOffer(raw) : parseBotDshOffer(raw));
         if (!offer || this.transcript)
@@ -64,7 +64,7 @@ export class BotDshHandshake {
         const knowledge = 'knowledge' in offer ? offer.knowledge : undefined;
         if (knowledge && (!allowKnowledge || !config || observe || timeline || this.tasks))
             return this.rejected('protocol/bad-frame');
-        if ((observe && (!allowObserve || this.tasks)) || (timeline && (!allowObserve || this.tasks || offer.lease.payload.policyRevision === undefined))) {
+        if ((observe && (!allowObserve || this.tasks)) || (timeline && (!allowObserve || !allowTimeline || this.tasks || offer.lease.payload.policyRevision === undefined))) {
             return this.rejected('protocol/bad-frame');
         }
         if (config && (!allowConfig || this.tasks || offer.lease.purpose !== "bot-dsh-lease" || offer.lease.payload.policyRevision === undefined)) {
@@ -182,7 +182,8 @@ export class BotDshTransport {
             this.wss.on('headers', headers => {
                 if (options.allowObserve) {
                     headers.push(`${BOT_DSH_OBSERVE_HEADER}: ${BOT_DSH_OBSERVE}`);
-                    headers.push(`${BOT_DSH_TIMELINE_HEADER}: ${BOT_CAP_DSH_TIMELINE_READ}`);
+                    if (options.timelineAvailable?.())
+                        headers.push(`${BOT_DSH_TIMELINE_HEADER}: ${BOT_CAP_DSH_TIMELINE_READ}`);
                 }
                 if (options.allowConfig) {
                     headers.push(`${BOT_DSH_CONFIG_HEADER}: ${BOT_DSH_CONFIG}`);
@@ -411,7 +412,7 @@ class BotDshConnection {
     handleHandshake(raw) {
         if (!this.offered) {
             const { allowObserve, allowConfig, allowKnowledge } = this.transport.options;
-            const reply = this.handshake.offer(raw, allowObserve, allowConfig, allowKnowledge);
+            const reply = this.handshake.offer(raw, allowObserve, allowConfig, allowKnowledge, this.transport.options.timelineAvailable?.());
             this.send(platformCanonicalJson(reply));
             if (reply.t === "platform/bot-rejected")
                 this.close(CLOSE_CODES.authFailed, reply.code);

@@ -3,7 +3,7 @@ import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 import {
-  RELEASE_MANIFEST_VERSION, isReleaseReferenceAllowed, platformCanonicalJson, signReleaseManifest, verifyReleaseManifest,
+  BRIDGE_RELEASE_DSH, RELEASE_MANIFEST_VERSION, isReleaseReferenceAllowed, platformCanonicalJson, signReleaseManifest, verifyReleaseManifest,
 } from '../../packages/mobile-protocol/src/index.ts';
 
 function readBounded(path, limit) {
@@ -69,11 +69,11 @@ export async function runReleaseManifest(argv) {
   if (body.product === 'bridge' && !values['bot-repository']) {
     const bytes = readBounded(values['bridge-package'], 64 * 1024 * 1024);
     const pkg = bridgeMetadata(bytes);
-    if (pkg.version !== body.version || !pkg.engines?.dsh || pkg.engines.dsh !== body.compatibility?.dsh
+    if (pkg.version !== body.version || pkg.engines?.dsh !== BRIDGE_RELEASE_DSH || pkg.engines.dsh !== body.compatibility?.dsh
       || bytes.length !== body.sizeBytes || createHash('sha256').update(bytes).digest('hex') !== body.sha256) {
       throw new Error('Bridge artifact mismatch');
     }
-    trust.dsh = pkg.engines.dsh;
+    trust.dsh = BRIDGE_RELEASE_DSH;
   } else if (body.product === 'bot-runtime' && !values['bridge-package']) {
     trust.botRepositories = [values['bot-repository']];
   } else throw new Error('Invalid product or policy');

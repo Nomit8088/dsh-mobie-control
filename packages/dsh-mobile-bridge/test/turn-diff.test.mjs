@@ -80,6 +80,7 @@ test("Bridge only exposes an exclusive peer's negotiated diff read and fences a 
   const files = [file("src/app.ts")];
   let host = { summary: () => ({ files, total: 1 }), diff: () => new Promise((resolve) => { settle = resolve; }) };
   const bridge = new Bridge({ get: (name) => name === "workspaceChanges" ? host : undefined }, {});
+  bridge.workspaces = { available: true, captureSessionEnvironment: async () => ({ identity: 'env' }), environmentCurrent: () => true };
   bridge.store = { current: { version: 3 } };
   let admitted = { admit: true };
   bridge.platformPlane = { admission: { recheckConnection: () => admitted } };
@@ -95,6 +96,7 @@ test("Bridge only exposes an exclusive peer's negotiated diff read and fences a 
   assert.equal((await request("summary")).error.code, "auth/role-forbidden");
   admitted = { admit: true };
   const reading = request("patch", { ...coordinates, index: 0 });
+  await new Promise(resolve => setImmediate(resolve));
   connection.generation++;
   settle(replacement);
   assert.equal((await reading).error.code, "protocol/not-authenticated");

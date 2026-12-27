@@ -3,7 +3,8 @@ import { TaskJournal, type BindChannel, type BindProof, type TaskCommand, type T
 import type { BotDshRequestScope } from "./bot-dsh-transport.ts";
 import { type TaskAction } from "./task-host.ts";
 import type { TaskResource, TaskResourceClaims, TaskResourceConflict } from "./task-resource-claims.ts";
-import type { TaskEnvironments } from "./task-environment.ts";
+import type { TaskEnvironments, TaskSessionQuery } from "./task-environment.ts";
+import { type EnvironmentHost } from "./workspace-environment.ts";
 import type { WorkspaceRegistryLike } from "./workspaces.ts";
 export declare const DEFAULT_CORDIS_TASK_LEASE_WINDOW_MS = 35000;
 export declare const MAX_CORDIS_TASK_LEASE_TTL_MS = 60000;
@@ -13,7 +14,7 @@ export declare const MAX_CORDIS_TASK_LEASE_TTL_MS = 60000;
  */
 export declare const TASK_READ_WINDOW_MS: number;
 export declare const ALL_TASK_ACTIONS: readonly TaskAction[];
-/** Minimal Cordis `SessionEvent` shape read from / appended to DSH 0.2.2-rc.4+. */
+/** Minimal Cordis `SessionEvent` shape. */
 export interface CordisSessionEventLike {
     readonly type: string;
     readonly seq: number;
@@ -65,10 +66,9 @@ export interface TaskAgentRegistryLike {
 }
 export interface TaskSessionHandleLike {
     readonly id: string;
-    readonly header?: {
-        readonly id?: string;
+    readonly header: {
+        readonly id: string;
         readonly cwd?: string;
-        readonly createdAt?: number;
     };
     readonly inheritedEventCount?: number;
     readonly access: "read" | "write";
@@ -115,11 +115,8 @@ export interface TaskSessionControllerLike {
     list?(request: unknown, signal: AbortSignal): Promise<{
         items: readonly Record<string, unknown>[];
     }>;
-    /**
-     * Real DSH 0.2.2-rc.4 `SessionController.page` (deprecated alias of `events`): one backwards, message-aligned page.
-     * `throughSeq` is the inclusive cut, `beforeSeq` the exclusive upper offset of an older page; `cursor` echoes the cut.
-     */
-    page?(request: {
+    /** `throughSeq` is the inclusive cut, `beforeSeq` the exclusive upper offset of an older page. */
+    events?(request: {
         address: {
             kind: "session";
             sessionId: string;
@@ -218,6 +215,8 @@ export interface CordisStopUndeliveredRecord {
     lastAt: number;
 }
 export interface CordisTaskHostOptions {
+    host: EnvironmentHost;
+    sessionQuery?: () => TaskSessionQuery | undefined;
     tools?: {
         guard?(fn: (exec: {
             name: string;
@@ -267,8 +266,6 @@ export interface CordisTaskHostOptions {
     actions?: readonly TaskAction[];
     /** Host execution lease window anchored to last control poll (U2 default: 35 s). */
     leaseWindowMs?: number;
-    /** Optional fallback workspace ids when no `workspaceRegistry` is composed (primarily tests). */
-    allowedWorkspaceIds?: () => ReadonlySet<string>;
     /** Optional logger / error observer for background renewal & withdrawal retries. */
     onError?: (phase: string, sessionId: string | null, error: unknown) => void;
     /** Optional recovery hook for deterministic crash-point testing (`recover.intent`, `recover.physical`). */
@@ -298,11 +295,11 @@ export interface CordisEventTrace {
 }
 /**
  * Pure TypeScript equivalent of `@deepseek-ai/dsh-session/repair`'s `interruptedTurnClosers`.
- * Emits DSH 0.2.2-rc.4+ wire-valid synthetic `tool/result`, `step/end`, and `turn/end` events.
+ * Emits native `tool/result`, `step/end`, and `turn/end` events.
  */
 export declare function buildInterruptedTurnClosers(events: readonly CordisSessionEventLike[]): CordisSessionEventLike[];
 /**
- * Inspect a DSH 0.2.2-rc.4+ session event log for one exact `(requestId, textDigest)`.
+ * Inspect a DSH session event log for one exact `(requestId, textDigest)`.
  * Replays inbox splices and turn boundaries without relying on private DSH internals.
  */
 export declare function inspectCordisTaskEvents(events: readonly CordisSessionEventLike[], requestId: string, textDigest: string, inheritedEventCount?: number): CordisEventTrace;
@@ -367,6 +364,10 @@ export declare class CordisTaskHost {
     private isWorkspaceKnown;
     private isSessionArchived;
     private isSessionInWorkspace;
+    private targetIdentity;
+    private liveTarget;
+    private currentTarget;
+    private readTargetEvents;
     private getBindingByCommand;
     private getBindingBySession;
     private getRoot;
@@ -377,14 +378,10 @@ export declare class CordisTaskHost {
     /** Compute fail-closed relative execution lease TTL anchored to last successful Gateway control poll and trusted clock (U2 + P0-1). */
     leaseTtlMs(expiresAt: number): number | null;
     private ownerKey;
+    private handleMatches;
     private readSessionEvents;
-    /**
-     * R3 N3-5 / R4 N4-5: the `page()` fallback is used only for sessions DSH lists as visible, not a subagent child
-     * (`origin`) and not a legacy fork reporting `parentSessionId`. Ordinary DSH 0.2.2-rc.4 forks carry no
-     * `parentSessionId`, so their inherited prefix is derived from the `session/end-seed { inherited: true }` marker in
-     * `readSessionEvents` rather than from the summary. An unknown or missing summary fails closed.
-     */
-    private pageSafeForOwnership;
+    /** Only a visible, unambiguous root can supply its own task evidence. */
+    private eventsSafeForOwnership;
     private hasPersistedSession;
     private flushDurability;
     private clearLease;
@@ -489,6 +486,7 @@ export declare class CordisTaskHost {
     private workspaceRunning;
     private verifyEnvironment;
     private adapter;
+    private checkBinding;
     /** Negotiated binding adapter. The public transport does not advertise or route this capability. */
     runNegotiatedBind(command: TaskCommand, payload: unknown, statusOnly: boolean, recheck: () => void, actor: Readonly<Record<string, unknown>>, channel: BindChannel): Promise<TaskReceipt | BindProof | null>;
     /** `BridgeTaskCommands.run` entry point for `/mobile/bot-v2`. */
@@ -520,7 +518,7 @@ export declare class CordisTaskHost {
      *   window ended). Callers report a non-destructive `dsh/target-changed`.
      * - `unavailable`: a temporary authority fence (not recovered, authority not ready, untrusted time, fenced grant).
      */
-    taskSessionReadState(actor: Readonly<Record<string, unknown>>, taskId: string, sessionId: string): TaskSessionReadState;
+    taskSessionReadState(actor: Readonly<Record<string, unknown>>, taskId: string, sessionId: string, localIdentity?: string): TaskSessionReadState;
     /** Sessions bound for this exact actor (diagnostics & tests). */
     sessionsForActor(actor: Readonly<Record<string, unknown>>): string[];
     /** Pending unconfirmed withdrawal session IDs (diagnostics & tests). */

@@ -1615,8 +1615,9 @@ export class PlatformBusinessStore {
         guard.check();
         if (!isCurrent()) throw lostSession();
         const snapshot = resume.restore(response);
-        if (!subId || !snapshot || !Number.isSafeInteger(snapshot.cursor) || snapshot.cursor < 0
+        if (!subId || !snapshot || !Number.isSafeInteger(snapshot.cursor) || snapshot.cursor < -1
           || typeof snapshot.hasMore !== "boolean" || !Array.isArray(snapshot.records)
+          || (snapshot.cursor === -1 && (snapshot.records.length !== 0 || snapshot.hasMore))
           || !snapshot.records.every((record) => isSessionRecord(record) && record.event.seq <= snapshot.cursor)) throw badFrame();
         active.follow = { subId, sessionId, cursor: snapshot.cursor };
         active.followOpening = undefined;
@@ -2553,6 +2554,7 @@ export class PlatformBusinessStore {
     const items = result.items.map((row: unknown) => {
       const item = businessRecord(row);
       if (typeof item?.sessionId !== "string" || item.sessionId === "") throw badFrame();
+      if (active.retiredSessions.has(item.sessionId)) throw lostSession();
       return sessionSummary(item);
     });
     const known = new Map((this.state.sessions ?? []).map((row) => [row.sessionId, row]));

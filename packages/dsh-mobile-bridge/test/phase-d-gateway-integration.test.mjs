@@ -16,6 +16,8 @@ import {
   createNodePlatformTransport, ed25519SignerFromIdentity, sha256Hex, signPlatformRequest, verifyEd25519,
 } from '../src/platform-http.ts';
 import { PlatformPlane } from '../src/platform-plane.ts';
+import { supportedDsh } from '../src/host-version.ts';
+import { BRIDGE_VERSION } from '../src/types.ts';
 import { attachPlatformApp } from '../../../tools/bridge-probe/platform-app-rpc-fixture.mjs';
 
 const origin = 'https://gateway.phase-d.example.com';
@@ -135,7 +137,7 @@ async function fixture(t) {
     return response;
   } };
   plane = new PlatformPlane({ hostId, hostName: 'Phase D fixture', hostIdentity, origin, platformId, dataDir,
-    dshVersion: 'test', bridgeVersion: 'test', transport, coordinatedTest: { adapter, sessionRoot }, verify: verifyEd25519 });
+    dshVersion: supportedDsh, bridgeVersion: BRIDGE_VERSION, transport, coordinatedTest: { adapter, sessionRoot }, verify: verifyEd25519 });
   await plane.start({ registerHost: false });
   // Plane.start() already performed the single online time exchange production
   // does; assert that exchange was accepted instead of issuing a second one.
@@ -219,7 +221,8 @@ async function fixture(t) {
     interceptReceipts: handler => { receiptBarrier = handler; } };
 }
 
-test('Phase D loopback Gateway and Bridge enforce session assignment, share CAS, fork and revocation', { timeout: 30000 }, async t => {
+// This scenario enrolls five accounts with real password hashing and SQLite commits.
+test('Phase D loopback Gateway and Bridge enforce session assignment, share CAS, fork and revocation', { timeout: 90000 }, async t => {
   const f = await fixture(t);
   const a = await f.enroll('alice');
   const b = await f.enroll('bob');
@@ -305,6 +308,8 @@ test('Phase D loopback Gateway and Bridge enforce session assignment, share CAS,
   await app.store.listSessions();
   assert.deepEqual(app.store.getSnapshot().sessions.map(s => s.sessionId), [source]);
   await app.store.openHistory(source);
+  await app.store.refreshHistory();
+  assert.deepEqual(app.historyRequests, [{ address: { kind: 'session', sessionId: source }, maxMessages: 40 }]);
   assert.equal((await app.store.getSessionAccess()).canManageSharing, false);
   await app.store.sendMessage('shared fixture message');
   assert.equal(app.prompts.length, 1);
@@ -343,6 +348,8 @@ test('Phase D loopback Gateway and Bridge enforce session assignment, share CAS,
   }
   assert.deepEqual(removed.sharedWith, []);
   assert.equal(f.plane.sessions.view(bob, source), null);
+  await assert.rejects(app.store.refreshHistory());
+  assert.equal(app.historyRequests.length, 1, 'revoked reader must not reach sessionController.events');
   assert.equal(f.plane.sessions.view(carol, source), null);
   assert.ok(f.plane.sessions.view(bob, fork));
 
@@ -362,6 +369,8 @@ test('Phase D loopback Gateway and Bridge enforce session assignment, share CAS,
   await forkApp.store.loadCapabilities();
   await forkApp.store.listSessions();
   await forkApp.store.openHistory(fork);
+  await forkApp.store.refreshHistory();
+  assert.deepEqual(forkApp.historyRequests, [{ address: { kind: 'session', sessionId: fork }, maxMessages: 40 }]);
   await f.apply('instance.status.set', { status: 'disabled' });
   await assert.rejects(forkApp.store.listSessions());
   assert.equal(forkApp.store.getSnapshot().sessionId, null);

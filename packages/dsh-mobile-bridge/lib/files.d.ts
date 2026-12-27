@@ -21,6 +21,9 @@ export interface FsPathInfoLike {
     size?: number;
 }
 export interface FileSystemLike {
+    lstat?(path: string, opts?: {
+        cwd?: string;
+    }, signal?: AbortSignal): Promise<FsPathInfoLike | undefined>;
     resolve(path: string, opts?: {
         cwd?: string;
         signal?: AbortSignal;
@@ -37,6 +40,8 @@ export interface FileSystemLike {
 export interface FileScope {
     deviceId: string;
     bindingId: string;
+    /** Shared recipients can inspect metadata but never fetch bytes from outside this Session's root. */
+    requireWorkspace?: boolean;
     authorize?: (sessionId: string) => void;
 }
 export interface FileLimits {
@@ -49,6 +54,7 @@ export interface FileLimits {
 export interface FileServiceOptions {
     fs: FileSystemLike;
     sessions: SessionService;
+    workspaceRoot?: (sessionId: string) => Promise<string | undefined>;
     limits?: Partial<FileLimits>;
     /** Diagnostics only: coordinates and byte counts, never payload bytes or full paths. */
     log?: (level: "info" | "warn" | "error", message: string) => void;
@@ -75,6 +81,7 @@ export declare class FileService {
     readonly available: boolean;
     private readonly fs;
     private readonly sessions;
+    private readonly workspaceRootOf;
     private readonly limits;
     private readonly log;
     private readonly realpathFn;
@@ -173,7 +180,6 @@ export declare class FileService {
     retireSession(connectionKey: string, sessionId: string): void;
     private declarationAt;
     private resolveDeclared;
-    private workspaceRootOf;
     private detectKind;
     private itemFor;
 }

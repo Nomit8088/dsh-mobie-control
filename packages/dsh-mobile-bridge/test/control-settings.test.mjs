@@ -11,6 +11,9 @@ function fixture({ blank = true, running = false, missing = [] } = {}) {
   };
   const agent = { session: { id: 's1' }, ctx: {}, status: running ? 'running' : 'idle', options: {} };
   const services = {
+    modelController: {
+      catalog: async () => ({ groups: [{ id: 'p', name: 'Provider', apiKey: 'SECRET', models: [{ id: 'm', name: 'Model', reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } }] }], credentials: 'SECRET' }),
+    },
     agentPresets: {
       remoteExportList: async () => ({ presets: [
         { id: 'coder', name: 'Coder', description: 'Code tasks', systemPrompt: 'SECRET' },
@@ -41,16 +44,13 @@ function fixture({ blank = true, running = false, missing = [] } = {}) {
   const controller = {
     resolveAgent: async (id) => id === 's1' ? { agent } : { error: { code: 'session/not-found', message: 'secret diagnostic' } },
     projections: async () => ({ values }),
-    modelCatalog: async () => ({ groups: [{ id: 'p', name: 'Provider', apiKey: 'SECRET', models: [{ id: 'm', name: 'Model', reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } }] }], credentials: 'SECRET' }),
     selectModel: async (request) => { calls.push(['model', request]); values.modelSelection.next = { provider: request.provider, model: request.model, ...(request.reasoningEffort ? { reasoningEffort: request.reasoningEffort } : {}) }; return { selected: values.modelSelection.next }; },
   };
   return { service: new ControlSettingsService({ get: (name) => services[name] }, controller), calls, controller, services, values, agent };
 }
 
 test('standalone model controller enables selection without other catalogs', async () => {
-  const { service, services, controller, calls } = fixture({ missing: ['agentPresets', 'permissionPresets'] });
-  services.modelController = { catalog: controller.modelCatalog };
-  delete controller.modelCatalog;
+  const { service, calls } = fixture({ missing: ['agentPresets', 'permissionPresets'] });
   assert.equal(service.settingsAvailable, true);
   const catalog = await service.catalog();
   assert.equal(catalog.canSelectModel, true);
@@ -64,6 +64,9 @@ test('empty or failed standalone catalog never retries the legacy source', async
   const { service, services, controller } = fixture();
   let legacyCalls = 0;
   controller.modelCatalog = async () => { legacyCalls++; };
+  delete services.modelController;
+  assert.equal((await service.catalog()).canSelectModel, false);
+  assert.equal(legacyCalls, 0);
   for (const catalog of [async () => ({ groups: [] }), async () => { throw new Error('offline'); }]) {
     services.modelController = { catalog };
     const result = await service.catalog();
@@ -78,10 +81,10 @@ test('empty or failed standalone catalog never retries the legacy source', async
 test('throwing optional service lookups do not break capability advertisement', async () => {
   const { controller } = fixture();
   const service = new ControlSettingsService({ get() { throw new Error('service not registered'); } }, controller);
-  assert.equal(service.available, true);
-  assert.equal(service.settingsAvailable, true);
+  assert.equal(service.available, false);
+  assert.equal(service.settingsAvailable, false);
   const catalog = await service.catalog();
-  assert.equal(catalog.canSelectModel, true);
+  assert.equal(catalog.canSelectModel, false);
   assert.equal(catalog.canSelectPreset, false);
   assert.equal(catalog.canSelectPermission, false);
   const absent = new ControlSettingsService({ get() { throw new Error('missing'); } }, {});
@@ -92,9 +95,9 @@ test('throwing optional service lookups do not break capability advertisement', 
 
 test('independent catalog failures preserve the successful domains', async () => {
   for (const failing of ['models', 'presets', 'permissions']) {
-    const { service, services, controller } = fixture();
+    const { service, services } = fixture();
     const failure = () => { throw new Error('SECRET private diagnostic'); };
-    if (failing === 'models') controller.modelCatalog = failure;
+    if (failing === 'models') services.modelController.catalog = failure;
     if (failing === 'presets') services.agentPresets.remoteExportList = async () => { throw new Error('SECRET'); };
     if (failing === 'permissions') services.permissionPresets.catalog = failure;
     const catalog = await service.catalog();
@@ -107,9 +110,9 @@ test('independent catalog failures preserve the successful domains', async () =>
 });
 
 test('catalog bounds counts, metadata and actual serialized UTF-8 size', async () => {
-  const { service, services, controller } = fixture();
+  const { service, services } = fixture();
   const long = '长'.repeat(5000);
-  controller.modelCatalog = async () => ({ groups: [{ id: 'p', models: Array.from({ length: 600 }, (_, index) => ({ id: `m${index}`, name: long, reasoning: { efforts: Array.from({ length: 100 }, (_, effort) => ({ id: `effort${effort}` })) } })) }] });
+  services.modelController.catalog = async () => ({ groups: [{ id: 'p', models: Array.from({ length: 600 }, (_, index) => ({ id: `m${index}`, name: long, reasoning: { efforts: Array.from({ length: 100 }, (_, effort) => ({ id: `effort${effort}` })) } })) }] });
   services.agentPresets.remoteExportList = async () => ({ presets: Array.from({ length: 600 }, (_, index) => ({ id: `preset${index}`, name: long, description: long, systemPrompt: 'SECRET' })) });
   services.permissionPresets.catalog = () => ({ options: Array.from({ length: 600 }, (_, index) => ({ value: `permission${index}`, name: long, description: long })) });
   const catalog = await service.catalog();
@@ -126,9 +129,9 @@ test('catalog bounds counts, metadata and actual serialized UTF-8 size', async (
 });
 
 test('session becoming busy while catalog loads is rejected before any mutation', async () => {
-  const { service, agent, controller, calls } = fixture();
-  const original = controller.modelCatalog;
-  controller.modelCatalog = async () => { const catalog = await original(); agent.status = 'running'; return catalog; };
+  const { service, agent, services, calls } = fixture();
+  const original = services.modelController.catalog;
+  services.modelController.catalog = async () => { const catalog = await original(); agent.status = 'running'; return catalog; };
   await assert.rejects(() => service.update({ sessionId: 's1', model: { provider: 'p', model: 'm' }, permission: 'workspace-write' }), { code: 'session/agent-busy' });
   assert.deepEqual(calls, []);
 });
@@ -233,9 +236,9 @@ test('permission-only changes use the live canonical command without stopping a 
 });
 
 test('permission-only changes remain valid if generation begins during catalog loading', async () => {
-  const { service, agent, controller, calls } = fixture();
-  const original = controller.modelCatalog;
-  controller.modelCatalog = async () => { const catalog = await original(); agent.status = 'running'; return catalog; };
+  const { service, agent, services, calls } = fixture();
+  const original = services.modelController.catalog;
+  services.modelController.catalog = async () => { const catalog = await original(); agent.status = 'running'; return catalog; };
   const result = await service.update({ sessionId: 's1', permission: 'danger-full-access' });
   assert.equal(result.running, true);
   assert.deepEqual(calls, [['permission', agent, '/permission danger-full-access', []]]);

@@ -10,10 +10,10 @@ import { WorkspaceService } from '../lib/workspaces.js';
 import { parsePersonalHostReply } from '@dsh-mobile/protocol';
 
 const hostId = 'h_'+'a'.repeat(32), sessionId = 's1', requestId = 'request-0001';
+const linkType = process.platform === 'win32' ? 'junction' : 'dir';
 function setup(t) {
   const temp = mkdtempDisposableSync(join(tmpdir(),'personal-'));
   const dataDir = realpathSync.native(temp.path);
-  t.after(() => temp.remove());
   const projectRoot = join(dataDir,'projects'), worktreeRoot = join(dataDir,'trees');
   const path = join(projectRoot,'source');
   mkdirSync(path,{recursive:true}); mkdirSync(worktreeRoot);
@@ -21,19 +21,34 @@ function setup(t) {
   const grant = {accountId:'owner',nodeId:'node',hostId,grantEpoch:1,botId:'bot',hostApprovalRequired:true,projectRoot,worktreeRoot};
   const policy = {hostId,hostStatus:'enabled',hostApproval:'approved',issuedAt:0,expiresAt:100,mode:'exclusive',
     exclusiveOwnerAccountId:'owner',members:[{accountId:'owner',status:'enabled'}],botHostGrants:[grant]};
-  const workspaces = [{id:'w1',path,sessionIds:[sessionId]}];
+  const workspaces = [{id:'w1',path,defaultEnvironmentId:'env1',sessionIds:[sessionId]}];
+  const registry = {list:()=>workspaces,archivedSessionIds:[],
+    get:id=>workspaces.find(w=>w.id===id),resolveBySession:id=>workspaces.find(w=>w.sessionIds.includes(id)),
+    environments:{
+      mainDirectory:id=>workspaces.find(w=>w.defaultEnvironmentId===id)?.path,
+      get(id){const w=workspaces.find(w=>w.defaultEnvironmentId===id);
+        return w && {id,resources:[{kind:'dir',path:w.path},...(w.extra??[])]};},
+    },
+  };
   const events = [], calls = [], others = [];
-  const session = {id:sessionId,header:{cwd:path},get seq(){return events.length},snapshotEvents:()=>[...events]};
+  const makeSession=(id,cwd)=>({id,header:{id,cwd},get seq(){return id===sessionId ? events.length : 0},snapshotEvents:()=>[...events],
+    readonlyView(){return {header:this.header,seq:this.seq,getState:key=>{
+      const values={environment:this.environment??null,workingDirectory:this.workingDirectory??this.header.cwd,workingDirectoryHost:this.host??null};
+      if (key in values) return {value:values[key],meta:{registered:true,error:false,seq:this.seq-1}};
+    }}}});
+  const session = makeSession(sessionId,path);
   const agent = {id:sessionId,session,status:'idle',inbox:{nextStep:[],nextTurn:[]}};
   const state = {pendingInput:[],permission:'workspace-write',flush:true,agents:[agent],jobs:[]};
-  const services = {agents:{get:id=>state.agents.find(a=>a.id===id),list:()=>state.agents},sessions:{flush:async()=>state.flush},
+  const services = {agents:{get:id=>state.agents.find(a=>a.id===id),list:()=>state.agents},
+    sessions:{get:id=>services.agents.get(id)?.session,flush:async()=>state.flush},
+    sandboxPolicy:{resolve:({session})=>({workspaceRoot:session.header.cwd,sessionId:session.id})},
     jobs:{list:id=>state.jobs?.filter(job=>id === undefined || job.owner===undefined || job.owner===id)},
     permissionPresets:{current:()=>state.permission,resolve:sandbox=>({sandbox:state.sandbox??sandbox,approval:state.approval??'ask'})},approval:{request(){assert.fail('Bot must never answer owner approvals')}}};
   const controller = {
     resolveAgent:async()=>({agent}),list:async()=>({items:[{sessionId},...others]}),
     state:async()=>({active:true,cursor:session.seq-1,running:agent.status==='running',queue:[...agent.inbox.nextTurn,...agent.inbox.nextStep],pendingInput:state.pendingInput}),
-    projections:async()=>({asOfSeq:session.seq-1,values:{}}),
-    async create(args){ calls.push(args);workspaces[0].sessionIds.push('s2');return {sessionId:'s2'} },
+    projections:async()=>({kind:'sequenced',asOfSeq:session.seq-1,values:{}}),
+    async create(args){ calls.push(args);workspaces[0].sessionIds.push('s2');state.agents.push({...agent,id:'s2',session:makeSession('s2',path)});return {sessionId:'s2'} },
     async prompt(args){ calls.push(args);return {accepted:true} },
     cancel(args){ calls.push(args);return {accepted:true} },
   };
@@ -43,11 +58,11 @@ function setup(t) {
     authority:{isLoaded:true,current:{},effectivePolicy:()=>policy}};
   bridge.sessions = new SessionService(controller);
   bridge.pending = {botSnapshot:()=>({items:[]})};
-  bridge.workspaces = new WorkspaceService({list:()=>workspaces,archivedSessionIds:[]},{
-    async create({path}) {const workspaceId=`w${workspaces.length+1}`;workspaces.push({id:workspaceId,path,sessionIds:[]});return {workspace:{workspaceId}}},
+  bridge.workspaces = new WorkspaceService(registry,{
+    async create({path}) {const workspaceId=`w${workspaces.length+1}`;workspaces.push({id:workspaceId,defaultEnvironmentId:`env-${workspaceId}`,path,sessionIds:[]});return {workspace:{workspaceId,path}}},
     rename(){},delete(){},
-  },{defaultWorkspacePath:path});
-  t.after(()=>bridge.personalHost?.close());
+  },{defaultWorkspacePath:path,host:{get:name=>services[name]}});
+  t.after(()=>{bridge.personalHost?.close();bridge.dispatchConfig?.close();temp.remove()});
   async function run(args) {
     const result = await bridge.handleBotDshRequest(scope,{id:'1',method:'personal/control',args:{botId:'bot',...args}});
     assert.ok(parsePersonalHostReply(result.value));
@@ -64,8 +79,44 @@ function setup(t) {
     append('user/message',message);
     if (kind) append('turn/end',{turn:n,reason:{kind}});
   }
-  return {scope,grant,bridge,policy,state,agent,events,calls,others,run,observe,send,turn,path,controller,workspaces,services,append};
+  return {scope,grant,bridge,policy,state,agent,events,calls,others,run,observe,send,turn,path,controller,workspaces,services,append,makeSession};
 }
+
+test('RC1 personal dispatch rejects multi-root, remote and switched environments at the same cwd',async t=>{
+  const {observe,send,grant,agent,workspaces,calls}=setup(t);
+  const {cursor}=await observe();
+  workspaces[0].extra=[{kind:'dir',path:grant.worktreeRoot}];
+  await assert.rejects(send(cursor));
+  delete workspaces[0].extra;
+  agent.session.host={hostId:'remote',cwd:agent.session.header.cwd};
+  await assert.rejects(send(cursor));
+  delete agent.session.host;
+  workspaces[0].defaultEnvironmentId='env2';
+  await assert.rejects(send(cursor));
+  assert.deepEqual(calls,[]);
+});
+
+test('RC1 personal recovery does not settle the original intent after environment replacement',async t=>{
+  const {observe,send,turn,bridge,workspaces,calls}=setup(t);
+  await send((await observe()).cursor);
+  turn(1,'completed',calls[0].requestId);
+  bridge.personalHost.close();bridge.personalHost=undefined;
+  workspaces[0].defaultEnvironmentId='env2';
+  const result=await observe(requestId);
+  assert.equal(result.state,'unknown');
+  assert.equal(result.completedId,undefined);
+  assert.equal(calls.length,1);
+});
+
+test('RC1 active and cold unknown queues never grant a personal send',async t=>{
+  const {observe,controller,calls}=setup(t);
+  const read=controller.state;
+  for(const active of [true,false]) {
+    controller.state=async()=>({...await read(),active,queue:null});
+    await assert.rejects(observe(),{code:'operation/unknown'});
+  }
+  assert.deepEqual(calls,[]);
+});
 
 test('mandatory personal dispatch keeps owner observation and rejects legacy sends and mismatched bot scope', async t => {
   const {scope,bridge,calls,observe,send,run}=setup(t);
@@ -173,7 +224,7 @@ test('aborted request keeps its own endedId and a later normal owner turn cannot
 
 test('a registered session path replaced by a symlink cannot authorize a new send',async t=>{
   const {observe,grant,path,calls}=setup(t);
-  renameSync(path,path+'-saved');symlinkSync(grant.worktreeRoot,path,'dir');
+  renameSync(path,path+'-saved');symlinkSync(grant.worktreeRoot,path,linkType);
   await assert.rejects(observe(),{code:'operation/unknown'});
   assert.equal(calls.length,0);
 });
@@ -188,26 +239,28 @@ test('open replay cannot rebind a receipt to a different physical workspace',asy
 });
 
 test('overlapping live children, projected directories and outstanding jobs block personal sends',async t=>{
-  const {observe,send,state,grant,path,others,workspaces,calls}=setup(t);
+  const {observe,send,state,grant,path,others,workspaces,calls,makeSession}=setup(t);
   const child=join(path,'child');mkdirSync(child);
   const sibling=path+'2';mkdirSync(sibling);
   const {cursor}=await observe();
-  const peer={id:'child',status:'running',session:{header:{cwd:child}},inbox:{nextStep:[],nextTurn:[]}};
+  const peer={id:'child',status:'running',session:makeSession('child',child),inbox:{nextStep:[],nextTurn:[]}};
   state.agents.push(peer);
   assert.equal((await observe()).state,'conflict');
   peer.session.header.cwd=grant.projectRoot;
   assert.equal((await observe()).state,'conflict');
   peer.session.header.cwd=sibling;
   assert.equal((await observe()).state,'idle');
-  workspaces.push({id:'w2',path:sibling,sessionIds:['child']});
-  others.push({sessionId:'child',cwd:sibling,projections:{values:{workingDirectory:child}}});
+  workspaces.push({id:'w2',defaultEnvironmentId:'env2',path:sibling,sessionIds:['child']});
+  others.push({sessionId:'child',cwd:sibling});
+  peer.session.workingDirectory=child;
   assert.equal((await observe()).state,'conflict');
   peer.status='idle';
   state.jobs=[{owner:'child',status:'running'}];
   assert.equal((await observe()).state,'conflict');
   others.length=0;
+  delete peer.session.workingDirectory;
   assert.equal((await observe()).state,'idle');
-  state.jobs=[{owner:sessionId,status:'stopping'}];
+  state.jobs=[{owner:sessionId,status:'stopping',attached:true}];
   assert.equal((await observe()).state,'conflict');
   await assert.rejects(send(cursor));assert.equal(calls.length,0);
   state.jobs[0].status='killed';
@@ -222,6 +275,8 @@ test('jobs outside the live agent registry still fence their own workspace',asyn
   workspaces[0].sessionIds.pop();others.push({sessionId:'cold',cwd:path});
   assert.equal((await observe()).state,'conflict');
   others[0].cwd=grant.worktreeRoot;
+  assert.equal((await observe()).state,'conflict'); // The list cwd cannot release a job's fence.
+  state.jobs=[];
   assert.equal((await observe()).state,'idle');
 });
 
@@ -267,7 +322,7 @@ test('authorized roots permit registration and local new-branch worktree only',a
   const {run,path,grant,workspaces}=setup(t);
   const workspace=(mode,name,extra={})=>run({action:'workspace',mode,name,...extra});
   for(const name of ['..','../evil','a/b','a\\b','-b','/tmp']) await assert.rejects(workspace('create',name));
-  symlinkSync(grant.worktreeRoot,join(grant.projectRoot,'link'),'dir');await assert.rejects(workspace('register','link'));
+  symlinkSync(grant.worktreeRoot,join(grant.projectRoot,'link'),linkType);await assert.rejects(workspace('register','link'));
   const newProject=await workspace('create','项目1');assert.equal(workspaces[1].id,newProject.workspaceId);
   mkdirSync(join(grant.projectRoot,'existing'));await workspace('register','existing');
   const git=(...args)=>execFileSync('git',args,{cwd:path,encoding:'utf8',env:{...process.env,GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null'}}).trim();

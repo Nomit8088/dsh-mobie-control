@@ -14,12 +14,13 @@ import { spawnSync } from "node:child_process";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import type { TaskCommand } from "@dsh-mobile/protocol/task-journal";
-import type { CordisTaskResourceClaims, TaskAgentRegistryLike } from "./task-cordis-host.ts";
+import type { CordisTaskResourceClaims, TaskAgentRegistryLike, TaskSessionStoreLike } from "./task-cordis-host.ts";
 import {
   TaskResourceClaims, canonicalTaskResource,
   type TaskResource, type TaskResourceClaim, type TaskResourceConflict, type TaskResourceProbe,
 } from "./task-resource-claims.ts";
 import type { WorkspaceRegistryLike } from "./workspaces.ts";
+import { localSessionEnvironment, localWorkspaceEnvironment, type EnvironmentHost } from "./workspace-environment.ts";
 
 type Evidence = ReturnType<TaskResourceProbe>;
 export type TaskOccupancy = Evidence["directDsh"];
@@ -112,6 +113,8 @@ function canonicalKeys(resources: readonly TaskResource[]): string[] | undefined
 }
 
 export interface TaskResourceInventoryOptions {
+  host: EnvironmentHost;
+  agents(): TaskAgentRegistryLike | undefined;
   /** Raw host map, re-read on every call. A throw or an invalid map means the inventory is unknown. */
   map(): unknown;
   workspaceRegistry(): WorkspaceRegistryLike | undefined;
@@ -131,9 +134,17 @@ export function createTaskResourceInventory(options: TaskResourceInventoryOption
   const entries = (): ReadonlyMap<string, TaskResourceMapEntry> | undefined => {
     try { return parseTaskResourceMap(options.map()); } catch { return undefined; }
   };
-  const resolve = (entry: TaskResourceMapEntry): TaskResource[] | undefined => {
-    const workspace = options.workspaceRegistry()?.get(entry.workspaceId);
-    if (!workspace || typeof workspace.path !== "string") return undefined;
+  const resolve = (entry: TaskResourceMapEntry, sessionId?: string): TaskResource[] | undefined => {
+    const registry = options.workspaceRegistry();
+    const workspace = localWorkspaceEnvironment(registry, entry.workspaceId);
+    if (!workspace) return undefined;
+    if (sessionId !== undefined) {
+      const attached = options.agents()?.get(sessionId)?.session;
+      const session = (options.host.get("sessions") as TaskSessionStoreLike | undefined)?.get(sessionId);
+      if (!session || !registry?.get(entry.workspaceId)?.sessionIds.includes(sessionId) || registry.archivedSessionIds.includes(sessionId)
+        || (attached && attached !== session)
+        || localSessionEnvironment(registry, sessionId, session, options.host)?.identity !== workspace.identity) return undefined;
+    }
     const mapped = directoryIdentity(entry.directory);
     if (!mapped || mapped !== directoryIdentity(workspace.path)) return undefined;
     const resources: TaskResource[] = [{ kind: "directory", path: entry.directory }, ...structuredClone(entry.shared)];
@@ -143,9 +154,7 @@ export function createTaskResourceInventory(options: TaskResourceInventoryOption
     resourcesFor(_command: TaskCommand, target) {
       const entry = entries()?.get(target.workspaceId);
       if (!entry) return null;
-      const workspace = options.workspaceRegistry()?.get(target.workspaceId);
-      if (!workspace?.sessionIds.includes(target.sessionId)) return null;
-      return resolve(entry) ?? null;
+      return resolve(entry, target.sessionId) ?? null;
     },
     workspaceResources(workspaceId) {
       const entry = entries()?.get(workspaceId);
@@ -155,9 +164,7 @@ export function createTaskResourceInventory(options: TaskResourceInventoryOption
       try {
         const entry = entries()?.get(target.workspaceId);
         if (!entry || entry.revision !== target.mapRevision) return false;
-        const workspace = options.workspaceRegistry()?.get(entry.workspaceId);
-        if (workspace?.id !== entry.workspaceId || !workspace.sessionIds.includes(target.sessionId)) return false;
-        const resources = resolve(entry);
+        const resources = resolve(entry, target.sessionId);
         const keys = resources && canonicalKeys(resources);
         const held = canonicalKeys(claim.resources);
         return !!keys && !!held && keys.length === held.length && keys.every((key, i) => key === held[i]);
@@ -278,6 +285,7 @@ function overlapsDirectory(workspacePath: string, claimed: readonly string[]): b
 }
 
 export interface InProcessDshObserverOptions {
+  host: EnvironmentHost;
   workspaceRegistry(): WorkspaceRegistryLike | undefined;
   agents(): TaskAgentRegistryLike | undefined;
   /**
@@ -302,10 +310,12 @@ export function createInProcessDshObserver(options: InProcessDshObserverOptions)
       if (!registry || !agents) return "unknown";
       const dirs = claim.resources.flatMap(r => (r.kind === "directory" ? [r.path] : []));
       for (const workspace of registry.list()) {
-        if (!overlapsDirectory(workspace.path, dirs)) continue;
         for (const id of workspace.sessionIds) {
           const agent = agents.get(id);
           if (!agent) continue;
+          // An unverified live writer could overlap even if the workspace's main directory does not.
+          const local = localSessionEnvironment(registry, id, agent.session, options.host);
+          if (local && !overlapsDirectory(local.path, dirs)) continue;
           if (agent.status !== "idle") return "busy";
           const queued = [...agent.inbox.nextTurn, ...agent.inbox.nextStep];
           if (queued.some(m => !fromRun(m, claim.ownerRunId))) return "busy";
@@ -319,9 +329,11 @@ export function createInProcessDshObserver(options: InProcessDshObserverOptions)
       if (!record || !agents) return "unknown";
       const agent = agents.get(record.sessionId);
       if (!agent) return "unknown";
-      const workspaces = options.workspaceRegistry()?.list().filter(w => w.sessionIds.includes(record.sessionId));
+      const registry = options.workspaceRegistry();
+      const local = localSessionEnvironment(registry, record.sessionId, agent.session, options.host);
       const directories = claim.resources.filter(r => r.kind === "directory");
-      const identity = workspaces?.length === 1 && directoryIdentity(workspaces[0].path);
+      const identity = local?.workspaceId && registry?.get(local.workspaceId)?.sessionIds.includes(record.sessionId)
+        && !registry.archivedSessionIds.includes(record.sessionId) && directoryIdentity(local.path);
       if (!identity || directories.length !== 1 || !("path" in directories[0])
         || directoryIdentity(directories[0].path) !== identity) return "unknown";
       if ([...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(m => fromRun(m, claim.ownerRunId))) return "running";

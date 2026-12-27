@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { taskHash } from "@dsh-mobile/protocol/task-journal";
 import { ALL_TASK_ACTIONS, CordisTaskHost } from "../../lib/task-cordis-host.js";
 import { TaskResourceClaims } from "../../lib/task-resource-claims.js";
-import { coordinates, taskEnvironments } from "./task-environment.mjs";
+import { afterTaskHandles, coordinates, taskContext, taskEnvironments, taskQuery, taskRegistry, taskSession, taskWorkspace } from "./task-environment.mjs";
 
 const sha = text => createHash("sha256").update(text, "utf8").digest("hex");
 const MACHINE = "mac-t4";
@@ -17,7 +17,7 @@ const MACHINE = "mac-t4";
  * `lagLog` delays the log append of a finished turn so the log can still show it open while the next turn runs.
  */
 function createDsh(workspaceIds) {
-  const wsMap = new Map(workspaceIds.map(id => [id, { id, title: id, path: `/synthetic/${id}`, sessionIds: [] }]));
+  const wsMap = new Map(workspaceIds.map(id => [id, taskWorkspace(id)]));
   const disk = new Map();
   const agents = new Map();
   const sessions = new Map();
@@ -41,6 +41,7 @@ function createDsh(workspaceIds) {
     let active; // { turn, rpcId }
     const deferred = [];
     const session = {
+      ...taskSession(id),
       id,
       get seq() { return entry.events.length; },
       inheritedEventCount: 0,
@@ -153,7 +154,7 @@ function createDsh(workspaceIds) {
         entry.writeLocked = true;
       }
       return {
-        id, access, inheritedEventCount: 0,
+        id, access, header: taskSession(id).header, inheritedEventCount: 0,
         async read(offset = 0) { return { events: structuredClone(entry.events.slice(offset)) }; },
         async append(events) { for (const ev of events) entry.events.push(structuredClone(ev)); },
         async flush() {},
@@ -167,7 +168,7 @@ function createDsh(workspaceIds) {
     agents, runs, counts, sessionController, sessionPersistence,
     sessionStore: { get: id => sessions.get(id), async flush(session) { entryOf(session.id, true); return true; } },
     agentRegistry: { get: id => agents.get(id) },
-    workspaceRegistry: { list: () => [...wsMap.values()], get: id => wsMap.get(id), archivedSessionIds: [] },
+    host: taskContext(sessions), sessionQuery: taskQuery(disk), workspaceRegistry: taskRegistry(wsMap),
     onPrompt(fn) { promptHook = fn; },
     simulateCrash() {
       agents.clear();
@@ -197,7 +198,7 @@ function makeProbe(dsh) {
 
 function makeTree(t) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "t4-stop-")));
-  t.after(() => {
+  afterTaskHandles(t, () => {
     assert.equal(dirname(root), realpathSync(tmpdir()));
     rmSync(root, { recursive: true, force: true });
   });
@@ -227,6 +228,7 @@ function openHost(t, { tree, dsh, ctl, state, name = "a", managed = true, leaseW
   const ledger = managed ? new TaskResourceClaims(tree.ledgerPath, MACHINE, ctl.probe) : undefined;
   const errors = [];
   const host = new CordisTaskHost({
+    host: dsh.host, sessionQuery: () => dsh.sessionQuery,
     taskEnvironments,
     dbPath: join(tree.root, `task-host-${name}.sqlite`),
     hostId: "h_t4",

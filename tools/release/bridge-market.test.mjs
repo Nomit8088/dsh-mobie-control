@@ -5,11 +5,13 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import test from 'node:test';
-import { generateEd25519Identity, signReleaseManifest } from '../../packages/mobile-protocol/src/index.ts';
+import { BRIDGE_RELEASE_DSH, generateEd25519Identity, signReleaseManifest } from '../../packages/mobile-protocol/src/index.ts';
 import { bridgeMarketIndex, runBridgeMarket } from './bridge-market.mjs';
 import { runReleaseManifest } from './release-manifest.mjs';
+import bridge from '../../packages/dsh-mobile-bridge/package.json' with { type: 'json' };
+import { supportedDsh } from '../../packages/dsh-mobile-bridge/src/host-version.ts';
 
-const dsh = '0.3.0-rc.4', version = '0.2.0';
+const dsh = '0.4.0-rc.1', version = '0.2.0';
 const pkg = {
   name: '@dsh-mobile/bridge', version, type: 'module', main: './lib/index.js', engines: { dsh },
   dsh: { manifestVersion: 1, bundle: { patch: ['./cordis.patch.yml'] }, client: { platform: 'web' } },
@@ -47,6 +49,7 @@ async function fixture(t) {
   write('bridge/lib/index.js', 'import "#protocol";');
   write('bridge/lib/index.d.ts', Buffer.alloc(512, 32));
   write('bridge/lib/types.js', `export const BRIDGE_VERSION = "${version}";\n`);
+  write('bridge/lib/host-version.js', `export const supportedDsh = "${dsh}";\n`);
   write('bridge/lib/protocol/index.js', 'export {};');
   const commit = () => {
     git('commit', '-qm', 'isolated Bridge fixture');
@@ -74,6 +77,12 @@ async function signedFixture(t) {
   return { ...f, result, verify, policy, body: JSON.parse(readFileSync(path('out/body.json'))) };
 }
 
+test('the Bridge package, runtime guard, market and signed release policy use one exact target', () => {
+  assert.equal(bridge.engines.dsh, dsh);
+  assert.equal(supportedDsh, dsh);
+  assert.equal(BRIDGE_RELEASE_DSH, dsh);
+});
+
 test('one stable market version pins an HTTPS repository, the bridge subdirectory and a full commit', () => {
   const commit = 'a'.repeat(40);
   const input = { version, dsh, commit, issuedAt: 1234567890123 };
@@ -84,7 +93,9 @@ test('one stable market version pins an HTTPS repository, the bridge subdirector
   assert.deepEqual(index.plugins[0].versions, [{ version, engines: { dsh }, publishTimestamp: 1234567890,
     source: { type: 'git', url: 'https://github.com/Nomit8088/dsh-mobie-control', path: 'bridge', commit } }]);
   for (const invalid of [{ commit: 'master' }, { commit: 'abc1234' }, { commit: commit.toUpperCase() },
-    { version: '0.2.0-beta' }, { dsh: '*' }, { issuedAt: 1e14 }]) assert.throws(() => bridgeMarketIndex({ ...input, ...invalid }));
+    { version: '0.2.0-beta' }, { dsh: '*' }, { dsh: '0.3.0-rc.4' }, { dsh: '0.4.0-rc.2' }, { issuedAt: 1e14 }]) {
+    assert.throws(() => bridgeMarketIndex({ ...input, ...invalid }));
+  }
 });
 
 test('CLI round trip signs a reproducible release from committed bytes, ignoring checkout changes and replacement refs', async t => {
@@ -165,6 +176,14 @@ test('installed comparison rejects extra files, empty directories, missing bytes
   await assert.rejects(check('bridge'), /Unexpected installed/);
 });
 
+test('a correct market declaration cannot mask stale Bridge runtime code', async t => {
+  const { write, git, commit, prepare, path } = await fixture(t);
+  write('bridge/lib/host-version.js', 'export const supportedDsh = "0.3.0-rc.4";\n');
+  git('add', '--', 'bridge');
+  await assert.rejects(runBridgeMarket(prepare(commit())), /standalone Bridge/);
+  assert.equal(existsSync(path('out')), false);
+});
+
 test('prepare rejects unpinned Git inputs, invalid package layouts, executable hooks and symlinks without writing', async t => {
   const { path, write, git, commit, prepare, id } = await fixture(t);
   for (const bad of ['HEAD', id.slice(0, 8), git('rev-parse', 'HEAD^{tree}')]) await assert.rejects(runBridgeMarket(prepare(bad)));
@@ -172,7 +191,7 @@ test('prepare rejects unpinned Git inputs, invalid package layouts, executable h
   git('add', '--', 'pnpm-workspace.yaml');
   await assert.rejects(runBridgeMarket(prepare(commit())), /standalone release root/);
   git('read-tree', id);
-  for (const change of [{ scripts: { preinstall: 'anything' } }, { dependencies: { private: 'workspace:*' } },
+  for (const change of [{ engines: { dsh: '0.3.0-rc.4' } }, { scripts: { preinstall: 'anything' } }, { dependencies: { private: 'workspace:*' } },
     { optionalDependencies: { other: 'file:../other' } }, { pnpm: { overrides: { ws: '*' } } },
     { imports: { '#protocol': './elsewhere.js' } }, { version: '0.2.1' }, { exports: { ...pkg.exports, './src/*': './src/*' } }]) {
     write('bridge/package.json', JSON.stringify({ ...pkg, ...change }));

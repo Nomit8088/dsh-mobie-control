@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
-import { constants } from "node:fs";
-import { lstat, open, readdir, realpath } from "node:fs/promises";
-import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { constants, lstatSync, realpathSync } from "node:fs";
+import { lstat, open, readdir, readFile, realpath } from "node:fs/promises";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import {
   BridgeError,
@@ -29,10 +29,24 @@ import {
 const execFileAsync = promisify(execFile);
 
 const GIT_ENV: NodeJS.ProcessEnv = {
-  ...process.env,
+  SystemRoot: process.env.SystemRoot,
+  LC_ALL: "C",
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
+  GIT_ATTR_NOSYSTEM: "1",
+  GIT_NO_LAZY_FETCH: "1",
+  GIT_ALLOW_PROTOCOL: "",
   GIT_TERMINAL_PROMPT: "0",
   GIT_OPTIONAL_LOCKS: "0",
 };
+
+// GIT_OPTIONAL_LOCKS alone does not stop diff refreshing the index on stat-only changes.
+const GIT_FLAGS = ["--no-pager", "--literal-pathspecs", "--no-replace-objects", "-c", "core.quotepath=false",
+  "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.hooksPath=/dev/null",
+  "-c", "core.attributesFile=/dev/null", "-c", "core.excludesFile=/dev/null", "-c", "diff.autoRefreshIndex=false",
+  "-c", "status.submoduleSummary=false", "-c", "submodule.recurse=false"];
+
+const DIFF_FLAGS = ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"];
 
 function fitsJson(value: unknown, maxBytes: number): boolean {
   return Buffer.byteLength(JSON.stringify(value)) <= maxBytes;
@@ -168,9 +182,9 @@ interface GitResult {
   code: number | string | null;
 }
 
-async function runGit(cwd: string, args: readonly string[], signal: AbortSignal): Promise<GitResult> {
+async function runGit(executable: string, cwd: string, args: readonly string[], signal: AbortSignal): Promise<GitResult> {
   try {
-    const { stdout } = await execFileAsync("git", ["-c", "core.quotepath=false", ...args], {
+    const { stdout } = await execFileAsync(executable, [...GIT_FLAGS, ...args], {
       cwd,
       env: GIT_ENV,
       timeout: WORKSPACE_REVIEW_LIMITS.gitTimeoutMs,
@@ -191,6 +205,95 @@ async function runGit(cwd: string, args: readonly string[], signal: AbortSignal)
     }
     return { ok: false, stdout: typeof err.stdout === "string" ? err.stdout : "", code: err.code ?? 1 };
   }
+}
+
+function safeGit(ok: unknown): asserts ok {
+  if (!ok) throw new BridgeError("file/resource-forbidden", "cannot verify read-only Git access");
+}
+
+// A bare executable name can resolve in the checkout on Windows.
+function reviewGitExecutable(top: string, common: string) {
+  for (const dir of (process.env.PATH ?? "").split(delimiter)) {
+    if (!isAbsolute(dir)) continue;
+    const file = join(dir, process.platform === "win32" ? "git.exe" : "git");
+    if (!lstatSync(file, { throwIfNoEntry: false })) continue;
+    const path = realpathSync.native(file);
+    if (!isContained(top, path) && !isContained(common, path)) return path;
+  }
+  throw new BridgeError("file/unavailable", "git executable not available");
+}
+
+/** Pin the actual checkout. A gitdir file alone would allow a directory to borrow any other repository's HEAD. */
+async function reviewRepository(cwd: string, signal: AbortSignal, authorize: () => void) {
+  let top = cwd;
+  while (!lstatSync(join(top, ".git"), { throwIfNoEntry: false })) {
+    if (top === dirname(top)) return undefined;
+    top = dirname(top);
+  }
+  const marker = join(top, ".git");
+  const stamps = new Map<string, string | undefined>();
+  const stamp = (path: string) => {
+    const info = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+    if (!info) return undefined;
+    safeGit(info.isFile() || info.isDirectory());
+    const id = `${info.dev}:${info.ino}:${info.birthtimeNs}`;
+    return info.isDirectory() ? id : `${id}:${info.ctimeNs}:${info.size}`;
+  };
+  const metadata = async (path: string) => {
+    stamps.set(path, stamp(path));
+    const info = await lstat(path);
+    safeGit(info.isFile() && info.size <= 8192 && info.nlink === 1);
+    return (await readFile(path, "utf8")).trim();
+  };
+  let gitDir = marker;
+  let common = marker;
+  if (!(await lstat(marker)).isDirectory()) {
+    const link = /^gitdir: (.+)$/.exec(await metadata(marker));
+    safeGit(link && !/^[\\/]{2}/u.test(link[1]));
+    gitDir = resolve(top, link[1]);
+    common = dirname(dirname(gitDir));
+    safeGit(basename(common) === ".git" && basename(dirname(gitDir)) === "worktrees" && realpathSync.native(gitDir) === gitDir);
+    safeGit(resolve(gitDir, await metadata(join(gitDir, "commondir"))) === common);
+    safeGit(resolve(gitDir, await metadata(join(gitDir, "gitdir"))) === marker);
+  }
+  safeGit(realpathSync.native(common) === common);
+  for (const path of [gitDir, common, join(common, "objects"), join(common, "refs"), join(gitDir, "HEAD"), join(gitDir, "index")]) {
+    stamps.set(path, stamp(path));
+  }
+  for (const file of ["commondir", "objects/info/alternates", "objects/info/http-alternates", "info/grafts"]) {
+    const path = join(common, file);
+    safeGit(!stamp(path));
+    stamps.set(path, undefined);
+  }
+  const config = join(common, "config");
+  const configStat = lstatSync(config, { throwIfNoEntry: false });
+  if (!configStat && !stamp(join(gitDir, "HEAD"))) return undefined;
+  safeGit(configStat?.isFile() && configStat.nlink === 1 && configStat.size <= 1024 * 1024);
+  stamps.set(config, stamp(config));
+  const executable = reviewGitExecutable(top, common);
+  const check = () => {
+    authorize();
+    for (const [path, before] of stamps) safeGit(stamp(path) === before);
+  };
+  check();
+  // A clean/process driver can run from status or diff even with --no-ext-diff and --no-textconv.
+  const keys = await runGit(executable, dirname(executable), ["config", "--file", config, "--no-includes", "--null", "--name-only", "--list"], signal);
+  const unsafe = /^(?:include(?:if)?\.|filter\.|core\.worktree$|diff\.orderfile$|extensions\.(?:worktreeconfig|partialclone)$|remote\..*\.promisor$)/iu;
+  safeGit(keys.ok && !keys.stdout.split("\0").some(key => unsafe.test(key)));
+  const run = async (args: readonly string[]) => {
+    check();
+    const result = await runGit(executable, cwd, [`--git-dir=${gitDir}`, `--work-tree=${top}`, ...args], signal);
+    check();
+    return result;
+  };
+  check();
+  // Keep Git's ownership and checkout discovery checks before pinning explicit locations.
+  const rev = await runGit(executable, cwd, ["rev-parse", "--is-inside-work-tree", "--show-toplevel", "--absolute-git-dir"], signal);
+  check();
+  if (!rev.ok) return undefined;
+  const [inside, work, metadataDir] = rev.stdout.trimEnd().split(/\r?\n/);
+  safeGit(inside === "true" && work && metadataDir && resolve(work) === top && resolve(metadataDir) === gitDir);
+  return { top, run };
 }
 
 interface PorcelainEntry {
@@ -381,30 +484,21 @@ export class WorkspaceReviewService {
     return rootReal;
   }
 
-  private async gitContext(rootReal: string, signal: AbortSignal): Promise<{
-    isGitRepo: true;
-    toplevelReal: string;
-    hasHead: boolean;
-    branch?: string;
-  } | { isGitRepo: false }> {
-    const rev = await runGit(rootReal, ["rev-parse", "--is-inside-work-tree", "--show-toplevel"], signal);
-    if (!rev.ok) return { isGitRepo: false };
-    const parts = rev.stdout.trim().split(/\r?\n/);
-    if (parts[0]?.trim() !== "true" || !parts[1]) return { isGitRepo: false };
-    const toplevelReal = await realpath(parts[1].trim()).catch(() => null);
-    if (!toplevelReal) return { isGitRepo: false };
-
-    const headCheck = await runGit(rootReal, ["rev-parse", "--verify", "--quiet", "HEAD"], signal);
+  private async gitContext(rootReal: string, signal: AbortSignal, authorize: () => void) {
+    const repo = await reviewRepository(rootReal, signal, authorize);
+    if (!repo) return { isGitRepo: false } as const;
+    const { run, top: toplevelReal } = repo;
+    const headCheck = await run(["rev-parse", "--verify", "--quiet", "HEAD"]);
     const hasHead = headCheck.ok;
     let branch: string | undefined;
-    const sym = await runGit(rootReal, ["symbolic-ref", "--short", "HEAD"], signal);
+    const sym = await run(["symbolic-ref", "--short", "HEAD"]);
     if (sym.ok && sym.stdout.trim()) {
       branch = sym.stdout.trim().slice(0, 256);
     } else if (hasHead) {
-      const shortSha = await runGit(rootReal, ["rev-parse", "--short", "HEAD"], signal);
+      const shortSha = await run(["rev-parse", "--short", "HEAD"]);
       if (shortSha.ok && shortSha.stdout.trim()) branch = shortSha.stdout.trim().slice(0, 256);
     }
-    return { isGitRepo: true, toplevelReal, hasHead, ...(branch ? { branch } : {}) };
+    return { isGitRepo: true, toplevelReal, hasHead, run, branch } as const;
   }
 
   async gitDiffSummary(
@@ -418,7 +512,7 @@ export class WorkspaceReviewService {
       if (!rootReal) return null;
       signal.throwIfAborted();
 
-      const ctx = await this.gitContext(rootReal, signal);
+      const ctx = await this.gitContext(rootReal, signal, authorize);
       authorize();
       if (!ctx.isGitRepo) {
         return parseWorkspaceGitDiffSummary({
@@ -431,20 +525,20 @@ export class WorkspaceReviewService {
         });
       }
 
-      const statusRes = await runGit(rootReal, ["status", "--porcelain=v1", "-z", "-uall", "--", "."], signal);
+      const statusRes = await ctx.run(["status", "--porcelain=v1", "-z", "-uall", "--ignore-submodules=all", "--", "."]);
       authorize();
       if (!statusRes.ok) throw new BridgeError("internal/upstream-error", "git status failed");
       const entries = parsePorcelainZ(statusRes.stdout, ctx.toplevelReal, rootReal);
 
       const statsMap = new Map<string, NumstatInfo>();
       if (ctx.hasHead) {
-        const diffRes = await runGit(rootReal, ["diff", "--numstat", "-z", "HEAD", "--", "."], signal);
+        const diffRes = await ctx.run([...DIFF_FLAGS, "--numstat", "-z", "HEAD", "--", "."]);
         authorize();
         if (diffRes.ok) parseNumstatZ(diffRes.stdout, ctx.toplevelReal, rootReal, statsMap);
       } else {
         const [stagedRes, unstagedRes] = await Promise.all([
-          runGit(rootReal, ["diff", "--cached", "--numstat", "-z", "--", "."], signal),
-          runGit(rootReal, ["diff", "--numstat", "-z", "--", "."], signal),
+          ctx.run([...DIFF_FLAGS, "--cached", "--numstat", "-z", "--", "."]),
+          ctx.run([...DIFF_FLAGS, "--numstat", "-z", "--", "."]),
         ]);
         authorize();
         if (stagedRes.ok) parseNumstatZ(stagedRes.stdout, ctx.toplevelReal, rootReal, statsMap);
@@ -546,11 +640,11 @@ export class WorkspaceReviewService {
       signal.throwIfAborted();
 
       const confined = await resolveConfinedPath(rootReal, args.path, { allowMissingLeaf: true });
-      const ctx = await this.gitContext(rootReal, signal);
+      const ctx = await this.gitContext(rootReal, signal, authorize);
       authorize();
       if (!ctx.isGitRepo) return null;
 
-      const statusRes = await runGit(rootReal, ["status", "--porcelain=v1", "-z", "-uall", "--", args.path], signal);
+      const statusRes = await ctx.run(["status", "--porcelain=v1", "-z", "-uall", "--ignore-submodules=all", "--", args.path]);
       authorize();
       if (!statusRes.ok) return null;
       const entries = parsePorcelainZ(statusRes.stdout, ctx.toplevelReal, rootReal);
@@ -585,12 +679,8 @@ export class WorkspaceReviewService {
         return parseTurnDiffPatch(value);
       }
 
-      const diffArgs = ctx.hasHead
-        ? ["diff", "--no-color", "--no-ext-diff", "-U3", "HEAD", "--", args.path]
-        : entry.staged
-          ? ["diff", "--cached", "--no-color", "--no-ext-diff", "-U3", "--", args.path]
-          : ["diff", "--no-color", "--no-ext-diff", "-U3", "--", args.path];
-      const diffRes = await runGit(rootReal, diffArgs, signal);
+      const basis = ctx.hasHead ? ["HEAD"] : entry.staged ? ["--cached"] : [];
+      const diffRes = await ctx.run([...DIFF_FLAGS, "--no-color", "-U3", ...basis, "--", args.path]);
       authorize();
       if (!diffRes.ok) {
         return diffRes.code === "MAXBUFFER" ? { kind: "too-large" } : null;

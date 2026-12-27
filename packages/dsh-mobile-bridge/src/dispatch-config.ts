@@ -25,14 +25,11 @@ import {
   parseDshDispatchWatchArgs,
   platformCanonicalJson,
   sameDispatchModelChoice,
-  type BotDshConfigLease,
   type DispatchActualCall,
   type DispatchCatalog,
   type DispatchDelivery,
   type DispatchModelChoice,
   type DispatchModelOption,
-  type DispatchTarget,
-  type DshConfigBound,
   type DshConfigInspectFile,
   type DshConfigInspectReply,
   type DshConfigOpenReply,
@@ -45,6 +42,7 @@ import {
 } from "@dsh-mobile/protocol";
 import type { BotDshRequestScope } from "./bot-dsh-transport.ts";
 import { basenameOf } from "./files.ts";
+import { dispatchEnvironment } from "./personal-workspace.ts";
 import { sha256Hex } from "./platform-http.ts";
 import type { SessionControllerLike, SessionService } from "./sessions.ts";
 import type { TaskAgentLike, TaskSessionLike, CordisSessionEventLike } from "./task-cordis-host.ts";
@@ -64,7 +62,6 @@ const display = (v: unknown, max: number, fallback: string): string =>
   (nonEmpty(v) ? v : fallback).replace(/[\u0000-\u001f\u007f-\u009f]/gu, " ").trim().slice(0, max) || fallback.slice(0, max);
 
 interface ModelControllerLike { catalog?(): Promise<unknown> }
-interface AgentDefaultModelLike { currentSelection?(): unknown }
 interface LlmLike {
   isModelInCatalog?(provider: string, model: string): boolean | Promise<boolean>;
   resolveCallConfig?(config: { provider: string; model: string; reasoningEffort?: string }, signal?: AbortSignal): Promise<unknown>;
@@ -84,10 +81,7 @@ interface AgentWithModel extends TaskAgentLike {
 export interface DispatchConfigDeps {
   ctx: { get(name: string): unknown };
   sessions: SessionService;
-  controller: SessionControllerLike & {
-    projections?(req: { sessionId: string }, signal: AbortSignal): Promise<unknown>;
-    modelCatalog?(): Promise<unknown>;
-  };
+  controller: SessionControllerLike;
   workspaces: WorkspaceService;
   agent(id: string): TaskAgentLike | undefined;
   pending(id: string): boolean;
@@ -110,6 +104,7 @@ interface IntentRow {
   digest: string;
   rpc_id: string;
   workspace_id: string;
+  environment_identity: string | null;
   session_id: string | null;
   bound_config_revision: string | null;
   first_seq: number;
@@ -172,11 +167,13 @@ function selectionConfigRevision(
   target: { hostId: string; workspaceId: string; mode: "create" | "continue"; sessionId?: string },
   sel: { provider: string; model: string; reasoningEffort?: string } | undefined,
   marker: string | number,
+  environmentIdentity: string,
 ): string {
   return sha256Hex(platformCanonicalJson([
     "cetus/config-rev/v1",
     target.hostId,
     target.workspaceId,
+    environmentIdentity,
     target.mode,
     target.sessionId ?? null,
     sel ? [sel.provider, sel.model, sel.reasoningEffort ?? null] : null,
@@ -459,6 +456,7 @@ export class DispatchConfigService {
         digest TEXT NOT NULL,
         rpc_id TEXT NOT NULL,
         workspace_id TEXT NOT NULL,
+        environment_identity TEXT,
         session_id TEXT,
         bound_config_revision TEXT,
         first_seq INTEGER NOT NULL,
@@ -473,6 +471,9 @@ export class DispatchConfigService {
     const cols = new Set(this.db.prepare("PRAGMA table_info(dispatch_config_intents)").all().map(r => r.name));
     if (!cols.has("text_digest")) {
       this.db.exec("ALTER TABLE dispatch_config_intents ADD COLUMN text_digest TEXT");
+    }
+    if (!cols.has("environment_identity")) {
+      this.db.exec("ALTER TABLE dispatch_config_intents ADD COLUMN environment_identity TEXT");
     }
   }
 
@@ -507,11 +508,11 @@ export class DispatchConfigService {
    * Read-only lookup used by PersonalHost.observe() to correlate a CET-055 personal
    * dispatch's `sendRequestId` with the exact `rpc_id` and `text_digest` written to `dispatch_config_intents`.
    */
-  lookupPersonalIntent(owner: string, sessionId: string, sendRequestId: string): { rpcId: string; digest: string } | undefined {
+  lookupPersonalIntent(owner: string, sessionId: string, sendRequestId: string, environmentIdentity: string): { rpcId: string; digest: string } | undefined {
     const row = this.db.prepare(`SELECT rpc_id, text_digest FROM dispatch_config_intents
-      WHERE owner=? AND phase='send' AND session_id=? AND send_request_id=?
+      WHERE owner=? AND phase='send' AND session_id=? AND send_request_id=? AND environment_identity=?
         AND state IN ('sending', 'accepted', 'unknown') AND text_digest IS NOT NULL
-      LIMIT 1`).get(owner, sessionId, sendRequestId) as { rpc_id?: unknown; text_digest?: unknown } | undefined;
+      LIMIT 1`).get(owner, sessionId, sendRequestId, environmentIdentity) as { rpc_id?: unknown; text_digest?: unknown } | undefined;
     if (!row || typeof row.rpc_id !== "string" || typeof row.text_digest !== "string") return undefined;
     return { rpcId: row.rpc_id, digest: row.text_digest };
   }
@@ -523,31 +524,52 @@ export class DispatchConfigService {
     attemptId: string,
     sendRequestId: string,
     sessionId: string,
+    deps: DispatchConfigDeps,
   ): boolean {
     const row = this.getAnyIntent(owner, dispatchId, attemptId, sendRequestId);
-    return Boolean(row && row.session_id === sessionId);
+    const agent = deps.agent(sessionId);
+    return Boolean(row?.session_id === sessionId && row.environment_identity && agent &&
+      !deps.workspaces.archivedSessionIds().includes(sessionId) &&
+      deps.workspaces.localSessionEnvironment(sessionId, agent.session)?.identity === row.environment_identity);
   }
 
   private optionalService<T>(deps: DispatchConfigDeps, name: string): T | undefined {
     try { return deps.ctx.get(name) as T | undefined; } catch { return undefined; }
   }
 
+  private workspaceIdentity(deps: DispatchConfigDeps, workspaceId: string, expected?: string | null): string {
+    deps.authorize();
+    const current = deps.workspaces.localWorkspaceEnvironment(workspaceId);
+    if (!current || (expected !== undefined && current.identity !== expected)) throw new BridgeError("dsh/target-changed");
+    return current.identity;
+  }
+
+  private async verifySession(deps: DispatchConfigDeps, workspaceId: string, sessionId: string, identity: string | null) {
+    this.workspaceIdentity(deps, workspaceId, identity);
+    if (deps.workspaces.workspaceIdFor(sessionId) !== workspaceId || deps.workspaces.archivedSessionIds().includes(sessionId)) {
+      throw new BridgeError("session/not-found");
+    }
+    const target = await dispatchEnvironment(deps.workspaces, sessionId, deps.agent(sessionId)?.session);
+    this.workspaceIdentity(deps, workspaceId, identity);
+    if (target?.identity !== identity || target.workspaceId !== workspaceId || deps.workspaces.archivedSessionIds().includes(sessionId)) {
+      throw new BridgeError("dsh/target-changed");
+    }
+  }
+
   private async loadFullCatalog(deps: DispatchConfigDeps): Promise<FullCatalogSnapshot> {
     const modelController = this.optionalService<ModelControllerLike>(deps, "modelController");
-    const defaultService = this.optionalService<AgentDefaultModelLike>(deps, "agentDefaultModel");
     let raw: unknown;
     let partial = false;
     try {
-      raw = typeof modelController?.catalog === "function"
-        ? await modelController.catalog()
-        : await deps.controller.modelCatalog?.();
-    } catch {
+      raw = await modelController?.catalog?.();
+    } catch { /* Treat an unavailable catalog as partial, without exposing provider errors. */ }
+    const obj = asRow(raw);
+    if (!Array.isArray(obj.groups)) {
       return { catalogRevision: sha256Hex("empty-failed"), defaultSelection: null, models: [], byKey: new Map(), partial: true };
     }
-    const obj = asRow(raw);
     const failures = asArr(obj.failures);
     if (failures.length > 0) partial = true;
-    const defaultSelection = parseRawSelection(obj.default ?? defaultService?.currentSelection?.()) ?? null;
+    const defaultSelection = parseRawSelection(obj.default) ?? null;
 
     const models: DispatchModelOption[] = [];
     const byKey = new Map<string, DispatchModelOption>();
@@ -654,7 +676,10 @@ export class DispatchConfigService {
     const sel = parseRawSelection(ms.next ?? ms.lastUsed);
     const meta = asRow(values.sessionListMetadata);
     const blank = typeof meta.blank === "boolean" ? meta.blank : undefined;
-    const asOfSeq = typeof proj.asOfSeq === "number" && Number.isSafeInteger(proj.asOfSeq) ? proj.asOfSeq : 0;
+    const asOfSeq = proj.asOfSeq;
+    if (typeof asOfSeq !== "number" || !Number.isSafeInteger(asOfSeq) || asOfSeq < -1) {
+      return { selection: undefined, marker: "unavailable", busy };
+    }
     return { selection: sel, marker: `cold:${asOfSeq}`, busy, blank };
   }
 
@@ -672,7 +697,8 @@ export class DispatchConfigService {
     if (!args) throw new BridgeError("protocol/args-invalid");
     const lease = this.assertConfigLease(scope, "dispatch/catalog", args.target.route);
     if (args.target.hostId !== lease.payload.hostId) throw new BridgeError("permission/denied");
-    if (!deps.workspaces.pathFor(args.target.workspaceId)) throw new BridgeError("workspace/not-found");
+    const identity = this.workspaceIdentity(deps, args.target.workspaceId);
+    if (args.target.mode === "continue") await this.verifySession(deps, args.target.workspaceId, args.target.sessionId, identity);
 
     let selected: DispatchModelChoice | undefined;
     let configRevision: string;
@@ -681,22 +707,20 @@ export class DispatchConfigService {
 
     const snap = await this.loadFullCatalog(deps);
     scope.authorize();
+    this.workspaceIdentity(deps, args.target.workspaceId, identity);
 
     if (args.target.mode === "create") {
       origin = "host_default";
       selected = toModelChoice(snap.defaultSelection ?? undefined, snap.byKey);
-      configRevision = selectionConfigRevision(args.target, snap.defaultSelection ?? undefined, `default:${snap.catalogRevision}`);
+      configRevision = selectionConfigRevision(args.target, snap.defaultSelection ?? undefined, `default:${snap.catalogRevision}`, identity);
     } else {
       origin = "session";
-      const wsId = deps.workspaces.workspaceIdFor(args.target.sessionId);
-      if (wsId !== args.target.workspaceId || deps.workspaces.archivedSessionIds().includes(args.target.sessionId)) {
-        throw new BridgeError("session/not-found");
-      }
       const state = await this.readColdOrLiveSelection(deps, args.target.sessionId);
+      await this.verifySession(deps, args.target.workspaceId, args.target.sessionId, identity);
       scope.authorize();
       busy = state.busy;
       selected = toModelChoice(state.selection, snap.byKey);
-      configRevision = selectionConfigRevision(args.target, state.selection, state.marker);
+      configRevision = selectionConfigRevision(args.target, state.selection, state.marker, identity);
     }
 
     const limit = args.limit ?? BOT_DISPATCH_CATALOG_MAX_PAGE;
@@ -777,6 +801,7 @@ export class DispatchConfigService {
       if (existing) {
         if (existing.digest !== digest) throw new BridgeError("dispatch/config-mismatch");
         if (!existing.session_id || !existing.bound_config_revision) throw new BridgeError("operation/unknown");
+        await this.verifySession(deps, existing.workspace_id, existing.session_id, existing.environment_identity);
         return {
           dispatchId: existing.dispatch_id,
           sessionId: existing.session_id,
@@ -787,35 +812,46 @@ export class DispatchConfigService {
       }
       const now = deps.now?.() ?? scope.trustedNow?.() ?? this.nowFn();
       if (bound.executeBy <= now) throw new BridgeError("permission/denied");
-      if (!deps.workspaces.pathFor(bound.target.workspaceId)) throw new BridgeError("workspace/not-found");
+      const identity = this.workspaceIdentity(deps, bound.target.workspaceId);
+      const current = () => {
+        scope.authorize();
+        this.workspaceIdentity(deps, bound.target.workspaceId, identity);
+      };
 
       const snap = await this.loadFullCatalog(deps);
-      scope.authorize();
-      const expectedDefaultRev = selectionConfigRevision(bound.target, snap.defaultSelection ?? undefined, `default:${snap.catalogRevision}`);
-      if (bound.configRevision !== expectedDefaultRev) throw new BridgeError("dsh/target-changed");
+      current();
+      const expectedDefaultRev = selectionConfigRevision(bound.target, snap.defaultSelection ?? undefined, `default:${snap.catalogRevision}`, identity);
+      if (bound.catalogRevision !== snap.catalogRevision || bound.configRevision !== expectedDefaultRev) throw new BridgeError("dsh/target-changed");
+      await this.validateChoiceOnHost(deps, bound.choice, snap);
+      current();
 
       const rpcId = configRpcId(owner, bound.target.route, bound.sendRequestId);
       this.db.prepare(`INSERT INTO dispatch_config_intents(
-        owner, dispatch_id, phase, attempt_id, send_request_id, digest, rpc_id, workspace_id,
+        owner, dispatch_id, phase, attempt_id, send_request_id, digest, rpc_id, workspace_id, environment_identity,
         session_id, bound_config_revision, first_seq, state, applied_json, requested_json, text_digest, revision, updated_at
-      ) VALUES (?,?,?,?,?,?,?,?,NULL,NULL,-1,'creating',NULL,?,?,1,?)`)
+      ) VALUES (?,?,?,?,?,?,?,?,?,NULL,NULL,-1,'creating',NULL,?,?,1,?)`)
         .run(owner, bound.dispatchId, "open", bound.attemptId, bound.sendRequestId, digest, rpcId,
-          bound.target.workspaceId, platformCanonicalJson(bound.choice), bound.instructionDigest, now);
+          bound.target.workspaceId, identity, platformCanonicalJson(bound.choice), bound.instructionDigest, now);
       deps.onPhaseWrite?.("open_reserved", bound.dispatchId);
 
-      const created = await deps.sessions.create({ workspaceId: bound.target.workspaceId }, true, scope.authorize);
-      scope.authorize();
+      current();
+      if (bound.executeBy <= (deps.now?.() ?? scope.trustedNow?.() ?? this.nowFn())) throw new BridgeError("permission/denied");
+      const created = await deps.sessions.create({ workspaceId: bound.target.workspaceId }, true, current);
+      current();
       const wsId = deps.workspaces.workspaceIdFor(created.sessionId);
       if (wsId !== bound.target.workspaceId) {
         this.db.prepare("UPDATE dispatch_config_intents SET state='unknown', session_id=?, updated_at=? WHERE owner=? AND dispatch_id=? AND phase='open'")
           .run(created.sessionId, deps.now?.() ?? this.nowFn(), owner, bound.dispatchId);
         throw new BridgeError("operation/unknown", undefined, { sessionId: created.sessionId });
       }
+      await this.verifySession(deps, bound.target.workspaceId, created.sessionId, identity);
       const initialState = await this.readColdOrLiveSelection(deps, created.sessionId);
+      await this.verifySession(deps, bound.target.workspaceId, created.sessionId, identity);
       const boundConfigRevision = selectionConfigRevision(
         { hostId: bound.target.hostId, workspaceId: bound.target.workspaceId, mode: "continue", sessionId: created.sessionId },
         initialState.selection,
         initialState.marker,
+        identity,
       );
       const defaultDrifted = !sameHostSelection(initialState.selection, snap.defaultSelection ?? undefined);
       const nonBlank = initialState.blank === false;
@@ -824,6 +860,7 @@ export class DispatchConfigService {
         WHERE owner=? AND dispatch_id=? AND phase='open'`)
         .run(created.sessionId, boundConfigRevision, doneAt, owner, bound.dispatchId);
       deps.onPhaseWrite?.("open_created", bound.dispatchId);
+      current();
       return {
         dispatchId: bound.dispatchId,
         sessionId: created.sessionId,
@@ -852,6 +889,7 @@ export class DispatchConfigService {
       if (existing) {
         if (existing.digest !== digest) throw new BridgeError("dispatch/config-mismatch");
         if (existing.state === "accepted" && existing.applied_json) {
+          await this.verifySession(deps, existing.workspace_id, sessionId, existing.environment_identity);
           return {
             dispatchId: bound.dispatchId,
             sessionId,
@@ -867,49 +905,59 @@ export class DispatchConfigService {
       const now = deps.now?.() ?? scope.trustedNow?.() ?? this.nowFn();
       if (bound.executeBy <= now) throw new BridgeError("permission/denied");
 
-      const wsId = deps.workspaces.workspaceIdFor(sessionId);
-      if (wsId !== bound.target.workspaceId || deps.workspaces.archivedSessionIds().includes(sessionId)) {
-        throw new BridgeError("session/not-found");
-      }
+      const identity = this.workspaceIdentity(deps, bound.target.workspaceId);
 
       if (bound.target.mode === "create") {
         const opened = this.getIntent(owner, bound.dispatchId, "open");
-        if (!opened || opened.session_id !== sessionId || opened.bound_config_revision !== boundConfigRevision) {
+        if (!opened || opened.session_id !== sessionId || opened.bound_config_revision !== boundConfigRevision ||
+          opened.environment_identity !== identity || opened.digest !== sha256Hex(platformCanonicalJson(bound))) {
           throw new BridgeError("dsh/target-changed");
         }
       }
 
       const snap = await this.loadFullCatalog(deps);
       scope.authorize();
+      if (snap.catalogRevision !== bound.catalogRevision) throw new BridgeError("dsh/target-changed");
       const hostSelection = await this.validateChoiceOnHost(deps, bound.choice, snap);
+      await this.verifySession(deps, bound.target.workspaceId, sessionId, identity);
+      const expectedRev = bound.target.mode === "create" ? boundConfigRevision! : bound.configRevision;
+      const target = { hostId: bound.target.hostId, workspaceId: bound.target.workspaceId, mode: "continue" as const, sessionId };
+      const confirmed = await this.readColdOrLiveSelection(deps, sessionId);
+      if (selectionConfigRevision(target, confirmed.selection, confirmed.marker, identity) !== expectedRev ||
+          !(confirmed.marker.startsWith("ev:") || confirmed.marker.startsWith("cold:"))) {
+        throw new BridgeError("dsh/target-changed");
+      }
+      await this.verifySession(deps, bound.target.workspaceId, sessionId, identity);
       scope.authorize();
+      if (bound.executeBy <= (deps.now?.() ?? scope.trustedNow?.() ?? this.nowFn())) throw new BridgeError("permission/denied");
 
       // Resolve agent strictly AFTER confirmation checks passed.
       const agent = await deps.sessions.resolveAgent(sessionId) as AgentWithModel;
-      scope.authorize();
       if (!agent?.session || !agent.model) throw new BridgeError("dispatch/config-unavailable");
-      if (agent.status !== "idle" || deps.pending(sessionId) || agent.inbox.nextStep.length > 0 || agent.inbox.nextTurn.length > 0) {
-        throw new BridgeError("session/agent-busy");
-      }
+      const current = () => {
+        scope.authorize();
+        deps.authorize();
+        if (deps.agent(sessionId) !== agent || deps.workspaces.archivedSessionIds().includes(sessionId) ||
+          deps.workspaces.localSessionEnvironment(sessionId, agent.session)?.identity !== identity) throw new BridgeError("dsh/target-changed");
+      };
+      const busy = () => agent.status !== "idle" || deps.pending(sessionId) || agent.inbox.nextStep.length > 0 || agent.inbox.nextTurn.length > 0;
+      current();
+      if (busy()) throw new BridgeError("session/agent-busy");
       if (bound.target.route === "personal") {
-        if (deps.approval && !deps.approval(agent.session)) throw new BridgeError("permission/denied");
-        if (deps.readPersonalCursor) {
-          const liveCursor = await deps.readPersonalCursor(scope, sessionId);
-          if (!liveCursor || liveCursor !== cursor) throw new BridgeError("dsh/target-changed");
-        }
+        if (!deps.approval?.(agent.session)) throw new BridgeError("permission/denied");
+        const liveCursor = await deps.readPersonalCursor?.(scope, sessionId);
+        current();
+        if (!liveCursor || liveCursor !== cursor) throw new BridgeError("dsh/target-changed");
       }
 
       const preEvents = snapshotTaskSession(agent.session, sessionId);
       if (!preEvents) throw new BridgeError("dispatch/config-unavailable");
       const currentSel = parseRawSelection(agent.model.current());
-      const currentMarker = eventSelectionMarker(preEvents, currentSel);
-      const currentRev = selectionConfigRevision(
-        { hostId: bound.target.hostId, workspaceId: bound.target.workspaceId, mode: "continue", sessionId },
-        currentSel,
-        currentMarker,
-      );
-      const expectedRev = bound.target.mode === "create" ? boundConfigRevision! : bound.configRevision;
-      if (currentRev !== expectedRev) throw new BridgeError("dsh/target-changed");
+      // Activation may turn a passive projection into a live selection at the same exact log cut.
+      const currentMarker = confirmed.marker.startsWith("cold:") ? `cold:${preEvents.length - 1}` : eventSelectionMarker(preEvents, currentSel);
+      if (selectionConfigRevision(target, currentSel, currentMarker, identity) !== expectedRev) {
+        throw new BridgeError("dsh/target-changed");
+      }
 
       // Check jobs conflict (if jobs service present).
       const jobs = deps.jobs?.(sessionId);
@@ -927,16 +975,20 @@ export class DispatchConfigService {
 
       const firstSeq = preEvents.length;
       this.db.prepare(`INSERT INTO dispatch_config_intents(
-        owner, dispatch_id, phase, attempt_id, send_request_id, digest, rpc_id, workspace_id,
+        owner, dispatch_id, phase, attempt_id, send_request_id, digest, rpc_id, workspace_id, environment_identity,
         session_id, bound_config_revision, first_seq, state, applied_json, requested_json, text_digest, revision, updated_at
-      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,1,?)`)
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,1,?)`)
         .run(owner, bound.dispatchId, "send", bound.attemptId, bound.sendRequestId, digest, rpcId,
-          bound.target.workspaceId, sessionId, expectedRev, firstSeq, "configuring",
+          bound.target.workspaceId, identity, sessionId, expectedRev, firstSeq, "configuring",
           platformCanonicalJson(bound.choice), bound.instructionDigest, now);
       deps.onPhaseWrite?.("send_configuring", bound.dispatchId);
 
       // Apply local session selection ONLY when different — NEVER call controller.selectModel!
       const needsSelect = !sameHostSelection(currentSel, hostSelection);
+      current();
+      if (busy()) throw new BridgeError("session/agent-busy");
+      if (bound.executeBy <= (deps.now?.() ?? scope.trustedNow?.() ?? this.nowFn())) throw new BridgeError("permission/denied");
+      if (bound.target.route === "personal" && !deps.approval?.(agent.session)) throw new BridgeError("permission/denied");
       if (needsSelect) {
         agent.model.select(hostSelection);
       }
@@ -977,19 +1029,19 @@ export class DispatchConfigService {
       }
 
       // Re-verify idle, approval, expiry, and authorization immediately before prompt.
-      scope.authorize();
+      current();
       const beforeSendNow = deps.now?.() ?? scope.trustedNow?.() ?? this.nowFn();
       if (bound.executeBy <= beforeSendNow) {
         this.db.prepare("UPDATE dispatch_config_intents SET state='configured', revision=2, updated_at=? WHERE owner=? AND dispatch_id=? AND phase='send'")
           .run(beforeSendNow, owner, bound.dispatchId);
         throw new BridgeError("permission/denied");
       }
-      if (agent.status !== "idle" || deps.pending(sessionId) || agent.inbox.nextStep.length > 0 || agent.inbox.nextTurn.length > 0) {
+      if (busy()) {
         this.db.prepare("UPDATE dispatch_config_intents SET state='configured', revision=2, updated_at=? WHERE owner=? AND dispatch_id=? AND phase='send'")
           .run(beforeSendNow, owner, bound.dispatchId);
         throw new BridgeError("session/agent-busy");
       }
-      if (bound.target.route === "personal" && deps.approval && !deps.approval(agent.session)) {
+      if (bound.target.route === "personal" && !deps.approval?.(agent.session)) {
         this.db.prepare("UPDATE dispatch_config_intents SET state='configured', revision=2, updated_at=? WHERE owner=? AND dispatch_id=? AND phase='send'")
           .run(beforeSendNow, owner, bound.dispatchId);
         throw new BridgeError("permission/denied");
@@ -1002,10 +1054,12 @@ export class DispatchConfigService {
       deps.onPhaseWrite?.("send_reserved", bound.dispatchId);
 
       try {
+        current();
         await deps.sessions.prompt(
           { sessionId, requestId: rpcId, mode: "queue", content: [{ type: "text", text }] },
-          scope.authorize,
+          current,
         );
+        current();
       } catch {
         this.db.prepare("UPDATE dispatch_config_intents SET state='unknown', revision=4, updated_at=? WHERE owner=? AND dispatch_id=? AND phase='send'")
           .run(deps.now?.() ?? this.nowFn(), owner, bound.dispatchId);
@@ -1017,6 +1071,7 @@ export class DispatchConfigService {
         .run(doneAt, owner, bound.dispatchId);
       deps.onPhaseWrite?.("send_accepted", bound.dispatchId);
 
+      current();
       if (!sameDispatchModelChoice(applied, bound.choice)) throw new BridgeError("dispatch/config-mismatch");
       return {
         dispatchId: bound.dispatchId,
@@ -1041,7 +1096,10 @@ export class DispatchConfigService {
     }
     const requested = JSON.parse(intent.requested_json) as DispatchModelChoice;
     const applied = intent.applied_json ? JSON.parse(intent.applied_json) as DispatchModelChoice : undefined;
-    const sessionId = args.sessionId ?? intent.session_id ?? undefined;
+    if (args.sessionId && args.sessionId !== intent.session_id) throw new BridgeError("dsh/target-changed");
+    const sessionId = intent.session_id ?? undefined;
+    if (sessionId) await this.verifySession(deps, intent.workspace_id, sessionId, intent.environment_identity);
+    scope.authorize();
     const deliveryMap: Record<string, DispatchDelivery> = {
       creating: "unknown",
       created: "created",
@@ -1084,6 +1142,14 @@ export class DispatchConfigService {
       requested,
       lease.payload.route,
     );
+    if (proof.executionEnded) {
+      const saved = await deps.flush?.(live.session);
+      await this.verifySession(deps, intent.workspace_id, sessionId, intent.environment_identity);
+      scope.authorize();
+      if (saved !== true || deps.agent(sessionId) !== live || live.session.seq !== events.length) {
+        return { ...baseReply, verification: "unknown", reasonCode: "snapshot_unavailable" };
+      }
+    }
     const pendingInteraction = deps.pending(sessionId);
     const busy = live.status === "running" || pendingInteraction || live.inbox.nextStep.length > 0 || live.inbox.nextTurn.length > 0;
     const includePending = scope.dispatchWatchClient === true;
@@ -1198,7 +1264,12 @@ export class DispatchWatchRegistry {
       attemptId: args.attemptId,
       sendRequestId: args.sendRequestId,
       sessionId: args.sessionId,
-      authorize,
+      authorize: () => {
+        authorize();
+        if (!verify(owner, args.dispatchId, args.attemptId, args.sendRequestId, args.sessionId)) {
+          throw new BridgeError("dsh/target-changed");
+        }
+      },
     };
     this.watchers.set(key, watcher);
     let sess = this.bySession.get(args.sessionId);
@@ -1226,6 +1297,11 @@ export class DispatchWatchRegistry {
     const keys = this.byConnection.get(connectionId);
     if (!keys) return;
     for (const key of [...keys]) this.removeKey(key);
+  }
+
+  removeSession(sessionId: string): void {
+    const keys = this.bySession.get(sessionId);
+    if (keys) for (const key of [...keys]) this.removeKey(key);
   }
 
   clear(): void {

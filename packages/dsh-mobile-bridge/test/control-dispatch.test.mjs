@@ -10,6 +10,7 @@ function fixture({ revoked = false, exclusive = false, resolveAgent } = {}) {
   bridge.store = { current: { version: 3 } };
   bridge.workspaces = {
     available: true, managementAvailable: true,
+    captureSessionEnvironment: async () => ({ identity: 'local' }), environmentCurrent: () => true,
     create: async (args) => { calls.push(['create', args]); return { workspaceId: 'w1' }; },
     rename: async (args) => { calls.push(['rename', args]); return { workspaceId: args.workspaceId }; },
     remove: async (args) => { calls.push(['remove', args]); return { workspaceId: args.workspaceId }; },

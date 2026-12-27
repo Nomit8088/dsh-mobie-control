@@ -27,6 +27,7 @@ import {
   personalConfigOwnerKey,
 } from "../../dsh-mobile-bridge/lib/dispatch-config.js";
 import { PersonalHost } from "../../dsh-mobile-bridge/lib/personal-host.js";
+import { dispatchWorkspaces } from "./dispatch-config-round.fixture.mjs";
 
 const sha256 = v => nodeSha256Hex(Buffer.from(v));
 const ACC_A = "acc_QQQQQQQQQQQQQQQQQQQQQQ";
@@ -130,17 +131,14 @@ test("Round 3 Issue 1: real PersonalHost.observe correlates CET-055 sendRequestI
     configScope: "cfg_scope_1",
     configLease: { payload: { botId: BOT_A, hostId: HOST_1, route: "personal", botHostGrantEpoch: 1, allowedMethods: [...BOT_DSH_CONFIG_PERSONAL_METHODS] } },
   };
-  const workspaces = {
-    pathFor: id => (id === "ws_1" ? wsDir : undefined),
-    workspaceIdFor: id => (id === "sess_a" ? "ws_1" : undefined),
-    archivedSessionIds: () => [],
-    ownershipIndex: () => new Map([["sess_a", "ws_1"]]),
-  };
+  const workspaces = dispatchWorkspaces([["ws_1", sessionObj]]);
   const controller = {
     list: async () => ({ items: [{ sessionId: "sess_a", running: agent.status === "running", projections: { values: { workingDirectory: wsDir } } }] }),
     projections: async () => ({ kind: "sequenced", asOfSeq: sessionObj.seq - 1, values: { workingDirectory: wsDir, modelSelection: { next: currentModel }, sessionListMetadata: { blank: false } } }),
     state: async () => ({ active: true, running: agent.status === "running", cursor: sessionObj.seq - 1, queue: [...agent.inbox.nextTurn, ...agent.inbox.nextStep], pendingInput: [] }),
-    modelCatalog: async () => ({
+  };
+  const modelController = {
+    catalog: async () => ({
       default: { provider: "openai", model: "gpt-5", reasoningEffort: "medium" },
       groups: [{ id: "openai", models: [
         { id: "gpt-5", name: "GPT-5", reasoning: { efforts: ["low", "medium", "high"], defaultEffort: "medium" } },
@@ -169,11 +167,11 @@ test("Round 3 Issue 1: real PersonalHost.observe correlates CET-055 sendRequestI
     pending: () => false,
     approval: () => true,
     flush: async () => true,
-    lookupConfigIntent: (sendRequestId, sessionId) => bridgeCfg.lookupPersonalIntent(ownerKey, sessionId, sendRequestId),
+    lookupConfigIntent: (sendRequestId, sessionId, identity) => bridgeCfg.lookupPersonalIntent(ownerKey, sessionId, sendRequestId, identity),
     authorize() {},
   });
   const cfgDeps = {
-    ctx: { get: () => undefined }, sessions, controller, workspaces,
+    ctx: { get: name => name === "modelController" ? modelController : undefined }, sessions, controller, workspaces,
     agent: id => (id === "sess_a" ? agent : undefined),
     pending: () => false, jobs: () => [], flush: async () => true, approval: () => true,
     readPersonalCursor: async (_s, sessionId) => {
@@ -318,7 +316,8 @@ test("Round 3 Issue 2: message withdrawn, revised, attached, or quoted between p
   `);
   const config = validateBotRuntimeConfig({ nodeId: NODE_A, platformId: "plat_1", platformOrigin: "https://example.test", dataDir: dir, models: [{ id: "m1" }] });
   const engine = new MastraEngine({ config, ledger, mastraDbPath, modelResolver: () => ({ specificationVersion: "v2", provider: "mock", modelId: "m1", supportedUrls: {} }) });
-  t.after(() => {
+  t.after(async () => {
+    await engine.stop();
     try { mdb.close(); } catch {}
     try { ledger.close(); } catch {}
     rmSync(dir, { recursive: true, force: true });

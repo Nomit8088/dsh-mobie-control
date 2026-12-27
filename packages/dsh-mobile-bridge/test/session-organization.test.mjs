@@ -90,7 +90,10 @@ function sessionService(ids, options = {}) {
   const rows = ids.map((sessionId) => ({ sessionId, cwd: "D:/a" }));
   const controller = {
     list: async () => ({ items: rows }),
-    search: async () => ({ items: rows, hasMore: false }),
+    async *searchStream() {
+      yield { type: "matches", items: rows };
+      yield { type: "done", available: true, complete: true, hasMore: false };
+    },
   };
   return new SessionService(controller, options);
 }
@@ -127,7 +130,7 @@ test("subagent rows stay invisible in every filter mode", async () => {
     { sessionId: "s1" },
     { sessionId: "sub", origin: "subagent" },
   ];
-  const service = new SessionService({ list: async () => ({ items: rows }), search: async () => ({ items: rows, hasMore: false }) }, {});
+  const service = new SessionService({ list: async () => ({ items: rows }) }, {});
   for (const mode of [undefined, "hide", "show", "only"]) {
     const value = await service.list(mode === undefined ? {} : { archived: mode });
     assert.deepEqual(value.items.map((row) => row.sessionId), mode === "only" ? [] : ["s1"]);
@@ -173,7 +176,7 @@ test("ungrouped sessions read their saved order from the sentinel container", as
 function workspace(id, path, sessionIds = []) {
   return {
     id,
-    path,
+    defaultEnvironmentId: `e-${id}`,
     title: path.split(/[\\/]/).filter(Boolean).pop() ?? path,
     createdAt: "2026-10-18T00:00:00.000Z",
     updatedAt: "2026-10-19T00:00:00.000Z",
@@ -187,6 +190,11 @@ function organizationFixture({ controller: overrides = {}, pinned } = {}) {
   const registry = {
     list: () => workspaces,
     get: (id) => workspaces.find((item) => item.id === id),
+    resolveBySession: id => workspaces.find(item => item.sessionIds.includes(id)),
+    environments: {
+      mainDirectory: id => id === 'e-w1' ? 'D:/a' : 'D:/b',
+      get(id) { return { id, resources: [{ kind: 'dir', path: this.mainDirectory(id) }] }; },
+    },
     archivedSessionIds: [],
     ...(pinned === undefined ? {} : { pinnedSessionIds: pinned }),
   };
@@ -411,11 +419,14 @@ function bridgeFixture() {
   bridge.platformPlane = { admission: { recheckConnection: () => ({ admit: true }) } };
   const calls = [];
   bridge.sessions = {
+    searchAvailable: true,
     list: async (args) => {
       calls.push(["list", args]);
       return { items: [] };
     },
-    search: async (args) => {
+    search: async (args, scope) => {
+      assert.equal(scope.fullAccess, true);
+      assert.equal(scope.connectionId, "conn1");
       calls.push(["search", args]);
       return { items: [], hasMore: false };
     },
@@ -446,22 +457,39 @@ function bridgeFixture() {
     },
   };
   const connection = {
+    id: "conn1", generation: 1, negotiatedCapabilities: ["session/search"],
     platformPrincipal: { accountId: "acc_1" }, platformAuthorization: { mode: "exclusive" },
     bindingId: "b1", deviceId: "d1", authEpoch: 1, capturePublicationGuard: () => () => {}, close: () => undefined,
   };
   const rpc = (method, args) => bridge.handleRequest(connection, { t: "req", id: "r1", method, args });
-  return { bridge, calls, rpc };
+  return { bridge, calls, rpc, connection };
 }
+
+test("search negotiation distinguishes full and restricted providers and honors the connection offer", async () => {
+  const { bridge, calls, rpc, connection } = bridgeFixture();
+  const hasSearch = (shared, caps) => bridge.platformCapabilities(shared, undefined, caps).includes("session/search");
+  assert.equal(hasSearch(false), true);
+  assert.equal(hasSearch(true), false);
+  bridge.sessions.searchAvailable = false;
+  bridge.sessions.scopedSearchAvailable = true;
+  assert.equal(hasSearch(false), false);
+  assert.equal(hasSearch(true), true);
+  assert.equal(hasSearch(true, []), false);
+  connection.negotiatedCapabilities = [];
+  const result = await rpc("session/search", { query: "x" });
+  assert.equal(result.error.code, "protocol/unsupported-capability");
+  assert.deepEqual(calls, []);
+});
 
 test("session/list and session/search parse the optional archived filter", async () => {
   const { calls, rpc } = bridgeFixture();
   assert.equal((await rpc("session/list", {})).ok, true);
   assert.equal((await rpc("session/list", { archived: "show" })).ok, true);
-  assert.equal((await rpc("session/search", { query: "x", archived: "only" })).ok, true);
+  assert.equal((await rpc("session/search", { query: "x", archived: "only", cursor: "page-2" })).ok, true);
   assert.deepEqual(calls, [
     ["list", {}],
     ["list", { archived: "show" }],
-    ["search", { query: "x", archived: "only" }],
+    ["search", { query: "x", archived: "only", cursor: "page-2" }],
   ]);
 });
 

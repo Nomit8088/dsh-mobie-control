@@ -1,8 +1,23 @@
 # Bridge 开发与配置
 
+## RC1 接入与迁移
+
+当前源码仅适配 DSH `0.4.0-rc.1`，要求 Node.js `^24.22.3 || >=26.13.1`。原历史域提供方使用同一安装中的 Cordis `4.3.0` 和 JSONL `0.4.0-rc.1`。**兼容 RC1 的市场包尚未发布。** 源码仍为 Bridge `2.0.0`，已发布的同号制品面向旧宿主。请先确认[安装来源](#原生市场安装与升级)，不要覆盖旧包、授予版本豁免或拼接不同安装的依赖。
+
+| 使用场景 | 核对步骤 |
+| --- | --- |
+| 开发与联调 | 在独立源码副本中[构建](#构建与检查)。使用专用 `DSH_HOME`、独立 profile、空白身份、测试数据与历史目录、独立端口。不要在已被运行实例链接的工作区安装依赖或重建 `lib`。 |
+| 原实例升级前 | 按[升级中心说明](../gateway/operations.md#升级中心和离线登记)核清旧候选和在途操作。停止新写入，确认运行、队列、审批、提问、传输和未决写入已排空。将旧安装、配置、历史、附件、主机身份及见证做一致备份，留在目标机并限制为本人可读。 |
+| 先恢复宿主 | 停用不兼容的 Bridge 和提供方，由 RC1 原生 JSONL 独占原历史根。保持原 Web 访问边界，检查 CLI 和实际进程版本、旧会话及缺失插件。此阶段无法通过该 Bridge 接入手机和 Bot。 |
+| 启用已验证的构建 | 依[原历史域说明](#原历史域-provider)选择共存或接管，核对唯一写入者。完成[配置预检](#切换到-v3-与部署前置检查)后冷启动目标实例，再核对平台授权、实际业务和历史读取。 |
+
+切换失败先停写、保全新增数据。优先在 RC1 上关闭插件，恢复原生 JSONL。工作区与定时任务存储可迁移至 v3，`environment/change` 等新事件可能超出旧宿主的读取能力。灾难恢复必须核对完整旧快照和配套运行时，禁止直接降级读取已迁移的目录、倒退撤权水位或补发未决请求。
+
+**已验证范围。** Mac 独立 RC1 Web 实例已验证安装启用、原生 JSONL 共存、冷热历史、同名同目录工作区、环境变化、检索和 DOCX 转换。热卸载、重装和重启后已核对历史。授权收窄和撤销使用合成授权。Windows 全量检查仍有失败，手机真机与正式分发仍待验证。详见[宿主实现事实](../shared/implementation-facts.md#rc1-实装与原生能力对照)和[功能现状](../shared/feature-matrix.md#bridge-宿主适配-cet-076)。
+
 ## 工作台会话协作
 
-[协作适配器](../../packages/dsh-mobile-bridge/src/collaboration.ts)通过 `sessionController` 核对主会话，再按需使用宿主 `timeline` 和 `agentTeams`。按服务方法分别开放[五项可选能力](../shared/protocol.md#工作台会话协作)，只允许[独占实例所有者](../shared/security.md#工作台会话协作授权)。时间线快照优先保留完整当前树，不能容纳时返回帧超限，避免截断子任务改变权重。讨论和报告优先保留近期记录。
+[协作适配器](../../packages/dsh-mobile-bridge/src/collaboration.ts)通过 `sessionController` 核对主会话，再按需使用宿主 `timeline` 和 `agentTeams`。按实际服务方法分别开放[五项可选能力](../shared/protocol.md#工作台会话协作)，只允许[独占实例所有者](../shared/security.md#工作台会话协作授权)。缺少 Timeline 时隐藏对应入口，团队开关仍针对当前根会话。时间线快照优先保留完整当前树，不能容纳时返回帧超限，避免截断子任务改变权重。讨论和报告优先保留近期记录。
 
 时间线留言使用操作 ID 标识讨论，按需通过主会话 `prompt` 通知智能体。测试要分开模拟保存成功、通知未知和请求生效。Team 写入后读取宿主值；若 `setEnabled` 抛错，适配器会尝试回读 `isEnabled`，以结构化 `details`（`reason`、`observedEnabled`、`requestedEnabled` 及安全 `upstreamCode`）区分宿主拒绝、请求中断与「状态已变更但持久化失败」并记录脱敏日志。`authorize()` 区分 `not-exclusive`、`not-owner`、`missing-permission`（`permission/denied`）与 `not-negotiated`、`service-unavailable`（`protocol/unsupported-capability`），`host/info` 对协作能力取「握手已协商 ∩ 当前仍可用」。[子代理投递](../../packages/dsh-mobile-bridge/src/activity.ts)使用 `prompt` 的用户身份和 `steer` 投递，需验证跨树、归档祖先、不可接续、重复请求和授权撤销。回执未知时核对宿主记录，禁止自动重发。
 
@@ -56,7 +71,7 @@ knowledgeRepositories:
 
 ## 会话模型目录
 
-Bridge 优先使用 `modelController.catalog()`，仅在该方法缺失时使用旧版 `sessionController.modelCatalog()`。独立目录为空或读取失败时禁用模型切换，预设和权限目录仍独立加载。切换模型仍通过 `sessionController.selectModel()` 执行。
+Bridge 通过 `modelController.catalog()` 读取[会话模型目录](../../packages/dsh-mobile-bridge/src/control-settings.ts)。接口缺失、目录为空或读取失败时禁用模型切换，预设和权限目录仍独立加载。切换模型通过 `sessionController.selectModel()` 执行。派发前核对实际模型、提供方和思考强度，无法确认时停止改选，避免静默切到其他模型。
 
 ## 控制连接恢复
 
@@ -82,7 +97,7 @@ Bridge 优先使用 `modelController.catalog()`，仅在该方法缺失时使用
 
 内部只读诊断 `observeTaskFiles` 要求可信原命令、完整授权坐标及原会话。`associated` 仅表示本地关联，`inbox-match` 与 `turn-match` 分别表示有序文件摘要和长度匹配入队记录或原回合记录。同内容可能对应不同票据，不能据此认定原票据已纳入、模型已读取或资源可以释放。未注册生产入口。
 
-状态：当前维护。适用 `@dsh-mobile/bridge` 的构建、DSH 安装与托管连接。命令从仓库根目录执行，推荐 Node.js 24，使用根锁文件与 pnpm 工作区。本机 macOS 的工具链入口见[本机 macOS 工具链](../shared/local-toolchain.md)。
+## 受管任务通道
 
 [受管任务](../shared/protocol.md#受管任务协议)默认关闭，常规实例没有 `/mobile/bot-v2` 监听入口，个人工作台 `/mobile/v3` 保持原有边界。在配置中显式开启 `platformTaskDiscoveryEnabled` 或 `platformTaskWritesEnabled`（均默认 `false`，且不在 Web 表单暴露）或构造注入时才挂出 `/mobile/bot-v2`，并在同一实例上与普通 `/mobile/bot-v1` 保持互斥。生产 `platformTaskWritesEnabled` 只触发告警和发现，不授予写握手、执行处理器或分片上传。发现配置也可能在监听前打开 `<dataDir>/task-host.sqlite` 并运行恢复与授权对账。内置宿主动作列表为空。写路径依赖隔离测试注入，不能用配置代替。
 
@@ -98,16 +113,19 @@ Bridge 优先使用 `modelController.catalog()`，仅在该方法缺失时使用
 
 ## 构建与检查
 
+从隔离副本的仓库根目录执行。使用根锁文件与 pnpm 工作区，macOS 本机工具入口见[工具链说明](../shared/local-toolchain.md)。
+
 ```powershell
 pnpm install --frozen-lockfile
 pnpm build:bridge
+pnpm --filter @dsh-mobile/bot-runtime build
 pnpm typecheck:bridge
 pnpm test:bridge
 pnpm test:bridge:probe
 pnpm test:protocol
 ```
 
-`build:bridge` 先构建共享 protocol，再生成 Bridge `lib`、类型声明及编译后的相对导入。发行包另包含 [Web 客户端](../../packages/dsh-mobile-bridge/client/index.js)和 [Cordis 补丁](../../packages/dsh-mobile-bridge/cordis.patch.yml)。构建后要在目标 DSH profile 重新加载插件。包的 DSH engines 范围为 `0.3.0-rc.4`（精确预发行版，Node `^24.22.3 || >=26.13.1`），宿主可选接口的证据与适用版本见[宿主实现事实](../shared/implementation-facts.md)。
+`build:bridge` 先构建共享 protocol，再生成 Bridge `lib`、类型声明及编译后的相对导入。联合探针还需 Bot Runtime 的构建产物。发行包另包含 [Web 客户端](../../packages/dsh-mobile-bridge/client/index.js)和 [Cordis 补丁](../../packages/dsh-mobile-bridge/cordis.patch.yml)。[包声明](../../packages/dsh-mobile-bridge/package.json)和[运行时版本](../../packages/dsh-mobile-bridge/src/host-version.ts)须一致。构建完成后，在指定的测试 profile 加载本次产物并核对实际路径。
 
 `/compact` 单独使用 120 秒宿主执行时限。引用候选按需调用宿主的 `fileReferences` 和 `sessionReferenceResolver`。回合 diff 使用 `workspaceChanges` 按持久会话事件的序号查询宿主暂存的比较结果。宿主重启或释放会话后，原事件可能仍可读取，但快照不再可用。协商和权限范围见[业务协议](../shared/protocol.md)及[安全模型](../shared/security.md)。
 
@@ -115,33 +133,35 @@ pnpm test:protocol
 
 ### 会话首次写入中断
 
-POSIX 上的 DSH `0.2.2-rc.4` 先把压缩会话日志的临时文件硬链接为 `session.v4.jsonl.zstd`，再清理临时名。进程在两步之间退出时，[物理目录扫描](../../packages/dsh-mobile-bridge/src/platform-domain-catalog.ts)只将同目录、同设备和同 inode、链接数均为 2 的正式文件与 `session.v4.jsonl.zstd.<12 位小写十六进制>.tmp` 视为一份日志。两者必须是非空普通文件。两次扫描要一致，provider 仍须返回正式路径和匹配的会话 ID。Bridge 不删除或改写上述文件。
+历史副本中可能保留 DSH `0.2.2-rc.4` 在 POSIX 首次写入中断时留下的硬链接。旧宿主先把临时文件硬链接为 `session.v4.jsonl.zstd`，再清理临时名。进程在两步之间退出时，[物理目录扫描](../../packages/dsh-mobile-bridge/src/platform-domain-catalog.ts)只将同目录、同设备和同 inode、链接数均为 2 的正式文件与 `session.v4.jsonl.zstd.<12 位小写十六进制>.tmp` 视为一份日志。两者必须是非空普通文件。两次扫描要一致，provider 仍须返回正式路径和匹配的会话 ID。Bridge 不删除或改写上述文件。
 
 未发布的孤立临时文件、其他别名和符号链接仍会阻止目录通过核对。目录恢复仅表明清单一致。任务结果须按原命令查证，禁止仅凭日志存在判定消息已执行。
 
 ## 原生市场安装与升级
 
-Bridge 2.0.0 已在 [Cetus 市场](../releases.md#bridge-原生市场发行)发布。使用 DSH `0.3.0-rc.4` 时，在目标主机的「插件 → 实验性插件」中启用「自定义插件索引」，再到「发现 → 添加索引源」粘贴以下地址并刷新。macOS 和 Windows 使用同一地址，每个 profile 单独配置。
+**当前请勿从市场安装旧包。** [已发布的 Bridge 2.0.0](../releases.md#bridge-原生市场发行)目标为 DSH `0.3.0-rc.4`。在可信发布记录中确认有更高的 Bridge 版本、目标为 `0.4.0-rc.1` 且具备完整签名材料后，才执行本节流程。开发验证走[隔离安装](#安装与页面)。
+
+市场索引按 profile 配置。目标宿主具备自定义插件索引功能时，在目标主机的插件市场添加以下地址并刷新。
 
 ```text
 git+https://github.com/Nomit8088/dsh-mobie-control.git?ref=cetus-market
 ```
 
-**先核对当前安装来源。** 首次安装可直接从市场选择兼容版本。已有 Git 安装只有在仓库和 `bridge` 子目录相同、目标版本更高时才支持原生更新。开发 `link:` 即使显示「有新版本」也不能直接覆盖，须先按下文迁移。索引可以跟踪分支，**插件包必须固定至完整提交**。
+**先核对当前安装来源。** 已有 Git 安装须核实仓库和 `bridge` 子目录相同且目标版本更高。开发 `link:` 即使显示「有新版本」也不能直接覆盖，须先按下文迁移。索引可以跟踪分支，**插件包必须固定至完整提交**。
 
 1. 确认目标主机、DSH profile、主机 ID、已有版本和版本登记时间。在维护窗口停止新任务，处理在途消息、审批和提问，核查其他可能写入同一历史根的进程。不能确定已排空或有未完成的管理操作时暂停。保留配置、数据、历史根、旧版固定来源及其恢复材料。升级会影响此 profile 的所有会话。
 2. 首次安装先核实管理员分发的公钥和签名材料。每次均按[离线复核](../releases.md#bridge-原生市场发行)核对包名、版本、兼容性、固定仓库、40 位提交和 `bridge` 目录。市场提示有更新时仍须核实兼容性。若确认页未展示完整目标，先核查安装规格。索引内容变化或无法对应已验签的规格时停止。不要授予额外构建脚本或兼容豁免。
-3. 首次使用选择安装，按下文配置同一平台、数据目录及历史域。默认关闭的原历史域提供方仍须按专属主机规则配置。已经从同仓同目录的 Git 提交安装时，选中更高且兼容的版本，在本机确认更新。普通激活失败时，启用热更新的管理器会尝试按旧提交重装。若提示需要重启，按提示重启目标实例后再核验。此时磁盘版本可能已更换，进程仍在运行旧代码。
+3. 首次使用选择安装，按下文配置平台、数据目录及历史域。默认关闭的原历史域提供方仍须按专属主机规则配置。已有同仓同目录的 Git 安装时，选中更高且兼容的版本，由用户在本机确认更新。按提示重启目标实例。切换持久层时必须冷启动。磁盘版本变化后，进程可能仍在运行旧代码。
 4. 对照离线安装目录，在同一主机检查插件运行状态、身份、证书、历史会话和业务准入。刷新 [Gateway 升级中心](../gateway/operations.md#升级中心和离线登记)，核对操作后新登记的版本和最新运行观测，再由已授权手机连接验证。站点显示在线或版本相同都不足以确认切换完成。
 
-**本地链接迁移。** 原生市场不能直接更新开发 `link:`。实测直接覆盖，或停机执行 `remove` 后不查残留即 `add`，都会移除链接目标的 `node_modules`。**两条命令不可连续执行。** 先在一次性副本演练。记录本地路径和现用版本，确认配置、历史根和原工作区可独立恢复，停止目标 profile 和其他共用该链接的实例。以下仅适用于已核实的普通命名 profile，先替换占位符。任何一步失败都保持停机，检查原目录依赖、配置和恢复材料。
+**本地链接迁移。** [旧宿主的隔离实测](../shared/implementation-facts.md#p3-a-原生市场)发现，直接覆盖开发 `link:`，或停机执行 `remove` 后不查残留即 `add`，都会移除链接目标的 `node_modules`。**两条命令不可连续执行。** RC1 先在一次性副本演练。记录本地路径和现用版本，确认配置、历史根和原工作区可独立恢复，停止目标 profile 和其他共用该链接的实例。以下仅适用于已核实的普通命名 profile，先替换占位符。任何一步失败都保持停机，检查原目录依赖、配置和恢复材料。
 
 ```powershell
 dsh plugin --profile '<profile>' remove @dsh-mobile/bridge
 if ($LASTEXITCODE) { throw 'Stop and inspect the profile' }
 ```
 
-核实 profile 的依赖和启用列表已不含旧包。用 `lstat` 检查 **profile 目录内** `node_modules/@dsh-mobile/bridge` 本身，连失效链接也要识别。Linux 实测该位置仍有旧软链接。只有父目录均为预期实体目录、链接指向已记录的原工作区，且所有写者仍停止时，才可把**链接本身**改名移到同一文件系统的空闲备份位置，保存原路径和链接文本。不要操作链接目标，不要递归删除。存在实际目录、指向不明、失效链接或权限不明时停止。再次确认原位置没有任何目录项、原工作区和依赖完整，才可安装已复核的**同版本** Git 包。
+核实 profile 的依赖和启用列表已不含旧包。用 `lstat` 检查 **profile 目录内** `node_modules/@dsh-mobile/bridge` 本身，连失效链接也要识别。旧版 Linux 演练中该位置仍有旧软链接。只有父目录均为预期实体目录、链接指向已记录的原工作区，且所有写者仍停止时，才可把**链接本身**改名移到同一文件系统的空闲备份位置，保存原路径和链接文本。不要操作链接目标，不要递归删除。存在实际目录、指向不明、失效链接或权限不明时停止。再次确认原位置没有任何目录项、原工作区和依赖完整，才可安装已复核且兼容 RC1 的固定 Git 包。
 
 ```powershell
 dsh plugin --profile '<profile>' add 'git+https://github.com/Nomit8088/dsh-mobie-control.git#<40位发行提交>&path:/bridge'
@@ -150,11 +170,11 @@ if ($LASTEXITCODE) { throw 'Keep the profile stopped and check the install log' 
 
 保留原 profile 和配置，重启后核对来源、身份和业务，再刷新市场检查新版本。安装仍需访问外部依赖源。在私有网络中给 `add` 指定已批准的 `--registry=<地址>`，并按实际 pnpm 错误排查。Git 安装失败时 CLI 可能总是提示检查构建脚本，此包没有 `prepare` 脚本。无对应发行版或同版包含本机私有改动时先核清差异。`file:`、桌面托管 profile 等其他情况需单独验证。[开发部署工具](../../tools/bridge-v3-deploy.mjs)检查工作区链接，不能用于市场安装。
 
-**出错时。** 先核对管理器的恢复结果、当前依赖和进程实际版本。若更新中断、旧版缺失、平台授权或见证不一致，标记结果未知并暂停使用。保留现场供管理员核查，禁止反复重试、回灌旧授权、降低水位或重新认领。只有确认原授权完整、无新增不兼容写入时才可通过本机安装入口恢复已验证的旧提交，并重做上述核验。参阅[宿主中断证据](../shared/implementation-facts.md#p3-宿主切换与恢复)。
+**出错时。** 先核对管理器的恢复结果、当前依赖和进程实际版本。若更新中断、旧版缺失、平台授权或见证不一致，标记结果未知并暂停使用。保留现场供管理员核查，禁止反复重试、回灌旧授权、降低水位或重新认领。按[迁移失败处理](#rc1-接入与迁移)恢复原生后端，核实授权和存储后再启用兼容构建。旧版管理器的重装行为仅见[历史中断证据](../shared/implementation-facts.md#p3-宿主切换与恢复)。
 
 ## 安装与页面
 
-开发副本仍可用本地目录，先在工作区完成构建。
+在专用测试环境中使用已构建的本地副本。先将 `DSH_HOME` 指向独立测试目录，核对 `dsh` 的解析路径、宿主版本和目标 profile。下面的 `web` 位于该测试目录，命令会更改这个 profile 的依赖和 bundle 选择。若该名称对应在用实例，先停止操作并核对环境。
 
 ```powershell
 dsh plugin --profile web add ./packages/dsh-mobile-bridge
@@ -162,7 +182,7 @@ dsh plugin --profile web add ./packages/dsh-mobile-bridge
 
 重启对应 profile 后，在 DSH Web 的「插件 → @dsh-mobile/bridge」打开 Bridge 配置。手机登记、授权与撤销由 [Gateway 平台管理面](../gateway/operations.md)处理。
 
-本机诊断默认监听 `127.0.0.1:3781`，提供 `GET /admin/health`、`GET /admin/info` 和 `GET /admin/debug` 三个 JSON 接口。请求通过 `Authorization: Bearer` 传递数据目录中的 `admin.token`，也可使用 `token` 查询参数。[诊断服务实现](../../packages/dsh-mobile-bridge/src/admin.ts)
+本机诊断默认监听 `127.0.0.1:3781`，提供 `GET /admin/health`、`GET /admin/info` 和 `GET /admin/debug` 三个 JSON 接口。**启动日志只报告管理端口，不再打印带令牌的登录链接。** 本机诊断客户端应从目标实例的 `<dataDir>/admin.token` 读取令牌，去掉末尾换行，通过 `Authorization: Bearer <令牌>` 发送。接口仍兼容 `token` 查询参数，请避免把令牌放进 URL、终端历史、截图或日志。遇到 401 先核对端口和令牌是否来自同一实例。[令牌存储](../../packages/dsh-mobile-bridge/src/admin-token.ts) · [诊断服务](../../packages/dsh-mobile-bridge/src/admin.ts)
 
 ## 配置
 
@@ -176,7 +196,7 @@ Web 配置页展示 `.volatile()` 字段。基础设施和平台身份用 DSH pr
 | `dataDir` | `$DSH_HOME/mobile-bridge`。没有环境变量时按用户 DSH 目录派生。 |
 | `maxMessages` | 首屏及历史窗口默认 50 条。 |
 | `outboundMaxBytes` / `snapshotMaxBytes` | 单帧 1 MiB / 首屏 192 KiB，按最终 JSON 字节计算。 |
-| `defaultWorkspacePath` / `ensureDefaultWorkspace` | 新会话默认工作区。缺失目录默认报错，开启后才创建。 |
+| `defaultWorkspacePath` / `ensureDefaultWorkspace` | 新会话默认工作区的本机绝对路径。已有登记须能唯一匹配。缺失目录默认报错，开启后才创建。详见[工作区和文件授权](#工作区和文件授权)。 |
 | `deviceWriteEnabled` | 默认 `false`，控制 `device_fs_write` 的注册。 |
 | `dispatchConfigEnabled` | 默认 `true`，允许已授权的节点协商 `dispatch/config-v1`。 |
 | `dispatchConfigMandatory` | 默认 `false`，开启后本机要求配对租约并禁止旧版派发写入。 |
@@ -190,7 +210,7 @@ Web 配置页展示 `.volatile()` 字段。基础设施和平台身份用 DSH pr
 | `botDshTailnetHost` | 可选，留空时 Bot 调度端点使用监听的 Tailnet IP。填写本机 MagicDNS 名称（必须以 `.ts.net` 结尾）后，以该名称向 Gateway 登记 `wss://<name>:<port>/mobile/bot-v1`，Bot 节点使用 `relay` 模式时必须填写。端口和 TLS 证书与 `/mobile/v3` 相同，手机业务端点不受影响。[Bot 调度协议](../shared/protocol.md#bot-dsh-调度协议) |
 | `devPreviewEnabled` / `devPreviewAllowedPorts` / `devPreviewBlockedPorts` | 宿主机本地开发预览开关（默认 `true`，仅独占模式生效）、可选允许端口/区间（默认常见前端开发端口段）及额外黑名单；配置无法绕过特权/宿主/管理/基础设施硬禁止列表。 |
 
-数据目录保存本机授权数据、主机身份、TLS 材料和管理凭据。保留该目录以维持原宿主身份。开发探针用独立 `DSH_HOME` 或 `dataDir`。
+数据目录保存本机授权数据、主机身份、TLS 材料和管理凭据。原实例保留该目录以维持身份。开发探针使用独立 `DSH_HOME`、`dataDir` 与历史根，禁止复用正式主机身份、授权和平台登记。
 
 ### 首屏记录复用
 
@@ -208,7 +228,7 @@ Web 配置页展示 `.volatile()` 字段。基础设施和平台身份用 DSH pr
 
 [同步队列](../../packages/dsh-mobile-bridge/src/platform-skills.ts)与平台控制轮询独立。启用平台控制、固定所有者和有效成员策略后，Bridge 以登记主机钥在同一平台 origin 申请 `host-control` 挑战，挑战与业务响应均须回显 `resources/v1`。计划、逐块下载和回报复核授权，签名与回执约定见[共享协议](../shared/protocol.md#审核与签名分发)。当前只接受本机可满足的 DSH 依赖。无法确认额外连接器或逻辑资源时不激活。旧 Bot 调度消息可以作为用户消息进入宿主，因此策略存在 `botHostGrants` 时关闭该通道，保留原有 Bot 调度功能。
 
-宿主适配按 DSH `0.2.2-rc.4` 的 `agents.list()` 检查本进程所有活跃 Agent，要求均为 `idle` 且 `inbox.nextStep`、`nextTurn` 为空。缺少接口、状态未知或有待处理输入时延后。Bridge 通过 `skills.registerProvider` 注册低优先级提供者，变更后让缓存失效，用 `snapshot()` 和 `get()` 核对默认作用域下实际选中的来源、内容及调用限制。同名本机项优先，E01 安装版演练已确认：与用户根 rank 相同的同名条目会遮蔽受管条目，此时安装一直延后。接管某个技能前，须由本人先移走 DSH 中的对应入口。工作区和预设仍可有自己的覆盖项。读取时复核授权，目录刷新不能撤回已经进入上下文的内容。忙闲检查只反映当前进程的观察结果，不保证其他进程或后台脚本已经退出。
+Bridge 通过 `agents.list()` 检查本进程所有活跃 Agent，要求均为 `idle` 且 `inbox.nextStep`、`nextTurn` 为空。缺少接口、状态未知或有待处理输入时延后。Bridge 通过 `skills.registerProvider` 注册低优先级提供者，变更后让缓存失效，用 `snapshot()` 和 `get()` 核对默认作用域下实际选中的来源、内容及调用限制。旧版 DSH `0.2.2-rc.4` 的 E01 演练曾观察到同名本机项遮蔽受管条目，安装一直延后。RC1 仍须核对实际来源。接管某个技能前，须由本人先移走 DSH 中的对应入口。工作区和预设仍可有自己的覆盖项。读取时复核授权，目录刷新不能撤回已经进入上下文的内容。忙闲检查只反映当前进程的观察结果，不保证其他进程或后台脚本已经退出。
 
 下载、验签、暂存、切换和回报由[共享消费端](../shared/protocol.md#端侧安装)完成。受控根下有消费端的 `state.json`、`staging/` 和 `releases/<deliveryId>/`，开启编辑区时另有 `workspace-state.json`、`outbox/` 和 `workspace/<slug>/`。除 `workspace/<slug>/` 供本人编辑外，其余只由 Bridge 写入。重启后先从磁盘重算实装树，再向 Gateway 复查许可，通过后才重新注册。已回报成功的版本只补报，不重新下载。受控根换成空目录或 `state.json` 丢失时，消费端从游标 0 拉取，Gateway 重新下发当前已实装的版本，补装一次并再次回报。已卸载或下架的项不会重装。P1-G 之前写入的状态在首次加载时游标归零重核一次。Gateway 对计划返回 403 时，已发许可立即作废。目录或摘要异常的版本停用并保留现场。忙碌、未知忙闲、同名占用、依赖未就绪和重新发现未确认均保留当前版本并回报延后。重新发现抛错时恢复上一版并回报 `unknown`，需人工核对，Bridge 不自动重试。
 
@@ -256,34 +276,44 @@ Bridge 需要能验证目录描述符和根目录身份的文件系统。目前 
 
 ### 原历史域 provider
 
-启用 `platformProviderEnabled`，并由目标 profile 启用同包的 `mobile-platform-provider` 行、停用原 `session-persistence-jsonl` 行。设置 provider 行的 `runtimeRoot` 为实际 DSH 安装目录的绝对路径。将 provider 行的 `root` 和 Bridge 的 `platformHistoryRoot` 设为同一个既有会话历史目录的绝对路径。[Cordis 补丁](../../packages/dsh-mobile-bridge/cordis.patch.yml)
+每个历史根只允许一个写入者。目标 profile 需启用[同包补丁](../../packages/dsh-mobile-bridge/cordis.patch.yml)中默认关闭的 `mobile-platform-provider` 行，并在 `mobile-bridge` 行启用 `platformProviderEnabled`。`runtimeRoot` 指向启动器实际加载的 DSH 包根，`root` 和 `platformHistoryRoot` 指向同一既有会话历史根。三者都用绝对路径。
+
+| 模式 | `session-persistence-jsonl` 行 | 生效条件 |
+| --- | --- | --- |
+| 共存 | 保留原生行 | 复用已挂载的原生 `sessionPersistence`。核对原生实例、服务归属和物理根后才提供托管身份。若核验失败，保留现有存储，拒绝托管接入。 |
+| 接管 | 停用原生行 | 确认没有现有实现后，由提供方在原历史根挂载同一安装中的原生 JSONL。后端缺失或安装不匹配时报错，禁止另开空目录或切换到 SQLite。 |
+
+两种模式均复用原生删除能力，检查 `capabilities().delete` 和 `reserveDeletion`。共存时若原生服务意外卸载，提供方会撤销旧身份、等待写入结束，再确认没有其他实现并重新核验安装后尝试接管。出现接管日志时须重新核实正在工作的后端与托管准入，不能据此安排热切换。
 
 在 `mobile-platform-provider` 行看到 `provider: absolute history root required` 时，检查该行的 `root` 是否为空或使用了相对路径。修正后重启对应 profile。如果 Bridge 同时报告 `platform provider identity unavailable`，检查 `platformHistoryRoot` 是否已配置、是否指向同一目录，以及 provider 行是否已成功加载。Bridge 启动和托管业务准入分别核对。
 
-当前维护基线支持 DSH `0.3.0-rc.4` 与仓库锁定的 Cordis 版本，在启动时使用真实安装产物的摘要、原历史目录物理身份及服务 fiber 核对组合。下文关于 DSH `0.2.x` 的行为仅是历史兼容记录，不构成当前支持声明。Cordis `4.0.x` 的服务实现记录把所属 fiber 放在 `fiber`，`4.1.x` 放在 `ctx.fiber`，两者都按其 JSONL 子 fiber 归属核对。旧宿主 `list()` 不提供 `location` 时用后端 `locate()` 补齐绝对路径供目录扫描，解析不了的行仍按未匹配阻断。运行期间产物、目录身份或 fiber 漂移会阻断核验。目录物理身份使用 inode 与创建时间，不包含 `st_dev`：后者是挂载标识，macOS 重启或卷变化会重新分配，曾使固定 owner 与目录清单在重启后失配、平台面启动失败并让 `/mobile/v3` 返回 503。旧记录仍带包含 `st_dev` 的身份时，Bridge 在挂载号区间内核对同一 inode 与创建时间后沿用原固定域 ID，避免网关已签策略失效；无法核对时仍 fail-closed。固定 owner 的实例级独享还需中心整域认领和新鲜 checkpoint。监听绑定后 Bridge 以标准 base64 SPKI pin 上报 `/mobile/v3` endpoint，真正准入由当前域授权决定。[Provider 源码](../../packages/dsh-mobile-bridge/src/platform-provider.ts) · [平台接线](../../packages/dsh-mobile-bridge/src/platform-plane.ts)
+[插件入口](../../packages/dsh-mobile-bridge/src/index.ts)从 `profileContext.installAnchor` 读取实际包名和版本。直接用 Cordis 补丁加载也须通过检查，配置中的版本值不能替代启动器证据。[提供方](../../packages/dsh-mobile-bridge/src/platform-provider.ts)另核对该锚点与 `runtimeRoot/package.json` 的真实路径、Cordis 实例、JSONL 包与入口、加载前后摘要、实现所属 fiber 和加载代次。遇到 `provider: install anchor mismatch` 时先核对运行进程的 CLI、profile 与包根。重载后须重新绑定并证明身份。
+
+目录物理身份使用 inode 与创建时间。旧记录若含可能随 macOS 重启变化的挂载标识 `st_dev`，Bridge 在挂载号区间内核对同一 inode 与创建时间后沿用原固定域 ID。无法核实时拒绝接入。固定所有者独享还需中心整域认领和新鲜 checkpoint。监听绑定后 Bridge 以标准 base64 SPKI pin 上报 `/mobile/v3` endpoint，准入由当前域授权决定。[平台接线](../../packages/dsh-mobile-bridge/src/platform-plane.ts)
 
 #### 切换到 v3 与部署前置检查
 
-平台持久化所有权切换（启用 `mobile-platform-provider`、停用 `session-persistence-jsonl`）不能在运行中的 profile 上热更新：Cordis loader 会并发应用同一次 patch 的增删条目，provider 可能在旧 JSONL 行销毁前先进入共存分支，导致随后的 `sessionPersistence` 消失，`workspace`、`session-controller`、`mobile-bridge` 一起卡在 `pending`。切换以及 `runtimeRoot`/`root` 变更一律写入配置后**冷启动** profile（停止 `dsh web` 再启动），不要用插件开关或 HMR 完成。
+切换持久层所有权或更改 `runtimeRoot`、`root` 时，先停止目标 profile，再写配置并**冷启动**。不要用插件开关或 HMR。Cordis 可并发应用同一次补丁中的增删，可能让 `sessionPersistence` 暂时消失，导致 `workspace`、`session-controller`、`mobile-bridge` 一起卡在 `pending`。
 
-部署前在目标宿主机先运行体检，退出码为 0 才重启：
-
-```sh
-node tools/bridge-platform-preflight.mjs --admin
-```
-
-它校验 `platformOrigin` 是公网 HTTPS DNS origin（拒绝 `*.ts.net`、Funnel 与 IP）且其 `/api/v1/trust/keys` 的 `issuer` 等于 `platformId`；`runtimeRoot` 内有当前支持的 DSH `0.3.0-rc.4`、仓库锁定的 Cordis 版本与 `dsh-session-persistence-jsonl`；历史根目录规范且不存在目录扫描会拦截的工件；旧平台遗留的 `.cetus-fixed-owner.v1`/`.cetus-domain-*.sqlite` 认领与当前 `platformId` 不符时先备份改名。`--admin` 额外读取运行中 `/admin/debug`，核对 provider/domain/catalog/policy 是否就绪；`policy-missing` 表示还需在平台 `/console` 批准该主机。
-
-一键冷部署（先校验、后构建、再冷启动；默认只校验）：
+在目标主机使用已构建的源码副本，`$profileDir` 为待检查的 profile 绝对路径。先运行[预检](../../tools/bridge-probe/README.md#rc1-安装与环境预检)。
 
 ```sh
-pnpm deploy:v3          # 只校验并打印重启计划（等价 node tools/bridge-v3-deploy.mjs）
-pnpm deploy:v3:apply    # pnpm build:bridge -> 冷启动 -> 轮询 /admin/debug（等价加 --yes）
+node tools/bridge-platform-preflight.mjs --profile "$profileDir"
 ```
 
-脚本会拒绝：依赖不是指向 checkout 的 `link:`/`file:`（防止旧的 `0.2.0` 手拷重新出现，退回 v2）、未在 `dsh.profile.bundles` 选中、缺 `platformOrigin`/`platformId`、`session-persistence-jsonl` 未停用；重启后还要确认 `providerIdentity/domain/catalogRevision` 就绪。若共存期间原 stock 持久化在运行中被卸载，新版 provider 会自动挂载同包 JSONL 后端接管，避免 `sessionPersistence` 空洞让 `workspace`/`session-controller`/`mobile-bridge` 卡在 `pending`。
+预检会访问 `platformOrigin` 的 `/api/v1/trust/keys`。核对公网 HTTPS DNS origin、`issuer` 与 `platformId`、宿主包和已编译 Bridge 要求、历史目录及认领证据。退出码非零时暂停，退出码为零时仍要核查警告。若 `.cetus-fixed-owner.v1` 与 `.cetus-domain-*.sqlite` 不成对、所属平台不符或根身份异常，保留现场并查清来源，禁止借改名、降低水位或重新认领绕过检查。
 
-历史目录扫描放行 DSH `0.2.2`（POSIX）在会话目录旁保留的普通 `session.lock` 租约文件，但不计入日志计数与指纹；只有 `session.lock` 而无日志仍按 `no-artifact` 拦截。见[目录扫描](../../packages/dsh-mobile-bridge/src/platform-domain-catalog.ts)。
+启动后检查目标实例 `/admin/debug` 中的 `providerIdentity`、`domain`、`catalogRevision`、`claim`、`policy` 和 `checkpoint`，再验证业务连接。仅当目标实例使用 `HOME` 下的 `.dsh/mobile-bridge/admin.token` 和 `127.0.0.1:3781` 时，才可在上述命令中加 `--admin`。该参数访问固定端口，指定 `--profile` 不会改变它。
+
+**开发部署脚本仅适用于单实例接管布局。** [脚本](../../tools/bridge-v3-deploy.mjs)要求 `link:` 或 `file:` 依赖确实指向当前工作区，bundle 已选中、平台配置已填写、原生 JSONL 行已停用。它会拒绝共存布局和市场安装。以下命令仅校验并打印重启计划。
+
+```sh
+pnpm deploy:v3
+```
+
+`pnpm deploy:v3:apply` 会重建工作区产物、按命令行模式停止所有匹配的 `dsh … web` 进程，再启动 `web` 并轮询默认管理端口。`DSH_PROFILE_DIR` 只影响前置检查，不能限定停止范围。同机有其他实例、在用开发链接或自定义端口时不要执行。多实例环境应分别核实进程、端口和历史根，只管理获准的目标实例。
+
+旧版 DSH `0.2.2` 在 POSIX 会话目录中留下的普通 `session.lock` 租约文件不计入日志计数与指纹。只有 `session.lock` 而无日志时仍按 `no-artifact` 拦截。见[目录扫描](../../packages/dsh-mobile-bridge/src/platform-domain-catalog.ts)。
 
 ### 共享会话
 
@@ -331,16 +361,47 @@ pnpm deploy:v3:apply    # pnpm build:bridge -> 冷启动 -> 轮询 /admin/debug�
 ## 宿主业务适配与排障
 
 - [插件入口](../../packages/dsh-mobile-bridge/src/index.ts)以命名导出 `Config` / `apply`，`apply` 返回异步 disposer。改源码后检查加载路径、重建 `lib` 并重启 profile。插件配置页不可用时，检查对应 profile 的 bundle 加载、宿主 Web 服务和引擎约束。JSON 诊断不可用时，检查 `adminHost`、`adminPort`、端口占用和诊断 token。
-- 会话发送走 `sessionController.prompt`，按请求身份合并在途发送。审批和提问经内部 owner 事件流持久结算。涉及可选功能时检查实际 capability、宿主可选服务和双方版本。[共享协议](../shared/protocol.md)
-- 会话列表、分页、搜索与工作区计数共用可见性入口，隐藏明确 `blank: true` 的会话，保留 `false` 和未知状态。标题恢复只检查目标页。历史按最终 JSON 字节预算保留紧邻 `beforeSeq` 的连续后缀。[会话适配](../../packages/dsh-mobile-bridge/src/sessions.ts)
+- 宿主启动或升级后，先核对实际加载的凭据插件、模型目录、预设和自定义工具注册。`reportReasoningEffort`、`compactionRetries` 等旧配置须按 RC1 有效配置复核。不要把启动链接、凭据、会话正文或设备标识复制到诊断报告。涉及可选功能时分别核对握手协商、调用时服务和返回前的授权。[共享协议](../shared/protocol.md)
 - [会话配置](../../packages/dsh-mobile-bridge/src/control-settings.ts)中，单独改 permission 可在运行中经宿主 `/permission` 命令修改并读回。模型、Agent 设定和包含它们的混合补丁要求空闲，仍需通过平台授权、会话归属、能力和选项校验。
 - [会话目标](../../packages/dsh-mobile-bridge/src/goals.ts)通过可选 `ctx.get("goals")` 服务适配，按实际方法分别公布读取和更新能力。宿主可能 attach 已有持久化会话。写入须匹配目标 ID 和修订，冲突后由调用者重读，清除目标不取消回合。
-- [交付物](../../packages/dsh-mobile-bridge/src/file-preview.ts)通过 present 根坐标解析相对路径并检查包含关系。可选 `officeToPdf.convert` 与有效代次支持 Office 预览。文件按窗口读取，取消或断连清理在途任务和转换缓存。[历史图片](../../packages/dsh-mobile-bridge/src/session-attachment.ts)仅使用宿主持久引用，对完整性核验后提供受限字节窗口。
 - [手机控制通道](../../packages/dsh-mobile-bridge/src/device-control.ts)按实际连接能力接线，任务暂停与续接绑定原 owner 及递增代次。当前托管 App 仅提供[本机助手控制](../app/device-control.md)，电脑执行能力需要支持相应通道的客户端。
+
+### 历史与搜索
+
+[会话适配器](../../packages/dsh-mobile-bridge/src/sessions.ts)、子代理、历史图片和任务证据通过 `sessionController.events` 读取历史。宿主截点 `cursor` 是最后一条持久事件的序号，空会话为 `-1`，此时记录为空且 `hasMore` 为 `false`。App 刷新最新历史时，首次请求中的 `Number.MAX_SAFE_INTEGER` 表示最新，Bridge 向宿主省略 `throughSeq`。向前翻页保持原截点，检查 `beforeSeq`、序号连续性和翻页进度。手机帧按最终 JSON 字节预算保留连续后缀，受管任务查证另取完整连续前缀。`maxMessages` 须为正安全整数。手机的数字 `turnWindow` 不能表达 RC1 的两个下限，传入时返回 `protocol/args-invalid`。
+
+列表、搜索和工作区计数共用可见性规则，排除 `blank: true` 和子代理。标题恢复只检查目标页。[搜索适配器](../../packages/dsh-mobile-bridge/src/session-search.ts)只返回可见会话摘要，不传原生正文、思考或工具片段。
+
+| 场景 | 宿主调用与排障 |
+| --- | --- |
+| 完整访问权 | 通过 `sessionController.searchStream` 读取匹配批次，归档条件 `hide`、`show`、`only` 分别映射为 `exclude`、`include`、`only`。Bot 的 `session/list/page` 继续做列表筛选。 |
+| 受限访问权 | 先求授权范围与可见、归档条件的交集。空集直接返回空页，否则把 `includeSessionIds` 交给 `sessionSearch.stream`。缺少受限搜索服务时关闭相应能力，禁止先搜索全库再过滤。 |
+| 续查 | 使用绑定连接、主体、授权修订、查询、归档条件和可见 ID 集的短期游标。授权或可见集合变化、游标过期时，按当前权限从首页重新查询。游标失效沿用 `protocol/args-invalid` 和 `details.restart: true`。 |
+| 异常 | 正常流须有唯一且完整的 `done`。服务失效、超时和不完整结果分别报告 `capability/unavailable`、`internal/upstream-timeout` 和 `internal/upstream-error`。排障时把这些情况与正常零命中分开。 |
+
+### 工作区和文件授权
+
+- [工作区](../../packages/dsh-mobile-bridge/src/workspaces.ts)按 `workspaceId` 和 `workspaceRegistry.resolveBySession` 确定归属。同一路径可对应多个工作区，改名也不会改变成员身份。默认环境主目录仅用于展示和新会话起点。`defaultWorkspacePath` 匹配多个登记时返回 `workspace/default-unavailable`，请显式选定工作区。新建时 `cwd` 与 `workspaceId` 互斥，只给 `cwd` 时保持未分组。创建后若无法证实实际归属，先核对原操作，禁止重复创建。
+- [环境检查](../../packages/dsh-mobile-bridge/src/workspace-environment.ts)核对会话当前环境、执行主机、沙箱可写范围和目录物理身份。仅凭列表中的 `cwd` 无法取得访问权。发送消息、工作区审查、个人派发、改选模型及任务资源操作都须核实相应范围。多目录、远端、额外可写根、路径被替换或环境切换后无法复核时，拒绝受影响的操作。已有授权的基础历史可独立读取。
+- [交付物](../../packages/dsh-mobile-bridge/src/files.ts)以 `sessionId + seq + index` 找回 `deliverables/presented`，再核对文件身份、路径、链接、大小及版本。读取和交付前重验授权。[历史图片](../../packages/dsh-mobile-bridge/src/session-attachment.ts)仅接受指定会话用户消息中的持久引用。撤权或断连时中止在途读取并清理相关预览。
+- [Office 预览](../../packages/dsh-mobile-bridge/src/file-preview.ts)使用 `officeKit.convert` 和有效服务代次。服务缺失时关闭相应预览，源文件改版后重新获取当前版本。单轮差异复用 `workspaceChanges`，累计 Git 差异继续走独立只读实现。
+- `workspace/session-stop` 按 `sessionIds` 停止在途工作并释放句柄。只有 `workspace/session-deleted` 确认的成员才清理订阅、续查、标题、待办和活动授权索引。保留审计和防重放证据。归档或删除失败不抹历史，`workspace/remove` 仅注销工作区。
+
+### 待办与队列
+
+[待办监听](../../packages/dsh-mobile-bridge/src/pending-freshness.ts)用 `{ prepend: true }` 在宿主处理前观察新请求。所有者事件流留在宿主内。手机只能答复当前获授权的待办，继续态提问通过对应活跃 Agent 的 `userQuestions.answer` 处理。以有序投影或可复查的原始事件确认结果。仅收到 HTTP 回应、看到暂停状态或恢复缓存时，结果仍待核实。断线后先按原操作查证，避免重复答复。[待办处理](../../packages/dsh-mobile-bridge/src/pending.ts)
+
+`sessionController.prompt` 按请求身份合并在途发送，并检查同号内容冲突。`accepted` 仅说明已进入收件箱。停止后仍可能有排队输入，冷会话的 `queue: null` 表示状态未知。恢复订阅不会补发消息或自动调用 `resumeQueue`。Bot 回读需同时核对原请求、实际模型、回合和持久化证据，不能凭一次空闲或回合结束释放资源。
+
+[子代理与作业](../../packages/dsh-mobile-bridge/src/activity.ts)逐次核实完整归属链。子代理历史排除继承段，投递前核对可接续状态。`attached` 前台作业不出现在手机列表，也不能通过作业 ID 读取输出或终止。分离后仍须核对精确所属会话。手机列表为空不能证明宿主空闲。
+
+### 保留的 Bridge 实现
+
+RC1 的标题快照、技能目录、图片流、状态观察和 `workspaceFiles` 已做等价性评估。本次保留 Bridge 的标题恢复与首条用户文本兜底、技能草稿作用域与重名处理、图片回执与重试、状态观察和工作区文件读取。排查时分别核对可见性、命令来源、会话与回执绑定、持久事件及目录范围。状态观察不能替代完整事件证据。
 
 ## 定时计划与 Host 扩展
 
-[ScheduleService](../../packages/dsh-mobile-bridge/src/schedules.ts)适配可选 `ctx.get("schedule")`，按实际方法公布读、历史和编辑能力。暂停、恢复、立即运行及完整 CAS 删除需要 `capabilities().version === 1` 与对应方法。旧宿主仅能编辑 active 记录，仍由宿主比较完整记录。独立的 [schedule-v1 扩展](../../tools/host-extensions/schedule-v1/README.md)按锁定的 DSH `0.2.1-rc.2` 及源哈希修改原服务、存储和定时器，依该工具说明安装和回滚。[共享协议](../shared/protocol.md)
+**RC1 上关闭手机端全部定时计划能力。** 宿主目录覆盖整台主机，任务目标与每次实际投递的会话可能不同。单凭任务 ID 无法证明会话权限和并发修改条件。Bridge 不公布读取、历史、编辑、删除、暂停、恢复和立即运行能力。[服务层](../../packages/dsh-mobile-bridge/src/schedules.ts)对参数有效的直接调用也返回 `schedule/unavailable`。这不影响在 DSH 本机管理原生计划。旧 [schedule-v1 扩展](../../tools/host-extensions/schedule-v1/README.md)仅对应 DSH `0.2.1-rc.2` 的历史实验，禁止在 RC1 上套用。
 
 ## 可信插件交互 provider
 

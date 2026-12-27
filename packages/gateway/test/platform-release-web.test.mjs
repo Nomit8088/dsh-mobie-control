@@ -135,7 +135,7 @@ test('optional APK upload key stages only App APKs and can create or reuse draft
     assert.deepEqual(JSON.parse(stored.text), { stored: true });
   }
   assert.equal((await upload(apiItem, { headers, body: Buffer.from('different bytes') })).status, 409);
-  const bridge = await newDraft({ product: 'bridge', version: '8.0.0', protocol: 'mobile/v3', dsh: '8.x', instructions: 'Test upgrade instructions' });
+  const bridge = await newDraft({ product: 'bridge', version: '8.0.0', protocol: 'mobile/v3', dsh: '0.4.0-rc.1', instructions: 'Test upgrade instructions' });
   assert.equal(bridge.status, 303, bridge.text);
   assert.equal((await upload(bridge.headers.location.replace('/console/', '/api/v1/'), { headers })).status, 400);
   const discard = `${bridge.headers.location}/discard-draft`;
@@ -309,7 +309,10 @@ test('normal Web release forms, permission fences and pinned read-only HTTPS use
     assert.deepEqual((await snapshot()).gateway.trust, health);
   });
   await t.test('admin Bridge form verifies omitted, empty and nonempty capabilities without rewriting signatures', async () => {
-    const compatibility = { protocol: 'mobile/v3', dsh: '0.3.0-rc.4' };
+    const compatibility = { protocol: 'mobile/v3', dsh: '0.4.0-rc.1' };
+    assert.ok((await get('/console/releases', admin)).text.includes(`placeholder="${compatibility.dsh}"`));
+    assert.equal((await post('/console/releases/draft', { product: 'bridge', version: '1.0.0', protocol: compatibility.protocol,
+      dsh: '0.3.0-rc.4', instructions: 'Old target' }, admin)).status, 400);
     for (const [version, capabilities] of [['1.0.0', []], ['1.0.1', undefined], ['1.0.2', ['tasks', 'files']]]) {
       const draft = await post('/console/releases/draft', { product: 'bridge', version, ...compatibility,
         capabilities: capabilities?.join(',') ?? '', instructions: 'Git 市场已验证 https://untrusted.invalid/' }, admin);
